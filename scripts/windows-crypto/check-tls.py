@@ -1,4 +1,4 @@
-"""Build and verify the Windows TLS client, then exercise it on loopback."""
+"""Build and verify Windows TLS in both roles on loopback."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -92,7 +92,8 @@ def exercise(binary, directory):
                     require(secure.recv(1) == b"", "missing TLS close_notify")
 
         env = {k: v for k, v in os.environ.items() if not k.startswith("MAKOTO_TLS_")}
-        env.update(SSL_CERT_FILE=str(directory / f"{store}.pem"), SSL_CERT_DIR=str(empty))
+        env.update(SSL_CERT_FILE="org.openssl.winstore:" if store == "windows" else str(directory / f"{store}.pem"),
+                   SSL_CERT_DIR=str(empty))
         if ca:
             env["MAKOTO_TLS_CA"] = pem(f"{ca}.pem")
         if mutual:
@@ -120,6 +121,9 @@ def exercise(binary, directory):
     case("V", protocol=None)
     case("V", name="mismatch", expected=-71)
     case("V", store="other", expected=-71)
+    # This fresh test authority was never installed in Windows.
+    case("V", store="windows", expected=-71)
+    case("M", ca="root", store="windows")
     case("V", tls12=True, expected=-71)
     case("M", ca="root", store="other", mutual=True, protocol="http/1.1")
     case("M", ca="root", name="127.0.0.1")
@@ -131,10 +135,76 @@ def exercise(binary, directory):
     print(f"{runs} Windows TLS loopback cases passed")
 
 
+def exercise_server(binary, directory):
+    def pem(name):
+        return (directory / name).read_text(encoding="ascii")
+
+    def case(*, ca=None, client=False, key="server", protocols=("http/1.1", "h2"),
+             expected=0, tls12=False):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("MAKOTO_TLS_")}
+        env.update(MAKOTO_TLS_CERT=pem("server.pem"), MAKOTO_TLS_KEY=pem(key + ".key"))
+        if ca:
+            env["MAKOTO_TLS_CA"] = pem(ca + ".pem")
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.load_verify_locations(directory / "root.pem")
+        if client:
+            ctx.load_cert_chain(directory / "client.pem", directory / "client.key")
+        if tls12:
+            ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+        if protocols:
+            ctx.set_alpn_protocols(list(protocols))
+        mode = "T" if expected == -110 else "S"
+        with subprocess.Popen([binary, "00000", mode, "localhost"], cwd=directory, env=env,
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                try:
+                    port = int(pool.submit(process.stdout.readline).result(timeout=15))
+                    with socket.create_connection(("127.0.0.1", port), timeout=10) as raw:
+                        if expected in (-22, -110):
+                            require(not raw.recv(1), "failed handshake left stream open")
+                        else:
+                            try:
+                                with ctx.wrap_socket(raw, server_hostname="localhost") as stream:
+                                    if not expected:
+                                        require(stream.version() == "TLSv1.3", stream.version())
+                                        require(stream.selected_alpn_protocol() == "h2", "wrong server preference")
+                                        stream.sendall(b"ping")
+                                        require(stream.recv(16) == b"ping", "bad encrypted echo")
+                                    else:
+                                        require(not stream.recv(1), "accepted invalid handshake")
+                            except (ssl.SSLError, ConnectionError):
+                                if expected != -71:
+                                    raise
+                    process.wait(timeout=15)
+                    output, errors = process.stdout.read(), process.stderr.read()
+                    wanted = f"{expected}\n".encode()
+                    if not expected:
+                        wanted += b"h2"
+                        if ca:
+                            wanted += ssl.PEM_cert_to_DER_cert(pem("client.pem"))
+                    require(process.returncode == 0 and output == wanted and not errors,
+                            (ca, client, key, protocols, expected, process.returncode, output[:50], errors[:100]))
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+
+    case()
+    case(ca="root", client=True)
+    case(ca="root", expected=-71)
+    case(ca="other", client=True, expected=-71)
+    case(protocols=("not-offered",), expected=-71)
+    case(protocols=(), expected=-71)
+    case(tls12=True, expected=-71)
+    case(key="client", expected=-22)
+    case(expected=-110)
+    print("9 Windows TLS server cases passed")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kamotsu", type=Path, default=ROOT / "target/release/kamotsu.exe")
     parser.add_argument("--architecture", choices=("x86_64", "aarch64"))
+    parser.add_argument("--export", type=Path)
     parser.add_argument("--openssl", type=Path, help="OpenSSL 3 CLI for temporary test credentials")
     args = parser.parse_args()
     openssl = args.openssl or next((p for p in (
@@ -144,6 +214,7 @@ if __name__ == "__main__":
         parser.error("supply an OpenSSL 3 executable with --openssl")
     with tempfile.TemporaryDirectory(prefix="makoto-tls-") as tmp:
         directory = Path(tmp)
-        binary = build(args.kamotsu.resolve(), directory, args.architecture, "tls")
+        binary = build(args.kamotsu.resolve(), directory, args.architecture, "tls", args.export)
         certificates(Path(openssl).resolve(), directory)
         exercise(binary, directory)
+        exercise_server(binary, directory)

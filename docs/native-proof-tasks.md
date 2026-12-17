@@ -1186,8 +1186,9 @@ complete compiler runs and the Linux library comparisons remain open.
 
 #### Deterministic host results
 
-The [embedded declarations](../std/intrinsics.spec.mkt) now cover 42 of
-the 43 host operations. The built-in wipe rule covers the last operation.
+The [embedded declarations](../std/intrinsics.spec.mkt) cover 43 of the
+44 host operations including the TLS server. The built-in wipe rule
+covers the last operation.
 The seven new H4 records specify successful output sizes and the precise
 input tuple for X25519 shared secrets, both ML-KEM operations, both ChaCha
 operations, Argon2id and BLS signing. See the [trusted assumptions](native-proof-soundness.md#deterministic-service-results).
@@ -5728,9 +5729,57 @@ The public host contracts cover status and byte windows.
 First open families include functional correctness of the provider algorithms
 and equivalence of the compiled TLS state machine to its protocol contracts.
 
+#### Windows services, review and provider qualification
+
+Use a fresh Windows checkout and one compiler for the complete sequence.
+Set `$arch` to `aarch64` on ARM64. Install the [build prerequisites](windows-services.md)
+and Python's `cryptography` package before starting.
+
+```powershell
+$arch = "x86_64"
+cargo build --release --locked -p kamotsu -p makotoc
+cargo build --release --locked -p kamotsu --example echo_core
+$tool = "target/release/kamotsu.exe"
+python -B formal/native/windows/sdk_abi.py --architecture $arch
+python -B formal/native/windows/scheduler.py --architecture $arch
+python -B scripts/check-windows-signed-services.py --architecture $arch --kamotsu $tool --observer target/release/examples/echo_core.exe
+python -B scripts/check-services-cache.py --tool $tool --jobs 2
+python -B scripts/check-windows-reviews.py --policies scripts/windows-reviews/policies --approvals scripts/windows-reviews/signatures.json --export target/windows-reviewed
+& ./scripts/windows-crypto/setup.ps1
+python -B formal/native/windows/argon2.py --architecture $arch
+python -B scripts/windows-crypto/check-provider.py --architecture $arch --kamotsu $tool
+python -B scripts/windows-crypto/check-crypto.py --architecture $arch --kamotsu $tool --export target/windows-provider
+python -B scripts/windows-crypto/check-tls.py --architecture $arch --kamotsu $tool --export target/windows-provider
+```
+
+The [shared service suite](../scripts/service_releases.py) requires 4,327
+obligations across eight packages with disposable signing keys. The separate
+[detached review run](windows-services.md#ci-and-release-archives) replayed
+685/685 obligations across 13 approved fixtures on x86-64. The three attested
+manifests per architecture distinguish console proof inputs, reviewed releases
+and unreviewed provider releases. Operators select trusted keys independently.
+
+The revised SDK comparison matched 69 imports and 245 observations for
+both targets. The x86-64 provider replayed 62/62 TLS and 14/14 crypto
+obligations. Sixteen client and nine server cases exercise roots, client
+authentication, protocol selection, timeouts and invalid credentials.
+The [Argon2 checks](../formal/native/windows/argon2.py) compare the pinned
+implementation with 144 parameter cases and 36 permutation inputs.
+
+On the Linux audit host with pinned Lean and a C compiler run
+`python3 -B -m unittest discover -s formal/native/windows -p '*_tests.py'`.
+The [source and writer proofs](../formal/native/windows/README.md#observations-across-inputs-and-writes)
+cover changes to unread input and ordered partial output. The scheduler
+model covers worker accounting and cancellation. The TLS audit compares
+all 256 combinations of the four roles and six Boolean inputs with the
+compiled admission decision. These checks leave the correspondence of
+full compiled scheduler and TLS histories to the models open. The Argon2
+lemmas cover parameter bounds and the 16-word permutation. Complete
+provider correctness, including the remaining algorithms, remains open.
+
 The first open families for the wider Windows target are correspondence with all Core constructs,
 compiler correctness beyond programs with individual entry proofs, and
-the remaining ISA and runtime imports, including the services scheduler.
+the remaining ISA and runtime imports.
 SDK comparisons, native instruction tests and I/O probes supply empirical
 checks of the models. A proof against the CPU, loader and operating system
 and an assurance level beyond S0 remain open.

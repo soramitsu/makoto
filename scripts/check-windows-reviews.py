@@ -8,6 +8,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import shutil
 import subprocess
@@ -17,6 +18,8 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 CONSOLE = runpy.run_path(str(HERE / "check-windows-release.py"))
 SERVICES = runpy.run_path(str(HERE / "check-windows-services.py"))
+from formal.native.windows import release_bundle
+
 COUNTS = {**CONSOLE["FIXTURES"], **SERVICES["FIXTURES"]}
 
 
@@ -69,25 +72,78 @@ def qualify(args, root, name):
             (pkg / "target").rename(pkg / "first-release")
         elif current != baseline:
             raise ValueError(f"{name} changed in the locked build")
+    if args.export:
+        release_bundle.export(args.export, pkg, generation, verified,
+                              review=((pkg / "subject.json").read_bytes(), directory))
     print(f"{name} {pin} passed signed verification and locked reproduction", flush=True)
+
+
+def unpack_approvals(path, directory):
+    """Decode public signatures only. Trust comes from the separate policy files."""
+    data = json.loads(path.read_bytes())
+    signer = data["reviewer"]
+    approvals = data["approvals"]
+    if set(approvals) != set(COUNTS) or not re.fullmatch("[0-9a-f]{64}", signer):
+        raise ValueError("unexpected review inventory")
+    for record in approvals.values():
+        pin, signature = record["digest"], record["signature"]
+        if not re.fullmatch("[0-9a-f]{64}", pin) or not re.fullmatch("[0-9a-f]{128}", signature):
+            raise ValueError("malformed approval")
+        group = directory / pin
+        group.mkdir(parents=True)
+        (group / (signer + ".sig")).write_bytes(bytes.fromhex(signature))
+
+
+def operator_inputs(root):
+    """Materialize independently configured public policies and detached signatures."""
+    policies = json.loads(os.environ["MAKOTO_WINDOWS_POLICIES"])
+    signatures = json.loads(os.environ["MAKOTO_WINDOWS_SIGNATURES"])
+    if set(policies) != {"console", "gate", "files", "echo"} or not signatures:
+        raise ValueError("incomplete Windows review configuration")
+    directory = root / "policies"
+    directory.mkdir()
+    for name, policy in policies.items():
+        (directory / (name + ".toml")).write_bytes(policy.encode("utf-8"))
+    reviews = root / "signatures"
+    for pin, group in signatures.items():
+        if not re.fullmatch("[0-9a-f]{64}", pin) or not group:
+            raise ValueError("invalid Windows review digest or empty signature group")
+        (reviews / pin).mkdir(parents=True)
+        for key, signature in group.items():
+            if not re.fullmatch("[0-9a-f]{64}", key) or not re.fullmatch("[0-9a-f]{128}", signature):
+                raise ValueError("invalid Windows signature or reviewer ID")
+            (reviews / pin / (key + ".sig")).write_bytes(bytes.fromhex(signature))
+    return directory, reviews
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kamotsu", type=Path, default=HERE.parent / "target/release/kamotsu.exe")
     parser.add_argument("--observer", type=Path, default=HERE.parent / "target/release/examples/echo_core.exe")
-    parser.add_argument("--policies", type=Path, required=True, help="operator-controlled verifier policy directory")
-    parser.add_argument("--reviews", type=Path, required=True, help="detached signatures grouped by review digest")
+    parser.add_argument("--policies", type=Path, help="operator-controlled verifier policy directory")
+    inputs = parser.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--operator-env", action="store_true", help="require independent policy and signature variables")
+    inputs.add_argument("--reviews", type=Path, help="detached signatures grouped by review digest")
+    inputs.add_argument("--approvals", type=Path, help="compact JSON collection of detached CI signatures")
+    parser.add_argument("--export", type=Path, help="write complete signed and reproduced releases here")
     args = parser.parse_args()
     if os.name != "nt" or not __debug__:
         parser.error("use a Windows host with Python assertions enabled")
+    if args.operator_env == bool(args.policies):
+        parser.error("use --operator-env alone or supply --policies with the detached signatures")
     for key, path in vars(args).items():
-        setattr(args, key, path.resolve(strict=True))
+        if isinstance(path, Path):
+            setattr(args, key, path.resolve(strict=key != "export"))
     args.machine = SERVICES["pe_machine"](args.kamotsu.read_bytes())
     if args.machine not in CONSOLE["TARGETS"].values():
         parser.error("requires Windows x86-64 or ARM64 kamotsu")
     with tempfile.TemporaryDirectory(prefix="makoto reviewed ") as tmp:
         root = Path(tmp)
+        if args.operator_env:
+            args.policies, args.reviews = operator_inputs(root)
+        if args.approvals:
+            args.reviews = root / "approvals"
+            unpack_approvals(args.approvals, args.reviews)
         SERVICES["prepare"](root)
         for name in COUNTS:
             qualify(args, root, name)

@@ -325,11 +325,8 @@ fn check_owned_library_release(module: &str, name: &str, expected: usize) {
     let pkg = source.path();
     copy_package(&repo().join("std").join(module), pkg);
     let policy = write_policy(pkg, &["alloc"], None);
-    released_and_verified(pkg, name, policy);
-
-    let library = format!("target/release/{name}");
-    let ofuda = format!("{library}.ofuda");
-    let denied = kamotsu_without_lean(pkg, &["verify", "--unreviewed", &ofuda, &library]);
+    let (ofuda, library) = released_and_verified(pkg, name, policy);
+    let denied = kamotsu_without_lean(pkg, &["verify", "--unreviewed", ofuda.to_str().unwrap(), library.to_str().unwrap()]);
     assert_eq!(denied.code, 1, "{}", denied.summary());
     assert!(denied.has_error("O0916"), "{}", denied.summary());
 
@@ -338,18 +335,19 @@ fn check_owned_library_release(module: &str, name: &str, expected: usize) {
     copy_package(pkg, clean.path());
     let run = kamotsu_without_lean(clean.path(), &["build", "--locked", "--release", "--unreviewed"]);
     assert_eq!(run.code, 0, "{}", run.summary());
+    assert_eq!(fs::read(pkg.join("Kamotsu.lock")).unwrap(), fs::read(clean.path().join("Kamotsu.lock")).unwrap());
+    let rebuilt = release_directory(clean.path());
     let compare = |path: &Path| {
-        let original = fs::read(pkg.join(path)).unwrap();
-        assert_eq!(fs::read(clean.path().join(path)).unwrap(), original, "{path:?}");
+        let relative = path.strip_prefix(ofuda.parent().unwrap()).unwrap();
+        assert_eq!(fs::read(rebuilt.join(relative)).unwrap(), fs::read(path).unwrap(), "{path:?}");
     };
-    for file in ["Kamotsu.lock", &ofuda, &library] {
-        compare(Path::new(file));
-    }
-    let cert: serde_json::Value = serde_json::from_slice(&fs::read(pkg.join(&ofuda)).unwrap()).unwrap();
+    compare(&ofuda);
+    compare(&library);
+    let cert: serde_json::Value = serde_json::from_slice(&fs::read(&ofuda).unwrap()).unwrap();
     assert_eq!(cert["assumptions"], serde_json::json!([]));
     let goals = cert["obligations"].as_array().unwrap();
     assert_eq!(goals.len(), expected);
-    let bundle = Path::new(&ofuda).with_extension("evidence");
+    let bundle = ofuda.with_extension("evidence");
     for goal in goals {
         assert_eq!(goal["status"], "proved");
         assert_eq!(goal["axioms"], serde_json::json!([]));
@@ -519,9 +517,7 @@ fn close_before_propagation_consumes_the_stream_on_both_paths() {
 /// intrinsics must contribute their own contracts to the verified receipt.
 fn release(pkg: &Path, name: &str, capabilities: &[&str], intrinsics: &[&str]) -> PathBuf {
     let policy = write_policy(pkg, capabilities, None);
-    released_and_verified(pkg, name, policy);
-    let exe = pkg.join("target/release").join(name);
-    let ofuda = exe.with_extension("ofuda");
+    let (ofuda, exe) = released_and_verified(pkg, name, policy);
     let bytes = fs::read(&ofuda).unwrap();
     let receipt: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     let operations = receipt["intrinsics"].as_array().unwrap();
@@ -534,6 +530,7 @@ fn release(pkg: &Path, name: &str, capabilities: &[&str], intrinsics: &[&str]) -
     let program = fs::read(&exe).unwrap();
     let locked = k(pkg, &["build", "--release", "--unreviewed", "--locked"]);
     assert_eq!(locked.code, 0, "{}", locked.summary());
+    let (ofuda, exe) = released_executable(pkg, name);
     assert_eq!(fs::read(ofuda).unwrap(), bytes);
     assert_eq!(fs::read(&exe).unwrap(), program);
     exe

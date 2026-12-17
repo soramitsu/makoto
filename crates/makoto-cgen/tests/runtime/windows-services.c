@@ -85,10 +85,12 @@ static int file_test(void) {
     CHECK(locked > 0 && mk_os_open(name, 14, 14, 3) < 0 && mk_os_close(locked) == 0);
     CHECK(mk_os_link(name, 14, 14, copy, 14, 14) == 0);
     int64_t dir = mk_os_open(root, 9, 9, 2);
-    CHECK(dir > 0 && mk_os_dir_next(dir, buf, 72) == 4);
+    CHECK(dir > 0 && mk_os_sync(dir) == 0);
     CHECK(mk_os_dir_next(dir, buf, 72) == 4);
-    CHECK(mk_os_dir_next(dir, buf, 72) == 0 && mk_os_close(dir) == 0);
+    CHECK(mk_os_dir_next(dir, buf, 72) == 4);
+    CHECK(mk_os_dir_next(dir, buf, 72) == 0);
     CHECK(mk_os_unlink(copy, 14, 14) == 0 && mk_os_unlink(name, 14, 14) == 0);
+    CHECK(mk_os_sync(dir) == 0 && mk_os_close(dir) == 0);
     int64_t tmp = mk_os_tempfile();
     CHECK(tmp > 0 && mk_os_close(tmp) == 0);
     return 0;

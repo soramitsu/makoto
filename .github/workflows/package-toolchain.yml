@@ -8,7 +8,9 @@ on:
       - '.github/workflows/package-toolchain.yml'
       - 'scripts/package-toolchain.py'
       - 'site/makoto-lang.org/install.sh'
+      - 'site/makoto-lang.org/install.ps1'
       - 'site/tests/test_install.py'
+      - 'site/tests/test_install_windows.py'
 
 permissions:
   contents: read
@@ -67,3 +69,58 @@ jobs:
           name: makoto-${{ matrix.target }}
           path: built/*
           if-no-files-found: error
+
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: windows-2025, target: x86_64-pc-windows-msvc, cpu: X64 }
+          - { runner: windows-11-arm, target: aarch64-pc-windows-msvc, cpu: Arm64 }
+    runs-on: ${{ matrix.runner }}
+    env:
+      RUSTUP_TOOLCHAIN: 1.94.1-${{ matrix.target }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Build the native Windows tools and bundle their source
+        run: |
+          if ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() -ne '${{ matrix.cpu }}') {
+            throw 'The runner must match the native Windows architecture.'
+          }
+          rustup toolchain install "$env:RUSTUP_TOOLCHAIN" --profile minimal
+          if ($LASTEXITCODE) { throw 'Rust installation failed' }
+          python -B scripts/package-toolchain.py ${{ matrix.target }} --include-source --output built
+      - name: Reproduce both archives from the bundled source
+        run: |
+          $stage = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/rebuild"
+          tar -xzf built/makoto-compiler-source.tar.gz -C "$stage"
+          if ($LASTEXITCODE) { throw 'Cannot unpack the source distribution' }
+          $env:CARGO_TARGET_DIR = "$stage/target"
+          python -B "$stage/makoto-compiler-source/scripts/package-toolchain.py" ${{ matrix.target }} --include-source --output "$stage/built"
+          if ($LASTEXITCODE) { throw 'Source rebuild failed' }
+          foreach ($archive in 'makoto-${{ matrix.target }}.zip', 'makoto-compiler-source.tar.gz') {
+            if ((Get-FileHash "built/$archive").Hash -ne (Get-FileHash "$stage/built/$archive").Hash) {
+              throw "Rebuilt $archive differs"
+            }
+          }
+      - name: Install the ZIP, test both proof checkers and reject damaged packages
+        run: python -B site/tests/test_install_windows.py --dist built --target ${{ matrix.target }}
+      - name: Record independent checksums for the Windows installer
+        run: |
+          Copy-Item site/makoto-lang.org/install.ps1 built/install.ps1
+          "### Windows ${{ matrix.target }} at $env:GITHUB_SHA" >> $env:GITHUB_STEP_SUMMARY
+          foreach ($file in 'install.ps1', 'makoto-${{ matrix.target }}.zip', 'makoto-compiler-source.tar.gz') {
+            $hash = (Get-FileHash "built/$file" -Algorithm SHA256).Hash.ToLowerInvariant()
+            "- $file SHA-256 $hash" >> $env:GITHUB_STEP_SUMMARY
+          }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: makoto-${{ matrix.target }}
+          path: built/*
+          if-no-files-found: error
+          compression-level: 0

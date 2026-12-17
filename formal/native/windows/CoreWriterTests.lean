@@ -48,4 +48,22 @@ example (p : Program) (fuel : Nat) (rest : List Stmt) (f after : Frame) (v : Val
   obtain ⟨more, eq⟩ := execute_appends p fuel _ f [65] done
   cases eq
 
+-- A short write followed by failure loses only the first chunk's suffix.
+-- The second chunk is still observable, so the result need not be one prefix.
+private def interrupted : Scenario := {writes := [.limit 1, .failure]}
+
+example : writeOutput interrupted [] 0 [[65, 66], [67]] = [65, 67] := by
+  rw [writeOutput]
+  change writeOutput interrupted [65] 1 [[66], [67]] = [65, 67]
+  rw [writeOutput]
+  change writeOutput interrupted [65] 2 [[67]] = [65, 67]
+  rw [writeOutput]
+  change writeOutput interrupted [65, 67] 3 [] = [65, 67]
+  rw [writeOutput]
+
+example : ¬([65, 67] <+: [65, 66, 67]) := by decide
+example : ¬ChunkPrefixes [[65, 66], [67]] [67, 65] := by
+  intro bad
+  exact (by decide : ¬[67, 65].Sublist [65, 66, 67]) bad.sublist
+
 end Windows.Writer.Tests

@@ -55,10 +55,9 @@ impl TestWorld<'_> {
             entry(out, value);
         }
         out.push_str("{NULL,0}};\n");
-        // The native comparison runs on the same platform as the interpreter.
-        let enobufs = if cfg!(target_os = "linux") { 105 } else { 55 };
+        // The Windows runtime maps host errors to Linux errno values.
+        let (enobufs, timed_out) = if cfg!(any(target_os = "linux", windows)) { (105, 110) } else { (55, 60) };
         writeln!(out, "static const int64_t mk_world_enobufs = {enobufs};").unwrap();
-        let timed_out = if cfg!(target_os = "linux") { 110 } else { 60 };
         writeln!(out, "static const int64_t mk_world_etimedout = {timed_out};").unwrap();
         out.push_str(include_str!("test_world.c"));
     }

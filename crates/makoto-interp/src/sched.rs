@@ -27,8 +27,9 @@ pub(crate) const MAX_LIVE_TASKS: usize = 4096;
 /// The `u64::MAX` deadline of the `time` and `net` operations: none.
 pub(crate) const NO_DEADLINE: u64 = u64::MAX;
 
-/// The host's errno values, as the native runtime returns them negated.
-#[cfg(target_os = "linux")]
+/// Windows services translate Win32 and Winsock errors to Linux errno values.
+/// The interpreter must report the same negated values as the native runtime.
+#[cfg(any(target_os = "linux", windows))]
 pub(crate) mod errno {
     pub const ENOENT: i64 = 2;
     pub const EINVAL: i64 = 22;
@@ -36,7 +37,7 @@ pub(crate) mod errno {
     pub const ETIMEDOUT: i64 = 110;
     pub const ECANCELED: i64 = 125;
 }
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 pub(crate) mod errno {
     pub const ENOENT: i64 = 2;
     pub const EINVAL: i64 = 22;

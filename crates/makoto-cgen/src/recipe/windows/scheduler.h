@@ -12,6 +12,7 @@ WIN HANDLE CreateEventW(void *, int, int, const WCHAR *);
 WIN int SetEvent(HANDLE);
 WIN DWORD WaitForSingleObject(HANDLE, DWORD);
 WIN DWORD WaitForMultipleObjects(DWORD, const HANDLE *, int, DWORD);
+WIN int CancelSynchronousIo(HANDLE);
 WIN void Sleep(DWORD);
 
 // Internal critical sections never wait on a task. These can be taken
@@ -32,7 +33,7 @@ struct task {
     void (*drop)(void *);
     void *block, *result;
     HANDLE cancel, permit, thread;
-    bool done, detached, joined;
+    bool done, detached, joined, disk_io;
 };
 static mk_lock tasks_lock;
 static task root_task, *tasks;
@@ -54,6 +55,25 @@ void mk_console_end(void) { if (current()) enter_worker(); }
 static int64_t cancelled(void) {
     task *t = current();
     return t && WaitForSingleObject(t->cancel, 0) == 0 ? -125 : 0;
+}
+// Only the target task's own thread can enter and leave this region. The
+// same lock protects registration, cancellation and thread handle lifetime.
+// Unregister before unrelated work, including restoring a read_at cursor.
+static bool begin_disk(void) {
+    task *t = current();
+    if (!t) return true;
+    internal_lock(&tasks_lock);
+    bool start = !cancelled();
+    t->disk_io = start;
+    mk_rt_unlock(&tasks_lock);
+    return start;
+}
+static void end_disk(void) {
+    task *t = current();
+    if (!t) return;
+    internal_lock(&tasks_lock);
+    t->disk_io = false;
+    mk_rt_unlock(&tasks_lock);
 }
 static task *lookup_task(uint64_t id) {
     for (task *t = tasks; t; t = t->next) if (t->id == id) return t;
@@ -147,7 +167,11 @@ void mk_rt_detach(uint64_t id, void (*drop)(void *)) {
 }
 void mk_rt_cancel(uint64_t id) {
     internal_lock(&tasks_lock);
-    if (!SetEvent(owned_task(id)->cancel)) exit(1);
+    task *t = owned_task(id);
+    if (!SetEvent(t->cancel)) exit(1);
+    // Best effort. The driver may already have committed the operation,
+    // or there may be no pending IRP. Keep cancellation sticky either way.
+    if (t->disk_io) (void)CancelSynchronousIo(t->thread);
     mk_rt_unlock(&tasks_lock);
 }
 void mk_rt_unpark(uint64_t id) {

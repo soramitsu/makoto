@@ -270,16 +270,21 @@ pub fn accepted(pkg: &Path) -> Vec<Goal> {
 
 /// `build --release` then `verify` of the release under `policy` (a verifier policy file
 /// in the package), accepted.
-pub fn released_and_verified(pkg: &Path, name: &str, policy: &str) {
+pub fn released_and_verified(pkg: &Path, name: &str, policy: &str) -> (PathBuf, PathBuf) {
     let r = k(pkg, &["build", "--release", "--unreviewed"]);
     assert_eq!(r.code, 0, "build --release: {}", r.summary());
-    let rel = pkg.join("target/release");
-    assert!(rel.join(name).is_file() && rel.join(format!("{name}.ofuda")).is_file(), "{}", r.summary());
-    let ofuda = format!("target/release/{name}.ofuda");
-    let artifact = format!("target/release/{name}");
-    let v = k(pkg, &["verify", "--unreviewed", "--policy", policy, &ofuda, &artifact]);
+    // The library fixtures have no main module and publish unsuffixed Core.
+    let (ofuda, artifact) = if pkg.join("src/main.mkt").is_file() {
+        crate::common::released_executable(pkg, name)
+    } else {
+        let dir = crate::common::release_directory(pkg);
+        (dir.join(format!("{name}.ofuda")), dir.join(name))
+    };
+    assert!(ofuda.is_file() && artifact.is_file(), "{}", r.summary());
+    let v = k(pkg, &["verify", "--unreviewed", "--policy", policy, ofuda.to_str().unwrap(), artifact.to_str().unwrap()]);
     assert_eq!(v.code, 0, "verify: {}", v.summary());
     assert_eq!(v.record("verify").expect("a verify record")["outcome"], "accepted", "{}", v.summary());
+    (ofuda, artifact)
 }
 
 /// Write a verifier policy allowing exactly `capabilities` (and optionally partial

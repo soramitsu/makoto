@@ -413,6 +413,11 @@ class RefinementTests(unittest.TestCase):
                 source = write_schedules.source(module)
                 self.assertEqual(refine.compile_module(Path(tmp), module, source), [], module)
             checks = ("Windows.Source.Returns.remaining", "Windows.Writer.execute_appends",
+                      "Windows.Source.evaluate_replace_unread",
+                      "Windows.Source.Returns.replace_unread",
+                      "Windows.Source.RefinesEntry.replace_unread",
+                      "Windows.Writer.writeOutput_chunks",
+                      "Windows.Writer.RefinesEntry.observed_bytes",
                       "Windows.Source.RefinesEntry.same_prefixes", "Windows.Writer.RefinesEntry.same_schedules",
                       "Windows.Writer.RefinesEntry.same_success")
             inventory = "import SourceRefinement\nimport WriterRefinement\n"

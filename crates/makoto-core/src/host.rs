@@ -134,6 +134,9 @@ host_calls! {
     /// [0.2] `os_tls_alpn(handle, out: &mut [u8])`: length of the selected ALPN protocol, 0
     /// for none (`net`).
     TlsAlpn => "os_tls_alpn"(Handle,Buffer);
+    /// [0.2] Upgrade a connected stream to a TLS 1.3 server. A nonempty CA
+    /// requires a verified client certificate. ALPN is a wire-format list.
+    TlsServer => "os_tls_server"(Handle,Bytes,Bytes,Bytes,Bytes,U64);
 }
 
 impl HostOp {
@@ -157,7 +160,7 @@ impl HostOp {
         )
     }
 
-    /// Whether the operation was added by the 0.2 profile (ch. 01 §8.11): the twelve
+    /// Whether the operation was added by the 0.2 profile (ch. 01 §8.11): the thirteen
     /// operations appended after `os_file_snapshot`.
     pub fn is_02(self) -> bool {
         self >= Self::EnvGet
@@ -181,7 +184,7 @@ impl HostOp {
             SteadyMs | UnixSeconds | UnixMs | Sleep | SleepUntil => Some(Effect::Time),
             Random => Some(Effect::Rand),
             Connect | TlsConnect | TlsVerified | TlsPeerDer | Listen | LocalPort | Accept | Recv | Send
-            | Shutdown | NetClose | TlsClient | TlsAlpn => Some(Effect::Net),
+            | Shutdown | NetClose | TlsClient | TlsAlpn | TlsServer => Some(Effect::Net),
             Wipe | X25519Public | X25519Shared | MlKem768Public | MlKem768Decap | MlDsa65Verify
             | ChachaSeal | ChachaOpen | Argon2id | BlsSign => None,
         }
@@ -206,9 +209,10 @@ mod tests {
                 assert!(op.effect().is_some(), "{op:?}");
             }
         }
-        // 04 §9.12: the 31 host operations of 0.1 and the 12 of 0.2.
-        assert_eq!(HostOp::ALL.len(), 43);
-        assert_eq!(HostOp::ALL.iter().filter(|op| op.is_02()).count(), 12);
+        // 04 §9.12: the 31 host operations of 0.1 and the 13 of 0.2.
+        assert_eq!(HostOp::ALL.len(), 44);
+        assert_eq!(HostOp::ALL.iter().filter(|op| op.is_02()).count(), 13);
+        assert_eq!(HostOp::TlsServer.effect(), Some(Effect::Net));
         assert_eq!(HostOp::Recv.params().len(), 5);
         assert_eq!(HostParam::U64.formal(), (ParamMode::Value, Ty::Int(IntTy::U64)));
         assert_eq!(HostOp::Recv.return_type(), Ty::Int(IntTy::I64));

@@ -146,4 +146,49 @@ theorem RefinesEntry.same_success {p : Program} {left right : Option Image}
     Checks left cfg ⟨out, status, [], []⟩ ↔ Checks right cfg' ⟨out, status, [], []⟩ :=
   (a.success cfg ok out status).symm.trans (b.success cfg' ok' out status)
 
+-- Each write loop may lose a suffix of its own chunk. Subsequent
+-- chunks may still be written, so a single global prefix is too strong.
+inductive ChunkPrefixes : List (List Nat) → List Nat → Prop where
+  | nil : ChunkPrefixes [] []
+  | cons {row rows part tail} : part <+: row → ChunkPrefixes rows tail →
+      ChunkPrefixes (row :: rows) (part ++ tail)
+
+theorem ChunkPrefixes.sublist {rows : List (List Nat)} {emitted : List Nat}
+    (h : ChunkPrefixes rows emitted) : emitted.Sublist rows.flatten := by
+  induction h with
+  | nil => exact List.Sublist.refl _
+  | cons pre _ ih => exact pre.sublist.append ih
+
+theorem writeOutput_chunks (cfg : Scenario) (out : List Nat) (calls : Nat)
+    (rows : List (List Nat)) :
+    ∃ emitted, writeOutput cfg out calls rows = out ++ emitted ∧ ChunkPrefixes rows emitted := by
+  cases rows with
+  | nil => exact ⟨[], by rw [writeOutput, List.append_nil], .nil⟩
+  | cons row rows =>
+    let w := writeReply cfg out.length calls row.length
+    obtain ⟨tail, eq, chunks⟩ := writeOutput_chunks cfg (out ++ row.take w.count)
+      (calls + 1) (remainingWrites row rows w)
+    rw [writeOutput, eq, List.append_assoc]
+    refine ⟨_, rfl, ?_⟩
+    unfold remainingWrites at chunks
+    split at chunks
+    · cases chunks with
+      | cons pre rest =>
+        rw [← List.append_assoc]
+        obtain ⟨extra, hx⟩ := pre
+        exact .cons ⟨extra, by rw [List.append_assoc, hx, List.take_append_drop]⟩ rest
+    · exact .cons (List.take_prefix _ _) chunks
+termination_by workLeft rows
+decreasing_by exact progress _ _ _
+
+theorem RefinesEntry.observed_bytes {p : Program} {file : Option Image}
+    {rows : List (List Nat)} (agreement : RefinesEntry p file rows)
+    {cfg : Scenario} {obs : Observation} (observed : Checks file cfg obs) :
+    Returns p rows.flatten obs.status ∧ ChunkPrefixes rows obs.out ∧
+    obs.out.Sublist rows.flatten ∧ obs.err = [] ∧ obs.live = [] := by
+  obtain ⟨status, ran, rfl⟩ := (agreement.schedules cfg obs).mp observed
+  obtain ⟨emitted, h, chunks⟩ := writeOutput_chunks cfg [] 0 rows
+  rw [h, List.nil_append]
+  exact ⟨ran, chunks, chunks.sublist, rfl, rfl⟩
+
 end Windows.Writer

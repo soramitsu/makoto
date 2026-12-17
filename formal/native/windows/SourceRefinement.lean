@@ -10,7 +10,7 @@ theorem execute_extends (p : Program) {m n : Nat} (le : m ≤ n)
   | zero => exact ExtendsResult.none _
   | succ m ih =>
     cases n with
-    | zero => omega
+    | zero => exact False.elim (Nat.not_succ_le_zero _ le)
     | succ n =>
       have smaller := Nat.le_of_succ_le_succ le
       cases body with
@@ -166,5 +166,149 @@ theorem RefinesEntry.same_prefixes {p : Program} {left right : Option Image}
     Checks left {cfg with input := cfg.input.take k} obs ↔
     Checks right {cfg with input := cfg.input.take k} obs :=
   (a.prefixes k obs).trans (b.prefixes k obs).symm
+
+-- Keep all bytes up to a fixed absolute read count, replacing everything
+-- beyond it. A read after EOF counts as an attempt, so the bound must fit
+-- in the available tape before we can change its tail.
+private def replaceAfter (bound : Nat) (tail : List (Fin 256)) (w : World) : World :=
+  {w with input := w.input.take (bound - w.reads) ++ tail}
+
+private def ReplayTo (bound : Nat) (tail : List (Fin 256))
+    (old new : Option (Nat × World)) : Prop :=
+  ∀ ⦃r⦄, old = some r → r.2.reads ≤ bound →
+    new = some (r.1, replaceAfter bound tail r.2)
+
+private theorem ReplayTo.bind {α : Type} {bound : Nat} {tail : List (Fin 256)}
+    {v : Option α} {f g : α → Option (Nat × World)}
+    (step : ∀ x, ReplayTo bound tail (f x) (g x)) :
+    ReplayTo bound tail (v >>= f) (v >>= g) := by
+  intro r ok le
+  obtain ⟨x, hx, done⟩ := Option.bind_eq_some_iff.mp ok
+  exact Option.bind_eq_some_iff.mpr ⟨x, hx, step x done le⟩
+
+private theorem ReplayTo.none {bound : Nat} {tail : List (Fin 256)}
+    {y : Option (Nat × World)} : ReplayTo bound tail none y := by
+  intro _ eq
+  contradiction
+
+private theorem execute_replay (p : Program) (bound : Nat) (tail : List (Fin 256))
+    (fuel : Nat) (body : List Stmt) (f : Frame) (w : World)
+    (available : bound ≤ w.reads + w.input.length) :
+    ReplayTo bound tail (execute p fuel body f w)
+      (execute p fuel body f (replaceAfter bound tail w)) := by
+  induction fuel generalizing body f w with
+  | zero => exact .none
+  | succ fuel ih =>
+    cases body with
+    | nil => exact .none
+    | cons s rest =>
+      cases s <;> simp only [execute]
+      case ret =>
+        refine .bind fun _ => ?_
+        intro r done _
+        cases done
+        rfl
+      case bind | check | store =>
+        exact .bind fun _ => .bind fun _ => ih _ _ _ available
+      case read =>
+        by_cases before : w.reads < bound
+        · obtain ⟨bytes, heap, reads⟩ := w
+          change reads < bound at before
+          change bound ≤ reads + bytes.length at available
+          cases bytes with
+          | nil => exact False.elim (Nat.not_le_of_lt before (by simpa using available))
+          | cons byte bytes =>
+            have sub : bound - reads = (bound - (reads + 1)) + 1 := by omega
+            simp only [replaceAfter, sub, List.take_succ_cons, List.cons_append,
+              List.head?_cons, List.tail_cons]
+            exact .bind fun _ => ih _ _ ⟨bytes, heap, reads + 1⟩ (by
+              simp only [List.length_cons] at available
+              change bound ≤ reads + 1 + bytes.length
+              omega)
+        · intro r done le
+          obtain ⟨next, _, ok⟩ := Option.bind_eq_some_iff.mp done
+          obtain ⟨i, count, _⟩ := execute_consumes p fuel rest next _ ok
+          change r.2.reads = w.reads + 1 + i at count
+          exact False.elim (before (Nat.lt_of_succ_le
+            (Nat.le_trans (Nat.le_add_right _ _) (count ▸ le))))
+      case branch =>
+        refine .bind ?_
+        intro v
+        cases v <;> first | exact .none | exact ih _ _ _ available
+      case switch =>
+        refine .bind ?_
+        intro v
+        cases v <;> try exact .none
+        rename_i value
+        cases value with
+        | none => exact ih _ _ _ available
+        | some b => exact .bind fun _ => ih _ _ _ available
+      case call =>
+        -- The continuation cannot undo reads. Thus the callee also finishes
+        -- within the bound and its returned heap can be restored unchanged.
+        refine .bind fun fn => .bind fun args => .bind fun _ => ?_
+        intro r done le
+        obtain ⟨⟨v, after⟩, called, next⟩ := Option.bind_eq_some_iff.mp done
+        obtain ⟨frame, assigned, resumed⟩ := Option.bind_eq_some_iff.mp next
+        obtain ⟨n, nr, ni⟩ := execute_consumes p fuel _ _ _ called
+        obtain ⟨m, mr, _⟩ := execute_consumes p fuel _ _ _ resumed
+        change after.reads = w.reads + n at nr
+        change after.input = w.input.drop n at ni
+        change r.2.reads = after.reads + m at mr
+        have fit : bound ≤ after.reads + after.input.length := by
+          rw [ni, List.length_drop]
+          omega
+        have child := ih _ _ {w with heap := args.2} available called (by
+          change after.reads ≤ bound
+          omega)
+        exact Option.bind_eq_some_iff.mpr ⟨_, child,
+          Option.bind_eq_some_iff.mpr ⟨frame, assigned,
+            ih _ _ {after with heap := after.heap.take w.heap.length} fit resumed le⟩⟩
+
+theorem evaluate_replace_unread {p : Program} {fuel : Nat} {input : List (Fin 256)}
+    {status : Nat} {final : World} (done : evaluate p input fuel = some (status, final))
+    (available : final.reads ≤ input.length) (tail : List (Fin 256)) :
+    evaluate p (input.take final.reads ++ tail) fuel = some (status, {final with input := tail}) := by
+  obtain ⟨fn, found, ran⟩ := Option.bind_eq_some_iff.mp done
+  have replay := execute_replay p final.reads tail fuel fn.body (List.replicate fn.localCount none)
+    ⟨input, [], 0⟩ (by simpa using available) ran (Nat.le_refl _)
+  simp only [replaceAfter, Nat.sub_zero, Nat.sub_self, List.take_zero, List.nil_append] at replay
+  exact Option.bind_eq_some_iff.mpr ⟨fn, found, replay⟩
+
+theorem Returns.replace_unread {p : Program} {input : List (Fin 256)} {status : Nat} {final : World}
+    (done : Returns p input status final) (available : final.reads ≤ input.length)
+    (tail : List (Fin 256)) :
+    Returns p (input.take final.reads ++ tail) status {final with input := tail} := by
+  obtain ⟨fuel, ran⟩ := done
+  exact ⟨fuel, evaluate_replace_unread ran available tail⟩
+
+-- The same consumed prefix can be replayed with independent unread
+-- suffixes on both sides of the refinement. Preserve the exact shortest
+-- input requirement, including nontermination on every shorter tape.
+theorem RefinesEntry.replace_unread {p : Program} {file : Option Image}
+    {input : List (Fin 256)} {cfg : Scenario} {reads : Nat}
+    (entry : RefinesEntry p file input cfg reads) (available : reads ≤ input.length)
+    (bytes : List (Fin 256)) (events : List Input) :
+    RefinesEntry p file (input.take reads ++ bytes)
+      {cfg with input := cfg.input.take reads ++ events} reads := by
+  obtain ⟨status, ran, linked⟩ := entry.checked
+  have same (k : Nat) (le : k ≤ reads) :
+      (cfg.input.take reads ++ events).take k = cfg.input.take k := by
+    rw [List.take_append_of_le_length (by rwa [List.length_take_of_le linked.available]),
+      List.take_take, Nat.min_eq_left le]
+  apply Agrees.refinement
+  refine ⟨status, ?_, linked.sufficient.append events, ?_, ?_, ?_⟩
+  · have drop : (input.take reads ++ bytes).drop reads = bytes := by
+      simpa only [List.length_take_of_le available] using
+        (List.drop_left (l₁ := input.take reads) (l₂ := bytes))
+    rw [drop]
+    exact evaluate_replace_unread ran available bytes
+  · simp only [List.length_append, List.length_take_of_le linked.available]
+    omega
+  · simp only [same reads (Nat.le_refl _)]
+    exact linked.sufficient
+  · intro k lt obs
+    simp only [same k (Nat.le_of_lt lt)]
+    exact linked.necessary k lt obs
 
 end Windows.Source

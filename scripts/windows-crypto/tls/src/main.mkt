@@ -30,6 +30,54 @@ fn upgrade(h: i64, mode: u8, name: &[u8]) -> i64
                   b"\x02h2\x08http/1.1", deadline)
 }
 
+fn serve(mode: u8) -> u8
+    uses io, env, net
+{
+    let listener = os_listen(b"127.0.0.1", 9, 0, 1);
+    if listener <= 0 { return 20; }
+    let port = os_local_port(listener);
+    print_int(port);
+    println();
+    let h = os_accept(listener, u64::MAX);
+    let done = os_net_close(listener);
+    if h <= 0 || done != 0 { return 21; }
+    let mut ca: [u8; 4096] = [0; 4096];
+    let mut cert: [u8; 4096] = [0; 4096];
+    let mut key: [u8; 4096] = [0; 4096];
+    let roots = credential(b"MAKOTO_TLS_CA", &mut ca);
+    let chain = credential(b"MAKOTO_TLS_CERT", &mut cert);
+    let secret = credential(b"MAKOTO_TLS_KEY", &mut key);
+    let deadline: u64 = if mode == 84 { 0 } else { u64::MAX };
+    let status = os_tls_server(h, &ca[0..roots], &cert[0..chain], &key[0..secret],
+                               b"\x02h2\x08http/1.1", deadline);
+    assert status >= -4095 && status <= 0;
+    print_int(status);
+    println();
+    if status < 0 {
+        let sent = os_send(h, b"x", 0, 1, 0);
+        let closed = os_net_close(h);
+        if sent != -9 || closed != -9 { return 22; }
+        return 0;
+    }
+    let mut selected: [u8; 255] = [0; 255];
+    let n = os_tls_alpn(h, &mut selected);
+    if n <= 0 || n > 255 { return 23; }
+    print_bytes(&selected[0..(n as usize)]);
+    if roots > 0 {
+        let mut der: [u8; 4096] = [0; 4096];
+        let size = os_tls_peer_der(h, &mut der);
+        if size <= 0 || size > 4096 { return 24; }
+        print_bytes(&der[0..(size as usize)]);
+    }
+    let mut input: [u8; 4] = [0; 4];
+    let count = os_recv(h, &mut input, 0, 4, u64::MAX);
+    if count != 4 { return 25; }
+    let sent = os_send(h, &input, 0, 4, u64::MAX);
+    let closed = os_net_close(h);
+    if sent != 4 || closed != 0 { return 26; }
+    0
+}
+
 fn main() -> u8
     uses io, env, net
 {
@@ -40,6 +88,9 @@ fn main() -> u8
     let kind = os_arg(2, &mut mode);
     let size = os_arg(3, &mut host);
     if digits != 5 || kind != 1 || size < 1 || size > 128 { return 1; }
+    if d[0] == 48 && d[1] == 48 && d[2] == 48 && d[3] == 48 && d[4] == 48 {
+        return serve(mode[0]);
+    }
     let port: i64 = (d[0] as i64) * 10000 + (d[1] as i64) * 1000 + (d[2] as i64) * 100
         + (d[3] as i64) * 10 + (d[4] as i64) - 533328;
     if port <= 0 || port > 65535 { return 2; }

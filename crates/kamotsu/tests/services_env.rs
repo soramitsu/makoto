@@ -30,8 +30,7 @@ fn environment_release_verifies_and_reads_only_the_child_environment() {
     edit(&source, "let mut a: [u8; 16] = [0u8; 16];", "let mut a: [u8; 2] = [46u8; 2];");
     edit(&source, "assert n1 == n2;", "assert n1 == n2; print_int(n1); print_bytes(&a);");
     let policy = write_policy(pkg, &["alloc", "env", "io"], None);
-    released_and_verified(pkg, PACKAGE, policy);
-    let binary = pkg.join("target/release").join(PACKAGE);
+    let (ofuda, binary) = released_and_verified(pkg, PACKAGE, policy);
     for (value, expected) in [(Some("amber"), "5am"), (Some("a=b"), "3a="), (Some(""), "0.."), (None, "-2..")] {
         let mut cmd = Command::new(&binary);
         cmd.env_clear().env("HOME2", "other");
@@ -43,14 +42,15 @@ fn environment_release_verifies_and_reads_only_the_child_environment() {
         assert_eq!(out.stdout, expected.as_bytes());
     }
     let lock = fs::read(pkg.join("Kamotsu.lock")).unwrap();
+    let artifact = fs::read(binary).unwrap();
+    let certificate = fs::read(ofuda).unwrap();
     fs::rename(pkg.join("target"), pkg.join("first")).unwrap();
     let rebuilt = k(pkg, &["build", "--release", "--unreviewed", "--locked"]);
     assert_eq!(rebuilt.code, 0, "{}", rebuilt.summary());
     assert_eq!(fs::read(pkg.join("Kamotsu.lock")).unwrap(), lock);
-    for file in [PACKAGE.to_owned(), format!("{PACKAGE}.ofuda")] {
-        let first = fs::read(pkg.join("first/release").join(&file)).unwrap();
-        assert!(fs::read(pkg.join("target/release").join(&file)).unwrap() == first, "{file} changed");
-    }
+    let (ofuda, binary) = common::released_executable(pkg, PACKAGE);
+    assert!(fs::read(binary).unwrap() == artifact, "environment executable changed");
+    assert!(fs::read(ofuda).unwrap() == certificate, "environment receipt changed");
 }
 
 #[test]

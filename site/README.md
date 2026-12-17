@@ -119,6 +119,35 @@ RUSTUP_TOOLCHAIN=1.94.1 python3 scripts/package-toolchain.py aarch64-apple-darwi
 python3 site/tests/test_install.py --dist built --check-registry
 ```
 
+### Native Windows packages
+
+The [package workflow](../.github/workflows/package-toolchain.yml) builds x64
+and ARM64 on matching Windows hosts. Each GitHub artifact contains
+`install.ps1`, a ZIP with the two executables and license, the matching source
+archive, and checksum sidecars. Windows uses the embedded proof checker.
+The workflow compares both archives with fresh builds from the packaged source
+and exercises the installer in Windows PowerShell 5.1 and PowerShell 7.
+
+For a local x64 build, use the following commands in PowerShell with the
+MSVC build tools and Python 3.11 or later. On ARM64, substitute `aarch64`
+for `x86_64`. The test uses a temporary directory and child processes.
+
+```powershell
+$target = 'x86_64-pc-windows-msvc'
+$env:RUSTUP_TOOLCHAIN = "1.94.1-$target"
+rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
+python -B scripts/package-toolchain.py $target --include-source --output built
+python -B site/tests/test_install_windows.py --dist built --target $target
+```
+
+Keep Windows builds separate from the four pinned website downloads.
+For a permanent release, select a trusted successful run on `master` and
+match each ZIP, installer and source archive against its job summary.
+Publish each target's files under a fresh versioned URL with per-target source
+directories, then pin the digests in the installation guide. Until then,
+the [Windows instructions](makoto-lang.org/install/index.html#windows)
+use the GitHub run and its independent checksum record.
+
 ## Motion
 
 `assets/motion.css` and `assets/motion.js` add the animation and parallax: the extruded 誠

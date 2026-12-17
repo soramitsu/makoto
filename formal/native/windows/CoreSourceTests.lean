@@ -45,4 +45,21 @@ example (input : List (Fin 256)) (fuel : Nat) (le : 3 ≤ fuel) :
   rw [← remaining]
   exact evaluate_extends twice input le done
 
+-- A byte read in a callee may select the return value. Once that byte
+-- is available, the callee and its caller cannot inspect the replacement.
+private def firstByte : Program :=
+  ⟨[some ⟨1, [.call 0 1 [], .ret (.copy 0)]⟩,
+    some ⟨2, [.read 0, .switch (.copy 0) 1 [.ret (.copy 1)] [.ret (.lit 254)]]⟩], 0⟩
+
+example (tail : List (Fin 256)) : Returns firstByte (17 :: tail) 17 ⟨tail, [], 1⟩ := by
+  have before : Returns firstByte [17, 91] 17 ⟨[91], [], 1⟩ := ⟨8, by rfl⟩
+  exact before.replace_unread (by decide) tail
+
+-- Replacing an observed EOF by a byte can change the result.
+example : evaluate firstByte [] 8 = some (254, ⟨[], [], 1⟩) := by rfl
+example : ¬Returns firstByte [17] 254 ⟨[], [], 1⟩ := by
+  have ran : Returns firstByte [17] 17 ⟨[], [], 1⟩ := ⟨8, by rfl⟩
+  intro bad
+  exact (by decide : 17 ≠ 254) (ran.unique bad).1
+
 end Windows.Source.Tests

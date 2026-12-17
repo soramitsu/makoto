@@ -59,6 +59,7 @@ def check_output(binary):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kamotsu", type=Path, required=True)
+    parser.add_argument("--export", type=Path)
     parser.add_argument("--architecture", choices=("x86_64", "aarch64"), required=True)
     parser.add_argument("--lld-link", type=Path, default=Path("C:/Program Files/LLVM/bin/lld-link.exe"))
     args = parser.parse_args()
@@ -67,5 +68,5 @@ if __name__ == "__main__":
         parser.error("set MAKOTO_WINDOWS_CRYPTO to the absolute path of the provisioned provider")
     with tempfile.TemporaryDirectory(prefix="makoto crypto ") as tmp:
         directory = Path(tmp)
-        check_output(build(args.kamotsu.resolve(), directory, args.architecture, "crypto"))
+        check_output(build(args.kamotsu.resolve(), directory, args.architecture, "crypto", args.export))
         check_abi(directory, args.architecture, prefix, args.lld_link.resolve())

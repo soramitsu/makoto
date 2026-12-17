@@ -8,19 +8,25 @@ typedef struct {
 typedef struct ws_address {
     int flags, family, type, protocol;
     size_t length;
-    char *canonical;
-    void *address;
+    WCHAR *canonical;
+    void *address, *blob;
+    size_t blob_size;
+    void *provider;
     struct ws_address *next;
 } ws_address;
+typedef struct { uintptr_t internal, high; void *pointer; HANDLE event; } ws_overlapped;
 typedef struct { unsigned count; uintptr_t sockets[1]; } ws_set;
 typedef struct { long seconds, micros; } ws_time;
-_Static_assert(sizeof(ws_data) == 408 && sizeof(ws_address) == 48 &&
+_Static_assert(sizeof(ws_data) == 408 && sizeof(ws_address) == 72 && sizeof(ws_overlapped) == 32 &&
                sizeof(ws_set) == 16 && sizeof(ws_time) == 8, "Winsock ABI");
 
 WIN int WSAStartup(uint16_t, ws_data *);
 WIN int WSAGetLastError(void);
-WIN int getaddrinfo(const char *, const char *, const ws_address *, ws_address **);
-WIN void freeaddrinfo(ws_address *);
+WIN int GetAddrInfoExW(const WCHAR *, const WCHAR *, DWORD, void *, const ws_address *,
+                       ws_address **, ws_time *, ws_overlapped *, void *, HANDLE *);
+WIN int GetAddrInfoExCancel(HANDLE *);
+WIN int GetAddrInfoExOverlappedResult(ws_overlapped *);
+WIN void FreeAddrInfoExW(ws_address *);
 WIN uintptr_t socket(int, int, int);
 WIN int ioctlsocket(uintptr_t, long, unsigned long *);
 WIN int setsockopt(uintptr_t, int, int, const void *, int);
@@ -178,31 +184,62 @@ static int ws_listen(uintptr_t fd, const ws_address *addr, uint32_t backlog) {
     return 0;
 }
 
-/* Resolve IPv4 and IPv6 using the exact nonempty hostname prefix. The
- * connection attempts share one timeout measured after name resolution. */
-static int64_t ws_open(const uint8_t *host, uint64_t cap, uint64_t n, uint16_t port,
-                       bool listener, uint32_t limit) {
-    char node[1025], service[6];
-    if (!host || !n || n > cap) return -22;
-    if (n >= sizeof node) return -36;
-    for (uint64_t i = 0; i < n; ++i) {
-        if (!host[i]) return -22;
-        node[i] = (char)host[i];
-    }
-    node[n] = 0;
-    char *digits = service + sizeof service - 1;
-    *digits = 0;
-    do { *--digits = (char)('0' + port % 10); } while ((port /= 10));
-    int64_t error = cancelled();
-    if (error || (error = ws_start())) return error;
-    ws_address hints = {0}, *list = NULL;
+/* All buffers, including the address-list pointer itself, must remain
+ * live through completion even if cancellation wins the wait. */
+static int ws_resolve(const WCHAR *node, const WCHAR *digits, bool listener, ws_address **list) {
+    if (cancelled()) return -125;
+    ws_address hints = {0};
     hints.flags = listener ? 1 : 0; /* AI_PASSIVE */
     hints.type = 1; /* SOCK_STREAM */
     hints.protocol = 6; /* IPPROTO_TCP */
+    ws_overlapped pending = {0};
+    pending.event = CreateEventW(NULL, 1, 0, NULL);
+    if (!pending.event) return -12;
+    task *t = current();
+    HANDLE request = NULL;
     leave_worker();
-    int rc = getaddrinfo(node, digits, &hints, &list);
+    DWORD ready = 0;
+    int rc = GetAddrInfoExW(node, digits, 0, NULL, &hints, list, NULL, &pending, NULL, &request);
+    if (rc == 997) { /* WSA_IO_PENDING */
+        HANDLE events[] = {pending.event, t ? t->cancel : NULL};
+        ready = WaitForMultipleObjects(t ? 2 : 1, events, 0, UINT32_MAX);
+        if (ready != 0) {
+            // Completion may have raced the cancellation request. Only the
+            // completion event licenses releasing the request's storage.
+            (void)GetAddrInfoExCancel(&request);
+            if (WaitForSingleObject(pending.event, UINT32_MAX) != 0) exit(1);
+        }
+        rc = GetAddrInfoExOverlappedResult(&pending);
+    }
+    CloseHandle(pending.event);
     enter_worker();
-    if (rc) return rc == 8 ? -12 : -113;
+    if (cancelled()) return -125;
+    if (ready > 1) return -5;
+    return !rc ? 0 : rc == 8 ? -12 : -113;
+}
+
+/* Resolve IPv4 and IPv6 using the exact nonempty UTF-8 hostname prefix.
+ * The connection attempts share one timeout measured after resolution. */
+static int64_t ws_open(const uint8_t *host, uint64_t cap, uint64_t n, uint16_t port,
+                       bool listener, uint32_t limit) {
+    WCHAR node[1025], service[6];
+    if (!host || !n || n > cap) return -22;
+    if (n > 1024) return -36;
+    for (uint64_t i = 0; i < n; ++i) if (!host[i]) return -22;
+    int len = MultiByteToWideChar(65001, 8, (const char *)host, (int)n, node, 1024);
+    if (!len) return -22;
+    node[len] = 0;
+    WCHAR *digits = service + 5;
+    *digits = 0;
+    do { *--digits = (WCHAR)('0' + port % 10); } while ((port /= 10));
+    int64_t error = cancelled();
+    if (error || (error = ws_start())) return error;
+    ws_address *list = NULL;
+    error = ws_resolve(node, digits, listener, &list);
+    if (error) {
+        if (list) FreeAddrInfoExW(list);
+        return error;
+    }
     uint64_t deadline = (uint64_t)mk_os_steady_ms() + limit;
     int64_t result = listener ? -99 : -111;
     for (ws_address *addr = list; addr; addr = addr->next) {
@@ -224,7 +261,7 @@ static int64_t ws_open(const uint8_t *host, uint64_t cap, uint64_t n, uint16_t p
         close_socket(fd);
         if (result == -125 || result == -110) break;
     }
-    freeaddrinfo(list);
+    FreeAddrInfoExW(list);
     return result;
 }
 
@@ -339,7 +376,7 @@ static int64_t ws_upgrade(int64_t h, const uint8_t *host, uint64_t cap, uint64_t
     int64_t err = ws_acquire(h, STREAM, &s);
     if (err) return err;
     if (s->tls) { ws_release(s); return -9; }
-    if (mode != MK_TLS_CLIENT) {
+    if (mode != MK_TLS_CLIENT && mode != MK_TLS_SERVER) {
         uint32_t ms = s->timeout_ms;
         deadline = ms ? (uint64_t)mk_os_steady_ms() + ms : UINT64_MAX;
     }
@@ -385,6 +422,13 @@ int64_t mk_os_tls_client(int64_t h, const uint8_t *host, uint64_t cap, uint64_t 
                          uint64_t alpn_len, uint64_t deadline) {
     return ws_upgrade(h, host, cap, n, ca, ca_len, cert, cert_len, key, key_len,
                       alpn, alpn_len, alpn_len, MK_TLS_CLIENT, deadline);
+}
+
+int64_t mk_os_tls_server(int64_t h, const uint8_t *ca, uint64_t ca_len,
+                         const uint8_t *cert, uint64_t cert_len, const uint8_t *key, uint64_t key_len,
+                         const uint8_t *alpn, uint64_t alpn_len, uint64_t deadline) {
+    return ws_upgrade(h, NULL, 0, 0, ca, ca_len, cert, cert_len, key, key_len,
+                      alpn, alpn_len, alpn_len, MK_TLS_SERVER, deadline);
 }
 
 static int64_t ws_tls_read(int64_t h, uint8_t *out, uint64_t cap, bool der) {

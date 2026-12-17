@@ -5,8 +5,12 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 
 from stage import inventory, tool as tool_digest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from formal.native.windows import release_bundle
 
 RECIPES = {
     "aarch64-pc-windows-msvc": "cc-windows-arm64/3",
@@ -19,7 +23,7 @@ def require(condition, detail):
         raise RuntimeError(detail)
 
 
-def build(tool, directory, arch, name):
+def build(tool, directory, arch, name, export=None):
     package = directory / name
     shutil.copytree(Path(__file__).resolve().parent / name, package,
                     ignore=shutil.ignore_patterns("target", "Kamotsu.lock"))
@@ -84,5 +88,7 @@ def build(tool, directory, arch, name):
             (package / "target").rename(package / "first-build")
         else:
             require(snapshot == baseline, f"locked {name} release changed")
+    if export:
+        release_bundle.export(export, package, generation, verdict, provider=lock)
     print(f'{manifest["codegen"]["recipe"]["id"]} verified and reproduced {release["obligations"]} {name} goals')
     return binary

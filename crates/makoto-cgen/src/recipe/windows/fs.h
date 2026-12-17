@@ -70,9 +70,11 @@ static int64_t file_error(void) {
     switch (GetLastError()) {
         case 2: case 3: return -2;
         case 5: return -13;
+        case 19: return -30; // ERROR_WRITE_PROTECT
         case 32: case 33: return -16;
         case 80: case 183: return -17;
         case 112: return -28;
+        case 995: return -125; // ERROR_OPERATION_ABORTED
         default: return -5;
     }
 }
@@ -101,17 +103,31 @@ static int64_t open_path(const WCHAR *path, uint8_t mode, bool temporary) {
     bool create = mode == 1 || mode == 3 || mode == 5;
     private_access access;
     if ((create || mode == 4) && !private_attributes(&access)) return -13;
-    DWORD rights = mode == 1 ? write : create ? read | write : read;
+    // FlushFileBuffers requires GENERIC_WRITE, including on directories.
+    // Preserve read-only enumeration when Windows denies the extra access.
+    DWORD rights = mode == 1 ? write : create || mode == 2 ? read | write : read;
     DWORD disposition = mode == 3 ? 4 : create ? 1 : 3;
     DWORD flags = 0x00200000; // FILE_FLAG_OPEN_REPARSE_POINT
     if (mode == 2) flags |= 0x02000000; // FILE_FLAG_BACKUP_SEMANTICS
     if (temporary) flags |= 0x04000000; // FILE_FLAG_DELETE_ON_CLOSE
+    if (cancelled()) return -125;
     HANDLE h = CreateFileW(path, rights, mode == 3 || temporary ? 0 : 7,
                            create ? &access.sa : NULL, disposition, flags, NULL);
+    if (h == (HANDLE)-1 && mode == 2) {
+        int64_t error = file_error();
+        if (error != -13 && error != -16 && error != -30) return error;
+        if (cancelled()) return -125;
+        h = CreateFileW(path, read, 7, NULL, disposition, flags, NULL);
+    }
     if (h == (HANDLE)-1) return file_error();
     file_info info;
-    if (GetFileType(h) != 1 || !GetFileInformationByHandle(h, &info)
-        || (info.attributes & 0x400) || ((info.attributes & 16) != 0) != (mode == 2)) {
+    if (GetFileType(h) != 1) { CloseHandle(h); return -22; }
+    if (!GetFileInformationByHandle(h, &info)) {
+        int64_t error = file_error();
+        CloseHandle(h);
+        return error;
+    }
+    if ((info.attributes & 0x400) || ((info.attributes & 16) != 0) != (mode == 2)) {
         CloseHandle(h);
         return -22;
     }
@@ -124,7 +140,8 @@ int64_t mk_os_open(const uint8_t *p, uint64_t cap, uint64_t n, uint8_t mode) {
     WCHAR *path = path_arg(p, cap, n);
     if (!path) return -22;
     leave_worker();
-    int64_t result = open_path(path, mode, false);
+    int64_t result = begin_disk() ? open_path(path, mode, false) : -125;
+    end_disk();
     enter_worker();
     free(path);
     return result;
@@ -142,7 +159,8 @@ int64_t mk_os_tempfile(void) {
     }
     name[n] = 0;
     leave_worker();
-    int64_t result = open_path(name, 5, true);
+    int64_t result = begin_disk() ? open_path(name, 5, true) : -125;
+    end_disk();
     enter_worker();
     return result;
 }
@@ -152,8 +170,10 @@ int64_t mk_os_mkdir(const uint8_t *p, uint64_t cap, uint64_t n) {
     if (!path) return -22;
     private_access access;
     leave_worker();
-    int64_t result = !private_attributes(&access) ? -13 :
+    int64_t result = !begin_disk() ? -125 : !private_attributes(&access) ? -13 :
+                     cancelled() ? -125 :
                      CreateDirectoryW(path, &access.sa) ? 0 : file_error();
+    end_disk();
     enter_worker();
     free(path);
     return result;
@@ -163,7 +183,8 @@ int64_t mk_os_unlink(const uint8_t *p, uint64_t cap, uint64_t n) {
     WCHAR *path = path_arg(p, cap, n);
     if (!path) return -22;
     leave_worker();
-    int64_t result = DeleteFileW(path) ? 0 : file_error();
+    int64_t result = !begin_disk() ? -125 : DeleteFileW(path) ? 0 : file_error();
+    end_disk();
     enter_worker();
     free(path);
     return result;
@@ -173,26 +194,32 @@ int64_t mk_os_link(const uint8_t *p, uint64_t pc, uint64_t pn,
     if (cancelled()) return -125;
     WCHAR *from = path_arg(p, pc, pn), *to = path_arg(q, qc, qn);
     leave_worker();
-    int64_t result = !from || !to ? -22 : CreateHardLinkW(to, from, NULL) ? 0 : file_error();
+    int64_t result = !begin_disk() ? -125 : !from || !to ? -22 :
+                     CreateHardLinkW(to, from, NULL) ? 0 : file_error();
+    end_disk();
     enter_worker();
     free(from);
     free(to);
     return result;
 }
 
+static int64_t release_io(slot *s, int64_t result) {
+    mk_rt_unlock(&s->io_lock);
+    release(s);
+    enter_worker();
+    return result;
+}
+static int64_t end_io(slot *s, int64_t result) {
+    end_disk();
+    return release_io(s, result);
+}
 static int64_t begin_io(int64_t id, unsigned kind, slot **out) {
     slot *s = acquire(id, kind);
     if (!s) return -9;
     if (__atomic_exchange_n(&s->io_lock.word, 1, __ATOMIC_ACQUIRE)) { release(s); return -16; }
     *out = s;
     leave_worker();
-    return 0;
-}
-static int64_t end_io(slot *s, int64_t result) {
-    mk_rt_unlock(&s->io_lock);
-    release(s);
-    enter_worker();
-    return result;
+    return begin_disk() ? 0 : end_io(s, -125);
 }
 static int64_t file_transfer(int64_t id, uint8_t *out, const uint8_t *in,
                              uint64_t cap, uint64_t start, uint64_t n, int64_t pos) {
@@ -206,11 +233,15 @@ static int64_t file_transfer(int64_t id, uint8_t *out, const uint8_t *in,
     int64_t previous = 0;
     if (pos >= 0 && (!SetFilePointerEx(h, 0, &previous, 1) ||
                      !SetFilePointerEx(h, pos, NULL, 0))) return end_io(s, file_error());
-    int success = in ? WriteFile(h, in + start, amount, &done, NULL)
-                     : ReadFile(h, out + start, amount, &done, NULL);
-    int64_t result = success ? (int64_t)done : file_error();
+    int64_t result = -125;
+    if (!cancelled()) {
+        int success = in ? WriteFile(h, in + start, amount, &done, NULL)
+                         : ReadFile(h, out + start, amount, &done, NULL);
+        result = success ? (int64_t)done : file_error();
+    }
+    end_disk();
     if (pos >= 0 && !SetFilePointerEx(h, previous, NULL, 0)) result = -5;
-    return end_io(s, result);
+    return release_io(s, result);
 }
 int64_t mk_os_read(int64_t id, uint8_t *p, uint64_t cap, uint64_t at, uint64_t n) {
     return file_transfer(id, p, NULL, cap, at, n, -1);
@@ -235,6 +266,7 @@ static void stamp(uint64_t ticks, uint64_t *words) {
 }
 int64_t mk_os_file_snapshot(int64_t id, uint8_t *out, uint64_t cap) {
     if (cap < 64) return -105;
+    if (cancelled()) return -125;
     slot *s;
     int64_t err = begin_io(id, REGULAR, &s);
     if (err) return err;
@@ -272,6 +304,7 @@ int64_t mk_os_dir_next(int64_t id, uint8_t *out, uint64_t cap) {
     if (!batch) return end_io(s, -12);
     for (;;) {
         if (!batch->pending) {
+            if (cancelled()) return end_io(s, -125);
             if (!GetFileInformationByHandleEx((HANDLE)s->raw, 14, batch->data, sizeof batch->data))
                 return end_io(s, GetLastError() == 18 ? 0 : file_error());
             batch->offset = 0;
