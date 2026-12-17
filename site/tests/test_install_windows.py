@@ -40,9 +40,16 @@ def check(dist, target, root):
             env=dict(env, TEST_ARCHIVES=str(directory), TEST_DIGEST=expected),
         )
         if error is None:
-            if result.returncode or any(str(slot / "bin" / name) not in result.stdout
-                                        for name in ("kamotsu.exe", "makotoc.exe")):
-                raise AssertionError(result)
+            # Hosted runners can expose an 8.3 TEMP path while Get-Command
+            # prints the long names. Check both resolved programs in order.
+            paths = [Path(line) for line in result.stdout.splitlines()[-2:]]
+            wanted = [slot / "bin" / name for name in ("kamotsu.exe", "makotoc.exe")]
+            if result.returncode or len(paths) != len(wanted) or any(
+                not path.is_absolute() or not path.is_file()
+                or path.resolve(strict=True) != expected.resolve(strict=True)
+                for path, expected in zip(paths, wanted)
+            ):
+                raise AssertionError(f"expected installed commands {wanted}, got {result}")
         elif not result.returncode or error not in result.stderr:
             raise AssertionError(result)
         if list(prefix.glob(".install-*")):

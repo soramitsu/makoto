@@ -262,8 +262,16 @@ def smoke_release(dist, check_registry=False):
         manifest.write_text(original_manifest)
         stale_script.unlink()
 
+        # A valid program still needs a review for an ordinary release.
+        result = subprocess.run(
+            [bin_dir / "kamotsu", "build", "--release"], cwd=project, env=env, text=True, capture_output=True,
+        )
+        if result.returncode != 1 or "error[O0915]" not in result.stderr or (project / "target/release").exists():
+            raise AssertionError(f"expected a refusal without specification review: {result}")
+
+        # The local rehearsal must reach the proof checks without reviewer inputs.
         commands = [
-            ("kamotsu", "check"), ("kamotsu", "build"), ("kamotsu", "build", "--release"),
+            ("kamotsu", "check"), ("kamotsu", "build"), ("kamotsu", "build", "--release", "--unreviewed"),
             ("kamotsu", "run"), ("kamotsu", "test"), ("kamotsu", "test", "--native"),
             ("makotoc", "check"), ("makotoc", "emit-core"), ("makotoc", "emit-c"),
             ("makotoc", "emit-c", "--release"), ("makotoc", "run"),
