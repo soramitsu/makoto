@@ -41,6 +41,10 @@ and Winsock. Windows supplies the loader, system DLLs and services.
   `BCryptGenRandom`. TLS and crypto operations select the separate provider.
 - Arguments and the immutable environment snapshot use UTF-8. Environment
   names match byte for byte. Windows drive pseudo-variables are omitted.
+  In `kamotsu test --native`, the interpreter and the executable see the
+  same empty arguments and environment unless `--world` supplies them.
+  This keeps the case selector and Windows-provided process variables
+  out of tests. Normal programs read their own process inputs.
   Time operations use the Windows system clock and monotonic tick count.
 
 ## Reproduce on each native host

@@ -58,6 +58,29 @@ fn environment_release_verifies_and_reads_only_the_child_environment() {
 fn snapshot_examples_run_natively_without_skipping_owned_values() {
     require(&[&NATIVE_RELEASE_TOOLS]);
     let dir = fixture_copy(PACKAGE);
+    #[cfg(windows)]
+    {
+        // A harness selector and Windows' process architecture are not
+        // inputs to the interpreter. Compare the direct calls as well as
+        // the four snapshot examples, including their exact output bytes.
+        let root = dir.path();
+        edit(&root.join("Kamotsu.toml"), "env = true", "env = true\nio = true");
+        let path = root.join("src/main.mkt");
+        let mut source = fs::read_to_string(&path).unwrap();
+        source.push_str(r#"
+#[test]
+fn process_inputs() uses env, io {
+    let mut bytes: [u8; 16] = [0u8; 16];
+    let a = os_arg(1, &mut bytes);
+    let b = os_env_get(b"PROCESSOR_ARCHITECTURE", &mut bytes);
+    print_int(a);
+    println();
+    print_int(b);
+    print_bytes(&bytes);
+}
+"#);
+        fs::write(path, source).unwrap();
+    }
     let mut args = vec!["test", "--native"];
     let mut modes = vec!["native"];
     if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
@@ -66,6 +89,10 @@ fn snapshot_examples_run_natively_without_skipping_owned_values() {
     }
     let run = k(dir.path(), &args);
     assert_eq!(run.code, 0, "{}", run.summary());
+    #[cfg(windows)]
+    assert!(run.messages.iter().any(|m| m["kind"] == "test" && m["mode"] == "native"
+        && m["name"] == "main::process_inputs" && m["passed"] == true && m["skipped"] == false),
+        "{}", run.summary());
     for mode in modes {
         let native: Vec<_> = run.messages.iter()
             .filter(|m| m["kind"] == "example" && m["mode"] == mode)
