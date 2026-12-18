@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import tempfile
 
+import accumulator
 import flow_controls
 import inventory
 import production
@@ -27,7 +28,8 @@ Effects Host Package Production Addition
 Interpreted Table Scheduled Spawn SchemaSyntax Schema Binders Masks Scalar ScalarTable
 FlowCore FlowTerms FlowGen FlowDecode FlowExec FlowFamily FlowWP FlowShape
 FlowSound FlowComplete FlowPath FlowJoin FlowCut FlowFrame FlowCall FlowLoop
-FlowTrace FlowScope FlowRelease FlowLink""".split()
+FlowTrace FlowScope FlowRelease FlowLink
+FlowTriple FlowModel FlowStatic FlowSteps FlowIteration FlowEntry FlowCompose FlowGeneral""".split()
 CHECKED = """run_safe terminates Terminates.completes sound Forward.exact_wp Forward.exact
 Forward.sound Join.join Join.distinct Join.continuation
 Cuts.intersection Cuts.history Cuts.allocated Cuts.increasing Cuts.distinct Cuts.entry
@@ -108,9 +110,18 @@ Bridge.Emit.learn_scoped Bridge.Emit.run_scoped Bridge.Matches.procedure
 Bridge.Emit.reached_join Bridge.Emit.reached_head
 Bridge.shape Bridge.sufficient Bridge.complete Bridge.Matches.unique Bridge.generated_iff
 Bridge.from_bytes Bridge.Checked.exact Bridge.Checked.returns Bridge.observed_valid
-Bridge.observed_checked Bridge.observed_table Bridge.observed_result""".split()
+Bridge.observed_checked Bridge.observed_general Bridge.observed_table Bridge.observed_result
+Bridge.Emit.refresh Bridge.Total.Triple.mono Bridge.Total.Triple.mono_run
+Bridge.Total.seq Bridge.Total.choose Bridge.Total.brk Bridge.Total.cont Bridge.Total.loop
+Bridge.Total.simple Bridge.Total.call Bridge.Total.Same.set Bridge.Total.tested Bridge.Total.guarded
+Bridge.Total.allowed_proc Bridge.Total.default_allowed Bridge.Total.local_rejected
+Bridge.Total.overwrite_rejected Bridge.Total.write_value Bridge.Total.models_skip
+Bridge.Total.models_put Bridge.Total.models_binary Bridge.Total.models_check Bridge.Total.models_ret
+Bridge.Total.models_loop Bridge.Total.initialize_path Bridge.Total.models_call
+Bridge.Total.models_seq Bridge.Total.models_branch Bridge.Total.models Bridge.Total.verified
+Bridge.Total.correct Bridge.Total.released Bridge.Total.decoded""".split() + accumulator.NAMES
 CONTROLS = """Production.commuted_correct Production.repeated_wrong Production.weakened_wrong
-Straight.changed_refused Straight.changed_false""".split() + flow_controls.NAMES
+Straight.changed_refused Straight.changed_false""".split() + flow_controls.NAMES + accumulator.CONTROLS
 
 
 def replay(directory, name):
@@ -163,6 +174,7 @@ def check(directory, args):
     replay(directory, "Observed")
     replay(directory, "ScalarObserved")
     replay(directory, "FlowObserved")
+    replay(directory, "Accumulator")
     if args.controls:
         replay(directory, "FlowControls")
     for name in (["Release", "Mutations"] if args.controls else ["Release"]):
@@ -173,7 +185,7 @@ def check(directory, args):
     # every conclusion into the observation and the imported definitions.
     imports = ["AxiomCheck", "Examples", "Cuts", "Expressions", "Ghost", "Switch", "Spawn",
                "Allocations", "Loans", "Locks", "Environment", "HostTable", "Sync",
-               "Binders", "Masks", "ScalarObserved", "FlowLink",
+               "Binders", "Masks", "ScalarObserved", "Accumulator",
                "FlowControls" if args.controls else "FlowObserved",
                "Mutations" if args.controls else "Release"]
     audit = "".join(f"import {module}\n" for module in imports)

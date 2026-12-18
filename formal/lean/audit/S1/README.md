@@ -2,11 +2,13 @@
 
 [Package.sound](Package.lean) proves `AllGoals core → Correct core` for
 finite tables of interpreted functions and contracts. [Schema.lean](Schema.lean)
-projects canonical Core bytes into typed syntax. Three proofs connect programs
+projects canonical Core bytes into typed syntax. Four proofs connect programs
 from the compiler to the execution model. [Release.lean](Release.lean)
 checks an addition family through scheduled execution. [ScalarTable.lean](ScalarTable.lean)
 checks whole tables of straight-line arithmetic functions. [FlowRelease.lean](FlowRelease.lean)
-checks a countdown loop with a conditional call. This is a
+checks a countdown loop with a conditional call. [FlowGeneral.lean](FlowGeneral.lean)
+proves total correctness for tables of procedures in the supported word
+fragment, including a separate accumulator program. This is a
 maintainer audit. It does not raise the assurance stage of a release.
 
 ## Reproduce
@@ -26,7 +28,7 @@ python3 -B formal/lean/audit/S1/check.py --release --controls --kamotsu target/r
 
 `--release` selects the Rust build for the observer. Without `--kamotsu`,
 the command still observes the compiler and runs the Lean checks, but skips
-native releases. Without `--controls`, it observes the three original programs
+native releases. Without `--controls`, it observes the four original programs
 and skips their source mutations.
 The script builds all Lean modules in a new temporary directory, replays each
 with `leanchecker` and audits the transitive dependencies of the named
@@ -114,7 +116,7 @@ The validator still supplies typing, ownership and full scope checks.
 The [corpus check](SchemaCorpus.lean) exercises the same decoder in the
 Lean VM on eight digest-pinned Core files, including the Norito golden.
 Their 228 function records, 95 specification functions and seven lemmas
-measure syntax coverage only. The kernel checks the three release proofs
+measure syntax coverage only. The kernel checks the four release proofs
 separately.
 
 ### Checked addition and scheduled execution
@@ -194,20 +196,23 @@ every statement. [FlowTrace](FlowTrace.lean) recovers each procedure's
 goals from the site-sorted inventory. Validity passes back through sequences,
 both arms, the head and body of a loop, and calls.
 
-Several steps have proofs for arbitrary inputs in this fragment.
+The general theorem composes the following steps.
 
 * [FlowScope](FlowScope.lean) checks both arms even if one is unreachable.
   [FlowJoin](FlowJoin.lean) reindexes the right arm's declarations, drops
   one-sided definitions and checks the equations selecting the final
   versions. The [link to decoded procedures](FlowLink.lean) checks statement
-  sites and uses the evaluated guard to select the reached arm. It still
-  requires that arm's output valuation.
+  sites and uses the evaluated guard to select the reached arm.
+  [FlowCompose](FlowCompose.lean) obtains its output valuation by applying
+  the induction hypothesis to that arm.
 * [FlowFrame](FlowFrame.lean) derives initialization, frame preservation
   and slot typing for resumed executions. [FlowCut](FlowCut.lean) keeps
   the old binder values and refreshes the initialized, written slots.
   [FlowLoop](FlowLoop.lean) uses preservation before descent and checks
-  the saved measure against the old valuation. At a reached head after
-  one or more rounds, the transfer requires the invariant to hold.
+  the saved measure against the old valuation. [FlowIteration](FlowIteration.lean)
+  proves the invariant at the first head and after each reached back edge.
+  On the false edge it keeps the state after the test, including any
+  assignments made in the loop head.
 * [FlowCall](FlowCall.lean) substitutes arguments in formal order, derives
   the callee's precondition from the incoming facts and extends the valuation
   for every result allowed by its postcondition.
@@ -237,13 +242,42 @@ check requires exactly those goals to remain open.
 | Allow seed 101 | Invariant entry |
 | Subtract two under the original contract | Overflow and callee postcondition |
 
+### General control flow over private word procedures
+
+[FlowGeneral](FlowGeneral.lean) proves `Total.released` for any table
+projected from canonical bytes by `decodeFlow`. It requires the executable
+[static checks](FlowStatic.lean), successful reconstruction of the full
+inventory, and validity of every raw goal. [FlowEntry](FlowEntry.lean)
+constructs the first valuation from admitted arguments. [FlowSteps](FlowSteps.lean)
+checks each read, write, assertion and return. [FlowTriple](FlowTriple.lean)
+composes execution proofs covering every finite prefix and termination.
+Structural induction covers nested statements. Induction on the procedure
+index supplies the actual execution of each callee. The result covers all
+procedures, including those never reached from the empty unit entry point.
+
+The fragment permits unsigned 32-bit value arguments and results, checked
+addition, subtraction and multiplication, comparisons, assignments,
+assertions, conditional branches, loops ranked by a register and calls to
+lower-index procedures. Both arms must return or both must fall through.
+Loops have a normal head and a normal back edge. Contracts read parameters
+and the result, with mathematical arithmetic and conjunction. Calls cannot
+overwrite the parameters used for the entry snapshot.
+
+The [accumulator](accumulate/main.mkt) has a two-argument callee and two
+modified loop variables. Its [audit](accumulator.py) derives the table
+directly from the observed Core bytes. It checks all nine goals and proves
+that every unsigned 32-bit input terminates with that same value. Changing
+the increment in the call from one to zero violates preservation at seed
+two. The control checks the changed inventory and rejects reuse of the old
+one. The countdown uses the same general theorem as well as its separate
+equivalence proof.
+
 ## Remaining boundary
 
 [Inventory](inventory.py) detects changes to constructor names and contract
 availability. Its counts measure vocabulary. Semantic correspondence still
 requires the validator's typing, ownership and effect checks, an interpretation
-of the remaining decoded programs and contracts, a proof composing these
-transfer results for general decoded control flow, a proof relating the Rust
+of the remaining decoded programs and contracts, a proof relating the Rust
 version allocator, joins, loop masks and rule order to the model, and checks
 for the production intrinsic and host adapters. Host reply restrictions are
 runtime assumptions. Task handle discipline and the full runtime scheduler

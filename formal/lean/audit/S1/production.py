@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 
+import accumulator
 import flow_controls
 import flow_terms
 import host_table
@@ -42,7 +43,7 @@ end MakotoPkg
 SYNTAX = re.compile(r"(?:[0-9]|[ ()+,=:∀≤→∧¬\n]|x0_x|x0_y|t0_0|h[1-5]|Int)+")
 
 
-def observe(exe, work, implementation, specification, *, scalar=False, flow=False):
+def observe(exe, work, implementation, specification, *, scalar=False, flow=False, flow_count=7):
     (work / "main.mkt").write_bytes(implementation)
     (work / "main.spec.mkt").write_bytes(specification)
     subprocess.run([exe, work, work, *(["--flow"] if flow else [])], check=True)
@@ -58,7 +59,7 @@ def observe(exe, work, implementation, specification, *, scalar=False, flow=Fals
     # Only the addition fixture includes actual types in the generated
     # source. For scalar tables the statements are escaped strings.
     if flow:
-        if len(rows) != 7:
+        if len(rows) != flow_count:
             raise ValueError("unexpected control flow theorem inventory")
     elif scalar:
         if len(rows) != 33:
@@ -348,7 +349,7 @@ def flow_table(exe, work, directory, controls, kamotsu):
         raise ValueError("unexpected control flow Core identity")
     if kamotsu is not None:
         verify_release(kamotsu, raw, info, sources=(src, spec))
-    text = f"""import FlowRelease
+    text = f"""import FlowGeneral
 namespace Makoto.S1.Bridge
 open NativeProof.CoreJson Windows
 set_option maxRecDepth 50000
@@ -370,6 +371,11 @@ theorem observed_valid : Valid observed.goals := by
 
 theorem observed_checked : Checked flowBytes observed config :=
   from_bytes encoded recovered (by simp [Config.safe,config,wf]) exactTerms printed observed_valid
+
+theorem observed_general :
+    ∀ ds, CoreBytes.Projected flowBytes decodeFlow ds → Correct (program ds) :=
+  Total.released observed_checked.source Total.default_allowed
+    observed_checked.matchesGoals observed_valid
 
 theorem observed_table :
     ∃ p, CoreBytes.Projected flowBytes Schema.decode p ∧
@@ -448,4 +454,5 @@ end {label}
         (directory / "Observed.lean").write_bytes(text.encode("utf-8"))
         scalar_table(exe, work, directory, controls, kamotsu)
         flow_table(exe, work, directory, controls, kamotsu)
+        accumulator.generate(directory, exe, work, controls, kamotsu)
     print(f"Observed {info['core']} and {len(info['goals'])} ordered rules-2 statements", flush=True)

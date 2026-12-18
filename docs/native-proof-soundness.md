@@ -38,8 +38,12 @@ The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
    The [countdown proof](../formal/lean/audit/S1/FlowRelease.lean) relates
    seven ordered goals to the forward conditions for a loop with a guarded
    call. For the observed program, every admitted seed terminates with
-   result zero. Across the three fixtures, the compiler and native release
-   gate accept five source variants and reject eleven.
+   result zero. [Total.released](../formal/lean/audit/S1/FlowGeneral.lean)
+   proves total correctness for every decoded private word table passing
+   the static checks and matching a valid inventory. The accumulator uses
+   this theorem over the full unsigned 32-bit input range. Across the
+   four fixtures, the compiler and native release gate accept six source
+   variants and reject twelve.
 3. The [observer](../formal/lean/audit/S1/production.rs) and
    [release comparisons](../formal/lean/audit/S1/production.py) still mediate
    between the installed tools and the checked objects. A general proof
@@ -56,10 +60,11 @@ The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
    initialization from structural paths given the primitive effects.
    For the private word fragment, [FlowFrame](../formal/lean/audit/S1/FlowFrame.lean)
    checks the written roots over actual resumed executions.
-   [FlowLink](../formal/lean/audit/S1/FlowLink.lean) still requires a
-   realization of the selected arm and the invariant at reached heads.
-   Composing these steps for arbitrary decoded procedures and relating
-   them to Rust's implementation remains open. The constructor
+   [FlowCompose](../formal/lean/audit/S1/FlowCompose.lean) supplies the
+   selected arm's valuation and [FlowIteration](../formal/lean/audit/S1/FlowIteration.lean)
+   proves the invariant at reached heads. Explicit loop jumps, one-sided
+   exits, recursive calls and aliasing remain outside this fragment.
+   A universal correspondence with Rust remains open. The constructor
    inventory only detects drift. The audit makes no production promotion,
    machine-code refinement or change to the trust assigned to a profile.
 

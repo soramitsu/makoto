@@ -228,16 +228,17 @@ theorem loop_goals (done : run ds f (.loop site head test qs rank body) p = some
       run ds f body ((Cursor.mk h w).learn [.eq value (.bool true)]) = some (some back,z) ∧
       Proved z ∧ qs.mapM (expr back.vars none) = some invariants ∧
       expr back.vars none rank = some now ∧
-      Proved (backEdge ⟨back,z⟩ f site invariants old now).supply := by
+      Proved (backEdge ⟨back,z⟩ f site invariants old now).supply ∧
+      exit = some ((Cursor.mk h w).learn [.eq value (.bool false)]).path := by
   obtain ⟨entry,fresh,assumptions,old,h,w,value,back,z,invariants,now,
-    compiled,split,qsok,rankok,first,arg,last,next,after,_,rfl⟩ := loop_parts done
+    compiled,split,qsok,rankok,first,arg,last,next,after,eq,rfl⟩ := loop_parts done
   have zOk := prior_back ok
   have wOk := run_prior last zOk
   have eOk := run_prior first wOk
   simp only [Proved,Cursor.learn] at eOk
   rw [cut_raised split] at eOk
   exact ⟨entry,fresh,assumptions,old,h,w,value,back,z,invariants,now,
-    compiled,eOk,split,qsok,rankok,first,wOk,arg,last,zOk,next,after,ok⟩
+    compiled,eOk,split,qsok,rankok,first,wOk,arg,last,zOk,next,after,ok,eq⟩
 
 theorem checked_input {s : State} {ρ : Env}
     (done : run ds f (.loop site head test qs rank body) p = some (exit,u))

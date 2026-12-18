@@ -14,7 +14,7 @@ private theorem fits_bound {b : Bool} (ok : fits b v) : wf v := by
   · change v = 0 ∨ v = 1 at ok
     rcases ok with rfl|rfl <;> decide
 
-private theorem refresh (ready : Scoped p.path) (old : Realizes p.path s ρ)
+theorem refresh (ready : Scoped p.path) (old : Realizes p.path s ρ)
     {b : Bool} (slot : kind f i = some b) (typed : fits b v)
     (update : write p f i none = some q) :
     p.path.decls.length ≤ q.path.decls.length ∧ Scoped q.path ∧
