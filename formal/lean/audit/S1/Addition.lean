@@ -1,4 +1,5 @@
 import Instructions
+import Generator
 import Production
 
 /- The projection accepted by Production.decode has exactly two
@@ -9,7 +10,7 @@ namespace Makoto.S1.Production
 def entry (x y : Int) : Frame :=
   setSlot (setSlot (fun _ => none) 0 (some (.num .u32 x))) 1 (some (.num .u32 y))
 
-private def readArg (s : Frame) (i : Nat) :=
+def readArg (s : Frame) (i : Nat) :=
   match s i with
   | some (.scalar (.num .u32 n)) => n
   | _ => 0
@@ -44,7 +45,7 @@ theorem instruction_eval (p : Program) (x y : Int) :
         let w ← checked ⟨5,0⟩ .u32 (p.eval x y)
         pure (Value.scalar w,entry x y))
       pure (setSlot t 2 (some v))) := by
-    rcases p with ⟨l,r,n⟩
+    rcases p with ⟨l,r,n,_⟩
     cases l <;> cases r <;> rfl
   rw [calcStep, checked]
   by_cases h : wf (p.eval x y)
@@ -107,8 +108,16 @@ theorem exact_goals (p : Program) : AllGoals p ↔ Correct (program p) := by
     cases eq
     exact spec
 
+/-- The raw ordered statements and the general forward generator have
+different syntax. They impose equivalent conditions on this family. -/
+theorem forward_iff (p : Program) :
+    Valid (generate p) ↔ Forward.AllGoals (program p) :=
+  ⟨fun h => (Forward.exact _).mpr (lift_goals p ((valid_iff p).mp h)),
+   fun h => (valid_iff p).mpr ((exact_goals p).mpr (Forward.sound h))⟩
+
 theorem generator_correct (p : Program) :
     Valid (generate p) ↔ Correct (program p) :=
-  (valid_iff p).trans (exact_goals p)
+  ⟨fun h => Forward.sound ((forward_iff p).mp h),
+   fun h => (valid_iff p).mpr ((exact_goals p).mpr h)⟩
 
 end Makoto.S1.Production

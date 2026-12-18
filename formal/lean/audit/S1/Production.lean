@@ -12,6 +12,7 @@ structure Program where
   lhs : Bool
   rhs : Bool
   limit : Nat
+  limitFits : 5 ≤ limit
   deriving DecidableEq
 
 -- The first and second argument slots respectively.
@@ -69,6 +70,13 @@ private def stmt (site : Nat) (op : String) (data : J) :=
   J.obj [("kind", tag op data), ("site", .nat site)]
 private def copy (i : Nat) := tag "Copy" (.nat i)
 
+private def sealedExample (name outcome : String) (positive : Bool) : J :=
+  let literal := fun n => typed (tag "Int" (.str n)) uint
+  let input := fun n => J.obj [("after", .nil), ("before", literal n)]
+  .obj [("args", .arr [input "2", input "3"]), ("callee", .nat 5),
+        ("name", .obj [("module", .str "main"), ("name", .str name)]),
+        ("outcome", literal outcome), ("positive", .bool positive)]
+
 private def skeleton (p : Program) : J :=
   let sum := binary "Add" (liftWord (tag "Local" (.nat 0))) (liftWord (tag "Local" (.nat 1))) (.str "MathInt")
   let bound := typed (tag "Int" (.str (toString p.limit))) (.str "MathInt")
@@ -84,7 +92,8 @@ private def skeleton (p : Program) : J :=
               printFn "print_uint" "PrintUint" (some (tag "Int" (.str "U64"))),
               printFn "print_bool" "PrintBool" (some (.str "Bool")),
               printFn "print_str" "PrintStr" none, printFn "println" "Println" none, add, main]
-  .obj [("consts", .arr []), ("entry", .nat 6), ("examples", .arr []),
+  let examples := [sealedExample "@example1" "5" true, sealedExample "@example2" "6" false]
+  .obj [("consts", .arr []), ("entry", .nat 6), ("examples", .arr examples),
         ("files", .arr [.str "src/main.mkt", .str "src/main.spec.mkt"]), ("fns", .arr fns),
         ("lemmas", .arr []), ("package", .str "arith"), ("spec_fns", .arr []), ("types", .arr [])]
 
@@ -103,7 +112,9 @@ private def candidate (j : J) : Option Program := do
   let .arr [_,_,bound] ← field (← field (← field req "prop") "kind") "Binary" | none
   let .str limit ← field (← field bound "kind") "Int" | none
   let .nat n ← parse limit | none
-  return Program.mk (← slot (← field op "lhs")) (← slot (← field op "rhs")) n
+  if h : 5 ≤ n then
+    return Program.mk (← slot (← field op "lhs")) (← slot (← field op "rhs")) n h
+  else none
 
 def decode (j : J) : Option Program := do
   let p ← candidate j
@@ -136,6 +147,7 @@ inductive Fact where
   | le (x y : Expr)
   | eq (x y : Expr)
   | both (x y : Fact)
+  | neg (p : Fact)
   deriving DecidableEq
 
 structure Goal where
@@ -155,6 +167,7 @@ def Fact.holds (x y t : Int) : Fact → Prop
   | .le a b => a.eval x y t ≤ b.eval x y t
   | .eq a b => a.eval x y t = b.eval x y t
   | .both a b => a.holds x y t ∧ b.holds x y t
+  | .neg f => ¬ f.holds x y t
 
 def Goal.valid (g : Goal) : Prop :=
   ∀ x y t, (∀ h ∈ g.hyps, h.holds x y t) → g.claim.holds x y t
@@ -164,7 +177,7 @@ def Valid (goals : List Goal) : Prop := ∀ g ∈ goals, g.valid
 private def within (e : Expr) : Fact := .both (.le (.int 0) e) (.le e (.int 4294967295))
 private def useArg (slot : Bool) : Expr := .var (if slot then 1 else 0)
 
-def generate (p : Program) : List Goal :=
+private def symbolic (p : Program) : List Goal :=
   let x := Expr.var 0
   let y := Expr.var 1
   let t := Expr.var 2
@@ -175,17 +188,44 @@ def generate (p : Program) : List Goal :=
    ⟨"main::add#s1.postcondition.1", "postcondition", args ++ ["t0_0"],
     pre ++ [.eq t sum, within t], .eq t (.add x y)⟩]
 
+private def casesFor (p : Program) (id : String) (n : Nat) (positive : Bool) : List Goal :=
+  let x := Expr.int 2
+  let y := Expr.int 3
+  let t := Expr.int n
+  let post := Fact.eq t (.add x y)
+  let g := fun i f => Goal.mk ("main::@example" ++ id ++ "#d.example." ++ i) "example" [] [] f
+  [g "1" (.both (within x) (.both (within y) (within t))),
+   g "2" (.le (.add x y) (.int p.limit)),
+   g "3" (if positive then post else .neg post)]
+
+def generate (p : Program) : List Goal :=
+  symbolic p ++ casesFor p "1" 5 true ++ casesFor p "2" 6 false
+
 private theorem evalArg (slot : Bool) (x y t : Int) :
     (useArg slot).eval x y t = arg slot x y := by cases slot <;> rfl
 
 private theorem within_iff (e : Expr) (x y t : Int) :
     (within e).holds x y t ↔ wf (e.eval x y t) := by rfl
 
--- Sound for every supported pair of slots and every bound. In particular,
--- the result equation cannot enter the context of the overflow goal.
-theorem valid_iff (p : Program) : Valid (generate p) ↔ AllGoals p := by
-  simp [generate, Valid, Goal.valid, within_iff, Fact.holds, Expr.eval, evalArg,
+private theorem valid_symbolic (p : Program) : Valid (symbolic p) ↔ AllGoals p := by
+  simp [symbolic, Valid, Goal.valid, within_iff, Fact.holds, Expr.eval, evalArg,
         AllGoals, Pre, Post, Program.eval]
+
+private theorem valid_append (xs ys : List Goal) : Valid (xs ++ ys) ↔ Valid xs ∧ Valid ys := by
+  simp [Valid, or_imp, forall_and]
+
+-- Sound for every supported pair of slots and every bound that permits
+-- the two sealed examples. The result equation cannot enter the context
+-- of the overflow goal.
+theorem valid_iff (p : Program) : Valid (generate p) ↔ AllGoals p := by
+  have bound := p.limitFits
+  have pos : Valid (casesFor p "1" 5 true) := by
+    simp [Valid, casesFor, Goal.valid, within_iff, wf, Fact.holds, Expr.eval]
+    omega
+  have neg : Valid (casesFor p "2" 6 false) := by
+    simp [Valid, casesFor, Goal.valid, within_iff, wf, Fact.holds, Expr.eval]
+    omega
+  rw [generate, valid_append, valid_append, valid_symbolic, and_iff_left pos, and_iff_left neg]
 
 -- Independent spellings of the accepted Ukehi subset.
 private def Expr.render (names : List String) : Expr → String
@@ -197,12 +237,14 @@ private def Fact.render (names : List String) : Fact → String
   | .le a b => a.render names ++ " ≤ " ++ b.render names
   | .eq a b => a.render names ++ " = " ++ b.render names
   | .both a b => "(" ++ a.render names ++ ") ∧ (" ++ b.render names ++ ")"
+  | .neg f => "¬(" ++ f.render names ++ ")"
 
 def Goal.render (g : Goal) : String :=
   let vars := String.intercalate " " (g.binders.map fun v => "(" ++ v ++ " : Int)")
   let facts := String.join (g.hyps.zipIdx.map fun (h, i) =>
     "(h" ++ toString (i+1) ++ " : " ++ h.render g.binders ++ ") →\n  ")
-  "∀ " ++ vars ++ ",\n  " ++ facts ++ g.claim.render g.binders
+  let pre := if g.binders.isEmpty then "" else "∀ " ++ vars ++ ",\n  "
+  pre ++ facts ++ g.claim.render g.binders
 
 structure Inventory where
   rules : Nat

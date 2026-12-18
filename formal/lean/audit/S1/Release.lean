@@ -1,4 +1,5 @@
-import Addition
+import Scheduled
+import Table
 import Observed
 
 namespace Makoto.S1.Production
@@ -10,22 +11,38 @@ structure Certified (bytes : CoreBytes.Bytes) (inv : Inventory) : Prop where
   admitted : ∃ p, CoreBytes.Projected bytes decode p
   exactInventory : ∀ p, CoreBytes.Projected bytes decode p → inv = reconstruct p
   replay : Valid inv.goals
-  correct : ∀ p, CoreBytes.Projected bytes decode p → Correct (program p)
+  evaluation : Evaluates inv.goals
+  packageCorrect : ∀ p, CoreBytes.Projected bytes decode p → Package.Correct (table p)
+
+theorem Certified.correct {bytes : CoreBytes.Bytes} {inv : Inventory}
+    (cert : Certified bytes inv) (p : Program) (parsed : CoreBytes.Projected bytes decode p) :
+    Correct (program p) :=
+  (cert.packageCorrect p parsed).execution
 
 theorem certify {bytes : CoreBytes.Bytes} {inv : Inventory} {p : Program}
     (parsed : CoreBytes.Projected bytes decode p) (exactList : inv = reconstruct p)
     (checked : Valid inv.goals) : Certified bytes inv := by
-  refine ⟨⟨p,parsed⟩,?_,checked,?_⟩
+  refine ⟨⟨p,parsed⟩,?_,checked,(evaluated_iff _).mpr checked,?_⟩
   · intro q other
     cases parsed.unique other
     exact exactList
   · intro q other
     cases parsed.unique other
-    exact (exact_goals p).mp ((check exactList).mp checked)
+    apply Package.sound
+    apply (package_iff p).mp
+    rw [exactList] at checked
+    exact (evaluated_iff _).mpr checked
 
 theorem observed_correct : Certified raw inventory := by
   obtain ⟨p,h⟩ := admitted
   exact certify h (observed_obligations p h).1 observed_valid
+
+theorem observed_scheduled (p : Program) (parsed : CoreBytes.Projected raw decode p)
+    (x y : Int) (pre : Pre p x y) (v : Value) :
+    Stacks.Exits (program p) (Stacks.localDriver Frame Value)
+      (Stacks.start (program p) 5 (entry x y)) v ↔ v = .num .u32 (x+y) := by
+  apply scheduled_iff p _ x y pre
+  exact (valid_iff p).mpr (observed p parsed)
 
 theorem observed_run (p : Program) (parsed : CoreBytes.Projected raw decode p)
     (x y : Int) (pre : Pre p x y) :

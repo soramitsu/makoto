@@ -55,7 +55,7 @@ def stable (loans : List Loan) : Bool :=
     | _ => true
 
 def read (s : Frame) (l : Loan) : Option Value := do
-  let v ← view s l.place
+  let v ← readView s l.place
   guard (!l.exclusive || (v.replace v.value).isSome)
   if l.asSlice then return .array (← v.value.elems)
   return v.value
@@ -361,5 +361,43 @@ theorem two_ranges {out : Frame} (source : s root = some (.array xs))
     · exact (hb.at_index k hit').trans (afterA.at_index k hit').symm
     exact (hb.outside k hit').trans (untouched k hit hit').symm
   rw [commute]
+
+-- Computed controls. Slots 1 and 5 are different names for the same index.
+private def sample : Frame
+  | 0 => some (.array [.unit, .unit, .unit, .unit])
+  | 1 => some (.num .usize 0)
+  | 2 => some (.num .usize 2)
+  | 3 => some (.num .usize 4)
+  | 4 => some (.num .usize 1)
+  | 5 => some (.num .usize 0)
+  | 6 => some (.shared .unit)
+  | 7 => some (.vector [.unit, .unit] 8)
+  | _ => none
+
+private def blank : Frame := fun _ => none
+private def first : Loan := (⟨1,2,0,2⟩ : Range).loan 0 0
+private def last : Loan := (⟨2,3,2,4⟩ : Range).loan 0 1
+private def probe (slot : Nat) (ex : Bool) : Loan := ⟨1, ⟨0, [.index slot]⟩, ex, false⟩
+private def x : Value := .num .u8 7
+private def y : Value := .num .u8 8
+
+example : (snapshot sample blank [first, last]).isSome = true := rfl
+example : snapshot sample blank [first, (⟨4,3,1,4⟩ : Range).loan 0 1] = none := rfl
+example : snapshot sample blank [first, probe 4 false] = none := rfl
+example : (snapshot sample blank [first, probe 2 true]).isSome = true := rfl
+example : snapshot sample blank [{probe 1 true with formal := 0}, probe 5 false] = none := rfl
+example : (snapshot sample blank [{probe 1 false with formal := 0}, probe 5 false]).isSome =
+    true := rfl
+example : snapshot sample blank [first, ⟨1, ⟨0, []⟩, false, false⟩] = none := rfl
+example : snapshot sample blank [first, ⟨1, ⟨2, []⟩, true, false⟩] = none := rfl
+example : snapshot sample blank [first, {last with formal := 0}] = none := rfl
+example : snapshot sample blank [⟨0, ⟨6, [.deref]⟩, true, false⟩] = none := rfl
+example : snapshot (setSlot sample 0 (some (.array [.unit, .vacant]))) blank [first] = none := rfl
+example : restore (setSlot blank 0 (some (.array [x]))) [first] sample = none := rfl
+example : restore blank [first] sample = none := rfl
+example : (write sample ⟨0, ⟨7, []⟩, true, true⟩ (.array [x, y])).bind (fun t => t 7) =
+    some (.vector [x, y] 8) := rfl
+example : (restore (setSlot (setSlot blank 0 (some (.array [x,x]))) 1 (some (.array [y,y])))
+    [first, last] sample).bind (fun t => t 0) = some (.array [x,x,y,y]) := rfl
 
 end Makoto.S1.Loans

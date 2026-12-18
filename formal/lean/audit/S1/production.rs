@@ -7,8 +7,12 @@ use ukehi::term::{Bid, Carrier, Op, Spelling, Term};
 // Never derive an occurrence from a printed name.
 fn term(t: &Term, ids: &[Bid]) -> Value {
     match t {
-        Term::Var(i) => json!(["var", ids.iter().position(|id| i == id).expect("free variable")]),
+        Term::Var(i) => json!([
+            "var",
+            ids.iter().position(|id| i == id).expect("free variable")
+        ]),
         Term::Int(n) => json!(["int", n.to_string()]),
+        Term::Not(t) => json!(["not", term(t, ids)]),
         Term::Infix(op, l, r) => {
             let name = match op {
                 Op::Add => "add",
@@ -33,7 +37,10 @@ fn main() {
     let checked = check_linked_package_as(
         LanguageProfile::V0_2,
         &files,
-        &Options { package: "arith".into(), granted: None },
+        &Options {
+            package: "arith".into(),
+            granted: None,
+        },
         &[],
     )
     .unwrap_or_else(|ds| panic!("{}", ds.render(&source_map(&files))));
@@ -66,5 +73,9 @@ fn main() {
         }));
     }
     let inventory = json!({"rules": obs.rules.number(), "core": p.digest().unwrap().to_string(), "goals": goals});
-    fs::write(out.join("inventory.json"), serde_json::to_vec(&inventory).unwrap()).unwrap();
+    fs::write(
+        out.join("inventory.json"),
+        serde_json::to_vec(&inventory).unwrap(),
+    )
+    .unwrap();
 }

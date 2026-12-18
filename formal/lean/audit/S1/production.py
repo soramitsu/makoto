@@ -1,8 +1,10 @@
 """Render a Lean witness from checked 0.2 Core, raw Ukehi terms and rule-2 statements."""
 
 import json
+import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -11,16 +13,29 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
 sys.path.insert(0, str(HERE.parent / "NativeProof"))
 sys.path.insert(0, str(ROOT / "formal/native/windows"))
+sys.path.insert(0, str(ROOT / "scripts"))
 try:
     from core_link import tree
     from linked_goals import observer, verified_statements
-    from receipt_identity import canonical, tagged
+    from receipt_identity import PROFILE_4, canonical, check as check_receipts, tagged
+    from service_releases import release_files, snapshot
 finally:
-    del sys.path[:2]
+    del sys.path[:3]
+
+# No package declarations participate in these goals.
+DEFINITIONS = """import Makoto.Prelude
+import Makoto.Proof.Termination
+
+namespace MakotoPkg
+noncomputable section
+
+end
+end MakotoPkg
+"""
 
 # Only the checked arithmetic vocabulary may be inserted as theorem types.
 # Lean additionally reconstructs the complete spelling from the projection.
-SYNTAX = re.compile(r"(?:[0-9]+|[ ()+,=:∀≤→∧\n]|x0_x|x0_y|t0_0|h[1-5]|Int)+")
+SYNTAX = re.compile(r"(?:[0-9]|[ ()+,=:∀≤→∧¬\n]|x0_x|x0_y|t0_0|h[1-5]|Int)+")
 
 
 def observe(exe, work, implementation, specification):
@@ -33,10 +48,89 @@ def observe(exe, work, implementation, specification):
             or info["rules"] != 2):
         raise ValueError("unexpected Core bytes or rule version")
     rows = [(g["id"], g["digest"], g["statement"]) for g in info["goals"]]
-    verified_statements((work / "definitions.txt").read_text(encoding="utf-8"), rows)
-    if len(rows) != 2 or not all(SYNTAX.fullmatch(statement) for _, _, statement in rows):
+    if (work / "definitions.txt").read_bytes() != DEFINITIONS.encode():
+        raise ValueError("unexpected package definitions")
+    verified_statements(DEFINITIONS, rows)
+    if len(rows) != 8 or not all(SYNTAX.fullmatch(statement) for _, _, statement in rows):
         raise ValueError("unexpected theorem inventory or syntax")
     return raw, info
+
+
+def verify_release(kamotsu: Path, raw: bytes, info: dict, *, sources=None, open_count=0):
+    """Check cold native builds and verifier results, or a control's expected open goals."""
+    tool = kamotsu.resolve(strict=True)
+    goals = info["goals"]
+    count = len(goals)
+    source = {"definitions": DEFINITIONS, "statements": [(g["id"], g["statement"]) for g in goals]}
+    expected = [(g["id"], g["class"], g["digest"]) for g in goals]
+    with tempfile.TemporaryDirectory(prefix="s1-release-") as tmp:
+        work = Path(tmp)
+        env = {**os.environ, "PATH": str(work / "empty"), "ELAN_HOME": str(work / "absent"),
+               "KAMOTSU_EVIDENCE_CACHE": "off", "KAMOTSU_JOBS": "2"}
+
+        def run(pkg, *args, status=0):
+            proc = subprocess.run([tool, "--message-format", "json", *args], cwd=pkg,
+                                  env=env, input=b"", capture_output=True)
+            if proc.returncode != status:
+                raise RuntimeError(f"kamotsu {args}: {(proc.stdout + proc.stderr)[-2000:]!r}")
+            return [json.loads(line) for line in proc.stdout.splitlines()]
+
+        def only(records, kind):
+            row, = [r for r in records if r["kind"] == kind]
+            return row
+
+        baseline = None
+        for mode in ("ordinary", "locked"):
+            pkg = work / mode
+            shutil.copytree(HERE / "fixture", pkg, ignore=shutil.ignore_patterns("target", "Kamotsu.lock"))
+            if sources is not None:
+                (pkg / "src/main.mkt").write_bytes(sources[0])
+                (pkg / "src/main.spec.mkt").write_bytes(sources[1])
+            flags = []
+            if baseline is not None:
+                (pkg / "Kamotsu.lock").write_bytes(baseline["Kamotsu.lock"])
+                flags = ["--locked"]
+            records = run(pkg, "build", "--release", "--unreviewed", *flags, status=int(open_count > 0))
+            cache = only(records, "witness-cache")
+            if (cache["searches"] != count or cache["replays"] != count - open_count
+                    or cache["cache_hits"] != 0 or cache["rejected"] != 0 or cache["profile"] != PROFILE_4):
+                raise ValueError(f"{mode} unexpected proof search or witness replay counts")
+            if open_count:
+                errors = [r for r in records if r["kind"] == "diagnostic" and r["severity"] == "error"]
+                missing = [r["message"].split("`")[1] for r in errors if r["code"] == "K0201"]
+                if (missing != [g["id"] for g in goals[:open_count]]
+                        or [r["code"] for r in errors] != ["K0201"] * open_count + ["K0301"]
+                        or any(r["kind"] == "release" for r in records)
+                        or (pkg / "target/release").exists()):
+                    raise ValueError("release did not fail for the expected open obligations")
+                print(f"Native release refused with open goals {missing}", flush=True)
+                return
+            built = only(records, "release")
+            directory, binary, cert = release_files(pkg, "arith", built)
+            ofuda = json.loads(cert.read_bytes())
+            rows = ofuda["obligations"]
+            if (built["obligations"] != count or built["reviewed"] is not False
+                    or ofuda["toolchain"]["saniwa_profile"] != PROFILE_4
+                    or ofuda["toolchain"]["ukehi_rules"] != info["rules"]
+                    or ofuda["core"] != info["core"] or ofuda["core"] != tagged("core", raw)
+                    or ofuda["package_policy"]["verdict"] != "pass"
+                    or ofuda["assumptions"] != []
+                    or ofuda["summary"] != {"assumed": 0, "open": 0, "proved": count, "total": count}
+                    or any(o["axioms"] or o["depends_on"] for o in rows)
+                    or [(o["id"], o["class"], o["goal"]) for o in rows] != expected):
+                raise ValueError(f"{mode} release differs from the observed obligations")
+            check_receipts(ofuda, source, lambda key: (cert.with_suffix(".evidence") / key).read_bytes())
+            verified = only(run(pkg, "verify", cert, binary, "--unreviewed"), "verify")
+            if (verified["outcome"] != "accepted" or verified["reviewed"] is not False
+                    or not (verified["ofuda"] == built["ofuda"] == tagged("ofuda", cert.read_bytes()))
+                    or not (verified["artifact"] == built["artifact"] == ofuda["artifact"]["digest"]
+                            == tagged("artifact", binary.read_bytes()))):
+                raise ValueError(f"{mode} verification did not accept these release bytes")
+            current = snapshot(pkg, directory)
+            if baseline is not None and current != baseline:
+                raise ValueError("locked rebuild changed the release bytes or lock")
+            baseline = current
+    print(f"Verified native {PROFILE_4} release, {count} receipts and identical locked rebuild", flush=True)
 
 
 def quote(text):
@@ -55,6 +149,8 @@ def term(t):
             return f"(.var {v})"
         case ["int", n] if re.fullmatch(r"0|[1-9][0-9]*", n):
             return f"(.int {n})"
+        case ["not", premise]:
+            return f"(.neg {term(premise)})"
         case [op, a, b] if op in ("add", "le", "eq", "and"):
             name = "both" if op == "and" else op
             return f"(.{name} {term(a)} {term(b)})"
@@ -72,10 +168,11 @@ def inventory(info):
 
 
 def observation(raw, info, left, right, limit):
+    examples = "\n".join(f"example : {g['statement']} := by decide +kernel" for g in info["goals"][2:])
     return f"""
 private def witness : J := {tree(json.loads(raw))}
 def raw : CoreBytes.Bytes := ({len(raw)}, 0x{raw[::-1].hex()})
-private def model : Program := ⟨{str(bool(left)).lower()}, {str(bool(right)).lower()}, {limit}⟩
+private def model : Program := ⟨{str(bool(left)).lower()}, {str(bool(right)).lower()}, {limit}, by decide⟩
 def inventory : Inventory := {inventory(info)}
 
 private theorem encoded : CoreBytes.encode 64 witness = some raw := by decide +kernel
@@ -89,11 +186,13 @@ theorem observed_obligations (p : Program) (h : CoreBytes.Projected raw decode p
     inventory = reconstruct p ∧ (Valid inventory.goals ↔ AllGoals p) := by
   cases h.unique projected
   exact ⟨expected, check expected⟩
+
+{examples}
 """
 
 
 def accepted(info):
-    overflow, post = (g["statement"] for g in info["goals"])
+    overflow, post = (g["statement"] for g in info["goals"][:2])
     return f"""
 private theorem overflow : {overflow} := by intros; omega
 
@@ -110,7 +209,7 @@ theorem observed (p : Program) (h : CoreBytes.Projected raw decode p) : AllGoals
 
 
 def rejected(info, wrong_operand):
-    overflow, post = (g["statement"] for g in info["goals"])
+    overflow, post = (g["statement"] for g in info["goals"][:2])
     y = 0 if wrong_operand else 1
     result = f"""
 private theorem overflow_false : ¬ ({overflow}) := by
@@ -165,7 +264,7 @@ example : decode ({tree(spec)}) = none := by core_refl
 """
 
 
-def generate(directory, release=False, controls=False, *, root=ROOT):
+def generate(directory, release=False, controls=False, *, root=ROOT, kamotsu=None):
     """Generate Observed.lean in the caller's isolated Lean build directory."""
     base = HERE / "fixture/src"
     src = (base / "main.mkt").read_bytes()
@@ -174,6 +273,8 @@ def generate(directory, release=False, controls=False, *, root=ROOT):
         work = Path(temp)
         exe = observer(work, HERE / "production.rs", release, execution=True, root=root)
         raw, info = observe(exe, work, src, spec)
+        if kamotsu is not None:
+            verify_release(kamotsu, raw, info)
         text = """import Production
 namespace Makoto.S1.Production
 open NativeProof.CoreJson Windows
@@ -184,13 +285,15 @@ set_option linter.unusedVariables false
         text += observation(raw, info, 0, 1, 4294967295) + accepted(info)
         if controls:
             text += changes(raw)
-            for label, left, right, bound in (
-                    ("Commuted", 1, 0, 4294967295),
-                    ("Repeated", 0, 0, 4294967295),
-                    ("Weakened", 0, 1, 4294967296)):
+            for label, left, right, bound, open_count in (
+                    ("Commuted", 1, 0, 4294967295, 0),
+                    ("Repeated", 0, 0, 4294967295, 2),
+                    ("Weakened", 0, 1, 4294967296, 1)):
                 candidate = src.replace(b"x + y", f"{'xy'[left]} + {'xy'[right]}".encode())
                 contract = spec.replace(b"4294967295", str(bound).encode())
                 altered, goals = observe(exe, work, candidate, contract)
+                if kamotsu is not None:
+                    verify_release(kamotsu, altered, goals, sources=(candidate, contract), open_count=open_count)
                 text += f"\nnamespace {label}\n" + observation(altered, goals, left, right, bound)
                 text += accepted(goals) if label == "Commuted" else rejected(goals, label == "Repeated")
                 text += f"""

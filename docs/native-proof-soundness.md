@@ -10,6 +10,37 @@ certificates below describe the profile-3 corpus. For either profile, the
 Rust statement generator and the link from each regenerated goal to the
 original source remain separate obligations.
 
+## Core 0.2 and rules 2
+
+The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
+
+1. For every finite interpreted function table with matching signatures
+   covering all callable indices, [Package.sound](../formal/lean/audit/S1/Package.lean)
+   derives correctness from the obligations. The [forward generator](../formal/lean/audit/S1/Generator.lean)
+   agrees with a structural verification condition for every continuation.
+   Reached assertions include finite prefixes of diverging executions.
+   Total functions require well-founded call and loop orders. The [scheduler](../formal/lean/audit/S1/Stacks.lean)
+   allows any interleaving under the stated primitive and result-type rules.
+   Valid handles and nonwaiting actions are additional progress premises.
+2. The [production projection](../formal/lean/audit/S1/Production.lean) checks
+   a closed Core shape with two variable operand slots and an input bound.
+   Lean reconstructs all ordered terms, hypotheses and statement spellings.
+   [Release.lean](../formal/lean/audit/S1/Release.lean) proves that the
+   observed bytes admit a unique projection and that all admitted inputs
+   terminate with the specified sum. The proof includes a concrete schedule.
+   The two accepted source variants and two rejected variants exercise the
+   actual compiler, evidence and negative diagnostics.
+3. The [observer](../formal/lean/audit/S1/production.rs) and
+   [release comparisons](../formal/lean/audit/S1/production.py) still mediate
+   between the installed tools and the checked objects. A general proof
+   requires a complete typed Core decoder, a correspondence proof for
+   Ukehi's symbolic execution and declarations, coverage of host and
+   synchronization operations, and a verified connection to each evidence
+   format. In particular, the join and loop proofs take the reaching edges,
+   initialization masks and modified roots as inputs. The constructor
+   inventory only detects drift. The audit makes no production promotion,
+   machine-code refinement or change to the trust assigned to a profile.
+
 ## Pure contract models under profile 4
 
 [Pure contract models](../kotowari/A3-native-linear.md#pure-contract-models)

@@ -19,6 +19,43 @@ before the verifier checks serialized evidence. The existing 0.1 manifests keep
 rules 1 and `makoto-linear/3`. [Evidence and bounds](../kotowari/A3-native-linear.md#5-profile-makoto-linear4-02)
 and [acceptance checklist](../examples/0.2/DEFINITION-OF-DONE.md) describe the scope.
 
+### S1 execution and obligation generation on 2026-12-18
+
+[Reproduction and scope](../formal/lean/audit/S1/README.md) for the
+[finite package theorem](../formal/lean/audit/S1/Package.lean) and
+[byte-bound addition proof](../formal/lean/audit/S1/Release.lean).
+Use the pinned Lean toolchain and Linux release tools in a frozen checkout
+with a separate Cargo target directory.
+
+```sh
+export RUSTUP_TOOLCHAIN=1.94.1 KAMOTSU_EVIDENCE_CACHE=off LEAN_NUM_THREADS=2
+cargo fetch --locked
+cargo build --release --locked --offline -p kamotsu
+python3 -B formal/lean/tests/check_tokens.py
+python3 -B formal/lean/audit/S1/check.py --release --controls --kamotsu target/release/kamotsu
+```
+
+With controls enabled, kernel replay passed and the audit checked the
+transitive assumptions of 116 named conclusions. The original fixture
+has 5,049 canonical Core bytes with identity
+`sha256:4d6ebcd353fb0f3bfb7a80681ac671fe9f5d79df6ae41d642330f8ae9404ecbc`.
+Both operand orders passed 8/8 obligations and independent verification of
+ordinary and locked releases. Doubling the first operand left
+`main::add#s0.overflow.1` and `main::add#s1.postcondition.1` open. Raising
+the limit by one left only the overflow goal open. Neither produced a release.
+The inventory rejected eight constructor and declaration changes. It tracks
+17 statement and 16 rvalue forms, with separate coverage for 17 heap operations
+of which 11 have declared contracts.
+
+**First open proof families.** Extend the decoded projection beyond this
+addition family to arbitrary function tables, types and specification terms.
+Prove how Rust obtains the guarded facts, version numbers, loop masks and
+ordered goals required by the interpreted generator. Discharge the remaining
+ownership, task-handle, host and intrinsic adapter premises. Connect accepted
+evidence to those proofs for arbitrary releases. The installed verifier
+continues to trust Ukehi at S0. The [independent audit](native-proof-soundness.md#core-02-and-rules-2)
+and [ARM64 inventory](arm64-qualification-inventory.md) track different claims.
+
 ### Linked contract models on 2026-12-18
 
 The [three linked exports](../libraries/studies/host-callers/README.md#modular-contract-verification)

@@ -1,0 +1,113 @@
+"""Check the rules-2 control proofs and reobserve the checked Core release."""
+
+import argparse
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+import inventory
+import production
+
+
+HERE = Path(__file__).resolve().parent
+LEAN = HERE.parents[1]
+SUPPORT = {
+    "Makoto.Prelude": LEAN / "Makoto/Prelude.lean",
+    "CoreJson": HERE.parent / "NativeProof/CoreJson.lean",
+    "CoreBytes": LEAN.parent / "native/windows/CoreBytes.lean",
+    "AxiomCheck": HERE.parent / "NativeProof/AxiomCheck.lean",
+}
+MODULES = """Control Rules Soundness Generator Join Cuts Examples Refinement Defined Expressions Ghost Words Values
+Instructions Switch Heap Allocations Loans Tasks Stacks Locks Package Production Addition
+Interpreted Table Scheduled Spawn""".split()
+CHECKED = """run_safe terminates Terminates.completes sound Forward.exact_wp Forward.exact
+Forward.sound Join.join Join.distinct Join.continuation
+Cuts.intersection Cuts.history Cuts.allocated Cuts.increasing Cuts.distinct Cuts.entry
+Cuts.backedge Cuts.cut Cuts.wp_cut Cuts.forward Cuts.Controls.countdown Cuts.Controls.stationary
+Examples.recursion Examples.decreasing Examples.prefix_rejected
+Refinement.valid_iff Refinement.call Refinement.transfer Refinement.lift Refinement.inherited
+Refinement.stronger_rejected Refinement.weaker_rejected Refinement.body_alone_insufficient
+Defined.emit_iff Defined.prefix_wd Defined.valid_iff Defined.on_return
+Defined.false_self Defined.false_premise Defined.measure_rejected Defined.arbitrary_final
+Defined.arbitrary_result Defined.ordered_valid
+Expressions.exact Expressions.prefix_eval Expressions.existential_control Ghost.sound Ghost.forward Ghost.ledger
+Ty.wrap_fits binary_domain Value.same_iff readView_allowed drop_frame drop_root drop_field
+move_consumes assign_frame splice_frame wp_instruction
+Switch.consumes Switch.unbound Switch.bound Switch.first_iff Switch.binding
+Switch.wp_switch Switch.forward_switch Switch.move_route Switch.malformed_rejected
+Heap.run_spec Heap.wp_sound Heap.framed Heap.tryAppend_spec Allocations.append_correct
+Loans.snapshot_reads Loans.restore_frame Loans.call_sound Loans.disjoint Loans.two_ranges
+Tasks.sound Tasks.no_fault Tasks.progress Tasks.stalled Tasks.Atomic.fetchAddWrap_step
+LockCall.sound Stacks.scheduler_goals Stacks.sound Stacks.exit Stacks.local_compatible
+Stacks.checked_step Production.scheduled_execution Production.scheduled_iff
+Spawn.goals Spawn.compatible Spawn.unrefined_rejected Spawn.refused Spawn.joined Spawn.outcomes
+Spawn.refusal_matters Production.decoded_shape Production.valid_iff Production.forward_iff
+Production.generator_correct Production.interprets Production.evaluated_iff
+Production.interpreted_correct Package.inventory Package.sound Production.package_iff
+Production.certify Production.observed_correct
+Production.observed_run Production.observed_scheduled""".split()
+CONTROLS = """Production.commuted_correct Production.repeated_wrong Production.weakened_wrong""".split()
+
+
+def replay(directory, name):
+    print(f"Checking {name}", flush=True)
+    env = dict(os.environ, LEAN_PATH=str(directory))
+    file = name.replace(".", "/")
+    flags = ["-DwarningAsError=true", "-s", "131072", "-j", "2"]
+    if name not in SUPPORT:
+        flags.append("-DautoImplicit=false")
+    subprocess.run(["lean", *flags, "-o", file + ".olean", file + ".lean"],
+                   cwd=directory, env=env, check=True)
+    subprocess.run(["leanchecker", name], cwd=directory, env=env, check=True)
+
+
+def check(directory, args):
+    for name, path in SUPPORT.items():
+        destination = directory / (name.replace(".", "/") + ".lean")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(path, destination)
+        replay(directory, name)
+    for name in MODULES:
+        shutil.copyfile(HERE / f"{name}.lean", directory / f"{name}.lean")
+        replay(directory, name)
+    production.generate(directory, args.release, args.controls, kamotsu=args.kamotsu)
+    replay(directory, "Observed")
+    for name in (["Release", "Mutations"] if args.controls else ["Release"]):
+        shutil.copyfile(HERE / f"{name}.lean", directory / f"{name}.lean")
+        replay(directory, name)
+
+    # Start in a fresh elaboration context. Follow the transitive closure of
+    # every conclusion into the observation and the imported definitions.
+    imports = ["AxiomCheck", "Examples", "Cuts", "Expressions", "Ghost", "Switch", "Spawn",
+               "Allocations", "Loans", "Locks",
+               "Mutations" if args.controls else "Release"]
+    names = CHECKED + (CONTROLS if args.controls else [])
+    audit = "".join(f"import {module}\n" for module in imports)
+    audit += "\nrun_cmd do\n" + "".join(
+        f"  checkNativeProofAxioms ``Makoto.S1.{name}\n" for name in names)
+    (directory / "Audit.lean").write_text(audit, encoding="utf-8")
+    replay(directory, "Audit")
+    print(f"Replayed all modules and audited the assumptions of {len(names)} conclusions.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--release", action="store_true", help="build the Rust observer in release mode")
+    parser.add_argument("--controls", action="store_true", help="check changed programs and inventories")
+    parser.add_argument("--kamotsu", type=Path, help="also verify and reproduce a native release")
+    args = parser.parse_args()
+    if args.kamotsu:
+        args.kamotsu = args.kamotsu.resolve(strict=True)
+    version = (LEAN / "lean-toolchain").read_text().strip().split(":v")[-1]
+    actual = subprocess.check_output(["lean", "--version"], text=True)
+    if not actual.startswith(f"Lean (version {version},"):
+        raise SystemExit(f"expected Lean {version}, found {actual.strip()}")
+    inventory.check(args.controls)
+    with tempfile.TemporaryDirectory(prefix="s1-replay-") as directory:
+        check(Path(directory), args)
+
+
+if __name__ == "__main__":
+    main()
