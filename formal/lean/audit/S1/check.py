@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import tempfile
 
+import flow_controls
 import inventory
 import production
 
@@ -23,7 +24,10 @@ SUPPORT = {
 MODULES = """Control Rules Soundness Generator Join Cuts Examples Refinement Defined Expressions Ghost Words Values
 Instructions Switch Heap Allocations Environment Loans Tasks Stacks Locks Sync
 Effects Host Package Production Addition
-Interpreted Table Scheduled Spawn SchemaSyntax Schema Binders Masks Scalar ScalarTable""".split()
+Interpreted Table Scheduled Spawn SchemaSyntax Schema Binders Masks Scalar ScalarTable
+FlowCore FlowTerms FlowGen FlowDecode FlowExec FlowFamily FlowWP FlowShape
+FlowSound FlowComplete FlowPath FlowJoin FlowCut FlowFrame FlowCall FlowLoop
+FlowTrace FlowScope FlowRelease FlowLink""".split()
 CHECKED = """run_safe terminates Terminates.completes sound Forward.exact_wp Forward.exact
 Forward.sound Join.join Join.distinct Join.continuation
 Cuts.intersection Cuts.history Cuts.allocated Cuts.increasing Cuts.distinct Cuts.entry
@@ -77,9 +81,36 @@ Masks.Controls.break_exit Masks.Controls.earlier_iteration
 eval_binary_copies Straight.Expr.stable Straight.Fact.stable Straight.previous
 Straight.step Straight.advance Straight.block Straight.establishes Straight.covered
 Straight.Expr.closed Straight.Fact.closed Straight.generated Straight.sound Straight.released
-Straight.from_bytes Straight.observed_valid Straight.observed_table""".split()
+Straight.from_bytes Straight.observed_valid Straight.observed_table
+Bridge.Inventory.rendered Bridge.coverage Bridge.item_at Bridge.procedure Bridge.externals
+Bridge.entry Bridge.call_bound Bridge.projected
+Bridge.wp_put Bridge.wp_binary Bridge.wp_branch Bridge.wp_call Bridge.wp_loop Bridge.wp_check
+Bridge.wp_seq Bridge.wp_ret Bridge.inv_reg_le Bridge.missing_read Bridge.overflow
+Bridge.prev_wp Bridge.drain_wp Bridge.obligations_wp Bridge.obligations_forward
+Bridge.obligations_correct Bridge.obligations_of_wp Bridge.obligations_iff
+Bridge.drain_total Bridge.drain_iff Bridge.bad_step
+Bridge.FitsAt.stable Bridge.Fits.stable Bridge.FitsAt.append Bridge.Fits.appendInt
+Bridge.Emit.Within.stable Bridge.Emit.Within.mono Bridge.Emit.Realizes.stable
+Bridge.Emit.shift_val Bridge.Emit.Within.shifted Bridge.Emit.merge_sound Bridge.Emit.merge_scoped
+Bridge.Emit.merge_prefix Bridge.Emit.merge_raised Bridge.Emit.merge_collision_control
+Bridge.Emit.cut_sound Bridge.Emit.Frame.trans Bridge.Emit.return_word Bridge.Emit.run_frame Bridge.Emit.round_frame
+Bridge.Emit.Rounds.frame Bridge.Emit.cut_reached Bridge.Emit.loop_last
+Bridge.Emit.expr_sound Bridge.Emit.expr_scoped Bridge.Emit.expr_list Bridge.Emit.expr_list_scoped
+Bridge.Emit.bundle_holds Bridge.Emit.bundle_prior Bridge.Emit.argument_value
+Bridge.Emit.argument_scoped Bridge.Emit.arguments_sound Bridge.Emit.invoke_prior
+Bridge.Emit.invoke_scoped Bridge.Emit.invoke_sound Bridge.Emit.invoke_wp Bridge.Emit.invoke_typed
+Bridge.Emit.CallControls.ordered Bridge.Emit.CallControls.swapped Bridge.Emit.Typed.actual
+Bridge.Emit.loop_entry Bridge.Emit.loop_head Bridge.Emit.loop_back
+Bridge.Emit.procedure_goals Bridge.Emit.run_prior Bridge.Emit.seq_parts Bridge.Emit.branch_parts
+Bridge.Emit.loop_parts Bridge.Emit.branch_goals Bridge.Emit.loop_goals Bridge.Emit.checked_input
+Bridge.Emit.call_goals Bridge.Emit.write_scope Bridge.Emit.cut_scope Bridge.Emit.guard_scoped
+Bridge.Emit.learn_scoped Bridge.Emit.run_scoped Bridge.Matches.procedure
+Bridge.Emit.reached_join Bridge.Emit.reached_head
+Bridge.shape Bridge.sufficient Bridge.complete Bridge.Matches.unique Bridge.generated_iff
+Bridge.from_bytes Bridge.Checked.exact Bridge.Checked.returns Bridge.observed_valid
+Bridge.observed_checked Bridge.observed_table Bridge.observed_result""".split()
 CONTROLS = """Production.commuted_correct Production.repeated_wrong Production.weakened_wrong
-Straight.changed_refused Straight.changed_false""".split()
+Straight.changed_refused Straight.changed_false""".split() + flow_controls.NAMES
 
 
 def replay(directory, name):
@@ -115,6 +146,9 @@ def corpus(directory):
 
 
 def check(directory, args):
+    names = CHECKED + (CONTROLS if args.controls else [])
+    if len(MODULES) != len(set(MODULES)) or len(names) != len(set(names)):
+        raise ValueError("duplicate S1 module or conclusion")
     for name, path in SUPPORT.items():
         destination = directory / (name.replace(".", "/") + ".lean")
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -128,6 +162,9 @@ def check(directory, args):
     replay(directory, "HostTable")
     replay(directory, "Observed")
     replay(directory, "ScalarObserved")
+    replay(directory, "FlowObserved")
+    if args.controls:
+        replay(directory, "FlowControls")
     for name in (["Release", "Mutations"] if args.controls else ["Release"]):
         shutil.copyfile(HERE / f"{name}.lean", directory / f"{name}.lean")
         replay(directory, name)
@@ -136,9 +173,9 @@ def check(directory, args):
     # every conclusion into the observation and the imported definitions.
     imports = ["AxiomCheck", "Examples", "Cuts", "Expressions", "Ghost", "Switch", "Spawn",
                "Allocations", "Loans", "Locks", "Environment", "HostTable", "Sync",
-               "Binders", "Masks", "ScalarObserved",
+               "Binders", "Masks", "ScalarObserved", "FlowLink",
+               "FlowControls" if args.controls else "FlowObserved",
                "Mutations" if args.controls else "Release"]
-    names = CHECKED + (CONTROLS if args.controls else [])
     audit = "".join(f"import {module}\n" for module in imports)
     audit += "".join(f"run_cmd checkNativeProofAxioms ``Makoto.S1.{name}\n" for name in names)
     (directory / "Audit.lean").write_text(audit, encoding="utf-8")

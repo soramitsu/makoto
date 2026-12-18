@@ -35,8 +35,11 @@ The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
    [Release.lean](../formal/lean/audit/S1/Release.lean) proves that the
    observed bytes admit a unique projection and that all admitted inputs
    terminate with the specified sum. The proof includes a concrete schedule.
-   The two fixtures together exercise three accepted source variants and
-   three rejected variants through the compiler and native release gate.
+   The [countdown proof](../formal/lean/audit/S1/FlowRelease.lean) relates
+   seven ordered goals to the forward conditions for a loop with a guarded
+   call. For the observed program, every admitted seed terminates with
+   result zero. Across the three fixtures, the compiler and native release
+   gate accept five source variants and reject eleven.
 3. The [observer](../formal/lean/audit/S1/production.rs) and
    [release comparisons](../formal/lean/audit/S1/production.py) still mediate
    between the installed tools and the checked objects. A general proof

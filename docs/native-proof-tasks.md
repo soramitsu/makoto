@@ -24,8 +24,9 @@ and [acceptance checklist](../examples/0.2/DEFINITION-OF-DONE.md) describe the s
 [Reproduction and scope](../formal/lean/audit/S1/README.md) for the
 [finite package theorem](../formal/lean/audit/S1/Package.lean),
 [typed Core projection](../formal/lean/audit/S1/Schema.lean),
-[arithmetic table proof](../formal/lean/audit/S1/ScalarTable.lean) and
-[byte-bound addition proof](../formal/lean/audit/S1/Release.lean).
+[arithmetic table proof](../formal/lean/audit/S1/ScalarTable.lean),
+[byte-bound addition proof](../formal/lean/audit/S1/Release.lean) and
+[countdown proof](../formal/lean/audit/S1/FlowRelease.lean).
 Use the pinned Lean toolchain and Linux release tools in a frozen checkout
 with a separate Cargo target directory.
 
@@ -42,7 +43,7 @@ target/release/kamotsu --package libraries/norito proof-coverage
 ```
 
 With controls enabled, kernel replay passed and the audit checked the
-transitive assumptions of 240 named conclusions. The original fixture
+transitive assumptions of 358 distinct conclusions. The original fixture
 has 5,049 canonical Core bytes with identity
 `sha256:4d6ebcd353fb0f3bfb7a80681ac671fe9f5d79df6ae41d642330f8ae9404ecbc`.
 Both operand orders passed 8/8 obligations and independent verification of
@@ -70,6 +71,16 @@ The Lean VM decoded all eight digest-pinned Core goldens, including the
 Norito golden, covering 228 function records, 95 specification functions
 and seven lemmas. This is a syntax regression only.
 
+The [flow fixture](../formal/lean/audit/S1/flow/main.mkt) has 6,930 canonical
+Core bytes and identity
+`sha256:c1b35f14422cd47126656a5078771edb2655ccda5946d54fa590492f69c73580`.
+The original program and a variant that subtracts two with a matching
+contract each passed 7/7 obligations, independent verification and an
+identical locked rebuild. Lean proves that `drain` in the original program
+terminates and returns zero for every seed from 0 through 100. Eight other
+source mutations left exactly nine false obligations open, each with a
+checked counterexample.
+
 Ukehi now intersects normal completion and all targeted continues for
 loop cuts, propagates outer jumps through nested loops, and consumes a
 moved switch input before processing the arms. [Masks](../formal/lean/audit/S1/Masks.lean)
@@ -80,8 +91,10 @@ acceptance fixtures and both signed Norito revisions. The separate pinned
 library replayed 2,804/2,804. The ignored tests require the historical
 Git objects in the three library repositories.
 
-**First open proof families.** Interpret the remaining decoded Core and
-specification forms, starting with branches, loops and calls. Prove how
+**First open proof families.** Extend the correspondence between generated
+goals and execution beyond the countdown family to arbitrary compositions
+of branches, loops and calls. Interpret the remaining decoded Core and
+specification forms. Prove how
 Rust obtains each guard, version, edge effect and ordered goal used in the
 join and loop models. Discharge the remaining
 ownership, task-handle, host and intrinsic adapter premises. Connect accepted

@@ -13,15 +13,35 @@ fn term(t: &Term, ids: &[Bid]) -> Value {
             ids.iter().position(|id| i == id).expect("free variable")
         ]),
         Term::Int(n) => json!(["int", n.to_string()]),
+        Term::True => json!(["truth", true]),
+        Term::False => json!(["truth", false]),
+        Term::BTrue => json!(["bool", true]),
+        Term::BFalse => json!(["bool", false]),
         Term::Not(t) => json!(["not", term(t, ids)]),
+        Term::BNot(t) => json!(["bnot", term(t, ids)]),
+        Term::Neg(t) => json!(["neg", term(t, ids)]),
+        Term::App(f, args) if matches!(**f, Term::Const("decide")) => {
+            let [a] = args.as_slice() else {
+                panic!("invalid decide arity");
+            };
+            json!(["decide", term(a, ids)])
+        }
+        Term::Ite(c, l, r) => json!(["ite", term(c, ids), term(l, ids), term(r, ids)]),
         Term::Infix(op, l, r) => {
             let name = match op {
                 Op::Add => "add",
                 Op::Sub => "sub",
                 Op::Mul => "mul",
                 Op::Eq => "eq",
+                Op::Ne => "ne",
+                Op::Lt => "lt",
                 Op::Le => "le",
+                Op::Gt => "gt",
+                Op::Ge => "ge",
                 Op::And => "and",
+                Op::Or => "or",
+                Op::Imp => "imp",
+                Op::Iff => "iff",
                 _ => panic!("unsupported operator {op:?}"),
             };
             json!([name, term(l, ids), term(r, ids)])
@@ -34,6 +54,12 @@ fn main() {
     let mut args = env::args_os().skip(1);
     let out = PathBuf::from(args.next().unwrap());
     let dir = PathBuf::from(args.next().unwrap());
+    let flow = match args.next() {
+        None => false,
+        Some(flag) if flag == "--flow" => true,
+        Some(flag) => panic!("unsupported observer argument {flag:?}"),
+    };
+    assert!(args.next().is_none());
     let records: Vec<_> = HostOp::ALL
         .iter()
         .map(|op| {
@@ -77,8 +103,13 @@ fn main() {
         assert_eq!(o.id, g.id);
         let mut ids = vec![];
         let mut names = vec![];
+        let mut carriers = vec![];
         for binder in &o.goal.binders {
-            assert_eq!(binder.carrier, Carrier::Int);
+            carriers.push(match binder.carrier {
+                Carrier::Int => "Int",
+                Carrier::Bool if flow => "Bool",
+                _ => panic!("unsupported binder carrier {:?}", binder.carrier),
+            });
             assert!(matches!(binder.bv.spelling, Spelling::Fixed(_)));
             assert!(!ids.contains(&binder.bv.id));
             ids.push(binder.bv.id);
@@ -86,7 +117,8 @@ fn main() {
         }
         let hypotheses: Vec<_> = o.goal.hyps.iter().map(|h| term(&h.term, &ids)).collect();
         goals.push(json!({
-            "id": o.id, "class": o.class.as_str(), "binders": names, "hyps": hypotheses,
+            "id": o.id, "class": o.class.as_str(), "binders": names, "carriers": carriers,
+            "hyps": hypotheses,
             "claim": term(&o.goal.claim, &ids), "statement": g.statement, "digest": g.digest.to_string(),
         }));
     }

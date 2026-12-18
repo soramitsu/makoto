@@ -2,10 +2,11 @@
 
 [Package.sound](Package.lean) proves `AllGoals core → Correct core` for
 finite tables of interpreted functions and contracts. [Schema.lean](Schema.lean)
-projects canonical Core bytes into typed syntax. Two proofs connect programs
+projects canonical Core bytes into typed syntax. Three proofs connect programs
 from the compiler to the execution model. [Release.lean](Release.lean)
 checks an addition family through scheduled execution. [ScalarTable.lean](ScalarTable.lean)
-checks whole tables of straight-line arithmetic functions. This is a
+checks whole tables of straight-line arithmetic functions. [FlowRelease.lean](FlowRelease.lean)
+checks a countdown loop with a conditional call. This is a
 maintainer audit. It does not raise the assurance stage of a release.
 
 ## Reproduce
@@ -25,7 +26,8 @@ python3 -B formal/lean/audit/S1/check.py --release --controls --kamotsu target/r
 
 `--release` selects the Rust build for the observer. Without `--kamotsu`,
 the command still observes the compiler and runs the Lean checks, but skips
-native releases. Without `--controls`, it observes only the original fixture.
+native releases. Without `--controls`, it observes the three original programs
+and skips their source mutations.
 The script builds all Lean modules in a new temporary directory, replays each
 with `leanchecker` and audits the transitive dependencies of the named
 conclusions. The allowed foundations are `propext`, `Classical.choice` and
@@ -173,6 +175,36 @@ trusting the search results. The native verifier independently accepts the
 release and its locked rebuild. Reusing the second input in place of the
 third in `combine` changes the reconstructed inventory. Lean refutes the
 second overflow goal. Native release also rejects the postcondition.
+
+### Countdown loop with a conditional call
+
+In the [flow fixture](flow/main.mkt), `drain` calls `prev` when its counter
+exceeds one and otherwise resets it to zero. [FlowDecode](FlowDecode.lean)
+recovers the table from Core. [FlowGen](FlowGen.lean) reconstructs the
+ordered goals, including Boolean branch conditions and the fresh call result.
+The seven checks cover subtraction overflow, both postconditions, invariant
+entry and preservation, termination and the call precondition.
+
+[FlowRelease](FlowRelease.lean) compares the raw goals and the lines of
+each printed statement. For the [countdown family](FlowFamily.lean) with
+bounded constants, `Bridge.generated_iff` proves that validity of the
+matching inventory is equivalent to the forward conditions. For the
+observed bytes, Lean proves termination and a unique result of zero for
+every seed from 0 through 100.
+
+[FlowLink](FlowLink.lean) also relates a decoded procedure's statement
+sites to its symbolic execution. At a branch, the proof uses a concrete
+execution of the taken arm and the symbolic scopes of both arms. At a
+loop head, it uses the [write set](FlowFrame.lean) of completed rounds
+and assumes the invariant holds in the reached state. Applying these
+local results to arbitrary procedure bodies remains open.
+
+The [controls](flow_controls.py) include a second valid program. It
+subtracts two, requires an input greater than one and changes the result
+contract accordingly. The negative cases change the call argument, reset value,
+exit test, subtraction or input bounds. Lean exhibits a counterexample for
+each of nine false goals across eight changed programs. The native release
+check requires exactly those goals to remain open.
 
 ## Remaining boundary
 

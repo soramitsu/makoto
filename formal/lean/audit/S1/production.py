@@ -9,6 +9,8 @@ import subprocess
 import sys
 import tempfile
 
+import flow_controls
+import flow_terms
 import host_table
 
 HERE = Path(__file__).resolve().parent
@@ -40,10 +42,10 @@ end MakotoPkg
 SYNTAX = re.compile(r"(?:[0-9]|[ ()+,=:∀≤→∧¬\n]|x0_x|x0_y|t0_0|h[1-5]|Int)+")
 
 
-def observe(exe, work, implementation, specification, *, scalar=False):
+def observe(exe, work, implementation, specification, *, scalar=False, flow=False):
     (work / "main.mkt").write_bytes(implementation)
     (work / "main.spec.mkt").write_bytes(specification)
-    subprocess.run([exe, work, work], check=True)
+    subprocess.run([exe, work, work, *(["--flow"] if flow else [])], check=True)
     raw = (work / "core.json").read_bytes()
     info = json.loads((work / "inventory.json").read_bytes())
     if (canonical(json.loads(raw)) != raw or info["core"] != tagged("core", raw)
@@ -55,7 +57,10 @@ def observe(exe, work, implementation, specification, *, scalar=False):
     verified_statements(DEFINITIONS, rows)
     # Only the addition fixture includes actual types in the generated
     # source. For scalar tables the statements are escaped strings.
-    if scalar:
+    if flow:
+        if len(rows) != 7:
+            raise ValueError("unexpected control flow theorem inventory")
+    elif scalar:
         if len(rows) != 33:
             raise ValueError("unexpected scalar theorem inventory")
     elif len(rows) != 8 or not all(SYNTAX.fullmatch(statement) for _, _, statement in rows):
@@ -335,6 +340,61 @@ theorem changed_false : ¬ Valid bad.goals := by
     print(f"Observed {info['core']} with {len(raw)} bytes and {len(info['goals'])} scalar goals", flush=True)
 
 
+def flow_table(exe, work, directory, controls, kamotsu):
+    src = (HERE / "flow/main.mkt").read_bytes()
+    spec = (HERE / "flow/main.spec.mkt").read_bytes()
+    raw, info = observe(exe, work, src, spec, flow=True)
+    if info["core"] != "sha256:c1b35f14422cd47126656a5078771edb2655ccda5946d54fa590492f69c73580":
+        raise ValueError("unexpected control flow Core identity")
+    if kamotsu is not None:
+        verify_release(kamotsu, raw, info, sources=(src, spec))
+    text = f"""import FlowRelease
+namespace Makoto.S1.Bridge
+open NativeProof.CoreJson Windows
+set_option maxRecDepth 50000
+set_option maxHeartbeats 100000000
+
+def config : Config := {{}}
+def flowBytes : CoreBytes.Bytes := ({len(raw)}, 0x{raw[::-1].hex()})
+private def witness : J := {tree(json.loads(raw))}
+def observed : Inventory := {flow_terms.inventory(info)}
+
+private theorem encoded : CoreBytes.encode 64 witness = some flowBytes := by decide +kernel
+private theorem recovered : decodeFlow witness = some (table config) := by core_refl
+private theorem exactTerms : emitted config = observed.goals := by core_refl
+private theorem printed : observed.wellFormed = true := by decide +kernel
+
+theorem observed_valid : Valid observed.goals := by
+  unfold observed
+  flow_valid
+
+theorem observed_checked : Checked flowBytes observed config :=
+  from_bytes encoded recovered (by simp [Config.safe,config,wf]) exactTerms printed observed_valid
+
+theorem observed_table :
+    ∃ p, CoreBytes.Projected flowBytes Schema.decode p ∧
+      ∀ q, CoreBytes.Projected flowBytes Schema.decode q →
+        ∃ t, interpret q = some t ∧ t.length = q.fns.length ∧ Matches t observed ∧
+          Forward.AllGoals (program t) ∧ Correct (program t) :=
+  observed_checked.exact
+
+theorem observed_result {{ds : Table}} (read : CoreBytes.Projected flowBytes decodeFlow ds)
+    (x : Int) (lo : 0 ≤ x) (hi : x ≤ 100) :
+    let p := program ds
+    Terminates p (p.lookup 6).body (initial [x]) ∧
+    (∃ t g, Run p (p.lookup 6).body (initial [x]) t (.ret 0) g ∧ g) ∧
+    ∀ v, (∃ t g, Run p (p.lookup 6).body (initial [x]) t (.ret v) g) ↔ v = 0 :=
+  observed_checked.returns read x ⟨lo,by omega⟩ hi
+
+end Makoto.S1.Bridge
+"""
+    (directory / "FlowObserved.lean").write_bytes(text.encode("utf-8"))
+    if controls:
+        flow_controls.generate(directory, exe, work, src, spec, kamotsu, info)
+    print(f"Observed {info['core']} with {len(raw)} bytes and {len(info['goals'])} control flow goals",
+          flush=True)
+
+
 def generate(directory, release=False, controls=False, *, root=ROOT, kamotsu=None):
     """Generate Observed.lean in the caller's isolated Lean build directory."""
     base = HERE / "fixture/src"
@@ -387,4 +447,5 @@ end {label}
         text += "\nend Makoto.S1.Production\n"
         (directory / "Observed.lean").write_bytes(text.encode("utf-8"))
         scalar_table(exe, work, directory, controls, kamotsu)
+        flow_table(exe, work, directory, controls, kamotsu)
     print(f"Observed {info['core']} and {len(info['goals'])} ordered rules-2 statements", flush=True)
