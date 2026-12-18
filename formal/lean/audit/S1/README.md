@@ -228,7 +228,8 @@ check requires exactly those goals to remain open.
 
 | Source edit | Open obligation |
 | --- | --- |
-| Pass zero to `prev` or raise its minimum to two | Call precondition |
+| Pass zero to `prev` | Call precondition |
+| Strengthen the precondition of `prev` from `x > 0` to `x > 2` | Call precondition |
 | Reset to one | Termination |
 | Reset to 101 | Invariant preservation |
 | Stop the loop at one | Caller postcondition |
