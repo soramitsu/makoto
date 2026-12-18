@@ -6,6 +6,8 @@
 //! resume another task, and come back later, all on one OS thread (ch. 05 §11.8). The
 //! scheduler is in `sched.rs`, the intrinsics of the 0.2 profile in `builtins.rs`.
 
+mod case_values;
+pub mod contract_cases;
 use crate::sched::{Sched, TaskMeta};
 use crate::spec_eval::{coerce_obligations, same_modulo_spans, spec_pattern_binds, Env, Evaluator, Memo, ResultValue, Stop};
 use crate::value::{
@@ -200,6 +202,9 @@ pub(crate) struct Machine<'p> {
     pub(crate) p: &'p Program,
     pub(crate) limits: Limits,
     pub(crate) check: bool,
+    /// Only set by the closed-test normalizer. Track successful visits to
+    /// direct assertions of this entry function, keyed by Core statement site.
+    reduction: Option<(FnId, BTreeMap<u32, u64>)>,
     out: Vec<u8>,
     err: Vec<u8>,
     input: Option<&'p mut (dyn Read + Send)>,
@@ -450,6 +455,7 @@ impl<'p> Machine<'p> {
             p,
             limits,
             check,
+            reduction: None,
             coverage,
             input: None,
             stream: None,
@@ -519,6 +525,19 @@ impl<'p> Machine<'p> {
 
     pub(crate) fn ev(&self) -> Evaluator<'p> {
         Evaluator::new(self.p, self.limits).with_memo(&self.memo)
+    }
+
+    /// The caller has validated Core and checked the entire static call graph
+    /// with `closed_test_assertions`. All other ghost code is erased.
+    pub(crate) fn reduce_test(p: &'p Program, test: FnId, limits: Limits) -> Option<crate::TestReduction> {
+        let mut machine = Self::with_options(p, limits, false, None, &RunOptions::default());
+        machine.reduction = Some((test, BTreeMap::new()));
+        let (Value::Unit, _) = machine.run_main(test, vec![]).ok()? else { return None };
+        if !machine.rec.conformance.is_empty() || machine.rec.dropped != 0 || machine.allocations != 0 || machine.sched.spawned != 0 {
+            return None;
+        }
+        let (_, visits) = machine.reduction?;
+        Some(crate::TestReduction { steps: machine.steps, visits })
     }
 
     /// Run function `fid` on parameter slots `params`; optionally check its `requires` at
@@ -810,7 +829,9 @@ impl<'p> Machine<'p> {
             return Ok(v.clone());
         }
         let Some(c) = self.p.consts.get(n as usize) else { return internal(format!("no constant {n}")) };
-        let v = match Evaluator::new(self.p, self.limits).eval(&Env::new(&[], None), &c.value) {
+        let evaluator = Evaluator::new(self.p, self.limits);
+        let mut evaluator = if self.reduction.is_some() { evaluator.strict() } else { evaluator };
+        let v = match evaluator.eval(&Env::new(&[], None), &c.value) {
             Ok(v) => v,
             Err(Stop::Unknown(r) | Stop::Domain { reason: r, .. }) => return internal(format!("constant {} cannot be evaluated: {r}", c.name)),
         };
@@ -1211,6 +1232,16 @@ impl<'p> Machine<'p> {
                 if self.check {
                     let mut bounds = Vec::new();
                     self.ghost(fr, s.site, s.span, k, &mut bounds)?;
+                } else if let Some((test, visits)) = &mut self.reduction {
+                    if *test == fr.fid {
+                        let GhostKind::Assert { prop, .. } = k else { return internal("unsupported closed test ghost") };
+                        let env = Env::new(&fr.slots, Some(&fr.entry));
+                        let mut evaluator = Evaluator::new(self.p, self.limits).strict();
+                        if !matches!(evaluator.truth(&env, prop), Ok(true)) {
+                            return Err(Abort::Inconclusive("closed test assertion did not reduce to true".into()));
+                        }
+                        *visits.entry(s.site.0).or_default() += 1;
+                    }
                 }
                 Ok(Step::Next)
             }

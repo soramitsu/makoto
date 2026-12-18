@@ -717,6 +717,9 @@ These extend §3. The validator code range is `E0920`–`E0939` (ch. 05 §11.7).
   `Deref` of `Shared` (`E0927`).
 - **Effects.** `effects` is sorted in `Effect` declaration order. §3's containment rule
   applies to the new effects, and to `Spawn` and `WithLock` as in §6.2 (`E0909`).
+  A `Scratch` argument of an ordinary `Call` charges `alloc` to its caller in 0.2
+  (ch. 01 §8.11). When validating Core without a source profile, the `io` charge
+  of §3 applies only if the entire program fits the 0.1 profile.
 - **Call graph.** The graph includes `Spawn` and `WithLock` callees. Defunctionalised
   dispatch functions make calls through function values ordinary edges, so a cycle
   through function values is a cycle (`E0910`).

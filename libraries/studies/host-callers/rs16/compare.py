@@ -301,6 +301,35 @@ def masks(n):
             0xAAAAAAAA, 0x55555555, 0x0F0F0F0F, 0xFFFFFFFF)
 
 
+def plan_tests(dll):
+    # Check both ends of the source index range for every supported layout.
+    # Two field symbols per row let us compare the plan against the independent
+    # Vandermonde encoder without inspecting any private table representation.
+    width = 4
+    for k, m in product(range(1, 17), repeat=2):
+        n = k + m
+        payload = bytes((17 * k + 29 * m + 73 * i) % 256 for i in range(k * width))
+        stripe = encode(payload, k, m, width)
+        expect("systematic dimensions", dll.probe_systematic(k, m), 1, (k, m))
+        columns(dll, stripe, width, False, stripe, (k, m))
+        first = (1 << k) - 1
+        last = first << m
+        masks = [first, last, (1 << n) - 1, last & (last - 1)]
+        if n < 32:
+            masks.append(first | (1 << n))
+        for mask in masks:
+            case = k, m, hex(mask)
+            valid = mask.bit_length() <= n and mask.bit_count() >= k
+            expect("recovery masks", dll.probe_recovery(k, m, mask), int(valid), case)
+            if valid:
+                data = bytearray(stripe)
+                for row in range(n):
+                    if not mask & (1 << row):
+                        start = row * width
+                        data[start:start + width] = b"\xed" * width
+                columns(dll, data, width, True, stripe, case)
+
+
 def exercise(dll, k, m, stripes, compact=None):
     n = k + m
     expect("systematic", dll.probe_systematic(k, m), 1, (k, m))
@@ -353,6 +382,7 @@ def exercise(dll, k, m, stripes, compact=None):
 
 def run(dll, vectors):
     shape_tests(dll)
+    plan_tests(dll)
     for k, m in ((0, 1), (1, 0), (17, 1), (1, 17), (MAX, MAX)):
         expect("invalid systematic", dll.probe_systematic(k, m), 0, (k, m))
         expect("invalid recovery", dll.probe_recovery(k, m, 0xFFFFFFFF), 0, (k, m))
@@ -392,6 +422,7 @@ def main():
         dll = compile_module(options.module, options.cc, Path(tmp).resolve())
         run(dll, vectors)
     for label, expected in {"Rust vectors": 5, "shape status": 3053, "range status": 9478,
+                            "systematic dimensions": 256, "recovery masks": 1279,
                             "compact masks": 190, "wide masks": 320, "corrupt surplus": 364}.items():
         if COUNTS[label] != expected:
             raise ValueError(f"Expected {expected} checks of {label}, ran {COUNTS[label]}")

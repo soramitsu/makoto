@@ -18,6 +18,7 @@ pub(super) fn generate(source: &str) -> (Generated, DefinitionBodies) {
     let bundle = ukehi::emit(&p, &obligations).unwrap();
     let spec_fns = p.spec_fns.iter().map(prove::SpecFnSite::from).collect();
     let generated = Generated {
+        closed_tests: None,
         obligations,
         bundle,
         store: Default::default(),

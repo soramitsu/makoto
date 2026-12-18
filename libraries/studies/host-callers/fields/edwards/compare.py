@@ -31,8 +31,8 @@ io = true
 time = true
 """
 PINS = {
-    "src/edwards.mkt": "2cf1d669a7e9f00c20016da47840862081a5cd3eba76173b8f06da737fa2dc4f",
-    "src/edwards.spec.mkt": "10409aa8704ae51811a7e15b55a5558b4b848609c657277b805f003e1f49bfef",
+    "src/edwards.mkt": "901d163c54402a68e375144bb09861931c11d3db1092272bd0f984affddd648d",
+    "src/edwards.spec.mkt": "92d0cc15e260f15ca9bb54d8dfa82a06d5c94c25eee8a2b09eef9c7126972924",
     "conformance/compare.py": "f81ace32cdc9743cdc41ae4c2fe1f804800c0fb14c8bd2a22a7047772ca4bb9b",
     "conformance/src/main.mkt": "8b915bb9ae3f0e8a33129425fc6833d4578f83f9a5e42399418119b5dde62b65",
     "conformance/Cargo.lock": "02405fb940ba4025560e365177d9bbddfb859c1584a5e493f23f4379aab5756f",
@@ -47,10 +47,16 @@ def source(package):
             raise ValueError(f"wrong source pin for {name}")
     text = (package / "src/edwards.mkt").read_text()
     # Private helpers use ORDER and the recursive predicates declared before the API.
-    support, _ = (package / "src/edwards.spec.mkt").read_text().split("/// Iroha admission", 1)
+    support, api = (package / "src/edwards.spec.mkt").read_text().split("/// Iroha admission", 1)
     definitions, tests = text.split("#[test]", 1)
     # Make all six operations private to this probe. Preserve each body verbatim.
-    definitions, exported = re.subn(r"^pub fn ", "fn ", definitions, flags=re.M)
+    support = support.replace("pub spec fn ", "spec fn ")
+    contracts = re.findall(r"^(pub fn [^\n]+)\n(    ensures [^;]+);$", api, re.M)
+    for header, clauses in contracts:
+        if definitions.count(header + " {") != 1:
+            raise ValueError(f"missing executable for {header}")
+        definitions = definitions.replace(header + " {", header[4:] + "\n" + clauses + "\n{")
+    exported = len(contracts)
     tests = tests.replace("#[test]", "")
     names = re.findall(r"^fn (\w+)\(\) \{", tests, re.M)
     tests = tests.replace("() {", "() -> bool {").replace("\n}", "\n    true\n}")
@@ -128,7 +134,17 @@ def cases_for(compare):
 
 def run_probe(exe, env, cases, fields):
     payload = bytes([len(cases)]) + b"".join(data + field for (_, data, _), field in zip(cases, fields, strict=True))
-    return subprocess.check_output([exe], input=payload, cwd=exe.parent, env=env)
+    # Force the final encoding fold on every out-of-range y under both
+    # sign bits, its predecessor, and one unsaturated byte per position.
+    values = [P - 1, *range(P, S)] + [S - 1 - (1 << (8 * i)) for i in range(1, 32)]
+    inputs = [x | sign for sign in (0, S) for x in values]
+    payload += bytes([len(inputs)]) + b"".join(le(x) for x in inputs)
+    raw = subprocess.check_output([exe], input=payload, cwd=exe.parent, env=env)
+    expected = b"".join(f"{b}\n".encode() for x in inputs for b in le((x & S) | ((x % S) % P)))
+    if not raw.endswith(expected):
+        raise ValueError("incorrect y reduction or sign bit")
+    print(f"Matched {len(inputs)} encoding boundaries with both sign bits")
+    return raw[:-len(expected)]
 
 
 def add(left, right):

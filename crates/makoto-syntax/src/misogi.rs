@@ -609,6 +609,9 @@ impl<'a> Printer<'a> {
             self.tok("#");
             self.tok("[");
             self.tok(&a.name.name);
+            if !a.cases.is_empty() {
+                self.list("(", ")", &a.cases, false, |p, x| p.tok(&x.text));
+            }
             if !a.args.is_empty() {
                 self.list("(", ")", &a.args, false, |p, x| p.tok(&x.name));
             }

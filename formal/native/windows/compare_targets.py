@@ -8,6 +8,7 @@ import re
 import shutil
 import tempfile
 
+import approval
 import core_link
 import diagnostic_schedules
 import pair_controls
@@ -160,6 +161,8 @@ def check_schedules(parent, digest, kind, report):
         raise ValueError("missing Core equivalence proofs")
     if report.get("release_theorems") != core_link.release_theorems(writers):
         raise ValueError("missing Core byte correspondence proofs")
+    if report.get("contract_theorems") != core_link.contract_theorems(writers):
+        raise ValueError("missing sealed public contract proofs")
     cases = write_schedules.CHUNKS if writers else diagnostic_schedules.CASES
     if report["entries"].keys() != cases.keys():
         raise ValueError(f"incomplete {kind} inventory")
@@ -192,20 +195,25 @@ def read_report(directory):
     if read(directory / "lean-toolchain") != (refine.ROOT / "formal/lean/lean-toolchain").read_bytes():
         raise ValueError(f"wrong Lean toolchain in {directory}")
     raw = read(directory / "results.json")
-    report = json.loads(raw)
+    report = approval.parse(raw)
     hashes = {p.name: hashlib.sha256(read(p)).hexdigest() for p in directory.glob("*.lean")}
     if hashes != report["source_sha256"]:
         raise ValueError(f"changed or missing proof sources in {directory}")
     return report, hashlib.sha256(raw).hexdigest()
 
 
-def check_core(directory, report):
+def check_core(directory, report, peer=None):
+    """Check the exact byte parameter shared by both targets' Validated proofs."""
+    cores = {}
     for path, writers in (("diagnostics/CorePrograms.lean", False), ("writes/WriterPrograms.lean", True)):
         expected = core_link.programs(directory, report["entries"], writers=writers).encode()
         if (directory / path).read_bytes() != expected:
             raise ValueError(f"Lean source terms differ from the released Core in {path}")
         for name in core_link.release_theorems(writers):
             raw = core_link.read_core(directory, report["entries"], name)
+            if peer is not None and peer.get(name) != raw:
+                raise ValueError(f"Windows targets disagree on {name} Core bytes")
+            cores[name] = raw
             source = (directory / path).with_name(name.capitalize() + "Release.lean")
             if source.read_bytes() != core_link.release_proof(name, raw).encode():
                 raise ValueError(f"changed Core byte correspondence theorem for {name}")
@@ -213,6 +221,7 @@ def check_core(directory, report):
         source = directory / "writes" / f"{name.capitalize()}Source.lean"
         if source.read_bytes() != write_schedules.core_theorem(name).encode():
             raise ValueError(f"changed Core correspondence theorem for {name}")
+    return cores
 
 
 def check_program(path, arch, artifact):
@@ -321,22 +330,39 @@ def check_controls(directory, arch, inputs, schedules, writers):
             check_source(directory, module, code)
 
 
-def check_inputs(args, arch, report):
+def check_bindings(inputs, arch, report):
     """Rebind every proof to the producer's bytes and accepted verifier record."""
+    for name, count in refine.FIXTURES.items():
+        binary = (inputs / f"{name}.exe").read_bytes()
+        raw = (inputs / f"{name}.ofuda").read_bytes()
+        verdict = approval.parse((inputs / f"{name}.json").read_bytes())
+        core, build = receipt.bind(name, count, arch, binary, raw, verdict)
+        entry = report["entries"][name]
+        expected = dict(core=core, toolchain=build, ofuda=verdict["ofuda"], artifact=verdict["artifact"])
+        if any(entry[key] != value for key, value in expected.items()):
+            raise ValueError(f"Windows proof differs from release inputs for {arch} {name}")
+
+
+def check_inputs(args, arch, report):
     with tempfile.TemporaryDirectory(prefix="windows-compare-") as tmp:
         inputs = Path(tmp) / arch
         shutil.copytree(args.inputs / arch, inputs, symlinks=True)
         if refine.check_producer(args, inputs, arch) != report["provenance"]:
             raise ValueError(f"wrong Windows producer for {arch}")
-        for name, count in refine.FIXTURES.items():
-            binary = (inputs / f"{name}.exe").read_bytes()
-            raw = (inputs / f"{name}.ofuda").read_bytes()
-            verdict = json.loads((inputs / f"{name}.json").read_bytes())
-            core, build = receipt.bind(name, count, arch, binary, raw, verdict)
-            entry = report["entries"][name]
-            expected = dict(core=core, toolchain=build, ofuda=verdict["ofuda"], artifact=verdict["artifact"])
-            if any(entry[key] != value for key, value in expected.items()):
-                raise ValueError(f"Windows proof differs from release inputs for {arch} {name}")
+        check_bindings(inputs, arch, report)
+
+
+def check_archive(directory, arch, report, digest, cores):
+    """Return only the schedule reports whose sources and parent digest were checked."""
+    check_statuses((directory / "pair.status").read_bytes())
+    inputs = check_entries(directory, arch, report)
+    schedules = {}
+    for kind in ("writes", "diagnostics"):
+        schedule, sha256 = read_report(directory / kind)
+        check_schedules(report, digest, kind, schedule)
+        check_controls(directory / kind, arch, inputs, schedule, kind == "writes")
+        schedules[kind] = (schedule, sha256)
+    return check_core(directory, report, cores), schedules
 
 
 def main():
@@ -347,18 +373,13 @@ def main():
     args = parser.parse_args()
     provenance.check_arguments(parser, args)
     reports = []
+    cores = None
     for arch in ("x86_64", "aarch64"):
         directory = args.reports / arch
         report, digest = read_report(directory)
         if args.inputs is not None:
             check_inputs(args, arch, report)
-        check_statuses((directory / "pair.status").read_bytes())
-        inputs = check_entries(directory, arch, report)
-        for kind in ("writes", "diagnostics"):
-            schedules, _ = read_report(directory / kind)
-            check_schedules(report, digest, kind, schedules)
-            check_controls(directory / kind, arch, inputs, schedules, kind == "writes")
-        check_core(directory, report)
+        cores, _ = check_archive(directory, arch, report, digest, cores)
         reports.append(report)
     check_pair(*reports)
     print(f"Both Windows targets agree on {len(refine.FIXTURES)} Core identities and observations, "

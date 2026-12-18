@@ -1,0 +1,53 @@
+    // Exercise the change counter at the selection boundary. Reverse the
+    // distribution after the sample, including both valid and invalid rows.
+    pub fn verify() {
+        let mut rng = Rng(0x5287_cfd9_130e_a65b);
+        let mut cases = Cases::default();
+        for len in [1023, 1024, 1025, 65535] {
+            for switches in [0, 95, 96, 97, 256] {
+                for first in [false, true] {
+                    let mut rows = Vec::new();
+                    // An unrelated prefix makes every sample start at a nonzero offset.
+                    rows.push(rng.maintenance(1, 1));
+                    for i in 0..len {
+                        let pay = if i <= 256 {
+                            first ^ (i.min(switches) % 2 != 0)
+                        } else if switches >= 96 {
+                            first
+                        } else {
+                            i % 2 == 0
+                        };
+                        let row = if pay { rng.payment(TOP, TOP) } else { rng.maintenance(TOP, TOP - 7) };
+                        rows.push(row);
+                    }
+                    let mut c = columns(&rows);
+                    let initial = SEED;
+                    let full = cases.run(initial, &c, 1, len+1);
+                    assert_eq!((full.0, full.1), (len, 0));
+                    for i in [0, 1, 95, 96, 255, 256, 257, len-1] {
+                        let j = i+1;
+                        let (accepted, code, prefix) = cases.run(initial, &c, 1, j);
+                        assert_eq!((accepted, code), (i, 0));
+                        let (s, k, f) = (c.scheduled[j], c.kind[j], c.flags[j]);
+                        // Disagreement must win over a bad kind or flags.
+                        c.flags[j] = 0;
+                        let reason = if k == 0 { 2 } else { 3 };
+                        assert_eq!(cases.run(initial, &c, 1, len+1), (i, reason, prefix));
+                        c.kind[j] = 255;
+                        assert_eq!(cases.run(initial, &c, 1, len+1), (i, 6, prefix));
+                        c.scheduled[j] = 0;
+                        assert_eq!(cases.run(initial, &c, 1, len+1), (i, 1, prefix));
+                        assert_eq!(cases.run(prefix, &c, j, len+1), (0, 1, prefix));
+                        c.scheduled[j] = s;
+                        c.flags[j] = f;
+                        c.kind[j] = k;
+                        assert_eq!(cases.run(prefix, &c, j, len+1), (len-i, 0, full.2));
+                    }
+                }
+            }
+        }
+        println!("{} batches, {} accepted rows, outcomes 0..6 {:?}",
+                 cases.by_code.iter().sum::<usize>(), cases.accepted, cases.by_code);
+    }
+}
+fn main() { corpus::verify(); }

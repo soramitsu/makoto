@@ -833,7 +833,8 @@ fn assemble_program(env: &mut Env, loaded: &load::Loaded, parts: Parts, options:
 
 /// Validate the program and collect the facts for the driver.
 fn finish(env: &mut Env, loaded: &load::Loaded, program: Program, parts: Rest, options: &Options) -> Result<FrontOutput, Diagnostics> {
-    if let Err(ds) = makoto_validate::validate(&program) {
+    let validate = if env.v02() { makoto_validate::validate_02 } else { makoto_validate::validate };
+    if let Err(ds) = validate(&program) {
         let mut out = Diagnostics::new();
         for d in ds {
             out.push(Diagnostic::error(

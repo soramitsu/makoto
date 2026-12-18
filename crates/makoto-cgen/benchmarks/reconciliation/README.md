@@ -64,6 +64,34 @@ across chunk boundaries. The [linked generator](../../../../formal/native/reconc
 checks the fixed seed through the seven sums. Old scratch can survive
 in inactive fields even when it has no effect on the result.
 
+The [adaptive variant](adaptive.md) samples kind changes before choosing
+between two fast paths. The [valid-first follow-up](valid_first.md) also
+changes the order of checks on the regular path. On the measured M1 Ultra
+it passed all 36 elapsed comparisons against the deferred Rust control,
+including both skewed workloads. With the [same changes in Rust](valid_first.md#rust-with-the-same-algorithm),
+Makoto passed 4 of 18. The [machine audit](../../../../formal/native/reconciliation/README.md#adaptive-and-valid-first)
+checks these exact linked kernels with a separate interpreter and
+conditional induction. Both variants remain opt-in.
+
+The [payment-first follow-up](payment_first.md) passed 14 of 36 comparisons
+against the Rust control with the same selector. It passed on both
+skewed workloads and overflow in every run. Full-width carries had the
+largest remaining deficit at 2.39%.
+
+The [residual-credit experiment](residual.md) changes seven ARM64 words
+in the mixed loop. It passed 20 of 36 comparisons against the unchanged
+Rust control. Balanced and carry inputs each passed four times. Mismatch
+and both chained workloads still missed all four times. The shared host
+was heavily loaded. The [linked proof](../../../../formal/native/reconciliation/README.md#residual-credit)
+checks all four projected path equations for this build.
+
+The [kind-first load schedule](leading.md) moves the load feeding the
+receipt-kind branch one instruction earlier. It passed 34/36 elapsed
+blocks against the same Rust control. Mismatch passed all four. One
+retail and one chained block missed. All paired CPU medians favored
+Makoto. More than half the pairs had scheduling delays on this host,
+so the remaining elapsed gate matters.
+
 The [bounded projection caller](projection.md) accepts owned or
 borrowed receipts. It processes one batch at a time and exposes the
 global retry index. On the million-row generator, reserved vector

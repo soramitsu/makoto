@@ -72,6 +72,39 @@ fn declaration_roles_attributes_and_parameter_forms() {
 }
 
 #[test]
+fn contract_model_is_a_single_digest_on_a_total_free_function() {
+    let pin = format!("sha256:{}", "0123456789abcdef".repeat(4));
+    let model = format!(r#"#[contract_model("{pin}")]"#);
+    let cases = r#"#[contract_cases("(1) => (1)")]"#;
+    for bad in [
+        "#[contract_model]".to_string(),
+        model.replace(&pin, "sha256:abc"),
+        model.replace("sha256:", "sha512:"),
+        model.replace(&pin, &format!("sha256:{}", "A".repeat(64))),
+        model.replace(&pin, &format!(r#"{pin}", "{pin}"#)),
+        format!(r#"#[contract_cases("model:{pin}")]"#),
+        format!(r#"#[contract_cases("(1) => (1)", "\x6dodel:{pin}")]"#),
+    ] {
+        check(FileRole::Impl, &[(&format!("«{bad}» fn f() {{}}"), BAD_ATTRIBUTE)]);
+    }
+    for marked in [
+        format!("{model} «{model}» fn f() {{}}"),
+        format!("{model} «{cases}» fn f() {{}}"),
+        format!("{cases} «{model}» fn f() {{}}"),
+        format!("«{model}» partial fn f() {{}}"),
+        format!("«{model}» fn f<T>(x: T) {{}}"),
+        format!("impl T {{ «{model}» fn f() {{}} }}"),
+        format!("«{model}» struct T {{ x: u8 }}"),
+        format!("«{model}» spec fn f() -> bool {{ true }}"),
+    ] {
+        check(FileRole::Impl, &[(&marked, BAD_ATTRIBUTE)]);
+    }
+    let formatted = format(&format!("{model}fn f(){{}}")).unwrap();
+    assert!(formatted.contains(&pin));
+    assert_eq!(formatted, format(&formatted).unwrap());
+}
+
+#[test]
 fn contract_context_and_clause_ownership() {
     check(
         FileRole::Impl,

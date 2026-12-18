@@ -24,6 +24,7 @@ def production_schema():
     module = schema.MODULE.read_text()
     derivation = schema.DERIVATION.read_text()
     schema.source_writer()
+    schema.contract_projections()
     cert = schema.CERT
     schema.require(schema.declaration(module, "struct", "Certificate"), cert)
     schema.require(schema.block(module, "impl Certificate {"), schema.ENCODE)
@@ -40,6 +41,8 @@ def production_schema():
                  f'const FINITE_COLLECTIONS: &str = "{identity.FINITE_COLLECTIONS}";',
                  f'const CONSTRUCTOR_EQUALITY: &str = "{identity.CONSTRUCTOR_EQUALITY}";',
                  f'const RECORD_SEQUENCES: &str = "{identity.RECORD_SEQUENCES}";',
+                 f'const FINITE_CONTRACTS: &str = "{identity.FINITE_CONTRACTS}";',
+                 f'const CONTRACT_MODELS: &str = "{identity.CONTRACT_MODELS}";',
                  f'const CLOSED_STORE: &str = "{identity.CLOSED_STORE}";',
                  f'const RECORD_PATHS: &str = "{identity.RECORD_PATHS}";',
                  f'const STRUCTURAL_WF: &str = "{identity.STRUCTURAL_WF}";',
@@ -77,6 +80,8 @@ def production_schema():
         let finite = cert.profile == FINITE_COLLECTIONS && version == Version::V4 && cert.prepared;
         let equality = cert.profile == CONSTRUCTOR_EQUALITY && version == Version::V4 && cert.prepared;
         let sequences = cert.profile == RECORD_SEQUENCES && version == Version::V4 && cert.prepared;
+        let contracts = cert.profile == FINITE_CONTRACTS && version == Version::V4 && cert.prepared;
+        let models = cert.profile == CONTRACT_MODELS && version == Version::V4 && cert.prepared;
         let closed_store = cert.profile == CLOSED_STORE && version == Version::V4 && cert.prepared;
         let record_paths = cert.profile == RECORD_PATHS && version == Version::V4 && cert.prepared;
         let structural_wf = cert.profile == STRUCTURAL_WF && version == Version::V4 && cert.prepared;
@@ -84,13 +89,25 @@ def production_schema():
         let map_cancel = cert.profile == MAP_CANCEL && version == Version::V4 && cert.prepared;
         let map_updates = cert.profile == MAP_UPDATES && version == Version::V4 && cert.prepared;
         let record_concat = cert.profile == RECORD_CONCAT && version == Version::V4 && cert.prepared;
-        if (!halves && !push && !host && !crypto && !constructor && !data && !records && !finite && !equality && !sequences && !closed_store && !record_paths && !structural_wf && !fold_step && !map_cancel && !map_updates && !record_concat && cert.profile != version.profile()) || cert.base != base
+        if (!contracts && version == Version::V4 && definitions.contract_cases(&obligation.goal))
+            || (!models && version == Version::V4 && definitions.contract_models(&obligation.goal))
+            || (!halves && !push && !host && !crypto && !constructor && !data && !records && !finite && !equality && !sequences && !contracts && !models && !closed_store && !record_paths && !structural_wf && !fold_step && !map_cancel && !map_updates && !record_concat && cert.profile != version.profile()) || cert.base != base
             || cert.id != obligation.id || cert.goal != g.bundle.goal_names[i].digest {
             return Err("native evidence does not match the regenerated profile, base or obligation".into(),);
         }""")
     guard = schema.block(check, "if cert.prepared && version != Version::V4 {")
     schema.require(guard, '''if cert.prepared && version != Version::V4 {
         return Err("native goal preparation outside makoto-linear/4".into()); }''')
+    # Check the dispatch at the preparation boundary. Only source replay
+    # with the regenerated goal can evaluate either contract predicate.
+    schema.require(check[check.index("let goal = if contracts"):check.index("} else if halves")], """
+        let goal = if contracts {
+            prepared_goal = linear4::prepare_contract_cases(&obligation.goal, definitions)?;
+            &prepared_goal
+        } else if models {
+            prepared_goal = linear4::prepare_contract_models(&obligation.goal, definitions)?;
+            &prepared_goal
+    """)
     groups = re.findall(r"else if matches!\(\s*cert\.translation,\s*([\w:\s|]+?)\s*\)\s*\{", check)
     (group,) = [s for s in groups if "|" in s]
     composite = [x.strip().removeprefix("Translation::") for x in group.split("|")]

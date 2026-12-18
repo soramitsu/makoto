@@ -1766,7 +1766,8 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                     self.err(codes::BAD_ARGUMENTS, a.span, "scratch_bytes requires a mutable byte slice parameter");
                     return Err(());
                 }
-                self.charge(&[Effect::Io], "scratch_bytes", a.span)?;
+                let effect = if self.env.v02() { Effect::Alloc } else { Effect::Io };
+                self.charge(&[effect], "scratch_bytes", a.span)?;
                 let [cap] = call.args.as_slice() else {
                     self.err(codes::BAD_ARGUMENTS, a.span, "scratch_bytes takes a constant byte capacity");
                     return Err(());

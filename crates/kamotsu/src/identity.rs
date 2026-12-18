@@ -82,7 +82,11 @@ pub fn intrinsic_contracts_digest() -> Digest {
 pub fn for_language(mut record: ofuda::ofuda::Toolchain, language: ofuda::Language) -> ofuda::ofuda::Toolchain {
     if language.is_02() {
         record.makoto = language.as_str().to_string();
-        record.ukehi_rules = ukehi::RULE_VERSION_2;
+        record.ukehi_rules = if record.saniwa_profile == crate::native_proof::PROFILE_5 {
+            ukehi::CLOSED_TEST_RULE_VERSION
+        } else {
+            ukehi::RULE_VERSION_2
+        };
     }
     record
 }

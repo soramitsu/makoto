@@ -30,7 +30,7 @@ struct Body {
 #[derive(Clone, Debug, Default)]
 pub struct DefinitionBodies {
     structural: Vec<structural::Rule>,
-    ground: crate::ground::Bodies,
+    pub(crate) ground: crate::ground::Bodies,
     pub(crate) induction: crate::equations::induction::Properties,
     datatypes: crate::Datatypes,
     sums: crate::GuardedSums,

@@ -166,6 +166,7 @@ pub(in crate::recipe) fn allowed_external(name: &[u8]) -> bool {
         b"mk_os_tls_connect"
             | b"mk_os_tls_verified"
             | b"mk_os_tls_client"
+            | b"mk_os_tls_server"
             | b"mk_os_tls_peer_der"
             | b"mk_os_tls_alpn"
             | b"mk_os_x25519_public"
@@ -221,6 +222,7 @@ mod tests {
     #[test]
     fn windows_provider_limits_imports_and_uses_named_winsock() {
         assert!(allowed_external(b"mk_os_tls_client"));
+        assert!(allowed_external(b"mk_os_tls_server"));
         assert!(allowed_external(b"mk_os_bls_sign"));
         assert!(!services::allowed_external(b"mk_os_bls_sign"));
         assert!(!allowed_external(b"SSL_connect"));

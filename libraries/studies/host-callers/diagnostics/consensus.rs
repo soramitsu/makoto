@@ -84,18 +84,22 @@ fn compare(vm: &Interpreter, name: &str, cases: &[Case]) {
     );
 }
 
+fn canonical_bitmap(n: usize, bitmap: &[u8], used: usize) -> bool {
+    (1..=1024).contains(&n)
+        && used == n.div_ceil(8)
+        && used <= bitmap.len()
+        && (n..8 * used).all(|i| bitmap[i / 8] & (1 << (i % 8)) == 0)
+        && bitmap[..used]
+            .iter()
+            .map(|b| b.count_ones() as usize)
+            .sum::<usize>()
+            == 2 * n / 3 + 1
+}
+
 fn bitmaps(vm: &Interpreter) {
     let mut cases = vec![];
     let mut add = |n: usize, bitmap: &[u8], used: usize| {
-        let valid = (1..=1024).contains(&n)
-            && used == n.div_ceil(8)
-            && used <= bitmap.len()
-            && (n..8 * used).all(|i| bitmap[i / 8] & (1 << (i % 8)) == 0)
-            && bitmap[..used]
-                .iter()
-                .map(|b| b.count_ones() as usize)
-                .sum::<usize>()
-                == 2 * n / 3 + 1;
+        let valid = canonical_bitmap(n, bitmap, used);
         cases.push((vec![size(n), bytes(bitmap), size(used)], Value::Bool(valid)));
     };
     for n in 1..=8 {
@@ -170,6 +174,308 @@ fn rosters(vm: &Interpreter) {
         }
     }
     compare(vm, "sumeragi::global_authority_prefix", &cases);
+}
+
+// Keep the expected identity separate from the certificate and timeout inputs.
+// Use distinct bytes across the instance, epoch, context digest and height.
+type Context = [u8; 80];
+fn context(p: &Program, data: &Context) -> Value {
+    Value::Struct(
+        ty(p, "sumeragi::Context"),
+        vec![
+            bytes(&data[..32]),
+            word(u64::from_be_bytes(data[32..40].try_into().unwrap())),
+            bytes(&data[40..72]),
+            word(u64::from_be_bytes(data[72..].try_into().unwrap())),
+        ],
+    )
+}
+
+#[derive(Clone, Copy)]
+struct Qc {
+    context: Context,
+    view: u64,
+    commit: bool,
+}
+impl Qc {
+    fn valid(self, expected: &Context, n: usize, bitmap: &[u8], len: usize) -> bool {
+        self.context == *expected && len == 96 && canonical_bitmap(n, bitmap, bitmap.len())
+    }
+
+    fn value(self, p: &Program) -> Value {
+        Value::Struct(
+            ty(p, "sumeragi::Qc"),
+            vec![
+                Value::Enum(ty(p, "sumeragi::VoteKind"), u32::from(self.commit)),
+                context(p, &self.context),
+                word(self.view),
+            ],
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Timeout<'a> {
+    context: Context,
+    view: u64,
+    signers: &'a [u32],
+    present: &'a [bool],
+    reports: &'a [u64],
+    aggregate: usize,
+    high: Option<Qc>,
+    bitmap: &'a [u8],
+    high_aggregate: usize,
+}
+
+impl Timeout<'_> {
+    fn valid(self, expected: &Context, n: usize) -> bool {
+        // Enumerating roster order yields the unique canonical seat list.
+        // Only reports marked present enter the maximum, including view zero.
+        let selected = (0..n as u32).filter(|seat| self.signers.contains(seat));
+        let maximum = self
+            .present
+            .iter()
+            .zip(self.reports)
+            .filter_map(|(&present, &view)| present.then_some(view))
+            .max();
+        let attached = match (maximum, self.high) {
+            (None, None) => self.bitmap.is_empty() && self.high_aggregate == 0,
+            (Some(view), Some(vote)) => {
+                view <= self.view
+                    && view == vote.view
+                    && !vote.commit
+                    && vote.valid(expected, n, self.bitmap, self.high_aggregate)
+            }
+            _ => false,
+        };
+        self.context == *expected
+            && self.aggregate == 96
+            && attached
+            && self.signers.len() == 2 * n / 3 + 1
+            && selected.eq(self.signers.iter().copied())
+            && self.present.len() == self.signers.len()
+            && self.reports.len() == self.signers.len()
+    }
+}
+
+fn shapes(vm: &Interpreter) {
+    let p = vm.program();
+    let expected: Context = std::array::from_fn(|i| (i as u8).wrapping_mul(173).wrapping_add(19));
+    let authority = |n| {
+        Value::Struct(
+            ty(p, "sumeragi::Authority"),
+            vec![context(p, &expected), size(n)],
+        )
+    };
+    let mut certificates = vec![];
+    let mut timeouts = vec![];
+    let mut qc = |n, vote: Qc, bitmap: &[u8], len| {
+        let valid = vote.valid(&expected, n, bitmap, len);
+        certificates.push((
+            vec![
+                authority(n),
+                vote.value(p),
+                bytes(bitmap),
+                bytes(&vec![0xa5; len]),
+            ],
+            Value::Bool(valid),
+        ));
+    };
+    let mut timeout = |n: usize, t: Timeout<'_>| {
+        timeouts.push((
+            vec![
+                authority(n),
+                context(p, &t.context),
+                word(t.view),
+                Value::Array(
+                    t.signers
+                        .iter()
+                        .map(|&i| Value::Int(i.into(), IntTy::U32))
+                        .collect(),
+                ),
+                Value::Array(t.present.iter().copied().map(Value::Bool).collect()),
+                Value::Array(t.reports.iter().copied().map(word).collect()),
+                bytes(&vec![0x5a; t.aggregate]),
+                Value::Option(t.high.map(|vote| Box::new(vote.value(p)))),
+                bytes(t.bitmap),
+                bytes(&vec![0xa5; t.high_aggregate]),
+            ],
+            Value::Bool(t.valid(&expected, n)),
+        ));
+    };
+
+    let prepare = Qc {
+        context: expected,
+        view: 0,
+        commit: false,
+    };
+    let commit = Qc {
+        view: u64::MAX,
+        commit: true,
+        ..prepare
+    };
+    let absent = Timeout {
+        context: expected,
+        view: 0,
+        signers: &[0, 1, 3],
+        present: &[false; 3],
+        reports: &[u64::MAX; 3],
+        aggregate: 96,
+        high: None,
+        bitmap: &[],
+        high_aggregate: 0,
+    };
+    let zero = Timeout {
+        present: &[true, false, false],
+        reports: &[0, u64::MAX, 7],
+        high: Some(prepare),
+        bitmap: &[7],
+        high_aggregate: 96,
+        ..absent
+    };
+    for i in 0..expected.len() {
+        let mut changed = expected;
+        changed[i] ^= 0x80;
+        let mut wrong = commit;
+        wrong.context = changed;
+        qc(4, wrong, &[7], 96);
+        for mut t in [absent, zero] {
+            t.context = changed;
+            timeout(4, t);
+        }
+        let mut wrong_high = zero;
+        wrong_high.high.as_mut().unwrap().context = changed;
+        timeout(4, wrong_high);
+    }
+    // Core committees also allow sizes outside the global 3f+1 policy.
+    // Set the highest seats to exercise the last legal index of each roster.
+    for n in [1usize, 2, 3, 5, 6, 8, 9, 31, 32, 65] {
+        let quorum = 2 * n / 3 + 1;
+        let signers: Vec<_> = ((n - quorum) as u32..n as u32).collect();
+        let mut bitmap = vec![0u8; n.div_ceil(8)];
+        for &seat in &signers {
+            bitmap[seat as usize / 8] |= 1 << (seat % 8);
+        }
+        qc(n, prepare, &bitmap, 96);
+        let present = vec![true; quorum];
+        let reports = vec![0; quorum];
+        let t = Timeout {
+            signers: &signers,
+            present: &present,
+            reports: &reports,
+            bitmap: &bitmap,
+            ..zero
+        };
+        timeout(n, t);
+    }
+    // Four seats exercise every spare-bit pattern. Ten seats also require a
+    // second bitmap byte, with a quorum independent of the timeout signers.
+    for b in 0..=255 {
+        qc(4, prepare, &[b], 96);
+        qc(4, commit, &[b], 96);
+    }
+    for bitmap in [
+        &[][..],
+        &[127],
+        &[127, 0],
+        &[63, 2],
+        &[63, 4],
+        &[63, 0],
+        &[255, 0],
+        &[127, 0, 0],
+    ] {
+        qc(10, commit, bitmap, 96);
+        let t = Timeout {
+            signers: &[0, 1, 2, 3, 4, 5, 9],
+            present: &[true; 7],
+            reports: &[0; 7],
+            bitmap,
+            ..zero
+        };
+        timeout(10, t);
+    }
+    for len in [0, 1, 95, 96, 97] {
+        qc(4, commit, &[7], len);
+        let mut t = zero;
+        t.aggregate = len;
+        timeout(4, t);
+        for mut other in [zero, absent] {
+            other.high_aggregate = len;
+            timeout(4, other);
+        }
+    }
+    // Surplus high-QC fields with no reports, then independently missing
+    // fields and a Commit where the maximum report requires a Prepare.
+    for len in [0, 96] {
+        let mut extra = absent;
+        extra.bitmap = &[7];
+        extra.high_aggregate = len;
+        timeout(4, extra);
+    }
+    timeout(4, Timeout { high: None, ..zero });
+    let mut missing = zero;
+    missing.bitmap = &[];
+    timeout(4, missing);
+    let mut wrong_kind = zero;
+    wrong_kind.high.as_mut().unwrap().commit = true;
+    timeout(4, wrong_kind);
+
+    // Include every ordering, duplicate position and out-of-roster position.
+    let seats = [0, 1, 2, 3, 4, u32::MAX];
+    for a in seats {
+        for b in seats {
+            for c in seats {
+                let signers = [a, b, c];
+                let mut t = absent;
+                t.signers = &signers;
+                timeout(4, t);
+            }
+        }
+    }
+    for n in 0..=4 {
+        for m in 0..=4 {
+            for k in 0..=4 {
+                let mut t = absent;
+                t.signers = &[0, 1, 2, 3][..n];
+                t.present = &[false; 4][..m];
+                t.reports = &[0; 4][..k];
+                timeout(4, t);
+            }
+        }
+    }
+    // Cross every presence mask with missing, stale, exact and future QCs.
+    // Move the largest view through each seat and include a tied maximum.
+    for reports in [
+        [0, 7, u64::MAX],
+        [7, u64::MAX, 0],
+        [u64::MAX, 0, 7],
+        [7, 0, 7],
+    ] {
+        for mask in 0..8 {
+            let present = [1, 2, 4].map(|bit| mask & bit != 0);
+            for view in [0, 7, u64::MAX - 1, u64::MAX] {
+                let report = Timeout {
+                    present: &present,
+                    reports: &reports,
+                    view,
+                    ..absent
+                };
+                timeout(4, report);
+                for supplied in [0, 7, u64::MAX] {
+                    let mut attached = report;
+                    attached.high = Some(Qc {
+                        view: supplied,
+                        ..prepare
+                    });
+                    attached.bitmap = &[7];
+                    attached.high_aggregate = 96;
+                    timeout(4, attached);
+                }
+            }
+        }
+    }
+    compare(vm, "sumeragi::qc_shape", &certificates);
+    compare(vm, "sumeragi::timeout_shape", &timeouts);
 }
 
 // Every field in these fixtures is shorter than 128 bytes. Compact lengths
@@ -391,13 +697,14 @@ fn main() {
         );
         held += checked(ex.run.as_ref().unwrap(), &name);
     }
-    assert_eq!((tests, examples.examples.len()), (10, 54));
+    assert_eq!((tests, examples.examples.len()), (10, 58));
     println!(
         "{tests} tests, {} examples and {held} checks held",
         examples.examples.len()
     );
     bitmaps(&vm);
     rosters(&vm);
+    shapes(&vm);
     certificates(&vm);
     let mut cases = std::io::stdin().lines().map(Result::unwrap);
     boundary(&vm, cases.by_ref().take(25));

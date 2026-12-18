@@ -1,5 +1,5 @@
 diff --git a/src/blake2.mkt b/src/blake2.mkt
-index 38364c8..342c41c 100644
+index 38364c8..3f97e7d 100644
 --- a/src/blake2.mkt
 +++ b/src/blake2.mkt
 @@ -1,238 +1,73 @@
@@ -405,18 +405,79 @@ index 38364c8..342c41c 100644
  }
 
  pub fn push(s: &mut Stream, byte: u8) -> bool {
-@@ -315,6 +182,9 @@ pub fn update(s: &mut Stream, data: &[u8], start: usize, end: usize) -> bool {
+@@ -304,25 +171,72 @@ pub fn push(s: &mut Stream, byte: u8) -> bool {
+         s.words = [0u64; 16];
+     }
+     s.words[at / 8] |= (byte as u64) <<% ((at % 8) as u32 * 8);
++    proof {
++        assert s.h == pushed(old(s), byte).h;
++        assert s.words == pushed(old(s), byte).words;
++    }
+     s.bytes += 1;
+     true
+ }
+
++fn extend(words: &mut [u64; 16], data: &[u8], start: usize, offset: usize, n: usize)
++    requires start <= data.len() && n <= data.len() - start
++    requires offset <= 128 && n <= 128 - offset
++    ensures words == extended(old(words), data, start as int, offset as int, n as int)
++{
++    let mut j: usize = 0;
++    while j < n
++        invariant j <= n
++        invariant words == extended(old(words), data, start as int, offset as int, j as int)
++        decreases n - j
++    {
++        let i = offset + j;
++        words[i / 8] |= (data[start + j] as u64) <<% ((i % 8) as u32 * 8);
++        j += 1;
++    }
++}
++
++fn absorb(s: &mut Stream, data: &[u8], start: usize, n: usize)
++    requires start <= data.len() && n <= data.len() - start
++    requires n as int + s.bytes as int % 128 <= 128
++    requires n as int + s.bytes as int <= u64::MAX
++    ensures s == single_block(old(s), data, start as int, n as int)
++    ensures s.bytes as int == old(s).bytes as int + n as int
++{
++    if n == 0 {
++        return;
++    }
++    let offset = (s.bytes % 128) as usize;
++    if offset == 0 {
++        s.words = load_block(&data, start, n);
++        s.bytes += n as u64;
++        return;
++    } else {
++        extend(&mut s.words, &data, start, offset, n);
++    }
++    s.bytes += n as u64;
++}
++
+ pub fn update(s: &mut Stream, data: &[u8], start: usize, end: usize) -> bool {
+     if start > end || end > data.len() || (end - start) as u64 > u64::MAX - s.bytes {
+         return false;
+     }
++    if (s.bytes == 0 || s.bytes % 128 != 0) && end - start <= 128 - (s.bytes % 128) as usize {
++        absorb(&mut s, &data, start, end - start);
++        return true;
++    }
      let mut at = start;
-     // Complete the pending partial block without compressing a possible final block.
-     while at < end && s.bytes % 128 != 0
-+        invariant start <= at <= end
-+        invariant s.bytes as int == old(s).bytes as int + (at as int - start as int)
-+        invariant s.bytes as int + (end as int - at as int) <= u64::MAX
-         decreases end - at
-     {
-         let offset = (s.bytes % 128) as usize;
-@@ -323,6 +193,9 @@ pub fn update(s: &mut Stream, data: &[u8], start: usize, end: usize) -> bool {
-         at += 1;
+-    // Complete the pending partial block without compressing a possible final block.
+-    while at < end && s.bytes % 128 != 0
+-        decreases end - at
+-    {
+-        let offset = (s.bytes % 128) as usize;
+-        s.words[offset / 8] |= (data[at] as u64) <<% ((offset % 8) as u32 * 8);
+-        s.bytes += 1;
+-        at += 1;
++    // This update crosses the pending partial block. Complete it once.
++    let offset = (s.bytes % 128) as usize;
++    if offset != 0 {
++        let take = 128 - offset;
++        absorb(&mut s, &data, start, take);
++        at += take;
      }
      while at < end
 +        invariant start <= at <= end
@@ -425,7 +486,7 @@ index 38364c8..342c41c 100644
          decreases end - at
      {
          if s.bytes != 0 {
-@@ -342,35 +215,30 @@ pub fn finish(s: &Stream) -> [u8; 32] {
+@@ -342,35 +256,30 @@ pub fn finish(s: &Stream) -> [u8; 32] {
      let mut h = s.h;
      compress(&mut h, &s.words, s.bytes, true);
      let mut out = [0u8; 32];
@@ -474,15 +535,58 @@ index 38364c8..342c41c 100644
          i += 1;
      }
      words
-@@ -637,6 +505,7 @@ fn streaming_block_edges_and_forks() {
+@@ -637,22 +546,50 @@ fn streaming_block_edges_and_forks() {
      let mut n: usize = 0;
      while n <= 385
          invariant n <= 386
 +        invariant state.bytes as int <= n as int
++        invariant n <= 385 ==> state == stream_state(pattern_hash(n as int), pattern_words(n as int), n as int)
++        invariant n <= 385 ==> input == pattern_input(n as int)
++        invariant n == 386 ==> state == stream_state(pattern_hash(385), pattern_words(385), 385)
++        invariant state.bytes == (if n < 385 { n } else { 385 })
          decreases 386 - n
      {
          if n % 128 <= 1 || n % 128 == 127 || n == 7 || n == 8 || n == 9 {
-@@ -675,11 +544,7 @@ pub fn start512() -> Stream512 {
+             let mut expected = [0u8; 32];
+             let ok = blake2b_prefix(&input, n, &mut expected);
+             let actual = finish(&state);
++            proof {
++                assert ok;
++                assert state == stream_state(pattern_hash(n as int), pattern_words(n as int), n as int);
++                assert input == pattern_input(n as int);
++                edge_digest(n as int);
++                assert actual == serialized32(compressed(state.h, state.words, state.bytes, true), 32);
++                assert expected == serialized64(last_block(pattern_input(n as int), n as int, 32), 64).subrange(0, 32);
++            }
+             assert ok && actual == expected;
+         }
+         if n < 385 {
+             let byte = (n * 131 + 17) as% u8;
++            proof {
++                assert byte == patterned_byte(n as int);
++                assert state == stream_state(pattern_hash(n as int), pattern_words(n as int), n as int);
++                assert input == pattern_input(n as int);
++            }
+             input[n] = byte;
+             let ok = push(&mut state, byte);
+             assert ok;
++            proof {
++                assert state == pushed(stream_state(pattern_hash(n as int), pattern_words(n as int), n as int), patterned_byte(n as int));
++                pattern_step(n as int);
++                assert state == stream_state(pattern_hash(n as int + 1), pattern_words(n as int + 1), n as int + 1);
++                assert input == pattern_input(n as int + 1);
++            }
+         }
+         n += 1;
+     }
++    proof {
++        assert n == 386;
++        assert state == stream_state(pattern_hash(385), pattern_words(385), 385);
++    }
+     let mut fork = state;
+     let ok = push(&mut fork, 0xff);
+     let prefix = finish(&state);
+@@ -675,11 +612,7 @@ pub fn start512() -> Stream512 {
      Stream512 { inner: Stream { h: h, words: [0u64; 16], bytes: 0 } }
  }
  pub fn start512_personal(person: &[u8; 16]) -> Stream512 {
@@ -495,7 +599,7 @@ index 38364c8..342c41c 100644
  }
 
  pub fn update512(s: &mut Stream512, data: &[u8], start: usize, end: usize) -> bool {
-@@ -771,9 +636,7 @@ pub fn push512(s: &mut Stream512, byte: u8) -> bool {
+@@ -771,9 +704,7 @@ pub fn push512(s: &mut Stream512, byte: u8) -> bool {
  pub fn finish512(s: &Stream512) -> [u8; 64] {
      let mut h = s.inner.h;
      compress(&mut h, &s.inner.words, s.inner.bytes, true);
@@ -506,15 +610,41 @@ index 38364c8..342c41c 100644
  }
  #[test]
  fn streamed_512_crosses_a_full_block() {
-@@ -781,6 +644,7 @@ fn streamed_512_crosses_a_full_block() {
+@@ -781,15 +712,33 @@ fn streamed_512_crosses_a_full_block() {
      let data = [170u8; 129];
      let mut i: usize = 0;
      while i < data.len()
 +        invariant initial.inner.bytes as int <= i as int
++        invariant initial.inner.bytes == i
++        invariant i <= 129
++        invariant i <= 128 ==> initial.inner.h == START512 && initial.inner.words == packed(data, 0, i as int)
++        invariant i == 129 ==> initial.inner.h == blocks(data, 64, 1) && initial.inner.words == packed(data, 128, 1)
          decreases data.len() - i
      {
          let ok = push512(&mut initial, data[i]);
-@@ -806,6 +670,7 @@ fn range_updates_match_byte_pushes_at_every_block_join_and_refuse_atomically() {
+         assert ok;
+         i += 1;
+     }
++    proof {
++        assert i == 129;
++        assert initial.inner.bytes == 129;
++        assert initial.inner.h == blocks(data, 64, 1);
++        assert initial.inner.words == packed(data, 128, 1);
++        assert compressed(initial.inner.h, initial.inner.words, initial.inner.bytes, true)
++            == last_block(data, 129, 64);
++    }
+     let digest = finish512(&initial);
+     let mut expected = [0u8; 64];
+     let ok = blake2b(&data, &mut expected);
++    proof {
++        assert ok;
++        assert digest == serialized64(last_block(data, 129, 64), 64);
++        assert expected == serialized64(last_block(data, 129, 64), 64);
++    }
+     assert ok && expected == digest;
+ }
+
+@@ -806,6 +755,7 @@ fn range_updates_match_byte_pushes_at_every_block_join_and_refuse_atomically() {
      let mut expected = start();
      i = 4;
      while i < 389
@@ -522,7 +652,26 @@ index 38364c8..342c41c 100644
          decreases 389 - i
      {
          let added = push(&mut expected, data[i]);
-@@ -924,107 +789,124 @@ fn personalized_256_resumes_after_a_full_block() {
+@@ -877,11 +827,18 @@ fn personalized_256_resumes_after_a_full_block() {
+     let mut data = [0u8; 129];
+     let mut i: usize = 0;
+     while i < 129
++        invariant i <= 129
++        invariant data == ramp(i as int)
+         decreases 129 - i
+     {
+         data[i] = i as u8;
+         i += 1;
+     }
++    proof {
++        assert i == 129;
++        assert data == ramp(129);
++        assert data[128] == 128;
++    }
+     let initial = update(&mut state, &data, 0, 128);
+     let last = push(&mut state, data[128]);
+     let actual = finish(&state);
+@@ -924,107 +881,124 @@ fn personalized_256_resumes_after_a_full_block() {
      assert actual == expected;
  }
 
@@ -722,8 +871,125 @@ index 38364c8..342c41c 100644
          decreases 32 - i
      {
          out[i] = (h[i / 4] >> (((i % 4) * 8) as u32)) as% u8;
+diff --git a/src/blake2.proof.mkt b/src/blake2.proof.mkt
+new file mode 100644
+index 0000000..0732013
+--- /dev/null
++++ b/src/blake2.proof.mkt
+@@ -0,0 +1,111 @@
++// Exactly the lengths exercised by the block edge and word edge checks.
++lemma edge_digest(n: int)
++    requires 0 <= n <= 385
++    requires n % 128 <= 1 || n % 128 == 127 || n == 7 || n == 8 || n == 9
++    ensures agrees(n)
++{
++    if n < 129 {
++        if n < 8 {
++            if n < 1 {
++                assert n == 0;
++                assert agrees(0);
++            } else {
++                if n < 7 {
++                    assert n == 1;
++                    assert agrees(1);
++                } else {
++                    assert n == 7;
++                    assert agrees(7);
++                }
++            }
++        } else {
++            if n < 127 {
++                if n < 9 {
++                    assert n == 8;
++                    assert agrees(8);
++                } else {
++                    assert n == 9;
++                    assert agrees(9);
++                }
++            } else {
++                if n < 128 {
++                    assert n == 127;
++                    assert agrees(127);
++                } else {
++                    assert n == 128;
++                    assert agrees(128);
++                }
++            }
++        }
++    } else {
++        if n < 257 {
++            if n < 255 {
++                assert n == 129;
++                assert agrees(129);
++            } else {
++                if n < 256 {
++                    assert n == 255;
++                    assert agrees(255);
++                } else {
++                    assert n == 256;
++                    assert agrees(256);
++                }
++            }
++        } else {
++            if n < 384 {
++                if n < 383 {
++                    assert n == 257;
++                    assert agrees(257);
++                } else {
++                    assert n == 383;
++                    assert agrees(383);
++                }
++            } else {
++                if n < 385 {
++                    assert n == 384;
++                    assert agrees(384);
++                } else {
++                    assert n == 385;
++                    assert agrees(385);
++                }
++            }
++        }
++    }
++}
++
++// Split at the instant the next byte forces out a full pending block.
++lemma pattern_step(n: int)
++    requires 0 <= n < 385
++    ensures pushed(stream_state(pattern_hash(n), pattern_words(n), n), patterned_byte(n)) ==
++        stream_state(pattern_hash(n + 1), pattern_words(n + 1), n + 1)
++{
++    let prior = stream_state(pattern_hash(n), pattern_words(n), n);
++    let next = pushed(prior, patterned_byte(n));
++    assert prior.bytes == n;
++    assert next.bytes == n + 1;
++    if n % 128 == 0 {
++        if n == 0 {
++            assert next.h == START256;
++        } else {
++            assert next.h == compressed(prior.h, prior.words, prior.bytes, false);
++        }
++        if n < 128 {
++            assert n == 0;
++            assert next.words == pattern_words(1);
++        } else if n < 256 {
++            assert n == 128;
++            assert next.words == pattern_words(129);
++        } else if n < 384 {
++            assert n == 256;
++            assert next.words == pattern_words(257);
++        } else {
++            assert n == 384;
++            assert next.words == pattern_words(385);
++        }
++        assert next.words == pattern_words(n + 1);
++        assert next.h == pattern_hash(n + 1);
++    } else {
++        assert next.h == pattern_hash(n + 1);
++        assert next.words == pattern_words(n + 1);
++    }
++}
 diff --git a/src/blake2.spec.mkt b/src/blake2.spec.mkt
-index d8609c8..15081de 100644
+index d8609c8..e824751 100644
 --- a/src/blake2.spec.mkt
 +++ b/src/blake2.spec.mkt
 @@ -1,12 +1,430 @@
@@ -1159,7 +1425,7 @@ index d8609c8..15081de 100644
 
  /// Unkeyed BLAKE2b-256 state. Copying the state forks a message prefix.
  #[derive(Copy)]
-@@ -16,12 +434,25 @@ pub struct Stream {
+@@ -16,25 +434,146 @@ pub struct Stream {
      bytes: u64,
  }
 
@@ -1173,6 +1439,96 @@ index d8609c8..15081de 100644
 +    }
 +}
 +
++// Load a range into the remaining space of a pending block.
++spec fn extended(words: [u64; 16], data: Seq<u8>, start: int, offset: int, n: int) -> [u64; 16]
++    requires 0 <= start && 0 <= n && start + n <= data.len()
++    requires 0 <= offset && offset + n <= 128
++    decreases n
++{
++    if n == 0 {
++        words
++    } else {
++        let prior = extended(words, data, start, offset, n - 1);
++        let i = offset + (n - 1);
++        let lane = i / 8;
++        prior.update(lane, prior[lane] | ((data[start + (n - 1)] as u64) <<% (((i % 8) * 8) as u32)))
++    }
++}
++
++spec fn single_block(s: Stream, data: Seq<u8>, start: int, n: int) -> Stream
++    requires 0 <= start && 0 <= n && start + n <= data.len()
++    requires s.bytes as int % 128 + n <= 128
++{
++    let offset = s.bytes as int % 128;
++    if n == 0 {
++        s
++    } else {
++        let words = if offset == 0 { packed(data, start, n) }
++            else { extended(s.words, data, start, offset, n) };
++        Stream { h: s.h, words: words, bytes: s.bytes +% (n as% u64) }
++    }
++}
++
++spec fn patterned_byte(n: int) -> u8 {
++    (n * 131 + 17) as% u8
++}
++
++// Pending words depend only on the current block. At a boundary the
++// first new byte replaces the entire pending block.
++spec fn pattern_words(n: int) -> [u64; 16]
++    requires 0 <= n
++    decreases n
++{
++    if n == 0 { [0u64; 16] }
++    else if (n - 1) % 128 == 0 {
++        [0u64; 16].update(0, patterned_byte(n - 1) as u64)
++    } else {
++        let at = (n - 1) % 128;
++        let words = pattern_words(n - 1);
++        let word = words[at / 8] | ((patterned_byte(n - 1) as u64) <<% (((at % 8) * 8) as u32));
++        words.update(at / 8, word)
++    }
++}
++
++spec fn pattern_hash(n: int) -> [u64; 8]
++    requires 0 <= n
++    decreases n
++{
++    if n == 0 { START256 }
++    else if n > 1 && (n - 1) % 128 == 0 {
++        compressed(pattern_hash(n - 1), pattern_words(n - 1), (n - 1) as% u64, false)
++    } else { pattern_hash(n - 1) }
++}
++
++spec fn stream_state(h: [u64; 8], words: [u64; 16], n: int) -> Stream {
++    Stream { h: h, words: words, bytes: n as% u64 }
++}
++
++spec fn pattern_input(n: int) -> [u8; 385]
++    requires 0 <= n <= 385
++    decreases n
++{
++    if n == 0 { [0u8; 385] }
++    else { pattern_input(n - 1).update(n - 1, patterned_byte(n - 1)) }
++}
++
++spec fn agrees(n: int) -> bool
++    requires 0 <= n <= 385
++{
++    let state = stream_state(pattern_hash(n), pattern_words(n), n);
++    serialized32(compressed(state.h, state.words, state.bytes, true), 32)
++        == serialized64(last_block(pattern_input(n), n, 32), 64).subrange(0, 32)
++}
++
++// Sequential bytes for the 129-byte personalization vector.
++spec fn ramp(n: int) -> [u8; 129]
++    requires 0 <= n <= 129
++    decreases n
++{
++    if n == 0 { [0u8; 129] }
++    else { ramp(n - 1).update(n - 1, (n - 1) as% u8) }
++}
++
  /// Initialize an empty message.
  pub fn start() -> Stream
 -    ensures result.bytes == 0;
@@ -1184,15 +1540,31 @@ index d8609c8..15081de 100644
 +pub fn start_personal(person: &[u8; 16]) -> Stream
 +    ensures result.bytes == 0
 +    ensures result == personalized(START256, person);
++
++// A full pending block is compressed only when the next byte arrives.
++spec fn pushed(s: Stream, byte: u8) -> Stream {
++    let at = s.bytes as int % 128;
++    let flush = at == 0 && s.bytes != 0;
++    let h = if flush { compressed(s.h, s.words, s.bytes, false) } else { s.h };
++    let words = if flush { [0u64; 16] } else { s.words };
++    let word = words[at / 8] | ((byte as u64) <<% (((at % 8) * 8) as u32));
++    Stream { h: h, words: words.update(at / 8, word), bytes: s.bytes +% 1 }
++}
 
  /// Append one byte. A full 64-bit byte counter rejects further input atomically.
  pub fn push(s: &mut Stream, byte: u8) -> bool
-@@ -31,10 +462,14 @@ pub fn push(s: &mut Stream, byte: u8) -> bool
+     ensures result == (old(s).bytes < u64::MAX)
+     ensures result ==> s.bytes == old(s).bytes + 1
++    ensures result ==> s == pushed(old(s), byte)
+     ensures !result ==> s == old(s);
 
  /// Append the byte range [start, end). Invalid ranges and counter overflow leave the state untouched.
  pub fn update(s: &mut Stream, data: &[u8], start: usize, end: usize) -> bool
 +    ensures result == (start <= end && end <= data.len()
 +        && end as int - start as int <= u64::MAX - old(s).bytes as int)
++    ensures result && (old(s).bytes == 0 || old(s).bytes % 128 != 0) &&
++        old(s).bytes as int % 128 + (end as int - start as int) <= 128 ==>
++        s == single_block(old(s), data, start as int, end as int - start as int)
 +    ensures result ==> s.bytes as int == old(s).bytes as int + (end as int - start as int)
      ensures !result ==> s == old(s);
 
@@ -1203,7 +1575,7 @@ index d8609c8..15081de 100644
 
  /// BLAKE2b-512 streaming state. The type preserves the selected digest length.
  #[derive(Copy)]
-@@ -42,14 +477,113 @@ pub struct Stream512 {
+@@ -42,14 +581,117 @@ pub struct Stream512 {
      inner: Stream,
  }
 
@@ -1220,6 +1592,9 @@ index d8609c8..15081de 100644
  pub fn update512(s: &mut Stream512, data: &[u8], start: usize, end: usize) -> bool
 +    ensures result == (start <= end && end <= data.len()
 +        && end as int - start as int <= u64::MAX - old(s).inner.bytes as int)
++    ensures result && (old(s).inner.bytes == 0 || old(s).inner.bytes % 128 != 0) &&
++        old(s).inner.bytes as int % 128 + (end as int - start as int) <= 128 ==>
++        s.inner == single_block(old(s).inner, data, start as int, end as int - start as int)
 +    ensures result ==> s.inner.bytes as int == old(s).inner.bytes as int + (end as int - start as int)
      ensures !result ==> s == old(s);
 -pub fn push512(s: &mut Stream512, byte: u8) -> bool;
@@ -1227,6 +1602,7 @@ index d8609c8..15081de 100644
 +pub fn push512(s: &mut Stream512, byte: u8) -> bool
 +    ensures result == (old(s).inner.bytes < u64::MAX)
 +    ensures result ==> s.inner.bytes == old(s).inner.bytes + 1
++    ensures result ==> s.inner == pushed(old(s).inner, byte)
 +    ensures !result ==> s == old(s);
 +pub fn finish512(s: &Stream512) -> [u8; 64]
 +    ensures result == serialized64(compressed(s.inner.h, s.inner.words, s.inner.bytes, true), 64);

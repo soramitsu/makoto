@@ -10,7 +10,7 @@ from libraries.studies.qualification import require
 
 TARGETS = {
     "blst": "bls_min_pk::multiply_digit#s5.overflow.1",
-    "blake2": "blake2::update#s64.overflow.1",
+    "blake2": "blake2::update#s66.overflow.1",
     "record_reader": "compact_record::count#s11.overflow.1",
 }
 

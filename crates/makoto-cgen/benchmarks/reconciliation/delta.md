@@ -271,6 +271,36 @@ python3.12 -OB "$bench/seed_timing.py" "$run" --delta --rust-delta --replay "$v/
 python3.12 -OB "$bench/seed_timing.py" "$run" --delta --replay "$v/full/hold-difference" --require-faster
 ```
 
+## Matched Rust rerun on 16 December 2026
+
+The [matched-only run](delta_runs.py) uses the same frozen `7f2d9dfc`
+Apple ARM64 batch and the same deferred algorithm in Rust columns. The
+two million-row chains won 65 and 85 of 120 elapsed pairs. Their paired
+median Rust/Makoto ratios were 1.0184 and 1.0389. Five of seven independent
+mixes passed. For 95% maintenance, Makoto won 60 pairs with a median
+Makoto/Rust ratio of 1.0008. For full-width carries it won 53 with a
+ratio of 1.4206. On this busy M1 Ultra, every position-adjusted elapsed
+interval included parity. The experiment remains opt-in.
+
+Each chain passed 17,867,493 correctness checks. On 12,366 refusals from
+seeded boundary states, Makoto and the matched Rust columns both preserved
+the previous totals. The separate receipt-based Rust port changed totals
+in 6,534 cases. This result depends on the order of writes in that port.
+The batch uses pairs of 64-bit words and does not exercise the compiler's
+128-bit division helper.
+
+Point `v` at the matched archive. For a fresh run, replace
+`--replay "$v/matched"` with `--out new-matched`. The replay checks the
+primary batch, both linked Rust loops and distinct paired clock records
+before calculating the results. The saved run returns 2 with
+`--require-faster` because both missed mixes count toward the gate.
+
+```sh
+bench=crates/makoto-cgen/benchmarks/reconciliation
+python3.12 -OB "$bench/delta_runs.py" "$v/delta-run" --matched-only \
+  --replay "$v/matched" --markdown --require-faster
+```
+
 ## Bounded projection
 
 The [bounded caller](projection.md) uses the same Makoto kernel and

@@ -4,6 +4,7 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -13,8 +14,10 @@ from unittest.mock import patch
 
 if __package__:
     from . import checkout
+    from .studies.blake2_tests import original_tests as original_blake2_tests
 else:
     import checkout
+    from studies.blake2_tests import original_tests as original_blake2_tests
 
 
 class CheckoutTests(unittest.TestCase):
@@ -63,6 +66,26 @@ class CheckoutTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "regular file"):
             checkout.source_digest(self.root)
 
+    def test_checkout_preserves_lf_with_automatic_crlf_enabled(self):
+        upstream = self.root / "upstream"
+        upstream.mkdir()
+        checkout.git(upstream, "init", "--object-format=sha1")
+        checkout.git(upstream, "config", "core.autocrlf", "false")
+        content = b'[package]\nname = "byteorder"\n'
+        (upstream / "Kamotsu.toml").write_bytes(content)
+        checkout.git(upstream, "add", "Kamotsu.toml")
+        checkout.git(upstream, "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                     "-c", "commit.gpgsign=false", "commit", "-m", "library")
+        pin = dict(url=upstream.as_uri(), sha256=checkout.source_digest(upstream),
+                   revision=checkout.git(upstream, "rev-parse", "HEAD").decode().strip())
+        config = self.root / "gitconfig"
+        config.write_text("[core]\n    autocrlf = true\n", encoding="ascii")
+        with patch.dict(os.environ, GIT_CONFIG_GLOBAL=str(config), GIT_ALLOW_PROTOCOL="file"):
+            checkout.checkout(self.root, "byteorder", pin, False)
+            checkout.checkout(self.root, "byteorder", pin, True)
+            self.assertEqual((self.root / "byteorder/Kamotsu.toml").read_bytes(), content)
+            self.assertEqual(checkout.git(upstream, "config", "--global", "core.autocrlf").strip(), b"true")
+
     def test_check_only_reports_missing_and_preserves_existing_paths(self):
         self.write_sources()
         script = self.root / "checkout.py"
@@ -84,6 +107,79 @@ class CheckoutTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "independent"):
             checkout.checkout(self.root, "byteorder", self.pin, False)
         self.assertTrue(destination.is_symlink())
+
+    def test_linked_digest_includes_auxiliary_files_package_names_and_modes(self):
+        folder = self.root / "client"
+        folder.mkdir()
+        (folder / "src").mkdir()
+        (folder / "src/main.mkt").write_bytes(b"fn main() {}")
+        auxiliary = folder / "README.md"
+        auxiliary.write_bytes(b"usage")
+        auxiliary.chmod(0o755)
+        initial = checkout.exported_digests(self.root, ["client"])
+        checksum = checkout.closure_digest(initial)
+        self.assertNotEqual(checksum, checkout.closure_digest({"peer": initial["client"]}))
+        checkout.git(folder, "init", "--object-format=sha1")
+        checkout.git(folder, "add", "--force", ".")
+        self.assertEqual(checkout.source_digest(folder), initial["client"])
+        with self.assertRaisesRegex(ValueError, "unexpected packages"):
+            checkout.exported_digests(self.root, ["client", "absent"])
+        with self.assertRaisesRegex(ValueError, "unexpected entry"):
+            checkout.exported_digests(self.root, ["client"])
+        shutil.rmtree(folder / ".git")
+        auxiliary.chmod(0o644)
+        self.assertNotEqual(initial, checkout.exported_digests(self.root, ["client"]))
+        auxiliary.chmod(0o755)
+        auxiliary.write_bytes(b"changed")
+        self.assertNotEqual(initial, checkout.exported_digests(self.root, ["client"]))
+        auxiliary.unlink()
+        auxiliary.symlink_to("src/main.mkt")
+        with self.assertRaisesRegex(ValueError, "unexpected entry"):
+            checkout.exported_digests(self.root, ["client"])
+
+    def test_linked_services_are_root_scoped_and_fail_before_publication(self):
+        root = Path(__file__).resolve().parent
+        packages = checkout.load_sources(root)
+        patches = checkout.release_patches(root, packages, services=True)
+        linked = tomllib.loads((root / "sources.toml").read_text())["linked_services"]
+        host = root / "studies/host-callers"
+        self.assertEqual(linked.keys(), tomllib.loads((host / "sources.toml").read_text())["services"].keys())
+        combined = checkout.host_patches(root, packages, patches)
+        self.assertFalse(linked.keys() & patches.keys())
+        self.assertNotIn("norito", patches)
+        self.assertIn("norito", combined)
+        with self.assertRaisesRegex(ValueError, "replace"):
+            checkout.host_patches(root, packages, combined)
+        if any(not (root / name / ".git").exists() for name in [*combined, "simdutf8", "aead"]):
+            self.skipTest("populate the host caller closures to check their linked exports")
+
+        shared = {}
+        for name, count in (("iroha_config", 12), ("iroha", 38), ("iroha_p2p", 46)):
+            with self.subTest(name=name):
+                destination = self.root / name
+                exported = checkout.export_catalog(root, packages, patches, name, destination, services=True)
+                self.assertEqual(len(exported), count)
+                self.assertEqual(checkout.closure_digest(exported), linked[name])
+                self.assertFalse(any(destination.rglob(".git")))
+                for item, digest in exported.items():
+                    self.assertEqual(shared.setdefault(item, digest), digest, item)
+                toolchain = tomllib.loads((destination / name / "Kamotsu.toml").read_text())["toolchain"]
+                self.assertEqual(toolchain["makoto"], "0.2.0")
+                self.assertEqual(toolchain["proof_profile"], "makoto-linear/4")
+                sources = [path.read_text() for path in destination.glob("*/src/*.mkt")]
+                self.assertTrue(any("#[contract_model(" in text for text in sources))
+                self.assertFalse(any("#[contract_cases(" in text for text in sources))
+                capabilities = tomllib.loads((destination / name / "Kamotsu.toml").read_text())["capabilities"]
+                self.assertTrue(capabilities["alloc"])
+                self.assertNotIn("io", capabilities)
+                with self.assertRaisesRegex(ValueError, "already exists"):
+                    checkout.export_catalog(root, packages, patches, name, destination, services=True)
+        self.assertEqual(len(shared), 54)
+        rejected = self.root / "rejected"
+        with patch.object(checkout, "closure_digest", return_value="0" * 64):
+            with self.assertRaisesRegex(ValueError, "linked services SHA-256 mismatch"):
+                checkout.export_catalog(root, packages, patches, "iroha_config", rejected, services=True)
+        self.assertFalse(rejected.exists())
 
     def test_release_export_binds_input_patch_and_result_without_touching_a_checkout(self):
         root = Path(checkout.__file__).resolve().parent
@@ -192,6 +288,51 @@ class CheckoutTests(unittest.TestCase):
                         self.assertIn("fn sign_extension_at_the_word_limit()", current.pop())
                     self.assertEqual(current, answers)
 
+    def check_example_pairs(self, spec, count):
+        names = re.findall(r"^pub fn (\w+)\(", spec, re.M)
+        self.assertEqual(len(names), count)
+        # Unit calls can omit the result. Host operations use admits and forbids.
+        examples = re.findall(r"^example (\w+)\((?:(?!^example ).)*?\)\s*(==|!=|;|admits\b|forbids\b)",
+                              spec, re.M | re.S)
+        self.assertEqual(len(examples), len(re.findall(r"^example ", spec, re.M)))
+        pairs = [(fn, op in ("==", ";", "admits")) for fn, op in examples]
+        self.assertCountEqual(pairs, [(fn, positive) for fn in names for positive in (True, False)])
+
+    def test_example_pairs_require_opposite_results_for_each_function(self):
+        spec = """pub fn read() -> bool uses io;
+pub fn clear(out: &mut [u8]);
+example read() admits true;
+example read() forbids false;
+example clear([1] => [0]);
+example clear([1] => [1]) != ();
+"""
+        self.check_example_pairs(spec, 2)
+        for edited in (spec.replace("forbids", "admits"), spec.replace(" != ()", "")):
+            with self.assertRaises(AssertionError):
+                self.check_example_pairs(edited, 2)
+
+    def test_host_trial_only_publishes_two_frame_specifications_in_norito(self):
+        root = Path(checkout.__file__).resolve().parent
+        if not (root / "norito/.git").exists():
+            self.skipTest("populate norito for the frame specification trial")
+        pins = checkout.load_sources(root)
+        trial = checkout.release_patches(root / "studies/host-callers", pins)
+        self.assertNotIn("norito", checkout.release_patches(root, pins, services=True))
+
+        def export(folder, patch):
+            dest = self.root / folder
+            dest.mkdir()
+            checkout.export_package(root, dest, "norito", pins["norito"], patch)
+            return {p.relative_to(dest).as_posix(): p.read_bytes() for p in dest.rglob("*") if p.is_file()}
+
+        expected = export("catalog", None)
+        path = "norito/src/frame.spec.mkt"
+        for function in (b"declared", b"valid"):
+            declaration = b"\nspec fn " + function + b"("
+            self.assertEqual(expected[path].count(declaration), 1)
+            expected[path] = expected[path].replace(declaration, b"\npub " + declaration[1:])
+        self.assertEqual(export("trial", trial["norito"]), expected)
+
     def test_shared_arithmetic_trial_preserves_signatures_and_original_tests(self):
         root = Path(checkout.__file__).resolve().parent
         name = "iroha_primitives"
@@ -219,11 +360,25 @@ class CheckoutTests(unittest.TestCase):
                     self.assertTrue(original)
                     self.assertEqual(signature.findall(after), original)
                     if suffix == ".spec.mkt":
+                        self.check_example_pairs(after, len(original))
                         # Private recursive specifications may constrain their arguments.
                         for declaration in signature.finditer(after):
                             contract = after[declaration.end():].split(";", 1)[0]
                             self.assertNotRegex(contract, r"(?m)^\s*requires\b")
                     else:
+                        if module == "numeric_frame":
+                            # Restore only the three original assertions with proof-only hints.
+                            after, hints = re.subn(r" by \{\n(?:        assert [^;\n]+;\n)+    \}(?=;)", "", after)
+                            self.assertEqual(hints, 3)
+                        if module == "quantity":
+                            # Strip only the two proofs before the original decimal assertions.
+                            # Each proof statement fits on a line, including any braces in its value.
+                            proof = (r"^    proof \{\n(?:        (?:let expected = |assert |decimal_determined\()"
+                                     r"(?:[^{}\n]|\{[^{}\n]*\})+;\n)+    \}\n")
+                            for assertion in ("assert q.magnitude[0] == 1 && q.scale == 28;", "assert len == Some(30);"):
+                                anchor = r"(?=    " + re.escape(assertion) + ")"
+                                after, hints = re.subn(proof + anchor, "", after, flags=re.M)
+                                self.assertEqual(hints, 1)
                         self.assertEqual(len(body.findall(before)), count)
                         self.assertEqual(body.findall(after), body.findall(before))
 
@@ -253,15 +408,14 @@ class CheckoutTests(unittest.TestCase):
                 before, after = [(d / src / f"{module}.spec.mkt").read_text() for d in (old, new)]
                 self.assertEqual(signature.findall(after), signature.findall(before))
                 self.assertNotRegex(after, r"(?m)^\s*requires\b")
-                self.assertCountEqual(re.findall(r"^example (\w+)\(", after, re.M),
-                                      [item for item, _ in signature.findall(before)] * 2)
+                self.check_example_pairs(after, len(signature.findall(before)))
 
     def test_field_trials_keep_the_public_api_and_all_upstream_vectors(self):
         self.check_library_exports({
             "blst": {"bls_min_pk": (8, 7)},
             "blake2": {"blake2": (13, 10)},
-            "blake3": {"blake3": (6, 2, {"finish", "finish_xof"})},
-            "curve25519_dalek": {"edwards": (6, 7, {"basepoint_bytes", "reduce_scalar", "scalar_mul_add"})},
+            "blake3": {"blake3": (6, 2)},
+            "curve25519_dalek": {"edwards": (6, 7)},
         })
 
     def test_reader_and_arithmetic_trials_preserve_the_api_and_upstream_tests(self):
@@ -277,10 +431,10 @@ class CheckoutTests(unittest.TestCase):
             "iroha_version": {"version_wire": (5, 2), "version_diagnostic": (4, 1)},
             "iroha_data_model": {
                 "i105_account": (1, 1), "compact_record": (8, 1), "keyed_schema": (1, 1), "keyed_lookup": (4, 3),
-                "epoch_boundary": (2, 0, {"successor"}), "genesis_consensus": (8, 5), "transfer_input": (12, 8),
+                "epoch_boundary": (2, 0), "genesis_consensus": (8, 5), "transfer_input": (12, 8),
             },
             "iroha_sumeragi": {
-                "sumeragi": (12, 7), "da_manifest": (4, 1, {"verify"}),
+                "sumeragi": (12, 7), "da_manifest": (4, 1),
                 "qc_wire": (11, 2),
             },
         })
@@ -336,7 +490,7 @@ class CheckoutTests(unittest.TestCase):
             },
             "iroha_model_base": {"chain_id": (2, 3), "peer_id": (4, 4)},
             "iroha_genesis": {"genesis_epoch": (4, 1), "genesis_fees": (3, 2), "genesis_roster": (2, 1)},
-            "ed25519_dalek": {"ed25519_dalek": (6, 5, {"public_key"})},
+            "ed25519_dalek": {"ed25519_dalek": (6, 5)},
             "iroha_torii_shared": {"canonical_get": (6, 4), "resource_names": (5, 2)},
         })
 
@@ -368,6 +522,28 @@ class CheckoutTests(unittest.TestCase):
             },
         }, services=True)
 
+    def original_peer_tests(self, tests):
+        """Remove only the added proof steps and restore the one-line BLS loop."""
+        proof = re.compile(r"^ +proof \{[^{}]*\}\n", re.M)
+        self.assertEqual([len(proof.findall(body)) for body in tests], [6, 2, 2, 7])
+        cases = [proof.sub("", body) for body in tests]
+        for index, invariants in (
+            (0, ("9 <= i && i % 2 == 1", "data[0] == 106 && data[1] == 49",
+                 "forall |j in 2..9| data[j] == 0", "marked(data, (i as int - 9) / 2)",
+                 "contents(data, 0, [0u8; 48])")),
+            (2, ("record(out, 0, key)",)),
+            (3, ("9 <= pos && pos % 2 == 1", "wire[0] == 76 && wire[1] == 34",
+                 "forall |j in 2..9| wire[j] == 0", "marked(wire, (pos as int - 9) / 2)")),
+        ):
+            added = "".join(f"        invariant {fact}\n" for fact in invariants)
+            self.assertEqual(cases[index].count(added), 1)
+            cases[index] = cases[index].replace(added, "")
+        cases[0] = cases[0].replace(
+            "    while i < data.len()\n        decreases data.len() - i\n"
+            "    {\n        data[i] = 1;\n        i += 2;\n    }",
+            "    while i < data.len() decreases data.len() - i { data[i] = 1; i += 2; }")
+        return cases
+
     def check_library_exports(self, inventory, *, services=False, catalogued=False):
         """Compare complete declarations, including array return types and multiline parameters."""
         root = Path(checkout.__file__).resolve().parent
@@ -397,9 +573,7 @@ class CheckoutTests(unittest.TestCase):
                     self.assertIn('makoto = "0.2.0"', (new / manifest).read_text())
                 else:
                     self.assertEqual((old / manifest).read_bytes(), (new / manifest).read_bytes())
-                for module, expected in modules.items():
-                    functions, tests = expected[:2]
-                    unpaired = expected[2] if len(expected) == 3 else set()
+                for module, (functions, tests) in modules.items():
                     for suffix in (".spec.mkt", ".mkt"):
                         path = Path(name) / "src" / (module + suffix)
                         before, after = ((d / path).read_text() for d in (old, new))
@@ -419,15 +593,76 @@ class CheckoutTests(unittest.TestCase):
                         self.assertEqual(layout.findall(after), layout.findall(before))
                         if suffix == ".mkt":
                             if name == "blake2":
-                                # Only these three new lines may differ inside the tests.
-                                for fact in ("state.bytes as int <= n as int",
-                                             "initial.inner.bytes as int <= i as int",
-                                             "expected.bytes as int <= i as int"):
-                                    line = f"        invariant {fact}\n"
-                                    self.assertEqual(after.count(line), 1)
-                                    after = after.replace(line, "")
+                                after = original_blake2_tests(after)
+                            if name == "blake3":
+                                # Only the three facts about the public streaming state may
+                                # be added at the existing 3,073-byte vector loop.
+                                loop = "    while i < 3073\n"
+                                facts = (
+                                    "        invariant state.chunk as int * 1024 + state.blocks as int * 64"
+                                    " + state.used as int == i as int\n"
+                                    "        invariant state.used <= 64 && state.blocks <= 15 && state.depth <= 54\n"
+                                    "        invariant state.depth == ones(state.chunk as int)\n"
+                                )
+                                self.assertEqual(after.count(loop + facts), 1)
+                                after = after.replace(loop + facts, loop)
                             self.assertEqual(len(test.findall(before)), tests)
                             revised = test.findall(after)
+                            if module == "peer_id":
+                                revised = self.original_peer_tests(revised)
+                            if module == "sumeragi":
+                                # Only the bitmap loop facts and the two proof blocks
+                                # immediately before the original checks may differ.
+                                facts = ("        invariant forall |j in 0..i| boundary[j] == 255\n"
+                                         "        invariant forall |j in i..128| boundary[j] == 0\n")
+                                self.assertEqual(revised[2].count(facts), 1)
+                                revised[2] = revised[2].replace(facts, "")
+                                for index, next_line in (
+                                    (2, "    let last = exact_signers(1024, &boundary);"),
+                                    (3, "    assert accepted && !wrong_size && !height && !epoch && !digest && !instance;"),
+                                ):
+                                    block = re.compile(r"^    proof \{\n(?:        (?:assert |counted\()[^;{}\n]+;\n)+"
+                                                       r"    \}\n(?=" + re.escape(next_line) + ")", re.M)
+                                    revised[index], count = block.subn("", revised[index])
+                                    self.assertEqual(count, 1)
+                            if module == "torii_http":
+                                # Only the frame proof between the original genesis
+                                # request and its byte-for-byte assertion may differ.
+                                frame = re.compile(
+                                    r"(?<=    let n = block_subscription\(1, &mut out\);\n)"
+                                    r"    proof \{\n(?:        assert [^;{}\n]+;\n)+    \}\n"
+                                    r"(?=    assert n == Some\(49\) && out == original;)", re.M)
+                                self.assertEqual(sum(len(frame.findall(body)) for body in revised), 1)
+                                revised = [frame.sub("", body) for body in revised]
+                            if module == "block_entries":
+                                loop = "    while i < 8\n        invariant i <= 8\n"
+                                facts = (
+                                    "        invariant !entries.failed && entries.count == 0"
+                                    " && entries.tree == iroha_merkle::empty_frontier()\n"
+                                    "        invariant if i < 8 { entries.part == Part::Count && entries.used == i }\n"
+                                    "            else { entries.part == Part::ItemLength && entries.used == 0 }\n"
+                                )
+                                self.assertEqual(revised[0].count(loop + facts), 1)
+                                revised[0] = revised[0].replace(loop + facts, loop)
+                            if module == "resource_names":
+                                loop = "        while j < size\n"
+                                guarded = loop + "            invariant join <= j\n"
+                                self.assertEqual(sum(body.count(guarded) for body in revised), 1)
+                                revised = [body.replace(guarded, loop) for body in revised]
+                            if module == "signed_payload":
+                                # The test still constructs the same bytes, checks the same result
+                                # and makes both original invalid edits. Only proof steps may differ.
+                                hints = (
+                                    "        invariant i % 2 == 0\n"
+                                    "        invariant 10 <= i\n"
+                                    "        invariant signature_header(data)\n"
+                                    "        invariant element_lengths(data, (i as int - 10) / 2)\n"
+                                    "        invariant signature_bytes(data, [0u8; 64])\n"
+                                )
+                                self.assertEqual(sum(body.count(hints) for body in revised), 1)
+                                block = re.compile(r"^ +proof \{[^{}]*\}\n", re.M)
+                                self.assertEqual(sum(len(block.findall(body)) for body in revised), 4)
+                                revised = [block.sub("", body.replace(hints, "")) for body in revised]
                             if name == "hex":
                                 # Only the two calls proving the single-byte inverse may be added.
                                 for line in ("        proof { pair_value(byte, pair, LetterCase::Lower); }\n",
@@ -455,14 +690,7 @@ class CheckoutTests(unittest.TestCase):
                                                      "    ensures result == finished(appended(EMPTY, data, 0, data.len()))")
                                 else:
                                     self.assertNotRegex(contract, r"(?m)^\s*requires\b")
-                            names = {item[0] for item in original}
-                            self.assertLessEqual(unpaired, names)
-                            # Unit-returning functions can state a positive example as a bare call.
-                            examples = re.findall(r"^example (\w+)\((?:(?!^example ).)*?\)\s*(==|!=|;)",
-                                                  after, re.M | re.S)
-                            self.assertEqual(len(examples), len(re.findall(r"^example ", after, re.M)))
-                            pairs = [(fn, "==" if op == ";" else op) for fn, op in examples]
-                            self.assertCountEqual(pairs, [(fn, op) for fn in names - unpaired for op in ("==", "!=")])
+                            self.check_example_pairs(after, len(original))
 
     def test_services_export_keeps_legacy_consumers_on_the_original_library(self):
         root = Path(checkout.__file__).resolve().parent
@@ -548,6 +776,11 @@ class CheckoutTests(unittest.TestCase):
                 ceiling = tomllib.loads((new / name / policy).read_text())
                 self.assertEqual(manifest["capabilities"], {effect: True})
                 self.assertEqual(ceiling["capabilities"]["allow"], [effect])
+                if name in ("iroha_observer_store", "tempfile"):
+                    driver = new / name / "conformance"
+                    caps = tomllib.loads((driver / "Kamotsu.toml").read_text())["capabilities"]
+                    self.assertTrue(caps["alloc"])
+                    self.assertEqual(caps.get("io", False), name == "iroha_observer_store")
                 if name == "getrandom":
                     for word in ("u32", "u64"):
                         self.assertIn(f"random_{word}() -> Option<{word}>", before.read_text())
@@ -588,7 +821,7 @@ class CheckoutTests(unittest.TestCase):
         policy = tomllib.loads((new / names[0] / "Kotowari.toml").read_text())
         self.assertEqual(policy["capabilities"]["allow"], ["fs"])
         self.assertEqual(manifest(new / names[0] / "conformance")["capabilities"],
-                         {"fs": True, "io": True, "env": True})
+                         {"alloc": True, "fs": True, "io": True, "env": True})
 
     def test_changed_patch_is_refused_before_export(self):
         self.write_sources()

@@ -44,6 +44,8 @@ let records=cert.profile==RECORD_CASES && version==Version::V4 && cert.prepared;
 let finite=cert.profile==FINITE_COLLECTIONS && version==Version::V4 && cert.prepared;
 let equality=cert.profile==CONSTRUCTOR_EQUALITY && version==Version::V4 && cert.prepared;
 let sequences=cert.profile==RECORD_SEQUENCES && version==Version::V4 && cert.prepared;
+let contracts=cert.profile==FINITE_CONTRACTS && version==Version::V4 && cert.prepared;
+let models=cert.profile==CONTRACT_MODELS && version==Version::V4 && cert.prepared;
 let closed_store=cert.profile==CLOSED_STORE && version==Version::V4 && cert.prepared;
 let record_paths=cert.profile==RECORD_PATHS && version==Version::V4 && cert.prepared;
 let structural_wf=cert.profile==STRUCTURAL_WF && version==Version::V4 && cert.prepared;
@@ -55,7 +57,13 @@ if IDENTITY {return Err(FAIL.into(),);}
 if cert.encode()?!=bytes {return Err(FAIL.into());}
 if cert.prepared && version!=Version::V4 {return Err(FAIL.into());}
 let prepared_goal;
-let goal=if halves {
+let goal=if contracts {
+ prepared_goal=linear4::prepare_contract_cases(&obligation.goal,definitions)?;
+ &prepared_goal
+} else if models {
+ prepared_goal=linear4::prepare_contract_models(&obligation.goal,definitions)?;
+ &prepared_goal
+} else if halves {
  prepared_goal=linear4::prepare_contiguous(&obligation.goal,definitions)?;
  &prepared_goal
 } else if push {
@@ -223,13 +231,18 @@ def extract(source, derivation):
         steps.append("  | " + ident(m[1]) + "".join(f" (p{i} : {t})" for i,t in enumerate(args)))
     check = item(source, "check")
     flow = inner(check)
-    binding = re.search(r"if \(!halves[^{}]*\{", flow)
+    binding = re.search(r"if \(!contracts[^{}]*\{", flow)
     if not binding:
         raise ValueError("unrecognized certificate profile dispatch")
     identity = binding[0][3:-1].strip()
-    known = {"(!halves&&!push&&!host&&!crypto&&!constructor&&!data&&!records&&!finite&&!equality&&!sequences&&!closed_store&&!record_paths&&!structural_wf&&!fold_step&&!map_cancel&&!map_updates&&!record_concat&&cert.profile!=version.profile())":"profile", "cert.base!=base":"base",
+    known = {"(!halves&&!push&&!host&&!crypto&&!constructor&&!data&&!records&&!finite&&!equality&&!sequences&&!contracts&&!models&&!closed_store&&!record_paths&&!structural_wf&&!fold_step&&!map_cancel&&!map_updates&&!record_concat&&cert.profile!=version.profile())":"profile", "cert.base!=base":"base",
              "cert.id!=obligation.id":"id", "cert.goal!=g.bundle.goal_names[i].digest":"goal"}
-    keys = [known["".join(tokens(term))] for term in identity.split("||")]
+    # The first two disjuncts are refusals tied to the regenerated goal,
+    # independent of the four fields carried by the certificate.
+    guard, models, *terms = identity.split("||")
+    require(guard, "(!contracts && version == Version::V4 && definitions.contract_cases(&obligation.goal))")
+    require(models, "(!models && version == Version::V4 && definitions.contract_models(&obligation.goal))")
+    keys = [known["".join(tokens(term))] for term in terms]
     if keys != ["profile", "base", "id", "goal"]:
         raise ValueError("incomplete or reordered native identity checks")
     # The first candidate can be the singleton Pruned. Select the enum union.
@@ -255,6 +268,8 @@ def extract(source, derivation):
                       ("RECORD_CASES", identity_rules.RECORD_CASES), ("FINITE_COLLECTIONS", identity_rules.FINITE_COLLECTIONS),
                       ("CONSTRUCTOR_EQUALITY", identity_rules.CONSTRUCTOR_EQUALITY),
                       ("RECORD_SEQUENCES", identity_rules.RECORD_SEQUENCES),
+                      ("FINITE_CONTRACTS", identity_rules.FINITE_CONTRACTS),
+                      ("CONTRACT_MODELS", identity_rules.CONTRACT_MODELS),
                       ("CLOSED_STORE", identity_rules.CLOSED_STORE),
                       ("RECORD_PATHS", identity_rules.RECORD_PATHS),
                       ("STRUCTURAL_WF", identity_rules.STRUCTURAL_WF),
@@ -316,6 +331,8 @@ def identityFields : List Field := [""" + ", ".join("."+x for x in keys) + "]\n"
     lean += f'def finiteCollections : String := "{identity_rules.FINITE_COLLECTIONS}"\n'
     lean += f'def constructorEquality : String := "{identity_rules.CONSTRUCTOR_EQUALITY}"\n'
     lean += f'def recordSequences : String := "{identity_rules.RECORD_SEQUENCES}"\n'
+    lean += f'def finiteContracts : String := "{identity_rules.FINITE_CONTRACTS}"\n'
+    lean += f'def contractModels : String := "{identity_rules.CONTRACT_MODELS}"\n'
     lean += f'def closedStore : String := "{identity_rules.CLOSED_STORE}"\n'
     lean += f'def recordPaths : String := "{identity_rules.RECORD_PATHS}"\n'
     lean += f'def structuralWf : String := "{identity_rules.STRUCTURAL_WF}"\n'
@@ -328,6 +345,25 @@ def identityFields : List Field := [""" + ", ".join("."+x for x in keys) + "]\n"
 
     lean += "\nend NativeProof.EvidenceSource\n"
     return lean, (selectors, step, cert, encode, check, replay, limit[0], "\n".join([profile[0], *extra, version])), names, tags
+
+
+def contract_projections():
+    # The dispatcher can select the empty-context True goal only after
+    # Ukehi accepts the original goal. The meaning of that predicate remains
+    # an explicit input to EvidencePreparation, outside this routing audit.
+    source = MODULE.with_name("linear4.rs").read_text()
+    require(inner(item(source, "prepare_contract_cases")), """
+        if !definitions.contract_cases(goal) {
+            return Err("finite contract cases do not establish the assertion".into());
+        }
+        Ok(Goal { binders: vec![], hyps: vec![], claim: Term::True })
+    """)
+    require(inner(item(source, "prepare_contract_models")), """
+        if !definitions.contract_models(goal) {
+            return Err("contract models do not establish the assertion".into());
+        }
+        Ok(Goal { binders: vec![], hyps: vec![], claim: Term::True })
+    """)
 
 
 def source_writer():
@@ -444,6 +480,7 @@ def main():
     parser.add_argument("--lean-path", type=Path, help="directory of compiled Lean modules for --wire")
     opts=parser.parse_args()
     source_writer()
+    contract_projections()
     lean, items, names, tags=extract(MODULE.read_text(), DERIVATION.read_text())
     path=HERE/"EvidenceSource.lean"
     if opts.write: path.write_text(lean)
@@ -542,6 +579,8 @@ def services_cases(names, tags):
               ("finite", identity_rules.FINITE_COLLECTIONS, 717),
               ("equality", identity_rules.CONSTRUCTOR_EQUALITY, 917),
               ("sequences", identity_rules.RECORD_SEQUENCES, 1017),
+              ("contracts", identity_rules.FINITE_CONTRACTS, 1918),
+              ("models", identity_rules.CONTRACT_MODELS, 2019),
               ("closed_store", identity_rules.CLOSED_STORE, 1117),
               ("record_paths", identity_rules.RECORD_PATHS, 1217),
               ("structural_wf", identity_rules.STRUCTURAL_WF, 1317),
@@ -551,7 +590,8 @@ def services_cases(names, tags):
               ("record_concat", identity_rules.RECORD_CONCAT, 1717)]
     for key, profile, goal in routes:
         route = dict(profile=profile, prepared=True)
-        start = f"{key}(17);"
+        original = {"contracts": 18, "models": 19}.get(key, 17)
+        start = f"{key}({original});"
         add(key, start + f"leaf({goal},direct);kernel({goal},[{goal}])", True,
             **route, weights=[[goal]])
         add(key+"-tree", start + f"tree({goal},1,1);kernel({goal+3},[{goal+3}])", True,
@@ -561,13 +601,17 @@ def services_cases(names, tags):
         add(key+"-parts", start + f"components({goal},components);leaf({goal+1},direct);"
             f"leaf({goal+2},direct);kernel({goal+1},[{goal+1}]);kernel({goal+2},[{goal+2}])",
             True, **route, translation="components", components=["direct","direct"], weights=[[goal+1],[goal+2]])
-        add(key+"-unprepared-weight", start + f"leaf({goal},direct);kernel({goal},[17])", **route)
+        add(key+"-unprepared-weight", start + f"leaf({goal},direct);kernel({goal},[{original}])", **route, weights=[[original]])
         for field, value in [("base",doc["goal"]),("id","wrong"),("goal",doc["base"])]:
             add(key+"-wrong-"+field, **route, **{field:value}, weights=[[goal]])
         # A canonical witness for one prepared goal cannot authorize a
         # different preparation selected by changing only its profile.
         for other, _, weight in routes:
             if other != key:
+                # The two contract projections have fixed harness results.
+                # Every other preparation adds its offset to the input.
+                if other not in ("contracts", "models"):
+                    weight += original - 17
                 add(key+"-with-"+other, start + f"leaf({goal},direct);kernel({goal},[{weight}])",
                     **route, weights=[[weight]])
         if profile != identity_rules.PROFILE_4:
@@ -576,6 +620,18 @@ def services_cases(names, tags):
         legacy = identity_rules.PROFILE if key == "prepare" else profile
         data = identity_rules.canonical(dict(doc, profile=legacy, prepared=True, weights=[[goal]]))
         cases["v3-"+("prepared" if key == "prepare" else key)] = (data, "rejected", "")
+    # Both ordinary identities and the other contract profile must be refused
+    # even with valid weights for the selected route. The synthetic goal 20
+    # exercises the fail-closed case where both input predicates hold.
+    for key, original, profile, goal, other in [
+            ("contracts", 18, identity_rules.FINITE_CONTRACTS, 1918, "models"),
+            ("models", 19, identity_rules.CONTRACT_MODELS, 2019, "contracts")]:
+        add(key+"-plain", weights=[[original]])
+        add(key+"-fallback", prepared=True, weights=[[original+100]])
+        add(key+"-contiguous", profile=identity_rules.CONTIGUOUS, prepared=True, weights=[[original+200]])
+        add("ordinary-"+key, key+"(17)", profile=profile, prepared=True, weights=[[goal]])
+        add(other+"-profile-"+key, profile=profile, prepared=True, weights=[[goal]])
+        add("both-"+key, profile=profile, prepared=True, weights=[[goal]])
     add("v3", profile=identity_rules.PROFILE)
     add("explicit-false", prepared=False)
     add("integer", prepared=1)
@@ -607,6 +663,14 @@ def replay_cases(items, names, tags):
         ("CONSTRUCTOR_EQUALITY && version == Version::V4 && cert.prepared", "CONSTRUCTOR_EQUALITY && version == Version::V4", "v4-equality-no-flag"),
         ("linear4::prepare_equality(&obligation.goal, definitions)?", "obligation.goal", "v4-equality-unprepared-weight"),
         ("linear4::prepare_equality(", "linear4::prepare_constructor(", "v4-equality-with-constructor"),
+        ("FINITE_CONTRACTS && version == Version::V4 && cert.prepared", "FINITE_CONTRACTS && version == Version::V4", "v4-contracts-no-flag"),
+        ("!contracts && version == Version::V4 && definitions.contract_cases(&obligation.goal)", "false", "v4-contracts-plain"),
+        ("linear4::prepare_contract_cases(&obligation.goal, definitions)?", "obligation.goal", "v4-contracts-unprepared-weight"),
+        ("linear4::prepare_contract_cases(", "linear4::prepare_collections(", "v4-contracts-with-finite"),
+        ("CONTRACT_MODELS && version == Version::V4 && cert.prepared", "CONTRACT_MODELS && version == Version::V4", "v4-models-no-flag"),
+        ("!models && version == Version::V4 && definitions.contract_models(&obligation.goal)", "false", "v4-models-plain"),
+        ("linear4::prepare_contract_models(&obligation.goal, definitions)?", "obligation.goal", "v4-models-unprepared-weight"),
+        ("linear4::prepare_contract_models(", "linear4::prepare_collections(", "v4-models-with-finite"),
         ("RECORD_SEQUENCES && version == Version::V4 && cert.prepared", "RECORD_SEQUENCES && version == Version::V4", "v4-sequences-no-flag"),
         ("linear4::prepare_sequences(&obligation.goal, definitions)?", "obligation.goal", "v4-sequences-unprepared-weight"),
         ("linear4::prepare_sequences(", "linear4::prepare_records(", "v4-sequences-with-records"),
@@ -660,7 +724,7 @@ def replay_cases(items, names, tags):
         ("linear4::prepare_host(&obligation.goal, definitions)?", "obligation.goal", "v4-host-unprepared-weight"),
         ("linear4::prepare_push(", "linear4::prepare_contiguous(", "v4-push-with-contiguous"),
         ("linear4::prepare_host(", "linear4::prepare_push(", "v4-host-with-push"),
-        ("(!halves && !push && !host && !crypto && !constructor && !data && !records && !finite && !equality && !sequences && !closed_store && !record_paths && !structural_wf && !fold_step && !map_cancel && !map_updates && !record_concat && cert.profile != version.profile())", "false", "v4-v3"),
+        ("(!halves && !push && !host && !crypto && !constructor && !data && !records && !finite && !equality && !sequences && !contracts && !models && !closed_store && !record_paths && !structural_wf && !fold_step && !map_cancel && !map_updates && !record_concat && cert.profile != version.profile())", "false", "v4-v3"),
         ("if cert.prepared && version != Version::V4", "if false && cert.prepared && version != Version::V4", "v3-prepared"),
         ("linear4::prepare_contiguous(&obligation.goal, definitions)?", "obligation.goal", "v4-contiguous-unprepared-weight"),
         ("linear4::prepare(&obligation.goal, definitions)?", "obligation.goal", "v4-prepare-unprepared-weight"),

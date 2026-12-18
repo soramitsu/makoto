@@ -6,6 +6,8 @@ mod affine;
 mod audit;
 mod cases;
 mod closed;
+mod closed_test;
+pub(crate) use closed_test::ClosedTests;
 mod codec;
 mod conditionals;
 mod congruence;
@@ -63,6 +65,8 @@ pub(crate) const PROFILE: &str = "makoto-linear/3";
 pub(crate) const PORTFOLIO: &str = "linear-elimination/3";
 /// [0.2] The native profile of Ukehi rules version 2 (A3 §5, D-193).
 pub(crate) const PROFILE_4: &str = "makoto-linear/4";
+/// Opt-in extension for closed, deterministic test assertions.
+pub(crate) const PROFILE_5: &str = "makoto-linear/5";
 /// Separate certificate interpretation for exact adjacent slice projections.
 /// Only a rules-2 package can request it, always with the prepared flag.
 const CONTIGUOUS: &str = "makoto-linear/4-contiguous/1";
@@ -72,6 +76,8 @@ const HOST_EQUALITY: &str = "makoto-linear/4-host-equality/1";
 const CRYPTO_EQUALITY: &str = "makoto-linear/4-crypto-equality/1";
 const RECORD_CASES: &str = "makoto-linear/4-record-cases/1";
 const RECORD_SEQUENCES: &str = "makoto-linear/4-record-sequences/1";
+const FINITE_CONTRACTS: &str = "makoto-linear/4-finite-contracts/1";
+const CONTRACT_MODELS: &str = "makoto-linear/4-contract-models/1";
 const CLOSED_STORE: &str = "makoto-linear/4-closed-store/1";
 const RECORD_PATHS: &str = "makoto-linear/4-record-paths/1";
 const STRUCTURAL_WF: &str = "makoto-linear/4-structural-wf/1";
@@ -86,7 +92,7 @@ const CLOSED_CONSTRUCTOR: &str = "makoto-linear/4-closed-constructor/1";
 pub(crate) const PORTFOLIO_4: &str = "linear-elimination/4";
 pub(crate) const MAX_EVIDENCE_BYTES: usize = 1 << 20;
 
-/// The native profile version a goal list is replayed under. It follows the Ukehi rules the
+/// The arithmetic certificate version for the modular goal. It follows the Ukehi rules the
 /// goals were generated under, which the package manifest selects: rules version 1 (a
 /// `makoto = "0.1.0"` package) keeps `makoto-linear/3` byte for byte, and rules version 2
 /// selects `makoto-linear/4` (A3 §5: version 3 is not selectable for rules version 2).
@@ -142,7 +148,54 @@ pub(crate) fn identity() -> ofuda::ofuda::Toolchain {
     identity_of(Version::V3)
 }
 
-pub(crate) fn identity_of(version: Version) -> ofuda::ofuda::Toolchain {
+/// Rules 3 extend the package language of proofs. The modular disjunct
+/// continues to use exactly the rules-2 arithmetic certificate reader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PackageVersion {
+    Modular(Version),
+    ClosedTests,
+}
+
+impl From<Version> for PackageVersion {
+    fn from(version: Version) -> Self { Self::Modular(version) }
+}
+
+impl PackageVersion {
+    pub(crate) fn of(g: &Generated) -> Self {
+        if g.closed_tests.is_some() { Self::ClosedTests } else { Version::of(g).into() }
+    }
+
+    pub(crate) fn profile(self) -> &'static str {
+        match self {
+            Self::Modular(v) => v.profile(),
+            Self::ClosedTests => PROFILE_5,
+        }
+    }
+
+    pub(crate) fn portfolio(self) -> &'static str {
+        match self {
+            Self::Modular(v) => v.portfolio(),
+            Self::ClosedTests => "linear-elimination/5",
+        }
+    }
+
+    fn kernel_version(self) -> &'static str {
+        match self {
+            Self::Modular(v) => v.kernel_version(),
+            Self::ClosedTests => "5",
+        }
+    }
+
+    fn ukehi_rules(self) -> u32 {
+        match self {
+            Self::Modular(v) => v.ukehi_rules(),
+            Self::ClosedTests => ukehi::CLOSED_TEST_RULE_VERSION,
+        }
+    }
+}
+
+pub(crate) fn identity_of(version: impl Into<PackageVersion>) -> ofuda::ofuda::Toolchain {
+    let version = version.into();
     let build = crate::identity::build_digest();
     // The source inventory covers the Makoto kernel, interpreter and host lowering.
     ofuda::ofuda::Toolchain {
@@ -196,7 +249,7 @@ pub(crate) fn check_definitions(
             crate::codes::NATIVE_PROOF,
             format!(
                 "{} cannot admit the recursive specification definition `{name}`: {reason}",
-                Version::of(g).profile()
+                PackageVersion::of(g).profile()
             ),
         ));
     }
@@ -545,6 +598,8 @@ fn check(
     let finite = cert.profile == FINITE_COLLECTIONS && version == Version::V4 && cert.prepared;
     let equality = cert.profile == CONSTRUCTOR_EQUALITY && version == Version::V4 && cert.prepared;
     let sequences = cert.profile == RECORD_SEQUENCES && version == Version::V4 && cert.prepared;
+    let contracts = cert.profile == FINITE_CONTRACTS && version == Version::V4 && cert.prepared;
+    let models = cert.profile == CONTRACT_MODELS && version == Version::V4 && cert.prepared;
     let closed_store = cert.profile == CLOSED_STORE && version == Version::V4 && cert.prepared;
     let record_paths = cert.profile == RECORD_PATHS && version == Version::V4 && cert.prepared;
     let structural_wf = cert.profile == STRUCTURAL_WF && version == Version::V4 && cert.prepared;
@@ -552,7 +607,11 @@ fn check(
     let map_cancel = cert.profile == MAP_CANCEL && version == Version::V4 && cert.prepared;
     let map_updates = cert.profile == MAP_UPDATES && version == Version::V4 && cert.prepared;
     let record_concat = cert.profile == RECORD_CONCAT && version == Version::V4 && cert.prepared;
-    if (!halves && !push && !host && !crypto && !constructor && !data && !records && !finite && !equality && !sequences && !closed_store && !record_paths && !structural_wf && !fold_step && !map_cancel && !map_updates && !record_concat && cert.profile != version.profile())
+    // A proof using a contract projection must be decoded and checked
+    // under its own identity, even when its weight vector is empty.
+    if (!contracts && version == Version::V4 && definitions.contract_cases(&obligation.goal))
+        || (!models && version == Version::V4 && definitions.contract_models(&obligation.goal))
+        || (!halves && !push && !host && !crypto && !constructor && !data && !records && !finite && !equality && !sequences && !contracts && !models && !closed_store && !record_paths && !structural_wf && !fold_step && !map_cancel && !map_updates && !record_concat && cert.profile != version.profile())
         || cert.base != base
         || cert.id != obligation.id
         || cert.goal != g.bundle.goal_names[i].digest
@@ -568,7 +627,13 @@ fn check(
         return Err("native goal preparation outside makoto-linear/4".into());
     }
     let prepared_goal;
-    let goal = if halves {
+    let goal = if contracts {
+        prepared_goal = linear4::prepare_contract_cases(&obligation.goal, definitions)?;
+        &prepared_goal
+    } else if models {
+        prepared_goal = linear4::prepare_contract_models(&obligation.goal, definitions)?;
+        &prepared_goal
+    } else if halves {
         prepared_goal = linear4::prepare_contiguous(&obligation.goal, definitions)?;
         &prepared_goal
     } else if push {
@@ -706,6 +771,29 @@ pub(crate) fn replay(
     }
 }
 
+/// Dispatch the extra wire type only for an independently regenerated
+/// closed-test goal. Ordinary arithmetic certificates always use replay().
+pub(crate) fn replay_evidence(
+    definitions: &ukehi::DefinitionBodies,
+    g: &Generated,
+    base: Digest,
+    i: usize,
+    bytes: &[u8],
+) -> Outcome {
+    if let Some(result) = closed_test::check(g, base, i, bytes) {
+        return match result {
+            Ok(()) => Outcome::Accepted {
+                evidence: bytes.to_vec(),
+                digest: digest(DigestKind::Evidence, bytes),
+                axioms: Default::default(),
+                cached: false,
+            },
+            Err(msg) => open(OpenReason::Rejected, msg),
+        };
+    }
+    replay(definitions, g, base, i, bytes)
+}
+
 /// Producer only. The witness store may hold evidence for the same statement in
 /// another package or under another obligation ID. Preserve the original proof
 /// interpretation (including the contiguous variant) and every witness field.
@@ -733,7 +821,7 @@ pub(crate) fn replay_cached(
         cert.goal = current.digest;
         cert.encode().ok()
     })();
-    replay(definitions, g, base, i, rebound.as_deref().unwrap_or(bytes))
+    replay_evidence(definitions, g, base, i, rebound.as_deref().unwrap_or(bytes))
 }
 
 pub(crate) fn produce(
@@ -758,6 +846,14 @@ pub(crate) fn search(
     replays: &mut usize,
 ) -> Outcome {
     let goal = &g.obligations.list[i].goal;
+    if Version::of(g) == Version::V4 {
+        if let Ok(prepared) = linear4::prepare_contract_models(goal, definitions) {
+            return search_goal(definitions, g, base, i, &prepared, Some(CONTRACT_MODELS), replays);
+        }
+        if let Ok(prepared) = linear4::prepare_contract_cases(goal, definitions) {
+            return search_goal(definitions, g, base, i, &prepared, Some(FINITE_CONTRACTS), replays);
+        }
+    }
     let first = search_goal(definitions, g, base, i, goal, None, replays);
     if Version::of(g) != Version::V4 || matches!(first, Outcome::Accepted { .. }) {
         return first;
@@ -854,6 +950,12 @@ pub(crate) fn search(
             if matches!(outcome, Outcome::Accepted { .. }) {
                 break;
             }
+        }
+    }
+    if !matches!(outcome, Outcome::Accepted { .. }) {
+        if let Some(bytes) = closed_test::candidate(g, base, i) {
+            *replays += 1;
+            return replay_evidence(definitions, g, base, i, &bytes);
         }
     }
     outcome
@@ -1154,8 +1256,9 @@ pub fn coverage(ctx: &Ctx, report: Option<&Path>) -> i32 {
     let base = base(&g, &identity().kernel.build);
     #[derive(Deserialize)]
     struct ReplayedRule {
+        test_reduction: Option<closed_test::Reduction>,
         profile: String,
-        translation: Translation,
+        translation: String,
     }
     let results = prove::parallel(
         g.obligations.len(),
@@ -1184,25 +1287,32 @@ pub fn coverage(ctx: &Ctx, report: Option<&Path>) -> i32 {
             instances.record(&o.item, result.is_ok(), replays, elapsed);
             result
         });
-        let (translation, evidence_profile, reason) = match result.unwrap_or_else(|| Err("no result".into())) {
+        let (translation, evidence_profile, reduction, reason) = match result.unwrap_or_else(|| Err("no result".into())) {
             Ok(rule) => {
                 accepted += 1;
-                (Some(rule.translation), Some(rule.profile), None)
+                (Some(rule.translation), Some(rule.profile), rule.test_reduction, None)
             }
             Err(message) => {
                 *reasons.entry(message.clone()).or_default() += 1;
-                (None, None, Some(message))
+                (None, None, None, Some(message))
             }
         };
         let translation = json!(translation);
         if let Some(name) = translation.as_str() {
             *translations.entry(name.to_string()).or_default() += 1;
         }
-        details.push(json!({
+        let mut detail = json!({
             "id": o.id, "class": o.class.as_str(), "goal_digest": g.bundle.goal_names[i].digest,
             "evidence_profile": evidence_profile,
             "replayed": translation.is_string(), "translation": translation, "open_reason": reason,
-        }));
+        });
+        if let Some(original) = g.closed_tests.as_ref().and_then(|ctx| ctx.modular_digest(i)) {
+            detail["modular_goal_digest"] = json!(original);
+        }
+        if let Some(reduction) = reduction {
+            detail["test_reduction"] = json!(reduction);
+        }
+        details.push(detail);
     }
     let total = g.obligations.len();
     let admission = check_definitions(&g, &definitions)
@@ -1212,7 +1322,7 @@ pub fn coverage(ctx: &Ctx, report: Option<&Path>) -> i32 {
     let unadmitted: Vec<_> = unadmitted(&g, &definitions)
         .map(|(name, reason)| json!({"definition": name, "reason": reason}))
         .collect();
-    let profile = Version::of(&g).profile();
+    let profile = PackageVersion::of(&g).profile();
     let generic_items = instances.emit(ctx, &pkg);
     let data = json!({"profile":profile,"package":pkg.name(),"source_tree":pkg.inventory.tree,"base":base,
         "generic_items":generic_items,

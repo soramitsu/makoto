@@ -128,13 +128,12 @@ fn linear_tcp_release_verifies_and_reads_loopback() {
     let dir = client(listener.local_addr().unwrap().port(), true);
     let pkg = dir.path();
     let policy = write_policy(pkg, &["net"], None);
-    released_and_verified(pkg, "linear_tcp", policy);
-    let binary = pkg.join("target/release/linear_tcp");
-    let ofuda = pkg.join("target/release/linear_tcp.ofuda");
+    let (ofuda, binary) = released_and_verified(pkg, "linear_tcp", policy);
     let artifact = fs::read(&binary).unwrap();
     let certificate = fs::read(&ofuda).unwrap();
     let locked = k(pkg, &["build", "--release", "--unreviewed", "--locked"]);
     assert_eq!(locked.code, 0, "{}", locked.summary());
+    let (ofuda, binary) = common::released_executable(pkg, "linear_tcp");
     assert_eq!(fs::read(&binary).unwrap(), artifact);
     assert_eq!(fs::read(&ofuda).unwrap(), certificate);
     loopback(&listener, &binary, &[42], 42);

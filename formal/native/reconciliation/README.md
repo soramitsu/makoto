@@ -9,6 +9,344 @@ The archived run used the frozen `7f2d9dfc…24417d4a` compiler, Apple Clang
 21.0.0 and Rust 1.97.1. A compiler that emits a different loop may require
 a new decoder, register invariant or proof.
 
+## Kind-first loads and byte-level calls
+
+The [load schedule](../../../crates/makoto-cgen/benchmarks/reconciliation/leading.md)
+changes two instructions. The matched Rust control and all other text
+bytes stay fixed. `--leading` selects the separate release, caller grammar
+and linked identity. The grammar generates the new order with its own
+bound tokens and call operands. All four row expressions must still
+equal the corresponding residual expressions before the row proof can
+be shared. Results for one release cannot identify the other.
+
+The [call audit](linked_verify.py) starts by replaying the projected
+proof below. Its additional checks cover the following parts of the call.
+
+* [SIMD execution](SelectorISA.lean) interprets words 171 through 748.
+  Lean checks the load indices, widths, initialized registers and local
+  spills, then proves that the returned X8 equals the reduction over
+  the 256 adjacent pairs. The input window contains 257 bytes. The
+  [controls](selector_isa.py) include a one-transition sample, two valid
+  instruction edits that lose the transition and six rejected operations.
+* The [scalar graph](residual_physical.py) covers the other 411 words.
+  [Addressed execution](ResidualPhysicalAgreement.lean) tracks the
+  descriptor and data bases, cursor, stack slots, output words and
+  preserved registers in one representation. At each loop head the
+  active cells must resume with the right values. Dead cells are
+  unavailable until initialized. The vector block consumes the kind
+  base in X13, returns the proved count in X8 and kills vector
+  temporaries and the first 320 bytes of private stack scratch.
+* The [argument decoder](ResidualArguments.lean) reads pointers from
+  X1 through X7 and the incoming stack slot. Each descriptor supplies
+  a data pointer and a length. The [placement proof](ResidualLocations.lean)
+  derives the slot bounds from that same layout. X0 identifies the
+  96-byte ledger. A [store trace](ResidualStoresTrace.lean) takes
+  the values from the registers before each STR or STP. The
+  [publication proof](ResidualStores.lean) rules out output writes
+  on a backedge or shape refusal and checks all twelve ordered words
+  on a valid terminal path. It includes little-endian readback.
+* The [call theorem](ResidualCall.lean) equates the addressed result,
+  the traced result and typed Core, including failures. It preserves
+  the descriptors and readable slices. The [chain theorem](ResidualChain.lean)
+  carries the ledger bytes into each subsequent call. For well-shaped
+  chunks it gives the same accepted count, status and totals as a
+  single scan. The caller supplies the non-ledger bytes at each call.
+  The chain count in this theorem is a natural number.
+
+The proof uses specialized instruction semantics, register provenance
+and separate synchronized observations of the computation and stores.
+It models sequential caller-visible memory. The decoder requires
+readable descriptors and an opening ledger even if an early return
+skips some reads. Column contents are needed only for a valid shape.
+All writes require appropriate separation. The proof allows a private
+stack of 544 bytes, aligned and disjoint from live inputs and output.
+It does not preserve scratch bytes, model a racing reader, guarantee
+fault behavior, or establish an exact memory-access trace. The Core
+and Mach-O readers, graph construction, semantics and external ABI
+are trusted. The measured caller, release and relinks have additional
+checks outside this Lean theorem.
+
+### Reproduction
+
+Use the [residual prerequisites](#run-the-residual-checks) and a fresh
+output directory. The first command runs the call and chain proofs.
+The second adds the measured caller, release replay, locked rebuild,
+both relinks, path certificates and comparison with the residual image.
+It rebuilds the call proofs when `--direct` is supplied. The output
+includes dependency reports and explicit assumptions in `linked.json`.
+For the kind-first build, Lean and leanchecker checked 65 modules with
+186 reports. The separate measured caller has 22 reports. Both timed
+links reproduced all 16 mapped sections. The rebuilt files have their
+own UUIDs and signatures.
+
+```sh
+e=target/services-02
+d=formal/native/reconciliation
+machine="$e/niuepay-machine"
+archive="$e/7f2d9dfc-delta-arm/validation"
+run="$e/niuepay-leading"
+work=$(mktemp -d)
+"$py" -OB "$d/linked_verify.py" --leading --machine "$machine" --archive "$archive" \
+  --image "$run/chain/measure" --lean-bin "$LEAN_BIN" --output "$work/proof"
+"$py" -OB "$d/payment_verify.py" --leading "$e/niuepay-residual" --machine "$machine" \
+  --previous "$e/niuepay-valid-first-rust" --study "$e/niuepay-range-checks" \
+  --candidate "$run" --delta-archive "$archive" --tools "$TOOLS" \
+  --lean-bin "$LEAN_BIN" --direct "$work/full" --solver-timeout 600
+```
+
+The longer per-query deadline accommodates a busy host. The default
+is 60 seconds. An unknown or timed-out result fails verification.
+The 60 regenerated DIMACS formulas match the residual formulas.
+To check the earlier witnesses independently against this new image,
+or to regenerate the fast row certificate, run
+
+```sh
+"$py" -OB "$d/adaptive_lrat.py" --image "$run/chain/measure" --mutations \
+  --replay "$machine/residual/lrat"
+"$py" -OB "$d/adaptive_core.py" --machine "$machine" --leading --mutations \
+  --produce "$work/core-rows" --cadical "$LEAN_BIN/cadical"
+```
+
+The first command reconstructs all input formulas and replays each
+RUP derivation. The verifier does not rely on a solver timeout, a
+solver verdict alone or a claim that old certificates are reusable.
+For clean production use `--produce "$work/lrat" --cadical "$LEAN_BIN/cadical"`
+in place of `--replay "$machine/residual/lrat"`. The linked audit
+expects the checked directories beneath `$machine/leading`. The
+[benchmark reader](../../../crates/makoto-cgen/benchmarks/reconciliation/leading.md#reproduce-the-study)
+provides a separate combined speed gate.
+
+## Residual credit
+
+The [residual kernel](../../../crates/makoto-cgen/benchmarks/reconciliation/residual.md)
+credits a maintenance receipt with the amount left after payment. The
+linked function differs from payment-first at words 837 through 843.
+The two Rust control loops are byte-identical across that change.
+
+The [linked proof](ResidualLinked.lean) supplies all four equations
+to the [induction](AdaptiveInduction.lean) for this image. It compares
+the resulting walk with execution of the typed residual Core. It also
+checks the first refusal, bounded chunks and retry. The proof works
+for every opening ledger, including nonzero high limbs. No timing
+measurements enter any of these theorems.
+
+| Portion of the image | Distinct words | Check |
+| --- | ---: | --- |
+| Scalar control, arithmetic and publication | 378 | Lean reduces the four local instruction projections and checks their equations. Shared exits count once. |
+| SIMD sample, words 171 through 748 | 578 | The [extractor](adaptive_selector.py) follows the actual lanes. Lean checks each masked comparison and the 255 additions over the permutation of 256 adjacent pairs. |
+| Pointer loads, frame and return | 33 | [Frame](ResidualFrame.lean) checks the eight pointers, 544-byte frame, twenty register saves and restores, and both returns. It also checks the initial copy of X1 shared with scalar entry. |
+
+The [input proof](ResidualBytes.lean) relates the typed columns to
+one-byte and little-endian eight-byte reads. It proves that the addresses
+stay inside each backing interval and that disjoint writes preserve the
+relation. Invalid shapes need no column data. The selector can look
+ahead of a refusal. Its 257 sample bytes are in range on the large path.
+
+The independent [batch check](adaptive_batch.py) deconstructs the Core
+of the four releases. It checks both loops, all sixteen bounds checks,
+the selector argument and the remaining count at the credit call.
+The projected row expressions include checked arithmetic and early
+returns. Lean establishes the five headroom conditions at every reached
+fast call and verifies the row laws. The source check also replays the
+independent fast-row refutations. The kind-first variant adds its own
+caller grammar to these checks.
+
+### Run the residual checks
+
+Use the tools and pins described [below](#adaptive-and-valid-first).
+The machine directory contains the source and locked snapshots,
+emitted C and path evidence. The full source audit also uses the
+original adaptive and valid-first snapshots and their `core-rows`
+directory, plus the payment-first snapshot and its `core-rows`.
+The output directory must be new. The driver regenerates all Lean
+modules and runs Lean and `leanchecker` on each. It never imports
+archived object files.
+
+```sh
+e=target/services-02
+d=formal/native/reconciliation
+machine="$e/niuepay-machine"
+archive="$e/7f2d9dfc-delta-arm/validation"
+run="$e/niuepay-residual"
+work=$(mktemp -d)
+"$py" -OB "$d/residual_verify.py" --machine "$machine" --archive "$archive" \
+  --image "$run/chain/measure" --lean-bin "$LEAN_BIN" --output "$work/proof"
+"$py" -OB "$d/payment_verify.py" --residual --machine "$machine" \
+  --study "$e/niuepay-range-checks" --previous "$e/niuepay-valid-first-rust" \
+  --candidate "$run" --payment-first "$e/niuepay-payment-first" \
+  --delta-archive "$archive" --tools "$TOOLS" --lean-bin "$LEAN_BIN"
+```
+
+The second command verifies the release, rebuilds the locked package,
+regenerates C, relinks both timing executables, checks the measured
+caller, reruns the symbolic machine and verifies the stored evidence.
+Add `--require-faster` for a nonzero exit on any missed timing block.
+To regenerate the residual evidence in new directories, run
+
+```sh
+"$py" -OB "$d/adaptive_lrat.py" --image "$run/chain/measure" --mutations \
+  --produce "$work/lrat" --cadical "$LEAN_BIN/cadical"
+"$py" -OB "$d/adaptive_core.py" --machine "$machine" --residual --mutations \
+  --produce "$work/core-rows" --cadical "$LEAN_BIN/cadical"
+```
+
+The [emulator](adaptive_emulator.py) is an additional concrete check.
+In a separate Python 3.12 environment with `unicorn==2.1.4`, run
+`python -OB formal/native/reconciliation/adaptive_emulator.py --evidence target/services-02 --mutations`.
+It maps the linked instructions, allocates guarded storage and compares
+all eight result codes, the cursor, totals, writes and saved registers
+against a separate integer implementation. For the two 989-word
+residual-credit schedules it also checks the order and extent of ledger
+writes, including shape refusals. Four chains keep the actual machine
+ledger in memory between calls. A mutation that rewrites zero with zero
+on a malformed batch must be detected even though the final bytes match.
+
+### Scope
+
+For `residual_verify.py` alone, Lean checks the specialized projections. Extracting the release Core
+and Mach-O words, selecting packed lanes, the modeled instruction
+semantics and the correspondence between physical state and the live
+values at cuts remain trusted. The frame and byte proofs are separate
+from the scalar interpreter. They assume valid descriptors, initialized
+backing bytes, a nonwrapping aligned private stack, separation of writes
+and the Darwin calling convention. The symbolic path checks separately
+track the live addresses, stack and registers. This leaves the link
+from a single concrete instruction and memory semantics to the projected
+execution open. Neither the loader nor the host runtime is verified.
+The installed compiler continues to issue unreviewed S0 Core evidence.
+
+## Adaptive and valid-first
+
+The [combined driver](adaptive_verify.py) checks two opt-in implementations
+of the same public batch contract. It reads the saved Mach-O files as data.
+Only pass trusted local tools to `--tools` and `--lean-bin`. The full
+command below also compiles the hash-checked drivers using the local Apple
+Clang and Rust toolchains. The benchmark notes give the
+[workloads, timing data and build instructions](../../../crates/makoto-cgen/benchmarks/reconciliation/valid_first.md).
+
+Set `LEAN_BIN` to a trusted Lean 4.30.0 bin directory containing `lean`,
+`leanchecker` and (for production only) `cadical`. The retained Makoto
+tool pair has build fingerprint prefix `6f6c74ec`. Verify the two hashes
+in `adaptive_verify.py` against trusted local copies. The producer
+needs that exact toolchain, Apple Clang 21.0.0 and rustc 1.97.1. Other
+toolchains can change the instructions and invalidate the pins.
+
+```sh
+d=formal/native/reconciliation
+e=target/services-02
+machine="$e/niuepay-machine"
+study="$e/niuepay-range-checks"
+candidate="$e/niuepay-valid-first"
+work=$(mktemp -d)
+python3.12 -m venv "$work/solver"
+py="$work/solver/bin/python"
+"$py" -m pip install z3-solver==5.5.0.0
+"$py" -OB "$d/adaptive_tests.py"
+"$py" -OB "$d/adaptive_verify.py" --machine "$machine" --study "$study" \
+  --candidate "$candidate" --repeat-archive "$candidate-rebuild" \
+  --tools "$TOOLS" --lean-bin "$LEAN_BIN" --mutations --require-faster \
+  --delta-archive "$e/7f2d9dfc-delta-arm/validation" --replay-lrat \
+  >"$work/qualification.json"
+```
+
+The machine directory holds `adaptive` and `valid-first`. Each contains
+a `package` with a release, its clean `locked` copy, `kernel.c` and
+`lrat`. The driver inventories ordinary files in the two snapshots.
+For the installed compiler's directory layout, copy the resolved
+`target/release` directory into each snapshot along with the manifest,
+lock and sources. Leave unrelated build products out. The retained
+archives and tool binaries are local build outputs. The script rejects
+a different receipt, instruction body or measured link. New timing
+runs have their own manifests and may require new image identities.
+
+Without `--tools` the reader checks identities but omits source replay
+and relinking. Without `--lean-bin` it omits caller proof replay. The
+`--delta-archive` option regenerates the independent induction in a
+temporary directory. To keep the Lean sources, logs and objects, run
+`adaptive_induction.py --archive "$e/7f2d9dfc-delta-arm/validation"
+--output "$work/induction" --lean-bin "$LEAN_BIN"`. The two timing
+archives are checked together for repeated blocks when `--repeat-archive`
+is supplied. The performance gate uses elapsed time.
+
+For the separate scalar refutations, reproduce or replay either batch.
+This example uses a fresh directory and leaves retained proofs intact.
+The first command checks every new proof. The second regenerates the
+formulas from the image without a solver search. To check the saved
+proofs only, use `--replay "$machine/$variant/lrat"`.
+
+```sh
+for variant in adaptive valid-first; do
+  image="$study/faster-chain/measure"
+  if test "$variant" = valid-first; then image="$candidate/first/chain/measure"; fi
+  "$py" -OB "$d/adaptive_lrat.py" --image "$image" --produce "$work/$variant" \
+    --cadical "$LEAN_BIN/cadical" >"$work/$variant-produced.json"
+  "$py" -OB "$d/adaptive_lrat.py" --image "$image" --replay "$work/$variant" \
+    >"$work/$variant-replayed.json"
+  cmp "$work/$variant-produced.json" "$work/$variant-replayed.json"
+done
+
+# Two more refutations for the actual released Core fast rows.
+"$py" -OB "$d/adaptive_core.py" --machine "$machine" --produce "$work/rows" \
+  --cadical "$LEAN_BIN/cadical" --mutations >"$work/core-produced.json"
+"$py" -OB "$d/adaptive_core.py" --machine "$machine" --replay "$work/rows" \
+  --mutations >"$work/core-replayed.json"
+cmp "$work/core-produced.json" "$work/core-replayed.json"
+```
+
+The combined driver reads these two additional proofs from
+`$machine/core-rows`. The [Core interpreter](adaptive_core.py) uses the
+five one-addition bounds of [DeltaRow.checked](DeltaRow.lean.in). It
+checks both decisions of the mixed-row switch and all operand values.
+Each checked addition and subtraction must be safe on every path that
+reaches it. A refusal must leave all 12 live words unchanged. One
+mutation per function checks that a wrong operand or decision changes
+the observed result or raises an arithmetic fault. The enclosing Core
+loops and their establishment of headroom still need separate proofs.
+
+### What the audit checks
+
+1. The verifier replays every source witness, regenerates Core and C,
+   and compares the lock and release files from a clean rebuild. The
+   measured objects, mapped sections, bindings and direct call targets
+   must agree with fresh links. Link metadata such as UUIDs can vary.
+2. [Caller checks](adaptive_caller.py) bind the 281-word timing closure
+   and 77-word adapter to each callee. Lean checks the 16 ranges, calls,
+   result tests, assertion destination and frames. Rewriting a canonical
+   MOVZ from X to W can preserve its value. The exact image check rejects
+   even those 42 edits per closure.
+3. [Symbolic execution](adaptive_cpu.py) tracks stack slots, addresses,
+   saved registers, comparisons, columns and 96 bytes of totals. It
+   starts at entry or a [loop invariant](adaptive_proof.py). Each path
+   must return with the correct result and preserved state or restore
+   that head's live state after advancing the index. The two samples
+   read kind bytes 0 through 256. [Circuit comparison](adaptive_circuit.py)
+   unpacks the SIMD lanes and checks the multiset of 256 one-bit
+   differences before abstracting their sum as an arbitrary word.
+4. The ordinary solver checks 149 scalar cases. The independent
+   [LRAT path](adaptive_lrat.py) uses unsplit formulas for the 125 local
+   paths. It translates their bit-vector expressions to DIMACS without
+   invoking Z3 simplification or solving, compares every regenerated
+   formula, and checks reverse unit propagation through the empty clause.
+   Both methods share the ARM64 lift and expected row equations.
+5. [Induction](AdaptiveInduction.lean) proves composition, selection
+   independence, chunking, regrouping and retry under four local
+   hypotheses. Its reference is Delta Core `22057d9b…f154bb0e`. After
+   erasing spans, the adaptive programs share the reference types,
+   public contracts, examples, checked row and capacity guard. Both
+   change the batch and fast row bodies and a private helper's
+   postcondition, and add four private functions. The comparison
+   excludes proof lemmas. See the `shared_core` report.
+
+The Python instruction translation, circuit construction and mapping
+to the four Lean hypotheses are trusted. The checker assumes aligned
+nonwrapping objects, initialized input slices and descriptors, disjoint
+writable output and private stack, stable columns, and the Darwin ABI.
+The selector can read ahead of a refusal. Execution stops at the
+assertion handler entry. The audit does not cover the loader, allocator,
+panic implementation, other compiler outputs or timing privacy.
+The installed S0 verifier still reports canonical Core evidence.
+
+
 ## Reproduce
 
 Run from the repository root with Python 3.12. Set `TOOLS` to the trusted
@@ -1439,12 +1777,876 @@ one correct push per generated row, live vector headers, memory
 ownership, allocation, pointer provenance and separation, and
 preservation of the caller's registers and stack across calls.
 The new generator has different instructions from the earlier
-receipt capture. Its two pinned ranges still need an arithmetic
-and store proof. The adapter and scalar proofs are separate at the
-ABI boundary. The outer caller, allocator, panic and unwind code,
+receipt capture. The [generator follow-up](#bounded-receipt-generator)
+covers the arithmetic and stores of both pinned ranges.
+The adapter and scalar proofs are separate at the ABI boundary.
+The outer caller, allocator, panic and unwind code,
 dynamic loader, compiler and ISA semantics remain unverified. Clearing
 lengths provides no erasure guarantee. This local S0 study leaves
 the signed Norito inventory unchanged.
+
+## Bounded receipt generator
+
+The `7f2d9dfc-delta-refill` qualification addresses the two generator
+ranges that the [caller audit](#relinked-bounded-caller) identified
+by their bytes. The retained Apple ARM64 image is a relink from the
+pinned sources. The earlier clock readings belong to the original
+four-arm experiment. This extension adds no new timing observations.
+
+### From the image to one receipt
+
+[RefillImage](RefillImage.lean.in) reassembles setup words [53,82)
+and body words [101,185) in the 290-word `bounded::<true>` caller.
+These 113 words are disjoint from the 74 previously reassembled
+control words. The theorem checks their positions in the same caller,
+six constant loads from twelve 64-bit lanes and the original frame,
+seed and argument assignments. [The image reader](refill_image.py)
+extracts operands, offsets, targets and the file-backed constant
+range. It rejects fixups overlapping that range.
+
+[RefillMachine](RefillMachine.lean) uses relative stack addresses.
+[RefillReady](RefillReady.lean) establishes the live registers and
+the constants cached at SP+32 through SP+127. Maintenance materializes
+five tariff words at SP+608 through SP+647. [RefillDraws](RefillDraws.lean)
+proves the reciprocal reductions, decisions, tariff lookup, nonzero
+divisor and X21 transition. The second draw starts before the kind
+branch. A partial maintenance charge takes a fourth draw.
+
+[RefillWrite](RefillWrite.lean) applies the actual store groups in
+order. [RefillSlot](RefillSlot.lean) checks the layout against the
+encoding with arbitrary previous contents at SP+416. The 160 bytes
+include six bytes of tail padding. The inactive timestamp on a
+payment and inactive assessment and hash bytes on maintenance may
+retain prior contents. Neither they nor the padding affect the eight
+projected fields. The result gives no erasure guarantee.
+
+[RefillDispatch](RefillDispatch.lean) joins the three paths at word
+185, before X0 and X1 are assigned for `push_row`. It proves that
+the model reaches this point with the source receipt and next seed
+for every live input state. A transfer to the zero-divisor trap or
+an unexpected successor has no successful result.
+
+### Batches and refusals
+
+[RefillStream](RefillStream.lean) reads the projected bytes before
+each intervening call. Such calls may change every byte of the slot
+and every register outside the live set. They must preserve the
+cache, live constants and X21. The logical list records producer
+observations. It requires no physical array of receipts. The proof
+allows arbitrary splits, including the short last batch. Empty input
+skips setup.
+
+[RefillResult](RefillResult.lean) relates the scalar caller's index
+trace to exactly that many generated rows and the internal seed
+after those rows. For a request of length `n` and first refusal
+after `a` accepted rows, the producer stops at
+
+```text
+min(n, (a / 65535 + 1) * 65535)
+```
+
+Here division rounds down. The producer can be ahead by one to
+65,535 rows. The timed wrapper asserts success. A retry starts at
+the committed count and must retain or regenerate the unread part
+of the filled batch. X21 at the producer cut is neither a return
+value nor a retry checkpoint. On the million-row success path the
+proof connects the complete projected list to the same totals as
+the earlier array model.
+
+### Independent replay
+
+The [interpreter](refill_probe.rs) executes the extracted instructions
+twice with different initial scratch bytes. A separate calculation
+using ordinary division predicts the state and each write. The check
+covers the full slot including untouched bytes, write footprint,
+projected fields and seven balances. Each retail run visits all 113
+instructions and executes 42,340,245 of them. The 3,020,062 draws
+produce 800,218 payments and 199,782 maintenance receipts, including
+20,062 fourth draws. Four further inputs have lengths 1, 65,534,
+65,535 and 65,536 with distinct seeds.
+
+The [archive reader](refill_archive.py) compares every retail chunk
+and column digest with the compiled observation, and the state
+sequence, decisions and totals with the earlier seeded run. Physical
+slot hashes may differ across initial patterns. The eight columns
+agree over all 50,000,000 live bytes.
+
+| Control | Rejected changes |
+| --- | ---: |
+| One instruction bit or one constant bit | 3,616 + 768 |
+| Operand, span, transfer or mapping | 20 |
+| Altered execution with a predicted first divergence | 25 |
+| Replay report field | 18 |
+| Independent observations and canonical bytes | 13 |
+| Lean theorem with a specified failing goal | 5 |
+
+The bit checks cover the generator again with a semantic reader.
+They overlap earlier whole-caller byte checks. The [Lean controls](refill_controls.py)
+alter a branch destination, tariff placement, payment count,
+assessment field and waiver subtraction.
+
+### Reproduction
+
+Use a trusted checkout on Apple ARM64. Set `v` to the extracted
+`7f2d9dfc-delta-refill` directory. Use the matching Rust, LLVM and
+Python 3.12 tools, Lean 4.30.0 binaries in `LEAN_BIN`, the frozen
+compiler and verifier in `TOOLS`, and fresh output paths. Treat all
+retained code and proof objects as data.
+
+```sh
+audit=formal/native/reconciliation
+prior="$v/boundary"
+base="$prior/projection/seeded/capture/stack/caller/arm/validation"
+python3.12 -OB "$audit/refill_archive.py" --archive "$v"
+python3.12 -OB "$audit/refill_tests.py" --archive "$v"
+python3.12 -OB "$audit/boundary_probe.py" --run "$base/delta-run" --output fresh-observed
+python3.12 -OB "$audit/refill_image.py" --image fresh-observed/project --controls
+python3.12 -OB "$audit/refill_probe.py" --image fresh-observed/project \
+  --output fresh-replay.json --controls
+python3.12 -OB "$audit/refill_verify.py" --archive "$prior" --image fresh-observed/project \
+  --lean-bin "$LEAN_BIN" --output fresh-proof --jobs 4
+python3.12 -OB "$audit/refill_controls.py" --archive "$v" \
+  --rebuilt fresh-proof --lean-bin "$LEAN_BIN"
+python3.12 -OB "$audit/refill_archive.py" --archive "$v" \
+  --rebuilt fresh-proof --observed fresh-observed --replay fresh-replay.json
+python3.12 -OB "$audit/delta_run.py" --archive "$base" --tools "$TOOLS" --output native-replay.json
+```
+
+Nine modules add 35 checked dependency reports. The complete build
+compares 421 proof files, including 393 inherited files, for 137
+modules and 526 reports. The matching native release has 1,796
+proved obligations, zero assumed and zero open.
+
+This is a local S0 result about a specified scalar interpretation.
+It assumes an aligned, nonwrapping private frame, the slot at SP+416,
+disjoint storage, correct relocation, one correct push per row,
+live headers, successful reservation for the result theorem and the
+stated call preservation. The [store follow-up](#bounded-column-stores)
+checks these pushes and header updates. The generator model separates
+the cache, tariff and receipt memories. Full Rust control flow and
+stack ownership, panic and unwinding, allocator and loader semantics,
+the compiler chain and independent ISA correspondence remain open.
+The ABI and scalar proofs meet through their stated assumptions.
+The signed Norito inventory is unchanged.
+
+## Bounded column stores
+
+The [generator proof](#bounded-receipt-generator) stops at a receipt
+in a reused slot. The `7f2d9dfc-delta-push` qualification follows that
+receipt through eight stores into the columns read by the Makoto
+batch. It covers the Apple ARM64 relink of the bounded Rust caller.
+
+### From reservation to the first row
+
+[PushCopy](PushCopy.lean) begins on the successful reservation edge.
+The caller moves 192 bytes of vector headers from SP+416 to SP+224
+before reusing SP+416 for receipts. The model tracks the two loads
+held in X8 and Q0 across the intervening transfers. It proves all
+192 destination bytes equal the original source bytes and that
+addresses outside the destination keep their contents.
+
+The 13 transfers and address setup account for 28 caller words.
+Words 21 and 22 also belong to the earlier control proof. Together
+with the generator, the models reassemble 213 distinct positions in
+the 290-word caller. [PushImage](PushImage.lean.in) checks the
+argument addresses, branch, return link, countdown, eight clears
+and final length load at their original positions. It also reassembles
+all 143 words of `push_row` at the unslid address `0x10000701c`.
+
+### What a successful push writes
+
+[PushFields](PushFields.lean) checks 18 receipt load sites and
+the decisions for absence, account, month and revision. Even an
+absent assessment causes two payload loads. Their bytes must be
+readable. The selected values are zero independently of those bytes.
+The flag calculation handles the skipped coordinate comparisons
+and the hash and effective-time tags.
+
+[PushHeaders](PushHeaders.lean) interprets eight 24-byte headers
+with capacity, pointer and length at offsets 0, 8 and 16. It proves
+the batch clears change only the length slots. [PushSteps](PushSteps.lean)
+reads each guard from the state left by earlier writes. A missing
+header read fails. On the fast path it reads the pointer, writes
+the indexed payload and increments the length.
+
+[PushAddress](PushAddress.lean) uses allocated, disjoint ranges and
+spare capacity to prove alignment, bounds and absence of wrap.
+[PushPayload](PushPayload.lean) relates the physical bytes to a
+logical append, including untouched addresses. Each row writes two
+bytes and six 64-bit values for 50 payload bytes, plus 64 bytes of
+length updates. Clearing lengths leaves old payload bytes in place.
+
+**Growth is a partial update.** The guard tests equality of length
+and capacity. If column `c` is the first full column, the growth edge
+has already applied the writes for columns before `c`. The proof
+stops there. Valid vector headers and sufficient reservation exclude
+this path in the bounded run. A malformed length above capacity lies
+outside the guarantee. A ledger refusal occurs later, after all
+columns for the batch are ready.
+
+### Between calls and across batches
+
+[PushFrame](PushFrame.lean) models the four saved register pairs
+in a private 64-byte frame. It establishes preservation of X19
+through X29, including X21 for the random stream and X25 for the
+countdown, and recovery of the link. The register model permits
+arbitrary volatile state and assumes an intact save area and cache.
+
+[PushBatch](PushBatch.lean) alternates generator steps and successful
+pushes, carrying the slot contents and memory forward. The induction
+allows an existing prefix or freshly cleared columns. [PushSnapshot](PushSnapshot.lean)
+recovers the rows from the updated memory and loads X3 from the
+first length. Its separate forwarding theorem checks the adapter
+handoff under the stated ABI and ledger premises.
+
+[PushLoop](PushLoop.lean) passes the recovered rows to `Linked.call`
+and repeats only after success. [PushResult](PushResult.lean) joins
+this memory model to the earlier scalar caller through equality of
+their results. Given a successful reservation of at least
+`min(65535, n)` entries per column, it covers an arbitrary seed,
+opening ledger and request length below 2^64. Empty input needs no
+row. A refusal returns the committed prefix even when more rows
+were produced. The timed wrapper accepts only success. For the
+million-row retail run the model yields all seven totals of the
+earlier array calculation.
+
+### Independent replay of the helper
+
+The [instruction interpreter](push_probe.rs) takes physical receipt
+slots from the [generator interpreter](refill_probe.rs). The
+[reader](push_probe.py) compares state, decisions, totals and live
+column bytes with the earlier run, including the short last chunk.
+The [image checker](push_image.py) predicts visit counts separately.
+
+| Input | Checked result |
+| --- | --- |
+| Retail, each of two scratch patterns | 800,218 payments at 108 instructions and 199,782 maintenance rows at 94 instructions |
+| Each million-row pass | 105,203,052 helper instructions, 113 distinct words, 16 chunks and 50,000,000 live bytes |
+| Four additional lengths per pattern | 1, 65,534, 65,535 and 65,536 rows |
+| Five assessment paths, eight tag combinations and four patterns | 160 successful returns, 115 distinct words |
+| Each possible first full column | 80 stops at the growth calls, ten per column, including the preceding stores |
+
+Together the synthetic cases visit 131 of 143 words. The 12 words
+after the growth calls are checked as encodings only. The interpreter
+stops at the calls and makes no claim about their results.
+
+| Control | Rejected changes |
+| --- | ---: |
+| One bit of the helper | 4,576 |
+| Image structure, mapping or caller | 25 |
+| Execution with a specified failure | 42 |
+| Retained report field | 22 |
+| Generator comparisons and interpreter inputs | 55 + 5 |
+| Success and growth visit counts | 286 |
+| Lean theorem with a specified failing goal | 12 |
+
+The bit checks overlap the previous storage inventory. The
+[comparison tests](push_tests.py) exercise the checks separately
+from the archive digest. The [Lean controls](push_controls.py)
+require the expected diagnostic at the edited theorem.
+
+### Reproducing the bounded store qualification
+
+Use a trusted checkout on Apple ARM64. Set `v` to the extracted
+`7f2d9dfc-delta-push` directory. Use matching Rust, LLVM and Python
+3.12 tools, Lean 4.30.0 binaries in `LEAN_BIN`, the frozen compiler
+and verifier in `TOOLS`, and new output paths. Read archived files
+as data and rebuild proof objects locally.
+
+```sh
+audit=formal/native/reconciliation
+prior="$v/refill"
+base="$prior/boundary/projection/seeded/capture/stack/caller/arm/validation"
+python3.12 -OB "$audit/push_archive.py" --archive "$v"
+python3.12 -OB "$audit/push_tests.py" --archive "$v"
+python3.12 -OB "$audit/boundary_probe.py" --run "$base/delta-run" --output fresh-observed
+python3.12 -OB "$audit/refill_probe.py" --image fresh-observed/project \
+  --output fresh-generator.json --controls
+python3.12 -OB "$audit/push_image.py" --image fresh-observed/project --controls
+python3.12 -OB "$audit/push_probe.py" --image fresh-observed/project \
+  --output fresh-push.json --refill fresh-generator.json --controls
+python3.12 -OB "$audit/push_verify.py" --archive "$prior" --image fresh-observed/project \
+  --lean-bin "$LEAN_BIN" --output fresh-proof --jobs 4
+python3.12 -OB "$audit/push_controls.py" --archive "$v" \
+  --rebuilt fresh-proof --lean-bin "$LEAN_BIN"
+python3.12 -OB "$audit/push_archive.py" --archive "$v" --rebuilt fresh-proof \
+  --observed fresh-observed --generator fresh-generator.json --replay fresh-push.json
+python3.12 -OB "$audit/delta_run.py" --archive "$base" --tools "$TOOLS" --output native-replay.json
+```
+
+Twelve modules add 41 dependency reports. Compare 458 proof files
+including the 421 inherited files. The combined build has 149
+modules and 567 reports. The native release still has 1,796 proved
+goals, zero assumed and zero open.
+
+This local S0 result uses separate scalar models for receipt reads,
+header and payload writes, register saves and the caller. Their
+composition assumes disjoint private memory, correct relocation,
+valid allocation and pointer provenance, X19 preserved on return
+from reservation and stable buffers across the adapter. The model
+groups receipt reads before stores using separation. The
+[shared-memory follow-up](#shared-memory-across-bounded-calls)
+checks the adapter and buffer preservation in one byte memory.
+Complete Rust control flow, panic and unwinding, growth and allocator
+execution, the compiler chain and independent ISA semantics remain
+open. No stale-byte erasure, timing or deployment guarantee follows.
+
+## Shared memory across bounded calls
+
+The `7f2d9dfc-delta-bridge` qualification follows one memory through
+the header copy, the eight column stores, the linked Makoto batch,
+the return to Rust and the next batch. Both a full batch and a short
+last batch reuse the previous call's buffers. The earlier
+[store model](#bounded-column-stores) reconstructed a list of rows
+at the call boundary. The new execution reads its descriptors and
+ledger from the memory that the caller supplies. The row list appears
+in the proof of correspondence.
+
+### A call and its return
+
+[BridgeStore](BridgeStore.lean) uses a single byte memory. Each
+length and capacity load sees the effects of all prior stores. For
+a valid allocation with spare capacity the payload writes commute
+with the earlier length writes because their byte ranges are
+disjoint. This justifies comparing the sequential machine with
+the previous split store model. The shared model returns
+no result on growth. The split model records the preceding writes
+at that edge.
+
+[BridgeLayout](BridgeLayout.lean) separates the entire capacity of
+every column from the 768-byte caller, 160-byte adapter and 144-byte
+kernel frames. [BridgeMemory](BridgeMemory.lean) checks that copying,
+resetting and filling the vectors preserve the ledger, cache bytes
+and saved registers. [BridgeFill](BridgeFill.lean) alternates
+the generator and the single-memory stores.
+
+| Offset from caller SP | Contents and lifetime |
+| --- | --- |
+| −304 to −161 | Private kernel saves and scratch |
+| −160 to −1 | Adapter descriptors, stacked argument and saved FP/LR |
+| 0 to 31 | Caller bookkeeping, outside the producer cache |
+| 32 to 127 | Cached constants, preserved across calls |
+| 128 to 223 | Twelve 64-bit ledger words, updated by the batch |
+| 224 to 415 | Eight vector headers, preserved by the adapter and batch |
+| 416 to 671 | Reservation result, receipt scratch and tariff workspace |
+| 672 to 767 | Saved caller registers, preserved through the loop |
+
+[BridgeView](BridgeView.lean) establishes the byte view after
+descriptor construction. The first seven descriptor pointers are
+in registers and the eighth is on the stack. [BridgeCall](BridgeCall.lean)
+uses the relinked branch destination, checks the kernel's twelve
+saved words against the returning bank and reloads the adapter's
+FP and LR from the actual post-call memory. Its write bound covers
+both sides of the private stack interval.
+
+[BridgeBank](BridgeBank.lean) converts the generator's relative
+addresses to absolute X24 and FP for the call and back on return.
+[BridgeReturn](BridgeReturn.lean) loads X3 from the first live length.
+It checks the returned SP and link and extracts the count and low
+status byte. The scalar caller tests the count and status.
+Every caller byte outside the ledger and every reserved payload byte,
+including the inactive tail, is unchanged by the call. This permits
+[BridgeLoop](BridgeLoop.lean) to feed the post-call state into the
+next iteration. It reads the twelve final ledger words from memory.
+
+### Commit, retry and the timed wrapper
+
+[BridgeResult](BridgeResult.lean) relates the machine to the
+existing committed-prefix and read-ahead results for arbitrary
+opening balances, seeds and representable lengths under the stated
+capacity and memory premises. [BridgeRetry](BridgeRetry.lean)
+restarts from the returned memory before buffer destruction. It
+uses the seed at the **committed count** to refill the first batch
+of the uncommitted suffix. An unchanged rejected row yields the
+same code, zero new accepted rows and the same ledger. A retry
+after a timed assertion or destruction is outside this theorem.
+
+[BridgeInit](BridgeInit.lean) checks the prologue, six register
+pairs and the three paired vector stores that zero all 96 ledger
+bytes. [BridgeEdges](BridgeEdges.lean) connects the first capacity
+load to the reservation failure sentinel and the final two tests to
+the timed success predicate. [BridgeTuple](BridgeTuple.lean) decodes
+the six load pairs and six store pairs that reorder the ledger into
+the returned Rust tuple. [BridgeExit](BridgeExit.lean) reads the
+saves from the resulting memory and restores X19 through X30 and SP.
+
+[BridgeNormal](BridgeNormal.lean) and [BridgeProgram](BridgeProgram.lean)
+compose these results for the timed wrapper with its blank opening
+ledger. Successful execution delivers the complete tuple to the
+original X8 destination and returns through the incoming X30.
+A refused batch leaves its committed ledger at the pre-destruction
+cut. The timed wrapper has no normal tuple result on that path.
+
+The [image reader](bridge_image.py) checks the 13 direct calls,
+19 direct jumps and conditional branches, one return and one trap.
+The reassembled fragments cover all 290 caller positions. Three
+positions overlap earlier fragments, at words 13, 21 and 22. The
+last 42 words include assertion paths and unwind transfers. Coverage
+of an encoding does not imply that execution visits it. The proofs
+stop at transfers to external handlers.
+
+### Compiled observation
+
+The [ARM64 harness](bridge_probe.rs) uses a private 768-byte caller
+frame and synthetic alternating rows. All 352 calls enter the Rust
+adapter. It rejects 13 invalid ranges or shapes with code 7 before
+calling the kernel. The other 339 calls reach the Makoto object.
+The [launcher](bridge_probe.py) checks all 57 observer words,
+77 adapter words and 354 kernel words before executing a fresh
+build. It resolves each BL before masking
+its displacement for comparisons between links. Text addresses
+may differ between links. The complete column storage is initialized
+for observation, including spare capacity. The harness reads the
+caller frame after return and avoids the dead callee frames.
+
+| Observation | Result |
+| --- | ---: |
+| Initial calls, by code 0 to 7 | 35, 18, 9, 9, 18, 45, 18, 13 |
+| Unchanged refusals retried from the first uncommitted row | 117 |
+| Additional rows accepted on those retries | 0 |
+| Successful ranges also checked as two parts | 35 |
+| Calls including both halves and retries | 352 |
+| Reserved payload bytes checked across calls | 328,115,250 |
+| Of those, spare bytes | 108,950 |
+
+Each follow-up reuses the same columns without refilling them and
+copies the 96 returned ledger bytes. The harness checks SP, distinct
+test patterns for preserved registers and caller storage, and the
+entire payload. The [transcript tests](bridge_tests.py) independently derive
+the output lines from case records, including all 4,224 ledger words.
+The total number of accepted rows counts repeated and split tests.
+
+| Negative control | Rejected changes |
+| --- | ---: |
+| Direct transfers, terminal instructions and coverage map | 61 |
+| Adapter and kernel bit changes | 2,464 + 11,328 |
+| Report fields | 23 |
+| Observed words and payload bytes in the first case | 115 + 675 |
+| Continuation SP, count, status or ledger word | 2,280 |
+| Independent prefix and sum changes | 1,320 |
+| Lean goals with specific diagnostics | 36 |
+
+### Reproducing the shared-memory qualification
+
+Use a trusted checkout on Apple ARM64, matching Rust, LLVM and
+Python 3.12, Lean 4.30.0 binaries in `LEAN_BIN` and the frozen
+release tools in `TOOLS`. Set `v` to the extracted
+`7f2d9dfc-delta-bridge` directory. Choose fresh output paths.
+Treat the retained programs and proof objects as data.
+
+```sh
+audit=formal/native/reconciliation
+prior="$v/push"
+base="$prior/refill/boundary/projection/seeded/capture/stack/caller/arm/validation"
+python3.12 -OB "$audit/bridge_archive.py" --archive "$v"
+python3.12 -OB "$audit/bridge_tests.py" --archive "$v"
+python3.12 -OB "$audit/boundary_probe.py" --run "$base/delta-run" --output fresh-observed
+python3.12 -OB "$audit/refill_probe.py" --image fresh-observed/project \
+  --output fresh-generator.json --controls
+python3.12 -OB "$audit/push_probe.py" --image fresh-observed/project \
+  --output fresh-push.json --refill fresh-generator.json --controls
+python3.12 -OB "$audit/bridge_image.py" --image fresh-observed/project --controls
+python3.12 -OB "$audit/bridge_probe.py" --run "$base/delta-run" --output fresh-bridge.json --controls
+python3.12 -OB "$audit/bridge_verify.py" --archive "$prior" --image fresh-observed/project \
+  --lean-bin "$LEAN_BIN" --output fresh-proof --jobs 4
+python3.12 -OB "$audit/bridge_controls.py" --archive "$v" \
+  --rebuilt fresh-proof --lean-bin "$LEAN_BIN" --jobs 3
+python3.12 -OB "$audit/bridge_archive.py" --archive "$v" --rebuilt fresh-proof \
+  --observed fresh-observed --generator fresh-generator.json --replay fresh-push.json \
+  --compiled fresh-bridge.json
+python3.12 -OB "$audit/delta_run.py" --archive "$base" --tools "$TOOLS" --output native-replay.json
+```
+
+Seventeen new Lean modules add 75 dependency reports. The full
+comparison covers 510 proof files including all 458 inherited
+files, for 166 modules and 642 reports. The separate native replay
+proves 1,796 of 1,796 source goals with no assumed or open entries.
+
+### Remaining assumptions
+
+These are local S0 results for a specific Apple ARM64 relink.
+The timed wrapper assumes the following conditions.
+
+* The incoming SP is 16-byte aligned with 1,072 bytes available
+  below it. The reserved columns lie outside that region. They
+  have at least `min(65535, n)` entries of capacity each. The first
+  pointer is nonzero even for empty input.
+* Reservation supplies valid headers and storage and preserves
+  the initialized ledger and saved registers. The destructor on
+  the reached state preserves X19 to X28, SP, the ledger and the
+  saved register bytes. The [destruction proof](#bounded-column-destruction)
+  derives this last condition under an external deallocator contract.
+* X8 names a writable, 8-byte-aligned 96-byte result disjoint from
+  the 768-byte caller frame. The model assumes valid ownership,
+  pointer provenance and relocation.
+
+The receipt slot and generator cache still use a relative model.
+The physical loop uses mathematical counters and the checked scalar
+model supplies its control trace. The destructor arguments and live
+registers come from the input register bank and batch report.
+Connecting them to the actual bookkeeping reloads remains open.
+The proof leaves vector growth, panic handlers, unwinding, the
+general compiler chain and independent ISA semantics open.
+This qualification adds no timing samples, signed Norito coverage
+or deployment approval.
+
+## Bounded column destruction
+
+A cleared vector can still own a buffer. In this Apple ARM64 build
+each of the eight `Columns` headers has three 64-bit fields. The
+destructor reads the capacity, skips the entry if it is zero, and
+otherwise loads the pointer at byte 8. The live length at byte 16
+plays no part in this decision.
+
+### What the execution proof establishes
+
+[LifetimeImage](LifetimeImage.lean) reassembles the 41 words at
+`0x10000180c` and checks the incoming call at bounded word 219,
+the conditional jumps, the seven regular calls, the final tail
+branch and the import stub. [LifetimeMemory](LifetimeMemory.lean)
+and [LifetimeRun](LifetimeRun.lean) track the register bank and
+stack bytes. Each load uses the memory returned by the preceding
+call. For the eighth column, both exits restore the frame before
+returning directly or transferring control to `_free` with the
+original return address.
+
+Under the [external contract](LifetimeMemory.lean), `exactTrace`
+gives the ordered list of requests. It includes each pointer with
+nonzero capacity exactly once. Disjoint allocations give uniqueness.
+[LifetimeExternal](LifetimeExternal.lean) supplies an example
+callee that changes volatile registers and all bytes outside the
+protected stack interval. On the tail transfer even the 32-byte
+destructor frame may be overwritten.
+
+* [LifetimeProgram](LifetimeProgram.lean) derives the earlier
+  `Bridge.Released` condition on the actual post-loop memory. For
+  success and ledger refusal the wrapper runs cleanup before its
+  final comparison. The four stores at words 220 through 223 reuse
+  the dead scratch space. They preserve the ledger at offsets
+  128 through 223 and the save area at offsets 672 through 767.
+  The million-row retail theorem returns the twelve-word tuple
+  after eight distinct release requests.
+* [LifetimeOutput](LifetimeOutput.lean) adds a separate condition
+  for the successful return. X8 must designate an aligned, valid
+  96-byte destination disjoint from the frame and **all original
+  capacity ranges**. Under that condition `footprint` proves that
+  every byte in those ranges has the same modeled value after the
+  final stores as immediately after cleanup. This comparison of
+  memory functions gives no right to read or reuse freed memory.
+* [LifetimeFailureFrame](LifetimeFailureFrame.lean) matches the
+  six-word `scratch` prologue and its four saved register pairs.
+  Start at word 149 with exactly the first `k` allocations live,
+  for any `k` from zero through seven. Assume the intervening
+  reservation steps preserved the saves and supplied the expected
+  stack state, ledger and error in Q0. The eleven-word failure
+  sequence publishes the error, drops exactly that prefix and
+  restores the four pairs and SP. [LifetimeFailureCaller](LifetimeFailureCaller.lean)
+  checks the sentinel at caller SP + 416 and both error limbs at
+  SP + 424 and SP + 432 via the restored X19. The caller selects
+  word 270 with its ledger intact. This path stops before panic.
+  The protected 768 bytes starting at the `scratch` SP include only
+  the first 480 bytes of the outer frame.
+
+### Independent checks on the relink and observer
+
+[lifetime_image.py](lifetime_image.py) checks the executable bytes,
+`_free` stub, lazy pointer and binding. [lifetime_machine.py](lifetime_machine.py)
+runs the original words with a resolved slot and synthetic inputs.
+Each of the four incoming sites (bounded words 219, 282 and 287
+and `scratch` word 153) gets all 256 capacity masks. Across 1,024
+runs the model visits all 41 words, executes 31,232 body instructions,
+reads 12,288 header words and makes 4,096 transfers. Exactly 512
+runs take each exit. Starting at a landing pad does not establish
+reachability or unwinding. The checks reject 2,432 single-bit
+edits and 123 further changes to literals, metadata and execution.
+
+The [Rust observer](lifetime_probe.rs) has a different, 226-word
+destructor because it instruments deallocation. It checks actual
+pointer identity, byte count, alignment and order for all 256
+masks with empty, full, mixed, cleared and refilled columns. In
+another 16 synthetic batch runs it arms the observer in the last
+callback. Four runs succeed and twelve refuse a row. Together the
+runs account for 1,296 drops and 5,248 releases, including 2,176
+releases at length zero. The reserved bytes total 16,716,200,
+compared with 11,625,850 live bytes. The observer rejects 26,245
+changed event sequences. [lifetime_tests.py](lifetime_tests.py)
+independently checks the reconstructed transcript against the
+retained digests, with 36,741 event edits and 208 batch edits.
+Rebuild and run the observer to check fresh execution.
+
+### Reproducing the destruction checks
+
+Use trusted local audit sources and matching Apple ARM64 Rust,
+LLVM and Python 3.12. Set `v` to the extracted
+`7f2d9dfc-delta-lifetime` directory, `LEAN_BIN` to the Lean 4.30.0
+binary directory and `TOOLS` to the frozen native release tools.
+Choose fresh output paths. The archive reader treats retained
+images and proof objects as data. The rebuild runs Lean and
+`leanchecker` on the local proof sources.
+
+```sh
+audit=formal/native/reconciliation
+prior="$v/bridge"
+base="$prior/push/refill/boundary/projection/seeded/capture/stack/caller/arm/validation"
+python3.12 -OB "$audit/lifetime_archive.py" --archive "$v"
+python3.12 -OB "$audit/lifetime_tests.py" --archive "$v"
+python3.12 -OB "$audit/boundary_probe.py" --run "$base/delta-run" --output fresh-observed
+python3.12 -OB "$audit/refill_probe.py" --image fresh-observed/project \
+  --output fresh-generator.json --controls
+python3.12 -OB "$audit/push_probe.py" --image fresh-observed/project \
+  --output fresh-push.json --refill fresh-generator.json --controls
+python3.12 -OB "$audit/bridge_image.py" --image fresh-observed/project --controls
+python3.12 -OB "$audit/bridge_probe.py" --run "$base/delta-run" --output fresh-bridge.json --controls
+python3.12 -OB "$audit/lifetime_image.py" --image fresh-observed/project --controls
+python3.12 -OB "$audit/lifetime_probe.py" --run "$base/delta-run" --output fresh-drops.json --controls
+python3.12 -OB "$audit/lifetime_verify.py" --archive "$prior" --image fresh-observed/project \
+  --lean-bin "$LEAN_BIN" --output fresh-proof --jobs 4
+python3.12 -OB "$audit/lifetime_controls.py" --archive "$v" \
+  --rebuilt fresh-proof --lean-bin "$LEAN_BIN" --jobs 3
+python3.12 -OB "$audit/lifetime_archive.py" --archive "$v" --rebuilt fresh-proof \
+  --observed fresh-observed --generator fresh-generator.json --replay fresh-push.json \
+  --compiled fresh-bridge.json --drops fresh-drops.json
+python3.12 -OB "$audit/delta_run.py" --archive "$base" --tools "$TOOLS" --output native-replay.json
+```
+
+Twenty-two new modules add 96 dependency reports. Compare 577 proof
+files, including the 510 inherited files, for 188 modules and 738
+reports. The controls reject 61 changed Lean claims and
+seven malformed dependency logs. Wrapped lists accept the same
+specific dependencies as single-line lists. Compare the original
+log bytes in the archived inventory.
+
+### Remaining lifetime assumptions
+
+Allow 1,088 bytes below the aligned incoming bounded SP for the
+reservation failure path (768 + 288 + 32) plus space for external
+callees. Keep the active stack separate from the heap.
+Assume live owned allocations, pointer provenance, a page-aligned
+image slide, correct dynamic resolution and a writable output
+that survives cleanup. For a listed nonnull argument the external
+primitive returns to its incoming X30 and preserves X19 through
+X29, SP and the bytes from active SP up to the destructor entry
+SP plus 768, exclusive. This abstracts the allocator and loader.
+It does not prove the implementation of `free` or erasure.
+
+Deriving the successful headers, partial prefixes and error inputs
+from the grow operations remains open. So do the physical generator
+cache, receipt scratch and bookkeeping reloads, panic and unwinding,
+compiler correspondence and independent ISA semantics. The timed
+executable was not retained. This local S0 relink supplies no new
+timings, signed Norito entries or deployment approval.
+
+## Reservation from entry to the caller branch
+
+The [destruction proof](#bounded-column-destruction) starts
+failure cleanup with a partial set of headers and the two error
+words in Q0. The [reservation replay](reservation_replay.py) checks
+how those inputs arise in the same Apple ARM64 relink. It also
+checks the successful headers used by [PushCopy](PushCopy.lean).
+This is a separate executable model. The Lean theorems retain their
+original hypotheses.
+
+### Input partition and call contract
+
+[reservation_image.py](reservation_image.py) checks the bounded
+caller and the four internal functions, including branch destinations
+and imported symbols. The [decoder](reservation_words.py) and
+[interpreter](reservation_run.py) follow the first 25 bounded
+instructions, `scratch`, `try_reserve_exact`, `finish_grow` and
+`drop`. Execution ends at the entrance to word 25 or 270.
+
+Lengths range over the full unsigned 64-bit domain. The interpreter
+uses three contiguous intervals, zero, 1 through 65,534, and 65,535
+through the maximum word. Each positive interval has one successful
+path and one for each possible first null return. The empty case
+requests no allocation. Each register and stack word is an affine
+function of length represented by its values at the two endpoints.
+
+* Requiring a fixed quotient by 2⁶⁴ for addition, subtraction and
+  multiplication keeps the low word affine. At least one factor
+  must be constant. Address calculations and bit tests require
+  fixed operands.
+* Unsigned comparisons must select a single branch throughout the
+  interval. For example, a difference of −1 at one endpoint and
+  +1 at the other can hide equality inside the interval.
+  The model rejects a difference spanning zero when testing equality.
+* The stack starts at a fixed aligned address. The import model
+  returns distinct aligned pointers in fixed nonoverlapping slots,
+  or zero at the selected allocation. All volatile X registers,
+  flags and vector registers become unavailable except for the
+  returned pointer. The active stack and saved registers survive.
+  `_free` must receive the expected allocated pointer in order.
+  No allocator, lazy binder or external stack use is executed.
+
+### Reached instructions and results
+
+| Function | Positions visited | Positions in scope |
+| --- | ---: | ---: |
+| Bounded caller prefix | 25 | 25 |
+| `scratch` | 193 | 193 |
+| `try_reserve_exact` | 31 | 34 |
+| `finish_grow` | 41 | 86 |
+| `drop` | 37 | 41 |
+
+The 19 interval paths include 6,652 instruction steps, 88 allocation
+requests and 56 releases. These are counts in the model. A positive
+success uses 545 instructions through the branch, excluding the
+external calls. It transfers the eight headers with the requested
+capacities, distinct pointers and zero lengths. The empty case uses
+90 instructions and retains aligned dangling pointers.
+
+Each failure reaches `scratch` word 149 with exactly the preceding
+successful allocations, the original saves, an unchanged ledger and
+the failed alignment and size in Q0. Cleanup releases the prefix
+and the caller reloads both error words and the all-ones sentinel.
+The last field has no allocation on any failure, so these paths
+cannot exercise the destructor's tail transfer. The earlier separate
+mask tests exercise that transfer. Other unreached instructions
+include growth of existing storage and the aligned allocation path.
+
+**Stack space depends on the path.** The empty path uses 1,056
+bytes below entry SP. Null returns on allocations one through four
+reach 1,136 bytes. Reaching the fifth allocation requires 1,200
+bytes, comprising the caller's 768, `scratch`'s 288, the out-of-line
+reserve helper's 64 and `finish_grow`'s 80. The 1,088-byte depth
+during failure cleanup excludes these earlier helper calls.
+Allow additional space for external callees.
+
+### Reproduction and limits
+
+Use the trusted current checkout and Python 3.12. Set `v` to the
+extracted `7f2d9dfc-delta-lifetime` directory. The replay is a
+companion to that frozen archive. Its sources follow the archive's
+snapshot. Choose a new output file.
+
+```sh
+audit=formal/native/reconciliation
+obs="$v/bridge/push/refill/boundary/observed"
+python3.12 -OB "$audit/reservation_replay.py" --observed "$obs" --controls \
+  --output reservation.json
+python3.12 -OB "$audit/reservation_tests.py" --observed "$obs"
+```
+
+Add `--fresh fresh-observed` to the replay command for the
+[relinked comparison](#reproducing-the-destruction-checks). It
+checks the same instruction ranges in both images and identical
+allocation reports. Image hashes can differ outside those ranges.
+The separate compiled probe uses variable widths. At equal
+capacity, 32 failed reservations agree on attempts, release counts
+and peak requested bytes. Seventeen successful reservations agree
+on attempts and payload size. Three invalid widths are outside the
+fixed-width entry point.
+
+The controls change 41 reached words and require the intended
+diagnostic for each. [reservation_tests.py](reservation_tests.py)
+compares 127 concrete runs with the interval paths. It separately
+checks 230 uniform comparisons and rejects 256 ambiguous ones.
+Ownership, pointer provenance and the allocator contract are
+assumptions. A universal proof of the reservation code, the loaded
+ISA and the physical producer loop remains open. There are no new
+timings or source proof rules.
+
+## Reservation proofs for the bounded caller
+
+The [reservation replay](#reservation-from-entry-to-the-caller-branch)
+uses fixed addresses. The proofs in this section let the allocator
+supply arbitrary distinct aligned ranges satisfying [Contract](AcquireHeap.lean).
+They replace two assumptions in the [destruction proof](#bounded-column-destruction).
+The proofs derive the initial headers on success and the
+acquired prefix, saved registers and error words on failure.
+
+### Where reservation can stop
+
+[AcquireImage](AcquireImage.lean) checks the 193 words of `scratch`
+and the 34 words of `try_reserve_exact`. [AcquireGrow](AcquireGrow.lean)
+checks the 86 words of `finish_grow`. The proofs reassemble the
+instructions and interpret the relevant operations in a specialized
+model. The [reader](acquire_verify.py) matches the literal lists,
+including the successful copy, and their addresses to the linked
+image. The instruction-by-instruction replay remains a separate check.
+
+* **Empty input.** [AcquireImageInit](AcquireImageInit.lean) derives
+  all 24 initial words from paired stores. Each length and capacity
+  is zero. The unused pointer is 1 or 8 according to alignment.
+  The final three capacity checks skip growth. [`skipped`](AcquireSuccess.lean)
+  needs no allocator effect or allocated storage.
+* **Positive input.** The requested capacity is the unsigned minimum
+  of length and 65,535. For each fresh column the high product is
+  zero, the request is at most 524,280 bytes, and the size and
+  alignment guards select the ordinary allocation call.
+  [AcquireGrowResult](AcquireGrowResult.lean) checks the 24-byte
+  return record. Only the count column uses the separate 64-byte
+  reserve helper. Its result starts 56 bytes below the `scratch`
+  SP. The other results occupy offsets 200 through 223, between
+  the headers and the first register save.
+* **Null return.** [AcquireFailure](AcquireFailure.lean) derives
+  the partial headers and the alignment and byte count from the
+  first failed request. The remaining steps make no requests.
+  [`refused`](AcquireReturn.lean) composes the earlier
+  cleanup proof. The caller reloads both error limbs and the
+  all-ones sentinel, selects word 270 and preserves the opening
+  ledger. [`decline`](AcquireProgram.lean) excludes
+  entry into the batch loop. It stops before the panic handler.
+* **Success.** [AcquireCopy](AcquireCopy.lean) follows six pairs
+  of vector loads and stores through the full 192-byte transfer.
+  [AcquireOpening](AcquireOpening.lean) derives `Bridge.Opening`,
+  including the cleared ledger and saved register bytes. The
+  payload may contain arbitrary bytes. The vector lengths remain
+  zero. [`retail`](AcquireProgram.lean) composes the
+  million-row result with the return of all eight original pointers
+  to the deallocator in order.
+
+### Rebuilding the extension
+
+Use the trusted local sources, Python 3.12 and Lean 4.30.0.
+Set `v` to the extracted `7f2d9dfc-delta-lifetime` directory.
+Use the [lifetime rebuild](#reproducing-the-destruction-checks)
+to produce `fresh-proof` outside that archive. The extension
+checks the SHA-256 digest of all 577 previously qualified files
+before loading the compiled dependencies. The digest covers file
+names and bytes, including dependency logs. The reader regenerates
+the extension report and checks it against a separate digest from
+the two matching builds before the mutation tests load any objects.
+
+Use new output paths. For a fresh relink, replace the `obs` assignment
+below with `obs=fresh-observed`.
+
+```sh
+audit=formal/native/reconciliation
+obs="$v/bridge/push/refill/boundary/observed"
+python3.12 -OB "$audit/acquire_tests.py" --lifetime "$v" --observed "$obs"
+python3.12 -OB "$audit/acquire_verify.py" --lifetime "$v" --base fresh-proof \
+  --observed "$obs" --lean-bin "$LEAN_BIN" --output fresh-acquire --jobs 4
+python3.12 -OB "$audit/acquire_controls.py" --lifetime "$v" --observed "$obs" \
+  --rebuilt fresh-acquire --lean-bin "$LEAN_BIN" --jobs 3
+```
+
+Twenty new modules add 100 dependency reports. The combined build
+has 208 modules, 838 reports and 638 files. The controls require 31
+different Lean mutations to fail for the expected reasons. They
+also reject eight word or address changes, four invalid build
+setups, two changed reports and seven malformed dependency logs.
+The frozen native certificate remains separate from this extension.
+
+### Scope of the allocator model
+
+Provide a 16-byte-aligned entry SP, at least 1,200 bytes of space
+below it plus external stack use, and a valid writable output.
+Keep the output separate from the frame and all original allocations
+when applying the [post-cleanup footprint proof](LifetimeOutput.lean).
+Each successful pointer is at least 16, properly aligned, fits with
+a representable one-past address, and names a disjoint allocation
+outside the 1,200-byte stack region. Only successful allocations
+before the first null result need these guarantees.
+
+The model takes allocator results by request ordinal and allows
+memory changes outside the protected caller and `scratch` frames.
+It assumes the loader, allocator, deallocator and helper calling
+conventions. It does not derive pointer provenance or the complete
+register and stack behavior of the nested helper calls. The physical
+generator cache, receipt scratch, caller bookkeeping, panic and
+unwinding, compiler correspondence and independent ISA semantics
+remain open. There is no timing or deployment claim.
 
 ## Assumptions and open work
 

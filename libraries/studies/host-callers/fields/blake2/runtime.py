@@ -3,6 +3,8 @@ from collections import Counter
 import re
 import subprocess
 
+from libraries.studies.blake2_tests import TEST, original_tests
+
 # Expected dynamic visits to each assertion in source order, including the
 # conditional block-edge checks and the 11 range splits.
 VISITS = {
@@ -17,11 +19,10 @@ VISITS = {
     "personalized_256_resumes_after_a_full_block": (1, 1, 1),
     "blake2s_block_and_finalization_boundaries": (1,) * 6,
 }
-TEST = re.compile(r"^#\[test\]\nfn (\w+)\(\) \{(.*?)^}\n", re.M | re.S)
 
 
 def driver(source):
-    text = (source / "src/blake2.mkt").read_text()
+    text = original_tests((source / "src/blake2.mkt").read_text())
     spec = (source / "src/blake2.spec.mkt").read_text()
     signatures = re.findall(r"^pub fn .*?(?= \{$)", text, re.M)
     if (spec.count("#[derive(Copy)]\npub struct ") != 2
@@ -68,7 +69,7 @@ def driver(source):
     return spec + "\n" + operations + "\n" + main, visits
 
 
-def run(tool, root, env):
+def run(tool, root, env, *, expected_failure=None):
     package = root / "blake2_probe"
     body, visits = driver(root / "blake2")
     (package / "src").mkdir(parents=True)
@@ -88,6 +89,11 @@ time = true
     result = subprocess.run([package / "target/debug/blake2_probe"], cwd=package, env=env,
                             stdout=subprocess.PIPE, text=True)
     code = result.returncode
+    if expected_failure is not None:
+        if code != list(VISITS).index(expected_failure) + 1:
+            raise RuntimeError(f"Expected {expected_failure} to detect the changed block boundary, got exit {code}")
+        print(f"Changed block boundary failed in {expected_failure}", flush=True)
+        return
     if code:
         test = list(VISITS)[code - 1] if 1 <= code <= len(VISITS) else "process"
         raise RuntimeError(f"BLAKE2 runtime check failed in {test} (exit {code})")

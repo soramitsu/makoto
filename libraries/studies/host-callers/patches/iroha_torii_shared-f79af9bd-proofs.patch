@@ -1,13 +1,15 @@
 diff --git a/src/canonical_get.mkt b/src/canonical_get.mkt
-index 5797029..e282b7b 100644
+index 5797029..6016731 100644
 --- a/src/canonical_get.mkt
 +++ b/src/canonical_get.mkt
-@@ -48,7 +48,11 @@ struct Cursor {
+@@ -48,7 +48,13 @@ struct Cursor {
      failed: bool,
  }
 
 -fn append(cursor: &mut Cursor, out: &mut [u8], data: &[u8], count: usize) {
 +fn append(cursor: &mut Cursor, out: &mut [u8], data: &[u8], count: usize)
++    ensures !cursor.failed == (!old(cursor).failed && old(cursor).written as int + count <= out.len()
++        && count <= data.len())
 +    ensures cursor.failed || cursor.written == old(cursor).written + count
 +    ensures cursor.failed ==> out == old(out) && cursor.written == old(cursor).written
 +    ensures !cursor.failed ==> !old(cursor).failed && cursor.written <= out.len()
@@ -15,7 +17,7 @@ index 5797029..e282b7b 100644
      if cursor.failed
          || cursor.written > out.len()
          || count > out.len() - cursor.written
-@@ -66,12 +70,18 @@ fn append(cursor: &mut Cursor, out: &mut [u8], data: &[u8], count: usize) {
+@@ -66,12 +72,22 @@ fn append(cursor: &mut Cursor, out: &mut [u8], data: &[u8], count: usize) {
      cursor.written += count;
  }
 
@@ -24,6 +26,9 @@ index 5797029..e282b7b 100644
 +    ensures !cursor.failed ==> !old(cursor).failed && old(cursor).written < cursor.written <= out.len()
 +        && cursor.written <= old(cursor).written + 20
 +    ensures cursor.failed ==> out == old(out) && cursor.written == old(cursor).written
++    ensures 1 <= stamp_size(value) <= 20
++    ensures !cursor.failed == (!old(cursor).failed && old(cursor).written as int + stamp_size(value) <= out.len())
++    ensures !cursor.failed ==> cursor.written == old(cursor).written as int + stamp_size(value)
 +{
      let mut n = value;
      let mut bytes = [0u8; 20];
@@ -33,10 +38,11 @@ index 5797029..e282b7b 100644
 +    // A u64 has at most twenty decimal digits, including the leading digit.
 +    while rest > 0 && digits < 20
 +        invariant 1 <= digits <= 20
++        invariant digits + high_digits(rest as int, 20 - digits) == stamp_size(value)
          decreases rest
      {
          digits += 1;
-@@ -79,6 +89,7 @@ fn append_decimal(cursor: &mut Cursor, out: &mut [u8], value: u64) {
+@@ -79,6 +95,7 @@ fn append_decimal(cursor: &mut Cursor, out: &mut [u8], value: u64) {
      }
      let mut i = digits;
      while i > 0
@@ -44,7 +50,7 @@ index 5797029..e282b7b 100644
          decreases i
      {
          i -= 1;
-@@ -88,7 +99,9 @@ fn append_decimal(cursor: &mut Cursor, out: &mut [u8], value: u64) {
+@@ -88,7 +105,9 @@ fn append_decimal(cursor: &mut Cursor, out: &mut [u8], value: u64) {
      append(&mut cursor, &mut out, &bytes, digits);
  }
 
@@ -55,37 +61,107 @@ index 5797029..e282b7b 100644
      if cursor.failed { None } else { Some(cursor.written) }
  }
 
-@@ -116,7 +129,13 @@ fn signed_message(
+@@ -116,16 +135,38 @@ fn signed_message(
      nonce: &[u8],
      nonce_len: usize,
      out: &mut [u8],
 -) -> Option<usize> {
 +) -> Option<usize>
++    ensures match result { Some(n) => 65 + method.len() as int + used + digest.len() + nonce_len < n, None => true, }
++    ensures match result { Some(n) => n <= 85 + method.len() as int + used + digest.len() + nonce_len, None => true, }
++    ensures match result { Some(n) => route(path, used), None => true, }
 +    ensures match result {
 +        Some(n) => timestamp_ms > 0 && 0 < n <= out.len()
 +            && 1 <= used <= path.len() && used <= 1024 && path[0] == 47,
++        None => true,
++    }
++    ensures route(path, used) && timestamp_ms > 0 && nonce_len <= nonce.len()
++        && 65 + method.len() as int + used + digest.len() + nonce_len
++            + stamp_size(timestamp_ms) <= out.len() ==> result != None
++    ensures match result {
++        Some(n) => n == 65 + method.len() as int + used + digest.len() + nonce_len
++            + stamp_size(timestamp_ms),
 +        None => true,
 +    }
 +{
      if used == 0 || used > path.len() || path[0] != 47 || used > 1024 || timestamp_ms == 0 {
          return None;
      }
-@@ -204,7 +223,13 @@ fn auth_headers(
+     let mut i: usize = 0;
+     while i < used
++        invariant 0 <= i <= used
++        invariant forall |j in 0..i| path[j] == 47 || path[j] == 45
++            || (48 <= path[j] && path[j] <= 57) || (97 <= path[j] && path[j] <= 122)
+         decreases used - i
+     {
+         let c = path[i];
+         if !(c == 47 || c == 45 || (48 <= c && c <= 57) || (97 <= c && c <= 122)) {
++            proof { assert route(path, used) ==> c == 47 || c == 45
++                || (48 <= c && c <= 57) || (97 <= c && c <= 122); }
+             return None;
+         }
+         i += 1;
+@@ -142,8 +183,17 @@ fn signed_message(
+     append(&mut cursor, &mut out, &digest, digest.len());
+     append(&mut cursor, &mut out, &lf, 1);
+     append_decimal(&mut cursor, &mut out, timestamp_ms);
++    proof {
++        assert 64 + method.len() as int + used + digest.len() + stamp_size(timestamp_ms)
++            <= out.len() ==> !cursor.failed;
++    }
+     append(&mut cursor, &mut out, &lf, 1);
+     append(&mut cursor, &mut out, &nonce, nonce_len);
++    proof {
++        assert nonce_len <= nonce.len()
++            && 65 + method.len() as int + used + digest.len() + nonce_len
++            + stamp_size(timestamp_ms) <= out.len() ==> !cursor.failed;
++    }
+     result_size(cursor)
+ }
+
+@@ -204,7 +254,24 @@ fn auth_headers(
      nonce_len: usize,
      with_challenge: bool,
      out: &mut [u8],
 -) -> Option<usize> {
 +) -> Option<usize>
++    ensures match result { Some(n) => 169 + nonce_len + (if with_challenge { 94 } else { 0 }) < n
++        && canonical(account, used) && signature != [0u8; 64], None => true, }
 +    ensures match result {
 +        Some(n) => timestamp_ms > 0 && 0 < n <= out.len()
 +            && 4 <= used <= account.len() && used % 2 == 0,
++        None => true,
++    }
++    ensures canonical(account, used) && signature != [0u8; 64] && timestamp_ms > 0
++        && nonce_len <= nonce_text.len() && (!with_challenge || nonce_text.len() >= 64)
++        && 169 + used as int + nonce_len + (if with_challenge { 94 } else { 0 })
++            + stamp_size(timestamp_ms) <= out.len() ==> result != None
++    ensures match result {
++        Some(n) => n == 169 + used as int + nonce_len + (if with_challenge { 94 } else { 0 })
++            + stamp_size(timestamp_ms),
 +        None => true,
 +    }
 +{
      if used < 4
          || used > account.len()
          || used % 2 != 0
-@@ -231,6 +256,25 @@ fn auth_headers(
+@@ -215,10 +282,15 @@ fn auth_headers(
+     }
+     let mut i: usize = 2;
+     while i < used
++        invariant 2 <= i <= used
++        invariant forall |j in 2..i| (48 <= account[j] && account[j] <= 57)
++            || (97 <= account[j] && account[j] <= 102)
+         decreases used - i
+     {
+         let c = account[i];
+         if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) {
++            proof { assert canonical(account, used) ==> (48 <= c && c <= 57)
++                || (97 <= c && c <= 102); }
+             return None;
+         }
+         i += 1;
+@@ -231,6 +303,35 @@ fn auth_headers(
      if n != Some(88usize) {
          return None;
      }
@@ -103,15 +179,25 @@ index 5797029..e282b7b 100644
 +    with_challenge: bool,
 +    out: &mut [u8],
 +) -> Option<usize>
++    ensures match result { Some(n) => 169 + used as int + nonce_len + (if with_challenge { 94 } else { 0 }) < n
++        && n <= 189 + used as int + nonce_len + (if with_challenge { 94 } else { 0 }), None => true, }
 +    ensures match result {
 +        Some(n) => 0 < n <= out.len(),
++        None => true,
++    }
++    ensures used <= account.len() && nonce_len <= nonce_text.len() && (!with_challenge || nonce_text.len() >= 64)
++        && 169 + used as int + nonce_len + (if with_challenge { 94 } else { 0 })
++            + stamp_size(timestamp_ms) <= out.len() ==> result != None
++    ensures match result {
++        Some(n) => n == 169 + used as int + nonce_len + (if with_challenge { 94 } else { 0 })
++            + stamp_size(timestamp_ms),
 +        None => true,
 +    }
 +{
      let first = b"X-Iroha-Account: ";
      let sig = b"\r\nX-Iroha-Signature: ";
      let stamp = b"\r\nX-Iroha-Timestamp-Ms: ";
-@@ -251,7 +295,7 @@ fn auth_headers(
+@@ -251,7 +352,7 @@ fn auth_headers(
          append(&mut cursor, &mut out, &nonce_text, 64);
      }
      append(&mut cursor, &mut out, &crlf, 2);
@@ -121,10 +207,38 @@ index 5797029..e282b7b 100644
 
  pub fn headers(
 diff --git a/src/canonical_get.spec.mkt b/src/canonical_get.spec.mkt
-index 884244b..6e3c156 100644
+index 884244b..d7c5892 100644
 --- a/src/canonical_get.spec.mkt
 +++ b/src/canonical_get.spec.mkt
-@@ -1,7 +1,10 @@
+@@ -1,7 +1,38 @@
++// Count the high decimal digits remaining after the units place.
++// An unsigned 64-bit timestamp has at most nineteen such digits.
++spec fn high_digits(value: int, left: int) -> int
++    requires left >= 0
++    decreases left
++{
++    if left == 0 || value == 0 { 0 } else { 1 + high_digits(value / 10, left - 1) }
++}
++
++spec fn stamp_size(value: u64) -> int {
++    1 + high_digits(value as int / 10, 19)
++}
++
++// The signed messages add 65 bytes of network framing plus the method,
++// digest and nonce. Headers add 169 fixed bytes plus nonce and optional
++// challenge. The path or account and the decimal timestamp vary.
++spec fn route(data: Seq<u8>, used: usize) -> bool {
++    1 <= used <= data.len() && data[0] == 47 && used <= 1024
++        && (forall |j in 0..used| data[j] == 47 || data[j] == 45
++            || (48 <= data[j] && data[j] <= 57) || (97 <= data[j] && data[j] <= 122))
++}
++
++spec fn canonical(account: Seq<u8>, used: usize) -> bool {
++    4 <= used <= account.len() && used % 2 == 0 && account[0] == 48 && account[1] == 120
++        && (forall |j in 2..used| (48 <= account[j] && account[j] <= 57)
++            || (97 <= account[j] && account[j] <= 102))
++}
++
  /// Encode a single Ed25519 public key as its exact canonical Torii account literal.
 -pub fn ed25519_account(key: &[u8; 32], account: &mut [u8]) -> Option<usize>;
 +pub fn ed25519_account(key: &[u8; 32], account: &mut [u8]) -> Option<usize>
@@ -137,57 +251,81 @@ index 884244b..6e3c156 100644
  /// Build the empty-query, empty-body GET preimage for a ledger read on an exact network.
  /// The nonce is the first 12 bytes of the challenge rendered as 24 hex characters.
  pub fn message(
-@@ -11,7 +14,12 @@ pub fn message(
+@@ -11,7 +42,16 @@ pub fn message(
      timestamp_ms: u64,
      challenge: &[u8; 32],
      out: &mut [u8],
 -) -> Option<usize>;
 +) -> Option<usize>
++    ensures match result { Some(n) => 157 < n && route(path, used), None => true, }
 +    ensures match result {
 +        Some(n) => timestamp_ms > 0 && 0 < n <= out.len()
 +            && 1 <= used <= path.len() && used <= 1024 && path[0] == 47 && challenge != [0u8; 32],
 +        None => true,
-+    };
++    }
++    ensures route(path, used) && timestamp_ms > 0 && challenge != [0u8; 32]
++        && 157 + used as int + stamp_size(timestamp_ms) <= out.len() ==> result != None
++    ensures match result { Some(n) => n == 157 + used as int + stamp_size(timestamp_ms), None => true, };
  /// Construct the ASCII authentication headers including their final CRLF.
  pub fn headers(
      account: &[u8],
-@@ -20,7 +28,12 @@ pub fn headers(
+@@ -20,7 +60,16 @@ pub fn headers(
      timestamp_ms: u64,
      challenge: &[u8; 32],
      out: &mut [u8],
 -) -> Option<usize>;
 +) -> Option<usize>
++    ensures match result { Some(n) => 287 < n && canonical(account, used) && signature != [0u8; 64], None => true, }
 +    ensures match result {
 +        Some(n) => timestamp_ms > 0 && 0 < n <= out.len()
 +            && 4 <= used <= account.len() && used % 2 == 0 && challenge != [0u8; 32],
 +        None => true,
-+    };
++    }
++    ensures canonical(account, used) && signature != [0u8; 64] && timestamp_ms > 0
++        && challenge != [0u8; 32] && 287 + used as int + stamp_size(timestamp_ms) <= out.len() ==> result != None
++    ensures match result { Some(n) => n == 287 + used as int + stamp_size(timestamp_ms), None => true, };
  /// Build the network-specific POST signature preimage using the exact body's SHA-256 digest.
  /// The nonce is 12 fresh bytes in the Rust SDK's unpadded URL-safe base64 form.
  pub fn post_message(
-@@ -31,7 +44,12 @@ pub fn post_message(
+@@ -31,7 +80,20 @@ pub fn post_message(
      timestamp_ms: u64,
      nonce: &[u8; 12],
      out: &mut [u8],
 -) -> Option<usize>;
 +) -> Option<usize>
++    ensures match result { Some(n) => 150 < n && route(path, used), None => true, }
 +    ensures match result {
 +        Some(n) => timestamp_ms > 0 && 0 < n <= out.len()
 +            && 1 <= used <= path.len() && used <= 1024 && path[0] == 47,
++        None => true,
++    }
++    ensures route(path, used) && timestamp_ms > 0
++        && 150 + used as int + stamp_size(timestamp_ms) <= out.len() ==> result != None
++    ensures match result {
++        Some(n) => n == 150 + used as int
++            + stamp_size(timestamp_ms),
 +        None => true,
 +    };
  /// Build the four direct account headers used by signed POSTs.
  pub fn post_headers(
      account: &[u8],
-@@ -40,4 +58,22 @@ pub fn post_headers(
+@@ -40,4 +102,30 @@ pub fn post_headers(
      timestamp_ms: u64,
      nonce: &[u8; 12],
      out: &mut [u8],
 -) -> Option<usize>;
 +) -> Option<usize>
++    ensures match result { Some(n) => 185 < n && canonical(account, used) && signature != [0u8; 64], None => true, }
 +    ensures match result {
 +        Some(n) => timestamp_ms > 0 && 0 < n <= out.len()
 +            && 4 <= used <= account.len() && used % 2 == 0,
++        None => true,
++    }
++    ensures canonical(account, used) && signature != [0u8; 64] && timestamp_ms > 0
++        && 185 + used as int + stamp_size(timestamp_ms) <= out.len() ==> result != None
++    ensures match result {
++        Some(n) => n == 185 + used as int
++            + stamp_size(timestamp_ms),
 +        None => true,
 +    };
 +
@@ -204,10 +342,10 @@ index 884244b..6e3c156 100644
 +example post_headers(b"0x0", 3, [1u8; 64], 1, [2u8; 12], [7] => [7]) == None;
 +example post_headers(b"0xzz", 4, [1u8; 64], 1, [2u8; 12], [] => []) != Some(1usize);
 diff --git a/src/resource_names.mkt b/src/resource_names.mkt
-index 6a19323..725e13d 100644
+index 6a19323..ec3ede3 100644
 --- a/src/resource_names.mkt
 +++ b/src/resource_names.mkt
-@@ -1,10 +1,14 @@
+@@ -1,10 +1,15 @@
  use payload::Layout;
 
 -fn covered(first: &[u8], tail: &[u8], join: usize, end: usize) -> bool {
@@ -220,19 +358,26 @@ index 6a19323..725e13d 100644
 -fn octet(first: &[u8], tail: &[u8], join: usize, at: usize) -> u8 {
 +fn octet(first: &[u8], tail: &[u8], join: usize, at: usize) -> u8
 +    requires join <= first.len() && (at < join || at - join < tail.len())
++    ensures result == (if at < join { first[at] } else { tail[at - join] })
 +{
      if at < join { first[at] } else { tail[at - join] }
  }
 
-@@ -24,6 +28,7 @@ pub fn copy_range(
+@@ -24,6 +29,13 @@ pub fn copy_range(
      }
      let mut i = span.start;
      while i < span.end
 +        invariant span.start <= i <= span.end
++        invariant forall |j in span.start..i|
++            j < join ==> out[offset + (j - span.start)] == first[j]
++        invariant forall |j in span.start..i|
++            join <= j ==> out[offset + (j - span.start)] == tail[j - join]
++        invariant forall |j in 0..out.len()|
++            (j < offset || j >= offset + (i - span.start)) ==> out[j] == old(out)[j]
          decreases span.end - i
      {
          out[offset + (i - span.start)] = octet(&first, &tail, join, i);
-@@ -39,7 +44,12 @@ fn delimited(
+@@ -39,7 +51,12 @@ fn delimited(
      at: usize,
      end: usize,
      bytes: bool,
@@ -246,7 +391,7 @@ index 6a19323..725e13d 100644
      if at >= end {
          return None;
      }
-@@ -74,11 +84,22 @@ fn member(
+@@ -74,11 +91,22 @@ fn member(
      span: Span,
      index: usize,
      count: usize,
@@ -270,7 +415,7 @@ index 6a19323..725e13d 100644
          decreases count - i
      {
          let child = match delimited(&first, &tail, join, at, span.end, false) {
-@@ -97,7 +118,7 @@ fn member(
+@@ -97,7 +125,7 @@ fn member(
  }
 
  fn bytes_equal_32(first: &[u8], tail: &[u8], join: usize, item: Span, expected: &[u8; 32]) -> bool {
@@ -279,18 +424,26 @@ index 6a19323..725e13d 100644
          return false;
      }
      let mut value = [0u8; 32];
+@@ -397,6 +425,7 @@ fn challenged_envelope_binds_height_network_and_nonce() {
+         let join = joins[test];
+         let mut j = join;
+         while j < size
++            invariant join <= j
+             decreases size - j
+         {
+             tail[j - join] = packet[j];
 diff --git a/src/resource_names.spec.mkt b/src/resource_names.spec.mkt
-index 377f04f..b87d215 100644
+index 377f04f..1d9e767 100644
 --- a/src/resource_names.spec.mkt
 +++ b/src/resource_names.spec.mkt
-@@ -16,9 +16,20 @@ pub fn open(
+@@ -16,9 +16,26 @@ pub fn open(
      network: &[u8; 32],
      challenge: &[u8; 32],
      height: u64,
 -) -> Option<Cut>;
 +) -> Option<Cut>
 +    ensures match result {
-+        Some(c) => height > 0 && challenge != [0u8; 32] && 40 <= used <= 134217728
++        Some(c) => used <= data.len() && height > 0 && challenge != [0u8; 32] && 40 <= used <= 134217728
 +            && 40 <= c.block.start && c.block.start + 41 < c.block.end <= used
 +            && 40 <= c.world.start <= c.world.end <= used
 +            && 40 <= c.contract_keys.start <= c.contract_keys.end <= used,
@@ -299,21 +452,28 @@ index 377f04f..b87d215 100644
  /// Encode the original bare World as the canonical standalone WorldStateSnapshotV1.
 -pub fn frame_world(data: &[u8], world: Span, out: &mut [u8]) -> Option<usize>;
 +pub fn frame_world(data: &[u8], world: Span, out: &mut [u8]) -> Option<usize>
++    ensures (result != None) == (world.start <= world.end && world.end <= data.len()
++        && world.end - world.start <= 33554392
++        && 40 + (world.end as int - world.start) <= out.len())
 +    ensures match result {
-+        Some(n) => world.start <= world.end && 40 <= n <= out.len() && n <= 33554432,
-+        None => true,
++        Some(n) => world.start <= world.end && 40 <= n <= out.len() && n <= 33554432
++            && n as int == 40 + (world.end as int - world.start)
++            && (forall |j in world.start..world.end| out[40 + (j - world.start)] == data[j])
++            && (forall |j in n..out.len()| out[j] == old(out)[j]),
++        None => out == old(out),
 +    };
 
  /// Parse a complete carrier of up to 128 MiB across two buffers. The logical input is the
  /// first join bytes of data followed by tail. The returned spans use logical offsets.
-@@ -30,7 +41,14 @@ pub fn open_split(
+@@ -30,7 +47,15 @@ pub fn open_split(
      network: &[u8; 32],
      challenge: &[u8; 32],
      height: u64,
 -) -> Option<Cut>;
 +) -> Option<Cut>
 +    ensures match result {
-+        Some(c) => height > 0 && challenge != [0u8; 32] && 40 <= used <= 134217728
++        Some(c) => join <= data.len() && used as int <= join as int + tail.len()
++            && height > 0 && challenge != [0u8; 32] && 40 <= used <= 134217728
 +            && 40 <= c.block.start && c.block.start + 41 < c.block.end <= used
 +            && 40 <= c.world.start <= c.world.end <= used
 +            && 40 <= c.contract_keys.start <= c.contract_keys.end <= used,
@@ -322,7 +482,7 @@ index 377f04f..b87d215 100644
  /// Copy a logical range from a split carrier to an exact output offset.
  pub fn copy_range(
      first: &[u8],
-@@ -39,7 +57,11 @@ pub fn copy_range(
+@@ -39,7 +64,16 @@ pub fn copy_range(
      span: Span,
      out: &mut [u8],
      offset: usize,
@@ -331,19 +491,34 @@ index 377f04f..b87d215 100644
 +    ensures result == (span.start <= span.end && join <= first.len()
 +        && (span.end <= join || span.end - join <= tail.len())
 +        && offset + (span.end - span.start) <= out.len())
-+    ensures !result ==> out == old(out);
++    ensures !result ==> out == old(out)
++    ensures result ==> payload::wrote(old(out), out, offset as int, offset as int + span.end - span.start)
++    ensures result ==> forall |j in span.start..span.end|
++        j < join ==> out[offset + (j - span.start)] == first[j]
++    ensures result ==> forall |j in span.start..span.end|
++        join <= j ==> out[offset + (j - span.start)] == tail[j - join];
  /// Produce a standalone World from a split carrier. The Rust standalone limit is 32 MiB.
  pub fn frame_world_split(
      data: &[u8],
-@@ -47,4 +69,23 @@ pub fn frame_world_split(
+@@ -47,4 +81,33 @@ pub fn frame_world_split(
      join: usize,
      world: Span,
      out: &mut [u8],
 -) -> Option<usize>;
 +) -> Option<usize>
++    ensures (result != None) == (world.start <= world.end && join <= data.len()
++        && world.end as int <= join as int + tail.len()
++        && world.end - world.start <= 33554392
++        && 40 + (world.end as int - world.start) <= out.len())
 +    ensures match result {
-+        Some(n) => world.start <= world.end && 40 <= n <= out.len() && n <= 33554432,
-+        None => true,
++        Some(n) => world.start <= world.end && 40 <= n <= out.len() && n <= 33554432
++            && n as int == 40 + (world.end as int - world.start)
++            && (forall |j in world.start..world.end|
++                j < join ==> out[40 + (j - world.start)] == data[j])
++            && (forall |j in world.start..world.end|
++                join <= j ==> out[40 + (j - world.start)] == tail[j - join])
++            && (forall |j in n..out.len()| out[j] == old(out)[j]),
++        None => out == old(out),
 +    };
 +
 +example copy_range(b"ab", b"cd", 2, Span { start: 1, end: 3 }, b"---" => b"-bc", 1) == true;

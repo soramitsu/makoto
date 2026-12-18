@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import tempfile
 
+import contract_check
 import core_link
 import pe
 import receipt
@@ -258,8 +259,10 @@ def prove_releases(directory, archive, entries, *, writers):
         raw = core_link.read_core(archive, entries, name)
         proof = core_link.release_proof(name, raw)
         log = refine.compile_module(directory, name.capitalize() + "Release", proof)
-        if log != [refine.axioms(title)]:
+        expected = [name + "_contract_checked", title, name + "_validated", name + "_certified"]
+        if log != list(map(refine.axioms, expected)):
             raise ValueError(f"unexpected release proof dependencies for {name}")
+    contract_check.controls(directory, archive, entries, writers=writers)
     return results
 
 
@@ -294,7 +297,7 @@ def run(args, directory):
     core_theorems = prove_core(directory, programs)
     releases = prove_releases(directory, args.report.parent, report["entries"], writers=True)
     return dict(architecture=args.arch, entries=entries, core_theorems=core_theorems,
-                release_theorems=releases,
+                release_theorems=releases, contract_theorems=core_link.contract_theorems(True),
                 report_sha256=hashlib.sha256(raw_report).hexdigest(),
                 source_sha256={p.name: hashlib.sha256(p.read_bytes()).hexdigest()
                                for p in sorted(directory.glob("*.lean"))})

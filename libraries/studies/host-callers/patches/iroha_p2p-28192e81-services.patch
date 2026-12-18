@@ -288,7 +288,7 @@ index 7024ea2..51dfb40 100644
      let status = check(&mut scratch_bytes(8388608));
      status
 diff --git a/src/credit_record.mkt b/src/credit_record.mkt
-index 39e48f4..cd4af2a 100644
+index 39e48f4..c1986d3 100644
 --- a/src/credit_record.mkt
 +++ b/src/credit_record.mkt
 @@ -55,7 +55,10 @@ const RECORD_AUTHORITY_SCHEMA: [u8; 16] = [
@@ -325,21 +325,27 @@ index 39e48f4..cd4af2a 100644
      out[at] = 64;
      let mut i: usize = 0;
      while i < 32
+@@ -202,6 +209,7 @@ pub fn authority(
+     let mut i: usize = 0;
+     while i < 48
+         invariant i <= 48
++        invariant same == same_peer(sender, receiver, i as int)
+         decreases 48 - i
+     {
+         if sender[i] != receiver[i] {
 diff --git a/src/credit_record.spec.mkt b/src/credit_record.spec.mkt
-index 4933d64..4f93954 100644
+index 4933d64..16b6eba 100644
 --- a/src/credit_record.spec.mkt
 +++ b/src/credit_record.spec.mkt
-@@ -9,10 +9,20 @@ pub struct Header {
+@@ -9,10 +9,25 @@ pub struct Header {
  }
 
  /// Complete compact Norito record header including its checksum.
 -pub fn encode(header: &Header) -> Option<[u8; 97]>;
 +pub fn encode(header: &Header) -> Option<[u8; 97]>
-+    ensures match result {
-+        Some(bytes) => header.kind < 5 && header.class < 6 && header.sequence > 0 && header.plaintext > 0
-+        && (header.kind < 3 || (header.class == 5 && header.plaintext == 1)),
-+        None => true,
-+    };
++    ensures (result != None) == (header.kind < 5 && header.class < 6
++        && header.sequence > 0 && header.plaintext > 0
++        && (header.kind < 3 || (header.class == 5 && header.plaintext == 1)));
 
  /// Verify the canonical record header and reject unknown kinds or classes.
 -pub fn decode(bytes: &[u8; 97]) -> Option<Header>;
@@ -349,18 +355,27 @@ index 4933d64..4f93954 100644
 +        && (h.kind < 3 || (h.class == 5 && h.plaintext == 1)),
 +        None => true,
 +    };
++
++spec fn same_peer(a: [u8; 48], b: [u8; 48], n: int) -> bool
++    requires 0 <= n <= 48
++    decreases n
++{
++    n == 0 || (same_peer(a, b, n - 1) && a[n - 1] == b[n - 1])
++}
 
  /// Encode the ordered authority tuple shared by the two authenticated BLS peers.
  pub fn authority(
-@@ -24,7 +34,27 @@ pub fn authority(
+@@ -24,7 +39,29 @@ pub fn authority(
      transport: &[u8; 32],
      geometry: &[u8; 32],
      bind_geometry: bool,
 -) -> Option<usize>;
 +) -> Option<usize>
 +    ensures match result {
-+        Some(n) => n <= out.len() && n == (if bind_geometry { 531 } else { 465 }),
-+        None => true,
++        Some(n) => !same_peer(sender, receiver, 48)
++            && n <= out.len() && n == (if bind_geometry { 531 } else { 465 }),
++        None => out == old(out) && (out.len() < (if bind_geometry { 531 } else { 465 })
++            || same_peer(sender, receiver, 48)),
 +    };
 
  /// Iroha's marked BLAKE2b-256 commitment to a canonical frame.
@@ -1411,22 +1426,33 @@ index 06ee354..1deb08b 100644
 +example decode([0u8; 303], 304) == None;
 +example decode([0u8; 305], 305) != Some(EMPTY_OFFER);
 diff --git a/src/soranet_session.mkt b/src/soranet_session.mkt
-index 193f5d4..8ff8e6d 100644
+index 193f5d4..bdd1993 100644
 --- a/src/soranet_session.mkt
 +++ b/src/soranet_session.mkt
-@@ -1,7 +1,10 @@
+@@ -1,12 +1,21 @@
  use sha3::Algorithm;
  use delegation::Verified;
 
 -fn put(dst: &mut [u8], at: usize, src: &[u8], start: usize, n: usize) -> usize {
 +fn put(dst: &mut [u8], at: usize, src: &[u8], start: usize, n: usize) -> usize
++    ensures result != usize::MAX ==> at + n <= dst.len() && start + n <= src.len()
++    ensures at + n <= dst.len() && start + n <= src.len() ==>
++        forall |j in 0..n| dst[at + j] == src[start + j]
++    ensures start + n > src.len() || at + n > dst.len() ==> dst == old(dst)
 +    ensures at + n <= dst.len() && start + n <= src.len() ==> result == at + n
 +    ensures result != usize::MAX ==> result <= dst.len() && result == at + n
 +{
      if at > dst.len() || n > dst.len() - at || start > src.len() || n > src.len() - start {
          return usize::MAX;
      }
-@@ -39,10 +42,14 @@ fn be64(value: u64) -> [u8; 8] {
+     let mut i: usize = 0;
+     while i < n
++        invariant i <= n
++        invariant forall |j in 0..i| dst[at + j] == src[start + j]
+         decreases n - i
+     {
+         dst[at + i] = src[start + i];
+@@ -39,10 +48,14 @@ fn be64(value: u64) -> [u8; 8] {
      }
      out
  }
@@ -1443,7 +1469,7 @@ index 193f5d4..8ff8e6d 100644
      let mut h = blake2::start();
      let mut i: usize = 0;
      while i < domain.len()
-@@ -67,7 +74,9 @@ fn digest3(data: &[u8]) -> [u8; 32] {
+@@ -67,7 +80,9 @@ fn digest3(data: &[u8]) -> [u8; 32] {
      let ok = sha3::digest(Algorithm::Sha3_256, &data, &mut out);
      out
  }
@@ -1454,7 +1480,7 @@ index 193f5d4..8ff8e6d 100644
      let mut i: usize = 0;
      while i < n
          decreases n - i
-@@ -77,7 +86,9 @@ fn h3_prefix(h: &mut sha3::Hasher, data: &[u8], n: usize) {
+@@ -77,7 +92,9 @@ fn h3_prefix(h: &mut sha3::Hasher, data: &[u8], n: usize) {
          i += 1;
      }
  }
@@ -1465,7 +1491,7 @@ index 193f5d4..8ff8e6d 100644
      let length = be64(n as u64);
      sha3::update(&mut h, &length);
      h3_prefix(&mut h, &data, n);
-@@ -113,8 +124,8 @@ fn expand_one(prk: &[u8; 32], label: &[u8]) -> [u8; 32] {
+@@ -113,8 +130,8 @@ fn expand_one(prk: &[u8; 32], label: &[u8]) -> [u8; 32] {
      sha3::update(&mut h, &counter);
      hmac_end(&prk, &h)
  }
@@ -1476,7 +1502,7 @@ index 193f5d4..8ff8e6d 100644
  {
      if used > b.len() {
          return false;
-@@ -123,7 +134,7 @@ fn tx(fd: i64, b: &[u8], used: usize) -> bool
+@@ -123,7 +140,7 @@ fn tx(fd: i64, b: &[u8], used: usize) -> bool
      while p < used
          decreases used - p
      {
@@ -1485,7 +1511,7 @@ index 193f5d4..8ff8e6d 100644
          if n <= 0 || n as usize > used - p {
              return false;
          }
-@@ -131,8 +142,8 @@ fn tx(fd: i64, b: &[u8], used: usize) -> bool
+@@ -131,8 +148,8 @@ fn tx(fd: i64, b: &[u8], used: usize) -> bool
      }
      true
  }
@@ -1496,7 +1522,7 @@ index 193f5d4..8ff8e6d 100644
  {
      if used > b.len() {
          return false;
-@@ -141,7 +152,7 @@ fn rx(fd: i64, b: &mut [u8], used: usize) -> bool
+@@ -141,7 +158,7 @@ fn rx(fd: i64, b: &mut [u8], used: usize) -> bool
      while p < used
          decreases used - p
      {
@@ -1505,7 +1531,7 @@ index 193f5d4..8ff8e6d 100644
          if n <= 0 || n as usize > used - p {
              return false;
          }
-@@ -149,28 +160,28 @@ fn rx(fd: i64, b: &mut [u8], used: usize) -> bool
+@@ -149,28 +166,28 @@ fn rx(fd: i64, b: &mut [u8], used: usize) -> bool
      }
      true
  }
@@ -1542,7 +1568,7 @@ index 193f5d4..8ff8e6d 100644
      if !got {
          return 0;
      }
-@@ -348,7 +359,7 @@ fn nonconstant(b: &[u8]) -> bool {
+@@ -348,7 +365,7 @@ fn nonconstant(b: &[u8]) -> bool {
      false
  }
  fn client_init(c: &mut Client) -> bool
@@ -1551,7 +1577,7 @@ index 193f5d4..8ff8e6d 100644
  {
      let r0 = getrandom::fill(&mut c.nonce);
      let r1 = getrandom::fill(&mut c.ephemeral);
-@@ -411,24 +422,24 @@ fn admission(c: &Client, v: &Verified) -> [u8; 32] {
+@@ -411,24 +428,24 @@ fn admission(c: &Client, v: &Verified) -> [u8; 32] {
      let domain = b"iroha:p2p:soranet-admission:v5|";
      marked(&domain, &joined, 64)
  }
@@ -1583,7 +1609,7 @@ index 193f5d4..8ff8e6d 100644
  {
      let tr = admission(&c, &v);
      let desc = DEFAULT_DESCRIPTOR_COMMIT;
-@@ -521,7 +532,7 @@ fn ticket_work(fd: i64, c: &Client, v: &Verified, config: &SessionConfig, first:
+@@ -521,23 +538,26 @@ fn ticket_work(fd: i64, c: &Client, v: &Verified, config: &SessionConfig, first:
          if valid && exp > solved as u64 + config.min_ticket_ttl as u64 {
              let n = put(&mut ticket_bytes, 2, &expiry, 0, 8);
              let n = put(&mut ticket_bytes, 42, &sol, 0, 32);
@@ -1592,7 +1618,15 @@ index 193f5d4..8ff8e6d 100644
          }
          tries += 1;
      }
-@@ -533,11 +544,11 @@ fn relay_ciphertext(msg: &[u8], kem: &mut [u8; 1088]) -> bool {
+     false
+ }
+ // The first-release default capability vectors select NK2 and ML-KEM-768.
+-fn relay_ciphertext(msg: &[u8], kem: &mut [u8; 1088]) -> bool {
++fn relay_ciphertext(msg: &[u8], kem: &mut [u8; 1088]) -> bool
++    ensures msg.len() < 1302 ==> !result && kem == old(kem)
++    ensures msg.len() >= 1302 ==> (forall |j in 0..1088| kem[j] == msg[214 + j])
++{
+     let used = put(&mut kem, 0, &msg, 214, 1088);
      used == 1088 && soranet_kem::ciphertext(1, &kem, used)
  }
 
@@ -1607,7 +1641,7 @@ index 193f5d4..8ff8e6d 100644
      if size != 5120 || msg[0] != 18 {
          return None;
      }
-@@ -666,7 +677,16 @@ fn relay_key(fd: i64, c: &Client, v: &Verified) -> Option<[u8; 32]>
+@@ -666,7 +686,16 @@ fn relay_key(fd: i64, c: &Client, v: &Verified) -> Option<[u8; 32]>
  }
  // Compact Norito arrays of u8 contain one single-byte field per element.
  // A Vec<u8> uses its little-endian u64 element count and a contiguous byte body.
@@ -1625,7 +1659,7 @@ index 193f5d4..8ff8e6d 100644
      out[p] = 64;
      let mut i: usize = 0;
      while i < 32
-@@ -678,7 +698,10 @@ fn binding_array(out: &mut [u8], p: usize, raw: &[u8; 32]) -> usize {
+@@ -678,7 +707,10 @@ fn binding_array(out: &mut [u8], p: usize, raw: &[u8; 32]) -> usize {
      }
      p + 65
  }
@@ -1637,7 +1671,7 @@ index 193f5d4..8ff8e6d 100644
      out[p] = (8 + key.len()) as u8;
      out[p + 1] = key.len() as u8;
      let mut i: usize = 2;
-@@ -698,23 +721,26 @@ fn signed_identity(
+@@ -698,23 +730,26 @@ fn signed_identity(
      key: &[u8; 48],
      tail: &[u8],
      used: usize,
@@ -1672,7 +1706,7 @@ index 193f5d4..8ff8e6d 100644
  {
      if config.local_tail_len == 0
          || config.local_tail_len > 2048
-@@ -761,10 +787,10 @@ fn identities(fd: i64, config: &SessionConfig, v: &Verified, s: &Session) -> boo
+@@ -761,10 +796,10 @@ fn identities(fd: i64, config: &SessionConfig, v: &Verified, s: &Session) -> boo
      let mut wire = [0u8; 2400];
      let n = put(&mut wire, 0, &nonce, 0, 12);
      let n = put(&mut wire, n, &body, 0, p + 16);
@@ -1685,7 +1719,7 @@ index 193f5d4..8ff8e6d 100644
      if n < 28 || n > 2380 {
          return false;
      }
-@@ -803,14 +829,14 @@ fn identities(fd: i64, config: &SessionConfig, v: &Verified, s: &Session) -> boo
+@@ -803,14 +838,14 @@ fn identities(fd: i64, config: &SessionConfig, v: &Verified, s: &Session) -> boo
      bls_min_pk::verify_prefix(&config.peer, &signed, sl, &sig, &dst, &aug)
  }
 
@@ -1704,7 +1738,7 @@ index 193f5d4..8ff8e6d 100644
  }
 
  pub fn valid_admission(config: &SessionConfig) -> bool {
-@@ -822,7 +848,7 @@ pub fn valid_admission(config: &SessionConfig) -> bool {
+@@ -822,7 +857,7 @@ pub fn valid_admission(config: &SessionConfig) -> bool {
          && config.search_seconds > 0
  }
 
@@ -1713,7 +1747,7 @@ index 193f5d4..8ff8e6d 100644
      if !valid_admission(&config) {
          return false;
      }
-@@ -844,16 +870,16 @@ pub fn connect(fd: i64, config: &SessionConfig, out: &mut Session) -> bool {
+@@ -844,16 +879,16 @@ pub fn connect(fd: i64, config: &SessionConfig, out: &mut Session) -> bool {
              return false;
          }
      };
@@ -1733,7 +1767,7 @@ index 193f5d4..8ff8e6d 100644
      let v = match delegation::verify(
          &framebytes,
          used,
-@@ -874,7 +900,7 @@ pub fn connect(fd: i64, config: &SessionConfig, out: &mut Session) -> bool {
+@@ -874,7 +909,7 @@ pub fn connect(fd: i64, config: &SessionConfig, out: &mut Session) -> bool {
          kem: [0u8; 64],
          hello: [0u8; 2048],
      };
@@ -1742,7 +1776,7 @@ index 193f5d4..8ff8e6d 100644
      let wiped = zeroize::bytes(&mut c.ephemeral);
      let wiped = zeroize::bytes(&mut c.fixed);
      let wiped = zeroize::bytes(&mut c.kem);
-@@ -892,7 +918,7 @@ pub fn connect(fd: i64, config: &SessionConfig, out: &mut Session) -> bool {
+@@ -892,7 +927,7 @@ pub fn connect(fd: i64, config: &SessionConfig, out: &mut Session) -> bool {
          transport_binding: observed,
      };
      let wiped = zeroize::bytes(&mut key);

@@ -1,0 +1,130 @@
+import Std
+
+/-!
+One file, with complete definitions from the existing caller qualification.
+The adaptive kernel and assertion handler are external calls. Theorems
+about return values quantify over observations supplied by the caller.
+-/
+namespace NiuePay.Batch
+abbrev Word := BitVec 64
+def measuredRanges : List (Word × Word) := [@RANGES@]
+@COVERS@
+end NiuePay.Batch
+
+namespace NiuePay.A64
+open NiuePay.Batch
+@READ@
+namespace DescriptorMemory
+abbrev Regs := Nat → Word
+@SETUP@
+end DescriptorMemory
+
+namespace AdapterCall
+open DescriptorMemory
+set_option maxRecDepth 8192
+set_option maxHeartbeats 1000000
+@GUARD@
+@EXIT@
+@ADAPTER@
+@SINGLE@
+#print axioms signedExact
+#print axioms relocate
+#print axioms endian
+#print axioms binding
+#print axioms singleBit
+end AdapterCall
+end NiuePay.A64
+
+@CALLS@
+
+namespace NiuePay.A64.AdaptiveCaller
+open NiuePay.Batch ClosureCalls
+set_option maxRecDepth 16384
+set_option maxHeartbeats 4000000
+
+@FRAME@
+def first : Word := @FIRST@
+def panic : Word := @PANIC@
+def priorPanic : Word := @OLD_PANIC@
+def bytes : List Nat := [@BYTES@]
+def image : List Nat := [@WORDS@]
+def priorBytes : List Nat := bytes.take 1120 ++ [@OLD_TAIL@]
+def priorImage : List Nat := image.take 280 ++ [@OLD_WORD@]
+
+structure Bound (raw ws : List Nat) (failure : Word) : Prop where
+  endian : readWords raw = some ws
+  prologue : ws.take 14 = prefixWords
+  epilogue : (ws.drop 261).take 17 = suffixWords
+  calls : agrees ws first failure = true
+
+theorem guarded : Bound bytes image panic := ⟨rfl, rfl, rfl, rfl⟩
+theorem baseline : Bound priorBytes priorImage priorPanic := ⟨rfl, rfl, rfl, rfl⟩
+theorem partition : covers measuredRanges 0 1000000 = true := by rfl
+
+variable {raw ws : List Nat} {failure : Word}
+
+/-- PC and LR after each BL, including the stacked adapter's BL into the batch.
+No claim is made about whether the batch or assertion handler returns. -/
+theorem links (code : Bound raw ws failure) (slide : Word) :
+    jump ws first slide 280 = some (slide + failure, slide + address first 281) ∧
+    (AdapterCall.image[71]?.bind fun w =>
+      AdapterCall.bl w (slide + (AdapterCall.start + 71*4))) =
+      some (slide + AdapterCall.batch, slide + (AdapterCall.start + 72*4)) ∧
+    ∃ cs, decode ws first failure = some cs ∧ cs.length = 16 ∧
+      cs.map Call.range = measuredRanges ∧ ∀ c ∈ cs,
+        c.countFail = 278 ∧ c.statusFail = 278 ∧
+        jump ws first slide c.site =
+          some (slide + AdapterCall.start, slide + address first (c.site+1)) := by
+  obtain ⟨handler, cs, dec, count, sites⟩ := linked code.calls slide
+  have schedule := ranges code.calls
+  rw [dec, Option.map_some] at schedule
+  exact ⟨handler, (AdapterCall.binding slide).2.2.1, cs, dec, count, Option.some.inj schedule, sites⟩
+
+/-- A missing observation is distinct from a count or status mismatch. -/
+theorem tests (code : Bound raw ws failure) (seen : List ResultPair) :
+    let expected := measuredRanges.map fun (lo,hi) => (hi-lo, (0 : BitVec 8))
+    (run ws first failure seen = some 261 ↔ seen = expected) ∧
+    (run ws first failure seen = some 278 ↔ FirstFailure expected seen) :=
+  ⟨checked code.calls seen, firstFailure code.calls seen⟩
+
+/-- Recover both frame immediates from the bound prologues and epilogues.
+Callee frame sizes are separate inputs to this caller check. -/
+theorem frames :
+    image[0]? = some (0xd10003ff + 1024*176) ∧
+    image[276]? = some (0x910003ff + 1024*176) ∧
+    AdapterCall.image[34]? = some (0xd10003ff + 1024*160) ∧
+    AdapterCall.image[74]? = some (0x910003ff + 1024*160) ∧
+    176 + 160 + 560 = 896 ∧ 176 + 160 + 672 = 1008 ∧ 176 + 160 + 544 = 880 :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+/-- The lowest usable address and both call boundaries are aligned.
+The saved link sits directly above all eight 16-byte descriptors. -/
+theorem splitStack (sp frame : Nat) (aligned : sp % 16 = 0)
+    (size : frame = 560 ∨ frame = 672 ∨ frame = 544) (room : 176 + 160 + frame ≤ sp) :
+    let caller := sp - 176
+    let adapter := caller - 160
+    let low := adapter - frame
+    low % 16 = 0 ∧ adapter % 16 = 0 ∧ caller % 16 = 0 ∧
+    low + frame = adapter ∧ adapter + 16 + 8 * 16 + 16 = caller ∧
+    caller + 96 + 2 * 16 + 48 = sp := by
+  dsimp
+  omega
+
+-- A changed expected count and hi still agree locally but skip one row.
+def gap := (image.set 14 0x529fffd5).set 18 0x529fffc3
+theorem missedRow :
+    (decode gap first panic).isSome = true ∧ agrees gap first panic = false := ⟨rfl, rfl⟩
+theorem wrongTarget :
+    agrees priorImage first panic = false ∧ agrees image first priorPanic = false := ⟨rfl, rfl⟩
+
+#print axioms guarded
+#print axioms baseline
+#print axioms partition
+#print axioms links
+#print axioms tests
+#print axioms frames
+#print axioms splitStack
+#print axioms missedRow
+#print axioms wrongTarget
+@CANDIDATE@
+end NiuePay.A64.AdaptiveCaller

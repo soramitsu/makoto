@@ -60,7 +60,7 @@
 //!
 //! | Item | `0.1.0` | `0.2.0` |
 //! | --- | --- | --- |
-//! | `proof_profile` | `makoto-linear/1`–`/3`, `saniwa/0.1` | `makoto-linear/4`, `saniwa/0.2`; a 0.1 profile is refused with [`codes::PROFILE_01_REQUESTED`] (`O0920`) |
+//! | `proof_profile` | `makoto-linear/1`–`/3`, `saniwa/0.1` | `makoto-linear/4`, `makoto-linear/5`, `saniwa/0.2`; a 0.1 profile is refused with [`codes::PROFILE_01_REQUESTED`] (`O0920`) |
 //! | `[capabilities]` | `io` (other effect names: "not supported in 0.1") | `io alloc fs net time rand env thread`; `ffi`, `hw`: "not supported in 0.2"; any other name [`codes::UNKNOWN_CAPABILITY`] (`O0923`) |
 //! | `[runtime]` | unknown table | `workers`, `task_stack_kib` (64..=8192), `max_handles` (128..=16777216), [`codes::RUNTIME_TABLE`] (`O0921`) for a value out of range, an unknown key, a library, a package with neither `thread` nor a host effect, or `workers`/`task_stack_kib` without `thread` |
 //! | `[verification]` | — | unchanged |
@@ -212,7 +212,7 @@ const ROOT_TABLES_02: &[&str] =
 /// The proof profiles a `0.1.0` manifest may name.
 const PROFILES_01: &[&str] = &["makoto-linear/1", "makoto-linear/2", "makoto-linear/3", "saniwa/0.1"];
 /// [0.2] The proof profiles a `0.2.0` manifest may name (ch. 05 §11.1, D-193).
-const PROFILES_02: &[&str] = &["makoto-linear/4", "saniwa/0.2"];
+const PROFILES_02: &[&str] = &["makoto-linear/4", "makoto-linear/5", "saniwa/0.2"];
 const REQUIRED_KEYS: &[&str] = &[
     "memory_safety",
     "arithmetic_safety",
@@ -489,7 +489,7 @@ fn check_profile(cx: &mut Cx, e: &Entry, name: &str, language: Language) -> Opti
         cx.value_error(
             codes::PROFILE_01_REQUESTED,
             e,
-            format!("proof profile `{name}` belongs to the 0.1 toolchain; a `makoto = \"0.2.0\"` package selects `makoto-linear/4` or `saniwa/0.2` (D-193)"),
+            format!("proof profile `{name}` belongs to the 0.1 toolchain; a `makoto = \"0.2.0\"` package selects `makoto-linear/4`, `makoto-linear/5` or `saniwa/0.2` (D-193)"),
         );
     } else if other.contains(&name) {
         cx.value_error(
@@ -498,7 +498,7 @@ fn check_profile(cx: &mut Cx, e: &Entry, name: &str, language: Language) -> Opti
             format!("proof profile `{name}` belongs to the 0.2 language; it needs `makoto = \"0.2.0\"` (this package names 0.1.0)"),
         );
     } else if language.is_02() {
-        cx.value_error(codes::INVALID_VALUE, e, format!("unknown proof profile `{name}` (expected `makoto-linear/4` or `saniwa/0.2`)"));
+        cx.value_error(codes::INVALID_VALUE, e, format!("unknown proof profile `{name}` (expected `makoto-linear/4`, `makoto-linear/5` or `saniwa/0.2`)"));
     } else {
         cx.value_error(codes::INVALID_VALUE, e,
             format!("unknown proof profile `{name}` (expected `makoto-linear/3`, `makoto-linear/2`, `makoto-linear/1` or `saniwa/0.1`)"));
@@ -735,8 +735,10 @@ io = true
         assert_eq!(RuntimeConfig::DEFAULT, RuntimeConfig { workers: 0, task_stack_kib: 256, max_handles: 65536 });
         let all = good_02().replace("fs = false", "fs = true\ntime = true\nrand = true\nenv = true");
         assert_eq!(parse_manifest(&all, FileId(0)).unwrap().capabilities, BTreeSet::from(Capability::ALL));
-        let lean = good_02().replace("makoto-linear/4", "saniwa/0.2");
-        assert_eq!(parse_manifest(&lean, FileId(0)).unwrap().proof_profile.as_deref(), Some("saniwa/0.2"));
+        for profile in ["makoto-linear/5", "saniwa/0.2"] {
+            let text = good_02().replace("makoto-linear/4", profile);
+            assert_eq!(parse_manifest(&text, FileId(0)).unwrap().proof_profile.as_deref(), Some(profile));
+        }
         // Only `io`: no host runtime, so no runtime configuration.
         let console = GOOD.replace("makoto = \"0.1.0\"", "makoto = \"0.2.0\"");
         let m = parse_manifest(&console, FileId(0)).unwrap();
@@ -766,9 +768,9 @@ io = true
             assert_eq!(&text[d.span.lo as usize..d.span.hi as usize], format!("\"{old}\""));
             assert!(d.message.contains("0.1 toolchain"), "{}", d.message);
         }
-        assert_eq!(codes_of(&good_02().replace("makoto-linear/4", "makoto-linear/5")), [codes::INVALID_VALUE]);
+        assert_eq!(codes_of(&good_02().replace("makoto-linear/4", "makoto-linear/6")), [codes::INVALID_VALUE]);
         // The 0.2 profiles are not 0.1 profiles: a 0.1 manifest naming one is invalid, as before.
-        for new in ["makoto-linear/4", "saniwa/0.2"] {
+        for new in ["makoto-linear/4", "makoto-linear/5", "saniwa/0.2"] {
             let text = GOOD.replace("[toolchain]", &format!("[toolchain]\nproof_profile = \"{new}\""));
             assert_eq!(codes_of(&text), [codes::INVALID_VALUE], "{new}");
         }

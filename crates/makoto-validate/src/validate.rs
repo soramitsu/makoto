@@ -106,37 +106,44 @@ pub const E_SHARED_WRITE: &str = "E0927";
 /// the consumers of Core written for 0.1 call until they handle the 0.2 nodes.
 pub const E_PROFILE_01: &str = "E0928";
 
-/// Validate a complete 0.1 program: every rule of ch. 03 §3, including that `entry` is the
-/// root module's `main`.
+/// Validate a complete Core program, including that `entry` is the root module's `main`.
+/// Core carries no language tag. A program entirely within the 0.1 profile retains
+/// the legacy `io` charge for scratch workspaces.
 pub fn validate(p: &Program) -> Result<(), Vec<Diagnostic>> {
-    run(p, true)
+    run(p, true, None)
+}
+
+/// Validate a complete program from 0.2 source. Even when every other construct
+/// fits the 0.1 profile, a scratch loan must charge `alloc` (ch. 01 §8.11).
+pub fn validate_02(p: &Program) -> Result<(), Vec<Diagnostic>> {
+    run(p, true, Some(Effect::Alloc))
 }
 
 /// As [`validate`], but `entry` may be absent (partial programs built in tests). When it is
 /// present it is checked as in [`validate`].
 pub fn validate_partial(p: &Program) -> Result<(), Vec<Diagnostic>> {
-    run(p, false)
+    run(p, false, None)
 }
 
 /// The structural Copy rule of Core, including refinement bases and enum
 /// payloads. A source language may impose stricter ownership rules.
 pub fn is_copy(p: &Program, ty: &Ty) -> bool {
-    V { p, diags: Vec::new() }.is_copy(ty)
+    V::new(p).is_copy(ty)
 }
 
 /// Does a local of this type need explicit cleanup at return? A linear
 /// component requires a real consumer and must never be disposed of by Drop.
 pub fn needs_drop(p: &Program, ty: &Ty) -> bool {
-    V { p, diags: Vec::new() }.needs_drop(ty)
+    V::new(p).needs_drop(ty)
 }
 
 /// Structural linearity, including nested fields and inactive variants.
 pub fn is_linear(p: &Program, ty: &Ty) -> bool {
-    V { p, diags: Vec::new() }.is_linear(ty)
+    V::new(p).is_linear(ty)
 }
 
-fn run(p: &Program, require_entry: bool) -> Result<(), Vec<Diagnostic>> {
-    let mut v = V { p, diags: Vec::new() };
+fn run(p: &Program, require_entry: bool, scratch_effect: Option<Effect>) -> Result<(), Vec<Diagnostic>> {
+    let mut v = V { scratch_effect, ..V::new(p) };
     v.type_table();
     if !v.diags.is_empty() {
         // Everything below resolves types through the type table.
@@ -199,6 +206,7 @@ fn truncate(s: String) -> String {
 struct V<'p> {
     p: &'p Program,
     diags: Vec<Diagnostic>,
+    scratch_effect: Option<Effect>,
 }
 
 /// Which locals a specification expression may mention.
@@ -294,6 +302,21 @@ impl From<&SpecPattern> for Pat {
 }
 
 impl<'p> V<'p> {
+    fn new(p: &'p Program) -> Self {
+        Self { p, diags: Vec::new(), scratch_effect: None }
+    }
+
+    /// Check for legacy Core only when a scratch loan lacks `alloc`, at most once.
+    fn scratch_effect(&mut self, caller: &[Effect]) -> Effect {
+        *self.scratch_effect.get_or_insert_with(|| {
+            if caller.contains(&Effect::Alloc) || require_profile_01(self.p).is_err() {
+                Effect::Alloc
+            } else {
+                Effect::Io
+            }
+        })
+    }
+
     fn err(&mut self, code: &str, span: Span, msg: String) {
         self.diags.push(Diagnostic::error(
             code,
@@ -844,7 +867,7 @@ impl<'p> V<'p> {
         if f.name.module != crate::build::INTRINSIC_MODULE {
             bad(self, "an intrinsic record lives in module `@builtin`".into());
         }
-        if !f.public || f.test || f.inline_always || f.partial || f.body.is_some() || !f.span.is_dummy() || !f.decreases.is_empty() {
+        if !f.public || f.test || f.inline_always || !f.contract_cases.is_empty() || f.partial || f.body.is_some() || !f.span.is_dummy() || !f.decreases.is_empty() {
             bad(self, "an intrinsic record is public, not a test, not inline, not partial, has no body, no `decreases` and `Span::DUMMY`".into());
         }
         if f.locals.len() != f.params.len() || f.params.iter().enumerate().any(|(j, prm)| prm.local.index() != j || prm.mode == ParamMode::Ghost) {
@@ -3828,7 +3851,6 @@ impl<'a, 'p> Body<'a, 'p> {
         muts: &mut Vec<(Place, bool)>,
     ) {
         let p = self.p();
-        let has_io = self.func.as_ref().is_some_and(|(_, f, _)| f.effects.contains(&Effect::Io));
         for (k, (a, prm)) in args.iter().zip(params).enumerate() {
             let Some(formal) = target.locals.get(prm.local.index()).map(|d| d.ty.clone()) else { continue };
             match (prm.mode, a) {
@@ -3846,11 +3868,13 @@ impl<'a, 'p> Body<'a, 'p> {
                     if *n == 0 || *n > MAX_SCRATCH_BYTES || formal != Ty::Slice(Box::new(Ty::Int(IntTy::U8))) {
                         self.serr(E_STRUCTURE, s, "invalid call-scoped byte workspace".into());
                     }
-                    if target.intrinsic.is_some() {
+                    if target.intrinsic.is_some() || !matches!(s.kind, StmtKind::Call { .. }) {
                         self.serr(E_STRUCTURE, s, "scratch workspaces require an ordinary function".into());
                     }
-                    if !has_io {
-                        self.serr(E_EFFECTS, s, "scratch_bytes requires the io effect".into());
+                    let effects = self.func.as_ref().map_or(&[][..], |(_, f, _)| f.effects.as_slice());
+                    let required = self.v.scratch_effect(effects);
+                    if !effects.contains(&required) {
+                        self.serr(E_EFFECTS, s, format!("scratch_bytes requires the {} effect", required.name()));
                     }
                 }
                 (ParamMode::Ref, Arg::Shared(pl)) => {

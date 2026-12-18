@@ -10,15 +10,20 @@ python3 -B libraries/studies/host-callers/operator/check.py \
 ```
 
 [Extraction](extract.py) checks a SHA-256 inventory of the input files
-and creates a temporary Makoto 0.2 private binary. It includes
-`operator_profile` through `overlay`, the TOML reader and its proof module,
+and creates a temporary Makoto 0.2 private binary. The default export
+keeps the strengthened contracts on the copied functions. Historical
+`--original` and `--closed-tests` exports have identical operator inputs
+and produce the same private probe. Every probe uses `makoto-linear/4`.
+
+The probe includes `operator_profile` through `overlay`, the TOML reader and its proof module,
 and the callees needed by the overlay. `Bootstrap`, `PolicyIssue`, the
 admission and policy records and defaults, and the Edwards functions
 become private to the binary. The probe copies the Edwards group order
-and private specification predicates from the interface. The two defaults
-and Edwards field type have distinct names to avoid conflicts. Calls to
-those definitions use local names. The `overlay` loop and the assignment
-and classification logic are unchanged.
+and private specification predicates from the interface. The two defaults,
+Edwards scalar helper and Edwards field type have distinct names to avoid
+conflicts. The strengthened probe also copies the `Policy` defaults
+postcondition used by `initial`. Calls to those definitions use local names.
+The `overlay` loop and the assignment and classification logic are unchanged.
 
 The dependency library keeps the span type and UTF-8 validator with its
 two examples from `payload`. The seven BLS tests and seven Edwards tests
@@ -26,8 +31,8 @@ stay in the full trial. They are omitted from this probe, which calls
 the original key validators.
 
 The six operator tests in the binary return false if an original assertion
-condition fails. This exercises all 14 conditions, including the previously
-proved network ID test and the 13 open assertions. The [driver](driver.mkt)
+condition fails. This exercises all 14 conditions, including the network ID
+test and the 13 assertions that were open in the original export. The [driver](driver.mkt)
 requests the wide slice domain with a clock observation. It calls the
 overlay on successive sources with nonzero start offsets and invalid
 UTF-8 bytes outside the selected spans. The [comparison](check.py)
@@ -42,8 +47,9 @@ multiple unsupported policies, which must retain the first reported issue.
 
 ## Measured scope
 
-On Apple ARM64 the checked native binary replayed 5,216 of 5,216 obligations
-under `makoto-linear/4`, with Lean and elan hidden and no evidence cache.
+On Apple ARM64 the checked native build replayed 6,218 of 6,218 obligations
+from the default export and 5,727 of 5,727 from the original export.
+Both used `makoto-linear/4` with Lean and elan hidden and no evidence cache.
 The 14 original test conditions passed at runtime. These conditions are
 outside that proof total. The comparison matched 545 source overlays in
 525 scenarios covering all 17 issue classes, including `Known`. It
@@ -54,18 +60,15 @@ No source files are opened by the test binary. The probe ends before
 `finish`, so it checks classification and assignment only. It makes no
 claim about complete node admission, filesystem traversal or policy digests.
 
-## Open proof work
+## Linked source proofs
 
-The TOML reader constrains each step of the cursor.
-The operator's `overlay` loop lacks an invariant tying its mutation of
-`Settings` and `seen` to the scanned prefix. Its signature has no
-postcondition conveying these results to the tests. The five affected
-test functions still need those facts, even when every runtime case passes.
-
-One decomposition is to specify `initial` and the first-issue rule in
-`issue`, then specify path recognition and the changed and unchanged
-settings for each supported field. Relate the loop to a fold over the
-cursor's transitions, including failures and the duplicate bit mask.
-The completed fold must determine the requested result for each original
-literal. Recheck the same 13 obligation IDs against the complete trial
-to establish proof progress.
+The complete strengthened configuration trial replayed 12,559 of 12,559
+obligations under `makoto-linear/4`. All 13 formerly open assertion IDs
+in the five affected operator tests replayed with
+`makoto-linear/4-finite-contracts/1`. The test functions matched the
+originals byte for byte. The strengthened definitions specify policy defaults, path
+matching, first-issue preservation and bounds on controls. The finite
+contracts on `initial` and `overlay` establish results for listed inputs.
+They leave the behavior of unlisted inputs subject to the general
+contracts. Use the [full configuration trial](../README.md#reproduce-the-trials)
+to reproduce that proof inventory.

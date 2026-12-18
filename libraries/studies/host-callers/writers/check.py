@@ -24,8 +24,9 @@ FILES = {
                   "low_zero encoded_size magnitude_byte sign_carry encoded_byte encoded_len write", "has_nonzero"),
     "quantity": ("iroha_primitives", "valid put_fields write_bare",
                  "Quantity canonical valid signed_size bare write_bare", "bare_complete"),
-    "numeric_frame": ("iroha_primitives", "schema int_word int_word_frame_len seal_integer write_int_word",
-                      "NumericKind IntWord absolute rest word_bytes frame_length int_word int_word_frame_len write_int_word", ""),
+    "numeric_frame": ("iroha_primitives", "schema int_word int_word_frame_len seal_integer write_payload write_int_word",
+                      "INTEGER_ID DECIMAL_ID QUANTITY_ID schema_id typed_header NumericKind IntWord "
+                      "absolute rest word_bytes frame_length int_word int_word_frame_len write_int_word", "signed_edges"),
 }
 
 

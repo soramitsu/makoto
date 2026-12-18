@@ -136,6 +136,16 @@ pub(crate) fn snapshot_lock(snapshot: &ofuda::Snapshot) -> Option<Result<Lock, D
     snapshot.lock().map(|b| Lock::parse(&String::from_utf8_lossy(b), makoto_base::FileId(u32::MAX)))
 }
 
+/// A partial proof retains the existing lock header, so it must use the exact
+/// same interpretation of the goals, including the closed-test opt-in.
+fn item_profile(pkg: &Package, profile: Profile) -> &'static str {
+    match profile {
+        Profile::Lean => profile.as_str(),
+        Profile::Linear if Profile::closed_tests(&pkg.snapshot, &pkg.manifest) => crate::native_proof::PROFILE_5,
+        Profile::Linear => crate::native_proof::Version::of_rules(pkg.rules()).profile(),
+    }
+}
+
 /// The lock a build that attempts every obligation as planned would record if every attempt
 /// were accepted: what `--locked` compares before proving.
 pub fn intended_lock(identity: &Toolchain, g: &Generated, plans: &[Plan]) -> Result<Lock, Diagnostic> {
@@ -158,7 +168,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> i32 {
     let profile = Profile::for_package(&pkg, args.profile);
     let options = ProveOptions { replay_produced: false, ..ProveOptions::for_profile(&ctx.root, profile) };
     let previous = match previous_lock(&pkg) {
-        Some(Ok(lock)) if args.item.is_some() && Profile::named(&lock.toolchain.saniwa_profile) != Some(profile) => {
+        Some(Ok(lock)) if args.item.is_some() && lock.toolchain.saniwa_profile != item_profile(&pkg, profile) => {
             r.diagnostic(&Diagnostic::error(codes::LOCK_STALE, Span::DUMMY,
                 "changing the proof profile requires proving the full package"), &pkg.map);
             return FAILURE;

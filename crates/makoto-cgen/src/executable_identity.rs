@@ -80,6 +80,7 @@ pub(crate) fn executable_graph(program: &Program, entry: FnId) -> Option<Program
         f.public = false;
         f.test = false;
         f.inline_always = false;
+        f.contract_cases.clear();
         f.name = QName::new("", "");
         f.requires.clear();
         f.ensures.clear();

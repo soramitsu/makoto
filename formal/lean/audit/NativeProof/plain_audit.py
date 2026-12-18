@@ -74,10 +74,13 @@ run_cmd do
 def observation(record, layout, arena_proof):
     # These declarations include stack and heap addresses. They are checked in
     # a disposable project and are never copied to an exported history.
+    results = ", ".join("none" if i is None else f"some {i}" for i in record["results"])
     return arena_proof(record, layout) + f"""
 namespace {layout}
 
 def frames : List PlainTrace.Frame := {frames(record)}
+
+def answers : List (Option Nat) := [{results}]
 
 theorem searches :
     PlainTrace.check Arena.empty PlainPlan.rows calls frames = true := by decide +kernel
@@ -102,13 +105,38 @@ def raw_source(records, arena_proof):
 
 def replay_source():
     evidence = "".join(f"""
-theorem {name.lower()}Replay :
-    PlainReplay.Verified {name}.calls {name}.cleanup {name}.frames :=
-  PlainReplay.verify {name}.accepted {name}.schedule {name}.searches
+namespace {name}
 
-run_cmd checkNativeProofAxioms ``{name.lower()}Replay
+theorem replay : PlainReplay.Verified calls cleanup frames :=
+  PlainReplay.verify accepted schedule searches
+
+theorem decisions :
+    (frames.map recorded).map result = answers.map some ∧
+    (frames.map recorded).map result = casesBefore.map (fun x => SearchC.locate x.1 x.2) :=
+  PlainDecision.observed (by decide +kernel) (by decide +kernel)
+
+theorem snapshots :
+    ∃ actual steps,
+      PlainHistory.run PayloadFixture.bank PayloadFixture.supply (PlainSchedule.slots calls) 0
+        (PayloadCleanup.start PayloadObserved.empty PayloadObserved.empty) TableReplay.inputs =
+          some (actual, steps, PayloadHistory.replies TableReplay.reports) ∧
+      PlainSnapshot.bytes steps = PlainSnapshot.captured samples ∧
+      samples.length = 35 ∧ samples.flatten.length = 306 :=
+  PlainSnapshot.exact_bytes accepted schedule descriptors
+
+theorem origins : PlainOrigin.Continuous samples frames :=
+  PlainOrigin.verified descriptors searches
+
+run_cmd do
+  checkNativeProofAxioms ``replay
+  checkNativeProofAxioms ``decisions
+  checkNativeProofAxioms ``snapshots
+  checkNativeProofAxioms ``origins
+
+end {name}
 """ for name in ("System", "Reuse", "Fresh"))
-    return ("import PlainCapture\nimport PlainReplay\nnamespace NativeProof.PlainCapture\n" +
+    return ("import PlainCapture\nimport PlainDecision\nimport PlainSnapshot\nimport PlainOrigin\n"
+            "namespace NativeProof.PlainCapture\nopen PlainDecision (recorded result casesBefore)\n" +
             evidence + "end NativeProof.PlainCapture\n")
 
 
@@ -122,4 +150,5 @@ def check(work, sanitize, env, arena_proof):
         prove_module(Path(tmp), "PlainCapture", "", raw_source(records, arena_proof), local)
         prove_module(Path(tmp), "PlainExecution", "", replay_source(), local)
     mode = "ASan and UBSan" if sanitize else "ordinary C"
-    print(f"Lean and leanchecker checked untagged searches in three layouts with {mode}.", flush=True)
+    print(f"Lean and leanchecker checked 35 untagged searches, 16 matches, 306 descriptors and "
+          f"101 uses of stored key cells per layout in three layouts with {mode}.", flush=True)

@@ -87,6 +87,7 @@ fn record(b: &mut ProgramBuilder, i: Intrinsic, args: &[Ty]) -> FnId {
         public: true,
         test: false,
         inline_always: false,
+        contract_cases: Vec::new(),
         params,
         ret: sig.ret,
         locals,
@@ -249,6 +250,8 @@ fn supplied_environment_does_not_import_process_cleanup() {
             let mut out: [u8; 4] = [0u8; 4];
             let size = os_env_get(b"MODE", &mut out);
             print_int(size);
+            let arg = os_arg(0, &mut out);
+            print_int(arg);
             let mut data: Vec<u8> = vec_new();
             let written = vec_env_copy(&mut data);
             print_int(written);
@@ -266,6 +269,14 @@ fn supplied_environment_does_not_import_process_cleanup() {
     assert!(!code.contains("unsetenv("));
     let host = crate::emit_test_suite(&program, &cases).unwrap();
     assert_eq!(host.contains("unsetenv("), !cfg!(any(target_os = "linux", windows)));
+    let ordinary = crate::emit_c(&program, Mode::Checked).unwrap();
+    for call in ["os_arg", "os_env_get", "vec_env_copy"] {
+        // Count the call, excluding the definition present in test worlds.
+        let symbol = format!("mk_test_{call}(");
+        assert_eq!(host.matches(&symbol).count(), if cfg!(windows) { 2 } else { 0 }, "{call}");
+        assert_eq!(code.matches(&symbol).count(), 2, "{call}");
+        assert!(!ordinary.contains(&symbol));
+    }
 }
 
 #[test]
@@ -423,7 +434,7 @@ fn wide_integers_compute_at_both_limits() {
             let_(zero, bin(Eq, copy(wrapped), int(IntTy::U128, "0"))),
         ],
         put_bool(zero),
-        // Divisors above 2^127 and dividends above 2^64 take the long-division path.
+        // A divisor above 2^127 gives a quotient of one and a full-width remainder.
         vec![
             let_(big_q, bin(Div, copy(a), int(IntTy::U128, "170141183460469231731687303715884105729"))),
             let_(big_r, bin(Rem, copy(a), int(IntTy::U128, "170141183460469231731687303715884105729"))),
@@ -458,6 +469,81 @@ fn wide_integers_compute_at_both_limits() {
     );
     let c = emit(&program, Mode::Release);
     assert!(c.contains("typedef unsigned __int128 mk_u128;"), "{c}");
+}
+
+#[test]
+fn wide_division_matches_rust_on_runtime_operands() {
+    use crate::int128;
+    use std::fmt::Write;
+
+    // Volatile inputs exercise the helper after optimisation. Compute answers in
+    // Rust so the C test needs no platform routines for 128-bit division either.
+    let mut rows = String::new();
+    let mut pair = |a: u128, b: u128| {
+        let (x, y) = (a as i128, b as i128);
+        let signed = x.checked_div(y);
+        let answers = [
+            a, b, a.checked_div(b).unwrap_or(0), a.checked_rem(b).unwrap_or(0),
+            signed.unwrap_or(if b == 0 { 0 } else { i128::MIN }) as u128,
+            x.checked_rem(y).unwrap_or(0) as u128, u128::from(b == 0), u128::from(signed.is_none()),
+        ];
+        rows.push('{');
+        for n in answers {
+            write!(rows, "{},", int128::literal(IntTy::U128, &n.to_string()).unwrap()).unwrap();
+        }
+        rows.push_str("},\n");
+    };
+    let mut words = vec![0, 1, 2, 3, 7, u128::MAX];
+    for k in [32, 64, 96, 127] {
+        let m = 1u128 << k;
+        words.extend([m - 1, m, m + 1]);
+    }
+    for &a in &words {
+        for &b in &words {
+            pair(a, b);
+        }
+    }
+    // Exercise each normalization distance and its immediate boundary.
+    for k in 32..96 {
+        pair(u128::MAX, (1u128 << k) + 1);
+        pair(u128::MAX, (1u128 << (k + 1)) - 1);
+    }
+    // The high-word quotient estimate is one too large.
+    pair(3u128 << 96, (1u128 << 96) + 1);
+    // The high and low trial digits respectively require both corrections.
+    pair(0x5ccac9a7e4eb48a355123e4bf7c84173, 0x8105c77ffbbaaa30);
+    pair(0x258b3ae9e4c1c4bc7e3849dc8f13b217, 0x1050e58e3c8a57864);
+    let mut checks = String::new();
+    for (k, ty) in [IntTy::U128, IntTy::I128].into_iter().enumerate() {
+        for (j, op) in [BinOp::Div, BinOp::Rem].into_iter().enumerate() {
+            let expr = int128::binary(op, ty, "a", "b");
+            let [("div_zero", fault)] = &expr.faults[..] else { panic!("missing division guard") };
+            let col = 2 + k * 2 + j;
+            writeln!(checks, r#"if ({} != v[{col}] || {fault} != v[{}]) {{
+                fprintf(stderr, "{ty} {op:?} case %zu\n", i);
+                return 1;
+            }}"#, expr.value, 6 + k).unwrap();
+        }
+    }
+    let c = format!(r#"#include <stdint.h>
+#include <stdio.h>
+{}{}
+static const volatile mk_u128 vectors[][8] = {{
+{rows}}};
+int main(void) {{
+    for (size_t i = 0; i < sizeof vectors / sizeof *vectors; ++i) {{
+        const volatile mk_u128 *v = vectors[i];
+        mk_u128 a = v[0], b = v[1];
+        {checks}
+    }}
+    return 0;
+}}
+"#, int128::PRELUDE, int128::helpers(&checks));
+    let builds: &[bool] = if cfg!(windows) { &[false] } else { &[false, true] };
+    for &sanitize in builds {
+        let result = native(&c, &[], sanitize);
+        assert!(result.status.success(), "sanitize={sanitize}: {}", String::from_utf8_lossy(&result.stderr));
+    }
 }
 
 #[test]

@@ -1,10 +1,10 @@
-"""Compare the compiled Quantity parser with Python integer arithmetic.
+"""Compare the compiled Quantity parser and decimal writer with Python integers.
 
 From the workspace root run
     python3 -B libraries/studies/host-callers/diagnostics/decimal.py EXPORT --kamotsu target/release/kamotsu
 
 EXPORT contains the pinned iroha_primitives and num_bigint source trees.
-The temporary binary uses the parser, its helpers and their proofs unchanged.
+The temporary binary uses both functions, their helpers and their proofs unchanged.
 """
 
 import argparse
@@ -37,7 +37,8 @@ io = true
 """
 
 # Read a start and end offset followed by a fixed-size backing array.
-# A successful record contains its scale followed by all 64 little-endian bytes.
+# On success, emit the scale and all 64 little-endian bytes, then the return
+# length and entire buffer for each write. A length of 255 represents None.
 DRIVER = """
 fn main() -> u8 uses io {
     let mut remaining: usize = 1000000;
@@ -62,6 +63,30 @@ fn main() -> u8 uses io {
                 let scale = [q.scale as u8];
                 print_bytes(&scale);
                 print_bytes(&q.magnitude);
+                let mut full = [165u8; 156];
+                let n = quantity::write_decimal(q, &mut full);
+                let length = match n {
+                    Some(x) => {
+                        if x > full.len() { return 5; }
+                        x as u8
+                    }
+                    None => 255u8,
+                };
+                let total = [length];
+                print_bytes(&total);
+                print_bytes(&full);
+                let mut small = [90u8; 4];
+                let m = quantity::write_decimal(q, &mut small);
+                let size = match m {
+                    Some(x) => {
+                        if x > small.len() { return 6; }
+                        x as u8
+                    }
+                    None => 255u8,
+                };
+                let used = [size];
+                print_bytes(&used);
+                print_bytes(&small);
             }
             None => {
                 let rejected = [255u8];
@@ -138,6 +163,7 @@ def compare(program, env):
     output = BytesIO(subprocess.run([program], input=wire, stdout=subprocess.PIPE,
                                     env=env, check=True).stdout)
     accepted = 0
+    short = 0
     for data, start, end in samples:
         answer = model(data, start, end)
         if answer is None:
@@ -145,6 +171,13 @@ def compare(program, env):
         else:
             value, scale = answer
             expected = bytes([scale]) + value.to_bytes(64, "little")
+            text = spelling(value, scale)
+            expected += bytes([len(text)]) + text.ljust(156, b"\xa5")
+            if len(text) <= 4:
+                expected += bytes([len(text)]) + text.ljust(4, b"Z")
+            else:
+                expected += b"\xff" + b"Z" * 4
+                short += 1
             accepted += 1
         actual = output.read(len(expected))
         if actual != expected:
@@ -154,6 +187,7 @@ def compare(program, env):
         raise ValueError("Unexpected extra output after the last decimal")
     print(f"Matched {len(samples):,} decimal spans with {accepted:,} exact values "
           f"and {len(samples) - accepted:,} rejections.")
+    print(f"Matched {2 * accepted:,} decimal writes including {short:,} short-buffer refusals.")
 
 
 def prepare(export, work):
@@ -169,13 +203,18 @@ makoto = "0.1.0"
 modules = ["biguint", "quantity"]
 """)
     sources = {
-        "biguint": ("num_bigint", "checked_mul_add_small residue rem_small",
-                    "digit mul_carry mul_byte checked_mul_add_small residual remainder rem_small",
-                    "mul_prefix rem_step"),
-        "quantity": ("iroha_primitives", "zero valid parse_decimal parse_digits failed_decimal scan_next",
+        "biguint": ("num_bigint", "checked_mul_add_small residue rem_small quotient_byte div_rem_small",
+                    "digit mul_carry mul_byte checked_mul_add_small residual remainder rem_small "
+                    "quotient_byte_at div_rem_small",
+                    "mul_prefix rem_step quotient_step digit_bound"),
+        "quantity": ("iroha_primitives", "zero valid parse_decimal parse_digits failed_decimal scan_next "
+                     "extract_digits write_decimal write_digits output_character",
                      "Quantity canonical zero valid DecimalProduct append_digit Decimal initial_decimal "
-                     "rejected_decimal scan_step decimal_scan parse_decimal EMPTY_AMOUNT",
-                     "append_extend append_prefix appended"),
+                     "rejected_decimal scan_step decimal_scan parse_decimal EMPTY_AMOUNT "
+                     "DecimalQuotient by_ten Digits decimal_digits characters character rendered "
+                     "write_decimal EXCESS_SCALE NEGATIVE_AMOUNT",
+                     "append_extend append_prefix appended quotient_extend division_column "
+                     "quotient_suffix quotient_digit extract_step"),
     }
     for module, (owner, code, spec, proof) in sources.items():
         for suffix, names in ((".mkt", code), (".spec.mkt", spec), (".proof.mkt", proof)):

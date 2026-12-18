@@ -1,8 +1,41 @@
 diff --git a/src/version_diagnostic.mkt b/src/version_diagnostic.mkt
-index 7a24378..af1d363 100644
+index 7a24378..960f40b 100644
 --- a/src/version_diagnostic.mkt
 +++ b/src/version_diagnostic.mkt
-@@ -55,7 +55,17 @@ pub fn read_unsupported(data: &[u8], input: Span) -> Option<Unsupported> {
+@@ -29,6 +29,32 @@ pub fn read_raw(data: &[u8], input: Span) -> Option<Span> {
+ }
+
+ pub fn read_unsupported(data: &[u8], input: Span) -> Option<Unsupported> {
++    if input.start > input.end || input.end > data.len() || input.end - input.start < 16 {
++        return None;
++    }
++    let size = input.end - input.start;
++    if size <= 130 {
++        let at = input.start;
++        let n = size - 16;
++        let fields = short_fields_for(n, data[at + 1]);
++        let mut i: usize = 0;
++        while i < 16
++            invariant i <= 16
++            invariant forall |j in 0..i| data[at + j] == fields[j]
++            decreases 16 - i
++        {
++            proof { assert short_header(data, at as int, input.end as int) ==> data[at + i] == fields[i]; }
++            if data[at + i] != fields[i] {
++                return None;
++            }
++            i += 1;
++        }
++        proof {
++            assert data[at + 3] == fields[3];
++            assert fields[3] == 1;
++        }
++        return Some(Unsupported { version: data[at + 1], raw: Span { start: at + 16, end: input.end } });
++    }
+     let tag = match payload::read_field(&data, input.start, input.end, Layout::Compact) {
+         Some(v) => v,
+         None => {
+@@ -55,7 +81,17 @@ pub fn read_unsupported(data: &[u8], input: Span) -> Option<Unsupported> {
 
  // A compact byte vector has a fixed eight-byte count. The enum has its u32 tag
  // followed by one length-delimited inner vector. Check size before any write.
@@ -21,12 +54,82 @@ index 7a24378..af1d363 100644
      if raw.start > raw.end || raw.end > data.len() {
          return None;
      }
+@@ -101,12 +137,54 @@ pub fn write_raw(out: &mut [u8], at: usize, data: &[u8], raw: Span) -> Option<us
+     Some(at + len)
+ }
+
++fn short_fields_for(n: usize, version: u8) -> [u8; 16]
++    requires n <= 114
++    ensures result == short_fields(n as int, version)
++{
++    [1u8, version, (n + 13) as u8, 1, 0, 0, 0, (n + 8) as u8, n as u8, 0, 0, 0, 0, 0, 0, 0]
++}
++
+ pub fn write_unsupported(
+     out: &mut [u8],
+     at: usize,
+     data: &[u8],
+     error: Unsupported,
+ ) -> Option<usize> {
++    if error.raw.start > error.raw.end || error.raw.end > data.len() {
++        return None;
++    }
++    let n = error.raw.end - error.raw.start;
++    if n <= 114 {
++        if at > out.len() || 16 + n > out.len() - at {
++            return None;
++        }
++        let fields = short_fields_for(n, error.version);
++        let mut k: usize = 0;
++        while k < 16
++            invariant k <= 16
++            invariant forall |j in 0..k| out[at + j] == fields[j]
++            decreases 16 - k
++        {
++            out[at + k] = fields[k];
++            k += 1;
++        }
++        proof {
++            assert out[at + 1] == fields[1];
++            assert fields[1] == error.version;
++        }
++        let mut i: usize = 0;
++        while i < n
++            invariant i <= n
++            invariant out[at + 1] == error.version
++            invariant forall |k in 0..16| out[at + k] == fields[k]
++            invariant forall |j in 0..i| out[at + 16 + j] == data[error.raw.start + j]
++            decreases n - i
++        {
++            out[at + 16 + i] = data[error.raw.start + i];
++            i += 1;
++        }
++        return Some(at + 16 + n);
++    }
+     let len = match raw_size(&data, error.raw) {
+         Some(v) => v,
+         None => {
 diff --git a/src/version_diagnostic.spec.mkt b/src/version_diagnostic.spec.mkt
-index c2ca0a5..54efe53 100644
+index c2ca0a5..97cb496 100644
 --- a/src/version_diagnostic.spec.mkt
 +++ b/src/version_diagnostic.spec.mkt
-@@ -3,15 +3,66 @@ use version_wire::Unsupported;
+@@ -1,17 +1,101 @@
+ use payload::Span;
+ use version_wire::Unsupported;
 
++// When the outer length fits one base-128 digit, the inner length does too.
++// The 16-byte header includes a u32 variant and a fixed u64 byte count.
++spec fn short_fields(n: int, version: u8) -> [u8; 16]
++    requires 0 <= n <= 114
++{
++    [1u8, version, (n + 13) as u8, 1, 0, 0, 0, (n + 8) as u8, n as u8, 0, 0, 0, 0, 0, 0, 0]
++}
++
++spec fn short_header(data: Seq<u8>, at: int, end: int) -> bool {
++    0 <= at && at + 16 <= end <= at + 130 && end <= data.len()
++        && (forall |i in 0..16| data[at + i] == short_fields(end - at - 16, data[at + 1])[i])
++}
++
  /// Decode the retained u32 variant 1 of RawVersioned and its counted original bytes.
  /// All input spans are compact Norito payloads and must be consumed exactly.
 -pub fn read_raw(data: &[u8], input: Span) -> Option<Span>;
@@ -38,6 +141,11 @@ index c2ca0a5..54efe53 100644
  /// Decode a complete UnsupportedVersion diagnostic. Its bytes can describe any u8 tag.
 -pub fn read_unsupported(data: &[u8], input: Span) -> Option<Unsupported>;
 +pub fn read_unsupported(data: &[u8], input: Span) -> Option<Unsupported>
++    ensures result != None && input.end <= input.start + 130 ==>
++        input.start + 16 <= input.end <= data.len() && data[input.start + 3] == 1
++    ensures input.end <= input.start + 130 && result != None ==> short_header(data, input.start as int, input.end as int)
++    ensures short_header(data, input.start as int, input.end as int) ==>
++        result == Some(Unsupported { version: data[input.start + 1], raw: Span { start: (input.start + 16) as usize, end: input.end } })
 +    ensures match result {
 +        Some(v) => input.start < v.raw.start <= v.raw.end
 +            && v.raw.end == input.end
@@ -66,6 +174,21 @@ index c2ca0a5..54efe53 100644
      error: Unsupported,
 -) -> Option<usize>;
 +) -> Option<usize>
++    ensures error.raw.start <= error.raw.end <= data.len() && error.raw.end - error.raw.start <= 114
++        && at + 16 + (error.raw.end - error.raw.start) <= out.len()
++        ==> result == Some((at + 16 + (error.raw.end - error.raw.start)) as usize)
++    ensures match result {
++        Some(v) => error.raw.end - error.raw.start <= 114 ==> short_header(out, at as int, v as int)
++            && out[at + 1] == error.version,
++        None => true,
++    }
++    ensures match result {
++        Some(v) => error.raw.start <= error.raw.end <= data.len() && v <= out.len()
++            && (error.raw.end - error.raw.start <= 114 ==>
++                (at + 16 + (error.raw.end - error.raw.start) == v
++                    && (forall |j in 0..error.raw.end - error.raw.start| out[at + 16 + j] == data[error.raw.start + j]))),
++        None => true,
++    }
 +    ensures match result {
 +        Some(v) => error.raw.start <= error.raw.end <= data.len()
 +            && at + 16 + (error.raw.end - error.raw.start) <= v <= out.len(),

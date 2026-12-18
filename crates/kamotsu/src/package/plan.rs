@@ -503,6 +503,7 @@ pub(crate) struct PlanInputs {
     packages: Vec<PackageInputs>,
     replaced: Vec<ReplacedInput>,
     pub profile: Profile,
+    closed_tests: bool,
     pub profile_origin: &'static str,
     pub language: ofuda::Language,
     library: bool,
@@ -568,6 +569,7 @@ impl PlanInputs {
             source_lock,
             profile,
             profile_origin,
+            closed_tests: Profile::closed_tests(&root.snapshot, &root.manifest),
             language: root.manifest.language,
             library: root.manifest.library.is_some(),
             runtime_grant: root.manifest.runtime_config().is_some(),
@@ -587,6 +589,7 @@ impl PlanInputs {
     /// end regenerates the obligations (and when the producer is a fallback).
     pub fn profile_name(&self, profile: Profile) -> &'static str {
         match (profile, self.language) {
+            (Profile::Linear, _) if self.closed_tests => crate::native_proof::PROFILE_5,
             (Profile::Linear, ofuda::Language::V0_2) => crate::native_proof::PROFILE_4,
             _ => profile.as_str(),
         }
@@ -638,7 +641,7 @@ pub(crate) mod tests {
         let mut inputs = PlanInputs {
             files: BTreeMap::new(), sources: BTreeMap::new(), root: "app".into(),
             packages: vec![], replaced: vec![], profile: Profile::Linear, profile_origin: "default",
-            language: ofuda::Language::V0_1, library: false, runtime_grant: false,
+            closed_tests: false, language: ofuda::Language::V0_1, library: false, runtime_grant: false,
             host: HostNeeds::default(), lock: None, source_lock: None,
         };
         let old = inputs.record(true, None, false);

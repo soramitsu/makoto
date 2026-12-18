@@ -1307,7 +1307,7 @@ record lends no buffer.
 | `os_local_port(h)` | `net` | `1 ≤ cr ≤ 65535` | — |
 | `os_recv(h, out, start, n, d)` | `net` | `0 ≤ cr ≤ n` | `[start, start + n)` |
 | `os_send(h, b, start, n, d)` | `net` | `0 ≤ cr ≤ n` | — |
-| `os_shutdown(h, how)`, `os_net_close(h)`, `os_tls_connect(…)`, `os_tls_verified(…)`, `os_tls_client(…)` | `net` | `cr = 0` | — |
+| `os_shutdown(h, how)`, `os_net_close(h)`, `os_tls_connect(…)`, `os_tls_verified(…)`, `os_tls_client(…)`, `os_tls_server(…)` | `net` | `cr = 0` | — |
 | `os_tls_peer_der(h, out)` | `net` | `1 ≤ cr ≤ L` | `[0, L)` |
 | `os_tls_alpn(h, out)` | `net` | `0 ≤ cr ≤ min(255, L)` | `[0, L)` |
 | `os_x25519_public(sk, out)`, `os_x25519_shared(sk, pk, out)`, `os_mlkem768_decap(seed, ct, out)`, `os_argon2id(…, out)` | none | `cr = 32` | `[0, 32)`, H4 |
@@ -1343,3 +1343,54 @@ Adding or removing other instances, or other items, does not change an instance'
 identities. Every instance's goals are regenerated and replayed in every build (D-166).
 Evidence reuse across instances is a producer matter and never changes a verdict (ch. 05
 §11.10).
+
+### 9.14 Finite function contracts [0.2]
+
+The optional `#[contract_cases(...)]` declaration adds a finite set of
+input-guarded result and mutable post-state equations. See
+[Appendix A3](A3-native-linear.md#finite-function-contracts) for the
+grammar, eligibility, proof limits and evidence selector. Each callee
+must establish all its equations independently. Under rules 2 an
+eligible caller may use them as a disjunction of possible states at an
+assertion. The caller retains its assertion, all ordinary call obligations
+and all loop obligations. A replacement must satisfy the same guarantees
+at those inputs. The rule alone gives no information about other inputs.
+
+### 9.15 Pure contract models [0.2]
+
+The alternative `#[contract_model("sha256:…")]` fixes the result and
+mutable post-state for every admissible input by committing to the
+[executable model](A3-native-linear.md#pure-contract-models). Under
+rules 2 the compiler checks a transitive definition identity even for
+an unused declaration. Eligible tests may specialize that relation at
+concrete calls. The normal obligations remain. The checked algorithm
+cannot change outside the inputs exercised by those tests.
+
+## 10. Closed test assertions under rules 3 [0.2, opt-in]
+
+The root manifest may select `makoto-linear/5` as specified in
+[appendix A3 §6](A3-native-linear.md#6-closed-test-assertions). Start with
+the complete rules-2 enumeration, ledger, site numbers, statements and
+definition checks. Keep every obligation, including assertions in untaken
+branches. The only new proposition is for a direct assertion at an eligible
+closed test site. Write `M` for its entire rules-2 implication and `P` for
+the validated, linked Core. Its rules-3 proposition is
+
+`M ∨ AllAssertVisits(P, test, site)`.
+
+`AllAssertVisits` means there exists a complete finite Core reduction of
+the test from its unique empty entry to a normal return of unit, and the
+assertion evaluates to true at every visit to that site. The eligibility
+conditions in A3 §6 ensure that the executable transitions have no external
+inputs or choices. In particular, a path ending before a later loop iteration
+cannot justify the proposition. A completed reduction that bypasses the site
+establishes zero visits. Every other site retains its own obligation.
+
+With the other program obligations discharged, either disjunct suffices
+for the assertion on all reachable states of this closed test. The first
+uses the ordinary modular reasoning of §2. The second uses determinism of the
+specified fragment and the complete reduction. The second does not imply
+`M`. For instance a contract guaranteeing a digest's length can permit
+many results, even when the linked function called on a particular empty
+input computes exactly the expected bytes. A different implementation with
+the same contract requires regeneration and replay against its own Core.

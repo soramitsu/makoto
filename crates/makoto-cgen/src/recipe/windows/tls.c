@@ -1,4 +1,4 @@
-/* TLS 1.3 client for the static Windows crypto provider. OpenSSL is
+/* TLS 1.3 streams for the static Windows crypto provider. OpenSSL is
  * initialized without configuration by mk_crypto_init before program entry.
  * This unit uses the Windows SDK and /MT, never the freestanding headers. */
 #define WIN32_LEAN_AND_MEAN
@@ -16,6 +16,7 @@
 struct mk_tls {
     SSL *ssl;
     bool broken;
+    bool client_auth;
 };
 
 /* PEM chain, key and ALPN validation follow host_net.c. The statuses here
@@ -52,7 +53,7 @@ static int64_t load_roots(SSL_CTX *ctx, const uint8_t *pem, uint64_t len) {
     return err;
 }
 
-/* The client certificate chain (leaf first) and its private key. */
+/* The certificate chain (leaf first) and its private key. */
 static int64_t load_identity(SSL_CTX *ctx, const uint8_t *cert_pem, uint64_t cert_len,
                              const uint8_t *key_pem, uint64_t key_len) {
     BIO *certs = BIO_new_mem_buf(cert_pem, (int)cert_len);
@@ -92,15 +93,54 @@ static bool alpn_offered(const uint8_t *list, uint64_t len, const unsigned char 
     return false;
 }
 
-static int configure(SSL_CTX *ctx, bool verify, const uint8_t *ca, uint64_t ca_len,
+/* Select in server preference order. Never use the fallback returned by
+ * SSL_select_next_proto when the two protocol lists do not overlap. */
+struct server_protocols { const uint8_t *data; unsigned len; };
+static int select_protocol(SSL *ssl, const unsigned char **out, unsigned char *len,
+                           const unsigned char *in, unsigned size, void *unused) {
+    (void)unused;
+    const struct server_protocols *p = SSL_get_app_data(ssl);
+    unsigned char *choice = NULL;
+    if (!p || SSL_select_next_proto(&choice, len, p->data, p->len, in, size) != OPENSSL_NPN_NEGOTIATED)
+        return SSL_TLSEXT_ERR_ALERT_FATAL;
+    *out = choice;
+    return SSL_TLSEXT_ERR_OK;
+}
+
+/* An explicit file or directory never widens trust to the Windows ROOT
+ * store. Its URI opts in to OpenSSL's read-only Windows store loader. */
+static int default_roots(SSL_CTX *ctx) {
+    char *file = NULL, *dir = NULL;
+    if (_dupenv_s(&file, NULL, "SSL_CERT_FILE") || _dupenv_s(&dir, NULL, "SSL_CERT_DIR")) {
+        free(file);
+        free(dir);
+        return -12;
+    }
+    int ok;
+    if (file && strcmp(file, "org.openssl.winstore:") == 0) {
+        ok = SSL_CTX_load_verify_store(ctx, file);
+    } else if (file || dir) {
+        ok = SSL_CTX_load_verify_locations(ctx, file, dir);
+    } else {
+        ok = SSL_CTX_set_default_verify_paths(ctx);
+    }
+    free(file);
+    free(dir);
+    return ok == 1 ? 0 : -71;
+}
+
+static int configure(SSL_CTX *ctx, enum mk_tls_mode mode, const uint8_t *ca, uint64_t ca_len,
                      const uint8_t *cert, uint64_t cert_len, const uint8_t *key, uint64_t key_len) {
     SSL_CTX_set_mode(ctx, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
     if (SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION) != 1 ||
         SSL_CTX_set_max_proto_version(ctx, TLS1_3_VERSION) != 1) return -71;
-    if (!verify) return 0;
-    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
-    int err = ca_len ? (int)load_roots(ctx, ca, ca_len)
-                     : SSL_CTX_set_default_verify_paths(ctx) == 1 ? 0 : -12;
+    if (mode == MK_TLS_CONNECT) return 0;
+    int err = 0;
+    if (mode != MK_TLS_SERVER || ca_len) {
+        SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER |
+            (mode == MK_TLS_SERVER ? SSL_VERIFY_FAIL_IF_NO_PEER_CERT : 0), NULL);
+        err = ca_len ? (int)load_roots(ctx, ca, ca_len) : default_roots(ctx);
+    }
     if (!err && cert_len) err = (int)load_identity(ctx, cert, cert_len, key, key_len);
     return err;
 }
@@ -110,17 +150,20 @@ int64_t mk_tls_prepare(mk_tls **result, uintptr_t fd, enum mk_tls_mode mode,
                        const uint8_t *cert, uint64_t cert_len, const uint8_t *key, uint64_t key_len,
                        const uint8_t *alpn, uint64_t alpn_len) {
     char name[1025];
+    const bool server = mode == MK_TLS_SERVER;
     if (n >= sizeof name) return -36;
-    if (!host || !n || memchr(host, 0, n) || (alpn_len && !alpn) ||
+    if ((server ? !cert_len : (!host || !n || memchr(host, 0, n))) || (alpn_len && !alpn) ||
         ca_len > INT_MAX || cert_len > INT_MAX || key_len > INT_MAX ||
         (ca_len && !ca) || (cert_len && !cert) || (key_len && !key) ||
         (cert_len == 0) != (key_len == 0)) return -22;
     /* OpenSSL's Windows socket BIO takes int. Never truncate a handle. */
     if (fd > INT_MAX) return -9;
-    memcpy(name, host, n);
-    name[n] = 0;
+    if (!server) {
+        memcpy(name, host, n);
+        name[n] = 0;
+    }
     unsigned char single[256];
-    if (mode == MK_TLS_CLIENT) {
+    if (mode == MK_TLS_CLIENT || server) {
         if (!alpn_list_ok(alpn, alpn_len)) return -22;
     } else {
         if (!alpn_len || alpn_len > 255) return -22;
@@ -131,50 +174,62 @@ int64_t mk_tls_prepare(mk_tls **result, uintptr_t fd, enum mk_tls_mode mode,
     }
 
     ERR_clear_error();
-    bool verify = mode != MK_TLS_CONNECT;
-    SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+    SSL_CTX *ctx = SSL_CTX_new(server ? TLS_server_method() : TLS_client_method());
     if (!ctx) return -12;
-    int err = configure(ctx, verify, ca, ca_len, cert, cert_len, key, key_len);
+    int err = configure(ctx, mode, ca, ca_len, cert, cert_len, key, key_len);
+    if (server && alpn_len) SSL_CTX_set_alpn_select_cb(ctx, select_protocol, NULL);
     SSL *ssl = err ? NULL : SSL_new(ctx);
     SSL_CTX_free(ctx);
     if (!ssl) return err ? err : -12;
-    unsigned char ip[16];
-    bool literal = InetPtonA(AF_INET, name, ip) == 1 || InetPtonA(AF_INET6, name, ip) == 1;
-    if (verify && (literal ? X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), name)
-                           : SSL_set1_host(ssl, name)) != 1) err = -22;
-    if (!err && (!verify || !literal) && SSL_set_tlsext_host_name(ssl, name) != 1) err = -22;
-    if (!err && alpn_len && SSL_set_alpn_protos(ssl, alpn, (unsigned)alpn_len) != 0) err = -12;
+    if (!server) {
+        bool verify = mode != MK_TLS_CONNECT;
+        unsigned char ip[16];
+        bool literal = InetPtonA(AF_INET, name, ip) == 1 || InetPtonA(AF_INET6, name, ip) == 1;
+        if (verify && (literal ? X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), name)
+                               : SSL_set1_host(ssl, name)) != 1) err = -22;
+        if (!err && (!verify || !literal) && SSL_set_tlsext_host_name(ssl, name) != 1) err = -22;
+        if (!err && alpn_len && SSL_set_alpn_protos(ssl, alpn, (unsigned)alpn_len) != 0) err = -12;
+    }
     if (!err && SSL_set_fd(ssl, (int)fd) != 1) err = -12;
     mk_tls *s = err ? NULL : calloc(1, sizeof *s);
     if (!s) { SSL_free(ssl); return err ? err : -12; }
     s->ssl = ssl;
+    s->client_auth = server && ca_len != 0;
     s->broken = true; /* no shutdown on a failed handshake */
     *result = s;
     return 0;
 }
 
-int64_t mk_tls_handshake(mk_tls *s, struct slot *owner, enum mk_tls_mode mode,
-                         const uint8_t *alpn, uint64_t alpn_len, uint64_t deadline) {
-    SSL *ssl = s->ssl;
+static int64_t negotiate(SSL *ssl, struct slot *owner, bool server, uint64_t deadline) {
     for (;;) {
         ERR_clear_error();
-        int rc = SSL_connect(ssl);
-        if (rc == 1) break;
+        int rc = server ? SSL_accept(ssl) : SSL_connect(ssl);
+        if (rc == 1) return 0;
         int code = SSL_get_error(ssl, rc);
         if (code != SSL_ERROR_WANT_READ && code != SSL_ERROR_WANT_WRITE) return -71;
         int64_t err = mk_tls_wait(owner, code == SSL_ERROR_WANT_WRITE, deadline);
         if (err) return err;
     }
+}
+
+int64_t mk_tls_handshake(mk_tls *s, struct slot *owner, enum mk_tls_mode mode,
+                         const uint8_t *alpn, uint64_t alpn_len, uint64_t deadline) {
+    SSL *ssl = s->ssl;
+    const bool server = mode == MK_TLS_SERVER;
+    struct server_protocols protocols = { alpn, (unsigned)alpn_len };
+    if (server && !SSL_set_app_data(ssl, &protocols)) return -12;
+    int64_t status = negotiate(ssl, owner, server, deadline);
+    if (server) SSL_set_app_data(ssl, NULL);
+    if (status) return status;
     const unsigned char *selected = NULL;
     unsigned len = 0;
     SSL_get0_alpn_selected(ssl, &selected, &len);
-    if (!SSL_get0_peer_certificate(ssl) ||
-        (mode != MK_TLS_CONNECT && SSL_get_verify_result(ssl) != X509_V_OK)) return -71;
-    if (mode == MK_TLS_CLIENT) {
-        if (len && !alpn_offered(alpn, alpn_len, selected, len)) return -71;
-    } else if (len || mode == MK_TLS_CONNECT) {
-        if (len != alpn_len || memcmp(selected, alpn, len)) return -71;
-    }
+    bool matched = len && ((mode == MK_TLS_CLIENT || server)
+        ? alpn_offered(alpn, alpn_len, selected, len)
+        : len == alpn_len && !memcmp(selected, alpn, len));
+    if (!mk_tls_admit(mode, s->client_auth, SSL_get0_peer_certificate(ssl) != NULL,
+                      SSL_get_verify_result(ssl) == X509_V_OK, alpn_len != 0, len != 0, matched))
+        return -71;
     s->broken = false;
     return 0;
 }

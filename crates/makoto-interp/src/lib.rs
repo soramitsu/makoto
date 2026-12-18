@@ -27,12 +27,15 @@ pub mod candidate;
 mod coverage;
 mod exec;
 mod layout;
+mod normalization;
 mod sched;
 mod spec_eval;
 mod value;
 mod world;
 
+pub use exec::contract_cases::{CaseStates, CheckedCases};
 pub use coverage::ExecutionCoverage;
+pub use normalization::{normalize_test, TestReduction};
 pub use value::{fits, to_exec, CellId, FaultClass, OpaqueKind, SpecValue, TaskId, Value};
 pub use world::World;
 

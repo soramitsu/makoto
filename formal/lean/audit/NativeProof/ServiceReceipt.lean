@@ -2,8 +2,8 @@ import audit.NativeProof.ReceiptIdentity
 import audit.NativeProof.EvidencePreparation
 import audit.NativeProof.AxiomCheck
 
-/-! Rules-2 identity uses the original printed statement. Selecting either
-preparation changes the regenerated goal, never the statement or replay base. -/
+/-! Rules-2 identity uses the original printed statement. Preparations
+preserve both the statement identity and the replay base. -/
 namespace NativeProof.ServiceReceipt
 open EvidenceReplay EvidenceWire EvidencePreparation
 open ReceiptIdentity (Entry Inventory tagged baseBytes)
@@ -48,15 +48,22 @@ theorem accepted (hash : Bytes → Bytes) (kernel prelude definitions : Bytes) (
         (tagged hash "definitions" definitions) s) ∧
       c.base = (collect hash kernel prelude definitions entries).base ∧
       select EvidenceSource.profile4 c.profile c.prepared = some m ∧
+      (p.contractCases g = true → m = .contracts) ∧
+      (p.contractModels g = true → m = .models) ∧
       target p g m = some goal ∧
       Accepted read canonical route invoke {e with profile := c.profile} goal bytes c bs := by
   obtain ⟨s,atPos,version,statement,inventory⟩ := original_at _ _ _ _ _ _ _ h
-  obtain ⟨c,m,goal,bs,mode,prepared,base,id,digest,checked⟩ := routed _ _ _ _ _ _ _ ok
+  obtain ⟨c,m,goal,bs,mode,prepared,casesGuard,modelsGuard,base,id,digest,checked⟩ := routed _ _ _ _ _ _ _ ok
   rw [version] at mode
-  exact ⟨c,s,m,goal,bs,by rw [id,atPos],digest.trans statement,base.trans inventory,mode,prepared,checked⟩
+  exact ⟨c,s,m,goal,bs,by rw [id,atPos],digest.trans statement,base.trans inventory,mode,
+    casesGuard version,modelsGuard version,prepared,checked⟩
 
 end NativeProof.ServiceReceipt
 
 run_cmd
+  checkNativeProofAxioms `NativeProof.EvidencePreparation.authorized
+  checkNativeProofAxioms `NativeProof.EvidencePreparation.finite_route
+  checkNativeProofAxioms `NativeProof.EvidencePreparation.model_route
+  checkNativeProofAxioms `NativeProof.EvidencePreparation.conflicting_routes
   checkNativeProofAxioms `NativeProof.ServiceReceipt.original_at
   checkNativeProofAxioms `NativeProof.ServiceReceipt.accepted

@@ -1,0 +1,215 @@
+import AdaptiveBatch
+namespace NiuePay.Batch.AdaptiveBatch
+open DeltaLedger
+set_option autoImplicit false
+set_option maxHeartbeats 3000000
+set_option maxRecDepth 8192
+
+def pay (r : Row) : Prop := @residualPAY@
+def maint (r : Row) : Prop := @residualMAINT@
+instance (r) : Decidable (pay r) := by unfold pay; infer_instance
+instance (r) : Decidable (maint r) := by unfold maint; infer_instance
+
+private theorem conserve (r : Row) :
+    (r.c.toNat + r.w.toNat < 2^64 ∧ r.w + r.c = r.s) ↔
+    (r.c ≤ r.s ∧ r.s - r.c = r.w) := by
+  rw [BitVec.add_comm r.w r.c]
+  constructor
+  · rintro ⟨fit, eq⟩
+    rw [← BitVec.toNat_inj, BitVec.toNat_add, Nat.mod_eq_of_lt fit] at eq
+    have small : r.c ≤ r.s := BitVec.le_def.mpr (by omega)
+    refine ⟨small, BitVec.eq_of_toNat_eq ?_⟩
+    rw [BitVec.toNat_sub_of_le small]
+    omega
+  · rintro ⟨small, eq⟩
+    rw [← BitVec.toNat_inj, BitVec.toNat_sub_of_le small] at eq
+    have := BitVec.le_def.mp small
+    have fit : r.c.toNat + r.w.toNat < 2^64 := by omega
+    rw [← BitVec.toNat_inj (x := r.c + r.w), BitVec.toNat_add, Nat.mod_eq_of_lt fit]
+    omega
+
+private def zero : Totals := ⟨0,0,0,0,0,0,0,0,0,0,0,0⟩
+
+private theorem verdict (r : Row) : code r =
+    if r.c ≤ r.s then
+      if r.s - r.c = r.w then
+        if r.k = 0 then (if maint r then 0 else 2)
+        else if r.k = 1 then (if pay r then 0 else 3)
+        else 6
+      else 1
+    else 1 := by
+  have ma : maintenanceFlags r.f ∧ r.n = 0 ↔ maint r := by
+    simp only [maint, maintenanceFlags, and_assoc, ne_eq]
+  have pa : paymentFlags r.f ∧ r.w = 0 ∧ r.n ≠ 0 ∧ r.ac = r.n ∧ r.af = r.c ↔ pay r := by
+    simp only [pay, paymentFlags, and_assoc, ne_eq, and_left_comm, and_comm]
+  have space : Headroom zero (0+1) := by decide
+  have nn : (0 : Word) ≠ top := by decide
+  rw [status space r, step]
+  simp only [conserve, zero, ma, pa, fits, nn, ne_eq, not_false_eq_true, or_true, and_self, if_false, if_true]
+  repeat' first | rfl | split
+  all_goals simp_all
+
+private theorem exclusive (r : Row) (h : pay r) : ¬maint r := by
+  unfold pay at h
+  unfold maint
+  intro no
+  exact no.1.1.1 h.1.1.1.1.1.1.1
+
+private theorem creditZero (h l : Word) : credit (h,l) 0#64 = (h,l) := by
+  simp [credit, roomUpper]
+
+private theorem payUpdate (d : Totals) (r : Row) :
+    (⟨d.m, d.sh, d.sl, d.ch, d.cl, d.wh, d.wl, d.p + 1#64,
+      (credit (d.qh,d.ql) r.n).1, (credit (d.qh,d.ql) r.n).2,
+      (credit (d.ph,d.pl) r.c).1, (credit (d.ph,d.pl) r.c).2⟩ : Totals) = payment d r := by
+  simp only [payment, credit, roomUpper_eq, BitVec.add_comm d.ql r.n, BitVec.add_comm d.pl r.c]
+  rfl
+
+def regular (d : Totals) (r : Row) : Option (Totals × Nat) :=
+  @residualREGULAR@
+
+def residual (d : Totals) (r : Row) : Option (Totals × Nat) :=
+  @residualMIXED@
+
+def recordResidual : Record := fun d r _ mixed =>
+  if mixed then residual d r else regular d r
+
+theorem residualLaw : RowLaw recordResidual := by
+  intro d r _ mode ch wh p qh ph
+  have plus : d.p.toNat + 1 < 2^64 := by
+    change d.p.toNat < 18446744073709551615 at p
+    omega
+  have zeroLe : 0#64 ≤ r.c := BitVec.le_def.mpr (Nat.zero_le _)
+  have first : r.k.toNat = 0 ↔ r.k = 0 := (BitVec.toNat_eq (x := r.k) (y := 0)).symm
+  have second : r.k.toNat = 1 ↔ r.k = 1 := (BitVec.toNat_eq (x := r.k) (y := 1)).symm
+  have valid : r.k.toNat ≤ 1 ↔ r.k = 0 ∨ r.k = 1 := by rw [← first, ← second]; omega
+  simp only [recordResidual, residual, regular, verdict, valid, first, second, ite_not, if_false,
+    DeltaRow.addEq _ _ _ (BitVec.lt_def.mp ch), DeltaRow.addEq _ _ _ (BitVec.lt_def.mp wh),
+    DeltaRow.addEq _ _ _ (BitVec.lt_def.mp qh), DeltaRow.addEq _ _ _ (BitVec.lt_def.mp ph),
+    Option.bind_some]
+  by_cases k : r.k = 0#8
+  · by_cases maintenance : maint r
+    · have count := maintenance.2
+      simp [k, maintenance, count, creditZero, advance, zeroLe, collected, waived, d.p.isLt]
+      repeat' first | rfl | split
+      all_goals simp_all <;> try omega
+    · simp [k, maintenance]
+      repeat' first | rfl | split
+      all_goals simp_all <;> try omega
+  by_cases one : r.k = 1#8
+  · by_cases payment : pay r
+    · have waiver := payment.1.1.2
+      have cond : r.c ≤ r.s → (r.s - r.c = 0 ↔ r.s = r.c) := by
+        intro ok
+        rw [← BitVec.toNat_inj, BitVec.toNat_sub_of_le ok, ← BitVec.toNat_inj (x := r.s)]
+        have := BitVec.le_def.mp ok
+        change r.s.toNat - r.c.toNat = 0 ↔ _
+        omega
+      simp [one, payment, waiver, creditZero, advance, plus, payUpdate]
+      repeat' first | rfl | split
+      all_goals simp_all <;> try omega
+    · simp [one, payment]
+      repeat' first | rfl | split
+      all_goals simp_all <;> try omega
+  simp [one, k]
+  repeat' first | rfl | split
+  all_goals simp_all
+
+def mixedPayment (d : Totals) (r : Row) : Option (Totals × Nat) :=
+  @payment-firstMIXED@
+
+def recordPayment : Record := fun d r _ mixed =>
+  if mixed then mixedPayment d r else regular d r
+
+theorem paymentLaw : RowLaw recordPayment := by
+  have same : mixedPayment = residual := by
+    funext d r
+    have zeroLe : 0#64 ≤ r.c := BitVec.le_def.mpr (Nat.zero_le _)
+    by_cases k : r.k.toNat = 1
+    · simp [mixedPayment, residual, k]
+    · simp [mixedPayment, residual, k, zeroLe]
+  unfold recordPayment
+  rw [same]
+  exact residualLaw
+
+def mixedOriginal (d : Totals) (r : Row) : Option (Totals × Nat) :=
+  @valid-firstMIXED@
+
+def validFirst (d : Totals) (r : Row) : Option (Totals × Nat) :=
+  @valid-firstREGULAR@
+
+def recordValid : Record := fun d r _ mixed =>
+  if mixed then mixedOriginal d r else validFirst d r
+
+private theorem sameMixed : mixedOriginal = mixedPayment := by
+  funext d r
+  by_cases k : r.k.toNat = 1 <;> by_cases payment : pay r
+  · have no := exclusive r payment
+    simp [mixedOriginal, mixedPayment, k, payment, no]
+  · simp [mixedOriginal, mixedPayment, k, payment]
+  · have no := exclusive r payment
+    simp [mixedOriginal, mixedPayment, k, payment, no]
+  · simp [mixedOriginal, mixedPayment, k, payment]
+
+theorem validLaw : RowLaw recordValid := by
+  have same : validFirst = regular := by
+    funext d r
+    by_cases k : r.k.toNat = 1
+    · by_cases payment : pay r <;> simp [validFirst, regular, k, payment]
+    · simp [validFirst, regular, k]
+  unfold recordValid
+  rw [sameMixed, same]
+  exact paymentLaw
+
+namespace Original
+open DeltaRow
+
+def rowCore (d : Totals) (r : Row) (_remaining : Word) : Option (Totals × Nat) :=
+  @adaptiveREGULAR@
+
+@ORIGINAL_PROOF@
+
+def record : Record := fun d r left mixed =>
+  if mixed then mixedOriginal d r else rowCore d r left
+
+theorem originalLaw : RowLaw record := by
+  intro d r left mixed ch wh p qh ph
+  cases mixed with
+  | true =>
+    rw [record, sameMixed]
+    exact paymentLaw d r left true ch wh p qh ph
+  | false =>
+    exact checked d r left (BitVec.lt_def.mp ch) (BitVec.lt_def.mp wh)
+      (BitVec.lt_def.mp p) (BitVec.lt_def.mp qh) (BitVec.lt_def.mp ph)
+end Original
+
+inductive Build where
+  | adaptive | validFirst | paymentFirst | residual
+
+def implementation : Build → Record
+  | .adaptive => Original.record
+  | .validFirst => recordValid
+  | .paymentFirst => recordPayment
+  | .residual => recordResidual
+
+theorem allRows (build : Build) : RowLaw (implementation build) := by
+  cases build
+  · exact Original.originalLaw
+  · exact validLaw
+  · exact paymentLaw
+  · exact residualLaw
+
+/-- No path or row hypothesis is required for the typed projections. -/
+theorem releasedBatch (build : Build) (n : Lengths) (s : Totals) (data : Columns) :
+    ∃ out, execute (implementation build) n s data = some out ∧
+      BatchPost n s (rows data 0 n.kind.toNat) out ∧
+      (roomLoop step n s (rows data 0 n.kind.toNat)).returns .entry out :=
+  batch (allRows build) n s data
+
+#print axioms residualLaw
+#print axioms paymentLaw
+#print axioms validLaw
+#print axioms Original.originalLaw
+#print axioms allRows
+#print axioms releasedBatch
+end NiuePay.Batch.AdaptiveBatch

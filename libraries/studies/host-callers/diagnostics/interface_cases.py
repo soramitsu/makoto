@@ -1,4 +1,4 @@
-"""Check all local client cases and the positive full and shifted RFC 8032 message."""
+"""Check all local client cases and RFC 8032 key derivation, signing and verification."""
 import argparse
 from pathlib import Path
 import re
@@ -19,10 +19,10 @@ def validate(kind, output):
         require(len(lines) == 1 and re.fullmatch(r"12 tests, 60 examples and [1-9]\d* checks held", lines[0]),
                 f"Expected all linked query tests and examples, got {lines}")
     else:
-        methods = ["verify_strict", "verify_prime_order_range"]
-        require(len(lines) == len(methods), "Expected both RFC 8032 checks")
+        methods = ["public_key", "sign", "verify_strict", "verify_prime_order_range"]
+        require(len(lines) == len(methods), "Expected all four RFC 8032 checks")
         for line, method in zip(lines, methods, strict=True):
-            require(re.fullmatch(rf"ed25519_dalek::{method} Returned\(Bool\(true\)\), "
+            require(re.fullmatch(rf"ed25519_dalek::{method} matched, "
                                  r"[1-9]\d* steps, [1-9]\d* held, 0 unknown", line),
                     f"Expected successful {method}, got {line}")
 

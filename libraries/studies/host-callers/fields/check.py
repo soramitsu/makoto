@@ -25,17 +25,15 @@ from report import compare, read
 # Columns give (proved, total) before and after, then gained IDs and retired open IDs.
 EXPECTED = {
     "blst": ((838, 898), (1035, 1042), 37, 16),
-    "curve25519_dalek": ((222, 259), (444, 452), 12, 17),
-    "blake2": ((462, 489), (799, 805), 21, 0),
+    "curve25519_dalek": ((222, 259), (983, 987), 10, 23),
+    "blake2": ((462, 489), (1109, 1110), 18, 8),
 }
 OPEN = {
     "bls_min_pk": bls_runtime.OPEN,
     "edwards": {
-        "field_boundaries": (33, 34),
         "point_group_and_small_order": (46,),
         "compressed_basepoint": (5,),
-        "full_width_reduction": (4,),
-        "secret_scalar_operations_on_group_boundaries": (21, 24),
+        "secret_scalar_operations_on_group_boundaries": (21,),
         "montgomery_field_encoding_and_zero_inverse": (11,),
     },
     "blake2": adapter.OPEN,
@@ -83,6 +81,10 @@ def check_linked(name, before, after):
 
 def edwards_controls(tool, release, env, report):
     changes = [
+        ("minus", "67108845u64", "67108844u64", ["s2.invariant_preserved.2"]),
+        ("product", "(b[i] as u64) * 19", "(b[i] as u64) * 18", ["s5.invariant_preserved.2"]),
+        ("field_boundaries", "wrapped == eighteen", "wrapped != eighteen", ["s33.assert.1"]),
+        ("field_boundaries", "square == ONE", "square != ONE", ["s34.assert.1"]),
         ("canonical_y", "key[0] < 237", "key[0] < 238", ["s11.postcondition.1"]),
         ("below_order", "scalar[i] < order[i]", "scalar[i] > order[i]", ["s18.postcondition.1"]),
         ("y_limbs", "(value as u32) << shift", "(value as u32) << 0", ["s11.invariant_preserved.2"]),
@@ -91,6 +93,13 @@ def edwards_controls(tool, release, env, report):
         ("encode_field", "out[bit / 8] = combined;", "out[bit / 8] = 128;",
          ["s10.invariant_preserved.1"]),
         ("canonical_encoding_and_scalar_bounds", "scalar[0] -= 1;", "scalar[0] -= 0;", ["s21.assert.1"]),
+        ("shifted_words", "prior[0] <<% 1", "prior[0] <<% 2", ["s55.postcondition.1"]),
+        ("difference_words", "d0 >> 63", "d0 >> 62", ["s72.postcondition.1"]),
+        ("subtracted_words", "v[3] & mask", "v[4] & mask", ["s78.postcondition.1"]),
+        ("product_term", "b[k - i] as u32", "a[k - i] as u32", ["s16.postcondition.2"]),
+        ("fold_low", "237 * fold", "236 * fold", ["s4.postcondition.2"]),
+        ("fold_flag", "/ 7778", "/ 7779", ["s14.postcondition.2"]),
+        ("full_width_reduction", "let wide = [255u8; 64]", "let wide = [254u8; 64]", ["s4.assert.1"]),
     ]
     source_controls(tool, release, env, report, "curve25519_dalek", ["harness", "curve25519_dalek"], changes)
 

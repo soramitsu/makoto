@@ -70,6 +70,12 @@ def verify(directory, arch, run_id, attempt, commit):
     build = identity(arch, run_id, attempt, commit)
     path = directory / MANIFEST
     body = manifest(directory, build)
+    digest = verify_attestation(path, body, run_id, attempt, commit)
+    return dict(build, manifest_sha256=digest)
+
+
+def verify_attestation(path, body, run_id, attempt, commit):
+    """Require the exact regenerated file from the specified hosted workflow invocation."""
     if path.read_bytes() != body:
         raise ValueError("Windows inputs or build identity differ from the attestation manifest")
     command = [
@@ -87,8 +93,8 @@ def verify(directory, arch, run_id, attempt, commit):
         verified = item["verificationResult"]
         cert = verified["signature"]["certificate"]
         if (cert["runInvocationURI"] == invocation and cert["buildTrigger"] in ("push", "workflow_dispatch")
-                and verified["statement"]["subject"] == [dict(name=MANIFEST, digest=dict(sha256=digest))]):
-            return dict(build, manifest_sha256=digest)
+                and verified["statement"]["subject"] == [dict(name=path.name, digest=dict(sha256=digest))]):
+            return digest
     raise ValueError("no verified Windows attestation for this run and subject")
 
 

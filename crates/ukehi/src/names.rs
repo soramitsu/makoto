@@ -12,6 +12,7 @@
 //! | `U0006` | an external host operation has no compiler proof rule |
 //! | `U0007` | [0.2, rules version 2] an intrinsic record without an `Intrinsic`-origin contract (ch. 04 §9.12 rule 1); names the record and its first caller |
 //! | `U0008` | [0.2, rules version 2] a host intrinsic contract outside the shapes H1–H6 of ch. 04 §9.12, found when `std::intrinsics` is loaded |
+//! | `U0009` | [0.2] a finite contract equation is malformed, false or cannot be checked |
 //! | `U0101` | proof script file: a line beginning with `-- @goal` is not a well-formed header |
 //! | `U0102` | proof script file: text other than blank and `--` comment lines before the first header |
 //! | `U0103` | proof script files: two entries for one obligation id |
@@ -39,6 +40,7 @@ pub const U_NO_CONTRACT: &str = "U0007";
 /// second result-range clause, a window clause of another shape, `written(out)` outside the
 /// eight crypto records, …; ch. 04 §9.12, fixture S2-31).
 pub const U_HOST_CONTRACT_SHAPE: &str = "U0008";
+pub const U_CONTRACT_CASE: &str = "U0009";
 pub const U_PROOF_HEADER: &str = "U0101";
 pub const U_PROOF_PREAMBLE: &str = "U0102";
 pub const U_PROOF_DUPLICATE: &str = "U0103";

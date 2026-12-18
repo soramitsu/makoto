@@ -37,7 +37,30 @@ def linked(path):
 
 
 def frame_bytes(path):
-    raw = linked(path)
+    return batch_frame(linked(path))
+
+
+def batch_frame(raw):
+    # The adaptive kernels have a frameless early exit. On the longer
+    # path a pre-indexed STP saves 160 bytes before the local allocation.
+    # Only these exact images supply split stack bounds for the timing
+    # caller. The adaptive kernels have a separate instruction checker.
+    split = {
+        "9baf39932e17a3bc5dd23e142d7857de4ec81f5c544c26f7792f59b8c6a367e1": (989, 24, 976, 384),
+        "6ed1ba9ee33c19c0bc461e68286f27493caf2a75333586ff72831f9a99062c59": (989, 24, 976, 384),
+        "7ad0eb7915a529374aa2e46547edee2d56fe479d8a5eeaac6c41d181a68e15ef": (989, 24, 976, 384),
+        "b2d62bfa628084d23e615bc08874a09f99018aab9abc3c8a5853b52ab8f99426": (1083, 6, 1068, 512),
+        "11f2ab8bf5d8b3e06aee609b7ccefc01f9f9307f8c274ab1b715f56f5a94c8bc": (1001, 24, 988, 400),
+        "c5933ac35ad5e54bf46adfb3937af27d4b5ddf22109d44f1760ce740cedd1644": (1008, 24, 995, 384),
+    }.get(sha256(raw).hexdigest())
+    if split is not None:
+        count, save, release, local = split
+        words = struct.unpack(f"<{count}I", raw)
+        require(words[save] == 0x6db63bef and words[release + 10] == 0x6cca3bef
+                and words[save + 10] == 0xd10003ff + 1024*local
+                and words[release] == 0x910003ff + 1024*local,
+                "unexpected split batch frame")
+        return 160 + local
     n = {182: 112, 179: 128, 187: 112, 290: 112, 280: 128, 299: 128}.get(len(raw) // 4)
     # This pin supplies the caller's stack requirement only. The delta
     # loop has its own register layout outside the instruction proofs.

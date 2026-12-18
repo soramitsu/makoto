@@ -21,7 +21,7 @@ _Static_assert(sizeof(mk_u128) == 16 && sizeof(mk_s128) == 16, "128-bit integer 
 /// identifier outside the restricted subset, and no operation that a C compiler lowers to a
 /// support-library call (128-bit division, overflow-checked 128-bit multiplication), so a
 /// recipe's import allowlist needs no new entry.
-const HELPERS: [(&str, &str); 7] = [
+const HELPERS: [(&str, &str); 9] = [
     (
         "mk_w_add_fails(",
         r#"static inline int mk_w_add_fails(mk_u128 a, mk_u128 b, int is_signed) {
@@ -79,70 +79,91 @@ static inline int mk_w_mul_fails(mk_u128 a, mk_u128 b, int is_signed) {
 "#,
     ),
     (
-        "mk_w_udivrem(",
-        r#"/* Wide magnitude division, 0 < d <= n. All native divides have 64-bit operands. */
-static inline mk_u128 mk_w_udivrem(mk_u128 n, mk_u128 d, mk_u128 *remainder) {
-    if (d > (n >> 1)) { *remainder = n - d; return 1; }
-    uint64_t hi = (uint64_t)(n >> 64), lo = (uint64_t)n;
+        "mk_w_udiv(",
+        r#"/* Variable-time division of magnitudes, d != 0. All divides fit in 64 bits. */
+static inline mk_u128 mk_w_udiv(mk_u128 n, mk_u128 d) {
+    if (d > (n >> 1)) return n >= d;
     if (d <= UINT32_MAX) {
-        /* Bring down one 32-bit digit at a time. Each remainder fits in 32 bits. */
-        uint64_t v = (uint64_t)d;
-        uint64_t mid = ((hi % v) << 32) | (lo >> 32);
-        uint64_t last = ((mid % v) << 32) | (uint32_t)lo;
-        *remainder = last % v;
-        return ((mk_u128)(hi / v) << 64) | ((mid / v) << 32) | (last / v);
+        /* Divide the high half, then bring down two 32-bit digits. Each
+         * remainder is less than d, so appending a digit fits in 64 bits. */
+        uint64_t high = (uint64_t)(n >> 64), divisor = (uint64_t)d;
+        uint64_t mid = ((high % divisor) << 32) | (uint32_t)(n >> 32);
+        uint64_t low = ((mid % divisor) << 32) | (uint32_t)n;
+        return ((mk_u128)(high / divisor) << 64) | ((mk_u128)(mid / divisor) << 32) | (low / divisor);
     }
-    if (!(d & (d - 1))) {
-        *remainder = n & (d - 1);
-        for (unsigned k = 64; k; k >>= 1) {
-            if (d >> k) { n >>= k; d >>= k; }
-        }
-        return n;
+    if (d >> 96) {
+        /* q < 2^32, so the discarded fraction changes the quotient by
+         * at most one. Here d <= n/2, making underflow unambiguous. */
+        uint64_t q = (uint64_t)(n >> 64) / (uint64_t)(d >> 64);
+        mk_u128 r = n - d * q;
+        if (r >= d) --q;
+        return q;
     }
-    /* Extract the high quotient word first so the remaining quotient fits in 64 bits. */
-    mk_u128 q = 0;
-    if (d <= hi) {
-        uint64_t v = (uint64_t)d;
-        q = (mk_u128)(hi / v) << 64;
-        n = ((mk_u128)(hi % v) << 64) | lo;
+    /* 2^32 <= d < 2^96. Consume the longest word-sized prefix that
+     * leaves whole base-2^32 digits. Below 2^96 only one digit remains.
+     * If d exceeds a word, the prefix quotient is zero. */
+    int first = n >> 96 ? 32 : 0;
+    uint64_t high = (uint64_t)(n >> (first + 32));
+    mk_u128 q = 0, r = high;
+    unsigned shift = 64;
+    if (!(d >> 64)) {
+        q = high / (uint64_t)d;
+        r = high % (uint64_t)d;
+        shift = 32;
     }
-    /* Align without overflowing d, then visit only possible quotient bits. */
-    uint64_t bit = 1;
-    for (unsigned k = 32; k; k >>= 1) {
-        if (d <= (n >> k)) { d <<= k; bit <<= k; }
+    /* Normalize the upper word, ignoring low bits outside the final
+     * 32-bit window. At entry this word has between 33 and 64 bits. */
+    uint64_t top = (uint64_t)(d >> (shift - 32));
+    for (unsigned step = 16; step; step >>= 1) {
+        if (!(top >> (64 - step))) { top <<= step; shift -= step; }
     }
-    while (bit) {
-        if (n >= d) { n -= d; q |= bit; }
-        d >>= 1;
-        bit >>= 1;
+    uint64_t den = top >> 32; /* d >> shift, in [2^31, 2^32). */
+    for (int i = 32; i >= 0; i -= 32) {
+        if (i > first) continue;
+        r = (r << 32) | (uint32_t)(n >> i);
+        /* r < d * 2^32 so the numerator fits a word and the estimated
+         * digit exceeds the true digit by at most 2^32 / den <= 2.
+         * The exact difference lies in [-2*d,d), so its sign bit is
+         * reliable even when the trial product wraps modulo 2^128. */
+        uint64_t digit = (uint64_t)(r >> shift) / den;
+        r -= digit * d;
+        /* Two fixed corrections. A loop can lower to a 128-bit divide. */
+        if (r >> 127) { --digit; r += d; }
+        if (r >> 127) { --digit; r += d; }
+        q = (q << 32) | digit;
     }
-    *remainder = n;
     return q;
 }
 "#,
     ),
     (
-        "mk_w_divrem(",
-        r#"static inline mk_u128 mk_w_divrem(mk_u128 a, mk_u128 b, int is_signed, int remainder) {
-    if (b == 0) return 0;
-    /* Keep the small paths inline at each signed and unsigned call site.
-       Only the general wide case needs the shared division loop. */
-    if (!is_signed) {
-        if (b > a) return remainder ? a : 0;
-        if (!(a >> 64)) return remainder ? (uint64_t)a % (uint64_t)b : (uint64_t)a / (uint64_t)b;
-        mk_u128 r, q = mk_w_udivrem(a, b, &r);
-        return remainder ? r : q;
-    }
-    int negative_a = (int)(a >> 127), negative_b = (int)(b >> 127);
-    mk_u128 n = negative_a ? (mk_u128)0 - a : a;
-    mk_u128 d = negative_b ? (mk_u128)0 - b : b;
-    mk_u128 q, r;
-    if (d > n) { q = 0; r = n; }
-    else if (!(n >> 64)) { r = (uint64_t)n % (uint64_t)d; q = (uint64_t)n / (uint64_t)d; }
-    else q = mk_w_udivrem(n, d, &r);
-    /* Truncating division: the remainder takes the dividend's sign. MIN / -1 wraps to MIN. */
-    if (remainder) return negative_a ? (mk_u128)0 - r : r;
+        "mk_w_quotient(",
+        r#"static inline mk_u128 mk_w_quotient(mk_u128 a, mk_u128 b, int is_signed) {
+    int negative_a = is_signed && (a >> 127), negative_b = is_signed && (b >> 127);
+    mk_u128 q = mk_w_udiv(negative_a ? (mk_u128)0 - a : a, negative_b ? (mk_u128)0 - b : b);
     return negative_a != negative_b ? (mk_u128)0 - q : q;
+}
+"#,
+    ),
+    (
+        "mk_w_div(",
+        r#"static inline mk_u128 mk_w_div(mk_u128 a, mk_u128 b, int is_signed) {
+    if (b == 0) return 0;
+    /* Zero high halves also rule out negative signed operands. */
+    if (!((a | b) >> 64)) return (uint64_t)a / (uint64_t)b;
+    return mk_w_quotient(a, b, is_signed);
+}
+"#,
+    ),
+    (
+        "mk_w_rem(",
+        r#"static inline mk_u128 mk_w_rem(mk_u128 a, mk_u128 b, int is_signed) {
+    if (b == 0) return 0;
+    if (!((a | b) >> 64)) return (uint64_t)a % (uint64_t)b;
+    /* Compute a - q*b in the unsigned carrier. This recovers the signed
+     * remainder too, including zero for MIN / -1. A nearby quotient with
+     * the same operands can reuse the single pure division call. */
+    return a - b * mk_w_quotient(a, b, is_signed);
 }
 "#,
     ),
@@ -237,7 +258,8 @@ pub(crate) fn binary(op: BinOp, ty: IntTy, lhs: &str, rhs: &str) -> Operation {
                 format!("({b} == 0)")
             };
             faults.push(("div_zero", invalid));
-            format!("mk_w_divrem({a}, {b}, {signed}, {})", u8::from(op == Rem))
+            let helper = if op == Div { "mk_w_div" } else { "mk_w_rem" };
+            format!("{helper}({a}, {b}, {signed})")
         }
         Eq => format!("({a} == {b})"),
         Ne => format!("({a} != {b})"),
@@ -331,8 +353,12 @@ mod tests {
     #[test]
     fn helpers_are_emitted_with_their_dependencies_only() {
         assert_eq!(helpers("x = 1;"), "");
-        let div = helpers("x = mk_w_divrem(a, b, 1, 0);");
-        assert!(div.find("mk_w_udivrem(mk_u128 n").unwrap() < div.find("mk_w_divrem(mk_u128 a").unwrap());
+        let div = helpers("x = mk_w_div(a, b, 1);");
+        let rem = helpers("x = mk_w_rem(a, b, 1);");
+        let common = helpers("x = mk_w_quotient(a, b, 1);");
+        assert!(common.find("mk_w_udiv(mk_u128 n").unwrap() < common.find("mk_w_quotient(mk_u128 a").unwrap());
+        assert!(div.starts_with(&common) && !div.contains("mk_w_rem("));
+        assert!(rem.starts_with(&common) && !rem.contains("mk_w_div("));
         assert!(!div.contains("mk_w_add_fails"));
         assert!(!HELPERS.iter().any(|(_, code)| code.contains("__")));
         // No 128-bit `/` or `%` that would need `__udivti3` and its relatives.

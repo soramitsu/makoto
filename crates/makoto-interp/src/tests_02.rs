@@ -48,6 +48,7 @@ fn record(i: Intrinsic, name: &str, sig: IntrinsicSig) -> Func {
         public: true,
         test: false,
         inline_always: false,
+        contract_cases: Vec::new(),
         params,
         ret: sig.ret,
         locals,
@@ -615,9 +616,48 @@ fn parking_permits_timeouts_and_deadlock() {
     let p = b.finish();
     let r = entry_run(&p, RunOptions::default());
     assert_eq!(r.outcome, Outcome::Returned(Value::Unit));
-    assert_eq!(output(&r), format!("0{}", -crate::sched::errno::ETIMEDOUT));
+    let expected = if cfg!(any(target_os = "linux", windows)) { "0-110" } else { "0-60" };
+    assert_eq!(output(&r), expected);
     let r = Interpreter::unvalidated(&p).run_function(stuck, &[], &[], &mut std::io::sink()).unwrap();
     assert!(matches!(&r.outcome, Outcome::Inconclusive(m) if m.starts_with("deadlock")), "{:?}", r.outcome);
+}
+
+#[test]
+fn cancellation_of_a_parked_task_reports_the_native_error() {
+    let mut b = ProgramBuilder::new("cancel");
+    let result = int(IntTy::I64);
+    let park = sync(&mut b, SyncOp::TaskPark, &[]);
+    let cancel = sync(&mut b, SyncOp::TaskCancel, &[result.clone()]);
+    let join = sync(&mut b, SyncOp::TaskJoin, &[result.clone()]);
+    let mut worker = FnBuilder::new("main", "worker", result.clone());
+    let status = worker.temp(result.clone());
+    let worker = b.add_fn(worker.finish(vec![
+        call(Some(status), park, vec![Arg::Value(cint(u64::MAX as i128, U64))]),
+        ret(copy(status)),
+    ]));
+    let mut f = FnBuilder::new("main", "main", Ty::Unit);
+    let task = Ty::Task(Box::new(result.clone()));
+    let spawned = f.temp(Ty::Option(Box::new(task.clone())));
+    let handle = f.local("handle", task);
+    let status = f.temp(result);
+    let stop = vec![
+        call(None, cancel, vec![Arg::Shared(pl(handle))]),
+        call(Some(status), join, vec![Arg::Value(mov(handle))]),
+        call(None, intrinsic_id(Intrinsic::PrintInt), vec![Arg::Value(copy(status))]),
+        ret_unit(),
+    ];
+    let main = b.add_fn(f.finish(vec![
+        st(StmtKind::Spawn { dst: spawned, callee: worker, args: vec![] }),
+        switch(mov(spawned), vec![(Pattern::Some(Some(handle)), stop), (Pattern::None, vec![unreachable()])]),
+    ]));
+    b.set_entry(main);
+    let p = b.finish();
+    let expected = if cfg!(any(target_os = "linux", windows)) { "-125" } else { "-89" };
+    for sched_seed in 0..16 {
+        let r = entry_run(&p, RunOptions { sched_seed, ..RunOptions::default() });
+        assert_eq!(r.outcome, Outcome::Returned(Value::Unit));
+        assert_eq!(output(&r), expected);
+    }
 }
 
 #[test]
@@ -631,7 +671,7 @@ fn the_world_file_answers_time_rand_and_env() {
     let pi = intrinsic_id(Intrinsic::PrintInt);
     let mut f = FnBuilder::new("main", "main", Ty::Unit);
     let i64t = int(IntTy::I64);
-    let rs: Vec<LocalId> = (0..6).map(|_| f.temp(i64t.clone())).collect();
+    let rs: Vec<LocalId> = (0..7).map(|_| f.temp(i64t.clone())).collect();
     let name = f.local("name", Ty::Array(Box::new(int(U8)), 1));
     let out = f.local_mut("out", Ty::Array(Box::new(int(U8)), 4));
     let (k, kc, x) = (f.temp(int(USIZE)), f.temp(int(USIZE)), f.temp(int(U8)));
@@ -643,7 +683,8 @@ fn the_world_file_answers_time_rand_and_env() {
         call(Some(rs[2]), env, vec![Arg::Shared(pl(name)), Arg::Mut(pl(out))]),
         call(Some(rs[3]), arg, vec![Arg::Value(cint(1, USIZE)), Arg::Mut(pl(out))]),
         call(Some(rs[4]), arg, vec![Arg::Value(cint(2, USIZE)), Arg::Mut(pl(out))]),
-        call(Some(rs[5]), random, vec![Arg::Mut(pl(out)), Arg::Value(cint(1, USIZE))]),
+        call(Some(rs[5]), arg, vec![Arg::Value(cint(0, USIZE)), Arg::Mut(pl(out))]),
+        call(Some(rs[6]), random, vec![Arg::Mut(pl(out)), Arg::Value(cint(1, USIZE))]),
     ];
     for r in &rs {
         body.push(call(None, pi, vec![Arg::Value(copy(*r))]));
@@ -667,13 +708,13 @@ fn the_world_file_answers_time_rand_and_env() {
     };
     b.set_entry(main);
     let p = b.finish();
-    let world = World::from_json(r#"{"env":{"K":"value"},"args":["prog","xy"],"steady_ms":[10,20],"random_hex":"ab"}"#).unwrap();
+    let world = World::from_json(r#"{"env":{"K":"value"},"args":["oversize","xy"],"steady_ms":[10,20],"random_hex":"ab"}"#).unwrap();
     let r = entry_run(&p, RunOptions { world, ..RunOptions::default() });
     // The third `os_steady_ms` finds its sequence exhausted.
     assert!(matches!(&r.outcome, Outcome::Inconclusive(m) if m.contains("steady_ms")), "{:?}", r.outcome);
-    let enoent = crate::sched::errno::ENOENT;
-    // env: full length 5, 4 bytes written; arg 1 overwrites "xy"; random overwrites byte 0.
-    assert_eq!(output(&r), format!("10 20 5 2 -{enoent} 0 121"));
+    let enobufs = if cfg!(any(target_os = "linux", windows)) { 105 } else { 55 };
+    // Arg 1 writes "xy". Missing and oversized arguments leave it intact. Random overwrites byte 0.
+    assert_eq!(output(&r), format!("10 20 5 2 -2 -{enobufs} 0 121"));
     let err = Interpreter::unvalidated(&p).run_function(fs, &[], &[], &mut std::io::sink()).unwrap_err();
     assert!(err.to_string().contains("os_open requires checked native execution"), "{err}");
 }

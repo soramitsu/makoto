@@ -334,6 +334,61 @@ fn byte_workspaces_require_bounded_capacity_effect_and_an_ordinary_callee() {
 }
 
 #[test]
+fn scratch_charge_follows_the_source_profile_or_whole_core_profile() {
+    let mut builder = ProgramBuilder::new("scratch");
+    let mut callee = FnBuilder::new("main", "use_bytes", Ty::Unit);
+    callee.param("buf", Ty::Slice(Box::new(U8)), ParamMode::RefMut);
+    let callee = builder.add_fn(callee.finish(vec![ret_unit()]));
+    let other = builder.add_fn(FnBuilder::new("main", "other", Ty::Unit).finish(vec![ret_unit()]));
+    let mut main = FnBuilder::new("main", "main", Ty::Unit);
+    main.uses(Effect::Io);
+    let main = builder.add_fn(main.finish(vec![call(None, callee, vec![Arg::Scratch(1)]), ret_unit()]));
+    builder.set_entry(main);
+    let mut program = builder.finish();
+
+    // The same Core with no profile tag is a valid legacy program.
+    validate(&program).unwrap();
+    require_profile_01(&program).unwrap();
+    let diagnostics = validate_02(&program).unwrap_err();
+    assert!(diagnostics.iter().any(|d| d.code == E_EFFECTS && d.message.contains("scratch_bytes requires the alloc effect")));
+
+    // A 0.2 construct elsewhere in the program rules out that legacy charge.
+    program.fns[other.index()].partial = true;
+    rejects(&program, E_EFFECTS, "scratch_bytes requires the alloc effect");
+    program.fns[other.index()].partial = false;
+    program.fns[main.index()].effects = vec![Effect::Alloc];
+    validate(&program).unwrap();
+    validate_02(&program).unwrap();
+    assert!(require_profile_01(&program).is_err());
+}
+
+#[test]
+fn scratch_cannot_be_passed_as_a_lock_capture() {
+    let mut builder = ProgramBuilder::new("scratch");
+    let slice = Ty::Slice(Box::new(U8));
+    let mut callback = FnBuilder::new("main", "under_lock", Ty::Unit);
+    callback.param("content", U8, ParamMode::RefMut);
+    callback.param("buf", slice.clone(), ParamMode::RefMut);
+    let callback = builder.add_fn(callback.finish(vec![ret_unit()]));
+    let mut caller = FnBuilder::new("main", "work", Ty::Unit);
+    caller.uses(Effect::Alloc);
+    caller.uses(Effect::Thread);
+    let lock = caller.param("lock", Ty::Mutex(Box::new(U8)), ParamMode::Ref);
+    let buf = caller.param("buf", slice, ParamMode::RefMut);
+    let caller = builder.add_fn(caller.finish(vec![
+        with_lock(None, pl(lock), callback, vec![Arg::Mut(pl(buf))]),
+        ret_unit(),
+    ]));
+    let program = builder.finish();
+    validate_partial(&program).unwrap();
+    let changed = edit_body(&program, caller, |body| {
+        let StmtKind::WithLock { args, .. } = &mut body[0].kind else { unreachable!() };
+        args[0] = Arg::Scratch(8);
+    });
+    rejects(&changed, E_STRUCTURE, "scratch workspaces require an ordinary function");
+}
+
+#[test]
 fn executable_aggregate_constructors_check_the_declared_layout_and_payload() {
     let mut builder = ProgramBuilder::new("aggregates");
     let record = builder.add_struct("main", "Header", &[("flag", Ty::Bool), ("byte", U8)], true);

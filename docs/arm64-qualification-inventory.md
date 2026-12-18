@@ -151,7 +151,82 @@ stack initialization, call returns, saved registers and all frees. Other
 layouts, unvisited instructions, host failures and arbitrary input
 programs remain outside this qualification.
 
+## Linked wide division helpers
+
+The [Darwin replay](../formal/native/wide_division_arm.py) checks two linked
+test libraries, including all 202 unsigned and 218 signed instructions.
+The [word equations](../formal/lean/audit/WideDivisionArm.lean) cover the
+operand tests, both correction steps, sign conversion and both stored
+results. Lean checks the decoded path expressions and their mathematical
+results. The Python decoder, transfer semantics, ABI and memory layout
+remain trusted. The signed fault theorem assumes the caller applies the
+specified check. Neither a general compiler proof nor a timing guarantee
+follows from this audit.
+
 ## NiuePay reconciliation benchmark
+
+The [kind-first image](../formal/native/reconciliation/README.md#kind-first-loads-and-byte-level-calls)
+has batch digest `9baf3993…67e1`. The new
+[call proof](../formal/native/reconciliation/ResidualCall.lean) reads
+the eight descriptors, opening ledger and columns from caller-visible
+bytes. One scalar graph checks the 411 non-SIMD words. The
+[packed interpreter](../formal/native/reconciliation/SelectorISA.lean)
+checks the 578 sample words. The 544-byte private frame includes 320
+bytes of selector scratch. The proof checks saved registers, column
+provenance, the cursor, every backedge and all 12 ordered ledger words.
+On an invalid shape the ledger has no writes. A separate
+[chain proof](../formal/native/reconciliation/ResidualChain.lean) carries
+the actual 96 ledger bytes between calls and stops at the first failure.
+
+The projections agree on results and ledger publication. They model
+sequential execution with aligned, nonwrapping, suitably separated
+storage. The theorem uses a separate trace for stores and does not
+specify private scratch contents on return. Instruction semantics,
+specialization, extraction and the calling convention remain trusted.
+The [task list](native-proof-tasks.md#kind-first-loads-and-arm64-call-verification-on-2026-12-18)
+records commands, controls and open proof families. The older results
+below describe the narrower checks before this composition.
+
+The [residual audit](../formal/native/reconciliation/README.md#residual-credit)
+uses the same 989-word extent as payment-first, with seven changed
+instructions. [Lean](../formal/native/reconciliation/ResidualLinked.lean)
+now supplies the entry, mixed, regular and checked equations for this
+projection. It relates the linked walk to the typed residual Core, first
+failure and bounded chunk semantics. The scalar projections cover 378
+distinct words including shared exits. The sample occupies 578 and the
+frame, pointer loads and return account for the other 33. They use
+separate representations.
+
+The [byte proof](../formal/native/reconciliation/ResidualBytes.lean)
+derives the typed reads from initialized backing bytes and interval bounds.
+The [frame proof](../formal/native/reconciliation/ResidualFrame.lean)
+checks restoration of X19 through X30 and the low 64 bits of V8 through V15,
+given that the saved area survives the interior. The combined stack bound
+for the measured caller remains 880 bytes. The live register and stack
+mapping at each cut, instruction semantics, typed projections, external ABI
+and physical separation remain trusted. The [task list](native-proof-tasks.md#residual-credit-and-compiled-batch-agreement-on-2026-12-17)
+gives replay commands and open work.
+
+The [payment-first run](native-proof-tasks.md#payment-first-reconciliation-on-2026-12-17)
+adds the third kernel under this restricted model. Its 989 ARM64 words
+have 60 local paths. The [Core audit](../formal/native/reconciliation/adaptive_core.py)
+also checks the five fast-row functions against the row equation for
+each of the three builds, under five one-addition bounds. The subsequent
+[batch proof](../formal/native/reconciliation/AdaptiveBatch.lean)
+establishes those bounds at every fast call for all four typed projections.
+
+The [adaptive audit](../formal/native/reconciliation/README.md#adaptive-and-valid-first)
+links the two guarded builds to their source releases, regenerated C,
+mapped sections and measured callers. It checks all 1,001 and 1,008 batch
+words under a restricted ARM64 model. The selector and 125 local scalar
+path proofs use a Python circuit translation. A separate Lean proof
+composes the four path equations over the earlier Delta model. These
+equations remain hypotheses in Lean. The trusted boundary includes the
+instruction lift, the circuit encoding and its correspondence to those
+hypotheses. The new loops do not inherit the older Lean instruction
+decoder proofs below. The maximum combined modeled stack for the new
+valid-first caller is 880 bytes, including the adapter and the batch.
+See [commands, coverage and open work](native-proof-tasks.md#niuepay-adaptive-kernels-and-wide-division-on-2026-12-17).
 
 The [batch audit](../formal/native/reconciliation/README.md) targets the
 retained benchmark executable. On the `7f2d9dfc` Darwin ARM64 build, the
@@ -334,6 +409,68 @@ readers. The 113 generator words have byte pins. The live headers,
 register and stack preservation, allocation, the rest of the Rust
 caller and ISA correspondence remain assumptions or open work.
 This S0 relink adds no signed Norito entries or timing observations.
+
+The [bounded generator follow-up](../formal/native/reconciliation/README.md#bounded-receipt-generator)
+reassembles the 113 generator words in that relink and binds twelve
+64-bit lanes. Together the generator and scalar control fragments
+account for 187 distinct word positions in the 290-word caller.
+The arithmetic, store and projection model covers arbitrary prior
+slot bytes and preserves the random stream through the actual
+read-ahead boundary. An interpreter checks the complete retail
+sequence and four boundary lengths with two scratch patterns.
+The combined local build checks 137 modules and 526 dependency
+reports. This generator model assumes correct pushes and live
+descriptors, frame separation and preservation across calls.
+
+The [bounded store follow-up](../formal/native/reconciliation/README.md#bounded-column-stores)
+checks all 143 words of `push_row` and brings reassembled caller
+coverage to 213 of 290 distinct positions. The model follows the
+header copy, length resets, indexed writes and readback into the
+batch. A separate interpreter covers 115 helper words on successful
+paths and 131 including stops at all eight growth calls. It checks
+50,000,000 live bytes for each of two scratch patterns. The combined
+local build checks 149 modules and 567 dependency reports. The models
+assume valid allocation, disjoint private memory and preservation
+across reservation and the adapter.
+
+The [shared-memory follow-up](../formal/native/reconciliation/README.md#shared-memory-across-bounded-calls)
+connects the sequential stores, adapter, batch, caller ledger and
+next iteration. It checks the successful return of all 96 tuple
+bytes and restoration of X19 through X30 and SP. Reassembly covers
+290 distinct caller words, including transfers to external failure
+handlers. A separately compiled harness checks 352 adapter calls,
+including 117 retries from the first uncommitted row and 35
+successful ranges repeated in two parts. The combined local
+build checks 166 Lean modules and 642 dependency reports.
+
+The [bounded destruction proof](../formal/native/reconciliation/README.md#bounded-column-destruction)
+derives the earlier destructor assumption with a contract for
+`_free`. It also checks partial allocation failure from an assumed
+prefix of zero through seven live columns. Raw instruction replay
+covers 1,024 synthetic entries into the 41-word body. A separate
+instrumented program records 5,248 releases across 1,296 drops.
+The combined local build checks 188 Lean modules and 738 dependency
+reports. Allow 1,088 stack bytes plus external calls on the failure
+path. Allocation, ownership, partial prefix construction, physical
+caller state, library execution, panic and unwinding, general
+compiler correspondence and independent ISA semantics remain
+open. This relink adds no timing samples or signed release coverage.
+
+The [reservation interpreter](../formal/native/reconciliation/README.md#reservation-from-entry-to-the-caller-branch)
+checks the earlier helper calls for 19 interval paths with synthetic
+pointers, including all eight first-failure positions. It reaches
+327 of 379 instructions in scope. The deepest call to the imported
+allocator starts 1,200 bytes below entry SP. The 1,088-byte cleanup
+bound applies after those helpers return. External stack use and
+allocator execution remain outside this separate replay.
+
+The [reservation extension](../formal/native/reconciliation/README.md#reservation-proofs-for-the-bounded-caller)
+checks the successful header transfer and the first null allocation
+for arbitrary valid address ranges. The combined proof inventory
+covers 208 Lean modules and 838 dependency reports. Full helper
+execution, the allocator and loader, provenance and independent
+ISA correspondence remain open. This work uses the same local
+relink and adds no signed release or timing result.
 
 ## Optimized signed release
 

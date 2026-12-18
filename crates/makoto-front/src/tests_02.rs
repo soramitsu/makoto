@@ -10,6 +10,7 @@ use super::*;
 mod alloc_result;
 mod boxed_examples;
 mod collections;
+mod contract_model;
 mod linear;
 
 fn lower(src: &str) -> Result<Program, Diagnostics> {
@@ -902,6 +903,31 @@ partial fn main() uses thread, env, rand, time, net, fs, alloc, io {
     err02("fn main() uses io { let t = os_close(1); }", codes::EFFECT_NOT_DECLARED);
     err02("fn main() uses io { let t = os_net_close(1); }", codes::EFFECT_NOT_DECLARED);
     err02("fn f(x: Atomic<bool>) {} fn main() {}", codes::NON_INTEGER_ATOMIC);
+}
+
+#[test]
+fn scratch_charges_allocation_to_the_caller() {
+    let src = "fn visit(buf: &mut [u8]) {}
+        fn work() uses alloc { visit(&mut scratch_bytes(4)); }
+        fn main() uses alloc { work(); }";
+    let out = check_linked_package_as(LanguageProfile::V0_2, &[("src/main.mkt", src.as_bytes())], &Options::default(), &[])
+        .unwrap_or_else(|d| panic!("{d:?}"));
+    assert!(out.effects.per_fn[0].charged.is_empty());
+    assert_eq!(out.effects.per_fn[1].charged, [Effect::Alloc]);
+    assert_eq!(out.effects.per_fn[2].charged, [Effect::Alloc]);
+    assert_eq!(out.effects.used, [Effect::Alloc]);
+    assert_eq!(out.effects.reachable, [Effect::Alloc]);
+    assert!(check_capabilities(&out, &BTreeSet::from([Effect::Alloc])).is_empty());
+    let denied = check_capabilities(&out, &BTreeSet::from([Effect::Io]));
+    assert_eq!(denied.iter().filter(|d| d.code == codes::CAPABILITY_DENIED && d.message.contains("`alloc`")).count(), 2);
+
+    for effects in ["", "uses io"] {
+        err02(&src.replace("uses alloc", effects), codes::EFFECT_NOT_DECLARED);
+    }
+    err02(&src.replace("main() uses alloc", "main() uses io"), codes::EFFECT_NOT_DECLARED);
+    err02(&src.replace("work();", "work(); println();"), codes::EFFECT_NOT_DECLARED);
+    err02(&src.replace("scratch_bytes(4)", "scratch_bytes(0)"), codes::BAD_ARGUMENTS);
+    err02("fn main() uses alloc, fs { let n = os_read(1, &mut scratch_bytes(8), 0, 8); }", codes::BAD_ARGUMENTS);
 }
 
 #[test]

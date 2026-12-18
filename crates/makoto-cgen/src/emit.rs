@@ -226,8 +226,18 @@ pub(super) fn translation_unit_inner(
     let has_host = captures_env || !host_ops.is_empty();
     let parks = program.fns.iter().any(|f| f.intrinsic == Some(Intrinsic::Sync(SyncOp::TaskPark)));
     let inputs = world.filter(|_| parks || captures_env || host_ops.iter().copied().any(crate::test_world::supplied));
+    // Even after env_clear, Windows on ARM can add PROCESSOR_ARCHITECTURE
+    // to a child. Neither that nor the harness selector belongs to the
+    // interpreter's default process inputs. Keep real scheduling, clocks
+    // and random sources unless the caller supplied a complete world.
+    let test_process = cfg!(windows) && !cases.is_empty() && mode == Mode::Checked
+        && (captures_env || host_ops.contains(&HostOp::EnvGet) || host_ops.contains(&HostOp::Arg));
     if let Some(w) = inputs {
         w.emit(&mut declarations);
+    } else if test_process {
+        crate::TestWorld {
+            env: &Default::default(), args: &[], steady_ms: &[], unix_ms: &[], random: &[],
+        }.emit(&mut declarations);
     }
     if captures_env {
         declarations.push_str("extern int64_t mk_vec_env_copy(uint8_t *, uint64_t, uint64_t *);\n");
@@ -427,6 +437,7 @@ pub(super) fn translation_unit_inner(
         let mut emitter = Function {
             target,
             test_world: inputs.is_some(),
+            test_process: test_process || inputs.is_some(),
             program,
             layout: &mut layout,
             func,
@@ -530,7 +541,7 @@ pub(super) fn translation_unit_inner(
             // world before starting any worker or executing user code.
             // Supplied worlds read only their own table. Linux and Windows
             // recipes reject sanitizers and need no unsetenv import.
-            let reads_process_env = inputs.is_none() && (captures_env || host_ops.contains(&HostOp::EnvGet));
+            let reads_process_env = !test_process && inputs.is_none() && (captures_env || host_ops.contains(&HostOp::EnvGet));
             if reads_process_env && !cfg!(any(target_os = "linux", windows)) {
                 code.line("extern int unsetenv(const char *);");
                 code.line("if (unsetenv(\"ASAN_OPTIONS\") || unsetenv(\"TSAN_OPTIONS\")) return 2;");
@@ -664,7 +675,7 @@ pub(super) fn translation_unit_inner(
     if layout.wide {
         algorithms.push_str(crate::int128::PRELUDE);
     }
-    if layout.atomics || inputs.is_some() {
+    if layout.atomics || inputs.is_some() || test_process {
         algorithms.push_str(crate::tasks::ATOMIC_PRELUDE);
     }
     if needs_checked_fault {
@@ -986,6 +997,7 @@ fn c_bytes(bytes: &[u8]) -> String {
 struct Function<'p, 'e> {
     target: crate::target::Target,
     test_world: bool,
+    test_process: bool,
     program: &'p Program,
     layout: &'e mut Layout<'p>,
     func: &'p Func,
@@ -1968,7 +1980,11 @@ impl Function<'_, '_> {
                 }
             }
             let lhs = match dst { Some(d) => format!("{} = (uint64_t)", self.slot(d, span)?.1), None => "(void)".into() };
-            let prefix = if self.test_world && crate::test_world::supplied(op) { "mk_test_" } else { "mk_" };
+            let supplied = match op {
+                HostOp::Arg | HostOp::EnvGet => self.test_process,
+                _ => self.test_world && crate::test_world::supplied(op),
+            };
+            let prefix = if supplied { "mk_test_" } else { "mk_" };
             self.out.line(format!("{lhs}{prefix}{}({});", op.name(), actual.join(", ")));
             return Ok(());
         }

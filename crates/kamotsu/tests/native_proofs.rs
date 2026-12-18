@@ -1,6 +1,6 @@
 mod common;
 
-use common::{copy_package, edit, kamotsu_without_lean as without_lean, transfer, Dir, Run};
+use common::{copy_package, edit, kamotsu_without_lean as without_lean, release_directory, transfer, Dir, Run};
 use makoto_base::{digest, to_canonical, Digest, DigestKind};
 use serde_json::{json, Value};
 use std::{
@@ -19,20 +19,6 @@ fn compiler_refuses(run: Run, expected: &str) {
     assert_eq!(run.code, 1, "{}", run.summary());
     assert!(run.has_error("K0208"), "{}", run.summary());
     assert!(run.summary().contains(expected), "{}", run.summary());
-}
-
-fn release_directory(pkg: &Path) -> PathBuf {
-    let pointer = pkg.join("target/release");
-    #[cfg(unix)]
-    { fs::canonicalize(pointer).unwrap() }
-    #[cfg(windows)]
-    {
-        let generation = fs::read_to_string(pointer).unwrap();
-        let id = generation.strip_suffix('\n').unwrap();
-        assert_eq!(id.len(), 64);
-        assert!(id.bytes().all(|c| c.is_ascii_hexdigit()));
-        pkg.join("target/releases").join(id)
-    }
 }
 
 fn read_json(path: &Path) -> Value {
@@ -1326,4 +1312,333 @@ fn check_bytes() {
     assert_evidence_refused(&changed, "wrong number of branches");
     edit(&src, "}, 3) == 17", "}, 3) == 5");
     compiler_refuses(without_lean(p, &["check"]), "window::check_bytes");
+}
+#[test]
+fn closed_test_reduction_is_opt_in_replayed_and_bound_to_the_callee_body() {
+    let dir = Dir::new("closed-test-proof");
+    let p = dir.path();
+    fs::create_dir(p.join("src")).unwrap();
+    let manifest = p.join("Kamotsu.toml");
+    fs::write(
+        &manifest,
+        "[package]\nname='finite'\nversion='0.1.0'\nedition='2027'\n\
+         [toolchain]\nmakoto='0.2.0'\nproof_profile='makoto-linear/4'\n\
+         [library]\nmodules=['window']\n",
+    )
+    .unwrap();
+    let src = p.join("src/window.mkt");
+    fs::write(
+        &src,
+        r#"
+fn sample() -> u8 { 7 }
+fn flag() -> bool { false }
+#[test]
+fn check_sample() {
+    let x = sample();
+    assert x == 7;
+    let b = flag();
+    if b { assert false; }
+    assert true;
+}
+"#,
+    )
+    .unwrap();
+    let coverage = || {
+        let run = success(without_lean(p, &["proof-coverage"]));
+        run.record("proof-coverage").unwrap().clone()
+    };
+    let modular = coverage();
+    assert_eq!(modular["profile"], "makoto-linear/4");
+    assert_eq!(modular["open"], 2);
+    edit(&manifest, "makoto-linear/4", "makoto-linear/5");
+    let exact = coverage();
+    assert_eq!(exact["profile"], "makoto-linear/5");
+    assert_eq!(exact["total"], modular["total"]);
+    assert_eq!(exact["open"], 0);
+    let rows = exact["obligations"].as_array().unwrap();
+    let mut counts = vec![];
+    for (i, row) in rows.iter().enumerate() {
+        let old = &modular["obligations"][i];
+        assert_eq!(old["id"], row["id"]);
+        assert_eq!(old["goal_digest"], row["modular_goal_digest"]);
+        assert_ne!(old["goal_digest"], row["goal_digest"]);
+        if row["translation"] == "closed_test" {
+            counts.push(row["test_reduction"]["visits"].as_u64().unwrap());
+        }
+    }
+    assert_eq!(counts, [1, 0]);
+    success(without_lean(p, &["check"]));
+    let (ofuda, cert, artifact) = Artifact::Library(&["window"]).release(p, "finite");
+    assert_eq!(ofuda["toolchain"]["saniwa_profile"], "makoto-linear/5");
+    assert_eq!(ofuda["toolchain"]["ukehi_rules"], 3);
+    let verified = success(without_lean(
+        p,
+        &["verify", "--unreviewed", &cert, &artifact],
+    ));
+    assert!(verified.messages.iter().any(|m| m["message"].as_str().is_some_and(|s| s.contains("Ukehi rules 3"))));
+    // A local producer lock does not select the reader for a presented release.
+    let lock = p.join("Kamotsu.lock");
+    let original = fs::read_to_string(&lock).unwrap();
+    fs::write(&lock, original.replace("makoto-linear/5", "makoto-linear/4")).unwrap();
+    assert_eq!(coverage()["profile"], "makoto-linear/4");
+    success(without_lean(p, &["verify", "--unreviewed", &cert, &artifact]));
+    fs::write(lock, original).unwrap();
+    assert_locked_rebuild(p, &cert, &artifact);
+    for field in ["visits", "steps"] {
+        let changed = verify_changed_evidence_at(p, &cert, &artifact, 0, |ev| {
+            assert_eq!(ev["translation"], "closed_test");
+            ev["test_reduction"][field] = json!(0);
+        });
+        assert_evidence_refused(&changed, "differs from the checked execution");
+    }
+    let mixed = verify_changed_evidence_at(p, &cert, &artifact, 0, |ev| {
+        ev["weights"] = json!([[1]]);
+    });
+    assert_evidence_refused(&mixed, "invalid native evidence");
+    let wrong_profile = verify_changed_evidence_at(p, &cert, &artifact, 0, |ev| {
+        ev["profile"] = json!("makoto-linear/4");
+    });
+    assert_evidence_refused(&wrong_profile, "does not match the regenerated profile");
+    edit(&src, "u8 { 7 }", "u8 { 6 }");
+    let changed = coverage();
+    assert_eq!(changed["open"], 2);
+    assert_ne!(
+        changed["obligations"][0]["goal_digest"],
+        rows[0]["goal_digest"]
+    );
+    assert_eq!(
+        changed["obligations"][0]["modular_goal_digest"],
+        rows[0]["modular_goal_digest"]
+    );
+    compiler_refuses(without_lean(p, &["check"]), "window::check_sample");
+    assert_eq!(
+        without_lean(p, &["build", "--release", "--unreviewed"]).code,
+        1
+    );
+    assert_eq!(
+        without_lean(p, &["verify", "--unreviewed", &cert, &artifact]).code,
+        1
+    );
+}
+
+#[test]
+fn finite_contract_cases_require_the_equation_and_preserve_the_modular_claim() {
+    let dir = Dir::new("case-contracts");
+    let p = dir.path();
+    fs::create_dir(p.join("src")).unwrap();
+    fs::write(
+        p.join("Kamotsu.toml"),
+        "[package]\nname='finite'\nversion='0.1.0'\nedition='2027'\n\
+         [toolchain]\nmakoto='0.2.0'\nproof_profile='makoto-linear/4'\n\
+         [library]\nmodules=['window']\n",
+    ).unwrap();
+    let src = p.join("src/window.mkt");
+    let original = r#"
+#[contract_cases("(2) => (7)", "(3) => (7)")]
+fn sample(x: u8) -> u8 { 7 }
+#[contract_cases("(0) => ((),1)", "(1) => ((),2)")]
+fn advance(x: &mut u8) { if x < 2 { x = x + 1; } }
+#[test]
+fn check_sample() {
+    let x = sample(2);
+    assert x == 7;
+    if x != 7 { assert false; }
+    let mut y: u8 = 0;
+    let mut i: u8 = 0;
+    while i < 2
+        invariant i <= 2
+        decreases 2 - i
+    {
+        advance(&mut y);
+        assert y == 1 || y == 2;
+        i = i + 1;
+    }
+}
+"#;
+    let coverage = |text: &str| {
+        fs::write(&src, text).unwrap();
+        success(without_lean(p, &["proof-coverage"])).record("proof-coverage").unwrap().clone()
+    };
+    let report = coverage(original);
+    assert_eq!(report["profile"], "makoto-linear/4");
+    assert_eq!(report["open"], 0);
+    let selected: Vec<_> = report["obligations"].as_array().unwrap().iter().enumerate()
+        .filter(|(_, o)| o["evidence_profile"] == "makoto-linear/4-finite-contracts/1")
+        .map(|(i, o)| {
+            assert_eq!(o["class"], "assert");
+            assert!(o.get("test_reduction").is_none());
+            i
+        }).collect();
+    assert_eq!(selected.len(), 3);
+    let i = selected[0];
+    // A different implementation is free to disagree outside the declared inputs.
+    let equivalent = coverage(&original.replace("{ 7 }", "{ if x == 4 { return 0; } 7 }"));
+    assert_eq!(equivalent["open"], 0);
+    assert_eq!(equivalent["obligations"][i]["goal_digest"], report["obligations"][i]["goal_digest"]);
+    for (from, to) in [
+        ("assert x == 7", "assert x == 6"),
+        ("y == 1 || y == 2", "y == 2"),
+        ("y == 1 || y == 2", "y == 1"),
+        ("if x != 7", "if x == 7"),
+        ("\"(2) => (7)\", ", ""),
+        (", \"(1) => ((),2)\"", ""),
+        ("-> u8 { 7 }", "-> u8 requires x != 2 { 7 }"),
+    ] {
+        let changed = coverage(&original.replace(from, to));
+        assert_ne!(changed["open"], 0, "{from} -> {to}");
+    }
+    for wrong in ["(3) => (8)", "(2) => (7)", "(256) => (7)", "(-1) => (7)", "(03) => (7)", "(3) => (7,0)"] {
+        fs::write(&src, original.replace("(3) => (7)", wrong)).unwrap();
+        let failed = without_lean(p, &["proof-coverage"]);
+        assert_eq!(failed.code, 1, "{wrong}");
+        assert!(failed.has_error("U0009"), "{}", failed.summary());
+        assert!(!failed.summary().contains("internal error"));
+        assert!(failed.summary().contains("contract case 2 of window::sample"), "{}", failed.summary());
+    }
+    let array = r#"#[contract_cases("([1;2]) => (1)")]
+fn read(data: [u8; 2]) -> u8 { data[0] }
+#[test] fn reads() { let x = read([1, 1]); assert x == 1; }
+"#;
+    assert_eq!(coverage(array)["open"], 0);
+    for input in ["[1,1]", "[1;0]", "[1;1]", "[1;3]", "[1;999999999999999999999]", "[1;65536]"] {
+        fs::write(&src, array.replace("[1;2]", input)).unwrap();
+        let run = without_lean(p, &["proof-coverage"]);
+        assert!(run.has_error("U0009"), "{input}: {}", run.summary());
+    }
+    fs::write(&src, original).unwrap();
+    success(without_lean(p, &["check"]));
+    let (ofuda, cert, artifact) = Artifact::Library(&["window"]).release(p, "finite");
+    assert_eq!(ofuda["toolchain"]["saniwa_profile"], "makoto-linear/4");
+    assert_eq!(ofuda["toolchain"]["ukehi_rules"], 2);
+    let result = success(without_lean(p, &["verify", "--unreviewed", &cert, &artifact]));
+    assert!(result.messages.iter().any(|m| m["message"].as_str().is_some_and(|s| s.contains("4 equations on 2 functions"))));
+    assert_locked_rebuild(p, &cert, &artifact);
+    let changed = verify_changed_evidence_at(p, &cert, &artifact, i, |ev| ev["weights"] = json!([]));
+    assert_evidence_refused(&changed, "wrong number of branches");
+    let changed = verify_changed_evidence_at(p, &cert, &artifact, i, |ev| ev["profile"] = json!("makoto-linear/4"));
+    assert_evidence_refused(&changed, "does not match the regenerated profile");
+    edit(&src, "u8 { 7 }", "u8 { 6 }");
+    assert_eq!(without_lean(p, &["verify", "--unreviewed", &cert, &artifact]).code, 1);
+    assert_eq!(without_lean(p, &["build", "--release", "--unreviewed"]).code, 1);
+}
+
+#[test]
+fn contract_models_bind_unseen_inputs_and_mutable_outputs_to_the_entire_definition() {
+    use makoto_core::{contract_model_digest, FnId};
+    let dir = Dir::new("contract-models");
+    let p = dir.path();
+    fs::create_dir(p.join("src")).unwrap();
+    fs::write(
+        p.join("Kamotsu.toml"),
+        "[package]\nname='models'\nversion='0.1.0'\nedition='2027'\n\
+         [toolchain]\nmakoto='0.2.0'\nproof_profile='makoto-linear/4'\n\
+         [library]\nmodules=['window']\n",
+    ).unwrap();
+    let src = p.join("src/window.mkt");
+    let reference = r#"
+fn choose(x: u8) -> u8 { if x == 254 { return 1; } x }
+fn apply(x: &mut u8) -> u8 {
+    let v = choose(x);
+    x = v;
+    9
+}
+"#;
+    // Commit before adding any caller. A new call needs no new contract.
+    fs::write(&src, reference).unwrap();
+    let pkg = kamotsu::load(p).unwrap();
+    let program = pkg.program();
+    let i = program.fns.iter().position(|f| f.name.to_string() == "window::apply").unwrap();
+    let pin = contract_model_digest(program, FnId(i as u32)).unwrap();
+    let declaration = format!("#[contract_model(\"sha256:{pin}\")]\n");
+    let declared = reference.replace("fn apply", &format!("{declaration}fn apply"));
+    let source = declared.clone() + r#"
+#[test]
+fn sample() {
+    let mut x: u8 = 42;
+    let y = apply(&mut x);
+    assert x == 42 && y == 9;
+}
+"#;
+    let coverage = |text: &str| {
+        fs::write(&src, text).unwrap();
+        success(without_lean(p, &["proof-coverage"])).record("proof-coverage").unwrap().clone()
+    };
+    let report = coverage(&source);
+    assert_eq!(report["open"], 0);
+    let index = report["obligations"].as_array().unwrap().iter().position(|o| {
+        o["class"] == "assert" && o["evidence_profile"] == "makoto-linear/4-contract-models/1"
+    }).unwrap();
+    assert_eq!(coverage(&source.replace("= 42;", "= 254;").replace("x == 42", "x == 1"))["open"], 0);
+    for changed in [
+        source.replace("x == 42", "x == 1"),
+        source.replace("y == 9", "y == 8"),
+        source.replace(&declaration, ""),
+        source.replace("-> u8 {\n    let v", "-> u8 requires x != 42 {\n    let v"),
+    ] {
+        assert_ne!(coverage(&changed)["open"], 0, "{changed}");
+    }
+    // Even a change in an unused helper branch or unused declaration fails.
+    for changed in [
+        source.replace("return 1;", "return 2;"),
+        declared.replace("x = v;", "x = 3;"),
+        declared.replace(&pin, &"0".repeat(64)),
+    ] {
+        fs::write(&src, changed).unwrap();
+        let run = without_lean(p, &["proof-coverage"]);
+        assert!(run.has_error("U0009") && run.summary().contains("contract model mismatch"), "{}", run.summary());
+    }
+    fs::write(&src, &source).unwrap();
+    let (_, cert, artifact) = Artifact::Library(&["window"]).release(p, "models");
+    let result = success(without_lean(p, &["verify", "--unreviewed", &cert, &artifact]));
+    assert!(result.messages.iter().any(|m| m["message"].as_str().is_some_and(|s| s.contains("1 pure contract model"))));
+    assert_locked_rebuild(p, &cert, &artifact);
+    for profile in ["makoto-linear/4", "makoto-linear/4-finite-contracts/1"] {
+        let run = verify_changed_evidence_at(p, &cert, &artifact, index, |ev| ev["profile"] = json!(profile));
+        assert_evidence_refused(&run, "does not match the regenerated profile");
+    }
+    let run = verify_changed_evidence_at(p, &cert, &artifact, index, |ev| { ev.as_object_mut().unwrap().remove("prepared"); });
+    assert_evidence_refused(&run, "does not match the regenerated profile");
+    let run = verify_changed_evidence_at(p, &cert, &artifact, index, |ev| ev["weights"] = json!([]));
+    assert_evidence_refused(&run, "wrong number of branches");
+    edit(&src, "return 1;", "return 2;");
+    assert_eq!(without_lean(p, &["verify", "--unreviewed", &cert, &artifact]).code, 1);
+}
+
+#[test]
+fn contract_models_follow_the_linked_root_rules_for_a_legacy_dependency() {
+    use makoto_core::{contract_model_digest, FnId};
+    let dir = Dir::new("linked-model");
+    let dep = dir.path().join("legacy");
+    let app = dir.path().join("client");
+    for pkg in [&dep, &app] {
+        fs::create_dir_all(pkg.join("src")).unwrap();
+    }
+    fs::write(dep.join("Kamotsu.toml"),
+        "[package]\nname='legacy'\nversion='0.1.0'\nedition='2027'\n\
+         [toolchain]\nmakoto='0.1.0'\n[library]\nmodules=['window']\n").unwrap();
+    fs::write(app.join("Kamotsu.toml"),
+        "[package]\nname='client'\nversion='0.1.0'\nedition='2027'\n\
+         [toolchain]\nmakoto='0.2.0'\nproof_profile='makoto-linear/4'\n\
+         [library]\nmodules=['caller']\n[dependencies]\nlegacy={path='../legacy'}\n").unwrap();
+    let src = dep.join("src/window.mkt");
+    let body = "pub fn echo(x: u8) -> u8 { x }\n";
+    fs::write(&src, body).unwrap();
+    let pkg = kamotsu::load(&dep).unwrap();
+    let p = pkg.program();
+    let i = p.fns.iter().position(|f| f.name.to_string() == "window::echo").unwrap();
+    let pin = contract_model_digest(p, FnId(i as u32)).unwrap();
+    fs::write(&src, format!("#[contract_model(\"sha256:{pin}\")]\n{body}")).unwrap();
+    // A 0.1 root cannot use the new proof rule.
+    let standalone = without_lean(&dep, &["proof-coverage"]);
+    assert!(standalone.has_error("U0009"), "{}", standalone.summary());
+    fs::write(app.join("src/caller.mkt"),
+        "#[test] fn checks() { let x = window::echo(211); assert x == 211; }\n").unwrap();
+    let run = success(without_lean(&app, &["proof-coverage"]));
+    let report = run.record("proof-coverage").unwrap();
+    assert_eq!(report["open"], 0);
+    assert!(report["obligations"].as_array().unwrap().iter()
+        .any(|o| o["evidence_profile"] == "makoto-linear/4-contract-models/1"));
+    edit(&src, "{ x }", "{ 0 }");
+    let changed = without_lean(&app, &["proof-coverage"]);
+    assert!(changed.has_error("U0009"), "{}", changed.summary());
 }

@@ -371,19 +371,39 @@ fn http(cases: &mut Cases, p: &Program) {
     // Overlapping delimiters, a partial suffix, invalid windows and the
     // caller resuming its search past the first match.
     let raw = b"x\r\n\r\n\r\ny\r\n\r";
+    let mut window = |input: &[u8], start, used| {
+        let found = input
+            .get(start..used)
+            .and_then(|s| s.windows(4).position(|w| w == b"\r\n\r\n"))
+            .map(|i| Box::new(size(start + i + 4)));
+        cases.add(
+            "httparse::header_end",
+            vec![bytes(input), size(start), size(used)],
+            Value::Option(found),
+        );
+    };
     for start in 0..=raw.len() + 1 {
         for used in 0..=raw.len() + 1 {
-            let found = raw
-                .get(start..used)
-                .and_then(|s| s.windows(4).position(|w| w == b"\r\n\r\n"))
-                .map(|i| Box::new(size(start + i + 4)));
-            cases.add(
-                "httparse::header_end",
-                vec![bytes(raw), size(start), size(used)],
-                Value::Option(found),
-            );
+            window(raw, start, used);
         }
     }
+    for (start, used) in [(usize::MAX, usize::MAX), (usize::MAX, 6), (1, usize::MAX)] {
+        window(raw, start, used);
+    }
+    // Every CR/LF string through two full delimiters, then a partial
+    // and an overlapping match beyond the default spec recursion depth.
+    for n in 0..=8 {
+        for pattern in 0..(1 << n) {
+            let data: Vec<_> = (0..n)
+                .map(|i| if pattern & (1 << i) == 0 { 13 } else { 10 })
+                .collect();
+            window(&data, 0, n);
+        }
+    }
+    let mut long = vec![b'A'; 1071];
+    long.extend_from_slice(b"\r\n\r\n\r\n");
+    window(&long, 2, long.len() - 3);
+    window(&long, 2, long.len());
     for n in 0..=1000u16 {
         let raw = format!("!{n:03}!");
         let valid = (100..=999).contains(&n);
@@ -422,6 +442,19 @@ fn http(cases: &mut Cases, p: &Program) {
             );
         }
     }
+    let response = |header, chunked, length| {
+        some(Value::Struct(
+            ty(p, "httparse::Response"),
+            vec![
+                Value::Int(200, IntTy::U16),
+                size(header),
+                Value::Bool(chunked),
+                word(length),
+                size(0),
+                size(0),
+            ],
+        ))
+    };
     for (fields, expected) in [
         ("Content-Length: 0", Some((false, 0))),
         (
@@ -437,25 +470,29 @@ fn http(cases: &mut Cases, p: &Program) {
         for end in 0..=raw.len() + 1 {
             let result = expected
                 .filter(|_| end == raw.len())
-                .map(|(chunked, length)| {
-                    Box::new(Value::Struct(
-                        ty(p, "httparse::Response"),
-                        vec![
-                            Value::Int(200, IntTy::U16),
-                            size(end),
-                            Value::Bool(chunked),
-                            word(length),
-                            size(0),
-                            size(0),
-                        ],
-                    ))
-                });
+                .map(|(chunked, length)| response(end, chunked, length))
+                .unwrap_or(Value::Option(None));
             cases.add(
                 "httparse::response",
                 vec![bytes(raw.as_bytes()), size(end)],
-                Value::Option(result),
+                result,
             );
         }
+    }
+    // Require a digit inside the header, including beyond the default spec depth.
+    for (padding, header) in [(0, 51), (461, 512), (462, 513), (1024, 1075)] {
+        let mut raw = format!(
+            "HTTP/1.1 200 OK\r\nX-Pad: {}\r\nContent-Length: 65536\r\n\r\n",
+            "A".repeat(padding)
+        )
+        .into_bytes();
+        assert_eq!(raw.len(), header);
+        raw.resize(header + 65_536, b'x');
+        cases.add(
+            "httparse::response",
+            vec![bytes(&raw), size(raw.len())],
+            response(header, false, 65_536),
+        );
     }
 }
 

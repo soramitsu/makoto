@@ -44,7 +44,7 @@ pub fn first_02_refinement_term(r: &RefineDef) -> Option<(Span, &'static str)> {
 /// Refuse every construct outside the 0.1 profile of Core (module documentation), with
 /// code [`E_PROFILE_01`]. `Ok` for every program the 0.1 front end produces.
 pub fn require_profile_01(p: &Program) -> Result<(), Vec<Diagnostic>> {
-    let mut g = Gate { v: V { p, diags: Vec::new() }, item: String::new() };
+    let mut g = Gate { v: V::new(p), item: String::new() };
     g.program();
     if g.v.diags.is_empty() {
         Ok(())

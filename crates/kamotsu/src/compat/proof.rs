@@ -1,6 +1,6 @@
 //! The native base and the definition table always come from the same program.
 
-use crate::native_proof::{self, Version};
+use crate::native_proof::{self, PackageVersion};
 use crate::package::Package;
 use crate::prove::{Generated, Outcome, SpecFnSite};
 use makoto_base::{Diagnostics, Digest};
@@ -105,7 +105,7 @@ impl Phase {
         crate::compiler::check_ledger(&generated).map_err(reason)?;
         let definitions = DefinitionBodies::from_program(p).map_err(|d| d.message)?;
         native_proof::check_definitions(&generated, &definitions).map_err(reason)?;
-        let base = native_proof::base(&generated, &native_proof::identity_of(Version::of(&generated)).kernel.build);
+        let base = native_proof::base(&generated, &native_proof::identity_of(PackageVersion::of(&generated)).kernel.build);
         Ok(Self { generated, base, definitions })
     }
 
@@ -118,13 +118,13 @@ impl Phase {
             return Err("comparison rows differ from emitted goals".into());
         }
         let spec_fns = p.spec_fns.iter().map(SpecFnSite::from).collect();
-        Self::new(p, Generated { obligations: ctx.obligations.clone(), bundle, spec_fns, store: Default::default() })
+        Self::new(p, Generated { closed_tests: None, obligations: ctx.obligations.clone(), bundle, spec_fns, store: Default::default() })
     }
 
     pub fn replay(&self, i: usize, bytes: &[u8]) -> Result<(), RowFailure> {
         let ob = self.generated.obligations.list.get(i)
             .ok_or_else(|| RowFailure::new(OpenReason::Rejected, "missing regenerated goal"))?;
-        let outcome = native_proof::replay(&self.definitions, &self.generated, self.base, i, bytes);
+        let outcome = native_proof::replay_evidence(&self.definitions, &self.generated, self.base, i, bytes);
         replayed(outcome, ob.depends_on.is_empty())
     }
 
@@ -138,7 +138,7 @@ impl Phase {
                 self.replay(i, &evidence).map_err(|e| e.detail)?;
                 Ok(evidence)
             }
-            Outcome::Open { diagnostic, .. } => Err(format!("{}: {}", Version::of(&self.generated).profile(), diagnostic.message)),
+            Outcome::Open { diagnostic, .. } => Err(format!("{}: {}", PackageVersion::of(&self.generated).profile(), diagnostic.message)),
         }
     }
 }

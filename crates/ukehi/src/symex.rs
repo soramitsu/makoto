@@ -80,6 +80,7 @@ pub(crate) struct Exec<'p> {
     pub this: This,
     next_version: Vec<u32>,
     pub drafts: Vec<Draft>,
+    pub case_bindings: BTreeMap<u32, BTreeMap<usize, Term>>,
     /// [0.2] The loops being executed, innermost last (ch. 04 §9.7).
     loops: Vec<LoopFrame>,
     /// [0.2] In a dispatch function `{fn#d}::call` (ch. 04 §9.5): the span of the statement
@@ -138,6 +139,7 @@ impl<'p> Exec<'p> {
             this,
             next_version: vec![0; locals.len()],
             drafts: Vec::new(),
+            case_bindings: BTreeMap::new(),
             loops: Vec::new(),
             dispatch_span: dispatch.then_some(None),
         }
@@ -2065,6 +2067,9 @@ impl<'p> Exec<'p> {
         let s = site.0;
         match k {
             GhostKind::Assert { prop, hint } => {
+                if matches!(self.this, This::Fn(id) if p.func(id).test) {
+                    self.case_bindings.insert(s, crate::contract_cases::bindings(prop, st));
+                }
                 let mut env = self.env(st);
                 self.wd_top(st, &mut env, prop, key)?;
                 let claim = self.prop_in(&env, false, prop)?;

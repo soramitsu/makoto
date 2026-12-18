@@ -635,7 +635,8 @@ Same-version edits are valid. `--subject NAME` compares the two pinned subgraphs
 at NAME. CONTROL selects the default certificate directory. Both sides must use the
 same Ukehi rule version or the result is `unknown`. Qualification, comparison and
 refutation use the installed native replay profile for that version, `makoto-linear/3`
-for Makoto 0.1 and `makoto-linear/4` for Makoto 0.2. The command leaves both proof
+for Makoto 0.1 and `makoto-linear/4` or the explicit closed-test profile
+`makoto-linear/5` for Makoto 0.2. The command leaves both proof
 locks and source selections intact.
 
 | Verdict | Required checks |
@@ -2096,6 +2097,14 @@ no obligation and are not evidence in an Ofuda.
   found (in 0.1 a syntactic one: a `false` clause, `p && !p`, or `p` together with `!p`);
   public functions without `ensures`; `assume` and `axiom` uses; unused variables and
   parameters; `uses` wider than needed; missing examples.
+  With `kamotsu lint --deny-division`, Harae also reports `H0007` for
+  integer division and remainder in executable Core, including helper and
+  dependency bodies. This source check covers all widths and constant
+  divisors before optimization. Specification and ghost expressions are
+  excluded. Like other lint findings, a violation gives exit status 1.
+  Use this option for packages that forbid these operations. Passing it
+  leaves timing behavior, including branches, memory access, intrinsics and
+  instructions introduced during compilation, unverified.
 
 ## 10. Diagnostics
 
@@ -2138,7 +2147,8 @@ This section amends §1 to §10 for 0.2 (ch. 09). Where it is silent, the 0.1 te
 
 ### 11.1 Manifest
 
-- `toolchain.makoto = "0.2.0"`. `proof_profile` accepts `makoto-linear/4` and `saniwa/0.2`.
+- `toolchain.makoto = "0.2.0"`. `proof_profile` accepts `makoto-linear/4`, the opt-in
+  [closed-test profile](A3-native-linear.md#6-closed-test-assertions) `makoto-linear/5` and `saniwa/0.2`.
   `kamotsu new` writes `makoto-linear/4`. Requesting a 0.1 profile from a 0.2 toolchain is
   refused (`O0920`). A 0.1 Ofuda is rebuilt with the 0.1 toolchain (D-193).
 - `[capabilities]` accepts `io alloc fs net time rand env thread`, each `true` or `false`.
@@ -2356,6 +2366,7 @@ loan rules). Layout, all trusted (ch. 00 §4):
 | `E0920`–`E0939` | ill-formed 0.2 Core: internal compiler errors (ch. 03 §6.3) |
 | `U0007` | Ukehi: an intrinsic record without a contract (replaces, under rules version 2, the whole-program `U0006`) |
 | `U0008` | Ukehi: a host intrinsic contract outside the permitted shapes H1–H6 (ch. 04 §9.12) |
+| `U0009` | Ukehi rejects an unsupported, invalid or unverified finite contract case (ch. 04 §9.14) |
 | `W0921` | Kamotsu: one generic item has more than 32 instances in a program (a warning about proof time only) |
 | `C0720`–`C0729` | back end: 128-bit integers unsupported by the recipe, host effects on a target without a host runtime, refused exports |
 | `O0920`–`O0939` | manifest, policy and Ofuda fields of 0.2 |

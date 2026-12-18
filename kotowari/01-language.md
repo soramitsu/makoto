@@ -721,8 +721,14 @@ keychain, and no certificate bundled with the toolchain or the program. The stor
 running program, as its peer and the clock are. It is not part of a build or of a plan
 digest, and whoever runs the program chooses it (ch. 05 §2.3, D-160).
 
+On Windows, an explicit `SSL_CERT_FILE` or `SSL_CERT_DIR` selects only
+the supplied PEM locations. The special `SSL_CERT_FILE` value
+`org.openssl.winstore:` selects Windows ROOT through OpenSSL instead.
+An explicit nonempty `ca_pem` always takes precedence.
+
 A caller can give an ordinary function a fresh
-zeroed mutable byte slice with `&mut scratch_bytes(CAPACITY)`. The capacity
+zeroed mutable byte slice with `&mut scratch_bytes(CAPACITY)`. The caller
+declares `uses io` in 0.1 and `uses alloc` in 0.2 (§8.11). The capacity
 is a positive compile-time `usize` constant of at most 67,108,864 bytes.
 Each such argument owns distinct heap storage until its callee returns,
 when the runtime releases it. Allocation failure terminates the native
@@ -1082,6 +1088,31 @@ trusted contracts are in `std::intrinsics` (D-181). `cap(v)` is the capacity vie
 
 `len()` applies to `Vec` as to slices.
 
+#### Finite contract cases (0.2)
+
+A total, non-generic free function may attach one set of input-guarded
+equations to its declaration. This extension of `Attr` takes a nonempty
+comma-separated list of string literals, with no trailing comma.
+For example, `#[contract_cases("(0) => (1)", "(1) => (2)")]` specifies
+two cases of a function that takes a single integer and returns an
+integer. Use the declaration in the specification when one exists.
+The right tuple includes the result and any mutable output values in
+parameter order. See [Appendix A3](A3-native-linear.md#finite-function-contracts)
+for data encodings, checking and limits.
+
+#### Pure contract models (0.2)
+
+A total, non-generic free function can instead declare
+`#[contract_model("sha256:…")]` with a single lowercase 64-digit
+hex digest. Put it on the specification declaration when one exists.
+The model fixes the computation of the result and all mutable outputs
+for every admissible input. The pin covers the transitive executable
+definition. Effects, test declarations, ghost parameters and a simultaneous
+`contract_cases` attribute are disallowed. A 0.1 dependency may carry
+this declaration for a linked 0.2 root. The proof requires rules 2. See
+[Appendix A3](A3-native-linear.md#pure-contract-models) for model identity,
+limits and the scope of caller reasoning.
+
 #### Errors conditional on allocation failure (0.2)
 
 In a specification, a total, non-generic free function returning
@@ -1132,7 +1163,7 @@ The effects of §5.1 marked future become available, except `ffi` and `hw`:
 | Effect | Meaning |
 | --- | --- |
 | `io` | console input and output only: `print_*`, `println`, `print_bytes`, `eprint_bytes`, `read_byte` |
-| `alloc` | heap allocation (the allocating intrinsics of §8.9, `Spawn`) |
+| `alloc` | heap allocation (`scratch_bytes` of §6.4, allocating intrinsics of §8.9, `Spawn`) |
 | `fs` | files and directories |
 | `net` | TCP and TLS |
 | `time` | clocks, sleeps and deadlines |
@@ -1183,6 +1214,7 @@ suspends only the calling task.
 | `os_net_close(handle)` | 0. The handle is invalid afterwards |
 | `os_tls_client(handle, host: &[u8], n: usize, ca_pem: &[u8], cert_pem: &[u8], key_pem: &[u8], alpn: &[u8], deadline_ms: u64)` | 0 after a TLS 1.3 handshake that verifies the peer's chain against `ca_pem` (the default store of §6.4 when empty) and its DNS name or IP address, presenting the client certificate chain and key when `cert_pem` is non-empty, and offering the ALPN wire-format list `alpn`. Failure closes the socket |
 | `os_tls_alpn(handle, out: &mut [u8])` | Length of the selected ALPN protocol, 0 for none |
+| `os_tls_server(handle, ca_pem: &[u8], cert_pem: &[u8], key_pem: &[u8], alpn: &[u8], deadline_ms: u64)` | 0 after a TLS 1.3 server handshake on a connected stream. A leaf-first PEM chain and matching unencrypted key are required. Nonempty roots require a client certificate that chains to those roots. A nonempty ALPN list requires a match in server preference order. A failed upgrade closes the stream |
 
 The `std::net` module provides a linear `TcpStream` with a private descriptor.
 `connect(host: &[u8], port: u16, timeout_ms: u32)` returns `Result<TcpStream, i64>`.
@@ -1198,7 +1230,8 @@ All three operations require `net`.
 never reused within a process, and are refused with `-EBADF` after close, when forged, or
 when of the wrong kind (D-183). A blocking call on a handle another task is blocked on
 returns `-EBUSY`. At most `[runtime] max_handles` handles are open at once (ch. 05
-§11.1). Further opens return `-EMFILE`. There is no TLS server (D-183).
+§11.1). Further opens return `-EMFILE`. A server upgrades the **accepted
+stream**, keeping the listening handle for the next connection (D-183).
 
 Every host operation has no precondition: the runtime checks its arguments and returns a
 negative code without writing anything when they are invalid. Its contract gives only a

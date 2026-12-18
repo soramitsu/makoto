@@ -631,7 +631,7 @@ index 87d19de..e152d54 100644
 +example payload_bytes([1u8; 32], [2u8; 32], b"A", 1, 50, [3u8; 32], [] => []) == None;
 +example payload_bytes([1u8; 32], [2u8; 32], b"A", 1, 50, [3u8; 32], [] => []) != Some(1);
 diff --git a/src/state_rows_query.mkt b/src/state_rows_query.mkt
-index 33948b7..d1a7eeb 100644
+index 33948b7..beb152b 100644
 --- a/src/state_rows_query.mkt
 +++ b/src/state_rows_query.mkt
 @@ -1,6 +1,10 @@
@@ -646,7 +646,7 @@ index 33948b7..d1a7eeb 100644
          decreases count - i
      {
          out[at + i] = data[i];
-@@ -9,6 +13,94 @@ fn copy_part(out: &mut [u8], at: usize, data: &[u8], count: usize) -> usize {
+@@ -9,6 +13,127 @@ fn copy_part(out: &mut [u8], at: usize, data: &[u8], count: usize) -> usize {
      at + i
  }
 
@@ -697,10 +697,13 @@ index 33948b7..d1a7eeb 100644
 +    start == used && at + 2 <= cap
 +}
 +
-+fn append_row(out: &mut [u8], at: usize, packed: &[u8], start: usize, mid: usize, end: usize, first: bool) -> usize
-+    requires start < mid && mid <= end && end <= packed.len()
-+    requires at + row_size(start as int, mid as int, end as int, first) <= out.len()
-+    ensures result == at + row_size(start as int, mid as int, end as int, first)
++fn write_row(
++    out: &mut [u8], at: usize, names: &[u8], start: usize, stop: usize,
++    keys: &[u8], mid: usize, end: usize, first: bool,
++) -> usize
++    requires start < stop && stop <= names.len() && mid <= end && end <= keys.len()
++    requires at + (if first { 25 } else { 26 }) + (stop - start) + 2 * (end - mid) <= out.len()
++    ensures result == at + (if first { 25 } else { 26 }) + (stop - start) + 2 * (end - mid)
 +{
 +    let open = b"{\"table\":\"";
 +    let middle = b"\",\"key_hex\":\"";
@@ -711,24 +714,25 @@ index 33948b7..d1a7eeb 100644
 +        out[pos] = 44;
 +        pos += 1;
 +    }
-+    assert pos + 25 + (mid - start) + 2 * (end - mid) <= out.len();
++    assert pos + 25 + (stop - start) + 2 * (end - mid) <= out.len();
 +    let table = copy_part(&mut out, pos, &open, open.len());
-+    assert table + (mid - start) + 15 + 2 * (end - mid) <= out.len();
++    assert table + (stop - start) + 15 + 2 * (end - mid) <= out.len();
 +    let mut j = start;
-+    while j < mid
-+        invariant start <= j && j <= mid
-+        decreases mid - j
++    while j < stop
++        invariant start <= j && j <= stop
++        decreases stop - j
 +    {
-+        out[table + (j - start)] = packed[j];
++        out[table + (j - start)] = names[j];
 +        j += 1;
 +    }
-+    let key = copy_part(&mut out, table + (mid - start), &middle, middle.len());
++    let key = copy_part(&mut out, table + (stop - start), &middle, middle.len());
 +    assert key + 2 * (end - mid) + 2 <= out.len();
++    j = mid;
 +    while j < end
 +        invariant mid <= j && j <= end
 +        decreases end - j
 +    {
-+        let b = packed[j];
++        let b = keys[j];
 +        let index = key + 2 * (j - mid);
 +        out[index] = hex[(b >> 4) as usize];
 +        out[index + 1] = hex[(b & 15) as usize];
@@ -738,10 +742,66 @@ index 33948b7..d1a7eeb 100644
 +    after
 +}
 +
++fn append_row(out: &mut [u8], at: usize, packed: &[u8], start: usize, mid: usize, end: usize, first: bool) -> usize
++    requires start < mid && mid <= end && end <= packed.len()
++    requires at + row_size(start as int, mid as int, end as int, first) <= out.len()
++    ensures result == at + row_size(start as int, mid as int, end as int, first)
++{
++    let after = write_row(&mut out, at, &packed, start, mid, &packed, mid, end, first);
++    after
++}
++
++fn valid_name(table: &[u8], n: usize) -> bool
++    requires n <= table.len()
++    ensures result == name_ok(table, n as int)
++{
++    let mut i: usize = 0;
++    while i < n
++        invariant i <= n
++        invariant forall |j in 0..i| name_byte(table[j])
++        decreases n - i
++    {
++        let c = table[i];
++        if !(c >= 65 && c <= 90 || c >= 97 && c <= 122 || c >= 48 && c <= 57 || c == 95 || c == 46) {
++            proof { invalid_name(table, n as int, i as int); }
++            return false;
++        }
++        i += 1;
++    }
++    true
++}
++
  pub fn selection(
      table: &[u8],
      table_len: usize,
-@@ -39,15 +131,19 @@ pub fn selection(
+@@ -23,31 +148,34 @@ pub fn selection(
+         || key_len > key.len() {
+         return None;
+     }
+-    let mut packed = [0u8; 4352];
+-    let end_table = copy_part(&mut packed, 0, &table, table_len);
+-    let end_key = copy_part(&mut packed, end_table, &key, key_len);
+-    let mut request = keyed_lookup::Requests {
+-        count: 1,
+-        table_ends: [0usize; 32],
+-        key_ends: [0usize; 32],
+-    };
+-    request.table_ends[0] = end_table;
+-    request.key_ends[0] = end_key;
+-    let encoded = selection_batch(&packed, end_key, &request, &mut out);
+-    encoded
++    // A single position needs no sorting check or intermediate packed buffer.
++    // The maximum is 36 + 256 + 2 * 4096 = 8484 bytes.
++    if 36 + table_len + 2 * key_len > out.len() || !valid_name(&table, table_len) {
++        return None;
++    }
++    let prefix = b"{\"rows\":[";
++    let finish = b"]}";
++    let at = copy_part(&mut out, 0, &prefix, prefix.len());
++    let tail = write_row(&mut out, at, &table, 0, table_len, &key, 0, key_len, true);
++    let used = copy_part(&mut out, tail, &finish, finish.len());
++    Some(used)
+ }
 
  // The checked runtime's SHA-256 update consumes whole slices; hash complete blocks
  // followed by the exact final bytes to exclude unused request buffer capacity.
@@ -762,7 +822,7 @@ index 33948b7..d1a7eeb 100644
              decreases 64 - i
          {
              block[i] = data[at + i];
-@@ -119,7 +215,8 @@ fn send(
+@@ -119,7 +247,8 @@ fn send(
      nonce: &[u8; 12],
      out: &mut [u8],
  ) -> Option<usize>
@@ -772,7 +832,7 @@ index 33948b7..d1a7eeb 100644
  {
      let base = b"/v1/ledger/state-proof/";
      let mut path = [0u8; 48];
-@@ -130,6 +227,7 @@ fn send(
+@@ -130,6 +259,7 @@ fn send(
              return None;
          }
      };
@@ -780,7 +840,7 @@ index 33948b7..d1a7eeb 100644
      let digest = body_digest(&entity, size);
      let mut message = [0u8; 256];
      let msg_len_result = canonical_get::post_message(
-@@ -196,66 +294,30 @@ pub fn selection_batch(
+@@ -196,66 +326,33 @@ pub fn selection_batch(
      request: &keyed_lookup::Requests,
      out: &mut [u8],
  ) -> Option<usize> {
@@ -855,13 +915,15 @@ index 33948b7..d1a7eeb 100644
 -            out[at + 1] = hex[(b & 15) as usize];
 -            at += 2;
 -            j += 1;
--        }
++        proof {
++            next_row(request, used as int, cap as int, i as int, request.count - i, start as int, at as int);
+         }
 -        at = copy_part(&mut out, at, &end_row, end_row.len());
 +        at = append_row(&mut out, at, &packed, start, mid, end, i == 0);
          start = end;
          i += 1;
      }
-@@ -277,7 +339,8 @@ fn prepare_batch(
+@@ -277,7 +374,8 @@ fn prepare_batch(
      out: &mut [u8],
      entity: &mut [u8],
  ) -> Option<usize>
@@ -871,11 +933,34 @@ index 33948b7..d1a7eeb 100644
  {
      if height < 2 || timestamp_ms == 0 || out.len() > 33554432 {
          return None;
+diff --git a/src/state_rows_query.proof.mkt b/src/state_rows_query.proof.mkt
+new file mode 100644
+index 0000000..854aefe
+--- /dev/null
++++ b/src/state_rows_query.proof.mkt
+@@ -0,0 +1,17 @@
++lemma next_row(request: keyed_lookup::Requests, used: int, cap: int,
++    i: int, left: int, start: int, at: int)
++    requires 0 <= i && 0 < left && i + left <= 32
++    requires rows_fit(request, used, cap, i, left, start, at)
++    ensures rows_fit(request, used, cap, i + 1, left - 1, request.key_ends[i] as int,
++        at + row_size(start, request.table_ends[i] as int, request.key_ends[i] as int, i == 0))
++{}
++
++lemma invalid_name(table: Seq<u8>, n: int, i: int)
++    requires 0 <= i < n <= table.len()
++    requires !name_byte(table[i])
++    ensures !name_ok(table, n)
++{
++    if name_ok(table, n) {
++        assert name_byte(table[i]);
++    }
++}
 diff --git a/src/state_rows_query.spec.mkt b/src/state_rows_query.spec.mkt
-index b9d46d8..056c5ed 100644
+index b9d46d8..ee83938 100644
 --- a/src/state_rows_query.spec.mkt
 +++ b/src/state_rows_query.spec.mkt
-@@ -1,3 +1,22 @@
+@@ -1,3 +1,39 @@
 +// A row contributes 25 bytes of punctuation, plus the table name and
 +// two hexadecimal digits per key byte. Keep two bytes for the final ]}.
 +spec fn row_size(start: int, mid: int, end: int, first: bool) -> int {
@@ -895,23 +980,41 @@ index b9d46d8..056c5ed 100644
 +    }
 +}
 +
++// The same table alphabet and byte ceilings as the packed batch reader.
++spec fn name_byte(c: u8) -> bool {
++    (65 <= c && c <= 90) || (97 <= c && c <= 122) || (48 <= c && c <= 57) || c == 95 || c == 46
++}
++
++spec fn name_ok(table: Seq<u8>, n: int) -> bool
++    requires 0 <= n <= table.len()
++{
++    forall |j in 0..n| name_byte(table[j])
++}
++
++spec fn single_fits(table: Seq<u8>, tn: int, key_size: int, kn: int, cap: int) -> bool {
++    1 <= tn <= 256 && tn <= table.len() && 0 <= kn <= 4096 && kn <= key_size
++        && 36 + tn + 2 * kn <= cap
++        && name_ok(table, tn)
++}
++
  /// Encode a stock single-position State lookup. An empty bare key selects a cell.
  pub fn selection(
      table: &[u8],
-@@ -5,7 +24,11 @@ pub fn selection(
+@@ -5,7 +41,12 @@ pub fn selection(
      key: &[u8],
      key_len: usize,
      out: &mut [u8],
 -) -> Option<usize>;
 +) -> Option<usize>
++    ensures (result != None) == single_fits(table, table_len as int, key.len(), key_len as int, out.len())
 +    ensures match result {
-+        Some(n) => n <= out.len() && n <= 65536,
++        Some(n) => n == 36 + table_len as int + 2 * key_len && n <= out.len() && n <= 65536,
 +        None => out == old(out),
 +    };
  /// Send a signed lookup to the stock current-cut State proof endpoint. The caller supplies
  /// a fresh 12-byte nonce, wall-clock milliseconds, and a response buffer up to 32 MiB.
  /// Authenticate the returned frame against the certified Global cut and exact row selector.
-@@ -23,7 +46,8 @@ pub fn fetch(
+@@ -23,7 +64,8 @@ pub fn fetch(
      nonce: &[u8; 12],
      out: &mut [u8],
  ) -> Option<usize>
@@ -921,7 +1024,7 @@ index b9d46d8..056c5ed 100644
 
  /// Encode a canonical 1–32-row Torii selection, at most 64 KiB, without writing on failure.
  pub fn selection_batch(
-@@ -31,7 +55,13 @@ pub fn selection_batch(
+@@ -31,7 +73,13 @@ pub fn selection_batch(
      used: usize,
      request: &keyed_lookup::Requests,
      out: &mut [u8],
@@ -936,7 +1039,7 @@ index b9d46d8..056c5ed 100644
  /// Send one bounded signed State proof request containing the complete independently chosen selection.
  pub fn fetch_batch(
      address: &[u8],
-@@ -46,4 +76,20 @@ pub fn fetch_batch(
+@@ -46,4 +94,20 @@ pub fn fetch_batch(
      nonce: &[u8; 12],
      out: &mut [u8],
  ) -> Option<usize>
@@ -959,7 +1062,7 @@ index b9d46d8..056c5ed 100644
 +example fetch_batch([], 0, [1u8; 32], [2u8; 32], 0, [97, 255], 2, ONE_ROW, 1, [3u8; 12], [] => []) == None;
 +example fetch_batch([], 0, [1u8; 32], [2u8; 32], 0, [97, 255], 2, ONE_ROW, 1, [3u8; 12], [] => []) != Some(1);
 diff --git a/src/torii_http.mkt b/src/torii_http.mkt
-index 3fbeee1..45a36fb 100644
+index 3fbeee1..00cdfa4 100644
 --- a/src/torii_http.mkt
 +++ b/src/torii_http.mkt
 @@ -1,112 +1,164 @@
@@ -1568,7 +1671,35 @@ index 3fbeee1..45a36fb 100644
      if closed == 0 { received } else { None }
  }
 
-@@ -801,7 +850,9 @@ pub fn block_subscription(height: u64, out: &mut [u8]) -> Option<usize> {
+@@ -792,16 +841,37 @@ pub fn block_subscription(height: u64, out: &mut [u8]) -> Option<usize> {
+     bytes[0] = 8;
+     let mut i: usize = 0;
+     while i < 8
++        invariant i <= 8
++        invariant bytes[0] == 8
++        invariant forall |j in 0..i| bytes[1 + j] == ((height >> ((8 * j) as u32)) as% u8)
+         decreases 8 - i
+     {
+         bytes[i + 1] = (height >> ((8 * i) as u32)) as% u8;
+         i += 1;
+     }
+     let n = frame::write_frame(&mut out, &schema, Layout::Compact, 8, &bytes, 9);
++    proof {
++        match n {
++            Some(e) => {
++                assert e == 49;
++                if height == 1 {
++                    assert bytes == [8u8, 1, 0, 0, 0, 0, 0, 0, 0];
++                    assert forall |j in 0..8| out[31 + j] == ((0x6eaad65d84da50cau64 >> ((j * 8) as u32)) as% u8);
++                }
++                assert frame::offset(Layout::Compact, 8) == 40;
++                assert frame::valid(out, 49, SUBSCRIPTION_ID, 8);
++                assert forall |j in 0..9| out[40 + j] == bytes[j];
++                assert forall |j in 0..8| out[41 + j] == bytes[1 + j];
++            },
++            None => {}
++        }
++    }
      n
  }
 
@@ -1579,7 +1710,7 @@ index 3fbeee1..45a36fb 100644
      StreamReply { state: s, code: code, used: used }
  }
 
-@@ -826,7 +877,8 @@ pub fn subscribed(stream: &BlockStream, height: u64) -> bool {
+@@ -826,7 +896,8 @@ pub fn subscribed(stream: &BlockStream, height: u64) -> bool {
  }
 
  fn discard(stream: &mut BlockStream) -> bool
@@ -1589,7 +1720,7 @@ index 3fbeee1..45a36fb 100644
  {
      let fd = stream.fd;
      stream.fd = -1;
-@@ -834,7 +886,7 @@ fn discard(stream: &mut BlockStream) -> bool
+@@ -834,7 +905,7 @@ fn discard(stream: &mut BlockStream) -> bool
      if fd < 0 {
          return true;
      }
@@ -1598,7 +1729,7 @@ index 3fbeee1..45a36fb 100644
      closed == 0
  }
 
-@@ -857,7 +909,7 @@ fn start_subscription(
+@@ -857,7 +928,7 @@ fn start_subscription(
      extra_len: usize,
      request_body: &[u8; 49],
  ) -> Option<StreamReply>
@@ -1607,7 +1738,7 @@ index 3fbeee1..45a36fb 100644
  {
      let network = stream_status(StreamState::Transport, 0, 0);
      let route = b"GET /v1/blocks/stream HTTP/1.1\r\nHost: ";
-@@ -868,10 +920,10 @@ fn start_subscription(
+@@ -868,10 +939,10 @@ fn start_subscription(
          return Some(network);
      }
      let deadline = now + 120000;
@@ -1622,7 +1753,7 @@ index 3fbeee1..45a36fb 100644
          return Some(network);
      }
      let opened = websocket::upgrade(fd, &protocol, deadline);
-@@ -925,7 +977,7 @@ pub fn open_blocks(
+@@ -925,7 +996,7 @@ pub fn open_blocks(
      }
      let refusal = start_subscription(fd, &address, &server, &extra, extra_len, &init);
      if refusal != None {
@@ -1631,6 +1762,32 @@ index 3fbeee1..45a36fb 100644
          return refusal;
      }
      stream.fd = fd;
+@@ -1044,6 +1115,25 @@ fn subscription_uses_the_stock_frame_and_rejects_zero_height() {
+     ];
+     let mut out = [0u8; 49];
+     let n = block_subscription(1, &mut out);
++    proof {
++        assert n == Some(49);
++        assert frame::valid(out, 49, SUBSCRIPTION_ID, 8);
++        assert frame::declared(out) == Layout::Compact;
++        assert out[0] == 78 && out[1] == 82 && out[2] == 84 && out[3] == 48;
++        assert out[4] == 0 && out[5] == 0 && out[22] == 0 && out[39] == 2;
++        assert forall |i in 0..16| out[6 + i] == SUBSCRIPTION_ID[i];
++        assert out[23] == 9 && out[30] == 0;
++        assert out[40] == 8 && out[41] == 1 && out[48] == 0;
++        assert out[31] == 0xca;
++        assert forall |i in 0..6| out[i] == original[i];
++        assert forall |i in 0..16| SUBSCRIPTION_ID[i] == original[6 + i];
++        assert forall |i in 6..22| out[i] == original[i];
++        assert out[22] == original[22];
++        assert forall |i in 23..31| out[i] == original[i];
++        assert forall |i in 31..39| out[i] == original[i];
++        assert forall |i in 39..49| out[i] == original[i];
++        assert forall |i in 0..49| out[i] == original[i];
++    }
+     assert n == Some(49) && out == original;
+     let empty = block_subscription(0, &mut out);
+     assert empty == None && out == original;
 diff --git a/src/torii_http.proof.mkt b/src/torii_http.proof.mkt
 new file mode 100644
 index 0000000..55dc773
@@ -1655,7 +1812,7 @@ index 0000000..55dc773
 +    ensures prior.update(width, data[first + width]) == host_bytes(data, first, width + 1)
 +{}
 diff --git a/src/torii_http.spec.mkt b/src/torii_http.spec.mkt
-index 3e010f9..72ea856 100644
+index 3e010f9..7790ca2 100644
 --- a/src/torii_http.spec.mkt
 +++ b/src/torii_http.spec.mkt
 @@ -1,7 +1,157 @@
@@ -1878,20 +2035,47 @@ index 3e010f9..72ea856 100644
 
  use payload::Layout;
  use websocket::State;
-@@ -109,7 +265,11 @@ pub struct StreamReply {
+@@ -108,8 +264,38 @@ pub struct StreamReply {
+     pub used: usize,
  }
 
++const SUBSCRIPTION_ID: [u8; 16] = [
++    0xefu8,
++    0xb0,
++    0x39,
++    0xbe,
++    0xc1,
++    0x91,
++    0xd6,
++    0x3d,
++    0x3b,
++    0xac,
++    0x6e,
++    0x7a,
++    0x08,
++    0x37,
++    0x35,
++    0x0b,
++];
++
  /// Encode the canonical Norito BlockSubscriptionRequest for an exact nonzero height.
 -pub fn block_subscription(height: u64, out: &mut [u8]) -> Option<usize>;
 +pub fn block_subscription(height: u64, out: &mut [u8]) -> Option<usize>
 +    ensures match result {
 +        Some(n) => height > 0 && n == 49 && n <= out.len(),
 +        None => out == old(out) && (height == 0 || out.len() < 49),
-+    };
++    }
++    ensures result != None ==> frame::valid(out, 49, SUBSCRIPTION_ID, 8) && frame::declared(out) == Layout::Compact
++    ensures result != None ==> forall |j in 0..8| out[23 + j] == ((9u64 >> ((j * 8) as u32)) as% u8)
++    // CRC64-XZ of the nine-byte genesis payload, in wire order.
++    ensures result != None && height == 1 ==> forall |j in 0..8|
++        out[31 + j] == ((0x6eaad65d84da50cau64 >> ((j * 8) as u32)) as% u8)
++    ensures result != None ==> out[40] == 8
++    ensures result != None ==> forall |j in 0..8| out[41 + j] == ((height >> ((8 * j) as u32)) as% u8);
 
  /// Read one original Norito BlockMessage from the account-signed stock block subscription.
  /// The caller signs GET /v1/blocks/stream and supplies its X-Iroha request headers.
-@@ -122,7 +282,8 @@ pub fn stream_block(
+@@ -122,7 +308,8 @@ pub fn stream_block(
      height: u64,
      out: &mut [u8],
  ) -> StreamReply
@@ -1901,7 +2085,7 @@ index 3e010f9..72ea856 100644
 
  /// One connection to an account-authorized stock Torii block subscription.
  pub struct BlockStream {
-@@ -131,10 +292,12 @@ pub struct BlockStream {
+@@ -131,10 +318,12 @@ pub struct BlockStream {
  }
 
  /// Create an unopened subscription. The caller closes it when its run ends.
@@ -1916,7 +2100,7 @@ index 3e010f9..72ea856 100644
 
  /// Open and subscribe at a nonzero height using headers signed for GET /v1/blocks/stream.
  /// Returns None when ready. On refusal the reply contains the original transport or server outcome.
-@@ -146,14 +309,55 @@ pub fn open_blocks(
+@@ -146,14 +335,55 @@ pub fn open_blocks(
      extra_len: usize,
      height: u64,
  ) -> Option<StreamReply>

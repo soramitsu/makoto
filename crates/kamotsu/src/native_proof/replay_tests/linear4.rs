@@ -10,7 +10,7 @@ pub(super) fn generated(p: &makoto_core::Program, rules: Rules) -> (Generated, D
     let obligations = ukehi::enumerate_with(p, rules).unwrap_or_else(|d| panic!("{d:#?}"));
     let bundle = ukehi::emit(p, &obligations).unwrap_or_else(|d| panic!("{d:#?}"));
     let spec_fns = p.spec_fns.iter().map(prove::SpecFnSite::from).collect();
-    let g = Generated { obligations, bundle, store: Default::default(), spec_fns };
+    let g = Generated { closed_tests: None, obligations, bundle, store: Default::default(), spec_fns };
     check_definitions(&g, &definitions).unwrap();
     (g, definitions)
 }

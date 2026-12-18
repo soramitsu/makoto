@@ -89,13 +89,34 @@ impl Reporter {
 
     /// Chapter 05 §11.5. Call only after publication or full acceptance, with
     /// the fields derived locally from the checked program and the recipe.
-    pub(crate) fn services_assurance(&self, certificate: &ofuda::ofuda::Ofuda) {
+    pub(crate) fn services_assurance(&self, certificate: &ofuda::ofuda::Ofuda, program: &makoto_core::Program) {
         let Some(services) = &certificate.services else { return };
         self.status("Kotowari", format!(
             "{} checked against its specification at stage {} under the trusted base and assumptions recorded in the Ofuda.",
             certificate.package.name, certificate.stage.as_str(),
         ));
-        self.status("Kotowari", "The trusted base includes the front end, monomorphiser, closure conversion, drop elaboration, Ukehi rules 2, proof checker and intrinsic contracts.");
+        self.status("Kotowari", format!(
+            "The trusted base includes the front end, monomorphiser, closure conversion, drop elaboration, Ukehi rules {}, proof checker and intrinsic contracts.",
+            certificate.toolchain.ukehi_rules,
+        ));
+        if certificate.toolchain.saniwa_profile == crate::native_proof::PROFILE_5 {
+            self.status("Kotowari", "Closed test assertions also trust the Core interpreter and specification evaluator.");
+        }
+        let models = program.fns.iter().filter(|f|
+            matches!(f.contract_cases.as_slice(), [pin] if pin.starts_with("model:"))
+        ).count();
+        if models > 0 {
+            self.status("Kotowari", format!(
+                "Checked {models} pure contract models by definition identity. Their use also trusts Core normalization, the interpreter, contract propagation and ground evaluation."
+            ));
+        }
+        let equations = program.fns.iter().map(|f| f.contract_cases.len()).sum::<usize>() - models;
+        if equations > 0 {
+            let functions = program.fns.iter().filter(|f| !f.contract_cases.is_empty()).count() - models;
+            self.status("Kotowari", format!(
+                "Finite contracts checked {equations} equations on {functions} functions. They also trust the Core interpreter, contract propagation and ground evaluator."
+            ));
+        }
         if let Some(runtime) = &services.runtime {
             let ids: Vec<_> = runtime.components.iter().map(|c| c.id.as_str()).collect();
             if !ids.is_empty() {

@@ -4,12 +4,23 @@
 //! Wording follows ch. 00 §3: Ukehi's goals are *generated*; whether one is proved is decided
 //! by Saniwa and supplied by the caller.
 
-use crate::emit::{goal_block, LeanBundle};
+use crate::emit::{goal_block, GoalName, LeanBundle};
 use crate::model::*;
 use crate::term::{term_text, Term};
+use crate::CLOSED_TEST_RULE_VERSION;
 use makoto_base::{Digest, SourceMap, Span};
 use makoto_core::Program;
 use serde_json::{json, Value};
+
+/// Only profiled assertions have a different statement from the original
+/// Lean definition. All other rows retain their modular statement and digest.
+fn modular_alternative(bundle: &LeanBundle, index: usize) -> Option<&GoalName> {
+    if !bundle.closed_test_rules {
+        return None;
+    }
+    let goal = bundle.goal_names.get(index)?;
+    bundle.names.goals.get(index).filter(|old| old.id == goal.id && old.statement != goal.statement)
+}
 
 /// A source location as `path:line:col`, `path@byte` without a source map, or `null`.
 pub fn location(p: &Program, sources: Option<&SourceMap>, span: Span) -> Option<String> {
@@ -53,8 +64,17 @@ pub fn explain(p: &Program, obs: &Obligations, bundle: &LeanBundle, id: &str, so
             out.push_str(&format!("    {name}: {origin}\n"));
         }
     }
-    out.push_str(&format!("  generated goal {} (digest {}):\n", g.lean_name, g.digest));
-    for line in goal_block(g).lines() {
+    let lean = if let Some(original) = modular_alternative(bundle, n - 1) {
+        out.push_str(&format!("  closed-test goal under Ukehi rules {CLOSED_TEST_RULE_VERSION} (digest {})\n", g.digest));
+        out.push_str("    Prove the modular statement below or reduce the complete test to a normal return\n");
+        out.push_str("    with this assertion true at every visit, including any repeated loop visits.\n");
+        out.push_str(&format!("  modular goal {} (digest {})\n", original.lean_name, original.digest));
+        original
+    } else {
+        out.push_str(&format!("  generated goal {} (digest {}):\n", g.lean_name, g.digest));
+        g
+    };
+    for line in goal_block(lean).lines() {
         out.push_str("    ");
         out.push_str(line);
         out.push('\n');
@@ -174,7 +194,7 @@ pub fn ai_request(
         .collect();
     let item_span = item_span(p, o);
     let source = sources.and_then(|sm| marked_source(sm, item_span, o.span));
-    Some(json!({
+    let mut request = json!({
         "protocol": "makoto.ai_request.v0",
         "obligation": {
             "id": o.id,
@@ -205,7 +225,18 @@ pub fn ai_request(
             "ukehi_rules": obs.rules.number(),
             "assume_or_axiom_allowed": false,
         },
-    }))
+    });
+    if let Some(original) = modular_alternative(bundle, n - 1) {
+        request["rules"]["ukehi_rules"] = json!(CLOSED_TEST_RULE_VERSION);
+        request["goal"]["lean_name"] = Value::Null;
+        request["goal"]["modular"] = json!({
+            "lean_name": original.lean_name,
+            "statement": original.statement,
+            "goal_digest": original.digest,
+            "ukehi_rules": bundle.rules.number(),
+        });
+    }
+    Some(request)
 }
 
 /// Why an obligation is open (ch. 04 §1.2).
@@ -266,7 +297,7 @@ pub fn proof_report(p: &Program, obs: &Obligations, bundle: &LeanBundle, verdict
                 units.push((o.item.clone(), o.item_kind, c));
             }
         }
-        rows.push(json!({
+        let mut row = json!({
             "id": o.id,
             "kind": o.class.as_str(),
             "family": o.class.family().as_str(),
@@ -278,7 +309,16 @@ pub fn proof_report(p: &Program, obs: &Obligations, bundle: &LeanBundle, verdict
             "evidence": evidence,
             "axioms": axioms,
             "assumptions": o.depends_on,
-        }));
+        });
+        if bundle.closed_test_rules {
+            if let Some(original) = modular_alternative(bundle, k) {
+                row["ukehi_rules"] = json!(CLOSED_TEST_RULE_VERSION);
+                row["modular_goal_digest"] = json!(original.digest);
+            } else {
+                row["ukehi_rules"] = json!(bundle.rules.number());
+            }
+        }
+        rows.push(row);
     }
     let counts = |c: &[u64; 4]| json!({ "proved": c[0], "assumed": c[1], "open": c[2], "refuted": c[3], "total": c.iter().sum::<u64>() });
     json!({
@@ -288,7 +328,7 @@ pub fn proof_report(p: &Program, obs: &Obligations, bundle: &LeanBundle, verdict
         "checkers": [{
             "name": "ukehi",
             "role": "generated goals",
-            "rules": bundle.rules.number(),
+            "rules": if bundle.closed_test_rules { CLOSED_TEST_RULE_VERSION } else { bundle.rules.number() },
             "prelude": bundle.prelude_digest.to_string(),
             "definitions": bundle.definitions_digest.to_string(),
         }],

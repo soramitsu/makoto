@@ -171,10 +171,10 @@ def measure(root, out):
         mixes.write(folder / "manifest.json", manifest(folder, order, source, host))
 
 
-def statistics(folder):
+def statistics(folder, *, seen=None):
     # The original reader validates the pinned 112 snapshots and run log.
     # Preserve the CSV as written, then label both Makoto arms explicitly.
-    rows = mixes.summarize(folder, SAMPLES)
+    rows = mixes.summarize(folder, SAMPLES, seen=seen)
     details = paired_stats.analyze(folder / "trials.csv", SAMPLES)
     slow = {name: dict(count=0, grouped=0, both=0, either=0) for name in mixes.MIXES}
     with (folder / "trials.csv").open(newline="") as f:
@@ -208,6 +208,7 @@ def statistics(folder):
 def check(root, out):
     source = inputs(root)
     seen, cpus, runs, missed = set(), set(), {}, []
+    blocks = set()
     for order in ORDERS:
         folder = out / order
         path = folder / "manifest.json"
@@ -219,7 +220,7 @@ def check(root, out):
         require(raw not in seen, "repeated trial stream")
         seen.add(raw)
         cpus.add(host["cpu"])
-        data, losses = statistics(folder)
+        data, losses = statistics(folder, seen=blocks)
         runs[order] = {"manifest": digest(path), "trials": raw, "mixes": data,
                        "load": [host["before"][0], host["after"][0]]}
         missed.extend(f"{order}/{mix}" for mix in losses)

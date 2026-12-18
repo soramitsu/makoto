@@ -26,7 +26,8 @@ class Remaining(unittest.TestCase):
             (folder / "src").mkdir(parents=True)
             dep = '[dependencies]\ncodec = {path="../codec"}\n' if name == "iroha" else ""
             (folder / "Kamotsu.toml").write_text(
-                f'[package]\nname="{name}"\n[library]\nmodules=["{name}"]\n{dep}')
+                f'[package]\nname="{name}"\n[library]\nmodules=["{name}"]\n{dep}'
+                '[toolchain]\nmakoto = "0.2.0"\nproof_profile = "makoto-linear/4"\n')
             (folder / f"src/{name}.mkt").write_text("fn f() {\n}\n")
         self.rows = [
             ["iroha", "root", "function", "src/codec.mkt:2:1", "precondition",
@@ -69,12 +70,58 @@ class Remaining(unittest.TestCase):
         ])
         self.assertEqual(list(remaining.reason_table({"iroha": []})), [])
 
+    def test_overlap_counts_ids_once_and_distinguishes_changed_goals_and_reasons(self):
+        def goal(key, digest="same", reason="limit", kind="assert"):
+            return {"id": key, "class": kind, "goal_digest": digest, "open_reason": reason}
+
+        trials = {
+            "iroha_config": [goal("all")],
+            "iroha": [goal("pair"), goal("all"), goal("client"), goal("same")],
+            "iroha_p2p": [goal("all", "new"), goal("same"), goal("pair", kind="bounds", reason="other")],
+        }
+        lines = list(remaining.overlap_table(trials))
+        self.assertIn("8 open entries contain **4 distinct IDs**", lines[1])
+        self.assertEqual(lines[4:], [
+            "| iroha_config, iroha, iroha_p2p | 1 | 1 | 0 |",
+            "| iroha, iroha_p2p | 2 | 1 | 1 |",
+            "| iroha | 1 | 0 | 0 |",
+        ])
+        self.assertEqual(list(remaining.overlap_table({"iroha": trials["iroha"]})), [])
+        self.assertEqual(list(remaining.overlap_table({"iroha": [], "iroha_p2p": []})), [])
+
+    def test_distinct_classes_keep_shared_ids_and_count_affected_tests_once(self):
+        rows = [
+            {"id": "m::a#s1.assert.1", "class": "assert", "kind": "test"},
+            {"id": "m::a#s2.overflow.1", "class": "overflow", "kind": "test"},
+            {"id": "m::b#s1.assert.1", "class": "assert", "kind": "test"},
+        ]
+        lines = remaining.markdown({"iroha": rows}, self.output)
+        self.assertIn("| iroha | 3 | 3 | 2 | 0 | 0 |", lines)
+        trials = {"iroha": rows, "iroha_p2p": [rows[0], rows[1] | {"class": "bounds"}]}
+        self.assertEqual(list(remaining.class_table(trials))[3:], [
+            "| assert | 2 |", "| bounds, overflow | 1 |",
+        ])
+        self.assertEqual(list(remaining.class_table({"iroha": []})), [])
+
     def test_generated_and_cross_module_locations(self):
         result = self.render(self.rows)
-        self.assertIn("| iroha | 3 | 1 | 2 | 1 |", result)
+        self.assertIn("| iroha | 3 | 1 | 1 | 2 | 1 |", result)
         self.assertIn("(../trial%20%231/codec/src/codec.mkt#L2)", result)
         self.assertIn("| generated | 1 | 1 | 1 spec_wf | codec::g |", result)
         self.assertIn("#L1) | 1 | 1 | 1 assert | codec::f |", result)
+
+    def test_profiled_test_report_requires_matching_root_and_reports_its_profile(self):
+        self.render(self.rows)
+        profile = "makoto-linear/5"
+        with self.assertRaisesRegex(ValueError, "Expected makoto-linear/5"):
+            remaining.read_goals([self.export], self.table, profile=profile)
+        manifest = self.export / "iroha/Kamotsu.toml"
+        manifest.write_text(manifest.read_text().replace("makoto-linear/4", profile))
+        self.coverage.update(source_tree=inventory(self.export)[2], profile=profile)
+        self.coverage_path.write_text(json.dumps(self.coverage))
+        trials = remaining.read_goals([self.export], self.table, profile=profile)
+        text = "\n".join(remaining.markdown(trials, self.output, profile=profile))
+        self.assertIn("Proof profile `makoto-linear/5`", text)
 
     def test_only_the_ordered_complete_inventory_is_accepted(self):
         for rows in (self.rows[::-1], self.rows[:-1], self.rows + self.rows):
@@ -111,7 +158,7 @@ class Remaining(unittest.TestCase):
         for goal in self.coverage["obligations"]:
             goal.update(replayed=True, open_reason=None, translation="direct", evidence_profile="makoto-linear/4")
         self.coverage_path.write_text(json.dumps(self.coverage))
-        self.assertIn("| iroha | 0 | 0 | 0 | 0 |", self.render([]))
+        self.assertIn("| iroha | 0 | 0 | 0 | 0 | 0 |", self.render([]))
 
 
 if __name__ == "__main__":

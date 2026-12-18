@@ -226,22 +226,55 @@ index 2b6be8b..484c1a7 100644
 +]);
 +example definition([], Span { start: 0, end: 0 }) != Some([0u8; 16]);
 diff --git a/src/block_entries.mkt b/src/block_entries.mkt
-index 73e33c1..1fb680e 100644
+index 73e33c1..c3dd5b0 100644
 --- a/src/block_entries.mkt
 +++ b/src/block_entries.mkt
-@@ -100,7 +100,10 @@ fn length(e: &mut Entries, byte: u8) -> bool {
+@@ -38,7 +38,9 @@ fn complete(e: &mut Entries) -> bool {
 
- fn consume(e: &mut Entries, byte: u8) -> bool {
+ // Every nested length is bounded by the enclosing entry. The enum body
+ // and absent multisignature option must each exhaust their parent.
+-fn length(e: &mut Entries, byte: u8) -> bool {
++fn length(e: &mut Entries, byte: u8) -> bool
++    ensures old(e).part == Part::ItemLength && old(e).count == 0 && byte < 128 ==> !result
++{
+     if e.used >= 10 {
+         return false;
+     }
+@@ -98,9 +100,31 @@ fn length(e: &mut Entries, byte: u8) -> bool {
+     true
+ }
+
+-fn consume(e: &mut Entries, byte: u8) -> bool {
++// Compact sequences still use an eight-byte little-endian count.
++// A zero digit leaves all lower bytes unchanged.
++fn count_digit(count: u64, index: usize, byte: u8) -> u64
++    requires index < 8
++    ensures byte == 0 ==> result == count
++{
++    if byte == 0 {
++        return count;
++    }
++    count | ((byte as u64) <<% ((index * 8) as u32))
++}
++
++fn consume(e: &mut Entries, byte: u8) -> bool
++    ensures old(e).part == Part::Count && old(e).used < 8 ==>
++        result && e.tree == old(e).tree
++            && (byte == 0 ==> e.count == old(e).count)
++            && (if old(e).used == 7 { e.part == Part::ItemLength && e.used == 0 }
++                else { e.part == Part::Count && e.used == old(e).used + 1 })
++    ensures old(e).part == Part::ItemLength && old(e).count == 0 && byte < 128 ==> !result
++{
      if e.part == Part::Count {
 -        e.count |= (byte as u64) << ((e.used * 8) as u32);
 +        if e.used >= 8 {
 +            return false;
 +        }
-+        e.count |= (byte as u64) <<% ((e.used * 8) as u32);
++        e.count = count_digit(e.count, e.used, byte);
          e.used += 1;
          if e.used == 8 {
              e.used = 0;
-@@ -139,6 +142,9 @@ fn consume(e: &mut Entries, byte: u8) -> bool {
+@@ -139,6 +163,9 @@ fn consume(e: &mut Entries, byte: u8) -> bool {
              return false;
          }
          if e.part == Part::Signature {
@@ -251,11 +284,21 @@ index 73e33c1..1fb680e 100644
              e.signature[138 - (e.span as usize)] = byte;
          } else if e.part == Part::Payload {
              let ok = signed_payload::push(&mut e.signed, byte);
+@@ -188,6 +215,9 @@ fn empty_and_partial_counts() {
+     let mut i: usize = 0;
+     while i < 8
+         invariant i <= 8
++        invariant !entries.failed && entries.count == 0 && entries.tree == iroha_merkle::empty_frontier()
++        invariant if i < 8 { entries.part == Part::Count && entries.used == i }
++            else { entries.part == Part::ItemLength && entries.used == 0 }
+         decreases 8 - i
+     {
+         let incomplete = matches_root(&entries, None);
 diff --git a/src/block_entries.spec.mkt b/src/block_entries.spec.mkt
-index ddd2823..0ca0840 100644
+index ddd2823..40e27b9 100644
 --- a/src/block_entries.spec.mkt
 +++ b/src/block_entries.spec.mkt
-@@ -33,8 +33,52 @@ pub struct Entries {
+@@ -33,8 +33,60 @@ pub struct Entries {
      failed: bool,
  }
 
@@ -263,14 +306,22 @@ index ddd2823..0ca0840 100644
 -pub fn push(entries: &mut Entries, byte: u8) -> bool;
 +pub fn start(deployment: Deployment) -> Entries
 +    ensures result.deployment == deployment && !result.failed && result.part == Part::Count
-+        && result.count == 0 && result.used == 0 && result.left == 0 && result.span == 0;
++        && result.tree == iroha_merkle::empty_frontier() && result.count == 0 && result.used == 0 && result.left == 0 && result.span == 0;
 +pub fn push(entries: &mut Entries, byte: u8) -> bool
++    ensures !old(entries).failed && old(entries).part == Part::Count && old(entries).used < 8 ==>
++        result && entries.tree == old(entries).tree
++            && (byte == 0 ==> entries.count == old(entries).count)
++            && (if old(entries).used == 7 { entries.part == Part::ItemLength && entries.used == 0 }
++                else { entries.part == Part::Count && entries.used == old(entries).used + 1 })
++    ensures old(entries).part == Part::ItemLength && old(entries).count == 0 && byte < 128 ==> !result
 +    ensures result == !entries.failed
 +    ensures old(entries).failed ==> entries == old(entries);
 
  /// Require exact exhaustion and equality to the optional header commitment.
 -pub fn matches_root(entries: &Entries, expected: Option<[u8; 32]>) -> bool;
 +pub fn matches_root(entries: &Entries, expected: Option<[u8; 32]>) -> bool
++    ensures expected == None && entries.tree == iroha_merkle::empty_frontier() && !entries.failed && entries.part == Part::ItemLength
++        && entries.used == 0 && entries.count == 0 ==> result
 +    ensures result ==> !entries.failed && entries.part == Part::ItemLength
 +        && entries.used == 0 && entries.count == 0;
 +
@@ -312,10 +363,39 @@ index ddd2823..0ca0840 100644
 +example matches_root(counting(DEPLOYMENT, Part::ItemLength, 0, 0, false), None) == true;
 +example matches_root(counting(DEPLOYMENT, Part::Count, 0, 7, false), None) != true;
 diff --git a/src/block_header.mkt b/src/block_header.mkt
-index 2868474..4ac1d7c 100644
+index 2868474..6a145b0 100644
 --- a/src/block_header.mkt
 +++ b/src/block_header.mkt
-@@ -147,13 +147,18 @@ pub fn decode(data: &[u8], used: usize) -> Option<Identity> {
+@@ -2,7 +2,27 @@ use payload::Layout;
+
+ // The digest contains optional byte arrays (each byte has a field prefix)
+ // and three optional u32s. These arrays are not Iroha marked hashes.
+-fn confidential(data: &[u8], start: usize, end: usize) -> bool {
++fn confidential(data: &[u8], start: usize, end: usize) -> bool
++    ensures result ==> start + 10 <= end <= data.len()
++    ensures start + 10 == end && end <= data.len() ==>
++        (result == (data[start + 0] == 1 && data[start + 1] == 0 &&
++            data[start + 2] == 1 && data[start + 3] == 0 &&
++            data[start + 4] == 1 && data[start + 5] == 0 &&
++            data[start + 6] == 1 && data[start + 7] == 0 &&
++            data[start + 8] == 1 && data[start + 9] == 0))
++{
++    // Each field needs a compact length and an option tag. At the
++    // minimum width all five options must be absent.
++    if end > data.len() || start > end || end - start < 10 {
++        return false;
++    }
++    if end - start == 10 {
++        return data[start + 0] == 1 && data[start + 1] == 0 &&
++            data[start + 2] == 1 && data[start + 3] == 0 &&
++            data[start + 4] == 1 && data[start + 5] == 0 &&
++            data[start + 6] == 1 && data[start + 7] == 0 &&
++            data[start + 8] == 1 && data[start + 9] == 0;
++    }
+     let mut at = start;
+     let mut i: usize = 0;
+     while i < 5
+@@ -147,13 +167,18 @@ pub fn decode(data: &[u8], used: usize) -> Option<Identity> {
      i = 0;
      while i < 12
          invariant i <= 12
@@ -373,10 +453,48 @@ index 5217f3c..ec9d391 100644
 +example decode(GENESIS_HEADER, 45) == Some(GENESIS);
 +example decode(GENESIS_HEADER, 46) != Some(GENESIS);
 diff --git a/src/block_wire.mkt b/src/block_wire.mkt
-index 062f199..46d875c 100644
+index 062f199..972a459 100644
 --- a/src/block_wire.mkt
 +++ b/src/block_wire.mkt
-@@ -111,7 +111,10 @@ fn length_byte(d: &mut Decoder, byte: u8) -> bool {
+@@ -48,7 +48,15 @@ pub fn remaining(d: &Decoder) -> usize {
+
+ // A present option consists of tag one, the canonical length, and exactly
+ // that many bytes. Eleven retained bytes cover the tag and any u64 length.
+-fn option_matches(prefix: &[u8; 11], length: usize) -> bool {
++fn option_matches(prefix: &[u8; 11], length: usize) -> bool
++    ensures prefix[0] == 0 ==> (result == (length == 1))
++    ensures result ==> length > 0 && prefix[0] <= 1
++    ensures prefix[0] == 1 && result ==> length >= 2 && (prefix[1] < 128 || length >= 3)
++    ensures prefix[0] == 1 && length >= 2 && prefix[1] < 128
++        ==> result == (length == 2 + prefix[1] as int)
++    ensures prefix[0] == 1 && length >= 3 && prefix[1] >= 128 && prefix[2] < 128
++        ==> result == (prefix[2] != 0 && length == 3 + (prefix[1] as int - 128) + 128 * prefix[2] as int)
++{
+     if length == 0 {
+         return false;
+     }
+@@ -58,6 +66,20 @@ fn option_matches(prefix: &[u8; 11], length: usize) -> bool {
+     if prefix[0] != 1 {
+         return false;
+     }
++    // A terminal group always has its high bit clear. Decode the one-
++    // and two-group forms directly, ruling out a redundant high zero.
++    if length < 2 {
++        return false;
++    }
++    if prefix[1] < 128 {
++        return length == 2 + prefix[1] as usize;
++    }
++    if length < 3 || prefix[2] == 0 {
++        return false;
++    }
++    if prefix[2] < 128 {
++        return length == 3 + (prefix[1] as usize - 128) + 128 * prefix[2] as usize;
++    }
+     let end = if length < 11 { length } else { 11 };
+     match payload::read_length(&prefix, 1, end, Layout::Compact) {
+         Some(w) => w.value == (length - w.next) as u64,
+@@ -111,7 +133,10 @@ fn length_byte(d: &mut Decoder, byte: u8) -> bool {
 
  // These four fields commit directly to HashOf::new of the present value.
  // DA commitments and pin intents have separate versioned tree projections.
@@ -388,7 +506,7 @@ index 062f199..46d875c 100644
      if field == 5 {
          return 3;
      }
-@@ -195,6 +198,9 @@ fn matches_bundle(d: &Decoder, index: usize) -> bool {
+@@ -195,6 +220,9 @@ fn matches_bundle(d: &Decoder, index: usize) -> bool {
 
  fn body_byte(d: &mut Decoder, byte: u8) -> bool {
      if d.field == 2 {
@@ -398,7 +516,7 @@ index 062f199..46d875c 100644
          d.header[d.position] = byte;
      }
      if d.field == 3 {
-@@ -213,6 +219,9 @@ fn body_byte(d: &mut Decoder, byte: u8) -> bool {
+@@ -213,6 +241,9 @@ fn body_byte(d: &mut Decoder, byte: u8) -> bool {
      if d.field >= 4 && d.position < 11 {
          d.prefix[d.position] = byte;
      }
@@ -408,7 +526,7 @@ index 062f199..46d875c 100644
      d.position += 1;
      if d.position != d.length {
          return true;
-@@ -226,6 +235,9 @@ fn body_byte(d: &mut Decoder, byte: u8) -> bool {
+@@ -226,6 +257,9 @@ fn body_byte(d: &mut Decoder, byte: u8) -> bool {
      if d.field == 9 && d.left != d.after_payload {
          return false;
      }
@@ -495,10 +613,53 @@ index 7f37bc6..05464d9 100644
 +example finish(pending(1, false)) == None;
 +example finish(pending(0, true)) != Some(MISSING);
 diff --git a/src/certified_outputs.mkt b/src/certified_outputs.mkt
-index 9fad179..df3762b 100644
+index 9fad179..990973d 100644
 --- a/src/certified_outputs.mkt
 +++ b/src/certified_outputs.mkt
-@@ -171,7 +171,7 @@ fn commitment(data: &[u8], span: Span, height: u64, expected: &[u8; 32]) -> Opti
+@@ -28,7 +28,13 @@ struct Executed {
+     block_result: Span,
+ }
+
+-fn some_value(data: &[u8], span: Span) -> Option<Span> {
++fn some_value(data: &[u8], span: Span) -> Option<Span>
++    ensures match result {
++        Some(s) => span.start < s.start <= s.end && s.end == span.end
++            && s.end <= data.len() && data[span.start] == 1,
++        None => true,
++    }
++{
+     match payload::read_option(&data, span.start, span.end, Layout::Compact) {
+         Some(v) => if v.tag == 1 && v.end == span.end {
+             Some(Span { start: v.start, end: v.end })
+@@ -39,7 +45,9 @@ fn some_value(data: &[u8], span: Span) -> Option<Span> {
+     }
+ }
+
+-fn hash_at(data: &[u8], s: Span) -> Option<[u8; 32]> {
++fn hash_at(data: &[u8], s: Span) -> Option<[u8; 32]>
++    ensures (result != None) == (s.start + 32 == s.end && s.end <= data.len())
++{
+     if s.start > s.end || s.end > data.len() || s.end - s.start != 32 {
+         return None;
+     }
+@@ -56,7 +64,15 @@ fn hash_at(data: &[u8], s: Span) -> Option<[u8; 32]> {
+
+ // A typed Merkle commitment is absent for zero leaves. A present root is marked
+ // and has a nonzero count. Hash and count use the canonical Rust struct shape.
+-fn leaves(data: &[u8], s: Span) -> Option<Leaves> {
++fn leaves(data: &[u8], s: Span) -> Option<Leaves>
++    ensures s.start + 1 == s.end && s.end <= data.len() && data[s.start] == 0
++        ==> result == Some(Leaves { count: 0, root: [0u8; 32] })
++    ensures match result {
++        Some(v) => (if v.count == 0 { s.start + 1 == s.end && v.root == [0u8; 32] }
++            else { s.start + 43 <= s.end && (v.root[31] & 1) == 1 }) && s.end <= data.len(),
++        None => true,
++    }
++{
+     if word(&data, s, 1) == Some(0) {
+         return Some(Leaves { count: 0, root: [0u8; 32] });
+     }
+@@ -171,7 +187,7 @@ fn commitment(data: &[u8], span: Span, height: u64, expected: &[u8; 32]) -> Opti
  // length/CRC of the certificate-free frame. Preserve the original signature,
  // payload and result fields. The last field encodes None as compact [1,0].
  fn same_executed_wire(data: &[u8], end: usize, execution: &Commitment) -> bool {
@@ -507,7 +668,7 @@ index 9fad179..df3762b 100644
          return false;
      }
      let mut crc: u64 = 0;
-@@ -197,31 +197,21 @@ fn same_executed_wire(data: &[u8], end: usize, execution: &Commitment) -> bool {
+@@ -197,31 +213,21 @@ fn same_executed_wire(data: &[u8], end: usize, execution: &Commitment) -> bool {
          return false;
      }
      let mut state = blake2::start();
@@ -544,60 +705,114 @@ index 9fad179..df3762b 100644
 
 -fn authenticate(data: &[u8], used: usize, height: u64, expected: &[u8; 32]) -> Option<Executed> {
 +fn authenticate(data: &[u8], used: usize, height: u64, expected: &[u8; 32]) -> Option<Executed>
-+    ensures result != None ==> 41 <= used <= data.len()
++    ensures result != None ==> 45 <= used <= data.len()
 +{
      let body = match compact_record::signed_block(&data, used) {
          Some(v) => v,
          None => {
-@@ -522,7 +512,9 @@ fn check_rows(
+@@ -442,17 +448,25 @@ pub fn verify_transfer_receipts(
+     found
+ }
+
+-fn selected(keys: &[u8], accounts: usize, key: [u8; 32]) -> bool {
++fn selected(keys: &[u8], accounts: usize, key: [u8; 32]) -> bool
++    ensures result == (accounts <= 128 && accounts * 32 <= keys.len()
++        && !not_found(keys, key, 0, accounts as int))
++{
+     if accounts > 128 || accounts > keys.len() / 32 {
+         return false;
+     }
+     let mut i: usize = 0;
+     while i < accounts
++        invariant i <= accounts
++        invariant not_found(keys, key, 0, accounts as int)
++            == not_found(keys, key, i as int, accounts as int)
+         decreases accounts - i
+     {
+         let mut same = true;
+         let mut j: usize = 0;
+         while j < 32
++            invariant j <= 32
++            invariant same == same_key(keys, i as int, key, j as int)
+             decreases 32 - j
+         {
+             same = same && keys[i * 32 + j] == key[j];
+@@ -467,7 +481,11 @@ fn selected(keys: &[u8], accounts: usize, key: [u8; 32]) -> bool {
+ }
+
+ // Bind supply-specific rejections to their actual signed input before publishing any verdicts.
+-fn supply_reason(code: u8, scope: TransferScope, data: &[u8], entry: Span, keys: &[u8]) -> bool {
++fn supply_reason(code: u8, scope: TransferScope, data: &[u8], entry: Span, keys: &[u8]) -> bool
++    ensures (code != 131 && (code != 130 || scope.fees.asset == scope.definition)) ==> result
++    ensures (code == 131 || (code == 130 && scope.fees.asset != scope.definition)) && result
++        ==> entry.start < entry.end <= data.len()
++{
+     if code != 131 && (code != 130 || scope.fees.asset == scope.definition) {
+         return true;
+     }
+@@ -522,7 +540,9 @@ fn check_rows(
      scope: TransferScope,
      keys: &[u8],
      verdicts: &mut [u8],
 -) -> Option<Execution> {
 +) -> Option<Execution>
-+    ensures (used < 41 || used > wire.len()) ==> result == None && verdicts == old(verdicts)
++    ensures (used < 45 || used > wire.len()) ==> result == None && verdicts == old(verdicts)
 +{
      let authenticated = match authenticate(&wire, used, height, &result_hash) {
          Some(v) => v,
          None => {
 diff --git a/src/certified_outputs.spec.mkt b/src/certified_outputs.spec.mkt
-index fdb0498..da90d2d 100644
+index fdb0498..60daf20 100644
 --- a/src/certified_outputs.spec.mkt
 +++ b/src/certified_outputs.spec.mkt
-@@ -1,3 +1,6 @@
+@@ -1,3 +1,20 @@
 +use quantity::Quantity;
 +use fee_receipt::Schedule;
++
++spec fn same_key(keys: Seq<u8>, slot: int, key: [u8; 32], n: int) -> bool
++    requires 0 <= slot && (slot + 1) * 32 <= keys.len() && 0 <= n <= 32
++    decreases n
++{
++    n == 0 || (same_key(keys, slot, key, n - 1) && keys[slot * 32 + n - 1] == key[n - 1])
++}
++
++spec fn not_found(keys: Seq<u8>, key: [u8; 32], first: int, end: int) -> bool
++    requires 0 <= first <= end && end * 32 <= keys.len()
++    decreases end - first
++{
++    first == end || (!same_key(keys, first, key, 32) && not_found(keys, key, first + 1, end))
++}
 +
  /// Post-execution World root and number of authenticated network input decisions.
  #[derive(Copy)]
  pub struct Execution {
-@@ -14,7 +17,8 @@ pub fn world_root(
+@@ -14,7 +31,8 @@ pub fn world_root(
      used: usize,
      height: u64,
      result_hash: &[u8; 32],
 -) -> Option<[u8; 32]>;
 +) -> Option<[u8; 32]>
-+    ensures result != None ==> 41 <= used <= wire.len();
++    ensures result != None ==> 45 <= used <= wire.len();
 
  /// Authenticate the full executed wire then extract its contiguous ordinary Network result
  /// decisions, indexed by input. Applied is 1 and rejected is 0. A refusal leaves the caller's
-@@ -25,7 +29,8 @@ pub fn verify(
+@@ -25,7 +43,8 @@ pub fn verify(
      height: u64,
      result_hash: &[u8; 32],
      verdicts: &mut [u8],
 -) -> Option<Execution>;
 +) -> Option<Execution>
-+    ensures (used < 41 || used > wire.len()) ==> result == None && verdicts == old(verdicts);
++    ensures (used < 45 || used > wire.len()) ==> result == None && verdicts == old(verdicts);
 
  /// Context for checking a certified transfer against a projected asset and its selected accounts.
  /// Chain is the trusted I105 discriminator. A value outside u16 cannot authorize an I105 claim.
-@@ -56,4 +61,21 @@ pub fn verify_transfer_receipts(
+@@ -56,4 +75,21 @@ pub fn verify_transfer_receipts(
      scope: TransferScope,
      keys: &[u8],
      verdicts: &mut [u8],
 -) -> Option<Execution>;
 +) -> Option<Execution>
-+    ensures (used < 41 || used > wire.len()) ==> result == None && verdicts == old(verdicts);
++    ensures (used < 45 || used > wire.len()) ==> result == None && verdicts == old(verdicts);
 +
 +const ZERO_RATE: Quantity = Quantity { magnitude: [0u8; 64], scale: 0 };
 +const SCOPE: TransferScope = TransferScope {
@@ -614,11 +829,23 @@ index fdb0498..da90d2d 100644
 +example verify([1], 1, 1, [0u8; 32], [7, 8] => [0, 0]) != None;
 +example verify_transfer_receipts([1], 1, 1, [0u8; 32], [], 0, SCOPE, [], [7] => [7]) == None;
 +example verify_transfer_receipts([1], 1, 1, [0u8; 32], [], 0, SCOPE, [], [7] => [0]) != None;
+diff --git a/src/compact_record.mkt b/src/compact_record.mkt
+index 06e6c71..9169487 100644
+--- a/src/compact_record.mkt
++++ b/src/compact_record.mkt
+@@ -72,6 +72,7 @@ pub fn compact_frame(data: &[u8], span: Span, schema: &[u8]) -> Option<Span> {
+     let mut header = [0u8; 40];
+     let mut i: usize = 0;
+     while i < header.len()
++        invariant i > 0 ==> header[0] == data[span.start]
+         decreases header.len() - i
+     {
+         header[i] = data[span.start + i];
 diff --git a/src/compact_record.spec.mkt b/src/compact_record.spec.mkt
-index 0845ded..f1e8617 100644
+index 0845ded..b2f756f 100644
 --- a/src/compact_record.spec.mkt
 +++ b/src/compact_record.spec.mkt
-@@ -8,13 +8,86 @@ pub struct Reader {
+@@ -8,13 +8,92 @@ pub struct Reader {
      pub ok: bool,
  }
 
@@ -640,10 +867,15 @@ index 0845ded..f1e8617 100644
 +            && old(r).at < result.start
 +            && result.end == r.at
 +            && r.at <= r.end <= data.len()
-+    ensures !r.ok ==> r.at == old(r).at && result == (Span { start: 0, end: 0 });
++    ensures !r.ok ==> r.at == old(r).at && result == (Span { start: 0, end: 0 })
++    ensures r.ok && result.end - result.start < 128 ==>
++        old(r).at < data.len() && result.start == old(r).at + 1
++            && data[old(r).at] == result.end - result.start;
 +pub fn done(r: &Reader) -> bool
 +    ensures result == (r.ok && r.at == r.end);
 +pub fn word(data: &[u8], span: Span, width: usize) -> Option<u64>
++    ensures width == 1 && span.start + 1 == span.end && span.end <= data.len()
++        ==> result == Some(data[span.start] as u64)
 +    ensures match result {
 +        Some(v) => span.start + width == span.end && span.end <= data.len(),
 +        None => true,
@@ -662,7 +894,8 @@ index 0845ded..f1e8617 100644
 +        Some(v) => span.start + 40 == v.start
 +            && v.start <= v.end
 +            && v.end == span.end
-+            && span.end <= data.len(),
++            && span.end <= data.len()
++            && data[span.start] == 78,
 +        None => true,
 +    };
 
@@ -904,7 +1137,7 @@ index f9d91c6..1b2b896 100644
      let mut r = read(s);
      let height = number(&d, &mut r, 8);
 diff --git a/src/epoch_boundary.spec.mkt b/src/epoch_boundary.spec.mkt
-index 5227ec5..22088c3 100644
+index 5227ec5..5c6f845 100644
 --- a/src/epoch_boundary.spec.mkt
 +++ b/src/epoch_boundary.spec.mkt
 @@ -30,7 +30,12 @@ pub fn successor(
@@ -921,7 +1154,7 @@ index 5227ec5..22088c3 100644
 
  /// Verify the complete X and compact result frame against an independently authenticated
  /// CommitQC result digest at this height. Returns the payload span in the supplied bytes.
-@@ -39,4 +44,13 @@ pub fn authenticated_body(
+@@ -39,4 +44,26 @@ pub fn authenticated_body(
      span: Span,
      height: u64,
      result_hash: &[u8; 32],
@@ -936,8 +1169,21 @@ index 5227ec5..22088c3 100644
 +
 +example authenticated_body([1, 2], Span { start: 0, end: 2 }, 1, [0u8; 32]) == None;
 +example authenticated_body([1, 2], Span { start: 0, end: 2 }, 1, [0u8; 32]) != Some(Span { start: 0, end: 2 });
++
++const LAST_CONTEXT: Context = Context {
++    instance: [0u8; 32], epoch: 1, epoch_context: [0u8; 32], height: u64::MAX - 1,
++};
++
++// There is no room for two further heights. Even a length-correct
++// preimage cannot yield a successor at this boundary.
++example successor([0u8; 261], 261, [0u8; 32], LAST_CONTEXT) == None;
++example successor([0u8; 261], 261, [0u8; 32], LAST_CONTEXT) != Some(Successor {
++    first: 0, last: 1, epoch: 2, context: [0u8; 32], selection_anchor: [0u8; 32],
++    timestamp_ms: 0, seats: 4, admitted: qc_wire::vacant(LAST_CONTEXT),
++    keys: [0u8; 1554], key_bytes: 204, proofs: [0u8; 2976],
++});
 diff --git a/src/fee_receipt.mkt b/src/fee_receipt.mkt
-index 73c8059..26b1898 100644
+index 73c8059..08f3459 100644
 --- a/src/fee_receipt.mkt
 +++ b/src/fee_receipt.mkt
 @@ -123,30 +123,22 @@ fn source_matches(wire: &[u8], source: Span, proposal: &[u8], envelope: Span) ->
@@ -981,7 +1227,7 @@ index 73c8059..26b1898 100644
      while i < 32
          decreases 32 - i
      {
-@@ -210,7 +202,10 @@ fn present(
+@@ -210,13 +202,17 @@ fn present(
      network: [u8; 32],
      height: u64,
      policy: Option<Schedule>,
@@ -993,6 +1239,13 @@ index 73c8059..26b1898 100644
      if receipt.start >= receipt.end
          || receipt.end > receipt_wire.len()
          || height == 0
+         || receipt.end - receipt.start > 16384 - 40 {
+         return false;
+     }
++    proof { assert receipt.start < receipt.end <= receipt_wire.len() && height > 0 && receipt.end - receipt.start <= 16344; }
+     let envelope = match transfer_input::envelope(&proposal, entry) {
+         Some(v) => v,
+         None => {
 diff --git a/src/fee_receipt.spec.mkt b/src/fee_receipt.spec.mkt
 index 3ff4e75..1883971 100644
 --- a/src/fee_receipt.spec.mkt
@@ -1065,10 +1318,10 @@ index 3ff4e75..1883971 100644
 +example charge_metered(UNIT_RATES, 2, 1, 150) == Some(Quantity { magnitude: [0u8; 64].update(0, 154), scale: 0 });
 +example charge_metered(BAD_BASE, 2, 1, 150) != Some(ONE);
 diff --git a/src/genesis_consensus.mkt b/src/genesis_consensus.mkt
-index 1e18ce9..6be74fe 100644
+index 1e18ce9..2513196 100644
 --- a/src/genesis_consensus.mkt
 +++ b/src/genesis_consensus.mkt
-@@ -35,11 +35,18 @@ struct Token {
+@@ -35,11 +35,25 @@ struct Token {
      bytes: [u8; 155],
      used: usize,
  }
@@ -1076,6 +1329,7 @@ index 1e18ce9..6be74fe 100644
 +fn peek(d: &[u8], c: &Cursor) -> u8
 +    requires c.at <= c.end <= d.len()
 +    ensures result != 0 ==> c.at < c.end
++    ensures result == (if c.at < c.end { d[c.at] } else { 0u8 })
 +{
      if c.at < c.end { d[c.at] } else { 0 }
  }
@@ -1083,13 +1337,19 @@ index 1e18ce9..6be74fe 100644
 +fn ws(d: &[u8], c: &mut Cursor)
 +    requires c.at <= c.end <= d.len()
 +    ensures c.end == old(c).end && old(c).at <= c.at <= c.end
++    ensures c.ok == old(c).ok
++    ensures old(c).at < c.at ==> d[c.at - 1] != 44
++    ensures old(c).at < c.end && (d[old(c).at] == 91 || d[old(c).at] == 34 || 48 <= d[old(c).at] <= 57) ==> c.at == old(c).at
 +{
      while c.at < c.end
 +        invariant old(c).at <= c.at <= c.end && c.end == old(c).end
++        invariant c.ok == old(c).ok
++        invariant old(c).at < c.at ==> d[c.at - 1] != 44
++        invariant old(c).at < c.end && (d[old(c).at] == 91 || d[old(c).at] == 34 || 48 <= d[old(c).at] <= 57) ==> c.at == old(c).at
          decreases c.end - c.at
      {
          let v = d[c.at];
-@@ -49,7 +56,12 @@ fn ws(d: &[u8], c: &mut Cursor) {
+@@ -49,7 +63,13 @@ fn ws(d: &[u8], c: &mut Cursor) {
          c.at += 1;
      }
  }
@@ -1099,11 +1359,23 @@ index 1e18ce9..6be74fe 100644
 +    ensures c.end == old(c).end && old(c).at <= c.at <= c.end
 +    ensures result ==> old(c).at < c.at
 +    ensures !result ==> !c.ok
++    ensures result && old(c).at < old(c).end && d[old(c).at] == 34 ==> c.at == old(c).at + 1
 +{
      ws(&d, &mut c);
      if c.at == c.end || d[c.at] != b {
          c.ok = false;
-@@ -70,7 +82,10 @@ fn digit(b: u8) -> u8 {
+@@ -58,7 +78,9 @@ fn take(d: &[u8], c: &mut Cursor, b: u8) -> bool {
+     c.at += 1;
+     true
+ }
+-fn digit(b: u8) -> u8 {
++fn digit(b: u8) -> u8
++    ensures result == hex_digit(b)
++{
+     if b >= 48 && b <= 57 {
+         return b - 48;
+     }
+@@ -70,7 +92,11 @@ fn digit(b: u8) -> u8 {
      }
      255
  }
@@ -1111,11 +1383,12 @@ index 1e18ce9..6be74fe 100644
 +fn unit(d: &[u8], c: &mut Cursor) -> u32
 +    requires c.at <= c.end <= d.len()
 +    ensures c.end == old(c).end && old(c).at <= c.at <= c.end
++    ensures c.ok ==> old(c).ok && c.at == old(c).at + 4 && result == code_unit(d, old(c).at as int, 4)
 +{
      if c.end - c.at < 4 {
          c.ok = false;
          return 0;
-@@ -78,6 +93,12 @@ fn unit(d: &[u8], c: &mut Cursor) -> u32 {
+@@ -78,6 +104,14 @@ fn unit(d: &[u8], c: &mut Cursor) -> u32 {
      let mut n: u32 = 0;
      let mut i: usize = 0;
      while i < 4
@@ -1125,10 +1398,12 @@ index 1e18ce9..6be74fe 100644
 +        invariant i <= 2 ==> n <= 255
 +        invariant i <= 3 ==> n <= 4095
 +        invariant n <= 65535
++        invariant c.ok == old(c).ok
++        invariant n == code_unit(d, old(c).at as int, i as int)
          decreases 4 - i
      {
          let b = digit(d[c.at]);
-@@ -93,13 +114,21 @@ fn unit(d: &[u8], c: &mut Cursor) -> u32 {
+@@ -93,13 +127,23 @@ fn unit(d: &[u8], c: &mut Cursor) -> u32 {
  }
  // Every recognized scalar and key is ASCII. Longer or non-ASCII strings are still
  // consumed and validated, including Unicode surrogate pairs, for skipped enum fields.
@@ -1136,7 +1411,8 @@ index 1e18ce9..6be74fe 100644
 +fn string(d: &[u8], c: &mut Cursor) -> Token
 +    requires c.at <= c.end <= d.len()
 +    ensures c.end == old(c).end && old(c).at <= c.at <= c.end
-+    ensures c.ok ==> old(c).at < c.at
++    ensures c.ok ==> old(c).at < c.at && d[c.at - 1] == 34
++    ensures orphan_lead(d, old(c).at as int, old(c).end as int) ==> !c.ok
 +{
      let mut t = Token { bytes: [0u8; 155], used: 0 };
      let consumed = take(&d, &mut c, 34);
@@ -1148,10 +1424,11 @@ index 1e18ce9..6be74fe 100644
 +        invariant c.at <= c.end
 +        invariant c.end == old(c).end
 +        invariant t.used <= c.at
++        invariant c.ok && orphan_lead(d, old(c).at as int, old(c).end as int) ==> c.at == old(c).at + 1
          decreases c.end - c.at
      {
          let b = d[c.at];
-@@ -175,14 +204,20 @@ fn same(t: &Token, s: &[u8]) -> bool {
+@@ -175,14 +219,23 @@ fn same(t: &Token, s: &[u8]) -> bool {
      }
      true
  }
@@ -1160,6 +1437,7 @@ index 1e18ce9..6be74fe 100644
 +    requires c.at <= c.end <= d.len()
 +    ensures c.end == old(c).end && old(c).at <= c.at <= c.end
 +    ensures result ==> old(c).at + s.len() <= c.at
++    ensures result && s.len() > 0 ==> 0 < c.at && d[c.at - 1] == s[s.len() - 1]
 +{
      ws(&d, &mut c);
      if s.len() > c.end - c.at {
@@ -1170,10 +1448,12 @@ index 1e18ce9..6be74fe 100644
      let mut i: usize = 0;
      while i < s.len()
 +        invariant c.at == start && c.end == old(c).end
++        invariant i <= s.len()
++        invariant i > 0 ==> d[c.at + i - 1] == s[i - 1]
          decreases s.len() - i
      {
          if d[c.at + i] != s[i] {
-@@ -194,11 +229,15 @@ fn word(d: &[u8], c: &mut Cursor, s: &[u8]) -> bool {
+@@ -194,11 +247,25 @@ fn word(d: &[u8], c: &mut Cursor, s: &[u8]) -> bool {
      c.at += s.len();
      true
  }
@@ -1181,16 +1461,26 @@ index 1e18ce9..6be74fe 100644
 +fn decimal(d: &[u8], c: &mut Cursor) -> u64
 +    requires c.at <= c.end <= d.len()
 +    ensures c.end == old(c).end && old(c).at <= c.at <= c.end
++    ensures old(c).ok && decimal_start(d, old(c).at as int, old(c).end as int) ==>
++        (decimal_tail(d, old(c).at as int, old(c).end - old(c).at, 0) >= 0 ==>
++            c.ok && c.at == c.end && result == decimal_tail(d, old(c).at as int, old(c).end - old(c).at, 0))
++    ensures old(c).ok && decimal_start(d, old(c).at as int, old(c).end as int)
++        && decimal_tail(d, old(c).at as int, old(c).end - old(c).at, 0) == -1 ==> !c.ok
 +{
      ws(&d, &mut c);
      let mut n: u64 = 0;
      let first = c.at;
      while c.at < c.end && d[c.at] >= 48 && d[c.at] <= 57
 +        invariant old(c).at <= c.at <= c.end && c.end == old(c).end && first <= c.at
++        invariant c.ok == old(c).ok
++        invariant decimal_start(d, old(c).at as int, old(c).end as int) ==> first == old(c).at
++        invariant decimal_start(d, old(c).at as int, old(c).end as int) ==>
++            decimal_tail(d, old(c).at as int, old(c).end - old(c).at, 0)
++                == decimal_tail(d, c.at as int, c.end - c.at, n as int)
          decreases c.end - c.at
      {
          let b = d[c.at];
-@@ -215,7 +254,9 @@ fn decimal(d: &[u8], c: &mut Cursor) -> u64 {
+@@ -215,7 +282,9 @@ fn decimal(d: &[u8], c: &mut Cursor) -> u64 {
      }
      n
  }
@@ -1201,7 +1491,7 @@ index 1e18ce9..6be74fe 100644
      if start + 64 > t.used || t.used > t.bytes.len() {
          return None;
      }
-@@ -238,7 +279,31 @@ fn hash_text(t: &Token, start: usize, style: u8) -> Option<[u8; 32]> {
+@@ -238,7 +307,31 @@ fn hash_text(t: &Token, start: usize, style: u8) -> Option<[u8; 32]> {
      }
      Some(out)
  }
@@ -1234,7 +1524,7 @@ index 1e18ce9..6be74fe 100644
      let t = string(&d, &mut c);
      let mut start: usize = 0;
      if style == 1 {
-@@ -247,25 +312,7 @@ fn hash(d: &[u8], c: &mut Cursor, style: u8) -> [u8; 32] {
+@@ -247,25 +340,7 @@ fn hash(d: &[u8], c: &mut Cursor, style: u8) -> [u8; 32] {
          }
          start = 2;
      } else if style == 2 {
@@ -1261,7 +1551,7 @@ index 1e18ce9..6be74fe 100644
              c.ok = false;
          }
          start = 5;
-@@ -285,23 +332,29 @@ fn hash(d: &[u8], c: &mut Cursor, style: u8) -> [u8; 32] {
+@@ -285,23 +360,31 @@ fn hash(d: &[u8], c: &mut Cursor, style: u8) -> [u8; 32] {
          }
      }
  }
@@ -1269,7 +1559,7 @@ index 1e18ce9..6be74fe 100644
 +fn number_token(d: &[u8], c: &mut Cursor) -> bool
 +    requires c.at <= c.end <= d.len()
 +    ensures c.end == old(c).end && old(c).at <= c.at <= c.end
-+    ensures result ==> old(c).at < c.at
++    ensures result ==> old(c).at < c.at && d[c.at - 1] != 44
 +{
      if peek(&d, &c) == 45 {
          c.at += 1;
@@ -1277,6 +1567,7 @@ index 1e18ce9..6be74fe 100644
      let initial = c.at;
      while c.at < c.end && d[c.at] >= 48 && d[c.at] <= 57
 +        invariant old(c).at <= c.at <= c.end && c.end == old(c).end && initial <= c.at
++        invariant initial < c.at ==> d[c.at - 1] != 44
          decreases c.end - c.at
      {
          c.at += 1;
@@ -1290,36 +1581,50 @@ index 1e18ce9..6be74fe 100644
          let start = c.at;
          while c.at < c.end && d[c.at] >= 48 && d[c.at] <= 57
 +            invariant old(c).at < c.at <= c.end && c.end == old(c).end
++            invariant start <= c.at && (start < c.at ==> d[c.at - 1] != 44)
              decreases c.end - c.at
          {
              c.at += 1;
-@@ -319,6 +372,7 @@ fn number_token(d: &[u8], c: &mut Cursor) -> bool {
+@@ -319,6 +402,8 @@ fn number_token(d: &[u8], c: &mut Cursor) -> bool {
          }
          let start = c.at;
          while c.at < c.end && d[c.at] >= 48 && d[c.at] <= 57
 +            invariant old(c).at < c.at <= c.end && c.end == old(c).end
++            invariant start <= c.at && (start < c.at ==> d[c.at - 1] != 44)
              decreases c.end - c.at
          {
              c.at += 1;
-@@ -332,6 +386,9 @@ fn number_token(d: &[u8], c: &mut Cursor) -> bool {
+@@ -332,6 +417,11 @@ fn number_token(d: &[u8], c: &mut Cursor) -> bool {
  // Only the two Rust root-scope records skip unknown fields. Root depth is one;
  // Norito permits a value at depth 33 and refuses its child at depth 34.
  fn skip_value(d: &[u8], c: &mut Cursor, remaining: usize) -> bool
 +    requires c.at <= c.end <= d.len()
 +    ensures c.end == old(c).end && old(c).at <= c.at <= c.end
-+    ensures result ==> old(c).at < c.at
++    ensures result ==> old(c).at < c.at && d[c.at - 1] != 44
++    ensures old(c).at < old(c).end && d[old(c).at] == 91
++        && no_array_close(d, old(c).at as int, old(c).end as int) ==> !result
      decreases remaining
  {
      let v_null = b"null";
-@@ -367,6 +424,7 @@ fn skip_value(d: &[u8], c: &mut Cursor, remaining: usize) -> bool
+@@ -367,10 +457,17 @@ fn skip_value(d: &[u8], c: &mut Cursor, remaining: usize) -> bool
      let close = if b == 123 { 125u8 } else { 93u8 };
      let mut first = true;
      while c.ok && c.at < c.end
 +        invariant old(c).at < c.at <= c.end && c.end == old(c).end
++        invariant d[c.at - 1] != 44
          decreases c.end - c.at
      {
          ws(&d, &mut c);
-@@ -400,7 +458,11 @@ struct Members {
+         if peek(&d, &c) == close {
++            proof {
++                if b == 91 {
++                    array_close(d, old(c).at as int, c.at as int, c.end as int);
++                }
++            }
+             c.at += 1;
+             return true;
+         }
+@@ -400,7 +497,11 @@ struct Members {
      started: bool,
  }
  // None closes the object; a malformed key or separator also poisons the input cursor.
@@ -1332,7 +1637,7 @@ index 1e18ce9..6be74fe 100644
      ws(&d, &mut c);
      if peek(&d, &c) == 125 {
          c.at += 1;
-@@ -417,7 +479,10 @@ fn next_member(d: &[u8], c: &mut Cursor, members: &mut Members) -> Option<Token>
+@@ -417,7 +518,10 @@ fn next_member(d: &[u8], c: &mut Cursor, members: &mut Members) -> Option<Token>
      let separator = take(&d, &mut c, 58);
      if c.ok && separator { Some(name) } else { None }
  }
@@ -1344,7 +1649,7 @@ index 1e18ce9..6be74fe 100644
      let v_encoding = b"encoding";
      let v_reed_solomon16 = b"reed_solomon16";
      let v_details = b"details";
-@@ -431,6 +496,7 @@ fn encoding(d: &[u8], c: &mut Cursor) -> bool {
+@@ -431,6 +535,7 @@ fn encoding(d: &[u8], c: &mut Cursor) -> bool {
      let mut members = Members { started: false };
 
      while c.ok && c.at < c.end
@@ -1352,7 +1657,7 @@ index 1e18ce9..6be74fe 100644
          decreases c.end - c.at
      {
          let part = next_member(&d, &mut c, &mut members);
-@@ -465,7 +531,10 @@ fn encoding(d: &[u8], c: &mut Cursor) -> bool {
+@@ -465,7 +570,10 @@ fn encoding(d: &[u8], c: &mut Cursor) -> bool {
      false
  }
 
@@ -1364,7 +1669,7 @@ index 1e18ce9..6be74fe 100644
      let v_chunk_size_bytes = b"chunk_size_bytes";
      let v_data_shards = b"data_shards";
      let v_parity_shards = b"parity_shards";
-@@ -481,6 +550,7 @@ fn layout(d: &[u8], c: &mut Cursor, m: &mut Metadata) -> bool {
+@@ -481,6 +589,7 @@ fn layout(d: &[u8], c: &mut Cursor, m: &mut Metadata) -> bool {
      let mut members = Members { started: false };
 
      while c.ok && c.at < c.end
@@ -1372,7 +1677,7 @@ index 1e18ce9..6be74fe 100644
          decreases c.end - c.at
      {
          let part = next_member(&d, &mut c, &mut members);
-@@ -556,7 +626,10 @@ fn layout(d: &[u8], c: &mut Cursor, m: &mut Metadata) -> bool {
+@@ -556,7 +665,10 @@ fn layout(d: &[u8], c: &mut Cursor, m: &mut Metadata) -> bool {
      false
  }
 
@@ -1384,7 +1689,7 @@ index 1e18ce9..6be74fe 100644
      let v_parent_network_id = b"parent_network_id";
      let v_dataspace_id = b"dataspace_id";
 
-@@ -568,6 +641,7 @@ fn attachment(d: &[u8], c: &mut Cursor, m: &mut Metadata) -> bool {
+@@ -568,6 +680,7 @@ fn attachment(d: &[u8], c: &mut Cursor, m: &mut Metadata) -> bool {
      let mut members = Members { started: false };
 
      while c.ok && c.at < c.end
@@ -1392,7 +1697,7 @@ index 1e18ce9..6be74fe 100644
          decreases c.end - c.at
      {
          let part = next_member(&d, &mut c, &mut members);
-@@ -602,7 +676,10 @@ fn attachment(d: &[u8], c: &mut Cursor, m: &mut Metadata) -> bool {
+@@ -602,7 +715,10 @@ fn attachment(d: &[u8], c: &mut Cursor, m: &mut Metadata) -> bool {
      false
  }
 
@@ -1404,7 +1709,7 @@ index 1e18ce9..6be74fe 100644
      let v_kind = b"kind";
      let v_dataspace = b"dataspace";
      let v_global = b"global";
-@@ -617,6 +694,7 @@ fn scope(d: &[u8], c: &mut Cursor, m: &mut Metadata) -> bool {
+@@ -617,6 +733,7 @@ fn scope(d: &[u8], c: &mut Cursor, m: &mut Metadata) -> bool {
      let mut members = Members { started: false };
      let mut priv_scope = false;
      while c.ok && c.at < c.end
@@ -1412,7 +1717,7 @@ index 1e18ce9..6be74fe 100644
          decreases c.end - c.at
      {
          let part = next_member(&d, &mut c, &mut members);
-@@ -664,7 +742,10 @@ fn scope(d: &[u8], c: &mut Cursor, m: &mut Metadata) -> bool {
+@@ -664,7 +781,10 @@ fn scope(d: &[u8], c: &mut Cursor, m: &mut Metadata) -> bool {
      false
  }
 
@@ -1424,7 +1729,7 @@ index 1e18ce9..6be74fe 100644
      let v_da_layout = b"da_layout";
      let v_root_scope = b"root_scope";
      let v_nexus_amx_context_hash = b"nexus_amx_context_hash";
-@@ -678,6 +759,7 @@ fn context(d: &[u8], c: &mut Cursor, m: &mut Metadata) -> bool {
+@@ -678,6 +798,7 @@ fn context(d: &[u8], c: &mut Cursor, m: &mut Metadata) -> bool {
      let mut members = Members { started: false };
 
      while c.ok && c.at < c.end
@@ -1432,7 +1737,7 @@ index 1e18ce9..6be74fe 100644
          decreases c.end - c.at
      {
          let part = next_member(&d, &mut c, &mut members);
-@@ -724,7 +806,10 @@ fn context(d: &[u8], c: &mut Cursor, m: &mut Metadata) -> bool {
+@@ -724,7 +845,10 @@ fn context(d: &[u8], c: &mut Cursor, m: &mut Metadata) -> bool {
      false
  }
 
@@ -1444,7 +1749,7 @@ index 1e18ce9..6be74fe 100644
      let v_mode = b"mode";
      let v_Npos = b"Npos";
      let v_Permissioned = b"Permissioned";
-@@ -741,6 +826,7 @@ fn handshake(d: &[u8], c: &mut Cursor, m: &mut Metadata) -> bool {
+@@ -741,6 +865,7 @@ fn handshake(d: &[u8], c: &mut Cursor, m: &mut Metadata) -> bool {
      let mut members = Members { started: false };
 
      while c.ok && c.at < c.end
@@ -1452,7 +1757,7 @@ index 1e18ce9..6be74fe 100644
          decreases c.end - c.at
      {
          let part = next_member(&d, &mut c, &mut members);
-@@ -802,7 +888,7 @@ fn handshake(d: &[u8], c: &mut Cursor, m: &mut Metadata) -> bool {
+@@ -802,7 +927,7 @@ fn handshake(d: &[u8], c: &mut Cursor, m: &mut Metadata) -> bool {
      false
  }
  pub fn metadata(wire: &[u8], span: Span) -> Option<Metadata> {
@@ -1461,7 +1766,7 @@ index 1e18ce9..6be74fe 100644
          || span.end > wire.len()
          || !simdutf8::valid_utf8(&wire, span.start, span.end) {
          return None;
-@@ -831,7 +917,7 @@ pub fn metadata(wire: &[u8], span: Span) -> Option<Metadata> {
+@@ -831,7 +956,7 @@ pub fn metadata(wire: &[u8], span: Span) -> Option<Metadata> {
      Some(m)
  }
  fn exact(d: &[u8], s: Span, expected: &[u8]) -> bool {
@@ -1470,7 +1775,7 @@ index 1e18ce9..6be74fe 100644
          return false;
      }
      let mut i: usize = 0;
-@@ -912,7 +998,8 @@ fn parameter(d: &[u8], op: Span, found: &mut Found) -> bool {
+@@ -912,7 +1037,8 @@ fn parameter(d: &[u8], op: Span, found: &mut Found) -> bool {
          if choice.value >= 8 {
              return false;
          }
@@ -1480,7 +1785,7 @@ index 1e18ce9..6be74fe 100644
          if (found.parameter_mask & bit) != 0 {
              return false;
          }
-@@ -1071,7 +1158,13 @@ fn selections(
+@@ -1071,7 +1197,13 @@ fn selections(
      election: bool,
      collect_parameters: bool,
      collect_fees: bool,
@@ -1495,7 +1800,7 @@ index 1e18ce9..6be74fe 100644
      let v_x00 = b"\x00";
 
      if used > 8388608 {
-@@ -1132,7 +1225,8 @@ fn selections(
+@@ -1132,7 +1264,8 @@ fn selections(
          }
          i += 1;
      }
@@ -1505,7 +1810,18 @@ index 1e18ce9..6be74fe 100644
          return None;
      }
      Some(found)
-@@ -1194,11 +1288,21 @@ fn empty_election() -> Election {
+@@ -1180,7 +1313,9 @@ fn scope_extension_skips_one_complete_json_value() {
+     assert !refused;
+ }
+
+-fn empty_election() -> Election {
++fn empty_election() -> Election
++    ensures result == EMPTY_ELECTION
++{
+     Election {
+         epoch_seed: [0u8; 32],
+         epoch_length_blocks: 0,
+@@ -1194,11 +1329,38 @@ fn empty_election() -> Election {
          slashing_delay_blocks: 0,
      }
  }
@@ -1519,6 +1835,23 @@ index 1e18ce9..6be74fe 100644
  }
 -fn valid_election(p: &Election, active: bool) -> bool {
 +fn valid_election(p: &Election, active: bool) -> bool
++    ensures !result ==> p.xor_asset_definition_id == b"\x5e\xcd\x1e\x80\xac\x7d\x4d\x18\xb2\x27\x72\x09\x1a\x73\xfc\x13"
++        || p.epoch_seed == [0u8; 32]
++        || p.max_validators < 4
++        || p.max_validators > 31
++        || (p.max_validators - 1) % 3 != 0
++        || p.min_self_bond.magnitude == [0u8; 64]
++        || p.min_nomination_bond.magnitude == [0u8; 64]
++        || p.finality_margin_blocks == 0
++        || p.activation_lag_blocks == 0
++        || p.evidence_horizon_blocks == 0
++        || p.slashing_delay_blocks == 0
++        || p.epoch_length_blocks == 0
++        || p.evidence_horizon_blocks > u64::MAX - p.slashing_delay_blocks
++        || p.epoch_length_blocks > u64::MAX / 3
++        || p.evidence_horizon_blocks + p.slashing_delay_blocks > p.epoch_length_blocks * 3
++        || (active && (p.epoch_length_blocks < 3
++            || p.min_self_bond.scale > 9 || p.min_nomination_bond.scale > 9))
 +    ensures result ==> 4 <= p.max_validators <= 31
 +    ensures result && active ==> p.epoch_length_blocks >= 3
 +        && p.min_self_bond.scale <= 9 && p.min_nomination_bond.scale <= 9
@@ -1529,7 +1862,7 @@ index 1e18ce9..6be74fe 100644
      let synthetic = b"\x5e\xcd\x1e\x80\xac\x7d\x4d\x18\xb2\x27\x72\x09\x1a\x73\xfc\x13";
      if p.xor_asset_definition_id == synthetic
          || p.epoch_seed == [0u8; 32]
-@@ -1226,8 +1330,16 @@ fn valid_election(p: &Election, active: bool) -> bool {
+@@ -1226,8 +1388,16 @@ fn valid_election(p: &Election, active: bool) -> bool {
              && p.min_self_bond.scale <= 9
              && p.min_nomination_bond.scale <= 9)
  }
@@ -1548,7 +1881,7 @@ index 1e18ce9..6be74fe 100644
          || span.end > wire.len()
          || !simdutf8::valid_utf8(&wire, span.start, span.end) {
          return None;
-@@ -1251,6 +1363,7 @@ fn policy(wire: &[u8], span: Span, active: bool) -> Option<Election> {
+@@ -1251,6 +1421,7 @@ fn policy(wire: &[u8], span: Span, active: bool) -> Option<Election> {
      let slashing_delay_blocks = b"slashing_delay_blocks";
      let epoch_length_blocks = b"epoch_length_blocks";
      while c.ok && c.at < c.end
@@ -1556,7 +1889,7 @@ index 1e18ce9..6be74fe 100644
          decreases c.end - c.at
      {
          let part = next_member(&wire, &mut c, &mut members);
-@@ -1428,7 +1541,14 @@ fn election_distinguishes_basic_policy_from_the_active_global_election() {
+@@ -1428,7 +1599,14 @@ fn election_distinguishes_basic_policy_from_the_active_global_election() {
  }
 
  // Parameter indices are the tags of the signed SumeragiParameter V1 enum.
@@ -1572,8 +1905,23 @@ index 1e18ce9..6be74fe 100644
      cadence != 0
          && cadence <= u64::MAX / 7201
          && p[0] <= 60000
+diff --git a/src/genesis_consensus.proof.mkt b/src/genesis_consensus.proof.mkt
+new file mode 100644
+index 0000000..4f978d5
+--- /dev/null
++++ b/src/genesis_consensus.proof.mkt
+@@ -0,0 +1,9 @@
++lemma array_close(d: Seq<u8>, start: int, at: int, end: int)
++    requires 0 <= start < at < end <= d.len()
++    requires d[at] == 93 && d[at - 1] != 44
++    ensures !no_array_close(d, start, end)
++{
++    if no_array_close(d, start, end) {
++        assert d[at] != 93 || d[at - 1] == 44;
++    }
++}
 diff --git a/src/genesis_consensus.spec.mkt b/src/genesis_consensus.spec.mkt
-index c38eb49..648788b 100644
+index c38eb49..2a596b0 100644
 --- a/src/genesis_consensus.spec.mkt
 +++ b/src/genesis_consensus.spec.mkt
 @@ -17,9 +17,17 @@ pub struct Metadata {
@@ -1596,7 +1944,7 @@ index c38eb49..648788b 100644
 
  /// The signed first-release validator election parameters, including full currency and timing bounds.
  #[derive(Copy)]
-@@ -45,21 +53,89 @@ pub struct Initial {
+@@ -45,21 +53,141 @@ pub struct Initial {
  /// permissioned genesis still validates any present NPoS custom parameter. A native
  /// NPoS genesis additionally requires the frozen Global XOR precision and epoch bounds.
  /// The deployment, block, transaction and issuer signatures are checked by the caller.
@@ -1692,6 +2040,58 @@ index c38eb49..648788b 100644
 +example configuration([1], 1, [], 8193) != Some([0u8; 32]);
 +example root_fee_json([], 0) == None;
 +example root_fee_json([1], 1) != Some(Span { start: 0, end: 1 });
++
++// An initial digit without a redundant leading zero bounds the scan to
++// at most 20 significant digits before a result, separator or overflow.
++spec fn decimal_start(data: Seq<u8>, at: int, end: int) -> bool {
++    0 <= at < end <= data.len() && 48 <= data[at] <= 57
++        && (at + 1 == end || data[at] != 48)
++}
++
++// A non-digit ends the whole-range claim (-2). A checked overflow (-1)
++// poisons the cursor even if more bytes follow.
++spec fn decimal_tail(data: Seq<u8>, at: int, left: int, n: int) -> int
++    requires 0 <= at && 0 <= left && at + left <= data.len()
++    decreases left
++{
++    if left == 0 { n }
++    else if data[at] < 48 || data[at] > 57 { -2 }
++    else {
++        let v = data[at] - 48;
++        if n > (u64::MAX - v) / 10 { -1 }
++        else { decimal_tail(data, at + 1, left - 1, n * 10 + v) }
++    }
++}
++
++spec fn hex_digit(b: u8) -> int {
++    if 48 <= b <= 57 { b - 48 }
++    else if 65 <= b <= 70 { b - 55 }
++    else if 97 <= b <= 102 { b - 87 }
++    else { 255 }
++}
++
++spec fn code_unit(d: Seq<u8>, at: int, n: int) -> int
++    requires 0 <= at && 0 <= n <= 4 && at + n <= d.len()
++    decreases n
++{
++    if n == 0 { 0 }
++    else { 16 * code_unit(d, at, n - 1) + hex_digit(d[at + n - 1]) }
++}
++
++// A leading high surrogate must be followed by a second Unicode escape.
++spec fn orphan_lead(d: Seq<u8>, at: int, end: int) -> bool {
++    0 <= at && at + 7 <= end <= d.len()
++        && d[at] == 34 && d[at + 1] == 92 && d[at + 2] == 117
++        && 55296 <= code_unit(d, at + 3, 4) <= 56319
++        && (at + 9 > end || d[at + 7] != 92 || d[at + 8] != 117)
++}
++
++// A closing bracket cannot immediately follow an array separator.
++spec fn no_array_close(d: Seq<u8>, at: int, end: int) -> bool
++    requires 0 <= at <= end <= d.len()
++{
++    forall |i in at + 1..end| d[i] != 93 || d[i - 1] == 44
++}
 diff --git a/src/i105_account.mkt b/src/i105_account.mkt
 index 4868275..db0e144 100644
 --- a/src/i105_account.mkt
@@ -1769,7 +2169,7 @@ index 0b2e9a2..fdd0ea1 100644
 +example ed25519_key(b"sora", 0, 4, 753) == None;
 +example ed25519_key(b"dev", 1, 0, 0) != Some([0u8; 32]);
 diff --git a/src/keyed_lookup.mkt b/src/keyed_lookup.mkt
-index e5f74b9..0408067 100644
+index e5f74b9..ac3b8f5 100644
 --- a/src/keyed_lookup.mkt
 +++ b/src/keyed_lookup.mkt
 @@ -2,40 +2,7 @@ use payload::Layout;
@@ -1971,13 +2371,20 @@ index e5f74b9..0408067 100644
      let field = match payload::read_option(&data, s.start, s.end, Layout::Compact) {
          Some(v) => v,
          None => {
-@@ -241,9 +258,11 @@ fn digest(data: &[u8], s: Span) -> Option<[u8; 32]> {
+@@ -241,9 +258,18 @@ fn digest(data: &[u8], s: Span) -> Option<[u8; 32]> {
      if end == Some(s.end) { Some(out) } else { None }
  }
 
 -fn right(table: &[u8], tn: usize, key: &[u8], kn: usize, bit: u32) -> bool {
 +fn right(table: &[u8], tn: usize, key: &[u8], kn: usize, bit: u32) -> bool
 +    requires tn <= table.len() && kn <= key.len()
++    ensures result == (if (bit / 9) as usize > tn && (bit / 9) as usize - tn > kn { false }
++        else {
++            let index = (bit / 9) as usize;
++            let b = if index < tn { table[index] } else if index == tn { 0u8 } else { key[index - tn - 1] };
++            let offset = bit % 9;
++            offset == 0 || ((b >> (8 - offset) as u32) & 1) != 0
++        })
 +{
      let index = (bit / 9) as usize;
 -    if index > tn + kn {
@@ -1985,7 +2392,7 @@ index e5f74b9..0408067 100644
          return false;
      }
      let b = if index < tn { table[index] } else if index == tn { 0u8 } else { key[index - tn - 1] };
-@@ -263,16 +282,38 @@ fn branch(bit: u32, left: Summary, right_side: Summary) -> Option<Summary> {
+@@ -263,16 +289,38 @@ fn branch(bit: u32, left: Summary, right_side: Summary) -> Option<Summary> {
          || left.count > 0xffffffffffffffffu64 - right_side.count {
          return None;
      }
@@ -2031,7 +2438,7 @@ index e5f74b9..0408067 100644
      let open = match optional(&data, terminal) {
          Some(v) => v,
          None => {
-@@ -304,17 +345,42 @@ fn leaf(data: &[u8], terminal: Span, key: [u8; 32], value: Row) -> Option<Summar
+@@ -304,17 +352,42 @@ fn leaf(data: &[u8], terminal: Span, key: [u8; 32], value: Row) -> Option<Summar
          return None;
      }
      if value.present {
@@ -2081,7 +2488,7 @@ index e5f74b9..0408067 100644
      Some(Summary { count: 1, hash: blake3::finish(&h) })
  }
 
-@@ -327,17 +393,34 @@ fn verify_path(
+@@ -327,17 +400,34 @@ fn verify_path(
      key: &[u8],
      kn: usize,
      value: Row,
@@ -2121,7 +2528,7 @@ index e5f74b9..0408067 100644
      let mut summary = match leaf(&data, terminal, blake3::finish(&kh), value) {
          Some(v) => v,
          None => {
-@@ -359,8 +442,12 @@ fn verify_path(
+@@ -359,8 +449,12 @@ fn verify_path(
      let mut end = steps.end;
      let mut ceiling: u64 = 4294967296;
      while end > count.next
@@ -2134,7 +2541,7 @@ index e5f74b9..0408067 100644
          let start = end - 81;
          let mut seq = compact_record::reader(&data, Span { start: start, end: end });
          let s = compact_record::field(&data, &mut seq);
-@@ -415,10 +502,24 @@ fn verify_path(
+@@ -415,10 +509,24 @@ fn verify_path(
          };
          end = start;
      }
@@ -2163,7 +2570,7 @@ index e5f74b9..0408067 100644
      cut.root == blake3::finish(&h)
  }
 
-@@ -444,6 +545,13 @@ fn requested(data: &[u8], pos: Span, table: &[u8], tn: usize, key: &[u8], kn: us
+@@ -444,6 +552,13 @@ fn requested(data: &[u8], pos: Span, table: &[u8], tn: usize, key: &[u8], kn: us
      id.end == t.end && same(&data, id, &table, tn) && same(&data, raw, &key, kn)
  }
 
@@ -2177,11 +2584,15 @@ index e5f74b9..0408067 100644
  pub fn valid_requests(data: &[u8], used: usize, request: &Requests) -> bool {
      if request.count == 0 || request.count > 32 || used > data.len() {
          return false;
-@@ -453,16 +561,12 @@ pub fn valid_requests(data: &[u8], used: usize, request: &Requests) -> bool {
+@@ -453,16 +568,16 @@ pub fn valid_requests(data: &[u8], used: usize, request: &Requests) -> bool {
      let mut previous_table = Span { start: 0, end: 0 };
      let mut previous_key = Span { start: 0, end: 0 };
      while i < request.count
 +        invariant previous_table.end <= data.len() && previous_key.end <= data.len()
++        invariant i != 0 || start == 0
++        invariant i <= request.count && start <= used
++        invariant i == 0 || start == request.key_ends[i - 1]
++        invariant checked_tables(data, request, i as int, start as int)
          decreases request.count - i
      {
          let mid = request.table_ends[i];
@@ -2196,7 +2607,16 @@ index e5f74b9..0408067 100644
              return false;
          }
          let t = Span { start: start, end: mid };
-@@ -529,7 +633,13 @@ fn read_row(
+@@ -475,6 +590,8 @@ pub fn valid_requests(data: &[u8], used: usize, request: &Requests) -> bool {
+         }
+         let mut j = start;
+         while j < mid
++            invariant start <= j <= mid
++            invariant forall |k in start..j| table_byte(data[k])
+             decreases mid - j
+         {
+             let c = data[j];
+@@ -529,7 +646,13 @@ fn read_row(
      tn: usize,
      key: &[u8],
      kn: usize,
@@ -2211,7 +2631,7 @@ index e5f74b9..0408067 100644
      let mut body = compact_record::reader(&frame, row);
      let pos = compact_record::field(&frame, &mut body);
      let v = compact_record::field(&frame, &mut body);
-@@ -593,10 +703,14 @@ pub fn open_batch(
+@@ -593,10 +716,14 @@ pub fn open_batch(
      let mut table = [0u8; 256];
      let mut key = [0u8; 4096];
      while i < count
@@ -2227,7 +2647,7 @@ index e5f74b9..0408067 100644
          let kn = end - mid;
          let mut j: usize = 0;
 diff --git a/src/keyed_lookup.spec.mkt b/src/keyed_lookup.spec.mkt
-index 8e27723..f18421c 100644
+index 8e27723..dfa5230 100644
 --- a/src/keyed_lookup.spec.mkt
 +++ b/src/keyed_lookup.spec.mkt
 @@ -17,8 +17,44 @@ pub struct Row {
@@ -2295,7 +2715,7 @@ index 8e27723..f18421c 100644
 
  /// table and key bytes are packed consecutively, in strict (table, key) order.
  /// For row i, its table starts at the preceding key end (zero for the first row).
-@@ -61,7 +107,50 @@ pub fn open_batch(
+@@ -61,7 +107,73 @@ pub fn open_batch(
      packed: &[u8],
      packed_used: usize,
      request: &Requests,
@@ -2310,11 +2730,34 @@ index 8e27723..f18421c 100644
 +            && packed_used <= packed.len(),
 +        None => true,
 +    };
++
++spec fn table_byte(c: u8) -> bool {
++    (65 <= c && c <= 90) || (97 <= c && c <= 122) || (48 <= c && c <= 57) || c == 95 || c == 46
++}
++
++// Read the completed rows in reverse so every start is the preceding key end.
++spec fn checked_tables(data: Seq<u8>, request: Requests, count: int, used: int) -> bool
++    requires 0 <= count <= 32
++    decreases count
++{
++    if count == 0 { used == 0 }
++    else {
++        let start = if count == 1 { 0 } else { request.key_ends[count - 2] as int };
++        let mid = request.table_ends[count - 1] as int;
++        used == request.key_ends[count - 1] && start < mid <= used <= data.len()
++            && mid - start <= 256 && used - mid <= 4096
++            && (forall |j in start..mid| table_byte(data[j]))
++            && checked_tables(data, request, count - 1, start)
++    }
++}
 
  /// Check the exact byte extents, table alphabet, size limits and strict (table,key) order of a selection.
 -pub fn valid_requests(data: &[u8], used: usize, request: &Requests) -> bool;
 +pub fn valid_requests(data: &[u8], used: usize, request: &Requests) -> bool
-+    ensures result ==> 1 <= request.count <= 32 && used <= data.len();
++    ensures result ==> 1 <= request.count <= 32 && used <= data.len()
++        && request.key_ends[request.count - 1] == used
++    ensures result ==> request.count <= 32
++        && checked_tables(data, request, request.count as int, used as int);
 +
 +example profile_id() == PROFILE_ID;
 +example profile_id() != [0u8; 32];
@@ -2989,7 +3432,7 @@ index a9c718b..ff5577c 100644
 +example select_frame([0u8; 7], 7, [0u8; 32], 0) == None;
 +example select_frame([0u8; 40], 41, [0u8; 32], 0) != Some(MISSING);
 diff --git a/src/signed_payload.mkt b/src/signed_payload.mkt
-index dc69084..e4f378e 100644
+index dc69084..3755d11 100644
 --- a/src/signed_payload.mkt
 +++ b/src/signed_payload.mkt
 @@ -14,7 +14,10 @@ pub fn start(deployment: Deployment) -> Verifier {
@@ -3064,11 +3507,146 @@ index dc69084..e4f378e 100644
          v.authority[v.authority_len - (v.left as usize)] = byte;
      }
      // TODO: decode and re-encode the remaining typed fields before admission.
+@@ -98,29 +118,42 @@ pub fn push(v: &mut Verifier, byte: u8) -> bool {
+     !v.failed
+ }
+
+-fn decode_signature(data: &[u8]) -> Option<[u8; 64]> {
+-    let bytes = match payload::read_field(&data, 0, data.len(), Layout::Compact) {
+-        Some(s) => s,
+-        None => {
+-            return None;
+-        }
+-    };
+-    if bytes.end != data.len() {
++// The only canonical compact representation has a two-byte field
++// length (136), the little-endian u64 count (64) and 64 framed bytes.
++fn has_signature_header(data: &[u8]) -> bool
++    ensures result == signature_header(data)
++{
++    data.len() == 138 && data[0] == 136 && data[1] == 1 && data[2] == 64
++        && data[3] == 0 && data[4] == 0 && data[5] == 0 && data[6] == 0
++        && data[7] == 0 && data[8] == 0 && data[9] == 0
++}
++
++fn decode_signature(data: &[u8]) -> Option<[u8; 64]>
++    ensures result != None ==> signature_header(data)
++    ensures result != None ==> forall |j in 0..64| data[10 + 2 * j] == 1
++    ensures well_formed_signature(data) ==> result != None
++    ensures match result {
++        Some(sig) => data.len() == 138 && (forall |j in 0..64| sig[j] == data[11 + 2 * j]),
++        None => true,
++    }
++{
++    if !has_signature_header(&data) {
+         return None;
+     }
+-    let count = match payload::read_word(&data, bytes.start, bytes.end, 8) {
+-        Some(w) => w,
+-        None => {
++    let mut sig = [0u8; 64];
++    let mut i: usize = 0;
++    while i < 64
++        invariant i <= 64
++        invariant forall |j in 0..i| data[10 + 2 * j] == 1
++        invariant forall |j in 0..i| sig[j] == data[11 + 2 * j]
++        decreases 64 - i
++    {
++        proof { assert well_formed_signature(data) ==> data[10 + 2 * i] == 1; }
++        if data[10 + 2 * i] != 1 {
+             return None;
+         }
+-    };
+-    if count.value != 64 {
+-        return None;
+-    }
+-    let mut sig = [0u8; 64];
+-    let end = payload::read_array(&data, count.next, bytes.end, Layout::Compact, &mut sig);
+-    if end != Some(bytes.end) {
+-        return None;
++        sig[i] = data[11 + 2 * i];
++        i += 1;
+     }
+     Some(sig)
+ }
+@@ -181,14 +214,32 @@ fn compact_signature_requires_exact_sequence() {
+     let mut i: usize = 10;
+     while i < 138
+         invariant i <= 138
++        invariant i % 2 == 0
++        invariant 10 <= i
++        invariant signature_header(data)
++        invariant element_lengths(data, (i as int - 10) / 2)
++        invariant signature_bytes(data, [0u8; 64])
+         decreases 138 - i
+     {
++        proof {
++            let j = (i as int - 10) / 2;
++            assert i == 10 + 2 * j;
++            let next = data.update(i, 1);
++            add_marker(data, next, j);
++            keep_values(data, next, [0u8; 64], j);
++        }
+         data[i] = 1;
+         i += 2;
+     }
++    proof { assert well_formed_signature(data); }
+     let ok = decode_signature(&data);
++    proof {
++        assert ok != None;
++        same_bytes(data, [0u8; 64], ok);
++    }
+     data[136] = 2;
+     let element = decode_signature(&data);
++    proof { assert element == None; }
+     data[2] = 63;
+     let count = decode_signature(&data);
+     assert ok == Some([0u8; 64]) && element == None && count == None;
+diff --git a/src/signed_payload.proof.mkt b/src/signed_payload.proof.mkt
+new file mode 100644
+index 0000000..8f82f59
+--- /dev/null
++++ b/src/signed_payload.proof.mkt
+@@ -0,0 +1,34 @@
++// Writing an element length extends the marked prefix without
++// changing any of the interleaved signature bytes.
++lemma add_marker(prev: [u8; 138], next: [u8; 138], i: int)
++    requires 0 <= i < 64
++    requires element_lengths(prev, i)
++    requires next == prev.update(10 + 2 * i, 1)
++    ensures element_lengths(next, i + 1)
++{}
++
++lemma keep_values(prev: [u8; 138], next: [u8; 138], sig: [u8; 64], i: int)
++    requires 0 <= i < 64
++    requires signature_bytes(prev, sig)
++    requires next == prev.update(10 + 2 * i, 1)
++    ensures signature_bytes(next, sig)
++{}
++
++lemma same_bytes(data: Seq<u8>, expected: [u8; 64], actual: Option<[u8; 64]>)
++    requires data.len() == 138
++    requires forall |j in 0..64| data[11 + 2 * j] == expected[j]
++    requires actual != None
++    requires match actual {
++        Some(sig) => data.len() == 138 && (forall |j in 0..64| sig[j] == data[11 + 2 * j]),
++        None => true,
++    }
++    ensures actual == Some(expected)
++{
++    match actual {
++        Some(sig) => {
++            assert forall |j in 0..64| sig[j] == expected[j];
++            assert sig == expected;
++        },
++        None => { assert false; }
++    }
++}
 diff --git a/src/signed_payload.spec.mkt b/src/signed_payload.spec.mkt
-index b781aac..da2a0ad 100644
+index b781aac..245ec97 100644
 --- a/src/signed_payload.spec.mkt
 +++ b/src/signed_payload.spec.mkt
-@@ -21,9 +21,45 @@ pub struct Verifier {
+@@ -21,9 +21,65 @@ pub struct Verifier {
      failed: bool,
  }
 
@@ -3083,6 +3661,26 @@ index b781aac..da2a0ad 100644
 +    ensures old(v).failed ==> v == old(v)
 +    ensures old(v).field == 0 && old(v).left == 0 && old(v).used == 0
 +        && byte < 128 && byte != (if old(v).deployment.genesis { 4 } else { 37 }) ==> !result;
++
++// A compact field contains a fixed-width count and one length byte
++// before each signature byte. The field length excludes its own prefix.
++spec fn signature_header(data: Seq<u8>) -> bool {
++    data.len() == 138 && data[0] == 136 && data[1] == 1 && data[2] == 64
++        && data[3] == 0 && data[4] == 0 && data[5] == 0 && data[6] == 0
++        && data[7] == 0 && data[8] == 0 && data[9] == 0
++}
++
++spec fn well_formed_signature(data: Seq<u8>) -> bool {
++    signature_header(data) && (forall |j in 0..64| data[10 + 2 * j] == 1)
++}
++
++spec fn element_lengths(data: Seq<u8>, n: int) -> bool {
++    data.len() == 138 && 0 <= n <= 64 && forall |j in 0..n| data[10 + 2 * j] == 1
++}
++
++spec fn signature_bytes(data: Seq<u8>, sig: [u8; 64]) -> bool {
++    data.len() == 138 && forall |j in 0..64| data[11 + 2 * j] == sig[j]
++}
 
  /// Check the compact TransactionSignature over the marked bare payload digest.
  /// This authenticates bytes. Instruction semantics and permissions are separate.
@@ -3118,34 +3716,132 @@ index b781aac..da2a0ad 100644
 +example verify(initial(DEPLOYMENT), []) == false;
 +example verify(initial(DEPLOYMENT), [0u8; 138]) != true;
 diff --git a/src/stream_block.mkt b/src/stream_block.mkt
-index c4b7d99..07379c8 100644
+index c4b7d99..c234740 100644
 --- a/src/stream_block.mkt
 +++ b/src/stream_block.mkt
-@@ -25,7 +25,10 @@ pub fn canonical(message: &mut [u8], used: usize) -> Option<usize> {
+@@ -11,9 +11,21 @@ pub fn canonical(message: &mut [u8], used: usize) -> Option<usize> {
+     if !compact_record::done(&tuple) || block.start < 41 { return None; }
+     let mut fields = compact_record::reader(&message, block);
+     let mut count: usize = 0;
+-    while count < 4 decreases 4 - count {
++    // Every nonempty field consumes a length prefix and at least one byte.
++    while count < 4
++        invariant count <= 4
++        invariant fields.ok && fields.end == block.end
++        invariant block.start + 2 * count <= fields.at <= fields.end
++        invariant fields.at == block.start + 2 * count ==>
++            forall |k in 0..count| message[block.start + 2 * k] == 1
++        decreases 4 - count
++    {
++        ghost let before = fields.at as int;
+         let field = compact_record::field(&message, &mut fields);
+         if field.start >= field.end { return None; }
++        proof {
++            minimum_step(message, block.start as int, count as int, before, fields.at as int);
++        }
+         count += 1;
+     }
+     if !compact_record::done(&fields) { return None; }
+@@ -25,23 +37,43 @@ pub fn canonical(message: &mut [u8], used: usize) -> Option<usize> {
      // Both frames have the same compact layout. The original sole-field prefix
      // always leaves room for the version octet before the SignedBlock header.
      let mut j: usize = 40;
 -    while j > 0 decreases j {
 +    while j > 0
 +        invariant j <= 40
++        invariant forall |i in 41..message.len()| message[i] == old(message)[i]
 +        decreases j
 +    {
          message[j] = message[j - 1];
          j -= 1;
      }
+     message[0] = 1;
+-    while j < 16 decreases 16 - j {
++    while j < 16
++        invariant j <= 16
++        invariant message[0] == 1
++        invariant forall |i in 41..message.len()| message[i] == old(message)[i]
++        decreases 16 - j
++    {
+         message[7 + j] = signed_schema[j];
+         j += 1;
+     }
+     j = 0;
+-    while j < 8 decreases 8 - j {
++    while j < 8
++        invariant j <= 8
++        invariant message[0] == 1
++        invariant forall |i in 41..message.len()| message[i] == old(message)[i]
++        decreases 8 - j
++    {
+         message[24 + j] = ((size as u64) >> ((j * 8) as u32)) as% u8;
+         message[32 + j] = (crc >> ((j * 8) as u32)) as% u8;
+         j += 1;
+     }
+     j = 0;
+-    while j < size decreases size - j {
++    while j < size
++        invariant j <= size
++        invariant 41 <= block.start && block.start + size == used && used <= message.len()
++        invariant message[0] == 1
++        invariant block.start == 41 ==> forall |i in 41..message.len()| message[i] == old(message)[i]
++        decreases size - j
++    {
+         message[41 + j] = message[block.start + j];
+         j += 1;
+     }
+diff --git a/src/stream_block.proof.mkt b/src/stream_block.proof.mkt
+new file mode 100644
+index 0000000..9400521
+--- /dev/null
++++ b/src/stream_block.proof.mkt
+@@ -0,0 +1,22 @@
++// A nonempty compact field consumes at least two octets. If all space
++// so far was used at this lower bound, each prefix must be one.
++lemma minimum_step(data: Seq<u8>, start: int, k: int, before: int, after: int)
++    requires 0 <= start && 0 <= k && start + 2 * k <= before
++    requires before + 2 <= after <= data.len()
++    requires before == start + 2 * k ==> forall |i in 0..k| data[start + 2 * i] == 1
++    requires after == before + 2 ==> data[before] == 1
++    ensures after == start + 2 * (k + 1) ==> forall |i in 0..k+1| data[start + 2 * i] == 1
++{
++    if after == start + 2 * (k + 1) {
++        assert before == start + 2 * k;
++        assert after == before + 2;
++        assert forall |i in 0..k+1| data[start + 2 * i] == 1 by {
++            if i < k {
++                assert data[start + 2 * i] == 1;
++            } else {
++                assert i == k;
++                assert data[before] == 1;
++            }
++        };
++    }
++}
 diff --git a/src/stream_block.spec.mkt b/src/stream_block.spec.mkt
-index 4cbe7e0..befc15d 100644
+index 4cbe7e0..09af344 100644
 --- a/src/stream_block.spec.mkt
 +++ b/src/stream_block.spec.mkt
-@@ -1,4 +1,26 @@
+@@ -1,4 +1,37 @@
  /// Recover canonical V1 SignedBlockWire in place from Torii's complete compact BlockMessage.
  /// Verifies the outer schema, checksum, sole tuple field and the four SignedBlock field extents.
  /// On failure the input is preserved. Consensus and execution commitments are verified separately.
 -pub fn canonical(message: &mut [u8], used: usize) -> Option<usize>;
 +pub fn canonical(message: &mut [u8], used: usize) -> Option<usize>
 +    ensures match result {
-+        Some(n) => 41 <= n <= message.len(),
++        Some(n) => 49 <= n <= used && used <= message.len()
++            && old(message)[0] == 78 && message[0] == 1,
 +        None => message == old(message),
++    }
++    ensures match result {
++        Some(n) => 49 <= n <= used && used <= message.len()
++            && (n < 169 ==> n == used && old(message)[40] == n - 41)
++            && (n == 49 ==> forall |k in 0..4| old(message)[41 + 2 * k] == 1),
++        None => true,
++    }
++    ensures match result {
++        Some(n) => n == used ==> forall |i in 41..message.len()| message[i] == old(message)[i],
++        None => true,
 +    };
 +
 +const MESSAGE: [u8; 49] = [
@@ -3166,10 +3862,64 @@ index 4cbe7e0..befc15d 100644
 +example canonical(MESSAGE => SIGNED, 49) == Some(49);
 +example canonical(MESSAGE => SIGNED, 49) != Some(40);
 diff --git a/src/transaction.mkt b/src/transaction.mkt
-index 783c047..723fbb6 100644
+index 783c047..f504525 100644
 --- a/src/transaction.mkt
 +++ b/src/transaction.mkt
-@@ -44,7 +44,9 @@ fn timing_fields(data: &[u8], start: usize, layout: Layout) -> Option<Timing> {
+@@ -2,13 +2,42 @@ use signed_payload::Deployment;
+ use hex::LetterCase;
+ use payload::Layout;
+
++// A present nonce is exactly four little-endian octets and may not be zero.
++fn nonce_word(data: &[u8], at: usize, end: usize) -> Option<u64>
++    ensures match result {
++        Some(n) => 0 < n <= 4294967295 && at + 4 == end && end <= data.len()
++            && n == data[at] as int + data[at + 1] as int * 256
++                + data[at + 2] as int * 65536 + data[at + 3] as int * 16777216,
++        None => at + 4 != end || end > data.len()
++            || (data[at] == 0 && data[at + 1] == 0 && data[at + 2] == 0 && data[at + 3] == 0),
++    }
++{
++    if at > end || end > data.len() || end - at != 4 {
++        return None;
++    }
++    let value = data[at] as u64 + data[at + 1] as u64 * 256
++        + data[at + 2] as u64 * 65536 + data[at + 3] as u64 * 16777216;
++    if value == 0 { None } else { Some(value) }
++}
++
+ fn optional_nonzero(
+     data: &[u8],
+     start: usize,
+     end: usize,
+     layout: Layout,
+     width: usize,
+-) -> Option<u64> {
++) -> Option<u64>
++    ensures start < end <= data.len() && data[start] == 0 ==>
++        result == (if start + 1 == end { Some(0) } else { None })
++    ensures match result {
++        Some(n) => start < end <= data.len()
++            && (if n == 0 { data[start] == 0 && start + 1 == end }
++                else { data[start] == 1 && start + width < end
++                    && (width != 4 || data[end - 4] != 0 || data[end - 3] != 0
++                        || data[end - 2] != 0 || data[end - 1] != 0) }),
++        None => true,
++    }
++{
+     let field = match payload::read_option(&data, start, end, layout) {
+         Some(value) => value,
+         None => {
+@@ -22,6 +51,9 @@ fn optional_nonzero(
+     if field.tag == 0 {
+         return Some(0);
+     }
++    if width == 4 {
++        return nonce_word(&data, field.start, field.end);
++    }
+     match payload::read_nonzero(&data, field.start, field.end, width) {
+         Some(word) => if word.next == end { Some(word.value) } else { None },
+         None => None,
+@@ -44,7 +76,9 @@ fn timing_fields(data: &[u8], start: usize, layout: Layout) -> Option<Timing> {
                  return None;
              }
          };
@@ -3180,7 +3930,7 @@ index 783c047..723fbb6 100644
              let word = match payload::read_word(&data, field.start, field.end, 8) {
                  Some(value) => value,
                  None => {
-@@ -56,7 +58,7 @@ fn timing_fields(data: &[u8], start: usize, layout: Layout) -> Option<Timing> {
+@@ -56,7 +90,7 @@ fn timing_fields(data: &[u8], start: usize, layout: Layout) -> Option<Timing> {
              }
              created = word.value;
          }
@@ -3189,7 +3939,7 @@ index 783c047..723fbb6 100644
              let value = match optional_nonzero(&data, field.start, field.end, layout, 8) {
                  Some(n) => n,
                  None => {
-@@ -65,17 +67,19 @@ fn timing_fields(data: &[u8], start: usize, layout: Layout) -> Option<Timing> {
+@@ -65,17 +99,19 @@ fn timing_fields(data: &[u8], start: usize, layout: Layout) -> Option<Timing> {
              };
              ttl = value;
          }
@@ -3211,7 +3961,7 @@ index 783c047..723fbb6 100644
      }
      if at != data.len() {
          return None;
-@@ -133,7 +137,12 @@ fn field_count_and_frame_identity() {
+@@ -133,7 +169,12 @@ fn field_count_and_frame_identity() {
      assert ok == Some(Timing { creation_time_ms: 7, ttl_or_zero: 0, nonce_or_zero: 0 });
  }
 
@@ -3225,22 +3975,22 @@ index 783c047..723fbb6 100644
      let sig = match payload::read_field(&envelope, at, envelope.len(), layout) {
          Some(span) => span,
          None => {
-@@ -275,7 +284,9 @@ fn entrypoint_framing_and_capacity() {
+@@ -275,7 +316,9 @@ fn entrypoint_framing_and_capacity() {
      assert fixed == Some(42) && wrong_layout == None;
  }
 
 -fn network_literal_matches(hash: &[u8; 32], expected: &[u8]) -> bool {
 +fn network_literal_matches(hash: &[u8; 32], expected: &[u8]) -> bool
-+    ensures result ==> expected.len() == 74
++    ensures result ==> expected.len() == 74 && (hash[31] & 1) != 0
 +{
      if expected.len() != 74 || (hash[31] & 1) == 0 {
          return false;
      }
 diff --git a/src/transaction.spec.mkt b/src/transaction.spec.mkt
-index edf0aaa..d6c0f5d 100644
+index edf0aaa..b4763a5 100644
 --- a/src/transaction.spec.mkt
 +++ b/src/transaction.spec.mkt
-@@ -10,35 +10,96 @@ pub struct Timing {
+@@ -10,35 +10,103 @@ pub struct Timing {
 
  /// Read timing and nonce from exactly one complete Norito TransactionPayload frame.
  /// This checks the outer layout, field boundaries and the three projected fields.
@@ -3269,28 +4019,35 @@ index edf0aaa..d6c0f5d 100644
  /// payload frame. The caller hashes exactly the returned byte count. This projection
  /// checks framing only. Typed validation and signature verification belong to admission.
 -pub fn write_external_entrypoint(data: &[u8], out: &mut [u8]) -> Option<usize>;
++/// The 40-byte header is replaced by a four-byte tag and at least one length byte.
 +pub fn write_external_entrypoint(data: &[u8], out: &mut [u8]) -> Option<usize>
++    ensures out.len() + 35 < data.len() ==> out == old(out)
 +    ensures match result {
-+        Some(n) => 40 <= data.len() && 4 <= n <= out.len(),
++        Some(n) => 40 <= data.len() && 5 <= n <= out.len()
++            && frame::declared(data) == Layout::Compact
++            && data.len() <= n + 35,
 +        None => true,
 +    };
 
  /// Compare the first field of a framed payload with a canonical NetworkId literal.
  /// The genesis marker never matches an ordinary deployment. Other fields remain unchecked.
 -pub fn matches_network(data: &[u8], expected: &[u8]) -> bool;
++/// Even a dense ordinary NetworkId needs a field length, a tag, a second length and 32 bytes.
 +pub fn matches_network(data: &[u8], expected: &[u8]) -> bool
-+    ensures result ==> 40 <= data.len() && expected.len() == 74;
++    ensures result ==> 75 <= data.len() && expected.len() == 74;
 
  /// Authenticate one compact, single-key Ed25519, secp256k1 or SM2 SignedTransaction for an ordinary
  /// deployment. The network is the pinned genesis hash. This does not execute it.
 -pub fn verify_single(envelope: &[u8], network: [u8; 32]) -> bool;
++/// A complete envelope needs the 40-byte header, two field lengths, 138 signature bytes
++/// and the two-byte absent multisig field. Each length occupies at least one byte.
 +pub fn verify_single(envelope: &[u8], network: [u8; 32]) -> bool
-+    ensures result ==> 40 <= envelope.len();
++    ensures result ==> 182 <= envelope.len();
 
  /// Verify an exact initialized envelope prefix under the pinned network.
 -pub fn verify_single_prefix(envelope: &[u8], used: usize, network: [u8; 32]) -> bool;
 +pub fn verify_single_prefix(envelope: &[u8], used: usize, network: [u8; 32]) -> bool
-+    ensures result ==> 40 <= used <= envelope.len();
++    ensures result ==> 182 <= used <= envelope.len();
 
 -/// Verify a Compact single-key Ed25519 or secp256k1 envelope embedded in its parent buffer. Return the
 +/// Verify a Compact single-key Ed25519, secp256k1 or SM2 envelope embedded in its parent buffer. Return the
@@ -3298,7 +4055,7 @@ index edf0aaa..d6c0f5d 100644
 -pub fn authenticated_payload(envelope: &[u8], span: Span, network: [u8; 32]) -> Option<Span>;
 +pub fn authenticated_payload(envelope: &[u8], span: Span, network: [u8; 32]) -> Option<Span>
 +    ensures match result {
-+        Some(s) => span.start < s.start <= s.end && s.end + 2 == span.end && span.end <= envelope.len(),
++        Some(s) => span.start + 140 <= s.start <= s.end && s.end + 2 == span.end && span.end <= envelope.len(),
 +        None => true,
 +    };
 +

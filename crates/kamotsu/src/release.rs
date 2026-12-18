@@ -274,7 +274,9 @@ fn build_release(ctx: &Ctx, locked: bool, options: Option<&ProveOptions>, reques
         }
     }
     let previous = previous_lock(&pkg).and_then(Result::ok);
-    let migrating = previous.as_ref().is_some_and(|lock| Profile::named(&lock.toolchain.saniwa_profile) != Some(profile))
+    // A change between two native profiles can change the canonical assertion
+    // goals. Preserve the previous lock until the new proof run succeeds.
+    let migrating = previous.as_ref().is_some_and(|lock| lock.toolchain.saniwa_profile != proved.identity.saniwa_profile)
         || (requested.is_some() && profile != Profile::for_package(&pkg, None));
     let migration_complete = !migrating || admission.is_ok();
     if !locked && migration_complete {
@@ -480,7 +482,7 @@ fn build_release(ctx: &Ctx, locked: bool, options: Option<&ProveOptions>, reques
         )),
     }
     r.status("Kamotsu", format!("published release {}/{filename} ({artifact_digest}) from generation {}; stage S0, back-end evidence {}", release.display(), dir.display(), ofuda.codegen.evidence_kind()));
-    r.services_assurance(&ofuda);
+    r.services_assurance(&ofuda, pkg.program());
     let mut record = json!({
         "reviewed": !signed.is_empty(), "package": name, "ofuda": ofuda_digest.to_string(), "artifact": artifact_digest.to_string(),
         "obligations": proved.g.obligations.len(), "dir": dir.display().to_string(),

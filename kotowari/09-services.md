@@ -29,7 +29,7 @@ feature (D-199): `dyn Trait`, `async`/`await`, returned or stored references, li
 raw pointers, `trusted fn`, `extern fn`, floating point, `char`, `isize`, macros (including
 `format!` and derive macros beyond `Copy`, `Clone` and `Eq`), user `Drop` impls, associated
 types and constants, blanket impls, specialisation, mutable statics, borrowing scoped tasks,
-relaxed atomics, TLS servers, parameterised capabilities, generic or
+relaxed atomics, parameterised capabilities, generic or
 effectful C exports, mutual recursion, nested modules, build scripts and independently
 compiled libraries.
 
@@ -327,7 +327,7 @@ replays the conformance corpus of D-198.
 - Crypto host operations are uninterpreted. The Makoto crypto libraries remain development
   implementations until their timing behaviour, memory wiping and test vectors are
   qualified.
-- No TLS server. Windows client TLS and crypto require the
+- Windows TLS 1.3 clients, servers and crypto operations require the
   [static provider](../docs/windows-services.md#static-tls-and-cryptography).
   Tasks do not migrate between workers.
 - Performance parity for crypto kernels (P3) depends on back-end instruction kernels (ch. 05

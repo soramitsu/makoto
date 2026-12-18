@@ -57,6 +57,7 @@ static int tcp_test(void) {
     const uint8_t packet[] = {8, 0, 255, 9};
     CHECK(mk_os_listen(host, 8, 9, 0, 4) == -22);
     CHECK(mk_os_listen(host, sizeof host, sizeof host, 0, 4) == -22);
+    CHECK(mk_os_listen((const uint8_t *)"\xff", 1, 1, 0, 4) == -22);
     CHECK(mk_os_connect(host, sizeof host, 9, 0, 5000) == -22);
     CHECK(mk_os_connect(host, sizeof host, 9, 1, 0) == -22);
     int64_t listener = mk_os_listen(host, sizeof host, 9, 0, 4);

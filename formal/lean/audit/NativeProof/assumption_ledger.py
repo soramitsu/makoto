@@ -15,16 +15,18 @@ ROOT = HERE.parents[3]
 TARGET = HERE / "AssumptionLedgerSource.lean"
 # Includes complete Rust items. A new nested field, enum constructor, early
 # return, table filter, or later mutation of the collected ledger requires review.
-SHAPE = "55f0dcfa39516dba47734bd9e617c7ba238f4cb26805619e92c815a378f6d048"
+SHAPE = "c527ddb14c0e385676c0ffd17a7997d6e2f45c2e2b4851cf46203a8dac6c1ffe"
 ITEMS = {
     "makoto-core/src/exec.rs": ["Func", "Stmt", "StmtKind", "SwitchArm", "GhostStmt", "GhostKind", "GhostArm"],
     "makoto-core/src/lib.rs": ["Program", "Lemma", "is_axiom"],
+    "makoto-core/src/contract_model.rs": ["Model", "Function"],
     "makoto-validate/src/build.rs": ["intrinsic_func", "record_func"],
     "makoto-validate/src/validate.rs": ["validate_partial", "run", "intrinsic_records",
                                         "record_shape", "host_record_02", "family_record"],
     "ukehi/src/enumerate.rs": ["enumerate", "enumerate_with", "admit", "enumerate_validated_with", "walk_ghost", "walk_stmts", "ledger"],
     "ukehi/src/model.rs": ["Obligations", "LedgerEntry", "LedgerKind"],
-    "kamotsu/src/prove.rs": ["Generated", "generate_goals", "SpecFnSite", "from"],
+    "kamotsu/src/prove.rs": ["Generated", "generate_goals", "generate_modular_goals", "SpecFnSite", "from"],
+    "kamotsu/src/native_proof/closed_test.rs": ["bind"],
     "kamotsu/src/compiler.rs": ["check_ledger"],
     "ukehi/src/names.rs": ["spec_spelling", "encoded_component"],
 }
@@ -94,10 +96,26 @@ def sources():
     for file, names in ITEMS.items():
         source = (ROOT / "crates" / file).read_text()
         parts.extend(f"// {file}::{name}\n" + item(source, name) for name in names)
+    # run() now delegates construction of the validator. It must keep the
+    # original program reference when checking bodyless intrinsic records.
+    constructor = """impl<'p> V<'p> {
+    fn new(p: &'p Program) -> Self {
+        Self { p, diags: Vec::new(), scratch_effect: None }
+    }"""
+    if (ROOT / "crates/makoto-validate/src/validate.rs").read_text().count(constructor) != 1:
+        raise ValueError("changed validator program binding")
     core = ROOT / "crates/makoto-core/src"
-    carriers = set().union(*(body_carriers(path.read_text()) for path in core.rglob("*.rs")))
-    if carriers != {"Func", "Stmt", "StmtKind", "SwitchArm", "GhostStmt", "GhostKind", "GhostArm", "Lemma", "Block"}:
-        raise ValueError(f"unrecognized Core body carriers: {sorted(carriers)}")
+    # The private model is a serialization of a cloned body. The ledger
+    # scans the original Func including its ghost statements. Qualify names
+    # by file so the model cannot hide a new carrier elsewhere in Core.
+    carriers = {str(path.relative_to(core)): names for path in core.rglob("*.rs")
+                if (names := body_carriers(path.read_text()))}
+    if carriers != {
+        "exec.rs": {"Func", "Stmt", "StmtKind", "SwitchArm", "GhostStmt", "GhostKind", "GhostArm", "Block"},
+        "lib.rs": {"Lemma"},
+        "contract_model.rs": {"Function"},
+    }:
+        raise ValueError(f"unrecognized Core body carriers: {carriers}")
     declarations = (core / "exec.rs").read_text()
     if "pub type Block = Vec<Stmt>;" not in declarations or not re.search(
         r"#\[derive\([^]\n]*\bPartialEq\b[^]\n]*\)\]\npub struct Func \{", declarations

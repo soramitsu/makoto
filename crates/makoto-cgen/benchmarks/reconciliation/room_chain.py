@@ -9,6 +9,7 @@ import platform
 import subprocess
 
 import mixes
+import paired_stats
 from mixes import arm, compile_commands, digest, require
 import driver
 import timing
@@ -85,7 +86,7 @@ def build(base, root, body, fixture, inputs, meta):
     })
 
 
-def check(base, root, measure=False, *, fixture=None):
+def check(base, root, measure=False, *, fixture=None, seen=None):
     if fixture is None:
         fixture = replace(mixes.room_fixture(base), reference=mixes.HEADROOM)
     body = mixes.check_inputs(base, fixture)
@@ -105,6 +106,11 @@ def check(base, root, measure=False, *, fixture=None):
     binary = image(root, fixture, body, inputs)
     require(harness(root / "measure") == harness(base / "measure"), "changed measured path")
     unique = {meta["files"]["trials.csv"]}
+    if seen is None:
+        # For a standalone replay, include the primary in the comparison.
+        # A multi-control study registers that same primary once up front.
+        seen = set()
+        paired_stats.read_blocks(base / "trials.csv", meta["samples"], seen=seen)
     trials = {}
     for label in RUNS:
         trial = root / label
@@ -115,6 +121,7 @@ def check(base, root, measure=False, *, fixture=None):
         raw = digest(trial / "trials.csv")
         require(raw not in unique, "duplicate trial data")
         unique.add(raw)
+        paired_stats.read_blocks(trial / "trials.csv", meta["samples"], seen=seen)
         trials[label] = {**actual, "load": [run["load_before"][0], run["load_after"][0]]}
     return {"trials": trials, "cpu": info["cpu"], "batch_sha256": fixture.body,
             "reference": fixture.reference, "faster": all(t["faster"] for t in trials.values())}

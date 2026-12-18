@@ -580,6 +580,7 @@ impl<'p> Gen<'p> {
             public: false,
             test: false,
             inline_always: false,
+            contract_cases: Vec::new(),
             params: Vec::new(),
             ret: Ty::Unit,
             locals: self.locals,

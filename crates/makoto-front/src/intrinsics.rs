@@ -482,19 +482,21 @@ mod tests {
         let mut env = Env::new(&loaded, LanguageProfile::V0_2);
         let program = build::ProgramBuilder::new("test").finish();
         let original = declarations(DECLARATIONS).unwrap();
-        for (op, clause) in [
-            (HostOp::ReadAt, "requires pos > 0"),
-            (HostOp::TlsAlpn, "requires h > 0"),
-            (HostOp::Recv, "requires n > 0"),
+        for (op, postconditions, clause) in [
+            (HostOp::ReadAt, 2, "requires pos > 0"),
+            (HostOp::TlsAlpn, 2, "requires h > 0"),
+            (HostOp::TlsServer, 1, "requires h > 0"),
+            (HostOp::Recv, 2, "requires n > 0"),
             (
                 HostOp::Random,
+                2,
                 "ensures result >= 0 ==> written(out) == written(out)",
             ),
         ] {
             let mut record = build::intrinsic_record(&program, Intrinsic::Host(op), &[]).unwrap();
             let mut control = record.clone();
             attach(&mut env, &mut control, &[], &original[op.name()]).unwrap();
-            assert_eq!(control.ensures.len(), 2);
+            assert_eq!(control.ensures.len(), postconditions, "{op:?}");
             assert!(control.requires.is_empty());
 
             let start = DECLARATIONS

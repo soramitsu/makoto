@@ -311,7 +311,7 @@ void mk_net_tls_free(void *tls, bool broken) {
 static int handshake(mk_entry *e, SSL *ssl, uint64_t deadline) {
     for (;;) {
         ERR_clear_error();
-        int status = SSL_connect(ssl);
+        int status = SSL_is_server(ssl) ? SSL_accept(ssl) : SSL_connect(ssl);
         if (status == 1) return 0;
         int code = SSL_get_error(ssl, status);
         if (code != SSL_ERROR_WANT_READ && code != SSL_ERROR_WANT_WRITE) return -EPROTO;
@@ -320,10 +320,11 @@ static int handshake(mk_entry *e, SSL *ssl, uint64_t deadline) {
     }
 }
 
-static SSL_CTX *client_context(bool verified) {
-    SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+static SSL_CTX *tls_context(bool verified, bool server) {
+    SSL_CTX *ctx = SSL_CTX_new(server ? TLS_server_method() : TLS_client_method());
     if (!ctx) return NULL;
-    if (verified) SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+    if (verified) SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER |
+        (server ? SSL_VERIFY_FAIL_IF_NO_PEER_CERT : 0), NULL);
     SSL_CTX_set_mode(ctx, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
     if (SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION) != 1 ||
         SSL_CTX_set_max_proto_version(ctx, TLS1_3_VERSION) != 1) {
@@ -374,7 +375,7 @@ static int64_t tls_upgrade(int64_t h, const uint8_t *host, uint64_t cap, uint64_
     unsigned char proto[256];
     proto[0] = (unsigned char)an;
     memcpy(proto + 1, alpn, (size_t)an);
-    SSL_CTX *ctx = client_context(verified);
+    SSL_CTX *ctx = tls_context(verified, false);
     SSL *ssl = NULL;
     if (ctx && (!verified || SSL_CTX_set_default_verify_paths(ctx) == 1)) ssl = SSL_new(ctx);
     SSL_CTX_free(ctx);
@@ -499,7 +500,7 @@ int64_t mk_os_tls_client(int64_t h, const uint8_t *host, uint64_t cap, uint64_t 
         err = -EINVAL;
     if (!err) err = mk_rt_check_cancel();
     if (err) return upgrade_failed(e, NULL, err);
-    SSL_CTX *ctx = client_context(true);
+    SSL_CTX *ctx = tls_context(true, false);
     if (!ctx) return upgrade_failed(e, NULL, -ENOMEM);
     err = ca_len ? load_roots(ctx, ca, ca_len)
                  : SSL_CTX_set_default_verify_paths(ctx) == 1 ? 0 : -ENOMEM;
@@ -515,6 +516,59 @@ int64_t mk_os_tls_client(int64_t h, const uint8_t *host, uint64_t cap, uint64_t 
     unsigned len = 0;
     SSL_get0_alpn_selected(ssl, &selected, &len);
     if (!verified_peer(ssl) || (len && !alpn_offered(alpn, alpn_len, selected, len)))
+        return upgrade_failed(e, ssl, -EPROTO);
+    e->tls = ssl;
+    mk_handle_release(e);
+    return 0;
+}
+
+/* The list is borrowed only during SSL_accept. Reject no-overlap instead
+ * of using the fallback protocol returned by SSL_select_next_proto. */
+struct server_protocols { const uint8_t *data; unsigned len; };
+static int select_protocol(SSL *ssl, const unsigned char **out, unsigned char *len,
+                           const unsigned char *in, unsigned size, void *unused) {
+    (void)unused;
+    const struct server_protocols *p = SSL_get_app_data(ssl);
+    unsigned char *choice = NULL;
+    if (!p || SSL_select_next_proto(&choice, len, p->data, p->len, in, size) != OPENSSL_NPN_NEGOTIATED)
+        return SSL_TLSEXT_ERR_ALERT_FATAL;
+    *out = choice;
+    return SSL_TLSEXT_ERR_OK;
+}
+
+int64_t mk_os_tls_server(int64_t h, const uint8_t *ca, uint64_t ca_len,
+                         const uint8_t *cert, uint64_t cert_len, const uint8_t *key, uint64_t key_len,
+                         const uint8_t *alpn, uint64_t alpn_len, uint64_t deadline) {
+    int64_t err;
+    mk_entry *e = mk_handle_acquire(h, MK_KIND(MK_STREAM), &err);
+    if (!e) return err;
+    if (e->tls) {
+        mk_handle_release(e);
+        return -EBADF;
+    }
+    if (!cert_len || !key_len || !key || !cert || (ca_len && !ca) || (alpn_len && !alpn) ||
+        ca_len > INT_MAX || cert_len > INT_MAX || key_len > INT_MAX || !alpn_list_ok(alpn, alpn_len))
+        return upgrade_failed(e, NULL, -EINVAL);
+    if ((err = mk_rt_check_cancel())) return upgrade_failed(e, NULL, err);
+    SSL_CTX *ctx = tls_context(ca_len != 0, true);
+    if (!ctx) return upgrade_failed(e, NULL, -ENOMEM);
+    err = ca_len ? load_roots(ctx, ca, ca_len) : 0;
+    if (!err) err = load_identity(ctx, cert, cert_len, key, key_len);
+    if (alpn_len) SSL_CTX_set_alpn_select_cb(ctx, select_protocol, NULL);
+    SSL *ssl = err ? NULL : SSL_new(ctx);
+    SSL_CTX_free(ctx);
+    if (err || !ssl) return upgrade_failed(e, ssl, err ? err : -ENOMEM);
+    struct server_protocols protocols = { alpn, (unsigned)alpn_len };
+    if (!SSL_set_app_data(ssl, &protocols) || SSL_set_fd(ssl, e->fd) != 1)
+        return upgrade_failed(e, ssl, -ENOMEM);
+    err = handshake(e, ssl, deadline);
+    SSL_set_app_data(ssl, NULL);
+    if (err) return upgrade_failed(e, ssl, err);
+    const unsigned char *selected = NULL;
+    unsigned len = 0;
+    SSL_get0_alpn_selected(ssl, &selected, &len);
+    if ((ca_len && !verified_peer(ssl)) || (alpn_len && !len) ||
+        (len && !alpn_offered(alpn, alpn_len, selected, len)))
         return upgrade_failed(e, ssl, -EPROTO);
     e->tls = ssl;
     mk_handle_release(e);

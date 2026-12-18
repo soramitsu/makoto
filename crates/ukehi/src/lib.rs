@@ -14,12 +14,16 @@
 //!
 //! - Goals are terms of a small logic AST ([`term`]) built with scoped binder identities;
 //!   printed names are assigned per declaration (A1 §2), so substitution never captures.
+//! - For `makoto-linear/5`, [`closed_test_sites`] selects the assertions whose
+//!   [`closed_test_statement`] binds both the Core program and the modular goal.
 //! - [`proofs`] parses and writes `proofs/<module>/<item>.proof` (appendix A2 §7).
 //! - [`report`] renders `explain`, the AI-protocol request (ch. 04 §8) and the provisional
 //!   `makoto.proof_report.v0` (ch. 07 §4.1).
 //!
 //! Diagnostic codes are listed in [`names`].
 
+mod closed_test;
+mod contract_cases;
 pub mod compat;
 mod contracts;
 mod countdown;
@@ -42,6 +46,7 @@ mod sum;
 mod symex;
 pub mod term;
 
+pub use closed_test::{closed_test_digest, closed_test_sites, closed_test_statement, CLOSED_TEST_RULE_VERSION};
 pub use countdown::Countdowns;
 pub use datatype::Datatypes;
 pub use emit::{

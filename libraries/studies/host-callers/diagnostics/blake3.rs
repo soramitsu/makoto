@@ -1,7 +1,7 @@
 //! Checked execution of the original BLAKE3 module against Rust XOF vectors.
 use kamotsu::{commands::Ctx, Reporter};
 use makoto_core::{FnId, IntTy};
-use makoto_interp::{Interpreter, Limits, Outcome, Run, Value};
+use makoto_interp::{Interpreter, Outcome, Run, Value};
 use std::{io::BufRead, path::PathBuf};
 
 fn bytes(data: &[u8]) -> Value {
@@ -52,10 +52,7 @@ fn main() {
     assert_eq!(package.inventory.tree.to_string(), args.next().unwrap());
     assert!(args.next().is_none());
     let program = package.program();
-    let interpreter = Interpreter::new(program).unwrap().with_limits(Limits {
-        max_steps: 200_000_000,
-        ..Limits::default()
-    });
+    let interpreter = Interpreter::new(program).unwrap();
     let constants = interpreter.check_constants().unwrap();
     assert!(
         constants.ok() && constants.undecided.is_empty(),
@@ -81,7 +78,7 @@ fn main() {
         steps += n;
         checks += held;
     }
-    assert_eq!((tests.tests.len(), examples.examples.len()), (2, 8));
+    assert_eq!((tests.tests.len(), examples.examples.len()), (2, 12));
     println!(
         "{} tests and {} examples passed in {steps} steps with {checks} checks",
         tests.tests.len(),

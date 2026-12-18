@@ -1,5 +1,18 @@
+diff --git a/README.md b/README.md
+index e5832cc..3225caa 100644
+--- a/README.md
++++ b/README.md
+@@ -4,7 +4,7 @@ This [Apache-2.0](LICENSE) Kamotsu library implements Edwards25519 point and sca
+
+ ## API
+
+-- `basepoint_bytes` returns the compressed point for a little-endian scalar. It uses a fixed 256-round schedule, complete point additions and mask-based selection. `reduce_scalar` and `scalar_mul_add` perform modular scalar arithmetic with fixed loop counts. The generated machine code has not undergone an independent timing audit.
++- `basepoint_bytes` returns the compressed point for a little-endian scalar. It uses a fixed 128-round schedule over the low and high halves of the scalar, complete point additions and mask-based selection. `reduce_scalar` and `scalar_mul_add` perform modular scalar arithmetic with fixed loop counts. The generated machine code has not undergone an independent timing audit.
+ - The variable-time public-input predicate `is_prime_order_key(key)` checks that the bytes canonically encode a
+   nonidentity point A with [L]A equal to the identity, where L is the
+   prime subgroup order.
 diff --git a/src/edwards.mkt b/src/edwards.mkt
-index 4bc9666..e26a258 100644
+index 4bc9666..beb1d3f 100644
 --- a/src/edwards.mkt
 +++ b/src/edwards.mkt
 @@ -1,6 +1,8 @@
@@ -13,7 +26,7 @@ index 4bc9666..e26a258 100644
 
  #[derive(Copy)]
  struct Point {
-@@ -60,40 +62,6 @@ const SQRT_MINUS_ONE: Field = [
+@@ -60,40 +62,24 @@ const SQRT_MINUS_ONE: Field = [
      326685,
      11406482,
  ];
@@ -51,10 +64,28 @@ index 4bc9666..e26a258 100644
 -    0,
 -    16,
 -];
++// [2^128]B in affine coordinates. t = x*y mod p. Splitting the
++// scalar into two 128-bit halves lets both share the same doublings.
++const HIGH_BASE: Point = Point {
++    x: [
++        12052516, 1174424, 8175504, 5117753, 40081943,
++        21899680, 43827824, 6656677, 66307167, 19963583,
++    ],
++    y: [
++        66430571, 11486290, 9685879, 15895846, 37962488,
++        12753978, 9394963, 17806014, 40183516, 24949351,
++    ],
++    z: ONE,
++    t: [
++        49361802, 30175825, 28654908, 1258269, 5366162,
++        26364778, 11206659, 391836, 64012102, 1475987,
++    ],
++};
++
  const BASE: Point = Point {
      x: [
          52811034,
-@@ -134,56 +102,112 @@ const BASE: Point = Point {
+@@ -134,59 +120,270 @@ const BASE: Point = Point {
      ],
  };
 
@@ -86,14 +117,94 @@ index 4bc9666..e26a258 100644
 +    carry: u64,
 +}
 +
++spec fn propagated(input: Wide, n: int) -> Pass
++    requires 0 <= n <= 10
++    decreases n
++{
++    if n == 0 { Pass { limbs: ZERO, carry: 0 } } else {
++        let i = n - 1;
++        let prev = propagated(input, i);
++        if i % 2 == 0 {
++            let sum = (input[i] % 67108864) + prev.carry;
++            Pass { limbs: prev.limbs.update(i, (sum % 67108864) as u32),
++                   carry: (input[i] / 67108864 + (sum / 67108864)) as% u64 }
++        } else {
++            let sum = (input[i] % 33554432) + prev.carry;
++            Pass { limbs: prev.limbs.update(i, (sum % 33554432) as u32),
++                   carry: (input[i] / 33554432 + (sum / 33554432)) as% u64 }
++        }
++    }
++}
++
++spec fn carried(input: Field, start: u64, n: int) -> Pass
++    requires 0 <= n <= 10
++    decreases n
++{
++    if n == 0 { Pass { limbs: ZERO, carry: start } } else {
++        let i = n - 1;
++        let prev = carried(input, start, i);
++        let sum = (input[i] as u64) +% prev.carry;
++        if i % 2 == 0 {
++            Pass { limbs: prev.limbs.update(i, (sum % 67108864) as u32), carry: (sum / 67108864) as% u64 }
++        } else {
++            Pass { limbs: prev.limbs.update(i, (sum % 33554432) as u32), carry: (sum / 33554432) as% u64 }
++        }
++    }
++}
++
++spec fn selected(a: Field, b: Field, mask: u32, n: int) -> Field
++    requires 0 <= n <= 10
++    decreases n
++{
++    if n == 0 { ZERO } else {
++        let i = n - 1;
++        selected(a, b, mask, i).update(i, a[i] ^ ((a[i] ^ b[i]) & mask))
++    }
++}
++
++spec fn sub_p(input: Field) -> Field {
++    let t = carried(input, 19, 10);
++    selected(input, t.limbs, 0u32 -% (t.carry as% u32), 10)
++}
++
++spec fn wrapped(input: Pass) -> Pass {
++    carried(input.limbs, 19u64 *% input.carry, 10)
++}
++
++spec fn added(a: Field, b: Field, n: int) -> Wide
++    requires 0 <= n <= 10
++    decreases n
++{
++    if n == 0 { [0u64; 10] } else {
++        let i = n - 1;
++        added(a, b, i).update(i, (a[i] as u64) +% (b[i] as u64))
++    }
++}
++
++spec fn biased(a: Field, b: Field, n: int) -> Wide
++    requires 0 <= n <= 10
++    decreases n
++{
++    if n == 0 { [0u64; 10] } else {
++        let i = n - 1;
++        let limb = if i == 0 { 67108845u64 } else {
++            if i % 2 == 0 { 67108863u64 } else { 33554431u64 }
++        };
++        biased(a, b, i).update(i, (a[i] as u64) +% (256u64 *% limb) -% (b[i] as u64))
++    }
++}
++
 +fn propagate(input: Wide) -> Pass
 +    ensures result.carry <= 1099511627776
++    ensures result == propagated(input, 10)
 +{
 +    let mut out = ZERO;
 +    let mut carry: u64 = 0;
 +    let mut i: usize = 0;
 +    while i < 10
 +        invariant carry <= 1099511627776
++        invariant i <= 10
++        invariant (Pass { limbs: out, carry: carry }) == propagated(input, i as int)
 +        decreases 10 - i
      {
 -        let mut i: usize = 0;
@@ -135,6 +246,7 @@ index 4bc9666..e26a258 100644
 +fn add_carry(input: Field, start: u64) -> Pass
 +    requires start <= 35184372088832
 +    ensures result.carry <= 2097152
++    ensures result == carried(input, start, 10)
 +{
 +    let mut out = ZERO;
 +    let mut carry = start;
@@ -142,6 +254,8 @@ index 4bc9666..e26a258 100644
      while i < 10
 +        invariant carry <= 35184372088832
 +        invariant i > 0 ==> carry <= 2097152
++        invariant i <= 10
++        invariant (Pass { limbs: out, carry: carry }) == carried(input, start, i as int)
          decreases 10 - i
      {
 -        let v = a[i] + carry;
@@ -163,10 +277,72 @@ index 4bc9666..e26a258 100644
  }
 
 -fn select_field(a: Field, b: Field, mask: u64) -> Field {
-+fn widen(input: Field) -> Wide {
++spec fn widened(a: Field, n: int) -> Wide
++    requires 0 <= n <= 10
++    decreases n
++{
++    if n == 0 { [0u64; 10] } else {
++        let i = n - 1;
++        widened(a, i).update(i, a[i] as u64)
++    }
++}
++
++spec fn doubled(a: Field, n: int) -> Wide
++    requires 0 <= n <= 10
++    decreases n
++{
++    if n == 0 { widened(a, 10) } else {
++        let i = n - 1;
++        if i % 2 == 1 {
++            doubled(a, i).update(i, (a[i] as u64) *% 2)
++        } else { doubled(a, i) }
++    }
++}
++
++spec fn factors(b: Field, n: int) -> [u64; 20]
++    requires 0 <= n <= 10
++    decreases n
++{
++    if n == 0 { [0u64; 20] } else {
++        let i = n - 1;
++        factors(b, i).update(i, (b[i] as u64) *% 19).update(10 + i, b[i] as u64)
++    }
++}
++
++spec fn column(row: Wide, columns: [u64; 20], i: int) -> u64
++    requires 0 <= i < 10
++{
++    row[0] *% columns[i + 10]
++        +% row[1] *% columns[i + 9]
++        +% row[2] *% columns[i + 8]
++        +% row[3] *% columns[i + 7]
++        +% row[4] *% columns[i + 6]
++        +% row[5] *% columns[i + 5]
++        +% row[6] *% columns[i + 4]
++        +% row[7] *% columns[i + 3]
++        +% row[8] *% columns[i + 2]
++        +% row[9] *% columns[i + 1]
++}
++
++spec fn convolution(wide: Wide, even_row: Wide, columns: [u64; 20], n: int) -> Wide
++    requires 0 <= n <= 10
++    decreases n
++{
++    if n == 0 { [0u64; 10] } else {
++        let i = n - 1;
++        let row = if i % 2 == 0 { even_row } else { wide };
++        convolution(wide, even_row, columns, i).update(i, column(row, columns, i))
++    }
++}
++
++fn widen(input: Field) -> Wide
++    ensures result == widened(input, 10)
++{
 +    let mut out = [0u64; 10];
 +    let mut i: usize = 0;
 +    while i < 10
++        invariant i <= 10
++        invariant out == widened(input, i as int)
 +        decreases 10 - i
 +    {
 +        out[i] = input[i] as u64;
@@ -178,7 +354,9 @@ index 4bc9666..e26a258 100644
 +// After one pass the low limbs represent a number below 2^255. The
 +// second pass adds at most 19 * 2^40 and can wrap at most once. If it
 +// does, the remaining value is small enough that the final 19 fits.
-+fn normalize_wide(input: Wide) -> Field {
++fn normalize_wide(input: Wide) -> Field
++    ensures result == sub_p(wrapped(wrapped(propagated(input, 10))).limbs)
++{
 +    let first = propagate(input);
 +    let second = add_carry(first.limbs, 19 * first.carry);
 +    let third = add_carry(second.limbs, 19 * second.carry);
@@ -187,31 +365,47 @@ index 4bc9666..e26a258 100644
 +
 +// Adding 19 overflows 255 bits exactly when the representative is >= p.
 +// Select the resulting digits by mask, with no branch on the carry.
-+fn subtract_modulus(input: Field) -> Field {
++fn subtract_modulus(input: Field) -> Field
++    ensures result == sub_p(input)
++{
 +    let reduced = add_carry(input, 19);
 +    select_field(input, reduced.limbs, 0u32 -% (reduced.carry as u32))
 +}
 +
-+fn normalize(input: Field) -> Field {
++fn normalize(input: Field) -> Field
++    ensures result == sub_p(wrapped(wrapped(carried(input, 0, 10))).limbs)
++{
 +    let first = add_carry(input, 0);
 +    let second = add_carry(first.limbs, 19 * first.carry);
 +    let third = add_carry(second.limbs, 19 * second.carry);
 +    subtract_modulus(third.limbs)
 +}
 +
-+fn select_field(a: Field, b: Field, mask: u32) -> Field {
++fn select_field(a: Field, b: Field, mask: u32) -> Field
++    ensures result == selected(a, b, mask, 10)
++{
      let mut out = ZERO;
      let mut i: usize = 0;
      while i < 10
-@@ -196,30 +220,36 @@ fn select_field(a: Field, b: Field, mask: u64) -> Field {
++        invariant i <= 10
++        invariant out == selected(a, b, mask, i as int)
+         decreases 10 - i
+     {
+         out[i] = a[i] ^ ((a[i] ^ b[i]) & mask);
+@@ -195,31 +392,43 @@ fn select_field(a: Field, b: Field, mask: u64) -> Field {
+     out
  }
 
- fn plus(a: Field, b: Field) -> Field {
+-fn plus(a: Field, b: Field) -> Field {
 -    let mut out = ZERO;
++fn plus(a: Field, b: Field) -> Field
++    ensures result == sub_p(wrapped(wrapped(propagated(added(a, b, 10), 10))).limbs)
++{
 +    let mut out = [0u64; 10];
      let mut i: usize = 0;
      while i < 10
          invariant i <= 10
++        invariant out == added(a, b, i as int)
          decreases 10 - i
      {
 -        out[i] = a[i] + b[i];
@@ -222,13 +416,17 @@ index 4bc9666..e26a258 100644
 +    normalize_wide(out)
  }
 
- fn minus(a: Field, b: Field) -> Field {
+-fn minus(a: Field, b: Field) -> Field {
 -    let mut out = ZERO;
 -    let p = MODULUS;
++fn minus(a: Field, b: Field) -> Field
++    ensures result == sub_p(wrapped(wrapped(propagated(biased(a, b, 10), 10))).limbs)
++{
 +    let mut out = [0u64; 10];
      let mut i: usize = 0;
      while i < 10
          invariant i <= 10
++        invariant out == biased(a, b, i as int)
          decreases 10 - i
      {
 -        out[i] = a[i] + 2 * p[i] - b[i];
@@ -247,15 +445,23 @@ index 4bc9666..e26a258 100644
  }
 
  // The ten-term convolution is grouped by destination limb. The lower
-@@ -229,24 +259,25 @@ fn minus(a: Field, b: Field) -> Field {
+@@ -227,26 +436,34 @@ fn minus(a: Field, b: Field) -> Field {
+ // An even destination pairs odd offsets together, consuming one extra bit.
+ // Canonical limbs are below 2^26. Even the ten largest weighted terms sum
  // to less than 2^61, so these u64 products and sums cannot wrap.
- fn product(a: Field, b: Field) -> Field {
+-fn product(a: Field, b: Field) -> Field {
++fn product(a: Field, b: Field) -> Field
++    ensures result == sub_p(wrapped(wrapped(propagated(convolution(widened(a, 10), doubled(a, 10), factors(b, 10), 10), 10))).limbs)
++{
      let mut columns = [0u64; 20];
 -    let mut even_row = a;
 +    let wide = widen(a);
 +    let mut even_row = wide;
      let mut i: usize = 0;
      while i < 10
++        invariant i <= 10
++        invariant columns == factors(b, i as int)
++        invariant even_row == doubled(a, i as int)
          decreases 10 - i
      {
 -        columns[i] = b[i] *% 19;
@@ -272,6 +478,8 @@ index 4bc9666..e26a258 100644
 +    let mut out = [0u64; 10];
      i = 0;
      while i < 10
++        invariant i <= 10
++        invariant out == convolution(wide, even_row, columns, i as int)
          decreases 10 - i
      {
 -        let row = if i % 2 == 0 { even_row } else { a };
@@ -279,7 +487,7 @@ index 4bc9666..e26a258 100644
          out[i] = row[0] *% columns[i + 10]
              +% row[1] *% columns[i + 9]
              +% row[2] *% columns[i + 8]
-@@ -259,7 +290,7 @@ fn product(a: Field, b: Field) -> Field {
+@@ -259,7 +476,7 @@ fn product(a: Field, b: Field) -> Field {
              +% row[9] *% columns[i + 1];
          i += 1;
      }
@@ -288,7 +496,7 @@ index 4bc9666..e26a258 100644
  }
 
  fn square_n(a: Field, n: usize) -> Field {
-@@ -291,25 +322,64 @@ fn sqrt_power(z: Field) -> Field {
+@@ -291,25 +508,64 @@ fn sqrt_power(z: Field) -> Field {
      product(square_n(two_fifty, 2), z)
  }
 
@@ -357,7 +565,7 @@ index 4bc9666..e26a258 100644
          i += 1;
      }
      out
-@@ -340,7 +410,7 @@ fn decode(encoded: &[u8; 32], canonical: bool) -> Option<Point> {
+@@ -340,7 +596,7 @@ fn decode(encoded: &[u8; 32], canonical: bool) -> Option<Point> {
          }
          x = product(x, SQRT_MINUS_ONE);
      }
@@ -366,7 +574,7 @@ index 4bc9666..e26a258 100644
      if canonical && x == ZERO && sign == 1 {
          return None;
      }
-@@ -383,10 +453,14 @@ fn small_order(a: Point) -> bool {
+@@ -383,10 +639,14 @@ fn small_order(a: Point) -> bool {
      same(add(four, four), identity())
  }
 
@@ -382,83 +590,210 @@ index 4bc9666..e26a258 100644
          decreases i
      {
          i -= 1;
-@@ -404,6 +478,7 @@ pub fn reduce_scalar(wide: &[u8; 64]) -> [u8; 32] {
-     let order = ORDER;
-     let mut bit: usize = 512;
-     while bit > 0
-+        invariant bit <= 512
-         decreases bit
+@@ -397,80 +657,142 @@ fn below_order(scalar: &[u8; 32]) -> bool {
+     false
+ }
+
+-// At each step the previous residue is below L, so doubling and appending
+-// one bit fits in 254 bits and needs at most one subtraction of L.
++// One fixed sequence of limb operations per input bit. Subtracting
++// under a mask keeps the control flow independent of the scalar.
++fn shifted_words(prior: [u32; 8], digit: u8) -> [u32; 8]
++    ensures result == shifted(prior, digit)
++{
++    [
++        (prior[0] <<% 1) | (digit as u32),
++        (prior[1] <<% 1) | (prior[0] >> 31),
++        (prior[2] <<% 1) | (prior[1] >> 31),
++        (prior[3] <<% 1) | (prior[2] >> 31),
++        (prior[4] <<% 1) | (prior[3] >> 31),
++        (prior[5] <<% 1) | (prior[4] >> 31),
++        (prior[6] <<% 1) | (prior[5] >> 31),
++        (prior[7] <<% 1) | (prior[6] >> 31),
++    ]
++}
++
++fn difference_words(v: [u32; 8]) -> [u64; 8]
++    ensures result == difference(v)
++{
++    let order = ORDER32;
++    let d0 = (v[0] as u64) -% (order[0] as u64);
++    let d1 = (v[1] as u64) -% (order[1] as u64) -% (d0 >> 63);
++    let d2 = (v[2] as u64) -% (order[2] as u64) -% (d1 >> 63);
++    let d3 = (v[3] as u64) -% (order[3] as u64) -% (d2 >> 63);
++    let d4 = (v[4] as u64) -% (order[4] as u64) -% (d3 >> 63);
++    let d5 = (v[5] as u64) -% (order[5] as u64) -% (d4 >> 63);
++    let d6 = (v[6] as u64) -% (order[6] as u64) -% (d5 >> 63);
++    let d7 = (v[7] as u64) -% (order[7] as u64) -% (d6 >> 63);
++    [d0, d1, d2, d3, d4, d5, d6, d7]
++}
++
++fn subtracted_words(v: [u32; 8], d: [u64; 8]) -> [u32; 8]
++    ensures result == subtracted(v, d)
++{
++    let mask = 0u32 -% ((d[7] >> 63) as% u32);
++    [
++        ((d[0] as% u32) & !mask) | (v[0] & mask),
++        ((d[1] as% u32) & !mask) | (v[1] & mask),
++        ((d[2] as% u32) & !mask) | (v[2] & mask),
++        ((d[3] as% u32) & !mask) | (v[3] & mask),
++        ((d[4] as% u32) & !mask) | (v[4] & mask),
++        ((d[5] as% u32) & !mask) | (v[5] & mask),
++        ((d[6] as% u32) & !mask) | (v[6] & mask),
++        ((d[7] as% u32) & !mask) | (v[7] & mask),
++    ]
++}
++
++fn shift_reduce(prior: [u32; 8], digit: u8) -> [u32; 8]
++    ensures result == appended_bit(prior, digit)
++{
++    let v = shifted_words(prior, digit);
++    subtracted_words(v, difference_words(v))
++}
++
+ pub fn reduce_scalar(wide: &[u8; 64]) -> [u8; 32] {
+-    let mut residue = [0u8; 32];
+-    let order = ORDER;
+-    let mut bit: usize = 512;
+-    while bit > 0
+-        decreases bit
++    let mut residue = [0u32; 8];
++    let mut n: usize = 0;
++    while n < 512
++        invariant n <= 512
++        invariant residue == scalar_prefix(wide, n as int)
++        decreases 512 - n
      {
-         bit -= 1;
-@@ -422,11 +497,12 @@ pub fn reduce_scalar(wide: &[u8; 64]) -> [u8; 32] {
-         let mut borrow: u16 = 0;
-         i = 0;
-         while i < 32
-+            invariant borrow <= 1
-             decreases 32 - i
-         {
-             let value = 256u16 + (residue[i] as u16) - (order[i] as u16) - borrow;
-             diff[i] = (value & 255) as u8;
+-        bit -= 1;
+-        let mut carry = (wide[bit / 8] >> ((bit % 8) as u32)) & 1;
+-        let mut i: usize = 0;
+-        while i < 32
+-            invariant i <= 32
+-            decreases 32 - i
+-        {
+-            let previous = residue[i];
+-            residue[i] = ((previous & 127) << 1) | carry;
+-            carry = previous >> 7;
+-            i += 1;
+-        }
+-        let mut diff = [0u8; 32];
+-        let mut borrow: u16 = 0;
+-        i = 0;
+-        while i < 32
+-            decreases 32 - i
+-        {
+-            let value = 256u16 + (residue[i] as u16) - (order[i] as u16) - borrow;
+-            diff[i] = (value & 255) as u8;
 -            borrow = 1 - (value >> 8);
-+            borrow = 1 - value / 256;
-             i += 1;
-         }
-         let mask = (borrow as u8) -% 1u8;
-@@ -441,35 +517,35 @@ pub fn reduce_scalar(wide: &[u8; 64]) -> [u8; 32] {
-     residue
+-            i += 1;
+-        }
+-        let mask = (borrow as u8) -% 1u8;
+-        i = 0;
+-        while i < 32
+-            decreases 32 - i
+-        {
+-            residue[i] ^= (residue[i] ^ diff[i]) & mask;
+-            i += 1;
+-        }
++        n += 1;
++        let bit = 512 - n;
++        let digit = (wide[bit / 8] >> ((bit % 8) as u32)) & 1;
++        residue = shift_reduce(residue, digit);
++    }
++    let mut out = [0u8; 32];
++    let mut i: usize = 0;
++    while i < 32
++        invariant i <= 32
++        invariant out == scalar_bytes(residue, i as int)
++        decreases 32 - i
++    {
++        out[i] = (residue[i / 4] >> ((i % 4 * 8) as u32)) as% u8;
++        i += 1;
+     }
+-    residue
++    out
  }
 
 -// Public scalars only. A joint scan shares the 253 doublings of sB and kP.
 -// Both inputs are at most L. The subgroup test deliberately passes L itself.
 -// Compute (a*b+c) in radix 256 before reduction. Each accumulator
 -// contains at most 32 products of bytes plus the carry from its neighbor.
-+// Each row adds one byte times b to the previous partial result. The
-+// largest intermediate is 255*255 + 255 + 255, exactly u16::MAX. Its
-+// carry occupies the next, still untouched byte. No input changes the
-+// number of iterations or the addresses accessed here.
- pub fn scalar_mul_add(a: &[u8; 32], b: &[u8; 32], c: &[u8; 32]) -> [u8; 32] {
+-pub fn scalar_mul_add(a: &[u8; 32], b: &[u8; 32], c: &[u8; 32]) -> [u8; 32] {
 -    let mut limbs = [0u32; 64];
-+    let mut wide = [0u8; 64];
++fn product_term(a: &[u8; 32], b: &[u8; 32], k: usize, i: usize) -> u32
++    requires k < 64 && i < 32
++    ensures result <= 65025
++    ensures result == term(a, b, k as int, i as int)
++{
++    if i <= k && k - i < 32 {
++        (a[i] as u32) * (b[k - i] as u32)
++    } else {
++        0
++    }
++}
++
++fn initial(c: &[u8; 32], k: usize) -> u8
++    requires k < 64
++    ensures result == (if k < 32 { c[k as int] } else { 0 })
++{
++    if k < 32 { c[k] } else { 0 }
++}
++
++// At most 32 products and one byte enter each column. Even after
++// adding the incoming carry (at most 8191), the sum fits in 21 bits.
++fn product_column(a: &[u8; 32], b: &[u8; 32], first: u8, k: usize) -> u32
++    requires k < 64
++    ensures result == coefficient(a, b, first, k as int, 32)
++    ensures result <= 2081055
++{
++    let mut sum = first as u32;
      let mut i: usize = 0;
      while i < 32
++        invariant i <= 32
++        invariant sum as int <= 255 + 65025 * (i as int)
++        invariant sum == coefficient(a, b, first, k as int, i as int)
          decreases 32 - i
      {
 -        limbs[i] += c[i] as u32;
-+        wide[i] = c[i];
-+        i += 1;
-+    }
-+    i = 0;
-+    while i < 32
-+        decreases 32 - i
-+    {
-+        let mut carry: u16 = 0;
-         let mut j: usize = 0;
-         while j < 32
-+            invariant carry <= 255
-             decreases 32 - j
-         {
+-        let mut j: usize = 0;
+-        while j < 32
+-            decreases 32 - j
+-        {
 -            limbs[i + j] += (a[i] as u32) * (b[j] as u32);
-+            let v = (a[i] as u16) * (b[j] as u16) + (wide[i + j] as u16) + carry;
-+            wide[i + j] = (v & 255) as u8;
-+            carry = v >> 8;
-             j += 1;
-         }
--        i += 1;
--    }
--    let mut wide = [0u8; 64];
--    let mut carry: u32 = 0;
+-            j += 1;
+-        }
++        sum += product_term(&a, &b, k, i);
+         i += 1;
+     }
++    sum
++}
++
++pub fn scalar_mul_add(a: &[u8; 32], b: &[u8; 32], c: &[u8; 32]) -> [u8; 32] {
+     let mut wide = [0u8; 64];
+     let mut carry: u32 = 0;
 -    i = 0;
 -    while i < 64
 -        decreases 64 - i
--    {
++    let mut k: usize = 0;
++    while k < 64
++        invariant k <= 64
++        invariant carry <= 8191
++        invariant wide == digits(a, b, c, k as int).bytes
++        invariant carry == digits(a, b, c, k as int).carry
++        decreases 64 - k
+     {
 -        let v = limbs[i] + carry;
 -        wide[i] = (v & 255) as u8;
 -        carry = v >> 8;
-+        wide[i + 32] = carry as u8;
-         i += 1;
+-        i += 1;
++        let sum = carry + product_column(&a, &b, initial(&c, k), k);
++        wide[k] = sum as% u8;
++        carry = sum >> 8;
++        k += 1;
      }
      reduce_scalar(&wide)
-@@ -480,21 +556,34 @@ fn invert(z: Field) -> Field {
+ }
+@@ -480,21 +802,34 @@ fn invert(z: Field) -> Field {
      product(square_n(sqrt_power(z), 3), product(product(z, z), z))
  }
 
@@ -497,7 +832,7 @@ index 4bc9666..e26a258 100644
              j += 1;
          }
          i += 1;
-@@ -522,6 +611,7 @@ pub fn montgomery_mul_clamped(scalar: &[u8; 32], coordinate: &[u8; 32]) -> [u8;
+@@ -522,6 +857,7 @@ pub fn montgomery_mul_clamped(scalar: &[u8; 32], coordinate: &[u8; 32]) -> [u8;
      let mut previous: u8 = 0;
      let mut bit: usize = 255;
      while bit > 0
@@ -505,7 +840,7 @@ index 4bc9666..e26a258 100644
          decreases bit
      {
          bit -= 1;
-@@ -530,7 +620,7 @@ pub fn montgomery_mul_clamped(scalar: &[u8; 32], coordinate: &[u8; 32]) -> [u8;
+@@ -530,7 +866,7 @@ pub fn montgomery_mul_clamped(scalar: &[u8; 32], coordinate: &[u8; 32]) -> [u8;
          } else {
              if bit < 3 { 0u8 } else { (scalar[bit / 8] >> ((bit % 8) as u32)) & 1 }
          };
@@ -514,24 +849,124 @@ index 4bc9666..e26a258 100644
          let x = select_field(x2, x3, mask);
          let z = select_field(z2, z3, mask);
          let other_x = select_field(x3, x2, mask);
-@@ -556,13 +646,14 @@ pub fn basepoint_bytes(scalar: &[u8; 32]) -> [u8; 32] {
+@@ -552,32 +888,118 @@ pub fn montgomery_mul_clamped(scalar: &[u8; 32], coordinate: &[u8; 32]) -> [u8;
+     encode_field(product(x2, invert(z2)))
+ }
+
++// Verify the final encoding boundary independently of field arithmetic.
++// The y component is out of range exactly when the 30 middle bytes
++// sum to 7650, the top seven bits are full and the low byte is >=237.
++fn middle_sum(key: &[u8; 32]) -> u16
++    ensures result <= 7650
++    ensures (result == 7650) == saturated(key, 30)
++{
++    let mut sum: u16 = 0;
++    let mut i: usize = 0;
++    while i < 30
++        invariant i <= 30
++        invariant sum as int <= 255 * (i as int)
++        invariant (sum as int == 255 * (i as int)) == saturated(key, i as int)
++        decreases 30 - i
++    {
++        i += 1;
++        sum += key[i] as u16;
++    }
++    sum
++}
++
++fn fold_flag(key: &[u8; 32]) -> u16
++    ensures result <= 1
++    ensures (result == 0) == y_in_range(key)
++    ensures result != 0 ==> key[0] >= 237
++{
++    let middle = middle_sum(&key);
++    let high = (key[31] & 127) as u16;
++    let low = ((key[0] as u16) + 19) / 256;
++    (middle + high + low) / 7778
++}
++
++// The 19 possible noncanonical y values fold to 0..18. Leave the
++// sign bit untouched and keep the selection independent of input data.
++fn fold_low(x: u8, fold: u16) -> u8
++    requires fold <= 1
++    requires fold != 0 ==> x >= 237
++    ensures fold == 0 ==> result == x
++    ensures fold != 0 ==> result < 19
++{
++    ((x as u16) - 237 * fold) as u8
++}
++
++fn apply_fold(key: [u8; 32], fold: u16) -> [u8; 32]
++    requires fold <= 1
++    requires fold != 0 ==> key[0] >= 237
++    ensures fold == 0 ==> result == key
++    ensures fold != 0 ==> result[0] < 19
++{
++    let keep = 1u16 - fold;
++    let mut out = key;
++    out[31] = key[31] - ((key[31] & 127) * (fold as u8));
++    out[0] = fold_low(key[0], fold);
++    let mut i: usize = 1;
++    while i < 31
++        invariant 1 <= i <= 31
++        invariant fold == 0 ==> out == key
++        invariant fold != 0 ==> out[0] < 19
++        decreases 31 - i
++    {
++        out[i] = ((key[i] as u16) * keep) as u8;
++        i += 1;
++    }
++    out
++}
++
++fn fold_encoding(key: [u8; 32]) -> [u8; 32]
++    ensures y_in_range(result)
++    ensures y_in_range(key) ==> result == key
++{
++    let fold = fold_flag(&key);
++    apply_fold(key, fold)
++}
++
++fn select_point(a: Point, b: Point, mask: u32) -> Point {
++    Point {
++        x: select_field(a.x, b.x, mask),
++        y: select_field(a.y, b.y, mask),
++        z: select_field(a.z, b.z, mask),
++        t: select_field(a.t, b.t, mask),
++    }
++}
++
+ pub fn basepoint_bytes(scalar: &[u8; 32]) -> [u8; 32] {
++    let both = add(BASE, HIGH_BASE);
      let mut p = identity();
-     let mut bit: usize = 256;
+-    let mut bit: usize = 256;
++    let mut bit: usize = 128;
      while bit > 0
-+        invariant bit <= 256
++        invariant bit <= 128
          decreases bit
      {
          bit -= 1;
-         let doubled = add(p, p);
-         let with_base = add(doubled, BASE);
-         let digit = (scalar[bit / 8] >> ((bit % 8) as u32)) & 1;
+-        let doubled = add(p, p);
+-        let with_base = add(doubled, BASE);
+-        let digit = (scalar[bit / 8] >> ((bit % 8) as u32)) & 1;
 -        let mask = 0u64 -% (digit as u64);
-+        let mask = 0u32 -% (digit as u32);
-         p = Point {
-             x: select_field(doubled.x, with_base.x, mask),
-             y: select_field(doubled.y, with_base.y, mask),
-@@ -573,11 +664,14 @@ pub fn basepoint_bytes(scalar: &[u8; 32]) -> [u8; 32] {
-     compress(p)
+-        p = Point {
+-            x: select_field(doubled.x, with_base.x, mask),
+-            y: select_field(doubled.y, with_base.y, mask),
+-            z: select_field(doubled.z, with_base.z, mask),
+-            t: select_field(doubled.t, with_base.t, mask),
+-        };
++        let shift = (bit % 8) as u32;
++        let low = (scalar[bit / 8] >> shift) & 1;
++        let high = (scalar[16 + bit / 8] >> shift) & 1;
++        let mask = 0u32 -% (low as u32);
++        let left = select_point(identity(), BASE, mask);
++        let right = select_point(HIGH_BASE, both, mask);
++        let term = select_point(left, right, 0u32 -% (high as u32));
++        p = add(add(p, p), term);
+     }
+-    compress(p)
++    fold_encoding(compress(p))
  }
 
 +// Public scalars only. A joint scan shares the 253 doublings of sB and kP.
@@ -545,7 +980,7 @@ index 4bc9666..e26a258 100644
          decreases bit
      {
          bit -= 1;
-@@ -596,7 +690,32 @@ fn linear(s: &[u8; 32], k: &[u8; 32], point: Point) -> Point {
+@@ -596,7 +1018,32 @@ fn linear(s: &[u8; 32], k: &[u8; 32], point: Point) -> Point {
      sum
  }
 
@@ -579,10 +1014,10 @@ index 4bc9666..e26a258 100644
          Some(p) => p,
          None => {
 diff --git a/src/edwards.spec.mkt b/src/edwards.spec.mkt
-index ae6bbdd..86ba19a 100644
+index ae6bbdd..d47cef7 100644
 --- a/src/edwards.spec.mkt
 +++ b/src/edwards.spec.mkt
-@@ -1,10 +1,76 @@
+@@ -1,20 +1,253 @@
 +const ORDER: [u8; 32] = [
 +    237,
 +    211,
@@ -643,8 +1078,137 @@ index ae6bbdd..86ba19a 100644
 +    if n == 0 || n > 30 { true } else { key[n] == 255 && saturated(key, n - 1) }
 +}
 +
-+spec fn y_in_range(key: [u8; 32]) -> bool {
++pub spec fn y_in_range(key: [u8; 32]) -> bool {
 +    key[0] < 237 || (key[31] & 127) != 127 || !saturated(key, 30)
++}
++
++// L in radix 2^32, least significant limb first.
++const ORDER32: [u32; 8] = [
++    0x5cf5d3ed, 0x5812631a, 0xa2f79cd6, 0x14def9de,
++    0x00000000, 0x00000000, 0x00000000, 0x10000000,
++];
++
++// Append one bit and subtract L when the doubled residue reaches L.
++// Each column difference lies between -2^32 and 2^32 - 1, so bit 63
++// of the wrapping u64 result is exactly its outgoing borrow.
++spec fn shifted(prior: [u32; 8], digit: u8) -> [u32; 8] {
++    [
++        (prior[0] <<% 1) | (digit as u32),
++        (prior[1] <<% 1) | (prior[0] >> 31),
++        (prior[2] <<% 1) | (prior[1] >> 31),
++        (prior[3] <<% 1) | (prior[2] >> 31),
++        (prior[4] <<% 1) | (prior[3] >> 31),
++        (prior[5] <<% 1) | (prior[4] >> 31),
++        (prior[6] <<% 1) | (prior[5] >> 31),
++        (prior[7] <<% 1) | (prior[6] >> 31),
++    ]
++}
++
++spec fn difference(v: [u32; 8]) -> [u64; 8] {
++    let order = ORDER32;
++    let d0 = (v[0] as u64) -% (order[0] as u64);
++    let d1 = (v[1] as u64) -% (order[1] as u64) -% (d0 >> 63);
++    let d2 = (v[2] as u64) -% (order[2] as u64) -% (d1 >> 63);
++    let d3 = (v[3] as u64) -% (order[3] as u64) -% (d2 >> 63);
++    let d4 = (v[4] as u64) -% (order[4] as u64) -% (d3 >> 63);
++    let d5 = (v[5] as u64) -% (order[5] as u64) -% (d4 >> 63);
++    let d6 = (v[6] as u64) -% (order[6] as u64) -% (d5 >> 63);
++    let d7 = (v[7] as u64) -% (order[7] as u64) -% (d6 >> 63);
++    [d0, d1, d2, d3, d4, d5, d6, d7]
++}
++
++spec fn subtracted(v: [u32; 8], d: [u64; 8]) -> [u32; 8] {
++    let mask = 0u32 -% ((d[7] >> 63) as% u32);
++    [
++        ((d[0] as% u32) & !mask) | (v[0] & mask),
++        ((d[1] as% u32) & !mask) | (v[1] & mask),
++        ((d[2] as% u32) & !mask) | (v[2] & mask),
++        ((d[3] as% u32) & !mask) | (v[3] & mask),
++        ((d[4] as% u32) & !mask) | (v[4] & mask),
++        ((d[5] as% u32) & !mask) | (v[5] & mask),
++        ((d[6] as% u32) & !mask) | (v[6] & mask),
++        ((d[7] as% u32) & !mask) | (v[7] & mask),
++    ]
++}
++
++spec fn appended_bit(prior: [u32; 8], digit: u8) -> [u32; 8] {
++    let v = shifted(prior, digit);
++    subtracted(v, difference(v))
++}
++
++spec fn scalar_prefix(wide: [u8; 64], n: int) -> [u32; 8]
++    requires 0 <= n <= 512
++    decreases n
++{
++    if n == 0 {
++        [0u32; 8]
++    } else {
++        let bit = 512 - n;
++        let digit = (wide[bit / 8] >> ((bit % 8) as u32)) & 1;
++        appended_bit(scalar_prefix(wide, n - 1), digit)
++    }
++}
++
++spec fn scalar_bytes(value: [u32; 8], n: int) -> [u8; 32]
++    requires 0 <= n <= 32
++    decreases n
++{
++    if n == 0 {
++        [0u8; 32]
++    } else {
++        let i = n - 1;
++        let byte = (value[i / 4] >> ((i % 4 * 8) as u32)) as% u8;
++        scalar_bytes(value, i).update(i, byte)
++    }
++}
++
++spec fn reduced(wide: [u8; 64]) -> [u8; 32] {
++    scalar_bytes(scalar_prefix(wide, 512), 32)
++}
++
++// The coefficient of 256^k in a*b+c before carrying, restricted
++// to the first n digits of a. Only public digit positions select terms.
++spec fn term(a: [u8; 32], b: [u8; 32], k: int, i: int) -> u32
++    requires 0 <= k < 64 && 0 <= i < 32
++{
++    if i <= k && k - i < 32 {
++        (a[i] as u32) *% (b[k - i] as u32)
++    } else {
++        0
++    }
++}
++
++spec fn coefficient(a: [u8; 32], b: [u8; 32], first: u8, k: int, n: int) -> u32
++    requires 0 <= k < 64 && 0 <= n <= 32
++    decreases n
++{
++    if n == 0 {
++        first as u32
++    } else {
++        let i = n - 1;
++        coefficient(a, b, first, k, i) +% term(a, b, k, i)
++    }
++}
++
++#[derive(Copy)]
++struct ProductDigits {
++    bytes: [u8; 64],
++    carry: u32,
++}
++
++spec fn digits(a: [u8; 32], b: [u8; 32], c: [u8; 32], n: int) -> ProductDigits
++    requires 0 <= n <= 64
++    decreases n
++{
++    if n == 0 {
++        ProductDigits { bytes: [0u8; 64], carry: 0 }
++    } else {
++        let k = n - 1;
++        let prior = digits(a, b, c, k);
++        let first = if k < 32 { c[k] } else { 0 };
++        let x = prior.carry +% coefficient(a, b, first, k, 32);
++        ProductDigits { bytes: prior.bytes.update(k, x as% u8), carry: x >> 8 }
++    }
 +}
 +
  /// Iroha admission requires a canonical, nonidentity point of prime order.
@@ -660,8 +1224,19 @@ index ae6bbdd..86ba19a 100644
 +    ensures result ==> below_limit(s, 32);
 
  /// Return the canonical compressed encoding of a fixed-base scalar product.
- pub fn basepoint_bytes(scalar: &[u8; 32]) -> [u8; 32];
-@@ -17,4 +83,17 @@ pub fn scalar_mul_add(a: &[u8; 32], b: &[u8; 32], c: &[u8; 32]) -> [u8; 32];
+-pub fn basepoint_bytes(scalar: &[u8; 32]) -> [u8; 32];
++pub fn basepoint_bytes(scalar: &[u8; 32]) -> [u8; 32]
++    ensures y_in_range(result);
+
+ /// Reduce a little-endian 512-bit integer modulo the group order.
+-pub fn reduce_scalar(wide: &[u8; 64]) -> [u8; 32];
++pub fn reduce_scalar(wide: &[u8; 64]) -> [u8; 32]
++    ensures result == reduced(wide);
+
+ /// Return the canonical scalar (a*b+c) modulo the group order.
+-pub fn scalar_mul_add(a: &[u8; 32], b: &[u8; 32], c: &[u8; 32]) -> [u8; 32];
++pub fn scalar_mul_add(a: &[u8; 32], b: &[u8; 32], c: &[u8; 32]) -> [u8; 32]
++    ensures result == reduced(digits(a, b, c, 64).bytes);
 
  /// RFC 7748 Montgomery u-coordinate multiplication with scalar clamping.
  /// Accepts all 32-byte encodings, ignores u's high bit and reduces modulo p.
@@ -680,3 +1255,25 @@ index ae6bbdd..86ba19a 100644
 +// Reject y = 2^255 - 19 and y = 2^255 - 1 with the opposite sign.
 +example is_prime_order_key([255u8; 32].update(0, 237).update(31, 127)) == false;
 +example is_prime_order_key([255u8; 32]) != true;
++
++// Little-endian encodings of L and L+1 reduce to zero and one.
++const WIDE_ORDER: [u8; 64] = [
++    237, 211, 245, 92, 26, 99, 18, 88, 214, 156, 247, 162, 222, 249, 222, 20,
++    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16,
++    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
++    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
++];
++example reduce_scalar(WIDE_ORDER) == [0u8; 32];
++example reduce_scalar(WIDE_ORDER.update(0, 238)) != [0u8; 32];
++
++example scalar_mul_add(ORDER, ORDER, [0u8; 32].update(0, 2)) == [0u8; 32].update(0, 2);
++example scalar_mul_add([0u8; 32].update(0, 2), [0u8; 32].update(0, 3), ORDER) != [0u8; 32];
++
++// Test the high half directly, then exclude y = p for the basepoint.
++example basepoint_bytes([0u8; 32].update(16, 1)) == [
++    107, 166, 245, 75, 17, 189, 186, 91,
++    158, 196, 164, 81, 30, 190, 208, 144,
++    58, 156, 194, 38, 182, 30, 241, 149,
++    125, 200, 109, 82, 230, 153, 44, 95,
++];
++example basepoint_bytes([0u8; 32].update(0, 1)) != [255u8; 32].update(0, 237).update(31, 127);

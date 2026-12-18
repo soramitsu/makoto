@@ -2227,6 +2227,7 @@ int main(void) {
                 public: true,
                 test: false,
                 inline_always: false,
+                contract_cases: Vec::new(),
                 params,
                 ret: sig.ret,
                 locals,
@@ -2307,6 +2308,26 @@ int main(void) {
                 let artifact = build(&c, &recipe, &dir.0).unwrap_or_else(|d| panic!("{mode:?} {d:?}"));
                 assert_eq!(stdout(&artifact.path), (Some(0), "41\n42\n1\n".to_owned()), "{mode:?}");
             }
+        }
+
+        /// Constant-folded division cannot reveal an unexpected compiler runtime
+        /// dependency. Keep both operands live through the closed link.
+        #[test]
+        fn wide_runtime_division_builds_closed() {
+            let body = r#"static volatile mk_u128 numerator = ((mk_u128)1 << 96) + 7;
+static volatile mk_u128 denominator = ((mk_u128)1 << 48) + 1;
+int main(void) {
+    mk_u128 a = numerator, b = denominator;
+    mk_u128 q = mk_w_div(a, b, 0), r = mk_w_rem(a, b, 0);
+    return q != ((mk_u128)1 << 48) - 1 || r != 8;
+}
+"#;
+            let c = format!("{}\n{}{}{}", crate::emit::HEADER, crate::int128::PRELUDE,
+                            crate::int128::helpers(body), body);
+            let recipe = Recipe::for_target(Target::Arm64AppleMacos).unwrap();
+            let dir = Stage::new(&std::env::temp_dir()).unwrap();
+            let artifact = build(&c, &recipe, &dir.0).unwrap_or_else(|d| panic!("{d:?}"));
+            assert_eq!(stdout(&artifact.path), (Some(0), String::new()));
         }
 
         /// A program with the `thread` effect and no host operation starts through

@@ -1,0 +1,83 @@
+import RefillMachine
+import BoundaryImage
+
+/-!
+Bind the two previously pinned ranges of bounded::<true> to the
+instruction lists and table used by the generator model. Branch
+indices refer to the entire caller, including the intervening
+slice setup. X29, X21 and the receipt pointer are relative to the
+frame and argument assignments checked at the original entry.
+-/
+namespace NiuePay.A64.Deferred.Capture.Projection.Refill.Code
+open NiuePay.Batch Generator
+set_option maxRecDepth 16384
+set_option maxHeartbeats 3600000
+set_option format.width 200
+
+def initWords : List Nat := @SETUP@
+def bodyWords : List Nat := @BODY@
+def constants : List Nat := @TABLE@
+
+def billTarget := 143
+def kind (pc : Nat) (s : Generator.State) := if s.ls then billTarget else pc+1
+def jump := Generator.Branch.jump 185
+private def ls (pc dst : Nat) := 0x54000009 + ((dst - pc) <<< 5)
+
+private def blocks : List (List Nat) := [
+  choose.map Generator.Op.encode,[ls 108 billTarget],
+  feeOps.map Generator.Op.encode, markers.map Store.encode, [mark.encode,tags.encode,keys.encode,account.encode],
+  charge.map Generator.Op.encode,payStores.map Store.encode,[revision.encode],
+  assessment.map Store.encode,[jump.encode 142],
+  rates.map Calc.encode,tariff.map Generator.Op.encode,[locate.encode],priceOps.map Generator.Op.encode,
+  [full.encode 166, nonzero.encode 167],reduceOps.map Generator.Op.encode,
+  [waive.encode, emptyTags.encode,monthKey.encode],monthStores.map Store.encode,
+  [timestamp.encode],effective.map Store.encode]
+
+def assemble := blocks.flatten
+
+def accepts (init body data : List Nat) : Bool :=
+  init == setup.map Calc.encode && body == assemble && data == Refill.table
+
+theorem matched :
+    initWords = setup.map Calc.encode ∧ bodyWords = assemble ∧ constants = Refill.table :=
+  by decide +kernel
+
+theorem positions :
+    (blocks.map List.length).scanl Nat.add 101 =
+      [101,108,109,124,126,130,134,139,140,142,143,147,154,155,166,168,174,177,182,183,185] ∧
+    initWords.length = 29 ∧ bodyWords.length = 84 ∧ constants.length = 12 ∧
+    (List.range 12).map (fun i => (Refill.literal (0x10003ea20 + 8*i)).toNat) = constants :=
+  by decide +kernel
+
+theorem caller :
+    (Boundary.Image.caller.drop 53).take 29 = initWords ∧
+    (Boundary.Image.caller.drop 101).take 84 = bodyWords ∧
+    Boundary.Image.caller[6]? = some (Generator.Op.encode (.addI 29 31 80)) ∧
+    Boundary.Image.caller[7]? = some (0xd1000000 + (672 <<< 10) + 31*32 + 31) ∧
+    Boundary.Image.caller[9]? = some (Generator.Op.encode (.mov 21 0)) ∧
+    Boundary.Image.caller[185]? = some (Generator.Op.encode (.addI 0 31 224)) ∧
+    Boundary.Image.caller[186]? = some (Generator.Op.encode (.addI 1 31 416)) :=
+  by decide +kernel
+
+theorem accepted : accepts initWords bodyWords constants = true := by
+  decide +kernel
+
+theorem exactness (a b c : List Nat) :
+    accepts a b c = true ↔ a = initWords ∧ b = bodyWords ∧ c = constants := by
+  simp [accepts,matched.1,matched.2.1,matched.2.2,and_assoc]
+
+theorem edits :
+    accepts (initWords.set 4 (Generator.Op.encode (.addI 24 31 424))) bodyWords constants = false ∧
+    accepts initWords (bodyWords.set 7 (ls 108 144)) constants = false ∧
+    accepts initWords (bodyWords.set 23 (Store.encode (.hash 0 139))) constants = false ∧
+    accepts initWords (bodyWords.set 66 (Generator.Branch.encode 167 (.zero 8 174))) constants = false ∧
+    accepts initWords bodyWords (constants.set 6 0) = false ∧
+    accepts initWords bodyWords.dropLast constants = false := by decide +kernel
+
+#print axioms matched
+#print axioms positions
+#print axioms caller
+#print axioms accepted
+#print axioms exactness
+#print axioms edits
+end NiuePay.A64.Deferred.Capture.Projection.Refill.Code

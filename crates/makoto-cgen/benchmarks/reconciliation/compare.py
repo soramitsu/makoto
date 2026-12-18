@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 import mixes
+import paired_stats
 import timing
 
 
@@ -20,6 +21,9 @@ def compare(primary, first, repeat, matched, matched_repeat, *, room=False,
     if not primary_times["faster"]:
         missed.append("primary")
     seen = set()
+    blocks = set()
+    if manifest["thread_cpu"]:
+        paired_stats.read_blocks(primary / "trials.csv", manifest["samples"], seen=blocks)
     runs = [("original", first, fixture.reference), ("repeat", repeat, fixture.reference),
             ("matched", matched, mixes.MATCHED), ("matched-repeat", matched_repeat, mixes.MATCHED)]
     if room or headroom or headroom_repeat:
@@ -29,7 +33,7 @@ def compare(primary, first, repeat, matched, matched_repeat, *, room=False,
     for label, path, reference in runs:
         candidate = replace(fixture, reference=reference)
         mixes.check_inputs(primary, candidate)
-        report, samples = mixes.replay(path, body, candidate)
+        report, samples = mixes.replay(path, body, candidate, seen=blocks)
         meta = json.loads((path / "manifest.json").read_bytes())
         mixes.require(meta["versions"] == manifest["versions"], "different compiler versions")
         mixes.require(meta["platform"] == manifest["platform"], "different target")

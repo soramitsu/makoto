@@ -5,6 +5,10 @@ use super::{Ctx, FAILURE, SUCCESS};
 use makoto_base::FileId;
 
 pub fn run(ctx: &Ctx) -> i32 {
+    run_with_options(ctx, false)
+}
+
+pub fn run_with_options(ctx: &Ctx, deny_division: bool) -> i32 {
     let r = ctx.reporter;
     let Some(pkg) = ctx.load() else { return FAILURE };
     let sources: Vec<(FileId, String)> = pkg
@@ -15,7 +19,7 @@ pub fn run(ctx: &Ctx) -> i32 {
         .filter_map(|(i, path)| pkg.text(path).map(|t| (FileId(i as u32), t)))
         .collect();
     let srcs: Vec<harae::Source> = sources.iter().map(|(f, t)| harae::Source { file: *f, text: t }).collect();
-    let found = harae::lint(pkg.program(), &srcs);
+    let found = harae::lint_with_options(pkg.program(), &srcs, deny_division);
     for d in &found {
         r.diagnostic(d, &pkg.map);
     }

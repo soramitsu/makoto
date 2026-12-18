@@ -11,7 +11,7 @@ import sys
 from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from report import read_export
+from report import CLOSED_TESTS, MODULAR, read_export
 
 COLUMNS = ["trial", "scope", "kind", "location", "class", "id", "goal_digest", "open_reason"]
 KINDS = {"test", "function", "refinement", "spec", "lemma", "axiom", "example"}
@@ -44,7 +44,7 @@ def locate(location, paths, lines):
     return path, line
 
 
-def read_goals(exports, opened):
+def read_goals(exports, opened, *, profile=MODULAR):
     """Consume exactly the open coverage rows in the order of the supplied exports."""
     trials = {}
     with opened.open(encoding="utf-8", newline="") as stream:
@@ -54,7 +54,7 @@ def read_goals(exports, opened):
         for directory in exports:
             export = directory.resolve()
             paths = sources(export)
-            name, modules, _, rows = read_export(export)
+            name, modules, _, rows = read_export(export, profile=profile)
             if name in trials:
                 raise ValueError(f"Duplicate trial {name}")
             trials[name] = []
@@ -100,6 +100,52 @@ def file_table(rows, output):
         yield f"| {link} | {len(group)} | {len(items)} | {classes} | {first['id'].partition('#')[0]} |"
 
 
+def overlap_table(trials):
+    """Partition IDs by the exact set of programs where they are open."""
+    if len(trials) < 2:
+        return
+    occurrences = defaultdict(dict)
+    for program, rows in trials.items():
+        for row in rows:
+            occurrences[row["id"]][program] = row
+    if not occurrences:
+        return
+    counts = Counter()
+    changed = Counter()
+    reasons = Counter()
+    for programs in occurrences.values():
+        names = tuple(programs)
+        counts[names] += 1
+        changed[names] += len({(r["class"], r["goal_digest"]) for r in programs.values()}) > 1
+        reasons[names] += len({r["open_reason"] for r in programs.values()}) > 1
+    yield "\n## Open IDs across programs\n"
+    total = sum(map(len, trials.values()))
+    yield (f"The {total} open entries contain **{len(occurrences)} distinct IDs**. "
+           "Each ID counts once in the row for exactly the programs where it remains open. "
+           "A shared ID can refer to different goals in each program.\n")
+    yield "| Open in | Distinct IDs | Different classes or digests | Different reasons |"
+    yield "| --- | ---: | ---: | ---: |"
+    for names in sorted(counts, key=lambda names: (-len(names), -counts[names], names)):
+        yield f"| {', '.join(names)} | {counts[names]} | {changed[names]} | {reasons[names]} |"
+
+
+def class_table(trials):
+    """Count each ID once, keeping all its classes if programs disagree."""
+    by_id = defaultdict(set)
+    for rows in trials.values():
+        for row in rows:
+            by_id[row["id"]].add(row["class"])
+    if not by_id:
+        return
+    totals = Counter(tuple(sorted(classes)) for classes in by_id.values())
+    yield "\n## Kinds of proof obligations\n"
+    yield "| Classes recorded for an ID | Distinct open IDs |"
+    yield "| --- | ---: |"
+    for classes, count in sorted(totals.items(), key=lambda item: (-item[1], item[0])):
+        label = ", ".join(escape(" ".join(c.splitlines())).replace("|", "&#124;") for c in classes)
+        yield f"| {label} | {count} |"
+
+
 def reason_table(trials):
     """Count one recorded reason per obligation in each linked program."""
     counts = [Counter(row["open_reason"] for row in rows) for rows in trials.values()]
@@ -116,17 +162,21 @@ def reason_table(trials):
         yield f"| {label} | " + " | ".join(str(column[reason]) for column in counts) + " |"
 
 
-def markdown(trials, output):
+def markdown(trials, output, *, profile=MODULAR):
     yield "# Remaining source obligations\n"
+    yield f"Proof profile `{profile}`\n"
     yield ("Each count includes the listed program's linked dependencies. Shared source files can generate "
            "different goals in different programs. The item kind comes from Ukehi and the compiler's test flag. "
            "All of these obligations still count toward release.\n")
-    yield "| Program | Open | Test bodies | Other items | Other items in root |"
-    yield "| --- | ---: | ---: | ---: | ---: |"
+    yield "| Program | Open goals | Goals in tests | Tests affected | Goals outside tests | Of those, in root |"
+    yield "| --- | ---: | ---: | ---: | ---: | ---: |"
     for name, rows in trials.items():
         other = [r for r in rows if r["kind"] != "test"]
         root = sum(r["scope"] == "root" for r in other)
-        yield f"| {name} | {len(rows)} | {len(rows) - len(other)} | {len(other)} | {root} |"
+        tests = {r["id"].partition("#")[0] for r in rows if r["kind"] == "test"}
+        yield f"| {name} | {len(rows)} | {len(rows) - len(other)} | {len(tests)} | {len(other)} | {root} |"
+    yield from class_table(trials)
+    yield from overlap_table(trials)
     yield from reason_table(trials)
     for name, rows in trials.items():
         yield f"\n## {name}\n"
@@ -140,12 +190,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--open-goals", required=True, type=Path, metavar="FILE", help="check.py TSV")
     parser.add_argument("--output", required=True, type=Path, metavar="FILE", help="Markdown destination")
+    parser.add_argument("--closed-tests", action="store_true",
+                        help=f"require {CLOSED_TESTS} on all trial exports (default {MODULAR})")
     parser.add_argument("exports", nargs="+", type=Path, help="trial exports in TSV order")
     args = parser.parse_args()
     try:
-        trials = read_goals(args.exports, args.open_goals)
+        profile = CLOSED_TESTS if args.closed_tests else MODULAR
+        trials = read_goals(args.exports, args.open_goals, profile=profile)
         output = args.output.resolve()
-        output.write_text("\n".join(markdown(trials, output)) + "\n", encoding="utf-8")
+        output.write_text("\n".join(markdown(trials, output, profile=profile)) + "\n", encoding="utf-8")
     except (csv.Error, KeyError, OSError, TypeError, ValueError) as error:
         parser.error(str(error))
 

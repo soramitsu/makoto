@@ -1,0 +1,643 @@
+diff --git a/iroha_config/src/operator_profile.mkt b/iroha_config/src/operator_profile.mkt
+--- a/iroha_config/src/operator_profile.mkt
++++ b/iroha_config/src/operator_profile.mkt
+@@ -53,12 +53,30 @@
+ const LANES: usize = 35;
+ const HUBS: usize = 36;
+ const INVALID: usize = 63;
+-fn prefix(a: &[u8], alen: usize, b: &[u8], blen: usize) -> bool {
++
++// Compare exactly the active bytes, leaving trailing storage unconstrained.
++spec fn same_bytes(a: Seq<u8>, b: Seq<u8>, at: int, left: int) -> bool
++    requires 0 <= at && 0 <= left && at + left <= a.len() && at + left <= b.len()
++    decreases left
++{
++    if left == 0 { true }
++    else { a[at] == b[at] && same_bytes(a, b, at + 1, left - 1) }
++}
++
++spec fn starts_with(a: Seq<u8>, alen: int, b: Seq<u8>, blen: int) -> bool {
++    0 <= alen && alen <= blen && alen <= a.len() && blen <= b.len() && same_bytes(a, b, 0, alen)
++}
++
++fn prefix(a: &[u8], alen: usize, b: &[u8], blen: usize) -> bool
++    ensures result == starts_with(a, alen as int, b, blen as int)
++{
+     if alen > blen || alen > a.len() || blen > b.len() {
+         return false;
+     }
+     let mut i: usize = 0;
+     while i < alen
++        invariant i <= alen
++        invariant same_bytes(a, b, 0, alen as int) == same_bytes(a, b, i as int, alen - i)
+         decreases alen - i
+     {
+         if a[i] != b[i] {
+@@ -68,77 +86,194 @@
+     }
+     true
+ }
+-fn equ(a: &[u8], alen: usize, b: &[u8]) -> bool {
++fn equ(a: &[u8], alen: usize, b: &[u8]) -> bool
++    ensures result == (alen == b.len() && starts_with(a, alen as int, b, b.len()))
++{
+     alen == b.len() && prefix(&a, alen, &b, b.len())
+ }
++// A vertical bar delimits the path names of one setting group. Scanning
++// a name compares only its stem and must respect component boundaries.
++spec fn name_end(names: Seq<u8>, at: int, left: int) -> int
++    requires 0 <= at && 0 <= left && at + left <= names.len()
++    decreases left
++{
++    if left == 0 || names[at] == 124 { at }
++    else { name_end(names, at + 1, left - 1) }
++}
++
++spec fn stem(f: Field, names: Seq<u8>, start: int, i: int, left: int) -> int
++    requires 0 <= start && 0 <= i && 0 <= left
++    requires start + i + left <= names.len() && names.len() < f.path.len()
++    decreases left
++{
++    if left == 0 || i >= f.length || names[start + i] != f.path[i] { i }
++    else { stem(f, names, start, i + 1, left - 1) }
++}
++
++// A candidate can be an exact leaf, a conflicting prefix or unrelated.
++// A negative result continues the search, preserving the first match.
++spec fn candidate(f: Field, names: Seq<u8>, start: int, end: int, id: int) -> int
++    requires 0 <= start <= names.len() && names.len() < f.path.len()
++{
++    if end < start || end > names.len() { -1 } else {
++        let width = end - start;
++        let i = stem(f, names, start, 0, width);
++        if i < 0 || i > width { -1 } else if i == width && i == f.length {
++            if f.kind == 0 && !f.array_table { id } else { INVALID as int }
++        } else if i == width && f.path[i] == 46 { INVALID as int }
++        else if i < width && i == f.length && names[start + i] == 46 && (f.kind != 1 || f.array_table) {
++            INVALID as int
++        } else { -1 }
++    }
++}
++
++spec fn selected_setting(f: Field, names: Seq<u8>, start: int, id: int, left: int) -> int
++    requires 0 <= start <= names.len() && 0 <= left && names.len() < f.path.len()
++    decreases left
++{
++    if left == 0 || start == names.len() { 0 } else {
++        let end = name_end(names, start, names.len() - start);
++        let found = candidate(f, names, start, end, id);
++        if found >= 0 { found }
++        else if end < start || end > names.len() { 0 }
++        else {
++            let next = if end < names.len() { end + 1 } else { end };
++            selected_setting(f, names, next, id + 1, left - 1)
++        }
++    }
++}
++
++fn delimiter(names: &[u8], start: usize) -> usize
++    requires start <= names.len()
++    ensures start <= result <= names.len()
++    ensures result == name_end(names, start as int, names.len() - start)
++{
++    let mut end = start;
++    while end < names.len() && names[end] != 124
++        invariant start <= end <= names.len()
++        invariant name_end(names, start as int, names.len() - start)
++            == name_end(names, end as int, names.len() - end)
++        decreases names.len() - end
++    {
++        end += 1;
++    }
++    end
++}
++
++fn stem_length(f: &Field, names: &[u8], start: usize, width: usize) -> usize
++    requires start + width <= names.len() && names.len() < f.path.len()
++    ensures result <= width && result <= f.length
++    ensures result == stem(f, names, start as int, 0, width as int)
++{
++    let mut i: usize = 0;
++    while i < width && i < f.length && names[start + i] == f.path[i]
++        invariant i <= width && i <= f.length
++        invariant stem(f, names, start as int, 0, width as int)
++            == stem(f, names, start as int, i as int, width - i)
++        decreases width - i
++    {
++        i += 1;
++    }
++    i
++}
++
++fn matching(f: &Field, names: &[u8], start: usize, end: usize, id: usize) -> Option<usize>
++    requires start <= end <= names.len() && names.len() < f.path.len()
++    ensures match result {
++        Some(v) => candidate(f, names, start as int, end as int, id as int) == v,
++        None => candidate(f, names, start as int, end as int, id as int) < 0,
++    }
++{
++    let width = end - start;
++    let i = stem_length(&f, &names, start, width);
++    if i == width {
++        if i == f.length {
++            if f.kind == 0 && !f.array_table { return Some(id); }
++            return Some(INVALID);
++        }
++        if f.path[i] == 46 {
++            return Some(INVALID);
++        }
++    } else if i == f.length && names[start + i] == 46 && (f.kind != 1 || f.array_table) {
++        return Some(INVALID);
++    }
++    None
++}
++
+ // A recognized leaf must be an assignment in an ordinary table. Refuse a parent assigned as
+ // an inline or array table, so the projection cannot miss a nested transport policy.
+ fn group(f: &Field, names: &[u8], first: usize) -> usize
+     requires names.len() < f.path.len() && first + names.len() <= usize::MAX
++    ensures result == selected_setting(f, names, 0, first as int, names.len())
+ {
+     let mut start: usize = 0;
+     let mut id = first;
+     while start < names.len()
+         invariant id <= first + start
++        invariant start <= names.len()
++        invariant selected_setting(f, names, 0, first as int, names.len())
++            == selected_setting(f, names, start as int, id as int, first + names.len() - id)
+         decreases names.len() - start
+     {
+-        let mut end = start;
+-        while end < names.len() && names[end] != 124
+-            invariant start <= end <= names.len()
+-            decreases names.len() - end
+-        {
+-            end += 1;
+-        }
+-        let width = end - start;
+-        let mut i: usize = 0;
+-        while i < width && i < f.length && names[start + i] == f.path[i]
+-            invariant i <= width && i <= f.length
+-            decreases width - i
+-        {
+-            i += 1;
+-        }
+-        if i == width {
+-            if i == f.length {
+-                return if f.kind == 0 && !f.array_table { id } else { INVALID };
+-            }
+-            if f.path[i] == 46 {
+-                return INVALID;
+-            }
+-        } else if i == f.length && names[start + i] == 46 && (f.kind != 1 || f.array_table) {
+-            return INVALID;
+-        }
+-        start = if end < names.len() { end + 1 } else { end };
++        let end = delimiter(&names, start);
++        match matching(&f, &names, start, end, id) {
++            Some(v) => { return v; }
++            None => {}
++        }
++        let next = if end < names.len() { end + 1 } else { end };
++        assert candidate(f, names, start as int, end as int, id as int) < 0;
++        assert selected_setting(f, names, start as int, id as int, first + names.len() - id)
++            == selected_setting(f, names, next as int, id + 1, first + names.len() - id - 1);
++        start = next;
+         id += 1;
+     }
+     0
+ }
+-fn setting(f: &Field) -> usize {
+-    let profile = b"profile";
+-    if prefix(&profile, 7, &f.path, f.length) && (f.length == 7 || f.path[7] == 46) {
++
++const NAMES_PROFILE: [u8; 7] = b"profile";
++const NAMES_IDENTITY: [u8; 112] = b"chain|public_key|trusted_peers|genesis.public_key|genesis.expected_hash|genesis.expected_hash_file|sumeragi.role";
++const NAMES_NET: [u8; 256] = b"network.public_address|network.relay_mode|network.trust_gossip|network.soranet_handshake.trust_gossip|confidential.enabled|confidential.assume_valid|confidential.verifier_backend|crypto.enable_sm_openssl_preview|network.idle_timeout_ms|network.quic_enabled";
++const NAMES_NEGOTIATION: [u8; 274] = b"network.soranet_handshake.descriptor_commit|network.soranet_handshake.client_capabilities|network.soranet_handshake.relay_capabilities|network.soranet_handshake.kem_id|network.soranet_handshake.kem_suite|network.soranet_handshake.sig_id|network.soranet_handshake.resume_hash";
++const NAMES_TIMERS: [u8; 406] = b"network.soranet_handshake.pow.difficulty|network.soranet_handshake.pow.max_future_skew_secs|network.soranet_handshake.pow.min_ticket_ttl_secs|network.soranet_handshake.pow.ticket_ttl_secs|network.soranet_handshake.pow.outbound_mint_capacity|network.soranet_handshake.pow.inbound_verify_capacity|network.soranet_handshake.pow.revocation_store_capacity|network.soranet_handshake.pow.revocation_store_ttl_secs";
++const NAMES_PUZZLE: [u8; 165] = b"network.soranet_handshake.pow.puzzle.memory_kib|network.soranet_handshake.pow.puzzle.time_cost|network.soranet_handshake.pow.puzzle.lanes|network.relay_hub_addresses";
++
++spec fn setting_code(f: Field) -> int {
++    if starts_with(NAMES_PROFILE, 7, f.path, f.length as int)
++        && (f.length == 7 || f.path[7] == 46) {
++        INVALID as int
++    } else {
++        let a = selected_setting(f, NAMES_IDENTITY, 0, CHAIN as int, NAMES_IDENTITY.len());
++        let b = selected_setting(f, NAMES_NET, 0, ADDRESS as int, NAMES_NET.len());
++        let c = selected_setting(f, NAMES_NEGOTIATION, 0, DESCRIPTOR as int, NAMES_NEGOTIATION.len());
++        let d = selected_setting(f, NAMES_TIMERS, 0, DIFFICULTY as int, NAMES_TIMERS.len());
++        if a != 0 { a } else if b != 0 { b } else if c != 0 { c } else if d != 0 { d }
++        else { selected_setting(f, NAMES_PUZZLE, 0, MEMORY as int, NAMES_PUZZLE.len()) }
++    }
++}
++
++fn setting(f: &Field) -> usize
++    ensures result == setting_code(f)
++{
++    if prefix(&NAMES_PROFILE, 7, &f.path, f.length) && (f.length == 7 || f.path[7] == 46) {
+         return INVALID;
+     }
+-    let identity = b"chain|public_key|trusted_peers|genesis.public_key|genesis.expected_hash|genesis.expected_hash_file|sumeragi.role";
+-    let a = group(&f, &identity, CHAIN);
++    let a = group(&f, &NAMES_IDENTITY, CHAIN);
+     if a != 0 {
+         return a;
+     }
+-    let net = b"network.public_address|network.relay_mode|network.trust_gossip|network.soranet_handshake.trust_gossip|confidential.enabled|confidential.assume_valid|confidential.verifier_backend|crypto.enable_sm_openssl_preview|network.idle_timeout_ms|network.quic_enabled";
+-    let b = group(&f, &net, ADDRESS);
++    let b = group(&f, &NAMES_NET, ADDRESS);
+     if b != 0 {
+         return b;
+     }
+-    let negotiation = b"network.soranet_handshake.descriptor_commit|network.soranet_handshake.client_capabilities|network.soranet_handshake.relay_capabilities|network.soranet_handshake.kem_id|network.soranet_handshake.kem_suite|network.soranet_handshake.sig_id|network.soranet_handshake.resume_hash";
+-    let c = group(&f, &negotiation, DESCRIPTOR);
++    let c = group(&f, &NAMES_NEGOTIATION, DESCRIPTOR);
+     if c != 0 {
+         return c;
+     }
+-    let timers = b"network.soranet_handshake.pow.difficulty|network.soranet_handshake.pow.max_future_skew_secs|network.soranet_handshake.pow.min_ticket_ttl_secs|network.soranet_handshake.pow.ticket_ttl_secs|network.soranet_handshake.pow.outbound_mint_capacity|network.soranet_handshake.pow.inbound_verify_capacity|network.soranet_handshake.pow.revocation_store_capacity|network.soranet_handshake.pow.revocation_store_ttl_secs";
+-    let d = group(&f, &timers, DIFFICULTY);
++    let d = group(&f, &NAMES_TIMERS, DIFFICULTY);
+     if d != 0 {
+         return d;
+     }
+-    let puzzle = b"network.soranet_handshake.pow.puzzle.memory_kib|network.soranet_handshake.pow.puzzle.time_cost|network.soranet_handshake.pow.puzzle.lanes|network.relay_hub_addresses";
+-    group(&f, &puzzle, MEMORY)
++    group(&f, &NAMES_PUZZLE, MEMORY)
+ }
+ struct Settings {
+     value: Bootstrap,
+@@ -168,7 +303,24 @@
+ fn empty_address() -> Address {
+     Address { kind: 0, ip: [0u8; 16], host: [0u8; 253], length: 0, port: 0 }
+ }
+-fn initial(remote_key: &[u8; 48]) -> Settings {
++// These four controls have admission checks at assignment time. Other
++// policy fields can be rejected later by nexus_baseline::valid.
++spec fn bounded_controls(v: Settings) -> bool {
++    v.policy.public_validator_mode <= 1 && v.policy.restricted_validator_mode <= 1
++        && 1 <= v.policy.max_validators <= 128 && v.policy.commit_window_slots >= 1
++}
++
++fn initial(remote_key: &[u8; 48]) -> Settings
++    ensures result.issue == PolicyIssue::Known && result.seen == 0 && !result.compliance_enabled
++    ensures bounded_controls(result)
++    ensures result.network_trust && result.handshake_trust && result.discriminant == 753
++    ensures result.policy == (nexus_baseline::Policy {
++        slot_ms: 1, max_clock_skew_ms: 0, proof_cache_ttl_slots: 1,
++        replay_retention_slots: 128, compliance_audit_only: true,
++        public_validator_mode: 0, restricted_validator_mode: 1,
++        max_validators: 32, lease_drain_ms: 5000, commit_window_slots: 2,
++    })
++{
+     let backend = b"pipa-r/pasta";
+     let mut text = [0u8; 256];
+     let mut i: usize = 0;
+@@ -405,7 +557,21 @@
+     }
+     profile_address::parse(&entry, Span { start: sep + 1, end: n })
+ }
+-fn peers(data: &[u8], span: Span, v: &mut Settings) -> bool {
++// Decoding transport values must not reset a policy decision made by
++// classification or by a preceding source in the overlay.
++spec fn same_policy(before: Settings, after: Settings) -> bool {
++    after.issue == before.issue && after.discriminant == before.discriminant
++        && after.policy == before.policy && after.compliance_enabled == before.compliance_enabled
++        && after.seen == before.seen
++}
++
++spec fn same_trust(before: Settings, after: Settings) -> bool {
++    after.network_trust == before.network_trust && after.handshake_trust == before.handshake_trust
++}
++
++fn peers(data: &[u8], span: Span, v: &mut Settings) -> bool
++    ensures same_policy(old(v), v) && same_trust(old(v), v)
++{
+     let mut items = match toml_reader::array(&data, span) {
+         Some(x) => x,
+         None => {
+@@ -416,6 +582,7 @@
+     let mut count: usize = 0;
+     v.remote_present = false;
+     while items.pos < items.end
++        invariant same_policy(old(v), v) && same_trust(old(v), v)
+         decreases items.end - items.pos
+     {
+         let element = toml_reader::element(&data, &mut items);
+@@ -495,7 +662,9 @@
+     }
+     Some(same)
+ }
+-fn text_setting(id: usize, data: &[u8], span: Span, index: usize, v: &mut Settings) -> bool {
++fn text_setting(id: usize, data: &[u8], span: Span, index: usize, v: &mut Settings) -> bool
++    ensures same_policy(old(v), v) && same_trust(old(v), v)
++{
+     let literal_bls_tag = BLS_TAG;
+     let literal_ed_tag = ED_TAG;
+     let literal_mode_assist = MODE_ASSIST;
+@@ -592,14 +761,16 @@
+         v.needs_hub = equ(&text, n, &literal_mode_spoke) || equ(&text, n, &literal_mode_assist);
+         if equ(&text, n, &literal_mode_hub) {
+             v.value.relay = 1;
++            return true;
+         } else if equ(&text, n, &literal_mode_spoke) {
+             v.value.relay = 2;
++            return true;
+         } else if equ(&text, n, &literal_mode_disabled) || equ(&text, n, &literal_mode_assist) {
+             v.value.relay = 0;
++            return true;
+         } else {
+             return false;
+         }
+-        return true;
+     }
+     let mode_mlkem768 = MODE_MLKEM768;
+     let mode_mlkem512 = MODE_MLKEM512;
+@@ -638,41 +809,54 @@
+     }
+     true
+ }
+-fn number_setting(id: usize, n: u64, v: &mut Settings) -> bool {
++fn number_setting(id: usize, n: u64, v: &mut Settings) -> bool
++    ensures same_policy(old(v), v) && same_trust(old(v), v)
++{
+     if id == IDLE {
+         v.idle_ms = n;
++        return true;
+     } else if id == KEM || id == SIG {
+         if n > 255 {
+             return false;
+         }
+         if id == KEM {
+             v.kem = n as u8;
++            return true;
+         } else {
+             v.sig = n as u8;
++            return true;
+         }
+     } else if id == DIFFICULTY {
+         if n == 0 || n > 65535 {
+             return false;
+         }
+         v.value.admission.difficulty = n as u16;
++        return true;
+     } else if id == SKEW {
+         v.value.admission.max_future_skew_secs = n;
++        return true;
+     } else if id == MIN_TTL {
+         v.value.admission.min_ticket_ttl_secs = n;
++        return true;
+     } else if id == TTL {
+         v.value.admission.ticket_ttl_secs = n;
++        return true;
+     } else if id == REVOCATION_CAP {
+         v.value.admission.revocation_store_capacity = n;
++        return true;
+     } else if id == REVOCATION_TTL {
+         v.value.admission.revocation_store_ttl_secs = n;
++        return true;
+     } else if id == OUTBOUND || id == INBOUND {
+         if n == 0 {
+             return false;
+         }
+         if id == OUTBOUND {
+             v.value.admission.outbound_mint_capacity = n as usize;
++            return true;
+         } else {
+             v.value.admission.inbound_verify_capacity = n as usize;
++            return true;
+         }
+     } else {
+         if n == 0 || n > 4294967295 {
+@@ -680,17 +864,43 @@
+         }
+         if id == MEMORY {
+             v.value.admission.memory_kib = n as u32;
++            return true;
+         } else if id == TIME {
+             v.value.admission.time_cost = n as u32;
++            return true;
+         } else if id == LANES {
+             v.value.admission.lanes = n as u32;
++            return true;
+         } else {
+             return false;
+         }
+     }
+-    true
+-}
+-fn assign(id: usize, data: &[u8], s: Span, index: usize, v: &mut Settings) -> bool {
++}
++// A trust setting takes only a complete TOML Boolean. An integer that
++// happens to have the same truth value is not an alternative spelling.
++spec fn trust_flag(data: Seq<u8>, s: Span) -> Option<bool> {
++    let i = s.start as int;
++    let n = s.end - i;
++    if s.start >= s.end || s.end > data.len() {
++        None
++    } else if n == 4 && data[i] == 116 && data[i + 1] == 114
++        && data[i + 2] == 117 && data[i + 3] == 101 {
++        Some(true)
++    } else if n == 5 && data[i] == 102 && data[i + 1] == 97
++        && data[i + 2] == 108 && data[i + 3] == 115 && data[i + 4] == 101 {
++        Some(false)
++    } else {
++        None
++    }
++}
++
++fn assign(id: usize, data: &[u8], s: Span, index: usize, v: &mut Settings) -> bool
++    ensures same_policy(old(v), v)
++    ensures id != TRUST || !result ==> v.network_trust == old(v).network_trust
++    ensures id != HANDSHAKE_TRUST || !result ==> v.handshake_trust == old(v).handshake_trust
++    ensures id == TRUST ==> trust_flag(data, s) == (if result { Some(v.network_trust) } else { None })
++    ensures id == HANDSHAKE_TRUST ==> trust_flag(data, s) == (if result { Some(v.handshake_trust) } else { None })
++{
+     if id == HUBS {
+         let mut items = match toml_reader::array(&data, s) {
+             Some(x) => x,
+@@ -700,6 +910,7 @@
+         };
+         v.has_hub = false;
+         while items.pos < items.end
++            invariant same_policy(old(v), v) && same_trust(old(v), v)
+             decreases items.end - items.pos
+         {
+             let element = toml_reader::element(&data, &mut items);
+@@ -748,18 +959,23 @@
+         };
+         if id == TRUST {
+             v.network_trust = enabled;
++            return true;
+         } else if id == HANDSHAKE_TRUST {
+             v.handshake_trust = enabled;
++            return true;
+         } else if id == CONFIDENTIAL {
+             v.value.confidential = enabled;
++            return true;
+         } else if id == ASSUME_VALID {
+             v.value.assume_valid = enabled;
++            return true;
+         } else if id == PREVIEW {
+             v.value.sm_preview = enabled;
++            return true;
+         } else {
+             v.quic = enabled;
+-        }
+-        return true;
++            return true;
++        }
+     }
+     if id == IDLE || id == KEM || id == SIG || id >= DIFFICULTY {
+         let n = match toml_reader::uint(&data, s) {
+@@ -772,17 +988,36 @@
+     }
+     text_setting(id, &data, s, index, &mut v)
+ }
+-fn issue(v: &mut Settings, reason: PolicyIssue) {
++// A later issue cannot mask the first unsupported selection.
++fn issue(v: &mut Settings, reason: PolicyIssue)
++    ensures v.issue == (if old(v).issue == PolicyIssue::Known { reason } else { old(v).issue })
++    ensures v.policy == old(v).policy && v.seen == old(v).seen
++    ensures v.discriminant == old(v).discriminant && v.compliance_enabled == old(v).compliance_enabled
++    ensures v.network_trust == old(v).network_trust && v.handshake_trust == old(v).handshake_trust
++{
+     if v.issue == PolicyIssue::Known {
+         v.issue = reason;
+     }
+ }
+-fn path_under(f: &Field, p: &[u8]) -> bool {
++spec fn same_path(f: Field, p: Seq<u8>) -> bool {
++    f.length == p.len() && starts_with(f.path, f.length as int, p, p.len())
++}
++
++spec fn in_section(f: Field, p: Seq<u8>) -> bool {
++    same_path(f, p) || (f.length > p.len() && f.length <= f.path.len()
++        && f.path[p.len()] == 46 && starts_with(p, p.len(), f.path, f.length as int))
++}
++
++fn path_under(f: &Field, p: &[u8]) -> bool
++    ensures result == in_section(f, p)
++{
+     equ(&f.path, f.length, &p)
+         || (f.length > p.len() && f.length <= f.path.len()
+             && f.path[p.len()] == 46 && prefix(&p, p.len(), &f.path, f.length))
+ }
+-fn validator_mode(data: &[u8], value: Span) -> Option<u8> {
++fn validator_mode(data: &[u8], value: Span) -> Option<u8>
++    ensures match result { Some(mode) => mode == 0 || mode == 1, None => true }
++{
+     let mut name = [0u8; 16];
+     let decoded = toml_reader::string(&data, value, &mut name);
+     let n = match decoded {
+@@ -795,9 +1030,38 @@
+     if equ(&name, n, &managed) { return Some(1u8); }
+     None
+ }
+-fn staking_setting(data: &[u8], f: &Field, v: &mut Settings) -> bool {
+-    let keys = b"nexus.staking.public_validator_mode|nexus.staking.restricted_validator_mode|nexus.staking.max_validators";
+-    let id = group(&f, &keys, 1);
++
++const STAKING_KEYS: [u8; 104] = b"nexus.staking.public_validator_mode|nexus.staking.restricted_validator_mode|nexus.staking.max_validators";
++
++spec fn stake_key(f: Field) -> int {
++    selected_setting(f, STAKING_KEYS, 0, 1, STAKING_KEYS.len())
++}
++
++// An invalid setting leaves the entire record untouched. A valid setting
++// can update only its own policy control.
++fn staking_setting(data: &[u8], f: &Field, v: &mut Settings) -> bool
++    ensures bounded_controls(old(v)) ==> bounded_controls(v)
++    ensures !result ==> v == old(v)
++    ensures v.issue == old(v).issue && v.seen == old(v).seen
++    ensures v.discriminant == old(v).discriminant && v.compliance_enabled == old(v).compliance_enabled
++    ensures v.network_trust == old(v).network_trust && v.handshake_trust == old(v).handshake_trust
++    ensures v.policy.lease_drain_ms == old(v).policy.lease_drain_ms
++        && v.policy.commit_window_slots == old(v).policy.commit_window_slots
++    ensures v.policy.slot_ms == old(v).policy.slot_ms
++        && v.policy.max_clock_skew_ms == old(v).policy.max_clock_skew_ms
++        && v.policy.proof_cache_ttl_slots == old(v).policy.proof_cache_ttl_slots
++        && v.policy.replay_retention_slots == old(v).policy.replay_retention_slots
++        && v.policy.compliance_audit_only == old(v).policy.compliance_audit_only
++    ensures result ==> 1 <= stake_key(f) <= 3
++    ensures if result && stake_key(f) == 1 { v.policy.public_validator_mode <= 1 }
++        else { v.policy.public_validator_mode == old(v).policy.public_validator_mode }
++    ensures if result && stake_key(f) == 2 { v.policy.restricted_validator_mode <= 1 }
++        else { v.policy.restricted_validator_mode == old(v).policy.restricted_validator_mode }
++    ensures if result && stake_key(f) == 3 { 1 <= v.policy.max_validators <= 128 }
++        else { v.policy.max_validators == old(v).policy.max_validators }
++{
++    let id = group(&f, &STAKING_KEYS, 1);
++    assert id == stake_key(f);
+     if id == 3 {
+         let count = match toml_reader::uint(&data, f.value) {
+             Some(x) => x,
+@@ -805,6 +1069,7 @@
+         };
+         if count == 0 || count > 128 { return false; }
+         v.policy.max_validators = count as u32;
++        assert 1 <= v.policy.max_validators <= 128;
+         return true;
+     }
+     if id != 1 && id != 2 { return false; }
+@@ -812,11 +1077,19 @@
+         Some(x) => x,
+         None => { return false; }
+     };
+-    if id == 1 { v.policy.public_validator_mode = mode; }
+-    else { v.policy.restricted_validator_mode = mode; }
++    if id == 1 {
++        v.policy.public_validator_mode = mode;
++        return true;
++    }
++    v.policy.restricted_validator_mode = mode;
+     true
+ }
+-fn classify(data: &[u8], f: &Field, v: &mut Settings) {
++fn classify(data: &[u8], f: &Field, v: &mut Settings)
++    ensures same_trust(old(v), v) && v.seen == old(v).seen
++    ensures old(v).issue != PolicyIssue::Known ==> v.issue == old(v).issue
++    ensures bounded_controls(old(v)) ==> bounded_controls(v)
++    ensures f.kind == 1 ==> v == old(v)
++{
+     if f.kind == 1 {
+         return;
+     }
+@@ -931,7 +1204,8 @@
+     let staking = b"nexus.staking";
+     if path_under(&f, &staking) {
+         let valid = staking_setting(&data, &f, &mut v);
+-        if !valid { issue(&mut v, PolicyIssue::Staking); }
++        if valid { return; }
++        issue(&mut v, PolicyIssue::Staking);
+         return;
+     }
+     let routing_policy = b"nexus.routing_policy";
+@@ -1001,13 +1275,25 @@
+
+ fn setting_bit(id: usize) -> u64
+     requires id < INVALID
++    ensures result == 1u64 << (id as u32)
+ {
+     1u64 << (id as u32)
+ }
+-fn overlay(data: &[u8], s: Span, index: usize, v: &mut Settings) -> bool {
++fn overlay(data: &[u8], s: Span, index: usize, v: &mut Settings) -> bool
++    ensures old(v).issue != PolicyIssue::Known ==> v.issue == old(v).issue
++    ensures bounded_controls(old(v)) ==> bounded_controls(v)
++    ensures !result ==> v.seen == old(v).seen
++    ensures s.start >= s.end ==> result == (s.start == s.end) && v == old(v)
++{
++    // An empty interval has no bindings. A reversed interval is malformed.
++    if s.start >= s.end { return s.start == s.end; }
+     let mut c = toml_reader::cursor(s.start, s.end);
+     let mut seen = 0u64;
+     while c.pos < c.end
++        invariant old(v).issue != PolicyIssue::Known ==> v.issue == old(v).issue
++        invariant v.seen == old(v).seen
++        invariant bounded_controls(old(v)) ==> bounded_controls(v)
++        invariant c.ok
+         decreases c.end - c.pos
+     {
+         let field = toml_reader::next(&data, &mut c);

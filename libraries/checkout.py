@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+from importlib import import_module
 import io
 import os
 from pathlib import Path
@@ -32,6 +33,16 @@ def regular_file(root, name):
     return path
 
 
+def digest_files(root, entries):
+    digest = hashlib.sha256()
+    for mode, name in entries:
+        path = regular_file(root, os.fsdecode(name))
+        digest.update(mode + b" " + name + b"\0")
+        with path.open("rb") as stream:
+            digest.update(hashlib.file_digest(stream, "sha256").digest())
+    return digest.hexdigest()
+
+
 def source_digest(directory: Path) -> str:
     """Hash tracked files in Git index order, independently of Git's object IDs.
 
@@ -41,7 +52,7 @@ def source_digest(directory: Path) -> str:
     if directory.is_symlink():
         raise ValueError(f"refusing symlink {directory}")
     root = directory.resolve()
-    digest = hashlib.sha256()
+    entries = []
     for entry in git(root, "ls-files", "--stage", "-z").split(b"\0"):
         if not entry:
             continue
@@ -49,10 +60,34 @@ def source_digest(directory: Path) -> str:
         mode, _, stage = metadata.split()
         if mode not in (b"100644", b"100755") or stage != b"0":
             raise ValueError(f"expected a tracked regular file at {os.fsdecode(name)}")
-        path = regular_file(root, os.fsdecode(name))
-        digest.update(mode + b" " + name + b"\0")
-        with path.open("rb") as stream:
-            digest.update(hashlib.file_digest(stream, "sha256").digest())
+        entries.append((mode, name))
+    return digest_files(root, entries)
+
+
+def exported_digests(directory, names):
+    """Hash every file in the finished packages, including non-compiler inputs."""
+    if sorted(p.name for p in directory.iterdir()) != sorted(names):
+        raise ValueError("unexpected packages in linked export")
+    result = {}
+    for name in sorted(names):
+        root = directory / name
+        if root.is_symlink() or not root.is_dir():
+            raise ValueError(f"expected package directory at {root}")
+        entries = []
+        for path in root.rglob("*"):
+            if path.is_symlink() or path.name == ".git":
+                raise ValueError(f"unexpected entry at {path}")
+            if not path.is_dir():
+                mode = b"100755" if path.stat().st_mode & 0o100 else b"100644"
+                entries.append((mode, os.fsencode(path.relative_to(root))))
+        result[name] = digest_files(root, sorted(entries, key=lambda e: e[1]))
+    return result
+
+
+def closure_digest(digests):
+    digest = hashlib.sha256()
+    for name, sha256 in sorted(digests.items()):
+        digest.update(name.encode("ascii") + b"\0" + bytes.fromhex(sha256))
     return digest.hexdigest()
 
 
@@ -104,6 +139,9 @@ def checkout(root, name, pin, check):
         staged = Path(temporary) / name
         staged.mkdir()
         git(staged, "init", "--object-format=sha1")
+        # The pin covers the checked-out bytes. Keep LF files intact even
+        # when the developer uses automatic CRLF conversion elsewhere.
+        git(staged, "config", "--local", "core.autocrlf", "false")
         git(staged, "remote", "add", "origin", pin["url"])
         git(staged, "fetch", "--depth=1", "--no-tags", "origin", pin["revision"])
         git(staged, "checkout", "--detach", pin["revision"])
@@ -204,6 +242,49 @@ def export_release(root, packages, patches, package, destination, *, services=Fa
         return sorted(done)
 
 
+def host_patches(root, packages, patches):
+    """The host closure uses its own dependency overlays, including Norito."""
+    extra = release_patches(root / "studies/host-callers", packages, services=True)
+    if extra.keys() & patches.keys():
+        raise ValueError("a host patch would replace an existing catalog patch")
+    return patches | extra
+
+
+def export_catalog(root, packages, patches, package, destination, *, services=False):
+    """Return the final package digests for a verified catalog export."""
+    linked = {}
+    if services:
+        manifest = tomllib.loads(regular_file(root, "sources.toml").read_text(encoding="utf-8"))
+        linked = manifest.get("linked_services", {})
+        if not isinstance(linked, dict):
+            raise ValueError("expected a table of linked services exports")
+        for name, digest in linked.items():
+            if (name not in packages or name in patches or not isinstance(digest, str)
+                    or not re.fullmatch("[0-9a-f]{64}", digest)):
+                raise ValueError(f"invalid linked services pin for {name}")
+    if package not in linked:
+        names = export_release(root, packages, patches, package, destination, services=services)
+        return {name: patches.get(name, packages[name])["sha256"] for name in names}
+
+    if destination.exists() or destination.is_symlink():
+        raise ValueError(f"destination already exists at {destination}")
+    # Load the generator from this checkout only. Never import code from
+    # a library being exported. The hyphenated study is also a standalone CLI.
+    prefix = f"{__package__}." if __package__ else ""
+    contracts = import_module(prefix + "studies.host-callers.contracts")
+    report = import_module(prefix + "studies.host-callers.report")
+    with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
+        stage = Path(tmp).resolve() / "export"
+        names = export_release(root, packages, host_patches(root, packages, patches),
+                               package, stage, services=True)
+        contracts.strengthen(stage, package, report.inventory)
+        digests = exported_digests(stage, names)
+        if closure_digest(digests) != linked[package]:
+            raise ValueError(f"{package} linked services SHA-256 mismatch")
+        stage.rename(destination)
+        return digests
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
@@ -220,8 +301,9 @@ def main():
         patches = release_patches(root, packages, services=services)
         if args.export_release or args.export_services:
             name, dest = args.export_release or args.export_services
-            for item in export_release(root, packages, patches, name, Path(dest), services=services):
-                print(f"{item} {patches.get(item, packages[item])['sha256']} exported")
+            digests = export_catalog(root, packages, patches, name, Path(dest), services=services)
+            for item, digest in digests.items():
+                print(f"{item} {digest} exported")
             return 0
     except (OSError, ValueError, TypeError, KeyError, tarfile.TarError) as exc:
         parser.error(str(exc))

@@ -1,0 +1,110 @@
+fn valid_payment(c: u64, w: u64, n: u64, ac: u64, af: u64, f: u8) -> bool
+    ensures result == payment_ok(c, w, n, ac, af, f)
+    ensures result ==> n > 0
+    ensures result ==> w == 0
+{
+    let b0 = f % 2 == 1;
+    let b1 = f / 2 % 2 == 1;
+    let b2 = f / 4 % 2 == 1;
+    let b3 = f / 8 % 2 == 1;
+    assert bit(f, 0) == b0;
+    assert bit(f, 1) == b1;
+    assert bit(f, 2) == b2;
+    assert bit(f, 3) == b3;
+    b0 && b1 && !b2 && b3 && n != 0 && w == 0 && ac == n && af == c
+}
+
+fn valid_maintenance(n: u64, f: u8) -> bool
+    ensures result == maintenance_ok(n, f)
+    ensures result ==> n == 0
+{
+    let b0 = f % 2 == 1;
+    let b1 = f / 2 % 2 == 1;
+    let b2 = f / 4 % 2 == 1;
+    assert bit(f, 0) == b0;
+    assert bit(f, 1) == b1;
+    assert bit(f, 2) == b2;
+    !b0 && !b1 && b2 && n == 0
+}
+
+fn record_mixed(t: &mut Totals, k: u8, s: u64, c: u64, w: u64, n: u64, ac: u64, af: u64, f: u8, remaining: usize) -> u8
+    requires remaining > 0
+    requires enough(t, remaining as int)
+    ensures enough(t, remaining as int - 1)
+    ensures t.maintenance_scheduled == old(t.maintenance_scheduled)
+    ensures t.maintenance_collected.hi as int <= old(t.maintenance_collected.hi) as int + 1
+    ensures t.maintenance_waived.hi as int <= old(t.maintenance_waived.hi) as int + 1
+    ensures result == 0 && k == 0 ==> wv(t.maintenance_collected) + wv(t.maintenance_waived)
+        == old(wv(t.maintenance_collected) + wv(t.maintenance_waived)) + s as int
+    ensures result == 0 && k == 1 ==> wv(t.maintenance_collected) + wv(t.maintenance_waived)
+        == old(wv(t.maintenance_collected) + wv(t.maintenance_waived))
+    ensures result <= 6 && result != 4 && result != 5
+    ensures !conserves(s, c, w) ==> result == 1
+    ensures result == 0 ==> receipt_ok(k, s, c, w, n, ac, af, f)
+    ensures result == 1 ==> !conserves(s, c, w)
+    ensures result == 2 ==> k == 0 && !maintenance_ok(n, f)
+    ensures result == 3 ==> k == 1 && !payment_ok(c, w, n, ac, af, f)
+    ensures result == 6 ==> k > 1
+    ensures result != 0 ==> t == old(t)
+    ensures result == 0 && k == 0 ==> (t.maintenance_receipts == old(t.maintenance_receipts)
+        && wv(t.maintenance_collected) == old(wv(t.maintenance_collected)) + c as int
+        && wv(t.maintenance_waived) == old(wv(t.maintenance_waived)) + w as int
+        && t.payment_receipts == old(t.payment_receipts)
+        && t.qualifying_payments == old(t.qualifying_payments)
+        && t.payment_collected == old(t.payment_collected))
+    ensures result == 0 && k == 1 ==> (t.payment_receipts as int == old(t.payment_receipts) as int + 1
+        && wv(t.qualifying_payments) == old(wv(t.qualifying_payments)) + n as int
+        && wv(t.payment_collected) == old(wv(t.payment_collected)) + c as int
+        && t.maintenance_receipts == old(t.maintenance_receipts)
+        && t.maintenance_scheduled == old(t.maintenance_scheduled)
+        && t.maintenance_collected == old(t.maintenance_collected)
+        && t.maintenance_waived == old(t.maintenance_waived)) {
+    if c > s {
+        return 1;
+    }
+    if s - c != w {
+        return 1;
+    }
+    if k > 1 {
+        return 6;
+    }
+    let payment = k == 1;
+    let reason: u8 = if payment { 3 } else { 2 };
+    let pay = valid_payment(c, w, n, ac, af, f);
+    let maint = valid_maintenance(n, f);
+    if payment != pay {
+        return reason;
+    }
+    if (!payment) != maint {
+        return reason;
+    }
+    let paid: u64 = if payment { c } else { 0 };
+    let held: u64 = if payment { 0 } else { c };
+    t.payment_receipts = t.payment_receipts + (k as u64);
+    t.qualifying_payments = add_room(t.qualifying_payments, n);
+    t.payment_collected = add_room(t.payment_collected, paid);
+    t.maintenance_collected = add_room(t.maintenance_collected, held);
+    t.maintenance_waived = add_room(t.maintenance_waived, w);
+    0
+}
+
+// A short kind-only sample estimates how often the two paths alternate.
+// Never use the sample for acceptance. Both loops validate every reached row.
+fn mixed_kinds(kind: &[u8]) -> bool {
+    if kind.len() < 1024 {
+        return false;
+    }
+    let mut i: usize = 0;
+    let mut changes: usize = 0;
+    while i < 256
+        invariant i <= 256
+        invariant changes <= i
+        decreases 256 - i
+    {
+        if kind[i] != kind[i + 1] {
+            changes += 1;
+        }
+        i += 1;
+    }
+    changes >= 96
+}

@@ -1,0 +1,627 @@
+diff --git a/iroha_data_model/src/compact_record.mkt b/iroha_data_model/src/compact_record.mkt
+--- a/iroha_data_model/src/compact_record.mkt
++++ b/iroha_data_model/src/compact_record.mkt
+@@ -73,11 +73,14 @@
+     let mut i: usize = 0;
+     while i < header.len()
+         invariant i > 0 ==> header[0] == data[span.start]
++        invariant i <= header.len()
++        invariant forall |j in 0..i| header[j] == data[span.start + j]
+         decreases header.len() - i
+     {
+         header[i] = data[span.start + i];
+         i += 1;
+     }
++    proof { assert header == data.subrange(span.start, span.start + 40); }
+     let h = match frame::inspect_header(&header, &schema) {
+         Some(h) => h,
+         None => {
+@@ -88,15 +91,7 @@
+     if h.layout != Layout::Compact || h.size != span.end - start {
+         return None;
+     }
+-    let mut crc: u64 = 0;
+-    i = start;
+-    while i < span.end
+-        decreases span.end - i
+-    {
+-        crc = frame::extend_crc(crc, data[i]);
+-        i += 1;
+-    }
+-    if crc != h.checksum {
++    if frame::extend_crc_range(0, &data, start, span.end) != Some(h.checksum) {
+         return None;
+     }
+     Some(Span { start: start, end: span.end })
+diff --git a/iroha_data_model/src/compact_record.spec.mkt b/iroha_data_model/src/compact_record.spec.mkt
+--- a/iroha_data_model/src/compact_record.spec.mkt
++++ b/iroha_data_model/src/compact_record.spec.mkt
+@@ -42,6 +42,7 @@
+         None => true,
+     };
+ pub fn compact_frame(data: &[u8], span: Span, schema: &[u8]) -> Option<Span>
++    ensures result != None ==> frame::carries_checksum(data, span.start as int, span.end as int)
+     ensures match result {
+         Some(v) => span.start + 40 == v.start
+             && v.start <= v.end
+diff --git a/iroha_data_model/src/fee_receipt.mkt b/iroha_data_model/src/fee_receipt.mkt
+--- a/iroha_data_model/src/fee_receipt.mkt
++++ b/iroha_data_model/src/fee_receipt.mkt
+@@ -13,6 +13,16 @@
+ pub fn charge(policy: Schedule, payload_bytes: u64, instructions: u64) -> Option<Quantity> {
+     if instructions > u64::MAX / 180 {
+         return None;
++    }
++    // Unit rates need just a base unit, a byte count and 181 units per
++    // instruction (one instruction plus 180 gas). With 32-bit meters the
++    // sum fits u64, so the general decimal products are unnecessary.
++    if payload_bytes <= 4294967295 && instructions <= 4294967295 {
++        let unit = quantity::from_u64(1);
++        if policy.base == unit && policy.per_byte == unit
++            && policy.per_instruction == unit && policy.per_gas == unit {
++            return Some(quantity::from_u64(1 + payload_bytes + instructions * 181));
++        }
+     }
+     charge_metered(policy, payload_bytes, instructions, instructions * 180)
+ }
+diff --git a/iroha_data_model/src/fee_receipt.spec.mkt b/iroha_data_model/src/fee_receipt.spec.mkt
+--- a/iroha_data_model/src/fee_receipt.spec.mkt
++++ b/iroha_data_model/src/fee_receipt.spec.mkt
+@@ -45,7 +45,14 @@
+ /// Price a signed nonempty native transfer from its complete payload frame size,
+ /// instruction count and the parent State's rates. Each transfer instruction uses 180 gas.
+ pub fn charge(policy: Schedule, payload_bytes: u64, instructions: u64) -> Option<Quantity>
+-    ensures result != None ==> instructions <= u64::MAX / 180;
++    ensures result != None ==> instructions <= u64::MAX / 180
++    ensures payload_bytes <= 4294967295 && instructions <= 4294967295
++        && policy.base == ONE && policy.per_byte == ONE
++        && policy.per_instruction == ONE && policy.per_gas == ONE
++        ==> result == Some(Quantity {
++            magnitude: quantity::integral((1 + payload_bytes + instructions * 181) as u64, 8),
++            scale: 0,
++        });
+
+ /// Price a native batch with the instruction gas derived from its typed original instructions.
+ pub fn charge_metered(
+diff --git a/iroha_data_model/src/transfer_input.mkt b/iroha_data_model/src/transfer_input.mkt
+--- a/iroha_data_model/src/transfer_input.mkt
++++ b/iroha_data_model/src/transfer_input.mkt
+@@ -192,6 +192,46 @@
+     max: Quantity,
+ }
+
++fn read_limit_header(data: &[u8], i: usize) -> bool
++    requires i + 67 <= data.len()
++    ensures result == limit_header(data, i as int)
++{
++    data[i + 4] == 62 && data[i + 5] == 59 && data[i + 6] == 1 && data[i + 14] == 50
++        && (data[i] | data[i + 1] | data[i + 2] | data[i + 3]
++            | data[i + 7] | data[i + 8] | data[i + 9] | data[i + 10]
++            | data[i + 11] | data[i + 12] | data[i + 13]) == 0
++}
++
++fn read_limit_fields(data: &[u8], i: usize) -> bool
++    requires i + 67 <= data.len()
++    ensures result == limit_fields(data, i as int)
++{
++    data[i + 15] == 4 && data[i + 20] == 32 && data[i + 53] == 11 && data[i + 65] == 1
++        && (data[i + 16] | data[i + 17] | data[i + 18] | data[i + 19] | data[i + 66]) == 0
++}
++
++fn read_id_tags(data: &[u8], i: usize) -> bool
++    requires i + 32 <= data.len()
++    ensures result == id_tags(data, i as int)
++{
++    data[i] == 1 && data[i + 2] == 1 && data[i + 4] == 1 && data[i + 6] == 1
++        && ((data[i + 8] ^ 1) | (data[i + 10] ^ 1) | (data[i + 12] ^ 1) | (data[i + 14] ^ 1)
++            | (data[i + 16] ^ 1) | (data[i + 18] ^ 1) | (data[i + 20] ^ 1) | (data[i + 22] ^ 1)
++            | (data[i + 24] ^ 1) | (data[i + 26] ^ 1) | (data[i + 28] ^ 1) | (data[i + 30] ^ 1)) == 0
++}
++
++fn read_id_bytes(data: &[u8], i: usize) -> [u8; 16]
++    requires i + 32 <= data.len()
++    ensures result == id_bytes(data, i as int)
++{
++    [
++        data[i + 1], data[i + 3], data[i + 5], data[i + 7],
++        data[i + 9], data[i + 11], data[i + 13], data[i + 15],
++        data[i + 17], data[i + 19], data[i + 21], data[i + 23],
++        data[i + 25], data[i + 27], data[i + 29], data[i + 31],
++    ]
++}
++
+ // The direct, empty fee is exactly 16 bytes. Both field lengths are
+ // single-byte prefixes. The compact count is a fixed-width u64.
+ fn empty_fee(data: &[u8], i: usize) -> bool
+@@ -206,6 +246,15 @@
+ }
+
+ fn fee(data: &[u8], s: Span) -> Option<Limit>
++    ensures s.start + 67 == s.end && s.end <= data.len()
++        && data[s.start] == 0 && data[s.start + 16] == 0
++        && limit_header(data, s.start as int) && limit_fields(data, s.start as int)
++        && id_tags(data, s.start + 21) && definition(id_bytes(data, s.start + 21))
++        && small_body(data, s.start + 54)
++        ==> result == Some(Limit {
++            id: id_bytes(data, s.start + 21),
++            max: Quantity { magnitude: [0u8; 64].update(0, data[s.start + 59]), scale: 0 },
++        })
+     ensures empty_authority(data, s) ==> result == Some(Limit {
+         id: [0u8; 16], max: Quantity { magnitude: [0u8; 64], scale: 0 },
+     })
+@@ -227,6 +276,22 @@
+     if s.end - s.start < 66 || s.end - s.start > 130 || data[s.start + 16] != 0 {
+         return None;
+     }
++    // Decode the common single limit with a one-byte positive
++    // mantissa in place. Other quantities use the general parser.
++    if s.end - s.start == 67 {
++        let i = s.start;
++        let header = read_limit_header(&data, i);
++        let kind = read_limit_fields(&data, i);
++        let tags = read_id_tags(&data, i + 21);
++        let id = read_id_bytes(&data, i + 21);
++        let valid = valid_definition(id);
++        let small = small_integral(&data, i + 54);
++        if header && kind && tags && valid && small {
++            let mut magnitude = [0u8; 64];
++            magnitude[0] = data[i + 59];
++            return Some(Limit { id: id, max: Quantity { magnitude: magnitude, scale: 0 } });
++        }
++    }
+     limited_fee(&data, s)
+ }
+
+@@ -277,6 +342,13 @@
+ }
+
+ pub fn open(data: &[u8], envelope: Span, network: [u8; 32]) -> Option<Batch> {
++    // A bare compact SignedTransaction starts with the canonical
++    // two-byte length of the 138-byte signature field.
++    if envelope.start > envelope.end || envelope.end > data.len()
++        || envelope.end - envelope.start < 2
++        || data[envelope.start] != 138 || data[envelope.start + 1] != 1 {
++        return None;
++    }
+     let body = match transaction::authenticated_payload(&data, envelope, network) {
+         Some(v) => v,
+         None => {
+@@ -386,6 +458,19 @@
+             return None;
+         }
+     };
++    // A transfer with a two-byte compact length in this range
++    // has a 16-byte name field, two-byte carrier length, eight-byte
++    // byte count and 40-byte Norito header before its payload.
++    if wrapped.end - wrapped.start >= 256 && wrapped.end - wrapped.start <= 383
++        && box.start - wrapped.start != 66 {
++        return None;
++    }
++    proof {
++        assert wrapped.start + 256 <= wrapped.end <= wrapped.start + 383
++            ==> box.start == wrapped.start + 66;
++        assert wrapped.start + 256 <= wrapped.end <= wrapped.start + 383
++            ==> frame::carries_checksum(data, wrapped.start + 26, wrapped.end as int);
++    }
+     let isi = match variant(&data, box, 2) {
+         Some(v) => v,
+         None => {
+@@ -481,6 +566,12 @@
+             return None;
+         }
+     };
++    // The two-byte prefix above ends in 2. It can therefore only
++    // describe an item of 256 + (first & 127) bytes.
++    if wrapped.start != start + 2 || wrapped.end - wrapped.start < 256
++        || wrapped.end - wrapped.start > 383 {
++        return None;
++    }
+     let value = match transfer(&data, wrapped) {
+         Some(v) => v,
+         None => {
+@@ -511,7 +602,40 @@
+     Some(Span { start: v.start, end: v.end })
+ }
+
++fn global_ids(data: &[u8], i: usize) -> bool
++    requires i + 16 <= data.len()
++    ensures result == global_pair(data, i as int)
++{
++    data[i] == 5 && data[i + 1] == 4 && data[i + 6] == 9 && data[i + 7] == 8
++        && (data[i + 2] | data[i + 3] | data[i + 4] | data[i + 5]
++            | data[i + 8] | data[i + 9] | data[i + 10] | data[i + 11]
++            | data[i + 12] | data[i + 13] | data[i + 14] | data[i + 15]) == 0
++}
++
++fn hash_fields(data: &[u8], i: usize) -> bool
++    requires i + 113 <= data.len()
++    ensures result == marked_hashes(data, i as int)
++{
++    data[i] == 32 && (data[i + 32] & 1) == 1
++        && data[i + 49] == 32 && (data[i + 81] & 1) == 1
++}
++
++fn route_fields(data: &[u8], i: usize) -> bool
++    requires i + 113 <= data.len()
++    ensures result == route_body(data, i as int)
++{
++    data[i + 82] == 30 && data[i + 83] == 1 && data[i + 91] == 21
++        && data[i + 108] == 4
++        && (data[i + 84] | data[i + 85] | data[i + 86] | data[i + 87]
++            | data[i + 88] | data[i + 89] | data[i + 90] | data[i + 109]
++            | data[i + 110] | data[i + 111] | data[i + 112]) == 0
++}
++
+ fn public_route(data: &[u8], s: Span) -> bool
++    ensures s.start + 113 == s.end && s.end <= data.len()
++        && data[s.end - 4] == 0 && data[s.start + 41] == 0
++        ==> result == (marked_hashes(data, s.start as int) && route_body(data, s.start as int)
++            && global_pair(data, s.start + 33) && global_pair(data, s.start + 92))
+     ensures result ==> s.start + 113 == s.end && s.end <= data.len()
+         && data[s.end - 4] == 0 && data[s.start + 41] == 0
+ {
+@@ -521,41 +645,37 @@
+         || data[s.end - 4] != 0 || data[s.start + 41] != 0 {
+         return false;
+     }
+-    let mut r = reader(&data, s);
+-    let entrypoint = field(&data, &mut r);
+-    let lane = field(&data, &mut r);
+-    let space = field(&data, &mut r);
+-    let digest = field(&data, &mut r);
+-    let legs = field(&data, &mut r);
+-    let global_lane = [4u8, 0, 0, 0, 0];
+-    let global_space = [8u8, 0, 0, 0, 0, 0, 0, 0, 0];
+-    if !done(&r)
+-        || entrypoint.end - entrypoint.start != 32
+-        || digest.end - digest.start != 32
+-        || (data[entrypoint.end - 1] & 1) == 0
+-        || (data[digest.end - 1] & 1) == 0
+-        || !equal(&data, lane, &global_lane)
+-        || !equal(&data, space, &global_space) {
+-        return false;
+-    }
+-    let mut seq = reader(&data, legs);
+-    let n = count(&data, &mut seq);
+-    let item = field(&data, &mut seq);
+-    if n != 1 || !done(&seq) {
+-        return false;
+-    }
+-    let mut leg = reader(&data, item);
+-    let lane_id = field(&data, &mut leg);
+-    let space_id = field(&data, &mut leg);
+-    let role = field(&data, &mut leg);
+-    done(&leg)
+-        && equal(&data, lane_id, &global_lane)
+-        && equal(&data, space_id, &global_space)
+-        && word(&data, role, 4) == Some(0)
++    // All fields have fixed lengths, so the canonical compact prefixes
++    // and the count of one can be checked in place.
++    let i = s.start;
++    let hashes = hash_fields(&data, i);
++    let shape = route_fields(&data, i);
++    let outer = global_ids(&data, i + 33);
++    let leg = global_ids(&data, i + 92);
++    hashes && shape && outer && leg
++}
++
++fn single_fields(data: &[u8], i: usize) -> bool
++    requires i + 129 <= data.len()
++    ensures result == single_header(data, i as int)
++{
++    data[i] == 1 && data[i + 1] == 127 && data[i + 4] == 122 && data[i + 13] == 113
++        && ((data[i + 2] ^ 1) | (data[i + 3] ^ 1) | (data[i + 5] ^ 1)
++            | data[i + 6] | data[i + 7] | data[i + 8] | data[i + 9]
++            | data[i + 10] | data[i + 11] | data[i + 12]
++            | (data[i + 127] ^ 1) | data[i + 128]) == 0
+ }
+
+ fn ordinary_context(data: &[u8], s: Span, expected: usize) -> bool
+     ensures absent(data, s) ==> result
++    ensures s.start + 129 == s.end && s.end <= data.len() && expected != 1 ==> !result
++    ensures s.start + 129 == s.end && s.end <= data.len()
++        && data[s.start] == 1 && data[s.end - 1] == 0
++        && data[s.start + 55] == 0 && data[s.start + 123] == 0
++        && single_header(data, s.start as int)
++        && marked_hashes(data, s.start + 14) && route_body(data, s.start + 14)
++        && global_pair(data, s.start + 47) && global_pair(data, s.start + 106)
++        ==> result == (expected == 1)
+     ensures result ==> s.start < s.end <= data.len() && data[s.start] <= 1 && data[s.end - 1] == 0
+ {
+     // Both absence and a non-merging route attachment end in a zero tag.
+@@ -566,6 +686,12 @@
+     // trusted parent State independently fixes the one global ownership bucket.
+     if s.start < s.end && s.end <= data.len() && s.end - s.start == 1 && data[s.start] == 0 {
+         return true;
++    }
++    // At this width only one 113-byte route can consume the sequence.
++    if s.end - s.start == 129 {
++        let framed = single_fields(&data, s.start);
++        let route = public_route(&data, Span { start: s.start + 14, end: s.end - 2 });
++        return expected == 1 && framed && route;
+     }
+     let present = match option_value(&data, s) {
+         Some(v) => v,
+@@ -631,6 +757,10 @@
+ // Rust penalty handler may also change staking balances when an action is present.
+ fn service_only(data: &[u8], s: Span, height: u64) -> bool
+     ensures absent(data, s) ==> result == (height == 2)
++    ensures result && height >= 3 && s.start + 256 <= s.end <= data.len() && s.end <= s.start + 16383
++        ==> data[s.end - 17] == 0 && data[s.end - 8] == 0
++    ensures result && height >= 3 && s.start + 256 <= s.end <= data.len() && s.end <= s.start + 16383
++        ==> frame::carries_checksum(data, s.start + 16, s.end - 18)
+ {
+     if s.start < s.end && s.end <= data.len() && s.end - s.start == 1 && data[s.start] == 0 {
+         return height == 2;
+@@ -667,6 +797,16 @@
+     };
+     if height < 3 || raw.end != carrier.end {
+         return false;
++    }
++    // For this size range all three compact lengths occupy two bytes.
++    // The effect and parent option tags and the u64 byte count precede
++    // the frame. Two empty sequence fields occupy the final 18 bytes.
++    if s.start <= s.end && s.end <= data.len()
++        && s.end - s.start >= 256 && s.end - s.start <= 16383 {
++        if raw.start != s.start + 16 || raw.end != s.end - 18
++            || data[s.end - 17] != 0 || data[s.end - 8] != 0 {
++            return false;
++        }
+     }
+     let name = b"iroha_sumeragi::Qc";
+     let schema = sha256::schema_hash(&name);
+diff --git a/iroha_data_model/src/transfer_input.spec.mkt b/iroha_data_model/src/transfer_input.spec.mkt
+--- a/iroha_data_model/src/transfer_input.spec.mkt
++++ b/iroha_data_model/src/transfer_input.spec.mkt
+@@ -51,6 +51,87 @@
+         && after.payload_bytes == before.payload_bytes
+         && after.fee_asset == before.fee_asset
+         && after.fee_limit == before.fee_limit
++}
++
++// A compact global lane and data space have zero IDs. The two length
++// bytes in each field delimit the wrapper and its fixed-width ID.
++spec fn global_pair(data: Seq<u8>, i: int) -> bool
++    requires 0 <= i && i + 16 <= data.len()
++{
++    data[i] == 5 && data[i + 1] == 4 && data[i + 6] == 9 && data[i + 7] == 8
++        && (data[i + 2] | data[i + 3] | data[i + 4] | data[i + 5]
++            | data[i + 8] | data[i + 9] | data[i + 10] | data[i + 11]
++            | data[i + 12] | data[i + 13] | data[i + 14] | data[i + 15]) == 0
++}
++
++// The entrypoint and digest are marked, length-prefixed hashes.
++spec fn marked_hashes(data: Seq<u8>, i: int) -> bool
++    requires 0 <= i && i + 113 <= data.len()
++{
++    data[i] == 32 && (data[i + 32] & 1) == 1
++        && data[i + 49] == 32 && (data[i + 81] & 1) == 1
++}
++
++// A single routing leg with role Coordinator, discriminant zero.
++spec fn route_body(data: Seq<u8>, i: int) -> bool
++    requires 0 <= i && i + 113 <= data.len()
++{
++    data[i + 82] == 30 && data[i + 83] == 1 && data[i + 91] == 21
++        && data[i + 108] == 4
++        && (data[i + 84] | data[i + 85] | data[i + 86] | data[i + 87]
++            | data[i + 88] | data[i + 89] | data[i + 90] | data[i + 109]
++            | data[i + 110] | data[i + 111] | data[i + 112]) == 0
++}
++
++// The option wraps version one, a single route and no merge.
++spec fn single_header(data: Seq<u8>, i: int) -> bool
++    requires 0 <= i && i + 129 <= data.len()
++{
++    data[i] == 1 && data[i + 1] == 127 && data[i + 4] == 122 && data[i + 13] == 113
++        && ((data[i + 2] ^ 1) | (data[i + 3] ^ 1) | (data[i + 5] ^ 1)
++            | data[i + 6] | data[i + 7] | data[i + 8] | data[i + 9]
++            | data[i + 10] | data[i + 11] | data[i + 12]
++            | (data[i + 127] ^ 1) | data[i + 128]) == 0
++}
++
++// The authority tag wraps a single compact limit and absent gas.
++spec fn limit_header(data: Seq<u8>, i: int) -> bool
++    requires 0 <= i && i + 67 <= data.len()
++{
++    data[i + 4] == 62 && data[i + 5] == 59 && data[i + 6] == 1 && data[i + 14] == 50
++        && (data[i] | data[i + 1] | data[i + 2] | data[i + 3]
++            | data[i + 7] | data[i + 8] | data[i + 9] | data[i + 10]
++            | data[i + 11] | data[i + 12] | data[i + 13]) == 0
++}
++
++// A transfer fee uses kind zero, a 32-byte ID and an 11-byte amount.
++spec fn limit_fields(data: Seq<u8>, i: int) -> bool
++    requires 0 <= i && i + 67 <= data.len()
++{
++    data[i + 15] == 4 && data[i + 20] == 32 && data[i + 53] == 11 && data[i + 65] == 1
++        && (data[i + 16] | data[i + 17] | data[i + 18] | data[i + 19] | data[i + 66]) == 0
++}
++
++// Each compact definition byte is itself a one-byte field.
++spec fn id_tags(data: Seq<u8>, i: int) -> bool
++    requires 0 <= i && i + 32 <= data.len()
++{
++    data[i] == 1 && data[i + 2] == 1 && data[i + 4] == 1 && data[i + 6] == 1
++        && ((data[i + 8] ^ 1) | (data[i + 10] ^ 1) | (data[i + 12] ^ 1) | (data[i + 14] ^ 1)
++            | (data[i + 16] ^ 1) | (data[i + 18] ^ 1) | (data[i + 20] ^ 1) | (data[i + 22] ^ 1)
++            | (data[i + 24] ^ 1) | (data[i + 26] ^ 1) | (data[i + 28] ^ 1) | (data[i + 30] ^ 1)) == 0
++}
++
++// Read a definition after checking all sixteen field lengths.
++spec fn id_bytes(data: Seq<u8>, i: int) -> [u8; 16]
++    requires 0 <= i && i + 32 <= data.len()
++{
++    [
++        data[i + 1], data[i + 3], data[i + 5], data[i + 7],
++        data[i + 9], data[i + 11], data[i + 13], data[i + 15],
++        data[i + 17], data[i + 19], data[i + 21], data[i + 23],
++        data[i + 25], data[i + 27], data[i + 29], data[i + 31],
++    ]
+ }
+
+ // Empty authority fee intent, with the compact tag, zero limits and absent gas.
+@@ -106,6 +187,8 @@
+ /// Authenticate an ordinary single-authority transaction in data[envelope.start..envelope.end].
+ /// Accept native instructions, authority fee intent and the supported execution fields.
+ pub fn open(data: &[u8], envelope: Span, network: [u8; 32]) -> Option<Batch>
++    ensures result != None ==> envelope.start + 2 <= envelope.end <= data.len()
++        && data[envelope.start] == 138 && data[envelope.start + 1] == 1
+     ensures match result {
+         Some(v) => envelope.end <= data.len()
+             && initial(v, envelope.start as int, envelope.end as int),
+@@ -113,12 +196,16 @@
+     };
+ /// Authenticate the standalone, typed Compact SignedTransaction frame in data[0..used].
+ pub fn open_frame(data: &[u8], used: usize, network: [u8; 32]) -> Option<Batch>
++    ensures result != None ==> 40 <= used <= data.len() && data[0] == 78
+     ensures match result {
+         Some(v) => used <= data.len() && initial(v, 40, used as int),
+         None => true,
+     };
+ /// Read one typed transfer. None with remaining > 0 rejects the whole transaction.
+ pub fn next(data: &[u8], batch: &mut Batch) -> Option<AssetTransfer>
++    ensures old(batch).remaining == 1
++        && !frame::carries_checksum(data, old(batch).cursor.start + 28, old(batch).cursor.end as int)
++        ==> result == None && batch == old(batch)
+     ensures result != None ==> old(batch).cursor.start + 5 <= old(batch).cursor.end <= data.len()
+         && data[old(batch).cursor.start] >= 128 && data[old(batch).cursor.start + 1] == 2
+         && data[old(batch).cursor.start + 2] == 15 && data[old(batch).cursor.start + 3] == 14
+@@ -177,7 +264,8 @@
+ pub fn typed_box(data: &[u8], wrapped: Span, wire_id: &[u8], type_name: &[u8]) -> Option<Span>
+     ensures match result {
+         Some(v) => wrapped.start + 40 < v.start <= v.end
+-            && v.end == wrapped.end && wrapped.end <= data.len(),
++            && v.end == wrapped.end && wrapped.end <= data.len()
++            && frame::carries_checksum(data, v.start - 40, v.end as int),
+         None => true,
+     };
+ /// Original Ed25519 holder and UUID of an ordinary Global asset bucket.
+@@ -193,6 +281,8 @@
+     };
+ /// Decode a single previously extracted transfer InstructionBox.
+ pub fn transfer(data: &[u8], wrapped: Span) -> Option<AssetTransfer>
++    ensures result != None && wrapped.start + 256 <= wrapped.end <= wrapped.start + 383
++        ==> frame::carries_checksum(data, wrapped.start + 26, wrapped.end as int)
+     ensures match result {
+         Some(v) => wrapped.start + 40 < wrapped.end <= data.len()
+             && definition(v.definition) && v.amount.scale <= 28,
+diff --git a/iroha_data_model/src/transfer_rejection.mkt b/iroha_data_model/src/transfer_rejection.mkt
+--- a/iroha_data_model/src/transfer_rejection.mkt
++++ b/iroha_data_model/src/transfer_rejection.mkt
+@@ -2,12 +2,16 @@
+
+ fn prefix(wire: &[u8], at: usize, end: usize, expected: &[u8]) -> bool
+     ensures result ==> at <= end <= wire.len() && at + expected.len() <= end
++    ensures at + expected.len() <= end <= wire.len()
++        ==> result == (wire.subrange(at, at + expected.len()) == expected)
+ {
+     if at > end || end > wire.len() || expected.len() > end - at {
+         return false;
+     }
+     let mut i: usize = 0;
+     while i < expected.len()
++        invariant i <= expected.len()
++        invariant forall |j in 0..i| wire[at + j] == expected[j]
+         decreases expected.len() - i
+     {
+         if wire[at + i] != expected[i] {
+@@ -92,6 +96,35 @@
+         || accounts > keys.len() / 32 {
+         return None;
+     }
++    // The canonical nested tags occupy fifteen bytes. A 19-byte
++    // reason can only match the four-byte NotEnoughQuantity variant.
++    if reason.end - reason.start == 19 {
++        let expected = OVERDRAFT;
++        return if prefix(&wire, reason.start, reason.end, &expected) {
++            Some(0u8)
++        } else {
++            None
++        };
++    }
++    // The only fixed messages have single-byte canonical lengths.
++    // An issuer message requires at least 64 bytes of literal text.
++    if reason.end - reason.start == 48 {
++        let expected = CUSTODY;
++        return if prefix(&wire, reason.start, reason.end, &expected) {
++            Some(130u8)
++        } else {
++            None
++        };
++    }
++    if reason.end - reason.start == 50 {
++        let expected = ZERO_MINT;
++        return if prefix(&wire, reason.start, reason.end, &expected) {
++            Some(131u8)
++        } else {
++            None
++        };
++    }
++    // The remaining issuer message carries an asset and an account.
+     let validation = match compact_record::variant(&wire, reason, 2) {
+         Some(v) => v,
+         None => {
+@@ -104,18 +137,6 @@
+             return None;
+         }
+     };
+-    let math = compact_record::variant(&wire, instruction, 6);
+-    match math {
+-        Some(inner) => {
+-            // A unit variant carries only its exact four-byte tag under the compact layout.
+-            return if compact_record::word(&wire, inner, 4) == Some(1u64) {
+-                Some(0u8)
+-            } else {
+-                None
+-            };
+-        }
+-        None => {}
+-    }
+     let message = match compact_record::variant(&wire, instruction, 10) {
+         Some(v) => v,
+         None => {
+@@ -130,14 +151,6 @@
+     };
+     if text.end != message.end {
+         return None;
+-    }
+-    let custody = b"insufficient fee custody balance";
+-    if text.end - text.start == custody.len() && prefix(&wire, text.start, text.end, &custody) {
+-        return Some(130u8);
+-    }
+-    let zero_mint = b"asset mint amount must be non-zero";
+-    if text.end - text.start == zero_mint.len() && prefix(&wire, text.start, text.end, &zero_mint) {
+-        return Some(131u8);
+     }
+     if chain > 65535 {
+         return None;
+diff --git a/iroha_data_model/src/transfer_rejection.spec.mkt b/iroha_data_model/src/transfer_rejection.spec.mkt
+--- a/iroha_data_model/src/transfer_rejection.spec.mkt
++++ b/iroha_data_model/src/transfer_rejection.spec.mkt
+@@ -13,9 +13,24 @@
+     accounts: usize,
+ ) -> Option<u8>
+     ensures result != None ==> reason.start <= reason.end <= wire.len()
+-        && accounts <= 128 && accounts <= keys.len() / 32;
++        && accounts <= 128 && accounts <= keys.len() / 32
++    ensures reason.start + 19 == reason.end && reason.end <= wire.len()
++        && accounts <= 128 && accounts <= keys.len() / 32
++        ==> result == (if wire.subrange(reason.start, reason.end) == OVERDRAFT { Some(0u8) } else { None })
++    ensures reason.start + 48 == reason.end && reason.end <= wire.len()
++        && accounts <= 128 && accounts <= keys.len() / 32
++        ==> result == (if wire.subrange(reason.start, reason.end) == CUSTODY { Some(130u8) } else { None })
++    ensures reason.start + 50 == reason.end && reason.end <= wire.len()
++        && accounts <= 128 && accounts <= keys.len() / 32
++        ==> result == (if wire.subrange(reason.start, reason.end) == ZERO_MINT { Some(131u8) } else { None });
+
+ // NotEnoughQuantity is the single accepted unit variant of the math error.
+ const OVERDRAFT: [u8; 19] = [2, 0, 0, 0, 14, 2, 0, 0, 0, 9, 6, 0, 0, 0, 4, 1, 0, 0, 0];
++// Three compact variant frames, then the canonical string length and text.
++const CUSTODY: [u8; 48] = b"\x02\x00\x00\x00\x2b\x02\x00\x00\x00\x26\x0a\x00\x00\x00\x21\x20insufficient fee custody balance";
++const ZERO_MINT: [u8; 50] = b"\x02\x00\x00\x00\x2d\x02\x00\x00\x00\x28\x0a\x00\x00\x00\x23\x22asset mint amount must be non-zero";
+ example classify(OVERDRAFT, Span { start: 0, end: 19 }, [0u8; 16], 65536, [], 0) == Some(0);
+ example classify(OVERDRAFT, Span { start: 0, end: 19 }, [0u8; 16], 65536, [], 1) != Some(0);
++example classify(CUSTODY, Span { start: 0, end: 48 }, [0u8; 16], 753, [], 0) == Some(130);
++example classify(ZERO_MINT, Span { start: 0, end: 50 }, [0u8; 16], 753, [], 0) == Some(131);
++example classify(ZERO_MINT, Span { start: 0, end: 48 }, [0u8; 16], 753, [], 0) != Some(130);

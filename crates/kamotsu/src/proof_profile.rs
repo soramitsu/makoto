@@ -34,6 +34,20 @@ impl Profile {
         }
     }
 
+    /// New assertion semantics require explicit opt-in by the root. In
+    /// particular a dependency, advisory cache or presented Ofuda cannot
+    /// select them. An older recognized lock keeps its modular goals.
+    pub(crate) fn closed_tests(snapshot: &ofuda::Snapshot, manifest: &ofuda::Manifest) -> bool {
+        if manifest.proof_profile.as_deref() != Some(native_proof::PROFILE_5) || !manifest.language.is_02() {
+            return false;
+        }
+        snapshot_lock(snapshot)
+            .and_then(Result::ok)
+            .map(|lock| lock.toolchain.saniwa_profile)
+            .filter(|name| Self::requested(name).is_some())
+            .is_none_or(|name| name == native_proof::PROFILE_5)
+    }
+
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Lean => saniwa::evidence::PROFILE,
@@ -54,7 +68,7 @@ impl Profile {
     /// ([`native_proof::Version::of`]), and verification compares the regenerated identity.
     pub(crate) fn named(name: &str) -> Option<Self> {
         match name {
-            native_proof::PROFILE | native_proof::PROFILE_4 => Some(Self::Linear),
+            native_proof::PROFILE | native_proof::PROFILE_4 | native_proof::PROFILE_5 => Some(Self::Linear),
             saniwa::evidence::PROFILE => Some(Self::Lean),
             _ => None,
         }
@@ -65,7 +79,7 @@ impl Profile {
     pub(crate) fn name_for(self, g: &Generated) -> &'static str {
         match self {
             Self::Lean => saniwa::evidence::PROFILE,
-            Self::Linear => native_proof::Version::of(g).profile(),
+            Self::Linear => native_proof::PackageVersion::of(g).profile(),
         }
     }
 
@@ -77,12 +91,28 @@ impl Profile {
         }
     }
 
+    /// Verification follows the presented certificate independently of any
+    /// producer preference in the local lock. Only the source root may opt in.
+    pub(crate) fn regenerate(self, pkg: &Package, name: &str) -> Result<Generated, Diagnostics> {
+        if self == Self::Lean {
+            return prove::generate(pkg);
+        }
+        let mut g = prove::generate_modular_goals(pkg)?;
+        if name == native_proof::PROFILE_5 {
+            if pkg.manifest.proof_profile.as_deref() != Some(native_proof::PROFILE_5) {
+                return Err(prove::one(crate::codes::NATIVE_PROOF, "closed tests require explicit root profile makoto-linear/5"));
+            }
+            native_proof::ClosedTests::bind(&mut g, pkg.program())?;
+        }
+        Ok(g)
+    }
+
     /// The toolchain identity for a goal list. The native identity follows the goals'
     /// Ukehi rules: `makoto-linear/3` for rules version 1, `makoto-linear/4` for 2.
     pub(crate) fn identity(self, g: &Generated) -> Result<Toolchain, Diagnostics> {
         match self {
             Self::Lean => crate::identity::locate().map(|id| id.record),
-            Self::Linear => Ok(native_proof::identity_of(native_proof::Version::of(g))),
+            Self::Linear => Ok(native_proof::identity_of(native_proof::PackageVersion::of(g))),
         }
     }
 
@@ -105,7 +135,7 @@ impl Profile {
                     script: String::new(),
                     file: None,
                     stale: None,
-                    proof: ofuda::ProofRef::Portfolio(native_proof::Version::of(g).portfolio().into()),
+                    proof: ofuda::ProofRef::Portfolio(native_proof::PackageVersion::of(g).portfolio().into()),
                 })
                 .collect(),
         }
@@ -185,7 +215,7 @@ impl ReplayBase {
                     progress(&plans[i], &outcome);
                     (outcome, usage)
                 });
-                let mut run = WitnessRun { directory, goals: Default::default(), profile: native_proof::Version::of(g).profile().into() };
+                let mut run = WitnessRun { directory, goals: Default::default(), profile: native_proof::PackageVersion::of(g).profile().into() };
                 let outcomes = results.into_iter().zip(plans).map(|(result, plan)| {
                     result.map(|(outcome, usage)| {
                         run.goals.insert(plan.id.clone(), usage);
@@ -208,7 +238,7 @@ impl ReplayBase {
             Self::Lean(b) => prove::replay_all(b, &g.goal_ids(), objects, jobs),
             Self::Linear(d, definitions) => {
                 prove::parallel(g.obligations.len(), jobs, &|i| objects[i].is_some(), &|i| {
-                    native_proof::replay(
+                    native_proof::replay_evidence(
                         definitions,
                         g,
                         *d,

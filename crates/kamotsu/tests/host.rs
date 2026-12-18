@@ -9,19 +9,23 @@ use std::{
 };
 
 fn package(source: &str) -> Dir {
+    package_with_capability(source, "0.1.0", "io")
+}
+
+fn package_with_capability(source: &str, language: &str, capability: &str) -> Dir {
     let dir = Dir::new("native-host");
     fs::create_dir(dir.path().join("src")).unwrap();
     fs::write(
         dir.path().join("Kamotsu.toml"),
-        r#"[package]
+        format!(r#"[package]
 name = "host"
 version = "0.1.0"
 edition = "2027"
 [toolchain]
-makoto = "0.1.0"
+makoto = "{language}"
 [capabilities]
-io = true
-"#,
+{capability} = true
+"#),
     )
     .unwrap();
     fs::write(dir.path().join("src/main.mkt"), source).unwrap();
@@ -126,6 +130,22 @@ fn compiler_proves_fresh_scratch_inputs_and_discards_only_their_writes() {
     fs::write(dir.path().join("src/main.mkt"), FRESH_SCRATCH.replace("requires a[1] == 0", "requires a[1] == 1")).unwrap();
     let refused = kamotsu_without_lean(dir.path(), &["check"]);
     assert!(refused.has_error("K0201"), "{}", refused.summary());
+}
+
+#[test]
+fn services_scratch_loans_need_only_the_allocation_capability() {
+    let source = FRESH_SCRATCH.replace("uses io", "uses alloc");
+    let dir = package_with_capability(&source, "0.2.0", "alloc");
+    let run = kamotsu_without_lean(dir.path(), &["run"]);
+    assert_eq!(run.code, 0, "{}", run.summary());
+
+    let denied = package_with_capability(&source, "0.2.0", "io");
+    let refused = kamotsu_without_lean(denied.path(), &["check"]);
+    assert!(refused.messages_of("E0701").iter().any(|m| m.contains("`alloc`")), "{}", refused.summary());
+
+    let legacy = package_with_capability(FRESH_SCRATCH, "0.2.0", "io");
+    let refused = kamotsu_without_lean(legacy.path(), &["check"]);
+    assert!(refused.messages_of("E0700").iter().any(|m| m.contains("`alloc`")), "{}", refused.summary());
 }
 
 #[test]

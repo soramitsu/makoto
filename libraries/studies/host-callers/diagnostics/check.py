@@ -15,7 +15,8 @@ HERE = Path(__file__).resolve().parent
 WORKSPACE = HERE.parents[3]
 sys.path[:0] = [str(WORKSPACE), str(HERE.parent)]
 from libraries.studies.qualification import isolated_env
-from report import read_export
+from report import CLOSED_TESTS, MODULAR, read_export
+from contracts import inventory as contract_inventory
 
 
 def compile_driver(work, name="trial"):
@@ -33,8 +34,13 @@ def compile_driver(work, name="trial"):
     return binary
 
 
-def check_comparisons(output, expected):
+def check_comparisons(output, expected, *, cases=None):
     """An empty or outdated prebuilt driver can exit successfully without running the cases."""
+    if cases is not None:
+        tests, examples = cases
+        summary, _, output = output.partition("\n")
+        if not re.fullmatch(rf"{tests} tests, {examples} examples and [1-9][0-9]* checks held", summary):
+            raise ValueError(f"Unexpected test and example counts: {summary!r}")
     matched = {}
     for line in output.splitlines():
         result = re.fullmatch(r"(.+) matched ([1-9][0-9]*) (?:cases?|calls?) \([1-9][0-9]* checks held\)", line)
@@ -42,7 +48,7 @@ def check_comparisons(output, expected):
             operation, count = result.groups()
         elif result := re.fullmatch(r"([1-9][0-9]*) calls matched with [1-9][0-9]* checks held", line):
             operation, count = "total", result[1]
-        elif "matched" in line:
+        elif cases is not None or "matched" in line:
             raise ValueError(f"Invalid comparison result {line}")
         else:
             continue
@@ -60,13 +66,13 @@ def check_record_comparisons(output, expected):
         raise ValueError(f"Expected full record comparison coverage, got {summary!r}")
 
 
-def run_comparisons(kind, binary, package, tree, data, expected):
+def run_comparisons(kind, binary, package, tree, data, expected, *, cases=None):
     with tempfile.TemporaryDirectory(prefix=f"{kind}-") as tmp:
         work = Path(tmp).resolve()
         driver = binary.resolve() if binary else compile_driver(work, kind)
         output = subprocess.check_output([driver, package, tree], cwd=work, input=data,
                                          env=isolated_env(work)).decode()
-        check_comparisons(output, expected)
+        check_comparisons(output, expected, cases=cases)
         print(output, end="")
 
 
@@ -102,10 +108,11 @@ def check_baseline(rows, lines, baseline, *, linked=False):
             cases.append(fields[1:3])
         elif fields[0] != "open items" and fields not in allowed:
             raise ValueError(f"New trial specification gap: {line}")
-    if linked:
-        if lines[0].split("\t")[-1] != f"{baseline['public_functions']} public functions":
-            raise ValueError("Review the linked public function count")
-    elif not modules and cases != [(f"{baseline['tests']} tests", f"{baseline['examples']} examples")]:
+    if modules:
+        return
+    if lines[0].split("\t")[-1] != f"{baseline['public_functions']} public functions":
+        raise ValueError("Review the linked public function count")
+    if not linked and cases != [(f"{baseline['tests']} tests", f"{baseline['examples']} examples")]:
         raise ValueError(f"Review configuration case counts: {cases}")
 
 
@@ -154,8 +161,8 @@ def regression_files(name, baseline):
     return [files[baseline]]
 
 
-def inspect(driver, directory, env, *, baseline=None, opened=None):
-    name, modules, tree, rows = read_export(directory)
+def inspect(driver, directory, env, *, baseline=None, opened=None, profile=MODULAR):
+    name, modules, tree, rows = read_export(directory, profile=profile)
     inventory = [tree]
     for key, row in rows.items():
         status = "proved" if row["replayed"] else "open"
@@ -172,7 +179,20 @@ def inspect(driver, directory, env, *, baseline=None, opened=None):
         opened.extend(open_inventory(name, modules, rows, lines))
         lines = [line for line in lines if not line.startswith("open goal\t")]
     print("\n".join(lines))
-    if baseline:
+    print(f"{name} proof profile {profile}")
+    contract = contract_inventory().get(name)
+    strengthened = contract and tree == contract["strengthened"] and profile == MODULAR
+    if baseline == "contracts" and not strengthened:
+        raise ValueError(f"Expected the strengthened /4 sources for {name}")
+    if strengthened and baseline:
+        # A zero-open inventory over the entire closure supersedes the
+        # scoped exceptions in the earlier trial reports.
+        if len(rows) != contract["total"]:
+            raise ValueError(f"Changed obligation count for {name}")
+        check_baseline(rows, lines, contract, linked=name != "iroha_config")
+        if name == "iroha_config":
+            subprocess.run([driver, directory / name, "--check-paths"], env=env, check=True)
+    elif baseline:
         scopes = []
         for filename in regression_files(name, baseline):
             try:
@@ -198,12 +218,16 @@ def inspect(driver, directory, env, *, baseline=None, opened=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("export", nargs="+", type=Path, help="trial directories with coverage.json")
+    parser.add_argument("--closed-tests", action="store_true",
+                        help=f"require {CLOSED_TESTS} on all trial exports (default {MODULAR})")
     parser.add_argument("--driver", type=Path, help="use a previously built trial.rs diagnostic")
     parser.add_argument("--open-goals", type=Path, metavar="FILE",
                         help="write all open goals with their Core item kinds and source locations as TSV")
     parser.add_argument("--check-paths", action="store_true",
                         help="only check the two configuration readers with zero scratch space")
     checks = parser.add_mutually_exclusive_group()
+    checks.add_argument("--modular-contracts", dest="baseline", action="store_const", const="contracts",
+                        help="require the strengthened /4 tree, ordered obligations and full coverage")
     checks.add_argument("--all-regressions", dest="baseline", action="store_const", const="all",
                         help="check all reviewed scopes applicable to each export in one pass")
     checks.add_argument("--config-regressions", dest="baseline", action="store_const", const="configuration",
@@ -223,7 +247,7 @@ def main():
     parser.add_argument("--require-complete", action="store_true",
                         help="fail on any open source goal or unmet package specification rule")
     args = parser.parse_args()
-    if args.check_paths and (args.require_complete or args.baseline or args.open_goals):
+    if args.check_paths and (args.require_complete or args.baseline or args.open_goals or args.closed_tests):
         parser.error("--check-paths does not measure proof coverage")
     with tempfile.TemporaryDirectory(prefix="makoto-host-study-") as tmp:
         work = Path(tmp).resolve()
@@ -240,8 +264,9 @@ def main():
                                env=env, check=True)
             return
         opened = [] if args.open_goals else None
+        profile = CLOSED_TESTS if args.closed_tests else MODULAR
         incomplete = [d.name for d in args.export
-                      if inspect(driver, d.resolve(), env, baseline=args.baseline, opened=opened)]
+                      if inspect(driver, d.resolve(), env, baseline=args.baseline, opened=opened, profile=profile)]
         if args.open_goals:
             with args.open_goals.open("w", encoding="utf-8", newline="") as output:
                 writer = csv.writer(output, delimiter="\t", lineterminator="\n")

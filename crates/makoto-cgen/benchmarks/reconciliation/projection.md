@@ -63,6 +63,78 @@ these inputs. The observed maximum of 3,276,750 bytes covers Rust
 payload requests inside the call. It excludes allocator overhead,
 the input, the call stack and the caller's own storage.
 
+## Generator and retry position
+
+The [bounded generator proof](../../../../formal/native/reconciliation/README.md#bounded-receipt-generator)
+covers the relink's arithmetic and the bytes of the one reused receipt
+slot that reach projection. Independent execution reproduced every
+retail column digest and random-state transition with two different
+initial byte patterns.
+
+The producer fills a batch before the ledger accepts any part of it.
+For example, if row 65,535 is refused on the million-row input
+(using zero-based indices), 65,535 rows were committed and 131,070
+were generated. Retry from row 65,535. Save the uncommitted rows or
+regenerate from the corresponding seed. Resuming at the producer's
+current random state would skip the refused row.
+
+## Reservation and partial writes
+
+The [bounded store proof](../../../../formal/native/reconciliation/README.md#bounded-column-stores)
+checks how the relink copies eight vector headers, clears their
+lengths and fills the columns. Each receipt contributes 50 live
+bytes. The caller reads the row count from the first updated length.
+A shorter final batch therefore exposes only its new rows, even
+though the buffers still contain older bytes.
+
+Reserve at least `min(65535, n)` entries in every column before
+filling. The helper compares each length with its own capacity
+immediately before writing. If the fee column fills first, the
+six preceding columns already contain the new values. The checked
+fast path excludes such growth. The proof assumes valid, disjoint
+buffers and stops at the growth edge. A ledger refusal happens
+after a complete batch has been prepared.
+
+## Returning to the bounded caller
+
+The [shared-memory qualification](../../../../formal/native/reconciliation/README.md#shared-memory-across-bounded-calls)
+checks the headers, ledger, stack and column buffers across the
+Rust adapter and Makoto batch. A separate ARM64 harness reuses
+the same synthetic rows and allocations when retrying a refused
+suffix. All 117 retries kept the same refusal code and ledger and
+committed zero additional rows. Each of the 35 successful ranges
+also matched a two-part execution using the first part's returned
+ledger.
+
+These checks apply while the caller owns the buffers. A timed
+assertion can end the run and the destructor can release the
+storage. A durable retry still needs a saved committed count,
+ledger and access to the corresponding producer state or input.
+The harness supplies no new timing samples.
+
+## When the columns are released
+
+The [destruction checks](../../../../formal/native/reconciliation/README.md#bounded-column-destruction)
+cover successful completion, a refused row and cleanup after a
+partial reservation. A vector with zero length can still own its
+full allocation. In the instrumented run 2,176 of 5,248 releases
+came from such vectors. A cleared column still needs to be dropped.
+
+Keep the output separate from the full reserved buffers. On a retry
+use the returned ledger, the committed count and replayable input.
+Pointers into the old columns expire when the caller drops them.
+These checks give no erasure guarantee or new timing result.
+
+## Stack during reservation
+
+The [reservation replay](../../../../formal/native/reconciliation/README.md#reservation-from-entry-to-the-caller-branch)
+checks the linked caller up to its first normal or error branch
+after allocation. The fifth column goes through an extra helper.
+The modeled stack then reaches 1,200 bytes below entry SP before
+the allocator runs. Partial cleanup after an allocation failure
+uses 1,088 bytes. These depths exclude loader and allocator frames.
+They are separate from the reserved payload count below.
+
 ## Measurement on Apple ARM64
 
 The experiment uses the same one million retail receipts, seed
