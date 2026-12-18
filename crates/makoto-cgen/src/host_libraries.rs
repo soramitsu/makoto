@@ -68,7 +68,7 @@ impl HostNeeds {
     pub fn of(op: HostOp) -> Self {
         Self {
             runtime: op.needs_external_runtime(),
-            tls: matches!(op, HostOp::TlsConnect | HostOp::TlsVerified | HostOp::TlsPeerDer | HostOp::TlsClient | HostOp::TlsAlpn),
+            tls: matches!(op, HostOp::TlsConnect | HostOp::TlsVerified | HostOp::TlsPeerDer | HostOp::TlsClient | HostOp::TlsAlpn | HostOp::TlsServer),
             crypto: op.is_crypto(),
             bls: op == HostOp::BlsSign,
         }
@@ -789,6 +789,7 @@ mod tests {
         assert_eq!(HostNeeds::of(HostOp::Random), FILES);
         assert_eq!(HostNeeds::of(HostOp::TlsPeerDer), TLS);
         assert_eq!(HostNeeds::of(HostOp::TlsClient), TLS);
+        assert_eq!(HostNeeds::of(HostOp::TlsServer), TLS);
         assert_eq!(HostNeeds::of(HostOp::TlsAlpn), TLS);
         assert_eq!(HostNeeds::of(HostOp::ChachaSeal), CRYPTO);
         assert_eq!(HostNeeds::of(HostOp::BlsSign), BLS);

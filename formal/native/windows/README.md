@@ -43,6 +43,7 @@ on PATH. The Linux CI job verifies the toolchain archive against
 
 ```sh
 cargo build --locked -p kamotsu -p makotoc --bin kamotsu --bin makotoc --example windows_pair_audit
+python3 -m pip install --only-binary=:all: cryptography
 python3 -B -m unittest discover -s formal/native/windows -p '*_tests.py'
 for arch in x86_64 aarch64; do
   python3 -B formal/native/windows/refine.py "$arch" --unsigned --mutations \
@@ -101,17 +102,18 @@ two-byte inputs first, single bytes next and empty input last. Compare
 this file byte for byte with the corresponding `pair.status` from the
 Core and Lean model sweep. The gate also runs `kamotsu test --native` for
 all ten packages. The seven writers declare 45 tests and examples.
-The three byte and buffer fixtures declare eight more. All 53 cases must
+The three byte and buffer fixtures declare ten more. All 55 cases must
 run and agree with the interpreter.
 
 All ten packages have sealed public declarations. The [octet contract](fixtures/octet/src/main.spec.mkt)
 covers the wrap and EOF cases. The [pair contract](fixtures/pair/src/main.spec.mkt)
 covers both writes and the wrapping difference. The [workspace contract](fixtures/workspace/src/main.spec.mkt)
-specifies each visited prefix, preservation beyond it, the base result and
-the modular addition used during recursion. A concrete example checks the
-eight-byte visit and its return value of 36. The full entry result follows
-from [workspace_core](WorkspaceSource.lean). The public postconditions alone
-do not characterize the return value of every recursive visit.
+specifies each visited prefix and preservation beyond it. Every visit
+returns the sum of the original and replacement bytes in the prefix,
+modulo 256. The recursive specification updates the current slot before
+descending to smaller indices, which cannot read that slot. The examples
+include a wrapping sum with a preserved tail. The full entry result of
+36 follows from [workspace_core](WorkspaceSource.lean).
 
 The [detached review tests](../../../crates/kamotsu/tests/reviews/windows.rs)
 use separate copies with a two-reviewer policy. The PE audit continues to
@@ -163,8 +165,8 @@ python -B formal/native/windows/sdk_abi.py --architecture aarch64
 Clang emits LLVM IR separately for the freestanding
 [service declarations](../../../crates/makoto-cgen/src/recipe/windows/services.c)
 and for the SDK headers. Each target compares the lowered return and
-argument types of all 66 service imports and 222 numeric observations.
-These cover scalar widths and alignment, nine record layouts with field
+argument types of all 70 service imports and 259 numeric observations.
+These cover scalar widths and alignment, eleven record layouts with field
 sizes and offsets, and selected constants from the declarations and
 call sites. The SDK probe sets `FD_SETSIZE` to one to match the single
 socket passed in each set. Changes to a sampled call site can require an
@@ -175,6 +177,96 @@ The freestanding services build uses neither the audit nor the SDK headers.
 LLVM opaque pointer types do not establish pointee compatibility. The
 audit checks the listed layouts separately and makes no claim about
 service semantics or native execution on a cross target.
+
+## Services scheduler
+
+Run the [native controls](scheduler.py) on each Windows architecture with
+the release Clang and its sibling LLD. The [model test](scheduler_tests.py)
+uses the pinned Lean and `leanchecker` on the refinement host.
+
+```powershell
+python -B formal/native/windows/scheduler.py --architecture x86_64
+python -B formal/native/windows/scheduler.py --architecture aarch64
+```
+
+```sh
+python3 -B -m unittest discover -s formal/native/windows -p 'scheduler_tests.py'
+```
+
+The [test process](scheduler.c) runs the production scheduler with a single
+worker. The [file transfer and publication checks](FileIO.md) use a private
+pipe for six races, including cancellation between checking the task and
+submitting I/O. The four resolver imports have controlled responses for
+two races, with cancellation winning and with a successful answer arriving
+during cancellation. Both paths must observe completion and return
+`-ECANCELED`. Only the successful answer requires freeing. The ordinary
+[loopback tests](../../../crates/makoto-cgen/tests/runtime/windows-net.h)
+exercise real Winsock resolution.
+
+The [scheduler model](Scheduler.lean) distinguishes one task among any
+finite number of peers. For every finite interleaving, worker permits
+plus running threads are conserved. Starting from idle tasks, the running
+count cannot exceed the initial permits. Cancellation stays set and
+prevents new disk registrations. An unregistered task cannot receive a
+disk interruption before its next registration. A pending lookup must
+observe completion before its task re-enters a worker.
+
+The model treats semaphore operations and critical sections as atomic.
+It assumes the task and thread identities are paired correctly and the
+modeled transitions describe the C execution. It proves neither that
+correspondence nor fairness, timely completion or driver behavior.
+[CancelSynchronousIo](https://learn.microsoft.com/en-us/windows/win32/api/ioapiset/nf-ioapiset-cancelsynchronousio)
+can miss submission. A pending transfer then waits on both events, requests
+targeted cancellation when needed and drains the request before reusing
+the slot. The service keeps the actual result and leaves cancellation set. A pending
+[GetAddrInfoExW](https://learn.microsoft.com/en-us/windows/win32/api/ws2tcpip/nf-ws2tcpip-getaddrinfoexw)
+keeps the request storage alive until its event signals.
+
+The directory controls check both a writable directory and a second
+handle that prevents opening it for write. Enumeration still works with
+the read-only fallback. A successful sync requires a successful
+[FlushFileBuffers](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-flushfilebuffers)
+call. [FileIO.lean](FileIO.lean) proves offset, cursor and staged publication
+properties under explicit data and directory barrier assumptions. The
+process termination probes keep the operating system running.
+
+## Argon2id cost arithmetic and permutation
+
+See [Crypto.md](Crypto.md) for all nine operations, including the ChaCha20
+block proof and the linked BLS scalar predicate.
+
+After the [Windows provider build](../../../docs/windows-services.md#static-tls-and-cryptography),
+run the [C comparison](argon2.py) on each native architecture. It reads
+the cached source archive under `target/windows-crypto/sources` and checks
+the SHA-256 against [providers.json](../../../crates/makoto-cgen/src/recipe/windows/providers.json).
+It also checks the audited OpenSSL `argon2.c` and Makoto
+[host function](../../../crates/makoto-cgen/src/host_crypto.c) hashes.
+
+```powershell
+python -B formal/native/windows/argon2.py --architecture x86_64
+python -B formal/native/windows/argon2.py --architecture aarch64
+```
+
+The [Lean model](Argon2.lean) covers the scalar cost guard after length
+checks and the equal-segment calculation. It proves that every accepted
+32-bit memory cost rounds down to the largest fitting multiple of four
+times the number of lanes, with at least two blocks per segment and no
+32-bit wrap. For all sixteen-word inputs it proves that the modeled
+in-place permutation agrees with the integer formula and parallel
+column and diagonal operations of [RFC 9106 §3.6](https://www.rfc-editor.org/rfc/rfc9106.html#section-3.6).
+
+```sh
+python3 -B -m unittest discover -s formal/native/windows -p 'argon2_tests.py'
+```
+
+The [test](argon2_tests.py) uses the pinned Lean and `leanchecker`.
+It compares Lean with an independent Python calculation for 144 boundary
+cases and 36 permutations. The Windows probe checks those same vectors
+by compiling the selected C fragments and compares all eight in-place
+index tuples with Lean. This relies on the manual C model, the fragment
+extraction and normal unsigned C semantics. It does not establish binary
+correspondence, OpenSSL parameter dispatch, block addressing, the full
+hash or any security or timing property.
 
 ## Byte order and Windows clock contracts
 
@@ -226,8 +318,15 @@ The two follow-up jobs per target check ordinary and diagnostic writes in
 parallel. All jobs download inputs for the same run attempt. The comparison
 downloads the inputs again, verifies the expected producer identity and
 requires the entry report and both sets of schedule proofs for each target.
+The [final qualification](../../../docs/windows-services.md#ci-and-release-archives)
+also binds the reviewed archives, their source claims and the machine inputs
+on both hosts. Production requires separate operator signatures.
 
 ## Correspondence with the released Core
+
+The [translation validators](Compiler.md) check the connection from canonical
+Core bytes to each entry theorem and derive agreement between accepted
+translations. The proof covers the supported source and writer fragments.
 
 The [entry driver](refine.py) invokes `makotoc emit-core` with the evidence
 cache disabled. It looks for `makotoc` beside `kamotsu` unless given
@@ -511,6 +610,42 @@ that the program definitions from the different tables agree. The
 allocation settings and write schedule. A failed or stalled diagnostic
 can truncate stderr, including to zero bytes. It leaves the exit status
 and live allocation sizes unchanged.
+
+## Observations across inputs and writes
+
+[Source.RefinesEntry.replace_unread](SourceRefinement.lean) transfers an
+entry observation to a different unread suffix when the successful reads
+are supplied by the preserved prefix. The proof preserves the return
+value, heap and read count. An [EOF control](CoreSourceTests.lean) shows
+why supplying an extra byte at an observed end of file can change the result.
+
+[Writer.RefinesEntry.observed_bytes](WriterRefinement.lean) relates output
+to the original sequence of chunks. Each contributes a prefix in order,
+possibly empty. A [failed write](CoreWriterTests.lean) can drop the end of
+one chunk and still allow a later chunk to reach stdout. The entire output
+is an ordered sublist. The status agrees and stderr and the live allocation
+list are empty. Both results depend on the stated entry refinement.
+
+## TLS admission
+
+[Tls.lean](Tls.lean) characterizes active streams over finite handshake
+histories. A failed wait closes the stream. In server mode, requiring
+client authentication entails a present, verified peer and a configured
+protocol list requires a matching selection. The [test](tls_tests.py)
+compiles the production admission function and checks its answers against
+the Lean definition for all four roles and 64 sets of facts per role.
+The terminal theorems hold after any number of ready waits. Run the unit
+suite above with a C compiler and pinned Lean.
+
+On each Windows host the [probe](tls_probe.c) links the exact `tls.obj`
+from the provider lock. It supplies OpenSSL and scheduler responses for
+every read/write prefix of length 0 through 4 followed by success, provider
+failure, read/write cancellation or read/write timeout. It checks the call
+order, wait direction, deadline, stream state and return code. The [driver](tls_trace.py)
+compares all 47,616 outcomes with the table checked on the Lean host. The
+signed export binds the observations, object and lock. These histories are
+bounded. Network progress, the library's certificate checks and a general
+proof of the object code against the state machine remain open.
 
 ## Proof and assumptions
 

@@ -54,6 +54,11 @@ fn normalize_block(body: &mut Block, ids: &mut Vec<FnId>) -> Option<()> {
 }
 
 pub(crate) fn executable_identity(program: &Program, entry: FnId) -> Option<(usize, Digest)> {
+    let graph = executable_graph(program, entry)?;
+    Some((graph.fns.len(), graph.digest().ok()?))
+}
+
+pub(crate) fn executable_graph(program: &Program, entry: FnId) -> Option<Program> {
     let mut graph = Program {
         package: String::new(),
         files: vec![],
@@ -94,5 +99,5 @@ pub(crate) fn executable_identity(program: &Program, entry: FnId) -> Option<(usi
         normalize_block(f.body.as_mut()?, &mut ids)?;
         graph.fns.push(f);
     }
-    Some((graph.fns.len(), graph.digest().ok()?))
+    Some(graph)
 }

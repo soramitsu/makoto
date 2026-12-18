@@ -2,6 +2,16 @@ import WriterRefinement
 
 namespace Windows.Writer.Tests
 
+-- An empty function table cannot be validated even for empty output.
+example (pe : Option Image) (rows : List (List Nat)) :
+    ¬Validated (20,0x7d5d5b3a22736e66222c303a227972746e65227b) pe rows := by
+  intro valid
+  obtain ⟨_, _, _, encoded, decoded⟩ := valid.admitted
+  have canonical : CoreBytes.encode 3 (.obj [("entry", .nat 0), ("fns", .arr [])]) =
+      some (20,0x7d5d5b3a22736e66222c303a227972746e65227b) := by decide +kernel
+  cases CoreBytes.encode_injective canonical encoded
+  contradiction
+
 private def entry (body : List Stmt) : Program := ⟨[some ⟨2, body⟩], 0⟩
 
 private def printOp (op : Op) (ty : Ty) (a b : Int) : Program :=
@@ -47,5 +57,33 @@ example (p : Program) (fuel : Nat) (rest : List Stmt) (f after : Frame) (v : Val
   intro done
   obtain ⟨more, eq⟩ := execute_appends p fuel _ f [65] done
   cases eq
+
+-- A short write followed by failure loses only the first chunk's suffix.
+-- The second chunk is still observable, so the result need not be one prefix.
+private def interrupted : Scenario := {writes := [.limit 1, .failure]}
+
+example : writeOutput interrupted [] 0 [[65, 66], [67]] = [65, 67] := by
+  rw [writeOutput]
+  change writeOutput interrupted [65] 1 [[66], [67]] = [65, 67]
+  rw [writeOutput]
+  change writeOutput interrupted [65] 2 [[67]] = [65, 67]
+  rw [writeOutput]
+  change writeOutput interrupted [65, 67] 3 [] = [65, 67]
+  rw [writeOutput]
+
+example : ¬([65, 67] <+: [65, 66, 67]) := by decide
+
+-- Moving the chunk boundary preserves successful output but invalidates
+-- the hypothesis of Validated.same_schedules. Here the last byte is lost.
+example : writeOutput interrupted [] 0 [[65, 66, 67]] = [65] := by
+  rw [writeOutput]
+  change writeOutput interrupted [65] 1 [[66, 67]] = [65]
+  rw [writeOutput]
+  change writeOutput interrupted [65] 2 [] = [65]
+  rw [writeOutput]
+
+example : ¬ChunkPrefixes [[65, 66], [67]] [67, 65] := by
+  intro bad
+  exact (by decide : ¬[67, 65].Sublist [65, 66, 67]) bad.sublist
 
 end Windows.Writer.Tests

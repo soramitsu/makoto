@@ -1,0 +1,37 @@
+// Packed Boolean state. A byte seeds all lanes. The second byte scales the run.
+fn accumulate(seed: u64, count: usize) -> u64 {
+    let mut a = seed *% 0x9e3779b97f4a7c15u64;
+    let mut b = seed ^ 0x243f6a8885a308d3u64;
+    let mut c = seed +% 0xbb67ae8584caa73bu64;
+    let mut carry = 0x6a09e667f3bcc909u64;
+    let mut i: usize = 0;
+    while i < count
+        invariant i <= count
+        decreases count - i
+    {
+        // Over GF(2), each first-order mask coincides with a different
+        // expansion of the same term later in this expression.
+        let x = (a & b) ^ (a & c) ^ a ^ (a & (b ^ c))
+              ^ (b & carry) ^ (c & carry) ^ ((b ^ c) & carry);
+        let y = (b & c) ^ (b & carry) ^ (b & c & carry);
+        let z = (c & a) ^ (c & carry) ^ (a & c & carry)
+              ^ (a & b & c) ^ ((a & c) & b);
+        let selected = (x & y) ^ (x & z) ^ (x & y & z);
+        // Maj(x, y, carry) is the full-adder carry in each packed lane.
+        let next = x ^ ((x ^ y) & (x ^ carry));
+        let sum = x ^ y ^ carry;
+        a = ((sum <<% 17) | (sum >> 47)) +% b;
+        b = ((selected <<% 23) | (selected >> 41)) ^ (c +% 0x9e3779b97f4a7c15u64);
+        c = ((z <<% 31) | (z >> 33)) +% (x ^ next);
+        carry = next;
+        i += 1;
+    }
+    (a +% c) ^ (b +% carry)
+}
+
+fn main() uses io {
+    let seed = match read_byte() { Some(n) => n as u64, None => 1u64 };
+    let size = match read_byte() { Some(n) => n as usize, None => 0usize };
+    print_uint(accumulate(seed, (size *% 131072) +% 1));
+    println();
+}

@@ -1,4 +1,6 @@
 //! Statement-oriented translation of the executable portion of Core.
+#[path = "boolean.rs"]
+mod boolean;
 #[path = "integer_count.rs"]
 mod integer_count;
 pub(crate) use integer_count::is_grouped_count;
@@ -222,8 +224,18 @@ pub(super) fn translation_unit_inner(
     let has_host = captures_env || !host_ops.is_empty();
     let parks = program.fns.iter().any(|f| f.intrinsic == Some(Intrinsic::Sync(SyncOp::TaskPark)));
     let inputs = world.filter(|_| parks || captures_env || host_ops.iter().copied().any(crate::test_world::supplied));
+    // Even after env_clear, Windows on ARM can add PROCESSOR_ARCHITECTURE
+    // to a child. Neither that nor the harness selector belongs to the
+    // interpreter's default process inputs. Keep real scheduling, clocks
+    // and random sources unless the caller supplied a complete world.
+    let test_process = cfg!(windows) && !cases.is_empty() && mode == Mode::Checked
+        && (captures_env || host_ops.contains(&HostOp::EnvGet) || host_ops.contains(&HostOp::Arg));
     if let Some(w) = inputs {
         w.emit(&mut declarations);
+    } else if test_process {
+        crate::TestWorld {
+            env: &Default::default(), args: &[], steady_ms: &[], unix_ms: &[], random: &[],
+        }.emit(&mut declarations);
     }
     if captures_env {
         declarations.push_str("extern int64_t mk_vec_env_copy(uint8_t *, uint64_t, uint64_t *);\n");
@@ -384,6 +396,21 @@ pub(super) fn translation_unit_inner(
             code.line("return (mk_unit){0};");
             code.end();
         }
+        if word_compressors[index] {
+            needs_sha256 = true;
+            code.begin("if (mk_sha256_available)");
+            code.line("mk_sha256_compress_words(v0->data, v1->data);");
+            code.line("return (mk_unit){0};");
+            code.end();
+        }
+        if !profile_02 && mode == Mode::Release && crate::sha256::recognize_prefix(program, id) {
+            needs_sha256 = true;
+            let output = layout.name(&func.ret, func.span)?;
+            code.line(format!("{output} mk_prefix = {{0}};"));
+            code.begin("if (mk_sha256_available && mk_sha256_try_prefix(v0->data, v1->data, v2, mk_prefix.data))");
+            code.line("return mk_prefix;");
+            code.end();
+        }
         if let Some(range) = &checksums[index] {
             let (data, start, end) = (range.data.0, range.start.0, range.end.0);
             // The empty range never dereferences a slice. For a malformed
@@ -401,6 +428,7 @@ pub(super) fn translation_unit_inner(
         }
         let mut emitter = Function {
             test_world: inputs.is_some(),
+            test_process: test_process || inputs.is_some(),
             program,
             layout: &mut layout,
             func,
@@ -413,6 +441,7 @@ pub(super) fn translation_unit_inner(
             inferred_loop: inferred.map(|hint| hint.site),
             fixed_indices: &indices,
             call_results: &results,
+            mask_uses: None,
             tables,
             in_range: Default::default(),
             kernels: &mut kernels,
@@ -503,7 +532,7 @@ pub(super) fn translation_unit_inner(
             // world before starting any worker or executing user code.
             // Supplied worlds read only their own table. Linux and Windows
             // recipes reject sanitizers and need no unsetenv import.
-            let reads_process_env = inputs.is_none() && (captures_env || host_ops.contains(&HostOp::EnvGet));
+            let reads_process_env = !test_process && inputs.is_none() && (captures_env || host_ops.contains(&HostOp::EnvGet));
             if reads_process_env && !cfg!(any(target_os = "linux", windows)) {
                 code.line("extern int unsetenv(const char *);");
                 code.line("if (unsetenv(\"ASAN_OPTIONS\") || unsetenv(\"TSAN_OPTIONS\")) return 2;");
@@ -634,7 +663,7 @@ pub(super) fn translation_unit_inner(
     if layout.wide {
         algorithms.push_str(crate::int128::PRELUDE);
     }
-    if layout.atomics || inputs.is_some() {
+    if layout.atomics || inputs.is_some() || test_process {
         algorithms.push_str(crate::tasks::ATOMIC_PRELUDE);
     }
     if needs_checked_fault {
@@ -955,6 +984,7 @@ fn c_bytes(bytes: &[u8]) -> String {
 
 struct Function<'p, 'e> {
     test_world: bool,
+    test_process: bool,
     program: &'p Program,
     layout: &'e mut Layout<'p>,
     func: &'p Func,
@@ -967,6 +997,7 @@ struct Function<'p, 'e> {
     inferred_loop: Option<Site>,
     fixed_indices: &'e crate::fixed_indices::FixedIndices,
     call_results: &'e crate::call_results::CallResults,
+    mask_uses: Option<Vec<u8>>,
     tables: &'e crate::constant_tables::Bindings,
     in_range: std::collections::BTreeSet<Site>,
     kernels: &'e mut crate::parallel_loops::Kernels,
@@ -1091,8 +1122,16 @@ impl Function<'_, '_> {
     }
 
     fn block(&mut self, block: &[Stmt]) -> GenResult<()> {
+        // Each block has a fresh table. Observe barriers before a multi-statement
+        // fusion can consume them. The original Core and all earlier bindings
+        // stay intact, including any intermediates live after this block.
+        let mut masks = boolean::Window::default();
         let mut remaining = block;
         while let Some((stmt, rest)) = remaining.split_first() {
+            if self.mode == Mode::Release && self.route.is_none() && masks.emit(self, stmt)? {
+                remaining = rest;
+                continue;
+            }
             if self.route.is_none() && self.reuse.slots(self.id.index()).is_empty() {
                 if let Some(group) =
                     self.routes
@@ -1920,7 +1959,11 @@ impl Function<'_, '_> {
                 }
             }
             let lhs = match dst { Some(d) => format!("{} = (uint64_t)", self.slot(d, span)?.1), None => "(void)".into() };
-            let prefix = if self.test_world && crate::test_world::supplied(op) { "mk_test_" } else { "mk_" };
+            let supplied = match op {
+                HostOp::Arg | HostOp::EnvGet => self.test_process,
+                _ => self.test_world && crate::test_world::supplied(op),
+            };
+            let prefix = if supplied { "mk_test_" } else { "mk_" };
             self.out.line(format!("{lhs}{prefix}{}({});", op.name(), actual.join(", ")));
             return Ok(());
         }

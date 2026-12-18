@@ -1,6 +1,6 @@
 mod common;
 
-use common::{copy_package, edit, kamotsu_without_lean as without_lean, transfer, Dir, Run};
+use common::{copy_package, edit, kamotsu_without_lean as without_lean, release_directory, transfer, Dir, Run};
 use makoto_base::{digest, to_canonical, Digest, DigestKind};
 use serde_json::{json, Value};
 use std::{
@@ -19,20 +19,6 @@ fn compiler_refuses(run: Run, expected: &str) {
     assert_eq!(run.code, 1, "{}", run.summary());
     assert!(run.has_error("K0208"), "{}", run.summary());
     assert!(run.summary().contains(expected), "{}", run.summary());
-}
-
-fn release_directory(pkg: &Path) -> PathBuf {
-    let pointer = pkg.join("target/release");
-    #[cfg(unix)]
-    { fs::canonicalize(pointer).unwrap() }
-    #[cfg(windows)]
-    {
-        let generation = fs::read_to_string(pointer).unwrap();
-        let id = generation.strip_suffix('\n').unwrap();
-        assert_eq!(id.len(), 64);
-        assert!(id.bytes().all(|c| c.is_ascii_hexdigit()));
-        pkg.join("target/releases").join(id)
-    }
 }
 
 fn read_json(path: &Path) -> Value {

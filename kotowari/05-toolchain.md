@@ -1892,17 +1892,32 @@ existing signatures.
 For the SHA-256 compression transition in `makoto-sha2` revision `234a3df9`, the
 release C emitter recognizes the executable bodies of both the block function and
 its rotate helper, including the round constants, message schedule and feedforward.
+The emitter normalizes a bounded set of equivalent expressions before comparing
+the entire executable graph. These include bitwise choose and majority formulas
+verified over all eight input triples, regrouped wrapping sums, permutations of
+XORed rotations and equivalent combinations of disjoint shifted bits. These
+rewrites preserve checked operations and require single-use intermediate values.
+Checked emission and unrecognized implementations keep the original bodies.
+
 On little-endian AArch64, Clang and GCC targets that guarantee SHA2 and NEON can
 accelerate this transition with the SHA256H, SHA256H2, SHA256SU0 and SHA256SU1
 instructions. Other targets execute the original scalar body.
 
-For adjacent calls on whole arrays, release C also recognizes the word-oriented
-encoder that supplies the same compression function with 16 big-endian message
-words. When the calls update independent states, the backend can interleave their
-rounds. Both calls may read the same message. Separate local arrays establish
+Release C also recognizes the word-oriented encoder that supplies the same
+compression function with 16 big-endian message words. The hardware path accepts
+these words directly. For adjacent calls on whole arrays that update independent
+states, the backend can interleave their rounds. Both calls may read the same message. Separate local arrays establish
 independence at compile time. When both arguments could refer to external
 storage, the generated code checks for overlap between the first state and
 the second state or message and preserves source order on overlap.
+
+A [prefix compression](../crates/kamotsu/tests/fixtures/sha256_prefix.mkt)
+returns all eight working words before feed-forward. Its 64-word schedule
+receives exactly the expanded words at indices 16 through `count - 1`. The
+backend identifies the full executable graph, including the rotate helper
+and constants. The hardware path requires disjoint inputs and a round count
+from 16 through 64 divisible by four. Other counts or overlapping storage
+use the original execution order without any speculative writes.
 
 For a source loop marked `#[unroll]`, release C asks Clang to fully unroll the
 remaining scalar loop. GCC 8 and later receive an unroll factor of 64. A backend

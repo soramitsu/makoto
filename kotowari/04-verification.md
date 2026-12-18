@@ -1307,7 +1307,7 @@ record lends no buffer.
 | `os_local_port(h)` | `net` | `1 ≤ cr ≤ 65535` | — |
 | `os_recv(h, out, start, n, d)` | `net` | `0 ≤ cr ≤ n` | `[start, start + n)` |
 | `os_send(h, b, start, n, d)` | `net` | `0 ≤ cr ≤ n` | — |
-| `os_shutdown(h, how)`, `os_net_close(h)`, `os_tls_connect(…)`, `os_tls_verified(…)`, `os_tls_client(…)` | `net` | `cr = 0` | — |
+| `os_shutdown(h, how)`, `os_net_close(h)`, `os_tls_connect(…)`, `os_tls_verified(…)`, `os_tls_client(…)`, `os_tls_server(…)` | `net` | `cr = 0` | — |
 | `os_tls_peer_der(h, out)` | `net` | `1 ≤ cr ≤ L` | `[0, L)` |
 | `os_tls_alpn(h, out)` | `net` | `0 ≤ cr ≤ min(255, L)` | `[0, L)` |
 | `os_x25519_public(sk, out)`, `os_x25519_shared(sk, pk, out)`, `os_mlkem768_decap(seed, ct, out)`, `os_argon2id(…, out)` | none | `cr = 32` | `[0, 32)`, H4 |

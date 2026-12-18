@@ -63,7 +63,12 @@ class CoreLinkTests(unittest.TestCase):
             path = root / f"{name.capitalize()}Release.lean"
             path.write_bytes(core_link.release_proof(name, self.raw).encode())
         report = dict(entries=self.entries)
-        compare_targets.check_core(self.directory, report)
+        peer = compare_targets.check_core(self.directory, report)
+        self.assertEqual(peer, {name: self.raw for name in core_link.FIXTURES})
+        self.assertEqual(compare_targets.check_core(self.directory, report, peer), peer)
+        for name in core_link.FIXTURES:
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, name + " Core bytes"):
+                compare_targets.check_core(self.directory, report, {**peer, name: self.raw + b" "})
         self.assertEqual(set(core_link.FIXTURES), set(refine.FIXTURES))
         self.assertEqual(set(core_link.WRITERS), set(write_schedules.CHUNKS))
         path = writes / "LedgerSource.lean"
@@ -77,7 +82,10 @@ class CoreLinkTests(unittest.TestCase):
             original = path.read_bytes()
             for changed in (original.replace(b"0x7d", b"0x7e"), original.replace(b".nat 0", b".nat 1"),
                             original.replace(b".RefinesEntry", b".Agrees"), original.replace(b".refinement", b""),
-                            original.replace(b"decode j", b"decode tree"), original.replace(b"by decide +kernel", b"by sorry")):
+                            original.replace(b"decode j", b"decode tree"), original.replace(b"by decide +kernel", b"by sorry"),
+                            original.replace(b"Validated releasedCore", b"Validated (0,0)"),
+                            original.replace(b"closed_graph" if name == "ledger" else b".validatePrefixes", b"unused"),
+                            original.split(b"_validated :")[0]):
                 self.assertNotEqual(original, changed)
                 path.write_bytes(changed)
                 with self.assertRaisesRegex(ValueError, "theorem for " + name):
@@ -109,6 +117,27 @@ class CoreLinkTests(unittest.TestCase):
         for writers in (False, True):
             with self.assertRaisesRegex(ValueError, "release proof dependencies"):
                 write_schedules.prove_releases(self.directory, self.directory, self.entries, writers=writers)
+
+    @patch("refine.compile_module")
+    def test_release_proof_also_requires_full_validation(self, compile_module):
+        core = self.directory / "core"
+        core.mkdir()
+        for name in self.entries:
+            (core / f"{name}.json").write_bytes(self.raw)
+        for writers in (False, True):
+            releases = core_link.release_theorems(writers)
+            for omitted in releases:
+                def compile_one(directory, module, code):
+                    for name, title in releases.items():
+                        if module == name.capitalize() + "Release":
+                            self.assertIn(f"#print axioms {name}_validated", code)
+                            if name == omitted:
+                                return [refine.axioms(title)]
+                            return [refine.axioms(title), refine.axioms(name + "_validated")]
+                    return []
+                compile_module.side_effect = compile_one
+                with self.subTest(omitted=omitted), self.assertRaisesRegex(ValueError, "for " + omitted):
+                    write_schedules.prove_releases(self.directory, self.directory, self.entries, writers=writers)
 
     @patch("refine.compile_module")
     def test_missing_or_unchecked_conclusion_leaves_result_open(self, compile_module):

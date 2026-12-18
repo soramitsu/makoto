@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import time
 
+from service_releases import release_files
 
 ROOT = Path(__file__).resolve().parents[1]
 EDITS = {
@@ -44,7 +45,7 @@ def measure(tool, source, work, name, jobs=1):
     def run(*args):
         start = time.perf_counter()
         out = subprocess.run([tool, "--message-format", "json", *args], cwd=package, env=env,
-                             capture_output=True, text=True)
+                             capture_output=True, encoding="utf-8", input="")
         elapsed = time.perf_counter() - start
         require(out.returncode == 0, f"{name} {args}: {out.stderr[-600:]} {out.stdout[-1500:]}")
         return elapsed, [json.loads(line) for line in out.stdout.splitlines() if line]
@@ -64,16 +65,15 @@ def measure(tool, source, work, name, jobs=1):
         [built] = [report for report in reports if report["kind"] == "release"]
         require(built["reviewed"] is False, "unexpected reviewer approval")
         require(stats["searches"] == expected_searches and stats["rejected"] == 0, stats)
-        directory = package / "target/release"
-        artifact = directory / name
+        directory, artifact, cert = release_files(package, name, built)
         policy = ["--policy", str(package / "Kotowari.toml")] if (package / "Kotowari.toml").exists() else []
-        _, reports = run("verify", "--unreviewed", *policy, str(artifact.with_suffix(".ofuda")), str(artifact))
+        _, reports = run("verify", "--unreviewed", *policy, str(cert), str(artifact))
         [verified] = [report for report in reports if report["kind"] == "verify"]
         require(verified["outcome"] == "accepted" and verified["reviewed"] is False, "verification")
-        files = [package / "Kamotsu.lock", *directory.rglob("*")]
+        files = [package / "Kamotsu.lock", package / "target/release", *directory.rglob("*")]
         result = {p.relative_to(package): hashlib.sha256(p.read_bytes()).digest()
                   for p in files if p.is_file()}
-        ofuda = json.loads(artifact.with_suffix(".ofuda").read_bytes())
+        ofuda = json.loads(cert.read_bytes())
         goals = {o["id"]: o["goal"] for o in ofuda["obligations"]}
         require(stats["replays"] == len(goals) == stats["cache_hits"] + expected_searches, stats)
         shutil.rmtree(package / "target")
@@ -93,12 +93,12 @@ def measure(tool, source, work, name, jobs=1):
     print(f"{name}: {len(files)} identical files including lock, artifact, Ofuda and evidence", flush=True)
     main = package / "src/main.mkt"
     before, after = EDITS[name]
-    content = main.read_text()
+    content = main.read_text(encoding="utf-8")
     # The absent-key test passes the key to delete as a string and repeats it
     # as a byte string in the removed_empty proof. Keep those inputs in sync.
     sites = 2 if name == "kvstore" else 1
     require(content.count(before) == sites, f"{name} edit site changed")
-    main.write_text(content.replace(before, after))
+    main.write_text(content.replace(before, after), encoding="utf-8", newline="\n")
     edited = check("one test edited")
     # Rebinding an earlier package's witnesses must give exactly the bytes
     # produced from scratch for this edited source, including the new base.
@@ -123,7 +123,8 @@ def measure(tool, source, work, name, jobs=1):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tool", type=Path, default=ROOT / "target/release/kamotsu")
+    tool_name = "kamotsu.exe" if os.name == "nt" else "kamotsu"
+    parser.add_argument("--tool", type=Path, default=ROOT / "target/release" / tool_name)
     parser.add_argument("--source", type=Path, default=ROOT / "examples/0.2")
     parser.add_argument("--package", choices=EDITS, help="measure one package (default: all)")
     parser.add_argument("--jobs", type=int, default=1, help="proof workers per check and release (default: 1)")

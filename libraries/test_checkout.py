@@ -66,6 +66,26 @@ class CheckoutTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "regular file"):
             checkout.source_digest(self.root)
 
+    def test_checkout_preserves_lf_with_automatic_crlf_enabled(self):
+        upstream = self.root / "upstream"
+        upstream.mkdir()
+        checkout.git(upstream, "init", "--object-format=sha1")
+        checkout.git(upstream, "config", "core.autocrlf", "false")
+        content = b'[package]\nname = "byteorder"\n'
+        (upstream / "Kamotsu.toml").write_bytes(content)
+        checkout.git(upstream, "add", "Kamotsu.toml")
+        checkout.git(upstream, "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                     "-c", "commit.gpgsign=false", "commit", "-m", "library")
+        pin = dict(url=upstream.as_uri(), sha256=checkout.source_digest(upstream),
+                   revision=checkout.git(upstream, "rev-parse", "HEAD").decode().strip())
+        config = self.root / "gitconfig"
+        config.write_text("[core]\n    autocrlf = true\n", encoding="ascii")
+        with patch.dict(os.environ, GIT_CONFIG_GLOBAL=str(config), GIT_ALLOW_PROTOCOL="file"):
+            checkout.checkout(self.root, "byteorder", pin, False)
+            checkout.checkout(self.root, "byteorder", pin, True)
+            self.assertEqual((self.root / "byteorder/Kamotsu.toml").read_bytes(), content)
+            self.assertEqual(checkout.git(upstream, "config", "--global", "core.autocrlf").strip(), b"true")
+
     def test_check_only_reports_missing_and_preserves_existing_paths(self):
         self.write_sources()
         script = self.root / "checkout.py"

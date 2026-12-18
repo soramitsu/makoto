@@ -250,6 +250,8 @@ fn supplied_environment_does_not_import_process_cleanup() {
             let mut out: [u8; 4] = [0u8; 4];
             let size = os_env_get(b"MODE", &mut out);
             print_int(size);
+            let arg = os_arg(0, &mut out);
+            print_int(arg);
             let mut data: Vec<u8> = vec_new();
             let written = vec_env_copy(&mut data);
             print_int(written);
@@ -267,6 +269,14 @@ fn supplied_environment_does_not_import_process_cleanup() {
     assert!(!code.contains("unsetenv("));
     let host = crate::emit_test_suite(&program, &cases).unwrap();
     assert_eq!(host.contains("unsetenv("), !cfg!(any(target_os = "linux", windows)));
+    let ordinary = crate::emit_c(&program, Mode::Checked).unwrap();
+    for call in ["os_arg", "os_env_get", "vec_env_copy"] {
+        // Count the call, excluding the definition present in test worlds.
+        let symbol = format!("mk_test_{call}(");
+        assert_eq!(host.matches(&symbol).count(), if cfg!(windows) { 2 } else { 0 }, "{call}");
+        assert_eq!(code.matches(&symbol).count(), 2, "{call}");
+        assert!(!ordinary.contains(&symbol));
+    }
 }
 
 #[test]

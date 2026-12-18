@@ -1374,8 +1374,9 @@ actix-web, tokio, reqwest and serde code, with Kasumi as the only state store.
   `send` and `shutdown` block the calling task until an absolute steady-clock deadline.
   The TLS 1.3 client takes a client certificate and key (mTLS), optional private CA roots
   and ALPN protocols, and exposes the peer certificate's DER for pinning in Makoto (Kasumi
-  pins SHA-256). There is no TLS server: the services bind loopback and a front proxy
-  terminates TLS, as the Rust services already do. Handles are runtime-generated
+  pins SHA-256). The server can upgrade an accepted stream with a PEM identity,
+  optional mandatory client authentication under explicit roots and ALPN in
+  server preference order. A failed upgrade invalidates the stream. Handles are runtime-generated
   generation-tagged 64-bit values that never repeat within a process. A stale or forged
   handle therefore fails with `EBADF` and can never reach another task's connection.
   Rejected: raw file descriptors as handles, because reuse after close would let one task
@@ -1387,7 +1388,7 @@ actix-web, tokio, reqwest and serde code, with Kasumi as the only state store.
 - **D-185. Host targets include macOS arm64 and Linux and Windows x86-64 and arm64.** The musl recipes gain
   the host runtime with epoll as `cc-linux-x86_64-musl/2` and `cc-linux-arm64-musl/2`.
   `cc-macos-arm64/2` uses kqueue. The [Windows recipes](../docs/windows-services.md)
-  use freestanding services by default. TLS clients and crypto operations require
+  use freestanding services by default. Both TLS roles and crypto operations require
   an explicitly provisioned static provider on the native host. The Linux host recipes pin mimalloc as the allocator, measured by
   digest, because musl's allocator does not meet the performance goal under contention.
   macOS uses libSystem. → Q-6.
@@ -1481,7 +1482,7 @@ actix-web, tokio, reqwest and serde code, with Kasumi as the only state store.
   returned or stored references, lifetimes, raw pointers, `trusted fn`, `extern fn`,
   floating point, `char`, `isize`, macros, user `Drop`, associated types and constants,
   blanket impls, specialisation, mutable statics, scoped tasks that borrow, relaxed
-  atomics, TLS server, parameterised capabilities, C exports that
+  atomics, parameterised capabilities, C exports that
   are generic or partial, take heap parameters, or use effects beyond `io` and `alloc`,
   nested modules, and the 0.1 exclusions not lifted by ch. 09 §1.
 - **D-200. `U0006` is lifted by three Ukehi rules and a closed contract table.** The rules

@@ -20,6 +20,29 @@ pub fn transfer() -> PathBuf {
     repo().join("examples/transfer")
 }
 
+/// Resolve the public release pointer to the selected immutable generation.
+pub fn release_directory(pkg: &Path) -> PathBuf {
+    let pointer = pkg.join("target/release");
+    #[cfg(unix)]
+    {
+        std::fs::canonicalize(pointer).unwrap()
+    }
+    #[cfg(windows)]
+    {
+        let generation = std::fs::read_to_string(pointer).unwrap();
+        let id = generation.strip_suffix('\n').unwrap();
+        assert_eq!(id.len(), 64);
+        assert!(id.bytes().all(|c| c.is_ascii_hexdigit()));
+        pkg.join("target/releases").join(id)
+    }
+}
+
+/// Paths of the Ofuda and the native executable selected by this publication.
+pub fn released_executable(pkg: &Path, name: &str) -> (PathBuf, PathBuf) {
+    let dir = release_directory(pkg);
+    (dir.join(format!("{name}.ofuda")), dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX)))
+}
+
 /// Something a qualification needs from the host beyond what `cargo test` itself needs.
 ///
 /// A test that needs one is `#[ignore]`d with a reason that names it, so a default run

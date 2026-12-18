@@ -199,13 +199,18 @@ def read_report(directory):
     return report, hashlib.sha256(raw).hexdigest()
 
 
-def check_core(directory, report):
+def check_core(directory, report, peer=None):
+    """Check the exact byte parameter shared by both targets' Validated proofs."""
+    cores = {}
     for path, writers in (("diagnostics/CorePrograms.lean", False), ("writes/WriterPrograms.lean", True)):
         expected = core_link.programs(directory, report["entries"], writers=writers).encode()
         if (directory / path).read_bytes() != expected:
             raise ValueError(f"Lean source terms differ from the released Core in {path}")
         for name in core_link.release_theorems(writers):
             raw = core_link.read_core(directory, report["entries"], name)
+            if peer is not None and peer.get(name) != raw:
+                raise ValueError(f"Windows targets disagree on {name} Core bytes")
+            cores[name] = raw
             source = (directory / path).with_name(name.capitalize() + "Release.lean")
             if source.read_bytes() != core_link.release_proof(name, raw).encode():
                 raise ValueError(f"changed Core byte correspondence theorem for {name}")
@@ -213,6 +218,7 @@ def check_core(directory, report):
         source = directory / "writes" / f"{name.capitalize()}Source.lean"
         if source.read_bytes() != write_schedules.core_theorem(name).encode():
             raise ValueError(f"changed Core correspondence theorem for {name}")
+    return cores
 
 
 def check_program(path, arch, artifact):
@@ -347,6 +353,7 @@ def main():
     args = parser.parse_args()
     provenance.check_arguments(parser, args)
     reports = []
+    cores = None
     for arch in ("x86_64", "aarch64"):
         directory = args.reports / arch
         report, digest = read_report(directory)
@@ -358,7 +365,7 @@ def main():
             schedules, _ = read_report(directory / kind)
             check_schedules(report, digest, kind, schedules)
             check_controls(directory / kind, arch, inputs, schedules, kind == "writes")
-        check_core(directory, report)
+        cores = check_core(directory, report, cores)
         reports.append(report)
     check_pair(*reports)
     print(f"Both Windows targets agree on {len(refine.FIXTURES)} Core identities and observations, "

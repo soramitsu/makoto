@@ -636,7 +636,11 @@ impl LoopPlan {
                     operations.push(stmt);
                 }
                 StmtKind::Let {
-                    rv: Rvalue::Binary { .. },
+                    rv:
+                        Rvalue::Binary { .. }
+                        | Rvalue::Unary {
+                            op: UnOp::BitNot, ..
+                        },
                     ..
                 } if !sources.is_empty() => operations.push(stmt),
                 _ => return None,
@@ -834,8 +838,20 @@ impl Loop<'_> {
                 input += 1;
                 continue;
             }
-            let Rvalue::Binary { op, lhs, rhs } = rv else {
-                return None;
+            // An integer complement is a lane-width XOR with all bits set.
+            // Reuse the binary path, including its dependency and use checks.
+            let mask;
+            let (op, lhs, rhs) = match rv {
+                Rvalue::Binary { op, lhs, rhs } => (*op, lhs, rhs),
+                Rvalue::Unary {
+                    op: UnOp::BitNot,
+                    arg,
+                } if !ty.is_wide() => {
+                    let ones = if ty.signed() { -1 } else { ty.max() };
+                    mask = Operand::Const(ConstVal::int(ones, ty));
+                    (BinOp::BitXor, arg, &mask)
+                }
+                _ => return None,
             };
             // Source proof replay establishes checked-operation safety for every
             // admitted input. The unsigned carrier and per-step truncation

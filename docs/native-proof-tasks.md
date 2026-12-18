@@ -2356,8 +2356,9 @@ complete compiler runs and the Linux library comparisons remain open.
 
 #### Deterministic host results
 
-The [embedded declarations](../std/intrinsics.spec.mkt) now cover 42 of
-the 43 host operations. The built-in wipe rule covers the last operation.
+The [embedded declarations](../std/intrinsics.spec.mkt) cover 43 of the
+44 host operations including the TLS server. The built-in wipe rule
+covers the last operation.
 The seven new H4 records specify successful output sizes and the precise
 input tuple for X25519 shared secrets, both ML-KEM operations, both ChaCha
 operations, Argon2id and BLS signing. See the [trusted assumptions](native-proof-soundness.md#deterministic-service-results).
@@ -8015,12 +8016,15 @@ replayed 8/8 obligations for `gate`, 11/11 for `files` and 142/142 for
 local frozen compiler used an alternate absolute path to the same pinned
 LLVM binaries. A local build with that path has a different recipe digest.
 
-The revised console suite has 410 obligations and 53 native cases.
+The revised console suite has 428 obligations and 55 native cases.
 `octet`, `pair` and `workspace` now expose [sealed contracts](../formal/native/windows/README.md)
 reached by their entry points. Their x86-64 PE bytes matched the earlier
-builds. The public recursive workspace contract covers visited bytes and
-preservation. Its general return formula remains open. The Lean entry proof
-and the eight-byte example give the actual status of 36. The revised
+builds. The public recursive workspace contract covers visited bytes,
+preservation and the wrapped sum of all original and replacement bytes
+through the selected index. All 80 workspace obligations replayed. The
+[review regression](../crates/kamotsu/tests/reviews/windows.rs) drops an
+original byte during recursion. It preserves the zero-filled entry result
+of 36 but fails the general postcondition. The revised
 services gate replayed 8/8 for `gate`, 16/16 for `files` and
 [233/233 for `echo`](#echo-contract-review). The file fixture seals its
 written-byte predicate. Each of the 13 packages now has a review subject.
@@ -8054,16 +8058,86 @@ matched the X25519, Argon2id and BLS vectors. All nine direct ABI checks
 passed. Replacing a measured archive or its plan was refused.
 
 The [provider inputs](../crates/makoto-cgen/src/recipe/windows/providers.json)
-produced identical x86-64 headers and libraries in two runs with the same
-checkout path, SDK and compiler. Both target bridges reproduced from those
-hosts' respective staged inputs. Cross-linking ARM64 does not exercise its
-native runtime. The public host contracts cover status and byte windows.
+produced identical x86-64 and ARM64 headers, libraries and bridge objects
+on repeated builds at the same path with MSVC 14.44 and SDK 10.0.26100.0.
+The [x86-64](https://github.com/soramitsu/makoto/actions/runs/49791629540/job/153400430935)
+and [ARM64](https://github.com/soramitsu/makoto/actions/runs/49791629540/job/153400431088)
+native jobs at `4bad9a2` each verified and reproduced both releases,
+rejected changed providers and obsolete approvals, and passed all 14 TLS
+cases, three known answers and nine crypto ABI operations.
+The public host contracts cover status and byte windows.
 First open families include functional correctness of the provider algorithms
 and equivalence of the compiled TLS state machine to its protocol contracts.
 
+#### Windows services, review and provider qualification
+
+Use a fresh Windows checkout and one compiler for the complete sequence.
+Set `$arch` to `aarch64` on ARM64. Install the [build prerequisites](windows-services.md)
+and Python's `cryptography` package before starting.
+
+```powershell
+$arch = "x86_64"
+cargo build --release --locked -p kamotsu -p makotoc
+cargo build --release --locked -p kamotsu --example echo_core
+$tool = "target/release/kamotsu.exe"
+python -B formal/native/windows/sdk_abi.py --architecture $arch
+python -B formal/native/windows/scheduler.py --architecture $arch
+python -B scripts/check-windows-signed-services.py --architecture $arch --kamotsu $tool --observer target/release/examples/echo_core.exe
+python -B scripts/check-services-cache.py --tool $tool --jobs 2
+python -B scripts/check-windows-reviews.py --policies scripts/windows-reviews/policies --approvals scripts/windows-reviews/signatures.json --export target/windows-reviewed
+& ./scripts/windows-crypto/setup.ps1
+python -B formal/native/windows/argon2.py --architecture $arch
+python -B formal/native/windows/chacha.py
+python -B scripts/windows-crypto/check-provider.py --architecture $arch --kamotsu $tool
+python -B scripts/windows-crypto/check-crypto.py --architecture $arch --kamotsu $tool --export target/windows-provider
+python -B scripts/windows-crypto/check-tls.py --architecture $arch --kamotsu $tool --export target/windows-provider
+python -B formal/native/windows/tls_trace.py --architecture $arch --output target/windows-provider/tls-trace.json
+```
+
+The [shared service suite](../scripts/service_releases.py) requires 4,327
+obligations across eight packages with disposable signing keys. The separate
+[detached review run](windows-services.md#ci-and-release-archives) replayed
+841/841 obligations on x86-64. The ten console and three services packages
+account for 685, TLS for 113 and crypto for 43. All 15 contributor approvals
+verified and all locked releases reproduced with the same frozen compiler
+and LLVM 20.1.8 at an alternate local path. Four false provider edits
+reopened the expected credential and signature-window postconditions.
+Two disposable reviewers also approved the same bytes in a local test.
+The external delegated review pin binds the two contributor signing keys,
+all review digests and signatures, and six verifier policies.
+Independent production review requires operator-controlled keys and signatures.
+Use the linked archive command to recheck both targets and the final attestation.
+
+The revised SDK comparison matched 70 imports and 259 observations across
+eleven record layouts on both targets. The x86-64 [file audit](../formal/native/windows/FileIO.md)
+covered six cancellation races, eight process exits and two failed barriers.
+Eighteen client and eleven server cases exercise roots, client authentication,
+protocol selection, timeouts and invalid credentials. The measured TLS object
+matched all 47,616 bounded handshake histories with controlled provider
+responses. The [crypto audit](../formal/native/windows/Crypto.md) passed
+207 checks over 32 independent vectors spanning all nine operations.
+The [Argon2 checks](../formal/native/windows/argon2.py) compare the pinned
+implementation with 144 parameter cases and 36 permutation inputs.
+
+On the Linux audit host with pinned Lean, Python's `cryptography` and a C compiler run
+`python3 -B -m unittest discover -s formal/native/windows -p '*_tests.py'`.
+The [translation validators](../formal/native/windows/Compiler.md) give
+uniqueness of the encoded Core tree, finite input coverage and write graph
+soundness for accepted translations in the two supported fragments. The
+local replay checked `workspace` and `mask` from both targets. The scheduler
+and file models cover worker accounting, cancellation, offset movement and
+publication under explicit storage assumptions. The TLS audit compares
+all 256 combinations of the four roles and six Boolean inputs with the
+compiled admission decision. These checks leave the correspondence of
+full compiled scheduler and TLS histories to the models open. The Argon2
+lemmas cover parameter bounds and the 16-word permutation. The new proofs
+cover the ChaCha20 block and the BLS scalar predicate. Complete provider
+correctness, actual storage behavior through power loss and unbounded
+progress of Windows I/O remain open.
+
 The first open families for the wider Windows target are correspondence with all Core constructs,
 compiler correctness beyond programs with individual entry proofs, and
-the remaining ISA and runtime imports, including the services scheduler.
+the remaining ISA and runtime imports.
 SDK comparisons, native instruction tests and I/O probes supply empirical
 checks of the models. A proof against the CPU, loader and operating system
 and an assurance level beyond S0 remain open.

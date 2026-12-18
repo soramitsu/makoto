@@ -161,9 +161,8 @@ checks the consequences of performing a payment multiplication before widening.
 
 ## Install Makoto
 
-The compiler-enforced distribution is available from this checkout. On macOS or Linux,
-run the following from the repository root. On Windows, this shell installer runs in WSL.
-For native Windows executables, use the Windows build instructions below.
+For [native Windows](#native-windows), use the PowerShell installer below.
+On macOS, Linux or WSL, install the pinned distribution from the repository root.
 
 ```sh
 sh site/makoto-lang.org/install.sh --from-dir site/makoto-lang.org/dist/v0.1.0-proof-compiler.4
@@ -182,6 +181,37 @@ before activating them. Creating, checking and running this program needs no Rus
 or C toolchain.
 For supported processors, shell setup and certified native builds, see the
 [installation guide](https://makoto-lang.org/install/).
+
+### Native Windows
+
+Sign in to GitHub and open a successful [Package Makoto toolchain](https://github.com/soramitsu/makoto/actions/workflows/package-toolchain.yml)
+run on `master`. Choose a commit you trust. Download `makoto-x86_64-pc-windows-msvc`
+for x64 or `makoto-aarch64-pc-windows-msvc` for ARM64. These are CI builds.
+The pinned website release above predates native Windows packages.
+
+Extract the GitHub artifact once, leaving its inner ZIP intact. In PowerShell,
+open the extracted directory and use the two SHA-256 values from that run’s
+Windows job summary. Use the ZIP digest for your architecture, distinct from
+GitHub’s outer artifact digest.
+
+```powershell
+$expected = Read-Host 'install.ps1 SHA-256 from the job summary'
+if ((Get-FileHash -LiteralPath .\install.ps1 -Algorithm SHA256).Hash -eq $expected) {
+    .\install.ps1 -FromDir . -Sha256 (Read-Host 'Windows ZIP SHA-256 from the job summary')
+} else { throw 'Installer digest mismatch' }
+kamotsu new hello
+Set-Location hello
+kamotsu run
+```
+
+The installer checks both tools with valid and false contracts before activating
+them under `$env:LOCALAPPDATA\Makoto`. It adds the printed `bin` directory to
+this session’s PATH. Add that directory to your user PATH to keep using it
+in new terminals. Use `-Prefix` to choose another directory. For a ZIP hosted
+at a direct HTTPS URL, replace `-FromDir .` with `-Uri <URL>` and retain the
+independently obtained digest. Windows needs [LLVM](#trying-it) to build or
+verify native executables. Checking and running the starter uses the embedded
+checker and interpreter.
 
 ## What is here
 
@@ -219,7 +249,7 @@ Kamotsu preserves their executable mode in a named stream and checks it on reloa
 The [Windows services recipes](docs/windows-services.md) also support 0.2 tasks,
 files, TCP, time, random bytes, arguments and environment snapshots on both hosts.
 The optional [static Windows provider](docs/windows-services.md#static-tls-and-cryptography)
-adds TLS 1.3 clients and cryptographic operations on both architectures.
+adds TLS 1.3 clients, TLS servers and cryptographic operations on both architectures.
 
 Fetch the independent [Kamotsu library repositories](libraries/README.md) once with Git and Python 3.11 or newer. After the dependencies are available, the compiler works locally.
 

@@ -2,7 +2,7 @@
 //! and the caller's assertions must pass independently of one another.
 mod common;
 
-use common::{kamotsu_env, Dir, Run};
+use common::{kamotsu_env, release_directory, Dir, Run};
 use makoto_base::{digest, to_canonical, Digest, DigestKind};
 use serde_json::{json, Value};
 use std::{fs, path::Path};
@@ -49,10 +49,13 @@ const TERMINATION: &str = "history::replay#d.termination.1";
 const STEP: &str = "history::check#s1.assert.1";
 const EMPTY: &str = "history::check#s3.assert.1";
 const REPLAY: &str = "history::check#s4.assert.1";
-const OFUDA: &str = "target/release/history.ofuda";
-const ARTIFACT: &str = "target/release/history";
 const BUILD: &[&str] = &["build", "--release", "--unreviewed", "--native-proofs"];
-const VERIFY: &[&str] = &["verify", "--unreviewed", OFUDA, ARTIFACT];
+
+fn verify(pkg: &Path) -> Run {
+    let artifact = release_directory(pkg).join("history");
+    let ofuda = artifact.with_extension("ofuda");
+    run(pkg, &["verify", "--unreviewed", ofuda.to_str().unwrap(), artifact.to_str().unwrap()])
+}
 
 fn package(spec: &str, check: &str) -> Dir {
     let dir = Dir::new("linked-countdown");
@@ -100,7 +103,8 @@ fn run(pkg: &Path, args: &[&str]) -> Run {
 fn strict_links_release_and_replay_with_the_original_termination_evidence() {
     let dir = release(SPEC, CHECK, 4);
     let pkg = dir.path();
-    let ofuda: Value = serde_json::from_slice(&fs::read(pkg.join(OFUDA)).unwrap()).unwrap();
+    let receipt = release_directory(pkg).join("history.ofuda");
+    let ofuda: Value = serde_json::from_slice(&fs::read(receipt).unwrap()).unwrap();
     for id in [TERMINATION, STEP, EMPTY, REPLAY] {
         assert!(ofuda["obligations"]
             .as_array()
@@ -116,12 +120,14 @@ fn release(spec: &str, source: &str, count: usize) -> Dir {
     let pkg = dir.path();
     let build = run(pkg, BUILD);
     assert_eq!(build.code, 0, "{}", build.summary());
-    let verify = run(pkg, VERIFY);
+    let verify = verify(pkg);
     assert_eq!(verify.code, 0, "{}", verify.summary());
     assert_eq!(verify.record("verify").unwrap()["outcome"], "accepted");
 
     let snapshot = |root: &Path| {
-        [OFUDA, ARTIFACT, "Kamotsu.lock"].map(|file| fs::read(root.join(file)).unwrap())
+        let generation = release_directory(root);
+        [generation.join("history.ofuda"), generation.join("history"), root.join("Kamotsu.lock")]
+            .map(|file| fs::read(file).unwrap())
     };
     let before = snapshot(pkg);
     let ofuda: Value = serde_json::from_slice(&before[0]).unwrap();
@@ -142,8 +148,8 @@ fn release(spec: &str, source: &str, count: usize) -> Dir {
     );
     assert_eq!(locked.code, 0, "{}", locked.summary());
     assert_eq!(before, snapshot(clean.path()));
-    let rebuilt = clean.path().join(OFUDA).with_extension("evidence");
-    let bundle = pkg.join(OFUDA).with_extension("evidence");
+    let rebuilt = release_directory(clean.path()).join("history.evidence");
+    let bundle = release_directory(pkg).join("history.evidence");
     for goal in goals {
         let key: Digest = goal["evidence"].as_str().unwrap().parse().unwrap();
         assert_eq!(
@@ -155,7 +161,8 @@ fn release(spec: &str, source: &str, count: usize) -> Dir {
 }
 
 fn reject_zero_weights(pkg: &Path, id: &str, profile: &str, translation: &str) {
-    let receipt = fs::read(pkg.join(OFUDA)).unwrap();
+    let path = release_directory(pkg).join("history.ofuda");
+    let receipt = fs::read(&path).unwrap();
     let mut ofuda: Value = serde_json::from_slice(&receipt).unwrap();
     let goal = ofuda["obligations"]
         .as_array_mut()
@@ -164,7 +171,7 @@ fn reject_zero_weights(pkg: &Path, id: &str, profile: &str, translation: &str) {
         .find(|g| g["id"] == id)
         .unwrap();
     let key: Digest = goal["evidence"].as_str().unwrap().parse().unwrap();
-    let bundle = pkg.join(OFUDA).with_extension("evidence");
+    let bundle = path.with_extension("evidence");
     let original = bundle.join(key.to_hex());
     let bytes = fs::read(&original).unwrap();
 
@@ -183,8 +190,8 @@ fn reject_zero_weights(pkg: &Path, id: &str, profile: &str, translation: &str) {
     fs::remove_file(&original).unwrap();
     fs::write(bundle.join(changed.to_hex()), forged).unwrap();
     goal["evidence"] = json!(changed.to_string());
-    fs::write(pkg.join(OFUDA), to_canonical(&ofuda).unwrap()).unwrap();
-    let rejected = run(pkg, VERIFY);
+    fs::write(&path, to_canonical(&ofuda).unwrap()).unwrap();
+    let rejected = verify(pkg);
     assert_eq!(rejected.code, 1, "{}", rejected.summary());
     assert!(
         rejected.messages_of("K0402").iter().any(|m| m.contains(id)),
@@ -193,7 +200,7 @@ fn reject_zero_weights(pkg: &Path, id: &str, profile: &str, translation: &str) {
     );
     fs::remove_file(bundle.join(changed.to_hex())).unwrap();
     fs::write(original, bytes).unwrap();
-    fs::write(pkg.join(OFUDA), receipt).unwrap();
+    fs::write(path, receipt).unwrap();
 }
 
 const MAP: &str = include_str!("fixtures/linked_map.mkt");
@@ -240,8 +247,7 @@ fn reject_lemma(source: &str, name: &str) {
         "{}",
         rejected.summary()
     );
-    assert!(!dir.path().join(OFUDA).exists());
-    assert!(!dir.path().join(ARTIFACT).exists());
+    assert!(!dir.path().join("target/release").exists());
 }
 
 #[test]
@@ -287,8 +293,7 @@ fn a_non_decreasing_edge_or_measure_stops_definition_admission() {
             "{to}: {}",
             rejected.summary()
         );
-        assert!(!dir.path().join(OFUDA).exists());
-        assert!(!dir.path().join(ARTIFACT).exists());
+        assert!(!dir.path().join("target/release").exists());
     }
 }
 
@@ -306,7 +311,6 @@ fn admitting_the_countdown_does_not_prove_a_false_step_or_base_case() {
         let open = rejected.messages_of("K0201");
         assert_eq!(open.len(), 1, "{}", rejected.summary());
         assert!(open[0].contains(id), "{}", rejected.summary());
-        assert!(!dir.path().join(OFUDA).exists());
-        assert!(!dir.path().join(ARTIFACT).exists());
+        assert!(!dir.path().join("target/release").exists());
     }
 }

@@ -258,7 +258,7 @@ def prove_releases(directory, archive, entries, *, writers):
         raw = core_link.read_core(archive, entries, name)
         proof = core_link.release_proof(name, raw)
         log = refine.compile_module(directory, name.capitalize() + "Release", proof)
-        if log != [refine.axioms(title)]:
+        if log != [refine.axioms(title), refine.axioms(name + "_validated")]:
             raise ValueError(f"unexpected release proof dependencies for {name}")
     return results
 

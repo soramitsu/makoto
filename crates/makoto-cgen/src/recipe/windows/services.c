@@ -176,6 +176,7 @@ struct slot {
     unsigned kind, users, net_waiting;
     bool closed;
     mk_lock io_lock;
+    uint64_t cursor; // regular files only, serialized by io_lock
     void *directory;
 #ifdef MAKOTO_WINDOWS_CRYPTO
     mk_tls *tls;

@@ -550,7 +550,7 @@ fn s2_29_dependency_dials() {
     let c = k(&root, &["check"]);
     assert!(!c.has_error("U0006"), "{}", c.summary());
     // Without `net` in the root's grant, the dependency's effect exceeds the ceiling.
-    edit(&root.join("Kamotsu.toml"), "net = true\n", "net = false\n");
+    edit(&root.join("Kamotsu.toml"), "net = true", "net = false");
     let c = k(&root, &["check"]);
     assert_eq!(c.code, 1, "{}", c.summary());
     assert!(c.has_error("E0701"), "{}", c.summary());

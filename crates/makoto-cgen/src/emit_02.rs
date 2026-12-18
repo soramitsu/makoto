@@ -691,7 +691,7 @@ impl Function<'_, '_> {
         match op {
             VecEnvCopy => {
                 let (_, v) = self.loan_arg(&args[0], span)?;
-                let copy = if self.test_world { "mk_test_vec_env_copy" } else { "mk_vec_env_copy" };
+                let copy = if self.test_process { "mk_test_vec_env_copy" } else { "mk_vec_env_copy" };
                 self.out.line(assign(format!("{copy}(({v}).ptr, ({v}).cap, &({v}).len)")));
             }
             EnvLookup => {

@@ -904,7 +904,6 @@ fn demo_outcome(n: u64) -> (u64, u8, &'static [u8]) {
 /// Instrument only the generated translation unit. The standalone process
 /// allocator uses calloc for both fresh allocations and growth. Check the
 /// count too, so a change to that implementation cannot skip fault injection.
-#[cfg(unix)]
 #[test]
 fn kvstore_demo_matches_compiled_allocation_failures() {
     use makoto_cgen::{emit_c, Mode};
@@ -913,6 +912,11 @@ fn kvstore_demo_matches_compiled_allocation_failures() {
     let pkg = kamotsu::load(&path).unwrap();
     let harness = r#"
 #include <stdlib.h>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#include <stdio.h>
+#endif
 static unsigned attempts, fail_at;
 static void *try_calloc(size_t n, size_t size) {
     if (++attempts == fail_at) return NULL;
@@ -927,6 +931,10 @@ static void *try_calloc(size_t n, size_t size) {
 int main(int argc, char **argv) {
     if (argc != 3) return 2;
     fail_at = (unsigned)atoi(argv[1]);
+#ifdef _WIN32
+    // Match the release runtime's byte-oriented output, including lone LF.
+    if (_setmode(_fileno(stdout), _O_BINARY) < 0) return 4;
+#endif
     int status = run_demo();
     return attempts == (unsigned)atoi(argv[2]) ? status : 3;
 }
@@ -934,15 +942,24 @@ int main(int argc, char **argv) {
     fs::write(dir.path().join("fault.c"), harness).unwrap();
     for mode in [Mode::Checked, Mode::Release] {
         fs::write(dir.path().join("store.c"), emit_c(pkg.program(), mode).unwrap()).unwrap();
-        let cc = Command::new("cc")
+        #[cfg(windows)]
+        let mut cc = {
+            let mut clang = Command::new(r"C:\Program Files\LLVM\bin\clang.exe");
+            clang.arg(format!("--target={}-pc-windows-msvc", std::env::consts::ARCH)).arg("-fuse-ld=lld");
+            clang
+        };
+        #[cfg(not(windows))]
+        let mut cc = Command::new("cc");
+        let executable = format!("demo{}", std::env::consts::EXE_SUFFIX);
+        let cc = cc
             .current_dir(dir.path())
-            .args(["-std=c11", "-O2", "fault.c", "-o", "demo"])
+            .args(["-std=c11", "-O2", "fault.c", "-o", &executable])
             .output()
             .unwrap();
         assert!(cc.status.success(), "{mode:?}: {}", String::from_utf8_lossy(&cc.stderr));
         for n in 0..=28 {
             let (attempts, status, expected) = demo_outcome(n);
-            let out = Command::new(dir.path().join("demo"))
+            let out = Command::new(dir.path().join(&executable))
                 .args([n.to_string(), attempts.to_string()])
                 .output()
                 .unwrap();
@@ -1088,7 +1105,9 @@ fn echo_rejected_by_a_strict_partial_policy() {
     let strict = d.path().join("strict.toml");
     std::fs::copy(&original, &strict).unwrap();
     edit(&strict, ECHO_STRICT_PARTIAL.from, ECHO_STRICT_PARTIAL.to);
-    let verify = || k(&pkg, &["verify", "--unreviewed", "--policy", strict.to_str().unwrap(), "target/release/echo.ofuda", "target/release/echo"]);
+    let (ofuda, binary) = released_executable(&pkg, "echo");
+    let verify = || k(&pkg, &["verify", "--unreviewed", "--policy", strict.to_str().unwrap(),
+                               ofuda.to_str().unwrap(), binary.to_str().unwrap()]);
     let v = verify();
     assert_eq!(v.code, 1, "verify: {}", v.summary());
     assert!(v.has_error("O0922"), "verify: {}", v.summary());
@@ -1112,7 +1131,8 @@ fn echo_release_is_reproducible() {
         let (_d, pkg) = acceptance_copy("echo", &["net"]);
         let r = k(&pkg, &["build", "--release", "--unreviewed"]);
         assert_eq!(r.code, 0, "build --release: {}", r.summary());
-        builds.push((std::fs::read(pkg.join("target/release/echo")).unwrap(), std::fs::read(pkg.join("target/release/echo.ofuda")).unwrap()));
+        let (ofuda, binary) = released_executable(&pkg, "echo");
+        builds.push((std::fs::read(binary).unwrap(), std::fs::read(ofuda).unwrap()));
     }
     assert!(builds[0] == builds[1], "two release builds of echo differ");
 }
@@ -1128,7 +1148,8 @@ fn echo_serves_a_loopback_client() {
     let r = k(&pkg, &["build", "--release", "--unreviewed"]);
     assert_eq!(r.code, 0, "build --release: {}", r.summary());
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let mut server = std::process::Command::new(pkg.join("target/release/echo"))
+    let (_, binary) = released_executable(&pkg, "echo");
+    let mut server = std::process::Command::new(binary)
         .env("ECHO_PORT", port.to_string())
         .env("ECHO_LIMIT", "1")
         .spawn()

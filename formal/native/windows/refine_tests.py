@@ -413,12 +413,26 @@ class RefinementTests(unittest.TestCase):
                 source = write_schedules.source(module)
                 self.assertEqual(refine.compile_module(Path(tmp), module, source), [], module)
             checks = ("Windows.Source.Returns.remaining", "Windows.Writer.execute_appends",
+                      "Windows.Source.evaluate_replace_unread",
+                      "Windows.Source.Returns.replace_unread",
+                      "Windows.Source.RefinesEntry.replace_unread",
+                      "Windows.Writer.writeOutput_chunks",
+                      "Windows.Writer.RefinesEntry.observed_bytes",
                       "Windows.Source.RefinesEntry.same_prefixes", "Windows.Writer.RefinesEntry.same_schedules",
                       "Windows.Writer.RefinesEntry.same_success")
             inventory = "import SourceRefinement\nimport WriterRefinement\n"
             inventory += "".join(f"#print axioms {name}\n" for name in checks)
+            validations = ("Windows.CoreBytes.encode_injective", "Windows.CoreBytes.Projected.unique",
+                           "Windows.Source.validate", "Windows.Writer.validate",
+                           "Windows.Writer.checkTranslation_sound",
+                           "Windows.Source.validatePrefixes", "Windows.Source.checkTranslation_sound",
+                           "Windows.Source.Validated.same_reads",
+                           "Windows.Source.Validated.same_prefixes", "Windows.Writer.Validated.same_success",
+                           "Windows.Writer.Validated.same_schedules")
+            inventory += "".join(f"#print axioms {name}\n" for name in validations)
             self.assertEqual(refine.compile_module(Path(tmp), "CoreEffects", inventory),
-                             [f"'{name}' depends on axioms: [propext, Quot.sound]" for name in checks])
+                             [f"'{name}' depends on axioms: [propext, Quot.sound]" for name in checks] +
+                             [refine.axioms(name) for name in validations])
 
 
 if __name__ == "__main__":

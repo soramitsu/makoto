@@ -44,6 +44,28 @@ fn input_and_scratch_contracts_are_sealed() {
 }
 
 #[test]
+fn workspace_cannot_discard_a_byte_during_recursion() {
+    let tmp = Dir::new("workspace");
+    copy_package(&fixture("workspace"), tmp.path());
+    let pin = review(tmp.path());
+    let check = ["check", "--expect-review", &pin];
+    ok(k(tmp.path(), &check));
+    // The zero-filled entry still returns 36 and all writes are unchanged.
+    edit(
+        &tmp.path().join("src/main.mkt"),
+        "accumulate(prior, subtotal)",
+        "accumulate(0, subtotal)",
+    );
+    let changed = k(tmp.path(), &check);
+    assert_eq!(changed.code, 1, "{}", changed.summary());
+    assert!(
+        changed.has_error("K0201") && changed.summary().contains("main::visit#"),
+        "{}",
+        changed.summary()
+    );
+}
+
+#[test]
 #[ignore = "requires the host native release tools"]
 fn executable_review_quorum() {
     common::require(&[&common::NATIVE_RELEASE_TOOLS]);
@@ -57,7 +79,7 @@ fn executable_review_quorum() {
         ("ledger", 77),
         ("octet", 11),
         ("pair", 20),
-        ("workspace", 62),
+        ("workspace", 80),
     ] {
         qualify(name, count);
     }

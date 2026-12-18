@@ -37,8 +37,8 @@ fn released(name: &str) -> (Dir, PathBuf, PathBuf, PathBuf) {
     let pkg = d.path().to_path_buf();
     let r = k(&pkg, &["build", "--release", "--unreviewed"]);
     assert_eq!(r.code, 0, "build --release: {}", r.summary());
-    let rel = pkg.join("target/release");
-    (d, pkg.clone(), rel.join("gate.ofuda"), rel.join("gate"))
+    let (ofuda, artifact) = released_executable(&pkg, "gate");
+    (d, pkg, ofuda, artifact)
 }
 
 fn verify(pkg: &Path, ofuda: &Path, artifact: &Path) -> Run {
@@ -136,7 +136,8 @@ fn the_runtime_table_changed_after_release() {
     // old artifact no longer matches it: step 7.
     let b = k(&pkg, &["build", "--release", "--unreviewed"]);
     assert_eq!(b.code, 0, "build --release: {}", b.summary());
-    let r = verify(&pkg, &o, &old_artifact);
+    let (rebuilt, _) = released_executable(&pkg, "gate");
+    let r = verify(&pkg, &rebuilt, &old_artifact);
     refused_at(&r, 7);
 }
 
@@ -220,6 +221,12 @@ fn host_ranges_and_write_windows_do_not_guarantee_success() {
         assert_eq!(r.code, 0, "{}", r.summary());
     }
 
+    // A status contract permits a failed handshake even on a valid stream.
+    let tls = include_str!("fixtures/services_gate/host_contracts.mkt")
+        .replace("assert -4095 <= server && server <= 0;", "assert server == 0;");
+    let server = host_package("svc-tls-failure", &tls, &["fs", "net"]);
+    open_exactly(server.path(), &[open_anywhere(Item::Is("tls_calls"), "assert")]);
+
     // The valid window promises neither a full write nor the value returned by a read.
     let changed = FILES.replace("assert h != 0;", "assert h > 0;")
         .replace("assert w <= 1;", "assert w == 1;")
@@ -235,31 +242,30 @@ fn file_window_release_and_independent_replay() {
     require(&[&NATIVE_RELEASE_TOOLS]);
     let d = host_package("svc-file-release", FILES, &["fs"]);
     let pkg = d.path();
-    let o = pkg.join("target/release/gate.ofuda");
-    let a = pkg.join("target/release/gate");
     let r = k(pkg, &["build", "--release", "--unreviewed"]);
     assert_eq!(r.code, 0, "{}", r.summary());
+    let (o, a) = released_executable(pkg, "gate");
     let r = verify(pkg, &o, &a);
     assert_eq!(r.code, 0, "{}", r.summary());
     assert!(std::process::Command::new(&a).status().unwrap().success());
     let original = std::fs::read(&o).unwrap();
     let binary = std::fs::read(&a).unwrap();
     let lock = std::fs::read(pkg.join("Kamotsu.lock")).unwrap();
-    let first = pkg.join("first-build");
-    std::fs::rename(pkg.join("target"), &first).unwrap();
-    let r = k(pkg, &["build", "--release", "--locked", "--unreviewed"]);
-    assert_eq!(r.code, 0, "{}", r.summary());
-    assert_eq!(original, std::fs::read(&o).unwrap());
-    assert_eq!(binary, std::fs::read(&a).unwrap());
-    assert_eq!(lock, std::fs::read(pkg.join("Kamotsu.lock")).unwrap());
     let evidence = |path: &Path| {
         std::fs::read_dir(path).unwrap().map(|entry| {
             let file = entry.unwrap();
             (file.file_name(), std::fs::read(file.path()).unwrap())
         }).collect::<std::collections::BTreeMap<_, _>>()
     };
-    let witnesses = evidence(&first.join("release/gate.evidence"));
+    let witnesses = evidence(&o.with_extension("evidence"));
     assert_eq!(witnesses.len(), 8);
+    std::fs::rename(pkg.join("target"), pkg.join("first-build")).unwrap();
+    let r = k(pkg, &["build", "--release", "--locked", "--unreviewed"]);
+    assert_eq!(r.code, 0, "{}", r.summary());
+    let (o, a) = released_executable(pkg, "gate");
+    assert_eq!(original, std::fs::read(&o).unwrap());
+    assert_eq!(binary, std::fs::read(&a).unwrap());
+    assert_eq!(lock, std::fs::read(pkg.join("Kamotsu.lock")).unwrap());
     assert_eq!(witnesses, evidence(&o.with_extension("evidence")));
     tampered_at_4("changed read window", &o, pkg, &a, |v| {
         let entries = v["intrinsics"].as_array_mut().unwrap();

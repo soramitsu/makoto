@@ -139,6 +139,9 @@ def checkout(root, name, pin, check):
         staged = Path(temporary) / name
         staged.mkdir()
         git(staged, "init", "--object-format=sha1")
+        # The pin covers the checked-out bytes. Keep LF files intact even
+        # when the developer uses automatic CRLF conversion elsewhere.
+        git(staged, "config", "--local", "core.autocrlf", "false")
         git(staged, "remote", "add", "origin", pin["url"])
         git(staged, "fetch", "--depth=1", "--no-tags", "origin", pin["revision"])
         git(staged, "checkout", "--detach", pin["revision"])

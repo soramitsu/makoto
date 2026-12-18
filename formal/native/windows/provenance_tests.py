@@ -69,6 +69,19 @@ class ProvenanceTests(unittest.TestCase):
             self.verify()
 
     @patch("provenance.subprocess.check_output")
+    def test_final_report_has_a_distinct_subject(self, gh):
+        path = self.directory / "windows-qualification.json"
+        body = self.path.read_bytes()
+        path.write_bytes(body)
+        gh.return_value = self.result()
+        with self.assertRaises(ValueError):
+            provenance.verify_attestation(path, body, 123, 2, COMMIT)
+        gh.return_value = self.result().replace(b"provenance.json", path.name.encode())
+        self.assertEqual(provenance.verify_attestation(path, body, 123, 2, COMMIT), self.digest)
+        with self.assertRaises(ValueError):
+            provenance.verify_attestation(path, body + b"!", 123, 2, COMMIT)
+
+    @patch("provenance.subprocess.check_output")
     def test_changed_bytes_even_with_rebuilt_manifest(self, gh):
         gh.return_value = self.result()
         for suffix in ("exe", "ofuda", "json"):

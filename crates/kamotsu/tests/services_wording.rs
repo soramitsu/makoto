@@ -77,9 +77,8 @@ fn release_and_verify(partial: bool) {
     }
     let build = k(pkg, &["build", "--release", "--unreviewed"]);
     assert_eq!(build.code, 0, "{}", build.summary());
-    let ofuda: Value =
-        serde_json::from_slice(&std::fs::read(pkg.join("target/release/gate.ofuda")).unwrap())
-            .unwrap();
+    let (certificate, artifact) = released_executable(pkg, "gate");
+    let ofuda: Value = serde_json::from_slice(&std::fs::read(&certificate).unwrap()).unwrap();
     assert_eq!(ofuda["stage"], "S0");
     assert_eq!(ofuda["entry_points"], json!(["main::main"]));
     assert_eq!(
@@ -104,8 +103,8 @@ fn release_and_verify(partial: bool) {
                 "--unreviewed",
                 "--policy",
                 policy,
-                "target/release/gate.ofuda",
-                "target/release/gate",
+                certificate.to_str().unwrap(),
+                artifact.to_str().unwrap(),
             ],
         )
     };

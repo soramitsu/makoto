@@ -57,13 +57,28 @@ def release_proof(name, raw):
     if name in WRITERS:
         model = "Writer"
         agreement = "Writer.RefinesEntry p program chunks"
+        validation = "Writer.Validated releasedCore program chunks"
         proof = f"{name}_core.refinement"
+        # Reduce the Boolean validator in pieces. This keeps the expensive
+        # frame checks shared with the independently checked machine proof.
+        validator = f"""Writer.checkTranslation_sound (depth := 128) (tree := tree) (frames := frames) (by
+    simp only [Writer.checkTranslation, Bool.and_eq_true, decide_eq_true_eq]
+    exact ⟨⟨by decide +kernel,
+      Option.bind_eq_some_iff.mpr ⟨{name}Source, by core_refl, by decide +kernel⟩⟩, closed_graph⟩)"""
     else:
         model = "Source"
         reads = {"octet": 1, "workspace": 0, "pair": 2}[name]
         stream = "pairStream" if name == "pair" else "fromStream"
         agreement = f"∀ input, Source.RefinesEntry p program input ({stream} input) {reads}"
+        validation = f"Source.Validated releasedCore program {stream} {reads}"
         proof = f"fun input => ({name}_core input).refinement"
+        if reads == 0:
+            validator = """Source.checkTranslation_sound (depth := 128) (tree := tree) (suffix := [.eof])
+    (by decide +kernel)"""
+        else:
+            suffix = "[.eof, .eof]" if reads == 2 else "[.eof]"
+            validator = f"""Source.validatePrefixes (tree := tree) (depth := 128) (suffix := {suffix})
+    (p := {name}Source) (by decide +kernel) (by core_refl) (fun input _ => {name}_core input)"""
     # The conclusion names the original bytes. The candidate tree and the
     # Python projection appear only in the proof, never as assumptions.
     return f"""import CoreBytes
@@ -83,6 +98,11 @@ theorem {name}_release :
   ⟨tree, {name}Source, by decide +kernel, by core_refl, {proof}⟩
 
 #print axioms {name}_release
+
+theorem {name}_validated : {validation} :=
+  {validator}
+
+#print axioms {name}_validated
 """
 
 

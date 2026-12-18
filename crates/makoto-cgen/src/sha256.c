@@ -61,7 +61,7 @@ static inline __attribute__((always_inline)) void mk_sha256_group(mk_sha256_lane
 #define MK_SHA256_UNROLL _Pragma("GCC unroll 16")
 #endif
 
-static inline void mk_sha256_block(uint32_t state[8], const uint8_t block[64]) {
+static inline __attribute__((unused)) void mk_sha256_block(uint32_t state[8], const uint8_t block[64]) {
     mk_sha256_lane lane;
     __builtin_memcpy(lane.words, block, sizeof lane.words);
     __builtin_memcpy(&lane.abcd, state, 16);
@@ -78,8 +78,48 @@ static inline void mk_sha256_block(uint32_t state[8], const uint8_t block[64]) {
     __builtin_memcpy(state + 4, &lane.efgh, 16);
 }
 
+/* Word inputs already have SHA numerical order. Copy the entire message
+ * before storing either half of the state, including for aliased C inputs. */
+static inline __attribute__((unused)) void mk_sha256_compress_words(
+        uint32_t state[8], const uint32_t words[16]) {
+    mk_sha256_lane lane;
+    __builtin_memcpy(lane.words, words, 64);
+    __builtin_memcpy(&lane.abcd, state, 16);
+    __builtin_memcpy(&lane.efgh, state + 4, 16);
+    mk_sha256_words lo = lane.abcd, hi = lane.efgh;
+    MK_SHA256_UNROLL
+    for (unsigned g = 0; g < 16; ++g) mk_sha256_group(&lane, g);
+    lane.abcd += lo;
+    lane.efgh += hi;
+    __builtin_memcpy(state, &lane.abcd, 16);
+    __builtin_memcpy(state + 4, &lane.efgh, 16);
+}
+
 static inline int mk_sha256_overlap(uintptr_t a, unsigned a_size, uintptr_t b, unsigned b_size) {
     return a <= b ? b - a < a_size : a - b < b_size;
+}
+
+/* Return the working variables, without feed-forward, after a multiple
+ * of four rounds. A partial group, an out-of-contract count, or overlapping
+ * inputs must follow the original schedule-then-load order instead. */
+static inline __attribute__((unused)) int mk_sha256_try_prefix(
+        const uint32_t state[8], uint32_t schedule[64], uint64_t count, uint32_t out[8]) {
+    if (count < 16 || count > 64 || (count & 3) ||
+        mk_sha256_overlap((uintptr_t)state, 32, (uintptr_t)schedule, 256)) return 0;
+    mk_sha256_lane lane;
+    __builtin_memcpy(lane.words, schedule, 64);
+    __builtin_memcpy(&lane.abcd, state, 16);
+    __builtin_memcpy(&lane.efgh, state + 4, 16);
+    MK_SHA256_UNROLL
+    for (unsigned g = 0; g < 16; ++g) {
+        if (4 * g < count) {
+            mk_sha256_group(&lane, g);
+            if (g >= 4) __builtin_memcpy(schedule + 4 * g, &lane.words[g % 4], 16);
+        }
+    }
+    __builtin_memcpy(out, &lane.abcd, 16);
+    __builtin_memcpy(out + 4, &lane.efgh, 16);
+    return 1;
 }
 
 /* Two independent state/word-block transitions. The second scalar call would
@@ -123,8 +163,10 @@ static inline __attribute__((always_inline, unused)) int mk_sha256_pair_words(
 #undef MK_SHA256_SU1
 #else
 enum { mk_sha256_available = 0 };
+#define mk_sha256_compress_words(state, words) ((void)0)
+#define mk_sha256_try_prefix(state, schedule, count, out) 0
 #define mk_sha256_pair_words(s0, b0, s1, b1, may_alias) 0
-static inline void mk_sha256_block(uint32_t state[8], const uint8_t block[64]) {
+static inline __attribute__((unused)) void mk_sha256_block(uint32_t state[8], const uint8_t block[64]) {
     (void)state;
     (void)block;
 }

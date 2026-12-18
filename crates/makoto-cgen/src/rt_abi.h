@@ -114,6 +114,9 @@ int64_t mk_os_tls_client(int64_t h, const uint8_t *host, uint64_t cap, uint64_t 
                          const uint8_t *ca, uint64_t ca_len, const uint8_t *cert,
                          uint64_t cert_len, const uint8_t *key, uint64_t key_len,
                          const uint8_t *alpn, uint64_t alpn_len, uint64_t deadline_ms);
+int64_t mk_os_tls_server(int64_t h, const uint8_t *ca, uint64_t ca_len,
+                         const uint8_t *cert, uint64_t cert_len, const uint8_t *key, uint64_t key_len,
+                         const uint8_t *alpn, uint64_t alpn_len, uint64_t deadline);
 int64_t mk_os_tls_peer_der(int64_t h, uint8_t *out, uint64_t cap);
 int64_t mk_os_tls_alpn(int64_t h, uint8_t *out, uint64_t cap);
 

@@ -3,6 +3,11 @@ name: Kamotsu package tests
 on:
   # A manual run qualifies the two native Windows hosts.
   workflow_dispatch:
+    inputs:
+      production:
+        description: Require independent Windows operator approvals on master
+        type: boolean
+        default: false
   push:
     branches: [master]
     paths: &package_inputs
@@ -19,10 +24,13 @@ on:
       - 'scripts/check-contracts.py'
       - 'scripts/check-services-cache.py'
       - 'scripts/check-services-linux.py'
+      - 'scripts/service_releases.py'
+      - 'scripts/check-windows-signed-services.py'
       - 'scripts/check-services-libraries.py'
       - 'scripts/echo_clients.py'
       - 'scripts/check-windows-release.py'
       - 'scripts/check-windows-reviews.py'
+      - 'scripts/windows-reviews/**'
       - 'scripts/check-windows-services.py'
       - 'scripts/windows-crypto/**'
       - 'examples/**'
@@ -43,6 +51,12 @@ on:
 
 permissions:
   contents: read
+
+env:
+  MAKOTO_WINDOWS_DELEGATED_REVIEW: ${{ github.ref == 'refs/heads/master' && vars.MAKOTO_WINDOWS_DELEGATED_REVIEW || '' }}
+  WINDOWS_OPERATOR: >-
+    ${{ inputs.production || (github.ref == 'refs/heads/master' &&
+    (vars.MAKOTO_WINDOWS_POLICIES != '' || vars.MAKOTO_WINDOWS_SIGNATURES != '')) }}
 
 jobs:
   package-tests:
@@ -423,13 +437,25 @@ jobs:
       - &windows_rust
         name: Confirm the native Windows host and install Rust
         run: |
+          if ($env:WINDOWS_OPERATOR -eq 'true' -and
+              ($env:GITHUB_REF -ne 'refs/heads/master' -or $env:GITHUB_REPOSITORY -ne 'soramitsu/makoto')) {
+            throw "Production qualification requires soramitsu/makoto master"
+          }
+          if ($env:MAKOTO_WINDOWS_DELEGATED_REVIEW) {
+            python -B formal/native/windows/approval.py
+            if ($LASTEXITCODE) { throw "Delegated review mismatch" }
+          }
           $expected = if ('${{ matrix.arch }}' -eq 'aarch64') { 'Arm64' } else { 'X64' }
           $actual = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
           if ($actual.ToString() -ne $expected) { throw "Expected $expected Windows, found $actual" }
           Write-Host "Native Windows host $actual"
           rustup toolchain install "$env:RUSTUP_TOOLCHAIN" --profile minimal
+      - &review_dependencies
+        run: 'python -m pip install --only-binary=:all: cryptography'
       - name: Test Windows manifests and proof archive bytes on the producer
         run: python -B -m unittest discover -s formal/native/windows -p '*_tests.py'
+      - name: Preserve pinned library bytes with Git for Windows
+        run: python -B -m unittest libraries.test_checkout.CheckoutTests.test_checkout_preserves_lf_with_automatic_crlf_enabled
       # The checked instruction sequences and stack offsets depend on codegen.
       - &windows_llvm
         name: Select LLVM 20.1.8 for the Windows tests and proof inputs
@@ -473,6 +499,8 @@ jobs:
       - run: cargo test --release --locked -p makoto-cgen --lib windows_emitted_harness_dispatches_only_valid_selectors -- --ignored
       - name: Check the freestanding Windows services ABI and link closure
         run: cargo test --release --locked -p makoto-cgen --lib windows_services -- --include-ignored
+      - name: Exercise cancellation and completion races on Windows
+        run: python -B formal/native/windows/scheduler.py --architecture ${{ matrix.arch }}
       - name: Test Windows review policies with disposable keys
         run: cargo test --release --locked -p kamotsu --test reviews windows_review -- --include-ignored
       - name: Reject all four echo contract regressions
@@ -480,6 +508,24 @@ jobs:
       - run: cargo build --release --locked -p kamotsu --example echo_core
       - name: Build, verify and reproduce Windows services releases
         run: python -B scripts/check-windows-services.py --kamotsu target/release/kamotsu.exe --architecture ${{ matrix.arch }} --observer target/release/examples/echo_core.exe
+      - name: Check detached AI approvals against the CI fixture policies
+        run: python -B scripts/check-windows-reviews.py --policies scripts/windows-reviews/policies --approvals scripts/windows-reviews/signatures.json --export target/windows-reviewed
+      - name: Bind independent approvals to the console and services releases
+        if: env.WINDOWS_OPERATOR == 'true'
+        env: &operator_inputs
+          MAKOTO_WINDOWS_POLICIES: ${{ vars.MAKOTO_WINDOWS_POLICIES }}
+          MAKOTO_WINDOWS_SIGNATURES: ${{ vars.MAKOTO_WINDOWS_SIGNATURES }}
+        run: python -B scripts/check-windows-reviews.py --operator-env --match target/windows-reviewed
+      - name: Record reviewed Windows releases for attestation
+        if: &trusted_windows_run >-
+          github.repository == 'soramitsu/makoto' && github.ref == 'refs/heads/master' &&
+          (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        run: python -B formal/native/windows/provenance.py create ${{ matrix.arch }} target/windows-reviewed
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: windows-reviewed-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: target/windows-reviewed
+          if-no-files-found: error
       - run: cargo test --release --locked -p kamotsu --test generator --test test_coverage --test scalar_text_boundaries
       - name: Run the parallel-map package tests with native execution and coverage
         run: ./target/release/kamotsu.exe --package examples/parallel-map test --native --coverage
@@ -495,15 +541,44 @@ jobs:
           path: target/windows-pair.status
           if-no-files-found: error
       - name: Record all verified Windows inputs for attestation
-        if: &trusted_windows_run >-
-          github.repository == 'soramitsu/makoto' && github.ref == 'refs/heads/master' &&
-          (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        if: *trusted_windows_run
         run: python -B formal/native/windows/provenance.py create ${{ matrix.arch }} target/windows-inputs
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: windows-inputs-${{ matrix.arch }}-${{ github.run_attempt }}
           path: target/windows-inputs
           if-no-files-found: error
+
+  windows-services:
+    strategy: *windows_targets
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      RUSTUP_TOOLCHAIN: 1.94.1-${{ matrix.arch }}-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - *windows_rust
+      - *windows_llvm
+      - run: 'python -m pip install --only-binary=:all: cryptography'
+      - run: cargo build --release --locked -p kamotsu
+      - run: cargo build --release --locked -p kamotsu --example echo_core
+      - name: Check coverage, linked libraries, service contracts and refusal cases
+        run: cargo test --release --locked -p kamotsu --test instance_coverage --test linked_countdown --test services_std --test services_acceptance --test services_core --test services_soundness -- --test-threads=2
+      - name: Exercise every allocation failure in the key-value store
+        run: cargo test --release --locked -p kamotsu --test services_acceptance -- --ignored --exact kvstore_survives_every_allocation_failure
+      - name: Test allocation limits, environment snapshots and TCP releases
+        run: cargo test --release --locked -p kamotsu --test services_reserve --test services_env --test services_tcp -- --include-ignored
+      - run: cargo test --release --locked -p kamotsu --test services_gate -- --include-ignored --skip a_02_certificate_given_to_a_01_reader --test-threads=1
+      - run: cargo test --release --locked -p kamotsu --test services_wording -- --include-ignored
+      - name: Verify the eight signed service fixtures using ephemeral test keys
+        run: python -X utf8 -B scripts/check-windows-signed-services.py --architecture ${{ matrix.arch }} --kamotsu target/release/kamotsu.exe --observer target/release/examples/echo_core.exe
+      - name: Compare edited service proofs with fresh releases
+        run: python -X utf8 -B scripts/check-services-cache.py --tool target/release/kamotsu.exe --jobs 2
 
   # Provider build tools run on separate hosts from the freestanding PE exports.
   windows-crypto:
@@ -524,25 +599,41 @@ jobs:
       - run: cargo build --release --locked -p kamotsu
       - run: python -B scripts/windows-crypto/test_build.py
       - name: Build the pinned static providers and stage the CRT
-        run: python -B scripts/windows-crypto/build.py --architecture ${{ matrix.arch }}
-      - name: Reproduce the provider objects and check the link inventory
         run: |
-          python -B scripts/windows-crypto/stage.py --architecture ${{ matrix.arch }}
-          if ($LASTEXITCODE) { throw "Provider staging failed" }
-          python -B scripts/windows-crypto/stage.py --architecture ${{ matrix.arch }} --check
-          if ($LASTEXITCODE) { throw "Bridge reconstruction failed" }
-          "MAKOTO_WINDOWS_CRYPTO=$((Resolve-Path target/windows-crypto/${{ matrix.arch }}).Path)" >> $env:GITHUB_ENV
+          & ./scripts/windows-crypto/setup.ps1 -Architecture ${{ matrix.arch }}
+          "MAKOTO_WINDOWS_CRYPTO=$env:MAKOTO_WINDOWS_CRYPTO" >> $env:GITHUB_ENV
+      - name: Check Argon2 arithmetic against the pinned provider
+        run: python -B formal/native/windows/argon2.py --architecture ${{ matrix.arch }}
+      - name: Check the pinned ChaCha20 round schedule against Lean
+        run: python -B formal/native/windows/chacha.py
       - name: Reject substituted providers and obsolete plan approvals
         run: python -B scripts/windows-crypto/check-provider.py --architecture ${{ matrix.arch }} --kamotsu target/release/kamotsu.exe
       - name: Verify the static crypto release and known answers
-        run: python -B scripts/windows-crypto/check-crypto.py --architecture ${{ matrix.arch }} --kamotsu target/release/kamotsu.exe
-      - name: Verify the TLS release and exercise local clients
-        run: python -B scripts/windows-crypto/check-tls.py --architecture ${{ matrix.arch }} --kamotsu target/release/kamotsu.exe
+        run: python -B scripts/windows-crypto/check-crypto.py --architecture ${{ matrix.arch }} --kamotsu target/release/kamotsu.exe --export target/windows-provider
+      - name: Verify the TLS release and exercise both handshake roles
+        run: python -B scripts/windows-crypto/check-tls.py --architecture ${{ matrix.arch }} --kamotsu target/release/kamotsu.exe --export target/windows-provider
+      - name: Compare the linked handshake with 47616 controlled histories
+        run: python -B formal/native/windows/tls_trace.py --architecture ${{ matrix.arch }} --output target/windows-provider/tls-trace.json
+      - name: Install the independent signature verifier
+        if: env.WINDOWS_OPERATOR == 'true'
+        run: 'python -m pip install --only-binary=:all: cryptography'
+      - name: Bind independent approvals to both provider releases
+        if: env.WINDOWS_OPERATOR == 'true'
+        env: *operator_inputs
+        run: python -B scripts/check-windows-reviews.py --operator-env --group provider --match target/windows-provider
+      - name: Record provider releases for attestation
+        if: *trusted_windows_run
+        run: python -B formal/native/windows/provenance.py create ${{ matrix.arch }} target/windows-provider
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: windows-provider-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: target/windows-provider
+          if-no-files-found: error
 
-  # Only this job can sign. It never checks out or executes repository code.
+  # Both signing jobs run without checking out or executing repository code.
   windows-attest:
     if: *trusted_windows_run
-    needs: windows-native-release
+    needs: [windows-native-release, windows-crypto]
     runs-on: ubuntu-24.04
     permissions:
       actions: read
@@ -561,12 +652,28 @@ jobs:
         with:
           subject-path: inputs/provenance.json
           create-storage-record: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-reviewed-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: reviewed
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: reviewed/provenance.json
+          create-storage-record: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-provider-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: provider
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: provider/provenance.json
+          create-storage-record: false
 
   # Keep Lean and the instruction decoder out of the native release gate.
   windows-refinement:
-    needs: [windows-native-release, windows-attest]
+    needs: [windows-native-release, windows-crypto, windows-attest]
     if: >-
-      !cancelled() && needs.windows-native-release.result == 'success' &&
+      !cancelled() && needs.windows-native-release.result == 'success' && needs.windows-crypto.result == 'success' &&
       (needs.windows-attest.result == 'success' || needs.windows-attest.result == 'skipped')
     runs-on: ubuntu-24.04
     timeout-minutes: 150
@@ -588,6 +695,7 @@ jobs:
         with:
           python-version: '3.13'
       - *pinned_lean
+      - *review_dependencies
       - name: Test the PE loader, runtime and attestation policy
         run: python -B -m unittest discover -s formal/native/windows -p '*_tests.py'
       - name: Build a fresh Core interpreter
@@ -598,6 +706,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           ARCH: ${{ matrix.arch }}
+          MAKOTO_WINDOWS_POLICIES: ${{ github.ref == 'refs/heads/master' && vars.MAKOTO_WINDOWS_POLICIES || '' }}
+          MAKOTO_WINDOWS_SIGNATURES: ${{ github.ref == 'refs/heads/master' && vars.MAKOTO_WINDOWS_SIGNATURES || '' }}
         run: |
           if [[ "$GITHUB_REPOSITORY" == soramitsu/makoto && "$GITHUB_REF" == refs/heads/master ]]; then
             provenance=(--run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --commit "$GITHUB_SHA")
@@ -605,6 +715,14 @@ jobs:
             echo "::warning::Unsigned Windows inputs. This run tests refinement without authenticating a release."
             provenance=(--unsigned)
           fi
+          operator=()
+          if [[ "$WINDOWS_OPERATOR" == true ]]; then operator=(--operator-env); fi
+          for group in reviewed provider; do
+            gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+              --name "windows-$group-$ARCH-$GITHUB_RUN_ATTEMPT" --dir "target/windows-$group"
+            python -B formal/native/windows/release_bundle.py "$ARCH" "$group" \
+              "${provenance[@]}" "${operator[@]}" --inputs "target/windows-$group"
+          done
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
             --name "windows-inputs-$ARCH-$GITHUB_RUN_ATTEMPT" --dir target/windows-inputs
           python -B formal/native/windows/refine.py "$ARCH" --mutations "${provenance[@]}" \
@@ -670,8 +788,8 @@ jobs:
           if-no-files-found: error
 
   windows-compare:
-    needs: windows-schedules
-    if: "!cancelled() && needs.windows-schedules.result == 'success'"
+    needs: [windows-schedules, windows-services]
+    if: "!cancelled() && needs.windows-schedules.result == 'success' && needs.windows-services.result == 'success'"
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -687,22 +805,62 @@ jobs:
           pattern: windows-proofs-*-${{ github.run_attempt }}-*
           path: target/windows-proofs
           merge-multiple: true
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.13'
+      - *review_dependencies
       - name: Recheck the Windows exports and compare the linked proofs
         env:
           GH_TOKEN: ${{ github.token }}
+          MAKOTO_WINDOWS_POLICIES: ${{ github.ref == 'refs/heads/master' && vars.MAKOTO_WINDOWS_POLICIES || '' }}
+          MAKOTO_WINDOWS_SIGNATURES: ${{ github.ref == 'refs/heads/master' && vars.MAKOTO_WINDOWS_SIGNATURES || '' }}
         run: |
+          qualification=()
+          if [[ -n "$MAKOTO_WINDOWS_DELEGATED_REVIEW" ]]; then
+            qualification+=(--delegated-review "$MAKOTO_WINDOWS_DELEGATED_REVIEW")
+          fi
+          if [[ "$WINDOWS_OPERATOR" == true ]]; then qualification+=(--operator-env); fi
           if [[ "$GITHUB_REPOSITORY" == soramitsu/makoto && "$GITHUB_REF" == refs/heads/master ]]; then
+            qualification+=(--output target/windows-qualification.json)
             provenance=(--run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --commit "$GITHUB_SHA")
           else
             provenance=(--unsigned)
           fi
           for arch in x86_64 aarch64; do
-            gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
-              --name "windows-inputs-$arch-$GITHUB_RUN_ATTEMPT" --dir "target/windows-inputs/$arch"
+            for group in inputs reviewed provider; do
+              gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+                --name "windows-$group-$arch-$GITHUB_RUN_ATTEMPT" --dir "target/windows/$group/$arch"
+            done
             gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
               --name "native-pair-$arch-$GITHUB_RUN_ATTEMPT" --dir "target/native-pair/$arch"
             cmp "target/native-pair/$arch/windows-pair.status" "target/windows-proofs/$arch/pair.status"
           done
           python3 -B formal/native/windows/compare_targets.py target/windows-proofs \
-            --inputs target/windows-inputs "${provenance[@]}"
+            --inputs target/windows/inputs "${provenance[@]}"
           cmp target/windows-proofs/x86_64/pair.status target/windows-proofs/aarch64/pair.status
+          python -B formal/native/windows/qualify.py --inputs target/windows \
+            "${provenance[@]}" "${qualification[@]}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: *trusted_windows_run
+        with:
+          name: windows-qualification-${{ github.run_attempt }}
+          path: target/windows-qualification.json
+          if-no-files-found: error
+
+  windows-qualify:
+    needs: windows-compare
+    if: *trusted_windows_run
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-qualification-${{ github.run_attempt }}
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: windows-qualification.json
+          create-storage-record: false
