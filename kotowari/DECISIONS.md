@@ -1384,10 +1384,11 @@ actix-web, tokio, reqwest and serde code, with Kasumi as the only state store.
   charged to `env`. `std::env::snapshot()` copies the environment once into an owned
   value, after which lookups are pure functions, so two reads of one name agree by
   construction. Secrets in environment variables are supported and discouraged. → Q-11.
-- **D-185. Host targets: macOS arm64 and Linux x86-64 and arm64.** The musl recipes gain
+- **D-185. Host targets include macOS arm64 and Linux and Windows x86-64 and arm64.** The musl recipes gain
   the host runtime with epoll as `cc-linux-x86_64-musl/2` and `cc-linux-arm64-musl/2`.
-  `cc-macos-arm64/2` uses kqueue. Programs with host effects are refused on Windows
-  recipes (`C0721`). The Linux host recipes pin mimalloc as the allocator, measured by
+  `cc-macos-arm64/2` uses kqueue. The [Windows recipes](../docs/windows-services.md)
+  use freestanding services by default. TLS clients and crypto operations require
+  an explicitly provisioned static provider on the native host. The Linux host recipes pin mimalloc as the allocator, measured by
   digest, because musl's allocator does not meet the performance goal under contention.
   macOS uses libSystem. → Q-6.
 - **D-186. Concurrency is stackful tasks on a worker pool. There is no `async`/`await`.**
@@ -1480,7 +1481,7 @@ actix-web, tokio, reqwest and serde code, with Kasumi as the only state store.
   returned or stored references, lifetimes, raw pointers, `trusted fn`, `extern fn`,
   floating point, `char`, `isize`, macros, user `Drop`, associated types and constants,
   blanket impls, specialisation, mutable statics, scoped tasks that borrow, relaxed
-  atomics, TLS server, parameterised capabilities, host effects on Windows, C exports that
+  atomics, TLS server, parameterised capabilities, C exports that
   are generic or partial, take heap parameters, or use effects beyond `io` and `alloc`,
   nested modules, and the 0.1 exclusions not lifted by ch. 09 §1.
 - **D-200. `U0006` is lifted by three Ukehi rules and a closed contract table.** The rules
@@ -1551,17 +1552,19 @@ actix-web, tokio, reqwest and serde code, with Kasumi as the only state store.
   permits it. Separate invocations never inherit a rehearsal decision.
 - **D-205. Check linked Windows entries in a separate machine audit.** The
   release gate exports the verified PE, Ofuda and strict verifier result
-  for each `--unreviewed` fixture rehearsal. Trusted hosted runs attest the
-  provenance of those inputs for each target. Specification approval remains
+  for each `--unreviewed` fixture rehearsal. Trusted hosted runs attest a
+  manifest of those inputs for each target. Specification approval remains
   a separate decision under D-204.
-  The audit binds canonical Core to the verified Ofuda. Lean evaluates
-  the supported Core fragment and compares its result with a model that
-  loads the exact PE bytes, decodes reached instructions and executes the
-  linked runtime. The kernel checks bounded execution and uniqueness.
+  The audit checks the canonical Core bytes against the digest in the verified
+  Ofuda. Lean checks that the complete JSON tree serializes to those bytes,
+  decodes the executable declarations from that tree and evaluates the
+  supported Core fragment. It compares the result with a machine model that
+  loads the exact PE bytes, decodes each instruction it reaches and executes
+  the linked runtime. The kernel checks bounded execution and uniqueness.
   Unsupported operations and exhausted bounds leave the proof open.
-  The Core projections and fragment semantics, ISA and OS models,
-  source verifier, driver and kernel remain trusted. The installed compiler
-  keeps the S0 rebuild rule and needs no Lean installation.
+  The source verifier, receipt reader, Lean encoder and decoders, fragment
+  semantics, ISA and OS models, audit driver and Lean kernel remain trusted.
+  The installed compiler keeps the S0 rebuild rule and needs no Lean installation.
   [Scope and reproduction](../formal/native/windows/README.md)
 
 ## Open questions for the project owner

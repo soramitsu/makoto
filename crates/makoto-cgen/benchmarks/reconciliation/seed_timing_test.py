@@ -116,11 +116,21 @@ class SeedTiming(unittest.TestCase):
 
     def test_bad_wall_or_cpu_clock(self):
         for column in range(4, 8):
-            for value in ("0", "01", "-1", "1.0", "", str(1 << 53)):
+            for value in ("0", "01", "-1", "1.0", "", '"10"', str(1 << 53)):
                 self.rows[0][column] = value
                 with self.subTest(column=column, value=value), self.assertRaisesRegex(ValueError, "duration"):
                     self.read()
             self.rows[0][column] = 1
+
+    def test_trial_row_framing(self):
+        self.write(self.rows)
+        path = self.out / "trials.csv"
+        raw = path.read_bytes()
+        for malformed in (raw[:-1], raw.replace(b"\n", b"\r\n"),
+                          raw.replace(b",MR,", b",MR," + b"1" * 200, 1)):
+            path.write_bytes(malformed)
+            with self.assertRaisesRegex(ValueError, "trial line ending|oversized trial row"):
+                timing.summarize(self.out, 4)
 
     def test_wrong_transcript(self):
         self.transcript.write_bytes(self.transcript.read_bytes().replace(b"16 batches", b"15 batches", 1))

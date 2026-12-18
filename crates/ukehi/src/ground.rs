@@ -2,6 +2,7 @@
 //! Only declarations admitted by DefinitionBodies are available. Each invocation
 //! starts with a fresh environment and executes the domain guard and default.
 pub(crate) mod context;
+mod contract_cases;
 mod interval;
 mod sparse;
 use crate::defs::Definition;

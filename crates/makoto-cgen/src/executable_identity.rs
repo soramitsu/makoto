@@ -75,6 +75,7 @@ pub(crate) fn executable_identity(program: &Program, entry: FnId) -> Option<(usi
         f.public = false;
         f.test = false;
         f.inline_always = false;
+        f.contract_cases.clear();
         f.name = QName::new("", "");
         f.requires.clear();
         f.ensures.clear();

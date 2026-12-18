@@ -2,14 +2,14 @@
 //! instantiated lemma premises and conclusions. Add just the declarations that
 //! statement reaches, without changing Ukehi's package-wide goal digest.
 
-use crate::{native_proof::Version, prove::Generated};
+use crate::{native_proof::PackageVersion, prove::Generated};
 use makoto_base::{digest, to_canonical, Digest, DigestKind};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) struct Keys<'a> {
     toolchain: Digest,
-    version: Version,
+    version: PackageVersion,
     bundle: &'a ukehi::LeanBundle,
     declarations: Option<BTreeMap<&'a str, Digest>>,
 }
@@ -18,7 +18,7 @@ impl<'a> Keys<'a> {
     pub(crate) fn new(toolchain: Digest, generated: &'a Generated) -> Self {
         Self {
             toolchain,
-            version: Version::of(generated),
+            version: PackageVersion::of(generated),
             bundle: &generated.bundle,
             declarations: index(&generated.bundle.defs),
         }
@@ -43,7 +43,7 @@ impl<'a> Keys<'a> {
     }
 }
 
-fn key(toolchain: Digest, version: Version, local: Digest) -> Digest {
+fn key(toolchain: Digest, version: PackageVersion, local: Digest) -> Digest {
     let fields = json!([
         "makoto.witness-key.v2",
         toolchain,
@@ -119,12 +119,13 @@ mod tests {
 
     #[test]
     fn keys_bind_toolchain_profile_and_local_goal() {
+        use crate::native_proof::Version;
         let a = Digest([1; 32]);
         let b = Digest([2; 32]);
-        let original = key(a, Version::V3, a);
-        assert_ne!(original, key(b, Version::V3, a));
-        assert_ne!(original, key(a, Version::V4, a));
-        assert_ne!(original, key(a, Version::V3, b));
+        let original = key(a, Version::V3.into(), a);
+        assert_ne!(original, key(b, Version::V3.into(), a));
+        assert_ne!(original, key(a, Version::V4.into(), a));
+        assert_ne!(original, key(a, Version::V3.into(), b));
     }
 
     #[test]

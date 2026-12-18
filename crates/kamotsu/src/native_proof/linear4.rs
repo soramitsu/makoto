@@ -68,6 +68,13 @@ pub(super) fn prepare_crypto(goal: &Goal, definitions: &DefinitionBodies) -> R<G
     prepare_with(goal, definitions, |p| host_equality::prepare(p, host_equality::Profile::Crypto))
 }
 
+pub(super) fn prepare_contract_cases(goal: &Goal, definitions: &DefinitionBodies) -> R<Goal> {
+    if !definitions.contract_cases(goal) {
+        return Err("finite contract cases do not establish the assertion".into());
+    }
+    Ok(Goal { binders: vec![], hyps: vec![], claim: Term::True })
+}
+
 pub(super) fn prepare_closed_store(goal: &Goal, definitions: &DefinitionBodies) -> R<Goal> {
     closed_store::prepare(goal, definitions)
 }

@@ -9,6 +9,13 @@ use std::path::Path;
 
 mod ukehi {
     pub struct DefinitionBodies;
+    // The Ukehi predicate and projection are trusted inputs to this dispatch
+    // audit. Different goal numbers distinguish positive and negative cases.
+    impl DefinitionBodies {
+        pub fn contract_cases(&self, goal: &usize) -> bool {
+            *goal == 18
+        }
+    }
     #[derive(Clone, Copy)]
     pub enum Rules { V1, V2 }
 }
@@ -123,6 +130,13 @@ mod audit_decoder {
         pub(super) fn prepare_sequences(g: &usize, _: &ukehi::DefinitionBodies) -> Result<usize, String> {
             record(format!("sequences({g})"));
             Ok(*g + 1000)
+        }
+        pub(super) fn prepare_contract_cases(g: &usize, defs: &ukehi::DefinitionBodies) -> Result<usize, String> {
+            record(format!("contracts({g})"));
+            if !defs.contract_cases(g) {
+                return Err("not a finite contract".into());
+            }
+            Ok(1918)
         }
         pub(super) fn prepare_closed_store(g: &usize, _: &ukehi::DefinitionBodies) -> Result<usize, String> {
             record(format!("closed_store({g})"));
@@ -250,6 +264,7 @@ fn main() {
     };
     for name in args {
         g.obligations.rules = if name.starts_with("v4-") { ukehi::Rules::V2 } else { ukehi::Rules::V1 };
+        g.obligations.list[0].goal = if name.starts_with("v4-contracts") { 18 } else { 17 };
         let bytes = std::fs::read(Path::new(&directory).join(&name)).unwrap();
         let response = match audit_decoder::execute(variant, &g, &bytes) {
             Outcome::Accepted {

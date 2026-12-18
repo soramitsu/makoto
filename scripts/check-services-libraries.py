@@ -14,6 +14,20 @@ from libraries.conformance.num_bigint.check import check_wide_slices
 from libraries.studies.configuration import check as configuration
 from libraries.studies.qualification import check_source_edits, isolated_env, qualify_export, reject_zero_weights
 
+HOST = ROOT / "libraries/studies/host-callers"
+# Pin tests and examples separately across the complete linked program.
+LINKED = {
+    "iroha": (22227, 222, 843),
+    "iroha_config": (12559, 98, 348),
+    "iroha_p2p": (26303, 244, 891),
+}
+WORLDS = {
+    "getrandom": "conformance/world.json",
+    "tungstenite": "conformance/world.json",
+    "iroha": "../getrandom/conformance/world.json",
+    "iroha_p2p": "../getrandom/conformance/world.json",
+}
+
 # Expected obligations and executed cases. Pin both so a dropped example or
 # an empty native run cannot look like a successful migration.
 CASES = {
@@ -39,6 +53,7 @@ CASES = {
     "sm4": (284, 6),
     "sm3": (345, 11),
     "keccak": (210, 5),
+    **{name: (goals, tests + examples) for name, (goals, tests, examples) in LINKED.items()},
 }
 # These dependencies keep the 0.1 API, manifest and proof interpretation.
 LEGACY = {
@@ -100,6 +115,9 @@ CAPABILITIES = {
     "iroha_observer_store": ["fs"],
     "iroha_config_base": ["fs"],
     "tungstenite": ["net", "rand", "time"],
+    "iroha": ["io", "net", "rand", "time"],
+    "iroha_config": ["fs", "io"],
+    "iroha_p2p": ["fs", "io", "net", "rand", "time"],
 }
 
 
@@ -114,9 +132,25 @@ def qualify(tool, work, name, native, sanitize):
     package = export / name
     goals, cases = CASES[name]
     env = isolated_env(work)
+    policy = counts = payload = None
+    if name in LINKED:
+        # Start each linked program cold. Reuse only its own checked witnesses
+        # between commands. Coverage and independent verification run cache-free.
+        env["KAMOTSU_EVIDENCE_CACHE"] = str(export / "witness-cache")
+        policy = HOST / "diagnostics/client-policy.toml" if name == "iroha" else package / "Kotowari.toml"
+        counts = LINKED[name][1:]
+        # A candidate subject is a consistency check. It cannot authorize a release.
+        payload = export / "candidate.json"
     report = qualify_export(tool, package, env, goals=goals, cases=cases,
                             profile="makoto-linear/3" if name in LEGACY else "makoto-linear/4",
-                            capabilities=CAPABILITIES.get(name, []), native=native, sanitize=sanitize)
+                            capabilities=CAPABILITIES.get(name, []), native=native, sanitize=sanitize,
+                            world=WORLDS.get(name), policy=policy, case_counts=counts, review_file=payload)
+    if name in LINKED:
+        subprocess.run([sys.executable, "-B", HOST / "contracts/receipt.py", export,
+                        package / "target/release", package / "Kamotsu.lock", "--review", payload], check=True)
+        if name in ("iroha", "iroha_config"):
+            subprocess.run([sys.executable, "-B", HOST / "contracts/controls.py",
+                            "--kamotsu", tool, package], check=True)
     if name in SOURCE_CONTROLS:
         check_source_edits(tool, package, env, report, SOURCE_CONTROLS[name])
     if name == "itoa":
@@ -130,7 +164,10 @@ def qualify(tool, work, name, native, sanitize):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kamotsu", type=Path, default=ROOT / "target/release/kamotsu")
-    parser.add_argument("--package", choices=CASES, help="check a single pinned export")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--package", choices=CASES, help="check a single pinned export")
+    selection.add_argument("--standalone", action="store_true",
+                           help="check the 22 smaller exports when running the three linked roots separately")
     parser.add_argument("--native", action="store_true", help="also compare checked native cases")
     parser.add_argument("--sanitize", action="store_true", help="also compare ASan and TSan on Apple ARM64")
     args = parser.parse_args()
@@ -139,7 +176,7 @@ def main():
         tool = work / "kamotsu"
         shutil.copy2(args.kamotsu, tool)
         tool.chmod(0o555)
-        names = [args.package] if args.package else CASES
+        names = [args.package] if args.package else [n for n in CASES if not args.standalone or n not in LINKED]
         for name in names:
             qualify(tool, work, name, args.native or args.sanitize, args.sanitize)
 

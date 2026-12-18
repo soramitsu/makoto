@@ -5,6 +5,9 @@ from pathlib import Path
 import re
 
 HERE = Path(__file__).resolve().parent
+LEGACY = "8e4f32692fdd94a0b030526549045e539c7158eb546ea3bf46d29f5f06aa152f"
+ORIGINAL = "7bc9e5760faf2c3de04680de7bf3fa5f5aa12288790fb44c2358db59de92bbb2"
+STRENGTHENED = "c887951a1f76ac5107c01aab45b55cb4e89cff30b569b8e143b4e78509794bbf"
 MODULES = {
     "norito": ["payload"],
     "simdutf8": ["simdutf8"],
@@ -38,8 +41,9 @@ def check_inventory(source):
     for path in sorted(paths):
         digest.update(path.relative_to(source).as_posix().encode() + b"\0")
         digest.update(hashlib.sha256(path.read_bytes()).digest())
-    if digest.hexdigest() != "b080487b3dc02b53593a7d878c8d48c2d816f637dafd343b7b4e864828df6cb0":
+    if digest.hexdigest() not in (LEGACY, ORIGINAL, STRENGTHENED):
         raise ValueError("Review the operator probe source inventory")
+    return digest.hexdigest()
 
 
 def between(text, first, end):
@@ -50,7 +54,7 @@ def between(text, first, end):
 PRIVATE = {"edwards", "handshake_config", "nexus_baseline"}
 
 
-def private_definitions(source):
+def private_definitions(source, strengthened):
     """Keep the admission and policy defaults and Edwards operations private to this binary."""
     declarations = []
     for module, record, name in [("handshake_config", "Admission", "admission_defaults"),
@@ -60,6 +64,10 @@ def private_definitions(source):
         text = (path / f"{module}.mkt").read_text()
         record_decl = between(spec, "#[derive(Copy)]", "\n}").replace("pub ", "") + "}\n"
         default = between(text, f"pub fn defaults() -> {record}", "\n}") + "}\n"
+        if strengthened and module == "nexus_baseline":
+            # The overlay's initial-state guarantee uses the policy defaults contract.
+            signature = f"pub fn defaults() -> {record}"
+            default = default.replace(signature, between(spec, signature, ";").rstrip())
         declarations.extend([record_decl, default.replace("pub fn defaults(", f"fn {name}(")])
     path = source / "curve25519_dalek/src"
     support, _ = (path / "edwards.spec.mkt").read_text().split("/// Iroha admission", 1)
@@ -67,12 +75,13 @@ def private_definitions(source):
     body, removed = TEST.subn("", body)
     if removed != 7 or "#[test]" in body:
         raise ValueError("unexpected Edwards test inventory")
-    # The TOML reader already has a Field type in scope.
+    # Avoid the operator's initial function and the TOML reader's Field type.
+    body = re.sub(r"\binitial\(", "scalar_initial(", body)
     declarations.append(re.sub(r"\bField\b", "EdwardsField", body.replace("pub fn ", "fn ")))
     return "\n".join(declarations)
 
 
-def operator(source):
+def operator(source, strengthened):
     path = source / "iroha_config/src"
     text = (path / "operator_profile.mkt").read_text()
     spec = (path / "operator_profile.spec.mkt").read_text()
@@ -87,10 +96,10 @@ def operator(source):
         ("nexus_baseline::defaults()", "policy_defaults()"),
         ("edwards::is_prime_order_key(", "is_prime_order_key("),
     ]:
-        if result.count(before) != 1:
+        if result.count(before) != (2 if strengthened and before == "nexus_baseline::Policy" else 1):
             raise ValueError(f"Unexpected call sites for {before}")
         result = result.replace(before, after)
-    result += private_definitions(source)
+    result += private_definitions(source, strengthened)
     bodies = TEST.findall(text)
     if [name for name, _ in bodies] != list(TESTS) or text.count("#[test]") != len(TESTS):
         raise ValueError("unexpected operator tests")
@@ -105,7 +114,7 @@ def operator(source):
 
 
 def extract(source, root):
-    check_inventory(source)
+    strengthened = check_inventory(source) == STRENGTHENED
     manifest = """[package]
 name = "{name}"
 version = "0.1.0"
@@ -151,5 +160,5 @@ settings = {path="../settings"}
 time = true
 io = true
 """)
-    (package / "src/main.mkt").write_text(operator(source))
+    (package / "src/main.mkt").write_text(operator(source, strengthened))
     return package

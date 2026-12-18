@@ -112,6 +112,38 @@ fn legacy_native_inputs_select_current_production_but_locked_build_checks_identi
     }
 }
 
+#[test]
+fn closed_test_migration_preserves_the_lock_on_partial_proof_and_failed_release() {
+    let dir = Dir::new("closed-test-migration");
+    let pkg = dir.path();
+    let manifest = pkg.join("Kamotsu.toml");
+    let lock = pkg.join("Kamotsu.lock");
+    fs::create_dir(pkg.join("src")).unwrap();
+    fs::write(
+        &manifest,
+        "[package]\nname='finite'\nversion='0.1.0'\nedition='2027'\n\
+         [toolchain]\nmakoto='0.2.0'\nproof_profile='makoto-linear/5'\n\
+         [library]\nmodules=['api']\n",
+    ).unwrap();
+    fs::write(
+        pkg.join("src/api.mkt"),
+        "fn sample() -> u8 { 7 }\n#[test]\nfn check_sample() { let x = sample(); assert x == 7; }\n",
+    ).unwrap();
+    success(run(pkg, &["prove"]));
+    let original = fs::read_to_string(&lock).unwrap();
+    assert!(original.contains("saniwa_profile = \"makoto-linear/5\""));
+    edit(&manifest, "makoto-linear/5", "makoto-linear/4");
+    let partial = run(pkg, &["prove", "--item", "api::check_sample"]);
+    assert!(partial.has_error("K0305"), "{}", partial.summary());
+    assert_eq!(fs::read_to_string(&lock).unwrap(), original);
+    let failed = run(pkg, &["build", "--release", "--unreviewed"]);
+    assert!(failed.has_error("K0301"), "{}", failed.summary());
+    assert_eq!(fs::read_to_string(&lock).unwrap(), original);
+    edit(&manifest, "makoto-linear/4", "makoto-linear/5");
+    success(run(pkg, &["prove", "--item", "api::check_sample"]));
+    assert_eq!(fs::read_to_string(&lock).unwrap(), original);
+}
+
 fn exercise_legacy_profile(profile: &str, legacy_manifest: &str) {
     let dir = Dir::new("legacy-native-profile");
     let pkg = scaffold(&dir);

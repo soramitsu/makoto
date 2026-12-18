@@ -365,7 +365,8 @@ impl PlanRecord {
     }
 
     pub fn services_recipe(&self) -> bool {
-        self.recipe.as_ref().is_some_and(|(id, _)| id == makoto_cgen::recipe::SERVICES_RECIPE_ID)
+        self.recipe.as_ref().is_some_and(|(id, _)| id == makoto_cgen::recipe::SERVICES_RECIPE_ID
+            || cfg!(windows) && id == makoto_cgen::recipe::WINDOWS_CRYPTO_RECIPE_ID)
     }
 
     /// Bind runtime headers for checked builds and the embedded 0.2 release
@@ -502,6 +503,7 @@ pub(crate) struct PlanInputs {
     packages: Vec<PackageInputs>,
     replaced: Vec<ReplacedInput>,
     pub profile: Profile,
+    closed_tests: bool,
     pub profile_origin: &'static str,
     pub language: ofuda::Language,
     library: bool,
@@ -567,6 +569,7 @@ impl PlanInputs {
             source_lock,
             profile,
             profile_origin,
+            closed_tests: Profile::closed_tests(&root.snapshot, &root.manifest),
             language: root.manifest.language,
             library: root.manifest.library.is_some(),
             runtime_grant: root.manifest.runtime_config().is_some(),
@@ -586,6 +589,7 @@ impl PlanInputs {
     /// end regenerates the obligations (and when the producer is a fallback).
     pub fn profile_name(&self, profile: Profile) -> &'static str {
         match (profile, self.language) {
+            (Profile::Linear, _) if self.closed_tests => crate::native_proof::PROFILE_5,
             (Profile::Linear, ofuda::Language::V0_2) => crate::native_proof::PROFILE_4,
             _ => profile.as_str(),
         }
@@ -601,7 +605,8 @@ impl PlanInputs {
     /// also binds the exact lock bytes it is asked to enforce.
     pub fn record(&self, release: bool, requested: Option<Profile>, locked: bool) -> PlanRecord {
         let services = release && self.runtime_grant && self.host == HostNeeds::thread()
-            && makoto_cgen::Target::native().is_some_and(|t| !t.is_windows());
+            && makoto_cgen::Target::native().is_some();
+        let provider = release && cfg!(windows) && self.runtime_grant && (self.host.tls() || self.host.crypto());
         PlanRecord {
             schema: RECORD_SCHEMA.into(),
             root: self.root.clone(),
@@ -610,7 +615,9 @@ impl PlanInputs {
             toolchain: crate::identity::build_digest(),
             recipe: (!self.library).then(|| {
                 (
-                    if services { makoto_cgen::recipe::SERVICES_RECIPE_ID } else { makoto_cgen::recipe::RECIPE_ID }.to_owned(),
+                    if provider { makoto_cgen::recipe::WINDOWS_CRYPTO_RECIPE_ID }
+                    else if services { makoto_cgen::recipe::SERVICES_RECIPE_ID }
+                    else { makoto_cgen::recipe::RECIPE_ID }.to_owned(),
                     makoto_cgen::recipe::TARGET_NAME.to_owned(),
                 )
             }),
@@ -634,7 +641,7 @@ pub(crate) mod tests {
         let mut inputs = PlanInputs {
             files: BTreeMap::new(), sources: BTreeMap::new(), root: "app".into(),
             packages: vec![], replaced: vec![], profile: Profile::Linear, profile_origin: "default",
-            language: ofuda::Language::V0_1, library: false, runtime_grant: false,
+            closed_tests: false, language: ofuda::Language::V0_1, library: false, runtime_grant: false,
             host: HostNeeds::default(), lock: None, source_lock: None,
         };
         let old = inputs.record(true, None, false);
@@ -649,7 +656,7 @@ pub(crate) mod tests {
         inputs.runtime_grant = true;
         inputs.host = HostNeeds::thread();
         let runtime = inputs.record(true, None, false);
-        assert_eq!(runtime.services_recipe(), makoto_cgen::Target::native().is_some_and(|t| !t.is_windows()));
+        assert_eq!(runtime.services_recipe(), makoto_cgen::Target::native().is_some());
         assert!(!inputs.record(false, None, false).services_recipe());
     }
 

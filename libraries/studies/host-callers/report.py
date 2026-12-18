@@ -5,7 +5,20 @@ import csv
 import hashlib
 import json
 from pathlib import Path
+import re
 import tomllib
+
+MODULAR = "makoto-linear/4"
+CLOSED_TESTS = "makoto-linear/5"
+
+
+def root_profile(directory, package):
+    manifest = directory / package / "Kamotsu.toml"
+    toolchain = tomllib.loads(manifest.read_text()).get("toolchain", {})
+    if (not isinstance(toolchain, dict) or toolchain.get("makoto") != "0.2.0"
+            or toolchain.get("proof_profile") not in (MODULAR, CLOSED_TESTS)):
+        raise ValueError(f"Expected an explicit 0.2.0 trial profile in {manifest}")
+    return toolchain["proof_profile"]
 
 
 def digest(kind, data):
@@ -46,15 +59,39 @@ def inventory(directory):
     return root, set(packages[root]["library"]["modules"]), digest("source-tree", data.encode())
 
 
+def check_test_details(row, profile, path):
+    """A closed reduction proves the profiled test claim. Preserve its separate modular identity."""
+    modular = row.get("modular_goal_digest")
+    if modular is not None:
+        if (profile != CLOSED_TESTS or row["class"] != "assert" or modular == row["goal_digest"]
+                or not all(isinstance(d, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", d)
+                           for d in (modular, row["goal_digest"]))):
+            raise ValueError(f"Invalid modular goal digest for {row['id']} in {path}")
+    reduction = row.get("test_reduction")
+    if row["translation"] == "closed_test":
+        if (modular is None or row["evidence_profile"] != CLOSED_TESTS
+                or not isinstance(reduction, dict) or reduction.keys() != {"steps", "visits"}
+                or any(type(n) is not int or not 0 <= n < 2**64 for n in reduction.values())
+                or not reduction["visits"] < reduction["steps"] <= 100_000_000):
+            raise ValueError(f"Inconsistent closed test reduction for {row['id']} in {path}")
+    elif reduction is not None:
+        raise ValueError(f"Unexpected test reduction for {row['id']} in {path}")
+
+
 def check_replay_details(report, path):
     """Reconcile current proof-coverage rows with both compiler histograms."""
     translations, reasons = Counter(), Counter()
     for row in report["obligations"]:
         translation, profile = row["translation"], row["evidence_profile"]
+        check_test_details(row, report["profile"], path)
         if row["replayed"]:
             # A rule may have its own evidence profile under the package profile.
             if not all(isinstance(value, str) and value.strip() for value in (translation, profile)):
                 raise ValueError(f"Missing replay details for {row['id']} in {path}")
+            # /5 extends the package with a new top-level receipt. Direct
+            # proofs keep the /4 wire format, including prepared variants.
+            if (profile == CLOSED_TESTS) != (translation == "closed_test"):
+                raise ValueError(f"Wrong evidence profile for {row['id']} in {path}")
             translations[translation] += 1
         else:
             reason = row["open_reason"]
@@ -68,7 +105,7 @@ def check_replay_details(report, path):
             raise ValueError(f"Inconsistent {field} in {path}")
 
 
-def read(path, package, tree=None):
+def read(path, package, tree=None, *, profile=None):
     report = json.loads(path.read_bytes())
     if report["package"] != package:
         raise ValueError(f"Expected coverage for {package} in {path}, found {report['package']}")
@@ -77,8 +114,9 @@ def read(path, package, tree=None):
                          "Rerun proof-coverage for this export.")
     rows = report["obligations"]
     by_id = {r["id"]: r for r in rows}
-    if report["profile"] != "makoto-linear/4":
-        raise ValueError(f"Expected makoto-linear/4 in {path}, found {report['profile']}")
+    if report["profile"] not in (MODULAR, CLOSED_TESTS) or (profile and report["profile"] != profile):
+        expected = profile or f"{MODULAR} or {CLOSED_TESTS}"
+        raise ValueError(f"Expected {expected} in {path}, found {report['profile']}")
     if report["definition_admission_error"] or report["unadmitted_definitions"]:
         raise ValueError(f"Unadmitted definitions in {path}")
     if (any(type(report[k]) is not int for k in ("total", "open", "replayed"))
@@ -89,7 +127,8 @@ def read(path, package, tree=None):
             or len(rows) - report["replayed"] != report["open"]):
         raise ValueError(f"Inconsistent coverage counts, IDs or replay outcomes in {path}")
     # Previous ID inventories can predate the detailed replay fields.
-    if tree is not None or "translation_counts" in report or "open_reasons" in report:
+    if (tree is not None or report["profile"] == CLOSED_TESTS
+            or "translation_counts" in report or "open_reasons" in report):
         check_replay_details(report, path)
     return by_id
 
@@ -131,12 +170,15 @@ def compare(previous, current, *, open_changes=None):
         raise ValueError(f"Previously replayed IDs reopened: {reopened}")
 
 
-def read_export(directory):
+def read_export(directory, *, profile=MODULAR):
     name, modules, tree = inventory(directory)
     trial = tomllib.loads(Path(__file__).with_name("sources.toml").read_text())["services"]
     if name not in trial:
         raise ValueError(f"Expected a host migration, found {name}")
-    return name, modules, tree, read(directory / "coverage.json", name, tree)
+    selected = root_profile(directory, name)
+    if selected != profile:
+        raise ValueError(f"Expected {profile} in {name}/Kamotsu.toml, found {selected}")
+    return name, modules, tree, read(directory / "coverage.json", name, tree, profile=selected)
 
 
 def shared(reports):
@@ -164,10 +206,17 @@ def module_summary(name, rows):
 
 
 def summarize(args):
-    name, modules, tree, current = read_export(args.export)
+    profile = CLOSED_TESTS if getattr(args, "closed_tests", False) else MODULAR
+    name, modules, tree, current = read_export(args.export, profile=profile)
     local = {k for k in current if k.split("::")[0] in modules}
     opened = {k for k, row in current.items() if not row["replayed"]}
     print(f"Source tree {tree}")
+    print(f"Proof profile {profile}")
+    if profile == CLOSED_TESTS:
+        eligible = sum(r.get("modular_goal_digest") is not None for r in current.values())
+        visits = [r["test_reduction"]["visits"] for r in current.values() if r["translation"] == "closed_test"]
+        print(f"{eligible} profiled test assertions, {len(visits)} replayed by closed test reduction "
+              f"({visits.count(0)} with zero visits)")
     print(f"{name} replayed {len(current) - len(opened)}/{len(current)} including dependencies, "
           f"{len(local - opened)}/{len(local)} in the root modules")
     for label, keys, separator in [("Root items", local & opened, "#"),
@@ -181,7 +230,7 @@ def summarize(args):
     if args.shared_with:
         reports = {name: current}
         for directory in args.shared_with:
-            other, _, _, rows = read_export(directory)
+            other, _, _, rows = read_export(directory, profile=profile)
             if other in reports:
                 raise ValueError(f"Duplicate package {other}. Use --previous for revision comparisons.")
             reports[other] = rows
@@ -194,6 +243,8 @@ def summarize(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("export", type=Path)
+    parser.add_argument("--closed-tests", action="store_true",
+                        help=f"require {CLOSED_TESTS} on current exports (default {MODULAR})")
     parser.add_argument("--previous", type=Path)
     parser.add_argument("--open-changes", type=Path, metavar="FILE",
                         help="write a new TSV of IDs entering or leaving the open set since --previous")

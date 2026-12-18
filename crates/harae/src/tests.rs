@@ -31,6 +31,56 @@ fn a_clean_package_has_no_lints() {
     assert!(ds.is_empty(), "{:?}", ds.iter().map(|d| &d.message).collect::<Vec<_>>());
 }
 
+fn division_fixture(src: &str) -> Vec<Diagnostic> {
+    let checked = makoto_front::check_linked_package_as(
+        makoto_front::LanguageProfile::V0_2,
+        &[("src/main.mkt", src.as_bytes())],
+        &Options { package: "t".into(), granted: None },
+        &[],
+    )
+    .unwrap();
+    assert!(lint(&checked.program, &[]).is_empty());
+    lint_with_options(&checked.program, &[], true)
+}
+
+#[test]
+fn division_lint_is_opt_in_for_every_integer_width_and_both_operators() {
+    for ty in IntTy::ALL.into_iter().chain(IntTy::WIDE) {
+        let t = ty.name();
+        let src = format!(
+            "fn op(n: {t}, d: {t}) -> {t} {{ if n == 0 {{ n / d }} else {{ n % d }} }}\nfn main() {{}}"
+        );
+        let ds = division_fixture(&src);
+        assert_eq!(codes(&ds), [RUNTIME_DIVISION, RUNTIME_DIVISION], "{t}");
+        for (d, expr) in ds.iter().zip(["n / d", "n % d"]) {
+            assert_eq!(&src[d.span.lo as usize..d.span.hi as usize], expr);
+        }
+    }
+}
+
+#[test]
+fn division_lint_checks_loop_head_and_match_arms_but_skips_ghost_arithmetic() {
+    let src = r#"
+fn fold(x: u128, d: u128, b: bool) -> u128
+    ensures result == x / 2
+{
+    let mut v = x;
+    while v / d > 0
+        invariant v % 3 < 3
+        decreases v
+    {
+        v = match b { true => v % d, false => v / 2, };
+    }
+    assert v / 2 <= v;
+    v
+}
+fn main() { let _x = fold(6, 3, true); }
+"#;
+    let ds = division_fixture(src);
+    let spans: Vec<_> = ds.iter().map(|d| &src[d.span.lo as usize..d.span.hi as usize]).collect();
+    assert_eq!(spans, ["v / d", "v % d", "v / 2"]);
+}
+
 #[test]
 fn public_function_without_ensures_and_examples() {
     let spec = "pub fn inc(x: u8) -> u8;\n";

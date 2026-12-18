@@ -16,6 +16,7 @@
 //! The serde representation of these types, encoded as Makoto canonical JSON, is the canonical
 //! serialization of a Core program; its digest is the Core digest recorded in an Ofuda.
 
+mod closed_test;
 mod exec;
 mod host;
 pub use host::*;
@@ -25,6 +26,7 @@ pub mod names;
 mod spec;
 mod ty;
 
+pub use closed_test::{closed_test_assertions, pure_call_closure};
 pub use exec::*;
 pub use spec::*;
 pub use ty::*;

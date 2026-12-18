@@ -295,4 +295,54 @@ mod tests {
         assert!(paths(b"program.o: other.c rt_abi.h\n", unit).is_err());
         assert!(supported(&HostLibraries::none()).is_err());
     }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[test]
+    #[cfg_attr(
+        not(feature = "linux-recipe-tests"),
+        ignore = "requires the Linux release toolchain"
+    )]
+    fn runtime_build_requires_the_exact_measured_header_set() {
+        let recipe = crate::Recipe::for_target(Target::native().unwrap()).unwrap();
+        let needs = HostNeeds::thread();
+        let libs = HostLibraries::measure(needs, &crate::HostPrefixes::from_environment()).unwrap();
+        let units = crate::host_libraries::reachable_units(needs);
+        let mut headers = crate::recipe::inventory_units(&units, &libs, &recipe).unwrap();
+        let build = |headers: &[UnitHeaders], out: &Path| {
+            let measured = libs
+                .inventoried_by(needs, |_| Ok(headers.to_vec()))
+                .unwrap();
+            let runtime = recipe.clone().with_services_runtime(measured).unwrap();
+            let source = "#include <stdint.h>\nextern int64_t mk_os_steady_ms(void);\n\
+                          int main(void) { return mk_os_steady_ms() < 0; }\n";
+            crate::recipe::build(source, &runtime, out)
+        };
+        let stage = Stage::new(&std::env::temp_dir()).unwrap();
+        let artifact = build(&headers, &stage.0.join("valid")).unwrap();
+        assert!(artifact.path.is_file());
+
+        // Keep the physical files intact. Only change the inventory bound to the recipe.
+        let refuse = |headers: &[UnitHeaders], message: &str| {
+            let out = stage.0.join("rejected");
+            let errors = build(headers, &out).unwrap_err();
+            assert!(
+                errors
+                    .iter()
+                    .any(|d| d.code == BUILD && d.message == message),
+                "{errors:?}"
+            );
+            assert!(fs::read_dir(out).unwrap().next().is_none());
+        };
+        let host = units.iter().position(|u| u.source == "host.c").unwrap();
+        let (name, hash) = headers[host].logical.pop_first().unwrap();
+        refuse(&headers, "Linux runtime header identity changed");
+        headers[host].logical.insert(name, hash);
+        headers[host]
+            .logical
+            .insert("musl-include/unused.h".into(), hash);
+        refuse(&headers, "Linux runtime read a different set of headers");
+    }
 }

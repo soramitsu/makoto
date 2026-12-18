@@ -4,6 +4,7 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -86,6 +87,75 @@ class CheckoutTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "independent"):
             checkout.checkout(self.root, "byteorder", self.pin, False)
         self.assertTrue(destination.is_symlink())
+
+    def test_linked_digest_includes_auxiliary_files_package_names_and_modes(self):
+        folder = self.root / "client"
+        folder.mkdir()
+        (folder / "src").mkdir()
+        (folder / "src/main.mkt").write_bytes(b"fn main() {}")
+        auxiliary = folder / "README.md"
+        auxiliary.write_bytes(b"usage")
+        auxiliary.chmod(0o755)
+        initial = checkout.exported_digests(self.root, ["client"])
+        checksum = checkout.closure_digest(initial)
+        self.assertNotEqual(checksum, checkout.closure_digest({"peer": initial["client"]}))
+        checkout.git(folder, "init", "--object-format=sha1")
+        checkout.git(folder, "add", "--force", ".")
+        self.assertEqual(checkout.source_digest(folder), initial["client"])
+        with self.assertRaisesRegex(ValueError, "unexpected packages"):
+            checkout.exported_digests(self.root, ["client", "absent"])
+        with self.assertRaisesRegex(ValueError, "unexpected entry"):
+            checkout.exported_digests(self.root, ["client"])
+        shutil.rmtree(folder / ".git")
+        auxiliary.chmod(0o644)
+        self.assertNotEqual(initial, checkout.exported_digests(self.root, ["client"]))
+        auxiliary.chmod(0o755)
+        auxiliary.write_bytes(b"changed")
+        self.assertNotEqual(initial, checkout.exported_digests(self.root, ["client"]))
+        auxiliary.unlink()
+        auxiliary.symlink_to("src/main.mkt")
+        with self.assertRaisesRegex(ValueError, "unexpected entry"):
+            checkout.exported_digests(self.root, ["client"])
+
+    def test_linked_services_are_root_scoped_and_fail_before_publication(self):
+        root = Path(__file__).resolve().parent
+        packages = checkout.load_sources(root)
+        patches = checkout.release_patches(root, packages, services=True)
+        linked = tomllib.loads((root / "sources.toml").read_text())["linked_services"]
+        host = root / "studies/host-callers"
+        self.assertEqual(linked.keys(), tomllib.loads((host / "sources.toml").read_text())["services"].keys())
+        combined = checkout.host_patches(root, packages, patches)
+        self.assertFalse(linked.keys() & patches.keys())
+        self.assertNotIn("norito", patches)
+        self.assertIn("norito", combined)
+        with self.assertRaisesRegex(ValueError, "replace"):
+            checkout.host_patches(root, packages, combined)
+        if any(not (root / name / ".git").exists() for name in [*combined, "simdutf8", "aead"]):
+            self.skipTest("populate the host caller closures to check their linked exports")
+
+        shared = {}
+        for name, count in (("iroha_config", 12), ("iroha", 38), ("iroha_p2p", 46)):
+            with self.subTest(name=name):
+                destination = self.root / name
+                exported = checkout.export_catalog(root, packages, patches, name, destination, services=True)
+                self.assertEqual(len(exported), count)
+                self.assertEqual(checkout.closure_digest(exported), linked[name])
+                self.assertFalse(any(destination.rglob(".git")))
+                for item, digest in exported.items():
+                    self.assertEqual(shared.setdefault(item, digest), digest, item)
+                toolchain = tomllib.loads((destination / name / "Kamotsu.toml").read_text())["toolchain"]
+                self.assertEqual(toolchain["makoto"], "0.2.0")
+                self.assertEqual(toolchain["proof_profile"], "makoto-linear/4")
+                self.assertTrue(any("#[contract_cases(" in path.read_text()
+                                    for path in destination.glob("*/src/*.mkt")))
+                with self.assertRaisesRegex(ValueError, "already exists"):
+                    checkout.export_catalog(root, packages, patches, name, destination, services=True)
+        self.assertEqual(len(shared), 54)
+        rejected = self.root / "rejected"
+        with patch.object(checkout, "closure_digest", return_value="0" * 64):
+            with self.assertRaisesRegex(ValueError, "linked services SHA-256 mismatch"):
+                checkout.export_catalog(root, packages, patches, "iroha_config", rejected, services=True)
+        self.assertFalse(rejected.exists())
 
     def test_release_export_binds_input_patch_and_result_without_touching_a_checkout(self):
         root = Path(checkout.__file__).resolve().parent

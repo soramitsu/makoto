@@ -15,7 +15,8 @@ HERE = Path(__file__).resolve().parent
 WORKSPACE = HERE.parents[3]
 sys.path[:0] = [str(WORKSPACE), str(HERE.parent)]
 from libraries.studies.qualification import isolated_env
-from report import read_export
+from report import CLOSED_TESTS, MODULAR, read_export
+from contracts import inventory as contract_inventory
 
 
 def compile_driver(work, name="trial"):
@@ -24,7 +25,8 @@ def compile_driver(work, name="trial"):
                     "-p", "kamotsu", "-p", "makoto-core", "-p", "makoto-interp", "-p", "ofuda", "-p", "ukehi",
                     "--target-dir", target], cwd=WORKSPACE, check=True)
     lib = target / "release"
-    binary = work / name
+    # The work directory can already contain a package named after the driver.
+    binary = lib / name
     args = ["rustc", "--edition=2021", "-Dwarnings", "-L", f"dependency={lib / 'deps'}"]
     for crate in ("kamotsu", "makoto_core", "makoto_interp", "ofuda", "ukehi"):
         args.extend(["--extern", f"{crate}={lib / ('lib' + crate + '.rlib')}"])
@@ -159,8 +161,8 @@ def regression_files(name, baseline):
     return [files[baseline]]
 
 
-def inspect(driver, directory, env, *, baseline=None, opened=None):
-    name, modules, tree, rows = read_export(directory)
+def inspect(driver, directory, env, *, baseline=None, opened=None, profile=MODULAR):
+    name, modules, tree, rows = read_export(directory, profile=profile)
     inventory = [tree]
     for key, row in rows.items():
         status = "proved" if row["replayed"] else "open"
@@ -177,7 +179,20 @@ def inspect(driver, directory, env, *, baseline=None, opened=None):
         opened.extend(open_inventory(name, modules, rows, lines))
         lines = [line for line in lines if not line.startswith("open goal\t")]
     print("\n".join(lines))
-    if baseline:
+    print(f"{name} proof profile {profile}")
+    contract = contract_inventory().get(name)
+    strengthened = contract and tree == contract["strengthened"] and profile == MODULAR
+    if baseline == "contracts" and not strengthened:
+        raise ValueError(f"Expected the strengthened /4 sources for {name}")
+    if strengthened and baseline:
+        # A zero-open inventory over the entire closure supersedes the
+        # scoped exceptions in the earlier trial reports.
+        if len(rows) != contract["total"]:
+            raise ValueError(f"Changed obligation count for {name}")
+        check_baseline(rows, lines, contract, linked=name != "iroha_config")
+        if name == "iroha_config":
+            subprocess.run([driver, directory / name, "--check-paths"], env=env, check=True)
+    elif baseline:
         scopes = []
         for filename in regression_files(name, baseline):
             try:
@@ -203,12 +218,16 @@ def inspect(driver, directory, env, *, baseline=None, opened=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("export", nargs="+", type=Path, help="trial directories with coverage.json")
+    parser.add_argument("--closed-tests", action="store_true",
+                        help=f"require {CLOSED_TESTS} on all trial exports (default {MODULAR})")
     parser.add_argument("--driver", type=Path, help="use a previously built trial.rs diagnostic")
     parser.add_argument("--open-goals", type=Path, metavar="FILE",
                         help="write all open goals with their Core item kinds and source locations as TSV")
     parser.add_argument("--check-paths", action="store_true",
                         help="only check the two configuration readers with zero scratch space")
     checks = parser.add_mutually_exclusive_group()
+    checks.add_argument("--modular-contracts", dest="baseline", action="store_const", const="contracts",
+                        help="require the strengthened /4 tree, ordered obligations and full coverage")
     checks.add_argument("--all-regressions", dest="baseline", action="store_const", const="all",
                         help="check all reviewed scopes applicable to each export in one pass")
     checks.add_argument("--config-regressions", dest="baseline", action="store_const", const="configuration",
@@ -228,7 +247,7 @@ def main():
     parser.add_argument("--require-complete", action="store_true",
                         help="fail on any open source goal or unmet package specification rule")
     args = parser.parse_args()
-    if args.check_paths and (args.require_complete or args.baseline or args.open_goals):
+    if args.check_paths and (args.require_complete or args.baseline or args.open_goals or args.closed_tests):
         parser.error("--check-paths does not measure proof coverage")
     with tempfile.TemporaryDirectory(prefix="makoto-host-study-") as tmp:
         work = Path(tmp).resolve()
@@ -245,8 +264,9 @@ def main():
                                env=env, check=True)
             return
         opened = [] if args.open_goals else None
+        profile = CLOSED_TESTS if args.closed_tests else MODULAR
         incomplete = [d.name for d in args.export
-                      if inspect(driver, d.resolve(), env, baseline=args.baseline, opened=opened)]
+                      if inspect(driver, d.resolve(), env, baseline=args.baseline, opened=opened, profile=profile)]
         if args.open_goals:
             with args.open_goals.open("w", encoding="utf-8", newline="") as output:
                 writer = csv.writer(output, delimiter="\t", lineterminator="\n")

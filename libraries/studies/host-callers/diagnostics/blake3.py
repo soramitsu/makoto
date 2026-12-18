@@ -88,9 +88,9 @@ def controls(tool, work, env):
             f"Review BLAKE3 wide consumer goal inventory and remaining assertions {pending ^ expected}")
     print(f"BLAKE3 wide consumer replayed {len(rows) - len(pending)}/{len(rows)} obligations", flush=True)
     path = work / "blake3/src/blake3.mkt"
-    original = path.read_text()
+    original = path.read_text(encoding="utf-8")
     for item, before, after, suffixes in CONTROLS:
-        path.write_text(edit(original, item, before, after))
+        path.write_bytes(edit(original, item, before, after).encode())
         prefix = f"blake3::{item}"
         proc = subprocess.run([tool, "--message-format", "json", "prove", "--native-proofs", "--item", prefix],
                               cwd=package, env=env, text=True, capture_output=True)
@@ -135,8 +135,9 @@ def main():
         env.setdefault("KAMOTSU_JOBS", "3")
         package = work / "harness"
         (package / "src").mkdir(parents=True)
-        (package / "Kamotsu.toml").write_text(MANIFEST)
-        (package / "src/main.mkt").write_text("fn main() uses time { let now = os_steady_ms(); }\n")
+        # TREE binds the exact source bytes, including LF on Windows.
+        (package / "Kamotsu.toml").write_bytes(MANIFEST.encode())
+        (package / "src/main.mkt").write_bytes(b"fn main() uses time { let now = os_steady_ms(); }\n")
         subprocess.run([driver, package, TREE], cwd=work, input=data, env=env, check=True)
         if args.controls:
             tool = work / "kamotsu"

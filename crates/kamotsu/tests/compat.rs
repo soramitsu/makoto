@@ -161,6 +161,23 @@ fn check_02_profile(rec: &Value) {
 }
 
 #[test]
+fn closed_test_comparison_requires_the_same_rules_on_both_sides() {
+    let source = "pub type Pair = (u8, bool);";
+    let pair = Pair::library_02("closed-test-compat", source, source);
+    for (dir, profile) in [(&pair.old, "makoto-linear/4"), (&pair.new, "makoto-linear/5")] {
+        edit(&dir.join("Kamotsu.toml"), "[toolchain]", &format!("[toolchain]\nproof_profile = '{profile}'"));
+    }
+    for (from, to) in [(&pair.old, &pair.new), (&pair.new, &pair.old)] {
+        let msg = verdict(&pair.run(from, to, &[], false), "unknown");
+        assert!(msg["open"][0]["reason"].as_str().unwrap().contains("different Ukehi rule versions"), "{msg}");
+    }
+    edit(&pair.old.join("Kamotsu.toml"), "makoto-linear/4", "makoto-linear/5");
+    let same = pair.checked("compatible");
+    assert_eq!(same["toolchain"]["saniwa_profile"], "makoto-linear/5");
+    assert_eq!(same["toolchain"]["ukehi_rules"], 3);
+}
+
+#[test]
 fn services_fees_tuple_examples_replay_and_export_loss_is_a_break() {
     let pair = Pair::empty("fees-compat");
     for dest in [&pair.old, &pair.new] {
@@ -964,4 +981,26 @@ fn a_parallelizable_loop_preserves_the_clients_sequential_source_policy() {
         assert_eq!(client.code, 0, "{}", client.summary());
     }
     pair.checked("compatible");
+}
+
+#[test]
+fn finite_contract_cases_may_be_extended_but_preserve_the_previous_guarantees() {
+    let body = "pub fn pick(x: u8) -> u8 { 7 }";
+    let old = r#"#[contract_cases("(2) => (7)")] pub fn pick(x: u8) -> u8 ensures result == 7;
+        example pick(2) admits 7; example pick(2) forbids 0;"#;
+    let more = old.replace("(2) => (7)", r#"(3) => (7)", "(2) => (7)"#);
+    let pair = Pair::library_02("more-cases", body, body);
+    pair.specs(old, &more);
+    pair.checked("compatible");
+    pair.specs(&more, old);
+    assert_eq!(pair.checked("incompatible")["break"]["rule"], "contract-cases");
+
+    let body = "pub fn pick(p: Pair) -> u8 { 7 }";
+    let pair = Pair::library_02("moved-field", body, body);
+    let before = r#"pub struct Pair { pub x: u8, pub y: u8 }
+        #[contract_cases("((1,2)) => (7)")] pub fn pick(p: Pair) -> u8 ensures result == 7;
+        example pick(Pair { x: 1, y: 2 }) admits 7;
+        example pick(Pair { x: 1, y: 2 }) forbids 0;"#;
+    pair.specs(before, &before.replace("x: u8, pub y", "y: u8, pub x"));
+    assert_eq!(pair.checked("incompatible")["break"]["rule"], "contract-case-layout");
 }

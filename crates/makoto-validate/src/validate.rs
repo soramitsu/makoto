@@ -844,7 +844,7 @@ impl<'p> V<'p> {
         if f.name.module != crate::build::INTRINSIC_MODULE {
             bad(self, "an intrinsic record lives in module `@builtin`".into());
         }
-        if !f.public || f.test || f.inline_always || f.partial || f.body.is_some() || !f.span.is_dummy() || !f.decreases.is_empty() {
+        if !f.public || f.test || f.inline_always || !f.contract_cases.is_empty() || f.partial || f.body.is_some() || !f.span.is_dummy() || !f.decreases.is_empty() {
             bad(self, "an intrinsic record is public, not a test, not inline, not partial, has no body, no `decreases` and `Span::DUMMY`".into());
         }
         if f.locals.len() != f.params.len() || f.params.iter().enumerate().any(|(j, prm)| prm.local.index() != j || prm.mode == ParamMode::Ghost) {

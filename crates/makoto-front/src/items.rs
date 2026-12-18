@@ -643,7 +643,22 @@ pub(crate) fn lower_fn(env: &mut Env, idx: usize) -> R<(Func, FnFacts)> {
     let charged = std::mem::take(&mut icx.charged);
     let locals = std::mem::take(&mut icx.locals);
     let params: Vec<Param> = sig.params.iter().enumerate().map(|(k, p)| Param { local: LocalId(k as u32), mode: p.mode }).collect();
+    let mut contract_cases = Vec::new();
+    for a in &head_src.item.attrs {
+        for case in &a.cases {
+            let Ok(text) = std::str::from_utf8(&case.bytes) else {
+                icx.env.err(codes::IMPL_SIGNATURE_MISMATCH, a.span, "contract cases require text");
+                return Err(());
+            };
+            contract_cases.push(text.to_string());
+        }
+    }
+    if head.body.is_none() && imp_src.item.attrs.iter().any(|a| !a.cases.is_empty()) {
+        icx.env.err(codes::IMPL_SIGNATURE_MISMATCH, imp_src.item.span, "put contract cases on the function declaration");
+        return Err(());
+    }
     let func = Func {
+        contract_cases,
         name: qname,
         public: sig.public,
         test: sig.test,

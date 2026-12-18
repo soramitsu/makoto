@@ -12,21 +12,23 @@ else:
     from check import compile_driver
 from libraries.studies.qualification import isolated_env, require
 from report import inventory
+from contracts import inventory as contract_inventory
 
 FIXTURE = "d45b87c6e4951de703764a64ad085e7305691573f37a26efb66f744365b8d844"
 
 
-def check_transcript(output):
+def check_transcript(output, *, strengthened=False):
     """Reject an older or partial driver even when its process exits successfully."""
+    linked, probes = (44372, 1524084) if strengthened else (41949, 1445108)
     expected = [
-        "8 linked tests and 24 examples passed (41949 checks held)",
+        f"8 linked tests and 24 examples passed ({linked} checks held)",
         "1160 instruction and cursor cases matched, including all truncations and one low-bit edit per byte",
         "217 compact amounts matched, including unrepresentable scales and redundant sign bytes",
         "660 quantity width and framing cases matched",
         "396 compact fields and 2772 enum tags matched, including cursor state, truncations and trailers",
         "794 route, context and fee acceptance decisions matched",
         "All 65,536 UUID version and variant pairs matched (1024 accepted), "
-        "1445108 dynamic checks held across the probes",
+        f"{probes} dynamic checks held across the probes",
     ]
     if output.splitlines() != expected:
         raise ValueError(f"Unexpected transfer comparison results\n{output}")
@@ -50,7 +52,7 @@ def main():
         driver = args.driver.resolve() if args.driver else compile_driver(work, "transfer")
         output = subprocess.check_output([driver, source / name, tree], cwd=work, input=vectors[0],
                                          env=isolated_env(work)).decode()
-        check_transcript(output)
+        check_transcript(output, strengthened=tree == contract_inventory()[name]["strengthened"])
         print(output, end="")
 
 

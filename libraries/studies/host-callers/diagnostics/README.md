@@ -15,6 +15,14 @@ optional `--driver FILE` takes an already built copy of [trial.rs](trial.rs).
 Pass `--require-complete` to fail when a report has open proof obligations
 or the package specification check has outstanding requirements.
 
+For the default [strengthened trials](../README.md#modular-contract-verification),
+use `--modular-contracts --require-complete`. The runner checks the exact
+source trees, ordered IDs and classes, the public function counts and the
+configuration suite against [the inventory](../contracts/inventory.json).
+`--all-regressions` recognizes those same trees automatically. To repeat
+an older probe that pins the previous source bytes, use `--original` in
+the export command. The scoped inventories below refer to that version.
+
 Add `--all-regressions` to check every applicable baseline after a single
 inventory regeneration per export. This checks the configuration baseline
 and both path refusals for `iroha_config`. For each caller it checks records,
@@ -102,9 +110,11 @@ Closing a recorded gap is allowed.
 `--require-complete` remains the gate for zero gaps.
 
 The [controls](controls.py) change one reader guard, policy boundary,
-default, quantity decision or original numeric frame assertion at a time
-in a temporary copy. All 22 edits must retain the ordered obligation IDs
-and classes. They reopen 25 goals. Eight false expectations check the
+default, quantity decision or original assertion at a time in a temporary
+copy. All 26 edits must retain the ordered obligation IDs and classes.
+They reopen 29 goals. Three reversed assertions check the decimal scale,
+output length and bytes. Reversing the invalid RS16 marker result must
+preserve all three earlier gaps in the same test. Eight edits check the
 outer frame assertions individually, including the two formerly open
 claims whose IDs moved after insertion of proof steps.
 The leading-zero, digit and invalid-comparison edits each reopen two
@@ -142,9 +152,9 @@ item outside the executed test list. Every test and example must run
 successfully within the default limits. Failed, unknown or ill-defined
 checks, unexplored ghost branches and dropped records all fail the run.
 
-The Apple ARM64 trial ran 98 tests and 348 examples in 43,524,766 steps.
-The interpreter recorded 4,403,732 held checks. The 22 test bodies
-containing the 42 open assertions accounted for 779,830 of these checks.
+The Apple ARM64 trial ran 98 tests and 348 examples in 43,529,383 steps.
+The interpreter recorded 8,013,433 held checks. The 17 test bodies
+containing the 32 open assertions accounted for 905,826 of these checks.
 These counts include dynamic checks of contracts, invariants and other
 obligations throughout the callees. A passing test can take just one
 branch of an assertion's proof context. The native proof obligations

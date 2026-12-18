@@ -178,7 +178,7 @@ def verify(program, env):
             raise ValueError(f"Unexpected response to {wire!r}, exit code {proc.returncode}")
     print(f"Matched {total} overlays in {len(cases)} scenarios covering all {len(seen)} issue classes.")
     print(f"Rejected {len(fields(Row))} altered result fields and {len(malformed)} malformed driver inputs.")
-    print("All six original tests passed at runtime, including 13 open assertions and the network ID case.")
+    print("All six original tests passed at runtime, including the 13 previously open assertions and the network ID case.")
 
 
 def main():

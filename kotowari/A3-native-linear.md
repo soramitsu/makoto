@@ -1124,3 +1124,146 @@ at every other key. The verifier reconstructs the comparison from the
 original obligation before checking the arithmetic witness for truth.
 Unsupported shapes, missing premises, duplicate binders and exhausted
 bounds leave this rule unavailable.
+
+### Finite function contracts
+
+Under rules 2 a total, non-generic free function may declare a finite
+set of equations on its head. For a separate specification, put the
+attribute on the declaration. For example,
+
+```makoto
+#[contract_cases("(0) => ((),1)", "(1) => ((),2)")]
+fn advance(x: &mut u8) {
+    if x < 2 { x = x + 1; }
+}
+```
+
+The left tuple fixes **every** executable input in formal parameter order,
+including the entry values of shared and exclusive references. The right
+tuple fixes the result (including `()` for unit), followed by all exclusive
+reference exit values in formal parameter order. The implication applies
+when the ordinary preconditions and its input equations hold. Inputs
+outside that set retain the ordinary contract. Adding an equation is a
+strengthening. Removing one, changing its conclusion or rearranging the
+positional layout of a participating record or enum breaks compatibility.
+
+Each equation uses a single ASCII ` => ` separator. Values use canonical
+decimal integers in range, `true`, `false`, `()`, `None`, `Some(v)`,
+records in field order `(a,b)`, zero-based enum ordinals `#k` or
+`#k(a,b)`, and lists `[a,b]`. A singleton tuple has no trailing comma.
+Equal consecutive list elements form one maximal run `x;n` if `n > 1`.
+Inputs are decoded using the exact formal types and re-encoded. Results
+are compared to the canonical encoding of the typed outputs. Duplicates,
+malformed data and false equations fail generation even for unused cases.
+
+Ukehi checks each equation on the validated Core in isolation, before
+caller reasoning. No partial function, intrinsic, test, effect, scratch
+argument, spawn or lock may occur in that call closure. The function
+takes no ghost parameters. Each case has the deterministic interpreter
+limits in `makoto-interp/src/normalization.rs` and shares a budget of
+500,000,000 steps across the program. Ordinary safety, termination,
+precondition and postcondition obligations remain. An equation supplies
+no assumption to the proof of its own function.
+
+For an eligible nullary test (`6.1), propagate exact values through local
+operations. Resolve a call only by matching **its declared input tuple**,
+binding its result and applying ordinary mutable write-back. Never enter a
+callee frame in this transfer. Ignore assertion propositions during
+transfer. A missing equation, stuck execution or exhausted transfer drops
+the entire refinement. The bounds are 2,000,000 steps, 65,536 calls,
+4,096 states per assertion and 2,000,000 projected value nodes per caller.
+
+At a direct assertion add the disjunction of the reached states, each
+projected to equalities for the current SSA versions of the locals used
+by the assertion. A completed transfer with at least one call and no
+visit to the site gives the empty disjunction, false. A loop exit
+cannot stand in for earlier iterations. Keep the original assertion and
+its other premises. The verifier derives the disjunction from source,
+never from evidence.
+
+`makoto-linear/4-finite-contracts/1` identifies the prepared proof when
+the positive hypothesis suffices. Split its disjunction, bind the
+distinct outer variables in each conjunction to typed ground values
+and reduce the original proposition under **each** environment with
+the bounded evaluator for admitted definitions. Only success on every
+alternative prepares `True`. Replay its ordinary linear certificate.
+The checker rejects a changed selector or missing `prepared` flag for
+this preparation. If reduction is unavailable, the normal portfolio
+can still try the implication. No case data, execution trace or expected
+assertion result is accepted from the proof object.
+
+## 6. Closed test assertions
+
+`makoto-linear/5` is an explicit Makoto 0.2 root profile with Ukehi rules
+3, kernel version `5` and portfolio `linear-elimination/5`. An existing
+recognized modular lock keeps the modular profile. Neither an imported
+manifest nor a supplied certificate alone can select closed tests. Verification
+uses the presented profile and the source root independently of local
+producer preferences. The default and the meanings of profiles 3 and 4 stay
+unchanged. Switching between the modular and closed-test rules requires a
+full proof before replacing a lock by a partial update.
+
+### 6.1. Eligibility and identity
+
+Use the [Core scan](../crates/makoto-core/src/closed_test.rs) on the
+validated program. The entry is a parameterless `#[test]` returning unit,
+with no preconditions, ghost locals or ghost statements other than direct
+assertions. Ordinary branches and loops can contain direct assertions. Scan
+the whole static call closure, including untaken branches. Require total,
+effect-free functions with Core bodies, no intrinsic calls (including pure
+host operations), scratch arguments, spawns, locks or calls back to the
+entry. Helpers keep all their modular obligations. Their erasable proofs do
+not participate in reduction.
+
+[Ukehi](../crates/ukehi/src/closed_test.rs) assigns each eligible assertion
+its original obligation ID and the single canonical statement specified
+in [chapter 04 §10](04-verification.md#10-closed-test-assertions-under-rules-3-02-opt-in).
+Encode it as the canonical JSON below, with `M` replaced by the full
+rules-2 statement string, `P` by the linked Core digest and `I` by the
+obligation ID. The producers cannot choose the set of eligible sites.
+
+```json
+{"or":[{"modular":"M"},{"all_assert_visits":{"core":"P","obligation":"I"}}],"profile":"makoto-linear/5"}
+```
+
+Use the A1 §9 goal digest with rule number 3 for this statement. All
+other statements keep rule number 2 and their original goal digests. The
+package base binds the resulting complete ordered list. Proof coverage
+also records `modular_goal_digest` at every eligible site, independent of
+which disjunct succeeds. The Lean rendering of the first disjunct remains
+separate from this native statement.
+
+### 6.2. Evidence and replay
+
+First try the entire profile-4 modular search on the original implication.
+The arithmetic checker, preparation selectors and weight schema in §5
+apply unchanged to that disjunct. The certificate binds the actual package
+base, obligation ID and goal digest, including the new statement where
+applicable. A reduction is a separate top-level receipt with exactly the
+following fields, canonical UTF-8 JSON, and the same 1 MiB size limit.
+
+| Field | Required value |
+| --- | --- |
+| `profile` | `makoto-linear/5` |
+| `translation` | `closed_test` |
+| `base`, `id`, `goal` | The regenerated base, obligation ID and goal digest |
+| `test_reduction` | An object with exactly `steps` and `visits`, both unsigned 64-bit integers |
+
+The [verifier](../crates/kamotsu/src/native_proof/closed_test.rs) checks
+eligibility, canonical bytes and bindings, then independently
+[reduces the test](../crates/makoto-interp/src/normalization.rs) from
+empty entry. It checks all direct assertions, requiring strict true on
+every visit, including repeated loop visits. It requires normal completion
+and compares the complete statement count and the selected site's visit
+count with the receipt. No receipt supplies code, inputs, step limits,
+branch choices, projected values or a verdict. One verifier may reuse the
+complete result for several sites in the same test and regenerated program.
+The producer has a separate evaluation cache.
+
+Allow 100,000,000 executable steps, call depth 2,000, no workspace or
+output, and 2,000,000 steps and depth 1,000 per specification evaluation.
+An unsupported operation, allocation, fault, false or unknown assertion,
+or exhausted bound makes this proof route unavailable. Dynamic test
+reports and truncated diagnostic records confer no proof. The reduction
+cannot serve as a premise, arithmetic component or proof of a callee
+contract, safety check, loop invariant or declaration example.

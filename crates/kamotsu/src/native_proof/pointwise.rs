@@ -279,6 +279,7 @@ fn main() {}
             .position(|o| o.id.ends_with(".invariant_preserved.2"))
             .unwrap();
         let generated = crate::prove::Generated {
+            closed_tests: None,
             obligations,
             bundle,
             store: Default::default(),

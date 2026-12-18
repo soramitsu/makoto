@@ -70,17 +70,15 @@ theorem {name} : StableRange parsed live {cut} lookupFrame {first} {size} := by
     return code, names
 
 
-def prove_stable(directory, pool, module, arch, frames, links):
+def stable_sources(module, arch, frames, links):
     cut = CUT[arch]
-    code = f"import {module}Parsed\nimport ReadExecution\nimport Terminal\n" + prelude(module)
-    code += terminal.terminal_source(arch, frames, links)
-    if refine.compile_module(directory, module + "Terminals", code):
-        raise ValueError(f"unexpected exit proof output for {module}")
-
-    def render(_, size, start, rows):
-        return stable_part(module, cut, start, rows)
-
-    parts, names = writers.replay_parts(directory, pool, module + "Stable", links, render)
+    terminals = f"import {module}Parsed\nimport ReadExecution\nimport Terminal\n" + prelude(module)
+    terminals += terminal.terminal_source(arch, frames, links)
+    parts, names = {}, []
+    for start in range(0, len(links), writers.PART):
+        part, ranges = stable_part(module, cut, start, links[start:start + writers.PART])
+        parts[f"{module}StablePart{start}"] = part
+        names.extend(ranges)
     imports = "".join(f"import {name}\n" for name in parts)
     code = imports + prelude(module) + f"""
 theorem stable_graph : StableRange parsed live {cut} lookupFrame 0 {len(links)} :=
@@ -88,6 +86,22 @@ theorem stable_graph : StableRange parsed live {cut} lookupFrame 0 {len(links)} 
 
 #print axioms stable_graph
 """
+    return terminals, parts, code
+
+
+def compile_parts(directory, pool, parts):
+    def check(name):
+        if refine.compile_module(directory, name, parts[name]):
+            raise ValueError(f"unexpected proof output for {name}")
+
+    list(pool.map(check, parts))
+
+
+def prove_stable(directory, pool, module, arch, frames, links):
+    terminals, parts, code = stable_sources(module, arch, frames, links)
+    if refine.compile_module(directory, module + "Terminals", terminals):
+        raise ValueError(f"unexpected exit proof output for {module}")
+    compile_parts(directory, pool, parts)
     if refine.compile_module(directory, module + "Stable", code) != [refine.axioms(qualified(module, "stable_graph"))]:
         raise ValueError(f"unexpected stack independence proof dependencies for {module}")
 
@@ -161,21 +175,21 @@ theorem all_arrivals (a : ReadEvent) {second} (good : a.value 23 ≠ none) {cond
     {sig} := by{body}"""
 
 
-def prove_arrivals(directory, pool, module, case, arch):
+def arrival_sources(module, case, arch):
     cut = CUT[arch]
-
-    def check(paths):
-        a, b = paths
-        if refine.compile_module(directory, module + a + b, arrival(module, case, cut, a, b)):
-            raise ValueError(f"unexpected prefix proof output for {module} {a} {b}")
-
     seconds = ("Fatal",) if case == "pair_second_read" else PATHS
-    list(pool.map(check, [(a, b) for a in PATHS for b in seconds]))
-    if refine.compile_module(directory, module + "Arrivals", arrival_join(module, case, cut)):
+    parts = {module + a + b: arrival(module, case, cut, a, b) for a in PATHS for b in seconds}
+    return parts, arrival_join(module, case, cut)
+
+
+def prove_arrivals(directory, pool, module, case, arch):
+    parts, code = arrival_sources(module, case, arch)
+    compile_parts(directory, pool, parts)
+    if refine.compile_module(directory, module + "Arrivals", code):
         raise ValueError(f"unexpected prefix coverage output for {module}")
 
 
-def conclude(directory, case, module, size):
+def conclusion(case, module, size):
     if case == "pair_second_read":
         title = case + "_fatal"
         events = "(a : ReadEvent) (e : Fin (2^32))"
@@ -205,6 +219,11 @@ theorem {title} (cfg : Scenario) {events} (tail : List Input)
 
 #print axioms {title}
 """
+    return title, code
+
+
+def conclude(directory, case, module, size):
+    title, code = conclusion(case, module, size)
     if refine.compile_module(directory, module + "All", code) != [refine.axioms(qualified(module, title))]:
         raise ValueError(f"unexpected pair control dependencies for {case}")
     return title
@@ -235,15 +254,13 @@ def prove(directory, pool, arch, binary, graphs):
     return controls
 
 
-def verify_cases(directory, controls):
-    if refine.compile_module(directory, "PairCoverage", writers.source("PairCoverage")):
-        raise ValueError("unexpected proof output from PairCoverage")
+def coverage_source(controls):
     imports = "import PairCoverage\nimport PairNonfatal\nimport PairFirstReadFatal\n"
     imports += "".join(f"import {scope(case)}All\n" for case in FAILURES)
     proofs = ["@" + qualified(scope(case), controls[case])
               for case in ("pair", "pair_first_read", "pair_second_read", "pair_first_alloc", "pair_second_alloc")]
     cases = "\n    ".join(proofs)
-    code = imports + refine.PRELUDE + f"""
+    return imports + refine.PRELUDE + f"""
 theorem pair_all (cfg : Scenario) (a b : ReadEvent) (tail : List Input) :
     Checks program {{cfg with input := a.input :: b.input :: tail}} (pairObservation cfg a b) :=
   pair_controls (file := program)
@@ -252,6 +269,32 @@ theorem pair_all (cfg : Scenario) (a b : ReadEvent) (tail : List Input) :
 
 #print axioms pair_all
 """
+
+
+def verify_cases(directory, controls):
+    if refine.compile_module(directory, "PairCoverage", writers.source("PairCoverage")):
+        raise ValueError("unexpected proof output from PairCoverage")
+    code = coverage_source(controls)
     if refine.compile_module(directory, "PairAll", code) != [refine.axioms("pair_all")]:
         raise ValueError("unexpected combined pair proof dependencies")
     controls["pair_all"] = "pair_all"
+
+
+def control_sources(arch, binary, graphs, first_read):
+    """Reconstruct every pair failure proof from the PE and response tables."""
+    sources = {}
+    controls = {"pair": "pair_normal", "pair_first_read": first_read}
+    for case in FAILURES:
+        frames, links = graphs[case]
+        module = scope(case)
+        sources[module + "Parsed"] = parsed_source(module, arch, binary)
+        terminals, parts, stable = stable_sources(module, arch, frames, links)
+        sources[module + "Terminals"] = terminals
+        sources.update(parts)
+        sources[module + "Stable"] = stable
+        prefixes, arrivals = arrival_sources(module, case, arch)
+        sources.update(prefixes)
+        sources[module + "Arrivals"] = arrivals
+        controls[case], sources[module + "All"] = conclusion(case, module, len(links))
+    sources["PairAll"] = coverage_source(controls)
+    return sources

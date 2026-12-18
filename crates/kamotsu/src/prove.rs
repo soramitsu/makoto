@@ -26,6 +26,7 @@ use ukehi::{LeanBundle, Obligation, Obligations, OpenReason, ProofStore, ScriptS
 /// Lean text with digests, and the package's proof scripts checked against the list.
 #[derive(Clone, Debug)]
 pub struct Generated {
+    pub(crate) closed_tests: Option<std::sync::Arc<crate::native_proof::ClosedTests>>,
     pub obligations: Obligations,
     pub bundle: LeanBundle,
     pub store: ProofStore,
@@ -76,7 +77,7 @@ impl Generated {
 /// Enumerate obligations, emit the trusted definitions and goals, and index the proof
 /// scripts (duplicates, orphans and misfiled entries are errors).
 pub fn generate(pkg: &Package) -> Result<Generated, Diagnostics> {
-    let mut generated = generate_goals(pkg)?;
+    let mut generated = generate_modular_goals(pkg)?;
     load_scripts(pkg, &mut generated, false)?;
     Ok(generated)
 }
@@ -91,6 +92,15 @@ fn to_diagnostics(items: Vec<Diagnostic>) -> Diagnostics {
 
 /// Regenerate proof goals independently of any handwritten producer input.
 pub fn generate_goals(pkg: &Package) -> Result<Generated, Diagnostics> {
+    let mut g = generate_modular_goals(pkg)?;
+    if crate::proof_profile::Profile::closed_tests(&pkg.snapshot, &pkg.manifest) {
+        crate::native_proof::ClosedTests::bind(&mut g, pkg.program())?;
+    }
+    Ok(g)
+}
+
+/// The original modular propositions, also used by the Lean backend.
+pub fn generate_modular_goals(pkg: &Package) -> Result<Generated, Diagnostics> {
     let program = pkg.program();
     let obligations = ukehi::enumerate_with(program, pkg.rules()).map_err(to_diagnostics)?;
     let bundle = ukehi::emit_with_jobs(program, &obligations, default_jobs()).map_err(to_diagnostics)?;
@@ -102,7 +112,7 @@ pub fn generate_goals(pkg: &Package) -> Result<Generated, Diagnostics> {
         return Err(d);
     }
     let spec_fns = program.spec_fns.iter().map(SpecFnSite::from).collect();
-    Ok(Generated { obligations, bundle, store: ProofStore::default(), spec_fns })
+    Ok(Generated { closed_tests: None, obligations, bundle, store: ProofStore::default(), spec_fns })
 }
 
 /// Ordinary compilation may use scripts left over from an earlier revision as search hints.

@@ -14,6 +14,7 @@ from pathlib import Path
 
 import local_ref
 import mixes
+import paired_stats
 import room_chain
 import room_controls
 import driver
@@ -102,6 +103,7 @@ def check(base, folder, *, fixture=None, references=REFERENCES,
     require(rust_body(base / "measure") == chain_code["original"], "changed primary Rust loop")
     missed = [] if primary["faster"] else ["primary"]
     seen = set()
+    blocks = set()
     cpus = set()
     results = {}
 
@@ -112,6 +114,7 @@ def check(base, folder, *, fixture=None, references=REFERENCES,
         return value
 
     register(base)
+    paired_stats.read_blocks(base / "trials.csv", meta["samples"], seen=blocks)
     for name, control in references.items():
         root = folder / "comparisons" / name
         candidate = replace(fixture, reference=control)
@@ -120,7 +123,7 @@ def check(base, folder, *, fixture=None, references=REFERENCES,
         comparisons = {}
         for trial in room_chain.RUNS:
             path = root / trial
-            ratios, samples = mixes.replay(path, body, candidate)
+            ratios, samples = mixes.replay(path, body, candidate, seen=blocks)
             spec = load(path)
             require(samples == meta["samples"] and spec["versions"] == meta["versions"]
                     and spec["platform"] == meta["platform"], "different timing environment")
@@ -134,7 +137,7 @@ def check(base, folder, *, fixture=None, references=REFERENCES,
                 "missed": losses, "ratios": ratios,
             }
         chain = root / "chain"
-        chained = room_chain.check(base, chain, fixture=candidate)
+        chained = room_chain.check(base, chain, fixture=candidate, seen=blocks)
         cpus.add(chained["cpu"])
         require(rust_body(chain / "measure") == chain_code[name], "different Rust chain loop")
         for trial, row in chained["trials"].items():

@@ -151,7 +151,60 @@ stack initialization, call returns, saved registers and all frees. Other
 layouts, unvisited instructions, host failures and arbitrary input
 programs remain outside this qualification.
 
+## Linked wide division helpers
+
+The [Darwin replay](../formal/native/wide_division_arm.py) checks two linked
+test libraries, including all 202 unsigned and 218 signed instructions.
+The [word equations](../formal/lean/audit/WideDivisionArm.lean) cover the
+operand tests, both correction steps, sign conversion and both stored
+results. Lean checks the decoded path expressions and their mathematical
+results. The Python decoder, transfer semantics, ABI and memory layout
+remain trusted. The signed fault theorem assumes the caller applies the
+specified check. Neither a general compiler proof nor a timing guarantee
+follows from this audit.
+
 ## NiuePay reconciliation benchmark
+
+The [residual audit](../formal/native/reconciliation/README.md#residual-credit)
+uses the same 989-word extent as payment-first, with seven changed
+instructions. [Lean](../formal/native/reconciliation/ResidualLinked.lean)
+now supplies the entry, mixed, regular and checked equations for this
+projection. It relates the linked walk to the typed residual Core, first
+failure and bounded chunk semantics. The scalar projections cover 378
+distinct words including shared exits. The sample occupies 578 and the
+frame, pointer loads and return account for the other 33. They use
+separate representations.
+
+The [byte proof](../formal/native/reconciliation/ResidualBytes.lean)
+derives the typed reads from initialized backing bytes and interval bounds.
+The [frame proof](../formal/native/reconciliation/ResidualFrame.lean)
+checks restoration of X19 through X30 and the low 64 bits of V8 through V15,
+given that the saved area survives the interior. The combined stack bound
+for the measured caller remains 880 bytes. The live register and stack
+mapping at each cut, instruction semantics, typed projections, external ABI
+and physical separation remain trusted. The [task list](native-proof-tasks.md#residual-credit-and-compiled-batch-agreement-on-2026-12-17)
+gives replay commands and open work.
+
+The [payment-first run](native-proof-tasks.md#payment-first-reconciliation-on-2026-12-17)
+adds the third kernel under this restricted model. Its 989 ARM64 words
+have 60 local paths. The [Core audit](../formal/native/reconciliation/adaptive_core.py)
+also checks the five fast-row functions against the row equation for
+each of the three builds, under five one-addition bounds. The subsequent
+[batch proof](../formal/native/reconciliation/AdaptiveBatch.lean)
+establishes those bounds at every fast call for all four typed projections.
+
+The [adaptive audit](../formal/native/reconciliation/README.md#adaptive-and-valid-first)
+links the two guarded builds to their source releases, regenerated C,
+mapped sections and measured callers. It checks all 1,001 and 1,008 batch
+words under a restricted ARM64 model. The selector and 125 local scalar
+path proofs use a Python circuit translation. A separate Lean proof
+composes the four path equations over the earlier Delta model. These
+equations remain hypotheses in Lean. The trusted boundary includes the
+instruction lift, the circuit encoding and its correspondence to those
+hypotheses. The new loops do not inherit the older Lean instruction
+decoder proofs below. The maximum combined modeled stack for the new
+valid-first caller is 880 bytes, including the adapter and the batch.
+See [commands, coverage and open work](native-proof-tasks.md#niuepay-adaptive-kernels-and-wide-division-on-2026-12-17).
 
 The [batch audit](../formal/native/reconciliation/README.md) targets the
 retained benchmark executable. On the `7f2d9dfc` Darwin ARM64 build, the
@@ -388,6 +441,14 @@ pointers, including all eight first-failure positions. It reaches
 allocator starts 1,200 bytes below entry SP. The 1,088-byte cleanup
 bound applies after those helpers return. External stack use and
 allocator execution remain outside this separate replay.
+
+The [reservation extension](../formal/native/reconciliation/README.md#reservation-proofs-for-the-bounded-caller)
+checks the successful header transfer and the first null allocation
+for arbitrary valid address ranges. The combined proof inventory
+covers 208 Lean modules and 838 dependency reports. Full helper
+execution, the allocator and loader, provenance and independent
+ISA correspondence remain open. This work uses the same local
+relink and adds no signed release or timing result.
 
 ## Optimized signed release
 

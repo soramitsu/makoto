@@ -1,7 +1,7 @@
 //! Harae (祓): the Makoto linter (`kotowari/05-toolchain.md` §9, `kotowari/02-specification.md`
 //! §10.4). Untrusted at every stage: a lint never changes what is proved or built.
 //!
-//! [`lint`] runs every lint over the validated Core program and, for the syntactic lints,
+//! [`lint`] runs the default lints over the validated Core program and, for the syntactic lints,
 //! over the token streams of the `.mkt` sources. Every finding is a warning with a stable
 //! code; the result is sorted by file, position and code.
 //!
@@ -13,6 +13,7 @@
 //! | `H0004` | an unused variable or parameter (names starting with `_` are exempt) |
 //! | `H0005` | a `uses` clause wider than needed: an effect declared but charged by no call |
 //! | `H0006` | a public executable function without a positive example, or without a negative example although its outcome carrier is not a singleton |
+//! | `H0007` | opt-in: division or remainder in an executable Core body |
 
 use makoto_base::{Diagnostic, FileId, Span};
 use makoto_core::*;
@@ -25,6 +26,7 @@ pub const ASSUMPTION: &str = "H0003";
 pub const UNUSED: &str = "H0004";
 pub const WIDE_USES: &str = "H0005";
 pub const MISSING_EXAMPLES: &str = "H0006";
+pub const RUNTIME_DIVISION: &str = "H0007";
 
 /// One `.mkt` source, numbered as in the program's source map.
 #[derive(Clone, Copy, Debug)]
@@ -33,8 +35,15 @@ pub struct Source<'a> {
     pub text: &'a str,
 }
 
-/// Every lint, sorted by file, position and code.
+/// Default lints, sorted by file, position and code.
 pub fn lint(p: &Program, sources: &[Source]) -> Vec<Diagnostic> {
+    lint_with_options(p, sources, false)
+}
+
+/// Optionally flag every executable `/` and `%` in the linked program, including
+/// operations on constants and in unused functions. This checks Core operators
+/// only. It does not establish constant-time execution.
+pub fn lint_with_options(p: &Program, sources: &[Source], deny_division: bool) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     for s in sources {
         assumptions(s, &mut out);
@@ -43,6 +52,9 @@ pub fn lint(p: &Program, sources: &[Source]) -> Vec<Diagnostic> {
         contradictory(&f.name, &f.requires, f.span, &mut out);
         unused(&f.name, f, &mut out);
         wide_uses(p, f, &mut out);
+        if deny_division {
+            runtime_division(f, &mut out);
+        }
         if f.public && !f.test {
             if !f.ensures.iter().any(|c| c.origin != ClauseOrigin::Refinement) {
                 out.push(Diagnostic::warning(PUBLIC_WITHOUT_ENSURES, f.span, format!("public function `{}` has no `ensures` clause", f.name)).with_note("its callers can rely on nothing about its result or its `&mut` referents"));
@@ -311,33 +323,51 @@ fn ghost_uses(g: &GhostKind, used: &mut BTreeSet<LocalId>) {
     }
 }
 
+fn visit_block(block: &[Stmt], visit: &mut dyn FnMut(&Stmt)) {
+    for s in block {
+        visit(s);
+        match &s.kind {
+            StmtKind::If { then_block, else_block, .. } => {
+                visit_block(then_block, visit);
+                visit_block(else_block, visit);
+            }
+            StmtKind::Switch { arms, .. } => arms.iter().for_each(|a| visit_block(&a.body, visit)),
+            StmtKind::While { head, body, .. } => {
+                visit_block(head, visit);
+                visit_block(body, visit);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `H0007`. Core operands are atomic. All executable arithmetic is bound by a let.
+fn runtime_division(f: &Func, out: &mut Vec<Diagnostic>) {
+    let Some(body) = &f.body else { return };
+    visit_block(body, &mut |s| {
+        let StmtKind::Let { rv: Rvalue::Binary { op, .. }, .. } = &s.kind else { return };
+        let symbol = match op {
+            BinOp::Div => "/",
+            BinOp::Rem => "%",
+            _ => return,
+        };
+        out.push(Diagnostic::warning(RUNTIME_DIVISION, s.span, format!("executable `{symbol}` in `{}` is forbidden by --deny-division", f.name))
+            .with_note("division and remainder can take different amounts of time for different operands"));
+    });
+}
+
 /// The effects a function's calls charge: an intrinsic's effects, or a callee's declared
 /// effects (ch. 01 §5.2).
 pub fn charged(p: &Program, f: &Func) -> BTreeSet<Effect> {
     let mut out = BTreeSet::new();
-    fn walk(p: &Program, b: &[Stmt], out: &mut BTreeSet<Effect>) {
-        for s in b {
-            match &s.kind {
-                StmtKind::Call { callee: Callee::Fn(id), .. } => {
-                    if let Some(c) = p.fns.get(id.index()) {
-                        out.extend(c.effects.iter().copied());
-                    }
-                }
-                StmtKind::If { then_block, else_block, .. } => {
-                    walk(p, then_block, out);
-                    walk(p, else_block, out);
-                }
-                StmtKind::Switch { arms, .. } => arms.iter().for_each(|a| walk(p, &a.body, out)),
-                StmtKind::While { head, body, .. } => {
-                    walk(p, head, out);
-                    walk(p, body, out);
-                }
-                _ => {}
-            }
-        }
-    }
     if let Some(b) = &f.body {
-        walk(p, b, &mut out);
+        visit_block(b, &mut |s| {
+            if let StmtKind::Call { callee: Callee::Fn(id), .. } = &s.kind {
+                if let Some(c) = p.fns.get(id.index()) {
+                    out.extend(c.effects.iter().copied());
+                }
+            }
+        });
     }
     out
 }

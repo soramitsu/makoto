@@ -29,7 +29,7 @@ CHAIN_CODE = {
 }
 
 
-def measure(base, folder):
+def primary(base):
     fixture = delta.fixture(base)
     body = mixes.check_inputs(base, fixture)
     meta = grouped_runs.load(base)
@@ -37,6 +37,11 @@ def measure(base, folder):
     mixes.require(meta["thread_cpu"] and meta["samples"] % 4 == 0, "incomplete primary run")
     mixes.require(grouped_runs.rust_body(base / "measure") == CHAIN_CODE["original"],
                   "changed primary Rust loop")
+    return fixture, body, meta
+
+
+def measure(base, folder):
+    fixture, body, meta = primary(base)
     folder.mkdir()
     for key, reference in REFERENCES.items():
         (folder / "comparisons" / key).mkdir(parents=True)
@@ -69,7 +74,58 @@ def check(base, folder):
     return result
 
 
+def matched(base, folder, *, fresh=False):
+    """Two chains and seven independent mixes with the same deferred Rust algorithm."""
+    fixture, body, meta = primary(base)
+    option = replace(fixture, reference=REFERENCES["delta"])
+    samples = meta["samples"]
+    slices, chain = folder / "slices", folder / "chain"
+    if fresh:
+        folder.mkdir()
+    seen = set()
+    paired_stats.read_blocks(base / "trials.csv", samples, seen=seen)
+    trials = room_chain.check(base, chain, measure=fresh, fixture=option, seen=seen)
+    mixes.require(grouped_runs.rust_body(chain / "measure") == CHAIN_CODE["delta"],
+                  "changed matched Rust chain")
+    if fresh:
+        mixes.measure(base, slices, samples, body, option)
+    report, count = mixes.replay(slices, body, option, seen=seen)
+    info = grouped_runs.load(slices)
+    mixes.require(count == samples and info["cpu"] == trials["cpu"]
+                  and info["versions"] == meta["versions"] and info["platform"] == meta["platform"],
+                  "inconsistent matched measurement")
+    mixes.require(grouped_runs.rust_body(slices / "measure") == MIX_CODE["delta"],
+                  "changed matched Rust slices")
+    missed = [label for label, row in trials["trials"].items() if not row["faster"]]
+    missed.extend(mixes.slower_profiles(report, samples))
+    paths = {label: chain / label for label in room_chain.RUNS}
+    paths["slices"] = slices
+    return {"faster": not missed, "missed": missed, "samples": samples,
+            "chain": trials, "slices": report,
+            "paired": {key: paired_stats.analyze(path / "trials.csv", samples)
+                       for key, path in paths.items()}}
+
+
 def markdown(result):
+    if "slices" in result:
+        rows = [
+            "# Matched maintenance totals", "",
+            "Each comparison needs a favorable paired elapsed median and a strict majority "
+            "of Makoto wins. The two schedules retain their original ratio conventions.", "",
+            "| Trial | Paired elapsed median | Makoto wins | Passed |",
+            "| --- | ---: | ---: | --- |",
+        ]
+        def record(label, ratio, wins):
+            verdict = "no" if label in result["missed"] else "yes"
+            rows.append(f"| {label} | {ratio} | {wins}/{result['samples']} | {verdict} |")
+
+        for label in room_chain.RUNS:
+            wall = result["chain"]["trials"][label]["wall"]["rust_columns"]
+            record(label, f"{wall['median_paired_speedup']:.4f} Rust/Makoto", wall["wins"])
+        for label in mixes.MIXES:
+            wall = result["slices"][label]["wall"]
+            record(label, f"{wall['paired_median']:.4f} Makoto/Rust", wall["wins"])
+        return "\n".join(rows) + "\n\n#" + paired_stats.markdown(result["paired"])
     table = grouped_runs.markdown(result, title="Maintenance delta results", references=REFERENCES)
     intro = (
         "The delta control gives Rust the same delayed maintenance count and scheduled amount. "
@@ -90,12 +146,17 @@ if __name__ == "__main__":
     mode = p.add_mutually_exclusive_group(required=True)
     mode.add_argument("--out", type=Path)
     mode.add_argument("--replay", type=Path)
+    p.add_argument("--matched-only", action="store_true",
+                   help="compare only against the matched Rust loop in two chains and seven mixes")
     p.add_argument("--markdown", action="store_true")
     p.add_argument("--require-faster", action="store_true")
     args = p.parse_args()
-    if args.out:
-        measure(args.primary, args.out)
-    summary = check(args.primary, args.out or args.replay)
+    if args.matched_only:
+        summary = matched(args.primary, args.out or args.replay, fresh=args.out is not None)
+    else:
+        if args.out:
+            measure(args.primary, args.out)
+        summary = check(args.primary, args.out or args.replay)
     print(markdown(summary) if args.markdown else
           json.dumps(summary, indent=2, sort_keys=True, allow_nan=False) + "\n", end="")
     if args.require_faster and not summary["faster"]:

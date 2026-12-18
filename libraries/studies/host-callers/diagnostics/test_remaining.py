@@ -26,7 +26,8 @@ class Remaining(unittest.TestCase):
             (folder / "src").mkdir(parents=True)
             dep = '[dependencies]\ncodec = {path="../codec"}\n' if name == "iroha" else ""
             (folder / "Kamotsu.toml").write_text(
-                f'[package]\nname="{name}"\n[library]\nmodules=["{name}"]\n{dep}')
+                f'[package]\nname="{name}"\n[library]\nmodules=["{name}"]\n{dep}'
+                '[toolchain]\nmakoto = "0.2.0"\nproof_profile = "makoto-linear/4"\n')
             (folder / f"src/{name}.mkt").write_text("fn f() {\n}\n")
         self.rows = [
             ["iroha", "root", "function", "src/codec.mkt:2:1", "precondition",
@@ -108,6 +109,19 @@ class Remaining(unittest.TestCase):
         self.assertIn("(../trial%20%231/codec/src/codec.mkt#L2)", result)
         self.assertIn("| generated | 1 | 1 | 1 spec_wf | codec::g |", result)
         self.assertIn("#L1) | 1 | 1 | 1 assert | codec::f |", result)
+
+    def test_profiled_test_report_requires_matching_root_and_reports_its_profile(self):
+        self.render(self.rows)
+        profile = "makoto-linear/5"
+        with self.assertRaisesRegex(ValueError, "Expected makoto-linear/5"):
+            remaining.read_goals([self.export], self.table, profile=profile)
+        manifest = self.export / "iroha/Kamotsu.toml"
+        manifest.write_text(manifest.read_text().replace("makoto-linear/4", profile))
+        self.coverage.update(source_tree=inventory(self.export)[2], profile=profile)
+        self.coverage_path.write_text(json.dumps(self.coverage))
+        trials = remaining.read_goals([self.export], self.table, profile=profile)
+        text = "\n".join(remaining.markdown(trials, self.output, profile=profile))
+        self.assertIn("Proof profile `makoto-linear/5`", text)
 
     def test_only_the_ordered_complete_inventory_is_accepted(self):
         for rows in (self.rows[::-1], self.rows[:-1], self.rows + self.rows):

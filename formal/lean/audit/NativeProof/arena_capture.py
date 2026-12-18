@@ -209,9 +209,19 @@ def release_controls(directory, source, commands, sanitize):
     return len(edits)
 
 
-def observe(directory, rows, owners, commands, n, reuse, fields=False):
+def observe(directory, rows, owners, commands, n, reuse, fields=False, *, readback=False):
     data = "\n".join([str(n), *commands[:n]]) + "\n"
-    run = subprocess.run([directory / "observe"], cwd=directory, input=data.encode("ascii"), capture_output=True)
+    args = [directory / "observe"]
+    if readback:
+        # Give the child seekable, readable standard streams. pread leaves
+        # the stream offsets intact. Both files start empty for every run.
+        with tempfile.TemporaryFile(dir=directory) as out, tempfile.TemporaryFile(dir=directory) as err:
+            run = subprocess.run(args, cwd=directory, input=data.encode("ascii"), stdout=out, stderr=err)
+            out.seek(0)
+            err.seek(0)
+            run.stdout, run.stderr = out.read(), err.read()
+    else:
+        run = subprocess.run(args, cwd=directory, input=data.encode("ascii"), capture_output=True)
     require(run.returncode == 0, f"arena C run failed at prefix {n}, exit code {run.returncode}")
     local_stream.replies(run.stdout, rows[:n])
     expected = local_stream.owner_lines(owners, n)

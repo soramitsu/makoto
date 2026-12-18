@@ -153,17 +153,29 @@ def isolated_env(work):
     return env
 
 
-def qualify_export(tool, package, env, *, goals, cases, profile, capabilities, native, sanitize):
+def qualify_export(tool, package, env, *, goals, cases, profile, capabilities, native, sanitize,
+                   world=None, policy=None, case_counts=None, review_file=None):
     name, export = package.name, package.parent
 
     def run(*args):
-        proc = subprocess.run([tool, "--message-format", "json", *args], cwd=package, env=env,
+        current = env
+        if args[0] in ("verify", "proof-coverage"):
+            current = dict(env, KAMOTSU_EVIDENCE_CACHE="off")
+        proc = subprocess.run([tool, "--message-format", "json", *args], cwd=package, env=current,
                               capture_output=True, text=True)
         require(proc.returncode == 0, f"{name} {args}\n{proc.stdout[-1800:]}\n{proc.stderr[-600:]}")
         return [json.loads(line) for line in proc.stdout.splitlines() if line]
 
-    run("check")
-    flags = ["--world", "conformance/world.json"] if name in ("getrandom", "tungstenite") else []
+    checked = [row for row in run("check") if row["kind"] == "check"]
+    require(len(checked) == 1 and checked[0]["package"] == name, f"Missing check record for {name}")
+    if review_file is not None:
+        review = [row for row in run("review", "--write", review_file) if row["kind"] == "review"]
+        data = review_file.read_bytes()
+        digest = "sha256:" + hashlib.sha256(b"makoto.review.v1\0" + data).hexdigest()
+        require(len(review) == 1 and review[0]["subject"] == json.loads(data)
+                and review[0]["digest"] == checked[0]["review_digest"] == digest,
+                f"{name} review payload differs from the checked program")
+    flags = ["--world", world] if world else []
     modes = ["interpreter"]
     if native:
         flags.append("--native")
@@ -177,7 +189,11 @@ def qualify_export(tool, package, env, *, goals, cases, profile, capabilities, n
         records = [r for r in results if r["kind"] in ("test", "example") and r["mode"] == mode]
         names = {(r["kind"], r["name"]) for r in records}
         require(len(names) == len(records) == cases and (reference is None or reference == names),
-                f"{name} {mode} expected {cases} cases, got {names}")
+                f"{name} {mode} expected {cases} distinct matching cases, got {len(names)}")
+        if case_counts is not None:
+            counts = Counter(r["kind"] for r in records)
+            require((counts["test"], counts["example"]) == case_counts,
+                    f"{name} {mode} expected {case_counts} tests and examples, got {counts}")
         require(all(r["passed"] and not r.get("skipped") for r in records), f"{name} {mode} incomplete")
         reference = names
 
@@ -196,18 +212,28 @@ def qualify_export(tool, package, env, *, goals, cases, profile, capabilities, n
     run("build", "--release", "--unreviewed")
     artifact = package / "target/release" / name
     ofuda = artifact.with_suffix(".ofuda")
-    policy = package / ("conformance/Kotowari.toml" if name == "getrandom" else "Kotowari.toml")
-    flags = ["--policy", policy] if policy.is_file() else []
-    verified = run("verify", "--unreviewed", *flags, ofuda, artifact)
-    require(any(r["kind"] == "verify" and r["outcome"] == "accepted" for r in verified),
-            f"{name} independent verifier did not accept")
+    if policy is None:
+        policy = package / ("conformance/Kotowari.toml" if name == "getrandom" else "Kotowari.toml")
+    else:
+        require(policy.is_file(), f"{name} missing verification policy {policy}")
+
+    def verify():
+        flags = ["--policy", policy] if policy.is_file() else []
+        verified = run("verify", "--unreviewed", *flags, ofuda, artifact)
+        require(any(r["kind"] == "verify" and r["outcome"] == "accepted" for r in verified),
+                f"{name} independent verifier did not accept")
+
+    verify()
     receipt = json.loads(ofuda.read_bytes())
+    require(checked[0]["sources"] == receipt["sources"]["tree"] and checked[0]["core"] == receipt["core"],
+            f"{name} release differs from the checked sources or Core")
     check_release(name, coverage, receipt, goals, profile, capabilities)
     check_evidence(artifact.with_suffix(".evidence"), coverage, receipt)
     before = snapshot(package)
     (package / "target").rename(export / "first")
     run("build", "--release", "--locked", "--unreviewed")
     require(snapshot(package) == before, f"{name} locked rebuild changed the lock or release files")
+    verify()
     print(f"{name} passed {cases} cases in {', '.join(modes)}, verified {goals} obligations "
           f"and reproduced {len(before)} files", flush=True)
     return coverage

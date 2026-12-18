@@ -53,8 +53,12 @@ pub fn goal_digest(prelude: &Digest, definitions: &Digest, statement: &str) -> D
 
 /// The goal digest (A1 §9) under the given rule version.
 pub fn goal_digest_with(rules: Rules, prelude: &Digest, definitions: &Digest, statement: &str) -> Digest {
+    digest_statement(rules.number(), prelude, definitions, statement)
+}
+
+pub(crate) fn digest_statement(rules: u32, prelude: &Digest, definitions: &Digest, statement: &str) -> Digest {
     let v = json!({
-        "rules": rules.number(),
+        "rules": rules,
         "prelude": prelude.to_string(),
         "definitions": definitions.to_string(),
         "statement": statement,
@@ -132,13 +136,17 @@ pub struct LeanBundle {
     pub defs: String,
     /// `MakotoPkg/Goals.lean`
     pub goals: String,
+    /// The name map and modular statements that correspond to `Goals.lean`.
     pub names: NameMap,
-    /// One entry per obligation, in goal-list order.
+    /// One entry per obligation, in goal-list order. The native closed-test
+    /// profile binds its own statements here and retains the originals in `names`.
     pub goal_names: Vec<GoalName>,
     pub prelude_digest: Digest,
     pub definitions_digest: Digest,
     /// The rule version of the obligation list the bundle was generated from.
     pub rules: Rules,
+    /// The selected native profile extends the modular rules for eligible tests.
+    pub closed_test_rules: bool,
 }
 
 impl LeanBundle {
@@ -217,6 +225,7 @@ fn emit_bundle(p: &Program, obs: &Obligations, prelude: &Digest, jobs: usize) ->
         prelude_digest: *prelude,
         definitions_digest: definitions,
         rules,
+        closed_test_rules: false,
     })
 }
 

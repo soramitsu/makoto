@@ -166,6 +166,18 @@ The command refuses a root that still declares the 0.1 toolchain.
 | [tungstenite](patches/tungstenite-b17a0ae9-services.patch) | `net`, `rand`, `time` | Sends and receives use stream handles and absolute deadlines. The export links the 0.2 random library with the three 0.1 compatibility libraries. The loopback driver exercises the WebSocket handshake and binary message framing. |
 | [toml](patches/toml-5729b2e5-services.patch) | None | Tracks decoded paths, original value spans, dotted keys and independent rows of arrays of tables. See the [configuration study](studies/configuration/) for the inline-table proofs and reader limits. |
 | [iroha_config_base](patches/iroha_config_base-685d4811-services.patch) | `fs` | Reads the configuration file graph using the 0.2 file API. Checks IPv6 rendering and tagged literals, and links the pure 0.2 TOML reader. |
+| [iroha_config](studies/host-callers/#what-changed) | `fs`, `io` | Checks the operator settings, handshake configuration and policy readers with bounded scratch buffers. |
+| [iroha](studies/host-callers/#what-changed) | `io`, `net`, `rand`, `time` | Uses stream operations with absolute deadlines and checks the linked request, response and framing code. |
+| [iroha_p2p](studies/host-callers/#what-changed) | `fs`, `io`, `net`, `rand`, `time` | Separates file and network operations and requires a steady-clock deadline for sessions. |
+
+The last three roots also apply [linked patches](studies/host-callers/sources.toml)
+and [contracts](studies/host-callers/contracts/). Each `linked_services` entry
+in the catalog pins the entire resulting directory. The digest includes
+all executable bits, paths and file contents, including conformance inputs.
+The command prints the final digest for each package. These overlays apply
+only when exporting one of those three roots with `--export-services`.
+The compiler still charges `io` for `scratch_bytes`. File, socket,
+clock and entropy calls use the corresponding specific effects.
 
 With the pins checked out, run from the Makoto root using Python 3.11 or newer.
 
@@ -177,29 +189,42 @@ kamotsu --package "$work/services/getrandom" test --native \
     --world "$work/services/getrandom/conformance/world.json"
 ```
 
-To check all seven services exports and nine compatibility libraries, build the
-release compiler and run `python3 -B scripts/check-services-libraries.py --native`.
-Use `--package tungstenite` to select the WebSocket export and its linked
-dependencies. The native run includes 14 loopback checks. On Apple ARM64
-`--sanitize` adds separate ASan and TSan runs. Omit both flags to run the
-interpreter cases and the library release checks without native test tools.
+To check all ten services exports and fifteen compatibility libraries, build the
+release compiler and run `python3 -B scripts/check-services-libraries.py`.
+The following commands split the same run into four jobs.
+
+```sh
+python3 -B scripts/check-services-libraries.py --standalone
+python3 -B scripts/check-services-libraries.py --package iroha_config
+python3 -B scripts/check-services-libraries.py --package iroha
+python3 -B scripts/check-services-libraries.py --package iroha_p2p
+```
+
+Add `--native` for checked native cases. The WebSocket run includes 14
+loopback checks. The two linked network callers need a host recipe that
+supports TLS and the peer also needs a static blst installation. On Apple
+ARM64 `--sanitize` requests separate ASan and TSan runs.
 The script matches each package, source tree, profile and ordered proof
 inventory to its verified Ofuda. Both granted and used capabilities must
-match the table above. It compares the lock and every release file after
-a cold locked rebuild. These are unreviewed local runs.
+match the table above. It verifies the release, rebuilds with the lock in
+an empty target, compares the lock and every release file and verifies
+the result again. The three linked roots start with separate empty witness
+caches. Coverage and verification bypass those caches. These are
+unreviewed local runs.
 
 The exported READMEs explain the separate Rust comparisons. The random
 test world supplies reproducible bytes. Its real-host comparison checks
 buffer boundaries and success or error handling. The temporary file
 driver exercises publication races in a scratch directory. The wipe driver
-checks guarded buffers and last-use stores on Apple ARM64. See the
+checks guarded buffers and last-use stores on Apple ARM64. The
 [migration inventory](../docs/native-proof-tasks.md#library-host-effects)
-for the remaining direct host callers and the [trial exports](studies/host-callers/)
-for the work on the client and peer. The [field and digest trials](studies/host-callers/fields/)
+lists the direct host callers. The [linked verification instructions](studies/host-callers/#modular-contract-verification)
+include the explicit client policy. The [field and digest trials](studies/host-callers/fields/)
 exercise BLS, Edwards and BLAKE2 under a 0.2 consumer. The
 [configuration diagnostic](studies/host-callers/diagnostics/) tracks
-missing examples separately from open proofs. These overlays remain
-outside the release catalog. The caller trials still have open test assertions.
+missing examples separately from open proofs. Use `export.py --original`
+for the historical open assertions or `--closed-tests` for the separate
+`makoto-linear/5` study.
 
 Declare a library in the consuming package's `Kamotsu.toml`. The path is relative to that manifest. For example, the Norito example uses this dependency.
 

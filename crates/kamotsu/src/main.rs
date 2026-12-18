@@ -75,7 +75,8 @@ commands:
                                      kept under target/kamotsu/bounds/v1/ and neither active lock
                                      changes. A root without ranges takes no --index
   fmt [--check]                      format the sources (Misogi)
-  lint                               Harae lints
+  lint [--deny-division]             Harae lints. Also flag executable / and % throughout the
+                                     linked Core program with --deny-division (no timing guarantee)
   verify <ofuda> <artifact> [--policy <file>] [--reviews DIR] [--expect-source-lock <digest>]
                                      independent re-verification of a release. Run version 3 in the
                                      root whose Kamotsu.sources.lock it binds; other locks are refused
@@ -714,10 +715,10 @@ fn real_main(args: Vec<String>) -> i32 {
             Ok(_) => usage("`kamotsu fmt` takes only --check"),
             Err(c) => c,
         },
-        "lint" => match flags(&[]) {
-            Ok(p) if p.is_empty() => commands::lint::run(&ctx),
-            Ok(_) => usage("`kamotsu lint` takes no arguments"),
-            Err(c) => c,
+        "lint" => match args {
+            [] => commands::lint::run(&ctx),
+            [flag] if flag == "--deny-division" => commands::lint::run_with_options(&ctx, true),
+            _ => usage("`kamotsu lint` takes only --deny-division"),
         },
         "verify" => {
             let mut positional = Vec::new();

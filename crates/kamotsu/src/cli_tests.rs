@@ -65,6 +65,7 @@ fn incompatible_options_are_usage_errors_before_loading_a_package() {
         "generate --check --inputs-digest",
         "why --all-paths",
         "check --plan-file missing",
+        "lint --deny-division extra",
         "fetch --version ^1",
         "fetch --catalog x --index y",
         "fetch --index x --expect-index bad",
@@ -377,6 +378,51 @@ fn generator_repair_restores_the_pinned_output_and_rejects_changed_inputs() {
         .to_string()
         .contains("input SHA-256 mismatch"));
     assert_eq!(fs::read(output).unwrap(), input);
+}
+
+#[test]
+fn deny_division_checks_wide_operations_and_linked_private_helpers() {
+    let tmp = Scratch::new();
+    let dep = tmp.0.join("word");
+    word(&dep);
+    let root = tmp.0.join("app");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("Kamotsu.toml"),
+        "[package]\nname='app'\nversion='1.0.0'\nedition='2027'\n[toolchain]\nmakoto='0.2.0'\n[dependencies]\nword={path='../word'}\n",
+    )
+    .unwrap();
+    let main = root.join("src/main.mkt");
+    let deny = ["lint", "--deny-division"];
+    fs::write(&main, "fn main() { let _v = word::value(); }\n").unwrap();
+    run(&root, &deny, 0);
+
+    fs::write(
+        dep.join("src/word.mkt"),
+        "fn half(x: u8) -> u8 { x / 2 }\npub fn value() -> u8 { half(24) }\n",
+    )
+    .unwrap();
+    run(&root, &["lint"], 0);
+    let rejected = run(&root, &deny, 1);
+    let d = rejected.get("diagnostic");
+    assert_eq!(d["code"], "H0007");
+    assert_eq!(d["location"]["file"], "src/word.mkt");
+    assert!(d["message"].as_str().unwrap().contains("word::half"));
+
+    word(&dep);
+    fs::write(&main, r#"fn wide(n: i128, d: i128) -> i128 {
+    if d == 0 { return 0; }
+    n % d
+}
+fn main() { let _v = wide(word::value() as i128, 3); }
+"#).unwrap();
+    run(&root, &["lint"], 0);
+    let rejected = run(&root, &deny, 1);
+    let d = rejected.get("diagnostic");
+    assert_eq!(d["code"], "H0007");
+    assert_eq!(d["location"]["file"], "src/main.mkt");
+    assert_eq!(d["location"]["line"], 3);
+    assert!(d["message"].as_str().unwrap().contains("`%`"));
 }
 
 #[test]

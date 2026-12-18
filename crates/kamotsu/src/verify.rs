@@ -268,7 +268,7 @@ pub fn verify_expected(ctx: &Ctx, ofuda_path: &Path, artifact_path: &Path, polic
             format!("unsupported replay profile `{}`", presented.toolchain.saniwa_profile)));
         return Outcome3::Refused { step: 4 };
     };
-    let g = match profile.generate(&pkg) {
+    let g = match profile.regenerate(&pkg, &presented.toolchain.saniwa_profile) {
         Ok(g) => g,
         Err(d) => {
             refusals.all(3, &d);
@@ -517,7 +517,7 @@ pub fn verify_expected(ctx: &Ctx, ofuda_path: &Path, artifact_path: &Path, polic
         return refused;
     }
     let triple = Outcome3::Accepted { ofuda: ofuda_digest, artifact: presented.artifact.digest, policy: verifier_policy.digest() };
-    r.services_assurance(&regen);
+    r.services_assurance(&regen, pkg.program());
     r.status(
         "Kotowari",
         format!(

@@ -30,16 +30,14 @@ def main (args : List String) : IO Unit := do
   let [start, stop] := args | throw (IO.userError "expected two input indices")
   checkPair program start.toNat! stop.toNat!
 """
-    (directory / "Main.lean").write_text(main, encoding="utf-8")
+    refine.write_module(directory, "Main", main)
     env = dict(os.environ, LEAN_PATH=str(directory))
     sources = []
     for name in (*modules, "Main"):
         sources.append(f"{name}.c")
         subprocess.run(["lean", "-c", f"{name}.c", "-o", f"{name}.olean", f"{name}.lean"],
                        cwd=directory, env=env, check=True)
-    tool = directory / "sweep"
-    subprocess.run(["leanc", "-O2", *sources, "-o", tool], cwd=directory, env=env, check=True)
-    return tool
+    return refine.compile_c_tool(directory, env, sources, "sweep")
 
 
 def ranges(jobs):
@@ -65,7 +63,7 @@ def main():
     parser.add_argument("arch", choices=pe.MACHINES)
     parser.add_argument("binary", type=Path, help="pair.exe from the Windows gate")
     parser.add_argument("--report", type=Path, help="require the artifact digest in this refinement report")
-    parser.add_argument("--core-runner", type=Path, help="local windows_pair_audit built by Cargo")
+    parser.add_argument("--core-runner", type=Path, help="check all ten entries with the local windows_pair_audit")
     parser.add_argument("--statuses", type=Path, help="new file for exit statuses agreed by both evaluators")
     parser.add_argument("--jobs", type=int, default=2)
     args = parser.parse_args()
@@ -85,8 +83,7 @@ def main():
             raise ValueError("pair executable differs from the refinement report")
         refine.check_model(report)
         if args.core_runner:
-            core = report["entries"]["pair"]["core"]
-            reference = subprocess.check_output([args.core_runner.resolve(), core],
+            reference = subprocess.check_output([args.core_runner.resolve(), "--suite", args.report.resolve()],
                                                 env=dict(os.environ, PATH="", KAMOTSU_EVIDENCE_CACHE="off"))
     with tempfile.TemporaryDirectory(prefix="windows-pair-") as tmp:
         tool = compile_sweep(Path(tmp), args.arch, binary)

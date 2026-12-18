@@ -11,7 +11,7 @@ import sys
 from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from report import read_export
+from report import CLOSED_TESTS, MODULAR, read_export
 
 COLUMNS = ["trial", "scope", "kind", "location", "class", "id", "goal_digest", "open_reason"]
 KINDS = {"test", "function", "refinement", "spec", "lemma", "axiom", "example"}
@@ -44,7 +44,7 @@ def locate(location, paths, lines):
     return path, line
 
 
-def read_goals(exports, opened):
+def read_goals(exports, opened, *, profile=MODULAR):
     """Consume exactly the open coverage rows in the order of the supplied exports."""
     trials = {}
     with opened.open(encoding="utf-8", newline="") as stream:
@@ -54,7 +54,7 @@ def read_goals(exports, opened):
         for directory in exports:
             export = directory.resolve()
             paths = sources(export)
-            name, modules, _, rows = read_export(export)
+            name, modules, _, rows = read_export(export, profile=profile)
             if name in trials:
                 raise ValueError(f"Duplicate trial {name}")
             trials[name] = []
@@ -162,8 +162,9 @@ def reason_table(trials):
         yield f"| {label} | " + " | ".join(str(column[reason]) for column in counts) + " |"
 
 
-def markdown(trials, output):
+def markdown(trials, output, *, profile=MODULAR):
     yield "# Remaining source obligations\n"
+    yield f"Proof profile `{profile}`\n"
     yield ("Each count includes the listed program's linked dependencies. Shared source files can generate "
            "different goals in different programs. The item kind comes from Ukehi and the compiler's test flag. "
            "All of these obligations still count toward release.\n")
@@ -189,12 +190,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--open-goals", required=True, type=Path, metavar="FILE", help="check.py TSV")
     parser.add_argument("--output", required=True, type=Path, metavar="FILE", help="Markdown destination")
+    parser.add_argument("--closed-tests", action="store_true",
+                        help=f"require {CLOSED_TESTS} on all trial exports (default {MODULAR})")
     parser.add_argument("exports", nargs="+", type=Path, help="trial exports in TSV order")
     args = parser.parse_args()
     try:
-        trials = read_goals(args.exports, args.open_goals)
+        profile = CLOSED_TESTS if args.closed_tests else MODULAR
+        trials = read_goals(args.exports, args.open_goals, profile=profile)
         output = args.output.resolve()
-        output.write_text("\n".join(markdown(trials, output)) + "\n", encoding="utf-8")
+        output.write_text("\n".join(markdown(trials, output, profile=profile)) + "\n", encoding="utf-8")
     except (csv.Error, KeyError, OSError, TypeError, ValueError) as error:
         parser.error(str(error))
 

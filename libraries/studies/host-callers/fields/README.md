@@ -25,14 +25,15 @@ The harness contains an observation of the host clock. This selects the
 full machine-word slice bound. An empty 0.2 main would exercise a smaller
 domain. Each dependency stays at 0.1 with every public operation and every
 original test. The checkout test compares public signatures, struct fields
-and test bodies against the pinned originals. The only changes within the
-tests are three additional BLAKE2 loop invariants.
+and test bodies against the pinned originals. Only BLAKE2 adds proof blocks and
+loop invariants inside the tests. The [comparison](../../blake2_tests.py)
+removes those annotations before checking the original statements.
 
 | Dependency | Before | Trial | Open assertions | Previously open IDs replayed | Open IDs retired |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | BLS with SHA-2 | 838/898 | 1,035/1,042 | 7 | 37 | 16 |
-| Edwards | 222/259 | 784/790 | 6 | 8 | 23 |
-| BLAKE2 | 462/489 | 872/877 | 5 | 20 | 2 |
+| Edwards | 222/259 | 983/987 | 4 | 10 | 23 |
+| BLAKE2 | 462/489 | 1,109/1,110 | 1 | 18 | 8 |
 
 The runner checks every remaining assertion ID. It also checks for
 previously proved IDs that reopened. The specification functions
@@ -54,19 +55,24 @@ have separate source inventories and release gates.
   `canonical_encoding_and_scalar_bounds` assertion. All six public
   operations have contracts and paired examples. The bit and column
   recurrences also prove the full-width reduction and the multiply-add
-  boundary assertion. Six field, point and encoding assertions remain open.
+  boundary assertion. Both `field_boundaries` assertions now replay.
+  Four point, encoding and inversion assertions remain open.
 * [BLAKE2](../patches/blake2-ec88ab5c-proofs.patch) specifies both
   compression functions, the exact digest of each accepted input or
   prefix, and finalization of a given streaming state. An update that fits
   in an empty or partially filled block now specifies every state word.
-  This proves the split personalized 512-bit digest. Five assertions
-  about streams at forks, range splits and block joins remain open.
+  A byte push specifies the new words, byte count and hash state.
+  These contracts prove both stream widths across a full block, the
+  fork and personalized digests. Of 27 original assertions, only the
+  split range comparison remains open. The table counts reused IDs.
+  The [statement comparison](blake2/adapter.py) also tracks checks
+  that moved past new proof steps.
 
 ## Execution and isolated releases
 
 The separate runtime probes execute all 24 test bodies with their original
 assertion expressions as Boolean checks. Passing these checks supplies
-finite examples only. It leaves all 18 open proof obligations in the three
+finite examples only. It leaves all 12 open proof obligations in the three
 linked inventories above.
 
 * The [BLS probe](bls_runtime.py) evaluates 12 conditions across seven
@@ -92,7 +98,7 @@ For each isolated release the runner requires the same cases in the
 interpreter and native runs, exact correspondence of the ordered coverage
 and Ofuda inventories, an empty assumption and capability ledger, independent
 verification and a byte-identical locked rebuild. These are local,
-unreviewed S0 releases. The controls check six BLS, thirteen Edwards and ten
+unreviewed S0 releases. The controls check six BLS, seventeen Edwards and fifteen
 BLAKE2 source edits with exact diagnostic and obligation inventories.
 Edwards controls run through the full 0.2 consumer. The [evidence
 controls](evidence.py) zero a witness branch in each release and recompute

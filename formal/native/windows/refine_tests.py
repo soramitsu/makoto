@@ -4,9 +4,11 @@ import contextlib
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import runpy
 import shutil
+import subprocess
 from subprocess import CompletedProcess
 import tempfile
 from types import SimpleNamespace
@@ -14,6 +16,7 @@ import unittest
 from unittest.mock import patch
 
 import diagnostic_schedules
+import core_link
 import pair_controls
 import pair_sweep
 import receipt
@@ -223,6 +226,26 @@ class RefinementTests(unittest.TestCase):
                     pair_sweep.main()
             compile_sweep.assert_not_called()
 
+    @patch("pair_sweep.pe.parse")
+    @patch("pair_sweep.compile_sweep")
+    @patch("pair_sweep.subprocess.check_output")
+    def test_core_suite_must_succeed_before_model_comparison(self, check_output, compile_sweep, parse):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exe, report, runner = root / "pair.exe", root / "results.json", root / "windows_pair_audit"
+            exe.write_bytes(b"linked executable")
+            entry = dict(artifact=receipt.digest("artifact", exe.read_bytes()))
+            report.write_text(json.dumps(dict(architecture="x86_64", entries=dict(pair=entry),
+                                              source_sha256=self.model_hashes())))
+            args = ["pair_sweep.py", "x86_64", str(exe), "--report", str(report), "--core-runner", str(runner)]
+            check_output.side_effect = RuntimeError("wrong unread suffix")
+            with patch("sys.argv", args), self.assertRaisesRegex(RuntimeError, "unread suffix"):
+                pair_sweep.main()
+            self.assertEqual(check_output.call_args.args[0], [runner.resolve(), "--suite", report.resolve()])
+            env = check_output.call_args.kwargs["env"]
+            self.assertEqual((env["PATH"], env["KAMOTSU_EVIDENCE_CACHE"]), ("", "off"))
+            compile_sweep.assert_not_called()
+
     def test_pair_input_events_and_observations(self):
         scenarios = list(refine.cases("pair", b"", 16))
         goals = {title: (config, result) for title, config, result in scenarios}
@@ -365,18 +388,37 @@ class RefinementTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 refine.check_inventory(directory, unsigned=False)
 
+    @unittest.skipUnless(shutil.which("leanc"), "requires the Lean C compiler")
+    def test_compiled_audit_tool_links_multiple_sources(self):
+        with tempfile.TemporaryDirectory(prefix="windows audit ") as tmp:
+            directory = Path(tmp)
+            (directory / "A.c").write_bytes(b"int answer(void) { return 42; }\n")
+            (directory / "B.c").write_bytes(b"int answer(void); int main(void) { return answer() != 42; }\n")
+            tool = refine.compile_c_tool(directory, os.environ, ["A.c", "B.c"], "probe")
+            self.assertTrue(tool.is_file())
+            subprocess.run([tool], cwd=directory, check=True)
+
     @unittest.skipUnless(shutil.which("lean") and shutil.which("leanchecker"), "requires the pinned Lean tools")
     def test_runtime_controls(self):
         with tempfile.TemporaryDirectory() as tmp:
             refine.prepare_toolchain(Path(tmp))
-            for module in (*refine.MODEL, "RuntimeTests", "CoreSource", "CoreSourceTests",
-                           *refine.READ_MODEL, "ReadTests",
+            for module in (*refine.MODEL, "RuntimeTests", "ByteOrderTests", "ClockContracts", "CoreSource",
+                           *core_link.release_modules(False), "CoreSourceTests", *refine.READ_MODEL, "ReadTests",
                            "WriteTrace", "WriteGraph", "WriteIndexed",
-                           *write_schedules.PROOF, "CoreWriter", "CoreWriterTests", "WriteTests", "DiagnosticPrefix", "DiagnosticGraph",
+                           *write_schedules.PROOF, "CoreWriter", "DecodeWriter", "WriterRefinement",
+                           "CoreWriterTests", "WriteTests",
+                           "DiagnosticPrefix", "DiagnosticGraph",
                            "DiagnosticProof", "ControlRun", "ReadControl", "RegisterUpdates", "DiagnosticTests",
                            *pair_controls.PATCH, "PairFailures", "PairCoverage", "StackUpdates", "HandleCalls", "PatchTests"):
-                source = (refine.HERE / f"{module}.lean").read_text(encoding="utf-8")
+                source = write_schedules.source(module)
                 self.assertEqual(refine.compile_module(Path(tmp), module, source), [], module)
+            checks = ("Windows.Source.Returns.remaining", "Windows.Writer.execute_appends",
+                      "Windows.Source.RefinesEntry.same_prefixes", "Windows.Writer.RefinesEntry.same_schedules",
+                      "Windows.Writer.RefinesEntry.same_success")
+            inventory = "import SourceRefinement\nimport WriterRefinement\n"
+            inventory += "".join(f"#print axioms {name}\n" for name in checks)
+            self.assertEqual(refine.compile_module(Path(tmp), "CoreEffects", inventory),
+                             [f"'{name}' depends on axioms: [propext, Quot.sound]" for name in checks])
 
 
 if __name__ == "__main__":

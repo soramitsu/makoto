@@ -11,6 +11,7 @@ from linked_goals import prove_module
 import local_assign
 import local_assign_controls
 import local_branch_controls
+import local_c_direct
 import local_lookup_capture
 import local_scope
 import plain_audit
@@ -44,7 +45,12 @@ MODULES = ("Arena", "ArenaBytes", "ArenaLifetime", "ArenaSnapshot", "ArenaPlan",
            "LocalWireHex", "LocalWire", "LocalWireTransfer", "LocalWireLookup", "LocalWireReader",
            "LocalWireShape", "LocalWireSharedShape", "LocalWireLookupShape", "LocalWireJoined",
            "LocalArenaWire", "LocalArenaGroups", "LocalOwnerWire", "LocalSearchWire",
-           "LocalSearchRead", "LocalStreams", "LocalReplyWire", "LocalProcess", "LocalTransport")
+           "LocalSearchRead", "LocalStreams", "LocalReplyWire", "LocalProcess", "LocalTransport",
+           "LocalOutputPlan", "LocalOutputTrace", "LocalOutput", "LocalOutputSwap", "LocalOutputBuffer",
+           "LocalOutputRoute", "LocalSubmissionRead", "LocalSubmissionWord", "LocalSubmissionLines",
+           "LocalSubmission", "LocalSubmissionCanonical", "LocalSubmissionBytes",
+           "LocalCFrame", "LocalMemoryEffects", "LocalCLibrary", "LocalStdioEffects", "LocalStdioForward",
+           "LocalStdioJournal", "LocalCEvaluation", "LocalCExtension") + local_c_direct.MODULES
 
 
 def events(group):
@@ -193,6 +199,7 @@ def repeat(work, sanitize, env=None):
     require(encode(portable) == (work / "arena.json").read_bytes(), "changed portable arena trace")
     provenance_capture.check(work, sanitize)
     if env is not None:
+        local_c_direct.check(work, env)
         check_raw(work, env, system, slab, sanitize)
     plain_audit.check(work, sanitize, env, raw_proof)
     transfer_audit.check(work, sanitize, env, raw_proof, events)
@@ -205,6 +212,7 @@ def check(work, env, sanitize):
     for name, source in sources(work):
         prove_module(work, name, "", source, env)
         print(f"{name} passed Lean and leanchecker.", flush=True)
+    local_c_direct.check(work, env)
     check_raw(work, env, system, slab, sanitize)
     plain_audit.check(work, sanitize, env, raw_proof)
     transfer_audit.check(work, sanitize, env, raw_proof, events)

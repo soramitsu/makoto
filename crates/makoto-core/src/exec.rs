@@ -25,6 +25,9 @@ pub struct Func {
     /// Request inlining for this executable definition in release code.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub inline_always: bool,
+    /// Exact input-guarded result and mutable post-state equations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contract_cases: Vec<String>,
     /// In declaration order; each refers to an entry of `locals`.
     pub params: Vec<Param>,
     pub ret: Ty,

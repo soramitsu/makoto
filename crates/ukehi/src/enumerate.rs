@@ -111,6 +111,13 @@ fn example_name(q: &QName, span: Span) -> R<String> {
 /// Goal generation for a program that passed the validator and [`admit`].
 pub(crate) fn enumerate_validated_with(p: &Program, rules: Rules) -> R<Obligations> {
     let _bounds = crate::render::SliceBounds::enter(p, rules);
+    let cases = if let Some(f) = p.fns.iter().find(|f| !f.contract_cases.is_empty()) {
+        if rules != Rules::V2 {
+            return Err(Diagnostic::error(names::U_CONTRACT_CASE, f.span, "finite contract cases require rules 2"));
+        }
+        Some(makoto_interp::CheckedCases::check(p)
+            .map_err(|(span, err)| Diagnostic::error(names::U_CONTRACT_CASE, span, err))?)
+    } else { None };
     let mut items: Vec<ItemOut> = Vec::new();
     for t in &p.types {
         if let TypeDef::Refine(r) = t {
@@ -133,7 +140,7 @@ pub(crate) fn enumerate_validated_with(p: &Program, rules: Rules) -> R<Obligatio
             continue;
         }
         let id = FnId(i as u32);
-        items.push(ItemOut { item: fn_item_name(&f.name, f.span, rules)?, kind: ItemKind::Function, deps_of: Some(Callable::Fn(id)), drafts: function(p, id, f)? });
+        items.push(ItemOut { item: fn_item_name(&f.name, f.span, rules)?, kind: ItemKind::Function, deps_of: Some(Callable::Fn(id)), drafts: function(p, id, f, cases.as_ref())? });
     }
     for ex in &p.examples {
         items.push(ItemOut { item: example_name(&ex.name, ex.span)?, kind: ItemKind::Example, deps_of: None, drafts: example(p, ex)? });
@@ -366,7 +373,7 @@ fn lemma(p: &Program, id: LemmaId, l: &Lemma) -> R<Vec<Draft>> {
 }
 
 /// A function: its contract, then its body (ch. 04 §2.5).
-fn function(p: &Program, id: FnId, f: &Func) -> R<Vec<Draft>> {
+fn function(p: &Program, id: FnId, f: &Func, cases: Option<&makoto_interp::CheckedCases<'_>>) -> R<Vec<Draft>> {
     let params: Vec<(LocalId, ParamMode)> = f.params.iter().map(|x| (x.local, x.mode)).collect();
     let mut drafts = contract(p, &f.locals, &params, &f.ret, &f.requires, &f.ensures, &f.decreases, None, f.span)?;
     if let Some(t) = &f.trait_contract {
@@ -381,6 +388,9 @@ fn function(p: &Program, id: FnId, f: &Func) -> R<Vec<Draft>> {
     assume_requires(&ex, &mut st, &f.requires)?;
     if ex.block(st, body)?.is_some() {
         return Err(shape(f.span, format!("a path through `{}` ends without `return`", f.name)));
+    }
+    if let Some(cases) = cases {
+        crate::contract_cases::strengthen(&mut ex, id, cases)?;
     }
     drafts.extend(ex.drafts);
     Ok(drafts)

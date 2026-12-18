@@ -437,6 +437,7 @@ they enter neither digest.
 | `KAMOTSU_EVIDENCE_CACHE`, `KAMOTSU_WITNESS_CACHE_BYTES`, `KAMOTSU_JOBS` | cache locations, store budget, producer parallelism | as above; jobs change scheduling only | — |
 | `ELAN_HOME`, else `HOME/.elan` | Saniwa, whenever the Lean profile runs or a kernel identity is measured | availability only: the installation is authenticated against the pinned distribution digest (`W0011`), its identity is in the approval digest, and a command that passed `--expect-plan` inventories it again after its proof run (§2.2) | — |
 | `SANIWA_PRODUCER_SECONDS`, `SANIWA_TEST_WATCHDOG_MS` | Saniwa's producer watchdog, at every Lean producer step | an inconclusive outcome (`W0012`) instead of evidence in that run; never the verdict of accepted evidence | show it among the settings outside the plan |
+| `MAKOTO_WINDOWS_CRYPTO` | native Windows TLS or crypto planning, checked builds, releases and verification | absolute location of the provisioned static provider. The plan binds the provider inventory and linked bytes. The runtime does not use this variable to load code | a trusted [provider directory](../docs/windows-services.md#static-tls-and-cryptography) |
 | `MAKOTO_BLST_PREFIX`, else a source-tree `target/host-libs/blst` (development builds), `/opt/homebrew/opt/blst`, `/usr/local` | the plan and the checked native builds (`build`, `test --native`) of a program whose sources name the BLS signing host operation | where blst is read, and availability. The header and archive contents are in the approval digest of the checked classes and the build links verified copies (§2.2), so other bytes are another digest | — |
 | `/opt/homebrew/opt/openssl@3` (fixed) | the plan and the checked native builds of programs whose sources name a TLS or cryptographic host operation | availability; its header and static archive contents are bound as above | — |
 | SDK and compiler headers the checked host runtime reads beyond the generated prelude's (`sys/socket.h`, `netdb.h`, …) | the plan and the checked native builds of programs whose sources name an operation of the external host runtime | nothing outside a digest: their names and contents are `host_runtime` in the approval digest of the checked classes, and the build refuses a header outside the inventory or with other bytes (§2.2, D-161) | — |
@@ -634,7 +635,8 @@ Same-version edits are valid. `--subject NAME` compares the two pinned subgraphs
 at NAME. CONTROL selects the default certificate directory. Both sides must use the
 same Ukehi rule version or the result is `unknown`. Qualification, comparison and
 refutation use the installed native replay profile for that version, `makoto-linear/3`
-for Makoto 0.1 and `makoto-linear/4` for Makoto 0.2. The command leaves both proof
+for Makoto 0.1 and `makoto-linear/4` or the explicit closed-test profile
+`makoto-linear/5` for Makoto 0.2. The command leaves both proof
 locks and source selections intact.
 
 | Verdict | Required checks |
@@ -2080,6 +2082,14 @@ no obligation and are not evidence in an Ofuda.
   found (in 0.1 a syntactic one: a `false` clause, `p && !p`, or `p` together with `!p`);
   public functions without `ensures`; `assume` and `axiom` uses; unused variables and
   parameters; `uses` wider than needed; missing examples.
+  With `kamotsu lint --deny-division`, Harae also reports `H0007` for
+  integer division and remainder in executable Core, including helper and
+  dependency bodies. This source check covers all widths and constant
+  divisors before optimization. Specification and ghost expressions are
+  excluded. Like other lint findings, a violation gives exit status 1.
+  Use this option for packages that forbid these operations. Passing it
+  leaves timing behavior, including branches, memory access, intrinsics and
+  instructions introduced during compilation, unverified.
 
 ## 10. Diagnostics
 
@@ -2122,7 +2132,8 @@ This section amends §1 to §10 for 0.2 (ch. 09). Where it is silent, the 0.1 te
 
 ### 11.1 Manifest
 
-- `toolchain.makoto = "0.2.0"`. `proof_profile` accepts `makoto-linear/4` and `saniwa/0.2`.
+- `toolchain.makoto = "0.2.0"`. `proof_profile` accepts `makoto-linear/4`, the opt-in
+  [closed-test profile](A3-native-linear.md#6-closed-test-assertions) `makoto-linear/5` and `saniwa/0.2`.
   `kamotsu new` writes `makoto-linear/4`. Requesting a 0.1 profile from a 0.2 toolchain is
   refused (`O0920`). A 0.1 Ofuda is rebuilt with the 0.1 toolchain (D-193).
 - `[capabilities]` accepts `io alloc fs net time rand env thread`, each `true` or `false`.
@@ -2257,8 +2268,8 @@ reader refuses them as unknown fields, which is the intended outcome.
 The recipe binds the underlying tool measurements, runtime units, headers, compile
 and link arguments and the additional permitted imports from libSystem. A program
 without those runtime requirements continues to use the original recipe. Runtime
-releases that need external TLS or cryptographic archives are refused. The two Linux
-services recipes below remain design targets.
+releases that need external TLS or cryptographic archives are refused on Apple
+and Linux hosts. Windows has a separate static provider recipe described below.
 
 Restricted C11 (§7.1) gains: unions (in enum layouts only), `_Atomic` integer types with
 `memory_order_seq_cst` (in `Atomic` and `Shared` reference counts only), `unsigned
@@ -2299,10 +2310,27 @@ loan rules). Layout, all trusted (ch. 00 §4):
   migrate between workers in 0.2. A listener accepts on each worker with
   `SO_REUSEPORT` where available.
 - **Recipes.** `cc-macos-arm64/2` (kqueue), `cc-linux-x86_64-musl/2` and
-  `cc-linux-arm64-musl/2` (epoll, static, mimalloc pinned by digest, D-185). Windows
-  recipes refuse programs with host effects or `thread` (`C0721`). The runtime import
+  `cc-linux-arm64-musl/2` (epoll, static, mimalloc pinned by digest, D-185). The Unix runtime import
   allowlists gain the socket, polling, `mmap`/`mprotect`, futex or `os_unfair_lock`, and
   `pthread` symbols the runtime uses. Nothing else is allowed.
+- **Windows services.** `cc-windows-arm64/2` and `cc-windows-x86_64/2` bind the
+  corresponding console recipe, the services compile and link flags, the embedded
+  headers, and the sources and import declarations of `windows-host-runtime/1`.
+  The PE inspector checks each named import against its DLL. The generated
+  object's additional references are limited to the host ABI. The runtime uses
+  non-migrating Windows threads and Winsock. The [Windows limits](../docs/windows-services.md)
+  apply. Verification requires a matching native rebuild at S0.
+- **Windows static provider.** The matching `cc-windows-arm64/3` and
+  `cc-windows-x86_64/3` recipes require an explicit `MAKOTO_WINDOWS_CRYPTO`
+  directory. The host operations in the regenerated program select the recipe.
+  The plan binds the provider inventory and individual link inputs, including
+  the static CRT, bridge objects, OpenSSL and blst. The Ofuda carries both
+  `windows-host-runtime/1` and `windows-static-crypto/1`. Regenerate the
+  inventory from local inputs during verification. Refuse an absent provider
+  (`C0721`), a mismatched inventory or a change after measurement. The
+  [provider recipe](../docs/windows-services.md#static-tls-and-cryptography)
+  permits additional named imports and the static CRT load configuration
+  only for this profile. The assurance stage remains S0.
 - **Performance rules.** No garbage collector and no reference counting except
   `Shared`. Monomorphised containers. Proved checks erased in release. `restrict` from
   loans. Bulk byte operations and recognised kernels (§7.3) apply to `Vec` and slice
@@ -2323,6 +2351,7 @@ loan rules). Layout, all trusted (ch. 00 §4):
 | `E0920`–`E0939` | ill-formed 0.2 Core: internal compiler errors (ch. 03 §6.3) |
 | `U0007` | Ukehi: an intrinsic record without a contract (replaces, under rules version 2, the whole-program `U0006`) |
 | `U0008` | Ukehi: a host intrinsic contract outside the permitted shapes H1–H6 (ch. 04 §9.12) |
+| `U0009` | Ukehi rejects an unsupported, invalid or unverified finite contract case (ch. 04 §9.14) |
 | `W0921` | Kamotsu: one generic item has more than 32 instances in a program (a warning about proof time only) |
 | `C0720`–`C0729` | back end: 128-bit integers unsupported by the recipe, host effects on a target without a host runtime, refused exports |
 | `O0920`–`O0939` | manifest, policy and Ofuda fields of 0.2 |

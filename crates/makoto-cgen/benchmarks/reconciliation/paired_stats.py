@@ -9,7 +9,6 @@ across different inputs, runs or implementations. Serial load can violate
 the assumptions. No comparison gate uses these diagnostics.
 """
 import argparse
-import csv
 from hashlib import file_digest
 from itertools import groupby
 import json
@@ -61,53 +60,103 @@ def estimate(ratios, orders):
     }
 
 
-def summarize(rows, mix, samples):
+def _clocks(rows, mix, samples):
     orders = CHAIN if mix == "chain" else SLICE
-    wall, cpu = [], []
-    delayed = 0
+    # main.rs records nanoseconds through f64. Match the exact-integer
+    # range in the independent chain reader, including the receipts arm.
+    limit = 1 << (53 if mix == "chain" else 64)
+    if samples is not None and (type(samples) is not int or samples <= 0 or samples % len(orders)):
+        raise ValueError(f"incomplete {mix} trial set")
+    block = []
     for i, row in enumerate(rows):
+        if samples is not None and i >= samples:
+            raise ValueError(f"extra trials for {mix}")
         order, trial = orders[i % len(orders)], str(i + 1)
         prefix = [trial, order, "1000000"] if mix == "chain" else [mix, trial, order]
         if row[:3] != prefix or len(row) != 3 + 2 * len(order):
-            raise ValueError(f"unexpected {mix} trial {trial}")
-        if any(not s.isdecimal() or len(s) > 20 or int(s) <= 0 for s in row[3:]):
-            raise ValueError(f"invalid {mix} clock at trial {trial}")
+            raise ValueError(f"unexpected trial {mix} {trial}")
+        if any(not s.isascii() or not s.isdecimal() or s.startswith("0")
+               or len(s) > 20 or int(s) >= limit for s in row[3:]):
+            raise ValueError(f"bad clock in {mix} at trial {trial}")
         # The third arm is the separate Rust receipts port. Compare columns.
         clocks = list(map(int, row[3:]))
         mw, rw = clocks[:2]
         mc, rc = clocks[len(order):len(order) + 2]
-        delayed += mw > 2 * mc or rw > 2 * rc
-        wall.append(rw / mw)
-        cpu.append(rc / mc)
-    if not wall or len(wall) % len(orders) or (samples is not None and len(wall) != samples):
+        block.append((mw, rw, mc, rc))
+    if not block or len(block) % len(orders) or (samples is not None and len(block) != samples):
         raise ValueError(f"incomplete {mix} trial set")
-    return {"pairs": len(wall), "over_twice_cpu": delayed, "orders": orders,
+    return tuple(block)
+
+
+def _stats(block, mix):
+    orders = CHAIN if mix == "chain" else SLICE
+    wall = [rw / mw for mw, rw, _, _ in block]
+    cpu = [rc / mc for _, _, mc, rc in block]
+    delayed = sum(mw > 2 * mc or rw > 2 * rc for mw, rw, mc, rc in block)
+    return {"pairs": len(block), "over_twice_cpu": delayed, "orders": orders,
             "wall": estimate(wall, orders), "cpu": estimate(cpu, orders)}
 
 
-def analyze(path, samples=None):
+def summarize(rows, mix, samples):
+    return _stats(_clocks(rows, mix, samples), mix)
+
+
+def trial_rows(source):
+    """Read the unquoted ASCII format written by the Rust timing drivers."""
+    # Even the six-clock rows fit in 160 bytes with twenty digits per
+    # timestamp and trial number. Bound a line before splitting it.
+    while line := source.readline(161):
+        if len(line) > 160:
+            raise ValueError("oversized trial row")
+        if not line.endswith("\n") or line.endswith("\r\n"):
+            raise ValueError("unexpected trial line ending")
+        yield line[:-1].split(",")
+
+
+def read_blocks(path, samples=None, *, seen=None):
+    """Read paired clocks, optionally checking for reuse across a study.
+
+    Compare complete ordered blocks of both clocks for both competing arms.
+    Individual times, ratios and even short sequences can recur legitimately.
+    Distribution labels and the independent receipts arm are irrelevant to
+    whether the measured pair was reused.
+    """
     result = {}
     with path.open(encoding="ascii", newline="") as f:
-        reader = csv.reader(f, strict=True)
+        reader = trial_rows(f)
         header = next(reader, [])
         if header == CHAIN_HEADER.split(","):
-            return {"chain": summarize(reader, "chain", samples)}
-        if header != MIX_HEADER.split(","):
-            raise ValueError("unknown trial header")
-        groups = groupby(reader, key=lambda row: row[0] if row else None)
-        for mix in MIXES:
-            label, rows = next(groups, (None, ()))
-            if label != mix:
-                raise ValueError(f"expected {mix} trials")
-            result[mix] = summarize(rows, mix, samples)
-            samples = result[mix]["pairs"]
-        if next(groups, None) is not None:
-            raise ValueError("extra trials")
+            result["chain"] = _clocks(reader, "chain", samples)
+        elif header == MIX_HEADER.split(","):
+            groups = groupby(reader, key=lambda row: row[0])
+            for mix in MIXES:
+                label, rows = next(groups, (None, ()))
+                if label != mix:
+                    raise ValueError(f"expected {mix} trials")
+                result[mix] = _clocks(rows, mix, samples)
+                samples = len(result[mix])
+            if next(groups, None) is not None:
+                raise ValueError("extra trials")
+        else:
+            raise ValueError("unexpected trial fields")
+    pending = set()
+    for mix, block in result.items():
+        if block in pending or (seen is not None and block in seen):
+            raise ValueError(f"repeated timing block for {mix} in {path}")
+        pending.add(block)
+    if seen is not None:
+        seen.update(pending)
     return result
+
+
+def analyze(path, samples=None, *, seen=None):
+    blocks = read_blocks(path, samples, seen=seen)
+    return {mix: _stats(block, mix) for mix, block in blocks.items()}
 
 
 def archive(root, primary="grouped-run"):
     result, seen = {}, set()
+    blocks = set()
     paths = {"original/primary": root / primary}
     for control in ("headroom", "local", "difference"):
         base = root / "comparisons" / control
@@ -127,7 +176,7 @@ def archive(root, primary="grouped-run"):
         if type(n) is not int or n <= 0 or (samples is not None and n != samples):
             raise ValueError(f"unexpected sample count in {key}")
         samples = n
-        data = analyze(path, n)
+        data = analyze(path, n, seen=blocks)
         expected = MIXES if key.endswith("/slices") else ["chain"]
         if list(data) != expected:
             raise ValueError(f"wrong trial format in {key}")

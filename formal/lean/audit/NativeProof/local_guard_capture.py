@@ -10,6 +10,8 @@ import header_capture
 import local_capture
 import local_limit_capture
 import local_lookup_capture
+import local_output
+import local_submission_capture
 import local_predicate_capture
 import local_stream
 import local_timeline
@@ -186,11 +188,13 @@ def controls(rows, owners, record, lines):
     return count
 
 
-def observe(directory, rows, owners, commands, mode, *, limits=False):
+def observe(directory, rows, owners, commands, mode, *, limits=False, readback=False):
     """Replay all other observations before examining branch decisions."""
     log = directory / "transfer.log"
     log.unlink(missing_ok=True)
-    raw, reads = plain_capture.observe(directory, rows, owners, commands, mode)
+    if limits:
+        (directory / "lookup.log").unlink(missing_ok=True)
+    raw, reads = plain_capture.observe(directory, rows, owners, commands, mode, readback=readback)
     transfer = log.read_bytes()
     if limits:
         lookup = (directory / "lookup.log").read_bytes()
@@ -210,7 +214,7 @@ def observe(directory, rows, owners, commands, mode, *, limits=False):
     record["locals"] = local_capture.decode(rows, owners, record, locals_)
     record["markers"] = header_capture.markers(other)
     if limits:
-        # The readers and disposable Lean replay share these two exact snapshots.
+        # Preserve these files alongside the other three streams for the disposable replay.
         record["wire"] = transfer, lookup
         record["limits"] = tests
         record["limit_order"] = local_limit_capture.order(full)
@@ -219,21 +223,39 @@ def observe(directory, rows, owners, commands, mode, *, limits=False):
     return record, sites, other, lines, marks, guards
 
 
-def run(directory, rows, owners, commands, code, fixture, sanitize):
-    """Add the guard observer after the local probes and run each layout once."""
-    records = {}
+def install(directory, guarded, fixture):
+    """Build the same instrumented sources for the live run and order controls."""
     shutil.copyfile(HERE / "local_guard_observe.c", directory / "local_guard_observe.c")
-    guarded = instrument(code)
-    repeated = local_limit_capture.source_controls(directory, guarded)
     (directory / "process.c").write_text(local_limit_capture.prepare(directory, guarded))
     lookup = local_lookup_capture.prepare(directory, instrument(fixture, True))
-    (directory / "table_cases.c").write_text(local_predicate_capture.prepare(directory, lookup))
+    caller = local_predicate_capture.prepare(directory, lookup)
+    (directory / "table_cases.c").write_text(local_output.prepare(directory, caller))
+
+
+def run(directory, rows, owners, commands, code, fixture, sanitize, *, readback=False, before_build=None):
+    """Add the guard observer after the local probes and run each layout once."""
+    records = {}
+    guarded = instrument(code)
+    repeated = local_limit_capture.source_controls(directory, guarded)
+    install(directory, guarded, fixture)
+    if readback:
+        local_submission_capture.install(directory)
+    completed = []
     for mode in ("System", "Reuse", "Fresh"):
         if mode == "Fresh":
             arena = directory / "arena_observe.c"
             arena.write_text(plain_capture.fresh_slots(arena.read_text()))
+        if before_build is not None:
+            before_build(directory, mode)
         arena_capture.build(directory, sanitize, mode != "System", True)
-        record, sites, other, lines, marks, guards = observe(directory, rows, owners, commands, mode, limits=True)
+        (directory / "output.lines").unlink(missing_ok=True)
+        if readback:
+            (directory / "submissions.bin").unlink(missing_ok=True)
+        record, sites, other, lines, marks, guards = observe(
+            directory, rows, owners, commands, mode, limits=True, readback=readback)
+        completed.append(local_output.observe(directory, rows, record, mode == "Reuse"))
+        if readback:
+            local_submission_capture.attach(directory, record, mode, rows, owners)
         record["guards"] = decode(rows, owners, record, marks, guards)
         record["interleave"] = interleave(lines)
         rejected_bytes = local_wire.mutations(*record["wire"])
@@ -256,6 +278,9 @@ def run(directory, rows, owners, commands, code, fixture, sanitize):
     bad = local_limit_capture.controls(records["Fresh"], raw)
     build = "ASan and UBSan" if sanitize else "ordinary C"
     changed, tied = local_timeline.controls(records["Fresh"]["timeline"])
+    require(completed == [2767, 2768, 2767], "incomplete output journal")
+    print(f"Matched {sum(completed):,} completed lines across three layouts with {build}. "
+          "Rejected six cross-file swaps and four other journal edits per layout.", flush=True)
     print(f"Checked five original byte streams per layout with {build}. Rejected {rejected_bytes} "
           f"transfer and lookup edits and {rejected_streams} allocation, search and reply edits.", flush=True)
     print(f"Observed 134 short-circuit tests and 1,144 timeline markers per layout with {build}. "
@@ -276,14 +301,15 @@ def prepare(directory, work):
     return local_capture.prepare(directory, *prepared)
 
 
-def capture(work: Path, sanitize: bool):
+def capture(work: Path, sanitize: bool, *, readback=False, before_build=None):
     """Return process records for immediate replay. Only the guards are exported here."""
     rows, owners = arena_capture.inputs(work)
     commands = table_cases_c.inputs(rows).splitlines()[1:]
     with tempfile.TemporaryDirectory(prefix="table-guards-") as tmp:
         directory = Path(tmp)
         code, fixture = prepare(directory, work)
-        records, _, _ = run(directory, rows, owners, commands, code, fixture, sanitize)
+        records, _, _ = run(directory, rows, owners, commands, code, fixture, sanitize,
+                            readback=readback, before_build=before_build)
     return records
 
 

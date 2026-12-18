@@ -24,6 +24,7 @@ RECORD_CASES = "makoto-linear/4-record-cases/1"
 FINITE_COLLECTIONS = "makoto-linear/4-finite-collections/1"
 CONSTRUCTOR_EQUALITY = "makoto-linear/4-constructor-equality/1"
 RECORD_SEQUENCES = "makoto-linear/4-record-sequences/1"
+FINITE_CONTRACTS = "makoto-linear/4-finite-contracts/1"
 CLOSED_STORE = "makoto-linear/4-closed-store/1"
 RECORD_PATHS = "makoto-linear/4-record-paths/1"
 STRUCTURAL_WF = "makoto-linear/4-structural-wf/1"
@@ -33,7 +34,7 @@ MAP_UPDATES = "makoto-linear/4-map-updates/1"
 RECORD_CONCAT = "makoto-linear/4-record-concat/1"
 PREPARED_PROFILES = (CONTIGUOUS, GUARDED_PUSH, HOST_EQUALITY, CRYPTO_EQUALITY, CLOSED_CONSTRUCTOR,
                      GUARDED_DATA, RECORD_CASES, FINITE_COLLECTIONS, CONSTRUCTOR_EQUALITY,
-                     RECORD_SEQUENCES, CLOSED_STORE, RECORD_PATHS, STRUCTURAL_WF, FOLD_STEP, MAP_CANCEL, MAP_UPDATES, RECORD_CONCAT)
+                     RECORD_SEQUENCES, FINITE_CONTRACTS, CLOSED_STORE, RECORD_PATHS, STRUCTURAL_WF, FOLD_STEP, MAP_CANCEL, MAP_UPDATES, RECORD_CONCAT)
 
 
 def canonical(value):
@@ -90,7 +91,9 @@ def domain_inputs(definitions, statements, toolchain):
 
 
 def matches_profile(profile, cert):
-    """Specialized profiles identify prepared certificates under an ordinary /4 Ofuda."""
+    """Check the wire identity. Source replay determines whether the goal requires
+    the finite-contract preparation or belongs to a different /4 route.
+    """
     if profile not in (PROFILE, PROFILE_4):
         return False
     if "prepared" in cert and (profile != PROFILE_4 or cert["prepared"] is not True):

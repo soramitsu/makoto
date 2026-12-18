@@ -1,5 +1,6 @@
 """Bind proof-admitted canonical Core to the terms used in PE entry theorems."""
 
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -12,10 +13,77 @@ import writer_translate
 DIAGNOSTICS = ("octet", "pair", "workspace")
 WRITERS = ("mask", "codec", "ledger", "fill", "search", "divrem", "transfer")
 FIXTURES = DIAGNOSTICS + WRITERS
+DECODERS = ("CoreJson", "CoreBytes", "DecodeCommon")
+
+
+def release_modules(writers):
+    model = "Writer" if writers else "Source"
+    return (*DECODERS, "Decode" + model, "CoreRefinement", model + "Refinement")
 
 
 def theorems(writers):
     return {name: name + "_core" for name in (WRITERS if writers else DIAGNOSTICS)}
+
+
+def release_theorems(writers):
+    return {name: name + "_release" for name in theorems(writers)}
+
+
+def string(s):
+    if any(not 32 <= ord(c) <= 126 or c in '"\\' for c in s):
+        raise ValueError("unsupported Core JSON string")
+    return f'"{s}"'
+
+
+def tree(value):
+    """Supply a candidate JSON tree. Lean checks its complete serialization."""
+    if isinstance(value, dict):
+        fields = (f"({string(key)}, {tree(child)})" for key, child in value.items())
+        return ".obj [" + ", ".join(fields) + "]"
+    if isinstance(value, list):
+        return ".arr [" + ", ".join(map(tree, value)) + "]"
+    if value is None:
+        return ".nil"
+    if type(value) is bool:
+        return ".bool " + str(value).lower()
+    if type(value) is int and 0 <= value < 10**20:
+        return f".nat {value}"
+    if isinstance(value, str):
+        return ".str " + string(value)
+    raise ValueError("unsupported Core JSON value")
+
+
+def release_proof(name, raw):
+    if name in WRITERS:
+        model = "Writer"
+        agreement = "Writer.RefinesEntry p program chunks"
+        proof = f"{name}_core.refinement"
+    else:
+        model = "Source"
+        reads = {"octet": 1, "workspace": 0, "pair": 2}[name]
+        stream = "pairStream" if name == "pair" else "fromStream"
+        agreement = f"∀ input, Source.RefinesEntry p program input ({stream} input) {reads}"
+        proof = f"fun input => ({name}_core input).refinement"
+    # The conclusion names the original bytes. The candidate tree and the
+    # Python projection appear only in the proof, never as assumptions.
+    return f"""import CoreBytes
+import Decode{model}
+import {model}Refinement
+import {name.capitalize()}Source
+open NativeProof.CoreJson Windows
+set_option maxRecDepth 50000
+set_option maxHeartbeats 100000000
+
+private def tree : J := {tree(json.loads(raw))}
+def releasedCore : CoreBytes.Bytes := ({len(raw)}, 0x{raw[::-1].hex()})
+
+theorem {name}_release :
+    ∃ j p, CoreBytes.encode 128 j = some releasedCore ∧
+      {model}.decode j = some p ∧ ({agreement}) :=
+  ⟨tree, {name}Source, by decide +kernel, by core_refl, {proof}⟩
+
+#print axioms {name}_release
+"""
 
 
 def export(makotoc, directory, entries):
@@ -34,6 +102,16 @@ def export(makotoc, directory, entries):
         (root / f"{name}.json").write_bytes(raw)
 
 
+def read_core(directory, entries, name):
+    path = directory / "core" / f"{name}.json"
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"missing or invalid Core for {name}")
+    raw = path.read_bytes()
+    if receipt.digest("core", raw) != entries[name]["core"]:
+        raise ValueError(f"wrong Windows Core digest for {name}")
+    return raw
+
+
 def programs(directory, entries, *, writers=False):
     root = directory / "core"
     if (root.is_symlink() or not root.is_dir()
@@ -43,12 +121,6 @@ def programs(directory, entries, *, writers=False):
     translate = writer_translate.translate if writers else core_translate.translate
     lines = ["import Core" + model, "", "open Windows", ""]
     for name in theorems(writers):
-        path = root / f"{name}.json"
-        if path.is_symlink() or not path.is_file():
-            raise ValueError(f"missing or invalid Core for {name}")
-        raw = path.read_bytes()
-        if receipt.digest("core", raw) != entries[name]["core"]:
-            raise ValueError(f"wrong Windows Core digest for {name}")
-        term = translate(raw)
+        term = translate(read_core(directory, entries, name))
         lines.append(f"def {name}Source : {model}.Program := {term}\n")
     return "\n".join(lines)

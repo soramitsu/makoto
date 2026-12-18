@@ -158,6 +158,9 @@ pub(crate) struct Evaluator<'p> {
     depth: u32,
     peak_depth: u32,
     memo: Option<Memo>,
+    /// In a proof reduction, stop at the first undecided operand even if a
+    /// later operand could decide the enclosing connective or quantifier.
+    strict: bool,
     speculative: u32,
     in_old: bool,
     bounds: Vec<(BoundId, SpecValue)>,
@@ -170,7 +173,12 @@ fn unknown<T>(reason: impl Into<String>) -> R<T> {
 
 impl<'p> Evaluator<'p> {
     pub fn new(p: &'p Program, limits: Limits) -> Self {
-        Evaluator { p, limits, steps: 0, depth: 0, peak_depth: 0, memo: None, speculative: 0, in_old: false, bounds: Vec::new(), coercions: 0 }
+        Evaluator { p, limits, steps: 0, depth: 0, peak_depth: 0, memo: None, strict: false, speculative: 0, in_old: false, bounds: Vec::new(), coercions: 0 }
+    }
+
+    pub(crate) fn strict(mut self) -> Self {
+        self.strict = true;
+        self
     }
 
     pub fn with_memo(mut self, memo: &Memo) -> Self {
@@ -211,7 +219,7 @@ impl<'p> Evaluator<'p> {
                 match self.truth(env, p) {
                     Ok(true) => {}
                     Ok(false) => return Ok(false),
-                    Err(Stop::Unknown(r)) => pending = Some(r),
+                    Err(Stop::Unknown(r)) if !self.strict => pending = Some(r),
                     Err(d) => return Err(d),
                 }
             }
@@ -760,7 +768,7 @@ impl<'p> Evaluator<'p> {
                 match self.truth(env, a) {
                     Ok(l) if l == short => boolv(short_result),
                     Ok(_) => self.eval(env, b),
-                    Err(Stop::Unknown(r)) => {
+                    Err(Stop::Unknown(r)) if !self.strict => {
                         // `? && false` is false, `? || true` and `? ==> true` are true.
                         let decisive = !matches!(op, And);
                         match self.speculate(|s| s.truth(env, b)) {
@@ -847,7 +855,7 @@ impl<'p> Evaluator<'p> {
             match r {
                 Ok(v) if v != forall => return Ok(v),
                 Ok(_) => {}
-                Err(Stop::Unknown(r)) => {
+                Err(Stop::Unknown(r)) if !self.strict => {
                     self.memo = None;
                     if first_unknown.is_none() {
                         first_unknown = Some(r);

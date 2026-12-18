@@ -148,3 +148,67 @@ fn column_loop_with_a_call_and_early_return_hoists_only_stable_bounds() {
     let mutated = program(&SOURCE.replace("add(&mut total", "add(&mut i"));
     assert!(range_plan(&mutated, "batch").is_none());
 }
+
+#[test]
+fn calls_inside_a_failure_arm_keep_only_the_loop_head_bound() {
+    const SOURCE: &str = r#"
+        fn replace(slot: &mut usize, value: usize) { slot = value; }
+        fn batch(tags: &[u8], amounts: &[u8], end: usize, next: usize) -> usize {
+            let mut i = 0usize;
+            let mut sum = 0usize;
+            while i < end decreases end - i {
+                let tag = tags[i];
+                if tag == 0 {
+                    let mut slot = i + 1;
+                    replace(&mut slot, next);
+                    replace(&mut sum, amounts[i] as usize);
+                    return sum +% (amounts[slot] as usize);
+                }
+                i += 1;
+            }
+            sum
+        }
+        fn main() {}
+    "#;
+    let p = program(SOURCE);
+    let plan = range_plan(&p, "batch").unwrap();
+    assert_eq!(
+        plan.guard.as_deref(),
+        Some("v2 <= v0->len && v2 <= v1->len")
+    );
+    assert_eq!(plan.sites.len(), 3); // tags[i], amounts[i], and the increment.
+    for mode in [Mode::Checked, Mode::Release] {
+        let c = emit_c(&p, mode).unwrap();
+        let body = implementation(&c, &p, "batch");
+        let (fast, fallback) = body.split_once("\n    else {").unwrap();
+        let check = if mode == Mode::Checked {
+            ", 101);"
+        } else {
+            " % "
+        };
+        // next is arbitrary. The use of slot still needs a check on both paths.
+        assert_eq!(fast.matches(check).count(), 1);
+        assert_eq!(fallback.matches(check).count(), 3);
+        for path in [fast, fallback] {
+            assert_eq!(
+                path.matches(&format!("mk_fn{}(", function(&p, "replace").0))
+                    .count(),
+                2
+            );
+        }
+    }
+
+    for changed in [
+        SOURCE.replace("replace(&mut slot,", "replace(&mut i,"),
+        SOURCE.replace(
+            "replace(&mut slot, next);",
+            "if next == 0 { replace(&mut slot, next); }",
+        ),
+        SOURCE.replace(
+            "replace(&mut slot, next);",
+            &"replace(&mut slot, next);".repeat(81),
+        ),
+    ] {
+        assert!(range_plan(&program(&changed), "batch").is_none());
+    }
+}

@@ -1,0 +1,790 @@
+diff --git a/httparse/src/httparse.mkt b/httparse/src/httparse.mkt
+--- a/httparse/src/httparse.mkt
++++ b/httparse/src/httparse.mkt
+@@ -3,35 +3,49 @@
+ {
+     if b >= 65 && b <= 90 { b + 32 } else { b }
+ }
++
+ fn equals(data: &[u8], at: usize, end: usize, s: &[u8]) -> bool
+     requires at <= end <= data.len()
+     ensures result ==> end - at == s.len()
++    ensures result == eq_value(data, at as int, end as int, s)
+ {
+     if end - at != s.len() {
+         return false;
+     }
+     let mut i: usize = 0;
+     while i < s.len()
++        invariant i <= s.len()
++        invariant eq_tail(data, at as int, s, 0, s.len()) == eq_tail(data, at as int, s, i as int, s.len() - i)
+         decreases s.len() - i
+     {
+         if lower(data[at + i]) != s[i] {
+             return false;
+         }
++        proof { eq_advance(data, at as int, s, i as int, s.len() - i); }
+         i += 1;
+     }
+     true
+ }
++
+ fn digit(b: u8) -> bool
+     ensures result == (48 <= b <= 57)
+ {
+     b >= 48 && b <= 57
+ }
+-fn ows(b: u8) -> bool {
++
++fn ows(b: u8) -> bool
++    ensures result == space_byte(b)
++{
+     b == 32 || b == 9
+ }
++
+ fn number(data: &[u8], at: usize, end: usize) -> Option<u64>
+     requires end <= data.len()
+     ensures result != None ==> at < end && 48 <= data[at] <= 57
++    ensures match result {
++        Some(n) => decimal_value(data, at as int, end as int) == n,
++        None => decimal_value(data, at as int, end as int) == -1,
++    }
+ {
+     if at >= end {
+         return None;
+@@ -39,7 +53,9 @@
+     let mut i = at;
+     let mut n: u64 = 0;
+     while i < end
+-        invariant at <= i && (i == at || 48 <= data[at] <= 57)
++        invariant at <= i <= end
++        invariant decimal_tail(data, at as int, end - at, 0) == decimal_tail(data, i as int, end - i, n as int)
++        invariant i == at || 48 <= data[at] <= 57
+         decreases end - i
+     {
+         let b = data[i];
+@@ -55,6 +71,7 @@
+     }
+     Some(n)
+ }
++
+ pub fn header_end(data: &[u8], start: usize, used: usize) -> Option<usize> {
+     if used > data.len() || start > used || used < 4 {
+         return None;
+@@ -64,19 +81,31 @@
+         invariant start <= i <= used
+         invariant i + 3 <= used || i == start
+         invariant clear_prefix(data, start as int, i as int)
++        invariant header_tail(data, start as int, used - start) == header_tail(data, i as int, used - i)
+         decreases used - i
+     {
+         if data[i] == 13 && data[i + 1] == 10 && data[i + 2] == 13 && data[i + 3] == 10 {
+-            proof { delimiter_hit(data, start as int, used - 3, i as int); }
++            proof {
++                delimiter_hit(data, start as int, used - 3, i as int);
++                header_hit(data, i as int, used - i);
++            }
+             return Some(i + 4);
+         }
+-        proof { delimiter_step(data, start as int, i as int); }
++        proof {
++            delimiter_step(data, start as int, i as int);
++            header_advance(data, i as int, used - i);
++        }
+         i += 1;
+     }
+     None
+ }
++
+ fn line(data: &[u8], start: usize, end: usize) -> Option<usize>
+     requires end <= data.len()
++    ensures start <= end ==> match result {
++        Some(i) => line_tail(data, start as int, end - start) == i,
++        None => line_tail(data, start as int, end - start) == -1,
++    }
+     ensures match result {
+         Some(i) => start <= i && i + 2 <= end,
+         None => true,
+@@ -85,13 +114,17 @@
+     let mut i = start;
+     while i < end
+         invariant start <= i
++        invariant start <= end ==> i <= end
++        invariant start <= end ==> line_tail(data, start as int, end - start) == line_tail(data, i as int, end - i)
+         decreases end - i
+     {
+         let b = data[i];
+         if b == 13 {
+             if i + 1 < end && data[i + 1] == 10 {
++                proof { line_hit(data, i as int, end - i); }
+                 return Some(i);
+             }
++            proof { line_bad_cr(data, i as int, end - i); }
+             return None;
+         }
+         if (b < 32 && b != 9) || b == 127 {
+@@ -101,6 +134,174 @@
+     }
+     None
+ }
++
++fn name_end(data: &[u8], pos: usize, next: usize) -> usize
++    requires pos <= next <= data.len()
++    ensures pos <= result <= next
++    ensures result == field_name_end(data, pos as int, next - pos)
++{
++    let mut colon = pos;
++    while colon < next && http_field::name_byte(data[colon]) != None
++        invariant pos <= colon <= next
++        invariant field_name_end(data, pos as int, next - pos) == field_name_end(data, colon as int, next - colon)
++        decreases next - colon
++    {
++        proof { name_advance(data, colon as int, next - colon); }
++        colon += 1;
++    }
++    colon
++}
++
++fn ltrim(data: &[u8], from: usize, next: usize) -> usize
++    requires from <= next <= data.len()
++    ensures from <= result <= next
++    ensures result == trim_start(data, from as int, next - from)
++{
++    let mut start = from;
++    while start < next && ows(data[start])
++        invariant from <= start <= next
++        invariant trim_start(data, from as int, next - from) == trim_start(data, start as int, next - start)
++        decreases next - start
++    {
++        start += 1;
++    }
++    start
++}
++
++fn rtrim(data: &[u8], start: usize, next: usize) -> usize
++    requires start <= next <= data.len()
++    ensures start <= result <= next
++    ensures result == trim_stop(data, next as int, next - start)
++{
++    let mut stop = next;
++    while stop > start && ows(data[stop - 1])
++        invariant start <= stop <= next
++        invariant trim_stop(data, next as int, next - start) == trim_stop(data, stop as int, stop - start)
++        decreases stop - start
++    {
++        proof { trim_advance(data, stop as int, stop - start); }
++        stop -= 1;
++    }
++    stop
++}
++
++const FIELD_INVALID: u8 = 0;
++const FIELD_LENGTH: u8 = 1;
++const FIELD_TYPE: u8 = 2;
++const FIELD_CHUNKED: u8 = 3;
++const FIELD_OTHER: u8 = 4;
++
++#[derive(Copy)]
++struct Field {
++    kind: u8,
++    start: usize,
++    stop: usize,
++    length: u64,
++}
++
++fn classify(data: &[u8], pos: usize, colon: usize, start: usize, stop: usize) -> Field
++    requires 15 <= pos < colon < start <= stop <= data.len()
++    ensures result.kind <= FIELD_OTHER
++    ensures result.start == start && result.stop == stop
++    ensures result.kind == FIELD_LENGTH ==> pos + 14 == colon && start < stop && 48 <= data[start] <= 57
++    ensures result.kind == FIELD_TYPE ==> start < stop
++    ensures result.kind == FIELD_CHUNKED ==> pos + 17 == colon && start + 7 == stop && data[7] == 49
++    ensures value_code(data, pos as int, colon as int, start as int, stop as int)
++        == (if result.kind == FIELD_INVALID { -1 } else if result.kind == FIELD_LENGTH { result.length as int }
++            else if result.kind == FIELD_TYPE { -3 } else if result.kind == FIELD_CHUNKED { -2 } else { -4 })
++{
++    let cl = b"content-length";
++    let ct = b"content-type";
++    let te = b"transfer-encoding";
++    let enc = b"content-encoding";
++    let identity = b"identity";
++    let bad = Field { kind: FIELD_INVALID, start: start, stop: stop, length: 0 };
++    if equals(&data, pos, colon, &cl) {
++        let n = match number(&data, start, stop) {
++            Some(v) => v,
++            None => { return bad; }
++        };
++        return Field { kind: FIELD_LENGTH, start: start, stop: stop, length: n };
++    }
++    if equals(&data, pos, colon, &ct) {
++        if start == stop { return bad; }
++        return Field { kind: FIELD_TYPE, start: start, stop: stop, length: 0 };
++    }
++    if equals(&data, pos, colon, &te) {
++        let coding = b"chunked";
++        if data[7] != 49 || !equals(&data, start, stop, &coding) { return bad; }
++        return Field { kind: FIELD_CHUNKED, start: start, stop: stop, length: 0 };
++    }
++    if equals(&data, pos, colon, &enc) && !equals(&data, start, stop, &identity) {
++        return bad;
++    }
++    Field { kind: FIELD_OTHER, start: start, stop: stop, length: 0 }
++}
++
++fn field(data: &[u8], pos: usize, next: usize) -> Field
++    requires 15 <= pos <= next <= data.len()
++    ensures result.kind <= FIELD_OTHER
++    ensures result.kind == FIELD_LENGTH ==> pos + 15 <= result.start < next && 48 <= data[result.start] <= 57
++    ensures result.kind == FIELD_TYPE ==> pos < result.start < result.stop <= next
++    ensures result.kind == FIELD_CHUNKED ==> pos + 25 <= next && data[7] == 49
++    ensures header_code(data, pos as int, next as int)
++        == (if result.kind == FIELD_INVALID { -1 } else if result.kind == FIELD_LENGTH { result.length as int }
++            else if result.kind == FIELD_TYPE { -3 } else if result.kind == FIELD_CHUNKED { -2 } else { -4 })
++{
++    let colon = name_end(&data, pos, next);
++    if colon == pos || colon >= next || data[colon] != 58 {
++        return Field { kind: FIELD_INVALID, start: 0, stop: 0, length: 0 };
++    }
++    let start = ltrim(&data, colon + 1, next);
++    let stop = rtrim(&data, start, next);
++    classify(&data, pos, colon, start, stop)
++}
++
++fn version_ok(data: &[u8]) -> bool
++    requires data.len() >= 7
++    ensures result == version_tail(data, 0, 7)
++{
++    let version = b"HTTP/1.";
++    let mut i: usize = 0;
++    while i < 7
++        invariant i <= 7
++        invariant version_tail(data, 0, 7) == version_tail(data, i as int, 7 - i)
++        decreases 7 - i
++    {
++        if data[i] != version[i] {
++            return false;
++        }
++        i += 1;
++    }
++    true
++}
++
++fn status_line(data: &[u8], first: usize) -> Option<u16>
++    requires data.len() >= 16
++    ensures (result != None) == status_ok(data, first as int)
++    ensures match result {
++        Some(status) => first >= 13 && 100 <= status <= 599 && status == status_value(data),
++        None => true,
++    }
++{
++    if !version_ok(&data) {
++        return None;
++    }
++    if first < 13 || (data[7] != 48 && data[7] != 49) || data[8] != 32 || data[12] != 32 {
++        return None;
++    }
++    let status = match http_status::read(&data, 9, 12) {
++        Some(v) => v,
++        None => {
++            return None;
++        }
++    };
++    if status > 599 {
++        return None;
++    }
++    Some(status)
++}
++
+ pub fn response(data: &[u8], used: usize) -> Option<Response> {
+     if used > data.len() || used < 16 {
+         return None;
+@@ -122,28 +323,29 @@
+             return None;
+         }
+     };
+-    let version = b"HTTP/1.";
+-    let mut i: usize = 0;
+-    while i < 7
+-        decreases 7 - i
+-    {
+-        if data[i] != version[i] {
+-            return None;
+-        }
+-        i += 1;
+-    }
+-    if first < 13 || (data[7] != 48 && data[7] != 49) || data[8] != 32 || data[12] != 32 {
+-        return None;
+-    }
+-    let status = match http_status::read(&data, 9, 12) {
++    let status = match status_line(&data, first) {
+         Some(v) => v,
+-        None => {
+-            return None;
+-        }
++        None => { return None; }
+     };
+-    if status > 599 {
+-        return None;
+-    }
++    parse_fields(&data, first, end, status)
++}
++
++fn parse_fields(data: &[u8], first: usize, end: usize, status: u16) -> Option<Response>
++    requires 13 <= first && first + 2 <= end <= data.len()
++    ensures match result {
++        Some(h) => h.header_bytes == end && h.status == status && 35 <= end
++            && (h.chunked ==> end >= 44 && data[7] == 49 && h.content_length == 0)
++            && (!h.chunked ==> framing_digit(data, 30, end as int))
++            && ((h.content_type_start == 0 && h.content_type_end == 0)
++                || (0 < h.content_type_start < h.content_type_end && h.content_type_end <= end - 2)),
++        None => true,
++    }
++    ensures match result {
++        Some(h) => field_tail(data, end as int, first + 2, 128, 0, false, false, false)
++            == (if h.chunked { -2 } else { h.content_length as int }),
++        None => field_tail(data, end as int, first + 2, 128, 0, false, false, false) == -1,
++    }
++{
+     let mut pos = first + 2;
+     let mut n: u64 = 0;
+     let mut has_length = false;
+@@ -158,6 +360,8 @@
+         invariant has_length ==> pos >= 15 + 18
+         invariant chunked ==> pos >= 15 + 27 && data[7] == 49
+         invariant fields <= 128
++        invariant field_tail(data, end as int, first + 2, 128, 0, false, false, false)
++            == field_tail(data, end as int, pos as int, 128 - fields, n as int, has_length, chunked, cs != 0)
+         invariant cs == 0 ==> ce == 0
+         invariant cs != 0 ==> cs < ce
+         invariant ce <= pos
+@@ -168,69 +372,61 @@
+         if fields == 128 {
+             return None;
+         }
+-        fields += 1;
+         let next = match line(&data, pos, end) {
+             Some(v) => v,
+             None => {
+                 return None;
+             }
+         };
+-        let mut colon = pos;
+-        while colon < next && http_field::name_byte(data[colon]) != None
+-            invariant pos <= colon <= next
+-            decreases next - colon
+-        {
+-            colon += 1;
+-        }
+-        if colon == pos || colon >= next || data[colon] != 58 {
+-            return None;
+-        }
+-        let mut start = colon + 1;
+-        let mut stop = next;
+-        while start < stop && ows(data[start])
+-            invariant colon < start <= stop
+-            decreases stop - start
+-        {
+-            start += 1;
+-        }
+-        while stop > start && ows(data[stop - 1])
+-            invariant start <= stop <= next
+-            decreases stop - start
+-        {
+-            stop -= 1;
+-        }
+-        let cl = b"content-length";
+-        let ct = b"content-type";
+-        let te = b"transfer-encoding";
+-        let enc = b"content-encoding";
+-        let identity = b"identity";
+-        if equals(&data, pos, colon, &cl) {
++        let f = field(&data, pos, next);
++        if f.kind == FIELD_INVALID { return None; }
++        if f.kind == FIELD_LENGTH {
+             if has_length {
++                proof {
++                    step_duplicate_length(
++                        data, end as int, pos as int, 128 - fields, n as int,
++                        has_length, chunked, cs != 0, next as int, f.length as int,
++                    );
++                }
+                 return None;
+             }
+-            n = match number(&data, start, stop) {
+-                Some(v) => v,
+-                None => {
+-                    return None;
+-                }
+-            };
+-            proof { length_digit(data, start as int, 30, end as int); }
++            proof {
++                step_length(
++                    data, end as int, pos as int, 128 - fields, n as int,
++                    has_length, chunked, cs != 0, next as int, f.length as int,
++                );
++            }
++            n = f.length;
++            proof { length_digit(data, f.start as int, 30, end as int); }
+             has_length = true;
+-        } else if equals(&data, pos, colon, &ct) {
+-            if cs != 0 || start == stop {
+-                return None;
+-            }
+-            cs = start;
+-            ce = stop;
+-        } else if equals(&data, pos, colon, &te) {
+-            let coding = b"chunked";
+-            if chunked || data[7] != 49 || !equals(&data, start, stop, &coding) {
+-                return None;
++        } else if f.kind == FIELD_TYPE {
++            if cs != 0 { return None; }
++            proof {
++                step_content_type(
++                    data, end as int, pos as int, 128 - fields, n as int,
++                    has_length, chunked, cs != 0, next as int,
++                );
++            }
++            cs = f.start;
++            ce = f.stop;
++        } else if f.kind == FIELD_CHUNKED {
++            if chunked { return None; }
++            proof {
++                step_chunked(
++                    data, end as int, pos as int, 128 - fields, n as int,
++                    has_length, chunked, cs != 0, next as int,
++                );
+             }
+             chunked = true;
+-        } else if (equals(&data, pos, colon, &enc) && !equals(&data, start, stop, &identity)) {
+-            return None;
+-        }
++        } else {
++            proof {
++                step_ordinary(
++                    data, end as int, pos as int, 128 - fields, n as int,
++                    has_length, chunked, cs != 0, next as int,
++                );
++            }
++        }
++        fields += 1;
+         pos = next + 2;
+     }
+     if has_length == chunked || pos != end - 2 {
+diff --git a/httparse/src/httparse.proof.mkt b/httparse/src/httparse.proof.mkt
+--- a/httparse/src/httparse.proof.mkt
++++ b/httparse/src/httparse.proof.mkt
+@@ -32,3 +32,104 @@
+         assert !(48 <= data[at] <= 57);
+     }
+ }
++
++lemma header_advance(data: Seq<u8>, at: int, left: int)
++    requires 0 <= at && 4 <= left && at + left <= data.len()
++    requires !separator(data, at)
++    ensures header_tail(data, at, left) == header_tail(data, at + 1, left - 1)
++{}
++
++lemma header_hit(data: Seq<u8>, at: int, left: int)
++    requires 0 <= at && 4 <= left && at + left <= data.len()
++    requires separator(data, at)
++    ensures header_tail(data, at, left) == at + 4
++{}
++
++lemma eq_advance(data: Seq<u8>, start: int, s: Seq<u8>, i: int, left: int)
++    requires 0 <= start && 0 <= i && 0 < left && start + i + left <= data.len() && i + left <= s.len()
++    requires (if 65 <= data[start + i] <= 90 { data[start + i] + 32 } else { data[start + i] as int }) == s[i]
++    ensures eq_tail(data, start, s, i, left) == eq_tail(data, start, s, i + 1, left - 1)
++{}
++
++lemma line_hit(data: Seq<u8>, at: int, left: int)
++    requires 0 <= at && 2 <= left && at + left <= data.len()
++    requires data[at] == 13 && data[at + 1] == 10
++    ensures line_tail(data, at, left) == at
++{}
++
++lemma line_bad_cr(data: Seq<u8>, at: int, left: int)
++    requires 0 <= at && 0 < left && at + left <= data.len()
++    requires data[at] == 13 && (left == 1 || data[at + 1] != 10)
++    ensures line_tail(data, at, left) == -1
++{}
++
++lemma name_advance(data: Seq<u8>, at: int, left: int)
++    requires 0 <= at && 0 < left && at + left <= data.len()
++    requires token_byte(data[at])
++    ensures field_name_end(data, at, left) == field_name_end(data, at + 1, left - 1)
++{}
++
++lemma trim_advance(data: Seq<u8>, at: int, left: int)
++    requires 0 < left <= at <= data.len()
++    requires space_byte(data[at - 1])
++    ensures trim_stop(data, at, left) == trim_stop(data, at - 1, left - 1)
++{}
++
++lemma step_length(
++    data: Seq<u8>, end: int, pos: int, left: int, n: int,
++    has_length: bool, chunked: bool, has_type: bool, next: int, length: int,
++)
++    requires 0 <= pos < end - 2 && end <= data.len() && left > 0
++    requires next == line_tail(data, pos, end - pos) && next >= 0
++    requires header_code(data, pos, next) == length && length >= 0
++    requires !has_length
++    ensures field_tail(data, end, pos, left, n, has_length, chunked, has_type)
++        == field_tail(data, end, next + 2, left - 1, length, true, chunked, has_type)
++{}
++
++lemma step_duplicate_length(
++    data: Seq<u8>, end: int, pos: int, left: int, n: int,
++    has_length: bool, chunked: bool, has_type: bool, next: int, length: int,
++)
++    requires 0 <= pos < end - 2 && end <= data.len() && left > 0
++    requires next == line_tail(data, pos, end - pos) && next >= 0
++    requires header_code(data, pos, next) == length && length >= 0
++    requires has_length
++    ensures field_tail(data, end, pos, left, n, has_length, chunked, has_type)
++        == -1
++{}
++
++lemma step_content_type(
++    data: Seq<u8>, end: int, pos: int, left: int, n: int,
++    has_length: bool, chunked: bool, has_type: bool, next: int,
++)
++    requires 0 <= pos < end - 2 && end <= data.len() && left > 0
++    requires next == line_tail(data, pos, end - pos) && next >= 0
++    requires header_code(data, pos, next) == -3
++    requires !has_type
++    ensures field_tail(data, end, pos, left, n, has_length, chunked, has_type)
++        == field_tail(data, end, next + 2, left - 1, n, has_length, chunked, true)
++{}
++
++lemma step_chunked(
++    data: Seq<u8>, end: int, pos: int, left: int, n: int,
++    has_length: bool, chunked: bool, has_type: bool, next: int,
++)
++    requires 0 <= pos < end - 2 && end <= data.len() && left > 0
++    requires next == line_tail(data, pos, end - pos) && next >= 0
++    requires header_code(data, pos, next) == -2
++    requires !chunked
++    ensures field_tail(data, end, pos, left, n, has_length, chunked, has_type)
++        == field_tail(data, end, next + 2, left - 1, n, has_length, true, has_type)
++{}
++
++lemma step_ordinary(
++    data: Seq<u8>, end: int, pos: int, left: int, n: int,
++    has_length: bool, chunked: bool, has_type: bool, next: int,
++)
++    requires 0 <= pos < end - 2 && end <= data.len() && left > 0
++    requires next == line_tail(data, pos, end - pos) && next >= 0
++    requires header_code(data, pos, next) == -4
++    ensures field_tail(data, end, pos, left, n, has_length, chunked, has_type)
++        == field_tail(data, end, next + 2, left - 1, n, has_length, chunked, has_type)
++{}
+diff --git a/httparse/src/httparse.spec.mkt b/httparse/src/httparse.spec.mkt
+--- a/httparse/src/httparse.spec.mkt
++++ b/httparse/src/httparse.spec.mkt
+@@ -22,8 +22,190 @@
+     forall |j in start..stop| !separator(data, j)
+ }
+
++// Each scanning function returns its first stopping point, or -1 when
++// the input does not contain a valid terminator.
++spec fn header_tail(data: Seq<u8>, at: int, left: int) -> int
++    requires 0 <= at && 0 <= left && at + left <= data.len()
++    decreases left
++{
++    if left < 4 { -1 }
++    else if separator(data, at) { at + 4 }
++    else { header_tail(data, at + 1, left - 1) }
++}
++
++spec fn line_tail(data: Seq<u8>, at: int, left: int) -> int
++    requires 0 <= at && 0 <= left && at + left <= data.len()
++    decreases left
++{
++    if left == 0 { -1 } else {
++        let b = data[at];
++        if b == 13 && left >= 2 && data[at + 1] == 10 { at }
++        else if (b < 32 && b != 9) || b == 127 { -1 }
++        else { line_tail(data, at + 1, left - 1) }
++    }
++}
++
++spec fn eq_tail(data: Seq<u8>, start: int, s: Seq<u8>, i: int, left: int) -> bool
++    requires 0 <= start && 0 <= i && 0 <= left && start + i + left <= data.len() && i + left <= s.len()
++    decreases left
++{
++    if left == 0 { true } else {
++        let b = data[start + i];
++        let c = if 65 <= b <= 90 { b + 32 } else { b as int };
++        c == s[i] && eq_tail(data, start, s, i + 1, left - 1)
++    }
++}
++
++spec fn eq_value(data: Seq<u8>, start: int, end: int, s: Seq<u8>) -> bool {
++    0 <= start <= end <= data.len() && end - start == s.len() && eq_tail(data, start, s, 0, s.len())
++}
++
++spec fn decimal_tail(data: Seq<u8>, at: int, left: int, n: int) -> int
++    requires 0 <= at && 0 <= left && at + left <= data.len()
++    decreases left
++{
++    if left == 0 { n } else {
++        let b = data[at];
++        if b < 48 || b > 57 || n > (18446744073709551615 - (b - 48)) / 10 { -1 }
++        else { decimal_tail(data, at + 1, left - 1, n * 10 + (b - 48)) }
++    }
++}
++
++spec fn decimal_value(data: Seq<u8>, at: int, end: int) -> int {
++    if 0 <= at < end <= data.len() { decimal_tail(data, at, end - at, 0) } else { -1 }
++}
++
++spec fn token_byte(b: u8) -> bool {
++    (65 <= b <= 90) || (97 <= b <= 122) || (48 <= b <= 57)
++        || b == 33 || (35 <= b <= 39) || b == 42 || b == 43 || b == 45 || b == 46
++        || b == 94 || b == 95 || b == 96 || b == 124 || b == 126
++}
++
++spec fn field_name_end(data: Seq<u8>, at: int, left: int) -> int
++    requires 0 <= at && 0 <= left && at + left <= data.len()
++    decreases left
++{
++    if left == 0 || !token_byte(data[at]) { at }
++    else { field_name_end(data, at + 1, left - 1) }
++}
++
++spec fn space_byte(b: u8) -> bool {
++    b == 32 || b == 9
++}
++
++spec fn trim_start(data: Seq<u8>, at: int, left: int) -> int
++    requires 0 <= at && 0 <= left && at + left <= data.len()
++    decreases left
++{
++    if left == 0 || !space_byte(data[at]) { at }
++    else { trim_start(data, at + 1, left - 1) }
++}
++
++spec fn trim_stop(data: Seq<u8>, at: int, left: int) -> int
++    requires 0 <= left <= at <= data.len()
++    decreases left
++{
++    if left == 0 || !space_byte(data[at - 1]) { at }
++    else { trim_stop(data, at - 1, left - 1) }
++}
++
++// A nonnegative code is a Content-Length. Negative codes distinguish
++// an invalid line (-1), chunked (-2), Content-Type (-3) or an ignored
++// field (-4).
++spec fn value_code(data: Seq<u8>, pos: int, colon: int, start: int, stop: int) -> int {
++    if eq_value(data, pos, colon, b"content-length") {
++        decimal_value(data, start, stop)
++    } else if eq_value(data, pos, colon, b"content-type") {
++        if start == stop { -1 } else { -3 }
++    } else if eq_value(data, pos, colon, b"transfer-encoding") {
++        if data.len() >= 8 && data[7] == 49 && eq_value(data, start, stop, b"chunked") { -2 }
++        else { -1 }
++    } else if eq_value(data, pos, colon, b"content-encoding")
++        && !eq_value(data, start, stop, b"identity") { -1 }
++    else { -4 }
++}
++
++spec fn header_code(data: Seq<u8>, pos: int, next: int) -> int {
++    if 0 <= pos <= next <= data.len() {
++        let colon = field_name_end(data, pos, next - pos);
++        if pos < colon < next && data[colon] == 58 {
++            let start = trim_start(data, colon + 1, next - colon - 1);
++            if colon < start <= next {
++                let stop = trim_stop(data, next, next - start);
++                value_code(data, pos, colon, start, stop)
++            } else { -1 }
++        } else { -1 }
++    } else { -1 }
++}
++
++// Fold the header lines up to the empty line, tracking whether each
++// single-occurrence field has been seen. The result is -1 on rejection
++// and -2 for chunked framing. A fixed length is returned as is.
++spec fn field_tail(
++    data: Seq<u8>, end: int, pos: int, left: int, n: int,
++    has_length: bool, chunked: bool, has_type: bool,
++) -> int
++    requires 0 <= left
++    decreases left
++{
++    if pos >= end - 2 {
++        if pos == end - 2 && has_length != chunked {
++            if chunked { -2 } else { n }
++        } else { -1 }
++    } else if left == 0 || pos < 0 || end > data.len() { -1 }
++    else {
++        let next = line_tail(data, pos, end - pos);
++        let code = header_code(data, pos, next);
++        if next < 0 || code == -1 || (code >= 0 && has_length)
++            || (code == -3 && has_type) || (code == -2 && chunked) { -1 }
++        else {
++            field_tail(data, end, next + 2, left - 1, if code >= 0 { code } else { n },
++                has_length || code >= 0, chunked || code == -2, has_type || code == -3)
++        }
++    }
++}
++
++spec fn version_tail(data: Seq<u8>, at: int, left: int) -> bool
++    requires 0 <= at && 0 <= left && at + left <= 7 && 7 <= data.len()
++    decreases left
++{
++    let version = b"HTTP/1.";
++    left == 0 || (data[at] == version[at] && version_tail(data, at + 1, left - 1))
++}
++
++spec fn status_value(data: Seq<u8>) -> int {
++    if data.len() < 13 { -1 } else {
++        (data[9] - 48) * 100 + (data[10] - 48) * 10 + (data[11] - 48)
++    }
++}
++
++spec fn status_ok(data: Seq<u8>, first: int) -> bool {
++    data.len() >= 16 && first >= 13 && version_tail(data, 0, 7)
++        && (data[7] == 48 || data[7] == 49) && data[8] == 32 && data[12] == 32
++        && 49 <= data[9] <= 57 && 48 <= data[10] <= 57 && 48 <= data[11] <= 57
++        && status_value(data) <= 599
++}
++
++// A complete response admits one framing mode. A fixed length can be
++// zero, so use separate negative values for chunked and failed parses.
++spec fn response_framing(data: Seq<u8>, used: int) -> int {
++    if 16 <= used <= data.len() {
++        let end = header_tail(data, 0, used);
++        if 0 <= end <= used {
++            let first = line_tail(data, 0, end);
++            if status_ok(data, first) {
++                field_tail(data, end, first + 2, 128, 0, false, false, false)
++            } else { -1 }
++        } else { -1 }
++    } else { -1 }
++}
++
+ /// End of the first complete header section, including its terminating empty line.
+ pub fn header_end(data: &[u8], start: usize, used: usize) -> Option<usize>
++    ensures start <= used && used <= data.len() ==> match result {
++        Some(end) => header_tail(data, start as int, used - start) == end,
++        None => header_tail(data, start as int, used - start) == -1,
++    }
+     ensures start <= used && used <= data.len() && clear_prefix(data, start as int, used - 3)
+         ==> result == None
+     ensures start <= used && used <= data.len() ==> match result {
+@@ -46,6 +228,15 @@
+
+ /// Parse a bounded HTTP/1.0 or HTTP/1.1 response, with unambiguous framing.
+ pub fn response(data: &[u8], used: usize) -> Option<Response>
++    ensures match result {
++        Some(h) => response_framing(data, used as int) == (if h.chunked { -2 } else { h.content_length as int }),
++        None => response_framing(data, used as int) == -1,
++    }
++    ensures match result {
++        Some(h) => 0 <= used <= data.len() && h.header_bytes == header_tail(data, 0, used as int)
++            && h.status == status_value(data),
++        None => true,
++    }
+     ensures used < 35 ==> result == None
+     ensures match result {
+         Some(h) => 35 <= h.header_bytes <= used && used <= data.len() && used >= 35

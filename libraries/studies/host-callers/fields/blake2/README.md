@@ -18,7 +18,10 @@ exports. Lean and elan are hidden and the evidence cache is disabled.
 The 0.2 consumer uses the time capability and depends on the original 0.1
 module. All thirteen public functions have paired examples. The patch
 keeps the ten upstream tests and their 27 assertions. Inside the tests it
-adds only three counter invariants.
+adds loop invariants and seven proof blocks. The [test comparison](../../../blake2_tests.py)
+restores the original statements, including the existing loop bound.
+The [obligation comparison](adapter.py) maps each moved statement to
+its new ID, even when a proof step reuses its old ID.
 
 The digest specification follows a message from its little-endian words
 through 96 BLAKE2b or 80 BLAKE2s mixing steps per block. It accounts for
@@ -48,24 +51,30 @@ s.bytes + (end − at) ≤ u64::MAX
 These facts protect the byte counter even at exact capacity. Invalid
 ranges and excessive counts preserve the whole state.
 
-Coverage goes from 462/489 upstream to 872/877 in the trial. Twenty
-original assertions now replay, including the personalized 512-bit
-digest after an out-of-range update and two successful updates. The
-two upstream counter increments moved when the partial fill became a
-helper. Both had already replayed in the preceding 799/805 trial.
-Compared with that trial the new inventory retains all six open IDs,
-closes one, adds 107 proved IDs and retires 35 proved IDs. All ten
-original tests remain. No previously proved ID reopened.
+A single byte push now specifies the entire next state. The proof
+tracks the chaining value separately from the pending words. At a
+multiple of 128 the next byte starts a new block, with a compression
+only if a full block was pending. For the 385-byte vector, `pattern_step`
+handles every push and `edge_digest` checks all 14 lengths tested by
+the original branch. The unchanged final assertion compares the prefix
+digest with the result of adding a byte to a copy. The 512-bit test
+checks a 129-byte input and the personalized 256-bit test resumes
+after a full block.
 
-The five remaining assertions compare streams across forks, block
-joins, personalization and split updates. For updates spanning multiple
-blocks the contract checks acceptance and byte count. Equivalence with
-successive byte pushes remains open.
+Coverage goes from 462/489 upstream to 1,109/1,110 in the trial.
+Eighteen open IDs now replay and eight disappear, including two
+implementation counter checks moved into a helper. Relative to the
+preceding 872/877 trial, four more original assertions replay. The
+remaining assertion compares eleven split range updates with byte
+pushes and checks rejection of two invalid calls. For a successful
+update across several blocks, the contract still specifies acceptance
+and byte count. A proof of the resulting digest is missing.
 
-Ten false edits target capacity, byte placement, the pending offset,
-a digest input, block increments, feed-forward, the high counter word,
-personalization, the final block flag and output writes. The controls
-check the exact open IDs and K0201 diagnostics.
+Fifteen false edits target capacity, word placement, the pending offset,
+digest inputs, block increments, feed-forward, the high counter word,
+personalization, the final block flag, output writes and all four
+newly proved test assertions. The controls check the exact open IDs and
+K0201 diagnostics.
 
 ## Isolated runtime comparison
 
@@ -81,14 +90,14 @@ A separate 0.2 comparison library keeps the thirteen public functions,
 their contracts and all 26 examples. It adds three output-buffer
 adapters for the fixed-array results and six [examples](paired.mkt.in).
 Each adapter must copy the entire specified digest on success and
-leave a wrong-sized destination unchanged. The library retains six
-upstream tests whose assertions all replay. The other four tests stay in
-the linked inventory and in the separate runtime probe.
+leave a wrong-sized destination unchanged. The library retains nine
+upstream tests whose assertions all replay. The range test stays in the
+linked inventory and in the separate runtime probe.
 
-The comparison library replays 906 obligations. The 32 examples and
-six tests pass in the interpreter, checked native code, ASan and TSan.
+The comparison library replays 1,168 obligations. The 32 examples and
+nine tests pass in the interpreter, checked native code, ASan and TSan.
 The unreviewed release verifies with no assumptions or capabilities.
-A cold locked rebuild reproduces 909 files including the lock.
+A cold locked rebuild reproduces 1,171 files including the lock.
 
 The [independent comparison](compare.py) checks generated C against
 Python `hashlib` in 17,344 cases. These include all 15 literal expected
@@ -102,5 +111,5 @@ pushes, 96 rejected ranges, 16 exact-capacity cases and 444 rejected
 output calls. The counters near
 `u64::MAX` are synthetic and test admission and rollback only.
 
-Runtime comparisons do not establish the five open assertions or the full
+Runtime comparisons do not establish the open assertion or the full
 linked release gate.

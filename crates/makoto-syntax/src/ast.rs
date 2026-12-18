@@ -160,6 +160,8 @@ pub struct DocComment {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Attr {
     pub name: Ident,
+    /// Quoted equations of a contract_cases attribute.
+    pub cases: Vec<StrLit>,
     /// Empty when the attribute has no parenthesised list.
     pub args: Vec<Ident>,
     pub span: Span,

@@ -2,7 +2,6 @@
 """Measure or replay the seven input mixes for the 7f2d9dfc ARM64 batch fixture."""
 
 import argparse
-import csv
 from dataclasses import dataclass, replace
 from hashlib import sha256
 import json
@@ -13,6 +12,7 @@ from statistics import median
 import subprocess
 import sys
 
+import paired_stats
 from run import compile_commands
 
 HERE = Path(__file__).resolve().parent
@@ -32,8 +32,8 @@ OBJECT = "4418bc819164a816c0d2812f8f62b73349f67f4a2f889c9ed0ea51ebd7e1c280"
 BASELINE = "13412e5b3f790c796509370ad9cc78cc1c6f2d7f11674b9872dbbb746056bd9e"
 BODY = "a668d9f98507ba61996c2cb79c175deec2ecfdc2434e7d3f6d51835e56f4dac6"
 PREFIXES = "bd07607de7d2ccf4126ebf6907dbf460f6618b6a9be586857136ed048f49d84b"
-MIXES = "retail balanced payment95 maintenance95 carry mismatch overflow".split()
-ORDERS = ("MR", "RM", "RM", "MR")
+MIXES = paired_stats.MIXES
+ORDERS = tuple(paired_stats.SLICE)
 FILES = [*SOURCES, "kernel.o", "main.rs", "measure", "prefixes.csv", "trials.csv",
          "measurement.log", "report.json", "mixes.py", "mixes_test.py", "run.py"]
 
@@ -159,30 +159,17 @@ def stats(rows):
     }
 
 
-def summarize(out, samples):
+def summarize(out, samples, *, seen=None):
     require(type(samples) is int and samples > 0 and samples % 4 == 0, "incomplete cycle")
     require(digest(out / "prefixes.csv") == PREFIXES, "unexpected accepted prefix")
     expected = "".join(f"{mix} {samples} pairs, 16 batches per arm, all snapshots agree\n"
                        for mix in MIXES)
-    require((out / "measurement.log").read_text() == expected, "incomplete measurement")
-    with (out / "trials.csv").open(newline="") as f:
-        rows = csv.reader(f, strict=True)
-        header = "mix,trial,order,makoto_ns,rust_ns,makoto_cpu_ns,rust_cpu_ns".split(",")
-        require(next(rows, []) == header, "unexpected trial fields")
-        report = {}
-        for mix in MIXES:
-            wall, cpu = [], []
-            for i in range(samples):
-                row = next(rows, [])
-                require(len(row) == 7 and row[:3] == [mix, str(i + 1), ORDERS[i % 4]],
-                        f"unexpected trial {mix} {i+1}")
-                mw, rw, mc, rc = map(int, row[3:])
-                require(min(mw, rw, mc, rc) > 0, "bad clock")
-                wall.append((mw, rw))
-                cpu.append((mc, rc))
-            report[mix] = {"wall": stats(wall), "cpu": stats(cpu)}
-        require(next(rows, None) is None, "extra trials")
-        return report
+    require((out / "measurement.log").read_bytes() == expected.encode("ascii"), "incomplete measurement")
+    blocks = paired_stats.read_blocks(out / "trials.csv", samples, seen=seen)
+    require(list(blocks) == MIXES, "unexpected trial fields")
+    return {mix: {"wall": stats([row[:2] for row in block]),
+                  "cpu": stats([row[2:] for row in block])}
+            for mix, block in blocks.items()}
 
 
 def write(path, data):
@@ -191,6 +178,7 @@ def write(path, data):
 
 def measure(base, out, samples, body, fixture=ORIGINAL):
     require(platform.system() == "Darwin" and platform.machine() == "arm64", "need Apple ARM64")
+    require(check_inputs(base, fixture) == body, "wrong primary batch for measurement")
     out.mkdir()
     for file in SOURCES:
         data = (matching_reference(base, fixture.reference)
@@ -223,7 +211,7 @@ def measure(base, out, samples, body, fixture=ORIGINAL):
     })
 
 
-def replay(out, body, fixture=ORIGINAL):
+def replay(out, body, fixture=ORIGINAL, *, seen=None):
     data = json.loads((out / "manifest.json").read_bytes())
     require(data["baseline"] == fixture.image and data["linked_sha256"] == fixture.body, "wrong baseline")
     require(data["commands"] == compile_commands(True), "different build flags")
@@ -231,7 +219,7 @@ def replay(out, body, fixture=ORIGINAL):
     for name, expected in {**fixture.inputs, "main.rs": digest(HERE / "mixes.rs")}.items():
         require(data["files"][name] == expected, f"wrong benchmark input {name}")
     require(arm.linked(out / "measure") == body, "different linked instructions")
-    report = summarize(out, data["samples"])
+    report = summarize(out, data["samples"], seen=seen)
     expected = (json.dumps(report, indent=2, allow_nan=False) + "\n").encode()
     require(expected == (out / "report.json").read_bytes(), "summary disagreement")
     return report, data["samples"]
@@ -302,6 +290,15 @@ def main():
                         help="require a lower elapsed median ratio and majority of wins in every profile")
     args, fixture = select_fixture(parser)
     body = check_inputs(args.baseline, fixture)
+    # A standalone slice comparison also has a primary chain. Exclude its
+    # clocks just as the multi-control study readers do.
+    primary = json.loads((args.baseline / "manifest.json").read_bytes())
+    trials = args.baseline / "trials.csv"
+    require(primary["thread_cpu"] is True and primary["files"]["trials.csv"] == digest(trials),
+            "changed primary timing data")
+    seen = set()
+    require(list(paired_stats.read_blocks(trials, primary["samples"], seen=seen)) == ["chain"],
+            "expected primary chain")
     if args.out:
         n = 120 if args.samples is None else args.samples
         if n <= 0 or n % 4:
@@ -310,7 +307,7 @@ def main():
     elif args.samples is not None:
         parser.error("--samples requires --out")
     output = args.out or args.replay
-    report, samples = replay(output, body, fixture)
+    report, samples = replay(output, body, fixture, seen=seen)
     for mix, result in report.items():
         print(mix, *(f"{clock} {s['paired_median']:.4f} ({s['wins']} wins)"
                      for clock, s in result.items()))

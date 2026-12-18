@@ -216,6 +216,10 @@ verification use the C-to-Clang recipe for the build host.
 
 On Windows, use an NTFS volume for pinned source exports that contain executable Git files.
 Kamotsu preserves their executable mode in a named stream and checks it on reload.
+The [Windows services recipes](docs/windows-services.md) also support 0.2 tasks,
+files, TCP, time, random bytes, arguments and environment snapshots on both hosts.
+The optional [static Windows provider](docs/windows-services.md#static-tls-and-cryptography)
+adds TLS 1.3 clients and cryptographic operations on both architectures.
 
 Fetch the independent [Kamotsu library repositories](libraries/README.md) once with Git and Python 3.11 or newer. After the dependencies are available, the compiler works locally.
 

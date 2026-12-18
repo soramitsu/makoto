@@ -11,6 +11,8 @@ import local_audit
 import local_evaluation_audit
 import local_lookup_audit
 import local_lookup_controls
+import local_output_audit
+import local_submission_audit
 import local_predicate_capture
 import local_stream_audit
 import local_wire_audit
@@ -84,7 +86,8 @@ def check(work, sanitize, env, arena_proof, encode_events):
     negatives = [] if env is not None else None
     overlaps = [] if env is not None else None
     locals_rejected = [] if env is not None else None
-    records = header_capture.capture(work, sanitize, rejected, negatives, overlaps, locals_rejected)
+    records = header_capture.capture(work, sanitize, rejected, negatives, overlaps, locals_rejected,
+                                     readback=env is not None)
     if env is None:
         return
     with tempfile.TemporaryDirectory(prefix="transfer-lean-") as tmp:
@@ -127,7 +130,16 @@ def check(work, sanitize, env, arena_proof, encode_events):
         prove_module(Path(tmp), "ProcessDecoding", "", local_stream_audit.joined(), local)
         for name, evidence in local_stream_audit.snapshots(Path(tmp), records):
             prove_module(Path(tmp), name, "", evidence, local)
+        for name, evidence in local_output_audit.sources(Path(tmp), records):
+            prove_module(Path(tmp), name, "", evidence, local)
+        prove_module(Path(tmp), "OutputDecoding", "", local_output_audit.joined(), local)
+        for name, evidence in local_submission_audit.sources(Path(tmp), records):
+            prove_module(Path(tmp), name, "", evidence, local)
+        prove_module(Path(tmp), "SubmissionDecoding", "", local_submission_audit.joined(), local)
     mode = "ASan and UBSan" if sanitize else "ordinary C"
+    print(f"Lean and leanchecker checked 39,136 stdio operations across three layouts with {mode}.", flush=True)
+    print(f"Lean and leanchecker matched 8,302 line completions to all five files across three "
+          f"layouts with {mode}.", flush=True)
     print(f"Lean and leanchecker matched 35 replies, 388 search records, 36 owner lines, "
           f"100 allocation events and 306 descriptors per layout with {mode}. "
           "Checked the slab header for reused slots.", flush=True)

@@ -13,28 +13,31 @@ import unittest
 from unittest.mock import patch
 
 if __package__:
-    from . import report
+    from . import export, report
+    from .diagnostics import check
     from .diagnostics.blake3 import reference_bytes
     from .diagnostics import blocks, boundaries, ciphers, formation, indices, lattice, shared, streams, transactions
     from .diagnostics import arithmetic, authority, controls, domain, field_hash, interface_cases, numeric_frame
     from .diagnostics import block_compare, peer_bytes, peer_compare, signature, signer_compare
     from .diagnostics import row_compare, selection, subscription, version_compare, wire_compare
     from .diagnostics.check import (check_baseline, check_comparisons, check_linked, check_record_comparisons,
-                                    open_inventory, regression_files)
+                                    compile_driver, open_inventory, regression_files)
 else:
+    import export
     import report
+    from diagnostics import check
     from diagnostics.blake3 import reference_bytes
     from diagnostics import blocks, boundaries, ciphers, formation, indices, lattice, shared, streams, transactions
     from diagnostics import arithmetic, authority, controls, domain, field_hash, interface_cases, numeric_frame
     from diagnostics import block_compare, peer_bytes, peer_compare, signature, signer_compare
     from diagnostics import row_compare, selection, subscription, version_compare, wire_compare
     from diagnostics.check import (check_baseline, check_comparisons, check_linked, check_record_comparisons,
-                                    open_inventory, regression_files)
+                                    compile_driver, open_inventory, regression_files)
 
 from libraries.studies import qualification
 
 
-TREE = "sha256:78f0e85b9704c4c00470873d49bd71446b56cabd463f66a325abb12418fbdc11"
+TREE = "sha256:ae313fcfaaf698f9e01c04b8690c2f229f5e188edc077b563752401ab47fa7e3"
 
 
 def row(name, replayed, goal="a"):
@@ -841,17 +844,18 @@ class TrialReport(unittest.TestCase):
             folder = self.root / package
             (folder / "src").mkdir(parents=True)
             manifest = f'[package]\nname = "{package}"\n[library]\nmodules = ["{module}"]\n'
+            manifest += '[toolchain]\nmakoto = "0.2.0"\nproof_profile = "makoto-linear/4"\n'
             if package == "iroha_p2p":
                 manifest += '[dependencies]\niroha_config = { path = "../iroha_config" }\n'
-            (folder / "Kamotsu.toml").write_text(manifest)
-        (self.root / "iroha_p2p/src/peer.mkt").write_text("fn run() {}\n")
+            (folder / "Kamotsu.toml").write_bytes(manifest.encode())
+        (self.root / "iroha_p2p/src/peer.mkt").write_bytes(b"fn run() {}\n")
         dep = self.root / "iroha_config"
-        (dep / "src/config.mkt").write_text("fn read() {}\n")
-        (dep / "src/config.spec.mkt").write_text("// spec\n")
-        (dep / "src/config.proof.mkt").write_text("// proof\n")
-        (dep / "Kotowari.toml").write_text("[policy]\n")
+        (dep / "src/config.mkt").write_bytes(b"fn read() {}\n")
+        (dep / "src/config.spec.mkt").write_bytes(b"// spec\n")
+        (dep / "src/config.proof.mkt").write_bytes(b"// proof\n")
+        (dep / "Kotowari.toml").write_bytes(b"[policy]\n")
         (dep / "proofs/config").mkdir(parents=True)
-        (dep / "proofs/config/read.proof").write_text("proof\n")
+        (dep / "proofs/config/read.proof").write_bytes(b"proof\n")
         self.data = dict(package="iroha_p2p", source_tree=TREE, profile="makoto-linear/4",
                          definition_admission_error=None, unadmitted_definitions=[],
                          total=2, replayed=1, open=1, translation_counts={"direct": 1},
@@ -859,12 +863,80 @@ class TrialReport(unittest.TestCase):
                          obligations=[row("peer::run#s1.assert.1", True),
                                       row("config::read#s1.assert.1", False)])
 
-    def summary(self, complete=False, module=(), **changes):
+    def summary(self, complete=False, module=(), closed_tests=False, **changes):
         (self.root / "coverage.json").write_text(json.dumps(self.data | changes))
         with redirect_stdout(StringIO()) as output:
             report.summarize(SimpleNamespace(export=self.root, previous=None, shared_with=None,
-                                             module=module, require_complete=complete))
+                                             module=module, require_complete=complete, closed_tests=closed_tests))
         return output.getvalue()
+
+    def closed_trial(self):
+        export.select_closed_tests(self.root, "iroha_p2p")
+        done, pending = self.data["obligations"]
+        done = done | dict(translation="closed_test", evidence_profile="makoto-linear/5",
+                           goal_digest="sha256:" + "1" * 64, modular_goal_digest="sha256:" + "2" * 64,
+                           test_reduction=dict(steps=12, visits=1))
+        return dict(profile="makoto-linear/5", source_tree=report.inventory(self.root)[2],
+                    obligations=[done, pending], translation_counts={"closed_test": 1})
+
+    def test_closed_tests_selects_only_the_root_and_requires_matching_coverage(self):
+        before = {f: f.read_bytes() for f in self.root.rglob("*") if f.is_file()}
+        with self.assertRaisesRegex(ValueError, "Expected makoto-linear/5"):
+            self.summary(closed_tests=True)
+        changes = self.closed_trial()
+        root = self.root / "iroha_p2p/Kamotsu.toml"
+        before[root] = before[root].replace(b"makoto-linear/4", b"makoto-linear/5")
+        self.assertEqual(before, {f: f.read_bytes() for f in before})
+        self.assertNotEqual(changes["source_tree"], TREE)
+        with self.assertRaisesRegex(ValueError, "Expected the original"):
+            export.select_closed_tests(self.root, "iroha_p2p")
+        with self.assertRaisesRegex(ValueError, "Expected makoto-linear/4"):
+            self.summary(**changes)
+        with self.assertRaisesRegex(ValueError, "Expected makoto-linear/5"):
+            self.summary(closed_tests=True, source_tree=changes["source_tree"])
+        self.assertIn("1 replayed by closed test reduction", self.summary(closed_tests=True, **changes))
+        with self.assertRaisesRegex(ValueError, "1 open"):
+            self.summary(closed_tests=True, complete=True, **changes)
+        with patch.object(check.subprocess, "run") as run, redirect_stdout(StringIO()):
+            with self.assertRaisesRegex(ValueError, "Expected makoto-linear/4"):
+                check.inspect("trial", self.root, {})
+            run.assert_not_called()
+            run.return_value.stdout = "iroha_p2p\t2 goals\t1 public functions\n"
+            self.assertTrue(check.inspect("trial", self.root, {}, profile="makoto-linear/5"))
+            self.assertIn(changes["obligations"][0]["goal_digest"], run.call_args.kwargs["input"])
+        root.write_bytes(before[root].replace(b"makoto-linear/5", b"makoto-linear/6"))
+        with self.assertRaisesRegex(ValueError, "explicit 0.2.0"):
+            self.summary(closed_tests=True, **changes)
+
+    def test_closed_test_details_require_a_distinct_modular_goal_and_reduction_counts(self):
+        changes = self.closed_trial()
+        done, pending = changes["obligations"]
+        for delta in [
+            {"modular_goal_digest": None}, {"modular_goal_digest": done["goal_digest"]},
+            {"modular_goal_digest": "wrong"}, {"class": "postcondition"},
+            {"evidence_profile": "makoto-linear/4"}, {"test_reduction": None},
+            {"test_reduction": {"steps": 1}}, {"test_reduction": {"steps": True, "visits": 1}},
+            {"test_reduction": {"steps": 12, "visits": -1}},
+            {"test_reduction": {"steps": 12, "visits": 12}},
+            {"test_reduction": {"steps": 100_000_001, "visits": 0}},
+            {"test_reduction": {"steps": 0, "visits": 0}},
+            {"test_reduction": {"steps": 2**64, "visits": 1}},
+        ]:
+            with self.subTest(delta=delta), self.assertRaises(ValueError):
+                self.summary(closed_tests=True, **(changes | {"obligations": [done | delta, pending]}))
+        done["test_reduction"]["visits"] = 0
+        self.assertIn("1 with zero visits", self.summary(closed_tests=True, **changes))
+        direct = done | {"translation": "direct"}
+        changes.update(obligations=[direct, pending], translation_counts={"direct": 1})
+        with self.assertRaisesRegex(ValueError, "Unexpected test reduction"):
+            self.summary(closed_tests=True, **changes)
+        del direct["test_reduction"]
+        with self.assertRaisesRegex(ValueError, "Wrong evidence profile"):
+            self.summary(closed_tests=True, **changes)
+        direct["evidence_profile"] = "makoto-linear/4"
+        self.assertIn("0 replayed by closed test reduction", self.summary(closed_tests=True, **changes))
+        direct["evidence_profile"] = "makoto-linear/4-closed-constructor/1"
+        self.assertIn("0 replayed by closed test reduction", self.summary(closed_tests=True, **changes))
 
     def test_linked_goals_and_strict_mode(self):
         self.assertIn("1/2 including dependencies, 1/1 in the root modules", self.summary())
@@ -1098,6 +1170,15 @@ class TrialReport(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "New open"):
             check_baseline({key: item | {"replayed": key == first} for key, item in rows.items()},
                            ["inventory"], baseline)
+
+    def test_blake3_driver_can_be_built_beside_the_exported_package(self):
+        (self.root / "blake3").mkdir()
+        (self.root / "target/release").mkdir(parents=True)
+        with patch("subprocess.run") as run:
+            driver = compile_driver(self.root, "blake3")
+        rustc = run.call_args.args[0]
+        self.assertEqual(rustc[rustc.index("-o") + 1], driver)
+        driver.touch(exist_ok=False)
 
     def test_rust_outputs_and_bundled_vectors_must_both_match(self):
         path = Path(__file__).parent / "diagnostics/blake3_vectors.txt"

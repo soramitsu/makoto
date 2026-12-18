@@ -1,13 +1,17 @@
-# Remaining host callers
+# Linked host callers
 
-These three [trial exports](sources.toml) use the Git revisions in the
-[main catalog](../../sources.toml). The two direct host callers are
+These three [services exports](../../README.md#exporting-a-services-library)
+use the Git revisions in the [main catalog](../../sources.toml).
+The two direct host callers are
 `iroha` and `iroha_p2p`. The peer depends on `iroha_config`, which also
 has to move to 0.2 so it can link the 0.2 reader and wipe operation.
-All three still have open proof obligations. The catalog's ordinary
-`--export-services` command leaves these trials out. All three use the same
+All three [strengthened exports](#modular-contract-verification) pass
+`makoto-linear/4`. The original trial is available with `--original`.
+The [closed-test run](#closed-test-verification) checks the same assertions
+against their linked implementations under `makoto-linear/5`.
+All three use the same [base patches](sources.toml), including the
 0.1 [arithmetic dependency patch](patches/iroha_primitives-47c9baa9-proofs.patch),
-[field and digest patches](fields/), a trial-only [Norito visibility
+[field and digest patches](fields/), a [Norito visibility
 change](patches/norito-00df9543-proofs.patch) and the
 [catalog big integer library](../../README.md#compatibility-libraries).
 The client and peer also use the trial [version](patches/iroha_version-17daf437-proofs.patch),
@@ -37,6 +41,84 @@ The [stream and encoding diagnostics](diagnostics/README.md#stream-and-encoding-
 compare the exported programs to independent calculations and pinned vectors.
 Only the three host packages can be selected as trial roots.
 
+## Modular contract verification
+
+Run `python3 -B libraries/checkout.py --export-services iroha NEW_DIRECTORY`
+from the workspace root, substituting `iroha_p2p` or `iroha_config` for the
+other two packages. The study's default `export.py` command uses this same
+catalog path. The earlier `--original` and `--closed-tests` exports remain
+available only through the study command.
+
+The default export (also available as `--modular-contracts`) uses the
+[additional source patches and equations](contracts/README.md). The
+manifest stays on `makoto-linear/4`. The original test functions and
+their ordered obligation IDs and classes are unchanged. The stronger
+definitions and hypotheses give the goals new digests.
+
+| Trial | All goals | Root modules | Formerly open | Closed using finite cases |
+| --- | ---: | ---: | ---: | ---: |
+| Client | 22,227/22,227 | 973/973 | 144 | 127 |
+| Peer | 26,303/26,303 | 1,116/1,116 | 168 | 160 |
+| Configuration | 12,559/12,559 | 879/879 | 32 | 32 |
+
+Every previously open ID passed in every applicable root. The finite
+case column counts only prior gaps. Of the 115 shared IDs, 107 used
+the finite selector in each caller. The [source proof task list](../../../docs/native-proof-tasks.md#linked-modular-contracts-on-2026-12-17)
+records the comparison and remaining limits.
+
+To run the complete gate for one root, use
+`python3 -B scripts/check-services-libraries.py --package iroha`. The
+client and peer use the linked `getrandom/conformance/world.json` for
+deterministic entropy. The runner requires all 222 tests and 843 examples
+for the client, 244 tests and 891 examples for the peer and 98 tests and
+348 examples for configuration. The [controls](contracts/controls.py)
+check the original settings assertion, three separate source edits and
+the default verifier's refusal of the client.
+
+For individual steps follow [the trial commands](#reproduce-the-trials) and use one frozen
+compiler build throughout. For an independent local rehearsal, run the
+following in the same shell. Supply an unmodified export for each build.
+The client policy explicitly allows `io`, `net`, `rand` and `time`.
+
+```sh
+study=libraries/studies/host-callers
+cp target/release/kamotsu "$work/kamotsu"
+mkdir "$work/home"
+python3 -B "$study/diagnostics/check.py" --modular-contracts --require-complete \
+    "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
+for name in iroha_config iroha iroha_p2p
+do
+    cp -R "$work/$name" "$work/release-$name"
+    pkg="$work/release-$name/$name"
+    policy="$pkg/Kotowari.toml"
+    if [ "$name" = iroha ]; then policy="$study/diagnostics/client-policy.toml"; fi
+    artifact="$pkg/target/release/$name"
+    (
+        export PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$work/home"
+        unset ELAN_HOME LEAN_PATH LEAN_SRC_PATH LEAN_SYSROOT ELAN_TOOLCHAIN
+        export KAMOTSU_EVIDENCE_CACHE="$work/cache-$name"
+        "$work/kamotsu" --package "$pkg" build --release --unreviewed
+        "$work/kamotsu" --package "$pkg" verify --unreviewed \
+            --policy "$policy" "$artifact.ofuda" "$artifact"
+        cp "$pkg/Kamotsu.lock" "$work/$name.lock"
+        mv "$pkg/target" "$work/$name-first"
+        "$work/kamotsu" --package "$pkg" build --release --locked --unreviewed
+        cmp "$work/$name.lock" "$pkg/Kamotsu.lock"
+        diff -qr "$work/$name-first/release/" "$pkg/target/release/"
+        "$work/kamotsu" --package "$pkg" verify --unreviewed \
+            --policy "$policy" "$artifact.ofuda" "$artifact"
+        "$work/kamotsu" --package "$pkg" check
+    )
+    python3 -B "$study/contracts/receipt.py" "$work/$name" \
+        "$pkg/target/release" "$pkg/Kamotsu.lock"
+done
+```
+
+`verify` replays every object without search or cache. The separate
+[receipt comparison](contracts/receipt.py) checks the cold report,
+source pin, ordered goals, policies' capability sets, lock and evidence
+bindings. These local S0 rehearsals do not grant specification approval.
+
 ## Reproduce the trials
 
 Use Python 3.11 or newer and local clones containing the pinned Git objects.
@@ -53,7 +135,7 @@ do
     python3 -B libraries/studies/host-callers/export.py "$name" "$work/$name"
     KAMOTSU_EVIDENCE_CACHE=off target/release/kamotsu --package "$work/$name/$name" \
         proof-coverage --report "$work/$name/coverage.json"
-    python3 -B libraries/studies/host-callers/report.py "$work/$name"
+    python3 -B libraries/studies/host-callers/report.py "$work/$name" --require-complete
 done
 python3 -B libraries/studies/host-callers/report.py "$work/iroha" \
     --shared-with "$work/iroha_config" --shared-with "$work/iroha_p2p"
@@ -69,6 +151,24 @@ summarizing. These three trials use local library sources, manifests,
 policies and proof scripts. If a future migration pulls in compiler-supplied
 standard library sources, the inventory check will fail until it includes
 those sources too.
+
+The default trial uses `makoto-linear/4` with the strengthened contracts.
+Use `--original` at export time and omit `--require-complete` to reproduce
+the historical open sets, including the older module diagnostics below.
+To study closed test
+assertions, add `--closed-tests` to `export.py`, `report.py` and both
+diagnostic scripts below. Leave the `proof-coverage` command unchanged.
+After checking all pinned packages, the exporter selects
+`makoto-linear/5` in the root manifest only. The reporting tools require
+that profile in both the root manifest and the fresh coverage report.
+Use a separate export directory for each profile.
+
+For each eligible test assertion the new goal has a distinct digest.
+The coverage row preserves the original claim in `modular_goal_digest`.
+The `closed_test` translation checks a complete deterministic execution.
+Its `test_reduction` records the steps and site visits. Zero visits means
+execution skipped that assertion. A successful reduction establishes the
+profiled test claim and leaves the original modular proof question open.
 
 Give `report.py` the new export and `--previous /path/to/old/coverage.json`
 to compare by obligation ID. The earlier report may describe a different
@@ -122,14 +222,23 @@ python3 -B libraries/studies/host-callers/diagnostics/check.py \
     --config-regressions "$work/iroha_config"
 ```
 
-The regression check permits the recorded open IDs. Every public
-function must have both forms of example. The strict release check
-also requires every proof to replay.
+The original regression check permits the historical open IDs.
+The strengthened trial requires the complete ordered inventory and zero
+open IDs. Every public function must have both forms of example.
 
 The [framing checks](diagnostics/README.md#version-diagnostics-block-framing-and-peer-ids)
 compare generated readers with the pinned originals and independent byte
 calculations. They also exercise a separate local release of the complete
 version library with its three dependencies.
+
+## Reading earlier probe results
+
+The individual module studies below began with the `--original` export.
+Use that flag for the historical regression inventories and isolated
+source mutations. They intentionally pin the old declarations. The
+[complete modular run](#modular-contract-verification) uses the strengthened
+tree and supersedes those open counts. The operator and transfer comparisons
+also recognize the new exports.
 
 ## Byte libraries and client queries
 
@@ -159,7 +268,7 @@ The [client request checks](diagnostics/README.md#client-requests-and-header-bou
 compare single-row and packed JSON, signed message and header sizes,
 block subscriptions and the first complete HTTP header. The isolated
 row comparison also exercises a local release and a locked rebuild.
-The full linked trial still includes the open byte assertions.
+The strengthened trial replays the original byte assertions.
 
 ## Reader boundaries and genesis
 
@@ -251,7 +360,7 @@ zero and the canonical 16-byte empty authority fee. It still decodes
 larger quantities through the general path. Public routes must occupy
 113 bytes, with a global space and a zero coordinator tag. These checks
 and the typed instruction header guards let eight more transfer
-assertions replay. Nine remain open in the original tests.
+assertions replay. The nine left open in the older trial now replay.
 
 With both coverage reports, check the seven modules and run the source
 mutations in a disposable copy of the client.
@@ -360,14 +469,17 @@ span bounds and rejects leading zeroes. Each module
 adds a range-checked case selector and two boundary examples.
 
 The six RS16, two numeric frame and six quantity tests contain 47
-original assertion sites. The probe removes three proof blocks from the
-numeric tests, keeping the complete outer conditions. The checkout test
-compares the restored bodies to the pinned originals. Each adapted test returns false on a failed condition,
+original assertion sites. The probe removes three numeric frame proof
+blocks and two decimal proof blocks, keeping each outer condition.
+The checkout test compares the restored bodies to the pinned originals.
+Each adapted test returns false on a failed condition,
 including a missing value at any of seven guarded match arms. Three
 additional invocations change the expected polynomial reduction, frame
 length or monetary byte. All three must fail. The original linked trials
-retain all tests and 11 open assertions in these modules, eight in RS16
-and three in Quantity.
+retain all tests. Seven RS16 assertions remain open. All numeric frame
+and quantity obligations replay. The decimal proof uses the same byte
+transition as the parser to establish the value at scale 28. The
+writer contract then determines the length and every output byte.
 
 Two additional probes compare the production arithmetic with Python integers.
 Two further probes check Quantity and numeric frames at the interpreter's default limits.
@@ -420,8 +532,8 @@ any unknown verdict, even when the returned amount is correct. All
 Run `python3 -B libraries/studies/host-callers/fields/check.py --controls`
 for the [three dependency checks](fields/). The same 0.2 consumer uses
 the full slice domain for each pinned library and its trial revision.
-There are seven open BLS assertions, six Edwards assertions and five
-BLAKE2 assertions. All safety obligations in these three modules replay.
+The isolated study left seven BLS assertions, four Edwards assertions and one
+BLAKE2 assertion open. They replay in the strengthened linked exports. All safety obligations in these three modules replay.
 All 24 original tests remain in the complete host trials.
 
 The study also executes the test conditions separately, checks the C
@@ -440,9 +552,9 @@ python3 -B libraries/studies/host-callers/operator/check.py \
 ```
 
 It checks 545 overlays across 525 scenarios and exercises all six
-original operator tests in a separate native driver. The complete
-configuration trial retains 13 open assertions about policy selection,
-source inheritance and rejection.
+original operator tests in a separate native driver. All 13 previously
+open assertions about policy selection, source inheritance and rejection
+replay in the complete strengthened configuration trial.
 
 ## Network identity checks
 
@@ -480,7 +592,80 @@ assertions are part of the probe's 213 obligations.
   `deadline: u64` measured in milliseconds on the steady clock. The
   production session needs the compiler's BLS signing contract.
 
-The [proof task list](../../../docs/native-proof-tasks.md#remaining-library-migrations)
-records the package totals and the first open families. The isolated parser
+The [proof task list](../../../docs/native-proof-tasks.md#linked-modular-contracts-on-2026-12-17)
+records the package totals and the remaining generalization work. The isolated parser
 and driver checks cover only the named components. No live peer or external
 network is needed for these proof commands.
+
+## Closed-test verification
+
+An export with `--original` measures the earlier modular implications
+under `makoto-linear/4`. To qualify those programs with the
+[closed-test rule](../../../kotowari/A3-native-linear.md#6-closed-test-assertions),
+use separate fresh exports. Only the root proof profile changes. Each
+assertion keeps its ID. On an eligible test assertion,
+`modular_goal_digest` identifies the original statement and `goal_digest`
+identifies the new one. A `closed_test` receipt establishes all visits in
+the specific linked implementation. It gives no proof for a replacement
+implementation that merely satisfies the same contracts.
+
+Run from the workspace root using one frozen build. This sequence measures
+coverage without a cache, requires every goal and example to pass, then
+qualifies local unreviewed releases. Each verifier reads the complete
+source closure and the serialized evidence. Use the same compiler for the
+entire sequence, even if the checkout changes.
+
+```sh
+set -eu
+cargo build --release --locked --offline -p kamotsu
+study="$PWD/libraries/studies/host-callers"
+work=$(mktemp -d)
+cp target/release/kamotsu "$work/kamotsu"
+mkdir "$work/home"
+for name in iroha iroha_p2p iroha_config
+do
+    python3 -B "$study/export.py" --closed-tests "$name" "$work/$name"
+    (
+        export PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$work/home"
+        export KAMOTSU_EVIDENCE_CACHE=off
+        "$work/kamotsu" --package "$work/$name/$name" proof-coverage \
+            --report "$work/$name/coverage.json"
+    )
+    python3 -B "$study/report.py" --closed-tests --require-complete "$work/$name"
+done
+python3 -B "$study/diagnostics/check.py" --closed-tests --all-regressions \
+    --require-complete --open-goals "$work/open.tsv" \
+    "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
+for name in iroha iroha_p2p iroha_config
+do
+    cp -R "$work/$name" "$work/release-$name"
+    pkg="$work/release-$name/$name"
+    policy="$pkg/Kotowari.toml"
+    if [ "$name" = iroha ]; then policy="$study/diagnostics/client-policy.toml"; fi
+    artifact="$pkg/target/release/$name"
+    (
+        export PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$work/home"
+        export KAMOTSU_EVIDENCE_CACHE="$work/cache-$name"
+        "$work/kamotsu" --package "$pkg" build --release --unreviewed
+        "$work/kamotsu" --package "$pkg" verify --unreviewed \
+            --policy "$policy" "$artifact.ofuda" "$artifact"
+        cp "$pkg/Kamotsu.lock" "$work/$name.lock"
+        mv "$pkg/target" "$work/$name-first"
+        "$work/kamotsu" --package "$pkg" build --release --locked --unreviewed
+        cmp "$work/$name.lock" "$pkg/Kamotsu.lock"
+        diff -qr "$work/$name-first/release/" "$pkg/target/release/"
+        "$work/kamotsu" --package "$pkg" verify --unreviewed \
+            --policy "$policy" "$artifact.ofuda" "$artifact"
+    )
+    python3 -B formal/lean/audit/NativeProof/closed_test_receipt.py \
+        --controls --ofuda "$artifact.ofuda"
+done
+```
+
+The peer and configuration trials include their verifier policies. The
+client has no package policy file. Its [local verifier policy](diagnostics/client-policy.toml)
+matches the exported manifest's `io`, `net`, `rand` and `time` ceiling.
+Omitting `--policy` on the client exercises a separate negative control.
+The verifier replays every proof and then rejects `net`, `rand` and
+`time` with `O0916`. Keep the local policy separate from the sources.
+These checks do not grant specification approval or change catalog pins.

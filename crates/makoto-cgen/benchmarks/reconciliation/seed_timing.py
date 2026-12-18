@@ -172,7 +172,7 @@ def summarize(out, samples):
     require((out / "measurement.log").read_bytes() == log(samples), "wrong run transcript")
     seen, runs, missed = set(), [], []
     with (out / "trials.csv").open(encoding="ascii", newline="") as f:
-        reader = csv.reader(f, strict=True)
+        reader = paired_stats.trial_rows(f)
         require(next(reader, None) == TRIALS.split(","), "wrong timing header")
         for name, trial, seed in cases():
             rows = []

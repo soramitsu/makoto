@@ -17,10 +17,24 @@ pub fn parse_port(digits: &[u8]) -> Option<u16> {
     }
     let mut v: u32 = 0;
     for i in 0..digits.len()
+        invariant forall |j in 0..i| 48 <= digits[j] && digits[j] <= 57
+        invariant v == decimal(digits@, i as int)
+        invariant i == 0 ==> v == 0
+        invariant i <= 1 ==> v <= 9
+        invariant i <= 2 ==> v <= 99
+        invariant i <= 3 ==> v <= 999
+        invariant i <= 4 ==> v <= 9999
         invariant v <= 99999
     {
         let b: u8 = digits[i];
-        if b < 48 || b > 57 || v > 9999 {
+        if b < 48 || b > 57 {
+            // This byte witnesses the failure of the all-digits condition.
+            proof {
+                if valid_port(digits@) {
+                    assert 48 <= digits[i] && digits[i] <= 57;
+                }
+                assert !valid_port(digits@);
+            }
             return None;
         }
         v = v * 10 + ((b - 48) as u32);
@@ -35,5 +49,43 @@ pub fn parse_port(digits: &[u8]) -> Option<u16> {
 fn records_keep_sent_below_received() {
     let mut st = empty_stats();
     record(&mut st, 5, 9);
-    assert st.sent <= st.received && st.received == 5;
+    assert st.received == 5 && st.sent == 5;
+    record(&mut st, 7, 2);
+    assert st.received == 12 && st.sent == 7;
+    record(&mut st, u64::MAX, u64::MAX);
+    assert st.received == u64::MAX && st.sent == u64::MAX;
+    record(&mut st, 1, 1);
+    assert st.received == u64::MAX && st.sent == u64::MAX;
+}
+
+#[test]
+fn port_boundaries() {
+    let empty = parse_port(b"");
+    let zero = parse_port(b"0");
+    let zeros = parse_port(b"00000");
+    assert empty == None && zero == None && zeros == None;
+
+    let padded = parse_port(b"00001");
+    let too_long = parse_port(b"000001");
+    let nine = parse_port(b"9");
+    let padded_nine = parse_port(b"09");
+    assert padded == Some(1) && too_long == None && nine == Some(9) && padded_nine == nine;
+
+    let ten = parse_port(b"10");
+    let eleven = parse_port(b"11");
+    let double_nine = parse_port(b"99");
+    assert ten == Some(10) && eleven == Some(11) && double_nine == Some(99);
+
+    let below = parse_port(b"65534");
+    let high = parse_port(b"65535");
+    let above = parse_port(b"65536");
+    let maximum_digits = parse_port(b"99999");
+    assert below == Some(65534) && high == Some(65535) && above == None && maximum_digits == None;
+
+    let letter = parse_port(b"1x");
+    let sign = parse_port(b"+1");
+    let space = parse_port(b" 7");
+    let slash = parse_port(b"1/");
+    let colon = parse_port(b"1:");
+    assert letter == None && sign == None && space == None && slash == None && colon == None;
 }

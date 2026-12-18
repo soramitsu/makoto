@@ -36,6 +36,14 @@ inductive Expr where
   | choose (cond yes no : Expr)
   | bin (op : Op) (a b : Expr)
 
+-- Reassemble the low four bytes from least to most significant. Both
+-- BSWAP r32 and REV Wd, Wn clear the destination's upper 32 bits.
+def Expr.reverse32 (a : Expr) : Expr :=
+  let num := fun n => Expr.lit (.num n)
+  let byte := fun d => Expr.bin .mod (.bin .div a (num d)) (num 256)
+  let append := fun hi lo => Expr.bin .add (.bin .mul hi (num 256)) lo
+  append (append (append (byte 1) (byte 256)) (byte 65536)) (byte 16777216)
+
 inductive Effect where
   | set (i : Nat) (a : Expr)
   | store (size : Nat) (addr value : Expr)

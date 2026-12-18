@@ -165,10 +165,11 @@ def decode(rows, owners, raw, records):
     return {**raw, **output}
 
 
-def observe(directory, rows, owners, commands, mode):
+def observe(directory, rows, owners, commands, mode, *, readback=False):
     path = directory / "plain.search"
     path.unlink(missing_ok=True)
-    raw, _ = arena_capture.observe(directory, rows, owners, commands, len(rows), mode == "Reuse", True)
+    raw, _ = arena_capture.observe(directory, rows, owners, commands, len(rows), mode == "Reuse", True,
+                                   readback=readback)
     if mode == "Fresh":
         base = raw["calls"][0][0][2]
         require(STRIDE <= base and base + arena_capture.EXTENT <= 2**64, "wrong fresh arena base")

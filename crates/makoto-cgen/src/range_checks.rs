@@ -125,11 +125,12 @@ pub(crate) fn analyze(
 /// drops all affine temporaries, including any overwritten on another path or
 /// through a call. A return ends its path before the increment. Exclude nested
 /// loops so versioning cannot duplicate a guarded loop or specialized byte scan.
-fn branch_segments(body: &[Stmt], index: LocalId) -> Option<Vec<&[Stmt]>> {
+fn branch_segments(body: &[Stmt], index: LocalId) -> Option<impl Iterator<Item = &[Stmt]>> {
     const MAX_STATEMENTS: usize = 80;
     let flat = |s: &Stmt| match &s.kind {
         StmtKind::Let { dst, .. } | StmtKind::BoundsCheck { dst, .. } => *dst != index,
         StmtKind::Assign { place, .. } => place.local != index,
+        StmtKind::Call { dst, args, .. } => call_preserves_cursor(*dst, args, index),
         StmtKind::Ghost(_) | StmtKind::Return { .. } => true,
         _ => false,
     };
@@ -146,10 +147,6 @@ fn branch_segments(body: &[Stmt], index: LocalId) -> Option<Vec<&[Stmt]>> {
             block.iter().all(flat).then_some(())
         };
         match &stmt.kind {
-            // Each call may change arbitrary mutable arguments. Only the head
-            // fact survives, and only if the cursor itself is untouched. A
-            // slice loan grants access to elements, never its descriptor.
-            StmtKind::Call { dst, args, .. } if call_preserves_cursor(*dst, args, index) => {}
             StmtKind::If {
                 then_block,
                 else_block,
@@ -173,7 +170,14 @@ fn branch_segments(body: &[Stmt], index: LocalId) -> Option<Vec<&[Stmt]>> {
         start = at + 1;
     }
     segments.push(&body[start..]);
-    Some(segments)
+    // Calls in the outer block and in either arm may change arbitrary
+    // mutable arguments. Split at each one so only the head fact survives.
+    // A slice loan grants access to elements, never its descriptor.
+    Some(
+        segments
+            .into_iter()
+            .flat_map(|block| block.split(|stmt| matches!(stmt.kind, StmtKind::Call { .. }))),
+    )
 }
 
 fn call_preserves_cursor(dst: Option<LocalId>, args: &[Arg], index: LocalId) -> bool {

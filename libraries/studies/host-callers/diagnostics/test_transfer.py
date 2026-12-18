@@ -21,6 +21,15 @@ class Transfer(unittest.TestCase):
     def test_complete_transcript(self):
         check_transcript(TRANSCRIPT)
 
+    def test_strengthened_tree_requires_each_additional_check(self):
+        new = TRANSCRIPT.replace("41949", "44372").replace("1445108", "1524084")
+        check_transcript(new, strengthened=True)
+        for output in [TRANSCRIPT, new.replace("44372", "41949"), new.replace("1524084", "1445108")]:
+            with self.assertRaises(ValueError):
+                check_transcript(output, strengthened=True)
+        with self.assertRaises(ValueError):
+            check_transcript(new)
+
     def test_reject_missing_or_duplicate_groups(self):
         for line in TRANSCRIPT.splitlines(keepends=True):
             for replacement in ("", line * 2):

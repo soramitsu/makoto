@@ -337,7 +337,8 @@ def variants(directory, code, fixture, rows, owners, commands, sanitize, negativ
             negatives.append((raw, n, fixed, bad))
 
 
-def capture(work, sanitize, rejected=None, negatives=None, overlaps=None, locals_rejected=None):
+def capture(work, sanitize, rejected=None, negatives=None, overlaps=None, locals_rejected=None, *,
+            readback=False):
     rows, owners = arena_capture.inputs(work)
     commands = table_cases_c.inputs(rows).splitlines()[1:]
     # The branch observer in turn uses the header decoder above.
@@ -349,7 +350,7 @@ def capture(work, sanitize, rejected=None, negatives=None, overlaps=None, locals
         code, fixture = prepare(directory, source, harness)
         local_code, local_fixture = local_capture.prepare(directory, code, fixture)
         records, sites, _ = local_guard_capture.run(
-            directory, rows, owners, commands, local_code, local_fixture, sanitize)
+            directory, rows, owners, commands, local_code, local_fixture, sanitize, readback=readback)
         record = records["Fresh"]
         frames = record["headers"]
         separation_controls(rows, owners, records["Fresh"], sites, frames, overlaps)
@@ -383,5 +384,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--history", type=Path, required=True)
     parser.add_argument("--sanitize", action="store_true")
+    parser.add_argument("--readback", action="store_true", help="check each stdio submission")
     args = parser.parse_args()
-    capture(args.history, args.sanitize)
+    capture(args.history, args.sanitize, readback=args.readback)

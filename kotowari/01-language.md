@@ -683,7 +683,8 @@ signatures. The compiler's typed host table in
 operations return the number of output bytes, and ML-DSA verification returns
 one for a valid signature and zero for a mismatch.
 
-For internal back-end development, the host runtime uses the Xcode arm64 toolchain. For TLS and
+For the Windows MSVC targets, follow the [static provider setup](../docs/windows-services.md#static-tls-and-cryptography).
+The rest of this setup applies to internal development with Xcode on Apple ARM64. For TLS and
 OpenSSL-backed crypto install OpenSSL 3.5 or newer in the Homebrew
 `openssl@3` prefix on arm64 macOS (`brew install openssl@3`). For
 `os_bls_sign` also build the upstream blst C implementation and set a staging
@@ -1081,6 +1082,18 @@ trusted contracts are in `std::intrinsics` (D-181). `cap(v)` is the capacity vie
 
 `len()` applies to `Vec` as to slices.
 
+#### Finite contract cases (0.2)
+
+A total, non-generic free function may attach one set of input-guarded
+equations to its declaration. This extension of `Attr` takes a nonempty
+comma-separated list of string literals, with no trailing comma.
+For example, `#[contract_cases("(0) => (1)", "(1) => (2)")]` specifies
+two cases of a function that takes a single integer and returns an
+integer. Use the declaration in the specification when one exists.
+The right tuple includes the result and any mutable output values in
+parameter order. See [Appendix A3](A3-native-linear.md#finite-function-contracts)
+for data encodings, checking and limits.
+
 #### Errors conditional on allocation failure (0.2)
 
 In a specification, a total, non-generic free function returning
@@ -1173,7 +1186,7 @@ suspends only the calling task.
 
 | Operation | Result on success |
 | --- | --- |
-| `os_listen(host: &[u8], n: usize, port: u16, backlog: u32)` | Listener handle bound with `SO_REUSEADDR`. Port 0 picks a free port |
+| `os_listen(host: &[u8], n: usize, port: u16, backlog: u32)` | Listener handle bound with `SO_REUSEADDR` on POSIX or `SO_EXCLUSIVEADDRUSE` on Windows. Port 0 picks a free port |
 | `os_local_port(handle)` | The bound port |
 | `os_accept(listener, deadline_ms: u64)` | Connected stream handle |
 | `os_recv(handle, out: &mut [u8], start: usize, n: usize, deadline_ms: u64)` | Bytes received into `out[start..start+n]`; 0 at end of stream |
