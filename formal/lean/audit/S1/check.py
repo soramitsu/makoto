@@ -20,7 +20,8 @@ SUPPORT = {
     "AxiomCheck": HERE.parent / "NativeProof/AxiomCheck.lean",
 }
 MODULES = """Control Rules Soundness Generator Join Cuts Examples Refinement Defined Expressions Ghost Words Values
-Instructions Switch Heap Allocations Loans Tasks Stacks Locks Package Production Addition
+Instructions Switch Heap Allocations Environment Loans Tasks Stacks Locks Sync
+Effects Host Package Production Addition
 Interpreted Table Scheduled Spawn""".split()
 CHECKED = """run_safe terminates Terminates.completes sound Forward.exact_wp Forward.exact
 Forward.sound Join.join Join.distinct Join.continuation
@@ -38,8 +39,20 @@ move_consumes assign_frame splice_frame wp_instruction
 Switch.consumes Switch.unbound Switch.bound Switch.first_iff Switch.binding
 Switch.wp_switch Switch.forward_switch Switch.move_route Switch.malformed_rejected
 Heap.run_spec Heap.wp_sound Heap.framed Heap.tryAppend_spec Allocations.append_correct
+Environment.scan_encode Environment.roundtrip Environment.short Environment.refused
+Environment.independent Environment.same_result Environment.fill_spec Environment.capture_spec
+Environment.lookup_spec Environment.run_spec Environment.wp_sound Environment.run_ok
+Effects.run Effects.confined Effects.correct Effects.completes Effects.Trace.audit
+Effects.exhausted Effects.Console.checked Effects.Console.functional Effects.Console.suspended
+Effects.Console.hidden_read Effects.Console.missing_call Effects.Console.missing_grant
+Effects.Console.widened_loan Effects.Console.forged_resume
+Host.permitted Host.frame Host.generates Host.exact_window Host.wp_host Host.same_inputs
+Host.effect_check Host.agreement
 Loans.snapshot_reads Loans.restore_frame Loans.call_sound Loans.disjoint Loans.two_ranges
 Tasks.sound Tasks.no_fault Tasks.progress Tasks.stalled Tasks.Atomic.fetchAddWrap_step
+Sync.detached_reaped Sync.wake_spec Sync.returns_spec Sync.frame Sync.consumes Sync.allowed
+Sync.simulate Sync.forward Sync.workers_rejected Sync.linear_rejected Sync.fresh
+Sync.park_can_fail Sync.cancellation Sync.cases_of_run Sync.scheduled
 LockCall.sound Stacks.scheduler_goals Stacks.sound Stacks.exit Stacks.local_compatible
 Stacks.checked_step Production.scheduled_execution Production.scheduled_iff
 Spawn.goals Spawn.compatible Spawn.unrefined_rejected Spawn.refused Spawn.joined Spawn.outcomes
@@ -73,6 +86,7 @@ def check(directory, args):
         shutil.copyfile(HERE / f"{name}.lean", directory / f"{name}.lean")
         replay(directory, name)
     production.generate(directory, args.release, args.controls, kamotsu=args.kamotsu)
+    replay(directory, "HostTable")
     replay(directory, "Observed")
     for name in (["Release", "Mutations"] if args.controls else ["Release"]):
         shutil.copyfile(HERE / f"{name}.lean", directory / f"{name}.lean")
@@ -81,12 +95,11 @@ def check(directory, args):
     # Start in a fresh elaboration context. Follow the transitive closure of
     # every conclusion into the observation and the imported definitions.
     imports = ["AxiomCheck", "Examples", "Cuts", "Expressions", "Ghost", "Switch", "Spawn",
-               "Allocations", "Loans", "Locks",
+               "Allocations", "Loans", "Locks", "Environment", "HostTable", "Sync",
                "Mutations" if args.controls else "Release"]
     names = CHECKED + (CONTROLS if args.controls else [])
     audit = "".join(f"import {module}\n" for module in imports)
-    audit += "\nrun_cmd do\n" + "".join(
-        f"  checkNativeProofAxioms ``Makoto.S1.{name}\n" for name in names)
+    audit += "".join(f"run_cmd checkNativeProofAxioms ``Makoto.S1.{name}\n" for name in names)
     (directory / "Audit.lean").write_text(audit, encoding="utf-8")
     replay(directory, "Audit")
     print(f"Replayed all modules and audited the assumptions of {len(names)} conclusions.")

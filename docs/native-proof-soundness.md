@@ -35,8 +35,13 @@ The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
    between the installed tools and the checked objects. A general proof
    requires a complete typed Core decoder, a correspondence proof for
    Ukehi's symbolic execution and declarations, coverage of host and
-   synchronization operations, and a verified connection to each evidence
-   format. In particular, the join and loop proofs take the reaching edges,
+   synchronization adapters, and a verified connection to each evidence
+   format. The [host proof](../formal/lean/audit/S1/Host.lean) establishes
+   write confinement under the declared reply restrictions. Those restrictions
+   and the [extraction of host clauses](../formal/lean/audit/S1/host_table.py)
+   remain trusted. The [effect proof](../formal/lean/audit/S1/Effects.lean)
+   assumes checked primitive and call boundaries. The join and loop proofs
+   take the reaching edges,
    initialization masks and modified roots as inputs. The constructor
    inventory only detects drift. The audit makes no production promotion,
    machine-code refinement or change to the trust assigned to a profile.

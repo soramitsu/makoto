@@ -36,7 +36,7 @@ python3 -B formal/lean/audit/S1/check.py --release --controls --kamotsu target/r
 ```
 
 With controls enabled, kernel replay passed and the audit checked the
-transitive assumptions of 116 named conclusions. The original fixture
+transitive assumptions of 165 named conclusions. The original fixture
 has 5,049 canonical Core bytes with identity
 `sha256:4d6ebcd353fb0f3bfb7a80681ac671fe9f5d79df6ae41d642330f8ae9404ecbc`.
 Both operand orders passed 8/8 obligations and independent verification of
@@ -44,8 +44,12 @@ ordinary and locked releases. Doubling the first operand left
 `main::add#s0.overflow.1` and `main::add#s1.postcondition.1` open. Raising
 the limit by one left only the overflow goal open. Neither produced a release.
 The inventory rejected eight constructor and declaration changes. It tracks
-17 statement and 16 rvalue forms, with separate coverage for 17 heap operations
-of which 11 have declared contracts.
+17 statement and 16 rvalue forms. The allocation model covers 17 heap
+operations of which 11 have declared contracts. Both environment operations
+have separate capture and lookup proofs. The host audit compares all 44
+record shapes, including built-in wipe, and distinguishes six contract edits.
+The scheduler simulation checks returning operations and keeps the draft
+`runtime_workers` declaration closed to verification.
 
 **First open proof families.** Extend the decoded projection beyond this
 addition family to arbitrary function tables, types and specification terms.

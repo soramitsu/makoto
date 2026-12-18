@@ -1,3 +1,4 @@
+use makoto_core::HostOp;
 use makoto_front::{check_linked_package_as, source_map, LanguageProfile, Options};
 use serde_json::{json, Value};
 use std::{env, fs, path::PathBuf};
@@ -31,6 +32,21 @@ fn main() {
     let mut args = env::args_os().skip(1);
     let out = PathBuf::from(args.next().unwrap());
     let dir = PathBuf::from(args.next().unwrap());
+    let records: Vec<_> = HostOp::ALL
+        .iter()
+        .map(|op| {
+            let params: Vec<_> = op.params().iter().map(|p| p.formal()).collect();
+            json!({
+                "variant": op, "name": op.name(), "params": params,
+                "result": op.return_type(), "effect": op.effect().map(|e| e.name()),
+            })
+        })
+        .collect();
+    fs::write(
+        out.join("hosts.json"),
+        serde_json::to_vec(&records).unwrap(),
+    )
+    .unwrap();
     let src = fs::read(dir.join("main.mkt")).unwrap();
     let spec = fs::read(dir.join("main.spec.mkt")).unwrap();
     let files = [("src/main.mkt", &src[..]), ("src/main.spec.mkt", &spec[..])];

@@ -9,6 +9,8 @@ import subprocess
 import sys
 import tempfile
 
+import host_table
+
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
 sys.path.insert(0, str(HERE.parent / "NativeProof"))
@@ -273,6 +275,7 @@ def generate(directory, release=False, controls=False, *, root=ROOT, kamotsu=Non
         work = Path(temp)
         exe = observer(work, HERE / "production.rs", release, execution=True, root=root)
         raw, info = observe(exe, work, src, spec)
+        host_table.generate(directory, json.loads((work / "hosts.json").read_bytes()), controls)
         if kamotsu is not None:
             verify_release(kamotsu, raw, info)
         text = """import Production

@@ -61,6 +61,19 @@ conclusions. The allowed foundations are `propext`, `Classical.choice` and
   non-environment operations. Eleven have declarations in
   `std/intrinsics.spec.mkt`. [Allocations](Allocations.lean) connects
   reservation and append to the control proof for every oracle stream.
+  [Environment](Environment.lean) covers capture and snapshot lookup,
+  including a short destination, malformed records and a changing host.
+  The model uses the signed 64-bit slice extent bound.
+* [Effects](Effects.lean) proves caller storage confinement and preservation of
+  the input stream and output prefixes for every observation, given checked
+  primitive transitions, loan boundaries and grants. [Host](Host.lean)
+  proves that the guarded write and result facts characterize the permitted
+  replies. The caller owes no host precondition. The adapter supplies the
+  H4 argument tuple. The [host table check](host_table.py) compares all 44
+  Rust signatures, return types and effects with the 43 standard declarations
+  and the built-in wipe rule. Lean compares the extracted status and window
+  shapes to its table for every record. Six mutations change a window,
+  argument order, range, used prefix, effect or error bound.
 * [Tasks](Tasks.lean) defines the task and cell tables and scheduling relation.
   [Stacks](Stacks.lean) proves safety for arbitrary interleavings of
   resumable calls, branches and loops under a compatible primitive driver.
@@ -68,12 +81,16 @@ conclusions. The allowed foundations are `propext`, `Classical.choice` and
   worker result type and refinement. [Locks](Locks.lean) covers a total
   callee under a mutex and wrapping atomic addition. [Spawn](Spawn.lean)
   proves both allocation outcomes reachable and excludes other results.
+  [Sync](Sync.lean) checks the remaining scheduler calls including permit
+  consumption and cancellation. It simulates each returning call with a
+  fresh reply. The draft-only `runtime_workers` contract is rejected.
   Progress needs valid handles and a nonwaiting action. No fairness or
   termination guarantee applies to the scheduler.
 * [Package](Package.lean) enumerates each callable index once. The table
   carries proofs of index coverage and agreement between body contracts
   and declarations. The theorem yields declaration safety, correctness of
-  execution under implementation and trait contracts, and scheduled safety.
+  execution under implementation and trait contracts, effect confinement
+  for checked policies and scheduled safety for compatible drivers.
 
 ## Connection to one real package
 
@@ -112,8 +129,9 @@ availability. Its counts measure vocabulary. Semantic correspondence still
 requires the validator's typing, ownership and effect checks, an extraction
 of arbitrary Core and specification syntax, a proof relating the actual Rust
 version allocator, joins, loop masks and rule order to the model, and checks
-for the remaining intrinsic and host adapters. The two environment heap
-operations are outside the allocation model. Task handle discipline and
-the full runtime synchronization surface also need a production bridge.
+for the production intrinsic and host adapters. Host reply restrictions are
+runtime assumptions. Task handle discipline and the full runtime scheduler
+trace also need a production bridge. The per-call simulation hides scheduler
+metadata, and the snapshot scanner is independent of the Rust implementation.
 The Rust observer and release identity checks remain outside Lean. A change
 in that boundary must be reflected in the [task list](../../../../docs/native-proof-tasks.md).

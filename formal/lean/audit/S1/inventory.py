@@ -112,7 +112,7 @@ def constructors(text, name):
 
 
 def model_name(name):
-    aliases = {"Struct": "record", "Repeat": "repeatVal"}
+    aliases = {"Struct": "record", "Repeat": "repeatVal", "Open": "openFile"}
     return aliases.get(name, name[0].lower() + name[1:])
 
 
@@ -122,7 +122,9 @@ def models(files, declared):
         ("Words", "Ty", ENUMS["IntTy"]), ("Words", "Binary", ENUMS["BinOp"]),
         ("Values", "Operand", ENUMS["Operand"]), ("Values", "Proj", ENUMS["Proj"]),
         ("Switch", "Pattern", ENUMS["Pattern"]),
-        ("Heap", "Call", HEAP), ("Tasks", "Atomic", ATOMIC),
+        ("Effects", "Effect", ENUMS["Effect"]), ("Host", "Record", HOST),
+        ("Sync", "Call", " ".join(SYNC.split()[1:9])),
+        ("Heap", "Call", HEAP), ("Environment", "Call", ENV), ("Tasks", "Atomic", ATOMIC),
     ):
         same(file + "." + family, constructors(files[file], family), [model_name(v) for v in names.split()])
 
@@ -148,7 +150,8 @@ def verify(files):
 
 def check(controls: bool = False):
     paths = {f: CORE / (f + ".rs") for f in ("exec", "ty", "spec", "host", "intrinsics")}
-    models_used = ("Instructions", "Control", "Values", "Words", "Heap", "Tasks", "Switch")
+    models_used = ("Instructions", "Control", "Values", "Words", "Heap", "Tasks", "Switch",
+                   "Effects", "Host", "Sync", "Environment")
     paths.update({f: HERE / (f + ".lean") for f in models_used})
     paths["contracts"] = ROOT / "std/intrinsics.spec.mkt"
     files = {k: p.read_text(encoding="utf-8") for k, p in paths.items()}
