@@ -49,6 +49,24 @@ Use `Artifact.path` to read the atomically published executable.
   the measured ELF loader. Both steps are recorded in the recipe identity.
   [Windows recipe](src/recipe/windows.rs)
 
+## Fixed array indices
+
+For a fixed array of length `n`, the [index analysis](src/fixed_indices.rs)
+can use `i & mask` directly if the constant mask is less than `n`. Either
+operand can supply the mask. For `i % d`, the divisor must be a constant in
+`1..=n`. This also works through short chains of immutable local copies.
+A bounded walk also handles compound masks and sums such as
+`(i & 7) +% 8` for a 16-element array. Both upper bounds must be known
+and their sum must fit in `usize`. The analysis also runs on ordinary
+functions inside services programs. Those programs retain their saved
+slots for literal projections. Functions with services constructs retain
+their original checks.
+
+The emitter keeps the index computation and saves its result at the original
+site. Checked mode skips only the redundant bounds fault. Release mode
+skips the extra reduction modulo the length. Dynamic slices, mutable index
+bindings, unknown divisors and empty arrays keep their existing behavior.
+
 ## Integer masks
 
 Release emission evaluates straight-line `&`, `|`, `^` and `!` expressions over
@@ -60,13 +78,47 @@ The [optimizer](src/boolean.rs) reuses equivalent results, folds constant masks
 and looks for a smaller expression in which each of up to six live inputs
 appears once. It tries at most 35 pairs, checking the four combinations of
 each pair against the other live inputs. Each accepted merge removes a
-variable. The final candidate must match every bit of the original table.
+variable. When the all-zero row is one, the optimizer can factor the
+complement and include the cost of a final NOT. For three live inputs it
+also tries the six orders of a bitwise select, `z ^ (y & (x ^ z))`, and the
+symmetric majority, `b ^ ((a ^ b) & (c ^ b))`. These forms reuse one input.
+Each replacement must match the entire truth table. The portable schedule
+requires an operation saving. A cost limit of seven distinguishes a
+six-input complemented expression from a more expensive original.
+
+ARM64 and Metal also accept equal-cost trees that shorten the longest
+dependency chain. They exclude shared intermediates in this case. The
+Sethi–Ullman estimate must stay within three live values and grow by at
+most one. ARM64 can express a select with independent AND and BIC followed
+by ORR. Metal keeps the XOR form. Checked masks are unchanged.
 The cost estimate discounts shared intermediates. Earlier bindings remain available to
 their other users. Each block starts fresh. Assignments, calls, indirect reads
 and other unsupported statements end the current sequence. After 32 tracked
 values or a seventh independent input, analysis starts fresh. The
 [benchmarks](benchmarks/boolean/README.md) compare native execution across
 two release builds.
+
+## Target selection
+
+The native build and verifier use [the same schedule](src/target.rs) for
+each recipe. ARM64 recipes select ARM64. Other recipes and ordinary C
+library exports use portable scheduling. The release driver accepts
+`emit-c --release --tune portable|arm64|metal`. This only tunes the
+emitted C expressions. It preserves the ABI, runtime and feature checks.
+
+`emit-c --release --library-json --kernels` includes `sha256_kernels` with
+`arm64` and `metal` entries alongside the source and header. Entries are
+null unless the validated 0.1 program has the complete recognized
+word-block graph, including the byte encoding and all constants. One
+proof replay covers the source package. The templates are trusted backend
+code. The caller checks ARM SHA2 availability, supplies message words and
+round constants, and owns buffer sizes, address spaces and device dispatch.
+
+The ARM64 template interleaves four independent chains and schedules the
+first half of each message update ahead of the dependent half. Metal
+groups two vectors, balances wrapping sums and reuses the middle majority
+operand across rounds. The fixed budgets in `target.rs` limit live data.
+They estimate scheduling cost without measuring physical register allocation.
 
 ## SHA-256 compression
 

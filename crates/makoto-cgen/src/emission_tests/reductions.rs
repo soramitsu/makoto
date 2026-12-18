@@ -53,6 +53,52 @@ fn contiguous_reductions_keep_bounds_and_overflow_on_the_scalar_path() {
 }
 
 #[test]
+fn fixed_prefix_sums_guard_the_extent_and_preserve_scalar_faults() {
+    const SOURCE: &str = r#"
+        fn sum(data: &[WORD; 4093], from: usize, until: usize, seed: u64) -> u64 {
+            let mut total = seed;
+            let mut i = from;
+            while i < until decreases until - i {
+                total += data[i] as u64;
+                i += 1;
+            }
+            total
+        }
+        fn main() {}
+    "#;
+    for word in ["u8", "u16", "u32"] {
+        let p = program(&SOURCE.replace("WORD", word));
+        let checked = emit_c(&p, Mode::Checked).unwrap();
+        let sum = implementation(&checked, &p, "sum");
+        let (fast, fallback) = sum.split_once("else {").unwrap();
+        assert!(fast.contains("v2 <= UINT64_C(4093)"));
+        assert!(fast.contains("if (partial_sum > UINT64_MAX -"));
+        assert!(!fast.contains(", 101);"));
+        assert!(fallback.contains(", 101);") && fallback.contains(", 102);"));
+        assert!(!fallback.contains("partial_sum"));
+        let release = emit_c(&p, Mode::Release).unwrap();
+        let (fast, fallback) = implementation(&release, &p, "sum")
+            .split_once("else {")
+            .unwrap();
+        assert_eq!(fast.contains("partial_sum"), word != "u32");
+        assert!(!fast.contains("% UINT64_C(4093)"));
+        assert!(fallback.contains("% UINT64_C(4093)"));
+    }
+    // A negative element could cancel a positive element or fault at the cast.
+    for word in ["i8", "i16", "i32"] {
+        let p = program(&SOURCE.replace("WORD", word));
+        let checked = emit_c(&p, Mode::Checked).unwrap();
+        assert!(!implementation(&checked, &p, "sum").contains("partial_sum"));
+    }
+    for n in ["0", "128"] {
+        let p = program(&SOURCE.replace("WORD", "u8").replace("4093", n));
+        let checked = emit_c(&p, Mode::Checked).unwrap();
+        let sum = implementation(&checked, &p, "sum");
+        assert!(!sum.contains("partial_sum") && !sum.contains("else {"));
+    }
+}
+
+#[test]
 fn a_signed_counter_keeps_operand_order_and_uses_room_above_the_seed() {
     const SOURCE: &str = r#"
         fn tally(data: &[WORD], from: usize, until: usize, needle: WORD, seed: i16) -> i16 {

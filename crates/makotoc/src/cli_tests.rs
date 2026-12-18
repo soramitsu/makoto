@@ -23,6 +23,28 @@ fn paired_c_output_agrees_with_the_separate_header_and_source() {
             assert!(separate.ends_with(text), "different {key} for {args:?}");
         }
     }
+    for target in ["portable", "arm64", "metal"] {
+        let output = invoke(&["emit-c", "--release", "--library-json", "--kernels", "--tune", target]);
+        let line = output.lines().find(|s| s.starts_with('{')).unwrap();
+        let pair: Value = serde_json::from_str(line).unwrap();
+        assert!(header.ends_with(pair["header"].as_str().unwrap()));
+        for key in ["arm64", "metal"] {
+            assert_eq!(pair["sha256_kernels"].get(key), Some(&Value::Null));
+        }
+    }
+    for args in [
+        &["emit-c", "--library-json", "--kernels"][..],
+        &["emit-c", "--release", "--kernels"],
+    ] {
+        assert!(streams(&tmp.0, args, 2).1.contains("--kernels"));
+    }
+    for args in [
+        &["emit-c", "--tune", "arm64"][..],
+        &["emit-c", "--release", "--tune", "unknown"],
+        &["emit-c", "--release", "--tune", "metal", "--tune", "arm64"],
+    ] {
+        assert!(streams(&tmp.0, args, 2).1.contains("--tune"));
+    }
     for flag in ["--library", "--header"] {
         let (_, error) = streams(&tmp.0, &["emit-c", "--library-json", flag], 2);
         assert!(error.contains("--library-json selects both"));
@@ -49,7 +71,11 @@ fn a_false_postcondition_remains_inspectable_but_blocks_both_emission_modes() {
         .find(|v| v["kind"] == "obligation" && v["class"] == "postcondition")
         .unwrap();
     assert_eq!(goal["id"], "word::value#s0.postcondition.1");
-    for args in [&["emit-core"][..], &["emit-c", "--library-json"]] {
+    for args in [
+        &["emit-core"][..],
+        &["emit-c", "--library-json"],
+        &["emit-c", "--release", "--tune", "metal", "--library-json", "--kernels"],
+    ] {
         let (stdout, stderr) = streams(&tmp.0, args, 1);
         assert!(!stdout.lines().any(|line| line.starts_with('{')));
         assert!(stderr.contains("word::value"));

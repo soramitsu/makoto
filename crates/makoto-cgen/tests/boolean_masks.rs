@@ -2,7 +2,7 @@
 #[path = "behavior/native.rs"]
 mod native;
 
-use makoto_cgen::{emit_c, Mode};
+use makoto_cgen::{emit_c_for_target, target::Target, Mode};
 use makoto_front::{check_linked_package_as, LanguageProfile, Options};
 use std::fmt::Write;
 
@@ -18,13 +18,18 @@ fn compare(profile: LanguageProfile, source: &str, expected: &str) {
     )
     .unwrap()
     .program;
-    for mode in [Mode::Checked, Mode::Release] {
-        let c = emit_c(&program, mode).unwrap();
+    for (mode, target) in [
+        (Mode::Checked, Target::Portable),
+        (Mode::Release, Target::Portable),
+        (Mode::Release, Target::Arm64),
+        (Mode::Release, Target::Metal),
+    ] {
+        let c = emit_c_for_target(&program, mode, target).unwrap();
         for sanitize in [false, true] {
             let result = native::compile_and_run(&c, sanitize);
             assert!(
                 result.status.success() && result.stderr.is_empty(),
-                "{mode:?}, sanitized {sanitize}: {}",
+                "{mode:?}, {target:?}, sanitized {sanitize}: {}",
                 String::from_utf8_lossy(&result.stderr)
             );
             assert_eq!(String::from_utf8(result.stdout).unwrap(), expected);
@@ -77,6 +82,9 @@ fn wide_mask_products_and_all_ones_use_both_halves() {
             let zero = e ^ e;
             (v | zero) ^ (ones >> 1)
         }
+        fn pick(mask: u128, x: u128, y: u128) -> u128 {
+            (mask & x) ^ (!mask & y)
+        }
         fn main() uses io {
             let mut i = 0usize;
             while i < 128 decreases 128 - i {
@@ -86,6 +94,11 @@ fn wide_mask_products_and_all_ones_use_both_halves() {
                 print_uint((y >> 64) as% u64);
                 println();
                 print_uint(y as% u64);
+                println();
+                let choice = pick(x, !y, y);
+                print_uint((choice >> 64) as% u64);
+                println();
+                print_uint(choice as% u64);
                 println();
                 i += 1;
             }
@@ -98,6 +111,8 @@ fn wide_mask_products_and_all_ones_use_both_halves() {
         let f = 0x3333_3333_3333_3333_4444_4444_4444_4444u128;
         let y = ((x ^ d) & (!x ^ f)) ^ (u128::MAX >> 1);
         writeln!(expected, "{}\n{}", y >> 64, y as u64).unwrap();
+        let choice = y ^ x;
+        writeln!(expected, "{}\n{}", choice >> 64, choice as u64).unwrap();
     }
     compare(LanguageProfile::V0_2, source, &expected);
 }
@@ -130,6 +145,16 @@ fn random_signed_masks_across_six_inputs_window_resets_and_writes() {
                 println();
                 let six = ((a | b) & (c ^ d) & e) ^ ((a | b) & (c ^ d) & f);
                 print_int(six as i64);
+                println();
+                print_int(((b & a) | (c & !a)) as i64);
+                println();
+                print_int((!((a & b) ^ (a & c)) ^ !(b & c)) as i64);
+                println();
+                print_int((!a & !b & !c) as i64);
+                println();
+                print_int((!a & !b & !c & !d & !e & !f) as i64);
+                println();
+                print_int((a ^ b ^ c ^ d ^ e ^ f) as i64);
                 println();
                 let seven = (a ^ b ^ c ^ d ^ e ^ f ^ g) ^ b ^ c ^ d ^ e ^ f;
                 print_int(seven as i64);
@@ -191,6 +216,11 @@ fn random_signed_masks_across_six_inputs_window_resets_and_writes() {
             for value in [
                 a & b & (c ^ d ^ e),
                 (a | b) & (c ^ d) & (e ^ f),
+                (a & b) | (!a & c),
+                (a & b) | (b & c) | (a & c),
+                !(a | b | c),
+                !(a | b | c | d | e | f),
+                a ^ b ^ c ^ d ^ e ^ f,
                 a ^ g,
                 a ^ b,
                 (a ^ !f) & b & (c ^ d ^ e),

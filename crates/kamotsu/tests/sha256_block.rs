@@ -331,3 +331,81 @@ int main(void) {
     assert!(run(&portable) == reference);
     assert!(run(&[]) == reference);
 }
+
+const BYTE_PAIR: &str = r#"
+pub fn joined(a: &mut [u32; 8], x: &[u8; 64], b: &mut [u32; 8], y: &[u8; 64]) {
+    compress(&mut a, &x);
+    compress(&mut b, &y);
+}
+"#;
+const BYTE_PAIR_GUARD: &str = "if (!(mk_sha256_available && mk_sha256_pair_bytes(";
+
+#[test]
+fn byte_pair_requires_exact_independent_compressions() {
+    let source = format!("{SOURCE}\n{BYTE_PAIR}");
+    let release = emit(&source.replace("compress", "update"), Mode::Release);
+    assert!(release.contains(BYTE_PAIR_GUARD));
+    assert!(!emit(&source, Mode::Checked).contains("mk_sha256_pair_bytes"));
+    assert!(!emit(SOURCE, Mode::Release).contains("mk_sha256_pair_bytes"));
+    let shared = source.replace("compress(&mut b, &y);", "compress(&mut b, &x);");
+    assert!(emit(&shared, Mode::Release).contains(BYTE_PAIR_GUARD));
+    for (old, new) in [
+        ("compress(&mut b, &y);", "compress(&mut a, &y);"),
+        ("compress(&mut b, &y);", "b[1] = 2; compress(&mut b, &y);"),
+        ("0x428a2f98", "0x428a2f99"),
+        ("32 - bits", "31 - bits"),
+    ] {
+        assert!(source.contains(old));
+        assert!(!emit(&source.replace(old, new), Mode::Release).contains(BYTE_PAIR_GUARD));
+    }
+    let mixed = BYTE_PAIR.replace("y: &[u8; 64]", "y: &[u32; 16]")
+        .replace("compress(&mut b, &y);", "compress_words(&mut b, &y);");
+    let words = WORD_PAIR.split_once("pub fn together").unwrap().0;
+    let c = emit(&format!("{SOURCE}\n{words}\n{mixed}"), Mode::Release);
+    assert!(!c.contains(PAIR_GUARD) && !c.contains(BYTE_PAIR_GUARD));
+}
+
+#[test]
+fn paired_bytes_match_unpaired_calls_and_preserve_alias_order() {
+    let c = emit(&format!("{SOURCE}\n{BYTE_PAIR}"), Mode::Release);
+    assert!(c.contains(BYTE_PAIR_GUARD));
+    let dir = common::Dir::new("sha256-byte-pair");
+    let unit = dir.path().join("bytes.c");
+    let exe = dir.path().join("bytes");
+    fs::write(&unit, c + r#"
+int main(void) {
+    for (unsigned i = 0; i < 256; ++i) {
+        mk_a8_uint32_t a = {{i}}, b = {{i+1}};
+        mk_a64_uint8_t x, y;
+        for (unsigned j = 0; j < 64; ++j) {
+            x.data[j] = (uint8_t)(i + 3*j);
+            y.data[j] = (uint8_t)(7*i - j);
+        }
+        const mk_a64_uint8_t *next = i & 1 ? &x : &y;
+        mk_a8_uint32_t left = a, right = b;
+        makoto_4hash_4main_compress(&left, &x);
+        makoto_4hash_4main_compress(&right, next);
+        makoto_4hash_4main_joined(&a, &x, &b, next);
+        if (memcmp(&a, &left, sizeof a) || memcmp(&b, &right, sizeof b)) return 1;
+        makoto_4hash_4main_compress(&left, &x);
+        makoto_4hash_4main_compress(&left, &y);
+        makoto_4hash_4main_joined(&a, &x, &a, &y);
+        if (memcmp(&a, &left, sizeof a)) return 2;
+    }
+#ifndef mk_sha256_pair_bytes
+    uint32_t states[24] = {0};
+    uint8_t msg[65] = {0};
+    if (mk_sha256_pair_bytes(states, msg, states+7, msg, 1)) return 3;
+    if (mk_sha256_pair_bytes(states, msg, states+8, (uint8_t *)states+31, 1)) return 4;
+    if (!mk_sha256_pair_bytes(states, msg+1, states+8, msg, 1)) return 5;
+#endif
+    return 0;
+}
+"#).unwrap();
+    for flags in [&[][..], &["-DMK_SHA256_TEST_PORTABLE=1"][..]] {
+        let cc = Command::new("cc").args(["-std=c11", "-O3", "-Wall", "-Werror"]).args(flags)
+            .arg(&unit).arg("-o").arg(&exe).output().unwrap();
+        assert!(cc.status.success(), "{}", String::from_utf8_lossy(&cc.stderr));
+        assert!(Command::new(&exe).status().unwrap().success());
+    }
+}

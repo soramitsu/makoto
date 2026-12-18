@@ -2,6 +2,177 @@ use super::{function, implementation, program};
 use crate::{Mode, emit_c};
 
 #[test]
+fn fixed_array_masks_and_remainders_retain_the_index_and_its_arithmetic() {
+    let p = program(
+        r#"
+        fn ring(data: &mut [u8; 16], i: usize) -> u8 {
+            let mask = 15usize;
+            let at = mask & (i + 1);
+            let alias = at;
+            data[alias] = 9;
+            data[alias]
+        }
+        fn sparse(data: &[u8; 11], i: usize) -> u8 { data[i & 10] }
+        fn cycle(data: &[u8; 11], i: usize) -> u8 { data[i % 11] }
+        fn main() {}
+        "#,
+    );
+    for mode in [Mode::Checked, Mode::Release] {
+        let c = emit_c(&p, mode).unwrap();
+        for name in ["ring", "sparse", "cycle"] {
+            let body = implementation(&c, &p, name);
+            assert!(!body.contains(", 101);") && !body.contains(" % "), "{body}");
+            assert!(body.contains(".data[v"), "{body}");
+        }
+        let ring = implementation(&c, &p, "ring");
+        assert_eq!(ring.matches(".data[v").count(), 2);
+        assert!(ring.contains(" & "));
+        assert_eq!(ring.contains(", 102);"), mode == Mode::Checked);
+        let cycle = implementation(&c, &p, "cycle");
+        assert!(cycle.contains("mk_i_udivrem("));
+        assert_eq!(cycle.contains(", 103);"), mode == Mode::Checked);
+    }
+}
+
+#[test]
+fn fixed_array_indices_combine_mask_remainder_and_offset_bounds() {
+    let p = program(
+        r#"
+        fn upper(data: &[u8; 16], i: usize) -> u8 { data[(i & 7) +% 8] }
+        fn first(data: &[u8; 16], i: usize) -> u8 { data[8usize + (i % 8)] }
+        fn both(data: &[u8; 16], i: usize, j: usize) -> u8 {
+            let left = i % 8;
+            data[left +% (j & 8)]
+        }
+        fn tighter(data: &[u8; 8], i: usize) -> u8 { data[((i & 7) & 31) % 17] }
+        fn main() {}
+        "#,
+    );
+    for mode in [Mode::Checked, Mode::Release] {
+        let c = emit_c(&p, mode).unwrap();
+        for name in ["upper", "first", "both", "tighter"] {
+            let body = implementation(&c, &p, name);
+            assert!(!body.contains(", 101);") && !body.contains(" % "), "{name}: {body}");
+        }
+        let first = implementation(&c, &p, "first");
+        assert_eq!(first.contains(", 102);"), mode == Mode::Checked);
+        assert_eq!(first.contains(", 103);"), mode == Mode::Checked);
+    }
+}
+
+#[test]
+fn wide_literal_inputs_need_the_services_profile_without_a_wide_local() {
+    for source in [
+        "fn main() -> u8 { 7u128 as u8 }",
+        "fn less() -> bool { 1i128 < 2i128 } fn main() {}",
+    ] {
+        let p = makoto_front::check_linked_package_as(
+            makoto_front::LanguageProfile::V0_2,
+            &[("src/main.mkt", source.as_bytes())],
+            &makoto_front::Options { package: "wide".into(), granted: None },
+            &[],
+        ).unwrap().program;
+        assert!(crate::profile::uses_02(&p), "{source}");
+        for mode in [Mode::Checked, Mode::Release] {
+            let c = emit_c(&p, mode).unwrap();
+            assert!(c.contains(crate::int128::PRELUDE), "{source}");
+        }
+    }
+}
+
+#[test]
+fn mixed_services_profile_optimizes_the_ordinary_helper_and_keeps_literal_slots() {
+    let source = br#"
+        fn ordinary(data: &[u8; 16], i: usize) -> u8 {
+            data[1] ^ data[(i & 7) +% 8]
+        }
+        fn nested(data: &[[u8; 8]; 2], i: usize) -> u8 { data[i & 1][i % 8] }
+        fn outer(data: &[[u8; 8]; 2], i: usize) -> u8 { data[i][i % 8] }
+        fn wide(data: &[u8; 16], i: u128) -> u8 {
+            data[(i as% usize) & 15]
+        }
+        fn main() {}
+    "#;
+    let p = makoto_front::check_linked_package_as(
+        makoto_front::LanguageProfile::V0_2,
+        &[("src/main.mkt", source)],
+        &makoto_front::Options { package: "mixed".into(), granted: None },
+        &[],
+    ).unwrap().program;
+    assert!(crate::profile::uses_02(&p));
+    for mode in [Mode::Checked, Mode::Release] {
+        let c = emit_c(&p, mode).unwrap();
+        let ordinary = implementation(&c, &p, "ordinary");
+        let guard = if mode == Mode::Checked { ", 101);" } else { " % " };
+        assert!(!ordinary.contains(guard), "{ordinary}");
+        assert_eq!(ordinary.matches(".data[v").count(), 2, "{ordinary}");
+        let nested = implementation(&c, &p, "nested");
+        assert!(!nested.contains(guard), "{nested}");
+        let outer = implementation(&c, &p, "outer");
+        assert_eq!(outer.matches(guard).count(), 1, "{outer}");
+        let wide = implementation(&c, &p, "wide");
+        assert!(wide.contains(guard), "{wide}");
+    }
+}
+
+#[test]
+fn fixed_index_bounds_require_stable_inputs_and_fit_each_array() {
+    let p = program(
+        r#"
+        fn short(data: &[u8; 15], i: usize) -> u8 { data[i & 15] }
+        fn large(data: &[u8; 16], i: usize) -> u8 { data[i % 17] }
+        fn zero(data: &[u8; 16], i: usize) -> u8 { data[i % 0] }
+        fn reverse(data: &[u8; 16], i: usize) -> u8 { data[7usize % i] }
+        fn dynamic(data: &[u8], i: usize) -> u8 { data[i & 15] }
+        fn different(data: &[u8; 16], i: usize) -> u8 { data[i | 15] }
+        fn offset(data: &[u8; 16], i: usize) -> u8 { data[(i & 7) +% 9] }
+        fn unknown(data: &[u8; 16], i: usize, j: usize) -> u8 { data[(i & 7) + j] }
+        fn overflow(data: &[u8; 16], i: usize) -> u8 {
+            data[(i & 7) +% 0xffffffffffffffffusize]
+        }
+        fn underflow(data: &[u8; 16], i: usize) -> u8 { data[(i % 8) -% 1] }
+        fn changed(data: &[u8; 16], i: usize) -> u8 {
+            let mut at = i & 15;
+            at = i;
+            data[at]
+        }
+        fn replace(mask: &mut usize) { mask = 31; }
+        fn borrowed(data: &[u8; 16], i: usize) -> u8 {
+            let mut mask = 15usize;
+            replace(&mut mask);
+            data[i & mask]
+        }
+        fn main() {}
+        "#,
+    );
+    for mode in [Mode::Checked, Mode::Release] {
+        let c = emit_c(&p, mode).unwrap();
+        let guard = if mode == Mode::Checked {
+            ", 101);"
+        } else {
+            " % "
+        };
+        for name in [
+            "short",
+            "large",
+            "zero",
+            "reverse",
+            "dynamic",
+            "different",
+            "offset",
+            "unknown",
+            "overflow",
+            "underflow",
+            "changed",
+            "borrowed",
+        ] {
+            let body = implementation(&c, &p, name);
+            assert!(body.contains(guard), "{name}: {body}");
+        }
+    }
+}
+
+#[test]
 fn static_lookup_tables_require_element_reads_and_distinguish_signed_carriers() {
     let p = program(
         r#"

@@ -2,6 +2,101 @@ use super::{implementation, program};
 use crate::{emit_c, Mode};
 
 #[test]
+fn six_input_complement_has_room_for_a_final_not() {
+    let p = program(
+        r#"
+        fn clear(a:u32,b:u32,c:u32,d:u32,e:u32,f:u32) -> u32 {
+            !a & !b & !c & !d & !e & !f
+        }
+        fn main() {}
+        "#,
+    );
+    let c = emit_c(&p, Mode::Release).unwrap();
+    let last = implementation(&c, &p, "clear")
+        .lines()
+        .rfind(|line| line.contains(" = "))
+        .unwrap();
+    assert_eq!(last.matches('~').count(), 1, "{last}");
+    assert_eq!(last.matches(" | ").count(), 5, "{last}");
+    assert!(!last.contains(" & "));
+}
+
+#[test]
+fn target_schedules_reduce_depth_but_preserve_compact_majority_and_shared_values() {
+    use crate::{emit_c_for_target, target::Target};
+    let p = program(
+        r#"
+        fn chain(a:u32,b:u32,c:u32,d:u32) -> u32 { a ^ b ^ c ^ d }
+        fn pick(m:u32,x:u32,y:u32) -> u32 { y ^ (m & (x ^ y)) }
+        fn vote(a:u32,b:u32,c:u32) -> u32 { a ^ ((a ^ c) & (a ^ b)) }
+        fn shared(m:u32,x:u32,y:u32) -> u32 {
+            let a = m & x;
+            let b = a | (y & !m);
+            a +% b
+        }
+        fn main() {}
+        "#,
+    );
+    let portable = emit_c(&p, Mode::Release).unwrap();
+    let checked = emit_c(&p, Mode::Checked).unwrap();
+    for target in [Target::Arm64, Target::Metal] {
+        let c = emit_c_for_target(&p, Mode::Release, target).unwrap();
+        assert_eq!(
+            emit_c_for_target(&p, Mode::Checked, target).unwrap(),
+            checked
+        );
+        let last = |name| {
+            implementation(&c, &p, name)
+                .lines()
+                .rfind(|line| line.contains(" = "))
+                .unwrap()
+        };
+        assert_eq!(last("chain").matches(" ^ ").count(), 3);
+        assert_eq!(last("pick").contains('~'), target == Target::Arm64);
+        for name in ["shared", "vote"] {
+            assert_eq!(
+                implementation(&c, &p, name),
+                implementation(&portable, &p, name)
+            );
+        }
+    }
+}
+
+#[test]
+fn release_compacts_selections_majorities_and_complements_only_when_cheaper() {
+    let p = program(
+        r#"
+        fn pick(m:u32, x:u32, y:u32) -> u32 { (m & x) | (y & !m) }
+        fn vote(x:u32, y:u32, z:u32) -> u32 { !((x & y) ^ (x & z)) ^ !(y & z) }
+        fn neither(x:u32, y:u32) -> u32 { !x & !y }
+        fn compact(m:u32, x:u32, y:u32) -> u32 { y ^ (m & (x ^ y)) }
+        fn shared(m:u32, x:u32, y:u32) -> u32 {
+            let a = m & x;
+            let b = a | (y & !m);
+            a +% b
+        }
+        fn main() {}
+        "#,
+    );
+    let release = emit_c(&p, Mode::Release).unwrap();
+    let checked = emit_c(&p, Mode::Checked).unwrap();
+    let last = |name| {
+        implementation(&release, &p, name)
+            .lines()
+            .rfind(|line| line.contains(" = "))
+            .unwrap()
+    };
+    assert_eq!(last("pick").matches(" ^ ").count(), 2);
+    assert_eq!(last("pick").matches(" & ").count(), 1);
+    assert_eq!(last("vote").matches(" ^ ").count(), 3);
+    assert_eq!(last("vote").matches(" & ").count(), 1);
+    assert!(last("neither").contains('~') && last("neither").contains(" | "));
+    assert!(!implementation(&checked, &p, "pick").contains(" ^ "));
+    assert!(!implementation(&release, &p, "shared").contains(" ^ "));
+    assert_eq!(last("compact").matches(" ^ ").count(), 1);
+}
+
+#[test]
 fn release_factors_boolean_polynomials_and_preserves_shared_intermediates() {
     let p = program(
         r#"

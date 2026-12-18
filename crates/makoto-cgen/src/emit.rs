@@ -14,6 +14,7 @@ mod emit_02;
 use crate::copy_crc::{Path, Route, Routes};
 use crate::integer::{self, Operation};
 use crate::layout::Layout;
+use crate::sha256::Block as ShaBlock;
 use crate::{bad_core, unsupported, GenResult, Mode};
 use makoto_base::Span;
 use makoto_core::*;
@@ -164,7 +165,7 @@ pub(crate) fn translation_unit_with(
     library: Option<&BTreeSet<String>>,
     runtime: &crate::Runtime,
 ) -> GenResult<String> {
-    translation_unit_inner(program, mode, cases, library, runtime, None)
+    translation_unit_inner(program, mode, cases, library, runtime, None, crate::target::Target::Portable)
 }
 
 pub(super) fn translation_unit_inner(
@@ -174,6 +175,7 @@ pub(super) fn translation_unit_inner(
     library: Option<&BTreeSet<String>>,
     runtime: &crate::Runtime,
     world: Option<crate::TestWorld<'_>>,
+    target: crate::target::Target,
 ) -> GenResult<String> {
     if world.is_some() && (mode != Mode::Checked || cases.is_empty() || library.is_some()) {
         return Err(bad_core(Span::DUMMY, "a test world requires a checked suite"));
@@ -267,8 +269,14 @@ pub(super) fn translation_unit_inner(
     let mut needs_utf8 = false;
     let mut needs_crc16 = false;
     let mut needs_sha256 = false;
-    let word_compressors: Vec<_> = (0..program.fns.len())
-        .map(|i| !profile_02 && mode == Mode::Release && crate::sha256::recognize_words(program, FnId(i as u32)))
+    let compressors: Vec<_> = (0..program.fns.len())
+        .map(|i| {
+            if !profile_02 && mode == Mode::Release {
+                crate::sha256::block(program, FnId(i as u32))
+            } else {
+                None
+            }
+        })
         .collect();
     let mut needs_unroll = false;
     let mut grouped_locals = false;
@@ -350,10 +358,10 @@ pub(super) fn translation_unit_inner(
             .body
             .as_ref()
             .ok_or_else(|| bad_core(func.span, "missing function body"))?;
-        let indices = if profile_02 {
+        let indices = if profile_02 && crate::profile::func_02(func) {
             Default::default()
         } else {
-            crate::fixed_indices::FixedIndices::analyze(program, func, body, mode)
+            crate::fixed_indices::FixedIndices::analyze(program, func, body, mode, profile_02)
         };
         let tables = &table_bindings[index];
         let results = if profile_02 { Default::default() } else { crate::call_results::CallResults::analyze(func, body) };
@@ -377,7 +385,7 @@ pub(super) fn translation_unit_inner(
             // An oversized prefix must reach the original bounds fault and its site.
             code.line(format!("if (mk_ccitt_available && v{end} <= v{data}->len) return mk_crc16_ccitt(v{data}->data, v{end});"));
         }
-        if !profile_02 && mode == Mode::Release && crate::sha256::recognize(program, id) {
+        if compressors[index] == Some(ShaBlock::Bytes) {
             needs_sha256 = true;
             let state = func.params[0].local.0;
             let block = func.params[1].local.0;
@@ -386,7 +394,7 @@ pub(super) fn translation_unit_inner(
             code.line("return (mk_unit){0};");
             code.end();
         }
-        if word_compressors[index] {
+        if compressors[index] == Some(ShaBlock::Words) {
             needs_sha256 = true;
             code.begin("if (mk_sha256_available)");
             code.line("mk_sha256_compress_words(v0->data, v1->data);");
@@ -417,6 +425,7 @@ pub(super) fn translation_unit_inner(
             }
         }
         let mut emitter = Function {
+            target,
             test_world: inputs.is_some(),
             program,
             layout: &mut layout,
@@ -435,7 +444,7 @@ pub(super) fn translation_unit_inner(
             in_range: Default::default(),
             kernels: &mut kernels,
             checksums: &checksums,
-            word_compressors: &word_compressors,
+            compressors: &compressors,
             reuse: &reuse,
             projections: &projections,
             routes: &routes,
@@ -631,6 +640,9 @@ pub(super) fn translation_unit_inner(
     }
     if needs_sha256 {
         algorithms.push_str(include_str!("sha256.c"));
+        if code.text.contains("mk_sha256_pair_bytes(") {
+            algorithms.push_str(include_str!("sha256/byte_pair.c"));
+        }
     }
     if needs_unroll {
         algorithms.push_str(include_str!("unroll.h"));
@@ -972,6 +984,7 @@ fn c_bytes(bytes: &[u8]) -> String {
 }
 
 struct Function<'p, 'e> {
+    target: crate::target::Target,
     test_world: bool,
     program: &'p Program,
     layout: &'e mut Layout<'p>,
@@ -990,7 +1003,7 @@ struct Function<'p, 'e> {
     in_range: std::collections::BTreeSet<Site>,
     kernels: &'e mut crate::parallel_loops::Kernels,
     checksums: &'e [Option<crate::crc_loop::CrcRange>],
-    word_compressors: &'e [bool],
+    compressors: &'e [Option<ShaBlock>],
     reuse: &'e crate::predicate_reuse::Reuse,
     projections: &'e crate::projected_calls::Plan,
     routes: &'e Routes,
@@ -1028,16 +1041,20 @@ impl Function<'_, '_> {
         Ok((&slot.ty, name))
     }
 
-    fn operand(&self, operand: &Operand, span: Span) -> GenResult<(Ty, String)> {
+    fn operand(&mut self, operand: &Operand, span: Span) -> GenResult<(Ty, String)> {
         match operand {
             Operand::Copy(id) | Operand::Move(id) => {
                 self.slot(*id, span).map(|(t, s)| (t.clone(), s))
             }
             Operand::Const(ConstVal::Bool(b)) => Ok((Ty::Bool, u8::from(*b).to_string())),
             Operand::Const(ConstVal::Unit) => Ok((Ty::Unit, "(mk_unit){0}".to_owned())),
-            Operand::Const(ConstVal::Int { ty, value }) => integer::literal(*ty, value)
-                .map(|text| (Ty::Int(*ty), text))
-                .ok_or_else(|| bad_core(span, "invalid integer constant")),
+            Operand::Const(ConstVal::Int { ty, value }) => {
+                // A literal can need the wide carrier without a wide local.
+                self.layout.wide |= ty.is_wide();
+                integer::literal(*ty, value)
+                    .map(|text| (Ty::Int(*ty), text))
+                    .ok_or_else(|| bad_core(span, "invalid integer constant"))
+            }
             Operand::Const(ConstVal::Bytes(_)) => {
                 Err(bad_core(span, "byte literal outside print_str"))
             }
@@ -1185,7 +1202,7 @@ impl Function<'_, '_> {
     }
 
     fn fuse_sha_pair(&mut self, first: &Stmt, second: &Stmt) -> GenResult<bool> {
-        let Some(args) = crate::sha256::adjacent_pair(self.word_compressors, first, second) else {
+        let Some((kind, args)) = crate::sha256::adjacent_pair(self.compressors, first, second) else {
             return Ok(false);
         };
         // Distinct owned roots have separate storage. Only borrowed roots can
@@ -1199,7 +1216,11 @@ impl Function<'_, '_> {
             fields.push(format!("{}.data", self.slot(local, first.span)?.1));
         }
         fields.push(u8::from(may_alias).to_string());
-        self.out.begin(&format!("if (!(mk_sha256_available && mk_sha256_pair_words({})))", fields.join(", ")));
+        let helper = match kind {
+            ShaBlock::Bytes => "mk_sha256_pair_bytes",
+            ShaBlock::Words => "mk_sha256_pair_words",
+        };
+        self.out.begin(&format!("if (!(mk_sha256_available && {helper}({})))", fields.join(", ")));
         self.statement(first)?;
         self.statement(second)?;
         self.out.end();
@@ -1381,7 +1402,7 @@ impl Function<'_, '_> {
                 let (_, dst) = self.slot(*dst, span)?;
                 let (_, index) = self.operand(index, span)?;
                 let (len, fixed) = self.length(place, span)?;
-                let saved = if self.in_range.contains(&stmt.site) {
+                let saved = if self.in_range.contains(&stmt.site) || self.fixed_indices.bounded(stmt.site) {
                     index
                 } else if self.mode == Mode::Checked {
                     self.fault(stmt, "bounds", Some(format!("{index} >= {len}")))?;

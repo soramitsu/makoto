@@ -304,6 +304,93 @@ fn constant_subscripts_keep_out_of_range_and_empty_array_behavior() {
 }
 
 #[test]
+fn masked_and_reduced_subscripts_keep_the_saved_value_and_faults() {
+    for (op, limit) in [(BinOp::BitAnd, 1), (BinOp::Rem, 2), (BinOp::Rem, 0)] {
+        let mut f = Function::new("main", Ty::Int(IntTy::U8));
+        let array = f.bind(
+            Ty::Array(Box::new(Ty::Int(IntTy::U8)), 2),
+            Rvalue::Array(vec![byte(19), byte(73)]),
+        );
+        let ty = Ty::Int(IntTy::Usize);
+        let i = f.slots.local_mut("i", ty.clone());
+        f.push(let_at(i, Rvalue::Use(int(u64::MAX.into(), IntTy::Usize))));
+        let index = f.bind(ty.clone(), Rvalue::Binary {
+            op, lhs: copy(i), rhs: int(limit, IntTy::Usize),
+        });
+        let checked = f.slots.temp(ty);
+        f.push(StmtKind::BoundsCheck { dst: checked, index: copy(index), place: Place::local(array) });
+        f.push(StmtKind::Assign { place: Place::local(i), src: int(0, IntTy::Usize) });
+        let value = f.bind(Ty::Int(IntTy::U8), Rvalue::Load(Place {
+            local: array, proj: vec![Proj::Index(checked)],
+        }));
+        f.push(ret(Some(copy(value))));
+        let p = standalone(f.finish());
+        if limit == 0 {
+            let out = run(&p, Mode::Checked, true);
+            assert_eq!(out.status.code(), Some(103));
+            assert_eq!(out.stderr, b"main::main#s2.div_zero.1 src/main.mkt:17..23\n");
+        } else {
+            expect_normal(p, 73, b"");
+        }
+    }
+}
+
+#[test]
+fn fixed_index_boundaries_preserve_fault_order_and_release_fallbacks() {
+    // The first two inputs and the sum produce exactly the length, so each
+    // checked access faults. A release binding must reduce 15 to slot zero.
+    for (index, status, class) in [
+        ("i & 15", 101, ".bounds.1"),
+        ("i % 16", 101, ".bounds.1"),
+        ("(i & 7) +% 8", 101, ".bounds.1"),
+        ("(i + 1) & 7", 102, ".overflow.1"),
+        ("(i % 0) & 7", 103, ".div_zero.1"),
+        // Both operands fault. Even a proven sum must evaluate the left one first.
+        ("((i + 1) & 7) +% ((i % 0) & 7)", 102, ".overflow.1"),
+        ("((i % 0) & 7) +% ((i + 1) & 7)", 103, ".div_zero.1"),
+    ] {
+        let source = format!(r#"
+            fn at(data: &[u8; 15], i: usize) -> u8 {{ data[{index}] }}
+            fn main() -> u8 {{
+                let data = [73u8,1,2,3,4,5,6,7,8,9,10,11,12,13,14];
+                at(&data, 0xffffffffffffffffusize)
+            }}
+        "#);
+        let p = makoto_front::check_package(
+            &[("src/main.mkt", source.as_bytes())],
+            &makoto_front::Options { package: "indices".into(), granted: None },
+        ).unwrap().program;
+        let checked = run(&p, Mode::Checked, true);
+        assert_eq!(checked.status.code(), Some(status), "{index}");
+        let stderr = String::from_utf8(checked.stderr).unwrap();
+        assert!(stderr.contains(class), "{index}: {stderr}");
+        let release = run(&p, Mode::Release, true);
+        assert_eq!(release.status.code(), Some(73), "{index}");
+        assert!(release.stderr.is_empty());
+    }
+}
+
+#[test]
+fn ordinary_helpers_in_a_services_program_keep_literal_and_offset_indices() {
+    let source = br#"
+        fn at(data: &[u8; 16], i: usize) -> u8 {
+            data[1] ^ data[(i % 8) +% 8]
+        }
+        fn main() -> u8 {
+            let data = [0u8,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15];
+            at(&data, 7u128 as usize)
+        }
+    "#;
+    let p = makoto_front::check_linked_package_as(
+        makoto_front::LanguageProfile::V0_2,
+        &[("src/main.mkt", source)],
+        &makoto_front::Options { package: "mixed".into(), granted: None },
+        &[],
+    ).unwrap().program;
+    expect_normal(p, 14, b"");
+}
+
+#[test]
 fn checked_literal_subscripts_follow_only_immutable_aliases() {
     for mutable in [false, true] {
         let mut f = Function::new("main", Ty::Int(IntTy::U8));

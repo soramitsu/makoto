@@ -1,4 +1,4 @@
-//! Sum unsigned slice elements in bounded groups before a scalar remainder.
+//! Sum unsigned slice or array elements in bounded groups before a scalar remainder.
 use super::Function;
 use crate::{GenResult, Mode};
 use makoto_base::Span;
@@ -134,7 +134,7 @@ fn recognize<'a>(
         return None;
     }
     let data = data?;
-    let Ty::Slice(t) = &f.locals[data.local.index()].ty else {
+    let (Ty::Slice(t) | Ty::Array(t, 1..)) = &f.locals[data.local.index()].ty else {
         return None;
     };
     let Ty::Int(input @ (IntTy::U8 | IntTy::U16 | IntTy::U32)) = **t else {

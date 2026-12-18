@@ -4,7 +4,7 @@
 //! ```text
 //! makotoc [--message-format human|json] check        [<package dir>]
 //! makotoc [--message-format human|json] emit-core    [--pretty] [<package dir>]
-//! makotoc [--message-format human|json] emit-c       [--release] [--library|--library-json|--header] [<package dir>]
+//! makotoc [--message-format human|json] emit-c       [--release] [--tune portable|arm64|metal] [--library|--library-json [--kernels]|--header] [<package dir>]
 //! makotoc [--message-format human|json] obligations  [<package dir>]
 //! makotoc [--message-format human|json] run          [<package dir>]
 //! ```
@@ -19,7 +19,7 @@
 use kamotsu::commands::{Ctx, FAILURE, SUCCESS, USAGE};
 use kamotsu::report::{Format, Reporter};
 use makoto_base::{Diagnostic, Span};
-use makoto_cgen::Mode;
+use makoto_cgen::{target::Target as Tune, Mode};
 use serde_json::json;
 use std::io::Write;
 use std::path::PathBuf;
@@ -35,6 +35,8 @@ commands:
   emit-c [--release] [--library]  print proved C with a binary entry or the public library ABI
   emit-c --header       print a proved library’s public C11 ABI declarations
   emit-c --library-json [--release]  print a JSON object with source and header from one proof replay
+  emit-c --release --tune portable|arm64|metal  select instruction scheduling
+  emit-c --release --library-json --kernels  include available ARM64 and Metal SHA-256 helpers
   obligations           list every obligation in goal order (Ukehi)
   run                   prove the package and execute it in the reference interpreter
 ";
@@ -51,10 +53,22 @@ fn usage(msg: &str) -> i32 {
 fn real_main(args: Vec<String>) -> i32 {
     let mut format = Format::Human;
     let mut flags = Vec::new();
+    let mut tune = None;
     let mut positional = Vec::new();
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
+            "--tune" => {
+                if tune.is_some() {
+                    return usage("specify --tune only once");
+                }
+                tune = Some(match it.next().as_deref() {
+                    Some("portable") => Tune::Portable,
+                    Some("arm64") => Tune::Arm64,
+                    Some("metal") => Tune::Metal,
+                    _ => return usage("--tune takes portable, arm64 or metal"),
+                });
+            }
             "--message-format" => match it.next().as_deref() {
                 Some("json") => format = Format::Json,
                 Some("human") => format = Format::Human,
@@ -76,14 +90,21 @@ fn real_main(args: Vec<String>) -> i32 {
     };
     let allowed: &[&str] = match command.as_str() {
         "emit-core" => &["--pretty"],
-        "emit-c" => &["--release", "--library", "--header", "--library-json"],
+        "emit-c" => &["--release", "--library", "--header", "--library-json", "--kernels"],
         "check" | "obligations" | "run" => &[],
         other => return usage(&format!("unknown command `{other}`")),
     };
     if let Some(f) = flags.iter().find(|f| !allowed.contains(&f.as_str())) {
         return usage(&format!("unknown option `{f}` for `makotoc {command}`"));
     }
+    if tune.is_some() && (command != "emit-c" || !flags.iter().any(|f| f == "--release")) {
+        return usage("--tune requires emit-c --release");
+    }
     let library_pair = flags.iter().any(|f| f == "--library-json");
+    let kernels = flags.iter().any(|f| f == "--kernels");
+    if kernels && !(library_pair && flags.iter().any(|f| f == "--release")) {
+        return usage("--kernels requires emit-c --release --library-json");
+    }
     if library_pair && flags.iter().any(|f| f == "--header" || f == "--library") {
         return usage("--library-json selects both library outputs and takes no other output selector");
     }
@@ -121,10 +142,23 @@ fn real_main(args: Vec<String>) -> i32 {
             let mode = if flags.iter().any(|f| f == "--release") { Mode::Release } else { Mode::Checked };
             let header = flags.iter().any(|f| f == "--header");
             if header && mode == Mode::Release { return usage("a C header has no execution mode"); }
-            let emission = if library_pair {
-                kamotsu::native::emit_library_pair(&verified, mode)
-                    .map(|(source, header)| json!({ "source": source, "header": header }).to_string() + "\n")
-            } else if header || flags.iter().any(|f| f == "--library") {
+            let library = flags.iter().any(|f| f == "--library");
+            let emission = if kernels {
+                kamotsu::native::emit_library_bundle(&verified, mode, tune.unwrap_or(Tune::Portable))
+                    .map(|bundle| json!({
+                        "source": bundle.source, "header": bundle.header,
+                        "sha256_kernels": { "arm64": bundle.arm64, "metal": bundle.metal },
+                    }).to_string() + "\n")
+            } else if library_pair || (library && tune.is_some()) {
+                kamotsu::native::emit_library_pair_tuned(&verified, mode, tune.unwrap_or(Tune::Portable))
+                    .map(|(source, header)| if library_pair {
+                        json!({ "source": source, "header": header }).to_string() + "\n"
+                    } else {
+                        source
+                    })
+            } else if let Some(tune) = tune {
+                kamotsu::native::emit_tuned(&verified, mode, makoto_cgen::Target::native(), tune)
+            } else if header || library {
                 kamotsu::native::emit_library(&verified, mode, header)
             } else {
                 kamotsu::native::emit(&verified, mode, makoto_cgen::Target::native())

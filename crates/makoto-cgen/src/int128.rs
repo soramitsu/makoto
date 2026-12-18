@@ -80,17 +80,43 @@ static inline int mk_w_mul_fails(mk_u128 a, mk_u128 b, int is_signed) {
     ),
     (
         "mk_w_udivrem(",
-        r#"/* Restoring division of magnitudes, d != 0: no compiler support routine is called. */
+        r#"/* Wide magnitude division, 0 < d <= n. All native divides have 64-bit operands. */
 static inline mk_u128 mk_w_udivrem(mk_u128 n, mk_u128 d, mk_u128 *remainder) {
-    if (d > n) { *remainder = n; return 0; }
-    if (!(n >> 64)) { *remainder = (uint64_t)n % (uint64_t)d; return (uint64_t)n / (uint64_t)d; }
-    mk_u128 q = 0, r = 0;
-    for (int i = 127; i >= 0; --i) {
-        int carry = (int)(r >> 127);
-        r = (r << 1) | ((n >> i) & 1U);
-        if (carry || r >= d) { r -= d; q |= (mk_u128)1 << i; }
+    if (d > (n >> 1)) { *remainder = n - d; return 1; }
+    uint64_t hi = (uint64_t)(n >> 64), lo = (uint64_t)n;
+    if (d <= UINT32_MAX) {
+        /* Bring down one 32-bit digit at a time. Each remainder fits in 32 bits. */
+        uint64_t v = (uint64_t)d;
+        uint64_t mid = ((hi % v) << 32) | (lo >> 32);
+        uint64_t last = ((mid % v) << 32) | (uint32_t)lo;
+        *remainder = last % v;
+        return ((mk_u128)(hi / v) << 64) | ((mid / v) << 32) | (last / v);
     }
-    *remainder = r;
+    if (!(d & (d - 1))) {
+        *remainder = n & (d - 1);
+        for (unsigned k = 64; k; k >>= 1) {
+            if (d >> k) { n >>= k; d >>= k; }
+        }
+        return n;
+    }
+    /* Extract the high quotient word first so the remaining quotient fits in 64 bits. */
+    mk_u128 q = 0;
+    if (d <= hi) {
+        uint64_t v = (uint64_t)d;
+        q = (mk_u128)(hi / v) << 64;
+        n = ((mk_u128)(hi % v) << 64) | lo;
+    }
+    /* Align without overflowing d, then visit only possible quotient bits. */
+    uint64_t bit = 1;
+    for (unsigned k = 32; k; k >>= 1) {
+        if (d <= (n >> k)) { d <<= k; bit <<= k; }
+    }
+    while (bit) {
+        if (n >= d) { n -= d; q |= bit; }
+        d >>= 1;
+        bit >>= 1;
+    }
+    *remainder = n;
     return q;
 }
 "#,
@@ -99,8 +125,21 @@ static inline mk_u128 mk_w_udivrem(mk_u128 n, mk_u128 d, mk_u128 *remainder) {
         "mk_w_divrem(",
         r#"static inline mk_u128 mk_w_divrem(mk_u128 a, mk_u128 b, int is_signed, int remainder) {
     if (b == 0) return 0;
-    int negative_a = is_signed && (a >> 127), negative_b = is_signed && (b >> 127);
-    mk_u128 r, q = mk_w_udivrem(negative_a ? (mk_u128)0 - a : a, negative_b ? (mk_u128)0 - b : b, &r);
+    /* Keep the small paths inline at each signed and unsigned call site.
+       Only the general wide case needs the shared division loop. */
+    if (!is_signed) {
+        if (b > a) return remainder ? a : 0;
+        if (!(a >> 64)) return remainder ? (uint64_t)a % (uint64_t)b : (uint64_t)a / (uint64_t)b;
+        mk_u128 r, q = mk_w_udivrem(a, b, &r);
+        return remainder ? r : q;
+    }
+    int negative_a = (int)(a >> 127), negative_b = (int)(b >> 127);
+    mk_u128 n = negative_a ? (mk_u128)0 - a : a;
+    mk_u128 d = negative_b ? (mk_u128)0 - b : b;
+    mk_u128 q, r;
+    if (d > n) { q = 0; r = n; }
+    else if (!(n >> 64)) { r = (uint64_t)n % (uint64_t)d; q = (uint64_t)n / (uint64_t)d; }
+    else q = mk_w_udivrem(n, d, &r);
     /* Truncating division: the remainder takes the dividend's sign. MIN / -1 wraps to MIN. */
     if (remainder) return negative_a ? (mk_u128)0 - r : r;
     return negative_a != negative_b ? (mk_u128)0 - q : q;
@@ -260,6 +299,10 @@ pub(crate) fn cast(from: IntTy, to: IntTy, wrapping: bool, arg: &str) -> Operati
     };
     Operation { value, faults }
 }
+
+#[cfg(test)]
+#[path = "int128_division_tests.rs"]
+mod division_tests;
 
 #[cfg(test)]
 mod tests {

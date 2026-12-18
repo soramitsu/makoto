@@ -44,6 +44,11 @@ fn place_02(p: &Place) -> bool {
     p.proj.iter().any(Proj::is_02)
 }
 
+// A narrowing cast, comparison or match may never give its wide input a local.
+fn wide_literal(op: &Operand) -> bool {
+    matches!(op, Operand::Const(ConstVal::Int { ty, .. }) if ty.is_wide())
+}
+
 fn arg_02(a: &Arg) -> bool {
     match a {
         Arg::Const(_) => true,
@@ -61,15 +66,19 @@ fn stmt_02(kind: &StmtKind) -> bool {
             rv.is_02()
                 || match rv {
                     Rvalue::Load(p) | Rvalue::Len(p) | Rvalue::Tag(p) => place_02(p),
+                    Rvalue::Cast { arg, .. } => wide_literal(arg),
+                    Rvalue::Binary { lhs, rhs, .. } => wide_literal(lhs) || wide_literal(rhs),
                     _ => false,
                 }
         }
         StmtKind::BoundsCheck { place, .. } | StmtKind::Assign { place, .. } => place_02(place),
         StmtKind::Call { args, .. } => args.iter().any(arg_02),
         StmtKind::If { then_block, else_block, .. } => block_02(then_block) || block_02(else_block),
-        StmtKind::Switch { arms, .. } => arms
-            .iter()
-            .any(|arm| matches!(arm.pattern, Pattern::Bind { .. }) || block_02(&arm.body)),
+        StmtKind::Switch { scrutinee, arms } => {
+            wide_literal(scrutinee) || arms.iter().any(|arm| {
+                matches!(arm.pattern, Pattern::Bind { .. }) || block_02(&arm.body)
+            })
+        }
         StmtKind::While { head, body, .. } => block_02(head) || block_02(body),
         StmtKind::Return { .. } | StmtKind::Unreachable | StmtKind::Ghost(_) => false,
         StmtKind::Break { .. }

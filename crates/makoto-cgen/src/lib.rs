@@ -31,6 +31,7 @@ mod profile;
 mod projected_calls;
 mod range_checks;
 mod sha256;
+pub mod target;
 mod tasks;
 mod test_world;
 pub use test_world::TestWorld;
@@ -62,14 +63,25 @@ pub enum Mode {
 /// The shared validator establishes the provenance of every checked subscript,
 /// the initialization of slots and the exclusivity of mutable references.
 pub fn emit_c(program: &Program, mode: Mode) -> Result<String, Diagnostics> {
-    emit_program(program, mode, &[], &Runtime::default(), None)
+    emit_c_for_target(program, mode, target::Target::Portable)
+}
+
+/// Emit C using a deterministic scheduling model, without changing the ABI.
+pub fn emit_c_for_target(program: &Program, mode: Mode, target: target::Target) -> Result<String, Diagnostics> {
+    emit_c_with_runtime_for_target(program, mode, &Runtime::default(), target)
 }
 
 /// [0.2] As [`emit_c`], with the manifest's `[runtime]` values (`kotowari/05-toolchain.md`
 /// §11.1) compiled into the `main` of a program that runs under the host runtime. Every other
 /// program gets exactly the output of [`emit_c`].
 pub fn emit_c_with_runtime(program: &Program, mode: Mode, runtime: &Runtime) -> Result<String, Diagnostics> {
-    emit_program(program, mode, &[], runtime, None)
+    emit_c_with_runtime_for_target(program, mode, runtime, target::Target::Portable)
+}
+
+pub fn emit_c_with_runtime_for_target(
+    program: &Program, mode: Mode, runtime: &Runtime, target: target::Target,
+) -> Result<String, Diagnostics> {
+    emit_program(program, mode, &[], runtime, None, target)
 }
 
 /// Emit one checked test executable. Each invocation runs exactly one parameterless
@@ -102,7 +114,7 @@ fn emit_checked_suite(
     }) {
         return Err(diagnostics([bad_core(Span::DUMMY, "expected nonempty list of parameterless unit test harnesses")]));
     }
-    emit_program(program, Mode::Checked, cases, runtime, world)
+    emit_program(program, Mode::Checked, cases, runtime, world, target::Target::Portable)
 }
 
 fn emit_program(
@@ -111,12 +123,13 @@ fn emit_program(
     cases: &[makoto_core::FnId],
     runtime: &Runtime,
     world: Option<TestWorld<'_>>,
+    target: target::Target,
 ) -> Result<String, Diagnostics> {
     if program.entry.is_none() {
         return Err(diagnostics([unsupported(Span::DUMMY, "library packages")]));
     }
     validate_native(makoto_validate::validate(program))?;
-    emit::translation_unit_inner(program, mode, cases, None, runtime, world).map_err(|error| diagnostics([error]))
+    emit::translation_unit_inner(program, mode, cases, None, runtime, world, target).map_err(|error| diagnostics([error]))
 }
 
 /// Emit a C11 translation unit or header for the public interface of a proved source library.
@@ -132,10 +145,38 @@ pub fn emit_library(program: &Program, mode: Mode, modules: &BTreeSet<String>, h
     generated.map_err(|error| diagnostics([error]))
 }
 
+/// Optional accelerator helpers belong to the same validated program as the C ABI.
+pub struct LibraryBundle {
+    pub source: String,
+    pub header: String,
+    pub arm64: Option<String>,
+    pub metal: Option<String>,
+}
+
+pub fn emit_library_bundle(
+    program: &Program, mode: Mode, modules: &BTreeSet<String>, tune: target::Target,
+) -> Result<LibraryBundle, Diagnostics> {
+    let (source, header) = emit_library_pair_for_target(program, mode, modules, tune)?;
+    Ok(LibraryBundle {
+        source, header,
+        arm64: target::Target::Arm64.sha256_kernel(program, mode),
+        metal: target::Target::Metal.sha256_kernel(program, mode),
+    })
+}
+
 /// Emit a matching implementation and header after validating the same Core once.
 pub fn emit_library_pair(program: &Program, mode: Mode, modules: &BTreeSet<String>) -> Result<(String, String), Diagnostics> {
+    emit_library_pair_for_target(program, mode, modules, target::Target::Portable)
+}
+
+/// Schedule the implementation for a consumer while keeping the public ABI unchanged.
+pub fn emit_library_pair_for_target(
+    program: &Program, mode: Mode, modules: &BTreeSet<String>, target: target::Target,
+) -> Result<(String, String), Diagnostics> {
     validate_native(makoto_validate::validate(program))?;
-    let source = emit::translation_unit(program, mode, &[], Some(modules)).map_err(|e| diagnostics([e]))?;
+    let source = emit::translation_unit_inner(
+        program, mode, &[], Some(modules), &Runtime::default(), None, target,
+    ).map_err(|e| diagnostics([e]))?;
     let header = emit::library_header(program, modules).map_err(|e| diagnostics([e]))?;
     Ok((source, header))
 }

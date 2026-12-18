@@ -1,4 +1,4 @@
-//! Hoist affine slice checks out of scalar loops, including loop-carried reductions.
+//! Hoist affine slice and fixed-array checks out of scalar loops, including reductions.
 //! Entry guards establish bounds for individual subscript and arithmetic sites.
 use makoto_core::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -85,20 +85,32 @@ pub(crate) fn analyze(
         if !preserves_cursor(work, *index) {
             return None;
         }
-        let mut result = accesses(func, [work], *index, &format!("v{}", index.0), None, None)?;
+        let mut result = accesses(
+            func,
+            [work],
+            *index,
+            &format!("v{}", index.0),
+            None,
+            None,
+            false,
+        )?;
         result.sites.insert(decrement);
         return Some(result);
     }
     let (end, extent) = match setup {
         [] => (head_limit(func, rhs)?, None),
-        [Stmt {
-            kind:
-                StmtKind::Let {
-                    dst: limit,
-                    rv: Rvalue::Len(place),
-                },
-            ..
-        }] if *rhs == Operand::Copy(*limit) => (slice_length(func, place)?, Some(place.local)),
+        [
+            Stmt {
+                kind:
+                    StmtKind::Let {
+                        dst: limit,
+                        rv: Rvalue::Len(place),
+                    },
+                ..
+            },
+        ] if *rhs == Operand::Copy(*limit) => {
+            (sequence_length(func, place, true)?, Some(place.local))
+        }
         _ => return None,
     };
     if body.iter().any(branched) {
@@ -112,12 +124,19 @@ pub(crate) fn analyze(
             return None;
         }
         let blocks = branch_segments(prefix, *index)?;
-        let mut result = accesses(func, blocks, *index, &end, extent, None)?;
+        let mut result = accesses(func, blocks, *index, &end, extent, None, false)?;
         // The head proves i < end; the work on every path preserves i.
         result.sites.insert(body[body.len() - 2].site);
         return Some(result);
     }
-    accesses(func, [body], *index, &end, extent, None)
+    // Only version straight-line array loops long enough for a complete
+    // 128-element group and the scalar tail. Leave short fixed bounds alone.
+    let arrays = match rhs {
+        Operand::Const(c) => c.as_int().is_some_and(|(n, _)| n > 128),
+        Operand::Copy(_) => true,
+        Operand::Move(_) => false,
+    };
+    accesses(func, [body], *index, &end, extent, None, arrays)
 }
 
 /// Partition a bounded single-level decision tree into straight-line segments.
@@ -231,7 +250,7 @@ fn window(func: &Func, head: &[Stmt], cond: &Operand, body: &[Stmt]) -> Option<R
     if !preserves_cursor(prefix, *index) {
         return None;
     }
-    let mut result = accesses(func, [prefix], *index, &end, None, Some(width))?;
+    let mut result = accesses(func, [prefix], *index, &end, None, Some(width), false)?;
     result.guard = Some(format!("v{} <= {end} && {}", index.0, result.guard?));
     result
         .sites
@@ -260,13 +279,25 @@ fn preserves_cursor(body: &[Stmt], index: LocalId) -> bool {
     })
 }
 
-/// Only whole borrowed slice parameters have a stable descriptor here.
-fn slice_length(func: &Func, place: &Place) -> Option<String> {
-    let param = func.params.get(place.local.index())?;
-    (place.proj.is_empty()
-        && matches!(func.locals[place.local.index()].ty, Ty::Slice(_))
-        && matches!(param.mode, ParamMode::Ref | ParamMode::RefMut))
-    .then(|| format!("v{}->len", place.local.0))
+/// Array extents come from the type. Only whole borrowed slice parameters
+/// have a stable descriptor. A projected field can have a different extent.
+fn sequence_length(func: &Func, place: &Place, arrays: bool) -> Option<String> {
+    if !place.proj.is_empty() {
+        return None;
+    }
+    let id = place.local.index();
+    match func.locals.get(id)?.ty {
+        Ty::Array(_, n) if arrays && n > 128 => Some(format!("UINT64_C({n})")),
+        Ty::Slice(_)
+            if matches!(
+                func.params.get(id)?.mode,
+                ParamMode::Ref | ParamMode::RefMut
+            ) =>
+        {
+            Some(format!("v{}->len", place.local.0))
+        }
+        _ => None,
+    }
 }
 
 fn accesses<'a>(
@@ -276,6 +307,7 @@ fn accesses<'a>(
     end: &str,
     extent: Option<LocalId>,
     width: Option<i128>,
+    arrays: bool,
 ) -> Option<RangeChecks> {
     let mut guards = BTreeSet::new();
     let mut sites = BTreeSet::new();
@@ -315,9 +347,9 @@ fn accesses<'a>(
                     index: Operand::Copy(subscript),
                     place,
                 } => {
-                    if let Some(len) = slice_length(func, place) {
+                    if let Some(len) = sequence_length(func, place, arrays) {
                         if *subscript == index {
-                            if extent != Some(place.local) {
+                            if extent != Some(place.local) && end != len {
                                 guards.insert(format!("{end} <= {len}"));
                             }
                             sites.insert(stmt.site);

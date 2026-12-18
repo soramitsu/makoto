@@ -224,12 +224,21 @@ pub fn tools(r: &Recipe) -> Tools {
 /// recipe of this host will build, as `makotoc emit-c` on a host without one). [0.2] A program
 /// the target's recipe cannot build is refused first (`C0721`: `thread` or a host effect on a
 /// target without the host runtime); the manifest's `[runtime]` values go into the `main` of a
-/// program that starts the host runtime. A 0.1 program gets exactly the C of `emit_c`.
+/// program that starts the host runtime. Scheduling follows the target of the recipe.
 pub fn emit(verified: &VerifiedPackage<'_>, mode: Mode, target: Option<Target>) -> Result<String, Diagnostics> {
-    if let Some(target) = target {
+    emit_tuned(verified, mode, target, makoto_cgen::target::Target::from_recipe(target))
+}
+
+/// Scheduling is independent of the host runtime and its capability checks.
+pub fn emit_tuned(
+    verified: &VerifiedPackage<'_>, mode: Mode, host: Option<Target>, tune: makoto_cgen::target::Target,
+) -> Result<String, Diagnostics> {
+    if let Some(target) = host {
         makoto_cgen::check_target(verified.program(), target)?;
     }
-    makoto_cgen::emit_c_with_runtime(verified.program(), mode, &crate::compiler::runtime_of(verified.package()))
+    makoto_cgen::emit_c_with_runtime_for_target(
+        verified.program(), mode, &crate::compiler::runtime_of(verified.package()), tune,
+    )
 }
 
 fn library_modules<'a>(verified: &VerifiedPackage<'a>) -> Result<&'a std::collections::BTreeSet<String>, Diagnostics> {
@@ -245,6 +254,19 @@ pub fn emit_library(verified: &VerifiedPackage<'_>, mode: Mode, header: bool) ->
 /// Generate both C artifacts from one proof-admitted package snapshot.
 pub fn emit_library_pair(verified: &VerifiedPackage<'_>, mode: Mode) -> Result<(String, String), Diagnostics> {
     makoto_cgen::emit_library_pair(verified.program(), mode, library_modules(verified)?)
+}
+
+pub fn emit_library_pair_tuned(
+    verified: &VerifiedPackage<'_>, mode: Mode, tune: makoto_cgen::target::Target,
+) -> Result<(String, String), Diagnostics> {
+    makoto_cgen::emit_library_pair_for_target(verified.program(), mode, library_modules(verified)?, tune)
+}
+
+/// Emit both device helpers and the C pair from the same verified snapshot.
+pub fn emit_library_bundle(
+    verified: &VerifiedPackage<'_>, mode: Mode, tune: makoto_cgen::target::Target,
+) -> Result<makoto_cgen::LibraryBundle, Diagnostics> {
+    makoto_cgen::emit_library_bundle(verified.program(), mode, library_modules(verified)?, tune)
 }
 
 /// Generate C and build it under `recipe` into `out_dir`.

@@ -35,7 +35,23 @@ pub(crate) fn recognize_words(program: &Program, id: FnId) -> bool {
             .is_some_and(|(count, digest)| count == 3 && digest.to_string() == COMPRESS_WORDS)
 }
 
-fn word_call(stmt: &Stmt) -> Option<(FnId, LocalId, LocalId)> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Block {
+    Bytes,
+    Words,
+}
+
+pub(crate) fn block(program: &Program, id: FnId) -> Option<Block> {
+    if recognize(program, id) {
+        Some(Block::Bytes)
+    } else if recognize_words(program, id) {
+        Some(Block::Words)
+    } else {
+        None
+    }
+}
+
+fn block_call(stmt: &Stmt) -> Option<(FnId, LocalId, LocalId)> {
     let StmtKind::Call { dst: None, callee: Callee::Fn(id), args, .. } = &stmt.kind else { return None };
     let [Arg::Mut(state), Arg::Shared(block)] = args.as_slice() else { return None };
     (state.proj.is_empty() && block.proj.is_empty()).then_some((*id, state.local, block.local))
@@ -44,11 +60,16 @@ fn word_call(stmt: &Stmt) -> Option<(FnId, LocalId, LocalId)> {
 /// Pair only adjacent complete operations. Identical read-only blocks are fine.
 /// Identical state roots are a real dependency; C handles dynamic aliasing for
 /// borrowed arguments with different roots.
-pub(crate) fn adjacent_pair(callees: &[bool], first: &Stmt, second: &Stmt) -> Option<[LocalId; 4]> {
-    let (a, left, first_block) = word_call(first)?;
-    let (b, right, second_block) = word_call(second)?;
-    (callees[a.index()] && callees[b.index()] && left != right)
-        .then_some([left, first_block, right, second_block])
+pub(crate) fn adjacent_pair(
+    callees: &[Option<Block>],
+    first: &Stmt,
+    second: &Stmt,
+) -> Option<(Block, [LocalId; 4])> {
+    let (a, left, first_block) = block_call(first)?;
+    let (b, right, second_block) = block_call(second)?;
+    let kind = callees[a.index()]?;
+    (callees[b.index()] == Some(kind) && left != right)
+        .then_some((kind, [left, first_block, right, second_block]))
 }
 
 // Prefix compression returns the working state without feed-forward and

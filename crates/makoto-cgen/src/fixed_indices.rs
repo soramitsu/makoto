@@ -1,33 +1,65 @@
-//! Substitute a fixed array's literal subscript when its bounds behavior is known.
+//! Resolve literal subscripts and already bounded indices of fixed arrays.
 use crate::literal_inputs::LiteralInputs;
 use crate::walk::{inputs, walk, LocalUse};
 use crate::Mode;
 use makoto_core::*;
+use std::collections::BTreeSet;
 
 #[derive(Default)]
-pub(crate) struct FixedIndices(Vec<Option<u32>>);
+pub(crate) struct FixedIndices {
+    slots: Vec<Option<u32>>,
+    bounded: BTreeSet<Site>,
+}
 
 impl FixedIndices {
     pub(crate) fn get(&self, slot: LocalId) -> Option<u32> {
-        self.0.get(slot.index()).copied().flatten()
+        self.slots.get(slot.index()).copied().flatten()
     }
 
-    pub(crate) fn analyze(p: &Program, f: &Func, body: &Block, mode: Mode) -> Self {
+    pub(crate) fn bounded(&self, site: Site) -> bool {
+        self.bounded.contains(&site)
+    }
+
+    pub(crate) fn analyze(
+        p: &Program,
+        f: &Func,
+        body: &Block,
+        mode: Mode,
+        retain_slots: bool,
+    ) -> Self {
         let constants = LiteralInputs::new(f, body);
         let mut slots = Vec::new();
-        let mut has_literal_binding = false;
+        let mut bounded = BTreeSet::new();
+        let mut has_index_binding = false;
         walk(body, &mut |s, _| {
-            if let StmtKind::Let { dst, rv: Rvalue::Use(Operand::Const(_)) } = &s.kind {
-                has_literal_binding |= f.locals[dst.index()].ty == Ty::Int(IntTy::Usize);
+            if let StmtKind::Let {
+                dst,
+                rv:
+                    Rvalue::Use(Operand::Const(_))
+                    | Rvalue::Binary {
+                        op: BinOp::BitAnd | BinOp::Rem | BinOp::Add | BinOp::AddWrap,
+                        ..
+                    },
+            } = &s.kind
+            {
+                has_index_binding |= f.locals[dst.index()].ty == Ty::Int(IntTy::Usize);
             }
             if let StmtKind::BoundsCheck { dst, index, place } = &s.kind {
                 // In validated Core every immutable copy chain starts at an earlier
                 // binding. Avoid indexing all producers in dynamic-only functions.
-                if !has_literal_binding && matches!(index, Operand::Copy(_)) {
+                if !has_index_binding && matches!(index, Operand::Copy(_)) {
                     return Some(());
                 }
                 if let Some(len) = fixed_length(p, f, place) {
                     if let Some(n) = constants.literal(index) {
+                        // The services emitter uses the saved slot even for
+                        // literal projections. Never remove that declaration.
+                        if retain_slots {
+                            if n < u64::from(len) {
+                                bounded.insert(s.site);
+                            }
+                            return Some(());
+                        }
                         let subscript = if n < u64::from(len) {
                             n as u32
                         } else if mode == Mode::Release {
@@ -41,6 +73,13 @@ impl FixedIndices {
                             slots.resize(f.locals.len(), None);
                         }
                         slots[dst.index()] = Some(subscript);
+                    } else if constants
+                        .index_bound(index)
+                        .is_some_and(|max| max < u64::from(len))
+                    {
+                        // Retain the original computation (and any faults) and
+                        // bind its result at this site, even for non-index uses.
+                        bounded.insert(s.site);
                     }
                 }
             }
@@ -59,20 +98,25 @@ impl FixedIndices {
                 Some(())
             });
         }
-        Self(slots)
+        Self { slots, bounded }
     }
 }
 
 fn fixed_length(p: &Program, f: &Func, place: &Place) -> Option<u32> {
     let mut ty = &f.locals[place.local.index()].ty;
     for projection in &place.proj {
-        let (Proj::Field(i), Ty::Struct(id)) = (projection, ty) else {
-            return None;
+        ty = match (projection, ty) {
+            (Proj::Field(i), Ty::Struct(id)) => {
+                let TypeDef::Struct(def) = p.ty(*id) else {
+                    return None;
+                };
+                &def.fields.get(*i as usize)?.ty
+            }
+            // Only inspect the element type. The outer access has its
+            // own independent bounds binding, even for a slice of arrays.
+            (Proj::Index(_), Ty::Array(elem, _) | Ty::Slice(elem)) => elem,
+            _ => return None,
         };
-        let TypeDef::Struct(def) = p.ty(*id) else {
-            return None;
-        };
-        ty = &def.fields.get(*i as usize)?.ty;
     }
     if let Ty::Array(_, len) = ty {
         Some(*len)
