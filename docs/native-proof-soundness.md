@@ -54,7 +54,12 @@ The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
    requires well-scoped arm declarations and compatible shared identities.
    The [loop proof](../formal/lean/audit/S1/Masks.lean) derives pre-head
    initialization from structural paths given the primitive effects.
-   Extracting every actual arm, guard and modified root remains open. The constructor
+   For the private word fragment, [FlowFrame](../formal/lean/audit/S1/FlowFrame.lean)
+   checks the written roots over actual resumed executions.
+   [FlowLink](../formal/lean/audit/S1/FlowLink.lean) still requires a
+   realization of the selected arm and the invariant at reached heads.
+   Composing these steps for arbitrary decoded procedures and relating
+   them to Rust's implementation remains open. The constructor
    inventory only detects drift. The audit makes no production promotion,
    machine-code refinement or change to the trust assigned to a profile.
 

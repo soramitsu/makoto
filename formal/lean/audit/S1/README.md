@@ -114,7 +114,7 @@ The validator still supplies typing, ownership and full scope checks.
 The [corpus check](SchemaCorpus.lean) exercises the same decoder in the
 Lean VM on eight digest-pinned Core files, including the Norito golden.
 Their 228 function records, 95 specification functions and seven lemmas
-measure syntax coverage only. The kernel checks the two release proofs
+measure syntax coverage only. The kernel checks the three release proofs
 separately.
 
 ### Checked addition and scheduled execution
@@ -185,19 +185,39 @@ ordered goals, including Boolean branch conditions and the fresh call result.
 The seven checks cover subtraction overflow, both postconditions, invariant
 entry and preservation, termination and the call precondition.
 
+[FlowExec](FlowExec.lean) interprets private, pure procedures with word
+parameters and results, Boolean or word slots, and lower-index callees.
+The unit entry point cannot be called. [FlowTerms](FlowTerms.lean) checks
+the sorts and positions of occurrences. The printer preserves line endings,
+and `Inventory.rendered` proves that joining the checked lines recovers
+every statement. [FlowTrace](FlowTrace.lean) recovers each procedure's
+goals from the site-sorted inventory. Validity passes back through sequences,
+both arms, the head and body of a loop, and calls.
+
+Several steps have proofs for arbitrary inputs in this fragment.
+
+* [FlowScope](FlowScope.lean) checks both arms even if one is unreachable.
+  [FlowJoin](FlowJoin.lean) reindexes the right arm's declarations, drops
+  one-sided definitions and checks the equations selecting the final
+  versions. The [link to decoded procedures](FlowLink.lean) checks statement
+  sites and uses the evaluated guard to select the reached arm. It still
+  requires that arm's output valuation.
+* [FlowFrame](FlowFrame.lean) derives initialization, frame preservation
+  and slot typing for resumed executions. [FlowCut](FlowCut.lean) keeps
+  the old binder values and refreshes the initialized, written slots.
+  [FlowLoop](FlowLoop.lean) uses preservation before descent and checks
+  the saved measure against the old valuation. At a reached head after
+  one or more rounds, the transfer requires the invariant to hold.
+* [FlowCall](FlowCall.lean) substitutes arguments in formal order, derives
+  the callee's precondition from the incoming facts and extends the valuation
+  for every result allowed by its postcondition.
+
 [FlowRelease](FlowRelease.lean) compares the raw goals and the lines of
 each printed statement. For the [countdown family](FlowFamily.lean) with
 bounded constants, `Bridge.generated_iff` proves that validity of the
 matching inventory is equivalent to the forward conditions. For the
 observed bytes, Lean proves termination and a unique result of zero for
 every seed from 0 through 100.
-
-[FlowLink](FlowLink.lean) also relates a decoded procedure's statement
-sites to its symbolic execution. At a branch, the proof uses a concrete
-execution of the taken arm and the symbolic scopes of both arms. At a
-loop head, it uses the [write set](FlowFrame.lean) of completed rounds
-and assumes the invariant holds in the reached state. Applying these
-local results to arbitrary procedure bodies remains open.
 
 The [controls](flow_controls.py) include a second valid program. It
 subtracts two, requires an input greater than one and changes the result
@@ -206,16 +226,29 @@ exit test, subtraction or input bounds. Lean exhibits a counterexample for
 each of nine false goals across eight changed programs. The native release
 check requires exactly those goals to remain open.
 
+| Source edit | Open obligation |
+| --- | --- |
+| Pass zero to `prev` or raise its minimum to two | Call precondition |
+| Reset to one | Termination |
+| Reset to 101 | Invariant preservation |
+| Stop the loop at one | Caller postcondition |
+| Subtract zero | Callee postcondition |
+| Allow seed 101 | Invariant entry |
+| Subtract two under the original contract | Overflow and callee postcondition |
+
 ## Remaining boundary
 
 [Inventory](inventory.py) detects changes to constructor names and contract
 availability. Its counts measure vocabulary. Semantic correspondence still
 requires the validator's typing, ownership and effect checks, an interpretation
-of the remaining decoded programs and contracts, a proof relating the Rust
+of the remaining decoded programs and contracts, a proof composing these
+transfer results for general decoded control flow, a proof relating the Rust
 version allocator, joins, loop masks and rule order to the model, and checks
 for the production intrinsic and host adapters. Host reply restrictions are
 runtime assumptions. Task handle discipline and the full runtime scheduler
-trace also need a production bridge. The per-call simulation hides scheduler
-metadata, and the snapshot scanner is independent of the Rust implementation.
+trace also need a production bridge. The flow generator rejects explicit
+breaks, continues and joins with only one returning arm. The per-call
+simulation hides scheduler metadata, and the snapshot scanner is independent
+of the Rust implementation.
 The Rust observer and release identity checks remain outside Lean. A change
 in that boundary must be reflected in the [task list](../../../../docs/native-proof-tasks.md).

@@ -79,7 +79,12 @@ contract each passed 7/7 obligations, independent verification and an
 identical locked rebuild. Lean proves that `drain` in the original program
 terminates and returns zero for every seed from 0 through 100. Eight other
 source mutations left exactly nine false obligations open, each with a
-checked counterexample.
+checked counterexample. The [trace proof](../formal/lean/audit/S1/FlowTrace.lean)
+recovers the obligations of each procedure and nested statement from
+the ordered inventory. The [transfer proofs](../formal/lean/audit/S1/FlowLink.lean)
+handle selected branch states and reached loop heads. The
+[call proof](../formal/lean/audit/S1/FlowCall.lean) handles arbitrary lists
+of word arguments and contracts, including a swapped-argument rejection.
 
 Ukehi now intersects normal completion and all targeted continues for
 loop cuts, propagates outer jumps through nested loops, and consumes a
@@ -93,10 +98,11 @@ Git objects in the three library repositories.
 
 **First open proof families.** Extend the correspondence between generated
 goals and execution beyond the countdown family to arbitrary compositions
-of branches, loops and calls. Interpret the remaining decoded Core and
-specification forms. Prove how
-Rust obtains each guard, version, edge effect and ordered goal used in the
-join and loop models. Discharge the remaining
+of branches, loops and calls. Start with the execution of each arm through
+its continuation, exits from only one arm and explicit loop jumps.
+Interpret the remaining decoded Core and specification forms. Prove how
+Rust obtains each guard, version, edge effect and ordered goal used in
+the join and loop models. Discharge the remaining
 ownership, task-handle, host and intrinsic adapter premises. Connect accepted
 evidence to those proofs for arbitrary releases. The installed verifier
 continues to trust Ukehi at S0. The [independent audit](native-proof-soundness.md#core-02-and-rules-2)
