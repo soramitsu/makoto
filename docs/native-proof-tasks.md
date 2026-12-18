@@ -7982,10 +7982,10 @@ including modeled Kernel32 calls.
 | codec | 52 | 261 | 223 |
 | fill | 54 | 1,443 | 1,190 |
 | ledger | 77 | 438 | 361 |
-| octet | 1 | 50 | 47 |
-| workspace | 9 | 299 | 288 |
-| pair | 12 | 186 | 174 |
-| **Total** | **339** | **6,215** | **5,303** |
+| octet | 11 | 50 | 47 |
+| workspace | 80 | 299 | 288 |
+| pair | 20 | 186 | 174 |
+| **Total** | **428** | **6,215** | **5,303** |
 
 Each target has 275 interpreter comparisons and 32 concrete entry and
 fault cases checked in the kernel, plus all 256 first bytes of `octet`.
@@ -8219,6 +8219,29 @@ full Core semantics, proving general compiler refinement and extending the
 ISA and import coverage beyond the ten linked programs. The CPU, loader
 and OS contracts still need independent qualification.
 [Build requirements](../README.md#build-from-source) · [CI matrix](../.github/workflows/kamotsu-package-tests.yml)
+
+#### Windows public function correctness
+
+The [compiler audit](../formal/native/windows/Compiler.md) covers 14 public
+function bodies, 11 model definitions and 11 sealed files across all ten
+console packages. The 428 release obligations per target remain a separate
+check. The direct proofs establish the hand-written contract predicates
+on the decoded bodies for all arguments satisfying the stated preconditions.
+Each `*_certified` theorem combines that result with validation of the
+linked PE entry for the same canonical Core. The schedule jobs require
+all ten results per architecture and reject five contract mutations.
+
+After the local `refine.py` step above, run
+`python3 -B formal/native/windows/contract_check.py x86_64 --unsigned --mutations --inputs target/windows-inputs/x86_64 --proofs target/windows-proofs/x86_64`
+and repeat for `aarch64`. The schedule and comparison commands above
+check the combined results. Hosted exports require the run identity
+arguments in [the replay instructions](../formal/native/windows/Compiler.md#public-function-correctness).
+
+The first open families are a general interpretation of typed contracts,
+agreement with full Core semantics including 0.2 allocation and tasks,
+and correctness of the general obligation generator. General frontend
+validation, machine calls outside the modeled entries and service code
+generation remain open. These fixture proofs leave the Ofuda stage at S0.
 
 #### Windows services and wider qualification
 

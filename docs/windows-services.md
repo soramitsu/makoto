@@ -231,9 +231,11 @@ attested `operator.json` identifies the reviewed subjects, policy hashes,
 thresholds and signers. Consumers recheck the signatures from operator inputs.
 
 After the service tests, machine proofs and target comparison pass, a job
-without a checkout signs `windows-qualification.json`. It binds the six
-manifest hashes, source claims and review mode. To verify it, check out the
-expected commit, authenticate `gh` and supply the expected run, attempt
+without a checkout signs `windows-qualification.json`. Version 2 binds the six
+producer manifest hashes, source claims and review mode to all six proof
+report hashes, their theorem inventories and the sealed specification digests
+for the ten console programs. To verify it, check out the expected commit
+with LF line endings, authenticate `gh` and supply the expected run, attempt
 and full Git object ID. Use a fresh directory. For a delegated run set
 `$pin` to the digest from the approval packet. Leave it empty when the
 run has no delegation. To require production also append `"--operator-env"`
@@ -249,10 +251,14 @@ foreach ($arch in "x86_64", "aarch64") {
         gh run download $run --repo soramitsu/makoto --name "windows-$group-$arch-$attempt" --dir "$root/$group/$arch"
         if ($LASTEXITCODE) { throw "Download failed" }
     }
+    foreach ($suffix in "", "-writes", "-diagnostics") {
+        gh run download $run --repo soramitsu/makoto --name "windows-proofs-$arch$suffix-$attempt-attested" --dir "$root/proofs"
+        if ($LASTEXITCODE) { throw "Proof download failed" }
+    }
 }
 gh run download $run --repo soramitsu/makoto --name "windows-qualification-$attempt" --dir "$root/final"
 if ($LASTEXITCODE) { throw "Qualification download failed" }
-python -B formal/native/windows/qualify.py --inputs $root --run-id $run --attempt $attempt --commit $commit --verify "$root/final/windows-qualification.json" @review
+python -B formal/native/windows/qualify.py --inputs $root --proofs "$root/proofs" --run-id $run --attempt $attempt --commit $commit --verify "$root/final/windows-qualification.json" @review
 if ($LASTEXITCODE) { throw "Release verification failed" }
 ```
 
@@ -260,5 +266,9 @@ The archive checker authenticates the manifest and checks the exact
 inventory, signature quorum, byte digests, target, lock and verdict. It
 requires identical review subjects, Core and ordered source obligations
 across both targets. The ten console PEs and Ofuda must also match the
-inputs to the machine proofs byte for byte. To replay a source proof
+inputs to the machine proofs byte for byte. Verification rechecks the proof
+sources, generated statements, Core bytes and sealed interfaces against the
+checkout and the authenticated exports. It relies on the workflow's Lean
+and `leanchecker` runs for proof checking. The S0 release stage remains in
+force for all fifteen releases. To replay a source proof
 run `kamotsu verify` with the matching compiler, policy and source closure.

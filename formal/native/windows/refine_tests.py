@@ -301,7 +301,9 @@ class RefinementTests(unittest.TestCase):
 
         def bind(name, environment, **review):
             count = refine.FIXTURES[name]
+            files, interfaces = receipt.seal_records(receipt.specifications(name))
             record = dict(
+                edition="2027", sources=dict(files=files), interfaces=interfaces,
                 stage="S0", package_policy=dict(verdict="pass"), package=dict(kind="bin", name=name),
                 entry_points=["main::main"], core="core", environment=environment, assumptions=[],
                 toolchain=dict(saniwa_profile="makoto-linear/3", build="build"),
@@ -403,7 +405,7 @@ class RefinementTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             refine.prepare_toolchain(Path(tmp))
             for module in (*refine.MODEL, "RuntimeTests", "ByteOrderTests", "ClockContracts", "CoreSource",
-                           *core_link.release_modules(False), "CoreSourceTests", *refine.READ_MODEL, "ReadTests",
+                           *core_link.release_modules(False, programs=False), "CoreSourceTests", *refine.READ_MODEL, "ReadTests",
                            "WriteTrace", "WriteGraph", "WriteIndexed",
                            *write_schedules.PROOF, "CoreWriter", "DecodeWriter", "WriterRefinement",
                            "CoreWriterTests", "WriteTests",
@@ -423,6 +425,7 @@ class RefinementTests(unittest.TestCase):
             inventory = "import SourceRefinement\nimport WriterRefinement\n"
             inventory += "".join(f"#print axioms {name}\n" for name in checks)
             validations = ("Windows.CoreBytes.encode_injective", "Windows.CoreBytes.Projected.unique",
+                           "Windows.Writer.decode_call_execution",
                            "Windows.Source.validate", "Windows.Writer.validate",
                            "Windows.Writer.checkTranslation_sound",
                            "Windows.Source.validatePrefixes", "Windows.Source.checkTranslation_sound",

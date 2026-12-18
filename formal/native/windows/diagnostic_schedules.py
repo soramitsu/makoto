@@ -249,6 +249,7 @@ def run(args, directory):
     releases = writers.prove_releases(directory, args.report.parent, report["entries"], writers=False)
     return dict(architecture=args.arch, entries=entries, controls=controls,
                 core_theorems=core_theorems, release_theorems=releases,
+                contract_theorems=core_link.contract_theorems(False),
                 report_sha256=hashlib.sha256(raw).hexdigest(),
                 source_sha256={p.name: hashlib.sha256(p.read_bytes()).hexdigest()
                                for p in sorted(directory.glob("*.lean"))})

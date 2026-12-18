@@ -735,8 +735,10 @@ io = true
         assert_eq!(RuntimeConfig::DEFAULT, RuntimeConfig { workers: 0, task_stack_kib: 256, max_handles: 65536 });
         let all = good_02().replace("fs = false", "fs = true\ntime = true\nrand = true\nenv = true");
         assert_eq!(parse_manifest(&all, FileId(0)).unwrap().capabilities, BTreeSet::from(Capability::ALL));
-        let lean = good_02().replace("makoto-linear/4", "saniwa/0.2");
-        assert_eq!(parse_manifest(&lean, FileId(0)).unwrap().proof_profile.as_deref(), Some("saniwa/0.2"));
+        for profile in ["makoto-linear/5", "saniwa/0.2"] {
+            let text = good_02().replace("makoto-linear/4", profile);
+            assert_eq!(parse_manifest(&text, FileId(0)).unwrap().proof_profile.as_deref(), Some(profile));
+        }
         // Only `io`: no host runtime, so no runtime configuration.
         let console = GOOD.replace("makoto = \"0.1.0\"", "makoto = \"0.2.0\"");
         let m = parse_manifest(&console, FileId(0)).unwrap();
@@ -766,7 +768,6 @@ io = true
             assert_eq!(&text[d.span.lo as usize..d.span.hi as usize], format!("\"{old}\""));
             assert!(d.message.contains("0.1 toolchain"), "{}", d.message);
         }
-        assert!(codes_of(&good_02().replace("makoto-linear/4", "makoto-linear/5")).is_empty());
         assert_eq!(codes_of(&good_02().replace("makoto-linear/4", "makoto-linear/6")), [codes::INVALID_VALUE]);
         // The 0.2 profiles are not 0.1 profiles: a 0.1 manifest naming one is invalid, as before.
         for new in ["makoto-linear/4", "makoto-linear/5", "saniwa/0.2"] {

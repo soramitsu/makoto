@@ -11,6 +11,7 @@ from retry_c import require
 
 
 SOURCE = r'''
+#define _POSIX_C_SOURCE 200809L
 #include "local_output_observe.c"
 int main(void) {
     FILE *plain = fopen("plain.search", "w");

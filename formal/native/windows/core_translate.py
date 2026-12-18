@@ -85,6 +85,7 @@ def signature(fn):
     for i, param in enumerate(fn["params"]):
         fields(param, "local", "mode")
         require(type(param["local"]) is int and param["local"] == i, "parameter order")
+        require(at(fn["locals"], i)["mutable"] is False, "mutable parameter slot")
     if fn["intrinsic"] is not None:
         name, args, result = BUILTINS[fn["intrinsic"]]
         require(fn["body"] is None and fn["name"] == {"module": "@builtin", "name": name}
@@ -106,10 +107,23 @@ class Function:
     def __init__(self, fns, types, index):
         self.fns = fns
         self.types = types
+        self.fn = fns[index]
         self.locals = types[index]
+        self.bound = set()
+        self.single = set()
+        self.checked = {}
 
     def local(self, i, ty):
         require(at(self.locals, i) == ty, "local type")
+        return i
+
+    def bind(self, i, ty, *, single=False):
+        self.local(i, ty)
+        require(i >= len(self.fn["params"]), "binding over parameter")
+        require(i not in self.single and (not single or i not in self.bound), "reused temporary")
+        self.bound.add(i)
+        if single:
+            self.single.add(i)
         return i
 
     def atom(self, node, expected):
@@ -135,7 +149,9 @@ class Function:
         projection, = node["proj"]
         tag, index = one(projection)
         require(tag == "Index", "projection")
-        return f"{root} {self.local(index, SIZE)}"
+        self.local(index, SIZE)
+        require(self.checked.get(index) == root, "unmatched bounds check")
+        return f"{root} {index}"
 
     def rhs(self, node, expected):
         tag, v = one(node)
@@ -168,7 +184,8 @@ class Function:
         tag, target = one(v["callee"])
         require(tag == "Fn" and v["ghost_args"] == [] and isinstance(v["args"], list), "callee")
         fn = at(self.fns, target)
-        dst = self.local(v["dst"], fn["ret"])
+        require(not fn["effects"] or self.fn["effects"] == ["Io"], "call effect")
+        dst = self.bind(v["dst"], fn["ret"], single=True)
         if fn["intrinsic"] is not None:
             require(fn["intrinsic"] == "ReadByte" and not v["args"], "intrinsic call")
             return f".read {dst}"
@@ -179,6 +196,7 @@ class Function:
                 require(tag == "Value", "value argument")
                 args.append(".value " + self.atom(value, self.types[target][param["local"]]))
             elif tag == "Scratch":
+                require(self.fn["effects"] == ["Io"], "scratch effect")
                 require(type(value) is int and 1 <= value <= MAX_SCRATCH_BYTES, "scratch size")
                 args.append(f".scratch {value}")
             else:
@@ -193,12 +211,19 @@ class Function:
         tag, v = statement_kind(node)
         if tag == "Let":
             fields(v, "dst", "rv")
-            dst = v["dst"]
-            return f'.bind {dst} ({self.rhs(v["rv"], at(self.locals, dst))})'
+            ty = at(self.locals, v["dst"])
+            dst = self.bind(v["dst"], ty)
+            return f'.bind {dst} ({self.rhs(v["rv"], ty)})'
         if tag == "BoundsCheck":
             fields(v, "dst", "index", "place")
-            dst = self.local(v["dst"], SIZE)
-            return f'.check {dst} {self.place(v["place"], False)} {self.atom(v["index"], SIZE)}'
+            dst = self.bind(v["dst"], SIZE, single=True)
+            slot = self.fn["locals"][dst]
+            tag, temp = one(slot["origin"])
+            require(slot["mutable"] is False and tag == "Temp" and type(temp) is int and temp >= 0,
+                    "checked index declaration")
+            root = self.place(v["place"], False)
+            self.checked[dst] = root
+            return f'.check {dst} {root} {self.atom(v["index"], SIZE)}'
         if tag == "Assign":
             fields(v, "place", "src")
             return f'.store {self.place(v["place"], True)} {self.atom(v["src"], U8)}'
@@ -215,7 +240,7 @@ class Function:
             fields(none, "pattern", "body")
             tag, binder = one(some["pattern"])
             require(tag == "Some" and none["pattern"] == "None", "switch patterns")
-            return (f'.switch {self.atom(v["scrutinee"], OPTION)} {self.local(binder, U8)} '
+            return (f'.switch {self.atom(v["scrutinee"], OPTION)} {self.bind(binder, U8)} '
                     f'{self.block(some["body"])} {self.block(none["body"])}')
         if tag == "Return":
             fields(v, "value")
@@ -224,7 +249,12 @@ class Function:
 
     def block(self, body):
         require(isinstance(body, list), "block")
-        return array(map(self.statement, body))
+        # A check in one arm cannot justify indexing in a sibling or continuation.
+        # Single-site requirements, in contrast, cover the entire function.
+        enclosing = self.checked.copy()
+        result = array(map(self.statement, body))
+        self.checked = enclosing
+        return result
 
 
 def translate(raw: bytes) -> str:

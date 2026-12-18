@@ -21,7 +21,7 @@ def literal(n, ty="U8"):
 
 def function(name, types, body, modes=()):
     return dict(name=dict(module="main", name=name), test=False, intrinsic=None, effects=["Io"], ret=BYTE,
-                locals=[dict(ty=t, ghost=False) for t in types],
+                locals=[dict(ty=t, ghost=False, mutable=False, origin={"Temp": i}) for i, t in enumerate(types)],
                 params=[dict(local=i, mode=m) for i, m in enumerate(modes)],
                 body=[dict(kind=stmt) for stmt in body])
 
@@ -63,7 +63,7 @@ class TranslationTests(unittest.TestCase):
         self.reject(program, [
             (program, "entry", 0), (program, "entry", -1), (read, "name", main["name"]),
             (read, "intrinsic", "Println"), (read, "body", []), (read, "ret", BYTE), (read, "test", True),
-            (main, "test", True), (main, "test", 0), (main, "unknown", False),
+            (main, "test", True), (main, "test", 0), (main, "unknown", False), (main, "effects", []),
             (main["locals"][0], "unknown", False), (main["body"][0], "unknown", False),
             (branch["then_block"][0], "unknown", False),
             (invoke, "unknown", 0), (add, "unexpected", 1),
@@ -87,12 +87,12 @@ class TranslationTests(unittest.TestCase):
         sub = dict(lhs={"Copy": 1}, op="Sub", rhs=literal(1, "Usize"))
         diff = dict(lhs={"Copy": 4}, op="SubWrap", rhs={"Copy": 3})
         invoke = call(0, 1, {"Scratch": 8}, {"Value": literal(7, "Usize")})
-        inner = call(4, 2, {"Mut": ptr}, {"Value": {"Copy": 2}})
+        inner = call(4, 2, {"Mut": ptr}, {"Value": {"Copy": 5}})
         main = function("main", [BYTE], [{"Call": invoke}, {"Return": {"value": {"Copy": 0}}}])
-        f = function("visit", [BUFFER, SIZE, SIZE, BYTE, BYTE], [
+        f = function("visit", [BUFFER, SIZE, SIZE, BYTE, BYTE, SIZE, BYTE], [
             {"BoundsCheck": check}, {"Let": {"dst": 3, "rv": {"Cast": cast}}}, {"Assign": store},
-            {"Let": {"dst": 2, "rv": {"Binary": sub}}}, {"Call": inner},
-            {"Let": {"dst": 4, "rv": {"Binary": diff}}}, {"Return": {"value": {"Copy": 4}}},
+            {"Let": {"dst": 5, "rv": {"Binary": sub}}}, {"Call": inner},
+            {"Let": {"dst": 6, "rv": {"Binary": diff}}}, {"Return": {"value": {"Copy": 6}}},
         ], ["RefMut", "Value"])
         load = function("load", [BUFFER, SIZE, SIZE, BYTE], [
             {"BoundsCheck": check}, {"Let": {"dst": 3, "rv": {"Load": elem}}},
@@ -101,14 +101,19 @@ class TranslationTests(unittest.TestCase):
         program = dict(entry=0, fns=[main, f, load])
         term = translate(raw(program))
         self.assertEqual(term, "⟨[some ⟨1, [.call 0 1 [.scratch 8, .value (.lit 7)], .ret (.copy 0)]⟩, "
-                         "some ⟨5, [.check 2 0 (.copy 1), .bind 3 (.cast8 (.copy 1)), .store 0 2 (.copy 3), "
-                         ".bind 2 (.binary .sub (.copy 1) (.lit 1)), .call 4 2 [.mut 0, .value (.copy 2)], "
-                         ".bind 4 (.binary .subWrap8 (.copy 4) (.copy 3)), .ret (.copy 4)]⟩, "
+                         "some ⟨7, [.check 2 0 (.copy 1), .bind 3 (.cast8 (.copy 1)), .store 0 2 (.copy 3), "
+                         ".bind 5 (.binary .sub (.copy 1) (.lit 1)), .call 4 2 [.mut 0, .value (.copy 5)], "
+                         ".bind 6 (.binary .subWrap8 (.copy 4) (.copy 3)), .ret (.copy 6)]⟩, "
                          "some ⟨4, [.check 2 0 (.copy 1), .bind 3 (.load 0 2), .ret (.copy 3)]⟩], 0⟩")
         with patch.dict(diff, lhs=diff["rhs"], rhs=diff["lhs"]):
             self.assertIn(".subWrap8 (.copy 3) (.copy 4)", translate(raw(program)))
         self.reject(program, [
             (f["params"][0], "mode", "Ref"), (f["params"][1], "local", 0),
+            (f["locals"][1], "mutable", True), (f["locals"][2], "mutable", True),
+            (f["locals"][2], "origin", {"Source": {"name": "index", "shadow": 0}}),
+            (f["body"][3]["kind"]["Let"], "dst", 1), (f["body"][3]["kind"]["Let"], "dst", 2),
+            (f["body"][5]["kind"]["Let"], "dst", 4),
+            (f, "effects", []), (elem, "proj", [{"Index": 1}]),
             (invoke, "args", invoke["args"][::-1]), (invoke, "args", invoke["args"][:1]),
             (invoke["args"][0], "Scratch", 0), (invoke["args"][0], "Scratch", True),
             (invoke["args"][0], "Scratch", 64 * 1024 * 1024 + 1),
@@ -116,6 +121,34 @@ class TranslationTests(unittest.TestCase):
             (elem, "proj", []), (elem, "proj", [{"Index": 3}]), (elem, "local", 1),
             (check, "index", literal(0)), (check, "dst", 3), (store, "src", {"Copy": 1}),
             (cast, "wrapping", True), (cast, "to", "I8"), (sub, "op", "Add"), (diff, "op", "Sub"),
+        ])
+
+    def test_distinct_loans_and_bounds_provenance(self):
+        left, right = dict(local=0, proj=[]), dict(local=1, proj=[])
+        allocate = call(0, 1, {"Scratch": 4}, {"Scratch": 4})
+        main = function("main", [BYTE], [{"Call": allocate}, {"Return": {"value": {"Copy": 0}}}])
+        inner = call(2, 2, {"Mut": left}, {"Mut": right})
+        relay = function("relay", [BUFFER, BUFFER, BYTE], [
+            {"Call": inner}, {"Return": {"value": {"Copy": 2}}},
+        ], ["RefMut", "RefMut"])
+        check = dict(dst=2, place=left, index=literal(0, "Usize"))
+        elem = dict(local=0, proj=[{"Index": 2}])
+        load = function("load", [BUFFER, BUFFER, SIZE, BYTE, "Bool"], [
+            {"BoundsCheck": check}, {"Let": {"dst": 3, "rv": {"Load": elem}}},
+            {"Return": {"value": {"Copy": 3}}},
+        ], ["RefMut", "RefMut"])
+        relay["effects"] = load["effects"] = []
+        program = dict(entry=0, fns=[main, relay, load])
+        term = translate(raw(program))
+        self.assertIn(".call 0 1 [.scratch 4, .scratch 4]", term)
+        self.assertIn(".call 2 2 [.mut 0, .mut 1]", term)
+        body = load["body"]
+        cond = dict(kind={"Let": dict(dst=4, rv={"Binary": dict(lhs=literal(0), op="Eq", rhs=literal(1))})})
+        branch = dict(kind={"If": dict(cond={"Copy": 4}, then_block=body[:1], else_block=[])})
+        self.reject(program, [
+            (inner, "args", [{"Mut": left}, {"Mut": left}]), (main, "effects", []),
+            (check, "place", right), (elem, "local", 1),
+            (load, "body", [cond, branch, *body[1:]]), (load, "body", [body[1], body[0], body[2]]),
         ])
 
     def test_reject_ambiguous_encodings(self):

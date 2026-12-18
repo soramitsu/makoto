@@ -22,9 +22,9 @@ def block(*kinds):
     return [dict(kind=kind) for kind in kinds]
 
 
-def function(name, types, body, modes=(), ret="Unit"):
+def function(name, types, body, modes=(), ret="Unit", mutable=()):
     return dict(name=dict(module="main", name=name), test=False, intrinsic=None, effects=["Io"], ret=ret,
-                locals=[dict(ty=t, ghost=False) for t in types], body=body,
+                locals=[dict(ty=t, ghost=False, mutable=i in mutable) for i, t in enumerate(types)], body=body,
                 params=[dict(local=i, mode=m) for i, m in enumerate(modes)])
 
 
@@ -92,7 +92,8 @@ class WriterTranslationTests(unittest.TestCase):
         mutation = call(1, {"Mut": buf})
         inspect = call(2, {"Shared": buf}, dst=1)
         main = function("main", [{"Array": [U32, 2]}, SIZE],
-                        block(bind(0, {"Repeat": repeat}), mutation, inspect, {"Return": {"value": None}}))
+                        block(bind(0, {"Repeat": repeat}), mutation, inspect, {"Return": {"value": None}}),
+                        mutable=[0])
         program = dict(entry=0, fns=[main, mutable, shared])
         self.assertEqual(translate(raw(program)),
                          "⟨[some ⟨2, [.bind 0 (.repeatVal 2 (.num 0)), .call none 1 [.mut 0], "
@@ -107,7 +108,38 @@ class WriterTranslationTests(unittest.TestCase):
             (shared["locals"][0], "ty", {"Slice": U16}), (loop, "cond", index),
             (loop, "unroll", True), (loop, "body", block({"Other": None})), (item, "proj", [{"Index": 1}]),
             (item, "proj", [{"Index": 2}, {"Index": 2}]), (check, "index", number(0, "U32")),
+            (main["locals"][0], "mutable", False), (shared["locals"][0], "mutable", True),
+            (main, "effects", []), (mutable, "effects", ["Io", "Fs"]),
         ])
+
+    def test_exclusive_root_is_unavailable_to_later_or_earlier_copies(self):
+        first = {"Mut": {"local": 0, "proj": []}}
+        second = {"Value": {"Copy": 0}}
+        for modes, arguments in [(["RefMut", "Value"], [first, second]),
+                                 (["Value", "RefMut"], [second, first]),
+                                 (["RefMut", "RefMut"], [first, first])]:
+            with self.subTest(modes=modes):
+                callee = function("callee", [U8, U8], block({"Return": {"value": None}}), modes)
+                main = function("main", [U8], block(bind(0, {"Use": number(0, "U8")}),
+                                                    call(1, *arguments), {"Return": {"value": None}}), mutable=[0])
+                with self.assertRaisesRegex(ValueError, "exclusive|overlap"):
+                    translate(raw(dict(entry=0, fns=[main, callee])))
+
+    def test_shared_reference_cannot_be_written_or_reborrowed_exclusively(self):
+        buf = dict(local=0, proj=[])
+        item = dict(local=0, proj=[{"Index": 1}])
+        shared = function("inspect", [{"Slice": U8}, SIZE],
+                          block({"BoundsCheck": dict(dst=1, place=buf, index=number(0, "Usize"))},
+                                {"Assign": dict(place=item, src=number(9, "U8"))}, {"Return": {"value": None}}),
+                          ["Ref"])
+        mutate = function("mutate", [{"Slice": U8}], block({"Return": {"value": None}}), ["RefMut"])
+        main = function("main", [], block({"Return": {"value": None}}))
+        for stmt in (shared["body"][1]["kind"], call(2, {"Mut": buf})):
+            with patch.dict(shared["body"][1], kind=stmt), self.assertRaisesRegex(ValueError, "immutable"):
+                translate(raw(dict(entry=0, fns=[main, shared, mutate])))
+        with patch.dict(shared["body"][0]["kind"]["BoundsCheck"], dst=0), \
+                self.assertRaisesRegex(ValueError, "binding"):
+            translate(raw(dict(entry=0, fns=[main, shared, mutate])))
 
     def test_shifts_options_and_erased_ghosts(self):
         shift = dict(op="Shr", lhs=number(256, "U16"), rhs=number(8, "U32"))
