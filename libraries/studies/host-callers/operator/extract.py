@@ -8,6 +8,14 @@ HERE = Path(__file__).resolve().parent
 LEGACY = "8e4f32692fdd94a0b030526549045e539c7158eb546ea3bf46d29f5f06aa152f"
 ORIGINAL = "7bc9e5760faf2c3de04680de7bf3fa5f5aa12288790fb44c2358db59de92bbb2"
 STRENGTHENED = "c887951a1f76ac5107c01aab45b55cb4e89cff30b569b8e143b4e78509794bbf"
+# The scratch overlay changes the read and read_policy effects to fs, alloc.
+# Keep earlier exports pinned separately. The default replaces finite cases
+# with model commitments in the operator and its dependencies.
+SCRATCH_ORIGINAL = "2018c63b93d828bdddbf35c65b2ecb3222fee4ed036a2d7fafc94940d355a360"
+SCRATCH_VECTORS = "48fbd86d4fdd224578cf5da16548c8cde9dbcbdeaacd7867adf684691af26fd5"
+SCRATCH_MODELS = "45edaaf5ebc9f11c8745f2c73a0b9cd819544b7c667fcc7dcc8d192b4d473233"
+BASELINES = (LEGACY, ORIGINAL, SCRATCH_ORIGINAL)
+WITH_CONTRACTS = (STRENGTHENED, SCRATCH_VECTORS, SCRATCH_MODELS)
 MODULES = {
     "norito": ["payload"],
     "simdutf8": ["simdutf8"],
@@ -41,8 +49,8 @@ def check_inventory(source):
     for path in sorted(paths):
         digest.update(path.relative_to(source).as_posix().encode() + b"\0")
         digest.update(hashlib.sha256(path.read_bytes()).digest())
-    if digest.hexdigest() not in (LEGACY, ORIGINAL, STRENGTHENED):
-        raise ValueError("Review the operator probe source inventory")
+    if digest.hexdigest() not in BASELINES + WITH_CONTRACTS:
+        raise ValueError(f"Review the operator probe source inventory (sha256:{digest.hexdigest()})")
     return digest.hexdigest()
 
 
@@ -114,7 +122,7 @@ def operator(source, strengthened):
 
 
 def extract(source, root):
-    strengthened = check_inventory(source) == STRENGTHENED
+    strengthened = check_inventory(source) in WITH_CONTRACTS
     manifest = """[package]
 name = "{name}"
 version = "0.1.0"

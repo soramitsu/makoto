@@ -1,12 +1,15 @@
 """Check the rules-2 control proofs and reobserve the checked Core release."""
 
 import argparse
+import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
 
+import accumulator
+import flow_controls
 import inventory
 import production
 
@@ -20,8 +23,13 @@ SUPPORT = {
     "AxiomCheck": HERE.parent / "NativeProof/AxiomCheck.lean",
 }
 MODULES = """Control Rules Soundness Generator Join Cuts Examples Refinement Defined Expressions Ghost Words Values
-Instructions Switch Heap Allocations Loans Tasks Stacks Locks Package Production Addition
-Interpreted Table Scheduled Spawn""".split()
+Instructions Switch Heap Allocations Environment Loans Tasks Stacks Locks Sync
+Effects Host Package Production Addition
+Interpreted Table Scheduled Spawn SchemaSyntax Schema Binders Masks Scalar ScalarTable
+FlowCore FlowTerms FlowGen FlowDecode FlowExec FlowFamily FlowWP FlowShape
+FlowSound FlowComplete FlowPath FlowJoin FlowCut FlowFrame FlowCall FlowLoop
+FlowTrace FlowScope FlowRelease FlowLink
+FlowTriple FlowModel FlowStatic FlowSteps FlowIteration FlowEntry FlowCompose FlowGeneral""".split()
 CHECKED = """run_safe terminates Terminates.completes sound Forward.exact_wp Forward.exact
 Forward.sound Join.join Join.distinct Join.continuation
 Cuts.intersection Cuts.history Cuts.allocated Cuts.increasing Cuts.distinct Cuts.entry
@@ -38,8 +46,20 @@ move_consumes assign_frame splice_frame wp_instruction
 Switch.consumes Switch.unbound Switch.bound Switch.first_iff Switch.binding
 Switch.wp_switch Switch.forward_switch Switch.move_route Switch.malformed_rejected
 Heap.run_spec Heap.wp_sound Heap.framed Heap.tryAppend_spec Allocations.append_correct
+Environment.scan_encode Environment.roundtrip Environment.short Environment.refused
+Environment.independent Environment.same_result Environment.fill_spec Environment.capture_spec
+Environment.lookup_spec Environment.run_spec Environment.wp_sound Environment.run_ok
+Effects.run Effects.confined Effects.correct Effects.completes Effects.Trace.audit
+Effects.exhausted Effects.Console.checked Effects.Console.functional Effects.Console.suspended
+Effects.Console.hidden_read Effects.Console.missing_call Effects.Console.missing_grant
+Effects.Console.widened_loan Effects.Console.forged_resume
+Host.permitted Host.frame Host.generates Host.exact_window Host.wp_host Host.same_inputs
+Host.effect_check Host.agreement
 Loans.snapshot_reads Loans.restore_frame Loans.call_sound Loans.disjoint Loans.two_ranges
 Tasks.sound Tasks.no_fault Tasks.progress Tasks.stalled Tasks.Atomic.fetchAddWrap_step
+Sync.detached_reaped Sync.wake_spec Sync.returns_spec Sync.frame Sync.consumes Sync.allowed
+Sync.simulate Sync.forward Sync.workers_rejected Sync.linear_rejected Sync.fresh
+Sync.park_can_fail Sync.cancellation Sync.cases_of_run Sync.scheduled
 LockCall.sound Stacks.scheduler_goals Stacks.sound Stacks.exit Stacks.local_compatible
 Stacks.checked_step Production.scheduled_execution Production.scheduled_iff
 Spawn.goals Spawn.compatible Spawn.unrefined_rejected Spawn.refused Spawn.joined Spawn.outcomes
@@ -47,8 +67,61 @@ Spawn.refusal_matters Production.decoded_shape Production.valid_iff Production.f
 Production.generator_correct Production.interprets Production.evaluated_iff
 Production.interpreted_correct Package.inventory Package.sound Production.package_iff
 Production.certify Production.observed_correct
-Production.observed_run Production.observed_scheduled""".split()
-CONTROLS = """Production.commuted_correct Production.repeated_wrong Production.weakened_wrong""".split()
+Production.observed_run Production.observed_scheduled Production.typed
+Schema.decoded Schema.roundtrip Schema.pinned Schema.projected Schema.observe Schema.tables
+Schema.parameter Schema.function_table Schema.local_table Schema.statement Schema.signature Schema.clause
+Schema.type_pinned Schema.spec_pinned Schema.stmt_pinned Schema.func_pinned
+Binders.ordered Binders.normalized Binders.resolve Binders.missing Binders.located
+Binders.distinct Binders.accepted Binders.exact_layout Binders.collected Binders.prefix_position
+Binders.clash Binders.unbound Binders.occurrence Binders.version Binders.shared_version
+Binders.plan_exact Binders.dense_read Binders.translate_iff Binders.arrival Binders.join
+Binders.sparse Binders.rejected Binders.sparse_join
+Masks.Bit.chain Masks.Bit.intersection Masks.Bit.distribute Masks.compact Masks.pre_iff
+Masks.idempotent Masks.fixed Masks.covers Masks.live_iff Masks.fresh_iff Masks.backedge
+Masks.Controls.killed Masks.Controls.accepted Masks.Controls.normal_only_rejected
+Masks.Controls.break_exit Masks.Controls.earlier_iteration
+eval_binary_copies Straight.Expr.stable Straight.Fact.stable Straight.previous
+Straight.step Straight.advance Straight.block Straight.establishes Straight.covered
+Straight.Expr.closed Straight.Fact.closed Straight.generated Straight.sound Straight.released
+Straight.from_bytes Straight.observed_valid Straight.observed_table
+Bridge.Inventory.rendered Bridge.coverage Bridge.item_at Bridge.procedure Bridge.externals
+Bridge.entry Bridge.call_bound Bridge.projected
+Bridge.wp_put Bridge.wp_binary Bridge.wp_branch Bridge.wp_call Bridge.wp_loop Bridge.wp_check
+Bridge.wp_seq Bridge.wp_ret Bridge.inv_reg_le Bridge.missing_read Bridge.overflow
+Bridge.prev_wp Bridge.drain_wp Bridge.obligations_wp Bridge.obligations_forward
+Bridge.obligations_correct Bridge.obligations_of_wp Bridge.obligations_iff
+Bridge.drain_total Bridge.drain_iff Bridge.bad_step
+Bridge.FitsAt.stable Bridge.Fits.stable Bridge.FitsAt.append Bridge.Fits.appendInt
+Bridge.Emit.Within.stable Bridge.Emit.Within.mono Bridge.Emit.Realizes.stable
+Bridge.Emit.shift_val Bridge.Emit.Within.shifted Bridge.Emit.merge_sound Bridge.Emit.merge_scoped
+Bridge.Emit.merge_prefix Bridge.Emit.merge_raised Bridge.Emit.merge_collision_control
+Bridge.Emit.cut_sound Bridge.Emit.Frame.trans Bridge.Emit.return_word Bridge.Emit.run_frame Bridge.Emit.round_frame
+Bridge.Emit.Rounds.frame Bridge.Emit.cut_reached Bridge.Emit.loop_last
+Bridge.Emit.expr_sound Bridge.Emit.expr_scoped Bridge.Emit.expr_list Bridge.Emit.expr_list_scoped
+Bridge.Emit.bundle_holds Bridge.Emit.bundle_prior Bridge.Emit.argument_value
+Bridge.Emit.argument_scoped Bridge.Emit.arguments_sound Bridge.Emit.invoke_prior
+Bridge.Emit.invoke_scoped Bridge.Emit.invoke_sound Bridge.Emit.invoke_wp Bridge.Emit.invoke_typed
+Bridge.Emit.CallControls.ordered Bridge.Emit.CallControls.swapped Bridge.Emit.Typed.actual
+Bridge.Emit.loop_entry Bridge.Emit.loop_head Bridge.Emit.loop_back
+Bridge.Emit.procedure_goals Bridge.Emit.run_prior Bridge.Emit.seq_parts Bridge.Emit.branch_parts
+Bridge.Emit.loop_parts Bridge.Emit.branch_goals Bridge.Emit.loop_goals Bridge.Emit.checked_input
+Bridge.Emit.call_goals Bridge.Emit.write_scope Bridge.Emit.cut_scope Bridge.Emit.guard_scoped
+Bridge.Emit.learn_scoped Bridge.Emit.run_scoped Bridge.Matches.procedure
+Bridge.Emit.reached_join Bridge.Emit.reached_head
+Bridge.shape Bridge.sufficient Bridge.complete Bridge.Matches.unique Bridge.generated_iff
+Bridge.from_bytes Bridge.Checked.exact Bridge.Checked.returns Bridge.observed_valid
+Bridge.observed_checked Bridge.observed_general Bridge.observed_table Bridge.observed_result
+Bridge.Emit.refresh Bridge.Total.Triple.mono Bridge.Total.Triple.mono_run
+Bridge.Total.seq Bridge.Total.choose Bridge.Total.brk Bridge.Total.cont Bridge.Total.loop
+Bridge.Total.simple Bridge.Total.call Bridge.Total.Same.set Bridge.Total.tested Bridge.Total.guarded
+Bridge.Total.allowed_proc Bridge.Total.default_allowed Bridge.Total.local_rejected
+Bridge.Total.overwrite_rejected Bridge.Total.write_value Bridge.Total.models_skip
+Bridge.Total.models_put Bridge.Total.models_binary Bridge.Total.models_check Bridge.Total.models_ret
+Bridge.Total.models_loop Bridge.Total.initialize_path Bridge.Total.models_call
+Bridge.Total.models_seq Bridge.Total.models_branch Bridge.Total.models Bridge.Total.verified
+Bridge.Total.correct Bridge.Total.released Bridge.Total.decoded""".split() + accumulator.NAMES
+CONTROLS = """Production.commuted_correct Production.repeated_wrong Production.weakened_wrong
+Straight.changed_refused Straight.changed_false""".split() + flow_controls.NAMES + accumulator.CONTROLS
 
 
 def replay(directory, name):
@@ -63,7 +136,30 @@ def replay(directory, name):
     subprocess.run(["leanchecker", name], cwd=directory, env=env, check=True)
 
 
+def corpus(directory):
+    """Run the schema on the eight digest-pinned compiler goldens in the Lean VM."""
+    root = production.ROOT / "crates/makoto-core/tests/golden"
+    pins = [line.split() for line in (root / "digests.txt").read_text(encoding="utf-8").splitlines()]
+    if [name for name, _ in pins] != "codec divrem fill ledger mask norito search transfer".split():
+        raise ValueError("unexpected Core golden inventory")
+    paths = []
+    for name, digest in pins:
+        path = name + ".core.json"
+        raw = (root / path).read_bytes().rstrip(b"\r\n")
+        if production.tagged("core", raw) != digest or production.canonical(json.loads(raw)) != raw:
+            raise ValueError(f"unexpected Core golden bytes for {name}")
+        (directory / path).write_bytes(raw)
+        paths.append(path)
+    shutil.copyfile(HERE / "SchemaCorpus.lean", directory / "SchemaCorpus.lean")
+    subprocess.run(["lean", "-DautoImplicit=false", "-DwarningAsError=true", "-s", "131072",
+                    "--run", "SchemaCorpus.lean", *paths],
+                   cwd=directory, env=dict(os.environ, LEAN_PATH=str(directory)), check=True)
+
+
 def check(directory, args):
+    names = CHECKED + (CONTROLS if args.controls else [])
+    if len(MODULES) != len(set(MODULES)) or len(names) != len(set(names)):
+        raise ValueError("duplicate S1 module or conclusion")
     for name, path in SUPPORT.items():
         destination = directory / (name.replace(".", "/") + ".lean")
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -72,8 +168,15 @@ def check(directory, args):
     for name in MODULES:
         shutil.copyfile(HERE / f"{name}.lean", directory / f"{name}.lean")
         replay(directory, name)
+    corpus(directory)
     production.generate(directory, args.release, args.controls, kamotsu=args.kamotsu)
+    replay(directory, "HostTable")
     replay(directory, "Observed")
+    replay(directory, "ScalarObserved")
+    replay(directory, "FlowObserved")
+    replay(directory, "Accumulator")
+    if args.controls:
+        replay(directory, "FlowControls")
     for name in (["Release", "Mutations"] if args.controls else ["Release"]):
         shutil.copyfile(HERE / f"{name}.lean", directory / f"{name}.lean")
         replay(directory, name)
@@ -81,12 +184,12 @@ def check(directory, args):
     # Start in a fresh elaboration context. Follow the transitive closure of
     # every conclusion into the observation and the imported definitions.
     imports = ["AxiomCheck", "Examples", "Cuts", "Expressions", "Ghost", "Switch", "Spawn",
-               "Allocations", "Loans", "Locks",
+               "Allocations", "Loans", "Locks", "Environment", "HostTable", "Sync",
+               "Binders", "Masks", "ScalarObserved", "Accumulator",
+               "FlowControls" if args.controls else "FlowObserved",
                "Mutations" if args.controls else "Release"]
-    names = CHECKED + (CONTROLS if args.controls else [])
     audit = "".join(f"import {module}\n" for module in imports)
-    audit += "\nrun_cmd do\n" + "".join(
-        f"  checkNativeProofAxioms ``Makoto.S1.{name}\n" for name in names)
+    audit += "".join(f"run_cmd checkNativeProofAxioms ``Makoto.S1.{name}\n" for name in names)
     (directory / "Audit.lean").write_text(audit, encoding="utf-8")
     replay(directory, "Audit")
     print(f"Replayed all modules and audited the assumptions of {len(names)} conclusions.")

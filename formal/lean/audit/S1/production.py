@@ -9,6 +9,11 @@ import subprocess
 import sys
 import tempfile
 
+import accumulator
+import flow_controls
+import flow_terms
+import host_table
+
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
 sys.path.insert(0, str(HERE.parent / "NativeProof"))
@@ -38,10 +43,10 @@ end MakotoPkg
 SYNTAX = re.compile(r"(?:[0-9]|[ ()+,=:∀≤→∧¬\n]|x0_x|x0_y|t0_0|h[1-5]|Int)+")
 
 
-def observe(exe, work, implementation, specification):
+def observe(exe, work, implementation, specification, *, scalar=False, flow=False, flow_count=7):
     (work / "main.mkt").write_bytes(implementation)
     (work / "main.spec.mkt").write_bytes(specification)
-    subprocess.run([exe, work, work], check=True)
+    subprocess.run([exe, work, work, *(["--flow"] if flow else [])], check=True)
     raw = (work / "core.json").read_bytes()
     info = json.loads((work / "inventory.json").read_bytes())
     if (canonical(json.loads(raw)) != raw or info["core"] != tagged("core", raw)
@@ -51,16 +56,25 @@ def observe(exe, work, implementation, specification):
     if (work / "definitions.txt").read_bytes() != DEFINITIONS.encode():
         raise ValueError("unexpected package definitions")
     verified_statements(DEFINITIONS, rows)
-    if len(rows) != 8 or not all(SYNTAX.fullmatch(statement) for _, _, statement in rows):
+    # Only the addition fixture includes actual types in the generated
+    # source. For scalar tables the statements are escaped strings.
+    if flow:
+        if len(rows) != flow_count:
+            raise ValueError("unexpected control flow theorem inventory")
+    elif scalar:
+        if len(rows) != 33:
+            raise ValueError("unexpected scalar theorem inventory")
+    elif len(rows) != 8 or not all(SYNTAX.fullmatch(statement) for _, _, statement in rows):
         raise ValueError("unexpected theorem inventory or syntax")
     return raw, info
 
 
-def verify_release(kamotsu: Path, raw: bytes, info: dict, *, sources=None, open_count=0):
+def verify_release(kamotsu: Path, raw: bytes, info: dict, *, sources=None, open_ids=()):
     """Check cold native builds and verifier results, or a control's expected open goals."""
     tool = kamotsu.resolve(strict=True)
     goals = info["goals"]
     count = len(goals)
+    open_count = len(open_ids)
     source = {"definitions": DEFINITIONS, "statements": [(g["id"], g["statement"]) for g in goals]}
     expected = [(g["id"], g["class"], g["digest"]) for g in goals]
     with tempfile.TemporaryDirectory(prefix="s1-release-") as tmp:
@@ -98,7 +112,7 @@ def verify_release(kamotsu: Path, raw: bytes, info: dict, *, sources=None, open_
             if open_count:
                 errors = [r for r in records if r["kind"] == "diagnostic" and r["severity"] == "error"]
                 missing = [r["message"].split("`")[1] for r in errors if r["code"] == "K0201"]
-                if (missing != [g["id"] for g in goals[:open_count]]
+                if (missing != list(open_ids)
                         or [r["code"] for r in errors] != ["K0201"] * open_count + ["K0301"]
                         or any(r["kind"] == "release" for r in records)
                         or (pkg / "target/release").exists()):
@@ -143,25 +157,30 @@ def terms(xs, render):
     return "[" + ", ".join(map(render, xs)) + "]"
 
 
-def term(t):
+def term(t, scalar=False):
     match t:
-        case ["var", v] if type(v) is int and 0 <= v < 3:
+        case ["var", v] if type(v) is int and 0 <= v and (scalar or v < 3):
             return f"(.var {v})"
         case ["int", n] if re.fullmatch(r"0|[1-9][0-9]*", n):
             return f"(.int {n})"
         case ["not", premise]:
-            return f"(.neg {term(premise)})"
+            return f"(.neg {term(premise, scalar)})"
+        case [op, a, b] if scalar and op in ("add", "sub", "mul"):
+            return f"(.arith .{op} {term(a, True)} {term(b, True)})"
         case [op, a, b] if op in ("add", "le", "eq", "and"):
             name = "both" if op == "and" else op
-            return f"(.{name} {term(a)} {term(b)})"
+            return f"(.{name} {term(a, scalar)} {term(b, scalar)})"
         case _:
             raise ValueError("unsupported term")
 
 
-def inventory(info):
+def inventory(info, *, scalar=False):
+    def render(t):
+        return term(t, scalar)
+
     def goal(g):
         return ("⟨" + ", ".join([quote(g["id"]), quote(g["class"]), terms(g["binders"], quote),
-                                 terms(g["hyps"], term), term(g["claim"])]) + "⟩")
+                                 terms(g["hyps"], render), render(g["claim"])]) + "⟩")
     names = terms(info["goals"], goal)
     texts = terms((g["statement"] for g in info["goals"]), quote)
     return f"⟨{info['rules']}, {names}, {texts}⟩"
@@ -264,6 +283,124 @@ example : decode ({tree(spec)}) = none := by core_refl
 """
 
 
+def scalar_table(exe, work, directory, controls, kamotsu):
+    src = (HERE / "scalar/main.mkt").read_bytes()
+    spec = (HERE / "scalar/main.spec.mkt").read_bytes()
+    raw, info = observe(exe, work, src, spec, scalar=True)
+    if kamotsu is not None:
+        verify_release(kamotsu, raw, info, sources=(src, spec))
+    text = f"""import ScalarTable
+namespace Makoto.S1.Straight
+open NativeProof.CoreJson Windows
+set_option maxRecDepth 50000
+set_option maxHeartbeats 100000000
+
+private def witness : J := {tree(json.loads(raw))}
+def bytes : CoreBytes.Bytes := ({len(raw)}, 0x{raw[::-1].hex()})
+def inventory : Inventory := {inventory(info, scalar=True)}
+
+private theorem encoded : CoreBytes.encode 64 witness = some bytes := by decide +kernel
+private theorem recovered : (Schema.decode witness).bind recover = some inventory := by core_refl
+
+theorem observed_valid : Valid inventory.goals := by
+  unfold inventory
+  repeat
+    refine valid_cons ?_ ?_
+    · simp [Holds,Fact.holds,Expr.val,Op.apply] <;> intros
+      all_goals first | omega | exact ⟨by apply Int.mul_nonneg <;> omega, by omega⟩
+  simp [Valid]
+
+theorem observed_table :
+    (∃ p, CoreBytes.Projected bytes Schema.decode p ∧ Accepted p inventory) ∧
+    ∀ p, CoreBytes.Projected bytes Schema.decode p → Correct p :=
+  from_bytes encoded recovered observed_valid
+"""
+    if controls:
+        candidate = src.replace(b"a + b + c", b"a + b + b")
+        altered, goals = observe(exe, work, candidate, spec, scalar=True)
+        if kamotsu is not None:
+            verify_release(kamotsu, altered, goals, sources=(candidate, spec),
+                           open_ids=("main::combine#s1.overflow.1", "main::combine#s2.postcondition.1"))
+        text += f"""
+private def changed : J := {tree(json.loads(altered))}
+private def bad : Inventory := {inventory(goals, scalar=True)}
+private theorem reobserved : (Schema.decode changed).bind recover = some bad := by core_refl
+
+theorem changed_refused : (Schema.decode changed).bind recover ≠ some inventory := by
+  rw [reobserved]
+  decide +kernel
+
+theorem changed_false : ¬ Valid bad.goals := by
+  intro valid
+  let ρ : Env := fun i => if i = 1 ∨ i = 3 then 4294967295 else 0
+  have h := valid _ (List.mem_cons_of_mem _ List.mem_cons_self) ρ
+  simp [Holds,Fact.holds,Expr.val,Op.apply,ρ] at h
+"""
+    text += "\nend Makoto.S1.Straight\n"
+    (directory / "ScalarObserved.lean").write_bytes(text.encode("utf-8"))
+    print(f"Observed {info['core']} with {len(raw)} bytes and {len(info['goals'])} scalar goals", flush=True)
+
+
+def flow_table(exe, work, directory, controls, kamotsu):
+    src = (HERE / "flow/main.mkt").read_bytes()
+    spec = (HERE / "flow/main.spec.mkt").read_bytes()
+    raw, info = observe(exe, work, src, spec, flow=True)
+    if info["core"] != "sha256:c1b35f14422cd47126656a5078771edb2655ccda5946d54fa590492f69c73580":
+        raise ValueError("unexpected control flow Core identity")
+    if kamotsu is not None:
+        verify_release(kamotsu, raw, info, sources=(src, spec))
+    text = f"""import FlowGeneral
+namespace Makoto.S1.Bridge
+open NativeProof.CoreJson Windows
+set_option maxRecDepth 50000
+set_option maxHeartbeats 100000000
+
+def config : Config := {{}}
+def flowBytes : CoreBytes.Bytes := ({len(raw)}, 0x{raw[::-1].hex()})
+private def witness : J := {tree(json.loads(raw))}
+def observed : Inventory := {flow_terms.inventory(info)}
+
+private theorem encoded : CoreBytes.encode 64 witness = some flowBytes := by decide +kernel
+private theorem recovered : decodeFlow witness = some (table config) := by core_refl
+private theorem exactTerms : emitted config = observed.goals := by core_refl
+private theorem printed : observed.wellFormed = true := by decide +kernel
+
+theorem observed_valid : Valid observed.goals := by
+  unfold observed
+  flow_valid
+
+theorem observed_checked : Checked flowBytes observed config :=
+  from_bytes encoded recovered (by simp [Config.safe,config,wf]) exactTerms printed observed_valid
+
+theorem observed_general :
+    ∀ ds, CoreBytes.Projected flowBytes decodeFlow ds → Correct (program ds) :=
+  Total.released observed_checked.source Total.default_allowed
+    observed_checked.matchesGoals observed_valid
+
+theorem observed_table :
+    ∃ p, CoreBytes.Projected flowBytes Schema.decode p ∧
+      ∀ q, CoreBytes.Projected flowBytes Schema.decode q →
+        ∃ t, interpret q = some t ∧ t.length = q.fns.length ∧ Matches t observed ∧
+          Forward.AllGoals (program t) ∧ Correct (program t) :=
+  observed_checked.exact
+
+theorem observed_result {{ds : Table}} (read : CoreBytes.Projected flowBytes decodeFlow ds)
+    (x : Int) (lo : 0 ≤ x) (hi : x ≤ 100) :
+    let p := program ds
+    Terminates p (p.lookup 6).body (initial [x]) ∧
+    (∃ t g, Run p (p.lookup 6).body (initial [x]) t (.ret 0) g ∧ g) ∧
+    ∀ v, (∃ t g, Run p (p.lookup 6).body (initial [x]) t (.ret v) g) ↔ v = 0 :=
+  observed_checked.returns read x ⟨lo,by omega⟩ hi
+
+end Makoto.S1.Bridge
+"""
+    (directory / "FlowObserved.lean").write_bytes(text.encode("utf-8"))
+    if controls:
+        flow_controls.generate(directory, exe, work, src, spec, kamotsu, info)
+    print(f"Observed {info['core']} with {len(raw)} bytes and {len(info['goals'])} control flow goals",
+          flush=True)
+
+
 def generate(directory, release=False, controls=False, *, root=ROOT, kamotsu=None):
     """Generate Observed.lean in the caller's isolated Lean build directory."""
     base = HERE / "fixture/src"
@@ -273,9 +410,11 @@ def generate(directory, release=False, controls=False, *, root=ROOT, kamotsu=Non
         work = Path(temp)
         exe = observer(work, HERE / "production.rs", release, execution=True, root=root)
         raw, info = observe(exe, work, src, spec)
+        host_table.generate(directory, json.loads((work / "hosts.json").read_bytes()), controls)
         if kamotsu is not None:
             verify_release(kamotsu, raw, info)
         text = """import Production
+import Schema
 namespace Makoto.S1.Production
 open NativeProof.CoreJson Windows
 set_option maxRecDepth 50000
@@ -283,6 +422,14 @@ set_option maxHeartbeats 100000000
 set_option linter.unusedVariables false
 """
         text += observation(raw, info, 0, 1, 4294967295) + accepted(info)
+        text += """
+theorem typed : ∃ p, CoreBytes.Projected raw Schema.decode p ∧
+    ∀ q, CoreBytes.Projected raw decode q → decode (Schema.encode p) = some q := by
+  have ok : (Schema.decode witness).isSome = true := by core_refl
+  obtain ⟨p,read⟩ := Option.isSome_iff_exists.mp ok
+  have source : CoreBytes.Projected raw Schema.decode p := ⟨64,witness,encoded,read⟩
+  exact ⟨p,source,fun _ => Schema.observe source⟩
+"""
         if controls:
             text += changes(raw)
             for label, left, right, bound, open_count in (
@@ -293,7 +440,9 @@ set_option linter.unusedVariables false
                 contract = spec.replace(b"4294967295", str(bound).encode())
                 altered, goals = observe(exe, work, candidate, contract)
                 if kamotsu is not None:
-                    verify_release(kamotsu, altered, goals, sources=(candidate, contract), open_count=open_count)
+                    expected = ("main::add#s0.overflow.1", "main::add#s1.postcondition.1")
+                    verify_release(kamotsu, altered, goals, sources=(candidate, contract),
+                                   open_ids=expected[:open_count])
                 text += f"\nnamespace {label}\n" + observation(altered, goals, left, right, bound)
                 text += accepted(goals) if label == "Commuted" else rejected(goals, label == "Repeated")
                 text += f"""
@@ -303,4 +452,7 @@ end {label}
 """
         text += "\nend Makoto.S1.Production\n"
         (directory / "Observed.lean").write_bytes(text.encode("utf-8"))
+        scalar_table(exe, work, directory, controls, kamotsu)
+        flow_table(exe, work, directory, controls, kamotsu)
+        accumulator.generate(directory, exe, work, controls, kamotsu)
     print(f"Observed {info['core']} and {len(info['goals'])} ordered rules-2 statements", flush=True)

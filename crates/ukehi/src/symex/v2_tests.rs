@@ -538,6 +538,53 @@ fn continue_raises_the_back_edge_goals_at_its_site() {
 }
 
 #[test]
+fn loop_cut_intersects_fallthrough_and_continues_at_their_target_depth() {
+    let x = LocalId(0);
+    let y = LocalId(1);
+    let live = |body: Block| initialization::pre_head(&[], &body).keeps(x);
+    let nested = |body| while_(vec![], cbool(true), vec![], vec![], body);
+    // These test the structural transfer alone, before validation of the
+    // particular operands. The branch value must not prune either path.
+    let branch = |jump| if_(cbool(false), vec![drop_(pl(x)), jump], vec![]);
+    assert!(!live(vec![branch(continue_(0))]));
+    assert!(live(vec![branch(break_(0))]));
+    assert!(!live(vec![nested(vec![branch(continue_(1))])]));
+    assert!(live(vec![nested(vec![branch(break_(1))])]));
+    // An inner break reaches the normal continuation of the outer body.
+    assert!(!live(vec![nested(vec![branch(break_(0))])]));
+    assert!(live(vec![nested(vec![branch(break_(0))]), assign(pl(x), mov(y))]));
+    // A nonlocal continue can also follow an earlier inner round that
+    // consumed the root. The first round alone would keep it live.
+    let inner = vec![if_(cbool(true), vec![continue_(1)], vec![drop_(pl(x)), continue_(0)])];
+    assert!(!live(vec![nested(inner), ret_unit()]));
+    assert!(!live(vec![switch(mov(x), vec![(Pattern::Wildcard, vec![continue_(0)])])]));
+    assert!(live(vec![switch(copy(x), vec![(Pattern::Wildcard, vec![])])]));
+}
+
+#[test]
+fn moved_switch_scrutinee_never_reaches_an_arm_or_the_join_as_current() {
+    // Exercise the generator directly on malformed Core. The first switch
+    // must still have its saved scrutinee for the tag and payload equations.
+    for in_arm in [false, true] {
+        let p = shapes(
+            |_, s, _| {
+                let second = switch(mov(s), vec![(Pattern::Wildcard, vec![])]);
+                let arm = if in_arm { vec![second.clone()] } else { vec![] };
+                let mut body = vec![switch(mov(s), vec![(Pattern::Wildcard, arm)])];
+                if !in_arm {
+                    body.push(second);
+                }
+                body.push(ret_unit());
+                body
+            },
+            Ty::Unit,
+        );
+        let error = v2(&p).unwrap_err();
+        assert!(error.message.contains("not initialized"), "{error:?}");
+    }
+}
+
+#[test]
 fn malformed_loop_exits_are_refused() {
     // `Break` outside any loop.
     let mut pb = ProgramBuilder::new("t");

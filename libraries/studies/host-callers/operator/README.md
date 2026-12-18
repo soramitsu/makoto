@@ -11,9 +11,13 @@ python3 -B libraries/studies/host-callers/operator/check.py \
 
 [Extraction](extract.py) checks a SHA-256 inventory of the input files
 and creates a temporary Makoto 0.2 private binary. The default export
-keeps the strengthened contracts on the copied functions. Historical
-`--original` and `--closed-tests` exports have identical operator inputs
-and produce the same private probe. Every probe uses `makoto-linear/4`.
+keeps the contract models on the copied functions. Use `--vectors` for
+the earlier finite contracts. The `--original` and `--closed-tests` exports
+have identical operator inputs and produce the same private probe.
+The scratch overlay changes the effects of `read` and `read_policy`.
+Both declarations are covered by the inventory and lie outside the
+extracted probe. Each accepted input tree has its own digest, including
+the historical exports. Every probe uses `makoto-linear/4`.
 
 The probe includes `operator_profile` through `overlay`, the TOML reader and its proof module,
 and the callees needed by the overlay. `Bootstrap`, `PolicyIssue`, the
@@ -47,9 +51,11 @@ multiple unsupported policies, which must retain the first reported issue.
 
 ## Measured scope
 
-On Apple ARM64 the checked native build replayed 6,218 of 6,218 obligations
-from the default export and 5,727 of 5,727 from the original export.
-Both used `makoto-linear/4` with Lean and elan hidden and no evidence cache.
+On Linux x86-64 the scratch exports replayed 5,727 of 5,727 obligations
+for `--original` and 6,218 of 6,218 each for `--vectors` and the default
+model export. The earlier Apple ARM64 runs measured 6,218 of 6,218
+for the finite contracts and 5,727 of 5,727 for the original export.
+All used `makoto-linear/4` with Lean and elan hidden and no evidence cache.
 The 14 original test conditions passed at runtime. These conditions are
 outside that proof total. The comparison matched 545 source overlays in
 525 scenarios covering all 17 issue classes, including `Known`. It

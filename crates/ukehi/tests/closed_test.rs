@@ -56,7 +56,7 @@ fn tests_with_ghost_proofs_effects_or_partial_execution_remain_modular() {
     helper.param("buf", Ty::Slice(Box::new(Ty::Int(IntTy::U8))), ParamMode::RefMut);
     let scratch_user = b.add_fn(helper.finish(vec![ret_unit()]));
     let mut effect = test_fn("effect");
-    effect.uses(Effect::Io);
+    effect.uses(Effect::Alloc);
     b.add_fn(effect.finish(vec![call(None, scratch_user, vec![Arg::Scratch(8)]), yes.clone(), ret_unit()]));
     let mut partial = test_fn("partial_test");
     partial.partial();

@@ -22,8 +22,12 @@ and [acceptance checklist](../examples/0.2/DEFINITION-OF-DONE.md) describe the s
 ### S1 execution and obligation generation on 2026-12-18
 
 [Reproduction and scope](../formal/lean/audit/S1/README.md) for the
-[finite package theorem](../formal/lean/audit/S1/Package.lean) and
-[byte-bound addition proof](../formal/lean/audit/S1/Release.lean).
+[finite package theorem](../formal/lean/audit/S1/Package.lean),
+[typed Core projection](../formal/lean/audit/S1/Schema.lean),
+[arithmetic table proof](../formal/lean/audit/S1/ScalarTable.lean),
+[byte-bound addition proof](../formal/lean/audit/S1/Release.lean),
+[countdown proof](../formal/lean/audit/S1/FlowRelease.lean) and
+[word procedure theorem](../formal/lean/audit/S1/FlowGeneral.lean).
 Use the pinned Lean toolchain and Linux release tools in a frozen checkout
 with a separate Cargo target directory.
 
@@ -33,10 +37,17 @@ cargo fetch --locked
 cargo build --release --locked --offline -p kamotsu
 python3 -B formal/lean/tests/check_tokens.py
 python3 -B formal/lean/audit/S1/check.py --release --controls --kamotsu target/release/kamotsu
+cargo test --release --locked --offline -p ukehi
+cargo test --release --locked --offline -p kamotsu --test native_proofs
+cargo test --release --locked --offline -p kamotsu --test native_proofs -- --ignored
+target/release/kamotsu --package libraries/norito proof-coverage
 ```
 
-With controls enabled, kernel replay passed and the audit checked the
-transitive assumptions of 116 named conclusions. The original fixture
+Kernel replay passed with and without controls. The audit checked the
+transitive assumptions of 375 distinct conclusions normally and 400 with
+controls. Six source variants passed independent release verification and
+identical locked rebuilds. Twelve invalid variants were refused at the
+expected obligations. The original fixture
 has 5,049 canonical Core bytes with identity
 `sha256:4d6ebcd353fb0f3bfb7a80681ac671fe9f5d79df6ae41d642330f8ae9404ecbc`.
 Both operand orders passed 8/8 obligations and independent verification of
@@ -44,13 +55,70 @@ ordinary and locked releases. Doubling the first operand left
 `main::add#s0.overflow.1` and `main::add#s1.postcondition.1` open. Raising
 the limit by one left only the overflow goal open. Neither produced a release.
 The inventory rejected eight constructor and declaration changes. It tracks
-17 statement and 16 rvalue forms, with separate coverage for 17 heap operations
-of which 11 have declared contracts.
+17 statement and 16 rvalue forms. The allocation model covers 17 heap
+operations of which 11 have declared contracts. Both environment operations
+have separate capture and lookup proofs. The host audit compares all 44
+record shapes, including built-in wipe, and distinguishes six contract edits.
+The scheduler simulation checks returning operations and keeps the draft
+`runtime_workers` declaration closed to verification.
 
-**First open proof families.** Extend the decoded projection beyond this
-addition family to arbitrary function tables, types and specification terms.
-Prove how Rust obtains the guarded facts, version numbers, loop masks and
-ordered goals required by the interpreted generator. Discharge the remaining
+The [second fixture](../formal/lean/audit/S1/scalar/main.mkt) has 14,126
+canonical Core bytes and identity
+`sha256:1274cce299017ad3a789932ff915797256f1ac44ad90b5d69243ad65c3291559`.
+The table proof handles arbitrary arity and consecutive checked arithmetic
+temporaries. The fixture passed 33/33 obligations, including eight sealed
+examples, with independent verification and an identical locked rebuild.
+The substitution `a + b + b` left `main::combine#s1.overflow.1` and
+`main::combine#s2.postcondition.1` open. The syntax projection checks
+every field and span and bounds recursion to 128 levels per family.
+The Lean VM decoded all eight digest-pinned Core goldens, including the
+Norito golden, covering 228 function records, 95 specification functions
+and seven lemmas. This is a syntax regression only.
+
+The [flow fixture](../formal/lean/audit/S1/flow/main.mkt) has 6,930 canonical
+Core bytes and identity
+`sha256:c1b35f14422cd47126656a5078771edb2655ccda5946d54fa590492f69c73580`.
+The original program and a variant that subtracts two with a matching
+contract each passed 7/7 obligations, independent verification and an
+identical locked rebuild. Lean proves that `drain` in the original program
+terminates and returns zero for every seed from 0 through 100. Eight other
+source mutations left exactly nine false obligations open, each with a
+checked counterexample. The [trace proof](../formal/lean/audit/S1/FlowTrace.lean)
+recovers the obligations of each procedure and nested statement from
+the ordered inventory. The [transfer proofs](../formal/lean/audit/S1/FlowLink.lean)
+handle selected branch states and reached loop heads. The
+[call proof](../formal/lean/audit/S1/FlowCall.lean) handles arbitrary lists
+of word arguments and contracts, including a swapped-argument rejection.
+
+[Total.released](../formal/lean/audit/S1/FlowGeneral.lean) proves total
+correctness for every accepted table of private word procedures. It
+composes checked instructions, branches, register-ranked loops and calls
+to earlier procedures. The [accumulator](../formal/lean/audit/S1/accumulate/main.mkt)
+has 8,267 canonical Core bytes and identity
+`sha256:391e5c785516a2801cdd0cd4a5d16e84e4d51a4ed1e74f0167340d46e5a4f11a`.
+The nine obligations cover two loop variables and a two-argument helper.
+Lean derives termination and the exact return value for every unsigned
+32-bit seed directly from the decoded table. The release passed independent
+verification and an identical locked rebuild. Changing the call's increment
+to zero leaves only `main::accumulate#s2.invariant_preserved.1` open.
+Lean checks a counterexample at seed two and rejects the original inventory
+for the changed bytes.
+
+Ukehi now intersects normal completion and all targeted continues for
+loop cuts, propagates outer jumps through nested loops, and consumes a
+moved switch input before processing the arms. [Masks](../formal/lean/audit/S1/Masks.lean)
+proves the per-root transfer and [Binders](../formal/lean/audit/S1/Binders.lean)
+connects sorted, deduplicated identities to the join proof. The 227 Ukehi
+tests and all 36 native proof regressions passed, including the seven
+acceptance fixtures and both signed Norito revisions. The separate pinned
+library replayed 2,804/2,804. The ignored tests require the historical
+Git objects in the three library repositories.
+
+**First open proof families.** Extend the word procedure proof to
+one-sided returns, explicit loop jumps, general measures and recursive calls.
+Interpret the remaining decoded Core and specification forms. Prove how
+Rust obtains each guard, version, edge effect and ordered goal used in
+the join and loop models. Discharge the remaining
 ownership, task-handle, host and intrinsic adapter premises. Connect accepted
 evidence to those proofs for arbitrary releases. The installed verifier
 continues to trust Ukehi at S0. The [independent audit](native-proof-soundness.md#core-02-and-rules-2)

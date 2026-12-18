@@ -11,6 +11,7 @@ use makoto_core::*;
 use makoto_validate::pretty;
 use std::collections::{BTreeMap, BTreeSet};
 
+mod initialization;
 mod snapshot;
 
 /// Where an obligation is attributed (and how it is ordered, ch. 04 §1.3).
@@ -950,6 +951,7 @@ impl<'p> Exec<'p> {
             StmtKind::Switch { scrutinee, arms } => {
                 let sv = self.operand(&st, scrutinee, span)?;
                 let sty = self.operand_ty(scrutinee, span)?;
+                Self::moved(&mut st, &[scrutinee]);
                 let mut tests: Vec<Term> = Vec::new();
                 let mut out = Vec::new();
                 for arm in arms {
@@ -1834,16 +1836,11 @@ impl<'p> Exec<'p> {
         let mut modified = BTreeSet::new();
         modified_set(head, &mut modified);
         modified_set(body, &mut modified);
-        let init_entry: BTreeSet<LocalId> = (0..st.cur.len()).filter(|l| st.cur[*l].is_some()).map(|l| LocalId(l as u32)).collect();
-        let back = init_after(head, init_entry.clone()).and_then(|h| init_after(body, h));
-        let pre_init: BTreeSet<LocalId> = match back {
-            Some(b) => init_entry.intersection(&b).copied().collect(),
-            None => init_entry,
-        };
+        let cut_mask = initialization::pre_head(head, body);
         let mut pre = st;
         let mut cut = Vec::new();
         for l in &modified {
-            if pre_init.contains(l) && pre.cur.get(l.index()).is_some_and(|v| v.is_some()) {
+            if cut_mask.keeps(*l) && pre.cur.get(l.index()).is_some_and(|v| v.is_some()) {
                 cut.push(*l);
             } else if let Some(c) = pre.cur.get_mut(l.index()) {
                 *c = None;
@@ -2355,150 +2352,6 @@ pub(crate) fn modified_set(b: &[Stmt], out: &mut BTreeSet<LocalId>) {
             }
         }
     }
-}
-
-/// Definite initialization after a block, structurally (`None`: no normal successor).
-pub(crate) fn init_after(b: &[Stmt], mut init: BTreeSet<LocalId>) -> Option<BTreeSet<LocalId>> {
-    fn mv(o: &Operand, init: &mut BTreeSet<LocalId>) {
-        if let Operand::Move(l) = o {
-            init.remove(l);
-        }
-    }
-    fn ghost(k: &GhostKind, init: &mut BTreeSet<LocalId>) {
-        match k {
-            GhostKind::Let { dst, .. } => {
-                init.insert(*dst);
-            }
-            GhostKind::If { then_steps, else_steps, .. } => {
-                let mut a = init.clone();
-                then_steps.iter().for_each(|g| ghost(&g.kind, &mut a));
-                let mut b = init.clone();
-                else_steps.iter().for_each(|g| ghost(&g.kind, &mut b));
-                *init = a.intersection(&b).copied().collect();
-            }
-            GhostKind::Match { arms, .. } => {
-                let mut acc: Option<BTreeSet<LocalId>> = None;
-                for arm in arms {
-                    let mut a = init.clone();
-                    arm.steps.iter().for_each(|g| ghost(&g.kind, &mut a));
-                    acc = Some(match acc {
-                        None => a,
-                        Some(x) => x.intersection(&a).copied().collect(),
-                    });
-                }
-                if let Some(a) = acc {
-                    *init = a;
-                }
-            }
-            _ => {}
-        }
-    }
-    for s in b {
-        match &s.kind {
-            StmtKind::Let { dst, rv } => {
-                match rv {
-                    Rvalue::Use(o) | Rvalue::Coerce(o) | Rvalue::Some(o) => mv(o, &mut init),
-                    Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => mv(arg, &mut init),
-                    Rvalue::Binary { lhs, rhs, .. } => {
-                        mv(lhs, &mut init);
-                        mv(rhs, &mut init);
-                    }
-                    Rvalue::Struct { fields: xs, .. } | Rvalue::Array(xs) => xs.iter().for_each(|o| mv(o, &mut init)),
-                    Rvalue::Repeat { elem, .. } => mv(elem, &mut init),
-                    Rvalue::Variant { fields: xs, .. } => xs.iter().for_each(|o| mv(o, &mut init)),
-                    Rvalue::Unbox(o) | Rvalue::Unpack(o) => mv(o, &mut init),
-                    Rvalue::Load(_) | Rvalue::Len(_) | Rvalue::None | Rvalue::Tag(_) => {}
-                }
-                init.insert(*dst);
-            }
-            StmtKind::BoundsCheck { dst, .. } => {
-                init.insert(*dst);
-            }
-            StmtKind::Assign { place, src } => {
-                mv(src, &mut init);
-                if place.proj.is_empty() {
-                    init.insert(place.local);
-                }
-            }
-            StmtKind::Call { dst, args, .. } => {
-                for a in args {
-                    if let Arg::Value(o) = a {
-                        mv(o, &mut init);
-                    }
-                }
-                if let Some(d) = dst {
-                    init.insert(*d);
-                }
-            }
-            StmtKind::If { then_block, else_block, .. } => {
-                let a = init_after(then_block, init.clone());
-                let b2 = init_after(else_block, init.clone());
-                init = match (a, b2) {
-                    (Some(a), Some(b2)) => a.intersection(&b2).copied().collect(),
-                    (Some(a), None) | (None, Some(a)) => a,
-                    (None, None) => return None,
-                };
-            }
-            StmtKind::Switch { arms, .. } => {
-                let mut acc: Option<BTreeSet<LocalId>> = None;
-                for arm in arms {
-                    let mut start = init.clone();
-                    if let Pattern::Some(Some(l)) = arm.pattern {
-                        start.insert(l);
-                    }
-                    if let Pattern::Bind { binds, .. } = &arm.pattern {
-                        start.extend(binds.iter().flatten().copied());
-                    }
-                    if let Some(a) = init_after(&arm.body, start) {
-                        acc = Some(match acc {
-                            None => a,
-                            Some(x) => x.intersection(&a).copied().collect(),
-                        });
-                    }
-                }
-                init = acc?;
-            }
-            StmtKind::While { head, body, .. } => {
-                let back = init_after(head, init.clone()).and_then(|h| init_after(body, h));
-                let pre: BTreeSet<LocalId> = match back {
-                    Some(b2) => init.intersection(&b2).copied().collect(),
-                    None => init.clone(),
-                };
-                init = init_after(head, pre)?;
-            }
-            StmtKind::Return { .. } | StmtKind::Unreachable => return None,
-            StmtKind::Ghost(k) => ghost(k, &mut init),
-            // [0.2] Refused by `stmt` under rules version 1; the analysis is still exact.
-            StmtKind::Break { .. } | StmtKind::Continue { .. } => return None,
-            StmtKind::VariantCheck { .. } => {}
-            StmtKind::RangeCheck { lo, hi, lo_dst, hi_dst, .. } => {
-                mv(lo, &mut init);
-                mv(hi, &mut init);
-                init.insert(*lo_dst);
-                init.insert(*hi_dst);
-            }
-            StmtKind::Drop { place } => {
-                if place.proj.is_empty() {
-                    init.remove(&place.local);
-                }
-            }
-            StmtKind::Spawn { dst, args, .. } => {
-                args.iter().for_each(|o| mv(o, &mut init));
-                init.insert(*dst);
-            }
-            StmtKind::WithLock { dst, args, .. } => {
-                for a in args {
-                    if let Arg::Value(o) = a {
-                        mv(o, &mut init);
-                    }
-                }
-                if let Some(d) = dst {
-                    init.insert(*d);
-                }
-            }
-        }
-    }
-    Some(init)
 }
 
 /// The direct sub-expressions of a specification expression, left to right (binder

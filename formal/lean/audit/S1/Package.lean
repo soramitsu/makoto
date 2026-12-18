@@ -1,4 +1,5 @@
 import Defined
+import Effects
 import Stacks
 
 /- Assemble the interpreted declarations, bodies, trait specifications
@@ -69,6 +70,11 @@ structure Correct (core : Table S V) : Prop where
     Safe (core.signature i).guards d
   execution : S1.Correct core.program
   published : S1.Correct (publish core.program (api core))
+  effects : ∀ {K A : Type} {view : Effects.View S K A} {d : Effects.Policy},
+    Effects.Checked view d core.program → ∀ i s t x g,
+    Run core.program (core.program.lookup i).body s t x g →
+    Effects.Frame view s t ∧ Effects.Audit (d.allows i) (view.world s) (view.world t) ∧
+      Effects.Trace (d.grant i) (view.world s) (view.world t)
   scheduled : ∀ [DecidableEq V] (driver : Stacks.Driver S V),
     Stacks.Compatible core.program driver → ∀ i s, (core.program.lookup i).pre s →
     Tasks.Correct (Stacks.machine core.program driver)
@@ -78,7 +84,9 @@ structure Correct (core : Table S V) : Prop where
 theorem sound {core : Table S V} (goals : AllGoals core) : Correct core := by
   obtain ⟨decls,body⟩ := (inventory core).mp goals
   have ok := Forward.sound body
-  refine ⟨?_,?_,ok,Refinement.lift ok _ ?_,fun _ compat _ _ pre => Stacks.sound body compat pre⟩
+  refine ⟨?_,?_,ok,Refinement.lift ok _ ?_,
+    fun checked _ _ _ _ _ ran => Effects.confined checked ran,
+    fun _ compat _ _ pre => Stacks.sound body compat pre⟩
   · intro i hi
     apply (Defined.valid_iff _ _).mp
     intro g hg
