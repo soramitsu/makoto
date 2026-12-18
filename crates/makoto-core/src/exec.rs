@@ -25,7 +25,8 @@ pub struct Func {
     /// Request inlining for this executable definition in release code.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub inline_always: bool,
-    /// Exact input-guarded result and mutable post-state equations.
+    /// Exact input-guarded result and mutable post-state equations, or one
+    /// `model:sha256:…` commitment covering the entire pure definition.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub contract_cases: Vec<String>,
     /// In declaration order; each refers to an entry of `locals`.
@@ -82,10 +83,10 @@ pub enum ParamMode {
 /// additions, appended so that `Io` keeps its tag.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Effect {
-    /// Console input and output only: `print_*`, `println`, `print_bytes`, `eprint_bytes`,
-    /// `read_byte`.
+    /// In 0.1, all host operations and scratch workspaces. In 0.2, console input
+    /// and output only (`print_*`, `println`, `print_bytes`, `eprint_bytes`, `read_byte`).
     Io,
-    /// [0.2] Heap allocation: the allocating intrinsics and `Spawn`.
+    /// [0.2] Heap allocation by allocating intrinsics, `Scratch` and `Spawn`.
     Alloc,
     /// [0.2] Files and directories.
     Fs,
@@ -669,6 +670,7 @@ pub enum Arg {
     Mut(Place),
     /// A fresh checked-native byte workspace, exclusively loaned for this call.
     /// The frontend accepts a constant capacity in 1..=MAX_SCRATCH_BYTES.
+    /// Charged to the caller as `Io` in 0.1 and `Alloc` in 0.2.
     Scratch(u32),
     /// [0.2] A shared loan of package constant number `n` (`Program.consts[n]`), stored once
     /// in read-only data. Its formal is `&T` at the constant's type, `&[T]` or `&str`.

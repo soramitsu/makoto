@@ -166,8 +166,12 @@ class CheckoutTests(unittest.TestCase):
                 toolchain = tomllib.loads((destination / name / "Kamotsu.toml").read_text())["toolchain"]
                 self.assertEqual(toolchain["makoto"], "0.2.0")
                 self.assertEqual(toolchain["proof_profile"], "makoto-linear/4")
-                self.assertTrue(any("#[contract_cases(" in path.read_text()
-                                    for path in destination.glob("*/src/*.mkt")))
+                sources = [path.read_text() for path in destination.glob("*/src/*.mkt")]
+                self.assertTrue(any("#[contract_model(" in text for text in sources))
+                self.assertFalse(any("#[contract_cases(" in text for text in sources))
+                capabilities = tomllib.loads((destination / name / "Kamotsu.toml").read_text())["capabilities"]
+                self.assertTrue(capabilities["alloc"])
+                self.assertNotIn("io", capabilities)
                 with self.assertRaisesRegex(ValueError, "already exists"):
                     checkout.export_catalog(root, packages, patches, name, destination, services=True)
         self.assertEqual(len(shared), 54)
@@ -772,6 +776,11 @@ example clear([1] => [1]) != ();
                 ceiling = tomllib.loads((new / name / policy).read_text())
                 self.assertEqual(manifest["capabilities"], {effect: True})
                 self.assertEqual(ceiling["capabilities"]["allow"], [effect])
+                if name in ("iroha_observer_store", "tempfile"):
+                    driver = new / name / "conformance"
+                    caps = tomllib.loads((driver / "Kamotsu.toml").read_text())["capabilities"]
+                    self.assertTrue(caps["alloc"])
+                    self.assertEqual(caps.get("io", False), name == "iroha_observer_store")
                 if name == "getrandom":
                     for word in ("u32", "u64"):
                         self.assertIn(f"random_{word}() -> Option<{word}>", before.read_text())
@@ -812,7 +821,7 @@ example clear([1] => [1]) != ();
         policy = tomllib.loads((new / names[0] / "Kotowari.toml").read_text())
         self.assertEqual(policy["capabilities"]["allow"], ["fs"])
         self.assertEqual(manifest(new / names[0] / "conformance")["capabilities"],
-                         {"fs": True, "io": True, "env": True})
+                         {"alloc": True, "fs": True, "io": True, "env": True})
 
     def test_changed_patch_is_refused_before_export(self):
         self.write_sources()

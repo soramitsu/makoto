@@ -25,6 +25,7 @@ FINITE_COLLECTIONS = "makoto-linear/4-finite-collections/1"
 CONSTRUCTOR_EQUALITY = "makoto-linear/4-constructor-equality/1"
 RECORD_SEQUENCES = "makoto-linear/4-record-sequences/1"
 FINITE_CONTRACTS = "makoto-linear/4-finite-contracts/1"
+CONTRACT_MODELS = "makoto-linear/4-contract-models/1"
 CLOSED_STORE = "makoto-linear/4-closed-store/1"
 RECORD_PATHS = "makoto-linear/4-record-paths/1"
 STRUCTURAL_WF = "makoto-linear/4-structural-wf/1"
@@ -34,7 +35,8 @@ MAP_UPDATES = "makoto-linear/4-map-updates/1"
 RECORD_CONCAT = "makoto-linear/4-record-concat/1"
 PREPARED_PROFILES = (CONTIGUOUS, GUARDED_PUSH, HOST_EQUALITY, CRYPTO_EQUALITY, CLOSED_CONSTRUCTOR,
                      GUARDED_DATA, RECORD_CASES, FINITE_COLLECTIONS, CONSTRUCTOR_EQUALITY,
-                     RECORD_SEQUENCES, FINITE_CONTRACTS, CLOSED_STORE, RECORD_PATHS, STRUCTURAL_WF, FOLD_STEP, MAP_CANCEL, MAP_UPDATES, RECORD_CONCAT)
+                     RECORD_SEQUENCES, FINITE_CONTRACTS, CONTRACT_MODELS, CLOSED_STORE, RECORD_PATHS,
+                     STRUCTURAL_WF, FOLD_STEP, MAP_CANCEL, MAP_UPDATES, RECORD_CONCAT)
 
 
 def canonical(value):
@@ -91,8 +93,8 @@ def domain_inputs(definitions, statements, toolchain):
 
 
 def matches_profile(profile, cert):
-    """Check the wire identity. Source replay determines whether the goal requires
-    the finite-contract preparation or belongs to a different /4 route.
+    """Check the wire identity. Source replay determines whether a goal
+    requires finite contracts, a contract model or a different /4 route.
     """
     if profile not in (PROFILE, PROFILE_4):
         return False

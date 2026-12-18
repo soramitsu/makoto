@@ -13,6 +13,7 @@ use makoto_core::*;
 use makoto_interp::{CheckedCases, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(crate) const MODEL_ORIGIN: &str = "projected states from checked contract models";
 pub(crate) const ORIGIN: &str = "projected states from finite contract cases";
 
 fn reads(prop: &Spec, set: &mut BTreeSet<usize>) {
@@ -117,7 +118,7 @@ pub(crate) fn strengthen(ex: &mut Exec, id: FnId, cases: &CheckedCases<'_>) -> R
         .iter()
         .map(|(&site, vars)| (site, vars.keys().copied().collect()))
         .collect();
-    let Some(states) = cases.states(id, &locals) else {
+    let Some((states, modeled)) = cases.project(id, &locals) else {
         return Ok(());
     };
     for draft in &mut ex.drafts {
@@ -149,7 +150,7 @@ pub(crate) fn strengthen(ex: &mut Exec, id: FnId, cases: &CheckedCases<'_>) -> R
         if !term.is_true() {
             draft.goal.hyps.push(Hyp {
                 term,
-                origin: ORIGIN.into(),
+                origin: if modeled { MODEL_ORIGIN } else { ORIGIN }.into(),
             });
         }
     }

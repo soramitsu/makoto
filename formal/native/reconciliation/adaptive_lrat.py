@@ -123,7 +123,7 @@ def main():
         parser.error("--cadical and --produce must be used together")
     raw = arm.linked(args.image)
     require(sha256(raw).hexdigest() in {caller.GUARDED, caller.OPTIMIZED,
-                                       caller.PAYMENT_FIRST, caller.RESIDUAL},
+                                       caller.PAYMENT_FIRST, caller.RESIDUAL, caller.LEADING},
             "wrong body")
     if args.produce:
         args.produce.mkdir()

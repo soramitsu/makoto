@@ -255,7 +255,7 @@ class Counterexample(ValueError):
     """A satisfiable violation of a local equation, distinct from a resource limit."""
 
 
-def check_path(label, cpu, claims, start, mixed):
+def check_path(label, cpu, claims, start, mixed, *, timeout_ms=60000):
     assumptions = [*cpu.path]
     if start:
         assumptions.append(z.ULT(I, N))
@@ -272,7 +272,7 @@ def check_path(label, cpu, claims, start, mixed):
         ]
     for case in cases:
         solver = z.SolverFor("QF_BV")
-        solver.set(timeout=60000)
+        solver.set(timeout=timeout_ms)
         solver.add(case)
         verdict = solver.check()
         if verdict == z.sat:
@@ -282,7 +282,8 @@ def check_path(label, cpu, claims, start, mixed):
     return len(cases)
 
 
-def prove(words, starts=None, *, log=None):
+def prove(words, starts=None, *, log=None, timeout_ms=60000):
+    require(type(timeout_ms) is int and 0 < timeout_ms < 2**31, "invalid solver timeout")
     frame, heads = LAYOUTS[len(words)]
     if starts is None:
         starts = (0, *heads)
@@ -297,7 +298,7 @@ def prove(words, starts=None, *, log=None):
                 log(label)
             require(cpu.floor >= -frame, "stack bound")
             claims = [*cpu.safety, *obligations(start, end, cpu)]
-            queries += check_path(label, cpu, claims, start, heads[2])
+            queries += check_path(label, cpu, claims, start, heads[2], timeout_ms=timeout_ms)
             ends[str(end)] = ends.get(str(end), 0) + 1
         reports[str(start)] = ends
     if tuple(starts) == (0, *heads):
@@ -313,7 +314,7 @@ def verify_body(raw, **kwargs):
     return dict(report, sha256=sha256(raw).hexdigest(), solver=z.get_version_string())
 
 
-def controls(raw):
+def controls(raw, *, timeout_ms=60000):
     """Alter the words after extraction. A hash failure cannot pass these tests."""
     words = struct.unpack(f"<{len(raw)//4}I", raw)
     _, (slow, regular, mixed) = LAYOUTS[len(words)]
@@ -360,7 +361,7 @@ def controls(raw):
         mutant = list(words)
         mutant[pc] ^= mask
         try:
-            prove(mutant, starts=[head])
+            prove(mutant, starts=[head], timeout_ms=timeout_ms)
         except Counterexample:
             rejected[label] = pc
             continue
@@ -377,7 +378,7 @@ def controls(raw):
         mutant = list(words)
         mutant[pc] ^= mask
         try:
-            prove(mutant, starts=[head])
+            prove(mutant, starts=[head], timeout_ms=timeout_ms)
         except ValueError as e:
             require(reason in str(e), f"unexpected failure for {label}: {e}")
             structural[label] = pc

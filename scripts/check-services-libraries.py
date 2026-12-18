@@ -115,9 +115,9 @@ CAPABILITIES = {
     "iroha_observer_store": ["fs"],
     "iroha_config_base": ["fs"],
     "tungstenite": ["net", "rand", "time"],
-    "iroha": ["io", "net", "rand", "time"],
-    "iroha_config": ["fs", "io"],
-    "iroha_p2p": ["fs", "io", "net", "rand", "time"],
+    "iroha": ["alloc", "net", "rand", "time"],
+    "iroha_config": ["alloc", "fs"],
+    "iroha_p2p": ["alloc", "fs", "net", "rand", "time"],
 }
 
 

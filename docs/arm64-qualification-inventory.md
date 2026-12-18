@@ -165,6 +165,28 @@ follows from this audit.
 
 ## NiuePay reconciliation benchmark
 
+The [kind-first image](../formal/native/reconciliation/README.md#kind-first-loads-and-byte-level-calls)
+has batch digest `9baf3993…67e1`. The new
+[call proof](../formal/native/reconciliation/ResidualCall.lean) reads
+the eight descriptors, opening ledger and columns from caller-visible
+bytes. One scalar graph checks the 411 non-SIMD words. The
+[packed interpreter](../formal/native/reconciliation/SelectorISA.lean)
+checks the 578 sample words. The 544-byte private frame includes 320
+bytes of selector scratch. The proof checks saved registers, column
+provenance, the cursor, every backedge and all 12 ordered ledger words.
+On an invalid shape the ledger has no writes. A separate
+[chain proof](../formal/native/reconciliation/ResidualChain.lean) carries
+the actual 96 ledger bytes between calls and stops at the first failure.
+
+The projections agree on results and ledger publication. They model
+sequential execution with aligned, nonwrapping, suitably separated
+storage. The theorem uses a separate trace for stores and does not
+specify private scratch contents on return. Instruction semantics,
+specialization, extraction and the calling convention remain trusted.
+The [task list](native-proof-tasks.md#kind-first-loads-and-arm64-call-verification-on-2026-12-18)
+records commands, controls and open proof families. The older results
+below describe the narrower checks before this composition.
+
 The [residual audit](../formal/native/reconciliation/README.md#residual-credit)
 uses the same 989-word extent as payment-first, with seven changed
 instructions. [Lean](../formal/native/reconciliation/ResidualLinked.lean)

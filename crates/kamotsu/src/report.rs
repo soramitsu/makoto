@@ -102,9 +102,17 @@ impl Reporter {
         if certificate.toolchain.saniwa_profile == crate::native_proof::PROFILE_5 {
             self.status("Kotowari", "Closed test assertions also trust the Core interpreter and specification evaluator.");
         }
-        let equations: usize = program.fns.iter().map(|f| f.contract_cases.len()).sum();
+        let models = program.fns.iter().filter(|f|
+            matches!(f.contract_cases.as_slice(), [pin] if pin.starts_with("model:"))
+        ).count();
+        if models > 0 {
+            self.status("Kotowari", format!(
+                "Checked {models} pure contract models by definition identity. Their use also trusts Core normalization, the interpreter, contract propagation and ground evaluation."
+            ));
+        }
+        let equations = program.fns.iter().map(|f| f.contract_cases.len()).sum::<usize>() - models;
         if equations > 0 {
-            let functions = program.fns.iter().filter(|f| !f.contract_cases.is_empty()).count();
+            let functions = program.fns.iter().filter(|f| !f.contract_cases.is_empty()).count() - models;
             self.status("Kotowari", format!(
                 "Finite contracts checked {equations} equations on {functions} functions. They also trust the Core interpreter, contract propagation and ground evaluator."
             ));

@@ -26,13 +26,58 @@ and 12,527/12,559 configuration obligations. The original test functions
 are byte-identical. The linked transfer comparison exercises truncations,
 tag mutations, quantities and all UUID version and variant pairs.
 
-## Exact guarantees at finite inputs
+## Pure models for all admissible inputs
 
-Where a caller requires a particular vector, the function declaration
-also specifies the complete input tuple, return value and final state
-of each mutable parameter. See the [language rule](../../../../kotowari/A3-native-linear.md#finite-function-contracts).
-The declarations have no test IDs, expected assertion values, program
-counters or proof weights.
+[models.tsv](models.tsv) binds 182 pure functions to the algorithms in
+the previously checked releases. Each row contains a qualified function
+name and the digest of its reachable executable Core, including callees,
+borrowed constants, type layouts and mutable writes. The client imports
+144 rows, the peer 166 and configuration 51. Shared functions have the
+same pin in every export. The [exporter](__init__.py) uses these fixed
+pins and the [scratch capability patches](scratch/). It never generates
+pins or reads test inputs to choose a model.
+
+The [model rule](../../../../kotowari/A3-native-linear.md#pure-contract-models)
+fixes the result and mutable outputs on every input satisfying the
+preconditions. A changed branch requires review even if no test reaches
+it. The reference is deliberately strict. An equivalent rewrite can also
+change the digest. A matching definition alone cannot establish compliance
+with a separate protocol or cryptographic standard.
+
+To inspect the reference algorithms, use a fresh release build directory
+with exactly one `makoto_core` library. From the repository root, after
+exporting all three packages to `$work`, run
+
+```sh
+study=libraries/studies/host-callers
+lib=target/release
+rustc --edition=2021 -L "dependency=$lib/deps" \
+  --extern "kamotsu=$lib/libkamotsu.rlib" \
+  --extern makoto_core=$(echo "$lib"/deps/libmakoto_core-*.rlib) \
+  "$study/contracts/models.rs" -o "$work/models"
+mkdir "$work/graphs"
+for name in iroha iroha_config iroha_p2p
+do
+  cut -f1 "$study/contracts/models.tsv" | "$work/models" "$work/$name/$name" \
+    "$work/graphs" > "$work/$name.tsv"
+done
+LC_ALL=C sort -u "$work"/iroha*.tsv | diff -u "$study/contracts/models.tsv" -
+```
+
+The [inspector](models.rs) emits canonical JSON under each digest.
+Function zero is the root. Compare the old and proposed graphs before
+changing a pin. The inspector leaves the source and pins unchanged.
+Use the [release procedure](../README.md#modular-contract-verification)
+to check actual source and evidence.
+
+## Historical regression vectors
+
+These 4,095 equations exercise the same 182 functions independently of
+the model selector. To reproduce them on a disposable export, use
+`python3 -B libraries/studies/host-callers/export.py --vectors iroha NEW_DIRECTORY`
+and `kamotsu --package NEW_DIRECTORY/iroha proof-coverage`. Repeat for
+`iroha_config` and `iroha_p2p`. The catalog export contains no finite
+contract tables.
 
 | Source | Equations | Construction |
 | --- | ---: | --- |
@@ -62,17 +107,16 @@ all equations against the current Core, even if no test uses them.
 At a caller, a missing equation prevents the finite propagation. Ordinary
 precondition, safety, loop and return proofs are still required.
 
-[Export code](__init__.py) uses the union of 4,095 equations on 182
-functions, selecting the same rows for each shared module. It checks
-[the source tree](inventory.json) before the general patches, after them
-and after adding the cases. All three manifests remain on `makoto-linear/4`.
+The [inventory](inventory.json) binds the original sources, the general
+patches and the complete model export. The final catalog digest also
+covers file modes and auxiliary files. All roots use `makoto-linear/4`.
 The [receipt comparison](receipt.py) binds the independently verified
 evidence back to the corresponding cold coverage report. With
 `--review FILE` it also compares a candidate subject against the release
 interfaces, root policy digest, capabilities and transitive module lists.
 The catalog runner checks the file digest against `kamotsu check`.
 These checks confer no approval. The
-[soundness audit](../../../../docs/native-proof-soundness.md#finite-contracts-under-profile-4)
+[soundness audit](../../../../docs/native-proof-soundness.md#pure-contract-models-under-profile-4)
 describes the trusted steps.
 
 ## Negative controls
@@ -82,15 +126,15 @@ runs [these checks](controls.py) automatically for `iroha_config` and
 `iroha`. For an isolated rerun use `python3 -B libraries/studies/host-callers/contracts/controls.py --kamotsu TOOL PACKAGE`,
 where `PACKAGE` contains the exported configuration manifest or the
 client manifest and its built release. The client must fail verification
-without its explicit policy for precisely `net`, `rand` and `time`.
+without its explicit policy for precisely `alloc`, `net`, `rand` and `time`.
 
 On disposable configuration exports, audit
 `operator_profile::configured_staking_commit_and_lease_controls` with
 `kamotsu --package PATH prove --native-proofs --item ITEM`. Removing
-the equation on `initial` reopens all four assertions. Changing the
+the model on `initial` reopens all four assertions. Changing the
 expected timeout from 1001 to 1002 reopens only `s8.assert.1`.
-Changing the initial 4,096-byte zero buffer to ones fails generation
+Changing the backend literal in the implementation of `initial` fails generation
 with `U0009`. These edits are separate controls, each starting from the
 unmodified export. The [native regression](../../../../crates/kamotsu/tests/native_proofs.rs)
-also mutates evidence and checks a different implementation that satisfies
-the same contract.
+also mutates the evidence, adds a new input and checks that an edit to an
+unused branch in a nested helper invalidates the original pin.

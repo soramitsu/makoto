@@ -83,6 +83,16 @@ pub fn validated_examples() {
     assert_eq!(obligations.ledger.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
         ["audit::unused_axiom","audit::uncalled#s0"]);
     assert!(!compiler_accepts(obligations.ledger));
+    // Ghost erasure in a valid model must leave the source ledger intact,
+    // even for an uncalled function with no other ledger entries.
+    let mut modeled = p.clone();
+    modeled.lemmas.clear();
+    let id = FnId((modeled.fns.len() - 1) as u32);
+    let pin = contract_model_digest(&modeled, id).unwrap();
+    modeled.fns[id.index()].contract_cases = vec![format!("model:sha256:{pin}")];
+    let obligations = ukehi::enumerate_with(&modeled, ukehi::Rules::V2).expect("pinned pure function");
+    assert_eq!(obligations.ledger.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["audit::uncalled#s0"]);
+    assert!(!compiler_accepts(obligations.ledger));
     let mut required = p.clone();
     required.fns[0].body = Some(vec![inline(0)]);
     assert!(ukehi::enumerate(&required).is_err());

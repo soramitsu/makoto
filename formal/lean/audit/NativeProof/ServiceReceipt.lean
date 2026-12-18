@@ -49,18 +49,21 @@ theorem accepted (hash : Bytes → Bytes) (kernel prelude definitions : Bytes) (
       c.base = (collect hash kernel prelude definitions entries).base ∧
       select EvidenceSource.profile4 c.profile c.prepared = some m ∧
       (p.contractCases g = true → m = .contracts) ∧
+      (p.contractModels g = true → m = .models) ∧
       target p g m = some goal ∧
       Accepted read canonical route invoke {e with profile := c.profile} goal bytes c bs := by
   obtain ⟨s,atPos,version,statement,inventory⟩ := original_at _ _ _ _ _ _ _ h
-  obtain ⟨c,m,goal,bs,mode,prepared,guarded,base,id,digest,checked⟩ := routed _ _ _ _ _ _ _ ok
+  obtain ⟨c,m,goal,bs,mode,prepared,casesGuard,modelsGuard,base,id,digest,checked⟩ := routed _ _ _ _ _ _ _ ok
   rw [version] at mode
   exact ⟨c,s,m,goal,bs,by rw [id,atPos],digest.trans statement,base.trans inventory,mode,
-    guarded version,prepared,checked⟩
+    casesGuard version,modelsGuard version,prepared,checked⟩
 
 end NativeProof.ServiceReceipt
 
 run_cmd
   checkNativeProofAxioms `NativeProof.EvidencePreparation.authorized
   checkNativeProofAxioms `NativeProof.EvidencePreparation.finite_route
+  checkNativeProofAxioms `NativeProof.EvidencePreparation.model_route
+  checkNativeProofAxioms `NativeProof.EvidencePreparation.conflicting_routes
   checkNativeProofAxioms `NativeProof.ServiceReceipt.original_at
   checkNativeProofAxioms `NativeProof.ServiceReceipt.accepted

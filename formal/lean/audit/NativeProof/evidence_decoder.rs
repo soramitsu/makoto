@@ -13,7 +13,10 @@ mod ukehi {
     // audit. Different goal numbers distinguish positive and negative cases.
     impl DefinitionBodies {
         pub fn contract_cases(&self, goal: &usize) -> bool {
-            *goal == 18
+            matches!(*goal, 18 | 20)
+        }
+        pub fn contract_models(&self, goal: &usize) -> bool {
+            matches!(*goal, 19 | 20)
         }
     }
     #[derive(Clone, Copy)]
@@ -137,6 +140,13 @@ mod audit_decoder {
                 return Err("not a finite contract".into());
             }
             Ok(1918)
+        }
+        pub(super) fn prepare_contract_models(g: &usize, defs: &ukehi::DefinitionBodies) -> Result<usize, String> {
+            record(format!("models({g})"));
+            if !defs.contract_models(g) {
+                return Err("not a contract model".into());
+            }
+            Ok(2019)
         }
         pub(super) fn prepare_closed_store(g: &usize, _: &ukehi::DefinitionBodies) -> Result<usize, String> {
             record(format!("closed_store({g})"));
@@ -264,7 +274,15 @@ fn main() {
     };
     for name in args {
         g.obligations.rules = if name.starts_with("v4-") { ukehi::Rules::V2 } else { ukehi::Rules::V1 };
-        g.obligations.list[0].goal = if name.starts_with("v4-contracts") { 18 } else { 17 };
+        g.obligations.list[0].goal = if name.starts_with("v4-contracts") {
+            18
+        } else if name.starts_with("v4-models") {
+            19
+        } else if name.starts_with("v4-both-") {
+            20
+        } else {
+            17
+        };
         let bytes = std::fs::read(Path::new(&directory).join(&name)).unwrap();
         let response = match audit_decoder::execute(variant, &g, &bytes) {
             Outcome::Accepted {

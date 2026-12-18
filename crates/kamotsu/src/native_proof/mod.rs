@@ -77,6 +77,7 @@ const CRYPTO_EQUALITY: &str = "makoto-linear/4-crypto-equality/1";
 const RECORD_CASES: &str = "makoto-linear/4-record-cases/1";
 const RECORD_SEQUENCES: &str = "makoto-linear/4-record-sequences/1";
 const FINITE_CONTRACTS: &str = "makoto-linear/4-finite-contracts/1";
+const CONTRACT_MODELS: &str = "makoto-linear/4-contract-models/1";
 const CLOSED_STORE: &str = "makoto-linear/4-closed-store/1";
 const RECORD_PATHS: &str = "makoto-linear/4-record-paths/1";
 const STRUCTURAL_WF: &str = "makoto-linear/4-structural-wf/1";
@@ -598,6 +599,7 @@ fn check(
     let equality = cert.profile == CONSTRUCTOR_EQUALITY && version == Version::V4 && cert.prepared;
     let sequences = cert.profile == RECORD_SEQUENCES && version == Version::V4 && cert.prepared;
     let contracts = cert.profile == FINITE_CONTRACTS && version == Version::V4 && cert.prepared;
+    let models = cert.profile == CONTRACT_MODELS && version == Version::V4 && cert.prepared;
     let closed_store = cert.profile == CLOSED_STORE && version == Version::V4 && cert.prepared;
     let record_paths = cert.profile == RECORD_PATHS && version == Version::V4 && cert.prepared;
     let structural_wf = cert.profile == STRUCTURAL_WF && version == Version::V4 && cert.prepared;
@@ -605,10 +607,11 @@ fn check(
     let map_cancel = cert.profile == MAP_CANCEL && version == Version::V4 && cert.prepared;
     let map_updates = cert.profile == MAP_UPDATES && version == Version::V4 && cert.prepared;
     let record_concat = cert.profile == RECORD_CONCAT && version == Version::V4 && cert.prepared;
-    // A proof using the finite projection must be decoded and checked
+    // A proof using a contract projection must be decoded and checked
     // under its own identity, even when its weight vector is empty.
     if (!contracts && version == Version::V4 && definitions.contract_cases(&obligation.goal))
-        || (!halves && !push && !host && !crypto && !constructor && !data && !records && !finite && !equality && !sequences && !contracts && !closed_store && !record_paths && !structural_wf && !fold_step && !map_cancel && !map_updates && !record_concat && cert.profile != version.profile())
+        || (!models && version == Version::V4 && definitions.contract_models(&obligation.goal))
+        || (!halves && !push && !host && !crypto && !constructor && !data && !records && !finite && !equality && !sequences && !contracts && !models && !closed_store && !record_paths && !structural_wf && !fold_step && !map_cancel && !map_updates && !record_concat && cert.profile != version.profile())
         || cert.base != base
         || cert.id != obligation.id
         || cert.goal != g.bundle.goal_names[i].digest
@@ -626,6 +629,9 @@ fn check(
     let prepared_goal;
     let goal = if contracts {
         prepared_goal = linear4::prepare_contract_cases(&obligation.goal, definitions)?;
+        &prepared_goal
+    } else if models {
+        prepared_goal = linear4::prepare_contract_models(&obligation.goal, definitions)?;
         &prepared_goal
     } else if halves {
         prepared_goal = linear4::prepare_contiguous(&obligation.goal, definitions)?;
@@ -841,6 +847,9 @@ pub(crate) fn search(
 ) -> Outcome {
     let goal = &g.obligations.list[i].goal;
     if Version::of(g) == Version::V4 {
+        if let Ok(prepared) = linear4::prepare_contract_models(goal, definitions) {
+            return search_goal(definitions, g, base, i, &prepared, Some(CONTRACT_MODELS), replays);
+        }
         if let Ok(prepared) = linear4::prepare_contract_cases(goal, definitions) {
             return search_goal(definitions, g, base, i, &prepared, Some(FINITE_CONTRACTS), replays);
         }

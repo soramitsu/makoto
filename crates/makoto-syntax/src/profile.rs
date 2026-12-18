@@ -196,6 +196,8 @@ impl Gate {
                         "`#[derive(Copy)]` applies only to structs",
                     ));
                 }
+                // Boundary contracts may be declared by a 0.1 dependency of
+                // a 0.2 root. Ukehi checks the proof rules of the linked root.
                 "linear" | "err_only_on_alloc_failure" => self.out.push(Diagnostic::error(
                     codes::BAD_ATTRIBUTE,
                     a.span,

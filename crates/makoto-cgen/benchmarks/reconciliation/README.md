@@ -85,6 +85,13 @@ and both chained workloads still missed all four times. The shared host
 was heavily loaded. The [linked proof](../../../../formal/native/reconciliation/README.md#residual-credit)
 checks all four projected path equations for this build.
 
+The [kind-first load schedule](leading.md) moves the load feeding the
+receipt-kind branch one instruction earlier. It passed 34/36 elapsed
+blocks against the same Rust control. Mismatch passed all four. One
+retail and one chained block missed. All paired CPU medians favored
+Makoto. More than half the pairs had scheduling delays on this host,
+so the remaining elapsed gate matters.
+
 The [bounded projection caller](projection.md) accepts owned or
 borrowed receipts. It processes one batch at a time and exposes the
 global retry index. On the million-row generator, reserved vector

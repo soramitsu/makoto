@@ -6,10 +6,27 @@ from tempfile import TemporaryDirectory
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from contracts import attach, equations, stream_blake3
+from contracts import attach, attach_models, equations, models, stream_blake3
 
 
-class FiniteContracts(unittest.TestCase):
+class BoundaryContracts(unittest.TestCase):
+    def test_models_cover_the_previous_vector_families(self):
+        self.assertEqual(models().keys(), equations().keys())
+
+    def test_models_are_independent_of_input_vectors(self):
+        with TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            source = directory / "pkg/src"
+            source.mkdir(parents=True)
+            spec, body = source / "rate.spec.mkt", source / "rate.mkt"
+            spec.write_text("pub fn price(x: u8) -> u8;\n")
+            body.write_text("fn unit() -> u8 { 1 }\npub fn price(x: u8) -> u8 { unit() }\n")
+            a, b = "sha256:" + "1" * 64, "sha256:" + "2" * 64
+            self.assertEqual(attach_models(directory, {"rate::price": a, "rate::unit": b}), 2)
+            self.assertTrue(spec.read_text().startswith(f'#[contract_model("{a}")]\npub fn price'))
+            self.assertTrue(body.read_text().startswith(f'#[contract_model("{b}")]\nfn unit'))
+            self.assertNotIn(a, body.read_text())
+
     def test_complete_union_has_unique_inputs(self):
         tables = equations()
         self.assertEqual(len(tables), 182)

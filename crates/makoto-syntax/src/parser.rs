@@ -14,7 +14,7 @@
 use crate::ast::*;
 use crate::codes::{self, Unsupported};
 use crate::lexer::{self, Comment, CommentKind, Kw as K, Punct as P, Token, TokenKind as T};
-use makoto_base::{Diagnostics, FileId, Span};
+use makoto_base::{Diagnostics, Digest, FileId, Span};
 
 /// Everything the parser produces. `tokens` is the token list as consumed by the parser,
 /// i.e. with every `>>`, `>=` and `>>=` that closed a type argument list split into its
@@ -651,7 +651,7 @@ impl<'s> Parser<'s> {
         Ok(Some(item))
     }
 
-    /// Arguments are identifiers, except for the quoted equations of contract_cases.
+    /// Contract attributes take string literals. All other arguments are identifiers.
     fn attr(&mut self) -> PResult<Attr> {
         let lo = self.expect_punct(P::Hash)?.lo;
         self.expect_punct(P::LBracket)?;
@@ -660,9 +660,13 @@ impl<'s> Parser<'s> {
         let mut cases = Vec::new();
         if self.eat_punct(P::LParen).is_some() {
             loop {
-                if name.name == "contract_cases" {
+                if matches!(name.name.as_str(), "contract_cases" | "contract_model") {
                     let T::Str(lit) = self.kind().clone() else {
-                        return Err(self.unexpected("a quoted contract case"));
+                        return Err(self.unexpected(if name.name == "contract_model" {
+                            "a quoted model digest"
+                        } else {
+                            "a quoted contract case"
+                        }));
                     };
                     let span = self.bump();
                     cases.push(StrLit { bytes: lit.bytes, text: self.text(span) });
@@ -683,7 +687,8 @@ impl<'s> Parser<'s> {
     /// §8.5, §8.9): `#[test]`, `#[inline(always)]`, `#[derive(…)]` of `Copy`, `Clone` and `Eq`
     /// on a struct or enum, `#[linear]` on a struct, and `#[err_only_on_alloc_failure]`
     /// on a free function declaration. A total non-generic free function can also
-    /// carry `#[contract_cases(...)]`. Other derives are macros, which 0.2 excludes.
+    /// carry `#[contract_cases(...)]` or `#[contract_model(...)]`. Other derives are
+    /// macros, which 0.2 excludes.
     fn check_attrs(&mut self, item: &Item, member: bool) {
         if matches!(item.kind, ItemKind::Example(_) | ItemKind::Use(_) | ItemKind::Mod(_)) {
             return; // already reported
@@ -702,10 +707,22 @@ impl<'s> Parser<'s> {
                         None
                     }
                 }
+                "contract_cases" | "contract_model" if item.attrs[..i].iter().any(|b|
+                    b.name.name != a.name.name && matches!(b.name.name.as_str(), "contract_cases" | "contract_model")) =>
+                    Some("a function cannot declare both contract cases and a contract model".into()),
                 "contract_cases" if a.cases.is_empty() || member
                     || !matches!(&item.kind, ItemKind::Fn(f) if f.generics.is_none() && f.partial.is_none()) =>
                     Some("contract cases require a non-generic total free function and quoted equations".into()),
+                "contract_cases" if a.cases.iter().any(|s| s.bytes.starts_with(b"model:")) =>
+                    Some("the `model:` prefix is reserved for `#[contract_model(...)]`".into()),
                 "contract_cases" => None,
+                "contract_model" if member
+                    || !matches!(&item.kind, ItemKind::Fn(f) if f.generics.is_none() && f.partial.is_none()) =>
+                    Some("a contract model requires a non-generic total free function".into()),
+                "contract_model" if !matches!(a.cases.as_slice(), [pin]
+                    if std::str::from_utf8(&pin.bytes).is_ok_and(|s| s.parse::<Digest>().is_ok())) =>
+                    Some("a contract model requires one quoted `sha256:` digest with 64 lowercase hex digits".into()),
+                "contract_model" => None,
                 "test" if !a.args.is_empty() => Some("`#[test]` takes no arguments".to_string()),
                 "test" if !matches!(item.kind, ItemKind::Fn(_)) => {
                     Some("`#[test]` applies only to exec functions".to_string())
@@ -746,8 +763,8 @@ impl<'s> Parser<'s> {
                 }
                 "test" | "inline" | "linear" => None,
                 other => Some(format!(
-                    "unknown attribute `{other}`; expected `#[derive(…)]`, `#[linear]`, `#[err_only_on_alloc_failure]`, `#[test]` or \
-                     `#[inline(always)]`"
+                    "unknown attribute `{other}`; expected `#[derive(…)]`, `#[linear]`, `#[err_only_on_alloc_failure]`, \
+                     `#[contract_cases(…)]`, `#[contract_model(…)]`, `#[test]` or `#[inline(always)]`"
                 )),
             };
             let msg = msg.or_else(|| {

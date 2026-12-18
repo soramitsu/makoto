@@ -46,6 +46,7 @@ def batch_frame(raw):
     # Only these exact images supply split stack bounds for the timing
     # caller. The adaptive kernels have a separate instruction checker.
     split = {
+        "9baf39932e17a3bc5dd23e142d7857de4ec81f5c544c26f7792f59b8c6a367e1": (989, 24, 976, 384),
         "6ed1ba9ee33c19c0bc461e68286f27493caf2a75333586ff72831f9a99062c59": (989, 24, 976, 384),
         "7ad0eb7915a529374aa2e46547edee2d56fe479d8a5eeaac6c41d181a68e15ef": (989, 24, 976, 384),
         "b2d62bfa628084d23e615bc08874a09f99018aab9abc3c8a5853b52ab8f99426": (1083, 6, 1068, 512),

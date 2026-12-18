@@ -115,7 +115,7 @@ pub struct Callable {
     pub requires: Vec<Clause>,
     pub ensures: Vec<Clause>,
     pub contract_cases: BTreeSet<String>,
-    /// Positional case literals depend on declaration order even for named fields.
+    /// Both positional case literals and model projections depend on declaration order.
     pub case_layout: BTreeMap<QName, Vec<String>>,
     pub decreases: Vec<Spec>,
     pub effects: Vec<Effect>,
@@ -125,6 +125,13 @@ pub struct Callable {
     pub partial: bool,
     pub axiom: bool,
     pub spec_body: Option<Spec>,
+}
+
+impl Callable {
+    /// A validated model occupies the entire case list.
+    fn contract_model(&self) -> Option<&str> {
+        self.contract_cases.first()?.strip_prefix("model:")
+    }
 }
 
 /// Index or source type in the corresponding validated program.
@@ -517,11 +524,13 @@ fn case_layout(p: &Program, f: &Func) -> BTreeMap<QName, Vec<String>> {
     if f.contract_cases.is_empty() {
         return layout;
     }
+    let model = matches!(f.contract_cases.as_slice(), [s] if s.starts_with("model:"));
     let mut pending: Vec<_> = f.params.iter().map(|x| &f.locals[x.local.index()].ty).collect();
     pending.push(&f.ret);
     while let Some(ty) = pending.pop() {
         match ty.base(p) {
             Ty::Option(t) | Ty::Array(t, _) | Ty::Slice(t) => pending.push(t),
+            Ty::Box(t) | Ty::Vec(t) | Ty::Shared(t) if model => pending.push(t),
             Ty::Struct(i) | Ty::Enum(i) => match p.ty(*i) {
                 TypeDef::Struct(d) if !layout.contains_key(&d.name) => {
                     layout.insert(d.name.clone(), d.fields.iter().map(|f| f.name.clone()).collect());
@@ -610,13 +619,14 @@ impl Normalizer<'_> {
                     if c.contract_cases.is_empty() {
                         self.clauses(&c.ensures)
                     } else {
-                        node("case-contract", vec![
-                            self.clauses(&c.ensures),
-                            node("equations", c.contract_cases.iter().map(atom).collect()),
-                            node("layout", c.case_layout.iter().map(|(q, fields)| {
-                                node(&q.to_string(), fields.iter().map(atom).collect())
-                            }).collect()),
-                        ])
+                        let (tag, guarantee) = match c.contract_model() {
+                            Some(pin) => ("model-contract", atom(pin)),
+                            None => ("case-contract", node("equations", c.contract_cases.iter().map(atom).collect())),
+                        };
+                        let layout = node("layout", c.case_layout.iter().map(|(q, fields)| {
+                            node(&q.to_string(), fields.iter().map(atom).collect())
+                        }).collect());
+                        node(tag, vec![self.clauses(&c.ensures), guarantee, layout])
                     },
                     self.exprs("decreases", &c.decreases),
                     node("effects", c.effects.iter().map(|e| atom(e.name())).collect()),
@@ -1383,7 +1393,13 @@ fn compare_data(a: &World, d: &Declaration, b: &World, n: &Declaration, name: &Q
             false
         }
         (Data::Callable(x), Data::Callable(y)) => {
-            if !x.contract_cases.is_subset(&y.contract_cases) {
+            if let Some(pin) = x.contract_model() {
+                if y.contract_model() != Some(pin) {
+                    out.delta(k, "contract-model", pin, y.contract_model().unwrap_or("absent"), None);
+                } else if x.case_layout != y.case_layout {
+                    out.delta(k, "contract-model-layout", "positional layout", "changed", None);
+                }
+            } else if !x.contract_cases.is_subset(&y.contract_cases) {
                 out.delta(k, "contract-cases", "required", "removed or changed", None);
             } else if !x.contract_cases.is_empty() && x.case_layout != y.case_layout {
                 out.delta(k, "contract-case-layout", "positional layout", "changed", None);

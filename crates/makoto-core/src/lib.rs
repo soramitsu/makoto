@@ -17,6 +17,7 @@
 //! serialization of a Core program; its digest is the Core digest recorded in an Ofuda.
 
 mod closed_test;
+mod contract_model;
 mod exec;
 mod host;
 pub use host::*;
@@ -27,6 +28,7 @@ mod spec;
 mod ty;
 
 pub use closed_test::{closed_test_assertions, pure_call_closure};
+pub use contract_model::{contract_model_bytes, contract_model_digest};
 pub use exec::*;
 pub use spec::*;
 pub use ty::*;

@@ -50,20 +50,22 @@ catalog path. The earlier `--original` and `--closed-tests` exports remain
 available only through the study command.
 
 The default export (also available as `--modular-contracts`) uses the
-[additional source patches and equations](contracts/README.md). The
+[additional source patches and pure models](contracts/README.md). The
 manifest stays on `makoto-linear/4`. The original test functions and
 their ordered obligation IDs and classes are unchanged. The stronger
 definitions and hypotheses give the goals new digests.
 
-| Trial | All goals | Root modules | Formerly open | Closed using finite cases |
+| Trial | All goals | Root modules | Formerly open | Closed using models |
 | --- | ---: | ---: | ---: | ---: |
 | Client | 22,227/22,227 | 973/973 | 144 | 127 |
 | Peer | 26,303/26,303 | 1,116/1,116 | 168 | 160 |
 | Configuration | 12,559/12,559 | 879/879 | 32 | 32 |
 
-Every previously open ID passed in every applicable root. The finite
-case column counts only prior gaps. Of the 115 shared IDs, 107 used
-the finite selector in each caller. The [source proof task list](../../../docs/native-proof-tasks.md#linked-modular-contracts-on-2026-12-17)
+Every previously open ID passed in every applicable root. The model
+column counts only prior gaps. Across the full inventory the client
+uses 227 model proofs, the peer 266 and configuration 62. These include
+all 472 former finite proofs and 83 additional assertions. Of the 115 shared IDs, 107 used
+the model selector in each caller. The [source proof task list](../../../docs/native-proof-tasks.md#linked-contract-models-on-2026-12-18)
 records the comparison and remaining limits.
 
 To run the complete gate for one root, use
@@ -78,7 +80,7 @@ the default verifier's refusal of the client.
 For individual steps follow [the trial commands](#reproduce-the-trials) and use one frozen
 compiler build throughout. For an independent local rehearsal, run the
 following in the same shell. Supply an unmodified export for each build.
-The client policy explicitly allows `io`, `net`, `rand` and `time`.
+The client policy explicitly allows `alloc`, `net`, `rand` and `time`.
 
 ```sh
 study=libraries/studies/host-callers
@@ -153,7 +155,9 @@ standard library sources, the inventory check will fail until it includes
 those sources too.
 
 The default trial uses `makoto-linear/4` with the strengthened contracts.
-Use `--original` at export time and omit `--require-complete` to reproduce
+The historical `--original` and `--closed-tests` variants also apply the
+0.2 scratch capability migration. This changes their source inventory
+relative to the December 17 archives. Use `--original` at export time and omit `--require-complete` to reproduce
 the historical open sets, including the older module diagnostics below.
 To study closed test
 assertions, add `--closed-tests` to `export.py`, `report.py` and both
@@ -572,12 +576,12 @@ assertions are part of the probe's 213 obligations.
 * [Iroha client](patches/iroha-5205a260-services.patch) moves socket traffic
   to the stream API. A request and response share a 120-second absolute
   deadline after connection and any TLS handshake. The scratch allocation
-  in `fetch_batch` still uses `io`. The public argument and result types
+  in `fetch_batch` uses `alloc`. The public argument and result types
   are unchanged. The parser checks offsets before subtracting or copying
   spans. Tests cover origin spelling, literal loopback, port limits,
   delimited headers and malformed rows.
 * [Configuration](patches/iroha_config-3fa2b89a-services.patch) requires
-  `fs` for the source graph and `io` for the bounded scratch buffers.
+  `fs` for the source graph and `alloc` for the bounded scratch buffers.
   Both readers reject an empty, truncated or overlong path before
   allocating the 8 MiB arena and 256 KiB path workspace. The nine root
   functions have paired examples.
@@ -592,7 +596,7 @@ assertions are part of the probe's 213 obligations.
   `deadline: u64` measured in milliseconds on the steady clock. The
   production session needs the compiler's BLS signing contract.
 
-The [proof task list](../../../docs/native-proof-tasks.md#linked-modular-contracts-on-2026-12-17)
+The [proof task list](../../../docs/native-proof-tasks.md#linked-contract-models-on-2026-12-18)
 records the package totals and the remaining generalization work. The isolated parser
 and driver checks cover only the named components. No live peer or external
 network is needed for these proof commands.
@@ -664,8 +668,8 @@ done
 
 The peer and configuration trials include their verifier policies. The
 client has no package policy file. Its [local verifier policy](diagnostics/client-policy.toml)
-matches the exported manifest's `io`, `net`, `rand` and `time` ceiling.
+matches the exported manifest's `alloc`, `net`, `rand` and `time` ceiling.
 Omitting `--policy` on the client exercises a separate negative control.
-The verifier replays every proof and then rejects `net`, `rand` and
+The verifier replays every proof and then rejects `alloc`, `net`, `rand` and
 `time` with `O0916`. Keep the local policy separate from the sources.
 These checks do not grant specification approval or change catalog pins.

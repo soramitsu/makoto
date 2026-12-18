@@ -33,11 +33,22 @@ MODULES = (
     "LocalCCandidateUnique", "LocalCScanState", "LocalCHashQuery", "LocalCHashOwners",
     "LocalCHashBucket", "LocalCHashProjection", "LocalCBucketSlots", "LocalCBucketValues",
     "LocalCBucketFinish", "LocalCBucketExit", "LocalCLookupEntry", "LocalCLookupFinish",
+    "LocalCTableInitBytes", "LocalCTableInitArray", "LocalCTableInit",
+    "LocalCEntryLayout", "LocalCEntryTable", "LocalCEntryFrame", "LocalCEntryZero",
+    "LocalCInputWrite", "LocalCInputData", "LocalCInputHeader", "LocalCInputObject", "LocalCInput",
+    "LocalCRecordInput", "LocalCRecordFind", "LocalCRecordPrint", "LocalCRecord",
+    "LocalCPrepare", "LocalCPrepareWrite", "LocalCPrepareCapture", "LocalCPrepareFresh",
+    "LocalCPrepareRead", "LocalCPrepareCaller", "LocalCPrepareInitial", "LocalCPreparePair",
+    "LocalCPrepareEntry", "LocalCPrepareReport", "LocalCPrepareControls",
+    "LocalCEntryWrites", "LocalCEntryAppend", "LocalCEntryFirst",
 )
 LIVE = ("LocalCDirect", "LocalCDirectTests", "LocalCDirectSplice", "LocalCDirectTypes",
         "LocalCDirectProof", "LocalCDirectLookup", "LocalCDirectHeader", "LocalCDirectLayout",
         "LocalCDirectSearchText", "LocalCDirectDecision", "LocalCDirectSearch",
-        "LocalCDirectScan", "LocalCDirectBlock", "LocalCDirectExample", "LocalCDirectExact")
+        "LocalCDirectScan", "LocalCDirectBlock", "LocalCDirectExample", "LocalCDirectExact",
+        "LocalCDirectInputText", "LocalCDirectEnter", "LocalCDirectEnterFirst",
+        "LocalCDirectEnterAgain", "LocalCDirectEnterCases", "LocalCDirectEnterSeed",
+        "LocalCDirectEnterTable", "LocalCDirectEnterMiss")
 CC = ["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
       "-DCAPTURE_PAYLOADS", "-DCAPTURE_ARENA", "-DCAPTURE_ARENA_FIELDS", "-fsyntax-only"]
 STRICT = ["lean", "-DwarningAsError=true", "-DautoImplicit=false",
@@ -120,8 +131,9 @@ def check(history, env, controls=False):
             prove_module(directory, name, "", template(name), local)
             print(name, "passed Lean and leanchecker.", flush=True)
         subprocess.run([*CC, "-Iobserved", "layouts/table_cases.c"], cwd=directory, check=True)
-        print("Checked 42 sample types and sizes, the target layout and lookup offsets.", flush=True)
+        print("Checked 42 sample types and sizes, lookup offsets, and input and allocation layouts.", flush=True)
         if controls:
+            layout_control(directory)
             source_controls(local)
             mutations(directory, local)
 
@@ -129,6 +141,7 @@ def check(history, env, controls=False):
 # The altered unit must still compile. Each mutation names the exact source
 # theorem that must fail. An import or tool failure is never a rejection.
 SEARCH = LIVE.index("LocalCDirectSearchText")
+INPUT = LIVE.index("LocalCDirectInputText")
 CHANGES = (
     ("observed/transfer_observe.c", "p[i] >> 4", "p[i+1] >> 4", 0, "helper"),
     ("observed/transfer_observe.c", "buf[2*i+1]", "buf[2*i]", 0, "helper"),
@@ -159,6 +172,21 @@ CHANGES = (
     ("observed/table_cases.c", "lookup_candidate(at,", "lookup_candidate(at + 1,", SEARCH, "callerSource"),
     ("observed/table_cases.c", "while (at < c->len)", "while (at <= c->len)", SEARCH, "callerSource"),
     ("observed/table_cases.c", "size_t id, len, cap;", "size_t id, cap, len;", SEARCH, "ownerSource"),
+    ("plain/table_cases.c", "size_t size, id;", "size_t id, size;", INPUT, "setup"),
+    ("observed/table_cases.c", ".id = ++serial};", ".id = serial++};", INPUT, "alloc"),
+    ("plain/table_cases.c", "memcpy(b->ptr, b->original, n);",
+     "memcpy(b->ptr, b->original, n - 1);", INPUT, "input"),
+    ("observed/payload_observe.c", "v.cap == b->size", "v.cap <= b->size", INPUT, "owner"),
+    ("plain/arena_observe.c", "b->id, (uintptr_t)b->ptr, b->size",
+     "b->size, (uintptr_t)b->ptr, b->id", INPUT, "arena"),
+    ("plain/process.c", "v3 = (mk_vec_mk_s6){0};", "v3 = (mk_vec_mk_s6){ .len = 1 };",
+     INPUT, "constructor"),
+    ("observed/table_cases.c", "value = input(&incoming.value);",
+     "value = input(&incoming.key);", INPUT, "firstRow"),
+    ("plain/table_cases.c", "c->entries[c->len++] = incoming;",
+     "c->entries[c->len] = incoming;", INPUT, "appendTable"),
+    ("observed/process.c", "local_limit(28, ((*v0)).len, ((*v0)).cap, !!(((*v0)).len >=",
+     "local_limit(28, ((*v0)).len, ((*v0)).cap, !!(((*v0)).len >", INPUT, "appendProcess"),
 )
 
 
@@ -174,6 +202,22 @@ def rejected(folder, env, module, theorem):
             start <= int(line) < end and ("mismatch" in msg.lower() or "rfl" in msg)
             for line, msg in errors):
         raise ValueError(f"expected source mismatch in {module}.{theorem}\n{result.stdout[:600]}")
+
+
+def layout_control(directory):
+    """The size/ID swap compiles in the harness but must fail the independent ABI check."""
+    unit = (directory / "layouts/table_cases.c").read_text(encoding="ascii")
+    old = "size_t size, id;"
+    if unit.count(old) != 1:
+        raise ValueError("review Block layout control")
+    result = subprocess.run([*CC, "-Iobserved", "-x", "c", "-"], cwd=directory,
+                            input=unit.replace(old, "size_t id, size;"), text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if result.returncode != 1 or not any(
+            "error:" in line and "static assertion" in line and "registry fields" in line
+            for line in result.stdout.splitlines()):
+        raise ValueError(f"expected registry offset rejection\\n{result.stdout[:600]}")
+    print("Rejected swapped Block size and ID at the registry field assertion.", flush=True)
 
 
 def source_controls(env):
@@ -224,7 +268,7 @@ def mutations(directory, env):
             current = prepend(folder, env)
             # Re-elaborate file constants in the changed folder. Never reuse
             # the successful import for a changed original or observed unit.
-            if target not in (0, SEARCH) and unit.name in ("process.c", "table_cases.c"):
+            if target not in (0, SEARCH, INPUT) and unit.name in ("process.c", "table_cases.c"):
                 prove_module(folder, LIVE[0], "", template(LIVE[0]), current)
             file = LIVE[target] + ".lean"
             shutil.copyfile(directory / file, folder / file)

@@ -78,15 +78,21 @@ def check(export, release, lock, review=None):
     require(len(locked["obligation"]) == len(rows)
             and {o["id"]: o["goal"] for o in locked["obligation"]} ==
                 {k: v["goal_digest"] for k, v in rows.items()}, f"{name} goal lock differs")
-    selected = 0
+    selected = []
     for key, row in rows.items():
         require("test_reduction" not in row and "modular_goal_digest" not in row
                 and row["translation"] != "closed_test", f"Unexpected closed test reduction for {key}")
-        if row["evidence_profile"] == "makoto-linear/4-finite-contracts/1":
+        require(row["evidence_profile"] != "makoto-linear/4-finite-contracts/1",
+                f"Unexpected finite contract evidence for {key}")
+        if row["evidence_profile"] == "makoto-linear/4-contract-models/1":
             require(row["class"] == "assert" and row["translation"] == "direct",
-                    f"Unexpected finite contract preparation for {key}")
-            selected += 1
-    print(f"{name} matched {len(rows)} obligations, {selected} finite contract proofs, no assumptions or axioms")
+                    f"Unexpected model preparation for {key}")
+            selected.append(key)
+    # Bind the complete ordered model proof inventory, including newly covered calls.
+    model_ids = hashlib.sha256("".join(key + "\n" for key in selected).encode()).hexdigest()
+    require(len(selected) == pinned["model_proofs"] and model_ids == pinned["model_ids_sha256"],
+            f"Changed model proof inventory for {name} ({len(selected)} assertions)")
+    print(f"{name} matched {len(rows)} obligations, {len(selected)} contract model proofs, no assumptions or axioms")
     for path in (lock, release / f"{name}.ofuda", release / name):
         print(hashlib.sha256(path.read_bytes()).hexdigest(), path.name)
 

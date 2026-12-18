@@ -16,4 +16,4 @@ pub mod samples;
 pub mod validate;
 
 pub use pretty::pretty;
-pub use validate::{validate, validate_partial};
+pub use validate::{validate, validate_02, validate_partial};

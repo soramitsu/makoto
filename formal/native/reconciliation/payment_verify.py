@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Verify payment-first or residual credit against the same matched Rust control.
+"""Verify payment-first, residual credit or kind-first loads against the same matched Rust control.
 
 The timing reader intentionally retains misses. Use --require-faster for
 a separate performance gate. Only the explicitly supplied tools are run.
 For the residual build, keep --previous at niuepay-valid-first-rust and
 add --residual --candidate niuepay-residual. Supply --payment-first
 niuepay-payment-first to compare both complete linked text sections too.
+Use --leading niuepay-residual with --candidate niuepay-leading to
+verify the two reordered loads against the complete residual links.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -16,20 +18,22 @@ import struct
 from tempfile import TemporaryDirectory
 
 if __package__:
-    from . import adaptive_verify as base, adaptive_core, adaptive_induction, adaptive_lrat
+    from . import adaptive_verify as base, adaptive_core, adaptive_induction, adaptive_lrat, linked_verify
 else:
     import adaptive_verify as base
     import adaptive_core
     import adaptive_induction
     import adaptive_lrat
+    import linked_verify
 
 caller, arm, require = base.caller, base.arm, base.require
 payment = base.payment_first
 matched = payment.matched
-PAYMENT, RESIDUAL = "payment-first", "residual"
+PAYMENT, RESIDUAL, LEADING = "payment-first", "residual", "leading"
 IMAGES = {
     "valid-first": "66c8101b727a4b7c2696a4d4f27c14a17133cac3e0dd6b78a695c1bcb0844303",
     PAYMENT: "c8f6282e768df4bd882f6a4e731da33c35c91eb9bc7d10c7dda39440c43b484a",
+    LEADING: "1af12549c15987e8699567d90da69272d536b8147b5d218d3bf3c595a27182de",
     RESIDUAL: "95b44405fb4e0f9735f84edc117db80cd1b84f77005cae5baf7a0cfaba27b74c",
 }
 
@@ -62,7 +66,18 @@ def residual_edits(before, after, offset):
     return {"batch_words": words, "changed_bytes": len(changes)}
 
 
-def compare_payment(previous, candidate):
+def leading_edits(before, after, offset):
+    """Compare the entire text, requiring the exact ordered pair of loads."""
+    require(0 <= offset <= len(before) - 989*4 and offset % 4 == 0, "unexpected batch extent")
+    start = offset + 761*4
+    # LDR X11,[X23,X8,LSL #3] and LDRB W3,[X13,X8]
+    count, kind = struct.pack("<I", 0xf8687aeb), struct.pack("<I", 0x386869a3)
+    require(before[start:start+8] == count + kind, "unexpected original loads")
+    require(after == before[:start] + kind + count + before[start+8:], "unexpected linked text edits")
+    return {"batch_words": [761, 762], "changed_bytes": sum(a != b for a, b in zip(count, kind))*2}
+
+
+def compare_payment(previous, candidate, *, leading=False):
     """Bind each text comparison to the two measured links without using timings."""
     reports = {}
     for kind in ("slices", "chain"):
@@ -76,11 +91,16 @@ def compare_payment(previous, candidate):
             require(sha256(text).hexdigest() == build.text[kind], "different measured instructions")
             return image, text, image.symbol(arm.SYMBOL)[0]
 
-        before, old, start = read(previous, PAYMENT, payment.BUILD)
-        after, new, dest = read(candidate, RESIDUAL, base.residual.BUILD)
+        if leading:
+            before, old, start = read(previous, RESIDUAL, base.residual.BUILD)
+            after, new, dest = read(candidate, LEADING, base.leading.BUILD)
+        else:
+            before, old, start = read(previous, PAYMENT, payment.BUILD)
+            after, new, dest = read(candidate, RESIDUAL, base.residual.BUILD)
         require(before.text == after.text and start == dest, "changed code layout")
         require(rust_words(before) == rust_words(after), "Rust loop differs from payment-first")
-        report = residual_edits(old, new, start - before.text.addr)
+        edits = leading_edits if leading else residual_edits
+        report = edits(old, new, start - before.text.addr)
         reports[kind] = dict(report, rust_sha256=payment.BUILD.rust[kind])
     return reports
 
@@ -106,31 +126,52 @@ def caller_report(study, previous, old, candidate, new, lean_bin, name=PAYMENT):
             "lean": caller.replay(caller.lean_source(family), lean_bin)}
 
 
+def bind_call(proof, name, release, row, symbolic, lrat):
+    """The certificate, cut interpreter and path checks must describe the same call."""
+    coverage = proof["coverage"]
+    words = sum(coverage[k] for k in ("scalar", "sample", "pointer_frame_and_abi"))
+    require(proof["variant"] == name and words == symbolic["instructions"] == 989 and
+            proof["batch"] == symbolic["sha256"] == lrat["body"] and
+            proof["ofuda"] == release["ofuda"] == row["ofuda"], "unbound call proof")
+
+
 def audit(machine, study, previous, candidate, delta_archive, tools, lean_bin, *,
-          residual=False, payment_first=None):
+          residual=False, payment_first=None, leading=None, direct=None, solver_timeout=60):
+    require(type(solver_timeout) is int and 0 < solver_timeout <= 3600, "invalid solver timeout")
+    require(direct is None or residual or leading is not None, "no direct proof for payment-first")
+    require(leading is None or not residual, "select a single build")
     require(residual or payment_first is None, "--payment-first requires --residual")
     require(base.room_chain.files(tools, base.TOOLS) == base.TOOLS, "need trusted frozen compilers")
     name, build = (RESIDUAL, base.residual.BUILD) if residual else (PAYMENT, payment.BUILD)
+    if leading is not None:
+        name, build = LEADING, base.leading.BUILD
     root = machine / name
     seen = set()
     old = matched.replay(previous, seen=seen)
     new = matched.replay(candidate, build, seen=seen)
     result = {"timing": new, "previous": old, "release": base.release(root, name)}
-    if residual:
-        result["goals_from"] = {"build": PAYMENT, "ofuda": base.release(machine / PAYMENT, PAYMENT)["ofuda"]}
-    result["goals"] = base.goals(machine, PAYMENT if residual else "valid-first", name)
+    prior = {LEADING: RESIDUAL, RESIDUAL: PAYMENT, PAYMENT: "valid-first"}[name]
+    if prior != "valid-first":
+        result["goals_from"] = {"build": prior, "ofuda": base.release(machine / prior, prior)["ofuda"]}
+    result["goals"] = base.goals(machine, prior, name)
+    if leading is not None:
+        result["residual_comparison"] = compare_payment(leading, candidate, leading=True)
     if payment_first is not None:
         result["payment_first_comparison"] = compare_payment(payment_first, candidate)
     with TemporaryDirectory(prefix="payment-proof-") as tmp, ThreadPoolExecutor(3) as pool:
-        induction = pool.submit(adaptive_induction.build, delta_archive, Path(tmp) / "proof", lean_bin)
+        if direct is None:
+            induction = pool.submit(adaptive_induction.build, delta_archive, Path(tmp) / "proof", lean_bin)
+        else:
+            induction = pool.submit(linked_verify.build, machine, delta_archive, candidate / "chain/measure",
+                                    direct, lean_bin, leading=name == LEADING)
         calling = pool.submit(caller_report, study, previous, old, candidate, new, lean_bin, name)
         replay = pool.submit(base.verify.replay, root.resolve(), tools.resolve(), Path(tmp), {})
         program = arm.linked(candidate / "chain/measure")
-        report = base.adaptive_proof.verify_body(program)
+        report = base.adaptive_proof.verify_body(program, timeout_ms=solver_timeout * 1000)
         require(report["sha256"] == new["batch"] and report["frame_bytes"] == 544,
                 "wrong batch binding")
         result["batch"] = report
-        result["controls"] = base.adaptive_proof.controls(program)
+        result["controls"] = base.adaptive_proof.controls(program, timeout_ms=solver_timeout * 1000)
         result["core_row"] = adaptive_core.audit(machine, root / "core-rows", mutations=True,
                                                  names=(name,))[name]
         result["lrat"] = adaptive_lrat.audit(program, root / "lrat", mutations=True)
@@ -139,6 +180,9 @@ def audit(machine, study, previous, candidate, delta_archive, tools, lean_bin, *
         result["caller"] = calling.result()
         result["replay"] = replay.result()
         result["induction"] = induction.result()
+        if direct is not None:
+            bind_call(result["induction"], name, result["release"], result["core_row"],
+                      report, result["lrat"])
         result["shared_core"] = base.shared_core(machine, delta_archive,
                                                   result["induction"]["delta_core"], (name,))
         result["links"] = {}
@@ -155,12 +199,21 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("machine", "study", "previous", "candidate", "delta-archive", "tools", "lean-bin"):
         parser.add_argument("--" + key, type=Path, required=True)
-    parser.add_argument("--residual", action="store_true", help="verify the residual-credit build")
+    variant = parser.add_mutually_exclusive_group()
+    variant.add_argument("--leading", type=Path, metavar="RESIDUAL",
+                         help="verify kind-first loads against both residual links")
+    variant.add_argument("--residual", action="store_true", help="verify the residual-credit build")
     parser.add_argument("--payment-first", type=Path, help="compare both links with this payment-first archive")
+    parser.add_argument("--solver-timeout", type=int, default=60, metavar="SECONDS",
+                        help="wall time for each Z3 query (1 to 3600, default 60)")
+    parser.add_argument("--direct", type=Path, metavar="OUTPUT",
+                        help="also rebuild the linked Lean call proof in a fresh directory")
     parser.add_argument("--require-faster", action="store_true")
     args = vars(parser.parse_args())
     if args["payment_first"] and not args["residual"]:
         parser.error("--payment-first requires --residual")
+    if args["direct"] and not (args["residual"] or args["leading"]):
+        parser.error("--direct needs --residual or --leading")
     gate = args.pop("require_faster")
     result = audit(**args)
     print(json.dumps(result, sort_keys=True, indent=2))

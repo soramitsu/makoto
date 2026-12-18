@@ -10,6 +10,32 @@ certificates below describe the profile-3 corpus. For either profile, the
 Rust statement generator and the link from each regenerated goal to the
 original source remain separate obligations.
 
+## Pure contract models under profile 4
+
+[Pure contract models](../kotowari/A3-native-linear.md#pure-contract-models)
+bind an algorithm for all admissible arguments, including its mutable
+post-state. The reference for each linked function is the executable
+definition in the previous checked release. The [pins](../libraries/studies/host-callers/contracts/models.tsv)
+are fixed source inputs. Verification reconstructs the complete graph and
+compares its digest before using any instance.
+
+This interpretation trusts the [graph encoder](../crates/makoto-core/src/contract_model.rs),
+the Core digest domain and collision resistance, in addition to the
+interpreter and projection assumptions below. The encoder must preserve
+the meaning of each reachable operation, constant, type and write,
+including aliasing and recursive edges. Its renumbering and erasure need
+an independent semantics-preservation proof. Matching pins say nothing
+about conformance to an external specification or the correctness of
+a different algorithm. The independent receipt reader checks selector
+routing and wire data. It does not prove the encoder or transfer sound.
+
+The compiler applies the relation at concrete calls in eligible tests.
+An unsupported application leaves the original obligations for other
+proof rules. No evidence supplies the caller state, model graph or
+expected value of an assertion. The arithmetic checker is unchanged.
+[Source replay and ARM64 qualification](arm64-qualification-inventory.md)
+have distinct trust boundaries.
+
 ## Finite contracts under profile 4
 
 [Finite equations](../kotowari/A3-native-linear.md#finite-function-contracts)
@@ -1908,25 +1934,82 @@ owner field is still open. Logged predicates use the truth-first order
 above. The block assumes separate suitably placed locals, an initially
 closed lookup stream, empty lookup contents on the first row, and
 successful private opens, writes and close. File effects are logical.
-It does not prove descriptor lifecycle or library error behavior, derive
-the entry conditions from earlier calls, or give a general C parser.
+Descriptor lifecycle, library error behavior and a general C parser
+remain open.
 
 The [closed example](../formal/lean/audit/NativeProof/LocalCDirectExample.lean.inc)
 checks that these premises hold together on a two-entry chain.
 Its second key aliases the query. Making only the first candidate
 byte uninitialized rules out readiness for that candidate call.
 
+**Constructing the first lookup.** The
+[first-command theorem](../formal/lean/audit/NativeProof/LocalCDirectEnterFirst.lean.inc)
+starts before `mk_fn21` on the System path with payload and arena
+capture enabled. The [source equations](../formal/lean/audit/NativeProof/LocalCDirectInputText.lean.inc)
+read the corresponding slices of both harnesses, both generated programs
+and their payload and arena helpers. These equations pin the text.
+The interpretation of each production as an evaluation tree is still
+handwritten. The proof takes successful numeric conversions as values,
+including byte lists of length at most eight. It assumes an entered row
+of a batch of at most 35, a binary insert flag, a refusal index at most
+two and no scanned value for a removal.
+
+The [initial memory](../formal/lean/audit/NativeProof/LocalCPrepareInitial.lean.inc)
+gives the static owners, registry and counters their initial zeros,
+provides writable automatic storage and reserves two free eight-byte
+ranges at logical addresses 8192 and 8200. The table can be uninitialized.
+The [constructor](../formal/lean/audit/NativeProof/LocalCTableInit.lean.inc)
+derives its 96 zero bytes in 13 retained operations for every permutation
+of the four vector reads. The [input path](../formal/lean/audit/NativeProof/LocalCPrepareRead.lean.inc)
+checks `inside`, takes the empty branch or executes a successful
+`calloc` grant, registers the block, records an arena event, fills
+`original`, copies the bytes and stores the ID and vector. The block and
+event stores cover named fields. This projection chooses one order for
+the event initializer and models nonescaping scalar temporaries by value.
+
+The [two inputs](../formal/lean/audit/NativeProof/LocalCPreparePair.lean.inc)
+leave the key intact across allocation of the value. Even on removal,
+[record_inputs](../formal/lean/audit/NativeProof/LocalCRecord.lean.inc)
+reads the value argument. The modeled registry search reloads `live`
+and both size tests read the block. The two stderr submissions preserve
+the public file relation and leave the private lookup file untouched.
+[Admission](../formal/lean/audit/NativeProof/LocalCPrepareEntry.lean.inc)
+derives the row, allocation tick and `inside` value from memory.
+The transfer stream's closed state and the lookup stream protocol
+are supplied separately. For each supported schedule and policy,
+[composition](../formal/lean/audit/NativeProof/LocalCDirectEnter.lean.inc)
+constructs both completed runs. Determinism gives both directions of
+preservation for every completed evaluation, including all retained
+events, equal final byte maps and matching public files after flushing.
+
+**Populated buckets.** The [table invariant](../formal/lean/audit/NativeProof/LocalCEntryTable.lean.inc)
+relates lengths and capacities in all four buckets to their owners.
+It requires readable descriptors and bytes only for live keys.
+The [preservation proof](../formal/lean/audit/NativeProof/LocalCEntryFrame.lean.inc)
+places those residents beyond the input grants. A full bucket above
+capacity four permits insertion only on a hit. The
+[result](../formal/lean/audit/NativeProof/LocalCDirectEnterTable.lean.inc)
+identifies the unique first match or end position in the table before
+input construction. The [first append](../formal/lean/audit/NativeProof/LocalCEntryFirst.lean.inc)
+establishes the invariant from zero headers by executing selected
+table and owner writes. It assumes a successful branch, an allocated
+destination, a resident payload and evaluated operands including the
+value and owner bytes. The following query uses a fresh input registry
+and first-row clock. This isolates the effects of those writes. A real
+second row must carry forward the live allocation identities, events,
+drops, streams and generated call effects.
+
 **Open conditions.** The proofs assume defined subobject lifetimes,
 valid pointer representations and provenance, alignment, active union
 members, valid `restrict` use, initialized demanded bytes and stable
-ordinary storage. Clock and allocator choices, private scratch and
+ordinary storage. Remaining clock and allocator choices, private scratch and
 stream isolation, descriptor identity, space for the journal and
 successful underlying I/O are environmental inputs. The fixtures
 assume callers cannot observe changes to resource availability,
 buffering or `errno`. General C interleavings, composition across all
 statements, allocation and release implementations, the remaining
 literal edits, compiler preservation and arbitrary histories remain open.
-See the [reproduction and coverage](native-proof-tasks.md#direct-c-insertion-and-safety-on-december-17).
+See the [reproduction and coverage](native-proof-tasks.md#constructing-lookup-inputs-on-december-18).
 
 ### Store reads and allocation failures
 

@@ -23,6 +23,7 @@ else:
 
 import adaptive
 import adaptive_checks
+import leading
 import local_ref
 import mixes
 import payment_first
@@ -52,7 +53,11 @@ BUILDS = {
 
 
 def release(root, name):
-    if name == "residual":
+    if name == "leading":
+        receipt = "ed19f4e9faecd00db3260c2444783776b0add1916c77b5c42f447fbcd0148058"
+        lock = "3b1ad5e54cc366d79955c3cd1b12a3c3146f14007aa98065f6ea0013415aedc5"
+        total, unit, sources = 1756, leading.BUILD.source, leading.SOURCES
+    elif name == "residual":
         receipt = "f6d09a431fbf695d56bc74c886f9ed31c29471b4e66ef66a640fdc51cba29537"
         lock = "737b7ea206f67972a99ddee1dc568d545a851a603754d9081b442aee473aa420"
         total, unit, sources = 1756, residual.BUILD.source, residual.SOURCES

@@ -645,16 +645,23 @@ pub(crate) fn lower_fn(env: &mut Env, idx: usize) -> R<(Func, FnFacts)> {
     let params: Vec<Param> = sig.params.iter().enumerate().map(|(k, p)| Param { local: LocalId(k as u32), mode: p.mode }).collect();
     let mut contract_cases = Vec::new();
     for a in &head_src.item.attrs {
+        let model = a.name.name == "contract_model";
+        if model && (sig.test || !sig.effects.is_empty() || sig.params.iter().any(|p| p.mode == ParamMode::Ghost)) {
+            icx.env.err(makoto_syntax::codes::BAD_ATTRIBUTE, a.span,
+                "a contract model requires a function without declared effects, ghost parameters or `#[test]`");
+            return Err(());
+        }
         for case in &a.cases {
             let Ok(text) = std::str::from_utf8(&case.bytes) else {
                 icx.env.err(codes::IMPL_SIGNATURE_MISMATCH, a.span, "contract cases require text");
                 return Err(());
             };
-            contract_cases.push(text.to_string());
+            // Only the model attribute can introduce this reserved Core marker.
+            contract_cases.push(if model { format!("model:{text}") } else { text.to_string() });
         }
     }
     if head.body.is_none() && imp_src.item.attrs.iter().any(|a| !a.cases.is_empty()) {
-        icx.env.err(codes::IMPL_SIGNATURE_MISMATCH, imp_src.item.span, "put contract cases on the function declaration");
+        icx.env.err(codes::IMPL_SIGNATURE_MISMATCH, imp_src.item.span, "put contract cases or a contract model on the function declaration");
         return Err(());
     }
     let func = Func {

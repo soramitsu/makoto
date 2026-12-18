@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Optional concrete cross-check of four linked Darwin ARM64 batches.
+"""Optional concrete cross-check of five linked Darwin ARM64 batches.
 
 Run from the repository root in a Python 3.12 virtual environment.
 
@@ -36,6 +36,8 @@ BUILDS = {
                     "c5933ac35ad5e54bf46adfb3937af27d4b5ddf22109d44f1760ce740cedd1644", 544),
     "payment-first": ("niuepay-payment-first/chain",
                       "7ad0eb7915a529374aa2e46547edee2d56fe479d8a5eeaac6c41d181a68e15ef", 544),
+    "leading": ("niuepay-leading/chain",
+                "9baf39932e17a3bc5dd23e142d7857de4ec81f5c544c26f7792f59b8c6a367e1", 544),
     "residual": ("niuepay-residual/chain",
                  "6ed1ba9ee33c19c0bc461e68286f27493caf2a75333586ff72831f9a99062c59", 544),
 }
@@ -96,18 +98,27 @@ class Batch:
         for top in COLUMNS:
             cpu.mem_map(top - 65536*8, 65536*8, uc.UC_PROT_READ)
 
+        writes = self.writes = []
+
         def check_store(machine, access, address, size, value, data):
             require(SP-frame <= address <= SP-size or LEDGER <= address <= LEDGER+96-size,
                     f"write outside frame or ledger at {address:#x}")
 
+            if LEDGER <= address:
+                writes.extend(range(address, address + size))
+
         cpu.hook_add(uc.UC_HOOK_MEM_WRITE, check_store)
 
-    def check(self, opening, rows, lengths=None):
+    def check(self, opening, rows, lengths=None, *, resume=False, trace=False):
         cpu = self.cpu
         if lengths is None:
             lengths = [len(rows)]*8
         expected, count, code = oracle(opening, rows, lengths)
-        cpu.mem_write(LEDGER, pack(opening))
+        if resume:
+            require(cpu.mem_read(LEDGER, 96) == pack(opening), "lost previous ledger")
+        else:
+            cpu.mem_write(LEDGER, pack(opening))
+        self.writes.clear()
         for j, length in enumerate(lengths):
             # The first byte past the column is unmapped, even for empty inputs.
             base = COLUMNS[j] - length*(1 if j in (0, 7) else 8)
@@ -133,7 +144,43 @@ class Batch:
         require(read(X[0]) == count, "wrong cursor")
         require(read(X[1]) & 255 == code, "wrong status")
         require(cpu.mem_read(LEDGER, 96) == pack(expected), "wrong totals")
+        if trace:
+            expected_writes = [] if code == 7 else list(range(LEDGER, LEDGER + 96))
+            require(self.writes == expected_writes, "wrong ledger write trace")
         return code
+
+
+def chains(batch):
+    """Retain the previous machine's ledger bytes across four separate chains."""
+    pay = (1, 10, 10, 0, 1, 1, 10, 11)
+    fee = (0, 30, 20, 10, 0, 0, 0, 4)
+    mismatch = (*pay[:6], 11, 11)
+    mixed = [pay, fee] * 512
+    # Exactly enough counter space for the first two calls. The final
+    # 514 payments then enter the checked path and stop at index 512.
+    counter = [*ZERO[:7], MAX - 1025, *ZERO[8:]]
+    carry = [*ZERO[:10], MAX, MAX - 20]
+    results = []
+    for opening, chunks, stop in [
+        (ZERO, [[], [fee], mixed, [pay], []], 0),
+        (ZERO, [mixed, [pay, fee], [fee, mismatch, pay]], 3),
+        (counter, [[pay], mixed, [pay] * 514], 4),
+        (carry, [[pay], [fee, pay, pay]], 5),
+    ]:
+        totals, accepted = opening, 0
+        for j, part in enumerate(chunks):
+            code = batch.check(totals, part, resume=j > 0, trace=True)
+            accepted += batch.cpu.reg_read(X[0])
+            # The oracle runs independently. No oracle bytes are written
+            # into the ledger between calls, including empty batches.
+            totals = oracle(totals, part, [len(part)] * 8)[0]
+            if code:
+                break
+        rows = [row for part in chunks for row in part]
+        require(code == stop and (totals, accepted, code) == oracle(opening, rows, [len(rows)] * 8),
+                "chain differs from unchunked rows")
+        results.append({"accepted": accepted, "status": code})
+    return results
 
 
 def cases():
@@ -184,25 +231,30 @@ def cases():
                         yield [opening[0], opening[1]+1, *opening[2:]], edited
 
 
-def controls(raw, frame):
+def controls(raw, frame, *, trace=False):
     """Change extracted words after the identity check. Require a specific failure."""
     rejected = []
     payment = (ZERO, [(1, 2, 2, 0, 7, 7, 2, 11)])
     malformed = (ZERO, [], [65536]*8)
-    for pc, original, changed, inputs, reason in [
+    edits = [
         (3, 0x528000e1, 0x52800001, malformed, "wrong status"),  # MOV W1, #0
         (-15, 0xa904b80a, 0xa904b81f, payment, "wrong totals"),  # STP XZR, X14, [X0, #72]
         (-2, 0xaa0803e0, 0xd2800000, payment, "wrong cursor"),  # MOV X0, #0
         (-2, 0xaa0803e0, 0xd2800013, payment, "x19 changed"),  # MOV X19, #0
         (-2, 0xaa0803e0, 0xf9003008, payment,  # STR X8, [X0, #96]
          f"write outside frame or ledger at {LEDGER+96:#x}"),
-    ]:
-        Batch(raw, frame).check(*inputs)
+    ]
+    if trace:
+        # STR XZR,[X0] in place of MOV X9,X1 writes back the existing zero
+        # on this early refusal. Only a write trace detects the change.
+        edits.append((0, 0xaa0103e9, 0xf900001f, malformed, "wrong ledger write trace"))
+    for pc, original, changed, inputs, reason in edits:
+        Batch(raw, frame).check(*inputs, trace=trace)
         edited = bytearray(raw)
         require(struct.unpack_from("<I", edited, pc*4)[0] == original, "unexpected control site")
         struct.pack_into("<I", edited, pc*4, changed)
         try:
-            Batch(bytes(edited), frame).check(*inputs)
+            Batch(bytes(edited), frame).check(*inputs, trace=trace)
         except ValueError as exc:
             require(str(exc) == reason, f"unexpected control failure: {exc}")
             rejected.append(reason)
@@ -217,16 +269,19 @@ def audit(root, mutations):
         raw = linked(root / directory / "measure")
         require(sha256(raw).hexdigest() == digest, f"different {name} instructions")
         batch = Batch(raw, frame)
+        trace = name in ("residual", "leading")
         statuses = Counter()
         for number, inputs in enumerate(cases()):
             try:
-                statuses[batch.check(*inputs)] += 1
+                statuses[batch.check(*inputs, trace=trace)] += 1
             except (ValueError, uc.UcError) as exc:
                 raise ValueError(f"{name} case {number}: {exc}") from exc
         require(set(statuses) == set(range(8)), "missing return code")
         reports[name] = {"cases": statuses.total(), "statuses": statuses, "body": digest}
+        if trace:
+            reports[name]["chains"] = chains(batch)
         if mutations:
-            reports[name]["rejected"] = controls(raw, frame)
+            reports[name]["rejected"] = controls(raw, frame, trace=trace)
     return {"unicorn": uc.__version__, "seed": SEED, "builds": reports}
 
 

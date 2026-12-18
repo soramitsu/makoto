@@ -113,7 +113,7 @@ pub(crate) fn enumerate_validated_with(p: &Program, rules: Rules) -> R<Obligatio
     let _bounds = crate::render::SliceBounds::enter(p, rules);
     let cases = if let Some(f) = p.fns.iter().find(|f| !f.contract_cases.is_empty()) {
         if rules != Rules::V2 {
-            return Err(Diagnostic::error(names::U_CONTRACT_CASE, f.span, "finite contract cases require rules 2"));
+            return Err(Diagnostic::error(names::U_CONTRACT_CASE, f.span, "contract cases and models require rules 2"));
         }
         Some(makoto_interp::CheckedCases::check(p)
             .map_err(|(span, err)| Diagnostic::error(names::U_CONTRACT_CASE, span, err))?)

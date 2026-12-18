@@ -82,7 +82,11 @@ def main(prepare_package=prepare, build=BUILD, description=__doc__):
     p.add_argument("--base", type=Path, help="delta archive for prepare, valid-first for measure")
     p.add_argument("--kernel", type=Path, help="C file emitted from the selected release")
     p.add_argument("--repeat-archive", type=Path, help="second study for joint replay")
+    p.add_argument("--require-faster", action="store_true",
+                   help="exit 2 if any elapsed block misses, including the repeat archive")
     args = p.parse_args()
+    if args.prepare and args.require_faster:
+        p.error("--require-faster needs a measurement or replay")
     if bool(args.base) != bool(args.prepare or args.measure) or bool(args.kernel) != bool(args.measure):
         p.error("use --prepare with --base, --measure with --base and --kernel, or --replay alone")
     if args.repeat_archive and not args.replay:
@@ -95,7 +99,7 @@ def main(prepare_package=prepare, build=BUILD, description=__doc__):
     result = (compare(args.replay, args.repeat_archive, build) if args.repeat_archive
               else matched.replay(args.measure or args.replay, build))
     print(json.dumps(result, indent=2))
-    if args.measure and result["wall_passes"] != result["unique_blocks"]:
+    if (args.measure or args.require_faster) and result["wall_passes"] != result["unique_blocks"]:
         raise SystemExit(2)
 
 

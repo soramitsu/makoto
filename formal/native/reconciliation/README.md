@@ -9,6 +9,113 @@ The archived run used the frozen `7f2d9dfc…24417d4a` compiler, Apple Clang
 21.0.0 and Rust 1.97.1. A compiler that emits a different loop may require
 a new decoder, register invariant or proof.
 
+## Kind-first loads and byte-level calls
+
+The [load schedule](../../../crates/makoto-cgen/benchmarks/reconciliation/leading.md)
+changes two instructions. The matched Rust control and all other text
+bytes stay fixed. `--leading` selects the separate release, caller grammar
+and linked identity. The grammar generates the new order with its own
+bound tokens and call operands. All four row expressions must still
+equal the corresponding residual expressions before the row proof can
+be shared. Results for one release cannot identify the other.
+
+The [call audit](linked_verify.py) starts by replaying the projected
+proof below. Its additional checks cover the following parts of the call.
+
+* [SIMD execution](SelectorISA.lean) interprets words 171 through 748.
+  Lean checks the load indices, widths, initialized registers and local
+  spills, then proves that the returned X8 equals the reduction over
+  the 256 adjacent pairs. The input window contains 257 bytes. The
+  [controls](selector_isa.py) include a one-transition sample, two valid
+  instruction edits that lose the transition and six rejected operations.
+* The [scalar graph](residual_physical.py) covers the other 411 words.
+  [Addressed execution](ResidualPhysicalAgreement.lean) tracks the
+  descriptor and data bases, cursor, stack slots, output words and
+  preserved registers in one representation. At each loop head the
+  active cells must resume with the right values. Dead cells are
+  unavailable until initialized. The vector block consumes the kind
+  base in X13, returns the proved count in X8 and kills vector
+  temporaries and the first 320 bytes of private stack scratch.
+* The [argument decoder](ResidualArguments.lean) reads pointers from
+  X1 through X7 and the incoming stack slot. Each descriptor supplies
+  a data pointer and a length. The [placement proof](ResidualLocations.lean)
+  derives the slot bounds from that same layout. X0 identifies the
+  96-byte ledger. A [store trace](ResidualStoresTrace.lean) takes
+  the values from the registers before each STR or STP. The
+  [publication proof](ResidualStores.lean) rules out output writes
+  on a backedge or shape refusal and checks all twelve ordered words
+  on a valid terminal path. It includes little-endian readback.
+* The [call theorem](ResidualCall.lean) equates the addressed result,
+  the traced result and typed Core, including failures. It preserves
+  the descriptors and readable slices. The [chain theorem](ResidualChain.lean)
+  carries the ledger bytes into each subsequent call. For well-shaped
+  chunks it gives the same accepted count, status and totals as a
+  single scan. The caller supplies the non-ledger bytes at each call.
+  The chain count in this theorem is a natural number.
+
+The proof uses specialized instruction semantics, register provenance
+and separate synchronized observations of the computation and stores.
+It models sequential caller-visible memory. The decoder requires
+readable descriptors and an opening ledger even if an early return
+skips some reads. Column contents are needed only for a valid shape.
+All writes require appropriate separation. The proof allows a private
+stack of 544 bytes, aligned and disjoint from live inputs and output.
+It does not preserve scratch bytes, model a racing reader, guarantee
+fault behavior, or establish an exact memory-access trace. The Core
+and Mach-O readers, graph construction, semantics and external ABI
+are trusted. The measured caller, release and relinks have additional
+checks outside this Lean theorem.
+
+### Reproduction
+
+Use the [residual prerequisites](#run-the-residual-checks) and a fresh
+output directory. The first command runs the call and chain proofs.
+The second adds the measured caller, release replay, locked rebuild,
+both relinks, path certificates and comparison with the residual image.
+It rebuilds the call proofs when `--direct` is supplied. The output
+includes dependency reports and explicit assumptions in `linked.json`.
+For the kind-first build, Lean and leanchecker checked 65 modules with
+186 reports. The separate measured caller has 22 reports. Both timed
+links reproduced all 16 mapped sections. The rebuilt files have their
+own UUIDs and signatures.
+
+```sh
+e=target/services-02
+d=formal/native/reconciliation
+machine="$e/niuepay-machine"
+archive="$e/7f2d9dfc-delta-arm/validation"
+run="$e/niuepay-leading"
+work=$(mktemp -d)
+"$py" -OB "$d/linked_verify.py" --leading --machine "$machine" --archive "$archive" \
+  --image "$run/chain/measure" --lean-bin "$LEAN_BIN" --output "$work/proof"
+"$py" -OB "$d/payment_verify.py" --leading "$e/niuepay-residual" --machine "$machine" \
+  --previous "$e/niuepay-valid-first-rust" --study "$e/niuepay-range-checks" \
+  --candidate "$run" --delta-archive "$archive" --tools "$TOOLS" \
+  --lean-bin "$LEAN_BIN" --direct "$work/full" --solver-timeout 600
+```
+
+The longer per-query deadline accommodates a busy host. The default
+is 60 seconds. An unknown or timed-out result fails verification.
+The 60 regenerated DIMACS formulas match the residual formulas.
+To check the earlier witnesses independently against this new image,
+or to regenerate the fast row certificate, run
+
+```sh
+"$py" -OB "$d/adaptive_lrat.py" --image "$run/chain/measure" --mutations \
+  --replay "$machine/residual/lrat"
+"$py" -OB "$d/adaptive_core.py" --machine "$machine" --leading --mutations \
+  --produce "$work/core-rows" --cadical "$LEAN_BIN/cadical"
+```
+
+The first command reconstructs all input formulas and replays each
+RUP derivation. The verifier does not rely on a solver timeout, a
+solver verdict alone or a claim that old certificates are reusable.
+For clean production use `--produce "$work/lrat" --cadical "$LEAN_BIN/cadical"`
+in place of `--replay "$machine/residual/lrat"`. The linked audit
+expects the checked directories beneath `$machine/leading`. The
+[benchmark reader](../../../crates/makoto-cgen/benchmarks/reconciliation/leading.md#reproduce-the-study)
+provides a separate combined speed gate.
+
 ## Residual credit
 
 The [residual kernel](../../../crates/makoto-cgen/benchmarks/reconciliation/residual.md)
@@ -41,8 +148,8 @@ the selector argument and the remaining count at the credit call.
 The projected row expressions include checked arithmetic and early
 returns. Lean establishes the five headroom conditions at every reached
 fast call and verifies the row laws. The source check also replays the
-independent fast-row refutations. Only residual has the combined linked
-proof here.
+independent fast-row refutations. The kind-first variant adds its own
+caller grammar to these checks.
 
 ### Run the residual checks
 
@@ -88,11 +195,15 @@ In a separate Python 3.12 environment with `unicorn==2.1.4`, run
 `python -OB formal/native/reconciliation/adaptive_emulator.py --evidence target/services-02 --mutations`.
 It maps the linked instructions, allocates guarded storage and compares
 all eight result codes, the cursor, totals, writes and saved registers
-against a separate integer implementation.
+against a separate integer implementation. For the two 989-word
+residual-credit schedules it also checks the order and extent of ledger
+writes, including shape refusals. Four chains keep the actual machine
+ledger in memory between calls. A mutation that rewrites zero with zero
+on a malformed batch must be detected even though the final bytes match.
 
 ### Scope
 
-Lean checks these specialized projections. Extracting the release Core
+For `residual_verify.py` alone, Lean checks the specialized projections. Extracting the release Core
 and Mach-O words, selecting packed lanes, the modeled instruction
 semantics and the correspondence between physical state and the live
 values at cuts remain trusted. The frame and byte proofs are separate

@@ -40,6 +40,30 @@ def ownerChecks : File := [
   "_Static_assert(offsetof(mk_vec_uint8_t, ptr) == 0 && offsetof(mk_vec_uint8_t, len) == 8 && offsetof(mk_vec_uint8_t, cap) == 16, \"key fields\");",
   "_Static_assert(MAX_CHAIN == 8 && MAX_BYTES == 8, \"lookup bounds\");"]
 
+-- Additional objects touched before lookup_begin. Block and ArenaEvent
+-- have padding on this target. These checks locate their fields without
+-- assigning a value to any padding or to the representation of null.
+def inputChecks : File := [
+  "_Static_assert(ROWS == 35 && LIMIT == 80, \"input limits\");",
+  "_Static_assert(sizeof(uint64_t) == 8 && sizeof(uint8_t *) == 8 && sizeof(mk_s6 *) == 8, \"input widths\");",
+  "_Static_assert(_Alignof(size_t) == 8 && _Alignof(void *) == 8 && _Alignof(int) == 4, \"input alignment\");",
+  "_Static_assert(sizeof(mk_a4_mk_vec_mk_s6) == 96 && _Alignof(mk_a4_mk_vec_mk_s6) == 8, \"bucket array\");",
+  "_Static_assert(offsetof(mk_a4_mk_vec_mk_s6, data) == 0 && sizeof(((mk_a4_mk_vec_mk_s6 *)0)->data) == 96, \"bucket positions\");",
+  "_Static_assert(sizeof(mk_s4) == 96 && _Alignof(mk_s4) == 8 && offsetof(mk_s4, f0) == 0, \"empty table\");",
+  "_Static_assert(_Alignof(mk_vec_mk_s6) == 8 && _Alignof(mk_s5) == 8 && sizeof(mk_vec_uint8_t) == 24, \"input vectors\");",
+  "_Static_assert(_Alignof(Entry) == 8 && offsetof(Entry, key) == 0 && offsetof(Entry, value) == 8, \"incoming ids\");",
+  "_Static_assert(offsetof(Chain, id) == 0 && offsetof(Chain, entries) == 24, \"initial owners\");",
+  "_Static_assert(sizeof(Block) == 40 && _Alignof(Block) == 8 && sizeof(blocks) == 80 * 40, \"input registry\");",
+  "_Static_assert(offsetof(Block, ptr) == 0 && offsetof(Block, size) == 8 && offsetof(Block, id) == 16, \"registry fields\");",
+  "_Static_assert(offsetof(Block, original) == 24 && sizeof(blocks[0].original) == 8 && offsetof(Block, claimed) == 32, \"input bytes\");",
+  "_Static_assert(sizeof(ArenaEvent) == 32 && _Alignof(ArenaEvent) == 8 && sizeof(events) == 80 * 32, \"event array\");",
+  "_Static_assert(offsetof(ArenaEvent, op) == 0 && offsetof(ArenaEvent, id) == 8, \"event identity\");",
+  "_Static_assert(offsetof(ArenaEvent, address) == 16 && offsetof(ArenaEvent, size) == 24, \"event payload\");",
+  "_Static_assert(sizeof(Drop) == 16 && _Alignof(Drop) == 8 && sizeof(drops) == 80 * 16, \"drop array\");",
+  "_Static_assert(offsetof(Drop, id) == 0 && offsetof(Drop, during_call) == 8 && offsetof(Drop, payload) == 12, \"drop fields\");",
+  "_Static_assert(sizeof(live) == 8 && sizeof(serial) == 8 && sizeof(event_count) == 8 && sizeof(ndrops) == 8, \"input counters\");",
+  "_Static_assert(sizeof(row) == 8 && sizeof(refused_at) == 8 && sizeof(inside) == 4 && 'A' == 65, \"input controls\");"]
+
 def annotate : List Edit → File → File
   | [], _ => []
   | e :: es, input =>
@@ -52,6 +76,6 @@ run_cmd do
   let write := fun (path : String) (lines : File) =>
     IO.FS.writeFile path (String.intercalate "\n" lines ++ "\n")
   write "layouts/process.c" (annotate program raw ++ abiChecks)
-  write "layouts/table_cases.c" (annotate driver table ++ ownerChecks)
+  write "layouts/table_cases.c" (annotate driver table ++ ownerChecks ++ inputChecks)
 
 end NativeProof.LocalCDirect

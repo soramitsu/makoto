@@ -166,9 +166,9 @@ The command refuses a root that still declares the 0.1 toolchain.
 | [tungstenite](patches/tungstenite-b17a0ae9-services.patch) | `net`, `rand`, `time` | Sends and receives use stream handles and absolute deadlines. The export links the 0.2 random library with the three 0.1 compatibility libraries. The loopback driver exercises the WebSocket handshake and binary message framing. |
 | [toml](patches/toml-5729b2e5-services.patch) | None | Tracks decoded paths, original value spans, dotted keys and independent rows of arrays of tables. See the [configuration study](studies/configuration/) for the inline-table proofs and reader limits. |
 | [iroha_config_base](patches/iroha_config_base-685d4811-services.patch) | `fs` | Reads the configuration file graph using the 0.2 file API. Checks IPv6 rendering and tagged literals, and links the pure 0.2 TOML reader. |
-| [iroha_config](studies/host-callers/#what-changed) | `fs`, `io` | Checks the operator settings, handshake configuration and policy readers with bounded scratch buffers. |
-| [iroha](studies/host-callers/#what-changed) | `io`, `net`, `rand`, `time` | Uses stream operations with absolute deadlines and checks the linked request, response and framing code. |
-| [iroha_p2p](studies/host-callers/#what-changed) | `fs`, `io`, `net`, `rand`, `time` | Separates file and network operations and requires a steady-clock deadline for sessions. |
+| [iroha_config](studies/host-callers/#what-changed) | `alloc`, `fs` | Checks the operator settings, handshake configuration and policy readers with bounded scratch buffers. |
+| [iroha](studies/host-callers/#what-changed) | `alloc`, `net`, `rand`, `time` | Uses stream operations with absolute deadlines and checks the linked request, response and framing code. |
+| [iroha_p2p](studies/host-callers/#what-changed) | `alloc`, `fs`, `net`, `rand`, `time` | Separates file and network operations and requires a steady-clock deadline for sessions. |
 
 The last three roots also apply [linked patches](studies/host-callers/sources.toml)
 and [contracts](studies/host-callers/contracts/). Each `linked_services` entry
@@ -176,8 +176,9 @@ in the catalog pins the entire resulting directory. The digest includes
 all executable bits, paths and file contents, including conformance inputs.
 The command prints the final digest for each package. These overlays apply
 only when exporting one of those three roots with `--export-services`.
-The compiler still charges `io` for `scratch_bytes`. File, socket,
-clock and entropy calls use the corresponding specific effects.
+On Makoto 0.2 a call that lends a `scratch_bytes` buffer requires `alloc`.
+The 0.1 profile keeps its `io` requirement. File, socket, clock and entropy
+calls use their respective effects in 0.2.
 
 With the pins checked out, run from the Makoto root using Python 3.11 or newer.
 

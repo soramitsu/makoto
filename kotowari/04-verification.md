@@ -1356,6 +1356,16 @@ assertion. The caller retains its assertion, all ordinary call obligations
 and all loop obligations. A replacement must satisfy the same guarantees
 at those inputs. The rule alone gives no information about other inputs.
 
+### 9.15 Pure contract models [0.2]
+
+The alternative `#[contract_model("sha256:…")]` fixes the result and
+mutable post-state for every admissible input by committing to the
+[executable model](A3-native-linear.md#pure-contract-models). Under
+rules 2 the compiler checks a transitive definition identity even for
+an unused declaration. Eligible tests may specialize that relation at
+concrete calls. The normal obligations remain. The checked algorithm
+cannot change outside the inputs exercised by those tests.
+
 ## 10. Closed test assertions under rules 3 [0.2, opt-in]
 
 The root manifest may select `makoto-linear/5` as specified in

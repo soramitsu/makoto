@@ -154,13 +154,13 @@ pub struct DocComment {
     pub span: Span,
 }
 
-/// `Attr ::= '#' '[' Ident ( '(' Ident ( ',' Ident )* ')' )? ']'`. Item-specific
-/// checks live in the parser. Profile 0.2 adds derives, linear records and
-/// `#[err_only_on_alloc_failure]` on free function declarations (ch. 01 §8).
+/// `Attr ::= '#' '[' Ident ( '(' Arg ( ',' Arg )* ')' )? ']'`. Arguments are
+/// identifiers or, for contract cases and models, quoted strings. Item-specific
+/// checks live in the parser.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Attr {
     pub name: Ident,
-    /// Quoted equations of a contract_cases attribute.
+    /// Quoted equations of `contract_cases` or the digest of `contract_model`.
     pub cases: Vec<StrLit>,
     /// Empty when the attribute has no parenthesised list.
     pub args: Vec<Ident>,

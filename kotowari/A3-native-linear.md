@@ -1165,7 +1165,7 @@ limits in `makoto-interp/src/normalization.rs` and shares a budget of
 precondition and postcondition obligations remain. An equation supplies
 no assumption to the proof of its own function.
 
-For an eligible nullary test (`6.1), propagate exact values through local
+For an eligible nullary test (section 6.1), propagate exact values through local
 operations. Resolve a call only by matching **its declared input tuple**,
 binding its result and applying ordinary mutable write-back. Never enter a
 callee frame in this transfer. Ignore assertion propositions during
@@ -1191,6 +1191,59 @@ The checker rejects a changed selector or missing `prepared` flag for
 this preparation. If reduction is unavailable, the normal portfolio
 can still try the implication. No case data, execution trace or expected
 assertion result is accepted from the proof object.
+
+### Pure contract models
+
+Under rules 2 a `contract_model` declares the following relation.
+For every well-typed tuple of original arguments satisfying the function's
+preconditions, on normal return the tuple consisting of the result and
+each final mutable argument in parameter order equals the output of
+the pinned model on that input. The model is a pure Core program with
+entry function zero. Agreement is checked by **definition identity**.
+A different algorithm, even one computing the same mathematical function,
+needs a separate compatibility review.
+
+The declaration contains exactly one `sha256:` digest. Its payload is the
+[canonical graph](../crates/makoto-core/src/contract_model.rs) tagged
+`makoto.contract-model.v1` in the Makoto Core digest domain. Starting at
+the declared function, number reachable functions, borrowed constants
+and named layouts in discovery order. Retain executable locals, parameter
+modes, types, ordered fields and variants, values, operations, destinations
+and control flow, including untaken branches and recursive edges. Erase
+proof-only statements and arguments, local and function names, sites and
+spans. Preconditions, refinements, invariants, decreases clauses and
+ordinary postconditions keep their own proof obligations. A pin cannot
+establish any of them. Interface compatibility preserves an existing pin
+and the layout of its boundary types.
+
+As with finite equations, a pure dependency with a 0.1 manifest may
+carry this declaration into a rules-2 package. A rules-1 root cannot use
+it and receives `U0009`. Validate the whole pure call closure as for
+finite contracts. A missing
+definition, unsupported node, malformed or mismatched pin fails declaration
+checking, even for an unused function. No argument tuple, test identity
+or execution trace participates in the commitment. The Core field
+`contract_cases` holds one reserved `model:sha256:…` entry for this form.
+A source equation cannot use that prefix.
+
+For eligible nullary test callers, use the same state transfer as for
+finite cases. At a call with a checked pin, instantiate the model by
+executing the identical pure definition on the exact typed arguments.
+Check the result and all mutable outputs, then apply normal write-back.
+Each application uses the normalization limits, including 100,000,000
+steps and depth 2,000. All such applications share 500,000,000 steps
+per caller. Any failure discards the entire projection. The proof
+portfolio may still try the ordinary obligations. There is no general
+symbolic unfolding rule for open callers.
+
+If a completed transfer used any model application, its projection has a
+distinct origin. When ground reduction establishes the assertion in
+every projected state, `makoto-linear/4-contract-models/1` with
+`prepared = true` selects that reduction. The verifier regenerates the
+projection, checks its origin, repeats the reduction and checks the
+serialized linear witness for `True`. Neither the finite selector nor
+the base profile may substitute for this selector. Calls resolved only
+by finite equations keep their existing selector.
 
 ## 6. Closed test assertions
 

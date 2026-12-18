@@ -10,6 +10,7 @@ import struct
 
 HERE = Path(__file__).resolve().parent
 BATCH = "6ed1ba9ee33c19c0bc461e68286f27493caf2a75333586ff72831f9a99062c59"
+LEADING = "9baf39932e17a3bc5dd23e142d7857de4ec81f5c544c26f7792f59b8c6a367e1"
 PRINTS = {
     "ResidualCheckedMachine": ("A64.Residual.Checked", ""),
     "ResidualCheckedCode": ("A64.Residual.Checked", ""),
@@ -22,7 +23,7 @@ RUNS = ((84, 171), (900, 904), (930, 976))
 
 def modules(words):
     if (len(words) != 989 or any(type(w) is not int or not 0 <= w < 2**32 for w in words)
-            or sha256(struct.pack("<989I", *words)).hexdigest() != BATCH):
+            or sha256(struct.pack("<989I", *words)).hexdigest() not in (BATCH, LEADING)):
         raise ValueError("unrecognized residual batch")
     lines = ["import ResidualCheckedMachine", "namespace NiuePay.A64.Residual.Checked",
              "open NiuePay.Batch", "set_option autoImplicit false"]

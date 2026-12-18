@@ -1,12 +1,16 @@
-//! Finite function contracts. Validate every declared equation at the
-//! function boundary. Propagate caller states using ONLY these equations,
-//! without entering a callee frame or inspecting any assertion proposition.
+//! Function boundary contracts. Check every declaration before projecting
+//! caller states. Only an exact finite equation or a verified, input-independent
+//! model can supply the result and mutable outputs of a call. The transfer
+//! never inspects the assertion proposition.
 use super::case_values::{decode, encode};
 use super::*;
 use crate::normalization::LIMITS;
 
 #[derive(Default)]
-struct Table(BTreeMap<FnId, BTreeMap<String, Vec<Value>>>);
+struct Table {
+    cases: BTreeMap<FnId, BTreeMap<String, Vec<Value>>>,
+    models: std::collections::BTreeSet<FnId>,
+}
 
 /// One state per path to an assertion, projected to its requested locals.
 pub type CaseStates = BTreeMap<u32, Vec<Vec<(usize, Value)>>>;
@@ -54,8 +58,9 @@ fn conclusion(p: &Program, id: FnId, inputs: &[Value], budget: &mut u64) -> Opti
 }
 
 impl<'p> CheckedCases<'p> {
-    /// Check all equations, even those no caller uses. No source test is
-    /// executed in this phase. A changed body must meet the same equations.
+    /// Check all contracts, including declarations no caller uses. A model
+    /// commits to the entire executable closure, including calls on branches
+    /// that no current caller takes. No test is run to establish this identity.
     pub fn check(p: &'p Program) -> Result<Self, (makoto_base::Span, String)> {
         makoto_validate::validate_partial(p)
             .map_err(|_| (makoto_base::Span::DUMMY, "invalid Core".into()))?;
@@ -74,7 +79,19 @@ impl<'p> CheckedCases<'p> {
                     format!("unsupported function for contract cases: {}", f.name),
                 ));
             }
-            let cases = table.0.entry(id).or_default();
+            if let [model] = f.contract_cases.as_slice() {
+                if let Some(pin) = model.strip_prefix("model:") {
+                    let digest = contract_model_digest(p, id).ok_or_else(|| {
+                        (f.span, format!("unsupported contract model for {}", f.name))
+                    })?;
+                    if pin != format!("sha256:{digest}") {
+                        return Err((f.span, format!("contract model mismatch for {}: expected {pin}, computed sha256:{digest}", f.name)));
+                    }
+                    table.models.insert(id);
+                    continue;
+                }
+            }
+            let cases = table.cases.entry(id).or_default();
             for (i, eq) in f.contract_cases.iter().enumerate() {
                 let fail = |reason: &str| {
                     (
@@ -105,7 +122,17 @@ impl<'p> CheckedCases<'p> {
     }
 
     pub fn states(&self, caller: FnId, locals: &BTreeMap<u32, Vec<usize>>) -> Option<CaseStates> {
-        if self.table.0.is_empty() {
+        self.project(caller, locals).map(|(states, _)| states)
+    }
+
+    /// Return whether the completed projection used any model application.
+    /// This determines the evidence profile even for a mixture of contracts.
+    pub fn project(
+        &self,
+        caller: FnId,
+        locals: &BTreeMap<u32, Vec<usize>>,
+    ) -> Option<(CaseStates, bool)> {
+        if self.table.cases.is_empty() && self.table.models.is_empty() {
             return None;
         }
         transfer(self.p, caller, locals, &self.table)
@@ -120,7 +147,7 @@ fn transfer<'p>(
     caller: FnId,
     locals: &BTreeMap<u32, Vec<usize>>,
     table: &Table,
-) -> Option<CaseStates> {
+) -> Option<(CaseStates, bool)> {
     let sites = closed_test_assertions(p, caller)?;
     let mut states: CaseStates = sites.into_iter().map(|k| (k, Vec::new())).collect();
     let limits = Limits {
@@ -130,6 +157,9 @@ fn transfer<'p>(
     let mut m = Machine::with_options(p, limits, false, None, &RunOptions::default());
     let mut fr = m.enter(caller, vec![], None).ok()?;
     let mut calls = 0;
+    // Per caller, independent of the order of enumeration or proof search.
+    let mut budget = 500_000_000u64;
+    let mut modeled = false;
     let mut room = 2_000_000usize;
     loop {
         let step = match fr.conts.last_mut()? {
@@ -183,7 +213,15 @@ fn transfer<'p>(
                             .iter()
                             .map(|s| s.value().cloned())
                             .collect::<Option<Vec<_>>>()?;
-                        let mut values = table.0.get(id)?.get(&encode(&inputs)?)?.iter().cloned();
+                        let outputs = if table.models.contains(id) {
+                            // CheckedCases::check established definitional equality
+                            // for all inputs. Specialize only at this exact state.
+                            modeled = true;
+                            conclusion(p, *id, &inputs, &mut budget)?
+                        } else {
+                            table.cases.get(id)?.get(&encode(&inputs)?)?.clone()
+                        };
+                        let mut values = outputs.into_iter();
                         let result = values.next()?;
                         for (k, prm) in f.params.iter().enumerate() {
                             if prm.mode == ParamMode::RefMut {
@@ -212,7 +250,7 @@ fn transfer<'p>(
             }),
             Step::Break(d) => Machine::exit_loops(&mut fr, d, true).ok()?,
             Step::Continue(d) => Machine::exit_loops(&mut fr, d, false).ok()?,
-            Step::Return(Value::Unit) if calls > 0 => return Some(states),
+            Step::Return(Value::Unit) if calls > 0 => return Some((states, modeled)),
             _ => return None,
         }
     }

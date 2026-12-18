@@ -6,8 +6,10 @@ import tomllib
 import tempfile
 
 if __package__:
+    from . import contracts
     from .report import CLOSED_TESTS, MODULAR, inventory, root_profile
 else:
+    import contracts
     from report import CLOSED_TESTS, MODULAR, inventory, root_profile
 
 HERE = Path(__file__).resolve().parent
@@ -40,6 +42,7 @@ def main():
     parser.add_argument("destination", type=Path)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--original", action="store_true", help="reproduce the earlier modular baseline")
+    mode.add_argument("--vectors", action="store_true", help="check legacy finite vectors with 0.2 scratch allocation")
     mode.add_argument("--modular-contracts", action="store_true", help="strengthen the /4 contracts (default)")
     mode.add_argument("--closed-tests", action="store_true",
                         help=f"select {CLOSED_TESTS} for the trial root only (default {MODULAR})")
@@ -49,9 +52,20 @@ def main():
         raise ValueError(f"destination already exists at {args.destination}")
     with tempfile.TemporaryDirectory(dir=args.destination.parent) as tmp:
         stage = Path(tmp).resolve() / "export"
-        if args.original or args.closed_tests:
+        if args.original or args.closed_tests or args.vectors:
             patches = checkout.host_patches(LIBRARIES, pins, released)
             names = checkout.export_release(LIBRARIES, pins, patches, args.package, stage, services=True)
+            if inventory(stage)[2] != contracts.inventory()[args.package]["original"]:
+                raise ValueError(f"Unexpected original tree for {args.package}")
+            if args.vectors:
+                contracts.apply_patches(stage, contracts.HERE)
+                if inventory(stage)[2] != contracts.inventory()[args.package]["general"]:
+                    raise ValueError(f"Unexpected general contract tree for {args.package}")
+            contracts.apply_patches(stage, contracts.HERE / "scratch")
+            if args.vectors:
+                expected = contracts.inventory()[args.package]
+                if contracts.attach(stage, contracts.equations()) != (expected["functions"], expected["vectors"]):
+                    raise ValueError(f"Unexpected vector count for {args.package}")
             if args.closed_tests:
                 select_closed_tests(stage, args.package)
         else:

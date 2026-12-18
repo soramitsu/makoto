@@ -77,20 +77,23 @@ def literals(words, blocks, namespace):
     return ("\n".join(lines) + "\n").encode()
 
 
-def projection(machine, image):
+def projection(machine, image, *, leading=False):
     raw = av.arm.linked(image)
     digest = sha256(raw).hexdigest()
-    require(digest == av.residual.BUILD.batch == av.caller.RESIDUAL, "different ARM64 batch")
+    name = "leading" if leading else "residual"
+    build = av.leading.BUILD if leading else av.residual.BUILD
+    expected = av.caller.LEADING if leading else av.caller.RESIDUAL
+    require(digest == build.batch == expected, "different ARM64 batch")
     words = struct.unpack("<989I", raw)
-    root = machine / "residual"
-    release = av.release(root, "residual")
+    root = machine / name
+    release = av.release(root, name)
     artifact = (root / "package/target/release" / av.source.PACKAGE).read_bytes()
     require(av.source.digest("artifact", artifact) == release["artifact"], "changed program")
     core = json.loads(artifact)
     tree = selector.project(words)
     controls = dict(selector.source_controls(core["fns"][22]))
     generated = selector.driver(selector.reify(core), tree, controls)
-    result = {"batch": digest, "ofuda": release["ofuda"], "coverage": coverage(),
+    result = {"variant": name, "batch": digest, "ofuda": release["ofuda"], "coverage": coverage(),
               "selector_tree": sha256(tree.encode()).hexdigest(),
               "selector_core_edits": list(controls), "selector_word_edits": selector.machine_controls(words)}
     return words, generated.encode(), result
@@ -109,7 +112,7 @@ def modules(words, reduction):
             for name in PRINTS}
 
 
-def prove(sources, out, lean_bin):
+def prove(sources, out, lean_bin, *, prints=PRINTS):
     """Run Lean and leanchecker on the new modules beside their fresh dependencies."""
     for name, data in sources.items():
         with (out / (name + ".lean")).open("xb") as f:
@@ -119,13 +122,13 @@ def prove(sources, out, lean_bin):
     for name, data in sources.items():
         require((out / (name + ".lean")).read_bytes() == data, "proof source changed")
         checks[name] = {"sha256": sha256(data).hexdigest(),
-                        "theorems": selector.count_verify.checked(name, out, prints=PRINTS)}
+                        "theorems": selector.count_verify.checked(name, out, prints=prints)}
     return result["lean"], checks
 
 
 def report(out, prev, inputs, checks):
     require(list(checks) == list(PRINTS), "missing proof modules")
-    require(prev["releases"]["residual"]["ofuda"] == inputs["ofuda"], "source mismatch")
+    require(prev["releases"][inputs["variant"]]["ofuda"] == inputs["ofuda"], "source mismatch")
     result = {**inputs, "lean": prev["lean"], "modules": checks,
               "batch_audit": av.mixes.digest(out / "adaptive-batch.json"),
               "total_modules": prev["total_modules"] + len(checks),
@@ -139,10 +142,10 @@ def report(out, prev, inputs, checks):
     return result
 
 
-def build(machine, archive, image, out, lean_bin):
-    words, reduction, inputs = projection(machine, image)
+def build(machine, archive, image, out, lean_bin, *, leading=False):
+    words, reduction, inputs = projection(machine, image, leading=leading)
     sources = modules(words, reduction)
-    prev = batch.build(machine, archive, out, lean_bin)
+    prev = batch.build(machine, archive, out, lean_bin, leading=leading)
     lean, checks = prove(sources, out, lean_bin)
     require(lean == prev["lean"], "Lean changed during verification")
     return report(out, prev, inputs, checks)

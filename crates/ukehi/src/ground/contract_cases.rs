@@ -6,10 +6,18 @@ use crate::term::{Op, Term};
 use crate::DefinitionBodies;
 impl DefinitionBodies {
     pub fn contract_cases(&self, goal: &Goal) -> bool {
+        self.projected_contract(goal, crate::contract_cases::ORIGIN)
+    }
+
+    pub fn contract_models(&self, goal: &Goal) -> bool {
+        self.projected_contract(goal, crate::contract_cases::MODEL_ORIGIN)
+    }
+
+    fn projected_contract(&self, goal: &Goal, origin: &str) -> bool {
         let Some(last) = goal.hyps.last() else {
             return false;
         };
-        if last.origin != crate::contract_cases::ORIGIN {
+        if last.origin != origin {
             return false;
         }
         let types: BTreeMap<_, _> = goal.binders.iter().map(|b| (b.bv.id, &b.carrier)).collect();

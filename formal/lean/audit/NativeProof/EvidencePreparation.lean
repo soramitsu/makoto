@@ -8,7 +8,7 @@ open EvidenceSource EvidenceReplay EvidenceWire
 
 inductive Mode where
   | original | prepared | halves | push | host | crypto | ctor | guarded | records | finite
-  | equality | sequences | contracts | closed_store | record_paths | structural_wf | fold_step
+  | equality | sequences | contracts | models | closed_store | record_paths | structural_wf | fold_step
   | map_cancel | map_updates | record_concat
   deriving DecidableEq
 
@@ -17,6 +17,7 @@ certificate must explicitly request its preparation. -/
 def select (expected actual : String) (flag : Bool) : Option Mode :=
   if expected = profile4 then
     if actual = finiteContracts ∧ flag then some .contracts
+    else if actual = contractModels ∧ flag then some .models
     else if actual = contiguous ∧ flag then some .halves
     else if actual = guardedPush ∧ flag then some .push
     else if actual = hostEquality ∧ flag then some .host
@@ -41,6 +42,7 @@ def select (expected actual : String) (flag : Bool) : Option Mode :=
 
 theorem selected (p q : String) (flag : Bool) :
     (select p q flag = some .contracts ↔ p = profile4 ∧ q = finiteContracts ∧ flag = true) ∧
+    (select p q flag = some .models ↔ p = profile4 ∧ q = contractModels ∧ flag = true) ∧
     (select p q flag = some .halves ↔ p = profile4 ∧ q = contiguous ∧ flag = true) ∧
     (select p q flag = some .push ↔ p = profile4 ∧ q = guardedPush ∧ flag = true) ∧
     (select p q flag = some .host ↔ p = profile4 ∧ q = hostEquality ∧ flag = true) ∧
@@ -67,6 +69,8 @@ theorem selected (p q : String) (flag : Bool) :
     -- Each recognized profile closes the entire proposition, including
     -- exclusivity against the other preparations.
     by_cases contracts : q = finiteContracts
+    · subst q; simp (config := { decide := true })
+    by_cases models : q = contractModels
     · subst q; simp (config := { decide := true })
     by_cases halves : q = contiguous
     · subst q; simp (config := { decide := true })
@@ -107,8 +111,9 @@ theorem selected (p q : String) (flag : Bool) :
 
 structure Prepare (G : Type) where
   /-- Trusted results from Ukehi and the empty-context True goal. The
-  routing theorem does not establish soundness of the finite projection. -/
+  routing theorem assumes the soundness of both contract projections. -/
   contractCases : G → Bool
+  contractModels : G → Bool
   truth : G
   normal : G → Option G
   adjacent : G → Option G
@@ -131,6 +136,7 @@ structure Prepare (G : Type) where
 
 def target (p : Prepare G) (g : G) : Mode → Option G
   | .contracts => if p.contractCases g then some p.truth else none
+  | .models => if p.contractModels g then some p.truth else none
   | .original => some g
   | .prepared => p.normal g
   | .halves => p.adjacent g
@@ -151,13 +157,16 @@ def target (p : Prepare G) (g : G) : Mode → Option G
   | .map_updates => p.map_updates g
   | .record_concat => p.record_concat g
 
-/-- In a rules-2 package the verifier refuses every other profile when
-the original goal satisfies the finite-contract predicate. -/
+/-- A rules-2 goal satisfying either contract predicate requires the
+corresponding profile, even if a different route has a valid witness. -/
 def authorize (version : String) (p : Prepare G) (g : G) (m : Mode) : Option Unit :=
-  if version = profile4 ∧ p.contractCases g = true ∧ m ≠ .contracts then none else some ()
+  if (version = profile4 ∧ p.contractCases g = true ∧ m ≠ .contracts) ∨
+     (version = profile4 ∧ p.contractModels g = true ∧ m ≠ .models) then none else some ()
 
 theorem authorized (v : String) (p : Prepare G) (g : G) (m : Mode) :
-    authorize v p g m = some () ↔ (v = profile4 → p.contractCases g = true → m = .contracts) := by
+    authorize v p g m = some () ↔
+      (v = profile4 → p.contractCases g = true → m = .contracts) ∧
+      (v = profile4 → p.contractModels g = true → m = .models) := by
   simp [authorize]
 
 theorem finite_route (p : Prepare G) (g goal : G) (v q : String) (flag : Bool) :
@@ -165,6 +174,20 @@ theorem finite_route (p : Prepare G) (g goal : G) (v q : String) (flag : Bool) :
       v = profile4 ∧ q = finiteContracts ∧ flag = true ∧ p.contractCases g = true ∧ p.truth = goal := by
   rw [(selected v q flag).1]
   cases h : p.contractCases g <;> simp [target,h,and_assoc]
+
+theorem model_route (p : Prepare G) (g goal : G) (v q : String) (flag : Bool) :
+    (select v q flag = some .models ∧ target p g .models = some goal) ↔
+      v = profile4 ∧ q = contractModels ∧ flag = true ∧ p.contractModels g = true ∧ p.truth = goal := by
+  rw [(selected v q flag).2.1]
+  cases h : p.contractModels g <;> simp [target,h,and_assoc]
+
+theorem conflicting_routes (p : Prepare G) (g : G) (m : Mode)
+    (hc : p.contractCases g = true) (hm : p.contractModels g = true) :
+    authorize profile4 p g m ≠ some () := by
+  intro ok
+  obtain ⟨c, d⟩ := (authorized _ _ _ _).mp ok
+  have impossible := (c rfl hc).symm.trans (d rfl hm)
+  contradiction
 
 /-- Model successful replay. The post-routing checker still compares all
 four fields, canonical bytes, branch counts and arithmetic witnesses. -/
@@ -181,6 +204,7 @@ theorem routed (read : Bytes → Option Cert) (p : Prepare G) (r : Regenerate G)
     (ok : replay read p r kernel e g bytes = some ()) :
     ∃ c : Cert, ∃ m goal bs, select e.profile c.profile c.prepared = some m ∧ target p g m = some goal ∧
       (e.profile = profile4 → p.contractCases g = true → m = .contracts) ∧
+      (e.profile = profile4 → p.contractModels g = true → m = .models) ∧
       c.base = e.base ∧ c.id = e.id ∧ c.goal = e.goal ∧
       Accepted read canonical r kernel {e with profile := c.profile} goal bytes c bs := by
   simp only [replay, bind, Option.bind_eq_some_iff] at ok
@@ -191,6 +215,7 @@ theorem routed (read : Bytes → Option Cert) (p : Prepare G) (r : Regenerate G)
   have base := congrArg Expected.base checked.identity
   have id := congrArg Expected.id checked.identity
   have statement := congrArg Expected.goal checked.identity
-  exact ⟨c,m,goal,bs,route,prepared,(authorized _ _ _ _).mp guarded,base,id,statement,checked⟩
+  obtain ⟨casesGuard,modelsGuard⟩ := (authorized _ _ _ _).mp guarded
+  exact ⟨c,m,goal,bs,route,prepared,casesGuard,modelsGuard,base,id,statement,checked⟩
 
 end NativeProof.EvidencePreparation

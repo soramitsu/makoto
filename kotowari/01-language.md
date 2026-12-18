@@ -727,7 +727,8 @@ the supplied PEM locations. The special `SSL_CERT_FILE` value
 An explicit nonempty `ca_pem` always takes precedence.
 
 A caller can give an ordinary function a fresh
-zeroed mutable byte slice with `&mut scratch_bytes(CAPACITY)`. The capacity
+zeroed mutable byte slice with `&mut scratch_bytes(CAPACITY)`. The caller
+declares `uses io` in 0.1 and `uses alloc` in 0.2 (§8.11). The capacity
 is a positive compile-time `usize` constant of at most 67,108,864 bytes.
 Each such argument owns distinct heap storage until its callee returns,
 when the runtime releases it. Allocation failure terminates the native
@@ -1099,6 +1100,19 @@ The right tuple includes the result and any mutable output values in
 parameter order. See [Appendix A3](A3-native-linear.md#finite-function-contracts)
 for data encodings, checking and limits.
 
+#### Pure contract models (0.2)
+
+A total, non-generic free function can instead declare
+`#[contract_model("sha256:…")]` with a single lowercase 64-digit
+hex digest. Put it on the specification declaration when one exists.
+The model fixes the computation of the result and all mutable outputs
+for every admissible input. The pin covers the transitive executable
+definition. Effects, test declarations, ghost parameters and a simultaneous
+`contract_cases` attribute are disallowed. A 0.1 dependency may carry
+this declaration for a linked 0.2 root. The proof requires rules 2. See
+[Appendix A3](A3-native-linear.md#pure-contract-models) for model identity,
+limits and the scope of caller reasoning.
+
 #### Errors conditional on allocation failure (0.2)
 
 In a specification, a total, non-generic free function returning
@@ -1149,7 +1163,7 @@ The effects of §5.1 marked future become available, except `ffi` and `hw`:
 | Effect | Meaning |
 | --- | --- |
 | `io` | console input and output only: `print_*`, `println`, `print_bytes`, `eprint_bytes`, `read_byte` |
-| `alloc` | heap allocation (the allocating intrinsics of §8.9, `Spawn`) |
+| `alloc` | heap allocation (`scratch_bytes` of §6.4, allocating intrinsics of §8.9, `Spawn`) |
 | `fs` | files and directories |
 | `net` | TCP and TLS |
 | `time` | clocks, sleeps and deadlines |

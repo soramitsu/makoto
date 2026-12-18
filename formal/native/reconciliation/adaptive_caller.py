@@ -30,6 +30,7 @@ GUARDED = "11f2ab8bf5d8b3e06aee609b7ccefc01f9f9307f8c274ab1b715f56f5a94c8bc"
 OPTIMIZED = "c5933ac35ad5e54bf46adfb3937af27d4b5ddf22109d44f1760ce740cedd1644"
 PAYMENT_FIRST = "7ad0eb7915a529374aa2e46547edee2d56fe479d8a5eeaac6c41d181a68e15ef"
 RESIDUAL = "6ed1ba9ee33c19c0bc461e68286f27493caf2a75333586ff72831f9a99062c59"
+LEADING = "9baf39932e17a3bc5dd23e142d7857de4ec81f5c544c26f7792f59b8c6a367e1"
 CANDIDATE = ("4ea61a36ffec2455b3194595c0035a083b5d1fd3d8075ba0c5c91e051dab661f", OPTIMIZED, 544)
 BEFORE, AFTER = "adaptive-matched/chain", "faster-chain"
 # Pin the complete measured executables as well as the batch served by each.
