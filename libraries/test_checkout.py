@@ -10,7 +10,7 @@ import sys
 import tempfile
 import tomllib
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 if __package__:
     from . import checkout
@@ -85,6 +85,36 @@ class CheckoutTests(unittest.TestCase):
             checkout.checkout(self.root, "byteorder", pin, True)
             self.assertEqual((self.root / "byteorder/Kamotsu.toml").read_bytes(), content)
             self.assertEqual(checkout.git(upstream, "config", "--global", "core.autocrlf").strip(), b"true")
+
+    def test_fetch_retries_ssl_timeout_at_original_pin(self):
+        timeout = ValueError("git fetch failed fatal: unable to access 'origin': SSL connection timeout")
+        revision = self.pin["revision"]
+        with patch.object(checkout, "git", side_effect=[timeout, b""]) as git, \
+                patch.object(checkout.time, "sleep") as sleep:
+            checkout.fetch_revision(self.root, revision)
+        self.assertEqual(git.call_args_list,
+                         [call(self.root, "fetch", "--depth=1", "--no-tags", "origin", revision)] * 2)
+        sleep.assert_called_once_with(2)
+
+    def test_fetch_stops_at_retry_limit_and_preserves_last_failure(self):
+        failures = [ValueError(f"git fetch failed: connection timed out {i}") for i in range(3)]
+        with patch.object(checkout, "git", side_effect=failures) as git, \
+                patch.object(checkout.time, "sleep") as sleep:
+            with self.assertRaises(ValueError) as raised:
+                checkout.fetch_revision(self.root, self.pin["revision"])
+        self.assertIs(raised.exception, failures[-1])
+        self.assertEqual(git.call_count, 3)
+        self.assertEqual(sleep.call_args_list, [call(2), call(6)])
+
+    def test_permanent_fetch_failures_are_not_retried(self):
+        for reason in ("SSL certificate problem", "Authentication failed", "not our ref",
+                       "The requested URL returned error: 404"):
+            with self.subTest(reason=reason), patch.object(checkout, "git", side_effect=ValueError(reason)) as git, \
+                    patch.object(checkout.time, "sleep") as sleep:
+                with self.assertRaisesRegex(ValueError, reason):
+                    checkout.fetch_revision(self.root, self.pin["revision"])
+                git.assert_called_once()
+                sleep.assert_not_called()
 
     def test_check_only_reports_missing_and_preserves_existing_paths(self):
         self.write_sources()

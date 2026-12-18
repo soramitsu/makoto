@@ -9,8 +9,10 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
+import time
 import tomllib
 
 
@@ -23,6 +25,24 @@ def git(directory, *args):
         detail = result.stderr.decode(errors="replace").strip()
         raise ValueError(f"git {args[0]} failed {detail}")
     return result.stdout
+
+
+def fetch_revision(directory, revision):
+    """Retry only transient transport failures, always at the same immutable pin."""
+    transient = ("ssl connection timeout", "connection timed out", "operation timed out",
+                 "connection reset by peer", "could not resolve host:", "returned error: 502",
+                 "returned error: 503", "returned error: 504")
+    for delay in (2, 6, None):
+        try:
+            git(directory, "fetch", "--depth=1", "--no-tags", "origin", revision)
+            return
+        except ValueError as error:
+            detail = str(error).lower()
+            if delay is None or not any(reason in detail for reason in transient):
+                raise
+            print(f"{directory.name}: transient Git fetch failure, retrying in {delay}s",
+                  file=sys.stderr, flush=True)
+            time.sleep(delay)
 
 
 def regular_file(root, name):
@@ -143,7 +163,7 @@ def checkout(root, name, pin, check):
         # when the developer uses automatic CRLF conversion elsewhere.
         git(staged, "config", "--local", "core.autocrlf", "false")
         git(staged, "remote", "add", "origin", pin["url"])
-        git(staged, "fetch", "--depth=1", "--no-tags", "origin", pin["revision"])
+        fetch_revision(staged, pin["revision"])
         git(staged, "checkout", "--detach", pin["revision"])
         verify(staged, name, pin)
         if destination.exists() or destination.is_symlink():
