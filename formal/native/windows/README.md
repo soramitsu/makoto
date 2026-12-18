@@ -319,8 +319,9 @@ parallel. All jobs download inputs for the same run attempt. The comparison
 downloads the inputs again, verifies the expected producer identity and
 requires the entry report and both sets of schedule proofs for each target.
 The [final qualification](../../../docs/windows-services.md#ci-and-release-archives)
-also binds the reviewed archives, their source claims and the machine inputs
-on both hosts. Production requires separate operator signatures.
+also binds the reviewed archives, sealed specifications, machine inputs,
+six proof report digests and named conclusions on both hosts. Production
+requires separate operator signatures.
 
 ## Correspondence with the released Core
 
@@ -335,7 +336,10 @@ newline and requires the domain-separated digest of the canonical bytes to
 equal the verified Ofuda's Core identity. The entry archive retains these
 bytes in `core/<package>.json`. The two schedule jobs read the same archive.
 Each schedule report's `core_theorems` field identifies the evaluation
-results. Its `release_theorems` field names the final byte-level results.
+results. Its `release_theorems` field names the byte-level entry results.
+The `contract_theorems` field names the combined [public contract and
+translation results](Compiler.md#public-function-correctness). The
+contract proofs cover all 14 public functions in the ten packages.
 
 Each generated `<Package>Release.lean` proves that a JSON tree exists whose
 complete [Lean serialization](CoreBytes.lean) reproduces the length and
@@ -374,10 +378,13 @@ a theorem premise.
   of Core is the concatenation of the linked chunks. It combines this fact
   with the machine proofs for arbitrary write replies and successful writes.
 
-The projections preserve function and local indices. They rely on admitted
-Core for types, contracts, ghost erasure and disjoint loans. Unsupported
-executable forms stop generation. A checked fault or exhausted execution
-bound prevents a successful evaluation theorem.
+The projections preserve function and local indices. They check operand
+types, call signatures, effects and mutable arguments in these fragments.
+The byte and buffer decoder also checks the origin of bounds checks. The
+general typing, initialization, ownership and ghost erasure rules remain
+frontend assumptions. Unsupported executable forms stop generation.
+A checked fault or exhausted execution bound prevents a successful
+evaluation theorem.
 
 ### Execution at arbitrary depth
 

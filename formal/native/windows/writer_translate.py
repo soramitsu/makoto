@@ -1,8 +1,8 @@
 """Project admitted Core for the seven stdout programs into Windows.Writer.
 
-The frontend establishes typing, ownership and the proof obligations. Preserve
-function and local numbering, including holes for tests and ghost locals.
-Only the checked constructors and numeric literals below enter Lean source.
+Recheck the types, effects and whole-root loans erased by the projection.
+Preserve function and local numbering, including holes for tests and ghost
+locals. Lean rechecks the projection independently on the released tree.
 """
 
 from core_translate import (array, at, fields, function_table, one, require,
@@ -57,11 +57,13 @@ def signature(fn):
         return None
     if fn["intrinsic"] is not None:
         intrinsic_signature(fn)
+        require(all(local["mutable"] is False for local in fn["locals"]), "intrinsic parameters")
         require(fn["intrinsic"] in (*PRINT, "PrintStr", "Println"), "writer intrinsic")
         return None
     require(isinstance(fn["body"], list) and fn["effects"] in ([], ["Io"]), "signature")
     types = []
     for local in fn["locals"]:
+        require(type(local["mutable"]) is bool, "mutability")
         if local["ghost"] is True:
             types.append(None)
         else:
@@ -73,7 +75,7 @@ def signature(fn):
         require(type(param["local"]) is int and param["local"] == i, "parameter order")
         ty = at(types, i)
         modes = ("Ref", "RefMut") if is_kind(ty, "Slice") else ("Value", "RefMut")
-        require(ty is not None and param["mode"] in modes, "parameter")
+        require(ty is not None and param["mode"] in modes and not fn["locals"][i]["mutable"], "parameter")
     require(not any(is_kind(t, "Slice") for t in types[len(fn["params"]):]), "unbound slice")
     require(not is_kind(typ(fn["ret"]), "Slice"), "slice return")
     return types
@@ -84,12 +86,24 @@ class Function:
         self.fns = fns
         self.types = types
         self.locals = types[i]
+        self.fn = fns[i]
         self.result = typ(fns[i]["ret"])
 
     def local(self, index):
         ty = at(self.locals, index)
         require(ty is not None, "ghost local in execution")
         return ty
+
+    def binding(self, index):
+        ty = self.local(index)
+        require(index >= len(self.fn["params"]), "binding over parameter")
+        return ty
+
+    def check_write(self, index):
+        params = self.fn["params"]
+        writable = (params[index]["mode"] == "RefMut" if index < len(params)
+                    else self.fn["locals"][index]["mutable"])
+        require(writable, "write through immutable root")
 
     def operand(self, node):
         tag, v = one(node)
@@ -190,11 +204,14 @@ class Function:
         target = unwrap(v["callee"], "Fn")
         fn = at(self.fns, target)
         require(not fn["test"] and v["ghost_args"] == [] and isinstance(v["args"], list), "call")
+        require(not fn["effects"] or self.fn["effects"] == ["Io"], "callee effects")
         dst = v["dst"]
-        require(("Unit" if dst is None else self.local(dst)) == typ(fn["ret"]), "call result")
+        require(("Unit" if dst is None else self.binding(dst)) == typ(fn["ret"]), "call result")
         if fn["intrinsic"] is not None:
             return self.intrinsic(fn["intrinsic"], v["args"])
-        args, loans = [], set()
+        # A mutable argument excludes all other accesses, including a
+        # by-value Copy of its root, in either argument order.
+        args, accesses, exclusive = [], set(), set()
         for param, arg in zip(fn["params"], v["args"], strict=True):
             actual, value = one(arg)
             formal = self.types[target][param["local"]]
@@ -202,12 +219,19 @@ class Function:
             if mode == "Value":
                 require(actual == "Value", "value argument")
                 args.append(".value " + self.atom(value, formal))
+                if "Copy" in value:
+                    require(value["Copy"] not in exclusive, "copy from exclusive root")
+                    accesses.add(value["Copy"])
                 continue
             tag = "Mut" if mode == "RefMut" else "Shared"
             require(actual == tag, "argument mode")
             root, idx, ty = self.place(value)
-            require(idx is None and root not in loans, "overlapping or projected loan")
-            loans.add(root)
+            require(idx is None and root not in exclusive, "overlapping or projected loan")
+            if mode == "RefMut":
+                self.check_write(root)
+                require(root not in accesses, "overlapping exclusive loan")
+                exclusive.add(root)
+            accesses.add(root)
             if is_kind(formal, "Slice"):
                 require(is_kind(ty, "Array", "Slice") and formal[1] == ty[1], "slice argument")
             else:
@@ -231,14 +255,16 @@ class Function:
         if tag == "Let":
             fields(v, "dst", "rv")
             dst = v["dst"]
-            return f'.bind {dst} ({self.rhs(v["rv"], self.local(dst))})'
+            return f'.bind {dst} ({self.rhs(v["rv"], self.binding(dst))})'
         if tag == "BoundsCheck":
             fields(v, "dst", "place", "index")
-            require(self.local(v["dst"]) == "Usize", "checked index")
+            require(self.binding(v["dst"]) == "Usize", "checked index")
             return f'.check {v["dst"]} {self.buffer(v["place"])} {self.atom(v["index"], "Usize")}'
         if tag == "Assign":
             fields(v, "place", "src")
             root, idx, ty = self.place(v["place"])
+            self.check_write(root)
+            require(not is_kind(ty, "Slice"), "whole slice assignment")
             return f'.assign {root} {option(idx)} {self.atom(v["src"], ty)}'
         if tag == "Call":
             return self.call(v)
@@ -257,7 +283,7 @@ class Function:
             fields(none, "pattern", "body")
             binder = unwrap(some["pattern"], "Some")
             ty, atom = self.operand(v["scrutinee"])
-            require(none["pattern"] == "None" and ty == ("Option", self.local(binder)), "switch")
+            require(none["pattern"] == "None" and ty == ("Option", self.binding(binder)), "switch")
             return f'.switch {atom} {binder} {self.block(some["body"])} {self.block(none["body"])}'
         if tag == "Return":
             fields(v, "value")

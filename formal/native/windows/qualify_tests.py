@@ -1,15 +1,22 @@
 """Controls for the signed cross-target Windows qualification."""
 
+import contextlib
+import hashlib
+import io
 import json
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 import zipfile
 
 import approval
+import compare_targets
+import compare_tests
 import provenance
 import qualify
+import receipt
 import release_bundle
 
 
@@ -22,7 +29,9 @@ class QualificationTests(unittest.TestCase):
             self.release(arch)
 
     def release(self, arch, *, subject=b"subject", core="same", goals=("a", "b")):
+        sources, interfaces = receipt.seal_records(receipt.specifications("mask"))
         doc = dict(artifact=arch, base=arch, codegen=arch, core=core, toolchain=dict(build=arch, kernel=arch),
+                   edition="2027", sources=dict(files=sources), interfaces=interfaces,
                    obligations=[dict(goal=g, evidence=arch) for g in goals])
         payload = {"mask.exe": arch.encode(), "mask.ofuda": json.dumps(doc).encode()}
         with zipfile.ZipFile(self.root / "reviewed" / arch / "mask.zip", "w") as bundle:
@@ -33,17 +42,26 @@ class QualificationTests(unittest.TestCase):
 
     def check(self, *, unsigned=False, operator=False, delegated=None):
         # Test the join independently of the cryptographic and ZIP inventory checks.
-        with patch.object(provenance, "verify", return_value={"manifest_sha256": "digest"}) as verify, \
+        origin = {"manifest_sha256": "digest"}
+        proofs = self.root / "proofs"
+        with patch.object(provenance, "verify", return_value=origin) as verify, \
+             patch.object(qualify, "proof_claims", return_value={"checked": True}) as claims, \
              patch.object(release_bundle, "check_group") as check, \
              patch.object(release_bundle, "GROUPS", {"reviewed": {"mask"}, "provider": set()}), \
              patch.object(release_bundle, "COUNTS", {"mask": 2}):
-            result = qualify.qualification(self.root, "123", "2", "0" * 64, unsigned=unsigned,
+            result = qualify.qualification(self.root, "123", "2", "0" * 64, proofs=proofs, unsigned=unsigned,
                                            operator=operator, delegated=delegated)
+            expected = {arch: {"unsigned": True} if unsigned else origin for arch in provenance.RUNNERS}
+            claims.assert_called_once_with(self.root / "inputs", proofs, expected)
             self.assertEqual(verify.call_count, 0 if unsigned else 6)
             self.assertEqual(check.call_count, 4)
             for call in check.call_args_list:
                 self.assertEqual(call.kwargs, dict(signed=not unsigned, operator=operator))
-            return json.loads(result)
+            report = json.loads(result)
+            self.assertEqual(report["schema"], "makoto.windows.qualification.v2")
+            self.assertEqual(report["stage"], "S0")
+            self.assertEqual(report["proofs"], {"checked": True})
+            return report
 
     def test_review_mode_is_bound(self):
         self.assertEqual(self.check()["review"], "fixture")
@@ -77,3 +95,94 @@ class QualificationTests(unittest.TestCase):
             (self.root / "inputs/aarch64" / name).write_bytes(b"substituted")
             with self.assertRaisesRegex(ValueError, "machine proof"):
                 self.check()
+
+    def test_specifications_match_the_checkout_even_if_both_releases_agree(self):
+        files = receipt.specifications("mask")
+        self.assertEqual(self.check()["entries"]["mask"]["specifications"],
+                         {path: receipt.digest("source", raw) for path, raw in files.items()})
+        with patch.object(receipt, "specifications", return_value={path: raw + b"\n" for path, raw in files.items()}), \
+             self.assertRaisesRegex(ValueError, "sealed specifications"):
+            self.check()
+
+    def test_proofs_required_to_issue_or_verify(self):
+        for action in ("--output", "--verify"):
+            args = ["qualify.py", "--inputs", ".", "--run-id", "123", "--attempt", "1", "--commit", "a" * 40,
+                    action, qualify.REPORT]
+            with patch.object(sys, "argv", args), contextlib.redirect_stderr(io.StringIO()) as err, \
+                 self.assertRaises(SystemExit):
+                qualify.main()
+            self.assertIn("--proofs", err.getvalue().splitlines()[-1])
+
+
+class ProofClaimTests(unittest.TestCase):
+    def archive(self, arch, root):
+        # Reuse the comparison suite's complete synthetic theorem and module inventories.
+        schedules = {}
+        for parent, kind, report in compare_tests.ComparisonTests().schedule_reports():
+            schedules[kind] = report
+        parent.update(architecture=arch, provenance=compare_tests.report(arch, signed=True)["provenance"])
+        chunks = schedules["writes"]["entries"]["mask"]["chunks"]
+        for chunk in chunks:
+            chunk[-1] = 10
+        parent["entries"]["mask"]["stdout_hex"] = b"".join(map(bytes, chunks)).hex()
+        for kind, report in {"entries": parent, **schedules}.items():
+            directory = root if kind == "entries" else root / kind
+            directory.mkdir(parents=True)
+            (directory / "lean-toolchain").write_bytes(
+                (compare_targets.refine.ROOT / "formal/lean/lean-toolchain").read_bytes())
+            for filename, data in compare_tests.sources(kind, report["entries"]).items():
+                (directory / filename).write_bytes(data)
+            if kind != "entries":
+                digest = hashlib.sha256((root / "results.json").read_bytes()).hexdigest()
+                report.update(architecture=arch, report_sha256=digest)
+            (directory / "results.json").write_bytes(qualify.canonical(report))
+        return parent["provenance"]
+
+    def test_proof_archive_binding(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        proofs = root / "proofs"
+        origins = {arch: self.archive(arch, proofs / arch) for arch in provenance.RUNNERS}
+        # The comparison suite exercises reconstruction of the PE and Core terms.
+        for name in ("check_bindings", "check_statuses", "check_entries", "check_controls", "check_core"):
+            self.enterContext(patch.object(compare_targets, name))
+        self.enterContext(patch.object(compare_targets.refine, "check_inventory"))
+        for arch in origins:
+            (proofs / arch / "pair.status").touch()
+
+        def claims():
+            return qualify.proof_claims(root / "inputs", proofs, origins)
+
+        with patch.dict(release_bundle.COUNTS, pair=19), self.assertRaisesRegex(ValueError, "inventory"):
+            claims()
+        actual = claims()
+        for arch in origins:
+            paths = {kind: proofs / arch / kind / "results.json" for kind in ("writes", "diagnostics")}
+            paths["entries"] = proofs / arch / "results.json"
+            self.assertEqual(actual[arch]["reports_sha256"],
+                             {kind: hashlib.sha256(path.read_bytes()).hexdigest() for kind, path in paths.items()})
+            theorems = actual[arch]["theorems"]
+            self.assertEqual(theorems["entries"]["read_theorems"]["pair"], "pair_read_entry")
+            for kind in ("writes", "diagnostics"):
+                self.assertEqual(theorems[kind]["contract_theorems"],
+                                 compare_targets.core_link.contract_theorems(kind == "writes"))
+            with patch.dict(origins[arch], manifest_sha256="0" * 64), self.assertRaisesRegex(ValueError, "producer"):
+                claims()
+
+        directory = proofs / "aarch64" / "diagnostics"
+        path = directory / "results.json"
+        raw = path.read_bytes()
+        path.write_bytes(raw + b"\n")
+        self.assertNotEqual(claims(), actual)
+        report = json.loads(raw)
+        for field, value in (("contract_theorems", {"pair": "pair_core"}), ("report_sha256", "0" * 64),
+                             ("extra_theorems", {})):
+            path.write_bytes(qualify.canonical(dict(report, **{field: value})))
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                claims()
+        path.write_bytes(raw[:-1] + b',"contract_theorems":{}}')
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            claims()
+        path.write_bytes(raw)
+        (directory / "SourceContracts.lean").write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "proof sources"):
+            claims()

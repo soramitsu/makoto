@@ -245,6 +245,7 @@ class ComparisonTests(unittest.TestCase):
             modules = hashes(sources(kind, entries))
             schedules = dict(architecture="x86_64", report_sha256="parent", entries=entries, source_sha256=modules)
             schedules["release_theorems"] = core_link.release_theorems(kind == "writes")
+            schedules["contract_theorems"] = core_link.contract_theorems(kind == "writes")
             if kind == "writes":
                 schedules["core_theorems"] = {name: name + "_core" for name in entries}
             else:
@@ -267,6 +268,8 @@ class ComparisonTests(unittest.TestCase):
 
             check()
             with patch.dict(schedules["release_theorems"], clear=True), self.assertRaisesRegex(ValueError, "byte"):
+                check()
+            with patch.dict(schedules["contract_theorems"], clear=True), self.assertRaisesRegex(ValueError, "contract"):
                 check()
             if kind == "diagnostics":
                 required = ("PairAll", "OctetAll", "WorkspaceAll", "CorePrograms", "PairFirstAllocBytePipe",

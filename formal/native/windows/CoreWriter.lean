@@ -66,47 +66,47 @@ inductive Value where
 
 abbrev Frame := List (Option Value)
 
-private def get (f : Frame) (i : Nat) : Option Value := f[i]?.join
+def get (f : Frame) (i : Nat) : Option Value := f[i]?.join
 
-private def set (f : Frame) (i : Nat) (v : Value) : Option Frame := do
+def set (f : Frame) (i : Nat) (v : Value) : Option Frame := do
   guard (i < f.length)
   return f.set i (some v)
 
-private def operand (f : Frame) : Atom → Option Value
+def operand (f : Frame) : Atom → Option Value
   | .num n => some (.num n)
   | .flag b => some (.flag b)
   | .copy i => get f i
   | .absent => some (.optional none)
   | .unit => some .unit
 
-private def number (f : Frame) (a : Atom) : Option Int := do
+def number (f : Frame) (a : Atom) : Option Int := do
   let .num n ← operand f a | none
   return n
 
-private def array (f : Frame) (buf : Nat) : Option (List Int) := do
+def array (f : Frame) (buf : Nat) : Option (List Int) := do
   let .vector xs ← get f buf | none
   return xs
 
-private def index (f : Frame) (buf : Nat) (a : Atom) : Option (List Int × Nat) := do
+def index (f : Frame) (buf : Nat) (a : Atom) : Option (List Int × Nat) := do
   let xs ← array f buf
   let i ← number f a
   guard (0 ≤ i ∧ i.toNat < xs.length)
   return (xs, i.toNat)
 
-private def Ty.bits : Ty → Nat
+def Ty.bits : Ty → Nat
   | .u n | .i n => n
 
-private def Ty.min : Ty → Int
+def Ty.min : Ty → Int
   | .u _ => 0
   | .i n => -(2 ^ (n - 1))
 
-private def checked (t : Ty) (v : Int) : Option Value := do
+def checked (t : Ty) (v : Int) : Option Value := do
   guard (t.min ≤ v ∧ v < t.min + 2 ^ t.bits)
   return .num v
 
 -- Division rounds toward zero, including for negative divisors. Both
 -- quotient and remainder reject signed MIN / -1 before computing a value.
-private def binary (op : Op) (t : Ty) (x y : Int) : Option Value := do
+def binary (op : Op) (t : Ty) (x y : Int) : Option Value := do
   match op with
   | .eq => return .flag (x == y)
   | .gt => return .flag (decide (x > y))
@@ -131,7 +131,7 @@ private def binary (op : Op) (t : Ty) (x y : Int) : Option Value := do
       | _ => x.toNat ^^^ y.toNat
     checked t r
 
-private def rhs (f : Frame) : Rhs → Option Value
+def rhs (f : Frame) : Rhs → Option Value
   | .use a => operand f a
   | .load id none => get f id
   | .load id (some i) => do
@@ -144,19 +144,19 @@ private def rhs (f : Frame) : Rhs → Option Value
   | .repeatVal len a => do return .vector (List.replicate len (← number f a))
   | .len id => do return .num (← array f id).length
 
-private def assign (f : Frame) (dst : Nat) (a : Atom) : Option Nat → Option Frame
+def assign (f : Frame) (dst : Nat) (a : Atom) : Option Nat → Option Frame
   | none => do set f dst (← operand f a)
   | some i => do
     let (xs, j) ← index f dst (.copy i)
     set f dst (.vector (xs.set j (← number f a)))
 
-private def argument (f : Frame) : Arg → Option Value
+def argument (f : Frame) : Arg → Option Value
   | .value a => operand f a
   | .mut i | .shared i => get f i
 
 -- References in this fragment are whole locals with disjoint mutable
 -- arguments. Only mutable parameters are copied back to the caller.
-private def restore (after : Frame) (f : Frame) (i : Nat) : List Arg → Option Frame
+def restore (after : Frame) (f : Frame) (i : Nat) : List Arg → Option Frame
   | [] => some f
   | .mut dst :: rest => do restore after (← set f dst (← get after i)) (i+1) rest
   | _ :: rest => restore after f (i+1) rest
