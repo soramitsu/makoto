@@ -29,7 +29,7 @@ inductive Stmt where
   | check (site : Nat) (prop : Formula)
   | branch (site : Nat) (test : Arg) (yes no : Stmt)
   | loop (site : Nat) (head : Stmt) (test : Arg) (invs : List Formula)
-      (rank : Formula) (body : Stmt)
+      (rank : List Formula) (body : Stmt)
   | brk (site depth : Nat)
   | cont (site depth : Nat)
   | ret (site : Nat) (x : Arg)
@@ -52,7 +52,7 @@ structure Proc where
   requires : List Formula
   ensures : List Formula
   body : Stmt
-  rank : Option Formula := none
+  rank : Option (List Formula) := none
   deriving DecidableEq
 
 inductive Item where
@@ -79,7 +79,7 @@ private def relax (edges : List (List Nat × Nat)) (levels : List Nat) : List Na
   edges.map fun (targets,i) => targets.foldl (fun level j =>
     if j = i then level else max level ((levels[j]?).getD 0 + 1)) 0
 
-def priority (ds : Table) (id : Nat) : Nat :=
+def graphPriority {α : Type} (ds : List α) (callees : α → List Nat) (id : Nat) : Nat :=
   let edges := (ds.map callees).zipIdx
   -- Reuse the existing order when no procedure calls a later one.
   if edges.all (fun (targets,i) => targets.all (fun j => decide (j ≤ i))) then id
@@ -87,5 +87,7 @@ def priority (ds : Table) (id : Nat) : Nat :=
     let levels := (List.range ds.length).foldl (fun prev _ => relax edges prev)
       (List.replicate ds.length 0)
     (levels[id]?).getD 0
+
+def priority (ds : Table) := graphPriority ds callees
 
 end Makoto.S1.Bridge

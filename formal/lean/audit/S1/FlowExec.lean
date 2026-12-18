@@ -1,4 +1,5 @@
 import FlowCore
+import FlowTuple
 import Generator
 
 /-! Executable projection for decoded u32 procedures. The checked Core
@@ -86,17 +87,16 @@ def pre (f : Proc) (s : State) : Prop :=
 
 def post (f : Proc) (s : State) (v : Int) := wf v ∧ clauses s (some v) f.ensures
 
-def inv (qs : List Formula) (rank : Formula) (s : State) : Prop :=
-  clauses s none qs ∧ defined s none rank
+def rankValues (s : State) (rank : List Formula) := rank.map (eval s none)
 
--- Rules 2 constrains the old value at a back edge or recursive call.
--- A last step from zero to a negative value is valid. The extra unit
--- distinguishes a zero rank from every possible negative final rank.
-theorem descent_iff (a b : Int) :
-    (a + 1).toNat < (b + 1).toNat ↔ 0 ≤ b ∧ a < b := by omega
+def rankDefined (s : State) (rank : List Formula) := ∀ q ∈ rank, defined s none q
 
-def order (rank : Formula) : Order State :=
-  measureOrder fun s => (eval s none rank + 1).toNat
+def inv (qs rank : List Formula) (s : State) : Prop :=
+  clauses s none qs ∧ rankDefined s rank
+
+def order (rank : List Formula) : Order State :=
+  ⟨fun t s => Tuple.Less (rankValues t rank) (rankValues s rank),
+    Tuple.wellFounded (fun s => eval s none) rank⟩
 
 def actual (s : State) (args : List Arg) := initial (args.map (read s))
 
@@ -169,43 +169,39 @@ def function (ds : Table) (id : Nat) (f : Proc) : Function State Int where
   post s _ v := post f s v
   total := true
 
-def callHeight (f : Proc) (s : State) : Nat :=
-  match f.rank with
-  | some q => (eval s none q + 1).toNat
-  | none => 0
+def callHeight (f : Proc) (s : State) := rankValues s (f.rank.getD [])
 
-private def level (ds : Table) (frame : Nat × State) : Nat :=
-  match ds[frame.1]? with
-  | some (.proc f) => callHeight f frame.2
-  | _ => 0
+private def callOrder (ds : Table) (i : Nat) : Order State :=
+  match ds[i]? with
+  | some (.proc f) => order (f.rank.getD [])
+  | _ => order []
 
 -- A lower call-graph priority resets the measure. Within one procedure,
 -- compare entry snapshots with the same order used for a loop edge.
 def below (ds : Table) (child caller : Nat × State) :=
   priority ds child.1 < priority ds caller.1 ∨
-    (child.1 = caller.1 ∧ level ds child < level ds caller)
+    (child.1 = caller.1 ∧ (callOrder ds caller.1).less child.2 caller.2)
 
 theorem below_wf (ds : Table) : WellFounded (below ds) := by
   apply WellFounded.intro
   rintro ⟨i,s⟩
-  generalize order : priority ds i = n
+  generalize level : priority ds i = n
   induction n using Nat.strongRecOn generalizing i s with
   | ind n prev =>
-    generalize eq : level ds (i,s) = k
-    induction k using Nat.strongRecOn generalizing s with
-    | ind k earlier =>
+    induction s using (callOrder ds i).wf.induction with
+    | h s earlier =>
       constructor
       rintro ⟨j,t⟩ (lt | ⟨same,lt⟩)
       · change priority ds j < priority ds i at lt
-        exact prev _ (order ▸ lt) j t rfl
+        exact prev _ (level ▸ lt) j t rfl
       · change j = i at same
         subst j
-        exact earlier _ (eq ▸ lt) t rfl
+        exact earlier t lt
 
 theorem self_below {ds : Table} {i : Nat} {f : Proc} {s t : State}
     (atI : ds[i]? = some (.proc f)) :
-    below ds (i,t) (i,s) ↔ callHeight f t < callHeight f s := by
-  simp [below,level,atI]
+    below ds (i,t) (i,s) ↔ Tuple.Less (callHeight f t) (callHeight f s) := by
+  simp [below,callOrder,atI,order,callHeight]
 
 -- The only decoded entry shape is an empty main returning unit. Its
 -- sentinel cannot be used as a procedure result. External records cannot
@@ -291,10 +287,10 @@ theorem wp_cont {depth : Nat} :
 theorem wp_brk {depth : Nat} :
     wp (program ds) caller (code ds id f (.brk site depth)) Q s ↔ Q s (.brk depth) := by rfl
 
-def nextRound (qs : List Formula) (rank : Formula) (u : State) (q : Post State Int) :=
+def nextRound (qs : List Formula) (rank : List Formula) (u : State) (q : Post State Int) :=
   loopPost true (inv qs rank) (order rank) u q
 
-theorem wp_loop {head body : Stmt} {qs : List Formula} {rank : Formula} :
+theorem wp_loop {head body : Stmt} {qs rank : List Formula} :
     wp (program ds) caller (code ds id f (.loop site head a qs rank body)) Q s ↔
       inv qs rank s ∧ ∀ u, inv qs rank u →
         wp (program ds) caller (code ds id f head)
@@ -321,9 +317,10 @@ theorem wp_loop {head body : Stmt} {qs : List Formula} {rank : Formula} :
   rfl
 
 theorem next_iff {qs : List Formula} {rank : Formula} {t : State} :
-    nextRound qs rank s Q t .next ↔
-      inv qs rank t ∧ (eval t none rank + 1).toNat < (eval s none rank + 1).toNat := by
-  exact ⟨fun h => ⟨h.1,h.2 rfl⟩,fun h => ⟨h.1,fun _ => h.2⟩⟩
+    nextRound qs [rank] s Q t .next ↔
+      inv qs [rank] t ∧ (eval t none rank + 1).toNat < (eval s none rank + 1).toNat := by
+  rw [descent_iff]
+  simp [nextRound,loopPost,back,order,rankValues,Tuple.Less]
 
 theorem pre_one (arity : f.arity = 1) :
     pre f s ↔ ∃ x, s = initial [x] ∧ wf x ∧ clauses s none f.requires := by
@@ -352,9 +349,9 @@ theorem pre_two (arity : f.arity = 2) :
     rcases mem with rfl | rfl <;> assumption
 
 theorem inv_reg_le {i k : Nat} :
-    inv [.binary .le (.reg i) (.num k)] (.reg i) s ↔
+    inv [.binary .le (.reg i) (.num k)] [.reg i] s ↔
       ∃ x, s i = some x ∧ wf x ∧ x ≤ (k : Int) := by
-  cases h : s i <;> simp [inv,clauses,holds,defined,eval,compute,h,wf]
+  cases h : s i <;> simp [inv,rankDefined,clauses,holds,defined,eval,compute,h,wf]
   omega
 
 -- Neither an absent register nor an overflowing arithmetic operation

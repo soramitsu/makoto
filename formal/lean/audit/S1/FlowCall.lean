@@ -170,7 +170,7 @@ theorem arguments_sound {xs : List Term} (real : Realizes path s ρ)
   rw [(argument_value real ok).2]
   exact ⟨by simp [actual,initial,eq],bounded a (List.mem_of_getElem? eq)⟩
 
-private theorem arguments_scoped {xs : List Term} (scope : Scoped path)
+theorem arguments_scoped {xs : List Term} (scope : Scoped path)
     (compiled : args.mapM (argument path) = some xs) (le : path.decls.length ≤ n) :
     ∀ (i : Nat) t, xs[i]? = some t → Within n t := by
   intro _ _ found

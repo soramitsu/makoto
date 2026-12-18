@@ -20,10 +20,6 @@ private def isProc : Option Item → Bool
   | some (.proc _) => true
   | _ => false
 
-private def register : Formula → Bool
-  | .reg _ => true
-  | _ => false
-
 def staticOK (ds : Table) (id : Nat) (f : Proc) : Stmt → Bool
   | .skip | .check .. => true
   | .put _ dst a => decide (f.arity ≤ dst) && kind f dst == argKind f a && literalOK a
@@ -35,7 +31,7 @@ def staticOK (ds : Table) (id : Nat) (f : Proc) : Stmt → Bool
       decide (priority ds j < priority ds id) && isProc ds[j]? && args.all (wordOK f)
   | .branch _ test a b => argKind f test == some true &&
       staticOK ds id f a && staticOK ds id f b
-  | .loop _ h test _ rank b => argKind f test == some true && register rank &&
+  | .loop _ h test _ rank b => argKind f test == some true && decide (rank ≠ []) &&
       staticOK ds id f h && staticOK ds id f b
   | .brk .. | .cont .. => false
 
@@ -45,8 +41,6 @@ theorem static_spec (ds : Table) (id : Nat) (f : Proc) (cmd : Stmt) :
     cases a <;> simp [literalOK,Literal]
   have word (a : Arg) : wordOK f a = true ↔ WordArg f a := by
     cases a <;> simp [wordOK,WordArg]
-  have reg (q : Formula) : register q = true ↔ ∃ i, q = .reg i := by
-    cases q <;> simp [register]
   have proc (item : Option Item) : isProc item = true ↔ ∃ g, item = some (.proc g) := by
     rcases item with _ | (_|_|_) <;> simp [isProc]
   induction cmd <;> simp [staticOK,Static,Test,and_assoc, *]

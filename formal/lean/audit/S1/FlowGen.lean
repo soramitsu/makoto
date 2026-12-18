@@ -1,5 +1,5 @@
 import FlowCore
-import FlowTerms
+import FlowTuple
 
 /-! Independent rules-2 symbolic execution. Binder positions are local to
 each path. Local version numbers, in contrast, are allocated item-wide. -/
@@ -158,9 +158,9 @@ def cut (f : Proc) (s : Cursor) (head body : Stmt) : Option Cursor :=
     else some t
 
 def backEdge (back : Cursor) (f : Proc) (site : Nat)
-    (invariants : List Term) (old now : Term) : Cursor :=
+    (invariants : List Term) (old now : List Term) : Cursor :=
   let kept := bundle back f site "invariant_preserved" invariants true
-  kept.raise f site "termination" (.and (.le (.int 0) old) (.lt now old))
+  kept.raise f site "termination" (Tuple.descent now old)
 
 def run (ds : Table) (f : Proc) : Stmt → Cursor → Option (Option Path × Supply)
   | .skip, s => some (some s.path, s.supply)
@@ -198,12 +198,12 @@ def run (ds : Table) (f : Proc) : Stmt → Cursor → Option (Option Path × Sup
     let start := bundle s f i "invariant_entry" (← qs.mapM (expr s.path.vars none)) true
     let fresh ← cut f ⟨s.path,start.supply⟩ head body
     let before := fresh.learn (← qs.mapM (expr fresh.path.vars none))
-    let old ← expr before.path.vars none rank
+    let old ← rank.mapM (expr before.path.vars none)
     let (some p,u) ← run ds f head before | none
     let v ← argument p test
     let (some back,w) ← run ds f body ((Cursor.mk p u).learn [.eq v (.bool true)]) | none
     let invariants ← qs.mapM (expr back.vars none)
-    let now ← expr back.vars none rank
+    let now ← rank.mapM (expr back.vars none)
     let last := backEdge ⟨back,w⟩ f i invariants old now
     return (some ((Cursor.mk p u).learn [.eq v (.bool false)]).path,last.supply)
   | .ret i x, s => do

@@ -35,7 +35,7 @@ def Static (ds : Table) (id : Nat) (f : Proc) : Stmt → Prop
   | .call _ dst j args => f.arity ≤ dst ∧ priority ds j < priority ds id ∧
       (∃ g, ds[j]? = some (.proc g)) ∧ ∀ a ∈ args, WordArg f a
   | .branch _ test a b => Test f test ∧ Static ds id f a ∧ Static ds id f b
-  | .loop _ h test _ rank b => Test f test ∧ (∃ i, rank = .reg i) ∧
+  | .loop _ h test _ rank b => Test f test ∧ rank ≠ [] ∧
       Static ds id f h ∧ Static ds id f b
   | .brk .. | .cont .. => False
 

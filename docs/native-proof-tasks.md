@@ -27,16 +27,18 @@ and [acceptance checklist](../examples/0.2/DEFINITION-OF-DONE.md) describe the s
 [arithmetic table proof](../formal/lean/audit/S1/ScalarTable.lean),
 [byte-bound addition proof](../formal/lean/audit/S1/Release.lean),
 [countdown proof](../formal/lean/audit/S1/FlowRelease.lean),
-[word procedure theorem](../formal/lean/audit/S1/FlowGeneral.lean) and
-[extended control theorem](../formal/lean/audit/S1/FlowExtended.lean).
+[word procedure theorem](../formal/lean/audit/S1/FlowGeneral.lean),
+[extended control theorem](../formal/lean/audit/S1/FlowExtended.lean) and
+[mutable call theorem](../formal/lean/audit/S1/MutRelease.lean).
 Use the pinned Lean toolchain and Linux release tools in a frozen checkout
 with a separate Cargo target directory.
 
 ```sh
-export RUSTUP_TOOLCHAIN=1.94.1 KAMOTSU_EVIDENCE_CACHE=off LEAN_NUM_THREADS=2
+export RUSTUP_TOOLCHAIN=1.94.1 KAMOTSU_EVIDENCE_CACHE=off LEAN_NUM_THREADS=2 CARGO_INCREMENTAL=0
 cargo fetch --locked
 cargo build --release --locked --offline -p kamotsu
 python3 -B formal/lean/tests/check_tokens.py
+python3 -B formal/lean/audit/S1/check.py --release --kamotsu target/release/kamotsu
 python3 -B formal/lean/audit/S1/check.py --release --controls --kamotsu target/release/kamotsu
 cargo test --release --locked --offline -p ukehi
 cargo test --release --locked --offline -p kamotsu --test native_proofs
@@ -45,9 +47,9 @@ target/release/kamotsu --package libraries/norito proof-coverage
 ```
 
 Kernel replay passed with and without controls. The audit checked the
-transitive assumptions of 461 distinct conclusions normally and 508 with
-controls. Eleven source variants passed independent release verification and
-identical locked rebuilds. The release build refused 23 invalid variants at the
+transitive assumptions of 591 distinct conclusions normally and 666 with
+controls. Sixteen source variants passed independent release verification and
+identical locked rebuilds. The release build refused 37 invalid variants at the
 expected obligations. The original fixture
 has 5,049 canonical Core bytes with identity
 `sha256:4d6ebcd353fb0f3bfb7a80681ac671fe9f5d79df6ae41d642330f8ae9404ecbc`.
@@ -119,6 +121,14 @@ from a loop to a recursive helper with a precondition. Separate checks
 reject cyclic calls between procedures, jumps to a loop from its own
 head and reuse of a valid inventory for changed Core.
 
+The [tuple checks](../formal/lean/audit/S1/tuple_cases.py) cover 18/18
+obligations for a two-component recursive measure and a three-component
+loop measure. Six edits reopen one termination goal each. The
+[mutable call checks](../formal/lean/audit/S1/mutable_cases.py) cover
+18/18 obligations for repeated swaps, mixed argument modes and a forward
+call that clears a local. Eight edits reopen one goal each. These proofs
+track pre-call values and writeback to distinct whole roots.
+
 Ukehi now intersects normal completion and all targeted continues for
 loop cuts, propagates outer jumps through nested loops, and consumes a
 moved switch input before processing the arms. [Masks](../formal/lean/audit/S1/Masks.lean)
@@ -129,8 +139,8 @@ acceptance fixtures and both signed Norito revisions. The separate pinned
 library replayed 2,804/2,804. The ignored tests require the historical
 Git objects in the three library repositories.
 
-**First open proof families.** Extend the word procedure proof to
-lexicographic tuples, mutable parameters and public contract cases.
+**First open proof families.** Extend mutable calls to branches, loops,
+recursion and projected loans. Cover public contract cases.
 Interpret the remaining decoded Core and specification forms. Prove how
 Rust obtains each guard, version, edge effect and ordered goal used in
 the join and loop models. Discharge the remaining

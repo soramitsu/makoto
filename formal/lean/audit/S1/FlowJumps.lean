@@ -8,7 +8,7 @@ variable {ds : Table} {id site depth : Nat} {f : Proc} {fr : Target} {p : Cursor
 
 def checkBack (f : Proc) (site : Nat) (fr : Target) (p : Cursor) : Option Supply := do
   let ts ← fr.qs.mapM (expr p.path.vars none)
-  let now ← expr p.path.vars none fr.rank
+  let now ← fr.rank.mapM (expr p.path.vars none)
   return (backEdge p f site ts fr.old now).supply
 
 def fall (f : Proc) (site : Nat) (fr : Target) (r : Paths) : Option Supply :=
@@ -26,8 +26,8 @@ def resumeAt (f : Proc) (site depth : Nat) : Engine := fun k p => do
 
 theorem checked_back (done : checkBack f site fr p = some w) (ok : Proved w) :
     Proved p.supply ∧ ∀ {s ρ}, Typed f s → Realizes p.path s ρ →
-      clauses s none fr.qs ∧ defined s none fr.rank ∧
-      0 ≤ fr.old.val ρ ∧ eval s none fr.rank < fr.old.val ρ := by
+      clauses s none fr.qs ∧ rankDefined s fr.rank ∧
+      Tuple.Less (rankValues s fr.rank) (fr.old.map (Term.val ρ)) := by
   simp only [checkBack,Option.bind_eq_bind,Option.bind_eq_some_iff,Option.pure_def,
     Option.some.injEq] at done
   obtain ⟨ts,compiled,now,after,rfl⟩ := done

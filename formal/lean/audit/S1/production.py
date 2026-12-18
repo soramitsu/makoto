@@ -14,6 +14,8 @@ import extended
 import flow_controls
 import flow_terms
 import host_table
+import mutable_cases
+import tuple_cases
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
@@ -461,4 +463,6 @@ end {label}
         flow_table(exe, work, directory, controls, kamotsu)
         accumulator.generate(directory, exe, work, controls, kamotsu)
         extended.generate(directory, exe, work, controls, kamotsu)
+        tuple_cases.generate(directory, exe, work, controls, kamotsu)
+        mutable_cases.generate(directory, exe, work, controls, kamotsu)
     print(f"Observed {info['core']} and {len(info['goals'])} ordered rules-2 statements", flush=True)

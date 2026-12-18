@@ -12,7 +12,9 @@ import accumulator
 import extended
 import flow_controls
 import inventory
+import mutable_cases
 import production
+import tuple_cases
 
 
 HERE = Path(__file__).resolve().parent
@@ -27,11 +29,13 @@ MODULES = """Control Rules Soundness Generator Join Cuts Examples Refinement Def
 Instructions Switch Heap Allocations Environment Loans Tasks Stacks Locks Sync
 Effects Host Package Production Addition
 Interpreted Table Scheduled Spawn SchemaSyntax Schema Binders Masks Scalar ScalarTable
-FlowCore FlowTerms FlowGen FlowDecode FlowExec FlowFamily FlowWP FlowShape
+FlowCore FlowTerms FlowTuple FlowGen FlowDecode FlowExec FlowFamily FlowWP FlowShape
 FlowSound FlowComplete FlowPath FlowJoin FlowCut FlowFrame FlowCall FlowLoop
 FlowTrace FlowScope FlowRelease FlowLink
 FlowTriple FlowModel FlowStatic FlowSteps FlowIteration FlowEntry FlowCompose FlowGeneral
-FlowRecursion FlowEdges FlowBranches FlowExits FlowJumps FlowRounds FlowCompile FlowExtended""".split()
+FlowRecursion FlowEdges FlowBranches FlowExits FlowJumps FlowRounds FlowCompile FlowExtended
+Owned OwnedTransfer MutCore MutDecode MutPath MutStore MutBindings MutLinks
+MutCall MutRelease""".split()
 CHECKED = """run_safe terminates Terminates.completes sound Forward.exact_wp Forward.exact
 Forward.sound Join.join Join.distinct Join.continuation
 Cuts.intersection Cuts.history Cuts.allocated Cuts.increasing Cuts.distinct Cuts.entry
@@ -86,10 +90,12 @@ eval_binary_copies Straight.Expr.stable Straight.Fact.stable Straight.previous
 Straight.step Straight.advance Straight.block Straight.establishes Straight.covered
 Straight.Expr.closed Straight.Fact.closed Straight.generated Straight.sound Straight.released
 Straight.from_bytes Straight.observed_valid Straight.observed_table
-Bridge.Inventory.rendered Bridge.coverage Bridge.item_at Bridge.procedure Bridge.externals
+Bridge.valid_cons Bridge.Inventory.rendered Bridge.coverage Bridge.item_at Bridge.procedure Bridge.externals
 Bridge.entry Bridge.call_bound Bridge.projected Bridge.Controls.stopped_head
 Bridge.Controls.forward_call Bridge.Controls.cyclic_calls
-Bridge.wp_put Bridge.wp_binary Bridge.wp_branch Bridge.wp_call Bridge.wp_loop Bridge.wp_check
+Bridge.lookup Bridge.total Bridge.pre_one Bridge.pre_two Bridge.next_iff
+Bridge.wp_skip Bridge.wp_cont Bridge.wp_brk Bridge.wp_put Bridge.wp_binary
+Bridge.wp_branch Bridge.wp_call Bridge.wp_loop Bridge.wp_check
 Bridge.wp_seq Bridge.wp_ret Bridge.inv_reg_le Bridge.missing_read Bridge.overflow
 Bridge.prev_wp Bridge.drain_wp Bridge.obligations_wp Bridge.obligations_forward
 Bridge.obligations_correct Bridge.obligations_of_wp Bridge.obligations_iff
@@ -98,11 +104,13 @@ Bridge.FitsAt.stable Bridge.Fits.stable Bridge.FitsAt.append Bridge.Fits.appendI
 Bridge.Emit.Within.stable Bridge.Emit.Within.mono Bridge.Emit.Realizes.stable
 Bridge.Emit.shift_val Bridge.Emit.Within.shifted Bridge.Emit.merge_sound Bridge.Emit.merge_scoped
 Bridge.Emit.merge_prefix Bridge.Emit.merge_raised Bridge.Emit.merge_collision_control
-Bridge.Emit.cut_sound Bridge.Emit.Frame.trans Bridge.Emit.return_word Bridge.Emit.run_frame Bridge.Emit.round_frame
+Bridge.Emit.prior_raise Bridge.Emit.write_raised Bridge.Emit.cut_raised Bridge.Emit.prior_back
+Bridge.Emit.order_mem Bridge.Emit.cut_sound Bridge.Emit.Frame.refl Bridge.Emit.Frame.trans
+Bridge.Emit.return_word Bridge.Emit.run_frame Bridge.Emit.round_frame
 Bridge.Emit.Rounds.frame Bridge.Emit.cut_reached Bridge.Emit.loop_last
 Bridge.Emit.expr_sound Bridge.Emit.expr_scoped Bridge.Emit.expr_list Bridge.Emit.expr_list_scoped
 Bridge.Emit.bundle_holds Bridge.Emit.bundle_prior Bridge.Emit.argument_value
-Bridge.Emit.argument_scoped Bridge.Emit.arguments_sound Bridge.Emit.invoke_prior
+Bridge.Emit.argument_scoped Bridge.Emit.arguments_scoped Bridge.Emit.arguments_sound Bridge.Emit.invoke_prior
 Bridge.Emit.invoke_scoped Bridge.Emit.invoke_sound Bridge.Emit.invoke_wp Bridge.Emit.invoke_typed
 Bridge.Emit.CallControls.ordered Bridge.Emit.CallControls.swapped Bridge.Emit.Typed.actual
 Bridge.Emit.loop_entry Bridge.Emit.loop_head Bridge.Emit.loop_back
@@ -116,6 +124,7 @@ Bridge.from_bytes Bridge.Checked.exact Bridge.Checked.returns Bridge.observed_va
 Bridge.observed_checked Bridge.observed_general Bridge.observed_table Bridge.observed_result
 Bridge.Emit.refresh Bridge.Total.Triple.mono Bridge.Total.Triple.mono_run
 Bridge.Total.seq Bridge.Total.choose Bridge.Total.brk Bridge.Total.cont Bridge.Total.loop
+Bridge.Total.static_spec Bridge.Total.snapshot
 Bridge.Total.simple Bridge.Total.call Bridge.Total.Same.set Bridge.Total.tested Bridge.Total.guarded
 Bridge.Total.allowed_proc Bridge.Total.default_allowed Bridge.Total.local_rejected
 Bridge.Total.overwrite_rejected Bridge.Total.write_value Bridge.Total.models_skip
@@ -124,8 +133,26 @@ Bridge.Total.models_loop Bridge.Total.initialize_path Bridge.Total.models_call
 Bridge.Total.models_seq Bridge.Total.models_branch Bridge.Total.models Bridge.Total.verified
 Bridge.Total.correct Bridge.Total.released Bridge.Total.decoded
 Bridge.descent_iff Bridge.below_wf Bridge.self_below Bridge.Emit.back_valid
+Bridge.Tuple.wellFounded Bridge.Tuple.descent_spec Bridge.Tuple.malformed Bridge.Tuple.reset
+Bridge.Emit.rank_sound Bridge.Emit.rank_stable Bridge.Extended.rank_snapshot
 Bridge.Total.of_verified Bridge.Total.argument_snapshot
-Bridge.observed_extended Bridge.Accumulator.extended""".split() + accumulator.NAMES + extended.NAMES
+Bridge.observed_extended Bridge.Accumulator.extended
+Bridge.Inventory.unique Bridge.Extended.selected Bridge.Controls.tuple_ranks""".split()
+CHECKED += accumulator.NAMES + extended.NAMES + tuple_cases.NAMES + mutable_cases.NAMES
+CHECKED += ["Owned." + name for name in """
+modes length_eq edit_iff edit_ok edit_exists exclusive unique restored preserved result
+writeback_edit unchanged_edit writeback unchanged decode_mut decode_shared disjoint
+suspended available prepare_iff transfer""".split()]
+CHECKED += ["Mutable." + name for name in """
+Frame.write Frame.resume coverage item_at entry externals procedure call_bound acyclic projected
+Controls.forward
+Controls.loans Controls.snapshots Controls.stores
+Vars.stable Bound.mono Vars.paired Bound.paired Context.vars Context.advance Context.word enabled_wp
+put_sound binary_sound assertion_sound StoreControls.illegal StoreControls.overflow StoreControls.current
+Fresh.trans expose_sound renew_all outputs_ready link_value targets_live targets_frame
+current_vars current_bound effects_sound each_of_map equations_sound
+summarize_sound after_sound call_sound emit_sound finish_sound block_sound Matches.unique
+procedure_goals verified all_goals correct released decoded loan_return""".split()]
 CHECKED += ["Bridge.Extended." + name for name in """
 self_prior self_scoped self_descent self_triple Descent.transport forward lift_output
 branch_sound exit_raised exit_scope exit_sound checked_back fall_prior fall_descent
@@ -138,7 +165,7 @@ exit_collision_control CompileControls.both_return CompileControls.reject_bad_ca
 CompileControls.stopped_head CompileControls.reject_bad_flow""".split()]
 CONTROLS = """Production.commuted_correct Production.repeated_wrong Production.weakened_wrong
 Straight.changed_refused Straight.changed_false""".split() + flow_controls.NAMES + accumulator.CONTROLS
-CONTROLS += extended.CONTROLS
+CONTROLS += extended.CONTROLS + tuple_cases.CONTROLS + mutable_cases.CONTROLS
 
 
 def replay(directory, name):
@@ -192,7 +219,7 @@ def check(directory, args):
     replay(directory, "ScalarObserved")
     replay(directory, "FlowObserved")
     replay(directory, "Accumulator")
-    for module in extended.MODULES:
+    for module in [*extended.MODULES, *tuple_cases.MODULES, *mutable_cases.MODULES]:
         replay(directory, module)
     if args.controls:
         replay(directory, "FlowControls")
@@ -204,7 +231,8 @@ def check(directory, args):
     # every conclusion into the observation and the imported definitions.
     imports = ["AxiomCheck", "Examples", "Cuts", "Expressions", "Ghost", "Switch", "Spawn",
                "Allocations", "Loans", "Locks", "Environment", "HostTable", "Sync",
-               "Binders", "Masks", "ScalarObserved", "Accumulator", *extended.MODULES,
+               "Binders", "Masks", "ScalarObserved", "Accumulator",
+               *extended.MODULES, *tuple_cases.MODULES, *mutable_cases.MODULES,
                "FlowControls" if args.controls else "FlowObserved",
                "Mutations" if args.controls else "Release"]
     audit = "".join(f"import {module}\n" for module in imports)

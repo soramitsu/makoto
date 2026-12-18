@@ -45,8 +45,10 @@ The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
    [Extended.released](../formal/lean/audit/S1/FlowExtended.lean) checks
    early returns, labeled jumps, forward calls and direct recursion. Its
    [five fixtures](../formal/lean/audit/S1/extended.py) add 31 goals and
-   eleven single-goal failures. Across all nine fixtures, the compiler and
-   native release gate accept eleven source variants and reject 23.
+   eleven single-goal failures. The [tuple checks](../formal/lean/audit/S1/tuple_cases.py)
+   add 18 goals and six failures. The [mutable call checks](../formal/lean/audit/S1/mutable_cases.py)
+   add 18 goals and eight failures. Across all fourteen fixtures, the compiler
+   and native release gate accept sixteen source variants and reject 37.
 3. The [observer](../formal/lean/audit/S1/production.rs) and
    [release comparisons](../formal/lean/audit/S1/production.py) still mediate
    between the installed tools and the checked objects. A general proof
@@ -70,10 +72,15 @@ The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
    loop's saved rank for each continue and
    [FlowExits](../formal/lean/audit/S1/FlowExits.lean) checks the selected
    exit with shared declarations in allocation order.
-   [FlowRecursion](../formal/lean/audit/S1/FlowRecursion.lean) checks one
-   mathematical measure against the immutable entry arguments. A final
-   negative value is admissible. A negative starting value on a descent
-   edge fails. Tuple measures and aliasing remain outside this proof.
+   [FlowRecursion](../formal/lean/audit/S1/FlowRecursion.lean) checks
+   the callee measure against the immutable entry arguments.
+   [FlowTuple](../formal/lean/audit/S1/FlowTuple.lean) requires exact equality
+   of earlier components and a strict decrease from a nonnegative value
+   at the selected position. Later components may reset.
+   [MutRelease](../formal/lean/audit/S1/MutRelease.lean) separately checks
+   straight-line word procedures with whole-root loans, including the
+   transfer of exclusive arguments back to their caller. Combining these
+   loans with branches, loops or recursion remains open.
    A universal correspondence with Rust remains open. The constructor
    inventory only detects drift. The audit makes no production promotion,
    machine-code refinement or change to the trust assigned to a profile.

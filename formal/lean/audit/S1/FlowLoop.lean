@@ -4,7 +4,7 @@ import FlowCall
 namespace Makoto.S1.Bridge.Emit
 
 variable {f : Proc} {p back : Cursor} {site : Nat} {qs : List Formula} {ts : List Term}
-    {s u : State} {ρ σ : Env} {rank : Formula} {old now : Term}
+    {s u : State} {ρ σ : Env} {rank : List Formula} {old now : List Term}
 
 theorem Typed.actual {path : Path} (typed : Typed f s) (real : Realizes path s ρ) :
     ∀ i t, path.vars i = some t → s i = some (t.val ρ) ∧ wf (t.val ρ) := by
@@ -17,6 +17,33 @@ theorem Typed.actual {path : Path} (typed : Typed f s) (real : Realizes path s �
   · simp [fits] at ok
     unfold wf
     omega
+
+-- Evaluate the entire tuple in one frame. The equality is positional,
+-- since each later disjunct compares all preceding components in order.
+theorem rank_sound {vars : Scope}
+    (known : ∀ i t, vars i = some t → s i = some (t.val ρ) ∧ wf (t.val ρ))
+    (compiled : rank.mapM (expr vars none) = some ts) :
+    rankDefined s rank ∧ ts.map (Term.val ρ) = rankValues s rank := by
+  induction rank generalizing ts with
+  | nil => cases compiled; exact ⟨by simp [rankDefined],rfl⟩
+  | cons q rest ih =>
+    simp only [List.mapM_cons,Option.bind_eq_bind,Option.bind_eq_some_iff,Option.pure_def,
+      Option.some.injEq] at compiled
+    obtain ⟨t,first,tail,more,rfl⟩ := compiled
+    obtain ⟨hd,value⟩ := expr_sound (v := none) known (by simp) first
+    obtain ⟨tl,values⟩ := ih more
+    refine ⟨?_,?_⟩
+    · intro m mem
+      rcases List.mem_cons.mp mem with rfl | h
+      · exact hd
+      · exact tl _ h
+    · rw [List.map_cons,value,values]
+      rfl
+
+theorem rank_stable {n : Nat} (ok : ∀ t ∈ ts, Within n t)
+    (same : ∀ i, i < n → ρ i = σ i) :
+    ts.map (Term.val ρ) = ts.map (Term.val σ) :=
+  List.map_congr_left fun t mem => (ok t mem).stable same
 
 theorem loop_entry (typed : Typed f s) (real : Realizes p.path s ρ)
     (compiled : qs.mapM (expr p.path.vars none) = some ts)
@@ -52,10 +79,10 @@ private theorem history (p : Cursor) (f : Proc) (site : Nat) (kind : String) (ts
 
 theorem back_valid (finish : Realizes back.path u σ) (finalType : Typed f u)
     (compiled : qs.mapM (expr back.path.vars none) = some ts)
-    (after : expr back.path.vars none rank = some now)
+    (after : rank.mapM (expr back.path.vars none) = some now)
     (valid : Valid ((backEdge back f site ts old now).supply.raised.map Prod.snd)) :
-    clauses u none qs ∧ defined u none rank ∧
-      0 ≤ old.val σ ∧ eval u none rank < old.val σ := by
+    clauses u none qs ∧ rankDefined u rank ∧
+      Tuple.Less (rankValues u rank) (old.map (Term.val σ)) := by
   let kept := bundle back f site "invariant_preserved" ts true
   have prefixGoals : Valid (kept.supply.raised.map Prod.snd) := by
     intro g m
@@ -64,7 +91,7 @@ theorem back_valid (finish : Realizes back.path u σ) (finalType : Typed f u)
     exact List.mem_append_left _ m
   have facts := bundle_holds prefixGoals finish.1 finish.2.1
   have restored := (expr_list (v := none) (finalType.actual finish) (by simp) compiled).mpr facts
-  obtain ⟨later,h₁⟩ := expr_sound (v := none) (finalType.actual finish) (by simp) after
+  obtain ⟨later,h₁⟩ := rank_sound (finalType.actual finish) after
   refine ⟨restored,later,?_⟩
   unfold backEdge Cursor.raise at valid
   rw [List.map_append] at valid
@@ -72,20 +99,21 @@ theorem back_valid (finish : Realizes back.path u σ) (finalType : Typed f u)
   simp only [history,Cursor.learn] at last
   have goal := last finish.1 (fun t m =>
     (List.mem_append.mp m).elim (finish.2.1 t) (facts t))
-  simpa [Term.holds,Term.val,h₁] using goal
+  rw [← h₁]
+  exact ((Tuple.descent_spec _ _ _).mp goal).2
 
 theorem loop_back (scope : Scoped p.path) (start : Realizes p.path s ρ)
     (initialType : Typed f s) (finish : Realizes back.path u σ) (finalType : Typed f u)
     (stable : ∀ i, i < p.path.decls.length → ρ i = σ i)
     (compiled : qs.mapM (expr back.path.vars none) = some ts)
-    (prior : expr p.path.vars none rank = some old)
-    (after : expr back.path.vars none rank = some now)
+    (prior : rank.mapM (expr p.path.vars none) = some old)
+    (after : rank.mapM (expr back.path.vars none) = some now)
     (valid : Valid ((backEdge back f site ts old now).supply.raised.map Prod.snd)) :
-    clauses u none qs ∧ defined s none rank ∧ defined u none rank ∧
-      0 ≤ eval s none rank ∧ eval u none rank < eval s none rank := by
-  obtain ⟨before,h₀⟩ := expr_sound (v := none) (initialType.actual start) (by simp) prior
+    clauses u none qs ∧ rankDefined s rank ∧ rankDefined u rank ∧
+      Tuple.Less (rankValues u rank) (rankValues s rank) := by
+  obtain ⟨before,h₀⟩ := rank_sound (initialType.actual start) prior
   obtain ⟨restored,later,facts⟩ := back_valid finish finalType compiled after valid
-  rw [← (expr_scoped scope.2 (by simp) prior).stable stable,h₀] at facts
+  rw [← rank_stable (expr_list_scoped scope.2 (by simp) prior) stable,h₀] at facts
   exact ⟨restored,before,later,facts⟩
 
 end Makoto.S1.Bridge.Emit

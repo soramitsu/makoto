@@ -20,12 +20,12 @@ def roundAt (f : Proc) (site : Nat) (test : Arg) (eh eb : Engine) (fr : Target) 
     return ⟨some q.path, outward a.breaks ++ outward b.breaks, q.supply⟩
 
 def iteration (f : Proc) (site : Nat) (head : Stmt) (test : Arg) (qs : List Formula)
-    (rank : Formula) (body : Stmt) (eh eb : Engine) : Engine := fun k p => do
+    (rank : List Formula) (body : Stmt) (eh eb : Engine) : Engine := fun k p => do
   let entry ← qs.mapM (expr p.path.vars none)
   let start := bundle p f site "invariant_entry" entry true
   let fresh ← cut f ⟨p.path,start.supply⟩ head body
   let assumptions ← qs.mapM (expr fresh.path.vars none)
-  let prior ← expr fresh.path.vars none rank
+  let prior ← rank.mapM (expr fresh.path.vars none)
   roundAt f site test eh eb ⟨qs,rank,prior⟩ k (fresh.learn assumptions)
 
 def RoundPost (f : Proc) (old : State) (p : Path) (ρ : Env) (k : Stack)
@@ -143,7 +143,7 @@ theorem round_sound (legal : Test f test)
       cases Option.some.inj (normal.symm.trans eq)
       obtain ⟨ph,sh⟩ := headScope sc
       have large := ph.length_le
-      have sf : FitsStack (fr :: k) onPath.path := fun x m => (fits x m).mono large
+      have sf : FitsStack (fr :: k) onPath.path := fun x m y a => (fits x m y a).mono large
       have leave {x : Path} {v : State} {θ : Env} (edge : x ∈ off :: localExits b.breaks)
           (vt : Typed f v) (vs : Same f old v) (vr : Realizes x v θ)
           (ext : ∀ i, i < h.decls.length → τ i = θ i) :
@@ -189,7 +189,7 @@ private theorem widen {u : Path} {x : Flow Int}
       (same i hi).trans (ext i (Nat.lt_of_lt_of_le hi large))⟩
   exact forward nxt fits large same (fun _ m => m) out
 
-theorem iteration_sound {rank : Formula} {qs : List Formula}
+theorem iteration_sound {rank : List Formula} {qs : List Formula}
     (legal : Test f test)
     (hd : Sound ds id f head eh) (bd : Sound ds id f body eb) :
     Sound ds id f (.loop site head test qs rank body) (iteration f site head test qs rank body eh eb) := by
@@ -225,8 +225,7 @@ theorem iteration_sound {rank : Formula} {qs : List Formula}
     exact ⟨σ,scTop,realTop,fun j lt => (stable j lt).symm⟩
   have declared (t : State) (atHead : reached t) : inv qs rank t := by
     obtain ⟨σ,_,live,_⟩ := enter t atHead
-    have bound := (expr_sound (v := none) ((atHead.1.frame.2.2 typed).actual live)
-      (by simp) rankOK).1
+    have bound := (rank_sound ((atHead.1.frame.2.2 typed).actual live) rankOK).1
     exact ⟨atHead.2.2,bound⟩
   refine Total.loop start declared ?_
   intro t atHead
@@ -235,8 +234,8 @@ theorem iteration_sound {rank : Formula} {qs : List Formula}
   have fit : FitsStack (target :: k) top.path := by
     intro a mem
     rcases List.mem_cons.mp mem with rfl | m
-    · exact expr_scoped sc.2 (by simp) rankOK
-    · exact (typedStack _ m).mono large
+    · exact expr_list_scoped sc.2 (by simp) rankOK
+    · exact fun y h => (typedStack _ m y h).mono large
   have ty := atHead.1.frame.2.2 typed
   refine Triple.mono_run (checked.execute ok sc fit ty atHead.2.1 live ih) ?_
   intro u x out g exec
@@ -245,13 +244,12 @@ theorem iteration_sound {rank : Formula} {qs : List Formula}
   split
   · rename_i again
     rw [if_pos again] at out
-    obtain ⟨frame,a,found,restored,_,nn,lt⟩ := out
+    obtain ⟨frame,a,found,restored,_,lt⟩ := out
     cases Option.some.inj found
     refine ⟨⟨atHead.1.step exec again,frame,restored⟩,fun _ => ?_⟩
-    have eq := (expr_sound (v := none) (ty.actual live) (by simp) rankOK).2
-    apply (descent_iff _ _).mpr
-    rw [← eq]
-    exact ⟨nn,lt⟩
+    change Tuple.Less (rankValues u rank) (prior.map (Term.val σ)) at lt
+    rw [(rank_sound (ty.actual live) rankOK).2] at lt
+    exact lt
   · rename_i ended
     rw [if_neg ended] at out
     exact widen (p := p) typedStack large history out

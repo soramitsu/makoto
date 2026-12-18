@@ -2,15 +2,17 @@
 
 [Package.sound](Package.lean) proves `AllGoals core → Correct core` for
 finite tables of interpreted functions and contracts. [Schema.lean](Schema.lean)
-projects canonical Core bytes into typed syntax. Five proofs connect programs
+projects canonical Core bytes into typed syntax. Six proofs connect programs
 from the compiler to the execution model. [Release.lean](Release.lean)
 checks an addition family through scheduled execution. [ScalarTable.lean](ScalarTable.lean)
 checks whole tables of straight-line arithmetic functions. [FlowRelease.lean](FlowRelease.lean)
 checks a countdown loop with a conditional call. [FlowGeneral.lean](FlowGeneral.lean)
 proves total correctness for tables of procedures in the supported word
 fragment, including a separate accumulator program. [FlowExtended.lean](FlowExtended.lean)
-extends that result to early returns, loop jumps and direct recursion. This is a
-maintainer audit. It does not raise the assurance stage of a release.
+extends that result to early returns, loop jumps and direct recursion with
+tuple measures. [MutRelease.lean](MutRelease.lean) covers straight-line
+word procedures with mutable and shared parameters. This maintainer audit
+does not raise the assurance stage of a release.
 
 ## Reproduce
 
@@ -29,7 +31,7 @@ python3 -B formal/lean/audit/S1/check.py --release --controls --kamotsu target/r
 
 `--release` selects the Rust build for the observer. Without `--kamotsu`,
 the command still observes the compiler and runs the Lean checks, but skips
-native releases. Without `--controls`, it observes the nine original programs
+native releases. Without `--controls`, it observes the fourteen original programs
 and skips their source mutations.
 The script builds all Lean modules in a new temporary directory, replays each
 with `leanchecker` and audits the transitive dependencies of the named
@@ -302,11 +304,8 @@ under both generators.
   priority, including forward references. `Extended.acyclic` rules out
   cycles between distinct procedures. [FlowRecursion](FlowRecursion.lean)
   substitutes actual arguments in the callee's measure and compares it
-  with the caller's entry snapshot. The loop and recursion rules use one
-  mathematical measure. Mapping its value `m` to `max(0, m + 1)` makes
-  strict decrease equivalent to the rules-2 claim that the old value is
-  nonnegative and the new value is strictly smaller. A final step from
-  zero to minus one is allowed.
+  with the caller's entry snapshot. The same tuple order governs loop
+  edges and recursive calls.
 
 The [production checks](extended.py) prove termination and result zero for
 every unsigned 32-bit input of each procedure in the first column. Each
@@ -326,6 +325,71 @@ the caller covers zero as well. In `reset`, the first version allocated
 inside the branch reaches the second break. Interchanging allocation
 order and break order changes the observed inventory.
 
+### Tuple measures
+
+[FlowTuple](FlowTuple.lean) proves well-foundedness for every fixed
+finite list of expressions. At the first differing position the old
+integer must be nonnegative and the new integer strictly smaller.
+All earlier values must be exactly equal, even when negative. All
+later values may reset. For example, `(1, 0) → (0, 100)` is admissible.
+A final descent from zero to a negative number is also admissible.
+Mapping integers to `max(0, m + 1)` justifies the strict step at one
+position. Using that mapping to test prefix equality would identify
+distinct negative values.
+
+`Tuple.descent_spec` relates the right-associated disjunction emitted
+for the full list to this order. Empty and mismatched tuples cannot
+prove a descent. Decoding checks every component, including in a
+loop whose only exit is a break. [FlowLoop](FlowLoop.lean) keeps the
+saved tuple stable across later allocations. [FlowRecursion](FlowRecursion.lean)
+reads the original entry parameters for every recursive comparison.
+
+The [tuple audit](tuple_cases.py) proves termination and result zero on
+the full input domains. Each edit leaves one false termination claim.
+
+| Procedure | Goals | Checked edits |
+| --- | ---: | --- |
+| [descend](tuple/pair.mkt) | 7 | Stationary second component, larger first component, reset without descent |
+| [drain](tuple/chain.mkt) | 11 | Unequal negative prefix, descent from a negative value, stationary fallthrough |
+
+### Whole-word loans and mutable parameters
+
+[Mutable.released](MutRelease.lean) proves total correctness for every
+procedure in a matching table, including procedures unreachable from
+`main`. [MutDecode](MutDecode.lean) checks straight-line private procedures
+with `u32` value, shared and exclusive parameters, unit or word results,
+checked arithmetic, assignments, assertions and direct calls. It checks
+the mode and live slot of every actual, the mutability of each written
+root and a strict priority decrease on all calls, including forward calls.
+
+* [Owned](Owned.lean) allows repeated shared readers. An exclusive root
+  must be distinct from the destination and from every other argument,
+  including copies. [OwnedTransfer](OwnedTransfer.lean) takes the lent
+  slots out of the caller, restores them from their formal positions and
+  clears those positions in the returned frame. `Mutable.loan_return`
+  connects this operation to every returning execution of an admitted
+  call at a decoded site. Its premises include initialized actuals and
+  the callee precondition. [MutCall](MutCall.lean) establishes those
+  premises from the symbolic path and the emitted precondition goals.
+* [MutPath](MutPath.lean) keeps the entry bindings for `old` distinct
+  from current versions. [MutStore](MutStore.lean) checks the right
+  side and any overflow obligation before installing a fresh version.
+* [MutBindings](MutBindings.lean) introduces an optional result and
+  one final value per exclusive formal. The names count only the
+  mutable arguments. [MutLinks](MutLinks.lean) allocates caller versions
+  in local-id order, substitutes the callee postconditions and relates
+  each new version to its matching returned value in formal order.
+  The destination equation comes last.
+
+The [mutable audit](mutable_cases.py) derives the result and final
+parameters for every admitted input of each caller.
+
+| Caller | Goals | Verified behavior | Checked edits |
+| --- | ---: | --- | --- |
+| [twice](mutable/swap.mkt) | 6 | Two swaps restore both words and return the original second word | Overwritten temporary, wrong entry value, reversed second call |
+| [update](mutable/mixed.mkt) | 8 | A unit helper writes two roots in reverse slot order and preserves its shared argument | Overflow boundary, wrong argument, wrong writeback |
+| [clear](mutable/ahead.mkt) | 4 | A later procedure clears a local between two assertions and preserves the input | Incorrect assertion before or after the call |
+
 ## Remaining boundary
 
 [Inventory](inventory.py) detects changes to constructor names and contract
@@ -335,9 +399,10 @@ of the remaining decoded programs and contracts, a proof relating the Rust
 version allocator, joins, loop masks and rule order to the model, and checks
 for the production intrinsic and host adapters. Host reply restrictions are
 runtime assumptions. Task handle discipline and the full runtime scheduler
-trace also need a production bridge. The extended word generator still
-excludes tuple measures, mutable arguments, moves, loans, indirect calls,
-public contract cases and procedures allowed to diverge. The per-call
+trace also need a production bridge. The control-flow proof uses value
+parameters. The loan proof still needs branches, loops and recursion.
+Neither covers noncopy moves and drops, loans of fields or ranges,
+indirect calls, public contract cases or procedures allowed to diverge. The per-call
 simulation hides scheduler metadata, and the snapshot scanner is independent
 of the Rust implementation.
 The Rust observer and release identity checks remain outside Lean. A change

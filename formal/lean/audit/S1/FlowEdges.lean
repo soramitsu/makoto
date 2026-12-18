@@ -8,8 +8,8 @@ open Emit Total
 
 structure Target where
   qs : List Formula
-  rank : Formula
-  old : Term
+  rank : List Formula
+  old : List Term
 
 abbrev Stack := List Target
 
@@ -25,11 +25,11 @@ def Reach (p q : Path) := p.decls <+: q.decls ∧ Scoped q
 def Ready (p : Path) (r : Paths) :=
   (∀ q, r.normal = some q → Reach p q) ∧ ∀ d q, (d,q) ∈ r.breaks → Reach p q
 
-def FitsStack (k : Stack) (p : Path) := ∀ t ∈ k, Within p.decls.length t.old
+def FitsStack (k : Stack) (p : Path) := ∀ t ∈ k, ∀ v ∈ t.old, Within p.decls.length v
 
 def Descent (k : Stack) (d : Nat) (t : State) (ρ : Env) :=
-  ∃ fr, k[d]? = some fr ∧ clauses t none fr.qs ∧ defined t none fr.rank ∧
-    0 ≤ fr.old.val ρ ∧ eval t none fr.rank < fr.old.val ρ
+  ∃ fr, k[d]? = some fr ∧ clauses t none fr.qs ∧ rankDefined t fr.rank ∧
+    Tuple.Less (rankValues t fr.rank) (fr.old.map (Term.val ρ))
 
 def Outcome (f : Proc) (old : State) (p : Path) (ρ : Env) (k : Stack) (r : Paths) :
     Post State Int
@@ -42,7 +42,7 @@ def Outcome (f : Proc) (old : State) (p : Path) (ρ : Env) (k : Stack) (r : Path
   | _,_ => False
 
 def Smaller (ds : Table) (id : Nat) (f : Proc) (old : State) :=
-  ∀ t, pre f t → callHeight f t < callHeight f old →
+  ∀ t, pre f t → Tuple.Less (callHeight f t) (callHeight f old) →
     Triple ds (code ds id f f.body) t (returns (function ds id f) t)
 
 structure Cert (ds : Table) (id : Nat) (f : Proc) (cmd : Stmt) (k : Stack) (p : Cursor)
@@ -62,10 +62,10 @@ variable {ds : Table} {id : Nat} {f : Proc} {p q : Path} {ρ σ : Env} {k : Stac
 
 theorem Descent.transport {d : Nat} (fits : FitsStack k p)
     (same : ∀ i, i < p.decls.length → ρ i = σ i) (h : Descent k d t σ) : Descent k d t ρ := by
-  obtain ⟨fr,atD,inv,wd,nn,lt⟩ := h
+  obtain ⟨fr,atD,inv,wd,lt⟩ := h
   refine ⟨fr,atD,inv,wd,?_⟩
-  rw [(fits _ (List.mem_of_getElem? atD)).stable same]
-  exact ⟨nn,lt⟩
+  rw [rank_stable (fits _ (List.mem_of_getElem? atD)) same]
+  exact lt
 
 theorem forward (neq : x ≠ .next) (fits : FitsStack k p) (large : p.decls.length ≤ q.decls.length)
     (same : ∀ i, i < p.decls.length → ρ i = σ i)

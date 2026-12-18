@@ -42,7 +42,7 @@ def iteration (c : Config) : Stmt :=
 
 def cycleStmt (c : Config) : Stmt :=
   .loop 1 (.binary 2 2 .gt (.reg 1) (.num c.stop)) (.reg 2)
-    [.binary .le (.reg 1) (.num c.bound)] (.reg 1) (iteration c)
+    [.binary .le (.reg 1) (.num c.bound)] [.reg 1] (iteration c)
 
 def drain (c : Config) : Proc :=
   ⟨"main::drain", [⟨.source "seed" 0,false⟩, ⟨.source "n" 0,false⟩,

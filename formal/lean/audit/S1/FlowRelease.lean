@@ -14,17 +14,19 @@ structure Matches (ds : Table) (inv : Inventory) : Prop where
   raw : generate ds = some inv.goals
   printed : inv.wellFormed = true
 
-theorem Matches.unique {other : Inventory} (a : Matches ds inv) (b : Matches ds other) :
+theorem Inventory.unique {other : Inventory} (left : inv.wellFormed = true)
+    (right : other.wellFormed = true) (eq : inv.goals = other.goals) :
     inv = other := by
-  have eq := Option.some.inj (a.raw.symm.trans b.raw)
-  have left := a.printed
-  have right := b.printed
   simp only [Inventory.wellFormed,Inventory.scoped,Bool.and_eq_true,beq_iff_eq] at left right
   cases inv
   cases other
   simp only [Inventory.mk.injEq]
   exact ⟨left.1.1.1.trans right.1.1.1.symm,eq,
     left.2.trans ((congrArg (List.map Goal.lines) eq).trans right.2.symm)⟩
+
+theorem Matches.unique {other : Inventory} (a : Matches ds inv) (b : Matches ds other) :
+    inv = other :=
+  Inventory.unique a.printed b.printed (Option.some.inj (a.raw.symm.trans b.raw))
 
 theorem generated_iff (safe : c.safe) (same : Matches (table c) inv) :
     Valid inv.goals ↔ Forward.AllGoals (program (table c)) := by

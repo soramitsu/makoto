@@ -163,11 +163,12 @@ private def block (c : Context) : Nat → List Bool → List Nat → List Schema
         let a ← block c k loops live yes
         let b ← block c k loops live no
         return ⟨.branch i arg a.code b.code,joinLive a.next b.next⟩
-      | .While head cond invs [rank] body false => do
+      | .While head cond invs rank body false => do
         -- This fragment has no moves or drops. Every incoming back edge
         -- retains all initialized entry slots, so entry is the intersection.
         let assertions ← invs.mapM (clause c live false)
-        let m ← formula c live false 128 .math rank
+        guard (!rank.isEmpty)
+        let m ← rank.mapM (formula c live false 128 .math)
         let h ← block c k (false :: loops) live head
         -- Still check the dead condition and body when the head cannot
         -- finish. In that case no false edge reaches the next statement.
@@ -254,14 +255,13 @@ private structure Contents where
   pre : List Formula
   post : List Formula
   code : Stmt
-  rank : Option Formula
+  rank : Option (List Formula)
 
 -- Decode the measure against the entry parameters only. Its mathematical
 -- arithmetic is interpreted at both the caller and the callee snapshots.
-private def ranking (c : Context) (args : List Nat) : List Schema.Spec → Option (Option Formula)
+private def ranking (c : Context) (args : List Nat) : List Schema.Spec → Option (Option (List Formula))
   | [] => some none
-  | [q] => some <$> formula c args false 128 .math q
-  | _ => none
+  | q :: rest => some <$> (q :: rest).mapM (formula c args false 128 .math)
 
 private def contents (c : Context) (body : List Schema.Stmt) : Option Contents := do
   guard (ordinary c.fn && params c.fn c.locals &&
@@ -546,6 +546,24 @@ example : test [line 0 (.Let 1 (.Binary .AddWrap (.Copy 0) (u32 "1"))),ret 1 1] 
 private def rank : Schema.Spec := ⟨.Lift ⟨.Local 0,word,span⟩,.MathInt,span⟩
 private def loopAt (k : Schema.StmtKind) : Schema.Stmt :=
   line 0 (.While [] (.Const (.Bool true)) [] [rank] [line 1 k] false)
+
+private def ranked (xs : List Schema.Spec) : Option (List Formula) := do
+  let .proc f ← translate context 5 {proc [ret 0 0] with decreases := xs} | none
+  f.rank
+
+private def loopWith (xs : List Schema.Spec) :=
+  test [line 0 (.While [] (.Const (.Bool true)) [] xs [line 1 (.Break 0)] false),ret 2 0]
+
+-- Later components have to be well sorted and defined even when the
+-- body can only break, so there is no back-edge check to catch them.
+theorem tuple_ranks :
+    ranked [rank,⟨.Int "2",.MathInt,span⟩] = some [.reg 0,.num 2] ∧
+    ranked [rank,wordLit "2"] = none ∧
+    ranked [rank,⟨.Lift ⟨.Local 1,word,span⟩,.MathInt,span⟩] = none ∧
+    (loopWith [rank,rank]).isSome = true ∧ loopWith [] = none ∧
+    loopWith [rank,wordLit "0"] = none ∧
+    loopWith [rank,⟨.Lift ⟨.Local 1,word,span⟩,.MathInt,span⟩] = none := by
+  decide +kernel
 
 example : (test [loopAt (.Break 0),ret 2 0]).isSome = true := by core_refl
 example : (test [loopAt (.Continue 0),ret 2 0]).isSome = true := by core_refl

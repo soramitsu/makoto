@@ -80,7 +80,7 @@ theorem reached_join {out : Path}
     exact .inl ⟨by simp [yes,Term.holds,Term.val,atTest],
       by simp [no,Term.holds,Term.val,atTest], reached⟩
 
-theorem reached_head {qs : List Formula} {rank : Formula}
+theorem reached_head {qs : List Formula} {rank : List Formula}
     (done : run ds f (.loop site a test qs rank b) p = some (exit,u)) (ok : Proved u)
     (scope : Scoped p.path) (real : Realizes p.path s ρ) (typed : Typed f s)
     (rounds : Rounds ds id f site a test b s t) (assumed : clauses t none qs) :

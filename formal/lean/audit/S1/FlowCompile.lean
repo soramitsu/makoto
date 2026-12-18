@@ -33,7 +33,7 @@ def compile (ds : Table) (id : Nat) (f : Proc) : Stmt → Engine
     if j = id then recur f i d args else ordinary ds id f (.call i d j args)
   | .branch _ v a b => checked (argKind f v == some true)
       (branch f v (compile ds id f a) (compile ds id f b))
-  | .loop i h v qs rank b => checked (argKind f v == some true)
+  | .loop i h v qs rank b => checked (argKind f v == some true && !rank.isEmpty)
       (iteration f i h v qs rank b (compile ds id f h) (compile ds id f b))
   | .brk _ d => stopAt d
   | .cont i d => resumeAt f i d
@@ -112,7 +112,7 @@ private theorem sequence_sound {a b : Stmt} {ea eb : Engine}
       exact (List.mem_append.mp m).elim (ready.2 d z) (fun mem => trans (tail.2 d z mem))
   · intro s old ρ valid sc fits typed same real ih
     obtain ⟨pre,sq⟩ := (fst.ready sc).1 _ atQ
-    have stack : FitsStack k q := fun _ m => (fits _ m).mono pre.length_le
+    have stack : FitsStack k q := fun _ m y h => (fits _ m y h).mono pre.length_le
     rw [code]
     apply Total.seq (fst.execute (snd.prior valid) sc fits typed same real ih)
     · intro t next
@@ -146,7 +146,7 @@ theorem compile_sound (member : ds[id]? = some (.proc f))
     exact fun legal => branch_sound (beq_iff_eq.mp legal) a b
   | loop _ _ _ _ _ _ h b =>
     apply checked_sound
-    exact fun legal => iteration_sound (beq_iff_eq.mp legal) h b
+    exact fun legal => iteration_sound (beq_iff_eq.mp (Bool.and_eq_true_iff.mp legal).1) h b
   | brk => exact stop_sound
   | cont => exact resume_sound
 
@@ -154,7 +154,7 @@ namespace CompileControls
 
 private def step : Proc :=
   ⟨"step",[⟨.source "n" 0,false⟩,⟨.temp 0,false⟩],1,[],[],
-    .branch 0 (.flag false) (.ret 1 (.num 5)) (.ret 2 (.num 4)),some (.reg 0)⟩
+    .branch 0 (.flag false) (.ret 1 (.num 5)) (.ret 2 (.num 4)),some [.reg 0]⟩
 
 private def runStep (cmd : Stmt) :=
   compile [.proc step] 0 step cmd []
@@ -168,12 +168,12 @@ theorem both_return :
 -- If the head returns or jumps out, the loop emits neither a condition
 -- nor a fallthrough edge. In particular, the dead assertion is absent.
 private def abrupt (head : Stmt) : Stmt :=
-  .loop 1 head (.flag true) [] (.reg 0) (.check 3 (.binary .eq (.num 0) (.num 1)))
+  .loop 1 head (.flag true) [] [.reg 0] (.check 3 (.binary .eq (.num 0) (.num 1)))
 
 theorem stopped_head :
     runStep (abrupt (.ret 2 (.num 0))) = some ⟨none,[],{}⟩ ∧
     runStep (.seq (abrupt (.ret 2 (.num 0))) .skip) = none ∧
-    ∃ r, runStep (.loop 0 .skip (.flag true) [] (.reg 0) (abrupt (.cont 2 1))) = some r ∧
+    ∃ r, runStep (.loop 0 .skip (.flag true) [] [.reg 0] (abrupt (.cont 2 1))) = some r ∧
       r.supply.raised.map (fun e => e.2.id) = ["step#s2.termination.1"] ∧ ¬ Proved r.supply := by
   refine ⟨rfl,rfl,_,rfl,rfl,?_⟩
   change ¬ Valid [⟨"step#s2.termination.1","termination",[("n",.int)],

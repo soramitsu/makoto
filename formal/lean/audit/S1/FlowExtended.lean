@@ -68,20 +68,12 @@ structure Matches (ds : Table) (inv : Inventory) : Prop where
   printed : inv.wellFormed = true
 
 theorem Matches.unique {other : Inventory} (a : Matches ds inv) (b : Matches ds other) :
-    inv = other := by
-  have eq := Option.some.inj (a.raw.symm.trans b.raw)
-  have left := a.printed
-  have right := b.printed
-  simp only [Inventory.wellFormed,Inventory.scoped,Bool.and_eq_true,beq_iff_eq] at left right
-  cases inv
-  cases other
-  simp only [Inventory.mk.injEq]
-  exact ⟨left.1.1.1.trans right.1.1.1.symm,eq,
-    left.2.trans ((congrArg (List.map Goal.lines) eq).trans right.2.symm)⟩
+    inv = other :=
+  Inventory.unique a.printed b.printed (Option.some.inj (a.raw.symm.trans b.raw))
 
-private theorem selected {xs : List Nat} {parts : List (List Goal)}
-    (out : xs.mapM (item ds) = some parts) (m : id ∈ xs)
-    (all : Valid parts.flatten) : ∃ gs, item ds id = some gs ∧ Valid gs := by
+theorem selected {xs : List Nat} {parts : List (List Goal)} {emit : Nat → Option (List Goal)}
+    (out : xs.mapM emit = some parts) (m : id ∈ xs)
+    (all : Valid parts.flatten) : ∃ gs, emit id = some gs ∧ Valid gs := by
   induction xs generalizing parts with
   | nil => contradiction
   | cons x xs ih =>

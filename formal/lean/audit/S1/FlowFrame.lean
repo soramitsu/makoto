@@ -226,7 +226,7 @@ theorem Rounds.frame (rounds : Rounds ds id f site head test body s u) :
 
 -- A finite observation may stop immediately before a head or within
 -- its final round. Only the pre-head state is passed to cut_reached.
-theorem loop_last {qs : List Formula} {rank : Formula}
+theorem loop_last {qs : List Formula} {rank : List Formula}
     (r : Run (program ds) (code ds id f (.loop site head test qs rank body)) s t x obs) :
     ∃ u, Rounds ds id f site head test body s u ∧
       ((x = .cut ∧ t = u) ∨

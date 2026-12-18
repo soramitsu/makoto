@@ -8,7 +8,7 @@ namespace Makoto.S1.Bridge.Total
 open Emit
 
 variable {ds : Table} {id site : Nat} {f : Proc} {qs : List Formula}
-    {rank : Formula} {head body : Stmt} {test : Arg}
+    {rank : List Formula} {head body : Stmt} {test : Arg}
 
 -- A generated continuation path excludes a return on that execution.
 private theorem continued {p q : Path} {ρ : Env} {s old : State} {x : Flow Int}
@@ -27,7 +27,7 @@ theorem models_loop (legal : Static ds id f (.loop site head test qs rank body))
     (hd : Models ds id f head) (bd : Models ds id f body) :
     Models ds id f (.loop site head test qs rank body) := by
   intro p exit supply s old ρ done proved scope typed same real
-  obtain ⟨testOK,⟨i,rfl⟩,_⟩ := legal
+  obtain ⟨testOK,_,_⟩ := legal
   obtain ⟨entry,fresh,assumptions,prior,h,w,value,last,z,invariants,now,
     compiled,entryOK,update,assumed,rankOK,first,firstOK,arg,second,secondOK,
     restored,rankAfter,edgeOK,exitEq⟩ := loop_goals done proved
@@ -44,16 +44,15 @@ theorem models_loop (legal : Static ds id f (.loop site head test qs rank body))
     obtain ⟨scTop,realTop⟩ :=
       loop_head (atHead.1.frame.2.2 typed) live sc assumed atHead.2.2
     exact ⟨σ,scTop,realTop,stable⟩
-  have declared (t : State) (atHead : reached t) : inv qs (.reg i) t := by
+  have declared (t : State) (atHead : reached t) : inv qs rank t := by
     obtain ⟨σ,_,live,_⟩ := enter t atHead
-    have ok := (expr_sound (v := none) ((atHead.1.frame.2.2 typed).actual live)
-      (by simp) rankOK).1
+    have ok := (rank_sound ((atHead.1.frame.2.2 typed).actual live) rankOK).1
     exact ⟨atHead.2.2,ok⟩
   refine loop start declared ?_
   intro t atHead
   obtain ⟨σ,scTop,live,history⟩ := enter t atHead
   have typeTop := atHead.1.frame.2.2 typed
-  let postRound := loopPost true reached (order (.reg i)) t (Output f old p.path ρ exit)
+  let postRound := loopPost true reached (order rank) t (Output f old p.path ρ exit)
   let checked : Post State Int := fun u x =>
     ∀ g, Run (program ds) (roundCode ds id f site head test body) t u x g → postRound u x
   refine Triple.mono_run (Q := checked) ?_ (fun _ _ h => h)
@@ -72,12 +71,12 @@ theorem models_loop (legal : Static ds id f (.loop site head test qs rank body))
       obtain ⟨rfl,vt,vs,θ,vr,kept⟩ := continued out
       have unchanged : ∀ k, k < top.path.decls.length → σ k = θ k :=
         fun k lt => (stable k lt).trans (kept k (Nat.lt_of_lt_of_le lt prefixHead.length_le))
-      obtain ⟨preserved,_,_,nn,less⟩ :=
+      obtain ⟨preserved,_,_,less⟩ :=
         loop_back (p := top) (back := ⟨last,z⟩) scTop live typeTop vr vt unchanged
           restored rankOK rankAfter edgeOK
       intro g run
       refine ⟨⟨atHead.1.step run rfl,vs,preserved⟩,fun _ => ?_⟩
-      exact (descent_iff _ _).mpr ⟨nn,less⟩
+      exact less
     · intro no
       have flag : read u test = 0 ∨ read u test = 1 := valid.2.2
       have inactive := guarded (p := ⟨h,w⟩) (b := false) ur arg (flag.resolve_right no)

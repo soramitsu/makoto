@@ -42,7 +42,7 @@ private def invariantOf (c : Config) : List Formula :=
 
 private theorem next_round (saved : u 1 = some n) {v : Int} (current : t 1 = some v)
     (wv : wf v) (bounded : v ≤ c.bound) (less : v < n) :
-    nextRound (invariantOf c) (.reg 1) u Q t .next := by
+    nextRound (invariantOf c) [.reg 1] u Q t .next := by
   rw [next_iff,invariantOf,inv_reg_le]
   refine ⟨⟨v,current,wv,bounded⟩,?_⟩
   simp only [eval,current,saved,Option.getD_some]
@@ -68,7 +68,7 @@ private theorem invoke (safe : c.safe) (h : Obligations c)
     wp (program (table c)) (6,old)
       (code (table c) 6 (drain c)
         (.seq (.call 5 4 5 [callArg c]) (.put 6 1 (.reg 4))))
-      (nextRound (invariantOf c) (.reg 1) u Q) t := by
+      (nextRound (invariantOf c) [.reg 1] u Q) t := by
   have target : (table c)[5]? = some (.proc (prev c)) := rfl
   rw [wp_seq,wp_call target,actual_arg c slot]
   obtain ⟨goodArg,wa⟩ := arg_ok safe slot wn
@@ -87,7 +87,7 @@ private theorem iterate (safe : c.safe) (h : Obligations c)
     (saved : u 1 = some n) (slot : t 1 = some n) (wn : wf n) (bound : n ≤ c.bound)
     (active : n > c.stop) :
     wp (program (table c)) (6,old) (code (table c) 6 (drain c) (iteration c))
-      (nextRound (invariantOf c) (.reg 1) u Q) t := by
+      (nextRound (invariantOf c) [.reg 1] u Q) t := by
   rw [iteration,wp_seq,wp_binary,thenPost,wp_branch]
   refine ⟨?_,?_,?_,?_⟩
   · simp [binaryOK,binaryInputs,inputKind,outputKind,good,initialized,argKind,kind,
@@ -200,7 +200,7 @@ private theorem loop_gate (all : AllGoals (program (table c)))
   exact same ▸ le
 
 private theorem recover_round (saved : u 1 = some n) {v : Int} (current : t 1 = some v)
-    (done : nextRound (invariantOf c) (.reg 1) u Q t .next) :
+    (done : nextRound (invariantOf c) [.reg 1] u Q t .next) :
     v ≤ c.bound ∧ v < n := by
   rw [next_iff,invariantOf,inv_reg_le] at done
   obtain ⟨⟨w,eq,wf,le⟩,less⟩ := done
@@ -217,7 +217,7 @@ private theorem recover_call (saved : u 1 = some n) (slot : t 1 = some n)
     (invokeWP : wp (program (table c)) (6,old)
       (code (table c) 6 (drain c)
         (.seq (.call 5 4 5 [callArg c]) (.put 6 1 (.reg 4))))
-      (nextRound (invariantOf c) (.reg 1) u Q) t) : OnCall c n := by
+      (nextRound (invariantOf c) [.reg 1] u Q) t) : OnCall c n := by
   have target : (table c)[5]? = some (.proc (prev c)) := rfl
   rw [wp_seq,wp_call target,actual_arg c slot] at invokeWP
   obtain ⟨x,eq,wx,req⟩ := (pre_one (f := prev c) rfl).mp invokeWP.2.2.1

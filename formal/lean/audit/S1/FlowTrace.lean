@@ -5,18 +5,18 @@ namespace Makoto.S1.Bridge.Emit
 
 variable {ds : Table} {f : Proc} {p q : Cursor} {site : Nat} {cmd : Stmt}
     {exit : Option Path} {u : Supply} {head body : Stmt} {test : Arg}
-    {qs : List Formula} {rank : Formula}
+    {qs : List Formula} {rank : List Formula}
 
 def Proved (w : Supply) := Valid (w.raised.map Prod.snd)
 
-private theorem prior_raise {kind : String} {t : Term}
+theorem prior_raise {kind : String} {t : Term}
     (ok : Proved (p.raise f site kind t).supply) : Proved p.supply := by
   intro g m
   apply ok
   simp only [Cursor.raise,List.map_append]
   exact List.mem_append_left _ m
 
-private theorem write_raised {d : Nat} {t : Option Term}
+theorem write_raised {d : Nat} {t : Option Term}
     (done : write p f d t = some q) : q.supply.raised = p.supply.raised := by
   cases h : f.locals[d]? with
   | none => simp [write,alloc,h] at done
@@ -41,11 +41,11 @@ theorem cut_raised (done : cut f p head body = some q) :
     · exact write_raised step
     · cases Option.some.inj step; rfl
 
-theorem prior_back {ts : List Term} {old now : Term}
+theorem prior_back {ts : List Term} {old now : List Term}
     (ok : Proved (backEdge p f site ts old now).supply) : Proved p.supply :=
   bundle_prior (prior_raise (p := bundle p f site "invariant_preserved" ts true)
     (f := f) (site := site) (kind := "termination")
-    (t := .and (.le (.int 0) old) (.lt now old)) ok)
+    (t := Tuple.descent now old) ok)
 
 -- Keep successful paths and the exact cursor passed to each child.
 -- This discharges the local validity premise from the enclosing run.
@@ -54,12 +54,12 @@ theorem loop_parts (done : run ds f (.loop site head test qs rank body) p = some
       qs.mapM (expr p.path.vars none) = some entry ∧
       cut f ⟨p.path,(bundle p f site "invariant_entry" entry true).supply⟩ head body = some fresh ∧
       qs.mapM (expr fresh.path.vars none) = some assumptions ∧
-      expr fresh.path.vars none rank = some old ∧
+      rank.mapM (expr fresh.path.vars none) = some old ∧
       run ds f head (fresh.learn assumptions) = some (some h,w) ∧
       argument h test = some value ∧
       run ds f body ((Cursor.mk h w).learn [.eq value (.bool true)]) = some (some back,z) ∧
       qs.mapM (expr back.vars none) = some invariants ∧
-      expr back.vars none rank = some now ∧
+      rank.mapM (expr back.vars none) = some now ∧
       exit = some ((Cursor.mk h w).learn [.eq value (.bool false)]).path ∧
       u = (backEdge ⟨back,z⟩ f site invariants old now).supply := by
   simp only [run,Option.bind_eq_bind,Option.bind_eq_some_iff,Option.pure_def] at done
@@ -222,12 +222,12 @@ theorem loop_goals (done : run ds f (.loop site head test qs rank body) p = some
       Proved (bundle p f site "invariant_entry" entry true).supply ∧
       cut f ⟨p.path,(bundle p f site "invariant_entry" entry true).supply⟩ head body = some fresh ∧
       qs.mapM (expr fresh.path.vars none) = some assumptions ∧
-      expr fresh.path.vars none rank = some old ∧
+      rank.mapM (expr fresh.path.vars none) = some old ∧
       run ds f head (fresh.learn assumptions) = some (some h,w) ∧ Proved w ∧
       argument h test = some value ∧
       run ds f body ((Cursor.mk h w).learn [.eq value (.bool true)]) = some (some back,z) ∧
       Proved z ∧ qs.mapM (expr back.vars none) = some invariants ∧
-      expr back.vars none rank = some now ∧
+      rank.mapM (expr back.vars none) = some now ∧
       Proved (backEdge ⟨back,z⟩ f site invariants old now).supply ∧
       exit = some ((Cursor.mk h w).learn [.eq value (.bool false)]).path := by
   obtain ⟨entry,fresh,assumptions,old,h,w,value,back,z,invariants,now,
