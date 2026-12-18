@@ -1,6 +1,7 @@
 """Check the rules-2 control proofs and reobserve the checked Core release."""
 
 import argparse
+import json
 import os
 from pathlib import Path
 import shutil
@@ -22,7 +23,7 @@ SUPPORT = {
 MODULES = """Control Rules Soundness Generator Join Cuts Examples Refinement Defined Expressions Ghost Words Values
 Instructions Switch Heap Allocations Environment Loans Tasks Stacks Locks Sync
 Effects Host Package Production Addition
-Interpreted Table Scheduled Spawn""".split()
+Interpreted Table Scheduled Spawn SchemaSyntax Schema Binders Masks Scalar ScalarTable""".split()
 CHECKED = """run_safe terminates Terminates.completes sound Forward.exact_wp Forward.exact
 Forward.sound Join.join Join.distinct Join.continuation
 Cuts.intersection Cuts.history Cuts.allocated Cuts.increasing Cuts.distinct Cuts.entry
@@ -60,8 +61,25 @@ Spawn.refusal_matters Production.decoded_shape Production.valid_iff Production.f
 Production.generator_correct Production.interprets Production.evaluated_iff
 Production.interpreted_correct Package.inventory Package.sound Production.package_iff
 Production.certify Production.observed_correct
-Production.observed_run Production.observed_scheduled""".split()
-CONTROLS = """Production.commuted_correct Production.repeated_wrong Production.weakened_wrong""".split()
+Production.observed_run Production.observed_scheduled Production.typed
+Schema.decoded Schema.roundtrip Schema.pinned Schema.projected Schema.observe Schema.tables
+Schema.parameter Schema.function_table Schema.local_table Schema.statement Schema.signature Schema.clause
+Schema.type_pinned Schema.spec_pinned Schema.stmt_pinned Schema.func_pinned
+Binders.ordered Binders.normalized Binders.resolve Binders.missing Binders.located
+Binders.distinct Binders.accepted Binders.exact_layout Binders.collected Binders.prefix_position
+Binders.clash Binders.unbound Binders.occurrence Binders.version Binders.shared_version
+Binders.plan_exact Binders.dense_read Binders.translate_iff Binders.arrival Binders.join
+Binders.sparse Binders.rejected Binders.sparse_join
+Masks.Bit.chain Masks.Bit.intersection Masks.Bit.distribute Masks.compact Masks.pre_iff
+Masks.idempotent Masks.fixed Masks.covers Masks.live_iff Masks.fresh_iff Masks.backedge
+Masks.Controls.killed Masks.Controls.accepted Masks.Controls.normal_only_rejected
+Masks.Controls.break_exit Masks.Controls.earlier_iteration
+eval_binary_copies Straight.Expr.stable Straight.Fact.stable Straight.previous
+Straight.step Straight.advance Straight.block Straight.establishes Straight.covered
+Straight.Expr.closed Straight.Fact.closed Straight.generated Straight.sound Straight.released
+Straight.from_bytes Straight.observed_valid Straight.observed_table""".split()
+CONTROLS = """Production.commuted_correct Production.repeated_wrong Production.weakened_wrong
+Straight.changed_refused Straight.changed_false""".split()
 
 
 def replay(directory, name):
@@ -76,6 +94,26 @@ def replay(directory, name):
     subprocess.run(["leanchecker", name], cwd=directory, env=env, check=True)
 
 
+def corpus(directory):
+    """Run the schema on the eight digest-pinned compiler goldens in the Lean VM."""
+    root = production.ROOT / "crates/makoto-core/tests/golden"
+    pins = [line.split() for line in (root / "digests.txt").read_text(encoding="utf-8").splitlines()]
+    if [name for name, _ in pins] != "codec divrem fill ledger mask norito search transfer".split():
+        raise ValueError("unexpected Core golden inventory")
+    paths = []
+    for name, digest in pins:
+        path = name + ".core.json"
+        raw = (root / path).read_bytes().rstrip(b"\r\n")
+        if production.tagged("core", raw) != digest or production.canonical(json.loads(raw)) != raw:
+            raise ValueError(f"unexpected Core golden bytes for {name}")
+        (directory / path).write_bytes(raw)
+        paths.append(path)
+    shutil.copyfile(HERE / "SchemaCorpus.lean", directory / "SchemaCorpus.lean")
+    subprocess.run(["lean", "-DautoImplicit=false", "-DwarningAsError=true", "-s", "131072",
+                    "--run", "SchemaCorpus.lean", *paths],
+                   cwd=directory, env=dict(os.environ, LEAN_PATH=str(directory)), check=True)
+
+
 def check(directory, args):
     for name, path in SUPPORT.items():
         destination = directory / (name.replace(".", "/") + ".lean")
@@ -85,9 +123,11 @@ def check(directory, args):
     for name in MODULES:
         shutil.copyfile(HERE / f"{name}.lean", directory / f"{name}.lean")
         replay(directory, name)
+    corpus(directory)
     production.generate(directory, args.release, args.controls, kamotsu=args.kamotsu)
     replay(directory, "HostTable")
     replay(directory, "Observed")
+    replay(directory, "ScalarObserved")
     for name in (["Release", "Mutations"] if args.controls else ["Release"]):
         shutil.copyfile(HERE / f"{name}.lean", directory / f"{name}.lean")
         replay(directory, name)
@@ -96,6 +136,7 @@ def check(directory, args):
     # every conclusion into the observation and the imported definitions.
     imports = ["AxiomCheck", "Examples", "Cuts", "Expressions", "Ghost", "Switch", "Spawn",
                "Allocations", "Loans", "Locks", "Environment", "HostTable", "Sync",
+               "Binders", "Masks", "ScalarObserved",
                "Mutations" if args.controls else "Release"]
     names = CHECKED + (CONTROLS if args.controls else [])
     audit = "".join(f"import {module}\n" for module in imports)

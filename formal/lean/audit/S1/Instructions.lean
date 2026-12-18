@@ -107,6 +107,13 @@ def eval (loc : Site) (s : Frame) : Rvalue → Except Fault (Value × Frame)
     return (x,t)
   | .unbox _ | .unpack _ => .error (loc.fault "invalid-frame")
 
+theorem eval_binary_copies {loc : Site} {s : Frame} {i j : Nat} {x y : Value}
+    (l : operand s (.copy i) = some (x,s)) (r : operand s (.copy j) = some (y,s))
+    (op : Binary) :
+    eval loc s (.binary op (.copy i) (.copy j)) =
+      (do return (.scalar (← applyBinary loc op x y),s)) := by
+  simp only [eval,l,need,Bind.bind,Except.bind,r]
+
 inductive Local where
   | bind (dst : Nat) (rv : Rvalue)
   | assign (p : Place) (src : Operand)

@@ -22,27 +22,36 @@ The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
    Total functions require well-founded call and loop orders. The [scheduler](../formal/lean/audit/S1/Stacks.lean)
    allows any interleaving under the stated primitive and result-type rules.
    Valid handles and nonwaiting actions are additional progress premises.
-2. The [production projection](../formal/lean/audit/S1/Production.lean) checks
+2. The [typed projection](../formal/lean/audit/S1/Schema.lean) checks complete
+   Core trees by re-encoding them, including spans. It checks selected table
+   indices and bounds recursion to 128 levels per family. The
+   [arithmetic table proof](../formal/lean/audit/S1/ScalarTable.lean) interprets
+   straight-line unsigned 32-bit functions with checked addition, subtraction
+   and multiplication. It reconstructs the raw goals and their printed
+   statements directly from the decoded functions, contracts and examples.
+   The [addition projection](../formal/lean/audit/S1/Production.lean) checks
    a closed Core shape with two variable operand slots and an input bound.
    Lean reconstructs all ordered terms, hypotheses and statement spellings.
    [Release.lean](../formal/lean/audit/S1/Release.lean) proves that the
    observed bytes admit a unique projection and that all admitted inputs
    terminate with the specified sum. The proof includes a concrete schedule.
-   The two accepted source variants and two rejected variants exercise the
-   actual compiler, evidence and negative diagnostics.
+   The two fixtures together exercise three accepted source variants and
+   three rejected variants through the compiler and native release gate.
 3. The [observer](../formal/lean/audit/S1/production.rs) and
    [release comparisons](../formal/lean/audit/S1/production.py) still mediate
    between the installed tools and the checked objects. A general proof
-   requires a complete typed Core decoder, a correspondence proof for
-   Ukehi's symbolic execution and declarations, coverage of host and
+   requires a semantics for all remaining decoded forms, a correspondence
+   proof for Ukehi's symbolic execution and declarations, coverage of host and
    synchronization adapters, and a verified connection to each evidence
    format. The [host proof](../formal/lean/audit/S1/Host.lean) establishes
    write confinement under the declared reply restrictions. Those restrictions
    and the [extraction of host clauses](../formal/lean/audit/S1/host_table.py)
    remain trusted. The [effect proof](../formal/lean/audit/S1/Effects.lean)
-   assumes checked primitive and call boundaries. The join and loop proofs
-   take the reaching edges,
-   initialization masks and modified roots as inputs. The constructor
+   assumes checked primitive and call boundaries. The [binder proof](../formal/lean/audit/S1/Binders.lean)
+   requires well-scoped arm declarations and compatible shared identities.
+   The [loop proof](../formal/lean/audit/S1/Masks.lean) derives pre-head
+   initialization from structural paths given the primitive effects.
+   Extracting every actual arm, guard and modified root remains open. The constructor
    inventory only detects drift. The audit makes no production promotion,
    machine-code refinement or change to the trust assigned to a profile.
 

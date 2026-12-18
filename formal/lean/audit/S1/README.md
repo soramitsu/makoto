@@ -1,11 +1,12 @@
 # Core 0.2 execution and rules 2
 
 [Package.sound](Package.lean) proves `AllGoals core → Correct core` for
-finite tables of interpreted functions and contracts. [Release.lean](Release.lean)
-specializes this theorem to actual serialized Core for one checked addition
-family. The general byte decoder and correspondence with all production
-obligations remain open. This is a maintainer audit. It does not raise the
-assurance stage of a release.
+finite tables of interpreted functions and contracts. [Schema.lean](Schema.lean)
+projects canonical Core bytes into typed syntax. Two proofs connect programs
+from the compiler to the execution model. [Release.lean](Release.lean)
+checks an addition family through scheduled execution. [ScalarTable.lean](ScalarTable.lean)
+checks whole tables of straight-line arithmetic functions. This is a
+maintainer audit. It does not raise the assurance stage of a release.
 
 ## Reproduce
 
@@ -44,7 +45,13 @@ conclusions. The allowed foundations are `propext`, `Classical.choice` and
   the structural verification condition for every command and continuation.
   [Join](Join.lean) and [Cuts](Cuts.lean) justify version allocation, guarded
   branch facts, unaffected locals, loop initialization and pre-head reasoning.
-  They require the incoming edges, their guards and the modified-local masks.
+  [Binders](Binders.lean) proves that sorting and deduplicating surviving
+  declarations preserves the common prefix and resolves occurrences by
+  identity. The checker rejects inconsistent reuse and out-of-scope versions.
+  [Masks](Masks.lean) derives the initialization intersection from execution
+  under supplied primitive and call effects. It handles nested exits and
+  shows why one round of intersection suffices. The proofs require the
+  incoming branch guards, storage effects and slice preservation.
   [Examples](Examples.lean) includes nondecreasing recursion, nested exits and
   a bad assertion before divergence.
 * [Expressions](Expressions.lean) relates typed expression domains to unique
@@ -92,7 +99,23 @@ conclusions. The allowed foundations are `propext`, `Classical.choice` and
   execution under implementation and trait contracts, effect confinement
   for checked policies and scheduled safety for compatible drivers.
 
-## Connection to one real package
+## Decoding production packages
+
+[SchemaSyntax](SchemaSyntax.lean) represents the serialized declaration,
+type, executable, specification and ghost tables. The [reader](Schema.lean)
+requires exact reconstruction with every field and span. The projection
+theorem uses the injectivity of [CoreBytes](../../../native/windows/CoreBytes.lean).
+The reader checks the entry and example callee indices, and requires distinct,
+in-bounds parameter slots. A recursive family has a depth budget of 128.
+The reader rejects unknown fields, duplicate keys and noncanonical defaults.
+The validator still supplies typing, ownership and full scope checks.
+The [corpus check](SchemaCorpus.lean) exercises the same decoder in the
+Lean VM on eight digest-pinned Core files, including the Norito golden.
+Their 228 function records, 95 specification functions and seven lemmas
+measure syntax coverage only. The kernel checks the two release proofs
+separately.
+
+### Checked addition and scheduled execution
 
 [production.rs](production.rs) observes the checked program, its canonical
 bytes, and every raw obligation and emitted statement. Binder occurrences
@@ -122,12 +145,41 @@ the full lock and publication bytes. Both failures must report the exact
 open obligation IDs and leave no release. Changed inventories, hypotheses,
 binders, clauses and extra functions also have rejection tests.
 
+### Tables of checked arithmetic functions
+
+[Scalar](Scalar.lean) proves the obligation rule by induction over any
+number of checked unsigned 32-bit additions, subtractions and multiplications.
+An operand must refer to an input or an earlier temporary. Overflow must be
+discharged before the result equation and bounds enter the context.
+The proof extends the valuation, preserves every earlier fact and executes
+the corresponding Core instruction. The returned value satisfies the
+specified arithmetic expression for every admitted input.
+
+[ScalarTable](ScalarTable.lean) reads each function and contract from the
+decoded table, preserving its index. It supports immutable word arguments,
+consecutive temporary destinations, a final copy return and one result
+equation. Premises may compare arithmetic expressions by equality or
+non-strict upper bound. It supports a unit entry point, unused print
+declarations and sealed positive and negative examples. Unsupported
+functions or expressions reject the whole projection. The theorem
+`Straight.from_bytes` requires the exact rules version, ordered goals and
+rendered statements and a proof of every raw goal. It proves correctness
+for every accepted decoding of those bytes.
+
+The [fixture](scalar/main.mkt) and [specifications](scalar/main.spec.mkt)
+produce 14,126 bytes and 33 goals. Nine cover the four function bodies and
+24 cover their eight examples. Lean proves the observed raw goals without
+trusting the search results. The native verifier independently accepts the
+release and its locked rebuild. Reusing the second input in place of the
+third in `combine` changes the reconstructed inventory. Lean refutes the
+second overflow goal. Native release also rejects the postcondition.
+
 ## Remaining boundary
 
 [Inventory](inventory.py) detects changes to constructor names and contract
 availability. Its counts measure vocabulary. Semantic correspondence still
-requires the validator's typing, ownership and effect checks, an extraction
-of arbitrary Core and specification syntax, a proof relating the actual Rust
+requires the validator's typing, ownership and effect checks, an interpretation
+of the remaining decoded programs and contracts, a proof relating the Rust
 version allocator, joins, loop masks and rule order to the model, and checks
 for the production intrinsic and host adapters. Host reply restrictions are
 runtime assumptions. Task handle discipline and the full runtime scheduler

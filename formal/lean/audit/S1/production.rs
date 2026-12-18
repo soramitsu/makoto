@@ -17,6 +17,8 @@ fn term(t: &Term, ids: &[Bid]) -> Value {
         Term::Infix(op, l, r) => {
             let name = match op {
                 Op::Add => "add",
+                Op::Sub => "sub",
+                Op::Mul => "mul",
                 Op::Eq => "eq",
                 Op::Le => "le",
                 Op::And => "and",
