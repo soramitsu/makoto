@@ -390,6 +390,14 @@ parameters for every admitted input of each caller.
 | [update](mutable/mixed.mkt) | 8 | A unit helper writes two roots in reverse slot order and preserves its shared argument | Overflow boundary, wrong argument, wrong writeback |
 | [clear](mutable/ahead.mkt) | 4 | A later procedure clears a local between two assertions and preserves the input | Incorrect assertion before or after the call |
 
+With `--controls`, the [loan matrix](loan_matrix.py) enumerates all
+729 ordered triples of value, shared and exclusive arguments over
+three mutable word slots. Lean checks the expected verdict of every
+triple. With `--kamotsu` each triple is also checked in a fresh source
+package. The compiler must accept 402 lists and diagnose the other
+327 with `E0652`. These checks precede any contract proof and are
+counted separately from false obligations.
+
 ## Remaining boundary
 
 [Inventory](inventory.py) detects changes to constructor names and contract

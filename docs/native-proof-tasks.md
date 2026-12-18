@@ -128,6 +128,10 @@ loop measure. Six edits reopen one termination goal each. The
 18/18 obligations for repeated swaps, mixed argument modes and a forward
 call that clears a local. Eight edits reopen one goal each. These proofs
 track pre-call values and writeback to distinct whole roots.
+The [loan matrix](../formal/lean/audit/S1/loan_matrix.py) compares the
+Lean rule with the compiler on every ordered triple of values and loans
+from three mutable word slots. Both accept 402 combinations and reject
+327. Each compiler refusal must report `E0652`.
 
 Ukehi now intersects normal completion and all targeted continues for
 loop cuts, propagates outer jumps through nested loops, and consumes a

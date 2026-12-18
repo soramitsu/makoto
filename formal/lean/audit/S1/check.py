@@ -12,6 +12,7 @@ import accumulator
 import extended
 import flow_controls
 import inventory
+import loan_matrix
 import mutable_cases
 import production
 import tuple_cases
@@ -213,6 +214,9 @@ def check(directory, args):
         shutil.copyfile(HERE / f"{name}.lean", directory / f"{name}.lean")
         replay(directory, name)
     corpus(directory)
+    if args.controls:
+        loan_matrix.generate(directory, args.kamotsu)
+        replay(directory, "LoanMatrix")
     production.generate(directory, args.release, args.controls, kamotsu=args.kamotsu)
     replay(directory, "HostTable")
     replay(directory, "Observed")
