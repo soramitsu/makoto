@@ -23,7 +23,7 @@ private theorem write_raised {d : Nat} {t : Option Term}
   | some slot =>
     cases v : slot.isBool <;> simp [write,alloc,h,v] at done <;> subst q <;> rfl
 
-private theorem cut_raised (done : cut f p head body = some q) :
+theorem cut_raised (done : cut f p head body = some q) :
     q.supply.raised = p.supply.raised := by
   let change := fun i => (writes i head || writes i body) && (p.path.vars i).isSome
   suffices aux : ∀ (ls : List Nat) (start : Cursor),
@@ -41,7 +41,7 @@ private theorem cut_raised (done : cut f p head body = some q) :
     · exact write_raised step
     · cases Option.some.inj step; rfl
 
-private theorem prior_back {ts : List Term} {old now : Term}
+theorem prior_back {ts : List Term} {old now : Term}
     (ok : Proved (backEdge p f site ts old now).supply) : Proved p.supply :=
   bundle_prior (prior_raise (p := bundle p f site "invariant_preserved" ts true)
     (f := f) (site := site) (kind := "termination")
@@ -80,7 +80,7 @@ private theorem insert_mem {a b : Nat × Goal} {xs : List (Nat × Goal)} :
     rw [insertSite]
     split <;> simp [ih,or_left_comm]
 
-private theorem order_mem {a : Nat × Goal} {xs : List (Nat × Goal)} :
+theorem order_mem {a : Nat × Goal} {xs : List (Nat × Goal)} :
     a ∈ xs.foldr insertSite [] ↔ a ∈ xs := by
   induction xs with
   | nil => rfl

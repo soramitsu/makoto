@@ -37,6 +37,9 @@ theorem observed_valid : Valid observed.goals := by
 theorem accepted : ∀ q, CoreBytes.Projected bytes decodeFlow q → Correct (program q) :=
   Total.released projected allowed matched observed_valid
 
+theorem extended : ∀ q, CoreBytes.Projected bytes decodeFlow q → Correct (program q) :=
+  Extended.released projected (by core_refl) ⟨by core_refl,matched.printed⟩ observed_valid
+
 -- Pin the contract of the procedure at position six directly on the decoded
 -- table. There is no independent model of its body or its loop.
 private theorem input :
@@ -87,7 +90,7 @@ def generate(directory, exe, work, controls, kamotsu):
         raise ValueError("unexpected accumulator Core identity")
     if kamotsu is not None:
         verify_release(kamotsu, raw, info, sources=(src, spec))
-    text = """import FlowGeneral
+    text = """import FlowExtended
 namespace Makoto.S1.Bridge.Accumulator
 open Windows NativeProof.CoreJson
 set_option maxRecDepth 50000

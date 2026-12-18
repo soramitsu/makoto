@@ -26,8 +26,9 @@ and [acceptance checklist](../examples/0.2/DEFINITION-OF-DONE.md) describe the s
 [typed Core projection](../formal/lean/audit/S1/Schema.lean),
 [arithmetic table proof](../formal/lean/audit/S1/ScalarTable.lean),
 [byte-bound addition proof](../formal/lean/audit/S1/Release.lean),
-[countdown proof](../formal/lean/audit/S1/FlowRelease.lean) and
-[word procedure theorem](../formal/lean/audit/S1/FlowGeneral.lean).
+[countdown proof](../formal/lean/audit/S1/FlowRelease.lean),
+[word procedure theorem](../formal/lean/audit/S1/FlowGeneral.lean) and
+[extended control theorem](../formal/lean/audit/S1/FlowExtended.lean).
 Use the pinned Lean toolchain and Linux release tools in a frozen checkout
 with a separate Cargo target directory.
 
@@ -44,9 +45,9 @@ target/release/kamotsu --package libraries/norito proof-coverage
 ```
 
 Kernel replay passed with and without controls. The audit checked the
-transitive assumptions of 375 distinct conclusions normally and 400 with
-controls. Six source variants passed independent release verification and
-identical locked rebuilds. Twelve invalid variants were refused at the
+transitive assumptions of 461 distinct conclusions normally and 508 with
+controls. Eleven source variants passed independent release verification and
+identical locked rebuilds. The release build refused 23 invalid variants at the
 expected obligations. The original fixture
 has 5,049 canonical Core bytes with identity
 `sha256:4d6ebcd353fb0f3bfb7a80681ac671fe9f5d79df6ae41d642330f8ae9404ecbc`.
@@ -93,7 +94,7 @@ of word arguments and contracts, including a swapped-argument rejection.
 [Total.released](../formal/lean/audit/S1/FlowGeneral.lean) proves total
 correctness for every accepted table of private word procedures. It
 composes checked instructions, branches, register-ranked loops and calls
-to earlier procedures. The [accumulator](../formal/lean/audit/S1/accumulate/main.mkt)
+along checked acyclic edges. The [accumulator](../formal/lean/audit/S1/accumulate/main.mkt)
 has 8,267 canonical Core bytes and identity
 `sha256:391e5c785516a2801cdd0cd4a5d16e84e4d51a4ed1e74f0167340d46e5a4f11a`.
 The nine obligations cover two loop variables and a two-argument helper.
@@ -103,6 +104,20 @@ verification and an identical locked rebuild. Changing the call's increment
 to zero leaves only `main::accumulate#s2.invariant_preserved.1` open.
 Lean checks a counterexample at seed two and rejects the original inventory
 for the changed bytes.
+
+[Extended.released](../formal/lean/audit/S1/FlowExtended.lean) also covers
+branches with one surviving arm, returns inside loops, local and labeled
+breaks and continues, and direct self-calls. Its call order combines a
+checked priority for distinct procedures with an arithmetic measure at
+entry. Both the loop and recursion proofs allow a final descent from
+zero to a negative value. The [five added programs](../formal/lean/audit/S1/extended.py)
+replay 31/31 obligations. Lean proves that each main word procedure
+terminates with zero on every unsigned 32-bit input. Eleven edits each
+reopen exactly one obligation. The checks include a loop with two
+breaks in the reverse order of version allocation and a forward call
+from a loop to a recursive helper with a precondition. Separate checks
+reject cyclic calls between procedures, jumps to a loop from its own
+head and reuse of a valid inventory for changed Core.
 
 Ukehi now intersects normal completion and all targeted continues for
 loop cuts, propagates outer jumps through nested loops, and consumes a
@@ -115,7 +130,7 @@ library replayed 2,804/2,804. The ignored tests require the historical
 Git objects in the three library repositories.
 
 **First open proof families.** Extend the word procedure proof to
-one-sided returns, explicit loop jumps, general measures and recursive calls.
+lexicographic tuples, mutable parameters and public contract cases.
 Interpret the remaining decoded Core and specification forms. Prove how
 Rust obtains each guard, version, edge effect and ordered goal used in
 the join and loop models. Discharge the remaining

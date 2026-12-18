@@ -10,6 +10,7 @@ import sys
 import tempfile
 
 import accumulator
+import extended
 import flow_controls
 import flow_terms
 import host_table
@@ -349,7 +350,7 @@ def flow_table(exe, work, directory, controls, kamotsu):
         raise ValueError("unexpected control flow Core identity")
     if kamotsu is not None:
         verify_release(kamotsu, raw, info, sources=(src, spec))
-    text = f"""import FlowGeneral
+    text = f"""import FlowExtended
 namespace Makoto.S1.Bridge
 open NativeProof.CoreJson Windows
 set_option maxRecDepth 50000
@@ -376,6 +377,10 @@ theorem observed_general :
     ∀ ds, CoreBytes.Projected flowBytes decodeFlow ds → Correct (program ds) :=
   Total.released observed_checked.source Total.default_allowed
     observed_checked.matchesGoals observed_valid
+
+theorem observed_extended :
+    ∀ ds, CoreBytes.Projected flowBytes decodeFlow ds → Correct (program ds) :=
+  Extended.released observed_checked.source (by core_refl) ⟨by core_refl,printed⟩ observed_valid
 
 theorem observed_table :
     ∃ p, CoreBytes.Projected flowBytes Schema.decode p ∧
@@ -455,4 +460,5 @@ end {label}
         scalar_table(exe, work, directory, controls, kamotsu)
         flow_table(exe, work, directory, controls, kamotsu)
         accumulator.generate(directory, exe, work, controls, kamotsu)
+        extended.generate(directory, exe, work, controls, kamotsu)
     print(f"Observed {info['core']} and {len(info['goals'])} ordered rules-2 statements", flush=True)

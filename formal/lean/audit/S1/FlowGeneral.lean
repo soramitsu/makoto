@@ -30,10 +30,11 @@ theorem models {cmd : Stmt} (legal : Static ds id f cmd)
 theorem verified (strict : allowed ds = true) (matched : Matches ds inv)
     (goals : Valid inv.goals) (member : ds[id]? = some (.proc f)) :
     Verified ds id f := by
-  induction id using Nat.strongRecOn generalizing f with
-  | ind id earlier =>
+  generalize order : priority ds id = n
+  induction n using Nat.strongRecOn generalizing id f with
+  | ind n earlier =>
     obtain ⟨legal,params,snap⟩ := allowed_proc strict member
-    have prior : Earlier ds id := fun j g lt atJ => earlier j lt atJ
+    have prior : Earlier ds id := fun _ _ lt atJ => earlier _ (order ▸ lt) atJ rfl
     obtain ⟨t,reqs,w,init,compiled,done,valid⟩ :=
       procedure_goals matched.raw goals (List.mem_of_getElem? member)
     intro s adm
@@ -45,8 +46,8 @@ theorem verified (strict : allowed ds = true) (matched : Matches ds inv)
     | ret => exact out.2
     | _ => simp [Output] at out
 
-private theorem all_entries (strict : allowed ds = true) (matched : Matches ds inv)
-    (goals : Valid inv.goals) (i : Nat) (s : State) (adm : ((program ds).lookup i).pre s) :
+private theorem all_entries (all : ∀ {i f}, ds[i]? = some (.proc f) → Verified ds i f)
+    (i : Nat) (s : State) (adm : ((program ds).lookup i).pre s) :
     Triple ds ((program ds).lookup i).body s (returns ((program ds).lookup i) s) := by
   cases atI : ds[i]? with
   | none => simp [program,atI] at adm
@@ -55,7 +56,7 @@ private theorem all_entries (strict : allowed ds = true) (matched : Matches ds i
     | external => simp [program,atI] at adm
     | proc f =>
       rw [lookup atI] at adm ⊢
-      exact verified strict matched goals atI s adm
+      exact all atI s adm
     | entry =>
       simp only [program,atI]
       refine ⟨.ret,?_⟩
@@ -64,9 +65,9 @@ private theorem all_entries (strict : allowed ds = true) (matched : Matches ds i
       · exact ⟨trivial,.inl rfl⟩
       · exact ⟨trivial,.inr rfl⟩
 
-theorem correct (strict : allowed ds = true) (matched : Matches ds inv)
-    (goals : Valid inv.goals) : Correct (program ds) := by
-  have all := all_entries strict matched goals
+theorem of_verified (entries : ∀ {i f}, ds[i]? = some (.proc f) → Verified ds i f) :
+    Correct (program ds) := by
+  have all := all_entries entries
   constructor
   · intro i s adm t x g r
     obtain ⟨seen,cut|out⟩ := (all i s adm).2 _ _ _ r
@@ -82,6 +83,10 @@ theorem correct (strict : allowed ds = true) (matched : Matches ds inv)
     cases x with
     | ret v => exact ⟨term,t,v,g,r,seen,out⟩
     | _ => contradiction
+
+theorem correct (strict : allowed ds = true) (matched : Matches ds inv)
+    (goals : Valid inv.goals) : Correct (program ds) :=
+  of_verified (verified strict matched goals)
 
 theorem released (source : CoreBytes.Projected bytes decodeFlow ds)
     (strict : allowed ds = true) (matched : Matches ds inv) (goals : Valid inv.goals) :

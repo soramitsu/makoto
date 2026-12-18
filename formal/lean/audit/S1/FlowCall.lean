@@ -333,10 +333,9 @@ theorem invoke_sound (target : ds[j]? = some (.proc g))
   · exact (expr_list (arguments_sound real bounded arg) (by simp) req).mpr prior
 
 /-- A continuation verified for each realized return gives the actual
-decoded call rule. Call argument types and decreasing function indices
-are checked by the decoder. -/
+decoded call rule for a callee of lower call-graph priority. -/
 theorem invoke_wp {id : Nat} {caller : Nat × State} {Q : Post State Int}
-    (target : ds[j]? = some (.proc g)) (order : j < caller.1)
+    (target : ds[j]? = some (.proc g)) (order : priority ds j < priority ds caller.1)
     (done : invoke ds f p site dst j args = some out)
     (valid : Valid (out.supply.raised.map Prod.snd))
     (real : Realizes p.path s ρ) (scope : Scoped p.path)
@@ -346,7 +345,7 @@ theorem invoke_wp {id : Nat} {caller : Nat × State} {Q : Post State Int}
     wp (program ds) caller (code ds id f (.call site dst j args)) Q s := by
   obtain ⟨len,adm,_,extend⟩ := invoke_sound target done valid real scope (fun a m => (ok.2 a m).2.2)
   rw [wp_call target]
-  refine ⟨ok,len,adm,order,?_⟩
+  refine ⟨ok,len,adm,.inl order,?_⟩
   intro v returned
   obtain ⟨θ,same,extended⟩ := extend v returned
   exact after v θ same extended
@@ -398,11 +397,11 @@ namespace CallControls
 
 private def pair : Proc :=
   ⟨"pair", [⟨.source "x" 0,false⟩,⟨.source "y" 0,false⟩], 2,
-   [.binary .lt (.reg 0) (.reg 1)], [.binary .eq .result (.reg 0)], .ret 0 (.reg 0)⟩
+   [.binary .lt (.reg 0) (.reg 1)], [.binary .eq .result (.reg 0)], .ret 0 (.reg 0),none⟩
 
 private def caller : Proc :=
   ⟨"caller", [⟨.temp 0,false⟩], 0, [], [],
-    .seq (.call 0 0 0 [.num 1,.num 2]) (.ret 1 (.reg 0))⟩
+    .seq (.call 0 0 0 [.num 1,.num 2]) (.ret 1 (.reg 0)),none⟩
 
 private def attempt (x y : Nat) :=
   invoke [.proc pair,.proc caller] caller {} 0 0 0 [.num x,.num y]

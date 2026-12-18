@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 
 import accumulator
+import extended
 import flow_controls
 import inventory
 import production
@@ -29,7 +30,8 @@ Interpreted Table Scheduled Spawn SchemaSyntax Schema Binders Masks Scalar Scala
 FlowCore FlowTerms FlowGen FlowDecode FlowExec FlowFamily FlowWP FlowShape
 FlowSound FlowComplete FlowPath FlowJoin FlowCut FlowFrame FlowCall FlowLoop
 FlowTrace FlowScope FlowRelease FlowLink
-FlowTriple FlowModel FlowStatic FlowSteps FlowIteration FlowEntry FlowCompose FlowGeneral""".split()
+FlowTriple FlowModel FlowStatic FlowSteps FlowIteration FlowEntry FlowCompose FlowGeneral
+FlowRecursion FlowEdges FlowBranches FlowExits FlowJumps FlowRounds FlowCompile FlowExtended""".split()
 CHECKED = """run_safe terminates Terminates.completes sound Forward.exact_wp Forward.exact
 Forward.sound Join.join Join.distinct Join.continuation
 Cuts.intersection Cuts.history Cuts.allocated Cuts.increasing Cuts.distinct Cuts.entry
@@ -85,7 +87,8 @@ Straight.step Straight.advance Straight.block Straight.establishes Straight.cove
 Straight.Expr.closed Straight.Fact.closed Straight.generated Straight.sound Straight.released
 Straight.from_bytes Straight.observed_valid Straight.observed_table
 Bridge.Inventory.rendered Bridge.coverage Bridge.item_at Bridge.procedure Bridge.externals
-Bridge.entry Bridge.call_bound Bridge.projected
+Bridge.entry Bridge.call_bound Bridge.projected Bridge.Controls.stopped_head
+Bridge.Controls.forward_call Bridge.Controls.cyclic_calls
 Bridge.wp_put Bridge.wp_binary Bridge.wp_branch Bridge.wp_call Bridge.wp_loop Bridge.wp_check
 Bridge.wp_seq Bridge.wp_ret Bridge.inv_reg_le Bridge.missing_read Bridge.overflow
 Bridge.prev_wp Bridge.drain_wp Bridge.obligations_wp Bridge.obligations_forward
@@ -119,9 +122,23 @@ Bridge.Total.overwrite_rejected Bridge.Total.write_value Bridge.Total.models_ski
 Bridge.Total.models_put Bridge.Total.models_binary Bridge.Total.models_check Bridge.Total.models_ret
 Bridge.Total.models_loop Bridge.Total.initialize_path Bridge.Total.models_call
 Bridge.Total.models_seq Bridge.Total.models_branch Bridge.Total.models Bridge.Total.verified
-Bridge.Total.correct Bridge.Total.released Bridge.Total.decoded""".split() + accumulator.NAMES
+Bridge.Total.correct Bridge.Total.released Bridge.Total.decoded
+Bridge.descent_iff Bridge.below_wf Bridge.self_below Bridge.Emit.back_valid
+Bridge.Total.of_verified Bridge.Total.argument_snapshot
+Bridge.observed_extended Bridge.Accumulator.extended""".split() + accumulator.NAMES + extended.NAMES
+CHECKED += ["Bridge.Extended." + name for name in """
+self_prior self_scoped self_descent self_triple Descent.transport forward lift_output
+branch_sound exit_raised exit_scope exit_sound checked_back fall_prior fall_descent
+stop_sound resume_sound local_mem outer_mem round_sound iteration_sound compile_sound
+call_chain acyclic allowed_proc Matches.unique procedure_goals verified correct released decoded
+RecursionControls.second_formal RecursionControls.unchanged RecursionControls.bad_precondition
+RecursionControls.negative_last_step RecursionControls.reject_negative_start
+RecursionControls.reject_bad_ranks BranchControls.one_sided BranchControls.no_survivors
+exit_collision_control CompileControls.both_return CompileControls.reject_bad_calls
+CompileControls.stopped_head CompileControls.reject_bad_flow""".split()]
 CONTROLS = """Production.commuted_correct Production.repeated_wrong Production.weakened_wrong
 Straight.changed_refused Straight.changed_false""".split() + flow_controls.NAMES + accumulator.CONTROLS
+CONTROLS += extended.CONTROLS
 
 
 def replay(directory, name):
@@ -175,6 +192,8 @@ def check(directory, args):
     replay(directory, "ScalarObserved")
     replay(directory, "FlowObserved")
     replay(directory, "Accumulator")
+    for module in extended.MODULES:
+        replay(directory, module)
     if args.controls:
         replay(directory, "FlowControls")
     for name in (["Release", "Mutations"] if args.controls else ["Release"]):
@@ -185,7 +204,7 @@ def check(directory, args):
     # every conclusion into the observation and the imported definitions.
     imports = ["AxiomCheck", "Examples", "Cuts", "Expressions", "Ghost", "Switch", "Spawn",
                "Allocations", "Loans", "Locks", "Environment", "HostTable", "Sync",
-               "Binders", "Masks", "ScalarObserved", "Accumulator",
+               "Binders", "Masks", "ScalarObserved", "Accumulator", *extended.MODULES,
                "FlowControls" if args.controls else "FlowObserved",
                "Mutations" if args.controls else "Release"]
     audit = "".join(f"import {module}\n" for module in imports)

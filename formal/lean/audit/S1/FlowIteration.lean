@@ -23,9 +23,6 @@ private theorem continued {p q : Path} {ρ : Env} {s old : State} {x : Flow Int}
   | ret => cases out.1
   | _ => cases out
 
-private theorem rank_nonneg {i : Nat} {s : State}
-    (ok : defined s none (.reg i)) : 0 ≤ eval s none (.reg i) := ok.2.1
-
 theorem models_loop (legal : Static ds id f (.loop site head test qs rank body))
     (hd : Models ds id f head) (bd : Models ds id f body) :
     Models ds id f (.loop site head test qs rank body) := by
@@ -51,7 +48,7 @@ theorem models_loop (legal : Static ds id f (.loop site head test qs rank body))
     obtain ⟨σ,_,live,_⟩ := enter t atHead
     have ok := (expr_sound (v := none) ((atHead.1.frame.2.2 typed).actual live)
       (by simp) rankOK).1
-    exact ⟨atHead.2.2,ok,rank_nonneg ok⟩
+    exact ⟨atHead.2.2,ok⟩
   refine loop start declared ?_
   intro t atHead
   obtain ⟨σ,scTop,live,history⟩ := enter t atHead
@@ -75,14 +72,12 @@ theorem models_loop (legal : Static ds id f (.loop site head test qs rank body))
       obtain ⟨rfl,vt,vs,θ,vr,kept⟩ := continued out
       have unchanged : ∀ k, k < top.path.decls.length → σ k = θ k :=
         fun k lt => (stable k lt).trans (kept k (Nat.lt_of_lt_of_le lt prefixHead.length_le))
-      obtain ⟨preserved,_,bound,_,less⟩ :=
+      obtain ⟨preserved,_,_,nn,less⟩ :=
         loop_back (p := top) (back := ⟨last,z⟩) scTop live typeTop vr vt unchanged
           restored rankOK rankAfter edgeOK
       intro g run
       refine ⟨⟨atHead.1.step run rfl,vs,preserved⟩,fun _ => ?_⟩
-      change (eval v none (.reg i)).toNat < (eval t none (.reg i)).toNat
-      have nonneg := rank_nonneg bound
-      omega
+      exact (descent_iff _ _).mpr ⟨nn,less⟩
     · intro no
       have flag : read u test = 0 ∨ read u test = 1 := valid.2.2
       have inactive := guarded (p := ⟨h,w⟩) (b := false) ur arg (flag.resolve_right no)

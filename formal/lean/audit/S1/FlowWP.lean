@@ -72,7 +72,8 @@ private theorem invoke (safe : c.safe) (h : Obligations c)
   have target : (table c)[5]? = some (.proc (prev c)) := rfl
   rw [wp_seq,wp_call target,actual_arg c slot]
   obtain ⟨goodArg,wa⟩ := arg_ok safe slot wn
-  refine ⟨goodArg,rfl,?_,Nat.lt_succ_self 5,?_⟩
+  have lower : priority (table c) 5 < priority (table c) 6 := Nat.lt_succ_self 5
+  refine ⟨goodArg,rfl,?_,.inl lower,?_⟩
   · exact (pre_one (f := prev c) rfl).mpr
       ⟨c.arg n,rfl,wa,(prev_input c _ wa).mpr (h.call n wn bound active taken)⟩
   · intro v returned

@@ -2,13 +2,14 @@
 
 [Package.sound](Package.lean) proves `AllGoals core → Correct core` for
 finite tables of interpreted functions and contracts. [Schema.lean](Schema.lean)
-projects canonical Core bytes into typed syntax. Four proofs connect programs
+projects canonical Core bytes into typed syntax. Five proofs connect programs
 from the compiler to the execution model. [Release.lean](Release.lean)
 checks an addition family through scheduled execution. [ScalarTable.lean](ScalarTable.lean)
 checks whole tables of straight-line arithmetic functions. [FlowRelease.lean](FlowRelease.lean)
 checks a countdown loop with a conditional call. [FlowGeneral.lean](FlowGeneral.lean)
 proves total correctness for tables of procedures in the supported word
-fragment, including a separate accumulator program. This is a
+fragment, including a separate accumulator program. [FlowExtended.lean](FlowExtended.lean)
+extends that result to early returns, loop jumps and direct recursion. This is a
 maintainer audit. It does not raise the assurance stage of a release.
 
 ## Reproduce
@@ -28,7 +29,7 @@ python3 -B formal/lean/audit/S1/check.py --release --controls --kamotsu target/r
 
 `--release` selects the Rust build for the observer. Without `--kamotsu`,
 the command still observes the compiler and runs the Lean checks, but skips
-native releases. Without `--controls`, it observes the four original programs
+native releases. Without `--controls`, it observes the nine original programs
 and skips their source mutations.
 The script builds all Lean modules in a new temporary directory, replays each
 with `leanchecker` and audits the transitive dependencies of the named
@@ -188,7 +189,7 @@ The seven checks cover subtraction overflow, both postconditions, invariant
 entry and preservation, termination and the call precondition.
 
 [FlowExec](FlowExec.lean) interprets private, pure procedures with word
-parameters and results, Boolean or word slots, and lower-index callees.
+parameters and results, Boolean or word slots, and checked calls.
 The unit entry point cannot be called. [FlowTerms](FlowTerms.lean) checks
 the sorts and positions of occurrences. The printer preserves line endings,
 and `Inventory.rendered` proves that joining the checked lines recovers
@@ -251,14 +252,14 @@ inventory, and validity of every raw goal. [FlowEntry](FlowEntry.lean)
 constructs the first valuation from admitted arguments. [FlowSteps](FlowSteps.lean)
 checks each read, write, assertion and return. [FlowTriple](FlowTriple.lean)
 composes execution proofs covering every finite prefix and termination.
-Structural induction covers nested statements. Induction on the procedure
-index supplies the actual execution of each callee. The result covers all
+Structural induction covers nested statements. Induction on the call
+graph supplies the actual execution of each callee. The result covers all
 procedures, including those never reached from the empty unit entry point.
 
-The fragment permits unsigned 32-bit value arguments and results, checked
+The original generator permits unsigned 32-bit value arguments and results, checked
 addition, subtraction and multiplication, comparisons, assignments,
-assertions, conditional branches, loops ranked by a register and calls to
-lower-index procedures. Both arms must return or both must fall through.
+assertions, conditional branches, loops ranked by a register and calls along
+an acyclic graph. Both arms must return or both must fall through.
 Loops have a normal head and a normal back edge. Contracts read parameters
 and the result, with mathematical arithmetic and conjunction. Calls cannot
 overwrite the parameters used for the entry snapshot.
@@ -272,6 +273,59 @@ two. The control checks the changed inventory and rejects reuse of the old
 one. The countdown uses the same general theorem as well as its separate
 equivalence proof.
 
+### Early returns, loop jumps and recursion
+
+[Extended.released](FlowExtended.lean) requires a successful projection,
+checked procedure interfaces, an exact match to the ordered raw goals and
+printed statements, and validity of every goal. It proves total correctness
+for every procedure in the decoded table. The [compiler](FlowCompile.lean)
+checks each statement it visits. It recovers the obligations even on
+paths that no concrete input takes. The countdown and accumulator replay
+under both generators.
+
+* [FlowEdges](FlowEdges.lean) separates normal completion, return, break
+  and continue. [FlowBranches](FlowBranches.lean) retains the guard and
+  guarded facts of a single surviving arm. A returned value satisfies the
+  procedure postcondition at its own site. Only normal paths reach the
+  next statement.
+* [FlowJumps](FlowJumps.lean) checks preservation and descent at each
+  continue and at ordinary fallthrough. [FlowRounds](FlowRounds.lean)
+  relates each jump to the saved measure and invariant of its target.
+  An outward jump crosses one loop boundary at a time. A head with no
+  normal completion skips the condition and body.
+* [FlowExits](FlowExits.lean) numbers the false edge zero and breaks in
+  site order. It reconstructs surviving declarations in allocation order,
+  deduplicates shared versions and reindexes each edge. An execution of
+  the selected edge supplies a valuation for the joined path.
+* [FlowCore](FlowCore.lean) computes candidate procedure priorities.
+  [FlowDecode](FlowDecode.lean) checks every distinct callee has lower
+  priority, including forward references. `Extended.acyclic` rules out
+  cycles between distinct procedures. [FlowRecursion](FlowRecursion.lean)
+  substitutes actual arguments in the callee's measure and compares it
+  with the caller's entry snapshot. The loop and recursion rules use one
+  mathematical measure. Mapping its value `m` to `max(0, m + 1)` makes
+  strict decrease equivalent to the rules-2 claim that the old value is
+  nonnegative and the new value is strictly smaller. A final step from
+  zero to minus one is allowed.
+
+The [production checks](extended.py) prove termination and result zero for
+every unsigned 32-bit input of each procedure in the first column. Each
+edit changes the expected rows, admits a checked counterexample to one
+goal and prevents reuse of the original inventory.
+
+| Procedure | Goals | Checked edits |
+| --- | ---: | --- |
+| [descend](extended/rec.mkt) | 4 | Wrong base result, stationary call, negative starting measure |
+| [drain](extended/jump.mkt) | 5 | Stationary continue, wrong break result, negative starting measure |
+| [clear](extended/nested.mkt) | 9 | Wrong else result, stalled outer continue, wrong outer break |
+| [reset](extended/order.mkt) | 2 | Wrong value on the arm that reaches the second break |
+| [begin](extended/forward.mkt) | 11 | Forward call violating the helper's precondition |
+
+For `begin` the helper has a positive-input precondition. The proof of
+the caller covers zero as well. In `reset`, the first version allocated
+inside the branch reaches the second break. Interchanging allocation
+order and break order changes the observed inventory.
+
 ## Remaining boundary
 
 [Inventory](inventory.py) detects changes to constructor names and contract
@@ -281,8 +335,9 @@ of the remaining decoded programs and contracts, a proof relating the Rust
 version allocator, joins, loop masks and rule order to the model, and checks
 for the production intrinsic and host adapters. Host reply restrictions are
 runtime assumptions. Task handle discipline and the full runtime scheduler
-trace also need a production bridge. The flow generator rejects explicit
-breaks, continues and joins with only one returning arm. The per-call
+trace also need a production bridge. The extended word generator still
+excludes tuple measures, mutable arguments, moves, loans, indirect calls,
+public contract cases and procedures allowed to diverge. The per-call
 simulation hides scheduler metadata, and the snapshot scanner is independent
 of the Rust implementation.
 The Rust observer and release identity checks remain outside Lean. A change

@@ -150,7 +150,7 @@ private def block (c : Context) : Nat → List Bool → List Nat → List Schema
         return ⟨.put i dst (← argument c live dest.isBool src),some (dst :: live)⟩
       | .Call (some dst) (.Fn fn) args [] => do
         let target ← c.program.fns[fn]?
-        guard (fn < c.index && 5 ≤ fn && c.program.entry != some fn &&
+        guard ((fn != c.index || !c.fn.decreases.isEmpty) && 5 ≤ fn && c.program.entry != some fn &&
           args.length == target.params.length && !live.contains dst)
         let ⟨.temp _,false⟩ ← c.locals[dst]? | none
         return ⟨.call i dst fn (← args.mapM (valueArg c live)),some (dst :: live)⟩
@@ -169,10 +169,12 @@ private def block (c : Context) : Nat → List Bool → List Nat → List Schema
         let assertions ← invs.mapM (clause c live false)
         let m ← formula c live false 128 .math rank
         let h ← block c k (false :: loops) live head
-        let ready ← h.next
+        -- Still check the dead condition and body when the head cannot
+        -- finish. In that case no false edge reaches the next statement.
+        let ready := h.next.getD live
         let arg ← argument c ready true cond
         let b ← block c k (true :: loops) ready body
-        return ⟨.loop i h.code arg assertions m b.code,some ready⟩
+        return ⟨.loop i h.code arg assertions m b.code,h.next⟩
       | .Break depth =>
         if loops[depth]? == some true then some ⟨.brk i depth,none⟩ else none
       | .Continue depth =>
@@ -213,7 +215,7 @@ def flowSites : Stmt → List Nat
 
 private def attrs (f : Schema.Func) : Bool :=
   !f.test && !f.inlineAlways && f.contractCases.isEmpty && f.traitContract.isNone &&
-    f.decreases.isEmpty && !f.mayDiverge
+    !f.mayDiverge
 
 private def builtinLocal (i : Nat) (d : Schema.LocalDecl) : Bool :=
   !d.ghost && !d.isMutable &&
@@ -224,7 +226,7 @@ private def builtinLocal (i : Nat) (d : Schema.LocalDecl) : Bool :=
 -- All five standard declarations are accounted for, with no procedure
 -- body or contract clauses hidden behind an external marker.
 def builtin (i : Nat) (f : Schema.Func) : Bool :=
-  attrs f && f.isPublic && f.name.modName == "@builtin" && f.body.isNone &&
+  attrs f && f.decreases.isEmpty && f.isPublic && f.name.modName == "@builtin" && f.body.isNone &&
   f.requires.isEmpty && f.ensures.isEmpty && f.effects == [.Io] &&
   (match f.ret with | .Unit => true | _ => false) &&
   (match i,f.intrinsic,f.name.name with
@@ -242,7 +244,7 @@ private def ordinary (f : Schema.Func) : Bool :=
   !f.name.modName.isEmpty && !f.name.name.isEmpty && f.name.modName != "@builtin"
 
 def unitEntry (f : Schema.Func) : Bool :=
-  ordinary f && f.name.modName == "main" && f.name.name == "main" &&
+  ordinary f && f.decreases.isEmpty && f.name.modName == "main" && f.name.name == "main" &&
   f.params.isEmpty && f.locals.isEmpty && f.requires.isEmpty && f.ensures.isEmpty &&
   match f.ret,f.body with
   | .Unit,some [⟨.Return none,0,_⟩] => true
@@ -252,6 +254,14 @@ private structure Contents where
   pre : List Formula
   post : List Formula
   code : Stmt
+  rank : Option Formula
+
+-- Decode the measure against the entry parameters only. Its mathematical
+-- arithmetic is interpreted at both the caller and the callee snapshots.
+private def ranking (c : Context) (args : List Nat) : List Schema.Spec → Option (Option Formula)
+  | [] => some none
+  | [q] => some <$> formula c args false 128 .math q
+  | _ => none
 
 private def contents (c : Context) (body : List Schema.Stmt) : Option Contents := do
   guard (ordinary c.fn && params c.fn c.locals &&
@@ -262,7 +272,7 @@ private def contents (c : Context) (body : List Schema.Stmt) : Option Contents :
   let post ← c.fn.ensures.mapM (clause c args true)
   let result ← block c 128 [] args body
   guard result.next.isNone
-  return ⟨pre,post,result.code⟩
+  return ⟨pre,post,result.code,← ranking c args c.fn.decreases⟩
 
 def translate (p : Schema.Program) (i : Nat) (f : Schema.Func) : Option Item :=
   if i < 5 then
@@ -275,25 +285,21 @@ def translate (p : Schema.Program) (i : Nat) (f : Schema.Func) : Option Item :=
     let a ← contents ⟨p,i,f,locals⟩ raw
     let sites := flowSites a.code
     if sourceSites raw = sites ∧ sites = List.range sites.length then
-      some (.proc ⟨fullName f,locals,f.params.length,a.pre,a.post,a.code⟩)
+      some (.proc ⟨fullName f,locals,f.params.length,a.pre,a.post,a.code,a.rank⟩)
     else none
 
 private def lower (p : Schema.Program) : Nat → List Schema.Func → Option Table
   | _,[] => some []
   | i,f :: fs => return (← translate p i f) :: (← lower p (i+1) fs)
 
-def callSites : Stmt → List (Nat × Nat)
-  | .call _ _ target xs => [(target,xs.length)]
-  | .seq a b | .branch _ _ a b | .loop _ a _ _ _ b => callSites a ++ callSites b
-  | _ => []
-
-private def linked (table : Table) (i : Nat) (ref : Nat × Nat) : Bool :=
-  ref.1 < i && match table[ref.1]? with
+private def linked (table : Table) (i : Nat) (caller : Proc) (ref : Nat × Nat) : Bool :=
+  decide (priority table ref.1 < priority table i ∨
+    (ref.1 = i ∧ caller.rank.isSome = true)) && match table[ref.1]? with
   | some (.proc f) => f.arity == ref.2
   | _ => false
 
 private def closed (table : Table) : Bool := table.zipIdx.all fun
-  | (.proc f,i) => (callSites f.body).all (linked table i)
+  | (.proc f,i) => (callSites f.body).all (linked table i f)
   | _ => true
 
 private def header (p : Schema.Program) : Bool :=
@@ -434,10 +440,11 @@ theorem procedure (h : interpret p = some t) (atProc : t[i]? = some (.proc q)) :
 
 theorem call_bound {target argc : Nat} (h : interpret p = some t)
     (atProc : t[i]? = some (.proc q)) (call : (target,argc) ∈ callSites q.body) :
-    target < i ∧ ∃ callee, t[target]? = some (.proc callee) ∧ callee.arity = argc := by
+    (priority t target < priority t i ∨ (target = i ∧ q.rank.isSome = true)) ∧
+    ∃ callee, t[target]? = some (.proc callee) ∧ callee.arity = argc := by
   have inTable : (Item.proc q,i) ∈ t.zipIdx := List.mem_zipIdx_iff_getElem?.mpr atProc
   have all := List.all_eq_true.mp (checked h).2.2 _ inTable
-  change (callSites q.body).all (linked t i) = true at all
+  change (callSites q.body).all (linked t i q) = true at all
   have valid := List.all_eq_true.mp all _ call
   simp only [linked,Bool.and_eq_true,decide_eq_true_eq] at valid
   obtain ⟨lt,ok⟩ := valid
@@ -489,9 +496,38 @@ private def context : Schema.Program := ⟨"pkg",[],[],[],[],[],[],[],none⟩
 private def test (ss : List Schema.Stmt) := translate context 5 (proc ss)
 private def bind := line 0 (.Let 1 (.Use (.Copy 0)))
 
+private def external (name : String) (k : Schema.Intrinsic) (arg : Option Schema.Ty := none) :
+    Schema.Func :=
+  { proc [] with
+    name := ⟨"@builtin",name⟩, isPublic := true, intrinsic := some k,
+    params := arg.toList.map (fun _ => ⟨0,.Value⟩), ret := .Unit,
+    locals := arg.toList.map (fun t => ⟨.Source "x" 0,t,false,false,span⟩),
+    effects := [.Io], body := none }
+
+-- Slot 5 calls 7, then 7 calls 6. The only change in the cycle case
+-- is a call from 6 back to 5, with the same arity and result type.
+private def graph (cycle : Bool) : Schema.Program :=
+  let call := fun j => [line 0 (.Call (some 1) (.Fn j) [.Value (.Copy 0)] []),ret 1 1]
+  let leaf := {proc (if cycle then call 5 else [ret 0 0]) with name := ⟨"test","leaf"⟩}
+  let middle := {proc (call 6) with name := ⟨"test","middle"⟩}
+  let entry := {proc [line 0 (.Return none)] with
+    name := ⟨"main","main"⟩, params := [], locals := [], ret := .Unit}
+  { context with entry := some 8, fns := [
+    external "print_int" .PrintInt (some (.Int .I64)),
+    external "print_uint" .PrintUint (some (.Int .U64)),
+    external "print_bool" .PrintBool (some .Bool),
+    external "print_str" .PrintStr, external "println" .Println,
+    proc (call 7),leaf,middle,entry] }
+
+theorem forward_call :
+    (interpret (graph false)).map (fun t => [priority t 5, priority t 7, priority t 6]) =
+      some [2,1,0] := by core_refl
+
+theorem cyclic_calls : interpret (graph true) = none := by core_refl
+
 example : test [bind,ret 1 1] = some (.proc
     ⟨"test::copy",[⟨.source "input" 1,false⟩,⟨.temp 0,false⟩],1,[],[],
-      .seq (.put 0 1 (.reg 0)) (.ret 1 (.reg 1))⟩) := by core_refl
+      .seq (.put 0 1 (.reg 0)) (.ret 1 (.reg 1)),none⟩) := by core_refl
 
 -- A duplicate site, skipped site, dead suffix or uninitialized read fails.
 example : test [bind,ret 0 1] = none := by core_refl
@@ -515,6 +551,15 @@ example : (test [loopAt (.Break 0),ret 2 0]).isSome = true := by core_refl
 example : (test [loopAt (.Continue 0),ret 2 0]).isSome = true := by core_refl
 example : test [loopAt (.Continue 1),ret 2 0] = none := by core_refl
 example : test [line 0 (.Break 0)] = none := by core_refl
+
+private def headAt (k : Schema.StmtKind) : Schema.Stmt :=
+  line 0 (.While [line 1 k] (.Const (.Bool true)) [] [rank] [ret 2 0] false)
+
+theorem stopped_head :
+    (test [headAt (.Return (some (.Copy 0)))]).isSome = true ∧
+    test [headAt (.Return (some (.Copy 0))),ret 3 0] = none ∧
+    test [headAt (.Break 0)] = none ∧ test [headAt (.Continue 0)] = none := by
+  decide +kernel
 
 private def check (kind : Schema.SpecKind) :=
   line 0 (.Ghost (.Assert (eqZero ⟨kind,word,span⟩) .Auto))

@@ -87,10 +87,16 @@ def pre (f : Proc) (s : State) : Prop :=
 def post (f : Proc) (s : State) (v : Int) := wf v ∧ clauses s (some v) f.ensures
 
 def inv (qs : List Formula) (rank : Formula) (s : State) : Prop :=
-  clauses s none qs ∧ defined s none rank ∧ 0 ≤ eval s none rank
+  clauses s none qs ∧ defined s none rank
+
+-- Rules 2 constrains the old value at a back edge or recursive call.
+-- A last step from zero to a negative value is valid. The extra unit
+-- distinguishes a zero rank from every possible negative final rank.
+theorem descent_iff (a b : Int) :
+    (a + 1).toNat < (b + 1).toNat ↔ 0 ≤ b ∧ a < b := by omega
 
 def order (rank : Formula) : Order State :=
-  measureOrder fun s => (eval s none rank).toNat
+  measureOrder fun s => (eval s none rank + 1).toNat
 
 def actual (s : State) (args : List Arg) := initial (args.map (read s))
 
@@ -163,6 +169,44 @@ def function (ds : Table) (id : Nat) (f : Proc) : Function State Int where
   post s _ v := post f s v
   total := true
 
+def callHeight (f : Proc) (s : State) : Nat :=
+  match f.rank with
+  | some q => (eval s none q + 1).toNat
+  | none => 0
+
+private def level (ds : Table) (frame : Nat × State) : Nat :=
+  match ds[frame.1]? with
+  | some (.proc f) => callHeight f frame.2
+  | _ => 0
+
+-- A lower call-graph priority resets the measure. Within one procedure,
+-- compare entry snapshots with the same order used for a loop edge.
+def below (ds : Table) (child caller : Nat × State) :=
+  priority ds child.1 < priority ds caller.1 ∨
+    (child.1 = caller.1 ∧ level ds child < level ds caller)
+
+theorem below_wf (ds : Table) : WellFounded (below ds) := by
+  apply WellFounded.intro
+  rintro ⟨i,s⟩
+  generalize order : priority ds i = n
+  induction n using Nat.strongRecOn generalizing i s with
+  | ind n prev =>
+    generalize eq : level ds (i,s) = k
+    induction k using Nat.strongRecOn generalizing s with
+    | ind k earlier =>
+      constructor
+      rintro ⟨j,t⟩ (lt | ⟨same,lt⟩)
+      · change priority ds j < priority ds i at lt
+        exact prev _ (order ▸ lt) j t rfl
+      · change j = i at same
+        subst j
+        exact earlier _ (eq ▸ lt) t rfl
+
+theorem self_below {ds : Table} {i : Nat} {f : Proc} {s t : State}
+    (atI : ds[i]? = some (.proc f)) :
+    below ds (i,t) (i,s) ↔ callHeight f t < callHeight f s := by
+  simp [below,level,atI]
+
 -- The only decoded entry shape is an empty main returning unit. Its
 -- sentinel cannot be used as a procedure result. External records cannot
 -- be called by this projection.
@@ -171,7 +215,7 @@ def program (ds : Table) : Program State Int where
     | some (.proc f) => function ds id f
     | some .entry => ⟨.ret (fun _ => 0), (· = initial []), fun _ _ v => v = 0, true⟩
     | _ => ⟨.abort ⟨id,0,"invalid-entry",1⟩,fun _ => False,fun _ _ _ => False,true⟩
-  order := measureOrder Prod.fst
+  order := ⟨below ds,below_wf ds⟩
 
 variable {ds : Table} {f g : Proc} {id site dst j : Nat} {a b : Arg} {op : Bin}
     {caller : Nat × State} {Q : Post State Int} {s : State} {args : List Arg}
@@ -231,7 +275,8 @@ theorem wp_branch {yes no : Stmt} :
 
 theorem wp_call (target : ds[j]? = some (.proc g)) :
     wp (program ds) caller (code ds id f (.call site dst j args)) Q s ↔
-      callOK f s dst args ∧ args.length = g.arity ∧ pre g (actual s args) ∧ j < caller.1 ∧
+      callOK f s dst args ∧ args.length = g.arity ∧ pre g (actual s args) ∧
+      below ds (j,actual s args) caller ∧
       ∀ v, post g (actual s args) v → Q (set s dst v) .next := by
   rw [code,target]
   simp only [wp_guard,decide_eq_true_iff,wp,total,lookup target,function,
@@ -277,7 +322,7 @@ theorem wp_loop {head body : Stmt} {qs : List Formula} {rank : Formula} :
 
 theorem next_iff {qs : List Formula} {rank : Formula} {t : State} :
     nextRound qs rank s Q t .next ↔
-      inv qs rank t ∧ (eval t none rank).toNat < (eval s none rank).toNat := by
+      inv qs rank t ∧ (eval t none rank + 1).toNat < (eval s none rank + 1).toNat := by
   exact ⟨fun h => ⟨h.1,h.2 rfl⟩,fun h => ⟨h.1,fun _ => h.2⟩⟩
 
 theorem pre_one (arity : f.arity = 1) :

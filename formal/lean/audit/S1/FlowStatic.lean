@@ -11,7 +11,7 @@ private def literalOK : Arg → Bool
   | .num k => decide (wf k)
   | _ => true
 
-private def wordOK (f : Proc) : Arg → Bool
+def wordOK (f : Proc) : Arg → Bool
   | .reg i => kind f i == some false
   | .num k => decide (wf k)
   | .flag _ => false
@@ -24,22 +24,22 @@ private def register : Formula → Bool
   | .reg _ => true
   | _ => false
 
-private def staticOK (ds : Table) (id : Nat) (f : Proc) : Stmt → Bool
+def staticOK (ds : Table) (id : Nat) (f : Proc) : Stmt → Bool
   | .skip | .check .. => true
   | .put _ dst a => decide (f.arity ≤ dst) && kind f dst == argKind f a && literalOK a
   | .binary _ dst op a b => decide (f.arity ≤ dst) && kind f dst == some (outputKind op) &&
       wordOK f a && wordOK f b
   | .ret _ a => wordOK f a
   | .seq a b => staticOK ds id f a && staticOK ds id f b
-  | .call _ dst j args => decide (f.arity ≤ dst) && decide (j < id) && isProc ds[j]? &&
-      args.all (wordOK f)
+  | .call _ dst j args => decide (f.arity ≤ dst) &&
+      decide (priority ds j < priority ds id) && isProc ds[j]? && args.all (wordOK f)
   | .branch _ test a b => argKind f test == some true &&
       staticOK ds id f a && staticOK ds id f b
   | .loop _ h test _ rank b => argKind f test == some true && register rank &&
       staticOK ds id f h && staticOK ds id f b
   | .brk .. | .cont .. => false
 
-private theorem static_spec (ds : Table) (id : Nat) (f : Proc) (cmd : Stmt) :
+theorem static_spec (ds : Table) (id : Nat) (f : Proc) (cmd : Stmt) :
     staticOK ds id f cmd = true ↔ Static ds id f cmd := by
   have lit (a : Arg) : literalOK a = true ↔ Literal a := by
     cases a <;> simp [literalOK,Literal]
@@ -53,15 +53,15 @@ private theorem static_spec (ds : Table) (id : Nat) (f : Proc) (cmd : Stmt) :
 
 -- Restrict register observations in an ensures clause to the argument
 -- prefix. Both its definedness and its value then use the entry snapshot.
-private def readsArgs (n : Nat) : Formula → Bool
+def readsArgs (n : Nat) : Formula → Bool
   | .reg i => decide (i < n)
   | .result | .num _ => true
   | .binary _ a b | .both a b => readsArgs n a && readsArgs n b
 
-private theorem argument_snapshot {f : Proc} {old s : State} {q : Formula}
-    (v : Int) (same : Same f old s) (ok : readsArgs f.arity q) :
-    (defined s (some v) q ↔ defined old (some v) q) ∧
-    eval s (some v) q = eval old (some v) q := by
+theorem argument_snapshot {f : Proc} {old s : State} {q : Formula}
+    (v : Option Int) (same : Same f old s) (ok : readsArgs f.arity q) :
+    (defined s v q ↔ defined old v q) ∧
+    eval s v q = eval old v q := by
   induction q with
   | reg i =>
     have lt : i < f.arity := of_decide_eq_true ok
@@ -73,11 +73,11 @@ private theorem argument_snapshot {f : Proc} {old s : State} {q : Formula}
     obtain ⟨rd,re⟩ := right r
     simp only [defined,eval,ld,le,rd,re,iff_self,eq_self,and_self]
 
-private theorem snapshot {f : Proc} (ok : f.ensures.all (readsArgs f.arity)) : Snapshot f := by
+theorem snapshot {f : Proc} (ok : f.ensures.all (readsArgs f.arity)) : Snapshot f := by
   intro old s v same valid
   refine ⟨valid.1,?_⟩
   intro q m
-  obtain ⟨wd,eq⟩ := argument_snapshot v same (List.all_eq_true.mp ok q m)
+  obtain ⟨wd,eq⟩ := argument_snapshot (some v) same (List.all_eq_true.mp ok q m)
   obtain ⟨live,h⟩ := valid.2 q m
   exact ⟨wd.mp live,eq.symm.trans h⟩
 

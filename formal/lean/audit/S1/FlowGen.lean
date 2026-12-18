@@ -16,6 +16,9 @@ structure Path where
 structure Supply where
   version : Nat → Nat := fun _ => 0
   raised : List (Nat × Goal) := []
+  -- Newest first. A later break can carry an earlier allocation from a
+  -- surviving sibling arm, so edge order does not determine binder order.
+  allocated : List (String × Carrier) := []
 
 structure Cursor where
   path : Path := {}
@@ -71,10 +74,12 @@ def alloc (s : Cursor) (f : Proc) (dst : Nat) : Option (Cursor × Term × Bool) 
   let k := s.supply.version dst
   let v := Term.var s.path.decls.length
   let name := spelling k slot.origin
-  let bs := s.path.decls ++ [(name, if slot.isBool then .bool else .int)]
+  let d : String × Carrier := (name, if slot.isBool then .bool else .int)
+  let bs := s.path.decls ++ [d]
   let vars := fun i => if i = dst then some v else s.path.vars i
   let next := fun i => if i = dst then k+1 else s.supply.version i
-  return (⟨{s.path with vars, decls := bs}, {s.supply with version := next}⟩, v, slot.isBool)
+  let supply := {s.supply with version := next, allocated := d :: s.supply.allocated}
+  return (⟨{s.path with vars, decls := bs}, supply⟩, v, slot.isBool)
 
 def write (s : Cursor) (f : Proc) (dst : Nat) (value : Option Term) : Option Cursor := do
   let (u,v,b) ← alloc s f dst
@@ -90,8 +95,9 @@ def invoke (ds : Table) (f : Proc) (s : Cursor) (site dst j : Nat) (args : List 
   let reqs ← g.requires.mapM (expr σ none)
   let t := bundle s f site "precondition" reqs false
   let reply := Term.var t.path.decls.length
-  let decls := t.path.decls ++ [("cr" ++ toString site,.int)]
-  let (u,v,b) ← alloc { t with path := {t.path with decls} } f dst
+  let d : String × Carrier := ("cr" ++ toString site,.int)
+  let supply := {t.supply with allocated := d :: t.supply.allocated}
+  let (u,v,b) ← alloc ⟨{t.path with decls := t.path.decls ++ [d]},supply⟩ f dst
   guard (!b)
   let facts ← g.ensures.mapM (expr σ (some reply))
   return u.learn ([word reply] ++ facts ++ [.eq v reply])

@@ -9,7 +9,7 @@ def Verified (ds : Table) (id : Nat) (f : Proc) :=
   ∀ s, pre f s → Triple ds (code ds id f f.body) s (returns (function ds id f) s)
 
 def Earlier (ds : Table) (id : Nat) :=
-  ∀ j g, j < id → ds[j]? = some (.proc g) → Verified ds j g
+  ∀ j g, priority ds j < priority ds id → ds[j]? = some (.proc g) → Verified ds j g
 
 theorem models_call {dst j : Nat} {args : List Arg}
     (legal : Static ds id f (.call site dst j args)) (prior : Earlier ds id) :

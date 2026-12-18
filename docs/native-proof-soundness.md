@@ -41,9 +41,12 @@ The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
    result zero. [Total.released](../formal/lean/audit/S1/FlowGeneral.lean)
    proves total correctness for every decoded private word table passing
    the static checks and matching a valid inventory. The accumulator uses
-   this theorem over the full unsigned 32-bit input range. Across the
-   four fixtures, the compiler and native release gate accept six source
-   variants and reject twelve.
+   this theorem over the full unsigned 32-bit input range.
+   [Extended.released](../formal/lean/audit/S1/FlowExtended.lean) checks
+   early returns, labeled jumps, forward calls and direct recursion. Its
+   [five fixtures](../formal/lean/audit/S1/extended.py) add 31 goals and
+   eleven single-goal failures. Across all nine fixtures, the compiler and
+   native release gate accept eleven source variants and reject 23.
 3. The [observer](../formal/lean/audit/S1/production.rs) and
    [release comparisons](../formal/lean/audit/S1/production.py) still mediate
    between the installed tools and the checked objects. A general proof
@@ -62,8 +65,15 @@ The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
    checks the written roots over actual resumed executions.
    [FlowCompose](../formal/lean/audit/S1/FlowCompose.lean) supplies the
    selected arm's valuation and [FlowIteration](../formal/lean/audit/S1/FlowIteration.lean)
-   proves the invariant at reached heads. Explicit loop jumps, one-sided
-   exits, recursive calls and aliasing remain outside this fragment.
+   proves the invariant at reached heads.
+   [FlowRounds](../formal/lean/audit/S1/FlowRounds.lean) uses the target
+   loop's saved rank for each continue and
+   [FlowExits](../formal/lean/audit/S1/FlowExits.lean) checks the selected
+   exit with shared declarations in allocation order.
+   [FlowRecursion](../formal/lean/audit/S1/FlowRecursion.lean) checks one
+   mathematical measure against the immutable entry arguments. A final
+   negative value is admissible. A negative starting value on a descent
+   edge fails. Tuple measures and aliasing remain outside this proof.
    A universal correspondence with Rust remains open. The constructor
    inventory only detects drift. The audit makes no production promotion,
    machine-code refinement or change to the trust assigned to a profile.

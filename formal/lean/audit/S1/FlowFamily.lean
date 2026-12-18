@@ -27,7 +27,7 @@ def prev (c : Config) : Proc :=
   ⟨"main::prev", [⟨.source "x" 0,false⟩, ⟨.temp 0,false⟩], 1,
     [.binary .gt (.reg 0) (.num c.minInput)],
     [.binary .eq .result (.binary .sub (.reg 0) (.num c.contractStep))],
-    .seq (.binary 0 1 .sub (.reg 0) (.num c.step)) (.ret 1 (.reg 1))⟩
+    .seq (.binary 0 1 .sub (.reg 0) (.num c.step)) (.ret 1 (.reg 1)),none⟩
 
 def callArg (c : Config) : Arg :=
   match c.argument with
@@ -48,7 +48,7 @@ def drain (c : Config) : Proc :=
   ⟨"main::drain", [⟨.source "seed" 0,false⟩, ⟨.source "n" 0,false⟩,
     ⟨.temp 0,true⟩, ⟨.temp 1,true⟩, ⟨.temp 2,false⟩], 1,
     [.binary .le (.reg 0) (.num c.maxSeed)], [.binary .eq .result (.num c.expected)],
-    .seq (.put 0 1 (.reg 0)) (.seq (cycleStmt c) (.ret 8 (.reg 1)))⟩
+    .seq (.put 0 1 (.reg 0)) (.seq (cycleStmt c) (.ret 8 (.reg 1))),none⟩
 
 def table (c : Config) : Table :=
   [.external,.external,.external,.external,.external,.proc (prev c),.proc (drain c),.entry]

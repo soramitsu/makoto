@@ -498,7 +498,7 @@ theorem merge_scoped {f : Proc} {p : Path} {yes no : Term} {l r out : Cursor}
 inconsistent fact and a one-sided definition. The join must introduce a
 new version, reject a stale value, and forget the one-sided definition. -/
 theorem merge_collision_control :
-    let f : Proc := ⟨"branch",[⟨.temp 0,false⟩,⟨.temp 1,false⟩],0,[],[],.skip⟩
+    let f : Proc := ⟨"branch",[⟨.temp 0,false⟩,⟨.temp 1,false⟩],0,[],[],.skip,none⟩
     let l : Path := ⟨fun _ => some (.var 0),[("left",.int)],[.truth false,.truth false]⟩
     let r : Path := ⟨fun i => if i = 0 then some (.var 0) else none,
       [("right",.int)],[.truth true,.eq (.var 0) (.int 7)]⟩

@@ -50,6 +50,30 @@ private theorem history (p : Cursor) (f : Proc) (site : Nat) (kind : String) (ts
       simp [Cursor.learn,Cursor.raise]
   simpa [bundle] using aux ts.zipIdx p
 
+theorem back_valid (finish : Realizes back.path u σ) (finalType : Typed f u)
+    (compiled : qs.mapM (expr back.path.vars none) = some ts)
+    (after : expr back.path.vars none rank = some now)
+    (valid : Valid ((backEdge back f site ts old now).supply.raised.map Prod.snd)) :
+    clauses u none qs ∧ defined u none rank ∧
+      0 ≤ old.val σ ∧ eval u none rank < old.val σ := by
+  let kept := bundle back f site "invariant_preserved" ts true
+  have prefixGoals : Valid (kept.supply.raised.map Prod.snd) := by
+    intro g m
+    apply valid
+    rw [backEdge,Cursor.raise,List.map_append]
+    exact List.mem_append_left _ m
+  have facts := bundle_holds prefixGoals finish.1 finish.2.1
+  have restored := (expr_list (v := none) (finalType.actual finish) (by simp) compiled).mpr facts
+  obtain ⟨later,h₁⟩ := expr_sound (v := none) (finalType.actual finish) (by simp) after
+  refine ⟨restored,later,?_⟩
+  unfold backEdge Cursor.raise at valid
+  rw [List.map_append] at valid
+  have last := valid _ (List.mem_append_right _ List.mem_cons_self) σ
+  simp only [history,Cursor.learn] at last
+  have goal := last finish.1 (fun t m =>
+    (List.mem_append.mp m).elim (finish.2.1 t) (facts t))
+  simpa [Term.holds,Term.val,h₁] using goal
+
 theorem loop_back (scope : Scoped p.path) (start : Realizes p.path s ρ)
     (initialType : Typed f s) (finish : Realizes back.path u σ) (finalType : Typed f u)
     (stable : ∀ i, i < p.path.decls.length → ρ i = σ i)
@@ -59,24 +83,9 @@ theorem loop_back (scope : Scoped p.path) (start : Realizes p.path s ρ)
     (valid : Valid ((backEdge back f site ts old now).supply.raised.map Prod.snd)) :
     clauses u none qs ∧ defined s none rank ∧ defined u none rank ∧
       0 ≤ eval s none rank ∧ eval u none rank < eval s none rank := by
-  let kept := bundle back f site "invariant_preserved" ts true
-  have prefixGoals : Valid (kept.supply.raised.map Prod.snd) := by
-    intro g m
-    apply valid
-    rw [backEdge,Cursor.raise,List.map_append]
-    exact List.mem_append_left _ m
-  have facts := bundle_holds prefixGoals finish.1 finish.2.1
-  have restored := (expr_list (v := none) (finalType.actual finish) (by simp) compiled).mpr facts
   obtain ⟨before,h₀⟩ := expr_sound (v := none) (initialType.actual start) (by simp) prior
-  obtain ⟨later,h₁⟩ := expr_sound (v := none) (finalType.actual finish) (by simp) after
-  have saved := (expr_scoped scope.2 (by simp) prior).stable stable
-  refine ⟨restored,before,later,?_⟩
-  unfold backEdge Cursor.raise at valid
-  rw [List.map_append] at valid
-  have last := valid _ (List.mem_append_right _ List.mem_cons_self) σ
-  simp only [history,Cursor.learn] at last
-  have goal := last finish.1 (fun t m =>
-    (List.mem_append.mp m).elim (finish.2.1 t) (facts t))
-  simpa [Term.holds,Term.val,← saved,h₀,h₁] using goal
+  obtain ⟨restored,later,facts⟩ := back_valid finish finalType compiled after valid
+  rw [← (expr_scoped scope.2 (by simp) prior).stable stable,h₀] at facts
+  exact ⟨restored,before,later,facts⟩
 
 end Makoto.S1.Bridge.Emit
