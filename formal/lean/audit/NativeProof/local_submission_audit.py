@@ -36,7 +36,7 @@ set_option maxRecDepth 65536
 set_option maxHeartbeats 4000000
 namespace NativeProof.PlainCapture.{name}
 
-theorem routed :
+theorem submissionsRouted :
     LocalOutputRoute.check (callsRead.map LocalSubmissionRead.route) = true := by
   decide +kernel
 
@@ -45,7 +45,7 @@ theorem assembled :
   decide +kernel
 
 run_cmd do
-  checkNativeProofAxioms ``routed
+  checkNativeProofAxioms ``submissionsRouted
   checkNativeProofAxioms ``assembled
 
 end NativeProof.PlainCapture.{name}
@@ -84,7 +84,7 @@ def joined():
 namespace {name}
 
 theorem faithful : LocalSubmission.Verified callsRead hooksRead journal packedLogs observedRun :=
-  LocalSubmission.verify hooksExact routed assembled completedLines
+  LocalSubmission.verify hooksExact submissionsRouted assembled completedLines
 
 theorem faithfulFields {{n : Nat}} (hit : n ∈ hooksRead) :
     (LocalSubmissionWord.fields n).Valid ∧ LocalSubmissionWord.word (LocalSubmissionWord.fields n) = n ∧
