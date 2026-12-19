@@ -1,10 +1,17 @@
 """Archive-independent controls for full linked text comparisons."""
+from pathlib import Path
+import struct
 import unittest
+from unittest.mock import patch
 
 if __package__:
-    from .payment_verify import bind_call, leading_edits, residual_edits
+    from . import payment_verify as check
 else:
-    from payment_verify import bind_call, leading_edits, residual_edits
+    import payment_verify as check
+
+bind_call = check.bind_call
+leading_edits = check.leading_edits
+residual_edits = check.residual_edits
 
 
 class ResidualEdits(unittest.TestCase):
@@ -68,13 +75,72 @@ class LeadingEdits(unittest.TestCase):
                 leading_edits(old, new, base)
 
 
+class CollectedText(unittest.TestCase):
+    def test_edits_are_exact_even_outside_the_kernel(self):
+        offset = 24
+        a, b = bytearray(4096), bytearray(4096)
+        for pc, (old, new) in check.FEE_LOADS.items():
+            struct.pack_into("<I", a, offset + pc*4, old)
+            struct.pack_into("<I", b, offset + pc*4, new)
+        report = check.collected_edits(a, b, offset)
+        self.assertEqual(report["batch_words"], [762, 764, 784, 785, 787, 788, 796, 805, 806, 894])
+        for i in (0, offset, *(offset + pc*4 for pc in check.FEE_LOADS), len(b)-1):
+            bad = b.copy()
+            bad[i] ^= 1
+            with self.subTest(i=i), self.assertRaisesRegex(ValueError, "text edits"):
+                check.collected_edits(a, bad, offset)
+        for old, new, start in ((b, a, offset), (a, b, 1), (a, b[:-1], offset), (a, b, -4)):
+            with self.assertRaises(ValueError):
+                check.collected_edits(old, new, start)
+
+
+class TwoBuildGate(unittest.TestCase):
+    def test_last_block_and_missing_block(self):
+        data = dict(timing=dict(wall_passes=18, unique_blocks=18))
+        self.assertTrue(check.faster(data))
+        for count, passes in ((36, 36), (36, 35), (35, 35), (0, 0)):
+            data["paired_timing"] = dict(wall_passes=passes, unique_blocks=count)
+            self.assertEqual(check.faster(data), count == passes == 36)
+
+    def test_mutated_timing_link(self):
+        links = {"chain": "a", "slices": "b"}
+        one = dict(batch="kernel", images=links)
+        two = dict(batch="kernel", images={"chain": "ac", "slices": "bc"})
+
+        def compare(a, b):
+            digest = links[a.parent.name]
+            return dict(image_sha256=digest, rebuild_sha256=digest + "c", function_sha256="kernel")
+
+        with patch.object(check.base.verify, "compare_images", side_effect=compare):
+            args = (Path("one"), Path("two"), one)
+            self.assertEqual(set(check.bind_repeat(*args, two)), set(links))
+            for edited in (dict(two, batch="other"), dict(two, images=links),
+                           dict(two, images=dict(two["images"], slices="bc1"))):
+                with self.assertRaisesRegex(ValueError, "unbound timing repeat"):
+                    check.bind_repeat(*args, edited)
+
+    def test_reused_blocks_rejected_even_against_reference(self):
+        def replay(root, build, seen):
+            seen.add("reference block")
+        with patch.object(check.matched, "replay", side_effect=replay):
+            with self.assertRaisesRegex(ValueError, "reused reference timings"):
+                check.payment.compare("a", "b", exclude={"reference block"})
+
+
 class CallBinding(unittest.TestCase):
     def test_cross_build_or_incomplete_proof(self):
-        proof = dict(variant="leading", batch="image", ofuda="release",
+        linked = dict(first=1, adapter=2, batch=3, panic=4, closure_sha256="closure",
+                      adapter_sha256="bridge", batch_sha256="image", image_sha256=check.IMAGES["leading"])
+        proof = dict(variant="leading", batch="image", ofuda="release", linked_image=dict(linked),
                      coverage=dict(scalar=378, sample=578, pointer_frame_and_abi=33))
         args = [proof, "leading", dict(ofuda="release"), dict(ofuda="release"),
-                dict(instructions=989, sha256="image"), dict(body="image")]
+                dict(instructions=989, sha256="image"), dict(body="image"), linked]
         bind_call(*args)
+        for key in linked:
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "unbound"):
+                bind_call(*args[:-1], {**linked, key: "changed"})
+        with self.assertRaisesRegex(ValueError, "unbound"):
+            bind_call(*args[:-1], {})
         for i, field, replacement in (
                 (0, "variant", "residual"), (0, "batch", "other"), (0, "ofuda", "other"),
                 (0, "coverage", dict(proof["coverage"], sample=577)),

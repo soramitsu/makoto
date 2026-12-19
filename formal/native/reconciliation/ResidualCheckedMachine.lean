@@ -129,9 +129,9 @@ def jump (next : Next) (pc w : Nat) (a : CPU) : Option Adaptive.Stop :=
   else if w &&& 0xff00001f = 0x54000003 then
     if a.c.value then next (pc+1) a else next to a
   else if w &&& 0x7f000000 = 0x35000000 then
-    if v = 0 then next (pc+1) a else next to a
+    if cbOperand w v = 0 then next (pc+1) a else next to a
   else if w &&& 0xff000000 = 0xb4000000 then
-    if v = 0 then next to a else next (pc+1) a
+    if cbOperand w v = 0 then next to a else next (pc+1) a
   else if w &&& 0xfff80000 = 0x37000000 then
     if v.toNat % 2 = 1 then next (target pc (w / 32 % 16384) 14) a else next (pc+1) a
   else none

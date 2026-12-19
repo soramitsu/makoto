@@ -185,7 +185,7 @@ def controls(program, name):
     """The same concrete arguments must pass before the edit and fail after it."""
     accepted, _ = obligation(program)
     rejected = []
-    priority = {"valid-first": 61, "adaptive": 98, "payment-first": 64, "residual": 64, "leading": 64}
+    priority = {"valid-first": 61, "adaptive": 98, "payment-first": 64, "residual": 64, "leading": 64, "collected": 64}
     edits = [
         ("checked low addition", 16, 6, False, (0, 1, 0, 1, 0, 0, 0, 4)),
         ("payment predicate", 18, 41, True, (1, 0, 0, 0, 0, 0, 0, 11)),
@@ -193,7 +193,7 @@ def controls(program, name):
         ("mixed priority", 20, 2, True, (2, 0, 1, 0, 0, 0, 0, 0)),
         ("regular priority", 21, priority[name], False, (2, 0, 0, 0, 0, 0, 0, 0)),
     ]
-    if name in ("residual", "leading"):
+    if name in ("residual", "leading", "collected"):
         edits.append(("add paid to maintenance", 20, 30, True, (1, 7, 7, 0, 1, 1, 7, 11)))
     for label, fid, pc, mixed, row in edits:
         edited = copy.deepcopy(program)
@@ -245,6 +245,7 @@ def main():
     variant.add_argument("--payment-first", action="store_const", dest="name", const="payment-first")
     variant.add_argument("--residual", action="store_const", dest="name", const="residual")
     variant.add_argument("--leading", action="store_const", dest="name", const="leading")
+    variant.add_argument("--collected", action="store_const", dest="name", const="collected")
     args = parser.parse_args()
     if bool(args.produce) != bool(args.cadical):
         parser.error("--cadical required only for production")

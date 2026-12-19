@@ -8,15 +8,15 @@ independent RUP checker must validate every refutation.
 """
 from hashlib import sha256
 from pathlib import Path
-import subprocess
 from tempfile import TemporaryDirectory
 import z3 as z
 
 if __package__:
-    from . import adaptive_proof as proof
+    from . import adaptive_proof as proof, path_evidence
     from .adaptive_circuit import Circuit
 else:
     import adaptive_proof as proof
+    import path_evidence
     from adaptive_circuit import Circuit
 
 require = proof.require
@@ -31,30 +31,14 @@ def obligation(cpu, head, end):
 
 
 def certify(expr, folder, solver, replay=False):
-    import core_lrat
-    cnf = folder / "problem.cnf"
-    cert = folder / "refutation.lrat"
-    problem = Circuit().dimacs(expr)
-    if replay:
-        require(not folder.is_symlink() and {cnf, cert} == set(folder.iterdir())
-                and all(p.is_file() and not p.is_symlink() for p in (cnf, cert)),
-                "unexpected path evidence")
-        require(cnf.read_bytes() == problem, "changed path formula")
-    else:
-        folder.mkdir(parents=True)
-        cnf.write_bytes(problem)
-        proc = subprocess.run([solver, "-q", "--lrat", "--no-binary", cnf, cert],
-                              timeout=120, stdout=subprocess.PIPE)
-        require(proc.returncode == 20, f"missing refutation for {folder.name}: {proc.returncode}")
-    require(cnf.read_bytes() == problem, "changed DIMACS during proof")
-    core_lrat.replay(cnf, cert)
-    return [sha256(problem).hexdigest(), sha256(cert.read_bytes()).hexdigest()]
+    require(replay == (solver is None), "choose generation or replay")
+    return path_evidence.certify(Circuit().dimacs(expr), folder, solver, 120)
 
 
 def controls(expr, original):
     """Exercise formula binding, completion and propagation on disposable copies."""
-    cnf = (original / "problem.cnf").read_bytes()
-    cert = (original / "refutation.lrat").read_bytes()
+    cnf = Circuit().dimacs(expr)
+    cert = path_evidence.snapshot(original, cnf)
     prefix, _, end = cert.rstrip().rpartition(b"\n")
     require(end.split()[1:2] == [b"0"], "expected final empty clause")
     fake = end.split()[0] + b" 0 0\n"
@@ -63,7 +47,7 @@ def controls(expr, original):
         root = Path(work)
         for name, problem, proof_bytes, message in [
             ("changed formula", cnf.replace(b"\n1 0\n", b"\n-1 0\n", 1), cert,
-             "changed path formula"),
+             "wrong formula"),
             ("empty proof", cnf, b"", "proof contains no empty clause"),
             ("truncated proof", cnf, prefix, "proof contains no empty clause"),
             ("missing hints", cnf, fake, "clause has no conflict"),
@@ -95,7 +79,7 @@ def audit(raw, folder, solver=None, mutations=False):
             if mutations and start == 0 and i == 0:
                 rejected = controls(claim, folder / name)
     require(seen == set(range(len(words))), "incomplete instruction coverage")
-    require(set(p.name for p in folder.iterdir()) == set(hashes), "unexpected proof directories")
+    path_evidence.inventory(folder, set(hashes))
     report = {"body": sha256(raw).hexdigest(), "paths": len(hashes), "certificates": hashes}
     if mutations:
         report["rejected"] = rejected
@@ -123,7 +107,7 @@ def main():
         parser.error("--cadical and --produce must be used together")
     raw = arm.linked(args.image)
     require(sha256(raw).hexdigest() in {caller.GUARDED, caller.OPTIMIZED,
-                                       caller.PAYMENT_FIRST, caller.RESIDUAL, caller.LEADING},
+                                       caller.PAYMENT_FIRST, caller.RESIDUAL, caller.LEADING, caller.COLLECTED},
             "wrong body")
     if args.produce:
         args.produce.mkdir()

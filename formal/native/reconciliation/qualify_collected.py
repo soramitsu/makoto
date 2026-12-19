@@ -1,0 +1,322 @@
+#!/usr/bin/env python3
+"""Reproduce the pinned NiuePay chain qualification in a new directory.
+
+Never accept a supplied solver report or Lean object on the command line.
+The diagnostic replays retained trials, without running the timed links.
+The native release check uses the separately supplied frozen compiler pair.
+"""
+import argparse
+from copy import deepcopy
+from hashlib import sha256
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+if __package__:
+    from . import image_integrity, verify
+else:
+    import image_integrity
+    import verify
+
+import order_gate
+
+HERE = Path(__file__).resolve().parent
+require = verify.require
+# Commits to the workload name, build, run and ordered tuples of both
+# clocks. Pin each complete experiment separately, including both misses.
+STUDIES = {
+    "collected": (120, "3a995351dfa84a9a944b984753672cc5db94810c24478e7c750ced06455f766c"),
+    "collected-order": (120, "9282e17e65f9111b209c05d68a9ff4328f0d0cdbf213d140956f187496355a8c"),
+    "collected-600": (600, "fd8e6794189d336454e0bdedb243454cbe61ab616c4ca254e61c1eee502e2120"),
+    "collected-arch": (120, "f2c5bed677478393c311e72dccd716011eea238b9e75af188a03e1276466cffb"),
+}
+
+
+def roots(evidence):
+    return [evidence / f"niuepay-{name}{suffix}" for name in STUDIES for suffix in ("", "-rebuild")]
+
+
+def write(path, report):
+    with path.open("x") as stream:
+        json.dump(report, stream, allow_nan=False, sort_keys=True, indent=2)
+        stream.write("\n")
+
+
+def clock_identity(blocks):
+    clocks = {k: v["sha256"] for k, v in blocks.items()}
+    return sha256(json.dumps(clocks, sort_keys=True).encode()).hexdigest()
+
+
+def measurements(evidence, proof):
+    dirs = roots(evidence)
+    images = [root / "chain/measure" for root in dirs]
+    integrity = image_integrity.audit(images[0], images[1], proof, images[2:], mutations=True)
+    integrity["slices"] = image_integrity.slice_links(root / "slices/measure" for root in dirs)
+    trials, seen, links = {}, set(), []
+    for i, (name, (samples, pin)) in enumerate(STUDIES.items()):
+        pair = dirs[2*i:2*i+2]
+        data = order_gate.replay(*pair, samples=samples)
+        blocks = data["blocks"]
+        ids = {v["sha256"] for v in blocks.values()}
+        require(clock_identity(blocks) == pin and len(ids) == 36 and not ids & seen,
+                "changed or repeated clock block")
+        seen.update(ids)
+        for j, (root, build) in enumerate(zip(pair, data["builds"], strict=True)):
+            require(build["images"]["chain"] == integrity["images"][2*i+j]["image_sha256"],
+                    "timing link differs from signed pages")
+            require(build["images"]["slices"] == integrity["slices"][2*i+j]["image_sha256"],
+                    "slice link differs from signed pages")
+            record = {}
+            for kind in ("slices", "chain"):
+                reference = dirs[0] / kind / "measure"
+                link = verify.compare_images(reference, root / kind / "measure")
+                require(link["sections"] == 16 and link["rebuild_sha256"] == build["images"][kind]
+                        and link["function_sha256"] == build["batch"] == integrity["batch_sha256"],
+                        "unbound timed section")
+                record[kind] = link
+            links.append(record)
+        trials[name] = data
+    return dict(integrity=integrity, links=links, studies=trials)
+
+
+def bind(production, image_checks, steps, paths, safety, controls):
+    """Tie freshly produced reports to the same source, file, ranges and clocks."""
+    integrity = image_checks["integrity"]
+    proof = production["induction"]
+    image = proof["linked_image"]
+    modules = proof["modules"]
+    require(modules["LinkedMachImage"]["sha256"] == integrity["module_sha256"],
+            "different file literal")
+    for theorem in ("LinkedService", "LinkedMemory", "LinkedSeries", "LinkedAssertionService",
+                    "LinkedAssertionControls"):
+        require(modules[theorem]["theorems"], "missing caller proof")
+    require(proof["variant"] == "collected" and proof["ofuda"] == production["release"]["ofuda"],
+            "different source evidence")
+    for report in (image, steps, paths, safety):
+        require(report["image_sha256"] == integrity["image_sha256"], "different chain image")
+    regions = steps["single_step"]["regions"]
+    for name in ("closure", "adapter", "batch"):
+        key = name + "_sha256"
+        require(image[key] == integrity[key] == regions[name]["sha256"], "different region " + name)
+    require(proof["batch"] == safety["batch_sha256"] == controls["batch"] == image["batch_sha256"]
+            == production["lrat"]["body"] == production["batch"]["sha256"],
+            "different batch")
+    expected = {f"{a}->{b}": n for a, group in production["batch"]["paths"].items()
+                for b, n in group.items()}
+    require(expected == paths["paths"] == safety["batch"]["paths"] and sum(expected.values()) == 60,
+            "independent control paths differ")
+    feasible = safety["batch"]["feasible_paths"]
+    require(feasible == {**expected, "0->-1": 12}, "unexpected path feasibility")
+    require(paths["batch_sha256"] == proof["batch"] and paths["selector_pairs"] == 256
+            and len(paths["certificates"]) == paths["rup"] == production["lrat"]["paths"]
+            == len(production["lrat"]["certificates"]) == 60
+            and production["batch"]["unsat"] == 70
+            and steps["symbolic_batch"]["words"] == safety["batch"]["words"] == paths["words"] == 989,
+            "missing symbolic coverage")
+    require(steps["single_step"]["trials"] == 16 and
+            all(regions[name]["words"] == size and regions[name]["steps"] == 16 * size
+                for name, size in (("closure", 281), ("adapter", 77), ("batch", 989))),
+            "incomplete instruction checks")
+    require(safety["caller"]["words"] == 358 and safety["caller"]["failure_edges"] == 32
+            and safety["caller"]["guard_paths"] == 11 and safety["caller"]["success"] == 1
+            and set(safety["spans"]) == {"batch/1", "batch/8", "slice/1", "slice/8",
+                                        "capture", "header", "output", "stack"}
+            and safety["caller"]["calls"] == [[lo, min(lo+65535, 1000000)]
+                                              for lo in range(0, 1000000, 65535)],
+            "different caller schedule")
+    require((len(controls["rejected"]), len(steps["controls"]["unicorn"]),
+             len(safety["rejected"]), len(integrity["rejected"])) == (16, 13, 17, 33),
+            "incomplete negative controls")
+    require(set(image_checks["studies"]) == set(STUDIES)
+            and len(image_checks["links"]) == 2 * len(STUDIES), "missing timing archives")
+    for i, link in enumerate(image_checks["links"]):
+        for kind, field in (("slices", "slices"), ("chain", "images")):
+            region = link[kind]
+            require(production["links"][kind]["image_sha256"] == region["image_sha256"]
+                    and region["rebuild_sha256"] == integrity[field][i]["image_sha256"]
+                    and region["function_sha256"] == proof["batch"],
+                    "rebuilt link differs from timed reference")
+    return dict(image_sha256=integrity["image_sha256"], batch_sha256=proof["batch"],
+                ofuda=proof["ofuda"], obligations=production["release"]["obligations"],
+                modules=proof["total_modules"], reports=proof["total_reports"],
+                caller_reports=production["caller"]["lean"]["axiom_reports"],
+                memory_words=safety["caller"]["words"] + safety["batch"]["words"],
+                typed_effects=steps["symbolic_batch"]["unsat"],
+                signed_pages={kind: [r["signed_pages"] for r in integrity[field]]
+                              for kind, field in (("slices", "slices"), ("chain", "images"))},
+                independent_rup=paths["rup"], original_rup=production["lrat"]["paths"],
+                feasible_in_access_model=sum(feasible.values()),
+                calls=len(safety["caller"]["calls"]), failure_edges=safety["caller"]["failure_edges"],
+                steps=sum(r["steps"] for r in regions.values()), paths=sum(expected.values()),
+                studies={name: {k: v for k, v in data.items() if k not in ("builds","blocks")}
+                         for name, data in image_checks["studies"].items()})
+
+
+def checked_summary(*reports):
+    """Exercise the joins on the actual checked data, including the last rebuild."""
+    summary = bind(*reports)
+    rejected = {}
+    changes = (
+        (0, ("release", "ofuda"), "", "different source evidence"),
+        (1, ("integrity", "module_sha256"), "", "different file literal"),
+        (1, ("links", -1, "slices", "rebuild_sha256"), "", "rebuilt link differs from timed reference"),
+        (2, ("image_sha256",), "", "different chain image"),
+        (2, ("single_step", "regions", "adapter", "steps"), 0, "incomplete instruction checks"),
+        (3, ("paths", "761->-1"), 0, "independent control paths differ"),
+        (3, ("certificates",), {}, "missing symbolic coverage"),
+        (4, ("caller", "calls", -1, 1), 999999, "different caller schedule"),
+        (4, ("batch", "feasible_paths", "761->761"), 0, "unexpected path feasibility"),
+        (5, ("batch",), "", "different batch"),
+    )
+    for index, keys, replacement, expected in changes:
+        modified = list(reports)
+        parent = modified[index] = deepcopy(reports[index])
+        for key in keys[:-1]:
+            parent = parent[key]
+        require(parent[keys[-1]] != replacement, "ineffective binding control")
+        parent[keys[-1]] = replacement
+        try:
+            bind(*modified)
+        except ValueError as error:
+            if str(error) != expected:
+                raise
+            rejected["/".join(map(str, keys))] = expected
+        else:
+            raise ValueError("accepted inconsistent evidence " + str(keys))
+    return dict(summary, rejected_bindings=rejected)
+
+
+def attach_architecture(summary, measurements, safety, architecture, image):
+    """Join the architecture proofs to the exact verified regions and ABI."""
+    if __package__:
+        from . import isa_layout, isa_sail
+    else:
+        import isa_layout
+        import isa_sail
+
+    sizes = dict(closure=281, adapter=77, batch=989, thunk=10, handler=91)
+    regions = architecture["regions"]
+    require(architecture["image_sha256"] == summary["image_sha256"] == safety["image_sha256"]
+            and architecture["batch_sha256"] == summary["batch_sha256"] == safety["batch_sha256"],
+            "different architecture input")
+    require(set(regions) == set(sizes) and all(regions[k]["words"] == regions[k]["unsat"] == n
+                                               for k,n in sizes.items()), "missing architecture checks")
+    for key in ("batch", "adapter", "closure"):
+        require(regions[key]["sha256"] == measurements["integrity"][key+"_sha256"],
+                "different architectural region")
+    labels = {f"{key}-{i}-{min(i+32,n)-1}" for key,n in sizes.items() for i in range(0,n,32)}
+    require(set(architecture["certificates"]) == labels, "incomplete architecture certificates")
+    sail = architecture["sail"]
+    require(sail["sha256"] == isa_sail.SHA256 and sail["words"] == sum(sizes.values())
+            and sail["ext"] == regions["batch"]["ext"] == 16, "incomplete Sail comparison")
+    require(architecture["stop_pc"] == 0x214c8 and len(architecture["rejected"]) == 13
+            and len(architecture["runtime_rejected"]) == 8, "missing architecture controls")
+    layout = isa_layout.audit(safety, image)
+    return dict(summary, architecture=dict(
+        words=sum(sizes.values()), pcode=sum(r["pcode"] for r in regions.values()),
+        local_paths=sum(r["local_paths"] for r in regions.values()), certificates=len(labels),
+        first_masks=len(sail["first_masks"]), ext=sail["ext"], stop_pc=hex(architecture["stop_pc"]),
+        stack_bytes=layout["stack_bytes"], panic_bytes=layout["panic_bytes"],
+        separated_pairs=layout["separated_pairs"], operands=layout["operands"], rejected=21)), layout
+
+
+def attach_relocated(summary, prefix, relocated):
+    if __package__:
+        from . import isa_relocated
+    else:
+        import isa_relocated
+
+    prior = summary["architecture"]
+    extra = relocated["extension"]
+    layout = relocated["layout"]
+    for key in ("image_sha256", "batch_sha256"):
+        require(relocated[key] == prefix[key] == summary[key], "different relocated input")
+    require(extra["sla"] == prefix["sla"] == isa_relocated.sl.SLA
+            and extra["sail"] == prefix["sail"]["sha256"] == isa_relocated.sail.SHA256
+            and prefix["stop_pc"] == isa_relocated.PC[0], "different instruction model")
+    require(relocated["words"] == prior["words"] + extra["words"] == 1468
+            and extra["words"] == len(isa_relocated.PC)
+            and extra["first_masks"] == {str(k): v for k, v in isa_relocated.MASKS.items()}
+            and extra["pcode"] == 77 and extra["local_paths"] == 21
+            and relocated["kinds"] == isa_relocated.KINDS
+            and relocated["boundaries"] == isa_relocated.BOUNDARIES
+            and len(extra["rejected"]) == 7 and len(extra["certificate"]) == 2,
+            "incomplete counter checks")
+    require(layout["stack_bytes"] == prior["stack_bytes"] and layout["separated_pairs"] == 33
+            and layout["counter"] == 0x60cd0 and layout["resolver_slot"] == 0x60c00,
+            "unbound runtime layout")
+    modules = relocated["modules"]
+    handler = relocated["handler"]
+    require(all(handler.get(k) == v for k, v in isa_relocated.handler_binding.EXPECTED.items())
+            and handler["sha256"] == prefix["regions"]["handler"]["sha256"]
+            and len(handler["rejected"]) == 6, "unbound handler trace")
+    require(set(modules) == set(isa_relocated.PRINTS) and
+            all(len(modules[k]["theorems"]) == len(names.split())
+                for k, (_, names) in isa_relocated.PRINTS.items()), "incomplete relocation proof")
+    return dict(summary, relocated=dict(
+        words=relocated["words"], pcode=prior["pcode"] + extra["pcode"],
+        local_paths=prior["local_paths"] + extra["local_paths"],
+        certificates=prior["certificates"] + 1, rejected=prior["rejected"] + 7 + 6,
+        handler=handler,
+        separated_pairs=layout["separated_pairs"], kinds=relocated["kinds"],
+        boundaries=relocated["boundaries"], lean=relocated["lean"],
+        reports=sum(len(v["theorems"]) for v in modules.values())))
+
+
+def run(output, label, script, *args):
+    # Separate process for each solver context. Never import evidence as code.
+    cmd = [sys.executable, "-OB", HERE / script, *args]
+    result = subprocess.run(cmd, stdout=subprocess.PIPE, check=True)
+    report = json.loads(result.stdout)
+    write(output / (label + ".json"), report)
+    return report
+
+
+def qualify(evidence, tools, lean_bin, output, sail=None):
+    output.mkdir()
+    candidate, repeat = roots(evidence)[:2]
+    image = candidate / "chain/measure"
+    proof = output / "proof"
+    primary = run(output, "production", "payment_verify.py",
+                  "--collected", evidence / "niuepay-leading",
+                  "--machine", evidence / "niuepay-machine",
+                  "--study", evidence / "niuepay-range-checks",
+                  "--previous", evidence / "niuepay-valid-first-rust",
+                  "--candidate", candidate, "--repeat-archive", repeat,
+                  "--delta-archive", evidence / "7f2d9dfc-delta-arm/validation",
+                  "--tools", tools, "--lean-bin", lean_bin, "--direct", proof,
+                  "--solver-timeout", "600", "--require-faster")
+    timings = measurements(evidence, proof)
+    write(output / "measurements.json", timings)
+    controls = run(output, "controls", "linked_controls.py", "--image", image,
+                   "--proof", proof, "--lean-bin", lean_bin)
+    steps = run(output, "steps", "isa_crosscheck.py", "--image", image, "--mutations")
+    paths = run(output, "paths", "isa_crosscheck_paths.py", "--image", image,
+                "--cadical", lean_bin / "cadical", "--proof", output / "isa-paths")
+    safety = run(output, "safety", "isa_safety.py", "--image", image, "--mutations")
+    summary = checked_summary(primary, timings, steps, paths, safety, controls)
+    if sail is not None:
+        arch = run(output, "architecture", "isa_sleigh.py", "--image", image,
+                   "--sail", sail, "--mutations", "--proof", output / "arch-proofs",
+                   "--cadical", lean_bin / "cadical")
+        summary, layout = attach_architecture(summary, timings, safety, arch, image)
+        write(output / "layout.json", layout)
+        relocated = run(output, "relocated", "isa_relocated.py", "--image", image,
+                        "--sail", sail, "--mutations", "--proof", output / "counter-proof",
+                        "--output", output / "relocation", "--lean-bin", lean_bin,
+                        "--cadical", lean_bin / "cadical")
+        summary = attach_relocated(summary, arch, relocated)
+    write(output / "summary.json", summary)
+    return summary
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--sail", type=Path, help="include external architecture checks using instrs64.sail")
+    for key in ("evidence", "tools", "lean-bin", "output"):
+        parser.add_argument("--" + key, type=Path, required=True)
+    report = qualify(**vars(parser.parse_args()))
+    print(json.dumps(report, indent=2))
+    if any(report["studies"][study]["joint"] != 36 for study in ("collected-600", "collected-arch")):
+        raise SystemExit(2)

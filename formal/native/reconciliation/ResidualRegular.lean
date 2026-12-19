@@ -4,7 +4,7 @@ import ResidualRegularCode
 Word 761 is the regular loop head. Each successful route jumps back
 through 758, which tests for the final publication. The payment route
 tests equality before the assessment loads. Its two refusal edges enter
-the reason calculation with different values in X1. The common ledger
+the reason calculation with both fee registers live. The common ledger
 stores and terminal projections are shared with the mixed cut.
 -/
 namespace NiuePay.A64.Residual.Regular
@@ -13,7 +13,7 @@ set_option maxHeartbeats 24000000
 set_option maxRecDepth 32768
 set_option autoImplicit false
 
--- The W operands of conditional compares and CBNZ come from a byte load
+-- The W operands of conditional compares come from a byte load
 -- or a mask on that byte. No high register bits enter those operations.
 def step (fr : Bank) (r : Row) (s : State) (w : Nat) : Option State := do
   let d := w % 32
@@ -48,7 +48,7 @@ def branch (fr : Bank) (r : Row) (pc : Nat) (ws : List Nat) (target : Nat)
   else if w &&& 0xff00001f = 0x54000002 then
     if t.carry == 1 then yes t else no t
   else if w &&& 0xff000000 = 0x35000000 then
-    if t.x (w%32) == 0 then no t else yes t
+    if cbOperand w (t.x (w%32)) == 0 then no t else yes t
   else none
 
 def jump (fr : Bank) (r : Row) (pc : Nat) (ws : List Nat) (target : Nat)
@@ -85,17 +85,23 @@ def heldWords (d : Totals) (r : Row) : Totals :=
   {d with ch := d.ch + bit r.c d.cl, cl := r.c + d.cl,
           wh := d.wh + bit r.w d.wl, wl := r.w + d.wl}
 
+-- The credit instruction at PC 796 selects X1 (collected) or X4
+-- (scheduled) after PC 782 has compared them. Keep the actual operand
+-- for the comparison, carry, low addition and refusal subtraction.
+def fee (r : Row) : Word :=
+  if payCredit[3]? = some 0xab0c002c then r.c else r.s
+
 def paidWords (d : Totals) (r : Row) : Totals :=
   {d with p := d.p + 1,
           qh := d.qh + bit r.n d.ql, ql := r.n + d.ql,
-          ph := d.ph + bit r.s d.pl, pl := r.s + d.pl}
+          ph := d.ph + bit (fee r) d.pl, pl := fee r + d.pl}
 
 def goodMaint (r : Row) : Bool :=
   (if r.n == 0 && flag r.f 8 == 4 && decide (r.c ≤ r.s) then (1 : Word) else 0) == 1 &&
     r.s - r.c == r.w
 
 def goodPay (r : Row) : Bool :=
-  !(!(r.ac == r.n && r.af == r.s && r.w == 0) || r.n == 0) && flag r.f 16 == 11
+  !(!(r.ac == r.n && r.af == fee r && r.w == 0) || r.n == 0) && flag r.f 16 == 11
 
 def finish (n : Lengths) (s a : Totals) (i : Word) : Option Stop :=
   if n.kind == i + 1 then
@@ -112,9 +118,9 @@ def decision (n : Lengths) (s d : Totals) (i : Word) (r : Row) : Option Stop :=
   if byte r.k == 1 then
     if r.s == r.c then
       if goodPay r then finish n s (paidWords d r) i
-      else fail (if r.s - r.s == r.w then 3 else 1)
+      else fail (if fee r - fee r == r.w then 3 else 1)
     else if hs == 1 then fail (if bal then 3 else 1) else fail 1
-  else if byte r.k == 0 then
+  else if low32 (byte r.k) == 0 then
     if goodMaint r then finish n s (heldWords d r) i
     else fail (if hs == 0 then 1 else 1 + if bal then 1 else 0)
   else fail (if hs == 0 then 1 else if bal then 6 else 1)

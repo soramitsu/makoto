@@ -30,11 +30,15 @@ private theorem maintTest (r : Row) :
   exact ⟨fun ⟨⟨⟨z, m⟩, le⟩, eq⟩ => ⟨⟨le, eq⟩, m, z⟩,
          fun ⟨⟨le, eq⟩, m, z⟩ => ⟨⟨⟨z, m⟩, le⟩, eq⟩⟩
 
+private theorem feeEq (r : Row) (eq : r.s = r.c) : fee r = r.c := by
+  unfold fee
+  split <;> simp only [eq]
+
 private theorem payTest (r : Row) :
     goodPay r = true ↔
-      paymentFlags r.f ∧ r.w = 0 ∧ r.n ≠ 0 ∧ r.ac = r.n ∧ r.af = r.s := by
+      paymentFlags r.f ∧ r.w = 0 ∧ r.n ≠ 0 ∧ r.ac = r.n ∧ r.af = fee r := by
   simp only [goodPay, Bool.and_eq_true, beq_iff_eq, paymentMask]
-  simp [and_assoc, and_comm, and_left_comm]
+  simp [and_comm, and_left_comm]
 
 private theorem heldEq (d : Totals) (r : Row) (h : r.k = 0) :
     heldWords d r = advance d r := by
@@ -42,7 +46,7 @@ private theorem heldEq (d : Totals) (r : Row) (h : r.k = 0) :
 
 private theorem paidEq (d : Totals) (r : Row) (h : r.k ≠ 0) (eq : r.s = r.c) :
     paidWords d r = advance d r := by
-  simp only [paidWords, advance, if_neg h, eq, payment, creditEq]
+  simp only [paidWords, advance, if_neg h, feeEq r eq, payment, creditEq]
 
 private def result (n : Lengths) (s d : Totals) (i : Word) (r : Row) (rc : Nat) :
     Option Stop :=
@@ -67,7 +71,7 @@ private theorem paid (n : Lengths) (s d : Totals) (i : Word) (r : Row) (h : r.k 
   simp only [decision, beq_iff_eq, kindOne, if_pos h, verdict, if_neg nz, payTest,
     carryOne, rejectEq]
   by_cases eq : r.s = r.c
-  · simp only [eq, BitVec.le_refl, true_and, if_true, BitVec.sub_self, paidEq d r nz eq]
+  · simp only [feeEq r eq, eq, BitVec.le_refl, true_and, if_true, BitVec.sub_self, paidEq d r nz eq]
     by_cases w : r.w = 0
     · simp only [w, true_and]
       split <;> rfl
@@ -89,7 +93,7 @@ private theorem paid (n : Lengths) (s d : Totals) (i : Word) (r : Row) (h : r.k 
 
 private theorem other (n : Lengths) (s d : Totals) (i : Word) (r : Row) (h : r.k ≠ 1) :
     decision n s d i r = result n s d i r (code r) := by
-  simp only [decision, beq_iff_eq, kindOne, if_neg h, verdict, kindZeroEq, maintTest,
+  simp only [decision, beq_iff_eq, kindOne, if_neg h, verdict, cbByte, kindZeroEq, maintTest,
     carryZero, rejectEq]
   by_cases le : r.c ≤ r.s
   · by_cases diff : r.s - r.c = r.w

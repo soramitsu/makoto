@@ -165,6 +165,165 @@ follows from this audit.
 
 ## NiuePay reconciliation benchmark
 
+The [grouped qualification](../formal/native/reconciliation/grouped-arm64.md)
+covers a separate opt-in specialization of the original emitted C.
+Its 422-word batch and 1,527-word scalar fallback have 62 checked
+certificates per link. The chain adds 479 caller and runtime words,
+for 2,428 words and 79 certificates. Twelve proved-infeasible edges
+exclude 472 scalar words from the path analysis. Single-instruction
+checks still include those words. Peak modeled stack is 1,456 bytes.
+All four timed links have their own file identities. Both rebuilds
+matched the original sections, fixups and calls.
+
+The [Core bridge](../formal/native/reconciliation/BlockedSource.lean)
+proves agreement with the checked row loop given ordered typed rows.
+The linked access, arithmetic and decoding checks use separate trusted
+interpreters. Three SLEIGH writes require the explicit
+[upper-register rule](../formal/native/reconciliation/BlockedVSet.lean).
+The [linked helper check](../formal/native/reconciliation/BlockedHelpers.lean)
+reassembles five batch and 16 scalar instructions from their bytes in
+Lean. It proves the byte order and register effects of all 16 extracts.
+The [upstream Sail emulator](../formal/native/reconciliation/grouped-arm64.md#sail-execution)
+executed 70,032 individual steps with both outcomes at 327/327 branch
+sites across the two drivers. It also executed 24 complete batch calls
+and two refusal paths through the atomic counter at EL0.
+
+The [segmented retail run](../formal/native/reconciliation/grouped-arm64.md#segmented-retail-run)
+executed all 20,069,979 successful-path instructions in 33 separate
+Sail processes. It includes all 16 batch bodies and their scalar tails.
+All 34 checkpoints matched an uninterrupted Unicorn run. The comparison
+covers every PC, 66 visible registers at each boundary, all stack and
+result bytes, each object's read and write masks and byte totals, and
+the number of page-table bytes read. Of the 50,000,000 input bytes,
+49,987,728 were read. The 12,272 remaining bytes belong to the two
+unused assessments on 767 scalar maintenance rows.
+
+The [input proof](../formal/native/reconciliation/BlockedColumns.lean)
+accounts for the eight byte-backed columns and D and Q lane order.
+The [retail theorem](../formal/native/reconciliation/RetailPrefixes.lean)
+connects the measured descriptors and ledgers to each checked prefix
+and the 96 result bytes. It assumes the entry bytes, row validity and
+prefix sums. Lifting separate executions to one run requires the
+[simulation premise](../formal/native/reconciliation/SegmentReplay.lean)
+for hidden state and backing bytes left out of each segment. The external
+checks do not prove that premise or the interpreter correspondence.
+
+The [uninterrupted run](../formal/native/reconciliation/grouped-arm64.md#uninterrupted-retail-execution)
+now covers the same 20,069,979 steps with a single boot and no state
+replacement. The 34 checkpoints, raw PC stream, access masks and totals
+matched. All 44 recorded controls had zero deviations over 20,069,980
+observations. [SeededRetail](../formal/native/reconciliation/SeededRetail.lean)
+derives validity and the 17 ledger values by recomputing the million
+seeded rows. The one-run theorem uses the reference trajectory directly.
+
+[RetailExecution](../formal/native/reconciliation/RetailExecution.lean)
+proves identical publication under changes confined to 861 of 1,391
+register objects for the measured A64 dispatch. Without dispatch filtering
+the [corresponding theorem](../formal/native/reconciliation/SeededSupport.lean)
+covers 38. The static object ranges and direct references were checked
+on both model links. Faithful step semantics, complete attribution of
+semantic effects to the generated C graph, observation and entry-image
+correspondence, and the treatment of indirect storage remain assumptions.
+Changing debug status outside the selected profile halted execution
+at the first instruction with the same visible entry state.
+
+Agreement of the complete model revisions,
+general equivalence in a single verified machine model, dynamic loading,
+both external callees, concurrent interference, faults and side channels
+remain open. These checks apply to the pinned benchmark only. They
+confer no release-stage upgrade.
+
+### Earlier collected-first link
+
+The [relocation and counter check](../formal/native/reconciliation/README.md#relocation-and-the-first-shared-access)
+extends the private prefix below by 20 words. Combined coverage is
+1,468 distinct addresses, 9,100 p-code operations, 1,596 local paths
+and 48 checked RUP certificates. Lean checks the table against the
+linked file, decodes direct PC-relative offsets and proves the slide
+equations. A separate [execution theorem](../formal/native/reconciliation/CounterTrace.lean)
+decodes the two continuations from the same file. It starts with the
+private prefix's register conditions and one arbitrary observed counter
+value. The [joined proof](../formal/native/reconciliation/HandlerClosed.lean)
+now establishes the register conditions from the closure failure edge,
+the frame-pointer premise and the 91-word private trace. The memory
+contract supplies the aligned, separate live frame and resolver.
+The check includes the relaxed increment, both outcomes of the old high
+bit, the ordered trace and the next call targets and link addresses.
+The shared-state contract requires the whole image separate from host
+objects. The layout has 33 separation checks and the same 912-byte
+maximum stack requirement up to these calls.
+
+The result assumes an LSE-capable target, valid accessible memory and
+a correctly bound thread-local resolver. The projected interpreter
+uses mathematical addresses. The static checks do not follow either
+callee, establish the live loader state or implement the concurrent
+Arm memory model. Full architectural semantics, resource faults and
+timing leakage remain open. The release remains unreviewed S0.
+
+The [external architecture comparison](../formal/native/reconciliation/README.md#external-instruction-semantics)
+checks the pinned closure, adapter and batch plus the outer wrapper
+and private assertion setup. It compares 1,448 words to SLEIGH with
+arbitrary input registers, flags and load bytes. The 47 grouped RUP
+certificates use a separate bit circuit for the same comparisons.
+The Sail check matches the encoding fields and uses a manual translation
+for the EXT byte slice. All 16 signed links in the [four timing studies](../crates/makoto-cgen/benchmarks/reconciliation/order.md)
+contain the same batch. The caller claim applies to the chain links.
+
+The private prefix covers the wrapper through normal return or through
+assertion setup to the shared increment. The extension consumes that
+register and stack state in the symbolic interpreter. Its Lean theorem
+takes the specified register values as premises.
+
+The [independent qualification](../formal/native/reconciliation/README.md#independent-arm64-qualification)
+extends the collected-first build to the assertion handler entry. It
+checks 102 Lean modules with 316 dependency reports plus 22 caller
+reports. The independent decoder covers all 1,347 words in the timed
+chain, including the 989-word batch. Its 60 symbolic paths have their
+own checked RUP certificates. They share the source contracts, circuit
+translation and RUP checker with the original verifier. An additional access check
+follows all 16 calls, 32 failure edges and all eleven adapter guard
+paths. The [signed-page check](../formal/native/reconciliation/image_integrity.py)
+originally covered six chain links and six slice links. Each of the former has
+131 signed pages and each of the latter has 108. The batch is identical
+in all twelve files.
+
+These are conditional checks of one pinned ARM64 implementation. The
+separate decoder, symbolic models, external ABI, valid memory layout
+and trusted tools remain assumptions. Static signature checks establish
+file integrity relative to the pins. They cannot authenticate a publisher
+or establish loader or hardware behavior. The earlier proof boundaries
+below describe the successive stages of this work.
+
+The [collected-first qualification](../formal/native/reconciliation/README.md#collected-first-fees-and-linked-caller)
+uses batch digest `d2b003f6…5180`. Lean reads the linked Mach-O pages
+and binds the 281-word caller, 77-word adapter and 989-word batch.
+It checks the 18 direct calls, selected symbol records and function
+boundaries, and 714 dynamic fixups. The fetched batch checks 411
+scalar and frame words, including W/X branch widths, plus 578 SIMD
+words. A single addressed execution supplies results and ordered
+ledger stores. The [driver theorem](../formal/native/reconciliation/LinkedDriver.lean)
+carries the ledger through all reached windows using fixed-width indices.
+The [closure theorem](../formal/native/reconciliation/LinkedClosure.lean)
+feeds the machine results to the linked count and status tests.
+The [service proof](../formal/native/reconciliation/LinkedService.lean)
+derives the initial ledger, vector guard, descriptor setup, both return
+paths through the adapter and the final result copy. Each reached call
+starts from the previous byte memory. The successful path returns all
+twelve words in Rust tuple order, with SP, X19–X22, FP and LR restored.
+The first refusal reaches the assertion path without a subsequent call.
+The 98 modules produced 303 dependency reports, with 22 more from the
+separate caller check.
+
+The theorem assumes the projected Core, faithful page input, specialized
+ISA rules, ABI and sequential, correctly separated storage. Private
+scratch and dead register state are summarized. A full architectural
+access trace, loader behavior and assertion handler execution remain
+open. Unicorn checked the linked chain on finite inputs, stopping
+before assertion code.
+[Reproduction and open families](native-proof-tasks.md#collected-first-fees-and-the-linked-million-row-proof-on-2026-12-18)
+cover the measured build. The prior milestones below used narrower
+proofs.
+
 The [kind-first image](../formal/native/reconciliation/README.md#kind-first-loads-and-byte-level-calls)
 has batch digest `9baf3993…67e1`. The new
 [call proof](../formal/native/reconciliation/ResidualCall.lean) reads

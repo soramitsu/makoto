@@ -66,7 +66,7 @@ def row_pattern():
     return p
 
 
-def batch_pattern(*, kind_first=False):
+def batch_pattern(*, schedule="residual"):
     p = source.Pattern(source.record_batch().params)
     caller, *columns = p.args
     length = p.let(SIZE, {"Len": place(columns[0])})
@@ -106,8 +106,9 @@ def batch_pattern(*, kind_first=False):
             block["cond"] = p.binary("Lt", index, length)
         with p.block(block["body"]):
             values = {}
-            order = (0, 4) if kind_first else (4, 0)
-            for j in (*order, 1, 2, 3, 5, 6, 7) if fast else range(8):
+            order = {"residual": (4, 0, 1, 2), "leading": (0, 4, 1, 2),
+                     "collected": (0, 2, 1, 4)}[schedule]
+            for j in (*order, 3, 5, 6, 7) if fast else range(8):
                 token = p.local(SIZE)["Copy"]
                 p.body.append({"BoundsCheck": {"dst": token, "index": index, "place": place(columns[j])}})
                 item = {"local": columns[j]["Copy"], "proj": [{"Index": token}]}

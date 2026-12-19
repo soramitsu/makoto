@@ -1,5 +1,13 @@
 # Fee reconciliation on one million synthetic receipts
 
+The [ARM64 grouped study](blocked.md) specializes one pinned Makoto
+release. It passed 36/36 blocks in each of four studies with 120 pairs
+per block against the optimized Rust column loop. The independent
+[machine qualification](../../../../formal/native/reconciliation/grouped-arm64.md#uninterrupted-retail-execution)
+includes one continuous Sail run through the caller, grouped code
+and scalar tails.
+The pass is opt-in and does not change default compiler output.
+
 The primary comparison is Makoto against optimized Rust reading the same eight
 columns. A second Rust implementation reads the fixture's simplified receipt
 structs, which use a `u64` account identifier and retain only fields read by
@@ -91,6 +99,20 @@ blocks against the same Rust control. Mismatch passed all four. One
 retail and one chained block missed. All paired CPU medians favored
 Makoto. More than half the pairs had scheduling delays on this host,
 so the remaining elapsed gate matters.
+
+The [collected-first fee loads](collected.md) passed **36/36** against
+the same matched safe Rust control on the M1 Ultra. The median of
+the 36 paired block medians was 0.99036. The narrowest lead was 0.08%.
+The [linked proof](../../../../formal/native/reconciliation/README.md#collected-first-fees-and-linked-caller)
+connects the measured batch to typed Core and the caller's result checks.
+This workload-specific result leaves the Linux and service gates open.
+
+The [repeatability check](order.md) passed **18/36** on both elapsed
+checks with 120 pairs per block after a 36/36 run of the same binaries.
+The four short studies passed 123/144 blocks together. The separate
+600-pair run passed 36/36. The [independent ARM64 replay](../../../../formal/native/reconciliation/README.md#independent-arm64-qualification)
+checks all eight links for each driver and binds the paired clocks to
+the verified kernel.
 
 The [bounded projection caller](projection.md) accepts owned or
 borrowed receipts. It processes one batch at a time and exposes the

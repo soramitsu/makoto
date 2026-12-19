@@ -36,14 +36,14 @@ PRINTS = {
 }
 
 
-def adaptive_pattern(*, kind_first=False):
+def adaptive_pattern(*, schedule="residual"):
     """Extend exactly the checked Delta grammar, never the candidate.
 
     The selector and its immutable copy occupy two fresh locals. Rename
     every subsequent definition and use, including both loop heads and
     bound tokens. Fn ids, field numbers and integer literals do not move.
     """
-    pattern = delta.batch_pattern(kind_first=kind_first)
+    pattern = delta.batch_pattern(schedule=schedule)
     cut = 37
 
     def shift(node):
@@ -121,7 +121,7 @@ def controls(program, pattern):
     return rejected
 
 
-def project(program, previous, *, kind_first=False):
+def project(program, previous, *, schedule="residual"):
     """Check the complete caller plus all unchanged helpers used by Delta."""
     for field in ("types", "package", "spec_fns"):
         expect("adaptive " + field, program[field], previous[field])
@@ -136,7 +136,7 @@ def project(program, previous, *, kind_first=False):
         expect("adaptive row preconditions", preconditions(program["fns"][fid]), expected)
     table = delta.patterns()
     table.pop(delta.ROW)
-    table[BATCH] = adaptive_pattern(kind_first=kind_first)
+    table[BATCH] = adaptive_pattern(schedule=schedule)
     sites = {pat[0]: delta.check_function(program, fid, pat) for fid, pat in table.items()}
     expect("batch sites", sites["record_batch"], 196)
     caller = program["fns"][BATCH]
@@ -145,28 +145,30 @@ def project(program, previous, *, kind_first=False):
             "controls": controls(program, table[BATCH])}
 
 
-def inputs(machine, archive, *, leading=False):
+def inputs(machine, archive, *, schedule="residual"):
     previous, digest = delta.room.carry_core.read(archive / "delta-run/package")
     expect("Delta baseline", digest, delta.CORE)
     rows = adaptive_core.audit(machine, machine / "core-rows")
     variants = ["payment-first", "residual"]
-    if leading:
-        variants.append("leading")
+    require(schedule in ("residual", "leading", "collected"), "unexpected load schedule")
+    if schedule != "residual":
+        variants.append(schedule)
     for name in variants:
         rows.update(adaptive_core.audit(machine, machine / name / "core-rows", names=(name,)))
     terms, projections = [], {}
     for name, report in rows.items():
         program, digest = delta.room.carry_core.read(machine / name / "package")
         expect("release bound to row proof", digest, report["core"])
-        report["batch"] = project(program, previous, kind_first=name == "leading")
+        order = name if name in ("leading", "collected") else "residual"
+        report["batch"] = project(program, previous, schedule=order)
         terms.append(adaptive_selector.reify(program))
         projections[name] = adaptive_batch_rows.terms(program)
         report["lean_terms_sha256"] = {key: sha256(term.encode()).hexdigest()
                                        for key, term in projections[name].items()}
-    if leading:
+    if schedule != "residual":
         # The schedule selects a distinct, exact caller grammar. It can
         # reuse the residual row theorem only after full term comparison.
-        expect("kind-first row terms", projections.pop("leading"), projections["residual"])
+        expect(schedule + " row terms", projections.pop(schedule), projections["residual"])
     require(len(set(terms)) == 1, "selectors differ")
     selector = f"""import AdaptiveSelector
 namespace NiuePay.Selector
@@ -182,9 +184,9 @@ def _modules(generated):
             for name in PRINTS}
 
 
-def build(machine, archive, out, lean_bin, *, leading=False):
+def build(machine, archive, out, lean_bin, *, schedule="residual"):
     require(not out.exists(), "use a fresh output directory")
-    rows, generated = inputs(machine, archive, leading=leading)
+    rows, generated = inputs(machine, archive, schedule=schedule)
     prev = adaptive_induction.build(archive, out, lean_bin)
     modules = _modules(generated)
     for name, text in modules.items():

@@ -35,6 +35,11 @@ def generate(package: Path, baseline: Path):
     sites = {table[f][0]: delta.check_function(program, f, table[f]) for f in (source.ADD, source.ONE)}
     terms = project(program)
     expect("unchanged checked helper expressions", terms, project(previous))
+    return render(terms), {"core": digest, "baseline": pinned, "sites": sites}
+
+
+def render(terms):
+    terms = dict(terms)
     text = Path(__file__).with_name("DeltaChecked.lean.in").read_text()
     # Share the guarded-subtraction equivalence with the earlier grouped proof.
     grouped = Path(__file__).with_name("GroupedCore.lean.in").read_text()
@@ -44,5 +49,5 @@ def generate(package: Path, baseline: Path):
         token = "@" + key + "@"
         require(text.count(token) == 1, "missing or repeated token " + token)
         text = text.replace(token, expr)
-    return text, {"core": digest, "baseline": pinned, "sites": sites}
+    return text
 

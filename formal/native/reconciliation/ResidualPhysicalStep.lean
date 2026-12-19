@@ -89,6 +89,7 @@ def jump (ctx : Context) (s : CPU) (pc w dst : Nat) (yes no : Next) : Option Sto
       guard (pc + delta = dst + if delta < 262144 then 0 else 524288)
       if w &&& 0x7e000000 = 0x34000000 then
         guard ((s.x reg).numeric)
+        let v := cbOperand w v
         let nz := w &&& 0x01000000 != 0
         let eq := if nz then no else yes
         let ne := if nz then yes else no
