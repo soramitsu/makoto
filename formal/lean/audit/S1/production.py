@@ -10,6 +10,7 @@ import sys
 import tempfile
 
 import accumulator
+import control_cases
 import extended
 import flow_controls
 import flow_terms
@@ -465,4 +466,5 @@ end {label}
         extended.generate(directory, exe, work, controls, kamotsu)
         tuple_cases.generate(directory, exe, work, controls, kamotsu)
         mutable_cases.generate(directory, exe, work, controls, kamotsu)
+        control_cases.generate(directory, exe, work, controls, kamotsu)
     print(f"Observed {info['core']} and {len(info['goals'])} ordered rules-2 statements", flush=True)

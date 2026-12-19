@@ -34,7 +34,7 @@ private theorem survivor_real {p q : Path} {test : Term} {t : State} {σ : Env}
   · simp [Term.holds,Term.val]
     exact fun _ => reached.2.1 u (List.mem_of_mem_drop h)
 
-private def combine (f : Proc) (p : Path) (v : Term) (l r : Paths) : Option Paths :=
+def combine (f : Proc) (p : Path) (v : Term) (l r : Paths) : Option Paths :=
   let y := Term.eq v (.bool true)
   let n := Term.eq v (.bool false)
   let jumps := l.breaks ++ r.breaks
@@ -54,7 +54,7 @@ def branch (f : Proc) (v : Arg) (a b : Engine) : Engine := fun k p => do
 
 variable {ds : Table} {id site : Nat} {f : Proc} {p : Path} {v : Term} {l r out : Paths}
 
-private theorem combine_info (done : combine f p v l r = some out) :
+theorem combine_info (done : combine f p v l r = some out) :
     out.supply.raised = r.supply.raised ∧ out.breaks = l.breaks ++ r.breaks := by
   cases left : l.normal <;> cases right : r.normal <;>
     simp only [combine,left,right,Option.bind_eq_bind,Option.bind_eq_some_iff,
@@ -63,7 +63,7 @@ private theorem combine_info (done : combine f p v l r = some out) :
     | subst out; exact ⟨rfl,rfl⟩
     | obtain ⟨_,merged,rfl⟩ := done; exact ⟨merge_raised merged,rfl⟩
 
-private theorem combine_ready (done : combine f p v l r = some out)
+theorem combine_ready (done : combine f p v l r = some out)
     (scope : Scoped p) (sv : Within p.decls.length v)
     (sl : Ready p l) (sr : Ready p r) : Ready p out := by
   constructor
@@ -89,7 +89,7 @@ private theorem combine_ready (done : combine f p v l r = some out)
     rw [(combine_info done).2] at mem
     exact (List.mem_append.mp mem).elim (sl.2 d q) (sr.2 d q)
 
-private theorem combine_real {t : State} {σ : Env} (done : combine f p v l r = some out)
+theorem combine_real {t : State} {σ : Env} (done : combine f p v l r = some out)
     (scope : Scoped p) (sv : Within p.decls.length v) (sl : Ready p l) (sr : Ready p r)
     (prior : Holds p.facts σ) (typed : Typed f t)
     (edge : (v.val σ = 1 ∧ ∃ q, l.normal = some q ∧ Realizes q t σ) ∨

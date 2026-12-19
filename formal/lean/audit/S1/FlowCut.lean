@@ -120,14 +120,14 @@ private theorem refresh_all {u : State} {edited : Nat → Bool} {is : List Nat}
 -- Every typed pre-head valuation satisfying the frame can be used.
 -- In particular the new value of a modified local need not equal its
 -- value on entry, even when its old binder occurs in a retained fact.
-theorem cut_sound {head body : Stmt} {u : State}
+theorem cutBy_sound {mark : Nat → Bool} {u : State}
     (ready : Scoped p.path) (old : Realizes p.path s ρ)
     (typed : Typed f u)
     (live : ∀ i, (p.path.vars i).isSome → ∃ v, u i = some v)
-    (frame : ∀ i, (p.path.vars i).isSome → s i ≠ u i → writes i head || writes i body)
-    (update : cut f p head body = some q) :
+    (frame : ∀ i, (p.path.vars i).isSome → s i ≠ u i → mark i)
+    (update : cutBy f p mark = some q) :
     Scoped q.path ∧ ∃ σ, Realizes q.path u σ ∧ ∀ i, i < p.path.decls.length → σ i = ρ i := by
-  let edited := fun i => (writes i head || writes i body) && (p.path.vars i).isSome
+  let edited := fun i => mark i && (p.path.vars i).isSome
   apply refresh_all (edited := edited) (is := List.range f.locals.length) ready old typed _ _ update
   · intro i changed
     exact live i (Bool.and_eq_true_iff.mp changed).2
@@ -137,5 +137,14 @@ theorem cut_sound {head body : Stmt} {u : State}
     obtain ⟨x,member,_⟩ := Option.map_eq_some_iff.mp slot
     exact ⟨List.mem_range.mpr (List.getElem?_eq_some_iff.mp member).choose,
       Bool.and_eq_true_iff.mpr ⟨frame i seen diff,seen⟩⟩
+
+theorem cut_sound {head body : Stmt} {u : State}
+    (ready : Scoped p.path) (old : Realizes p.path s ρ)
+    (typed : Typed f u)
+    (live : ∀ i, (p.path.vars i).isSome → ∃ v, u i = some v)
+    (frame : ∀ i, (p.path.vars i).isSome → s i ≠ u i → writes i head || writes i body)
+    (update : cut f p head body = some q) :
+    Scoped q.path ∧ ∃ σ, Realizes q.path u σ ∧ ∀ i, i < p.path.decls.length → σ i = ρ i :=
+  cutBy_sound (mark := fun i => writes i head || writes i body) ready old typed live frame update
 
 end Makoto.S1.Bridge.Emit

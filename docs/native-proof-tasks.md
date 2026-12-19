@@ -47,11 +47,11 @@ target/release/kamotsu --package libraries/norito proof-coverage
 ```
 
 Kernel replay passed with and without controls. The audit checked the
-transitive assumptions of 591 distinct conclusions normally and 666 with
-controls. Sixteen source variants passed independent release verification and
-identical locked rebuilds. The release build refused 37 invalid variants at the
-expected obligations. The original fixture
-has 5,049 canonical Core bytes with identity
+transitive assumptions of 672 distinct conclusions normally and 775 with
+controls. Twenty-two source variants passed independent release verification and
+identical locked rebuilds. The release build refused 51 invalid variants
+at the expected obligations. The original fixture has 5,049 canonical
+Core bytes with identity
 `sha256:4d6ebcd353fb0f3bfb7a80681ac671fe9f5d79df6ae41d642330f8ae9404ecbc`.
 Both operand orders passed 8/8 obligations and independent verification of
 ordinary and locked releases. Doubling the first operand left
@@ -128,6 +128,18 @@ loop measure. Six edits reopen one termination goal each. The
 18/18 obligations for repeated swaps, mixed argument modes and a forward
 call that clears a local. Eight edits reopen one goal each. These proofs
 track pre-call values and writeback to distinct whole roots.
+
+The [loan control cases](../formal/lean/audit/S1/control_cases.py) add
+44/44 obligations across six programs. A call through two exclusive
+parameters preserves a loop sum. A conditional recursive reborrow inside
+a loop reaches a shared lower bound while the caller returns its entry
+value. Other cases cover both arms writing the same root, early returns
+and writes before labeled breaks and continues. Fourteen edits each
+reopen one goal at the expected site. The [loop proof](../formal/lean/audit/S1/MutLoop.lean)
+refreshes roots written only through loans. The [call proof](../formal/lean/audit/S1/MutCall.lean)
+compares the recursive arguments with the saved entry measure even
+when the caller has already written through its parameter.
+
 The [loan matrix](../formal/lean/audit/S1/loan_matrix.py) compares the
 Lean rule with the compiler on every ordered triple of values and loans
 from three mutable word slots. Both accept 402 combinations and reject
@@ -143,8 +155,8 @@ acceptance fixtures and both signed Norito revisions. The separate pinned
 library replayed 2,804/2,804. The ignored tests require the historical
 Git objects in the three library repositories.
 
-**First open proof families.** Extend mutable calls to branches, loops,
-recursion and projected loans. Cover public contract cases.
+**First open proof families.** Extend whole-word loans to field and
+range projections, noncopy moves and drops. Cover public contract cases.
 Interpret the remaining decoded Core and specification forms. Prove how
 Rust obtains each guard, version, edge effect and ordered goal used in
 the join and loop models. Discharge the remaining

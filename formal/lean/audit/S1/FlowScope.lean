@@ -59,9 +59,9 @@ theorem write_scope {value : Option Term} (done : write p f dst value = some out
       simp only [Cursor.learn,Scoped,List.length_append,List.length_singleton]
       exact ⟨all,new⟩
 
-theorem cut_scope {head body : Stmt} (done : cut f p head body = some out)
+theorem cutBy_scope {mark : Nat → Bool} (done : cutBy f p mark = some out)
     (sc : Scoped p.path) : p.path.decls <+: out.path.decls ∧ Scoped out.path := by
-  let change := fun i => (writes i head || writes i body) && (p.path.vars i).isSome
+  let change := fun i => mark i && (p.path.vars i).isSome
   suffices aux : ∀ (indices : List Nat) (t : Cursor),
       indices.foldlM (fun u i => if change i then write u f i none else some u) t = some out →
         Scoped t.path → t.path.decls <+: out.path.decls ∧ Scoped out.path from aux _ p done sc
@@ -81,6 +81,10 @@ theorem cut_scope {head body : Stmt} (done : cut f p head body = some out)
       exact ⟨le.trans pr,last⟩
     · cases Option.some.inj step
       exact ih t more scope
+
+theorem cut_scope {head body : Stmt} (done : cut f p head body = some out)
+    (sc : Scoped p.path) : p.path.decls <+: out.path.decls ∧ Scoped out.path :=
+  cutBy_scope (mark := fun i => writes i head || writes i body) done sc
 
 theorem run_scoped {ds : Table} {cmd : Stmt} {q : Path} {u : Supply}
     (done : run ds f cmd p = some (some q,u)) (sc : Scoped p.path) :

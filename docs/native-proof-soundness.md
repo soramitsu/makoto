@@ -47,8 +47,9 @@ The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
    [five fixtures](../formal/lean/audit/S1/extended.py) add 31 goals and
    eleven single-goal failures. The [tuple checks](../formal/lean/audit/S1/tuple_cases.py)
    add 18 goals and six failures. The [mutable call checks](../formal/lean/audit/S1/mutable_cases.py)
-   add 18 goals and eight failures. Across all fourteen fixtures, the compiler
-   and native release gate accept sixteen source variants and reject 37.
+   add 18 goals and eight failures. The [loan control cases](../formal/lean/audit/S1/control_cases.py)
+   add 44 goals and fourteen failures. Across all twenty fixtures, the compiler
+   and native release gate accept twenty-two source variants and reject 51.
 3. The [observer](../formal/lean/audit/S1/production.rs) and
    [release comparisons](../formal/lean/audit/S1/production.py) still mediate
    between the installed tools and the checked objects. A general proof
@@ -77,10 +78,15 @@ The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
    [FlowTuple](../formal/lean/audit/S1/FlowTuple.lean) requires exact equality
    of earlier components and a strict decrease from a nonnegative value
    at the selected position. Later components may reset.
-   [MutRelease](../formal/lean/audit/S1/MutRelease.lean) separately checks
-   straight-line word procedures with whole-root loans, including the
-   transfer of exclusive arguments back to their caller. Combining these
-   loans with branches, loops or recursion remains open.
+   [MutRelease](../formal/lean/audit/S1/MutRelease.lean) proves total
+   correctness with whole-word loans. [MutBranch](../formal/lean/audit/S1/MutBranch.lean)
+   joins the surviving paths. [MutLoop](../formal/lean/audit/S1/MutLoop.lean)
+   carries changes to loaned roots through cuts, exits and targeted
+   continues. [MutCall](../formal/lean/audit/S1/MutCall.lean) checks
+   recursion against the entry measure and restores exclusive roots.
+   [MutJumps](../formal/lean/audit/S1/MutJumps.lean) checks every return
+   against the entry and final states. Projected loans, noncopy moves
+   and drops remain open.
    A universal correspondence with Rust remains open. The constructor
    inventory only detects drift. The audit makes no production promotion,
    machine-code refinement or change to the trust assigned to a profile.

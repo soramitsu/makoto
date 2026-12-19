@@ -8,6 +8,29 @@ import FlowStatic
 checks and reproducing the supplied, valid rules-2 inventory. No program
 shape, path valuation, loop invariant proof or call witness is supplied
 by the observer. -/
+namespace Makoto.S1.Bridge.Local
+
+theorem of_entries {p : Program State Int}
+    (all : ∀ i s, (p.lookup i).pre s → Triple p (p.lookup i).body s (returns (p.lookup i) s)) :
+    Correct p := by
+  constructor
+  · intro i s adm t x g r
+    obtain ⟨seen,cut|out⟩ := (all i s adm).2 _ _ _ r
+    · exact ⟨seen,.inl cut⟩
+    · cases x with
+      | ret v => exact ⟨seen,.inr ⟨v,rfl,out⟩⟩
+      | _ => contradiction
+  · intro i s adm _
+    obtain ⟨term,safe⟩ := all i s adm
+    obtain ⟨t,x,g,r,last⟩ := term.completes
+    obtain ⟨seen,endState⟩ := safe _ _ _ r
+    have out := endState.resolve_left last
+    cases x with
+    | ret v => exact ⟨term,t,v,g,r,seen,out⟩
+    | _ => contradiction
+
+end Makoto.S1.Bridge.Local
+
 namespace Makoto.S1.Bridge.Total
 open Emit Windows
 
@@ -67,22 +90,7 @@ private theorem all_entries (all : ∀ {i f}, ds[i]? = some (.proc f) → Verifi
 
 theorem of_verified (entries : ∀ {i f}, ds[i]? = some (.proc f) → Verified ds i f) :
     Correct (program ds) := by
-  have all := all_entries entries
-  constructor
-  · intro i s adm t x g r
-    obtain ⟨seen,cut|out⟩ := (all i s adm).2 _ _ _ r
-    · exact ⟨seen,.inl cut⟩
-    · cases x with
-      | ret v => exact ⟨seen,.inr ⟨v,rfl,out⟩⟩
-      | _ => contradiction
-  · intro i s adm _
-    obtain ⟨term,safe⟩ := all i s adm
-    obtain ⟨t,x,g,r,last⟩ := term.completes
-    obtain ⟨seen,endState⟩ := safe _ _ _ r
-    have out := endState.resolve_left last
-    cases x with
-    | ret v => exact ⟨term,t,v,g,r,seen,out⟩
-    | _ => contradiction
+  exact Local.of_entries (all_entries entries)
 
 theorem correct (strict : allowed ds = true) (matched : Matches ds inv)
     (goals : Valid inv.goals) : Correct (program ds) :=

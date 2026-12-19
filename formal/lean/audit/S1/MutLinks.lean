@@ -41,7 +41,7 @@ private theorem root_mem (i j : Nat) (xs : List Nat) :
 def targets (args : List Actual) (dst : Option Nat) :=
   ((links args dst).map Prod.fst).foldr addRoot []
 
-private theorem targets_mem {i : Nat} {args : List Actual} {dst : Option Nat} :
+theorem targets_mem {i : Nat} {args : List Actual} {dst : Option Nat} :
     i ∈ targets args dst ↔ i ∈ (links args dst).map Prod.fst := by
   unfold targets
   induction (links args dst).map Prod.fst with
@@ -56,7 +56,7 @@ def current (g : Fn) (xs ports : Scope) : Scope := fun k =>
     if g.params[k]? = some .RefMut then ports (k+1) else xs k
   else none
 
-def reply (g : Fn) (ports : Scope) := if g.result.isSome then ports 0 else none
+def reply (g : Fn) (ports : Scope) := if g.returnsWord then ports 0 else none
 
 variable {f g : Fn} {args : List Actual} {dst : Option Nat} {site i k v' : Nat}
     {s old out : State} {v : Int} {ρ : Env} {p : Cursor} {xs ports : Scope} {n : Nat}

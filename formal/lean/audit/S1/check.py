@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 
 import accumulator
+import control_cases
 import extended
 import flow_controls
 import inventory
@@ -35,8 +36,8 @@ FlowSound FlowComplete FlowPath FlowJoin FlowCut FlowFrame FlowCall FlowLoop
 FlowTrace FlowScope FlowRelease FlowLink
 FlowTriple FlowModel FlowStatic FlowSteps FlowIteration FlowEntry FlowCompose FlowGeneral
 FlowRecursion FlowEdges FlowBranches FlowExits FlowJumps FlowRounds FlowCompile FlowExtended
-Owned OwnedTransfer MutCore MutDecode MutPath MutStore MutBindings MutLinks
-MutCall MutRelease""".split()
+Owned OwnedTransfer MutOrder MutCore MutDecode MutPath MutStore MutBindings MutLinks
+MutCall MutScope MutLeaf MutEdges MutJumps MutBranch MutLoop MutCompile MutRelease""".split()
 CHECKED = """run_safe terminates Terminates.completes sound Forward.exact_wp Forward.exact
 Forward.sound Join.join Join.distinct Join.continuation
 Cuts.intersection Cuts.history Cuts.allocated Cuts.increasing Cuts.distinct Cuts.entry
@@ -139,24 +140,35 @@ Bridge.Emit.rank_sound Bridge.Emit.rank_stable Bridge.Extended.rank_snapshot
 Bridge.Total.of_verified Bridge.Total.argument_snapshot
 Bridge.observed_extended Bridge.Accumulator.extended
 Bridge.Inventory.unique Bridge.Extended.selected Bridge.Controls.tuple_ranks""".split()
-CHECKED += accumulator.NAMES + extended.NAMES + tuple_cases.NAMES + mutable_cases.NAMES
+CHECKED += accumulator.NAMES + extended.NAMES + tuple_cases.NAMES + mutable_cases.NAMES + control_cases.NAMES
+CHECKED += """Bridge.Emit.cutBy_sound Bridge.Emit.cutBy_scope Bridge.Emit.cutBy_raised
+Bridge.Local.of_entries Bridge.Local.Triple.mono Bridge.Local.Triple.mono_run
+Bridge.Local.seq Bridge.Local.branch Bridge.Local.guarded Bridge.Local.choose Bridge.Local.brk
+Bridge.Local.cont Bridge.Local.loop Bridge.Local.primitive""".split()
 CHECKED += ["Owned." + name for name in """
 modes length_eq edit_iff edit_ok edit_exists exclusive unique restored preserved result
 writeback_edit unchanged_edit writeback unchanged decode_mut decode_shared disjoint
 suspended available prepare_iff transfer""".split()]
 CHECKED += ["Mutable." + name for name in """
 Frame.write Frame.resume coverage item_at entry externals procedure call_bound acyclic projected
-Controls.forward
-Controls.loans Controls.snapshots Controls.stores
+earlier_call recursive_call Controls.forward Controls.branches Controls.loops Controls.recursion
+Controls.names Controls.returns Controls.jumps Edge.forward Edge.widen
+Controls.loans Controls.snapshots Controls.stores comparison_sound
 Vars.stable Bound.mono Vars.paired Bound.paired Context.vars Context.advance Context.word enabled_wp
 put_sound binary_sound assertion_sound StoreControls.illegal StoreControls.overflow StoreControls.current
 Fresh.trans expose_sound renew_all outputs_ready link_value targets_live targets_frame
 current_vars current_bound effects_sound each_of_map equations_sound
-summarize_sound after_sound call_sound emit_sound finish_sound block_sound Matches.unique
-procedure_goals verified all_goals correct released decoded loan_return""".split()]
+targets_mem target_slots call_order call_effect summarize_sound after_sound call_sound
+CallControls.changed CallControls.lost_snapshot CallControls.malformed
+emit_sound total leaf_sound arm_shape arm_real arm_controls branch_sound
+left_frame right_frame guard_context touched_controls loop_sound stop_sound resume_sound
+single_sound sequence_sound run_sound
+finish_sound block_sound Matches.unique procedure_goals verified all_entries
+correct released decoded loan_return""".split()]
 CHECKED += ["Bridge.Extended." + name for name in """
 self_prior self_scoped self_descent self_triple Descent.transport forward lift_output
-branch_sound exit_raised exit_scope exit_sound checked_back fall_prior fall_descent
+combine_info combine_ready combine_real branch_sound
+exit_raised exit_scope exit_sound checked_back fall_prior fall_descent
 stop_sound resume_sound local_mem outer_mem round_sound iteration_sound compile_sound
 call_chain acyclic allowed_proc Matches.unique procedure_goals verified correct released decoded
 RecursionControls.second_formal RecursionControls.unchanged RecursionControls.bad_precondition
@@ -166,7 +178,8 @@ exit_collision_control CompileControls.both_return CompileControls.reject_bad_ca
 CompileControls.stopped_head CompileControls.reject_bad_flow""".split()]
 CONTROLS = """Production.commuted_correct Production.repeated_wrong Production.weakened_wrong
 Straight.changed_refused Straight.changed_false""".split() + flow_controls.NAMES + accumulator.CONTROLS
-CONTROLS += extended.CONTROLS + tuple_cases.CONTROLS + mutable_cases.CONTROLS
+CONTROLS += extended.CONTROLS + tuple_cases.CONTROLS + mutable_cases.CONTROLS + control_cases.CONTROLS
+GENERATED = [*extended.MODULES, *tuple_cases.MODULES, *mutable_cases.MODULES, *control_cases.MODULES]
 
 
 def replay(directory, name):
@@ -223,7 +236,7 @@ def check(directory, args):
     replay(directory, "ScalarObserved")
     replay(directory, "FlowObserved")
     replay(directory, "Accumulator")
-    for module in [*extended.MODULES, *tuple_cases.MODULES, *mutable_cases.MODULES]:
+    for module in GENERATED:
         replay(directory, module)
     if args.controls:
         replay(directory, "FlowControls")
@@ -236,7 +249,7 @@ def check(directory, args):
     imports = ["AxiomCheck", "Examples", "Cuts", "Expressions", "Ghost", "Switch", "Spawn",
                "Allocations", "Loans", "Locks", "Environment", "HostTable", "Sync",
                "Binders", "Masks", "ScalarObserved", "Accumulator",
-               *extended.MODULES, *tuple_cases.MODULES, *mutable_cases.MODULES,
+               *GENERATED,
                "FlowControls" if args.controls else "FlowObserved",
                "Mutations" if args.controls else "Release"]
     audit = "".join(f"import {module}\n" for module in imports)

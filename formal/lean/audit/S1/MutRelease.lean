@@ -1,103 +1,44 @@
-import MutCall
+import MutCompile
 import MutDecode
-import MutStore
 import FlowExtended
 
-/-! Regeneration and total correctness of a complete table of straight-line
+/-! Regeneration and total correctness of a complete table of recursive
 word procedures with loans. Each return checks its contract against both
 the initial and the final parameter versions. -/
 namespace Makoto.S1.Mutable
 open Bridge Emit Owned Windows
 
-def emit (ds : Table) (id : Nat) (f : Fn) : Step → Cursor → Option Cursor
-  | .put _ dst a => put f dst a
-  | .binary site dst op a b => binary f site dst op a b
-  | .check site q => assertion f site q
-  | .call site dst j args => call ds id f site dst j args
-
-private def exitResult (p : Cursor) : Option Arg → Option (Option Term)
-  | none => some none
-  | some a => if wordArg a then some <$> argument p.path a else none
-
-def finishGoals (f : Fn) (entry : Scope) (p : Cursor) : Option Supply := do
-  let r ← exitResult p f.result
-  let qs ← f.base.ensures.mapM (expr (pair entry p.path.vars) r)
-  return (bundle p f.base f.site "postcondition" qs false).supply
-
 def compile (ds : Table) (id : Nat) (f : Fn) (entry : Scope)
-    (steps : List Step) (p : Cursor) : Option Supply := do
-  let q ← steps.foldlM (fun cur a => emit ds id f a cur) p
-  finishGoals f entry q
+    (p : Cursor) : Option Supply := do
+  let r ← run ds id f entry f.body [] p
+  guard (r.normal.isNone && r.breaks.isEmpty)
+  return r.supply
 
 variable {ds : Table} {id : Nat} {f : Fn} {entry : Scope} {p : Cursor} {w : Supply}
     {inv : Inventory} {bytes : CoreBytes.Bytes}
 
-theorem emit_sound (a : Step) : Models ds id f a (emit ds id f a) := by
-  cases a with
-  | put => exact put_sound
-  | binary => exact binary_sound
-  | check => exact assertion_sound
-  | call => exact call_sound
-
-theorem finish_sound (done : finishGoals f entry p = some w) (ok : Proved w) :
-    Proved p.supply ∧ ∀ {old s ρ}, Context f old entry p s ρ →
-      wp (program ds) (id,old) (finish id f) (returns (function id f) old) s := by
-  simp only [finishGoals,Option.bind_eq_bind,Option.bind_eq_some_iff,Option.pure_def,
+theorem block_sound (member : ds[id]? = some (.proc f))
+    (done : compile ds id f entry p = some w) (ok : Proved w) :
+    Proved p.supply ∧ ∀ {old s ρ}, Earlier ds id old → Context f old entry p s ρ →
+      Local.Triple (program ds) (block id f) s (returns (function id f) old) := by
+  simp only [compile,Option.bind_eq_bind,Option.bind_eq_some_iff,Option.pure_def,
     Option.some.injEq] at done
-  obtain ⟨r,ret,qs,compiled,rfl⟩ := done
-  refine ⟨bundle_prior ok,?_⟩
-  intro old s ρ h
-  have goals := bundle_holds ok h.real.1 h.real.2.1
-  have args := h.saved.paired h.vars
-  cases result : f.result with
-  | none =>
-    rw [result,exitResult] at ret
-    cases ret
-    rw [finish,result,wp,returns,function]
-    refine ⟨h.frame,by decide,?_⟩
-    rw [result]
-    exact (expr_list (v := none) args (by simp) compiled).mpr goals
-  | some a =>
-    rw [result,exitResult] at ret
-    split at ret
-    case isFalse => contradiction
-    rename_i allowed
-    obtain ⟨v,assigned,rfl⟩ := Option.map_eq_some_iff.mp ret
-    obtain ⟨ready,value⟩ := argument_value h.real assigned
-    have safe := h.word allowed assigned
-    have known : ∀ t, some v = some t →
-        some (read s a) = some (t.val ρ) ∧ wf (t.val ρ) := by
-      intro t eq
-      cases eq
-      rw [value]
-      exact ⟨rfl,safe⟩
-    rw [finish,result]
-    apply enabled_wp ready
-    rw [wp,returns,function]
-    refine ⟨h.frame,safe,?_⟩
-    rw [result]
-    exact (expr_list args known compiled).mpr goals
+  obtain ⟨r,steps,_,closed,rfl⟩ := done
+  simp [guard] at closed
+  have body := run_sound member f.body steps
+  refine ⟨body.prior ok,?_⟩
+  intro old s ρ earlier h
+  apply (body.execute ok (by simp [Extended.FitsStack]) earlier h).mono
+  rintro t x ⟨_,_,out⟩
+  cases x with
+  | next => simp [Edge,closed.1] at out
+  | brk => simp [Edge,closed.2] at out
+  | cont => simp [Edge,Extended.Descent] at out
+  | ret => exact out
+  | fault | cut => cases out
 
-theorem block_sound {steps : List Step}
-    (done : compile ds id f entry steps p = some w) (ok : Proved w) :
-    Proved p.supply ∧ ∀ {old s ρ}, Context f old entry p s ρ →
-      wp (program ds) (id,old) (block id f steps) (returns (function id f) old) s := by
-  induction steps generalizing p with
-  | nil => exact finish_sound done ok
-  | cons a rest ih =>
-    simp only [compile,List.foldlM_cons,Option.bind_eq_bind,Option.bind_eq_some_iff] at done
-    obtain ⟨q,⟨u,step,more⟩,ret⟩ := done
-    have tail : compile ds id f entry rest u = some w := by
-      simp only [compile,more,Option.bind_eq_bind,Option.bind_some,ret]
-    obtain ⟨prior,next⟩ := ih tail
-    obtain ⟨before,first⟩ := emit_sound a step prior
-    refine ⟨before,?_⟩
-    intro old s ρ h
-    rw [block,wp]
-    exact first h (fun _ _ after => next after)
-
--- Statement sites increase along each straight-line body. Within a
--- statement the call or return rule already emits rows in source order.
+-- The loop's preservation and termination obligations are generated
+-- after the body but belong to the loop site. Restore stable site order.
 def item (ds : Table) (id : Nat) : Option (List Goal) :=
   match ds[id]? with
   | none => none
@@ -107,8 +48,8 @@ def item (ds : Table) (id : Nat) : Option (List Goal) :=
         (List.range f.base.arity).all (fun i => kind f.base i == some false) = true then do
       let t ← (List.range f.base.arity).foldlM (fun cur i => write cur f.base i none) ({} : Cursor)
       let reqs ← f.base.requires.mapM (expr t.path.vars none)
-      let u ← compile ds id f t.path.vars f.steps (t.learn reqs)
-      return u.raised.map Prod.snd
+      let u ← compile ds id f t.path.vars (t.learn reqs)
+      return (u.raised.foldr insertSite []).map Prod.snd
     else none
 
 def generate (ds : Table) : Option (List Goal) := do
@@ -128,7 +69,7 @@ theorem procedure_goals (matched : Matches ds inv) (valid : Valid inv.goals)
     ∃ t reqs u,
       (List.range f.base.arity).foldlM (fun cur i => write cur f.base i none) {} = some t ∧
       f.base.requires.mapM (expr t.path.vars none) = some reqs ∧
-      compile ds id f t.path.vars f.steps (t.learn reqs) = some u ∧ Proved u := by
+      compile ds id f t.path.vars (t.learn reqs) = some u ∧ Proved u := by
   have seen := matched.raw
   simp only [generate,Option.bind_eq_bind,Option.pure_def,Option.bind_eq_some_iff,
     Option.some.injEq] at seen
@@ -142,16 +83,20 @@ theorem procedure_goals (matched : Matches ds inv) (valid : Valid inv.goals)
   rename_i legal
   simp only [Option.bind_eq_bind,Option.bind_eq_some_iff,Option.pure_def,Option.some.injEq] at done
   obtain ⟨t,init,reqs,compiled,u,body,rfl⟩ := done
-  exact ⟨legal.1,fun i hi => beq_iff_eq.mp (List.all_eq_true.mp legal.2 i
-    (List.mem_range.mpr hi)),t,reqs,u,init,compiled,body,ok⟩
+  refine ⟨legal.1,fun i hi => beq_iff_eq.mp (List.all_eq_true.mp legal.2 i
+    (List.mem_range.mpr hi)),t,reqs,u,init,compiled,body,?_⟩
+  intro goal mem
+  apply ok
+  simpa only [List.mem_map,order_mem] using mem
 
 theorem verified (matched : Matches ds inv) (valid : Valid inv.goals)
-    (member : ds[id]? = some (.proc f)) (old : State) (adm : pre f.base old) :
-    wp (program ds) (id,old) (function id f).body (returns (function id f) old) old := by
+    (member : ds[id]? = some (.proc f)) (old : State) (adm : pre f.base old)
+    (earlier : Earlier ds id old) :
+    Local.Triple (program ds) (function id f).body old (returns (function id f) old) := by
   obtain ⟨arity,params,t,reqs,u,init,compiled,done,ok⟩ := procedure_goals matched valid member
   obtain ⟨typed,scope,ρ,real⟩ := Total.initialize_path params adm init compiled
   have frame : Frame f old old := by
-    refine ⟨?_,?_,fun _ _ _ => rfl⟩
+    refine ⟨?_,?_,fun _ _ _ => rfl,typed⟩
     · intro i x assigned
       obtain ⟨xs,rfl,_,all,_⟩ := adm
       exact all _ (List.mem_of_getElem? (show xs[i]? = some x from assigned))
@@ -160,25 +105,39 @@ theorem verified (matched : Matches ds inv) (valid : Valid inv.goals)
       have lt : i < xs.length := by omega
       simp [initial,List.getElem?_eq_getElem lt]
   have vars := typed.actual real
-  exact (block_sound done ok).2 (ρ := ρ) ⟨frame,scope,real,vars,scope.2⟩
+  exact (block_sound member done ok).2 (ρ := ρ) earlier ⟨frame,scope,real,vars,scope.2⟩
 
-theorem all_goals (matched : Matches ds inv) (valid : Valid inv.goals) :
-    AllGoals (program ds) := by
-  intro i s adm
-  cases atI : ds[i]? with
-  | none => simp [program,atI] at adm
-  | some item =>
-    cases item with
-    | builtin => simp [program,atI] at adm
-    | main => simp [program,atI,wp,returns]
-    | proc f =>
-      have lookup : (program ds).lookup i = function i f := by simp [program,atI]
-      rw [lookup] at adm ⊢
-      exact verified matched valid atI s adm
+theorem all_entries (matched : Matches ds inv) (valid : Valid inv.goals) :
+    ∀ i s, ((program ds).lookup i).pre s →
+      Local.Triple (program ds) ((program ds).lookup i).body s
+        (returns ((program ds).lookup i) s) := by
+  suffices safe : ∀ x : Nat × State, ((program ds).lookup x.1).pre x.2 →
+      Local.Triple (program ds) ((program ds).lookup x.1).body x.2
+        (returns ((program ds).lookup x.1) x.2) from fun i s => safe (i,s)
+  intro x
+  induction x using (program ds).order.wf.induction with
+  | h x prior =>
+    obtain ⟨i,s⟩ := x
+    intro adm
+    change ((program ds).lookup i).pre s at adm
+    change Local.Triple (program ds) ((program ds).lookup i).body s
+      (returns ((program ds).lookup i) s)
+    cases atI : ds[i]? with
+    | none => simp [program,atI] at adm
+    | some item =>
+      cases item with
+      | builtin => simp [program,atI] at adm
+      | main =>
+        simp only [program,atI]
+        exact Local.primitive (caller := (i,s)) rfl rfl
+      | proc f =>
+        have lookup : (program ds).lookup i = function i f := by simp [program,atI]
+        rw [lookup] at adm ⊢
+        exact verified matched valid atI s adm (fun j t => prior (j,t))
 
 theorem correct (matched : Matches ds inv) (goals : Valid inv.goals) :
     Correct (program ds) :=
-  sound (all_goals matched goals)
+  Local.of_entries (all_entries matched goals)
 
 theorem released (source : CoreBytes.Projected bytes decode ds)
     (matched : Matches ds inv) (goals : Valid inv.goals) :

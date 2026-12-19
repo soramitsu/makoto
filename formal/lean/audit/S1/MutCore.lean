@@ -1,5 +1,4 @@
-import OwnedTransfer
-import FlowGeneral
+import MutOrder
 
 /-! Private procedures with whole-root word loans. Entry arguments and
 current slots have separate coordinates in postconditions, including
@@ -10,18 +9,36 @@ open Bridge Owned Emit
 inductive Step where
   | put (site dst : Nat) (a : Arg)
   | binary (site dst : Nat) (op : Bin) (a b : Arg)
+  | cmp (site dst : Nat) (op : Bin) (a b : Arg)
   | check (site : Nat) (prop : Formula)
   | call (site : Nat) (dst : Option Nat) (target : Nat) (args : List Actual)
   deriving DecidableEq
+
+inductive Cmd where
+  | skip
+  | atom (step : Step)
+  | ret (site : Nat) (result : Option Arg)
+  | brk (site depth : Nat)
+  | cont (site depth : Nat)
+  | seq (a b : Cmd)
+  | branch (site : Nat) (test : Arg) (a b : Cmd)
+  | loop (site : Nat) (head : Cmd) (test : Arg) (qs rank : List Formula) (body : Cmd)
+  deriving DecidableEq
+
+def Cmd.atoms : Cmd → List Step
+  | .skip | .ret .. | .brk .. | .cont .. => []
+  | .atom step => [step]
+  | .seq a b | .branch _ _ a b | .loop _ a _ _ _ b => a.atoms ++ b.atoms
 
 structure Fn where
   base : Proc
   params : List Schema.ParamMode
   mutableLocals : List Nat
-  steps : List Step
-  site : Nat
-  result : Option Arg
+  body : Cmd
+  returnsWord : Bool
   deriving DecidableEq
+
+def Fn.steps (f : Fn) := f.body.atoms
 
 inductive Entry where
   | builtin
@@ -30,6 +47,11 @@ inductive Entry where
   deriving DecidableEq
 
 abbrev Table := List Entry
+
+def ranks (ds : Table) (id : Nat) : List Formula :=
+  match ds[id]? with
+  | some (.proc f) => f.base.rank.getD []
+  | _ => []
 
 def level (ds : Table) := graphPriority ds fun
   | .proc f => f.steps.filterMap fun
@@ -51,9 +73,10 @@ structure Frame (f : Fn) (old s : State) : Prop where
   safe : Safe s
   live : ∀ i, i < f.params.length → (s i).isSome = true
   frozen : ∀ i, i < f.params.length → f.params[i]? ≠ some .RefMut → s i = old i
+  typed : Typed f.base s
 
 def post (f : Fn) (old s : State) (v : Int) :=
-  Frame f old s ∧ wf v ∧ clauses (pair old s) (if f.result.isSome then some v else none) f.base.ensures
+  Frame f old s ∧ wf v ∧ clauses (pair old s) (if f.returnsWord then some v else none) f.base.ensures
 
 def argsOf (args : List Actual) := args.map Actual.value
 
@@ -73,35 +96,46 @@ def store (id site dst : Nat) (test : State → Bool) (value : State → Int) :=
 
 def code (id : Nat) : Step → Code State Int
   | .put site dst a => store id site dst (fun s => initialized s a) (fun s => read s a)
-  | .binary site dst op a b => store id site dst (fun s => initialized s a && initialized s b)
+  | .binary site dst op a b | .cmp site dst op a b =>
+    store id site dst (fun s => initialized s a && initialized s b)
       (fun s => compute op (read s a) (read s b))
   | .check _ q => .check (fun s => holds s none q)
   | .call site dst j args =>
     enabled id site (fun s => (prepare args s).isSome)
       (.call j (incoming args) (outgoing args dst))
 
-def finish (id : Nat) (f : Fn) : Code State Int :=
-  match f.result with
+def finish (id site : Nat) : Option Arg → Code State Int
   | none => .ret (fun _ => 0)
-  | some a => enabled id f.site (fun s => initialized s a) (.ret (fun s => read s a))
+  | some a => enabled id site (fun s => initialized s a) (.ret (fun s => read s a))
 
-def block (id : Nat) (f : Fn) : List Step → Code State Int
-  | [] => finish id f
-  | a :: as => .seq (code id a) (block id f as)
+def execute (id : Nat) (f : Fn) : Cmd → Code State Int
+  | .skip => .skip
+  | .atom a => code id a
+  | .ret site r => finish id site r
+  | .brk _ d => .brk d
+  | .cont _ d => .cont d
+  | .seq a b => .seq (execute id f a) (execute id f b)
+  | .branch site test a b => choose id site f.base test (execute id f a) (execute id f b)
+  | .loop site head test qs rank body =>
+    .loop (inv qs rank) (order rank)
+      (.seq (execute id f head) (choose id site f.base test (execute id f body) (.brk 0)))
+
+def block (id : Nat) (f : Fn) := execute id f f.body
 
 def function (id : Nat) (f : Fn) : Function State Int :=
-  ⟨block id f f.steps,pre f.base,post f,true⟩
+  ⟨block id f,pre f.base,post f,true⟩
 
 def program (ds : Table) : Program State Int where
   lookup id := match ds[id]? with
     | some (.proc f) => function id f
     | some .main => ⟨.ret (fun _ => 0), (· = initial []), fun _ _ v => v = 0, true⟩
     | _ => ⟨.abort ⟨id,0,"invalid-entry",1⟩,fun _ => False,fun _ _ _ => False,true⟩
-  order := measureOrder (fun x => level ds x.1)
+  order := callsBelow (level ds) (ranks ds)
 
 variable {f g : Fn} {s old out : State} {dst : Option Nat} {args : List Actual} {v : Int}
 
-theorem Frame.write {i : Nat} (fr : Frame f old s) (allowed : f.editable i) (word : wf v) :
+theorem Frame.write {i : Nat} {b : Bool} (fr : Frame f old s) (allowed : f.editable i) (word : wf v)
+    (slot : kind f.base i = some b) (valid : fits b v) :
     Frame f old (Bridge.set s i v) := by
   constructor
   · intro j x h
@@ -117,10 +151,16 @@ theorem Frame.write {i : Nat} (fr : Frame f old s) (allowed : f.editable i) (wor
       simp [Fn.editable,Fn.mutable,lt,Nat.not_le_of_lt lt] at allowed
       exact fixed (by simp [lt,allowed])
     rw [Bridge.set,if_neg ne,fr.frozen j lt fixed]
+  · intro j x h
+    by_cases eq : j = i
+    · simp [Bridge.set,eq] at h
+      exact ⟨b,eq ▸ slot,h ▸ valid⟩
+    · exact fr.typed _ _ (by simpa [Bridge.set,eq] using h)
 
 theorem Frame.resume (fr : Frame f old s) (result : post g (actual s (argsOf args)) out v)
     (loans : legal f.mutable g.params args dst = true)
-    (dest : ∀ i, dst = some i → f.params.length ≤ i) :
+    (dest : ∀ i, dst = some i → f.params.length ≤ i)
+    (slots : ∀ i, dst = some i ∨ (∃ k, (k,i) ∈ edits args) → kind f.base i = some false) :
     Frame f old (Owned.resume args dst s out v) := by
   have changes (i : Nat) : Owned.resume args dst s out v i = s i ∨
       (f.editable i = true ∧ ∃ x, Owned.resume args dst s out v i = some x ∧ wf x) := by
@@ -147,5 +187,14 @@ theorem Frame.resume (fr : Frame f old s) (result : post g (actual s (argsOf arg
     · exact eq.trans (fr.frozen i hi fixed)
     · simp [Fn.editable,Fn.mutable,hi,Nat.not_le_of_lt hi] at write
       exact (fixed (by simp [hi,write])).elim
+  · intro i x h
+    rcases changes i with eq | ⟨_,y,eq,w⟩
+    · exact fr.typed _ _ (eq.symm.trans h)
+    · by_cases hit : dst = some i ∨ (∃ k, (k,i) ∈ edits args)
+      · cases Option.some.inj (eq.symm.trans h)
+        exact ⟨false,slots i hit,w⟩
+      · have same := unchanged_edit (not_or.mp hit).1 (not_exists.mp (not_or.mp hit).2)
+          (s := s) (out := out) (v := v)
+        exact fr.typed _ _ (same.symm.trans h)
 
 end Makoto.S1.Mutable

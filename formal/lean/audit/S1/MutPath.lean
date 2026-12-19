@@ -15,10 +15,10 @@ structure Context (f : Fn) (old : State) (entry : Scope) (p : Cursor) (s : State
   saved : Vars entry old ρ
   bound : Bound entry p.path.decls.length
 
-def Models (ds : Table) (id : Nat) (f : Fn) (cmd : Step) (emit : Cursor → Option Cursor) :=
-  ∀ {p q : Cursor}, emit p = some q → Proved q.supply → Proved p.supply ∧
-    ∀ {old s : State} {entry : Scope} {ρ : Env} {Q : Post State Int}, Context f old entry p s ρ →
-      (∀ t σ, Context f old entry q t σ → Q t .next) →
+def Models (ds : Table) (id : Nat) (f : Fn) (cmd : Step) (emit : Scope → Cursor → Option Cursor) :=
+  ∀ {entry : Scope} {p q : Cursor}, emit entry p = some q → Proved q.supply → Proved p.supply ∧
+    ∀ {old s : State} {ρ : Env} {Q : Post State Int}, Context f old entry p s ρ →
+      (∀ t σ, Context f old entry q t σ → (∀ i, i < p.path.decls.length → ρ i = σ i) → Q t .next) →
       wp (program ds) (id,old) (code id cmd) Q s
 
 def wordArg : Arg → Bool

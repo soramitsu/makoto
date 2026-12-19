@@ -68,11 +68,13 @@ theorem matched : Mutable.Matches ds observed := ⟨by core_refl,by decide +kern
 """
 
 
-ACCEPT = """
+VALIDITY = """
 theorem observed_valid : Valid observed.goals := by
   unfold observed
-  flow_valid
+"""
 
+
+ACCEPT = """
 theorem accepted : ∀ q, CoreBytes.Projected bytes Mutable.decode q → Correct (Mutable.program q) :=
   Mutable.released projected matched observed_valid
 
@@ -187,19 +189,21 @@ theorem rejected :
 """
 
 
-def generate(directory, exe, work, controls, kamotsu):
+def generate_suite(directory, exe, work, controls, kamotsu, *, folder, cases, results, proofs=None):
     from production import HERE, observe, verify_release
 
     spec = (HERE / "flow/main.spec.mkt").read_bytes()
-    for case, count, digest, edits in CASES:
-        src = (HERE / f"mutable/{case.lower()}.mkt").read_bytes().replace(b"\r\n", b"\n")
+    for case, count, digest, edits in cases:
+        src = (HERE / f"{folder}/{case.lower()}.mkt").read_bytes().replace(b"\r\n", b"\n")
         raw, info = observe(exe, work, src, spec, flow=True, flow_count=count)
         if info["core"] != "sha256:" + digest:
             raise ValueError(f"unexpected {case} Core identity")
         if kamotsu is not None:
             verify_release(kamotsu, raw, info, sources=(src, spec))
         print(f"Observed {info['core']} with {len(raw)} bytes and {count} {case} goals", flush=True)
-        text = HEADER + f"\nnamespace {case}\n" + evidence(raw, info) + ACCEPT + RESULT[case]
+        text = HEADER + f"\nnamespace {case}\n" + evidence(raw, info)
+        proof = (proofs or {}).get(case, "  flow_valid\n")
+        text += VALIDITY + proof + ACCEPT + results[case]
         if controls:
             for edit, old, new, changes, row, name, values in edits:
                 if src.count(old) != 1:
@@ -213,3 +217,7 @@ def generate(directory, exe, work, controls, kamotsu):
                 text += rejection(case, goals, row, name, values) + f"\nend {edit}\n"
         text += f"\nend {case}\n\nend Makoto.S1.Mutable.Cases\n"
         (directory / f"Mutable{case}.lean").write_bytes(text.encode("utf-8"))
+
+
+def generate(directory, exe, work, controls, kamotsu):
+    generate_suite(directory, exe, work, controls, kamotsu, folder="mutable", cases=CASES, results=RESULT)

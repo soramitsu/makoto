@@ -152,10 +152,13 @@ def writes (i : Nat) : Stmt → Bool
 
 -- The decoded fragment has no move or drop. An initialized incoming
 -- register remains live at the cut. Uninitialized temporaries stay absent.
-def cut (f : Proc) (s : Cursor) (head body : Stmt) : Option Cursor :=
+def cutBy (f : Proc) (s : Cursor) (mark : Nat → Bool) : Option Cursor :=
   (List.range f.locals.length).foldlM (init := s) fun t i =>
-    if (writes i head || writes i body) && (s.path.vars i).isSome then write t f i none
+    if mark i && (s.path.vars i).isSome then write t f i none
     else some t
+
+def cut (f : Proc) (s : Cursor) (head body : Stmt) : Option Cursor :=
+  cutBy f s (fun i => writes i head || writes i body)
 
 def backEdge (back : Cursor) (f : Proc) (site : Nat)
     (invariants : List Term) (old now : List Term) : Cursor :=

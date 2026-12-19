@@ -10,9 +10,9 @@ checks a countdown loop with a conditional call. [FlowGeneral.lean](FlowGeneral.
 proves total correctness for tables of procedures in the supported word
 fragment, including a separate accumulator program. [FlowExtended.lean](FlowExtended.lean)
 extends that result to early returns, loop jumps and direct recursion with
-tuple measures. [MutRelease.lean](MutRelease.lean) covers straight-line
-word procedures with mutable and shared parameters. This maintainer audit
-does not raise the assurance stage of a release.
+tuple measures. [MutRelease.lean](MutRelease.lean) covers whole-word
+loans through branches, loops, early returns and direct recursion.
+This maintainer audit does not raise the assurance stage of a release.
 
 ## Reproduce
 
@@ -31,7 +31,7 @@ python3 -B formal/lean/audit/S1/check.py --release --controls --kamotsu target/r
 
 `--release` selects the Rust build for the observer. Without `--kamotsu`,
 the command still observes the compiler and runs the Lean checks, but skips
-native releases. Without `--controls`, it observes the fourteen original programs
+native releases. Without `--controls`, it observes the twenty original programs
 and skips their source mutations.
 The script builds all Lean modules in a new temporary directory, replays each
 with `leanchecker` and audits the transitive dependencies of the named
@@ -356,11 +356,15 @@ the full input domains. Each edit leaves one false termination claim.
 
 [Mutable.released](MutRelease.lean) proves total correctness for every
 procedure in a matching table, including procedures unreachable from
-`main`. [MutDecode](MutDecode.lean) checks straight-line private procedures
-with `u32` value, shared and exclusive parameters, unit or word results,
-checked arithmetic, assignments, assertions and direct calls. It checks
-the mode and live slot of every actual, the mutability of each written
-root and a strict priority decrease on all calls, including forward calls.
+`main`. [MutDecode](MutDecode.lean) checks private procedures with `u32`
+value, shared and exclusive parameters, unit or word results, checked
+arithmetic, assignments, assertions, comparisons, branches, ranked loops
+and direct calls. It checks actual modes, live slots and writable roots.
+When both arms continue, only their common initialized locals survive.
+When one arm returns or jumps, the other determines the live slots.
+Call destinations require a unique initializer across all paths.
+Only a loop body can be a jump target. A branch cannot jump back into
+the loop whose guard it is computing.
 
 * [Owned](Owned.lean) allows repeated shared readers. An exclusive root
   must be distinct from the destination and from every other argument,
@@ -380,15 +384,39 @@ root and a strict priority decrease on all calls, including forward calls.
   in local-id order, substitutes the callee postconditions and relates
   each new version to its matching returned value in formal order.
   The destination equation comes last.
+* [MutOrder](MutOrder.lean) orders distinct callees by a checked graph
+  priority. Direct recursion uses lexicographic descent from the
+  procedure entry arguments. The decoder requires a measure exactly
+  when a procedure calls itself. A call after a write uses the current
+  actuals to evaluate the callee's measure and preconditions.
+* [MutCompile](MutCompile.lean) checks each leaf's declaration prefix
+  and scope before composing paths. [MutBranch](MutBranch.lean) reuses
+  the value-parameter join, including paths with no surviving arm.
+  [MutEdges](MutEdges.lean) carries the caller's frame along every exit.
+  [MutJumps](MutJumps.lean) checks the postconditions at each return,
+  using the original entry bindings even after a recursive reborrow.
+* [MutLeaf](MutLeaf.lean) marks the result and each exclusive argument of
+  a call, including calls with no result. [MutLoop](MutLoop.lean) gives
+  fresh symbols to every marked live slot at the loop cut. It proves
+  preservation and descent on normal back edges and targeted continues.
+  A break carries the state after writeback to the exit join of its
+  target loop. The execution proof keeps untouched slots stable.
 
-The [mutable audit](mutable_cases.py) derives the result and final
-parameters for every admitted input of each caller.
+The [mutable audit](mutable_cases.py) and [control cases](control_cases.py)
+derive the result and final parameters for every admitted input of each
+caller.
 
 | Caller | Goals | Verified behavior | Checked edits |
 | --- | ---: | --- | --- |
 | [twice](mutable/swap.mkt) | 6 | Two swaps restore both words and return the original second word | Overwritten temporary, wrong entry value, reversed second call |
 | [update](mutable/mixed.mkt) | 8 | A unit helper writes two roots in reverse slot order and preserves its shared argument | Overflow boundary, wrong argument, wrong writeback |
 | [clear](mutable/ahead.mkt) | 4 | A later procedure clears a local between two assertions and preserves the input | Incorrect assertion before or after the call |
+| [choose](control/branch.mkt) | 3 | Either arm sets the exclusive root to the original shared input and returns it | Wrong write in either arm |
+| [drain](control/loop.mkt) | 13 | A unit call transfers one unit per iteration between two roots and preserves the sum | Weaker writeback contract, growing measure, excessive precondition |
+| [descend](control/recursion.mkt) | 4 | A recursive reborrow clears the word and returns zero | Stalled recursion, wrong base case, underflow |
+| [reach](control/combined.mkt) | 11 | A loop selects a recursive helper or a decrement, reaches the shared lower bound and returns the original input | Lost entry value, stalled branch |
+| [clear](control/early.mkt) | 6 | The recursive arm returns the result of the reborrow immediately and the base path returns the cleared root | Wrong early result or base case |
+| [reset](control/jump.mkt) | 7 | A unit call updates the word before a labeled continue or break, leaving and returning zero | Stalled continue, wrong break value |
 
 With `--controls`, the [loan matrix](loan_matrix.py) enumerates all
 729 ordered triples of value, shared and exclusive arguments over
@@ -407,10 +435,10 @@ of the remaining decoded programs and contracts, a proof relating the Rust
 version allocator, joins, loop masks and rule order to the model, and checks
 for the production intrinsic and host adapters. Host reply restrictions are
 runtime assumptions. Task handle discipline and the full runtime scheduler
-trace also need a production bridge. The control-flow proof uses value
-parameters. The loan proof still needs branches, loops and recursion.
-Neither covers noncopy moves and drops, loans of fields or ranges,
-indirect calls, public contract cases or procedures allowed to diverge. The per-call
+trace also need a production bridge. The loan proof covers whole word
+slots. Noncopy moves and drops, loans of fields or ranges, indirect
+calls, mutual recursion, public contract cases and procedures allowed
+to diverge remain outside this fragment. The per-call
 simulation hides scheduler metadata, and the snapshot scanner is independent
 of the Rust implementation.
 The Rust observer and release identity checks remain outside Lean. A change

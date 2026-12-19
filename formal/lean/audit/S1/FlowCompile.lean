@@ -6,7 +6,7 @@ static checks happen at each statement, including on untaken paths. -/
 namespace Makoto.S1.Bridge.Extended
 open Emit Total
 
-private def checked (ok : Bool) (e : Engine) : Engine :=
+def checked (ok : Bool) (e : Engine) : Engine :=
   if ok then e else fun _ _ => none
 
 private def ordinary (ds : Table) (id : Nat) (f : Proc) (cmd : Stmt) : Engine :=
@@ -21,7 +21,7 @@ private def recur (f : Proc) (site dst : Nat) (args : List Arg) : Engine :=
 
 -- The decoder rejects unreachable suffixes. Only the normal edge feeds
 -- the second statement, whose breaks follow all those of the first.
-private def sequence (a b : Engine) : Engine := fun k p => do
+def sequence (a b : Engine) : Engine := fun k p => do
   let l ← a k p
   let q ← l.normal
   let r ← b k ⟨q,l.supply⟩

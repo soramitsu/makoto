@@ -23,9 +23,9 @@ theorem write_raised {d : Nat} {t : Option Term}
   | some slot =>
     cases v : slot.isBool <;> simp [write,alloc,h,v] at done <;> subst q <;> rfl
 
-theorem cut_raised (done : cut f p head body = some q) :
+theorem cutBy_raised {mark : Nat → Bool} (done : cutBy f p mark = some q) :
     q.supply.raised = p.supply.raised := by
-  let change := fun i => (writes i head || writes i body) && (p.path.vars i).isSome
+  let change := fun i => mark i && (p.path.vars i).isSome
   suffices aux : ∀ (ls : List Nat) (start : Cursor),
       ls.foldlM (fun t i => if change i then write t f i none else some t) start = some q →
         q.supply.raised = start.supply.raised from aux _ p done
@@ -40,6 +40,10 @@ theorem cut_raised (done : cut f p head body = some q) :
     split at step
     · exact write_raised step
     · cases Option.some.inj step; rfl
+
+theorem cut_raised (done : cut f p head body = some q) :
+    q.supply.raised = p.supply.raised :=
+  cutBy_raised (mark := fun i => writes i head || writes i body) done
 
 theorem prior_back {ts : List Term} {old now : List Term}
     (ok : Proved (backEdge p f site ts old now).supply) : Proved p.supply :=
