@@ -16,6 +16,9 @@ different attributes and each contributes its own clipped message. A
 self-loop reads the previous state of the same vertex. Every isolated
 vertex receives a sum of zero in this example.
 
+The [eight-hop relay](../learn-deep-features/README.md) uses the same
+feature layout and learns to propagate messages through eight rounds.
+
 ## Supply feature matrices
 
 The [32 training graphs](graphs.json) store one row per vertex in `nodes`

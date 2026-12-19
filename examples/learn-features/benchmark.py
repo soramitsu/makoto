@@ -144,6 +144,37 @@ def small_graph_profile(args, directory):
                 workload=workload(pair, args.trials, 8, 12, 1))
 
 
+def fit_graph(args, source, out, module, hops, count, examples, predictions):
+    item, target = f"{module}::signal", f"{module}::preview"
+    flags = ["--inputs", source / "graphs.json", "--architecture", "gnn",
+             "--max-error", "0", "--selection", "native"]
+    failed = out.parent / "too-shallow"
+    attempt = subprocess.run(
+        [args.kamotsu, "--package", source, "learn", "--item", item, "--as", target,
+         *flags, "--hops", str(hops - 1), "--out", failed],
+        capture_output=True, text=True,
+    )
+    if attempt.returncode != 1 or "K0603" not in attempt.stdout + attempt.stderr or failed.exists():
+        raise ValueError(f"expected the {hops - 1}-hop fit to fail the zero-error budget")
+    fit, elapsed = learn(args.kamotsu, source, out, item, target, *flags, "--hops", str(hops))
+    variants = helpers["check_selection"](fit, item, "gnn", 0)
+    model = fit["model"]
+    if (model["hops"] != hops or model["node_weights"] != [1, 2]
+            or model["edge_weights"] != [2, -1] or fit["validation"]["exact"] != count):
+        raise ValueError(f"expected a {hops}-hop fit using all four features")
+    # A contract may admit several outputs. Check that the preview
+    # actually returned each stated answer and the native run agreed.
+    lines = subprocess.check_output([args.kamotsu, "--message-format", "json",
+                                     "--package", out, "test", "--native"], text=True)
+    cases = [r for r in map(json.loads, lines.splitlines()) if r["kind"] == "example"]
+    actual = {r["name"] for r in cases if r.get("stated_outcome_matches") is True}
+    native = {r["name"] for r in cases if r["mode"] == "native" and r["passed"] and not r["skipped"]}
+    if len(actual & native) != predictions or len(native) != examples:
+        raise ValueError("a native example or a stated prediction differed")
+    print(f"All {examples} native examples passed, including {predictions - 1} unseen preview outputs.")
+    return fit, elapsed, variants
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kamotsu", default="kamotsu")
@@ -155,33 +186,7 @@ def main():
         parser.error("--trials must be positive and even")
     with TemporaryDirectory() as temp:
         out = Path(temp) / "learned"
-        flags = ["--inputs", HERE / "graphs.json", "--architecture", "gnn",
-                 "--max-error", "0", "--selection", "native"]
-        failed = Path(temp) / "one-hop"
-        attempt = subprocess.run(
-            [args.kamotsu, "--package", HERE, "learn", "--item", "features::signal",
-             "--as", "features::preview", *flags, "--hops", "1", "--out", failed],
-            capture_output=True, text=True,
-        )
-        if attempt.returncode != 1 or "K0603" not in attempt.stdout + attempt.stderr or failed.exists():
-            raise ValueError("expected the one-hop fit to fail the zero-error budget")
-        fit, elapsed = learn(args.kamotsu, HERE, out, "features::signal", "features::preview",
-                             *flags, "--hops", "2")
-        variants = helpers["check_selection"](fit, "features::signal", "gnn", 0)
-        model = fit["model"]
-        if (model["hops"] != 2 or model["node_weights"] != [1, 2]
-                or model["edge_weights"] != [2, -1] or fit["validation"]["exact"] != 32):
-            raise ValueError("expected a two-hop fit using all four features")
-        # A contract may admit several outputs. Check that the preview
-        # actually returned each stated answer and the native run agreed.
-        lines = subprocess.check_output([args.kamotsu, "--message-format", "json",
-                                         "--package", out, "test", "--native"], text=True)
-        cases = [r for r in map(json.loads, lines.splitlines()) if r["kind"] == "example"]
-        actual = {r["name"] for r in cases if r.get("stated_outcome_matches") is True}
-        native = {r["name"] for r in cases if r["mode"] == "native" and r["passed"] and not r["skipped"]}
-        if len(actual & native) != 6 or len(native) != 8:
-            raise ValueError("a native example or a stated prediction differed")
-        print("All eight native examples passed, including five unseen preview outputs.")
+        fit, elapsed, variants = fit_graph(args, HERE, out, "features", 2, 32, 8, 6)
         pair = functions(args.makotoc, out)
         invalid = fallback_checks(pair)
         workloads = [workload(pair, args.trials, *shape) for shape in SHAPES]

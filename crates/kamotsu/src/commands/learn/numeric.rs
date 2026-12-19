@@ -158,7 +158,7 @@ impl Numeric {
                 }
             }
             out.push(indices);
-            if out.len() == 16 {
+            if out.len() == super::MAX_ATTEMPTS {
                 break;
             }
         }

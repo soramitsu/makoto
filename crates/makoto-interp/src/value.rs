@@ -51,6 +51,38 @@ pub enum Value {
     Task(TaskId),
 }
 
+/// Own a deeply nested argument without recursive destruction.
+///
+/// Pass `std::slice::from_ref(tree.value())` to [`crate::Interpreter::run_function`].
+/// Ordinary Rust `Value` drop glue and cloning are recursive. Move the
+/// assembled value into this owner and borrow it for each inference.
+pub struct TreeInput(Value);
+
+impl TreeInput {
+    pub fn new(value: Value) -> Self {
+        Self(value)
+    }
+
+    pub fn value(&self) -> &Value {
+        &self.0
+    }
+}
+
+impl Drop for TreeInput {
+    fn drop(&mut self) {
+        let mut pending = vec![std::mem::replace(&mut self.0, Value::Unit)];
+        while let Some(value) = pending.pop() {
+            match value {
+                Value::Struct(_, fields) | Value::Variant(_, _, fields)
+                | Value::Array(fields) | Value::Vec(fields, _) => pending.extend(fields),
+                Value::Box(x) | Value::Option(Some(x)) => pending.push(*x),
+                Value::Shared(x) => pending.extend(Arc::into_inner(x)),
+                _ => {}
+            }
+        }
+    }
+}
+
 impl Value {
     pub fn int(v: i128, t: IntTy) -> Value {
         Value::Int(v, t)
@@ -219,20 +251,23 @@ impl SpecValue {
 /// A frame slot: ⊥, an executable value, or the value of a ghost local (which may be unknown
 /// when contracts are not checked or its definition could not be evaluated).
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Slot {
+pub(crate) enum Slot<'p> {
     Uninit,
     Val(Value),
     /// A whole aggregate shared with another local, a loan, or a contract snapshot.
     Shared(Arc<Value>),
+    /// An immutable argument or a projection borrowed for the entire run.
+    Borrowed(&'p Value),
     Ghost(SpecValue),
     GhostUnknown(String),
 }
 
-impl Slot {
+impl Slot<'_> {
     pub fn value(&self) -> Option<&Value> {
         match self {
             Self::Val(v) => Some(v),
             Self::Shared(v) => Some(v),
+            Self::Borrowed(v) => Some(v),
             _ => None,
         }
     }
@@ -243,11 +278,16 @@ impl Slot {
         match std::mem::replace(self, Self::Uninit) {
             Self::Val(v) => Some(v),
             Self::Shared(v) => Some(Arc::unwrap_or_clone(v)),
+            Self::Borrowed(v) => Some(v.clone()),
             _ => unreachable!("checked executable slot"),
         }
     }
 
     pub fn value_mut(&mut self) -> Option<&mut Value> {
+        // A Copy local can inherit a borrowed snapshot. Materialize it on write.
+        if let Self::Borrowed(v) = self {
+            *self = Self::Val((*v).clone());
+        }
         match self {
             Self::Val(v) => Some(v),
             Self::Shared(v) => Some(Arc::make_mut(v)),
@@ -435,6 +475,21 @@ pub fn to_exec(p: &Program, v: &SpecValue, t: &Ty) -> Option<Value> {
 /// refinement predicates not). A slice type accepts an array of any length. The content of a
 /// cell is not inspected.
 pub fn fits(p: &Program, v: &Value, t: &Ty) -> bool {
+    // Inline fields have statically bounded depth. Visit indirect children
+    // on a work list instead of recursing down the input tree.
+    let mut pending = Vec::new();
+    if !shape(p, v, t, &mut pending) {
+        return false;
+    }
+    while let Some((values, ty)) = pending.pop() {
+        if !values.iter().all(|x| shape(p, x, ty, &mut pending)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn shape<'a>(p: &'a Program, v: &'a Value, t: &'a Ty, pending: &mut Vec<(&'a [Value], &'a Ty)>) -> bool {
     match (strip(p, t), v) {
         (Ty::Unit, Value::Unit) | (Ty::Bool, Value::Bool(_)) => true,
         (Ty::Int(it), Value::Int(x, vt)) => it == vt && it.contains(*x),
@@ -449,19 +504,30 @@ pub fn fits(p: &Program, v: &Value, t: &Ty) -> bool {
                 && !xs.is_empty()
                 && matches!(p.types.get(id.index()), Some(TypeDef::Enum(e))
                     if (*i as usize) < e.variants.len() && e.payload(*i).len() == xs.len()
-                        && e.payload(*i).iter().zip(xs).all(|(t, x)| fits(p, x, t)))
+                        && e.payload(*i).iter().zip(xs).all(|(t, x)| shape(p, x, t, pending)))
         }
-        (Ty::Array(e, n), Value::Array(xs)) => xs.len() == *n as usize && xs.iter().all(|x| fits(p, x, e)),
-        (Ty::Slice(e), Value::Array(xs)) => xs.iter().all(|x| fits(p, x, e)),
-        (Ty::Vec(e), Value::Vec(xs, cap)) => xs.len() as u64 <= *cap && xs.iter().all(|x| fits(p, x, e)),
-        (Ty::Box(e), Value::Box(x)) => fits(p, x, e),
-        (Ty::Shared(e), Value::Shared(x)) => fits(p, x, e),
+        (Ty::Array(e, n), Value::Array(xs)) => xs.len() == *n as usize && xs.iter().all(|x| shape(p, x, e, pending)),
+        (Ty::Slice(e), Value::Array(xs)) => xs.iter().all(|x| shape(p, x, e, pending)),
+        (Ty::Vec(e), Value::Vec(xs, cap)) => {
+            // A vector can contain its parent type. Queue the slice as
+            // one entry so wide primitive vectors need no per-item slots.
+            pending.push((xs, e));
+            xs.len() as u64 <= *cap
+        }
+        (Ty::Box(e), Value::Box(x)) => {
+            pending.push((std::slice::from_ref(x.as_ref()), e));
+            true
+        }
+        (Ty::Shared(e), Value::Shared(x)) => {
+            pending.push((std::slice::from_ref(x.as_ref()), e));
+            true
+        }
         (Ty::Mutex(_), Value::Mutex(_)) | (Ty::Atomic(_), Value::Atomic(_)) | (Ty::Task(_), Value::Task(_)) => true,
-        (Ty::Option(e), Value::Option(o)) => o.as_ref().is_none_or(|x| fits(p, x, e)),
+        (Ty::Option(e), Value::Option(o)) => o.as_ref().is_none_or(|x| shape(p, x, e, pending)),
         (Ty::Struct(id), Value::Struct(id2, xs)) => {
             id == id2
                 && matches!(p.types.get(id.index()), Some(TypeDef::Struct(s))
-                    if s.fields.len() == xs.len() && s.fields.iter().zip(xs).all(|(f, x)| fits(p, x, &f.ty)))
+                    if s.fields.len() == xs.len() && s.fields.iter().zip(xs).all(|(f, x)| shape(p, x, &f.ty, pending)))
         }
         _ => false,
     }

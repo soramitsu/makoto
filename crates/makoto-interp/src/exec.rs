@@ -7,6 +7,7 @@
 //! scheduler is in `sched.rs`, the intrinsics of the 0.2 profile in `builtins.rs`.
 
 mod case_values;
+mod fold;
 pub mod contract_cases;
 use crate::sched::{Sched, TaskMeta};
 use crate::spec_eval::{coerce_obligations, same_modulo_spans, spec_pattern_binds, Env, Evaluator, Memo, ResultValue, Stop};
@@ -55,6 +56,8 @@ pub(crate) enum Step<'p> {
     Loop(&'p Stmt),
     /// Execute a call: the callee's frame, which completes the call when it returns.
     Call(Box<Frame<'p>>),
+    /// Reuse this fold's active frame for a strict child of its borrowed node.
+    Descend { dst: LocalId, node: &'p Value, fuel: i128 },
     Return(Value),
     /// `Break`/`Continue` to the `While` at this depth (ch. 03 §6.2).
     Break(u32),
@@ -100,36 +103,38 @@ pub(crate) struct Pending<'p> {
 pub(crate) struct Frame<'p> {
     pub fid: FnId,
     pub f: &'p Func,
-    pub slots: Vec<Slot>,
+    pub slots: Vec<Slot<'p>>,
     /// The entry snapshot: the parameters at entry.
-    pub entry: Vec<Slot>,
+    pub entry: Vec<Slot<'p>>,
     /// The function's measure at entry, for the descent check of self-recursive calls.
     pub entry_measure: Option<Result<Vec<BigInt>, Stop>>,
     conts: Vec<Cont<'p>>,
     /// `None` for the first frame of a task.
     pub pending: Option<Pending<'p>>,
     nparams: usize,
+    /// Cached on first direct recursive call with a borrowed record.
+    foldable: Option<bool>,
     /// The task has passed the switch point before the `WithLock` at the current position.
     lock_switched: bool,
 }
 
 impl<'p> Frame<'p> {
     /// A frame for `f` on its parameter slots, positioned at the start of the body.
-    pub(crate) fn new(fid: FnId, f: &'p Func, mut slots: Vec<Slot>, entry: Vec<Slot>, pending: Option<Pending<'p>>) -> Self {
+    pub(crate) fn new(fid: FnId, f: &'p Func, mut slots: Vec<Slot<'p>>, entry: Vec<Slot<'p>>, pending: Option<Pending<'p>>) -> Self {
         let nparams = slots.len();
         slots.resize(f.locals.len(), Slot::Uninit);
         let conts = match &f.body {
             Some(body) => vec![Cont::Block { stmts: body, pc: 0 }],
             None => Vec::new(),
         };
-        Frame { fid, f, slots, entry, entry_measure: None, conts, pending, nparams, lock_switched: false }
+        Frame { fid, f, slots, entry, entry_measure: None, conts, pending, nparams, foldable: None, lock_switched: false }
     }
 }
 
 /// How one task's run segment ended.
-pub(crate) enum Event {
+pub(crate) enum Event<'p> {
     /// The task's first frame returned: its value and final parameter slots.
-    Returned(Value, Vec<Slot>),
+    Returned(Value, Vec<Slot<'p>>),
     /// The task reached a switch point (and may now be blocked).
     Switch,
 }
@@ -201,6 +206,7 @@ pub(crate) struct Machine<'p> {
     pub(crate) coverage: Option<&'p crate::ExecutionCoverage>,
     pub(crate) p: &'p Program,
     pub(crate) limits: Limits,
+    pub(crate) explicit_call_depth: bool,
     pub(crate) check: bool,
     /// Only set by the closed-test normalizer. Track successful visits to
     /// direct assertions of this entry function, keyed by Core statement site.
@@ -235,7 +241,7 @@ pub(crate) struct Machine<'p> {
 }
 
 /// Bind harness arguments to the parameters of `f`, validating their shapes.
-pub(crate) fn bind_arguments(p: &Program, f: FnId, args: &[Value], ghost_args: &[SpecValue]) -> Result<Vec<Slot>, Error> {
+pub(crate) fn bind_arguments<'p>(p: &Program, f: FnId, args: &'p [Value], ghost_args: &[SpecValue]) -> Result<Vec<Slot<'p>>, Error> {
     let func = p.fns.get(f.index()).ok_or(Error::NoSuchFunction(f))?;
     if func.intrinsic.is_some() {
         return Err(Error::BadArguments(format!("{} is an intrinsic", func.name)));
@@ -257,11 +263,15 @@ pub(crate) fn bind_arguments(p: &Program, f: FnId, args: &[Value], ghost_args: &
         if prm.mode == ParamMode::Ghost {
             slots.push(Slot::Ghost(g.next().cloned().unwrap_or(SpecValue::Unit)));
         } else {
-            let v = a.next().cloned().unwrap_or(Value::Unit);
-            if !fits(p, &v, ty) {
+            let v = a.next().unwrap_or(&Value::Unit);
+            if !fits(p, v, ty) {
                 return Err(Error::BadArguments(format!("argument {k} of {} does not fit its type", func.name)));
             }
-            slots.push(Slot::Val(v));
+            slots.push(if prm.mode == ParamMode::Ref && matches!(v, Value::Struct(..)) {
+                Slot::Borrowed(v)
+            } else {
+                Slot::Val(v.clone())
+            });
         }
     }
     Ok(slots)
@@ -454,6 +464,7 @@ impl<'p> Machine<'p> {
         Machine {
             p,
             limits,
+            explicit_call_depth: true,
             check,
             reduction: None,
             coverage,
@@ -542,7 +553,7 @@ impl<'p> Machine<'p> {
 
     /// Run function `fid` on parameter slots `params`; optionally check its `requires` at
     /// the harness entry.
-    pub(crate) fn run_function(mut self, fid: FnId, params: Vec<Slot>, check_requires: bool) -> Result<Run, Error> {
+    pub(crate) fn run_function(mut self, fid: FnId, params: Vec<Slot<'p>>, check_requires: bool) -> Result<Run, Error> {
         let f = self.p.fns.get(fid.index()).ok_or(Error::NoSuchFunction(fid))?;
         if self.check && check_requires {
             let env = Env::new(&params, Some(&params));
@@ -570,7 +581,7 @@ impl<'p> Machine<'p> {
     }
 
     /// The first frame of a task running `fid` on `slots`, with its entry snapshot.
-    pub(crate) fn enter(&mut self, fid: FnId, mut slots: Vec<Slot>, pending: Option<Pending<'p>>) -> X<Frame<'p>> {
+    pub(crate) fn enter(&mut self, fid: FnId, mut slots: Vec<Slot<'p>>, pending: Option<Pending<'p>>) -> X<Frame<'p>> {
         let p = self.p;
         let Some(f) = p.fns.get(fid.index()) else { return internal("no such function") };
         let Some(body) = &f.body else { return internal(format!("{} has no body", f.name)) };
@@ -673,8 +684,12 @@ impl<'p> Machine<'p> {
     // The driver.
 
     /// Run one task's frames until its first frame returns or it reaches a switch point.
-    pub(crate) fn run_frames(&mut self, frames: &mut Vec<Frame<'p>>) -> X<Event> {
+    pub(crate) fn run_frames(&mut self, frames: &mut Vec<Frame<'p>>) -> X<Event<'p>> {
+        // An eligible fold only calls itself and cannot yield to the scheduler.
+        // Its continuation stack therefore lives within this execution segment.
+        let mut folds = fold::Folds::default();
         loop {
+            let depth = frames.len() + folds.depth();
             let Some(fr) = frames.last_mut() else { return internal("a task without frames") };
             let step = match fr.conts.last_mut() {
                 None => return internal(format!("{} completed without Return", fr.f.name)),
@@ -703,11 +718,18 @@ impl<'p> Machine<'p> {
                 Step::Enter(b) => fr.conts.push(Cont::Block { stmts: b, pc: 0 }),
                 Step::Loop(s) => fr.conts.push(Cont::Loop { s, phase: LoopPhase::Top, first: true, previous: None }),
                 Step::Call(callee) => {
-                    if frames.len() as u32 >= self.limits.max_call_depth {
+                    if depth >= self.limits.max_call_depth as usize {
                         return Err(Abort::Limit(ResourceLimit::CallDepth(self.limits.max_call_depth)));
                     }
                     frames.push(*callee);
                 }
+                Step::Descend { dst, node, fuel } => {
+                    if self.explicit_call_depth && depth >= self.limits.max_call_depth as usize {
+                        return Err(Abort::Limit(ResourceLimit::CallDepth(self.limits.max_call_depth)));
+                    }
+                    folds.descend(fr, dst, node, fuel)?;
+                }
+                Step::Return(v) if folds.depth() != 0 => folds.resume(fr, v)?,
                 Step::Return(v) => {
                     let Some(mut done) = frames.pop() else { return internal("no frame to return from") };
                     done.slots.truncate(done.nparams);
@@ -865,7 +887,7 @@ impl<'p> Machine<'p> {
     }
 
     /// Transfer between whole slots without materializing a private aggregate until a write.
-    fn operand_slot(&mut self, fr: &mut Frame, o: &Operand) -> X<Slot> {
+    fn operand_slot(&mut self, fr: &mut Frame<'p>, o: &Operand) -> X<Slot<'p>> {
         let (Operand::Copy(l) | Operand::Move(l)) = o else {
             return self.operand(fr, o).map(Slot::Val);
         };
@@ -912,7 +934,10 @@ impl<'p> Machine<'p> {
     }
 
     pub(crate) fn borrow_place<'a>(fr: &'a Frame, pl: &Place) -> X<PlaceRef<'a>> {
-        let mut v = Self::slot_value(fr, pl.local)?;
+        Self::project(fr, pl, Self::slot_value(fr, pl.local)?)
+    }
+
+    fn project<'a>(fr: &Frame, pl: &Place, mut v: &'a Value) -> X<PlaceRef<'a>> {
         let mut proj = pl.proj.iter();
         while let Some(pr) = proj.next() {
             v = match (pr, v) {
@@ -1032,7 +1057,7 @@ impl<'p> Machine<'p> {
         }
     }
 
-    fn rvalue(&mut self, fr: &mut Frame<'p>, s: &Stmt, dst: LocalId, rv: &Rvalue) -> X<Slot> {
+    fn rvalue(&mut self, fr: &mut Frame<'p>, s: &Stmt, dst: LocalId, rv: &Rvalue) -> X<Slot<'p>> {
         match rv {
             Rvalue::Use(o) => return self.operand_slot(fr, o),
             Rvalue::Coerce(o) => {
@@ -1442,8 +1467,8 @@ impl<'p> Machine<'p> {
     }
 
     /// Evaluate ghost arguments at a call (specification expressions in the caller's state).
-    fn ghost_values(&mut self, fr: &Frame<'p>, s: &Stmt, ghost_args: &[Spec]) -> Vec<Slot> {
-        let mut ghost_vals: Vec<Slot> = Vec::with_capacity(ghost_args.len());
+    fn ghost_values(&mut self, fr: &Frame<'p>, s: &Stmt, ghost_args: &[Spec]) -> Vec<Slot<'p>> {
+        let mut ghost_vals: Vec<Slot<'p>> = Vec::with_capacity(ghost_args.len());
         for g in ghost_args {
             ghost_vals.push(if self.check {
                 let env = Env::new(&fr.slots, Some(&fr.entry));
@@ -1471,8 +1496,8 @@ impl<'p> Machine<'p> {
         target: &'p Func,
         first: usize,
         args: &'p [Arg],
-        ghost_vals: Vec<Slot>,
-        params: &mut Vec<Slot>,
+        ghost_vals: Vec<Slot<'p>>,
+        params: &mut Vec<Slot<'p>>,
         pending: &mut Pending<'p>,
     ) -> X<()> {
         let (mut a, mut g) = (args.iter(), ghost_vals.into_iter());
@@ -1499,7 +1524,15 @@ impl<'p> Machine<'p> {
                             None => return internal(format!("{}: local #{} has no executable value", fr.f.name, pl.local.0)),
                         }
                     }
-                    Some(Arg::Shared(pl)) => Slot::Val(Self::read_place(fr, pl)?),
+                    Some(Arg::Shared(pl)) => match fr.slots.get(pl.local.index()) {
+                        // A subloan of an external record remains valid for the entire run.
+                        // In particular a recursive call can borrow an owned child in O(1).
+                        Some(Slot::Borrowed(root)) => match Self::project(fr, pl, root)? {
+                            PlaceRef::Whole(value @ Value::Struct(..)) => Slot::Borrowed(value),
+                            other => Slot::Val(other.to_value()),
+                        },
+                        _ => Slot::Val(Self::read_place(fr, pl)?),
+                    },
                     Some(Arg::Mut(pl)) => {
                         if pl.proj.is_empty() {
                             // Validation makes this root exclusive for the duration of the call.
@@ -1521,7 +1554,7 @@ impl<'p> Machine<'p> {
 
     /// Finish a call in the caller: release scratch, write back `&mut` referents, release a
     /// lock, store the result.
-    pub(crate) fn complete_call(&mut self, fr: &mut Frame<'p>, pending: Pending<'p>, v: Value, mut finals: Vec<Slot>) -> X<()> {
+    pub(crate) fn complete_call(&mut self, fr: &mut Frame<'p>, pending: Pending<'p>, v: Value, mut finals: Vec<Slot<'p>>) -> X<()> {
         self.workspace_bytes -= pending.scratch;
         if let Some(cell) = pending.lock {
             let Some(content) = finals.first_mut().and_then(Slot::take_value) else {
@@ -1564,7 +1597,7 @@ impl<'p> Machine<'p> {
         // Ghost arguments are specification expressions evaluated at the call.
         let ghost_vals = self.ghost_values(fr, s, ghost_args);
         // Evaluate value arguments and acquire loans in source order.
-        let mut params: Vec<Slot> = Vec::with_capacity(target.params.len());
+        let mut params: Vec<Slot<'p>> = Vec::with_capacity(target.params.len());
         let mut pending = Pending { dst, writeback: Vec::new(), scratch: 0, lock: None };
         self.bind_args(fr, target, 0, args, ghost_vals, &mut params, &mut pending)?;
         if self.check {
@@ -1597,6 +1630,15 @@ impl<'p> Machine<'p> {
                     Ok(Step::Switch)
                 }
             };
+        }
+        // The normal binder and checks above still run for every child.
+        // Only the allocation of the child frame is elided.
+        if *fid == fr.fid && matches!(fr.slots.first(), Some(Slot::Borrowed(_)))
+            && *fr.foldable.get_or_insert_with(|| fold::eligible(*fid, target))
+        {
+            let (Some(dst), [Slot::Borrowed(node), Slot::Val(Value::Int(fuel, IntTy::U64))]) =
+                (dst, params.as_slice()) else { return internal("invalid fold arguments") };
+            return Ok(Step::Descend { dst, node, fuel: *fuel });
         }
         let frame = self.enter(*fid, params, Some(pending))?;
         Ok(Step::Call(Box::new(frame)))
@@ -1973,7 +2015,7 @@ impl<'p> Machine<'p> {
         checks.push(CheckRecord { id: id(1), span: ex.span, verdict: v });
 
         // (2) Each `requires` clause at the entry tuple.
-        let entry: Vec<Slot> = stated.iter().map(|(b, _)| Slot::Ghost(b.clone())).collect();
+        let entry: Vec<Slot<'p>> = stated.iter().map(|(b, _)| Slot::Ghost(b.clone())).collect();
         let env = Env::new(&entry, Some(&entry));
         for (k, c) in f.requires.iter().enumerate() {
             let n = k as u32 + 2;
@@ -1984,7 +2026,7 @@ impl<'p> Machine<'p> {
 
         // (3) The conjunction of the `ensures` clauses at the entry tuple and stated outcome:
         // true for `==`, false for `!=`.
-        let fin: Vec<Slot> = stated
+        let fin: Vec<Slot<'p>> = stated
             .iter()
             .map(|(b, a)| Slot::Ghost(a.clone().unwrap_or_else(|| b.clone())))
             .collect();
@@ -2049,9 +2091,9 @@ impl<'p> Machine<'p> {
 impl<'p> Frame<'p> {
     /// A frame with the given slots and no continuation, for unit tests of single
     /// statements.
-    pub(crate) fn bare(fid: FnId, f: &'p Func, slots: Vec<Slot>, entry: Vec<Slot>) -> Self {
+    pub(crate) fn bare(fid: FnId, f: &'p Func, slots: Vec<Slot<'p>>, entry: Vec<Slot<'p>>) -> Self {
         let nparams = f.params.len();
-        Frame { fid, f, slots, entry, entry_measure: None, conts: Vec::new(), pending: None, nparams, lock_switched: false }
+        Frame { fid, f, slots, entry, entry_measure: None, conts: Vec::new(), pending: None, nparams, foldable: None, lock_switched: false }
     }
 }
 

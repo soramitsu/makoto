@@ -49,7 +49,7 @@ fn widths(nodes: usize, edges: usize) -> bool {
 }
 
 impl Graph {
-    fn valid(&self, node_width: usize, edge_width: usize) -> bool {
+    pub(crate) fn valid(&self, node_width: usize, edge_width: usize) -> bool {
         let n = self.nodes.len();
         self.root < n
             && n <= MAX_LEN
@@ -69,6 +69,10 @@ impl Graph {
         if self.nodes.len() <= 16 {
             return Cow::Borrowed(self);
         }
+        self.compact(hops)
+    }
+
+    pub(crate) fn compact(&self, hops: usize) -> Cow<'_, Self> {
         let mut distance = vec![usize::MAX; self.nodes.len()];
         distance[self.root] = 0;
         for d in 0..hops {

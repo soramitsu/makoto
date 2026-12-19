@@ -55,7 +55,7 @@ pub(super) fn train(t: &Training<'_>, hops: usize) -> Result<Structured, String>
     let mut fit = Structured::new(t, data.arguments, data.input_digest)?;
     // In automatic mode compare against ordinary one-hop reductions under
     // the same per-row error budget and native benchmark workload.
-    if t.structure == Structure::Auto {
+    if t.structure == Structure::Auto && !matches!(t.hidden, HiddenWidth::Fixed(_)) {
         let rows = data
             .rows
             .iter()
@@ -104,40 +104,61 @@ pub(super) fn train(t: &Training<'_>, hops: usize) -> Result<Structured, String>
             )?;
         }
     }
-    // Bound the search, then score all graphs, including those held out.
-    let indices = super::super::data::benchmark_indices(graphs.len(), 512);
-    let sampled: Vec<_> = indices
-        .map(|i| (graphs[i].clone(), fit.labels[i]))
-        .collect();
-    let (xs, ys): (Vec<_>, Vec<_>) = sampled.into_iter().unzip();
-    for model in graph::fit(&xs, &ys, t.output, hops)? {
-        let predictions = graphs
-            .iter()
-            .map(|g| model.predict(g, t.output))
-            .collect::<Option<Vec<_>>>()
-            .ok_or("invalid graph network prediction")?;
-        let code = graph_emit::emit(&model, &t.args, &t.prefix, teacher)?;
-        let layers = model
-            .layers
-            .iter()
-            .map(|l| json!({"own":l.own,"incoming":l.incoming,"bias":l.bias}))
-            .collect::<Vec<_>>();
-        let params = json!({"architecture":if t.structure==Structure::Auto {"auto"} else {"gnn"},
-            "encoder":"graph","family":"gnn","hops":layers.len(),"max_hops":hops,
+    if t.hidden.scalar() {
+        // Bound the search, then score all graphs, including those held out.
+        let indices = super::super::data::benchmark_indices(graphs.len(), 512);
+        let sampled: Vec<_> = indices
+            .map(|i| (graphs[i].clone(), fit.labels[i]))
+            .collect();
+        let (xs, ys): (Vec<_>, Vec<_>) = sampled.into_iter().unzip();
+        for model in graph::fit(&xs, &ys, t.output, hops)? {
+            let predictions = graphs
+                .iter()
+                .map(|g| model.predict(g, t.output))
+                .collect::<Option<Vec<_>>>()
+                .ok_or("invalid graph network prediction")?;
+            let code = graph_emit::emit(&model, &t.args, &t.prefix, teacher)?;
+            let layers = model
+                .layers
+                .iter()
+                .map(|l| json!({"own":l.own,"incoming":l.incoming,"bias":l.bias}))
+                .collect::<Vec<_>>();
+            let params = json!({"architecture":if t.structure==Structure::Auto {"auto"} else {"gnn"},
+            "encoder":"graph","family":"gnn","hidden_width":1,"hops":layers.len(),"max_hops":hops,
             "layers":layers,"readout":parameters(&model.readout_model()),"training_rows":xs.len(),
             "aggregation":"incoming_sum","activation":"clamp_u8"});
-        let small = if model.layers.len() == 2 && graph_emit::final_state_only(&model) {
-            // The scalar model is the identity node projection without edge attributes.
-            let projected = makoto_learn::feature_graph::Network {
-                node_weights: vec![1],
-                edge_weights: vec![],
-                layers: model.layers.clone(),
+            let alternative = if model.layers.len() >= 2 && graph_emit::final_state_only(&model) {
+                // The scalar model is the identity node projection without edge attributes.
+                let projected = makoto_learn::feature_graph::Network {
+                    node_weights: vec![1],
+                    edge_weights: vec![],
+                    layers: model.layers.clone(),
+                };
+                feature_emit::alternative(&projected, &t.args, &t.prefix, teacher)?
+            } else {
+                None
             };
-            feature_emit::small_graphs(&projected, &t.args, &t.prefix, teacher)?
-        } else {
-            None
-        };
-        fit.propose(params, model.layers.len(), predictions, code, None, small)?;
+            fit.propose(
+                params,
+                model.layers.len(),
+                predictions,
+                code,
+                None,
+                alternative,
+            )?;
+        }
+    }
+    if t.hidden.widths(&fit).next().is_some() {
+        let attributed = graphs
+            .into_iter()
+            .map(|g| makoto_learn::feature_graph::Graph {
+                nodes: g.nodes.into_iter().map(|v| vec![v]).collect(),
+                edges: g.edges,
+                edge_features: vec![],
+                root: g.root,
+            })
+            .collect::<Vec<_>>();
+        hidden::propose(t, &mut fit, &attributed, 1, 0, hops)?;
     }
     Ok(fit)
 }

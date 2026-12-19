@@ -57,9 +57,33 @@ space and additional memory proportional to the current depth.
 
 This optimization applies to the checked and release C backends. It
 covers direct folds over borrowed records with scalar locals, a `u64`
-counter and no loops or calls to other functions. The interpreter retains
-its default limit of 2,000 active calls. Training still has JSON nesting
-and subtree observation limits.
+counter and no loops or calls to other functions. Training still has
+JSON nesting and subtree observation limits.
+
+## Benchmark the interpreter
+
+Use the fitted package from the commands above to measure both functions.
+
+```sh
+MAKOTO_TREE_PACKAGE="$out/fold" cargo test --release --locked \
+  -p makoto-interp --lib benchmark_tree_inference -- --ignored --nocapture
+```
+
+The [interpreter](../../crates/makoto-interp/NOTES.md) borrows each
+subtree and saves the pending scalar values and return position on the
+heap. An eligible direct child call reuses the current interpreter frame.
+The default step budget still applies. Explicit `with_limits` settings
+count logical calls including child folds. The interpreter still checks
+decreasing measures and contracts.
+
+The [benchmark](../../crates/makoto-interp/src/exec/fold/tests.rs) runs
+the statement engine directly on a worker with a 128 KiB stack. It checks
+the deepest leaf on chains of 64, 2,048 and 262,144 levels and times five
+runs after one warm-up. The timings include validation and contract checks.
+The teacher and learned helper have different internal postconditions.
+Use `makoto_interp::TreeInput` to own a deep argument in Rust so its
+destruction is iterative too. Cloning an entire nested `Value` can still
+consume stack space proportional to its depth.
 
 ## Benchmark unseen shapes
 

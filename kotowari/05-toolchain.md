@@ -73,7 +73,7 @@ and produces an Ofuda.
 | `kamotsu generate --check` | rerun the pinned generator and compare every output with the package sources | yes |
 | `kamotsu generate --inputs-digest` | print the raw SHA-256 pin for the declared input tree | yes |
 | `kamotsu check` | verify the linked program through the compiler, including static checks and proof replay | yes |
-| `kamotsu learn --item M::F --as M::G (--max-error N \| --keys FILE) [--architecture FAMILY] [--hops N] [--samples N \| --inputs FILE] [--optimize OBJECTIVE] [--selection native\|static] [--out DIR]` | select a model, check the new body against the sealed specification and write a separate source package with a fit report ([examples and limits](../docs/learn.md)) | yes |
+| `kamotsu learn --item M::F --as M::G (--max-error N \| --keys FILE) [--architecture FAMILY] [--hops N] [--hidden-width auto\|N] [--samples N \| --inputs FILE] [--optimize OBJECTIVE] [--selection native\|static] [--out DIR]` | select a model, check the new body against the sealed specification and write a separate source package with a fit report ([examples and limits](../docs/learn.md)) | yes |
 | `kamotsu prove [--item <path>]` | produce and replay evidence with the selected proof profile, update the lock and report open obligations. With `--item`, only that item's lock entries are updated | yes |
 | `kamotsu prove --export <dir>` | write open obligations as AI-protocol requests (ch. 04 §8) | yes |
 | `kamotsu prove --report <file>` | also write a proof report in the provisional format of ch. 07 §4.1 | yes |
@@ -824,6 +824,27 @@ to standard error, including with `--message-format json`. Link the C translatio
 shared library with the host toolchain. This output mode is separate from source-library
 release certification. A native refinement claim must identify the linked image used by
 its machine proof.
+
+For a 64-bit Rust host, `makotoc emit-c --release --library-json --inline-rust PACKAGE`
+also emits a `rust_inline` object. Each key is a C symbol. Its value is a
+self-contained Rust source string with an inlinable function of that name.
+A host can include individual definitions in a private module and keep the C
+exports for other functions. Check for each required key when regenerating.
+An absent key means that this lowering does not support the definition.
+
+The entry must have no preconditions. The supported subset includes integers
+and booleans, mutable scalar outputs, shared byte slices, local scalar arrays,
+branches, loops and calls to supported helpers. Helpers are local to the
+entry. Recursive and effectful functions are omitted. A recognized unsigned
+byte comparison also provides `ordering_SYMBOL`, which returns Rust's
+`core::cmp::Ordering` directly. The original entry returns its usual rank
+in 0 through 2. Checked mode has no inline output.
+
+The compiler replays the same source obligations before emitting either
+language. Release lowering relies on those obligations for checked arithmetic
+and uses Rust's checked slice indexing. The inline emitter, Rust compiler
+and host binding are trusted at stage S0. The source receipt does not
+certify a downstream Rust binary.
 
 Public symbols include the package, module and function names. Package and module
 lengths delimit the components. Packages containing a hyphen use a separate hexadecimal
@@ -1765,6 +1786,15 @@ The emitter is kept small enough to inspect, and obeys:
   element in source order, checks both extents, then resumes the original loop at
   the first group with a difference. Wider integer comparisons that return a
   constant on mismatch can return that constant as soon as a group differs.
+- **Lexicographic byte order.** A 0.1 release C library can use C11 `memcmp`
+  for a pure function over two shared byte slices. The emitter matches the
+  complete Core body, including a zero-based unit stride, both length guards,
+  the first lesser or greater byte returning 0 or 2, and a length tie-break
+  returning 1 for equality. It uses only the sign of the comparison and reads
+  only within the shorter length. Through 16 bytes, fixed-size reads of
+  the first and last bytes cover that span. Any overlap has already compared equal before
+  the second read. An empty span needs no data pointer. Checked builds and
+  standalone executables retain the source loop.
 - **Integer searches.** A unit-stride loop over a shared byte slice that returns
   its cursor when a byte equals a literal or immutable byte parameter can skip groups
   of 16 or 64 bytes. This applies with the test immediately before or after the cursor
@@ -2067,6 +2097,11 @@ back-end conformance tests.
   specification recursion depth are bounded by published defaults (10,000,000 steps, depth
   2,000, 64 MiB of output, 2,000,000 evaluation steps per check, specification depth 1,000);
   exhausting one is a *resource limit* outcome, distinct from a fault and from a verdict.
+  By default, the interpreter reuses the active frame for eligible direct
+  child calls in a borrowed tree fold. Suspended calls use heap storage
+  and still consume the step budget. Passing explicit limits through
+  `Interpreter::with_limits`, including `Limits::default()`, counts each
+  logical child call toward the supplied depth bound.
 - `#[test] fn name() { … }` marks a parameterless exec function as a test.
 - Each spec `example` is run: each reference argument is initialized in separate harness
   storage from the supplied value, the function is executed, and its actual outcome —

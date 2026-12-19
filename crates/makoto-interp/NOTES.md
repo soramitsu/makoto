@@ -20,9 +20,54 @@ Value, SpecValue, to_exec, fits, FaultClass, Limits, Verdict, CheckRecord, Domai
 ```
 
 Output is buffered during a run and written to the sink when the run ends (it is also in
-`Run::output`). Every run executes on a dedicated thread with a 1 GiB stack (virtual), so
-deep Core recursion and recursive spec functions are bounded only by `Limits`
-(`max_call_depth` 2000, `max_spec_depth` 1000 by default), never by the host stack.
+`Run::output`). Public runs use a dedicated thread with 1 GiB of virtual stack.
+The statement machine stores its frames on the heap. Ordinary calls are limited
+to 2,000 frames by default. Recursive specification evaluation has a separate
+default depth limit of 1,000.
+
+### Borrowed tree inference
+
+For a deeply nested `Value::Struct`, put the assembled value in a `TreeInput`
+so Rust can release its owned fields iteratively. Pass a shared reference for
+each inference. For example, with a checked program, the ID of `tree::score`
+and a tree assembled from the leaves upwards, run
+
+```rust
+let input = makoto_interp::TreeInput::new(root);
+let interpreter = makoto_interp::Interpreter::new(&program)?;
+let result = interpreter.run_function(
+    score_id, std::slice::from_ref(input.value()), &[], &mut std::io::sink(),
+)?;
+```
+
+Shape validation visits boxed children on a work list. The interpreter
+borrows each child directly from the root and saves the caller's scalar
+locals until its child returns. This applies to pure loop-free folds over
+a borrowed record with a `u64` counter, direct child calls through
+`Option<Box<Node>>`, a scalar result, and boolean or up to 64-bit integer
+locals. The [tree example](../../examples/learn-fold/README.md) uses this form.
+The statement budget, termination checks and postconditions apply at every
+node. With the default interpreter, direct child calls reuse one active
+frame. Calling `with_limits` makes the supplied call-depth budget count
+every logical call, including folded calls. Ordinary Rust cloning and
+destruction of a bare `Value`, converting an entire tree to a specification
+value, recursive specification functions and JSON parsing retain their
+own stack and input limits. Field selectors and comparisons with `None`
+read only the required value or tag.
+
+The [release benchmark](src/exec/fold/tests.rs) runs the actual statement
+engine on a worker with a 128 KiB stack. It checks the final nonzero leaf
+of alternating chains with 64, 2,048 and 262,144 levels. It reports the median
+of five runs per size after one warm-up. Timings include argument validation,
+evaluation and dynamic contract checking. They exclude front-end work and
+tree construction. To also time a fitted `tree::preview`, export
+`MAKOTO_TREE_PACKAGE` with its absolute package path first.
+
+```sh
+cargo test --locked --offline --release -p makoto-interp --lib benchmark_tree_inference -- --ignored --nocapture
+```
+
+### Specification evaluation
 
 Within a run, the interpreter keeps the last successful evaluation of each recursive
 specification function. This lets loop invariants reuse the previous prefix of a checksum

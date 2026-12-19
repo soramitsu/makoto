@@ -178,27 +178,37 @@ pub(super) fn train(t: &Training<'_>, c: Channels, hops: usize) -> Result<Struct
     let arguments = graphs.iter().map(|g| c.arguments(g)).collect();
     let mut fit = Structured::new(t, arguments, dynamic::input_digest(&rows))?;
     let teacher = &t.program.func(t.teacher).name.name;
-    for model in feature_graph::fit(&graphs, &fit.labels, c.nodes, c.edges, hops)? {
-        let predictions = graphs
-            .iter()
-            .map(|g| model.predict(g).map(i64::from))
-            .collect::<Option<Vec<_>>>()
-            .ok_or("invalid feature network prediction")?;
-        let code = feature_emit::emit(&model, &t.args, &t.prefix, teacher)?;
-        let layers = model
-            .layers
-            .iter()
-            .map(|l| json!({"own":l.own,"incoming":l.incoming,"bias":l.bias}))
-            .collect::<Vec<_>>();
-        let params = json!({
-            "architecture":if t.structure==Structure::Auto{"auto"}else{"gnn"},
-            "encoder":"feature-graph","family":"gnn","hops":layers.len(),"max_hops":hops,
-            "layers":layers,"node_channels":c.nodes,"edge_channels":c.edges,
-            "node_weights":model.node_weights,"edge_weights":model.edge_weights,
-            "training_rows":graphs.len(),"aggregation":"incoming_sum","activation":"clamp_u8"
-        });
-        let small = feature_emit::small_graphs(&model, &t.args, &t.prefix, teacher)?;
-        fit.propose(params, model.layers.len(), predictions, code, None, small)?;
+    if t.hidden.scalar() {
+        for model in feature_graph::fit(&graphs, &fit.labels, c.nodes, c.edges, hops)? {
+            let predictions = graphs
+                .iter()
+                .map(|g| model.predict(g).map(i64::from))
+                .collect::<Option<Vec<_>>>()
+                .ok_or("invalid feature network prediction")?;
+            let code = feature_emit::emit(&model, &t.args, &t.prefix, teacher)?;
+            let layers = model
+                .layers
+                .iter()
+                .map(|l| json!({"own":l.own,"incoming":l.incoming,"bias":l.bias}))
+                .collect::<Vec<_>>();
+            let params = json!({
+                "architecture":if t.structure==Structure::Auto{"auto"}else{"gnn"},
+                "encoder":"feature-graph","hidden_width":1,"family":"gnn","hops":layers.len(),"max_hops":hops,
+                "layers":layers,"node_channels":c.nodes,"edge_channels":c.edges,
+                "node_weights":model.node_weights,"edge_weights":model.edge_weights,
+                "training_rows":graphs.len(),"aggregation":"incoming_sum","activation":"clamp_u8"
+            });
+            let alternative = feature_emit::alternative(&model, &t.args, &t.prefix, teacher)?;
+            fit.propose(
+                params,
+                model.layers.len(),
+                predictions,
+                code,
+                None,
+                alternative,
+            )?;
+        }
     }
+    hidden::propose(t, &mut fit, &graphs, c.nodes, c.edges, hops)?;
     Ok(fit)
 }

@@ -5,7 +5,7 @@
 //! makotoc [--message-format human|json] check        [<package dir>]
 //! makotoc [--message-format human|json] emit-core    [--pretty] [<package dir>]
 //! makotoc emit-metal --release --item module::name [--device-function] [--library-json] [<package dir>]
-//! makotoc [--message-format human|json] emit-c       [--release] [--tune portable|arm64|metal] [--library|--library-json [--kernels]|--header] [<package dir>]
+//! makotoc [--message-format human|json] emit-c       [--release] [--tune portable|arm64|metal] [--library|--library-json [--kernels] [--inline-rust]|--header] [<package dir>]
 //! makotoc [--message-format human|json] obligations  [<package dir>]
 //! makotoc [--message-format human|json] run          [<package dir>]
 //! ```
@@ -47,6 +47,7 @@ commands:
   emit-c --library-json [--release]  print a JSON object with source and header from one proof replay
   emit-c --release --tune portable|arm64|metal  select instruction scheduling
   emit-c --release --library-json --kernels  include available ARM64 and Metal SHA-256 helpers
+  emit-c --release --library-json --inline-rust  include inlinable Rust for eligible scalar and byte functions
   obligations           list every obligation in goal order (Ukehi)
   run                   prove the package and execute it in the reference interpreter
 ";
@@ -127,7 +128,7 @@ fn real_main(args: Vec<String>) -> i32 {
     let allowed: &[&str] = match command.as_str() {
         "emit-core" => &["--pretty"],
         "emit-metal" => &["--release", "--device-function", "--library-json", "--unroll", "--profile-generate", "--schedule-arithmetic", "--mixed-rotations"],
-        "emit-c" => &["--release", "--library", "--header", "--library-json", "--kernels"],
+        "emit-c" => &["--release", "--library", "--header", "--library-json", "--kernels", "--inline-rust"],
         "check" | "obligations" | "run" => &[],
         other => return usage(&format!("unknown command `{other}`")),
     };
@@ -148,6 +149,10 @@ fn real_main(args: Vec<String>) -> i32 {
     }
     let library_pair = flags.iter().any(|f| f == "--library-json");
     let kernels = flags.iter().any(|f| f == "--kernels");
+    let inline_rust = flags.iter().any(|f| f == "--inline-rust");
+    if inline_rust && !(library_pair && flags.iter().any(|f| f == "--release")) {
+        return usage("--inline-rust requires emit-c --release --library-json");
+    }
     if kernels && !(library_pair && flags.iter().any(|f| f == "--release")) {
         return usage("--kernels requires emit-c --release --library-json");
     }
@@ -190,12 +195,18 @@ fn real_main(args: Vec<String>) -> i32 {
             let header = flags.iter().any(|f| f == "--header");
             if header && mode == Mode::Release { return usage("a C header has no execution mode"); }
             let library = flags.iter().any(|f| f == "--library");
-            let emission = if kernels {
+            let emission = if kernels || inline_rust {
                 kamotsu::native::emit_library_bundle(&verified, mode, tune.unwrap_or(Tune::Portable))
-                    .map(|bundle| json!({
-                        "source": bundle.source, "header": bundle.header,
-                        "sha256_kernels": { "arm64": bundle.arm64, "metal": bundle.metal },
-                    }).to_string() + "\n")
+                    .map(|bundle| {
+                        let mut result = json!({ "source": bundle.source, "header": bundle.header });
+                        if kernels {
+                            result["sha256_kernels"] = json!({ "arm64": bundle.arm64, "metal": bundle.metal });
+                        }
+                        if inline_rust {
+                            result["rust_inline"] = json!(bundle.rust_inline);
+                        }
+                        result.to_string() + "\n"
+                    })
             } else if library_pair || (library && tune.is_some()) {
                 kamotsu::native::emit_library_pair_tuned(&verified, mode, tune.unwrap_or(Tune::Portable))
                     .map(|(source, header)| if library_pair {

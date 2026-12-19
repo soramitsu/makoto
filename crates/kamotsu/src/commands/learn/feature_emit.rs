@@ -13,19 +13,35 @@ pub(super) fn emit(
     p: &str,
     teacher: &str,
 ) -> Result<String, String> {
-    render(model, names, p, teacher, false)
+    render(model, names, p, teacher, Strategy::Standard)
 }
 
-pub(super) fn small_graphs(
+#[derive(Clone, Copy, PartialEq)]
+enum Strategy {
+    Standard,
+    Gather,
+    Propagate,
+}
+
+pub(super) fn alternative(
     model: &Network,
     names: &[&str],
     p: &str,
     teacher: &str,
-) -> Result<Option<String>, String> {
-    if model.layers.len() != 2 || model.layers[1].own != 0 {
+) -> Result<Option<(&'static str, String)>, String> {
+    let n = model.layers.len();
+    let (name, strategy) = if n == 2 && model.layers[1].own == 0 {
+        ("small-graph-gather", Strategy::Gather)
+    } else if n > 2
+        && model.layers[..n - 1]
+            .iter()
+            .all(|l| l.own == 0 && l.incoming == 1 && l.bias == 0)
+    {
+        ("saturating-scatter", Strategy::Propagate)
+    } else {
         return Ok(None);
-    }
-    render(model, names, p, teacher, true).map(Some)
+    };
+    Ok(Some((name, render(model, names, p, teacher, strategy)?)))
 }
 
 fn render(
@@ -33,8 +49,9 @@ fn render(
     names: &[&str],
     p: &str,
     teacher: &str,
-    tiny: bool,
+    strategy: Strategy,
 ) -> Result<String, String> {
+    let tiny = strategy == Strategy::Gather;
     let nodes = model.node_weights.len();
     let edges = model.edge_weights.len();
     if !(1..=MAX_CHANNELS).contains(&nodes)
@@ -79,14 +96,20 @@ fn render(
         p,
         fallback,
     };
+    if strategy == Strategy::Propagate {
+        // The first sum discards every initial state on an empty edge
+        // list. Expose the final bias directly for contract replay.
+        let y = model.layers.last().unwrap().bias.clamp(0, 255);
+        writeln!(code, "if {src}.len() == 0 {{ return {y}u8; }}").unwrap();
+    }
     if tiny {
         writeln!(code, "if {src}.len() <= 16 {{").unwrap();
-        graph.gather(&mut code, true);
+        graph.gather(&mut code, Strategy::Gather);
         writeln!(code, "}} else {{").unwrap();
     }
     if model.layers.len() > 1 {
         writeln!(code, "if {base}.len() <= 64 {{").unwrap();
-        graph.pass(&mut code, 64);
+        graph.pass(&mut code, 64, strategy);
         writeln!(code, "}} else {{").unwrap();
         // An isolated root receives zero in every round. The composition
         // of clamped scalar affine maps is monotone (either direction),
@@ -101,10 +124,10 @@ fn render(
         if y == isolated(255) {
             isolated_probe(&mut code, [base, src, dst, root], p, &graph.fallback, y);
         }
-        graph.pass(&mut code, 4096);
+        graph.pass(&mut code, 4096, strategy);
         writeln!(code, "}}").unwrap();
     } else {
-        graph.pass(&mut code, 4096);
+        graph.pass(&mut code, 4096, strategy);
     }
     if tiny {
         code.push('}');
@@ -181,7 +204,63 @@ impl Columns<'_> {
         activation(code, layer, &own, &format!("{}sums[{index}]", self.p), name)
     }
 
-    fn pass(&self, code: &mut String, capacity: usize) {
+    // For pure incoming sums all messages are nonnegative. Saturating
+    // after each addition therefore gives the exact next byte state.
+    // Alternate two byte buffers and skip the per-vertex update pass.
+    fn propagate(&self, code: &mut String, capacity: usize) {
+        let (p, src, dst, base, fallback) = (self.p, self.src, self.dst, self.x[0], &self.fallback);
+        for k in 0..self.model.layers.len() - 1 {
+            let i = format!("{p}i{k}");
+            let u = format!("{p}u{k}");
+            let v = format!("{p}v{k}");
+            let target = format!("{p}pass{}", k % 2);
+            let declare = if k < 2 { "let mut " } else { "" };
+            writeln!(
+                code,
+                "
+                {declare}{target} = [0u8; {capacity}];
+                let mut {i}: usize = 0;
+                while {i} < {src}.len()
+                    invariant {i} <= {src}.len()
+                    decreases {src}.len() - {i}
+                {{
+                    let {u} = {src}[{i}] as usize;
+                    let {v} = {dst}[{i}] as usize;
+                    if {u} >= {base}.len() || {v} >= {base}.len() {{ {fallback} }}"
+            )
+            .unwrap();
+            let prior = if k == 0 {
+                self.state(code, 0, &u, &format!("{p}initial"))
+            } else {
+                format!("{p}pass{}[{u}]", (k - 1) % 2)
+            };
+            let message = project(
+                code,
+                self.features,
+                &self.model.edge_weights,
+                &i,
+                Some(prior),
+                &format!("{p}edge{k}"),
+            );
+            let sum = format!("{p}sum{k}");
+            writeln!(
+                code,
+                "
+                    let {sum} = ({target}[{v}] as u16) + ({message} as u16);
+                    {target}[{v}] = if {sum} > 255 {{ 255u8 }} else {{ {sum} as u8 }};
+                    {i} = {i} + 1;
+                }}"
+            )
+            .unwrap();
+        }
+        self.gather(code, Strategy::Propagate);
+    }
+
+    fn pass(&self, code: &mut String, capacity: usize, strategy: Strategy) {
+        if strategy == Strategy::Propagate {
+            self.propagate(code, capacity);
+            return;
+        }
         let (p, src, dst, base, fallback) = (self.p, self.src, self.dst, self.x[0], &self.fallback);
         let n = self.model.layers.len();
         if n > 1 {
@@ -258,7 +337,7 @@ impl Columns<'_> {
             .unwrap();
         }
 
-        self.gather(code, false);
+        self.gather(code, Strategy::Standard);
     }
 
     // On short edge lists, gathering a sender's neighborhood on demand
@@ -311,7 +390,8 @@ impl Columns<'_> {
         activation(code, layer, &own, &sum, name)
     }
 
-    fn gather(&self, code: &mut String, tiny: bool) {
+    fn gather(&self, code: &mut String, strategy: Strategy) {
+        let tiny = strategy == Strategy::Gather;
         let (p, src, dst, root, base, fallback) = (
             self.p,
             self.src,
@@ -327,6 +407,8 @@ impl Columns<'_> {
         let prior = |code: &mut String, index: &str, name: &str| {
             if tiny {
                 self.sender(code, index, name)
+            } else if strategy == Strategy::Propagate {
+                format!("{p}pass{}[{index}]", (n - 2) % 2)
             } else if n == 1 {
                 self.state(code, 0, index, name)
             } else {
@@ -427,7 +509,9 @@ mod tests {
         let names = node_names.iter().map(String::as_str).collect::<Vec<_>>();
         let params = params.join(", ");
         let standard = emit(network, &names, "learn", "fallback").unwrap();
-        let variant = small_graphs(network, &names, "learn", "fallback").unwrap();
+        let variant = alternative(network, &names, "learn", "fallback")
+            .unwrap()
+            .map(|(_, code)| code);
         for body in std::iter::once(standard).chain(variant) {
             let source = format!(
                 "fn fallback({params}) -> u8 {{ 239 }}
@@ -478,6 +562,42 @@ mod tests {
                 args[0] = Value::Array(vec![Value::int(0, IntTy::U8); g.nodes.len() + 1]);
                 check(&args, 239);
             }
+        }
+    }
+
+    #[test]
+    fn saturating_scatter_keeps_previous_round_and_clips_before_offsets() {
+        let graphs = [4, 65].map(|n| {
+            let mut edges = vec![[0, 1]; 17];
+            edges.extend([[1, 1], [1, 2], [2, 3], [3, 0], [0, 3]]);
+            Graph {
+                nodes: (0..n).map(|i| vec![60, i as u8]).collect(),
+                edge_features: (0..edges.len()).map(|i| vec![i as u8, 28]).collect(),
+                edges,
+                root: 3,
+            }
+        });
+        let pass = Layer {
+            own: 0,
+            incoming: 1,
+            bias: 0,
+        };
+        for depth in 3..=MAX_HOPS {
+            let mut network = Network {
+                node_weights: vec![2, -1],
+                edge_weights: vec![1, -1],
+                layers: vec![pass; depth],
+            };
+            network.layers[depth - 1] = Layer {
+                own: -1,
+                incoming: 1,
+                bias: -3,
+            };
+            compare(&network, &graphs);
+            network.layers[1].own = 1;
+            assert!(alternative(&network, &[], "learn", "fallback")
+                .unwrap()
+                .is_none());
         }
     }
 

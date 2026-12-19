@@ -6245,7 +6245,8 @@ The [attributed graph](../examples/learn-features/README.md) replayed
 263/263 obligations for the standard two-hop implementation and
 342/342 for the version that gathers messages directly on small graphs. The
 [eight-hop model](../examples/learn-deep-graph/README.md) replayed
-488/488. All three had zero assumptions. The compiler now lowers eligible
+488/488 and the [eight-hop relay with features](../examples/learn-deep-features/README.md)
+replayed 721/721. All four had zero assumptions. The compiler now lowers eligible
 recursive tree folds to an explicit continuation stack after proof replay.
 The learned tree still has 54/54 obligations. This lowering relies on the
 trusted native backend. Its regression compares checked and release
@@ -6256,6 +6257,28 @@ chain in a worker with a 64 KiB stack.
 
 ```sh
 cargo test --locked --offline --release -p makoto-cgen --lib fold_stack
+```
+
+The [vector state example](../examples/learn-hidden/README.md) admits a
+two-channel implementation with 379/379 obligations and no assumptions
+using direct message gathering on short edge lists. The eight-hop walk
+counter replayed 370/370 using a second channel for the previous step.
+The scalar versions with alternating byte buffers replayed 400/400 for
+walks and 644/644 for the eight-hop relay with attributes. Both variants
+use the original contracts.
+
+The interpreter now borrows projected children, checks nested input
+shapes iteratively and resumes eligible direct child calls from saved
+scalar locals. Statement accounting, explicit call limits and dynamic
+contract checks still apply. Option tests against `None` and matches
+ignoring their payloads read the tag. The seven acceptance fixtures
+replayed 317/317 with unchanged obligation IDs and goal digests. The
+pinned Norito catalogue at `00df9543` replayed 2,804/2,804.
+
+```sh
+cargo test --release --locked --offline -p makoto-interp
+cargo test --release --locked --offline -p kamotsu --test learn
+cargo test --release --locked --offline -p kamotsu --lib commands::learn
 ```
 
 For the same store source, builds `b9f1a053…191ca1b8` and

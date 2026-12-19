@@ -45,14 +45,14 @@ fn breach<T>(what: impl Into<String>) -> X<T> {
     Err(Abort::Inconclusive(format!("intrinsic precondition violated: {}", what.into())))
 }
 
-fn val(params: &[Slot], k: usize) -> X<&Value> {
+fn val<'a>(params: &'a [Slot], k: usize) -> X<&'a Value> {
     match params.get(k).and_then(Slot::value) {
         Some(v) => Ok(v),
         None => internal(format!("intrinsic parameter {k} has no value")),
     }
 }
 
-fn val_mut(params: &mut [Slot], k: usize) -> X<&mut Value> {
+fn val_mut<'a>(params: &'a mut [Slot], k: usize) -> X<&'a mut Value> {
     match params.get_mut(k).and_then(Slot::value_mut) {
         Some(v) => Ok(v),
         None => internal(format!("intrinsic parameter {k} has no value")),

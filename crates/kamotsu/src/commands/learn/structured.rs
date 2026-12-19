@@ -2,11 +2,12 @@
 mod features;
 mod fold;
 mod graph;
+mod hidden;
 use super::{
     data::benchmark_indices,
     fit::clean_run,
     numeric::stats,
-    options::{Sampling, Structure, Task},
+    options::{HiddenWidth, Sampling, Structure, Task},
     shape::Shape,
 };
 use makoto_base::FileId;
@@ -23,15 +24,17 @@ struct Training<'a> {
     config: Config,
     sampling: &'a Sampling,
     structure: Structure,
+    hidden: HiddenWidth,
     output: Bounds,
 }
 struct Proposal {
     trial: usize,
     body: String,
-    small_graphs: Option<String>,
+    alternative: Option<(&'static str, String)>,
     helper: Option<String>,
     params: Json,
     expected: Vec<i64>,
+    max_error: u64,
     order: [u64; 3],
 }
 pub(super) struct Structured {
@@ -43,6 +46,39 @@ pub(super) struct Structured {
     config: Config,
     trials: Vec<Json>,
     models: Vec<Proposal>,
+}
+
+// A loose budget can admit many shallow fits that then fail the sealed
+// contract. Reserve the lowest-error fit of each width (and one reducer),
+// with both implementations. Fill the remaining slots in latency order.
+fn native_ranks(models: impl Iterator<Item = (Option<u64>, u64, bool)>) -> Vec<usize> {
+    let mut best = std::collections::BTreeMap::new();
+    let mut choices = Vec::new();
+    for (rank, (width, error, alternative)) in models.enumerate() {
+        let winner = best.entry(width).or_insert((error, rank));
+        *winner = (*winner).min((error, rank));
+        choices.push((rank, width, 1 + usize::from(alternative)));
+    }
+    choices.sort_by_key(|&(rank, width, _)| rank != best[&width].1);
+    let mut remaining = super::MAX_ATTEMPTS;
+    let mut ranks = Vec::new();
+    for (rank, _, cost) in choices {
+        if cost <= remaining {
+            ranks.push(rank);
+            remaining -= cost;
+        }
+    }
+    // Retain the original order for native timing ties.
+    ranks.sort_unstable();
+    ranks
+}
+
+#[test]
+fn native_shortlist_includes_exact_wide_models_even_after_many_reducers() {
+    let reducers = std::iter::repeat_n((None, 1, false), 20);
+    let graphs = (1..=4).flat_map(|w| [7, 0, 0].map(|e| (Some(w), e, true)));
+    let ranks = native_ranks(reducers.chain(graphs));
+    assert_eq!(ranks, [0, 1, 2, 3, 4, 5, 6, 7, 21, 24, 27, 30]);
 }
 
 fn observe(p: &Program, id: FnId, args: &[Vec<Value>]) -> Result<(Vec<i64>, u64), String> {
@@ -84,6 +120,7 @@ impl Structured {
         let Task::Approx {
             structure,
             hops,
+            hidden,
             max_error,
             architecture,
             objective,
@@ -98,8 +135,10 @@ impl Structured {
         let channels = features::channels(p, teacher);
         let graph = graph::accepts(p, teacher) || channels.is_some();
         let fold = fold::accepts(p, teacher);
-        if (*structure == Structure::Gnn || hops.is_some()) && !graph {
-            return Err("gnn and --hops require 1..=8 node byte slices, two u32 endpoint slices, 0..=8 edge byte slices, a u32 root and a u8 result".into());
+        if (*structure == Structure::Gnn || hops.is_some() || *hidden != HiddenWidth::Adaptive)
+            && !graph
+        {
+            return Err("gnn, --hops and --hidden-width require 1..=8 node byte slices, two u32 endpoint slices, 0..=8 edge byte slices, a u32 root and a u8 result".into());
         }
         if *structure == Structure::Fold && !fold {
             return Err(
@@ -140,6 +179,7 @@ impl Structured {
             },
             sampling,
             structure: *structure,
+            hidden: *hidden,
             output: shape.outputs()[0],
         };
         let mut result = if let Some(channels) = channels {
@@ -195,7 +235,7 @@ impl Structured {
         predictions: Vec<i64>,
         code: String,
         helper: Option<String>,
-        small_graphs: Option<String>,
+        alternative: Option<(&'static str, String)>,
     ) -> Result<(), String> {
         if predictions.len() != self.labels.len() {
             return Err("wrong number of predictions".into());
@@ -214,6 +254,10 @@ impl Structured {
             json!({"family":params["family"],"capacity":capacity,"rank":null,
             "score":stats(score),"size":size,"rejection":(!accepted).then_some("error budget")}),
         );
+        if params["family"] == "gnn" {
+            self.trials[trial]["hidden_width"] = params["hidden_width"].clone();
+            self.trials[trial]["hops"] = params["hops"].clone();
+        }
         if accepted {
             let format_body = |code: String| -> Result<String, String> {
                 let source = makoto_syntax::format_file(
@@ -228,7 +272,9 @@ impl Structured {
                 )
             };
             let body = format_body(code)?;
-            let small_graphs = small_graphs.map(format_body).transpose()?;
+            let alternative = alternative
+                .map(|(name, code)| format_body(code).map(|s| (name, s)))
+                .transpose()?;
             let helper = helper
                 .map(|text| {
                     makoto_syntax::format_file(FileId(0), &text)
@@ -244,28 +290,43 @@ impl Structured {
             self.models.push(Proposal {
                 trial,
                 body,
-                small_graphs,
+                alternative,
                 helper,
                 params,
                 expected: predictions,
+                max_error: score.max_error,
                 order,
             });
         }
         Ok(())
     }
-    pub(super) fn choices(&self) -> Vec<Vec<usize>> {
-        (0..self.models.len().min(16)).map(|r| vec![r]).collect()
+    pub(super) fn choices(&self, native: bool) -> Vec<Vec<usize>> {
+        let ranks = if native {
+            native_ranks(self.models.iter().map(|m| {
+                (
+                    m.params["hidden_width"].as_u64(),
+                    m.max_error,
+                    m.alternative.is_some(),
+                )
+            }))
+        } else {
+            (0..self.models.len().min(super::MAX_ATTEMPTS)).collect()
+        };
+        ranks.into_iter().map(|r| vec![r]).collect()
     }
     pub(super) fn optimization(&self, rank: usize) -> Option<&'static str> {
         self.models[rank]
-            .small_graphs
+            .alternative
             .as_ref()
-            .map(|_| "small-graph-gather")
+            .map(|(name, _)| *name)
     }
     pub(super) fn body(&self, rank: usize, optimized: bool) -> String {
         let m = &self.models[rank];
         if optimized {
-            m.small_graphs.as_ref().unwrap_or(&m.body).clone()
+            m.alternative
+                .as_ref()
+                .map_or(&m.body, |(_, code)| code)
+                .clone()
         } else {
             m.body.clone()
         }
