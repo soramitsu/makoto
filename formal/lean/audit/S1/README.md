@@ -506,7 +506,7 @@ Separate decoded controls reject copies of boxes, double drops,
 missing cleanup, overwriting live owners and inconsistent transfers
 at joins.
 
-### Dynamic array loans
+## Dynamic array loans
 
 The [six fixtures](dynamic_cases.py) pair each control form with an
 element loan and a slice loan. The slice starts at the computed index
@@ -530,6 +530,26 @@ the length and every position outside the writes. Twelve source edits
 each leave one goal open. Lean checks a counterexample and excludes
 reuse of the original inventory.
 
+For a slice, the helper precondition guarantees only that its input is
+nonempty. Testing a one-byte input forces the helper's store index to
+zero. For the countdowns, starting at one rules out subtracting more
+than one. [DynamicAccess](DynamicAccess.lean) constructs the checked
+offsets, returned loan and resulting array for the last possible index.
+This supplies the premises of the termination row even if the proposed
+decrement is zero. The loop proof uses the invariant bound at that point,
+which can differ from the input limit.
+
+The general [frame theorem](DynamicFrame.lean) applies to successful
+`S1.Run` derivations with present frames. Each reached call selects its
+loans from the current frame. Primitives must preserve a failed frame
+or fail themselves. A component outside every returned loan and result
+slot survives the call. For local instructions the proof requires its
+whole root to stay unchanged. [DynamicFootprint](DynamicFootprint.lean)
+uses the actual indices in each frame, including paths through fields,
+variants and boxes. [DynamicPairs](DynamicPairs.lean) checks readback
+of disjoint slices and both writeback orders for an element and a
+disjoint slice. These lemmas alone do not establish termination.
+
 ## Remaining boundary
 
 [Inventory](inventory.py) detects changes to constructor names and contract
@@ -540,7 +560,8 @@ version allocator, joins, loop masks and rule order to the model, and checks
 for the production intrinsic and host adapters. Host reply restrictions are
 runtime assumptions. Task handle discipline and the full runtime scheduler
 trace also need a production bridge. The general control proof still
-needs projected loans with dynamic paths and mixed ownership modes.
+needs a connection to emitted rows for arbitrary projected calls,
+computed upper endpoints and mixed ownership modes.
 Partial moves, other noncopy aggregates, allocator and destructor
 behavior, indirect calls, mutual recursion, public contract cases and
 procedures allowed to diverge remain open. The per-call

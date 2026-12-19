@@ -104,6 +104,12 @@ The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
    position of a slice with a computed start and a literal upper bound.
    The proof identifies the written indices and preserves every other
    element of the input array.
+   [DynamicRelease](../formal/lean/audit/S1/DynamicRelease.lean) binds
+   that result to the decoded tables and observed rows. The helper has
+   no postcondition specifying byte values. The exact writes follow
+   from executing its decoded store. A separate [frame theorem](../formal/lean/audit/S1/DynamicFrame.lean)
+   covers successful runs through nested control and recursive reborrows
+   under explicit primitive and call assumptions.
    [LinearRelease](../formal/lean/audit/S1/LinearRelease.lean) derives
    payload correctness and ownership safety from two projections of
    each private by-value procedure. The ownership proof permits arbitrary

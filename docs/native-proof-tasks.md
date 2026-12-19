@@ -19,7 +19,7 @@ before the verifier checks serialized evidence. The existing 0.1 manifests keep
 rules 1 and `makoto-linear/3`. [Evidence and bounds](../kotowari/A3-native-linear.md#5-profile-makoto-linear4-02)
 and [acceptance checklist](../examples/0.2/DEFINITION-OF-DONE.md) describe the scope.
 
-### S1 execution and obligation generation on 2026-12-18
+### S1 execution and obligation generation on 2026-12-19
 
 [Reproduction and scope](../formal/lean/audit/S1/README.md) for the
 [finite package theorem](../formal/lean/audit/S1/Package.lean),
@@ -166,6 +166,10 @@ tracks the exact writes for each admitted input. The branch writes at
 the input index only when the guard succeeds. Both countdown forms
 write the prefix ending just before that index. All three preserve
 array length and every element outside the written positions.
+The [general frame proof](../formal/lean/audit/S1/DynamicFrame.lean)
+tracks the actual projected addresses at each reached call. Its nested
+example reborrows boxed fields, changes the selected pair after a
+continue and preserves the fourth field through the final break.
 
 The [boxed word cases](../formal/lean/audit/S1/linear_cases.py) cover
 7/7 obligations across an early return, a loop that swaps two boxes
