@@ -93,12 +93,12 @@ theorem Models.next (models : Models q ρ s c)
   · intro i mem
     rcases List.mem_append.mp mem with old | new
     · have bound := scoped_word scope old
-      rw [previous fresh bound,models.2.1 i old,← agree.2.2.2 i bound]
+      rw [previous fresh bound,models.2.1 i old,← agree.2.2.2.2 i bound]
     · exact written new
   · intro i mem
     rcases List.mem_append.mp mem with old | new
     · have bound := scoped_word scope old
-      rw [previous fresh bound,models.2.2 i old,← agree.2.2.2 i bound]
+      rw [previous fresh bound,models.2.2 i old,← agree.2.2.2.2 i bound]
     · exact False.elim (no_byte b new)
 
 

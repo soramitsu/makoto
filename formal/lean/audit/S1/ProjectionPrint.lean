@@ -10,7 +10,11 @@ private def label (right : Bool) := if right then "f_right" else "f_left"
 
 def E.render (bs : List Decl) (atom : Bool) : {k : Kind} → E k → String
   | _,.num n => "(" ++ toString n ++ " : Int)"
-  | _,.iv n | _,.pv n | _,.bv n | _,.fv n => (bs[n]?.map Prod.fst).getD "?"
+  | _,.iv n | _,.pv n | _,.bv n | _,.fv n | _,.ov n => (bs[n]?.map Prod.fst).getD "?"
+  | _,.present a => wrap atom ("some " ++ a.render bs true)
+  | _,.isSome a => wrap atom ("Option.isSome " ++ a.render bs true)
+  | _,.payload a b => wrap atom ("match " ++ a.render bs true ++
+      " with | some b0_b => (b0_b = " ++ b.render bs true ++ ") | none => True")
   | _,.flag b => toString b
   | _,.flagLt a b => wrap atom ("decide (" ++ a.render bs true ++ " < " ++ b.render bs true ++ ")")
   | _,.flagGt a b => wrap atom ("decide (" ++ a.render bs true ++ " > " ++ b.render bs true ++ ")")
@@ -30,7 +34,7 @@ def E.render (bs : List Decl) (atom : Bool) : {k : Kind} → E k → String
   | _,.sub a b => wrap atom (a.render bs true ++ " - " ++ b.render bs true)
   | _,.add a b => wrap atom (a.render bs true ++ " + " ++ b.render bs true)
   | _,.ne a b => wrap atom (a.render bs true ++ " ≠ " ++ b.render bs true)
-  | _,.eq a b | _,.bytesEq a b | _,.pairEq a b | _,.flagEq a b =>
+  | _,.eq a b | _,.bytesEq a b | _,.pairEq a b | _,.flagEq a b | _,.optEq a b =>
       wrap atom (a.render bs true ++ " = " ++ b.render bs true)
   | _,.lt a b => wrap atom (a.render bs true ++ " < " ++ b.render bs true)
   | _,.le a b => wrap atom (a.render bs true ++ " ≤ " ++ b.render bs true)
@@ -44,6 +48,7 @@ def Kind.render : Kind → String
   | .int => "Int"
   | .pair => "MakotoPkg.m_main.T_Pair"
   | .flag => "Bool"
+  | .opt => "Option Int"
   | .bytes => "List Int"
   | .prop => "Prop"
 
@@ -55,7 +60,7 @@ def Row.lines (r : Row) : List String :=
 
 def Row.checked (r : Row) :=
   let ns := r.vars.map Prod.fst
-  decide ns.Nodup && !ns.contains "w0" &&
+  decide ns.Nodup && !ns.contains "w0" && !ns.contains "b0_b" &&
   r.hyps.all (fun t => t.scoped r.vars false) && r.claim.scoped r.vars false
 
 structure Inventory where

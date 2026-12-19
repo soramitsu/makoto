@@ -2,7 +2,7 @@
 
 [Package.sound](Package.lean) proves `AllGoals core → Correct core` for
 finite tables of interpreted functions and contracts. [Schema.lean](Schema.lean)
-projects canonical Core bytes into typed syntax. Ten proofs connect programs
+projects canonical Core bytes into typed syntax. Eleven proofs connect programs
 from the compiler to the execution model. [Release.lean](Release.lean)
 checks an addition family through scheduled execution. [ScalarTable.lean](ScalarTable.lean)
 checks whole tables of straight-line arithmetic functions. [FlowRelease.lean](FlowRelease.lean)
@@ -17,6 +17,8 @@ same-root field and range loans. [DynamicRelease.lean](DynamicRelease.lean)
 checks element and slice borrows at computed indices.
 [ArrayRelease.lean](ArrayRelease.lean) checks variable-length argument
 lists with computed endpoints, shared and exclusive loans, copies and moves.
+[CrossRelease.lean](CrossRelease.lean) covers mixed slice calls inside
+a conditional, a countdown loop and a directly recursive function.
 [LinearRelease.lean](LinearRelease.lean)
 checks by-value transfers and cleanup of boxed words.
 This maintainer audit does not raise the assurance stage of a release.
@@ -38,7 +40,7 @@ python3 -B formal/lean/audit/S1/check.py --release --controls --kamotsu target/r
 
 `--release` selects the Rust build for the observer. Without `--kamotsu`,
 the command still observes the compiler and runs the Lean checks, but skips
-native releases. Without `--controls`, it observes the 53 original programs
+native releases. Without `--controls`, it observes the 65 original programs
 and skips their source mutations.
 The script builds all Lean modules in a new temporary directory, replays each
 with `leanchecker` and audits the transitive dependencies of the named
@@ -603,6 +605,50 @@ checks that one writes the copied byte 5 and drops the box, while the other
 writes its payload 9. Both consume the owner in the caller and the callee.
 The frontend also rejects a duplicated move and two uses after consumption.
 
+## Mixed slice calls across control flow
+
+Each [program](cross_inputs.py) borrows two ranges of the same array,
+`p[k..k + first]` exclusively and `p[k + gap..hi]` for reading. A branch
+uses the guarded input as `k`. A loop or direct self-call decrements the
+counter before the helper runs. The helper writes a copied byte, reads
+the first shared byte, consumes a boxed byte or drops the box after
+writing the copy. In the last two cases a failed `box_try_new` skips the
+helper. The countdown still proceeds. Only these temporary packages
+request the `alloc` capability and use a verification policy allowing it.
+
+[CrossDecode](CrossDecode.lean) checks the helper and caller bodies,
+arithmetic temporaries, switch bindings, allocation contract and the
+plans obtained from the actual call statements. [CrossGoals](CrossGoals.lean)
+regenerates the ordered inventory, including facts local to each arm,
+the splice for the returned mutable slice and the choice of array version
+after the join. [CrossAlignment](CrossAlignment.lean) relates the
+option result to the heap model and the numbered separation test to
+the checked frame slots. The observer checks binder identity inside the
+option match. The independent printer checks the spelling of that binder
+and every line of the emitted statements.
+
+[CrossNecessary](CrossNecessary.lean) and [CrossSufficient](CrossSufficient.lean)
+prove an equivalence for every decoded shape. The helper must access
+position zero. The two ranges must satisfy
+`0 < first ≤ gap`, `k + gap < hi` and `hi ≤ p.len()` at the largest
+index admitted by the guard or loop cut. The loop must admit the initial
+counter, each countdown must subtract exactly one and the promised
+length must equal the input length. [CrossWitness](CrossWitness.lean)
+constructs a successful allocation and a well-formed return at the
+join, so even a zero step must pass the subsequent strict rank test.
+
+[CrossTotal](CrossTotal.lean) proves termination for all admitted inputs
+and allocation schedules. It identifies every written and untouched
+position and proves the option and box slots are free again. Shared reads
+use the current array. For example, starting with `[1,2,3,4]`, a descending
+run at indices 2, 1 and 0 with a gap of one propagates 4 to all positions.
+[CrossRelease](CrossRelease.lean) links these results to the observed
+bytes and inventory. The twelve fixtures cover 163 obligations. Fifteen
+edits each have a concrete counterexample to the precise failing row.
+One widens the loop invariant while leaving the input bound unchanged.
+Others isolate nondecreasing steps, underflow, overlap, empty or oversized
+ranges, invalid helper accesses and incorrect final lengths.
+
 ## Remaining boundary
 
 [Inventory](inventory.py) detects changes to constructor names and contract
@@ -612,11 +658,10 @@ of the remaining decoded programs and contracts, a proof relating the Rust
 version allocator, joins, loop masks and rule order to the model, and checks
 for the production intrinsic and host adapters. Host reply restrictions are
 runtime assumptions. Task handle discipline and the full runtime scheduler
-trace also need a production bridge. The mixed call rule still needs a
-connection to complete emitted inventories across joins, loop cuts and
-recursion. The array release theorem covers one direct call with a single
-slice store. General nested paths, multiple roots and other helper bodies
-need the same end-to-end treatment.
+trace also need a production bridge. The mixed control proof covers one
+helper site with two ranges in a fixed order and an optional box.
+Multiple sites, nested control flow, general nested paths, multiple roots
+and other helper bodies need the same end-to-end treatment.
 Partial moves, other noncopy aggregates, allocator and destructor
 behavior, indirect calls, mutual recursion, public contract cases and
 procedures allowed to diverge remain open. The per-call

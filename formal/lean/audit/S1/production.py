@@ -10,8 +10,9 @@ import sys
 import tempfile
 
 import accumulator
-import control_cases
 import array_cases
+import control_cases
+import cross_cases
 import dynamic_cases
 import extended
 import flow_controls
@@ -80,7 +81,7 @@ def observe(exe, work, implementation, specification, *, scalar=False, flow=Fals
 
 
 def verify_release(kamotsu: Path, raw: bytes, info: dict, *, sources=None, open_ids=(),
-                   definitions=DEFINITIONS):
+                   definitions=DEFINITIONS, alloc=False):
     """Check cold native builds and verifier results, or a control's expected open goals."""
     tool = kamotsu.resolve(strict=True)
     goals = info["goals"]
@@ -108,6 +109,9 @@ def verify_release(kamotsu: Path, raw: bytes, info: dict, *, sources=None, open_
         for mode in ("ordinary", "locked"):
             pkg = work / mode
             shutil.copytree(HERE / "fixture", pkg, ignore=shutil.ignore_patterns("target", "Kamotsu.lock"))
+            if alloc:
+                with (pkg / "Kamotsu.toml").open("ab") as manifest:
+                    manifest.write(b"\nalloc = true\n")
             if sources is not None:
                 (pkg / "src/main.mkt").write_bytes(sources[0])
                 (pkg / "src/main.spec.mkt").write_bytes(sources[1])
@@ -145,7 +149,11 @@ def verify_release(kamotsu: Path, raw: bytes, info: dict, *, sources=None, open_
                     or [(o["id"], o["class"], o["goal"]) for o in rows] != expected):
                 raise ValueError(f"{mode} release differs from the observed obligations")
             check_receipts(ofuda, source, lambda key: (cert.with_suffix(".evidence") / key).read_bytes())
-            verified = only(run(pkg, "verify", cert, binary, "--unreviewed"), "verify")
+            policy = work / "alloc.toml"
+            if alloc:
+                policy.write_bytes(b'[capabilities]\nallow = ["alloc"]\n')
+            verify_args = ["--policy", policy] if alloc else []
+            verified = only(run(pkg, "verify", cert, binary, "--unreviewed", *verify_args), "verify")
             if (verified["outcome"] != "accepted" or verified["reviewed"] is not False
                     or not (verified["ofuda"] == built["ofuda"] == tagged("ofuda", cert.read_bytes()))
                     or not (verified["artifact"] == built["artifact"] == ofuda["artifact"]["digest"]
@@ -478,4 +486,5 @@ end {label}
         linear_cases.generate(directory, exe, work, controls, kamotsu)
         dynamic_cases.generate(directory, exe, work, controls, kamotsu)
         array_cases.generate(directory, exe, work, controls, kamotsu)
+        cross_cases.generate(directory, exe, work, controls, kamotsu)
     print(f"Observed {info['core']} and {len(info['goals'])} ordered rules-2 statements", flush=True)

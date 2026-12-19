@@ -32,7 +32,8 @@ and [acceptance checklist](../examples/0.2/DEFINITION-OF-DONE.md) describe the s
 [mutable call theorem](../formal/lean/audit/S1/MutRelease.lean),
 [projected loan theorem](../formal/lean/audit/S1/ProjectionRelease.lean),
 [dynamic array theorem](../formal/lean/audit/S1/DynamicRelease.lean),
-[mixed call theorem](../formal/lean/audit/S1/ArrayRelease.lean) and
+[mixed call theorem](../formal/lean/audit/S1/ArrayRelease.lean),
+[mixed control theorem](../formal/lean/audit/S1/CrossRelease.lean) and
 [boxed ownership theorem](../formal/lean/audit/S1/LinearRelease.lean).
 Use the pinned Lean toolchain and Linux release tools in a frozen checkout
 with a separate Cargo target directory.
@@ -51,9 +52,9 @@ target/release/kamotsu --package libraries/norito proof-coverage
 ```
 
 Kernel replay passed with and without controls. The audit checked the
-transitive assumptions of 1,096 distinct conclusions normally and 1,297 with
-controls. Fifty-five source variants passed independent release verification and
-identical locked rebuilds. The release build refused 100 invalid variants
+transitive assumptions of 1,225 distinct conclusions normally and 1,456 with
+controls. Across 65 fixtures, 67 source variants passed independent release
+verification and identical locked rebuilds. The release build refused 115 invalid variants
 at the expected obligations. The original fixture has 5,049 canonical
 Core bytes with identity
 `sha256:4d6ebcd353fb0f3bfb7a80681ac671fe9f5d79df6ae41d642330f8ae9404ecbc`.
@@ -187,6 +188,18 @@ executes the call and proves readback after any restore order.
 arithmetic rows produce different stores depending on whether the helper
 drops a moved box or consumes its payload.
 
+The [mixed control programs](../formal/lean/audit/S1/cross_inputs.py)
+cover 163/163 obligations in twelve programs. Each of three control forms
+uses four helper bodies with shared and mutable slices, a copied byte and
+an optional moved box. Fifteen edits each reopen one obligation.
+[CrossNecessary](../formal/lean/audit/S1/CrossNecessary.lean) derives the
+required bounds from all admitted loop heads, including those above the
+entry limit, and tests descent with a concrete return after the join.
+[CrossTotal](../formal/lean/audit/S1/CrossTotal.lean) proves termination,
+exact writes and preservation of other positions for every allocation
+schedule. A failed allocation leaves the array unchanged at that step.
+A successful transfer clears both the option and box slots.
+
 The [boxed word cases](../formal/lean/audit/S1/linear_cases.py) cover
 7/7 obligations across an early return, a loop that swaps two boxes
 and a recursive call followed by cleanup in the base case. Six edits
@@ -206,10 +219,10 @@ acceptance fixtures and both signed Norito revisions. The separate pinned
 library replayed 2,804/2,804. The ignored tests require the historical
 Git objects in the three library repositories.
 
-**First open proof families.** Connect the mixed call rule to complete
-production inventories across joins, loops and recursion. Extend the
-single-array, single-store release proof to multiple roots, nested places,
-additional helper bodies and multiple moved owners.
+**First open proof families.** Extend the complete mixed inventories to
+multiple helper sites and nested control flow with independent loans.
+Cover multiple roots, nested places, additional helper bodies, argument
+orders beyond the two fixed ranges in the control proof and multiple moved owners.
 Cover partial moves, aggregate drops, allocator behavior and public
 contract cases.
 Interpret the remaining decoded Core and specification forms. Prove how

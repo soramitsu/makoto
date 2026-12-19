@@ -7,7 +7,7 @@ namespace Makoto.S1.ArrayCall
 open Projection
 
 def Agree (n : Nat) (ρ τ : Env) :=
-  ρ.lists = τ.lists ∧ ρ.pairs = τ.pairs ∧ ρ.flags = τ.flags ∧
+  ρ.lists = τ.lists ∧ ρ.pairs = τ.pairs ∧ ρ.flags = τ.flags ∧ ρ.options = τ.options ∧
   ∀ i, i < n → ρ.ints i = τ.ints i
 
 variable {c : Context} {ρ τ : Env} {b : Step} {bs : List Step} {j : Nat}
@@ -16,9 +16,9 @@ private theorem scoped_eval {k : Kind} {xs : List Decl} {e : E k} {inner : Bool}
     (agree : Agree xs.length ρ τ) (h : e.scoped xs inner = true) (w : Int) :
     e.eval ρ w = e.eval τ w := by
   induction e generalizing w inner <;> simp only [E.scoped,Bool.and_eq_true] at h <;>
-    simp only [E.eval,agree.1,agree.2.1,agree.2.2.1]
+    simp only [E.eval,agree.1,agree.2.1,agree.2.2.1,agree.2.2.2.1]
   case iv i =>
-    apply agree.2.2.2
+    apply agree.2.2.2.2
     apply Classical.byContradiction
     intro hi
     simp [List.getElem?_eq_none (Nat.le_of_not_lt hi)] at h
@@ -83,7 +83,7 @@ theorem run_steps (order : ordered c bs = true) (facts : Holds ρ c.facts)
     Agree c.vars.length ρ (bs.foldl Step.run ρ) ∧
     Holds (bs.foldl Step.run ρ) (bs.foldl Context.next c).facts := by
   induction bs generalizing c ρ j with
-  | nil => exact ⟨⟨rfl,rfl,rfl,fun _ _ => rfl⟩,facts⟩
+  | nil => exact ⟨⟨rfl,rfl,rfl,rfl,fun _ _ => rfl⟩,facts⟩
   | cons b bs ih =>
     simp only [ordered,Bool.and_eq_true,List.all_eq_true] at order
     obtain ⟨⟨scope,fresh⟩,rest⟩ := order
@@ -94,8 +94,9 @@ theorem run_steps (order : ordered c bs = true) (facts : Holds ρ c.facts)
       exact ⟨fun e h => (scoped_eval keep (scope e h) 0).mp (facts e h),
         Step.established fresh facts now⟩
     obtain ⟨same,done⟩ := ih rest next later
-    refine ⟨⟨keep.1.trans same.1,keep.2.1.trans same.2.1,keep.2.2.1.trans same.2.2.1,?_⟩,done⟩
+    refine ⟨⟨keep.1.trans same.1,keep.2.1.trans same.2.1,keep.2.2.1.trans same.2.2.1,
+      keep.2.2.2.1.trans same.2.2.2.1,?_⟩,done⟩
     intro i hi
-    exact (keep.2.2.2 i hi).trans (same.2.2.2 i (by simp [Context.next]; omega))
+    exact (keep.2.2.2.2 i hi).trans (same.2.2.2.2 i (by simp [Context.next]; omega))
 
 end Makoto.S1.ArrayCall

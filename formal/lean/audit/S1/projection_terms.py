@@ -5,9 +5,11 @@ import re
 from flow_terms import items, quote
 
 
-VARIABLES = {"int": "iv", "bytes": "bv", "pair": "pv", "flag": "fv"}
-EQUALITIES = {"int": "eq", "bytes": "bytesEq", "pair": "pairEq", "flag": "flagEq"}
+VARIABLES = {"int": "iv", "bytes": "bv", "pair": "pv", "flag": "fv", "opt": "ov"}
+EQUALITIES = {"int": "eq", "bytes": "bytesEq", "pair": "pairEq", "flag": "flagEq", "opt": "optEq"}
 APPLICATIONS = {
+    "some": ("present", "opt", ("int",)),
+    "Option.isSome": ("isSome", "flag", ("opt",)),
     "Makoto.Seq.len": ("len", "int", ("bytes",)),
     "Makoto.Seq.get": ("get", "int", ("bytes", "int")),
     "Makoto.Seq.update": ("update", "bytes", ("bytes", "int", "int")),
@@ -25,6 +27,8 @@ def carrier(c):
             return "flag"
         case ["list", "Int"]:
             return "bytes"
+        case ["option", "Int"]:
+            return "opt"
         case ["named", "main", "Pair"]:
             return "pair"
         case _:
@@ -68,6 +72,9 @@ def term(t, kinds, inner=False):
             op, result, inputs = APPLICATIONS[name]
             values = (operand(x, k) for x, k in zip(args, inputs, strict=True))
             return result, f"(.{op} {' '.join(values)})"
+        case ["optionMatch", a, "b0_b", ["eq", ["var", i], b], ["truth", True]] if (
+                not inner and type(i) is int and i == len(kinds)):
+            return "prop", f"(.payload {operand(a, 'opt')} {operand(b, 'int')})"
         case ["forall", "w0", "Int", body] if not inner:
             kind, value = term(body, kinds, True)
             if kind != "prop":
@@ -91,7 +98,7 @@ def row(g):
     names = g["binders"]
     kinds = list(map(carrier, g["carriers"]))
     if (any(not isinstance(n, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", n) for n in names)
-            or len(names) != len(set(names)) or "w0" in names):
+            or len(names) != len(set(names)) or {"w0", "b0_b"}.intersection(names)):
         raise ValueError("invalid or shadowed projection binder")
     binders = items(f"({quote(n)}, .{k})" for n, k in zip(names, kinds, strict=True))
 

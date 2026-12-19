@@ -1,12 +1,12 @@
 import Makoto.V2
 
-/-! Typed rules-2 terms for the projected call families. The four sorts
+/-! Typed rules-2 terms for the projected call families. The five sorts
 of free variables have separate interpretations. The one quantified
 variable in each element bound is a scoped occurrence, never a free slot. -/
 namespace Makoto.S1.Projection
 
 inductive Kind where
-  | int | bytes | pair | flag | prop
+  | int | bytes | pair | flag | opt | prop
   deriving DecidableEq
 
 abbrev Kind.denote : Kind → Type
@@ -14,6 +14,7 @@ abbrev Kind.denote : Kind → Type
   | .bytes => List Int
   | .pair => Int × Int
   | .flag => Bool
+  | .opt => Option Int
   | .prop => Prop
 
 inductive E : Kind → Type where
@@ -22,6 +23,11 @@ inductive E : Kind → Type where
   | bv (n : Nat) : E .bytes
   | pv (n : Nat) : E .pair
   | fv (n : Nat) : E .flag
+  | ov (n : Nat) : E .opt
+  | present (x : E .int) : E .opt
+  | isSome (x : E .opt) : E .flag
+  | optEq (x y : E .opt) : E .prop
+  | payload (x : E .opt) (value : E .int) : E .prop
   | flag (b : Bool) : E .flag
   | flagLt (x y : E .int) : E .flag
   | flagGt (x y : E .int) : E .flag
@@ -55,6 +61,7 @@ structure Env where
   lists : Nat → List Int := fun _ => []
   pairs : Nat → Int × Int := fun _ => (0,0)
   flags : Nat → Bool := fun _ => false
+  options : Nat → Option Int := fun _ => none
 
 def E.eval (ρ : Env) (w : Int) : {k : Kind} → E k → k.denote
   | _,.num n => (↑n : Int)
@@ -62,6 +69,13 @@ def E.eval (ρ : Env) (w : Int) : {k : Kind} → E k → k.denote
   | _,.bv n => ρ.lists n
   | _,.pv n => ρ.pairs n
   | _,.fv n => ρ.flags n
+  | _,.ov n => ρ.options n
+  | _,.present x => some (x.eval ρ w)
+  | _,.isSome x => (x.eval ρ w : Option Int).isSome
+  | _,.optEq a b => a.eval ρ w = b.eval ρ w
+  | _,.payload a b => match (a.eval ρ w : Option Int) with
+      | some x => x = b.eval ρ w
+      | none => True
   | _,.flag b => b
   | _,.flagLt a b => decide ((a.eval ρ w : Int) < b.eval ρ w)
   | _,.flagGt a b => decide ((a.eval ρ w : Int) > b.eval ρ w)
@@ -97,11 +111,13 @@ abbrev Decl := String × Kind
 def E.scoped (bs : List Decl) (inner : Bool) : {k : Kind} → E k → Bool
   | _,.num _ | _,.flag _ => true
   | _,.fv n => bs[n]?.map Prod.snd == some .flag
+  | _,.ov n => bs[n]?.map Prod.snd == some .opt
   | _,.iv n => bs[n]?.map Prod.snd == some .int
   | _,.bv n => bs[n]?.map Prod.snd == some .bytes
   | _,.pv n => bs[n]?.map Prod.snd == some .pair
   | _,.bound => inner
-  | _,.field a _ | _,.len a => a.scoped bs inner
+  | _,.field a _ | _,.len a | _,.isSome a | _,.present a => a.scoped bs inner
+  | _,.optEq a b | _,.payload a b
   | _,.add a b | _,.ne a b | _,.sub a b | _,.put a _ b | _,.get a b | _,.eq a b
   | _,.bytesEq a b | _,.pairEq a b
   | _,.flagEq a b | _,.flagLt a b | _,.flagGt a b

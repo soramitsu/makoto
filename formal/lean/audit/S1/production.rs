@@ -2,13 +2,14 @@ use makoto_core::HostOp;
 use makoto_front::{check_linked_package_as, source_map, LanguageProfile, Options};
 use serde_json::{json, Value};
 use std::{env, fs, path::PathBuf};
-use ukehi::term::{Bid, Carrier, Op, Spelling, Term};
+use ukehi::term::{Bid, Carrier, Op, Pat, Spelling, Term};
 
 fn carrier(c: &Carrier) -> Value {
     match c {
         Carrier::Int => json!("Int"),
         Carrier::Bool => json!("Bool"),
         Carrier::List(t) => json!(["list", carrier(t)]),
+        Carrier::Option(t) => json!(["option", carrier(t)]),
         Carrier::Named { module, name } => json!(["named", module, name]),
         _ => panic!("unsupported carrier {c:?}"),
     }
@@ -49,6 +50,16 @@ fn term(t: &Term, ids: &[Bid]) -> Value {
             let mut inner = ids.to_vec();
             inner.push(b.id);
             json!(["forall", b.spelling(), carrier(c), term(body, &inner)])
+        }
+        Term::Match(scrutinee, arms) => {
+            let [(Pat::Some(Some(b)), yes), (Pat::None, no)] = arms.as_slice() else {
+                panic!("unsupported match {arms:?}");
+            };
+            assert!(matches!(b.spelling, Spelling::Fixed(_)));
+            assert!(!ids.contains(&b.id));
+            let mut inner = ids.to_vec();
+            inner.push(b.id);
+            json!(["optionMatch", term(scrutinee, ids), b.spelling(), term(yes, &inner), term(no, ids)])
         }
         Term::Proj(x, field) => json!(["proj", term(x, ids), field]),
         Term::StructUpdate(x, field, v) => json!(["update", term(x, ids), field, term(v, ids)]),

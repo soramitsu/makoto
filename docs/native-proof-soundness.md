@@ -52,9 +52,10 @@ The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
    add 14 goals and ten failures. The [boxed word cases](../formal/lean/audit/S1/linear_cases.py)
    add seven goals and six failures. The [dynamic array cases](../formal/lean/audit/S1/dynamic_cases.py)
    add 29 goals and twelve failures. The [mixed array calls](../formal/lean/audit/S1/array_cases.py)
-   add 197 goals and nineteen failures. Across all 53 fixtures, 55 source
+   add 197 goals and nineteen failures. The [mixed control cases](../formal/lean/audit/S1/cross_cases.py)
+   add 163 goals and fifteen failures. Across all 65 fixtures, 67 source
    variants pass independent verification and locked rebuilds.
-   The release gate refuses 100 other variants. Source diagnostics
+   The release gate refuses 115 other variants. Source diagnostics
    for invalid loans and moves are counted separately.
 3. The [observer](../formal/lean/audit/S1/production.rs) and
    [release comparisons](../formal/lean/audit/S1/production.py) still mediate
@@ -123,6 +124,16 @@ The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
    supplies the distinction. The [general call rule](../formal/lean/audit/S1/MixedTrace.lean)
    still requires validated modes and effects, a proved callee contract
    and sufficient write-back and termination conditions.
+   [CrossRelease](../formal/lean/audit/S1/CrossRelease.lean) connects
+   complete inventories to one mixed slice site in a branch, a countdown
+   loop or a directly recursive function. Validity characterizes the
+   arithmetic, separation, access, descent and length conditions.
+   [CrossTotal](../formal/lean/audit/S1/CrossTotal.lean) proves exact
+   writes for arbitrary patterns of successful and failed allocations.
+   The [allocation proof](../formal/lean/audit/S1/CrossAlignment.lean)
+   connects the modeled heap result to the option premises and the
+   selected switch arm. The allocator and actual reclamation of memory
+   remain outside the model.
    [LinearRelease](../formal/lean/audit/S1/LinearRelease.lean) derives
    payload correctness and ownership safety from two projections of
    each private by-value procedure. The ownership proof permits arbitrary
