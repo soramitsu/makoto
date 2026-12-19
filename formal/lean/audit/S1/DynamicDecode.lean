@@ -75,6 +75,12 @@ private def again : Schema.Stmt → Bool
   | ⟨.Call none (.Fn 6) [.Mut ⟨0,[]⟩,.Value (.Copy 3)] [],5,_⟩ => true
   | _ => false
 
+private def counter (localDecl : Schema.LocalDecl) : Bool :=
+  !localDecl.ghost && localDecl.isMutable &&
+    match localDecl.origin, localDecl.ty with
+    | .Source "n" 0, .Int .Usize => true
+    | _, _ => false
+
 private def caller (fill : Schema.Func) (x : Nat) (pos : Option Nat) : Option Shape := do
   let [⟨0,.RefMut⟩,⟨1,.Value⟩] := fill.params | none
   let ⟨.Source "p" 0,.Array (.Int .U8) n,false,false,_⟩ ::
@@ -87,8 +93,9 @@ private def caller (fill : Schema.Func) (x : Nat) (pos : Option Nat) : Option Sh
     guard (last == 4 && fill.requires.isEmpty && fill.decreases.isEmpty)
     return ⟨n,x,← loan pos 1 3 1 2 rest check call,.branch (← Owned.decimal false limit)⟩
   | .Use (.Copy 1) =>
-    let ⟨.Source "n" 0,.Int .Usize,true,false,_⟩ :: ⟨.Temp 0,.Bool,false,false,_⟩ ::
+    let count :: ⟨.Temp 0,.Bool,false,false,_⟩ ::
         ⟨.Temp 1,.Int .Usize,false,false,_⟩ :: rest := locals | none
+    guard (counter count)
     let .While [⟨.Let 3 (.Binary .Gt (.Copy 2) (.Const (.Int "0" .Usize))),2,_⟩]
         (.Copy 3) invs measure body false := ctrl | none
     let [⟨.Let 4 (.Binary .Sub (.Copy 2) (.Const (.Int delta .Usize))),3,_⟩,
@@ -182,6 +189,11 @@ private def recurse (p : Schema.Place) (i : Nat) :=
   again ⟨.Call none (.Fn 6) [.Mut p,.Value (.Copy i)] [],5,span⟩
 
 theorem countdown :
+    let count : Schema.LocalDecl := {
+      origin := .Source "n" 0, ty := .Int .Usize, ghost := false, isMutable := true, span }
+    counter count = true ∧ counter {count with ghost := true} = false ∧
+    counter {count with isMutable := false} = false ∧
+    counter {count with isMutable := false, ghost := true} = false ∧
     rank 2 [measure 2] = true ∧ rank 2 [measure 1] = false ∧
     rank 1 [measure 1,measure 3] = false ∧ rank 1 [] = false ∧
     recurse ⟨0,[]⟩ 3 = true ∧ recurse ⟨0,[]⟩ 1 = false ∧
