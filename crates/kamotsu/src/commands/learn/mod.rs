@@ -3,6 +3,8 @@
 //! Both snapshots go through ordinary compilation, including proof replay.
 //! Only the second snapshot's checked source bytes are published.
 mod benchmark;
+#[cfg(test)]
+mod cases;
 mod data;
 mod dynamic;
 mod feature_emit;
