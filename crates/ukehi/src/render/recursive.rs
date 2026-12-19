@@ -1,4 +1,4 @@
-//! A record with one optional, owned link has a finite default and a structural recursion
+//! A record with one or two optional owned links has a finite default and a structural recursion
 //! principle. Its base predicate checks all fields. Any refinement of the linked record is
 //! checked separately at each edge, just as for the outermost value in `wf`.
 
@@ -7,7 +7,7 @@ use crate::names::U_PRINT;
 use makoto_base::Diagnostic;
 
 pub(crate) struct Tail {
-    field: usize,
+    fields: Vec<usize>,
     predicate: Option<TypeId>,
     pub(crate) name: &'static str,
 }
@@ -32,7 +32,7 @@ fn check_field(p: &Program, root: TypeId, ty: &Ty, seen: &mut BTreeSet<usize>, s
         Ty::Mutex(_) | Ty::Atomic(_) | Ty::Task(_) => {
             return Err(shape(span, "a recursive record containing a cell or task handle"));
         }
-        Ty::Struct(id) if *id == root => return Err(shape(span, "a recursive type with more than one self link")),
+        Ty::Struct(id) if *id == root => return Err(shape(span, "a recursive type with an indirect self link")),
         Ty::Struct(id) if seen.insert(id.index()) => {
             for field in &struct_def(p, *id, span)?.fields {
                 check_field(p, root, &field.ty, seen, span)?;
@@ -62,13 +62,16 @@ fn check_field(p: &Program, root: TypeId, ty: &Ty, seen: &mut BTreeSet<usize>, s
     Ok(())
 }
 
-/// Recognize exactly `Option<Box<Self>>`, with at most one named refinement immediately
-/// around the base record. All other cycles still reach `guarded` or the declaration check.
+/// Recognize one or two direct `Option<Box<Self>>` links. Keep the refined
+/// link schema restricted to one child, as in the linked countdown rule.
+/// All other cycles still reach `guarded` or the declaration check.
 pub(crate) fn tail(p: &Program, id: TypeId, s: &StructDef) -> R<Option<Tail>> {
+    let mut fields = Vec::new();
+    let mut predicate = None;
     for (field, f) in s.fields.iter().enumerate() {
         let Ty::Option(el) = &f.ty else { continue };
         let Ty::Box(child) = el.as_ref() else { continue };
-        let predicate = match child.as_ref() {
+        let refinement = match child.as_ref() {
             Ty::Struct(base) if *base == id => None,
             Ty::Refined(rid) => {
                 let r = refine_def(p, *rid, s.span)?;
@@ -80,17 +83,27 @@ pub(crate) fn tail(p: &Program, id: TypeId, s: &StructDef) -> R<Option<Tail>> {
             }
             _ => continue,
         };
-        let mut seen = BTreeSet::new();
-        for (i, other) in s.fields.iter().enumerate() {
-            if i != field {
-                check_field(p, id, &other.ty, &mut seen, s.span)?;
-            }
+        fields.push(field);
+        predicate = predicate.or(refinement);
+        if fields.len() > 2 {
+            return Err(shape(s.span, "a recursive type with more than two self links"));
         }
-        let m = names::ident(&s.name.module, "module", s.span)?;
-        let n = names::type_component(&s.name.name, s.origin, s.span)?;
-        return Ok(Some(Tail { field, predicate, name: intern(format!("MakotoPkg.m_{m}.wf_{n}")) }));
+        if fields.len() > 1 && predicate.is_some() {
+            return Err(shape(s.span, "a refined self link in a branching recursive record"));
+        }
     }
-    Ok(None)
+    if fields.is_empty() {
+        return Ok(None);
+    }
+    let mut seen = BTreeSet::new();
+    for (i, other) in s.fields.iter().enumerate() {
+        if !fields.contains(&i) {
+            check_field(p, id, &other.ty, &mut seen, s.span)?;
+        }
+    }
+    let m = names::ident(&s.name.module, "module", s.span)?;
+    let n = names::type_component(&s.name.name, s.origin, s.span)?;
+    Ok(Some(Tail { fields, predicate, name: intern(format!("MakotoPkg.m_{m}.wf_{n}")) }))
 }
 
 /// The same child claim goes in the inline option guard and in the structural step.
@@ -107,7 +120,7 @@ pub(crate) fn struct_wf(p: &Program, s: &StructDef, tail: Tail, e: &Term, depth:
     for (i, f) in s.fields.iter().enumerate() {
         let fname = format!("f_{}", names::field_component(s, i, span)?);
         let field = Term::Proj(Box::new(e.clone()), fname);
-        if i == tail.field {
+        if tail.fields.contains(&i) {
             let Ty::Option(el) = &f.ty else { return Err(shape(span, "a non-option recursive link")) };
             let b = Bv::new(format!("w{depth}"));
             let body = child_wf(p, &tail, &b.var(), span)?;
@@ -119,8 +132,9 @@ pub(crate) fn struct_wf(p: &Program, s: &StructDef, tail: Tail, e: &Term, depth:
     Ok(conj(parts))
 }
 
-/// Destructure the entire record to make the decrease on the nested option explicit to
-/// Lean. The sole recursive call is on the payload bound by the `some` constructor.
+/// Split each optional link in the record pattern. This gives Lean the
+/// structural decrease on every `some` payload. At most four patterns are
+/// generated. Preserve existing helper text for single-link records.
 pub(crate) fn helper(p: &Program, id: TypeId, s: &StructDef, tail: Tail) -> R<String> {
     let span = s.span;
     guarded(Expanding::Wf, id, span, || {
@@ -129,13 +143,13 @@ pub(crate) fn helper(p: &Program, id: TypeId, s: &StructDef, tail: Tail) -> R<St
         pr.push_str(&format!("def {local} (x : "));
         pr.carrier(&named(p, id, span)?);
         pr.push_str(") : Prop :=\n  match x with\n");
-        for present in [false, true] {
+        for present in 0usize..(1 << tail.fields.len()) {
             let mut parts = Vec::new();
             let mut pattern = Vec::new();
             for (i, f) in s.fields.iter().enumerate() {
-                if i == tail.field {
-                    if present {
-                        let child = Bv::new("child");
+                if let Some(bit) = tail.fields.iter().position(|&field| field == i) {
+                    if present & (1 << bit) != 0 {
+                        let child = Bv::new(if bit == 0 { "child" } else { "child2" });
                         pattern.push(format!("some {}", pr.open(&child)));
                         parts.push(child_wf(p, &tail, &child.var(), span)?);
                     } else {
@@ -150,7 +164,7 @@ pub(crate) fn helper(p: &Program, id: TypeId, s: &StructDef, tail: Tail) -> R<St
             pr.push_str(&format!("  | ⟨{}⟩ => ", pattern.join(", ")));
             pr.term(&conj(parts)).map_err(|e| Diagnostic::error(U_PRINT, span, e.0))?;
             pr.push_str("\n");
-            pr.close(pattern.len() - usize::from(!present));
+            pr.close(pattern.len() - tail.fields.len() + present.count_ones() as usize);
         }
         pr.push_str("termination_by structural x\n");
         Ok(pr.finish())
@@ -192,6 +206,26 @@ mod tests {
     }
 
     #[test]
+    fn binary_tree_checks_each_present_child_and_preserves_sibling_fields() {
+        let b = bundle("
+            struct Tree { left: Option<Box<Tree>>, value: u8, right: Option<Box<Tree>> }
+            fn read(t: &Tree) { assert t.value < 5; }
+            fn main() {}").unwrap();
+        let d = &b.defs;
+        for (left, right) in [("none", "none"), ("some child", "none"), ("none", "some child2"), ("some child", "some child2")] {
+            let pattern = format!("  | ⟨{left}, _a1, {right}⟩ => ");
+            let branch = d.lines().find(|line| line.starts_with(&pattern)).unwrap();
+            assert!(branch.contains("_a1 ≤ (255 : Int)"), "{branch}");
+            assert_eq!(branch.contains("(MakotoPkg.m_main.wf_Tree child)"), left != "none", "{branch}");
+            assert_eq!(branch.contains("(MakotoPkg.m_main.wf_Tree child2)"), right != "none", "{branch}");
+        }
+        for field in ["left", "right"] {
+            let claim = format!("(x0_t.f_{field} = (some w0)) → (MakotoPkg.m_main.wf_Tree w0)");
+            assert!(b.goals.contains(&claim), "{}", b.goals);
+        }
+    }
+
+    #[test]
     fn recursive_refinement_is_checked_at_the_root_and_at_every_link() {
         let b = bundle("
             struct Node { depth: u64, rest: Option<Box<Node>> }
@@ -208,11 +242,12 @@ mod tests {
     #[test]
     fn unsupported_recursive_declarations_fail_even_when_unused() {
         for (decl, reason) in [
-            ("struct Node { a: Option<Box<Node>>, b: Option<Box<Node>> }", "more than one self link"),
-            ("struct Node { items: Vec<Node> }", "without a single Option<Box<Self>> field"),
+            ("struct Node { a: Option<Box<Node>>, b: Option<Box<Node>>, c: Option<Box<Node>> }", "more than two self links"),
+            ("struct Node { a: Option<Box<Node>>, b: Option<Box<Node>>, h: u8 } invariant |n| n.h > 1", "a refined self link"),
+            ("struct Node { items: Vec<Node> }", "without an Option<Box<Self>> field"),
             ("struct Node { rest: Option<Box<Other>> } struct Other { rest: Option<Box<Node>> }", "a cycle"),
             ("struct Node { rest: Option<Box<Node>>, guard: Shared<Mutex<u8>> }", "cell or task handle"),
-            ("struct Node { rest: Option<Box<Node>>, chain: Vec<Node> }", "more than one self link"),
+            ("struct Node { rest: Option<Box<Node>>, chain: Vec<Node> }", "an indirect self link"),
         ] {
             let errors = bundle(&format!("{decl} fn main() {{}}")).unwrap_err();
             assert!(errors.iter().any(|d| d.message.contains(reason)), "{decl}: {errors:?}");

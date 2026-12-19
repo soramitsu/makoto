@@ -6131,16 +6131,65 @@ record views, both typed readers accepted 27 certificates and agreed on
 231 controls. The independent printer reconstructed the corresponding
 27 statements and matched each goal, evidence and base digest.
 
-Ukehi generated all 340 statements for the linked store. The
+Ukehi generated all 340 statements for the linked store. At that milestone the
 [recursive record emitter](../crates/ukehi/src/render/recursive.rs)
-accepts a single `Option<Box<Self>>` link, including a named refinement
+accepted a single `Option<Box<Self>>` link, including a named refinement
 of the base record. The default ends at `None`. In the `Some` case the
 structurally recursive predicate checks every ordinary field, the
 child's full base predicate and the child's own invariant. The outer
 option guard and depth comparison remain visible in the generated
 goals. Two links, vector recursion, mutual recursion and links paired
-with a cell are rejection controls. The helper also refuses predicates
+with a cell were rejection controls. The helper also refuses predicates
 that depend on a spec function or quantified binder.
+
+The [binary tree fixture](../examples/learn-tree/README.md) now exercises
+two direct, unrefined links. Ukehi generates all four child-presence cases
+and checks each present child's full record predicate. The default has two
+empty links. Refined links still require a single child. Three links,
+indirect cycles and links paired with a cell remain unsupported. This
+extends record rendering within the existing native interpretation. The
+linked countdown rule and the arithmetic checker are unchanged.
+
+```sh
+cargo test --locked --offline --release -p ukehi render::recursive
+cargo test --locked --offline --release -p kamotsu --test learn shapes::binary_tree
+```
+
+Native replay accepted 22/22 original obligations, 35/35 for the guarded
+affine preview and 31/31 for direct field access. Incorrect weights on
+either child left a postcondition open. The acceptance run reported 317/317 on the seven
+examples and 2,804/2,804 on the pinned Norito library. The separate
+`--lean-proofs` verifier still rejects the recursive declarations with
+`W0003` for both one and two links.
+
+The [recursive fold](../examples/learn-fold/README.md) uses a private
+helper with a decreasing unsigned counter. The [two-hop network](../examples/learn-graph/README.md)
+and [four-hop relay](../examples/learn-relay/README.md) use ordinary
+bounded loops. Replay accepted 54/54, 169/169 and 258/258 obligations
+respectively, each with zero assumptions. The sealed contracts only
+partially specify the results. Check the independent predictions with
+the [native benchmarks](learn.md#run-the-native-benchmarks).
+
+```sh
+cargo test --locked --offline --release -p kamotsu --test learn
+```
+
+The [attributed graph](../examples/learn-features/README.md) replayed
+263/263 obligations for the standard two-hop implementation and
+342/342 for the version that gathers messages directly on small graphs. The
+[eight-hop model](../examples/learn-deep-graph/README.md) replayed
+488/488. All three had zero assumptions. The compiler now lowers eligible
+recursive tree folds to an explicit continuation stack after proof replay.
+The learned tree still has 54/54 obligations. This lowering relies on the
+trusted native backend. Its regression compares checked and release
+results against an independent computation, including an asymmetric tree
+with 100,001 levels along the main branch. The native fold benchmark
+also checked both the teacher and the learned function on a 262,144-level
+chain in a worker with a 64 KiB stack.
+
+```sh
+cargo test --locked --offline --release -p makoto-cgen --lib fold_stack
+```
 
 For the same store source, builds `b9f1a053…191ca1b8` and
 `74a5f17b…5dd43f46` both replayed 266/340. The 340 ordered IDs,

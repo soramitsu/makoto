@@ -81,3 +81,121 @@ fn a_false_postcondition_remains_inspectable_but_blocks_both_emission_modes() {
         assert!(stderr.contains("word::value"));
     }
 }
+
+#[test]
+fn metal_checks_proofs_and_reports_the_launch_abi() {
+    let tmp = Scratch::new();
+    word(&tmp.0);
+    let args = ["emit-metal", "--release", "--item", "word::value"];
+    let invoke = |extra: &[&str]| {
+        let command = [args.as_slice(), &["--library-json"], extra].concat();
+        let output = streams(&tmp.0, &command, 0).0;
+        serde_json::from_str::<Value>(output.lines().find(|s| s.starts_with('{')).unwrap()).unwrap()
+    };
+    let map = invoke(&["--items-per-thread", "4"]);
+    assert_eq!(map["format"], "makoto-metal-1");
+    assert_eq!(map["entry"], "mk_map");
+    assert_eq!(map["input_words"], 1);
+    assert_eq!(map["items_per_thread"], 4);
+    assert!(map["source"].as_str().unwrap().contains("if (i >= count) break;"));
+    let function = invoke(&["--device-function"]);
+    assert_eq!(function["entry"], "mk_entry");
+    assert!(function["input_words"].is_null());
+    assert!(!function["source"].as_str().unwrap().contains("kernel void"));
+    for opts in [
+        &["--items-per-thread", "3"][..],
+        &["--device-function", "--items-per-thread", "2"][..],
+        &["--item", "word::value"][..],
+    ] {
+        streams(&tmp.0, &[args.as_slice(), opts].concat(), 2);
+    }
+    streams(&tmp.0, &["emit-metal", "--release"], 2);
+    streams(&tmp.0, &["emit-metal", "--item", "word::value"], 2);
+    let missing = streams(&tmp.0, &["emit-metal", "--release", "--item", "word::missing"], 1);
+    assert!(missing.1.contains("K0104"));
+    fs::write(tmp.0.join("src/word.mkt"), "pub fn value() -> u8 { 11 }\n").unwrap();
+    let rejected = streams(&tmp.0, &args, 1);
+    assert!(!rejected.0.contains("mk_map"));
+}
+
+#[test]
+fn metal_pgo_selects_verified_source_and_rejects_inconsistent_measurements() {
+    use serde_json::json;
+    let tmp = Scratch::new();
+    word(&tmp.0);
+    let args = [
+        "emit-metal",
+        "--release",
+        "--item",
+        "word::value",
+        "--library-json",
+    ];
+    let run = |extra: &[&str], code| streams(&tmp.0, &[args.as_slice(), extra].concat(), code);
+    let parse = |s: String| {
+        serde_json::from_str::<Value>(s.lines().find(|s| s.starts_with('{')).unwrap()).unwrap()
+    };
+    let bundle = parse(run(&["--profile-generate"], 0).0);
+    run(&["--schedule-arithmetic"], 2);
+    run(&["--mixed-rotations"], 2);
+    run(&["--profile-generate", "--mixed-rotations", "--schedule-arithmetic"], 2);
+    let mixed = parse(run(&["--profile-generate", "--mixed-rotations"], 0).0);
+    assert_eq!(mixed, bundle);
+    // No independent loops or calls in this item. Keep one copy of each map.
+    let scheduled = parse(run(&["--profile-generate", "--schedule-arithmetic"], 0).0);
+    assert_eq!(scheduled, bundle);
+    let variants = &bundle["variants"];
+    assert_eq!(variants.as_array().unwrap().len(), 3);
+    assert_eq!(variants[0]["source"], parse(run(&[], 0).0)["source"]);
+    let checks = json!(["a".repeat(64), "b".repeat(64), "c".repeat(64)]);
+    let row = |i: usize, ns: [u64; 3]| {
+        json!({
+            "id": variants[i]["id"], "width": 128, "checks": checks,
+            "ns": ns, "library": "e".repeat(64), "air": {"instructions": 10},
+            "source": "UNTRUSTED"
+        })
+    };
+    let data = json!({
+        "format": "makoto-metal-pgo-1", "core": bundle["core"], "set": bundle["set"],
+        "item": "word::value", "device_function": false, "device": {"registry_id":"123"},
+        "workload": "f".repeat(64), "checks": checks,
+        "records": [row(0,[70,50,60]), row(1,[40,30,9999]), row(2,[41,42,43])]
+    });
+    let apply = |data: &Value, code| {
+        fs::write(tmp.0.join("feedback.json"), data.to_string()).unwrap();
+        run(&["--profile-use", "feedback.json"], code)
+    };
+    let winner = parse(apply(&data, 0).0);
+    assert_eq!(winner["source"], variants[1]["source"]);
+    assert_eq!(winner["profile"]["record"], 1);
+    assert_eq!(winner["profile"]["width"], 128);
+    assert_eq!(winner["profile"]["median_ns"], 40.0);
+    let mut tie = data.clone();
+    tie["records"][0]["ns"] = json!([39, 40, 41]);
+    assert_eq!(parse(apply(&tie, 0).0)["profile"]["record"], 0);
+    for (key, bad) in [
+        ("/set", json!("stale")),
+        ("/core", json!("stale")),
+        ("/device_function", json!(true)),
+        ("/records/0/id", variants[2]["id"].clone()),
+        ("/records/1/id", json!("unknown")),
+        ("/records/0/width", json!(0)),
+        ("/records/0/checks/0", json!("d".repeat(64))),
+        ("/records/1/ns", json!([10, 20])),
+        ("/records/1/ns/0", json!(-1)),
+        ("/records", json!([row(2, [1, 2, 3])])),
+    ] {
+        let mut invalid = data.clone();
+        *invalid.pointer_mut(key).unwrap() = bad;
+        let (out, err) = apply(&invalid, 1);
+        assert!(!out.contains("mk_map") && err.contains("K0104"), "{key}");
+    }
+    run(&["--profile-generate", "--unroll"], 2);
+    run(&["--profile-generate", "--profile-use", "feedback.json"], 2);
+    run(
+        &["--profile-use", "feedback.json", "--items-per-thread", "2"],
+        2,
+    );
+    fs::write(tmp.0.join("src/word.mkt"), "pub fn value() -> u8 { 11 }\n").unwrap();
+    let (out, err) = apply(&data, 1);
+    assert!(!out.contains("mk_map") && err.contains("word::value"));
+}

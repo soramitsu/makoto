@@ -1568,6 +1568,20 @@ actix-web, tokio, reqwest and serde code, with Kasumi as the only state store.
   The installed compiler keeps the S0 rebuild rule and needs no Lean installation.
   [Scope and reproduction](../formal/native/windows/README.md)
 
+## Function learning
+
+- **D-206. Fit candidate function bodies offline.** Kamotsu uses the local
+  `makoto-learn` crate to fit and select models and emit ordinary Makoto source.
+  The crate has no dependencies. This keeps model selection separate from the
+  compiler's proof rules and avoids adding a training runtime to applications.
+  Accepting a candidate from a sample score alone would allow a well-fitted
+  function to break its specification on unseen inputs. Kamotsu therefore checks
+  the package before and after fitting and preserves the sealed specification.
+  For latency selection it times verified candidates using the native backend
+  and checks native results against the interpreter. Static selection remains
+  available when a reproducible ranking is needed. The timing report carries
+  no proof authority.
+
 ## Open questions for the project owner
 
 - **Q-1. Names** for the registry and the linker driver, now that Kura and Musubi are known

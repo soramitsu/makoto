@@ -1,0 +1,76 @@
+fn clip(x: i32) -> u8 {
+    if x < 0 { 0u8 } else if x > 255 { 255u8 } else { x as u8 }
+}
+
+fn send(state: u8, gain: u8, loss: u8) -> u8 {
+    clip((state as i32) + 2 * (gain as i32) - (loss as i32))
+}
+
+pub fn signal(
+    base: &[u8],
+    extra: &[u8],
+    src: &[u32],
+    dst: &[u32],
+    gain: &[u8],
+    loss: &[u8],
+    root: u32,
+) -> u8 {
+    if base.len() > 4096
+        || src.len() > 4096
+        || base.len() != extra.len()
+        || src.len() != dst.len()
+        || src.len() != gain.len()
+        || src.len() != loss.len()
+        || (root as usize) >= base.len() {
+        return 0;
+    }
+    let mut total = 0u32;
+    let mut i: usize = 0;
+    while i < src.len()
+        invariant i <= src.len()
+        invariant total <= 255 * i
+        decreases src.len() - i
+    {
+        let u = src[i];
+        let v = dst[i];
+        if (u as usize) >= base.len() || (v as usize) >= base.len() {
+            return 0;
+        }
+        if v == root {
+            // Collect every message that reached this sender in round one.
+            let mut incoming = 0u32;
+            let mut j: usize = 0;
+            while j < src.len()
+                invariant j <= src.len()
+                invariant incoming <= 255 * j
+                decreases src.len() - j
+            {
+                if dst[j] == u {
+                    let from = src[j] as usize;
+                    if from >= base.len() {
+                        return 0;
+                    }
+                    let reading = clip((base[from] as i32) + 2 * (extra[from] as i32));
+                    incoming = incoming + (send(reading, gain[j], loss[j]) as u32);
+                }
+                j = j + 1;
+            }
+            let state = if incoming > 255 { 255u8 } else { incoming as u8 };
+            total = total + (send(state, gain[i], loss[i]) as u32);
+        }
+        i = i + 1;
+    }
+    if total > 255 { 255u8 } else { total as u8 }
+}
+
+pub fn preview(
+    base: &[u8],
+    extra: &[u8],
+    src: &[u32],
+    dst: &[u32],
+    gain: &[u8],
+    loss: &[u8],
+    root: u32,
+) -> u8 {
+    signal(&base, &extra, &src, &dst, &gain, &loss, root)
+}

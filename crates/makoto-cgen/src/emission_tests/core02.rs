@@ -1,6 +1,8 @@
 //! Native behaviour of the 0.2 Core extensions. Run the generated C
 //! optimised on every supported host and under ASan and UBSan on Unix.
 use crate::emit::translation_unit;
+#[path = "fold_stack.rs"]
+mod fold_stack;
 use crate::Mode;
 use makoto_base::Span;
 use makoto_core::*;

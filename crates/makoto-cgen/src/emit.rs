@@ -10,6 +10,8 @@ mod slice_sum;
 mod slice_compare;
 #[path = "emit_02.rs"]
 mod emit_02;
+#[path = "fold_stack.rs"]
+mod fold_stack;
 
 use crate::copy_crc::{Path, Route, Routes};
 use crate::integer::{self, Operation};
@@ -434,7 +436,16 @@ pub(super) fn translation_unit_inner(
                 code.line("mk_commit_copy(pending);");
             }
         }
+        let fold = if profile_02 && route.is_none() && count == 0 && !projected {
+            fold_stack::Plan::analyze(id, func, body)
+        } else {
+            None
+        };
+        if let Some(plan) = &fold {
+            plan.begin(&mut code, &mut layout, func)?;
+        }
         let mut emitter = Function {
+            fold: fold.as_ref(),
             target,
             test_world: inputs.is_some(),
             test_process: test_process || inputs.is_some(),
@@ -468,6 +479,9 @@ pub(super) fn translation_unit_inner(
             loops: Vec::new(),
         };
         emitter.block(body)?;
+        if let Some(plan) = &fold {
+            plan.finish(&mut code);
+        }
         code.end();
     }
     if let Some(modules) = library {
@@ -995,6 +1009,7 @@ fn c_bytes(bytes: &[u8]) -> String {
 }
 
 struct Function<'p, 'e> {
+    fold: Option<&'e fold_stack::Plan>,
     target: crate::target::Target,
     test_world: bool,
     test_process: bool,
@@ -1537,7 +1552,11 @@ impl Function<'_, '_> {
                     Some(op) => self.operand(op, span)?.1,
                     None => "(mk_unit){0}".to_owned(),
                 };
-                self.out.line(format!("return {ret};"));
+                if self.fold.is_some() {
+                    self.out.line(format!("mk_result = {ret}; goto mk_ascend;"));
+                } else {
+                    self.out.line(format!("return {ret};"));
+                }
             }
             StmtKind::Unreachable if self.mode == Mode::Checked => {
                 self.fault(stmt, "unreachable", None)?
@@ -2046,6 +2065,13 @@ impl Function<'_, '_> {
                 }
             };
             actuals.push(actual);
+        }
+        if let (Some(fold), Some(slot)) = (self.fold, dst) {
+            if self.id == id {
+                let (_, result) = self.slot(slot, span)?;
+                fold.suspend(self.out, site, &actuals, &result);
+                return Ok(());
+            }
         }
         let plan = self.reuse.call(self.id.index(), site);
         let forward = plan.map_or(&[][..], |p| p.forward.as_slice());

@@ -4,6 +4,7 @@
 //! ```text
 //! makotoc [--message-format human|json] check        [<package dir>]
 //! makotoc [--message-format human|json] emit-core    [--pretty] [<package dir>]
+//! makotoc emit-metal --release --item module::name [--device-function] [--library-json] [<package dir>]
 //! makotoc [--message-format human|json] emit-c       [--release] [--tune portable|arm64|metal] [--library|--library-json [--kernels]|--header] [<package dir>]
 //! makotoc [--message-format human|json] obligations  [<package dir>]
 //! makotoc [--message-format human|json] run          [<package dir>]
@@ -23,6 +24,7 @@ use makoto_cgen::{target::Target as Tune, Mode};
 use serde_json::json;
 use std::io::Write;
 use std::path::PathBuf;
+mod metal;
 
 const HELP: &str = "\
 makotoc — the Makoto compiler driver (toolchain 0.1.0, stage S0)
@@ -32,6 +34,14 @@ usage: makotoc [--message-format human|json] <command> [options] [<package dir>]
 commands:
   check                 check the package and prove its obligations
   emit-core [--pretty]  prove the package and print Core
+  emit-metal --release --item module::function [--library-json] [--unroll]
+                        emit a Metal map kernel or --device-function
+                        standalone maps accept --items-per-thread 1|2|4
+                        --profile-generate emits JSON training variants
+                        --schedule-arithmetic profiles independent iteration and call schedules
+                        --mixed-rotations profiles rotation lowering by shift distance
+                        --profile-use FILE recompiles with measured feedback
+                        --record-sink ROWSxWORDS adds a fixed uint record writer to a device function
   emit-c [--release] [--library]  print proved C with a binary entry or the public library ABI
   emit-c --header       print a proved library’s public C11 ABI declarations
   emit-c --library-json [--release]  print a JSON object with source and header from one proof replay
@@ -54,10 +64,36 @@ fn real_main(args: Vec<String>) -> i32 {
     let mut format = Format::Human;
     let mut flags = Vec::new();
     let mut tune = None;
+    let mut item = None;
+    let mut factor = None;
+    let mut profile = None;
+    let mut record_sink = None;
     let mut positional = Vec::new();
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
+            "--record-sink" => {
+                if record_sink.is_some() { return usage("specify --record-sink only once"); }
+                record_sink = it.next().filter(|s| !s.starts_with('-'));
+                if record_sink.is_none() { return usage("expected ROWSxWORDS after --record-sink"); }
+            }
+            "--profile-use" => {
+                if profile.is_some() { return usage("specify --profile-use only once"); }
+                profile = it.next().filter(|v| !v.is_empty() && !v.starts_with('-'));
+                if profile.is_none() { return usage("expected profile path after --profile-use"); }
+            }
+            "--item" => {
+                if item.is_some() { return usage("specify --item only once"); }
+                item = it.next().filter(|v| !v.is_empty() && !v.starts_with('-'));
+                if item.is_none() { return usage("expected module::function after --item"); }
+            }
+            "--items-per-thread" => {
+                if factor.is_some() { return usage("specify --items-per-thread only once"); }
+                factor = Some(match it.next().as_deref() {
+                    Some("1") => 1, Some("2") => 2, Some("4") => 4,
+                    _ => return usage("--items-per-thread takes 1, 2 or 4"),
+                });
+            }
             "--tune" => {
                 if tune.is_some() {
                     return usage("specify --tune only once");
@@ -90,12 +126,22 @@ fn real_main(args: Vec<String>) -> i32 {
     };
     let allowed: &[&str] = match command.as_str() {
         "emit-core" => &["--pretty"],
+        "emit-metal" => &["--release", "--device-function", "--library-json", "--unroll", "--profile-generate", "--schedule-arithmetic", "--mixed-rotations"],
         "emit-c" => &["--release", "--library", "--header", "--library-json", "--kernels"],
         "check" | "obligations" | "run" => &[],
         other => return usage(&format!("unknown command `{other}`")),
     };
     if let Some(f) = flags.iter().find(|f| !allowed.contains(&f.as_str())) {
         return usage(&format!("unknown option `{f}` for `makotoc {command}`"));
+    }
+    if command != "emit-metal" && record_sink.is_some() {
+        return usage("--record-sink applies to emit-metal only");
+    }
+    if command != "emit-metal" && profile.is_some() {
+        return usage("--profile-use applies to emit-metal only");
+    }
+    if command != "emit-metal" && (item.is_some() || factor.is_some()) {
+        return usage("--item and --items-per-thread apply to emit-metal only");
     }
     if tune.is_some() && (command != "emit-c" || !flags.iter().any(|f| f == "--release")) {
         return usage("--tune requires emit-c --release");
@@ -108,12 +154,13 @@ fn real_main(args: Vec<String>) -> i32 {
     if library_pair && flags.iter().any(|f| f == "--header" || f == "--library") {
         return usage("--library-json selects both library outputs and takes no other output selector");
     }
-    let reporter = if command == "run" || library_pair { Reporter::new(format).with_json_on_stderr() } else { Reporter::new(format) };
+    let reporter = if command == "run" || command == "emit-metal" || library_pair { Reporter::new(format).with_json_on_stderr() } else { Reporter::new(format) };
     let root = std::fs::canonicalize(&dir).unwrap_or(dir);
     let ctx = Ctx::new(root, &reporter);
     match command.as_str() {
         "check" => kamotsu::commands::check::run(&ctx),
         "run" => kamotsu::commands::run::run(&ctx),
+        "emit-metal" => metal::run(&ctx, &flags, item.as_deref(), factor, profile.as_deref(), record_sink.as_deref()),
         "emit-core" => {
             let Some(pkg) = ctx.load() else { return FAILURE };
             let verified = match kamotsu::compiler::check(&ctx, &pkg) {

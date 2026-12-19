@@ -73,13 +73,14 @@ and produces an Ofuda.
 | `kamotsu generate --check` | rerun the pinned generator and compare every output with the package sources | yes |
 | `kamotsu generate --inputs-digest` | print the raw SHA-256 pin for the declared input tree | yes |
 | `kamotsu check` | verify the linked program through the compiler, including static checks and proof replay | yes |
+| `kamotsu learn --item M::F --as M::G (--max-error N \| --keys FILE) [--architecture FAMILY] [--hops N] [--samples N \| --inputs FILE] [--optimize OBJECTIVE] [--selection native\|static] [--out DIR]` | select a model, check the new body against the sealed specification and write a separate source package with a fit report ([examples and limits](../docs/learn.md)) | yes |
 | `kamotsu prove [--item <path>]` | produce and replay evidence with the selected proof profile, update the lock and report open obligations. With `--item`, only that item's lock entries are updated | yes |
 | `kamotsu prove --export <dir>` | write open obligations as AI-protocol requests (ch. 04 §8) | yes |
 | `kamotsu prove --report <file>` | also write a proof report in the provisional format of ch. 07 §4.1 | yes |
 | `kamotsu proof-coverage [--report <file>]` | measure which obligations replay under the native profile and report open obligations without changing the lock | yes |
 | `kamotsu build` | verify the linked program and build with defensive runtime safety checks | yes |
 | `kamotsu review [--write FILE]` | report the sealed specification and optionally export the exact signing payload to a new file | yes |
-| `… --expect-review DIGEST` | require this reviewed subject on single-package `review`, `check`, `build` or `verify` | yes |
+| `… --expect-review DIGEST` | require this reviewed subject on single-package `review`, `check`, `learn`, `build` or `verify` | yes |
 | `kamotsu build --release [--locked] [--policy FILE] [--reviews DIR]` | verify the linked program, enforce release policy, build a reproducible artifact and write its Ofuda and evidence bundle. `--locked` preserves the lock and refuses an out-of-date lock | yes |
 | `kamotsu run` | verify the linked program and execute it in the reference interpreter | yes |
 | `kamotsu test` | verify the linked program, then run `#[test]` functions and spec `example`s in the interpreter. `--coverage` exports executable line coverage. `--native` also compares back-end execution | yes |
@@ -1826,6 +1827,17 @@ The emitter is kept small enough to inspect, and obeys:
   place or disjoint from the writes. Pointer provenance and machine-code translation
   still rely on the trusted back end.
   [Scheduling proofs](../formal/lean/Makoto/NativeLoops.lean) · [Checked-map proof](../formal/lean/audit/ParallelMap.lean) · [Chunk arithmetic proof](../formal/lean/audit/ParallelChunkWords.lean)
+- **Borrowed tree folds.** In 0.2, checked and release C can use a continuation
+  stack for a total function with a shared record argument, a `u64` measure
+  argument and a scalar result. The [analysis](../crates/makoto-cgen/src/fold_stack.rs)
+  checks for direct calls on boxed children, scalar locals, immutable bindings,
+  exhaustive branches and no other calls or loops. It computes the locals
+  needed after each call. The generated code saves those values and the
+  resumption site, evaluates the child and resumes with the returned scalar.
+  The first 32 frames use fixed local storage. A deeper descent obtains
+  256-frame pages via `calloc` and frees them while returning. Allocation
+  failure terminates native execution. Core, the termination check and
+  the interpreter's active-call limit are unchanged.
 - **Closure.** On macOS the linked artifact's imported symbols are checked against the allowed
   libSystem runtime set. The macOS recipe permits the standard stream objects and
   console and exit calls (`___stdinp`, `___stdoutp`, `___stderrp`, `_fgetc`, `_ferror`,

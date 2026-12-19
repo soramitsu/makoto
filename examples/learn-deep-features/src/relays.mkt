@@ -1,0 +1,75 @@
+fn clip(x: i32) -> u8 {
+    if x < 0 { 0u8 } else if x > 255 { 255u8 } else { x as u8 }
+}
+
+fn send(state: u8, gain: u8, loss: u8) -> u8 {
+    clip((state as i32) + 2 * (gain as i32) - (loss as i32))
+}
+
+pub fn signal(
+    base: &[u8],
+    extra: &[u8],
+    src: &[u32],
+    dst: &[u32],
+    gain: &[u8],
+    loss: &[u8],
+    root: u32,
+) -> u8 {
+    if base.len() > 4096
+        || src.len() == 0
+        || src.len() > 4096
+        || base.len() != extra.len()
+        || src.len() != dst.len()
+        || src.len() != gain.len()
+        || src.len() != loss.len()
+        || (root as usize) >= base.len() {
+        return 0;
+    }
+    let mut state = [0u8; 4096];
+    let mut i: usize = 0;
+    while i < base.len()
+        invariant i <= base.len()
+        decreases base.len() - i
+    {
+        state[i] = clip((base[i] as i32) + 2 * (extra[i] as i32));
+        i = i + 1;
+    }
+    let mut step: usize = 0;
+    while step < 8
+        invariant step <= 8
+        decreases 8 - step
+    {
+        let mut next = [0u8; 4096];
+        let mut j: usize = 0;
+        while j < src.len()
+            invariant j <= src.len()
+            decreases src.len() - j
+        {
+            let u = src[j] as usize;
+            let v = dst[j] as usize;
+            if u >= base.len() || v >= base.len() {
+                return 0;
+            }
+            // Clip each message before adding it to the receiver.
+            let message = send(state[u], gain[j], loss[j]);
+            let sum = (next[v] as u16) + (message as u16);
+            next[v] = if sum > 255 { 255u8 } else { sum as u8 };
+            j = j + 1;
+        }
+        state = next;
+        step = step + 1;
+    }
+    state[root as usize]
+}
+
+pub fn preview(
+    base: &[u8],
+    extra: &[u8],
+    src: &[u32],
+    dst: &[u32],
+    gain: &[u8],
+    loss: &[u8],
+    root: u32,
+) -> u8 {
+    signal(&base, &extra, &src, &dst, &gain, &loss, root)
+}

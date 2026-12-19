@@ -1,0 +1,302 @@
+//! Read labels from a checked teacher or the ranks of a sorted data set.
+//! A specification example only describes an allowed or forbidden outcome.
+use super::benchmark::{self, Case};
+use super::numeric::Numeric;
+use super::options::Task;
+use super::structured::Structured;
+use makoto_base::{digest, DigestKind};
+use makoto_core::{ClauseOrigin, FnId, IntTy, ParamMode, Program, QName, Ty};
+use makoto_interp::{Interpreter, Outcome, Run, Value};
+use serde_json::{json, Value as Json};
+use std::io::Read;
+use std::path::Path;
+
+pub(super) fn function(p: &Program, name: &QName, task: &Task) -> Result<FnId, String> {
+    let index = p
+        .fns
+        .iter()
+        .position(|f| f.name == *name)
+        .ok_or_else(|| format!("unknown function `{name}`"))?;
+    let id = FnId(index as u32);
+    let f = p.func(id);
+    if !f.public
+        || f.test
+        || !makoto_core::pure_call_closure(p, id)
+        || !f.ensures.iter().any(|c| c.origin == ClauseOrigin::SpecFile)
+    {
+        return Err(format!(
+            "`{name}` must be public, total and pure with a sealed postcondition"
+        ));
+    }
+    if matches!(task, Task::Approx { .. }) {
+        return Ok(id);
+    }
+    let params: Vec<_> = f
+        .params
+        .iter()
+        .map(|a| (a.mode, &f.locals[a.local.index()].ty))
+        .collect();
+    if params
+        != [
+            (ParamMode::Ref, &Ty::Slice(Box::new(Ty::Int(IntTy::U32)))),
+            (ParamMode::Value, &Ty::Int(IntTy::U32)),
+        ]
+        || f.ret != Ty::Option(Box::new(Ty::Int(IntTy::Usize)))
+    {
+        return Err(format!(
+            "ineligible signature for `{name}`, expected fn(&[u32], u32) -> Option<usize>"
+        ));
+    }
+    Ok(id)
+}
+
+pub(super) enum Fit {
+    Structured(Box<Structured>),
+    Numeric(Box<Numeric>),
+    Lookup {
+        divisor: u32,
+        keys: Vec<u32>,
+        unique: usize,
+        hits: usize,
+        source: String,
+    },
+}
+
+pub(super) fn clean_run(run: &Run) -> bool {
+    run.contracts_ok()
+        && run.unknown.is_empty()
+        && run.conformance.is_empty()
+        && run.dropped_records == 0
+}
+
+fn lookup(path: &Path) -> Result<Fit, String> {
+    const LIMIT: u64 = 1024 * 1024;
+    let mut bytes = vec![];
+    std::fs::File::open(path)
+        .and_then(|file| file.take(LIMIT + 1).read_to_end(&mut bytes))
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    if bytes.len() as u64 > LIMIT {
+        return Err("--keys exceeds 1 MiB".into());
+    }
+    let keys: Vec<u32> = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("--keys requires a JSON array of u32 values: {e}"))?;
+    if !(1..=65535).contains(&keys.len()) || !keys.is_sorted() {
+        return Err("--keys requires 1 to 65535 non-decreasing u32 keys".into());
+    }
+    // Tied keys always take the fallback. Retain their space in the rank
+    // sequence without letting them bias the learned divisor.
+    let samples: Vec<_> = keys
+        .iter()
+        .enumerate()
+        .filter(|&(i, x)| (i == 0 || keys[i - 1] != *x) && keys.get(i + 1) != Some(x))
+        .map(|(i, &x)| (x, i))
+        .collect();
+    let divisor = makoto_learn::fit_stride(&samples)?;
+    let hits = samples
+        .iter()
+        .filter(|&&(x, i)| (x / divisor) as usize == i)
+        .count();
+    Ok(Fit::Lookup {
+        divisor,
+        keys,
+        unique: samples.len(),
+        hits,
+        source: digest(DigestKind::Source, &bytes).to_string(),
+    })
+}
+
+impl Fit {
+    pub(super) fn new(
+        p: &Program,
+        teacher: FnId,
+        target: FnId,
+        task: &Task,
+    ) -> Result<Self, String> {
+        match task {
+            Task::Approx { .. } => match Structured::train(p, teacher, target, task)? {
+                Some(s) => Ok(Self::Structured(Box::new(s))),
+                None => Ok(Self::Numeric(Box::new(Numeric::train(
+                    p, teacher, target, task,
+                )?))),
+            },
+            Task::Lookup(path) => lookup(path),
+        }
+    }
+    pub(super) fn choices(&self) -> Vec<Vec<usize>> {
+        match self {
+            Self::Numeric(n) => n.choices(),
+            Self::Structured(s) => s.choices(),
+            Self::Lookup { .. } => vec![vec![]],
+        }
+    }
+    pub(super) fn optimization(&self, choice: &[usize], native: bool) -> Option<&'static str> {
+        match self {
+            Self::Numeric(n) => n.optimization(choice),
+            Self::Structured(s) if native => s.optimization(choice[0]),
+            _ => None,
+        }
+    }
+    pub(super) fn helper(&self, choice: &[usize]) -> Option<&str> {
+        if let Self::Structured(s) = self {
+            s.helper(choice[0])
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn body(
+        &self,
+        params: &[makoto_syntax::ast::Param],
+        teacher: &str,
+        choice: &[usize],
+        optimized: bool,
+    ) -> Result<String, String> {
+        match self {
+            Self::Numeric(n) => n.body(params, choice, optimized),
+            Self::Structured(s) => Ok(s.body(choice[0], optimized)),
+            Self::Lookup { divisor, .. } => Ok(makoto_learn::lookup_body(
+                &params[0].name.name,
+                &params[1].name.name,
+                teacher,
+                *divisor,
+            )),
+        }
+    }
+
+    pub(super) fn model(&self, choice: &[usize]) -> Json {
+        match self {
+            Self::Numeric(n) => n.model(choice),
+            Self::Structured(s) => s.model(choice[0]),
+            Self::Lookup {
+                divisor,
+                unique,
+                source,
+                ..
+            } => json!({
+                "family":"guarded-rank", "divisor":divisor, "observations":unique, "keys_digest":source,
+            }),
+        }
+    }
+
+    // Build the same benchmark set for every proof-admitted proposal.
+    // The expected values come from running the checked Core, independently
+    // of the native compiler and of the fitter's integer evaluator.
+    pub(super) fn measure(&self, p: &Program, teacher: FnId, target: FnId) -> Result<Json, String> {
+        let args = match self {
+            Self::Numeric(n) => n.benchmark_inputs(),
+            Self::Structured(s) => s.benchmark_inputs(),
+            Self::Lookup { keys, .. } => {
+                let data = &keys[..keys.len().min(32)];
+                let slice = Value::Array(
+                    data.iter()
+                        .map(|&x| Value::int(x.into(), IntTy::U32))
+                        .collect(),
+                );
+                data.iter()
+                    .copied()
+                    .chain([0, u32::MAX])
+                    .map(|q| vec![slice.clone(), Value::int(q.into(), IntTy::U32)])
+                    .collect()
+            }
+        };
+        let batch: Vec<_> = args.into_iter().map(|args| (args, vec![])).collect();
+        let interp = Interpreter::new(p)
+            .map_err(|e| e.to_string())?
+            .with_contract_checking(false);
+        let execute = |id| {
+            interp
+                .run_function_batch(id, &batch)
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .map(|run| {
+                    if clean_run(&run) {
+                        if let Outcome::Returned(v) = run.outcome {
+                            return Ok(v);
+                        }
+                    }
+                    Err(format!(
+                        "{} failed on native benchmark input",
+                        p.func(id).name
+                    ))
+                })
+                .collect::<Result<Vec<_>, String>>()
+        };
+        let reference = execute(teacher)?;
+        let expected = execute(target)?;
+        let cases: Vec<_> = batch
+            .into_iter()
+            .zip(reference)
+            .zip(expected)
+            .map(|(((args, _), expected_teacher), expected_target)| Case {
+                args,
+                expected_teacher,
+                expected_target,
+            })
+            .collect();
+        benchmark::measure(p, teacher, target, &cases)
+    }
+
+    pub(super) fn validate(
+        &self,
+        p: &Program,
+        teacher: FnId,
+        target: FnId,
+        choice: &[usize],
+    ) -> Result<Json, String> {
+        match self {
+            Self::Numeric(n) => n.validate(p, target, choice),
+            Self::Structured(s) => s.validate(p, target, choice[0]),
+            Self::Lookup { keys, hits, .. } => {
+                // Keep dynamic quantifiers bounded even for long training tables.
+                // The full-table fit score is separate from these execution probes.
+                let data = &keys[..keys.len().min(32)];
+                let mut queries = data.to_vec();
+                queries.extend([0, u32::MAX]);
+                queries.sort_unstable();
+                queries.dedup();
+                let slice = Value::Array(
+                    data.iter()
+                        .map(|&x| Value::int(x.into(), IntTy::U32))
+                        .collect(),
+                );
+                let inputs: Vec<_> = queries
+                    .iter()
+                    .map(|&q| {
+                        (
+                            vec![slice.clone(), Value::int(q.into(), IntTy::U32)],
+                            vec![],
+                        )
+                    })
+                    .collect();
+                let interp = Interpreter::new(p).map_err(|e| e.to_string())?;
+                let execute = |id| {
+                    interp
+                        .run_function_batch(id, &inputs)
+                        .map_err(|e| e.to_string())
+                };
+                let reference = execute(teacher)?;
+                let actual = execute(target)?;
+                for ((a, b), q) in reference.iter().zip(&actual).zip(&queries) {
+                    let valid = match &a.outcome {
+                        Outcome::Returned(Value::Option(None)) => !data.contains(q),
+                        Outcome::Returned(Value::Option(Some(i))) => {
+                            matches!(**i, Value::Int(k, IntTy::Usize) if data.get(k as usize) == Some(q))
+                        }
+                        _ => false,
+                    };
+                    if !valid || a.outcome != b.outcome || !clean_run(a) || !clean_run(b) {
+                        return Err(format!(
+                            "lookup comparison failed for key {q} on the first {} entries",
+                            data.len()
+                        ));
+                    }
+                }
+                Ok(
+                    json!({"inputs":keys.len(), "direct_hits":hits, "probe_keys":data.len(),
+                          "probe_queries":queries.len(), "teacher_steps":reference.iter().map(|r| r.steps).sum::<u64>(),
+                          "candidate_steps":actual.iter().map(|r| r.steps).sum::<u64>()}),
+                )
+            }
+        }
+    }
+}

@@ -23,6 +23,7 @@ mod int128;
 mod integer;
 mod layout;
 mod literal_inputs;
+pub mod metal;
 mod fixed_indices;
 mod host_libraries;
 mod parallel_loops;

@@ -21,6 +21,12 @@ commands:
   why --rebuild <step>               explain a step in this root's latest build
   generate [--check | --inputs-digest]
                                      reproduce declared sources, check them, or print the input pin
+  learn --item MODULE::FN --as MODULE::FN (--max-error N | --keys FILE)
+        [--architecture auto|constant|affine|tree|relu|deep|scale|gnn|fold] [--hops 1..8]
+        [--samples N | --inputs FILE]
+        [--optimize latency|accuracy|size] [--selection native|static] [--out NEW-DIR] [--expect-review DIGEST]
+                                     fit a model or guarded lookup, benchmark latency,
+                                     replay proofs and write a separate package and learn.json
   fetch [--catalog <sources.toml>] [--root <name>] [--online]
                                      import exact Git pins into a source control directory
   registry digest <index.toml>       print the canonical digest of a local registry snapshot
@@ -228,8 +234,8 @@ fn replace_refused(command: &str) -> i32 {
 fn check_plan_flags(command: &str, args: &[String], request: &Request, extras: &PlanExtras) -> Result<(), i32> {
     let has = |flag: &str| args.iter().any(|a| a == flag);
     let workspace = has("--workspace");
-    if request.expected_review.is_some() && (workspace || !matches!(command, "review" | "check" | "build" | "verify")) {
-        return Err(usage("--expect-review applies to review, check, build or verify for one package"));
+    if request.expected_review.is_some() && (workspace || !matches!(command, "review" | "check" | "build" | "verify" | "learn")) {
+        return Err(usage("--expect-review applies to review, check, build, verify or learn for one package"));
     }
     if request.unreviewed && (request.reviews.is_some() ||
         !(command == "verify" || command == "build" && has("--release"))) {
@@ -624,7 +630,7 @@ fn real_main(args: Vec<String>) -> i32 {
     let ctx = Ctx { request, ..Ctx::new(root, &reporter) };
     // [0.2] A 0.2 package asking for a 0.1 proof profile is refused before any build step
     // (O0920; ch. 05 §11.1): nothing is written, not even the build history.
-    if matches!(command.as_str(), "plan" | "check" | "build" | "prove" | "test" | "run" | "proof-coverage") {
+    if matches!(command.as_str(), "plan" | "check" | "build" | "prove" | "test" | "run" | "proof-coverage" | "learn") {
         if let Some(status) = commands::refuse_profile_01(&ctx) {
             return status;
         }
@@ -648,6 +654,10 @@ fn real_main(args: Vec<String>) -> i32 {
             [flag, path] if flag == "--write" && !path.starts_with('-') && !path.is_empty() =>
                 kamotsu::review::run(&ctx, Some(Path::new(path))),
             _ => usage("use review [--write FILE] [--expect-review DIGEST]"),
+        },
+        "learn" => match commands::learn::Options::parse(args) {
+            Ok(options) => commands::learn::run(&ctx, &options),
+            Err(message) => usage(&message),
         },
         "generate" => {
             use kamotsu::generator::{self, Mode};

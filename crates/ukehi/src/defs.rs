@@ -109,7 +109,7 @@ pub(crate) fn defs_text(p: &Program) -> R<String> {
             TypeDef::Struct(s) => {
                 let tail = recursive::tail(p, id, s)?;
                 if tail.is_none() && tdeps[i].contains(&i) {
-                    return Err(shape(s.span, "a recursive type without a single Option<Box<Self>> field"));
+                    return Err(shape(s.span, "a recursive type without an Option<Box<Self>> field"));
                 }
                 blocks.push(struct_block(p, id, s, tail.is_some())?);
                 if let Some(tail) = tail {

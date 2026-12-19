@@ -8,6 +8,7 @@ pub mod check;
 pub mod explain;
 pub mod fmt;
 pub mod interp;
+pub mod learn;
 pub mod lint;
 pub mod new;
 pub mod plan;

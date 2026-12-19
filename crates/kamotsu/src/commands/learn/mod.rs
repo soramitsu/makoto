@@ -1,0 +1,387 @@
+//! Offline source synthesis. The fitter supplies a replacement block and,
+//! for recursive folds, an optional private helper.
+//! Both snapshots go through ordinary compilation, including proof replay.
+//! Only the second snapshot's checked source bytes are published.
+mod benchmark;
+mod data;
+mod dynamic;
+mod feature_emit;
+mod fit;
+mod graph_emit;
+mod numeric;
+mod options;
+mod recursive;
+mod shape;
+mod structured;
+
+pub use options::Options;
+
+use super::{Ctx, FAILURE, SUCCESS};
+use crate::native::WorkDir;
+use crate::package::{frozen, graph};
+use crate::{codes, compiler, prove, review, Format};
+use fit::{function, Fit};
+use makoto_base::{Diagnostic, FileId, SourceMap, Span};
+use makoto_core::{contract_model_digest, QName};
+use makoto_syntax::ast::ItemKind;
+use ofuda::Snapshot;
+use serde_json::json;
+use std::fs;
+use std::io;
+use std::path::Path;
+
+fn refuse(ctx: &Ctx, message: impl Into<String>) -> i32 {
+    ctx.reporter.diagnostic(
+        &Diagnostic::error(codes::LEARN, Span::DUMMY, message),
+        &SourceMap::new(),
+    );
+    FAILURE
+}
+
+pub fn run(ctx: &Ctx, options: &Options) -> i32 {
+    learn(ctx, options).err().unwrap_or(SUCCESS)
+}
+
+fn learn(ctx: &Ctx, options: &Options) -> Result<(), i32> {
+    let fail = |message: String| refuse(ctx, message);
+    let graph = graph::discover(&ctx.root).map_err(|err| {
+        ctx.diags(&err.diagnostics, &err.map);
+        FAILURE
+    })?;
+    let root = &graph.nodes[&graph.root];
+    if graph.nodes.len() != 1 || graph.source_lock.is_some() || root.manifest.generator.is_some() {
+        return Err(refuse(
+            ctx,
+            "learn needs an editable standalone package without dependencies or a pinned generator",
+        ));
+    }
+    if options.item == options.target
+        || options.item.module != options.target.module
+        || !root.owned_modules().contains(&options.target.module)
+    {
+        return Err(refuse(
+            ctx,
+            "choose two distinct functions in the same module owned by this package",
+        ));
+    }
+    let destination = options.out.clone().unwrap_or_else(|| {
+        ctx.target()
+            .join("learn")
+            .join(format!("{}-{}", options.target.module, options.target.name))
+    });
+    check_output(&ctx.root, &destination)
+        .map_err(|e| fail(format!("invalid output {}: {e}", destination.display())))?;
+    let original = ctx
+        .report_load(frozen::compile(&ctx.root, graph.clone()))
+        .ok_or(FAILURE)?;
+    let p = original.program();
+    let teacher = function(p, &options.item, &options.task).map_err(fail)?;
+    let target = function(p, &options.target, &options.task).map_err(fail)?;
+    if matches!(options.task, options::Task::Lookup(_))
+        && crate::certify::intrinsic_contract(p.func(teacher))
+            != crate::certify::intrinsic_contract(p.func(target))
+    {
+        return Err(refuse(
+            ctx,
+            "guarded lookup needs matching requires and ensures clauses",
+        ));
+    }
+    let identity = contract_model_digest(p, teacher)
+        .ok_or_else(|| refuse(ctx, "cannot identify the teacher's executable closure"))?;
+    compiler::check(ctx, &original)?;
+    let fit = Fit::new(p, teacher, target, &options.task).map_err(fail)?;
+    let mut choices = vec![];
+    for ranks in fit.choices() {
+        if let Some(optimization) = fit.optimization(&ranks, options.native) {
+            choices.push((ranks.clone(), Some(optimization)));
+        }
+        choices.push((ranks, None));
+    }
+    choices.truncate(16);
+    let mut attempts = vec![];
+    let check = |ctx: &Ctx, choice: &[usize], optimized: bool| {
+        let fail = |message: String| refuse(ctx, message);
+        let path = format!("src/{}.mkt", options.target.module);
+        let bytes = root
+            .snapshot
+            .get(&path)
+            .ok_or_else(|| fail(format!("missing {path}")))?;
+        let source = replace_body(
+            bytes,
+            &options.target,
+            &options.item.name,
+            &fit,
+            choice,
+            optimized,
+        )
+        .map_err(fail)?;
+        // Keep the original root files, excluding the library's synthetic entry
+        // and any linked standard library modules. Never carry a stale proof lock.
+        let files = root.snapshot.paths().map(|name| {
+            let bytes = if name == path {
+                source.as_bytes()
+            } else {
+                root.snapshot.get(name).expect("snapshot member")
+            };
+            (name.to_owned(), bytes.to_vec())
+        });
+        let snapshot = Snapshot::from_files(files, None).map_err(|errors| {
+            ctx.diags(&errors, &original.map);
+            FAILURE
+        })?;
+        let mut graph = graph.clone();
+        graph.nodes.get_mut(&graph.root).expect("root").snapshot = snapshot.clone();
+        let candidate = ctx
+            .report_load(frozen::compile(&ctx.root, graph))
+            .ok_or(FAILURE)?;
+        let p = candidate.program();
+        let teacher = function(p, &options.item, &options.task).map_err(fail)?;
+        let target = function(p, &options.target, &options.task).map_err(fail)?;
+        if review::subject(&original) != review::subject(&candidate)
+            || contract_model_digest(p, teacher).as_ref() != Some(&identity)
+        {
+            return Err(refuse(
+                ctx,
+                "the edit changed the sealed interface or the teacher's executable closure",
+            ));
+        }
+        super::test::loaded(ctx, &candidate, false).map_err(|stop| stop.status)?;
+        let validation = fit.validate(p, teacher, target, choice).map_err(fail)?;
+        Ok((snapshot, candidate, validation, teacher, target))
+    };
+    // Speculative failures are selection data, not errors in the user's
+    // original program. Report the last rejection normally if none pass.
+    let reporter = crate::Reporter::silent();
+    let trial_ctx = Ctx {
+        root: ctx.root.clone(),
+        request: ctx.request.clone(),
+        reporter: &reporter,
+    };
+    let mut selected = None;
+    let mut best = f64::INFINITY;
+    for (i, (choice, optimization)) in choices.iter().enumerate() {
+        let report_errors = i + 1 == choices.len() && selected.is_none();
+        let (snapshot, candidate, validation, teacher, target) = match check(
+            if report_errors { ctx } else { &trial_ctx },
+            choice,
+            optimization.is_some(),
+        ) {
+            Ok(checked) => checked,
+            Err(FAILURE) if !report_errors => {
+                attempts.push(json!({"ranks":choice,"optimization":optimization,"accepted":false}));
+                ctx.reporter
+                    .status("Kamotsu", "candidate rejected during verification");
+                continue;
+            }
+            Err(code) => {
+                if !report_errors {
+                    return Err(check(ctx, choice, optimization.is_some())
+                        .err()
+                        .unwrap_or(code));
+                }
+                return Err(code);
+            }
+        };
+        let mut record = json!({"ranks":choice,"optimization":optimization,"accepted":true});
+        let time = if options.native {
+            let timing = fit
+                .measure(candidate.program(), teacher, target)
+                .map_err(|message| {
+                    refuse(ctx, format!("native selection failed: {message}"));
+                    super::INFRASTRUCTURE
+                })?;
+            let time = timing["candidate_ns"]
+                .as_f64()
+                .filter(|x| x.is_finite() && *x > 0.0)
+                .ok_or_else(|| refuse(ctx, "invalid native timing"))?;
+            ctx.reporter.status(
+                "Kamotsu",
+                format!(
+                    "verified candidate {} measured {time:.3} ns per call",
+                    i + 1
+                ),
+            );
+            record["native"] = timing;
+            time
+        } else {
+            0.0
+        };
+        attempts.push(record);
+        if time < best {
+            best = time;
+            selected = Some((i, choice, snapshot, candidate, validation));
+        }
+        if !options.native {
+            break;
+        }
+    }
+    let (winner, choice, snapshot, candidate, validation) =
+        selected.ok_or_else(|| refuse(ctx, "no feasible architecture"))?;
+    let goals = prove::generate_goals(&candidate).map_err(|d| {
+        ctx.diags(&d, &candidate.map);
+        super::exit_for(&d)
+    })?;
+    let model = fit.model(choice);
+    let objective = match options.task {
+        options::Task::Approx { objective, .. } => objective.name(),
+        _ => "latency",
+    };
+    let report = json!({
+        "schema": "makoto.learn.v1",
+        "item": options.item.to_string(), "as": options.target.to_string(),
+        "optimize": objective, "model": model,"attempts":attempts,
+        "selection":if options.native {"native"}else{"static"}, "selected_attempt":winner,
+        "teacher_model": format!("sha256:{identity}"),
+        "input_sources": original.inventory.tree, "output_sources": candidate.inventory.tree,
+        "review_digest": review::candidate(&candidate),
+        "proof": {"obligations": goals.obligations.len(), "assumptions":goals.obligations.ledger.len()},
+        "validation":validation,
+    });
+    let text = serde_json::to_string_pretty(&report).expect("simple fit report") + "\n";
+    publish(&destination, &snapshot, &text)
+        .map_err(|e| fail(format!("could not publish {}: {e}", destination.display())))?;
+    let r = ctx.reporter;
+    if r.format() == Format::Human {
+        r.text(format!(
+            "{} → {} using {}{}\n",
+            options.item,
+            options.target,
+            model["family"].as_str().unwrap_or("model"),
+            model["divisor"]
+                .as_u64()
+                .map(|d| format!(" with divisor {d}"))
+                .unwrap_or_default()
+        ));
+        match options.task {
+            options::Task::Approx { .. } => {
+                let scope = if validation["exhaustive"] == true {
+                    "Exhaustive comparison."
+                } else {
+                    "Measured on samples only. The proof covers the declared contract."
+                };
+                r.text(format!(
+                    "{} exact out of {} inputs, maximum error {}. {scope}\n",
+                    validation["exact"], validation["inputs"], validation["max_error"]
+                ));
+            }
+            options::Task::Lookup(_) => r.text(format!(
+                "{} direct predictions out of {} training keys\nCompared {} queries over the first {} keys. The proof covers the declared contract.\n",
+                validation["direct_hits"], validation["inputs"], validation["probe_queries"], validation["probe_keys"]
+            )),
+        }
+        r.text(format!(
+            "Interpreter steps on validation inputs: {} → {}.\n",
+            validation["teacher_steps"], validation["candidate_steps"]
+        ));
+        if options.native {
+            let timing = &attempts[winner]["native"];
+            let speedup = timing["speedup"].as_f64().unwrap_or(0.);
+            r.text(format!("Selected candidate {} at {best:.3} ns per call in batches ({speedup:.2}× relative to teacher, {} cases).\n",winner+1,timing["rows"]));
+        }
+        r.text(format!(
+            "Checked package and learn.json written to {}\n",
+            destination.display()
+        ));
+    } else {
+        r.record("learn", json!({"output":destination, "report":report}));
+    }
+    Ok(())
+}
+
+fn replace_body(
+    bytes: &[u8],
+    name: &QName,
+    teacher: &str,
+    fit: &Fit,
+    choice: &[usize],
+    optimized: bool,
+) -> Result<String, String> {
+    let mut source = std::str::from_utf8(bytes)
+        .map_err(|e| e.to_string())?
+        .to_owned();
+    let (file, errors) =
+        makoto_syntax::parse_file(FileId(0), makoto_syntax::FileRole::Impl, &source);
+    if errors.has_errors() {
+        return Err(format!("cannot parse implementation of {name}"));
+    }
+    let function = file
+        .items
+        .iter()
+        .find_map(|item| match &item.kind {
+            ItemKind::Fn(f) if f.name.name == name.name && f.generics.is_none() => Some(f),
+            _ => None,
+        })
+        .ok_or_else(|| format!("expected a non-generic definition of {name}"))?;
+    let span = function
+        .body
+        .as_ref()
+        .ok_or_else(|| format!("no body for {name}"))?
+        .span;
+    let body = fit.body(&function.params, teacher, choice, optimized)?;
+    source.replace_range(span.lo as usize..span.hi as usize, &body);
+    if let Some(helper) = fit.helper(choice) {
+        source = format!("{}\n\n{helper}\n", source.trim_end());
+    }
+    Ok(source)
+}
+
+// Publishing a directory at a previously absent input (e.g. Kamotsu.lock)
+// would make the original package unreadable. Resolve existing parent links
+// before checking the path, without creating anything under the input tree.
+fn check_output(root: &Path, destination: &Path) -> io::Result<()> {
+    let path = std::path::absolute(destination)?;
+    if path.file_name().is_none() || fs::symlink_metadata(&path).is_ok() {
+        return Err(io::Error::other("output must be a new directory"));
+    }
+    let mut parent = path.as_path();
+    let existing = loop {
+        match parent.canonicalize() {
+            Ok(dir) => break dir,
+            Err(e) if e.kind() == io::ErrorKind::NotFound && parent.file_name().is_some() => {
+                parent = parent.parent().expect("a named component has a parent");
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    let resolved = existing.join(path.strip_prefix(parent).expect("ancestor"));
+    if let Ok(relative) = resolved.strip_prefix(root.canonicalize()?) {
+        if let Some(name) = relative.iter().next().and_then(|s| s.to_str()) {
+            if [
+                "src",
+                "proofs",
+                "Kamotsu.toml",
+                "Kotowari.toml",
+                "Kamotsu.lock",
+            ]
+            .iter()
+            .any(|input| name.eq_ignore_ascii_case(input))
+            {
+                return Err(io::Error::other("output would change the input package"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn publish(destination: &Path, source: &Snapshot, report: &str) -> io::Result<()> {
+    let parent = destination
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let stage = WorkDir::create(parent)?;
+    let package = stage.path().join("candidate");
+    for name in source.paths() {
+        let path = package.join(name);
+        fs::create_dir_all(path.parent().expect("package-relative path"))?;
+        fs::write(path, source.get(name).expect("snapshot member"))?;
+    }
+    fs::write(package.join("learn.json"), report)?;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        use rustix::fs::{renameat_with, RenameFlags, CWD};
+        renameat_with(CWD, package, CWD, destination, RenameFlags::NOREPLACE)?;
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    fs::rename(package, destination)
+}

@@ -1,0 +1,68 @@
+# Learn a function of eight-edge walks
+
+The [teacher](src/walks.mkt) adds the starting readings of every walk of
+length seven or eight ending at a chosen vertex. The result saturates at
+255. Walks can revisit vertices, and parallel edges count separately.
+
+In the first two [training graphs](graphs.json), vertex 8 is the root of
+a directed chain from 0 to 8. Vertex 1 stores 28 and vertex 0 stores
+either 7 or 103. The answers are 35 and 131. With at most seven rounds
+the root sees identical readings in both graphs. An eighth round brings
+the reading from vertex 0 into range.
+
+## Train and inspect the layers
+
+Run from the repository root with the [build prerequisites](../../README.md#build-from-source)
+and Clang available.
+
+```sh
+export CARGO_TARGET_DIR="$PWD/target/learn-demo"
+cargo build --locked --release -p kamotsu -p makotoc
+tools="$CARGO_TARGET_DIR/release"
+out="$(mktemp -d)"
+"$tools/kamotsu" --package examples/learn-deep-graph learn \
+    --item walks::signal --as walks::preview --max-error 0 \
+    --inputs examples/learn-deep-graph/graphs.json \
+    --architecture gnn --hops 8 --selection native --out "$out/fit"
+cat "$out/fit/learn.json" "$out/fit/src/walks.mkt"
+"$tools/kamotsu" --package "$out/fit" test --native
+```
+
+For these 24 graphs, the learned network sums incoming values at each
+vertex for seven rounds. Its final layer adds the vertex's previous
+value to the incoming sum. Every round reads the same previous state
+and clips results to a byte. Since all contributions are nonnegative,
+clipping earlier gives the same answer as clipping the final total.
+The fitter uses the root labels alone. During search it traverses edges
+backwards once to find the vertices that can affect each root. This
+saves work for each candidate, especially on sparse graphs.
+
+The [sealed specification](src/walks.spec.mkt) covers invalid roots,
+mismatched lengths, oversized graphs and empty edge lists. The generated
+code also delegates invalid endpoints to the teacher. Exact agreement
+on general walks is checked empirically by the benchmark.
+
+## Check and benchmark unseen graphs
+
+```sh
+python3 -B examples/learn-deep-graph/benchmark.py \
+    --kamotsu "$tools/kamotsu" --makotoc "$tools/makotoc" \
+    --report "$out/walks.json"
+```
+
+The [driver](benchmark.py) requires a seven-hop fit to fail the zero-error
+budget, trains the eight-hop network and recomputes the selected timing
+from the raw native pairs. It checks the seven contract examples, including
+four unseen preview answers, before comparing both compiled functions with
+an independent walk count. This calculation starts at the root, counts
+walks backwards with arbitrary-precision integers, then multiplies the
+counts by the starting readings.
+
+Each size from 9 to 4,096 vertices uses 32 unseen graphs, including
+permuted rings, parallel edges, extra branches and roots without incoming
+edges. The benchmark shares a [batch harness](../learn-graph/bench.c)
+with the two-hop example. The default run balances execution order
+across 16 timed pairs. The report includes learning and verification
+time separately from native inference. The teacher clears a 4,096-byte
+array each round, while the preview uses smaller buffers on graphs with
+at most 64 vertices. This difference matters most on small inputs.

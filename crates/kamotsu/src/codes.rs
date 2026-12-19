@@ -10,7 +10,7 @@
 //! | `K03xx` | release build |
 //! | `K04xx` | `kamotsu verify` |
 //! | `K05xx` | run, test, `test --native` |
-//! | `K06xx` | fmt, explain, new |
+//! | `K06xx` | fmt, explain, new, learn |
 //! | `W0921` | [0.2] proof-time warning about instance counts (letter and number fixed by ch. 05 §11.7) |
 
 // ---- K00xx: command line and I/O -------------------------------------------------------
@@ -156,12 +156,14 @@ pub const BOUNDS_RESOLVE: &str = "K0509";
 pub const BOUNDS_CASE: &str = "K0510";
 // -- end `test --bounds` --
 
-// ---- K06xx: fmt, explain, new ----------------------------------------------------------
+// ---- K06xx: fmt, explain, new, learn ----------------------------------------------------------
 
 /// `fmt --check`: a source file is not in canonical format.
 pub const NOT_FORMATTED: &str = "K0601";
 /// `explain`: no obligation with this id.
 pub const UNKNOWN_OBLIGATION: &str = "K0602";
+/// `learn`: ineligible function, invalid data or no acceptable candidate.
+pub const LEARN: &str = "K0603";
 
 // ---- [0.2] Proof economy (`kotowari/05-toolchain.md` §11.10) ---------------------------------
 
