@@ -11,6 +11,7 @@ import tempfile
 
 import accumulator
 import control_cases
+import array_cases
 import dynamic_cases
 import extended
 import flow_controls
@@ -476,4 +477,5 @@ end {label}
         projection_cases.generate(directory, exe, work, controls, kamotsu)
         linear_cases.generate(directory, exe, work, controls, kamotsu)
         dynamic_cases.generate(directory, exe, work, controls, kamotsu)
+        array_cases.generate(directory, exe, work, controls, kamotsu)
     print(f"Observed {info['core']} and {len(info['goals'])} ordered rules-2 statements", flush=True)

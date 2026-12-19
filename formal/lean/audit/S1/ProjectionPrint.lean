@@ -2,7 +2,7 @@ import ProjectionTerms
 
 /-! Recover the original binder order, carriers, quantified element facts,
 field updates and splice equations from the typed syntax. These families
-have fixed distinct source names, so no fallback names are admitted. -/
+have distinct source names and no shadowing, so no fallback names are admitted. -/
 namespace Makoto.S1.Projection
 
 private def wrap (atom : Bool) (s : String) := if atom then "(" ++ s ++ ")" else s
@@ -28,6 +28,8 @@ def E.render (bs : List Decl) (atom : Bool) : {k : Kind} → E k → String
   | _,.splice a i j v => wrap atom ("Makoto.V2.list_splice " ++ a.render bs true ++
       " " ++ i.render bs true ++ " " ++ j.render bs true ++ " " ++ v.render bs true)
   | _,.sub a b => wrap atom (a.render bs true ++ " - " ++ b.render bs true)
+  | _,.add a b => wrap atom (a.render bs true ++ " + " ++ b.render bs true)
+  | _,.ne a b => wrap atom (a.render bs true ++ " ≠ " ++ b.render bs true)
   | _,.eq a b | _,.bytesEq a b | _,.pairEq a b | _,.flagEq a b =>
       wrap atom (a.render bs true ++ " = " ++ b.render bs true)
   | _,.lt a b => wrap atom (a.render bs true ++ " < " ++ b.render bs true)

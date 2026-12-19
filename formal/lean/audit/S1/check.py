@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 
 import accumulator
+import array_cases
 import control_cases
 import dynamic_cases
 import extended
@@ -47,7 +48,10 @@ ProjectionGoals ProjectionProof ProjectionRows ProjectionRangeProof ProjectionEx
 ProjectionControls ProjectionRelease LinearSlots LinearFlow LinearFrame LinearDecode
 LinearRelease DynamicLoans DynamicRanges DynamicPairs DynamicStep DynamicFootprint DynamicFrame
 DynamicSyntax DynamicDecode DynamicGoals DynamicAccess DynamicRows DynamicRules DynamicLocal
-DynamicRun DynamicTotal DynamicRelease""".split()
+DynamicRun DynamicTotal DynamicRelease
+WindowLoans WindowFrame WindowLists WindowControls MixedArgs MixedAdapter MixedTrace
+ArraySyntax ArrayDecode ArrayPlan ArrayGoals ArraySteps ArrayRows ArrayPairs ArrayExecute
+ArrayBody ArrayBind ArrayGate MixedPaths ArrayRelease""".split()
 CHECKED = """run_safe terminates Terminates.completes sound Forward.exact_wp Forward.exact
 Forward.sound Join.join Join.distinct Join.continuation
 Cuts.intersection Cuts.history Cuts.allocated Cuts.increasing Cuts.distinct Cuts.entry
@@ -152,6 +156,29 @@ Bridge.observed_extended Bridge.Accumulator.extended
 Bridge.Inventory.unique Bridge.Extended.selected Bridge.Controls.tuple_ranks""".split()
 CHECKED += accumulator.NAMES + extended.NAMES + tuple_cases.NAMES + mutable_cases.NAMES + control_cases.NAMES
 CHECKED += projection_cases.NAMES + linear_cases.NAMES + dynamic_cases.NAMES
+CHECKED += array_cases.NAMES
+CHECKED += ["Loans." + name for name in """
+snapshot_bindings Window.Independent.symm Window.apart_iff Window.pairs_iff
+Window.Valid.root_eq Window.indices_stable Window.read_atIndex Window.read_slice
+Window.Valid.ready Window.snapshot_all Window.snapshot_perm Window.returned_slice
+Window.restore_slice Window.restore_contents Window.Contents.unique Window.restore_perm
+Window.Contents.shared Window.Contents.readback Window.restore_all Window.Controls.mixed
+Window.Controls.replacement Window.Controls.checked Window.Controls.empty""".split()]
+CHECKED += ["Mixed." + name for name in """
+decoded split_loan split_value Ready.prepare prepared consumed checked_destination
+move_loan copy_loan move_unique Bound.transfer writes_iff finish_iff finished
+finish_consumed finish_frame preserved run_site wp_site site_sound
+Controls.mixed_site Controls.rejected Paths.first_iff Paths.pair_iff Paths.collect_iff
+Paths.pairs_iff Paths.Aligned.caller Paths.numbered_pairs Paths.ready Paths.prepared
+Paths.array_aligned Paths.array_terms Paths.Controls.inventory Paths.Controls.static_paths""".split()]
+CHECKED += ["ArrayCall." + name for name in """
+bounded projected Controls.operands Controls.provenance Controls.stores Controls.limits Controls.ownership
+Shape.root_unchanged Shape.prepared Shape.connected_iff valid_append Step.preserves Step.established
+run_steps Shape.first numbered_holds Shape.established Linked.valid Aligned.value
+pair_iff pairwise_iff pairwise Shape.initial_models Models.next step_ok executed
+Shape.body_ok Shape.Effect.all_moved uses_linked saved_sizes value_live moved_boxes needs_entry
+connected refused Shape.execute
+Shape.initial_trace released""".split()]
 CHECKED += ["Loans." + name for name in """
 Focus.here Focus.field Focus.deref Focus.element Focus.view_at Focus.read_at Focus.write_at
 Focus.fork Focus.elements Fork.symm Fork.field Fork.element Fork.deref Fork.read_pair
@@ -224,8 +251,10 @@ CONTROLS = """Production.commuted_correct Production.repeated_wrong Production.w
 Straight.changed_refused Straight.changed_false""".split() + flow_controls.NAMES + accumulator.CONTROLS
 CONTROLS += extended.CONTROLS + tuple_cases.CONTROLS + mutable_cases.CONTROLS + control_cases.CONTROLS
 CONTROLS += projection_cases.CONTROLS + linear_cases.CONTROLS + dynamic_cases.CONTROLS
+CONTROLS += array_cases.CONTROLS
 GENERATED = [*extended.MODULES, *tuple_cases.MODULES, *mutable_cases.MODULES, *control_cases.MODULES]
 GENERATED += projection_cases.MODULES + linear_cases.MODULES + dynamic_cases.MODULES
+GENERATED += array_cases.MODULES
 
 
 def replay(directory, name):
@@ -296,6 +325,7 @@ def check(directory, args):
                "Allocations", "Loans", "Locks", "Environment", "HostTable", "Sync",
                "Binders", "Masks", "ScalarObserved", "Accumulator",
                "ProjectionControls", "DynamicPairs", "DynamicFrame",
+               "WindowControls", "MixedTrace",
                *GENERATED,
                "FlowControls" if args.controls else "FlowObserved",
                "Mutations" if args.controls else "Release"]

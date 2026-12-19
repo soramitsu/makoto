@@ -78,8 +78,8 @@ def term(t, kinds, inner=False):
             if kind not in EQUALITIES:
                 raise ValueError("unsupported projection equality")
             return "prop", f"(.{EQUALITIES[kind]} {left} {operand(b, kind)})"
-        case [op, a, b] if op in ("lt", "le", "gt", "sub"):
-            result = "int" if op == "sub" else "prop"
+        case [op, a, b] if op in ("lt", "le", "gt", "ne", "sub", "add"):
+            result = "int" if op in ("add", "sub") else "prop"
             return result, f"(.{op} {operand(a, 'int')} {operand(b, 'int')})"
         case [op, a, b] if op in ("and", "or", "imp"):
             return "prop", f"(.{op} {operand(a, 'prop')} {operand(b, 'prop')})"

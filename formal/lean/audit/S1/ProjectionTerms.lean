@@ -26,6 +26,7 @@ inductive E : Kind → Type where
   | flagLt (x y : E .int) : E .flag
   | flagGt (x y : E .int) : E .flag
   | bound : E .int
+  | add (x y : E .int) : E .int
   | sub (x y : E .int) : E .int
   | field (x : E .pair) (right : Bool) : E .int
   | put (x : E .pair) (right : Bool) (y : E .int) : E .pair
@@ -36,6 +37,7 @@ inductive E : Kind → Type where
   | slice (xs : E .bytes) (lo hi : E .int) : E .bytes
   | splice (xs : E .bytes) (lo hi : E .int) (ys : E .bytes) : E .bytes
   | eq (x y : E .int) : E .prop
+  | ne (x y : E .int) : E .prop
   | bytesEq (x y : E .bytes) : E .prop
   | pairEq (x y : E .pair) : E .prop
   | flagEq (x y : E .flag) : E .prop
@@ -64,6 +66,7 @@ def E.eval (ρ : Env) (w : Int) : {k : Kind} → E k → k.denote
   | _,.flagLt a b => decide ((a.eval ρ w : Int) < b.eval ρ w)
   | _,.flagGt a b => decide ((a.eval ρ w : Int) > b.eval ρ w)
   | _,.bound => w
+  | _,.add a b => (a.eval ρ w : Int) + b.eval ρ w
   | _,.sub a b => (a.eval ρ w : Int) - b.eval ρ w
   | _,.field a r => if r then (a.eval ρ w : Int × Int).2 else (a.eval ρ w : Int × Int).1
   | _,.put a r b =>
@@ -77,6 +80,7 @@ def E.eval (ρ : Env) (w : Int) : {k : Kind} → E k → k.denote
   | _,.splice a l h b =>
     V2.list_splice (a.eval ρ w : List Int) (l.eval ρ w) (h.eval ρ w) (b.eval ρ w)
   | _,.eq a b => a.eval ρ w = b.eval ρ w
+  | _,.ne a b => a.eval ρ w ≠ b.eval ρ w
   | _,.bytesEq a b => a.eval ρ w = b.eval ρ w
   | _,.pairEq a b => a.eval ρ w = b.eval ρ w
   | _,.flagEq a b => a.eval ρ w = b.eval ρ w
@@ -98,7 +102,8 @@ def E.scoped (bs : List Decl) (inner : Bool) : {k : Kind} → E k → Bool
   | _,.pv n => bs[n]?.map Prod.snd == some .pair
   | _,.bound => inner
   | _,.field a _ | _,.len a => a.scoped bs inner
-  | _,.sub a b | _,.put a _ b | _,.get a b | _,.eq a b | _,.bytesEq a b | _,.pairEq a b
+  | _,.add a b | _,.ne a b | _,.sub a b | _,.put a _ b | _,.get a b | _,.eq a b
+  | _,.bytesEq a b | _,.pairEq a b
   | _,.flagEq a b | _,.flagLt a b | _,.flagGt a b
   | _,.lt a b | _,.le a b | _,.gt a b | _,.and a b | _,.or a b | _,.imp a b =>
     a.scoped bs inner && b.scoped bs inner

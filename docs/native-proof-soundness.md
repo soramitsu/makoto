@@ -51,9 +51,10 @@ The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
    add 54 goals and sixteen failures. The [field and range cases](../formal/lean/audit/S1/projection_cases.py)
    add 14 goals and ten failures. The [boxed word cases](../formal/lean/audit/S1/linear_cases.py)
    add seven goals and six failures. The [dynamic array cases](../formal/lean/audit/S1/dynamic_cases.py)
-   add 29 goals and twelve failures. Across all 32 fixtures, 34 source
+   add 29 goals and twelve failures. The [mixed array calls](../formal/lean/audit/S1/array_cases.py)
+   add 197 goals and nineteen failures. Across all 53 fixtures, 55 source
    variants pass independent verification and locked rebuilds.
-   The release gate refuses 81 other variants. Source diagnostics
+   The release gate refuses 100 other variants. Source diagnostics
    for invalid loans and moves are counted separately.
 3. The [observer](../formal/lean/audit/S1/production.rs) and
    [release comparisons](../formal/lean/audit/S1/production.py) still mediate
@@ -110,6 +111,18 @@ The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
    from executing its decoded store. A separate [frame theorem](../formal/lean/audit/S1/DynamicFrame.lean)
    covers successful runs through nested control and recursive reborrows
    under explicit primitive and call assumptions.
+   [MixedPaths](../formal/lean/audit/S1/MixedPaths.lean) checks the
+   disjointness tests for general projections given the correspondence
+   between frame slots and current symbolic values.
+   [ArrayRelease](../formal/lean/audit/S1/ArrayRelease.lean) establishes
+   that correspondence for one direct call on a byte array with computed
+   bounds and a variable number of references and values. It checks
+   argument binding, the helper store, optional consumption of a boxed
+   byte and order-independent restoration. The [two boxed stores](../formal/lean/audit/S1/ArrayStores.lean)
+   have identical valid obligations and different effects. Core decoding
+   supplies the distinction. The [general call rule](../formal/lean/audit/S1/MixedTrace.lean)
+   still requires validated modes and effects, a proved callee contract
+   and sufficient write-back and termination conditions.
    [LinearRelease](../formal/lean/audit/S1/LinearRelease.lean) derives
    payload correctness and ownership safety from two projections of
    each private by-value procedure. The ownership proof permits arbitrary

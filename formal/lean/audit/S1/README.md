@@ -2,7 +2,7 @@
 
 [Package.sound](Package.lean) proves `AllGoals core → Correct core` for
 finite tables of interpreted functions and contracts. [Schema.lean](Schema.lean)
-projects canonical Core bytes into typed syntax. Nine proofs connect programs
+projects canonical Core bytes into typed syntax. Ten proofs connect programs
 from the compiler to the execution model. [Release.lean](Release.lean)
 checks an addition family through scheduled execution. [ScalarTable.lean](ScalarTable.lean)
 checks whole tables of straight-line arithmetic functions. [FlowRelease.lean](FlowRelease.lean)
@@ -15,6 +15,8 @@ loans through branches, loops, early returns and direct recursion.
 [ProjectionRelease.lean](ProjectionRelease.lean) checks two families of
 same-root field and range loans. [DynamicRelease.lean](DynamicRelease.lean)
 checks element and slice borrows at computed indices.
+[ArrayRelease.lean](ArrayRelease.lean) checks variable-length argument
+lists with computed endpoints, shared and exclusive loans, copies and moves.
 [LinearRelease.lean](LinearRelease.lean)
 checks by-value transfers and cleanup of boxed words.
 This maintainer audit does not raise the assurance stage of a release.
@@ -36,7 +38,7 @@ python3 -B formal/lean/audit/S1/check.py --release --controls --kamotsu target/r
 
 `--release` selects the Rust build for the observer. Without `--kamotsu`,
 the command still observes the compiler and runs the Lean checks, but skips
-native releases. Without `--controls`, it observes the 32 original programs
+native releases. Without `--controls`, it observes the 53 original programs
 and skips their source mutations.
 The script builds all Lean modules in a new temporary directory, replays each
 with `leanchecker` and audits the transitive dependencies of the named
@@ -550,6 +552,57 @@ variants and boxes. [DynamicPairs](DynamicPairs.lean) checks readback
 of disjoint slices and both writeback orders for an element and a
 disjoint slice. These lemmas alone do not establish termination.
 
+## Projected calls with mixed ownership
+
+[MixedArgs](MixedArgs.lean) pairs actual arguments with active formals in
+declaration order. A ghost parameter leaves a gap in the local IDs.
+[MixedAdapter](MixedAdapter.lean) evaluates value operands, removes moved
+slots, snapshots references and restores exclusive outputs before installing
+the result. The adapter assumes validated Core types, Copy declarations and
+effects. The caller supplies evaluated constants and any scratch allowance.
+[MixedTrace](MixedTrace.lean) gives the call rule for structured control
+flow. Its premises include the callee contract, any required descent
+and successful write-back for allowed outputs.
+
+[MixedPaths](MixedPaths.lean) reconstructs the ordered disjointness tests
+for arbitrary lists of projected loans. It follows common field, variant,
+dereference and index prefixes. Different roots and two shared references
+need no row. An exclusive overlap at a path prefix fails. The first differing
+indices or terminal ranges determine the arithmetic test. The proof assumes
+that each referenced index slot holds the value of its current symbolic
+binder. [ArrayPairs](ArrayPairs.lean) and [ArrayBind](ArrayBind.lean)
+establish that alignment for the decoded array family.
+
+For [these packages](array_inputs.py), `fill` makes one call to `put` on
+a mutable byte array. The argument list may interleave elements and slices
+in either reference mode with copied bytes and optionally one moved
+`Box<u8>`. The caller uses inline size inequalities. Both endpoints can
+come from earlier additions or subtractions of unsigned literals.
+[ArrayDecode](ArrayDecode.lean) checks the provenance and order of every
+temporary. [ArrayGate](ArrayGate.lean) requires the general Core adapter
+to recover exactly the same plan from the actual call.
+
+[ArrayGoals](ArrayGoals.lean) regenerates all helper bounds, caller bounds,
+overflow, disjointness and precondition rows. [ArraySteps](ArraySteps.lean)
+and [ArrayExecute](ArrayExecute.lean) relate each fresh binder to the
+instruction that produces its value. [ArrayRows](ArrayRows.lean) tests
+helper requirements by assigning length one to required slices and zero
+to the others. A valid store or load must use position zero of a required
+slice. [ArrayBody](ArrayBody.lean) executes the access and consumes any box.
+[WindowLists](WindowLists.lean) proves that every restore order gives the
+same array, with the returned exclusive values, unchanged shared values
+and all bytes outside the exclusive projections preserved.
+
+[ArrayRelease](ArrayRelease.lean) proves this execution for every input
+satisfying the original caller facts. Its 21 fixtures cover 197 obligations,
+including all six orders of a mutable slice, a shared slice and a byte.
+Nineteen edits each leave one obligation open. Lean checks a counterexample
+to the exact row and rules out reuse of the old inventory. Conversely,
+two valid programs have identical rows. [ArrayStores](ArrayStores.lean)
+checks that one writes the copied byte 5 and drops the box, while the other
+writes its payload 9. Both consume the owner in the caller and the callee.
+The frontend also rejects a duplicated move and two uses after consumption.
+
 ## Remaining boundary
 
 [Inventory](inventory.py) detects changes to constructor names and contract
@@ -559,9 +612,11 @@ of the remaining decoded programs and contracts, a proof relating the Rust
 version allocator, joins, loop masks and rule order to the model, and checks
 for the production intrinsic and host adapters. Host reply restrictions are
 runtime assumptions. Task handle discipline and the full runtime scheduler
-trace also need a production bridge. The general control proof still
-needs a connection to emitted rows for arbitrary projected calls,
-computed upper endpoints and mixed ownership modes.
+trace also need a production bridge. The mixed call rule still needs a
+connection to complete emitted inventories across joins, loop cuts and
+recursion. The array release theorem covers one direct call with a single
+slice store. General nested paths, multiple roots and other helper bodies
+need the same end-to-end treatment.
 Partial moves, other noncopy aggregates, allocator and destructor
 behavior, indirect calls, mutual recursion, public contract cases and
 procedures allowed to diverge remain open. The per-call
