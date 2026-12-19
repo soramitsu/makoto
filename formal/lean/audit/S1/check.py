@@ -9,13 +9,18 @@ import subprocess
 import tempfile
 
 import accumulator
+import array_cases
 import control_cases
+import cross_cases
+import dynamic_cases
 import extended
 import flow_controls
 import inventory
+import linear_cases
 import loan_matrix
 import mutable_cases
 import production
+import projection_cases
 import tuple_cases
 
 
@@ -23,6 +28,7 @@ HERE = Path(__file__).resolve().parent
 LEAN = HERE.parents[1]
 SUPPORT = {
     "Makoto.Prelude": LEAN / "Makoto/Prelude.lean",
+    "Makoto.V2": LEAN / "Makoto/V2.lean",
     "CoreJson": HERE.parent / "NativeProof/CoreJson.lean",
     "CoreBytes": LEAN.parent / "native/windows/CoreBytes.lean",
     "AxiomCheck": HERE.parent / "NativeProof/AxiomCheck.lean",
@@ -37,7 +43,19 @@ FlowTrace FlowScope FlowRelease FlowLink
 FlowTriple FlowModel FlowStatic FlowSteps FlowIteration FlowEntry FlowCompose FlowGeneral
 FlowRecursion FlowEdges FlowBranches FlowExits FlowJumps FlowRounds FlowCompile FlowExtended
 Owned OwnedTransfer MutOrder MutCore MutDecode MutPath MutStore MutBindings MutLinks
-MutCall MutScope MutLeaf MutEdges MutJumps MutBranch MutLoop MutCompile MutRelease""".split()
+MutCall MutScope MutLeaf MutEdges MutJumps MutBranch MutLoop MutCompile MutRelease
+ProjectedFields ProjectedRanges ProjectionDecode ProjectionTerms ProjectionPrint
+ProjectionGoals ProjectionProof ProjectionRows ProjectionRangeProof ProjectionExec
+ProjectionControls ProjectionRelease LinearSlots LinearFlow LinearFrame LinearDecode
+LinearRelease DynamicLoans DynamicRanges DynamicPairs DynamicStep DynamicFootprint DynamicFrame
+DynamicSyntax DynamicDecode DynamicGoals DynamicAccess DynamicRows DynamicRules DynamicLocal
+DynamicRun DynamicTotal DynamicRelease
+WindowLoans WindowFrame WindowLists WindowControls MixedArgs MixedAdapter MixedTrace
+ArraySyntax ArrayDecode ArrayPlan ArrayGoals ArraySteps ArrayRows ArrayPairs ArrayExecute
+ArrayBody ArrayBind ArrayGate MixedPaths ArrayRelease
+CrossSyntax CrossDecode CrossSafe CrossGoals CrossFacts CrossAccess CrossSufficient
+CrossWitness CrossNecessary CrossLocal CrossCall CrossBody CrossStep CrossRun
+CrossCells CrossControl CrossTotal CrossAlignment CrossRelease""".split()
 CHECKED = """run_safe terminates Terminates.completes sound Forward.exact_wp Forward.exact
 Forward.sound Join.join Join.distinct Join.continuation
 Cuts.intersection Cuts.history Cuts.allocated Cuts.increasing Cuts.distinct Cuts.entry
@@ -141,6 +159,78 @@ Bridge.Total.of_verified Bridge.Total.argument_snapshot
 Bridge.observed_extended Bridge.Accumulator.extended
 Bridge.Inventory.unique Bridge.Extended.selected Bridge.Controls.tuple_ranks""".split()
 CHECKED += accumulator.NAMES + extended.NAMES + tuple_cases.NAMES + mutable_cases.NAMES + control_cases.NAMES
+CHECKED += projection_cases.NAMES + linear_cases.NAMES + dynamic_cases.NAMES
+CHECKED += array_cases.NAMES + cross_cases.NAMES
+CHECKED += ["Loans." + name for name in """
+snapshot_bindings Window.Independent.symm Window.apart_iff Window.pairs_iff
+Window.Valid.root_eq Window.indices_stable Window.read_atIndex Window.read_slice
+Window.Valid.ready Window.snapshot_all Window.snapshot_perm Window.returned_slice
+Window.restore_slice Window.restore_contents Window.Contents.unique Window.restore_perm
+Window.Contents.shared Window.Contents.readback Window.restore_all Window.Controls.mixed
+Window.Controls.replacement Window.Controls.checked Window.Controls.empty""".split()]
+CHECKED += ["Mixed." + name for name in """
+decoded split_loan split_value Ready.prepare prepared consumed checked_destination
+move_loan copy_loan move_unique Bound.transfer writes_iff finish_iff finished
+finish_consumed finish_frame preserved run_site wp_site site_sound
+Controls.mixed_site Controls.rejected Paths.first_iff Paths.pair_iff Paths.collect_iff
+Paths.pairs_iff Paths.Aligned.caller Paths.numbered_pairs Paths.ready Paths.prepared
+Paths.array_aligned Paths.array_terms Paths.Controls.inventory Paths.Controls.static_paths""".split()]
+CHECKED += ["ArrayCall." + name for name in """
+bounded projected Controls.operands Controls.provenance Controls.stores Controls.limits Controls.ownership
+Shape.root_unchanged Shape.prepared Shape.connected_iff valid_append Step.preserves Step.established
+run_steps Shape.first numbered_holds Shape.established Linked.valid Aligned.value
+pair_iff pairwise_iff pairwise Shape.initial_models Models.next step_ok executed
+Shape.body_ok Shape.Effect.all_moved uses_linked saved_sizes value_live moved_boxes needs_entry
+connected refused Shape.execute
+Shape.initial_trace released""".split()]
+CHECKED += ["Cross." + name for name in """
+bounded projected connected Controls.allocator Controls.paths Controls.transfers Controls.countdown
+Controls.limits holds_one helper_iff array_ok length_iff asNum_iff inputs_iff init_iff cut_iff loop_iff
+branch_iff rec_iff recur_iff join_iff bounds_iff required_iff apart_iff Block.necessary Block.sufficient
+restored_length Block.length branch_post recur_post Shape.sufficient
+Block.probe_array Block.probe_slots Block.probe_reply Block.reach Shape.necessary Shape.iff_safe
+Shape.changed_copyable Shape.changed_length Shape.changed_live initial_free prepare_rec finish_rec
+copy_x invoke_ok allocate_ok bounds_ok Shape.step_ok Cells.changed Cells.sweep Cells.output
+Shape.Free.localSlot Shape.Free.rootSlot Stable.trans Shape.changed_off Shape.sweep_exact Shape.output_exact
+Shape.atIndex_ok Shape.guarded_ok Shape.rounds_ok Shape.descent_ok Shape.complete Shape.correct
+Shape.Correct.initial_result Shape.Correct.origin Shape.Correct.byte_result
+Controls.guarded Controls.propagate Controls.allocation
+Block.terms Block.aligned Block.disjointRows Block.pairs Block.alloc_facts Block.heap_ok
+Block.start_success Block.bound_pairs
+matches_iff decoded_execution released refused""".split()]
+CHECKED += ["Loans." + name for name in """
+Focus.here Focus.field Focus.deref Focus.element Focus.view_at Focus.read_at Focus.write_at
+Focus.fork Focus.elements Fork.symm Fork.field Fork.element Fork.deref Fork.read_pair
+Fork.restore_left Fork.restore_pair Fork.readback two_fields restore_pair snapshot_two
+snapshot_pair snapshot_fields Focus.variant Focus.vector Range.slice_length Range.apart_iff
+allowed_all_iff read_range snapshot_ranges restore_firsts
+index_ne_array index_preserved snapshot_one read_element snapshot_element restore_element
+element_readback elements_apart snapshot_elements restore_elements Range.read_slice
+snapshot_range restore_range Range.inside Range.outside Range.slice_one snapshot_singleton
+restore_singleton Range.put_first restore_first Range.slice_eq range_readback ranges_readback
+element_range_apart snapshot_mixed restore_append Range.put_set restore_mixed
+DynamicControls.separation DynamicControls.replacement
+runLoan_ok putElement_ok putFirst_ok
+elementStep_ok windowStep_ok""".split()]
+CHECKED += ["Loans.Dynamic." + name for name in """
+assign_preserves restore_preserves resume_preserves sited_site Trail.run Free.split
+Trail.preserves run_iff run_frame Example.growing""".split()]
+CHECKED += ["Dynamic." + name for name in """
+bounded projected Controls.provenance Controls.countdown Controls.limits
+valid_append helper_iff Site.slots Site.part_length Site.sufficient Site.necessary
+input_iff entry_iff init_iff root_iff cut_iff loop_iff test_iff recur_iff loop_checks rec_checks
+Mode.Covers.access branch_ok loop_ok recur_ok branch_needed loop_needed recur_needed
+Shape.iff_safe cmp_lt cmp_gt decrement init_copy update_copy painted_exact Live.written
+Stable.trans flagAt_ok applyAt_ok pass_ok resume_ok guarded_ok rounds_ok descent_ok
+Shape.execute matches_iff released refused""".split()]
+CHECKED += ["Projection." + name for name in """
+bounded projected Controls.siblings Controls.provenance Controls.limits Inventory.printed
+bad_binders valid_cons valid_nil holds_cons holds_nil word_iff Fields.iff_safe
+elements_iff slice_iff array_iff holds_ends holds_append Ranges.iff_checks
+Endpoints.length splice_size Ranges.Final.length Ranges.sufficient zero_bytes
+Ranges.example_init Ranges.example_final singleton_byte Ranges.necessary Ranges.iff_safe Shape.iff_safe
+Fields.execute Ranges.put_ok Ranges.windows_ok Ranges.execute
+Controls.reverse_windows Controls.nested Matches.unique matches_iff released refused""".split()]
 CHECKED += """Bridge.Emit.cutBy_sound Bridge.Emit.cutBy_scope Bridge.Emit.cutBy_raised
 Bridge.Local.of_entries Bridge.Local.Triple.mono Bridge.Local.Triple.mono_run
 Bridge.Local.seq Bridge.Local.branch Bridge.Local.guarded Bridge.Local.choose Bridge.Local.brk
@@ -179,7 +269,11 @@ CompileControls.stopped_head CompileControls.reject_bad_flow""".split()]
 CONTROLS = """Production.commuted_correct Production.repeated_wrong Production.weakened_wrong
 Straight.changed_refused Straight.changed_false""".split() + flow_controls.NAMES + accumulator.CONTROLS
 CONTROLS += extended.CONTROLS + tuple_cases.CONTROLS + mutable_cases.CONTROLS + control_cases.CONTROLS
+CONTROLS += projection_cases.CONTROLS + linear_cases.CONTROLS + dynamic_cases.CONTROLS
+CONTROLS += array_cases.CONTROLS + cross_cases.CONTROLS
 GENERATED = [*extended.MODULES, *tuple_cases.MODULES, *mutable_cases.MODULES, *control_cases.MODULES]
+GENERATED += projection_cases.MODULES + linear_cases.MODULES + dynamic_cases.MODULES
+GENERATED += array_cases.MODULES + cross_cases.MODULES
 
 
 def replay(directory, name):
@@ -249,6 +343,8 @@ def check(directory, args):
     imports = ["AxiomCheck", "Examples", "Cuts", "Expressions", "Ghost", "Switch", "Spawn",
                "Allocations", "Loans", "Locks", "Environment", "HostTable", "Sync",
                "Binders", "Masks", "ScalarObserved", "Accumulator",
+               "ProjectionControls", "DynamicPairs", "DynamicFrame",
+               "WindowControls", "MixedTrace",
                *GENERATED,
                "FlowControls" if args.controls else "FlowObserved",
                "Mutations" if args.controls else "Release"]

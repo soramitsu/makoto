@@ -48,8 +48,15 @@ The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
    eleven single-goal failures. The [tuple checks](../formal/lean/audit/S1/tuple_cases.py)
    add 18 goals and six failures. The [mutable call checks](../formal/lean/audit/S1/mutable_cases.py)
    add 18 goals and eight failures. The [loan control cases](../formal/lean/audit/S1/control_cases.py)
-   add 54 goals and sixteen failures. Across all twenty-one fixtures, the compiler
-   and native release gate accept twenty-three source variants and reject 53.
+   add 54 goals and sixteen failures. The [field and range cases](../formal/lean/audit/S1/projection_cases.py)
+   add 14 goals and ten failures. The [boxed word cases](../formal/lean/audit/S1/linear_cases.py)
+   add seven goals and six failures. The [dynamic array cases](../formal/lean/audit/S1/dynamic_cases.py)
+   add 29 goals and twelve failures. The [mixed array calls](../formal/lean/audit/S1/array_cases.py)
+   add 197 goals and nineteen failures. The [mixed control cases](../formal/lean/audit/S1/cross_cases.py)
+   add 163 goals and fifteen failures. Across all 65 fixtures, 67 source
+   variants pass independent verification and locked rebuilds.
+   The release gate refuses 115 other variants. Source diagnostics
+   for invalid loans and moves are counted separately.
 3. The [observer](../formal/lean/audit/S1/production.rs) and
    [release comparisons](../formal/lean/audit/S1/production.py) still mediate
    between the installed tools and the checked objects. A general proof
@@ -85,8 +92,54 @@ The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
    continues. [MutCall](../formal/lean/audit/S1/MutCall.lean) checks
    recursion against the entry measure and restores exclusive roots.
    [MutJumps](../formal/lean/audit/S1/MutJumps.lean) checks every return
-   against the entry and final states. Projected loans, noncopy moves
-   and drops remain open.
+   against the entry and final states.
+   [ProjectionRelease](../formal/lean/audit/S1/ProjectionRelease.lean)
+   characterizes validity of the observed rules for two restricted
+   function tables with literal stores to borrowed fields or slices.
+   The [execution proof](../formal/lean/audit/S1/ProjectionExec.lean)
+   checks both orders of writeback. The range caller promises only
+   length preservation. The proof that all other bytes are unchanged
+   follows from the decoded stores and frame operations.
+   [DynamicTotal](../formal/lean/audit/S1/DynamicTotal.lean) checks a
+   guard, a countdown loop and a direct self-call in the frame interpreter.
+   Each writes a byte through an indexed element or through the first
+   position of a slice with a computed start and a literal upper bound.
+   The proof identifies the written indices and preserves every other
+   element of the input array.
+   [DynamicRelease](../formal/lean/audit/S1/DynamicRelease.lean) binds
+   that result to the decoded tables and observed rows. The helper has
+   no postcondition specifying byte values. The exact writes follow
+   from executing its decoded store. A separate [frame theorem](../formal/lean/audit/S1/DynamicFrame.lean)
+   covers successful runs through nested control and recursive reborrows
+   under explicit primitive and call assumptions.
+   [MixedPaths](../formal/lean/audit/S1/MixedPaths.lean) checks the
+   disjointness tests for general projections given the correspondence
+   between frame slots and current symbolic values.
+   [ArrayRelease](../formal/lean/audit/S1/ArrayRelease.lean) establishes
+   that correspondence for one direct call on a byte array with computed
+   bounds and a variable number of references and values. It checks
+   argument binding, the helper store, optional consumption of a boxed
+   byte and order-independent restoration. The [two boxed stores](../formal/lean/audit/S1/ArrayStores.lean)
+   have identical valid obligations and different effects. Core decoding
+   supplies the distinction. The [general call rule](../formal/lean/audit/S1/MixedTrace.lean)
+   still requires validated modes and effects, a proved callee contract
+   and sufficient write-back and termination conditions.
+   [CrossRelease](../formal/lean/audit/S1/CrossRelease.lean) connects
+   complete inventories to one mixed slice site in a branch, a countdown
+   loop or a directly recursive function. Validity characterizes the
+   arithmetic, separation, access, descent and length conditions.
+   [CrossTotal](../formal/lean/audit/S1/CrossTotal.lean) proves exact
+   writes for arbitrary patterns of successful and failed allocations.
+   The [allocation proof](../formal/lean/audit/S1/CrossAlignment.lean)
+   connects the modeled heap result to the option premises and the
+   selected switch arm. The allocator and actual reclamation of memory
+   remain outside the model.
+   [LinearRelease](../formal/lean/audit/S1/LinearRelease.lean) derives
+   payload correctness and ownership safety from two projections of
+   each private by-value procedure. The ownership proof permits arbitrary
+   call results and checks that returns leave no live boxes. It does
+   not establish heap reclamation. Projected calls through arbitrary
+   control flow, partial moves and other noncopy aggregates remain open.
    A universal correspondence with Rust remains open. The constructor
    inventory only detects drift. The audit makes no production promotion,
    machine-code refinement or change to the trust assigned to a profile.

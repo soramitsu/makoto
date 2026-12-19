@@ -2,7 +2,7 @@
 
 [Package.sound](Package.lean) proves `AllGoals core → Correct core` for
 finite tables of interpreted functions and contracts. [Schema.lean](Schema.lean)
-projects canonical Core bytes into typed syntax. Six proofs connect programs
+projects canonical Core bytes into typed syntax. Eleven proofs connect programs
 from the compiler to the execution model. [Release.lean](Release.lean)
 checks an addition family through scheduled execution. [ScalarTable.lean](ScalarTable.lean)
 checks whole tables of straight-line arithmetic functions. [FlowRelease.lean](FlowRelease.lean)
@@ -12,12 +12,21 @@ fragment, including a separate accumulator program. [FlowExtended.lean](FlowExte
 extends that result to early returns, loop jumps and direct recursion with
 tuple measures. [MutRelease.lean](MutRelease.lean) covers whole-word
 loans through branches, loops, early returns and direct recursion.
+[ProjectionRelease.lean](ProjectionRelease.lean) checks two families of
+same-root field and range loans. [DynamicRelease.lean](DynamicRelease.lean)
+checks element and slice borrows at computed indices.
+[ArrayRelease.lean](ArrayRelease.lean) checks variable-length argument
+lists with computed endpoints, shared and exclusive loans, copies and moves.
+[CrossRelease.lean](CrossRelease.lean) covers mixed slice calls inside
+a conditional, a countdown loop and a directly recursive function.
+[LinearRelease.lean](LinearRelease.lean)
+checks by-value transfers and cleanup of boxed words.
 This maintainer audit does not raise the assurance stage of a release.
 
 ## Reproduce
 
 Use the pinned Rust and Lean versions from the repository, Python 3.11 or
-newer and the native Linux release tools from the `linked-service-proofs`
+newer and the native Linux release tools from the `s1-proofs`
 job. Run from the repository root in a frozen source tree with its own
 Cargo target directory.
 
@@ -31,7 +40,7 @@ python3 -B formal/lean/audit/S1/check.py --release --controls --kamotsu target/r
 
 `--release` selects the Rust build for the observer. Without `--kamotsu`,
 the command still observes the compiler and runs the Lean checks, but skips
-native releases. Without `--controls`, it observes the twenty-one original programs
+native releases. Without `--controls`, it observes the 65 original programs
 and skips their source mutations.
 The script builds all Lean modules in a new temporary directory, replays each
 with `leanchecker` and audits the transitive dependencies of the named
@@ -427,6 +436,219 @@ package. The compiler must accept 402 lists and diagnose the other
 327 with `E0652`. These checks precede any contract proof and are
 counted separately from false obligations.
 
+## Field and range loans
+
+[ProjectionDecode](ProjectionDecode.lean) checks two complete function
+tables. Each contains the five built-ins, a helper named `put`, a caller
+named `fill` and an empty entry point. The decoder fixes the signatures
+and instruction sequence and reads the literal arguments, stores and
+contract values. [ProjectionGoals](ProjectionGoals.lean) constructs the
+ordered conditions. [ProjectionTerms](ProjectionTerms.lean) interprets
+the typed expressions and [ProjectionPrint](ProjectionPrint.lean) checks
+the binder scopes and printed statements. The [observer](production.rs)
+exports the raw terms before proof search. The [comparison](projection_cases.py)
+also checks the definitions, statement digests and changed rows.
+
+* For [fields](projection/fields.mkt), the helper receives the two
+  `u32` fields of one pair. [Fields.iff_safe](ProjectionProof.lean)
+  proves that all four goals hold exactly when both stores agree with
+  the helper and caller postconditions. The controls change each store
+  and one caller postcondition. Borrowing the same field twice fails
+  separately with `E0660`.
+* For [ranges](projection/ranges.mkt), the helper receives two mutable
+  slices of one fixed byte array of length at most 65,535. The
+  [proof](ProjectionRangeProof.lean) characterizes all ten goals.
+  Since each helper precondition guarantees only a nonempty slice,
+  only index zero is safe for every admitted input. The caller must
+  supply two nonempty, disjoint, in-bounds windows in either order and
+  promise the actual array length. Seven edits test both indices,
+  overlap, an empty window, an excessive endpoint, reversed endpoints
+  and a false length.
+
+[Projection.released](ProjectionRelease.lean) applies these equivalences
+to the observed inventory and canonical Core. [Execution](ProjectionExec.lean)
+checks both snapshots, the helper stores and both writeback orders.
+The range caller's contract promises only the length. The execution
+theorem also identifies the two written bytes and proves that every
+other element is unchanged. For each edit Lean checks a concrete
+counterexample to the exact row reported open by the native release
+test. It also proves that the original inventory cannot match the
+changed program.
+
+The [field](ProjectedFields.lean) and [range](ProjectedRanges.lean)
+lemmas operate on frames independently of these two table shapes. They
+cover paths through records, boxes and indexed elements, and restoration
+of two disjoint slices. [Controls](ProjectionControls.lean) exercise
+nested paths, conflicts and malformed ranges.
+
+## Moves and drops
+
+[LinearDecode](LinearDecode.lean) reads private by-value procedures
+over `Box<u32>` and words. Each admitted procedure yields a word
+program for the payloads and a plan for the owned slots. The decoder
+checks moves at the original argument positions, unboxing, drops,
+return values and the destination of a call. [LinearSlots](LinearSlots.lean)
+proves that each successful transfer consumes live owners and installs
+results in vacant slots. [LinearFrame](LinearFrame.lean) relates the
+primitive transfers to the frame operations.
+
+[LinearFlow](LinearFlow.lean) checks both arms, loop back edges, jumps
+and returns. [Linear.released](LinearRelease.lean) proves total
+correctness of the word program for a valid matching inventory and a
+separate ownership result for the same decoded table. Every finite
+path through a checked plan can pause at a cut or return with no live
+owned slots. The ownership result allows arbitrary callee result
+payloads. It does not prove a heap implementation of a destructor.
+
+The [release cases](linear_cases.py) cover an [early return](linear/split.mkt)
+with forwarding and discard, a [loop](linear/cycle.mkt) swapping two
+boxes, and a [recursive call](linear/recursion.mkt) with reversed
+arguments and cleanup before reassignment. Seven goals pass. Six edits
+have checked counterexamples to the indicated rows. Three uses after
+move fail with `E0650` and a repeated argument fails with `E0652`.
+Separate decoded controls reject copies of boxes, double drops,
+missing cleanup, overwriting live owners and inconsistent transfers
+at joins.
+
+## Dynamic array loans
+
+The [six fixtures](dynamic_cases.py) pair each control form with an
+element loan and a slice loan. The slice starts at the computed index
+and ends at a literal upper bound. The helper writes a literal byte
+at the borrowed element or at the first position of the slice.
+
+| Control form | Element goals | Slice goals | Written positions |
+| --- | ---: | ---: | --- |
+| Guarded branch | [1](dynamic/branch.mkt) | [4](dynamic/window.mkt) | The input index when the guard succeeds |
+| Countdown loop | [5](dynamic/loop.mkt) | [8](dynamic/windows.mkt) | Every index below the initial count |
+| Recursive call | [4](dynamic/recursion.mkt) | [7](dynamic/descent.mkt) | Every index below the initial count |
+
+[DynamicDecode](DynamicDecode.lean) reads the array length, store value,
+loan mode and control form. [DynamicRules](DynamicRules.lean) relates
+validity of the ordered rows to the bounds and descent conditions.
+[DynamicTotal](DynamicTotal.lean) specifies execution on a readable array
+of the decoded length with a `usize` input. The countdown forms require
+the input to be at most the declared limit. For every fuel value above
+the input, the frame interpreter returns the same state and preserves
+the length and every position outside the writes. Twelve source edits
+each leave one goal open. Lean checks a counterexample and excludes
+reuse of the original inventory.
+
+For a slice, the helper precondition guarantees only that its input is
+nonempty. Testing a one-byte input forces the helper's store index to
+zero. For the countdowns, starting at one rules out subtracting more
+than one. [DynamicAccess](DynamicAccess.lean) constructs the checked
+offsets, returned loan and resulting array for the last possible index.
+This supplies the premises of the termination row even if the proposed
+decrement is zero. The loop proof uses the invariant bound at that point,
+which can differ from the input limit.
+
+The general [frame theorem](DynamicFrame.lean) applies to successful
+`S1.Run` derivations with present frames. Each reached call selects its
+loans from the current frame. Primitives must preserve a failed frame
+or fail themselves. A component outside every returned loan and result
+slot survives the call. For local instructions the proof requires its
+whole root to stay unchanged. [DynamicFootprint](DynamicFootprint.lean)
+uses the actual indices in each frame, including paths through fields,
+variants and boxes. [DynamicPairs](DynamicPairs.lean) checks readback
+of disjoint slices and both writeback orders for an element and a
+disjoint slice. These lemmas alone do not establish termination.
+
+## Projected calls with mixed ownership
+
+[MixedArgs](MixedArgs.lean) pairs actual arguments with active formals in
+declaration order. A ghost parameter leaves a gap in the local IDs.
+[MixedAdapter](MixedAdapter.lean) evaluates value operands, removes moved
+slots, snapshots references and restores exclusive outputs before installing
+the result. The adapter assumes validated Core types, Copy declarations and
+effects. The caller supplies evaluated constants and any scratch allowance.
+[MixedTrace](MixedTrace.lean) gives the call rule for structured control
+flow. Its premises include the callee contract, any required descent
+and successful write-back for allowed outputs.
+
+[MixedPaths](MixedPaths.lean) reconstructs the ordered disjointness tests
+for arbitrary lists of projected loans. It follows common field, variant,
+dereference and index prefixes. Different roots and two shared references
+need no row. An exclusive overlap at a path prefix fails. The first differing
+indices or terminal ranges determine the arithmetic test. The proof assumes
+that each referenced index slot holds the value of its current symbolic
+binder. [ArrayPairs](ArrayPairs.lean) and [ArrayBind](ArrayBind.lean)
+establish that alignment for the decoded array family.
+
+For [these packages](array_inputs.py), `fill` makes one call to `put` on
+a mutable byte array. The argument list may interleave elements and slices
+in either reference mode with copied bytes and optionally one moved
+`Box<u8>`. The caller uses inline size inequalities. Both endpoints can
+come from earlier additions or subtractions of unsigned literals.
+[ArrayDecode](ArrayDecode.lean) checks the provenance and order of every
+temporary. [ArrayGate](ArrayGate.lean) requires the general Core adapter
+to recover exactly the same plan from the actual call.
+
+[ArrayGoals](ArrayGoals.lean) regenerates all helper bounds, caller bounds,
+overflow, disjointness and precondition rows. [ArraySteps](ArraySteps.lean)
+and [ArrayExecute](ArrayExecute.lean) relate each fresh binder to the
+instruction that produces its value. [ArrayRows](ArrayRows.lean) tests
+helper requirements by assigning length one to required slices and zero
+to the others. A valid store or load must use position zero of a required
+slice. [ArrayBody](ArrayBody.lean) executes the access and consumes any box.
+[WindowLists](WindowLists.lean) proves that every restore order gives the
+same array, with the returned exclusive values, unchanged shared values
+and all bytes outside the exclusive projections preserved.
+
+[ArrayRelease](ArrayRelease.lean) proves this execution for every input
+satisfying the original caller facts. Its 21 fixtures cover 197 obligations,
+including all six orders of a mutable slice, a shared slice and a byte.
+Nineteen edits each leave one obligation open. Lean checks a counterexample
+to the exact row and rules out reuse of the old inventory. Conversely,
+two valid programs have identical rows. [ArrayStores](ArrayStores.lean)
+checks that one writes the copied byte 5 and drops the box, while the other
+writes its payload 9. Both consume the owner in the caller and the callee.
+The frontend also rejects a duplicated move and two uses after consumption.
+
+## Mixed slice calls across control flow
+
+Each [program](cross_inputs.py) borrows two ranges of the same array,
+`p[k..k + first]` exclusively and `p[k + gap..hi]` for reading. A branch
+uses the guarded input as `k`. A loop or direct self-call decrements the
+counter before the helper runs. The helper writes a copied byte, reads
+the first shared byte, consumes a boxed byte or drops the box after
+writing the copy. In the last two cases a failed `box_try_new` skips the
+helper. The countdown still proceeds. Only these temporary packages
+request the `alloc` capability and use a verification policy allowing it.
+
+[CrossDecode](CrossDecode.lean) checks the helper and caller bodies,
+arithmetic temporaries, switch bindings, allocation contract and the
+plans obtained from the actual call statements. [CrossGoals](CrossGoals.lean)
+regenerates the ordered inventory, including facts local to each arm,
+the splice for the returned mutable slice and the choice of array version
+after the join. [CrossAlignment](CrossAlignment.lean) relates the
+option result to the heap model and the numbered separation test to
+the checked frame slots. The observer checks binder identity inside the
+option match. The independent printer checks the spelling of that binder
+and every line of the emitted statements.
+
+[CrossNecessary](CrossNecessary.lean) and [CrossSufficient](CrossSufficient.lean)
+prove an equivalence for every decoded shape. The helper must access
+position zero. The two ranges must satisfy
+`0 < first ≤ gap`, `k + gap < hi` and `hi ≤ p.len()` at the largest
+index admitted by the guard or loop cut. The loop must admit the initial
+counter, each countdown must subtract exactly one and the promised
+length must equal the input length. [CrossWitness](CrossWitness.lean)
+constructs a successful allocation and a well-formed return at the
+join, so even a zero step must pass the subsequent strict rank test.
+
+[CrossTotal](CrossTotal.lean) proves termination for all admitted inputs
+and allocation schedules. It identifies every written and untouched
+position and proves the option and box slots are free again. Shared reads
+use the current array. For example, starting with `[1,2,3,4]`, a descending
+run at indices 2, 1 and 0 with a gap of one propagates 4 to all positions.
+[CrossRelease](CrossRelease.lean) links these results to the observed
+bytes and inventory. The twelve fixtures cover 163 obligations. Fifteen
+edits each have a concrete counterexample to the precise failing row.
+One widens the loop invariant while leaving the input bound unchanged.
+Others isolate nondecreasing steps, underflow, overlap, empty or oversized
+ranges, invalid helper accesses and incorrect final lengths.
+
 ## Remaining boundary
 
 [Inventory](inventory.py) detects changes to constructor names and contract
@@ -436,10 +658,13 @@ of the remaining decoded programs and contracts, a proof relating the Rust
 version allocator, joins, loop masks and rule order to the model, and checks
 for the production intrinsic and host adapters. Host reply restrictions are
 runtime assumptions. Task handle discipline and the full runtime scheduler
-trace also need a production bridge. The loan proof covers whole word
-slots. Noncopy moves and drops, loans of fields or ranges, indirect
-calls, mutual recursion, public contract cases and procedures allowed
-to diverge remain outside this fragment. The per-call
+trace also need a production bridge. The mixed control proof covers one
+helper site with two ranges in a fixed order and an optional box.
+Multiple sites, nested control flow, general nested paths, multiple roots
+and other helper bodies need the same end-to-end treatment.
+Partial moves, other noncopy aggregates, allocator and destructor
+behavior, indirect calls, mutual recursion, public contract cases and
+procedures allowed to diverge remain open. The per-call
 simulation hides scheduler metadata, and the snapshot scanner is independent
 of the Rust implementation.
 The Rust observer and release identity checks remain outside Lean. A change

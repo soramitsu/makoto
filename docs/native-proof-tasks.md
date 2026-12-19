@@ -19,7 +19,7 @@ before the verifier checks serialized evidence. The existing 0.1 manifests keep
 rules 1 and `makoto-linear/3`. [Evidence and bounds](../kotowari/A3-native-linear.md#5-profile-makoto-linear4-02)
 and [acceptance checklist](../examples/0.2/DEFINITION-OF-DONE.md) describe the scope.
 
-### S1 execution and obligation generation on 2026-12-18
+### S1 execution and obligation generation on 2026-12-19
 
 [Reproduction and scope](../formal/lean/audit/S1/README.md) for the
 [finite package theorem](../formal/lean/audit/S1/Package.lean),
@@ -28,8 +28,13 @@ and [acceptance checklist](../examples/0.2/DEFINITION-OF-DONE.md) describe the s
 [byte-bound addition proof](../formal/lean/audit/S1/Release.lean),
 [countdown proof](../formal/lean/audit/S1/FlowRelease.lean),
 [word procedure theorem](../formal/lean/audit/S1/FlowGeneral.lean),
-[extended control theorem](../formal/lean/audit/S1/FlowExtended.lean) and
-[mutable call theorem](../formal/lean/audit/S1/MutRelease.lean).
+[extended control theorem](../formal/lean/audit/S1/FlowExtended.lean),
+[mutable call theorem](../formal/lean/audit/S1/MutRelease.lean),
+[projected loan theorem](../formal/lean/audit/S1/ProjectionRelease.lean),
+[dynamic array theorem](../formal/lean/audit/S1/DynamicRelease.lean),
+[mixed call theorem](../formal/lean/audit/S1/ArrayRelease.lean),
+[mixed control theorem](../formal/lean/audit/S1/CrossRelease.lean) and
+[boxed ownership theorem](../formal/lean/audit/S1/LinearRelease.lean).
 Use the pinned Lean toolchain and Linux release tools in a frozen checkout
 with a separate Cargo target directory.
 
@@ -47,9 +52,9 @@ target/release/kamotsu --package libraries/norito proof-coverage
 ```
 
 Kernel replay passed with and without controls. The audit checked the
-transitive assumptions of 677 distinct conclusions normally and 784 with
-controls. Twenty-three source variants passed independent release verification and
-identical locked rebuilds. The release build refused 53 invalid variants
+transitive assumptions of 1,225 distinct conclusions normally and 1,456 with
+controls. Across 65 fixtures, 67 source variants passed independent release
+verification and identical locked rebuilds. The release build refused 115 invalid variants
 at the expected obligations. The original fixture has 5,049 canonical
 Core bytes with identity
 `sha256:4d6ebcd353fb0f3bfb7a80681ac671fe9f5d79df6ae41d642330f8ae9404ecbc`.
@@ -146,6 +151,64 @@ Lean rule with the compiler on every ordered triple of values and loans
 from three mutable word slots. Both accept 402 combinations and reject
 327. Each compiler refusal must report `E0652`.
 
+The [projected loan cases](../formal/lean/audit/S1/projection_cases.py)
+cover 4/4 obligations for a pair of word fields and 10/10 for two
+mutable slices of one byte array. Lean checks the full ordered inventory
+against the decoded table. The [execution proof](../formal/lean/audit/S1/ProjectionExec.lean)
+establishes the two writes, restoration in either order and preservation
+of every other byte. Ten edits reopen one obligation each and Lean
+checks a counterexample for each reported obligation. A second
+borrow of the same field fails before verification with `E0660`.
+
+The [dynamic array cases](../formal/lean/audit/S1/dynamic_cases.py)
+cover 29/29 obligations across six programs. Each borrows one element
+or a slice starting at a computed index. Twelve edits each reopen one
+obligation. The [frame interpreter proof](../formal/lean/audit/S1/DynamicTotal.lean)
+tracks the exact writes for each admitted input. The branch writes at
+the input index only when the guard succeeds. Both countdown forms
+write the prefix ending just before that index. All three preserve
+array length and every element outside the written positions.
+The [general frame proof](../formal/lean/audit/S1/DynamicFrame.lean)
+tracks the actual projected addresses at each reached call. Its nested
+example reborrows boxed fields, changes the selected pair after a
+continue and preserves the fourth field through the final break.
+
+The [mixed calls](../formal/lean/audit/S1/array_inputs.py) cover 197/197
+obligations in 21 programs with two to five arguments. These include all
+six orders of a mutable slice, a shared slice and a copied byte. Nineteen
+mutations each reopen one goal, including wrong loads and stores, overlapping
+loans, arithmetic overflow or underflow, empty required slices and invalid
+endpoints. The frontend rejects two uses after move with `E0650` and one
+duplicate move with `E0652`. The [general projection proof](../formal/lean/audit/S1/MixedPaths.lean)
+relates ordered disjointness rows to runtime separation given the current
+index bindings. The [array proof](../formal/lean/audit/S1/ArrayRelease.lean)
+derives those bindings from checked arithmetic and range instructions,
+executes the call and proves readback after any restore order.
+[Two calls](../formal/lean/audit/S1/ArrayStores.lean) with identical
+arithmetic rows produce different stores depending on whether the helper
+drops a moved box or consumes its payload.
+
+The [mixed control programs](../formal/lean/audit/S1/cross_inputs.py)
+cover 163/163 obligations in twelve programs. Each of three control forms
+uses four helper bodies with shared and mutable slices, a copied byte and
+an optional moved box. Fifteen edits each reopen one obligation.
+[CrossNecessary](../formal/lean/audit/S1/CrossNecessary.lean) derives the
+required bounds from all admitted loop heads, including those above the
+entry limit, and tests descent with a concrete return after the join.
+[CrossTotal](../formal/lean/audit/S1/CrossTotal.lean) proves termination,
+exact writes and preservation of other positions for every allocation
+schedule. A failed allocation leaves the array unchanged at that step.
+A successful transfer clears both the option and box slots.
+
+The [boxed word cases](../formal/lean/audit/S1/linear_cases.py) cover
+7/7 obligations across an early return, a loop that swaps two boxes
+and a recursive call followed by cleanup in the base case. Six edits
+reopen one obligation each. The compiler rejects three uses after
+move with `E0650` and a repeated argument with `E0652`. The
+[ownership proof](../formal/lean/audit/S1/LinearFlow.lean) checks that
+each return consumes all owned slots, separately from the payload
+proof. The `s1-proofs` CI job runs the full audit with controls.
+
 Ukehi now intersects normal completion and all targeted continues for
 loop cuts, propagates outer jumps through nested loops, and consumes a
 moved switch input before processing the arms. [Masks](../formal/lean/audit/S1/Masks.lean)
@@ -156,8 +219,12 @@ acceptance fixtures and both signed Norito revisions. The separate pinned
 library replayed 2,804/2,804. The ignored tests require the historical
 Git objects in the three library repositories.
 
-**First open proof families.** Extend whole-word loans to field and
-range projections, noncopy moves and drops. Cover public contract cases.
+**First open proof families.** Extend the complete mixed inventories to
+multiple helper sites and nested control flow with independent loans.
+Cover multiple roots, nested places, additional helper bodies, argument
+orders beyond the two fixed ranges in the control proof and multiple moved owners.
+Cover partial moves, aggregate drops, allocator behavior and public
+contract cases.
 Interpret the remaining decoded Core and specification forms. Prove how
 Rust obtains each guard, version, edge effect and ordered goal used in
 the join and loop models. Discharge the remaining

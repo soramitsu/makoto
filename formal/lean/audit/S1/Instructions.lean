@@ -24,7 +24,7 @@ inductive Rvalue where
   | unbox (x : Operand)
   | unpack (x : Operand)
 
-private def need {α : Type} (loc : Site) (x : Option α) : Except Fault α :=
+def need {α : Type} (loc : Site) (x : Option α) : Except Fault α :=
   match x with
   | some v => .ok v
   | none => .error (loc.fault "invalid-frame")
