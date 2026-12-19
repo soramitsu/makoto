@@ -15,7 +15,9 @@ import extended
 import flow_controls
 import flow_terms
 import host_table
+import linear_cases
 import mutable_cases
+import projection_cases
 import tuple_cases
 
 HERE = Path(__file__).resolve().parent
@@ -47,22 +49,24 @@ end MakotoPkg
 SYNTAX = re.compile(r"(?:[0-9]|[ ()+,=:∀≤→∧¬\n]|x0_x|x0_y|t0_0|h[1-5]|Int)+")
 
 
-def observe(exe, work, implementation, specification, *, scalar=False, flow=False, flow_count=7):
+def observe(exe, work, implementation, specification, *, scalar=False, flow=False, flow_count=7,
+            aggregate=False, definitions=DEFINITIONS):
     (work / "main.mkt").write_bytes(implementation)
     (work / "main.spec.mkt").write_bytes(specification)
-    subprocess.run([exe, work, work, *(["--flow"] if flow else [])], check=True)
+    flags = ["--aggregate"] if aggregate else ["--flow"] if flow else []
+    subprocess.run([exe, work, work, *flags], check=True)
     raw = (work / "core.json").read_bytes()
     info = json.loads((work / "inventory.json").read_bytes())
     if (canonical(json.loads(raw)) != raw or info["core"] != tagged("core", raw)
             or info["rules"] != 2):
         raise ValueError("unexpected Core bytes or rule version")
     rows = [(g["id"], g["digest"], g["statement"]) for g in info["goals"]]
-    if (work / "definitions.txt").read_bytes() != DEFINITIONS.encode():
+    if (work / "definitions.txt").read_bytes() != definitions.encode():
         raise ValueError("unexpected package definitions")
-    verified_statements(DEFINITIONS, rows)
+    verified_statements(definitions, rows)
     # Only the addition fixture includes actual types in the generated
     # source. For scalar tables the statements are escaped strings.
-    if flow:
+    if flow or aggregate:
         if len(rows) != flow_count:
             raise ValueError("unexpected control flow theorem inventory")
     elif scalar:
@@ -73,13 +77,14 @@ def observe(exe, work, implementation, specification, *, scalar=False, flow=Fals
     return raw, info
 
 
-def verify_release(kamotsu: Path, raw: bytes, info: dict, *, sources=None, open_ids=()):
+def verify_release(kamotsu: Path, raw: bytes, info: dict, *, sources=None, open_ids=(),
+                   definitions=DEFINITIONS):
     """Check cold native builds and verifier results, or a control's expected open goals."""
     tool = kamotsu.resolve(strict=True)
     goals = info["goals"]
     count = len(goals)
     open_count = len(open_ids)
-    source = {"definitions": DEFINITIONS, "statements": [(g["id"], g["statement"]) for g in goals]}
+    source = {"definitions": definitions, "statements": [(g["id"], g["statement"]) for g in goals]}
     expected = [(g["id"], g["class"], g["digest"]) for g in goals]
     with tempfile.TemporaryDirectory(prefix="s1-release-") as tmp:
         work = Path(tmp)
@@ -467,4 +472,6 @@ end {label}
         tuple_cases.generate(directory, exe, work, controls, kamotsu)
         mutable_cases.generate(directory, exe, work, controls, kamotsu)
         control_cases.generate(directory, exe, work, controls, kamotsu)
+        projection_cases.generate(directory, exe, work, controls, kamotsu)
+        linear_cases.generate(directory, exe, work, controls, kamotsu)
     print(f"Observed {info['core']} and {len(info['goals'])} ordered rules-2 statements", flush=True)

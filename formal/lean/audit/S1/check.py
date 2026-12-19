@@ -13,9 +13,11 @@ import control_cases
 import extended
 import flow_controls
 import inventory
+import linear_cases
 import loan_matrix
 import mutable_cases
 import production
+import projection_cases
 import tuple_cases
 
 
@@ -23,6 +25,7 @@ HERE = Path(__file__).resolve().parent
 LEAN = HERE.parents[1]
 SUPPORT = {
     "Makoto.Prelude": LEAN / "Makoto/Prelude.lean",
+    "Makoto.V2": LEAN / "Makoto/V2.lean",
     "CoreJson": HERE.parent / "NativeProof/CoreJson.lean",
     "CoreBytes": LEAN.parent / "native/windows/CoreBytes.lean",
     "AxiomCheck": HERE.parent / "NativeProof/AxiomCheck.lean",
@@ -37,7 +40,11 @@ FlowTrace FlowScope FlowRelease FlowLink
 FlowTriple FlowModel FlowStatic FlowSteps FlowIteration FlowEntry FlowCompose FlowGeneral
 FlowRecursion FlowEdges FlowBranches FlowExits FlowJumps FlowRounds FlowCompile FlowExtended
 Owned OwnedTransfer MutOrder MutCore MutDecode MutPath MutStore MutBindings MutLinks
-MutCall MutScope MutLeaf MutEdges MutJumps MutBranch MutLoop MutCompile MutRelease""".split()
+MutCall MutScope MutLeaf MutEdges MutJumps MutBranch MutLoop MutCompile MutRelease
+ProjectedFields ProjectedRanges ProjectionDecode ProjectionTerms ProjectionPrint
+ProjectionGoals ProjectionProof ProjectionRows ProjectionRangeProof ProjectionExec
+ProjectionControls ProjectionRelease LinearSlots LinearFlow LinearFrame LinearDecode
+LinearRelease""".split()
 CHECKED = """run_safe terminates Terminates.completes sound Forward.exact_wp Forward.exact
 Forward.sound Join.join Join.distinct Join.continuation
 Cuts.intersection Cuts.history Cuts.allocated Cuts.increasing Cuts.distinct Cuts.entry
@@ -141,6 +148,21 @@ Bridge.Total.of_verified Bridge.Total.argument_snapshot
 Bridge.observed_extended Bridge.Accumulator.extended
 Bridge.Inventory.unique Bridge.Extended.selected Bridge.Controls.tuple_ranks""".split()
 CHECKED += accumulator.NAMES + extended.NAMES + tuple_cases.NAMES + mutable_cases.NAMES + control_cases.NAMES
+CHECKED += projection_cases.NAMES + linear_cases.NAMES
+CHECKED += ["Loans." + name for name in """
+Focus.here Focus.field Focus.deref Focus.element Focus.view_at Focus.read_at Focus.write_at
+Focus.fork Focus.elements Fork.symm Fork.field Fork.element Fork.deref Fork.read_pair
+Fork.restore_left Fork.restore_pair Fork.readback two_fields restore_pair snapshot_two
+snapshot_pair snapshot_fields Focus.variant Focus.vector Range.slice_length Range.apart_iff
+allowed_all_iff read_range snapshot_ranges restore_firsts""".split()]
+CHECKED += ["Projection." + name for name in """
+bounded projected Controls.siblings Controls.provenance Controls.limits Inventory.printed
+bad_binders valid_cons valid_nil holds_cons holds_nil word_iff Fields.iff_safe
+elements_iff slice_iff array_iff holds_ends holds_append Ranges.iff_checks
+Endpoints.length splice_size Ranges.Final.length Ranges.sufficient zero_bytes
+Ranges.example_init Ranges.example_final singleton_byte Ranges.necessary Ranges.iff_safe Shape.iff_safe
+Fields.execute Ranges.put_ok Ranges.windows_ok Ranges.execute
+Controls.reverse_windows Controls.nested Matches.unique matches_iff released refused""".split()]
 CHECKED += """Bridge.Emit.cutBy_sound Bridge.Emit.cutBy_scope Bridge.Emit.cutBy_raised
 Bridge.Local.of_entries Bridge.Local.Triple.mono Bridge.Local.Triple.mono_run
 Bridge.Local.seq Bridge.Local.branch Bridge.Local.guarded Bridge.Local.choose Bridge.Local.brk
@@ -179,7 +201,9 @@ CompileControls.stopped_head CompileControls.reject_bad_flow""".split()]
 CONTROLS = """Production.commuted_correct Production.repeated_wrong Production.weakened_wrong
 Straight.changed_refused Straight.changed_false""".split() + flow_controls.NAMES + accumulator.CONTROLS
 CONTROLS += extended.CONTROLS + tuple_cases.CONTROLS + mutable_cases.CONTROLS + control_cases.CONTROLS
+CONTROLS += projection_cases.CONTROLS + linear_cases.CONTROLS
 GENERATED = [*extended.MODULES, *tuple_cases.MODULES, *mutable_cases.MODULES, *control_cases.MODULES]
+GENERATED += projection_cases.MODULES + linear_cases.MODULES
 
 
 def replay(directory, name):
@@ -249,7 +273,7 @@ def check(directory, args):
     imports = ["AxiomCheck", "Examples", "Cuts", "Expressions", "Ghost", "Switch", "Spawn",
                "Allocations", "Loans", "Locks", "Environment", "HostTable", "Sync",
                "Binders", "Masks", "ScalarObserved", "Accumulator",
-               *GENERATED,
+               "ProjectionControls", *GENERATED,
                "FlowControls" if args.controls else "FlowObserved",
                "Mutations" if args.controls else "Release"]
     audit = "".join(f"import {module}\n" for module in imports)

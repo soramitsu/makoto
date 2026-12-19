@@ -4,6 +4,16 @@ use serde_json::{json, Value};
 use std::{env, fs, path::PathBuf};
 use ukehi::term::{Bid, Carrier, Op, Spelling, Term};
 
+fn carrier(c: &Carrier) -> Value {
+    match c {
+        Carrier::Int => json!("Int"),
+        Carrier::Bool => json!("Bool"),
+        Carrier::List(t) => json!(["list", carrier(t)]),
+        Carrier::Named { module, name } => json!(["named", module, name]),
+        _ => panic!("unsupported carrier {c:?}"),
+    }
+}
+
 // Replace allocation-dependent binder identities with declaration positions.
 // Never derive an occurrence from a printed name.
 fn term(t: &Term, ids: &[Bid]) -> Value {
@@ -26,6 +36,22 @@ fn term(t: &Term, ids: &[Bid]) -> Value {
             };
             json!(["decide", term(a, ids)])
         }
+        Term::App(f, args) => {
+            let Term::Const(name) = &**f else {
+                panic!("unsupported function {f:?}");
+            };
+            let xs: Vec<_> = args.iter().map(|x| term(x, ids)).collect();
+            json!(["app", name, xs])
+        }
+        Term::Forall(b, c, body) => {
+            assert!(matches!(b.spelling, Spelling::Fixed(_)));
+            assert!(!ids.contains(&b.id));
+            let mut inner = ids.to_vec();
+            inner.push(b.id);
+            json!(["forall", b.spelling(), carrier(c), term(body, &inner)])
+        }
+        Term::Proj(x, field) => json!(["proj", term(x, ids), field]),
+        Term::StructUpdate(x, field, v) => json!(["update", term(x, ids), field, term(v, ids)]),
         Term::Ite(c, l, r) => json!(["ite", term(c, ids), term(l, ids), term(r, ids)]),
         Term::Infix(op, l, r) => {
             let name = match op {
@@ -54,9 +80,10 @@ fn main() {
     let mut args = env::args_os().skip(1);
     let out = PathBuf::from(args.next().unwrap());
     let dir = PathBuf::from(args.next().unwrap());
-    let flow = match args.next() {
-        None => false,
-        Some(flag) if flag == "--flow" => true,
+    let (flow, aggregate) = match args.next() {
+        None => (false, false),
+        Some(flag) if flag == "--flow" => (true, false),
+        Some(flag) if flag == "--aggregate" => (true, true),
         Some(flag) => panic!("unsupported observer argument {flag:?}"),
     };
     assert!(args.next().is_none());
@@ -105,9 +132,10 @@ fn main() {
         let mut names = vec![];
         let mut carriers = vec![];
         for binder in &o.goal.binders {
-            carriers.push(match binder.carrier {
-                Carrier::Int => "Int",
-                Carrier::Bool if flow => "Bool",
+            carriers.push(match &binder.carrier {
+                Carrier::Int => json!("Int"),
+                Carrier::Bool if flow => json!("Bool"),
+                c if aggregate => carrier(c),
                 _ => panic!("unsupported binder carrier {:?}", binder.carrier),
             });
             assert!(matches!(binder.bv.spelling, Spelling::Fixed(_)));

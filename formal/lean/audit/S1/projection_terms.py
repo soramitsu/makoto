@@ -1,0 +1,108 @@
+"""Quote typed rules-2 projections from the ordered raw Ukehi inventory."""
+
+import re
+
+from flow_terms import items, quote
+
+
+VARIABLES = {"int": "iv", "bytes": "bv", "pair": "pv"}
+EQUALITIES = {"int": "eq", "bytes": "bytesEq", "pair": "pairEq"}
+APPLICATIONS = {
+    "Makoto.Seq.len": ("len", "int", ("bytes",)),
+    "Makoto.Seq.get": ("get", "int", ("bytes", "int")),
+    "Makoto.Seq.update": ("update", "bytes", ("bytes", "int", "int")),
+    "Makoto.V2.list_slice": ("slice", "bytes", ("bytes", "int", "int")),
+    "Makoto.V2.list_splice": ("splice", "bytes", ("bytes", "int", "int", "bytes")),
+}
+
+
+def carrier(c):
+    match c:
+        case "Int":
+            return "int"
+        case ["list", "Int"]:
+            return "bytes"
+        case ["named", "main", "Pair"]:
+            return "pair"
+        case _:
+            raise ValueError(f"unsupported projection carrier {c!r}")
+
+
+def right(field):
+    match field:
+        case "f_left":
+            return "false"
+        case "f_right":
+            return "true"
+        case _:
+            raise ValueError(f"unknown Pair field {field!r}")
+
+
+def term(t, kinds, inner=False):
+    def operand(raw, expected):
+        kind, value = term(raw, kinds, inner)
+        if kind != expected:
+            raise ValueError(f"expected {expected}, got {kind} in {raw!r}")
+        return value
+
+    match t:
+        case ["var", i] if type(i) is int and 0 <= i < len(kinds):
+            kind = kinds[i]
+            return kind, f"(.{VARIABLES[kind]} {i})"
+        case ["var", i] if type(i) is int and inner and i == len(kinds):
+            return "int", ".bound"
+        case ["int", n] if isinstance(n, str) and re.fullmatch(r"0|[1-9][0-9]*", n):
+            return "int", f"(.num {n})"
+        case ["proj", a, field]:
+            return "int", f"(.field {operand(a, 'pair')} {right(field)})"
+        case ["update", a, field, v]:
+            return "pair", f"(.put {operand(a, 'pair')} {right(field)} {operand(v, 'int')})"
+        case ["app", str(name), list(args)] if name in APPLICATIONS:
+            op, result, inputs = APPLICATIONS[name]
+            values = (operand(x, k) for x, k in zip(args, inputs, strict=True))
+            return result, f"(.{op} {' '.join(values)})"
+        case ["forall", "w0", "Int", body] if not inner:
+            kind, value = term(body, kinds, True)
+            if kind != "prop":
+                raise ValueError("non-propositional body of the element bound")
+            return "prop", f"(.every {value})"
+        case ["eq", a, b]:
+            kind, left = term(a, kinds, inner)
+            if kind not in EQUALITIES:
+                raise ValueError("unsupported projection equality")
+            return "prop", f"(.{EQUALITIES[kind]} {left} {operand(b, kind)})"
+        case [op, a, b] if op in ("lt", "le", "gt", "sub"):
+            result = "int" if op == "sub" else "prop"
+            return result, f"(.{op} {operand(a, 'int')} {operand(b, 'int')})"
+        case [op, a, b] if op in ("and", "or", "imp"):
+            return "prop", f"(.{op} {operand(a, 'prop')} {operand(b, 'prop')})"
+        case _:
+            raise ValueError(f"unknown projection term or unbound occurrence {t!r}")
+
+
+def row(g):
+    names = g["binders"]
+    kinds = list(map(carrier, g["carriers"]))
+    if (any(not isinstance(n, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", n) for n in names)
+            or len(names) != len(set(names)) or "w0" in names):
+        raise ValueError("invalid or shadowed projection binder")
+    binders = items(f"({quote(n)}, .{k})" for n, k in zip(names, kinds, strict=True))
+
+    def prop(raw):
+        kind, text = term(raw, kinds)
+        if kind != "prop":
+            raise ValueError("non-proposition in a rules-2 obligation")
+        return text
+
+    fields = [quote(g["id"]), quote(g["class"]), binders, items(map(prop, g["hyps"])), prop(g["claim"])]
+    return "⟨" + ", ".join(fields) + "⟩"
+
+
+def inventory(info):
+    if type(info["rules"]) is not int or info["rules"] != 2:
+        raise ValueError("expected rules version 2")
+    rows = info["goals"]
+    if len({g["id"] for g in rows}) != len(rows):
+        raise ValueError("duplicate projection obligation identity")
+    statements = items(items(map(quote, g["statement"].splitlines(keepends=True))) for g in rows)
+    return f"⟨2, {items(map(row, rows))}, {statements}⟩"

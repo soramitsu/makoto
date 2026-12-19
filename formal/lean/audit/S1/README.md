@@ -2,7 +2,7 @@
 
 [Package.sound](Package.lean) proves `AllGoals core → Correct core` for
 finite tables of interpreted functions and contracts. [Schema.lean](Schema.lean)
-projects canonical Core bytes into typed syntax. Six proofs connect programs
+projects canonical Core bytes into typed syntax. Eight proofs connect programs
 from the compiler to the execution model. [Release.lean](Release.lean)
 checks an addition family through scheduled execution. [ScalarTable.lean](ScalarTable.lean)
 checks whole tables of straight-line arithmetic functions. [FlowRelease.lean](FlowRelease.lean)
@@ -12,12 +12,15 @@ fragment, including a separate accumulator program. [FlowExtended.lean](FlowExte
 extends that result to early returns, loop jumps and direct recursion with
 tuple measures. [MutRelease.lean](MutRelease.lean) covers whole-word
 loans through branches, loops, early returns and direct recursion.
+[ProjectionRelease.lean](ProjectionRelease.lean) checks two families of
+same-root field and range loans. [LinearRelease.lean](LinearRelease.lean)
+checks by-value transfers and cleanup of boxed words.
 This maintainer audit does not raise the assurance stage of a release.
 
 ## Reproduce
 
 Use the pinned Rust and Lean versions from the repository, Python 3.11 or
-newer and the native Linux release tools from the `linked-service-proofs`
+newer and the native Linux release tools from the `s1-proofs`
 job. Run from the repository root in a frozen source tree with its own
 Cargo target directory.
 
@@ -31,7 +34,7 @@ python3 -B formal/lean/audit/S1/check.py --release --controls --kamotsu target/r
 
 `--release` selects the Rust build for the observer. Without `--kamotsu`,
 the command still observes the compiler and runs the Lean checks, but skips
-native releases. Without `--controls`, it observes the twenty-one original programs
+native releases. Without `--controls`, it observes the twenty-six original programs
 and skips their source mutations.
 The script builds all Lean modules in a new temporary directory, replays each
 with `leanchecker` and audits the transitive dependencies of the named
@@ -427,6 +430,80 @@ package. The compiler must accept 402 lists and diagnose the other
 327 with `E0652`. These checks precede any contract proof and are
 counted separately from false obligations.
 
+## Field and range loans
+
+[ProjectionDecode](ProjectionDecode.lean) checks two complete function
+tables. Each contains the five built-ins, a helper named `put`, a caller
+named `fill` and an empty entry point. The decoder fixes the signatures
+and instruction sequence and reads the literal arguments, stores and
+contract values. [ProjectionGoals](ProjectionGoals.lean) constructs the
+ordered conditions. [ProjectionTerms](ProjectionTerms.lean) interprets
+the typed expressions and [ProjectionPrint](ProjectionPrint.lean) checks
+the binder scopes and printed statements. The [observer](production.rs)
+exports the raw terms before proof search. The [comparison](projection_cases.py)
+also checks the definitions, statement digests and changed rows.
+
+* For [fields](projection/fields.mkt), the helper receives the two
+  `u32` fields of one pair. [Fields.iff_safe](ProjectionProof.lean)
+  proves that all four goals hold exactly when both stores agree with
+  the helper and caller postconditions. The controls change each store
+  and one caller postcondition. Borrowing the same field twice fails
+  separately with `E0660`.
+* For [ranges](projection/ranges.mkt), the helper receives two mutable
+  slices of one fixed byte array of length at most 65,535. The
+  [proof](ProjectionRangeProof.lean) characterizes all ten goals.
+  Since each helper precondition guarantees only a nonempty slice,
+  only index zero is safe for every admitted input. The caller must
+  supply two nonempty, disjoint, in-bounds windows in either order and
+  promise the actual array length. Seven edits test both indices,
+  overlap, an empty window, an excessive endpoint, reversed endpoints
+  and a false length.
+
+[Projection.released](ProjectionRelease.lean) applies these equivalences
+to the observed inventory and canonical Core. [Execution](ProjectionExec.lean)
+checks both snapshots, the helper stores and both writeback orders.
+The range caller's contract promises only the length. The execution
+theorem also identifies the two written bytes and proves that every
+other element is unchanged. For each edit Lean checks a concrete
+counterexample to the exact row reported open by the native release
+test. It also proves that the original inventory cannot match the
+changed program.
+
+The [field](ProjectedFields.lean) and [range](ProjectedRanges.lean)
+lemmas operate on frames independently of these two table shapes. They
+cover paths through records, boxes and indexed elements, and restoration
+of two disjoint slices. [Controls](ProjectionControls.lean) exercise
+nested paths, conflicts and malformed ranges.
+
+## Moves and drops
+
+[LinearDecode](LinearDecode.lean) reads private by-value procedures
+over `Box<u32>` and words. Each admitted procedure yields a word
+program for the payloads and a plan for the owned slots. The decoder
+checks moves at the original argument positions, unboxing, drops,
+return values and the destination of a call. [LinearSlots](LinearSlots.lean)
+proves that each successful transfer consumes live owners and installs
+results in vacant slots. [LinearFrame](LinearFrame.lean) relates the
+primitive transfers to the frame operations.
+
+[LinearFlow](LinearFlow.lean) checks both arms, loop back edges, jumps
+and returns. [Linear.released](LinearRelease.lean) proves total
+correctness of the word program for a valid matching inventory and a
+separate ownership result for the same decoded table. Every finite
+path through a checked plan can pause at a cut or return with no live
+owned slots. The ownership result allows arbitrary callee result
+payloads. It does not prove a heap implementation of a destructor.
+
+The [release cases](linear_cases.py) cover an [early return](linear/split.mkt)
+with forwarding and discard, a [loop](linear/cycle.mkt) swapping two
+boxes, and a [recursive call](linear/recursion.mkt) with reversed
+arguments and cleanup before reassignment. Seven goals pass. Six edits
+have checked counterexamples to the indicated rows. Three uses after
+move fail with `E0650` and a repeated argument fails with `E0652`.
+Separate decoded controls reject copies of boxes, double drops,
+missing cleanup, overwriting live owners and inconsistent transfers
+at joins.
+
 ## Remaining boundary
 
 [Inventory](inventory.py) detects changes to constructor names and contract
@@ -436,10 +513,11 @@ of the remaining decoded programs and contracts, a proof relating the Rust
 version allocator, joins, loop masks and rule order to the model, and checks
 for the production intrinsic and host adapters. Host reply restrictions are
 runtime assumptions. Task handle discipline and the full runtime scheduler
-trace also need a production bridge. The loan proof covers whole word
-slots. Noncopy moves and drops, loans of fields or ranges, indirect
-calls, mutual recursion, public contract cases and procedures allowed
-to diverge remain outside this fragment. The per-call
+trace also need a production bridge. The general control proof still
+needs projected loans with dynamic paths and mixed ownership modes.
+Partial moves, other noncopy aggregates, allocator and destructor
+behavior, indirect calls, mutual recursion, public contract cases and
+procedures allowed to diverge remain open. The per-call
 simulation hides scheduler metadata, and the snapshot scanner is independent
 of the Rust implementation.
 The Rust observer and release identity checks remain outside Lean. A change

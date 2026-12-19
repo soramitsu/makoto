@@ -48,8 +48,12 @@ The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
    eleven single-goal failures. The [tuple checks](../formal/lean/audit/S1/tuple_cases.py)
    add 18 goals and six failures. The [mutable call checks](../formal/lean/audit/S1/mutable_cases.py)
    add 18 goals and eight failures. The [loan control cases](../formal/lean/audit/S1/control_cases.py)
-   add 54 goals and sixteen failures. Across all twenty-one fixtures, the compiler
-   and native release gate accept twenty-three source variants and reject 53.
+   add 54 goals and sixteen failures. The [field and range cases](../formal/lean/audit/S1/projection_cases.py)
+   add 14 goals and ten failures. The [boxed word cases](../formal/lean/audit/S1/linear_cases.py)
+   add seven goals and six failures. Across all twenty-six fixtures,
+   twenty-eight source variants pass independent verification and locked
+   rebuilds. The release gate refuses 69 other variants. Source diagnostics
+   for invalid loans and moves are counted separately.
 3. The [observer](../formal/lean/audit/S1/production.rs) and
    [release comparisons](../formal/lean/audit/S1/production.py) still mediate
    between the installed tools and the checked objects. A general proof
@@ -85,8 +89,20 @@ The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
    continues. [MutCall](../formal/lean/audit/S1/MutCall.lean) checks
    recursion against the entry measure and restores exclusive roots.
    [MutJumps](../formal/lean/audit/S1/MutJumps.lean) checks every return
-   against the entry and final states. Projected loans, noncopy moves
-   and drops remain open.
+   against the entry and final states.
+   [ProjectionRelease](../formal/lean/audit/S1/ProjectionRelease.lean)
+   characterizes validity of the observed rules for two restricted
+   function tables with literal stores to borrowed fields or slices.
+   The [execution proof](../formal/lean/audit/S1/ProjectionExec.lean)
+   checks both orders of writeback. The range caller promises only
+   length preservation. The proof that all other bytes are unchanged
+   follows from the decoded stores and frame operations.
+   [LinearRelease](../formal/lean/audit/S1/LinearRelease.lean) derives
+   payload correctness and ownership safety from two projections of
+   each private by-value procedure. The ownership proof permits arbitrary
+   call results and checks that returns leave no live boxes. It does
+   not establish heap reclamation. Projected calls through arbitrary
+   control flow, partial moves and other noncopy aggregates remain open.
    A universal correspondence with Rust remains open. The constructor
    inventory only detects drift. The audit makes no production promotion,
    machine-code refinement or change to the trust assigned to a profile.

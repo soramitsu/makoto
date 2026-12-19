@@ -36,20 +36,21 @@ def source(args):
             f"lend({', '.join(actuals)}); }}\nfn main() {{}}\n")
 
 
-def compare(tool, args, expected):
+def check_source(tool, src, error=None):
+    """Check a fresh 0.2 source against an exact frontend verdict before proving."""
     with tempfile.TemporaryDirectory(prefix="s1-loan-") as tmp:
         pkg = Path(tmp) / "probe"
         (pkg / "src").mkdir(parents=True)
         shutil.copyfile(HERE / "fixture/Kamotsu.toml", pkg / "Kamotsu.toml")
-        (pkg / "src/main.mkt").write_bytes(source(args).encode())
+        (pkg / "src/main.mkt").write_bytes(src)
         env = {**os.environ, "PATH": tmp, "ELAN_HOME": str(pkg / "absent"),
                "KAMOTSU_EVIDENCE_CACHE": "off"}
         proc = subprocess.run([tool, "--message-format", "json", "check"], cwd=pkg,
                               env=env, input=b"", capture_output=True)
         errors = {r["code"] for r in map(json.loads, proc.stdout.splitlines())
                   if r["kind"] == "diagnostic" and r["severity"] == "error"}
-        if proc.returncode != int(not expected) or errors != (set() if expected else {"E0652"}):
-            raise ValueError(f"unexpected call verdict for {args}: {errors}, "
+        if proc.returncode != int(error is not None) or errors != ({error} if error else set()):
+            raise ValueError(f"expected {error} for {src!r}, saw {errors}, "
                              f"exit {proc.returncode}, {proc.stderr[-500:]!r}")
 
 
@@ -59,7 +60,7 @@ def generate(directory, kamotsu):
     for args in product(product(MODES, SLOTS), repeat=3):
         expected = admitted(args)
         if kamotsu is not None:
-            compare(kamotsu, args, expected)
+            check_source(kamotsu, source(args).encode(), None if expected else "E0652")
         accepted += int(expected)
         refused += int(not expected)
         modes = ", ".join(f".{mode}" for mode, _ in args)

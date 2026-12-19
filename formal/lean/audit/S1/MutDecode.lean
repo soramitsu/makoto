@@ -22,7 +22,7 @@ private def validLocal (d : Schema.LocalDecl) : Bool :=
     | .Temp _,.Int .U32 | .Temp _,.Bool => !d.isMutable
     | _,_ => false
 
-private def ordinary (f : Schema.Func) : Bool :=
+def ordinary (f : Schema.Func) : Bool :=
   !f.isPublic && !f.test && !f.inlineAlways && !f.mayDiverge &&
   f.contractCases.isEmpty && f.traitContract.isNone &&
   f.intrinsic.isNone && f.effects.isEmpty &&
@@ -38,18 +38,18 @@ private def comparison : Schema.SpecBinOp → Option Bin
   | .Le => some .le | .Gt => some .gt | .Ge => some .ge
   | _ => none
 
-private inductive SortOf where
+inductive SortOf where
   | word | math | prop
 
 -- Only the postcondition can select an entry snapshot. Its old and
 -- current locals occupy adjacent coordinates of Mutable.pair. Entering
 -- old also disables result and any further switch of snapshot.
-private inductive FormulaScope where
+inductive FormulaScope where
   | here
   | post (hasResult : Bool)
   | old
 
-private def formula (live : List Nat) : Nat → FormulaScope → SortOf → Schema.Spec → Option Formula
+def formula (live : List Nat) : Nat → FormulaScope → SortOf → Schema.Spec → Option Formula
   | 0,_,_,_ => none
   | _+1,scope,.word,⟨.Local i,.Int .U32,_⟩ => do
     guard (live.contains i)
@@ -75,7 +75,7 @@ private def formula (live : List Nat) : Nat → FormulaScope → SortOf → Sche
     return .binary o (← formula live k scope sort a) (← formula live k scope sort b)
   | _+1,_,_,_ => none
 
-private def clause (live : List Nat) (scope : FormulaScope) (a : Schema.Clause) :
+def clause (live : List Nat) (scope : FormulaScope) (a : Schema.Clause) :
     Option Formula := do
   guard (a.origin == .Inline || a.origin == .SpecFile)
   formula live 128 scope .prop a.prop
@@ -93,10 +93,10 @@ private def operand (live : List Nat) (x : Schema.Operand) : Option Arg :=
 
 -- A comparison result may only be read as a condition. In particular
 -- its slot cannot be passed to a procedure expecting a word.
-private def wordSlots (f : Fn) (live : List Nat) : List Nat :=
+def wordSlots (f : Fn) (live : List Nat) : List Nat :=
   live.filter fun i => kind f.base i == some false
 
-private def condition (f : Fn) (live : List Nat) : Schema.Operand → Option Arg
+def condition (f : Fn) (live : List Nat) : Schema.Operand → Option Arg
   | .Const (.Bool b) => some (.flag b)
   | .Copy i => if live.contains i && kind f.base i == some true then some (.reg i) else none
   | _ => none
@@ -118,7 +118,7 @@ private def binding (words : List Nat) (site dst : Nat) (flag : Bool) :
     return if flag then .cmp site dst o x y else .binary site dst o x y
   | _ => none
 
-private def step (f : Fn) (live : List Nat) (s : Schema.Stmt) :
+def step (f : Fn) (live : List Nat) (s : Schema.Stmt) :
     Option (Step × List Nat) :=
   let words := wordSlots f live
   match s.kind with
@@ -145,7 +145,7 @@ private def step (f : Fn) (live : List Nat) (s : Schema.Stmt) :
 
 -- Only paths that can reach a following statement contribute to its
 -- definitely initialized locals. None denotes an edge that ends here.
-private def joinLive : Option (List Nat) → Option (List Nat) → Option (List Nat)
+def joinLive : Option (List Nat) → Option (List Nat) → Option (List Nat)
   | none,b => b
   | a,none => a
   | some a,some b => some (a.filter b.contains)
@@ -208,7 +208,7 @@ def Cmd.sites : Cmd → List Nat
 
 def Fn.sites (f : Fn) := f.body.sites
 
-private def returnWord : Schema.Ty → Option Bool
+def returnWord : Schema.Ty → Option Bool
   | .Int .U32 => some true
   | .Unit => some false
   | _ => none
@@ -270,11 +270,11 @@ private def linked (ds : Table) (i : Nat) (f : Fn) : Step → Bool
     | _ => false
   | _ => true
 
-private def closed (ds : Table) : Bool := ds.zipIdx.all fun
+def closed (ds : Table) : Bool := ds.zipIdx.all fun
   | (.proc f,i) => f.steps.all (linked ds i f)
   | _ => true
 
-private def header (p : Schema.Program) : Bool :=
+def header (p : Schema.Program) : Bool :=
   p.types.isEmpty && p.consts.isEmpty && p.specFns.isEmpty && p.lemmas.isEmpty &&
   p.examples.isEmpty && decide (p.fns.map fullName).Nodup &&
   p.entry.any (fun i => 5 ≤ i && i < p.fns.length)

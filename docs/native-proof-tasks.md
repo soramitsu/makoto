@@ -28,8 +28,10 @@ and [acceptance checklist](../examples/0.2/DEFINITION-OF-DONE.md) describe the s
 [byte-bound addition proof](../formal/lean/audit/S1/Release.lean),
 [countdown proof](../formal/lean/audit/S1/FlowRelease.lean),
 [word procedure theorem](../formal/lean/audit/S1/FlowGeneral.lean),
-[extended control theorem](../formal/lean/audit/S1/FlowExtended.lean) and
-[mutable call theorem](../formal/lean/audit/S1/MutRelease.lean).
+[extended control theorem](../formal/lean/audit/S1/FlowExtended.lean),
+[mutable call theorem](../formal/lean/audit/S1/MutRelease.lean),
+[projected loan theorem](../formal/lean/audit/S1/ProjectionRelease.lean) and
+[boxed ownership theorem](../formal/lean/audit/S1/LinearRelease.lean).
 Use the pinned Lean toolchain and Linux release tools in a frozen checkout
 with a separate Cargo target directory.
 
@@ -47,9 +49,9 @@ target/release/kamotsu --package libraries/norito proof-coverage
 ```
 
 Kernel replay passed with and without controls. The audit checked the
-transitive assumptions of 677 distinct conclusions normally and 784 with
-controls. Twenty-three source variants passed independent release verification and
-identical locked rebuilds. The release build refused 53 invalid variants
+transitive assumptions of 799 distinct conclusions normally and 938 with
+controls. Twenty-eight source variants passed independent release verification and
+identical locked rebuilds. The release build refused 69 invalid variants
 at the expected obligations. The original fixture has 5,049 canonical
 Core bytes with identity
 `sha256:4d6ebcd353fb0f3bfb7a80681ac671fe9f5d79df6ae41d642330f8ae9404ecbc`.
@@ -146,6 +148,24 @@ Lean rule with the compiler on every ordered triple of values and loans
 from three mutable word slots. Both accept 402 combinations and reject
 327. Each compiler refusal must report `E0652`.
 
+The [projected loan cases](../formal/lean/audit/S1/projection_cases.py)
+cover 4/4 obligations for a pair of word fields and 10/10 for two
+mutable slices of one byte array. Lean checks the full ordered inventory
+against the decoded table. The [execution proof](../formal/lean/audit/S1/ProjectionExec.lean)
+establishes the two writes, restoration in either order and preservation
+of every other byte. Ten edits reopen one obligation each and Lean
+checks a counterexample for each reported obligation. A second
+borrow of the same field fails before verification with `E0660`.
+
+The [boxed word cases](../formal/lean/audit/S1/linear_cases.py) cover
+7/7 obligations across an early return, a loop that swaps two boxes
+and a recursive call followed by cleanup in the base case. Six edits
+reopen one obligation each. The compiler rejects three uses after
+move with `E0650` and a repeated argument with `E0652`. The
+[ownership proof](../formal/lean/audit/S1/LinearFlow.lean) checks that
+each return consumes all owned slots, separately from the payload
+proof. The `s1-proofs` CI job runs the full audit with controls.
+
 Ukehi now intersects normal completion and all targeted continues for
 loop cuts, propagates outer jumps through nested loops, and consumes a
 moved switch input before processing the arms. [Masks](../formal/lean/audit/S1/Masks.lean)
@@ -156,8 +176,10 @@ acceptance fixtures and both signed Norito revisions. The separate pinned
 library replayed 2,804/2,804. The ignored tests require the historical
 Git objects in the three library repositories.
 
-**First open proof families.** Extend whole-word loans to field and
-range projections, noncopy moves and drops. Cover public contract cases.
+**First open proof families.** Compose dynamic field and range loans
+with general control flow, mixed argument modes and noncopy values.
+Cover partial moves, aggregate drops, allocator behavior and public
+contract cases.
 Interpret the remaining decoded Core and specification forms. Prove how
 Rust obtains each guard, version, edge effect and ordered goal used in
 the join and loop models. Discharge the remaining
