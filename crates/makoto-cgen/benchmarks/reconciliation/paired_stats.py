@@ -9,7 +9,7 @@ across different inputs, runs or implementations. Serial load can violate
 the assumptions. No comparison gate uses these diagnostics.
 """
 import argparse
-from hashlib import file_digest
+from hashlib import file_digest, sha256
 from itertools import groupby
 import json
 from math import exp, log
@@ -101,7 +101,7 @@ def summarize(rows, mix, samples):
     return _stats(_clocks(rows, mix, samples), mix)
 
 
-def trial_rows(source):
+def trial_rows(source, *, digest=None):
     """Read the unquoted ASCII format written by the Rust timing drivers."""
     # Even the six-clock rows fit in 160 bytes with twenty digits per
     # timestamp and trial number. Bound a line before splitting it.
@@ -110,10 +110,14 @@ def trial_rows(source):
             raise ValueError("oversized trial row")
         if not line.endswith("\n") or line.endswith("\r\n"):
             raise ValueError("unexpected trial line ending")
+        if digest is not None:
+            # read_blocks opens ASCII with untranslated newlines. Hash the
+            # same bytes whose values and rotation the reader consumes.
+            digest.update(line.encode("ascii"))
         yield line[:-1].split(",")
 
 
-def read_blocks(path, samples=None, *, seen=None):
+def read_blocks(path, samples=None, *, seen=None, expected_sha256=None):
     """Read paired clocks, optionally checking for reuse across a study.
 
     Compare complete ordered blocks of both clocks for both competing arms.
@@ -122,8 +126,9 @@ def read_blocks(path, samples=None, *, seen=None):
     whether the measured pair was reused.
     """
     result = {}
+    digest = sha256() if expected_sha256 is not None else None
     with path.open(encoding="ascii", newline="") as f:
-        reader = trial_rows(f)
+        reader = trial_rows(f, digest=digest)
         header = next(reader, [])
         if header == CHAIN_HEADER.split(","):
             result["chain"] = _clocks(reader, "chain", samples)
@@ -139,6 +144,8 @@ def read_blocks(path, samples=None, *, seen=None):
                 raise ValueError("extra trials")
         else:
             raise ValueError("unexpected trial fields")
+    if digest is not None and digest.hexdigest() != expected_sha256:
+        raise ValueError("parsed trials differ from manifest")
     pending = set()
     for mix, block in result.items():
         if block in pending or (seen is not None and block in seen):

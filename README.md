@@ -155,7 +155,15 @@ proved 1,162 source obligations. On an Apple M1 Ultra, it beat the original
 Rust reference in 81 of 120 million-row trials, with median paired speedup
 1.126×. It led on all seven receipt distributions against that reference.
 Giving Rust the same payment shortcut narrowed the lead to four of seven
-in both runs. These results cover one kernel on one machine. A separate
+in both runs.
+
+The [opt-in grouped backend](crates/makoto-cgen/benchmarks/reconciliation/blocked.md)
+uses handwritten ARM64 NEON for prepared columns. It passed 36/36 blocks
+in each of four 120-pair studies against the optimized safe Rust columns
+implementation. The median order-balanced speedup across blocks was
+1.957× elapsed and 1.880× CPU. The [machine checks](formal/native/reconciliation/grouped-arm64.md)
+apply to the pinned benchmark. These results cover one kernel on one
+machine. A separate
 [overflow comparison](crates/makoto-cgen/benchmarks/settlement/README.md)
 checks the consequences of performing a payment multiplication before widening.
 

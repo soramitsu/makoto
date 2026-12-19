@@ -124,6 +124,7 @@ def jump (n : Lengths) (pc : Nat) (ws : List Nat) (target : Nat)
   else
     let delta := w / 32 % 524288
     guard (delta < 262144 ∧ atPC + delta = target)
+    -- Match sf as well. Only X-form CBZ and CBNZ occur at entry.
     if w >>> 24 = 0xb4 then
       if t.x (w%32) = 0 then yes t else no t
     else if w >>> 24 = 0xb5 then

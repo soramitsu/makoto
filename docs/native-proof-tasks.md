@@ -620,6 +620,481 @@ done
 )
 ```
 
+### Uninterrupted ARM64 retail execution on 2026-12-19
+
+Use the [grouped environment](../formal/native/reconciliation/grouped-arm64.md#reproduction)
+with the pinned Armv9.4-A snapshot, decoder sources, Sail 0.17.1 runtime,
+GMP and Lean 4.30.0. The [uninterrupted run](../formal/native/reconciliation/grouped-arm64.md#uninterrupted-retail-execution)
+describes the boot image, direct-reference checks, negative controls
+and the limits of archive replay. Use a fresh output directory per command.
+
+```sh
+d=formal/native/reconciliation
+e=target/services-02
+whole="$e/niuepay-machine/continuous"
+"$py" -OB "$d/vector_continuous.py" --evidence "$e" --lean-bin "$LEAN_BIN" \
+  --snapshot "$work/armv9.c.gz" --sail-source "$sail" --runtime "$work/runtime/lib" \
+  --gmp "$(brew --prefix gmp)" --output "$work/continuous"
+cmp "$whole/checked.json" "$work/continuous/checked.json"
+"$py" -OB "$d/retail_seed_audit.py" --evidence "$e" --lean-bin "$LEAN_BIN" \
+  --snapshot "$work/armv9.c.gz" --sail-source "$sail" --archive "$work/continuous/run" \
+  --jobs 5 --output "$work/certified"
+cmp "$work/continuous/checked.json" "$work/certified/checked.json"
+cmp "$whole/certified/report.json" "$work/certified/report.json"
+"$py" -OB "$d/vector_replicas.py" --evidence "$e" --output "$work/replicas"
+```
+
+One Sail process ran all 20,069,979 instructions from the seeded entry
+to the return address. No state was supplied after boot. All 34 visible
+checkpoints matched Unicorn. All 33 files of PC offsets, their memory
+observations and the boundary packets matched the earlier segmented run.
+The 16 calls covered 3,891 groups and 3,904 scalar rows. The 44 monitored
+fields had zero deviations across 20,069,980 samples. The PC stream SHA-256
+is `e45c62c5aa623a6dc734502082919ff19d0f523e3aa8950922a346ef53d03288`.
+
+[SeededRetail](../formal/native/reconciliation/SeededRetail.lean)
+derives the validity and ledger premises for one million receipts
+and all 17 prefixes from the seed in 1,954 kernel reductions.
+[RetailExecution](../formal/native/reconciliation/RetailExecution.lean)
+uses the reference trajectory, loaded bytes, complete observation and
+write records. It relates the reached calls and 96 output bytes to the
+source. The [monitor proof](../formal/native/reconciliation/RetailMonitor.lean)
+checks the boot layout and counter arithmetic. The [fetch proof](../formal/native/reconciliation/RetailFetch.lean)
+ties the PC stream to 971 sites and five code pages.
+
+Lean 4.30.0 and `leanchecker` passed 387 dependency reports in 57
+modules. This includes the 273 reports in the independent 28-module
+machine replay. Both replays produced the same `checked.json` and
+`support.json`. The combined report SHA-256 is
+`40d0c9dd3f3aeddfa48f47eee684fd622150f6ecf70fb2981977f048cddb1402`.
+The SHA-256 of the 200-file `SHA256SUMS` under `$whole` is
+`4c74dda2caf47db7d5de8e3da91f6632a91aaddc9e9acac8f52cd4680f03e283`.
+The 96 regression tests include six edits to the actual recording,
+changed source inputs and false seed claims. The two model links each
+rejected five storage or relocation changes. All 79,832 scalar and
+grouped differential cases agreed under the address and undefined
+behavior sanitizers.
+
+The [decoder check](../formal/native/reconciliation/HiddenDispatch.lean)
+rules out 2,747 A64 clauses and three other encoding calls for these
+fetches. The [graph proof](../formal/native/reconciliation/HiddenClosure.lean)
+covers 99,659 edges and 19,392 register references. On that projection
+the same visible entry with arbitrary changes confined to 861 of 1,391
+register objects gives the same visible outcomes. The unfiltered graph
+allows 38. [Both linked models](../formal/native/reconciliation/vector_storage.py)
+had separate named register objects and every direct register and
+generated call edge was covered. An actual debug halt outside the
+selected profile stopped the first instruction despite identical visible
+entry registers. Arbitrary hidden controls cannot be ignored.
+
+Two new [grouped studies](../crates/makoto-cgen/benchmarks/reconciliation/blocked.md)
+and two retained studies passed 36/36 each on the Apple M1 Ultra,
+including both execution orders on both clocks. Across 17,280 pairs,
+Makoto won 13,290 elapsed comparisons against the optimized safe Rust
+column reference. Median order-balanced block ratios were 1.957× elapsed
+and 1.880× CPU. Intervals cleared parity for 70/144 elapsed and 144/144
+CPU blocks. The result applies to this opt-in handwritten NEON specialization.
+
+The first open families are faithful step semantics and complete
+attribution of effects on the reference path, including indirect memory
+and dynamic storage. The bridge from actual loaded bytes, observations
+and generated C to the Lean machine remains trusted. General equivalence
+across revisions, live loading and external calls, concurrency, faults and
+timing leakage remain open. See the [ARM64 inventory](arm64-qualification-inventory.md#niuepay-reconciliation-benchmark)
+and [source soundness audit](native-proof-soundness.md). No native
+certificate rules or release gate changed.
+
+### Segmented ARM64 retail execution on 2026-12-18
+
+Use the [grouped environment](../formal/native/reconciliation/grouped-arm64.md#reproduction)
+with the pinned C snapshot, Sail 0.17.1 runtime and Lean 4.30.0.
+The [replay instructions](../formal/native/reconciliation/grouped-arm64.md#segmented-retail-run)
+distinguish a new model run from consistency checks on archived responses.
+The retained files are under `target/services-02/niuepay-machine/segmented`.
+
+```sh
+d=formal/native/reconciliation
+e=target/services-02
+saved="$e/niuepay-machine/segmented"
+"$py" -OB "$d/vector_segmented.py" --evidence "$e" --lean-bin "$LEAN_BIN" \
+  --snapshot "$work/armv9.c.gz" --runtime "$work/runtime/lib" \
+  --gmp "$(brew --prefix gmp)" --jobs 16 --output "$work/segmented"
+"$py" -OB "$d/vector_segmented.py" --evidence "$e" --lean-bin "$LEAN_BIN" \
+  --archive "$saved/segments" --output "$work/from-archive"
+cmp "$saved/checked.json" "$work/from-archive/checked.json"
+MAKOTO_SAIL_SEGMENTS="$saved/segments" "$py" -OB "$d/vector_segmented_tests.py"
+"$py" -OB "$d/vector_schedule_tests.py"
+"$py" -OB "$d/vector_studies.py" --evidence "$e" --output "$work/strict-timing"
+```
+
+All 20,069,979 successful-path instructions ran in Sail across 33
+separately initialized segments. This includes 20,068,507 steps in the
+16 batch calls and 1,472 in the caller. All 34 checkpoints agreed with
+one continuous Unicorn execution on 66 visible registers, the 4 KiB
+stack and the 96-byte result. The independently predicted instruction
+stream, load and store volumes, page-table read count and input byte sets
+matched. The model read 49,987,728 of 50,000,000 column bytes. The scalar
+suffixes skipped both assessment fields on 767 maintenance rows.
+
+[BlockedChain](../formal/native/reconciliation/BlockedChain.lean) proves
+the million-row result or first refusal on arbitrary typed inputs.
+[BlockedColumns](../formal/native/reconciliation/BlockedColumns.lean)
+derives the same report from initialized columns and descriptor snapshots.
+[RetailPrefixes](../formal/native/reconciliation/RetailPrefixes.lean)
+ties the measured entry bytes, 17 sums, every reached call and returned
+ledger to the checked result under the segment execution premises.
+Lean and `leanchecker` passed 206 dependency reports in 21 modules.
+All 22 changes to a recorded batch and six changes to its projection
+or prefix sums failed. The grouped timing check now requires both orders
+on both clocks as well as the original joint score. The retained
+120-pair studies each passed 36/36 again, using the original clocks.
+
+Separate runs still require [local simulation](../formal/native/reconciliation/SegmentReplay.lean)
+for hidden Sail state and omitted column backing. The
+[uninterrupted qualification](#uninterrupted-arm64-retail-execution-on-2026-12-19)
+above avoids that premise for this input and checks the seeded rows
+and sums in Lean. Open work includes runtime-to-Lean correspondence,
+agreement between the two architecture revisions, a general loaded-code
+theorem, loader and external calls, concurrency, faults and timing leakage.
+See the [qualification inventory](arm64-qualification-inventory.md#niuepay-reconciliation-benchmark)
+and [source proof audit](native-proof-soundness.md). No receipt rules
+or release stage changed.
+
+### Grouped ARM64 reconciliation and assertion handoff on 2026-12-18
+
+Use the [grouped qualification environment](../formal/native/reconciliation/grouped-arm64.md#reproduction).
+The two Sail sources must be siblings. Reproduce the instruction, clock
+and sanitizer checks from a new output directory with these commands.
+
+```sh
+d=formal/native/reconciliation
+e=target/services-02
+b=crates/makoto-cgen/benchmarks/reconciliation
+work=$(mktemp -d)
+"$py" -OB "$d/vector_verify.py" --evidence "$e" --output "$work/linked" \
+  --lean-bin "$LEAN_BIN" --sail "$sail" --proofs "$e/niuepay-machine/vector/proofs"
+"$py" -OB "$d/vector_relink.py" --evidence "$e"
+"$py" -OB "$d/vector_studies.py" --evidence "$e" --output "$work/timing"
+"$py" -OB "$b/blocked.py" --evidence "$e" --sanitize
+```
+
+The original native receipt covers 1,756 obligations on the collected-first
+source. The [opt-in backend](../crates/makoto-cgen/benchmarks/reconciliation/blocked.md)
+changes the generated C. Keep the two machine inventories separate.
+The [source bridge](../formal/native/reconciliation/BlockedSource.lean)
+reuses 147 checked Core sites and derives the accepted prefix, status and
+all twelve ledger words from the reference loop. Thirteen Lean modules
+passed 119 dependency checks. Two fresh links each matched all 16
+sections of both corresponding timed builds. The combined address
+and undefined-behavior sanitizer run matched 79,832 scalar cases.
+
+The [timing study](../crates/makoto-cgen/benchmarks/reconciliation/blocked.md)
+passed 36/36 twice on the Apple M1 Ultra. In all 72 blocks of 120
+pairs, the geometric means of the position estimates exceeded one on
+both clocks in each order. The grouped code won 6,503 of 8,640 elapsed pairs
+against the optimized safe Rust column loop. Median order-balanced
+speedups were 2.012× elapsed and 1.878× CPU. The per-block 95%
+intervals excluded parity in 30/72 elapsed and 72/72 CPU comparisons.
+
+The chain covers 2,428 distinct words, 14,471 p-code operations, 2,710
+local paths and 79 RUP certificates. The slice driver has its own 62
+certificates for 1,949 batch and fallback words. Of 1,527 scalar words,
+472 are unreachable by twelve length proofs. The access and arithmetic
+replays cover all 1,055 others. Each driver passed 246 complete batch
+trials and 31,184 single steps. A relocated million-row retail run
+returned the expected tuple. Refusal runs executed both counter exits.
+The high-word cases observed 35 ledgers through the real nested calls.
+The [helper proof](../formal/native/reconciliation/BlockedHelpers.lean)
+decodes 21 projected words shared by all four measured links. It
+checks each scalar EXT against the byte order and the shift formula.
+Changing the BSL destination or EXT offset stopped the Lean proof.
+See the [ARM64 inventory](arm64-qualification-inventory.md#niuepay-reconciliation-benchmark).
+
+Use the [snapshot and runtime setup](../formal/native/reconciliation/grouped-arm64.md#reproduction)
+to run the independent Sail machine. Set `snapshot` to the compressed
+C snapshot and `runtime` to the Sail 0.17.1 `lib` directory.
+
+```sh
+"$py" -OB "$d/vector_sail.py" --evidence "$e" --snapshot "$snapshot" \
+  --runtime "$runtime" --gmp "$(brew --prefix gmp)" --extended-steps --retail
+```
+
+All 70,032 individual Sail steps matched. Both branch destinations
+were reached at 141/141 sites per driver and 45/45 additional caller
+sites. The snapshot ran 24 whole calls in 71,466 steps covering all
+eight status values. Two refusals from the relocated thunk took 12,236
+steps through the atomic increment, including wraparound. They stopped
+at the two outbound calls. The decoder pin has the same A64 instruction
+bodies as the earlier snapshot source. Other files differ.
+The [retail caller](../formal/native/reconciliation/grouped-arm64.md#successful-retail-caller)
+ran 1,472 steps in Sail alongside Unicorn. The 16 batch entries and
+final return agreed on all 66 visible registers and the caller stack.
+Unicorn supplied the linked batch execution and returned state.
+
+On the earlier 989-word link, rerun the relocation commands below.
+[HandlerClosed](../formal/native/reconciliation/HandlerClosed.lean)
+now supplies the counter's register premises from three closure words
+and 91 private handler words under the frame-pointer and memory
+contract. Eight modules passed 33 dependency reports. The same 48
+certificates replayed and 34 controls rejected. The archived extension
+is in `niuepay-machine/collected/handoff`. This supersedes the private
+register gap recorded in the earlier milestone.
+
+The [segmented run](#segmented-arm64-retail-execution-on-2026-12-18)
+above now includes the successful batch bodies in Sail. Open families
+include agreement of the complete model revisions, a single machine theorem joining the
+typed-row and instruction proofs, the dynamic loader and
+external callees, concurrent memory, resource faults and side channels.
+Three grouped instructions require an explicit upper-register rule
+beyond the pinned SLEIGH translation. The [source soundness
+audit](native-proof-soundness.md) and S0 limitations continue to apply.
+
+### ARM64 relocation and shared counter on 2026-12-18
+
+The [same-binary retest](../crates/makoto-cgen/benchmarks/reconciliation/order.md#retesting-the-same-binaries)
+passed 26/36 pooled, 19/36 order-balanced, 18/36 jointly and 29/36
+on order-balanced CPU time. The four 120-pair studies together pass
+123/144 jointly. The 600-pair study stays separate. Reproduce the
+cross-study result with the following command. Exit 2 reports an
+observed miss and preserves the failed block names.
+
+```sh
+python3.12 -OB formal/native/reconciliation/consistency.py --evidence target/services-02
+```
+
+Use the [external replay environment](../formal/native/reconciliation/README.md#reproduce-the-independent-checks).
+The combined command in the next milestone now includes the relocation
+and counter proofs when supplied the pinned Sail file. To check just
+the linked extension against the retained certificates, run
+
+```sh
+e=target/services-02
+d=formal/native/reconciliation
+a="$e/niuepay-machine/collected"
+image="$e/niuepay-collected/chain/measure"
+sail="$a/architecture/instrs64.sail"
+work=$(mktemp -d)
+"$py" -OB "$d/isa_sleigh.py" --image "$image" --mutations --sail "$sail" \
+  --proof "$a/architecture/arch-proofs"
+"$py" -OB "$d/isa_relocated.py" --image "$image" --mutations --sail "$sail" \
+  --lean-bin "$LEAN_BIN" --proof "$a/relocated/counter-proof" --output "$work/lean"
+```
+
+The [extension](../formal/native/reconciliation/README.md#relocation-and-the-first-shared-access)
+checks 1,468 linked sites at a variable aligned base, including 20
+new instructions from the first relaxed LDADD to the two calls.
+All 47 prefix certificates replayed unchanged. The additional certificate
+covers the 20 comparisons and the branch decision. Together they cover
+9,100 p-code operations and 1,596 local paths. Lean and leanchecker
+checked 18 dependency reports across the slide and counter modules.
+The stronger object contract checks 33 separations. The local record
+in `collected/relocated/checked.json` binds this run to the previous
+qualification for the same executable. It records six rejected report
+edits in addition to the 28 instruction and runtime controls.
+
+First open families include connecting the private register premises
+to the linked counter theorem entirely within Lean, executing the full
+Arm model, proving dynamic resolver binding and following the calls
+to the resolver and the local routine at `0x445c0`. The event theorem
+assumes relaxed atomicity. Concurrency, faults, actual permissions
+and timing leakage remain open. The [inventory](arm64-qualification-inventory.md#niuepay-reconciliation-benchmark)
+and [source audit](native-proof-soundness.md) retain the trust boundaries.
+
+### External ARM64 checks and the 120-pair replay on 2026-12-18
+
+Two new builds of the same collected-first kernel passed **36/36**
+on both elapsed tests with 120 pairs per block. Across 4,320 pairs,
+Makoto won 2,915. The median order-balanced speedup was 1.00777.
+The closest mismatch block won 61 pairs and had a speedup of 1.000554.
+The [full table](../crates/makoto-cgen/benchmarks/reconciliation/order.md)
+keeps the previous 35/36 order results and the distinct 600-pair run.
+All 16 executables have pinned file identities and checked code pages.
+
+Use the [external replay environment](../formal/native/reconciliation/README.md#reproduce-the-independent-checks)
+with the pinned Sail source, pypcode model, eight retained builds and
+frozen tools. A fresh run includes the 102 Lean modules and all previous
+caller, release, path and timing checks.
+
+```sh
+work=$(mktemp -d)
+"$py" -OB formal/native/reconciliation/qualify_collected.py \
+  --evidence target/services-02 --tools "$TOOLS" --lean-bin "$LEAN_BIN" \
+  --sail "$sail" --output "$work/run"
+```
+
+The [SLEIGH comparison](../formal/native/reconciliation/isa_sleigh.py)
+checks 1,448 distinct instruction addresses, 9,023 p-code operations,
+1,575 local paths and 47 grouped RUP proofs. The [Sail comparison](../formal/native/reconciliation/isa_sail.py)
+checks the encoding patterns and fields, including the 16 EXT operations
+that require an explicit definition. The [runtime check](../formal/native/reconciliation/isa_runtime.py)
+adds ten caller instructions and 91 instructions of the assertion path.
+The [layout](../formal/native/reconciliation/isa_layout.py) accounts for
+912 stack bytes, all 16 calls and the 23 required object separations.
+The external check does not change the source profile or the proof kernel.
+
+The local record in `target/services-02/niuepay-machine/collected/architecture`
+reuses the previously checked `independent` release, Lean and path
+reports for the same bytes. Their digests are in `prior_reports_sha256.json`.
+The new run checks all four timing studies, the access proofs, external
+instruction semantics and grouped certificates. Replay those certificates
+directly from the repository root with the solver environment above.
+
+```sh
+e=target/services-02
+a="$e/niuepay-machine/collected/architecture"
+"$py" -OB formal/native/reconciliation/isa_sleigh.py \
+  --image "$e/niuepay-collected/chain/measure" --mutations \
+  --sail "$a/instrs64.sail" --proof "$a/arch-proofs"
+```
+
+**First open proof families.** Mechanize the mapping from the complete
+Arm semantics to these effects and the full execution trace, including
+exceptions and relocation. The current Sail parser checks fields and
+instruction families. The shared atomic at offset `0x214c8`, subsequent
+panic hooks, runtime memory permissions, actual storage validity,
+concurrency and side channels remain open. See the [qualification
+inventory](arm64-qualification-inventory.md#niuepay-reconciliation-benchmark)
+and [source soundness audit](native-proof-soundness.md).
+
+### Independent ARM64 checks and paired execution order on 2026-12-18
+
+The [independent qualification](../formal/native/reconciliation/README.md#independent-arm64-qualification)
+retains the collected-first release with 1,756 native obligations. Its
+[600-pair confirmation](../crates/makoto-cgen/benchmarks/reconciliation/order.md)
+passed the pooled and position-balanced elapsed gates in 36/36 blocks.
+The order diagnostic scored 35/36 in each 120-pair study. All clocks
+remain in their original order. The joint gate checks the exact tuples
+used by the manifest and pins every block to its build and workload.
+
+Use the tool versions and trusted compiler pair from the qualification
+instructions. The initial run used six builds. The command now checks
+all eight builds under `target/services-02` and requires a new output path.
+
+```sh
+work=$(mktemp -d)
+"$py" -OB formal/native/reconciliation/qualify_collected.py \
+  --evidence target/services-02 --tools "$TOOLS" --lean-bin "$LEAN_BIN" \
+  --output "$work/run"
+```
+
+The independent file reader checks every page literal, all six chain
+and six slice signatures and the static chain fixups. The execution
+check covers 1,347 instructions, 21,552 single steps and 1,242
+symbolic batch contexts.
+The independent decoder checks all 60 control paths against the
+same row contracts. It generates and replays 60 new RUP certificates
+in addition to the original 60. A direct Z3 pass timed out on a regular
+return. The certified pass retains that path. The [memory proof](../formal/native/reconciliation/isa_safety.py)
+checks each loop entry and backedge, uninitialized reads, private
+addresses, publication order, the 16 calls and all 32 failure edges.
+All 15 loop edges and 41 of the 45 returns have consistent local
+assumptions in the access model. All 60 paths remain in the proof.
+[The first refusal](../formal/native/reconciliation/LinkedAssertionService.lean)
+now reaches the assertion handler with both argument pointers, exact
+comparison bytes and preserved prefix. The full replay checks 102 Lean
+modules and 316 dependency reports plus 22 caller reports.
+
+The retained local `target/services-02/niuepay-machine/collected/independent`
+directory holds the summary, detailed measurements, generated Lean
+sources and independent path certificates. Replay those certificates
+with the [individual path command](../formal/native/reconciliation/README.md#reproduce-the-independent-checks).
+Both verification paths use [private copies](../formal/native/reconciliation/path_evidence.py)
+of the regenerated clauses and bounded certificate bytes. Changing
+the archive after the read cannot substitute a different proof for
+the one whose digest is reported.
+
+**First open proof families.** Prove the instruction decoders and
+summaries against an external architecture model, including a complete
+architectural trace. Mechanize the file and Core projections and remove
+the remaining trust in the symbolic checkers. Runtime loader and panic
+behavior, faults, concurrent observers and side channels remain outside
+the proof. The signatures are ad hoc. See the [ARM64 inventory](arm64-qualification-inventory.md#niuepay-reconciliation-benchmark)
+and [source soundness audit](native-proof-soundness.md).
+
+### Collected-first fees and the linked million-row proof on 2026-12-18
+
+The [collected-first release](../crates/makoto-cgen/benchmarks/reconciliation/collected.md)
+moves both fees ahead of the count. The new path checks the collected
+fee, credits it and uses it to reconstruct a refusal. The equality
+guard justifies the change from the scheduled operand. The two complete
+instruction sections each changed in ten words of `record_batch`.
+The matched Rust loop remained identical in each driver.
+
+The frozen, unreviewed S0 release replayed 1,756/1,756 native proofs.
+All kind-first obligation IDs survived. Of those, 1,622 kept the same
+class and goal. No obligation reopened. A clean locked rebuild matched
+1,759 files. Neither the checker profile nor the translation rules changed.
+
+The gate passed **36/36** over 4,320 paired measurements. Retail,
+mismatch and both chained workloads each passed 4/4. The median of
+block medians was 0.99036 and the closest pass was 0.99920. The earlier
+kind-first confirmation and two scheduled-first experiments each
+passed 35/36. Keep those archives and the original 34/36 separate.
+Weighting each execution position equally as a separate diagnostic
+favored Makoto in 35/36 elapsed blocks. One balanced block reversed.
+The results apply to these synthetic workloads and this M1 Ultra.
+
+The integrated command below checked 98 Lean modules with 303 dependency
+reports and 22 further caller reports. [Fetch](../formal/native/reconciliation/LinkedFlow.lean)
+ties four scalar entry functions and the SIMD span to bytes in the same
+[linked image](../formal/native/reconciliation/LinkedMachProof.lean).
+[The execution proof](../formal/native/reconciliation/LinkedExecution.lean)
+connects the batch to typed Core and its ordered ledger stores.
+[The service theorem](../formal/native/reconciliation/LinkedService.lean)
+starts at the caller prologue with a captured header for eight vectors.
+The [adapter](../formal/native/reconciliation/LinkedAdapterChain.lean)
+derives all eight descriptors, including the pointer passed on the stack.
+[Consecutive calls](../formal/native/reconciliation/LinkedSeries.lean)
+execute from the preceding call's memory and feed the returned count
+and status to the decoded closure tests. The theorem gives the exact
+accepted prefix and ledger. Success after 16 calls delivers the Rust
+tuple and restores the stack, saved registers and return PC. A first
+refusal stops at the assertion path at word 278.
+
+The audit checked all 989 batch instructions, replayed 60 RUP
+certificates and discharged 70 Z3 queries.
+It compared all 16 mapped sections on both fresh relinks and both timed
+repeat executables. The new register allocation required three new
+path certificates. All 57 others matched the regenerated input formulas.
+
+Use the [tool pins and full instructions](../formal/native/reconciliation/README.md#run-the-collected-checks).
+The last two commands require the separate Unicorn environment.
+
+```sh
+e=target/services-02
+d=formal/native/reconciliation
+run="$e/niuepay-collected"
+work=$(mktemp -d)
+"$py" -OB "$d/payment_verify.py" --collected "$e/niuepay-leading" \
+  --machine "$e/niuepay-machine" --study "$e/niuepay-range-checks" \
+  --previous "$e/niuepay-valid-first-rust" --candidate "$run" \
+  --repeat-archive "$run-rebuild" --delta-archive "$e/7f2d9dfc-delta-arm/validation" \
+  --tools "$TOOLS" --lean-bin "$LEAN_BIN" --direct "$work/proof" \
+  --solver-timeout 600 --require-faster > "$work/checks.json"
+"$py" -OB "$d/linked_controls.py" --image "$run/chain/measure" \
+  --proof "$work/proof" --lean-bin "$LEAN_BIN"
+python3.12 -OB "$d/adaptive_emulator.py" --evidence "$e" --mutations
+python3.12 -OB "$d/closure_emulator.py" --evidence "$e" --mutations
+```
+
+All 16 fetch, driver and handoff mutations failed at the intended checks.
+These include stale memory, an incorrect stacked pointer, reading the
+status from X0, a short stack adjustment and a misordered result.
+Unicorn exercised 622 batches on each of six images, then ran the
+complete closure and adapter on the leading and collected builds.
+Each completed one million rows and stopped correctly on refusals
+at indices 0, 65,535 and 999,999. All twelve closure controls failed.
+
+**First open proof families.** Refine the specialized ARM64 semantics
+and register and private scratch summaries to an independent ISA model
+with a complete access trace. Check the assertion handler beyond word
+278. Verify Core deserialization, projection and conversion from the
+input file to page literals. The theorem assumes valid, separated
+storage, the calling convention and sequential execution. It leaves
+loader behavior, faults and concurrency outside the proof.
+See the [inventory](arm64-qualification-inventory.md#niuepay-reconciliation-benchmark)
+and [native proof audit](native-proof-soundness.md).
+
 ### Kind-first loads and ARM64 call verification on 2026-12-18
 
 The [kind-first study](../crates/makoto-cgen/benchmarks/reconciliation/leading.md)

@@ -30,6 +30,7 @@ GUARDED = "11f2ab8bf5d8b3e06aee609b7ccefc01f9f9307f8c274ab1b715f56f5a94c8bc"
 OPTIMIZED = "c5933ac35ad5e54bf46adfb3937af27d4b5ddf22109d44f1760ce740cedd1644"
 PAYMENT_FIRST = "7ad0eb7915a529374aa2e46547edee2d56fe479d8a5eeaac6c41d181a68e15ef"
 RESIDUAL = "6ed1ba9ee33c19c0bc461e68286f27493caf2a75333586ff72831f9a99062c59"
+COLLECTED = "d2b003f65dc8477d59f9f1b4d179100ed50fc7d04dda65b5062df362cf4d5180"
 LEADING = "9baf39932e17a3bc5dd23e142d7857de4ec81f5c544c26f7792f59b8c6a367e1"
 CANDIDATE = ("4ea61a36ffec2455b3194595c0035a083b5d1fd3d8075ba0c5c91e051dab661f", OPTIMIZED, 544)
 BEFORE, AFTER = "adaptive-matched/chain", "faster-chain"
@@ -219,7 +220,7 @@ def check_candidate(study: Path, candidate: Path, mutations=False):
     return audit(study, mutations, candidate)[0]
 
 
-def lean_source(family):
+def lean_source(family, *, reader_only=False):
     """Specialize the caller-only readers without importing a previous callee."""
     def part(name, begin, end):
         src = (HERE / name).read_text(encoding="utf-8")
@@ -227,7 +228,7 @@ def lean_source(family):
                 f"changed shared reader in {name}")
         return src[src.index(begin):src.index(end)].rstrip()
 
-    new, old = family[AFTER], family[BEFORE]
+    new = family[AFTER]
     template = (HERE / "AdaptiveCaller.lean.in").read_text(encoding="utf-8")
     calls = (HERE / "ClosureCalls.lean").read_text(encoding="utf-8")
     imports = "import AdapterCall\nimport Timed\n"
@@ -243,16 +244,27 @@ def lean_source(family):
         "SINGLE": part("AdapterCall.lean.in", "theorem singleBit", "example (z : Regs)"),
         "FRAME": part("ClosureFrame.lean", "def prefixWords :", "def sp (x : Regs)"),
         "CALLS": calls.removeprefix(imports),
-        "FIRST": hex(new.first), "PANIC": hex(new.panic), "OLD_PANIC": hex(old.panic),
-        "OLD_TAIL": ", ".join(map(str, old.closure[-4:])),
-        "OLD_WORD": hex(int.from_bytes(old.closure[-4:], "little")),
-        "WORDS": ", ".join(map(hex, struct.unpack("<281I", new.closure))),
+        "FIRST": hex(new.first), "PANIC": hex(new.panic),
         "START": hex(new.adapter), "BATCH": hex(new.batch),
         "WORD": hex(int.from_bytes(new.bridge[284:288], "little")),
     }
     # BYTES occurs once for each routine, so substitute the adapter first.
     fields["ADAPTER"] = fields["ADAPTER"].replace("@BYTES@", ", ".join(map(str, new.bridge)))
-    fields["BYTES"] = ", ".join(map(str, new.closure))
+    if reader_only:
+        # The linked proof obtains the closure from Mach.closureWords.
+        # Keep its decoder separate from the historical caller comparisons.
+        template, boundary, _ = template.partition("def priorPanic :")
+        require(boundary and set(family) == {AFTER}, "ambiguous caller reader")
+        template += "end NiuePay.A64.AdaptiveCaller\n"
+    else:
+        old = family[BEFORE]
+        fields.update({
+            "BYTES": ", ".join(map(str, new.closure)),
+            "WORDS": ", ".join(map(hex, struct.unpack("<281I", new.closure))),
+            "OLD_PANIC": hex(old.panic),
+            "OLD_TAIL": ", ".join(map(str, old.closure[-4:])),
+            "OLD_WORD": hex(int.from_bytes(old.closure[-4:], "little")),
+        })
     extra = ""
     if "candidate" in family:
         optimized = family["candidate"]
@@ -267,6 +279,9 @@ def lean_source(family):
         token = f"@{key}@"
         require(template.count(token) == 1, "ambiguous template token " + key)
         template = template.replace(token, value)
+    if reader_only:
+        lines = [line for line in template.splitlines() if not line.startswith("#print ")]
+        template = ("\n".join(lines) + "\n").replace("NiuePay.", "CallerInput.")
     return template.encode()
 
 

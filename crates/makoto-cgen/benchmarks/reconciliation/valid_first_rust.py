@@ -48,7 +48,9 @@ def reference(source):
 class Build:
     source: str
     obj: str
-    batch: str
+    # A local helper call can have a different displacement in each
+    # executable. For those builds require the digest of this driver.
+    batch: str | dict[str, str]
     rust: dict
     text: dict
 
@@ -69,7 +71,8 @@ def image(folder, build=ORIGINAL):
     start = linked.text.offset
     require(sha256(linked.data[start:start + linked.text.size]).hexdigest() == build.text[name],
             "different linked instructions")
-    require(sha256(mixes.arm.linked(exe)).hexdigest() == build.batch, "different Makoto batch")
+    batch = build.batch[name] if isinstance(build.batch, dict) else build.batch
+    require(sha256(mixes.arm.linked(exe)).hexdigest() == batch, "different Makoto batch")
     if name in RUST:
         require(grouped_runs.rust_body(exe) == build.rust[name], "different Rust control")
     if name == "chain":
@@ -78,9 +81,9 @@ def image(folder, build=ORIGINAL):
     return room_chain.files(folder, ["measure"])["measure"]
 
 
-def trial(folder, exe, binary, *, chain):
+def trial(folder, exe, binary, *, chain, samples=valid.SAMPLES):
     folder.mkdir()
-    command = [exe.absolute(), str(valid.SAMPLES)]
+    command = [exe.absolute(), str(samples)]
     if chain:
         command.append("trials.csv")
     before = os.getloadavg()
@@ -89,25 +92,25 @@ def trial(folder, exe, binary, *, chain):
     require(result.returncode in ((0, 2) if chain else (0,)), "benchmark failed")
     require(mixes.digest(exe) == binary, "timing executable changed")
     (folder / "measurement.log").write_bytes(result.stdout)
-    info = dict(format=1, samples=valid.SAMPLES, thread_cpu=True, image=binary,
+    info = dict(format=1, samples=samples, thread_cpu=True, image=binary,
                 files=room_chain.files(folder, ("trials.csv", "measurement.log")),
                 exit=result.returncode, load_before=before, load_after=after)
     mixes.write(folder / "manifest.json", info)
-    report = timing.check(folder, info) if chain else mixes.summarize(folder, valid.SAMPLES)
+    report = timing.check(folder, info) if chain else mixes.summarize(folder, samples)
     mixes.write(folder / "report.json", report)
 
 
-def collect(root, build=ORIGINAL):
+def collect(root, build=ORIGINAL, *, samples=valid.SAMPLES):
     binaries = {name: image(root / name, build) for name in RUST}
     for run in room_chain.RUNS:
         out = root / run
         out.mkdir()
-        trial(out / "slices", root / "slices/measure", binaries["slices"], chain=False)
+        trial(out / "slices", root / "slices/measure", binaries["slices"], chain=False, samples=samples)
         for label in room_chain.RUNS:
-            trial(out / ("chain_" + label), root / "chain/measure", binaries["chain"], chain=True)
+            trial(out / ("chain_" + label), root / "chain/measure", binaries["chain"], chain=True, samples=samples)
 
 
-def measure(root, base, build=ORIGINAL, kernel=None):
+def measure(root, base, build=ORIGINAL, kernel=None, *, samples=valid.SAMPLES):
     """Link the measured Makoto object with fresh Rust drivers. Keep the prior study intact."""
     root.mkdir()
     matched = reference((base / "first/slices/selfcheck.rs").read_bytes())
@@ -138,7 +141,7 @@ def measure(root, base, build=ORIGINAL, kernel=None):
             require(transcript == (archive / path).read_bytes(), "different boundary results")
             (folder / path).write_bytes(transcript)
     boundaries(root, build)
-    collect(root, build)
+    collect(root, build, samples=samples)
 
 
 def boundaries(root, build=ORIGINAL):
@@ -153,42 +156,51 @@ def boundaries(root, build=ORIGINAL):
     return {"selector": adaptive_checks.EXPECTED.decode().strip(), "snapshots": len(rows)}
 
 
-def replay(root, build=ORIGINAL, *, seen=None):
+def replay(root, build=ORIGINAL, *, seen=None, samples=valid.SAMPLES, blocks=None):
+    """Optionally return the validated clock tuples keyed by (run, workload)."""
     if seen is None:
         seen = set()
     initial = len(seen)
     checks = boundaries(root, build)
     images = {name: image(root / name, build) for name in RUST}
-    reports = {}
+    reports, checked = {}, {}
     for run in room_chain.RUNS:
-        results = {}
+        results, clocks = {}, {}
         for label in ("slices", "chain_first", "chain_repeat"):
             folder = root / run / label
             info = grouped_runs.load(folder)
             name = "slices" if label == "slices" else "chain"
-            require(info["format"] == 1 and info["samples"] == valid.SAMPLES
+            require(type(info["format"]) is int and info["format"] == 1
+                    and type(info["samples"]) is int and info["samples"] == samples
+                    and type(info["exit"]) is int
                     and info["thread_cpu"] is True and info["image"] == images[name]
                     and info["files"] == room_chain.files(folder, ("trials.csv", "measurement.log")),
                     "changed measurement")
+            digest = info["files"]["trials.csv"]
             if name == "slices":
                 require(info["exit"] == 0, "failed distribution run")
-                report = mixes.summarize(folder, valid.SAMPLES, seen=seen)
+                report = mixes.summarize(folder, samples, seen=seen, expected_sha256=digest, blocks=clocks)
                 results.update(report)
             else:
                 report = timing.check(folder, info)
-                pairs = paired_stats.read_blocks(folder / "trials.csv", valid.SAMPLES, seen=seen)["chain"]
+                pairs = paired_stats.read_blocks(folder / "trials.csv", samples, seen=seen,
+                                                  expected_sha256=digest)["chain"]
+                clocks[label] = pairs
                 results[label] = {"wall": adaptive_checks.chain_stats([row[:2] for row in pairs]),
                                   "cpu": adaptive_checks.chain_stats([row[2:] for row in pairs])}
             expected = (json.dumps(report, indent=2, allow_nan=False) + "\n").encode()
             require((folder / "report.json").read_bytes() == expected, "changed report")
-        missed = [name for name, r in results.items() if r["wall"]["wins"] <= valid.SAMPLES // 2
+        missed = [name for name, r in results.items() if r["wall"]["wins"] <= samples // 2
                   or r["wall"]["paired_median"] >= 1]
         reports[run] = {"missed": missed, "tests": results}
-    blocks = len(seen) - initial
-    require(blocks == 18, "incomplete matched comparison")
+        checked.update({(run, name): block for name, block in clocks.items()})
+    count = len(seen) - initial
+    require(count == len(checked) == 18, "incomplete matched comparison")
+    if blocks is not None:
+        blocks.update(checked)
     return dict(batch=build.batch, rust_source=MATCHED, rust_loops=build.rust, images=images,
-                samples=valid.SAMPLES, unique_blocks=blocks,
-                wall_passes=blocks - sum(len(r["missed"]) for r in reports.values()),
+                samples=samples, unique_blocks=count,
+                wall_passes=count - sum(len(r["missed"]) for r in reports.values()),
                 checks=checks, runs=reports)
 
 

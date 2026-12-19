@@ -38,7 +38,7 @@ PRINTS = {
     "AdaptiveSelectorTree": selector.PRINTS["AdaptiveSelectorTree"],
     "AdaptiveSelectorRelease": selector.PRINTS["AdaptiveSelectorRelease"],
     "ResidualCode": ("A64.Residual", ""),
-    "ResidualMachine": ("A64.Residual", ""),
+    "ResidualMachine": ("A64.Residual", "cbByte cbWidths"),
     "ResidualProof": ("A64.Residual", "lifted"),
     "ResidualAgreement": ("A64.Residual", "mixedRow"),
     "ResidualFrameCode": ("A64.Residual.Frame", ""),
@@ -77,12 +77,13 @@ def literals(words, blocks, namespace):
     return ("\n".join(lines) + "\n").encode()
 
 
-def projection(machine, image, *, leading=False):
+def projection(machine, image, *, schedule="residual"):
     raw = av.arm.linked(image)
     digest = sha256(raw).hexdigest()
-    name = "leading" if leading else "residual"
-    build = av.leading.BUILD if leading else av.residual.BUILD
-    expected = av.caller.LEADING if leading else av.caller.RESIDUAL
+    name = schedule
+    build, expected = {"residual": (av.residual.BUILD, av.caller.RESIDUAL),
+                       "leading": (av.leading.BUILD, av.caller.LEADING),
+                       "collected": (av.collected.BUILD, av.caller.COLLECTED)}[name]
     require(digest == build.batch == expected, "different ARM64 batch")
     words = struct.unpack("<989I", raw)
     root = machine / name
@@ -142,10 +143,10 @@ def report(out, prev, inputs, checks):
     return result
 
 
-def build(machine, archive, image, out, lean_bin, *, leading=False):
-    words, reduction, inputs = projection(machine, image, leading=leading)
+def build(machine, archive, image, out, lean_bin, *, schedule="residual"):
+    words, reduction, inputs = projection(machine, image, schedule=schedule)
     sources = modules(words, reduction)
-    prev = batch.build(machine, archive, out, lean_bin, leading=leading)
+    prev = batch.build(machine, archive, out, lean_bin, schedule=schedule)
     lean, checks = prove(sources, out, lean_bin)
     require(lean == prev["lean"], "Lean changed during verification")
     return report(out, prev, inputs, checks)

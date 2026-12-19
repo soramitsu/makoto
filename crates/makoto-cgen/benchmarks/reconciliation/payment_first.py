@@ -51,9 +51,10 @@ def prepare(base, dest):
         shutil.copytree(package, dest)
 
 
-def compare(first, repeat, build=BUILD):
+def compare(first, repeat, build=BUILD, *, exclude=()):
     seen = set()
     reports = [matched.replay(root, build, seen=seen) for root in (first, repeat)]
+    matched.require(seen.isdisjoint(exclude), "reused reference timings")
     runs = [r for report in reports for r in report["runs"].values()]
     names = list(runs[0]["tests"])
     matched.require(len(seen) == 36 and all(list(r["tests"]) == names for r in runs),

@@ -79,7 +79,7 @@ private theorem refineTree (n : Lengths) (d : Totals) (i : Word) (r : Row) :
   have kindZero : byte r.k = 0 ↔ r.k = 0 := by
     rw [← BitVec.toNat_inj, byteNat, ← BitVec.toNat_inj (x := r.k)]
     rfl
-  simp only [decision, kindZero, kindOne]
+  simp only [decision, cbByte, kindZero, kindOne]
   split
   · apply payEq; assumption
   split

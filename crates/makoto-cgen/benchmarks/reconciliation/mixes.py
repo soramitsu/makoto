@@ -159,17 +159,20 @@ def stats(rows):
     }
 
 
-def summarize(out, samples, *, seen=None):
+def summarize(out, samples, *, seen=None, expected_sha256=None, blocks=None):
     require(type(samples) is int and samples > 0 and samples % 4 == 0, "incomplete cycle")
     require(digest(out / "prefixes.csv") == PREFIXES, "unexpected accepted prefix")
     expected = "".join(f"{mix} {samples} pairs, 16 batches per arm, all snapshots agree\n"
                        for mix in MIXES)
     require((out / "measurement.log").read_bytes() == expected.encode("ascii"), "incomplete measurement")
-    blocks = paired_stats.read_blocks(out / "trials.csv", samples, seen=seen)
-    require(list(blocks) == MIXES, "unexpected trial fields")
+    rows = paired_stats.read_blocks(out / "trials.csv", samples, seen=seen,
+                                    expected_sha256=expected_sha256)
+    require(list(rows) == MIXES, "unexpected trial fields")
+    if blocks is not None:
+        blocks.update(rows)
     return {mix: {"wall": stats([row[:2] for row in block]),
                   "cpu": stats([row[2:] for row in block])}
-            for mix, block in blocks.items()}
+            for mix, block in rows.items()}
 
 
 def write(path, data):

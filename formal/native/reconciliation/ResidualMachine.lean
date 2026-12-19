@@ -63,6 +63,35 @@ def live (d : Totals) (x : Bank) : Totals :=
 
 def byte (x : BitVec 8) : Word := BitVec.ofNat 64 x.toNat
 
+-- The sf bit selects W or X. Mask first so a register whose only
+-- set bits are above bit 31 takes the zero edge of CBZ W and CBNZ W.
+def low32 (x : Word) : Word := BitVec.ofNat 64 (x.toNat % 2^32)
+
+def cbOperand (w : Nat) (x : Word) : Word :=
+  if w &&& 0x80000000 = 0 then low32 x else x
+
+theorem cbByte (x : BitVec 8) : low32 (byte x) = byte x := by
+  have bound := x.isLt
+  unfold low32 byte
+  rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (show x.toNat < 2^64 by omega),
+      Nat.mod_eq_of_lt (show x.toNat < 2^32 by omega)]
+
+theorem cbWidths (w : Nat) (x : Word) :
+    cbOperand w x = 0 ↔ if w &&& 0x80000000 = 0 then x.toNat % 2^32 = 0 else x.toNat = 0 := by
+  unfold cbOperand
+  split
+  · have bound : x.toNat % 2^32 < 2^64 := by omega
+    rw [BitVec.toNat_eq, low32, BitVec.toNat_ofNat, Nat.mod_eq_of_lt bound]
+    rfl
+  · rw [BitVec.toNat_eq]
+    rfl
+
+-- Same register value, opposite zero tests, with only sf changed.
+example : cbOperand 0x35000da3 (2^32) = 0 ∧ cbOperand 0xb5000da3 (2^32) ≠ 0 := by decide
+
+#print axioms cbByte
+#print axioms cbWidths
+
 -- Only the two byte loads, and six aligned double-word loads, all at X8.
 def input (r : Row) (short : Bool) (a : Nat) : Option Word :=
   match short, a with

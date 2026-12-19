@@ -62,7 +62,7 @@ def transfer (n : Lengths) (d : Totals) (i : Word) (r : Row) : Option Adaptive.S
 
 def decision (n : Lengths) (d : Totals) (i : Word) (r : Row) : Option Adaptive.Stop :=
   if byte r.k = 1 then transfer n d i r
-  else if byte r.k = 0 then charge n d i r
+  else if low32 (byte r.k) = 0 then charge n d i r
   else reject d i (validateSum r 6)
 
 /-- Reducing the instruction decoder and all branches yields the

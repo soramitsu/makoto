@@ -37,7 +37,31 @@ def linked(path):
 
 
 def frame_bytes(path):
-    return batch_frame(linked(path))
+    raw = linked(path)
+    if sha256(raw).hexdigest() in {
+            "22376febd1da629fd9247640c5f3591c03f9e3c8e35d24a6d197c6f4cef23814",
+            "f64bd79044fdaa23181b7fc7f4b5566fda343d8e1c47e4facb594387354c872d"}:
+        return grouped_frame(Image(path), raw)
+    return batch_frame(raw)
+
+
+def grouped_frame(image, raw):
+    """Count both live frames at the grouped backend's scalar fallback."""
+    entry, code = image.symbol(SYMBOL)
+    target, scalar = image.symbol("_mk_fn7")
+    require(code == raw and image.function(target) == ("_mk_fn7", scalar)
+            and not any(target-8 < p < target+len(scalar) for p in image.patches)
+            and sha256(scalar).hexdigest() ==
+            "ad500d25456fffa9659fc96a605158d282706fb24eef6b3bed05a72f7aa52809",
+            "different grouped fallback")
+    words = struct.unpack("<422I", raw)
+    tail = struct.unpack("<1527I", scalar)
+    require(words[0] == 0xd10003ff + 1024*448 and words[61] == 0x910003ff + 1024*448
+            and words[411] >> 26 == 37 and entry + 4*(411 + signed(words[411] & 0x3ffffff, 26)) == target
+            and tail[0] == 0x6db63bef and tail[10] == 0xd10003ff + 1024*480
+            and tail[1511] == 0x910003ff + 1024*480 and tail[1521] == 0x6cca3bef,
+            "unexpected grouped stack frame or call")
+    return 448 + 160 + 480
 
 
 def batch_frame(raw):
@@ -46,6 +70,8 @@ def batch_frame(raw):
     # Only these exact images supply split stack bounds for the timing
     # caller. The adaptive kernels have a separate instruction checker.
     split = {
+        "d2b003f65dc8477d59f9f1b4d179100ed50fc7d04dda65b5062df362cf4d5180": (989, 24, 976, 384),
+        "c14b21ecaa8efea63cb66b492cf792366a5e9041b2ac6889e5c48d3dbeab4760": (989, 24, 976, 384),
         "9baf39932e17a3bc5dd23e142d7857de4ec81f5c544c26f7792f59b8c6a367e1": (989, 24, 976, 384),
         "6ed1ba9ee33c19c0bc461e68286f27493caf2a75333586ff72831f9a99062c59": (989, 24, 976, 384),
         "7ad0eb7915a529374aa2e46547edee2d56fe479d8a5eeaac6c41d181a68e15ef": (989, 24, 976, 384),

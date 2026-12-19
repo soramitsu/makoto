@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Optional concrete cross-check of five linked Darwin ARM64 batches.
+"""Optional concrete cross-check of six linked Darwin ARM64 batches.
 
 Run from the repository root in a Python 3.12 virtual environment.
 
@@ -36,6 +36,8 @@ BUILDS = {
                     "c5933ac35ad5e54bf46adfb3937af27d4b5ddf22109d44f1760ce740cedd1644", 544),
     "payment-first": ("niuepay-payment-first/chain",
                       "7ad0eb7915a529374aa2e46547edee2d56fe479d8a5eeaac6c41d181a68e15ef", 544),
+    "collected": ("niuepay-collected/chain",
+                  "d2b003f65dc8477d59f9f1b4d179100ed50fc7d04dda65b5062df362cf4d5180", 544),
     "leading": ("niuepay-leading/chain",
                 "9baf39932e17a3bc5dd23e142d7857de4ec81f5c544c26f7792f59b8c6a367e1", 544),
     "residual": ("niuepay-residual/chain",
@@ -269,7 +271,7 @@ def audit(root, mutations):
         raw = linked(root / directory / "measure")
         require(sha256(raw).hexdigest() == digest, f"different {name} instructions")
         batch = Batch(raw, frame)
-        trace = name in ("residual", "leading")
+        trace = name in ("residual", "leading", "collected")
         statuses = Counter()
         for number, inputs in enumerate(cases()):
             try:

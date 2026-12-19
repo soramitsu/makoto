@@ -9,6 +9,382 @@ The archived run used the frozen `7f2d9dfc…24417d4a` compiler, Apple Clang
 21.0.0 and Rust 1.97.1. A compiler that emits a different loop may require
 a new decoder, register invariant or proof.
 
+## Grouped ARM64 qualification
+
+The [grouped pass](grouped-arm64.md) checks a separate, opt-in backend
+for the pinned 1,756-obligation reconciliation release. Its machine
+inventory covers the 422-word grouped batch, the 1,527-word scalar
+fallback and 479 additional caller and runtime words. The [timing
+study](../../../crates/makoto-cgen/benchmarks/reconciliation/blocked.md)
+passed 36/36 in each of four studies using the same 120-pair protocol. The
+[Sail execution](grouped-arm64.md#sail-execution) covers the selected
+instructions, 24 complete calls and both assertion counter exits.
+The [uninterrupted execution](grouped-arm64.md#uninterrupted-retail-execution)
+ran all 20,069,979 instructions on one successful million-row chain in
+a single Sail process. All 34 checkpoints matched Unicorn and the earlier
+[segmented replay](grouped-arm64.md#segmented-retail-run).
+The [prefix proof](RetailPrefixes.lean) relates each call's
+ledger and the 96 result bytes to the source under explicit assumptions
+on the input and machine state. The [seed proof](SeededRetail.lean)
+recomputes all one million receipts and the 17 prefix totals in Lean.
+The [hidden-state proof](RetailExecution.lean) covers variation of 861
+named register objects under explicit model and observation premises.
+The section below concerns the earlier collected-first executable.
+
+## Independent ARM64 qualification
+
+This [replay](qualify_collected.py) checks the retained Darwin chain
+and the same batch body in the slice links. Lean follows the measured
+closure through its return or entry into Rust's assertion handler.
+The external instruction check follows the calling wrapper, the private
+panic setup, the shared increment and both branches up to their next
+calls. The [timing history](../../../crates/makoto-cgen/benchmarks/reconciliation/order.md)
+includes a 36/36 result at both 120 and 600 pairs per block. The
+same-binary repeat scored 18/36 at 120 pairs. [Replaying all four
+short studies](consistency.py) gives 123/144 blocks passing both checks.
+
+### Reproduce the independent checks
+
+Use the [frozen tools](#adaptive-and-valid-first) and the original
+evidence tree. Set `TOOLS` to the trusted compiler pair's directory
+and `LEAN_BIN` to the trusted Lean 4.30.0 bin directory with CaDiCaL.
+The proof replayer needs a C++17 compiler. Use a new
+output directory. The replay creates fresh Lean sources and objects,
+reads the timed links as data and uses the emulator for instruction
+trials. It does not run an archived benchmark executable.
+
+```sh
+d=formal/native/reconciliation
+e=target/services-02
+work=$(mktemp -d)
+python3.12 -m venv "$work/solver"
+py="$work/solver/bin/python"
+"$py" -m pip install z3-solver==5.5.0.0 capstone==5.0.9 unicorn==2.1.4 pypcode==4.1.0
+commit=329d5009fe33afcf6fa2cda0e52c1c1ed3d8a1d8
+sail="$work/instrs64.sail"
+curl -fL "https://raw.githubusercontent.com/rems-project/sail-arm/$commit/arm-v9.4-a/src/instrs64.sail" -o "$sail"
+"$py" -OB "$d/qualify_collected.py" --evidence "$e" \
+  --tools "$TOOLS" --lean-bin "$LEAN_BIN" --output "$work/run" --sail "$sail"
+```
+
+`summary.json` identifies the receipt, chain file, batch and four
+comparisons separately. A missing instruction, mismatched identity,
+unexpected mutation result, undecided solver query or failed Lean check
+stops replay. To isolate an instruction or a failed access check, use
+the individual commands below on the primary chain.
+
+```sh
+image="$e/niuepay-collected/chain/measure"
+"$py" -OB "$d/isa_crosscheck.py" --image "$image" --mutations
+"$py" -OB "$d/isa_crosscheck_paths.py" --image "$image" --proof "$work/run/isa-paths"
+"$py" -OB "$d/isa_safety.py" --image "$image" --mutations
+"$py" -OB "$d/isa_sleigh.py" --image "$image" --mutations --sail "$sail" \
+  --proof "$work/run/arch-proofs"
+"$py" -OB "$d/isa_relocated.py" --image "$image" --mutations --sail "$sail" \
+  --proof "$work/run/counter-proof" --lean-bin "$LEAN_BIN" --output "$work/slide"
+```
+
+To generate new path certificates separately, pass
+`--cadical "$LEAN_BIN/cadical" --proof "$work/new-paths"` in place of
+the existing proof directory. Replay regenerates every clause set from
+the linked instructions before checking its certificate.
+
+### Relocation and the first shared access
+
+The [relocation check](isa_relocated.py) uses the same chain file.
+It reads the ad hoc signature, section map, fixups and TLV binding.
+It generates a Lean table of 1,468 distinct instruction sites and
+checks each word against little-endian bytes from the full Mach-O
+literal. Python selects the sites and checks coverage. [Lean](Relocated.lean)
+decodes the relative targets and checks 94 conditional branches, 24
+direct jumps, 26 direct calls, 12 ADRP references, five returns, one
+indirect call and 1,306 fallthrough instructions. The equations cover
+either direction of each branch and the link register. Register targets
+remain supplied inputs. PC, continuation and static target fit in 64
+bits at any 4 KiB aligned base at or above 4 GiB that fits the image.
+The host layout uses the stronger 16 KiB alignment and requires all
+host objects outside the image, giving 33 separation checks.
+
+The [joined assertion proof](HandlerClosed.lean) starts with the three
+linked instructions at offsets `0x34d8` through `0x34e0`. Given the
+closure frame pointer, they construct the two assertion arguments
+and enter the 91-word [handler trace](HandlerTrace.lean). This trace
+derives the counter input registers. The [memory theorem](HandlerMemory.lean)
+checks the 608-byte frame, slot initialization, resolver binding site
+and separated address ranges. The [independent trace check](handler_binding.py)
+accounts for seven blocks, eight loads, 53 stores and 418 initialized
+bytes. The eight relocation modules now produce 33 dependency reports.
+The three failure-site words are already in the closure and the
+handler is already in the prefix. The instruction count stays 1,468.
+
+The private prefix ends with a pointer to the eight-byte counter in
+`__bss` and an addend of one. [CounterTrace](CounterTrace.lean)
+independently decodes 20 linked words into the restricted operations of
+the two continuations. Its standalone theorem takes the prefix register
+conditions as input. The joined proof supplies them from the trace.
+The model represents LDADD as one relaxed read-modify-write. For any
+old counter, the update wraps modulo 2⁶⁴ and TBNZ tests bit 63 of the
+old value. The high arm writes exactly four stack words and calls the
+local routine at offset `0x445c0`. The low arm reads the resolver from
+the first thread-local descriptor at `0x60c00` and transfers to it.
+The theorem checks both return addresses, SP, x18, the event trace and
+selected argument registers. It assumes normal memory, available LSE
+instructions, valid private stack storage and a correctly bound resolver.
+It models address calculations as integers under the layout bounds.
+
+The separate SLEIGH check adds 77 p-code operations, 21 local paths and
+one RUP certificate. It compares the value projection of the atomic
+event, with no claim about interleavings. Combined coverage is 9,100
+p-code operations, 1,596 local paths and 48 grouped certificates. The
+new check rejects seven edits, including a changed addend, bit index
+and indirect call. The two callees, real loader, concurrent memory
+model, platform faults, timing leakage and full Arm semantics remain
+outside this result. These checks do not change the S0 release stage.
+
+### External instruction semantics
+
+With `--sail`, [the architectural comparison](isa_sleigh.py) lifts
+1,448 linked words to 9,023 [Ghidra p-code operations](https://ghidra.re/ghidra_docs/languages/html/pcodedescription.html).
+It checks all 1,575 local paths across the instructions. Each word starts
+from arbitrary register values, flags and load results. The comparison
+checks path coverage and exclusivity, the next PC, complete NZCV, SP,
+integer and AdvSIMD writes, ordered access directions, addresses, widths
+and bytes. A different register left unchanged by one model must still
+have its original value in the other. Scratch temporaries have to be
+defined before use. Unsupported p-code stops the run.
+
+The [Sail reader](isa_sail.py) pins [instrs64.sail](https://github.com/rems-project/sail-arm/blob/329d5009fe33afcf6fa2cda0e52c1c1ed3d8a1d8/arm-v9.4-a/src/instrs64.sail).
+It matches the 1,036 clause patterns in source order, reconstructs
+each word from fixed bits and fields and checks the mnemonic family.
+The two overlapping masks are recorded for MOVI and LD1R. SLEIGH
+leaves 16 vector EXT operations as a helper. Its concatenation and
+slice are checked against an independent byte selection derived from
+the Sail fields. This step is a translation of that operation by hand.
+The audit does not run the Sail interpreter or prove its decoder.
+
+Z3 checks each word. The checker groups up to 32 counterexample formulas
+from the same function with OR, bit-blasts the resulting 47 groups and
+checks a RUP certificate for each. Replaying the last command above
+regenerates the formulas without CaDiCaL. Passing an unused directory
+and `--cadical "$LEAN_BIN/cadical"` produces new proofs. Omitting
+`--sail` from the combined command skips this extension and the layout
+report. The source receipt and existing Lean theorems remain unchanged.
+
+The [wrapper and handler](isa_runtime.py) account for ten and 91
+additional words. On success the wrapper restores its stack and returns
+to the saved PC. On assertion failure the interpreter begins with both
+argument pointers and no readable caller stack. It checks the formatting
+branches, initialized private loads and pointer forwarding. The private
+prefix hands its register and byte state to the shared-access check
+at LDADD, file offset `0x214c8`. The [object checks](isa_layout.py) compose the
+208 batch and 146 caller access records with all 16 windows. A second
+decode checks the 170 load and 184 store operands at 264 distinct PCs
+against these records, including both halves of paired transfers.
+The layout check verifies the ranges and 23 required object separations
+under the ABI.
+The wrapper adds 32 bytes to the original 880-byte stack bound. The
+failure prefix needs 816 bytes from wrapper entry.
+
+These are single-instruction equivalences at the unslid addresses with
+separate composition checks. They assume accessible normal memory,
+including unaligned byte-vector loads, and a valid, disjoint writable
+layout. The checks cover sequential AdvSIMD execution. SVE, architectural
+faults, runtime mappings, panic synchronization and callbacks, concurrency
+and side channels remain outside this result.
+
+### Evidence and trust boundary
+
+* [Independent image reader](image_integrity.py). Reconstruct the
+  original 537,368 bytes from 132 page literals and compare the
+  entire file, including trailing zeros. Check 131 signed pages on
+  each of eight chain files and 108 on each of eight slice files. Check
+  segment permissions and all 16 sections of each build against its
+  reference. The chain reader also checks function starts, symbol and
+  export tables, import ordinals, 636 rebases, six eager bindings and
+  72 lazy bindings. Ad hoc signatures protect integrity
+  relative to trusted pins. They do not establish publisher identity.
+  All 33 file and literal controls failed at the expected checks.
+* [Independent effects](isa_crosscheck_spec.py). Capstone decodes
+  operands for 281 caller, 77 adapter and 989 batch words. The
+  [step comparison](isa_crosscheck.py) executes 21,552 Unicorn trials
+  per image. These finite tests compare registers, vector state,
+  flags, PCs and ordered memory events. They cover all 91 conditional
+  branches both ways. Thirteen instruction edits produced mismatches.
+  A separate [symbolic comparison](isa_crosscheck_symbolic.py)
+  checks 1,242 distinct typed contexts over 2,054 batch word visits,
+  including the two flags the batch uses, zero and carry.
+* [Path comparison](isa_crosscheck_paths.py). Execute the decoded
+  effects directly from entry and the three loop heads. Check the
+  256 adjacent comparisons across all 257 kind bytes before abstracting
+  the resulting selector count. Check all 60 syntactic paths against
+  the original row, cut and publication obligations. This shares the
+  specification with the production checker and uses an independent
+  instruction interpreter. A direct Z3 attempt timed out on a
+  regular-loop return. The independent pass instead bit-blasts each
+  complete path condition and checks 60 new RUP certificates, including
+  that return. The original pass still checks its 70 symbolic queries
+  and 60 certificates. The two passes share the circuit translation
+  and RUP checkers. The selector identities use Z3 separately.
+  The replayer reads each bounded regular file once and supplies
+  private snapshots to the checker. The report hashes those same bytes.
+* [Memory induction](isa_memory.py). Start with a byte-addressed
+  adapter frame and arbitrary lengths. Follow every branch. Prove
+  that every incoming loop edge supplies the live registers, saved
+  bytes and initialized slots, with strictly advancing bounded cursors
+  on backedges. Check feasibility under the local access assumptions.
+  All 15 loop edges and 41 of 45 returns have satisfying assignments.
+  The four inconsistent paths are entry-to-return cases. Keep all
+  60 in the proof. Local feasibility does not imply reachability from
+  a particular receipt stream. Forget dead values at the heads. Every transfer must
+  use a permitted object and width. An incorrect shape returns seven
+  without publishing. A valid shape publishes all 96 bytes in order.
+  The checker treats payload reads and SIMD arithmetic as arbitrary
+  for access safety and excludes private address and save-slot values
+  from scalar outputs. The separate arithmetic checks establish values.
+* [Caller and adapter](isa_caller.py). Check eleven guard paths for
+  arbitrary vector lengths. On the million-row layout, derive each
+  sliced base, length and pointer from the actual stores. At each call,
+  apply the batch frame and publication contract, retaining the exact
+  byte memory and allowing arbitrary returned words, count and status.
+  Check 32 failure edges, all intervening caller scratch writes, both
+  pointer arguments to the handler, each subsequent ledger and every
+  success tuple slot. Each guard, failure and continuation path must
+  have consistent assumptions. The [span checks](isa_safety.py) widen address
+  bounds to 65 bits. Seventeen instruction changes exercise the memory
+  and control checks.
+* [Failure theorem](LinkedAssertionService.lean). Lean connects the
+  first refused batch to its global index, the two stored comparison
+  pairs, the preserved ledger, both argument registers, the branch
+  target and LR. The [controls](LinkedAssertionControls.lean) change
+  each of the 96 bits of the final three instructions and ten other
+  fields. The full replay includes 102 Lean modules with 316 dependency
+  reports plus 22 separate caller reports. Ten additional controls
+  require inconsistent evidence to fail at the expected comparison.
+
+The independent checks rely on the pinned input files, Core projection,
+declared ABI and object layout, valid aligned memory and stable sequential
+execution. Capstone, the two instruction models, Z3, the proof bootstrap
+and the checkers remain trusted where used. This is a compositional
+qualification of a specific binary. It leaves a full refinement to an
+complete Arm architectural semantics, arbitrary loader behavior, platform
+faults, concurrency, speculative or timing leakage, and the rest of the
+panic runtime outside the claim. The source release remains unreviewed
+S0. No compiler defaults change.
+
+## Collected-first fees and linked caller
+
+The [measured schedule](../../../crates/makoto-cgen/benchmarks/reconciliation/collected.md)
+has batch SHA-256 `d2b003f65dc8477d59f9f1b4d179100ed50fc7d04dda65b5062df362cf4d5180`.
+It passed 36/36 paired elapsed blocks. The verification command below
+uses the same two archives. A timing failure still prints the evidence
+and exits 2. Each archive must supply all 18 unique timing blocks.
+The repeat's mapped sections, wrapper call and batch must match the
+first link. File hashes are checked separately because the paths,
+UUIDs and signatures may differ.
+
+The audit follows the released source through the linked caller. The
+[final theorem](LinkedService.lean) covers a million rows on the timed
+chain path. Its conclusion includes both the result in memory and the
+first refusal position when a batch fails.
+
+1. The frozen compiler verifies the unreviewed S0 receipt and regenerates
+   the released Core, C and lock. The [Core reader](adaptive_batch.py)
+   matches the exact ordered bounds checks, reads, call operands and
+   publication paths. Reuse of the residual row theorem requires
+   identical reified row terms. The fast-row proof and all 60 path
+   refutations replay against regenerated formulas. The new credit
+   operand changed three formulas, `761-4-761`, `761-5-return` and
+   `761-6-return`. Those certificates were regenerated with CaDiCaL.
+2. The [Mach-O proof](LinkedMachProof.lean) reads the thin chain image
+   from losslessly serialized file pages. It checks selected symbols,
+   function boundaries, mappings, all 18 direct calls, and confinement
+   of the supported [fixups](LinkedMachFixups.lean) to writable data.
+   It binds the 281 closure, 77 adapter and 989 batch words. The
+   independent caller reader must recover the same addresses and hashes.
+3. [Instruction fetch](LinkedFlow.lean) certifies the specialized
+   continuations at their actual word indices. Each conditional requires
+   both the taken and sequential successors. The 578 vector words come
+   from the same image. [Linked execution](LinkedExecution.lean) proves
+   uniqueness of the four certified functions and their agreement with
+   the [single execution log](ResidualPublicationCall.lean). A shape
+   refusal performs no ledger writes. A valid terminal path publishes
+   all 96 bytes in order. A CBZ or CBNZ with a W operand inspects only
+   its low 32 bits.
+4. [The prologue](LinkedStart.lean) saves the caller's registers, clears
+   the ledger and loads the captured vector header. [The guard](LinkedGuard.lean)
+   reads the eight lengths. [The adapter](LinkedAdapterChain.lean) derives
+   the descriptor bytes, X1 through X7 and the eighth pointer on the
+   stack. The two linked branches and the [return proof](LinkedHandoff.lean)
+   account for the slide, saved FP and LR, stack adjustment and the
+   count and status registers on both successful and failed batches.
+5. [The driver](LinkedDriver.lean) tracks 64-bit offsets across fifteen
+   chunks of 65,535 and one of 16,975. [Memory continuity](LinkedMemory.lean)
+   proves that the next setup on the actual returned memory gives
+   precisely the bytes used by that driver. Every byte a prior setup
+   could have changed gets overwritten. Untouched stack padding stays
+   unchanged. [The sequence proof](LinkedSeries.lean) gets the final
+   memory and each returned pair from a single run, for arbitrary
+   scratch register values at each adapter return.
+6. [The closure](LinkedClosure.lean) decodes the call ranges and tests
+   those pairs. A first refusal stops at word 278 with the exact
+   accepted prefix in the ledger. Success reaches word 261, which
+   begins the [twelve-word transfer](LinkedResult.lean) to the Rust
+   tuple. [The epilogue](LinkedReturn.lean) restores SP, X19 through
+   X22, FP and LR and returns to the original PC in LR. Malformed shapes
+   and chunk widths have a [separate contract](ResidualDriverViews.lean).
+
+The initial run checked 98 Lean modules with 303 dependency reports and
+another 22 caller reports. Current runs also cover the four assertion
+modules above. All 16 [negative controls](linked_controls.py)
+failed at their expected checks, including stale ledger reuse, reading
+status from X0 and returning the internal ledger layout to Rust.
+
+The end-to-end result is conditional on the Core projection, the
+file-to-page conversion, the specialized instruction semantics and the
+ABI. Memory must be aligned, sufficiently large, stable and separated
+as specified. Loop boundaries summarize dead registers and private
+scratch. The model omits a full architectural access trace, the loader,
+signatures, faults, concurrency and code outside the selected functions,
+including the assertion handler itself. The source release remains at
+unreviewed S0.
+
+### Run the collected checks
+
+Use the [same local prerequisites](#run-the-residual-checks), the frozen
+Makoto tools and a new directory. Run the negative controls only on
+the freshly built Lean objects. They never modify the positive proof.
+
+```sh
+e=target/services-02
+d=formal/native/reconciliation
+run="$e/niuepay-collected"
+work=$(mktemp -d)
+"$py" -OB "$d/payment_verify.py" --collected "$e/niuepay-leading" \
+  --machine "$e/niuepay-machine" --study "$e/niuepay-range-checks" \
+  --previous "$e/niuepay-valid-first-rust" --candidate "$run" \
+  --repeat-archive "$run-rebuild" --delta-archive "$e/7f2d9dfc-delta-arm/validation" \
+  --tools "$TOOLS" --lean-bin "$LEAN_BIN" --direct "$work/proof" \
+  --solver-timeout 600 --require-faster > "$work/checks.json"
+"$py" -OB "$d/linked_controls.py" --image "$run/chain/measure" \
+  --proof "$work/proof" --lean-bin "$LEAN_BIN"
+```
+
+For fresh certificates, use the [production commands](#reproduction)
+with `--collected` for the Core, the collected chain image and new
+evidence directories. To run the two independent finite execution checks
+with Python 3.12 and `unicorn==2.1.4` installed, use
+
+```sh
+python3.12 -OB "$d/adaptive_emulator.py" --evidence "$e" --mutations
+python3.12 -OB "$d/closure_emulator.py" --evidence "$e" --mutations
+```
+
+The [closure emulator](closure_emulator.py) runs the three linked
+regions without host intervention between batches. It checks the
+descriptors, ledger writes, stack depth, saved registers and return
+tuple on success, or the arguments at entry to the assertion handler
+on failure. It stops before the assertion handler executes.
+
 ## Kind-first loads and byte-level calls
 
 The [load schedule](../../../crates/makoto-cgen/benchmarks/reconciliation/leading.md)
@@ -53,7 +429,7 @@ proof below. Its additional checks cover the following parts of the call.
   single scan. The caller supplies the non-ledger bytes at each call.
   The chain count in this theorem is a natural number.
 
-The proof uses specialized instruction semantics, register provenance
+The earlier proof uses specialized instruction semantics, register provenance
 and separate synchronized observations of the computation and stores.
 It models sequential caller-visible memory. The decoder requires
 readable descriptors and an opening ledger even if an early return
@@ -74,7 +450,7 @@ The second adds the measured caller, release replay, locked rebuild,
 both relinks, path certificates and comparison with the residual image.
 It rebuilds the call proofs when `--direct` is supplied. The output
 includes dependency reports and explicit assumptions in `linked.json`.
-For the kind-first build, Lean and leanchecker checked 65 modules with
+The original kind-first run checked 65 modules with
 186 reports. The separate measured caller has 22 reports. Both timed
 links reproduced all 16 mapped sections. The rebuilt files have their
 own UUIDs and signatures.
@@ -195,7 +571,7 @@ In a separate Python 3.12 environment with `unicorn==2.1.4`, run
 `python -OB formal/native/reconciliation/adaptive_emulator.py --evidence target/services-02 --mutations`.
 It maps the linked instructions, allocates guarded storage and compares
 all eight result codes, the cursor, totals, writes and saved registers
-against a separate integer implementation. For the two 989-word
+against a separate integer implementation. For the three 989-word
 residual-credit schedules it also checks the order and extent of ledger
 writes, including shape refusals. Four chains keep the actual machine
 ledger in memory between calls. A mutation that rewrites zero with zero
