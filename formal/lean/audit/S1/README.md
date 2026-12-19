@@ -31,7 +31,7 @@ python3 -B formal/lean/audit/S1/check.py --release --controls --kamotsu target/r
 
 `--release` selects the Rust build for the observer. Without `--kamotsu`,
 the command still observes the compiler and runs the Lean checks, but skips
-native releases. Without `--controls`, it observes the twenty original programs
+native releases. Without `--controls`, it observes the twenty-one original programs
 and skips their source mutations.
 The script builds all Lean modules in a new temporary directory, replays each
 with `leanchecker` and audits the transitive dependencies of the named
@@ -417,6 +417,7 @@ caller.
 | [reach](control/combined.mkt) | 11 | A loop selects a recursive helper or a decrement, reaches the shared lower bound and returns the original input | Lost entry value, stalled branch |
 | [clear](control/early.mkt) | 6 | The recursive arm returns the result of the reborrow immediately and the base path returns the cleared root | Wrong early result or base case |
 | [reset](control/jump.mkt) | 7 | A unit call updates the word before a labeled continue or break, leaving and returning zero | Stalled continue, wrong break value |
+| [nested reset](control/deep.mkt) | 10 | Updates in the inner loop reach the outer loop's back edge or exit | Stalled outer continue, wrong outer break value |
 
 With `--controls`, the [loan matrix](loan_matrix.py) enumerates all
 729 ordered triples of value, shared and exclusive arguments over

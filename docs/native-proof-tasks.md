@@ -47,9 +47,9 @@ target/release/kamotsu --package libraries/norito proof-coverage
 ```
 
 Kernel replay passed with and without controls. The audit checked the
-transitive assumptions of 672 distinct conclusions normally and 775 with
-controls. Twenty-two source variants passed independent release verification and
-identical locked rebuilds. The release build refused 51 invalid variants
+transitive assumptions of 677 distinct conclusions normally and 784 with
+controls. Twenty-three source variants passed independent release verification and
+identical locked rebuilds. The release build refused 53 invalid variants
 at the expected obligations. The original fixture has 5,049 canonical
 Core bytes with identity
 `sha256:4d6ebcd353fb0f3bfb7a80681ac671fe9f5d79df6ae41d642330f8ae9404ecbc`.
@@ -130,11 +130,12 @@ call that clears a local. Eight edits reopen one goal each. These proofs
 track pre-call values and writeback to distinct whole roots.
 
 The [loan control cases](../formal/lean/audit/S1/control_cases.py) add
-44/44 obligations across six programs. A call through two exclusive
+54/54 obligations across seven programs. A call through two exclusive
 parameters preserves a loop sum. A conditional recursive reborrow inside
 a loop reaches a shared lower bound while the caller returns its entry
 value. Other cases cover both arms writing the same root, early returns
-and writes before labeled breaks and continues. Fourteen edits each
+and writes before labeled breaks and continues to both local and
+enclosing loops. Sixteen edits each
 reopen one goal at the expected site. The [loop proof](../formal/lean/audit/S1/MutLoop.lean)
 refreshes roots written only through loans. The [call proof](../formal/lean/audit/S1/MutCall.lean)
 compares the recursive arguments with the saved entry measure even

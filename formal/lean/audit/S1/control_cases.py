@@ -1,5 +1,6 @@
 """Observe whole-root loans through conditional joins, loop cuts and self-calls."""
 
+import extended
 import mutable_cases
 
 
@@ -47,6 +48,12 @@ CASES = (
         ("Break", b"put(&mut x, 0);", b"put(&mut x, 1);", [6, 7],
          6, "main::reset#s10.postcondition.1", [1, 1, 1, 1, 0, 1, 1, 1, 1]),
     )),
+    ("Deep", 10, "a496b1dc0ec890b3ba80526915c6577cb0add507c3c682bea1bffb71847ffeb8", (
+        ("Continue", b"let next = x - 1;", b"let next = x - 0;", [6, 7, 8],
+         8, "main::reset#s10.termination.1", [2, 2, 2, 1, 2, 2, 1, 1, 2, 2, 2]),
+        ("Break", b"put(&mut x, 0);", b"put(&mut x, 1);", [9, 10],
+         9, "main::reset#s13.postcondition.1", [1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1]),
+    )),
 )
 MODULES = [f"Mutable{case}" for case, *_ in CASES]
 NAMES = [f"Mutable.Cases.{case}.{thm}" for case, *_ in CASES for thm in
@@ -78,6 +85,16 @@ PROOFS = {
     all_goals omega
 """ + guarded(2, 5, "2.1") + "  flow_valid\n",
 }
+
+
+def proof(case, info):
+    if case != "Deep":
+        return PROOFS.get(case, "  flow_valid\n")
+    # Avoid splitting every guarded equality from the nested exit join.
+    selected = ([3], [2], [5, 8, 11], [6, 7, 12, 13], [8], [10, 12, 13],
+                [5, 8, 11, 16, 19, 20], [4, 8, 11, 16, 19, 20],
+                [4, 6, 7, 8, 19, 20, 21, 22], [])
+    return extended.selected_proof(info, selected)
 
 
 def cleared(index):
@@ -161,6 +178,7 @@ theorem result {q : Mutable.Table} (read : CoreBytes.Projected bytes Mutable.dec
     "Recursion": cleared(5),
     "Early": cleared(5),
     "Jump": cleared(6),
+    "Deep": cleared(6),
     "Combined": """
 theorem result {q : Mutable.Table} (read : CoreBytes.Projected bytes Mutable.decode q)
     (x y : Int) (wx : wf x) (wy : wf y) (bound : x ≥ y) :
@@ -191,4 +209,4 @@ theorem result {q : Mutable.Table} (read : CoreBytes.Projected bytes Mutable.dec
 
 def generate(directory, exe, work, controls, kamotsu):
     mutable_cases.generate_suite(directory, exe, work, controls, kamotsu,
-                                 folder="control", cases=CASES, results=RESULT, proofs=PROOFS)
+                                 folder="control", cases=CASES, results=RESULT, proof=proof)

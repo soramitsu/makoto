@@ -44,6 +44,7 @@ CONTROLS = [f"Mutable.Cases.{case}.{edit}.{thm}" for case, _, _, edits in CASES
 
 
 HEADER = """import MutRelease
+import ExtendedSupport
 namespace Makoto.S1.Mutable.Cases
 open Windows NativeProof.CoreJson Bridge
 set_option maxRecDepth 50000
@@ -189,7 +190,7 @@ theorem rejected :
 """
 
 
-def generate_suite(directory, exe, work, controls, kamotsu, *, folder, cases, results, proofs=None):
+def generate_suite(directory, exe, work, controls, kamotsu, *, folder, cases, results, proof=None):
     from production import HERE, observe, verify_release
 
     spec = (HERE / "flow/main.spec.mkt").read_bytes()
@@ -202,8 +203,8 @@ def generate_suite(directory, exe, work, controls, kamotsu, *, folder, cases, re
             verify_release(kamotsu, raw, info, sources=(src, spec))
         print(f"Observed {info['core']} with {len(raw)} bytes and {count} {case} goals", flush=True)
         text = HEADER + f"\nnamespace {case}\n" + evidence(raw, info)
-        proof = (proofs or {}).get(case, "  flow_valid\n")
-        text += VALIDITY + proof + ACCEPT + results[case]
+        body = proof(case, info) if proof else "  flow_valid\n"
+        text += VALIDITY + body + ACCEPT + results[case]
         if controls:
             for edit, old, new, changes, row, name, values in edits:
                 if src.count(old) != 1:

@@ -134,11 +134,17 @@ theorem observed_valid : Valid observed.goals := by
         selected = ([2], [4, 6, 7, 8, 12, 16, 17, 19, 20, 21])
     else:
         return text + "  flow_valid\n"
+    return text + selected_proof(info, selected)
+
+
+def selected_proof(info, selected):
+    """Prove the ordered rows from subsets of their original premises."""
+    text = ""
     for goal, indices in zip(info["goals"], selected, strict=True):
         hs = flow_terms.items(flow_terms.term(goal["hyps"][i - 1], len(goal["binders"]))
                               for i in indices)
         text += f"""  refine valid_cons ?_ ?_
-  · refine weaken {hs} (by decide +kernel) ?_
+  · refine Makoto.S1.Bridge.EdgeCases.weaken {hs} (by decide +kernel) ?_
     simp [Holds, Term.holds, Term.val]
     all_goals intros
     all_goals omega

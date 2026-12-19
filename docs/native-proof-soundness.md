@@ -48,8 +48,8 @@ The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
    eleven single-goal failures. The [tuple checks](../formal/lean/audit/S1/tuple_cases.py)
    add 18 goals and six failures. The [mutable call checks](../formal/lean/audit/S1/mutable_cases.py)
    add 18 goals and eight failures. The [loan control cases](../formal/lean/audit/S1/control_cases.py)
-   add 44 goals and fourteen failures. Across all twenty fixtures, the compiler
-   and native release gate accept twenty-two source variants and reject 51.
+   add 54 goals and sixteen failures. Across all twenty-one fixtures, the compiler
+   and native release gate accept twenty-three source variants and reject 53.
 3. The [observer](../formal/lean/audit/S1/production.rs) and
    [release comparisons](../formal/lean/audit/S1/production.py) still mediate
    between the installed tools and the checked objects. A general proof
