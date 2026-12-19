@@ -1,18 +1,19 @@
 import Makoto.V2
 
-/-! Typed rules-2 terms for the projected call families. The three sorts
+/-! Typed rules-2 terms for the projected call families. The four sorts
 of free variables have separate interpretations. The one quantified
 variable in each element bound is a scoped occurrence, never a free slot. -/
 namespace Makoto.S1.Projection
 
 inductive Kind where
-  | int | bytes | pair | prop
+  | int | bytes | pair | flag | prop
   deriving DecidableEq
 
 abbrev Kind.denote : Kind → Type
   | .int => Int
   | .bytes => List Int
   | .pair => Int × Int
+  | .flag => Bool
   | .prop => Prop
 
 inductive E : Kind → Type where
@@ -20,6 +21,10 @@ inductive E : Kind → Type where
   | iv (n : Nat) : E .int
   | bv (n : Nat) : E .bytes
   | pv (n : Nat) : E .pair
+  | fv (n : Nat) : E .flag
+  | flag (b : Bool) : E .flag
+  | flagLt (x y : E .int) : E .flag
+  | flagGt (x y : E .int) : E .flag
   | bound : E .int
   | sub (x y : E .int) : E .int
   | field (x : E .pair) (right : Bool) : E .int
@@ -27,11 +32,13 @@ inductive E : Kind → Type where
   | len (xs : E .bytes) : E .int
   | get (xs : E .bytes) (k : E .int) : E .int
   | update (xs : E .bytes) (k x : E .int) : E .bytes
+  | listSet (xs : E .bytes) (k x : E .int) : E .bytes
   | slice (xs : E .bytes) (lo hi : E .int) : E .bytes
   | splice (xs : E .bytes) (lo hi : E .int) (ys : E .bytes) : E .bytes
   | eq (x y : E .int) : E .prop
   | bytesEq (x y : E .bytes) : E .prop
   | pairEq (x y : E .pair) : E .prop
+  | flagEq (x y : E .flag) : E .prop
   | lt (x y : E .int) : E .prop
   | le (x y : E .int) : E .prop
   | gt (x y : E .int) : E .prop
@@ -45,12 +52,17 @@ structure Env where
   ints : Nat → Int := fun _ => 0
   lists : Nat → List Int := fun _ => []
   pairs : Nat → Int × Int := fun _ => (0,0)
+  flags : Nat → Bool := fun _ => false
 
 def E.eval (ρ : Env) (w : Int) : {k : Kind} → E k → k.denote
   | _,.num n => (↑n : Int)
   | _,.iv n => ρ.ints n
   | _,.bv n => ρ.lists n
   | _,.pv n => ρ.pairs n
+  | _,.fv n => ρ.flags n
+  | _,.flag b => b
+  | _,.flagLt a b => decide ((a.eval ρ w : Int) < b.eval ρ w)
+  | _,.flagGt a b => decide ((a.eval ρ w : Int) > b.eval ρ w)
   | _,.bound => w
   | _,.sub a b => (a.eval ρ w : Int) - b.eval ρ w
   | _,.field a r => if r then (a.eval ρ w : Int × Int).2 else (a.eval ρ w : Int × Int).1
@@ -60,12 +72,14 @@ def E.eval (ρ : Env) (w : Int) : {k : Kind} → E k → k.denote
   | _,.len a => Makoto.Seq.len (a.eval ρ w : List Int)
   | _,.get a k => Makoto.Seq.get (a.eval ρ w : List Int) (k.eval ρ w)
   | _,.update a k v => Makoto.Seq.update (a.eval ρ w : List Int) (k.eval ρ w) (v.eval ρ w)
+  | _,.listSet a k v => V2.list_set (a.eval ρ w : List Int) (k.eval ρ w) (v.eval ρ w)
   | _,.slice a l h => V2.list_slice (a.eval ρ w : List Int) (l.eval ρ w) (h.eval ρ w)
   | _,.splice a l h b =>
     V2.list_splice (a.eval ρ w : List Int) (l.eval ρ w) (h.eval ρ w) (b.eval ρ w)
   | _,.eq a b => a.eval ρ w = b.eval ρ w
   | _,.bytesEq a b => a.eval ρ w = b.eval ρ w
   | _,.pairEq a b => a.eval ρ w = b.eval ρ w
+  | _,.flagEq a b => a.eval ρ w = b.eval ρ w
   | _,.lt a b => (a.eval ρ w : Int) < b.eval ρ w
   | _,.le a b => (a.eval ρ w : Int) ≤ b.eval ρ w
   | _,.gt a b => (a.eval ρ w : Int) > b.eval ρ w
@@ -77,16 +91,19 @@ def E.eval (ρ : Env) (w : Int) : {k : Kind} → E k → k.denote
 abbrev Decl := String × Kind
 
 def E.scoped (bs : List Decl) (inner : Bool) : {k : Kind} → E k → Bool
-  | _,.num _ => true
+  | _,.num _ | _,.flag _ => true
+  | _,.fv n => bs[n]?.map Prod.snd == some .flag
   | _,.iv n => bs[n]?.map Prod.snd == some .int
   | _,.bv n => bs[n]?.map Prod.snd == some .bytes
   | _,.pv n => bs[n]?.map Prod.snd == some .pair
   | _,.bound => inner
   | _,.field a _ | _,.len a => a.scoped bs inner
   | _,.sub a b | _,.put a _ b | _,.get a b | _,.eq a b | _,.bytesEq a b | _,.pairEq a b
+  | _,.flagEq a b | _,.flagLt a b | _,.flagGt a b
   | _,.lt a b | _,.le a b | _,.gt a b | _,.and a b | _,.or a b | _,.imp a b =>
     a.scoped bs inner && b.scoped bs inner
-  | _,.update a b c | _,.slice a b c => a.scoped bs inner && b.scoped bs inner && c.scoped bs inner
+  | _,.update a b c | _,.listSet a b c | _,.slice a b c =>
+    a.scoped bs inner && b.scoped bs inner && c.scoped bs inner
   | _,.splice a b c d =>
     a.scoped bs inner && b.scoped bs inner && c.scoped bs inner && d.scoped bs inner
   | _,.every a => !inner && a.scoped bs true

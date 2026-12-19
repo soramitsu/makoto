@@ -2,7 +2,7 @@
 
 [Package.sound](Package.lean) proves `AllGoals core → Correct core` for
 finite tables of interpreted functions and contracts. [Schema.lean](Schema.lean)
-projects canonical Core bytes into typed syntax. Eight proofs connect programs
+projects canonical Core bytes into typed syntax. Nine proofs connect programs
 from the compiler to the execution model. [Release.lean](Release.lean)
 checks an addition family through scheduled execution. [ScalarTable.lean](ScalarTable.lean)
 checks whole tables of straight-line arithmetic functions. [FlowRelease.lean](FlowRelease.lean)
@@ -13,7 +13,9 @@ extends that result to early returns, loop jumps and direct recursion with
 tuple measures. [MutRelease.lean](MutRelease.lean) covers whole-word
 loans through branches, loops, early returns and direct recursion.
 [ProjectionRelease.lean](ProjectionRelease.lean) checks two families of
-same-root field and range loans. [LinearRelease.lean](LinearRelease.lean)
+same-root field and range loans. [DynamicRelease.lean](DynamicRelease.lean)
+checks element and slice borrows at computed indices.
+[LinearRelease.lean](LinearRelease.lean)
 checks by-value transfers and cleanup of boxed words.
 This maintainer audit does not raise the assurance stage of a release.
 
@@ -34,7 +36,7 @@ python3 -B formal/lean/audit/S1/check.py --release --controls --kamotsu target/r
 
 `--release` selects the Rust build for the observer. Without `--kamotsu`,
 the command still observes the compiler and runs the Lean checks, but skips
-native releases. Without `--controls`, it observes the twenty-six original programs
+native releases. Without `--controls`, it observes the 32 original programs
 and skips their source mutations.
 The script builds all Lean modules in a new temporary directory, replays each
 with `leanchecker` and audits the transitive dependencies of the named
@@ -503,6 +505,30 @@ move fail with `E0650` and a repeated argument fails with `E0652`.
 Separate decoded controls reject copies of boxes, double drops,
 missing cleanup, overwriting live owners and inconsistent transfers
 at joins.
+
+### Dynamic array loans
+
+The [six fixtures](dynamic_cases.py) pair each control form with an
+element loan and a slice loan. The slice starts at the computed index
+and ends at a literal upper bound. The helper writes a literal byte
+at the borrowed element or at the first position of the slice.
+
+| Control form | Element goals | Slice goals | Written positions |
+| --- | ---: | ---: | --- |
+| Guarded branch | [1](dynamic/branch.mkt) | [4](dynamic/window.mkt) | The input index when the guard succeeds |
+| Countdown loop | [5](dynamic/loop.mkt) | [8](dynamic/windows.mkt) | Every index below the initial count |
+| Recursive call | [4](dynamic/recursion.mkt) | [7](dynamic/descent.mkt) | Every index below the initial count |
+
+[DynamicDecode](DynamicDecode.lean) reads the array length, store value,
+loan mode and control form. [DynamicRules](DynamicRules.lean) relates
+validity of the ordered rows to the bounds and descent conditions.
+[DynamicTotal](DynamicTotal.lean) specifies execution on a readable array
+of the decoded length with a `usize` input. The countdown forms require
+the input to be at most the declared limit. For every fuel value above
+the input, the frame interpreter returns the same state and preserves
+the length and every position outside the writes. Twelve source edits
+each leave one goal open. Lean checks a counterexample and excludes
+reuse of the original inventory.
 
 ## Remaining boundary
 

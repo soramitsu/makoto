@@ -5,12 +5,13 @@ import re
 from flow_terms import items, quote
 
 
-VARIABLES = {"int": "iv", "bytes": "bv", "pair": "pv"}
-EQUALITIES = {"int": "eq", "bytes": "bytesEq", "pair": "pairEq"}
+VARIABLES = {"int": "iv", "bytes": "bv", "pair": "pv", "flag": "fv"}
+EQUALITIES = {"int": "eq", "bytes": "bytesEq", "pair": "pairEq", "flag": "flagEq"}
 APPLICATIONS = {
     "Makoto.Seq.len": ("len", "int", ("bytes",)),
     "Makoto.Seq.get": ("get", "int", ("bytes", "int")),
     "Makoto.Seq.update": ("update", "bytes", ("bytes", "int", "int")),
+    "Makoto.V2.list_set": ("listSet", "bytes", ("bytes", "int", "int")),
     "Makoto.V2.list_slice": ("slice", "bytes", ("bytes", "int", "int")),
     "Makoto.V2.list_splice": ("splice", "bytes", ("bytes", "int", "int", "bytes")),
 }
@@ -20,6 +21,8 @@ def carrier(c):
     match c:
         case "Int":
             return "int"
+        case "Bool":
+            return "flag"
         case ["list", "Int"]:
             return "bytes"
         case ["named", "main", "Pair"]:
@@ -51,6 +54,10 @@ def term(t, kinds, inner=False):
             return kind, f"(.{VARIABLES[kind]} {i})"
         case ["var", i] if type(i) is int and inner and i == len(kinds):
             return "int", ".bound"
+        case ["bool", b] if type(b) is bool:
+            return "flag", f"(.flag {str(b).lower()})"
+        case ["decide", [op, a, b]] if op in ("lt", "gt"):
+            return "flag", f"(.flag{op.title()} {operand(a, 'int')} {operand(b, 'int')})"
         case ["int", n] if isinstance(n, str) and re.fullmatch(r"0|[1-9][0-9]*", n):
             return "int", f"(.num {n})"
         case ["proj", a, field]:

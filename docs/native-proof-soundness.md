@@ -50,9 +50,10 @@ The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
    add 18 goals and eight failures. The [loan control cases](../formal/lean/audit/S1/control_cases.py)
    add 54 goals and sixteen failures. The [field and range cases](../formal/lean/audit/S1/projection_cases.py)
    add 14 goals and ten failures. The [boxed word cases](../formal/lean/audit/S1/linear_cases.py)
-   add seven goals and six failures. Across all twenty-six fixtures,
-   twenty-eight source variants pass independent verification and locked
-   rebuilds. The release gate refuses 69 other variants. Source diagnostics
+   add seven goals and six failures. The [dynamic array cases](../formal/lean/audit/S1/dynamic_cases.py)
+   add 29 goals and twelve failures. Across all 32 fixtures, 34 source
+   variants pass independent verification and locked rebuilds.
+   The release gate refuses 81 other variants. Source diagnostics
    for invalid loans and moves are counted separately.
 3. The [observer](../formal/lean/audit/S1/production.rs) and
    [release comparisons](../formal/lean/audit/S1/production.py) still mediate
@@ -97,6 +98,12 @@ The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
    checks both orders of writeback. The range caller promises only
    length preservation. The proof that all other bytes are unchanged
    follows from the decoded stores and frame operations.
+   [DynamicTotal](../formal/lean/audit/S1/DynamicTotal.lean) checks a
+   guard, a countdown loop and a direct self-call in the frame interpreter.
+   Each writes a byte through an indexed element or through the first
+   position of a slice with a computed start and a literal upper bound.
+   The proof identifies the written indices and preserves every other
+   element of the input array.
    [LinearRelease](../formal/lean/audit/S1/LinearRelease.lean) derives
    payload correctness and ownership safety from two projections of
    each private by-value procedure. The ownership proof permits arbitrary

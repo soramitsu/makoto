@@ -30,7 +30,8 @@ and [acceptance checklist](../examples/0.2/DEFINITION-OF-DONE.md) describe the s
 [word procedure theorem](../formal/lean/audit/S1/FlowGeneral.lean),
 [extended control theorem](../formal/lean/audit/S1/FlowExtended.lean),
 [mutable call theorem](../formal/lean/audit/S1/MutRelease.lean),
-[projected loan theorem](../formal/lean/audit/S1/ProjectionRelease.lean) and
+[projected loan theorem](../formal/lean/audit/S1/ProjectionRelease.lean),
+[dynamic array theorem](../formal/lean/audit/S1/DynamicRelease.lean) and
 [boxed ownership theorem](../formal/lean/audit/S1/LinearRelease.lean).
 Use the pinned Lean toolchain and Linux release tools in a frozen checkout
 with a separate Cargo target directory.
@@ -49,9 +50,9 @@ target/release/kamotsu --package libraries/norito proof-coverage
 ```
 
 Kernel replay passed with and without controls. The audit checked the
-transitive assumptions of 799 distinct conclusions normally and 938 with
-controls. Twenty-eight source variants passed independent release verification and
-identical locked rebuilds. The release build refused 69 invalid variants
+transitive assumptions of 916 distinct conclusions normally and 1,079 with
+controls. Thirty-four source variants passed independent release verification and
+identical locked rebuilds. The release build refused 81 invalid variants
 at the expected obligations. The original fixture has 5,049 canonical
 Core bytes with identity
 `sha256:4d6ebcd353fb0f3bfb7a80681ac671fe9f5d79df6ae41d642330f8ae9404ecbc`.
@@ -157,6 +158,15 @@ of every other byte. Ten edits reopen one obligation each and Lean
 checks a counterexample for each reported obligation. A second
 borrow of the same field fails before verification with `E0660`.
 
+The [dynamic array cases](../formal/lean/audit/S1/dynamic_cases.py)
+cover 29/29 obligations across six programs. Each borrows one element
+or a slice starting at a computed index. Twelve edits each reopen one
+obligation. The [frame interpreter proof](../formal/lean/audit/S1/DynamicTotal.lean)
+tracks the exact writes for each admitted input. The branch writes at
+the input index only when the guard succeeds. Both countdown forms
+write the prefix ending just before that index. All three preserve
+array length and every element outside the written positions.
+
 The [boxed word cases](../formal/lean/audit/S1/linear_cases.py) cover
 7/7 obligations across an early return, a loop that swaps two boxes
 and a recursive call followed by cleanup in the base case. Six edits
@@ -176,8 +186,9 @@ acceptance fixtures and both signed Norito revisions. The separate pinned
 library replayed 2,804/2,804. The ignored tests require the historical
 Git objects in the three library repositories.
 
-**First open proof families.** Compose dynamic field and range loans
-with general control flow, mixed argument modes and noncopy values.
+**First open proof families.** Extend the six dynamic array cases to
+general control flow, computed upper bounds and mixed ownership modes.
+Connect projected loans to noncopy values.
 Cover partial moves, aggregate drops, allocator behavior and public
 contract cases.
 Interpret the remaining decoded Core and specification forms. Prove how

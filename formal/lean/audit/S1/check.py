@@ -10,6 +10,7 @@ import tempfile
 
 import accumulator
 import control_cases
+import dynamic_cases
 import extended
 import flow_controls
 import inventory
@@ -44,7 +45,9 @@ MutCall MutScope MutLeaf MutEdges MutJumps MutBranch MutLoop MutCompile MutRelea
 ProjectedFields ProjectedRanges ProjectionDecode ProjectionTerms ProjectionPrint
 ProjectionGoals ProjectionProof ProjectionRows ProjectionRangeProof ProjectionExec
 ProjectionControls ProjectionRelease LinearSlots LinearFlow LinearFrame LinearDecode
-LinearRelease""".split()
+LinearRelease DynamicLoans DynamicRanges DynamicPairs DynamicStep DynamicFootprint DynamicFrame
+DynamicSyntax DynamicDecode DynamicGoals DynamicAccess DynamicRows DynamicRules DynamicLocal
+DynamicRun DynamicTotal DynamicRelease""".split()
 CHECKED = """run_safe terminates Terminates.completes sound Forward.exact_wp Forward.exact
 Forward.sound Join.join Join.distinct Join.continuation
 Cuts.intersection Cuts.history Cuts.allocated Cuts.increasing Cuts.distinct Cuts.entry
@@ -148,13 +151,32 @@ Bridge.Total.of_verified Bridge.Total.argument_snapshot
 Bridge.observed_extended Bridge.Accumulator.extended
 Bridge.Inventory.unique Bridge.Extended.selected Bridge.Controls.tuple_ranks""".split()
 CHECKED += accumulator.NAMES + extended.NAMES + tuple_cases.NAMES + mutable_cases.NAMES + control_cases.NAMES
-CHECKED += projection_cases.NAMES + linear_cases.NAMES
+CHECKED += projection_cases.NAMES + linear_cases.NAMES + dynamic_cases.NAMES
 CHECKED += ["Loans." + name for name in """
 Focus.here Focus.field Focus.deref Focus.element Focus.view_at Focus.read_at Focus.write_at
 Focus.fork Focus.elements Fork.symm Fork.field Fork.element Fork.deref Fork.read_pair
 Fork.restore_left Fork.restore_pair Fork.readback two_fields restore_pair snapshot_two
 snapshot_pair snapshot_fields Focus.variant Focus.vector Range.slice_length Range.apart_iff
-allowed_all_iff read_range snapshot_ranges restore_firsts""".split()]
+allowed_all_iff read_range snapshot_ranges restore_firsts
+index_ne_array index_preserved snapshot_one read_element snapshot_element restore_element
+element_readback elements_apart snapshot_elements restore_elements Range.read_slice
+snapshot_range restore_range Range.inside Range.outside Range.slice_one snapshot_singleton
+restore_singleton Range.put_first restore_first Range.slice_eq range_readback ranges_readback
+element_range_apart snapshot_mixed restore_append Range.put_set restore_mixed
+DynamicControls.separation DynamicControls.replacement
+runLoan_ok putElement_ok putFirst_ok
+elementStep_ok windowStep_ok""".split()]
+CHECKED += ["Loans.Dynamic." + name for name in """
+assign_preserves restore_preserves resume_preserves sited_site Trail.run Free.split
+Trail.preserves run_iff run_frame Example.growing""".split()]
+CHECKED += ["Dynamic." + name for name in """
+bounded projected Controls.provenance Controls.countdown Controls.limits
+valid_append helper_iff Site.slots Site.part_length Site.sufficient Site.necessary
+input_iff entry_iff init_iff root_iff cut_iff loop_iff test_iff recur_iff loop_checks rec_checks
+Mode.Covers.access branch_ok loop_ok recur_ok branch_needed loop_needed recur_needed
+Shape.iff_safe cmp_lt cmp_gt decrement init_copy update_copy painted_exact Live.written
+Stable.trans flagAt_ok applyAt_ok pass_ok resume_ok guarded_ok rounds_ok descent_ok
+Shape.execute matches_iff released refused""".split()]
 CHECKED += ["Projection." + name for name in """
 bounded projected Controls.siblings Controls.provenance Controls.limits Inventory.printed
 bad_binders valid_cons valid_nil holds_cons holds_nil word_iff Fields.iff_safe
@@ -201,9 +223,9 @@ CompileControls.stopped_head CompileControls.reject_bad_flow""".split()]
 CONTROLS = """Production.commuted_correct Production.repeated_wrong Production.weakened_wrong
 Straight.changed_refused Straight.changed_false""".split() + flow_controls.NAMES + accumulator.CONTROLS
 CONTROLS += extended.CONTROLS + tuple_cases.CONTROLS + mutable_cases.CONTROLS + control_cases.CONTROLS
-CONTROLS += projection_cases.CONTROLS + linear_cases.CONTROLS
+CONTROLS += projection_cases.CONTROLS + linear_cases.CONTROLS + dynamic_cases.CONTROLS
 GENERATED = [*extended.MODULES, *tuple_cases.MODULES, *mutable_cases.MODULES, *control_cases.MODULES]
-GENERATED += projection_cases.MODULES + linear_cases.MODULES
+GENERATED += projection_cases.MODULES + linear_cases.MODULES + dynamic_cases.MODULES
 
 
 def replay(directory, name):
@@ -273,7 +295,8 @@ def check(directory, args):
     imports = ["AxiomCheck", "Examples", "Cuts", "Expressions", "Ghost", "Switch", "Spawn",
                "Allocations", "Loans", "Locks", "Environment", "HostTable", "Sync",
                "Binders", "Masks", "ScalarObserved", "Accumulator",
-               "ProjectionControls", *GENERATED,
+               "ProjectionControls", "DynamicPairs", "DynamicFrame",
+               *GENERATED,
                "FlowControls" if args.controls else "FlowObserved",
                "Mutations" if args.controls else "Release"]
     audit = "".join(f"import {module}\n" for module in imports)

@@ -10,7 +10,10 @@ private def label (right : Bool) := if right then "f_right" else "f_left"
 
 def E.render (bs : List Decl) (atom : Bool) : {k : Kind} → E k → String
   | _,.num n => "(" ++ toString n ++ " : Int)"
-  | _,.iv n | _,.pv n | _,.bv n => (bs[n]?.map Prod.fst).getD "?"
+  | _,.iv n | _,.pv n | _,.bv n | _,.fv n => (bs[n]?.map Prod.fst).getD "?"
+  | _,.flag b => toString b
+  | _,.flagLt a b => wrap atom ("decide (" ++ a.render bs true ++ " < " ++ b.render bs true ++ ")")
+  | _,.flagGt a b => wrap atom ("decide (" ++ a.render bs true ++ " > " ++ b.render bs true ++ ")")
   | _,.bound => "w0"
   | _,.field a r => a.render bs true ++ "." ++ label r
   | _,.put a r v => "({ " ++ a.render bs true ++ " with " ++ label r ++ " := " ++ v.render bs false ++ " })"
@@ -18,12 +21,15 @@ def E.render (bs : List Decl) (atom : Bool) : {k : Kind} → E k → String
   | _,.get a i => wrap atom ("Makoto.Seq.get " ++ a.render bs true ++ " " ++ i.render bs true)
   | _,.update a i v => wrap atom ("Makoto.Seq.update " ++ a.render bs true ++
       " " ++ i.render bs true ++ " " ++ v.render bs true)
+  | _,.listSet a i v => wrap atom ("Makoto.V2.list_set " ++ a.render bs true ++
+      " " ++ i.render bs true ++ " " ++ v.render bs true)
   | _,.slice a i j => wrap atom ("Makoto.V2.list_slice " ++ a.render bs true ++
       " " ++ i.render bs true ++ " " ++ j.render bs true)
   | _,.splice a i j v => wrap atom ("Makoto.V2.list_splice " ++ a.render bs true ++
       " " ++ i.render bs true ++ " " ++ j.render bs true ++ " " ++ v.render bs true)
   | _,.sub a b => wrap atom (a.render bs true ++ " - " ++ b.render bs true)
-  | _,.eq a b | _,.bytesEq a b | _,.pairEq a b => wrap atom (a.render bs true ++ " = " ++ b.render bs true)
+  | _,.eq a b | _,.bytesEq a b | _,.pairEq a b | _,.flagEq a b =>
+      wrap atom (a.render bs true ++ " = " ++ b.render bs true)
   | _,.lt a b => wrap atom (a.render bs true ++ " < " ++ b.render bs true)
   | _,.le a b => wrap atom (a.render bs true ++ " ≤ " ++ b.render bs true)
   | _,.gt a b => wrap atom (a.render bs true ++ " > " ++ b.render bs true)
@@ -35,6 +41,7 @@ def E.render (bs : List Decl) (atom : Bool) : {k : Kind} → E k → String
 def Kind.render : Kind → String
   | .int => "Int"
   | .pair => "MakotoPkg.m_main.T_Pair"
+  | .flag => "Bool"
   | .bytes => "List Int"
   | .prop => "Prop"
 
