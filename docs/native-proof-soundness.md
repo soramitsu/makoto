@@ -54,9 +54,10 @@ The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
    add 29 goals and twelve failures. The [mixed array calls](../formal/lean/audit/S1/array_cases.py)
    add 197 goals and nineteen failures. The [mixed control cases](../formal/lean/audit/S1/cross_cases.py)
    add 163 goals and fifteen failures. The [two-array cases](../formal/lean/audit/S1/multi_cases.py)
-   add 52 goals and eleven failures. Across all 71 fixtures, 73 source
+   add 52 goals and eleven failures. The [three-array cases](../formal/lean/audit/S1/chain_cases.py)
+   add 79 goals and six failures. Across all 74 fixtures, 76 source
    variants pass independent verification and locked rebuilds.
-   The release gate refuses 126 other variants. Source diagnostics
+   The release gate refuses 132 other variants. Source diagnostics
    for invalid loans and moves are counted separately.
 3. The [observer](../formal/lean/audit/S1/production.rs) and
    [release comparisons](../formal/lean/audit/S1/production.py) still mediate
@@ -151,6 +152,18 @@ The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
    outputs and preservation of untouched cells for this transfer helper.
    Nonempty else arms, nested loops and repeated transfers of multiple
    moved owners remain outside this family.
+   [ChainRelease](../formal/lean/audit/S1/ChainRelease.lean) handles
+   repeated allocation switches with a shared slice, two mutable slices
+   and a moved byte box on success. Each site can change which of the
+   three distinct roots it reads and which two it writes. The decoded
+   call plans and helper body determine the transfers. The decoded shape
+   supplies the outer control, switches and range endpoints.
+   [ChainSchedule](../formal/lean/audit/S1/ChainSchedule.lean) relates
+   the counter and site choices to a sequential heap oracle. Every
+   attempt consumes an answer. Starting from the arguments, the proof
+   establishes the three output arrays and emptiness of the option and
+   box slots. It assumes the modeled heap operation and leaves physical
+   allocation and reclamation open.
    [LinearRelease](../formal/lean/audit/S1/LinearRelease.lean) derives
    payload correctness and ownership safety from two projections of
    each private by-value procedure. The ownership proof permits arbitrary

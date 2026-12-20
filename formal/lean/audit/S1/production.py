@@ -11,6 +11,7 @@ import tempfile
 
 import accumulator
 import array_cases
+import chain_cases
 import control_cases
 import cross_cases
 import dynamic_cases
@@ -489,4 +490,5 @@ end {label}
         array_cases.generate(directory, exe, work, controls, kamotsu)
         cross_cases.generate(directory, exe, work, controls, kamotsu)
         multi_cases.generate(directory, exe, work, controls, kamotsu)
+        chain_cases.generate(directory, exe, work, controls, kamotsu)
     print(f"Observed {info['core']} and {len(info['goals'])} ordered rules-2 statements", flush=True)

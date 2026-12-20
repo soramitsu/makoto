@@ -30,19 +30,19 @@ private def signature (f : Schema.Func) : Bool :=
      ⟨.Source "x" 0,.Int .U8,false,false,_⟩] => true
   | _,_ => false
 
-private def post (root n : Nat) : Schema.Clause → Option Nat
+def post (root n : Nat) : Schema.Clause → Option Nat
   | ⟨⟨.Binary .Eq ⟨.SeqLen ⟨.View ⟨.Local i,.Array (.Int .U8) m,_⟩,.Seq (.Int .U8),_⟩,
        .MathInt,_⟩ ⟨.Int v,.MathInt,_⟩,.Bool,_⟩,.Inline,_⟩ =>
     if i == root && n == m then Owned.decimal false v else none
   | _ => none
 
-private def upper (i : Nat) : List Schema.Clause → Option Nat
+def upper (i : Nat) : List Schema.Clause → Option Nat
   | [⟨⟨.Binary .Le ⟨.Lift ⟨.Local j,.Int .Usize,_⟩,.MathInt,_⟩
        ⟨.Int v,.MathInt,_⟩,.Bool,_⟩,.Inline,_⟩] =>
     if i == j then Owned.decimal false v else none
   | _ => none
 
-private def rank (i : Nat) : List Schema.Spec → Bool
+def rank (i : Nat) : List Schema.Spec → Bool
   | [⟨.Lift ⟨.Local j,.Int .Usize,_⟩,.MathInt,_⟩] => i == j
   | _ => false
 

@@ -19,7 +19,7 @@ before the verifier checks serialized evidence. The existing 0.1 manifests keep
 rules 1 and `makoto-linear/3`. [Evidence and bounds](../kotowari/A3-native-linear.md#5-profile-makoto-linear4-02)
 and [acceptance checklist](../examples/0.2/DEFINITION-OF-DONE.md) describe the scope.
 
-### S1 execution and obligation generation on 2026-12-19
+### S1 execution and obligation generation on 2026-12-20
 
 [Reproduction and scope](../formal/lean/audit/S1/README.md) for the
 [finite package theorem](../formal/lean/audit/S1/Package.lean),
@@ -34,7 +34,8 @@ and [acceptance checklist](../examples/0.2/DEFINITION-OF-DONE.md) describe the s
 [dynamic array theorem](../formal/lean/audit/S1/DynamicRelease.lean),
 [mixed call theorem](../formal/lean/audit/S1/ArrayRelease.lean),
 [mixed control theorem](../formal/lean/audit/S1/CrossRelease.lean),
-[two-array call theorem](../formal/lean/audit/S1/MultiRelease.lean) and
+[two-array call theorem](../formal/lean/audit/S1/MultiRelease.lean),
+[repeated mixed call theorem](../formal/lean/audit/S1/ChainRelease.lean) and
 [boxed ownership theorem](../formal/lean/audit/S1/LinearRelease.lean).
 Use the pinned Lean toolchain and Linux release tools in a frozen checkout
 with a separate Cargo target directory.
@@ -53,9 +54,9 @@ target/release/kamotsu --package libraries/norito proof-coverage
 ```
 
 Kernel replay passed with and without controls. The audit checked the
-transitive assumptions of 1,354 distinct conclusions normally and 1,607 with
-controls. Across 71 fixtures, 73 source variants passed independent release
-verification and identical locked rebuilds. The release build refused 126 invalid variants
+transitive assumptions of 1,503 distinct conclusions normally and 1,768 with
+controls. Across 74 fixtures, 76 source variants passed independent release
+verification and identical locked rebuilds. The release build refused 132 invalid variants
 at the expected obligations. The original fixture has 5,049 canonical
 Core bytes with identity
 `sha256:4d6ebcd353fb0f3bfb7a80681ac671fe9f5d79df6ae41d642330f8ae9404ecbc`.
@@ -220,6 +221,20 @@ call plans and helper assignments. [MultiTotal](../formal/lean/audit/S1/MultiTot
 proves the exact result on both roots, the origin of each byte and
 preservation of untouched cells and unrelated caller slots.
 
+The [three-array cases](../formal/lean/audit/S1/chain_inputs.py) cover
+79/79 obligations across a guarded branch, a loop and direct recursion.
+Each attempts two allocations per reached body, with different assignments
+of the shared slice and two mutable slices. Six edits each reopen one
+identified obligation. [ChainOrder](../formal/lean/audit/S1/ChainOrder.lean)
+aligns the decoded calls with the bounds and precondition IDs.
+[ChainNecessary](../formal/lean/audit/S1/ChainNecessary.lean) reaches each
+site after any number of failed allocations. [ChainReplay](../formal/lean/audit/S1/ChainReplay.lean)
+executes each decoded plan and the helper body. [ChainRelease](../formal/lean/audit/S1/ChainRelease.lean)
+proves the three results and empty box and option slots for every
+allocation schedule, including failures between successes. An independent
+[schedule](../formal/lean/audit/S1/ChainSchedule.lean) consumes one
+oracle entry per attempt in execution order.
+
 The [boxed word cases](../formal/lean/audit/S1/linear_cases.py) cover
 7/7 obligations across an early return, a loop that swaps two boxes
 and a recursive call followed by cleanup in the base case. Six edits
@@ -239,10 +254,11 @@ acceptance fixtures and both signed Norito revisions. The separate pinned
 library replayed 2,804/2,804. The ignored tests require the historical
 Git objects in the three library repositories.
 
-**First open proof families.** Combine repeated calls and joins with
-shared and mutable slices, moved boxes and more than two roots.
-Cover nonempty alternatives, nested loops, nested places, additional
-helper bodies, arbitrary argument orders and multiple moved owners.
+**First open proof families.** Generalize repeated mixed calls beyond
+three roots, a common lower index and literal upper bounds. Combine them
+with nested guards, nonempty alternatives, nested loops and nested places.
+Cover additional helper bodies, arbitrary argument orders and multiple
+moved owners per call.
 Cover partial moves, aggregate drops, allocator behavior and public
 contract cases.
 Interpret the remaining decoded Core and specification forms. Prove how

@@ -94,7 +94,7 @@ def term(t, kinds, inner=False):
             raise ValueError(f"unknown projection term or unbound occurrence {t!r}")
 
 
-def row(g):
+def row(g, *, share=None):
     names = g["binders"]
     kinds = list(map(carrier, g["carriers"]))
     if (any(not isinstance(n, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", n) for n in names)
@@ -108,7 +108,11 @@ def row(g):
             raise ValueError("non-proposition in a rules-2 obligation")
         return text
 
-    fields = [quote(g["id"]), quote(g["class"]), binders, items(map(prop, g["hyps"])), prop(g["claim"])]
+    hyps = list(map(prop, g["hyps"]))
+    if share is not None:
+        binders = share("List Decl", binders)
+        hyps = [share("E .prop", t) for t in hyps]
+    fields = [quote(g["id"]), quote(g["class"]), binders, items(hyps), prop(g["claim"])]
     return "⟨" + ", ".join(fields) + "⟩"
 
 

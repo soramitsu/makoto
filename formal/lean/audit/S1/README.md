@@ -2,7 +2,7 @@
 
 [Package.sound](Package.lean) proves `AllGoals core → Correct core` for
 finite tables of interpreted functions and contracts. [Schema.lean](Schema.lean)
-projects canonical Core bytes into typed syntax. Twelve proofs connect programs
+projects canonical Core bytes into typed syntax. Thirteen proofs connect programs
 from the compiler to the execution model. [Release.lean](Release.lean)
 checks an addition family through scheduled execution. [ScalarTable.lean](ScalarTable.lean)
 checks whole tables of straight-line arithmetic functions. [FlowRelease.lean](FlowRelease.lean)
@@ -21,6 +21,8 @@ lists with computed endpoints, shared and exclusive loans, copies and moves.
 a conditional, a countdown loop and a directly recursive function.
 [MultiRelease.lean](MultiRelease.lean) covers repeated calls on two arrays
 under nested guards in each of those three forms.
+[ChainRelease.lean](ChainRelease.lean) covers repeated mixed slice and
+box calls that rotate the roles of three arrays.
 [LinearRelease.lean](LinearRelease.lean)
 checks by-value transfers and cleanup of boxed words.
 This maintainer audit does not raise the assurance stage of a release.
@@ -42,7 +44,7 @@ python3 -B formal/lean/audit/S1/check.py --release --controls --kamotsu target/r
 
 `--release` selects the Rust build for the observer. Without `--kamotsu`,
 the command still observes the compiler and runs the Lean checks, but skips
-native releases. Without `--controls`, it observes the 71 original programs
+native releases. Without `--controls`, it observes the 74 original programs
 and skips their source mutations.
 The script builds all Lean modules in a new temporary directory, replays each
 with `leanchecker` and audits the transitive dependencies of the named
@@ -691,6 +693,47 @@ Core bytes and statements. The [six programs](multi_inputs.py) cover
 52 obligations. Eleven edits each falsify one identified row, including
 an access in the innermost guard and an access after both joins.
 
+## Repeated slice and box calls on three arrays
+
+[ChainDecode](ChainDecode.lean) reads a sequence of allocation attempts
+inside an upper-bound branch, a countdown loop or a direct recursion.
+Every success moves one box and passes three nonempty slices to `put`.
+The helper copies the first byte of the shared slice into the first
+mutable slice and writes the boxed byte into the other mutable slice.
+Each site can permute the three separately sized arrays and choose
+different literal upper bounds. All three arrays must occur in mutable
+positions somewhere in the sequence. A failed allocation skips that
+site alone. The decoder checks fresh option and box slots, shadowed
+names, range temporaries and the exact call operands.
+
+[ChainOrder](ChainOrder.lean) relates the decoded sites to the ordered
+bounds and precondition IDs. [ChainOuter](ChainOuter.lean) also generates
+the control, arithmetic and exit rows. Each call has six range checks and
+three nonemptiness checks. [ChainSufficient](ChainSufficient.lean) proves
+validity for arbitrary replies satisfying the slice contracts. The two
+replies are in formal order, while the joined versions follow caller slot
+order. [ChainNecessary](ChainNecessary.lean) proves the converse by
+granting just the selected allocation. The preceding switches remain
+satisfiable even for the last index admitted by the loop invariant.
+An all-failure path tests descent without assuming any successful helper.
+
+[ChainReplay](ChainReplay.lean) executes the decoded allocator and helper
+calls, helper body and final recursive call. [ChainAlignment](ChainAlignment.lean)
+connects a heap attempt to the option facts and switch arm.
+[ChainSchedule](ChainSchedule.lean) counts attempts in execution order,
+including failures, starting at any oracle position. [ChainRelease](ChainRelease.lean)
+relates the resulting arrays to decoded execution for sufficient fuel.
+Each output byte comes from the same index in an input array or the byte
+argument. Unwritten cells retain their values. Starting with only the
+arguments, each option and box slot is empty on return and the remaining
+temporaries hold only scalars or are empty.
+
+The [three fixtures](chain_inputs.py) cover 24 branch, 28 loop and
+27 recursion obligations. Six edits each falsify one row. They exercise
+an oversized slice, an empty shared slice after two grants, a cut above
+the entry limit, subtraction underflow, stalled recursion and an incorrect
+third length.
+
 ## Remaining boundary
 
 [Inventory](inventory.py) checks the host operations against both the
@@ -704,12 +747,11 @@ of the remaining decoded programs and contracts, a proof relating the Rust
 version allocator, joins, loop masks and rule order to the model, and checks
 for the production intrinsic and host adapters. Host reply restrictions are
 runtime assumptions. Task handle discipline and the full runtime scheduler
-trace also need a production bridge. The mixed control proof covers one
-helper site with two ranges in a fixed order and an optional box.
-The repeated-call proof covers two distinct array roots and one byte
-transfer helper. Combining multiple slice or box calls with these joins,
-nonempty alternatives, nested loops, more roots, nested places and
-additional helper bodies remains open.
+trace also need a production bridge. The three-array proof fixes the
+helper body, the number of roots, the order of formal modes and one
+moved box per successful site. Arbitrary root sets, mixed calls inside
+nested guards, nonempty alternatives, nested loops, nested places,
+multiple moved owners in a call and other helper bodies remain open.
 Partial moves, other noncopy aggregates, allocator and destructor
 behavior, indirect calls, mutual recursion, public contract cases and
 procedures allowed to diverge remain open. The per-call

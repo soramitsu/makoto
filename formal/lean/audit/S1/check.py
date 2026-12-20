@@ -10,6 +10,7 @@ import tempfile
 
 import accumulator
 import array_cases
+import chain_cases
 import control_cases
 import cross_cases
 import dynamic_cases
@@ -59,7 +60,12 @@ CrossWitness CrossNecessary CrossLocal CrossCall CrossBody CrossStep CrossRun
 CrossCells CrossControl CrossTotal CrossAlignment CrossRelease
 MultiSyntax MultiDecode MultiGoals MultiFacts MultiLayout MultiProbe MultiOuter
 MultiModels MultiSufficient MultiNecessary MultiCall MultiHelper MultiRec MultiRun
-MultiReplay MultiEffects MultiSites MultiControl MultiTotal MultiOrder MultiRelease""".split()
+MultiReplay MultiEffects MultiSites MultiControl MultiTotal MultiOrder MultiRelease
+ChainSyntax ChainDecode ChainGoals ChainOuter ChainFacts ChainChecks ChainGuards
+ChainSufficient ChainProbe ChainReach ChainModels ChainNecessary ChainOrder
+ChainLocal ChainBody ChainRanges ChainBorrow ChainRestore ChainInvoke ChainStep
+ChainAllocator ChainHelper ChainAlignment ChainRec ChainRun ChainReplay ChainSchedule
+ChainEffects ChainExamples ChainSites ChainControl ChainTotal ChainRelease""".split()
 CHECKED = """run_safe terminates Terminates.completes sound Forward.exact_wp Forward.exact
 Forward.sound Join.join Join.distinct Join.continuation
 Cuts.intersection Cuts.history Cuts.allocated Cuts.increasing Cuts.distinct Cuts.entry
@@ -164,7 +170,7 @@ Bridge.observed_extended Bridge.Accumulator.extended
 Bridge.Inventory.unique Bridge.Extended.selected Bridge.Controls.tuple_ranks""".split()
 CHECKED += accumulator.NAMES + extended.NAMES + tuple_cases.NAMES + mutable_cases.NAMES + control_cases.NAMES
 CHECKED += projection_cases.NAMES + linear_cases.NAMES + dynamic_cases.NAMES
-CHECKED += array_cases.NAMES + cross_cases.NAMES + multi_cases.NAMES
+CHECKED += array_cases.NAMES + cross_cases.NAMES + multi_cases.NAMES + chain_cases.NAMES
 CHECKED += ["Loans." + name for name in """
 snapshot_bindings Window.Independent.symm Window.apart_iff Window.pairs_iff
 Window.Valid.root_eq Window.indices_stable Window.read_atIndex Window.read_slice
@@ -218,6 +224,28 @@ changed_origin Code.effect_origin Code.sweep_origin Shape.output_origin choose C
 Shape.guarded_ok Shape.rounds_ok Shape.descent_ok Shape.complete Shape.correct
 Shape.Correct.initial_result Bytes.cells Shape.Correct.byte_result Controls.guarded Controls.propagate
 bounds_append Code.cursor Code.order Shape.order Connected.order
+matches_iff decoded_execution Execution.completed released refused""".split()]
+CHECKED += ["Chain." + name for name in """
+bounded covered put_body projected connected Connected.site ordinary_binding Connected.recursive
+Controls.paths Controls.grants Controls.roles Controls.temporaries Controls.countdown Controls.limits
+helper_valid edges_iff choose_iff after_iff restored_lengths after_lengths trace_lengths
+tests_iff tests_valid nonempty rows_valid emit_valid inputs_iff init_iff cut_iff loop_iff rec_iff
+recur_iff branch_iff lengths_iff posts_iff Input.lengths resumed_lengths joined_iff joined_lengths
+Shape.sufficient Zero.lengths slots granted skipped range_probe need_probe rows_fit probes
+Shape.reach branch_facts loop_facts rec_facts sample_input sample_init exit_sizes loop_cut
+last_base zero_iff Shape.necessary Shape.iff_safe access_append Cursor.order emit_order
+last_site Shape.order Connected.order
+put_ok State.agree allocate_ok Ends.agree Call.bounds_ok part_size part_live part_first
+saved saved_state saved_ranges prepare_ok restore_commutes allowed_set finish_ok invoke_ok
+Call.step_with_locals run_allocator_of allocator_ok run_put run_site_of
+Cursor.alloc_facts Cursor.heap_ok initial_free initial_roots prepare_rec finish_rec
+State.restore restore_preserves Vacant.keep Vacant.slot initial_vacant Stable.trans Stable.widen
+Stable.slot ScalarTemps.trans ScalarTemps.slot State.slot replay_eq replay_fn
+Call.changed_off effect_off sweep_off Shape.output_off Origin.refl Origin.trans Call.changed_origin
+effect_origin sweep_origin Shape.output_origin Controls.assignments Controls.transfer
+Shape.sizes_small Shape.limit_small sequence_ok Shape.atIndex_ok Shape.guarded_ok Shape.rounds_ok
+Shape.descent_ok Shape.complete Shape.correct Shape.Correct.byte_result
+Shape.schedule_length Shape.schedule_eq Controls.schedule Execution.scheduled
 matches_iff decoded_execution Execution.completed released refused""".split()]
 CHECKED += ["Loans." + name for name in """
 Focus.here Focus.field Focus.deref Focus.element Focus.view_at Focus.read_at Focus.write_at
@@ -291,10 +319,10 @@ CONTROLS = """Production.commuted_correct Production.repeated_wrong Production.w
 Straight.changed_refused Straight.changed_false""".split() + flow_controls.NAMES + accumulator.CONTROLS
 CONTROLS += extended.CONTROLS + tuple_cases.CONTROLS + mutable_cases.CONTROLS + control_cases.CONTROLS
 CONTROLS += projection_cases.CONTROLS + linear_cases.CONTROLS + dynamic_cases.CONTROLS
-CONTROLS += array_cases.CONTROLS + cross_cases.CONTROLS + multi_cases.CONTROLS
+CONTROLS += array_cases.CONTROLS + cross_cases.CONTROLS + multi_cases.CONTROLS + chain_cases.CONTROLS
 GENERATED = [*extended.MODULES, *tuple_cases.MODULES, *mutable_cases.MODULES, *control_cases.MODULES]
 GENERATED += projection_cases.MODULES + linear_cases.MODULES + dynamic_cases.MODULES
-GENERATED += array_cases.MODULES + cross_cases.MODULES + multi_cases.MODULES
+GENERATED += array_cases.MODULES + cross_cases.MODULES + multi_cases.MODULES + chain_cases.MODULES
 
 
 def replay(directory, name):
