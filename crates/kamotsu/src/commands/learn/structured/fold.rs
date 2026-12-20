@@ -1,6 +1,7 @@
 //! Learn one bottom-up rule on borrowed linked records or binary trees.
 //! Query the teacher on each subtree. Verify the composed predictions using
 //! real recursive calls from the generated preview, independently of training.
+mod vector;
 use super::super::{
     dynamic,
     numeric::{mark_columns, parameters},
@@ -15,7 +16,8 @@ use makoto_learn::{
 use std::{collections::BTreeSet, fmt::Write};
 
 pub(super) fn accepts(p: &Program, id: FnId) -> bool {
-    matches!(p.func(id).ret,Ty::Int(i) if i.bits()<=32)
+    (matches!(p.func(id).ret,Ty::Int(i) if i.bits()<=32)
+        || OutputLayout::tree(p, p.func(id)).is_some())
         && layout(p, id).is_some_and(|l| l.root == Root::Direct)
 }
 
@@ -64,7 +66,7 @@ struct Forest {
 }
 
 impl Forest {
-    fn visit(&mut self, layout: &Layout, value: &Value) -> Result<usize, String> {
+    fn visit(&mut self, layout: &Layout, value: &Value, query: bool) -> Result<usize, String> {
         let Value::Struct(_, fields) = value else {
             return Err("expected a record".into());
         };
@@ -78,7 +80,7 @@ impl Forest {
                         let Value::Box(record) = boxed.as_ref() else {
                             unreachable!()
                         };
-                        Some(self.visit(layout, record)?)
+                        Some(self.visit(layout, record, query)?)
                     }
                     Value::Option(None) => None,
                     _ => unreachable!(),
@@ -94,12 +96,16 @@ impl Forest {
         }
         // Bound the total materialized subtree volume, not the learned depth.
         let index = self.nodes.len();
-        self.work += index + 1 - start;
+        if query {
+            self.work += index + 1 - start;
+        }
         if index >= 8192 || self.work > 131072 {
             return Err("fold training exceeds 8192 nodes or 131072 subtree visits".into());
         }
         self.nodes.push(Node { payload, children });
-        self.queries.push(vec![value.clone()]);
+        if query {
+            self.queries.push(vec![value.clone()]);
+        }
         Ok(index)
     }
 }
@@ -142,35 +148,109 @@ pub(super) fn train(t: &Training<'_>) -> Result<Structured, String> {
     };
     let layout = layout(t.program, t.teacher).ok_or("expected a recursive record")?;
     let (names, bounds) = schema(&layout, t.output)?;
+    let output = OutputLayout::tree(t.program, t.program.func(t.teacher));
+    let per_node = output.is_some_and(|o| o.rows.is_some());
     let mut forest = Forest::default();
     let mut args = vec![];
     for (i, item) in items.iter().enumerate() {
         let value = layout
             .fold_input(item)
             .map_err(|e| format!("tree row {i}: {e}"))?;
-        let root = forest.visit(&layout, &value)?;
+        let root = forest.visit(&layout, &value, !per_node)?;
         forest.roots.push(root);
         args.push(vec![value]);
     }
-    let mut fit = Structured::new(t, args, dynamic::input_digest(&items))?;
+    let mut fit = Structured::new_with_output(t, args, dynamic::input_digest(&items), output)?;
+    if let Some(out) = output {
+        vector::multi(t, &layout, &forest, out, &mut fit)?;
+        return Ok(fit);
+    }
     let (labels, steps) = observe(t.program, t.teacher, &forest.queries)?;
-    let rules = fold::fit(&forest.nodes, &labels, &bounds, t.output, t.config)?;
-    for rule in rules {
-        let mut used = vec![false; names.len()];
-        mark_columns(&rule.model, &mut used);
-        let Some((body, helper)) = emit(t, &layout, &rule.model, &bounds, &used) else {
-            continue;
-        };
-        let predictions = forest.roots.iter().map(|&i| rule.predictions[i]).collect();
-        let params = json!({"architecture":if t.structure==Structure::Fold{"fold"}else{"auto"},
-            "family":"fold","encoder":"postorder","features":names,
+    // Scalar rules count both a result and a presence bit per link
+    // against the feature budget. Vector folds take child states separately.
+    if t.hidden.scalar() && bounds.len() <= 16 {
+        let rules = fold::fit(&forest.nodes, &labels, &bounds, t.output, t.config)?;
+        for rule in rules {
+            let mut used = vec![false; names.len()];
+            mark_columns(&rule.model, &mut used);
+            let Some((body, helper)) = emit(t, &layout, &rule.model, &bounds, &used) else {
+                continue;
+            };
+            let predictions = forest.roots.iter().map(|&i| rule.predictions[i]).collect();
+            let params = json!({"architecture":if t.structure==Structure::Fold{"fold"}else{"auto"},
+            "family":"fold","encoder":"postorder","features":names,"hidden_width":1,
             "active_features":names.iter().zip(used).filter_map(|(k,b)|b.then_some(k)).collect::<Vec<_>>(),
             "rule_family":rule.architecture.name(),"rule":parameters(&rule.model),
             "training_nodes":labels.len(),"subtree_teacher_steps":steps,
             "subtree_max_error":rule.predictions.iter().zip(&labels).map(|(a,b)|a.abs_diff(*b)).max()});
-        fit.propose(params, rule.capacity, predictions, body, helper, None)?;
+            let alternative = short_circuit(t, &layout, &rule.model, &body);
+            fit.propose(
+                params,
+                rule.capacity,
+                predictions,
+                body,
+                helper,
+                alternative,
+            )?;
+        }
+    } else if matches!(t.hidden, HiddenWidth::Fixed(1)) {
+        return Err("scalar tree folds support at most 16 features including child results and presence bits".into());
+    }
+    let fields = layout.fields.len() - layout.links.len();
+    if t.program.func(t.teacher).ret == Ty::Int(IntTy::U8) && (1..=16).contains(&fields) {
+        vector::propose(t, &layout, &forest, &labels, steps, &mut fit)?;
+    } else if !t.hidden.scalar() || bounds.len() > 16 {
+        return Err("vector tree folds need 1..=16 payload fields and a u8 result".into());
     }
     Ok(fit)
+}
+
+// A nonnegative additive fold cannot decrease a saturated payload. Only
+// skip the root's children when every other term is nonnegative over its
+// entire type. Keep the original implementation for native comparison.
+fn short_circuit(
+    t: &Training<'_>,
+    layout: &Layout,
+    model: &Model,
+    body: &str,
+) -> Option<(&'static str, String)> {
+    let Model::Affine { linear, divisor: 1 } = model else {
+        return None;
+    };
+    if t.output.min != 0 || linear.bias < 0 || linear.weights.iter().any(|&w| w < 0) {
+        return None;
+    }
+    let fields = layout
+        .fields
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !layout.links.contains(i))
+        .map(|(_, f)| f)
+        .collect::<Vec<_>>();
+    if fields
+        .iter()
+        .any(|(_, ty)| matches!(ty,Ty::Int(i) if (*i).min()<0))
+    {
+        return None;
+    }
+    let ty = &t.program.func(t.teacher).ret;
+    let index = fields
+        .iter()
+        .enumerate()
+        .position(|(i, (_, x))| x == ty && linear.weights[i] > 0)?;
+    if !linear.weights[fields.len()..fields.len() + layout.links.len()]
+        .iter()
+        .any(|&w| w > 0)
+    {
+        return None;
+    }
+    let arg = t.args[0];
+    let field = &fields[index].0;
+    let max = t.output.max;
+    Some((
+        "saturated-root",
+        format!("if {arg}.{field} == {max} {{ return {max}; }} {body}"),
+    ))
 }
 
 // The wrapper inlines one step, exposing the root's fields to its sealed

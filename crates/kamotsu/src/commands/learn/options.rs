@@ -21,12 +21,15 @@ pub(super) enum HiddenWidth {
 pub(super) enum Task {
     Approx {
         structure: Structure,
+        learned_length: bool,
+        core_identity: bool,
         hops: Option<usize>,
         hidden: HiddenWidth,
         max_error: u32,
         architecture: Option<Architecture>,
         objective: Objective,
         sampling: Sampling,
+        probes: Option<usize>,
     },
     Lookup(PathBuf),
 }
@@ -45,9 +48,10 @@ pub struct Options {
     pub(super) task: Task,
     pub(super) out: Option<PathBuf>,
     pub(super) native: bool,
+    pub(super) equivalence: Option<PathBuf>,
 }
 
-fn qualified(text: &str) -> Result<QName, String> {
+pub(super) fn qualified(text: &str) -> Result<QName, String> {
     let ident = |s: &str| {
         !s.is_empty()
             && !s.as_bytes()[0].is_ascii_digit()
@@ -56,6 +60,77 @@ fn qualified(text: &str) -> Result<QName, String> {
     match text.split_once("::") {
         Some((m, f)) if ident(m) && ident(f) => Ok(QName::new(m, f)),
         _ => Err(format!("expected MODULE::FN, got `{text}`")),
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Minimize {
+    pub item: QName,
+    pub probes: usize,
+    pub at_most: Option<num_bigint::BigInt>,
+    pub inputs: Option<PathBuf>,
+    pub bounds: Option<Vec<[serde_json::Value; 2]>>,
+}
+
+impl Minimize {
+    pub fn parse(args: &[String]) -> Result<Self, String> {
+        let (mut item, mut probes, mut at_most, mut inputs) = (None, None, None, None);
+        let mut minimize = false;
+        let mut bounds = None;
+        let mut it = args.iter().map(String::as_str);
+        while let Some(flag) = it.next() {
+            let mut value = || {
+                it.next()
+                    .filter(|v| !v.is_empty() && !v.starts_with("--"))
+                    .ok_or_else(|| format!("expected a value after `{flag}`"))
+            };
+            match flag {
+                "--minimize" if !minimize => minimize = true,
+                "--item" if item.is_none() => item = Some(qualified(value()?)?),
+                "--inputs" if inputs.is_none() && bounds.is_none() => {
+                    inputs = Some(value()?.into())
+                }
+                "--bounds" if bounds.is_none() && inputs.is_none() => {
+                    bounds = Some(
+                        serde_json::from_str(value()?)
+                            .map_err(|_| "--bounds expects a JSON array of [min, max] pairs")?,
+                    );
+                }
+                "--probes" if probes.is_none() => {
+                    probes = Some(
+                        value()?
+                            .parse::<usize>()
+                            .ok()
+                            .filter(|n| (1..=1024).contains(n))
+                            .ok_or("--minimize --probes takes 1..=1024")?,
+                    );
+                }
+                "--at-most" if at_most.is_none() => {
+                    let s = value()?;
+                    at_most = Some(
+                        s.parse::<i128>()
+                            .map(num_bigint::BigInt::from)
+                            .or_else(|_| s.parse::<u128>().map(num_bigint::BigInt::from))
+                            .map_err(|_| "--at-most takes a Makoto integer in decimal")?,
+                    );
+                }
+                _ => {
+                    return Err(format!(
+                        "unexpected or repeated minimization option `{flag}`"
+                    ))
+                }
+            }
+        }
+        if !minimize {
+            return Err("expected --minimize".into());
+        }
+        Ok(Self {
+            item: item.ok_or("--minimize requires --item MODULE::FN")?,
+            probes: probes.unwrap_or(64),
+            at_most,
+            inputs,
+            bounds,
+        })
     }
 }
 
@@ -70,9 +145,12 @@ impl Options {
         let mut hops = None;
         let mut hidden = None;
         let mut sampling = None;
+        let mut probes = None;
         let mut out = None;
         let mut optimize = None;
         let mut native = None;
+        let mut learned_length = None;
+        let mut equivalence = None;
         let mut it = args.iter().map(String::as_str);
         while let Some(flag) = it.next() {
             let value = it
@@ -101,6 +179,16 @@ impl Options {
                 }
                 "--inputs" if sampling.is_none() => {
                     sampling = Some(Sampling::Provided(value.into()))
+                }
+                "--probes" if probes.is_none() => {
+                    use makoto_learn::geometry::MAX_PROBES;
+                    probes = Some(
+                        value
+                            .parse::<usize>()
+                            .ok()
+                            .filter(|n| (2..=MAX_PROBES).contains(n))
+                            .ok_or_else(|| format!("--probes takes 2..={MAX_PROBES}"))?,
+                    );
                 }
                 "--hops" if hops.is_none() => {
                     hops = Some(
@@ -142,14 +230,21 @@ impl Options {
                         continue;
                     }
                     architecture = Some(
-                        [Auto, Constant, Affine, Tree, Relu, Deep, Scale]
+                        [Auto, Constant, Affine, Tree, Relu, Deep, Scale, Geometry, Conic]
                             .into_iter()
                             .find(|a| a.name() == value)
                             .ok_or(
-                                "--architecture takes auto, constant, affine, tree, relu, deep, scale, gnn or fold",
+                                "--architecture takes auto, constant, affine, tree, relu, deep, scale, geometry, conic, gnn or fold",
                             )?,
                     );
                 }
+                "--output-length" if learned_length.is_none() => {
+                    if value != "learned" {
+                        return Err("--output-length takes learned".into());
+                    }
+                    learned_length = Some(true);
+                }
+                "--prove-equivalent" if equivalence.is_none() => equivalence = Some(value.into()),
                 "--selection" if native.is_none() => {
                     native = Some(match value {
                         "native" => true,
@@ -177,10 +272,28 @@ impl Options {
             return Err("--selection native requires the latency objective".into());
         }
         if (hops.is_some() || hidden.is_some())
-            && (structure == Structure::Fold
+            && ((structure == Structure::Fold && hops.is_some())
                 || !matches!(architecture, None | Some(Architecture::Auto)))
         {
-            return Err("--hops and --hidden-width require --architecture gnn or auto".into());
+            return Err("--hops requires gnn or auto, --hidden-width also accepts fold".into());
+        }
+        if probes.is_some()
+            && (keys.is_some()
+                || structure != Structure::Auto
+                || hops.is_some()
+                || hidden.is_some())
+        {
+            return Err("--probes supports numeric models and fixed feature encoders only".into());
+        }
+        if learned_length.is_some()
+            && (probes.is_some()
+                || keys.is_some()
+                || !matches!(architecture, None | Some(Architecture::Auto)))
+        {
+            return Err("--output-length learned requires a graph or tree vector model".into());
+        }
+        if equivalence.is_some() && limit != Some(0) {
+            return Err("--prove-equivalent requires --max-error 0".into());
         }
         let task = if let Some(path) = keys {
             if objective != Objective::Latency
@@ -196,12 +309,15 @@ impl Options {
         } else {
             Task::Approx {
                 structure,
+                learned_length: learned_length.unwrap_or(false),
+                core_identity: equivalence.as_deref() == Some(std::path::Path::new("all")),
                 hops,
                 hidden: hidden.unwrap_or(HiddenWidth::Adaptive),
                 max_error: limit.ok_or("learn requires --max-error N or --keys FILE")?,
                 architecture,
                 objective,
                 sampling: sampling.unwrap_or(Sampling::Exhaustive),
+                probes,
             }
         };
         Ok(Self {
@@ -209,6 +325,7 @@ impl Options {
             target: target.ok_or("learn requires --as MODULE::FN")?,
             task,
             native,
+            equivalence,
             out,
         })
     }
@@ -238,10 +355,15 @@ mod tests {
             "--max-error 4294967296",
             "--max-error 1 --architecture bad",
             "--max-error 1 --hops 0",
+            "--max-error 1 --prove-equivalent domain.json",
+            "--max-error 0 --prove-equivalent a --prove-equivalent b",
+            "--max-error 0 --output-length unknown",
+            "--max-error 0 --output-length learned --output-length learned",
+            "--max-error 0 --output-length learned --architecture affine",
+            "--keys file --output-length learned",
             "--max-error 1 --hidden-width 0",
             "--max-error 1 --hidden-width 5",
             "--max-error 1 --hidden-width 2 --hidden-width auto",
-            "--max-error 1 --architecture fold --hidden-width 1",
             "--max-error 1 --architecture deep --hidden-width auto",
             "--keys file --hidden-width 2",
             "--max-error 1 --hops 9",
@@ -252,6 +374,14 @@ mod tests {
             "--max-error 1 --samples 1",
             "--max-error 1 --samples 65537",
             "--max-error 1 --samples 64 --inputs file",
+            "--max-error 1 --probes 1",
+            "--max-error 1 --probes 257",
+            "--max-error 1 --probes 8 --probes 8",
+            "--max-error 1 --probes 8 --architecture gnn",
+            "--max-error 1 --probes 8 --architecture fold",
+            "--max-error 1 --probes 8 --hops 1",
+            "--max-error 1 --probes 8 --hidden-width auto",
+            "--keys data --probes 8",
             "--keys file --architecture affine",
             "--max-error 1 --keys data",
             "--keys data --keys other",
@@ -273,12 +403,15 @@ mod tests {
             p.task,
             Task::Approx {
                 structure: Structure::Auto,
+                learned_length: false,
+                core_identity: false,
                 hops: None,
                 hidden: HiddenWidth::Adaptive,
                 max_error: 0,
                 architecture: None,
                 objective: Objective::Latency,
-                sampling: Sampling::Exhaustive
+                sampling: Sampling::Exhaustive,
+                probes: None,
             }
         );
         assert_eq!(p.out.unwrap(), PathBuf::from("result"));

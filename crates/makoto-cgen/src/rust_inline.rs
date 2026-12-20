@@ -1,9 +1,16 @@
 //! Inlinable release definitions from the same verified Core as the C library.
 //! Unsupported definitions have no entry. Consumers retain the C exports.
-use super::{lexicographic, public_functions, public_symbol, Code};
+use super::{bit_width, checked_add, lexicographic, public_functions, public_symbol, Code};
 use crate::Mode;
 use makoto_core::*;
 use std::collections::{BTreeMap, BTreeSet};
+
+#[path = "saturating.rs"]
+mod saturating;
+#[path = "scalar_order.rs"]
+mod scalar_order;
+#[path = "zero_product.rs"]
+mod zero_product;
 
 pub(crate) fn definitions(
     program: &Program,
@@ -70,6 +77,7 @@ fn definition(program: &Program, f: &Func, name: &str) -> Option<String> {
         ..Code::default()
     };
     function(
+        program,
         f,
         &format!("pub fn {name}"),
         &mut code,
@@ -87,6 +95,7 @@ fn definition(program: &Program, f: &Func, name: &str) -> Option<String> {
             ..Code::default()
         };
         function(
+            program,
             &program.fns[id],
             &format!("fn helper{id}"),
             &mut code,
@@ -102,6 +111,7 @@ fn definition(program: &Program, f: &Func, name: &str) -> Option<String> {
 }
 
 fn function(
+    program: &Program,
     f: &Func,
     signature: &str,
     code: &mut Code,
@@ -131,14 +141,34 @@ fn function(
         parameters.join(", "),
         scalar(&f.ret)?
     ));
-    if let Some([a, b]) = lexicographic::recognize(f, body) {
+    if checked_add::recognize(f, body).is_some() {
+        checked_add::emit_rust(output);
+    } else if let Some(scale) = super::checked_scale::recognize(f, body) {
+        scale.emit_rust(output);
+    } else if bit_width::recognize(f, body) {
+        output.line(format!(
+            "({}::BITS - v0.leading_zeros()) as {}",
+            scalar(&f.ret)?,
+            scalar(&f.ret)?
+        ));
+    } else if let Some(order) = scalar_order::recognize(f, body) {
+        order.emit(output);
+    } else if let Some(method) = saturating::recognize(f, body) {
+        output.line(format!("v0.{method}(v1)"));
+    } else if let Some([a, b]) = lexicographic::recognize(f, body) {
         // Rust slice order has the same semantics. Ordering has signed discriminants -1, 0 and 1.
         output.line(format!("(v{}.cmp(v{}) as i8 + 1) as u8", a.0, b.0));
     } else {
         for (i, local) in f.locals.iter().enumerate().skip(f.params.len()) {
             output.line(format!("let mut v{i}: {};", local_type(&local.ty)?));
         }
-        Body(f, pending).block(output, body)?;
+        let mut emitter = Body(f, pending);
+        if let Some((prefix, minimum)) = scalar_order::minimum(f, body) {
+            emitter.block(output, prefix)?;
+            minimum.emit(output);
+        } else {
+            emitter.block(output, zero_product::without_guard(program, f, body))?;
+        }
     }
     Some(())
 }

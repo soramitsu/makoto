@@ -6742,6 +6742,77 @@ The scalar versions with alternating byte buffers replayed 400/400 for
 walks and 644/644 for the eight-hop relay with attributes. Both variants
 use the original contracts.
 
+The [graph output examples](../examples/learn-outputs/README.md)
+replayed 325/325 obligations for the two-byte root result, 186/186
+for the record of two per-node arrays and 136/136 for a single array.
+The [tree with two hidden totals](../examples/learn-hidden-fold/README.md)
+replayed 85/85 at width two and 115/115 at width four. All five
+implementations used zero assumptions. These counts cover the contracts.
+Separate native checks compare every output against independent
+calculations on 640 graphs and 272 trees.
+
+The [variable-length graph examples](../examples/learn-variable-graph/README.md)
+replayed 241/241 obligations for two bytes per vertex and 127/127 for
+one byte. The [tree output examples](../examples/learn-tree-outputs/README.md)
+replayed 146/146 for the root pair, 134/134 for a score at each node and
+133/133 for pairs in postorder. All five used zero assumptions. The
+contracts leave agreement with the teacher on arbitrary inputs open.
+Independent native checks covered 640 graph cases, 19 graph fallback
+cases and 270 tree cases across the five fits. All 15 tree workloads
+ran on a 64 KiB worker stack, including depth 262,144. Native selection
+checked the length and live bytes of owned results and released them
+between passes.
+
+With the [benchmark setup](learn.md#run-the-native-benchmarks), reproduce
+the output checks and inspect the paired timings with these commands.
+
+```sh
+cargo test --release --locked --offline -p kamotsu --test learn owned_outputs
+for suite in learn-tree-outputs learn-variable-graph; do
+    python3 -B "examples/$suite/benchmark.py" \
+        --kamotsu "$tools/kamotsu" --makotoc "$tools/makotoc" \
+        --report "$out/$suite.json" || break
+done
+```
+
+The [graph filter](../examples/learn-length-graph/README.md) and
+[tree expansion](../examples/learn-length-tree/README.md) learn a
+feature threshold and two emission counts. The optimized packages
+replayed 94/94 and 62/62 contract obligations respectively. A separate
+finite comparison executed both checked functions on all 728 graphs
+and 356 ordered trees in the declared domains. Of these, 725 graphs and
+354 trees were absent from training. The checker compared length, order
+and 3,100 output bytes, assuming successful allocation.
+
+With `--prove-equivalent all`, the same fits replayed 64/64 and 62/62
+contract obligations. All four packages used zero assumptions in the
+native contract ledger. Both all-input checks rejected the allocation
+optimizations. The standard candidates matched the teacher's complete
+canonical executable Core, 11,810 bytes for the graph and 15,996 for the
+tree. The comparison includes calls, back edges and allocation operations.
+It covers the same allocation outcomes. Equivalence of different Core
+programs on unbounded domains and end-to-end machine-code refinement
+remain open. These checks run in the learner and do not change the
+native proof profile or its kernel.
+
+With the [benchmark setup](learn.md#try-an-example), reproduce both
+modes and the refusal tests. Each driver also runs
+`learn --check-equivalence` on the generated package, checks native
+examples and measures the selected implementation. Both modes passed
+288 independent graph cases, seven fallback cases and 92 tree cases
+including 524,288 output rows on a 64 KiB worker stack.
+
+```sh
+cargo test --release --locked --offline -p kamotsu --lib commands::learn::equivalence
+cargo test --release --locked --offline -p kamotsu --test learn independent
+for suite in learn-length-graph learn-length-tree; do
+    python3 -B "examples/$suite/benchmark.py" --kamotsu "$tools/kamotsu" \
+        --makotoc "$tools/makotoc" --report "$out/$suite.json" || break
+    python3 -B "examples/$suite/benchmark.py" --all-inputs --kamotsu "$tools/kamotsu" \
+        --makotoc "$tools/makotoc" --report "$out/$suite-all.json" || break
+done
+```
+
 The interpreter now borrows projected children, checks nested input
 shapes iteratively and resumes eligible direct child calls from saved
 scalar locals. Statement accounting, explicit call limits and dynamic

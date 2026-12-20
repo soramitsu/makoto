@@ -1,9 +1,9 @@
 //! Native lowering for total scalar folds over borrowed records.
 //!
 //! A self-call saves its live continuation and jumps back to the entry.
-//! Each suspended record is a pointer into the shared input tree. Scalar
-//! locals cannot point into the frame array, so growing it cannot invalidate
-//! a loan. The same Core statements run in the same order in both modes.
+//! Each suspended record is a pointer into the shared input tree. An optional
+//! output vector is reborrowed unchanged across calls. Only the descriptor
+//! pointer survives a push, never a pointer into reallocatable data.
 use super::{Code, GenResult, Layout};
 use makoto_core::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,37 +15,56 @@ pub(super) struct Plan {
 }
 
 impl Plan {
-    pub(super) fn analyze(id: FnId, f: &Func, body: &[Stmt]) -> Option<Self> {
-        let [record, fuel] = f.params.as_slice() else {
+    pub(super) fn analyze(p: &Program, id: FnId, f: &Func, body: &[Stmt]) -> Option<Self> {
+        let [record, fuel, tail @ ..] = f.params.as_slice() else {
             return None;
+        };
+        let stream = match tail {
+            [] => false,
+            [out]
+                if out.local == LocalId(2)
+                    && out.mode == ParamMode::RefMut
+                    && matches!(&f.locals.get(2)?.ty, Ty::Vec(t) if byte_row(t)) =>
+            {
+                true
+            }
+            _ => return None,
         };
         if !matches!(f.ret, Ty::Int(_) | Ty::Bool)
             || f.partial
             || f.decreases.is_empty()
-            || !f.effects.is_empty()
+            || !(f.effects.is_empty() || stream && f.effects == [Effect::Alloc])
             || record.mode != ParamMode::Ref
             || record.local != LocalId(0)
             || fuel.mode != ParamMode::Value
             || fuel.local != LocalId(1)
             || !matches!(f.locals.first()?.ty, Ty::Struct(_))
             || f.locals.get(1)?.ty != Ty::Int(IntTy::U64)
-            || f.locals
-                .iter()
-                .skip(2)
-                .any(|local| !local.ghost && !matches!(local.ty, Ty::Int(_) | Ty::Bool))
+            || !f.locals.iter().skip(f.params.len()).all(|local| {
+                local.ghost
+                    || matches!(local.ty, Ty::Int(_) | Ty::Bool)
+                    || stream && byte_row(&local.ty)
+            })
         {
             return None;
         }
         let mut plan = Self {
             resumes: BTreeMap::new(),
         };
-        plan.scan(id, body, Live::new())?;
+        plan.scan(p, id, stream, body, Live::new())?;
         (!plan.resumes.is_empty()).then_some(plan)
     }
 
     // Backwards liveness over a loop-free body. Record the live set after
     // the call, excluding its destination. The result arrives on resumption.
-    fn scan(&mut self, id: FnId, body: &[Stmt], mut live: Live) -> Option<Live> {
+    fn scan(
+        &mut self,
+        p: &Program,
+        id: FnId,
+        stream: bool,
+        body: &[Stmt],
+        mut live: Live,
+    ) -> Option<Live> {
         for s in body.iter().rev() {
             match &s.kind {
                 StmtKind::Let { dst, .. } => {
@@ -57,14 +76,14 @@ impl Plan {
                     else_block,
                     ..
                 } => {
-                    let mut left = self.scan(id, then_block, live.clone())?;
-                    left.extend(self.scan(id, else_block, live)?);
+                    let mut left = self.scan(p, id, stream, then_block, live.clone())?;
+                    left.extend(self.scan(p, id, stream, else_block, live)?);
                     live = left;
                 }
                 StmtKind::Switch { arms, .. } => {
                     let mut all = Live::new();
                     for arm in arms {
-                        all.extend(self.scan(id, &arm.body, live.clone())?);
+                        all.extend(self.scan(p, id, stream, &arm.body, live.clone())?);
                     }
                     live = all;
                 }
@@ -74,9 +93,18 @@ impl Plan {
                     args,
                     ..
                 } if *target == id => {
-                    let [Arg::Shared(place), Arg::Value(_)] = args.as_slice() else {
+                    let [Arg::Shared(place), Arg::Value(_), tail @ ..] = args.as_slice() else {
                         return None;
                     };
+                    if stream {
+                        if !matches!(tail, [Arg::Mut(out)] if output_slot(out)) {
+                            return None;
+                        }
+                        // All frames use exactly the same output pointer.
+                        live.remove(&LocalId(2));
+                    } else if !tail.is_empty() {
+                        return None;
+                    }
                     if place.local != LocalId(0)
                         || !matches!(
                             place.proj.as_slice(),
@@ -93,6 +121,22 @@ impl Plan {
                     live.remove(dst);
                     if self.resumes.insert(s.site, live.clone()).is_some() {
                         return None;
+                    }
+                }
+                StmtKind::Call {
+                    dst,
+                    callee: Callee::Fn(target),
+                    args,
+                    ..
+                } if stream
+                    && matches!(args.as_slice(), [Arg::Mut(out), Arg::Value(_)] if output_slot(out))
+                    && matches!(
+                        p.func(*target).intrinsic,
+                        Some(Intrinsic::Heap(HeapOp::VecTryReserve | HeapOp::VecPush))
+                    ) =>
+                {
+                    if let Some(slot) = dst {
+                        live.remove(slot);
                     }
                 }
                 StmtKind::VariantCheck { .. } | StmtKind::Ghost(_) => {}
@@ -177,4 +221,12 @@ impl Plan {
         code.line("default: exit(EXIT_FAILURE);");
         code.end();
     }
+}
+
+fn byte_row(ty: &Ty) -> bool {
+    *ty == Ty::Int(IntTy::U8) || matches!(ty, Ty::Array(t, 1..=8) if **t == Ty::Int(IntTy::U8))
+}
+
+fn output_slot(place: &Place) -> bool {
+    place.local == LocalId(2) && place.proj.is_empty()
 }

@@ -1,6 +1,12 @@
 //! Statement-oriented translation of the executable portion of Core.
 #[path = "boolean.rs"]
 mod boolean;
+#[path = "checked_add.rs"]
+mod checked_add;
+#[path = "checked_scale.rs"]
+mod checked_scale;
+#[path = "bit_width.rs"]
+mod bit_width;
 #[path = "integer_count.rs"]
 mod integer_count;
 pub(crate) use integer_count::is_grouped_count;
@@ -374,6 +380,23 @@ pub(super) fn translation_unit_inner(
             .body
             .as_ref()
             .ok_or_else(|| bad_core(func.span, "missing function body"))?;
+        if library.is_some() && mode == Mode::Release && route.is_none() && count == 0 && !projected {
+            if let Some(ty) = checked_add::recognize(func, body) {
+                checked_add::emit_c(&mut code, ty);
+                code.end();
+                continue;
+            }
+            if let Some(scale) = checked_scale::recognize(func, body) {
+                scale.emit_c(&mut code);
+                code.end();
+                continue;
+            }
+            if bit_width::recognize(func, body) {
+                bit_width::emit_c(&mut code);
+                code.end();
+                continue;
+            }
+        }
         // Hosted libraries have C11 memcmp. The standalone recipes have their
         // own fixed import sets, and checked builds keep the original sites.
         if library.is_some() && mode == Mode::Release && !profile_02
@@ -449,7 +472,7 @@ pub(super) fn translation_unit_inner(
             }
         }
         let fold = if profile_02 && route.is_none() && count == 0 && !projected {
-            fold_stack::Plan::analyze(id, func, body)
+            fold_stack::Plan::analyze(program, id, func, body)
         } else {
             None
         };

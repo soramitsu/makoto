@@ -17,7 +17,7 @@ U8, SIZE, PTR = c.c_uint8, c.c_size_t, c.c_void_p
 FLAGS = ["-std=c11", "-O3", "-pthread", "-fPIC", "-dynamiclib" if sys.platform == "darwin" else "-shared"]
 
 
-def compile_library(makotoc, package):
+def compile_library(makotoc, package, two_readings=False):
     # A record with Box fields cannot cross the public C ABI. Attach a
     # private driver to the same checked translation unit as the functions.
     core = json.loads(subprocess.check_output([makotoc, "emit-core", package]))
@@ -27,15 +27,17 @@ def compile_library(makotoc, package):
              if t.get("Struct", {}).get("name") == {"module": "tree", "name": "Tree"}]
     fields = core["types"][node]["Struct"]["fields"]
     link = {"Option": {"Box": {"Struct": node}}}
-    if [(f["name"], f["ty"]) for f in fields] != [
-        ("value", {"Int": "U8"}), ("left", link), ("right", link)
-    ]:
+    readings = ["supply", "demand"] if two_readings else ["value"]
+    layout = [(name, {"Int": "U8"}) for name in readings] + [("left", link), ("right", link)]
+    if [(f["name"], f["ty"]) for f in fields] != layout:
         raise ValueError("unexpected tree layout")
     generated = subprocess.check_output([makotoc, "emit-c", "--release", package])
-    if generated.count(b"mk_descend:") != 2:
+    if generated.count(b"mk_descend:") != (3 if two_readings else 2):
         raise ValueError("expected stack-safe lowering for the teacher and learned fold")
     bridge = (f"\n#define TREE mk_s{node}\n#define TEACHER mk_fn{ids['score']}\n"
               f"#define PREVIEW mk_fn{ids['preview']}\n").encode()
+    if two_readings:
+        bridge += b"#define TWO_READINGS\n"
     output = package.parent / ("fold.dylib" if sys.platform == "darwin" else "fold.so")
     subprocess.run(["clang", *FLAGS, "-x", "c", "-", "-o", output],
                    input=generated + bridge + (HERE / "bench.c").read_bytes(), check=True)

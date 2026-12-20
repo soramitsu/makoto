@@ -64,6 +64,47 @@ For custom applications, add `--device-function` in both passes. Use the `entry`
 
 The standalone compiler checks the Core, item, ABI, variant set, baseline, sample structure and agreement of recorded digests. It always emits its own code. It cannot authenticate timings or identify the target GPU offline. The driver checks workload and device identities and verifies actual output. Keep profiles with the build that produced them. Retrain after a change in workload, compiler, bindings or hardware.
 
+## Tuning a kernel with a fixed launch size
+
+Use [launch.train](../tools/metal/launch.py) after applying a device-function profile and binding the generated function into its caller. The adapter supplies the final Metal translation unit. The tuner generates a family of per-entry threadgroup limits, compiles them, and returns the fastest measured source and library. It always includes the unmodified build. Other entry points keep their original code.
+
+```python
+from tools.metal import launch
+
+text, library, report = launch.train(
+    metal_source, "my_kernel", device, width=128, grid=items,
+    build=compile_kernel, measure=measure_sweeps, fine=True,
+)
+print(report["winner"], report["medians_ns"])
+```
+
+Use the thread count for `grid`, including any adjustment for items per thread. Keep the actual one-dimensional dispatch width fixed across the entire measurement. A label such as `max512` gives Metal a compile-time ceiling of 512. The example still dispatches at 128. Apple describes [how the ceiling can affect resource use](https://developer.apple.com/videos/play/tech-talks/10580/). Measure occupancy with [GPU counters](https://developer.apple.com/documentation/xcode/finding-your-metal-apps-gpu-occupancy) if needed. The pipeline limit alone cannot tell you how many threads are active.
+
+* `compile_kernel(name, text)` writes a separate library for each name and returns its path and the dictionary from `autotune.probe(runner, library, entry)`. Use a plain `kernel void my_kernel(` declaration starting in column one. The tuner rejects existing threadgroup size attributes.
+* `measure_sweeps(libraries)` receives all library paths by name. Return an ordered dictionary per sweep mapping each name to a pair of positive integer nanoseconds and a nonempty digest of the validated output. Compare the output with an independent reference. Use matched inputs within each sweep, shuffle the order, then reverse it for the next sweep. Include at least two pairs. Keep compilation and validation outside the timed interval.
+* The default step between ceilings is the launch width. Set `fine=True` to use the device SIMD width instead. To confirm a shorter list on fresh data pass, for example, `shortlist=["max512", "max736"]` with `fine=True`. The baseline wins exact ties.
+* Opt in to `exact=True` only with a Metal toolchain supporting `required_threads_per_threadgroup`. The tuner omits this build for grids with a partial last group. A selected fixed-size pipeline must keep that exact threadgroup shape and use full groups on later launches too.
+
+### Selecting by device code and paired timings
+
+Use [pressure.train](../tools/metal/pressure.py) when many threadgroup limits compile to the same instructions. This optional step works on the final Metal translation unit. It keeps the actual launch fixed and chooses the compiler limit independently. It accepts the same build and measurement callbacks as `launch.train`.
+
+```python
+from tools.metal import pressure
+
+text, library, report = pressure.train(
+    metal_source, "my_kernel", device, width=128, grid=items,
+    build=compile_kernel, measure=measure_sweeps, fine=True,
+)
+print(report["groups"], report["pair_wins"], report["winner"])
+```
+
+1. On the target Mac, [archive.mm](../tools/metal/archive.mm) compiles one entry per [Metal binary archive](https://developer.apple.com/documentation/metal/metal-binary-archives) and requires a cache hit when reloading it. [native.inspect](../tools/metal/native.py) checks the pipeline and fingerprints the entire executable text, including the prologue. It uses the command-line tools from Xcode. No disassembler is needed.
+2. The tuner groups builds by executable text, entry offset, SIMD width and static threadgroup allocation. It measures the first member of each group, preferring the unannotated baseline. If all builds match, it also times the ceiling at the actual launch width. This is a screening heuristic. Resource metadata and performance can still vary within a group. Only a timed, output-checked library can win.
+3. Each adjacent pair of sweeps must use reverse order. A challenger must beat the baseline on summed time in at least three quarters of the pairs. The lowest median among qualifying builds and the baseline wins, with ties favoring the baseline. This stability rule is a selection heuristic. Check throughput on fresh inputs before deployment.
+
+The pass is opt-in and builds every variant. It saves timing work when compilers emit duplicate programs. It requires a single native Apple GPU slice and a recognizable compute entry. An unsupported archive or changed library stops the pass. Use `launch.train` for other targets or to measure the full list. To reuse trusted records from the same system and toolchain, pass `inspect(library, entry, pipeline)` returning the complete `native.inspect` record. Refresh after changing hardware, OS, compiler, library, launch or workload.
+
 ## Scheduling independent arithmetic
 
 Add `--schedule-arithmetic` to both profiling passes or to the Python profile driver. Device-function callers pass `schedule_arithmetic=True` to `pgo.emit` and `pgo.apply`. This mode keeps the ordinary baseline and the default rotation lowering. It explores two scheduling choices at widths two and four. The width here counts independent sequences in a single thread. It does not change the launch dimensions.

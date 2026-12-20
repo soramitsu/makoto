@@ -1,0 +1,125 @@
+fn add(a: u8, b: u8) -> u8 {
+    let total = (a as u16) + (b as u16);
+    if total > 255 { 255u8 } else { total as u8 }
+}
+
+pub fn nodes(
+    supply: &[u8],
+    demand: &[u8],
+    src: &[u32],
+    dst: &[u32],
+    delivery: &[u8],
+    request: &[u8],
+) -> Vec<[u8; 2]> {
+    if supply.len() > 4096
+        || src.len() > 4096
+        || supply.len() != demand.len()
+        || src.len() != dst.len()
+        || src.len() != delivery.len()
+        || src.len() != request.len() {
+        return vec_new();
+    }
+    // Keep the two readings separate until both rounds are complete.
+    let mut available = [0u8; 4096];
+    let mut needed = [0u8; 4096];
+    let mut i: usize = 0;
+    while i < supply.len()
+        invariant i <= supply.len()
+        decreases supply.len() - i
+    {
+        available[i] = supply[i];
+        needed[i] = demand[i];
+        i = i + 1;
+    }
+    let mut step: usize = 0;
+    while step < 2
+        invariant step <= 2
+        decreases 2 - step
+    {
+        let mut a = [0u8; 4096];
+        let mut b = [0u8; 4096];
+        let mut j: usize = 0;
+        while j < src.len()
+            invariant j <= src.len()
+            decreases src.len() - j
+        {
+            let u = src[j] as usize;
+            let v = dst[j] as usize;
+            if u >= supply.len() || v >= supply.len() {
+                return vec_new();
+            }
+            a[v] = add(a[v], add(available[u], delivery[j]));
+            b[v] = add(b[v], add(needed[u], request[j]));
+            j = j + 1;
+        }
+        available = a;
+        needed = b;
+        step = step + 1;
+    }
+    let mut values: Vec<[u8; 2]> = vec_new();
+    let ready = vec_try_reserve(&mut values, supply.len());
+    if !ready {
+        return values;
+    }
+    let mut k: usize = 0;
+    while k < supply.len()
+        invariant k <= supply.len()
+        invariant supply.len() <= capacity(values)
+        decreases supply.len() - k
+    {
+        if values.len() >= supply.len() {
+            return vec_new();
+        }
+        vec_push(&mut values, [available[k], needed[k]]);
+        k = k + 1;
+    }
+    if values.len() != supply.len() {
+        return vec_new();
+    }
+    values
+}
+
+pub fn all(
+    supply: &[u8],
+    demand: &[u8],
+    src: &[u32],
+    dst: &[u32],
+    delivery: &[u8],
+    request: &[u8],
+) -> Vec<[u8; 2]> {
+    nodes(&supply, &demand, &src, &dst, &delivery, &request)
+}
+
+pub fn incoming(x: &[u8], src: &[u32], dst: &[u32]) -> Vec<u8> {
+    if x.len() > 4096 || src.len() > 4096 || src.len() != dst.len() {
+        return vec_new();
+    }
+    let mut totals = [0u8; 4096];
+    let mut i: usize = 0;
+    while i < src.len()
+        invariant i <= src.len()
+        decreases src.len() - i
+    {
+        let u = src[i] as usize;
+        let v = dst[i] as usize;
+        if u >= x.len() || v >= x.len() {
+            return vec_new();
+        }
+        totals[v] = add(totals[v], x[u]);
+        i = i + 1;
+    }
+    let mut values: Vec<u8> = vec_new();
+    let ready = vec_try_reserve(&mut values, x.len());
+    if !ready {
+        return values;
+    }
+    vec_extend_from_slice(&mut values, &totals[0..x.len()]);
+    if values.len() != x.len() {
+        return vec_new();
+    }
+    values
+}
+
+pub fn amounts(x: &[u8], src: &[u32], dst: &[u32]) -> Vec<u8> {
+    incoming(&x, &src, &dst)
+}

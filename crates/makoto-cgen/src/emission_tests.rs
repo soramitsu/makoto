@@ -1,5 +1,8 @@
 mod accumulators;
+mod bit_width;
 mod boolean;
+mod checked_add;
+mod checked_scale;
 mod core02;
 mod crc;
 mod identity;
@@ -9,7 +12,10 @@ mod lowering;
 mod optimizations;
 mod reductions;
 mod rust_inline;
+mod saturating;
+mod scalar_order;
 mod window_guards;
+mod zero_product;
 
 use makoto_core::{FnId, Program};
 

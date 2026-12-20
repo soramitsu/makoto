@@ -9,17 +9,20 @@ use makoto_learn::feature_graph::{self, Graph, MAX_CHANNELS};
 pub(super) struct Channels {
     nodes: usize,
     edges: usize,
+    output: Option<OutputLayout>,
 }
 
 pub(super) fn channels(p: &Program, id: FnId) -> Option<Channels> {
     let f = p.func(id);
-    let (root, columns) = f.params.split_last()?;
-    if f.ret != Ty::Int(IntTy::U8)
-        || root.mode != ParamMode::Value
-        || f.locals[root.local.index()].ty != Ty::Int(IntTy::U32)
-    {
-        return None;
-    }
+    let rooted = f.params.last().is_some_and(|a| {
+        a.mode == ParamMode::Value && f.locals[a.local.index()].ty == Ty::Int(IntTy::U32)
+    });
+    let columns = &f.params[..f.params.len() - usize::from(rooted)];
+    let output = if rooted && f.ret == Ty::Int(IntTy::U8) {
+        None
+    } else {
+        Some(OutputLayout::read(p, &f.ret, rooted, &f.name.module)?)
+    };
     let column_types = columns
         .iter()
         .map(|a| match (&f.locals[a.local.index()].ty, a.mode) {
@@ -38,9 +41,13 @@ pub(super) fn channels(p: &Program, id: FnId) -> Option<Channels> {
     let edges = rest.len();
     ((1..=MAX_CHANNELS).contains(&nodes)
         && edges <= MAX_CHANNELS
-        && nodes + edges > 1
+        && (nodes + edges > 1 || output.is_some())
         && rest.iter().all(|&i| i == IntTy::U8))
-    .then_some(Channels { nodes, edges })
+    .then_some(Channels {
+        nodes,
+        edges,
+        output,
+    })
 }
 
 fn matrix(data: &Json, width: usize, field: &str) -> Result<Vec<Vec<u8>>, String> {
@@ -67,10 +74,11 @@ fn matrix(data: &Json, width: usize, field: &str) -> Result<Vec<Vec<u8>>, String
 
 impl Channels {
     fn decode(self, data: &Json, remaining: &mut usize) -> Result<Graph, String> {
-        let keys = if self.edges == 0 { 3 } else { 4 };
+        let capacity = self.output.and_then(|o| o.node_limit());
+        let keys = 2 + usize::from(self.edges > 0) + usize::from(capacity.is_none());
         if data.as_object().is_none_or(|obj| obj.len() != keys) {
             return Err(
-                "expected nodes, edges, root and one feature row per attributed edge".into(),
+                if capacity.is_some() {"expected nodes and edges without a root, and edge_features only for attributed edges"} else {"expected nodes, edges, root and one feature row per attributed edge"}.into(),
             );
         }
         let n = data["nodes"].as_array().ok_or("expected nodes")?.len();
@@ -78,6 +86,9 @@ impl Channels {
         let m = rows.len();
         if !(1..=dynamic::MAX_LEN).contains(&n) || m > dynamic::MAX_LEN {
             return Err("expected 1..=4096 nodes and up to 4096 edges".into());
+        }
+        if capacity.is_some_and(|cap| n > cap) {
+            return Err("node count exceeds the result capacity".into());
         }
         *remaining = remaining
             .checked_sub(self.nodes * n + (2 + self.edges) * m)
@@ -88,8 +99,26 @@ impl Channels {
                 .map(|i| i as usize)
                 .ok_or("invalid graph vertex")
         };
-        let root = index(&data["root"])?;
-        let nodes = matrix(&data["nodes"], self.nodes, "node")?;
+        let root = if capacity.is_none() {
+            index(&data["root"])?
+        } else {
+            0
+        };
+        let nodes = if self.nodes == 1 && self.edges == 0 && data["nodes"][0].is_number() {
+            data["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| {
+                    v.as_u64()
+                        .and_then(|v| u8::try_from(v).ok())
+                        .map(|v| vec![v])
+                        .ok_or("node features must be bytes")
+                })
+                .collect::<Result<_, _>>()?
+        } else {
+            matrix(&data["nodes"], self.nodes, "node")?
+        };
         let edges = rows
             .iter()
             .map(|row| {
@@ -137,11 +166,14 @@ impl Channels {
         for j in 0..self.edges {
             args.push(bytes(&g.edge_features, j));
         }
-        args.push(index(g.root));
+        if self.output.and_then(|o| o.node_limit()).is_none() {
+            args.push(index(g.root));
+        }
         args
     }
     fn generate(self, row: usize, rng: &mut dynamic::Generator) -> Json {
-        let n = if row == 0 { 1 } else { 2 + rng.index(14) };
+        let capacity = self.output.and_then(|o| o.node_limit());
+        let n = if row == 0 { 1 } else { 2 + rng.index(14) }.min(capacity.unwrap_or(4096) as u64);
         let m = if row == 0 { 0 } else { rng.index(2 * n + 1) };
         let root = rng.index(n);
         let edges = (0..m)
@@ -157,6 +189,9 @@ impl Channels {
                 .collect::<Vec<_>>()
         };
         let mut data = json!({"nodes":features(n,self.nodes),"edges":edges,"root":root});
+        if capacity.is_some() {
+            data.as_object_mut().unwrap().remove("root");
+        }
         if self.edges > 0 {
             data["edge_features"] = json!(features(m, self.edges));
         }
@@ -176,7 +211,12 @@ pub(super) fn train(t: &Training<'_>, c: Channels, hops: usize) -> Result<Struct
         })
         .collect::<Result<Vec<_>, _>>()?;
     let arguments = graphs.iter().map(|g| c.arguments(g)).collect();
-    let mut fit = Structured::new(t, arguments, dynamic::input_digest(&rows))?;
+    let mut fit =
+        Structured::new_with_output(t, arguments, dynamic::input_digest(&rows), c.output)?;
+    if let Some(layout) = c.output {
+        outputs::propose(t, &mut fit, &graphs, c.nodes, c.edges, hops, layout)?;
+        return Ok(fit);
+    }
     let teacher = &t.program.func(t.teacher).name.name;
     if t.hidden.scalar() {
         for model in feature_graph::fit(&graphs, &fit.labels, c.nodes, c.edges, hops)? {

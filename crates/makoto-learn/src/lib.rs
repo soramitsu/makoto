@@ -3,12 +3,18 @@
 //! Sample scores guide selection only. Candidates need the same contract
 //! checks and proof replay as handwritten code.
 
+pub mod conic;
 mod emit;
 pub mod feature_graph;
 pub mod fold;
 mod general;
+pub mod geometry;
 pub mod graph;
+pub mod hidden_fold;
 pub mod hidden_graph;
+pub mod length;
+pub mod minimize;
+pub mod oblique;
 mod regression;
 mod tree;
 

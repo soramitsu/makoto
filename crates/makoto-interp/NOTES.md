@@ -46,6 +46,13 @@ locals until its child returns. This applies to pure loop-free folds over
 a borrowed record with a `u64` counter, direct child calls through
 `Option<Box<Node>>`, a scalar result, and boolean or up to 64-bit integer
 locals. The [tree example](../../examples/learn-fold/README.md) uses this form.
+For postorder output a third parameter may be a mutable borrow of a
+`Vec<u8>` or a `Vec<[u8; K]>` with 1–8 bytes per row. Each child gets
+the same vector. The fold can call `vec_try_reserve` and `vec_push` on
+that vector and keep byte rows across child calls. Allocation failures
+follow the usual oracle. A measure reading this vector, a postcondition
+using `old` or a proof block requires the ordinary call path to retain
+entry snapshots.
 The statement budget, termination checks and postconditions apply at every
 node. With the default interpreter, direct child calls reuse one active
 frame. Calling `with_limits` makes the supplied call-depth budget count

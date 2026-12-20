@@ -187,3 +187,126 @@ fn main() {}
         "{error}"
     );
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn native_vector_results_check_live_bytes_and_release_every_pass() {
+    let dir = WorkDir::create(&std::env::temp_dir()).unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("Kamotsu.toml"),
+        r#"[package]
+name = "vector_timing"
+version = "0.1.0"
+edition = "2027"
+[toolchain]
+makoto = "0.2.0"
+proof_profile = "makoto-linear/4"
+[capabilities]
+alloc = true
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/main.mkt"),
+        r#"fn bytes(x: u8) -> Vec<u8>
+    uses alloc
+{
+    let mut v: Vec<u8> = vec_new();
+    if x > 0 {
+        let ready = vec_try_reserve(&mut v, 1);
+        if ready { vec_push(&mut v, x); }
+    }
+    v
+}
+fn rows(x: u8) -> Result<Vec<[u8; 2]>, AllocError>
+    uses alloc
+{
+    let mut v: Vec<[u8; 2]> = vec_new();
+    if x == 255 { return Err(AllocError); }
+    let ready = vec_try_reserve(&mut v, 1);
+    if !ready { return Err(AllocError); }
+    if x > 0 { vec_push(&mut v, [x, 3]); }
+    Ok(v)
+}
+fn main() {}
+"#,
+    )
+    .unwrap();
+    let reporter = crate::Reporter::silent();
+    let ctx = crate::commands::Ctx::new(root.to_owned(), &reporter);
+    let pkg = ctx.load().unwrap();
+    let checked = crate::compiler::check(&ctx, &pkg).unwrap();
+    let p = checked.program();
+    let id = |name| FnId(p.fns.iter().position(|f| f.name.name == name).unwrap() as u32);
+    let byte = |x| Value::int(x, IntTy::U8);
+    let case = |x, expected: Value| Case {
+        args: vec![byte(x)],
+        expected_teacher: expected.clone(),
+        expected_target: expected,
+    };
+    let mut plain = [
+        case(0, Value::Vec(vec![], 0)),
+        case(7, Value::Vec(vec![byte(7)], 4)),
+    ];
+    let bytes = id("bytes");
+    measure(p, bytes, bytes, &plain).unwrap();
+    plain[1].expected_teacher = Value::Vec(vec![], 0);
+    assert!(measure(p, bytes, bytes, &plain)
+        .unwrap_err()
+        .contains("teacher disagrees with interpreter at benchmark row 1"));
+
+    // Interpose on the generated library's allocator, including empty
+    // vectors with spare capacity. Check successful and rejected runs.
+    let tracking = r#"
+#include <stdlib.h>
+static size_t outstanding, allocations;
+static void *track_realloc(void *p, size_t n) {
+    int fresh = p == NULL;
+    void *q = realloc(p, n);
+    if (fresh && q) {
+        ++allocations;
+        if (++outstanding > 2) abort();
+    }
+    return q;
+}
+static void track_free(void *p) {
+    if (p && !outstanding--) abort();
+    free(p);
+}
+__attribute__((destructor)) static void verify_frees(void) {
+    if (outstanding || !allocations) abort();
+}
+#define realloc track_realloc
+#define free track_free
+"#;
+    let library =
+        makoto_cgen::emit_library(p, makoto_cgen::Mode::Release, &Default::default(), false)
+            .unwrap();
+    let rows = id("rows");
+    let Ty::Enum(tag) = p.func(rows).ret else {
+        unreachable!()
+    };
+    let ok = |xs| Value::Variant(tag, 0, vec![Value::Vec(xs, 2)]);
+    let row = |x| Value::Array(vec![byte(7), byte(x)]);
+    let mut cases = [case(0, ok(vec![])), case(7, ok(vec![row(3)]))];
+    let timed = |cases: &[Case]| {
+        let table = fixture::generate(p, rows, rows, cases).unwrap();
+        run_benchmark(
+            tracking.to_owned() + &library + &table + include_str!("runner.c"),
+            cases.len(),
+        )
+    };
+    timed(&cases).unwrap();
+    cases[1].expected_target = ok(vec![row(9)]);
+    assert!(timed(&cases)
+        .unwrap_err()
+        .contains("candidate disagrees with interpreter at benchmark row 1"));
+    // Err has no live vector. Do not read an inactive union member,
+    // even when releasing partially successful batches after a mismatch.
+    cases[1] = case(255, ok(vec![]));
+    assert!(timed(&cases)
+        .unwrap_err()
+        .contains("teacher disagrees with interpreter at benchmark row 1"));
+}

@@ -11,7 +11,24 @@ use serde_json::{json, Value as Json};
 use std::io::Read;
 use std::path::Path;
 
-pub(super) fn function(p: &Program, name: &QName, task: &Task) -> Result<FnId, String> {
+/// Vector learners need local allocation to construct their owned result.
+/// Keep the ordinary pure-call boundary for every other task. Inspect even
+/// untaken branches, including callees with effect-free host intrinsics.
+pub(super) fn teacher_digest(p: &Program, id: FnId) -> Option<String> {
+    if super::rows::Rows::read(p, &p.func(id).ret).is_some() {
+        makoto_core::vector_model_digest(p, id)
+    } else {
+        makoto_core::contract_model_digest(p, id)
+    }
+}
+
+pub(super) fn learnable_closure(p: &Program, id: FnId) -> bool {
+    makoto_core::pure_call_closure(p, id)
+        || (super::rows::Rows::read(p, &p.func(id).ret).is_some()
+            && makoto_core::vector_model_digest(p, id).is_some())
+}
+
+pub(super) fn teacher(p: &Program, name: &QName) -> Result<FnId, String> {
     let index = p
         .fns
         .iter()
@@ -21,16 +38,22 @@ pub(super) fn function(p: &Program, name: &QName, task: &Task) -> Result<FnId, S
     let f = p.func(id);
     if !f.public
         || f.test
-        || !makoto_core::pure_call_closure(p, id)
+        || !learnable_closure(p, id)
         || !f.ensures.iter().any(|c| c.origin == ClauseOrigin::SpecFile)
     {
         return Err(format!(
             "`{name}` must be public, total and pure with a sealed postcondition"
         ));
     }
+    Ok(id)
+}
+
+pub(super) fn function(p: &Program, name: &QName, task: &Task) -> Result<FnId, String> {
+    let id = teacher(p, name)?;
     if matches!(task, Task::Approx { .. }) {
         return Ok(id);
     }
+    let f = p.func(id);
     let params: Vec<_> = f
         .params
         .iter()

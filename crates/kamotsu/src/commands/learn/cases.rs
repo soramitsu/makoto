@@ -5,6 +5,7 @@ use crate::Reporter;
 use serde_json::Value;
 
 mod numeric;
+mod probes;
 mod structured;
 
 fn example(name: &str, module: &str) -> (String, String) {

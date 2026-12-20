@@ -21,13 +21,17 @@ commands:
   why --rebuild <step>               explain a step in this root's latest build
   generate [--check | --inputs-digest]
                                      reproduce declared sources, check them, or print the input pin
+  learn --item MODULE::FN --minimize [--probes N] [--at-most VALUE]
+        [--bounds JSON | --inputs FILE] [--expect-review DIGEST]
+                                     search for a low measured output in up to N calls (default 64)
   learn --item MODULE::FN --as MODULE::FN (--max-error N | --keys FILE)
-        [--architecture auto|constant|affine|tree|relu|deep|scale|gnn|fold] [--hops 1..8]
-        [--hidden-width auto|1..4]
-        [--samples N | --inputs FILE]
+        [--architecture auto|constant|affine|tree|relu|deep|scale|geometry|conic|gnn|fold] [--hops 1..8]
+        [--hidden-width auto|1..4] [--output-length learned] [--prove-equivalent DOMAIN.json|all]
+        [--samples N | --inputs FILE] [--probes N]
         [--optimize latency|accuracy|size] [--selection native|static] [--out NEW-DIR] [--expect-review DIGEST]
                                      fit a model or guarded lookup, benchmark latency,
                                      replay proofs and write a separate package and learn.json
+  learn --check-equivalence         recheck a learned package against its recorded proof domain
   fetch [--catalog <sources.toml>] [--root <name>] [--online]
                                      import exact Git pins into a source control directory
   registry digest <index.toml>       print the canonical digest of a local registry snapshot
@@ -656,8 +660,8 @@ fn real_main(args: Vec<String>) -> i32 {
                 kamotsu::review::run(&ctx, Some(Path::new(path))),
             _ => usage("use review [--write FILE] [--expect-review DIGEST]"),
         },
-        "learn" => match commands::learn::Options::parse(args) {
-            Ok(options) => commands::learn::run(&ctx, &options),
+        "learn" => match commands::learn::command(&ctx, args) {
+            Ok(status) => status,
             Err(message) => usage(&message),
         },
         "generate" => {

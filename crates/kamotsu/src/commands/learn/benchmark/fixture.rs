@@ -1,6 +1,7 @@
 //! Build a typed C fixture using the internal carriers of makoto-cgen/layout.rs.
 //! Only numeric indices, integer constants and fixed syntax enter the generated
 //! harness. Runtime owners are materialized as static storage behind shared loans.
+use super::super::rows::Rows;
 use super::Case;
 use makoto_core::{FnId, Func, ParamMode, Program, Ty, TypeDef};
 use makoto_interp::Value;
@@ -11,6 +12,7 @@ fn carrier(t: &Ty) -> Result<String, String> {
         Ty::Bool => "uint8_t".into(),
         Ty::Int(i) if !i.is_wide() => format!("uint{}_t", i.bits()),
         Ty::Struct(id) => format!("mk_s{}", id.0),
+        Ty::Enum(id) => format!("mk_e{}", id.0),
         Ty::Array(elem, n) => format!("mk_a{n}_{}", carrier(elem)?),
         Ty::Slice(elem) => format!("mk_slice_{}", carrier(elem)?),
         Ty::Box(inner) => format!("mk_box_{}", carrier(inner)?),
@@ -19,6 +21,62 @@ fn carrier(t: &Ty) -> Result<String, String> {
         Ty::Option(inner) => format!("mk_opt_{}", carrier(inner)?),
         _ => return Err(format!("no native benchmark carrier for {t:?}")),
     })
+}
+
+// The library emitter uses malloc/realloc for owned vectors. Byte rows
+// have no drop glue, so one free releases the complete returned value.
+// A Result's inactive union arm must never be inspected or destroyed.
+fn vector_helpers(rows: Rows) -> (String, String) {
+    let (path, check_tag, has_value) = if rows.fallible() {
+        (
+            ".u.v0.f0",
+            "if (a.tag || b.tag) return 0;",
+            "!learn_results[i].tag && ",
+        )
+    } else {
+        ("", "", "")
+    };
+
+    // The emitter asserts zero padding for arrays. Capacity may differ
+    // between implementations and an empty result may have a null pointer.
+    let check = format!(
+        "{check_tag}
+        if (a{path}.len != b{path}.len || a{path}.len > a{path}.cap) return 0;
+        if (a{path}.len && (!a{path}.ptr || memcmp(a{path}.ptr, b{path}.ptr,
+            a{path}.len * sizeof(*a{path}.ptr)) != 0)) return 0;"
+    );
+    let cleanup = format!(
+        "#define LEARN_RELEASE() learn_release()
+        static void learn_release(void) {{
+            for (size_t i = 0; i < LEARN_ROWS; ++i)
+                if ({has_value}learn_results[i]{path}.cap) free(learn_results[i]{path}.ptr);
+        }}"
+    );
+    (check, cleanup)
+}
+
+// Use loops for large arrays, including a record of per-node channels.
+// This also checks unused array slots without unrolling thousands of &&s.
+fn result_check(p: &Program, t: &Ty, path: &str) -> Result<String, String> {
+    match t {
+        Ty::Array(elem, n) if *n > 0 => {
+            let check = comparison(p, elem, &format!("{path}.data[j]"))?;
+            Ok(format!(
+                "for (size_t j=0;j<{n};++j) if (!({check})) return 0;"
+            ))
+        }
+        Ty::Struct(id) => {
+            let TypeDef::Struct(s) = p.ty(*id) else {
+                return Err("expected record".into());
+            };
+            let mut code = String::new();
+            for (i, f) in s.fields.iter().enumerate() {
+                code.push_str(&result_check(p, &f.ty, &format!("{path}.f{i}"))?);
+            }
+            Ok(code)
+        }
+        _ => Ok(format!("if (!({})) return 0;", comparison(p, t, path)?)),
+    }
 }
 
 // Compare active fields individually. Padding and uninitialized None payloads
@@ -134,6 +192,15 @@ impl Storage<'_> {
             }
             (Ty::Slice(elem), Value::Array(xs)) => self.buffer(elem, xs, None, next),
             (Ty::Vec(elem), Value::Vec(xs, cap)) => self.buffer(elem, xs, Some(*cap), next),
+            (Ty::Enum(t), Value::Variant(u, 0, fields))
+                if t == u && fields.len() == 1 && Rows::read(self.p, ty).is_some() =>
+            {
+                let TypeDef::Enum(e) = self.p.ty(*t) else {
+                    unreachable!()
+                };
+                let ok = self.literal(&e.payload(0)[0], &fields[0], next)?;
+                Ok(format!("{{.tag=0,.u.v0.f0={ok}}}"))
+            }
             _ => Err(format!("value does not match native benchmark type {ty:?}")),
         }
     }
@@ -200,8 +267,16 @@ pub(super) fn generate(
     let a = p.func(teacher);
     let b = p.func(target);
     let params = signature(a);
-    if params.is_empty() || params != signature(b) || a.ret != b.ret || !a.ret.is_copy(p) {
-        return Err("native benchmarks require matching signatures with a copyable result".into());
+    let vector = Rows::read(p, &a.ret);
+    if params.is_empty()
+        || params != signature(b)
+        || a.ret != b.ret
+        || (!a.ret.is_copy(p) && vector.is_none())
+    {
+        return Err(
+            "native benchmarks require matching signatures with a copyable or byte vector result"
+                .into(),
+        );
     }
     let mut members = String::new();
     let mut args = vec![];
@@ -220,7 +295,10 @@ pub(super) fn generate(
     }
     let args = args.join(",");
     let ret = carrier(&a.ret)?;
-    let eq = comparison(p, &a.ret, "")?;
+    let (eq, cleanup) = match vector {
+        Some(v) => vector_helpers(v),
+        None => (result_check(p, &a.ret, "")?, String::new()),
+    };
     let mut storage = Storage {
         p,
         globals: String::new(),
@@ -255,6 +333,8 @@ pub(super) fn generate(
     let globals = storage.globals;
     Ok(format!(
         r#"
+#include <stdlib.h>
+#include <string.h>
 {globals}
 #define LEARN_ROWS {rows}
 #define LEARN_PAIRS {pairs}
@@ -268,7 +348,8 @@ static const {ret} learn_expected[2][LEARN_ROWS] = {{
     {{ {teachers} }},
     {{ {candidates} }}
 }};
-static int learn_equal({ret} a, {ret} b) {{ return {eq}; }}
+static int learn_equal({ret} a, {ret} b) {{ {eq} return 1; }}
+{cleanup}
 #define LEARN_TEACHER(i) mk_fn{teacher}({args})
 #define LEARN_CANDIDATE(i) mk_fn{target}({args})
 "#,

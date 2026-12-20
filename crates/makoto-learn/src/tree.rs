@@ -14,6 +14,10 @@ pub enum Tree {
 
 impl Tree {
     pub(crate) fn predict(&self, x: &[i64]) -> Option<i64> {
+        self.evaluate(|i| x.get(i).copied())
+    }
+
+    pub(crate) fn evaluate(&self, feature_value: impl Fn(usize) -> Option<i64>) -> Option<i64> {
         let mut node = self;
         loop {
             node = match node {
@@ -24,7 +28,7 @@ impl Tree {
                     left,
                     right,
                 } => {
-                    if x.get(*feature)? <= threshold {
+                    if feature_value(*feature)? <= *threshold {
                         left
                     } else {
                         right

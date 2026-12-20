@@ -73,7 +73,8 @@ and produces an Ofuda.
 | `kamotsu generate --check` | rerun the pinned generator and compare every output with the package sources | yes |
 | `kamotsu generate --inputs-digest` | print the raw SHA-256 pin for the declared input tree | yes |
 | `kamotsu check` | verify the linked program through the compiler, including static checks and proof replay | yes |
-| `kamotsu learn --item M::F --as M::G (--max-error N \| --keys FILE) [--architecture FAMILY] [--hops N] [--hidden-width auto\|N] [--samples N \| --inputs FILE] [--optimize OBJECTIVE] [--selection native\|static] [--out DIR]` | select a model, check the new body against the sealed specification and write a separate source package with a fit report ([examples and limits](../docs/learn.md)) | yes |
+| `kamotsu learn --item M::F --as M::G (--max-error N \| --keys FILE) [--architecture FAMILY] [--hops N] [--hidden-width auto\|N] [--samples N \| --inputs FILE] [--probes N] [--optimize OBJECTIVE] [--selection native\|static] [--out DIR]` | select a model, check the new body against the sealed specification and write a separate source package with a fit report ([examples and limits](../docs/learn.md)) | yes |
+| `kamotsu learn --item M::F --minimize [--probes N] [--at-most VALUE] [--bounds JSON \| --inputs FILE]` | search for a low measured integer result and report the best observed input. A missed threshold returns status 1 with the incumbent. See [input domains and limits](../examples/learn-minimize/README.md). | yes |
 | `kamotsu prove [--item <path>]` | produce and replay evidence with the selected proof profile, update the lock and report open obligations. With `--item`, only that item's lock entries are updated | yes |
 | `kamotsu prove --export <dir>` | write open obligations as AI-protocol requests (ch. 04 §8) | yes |
 | `kamotsu prove --report <file>` | also write a proof report in the provisional format of ch. 07 §4.1 | yes |
@@ -839,6 +840,56 @@ entry. Recursive and effectful functions are omitted. A recognized unsigned
 byte comparison also provides `ordering_SYMBOL`, which returns Rust's
 `core::cmp::Ordering` directly. The original entry returns its usual rank
 in 0 through 2. Checked mode has no inline output.
+
+For scalar integer comparisons, the inline emitter recognizes a complete
+three-way comparison returning consecutive unsigned tags starting at 0 or
+1. It uses Rust's `cmp` and shifts the result to the original tag range.
+For unsigned keys through 64 bits it also recognizes reversal of the low
+half of the range before comparison. With a word width of $w$, that
+mapping replaces $x < 2^{w-1}$ by $2^{w-1}-1-x$ and leaves the high
+half unchanged. Descending signed comparison puts the low half first in
+reverse order. Flipping the nonsign bits of high-half keys restores their
+ascending order. This implementation uses only integer operations and
+preserves every bit pattern.
+
+The inline emitter recognizes a final choice among three integer costs
+when the function writes the minimum to the same mutable output on every
+path and returns its zero-based position. The source must prefer the first
+matching position on ties. The emitter retains the prefix that computes the
+costs, then selects twice, replacing the best pair only on a strict decrease.
+Different guards, writes or result tags keep the original control flow.
+These optimizations leave the C interface and checked execution unchanged.
+
+The inline emitter also recognizes unsigned saturation through 64 bits.
+The addition helper must return the maximum when `a > MAX - b` and the
+sum otherwise. The multiplication helper must widen both operands to an
+unsigned type at least twice as wide, multiply, clamp above the original
+maximum and narrow the remaining results. The wider product is exact even
+for two maximum operands. The emitter lowers these helpers to
+`saturating_add` and `saturating_mul`, respectively.
+
+The inline emitter can remove an early return of zero for a zero input.
+It evaluates unsigned upper bounds along the newly reachable path,
+starting with that input fixed to zero. Only straight-line assignments to
+fresh temporaries, constants, copies, safe additions and multiplications,
+recognized bit widths and saturating products qualify. The path must
+return zero without overflow, observable writes or precondition checks.
+For example, multiplying a count by a bounded function of a bit width
+then needs no separate test for an empty collection.
+
+Both release library emitters recognize a signed scaling loop with an
+unsigned exponent through 64 bits and a constant positive radix $b ≥ 2$.
+The function must reject exponents above a constant cap, start its
+counter at zero, check both signed limits before each multiplication,
+and write its single output only after all iterations succeed. The
+largest power must fit the signed type. The compiler precomputes the
+factor $b^e$ and the exact input interval from the two signed endpoints
+divided by that factor, truncating toward zero. A product can only grow
+in magnitude and keeps its sign. Checking that interval once therefore
+preserves rejection at any intermediate step. The generated range test
+uses a word-sized modular subtraction and an unsigned comparison, so it
+also handles the full interval for exponent zero. Checked builds retain
+the source loop.
 
 The compiler replays the same source obligations before emitting either
 language. Release lowering relies on those obligations for checked arithmetic
@@ -1795,6 +1846,23 @@ The emitter is kept small enough to inspect, and obeys:
   the first and last bytes cover that span. Any overlap has already compared equal before
   the second read. An empty span needs no data pointer. Checked builds and
   standalone executables retain the source loop.
+- **Checked signed addition.** Release libraries recognize a complete Core
+  helper taking two same-width signed values and a mutable output. For a
+  positive second operand `b`, the helper rejects `a > MAX - b`. For a
+  negative `b`, it rejects `a < MIN - b`. Each rejection returns 0 without
+  touching the output. Success stores the sum and returns 1. Inline Rust
+  uses `checked_add`. C adds unsigned representations and checks whether
+  the sign bit of the result differs from both input signs. This works
+  for signed widths from 8 through 128 bits without signed C overflow.
+- **Unsigned bit width.** A release library can replace a count of halvings
+  until zero with the input width minus its leading zero count. The
+  recognizer requires the complete unsigned loop, including a zero initial
+  count and an early return capped at exactly the carrier width. Inputs
+  through 64 bits reach zero before that guard can fire. Inline Rust uses
+  `leading_zeros`. C checks for zero before using `__builtin_clzll` on
+  supported 64-bit carriers and otherwise counts shifts. Both optimizations
+  leave checked C and standalone execution unchanged. They rely on the
+  release emitters and do not change the source proof obligations.
 - **Integer searches.** A unit-stride loop over a shared byte slice that returns
   its cursor when a byte equals a literal or immutable byte parameter can skip groups
   of 16 or 64 bytes. This applies with the test immediately before or after the cursor

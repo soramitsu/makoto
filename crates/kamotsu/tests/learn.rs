@@ -6,6 +6,14 @@ mod common;
 mod feature_graphs;
 #[path = "learn/fold_extra.rs"]
 mod fold_extra;
+#[path = "learn/independent.rs"]
+mod independent;
+#[path = "learn/minimize.rs"]
+mod minimize;
+#[path = "learn/outputs.rs"]
+mod outputs;
+#[path = "learn/owned_outputs.rs"]
+mod owned_outputs;
 #[path = "learn/shapes.rs"]
 mod shapes;
 

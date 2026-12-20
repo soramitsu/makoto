@@ -9,6 +9,12 @@
 #include <time.h>
 #include <unistd.h>
 
+// For a vector result, the fixture releases every owned return before
+// reusing its slot. Keep the last pass alive for the untimed comparison.
+#ifndef LEARN_RELEASE
+#define LEARN_RELEASE() ((void)0)
+#endif
+
 #define LEARN_BATCH(name, call)                                            \
 static __attribute__((noinline)) void name(size_t repeats) {               \
     for (size_t r = 0; r < repeats; ++r) {                                 \
@@ -17,6 +23,7 @@ static __attribute__((noinline)) void name(size_t repeats) {               \
             learn_results[i] = (call);                                     \
         }                                                                   \
         __asm__ __volatile__("" : : "r"(learn_results) : "memory");         \
+        if (r + 1 < repeats) LEARN_RELEASE();                              \
     }                                                                       \
 }
 LEARN_BATCH(learn_teacher, LEARN_TEACHER(i))
@@ -37,9 +44,11 @@ static uint64_t learn_run(int side, size_t repeats) {
         if (!learn_equal(learn_results[i], learn_expected[side][i])) {
             fprintf(stderr, "%s disagrees with interpreter at benchmark row %zu\n",
                     side ? "candidate" : "teacher", i);
+            LEARN_RELEASE();
             exit(3);
         }
     }
+    LEARN_RELEASE();
     return elapsed;
 }
 

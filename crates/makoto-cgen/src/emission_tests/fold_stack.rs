@@ -90,3 +90,92 @@ int main(void) {
         }
     }
 }
+
+#[test]
+fn streamed_fold_keeps_the_exclusive_vector_across_growth_and_spills() {
+    let source = br#"
+        struct Tree { x: u8, left: Option<Box<Tree>>, right: Option<Box<Tree>> }
+
+        fn write(n: &Tree, fuel: u64, out: &mut Vec<[u8; 2]>) -> bool
+            uses alloc
+            decreases fuel
+        {
+            if fuel == 0 {return false;}
+            let row = [n.x, 255u8 - n.x];
+            let left = match n.left {
+                Some(l) => write(&(*l), fuel - 1, &mut out),
+                None => true,
+            };
+            if !left {return false;}
+            let right = match n.right {
+                Some(r) => write(&(*r), fuel - 1, &mut out),
+                None => true,
+            };
+            if !right {return false;}
+            let reserved = vec_try_reserve(&mut out, 1);
+            if !reserved {return false;}
+            vec_push(&mut out, row);
+            true
+        }
+        fn gather(n: &Tree) -> Vec<[u8; 2]>
+            uses alloc
+        {
+            let mut out: Vec<[u8; 2]> = vec_new();
+            let ok = write(&n, u64::MAX, &mut out);
+            if ok {out} else {vec_new()}
+        }
+        fn main() {}
+    "#;
+    let p = check_linked_package_as(
+        LanguageProfile::V0_2,
+        &[("src/main.mkt", source)],
+        &Options::default(),
+        &[],
+    )
+    .unwrap()
+    .program;
+    for mode in [Mode::Checked, Mode::Release] {
+        let c = emit(&p, mode);
+        let body = implementation(&c, &p, "write");
+        assert!(body.contains("mk_descend:"));
+        assert!(!body.contains(&format!("mk_fn{}(", function(&p, "write").0)));
+        let gather = function(&p, "gather").0;
+        let mut source =
+            format!("#define main ignored_main\n{c}\n#undef main\n#define GATHER mk_fn{gather}\n");
+        source.push_str(
+            r#"
+int main(void) {
+    const size_t depth = 65537;
+    mk_s0 *tree = calloc(depth, sizeof(*tree));
+    if (!tree) return 1;
+    for (size_t j = 0; j < depth; ++j) {
+        tree[j].f0 = (uint8_t)(j % 237);
+        mk_s0 *child = j + 1 < depth ? tree + j + 1 : NULL;
+        if (j & 1) tree[j].f1 = child;
+        else tree[j].f2 = child;
+    }
+    __typeof__(GATHER(tree)) rows = GATHER(tree);
+    int ok = rows.len == depth;
+    for (size_t j = 0; j < rows.len; ++j) {
+        uint8_t x = tree[depth - j - 1].f0;
+        ok &= rows.ptr[j].data[0] == x && rows.ptr[j].data[1] == 255 - x;
+    }
+    free(rows.ptr);
+    free(tree);
+    return !ok;
+}
+"#,
+        );
+        for sanitizer in [false, true] {
+            if cfg!(windows) && sanitizer {
+                continue;
+            }
+            let run = native(&source, &[], sanitizer);
+            assert!(
+                run.status.success(),
+                "{mode:?}, sanitizer={sanitizer}: {}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+        }
+    }
+}

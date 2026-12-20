@@ -50,6 +50,52 @@ a fresh output directory with zero error. Hold one level fixed at 128. The
 distance decreases and then increases as the other level rises. A clipped
 affine function can only move in one direction, so the fit must fail.
 
+## Compare probe budgets
+
+The [adaptive sampling guide](../../docs/learn.md#choose-inputs-adaptively)
+explains how the next input depends on earlier outputs. Run these checks
+from the repository root using the variables above.
+
+```sh
+python3 -B examples/learn-general/probes.py \
+  --kamotsu "$tools/kamotsu" --makotoc "$tools/makotoc" \
+  --report "$out/probes.json"
+cargo run --locked --release -p makoto-learn --example geometry
+```
+
+The [photometry check](probes.py) uses static selection with 32 generated
+inputs, 32 adaptive probes, then all inputs. Each fit starts from the
+original package. For every accepted model the driver compiles the package
+and compares both native functions with independent formulas on every input.
+The report keeps rejected attempts and separates training observations from
+this full-domain check. Command times include fitting and proof checks.
+
+With 32 probes per function, all four previews passed proof replay. The
+compiled exposure tree was exact on all 256 inputs. Fixed sampling at 32
+rows left two exposure postconditions open. Both schedules recovered the
+exact contrast and meter functions on all 65,536 inputs each. Both fitted
+calibration lines were exact on 128 inputs and differed by one on the other
+128. A smaller training set can still be slower to fit because the sampler
+scores the entire remaining pool before each query.
+
+The [Rust example](../../crates/makoto-learn/examples/geometry.rs) isolates
+the effect of feedback. It compares a tree fitted on adaptive probes with
+the same fitter using positions chosen by distance alone. It scores every
+possible cut and isolated spike on a byte, then both axis-aligned and diagonal
+cuts on a 32 × 32 grid. The final column counts all unmeasured inputs across
+the family. This check runs the fitter directly, without compiler proofs.
+
+| Family | Probes per function | Exact using distance alone | Exact with feedback |
+| --- | ---: | ---: | ---: |
+| Byte threshold | 11 | 10/255 | 255/255 |
+| Single positive byte | 11 | 0/256 | 2/256 |
+| Cut on either grid axis | 16 | 18/62 | 62/62 |
+| Diagonal grid cut | 16 | 0/62 | 4/62 |
+
+A response that changes once is easy to bracket. A single exceptional
+input can be invisible to every probe. The diagonal is also a difficult
+case for this fitter because every branch tests one coordinate.
+
 ## Run the exhaustive native benchmark
 
 With Python 3 and Clang on macOS or Linux, reuse the shell variables above.

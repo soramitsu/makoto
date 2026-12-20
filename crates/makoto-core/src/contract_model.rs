@@ -26,9 +26,28 @@ pub fn contract_model_bytes(p: &Program, root: FnId) -> Option<Vec<u8>> {
     if !pure_call_closure(p, root) {
         return None;
     }
+    model_bytes(p, root, "makoto.contract-model.v1")
+}
+
+/// Identity for a checked learner that constructs a local output vector.
+/// This is deliberately separate from the pure contract model. It binds
+/// allocation and each concrete vector operation, including unused branches.
+/// No host, task, scratch or other heap operation is eligible.
+pub fn vector_model_digest(p: &Program, root: FnId) -> Option<String> {
+    let bytes = vector_model_bytes(p, root)?;
+    Some(digest(DigestKind::Core, &bytes).to_hex())
+}
+
+/// Canonical bytes of the checked executable closure, including local
+/// vector operations. Use the bytes for exact equality without a hash assumption.
+pub fn vector_model_bytes(p: &Program, root: FnId) -> Option<Vec<u8>> {
+    model_bytes(p, root, "makoto.vector-model.v1")
+}
+
+fn model_bytes(p: &Program, root: FnId, format: &'static str) -> Option<Vec<u8>> {
     let mut ids = Ids::default();
     ids.fns.intern(root.0)?;
-    let mut model = Model { format: "makoto.contract-model.v1", fns: vec![], consts: vec![], types: vec![] };
+    let mut model = Model { format, fns: vec![], consts: vec![], types: vec![] };
     while let Some(&id) = ids.fns.order.get(model.fns.len()) {
         model.fns.push(ids.function(p.fns.get(id as usize)?)?);
     }
@@ -65,6 +84,10 @@ struct Function {
     ret: Ty,
     locals: Vec<Ty>,
     body: Block,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    intrinsic: Option<crate::Intrinsic>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    effects: Vec<crate::Effect>,
 }
 
 #[derive(Serialize)]
@@ -207,9 +230,21 @@ impl Ids {
         }
         let mut ret = f.ret.clone();
         self.ty(&mut ret)?;
-        let mut body = f.body.clone()?;
+        use crate::{Effect, HeapOp, Intrinsic};
+        if f.partial || f.test || f.effects.iter().any(|e| *e != Effect::Alloc) {
+            return None;
+        }
+        let mut body = match f.intrinsic {
+            Some(Intrinsic::Heap(
+                HeapOp::VecNew | HeapOp::VecTryReserve | HeapOp::VecPush
+                | HeapOp::VecExtendFromSlice | HeapOp::VecCapacity | HeapOp::VecTruncate
+                | HeapOp::VecReverse | HeapOp::VecPop,
+            )) if f.body.is_none() => vec![],
+            None => f.body.clone()?,
+            _ => return None,
+        };
         self.block(&slots, &mut body)?;
-        Some(Function { params, ret, locals, body })
+        Some(Function { params, ret, locals, body, intrinsic: f.intrinsic, effects: f.effects.clone() })
     }
 
     fn block(&mut self, slots: &Slots, block: &mut Block) -> Option<()> {
@@ -369,7 +404,7 @@ impl Slots {
 mod tests {
     use super::*;
     use crate::{
-        ConstDef, ConstVal, Effect, EnumDef, GhostKind, IntTy, LocalDecl, LocalOrigin, QName, Stmt, StructDef,
+        ConstDef, ConstVal, Effect, EnumDef, GhostKind, HeapOp, IntTy, Intrinsic, LocalDecl, LocalOrigin, QName, Stmt, StructDef,
     };
     use makoto_base::FileId;
 
@@ -532,6 +567,27 @@ mod tests {
     }
 
     #[test]
+    fn vector_identity_binds_intrinsics_without_changing_the_pure_boundary() {
+        let mut p = fixture(false);
+        let id = FnId(0);
+        let plain = contract_model_digest(&p, id).unwrap();
+        assert_ne!(vector_model_digest(&p, id).unwrap(), plain);
+        p.fns[1].effects.push(Effect::Alloc);
+        p.fns[1].body = None;
+        p.fns[1].intrinsic = Some(Intrinsic::Heap(HeapOp::VecTryReserve));
+        let reserve = vector_model_digest(&p, id).unwrap();
+        assert!(contract_model_digest(&p, id).is_none());
+        p.fns[1].effects.clear();
+        p.fns[1].intrinsic = Some(Intrinsic::Heap(HeapOp::VecPush));
+        assert_ne!(reserve, vector_model_digest(&p, id).unwrap());
+        assert!(contract_model_digest(&p, id).is_none());
+        for op in [Intrinsic::Heap(HeapOp::VecEnvCopy), Intrinsic::ReadByte] {
+            p.fns[1].intrinsic = Some(op);
+            assert!(vector_model_digest(&p, id).is_none());
+        }
+    }
+
+    #[test]
     fn rejects_incomplete_or_impure_dependencies() {
         let mut p = fixture(false);
         let call = p.fns[0].body.as_mut().unwrap()[0].clone();
@@ -545,6 +601,7 @@ mod tests {
             let mut copy = p.clone();
             edit(&mut copy);
             assert!(contract_model_digest(&copy, FnId(0)).is_none());
+            assert!(vector_model_digest(&copy, FnId(0)).is_none());
         };
         denied(|p| p.fns[1].effects.push(Effect::Io));
         denied(|p| p.fns[1].body = None);

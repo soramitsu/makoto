@@ -43,9 +43,9 @@ pub(super) fn measure(
     }
     if ![teacher, target]
         .iter()
-        .all(|&id| makoto_core::pure_call_closure(p, id))
+        .all(|&id| super::fit::learnable_closure(p, id))
     {
-        return Err("native selection requires pure, total functions".into());
+        return Err("native selection requires total functions with supported effects".into());
     }
     // An empty export list emits the validated implementation with its
     // internal mk_fn identifiers and no main, even for a binary package.

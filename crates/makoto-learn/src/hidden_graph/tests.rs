@@ -270,3 +270,91 @@ fn wide_inputs_use_channels_outside_the_initial_projections_and_refit_all_rows()
     assert_eq!(model.predict(&graph(25, 57)), Some(139));
     assert_eq!(model.predict(&graph(223, 39)), Some(255));
 }
+
+#[test]
+fn shared_heads_read_vertices_and_root_in_order() {
+    let mut g = chain([240, 220], [30, 5], [20, 2]);
+    g.edges.extend([[1, 2], [2, 2], [2, 0]]);
+    g.edge_features.extend([vec![0, 0], vec![1, 4], vec![3, 9]]);
+    let net = difference();
+    let model = MultiNetwork {
+        node_weights: net.node_weights,
+        edge_weights: net.edge_weights,
+        layers: net.layers,
+        readout: vec![vec![1, 0], vec![0, 1], vec![1, -1]],
+        bias: vec![0, 0, 7],
+    };
+    let rows = model.predict(&g, Scope::Nodes).unwrap();
+    for (i, row) in rows.iter().enumerate() {
+        g.root = i;
+        assert_eq!(model.predict(&g, Scope::Root), Some(vec![row.clone()]));
+        assert_eq!(
+            row[2],
+            (i32::from(row[0]) - i32::from(row[1]) + 7).clamp(0, 255) as u8
+        );
+        assert_eq!(model.predict(&g, Scope::Nodes).unwrap(), rows);
+    }
+    assert_eq!(rows[2], vec![255, 255, 7]);
+}
+
+#[test]
+fn fits_joint_two_round_readouts_with_variable_vertex_counts() {
+    let mut graphs = vec![];
+    let mut labels = vec![];
+    for i in 0..32 {
+        let a = (i * 47 % 256) as u8;
+        let b = (i * 13 % 256) as u8;
+        let mut g = chain([a, b], [7, 1], [9, 2]);
+        let mut ys = vec![
+            vec![0, 0],
+            vec![7, 1],
+            vec![a.saturating_add(16), b.saturating_add(3)],
+        ];
+        if i % 2 == 1 {
+            g.nodes.push(vec![22, 11]);
+            ys.push(vec![0, 0]);
+        }
+        graphs.push(g);
+        labels.push(ys);
+    }
+    for scope in [Scope::Nodes, Scope::Root] {
+        let ys = if scope == Scope::Nodes {
+            labels.clone()
+        } else {
+            labels.iter().map(|v| vec![v[2].clone()]).collect()
+        };
+        let models = fit_multi(&graphs, &ys, 2, 2, 2, 2, scope).unwrap();
+        assert_eq!(models.len(), 2);
+        for (g, y) in graphs.iter().zip(&ys) {
+            assert_eq!(models[1].predict(g, scope).as_ref(), Some(y));
+        }
+        let unseen = chain([230, 14], [22, 1], [40, 2]);
+        assert_eq!(
+            models[1].predict(&unseen, scope).unwrap().last().unwrap(),
+            &vec![255, 17]
+        );
+    }
+}
+
+#[test]
+fn multi_output_rejects_malformed_labels_and_invalid_heads() {
+    let graph = chain([1, 2], [2, 3], [3, 4]);
+    let xs = std::slice::from_ref(&graph);
+    for labels in [
+        vec![],
+        vec![vec![]],
+        vec![vec![1; 9]],
+        vec![vec![1], vec![1], vec![2, 3]],
+    ] {
+        assert!(fit_multi(xs, &[labels], 2, 2, 1, 2, Scope::Nodes).is_err());
+    }
+    let mut m = fit_multi(xs, &[vec![vec![1; 8]]], 2, 2, 1, 1, Scope::Root)
+        .unwrap()
+        .remove(0);
+    assert_eq!(m.predict(&graph, Scope::Root), Some(vec![vec![1; 8]]));
+    m.bias.pop();
+    assert!(!m.valid());
+    m.bias.push(0);
+    m.readout[7][0] = 3;
+    assert!(m.predict(&graph, Scope::Nodes).is_none());
+}

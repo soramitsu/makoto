@@ -1,6 +1,13 @@
 // The release translation unit and the internal TREE, TEACHER and PREVIEW
 // identifiers come from the checked package. Only shared references enter
 // the two functions. The fixture owns all nodes until both batches finish.
+#ifdef TWO_READINGS
+#define LEFT f2
+#define RIGHT f3
+#else
+#define LEFT f1
+#define RIGHT f2
+#endif
 TREE *make_trees(const uint8_t *values, size_t width, size_t count, int balanced) {
     if (!width || !count || width > SIZE_MAX / count) return NULL;
     TREE *forest = calloc(count * width, sizeof(TREE));
@@ -9,12 +16,15 @@ TREE *make_trees(const uint8_t *values, size_t width, size_t count, int balanced
         TREE *row = forest + k * width;
         for (size_t j = 0; j < width; ++j) {
             row[j].f0 = values[k * width + j];
+#ifdef TWO_READINGS
+            row[j].f1 = values[(count + k) * width + j];
+#endif
             if (balanced) {
-                if (2*j + 1 < width) row[j].f1 = &row[2*j + 1];
-                if (2*j + 2 < width) row[j].f2 = &row[2*j + 2];
+                if (2*j + 1 < width) row[j].LEFT = &row[2*j + 1];
+                if (2*j + 2 < width) row[j].RIGHT = &row[2*j + 2];
             } else if (j + 1 < width) {
-                if ((j + k) % 2) row[j].f1 = &row[j + 1];
-                else row[j].f2 = &row[j + 1];
+                if ((j + k) % 2) row[j].LEFT = &row[j + 1];
+                else row[j].RIGHT = &row[j + 1];
             }
         }
     }
@@ -50,7 +60,7 @@ static void *probe_fold(void *arg) {
 }
 
 int small_stack_check(size_t width, size_t stack_bytes) {
-    uint8_t *values = calloc(width, sizeof(*values));
+    uint8_t *values = calloc(width, 2 * sizeof(*values));
     if (!values || !width) { free(values); return 1; }
     values[width - 1] = 137;
     struct probe p = {make_trees(values, width, 1, 0), 0, 0};

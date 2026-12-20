@@ -50,6 +50,12 @@ pub enum Model {
         divisor: i64,
     },
     Tree(Tree),
+    Conic(crate::conic::Cut),
+    /// Learn a decision tree in integer coordinates derived from the inputs.
+    Geometry {
+        coordinates: Vec<crate::oblique::Coordinate>,
+        tree: Tree,
+    },
 }
 
 impl Linear {
@@ -73,6 +79,10 @@ impl Model {
         let raw = match self {
             Self::Constant(c) => *c,
             Self::Tree(tree) => tree.predict(row)?,
+            Self::Conic(cut) => cut.predict(row)?,
+            Self::Geometry { coordinates, tree } => {
+                tree.evaluate(|i| coordinates.get(i)?.value(row))?
+            }
             Self::Affine { linear, divisor } if *divisor > 0 => linear.value(row)? / divisor,
             Self::Relu {
                 linear,
@@ -118,6 +128,8 @@ pub enum Architecture {
     Relu,
     Deep,
     Scale,
+    Geometry,
+    Conic,
 }
 impl Architecture {
     pub fn name(self) -> &'static str {
@@ -129,6 +141,8 @@ impl Architecture {
             Self::Relu => "relu",
             Self::Deep => "deep",
             Self::Scale => "scale",
+            Self::Geometry => "geometry",
+            Self::Conic => "conic",
         }
     }
 }
@@ -246,6 +260,16 @@ fn fit(
             models.push((Tree, depth, Some(Model::Tree(m))));
         }
     }
+    // Opt in explicitly. Keep ordinary auto searches and their costs stable.
+    if config.architecture == Conic {
+        models.push((Conic, 2, crate::conic::fit(rows, inputs)));
+    }
+    if config.architecture == Geometry {
+        let path = crate::oblique::path(rows, DEPTHS);
+        for (&depth, model) in DEPTHS.iter().zip(path) {
+            models.push((Geometry, depth, Some(model)));
+        }
+    }
     if wants(Relu) {
         let path = regression::relu_path(rows, output, WIDTHS);
         for &width in WIDTHS {
@@ -298,6 +322,9 @@ pub fn search(
         })
     {
         return Err("expected 1..=65536 bounded observations with 1..=16 integer features".into());
+    }
+    if config.architecture == Architecture::Conic {
+        crate::conic::domain(inputs)?;
     }
     let mut indices: Vec<usize> = (0..rows.len()).collect();
     shuffle(&mut indices);
