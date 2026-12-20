@@ -36,7 +36,8 @@ and [acceptance checklist](../examples/0.2/DEFINITION-OF-DONE.md) describe the s
 [mixed control theorem](../formal/lean/audit/S1/CrossRelease.lean),
 [two-array call theorem](../formal/lean/audit/S1/MultiRelease.lean),
 [repeated mixed call theorem](../formal/lean/audit/S1/ChainRelease.lean),
-[nested mixed call theorem](../formal/lean/audit/S1/ForestRelease.lean) and
+[nested mixed call theorem](../formal/lean/audit/S1/ForestRelease.lean),
+[nested countdown theorem](../formal/lean/audit/S1/GridRelease.lean) and
 [boxed ownership theorem](../formal/lean/audit/S1/LinearRelease.lean).
 Use the pinned Lean toolchain and Linux release tools in a frozen checkout
 with a separate Cargo target directory.
@@ -56,9 +57,9 @@ target/release/kamotsu --package libraries/norito proof-coverage
 ```
 
 Kernel replay passed with and without controls. The audit checked the
-transitive assumptions of 1,675 distinct conclusions normally and 1,958 with
-controls. Across 78 fixtures, 80 source variants passed independent release
-verification and identical locked rebuilds. The release build refused 141 invalid variants
+transitive assumptions of 1,798 distinct conclusions normally and 2,101 with
+controls. Across 81 fixtures, 83 source variants passed independent release
+verification and identical locked rebuilds. The release build refused 150 invalid variants
 at the expected obligations. The original fixture has 5,049 canonical
 Core bytes with identity
 `sha256:4d6ebcd353fb0f3bfb7a80681ac671fe9f5d79df6ae41d642330f8ae9404ecbc`.
@@ -255,6 +256,24 @@ equates that decision and the declared output lengths with validity of
 the complete matching inventory. The execution proof tracks copies across
 different offsets back to their original cells or successful box allocations.
 
+The [two-loop cases](../formal/lean/audit/S1/grid_inputs.py) cover 133/133
+obligations across three programs with 44, 45 and 44 goals. The guard
+index and all slice endpoints independently use either countdown plus
+a constant. A current byte selects the call. The seven-array case
+retains the shared guard root and replaces only roots 2, 5 and 6 at
+both cuts. Nine edits reopen ten obligations. A maximum offset fails
+both the guard addition and the array bound at different cuts. Changing
+only a zero threshold to 129 exposes an oversized slice.
+
+[GridInterval](../formal/lean/audit/S1/GridInterval.lean) reduces the
+two-dimensional invariant check to two opposite corners, with separate
+rules for empty loops. [GridRelease](../formal/lean/audit/S1/GridRelease.lean)
+connects validity of every matched row to this decision and the output
+lengths. The [execution proof](../formal/lean/audit/S1/GridRun.lean)
+counts exactly `i * j` attempts, tracks each resulting byte and clears
+both pairs of owning slots. A [regression](../formal/lean/audit/S1/GridRunExamples.lean)
+changes a later branch by accepting or refusing an earlier allocation.
+
 A separate [four-call regression](../crates/kamotsu/src/native_proof/replay_tests/linear4.rs)
 exercises native proof search on the first and third output lengths.
 The earlier search exhausted its branch budget on both. The
@@ -288,9 +307,10 @@ library replayed 2,804/2,804. The ignored tests require the historical
 Git objects in the three library repositories.
 
 **First open proof families.** Extend mixed calls beyond three distinct
-roots per site and a single counter plus constant offsets. Cover unrelated
-index expressions, same-root disjoint loans with other roots, nested loops,
-nested places and guards on data. Cover additional helper bodies, arbitrary
+roots per site. Cover expressions combining counters, predicates on several
+loads, arbitrary nesting and repeated call sequences within the inner
+loop. Cover same-root disjoint loans with other roots, nested places,
+additional helper bodies, arbitrary
 argument orders and multiple moved owners per call.
 Cover partial moves, aggregate drops, allocator behavior and public
 contract cases.

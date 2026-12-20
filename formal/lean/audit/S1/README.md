@@ -2,7 +2,7 @@
 
 [Package.sound](Package.lean) proves `AllGoals core → Correct core` for
 finite tables of interpreted functions and contracts. [Schema.lean](Schema.lean)
-projects canonical Core bytes into typed syntax. Thirteen proofs connect programs
+projects canonical Core bytes into typed syntax. The following proofs connect programs
 from the compiler to the execution model. [Release.lean](Release.lean)
 checks an addition family through scheduled execution. [ScalarTable.lean](ScalarTable.lean)
 checks whole tables of straight-line arithmetic functions. [FlowRelease.lean](FlowRelease.lean)
@@ -23,6 +23,10 @@ a conditional, a countdown loop and a directly recursive function.
 under nested guards in each of those three forms.
 [ChainRelease.lean](ChainRelease.lean) covers repeated mixed slice and
 box calls that rotate the roles of three arrays.
+[ForestRelease.lean](ForestRelease.lean) covers finite lists of arrays,
+computed endpoints and repeated calls through nested conditionals.
+[GridRelease.lean](GridRelease.lean) covers independent endpoint bases,
+two nested loops and a branch on a byte of the current array.
 [LinearRelease.lean](LinearRelease.lean)
 checks by-value transfers and cleanup of boxed words.
 This maintainer audit does not raise the assurance stage of a release.
@@ -44,7 +48,7 @@ python3 -B formal/lean/audit/S1/check.py --release --controls --kamotsu target/r
 
 `--release` selects the Rust build for the observer. Without `--kamotsu`,
 the command still observes the compiler and runs the Lean checks, but skips
-native releases. Without `--controls`, it observes the 78 original programs
+native releases. Without `--controls`, it observes the 81 original programs
 and skips their source mutations.
 The script builds all Lean modules in a new temporary directory, replays each
 with `leanchecker` and audits the transitive dependencies of the named
@@ -773,6 +777,47 @@ recursive root, a shared root above the entry limit at a loop cut,
 invariant entry and a false length. Each failure has a Lean counterexample
 to the exact row refused by the native release.
 
+## Nested countdowns and byte guards
+
+[GridDecode](GridDecode.lean) checks two countdowns over a finite list
+of mutable byte arrays. The outer counter starts at `i`. Each iteration
+resets the inner counter to `j`. Both decrement before the body. The
+guard reads one byte and compares it with a byte literal. Each arm
+attempts one allocation and on success calls the same three-slice helper
+as above. The guard index and each lower and upper endpoint independently
+select the outer or inner counter plus a checked constant offset.
+
+[GridGoals](GridGoals.lean) generates both sets of loop obligations,
+the checked guard read, the two ordered call paths and the exit lengths.
+[GridDecodeOrder](GridDecodeOrder.lean) recovers the sites and the roots
+written at both cuts from the decoded plans. The inner exit supplies
+the outer preservation hypotheses. The inner preservation hypotheses
+include both branches' conditional writebacks.
+
+[GridInterval](GridInterval.lean) checks the rectangle admitted by
+the two invariants. For a nonempty rectangle the two corners with one
+counter maximal and the other zero suffice. Together they maximize
+each endpoint and test both ways a lower bound can overtake an upper
+bound. [GridReach](GridReach.lean) realizes each pair of counters and
+justifies the guard access before assuming its value. A byte equal to
+the threshold takes the false branch. Zero takes the true branch for
+any positive threshold. At threshold zero the guard must still be
+safe but the true branch is unreachable.
+
+[GridRelease](GridRelease.lean) proves equivalence to validity of the
+matching inventory, including the output lengths. For each admitted
+input and allocation oracle, [GridRun](GridRun.lean) proves completion
+with exactly `i * j` allocation attempts, byte provenance and cleared
+option and box slots. [Execution examples](GridRunExamples.lean) show
+how a write changes a later decision and how refusing an allocation
+can change the next byte read.
+
+The [three compiled fixtures](grid_inputs.py) cover 44, 45 and 44
+obligations. Nine source edits reopen ten goals. The maximum guard
+offset admits separate counterexamples to arithmetic overflow and
+array bounds. Raising the zero threshold to 129 exposes a previously
+unreachable oversized slice on a byte of value 128.
+
 ## Remaining boundary
 
 [Inventory](inventory.py) checks the host operations against both the
@@ -788,9 +833,11 @@ for the production intrinsic and host adapters. Host reply restrictions are
 runtime assumptions. Task handle discipline and the full runtime scheduler
 trace also need a production bridge. The nested mixed proof fixes the
 helper body, three distinct arrays per call, the formal modes and one
-moved box per success. Independent index expressions, data-dependent
-guards, nested loops, nested places, several disjoint loans on one root
-alongside other roots and multiple moved owners per call remain open.
+moved box per success. The two-loop proof fixes one byte comparison
+and one allocation per iteration. Expressions combining both counters,
+deeper nesting, arbitrary predicates and call sequences inside those
+loops, nested places, several disjoint loans on one root alongside
+other roots and multiple moved owners per call remain open.
 Partial moves, other noncopy aggregates, allocator and destructor
 behavior, indirect calls, mutual recursion, public contract cases and
 procedures allowed to diverge remain open. The per-call

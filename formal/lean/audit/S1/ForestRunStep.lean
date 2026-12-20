@@ -23,7 +23,7 @@ private theorem move_option (empty : s dst = none) {y : Option Value}
   have opt : setSlot s dst (some (.optional y)) dst = some (.optional y) := if_pos rfl
   simp [operand,readSlot,opt,allowed,guard,Value.mustCopy,clear]
 
-private theorem allocate (slot : s (n+1) = some (.num .u8 x))
+theorem allocate (slot : s (n+1) = some (.num .u8 x))
     (free : s dst = none ∧ s (dst+1) = none) (oracle : Heap.Oracle) (cursor : Nat) :
     Chain.runBox (allocPlan n dst) dst s oracle cursor =
       some ((oracle cursor,if oracle cursor then

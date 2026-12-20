@@ -98,8 +98,8 @@ theorem matched : {family}.Matches program observed :=
 
 def accept(family):
     proof = "(by decide +kernel)"
-    if family == "Forest":
-        proof = f"((Forest.Shape.interval_iff program).mpr {proof})"
+    if family in ("Forest", "Grid"):
+        proof = f"(({family}.Shape.interval_iff program).mpr {proof})"
     return f"""
 theorem valid : Valid observed.rows :=
   ({family}.matches_iff source matched).mpr {proof}
@@ -109,7 +109,7 @@ theorem correct : ∀ t, CoreBytes.Projected bytes {family}.decode t → t.Corre
 """
 
 
-def rejection(case, info, failed, values, sizes, grants, flag, *, family, roots, zero_proofs):
+def rejection(case, info, failed, values, sizes, grants, flag, *, family, roots, byte, byte_proofs):
     i = [g["id"] for g in info["goals"]].index(failed)
     goal = info["goals"][i]
     names = goal["binders"]
@@ -128,7 +128,7 @@ def rejection(case, info, failed, values, sizes, grants, flag, *, family, roots,
 private def probe : Row := {projection_terms.row(goal)}
 private def sample : Env := {{
   ints := fun i => ({ints} : List Int)[i]?.getD 0
-  lists := fun i => List.replicate (({lengths} : List Nat)[i]?.getD 0) 0
+  lists := fun i => List.replicate (({lengths} : List Nat)[i]?.getD 0) {byte}
   flags := {flag_expr}
   options := fun i => ({opts} : List (Option Int))[i]?.getD none }}
 
@@ -143,7 +143,7 @@ theorem false_row :
     repeat' first
       | apply And.intro
       | exact True.intro
-{zero_proofs}
+{byte_proofs}
       | exact okByte
       | exact fun _ h => False.elim (Option.noConfusion h)
       | decide +kernel
@@ -164,7 +164,17 @@ def generate(directory, exe, work, controls, kamotsu):
     generate_cases(directory, exe, work, controls, kamotsu, "Chain", CASES, {"p": 4, "q": 5, "r": 6})
 
 
-def generate_cases(directory, exe, work, controls, kamotsu, family, cases, roots):
+def probes(failed, values):
+    """Each open goal needs its own counterexample, even for one source edit."""
+    if isinstance(failed, str):
+        return [("", failed, values)]
+    if not failed:
+        raise ValueError("expected an open obligation")
+    return [(f"Probe{i}", goal, ints)
+            for i, (goal, ints) in enumerate(zip(failed, values, strict=True), 1)]
+
+
+def generate_cases(directory, exe, work, controls, kamotsu, family, cases, roots, *, byte=0):
     from production import HERE, observe, verify_release
 
     spec = (HERE / "flow/main.spec.mkt").read_bytes()
@@ -172,7 +182,8 @@ def generate_cases(directory, exe, work, controls, kamotsu, family, cases, roots
     for *_, edits in cases:
         for *_, sizes, _grants, _flags in edits:
             lengths.update(sizes.values())
-    zero_proofs = "\n".join(f"      | exact zero_bytes {n}" for n in sorted(lengths))
+    lemma = "probeBytes" if byte else "zero_bytes"
+    byte_proofs = "\n".join(f"      | exact {lemma} {n}" for n in sorted(lengths))
     for case, (src, shape), count, digest, edits in cases:
         raw, info = observe(exe, work, src, spec, aggregate=True, flow_count=count)
         if info["core"] != "sha256:" + digest:
@@ -184,15 +195,26 @@ def generate_cases(directory, exe, work, controls, kamotsu, family, cases, roots
         text = evidence(raw, info, shape, quoter, family) + accept(family)
         if controls:
             text += OPTION_BYTE
-            for edit, candidate, changed, changes, failed, *sample in edits:
+            if byte:
+                text += f"""
+private theorem probeBytes (n : Nat) : BytesOK (List.replicate n {byte}) := by
+  intro j l h
+  simp [Makoto.Seq.get,l,List.getD_eq_getElem?_getD,List.getElem?_replicate,Word]
+  split <;> simp
+"""
+            for edit, candidate, changed, changes, failed, values, *sample in edits:
                 altered, goals = observe(exe, work, candidate, spec, aggregate=True, flow_count=count)
                 flow_controls.compare_rows(info, goals, changes)
+                examples = probes(failed, values)
                 if kamotsu is not None:
+                    ids = tuple(goal for _, goal, _ in examples)
                     verify_release(kamotsu, altered, goals, sources=(candidate, spec),
-                                   open_ids=(failed,), alloc=True)
+                                   open_ids=ids, alloc=True)
                 text += f"\nnamespace {edit}\n" + evidence(altered, goals, changed, quoter, family)
-                text += rejection(case, goals, failed, *sample, family=family, roots=roots,
-                                  zero_proofs=zero_proofs)
+                for scope, goal, ints in examples:
+                    proof = rejection(case, goals, goal, ints, *sample, family=family, roots=roots,
+                                      byte=byte, byte_proofs=byte_proofs)
+                    text += f"\nnamespace {scope}\n{proof}\nend {scope}\n" if scope else proof
                 text += f"\nend {edit}\n"
         text = header(family) + f"\nnamespace {case}\n" + quoter.declarations() + "\n" + text
         text += f"\nend {case}\n\nend Makoto.S1.{family}.Cases\n"

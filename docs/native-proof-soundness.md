@@ -56,9 +56,10 @@ The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
    add 163 goals and fifteen failures. The [two-array cases](../formal/lean/audit/S1/multi_cases.py)
    add 52 goals and eleven failures. The [three-array cases](../formal/lean/audit/S1/chain_cases.py)
    add 79 goals and six failures. The [nested mixed cases](../formal/lean/audit/S1/forest_cases.py)
-   add 193 goals and nine failures. Across all 78 fixtures, 80 source
+   add 193 goals and nine failures. The [two-loop cases](../formal/lean/audit/S1/grid_cases.py)
+   add 133 goals and ten false rows in nine edits. Across all 81 fixtures, 83 source
    variants pass independent verification and locked rebuilds.
-   The release gate refuses 141 other variants. Source diagnostics
+   The release gate refuses 150 other variants. Source diagnostics
    for invalid loans and moves are counted separately.
 3. The [observer](../formal/lean/audit/S1/production.rs) and
    [release comparisons](../formal/lean/audit/S1/production.py) still mediate
@@ -178,8 +179,19 @@ The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
    executes decoded call plans and the helper statements. Control and
    range expressions use the checked projection. The proof assumes the
    same modeled heap and a fixed helper with three distinct slice roots
-   and a single moved box. It does not yet cover nested loops, arbitrary
-   place expressions or the Rust generator for all programs.
+   and a single moved box.
+   [GridRelease](../formal/lean/audit/S1/GridRelease.lean) checks two
+   nested countdowns with one byte comparison and an allocation in
+   each arm. The checked guard index and each slice endpoint may
+   independently use either counter plus an offset. [GridReach](../formal/lean/audit/S1/GridReach.lean)
+   derives the read bound before using a chosen byte to reach a branch.
+   For a zero threshold only the false arm needs valid ranges.
+   [GridRun](../formal/lean/audit/S1/GridRun.lean) threads the current
+   arrays and allocation cursor through both loops. It proves byte
+   provenance and cleanup of the owning slots for every allocation
+   schedule. The same helper and heap assumptions apply. More general
+   loop bodies, expressions combining counters, arbitrary predicates and
+   the Rust generator for all programs remain open.
    The [length search](../crates/kamotsu/src/native_proof/derivation/length_joins.rs)
    proposes an existing premise split followed by option constructor
    splits. The native tree checker regenerates both children at each

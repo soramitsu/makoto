@@ -28,15 +28,15 @@ structure Checked (g : Call) (s : Frame) (dst k : Nat) : Prop where
 variable {ns : List Nat} {a : Roots} {b : Arg} {g : Call} {s t : Frame}
   {src dst site k r d l h : Nat} {xs : List Value}
 
-private theorem fits (small : k < 2^64) : Ty.usize.Fits k := by
+theorem fits (small : k < 2^64) : Ty.usize.Fits k := by
   change (0 : Int) ≤ k ∧ (k : Int) ≤ 18446744073709551615
   omega
 
-private theorem copied (slot : s src = some (.num .usize k)) :
+theorem copied (slot : s src = some (.num .usize k)) :
     operand s (.copy src) = some (.num .usize k,s) := by
   simp [operand,readSlot,slot,Value.num,Value.allowed,guard]
 
-private theorem compute (loc : Site) (idx : s src = some (.num .usize k))
+theorem compute (loc : Site) (idx : s src = some (.num .usize k))
     (safe : k+d < 2^64) :
     execute loc s (.bind dst (.binary .add (.copy src) (.const (.num .usize d)))) =
       .ok (setSlot s dst (some (.num .usize (k+d : Nat)))) := by
@@ -51,7 +51,7 @@ private theorem compute (loc : Site) (idx : s src = some (.num .usize k))
   rw [← Int.natCast_add,checked,if_pos (fits safe)]
   rfl
 
-private theorem copied_range (loc : Site) (lo : s dst = some (.num .usize l))
+theorem copied_range (loc : Site) (lo : s dst = some (.num .usize l))
     (hi : s (dst+1) = some (.num .usize h)) (root : s r = some (.array xs))
     (live : Bytes xs) (order : l < h) (bound : h ≤ xs.length) :
     execute loc s (.range ⟨r,[]⟩ (.copy dst) (.copy (dst+1)) (dst+2) (dst+3)) =
