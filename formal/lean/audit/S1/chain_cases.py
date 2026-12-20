@@ -98,7 +98,7 @@ theorem matched : {family}.Matches program observed :=
 
 def accept(family):
     proof = "(by decide +kernel)"
-    if family in ("Forest", "Grid"):
+    if family in ("Forest", "Grid", "Nest"):
         proof = f"(({family}.Shape.interval_iff program).mpr {proof})"
     return f"""
 theorem valid : Valid observed.rows :=
@@ -109,7 +109,8 @@ theorem correct : ∀ t, CoreBytes.Projected bytes {family}.decode t → t.Corre
 """
 
 
-def rejection(case, info, failed, values, sizes, grants, flag, *, family, roots, byte, byte_proofs):
+def rejection(case, info, failed, values, sizes, grants, flag, *, family, roots,
+              byte, byte_roots, byte_proofs):
     i = [g["id"] for g in info["goals"]].index(failed)
     goal = info["goals"][i]
     names = goal["binders"]
@@ -118,6 +119,9 @@ def rejection(case, info, failed, values, sizes, grants, flag, *, family, roots,
         raise ValueError(f"counterexample does not match {failed}")
     ints = [values.get(n, 0) for n in names]
     lengths = [sizes.get(n, roots.get(n.partition("_")[2], 0)) for n in names]
+    if byte_roots is not None:
+        fills = [byte if n.partition("_")[2] in byte_roots else 0 for n in names]
+        byte = f"(({fills} : List Int)[i]?.getD 0)"
     if isinstance(flag, bool):
         flag_expr = f"fun _ => {str(flag).lower()}"
     else:
@@ -174,7 +178,8 @@ def probes(failed, values):
             for i, (goal, ints) in enumerate(zip(failed, values, strict=True), 1)]
 
 
-def generate_cases(directory, exe, work, controls, kamotsu, family, cases, roots, *, byte=0):
+def generate_cases(directory, exe, work, controls, kamotsu, family, cases, roots, *,
+                   byte=0, byte_roots=None):
     from production import HERE, observe, verify_release
 
     spec = (HERE / "flow/main.spec.mkt").read_bytes()
@@ -184,6 +189,10 @@ def generate_cases(directory, exe, work, controls, kamotsu, family, cases, roots
             lengths.update(sizes.values())
     lemma = "probeBytes" if byte else "zero_bytes"
     byte_proofs = "\n".join(f"      | exact {lemma} {n}" for n in sorted(lengths))
+    if byte_roots is not None:
+        if not set(byte_roots) <= roots.keys():
+            raise ValueError("unknown root for probe byte")
+        byte_proofs += "".join(f"\n      | exact zero_bytes {n}" for n in sorted(lengths))
     for case, (src, shape), count, digest, edits in cases:
         raw, info = observe(exe, work, src, spec, aggregate=True, flow_count=count)
         if info["core"] != "sha256:" + digest:
@@ -213,7 +222,7 @@ private theorem probeBytes (n : Nat) : BytesOK (List.replicate n {byte}) := by
                 text += f"\nnamespace {edit}\n" + evidence(altered, goals, changed, quoter, family)
                 for scope, goal, ints in examples:
                     proof = rejection(case, goals, goal, ints, *sample, family=family, roots=roots,
-                                      byte=byte, byte_proofs=byte_proofs)
+                                      byte=byte, byte_roots=byte_roots, byte_proofs=byte_proofs)
                     text += f"\nnamespace {scope}\n{proof}\nend {scope}\n" if scope else proof
                 text += f"\nend {edit}\n"
         text = header(family) + f"\nnamespace {case}\n" + quoter.declarations() + "\n" + text

@@ -9,9 +9,9 @@ open Loans
 variable {q : Shape} {s : Frame} {a : Roots} {r n k d i limit : Nat}
   {xs : List Value} {y : Int}
 
-private theorem check_index (slot : s r = some (.array xs)) (typed : Bytes xs)
+theorem check_index (site : Nat) (slot : s r = some (.array xs)) (typed : Bytes xs)
     (read : s d = some (.num .usize i)) (inside : i < xs.length) :
-    execute ⟨6,11⟩ s (.bounds (d+1) (.copy d) ⟨r,[]⟩) =
+    execute ⟨6,site⟩ s (.bounds (d+1) (.copy d) ⟨r,[]⟩) =
       .ok (setSlot s (d+1) (some (.num .usize i))) := by
   have seen : readView s ⟨r,[]⟩ = some ⟨.array xs,some⟩ := by
     simp [readView,view,slot,descend,Value.allowed,allowed_all_iff.mpr (typed.live .read)]
@@ -19,9 +19,9 @@ private theorem check_index (slot : s r = some (.array xs)) (typed : Bytes xs)
   rw [if_neg (by omega)]
   rfl
 
-private theorem load_byte (slot : s r = some (.array xs)) (idx : index s d = some i)
+theorem load_byte (site : Nat) (slot : s r = some (.array xs)) (idx : index s d = some i)
     (hit : xs[i]? = some (.num .u8 y)) :
-    execute ⟨6,12⟩ s (.bind (d+1) (.load ⟨r,[.index d]⟩)) =
+    execute ⟨6,site⟩ s (.bind (d+1) (.load ⟨r,[.index d]⟩)) =
       .ok (setSlot s (d+1) (some (.num .u8 y))) := by
   simp [execute,eval,readView,view,slot,descend,idx,hit,View.child,Value.num,Value.allowed,
     need,Bind.bind,Except.bind]
@@ -59,11 +59,11 @@ theorem Shape.test_ok (bounded : q.Bounded) (fit : q.Fits n k)
   have first := q.index.compute_ok 10 (r+9) idx small
   have stored : State q.sizes t a := base.slot _ (by omega)
   have fixed : State q.sizes u a := stored.slot _ (by omega)
-  have second := check_index (d := r+9) (i := i) (stored.root _ root) (base.typed _ root)
+  have second := check_index 11 (d := r+9) (i := i) (stored.root _ root) (base.typed _ root)
     (if_pos rfl) inside
   have valid : S1.index u (r+10) = some i := by
     simp [S1.index,u,setSlot,Value.num,Forest.fits small,guard]
-  have third := load_byte (fixed.root _ root) valid hit
+  have third := load_byte 12 (fixed.root _ root) valid hit
   have last := compare_byte (s := v) (d := r+11) (y := y) (if_pos rfl) limit
   have flag := Forest.read_flag 14 (r+12) v (decide (y < q.threshold))
   refine ⟨w,?_,(fixed.slot _ (by omega)).slot _ (by omega),?_⟩

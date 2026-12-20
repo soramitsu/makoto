@@ -57,9 +57,10 @@ The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
    add 52 goals and eleven failures. The [three-array cases](../formal/lean/audit/S1/chain_cases.py)
    add 79 goals and six failures. The [nested mixed cases](../formal/lean/audit/S1/forest_cases.py)
    add 193 goals and nine failures. The [two-loop cases](../formal/lean/audit/S1/grid_cases.py)
-   add 133 goals and ten false rows in nine edits. Across all 81 fixtures, 83 source
+   add 133 goals and ten false rows in nine edits. The [nested sum cases](../formal/lean/audit/S1/nest_cases.py)
+   add 304 goals and fourteen false rows in thirteen edits. Across all 87 fixtures, 89 source
    variants pass independent verification and locked rebuilds.
-   The release gate refuses 150 other variants. Source diagnostics
+   The release gate refuses 163 other variants. Source diagnostics
    for invalid loans and moves are counted separately.
 3. The [observer](../formal/lean/audit/S1/production.rs) and
    [release comparisons](../formal/lean/audit/S1/production.py) still mediate
@@ -189,9 +190,19 @@ The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
    [GridRun](../formal/lean/audit/S1/GridRun.lean) threads the current
    arrays and allocation cursor through both loops. It proves byte
    provenance and cleanup of the owning slots for every allocation
-   schedule. The same helper and heap assumptions apply. More general
-   loop bodies, expressions combining counters, arbitrary predicates and
-   the Rust generator for all programs remain open.
+   schedule. The same helper and heap assumptions apply.
+   [NestRelease](../formal/lean/audit/S1/NestRelease.lean) generalizes
+   this to a list of countdowns. Each level adds its decremented
+   counter to a checked running sum. The decision retains the dependence
+   between that sum and the innermost counter. Guards compare bytes
+   from two distinct roots and may combine two comparisons on four
+   distinct roots with `&&` or `||`. This independence permits the
+   [valuation proof](../formal/lean/audit/S1/NestLogic.lean) to exercise
+   the second comparison and either final branch. The [execution proof](../formal/lean/audit/S1/NestRunShort.lean)
+   checks the short-circuit path separately. The induction is independent
+   of depth within the existing Core reader's limits. Arbitrary Boolean
+   expressions, repeated guard roots, mixed call sequences inside these
+   loops and the Rust generator for all programs remain open.
    The [length search](../crates/kamotsu/src/native_proof/derivation/length_joins.rs)
    proposes an existing premise split followed by option constructor
    splits. The native tree checker regenerates both children at each

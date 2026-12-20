@@ -43,7 +43,7 @@ def Shape.schedule (q : Shape) (oracle : Heap.Oracle) (x : Int) (i j cursor : Na
 variable {oracle : Heap.Oracle} {x : Int} {a : Roots} {q : Shape}
   {i j cursor r : Nat} {visit : Visit}
 
-private theorem tour_length (k : Nat)
+theorem tour_length (k : Nat)
     (count : ∀ n c b, (visit n c b).length = k) :
     (tour oracle x visit i cursor a).length = i*k := by
   induction i generalizing cursor a with
@@ -58,7 +58,7 @@ theorem Shape.schedule_length :
     (tour_length (oracle := oracle) (x := x) (i := j) (cursor := c) (a := b)
       (visit := q.visit n) 1 (fun _ _ _ => rfl))
 
-private theorem tour_all {p : Nat × Forest.Call → Prop}
+theorem tour_all {p : Nat × Forest.Call → Prop}
     (each : ∀ k < i, ∀ c b, ∀ u ∈ visit k c b, p u) :
     ∀ u ∈ tour oracle x visit i cursor a, p u := by
   induction i generalizing cursor a with

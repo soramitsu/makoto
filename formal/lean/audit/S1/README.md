@@ -27,6 +27,8 @@ box calls that rotate the roles of three arrays.
 computed endpoints and repeated calls through nested conditionals.
 [GridRelease.lean](GridRelease.lean) covers independent endpoint bases,
 two nested loops and a branch on a byte of the current array.
+[NestRelease.lean](NestRelease.lean) covers a running sum over a list
+of nested countdowns and short-circuit comparisons of current bytes.
 [LinearRelease.lean](LinearRelease.lean)
 checks by-value transfers and cleanup of boxed words.
 This maintainer audit does not raise the assurance stage of a release.
@@ -48,7 +50,7 @@ python3 -B formal/lean/audit/S1/check.py --release --controls --kamotsu target/r
 
 `--release` selects the Rust build for the observer. Without `--kamotsu`,
 the command still observes the compiler and runs the Lean checks, but skips
-native releases. Without `--controls`, it observes the 81 original programs
+native releases. Without `--controls`, it observes the 87 original programs
 and skips their source mutations.
 The script builds all Lean modules in a new temporary directory, replays each
 with `leanchecker` and audits the transitive dependencies of the named
@@ -818,6 +820,47 @@ offset admits separate counterexamples to arithmetic overflow and
 array bounds. Raising the zero threshold to 129 exposes a previously
 unreachable oversized slice on a byte of value 128.
 
+## Running sums and short-circuit comparisons
+
+[NestDecode](NestDecode.lean) reads a nonempty list of countdowns.
+Each level resets its own counter from `i` or `j`, decrements it and
+adds it to the enclosing sum. The sum starts at zero. Every guard
+index and slice endpoint may use either the final counter or the
+accumulated sum plus its own constant. The guard compares two bytes
+using `<` or `>`. It may combine two such comparisons with `&&` or
+`||`. The guard reads distinct roots, which may be modified by the
+calls. The proof is by induction over the list. The existing Core
+reader still limits the depth of the trees it accepts.
+
+[NestGoals](NestGoals.lean) emits five obligations per level. A
+subtraction and sum must fit even if the next loop has no iterations.
+[NestInterval](NestInterval.lean) checks the largest sum at each
+reached level. At the innermost loop the sum equals the preceding
+sum plus the final counter. The largest endpoints occur when both
+are maximal. Comparing endpoints cancels the final counter, leaving
+only the extrema of the preceding sum to check. This gives an exact
+decision without enumerating any counter domain.
+
+[NestReach](NestReach.lean) builds valuations for all admissible cuts.
+[NestLogic](NestLogic.lean) assigns bytes so that the second comparison
+is reached and either final result is possible. Its own bounds rows
+use only the declarations on the reached path. The join includes the
+constant path's declarations too, in a different order for each
+operator. [NestRunShort](NestRunShort.lean) proves that a skipped
+comparison performs neither its reads nor its index arithmetic.
+[NestRelease](NestRelease.lean) connects the row decision to execution
+of the decoded call plans. The number of allocation attempts is the
+product of the selected input counts, including refusals. The proof
+tracks the origin of each resulting byte and clears both arms' option
+and box slots.
+
+The [six compiled cases](nest_inputs.py) cover 304 obligations. They
+include a single counter equal to the sum, four levels with shared
+guard roots, an empty inner loop after a near-limit sum and both
+short-circuit operators. Thirteen source edits produce fourteen false
+rows. [Execution controls](NestRunExamples.lean) also change a later
+decision by changing which earlier allocation succeeds.
+
 ## Remaining boundary
 
 [Inventory](inventory.py) checks the host operations against both the
@@ -833,11 +876,12 @@ for the production intrinsic and host adapters. Host reply restrictions are
 runtime assumptions. Task handle discipline and the full runtime scheduler
 trace also need a production bridge. The nested mixed proof fixes the
 helper body, three distinct arrays per call, the formal modes and one
-moved box per success. The two-loop proof fixes one byte comparison
-and one allocation per iteration. Expressions combining both counters,
-deeper nesting, arbitrary predicates and call sequences inside those
-loops, nested places, several disjoint loans on one root alongside
-other roots and multiple moved owners per call remain open.
+moved box per success. The variable-depth proof fixes a chain of
+countdowns with one allocation attempt per innermost iteration. Open
+cases include branching or repeated calls at intermediate levels,
+other arithmetic combinations, general Boolean expressions, repeated
+guard roots, nested places and several disjoint loans on one root
+alongside other roots. Multiple moved owners per call remain open.
 Partial moves, other noncopy aggregates, allocator and destructor
 behavior, indirect calls, mutual recursion, public contract cases and
 procedures allowed to diverge remain open. The per-call

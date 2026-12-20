@@ -24,6 +24,7 @@ import host_table
 import linear_cases
 import multi_cases
 import mutable_cases
+import nest_cases
 import projection_cases
 import tuple_cases
 
@@ -495,4 +496,5 @@ end {label}
         chain_cases.generate(directory, exe, work, controls, kamotsu)
         forest_cases.generate(directory, exe, work, controls, kamotsu)
         grid_cases.generate(directory, exe, work, controls, kamotsu)
+        nest_cases.generate(directory, exe, work, controls, kamotsu)
     print(f"Observed {info['core']} and {len(info['goals'])} ordered rules-2 statements", flush=True)

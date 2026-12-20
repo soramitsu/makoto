@@ -39,13 +39,15 @@ private def readArg (n dst site : Nat) : Schema.Stmt → Schema.Stmt → Schema.
     return ⟨p,← readIndex n dst site a,← readIndex n (dst+1) (site+1) b⟩
   | _,_,_ => none
 
-private def readSite (n dst site : Nat) : List Schema.Stmt → Option Call
+-- The root count determines the allocator's x operand, while the base
+-- identifies the two index operands. A deeper loop can shift just the latter.
+def readSiteFrom (n base dst site : Nat) : List Schema.Stmt → Option Call
   | [a,b,c,d,e,f,g,h,i,⟨.Call none (.Fn 5)
         [.Mut ⟨p,[.Range l u]⟩,.Shared ⟨q,[.Range m v]⟩,
          .Mut ⟨r,[.Range k w]⟩,.Value (.Move z)] [],s,_⟩] => do
-    let x ← readArg n (dst+2) (site+2) a b c
-    let y ← readArg n (dst+6) (site+5) d e f
-    let t ← readArg n (dst+10) (site+8) g h i
+    let x ← readArg base (dst+2) (site+2) a b c
+    let y ← readArg base (dst+6) (site+5) d e f
+    let t ← readArg base (dst+10) (site+8) g h i
     guard (s == site+11 && z == dst+1 && p == x.root && q == y.root && r == t.root)
     guard (l == dst+4 && u == dst+5 && m == dst+8 && v == dst+9 && k == dst+12 && w == dst+13)
     let call : Call := ⟨x,y,t⟩
@@ -53,12 +55,16 @@ private def readSite (n dst site : Nat) : List Schema.Stmt → Option Call
     return call
   | _ => none
 
-private def readArm (n dst site : Nat) : List Schema.Stmt → Option Call
+private def readSite (n dst site : Nat) := readSiteFrom n n dst site
+
+def readArmFrom (n base dst site : Nat) : List Schema.Stmt → Option Call
   | [⟨.Call (some opt) (.Fn 8) [.Value (.Copy x)] [],a,_⟩,
      ⟨.Switch (.Move test) [⟨.Bind 1 [some z],body⟩,⟨.None,[]⟩],b,_⟩] => do
     guard (a == site && b == site+1 && x == n+1 && opt == dst && test == opt && z == dst+1)
-    readSite n dst site body
+    readSiteFrom n base dst site body
   | _ => none
+
+private def readArm (n dst site : Nat) := readArmFrom n n dst site
 
 private def readGuard (n : Nat) :
     List Schema.Stmt → Option (Nat × Index × Nat × Call × Call)
@@ -72,7 +78,7 @@ private def readGuard (n : Nat) :
     return (root,index,← Owned.decimal false t,← readArm n (n+13) 15 yes,← readArm n (n+27) 27 no)
   | _ => none
 
-private def readLoop (seed counter site : Nat) :
+def readLoop (seed counter site : Nat) :
     List Schema.Stmt → Option (Nat × List Schema.Stmt)
   | [⟨.Let dst (.Use (.Copy src)),s,_⟩,
      ⟨.While [⟨.Let flag (.Binary .Gt (.Copy i) (.Const (.Int "0" .Usize))),a,_⟩]
@@ -86,16 +92,16 @@ private def readLoop (seed counter site : Nat) :
     return (← Multi.upper counter invs,rest)
   | _ => none
 
-private def root : Schema.LocalDecl × Nat → Option Nat
+def root : Schema.LocalDecl × Nat → Option Nat
   | (⟨.Source name 0,.Array (.Int .U8) m,false,false,_⟩,i) =>
     if name == "p" ++ toString i then some m else none
   | _ => none
 
-private def readPost (sizes : List Nat) (clause : Schema.Clause) : Option (Nat × Nat) := do
+def readPost (sizes : List Nat) (clause : Schema.Clause) : Option (Nat × Nat) := do
   let .Binary .Eq ⟨.SeqLen ⟨.View ⟨.Local i,_,_⟩,_,_⟩,_,_⟩ _ := clause.prop.kind | none
   return (i,← Multi.post i (← sizes[i]?) clause)
 
-private def armLocals (t shadow : Nat) : List Schema.LocalDecl → Bool
+def armLocals (t shadow : Nat) : List Schema.LocalDecl → Bool
   | ⟨.Temp j,.Option (.Box (.Int .U8)),false,false,_⟩ ::
     ⟨.Source "z" z,.Box (.Int .U8),false,false,_⟩ :: rest =>
     j == t && z == shadow && rest.length == 12 && rest.zipIdx.all fun

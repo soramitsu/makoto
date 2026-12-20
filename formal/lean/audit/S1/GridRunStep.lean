@@ -6,15 +6,15 @@ including the move into formal 3 and its consumption before return. -/
 namespace Makoto.S1.Grid
 open Forest (Roots State Delta)
 
-variable {s : Frame} {ns : List Nat} {a : Roots} {g : Call} {dst n k : Nat} {x : Int}
+variable {s : Frame} {ns : List Nat} {a : Roots} {g : Call} {dst n k r : Nat} {x : Int}
 
 theorem Call.step_ok (site : Nat) (oracle : Heap.Oracle) (cursor : Nat)
-    (base : State ns s a) (idx : Counters s ns.length n k)
+    (base : State ns s a) (idx : Counters s r n k)
     (arg : s (ns.length+1) = some (.num .u8 x)) (small : Ty.u8.Fits x)
-    (early : ns.length+6 < dst) (tiny : ∀ z ∈ ns, z ≤ 65535)
+    (far : ns.length ≤ r) (early : r+6 < dst) (tiny : ∀ z ∈ ns, z ≤ 65535)
     (ord : g.Bounded ns.length) (fit : g.Fits ns n k)
     (free : s dst = none ∧ s (dst+1) = none) :
-    ∃ t, g.step oracle ns.length dst site s cursor = some (t,cursor+1) ∧
+    ∃ t, g.step oracle ns.length dst site s cursor r = some (t,cursor+1) ∧
       State ns t (if oracle cursor then (g.atPoint n k).changed 0 x a else a) ∧
       Delta ns.length (dst+2) (dst+14) s t := by
   have alloc := Forest.allocate arg free oracle cursor
@@ -23,9 +23,9 @@ theorem Call.step_ok (site : Nat) (oracle : Heap.Oracle) (cursor : Nat)
   let v := setSlot s (dst+1) (some (.box (.num .u8 x)))
   have store : State ns v a := base.slot _ (by omega)
   have fixed (j : Nat) (h : j ≠ dst+1) : v j = s j := slot_frame _ _ h
-  have current : Counters v ns.length n k :=
+  have current : Counters v r n k :=
     ⟨(fixed _ (by omega)).trans idx.outer,(fixed _ (by omega)).trans idx.inner⟩
-  obtain ⟨u,run,stored,checked,stable⟩ := ranges_ok site store current early tiny ord fit
+  obtain ⟨u,run,stored,checked,stable⟩ := ranges_ok site store current far early tiny ord fit
   have pack : u (dst+1) = some (.box (.num .u8 x)) :=
     (stable.off _ (by omega) (by omega)).trans (if_pos rfl)
   obtain ⟨bounds,actual⟩ := specialize tiny ord fit

@@ -23,6 +23,7 @@ import linear_cases
 import loan_matrix
 import multi_cases
 import mutable_cases
+import nest_cases
 import production
 import projection_cases
 import tuple_cases
@@ -77,7 +78,11 @@ ForestRunOrigin ForestRun ForestReplay ForestRunExamples ForestRelease
 GridSyntax GridDecodePlans GridDecode GridInterval GridFlow GridGoals GridDecodeOrder
 GridChecks GridProbe GridCuts GridSufficient GridModels GridReach GridNecessary
 GridRunCode GridDecodeReplay GridRunRanges GridRunStep GridRunSchedule GridRunGuard
-GridRunBranch GridRunCountdown GridRun GridRunExamples GridRelease""".split()
+GridRunBranch GridRunCountdown GridRun GridRunExamples GridRelease
+NestSyntax NestDecodePlans NestDecode NestInterval NestGoals NestDecodeOrder
+NestCuts NestSufficient NestModels NestReach NestProbe NestLogic NestNecessary
+NestRunCode NestDecodeReplay NestRunSchedule NestRunGuard NestRunShort NestRunBranch NestRunLevels
+NestRun NestRunExamples NestRelease""".split()
 CHECKED = """run_safe terminates Terminates.completes sound Forward.exact_wp Forward.exact
 Forward.sound Join.join Join.distinct Join.continuation
 Cuts.intersection Cuts.history Cuts.allocated Cuts.increasing Cuts.distinct Cuts.entry
@@ -183,7 +188,7 @@ Bridge.Inventory.unique Bridge.Extended.selected Bridge.Controls.tuple_ranks""".
 CHECKED += accumulator.NAMES + extended.NAMES + tuple_cases.NAMES + mutable_cases.NAMES + control_cases.NAMES
 CHECKED += projection_cases.NAMES + linear_cases.NAMES + dynamic_cases.NAMES
 CHECKED += array_cases.NAMES + cross_cases.NAMES + multi_cases.NAMES + chain_cases.NAMES
-CHECKED += forest_cases.NAMES + grid_cases.NAMES
+CHECKED += forest_cases.NAMES + grid_cases.NAMES + nest_cases.NAMES
 CHECKED += ["Loans." + name for name in """
 snapshot_bindings Window.Independent.symm Window.apart_iff Window.pairs_iff
 Window.Valid.root_eq Window.indices_stable Window.read_atIndex Window.read_slice
@@ -304,8 +309,28 @@ Shape.necessary Shape.iff_safe Shape.exit_iff
 run_put run_site_of replay_fn Counters.keep Index.compute_ok Arg.specialize Call.specialize
 Arg.check_ok Call.ranges_ok Call.step_ok Shape.schedule_length Shape.within Shape.untouched
 Shape.takeYes_positive Shape.test_ok Ready.transfer Shape.branch_ok start_ok Shape.complete Shape.correct
+check_index load_byte tour_all tour_length
 Controls.zero_threshold
 Shape.Correct.initial Controls.reread Controls.mixed_results Controls.checks
+matches_iff matches_interval decoded_execution Execution.postconditions Execution.untouched
+Execution.initial released refused""".split()]
+CHECKED += ["Nest." + name for name in """
+Shape.mem_cuts Shape.cuts_nodup Shape.post_roots source_slots Connected.site Connected.helper
+load_source bounded put_body projected connected Controls.layers Controls.loads Controls.guards
+Controls.topology Controls.short_decode Controls.short_layout load_inside arg_inside call_inside
+extra_inside Shape.interior Shape.scan_iff Shape.safe_iff
+Shape.interval_iff Scope.steps_order Shape.core_order Shape.exit_order Shape.order Connected.order
+Connected.cuts_eq initial_iff first_prepared init_prefix cut_lengths after_prefix descend
+Prepared.plus Prepared.push Prepared.control Load.valid_rows first_prefix arm_prefix Prepared.more
+Prepared.leaf Prepared.steps
+Shape.sufficient Paints.lengths Paints.arrays painted first_reach Fixed.seed cut_width Fixed.cut
+control_ok Reach.entry next_width Fixed.next Reach.advance Shape.exit_iff Load.realize Shape.color_byte
+Load.rebind mark_small compare_ok first_model extra_ok Reach.extra rhs_model join_model guard_width
+arm_model probe_arm Reach.leaf Reach.steps Shape.necessary Shape.iff_safe
+run_put run_site_of replay_fn Layer.seed_le Shape.schedule_length Shape.within Shape.untouched
+Load.read_ok pairCode_ok Extra.short_ok Shape.test_ok Shape.branch_ok budget_le accumulate_ok
+Shape.levels_ok Shape.complete Controls.short_circuit Controls.joined_results
+Shape.correct Shape.Correct.initial Controls.reread Controls.mixed_results Controls.checks
 matches_iff matches_interval decoded_execution Execution.postconditions Execution.untouched
 Execution.initial released refused""".split()]
 CHECKED += ["Loans." + name for name in """
@@ -381,11 +406,11 @@ Straight.changed_refused Straight.changed_false""".split() + flow_controls.NAMES
 CONTROLS += extended.CONTROLS + tuple_cases.CONTROLS + mutable_cases.CONTROLS + control_cases.CONTROLS
 CONTROLS += projection_cases.CONTROLS + linear_cases.CONTROLS + dynamic_cases.CONTROLS
 CONTROLS += array_cases.CONTROLS + cross_cases.CONTROLS + multi_cases.CONTROLS + chain_cases.CONTROLS
-CONTROLS += forest_cases.CONTROLS + grid_cases.CONTROLS
+CONTROLS += forest_cases.CONTROLS + grid_cases.CONTROLS + nest_cases.CONTROLS
 GENERATED = [*extended.MODULES, *tuple_cases.MODULES, *mutable_cases.MODULES, *control_cases.MODULES]
 GENERATED += projection_cases.MODULES + linear_cases.MODULES + dynamic_cases.MODULES
 GENERATED += array_cases.MODULES + cross_cases.MODULES + multi_cases.MODULES + chain_cases.MODULES
-GENERATED += forest_cases.MODULES + grid_cases.MODULES
+GENERATED += forest_cases.MODULES + grid_cases.MODULES + nest_cases.MODULES
 
 
 def replay(directory, name):

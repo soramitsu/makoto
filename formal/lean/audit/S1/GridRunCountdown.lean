@@ -7,7 +7,7 @@ namespace Makoto.S1.Grid
 open Forest (Roots Action Delta effect)
 
 variable {ns : List Nat} {s : Frame} {a : Roots} {x : Int}
-  {site src dst i k bound cursor : Nat} {oracle : Heap.Oracle}
+  {site src dst i k bound cursor gap : Nat} {oracle : Heap.Oracle}
   {body : Nat → Action} {visit : Visit}
 
 private def lowered (s : Frame) (dst k : Nat) : Frame :=
@@ -35,19 +35,19 @@ private theorem decrement (site : Nat) (act : Action) (fuel cursor : Nat)
   rfl
 
 def BodyOK (ns : List Nat) (oracle : Heap.Oracle) (x : Int) (dst i bound : Nat)
-    (body : Nat → Action) (visit : Visit) (s : Frame) :=
-  ∀ k < i, ∀ t c b, Ready ns t b x → Delta ns.length dst (ns.length+41) s t →
+    (body : Nat → Action) (visit : Visit) (s : Frame) (gap : Nat := 13) :=
+  ∀ k < i, ∀ t c b, Ready ns t b x gap → Delta ns.length dst (ns.length+gap+28) s t →
     t dst = some (.num .usize k) →
-    Complete ns oracle x (dst+3) bound body (visit k c b) t c b
+    Complete ns oracle x (dst+3) bound body (visit k c b) t c b gap
 
 private theorem countdown_ok (site cursor : Nat)
-    (ready : Ready ns s a x) (idx : s dst = some (.num .usize i))
-    (low : ns.length+1 < dst) (high : dst+3 ≤ ns.length+13)
-    (small : i < 2^64) (each : BodyOK ns oracle x dst i bound body visit s) :
+    (ready : Ready ns s a x gap) (idx : s dst = some (.num .usize i))
+    (low : ns.length+1 < dst) (high : dst+3 ≤ ns.length+gap)
+    (small : i < 2^64) (each : BodyOK ns oracle x dst i bound body visit s gap) :
     let xs := tour oracle x visit i cursor a
     ∃ t, (∀ fuel inner, i < fuel → bound < inner →
       countdown site dst (body inner) fuel s cursor = some (t,cursor+xs.length)) ∧
-      Ready ns t (effect oracle x xs cursor a) x ∧ Delta ns.length dst (ns.length+41) s t := by
+      Ready ns t (effect oracle x xs cursor a) x gap ∧ Delta ns.length dst (ns.length+gap+28) s t := by
   induction i generalizing cursor s a with
   | zero =>
     let t := setSlot s (dst+1) (some (.scalar (.flag false)))
@@ -65,10 +65,10 @@ private theorem countdown_ok (site cursor : Nat)
       (Delta.slot s (.flag true) (by omega) (by omega)).trans
         ((Delta.slot t (.num .usize k) (by omega) (by omega)).trans
           (Delta.slot u (.num .usize k) (by omega) (by omega)))
-    have current : Ready ns v a x := ready.transfer
+    have current : Ready ns v a x gap := ready.transfer
       (((ready.base.slot _ (by omega)).slot _ (by omega)).slot _ (by omega))
       d low (by intros; omega)
-    have advance := d.widen (p := dst) (q := ns.length+41) (by omega) (by omega)
+    have advance := d.widen (p := dst) (q := ns.length+gap+28) (by omega) (by omega)
     obtain ⟨w,run,stored,frame⟩ := each k (by omega) v cursor a current advance (if_pos rfl)
     have next : w dst = some (.num .usize k) :=
       (frame.off _ (by omega) (by omega)).trans (if_pos rfl)
@@ -85,16 +85,16 @@ private theorem countdown_ok (site cursor : Nat)
     exact tail f inner (by omega) room
 
 theorem start_ok (site cursor : Nat)
-    (ready : Ready ns s a x) (idx : s src = some (.num .usize i))
-    (low : ns.length+1 < dst) (high : dst+3 ≤ ns.length+13)
-    (small : i < 2^64) (each : BodyOK ns oracle x dst i bound body visit s) :
+    (ready : Ready ns s a x gap) (idx : s src = some (.num .usize i))
+    (low : ns.length+1 < dst) (high : dst+3 ≤ ns.length+gap)
+    (small : i < 2^64) (each : BodyOK ns oracle x dst i bound body visit s gap) :
     Complete ns oracle x dst (max i bound)
       (fun fuel => start site src dst (body fuel) fuel)
-      (tour oracle x visit i cursor a) s cursor a := by
+      (tour oracle x visit i cursor a) s cursor a gap := by
   let t := setSlot s dst (some (.num .usize i))
   have d : Delta ns.length dst (dst+1) s t := Delta.slot s _ (by omega) (by omega)
   have current := ready.transfer (ready.base.slot _ (by omega)) d low (by intros; omega)
-  have init := d.widen (p := dst) (q := ns.length+41) (by omega) (by omega)
+  have init := d.widen (p := dst) (q := ns.length+gap+28) (by omega) (by omega)
   obtain ⟨out,run,stored,last⟩ := countdown_ok (i := i) (dst := dst) (body := body)
     (visit := visit) (oracle := oracle) (bound := bound) site cursor current (if_pos rfl)
     low high small (fun k lt p c b ok frame => each k lt p c b ok (init.trans frame))

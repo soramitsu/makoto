@@ -6,26 +6,26 @@ branch. Ordinary scratch slots may retain scalar values. -/
 namespace Makoto.S1.Grid
 open Forest (Roots State Delta Action Attempts effect)
 
-def Vacant (s : Frame) (r : Nat) :=
-  ∀ d, d = r+13 ∨ d = r+27 → s d = none ∧ s (d+1) = none
+def Vacant (s : Frame) (r : Nat) (gap : Nat := 13) :=
+  ∀ d, d = r+gap ∨ d = r+gap+14 → s d = none ∧ s (d+1) = none
 
-structure Ready (ns : List Nat) (s : Frame) (a : Roots) (x : Int) : Prop where
+structure Ready (ns : List Nat) (s : Frame) (a : Roots) (x : Int) (gap : Nat := 13) : Prop where
   base : State ns s a
   arg : s (ns.length+1) = some (.num .u8 x)
-  free : Vacant s ns.length
+  free : Vacant s ns.length gap
 
 def Complete (ns : List Nat) (oracle : Heap.Oracle) (x : Int) (lo bound : Nat)
-    (run : Nat → Action) (xs : Attempts) (s : Frame) (cursor : Nat) (a : Roots) :=
+    (run : Nat → Action) (xs : Attempts) (s : Frame) (cursor : Nat) (a : Roots) (gap : Nat := 13) :=
   ∃ t, (∀ fuel, bound < fuel → run fuel s cursor = some (t,cursor+xs.length)) ∧
-    Ready ns t (effect oracle x xs cursor a) x ∧ Delta ns.length lo (ns.length+41) s t
+    Ready ns t (effect oracle x xs cursor a) x gap ∧ Delta ns.length lo (ns.length+gap+28) s t
 
 variable {ns : List Nat} {q : Shape} {s t : Frame} {a b : Roots} {x : Int}
   {lo hi n k cursor : Nat} {oracle : Heap.Oracle}
 
-theorem Ready.transfer (before : Ready ns s a x) (arr : State ns t b)
+theorem Ready.transfer {gap : Nat} (before : Ready ns s a x gap) (arr : State ns t b)
     (d : Delta ns.length lo hi s t) (low : ns.length+1 < lo)
-    (off : ∀ j, j = ns.length+13 ∨ j = ns.length+27 → j+1 < lo ∨ hi ≤ j) :
-    Ready ns t b x := by
+    (off : ∀ j, j = ns.length+gap ∨ j = ns.length+gap+14 → j+1 < lo ∨ hi ≤ j) :
+    Ready ns t b x gap := by
   refine ⟨arr,(d.off _ (by omega) (by omega)).trans before.arg,?_⟩
   intro j pos
   have := off j pos
@@ -42,11 +42,11 @@ theorem Shape.branch_ok (bounded : q.Bounded) (fit : q.Fits n k)
   let r := q.sizes.length
   obtain ⟨t,tested,stored,d⟩ := q.test_ok bounded fit ready.base idx
   have current := ready.transfer stored d (by omega) (by intros; omega)
-  have pos := idx.keep d (by omega)
+  have pos := idx.keep d (Nat.le_refl _) (by omega)
   obtain ⟨tiny,_,_,_,_,_,_,_,yes,no,_⟩ := bounded
   cases choice : q.takeYes n k a
   · obtain ⟨out,done,arr,stable⟩ :=
-      Call.step_ok 27 oracle cursor stored pos current.arg small (by omega) tiny no fit.2.2
+      Call.step_ok 27 oracle cursor stored pos current.arg small (Nat.le_refl _) (by omega) tiny no fit.2.2
         (current.free (r+27) (.inr rfl))
     refine ⟨out,?_,?_,(d.widen (by omega) (by omega)).trans (stable.widen (by omega) (by omega))⟩
     · intro fuel enough
@@ -54,7 +54,7 @@ theorem Shape.branch_ok (bounded : q.Bounded) (fit : q.Fits n k)
     · simp only [visit,pick,choice,Bool.false_eq_true,if_false,effect]
       exact current.transfer arr stable (by omega) (by intros; omega)
   · obtain ⟨out,done,arr,stable⟩ :=
-      Call.step_ok 15 oracle cursor stored pos current.arg small (by omega) tiny yes
+      Call.step_ok 15 oracle cursor stored pos current.arg small (Nat.le_refl _) (by omega) tiny yes
         (fit.2.1 (takeYes_positive choice))
         (current.free (r+13) (.inl rfl))
     refine ⟨out,?_,?_,(d.widen (by omega) (by omega)).trans (stable.widen (by omega) (by omega))⟩

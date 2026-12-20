@@ -22,10 +22,11 @@ def Call.ranges (g : Call) (site n dst : Nat) (s : Frame) : Option Frame := do
   let u ← g.b.check (site+5) n (dst+6) t
   g.c.check (site+8) n (dst+10) u
 
+-- The caller keeps x at n+1. Deeper nests shift the counter pair independently.
 def Call.step (g : Call) (oracle : Heap.Oracle) (n dst site : Nat)
-    (s : Frame) (cursor : Nat) : Option (Frame × Nat) := do
+    (s : Frame) (cursor : Nat) (src : Nat := n) : Option (Frame × Nat) := do
   let ((grant,t),next) ← Chain.runBox (allocPlan n dst) dst s oracle cursor
-  if grant then return (← Chain.invoke (g.plan dst) (← g.ranges site n dst t),next)
+  if grant then return (← Chain.invoke (g.plan dst) (← g.ranges site src dst t),next)
   return (t,next)
 
 def Shape.test (q : Shape) (s : Frame) : Option (Bool × Frame) := do
