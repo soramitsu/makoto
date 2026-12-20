@@ -38,7 +38,11 @@ Try the [two-hop network](../examples/learn-graph/README.md),
 [eight-hop walk counter](../examples/learn-deep-graph/README.md) to see
 how the distance to the root affects a prediction. The
 [attributed graph](../examples/learn-features/README.md) uses two readings
-per vertex and two per edge. The [recursive tree sum](../examples/learn-fold/README.md)
+per vertex and two per edge. The [eight-hop relay with features](../examples/learn-deep-features/README.md)
+combines all four channels over eight rounds. The
+[supply example](../examples/learn-hidden/README.md) keeps two hidden
+values per vertex and learns when to subtract them.
+The [recursive tree sum](../examples/learn-fold/README.md)
 learns one rule that applies at every depth.
 
 ## Run the native benchmarks
@@ -48,7 +52,7 @@ Each driver learns and checks the functions before timing them. Reports
 include the fit and raw timing pairs.
 
 ```sh
-for suite in learn learn-general learn-graph learn-features learn-deep-graph learn-fold; do
+for suite in learn learn-general learn-graph learn-features learn-deep-graph learn-deep-features learn-hidden learn-fold; do
     python3 -B "examples/$suite/benchmark.py" \
         --kamotsu "$tools/kamotsu" --makotoc "$tools/makotoc" \
         --report "$out/$suite.json" || break
@@ -71,13 +75,19 @@ run the [structured benchmark](../crates/makoto-learn/examples/structured.rs).
 
 ```sh
 cargo run --locked --release -p makoto-learn --example structured
+cargo run --locked --release -p makoto-learn --example hidden_graph
 ```
 
-It reports the median of nine runs after one warm-up. Each sparse graph
+Both report the median of nine runs after one warm-up. Each sparse graph
 fit uses 48 graphs with 9, 1,024 or 4,096 vertices. Only nine vertices can
 reach the root in eight hops. A second fit combines eight hops with two
 node and two edge features and checks 80 unseen chains. The last measurement
 times iterative prediction over 262,144 linked tree nodes.
+The [hidden state benchmark](../crates/makoto-learn/examples/hidden_graph.rs)
+tests widths two through four, including signed readouts, an update
+that mixes channels before clipping and large disconnected graphs.
+The [interpreter benchmark](../examples/learn-fold/README.md#benchmark-the-interpreter)
+runs learned Makoto code on a small worker stack with contracts enabled.
 
 ## Define what a replacement may do
 
@@ -228,7 +238,7 @@ even if a fitted weight is zero. The [feature example](../examples/learn-feature
 shows the Makoto arguments corresponding to this JSON row.
 
 The fitter learns signed projections for the two feature matrices.
-Each vertex keeps one byte of state. Each edge adds a learned offset
+At width one, each vertex keeps one byte of state. Each edge adds a learned offset
 to the sender's previous state before clipping the individual message.
 
 ```text
@@ -249,6 +259,64 @@ For two-hop models returning only the final incoming update, native
 selection also times a version that gathers the required neighborhoods
 directly on graphs of at most 16 edges. The `small-graph-gather` attempt
 and the standard version must each pass the same checks before timing.
+
+For networks with a scalar state and three or more hops, the
+`saturating-scatter` variant can skip the update pass over all vertices.
+It applies when each intermediate layer is a clipped sum of nonnegative
+messages and the network reads the final root state. Clipping after each
+addition gives the same result. The code alternates two byte buffers.
+
+### Vector hidden states
+
+The number of input features and the number of hidden values per vertex
+can differ. Use either graph input format above with `--architecture gnn`
+or `--architecture auto`. The output remains a single byte at the root.
+
+| Width option | Search |
+| --- | --- |
+| Omitted | Try the existing scalar candidates first. If none meet the error budget, try widths 2, 3 and 4 until one succeeds |
+| `--hidden-width 1` | Fit the scalar GNN only |
+| `--hidden-width 2`, `3` or `4` | Fit vector GNNs of that width only |
+| `--hidden-width auto` | Compare all widths using the same teacher observations and selection policy |
+
+Native selection reserves room within its 16 attempts for the proposal
+with the lowest maximum observed error at each width and for one ordinary
+reducer when applicable. This includes optimized versions when available.
+Ties and remaining slots follow the original latency ranking.
+
+For width W, each vertex holds W bytes. In the equations below, clip
+acts independently on each component, limiting it to 0–255. N and E
+are the learned node and edge projections. A and B are W-by-W matrices
+that can change at each layer.
+
+```text
+h₀(v) = clip(N × nodes[v])
+m(e) = clip(h(source(e)) + E × edge_features[e])
+h_next(v) = clip(A × h(v) + B × sum(m(e) for e entering v) + b)
+answer = clip(dot(readout, h_final(root)) + bias)
+```
+
+A row of B can subtract two large sums. Clipping the sums before
+applying that row would lose the difference. The generated code keeps
+wide accumulators when signed terms can cancel. Self-loops and parallel
+edges use the same prior states as all other edges. For a four-channel
+model with three or more hops and wide sums, allow 80 KiB for the full
+graph buffers alone (four byte arrays and four `u32` arrays of length
+4,096). The small-stack tree benchmark measures a separate code path.
+
+The [fitter](../crates/makoto-learn/src/hidden_graph/search.rs) tries
+propagation, residual updates and a channel that stores another channel's
+previous value. It refines projections and layer coefficients using the
+root labels. Weights range from −2 to 2, biases from −255 to 255.
+The search uses up to 128 graphs for the hidden layers, refits the
+readout on every observation and checks the error budget on every row.
+It can miss valid models. Inspect `model.hidden_width`, `model.layers`,
+`model.readout` and the width and hop count on each GNN trial.
+
+In the [supply example](../examples/learn-hidden/README.md) two hidden
+channels keep supply and demand separate until the last step.
+In the [walk counter](../examples/learn-deep-graph/README.md), a single
+input reading feeds two channels that track different path lengths.
 
 ## Learn a recursive tree function
 
@@ -274,8 +342,12 @@ Its decreasing counter starts at `u64::MAX`. There is no training-depth
 cutoff. Both checked and release C lower these calls to an explicit stack
 of pending work. The first 32 frames use fixed local storage. Additional
 frames use heap pages and are released during traversal. Native call stack
-usage is independent of depth. The interpreter still defaults to 2,000
-active calls. Use the native proof profile for recursive records.
+usage is independent of depth. The [interpreter](../crates/makoto-interp/NOTES.md)
+borrows subtrees and saves pending work on the heap for direct child
+folds. Use `TreeInput` to release very deep inputs iteratively. The
+default interpreter retains its step budget. Explicit `with_limits`
+call-depth limits still count every recursive call.
+Use the native proof profile for recursive records.
 Proof replay establishes the sealed postconditions.
 Test deeper trees independently because a rule that fits every training
 subtree can still make errors on larger inputs.
@@ -294,7 +366,7 @@ Other numeric signatures default to automatic selection.
 | `tree` | Axis-aligned regression tree with depth limits 1, 2, 3, 4, 6 and 8. The last depth can use balanced splits to fit an arbitrary one-coordinate mapping of up to 256 distinct inputs |
 | `relu` | A linear term plus a weighted sum of up to 1, 2, 4 or 8 rectified affine functions, followed by integer division |
 | `deep` | Two to four hidden layers with one learned ReLU per layer, skip connections from the inputs and an integer output layer |
-| `gnn` | One to eight rounds of incoming messages, with optional node and edge projections |
+| `gnn` | One to eight rounds of incoming messages with one to four hidden bytes per vertex and optional node and edge projections |
 | `fold` | One shared regression rule applied bottom-up to a recursive record |
 | `scale` | The special unsigned channel model `x / d` with a divisor between 256 and 65,535 |
 
@@ -378,7 +450,9 @@ Native selection requires Clang on macOS or Linux. Each candidate uses the
 same deterministic subset of observations, up to 256 fixed inputs or 64
 variable-sized inputs. Lookup uses its own key probes. The runner compares
 both implementations against their respective interpreter results, warms
-up, and alternates which implementation runs first over 16 pairs. Compilation
+up, and alternates which implementation runs first over 16 pairs. If a batch
+is too short for the clock to register, it restarts all pairs with twice as
+many repetitions, up to 262,144 calls per implementation per batch. Compilation
 and correctness checks are outside the timed region. A native error stops
 publication. The measured time is **batch throughput** in nanoseconds per
 call and can include vectorization and inlining. It varies with host load and

@@ -620,6 +620,37 @@ fn shared_tree_rule_handles_unseen_depth_and_both_branches() {
             vec![Value::int(val, IntTy::U8), child(left), child(right)],
         )
     };
+    // Run the actual learned helper with contracts enabled, well beyond
+    // the regular interpreter's 2,000-call limit. Only the last node
+    // contributes, so truncating either branch changes the answer.
+    let mut path = node(137, None, None);
+    for i in 1..16_384 {
+        path = if i % 2 == 0 {
+            node(0, Some(path), None)
+        } else {
+            node(0, None, Some(path))
+        };
+    }
+    let input = makoto_interp::TreeInput::new(path);
+    let program = lib.program();
+    let interp = Interpreter::new(program).unwrap();
+    for item in ["score", "preview"] {
+        let index = program
+            .fns
+            .iter()
+            .position(|f| f.name == QName::new("tree", item))
+            .unwrap();
+        let run = interp
+            .run_function(
+                FnId(index as u32),
+                std::slice::from_ref(input.value()),
+                &[],
+                &mut std::io::sink(),
+            )
+            .unwrap();
+        assert!(run.contracts_ok());
+        assert_eq!(run.outcome, Outcome::Returned(Value::int(137, IntTy::U8)));
+    }
     let mut deep = node(1, None, None);
     for i in 0..24 {
         let leaf = Some(node(2, None, None));
@@ -704,6 +735,7 @@ fn incompatible_structured_modes_and_invalid_hops_are_rejected() {
         ["--architecture", "fold"],
         ["--architecture", "gnn"],
         ["--hops", "2"],
+        ["--hidden-width", "2"],
     ] {
         let run = learn(&pkg, &[args, &extra].concat(), &out);
         assert!(run.has_error("K0603"));

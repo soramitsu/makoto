@@ -233,7 +233,7 @@ impl<'p> Sched<'p> {
 
 impl<'p> Machine<'p> {
     /// Run the entry task (and every task it spawns) to the entry's return.
-    pub(crate) fn run_main(&mut self, fid: FnId, params: Vec<Slot>) -> X<(Value, Vec<Slot>)> {
+    pub(crate) fn run_main(&mut self, fid: FnId, params: Vec<Slot<'p>>) -> X<(Value, Vec<Slot<'p>>)> {
         if self.limits.max_call_depth == 0 {
             return Err(Abort::Limit(crate::ResourceLimit::CallDepth(0)));
         }

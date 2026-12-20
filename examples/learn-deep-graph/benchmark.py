@@ -78,26 +78,41 @@ def main():
                              capture_output=True, text=True)
         if run.returncode != 1 or "K0603" not in run.stdout + run.stderr or short.exists():
             raise ValueError("expected the seven-hop fit to fail the zero-error budget")
-        fit, elapsed = harness["learn"](args.kamotsu, HERE, out, item, target,
-                                        *flags, "--hops", "8")
-        if fit["model"]["hops"] != 8 or fit["validation"]["exact"] != 24:
-            raise ValueError("expected an eight-layer fit matching all 24 graphs")
-        harness["helpers"]["check_selection"](fit, item, "gnn", 0)
-        # Admitted contract values alone need not equal the actual answers.
-        lines = subprocess.check_output([args.kamotsu, "--message-format", "json",
-                                         "--package", out, "test", "--native"], text=True)
-        reports = [x for x in map(json.loads, lines.splitlines()) if x["kind"] == "example"]
-        matched = {x["name"] for x in reports if x.get("stated_outcome_matches") is True}
-        native = {x["name"] for x in reports if x["mode"] == "native" and x["passed"] and not x["skipped"]}
-        if len(matched & native) != 5 or len(native) != 7:
-            raise ValueError("expected all seven native examples with five exact outputs")
-        pair = harness["functions"](args.makotoc, out, prefix="makoto_5walks_5walks")
-        harness["fallback_checks"](pair)
-        workloads = [workload(pair, args.trials, n) for n in (9, 64, 65, 256, 4096)]
+        report = measure(args, out, item, target, flags, 1)
+        # Use a separate directory so the loader cannot reuse the first
+        # compiled library when benchmarking the other representation.
+        vector = Path(temp) / "vector"
+        vector.mkdir()
+        report["two_channels"] = measure(args, vector / "eight", item, target, flags, 2)
         if args.report:
-            report = dict(host=platform.platform(), learn_command_ns=elapsed, fit=fit,
-                          workloads=workloads)
             args.report.write_text(json.dumps(report, indent=2) + "\n")
+
+
+def measure(args, out, item, target, flags, width):
+    print(f"Timing eight layers with hidden width {width}.")
+    fit, elapsed = harness["learn"](args.kamotsu, HERE, out, item, target,
+                                    *flags, "--hops", "8", "--hidden-width", str(width))
+    if fit["model"]["hops"] != 8 or fit["validation"]["exact"] != 24:
+        raise ValueError("expected an eight-layer fit matching all 24 graphs")
+    if width == 2:
+        model = fit["model"]
+        if (model["readout"]["weights"] != [1, 1] or
+                not all(layer["own"][1][0] == 1 for layer in model["layers"])):
+            raise ValueError("expected a second channel storing the previous reading")
+    harness["helpers"]["check_selection"](fit, item, "gnn", 0)
+    # Admitted contract values alone need not equal the actual answers.
+    lines = subprocess.check_output([args.kamotsu, "--message-format", "json",
+                                     "--package", out, "test", "--native"], text=True)
+    reports = [x for x in map(json.loads, lines.splitlines()) if x["kind"] == "example"]
+    matched = {x["name"] for x in reports if x.get("stated_outcome_matches") is True}
+    native = {x["name"] for x in reports if x["mode"] == "native" and x["passed"] and not x["skipped"]}
+    if len(matched & native) != 5 or len(native) != 7:
+        raise ValueError("expected all seven native examples with five exact outputs")
+    pair = harness["functions"](args.makotoc, out, prefix="makoto_5walks_5walks")
+    harness["fallback_checks"](pair)
+    workloads = [workload(pair, args.trials, n) for n in (9, 64, 65, 256, 4096)]
+    return dict(host=platform.platform(), learn_command_ns=elapsed, fit=fit,
+                workloads=workloads)
 
 
 if __name__ == "__main__":

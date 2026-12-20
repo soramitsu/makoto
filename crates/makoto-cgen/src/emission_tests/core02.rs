@@ -207,7 +207,7 @@ fn test_clang() -> Command {
     Command::new("/usr/bin/clang")
 }
 
-fn native(source: &str, extra: &[&str], sanitize: bool) -> Output {
+pub(super) fn native(source: &str, extra: &[&str], sanitize: bool) -> Output {
     let dir = Directory::new();
     fs::write(dir.0.join("program.c"), source).unwrap();
     let mut cc = test_clang();

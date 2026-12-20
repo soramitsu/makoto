@@ -8,6 +8,7 @@ pub mod feature_graph;
 pub mod fold;
 mod general;
 pub mod graph;
+pub mod hidden_graph;
 mod regression;
 mod tree;
 

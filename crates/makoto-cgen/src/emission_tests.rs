@@ -3,10 +3,12 @@ mod boolean;
 mod core02;
 mod crc;
 mod identity;
+mod lexicographic;
 mod loops;
 mod lowering;
 mod optimizations;
 mod reductions;
+mod rust_inline;
 mod window_guards;
 
 use makoto_core::{FnId, Program};

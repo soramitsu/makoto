@@ -237,7 +237,7 @@ Core and its evidence. A binary release also records the reproducible native exe
 | `formal/lean/` | The trusted logic prelude and the untrusted proof library and automation (Lean 4.30, core only) |
 | `formal/saniwa/` | The evidence exporter and the kernel replay driver |
 | [`examples/`](examples/) | The seven acceptance packages, a verified parallel map and a Norito binary that decodes a frame. |
-| [Learning functions](docs/learn.md) | Use `kamotsu learn` to benchmark and verify [integer models](examples/learn-general/README.md), [eight-hop graph networks](examples/learn-deep-graph/README.md), [node and edge features](examples/learn-features/README.md), [stack-safe tree folds](examples/learn-fold/README.md), [sequence models](examples/learn-shapes/README.md) and [scalar and lookup functions](examples/learn/README.md). |
+| [Learning functions](docs/learn.md) | Use `kamotsu learn` to benchmark and verify [integer models](examples/learn-general/README.md), [eight-hop graph networks](examples/learn-deep-graph/README.md), [node and edge features](examples/learn-features/README.md), [vector hidden states](examples/learn-hidden/README.md), [stack-safe tree folds](examples/learn-fold/README.md), [sequence models](examples/learn-shapes/README.md) and [scalar and lookup functions](examples/learn/README.md). |
 | [Metal backend and tuner](docs/metal.md) | Emit a checked function as Metal, rank launch settings on a Mac and test the fastest candidate against reference output. |
 | `docs/` | The founding outline and the design-review rounds that shaped the specification |
 

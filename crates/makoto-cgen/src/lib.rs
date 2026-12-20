@@ -150,6 +150,8 @@ pub fn emit_library(program: &Program, mode: Mode, modules: &BTreeSet<String>, h
 pub struct LibraryBundle {
     pub source: String,
     pub header: String,
+    /// Optional inlinable Rust definitions keyed by their public C symbols.
+    pub rust_inline: std::collections::BTreeMap<String, String>,
     pub arm64: Option<String>,
     pub metal: Option<String>,
 }
@@ -160,6 +162,7 @@ pub fn emit_library_bundle(
     let (source, header) = emit_library_pair_for_target(program, mode, modules, tune)?;
     Ok(LibraryBundle {
         source, header,
+        rust_inline: emit::rust_inline::definitions(program, mode, modules),
         arm64: target::Target::Arm64.sha256_kernel(program, mode),
         metal: target::Target::Metal.sha256_kernel(program, mode),
     })

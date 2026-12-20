@@ -36,7 +36,7 @@ mod world;
 pub use exec::contract_cases::{CaseStates, CheckedCases};
 pub use coverage::ExecutionCoverage;
 pub use normalization::{normalize_test, TestReduction};
-pub use value::{fits, to_exec, CellId, FaultClass, OpaqueKind, SpecValue, TaskId, Value};
+pub use value::{fits, to_exec, CellId, FaultClass, OpaqueKind, SpecValue, TaskId, TreeInput, Value};
 pub use world::World;
 
 use makoto_base::{Diagnostic, Span};
@@ -447,14 +447,15 @@ impl std::error::Error for Error {}
 pub struct Interpreter<'p> {
     program: &'p Program,
     limits: Limits,
+    explicit_call_depth: bool,
     check_contracts: bool,
     constants: OnceLock<ConstantsReport>,
     coverage: Option<ExecutionCoverage>,
     options: RunOptions,
 }
 
-/// Stack size of the interpreter thread. Deep Core recursion and recursive specification
-/// functions recurse on the Rust stack; the depth limits keep usage well below this.
+/// The statement machine uses heap frames. Recursive specification evaluation
+/// still uses the Rust stack and is guarded by the spec depth limit.
 const STACK_BYTES: usize = 1 << 30;
 
 fn on_big_stack<T: Send>(f: impl FnOnce() -> T + Send) -> Result<T, Error> {
@@ -489,6 +490,7 @@ impl<'p> Interpreter<'p> {
         Interpreter {
             program,
             limits: Limits::default(),
+            explicit_call_depth: false,
             check_contracts: true,
             constants: OnceLock::new(),
             coverage: None,
@@ -520,7 +522,11 @@ impl<'p> Interpreter<'p> {
         self
     }
 
+    /// Explicit depth limits count every logical call, including borrowed
+    /// child folds. Without this override, direct child folds reuse the
+    /// current frame and are bounded by the input tree and step budget.
     pub fn with_limits(mut self, limits: Limits) -> Self {
+        self.explicit_call_depth = true;
         if self.limits != limits {
             // A refinement check can be undecided under one budget and finish under another.
             self.constants.take();
@@ -552,7 +558,9 @@ impl<'p> Interpreter<'p> {
     }
 
     fn machine(&self) -> exec::Machine<'_> {
-        exec::Machine::with_options(self.program, self.limits, self.check_contracts, self.coverage(), &self.options)
+        let mut machine = exec::Machine::with_options(self.program, self.limits, self.check_contracts, self.coverage(), &self.options);
+        machine.explicit_call_depth = self.explicit_call_depth;
+        machine
     }
 
     /// Execute the entry point with empty input and write its completed output to `sink`.

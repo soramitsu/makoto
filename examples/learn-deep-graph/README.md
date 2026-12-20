@@ -42,6 +42,48 @@ mismatched lengths, oversized graphs and empty edge lists. The generated
 code also delegates invalid endpoints to the teacher. Exact agreement
 on general walks is checked empirically by the benchmark.
 
+## Store two distances per vertex
+
+Repeat the training command with `--hidden-width 2` and a fresh
+`--out "$out/two"`. The same single input reading now initializes
+two hidden values, `[reading, 0]`. Each round sums incoming first
+values into the first channel. The second channel copies the previous
+first value at that vertex. The learned matrices are
+
+```text
+own      = [[0, 0], [1, 0]]
+incoming = [[1, 0], [0, 0]]
+readout  = [1, 1]
+```
+
+After eight rounds, the first channel holds the contribution from
+eight-edge walks and the second holds the contribution from seven-edge
+walks. Summing and clipping gives the same answer as the scalar model.
+The [supply example](../learn-hidden/README.md) shows a task where
+the scalar model misses the requested error budget.
+
+## Compare all widths under a loose error budget
+
+For a stress test of native selection, let every trained model pass
+the observation error filter. This is deliberately too loose to
+establish accuracy. The contract still requires a zero result when the
+edge list is empty.
+
+```sh
+"$tools/kamotsu" --package examples/learn-deep-graph learn \
+    --item walks::signal --as walks::preview --max-error 255 \
+    --inputs examples/learn-deep-graph/graphs.json \
+    --architecture auto --hops 8 --hidden-width auto \
+    --selection native --out "$out/compare"
+cat "$out/compare/learn.json"
+```
+
+Compare `model.trials` with `attempts` using the trial rank.
+The 16 verification attempts include the lowest-error fit at each
+width, even when many cheaper proposals qualify. Only verified
+implementations receive native timings. Use the zero-error command
+above for the accuracy benchmark.
+
 ## Check and benchmark unseen graphs
 
 ```sh
@@ -51,12 +93,15 @@ python3 -B examples/learn-deep-graph/benchmark.py \
 ```
 
 The [driver](benchmark.py) requires a seven-hop fit to fail the zero-error
-budget, trains the eight-hop network and recomputes the selected timing
+budget, trains both eight-hop networks and recomputes each selected timing
 from the raw native pairs. It checks the seven contract examples, including
 four unseen preview answers, before comparing both compiled functions with
 an independent walk count. This calculation starts at the root, counts
 walks backwards with arbitrary-precision integers, then multiplies the
-counts by the starting readings.
+counts by the starting readings. The report stores the width-two fit
+and timing pairs under `two_channels`. For width one, selection also
+times `saturating-scatter`, which computes each intermediate byte state
+as the messages arrive and skips a separate update loop.
 
 Each size from 9 to 4,096 vertices uses 32 unseen graphs, including
 permuted rings, parallel edges, extra branches and roots without incoming

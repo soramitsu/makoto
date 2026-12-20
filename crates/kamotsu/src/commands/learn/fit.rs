@@ -122,10 +122,10 @@ impl Fit {
             Task::Lookup(path) => lookup(path),
         }
     }
-    pub(super) fn choices(&self) -> Vec<Vec<usize>> {
+    pub(super) fn choices(&self, native: bool) -> Vec<Vec<usize>> {
         match self {
             Self::Numeric(n) => n.choices(),
-            Self::Structured(s) => s.choices(),
+            Self::Structured(s) => s.choices(native),
             Self::Lookup { .. } => vec![vec![]],
         }
     }

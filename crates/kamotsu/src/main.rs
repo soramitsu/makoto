@@ -23,6 +23,7 @@ commands:
                                      reproduce declared sources, check them, or print the input pin
   learn --item MODULE::FN --as MODULE::FN (--max-error N | --keys FILE)
         [--architecture auto|constant|affine|tree|relu|deep|scale|gnn|fold] [--hops 1..8]
+        [--hidden-width auto|1..4]
         [--samples N | --inputs FILE]
         [--optimize latency|accuracy|size] [--selection native|static] [--out NEW-DIR] [--expect-review DIGEST]
                                      fit a model or guarded lookup, benchmark latency,

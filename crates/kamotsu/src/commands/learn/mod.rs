@@ -10,6 +10,7 @@ mod dynamic;
 mod feature_emit;
 mod fit;
 mod graph_emit;
+mod hidden_emit;
 mod numeric;
 mod options;
 mod recursive;
@@ -31,6 +32,8 @@ use serde_json::json;
 use std::fs;
 use std::io;
 use std::path::Path;
+
+const MAX_ATTEMPTS: usize = 16;
 
 fn refuse(ctx: &Ctx, message: impl Into<String>) -> i32 {
     ctx.reporter.diagnostic(
@@ -93,13 +96,13 @@ fn learn(ctx: &Ctx, options: &Options) -> Result<(), i32> {
     compiler::check(ctx, &original)?;
     let fit = Fit::new(p, teacher, target, &options.task).map_err(fail)?;
     let mut choices = vec![];
-    for ranks in fit.choices() {
+    for ranks in fit.choices(options.native) {
         if let Some(optimization) = fit.optimization(&ranks, options.native) {
             choices.push((ranks.clone(), Some(optimization)));
         }
         choices.push((ranks, None));
     }
-    choices.truncate(16);
+    choices.truncate(MAX_ATTEMPTS);
     let mut attempts = vec![];
     let check = |ctx: &Ctx, choice: &[usize], optimized: bool| {
         let fail = |message: String| refuse(ctx, message);

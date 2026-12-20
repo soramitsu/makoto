@@ -9,11 +9,20 @@ pub(super) enum Structure {
     Fold,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HiddenWidth {
+    // Widen only if no smaller model meets the requested budget.
+    Adaptive,
+    Compare,
+    Fixed(usize),
+}
+
 #[derive(Debug, PartialEq)]
 pub(super) enum Task {
     Approx {
         structure: Structure,
         hops: Option<usize>,
+        hidden: HiddenWidth,
         max_error: u32,
         architecture: Option<Architecture>,
         objective: Objective,
@@ -59,6 +68,7 @@ impl Options {
         let mut architecture = None;
         let mut structure = Structure::Auto;
         let mut hops = None;
+        let mut hidden = None;
         let mut sampling = None;
         let mut out = None;
         let mut optimize = None;
@@ -106,6 +116,21 @@ impl Options {
                             })?,
                     );
                 }
+                "--hidden-width" if hidden.is_none() => {
+                    use makoto_learn::hidden_graph::MAX_WIDTH;
+                    hidden = Some(if value == "auto" {
+                        HiddenWidth::Compare
+                    } else {
+                        let width = value
+                            .parse::<usize>()
+                            .ok()
+                            .filter(|n| (1..=MAX_WIDTH).contains(n))
+                            .ok_or_else(|| {
+                                format!("--hidden-width takes auto or 1..={MAX_WIDTH}")
+                            })?;
+                        HiddenWidth::Fixed(width)
+                    });
+                }
                 "--architecture" if architecture.is_none() && structure == Structure::Auto => {
                     use Architecture::*;
                     if matches!(value, "gnn" | "fold") {
@@ -151,11 +176,11 @@ impl Options {
         if native && objective != Objective::Latency {
             return Err("--selection native requires the latency objective".into());
         }
-        if hops.is_some()
+        if (hops.is_some() || hidden.is_some())
             && (structure == Structure::Fold
                 || !matches!(architecture, None | Some(Architecture::Auto)))
         {
-            return Err("--hops requires --architecture gnn or auto".into());
+            return Err("--hops and --hidden-width require --architecture gnn or auto".into());
         }
         let task = if let Some(path) = keys {
             if objective != Objective::Latency
@@ -163,6 +188,7 @@ impl Options {
                 || sampling.is_some()
                 || structure != Structure::Auto
                 || hops.is_some()
+                || hidden.is_some()
             {
                 return Err("--keys supports only guarded lookup and --optimize latency".into());
             }
@@ -171,6 +197,7 @@ impl Options {
             Task::Approx {
                 structure,
                 hops,
+                hidden: hidden.unwrap_or(HiddenWidth::Adaptive),
                 max_error: limit.ok_or("learn requires --max-error N or --keys FILE")?,
                 architecture,
                 objective,
@@ -211,6 +238,12 @@ mod tests {
             "--max-error 4294967296",
             "--max-error 1 --architecture bad",
             "--max-error 1 --hops 0",
+            "--max-error 1 --hidden-width 0",
+            "--max-error 1 --hidden-width 5",
+            "--max-error 1 --hidden-width 2 --hidden-width auto",
+            "--max-error 1 --architecture fold --hidden-width 1",
+            "--max-error 1 --architecture deep --hidden-width auto",
+            "--keys file --hidden-width 2",
             "--max-error 1 --hops 9",
             "--max-error 1 --hops 2 --hops 3",
             "--max-error 1 --architecture fold --hops 1",
@@ -241,6 +274,7 @@ mod tests {
             Task::Approx {
                 structure: Structure::Auto,
                 hops: None,
+                hidden: HiddenWidth::Adaptive,
                 max_error: 0,
                 architecture: None,
                 objective: Objective::Latency,

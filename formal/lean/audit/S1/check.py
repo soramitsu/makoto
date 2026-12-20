@@ -18,6 +18,7 @@ import flow_controls
 import inventory
 import linear_cases
 import loan_matrix
+import multi_cases
 import mutable_cases
 import production
 import projection_cases
@@ -55,7 +56,10 @@ ArraySyntax ArrayDecode ArrayPlan ArrayGoals ArraySteps ArrayRows ArrayPairs Arr
 ArrayBody ArrayBind ArrayGate MixedPaths ArrayRelease
 CrossSyntax CrossDecode CrossSafe CrossGoals CrossFacts CrossAccess CrossSufficient
 CrossWitness CrossNecessary CrossLocal CrossCall CrossBody CrossStep CrossRun
-CrossCells CrossControl CrossTotal CrossAlignment CrossRelease""".split()
+CrossCells CrossControl CrossTotal CrossAlignment CrossRelease
+MultiSyntax MultiDecode MultiGoals MultiFacts MultiLayout MultiProbe MultiOuter
+MultiModels MultiSufficient MultiNecessary MultiCall MultiHelper MultiRec MultiRun
+MultiReplay MultiEffects MultiSites MultiControl MultiTotal MultiOrder MultiRelease""".split()
 CHECKED = """run_safe terminates Terminates.completes sound Forward.exact_wp Forward.exact
 Forward.sound Join.join Join.distinct Join.continuation
 Cuts.intersection Cuts.history Cuts.allocated Cuts.increasing Cuts.distinct Cuts.entry
@@ -160,7 +164,7 @@ Bridge.observed_extended Bridge.Accumulator.extended
 Bridge.Inventory.unique Bridge.Extended.selected Bridge.Controls.tuple_ranks""".split()
 CHECKED += accumulator.NAMES + extended.NAMES + tuple_cases.NAMES + mutable_cases.NAMES + control_cases.NAMES
 CHECKED += projection_cases.NAMES + linear_cases.NAMES + dynamic_cases.NAMES
-CHECKED += array_cases.NAMES + cross_cases.NAMES
+CHECKED += array_cases.NAMES + cross_cases.NAMES + multi_cases.NAMES
 CHECKED += ["Loans." + name for name in """
 snapshot_bindings Window.Independent.symm Window.apart_iff Window.pairs_iff
 Window.Valid.root_eq Window.indices_stable Window.read_atIndex Window.read_slice
@@ -198,6 +202,23 @@ Controls.guarded Controls.propagate Controls.allocation
 Block.terms Block.aligned Block.disjointRows Block.pairs Block.alloc_facts Block.heap_ok
 Block.start_success Block.bound_pairs
 matches_iff decoded_execution released refused""".split()]
+CHECKED += ["Multi." + name for name in """
+bounded put_body projected connected Connected.site Connected.recursive
+Controls.roles Controls.paths Controls.joins Controls.temporaries Controls.countdown Controls.limits
+Same.lengths join_iff join_lengths check_iff index_iff single_iff set_length single_lengths
+Code.lengths single_valid Code.sufficient full fills_cons fills_append Fills.zero Zero.lengths
+zeros_set Code.layout sample_ok Code.probe_ok inputs_iff init_iff cut_iff loop_iff rec_iff
+recur_iff branch_iff posts_iff Input.lengths resumed_lengths fit array_zero Shape.reach
+branch_facts loop_facts rec_facts sample_input sample_init exit_sizes loop_cut
+Shape.sufficient Shape.necessary Shape.iff_safe changed_cells restore_commutes step_ok step_iff
+run_put run_site_of run_site initial_free prepare_rec finish_rec
+Stable.trans Stable.widen Stable.slot State.slot replay_eq
+changed_off Code.effect_off Code.sweep_off Shape.output_off Origin.refl Origin.trans
+changed_origin Code.effect_origin Code.sweep_origin Shape.output_origin choose Code.run_ok
+Shape.guarded_ok Shape.rounds_ok Shape.descent_ok Shape.complete Shape.correct
+Shape.Correct.initial_result Bytes.cells Shape.Correct.byte_result Controls.guarded Controls.propagate
+bounds_append Code.cursor Code.order Shape.order Connected.order
+matches_iff decoded_execution Execution.completed released refused""".split()]
 CHECKED += ["Loans." + name for name in """
 Focus.here Focus.field Focus.deref Focus.element Focus.view_at Focus.read_at Focus.write_at
 Focus.fork Focus.elements Fork.symm Fork.field Fork.element Fork.deref Fork.read_pair
@@ -270,10 +291,10 @@ CONTROLS = """Production.commuted_correct Production.repeated_wrong Production.w
 Straight.changed_refused Straight.changed_false""".split() + flow_controls.NAMES + accumulator.CONTROLS
 CONTROLS += extended.CONTROLS + tuple_cases.CONTROLS + mutable_cases.CONTROLS + control_cases.CONTROLS
 CONTROLS += projection_cases.CONTROLS + linear_cases.CONTROLS + dynamic_cases.CONTROLS
-CONTROLS += array_cases.CONTROLS + cross_cases.CONTROLS
+CONTROLS += array_cases.CONTROLS + cross_cases.CONTROLS + multi_cases.CONTROLS
 GENERATED = [*extended.MODULES, *tuple_cases.MODULES, *mutable_cases.MODULES, *control_cases.MODULES]
 GENERATED += projection_cases.MODULES + linear_cases.MODULES + dynamic_cases.MODULES
-GENERATED += array_cases.MODULES + cross_cases.MODULES
+GENERATED += array_cases.MODULES + cross_cases.MODULES + multi_cases.MODULES
 
 
 def replay(directory, name):

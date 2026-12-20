@@ -108,20 +108,20 @@ impl<'a> Projection<'a> {
 /// The state a specification expression is evaluated in.
 pub(crate) struct Env<'a> {
     /// Locals at the evaluation point.
-    pub cur: &'a [Slot],
+    pub cur: &'a [Slot<'a>],
     /// The entry snapshot, for `old(·)`.
-    pub old: Option<&'a [Slot]>,
+    pub old: Option<&'a [Slot<'a>]>,
     pub result: Option<ResultValue<'a>>,
     pub self_value: Option<&'a SpecValue>,
     cache: RefCell<BTreeMap<(bool, u32), SpecValue>>,
 }
 
 impl<'a> Env<'a> {
-    pub fn new(cur: &'a [Slot], old: Option<&'a [Slot]>) -> Self {
+    pub fn new(cur: &'a [Slot<'a>], old: Option<&'a [Slot<'a>]>) -> Self {
         Env { cur, old, result: None, self_value: None, cache: RefCell::new(BTreeMap::new()) }
     }
 
-    fn local_slot(&self, id: LocalId, in_old: bool) -> Option<&Slot> {
+    fn local_slot(&self, id: LocalId, in_old: bool) -> Option<&Slot<'_>> {
         let slots = if in_old { self.old.unwrap_or(self.cur) } else { self.cur };
         slots.get(id.index())
     }
@@ -329,6 +329,7 @@ impl<'p> Evaluator<'p> {
         let v = match env.local_slot(l, old) {
             Some(Slot::Val(v)) => v.to_spec(),
             Some(Slot::Shared(v)) => v.to_spec(),
+            Some(Slot::Borrowed(v)) => v.to_spec(),
             Some(Slot::Ghost(v)) => v.clone(),
             Some(Slot::GhostUnknown(r)) => return unknown(r.clone()),
             Some(Slot::Uninit) | None => return unknown(format!("local #{} has no value here", l.0)),
@@ -623,7 +624,36 @@ impl<'p> Evaluator<'p> {
                 }
             }
             SpecKind::Match(s, arms) => {
-                let v = self.eval(env, s)?;
+                // Avoid expanding a borrowed tree just to inspect an
+                // option tag. A binding arm still needs the full payload.
+                let v = if matches!(s.ty, Ty::Option(_)) && arms.iter().all(|arm| match &arm.pattern {
+                    SpecPattern::None | SpecPattern::Some(None) | SpecPattern::Wildcard => true,
+                    SpecPattern::Bind { binders, .. } => binders.iter().all(Option::is_none),
+                    _ => false,
+                }) {
+                    match self.projection(env, s)?.transparent() {
+                        Projection::Executable(Value::Option(payload)) => {
+                            let present = payload.is_some();
+                            for arm in arms {
+                                let applies = match &arm.pattern {
+                                    SpecPattern::Wildcard => true,
+                                    SpecPattern::None => !present,
+                                    SpecPattern::Some(None) => present,
+                                    SpecPattern::Bind { variant, binders } =>
+                                        *variant == u32::from(present) && binders.len() == usize::from(present),
+                                    _ => false,
+                                };
+                                if applies {
+                                    return self.eval(env, &arm.body);
+                                }
+                            }
+                            return unknown("internal: no match arm applies");
+                        }
+                        other => other.into_spec(),
+                    }
+                } else {
+                    self.eval(env, s)?
+                };
                 for arm in arms {
                     if let Some(binds) = spec_pattern_binds(&arm.pattern, &v) {
                         let pushed = binds.len();
@@ -785,6 +815,17 @@ impl<'p> Evaluator<'p> {
                 let x = self.truth(env, a);
                 let y = self.truth(env, b);
                 boolv(x? == y?)
+            }
+            Eq | Ne if matches!(a.kind, SpecKind::None) || matches!(b.kind, SpecKind::None) => {
+                // The option tag alone determines equality with None. Project both
+                // sides in order, preserving steps and failures without lifting a
+                // potentially deep borrowed child to a specification value.
+                let absent = |v: Projection<'_>| matches!(v.transparent(),
+                    Projection::Executable(Value::Option(None)) | Projection::Specification(SpecValue::Option(None)));
+                let x = self.projection(env, a).map(absent);
+                let y = self.projection(env, b).map(absent);
+                let eq = x? == y?;
+                boolv(if op == Eq { eq } else { !eq })
             }
             Eq | Ne => {
                 let x = self.eval(env, a);
@@ -1091,6 +1132,36 @@ pub(crate) fn same_modulo_spans(a: &Spec, b: &Spec) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn comparing_option_tags_preserves_old_snapshots_and_spec_steps() {
+        use makoto_validate::build::{s_eq, s_local, s_ne, s_none, s_old, ProgramBuilder};
+
+        let p = ProgramBuilder::new("options").finish();
+        let child = Value::Option(Some(Box::new(Value::Bool(true))));
+        let current = [Slot::Borrowed(&child)];
+        let entry = [Slot::Val(Value::Option(None))];
+        let env = Env::new(&current, Some(&entry));
+        let arg = s_local(LocalId(0), Ty::Option(Box::new(Ty::Bool)));
+        let absent = s_none(Ty::Bool);
+        for (expr, nodes, expected) in [
+            (s_eq(arg.clone(), absent.clone()), 3, false),
+            (s_eq(absent.clone(), s_old(arg.clone())), 4, true),
+            (s_ne(absent.clone(), arg.clone()), 3, true),
+            (s_ne(s_old(arg), absent), 4, false),
+        ] {
+            for budget in 0..=nodes {
+                let limits = Limits { max_spec_steps: budget, ..Limits::default() };
+                let result = Evaluator::new(&p, limits).eval(&env, &expr);
+                if budget < nodes {
+                    assert_eq!(result, unknown(format!("evaluation step limit ({budget}) reached")));
+                } else {
+                    assert_eq!(result, Ok(SpecValue::Bool(expected)));
+                }
+            }
+        }
+        assert!(env.cache.borrow().is_empty());
+    }
 
     #[test]
     fn local_sequence_lengths_preserve_snapshots_and_step_limits() {

@@ -8,6 +8,10 @@ pub(crate) use integer_count::is_grouped_count;
 mod slice_sum;
 #[path = "slice_compare.rs"]
 mod slice_compare;
+#[path = "lexicographic.rs"]
+mod lexicographic;
+#[path = "rust_inline.rs"]
+pub(crate) mod rust_inline;
 #[path = "emit_02.rs"]
 mod emit_02;
 #[path = "fold_stack.rs"]
@@ -388,6 +392,14 @@ pub(super) fn translation_unit_inner(
             .body
             .as_ref()
             .ok_or_else(|| bad_core(func.span, "missing function body"))?;
+        // Hosted libraries have C11 memcmp. The standalone recipes have their
+        // own fixed import sets, and checked builds keep the original sites.
+        if library.is_some() && mode == Mode::Release && !profile_02
+            && route.is_none() && count == 0 && !projected && lexicographic::emit(&mut code, func, body)
+        {
+            code.end();
+            continue;
+        }
         let indices = if profile_02 && crate::profile::func_02(func) {
             Default::default()
         } else {

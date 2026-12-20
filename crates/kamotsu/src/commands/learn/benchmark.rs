@@ -54,6 +54,10 @@ pub(super) fn measure(
             .map_err(|d| d.render(&makoto_base::SourceMap::new()))?;
     source.push_str(&fixture::generate(p, teacher, target, cases)?);
     source.push_str(include_str!("benchmark/runner.c"));
+    run_benchmark(source, cases.len())
+}
+
+fn run_benchmark(source: String, rows: usize) -> Result<Json, String> {
     let dir = std::path::absolute(std::env::temp_dir())
         .and_then(|tmp| WorkDir::create(&tmp))
         .map_err(|e| format!("cannot stage native benchmark: {e}"))?;
@@ -88,7 +92,7 @@ pub(super) fn measure(
         "clang",
     )?;
     let bytes = run(&mut Command::new(work.join("bench")), "native benchmark")?;
-    report(&bytes, cases.len())
+    report(&bytes, rows)
 }
 
 fn median(mut times: [f64; PAIRS]) -> f64 {

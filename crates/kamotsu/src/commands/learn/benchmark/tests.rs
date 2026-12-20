@@ -91,6 +91,45 @@ fn fixtures_use_typed_storage_and_check_capacity_before_compiling() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn native_recalibrates_after_preemption_and_sub_tick_samples() {
+    // Pretend the first pair took a millisecond, then return to a fast
+    // clock. Insert a zero partway through measurement at two repeats.
+    let fixture = format!(
+        r#"
+#include <time.h>
+#define LEARN_ROWS 1
+#define LEARN_CALL_LIMIT {CALL_LIMIT}
+#define LEARN_PAIRS {PAIRS}
+#define LEARN_WARMUPS {WARMUP_PAIRS}
+static int learn_inputs[1], learn_results[1], learn_expected[2][1];
+#define LEARN_TEACHER(i) learn_inputs[i]
+#define LEARN_CANDIDATE(i) learn_inputs[i]
+#define learn_equal(a,b) ((a) == (b))
+static int fake_clock(struct timespec *t) {{
+    static int calls;
+    static long now;
+    int pair = calls++ / 4;
+    if (pair != 4 + LEARN_WARMUPS + 2) now += (pair == 1 ? 1 : 1000000);
+    t->tv_sec = 0;
+    t->tv_nsec = now;
+    return 0;
+}}
+#define clock_gettime(id,t) fake_clock(t)
+"#
+    );
+    let runner = include_str!("runner.c");
+    let data = run_benchmark(fixture.clone() + runner, 1).unwrap();
+    assert_eq!(data["repeats"], 4);
+    assert_eq!(data["paired_batch_ns"].as_array().unwrap().len(), PAIRS);
+
+    let stopped = fixture.replace("fake_clock(t)", "((t)->tv_sec = (t)->tv_nsec = 0)");
+    assert!(run_benchmark(stopped + runner, 1)
+        .unwrap_err()
+        .contains("native timer did not advance at the batch limit"));
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn native_checks_each_implementation_against_its_own_expected_results() {
     let dir = WorkDir::create(&std::env::temp_dir()).unwrap();
     let root = dir.path();

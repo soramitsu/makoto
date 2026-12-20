@@ -33,7 +33,8 @@ and [acceptance checklist](../examples/0.2/DEFINITION-OF-DONE.md) describe the s
 [projected loan theorem](../formal/lean/audit/S1/ProjectionRelease.lean),
 [dynamic array theorem](../formal/lean/audit/S1/DynamicRelease.lean),
 [mixed call theorem](../formal/lean/audit/S1/ArrayRelease.lean),
-[mixed control theorem](../formal/lean/audit/S1/CrossRelease.lean) and
+[mixed control theorem](../formal/lean/audit/S1/CrossRelease.lean),
+[two-array call theorem](../formal/lean/audit/S1/MultiRelease.lean) and
 [boxed ownership theorem](../formal/lean/audit/S1/LinearRelease.lean).
 Use the pinned Lean toolchain and Linux release tools in a frozen checkout
 with a separate Cargo target directory.
@@ -52,9 +53,9 @@ target/release/kamotsu --package libraries/norito proof-coverage
 ```
 
 Kernel replay passed with and without controls. The audit checked the
-transitive assumptions of 1,225 distinct conclusions normally and 1,456 with
-controls. Across 65 fixtures, 67 source variants passed independent release
-verification and identical locked rebuilds. The release build refused 115 invalid variants
+transitive assumptions of 1,351 distinct conclusions normally and 1,604 with
+controls. Across 71 fixtures, 73 source variants passed independent release
+verification and identical locked rebuilds. The release build refused 126 invalid variants
 at the expected obligations. The original fixture has 5,049 canonical
 Core bytes with identity
 `sha256:4d6ebcd353fb0f3bfb7a80681ac671fe9f5d79df6ae41d642330f8ae9404ecbc`.
@@ -200,6 +201,21 @@ exact writes and preservation of other positions for every allocation
 schedule. A failed allocation leaves the array unchanged at that step.
 A successful transfer clears both the option and box slots.
 
+The [repeated calls](../formal/lean/audit/S1/multi_inputs.py) cover 52/52
+obligations in six programs with two independently sized mutable byte
+arrays. Eleven edits each reopen one identified goal. The first call
+uses the dynamic index on both roots. Later calls can reverse their
+order and use a literal first index. Positive upper-bound tests can
+nest inside a branch, countdown loop or direct recursion.
+[MultiOrder](../formal/lean/audit/S1/MultiOrder.lean) relates each
+decoded helper call to its two bounds rows, including skipped arms.
+[MultiNecessary](../formal/lean/audit/S1/MultiNecessary.lean) checks
+both the innermost access and the continuation after each join.
+[MultiReplay](../formal/lean/audit/S1/MultiReplay.lean) uses the actual
+call plans and helper assignments. [MultiTotal](../formal/lean/audit/S1/MultiTotal.lean)
+proves the exact result on both roots, the origin of each byte and
+preservation of untouched cells and unrelated caller slots.
+
 The [boxed word cases](../formal/lean/audit/S1/linear_cases.py) cover
 7/7 obligations across an early return, a loop that swaps two boxes
 and a recursive call followed by cleanup in the base case. Six edits
@@ -213,16 +229,16 @@ Ukehi now intersects normal completion and all targeted continues for
 loop cuts, propagates outer jumps through nested loops, and consumes a
 moved switch input before processing the arms. [Masks](../formal/lean/audit/S1/Masks.lean)
 proves the per-root transfer and [Binders](../formal/lean/audit/S1/Binders.lean)
-connects sorted, deduplicated identities to the join proof. The 227 Ukehi
+connects sorted, deduplicated identities to the join proof. The 228 Ukehi
 tests and all 36 native proof regressions passed, including the seven
 acceptance fixtures and both signed Norito revisions. The separate pinned
 library replayed 2,804/2,804. The ignored tests require the historical
 Git objects in the three library repositories.
 
-**First open proof families.** Extend the complete mixed inventories to
-multiple helper sites and nested control flow with independent loans.
-Cover multiple roots, nested places, additional helper bodies, argument
-orders beyond the two fixed ranges in the control proof and multiple moved owners.
+**First open proof families.** Combine repeated calls and joins with
+shared and mutable slices, moved boxes and more than two roots.
+Cover nonempty alternatives, nested loops, nested places, additional
+helper bodies, arbitrary argument orders and multiple moved owners.
 Cover partial moves, aggregate drops, allocator behavior and public
 contract cases.
 Interpret the remaining decoded Core and specification forms. Prove how
@@ -7355,7 +7371,8 @@ The [attributed graph](../examples/learn-features/README.md) replayed
 263/263 obligations for the standard two-hop implementation and
 342/342 for the version that gathers messages directly on small graphs. The
 [eight-hop model](../examples/learn-deep-graph/README.md) replayed
-488/488. All three had zero assumptions. The compiler now lowers eligible
+488/488 and the [eight-hop relay with features](../examples/learn-deep-features/README.md)
+replayed 721/721. All four had zero assumptions. The compiler now lowers eligible
 recursive tree folds to an explicit continuation stack after proof replay.
 The learned tree still has 54/54 obligations. This lowering relies on the
 trusted native backend. Its regression compares checked and release
@@ -7366,6 +7383,28 @@ chain in a worker with a 64 KiB stack.
 
 ```sh
 cargo test --locked --offline --release -p makoto-cgen --lib fold_stack
+```
+
+The [vector state example](../examples/learn-hidden/README.md) admits a
+two-channel implementation with 379/379 obligations and no assumptions
+using direct message gathering on short edge lists. The eight-hop walk
+counter replayed 370/370 using a second channel for the previous step.
+The scalar versions with alternating byte buffers replayed 400/400 for
+walks and 644/644 for the eight-hop relay with attributes. Both variants
+use the original contracts.
+
+The interpreter now borrows projected children, checks nested input
+shapes iteratively and resumes eligible direct child calls from saved
+scalar locals. Statement accounting, explicit call limits and dynamic
+contract checks still apply. Option tests against `None` and matches
+ignoring their payloads read the tag. The seven acceptance fixtures
+replayed 317/317 with unchanged obligation IDs and goal digests. The
+pinned Norito catalogue at `00df9543` replayed 2,804/2,804.
+
+```sh
+cargo test --release --locked --offline -p makoto-interp
+cargo test --release --locked --offline -p kamotsu --test learn
+cargo test --release --locked --offline -p kamotsu --lib commands::learn
 ```
 
 For the same store source, builds `b9f1a053…191ca1b8` and

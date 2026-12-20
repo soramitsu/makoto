@@ -165,6 +165,28 @@ fn automatic_selection_uses_both_node_and_edge_channels() {
 }
 
 #[test]
+fn eight_hops_propagate_signed_attributes_on_every_edge() {
+    let temp = Dir::new("learn-deep-features");
+    let out = temp.path().join("learned");
+    let info = fit_at_depth("learn-deep-features", "relays", "gnn", 8, &out);
+    assert_eq!(info["validation"]["exact"], 48);
+    assert_eq!(info["model"]["node_weights"], json!([1, 2]));
+    assert_eq!(info["model"]["edge_weights"], json!([2, -1]));
+    // The first message clips to zero. Each remaining edge adds three.
+    // The cycle crosses the initial projection's upper bound before loss.
+    let mut path: Vec<_> = (0..8).map(|i| [i, i + 1, 3, 3]).collect();
+    path[0] = [0, 1, 2, 80];
+    check(
+        &out,
+        "relays",
+        vec![
+            features(&[[20, 7]; 9], &path, 8, 21),
+            features(&[[221, 30]], &[[0, 0, 1, 9]], 0, 199),
+        ],
+    );
+}
+
+#[test]
 fn invalid_feature_rows_are_rejected_before_training_or_publication() {
     let temp = Dir::new("learn-invalid-channels");
     let pkg = repo().join("examples/learn-features");
@@ -247,5 +269,95 @@ fn eight_hops_distinguish_walks_of_length_seven_and_eight() {
             graph(&[140], &[0], &[0], 0, 255),
             graph(&first, &src, &dst, 64, 0),
         ],
+    );
+}
+
+#[test]
+fn adaptive_hidden_width_keeps_supply_and_demand_separate() {
+    let temp = Dir::new("hidden-balance");
+    let out = temp.path().join("learned");
+    let info = fit_at_depth("learn-hidden", "balance", "gnn", 2, &out);
+    let model = &info["model"];
+    assert_eq!(info["validation"]["exact"], 48);
+    assert_eq!(model["encoder"], "hidden-graph");
+    assert_eq!(model["hidden_width"], 2);
+    let identity = json!([[1, 0], [0, 1]]);
+    assert_eq!(model["node_weights"], identity);
+    assert_eq!(model["edge_weights"], identity);
+    for layer in model["layers"].as_array().unwrap() {
+        assert_eq!(layer["incoming"], identity);
+        assert_eq!(layer["own"], json!([[0, 0], [0, 0]]));
+    }
+    assert_eq!(model["readout"]["weights"], json!([1, -1]));
+    assert!(model["trials"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|trial| trial["hidden_width"] == 1 && trial["rejection"] == "error budget"));
+    assert_eq!(check_native(&info), 2);
+    let edges = [[0, 1, 20, 5], [1, 2, 9, 2]];
+    check(
+        &out,
+        "balance",
+        vec![
+            // Equal initial differences. Only the second supply saturates.
+            features(&[[42, 30], [0, 0], [0, 0]], &edges, 2, 34),
+            features(&[[242, 230], [0, 0], [0, 0]], &edges, 2, 18),
+            features(&[[12, 4]; 65], &[[0, 1, 0, 0], [1, 64, 17, 5]], 64, 20),
+            features(&[[8, 4]], &[[0, 0, 1, 2]; 17], 0, 0),
+            features(&[[8, 4]], &[[0, 1, 1, 2]], 0, 0),
+        ],
+    );
+}
+
+#[test]
+fn explicit_hidden_width_works_with_a_single_node_column() {
+    let temp = Dir::new("hidden-relay");
+    let out = temp.path().join("fit");
+    let pkg = repo().join("examples/learn-relay");
+    success(learn(
+        &pkg,
+        &[
+            "--item",
+            "relay::signal",
+            "--as",
+            "relay::preview",
+            "--architecture",
+            "gnn",
+            "--hops",
+            "4",
+            "--hidden-width",
+            "3",
+            "--selection",
+            "static",
+            "--max-error",
+            "0",
+            "--inputs",
+            pkg.join("graphs.json").to_str().unwrap(),
+        ],
+        &out,
+    ));
+    let info = report(&out, "relay::signal", "relay::preview");
+    assert_eq!(info["model"]["hidden_width"], 3);
+    assert_eq!(info["model"]["edge_channels"], 0);
+    assert_eq!(info["model"]["node_channels"], 1);
+    assert_eq!(info["validation"]["exact"], 12);
+    assert!(info["model"]["trials"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|trial| trial["hidden_width"] == 3));
+    check(
+        &out,
+        "relay",
+        vec![(
+            vec![
+                array(&[53, 1, 1, 1, 1], U8),
+                array(&[0, 1, 2, 3], U32),
+                array(&[1, 2, 3, 4], U32),
+                Value::int(4, U32),
+            ],
+            Value::int(53, U8),
+        )],
     );
 }

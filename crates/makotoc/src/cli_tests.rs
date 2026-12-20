@@ -17,6 +17,7 @@ fn paired_c_output_agrees_with_the_separate_header_and_source() {
         let output = invoke(args);
         let line = output.lines().find(|s| s.starts_with('{')).unwrap();
         let pair: Value = serde_json::from_str(line).unwrap();
+        assert!(pair.get("rust_inline").is_none());
         for (key, separate) in [("header", &header), ("source", &source)] {
             let text = pair[key].as_str().unwrap();
             assert!(!text.is_empty());
@@ -37,6 +38,27 @@ fn paired_c_output_agrees_with_the_separate_header_and_source() {
         &["emit-c", "--release", "--kernels"],
     ] {
         assert!(streams(&tmp.0, args, 2).1.contains("--kernels"));
+    }
+    for args in [
+        &["emit-c", "--release", "--library-json", "--inline-rust"][..],
+        &["emit-c", "--release", "--library-json", "--inline-rust", "--kernels"],
+    ] {
+        let output = invoke(args);
+        let line = output.lines().find(|s| s.starts_with('{')).unwrap();
+        let pair: Value = serde_json::from_str(line).unwrap();
+        assert!(header.ends_with(pair["header"].as_str().unwrap()));
+        let definitions = pair["rust_inline"].as_object().unwrap();
+        assert_eq!(definitions.len(), 1);
+        let (symbol, definition) = definitions.iter().next().unwrap();
+        assert!(symbol.ends_with("_4word_value"));
+        assert!(definition.as_str().unwrap().contains(&format!("pub fn {symbol}() -> u8")));
+        assert_eq!(pair.get("sha256_kernels").is_some(), args.contains(&"--kernels"));
+    }
+    for args in [
+        &["emit-c", "--library-json", "--inline-rust"][..],
+        &["emit-c", "--release", "--inline-rust"],
+    ] {
+        assert!(streams(&tmp.0, args, 2).1.contains("--inline-rust"));
     }
     for args in [
         &["emit-c", "--tune", "arm64"][..],
@@ -74,6 +96,7 @@ fn a_false_postcondition_remains_inspectable_but_blocks_both_emission_modes() {
     for args in [
         &["emit-core"][..],
         &["emit-c", "--library-json"],
+        &["emit-c", "--release", "--library-json", "--inline-rust"],
         &["emit-c", "--release", "--tune", "metal", "--library-json", "--kernels"],
     ] {
         let (stdout, stderr) = streams(&tmp.0, args, 1);
