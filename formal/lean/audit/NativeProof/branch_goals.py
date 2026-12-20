@@ -12,6 +12,9 @@ OUTPUT = HERE / "BranchGoalSource.lean"
 BRANCH = "(eq(ct.clone(), Term::BTrue), then_block), (eq(ct, Term::BFalse), else_block)"
 CONDITIONS = [
     (BRANCH, BRANCH.replace("BFalse", "BTrue"), "elseMatchesFalse"),
+    ("if self.in_model() {\n            return;", "if !self.in_model() {\n            return;", "skipModelDrafts"),
+    ("h.origin == SYMBOLIC_MODEL", "h.origin != SYMBOLIC_MODEL", "preserveModelOrigin"),
+    ("observations: incoming.observations.clone()", "observations: s[0].2.observations.clone()", "incomingOnly"),
     ("imp(c.clone(), h.term.clone())", "and(c.clone(), h.term.clone())", "guardFacts"),
     ("imp(c.clone(), eq(v.clone(), vi))", "and(c.clone(), eq(v.clone(), vi))", "guardJoins"),
     ("out.fact(disj(s.iter().map", "out.fact(conj(s.iter().map", "someArm"),
@@ -25,13 +28,17 @@ CONDITIONS.append((ORIGINAL, WRONG, "snapshotFirst"))
 
 # These slices include the arm filtering, fact snapshot, scope, conditional
 # polarity, order of local observations and successful successor assembly.
+# The test-only case_bindings snapshot reads the pre-assertion state and
+# does not mutate it. Nested model executions suppress duplicate drafts.
+# A join propagates only dominating observations and must never turn a
+# guarded model fact into an ordinary premise by decorating its origin.
 SECTIONS = [
-    ("    fn join(", "\n    // ---", "02eed8ad239e9d955de31d8f10fec045bde2705b5f396d253a44655a5fd7f69e"),
+    ("    fn join(", "\n    // ---", "d59b6ab853dfe7d9e7d1f449b23c4103981da416e82721c71b7c7b7a29378818"),
     ("            StmtKind::If { cond, then_block, else_block } => {", "            StmtKind::Switch",
      "e6bcc312b9aeecfe1dab56bef5df7fb01e52e48855c3656498cc1c426279d149"),
-    ("    pub fn raise(", "    pub fn env(", "3fd058c9167c9acec027f7f12647081193ce9e751d8f6f3da0080f506ef75739"),
+    ("    pub fn raise(", "    pub fn env(", "4ca582b7863be15e6326e6092573e6657e6242d0ae27b3fb51d1a41c856d6c86"),
     ("            GhostKind::Assert { prop, hint } => {", "            GhostKind::AssertBy",
-     "28ced7431dbaff57367019a924b8004b37ea2d28783e8d64fa3848f86864f048"),
+     "a962d32f9b6a41e08f955f4b8b89b08f62400994e2fd2749494c466d4b5e981f"),
 ]
 
 

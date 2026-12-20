@@ -1,0 +1,587 @@
+// TLS conformance driver for the tokio library's `socket` module.
+//
+//   tls client CONNECT_HOST VERIFY_HOST PORT CA CERT KEY ALPN REQUIRE
+//       Connect, upgrade to TLS 1.3 verifying VERIFY_HOST against CA, send
+//       "ping\n", read the reply line, print it and the negotiated ALPN.
+//   tls rawclient CONNECT_HOST VERIFY_HOST PORT CA CERT KEY ALPN REQUIRE
+//       As `client`, over a raw host handle: `os_connect`, then
+//       `socket::tls_client_handle`, then `os_*` calls (the keep-alive pool
+//       pattern). After a failed upgrade it closes the handle once more and
+//       prints that status: -9 (EBADF) shows the upgrade had closed it.
+//   tls server PORT CERT KEY CLIENT_CA ALPN COUNT
+//       Listen on 127.0.0.1:PORT (0: any; the bound port is printed), accept
+//       COUNT connections one after another, upgrade each to a TLS 1.3 server,
+//       answer an HTTP request with "hello\n", or echo any other first line.
+//
+// CERT, KEY and CLIENT_CA are PEM file paths, `-` for none (CLIENT_CA `-`
+// uses `tls_server_no_client_auth`; any named file, even an empty one, uses
+// `tls_server`, which requires client certificates). ALPN is one of
+// none, h2, http11, both. REQUIRE is 1 to require that the server selects
+// an ALPN protocol. Every outcome is printed as one line; the exit status of
+// the client is 0 on success and 10 + the error kind otherwise.
+
+const NEVER: u64 = 18446744073709551615;
+const STEP_MS: u64 = 10000;
+
+fn arg_bytes(i: usize) -> Vec<u8>
+    uses env, alloc
+{
+    let mut buf: [u8; 4096] = [0u8; 4096];
+    let n: i64 = os_arg(i, &mut buf);
+    let mut v: Vec<u8> = vec_new();
+    if n < 1 {
+        return v;
+    }
+    let len: usize = n as usize;
+    let ok: bool = vec_try_reserve(&mut v, len);
+    if !ok {
+        return v;
+    }
+    vec_extend_from_slice(&mut v, &buf[0..len]);
+    v
+}
+
+fn arg_number(i: usize) -> u64
+    uses env
+{
+    let mut digits: [u8; 12] = [0u8; 12];
+    let n: i64 = os_arg(i, &mut digits);
+    if n < 1 || n > 9 {
+        return 0;
+    }
+    let len: usize = n as usize;
+    let mut v: u64 = 0;
+    let mut k: usize = 0;
+    while k < len
+        invariant k <= len && len <= 9 && v < 1000000000
+        decreases len - k
+    {
+        let c: u8 = digits[k];
+        if c < 48 || c > 57 {
+            return 0;
+        }
+        if v >= 100000000 {
+            return 0;
+        }
+        v = v * 10 + ((c - 48) as u64);
+        k = k + 1;
+    }
+    v
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let n: usize = a.len();
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n == a.len() && n == b.len()
+        decreases n - i
+    {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+/// The whole file at `path`, or an empty vector for `-` or any failure.
+fn read_file(path: &[u8]) -> Vec<u8>
+    uses fs, alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    if path.len() == 0 || same(&path, b"-") {
+        return out;
+    }
+    let h: i64 = os_open(&path, path.len(), 0);
+    if h < 0 {
+        return out;
+    }
+    let mut chunk: [u8; 4096] = [0u8; 4096];
+    let mut rounds: u64 = 0;
+    while rounds < 4096
+        decreases 4096 - rounds
+    {
+        let n: i64 = os_read(h, &mut chunk, 0, 4096);
+        if n <= 0 {
+            break;
+        }
+        let len: usize = n as usize;
+        let ok: bool = vec_try_reserve(&mut out, len);
+        if !ok {
+            break;
+        }
+        vec_extend_from_slice(&mut out, &chunk[0..len]);
+        rounds = rounds + 1;
+    }
+    let c: i64 = os_close(h);
+    out
+}
+
+/// The ALPN wire list named by `mode`.
+fn alpn_list(mode: &[u8]) -> Vec<u8>
+    uses alloc
+{
+    let mut v: Vec<u8> = vec_new();
+    let ok: bool = vec_try_reserve(&mut v, 12);
+    if !ok {
+        return v;
+    }
+    if same(&mode, b"h2") {
+        // `&socket::ALPN_H2` passes the front end and the proofs but the code
+        // generator refuses it (C0101); copy the constant into a local.
+        let h2: [u8; 3] = socket::ALPN_H2;
+        vec_extend_from_slice(&mut v, &h2);
+    } else if same(&mode, b"http11") {
+        let http11: [u8; 9] = socket::ALPN_HTTP11;
+        vec_extend_from_slice(&mut v, &http11);
+    } else if same(&mode, b"both") {
+        // h2 then http/1.1, in wire format.
+        let both: [u8; 12] = [2, 104, 50, 8, 104, 116, 116, 112, 47, 49, 46, 49];
+        vec_extend_from_slice(&mut v, &both);
+    }
+    v
+}
+
+fn report_error(what: &[u8], e: socket::NetError) -> u8
+    uses io
+{
+    print_bytes(&what);
+    print_str(" error kind ");
+    print_uint(e.kind as u64);
+    print_str(" status ");
+    print_int(e.status);
+    println();
+    if e.kind > 200 {
+        return 210;
+    }
+    10 + e.kind
+}
+
+fn print_alpn(s: &socket::TlsStream)
+    uses io, net
+{
+    let mut name: [u8; 255] = [0u8; 255];
+    let got: Result<usize, socket::NetError> = s.alpn(&mut name);
+    print_str("alpn ");
+    match got {
+        Ok(n) => {
+            if n == 0 {
+                print_str("none");
+            } else {
+                print_bytes(&name[0..n]);
+            }
+        }
+        Err(e) => {
+            print_str("error ");
+            print_int(e.status);
+        }
+    }
+    let mut der: [u8; 8192] = [0u8; 8192];
+    let peer: Result<usize, socket::NetError> = s.peer_certificate(&mut der);
+    print_str(" peer_certificate_bytes ");
+    match peer {
+        Ok(n) => print_uint(n as u64),
+        Err(_) => print_uint(0),
+    }
+    println();
+}
+
+/// Read one line (up to and including "\n", at most `out.len()` bytes).
+fn read_line(s: &socket::TlsStream, out: &mut [u8], deadline_ms: u64) -> Result<usize, socket::NetError>
+    uses net, time
+    ensures match result { Ok(n) => n <= out.len(), Err(_) => true }
+{
+    let cap: usize = out.len();
+    let mut used: usize = 0;
+    let mut one: [u8; 1] = [0u8; 1];
+    while used < cap
+        invariant used <= cap && cap == out.len()
+        decreases cap - used
+    {
+        let got: Result<usize, socket::NetError> = s.read(&mut one, deadline_ms);
+        match got {
+            Ok(n) => {
+                if n == 0 {
+                    return Ok(used);
+                }
+            }
+            Err(e) => {
+                return Err(e);
+            }
+        }
+        out[used] = one[0];
+        used = used + 1;
+        if one[0] == 10 {
+            return Ok(used);
+        }
+    }
+    Ok(used)
+}
+
+fn client() -> u8
+    uses io, env, fs, alloc, net, time
+{
+    let connect_host: Vec<u8> = arg_bytes(2);
+    let verify_host: Vec<u8> = arg_bytes(3);
+    let port_n: u64 = arg_number(4);
+    let port: u16 = if port_n <= 65535 { port_n as u16 } else { 0 };
+    let roots_arg: Vec<u8> = arg_bytes(5);
+    let roots: Vec<u8> = read_file(&roots_arg);
+    let cert_arg: Vec<u8> = arg_bytes(6);
+    let cert: Vec<u8> = read_file(&cert_arg);
+    let key_arg: Vec<u8> = arg_bytes(7);
+    let key: Vec<u8> = read_file(&key_arg);
+    let alpn_arg: Vec<u8> = arg_bytes(8);
+    let alpn: Vec<u8> = alpn_list(&alpn_arg);
+    let require: bool = arg_number(9) == 1;
+    let mut clock: deadline::Clock = deadline::clock();
+    let d: u64 = clock.after(STEP_MS);
+    let opened: Result<socket::TcpStream, socket::NetError> = socket::connect(&connect_host, port, d);
+    let tcp: socket::TcpStream = match opened {
+        Ok(s) => s,
+        Err(e) => {
+            return report_error(b"connect", e);
+        }
+    };
+    let upgraded: Result<socket::TlsStream, socket::NetError> = tcp.tls_client(&verify_host, &roots, &cert, &key, &alpn, require, d);
+    let tls: socket::TlsStream = match upgraded {
+        Ok(s) => s,
+        Err(e) => {
+            return report_error(b"handshake", e);
+        }
+    };
+    print_str("handshake ok");
+    println();
+    print_alpn(&tls);
+    let d2: u64 = clock.after(STEP_MS);
+    let wrote: Result<usize, socket::NetError> = tls.write_all(b"ping\n", d2);
+    match wrote {
+        Ok(_) => {}
+        Err(e) => {
+            let code: u8 = report_error(b"write", e);
+            let c: i64 = tls.close();
+            return code;
+        }
+    }
+    let mut line: [u8; 256] = [0u8; 256];
+    let got: Result<usize, socket::NetError> = read_line(&tls, &mut line, d2);
+    let code: u8 = match got {
+        Ok(n) => {
+            print_str("reply ");
+            print_bytes(&line[0..n]);
+            println();
+            if n == 0 {
+                print_str("read error kind 2 status 0");
+                println();
+                12
+            } else {
+                0
+            }
+        }
+        Err(e) => report_error(b"read", e),
+    };
+    let shut: Result<(), socket::NetError> = tls.shutdown_write();
+    let c: i64 = tls.close();
+    code
+}
+
+/// `rawclient`: `client` over a raw handle and `socket::tls_client_handle`.
+fn raw_client() -> u8
+    uses io, env, fs, alloc, net, time
+{
+    let connect_host: Vec<u8> = arg_bytes(2);
+    let verify_host: Vec<u8> = arg_bytes(3);
+    let port_n: u64 = arg_number(4);
+    let port: u16 = if port_n <= 65535 { port_n as u16 } else { 0 };
+    let roots_arg: Vec<u8> = arg_bytes(5);
+    let roots: Vec<u8> = read_file(&roots_arg);
+    let cert_arg: Vec<u8> = arg_bytes(6);
+    let cert: Vec<u8> = read_file(&cert_arg);
+    let key_arg: Vec<u8> = arg_bytes(7);
+    let key: Vec<u8> = read_file(&key_arg);
+    let alpn_arg: Vec<u8> = arg_bytes(8);
+    let alpn: Vec<u8> = alpn_list(&alpn_arg);
+    let require: bool = arg_number(9) == 1;
+    let mut clock: deadline::Clock = deadline::clock();
+    let d: u64 = clock.after(STEP_MS);
+    if connect_host.len() == 0 || port == 0 {
+        print_str("connect error kind 4 status -22");
+        println();
+        return 14;
+    }
+    let h: i64 = os_connect(&connect_host, connect_host.len(), port, 10000);
+    if h < 0 {
+        print_str("connect error kind 3 status ");
+        print_int(h);
+        println();
+        return 13;
+    }
+    let upgraded: Result<i64, socket::NetError> = socket::tls_client_handle(h, &verify_host, &roots, &cert, &key, &alpn, require, d);
+    let t: i64 = match upgraded {
+        Ok(t) => t,
+        Err(e) => {
+            let code: u8 = report_error(b"handshake", e);
+            let again: i64 = os_net_close(h);
+            print_str("handle after failure: close ");
+            print_int(again);
+            println();
+            return code;
+        }
+    };
+    print_str("handshake ok");
+    println();
+    if t == h {
+        print_str("raw handle returned unchanged");
+    } else {
+        print_str("raw handle changed");
+    }
+    println();
+    let mut name: [u8; 255] = [0u8; 255];
+    let n: i64 = os_tls_alpn(t, &mut name);
+    print_str("alpn ");
+    if n < 0 {
+        print_str("error ");
+        print_int(n);
+    } else if n == 0 {
+        print_str("none");
+    } else {
+        let k: usize = n as usize;
+        print_bytes(&name[0..k]);
+    }
+    let mut der: [u8; 8192] = [0u8; 8192];
+    let pn: i64 = os_tls_peer_der(t, &mut der);
+    print_str(" peer_certificate_bytes ");
+    if pn > 0 {
+        print_uint(pn as u64);
+    } else {
+        print_uint(0);
+    }
+    println();
+    let d2: u64 = clock.after(STEP_MS);
+    let ping: [u8; 5] = [112, 105, 110, 103, 10];
+    let sent: i64 = os_send(t, &ping, 0, 5, d2);
+    if sent < 5 {
+        print_str("write error kind 3 status ");
+        print_int(sent);
+        println();
+        let c: i64 = os_net_close(t);
+        return 13;
+    }
+    let mut line: [u8; 256] = [0u8; 256];
+    let mut used: usize = 0;
+    let mut code: u8 = 0;
+    while used < 256
+        invariant used <= 256
+        decreases 256 - used
+    {
+        let r: i64 = os_recv(t, &mut line, used, 1, d2);
+        if r < 0 {
+            print_str("read error kind 3 status ");
+            print_int(r);
+            println();
+            code = 13;
+            break;
+        }
+        if r == 0 {
+            break;
+        }
+        used = used + 1;
+        if line[used - 1] == 10 {
+            break;
+        }
+    }
+    if code == 0 {
+        print_str("reply ");
+        print_bytes(&line[0..used]);
+        println();
+        if used == 0 {
+            print_str("read error kind 2 status 0");
+            println();
+            code = 12;
+        }
+    }
+    let shut: i64 = os_shutdown(t, 1);
+    let c: i64 = os_net_close(t);
+    code
+}
+
+const HELLO: [u8; 83] = [72, 84, 84, 80, 47, 49, 46, 49, 32, 50, 48, 48, 32, 79, 75, 13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 76, 101, 110, 103, 116, 104, 58, 32, 54, 13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 84, 121, 112, 101, 58, 32, 116, 101, 120, 116, 47, 112, 108, 97, 105, 110, 13, 10, 67, 111, 110, 110, 101, 99, 116, 105, 111, 110, 58, 32, 99, 108, 111, 115, 101, 13, 10, 13, 10];
+
+/// Whether `b[0..n]` starts with "GET ".
+fn is_get(b: &[u8], n: usize) -> bool {
+    n >= 4 && b.len() >= 4 && b[0] == 71 && b[1] == 69 && b[2] == 84 && b[3] == 32
+}
+
+/// Read the rest of an HTTP request head (until an empty line).
+fn skip_head(s: &socket::TlsStream, deadline_ms: u64) -> bool
+    uses net, time
+{
+    let mut line: [u8; 1024] = [0u8; 1024];
+    let mut rounds: u64 = 0;
+    while rounds < 200
+        decreases 200 - rounds
+    {
+        let got: Result<usize, socket::NetError> = read_line(&s, &mut line, deadline_ms);
+        match got {
+            Ok(n) => {
+                if n == 0 {
+                    return false;
+                }
+                if n <= 2 && line[0] != 0 && (line[0] == 10 || line[0] == 13) {
+                    return true;
+                }
+            }
+            Err(_) => {
+                return false;
+            }
+        }
+        rounds = rounds + 1;
+    }
+    false
+}
+
+fn answer(s: &socket::TlsStream) -> bool
+    uses io, net, time
+{
+    let mut clock: deadline::Clock = deadline::clock();
+    let d: u64 = clock.after(STEP_MS);
+    let mut line: [u8; 1024] = [0u8; 1024];
+    let got: Result<usize, socket::NetError> = read_line(&s, &mut line, d);
+    let n: usize = match got {
+        Ok(n) => n,
+        Err(e) => {
+            print_str("conn read error kind ");
+            print_uint(e.kind as u64);
+            print_str(" status ");
+            print_int(e.status);
+            println();
+            return false;
+        }
+    };
+    if is_get(&line, n) {
+        let headed: bool = skip_head(&s, d);
+        let head: [u8; 83] = HELLO;
+        let w1: Result<usize, socket::NetError> = s.write_all(&head, d);
+        let w2: Result<usize, socket::NetError> = s.write_all(b"hello\n", d);
+        print_str("conn http request answered");
+        println();
+        return true;
+    }
+    let w: Result<usize, socket::NetError> = s.write_all(&line[0..n], d);
+    print_str("conn echoed ");
+    print_bytes(&line[0..n]);
+    println();
+    match w {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+fn server() -> u8
+    uses io, env, fs, alloc, net, time
+{
+    let port_n: u64 = arg_number(2);
+    let port: u16 = if port_n <= 65535 { port_n as u16 } else { 0 };
+    let cert_arg: Vec<u8> = arg_bytes(3);
+    let cert: Vec<u8> = read_file(&cert_arg);
+    let key_arg: Vec<u8> = arg_bytes(4);
+    let key: Vec<u8> = read_file(&key_arg);
+    let client_roots_arg: Vec<u8> = arg_bytes(5);
+    let client_roots: Vec<u8> = read_file(&client_roots_arg);
+    let no_client_auth: bool = same(&client_roots_arg, b"-");
+    let alpn_arg: Vec<u8> = arg_bytes(6);
+    let alpn: Vec<u8> = alpn_list(&alpn_arg);
+    let count: u64 = arg_number(7);
+    let opened: Result<socket::TcpListener, socket::NetError> = socket::listen(b"127.0.0.1", port, 64);
+    let listener: socket::TcpListener = match opened {
+        Ok(l) => l,
+        Err(e) => {
+            return report_error(b"listen", e);
+        }
+    };
+    let bound: Result<u16, socket::NetError> = listener.local_port();
+    match bound {
+        Ok(p) => {
+            print_str("port ");
+            print_uint(p as u64);
+            println();
+        }
+        Err(e) => {
+            let c: i64 = listener.close();
+            return report_error(b"local_port", e);
+        }
+    }
+    let mut clock: deadline::Clock = deadline::clock();
+    let mut served: u64 = 0;
+    let mut failed: u64 = 0;
+    let mut i: u64 = 0;
+    while i < count
+        invariant served <= i && failed <= i
+        decreases count - i
+    {
+        let d: u64 = clock.after(60000);
+        let conn: Result<socket::TcpStream, socket::NetError> = listener.accept(d);
+        let tcp: socket::TcpStream = match conn {
+            Ok(s) => s,
+            Err(e) => {
+                let code: u8 = report_error(b"accept", e);
+                break;
+            }
+        };
+        let d2: u64 = clock.after(STEP_MS);
+        // CLIENT_CA `-` asks for no client certificate; a named file (even an
+        // empty one) requires client certificates.
+        let upgraded: Result<socket::TlsStream, socket::NetError> = if no_client_auth {
+            tcp.tls_server_no_client_auth(&cert, &key, &alpn, d2)
+        } else {
+            tcp.tls_server(&client_roots, &cert, &key, &alpn, d2)
+        };
+        match upgraded {
+            Ok(s) => {
+                print_str("conn handshake ok ");
+                print_alpn(&s);
+                let ok: bool = answer(&s);
+                if ok {
+                    served = served + 1;
+                } else {
+                    failed = failed + 1;
+                }
+                let shut: Result<(), socket::NetError> = s.shutdown_write();
+                let c: i64 = s.close();
+            }
+            Err(e) => {
+                let code: u8 = report_error(b"conn handshake", e);
+                failed = failed + 1;
+            }
+        }
+        i = i + 1;
+    }
+    let c: i64 = listener.close();
+    print_str("server served ");
+    print_uint(served);
+    print_str(" failed ");
+    print_uint(failed);
+    println();
+    0
+}
+
+partial fn main() -> u8
+    uses io, env, fs, alloc, net, time, thread
+{
+    let mode: Vec<u8> = arg_bytes(1);
+    if same(&mode, b"client") {
+        return client();
+    }
+    if same(&mode, b"server") {
+        return server();
+    }
+    if same(&mode, b"rawclient") {
+        return raw_client();
+    }
+    print_str("usage: tls client|rawclient|server ...");
+    println();
+    2
+}

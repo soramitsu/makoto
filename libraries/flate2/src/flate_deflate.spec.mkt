@@ -1,0 +1,71 @@
+// RFC 1951 DEFLATE compression and RFC 1952 gzip members around it: blocks of at most 65,535 input bytes, each emitted as a
+// fixed-Huffman block (RFC 1951 §3.2.6) found by a greedy LZ77 matcher with hash chains, or
+// as a stored block (§3.2.4) whenever the fixed encoding would not be smaller. The output
+// is not byte-identical to zlib or to Rust `flate2` (miniz_oxide); it decodes to the same
+// bytes with any conforming inflater.
+
+/// An input above `MAX_INPUT`, a workspace shorter than `WORK_BYTES`, or another invalid
+/// argument.
+pub const E_ARGS: i64 = -6001;
+/// The output buffer is smaller than the bound of the input length.
+pub const E_SPACE: i64 = -6006;
+
+/// Largest input of one call (1 GiB).
+pub const MAX_INPUT: usize = 1073741824;
+/// Input bytes per block, the most a stored block holds.
+pub const BLOCK: usize = 65535;
+/// Workspace bytes: 32,768 hash heads and 32,768 chain links of four bytes each.
+pub const WORK_BYTES: usize = 262144;
+/// Hash-chain candidates examined per position by the fast setting (Rust `Compression::fast()`).
+pub const CHAIN_FAST: u32 = 8;
+/// Hash-chain candidates examined per position by the default setting.
+pub const CHAIN_DEFAULT: u32 = 128;
+
+/// The size of an output buffer that always suffices for an `n`-byte input.
+pub fn compress_bound(n: usize) -> usize
+    requires n <= MAX_INPUT
+    ensures 65535 * result >= 65542 * n + 524280
+    ensures result >= n + 9 && result <= 2 * n + 9;
+
+/// Compress `input` into the front of `out` and return the compressed length. `work` is
+/// scratch space of at least `WORK_BYTES` bytes; `chain` bounds the hash-chain candidates
+/// examined per position (0 emits only stored blocks). Proved: no access outside the
+/// slices, the length is at most `n + 8 + 7n/65535` bytes for an `n`-byte input (each
+/// block costs at most 7 bytes over its input, the final partial byte one more; the bound
+/// is multiplied out so that it is exact over the integers), and an output buffer of at least that bound
+/// (such as `compress_bound(n)`) never makes the call fail.
+pub fn deflate(input: &[u8], out: &mut [u8], work: &mut [u8], chain: u32) -> Result<usize, i64>
+    ensures is_ok(result) ==> unwrap_spec(result) <= out.len()
+    ensures is_ok(result) ==> 65535 * unwrap_spec(result) <= 65542 * input.len() + 524280
+    ensures (input.len() <= MAX_INPUT && work.len() >= WORK_BYTES
+        && 65535 * out.len() >= 65542 * input.len() + 524280) ==> is_ok(result)
+    ensures is_err(result) ==> err_spec(result) == E_ARGS || err_spec(result) == E_SPACE;
+
+/// The size of an output buffer that always suffices for gzip of an `n`-byte input: the
+/// DEFLATE bound plus the 10-byte header and 8-byte trailer.
+pub fn gzip_bound(n: usize) -> usize
+    requires n <= MAX_INPUT
+    ensures 65535 * result >= 65542 * n + 1703910
+    ensures result >= n + 27;
+
+/// Write one gzip member of `input` into the front of `out` and return its length. The
+/// header is `1f 8b 08 00 00000000 04 ff` (no name or time, "fastest" flag, unknown OS),
+/// as Rust `GzEncoder` writes for `Compression::fast()`; the trailer carries the CRC-32 and
+/// the length modulo 2^32.
+pub fn gzip(input: &[u8], out: &mut [u8], work: &mut [u8], chain: u32) -> Result<usize, i64>
+    ensures is_ok(result) ==> unwrap_spec(result) <= out.len()
+    ensures is_ok(result) ==> 65535 * unwrap_spec(result) <= 65542 * input.len() + 1703910
+    ensures (input.len() <= MAX_INPUT && work.len() >= WORK_BYTES
+        && 65535 * out.len() >= 65542 * input.len() + 1703910) ==> is_ok(result)
+    ensures is_err(result) ==> err_spec(result) == E_ARGS || err_spec(result) == E_SPACE;
+
+example compress_bound(0) admits 9;
+example compress_bound(0) forbids 8;
+example compress_bound(65535) admits 65551;
+example compress_bound(65535) forbids 65549;
+example deflate([], [0, 0, 0] => [0, 0, 0], [0] => [0], 0) admits Err(-6001);
+example deflate([], [0, 0, 0] => [0, 0, 0], [0] => [0], 0) forbids Err(-6002);
+example gzip_bound(0) admits 27;
+example gzip_bound(0) forbids 26;
+example gzip([], [0] => [0], [0] => [0], 0) admits Err(-6001);
+example gzip([], [0] => [0], [0] => [0], 0) forbids Err(-6002);

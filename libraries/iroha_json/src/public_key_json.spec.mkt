@@ -1,0 +1,31 @@
+// Norito JSON form of PublicKey (crates/iroha_crypto/src/lib.rs and
+// multihash.rs at Iroha db4e1e46): the canonical bare multihash string, the
+// multicodec and payload length as minimal LEB128 in lower-case hex, then
+// the payload in upper-case hex (`ed0120<64 upper-case hex>` for Ed25519).
+// The JSON reader is Rust's `decode_public_key_str_borrowed`: no `algo:`
+// prefix and no `0x`. Keys go through `public_key_text::admitted`, so BLS
+// G2, GOST and Aigis keys, which Rust admits, are refused in this port.
+use json_scan::Span;
+use json_write::Writer;
+use public_key_text::Key;
+
+/// Decode the JSON string token data[value.start..value.end] and parse the
+/// key; the payload goes to out[0..len].
+pub fn read(data: &[u8], value: Span, out: &mut [u8]) -> Option<Key>
+    ensures match result {
+        Some(k) => k.len <= out.len() && 32 <= k.len && k.len <= 8258,
+        None => true,
+    };
+
+/// Write the JSON string of the canonical text of the admitted key
+/// key[start..end] of the curve (account-address curve ids, Ed25519 1).
+/// A key that is not admitted returns false and leaves the writer and out
+/// unchanged.
+pub fn write(w: &mut Writer, out: &mut [u8], curve: u8, key: &[u8], start: usize, end: usize) -> bool
+    ensures out.len() == old(out).len()
+    ensures result ==> old(w).len < w.len && w.len <= out.len();
+
+example read(b"\"ed0120\"", Span { start: 0, end: 8 }, [0u8; 32] => [0u8; 32]) == None;
+example read(b"\"ed0120\"", Span { start: 0, end: 8 }, [0u8; 16] => [0u8; 16]) != Some(Key { curve: 1, len: 32 });
+example write(json_write::fresh() => json_write::fresh(), [0u8; 8] => [0u8; 8], 5, [1u8; 96], 0, 96) == false;
+example write(json_write::fresh() => json_write::fresh(), [0u8; 8] => [0u8; 8], 1, [1u8; 32], 0, 32) != true;

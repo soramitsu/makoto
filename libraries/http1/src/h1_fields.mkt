@@ -1,0 +1,427 @@
+fn tchar(b: u8) -> bool
+    ensures result == is_tchar(b)
+{
+    TCHAR[b as usize] == 1
+}
+
+fn ows(b: u8) -> bool {
+    b == 32 || b == 9
+}
+
+fn hex(b: u8) -> bool {
+    HEX[b as usize] < 16
+}
+
+pub fn find_field(data: &[u8], fields: &[usize], count: usize, from: usize, name: &[u8]) -> i64 {
+    let mut k: usize = 0;
+    let mut at: usize = 0;
+    while k < count && fields.len() - at >= 4
+        invariant at == 4 * k && at <= fields.len()
+        decreases count - k
+    {
+        if k >= from && eq_ignore_case(&data, fields[at], fields[at + 1], &name) {
+            return k as i64;
+        }
+        k += 1;
+        at += 4;
+    }
+    -1
+}
+
+pub fn single_field(data: &[u8], fields: &[usize], count: usize, name: &[u8]) -> i64 {
+    let mut found: i64 = -1;
+    let mut k: usize = 0;
+    let mut at: usize = 0;
+    while k < count && fields.len() - at >= 4
+        invariant at == 4 * k && at <= fields.len()
+        invariant found >= -1 && found < k
+        invariant found >= 0 ==> found < count && 4 * found + 4 <= fields.len()
+        decreases count - k
+    {
+        if eq_ignore_case(&data, fields[at], fields[at + 1], &name) {
+            if found >= 0 {
+                return -2;
+            }
+            found = k as i64;
+        }
+        k += 1;
+        at += 4;
+    }
+    found
+}
+
+pub fn list_has_token(data: &[u8], s: usize, e: usize, token: &[u8]) -> bool {
+    if s > e || e > data.len() {
+        return false;
+    }
+    let mut p: usize = s;
+    let mut done: bool = false;
+    while !done
+        invariant s <= p && p <= e && e <= data.len()
+        decreases e - p + (if done { 0 } else { 1 })
+    {
+        let mut q: usize = p;
+        while q < e && data[q] != 44
+            invariant p <= q && q <= e
+            decreases e - q
+        {
+            q += 1;
+        }
+        let mut a: usize = p;
+        while a < q && ows(data[a])
+            invariant p <= a && a <= q
+            decreases q - a
+        {
+            a += 1;
+        }
+        let mut b: usize = q;
+        while b > a && ows(data[b - 1])
+            invariant a <= b && b <= q
+            decreases b - a
+        {
+            b -= 1;
+        }
+        if b > a && eq_ignore_case(&data, a, b, &token) {
+            return true;
+        }
+        if q == e {
+            done = true;
+        } else {
+            p = q + 1;
+        }
+    }
+    false
+}
+
+pub fn fields_have_token(data: &[u8], fields: &[usize], count: usize, name: &[u8], token: &[u8])
+    -> bool
+{
+    let mut k: usize = 0;
+    let mut at: usize = 0;
+    while k < count && fields.len() - at >= 4
+        invariant at == 4 * k && at <= fields.len()
+        decreases count - k
+    {
+        if eq_ignore_case(&data, fields[at], fields[at + 1], &name)
+            && list_has_token(&data, fields[at + 2], fields[at + 3], &token)
+        {
+            return true;
+        }
+        k += 1;
+        at += 4;
+    }
+    false
+}
+
+/// A quoted-string starting at the DQUOTE `data[q]`: the offset after its closing
+/// DQUOTE, or 0 when it is malformed or unterminated before `e`.
+fn quoted_end(data: &[u8], q: usize, e: usize) -> usize
+    requires q < e && e <= data.len()
+    ensures result == 0 || (q < result && result <= e)
+{
+    let mut p: usize = q + 1;
+    while p < e
+        invariant q < p && p <= e
+        decreases e - p
+    {
+        let b: u8 = data[p];
+        if b == 34 {
+            return p + 1;
+        }
+        if b == 92 {
+            if p + 1 == e || FIELD_BYTE[data[p + 1] as usize] != 1 {
+                return 0;
+            }
+            p += 2;
+        } else {
+            if FIELD_BYTE[b as usize] != 1 {
+                return 0;
+            }
+            p += 1;
+        }
+    }
+    0
+}
+
+pub fn media_type(data: &[u8], s: usize, e: usize, out: &mut [usize]) -> bool {
+    if s > e || e > data.len() || out.len() < 4 {
+        return false;
+    }
+    let mut p: usize = s;
+    while p < e && tchar(data[p])
+        invariant s <= p && p <= e
+        decreases e - p
+    {
+        p += 1;
+    }
+    if p == s || p == e || data[p] != 47 {
+        return false;
+    }
+    let mut q: usize = p + 1;
+    while q < e && tchar(data[q])
+        invariant p < q && q <= e
+        decreases e - q
+    {
+        q += 1;
+    }
+    if q == p + 1 {
+        return false;
+    }
+    let sub_end: usize = q;
+    while q < e
+        invariant sub_end <= q && q <= e && e <= data.len()
+        decreases e - q
+    {
+        let top: usize = q;
+        if ows(data[q]) {
+            q += 1;
+            if q == e {
+                return false;
+            }
+            continue;
+        }
+        if data[q] != 59 {
+            return false;
+        }
+        q += 1;
+        while q < e && ows(data[q])
+            invariant top < q && q <= e
+            decreases e - q
+        {
+            q += 1;
+        }
+        if q < e && data[q] != 59 {
+            let n0: usize = q;
+            while q < e && tchar(data[q])
+                invariant top < n0 && n0 <= q && q <= e
+                decreases e - q
+            {
+                q += 1;
+            }
+            if q == n0 || q == e || data[q] != 61 {
+                return false;
+            }
+            q += 1;
+            if q < e && data[q] == 34 {
+                let r: usize = quoted_end(&data, q, e);
+                if r == 0 {
+                    return false;
+                }
+                q = r;
+            } else {
+                let v0: usize = q;
+                while q < e && tchar(data[q])
+                    invariant top < v0 && v0 <= q && q <= e
+                    decreases e - q
+                {
+                    q += 1;
+                }
+                if q == v0 {
+                    return false;
+                }
+            }
+        }
+    }
+    out[0] = s;
+    out[1] = p;
+    out[2] = p + 1;
+    out[3] = sub_end;
+    true
+}
+
+pub fn content_type_is(data: &[u8], s: usize, e: usize, type_name: &[u8], subtype: &[u8]) -> bool {
+    let mut m = [0usize; 4];
+    let ok: bool = media_type(&data, s, e, &mut m);
+    if !ok {
+        return false;
+    }
+    eq_ignore_case(&data, m[0], m[1], &type_name) && eq_ignore_case(&data, m[2], m[3], &subtype)
+}
+
+pub fn content_type_is_json(data: &[u8], s: usize, e: usize) -> bool {
+    let mut m = [0usize; 4];
+    let ok: bool = media_type(&data, s, e, &mut m);
+    if !ok {
+        return false;
+    }
+    if eq_ignore_case(&data, m[2], m[3], b"json") {
+        return true;
+    }
+    m[3] - m[2] >= 5 && eq_ignore_case(&data, m[3] - 5, m[3], b"+json")
+}
+
+pub fn bearer_token(data: &[u8], s: usize, e: usize) -> i64 {
+    if s > e || e > data.len() || e > 4294967295 || e - s < 8 {
+        return -1;
+    }
+    if !(data[s] == 66 && data[s + 1] == 101 && data[s + 2] == 97 && data[s + 3] == 114
+        && data[s + 4] == 101 && data[s + 5] == 114 && data[s + 6] == 32)
+    {
+        return -1;
+    }
+    proof {
+        assert bearer_prefix(data@, s as int);
+    }
+    let mut k: usize = s + 7;
+    while k < e
+        invariant s + 7 <= k && k <= e && e <= data.len()
+        invariant forall |j in s + 7..k| 33 <= data[j] && data[j] <= 126
+        decreases e - k
+    {
+        if data[k] < 33 || data[k] > 126 {
+            return -1;
+        }
+        k += 1;
+    }
+    (s + 7) as i64
+}
+
+fn space(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 12 || b == 13
+}
+
+pub fn authorization_parts(data: &[u8], s: usize, e: usize, out: &mut [usize]) -> bool {
+    if s > e || e > data.len() || out.len() < 4 {
+        return false;
+    }
+    for k in s..e {
+        let b: u8 = data[k];
+        if (b < 32 || b > 126) && b != 9 {
+            return false;
+        }
+    }
+    let mut p: usize = s;
+    while p < e && space(data[p])
+        invariant s <= p && p <= e
+        decreases e - p
+    {
+        p += 1;
+    }
+    let a: usize = p;
+    while p < e && !space(data[p])
+        invariant a <= p && p <= e
+        decreases e - p
+    {
+        p += 1;
+    }
+    let b: usize = p;
+    while p < e && space(data[p])
+        invariant b <= p && p <= e
+        decreases e - p
+    {
+        p += 1;
+    }
+    let c: usize = p;
+    while p < e && !space(data[p])
+        invariant c <= p && p <= e
+        decreases e - p
+    {
+        p += 1;
+    }
+    let d: usize = p;
+    while p < e && space(data[p])
+        invariant d <= p && p <= e
+        decreases e - p
+    {
+        p += 1;
+    }
+    if p != e || a == b || b == c || c == d {
+        return false;
+    }
+    out[0] = a;
+    out[1] = b;
+    out[2] = c;
+    out[3] = d;
+    true
+}
+
+fn reg_name_byte(b: u8) -> bool {
+    if (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) {
+        return true;
+    }
+    b == 45 || b == 46 || b == 95 || b == 126 || b == 33 || b == 36 || b == 38 || b == 39
+        || b == 40 || b == 41 || b == 42 || b == 43 || b == 44 || b == 59 || b == 61
+}
+
+pub fn host_valid(data: &[u8], s: usize, e: usize) -> bool {
+    if s > e || e > data.len() {
+        return false;
+    }
+    let mut p: usize = s;
+    if p < e && data[p] == 91 {
+        p += 1;
+        let start: usize = p;
+        while p < e && (hex(data[p]) || data[p] == 58 || data[p] == 46)
+            invariant start <= p && p <= e
+            decreases e - p
+        {
+            p += 1;
+        }
+        if p == start || p == e || data[p] != 93 {
+            return false;
+        }
+        p += 1;
+    } else {
+        while p < e && data[p] != 58
+            invariant s <= p && p <= e
+            decreases e - p
+        {
+            let b: u8 = data[p];
+            if b == 37 {
+                if e - p < 3 || !hex(data[p + 1]) || !hex(data[p + 2]) {
+                    return false;
+                }
+                p += 3;
+            } else {
+                if !reg_name_byte(b) {
+                    return false;
+                }
+                p += 1;
+            }
+        }
+    }
+    if p == e {
+        return true;
+    }
+    if data[p] != 58 {
+        return false;
+    }
+    p += 1;
+    if p == e || e - p > 5 {
+        return false;
+    }
+    let mut v: u32 = 0;
+    while p < e
+        invariant p <= e && v <= 99999
+        decreases e - p
+    {
+        let b: u8 = data[p];
+        if b < 48 || b > 57 {
+            return false;
+        }
+        if v > 9999 {
+            return false;
+        }
+        v = v * 10 + (b - 48) as u32;
+        p += 1;
+    }
+    v <= 65535
+}
+
+pub fn request_host(data: &[u8], fields: &[usize], count: usize, minor: usize) -> i64 {
+    let k: i64 = single_field(&data, &fields, count, b"host");
+    if k == -2 {
+        return E_HOST;
+    }
+    if k == -1 {
+        if minor == 0 {
+            return -1;
+        }
+        return E_HOST;
+    }
+    let at: usize = 4 * (k as usize);
+    if !host_valid(&data, fields[at + 2], fields[at + 3]) {
+        return E_HOST;
+    }
+    k
+}

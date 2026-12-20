@@ -1,0 +1,441 @@
+use wait::WaitError;
+use wait::fail;
+use wait::gave_up;
+use wait::CLOSED;
+use wait::TIMEOUT;
+use wait::NO_MEMORY;
+use wait::INVALID;
+
+const ROUNDS: u64 = 18446744073709551615;
+const LAST: u64 = 18446744073709551615;
+
+// Lock-body outcomes (callers branch on them at run time).
+const GOT: u8 = 0;
+const QUEUED: u8 = 1;
+const LEAD: u8 = 3;
+const NO_MEM: u8 = 5;
+const PENDING: u8 = 6;
+
+struct Arrival {
+    code: u8,
+    need: u64,
+}
+
+struct Seen {
+    code: u8,
+    ok: bool,
+    status: i64,
+    value: Vec<u8>,
+}
+
+fn seen_value(x: Seen) -> Vec<u8> {
+    let mut q: Seen = x;
+    let none: Vec<u8> = vec_new();
+    let v: Vec<u8> = mem_replace(&mut q.value, none);
+    v
+}
+
+fn bare(code: u8) -> Seen {
+    let none: Vec<u8> = vec_new();
+    Seen { code: code, ok: false, status: 0, value: none }
+}
+
+fn copy_bytes(src: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut v: Vec<u8> = vec_new();
+    let ok: bool = vec_try_reserve(&mut v, src.len());
+    if !ok {
+        return None;
+    }
+    vec_extend_from_slice(&mut v, &src);
+    Some(v)
+}
+
+fn add_task(list: &mut Vec<u64>, t: u64) -> bool
+    uses alloc
+{
+    let ok: bool = vec_try_reserve(&mut list, 1);
+    if !ok {
+        return false;
+    }
+    vec_push(&mut list, t);
+    true
+}
+
+fn remove_task(list: &mut Vec<u64>, t: u64) -> bool {
+    let n: usize = list.len();
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n == list.len()
+        decreases n - i
+    {
+        if list[i] == t {
+            let gone: u64 = vec_remove(&mut list, i);
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+fn has_task(list: &[u64], t: u64) -> bool {
+    let n: usize = list.len();
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n == list.len()
+        decreases n - i
+    {
+        if list[i] == t {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+fn copy_out(s: &mut FlightState) -> Seen
+    uses alloc
+{
+    let copied: Option<Vec<u8>> = copy_bytes(&s.value);
+    match copied {
+        Some(v) => Seen { code: GOT, ok: s.ok, status: s.status, value: v },
+        None => bare(NO_MEM),
+    }
+}
+
+fn lead_now(s: &mut FlightState) -> Seen {
+    s.running = true;
+    s.admitting = true;
+    bare(LEAD)
+}
+
+fn arrive(s: &mut FlightState, me: u64) -> Arrival
+    uses alloc
+{
+    if !s.running {
+        s.running = true;
+        s.admitting = true;
+        return Arrival { code: LEAD, need: 0 };
+    }
+    // The first batch sealed from now on started after this arrival.
+    let need: u64 = if s.started < LAST { s.started + 1 } else { LAST };
+    let added: bool = add_task(&mut s.sleepers, me);
+    if !added {
+        return Arrival { code: NO_MEM, need: need };
+    }
+    Arrival { code: QUEUED, need: need }
+}
+
+fn look(s: &mut FlightState, me: u64, need: u64) -> Seen
+    uses alloc
+{
+    if s.finished >= need {
+        let gone: bool = remove_task(&mut s.sleepers, me);
+        let out: Seen = copy_out(&mut s);
+        return out;
+    }
+    if !s.running {
+        let gone: bool = remove_task(&mut s.sleepers, me);
+        let led: Seen = lead_now(&mut s);
+        return led;
+    }
+    // A finished batch took the sleepers list with it: join it again.
+    let present: bool = has_task(&s.sleepers, me);
+    if !present {
+        let added: bool = add_task(&mut s.sleepers, me);
+        if !added {
+            return bare(NO_MEM);
+        }
+    }
+    bare(PENDING)
+}
+
+fn leave(s: &mut FlightState, me: u64, need: u64) -> Seen
+    uses alloc
+{
+    let gone: bool = remove_task(&mut s.sleepers, me);
+    if s.finished >= need {
+        let out: Seen = copy_out(&mut s);
+        return out;
+    }
+    bare(PENDING)
+}
+
+fn seal_now(s: &mut FlightState) -> bool {
+    if !s.admitting {
+        return false;
+    }
+    s.admitting = false;
+    if s.started < LAST {
+        s.started = s.started + 1;
+    }
+    true
+}
+
+fn publish(s: &mut FlightState, ok: bool, status: i64, len: u64, copied: Option<Vec<u8>>) -> Vec<u64> {
+    let sealed: bool = seal_now(&mut s);
+    s.finished = s.started;
+    s.running = false;
+    if len > s.max_len {
+        s.ok = false;
+        s.status = TOO_LARGE;
+        let none: Vec<u8> = vec_new();
+        s.value = none;
+    } else {
+        match copied {
+            Some(v) => {
+                s.ok = ok;
+                s.status = status;
+                s.value = v;
+            }
+            None => {
+                s.ok = false;
+                s.status = NO_COPY;
+                let none: Vec<u8> = vec_new();
+                s.value = none;
+            }
+        }
+    }
+    let empty: Vec<u64> = vec_new();
+    let woken: Vec<u64> = mem_replace(&mut s.sleepers, empty);
+    woken
+}
+
+fn steady_now() -> u64
+    uses time
+{
+    let now: i64 = os_steady_ms();
+    if now < 0 {
+        return 0;
+    }
+    now as u64
+}
+
+fn wake_list(list: &[u64])
+    uses thread
+{
+    let n: usize = list.len();
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n == list.len()
+        decreases n - i
+    {
+        task_unpark(list[i]);
+        i = i + 1;
+    }
+}
+
+fn publish_cell(cell: &Shared<Mutex<FlightState>>, done: &Outcome)
+    uses alloc, thread
+{
+    let ok: bool = done.ok;
+    let status: i64 = done.status;
+    let len: u64 = done.value.len() as u64;
+    // Copy outside the lock; the lock body only moves the copy in.
+    let copied: Option<Vec<u8>> = copy_bytes(&done.value);
+    let woken: Vec<u64> = cell.with_lock(move |s: &mut FlightState| publish(&mut s, ok, status, len, copied));
+    wake_list(&woken);
+}
+
+fn seal_cell(cell: &Shared<Mutex<FlightState>>) -> bool
+    uses thread
+{
+    let sealed: bool = cell.with_lock(|s: &mut FlightState| seal_now(&mut s));
+    sealed
+}
+
+fn leader_turn(cell: &Shared<Mutex<FlightState>>) -> Turn {
+    let none: Vec<u8> = vec_new();
+    Turn { inner: TurnInner { cell: Some(shared_clone(&cell)), lead: true, got: Outcome { ok: false, value: none, status: 0 } } }
+}
+
+fn follower_turn(x: Seen) -> Turn {
+    let ok: bool = x.ok;
+    let status: i64 = x.status;
+    let v: Vec<u8> = seen_value(x);
+    Turn { inner: TurnInner { cell: None, lead: false, got: Outcome { ok: ok, value: v, status: status } } }
+}
+
+fn join_turn(cell: &Shared<Mutex<FlightState>>, deadline_ms: u64) -> Result<Turn, WaitError>
+    uses alloc, thread, time
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => 1 <= e.kind && e.kind <= 5 && -4095 <= e.status && e.status <= 0,
+    }
+{
+    let me: u64 = task_current();
+    let first: Arrival = cell.with_lock(|s: &mut FlightState| arrive(&mut s, me));
+    if first.code == LEAD {
+        return Ok(leader_turn(&cell));
+    }
+    if first.code != QUEUED {
+        return Err(fail(NO_MEMORY));
+    }
+    let need: u64 = first.need;
+    let mut rounds: u64 = 0;
+    while rounds < ROUNDS
+        decreases ROUNDS - rounds
+    {
+        let parked: i64 = task_park(deadline_ms);
+        if parked < 0 {
+            let last: Seen = cell.with_lock(|s: &mut FlightState| leave(&mut s, me, need));
+            if last.code == GOT {
+                return Ok(follower_turn(last));
+            }
+            if last.code == NO_MEM {
+                return Err(fail(NO_MEMORY));
+            }
+            let now: u64 = steady_now();
+            return Err(gave_up(parked, now, deadline_ms));
+        }
+        let seen: Seen = cell.with_lock(|s: &mut FlightState| look(&mut s, me, need));
+        if seen.code == GOT {
+            return Ok(follower_turn(seen));
+        }
+        if seen.code == LEAD {
+            return Ok(leader_turn(&cell));
+        }
+        if seen.code == NO_MEM {
+            return Err(fail(NO_MEMORY));
+        }
+        rounds = rounds + 1;
+    }
+    let last: Seen = cell.with_lock(|s: &mut FlightState| leave(&mut s, me, need));
+    if last.code == GOT {
+        return Ok(follower_turn(last));
+    }
+    Err(fail(TIMEOUT))
+}
+
+pub fn flight(max_len: u64) -> Result<Flight, WaitError> {
+    if max_len == 0 {
+        return Err(fail(INVALID));
+    }
+    let none: Vec<u8> = vec_new();
+    let sleepers: Vec<u64> = vec_new();
+    let state: FlightState = FlightState {
+        max_len: max_len,
+        running: false,
+        admitting: false,
+        started: 0,
+        finished: 0,
+        ok: false,
+        value: none,
+        status: 0,
+        sleepers: sleepers,
+    };
+    let made: Option<Shared<Mutex<FlightState>>> = shared_try_new(Mutex::new(state));
+    match made {
+        Some(cell) => Ok(Flight { cell: Some(cell) }),
+        None => Err(fail(NO_MEMORY)),
+    }
+}
+
+impl Flight {
+    pub fn clone(&self) -> Option<Flight> {
+        match self.cell {
+            None => None,
+            Some(cell) => Some(Flight { cell: Some(shared_clone(&cell)) }),
+        }
+    }
+
+    pub fn join(&self, deadline_ms: u64) -> Result<Turn, WaitError> {
+        match self.cell {
+            None => {}
+            Some(cell) => {
+                return join_turn(&cell, deadline_ms);
+            }
+        }
+        Err(fail(CLOSED))
+    }
+}
+
+impl Turn {
+    pub fn leads(&self) -> bool {
+        self.inner.lead
+    }
+
+    pub fn seal(&self) -> bool {
+        if !self.inner.lead {
+            return false;
+        }
+        match self.inner.cell {
+            None => false,
+            Some(cell) => seal_cell(&cell),
+        }
+    }
+
+    pub fn finish(self, done: Outcome) -> Outcome {
+        let lead: bool = self.inner.lead;
+        let ok: bool = self.inner.got.ok;
+        let status: i64 = self.inner.got.status;
+        // A destructured binding is an alias that cannot be moved out of
+        // (ch. 01 §8.4), so the follower's bytes are taken out first.
+        let mut me: Turn = self;
+        let none: Vec<u8> = vec_new();
+        let mine: Vec<u8> = mem_replace(&mut me.inner.got.value, none);
+        let Turn { inner } = me;
+        if !lead {
+            return Outcome { ok: ok, value: mine, status: status };
+        }
+        match inner.cell {
+            None => {}
+            Some(c) => publish_cell(&c, &done),
+        }
+        done
+    }
+
+    pub fn outcome(self) -> Outcome {
+        let lead: bool = self.inner.lead;
+        let ok: bool = self.inner.got.ok;
+        let status: i64 = self.inner.got.status;
+        let mut me: Turn = self;
+        let none: Vec<u8> = vec_new();
+        let mine: Vec<u8> = mem_replace(&mut me.inner.got.value, none);
+        let Turn { inner } = me;
+        if !lead {
+            return Outcome { ok: ok, value: mine, status: status };
+        }
+        let empty: Vec<u8> = vec_new();
+        let given_up: Outcome = Outcome { ok: false, value: empty, status: ABANDONED };
+        match inner.cell {
+            None => {}
+            Some(c) => publish_cell(&c, &given_up),
+        }
+        given_up
+    }
+}
+
+#[test]
+fn a_lone_caller_leads_and_the_next_caller_leads_again() uses io, alloc, thread, time {
+    let made: Result<Flight, WaitError> = flight(16);
+    match made {
+        Ok(f) => {
+            let t1: Result<Turn, WaitError> = f.join(18446744073709551615);
+            match t1 {
+                Ok(turn) => {
+                    print_uint(if turn.leads() { 1 } else { 0 });
+                    let sealed: bool = turn.seal();
+                    print_uint(if sealed { 1 } else { 0 });
+                    let none: Vec<u8> = vec_new();
+                    let out: Outcome = turn.finish(Outcome { ok: true, value: none, status: 0 });
+                    print_uint(if out.ok { 1 } else { 0 });
+                }
+                Err(e) => print_uint(99),
+            }
+            println();
+            let t2: Result<Turn, WaitError> = f.join(18446744073709551615);
+            match t2 {
+                Ok(turn) => {
+                    print_uint(if turn.leads() { 1 } else { 0 });
+                    let out: Outcome = turn.outcome();
+                    print_uint(if out.ok { 1 } else { 0 });
+                }
+                Err(e) => print_uint(99),
+            }
+            println();
+        }
+        Err(e) => {}
+    }
+}

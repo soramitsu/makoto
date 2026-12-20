@@ -445,7 +445,7 @@ they enter neither digest.
 | SDK and compiler headers the checked host runtime reads beyond the generated prelude's (`sys/socket.h`, `netdb.h`, …) | the plan and the checked native builds of programs whose sources name an operation of the external host runtime | nothing outside a digest: their names and contents are `host_runtime` in the approval digest of the checked classes, and the build refuses a header outside the inventory or with other bytes (§2.2, D-161) | — |
 | the compiler runtime archive (`libclang_rt.osx.a`) | nothing: the checked host link is the recipe's linker, which is not given the archive, and every file the linker opened is checked against the stage and the recipe (§2.2, D-162) | nothing | — |
 | `OPENSSL_CONF`, `OPENSSL_CONF_INCLUDE`, else `openssl.cnf` in the directory compiled into the measured archive (`/opt/homebrew/etc/openssl@3` for Homebrew); `OPENSSL_MODULES`, `OPENSSL_ENGINES` | nothing: the host runtime initializes OpenSSL with `OPENSSL_INIT_NO_LOAD_CONFIG` before any other OpenSSL call, so no configuration file is read and no provider module or engine is loaded (D-159) | nothing | — |
-| the trust store of `os_tls_verified`: the file `SSL_CERT_FILE` names, else `cert.pem` in the directory compiled into the measured `libcrypto.a`; the directories `SSL_CERT_DIR` names, else `certs` in that directory | a checked executable, each time it runs `os_tls_verified` | which certificate authorities that operation trusts. Never the executable's bytes or a plan digest. It is a run-time input of the program by decision, like the peer and the clock (ch. 01 §6.4, D-160). A set-user-ID or set-group-ID process ignores the two variables and uses the compiled-in locations. The harnesses of `test --native` run with a cleared environment, so the two variables do not reach them | — |
+| the trust store of `os_tls_verified`: `cert.pem` in the directory compiled into the measured `libcrypto.a`, one fixed file; `SSL_CERT_FILE` and `SSL_CERT_DIR` are not read (D-211) | a checked executable, each time it runs `os_tls_verified` | which certificate authorities that operation trusts. Never the executable's bytes or a plan digest. Its contents are a run-time input of the program, like the peer and the clock (ch. 01 §6.4); the environment cannot choose another store (D-211 replaces the environment-chosen store of D-160 on macOS and Linux; the Windows runtime is not yet changed) | — |
 | the operating system's random source, as the measured `libcrypto.a` reads it: `CCRandomGenerateBytes`, else the random devices it names (`/dev/urandom`, `/dev/random`) | a checked executable that links `libcrypto`, when OpenSSL seeds its random generator: a TLS handshake | the secrets of the handshake, and availability. Never the executable's bytes or a plan digest. `os_random` asks the operating system directly (`arc4random_buf`) | — |
 | `OPENSSL_armcap` | OpenSSL's processor capability setup, in a checked executable that links `libcrypto`, before `main` | which implementation of an algorithm runs, and availability: a value that names an instruction the processor lacks stops the program. Never a result, the executable's bytes or a plan digest. `QLOGDIR` and `OSSL_QFILTER`, which the archive also names, are read only for QUIC connections, and the runtime opens none | — |
 | `PATH` | `git` for `fetch` and `update` | availability only: Kamotsu rehashes every object against its pin; `GIT_*` variables are removed and global and system Git configuration ignored | a fixed or configured Git executable |
@@ -2349,7 +2349,10 @@ modules across the 0.2 source graph. Qualified `std::` paths select modules,
 including their specification companions and transitive standard-library uses.
 Comments and literals do not select modules. The selected source is linked once
 as a dependency named `std` and verified with the program (D-166). Unused modules
-add no proof obligations or host capabilities. The digest of the complete carried
+add no proof obligations or host capabilities. A `std` function is charged to a
+package's capabilities only when a function outside `std` in that package's closure
+reaches it by calls, so a module that only a sibling dependency imports charges
+nothing (D-207). The digest of the complete carried
 library and the digest of `std::intrinsics` are part of the toolchain identity (§11.5). Komainu
 reports the eight effects for the granted, used and reachable sets.
 
@@ -2427,6 +2430,21 @@ loan rules). Layout, all trusted (ch. 00 §4):
   101) guards. Release builds erase them after proof replay, like bounds checks.
 - **Instances.** Every monomorphised function is an ordinary `static` C function with an
   index-based internal name. Generic code costs nothing at run time beyond its instances.
+- **Register clearing (D-212).** A function with Core `clear_registers` is emitted as
+  `static __attribute__((noinline, disable_tail_calls, zero_call_used_regs("all")))`, in
+  checked and release builds: never inlined, and with no tail calls, since a tail call
+  clears before the callee runs and the callee then returns to the caller uncleared. The
+  unit carries a guard prelude that stops the C compiler with `#error` unless it is clang,
+  has both attributes and targets x86-64 or AArch64 (clang accepts the attribute for
+  32-bit ARM and clears nothing, so the target test is needed). The
+  recipe's translation-unit screen accepts exactly that declaration prefix and that guard in
+  its prelude slot. With clang 21 (Apple) a return clears, on AArch64, `x1`–`x17` (and
+  `x18` on Linux) and `v0`–`v7`, `v16`–`v31` in full; on x86-64 System V, `rcx`, `rdx`,
+  `rsi`, `rdi`, `r8`–`r11`, `xmm0`–`xmm15` and the x87 stack; on x86-64 Windows, `rcx`,
+  `rdx`, `r8`–`r11`, `xmm0`–`xmm5` and the x87 stack. The registers holding the result,
+  the callee-saved registers (restored to the caller's values), the upper halves of
+  AArch64 `v8`–`v15` and of x86-64 `ymm`/`zmm` registers, and memory are not cleared. The
+  stack is the program's concern (for example a scrub, as in `libraries/p256`).
 - **Spawn and WithLock.** `Spawn` boxes the moved arguments in one allocation and calls
   `makoto_rt_spawn(entry, block)`. `WithLock` is `lock; call; unlock`. A lock body cannot
   block (D-188), so the runtime lock is a short spin followed by an OS wait
@@ -2439,10 +2457,31 @@ loan rules). Layout, all trusted (ch. 00 §4):
   60 instructions each). OpenSSL and blst are linked statically as in 0.1. Tasks do not
   migrate between workers in 0.2. A listener accepts on each worker with
   `SO_REUSEPORT` where available.
+- **What holds a worker.** Network waits, sleeps, joins and `os_signal_wait` (D-215)
+  suspend only the calling task, on its worker's reactor or timer heap. File system
+  calls and name resolution run on a separate blocking pool, so they also suspend only
+  the task. The console intrinsics are the exception: `read_byte` waits in the C library
+  (`fgetc`), and `print_*`, `println` and `eprint_bytes` write through it, so a task
+  blocked on standard input, or on a pipe that is not being read, holds its worker
+  thread. Because tasks do not migrate and each worker accepts its own share of
+  connections, that worker's other tasks and connections wait until the call returns
+  (seen in the operator gateway port: with 4 workers, every fourth connection timed out
+  while a task waited on standard input). Services take their stop request from a
+  control socket or `os_signal_wait`, not from standard input. Computation also runs on
+  the worker, the crypto operations included: an `os_argon2id` call with a large memory
+  cost, or a TLS handshake, delays the worker's other tasks for its duration. Proposal for the owner,
+  not made: run `read_byte` through the blocking pool in programs with `thread`.
+- **Stop signals (D-215).** The first `os_signal_wait` installs one handler for SIGINT,
+  SIGQUIT and SIGTERM (`SA_RESTART`). It only writes the signal number to a
+  non-blocking, close-on-exec pipe. Each wait reads the next byte through its own
+  duplicate of the read end, so waiters on one worker do not replace each other's
+  reactor registration.
 - **Recipes.** `cc-macos-arm64/2` (kqueue), `cc-linux-x86_64-musl/2` and
   `cc-linux-arm64-musl/2` (epoll, static, mimalloc pinned by digest, D-185). The Unix runtime import
   allowlists gain the socket, polling, `mmap`/`mprotect`, futex or `os_unfair_lock`, and
-  `pthread` symbols the runtime uses. Nothing else is allowed.
+  `pthread` symbols the runtime uses, and the file, path and signal calls of D-206, D-214
+  and D-215 (`openat`, `fstatat`, `getegid`, `strchr`, `strrchr`, `pipe`, `pthread_once`,
+  `pthread_sigmask`, `sigaction`). Nothing else is allowed.
 - **Windows services.** `cc-windows-arm64/2` and `cc-windows-x86_64/2` bind the
   corresponding console recipe, the services compile and link flags, the embedded
   headers, and the sources and import declarations of `windows-host-runtime/1`.

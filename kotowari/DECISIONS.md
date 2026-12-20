@@ -1536,6 +1536,160 @@ actix-web, tokio, reqwest and serde code, with Kasumi as the only state store.
   lemma calls. All seven acceptance packages must pass with the Lean installation hidden
   and no open obligation (ch. 09 §7, item 4). A feature that only parses is not
   delivered.
+- **D-206. Host additions for service ports: process hardening, opens that follow no
+  symlink, and file mode and owner.** Two operations are appended to the 0.2 host table
+  and `os_open` gains two modes, so no existing operation, tag, table position,
+  contract or record layout changes (ch. 01 §6.4, §8.11).
+  `os_harden_process() -> i64` is charged to `env`: it changes only the process's own
+  attributes and only restricts them, and `env` already describes the process. On
+  Linux it sets `RLIMIT_CORE` to 0/0 and `PR_SET_DUMPABLE` to 0 and reads both back. It
+  returns 0 only when the kernel holds both. On every other host it changes nothing
+  and returns `-ENOTSUP`. Whether to run unprotected stays the caller's decision.
+  `os_file_stat(h, out) -> i64` (`fs`) writes the mode with its type and permission
+  bits, the owner, the group, the effective ids, and the device, inode and link
+  count of a file, directory or lock handle as 64 bytes. It is a new operation because
+  the 64-byte layout of `os_file_snapshot` is fixed. Modes 6 (regular file) and 7
+  (directory) of `os_open` follow no symlink in any component. Linux uses `openat2`
+  with `RESOLVE_NO_SYMLINKS`. On `ENOSYS` or `EPERM` it falls back to a walk from `/`
+  that opens each component relative to its still-open parent with `O_NOFOLLOW`.
+  macOS uses the same walk, so the fallback runs on the development host. The path
+  must be absolute and canonical, so the object opened is the one the path names.
+  Modes 6 and 7 returned `-EINVAL` before, which the unchanged `os_open` contract
+  already allowed. The contracts keep H1–H5 (ch. 04 §9.12): a status range,
+  `result = 0` or `result = 64`, the window `[0, 64)`, and no clause about the values
+  read. The interpreter refuses all three (`K0507`). The Windows runtime returns
+  `-ENOTSUP` for each until it has its own implementation. Rejected: a new effect for
+  process attributes (no manifest could grant it without a language change);
+  reporting success where hardening is unavailable, or doing only part of it (a
+  service could not tell); lengthening `os_file_snapshot`; and opening by
+  `O_NOFOLLOW_ANY` on macOS, which the tests use only as an independent check.
+- **D-207. A package is charged only for the `std` functions it reaches.** Kamotsu links
+  one set of `std` modules for the whole 0.2 source graph (ch. 05 §11.4). A package
+  therefore also links the modules that only a sibling dependency imports. Komainu
+  checked every linked function against the package's own grant, so a library that
+  allocates nothing failed with `E0701` on `std::string` once a sibling imported it.
+  The outcome depended on the shape of the graph. Now a function of a carried `std`
+  module is charged to a package (the `E0701` check and the `used` set) only when a
+  function outside the carried modules reaches it by calls. Closures and function
+  values are direct calls in Core (D-165), so the call graph is complete. Nothing is
+  weakened: a caller must declare every effect of what it calls, so a reached
+  allocating `std` function still makes its caller need `alloc`. Every linked function
+  is still elaborated, validated and proved. Functions of ordinary dependencies are
+  still all charged (ch. 01 §5.2). When `std` itself is checked, all of its functions
+  are charged. Rejected: selecting `std` per package. Each package would then see a
+  different `std`, and the one checked copy per graph that §11.4 requires would be lost.
+- **D-208. `os_tls_client` trusts exactly its `ca_pem`, which must be non-empty.** An
+  empty `ca_pem` selected OpenSSL's default store (D-160), which `SSL_CERT_FILE` and
+  `SSL_CERT_DIR` name. A missing or empty roots file in a service's configuration then
+  widened trust from the pinned authority to whatever the environment pointed at,
+  without any error. Now an empty `ca_pem` is `-EINVAL` and closes the socket, on every
+  host. The contract already allowed every negative result, so no proof changes, and no
+  library depended on the old behaviour (tokio and reqwest refuse empty roots before the
+  call). `os_tls_verified` keeps the default store: it is the operation that asks for
+  it by name. `os_tls_server` is unchanged: there an empty `ca_pem` means no client
+  authentication, which callers use. Rejected: loading a fixed system file in place of
+  the default store (still not the pinned authority, and not portable), and refusing an
+  empty `ca_pem` in `os_tls_server` before a separate operation for servers without
+  client authentication exists.
+- **D-209. A TLS peer is named only by its subjectAltName, and wildcards are whole
+  labels.** `os_tls_verified` and `os_tls_client` called `SSL_set1_host` with OpenSSL's
+  default flags, which fall back to the subject CN when the leaf has no DNS
+  subjectAltName and accept a partial wildcard such as `f*.example.test`. Both runtimes
+  now set `X509_CHECK_FLAG_NEVER_CHECK_SUBJECT | X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS`
+  before naming the host, as RFC 9525 §6.3 and the CA/Browser Forum rules require and as
+  rustls-webpki does. IP addresses are unchanged (subjectAltName `iPAddress` only, as
+  before). The change refuses more peers and accepts none it refused, and every
+  operation's contract already allowed the failure, so no proof changes. It applies to
+  programs of both profiles built with this toolchain. Rejected: keeping the defaults
+  and leaving the check to libraries (tokio and reqwest each re-implement it, and any
+  other caller would get the weaker rule).
+- **D-210. A TLS server either authenticates clients against a nonempty CA or says that it
+  does not.** `os_tls_server` read an empty `ca_pem` as "request no client certificate",
+  so an empty or missing CA file turned mutual TLS off without any error. Now an empty
+  `ca_pem` is `-EINVAL` and closes the socket, and the 0.2 host table gains
+  `os_tls_server_no_client_auth(handle, cert_pem, key_pem, alpn, deadline_ms) -> i64`
+  (`net`, appended after D-206's two, so no position, tag or contract moves) for a server
+  that authenticates no client, as rustls's `with_no_client_auth`. Its contract is the
+  status range of `os_tls_server`. A caller that passed an empty `ca_pem` on purpose (tokio's
+  `tls_server_no_client_auth` is the one known) must move to the new operation before it is
+  built with this toolchain; the frozen toolchain does not know the new operation, so the
+  move and the toolchain change go together. Rejected: a flag argument on `os_tls_server`
+  (changes a released signature) and keeping the empty-CA meaning (the failure is silent).
+- **D-211. `os_tls_verified` trusts one fixed file, never the environment.** D-160 made its
+  trust store OpenSSL's default store, chosen at run time through `SSL_CERT_FILE` and
+  `SSL_CERT_DIR`. Whoever controls a service's environment could then add an authority to
+  what a verified upgrade trusts. On macOS and Linux it now loads exactly `cert.pem` in the
+  directory compiled into `libcrypto` (`X509_get_default_cert_file`, with
+  `X509_STORE_load_file`), and a missing file trusts nothing. Programs that trust a private
+  authority name it to `os_tls_client`. The contract is unchanged (a status), so no proof
+  changes. The Windows runtime is not yet changed: its opt-in to the Windows ROOT store
+  goes through `SSL_CERT_FILE`, and choosing between that store and a fixed file there is
+  left to the owner. Rejected: refusing `os_tls_verified` altogether (it is a 0.1
+  operation), and keeping D-160 (the environment widens trust without any error).
+- **D-212. `#[clear_registers]` clears the caller-saved registers at a function's
+  returns.** A secret-handling entry point (p256's signing and key entries are the first
+  users) leaves key-dependent values in scratch registers that its caller may spill. An
+  exec function definition may carry `#[clear_registers]`; Core records it as
+  `clear_registers` (omitted when false, so no other digest moves) and the C back end emits
+  the function `static __attribute__((noinline, disable_tail_calls,
+  zero_call_used_regs("all")))` in checked and release builds. It has no logical meaning
+  and changes no obligation. It cannot be silently lost: it excludes `#[inline(always)]`,
+  the function is never inlined (inlining would drop the clearing) and makes no tail calls
+  (p256 without its stack scrub showed that a tail call clears before the callee runs and
+  the callee returns uncleared), the recipe's translation-unit screen accepts only that
+  exact prefix, and the unit carries a guard that stops the C compiler unless it is clang
+  with both attributes on x86-64 or AArch64 (clang accepts the attribute for 32-bit ARM and
+  clears nothing). It does not clear memory, the stack or callee-saved registers (those are
+  restored to the caller's values), nor the upper halves of AArch64 `v8`–`v15` or x86-64
+  `ymm`/`zmm`. Rejected: clearing in a C wrapper around the call (the wrapper's own spills
+  remain, and the callee may be inlined into it), and a per-library compiler flag (not
+  visible in Core, so a build could drop it unnoticed).
+- **D-213. A stream can turn off Nagle's algorithm.** The Rust services' gRPC and HTTP
+  clients and servers set `TCP_NODELAY`; the host runtime had no way to. The 0.2 host table
+  gains `os_tcp_nodelay(handle, on: u8) -> i64` (`net`, appended after D-210's, so no
+  position, tag or contract moves) for a connected stream, plain or TLS. Its contract is a
+  status. Streams keep Nagle's algorithm on unless a program asks, so existing programs do
+  not change. Rejected: setting it on every stream in `os_connect` and `os_accept` (it
+  changes every existing program's traffic), and a general socket option call (a wider
+  surface than any port needs).
+- **D-214. Unix stream sockets, and a stat by path.** The Kagemusha issuer talks to its
+  attestation worker over a private Unix socket and checks the socket file's owner, mode,
+  device and inode before and after the exchange. The 0.2 host table gains
+  `os_unix_connect(path, n, timeout_ms: u32) -> i64` (`net`) and `os_path_stat(path, n, out)
+  -> i64` (`fs`), appended after D-213's. Both take a canonical absolute path with no
+  symbolic link in any component, the last included, through the walk of `os_open` modes 6
+  and 7. `os_path_stat` writes `os_file_stat`'s eight words, so a path checked before an
+  open or a connection compares word for word with a handle checked after. It describes a
+  socket, which cannot be opened, without opening anything. `os_unix_connect` returns an
+  ordinary stream handle. macOS has no public `connectat`, so the socket is connected by
+  name between two link-free checks that must find the same device and inode. A process
+  that can write to a directory on the path could redirect the connection between the two
+  checks; the caller's owner-only parent leaves that to the owner and root. Windows
+  returns `-ENOTSUP` for both. Rejected: a listening call (no port needs one), a peer
+  credential call (the issuer checks the socket file, as the Rust service does), size and
+  times in `os_path_stat` (a program that reads a file opens it and asks
+  `os_file_snapshot`), and connecting through `/proc/self/fd` on Linux only (it would
+  differ by platform and could not be run here).
+- **D-215. A task can wait for a stop signal.** actix-server stops gracefully on SIGTERM
+  and at once on SIGINT or SIGQUIT. The ported servers already stop gracefully when their
+  `stop` is called, but nothing in the runtime could notice a signal, so SIGTERM ended a
+  shipped binary at once. The 0.2 host table gains `os_signal_wait(timeout_ms: u32) ->
+  i64` (`env`), appended after D-214's. It returns the number of the next stop signal (2,
+  3 or 15), `-ETIMEDOUT` when the time passes, or `-ECANCELED`; 0 does not wait. The
+  first call installs one handler for the three signals, kept for the life of the process.
+  The handler only writes the number to a non-blocking pipe, which the waiter reads
+  through the task runtime, so a waiting task holds no worker. Each signal is reported
+  once, to one waiter, in arrival order; the program decides what each means. `env`,
+  because a stop request comes from the process's environment, as its arguments do.
+  Windows returns `-ENOTSUP`. Rejected: a separate install call (a first wait with
+  timeout 0 installs without waiting); a caller-chosen signal set (the three of
+  actix-server are what the services need, and handlers for others would change what
+  the process does on them); `signalfd` on Linux (every thread would have to block the
+  signals, the runtime's included); broadcasting a signal to every waiter (a stop
+  request needs one consumer); leaving a signal ignored at start ignored, as shells do
+  for background jobs (tokio, under actix-server, registers through
+  signal-hook-registry, which installs its `SA_RESTART` handler whatever the previous
+  action was; the port keeps that behaviour).
 
 ## Release verification
 

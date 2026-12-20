@@ -1,0 +1,49 @@
+// RFC 1952 gzip decoding (the encoder `gzip` lives in `flate_deflate`, next to the private
+// DEFLATE core it calls), and the content-coding decision of the
+// Niue fee-status route (niue-core/src/native_fee_status_http.rs, `negotiate`).
+
+use flate_inflate::E_FORMAT;
+use flate_inflate::E_LIMIT;
+use flate_inflate::E_TRUNCATED;
+
+/// The CRC-32 or ISIZE of the trailer does not match the decompressed bytes.
+pub const E_CHECKSUM: i64 = -6005;
+/// Not a gzip member: wrong magic, compression method or reserved flag bits, or a header
+/// CRC mismatch.
+pub const E_HEADER: i64 = -6007;
+
+/// The failure codes of `gunzip`.
+pub spec fn gunzip_failure(e: i64) -> bool {
+    e == E_HEADER || e == E_FORMAT || e == E_LIMIT || e == E_TRUNCATED || e == E_CHECKSUM
+}
+
+/// `choose_encoding` outcomes.
+pub const ENCODE_IDENTITY: u8 = 0;
+pub const ENCODE_GZIP: u8 = 1;
+pub const NOT_ACCEPTABLE: u8 = 2;
+
+/// Decompress exactly one gzip member that fills `input` into the front of `out` and return
+/// the decompressed length. `out.len()` is the limit: a member that would decompress to
+/// more is refused with `E_LIMIT`. Optional header fields (FEXTRA, FNAME, FCOMMENT, FHCRC)
+/// are accepted and skipped after their checks; trailing bytes after the member are refused.
+pub fn gunzip(input: &[u8], out: &mut [u8]) -> Result<usize, i64>
+    ensures is_ok(result) ==> unwrap_spec(result) <= out.len()
+    ensures is_err(result) ==> gunzip_failure(err_spec(result));
+
+/// The fee-status route's choice of content coding from the highest quality (thousandths,
+/// 0..=1000, or -1 when absent) the request's Accept-Encoding gives `gzip`, `identity` and
+/// `*`. Gzip when its quality (`*` if unlisted) is positive and at least an explicit
+/// identity quality; otherwise identity unless identity (or `*` if unlisted) has quality 0;
+/// otherwise not acceptable (406).
+pub fn choose_encoding(gzip_q: i32, identity_q: i32, any_q: i32) -> u8
+    ensures result <= 2
+    ensures result == ENCODE_GZIP <==> ((gzip_q > 0 || (gzip_q < 0 && any_q > 0))
+        && (identity_q < 0 || (gzip_q >= 0 && gzip_q >= identity_q) || (gzip_q < 0 && any_q >= identity_q)))
+    ensures result == NOT_ACCEPTABLE <==> (result != ENCODE_GZIP && (identity_q == 0 || (identity_q < 0 && any_q == 0)));
+
+example gunzip([31, 139], [] => []) admits Err(-6004);
+example gunzip([31, 139], [] => []) forbids Err(-6001);
+example choose_encoding(-1, -1, -1) admits 0;
+example choose_encoding(-1, -1, -1) forbids 1;
+example choose_encoding(0, 0, -1) admits 2;
+example choose_encoding(100, -1, 0) admits 1;

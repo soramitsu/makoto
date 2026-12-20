@@ -10,12 +10,12 @@ import subprocess
 from receipt_identity import PRELUDE, canonical, tagged
 
 
-def observer(work, source, release, *, execution=False, root=None):
+def observer(work, source, release, *, execution=False, root=None, extra_crates=()):
     if root is None:
         root = source.parents[4]
     cargo = ["cargo", "build", "--locked", "--offline", "--message-format=json",
              "-p", "makoto-front", "-p", "ukehi"]
-    externs = ["makoto_front", "makoto_validate", "ukehi"]
+    externs = ["makoto_front", "makoto_validate", "ukehi", *extra_crates]
     if execution:
         cargo.extend(["-p", "makoto-interp", "-p", "makoto-cgen"])
         externs.extend(["makoto_core", "makoto_interp", "makoto_cgen", "serde_json"])

@@ -1,0 +1,109 @@
+// The parts of RFC 9112 message heads shared by requests and responses: the
+// line scanner and the field-line section. Positions are byte offsets into the
+// caller's input. A field is four offsets in a caller array:
+// `[name_start, name_end, value_start, value_end]`, the value without its
+// surrounding optional whitespace.
+
+use h1_bytes::FIELD_BYTE;
+use h1_bytes::TCHAR;
+use h1_bytes::is_field_byte;
+use h1_bytes::is_ows;
+use h1_bytes::is_tchar;
+
+/// Status codes returned by the head parsers. A positive result is the length of
+/// a complete head, 0 asks for more bytes, and a negative result is an error.
+pub const NEED_MORE: i64 = 0;
+/// The head does not fit in the head byte limit (431).
+pub const E_HEAD_TOO_LARGE: i64 = -1;
+/// One line is longer than the line limit (431, or 414 for a request line).
+pub const E_LINE_TOO_LONG: i64 = -2;
+/// More field lines than the field limit or the span array allows (431).
+pub const E_TOO_MANY_FIELDS: i64 = -3;
+/// A line feed without a carriage return before it (400).
+pub const E_BARE_LF: i64 = -4;
+/// A carriage return not followed by a line feed (400).
+pub const E_BARE_CR: i64 = -5;
+/// NUL, another control byte or DEL in a line (400).
+pub const E_CTL: i64 = -6;
+/// The request method is not a token followed by one space (400).
+pub const E_METHOD: i64 = -7;
+/// The request-target is empty, has a refused byte or is not followed by one space (400).
+pub const E_TARGET: i64 = -8;
+/// The protocol version is not of the form `HTTP/d.d` in its place (400).
+pub const E_VERSION: i64 = -9;
+/// A well-formed version other than HTTP/1.0 and HTTP/1.1 (505).
+pub const E_VERSION_UNSUPPORTED: i64 = -10;
+/// A line starting with SP or HTAB: obs-fold, or whitespace before the first field (400).
+pub const E_OBS_FOLD: i64 = -11;
+/// A field name that is empty, has a non-token byte or whitespace before the colon (400).
+pub const E_FIELD_NAME: i64 = -12;
+/// A response status code that is not three digits in 100..=599 followed by one space.
+pub const E_STATUS: i64 = -13;
+/// Output arrays too small or inconsistent arguments.
+pub const E_ARGS: i64 = -15;
+/// Internal to the scanner: the line is not complete within the scanned bytes.
+pub const SCAN_MORE: i64 = -100;
+
+/// Scanned positions stay below 2^32, so every position fits an `i64` result.
+pub const MAX_SCAN: usize = 4294967295;
+
+/// Slots of the head array written by the head parsers.
+pub const HEAD_SLOTS: usize = 6;
+pub const H_METHOD_START: usize = 0;
+pub const H_METHOD_END: usize = 1;
+pub const H_TARGET_START: usize = 2;
+pub const H_TARGET_END: usize = 3;
+pub const H_STATUS: usize = 0;
+pub const H_REASON_START: usize = 2;
+pub const H_REASON_END: usize = 3;
+pub const H_MINOR: usize = 4;
+pub const H_COUNT: usize = 5;
+
+/// Offsets per field in the field array.
+pub const FIELD_SLOTS: usize = 4;
+
+/// Find the end of the line starting at `start`, scanning no further than `end`.
+/// A non-negative result `c` is the offset of the line's CR: `data[c..c+2]` is CRLF and
+/// every byte of `data[start..c)` is a field byte. Otherwise the result is
+/// `SCAN_MORE` (the line is not complete before `end`) or the first error in byte order:
+/// `E_BARE_LF`, `E_BARE_CR`, `E_LINE_TOO_LONG` (more than `max_line` bytes before the CR)
+/// or `E_CTL`.
+pub fn line_end(data: &[u8], start: usize, end: usize, max_line: u32) -> i64
+    ensures result >= 0 ==> start <= result && result + 2 <= end && end <= data.len()
+    ensures result >= 0 ==> data[result] == 13 && data[result + 1] == 10
+    ensures result >= 0 ==> result - start <= max_line
+    ensures result >= 0 ==> forall |k in start..result| is_field_byte(data[k])
+    ensures result >= 0 || result == SCAN_MORE || result == E_ARGS
+        || (E_CTL <= result && result <= E_LINE_TOO_LONG);
+
+example line_end([65, 13, 10], 0, 3, 8) == 1;
+example line_end([65, 13], 0, 2, 8) == SCAN_MORE;
+example line_end([65, 10], 0, 2, 8) == E_BARE_LF;
+example line_end([65, 13, 10], 0, 3, 8) != 0;
+
+/// Parse the field lines starting at `pos` up to and including the empty line that ends
+/// the head, scanning no further than `end`. Field `k` is written to
+/// `fields[4k..4k+4)` and the field count to `count[0]`. The result is the offset just
+/// past the final CRLF, `SCAN_MORE`, or the first error: line errors as for `line_end`,
+/// `E_TOO_MANY_FIELDS` before a field line beyond `max_fields` or the array,
+/// `E_OBS_FOLD` or `E_FIELD_NAME`. Arrays are unspecified after an error.
+pub fn parse_fields(
+    data: &[u8],
+    pos: usize,
+    end: usize,
+    max_line: u32,
+    max_fields: u32,
+    fields: &mut [usize],
+    count: &mut [usize],
+) -> i64
+    ensures fields.len() == old(fields).len() && count.len() == old(count).len()
+    ensures result >= 0 ==> pos + 2 <= result && result <= end && end <= data.len()
+    ensures result >= 0 ==> count.len() >= 1 && count[0] <= max_fields
+        && 4 * count[0] <= fields.len()
+    ensures result >= 0 || result == SCAN_MORE || result == E_ARGS
+        || (E_FIELD_NAME <= result && result <= E_LINE_TOO_LONG);
+
+example parse_fields([13, 10], 0, 2, 8, 4, [] => [], [9] => [0]) == 2;
+example parse_fields([32, 13, 10], 0, 3, 8, 4, [0, 0, 0, 0] => [0, 0, 0, 0], [9] => [9])
+    == E_OBS_FOLD;
+example parse_fields([13, 10], 0, 2, 8, 4, [] => [], [9] => [0]) != 3;

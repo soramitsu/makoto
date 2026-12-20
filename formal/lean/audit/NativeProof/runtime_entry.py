@@ -16,7 +16,7 @@ ROOT = HERE.parents[3]
 # Shared with the token-based check of the complete machine initializer.
 MACHINE_INIT = """
         let alloc_seed=match options.alloc_failure{AllocFailure::Seed(s)=>s,_=>0,};
-        Machine{p,limits,check,coverage,input:None,stream:None,err_stream:None,out:Vec::new(),err:Vec::new(),
+        Machine{p,limits,check,reduction:None,coverage,input:None,stream:None,err_stream:None,out:Vec::new(),err:Vec::new(),
             steps:0,workspace_bytes:0,rec:Recorder{max:limits.max_records,..Recorder::default()},
             memo:Memo::default(),mut_entry_needed:BTreeMap::new(),owning_locals:Vec::new(),consts:BTreeMap::new(),
             alloc_failure:options.alloc_failure,alloc_rng:crate::sched::SplitMix64::new(alloc_seed^0xa110_c0de),
@@ -205,6 +205,7 @@ def main():
     if wrong_tick == tick:
         raise ValueError("step mutant was not observed")
     attempts = [
+        (machine.replace("reduction: None,", "reduction: Some((FnId(0), BTreeMap::new())),"), api, value, kernel),
         (machine.replace("layouts: crate::layout::Layouts::default(),", ""), api, value, kernel),
         (
             machine.replace(

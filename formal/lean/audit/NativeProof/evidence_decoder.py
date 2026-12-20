@@ -46,6 +46,7 @@ let equality=cert.profile==CONSTRUCTOR_EQUALITY && version==Version::V4 && cert.
 let sequences=cert.profile==RECORD_SEQUENCES && version==Version::V4 && cert.prepared;
 let contracts=cert.profile==FINITE_CONTRACTS && version==Version::V4 && cert.prepared;
 let models=cert.profile==CONTRACT_MODELS && version==Version::V4 && cert.prepared;
+let symbolic=cert.profile==SYMBOLIC_MODELS && version==Version::V4 && cert.prepared;
 let closed_store=cert.profile==CLOSED_STORE && version==Version::V4 && cert.prepared;
 let record_paths=cert.profile==RECORD_PATHS && version==Version::V4 && cert.prepared;
 let structural_wf=cert.profile==STRUCTURAL_WF && version==Version::V4 && cert.prepared;
@@ -56,12 +57,17 @@ let record_concat=cert.profile==RECORD_CONCAT && version==Version::V4 && cert.pr
 if IDENTITY {return Err(FAIL.into(),);}
 if cert.encode()?!=bytes {return Err(FAIL.into());}
 if cert.prepared && version!=Version::V4 {return Err(FAIL.into());}
+let selected=obligation.for_model_proof(symbolic);
+let obligation=selected.as_ref();
 let prepared_goal;
 let goal=if contracts {
  prepared_goal=linear4::prepare_contract_cases(&obligation.goal,definitions)?;
  &prepared_goal
 } else if models {
  prepared_goal=linear4::prepare_contract_models(&obligation.goal,definitions)?;
+ &prepared_goal
+} else if symbolic {
+ prepared_goal=linear4::prepare_symbolic_models(obligation,definitions)?;
  &prepared_goal
 } else if halves {
  prepared_goal=linear4::prepare_contiguous(&obligation.goal,definitions)?;
@@ -235,7 +241,7 @@ def extract(source, derivation):
     if not binding:
         raise ValueError("unrecognized certificate profile dispatch")
     identity = binding[0][3:-1].strip()
-    known = {"(!halves&&!push&&!host&&!crypto&&!constructor&&!data&&!records&&!finite&&!equality&&!sequences&&!contracts&&!models&&!closed_store&&!record_paths&&!structural_wf&&!fold_step&&!map_cancel&&!map_updates&&!record_concat&&cert.profile!=version.profile())":"profile", "cert.base!=base":"base",
+    known = {"(!halves&&!push&&!host&&!crypto&&!constructor&&!data&&!records&&!finite&&!equality&&!sequences&&!contracts&&!models&&!symbolic&&!closed_store&&!record_paths&&!structural_wf&&!fold_step&&!map_cancel&&!map_updates&&!record_concat&&cert.profile!=version.profile())":"profile", "cert.base!=base":"base",
              "cert.id!=obligation.id":"id", "cert.goal!=g.bundle.goal_names[i].digest":"goal"}
     # The first two disjuncts are refusals tied to the regenerated goal,
     # independent of the four fields carried by the certificate.
@@ -270,6 +276,7 @@ def extract(source, derivation):
                       ("RECORD_SEQUENCES", identity_rules.RECORD_SEQUENCES),
                       ("FINITE_CONTRACTS", identity_rules.FINITE_CONTRACTS),
                       ("CONTRACT_MODELS", identity_rules.CONTRACT_MODELS),
+                      ("SYMBOLIC_MODELS", identity_rules.SYMBOLIC_MODELS),
                       ("CLOSED_STORE", identity_rules.CLOSED_STORE),
                       ("RECORD_PATHS", identity_rules.RECORD_PATHS),
                       ("STRUCTURAL_WF", identity_rules.STRUCTURAL_WF),
@@ -333,6 +340,7 @@ def identityFields : List Field := [""" + ", ".join("."+x for x in keys) + "]\n"
     lean += f'def recordSequences : String := "{identity_rules.RECORD_SEQUENCES}"\n'
     lean += f'def finiteContracts : String := "{identity_rules.FINITE_CONTRACTS}"\n'
     lean += f'def contractModels : String := "{identity_rules.CONTRACT_MODELS}"\n'
+    lean += f'def symbolicModels : String := "{identity_rules.SYMBOLIC_MODELS}"\n'
     lean += f'def closedStore : String := "{identity_rules.CLOSED_STORE}"\n'
     lean += f'def recordPaths : String := "{identity_rules.RECORD_PATHS}"\n'
     lean += f'def structuralWf : String := "{identity_rules.STRUCTURAL_WF}"\n'
@@ -347,7 +355,30 @@ def identityFields : List Field := [""" + ", ".join("."+x for x in keys) + "]\n"
     return lean, (selectors, step, cert, encode, check, replay, limit[0], "\n".join([profile[0], *extra, version])), names, tags
 
 
+def symbolic_projection():
+    # Keep the erasure boundary in sync with Ukehi and exercise it in the
+    # compiled dispatcher harness. The provenance of each marker and the
+    # freshness of private binders remain assumptions about regeneration.
+    src = (ROOT / "crates/ukehi/src/model.rs").read_text()
+    marker = 'pub(crate) const SYMBOLIC_MODEL: &str = "symbolic application of a checked contract model";'
+    if src.count(marker) != 1:
+        raise ValueError("unexpected symbolic contract marker")
+    methods = [item(src, name) for name in ("has_symbolic_models", "for_model_proof")]
+    require(inner(methods[0]), "self.goal.hyps.iter().any(|h| h.origin == SYMBOLIC_MODEL)")
+    require(inner(methods[1]), """
+        if symbolic || !self.has_symbolic_models() {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut ordinary = self.clone();
+        ordinary.goal.hyps.retain(|h| h.origin != SYMBOLIC_MODEL);
+        ordinary.goal.binders.retain(|b| b.source != SYMBOLIC_MODEL);
+        std::borrow::Cow::Owned(ordinary)
+    """)
+    return marker + "\nimpl Obligation {\n" + "\n".join(methods) + "\n}"
+
+
 def contract_projections():
+    symbolic_projection()
     # The dispatcher can select the empty-context True goal only after
     # Ukehi accepts the original goal. The meaning of that predicate remains
     # an explicit input to EvidencePreparation, outside this routing audit.
@@ -363,6 +394,15 @@ def contract_projections():
             return Err("contract models do not establish the assertion".into());
         }
         Ok(Goal { binders: vec![], hyps: vec![], claim: Term::True })
+    """)
+
+    # A symbolic route passes the actual goal to standard preparation.
+    # No empty-context True projection is permitted at this boundary.
+    require(inner(item(source, "prepare_symbolic_models")), """
+        if !obligation.has_symbolic_models() {
+            return Err("no symbolic contract application".into());
+        }
+        prepare(&obligation.goal, definitions)
     """)
 
 
@@ -581,6 +621,7 @@ def services_cases(names, tags):
               ("sequences", identity_rules.RECORD_SEQUENCES, 1017),
               ("contracts", identity_rules.FINITE_CONTRACTS, 1918),
               ("models", identity_rules.CONTRACT_MODELS, 2019),
+              ("symbolic", identity_rules.SYMBOLIC_MODELS, 2221),
               ("closed_store", identity_rules.CLOSED_STORE, 1117),
               ("record_paths", identity_rules.RECORD_PATHS, 1217),
               ("structural_wf", identity_rules.STRUCTURAL_WF, 1317),
@@ -590,8 +631,11 @@ def services_cases(names, tags):
               ("record_concat", identity_rules.RECORD_CONCAT, 1717)]
     for key, profile, goal in routes:
         route = dict(profile=profile, prepared=True)
-        original = {"contracts": 18, "models": 19}.get(key, 17)
-        start = f"{key}({original});"
+        # The synthetic symbolic goal is 2121 before erasure and 21
+        # afterwards. It uses the same normal preparation as "prepare".
+        ordinary = {"contracts": 18, "models": 19, "symbolic": 21}.get(key, 17)
+        original = 2121 if key == "symbolic" else ordinary
+        start = "prepare(2121);" if key == "symbolic" else f"{key}({original});"
         add(key, start + f"leaf({goal},direct);kernel({goal},[{goal}])", True,
             **route, weights=[[goal]])
         add(key+"-tree", start + f"tree({goal},1,1);kernel({goal+3},[{goal+3}])", True,
@@ -608,10 +652,9 @@ def services_cases(names, tags):
         # different preparation selected by changing only its profile.
         for other, _, weight in routes:
             if other != key:
-                # The two contract projections have fixed harness results.
-                # Every other preparation adds its offset to the input.
-                if other not in ("contracts", "models"):
-                    weight += original - 17
+                # Non-contract routes add their offset to the erased goal.
+                if other not in ("contracts", "models", "symbolic"):
+                    weight += ordinary - 17
                 add(key+"-with-"+other, start + f"leaf({goal},direct);kernel({goal},[{weight}])",
                     **route, weights=[[weight]])
         if profile != identity_rules.PROFILE_4:
@@ -632,6 +675,28 @@ def services_cases(names, tags):
         add("ordinary-"+key, key+"(17)", profile=profile, prepared=True, weights=[[goal]])
         add(other+"-profile-"+key, profile=profile, prepared=True, weights=[[goal]])
         add("both-"+key, profile=profile, prepared=True, weights=[[goal]])
+        # This goal has the concrete predicate and symbolic facts. Give it
+        # valid weights for normal preparation of the full symbolic goal.
+        # Only the concrete route's precedence should prevent its replay.
+        add(key+"-symbolic", profile=identity_rules.SYMBOLIC_MODELS, prepared=True,
+            weights=[[original + 2100 + 100]])
+    # The symbolic route is optional when an ordinary proof can replay
+    # after erasure. Neither the original input nor the normal preparation
+    # of the full symbolic goal may leak into any ordinary route.
+    add("symbolic-plain", "leaf(21,direct);kernel(21,[21])", True, weights=[[21]])
+    add("symbolic-plain-leak", "leaf(21,direct);kernel(21,[2121])", weights=[[2121]])
+    for key, profile, weight in routes:
+        if key in ("contracts", "models", "symbolic"):
+            continue
+        erased = weight - 17 + 21
+        start = f"{key}(21);leaf({erased},direct);kernel({erased},"
+        add("symbolic-ordinary-"+key, start + f"[{erased}])", True,
+            profile=profile, prepared=True, weights=[[erased]])
+        add("symbolic-leak-"+key, start + f"[{erased+2100}])",
+            profile=profile, prepared=True, weights=[[erased+2100]])
+    add("ordinary-symbolic", profile=identity_rules.SYMBOLIC_MODELS, prepared=True, weights=[[117]])
+    add("symbolic-declined", "prepare(2122)", profile=identity_rules.SYMBOLIC_MODELS, prepared=True,
+        weights=[[2122]])
     add("v3", profile=identity_rules.PROFILE)
     add("explicit-false", prepared=False)
     add("integer", prepared=1)
@@ -665,12 +730,24 @@ def replay_cases(items, names, tags):
         ("linear4::prepare_equality(", "linear4::prepare_constructor(", "v4-equality-with-constructor"),
         ("FINITE_CONTRACTS && version == Version::V4 && cert.prepared", "FINITE_CONTRACTS && version == Version::V4", "v4-contracts-no-flag"),
         ("!contracts && version == Version::V4 && definitions.contract_cases(&obligation.goal)", "false", "v4-contracts-plain"),
+        ("!contracts && version == Version::V4 && definitions.contract_cases(&obligation.goal)",
+         "!contracts && !symbolic && version == Version::V4 && definitions.contract_cases(&obligation.goal)",
+         "v4-contracts-symbolic"),
         ("linear4::prepare_contract_cases(&obligation.goal, definitions)?", "obligation.goal", "v4-contracts-unprepared-weight"),
         ("linear4::prepare_contract_cases(", "linear4::prepare_collections(", "v4-contracts-with-finite"),
         ("CONTRACT_MODELS && version == Version::V4 && cert.prepared", "CONTRACT_MODELS && version == Version::V4", "v4-models-no-flag"),
         ("!models && version == Version::V4 && definitions.contract_models(&obligation.goal)", "false", "v4-models-plain"),
+        ("!models && version == Version::V4 && definitions.contract_models(&obligation.goal)",
+         "!models && !symbolic && version == Version::V4 && definitions.contract_models(&obligation.goal)",
+         "v4-models-symbolic"),
         ("linear4::prepare_contract_models(&obligation.goal, definitions)?", "obligation.goal", "v4-models-unprepared-weight"),
         ("linear4::prepare_contract_models(", "linear4::prepare_collections(", "v4-models-with-finite"),
+        ("SYMBOLIC_MODELS && version == Version::V4 && cert.prepared", "SYMBOLIC_MODELS && version == Version::V4", "v4-symbolic-no-flag"),
+        ("linear4::prepare_symbolic_models(obligation, definitions)?", "obligation.goal", "v4-symbolic-unprepared-weight"),
+        ("linear4::prepare_symbolic_models(obligation, definitions)?", "linear4::prepare(&obligation.goal, definitions)?", "v4-ordinary-symbolic"),
+        ("linear4::prepare_symbolic_models(obligation, definitions)?", "linear4::prepare_symbolic_models(obligation, definitions).unwrap_or(obligation.goal)", "v4-symbolic-declined"),
+        ("obligation.for_model_proof(symbolic)", "obligation.for_model_proof(symbolic || !cert.prepared)", "v4-symbolic-plain-leak"),
+        ("obligation.for_model_proof(symbolic)", "obligation.for_model_proof(cert.prepared)", "v4-symbolic-leak-prepare"),
         ("RECORD_SEQUENCES && version == Version::V4 && cert.prepared", "RECORD_SEQUENCES && version == Version::V4", "v4-sequences-no-flag"),
         ("linear4::prepare_sequences(&obligation.goal, definitions)?", "obligation.goal", "v4-sequences-unprepared-weight"),
         ("linear4::prepare_sequences(", "linear4::prepare_records(", "v4-sequences-with-records"),
@@ -724,7 +801,7 @@ def replay_cases(items, names, tags):
         ("linear4::prepare_host(&obligation.goal, definitions)?", "obligation.goal", "v4-host-unprepared-weight"),
         ("linear4::prepare_push(", "linear4::prepare_contiguous(", "v4-push-with-contiguous"),
         ("linear4::prepare_host(", "linear4::prepare_push(", "v4-host-with-push"),
-        ("(!halves && !push && !host && !crypto && !constructor && !data && !records && !finite && !equality && !sequences && !contracts && !models && !closed_store && !record_paths && !structural_wf && !fold_step && !map_cancel && !map_updates && !record_concat && cert.profile != version.profile())", "false", "v4-v3"),
+        ("(!halves && !push && !host && !crypto && !constructor && !data && !records && !finite && !equality && !sequences && !contracts && !models && !symbolic && !closed_store && !record_paths && !structural_wf && !fold_step && !map_cancel && !map_updates && !record_concat && cert.profile != version.profile())", "false", "v4-v3"),
         ("if cert.prepared && version != Version::V4", "if false && cert.prepared && version != Version::V4", "v3-prepared"),
         ("linear4::prepare_contiguous(&obligation.goal, definitions)?", "obligation.goal", "v4-contiguous-unprepared-weight"),
         ("linear4::prepare(&obligation.goal, definitions)?", "obligation.goal", "v4-prepare-unprepared-weight"),
@@ -755,6 +832,8 @@ def replay_cases(items, names, tags):
         functions.append(replay.replace("fn replay(",f"fn replay{index}(",1).replace("match check(",f"match check{index}("))
     harness=(HERE/"evidence_decoder.rs").read_text()
     harness=harness.replace("// SCHEMA","\n".join([limit,profile,selectors,cert,encode]))
+    symbolic = item(MODULE.with_name("linear4.rs").read_text(), "prepare_symbolic_models")
+    harness=harness.replace("// SYMBOLIC", symbolic).replace("// PROJECTION", symbolic_projection())
     harness=harness.replace("// STEPS",step).replace("// CHECKERS","\n".join(functions))
     harness=harness.replace("/* RUNNERS */",",".join(wrappers))
     libs = rust_dependencies()

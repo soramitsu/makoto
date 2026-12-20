@@ -66,7 +66,10 @@ column counts only prior gaps. Across the full inventory the client
 uses 227 model proofs, the peer 266 and configuration 62. These include
 all 472 former finite proofs and 83 additional assertions. Of the 115 shared IDs, 107 used
 the model selector in each caller. The [source proof task list](../../../docs/native-proof-tasks.md#linked-contract-models-on-2026-12-18)
-records the comparison and remaining limits.
+records the comparison and remaining limits. The separate
+[symbolic caller check](contracts/README.md#symbolic-callers) exercises
+each of the 361 imported declarations on arbitrary admissible inputs.
+It leaves the release sources and original goal counts unchanged.
 
 To run the complete gate for one root, use
 `python3 -B scripts/check-services-libraries.py --package iroha`. The

@@ -867,8 +867,8 @@ impl<'p> V<'p> {
         if f.name.module != crate::build::INTRINSIC_MODULE {
             bad(self, "an intrinsic record lives in module `@builtin`".into());
         }
-        if !f.public || f.test || f.inline_always || !f.contract_cases.is_empty() || f.partial || f.body.is_some() || !f.span.is_dummy() || !f.decreases.is_empty() {
-            bad(self, "an intrinsic record is public, not a test, not inline, not partial, has no body, no `decreases` and `Span::DUMMY`".into());
+        if !f.public || f.test || f.inline_always || f.clear_registers || !f.contract_cases.is_empty() || f.partial || f.body.is_some() || !f.span.is_dummy() || !f.decreases.is_empty() {
+            bad(self, "an intrinsic record is public, not a test, not inline, does not clear registers, not partial, has no body, no `decreases` and `Span::DUMMY`".into());
         }
         if f.locals.len() != f.params.len() || f.params.iter().enumerate().any(|(j, prm)| prm.local.index() != j || prm.mode == ParamMode::Ghost) {
             bad(self, "the locals of an intrinsic record are exactly its executable parameters, as locals 0..n in order".into());
@@ -2037,6 +2037,10 @@ impl<'p> V<'p> {
         }
         if calls_self && f.inline_always {
             self.err(E_CALL_GRAPH, f.span, format!("{item}: a recursive function cannot use #[inline(always)]"));
+        }
+        // [0.2] D-212: a function whose returns clear registers keeps its own returns.
+        if f.clear_registers && f.inline_always {
+            self.err(E_CALL_GRAPH, f.span, format!("{item}: #[clear_registers] excludes #[inline(always)]"));
         }
     }
 

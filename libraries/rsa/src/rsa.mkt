@@ -1,0 +1,622 @@
+// Public RSA arithmetic on little-endian 64-bit limbs with 128-bit products.
+// A modulus has `s` limbs, 32 <= s <= 64. Every buffer is a fixed 64-limb
+// array of which the first `s` limbs are live.
+
+const MIN_BITS: usize = 2048;
+const MAX_BITS: usize = 4096;
+const MAX_LIMBS: usize = 64;
+const MAX_BYTES: usize = 512;
+
+fn byte_bits(b: u8) -> usize
+    ensures result == byte_bit_len(b as int)
+{
+    if b >= 128 {
+        8
+    } else if b >= 64 {
+        7
+    } else if b >= 32 {
+        6
+    } else if b >= 16 {
+        5
+    } else if b >= 8 {
+        4
+    } else if b >= 4 {
+        3
+    } else if b >= 2 {
+        2
+    } else if b >= 1 {
+        1
+    } else {
+        0
+    }
+}
+
+pub fn public_key_ok(n_be: &[u8], e_be: &[u8], min_bits: usize, max_bits: usize) -> bool {
+    let k = n_be.len();
+    if k == 0 {
+        return false;
+    }
+    if k > MAX_BYTES {
+        return false;
+    }
+    if n_be[0] == 0 {
+        return false;
+    }
+    if n_be[k - 1] % 2 != 1 {
+        return false;
+    }
+    let bits = 8 * (k - 1) + byte_bits(n_be[0]);
+    if bits < MIN_BITS {
+        return false;
+    }
+    if bits < min_bits {
+        return false;
+    }
+    if bits > MAX_BITS {
+        return false;
+    }
+    if bits > max_bits {
+        return false;
+    }
+    let m = e_be.len();
+    if m == 0 {
+        return false;
+    }
+    if e_be[0] == 0 {
+        return false;
+    }
+    if e_be[m - 1] % 2 != 1 {
+        return false;
+    }
+    if m == 1 && e_be[0] < 3 {
+        return false;
+    }
+    if m > 5 {
+        return false;
+    }
+    if m == 5 && e_be[0] != 1 {
+        return false;
+    }
+    true
+}
+
+// Bit length of a big-endian magnitude without a leading zero byte.
+fn bit_len(v: &[u8]) -> usize
+    requires 1 <= v.len() && v.len() <= MAX_BYTES && v[0] != 0
+    ensures 8 * (v.len() - 1) < result && result <= 8 * v.len()
+{
+    8 * (v.len() - 1) + byte_bits(v[0])
+}
+
+// Limbs needed for k bytes.
+fn limb_count(k: usize) -> usize
+    requires 1 <= k && k <= MAX_BYTES
+    ensures 1 <= result && result <= MAX_LIMBS
+    ensures 8 * (result - 1) < k && k <= 8 * result
+{
+    (k + 7) / 8
+}
+
+fn be_less_than(a: &[u8], b: &[u8]) -> bool
+    requires a.len() == b.len()
+    ensures result == be_less_from(a@, b@, 0, a.len() as int)
+{
+    let mut i: usize = 0;
+    while i < a.len()
+        invariant i <= a.len()
+        invariant be_less_from(a@, b@, i as int, (a.len() - i) as int)
+            == be_less_from(a@, b@, 0, a.len() as int)
+        decreases a.len() - i
+    {
+        if a[i] != b[i] {
+            return a[i] < b[i];
+        }
+        assert be_less_from(a@, b@, i as int, (a.len() - i) as int)
+            == be_less_from(a@, b@, (i + 1) as int, (a.len() - i - 1) as int);
+        i += 1;
+    }
+    false
+}
+
+// Byte `j` of a big-endian magnitude counted from its least significant end,
+// zero beyond its most significant byte.
+fn byte_from_end(bytes: &[u8], j: usize) -> u64
+    ensures result <= 255 && result == byte_at_end(bytes@, j as int)
+{
+    if j < bytes.len() { bytes[bytes.len() - 1 - j] as u64 } else { 0 }
+}
+
+// Little-endian limbs of a big-endian magnitude. Limbs above it are zero.
+fn limbs_from_be(out: &mut [u64], bytes: &[u8])
+    requires out.len() <= MAX_LIMBS
+    ensures forall |i in 0..out.len()| out[i] == limb_of(bytes@, i)
+{
+    let mut i: usize = 0;
+    while i < out.len()
+        invariant i <= out.len()
+        invariant forall |j in 0..i| out[j] == limb_of(bytes@, j)
+        decreases out.len() - i
+    {
+        let j = 8 * i;
+        let b0 = byte_from_end(&bytes, j);
+        let b1 = byte_from_end(&bytes, j + 1);
+        let b2 = byte_from_end(&bytes, j + 2);
+        let b3 = byte_from_end(&bytes, j + 3);
+        let b4 = byte_from_end(&bytes, j + 4);
+        let b5 = byte_from_end(&bytes, j + 5);
+        let b6 = byte_from_end(&bytes, j + 6);
+        let b7 = byte_from_end(&bytes, j + 7);
+        out[i] = b0
+            + 256 * b1
+            + 65536 * b2
+            + 16777216 * b3
+            + 4294967296 * b4
+            + 1099511627776 * b5
+            + 281474976710656 * b6
+            + 72057594037927936 * b7;
+        i += 1;
+    }
+}
+
+// Byte `r` (0 = least significant) of a 64-bit limb.
+fn byte_of(w: u64, r: usize) -> u8
+    requires r < 8
+    ensures result == limb_byte(w as int, r as int)
+{
+    if r == 0 {
+        (w % 256) as u8
+    } else if r == 1 {
+        (w / 256 % 256) as u8
+    } else if r == 2 {
+        (w / 65536 % 256) as u8
+    } else if r == 3 {
+        (w / 16777216 % 256) as u8
+    } else if r == 4 {
+        (w / 4294967296 % 256) as u8
+    } else if r == 5 {
+        (w / 1099511627776 % 256) as u8
+    } else if r == 6 {
+        (w / 281474976710656 % 256) as u8
+    } else {
+        (w / 72057594037927936) as u8
+    }
+}
+
+// The low `out.len()` bytes of a little-endian limb value, big-endian.
+fn limbs_to_be(out: &mut [u8], x: &[u64])
+    requires out.len() <= 8 * x.len()
+    requires x.len() <= MAX_LIMBS
+{
+    let k = out.len();
+    let mut j: usize = 0;
+    while j < k
+        invariant j <= k
+        decreases k - j
+    {
+        out[k - 1 - j] = byte_of(x[j / 8], j % 8);
+        j += 1;
+    }
+}
+
+// a[0..s] >= b[0..s] as little-endian numbers.
+fn ge_limbs(a: &[u64], b: &[u64], s: usize) -> bool
+    requires s <= a.len() && s <= b.len()
+    ensures result == limbs_ge_from(a@, b@, s as int)
+{
+    let mut i = s;
+    while i > 0
+        invariant i <= s
+        invariant limbs_ge_from(a@, b@, i as int) == limbs_ge_from(a@, b@, s as int)
+        decreases i
+    {
+        if a[i - 1] != b[i - 1] {
+            return a[i - 1] > b[i - 1];
+        }
+        assert limbs_ge_from(a@, b@, i as int) == limbs_ge_from(a@, b@, (i - 1) as int);
+        i -= 1;
+    }
+    true
+}
+
+// a[0..s] := a[0..s] - b[0..s] modulo 2^(64 s). Returns the borrow out.
+fn sub_limbs(a: &mut [u64], b: &[u64], s: usize) -> u64
+    requires s <= a.len() && s <= b.len()
+    ensures result <= 1
+{
+    let mut borrow: u64 = 0;
+    let mut i: usize = 0;
+    while i < s
+        invariant i <= s
+        invariant borrow <= 1
+        decreases s - i
+    {
+        let x = a[i];
+        let y = b[i];
+        let d = x -% y;
+        let r = d -% borrow;
+        a[i] = r;
+        if x < y || d < borrow {
+            borrow = 1;
+        } else {
+            borrow = 0;
+        }
+        i += 1;
+    }
+    borrow
+}
+
+// x := 2 x mod n, for x < n.
+fn double_mod(x: &mut [u64], n: &[u64], s: usize)
+    requires s <= x.len() && s <= n.len()
+{
+    let mut carry: u64 = 0;
+    let mut i: usize = 0;
+    while i < s
+        invariant i <= s
+        invariant carry <= 1
+        decreases s - i
+    {
+        let xi = x[i];
+        x[i] = (xi <<% 1) | carry;
+        carry = xi >> 63;
+        i += 1;
+    }
+    let reduce = carry != 0 || ge_limbs(&x, &n, s);
+    if reduce {
+        let _ = sub_limbs(&mut x, &n, s);
+    }
+}
+
+// -n0^(-1) mod 2^64 for odd n0, by Newton iteration from the 3-bit inverse n0.
+fn neg_inv(n0: u64) -> u64 {
+    let mut x = n0;
+    let mut k: usize = 0;
+    while k < 5
+        invariant k <= 5
+        decreases 5 - k
+    {
+        x = x *% (2 -% n0 *% x);
+        k += 1;
+    }
+    0 -% x
+}
+
+// Montgomery product out = a b 2^(-64 s) mod n (CIOS), for a, b < n, n odd and
+// n_prime = -n^(-1) mod 2^64. The accumulator is t[0..s] plus the word `top`
+// above it. It stays below 2 n, so one conditional subtraction reduces it.
+// Wrapping operations only take the low 64-bit half of a product sum, compute
+// the reduction factor modulo 2^64, or take the high half of a 128-bit value
+// (which always fits; the checker cannot prove it, see NOTES.md). No carry is
+// dropped: the carries into and out of the top word are proved to fit.
+fn mont_mul(out: &mut [u64], a: &[u64], b: &[u64], n: &[u64], n_prime: u64, s: usize)
+    requires 1 <= s && s <= MAX_LIMBS
+    requires s <= out.len() && s <= a.len() && s <= b.len() && s <= n.len()
+{
+    let mut t = [0u64; 64];
+    let mut top: u64 = 0;
+    let mut i: usize = 0;
+    while i < s
+        invariant i <= s
+        invariant top <= 2
+        decreases s - i
+    {
+        // t += a * b[i]
+        let bi: u64 = b[i];
+        let mut c: u64 = 0;
+        let mut j: usize = 0;
+        while j < s
+            invariant j <= s
+            decreases s - j
+        {
+            let aj: u64 = a[j];
+            let tj: u64 = t[j];
+            let v: u128 = (aj as u128) * (bi as u128) + (tj as u128) + (c as u128);
+            t[j] = v as% u64;
+            c = (v >> 64) as% u64;
+            j += 1;
+        }
+        let v1: u128 = (top as u128) + (c as u128);
+        let top_lo: u64 = v1 as% u64;
+        let top_hi: u64 = (v1 >> 64) as u64;
+        // t = (t + m n) / 2^64 with m chosen so that the low word vanishes.
+        let t0: u64 = t[0];
+        let m: u64 = t0 *% n_prime;
+        let n0: u64 = n[0];
+        let v0: u128 = (m as u128) * (n0 as u128) + (t0 as u128);
+        c = (v0 >> 64) as% u64;
+        j = 1;
+        while j < s
+            invariant 1 <= j && j <= s
+            decreases s - j
+        {
+            let nj: u64 = n[j];
+            let tj: u64 = t[j];
+            let v: u128 = (m as u128) * (nj as u128) + (tj as u128) + (c as u128);
+            t[j - 1] = v as% u64;
+            c = (v >> 64) as% u64;
+            j += 1;
+        }
+        let v2: u128 = (top_lo as u128) + (c as u128);
+        t[s - 1] = v2 as% u64;
+        let hi2: u64 = (v2 >> 64) as u64;
+        top = top_hi + hi2;
+        i += 1;
+    }
+    let mut k: usize = 0;
+    while k < s
+        invariant k <= s
+        decreases s - k
+    {
+        out[k] = t[k];
+        k += 1;
+    }
+    let reduce = top != 0 || ge_limbs(&t, &n, s);
+    if reduce {
+        let _ = sub_limbs(&mut out, &n, s);
+    }
+}
+
+// out = base^e mod n for base < n, with e given big-endian without a leading
+// zero byte. `bits` is the bit length of n.
+fn mod_exp(out: &mut [u64], base: &[u64], e_be: &[u8], n: &[u64], s: usize, bits: usize)
+    requires 1 <= s && s <= MAX_LIMBS
+    requires s <= out.len() && s <= base.len() && s <= n.len()
+    requires 64 * (s - 1) < bits && bits <= 64 * s
+    requires 1 <= e_be.len() && e_be[0] != 0
+{
+    let n_prime = neg_inv(n[0]);
+    // R^2 mod n for R = 2^(64 s): start from 2^(bits - 1) < n, double up to
+    // 2^(64 s + s) = Mont(2^s), then square six times to Mont(2^(64 s)) = R^2.
+    let mut r2 = [0u64; 64];
+    let top = bits - 1;
+    r2[top / 64] = 1u64 <<% ((top % 64) as u32);
+    let doublings = 65 * s - top;
+    let mut d: usize = 0;
+    while d < doublings
+        invariant d <= doublings
+        decreases doublings - d
+    {
+        double_mod(&mut r2, &n, s);
+        d += 1;
+    }
+    let mut tmp = [0u64; 64];
+    let mut q: usize = 0;
+    while q < 6
+        invariant q <= 6
+        decreases 6 - q
+    {
+        mont_mul(&mut tmp, &r2, &r2, &n, n_prime, s);
+        r2 = tmp;
+        q += 1;
+    }
+    let mut bm = [0u64; 64];
+    mont_mul(&mut bm, &base, &r2, &n, n_prime, s);
+    // Left-to-right square and multiply from the bit below the leading one.
+    let mut acc = bm;
+    let first = e_be[0];
+    let mut bit = (byte_bits(first) - 1) as u32;
+    while bit > 0
+        invariant bit <= 7
+        decreases bit
+    {
+        bit -= 1;
+        mont_mul(&mut tmp, &acc, &acc, &n, n_prime, s);
+        acc = tmp;
+        if (first >> bit) & 1 == 1 {
+            mont_mul(&mut tmp, &acc, &bm, &n, n_prime, s);
+            acc = tmp;
+        }
+    }
+    let mut idx: usize = 1;
+    while idx < e_be.len()
+        invariant 1 <= idx && idx <= e_be.len()
+        decreases e_be.len() - idx
+    {
+        let byte = e_be[idx];
+        let mut b: u32 = 8;
+        while b > 0
+            invariant b <= 8
+            decreases b
+        {
+            b -= 1;
+            mont_mul(&mut tmp, &acc, &acc, &n, n_prime, s);
+            acc = tmp;
+            if (byte >> b) & 1 == 1 {
+                mont_mul(&mut tmp, &acc, &bm, &n, n_prime, s);
+                acc = tmp;
+            }
+        }
+        idx += 1;
+    }
+    let mut one = [0u64; 64];
+    one[0] = 1;
+    mont_mul(&mut out, &acc, &one, &n, n_prime, s);
+}
+
+fn public_op(
+    n_be: &[u8],
+    e_be: &[u8],
+    signature: &[u8],
+    out: &mut [u8],
+    min_bits: usize,
+    max_bits: usize,
+) -> bool
+    ensures result ==> key_ok(n_be@, e_be@, min_bits as int, max_bits as int)
+    ensures result ==> signature.len() == n_be.len() && n_be.len() <= out.len()
+    ensures result ==> be_less(signature@, n_be@)
+    ensures !result ==> out@ == old(out)@
+    ensures out.len() == old(out).len()
+    ensures result ==> forall |i in n_be.len()..out.len()| out[i] == old(out)[i]
+{
+    let k = n_be.len();
+    if k == 0 {
+        return false;
+    }
+    if k > MAX_BYTES {
+        return false;
+    }
+    if n_be[0] == 0 {
+        return false;
+    }
+    if e_be.len() == 0 {
+        return false;
+    }
+    if e_be[0] == 0 {
+        return false;
+    }
+    if !public_key_ok(&n_be, &e_be, min_bits, max_bits) {
+        return false;
+    }
+    if signature.len() != k {
+        return false;
+    }
+    if out.len() < k {
+        return false;
+    }
+    if !be_less_than(&signature, &n_be) {
+        return false;
+    }
+    let bits = bit_len(&n_be);
+    let s = limb_count(k);
+    let mut n = [0u64; 64];
+    limbs_from_be(&mut n, &n_be);
+    let mut base = [0u64; 64];
+    limbs_from_be(&mut base, &signature);
+    let mut m = [0u64; 64];
+    mod_exp(&mut m, &base, &e_be, &n, s, bits);
+    limbs_to_be(&mut out[0..k], &m);
+    true
+}
+
+pub fn rsavp1(n_be: &[u8], e_be: &[u8], signature: &[u8], out: &mut [u8]) -> bool {
+    let ok = public_op(&n_be, &e_be, &signature, &mut out, MIN_BITS, MAX_BITS);
+    ok
+}
+
+fn prefix_byte(j: usize) -> u8
+    ensures result == sha256_prefix_byte(j as int)
+{
+    if j == 0 {
+        48
+    } else if j == 1 {
+        49
+    } else if j == 2 {
+        48
+    } else if j == 3 {
+        13
+    } else if j == 4 {
+        6
+    } else if j == 5 {
+        9
+    } else if j == 6 {
+        96
+    } else if j == 7 {
+        134
+    } else if j == 8 {
+        72
+    } else if j == 9 {
+        1
+    } else if j == 10 {
+        101
+    } else if j == 11 {
+        3
+    } else if j == 12 {
+        4
+    } else if j == 13 {
+        2
+    } else if j == 14 {
+        1
+    } else if j == 15 {
+        5
+    } else if j == 16 {
+        0
+    } else if j == 17 {
+        4
+    } else {
+        32
+    }
+}
+
+fn expected_byte(k: usize, digest: &[u8; 32], i: usize) -> u8
+    requires 62 <= k && i < k
+    ensures result == em_byte(k as int, digest@, i as int)
+{
+    if i == 0 {
+        0
+    } else if i == 1 {
+        1
+    } else if i < k - 52 {
+        255
+    } else if i == k - 52 {
+        0
+    } else if i < k - 32 {
+        prefix_byte(i - (k - 51))
+    } else {
+        digest[i - (k - 32)]
+    }
+}
+
+// Index of the first byte of the recovered block that differs from the
+// expected encoding, or the block length when the whole block matches. The
+// block is public, so the comparison may stop at the first difference.
+fn first_mismatch(em: &[u8], digest: &[u8; 32]) -> usize
+    requires 62 <= em.len()
+    ensures result <= em.len()
+    ensures forall |j in 0..result| em[j] == em_byte(em.len() as int, digest@, j)
+    ensures result < em.len() ==> em[result] != em_byte(em.len() as int, digest@, result as int)
+{
+    let k = em.len();
+    let mut i: usize = 0;
+    while i < k
+        invariant i <= k
+        invariant forall |j in 0..i| em[j] == em_byte(k as int, digest@, j)
+        decreases k - i
+    {
+        let want = expected_byte(k, &digest, i);
+        if em[i] != want {
+            return i;
+        }
+        i += 1;
+    }
+    k
+}
+
+pub fn verify_pkcs1v15_sha256_prehashed_bits(
+    n_be: &[u8],
+    e_be: &[u8],
+    digest: &[u8; 32],
+    signature: &[u8],
+    min_bits: usize,
+    max_bits: usize,
+) -> bool {
+    let mut em = [0u8; 512];
+    let ok = public_op(&n_be, &e_be, &signature, &mut em, min_bits, max_bits);
+    if !ok {
+        return false;
+    }
+    let k = n_be.len();
+    let at = first_mismatch(&em[0..k], &digest);
+    at == k
+}
+
+pub fn verify_pkcs1v15_sha256_prehashed(
+    n_be: &[u8],
+    e_be: &[u8],
+    digest: &[u8; 32],
+    signature: &[u8],
+) -> bool {
+    verify_pkcs1v15_sha256_prehashed_bits(&n_be, &e_be, &digest, &signature, MIN_BITS, MAX_BITS)
+}
+
+pub fn verify_pkcs1v15_sha256(n_be: &[u8], e_be: &[u8], message: &[u8], signature: &[u8]) -> bool {
+    let digest = sha2::digest(&message);
+    verify_pkcs1v15_sha256_prehashed_bits(&n_be, &e_be, &digest, &signature, MIN_BITS, MAX_BITS)
+}
+
+#[test]
+fn key_policy_rejects_small_moduli() {
+    let n = [1u8, 0, 1];
+    let e = [1u8, 0, 1];
+    let ok = public_key_ok(&n, &e, 2048, 4096);
+    assert !ok;
+}

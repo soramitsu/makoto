@@ -1,0 +1,225 @@
+/// Appending one byte to the varint bytes moves it from the continuation into the prefix.
+pub lemma horner_snoc(s: Seq<u8>, a: int, b: int, t: int)
+    requires 0 <= a && a <= b && b < s.len()
+    ensures horner(s, a, b + 1, t) == horner(s, a, b, low7(s[b]) + 128 * t)
+    decreases b - a
+{
+    if a < b {
+        horner_snoc(s, a + 1, b, t);
+    }
+}
+
+/// The value depends only on the bytes in `[a, b)`.
+pub lemma horner_frame(s: Seq<u8>, r: Seq<u8>, a: int, b: int, t: int)
+    requires 0 <= a && a <= b && b <= s.len() && b <= r.len()
+    requires forall |i in a..b| s[i] == r[i]
+    ensures horner(s, a, b, t) == horner(r, a, b, t)
+    decreases b - a
+{
+    if a < b {
+        horner_frame(s, r, a + 1, b, t);
+    }
+}
+
+/// A varint value is never negative.
+pub lemma horner_nonneg(s: Seq<u8>, a: int, b: int)
+    requires 0 <= a && a <= b && b <= s.len()
+    ensures horner(s, a, b, 0) >= 0
+    decreases b - a
+{
+    if a < b {
+        horner_nonneg(s, a + 1, b);
+    }
+}
+
+/// Dropping leading bytes never increases the value.
+pub lemma horner_mono(s: Seq<u8>, a: int, c: int, b: int)
+    requires 0 <= a && a <= c && c <= b && b <= s.len()
+    ensures horner(s, a, b, 0) >= horner(s, c, b, 0)
+    decreases c - a
+{
+    if a < c {
+        horner_mono(s, a + 1, c, b);
+        horner_nonneg(s, a + 1, b);
+    }
+}
+
+/// One more base-128 digit adds one byte to the shortest varint.
+pub lemma len_step(x: u64)
+    requires 128 <= x
+    ensures varint_len(x) == 1 + varint_len((x / 128) as u64)
+{
+    let y: u64 = (x / 128) as u64;
+    if x < 16384 {
+        assert y < 128;
+    } else if x < 2097152 {
+        assert 128 <= y && y < 16384;
+    } else if x < 268435456 {
+        assert 16384 <= y && y < 2097152;
+    } else if x < 34359738368 {
+        assert 2097152 <= y && y < 268435456;
+    } else if x < 4398046511104 {
+        assert 268435456 <= y && y < 34359738368;
+    } else if x < 562949953421312 {
+        assert 34359738368 <= y && y < 4398046511104;
+    } else if x < 72057594037927936 {
+        assert 4398046511104 <= y && y < 562949953421312;
+    } else if x < 9223372036854775808 {
+        assert 562949953421312 <= y && y < 72057594037927936;
+    } else {
+        assert 72057594037927936 <= y && y < 9223372036854775808;
+    }
+}
+
+/// A wire type below eight does not change the length of a key.
+pub lemma key_len_same(number: u32, wire_type: u8)
+    requires number <= 536870911 && wire_type < 8
+    ensures varint_len(key_value(number, wire_type)) == key_len_of(number)
+{
+    let k: int = number as int * 8;
+    let w: int = wire_type as int;
+    if k < 128 {
+        assert k + w < 128;
+    } else if k < 16384 {
+        assert 128 <= k + w && k + w < 16384;
+    } else if k < 2097152 {
+        assert 16384 <= k + w && k + w < 2097152;
+    } else if k < 268435456 {
+        assert 2097152 <= k + w && k + w < 268435456;
+    } else {
+        assert 268435456 <= k + w && k + w < 34359738368;
+    }
+}
+
+/// The search for the end of a varint finds the last byte of a well-shaped varint.
+pub lemma stop_of_shape(s: Seq<u8>, j: int, a: int, q: int, e: int)
+    requires 0 <= a && a <= j && j < q && q <= e && q <= s.len() && q - a <= 10
+    requires forall |i in j..q - 1| s[i] >= 128
+    requires s[q - 1] < 128
+    ensures varint_stop(s, j, e, a + 10) == q - 1
+    decreases q - j
+{
+    if j < q - 1 {
+        assert s[j] >= 128;
+        stop_of_shape(s, j + 1, a, q, e);
+    }
+}
+
+/// The little-endian value depends only on the bytes in `[a, b)`.
+pub lemma le_frame(s: Seq<u8>, r: Seq<u8>, a: int, b: int, t: int)
+    requires 0 <= a && a <= b && b <= s.len() && b <= r.len()
+    requires forall |i in a..b| s[i] == r[i]
+    ensures le(s, a, b, t) == le(r, a, b, t)
+    decreases b - a
+{
+    if a < b {
+        le_frame(s, r, a + 1, b, t);
+    }
+}
+
+/// Splitting the bytes at `b` makes the value of the second part the continuation of
+/// the first.
+pub lemma le_concat(s: Seq<u8>, a: int, b: int, c: int, t: int)
+    requires 0 <= a && a <= b && b <= c && c <= s.len()
+    ensures le(s, a, c, t) == le(s, a, b, le(s, b, c, t))
+    decreases b - a
+{
+    if a < b {
+        le_concat(s, a + 1, b, c, t);
+    }
+}
+
+/// Four little-endian bytes, unfolded.
+pub lemma le4_of(s: Seq<u8>, a: int, t: int)
+    requires 0 <= a && a + 4 <= s.len()
+    ensures le(s, a, a + 4, t)
+        == s[a] as int + 256 * (s[a + 1] as int + 256 * (s[a + 2] as int + 256 * (s[a + 3] as int + 256 * t)))
+{
+    assert le(s, a + 4, a + 4, t) == t;
+    assert le(s, a + 3, a + 4, t) == s[a + 3] as int + 256 * t;
+    assert le(s, a + 2, a + 4, t) == s[a + 2] as int + 256 * le(s, a + 3, a + 4, t);
+    assert le(s, a + 1, a + 4, t) == s[a + 1] as int + 256 * le(s, a + 2, a + 4, t);
+    assert le(s, a, a + 4, t) == s[a] as int + 256 * le(s, a + 1, a + 4, t);
+}
+
+/// Eight little-endian bytes are a low and a high 32-bit half.
+pub lemma le_split8(s: Seq<u8>, a: int)
+    requires 0 <= a && a + 8 <= s.len()
+    ensures le(s, a, a + 8, 0) == le(s, a, a + 4, 0) + 4294967296 * le(s, a + 4, a + 8, 0)
+{
+    le_concat(s, a, a + 4, a + 8, 0);
+    le4_of(s, a, le(s, a + 4, a + 8, 0));
+    le4_of(s, a, 0);
+}
+
+/// Two adjacent writes are one write of their union.
+pub lemma wrote_trans(a: Seq<u8>, b: Seq<u8>, c: Seq<u8>, lo: int, mid: int, hi: int)
+    requires lo <= mid && mid <= hi
+    requires wrote(a, b, lo, mid) && wrote(b, c, mid, hi)
+    ensures wrote(a, c, lo, hi)
+{
+    assert forall |j in 0..c.len()| (j < lo || j >= hi) ==> c[j] == a[j] by {
+        assert (j < lo || j >= hi) ==> c[j] == b[j];
+        assert (j < lo || j >= hi) ==> b[j] == a[j];
+    };
+}
+
+/// A write at `[lo, hi)` keeps the value of varint bytes before `lo`.
+pub lemma horner_keep(s: Seq<u8>, r: Seq<u8>, a: int, b: int, lo: int, hi: int)
+    requires 0 <= a && a <= b && b <= lo && b <= s.len()
+    requires wrote(s, r, lo, hi)
+    ensures horner(s, a, b, 0) == horner(r, a, b, 0)
+{
+    assert forall |i in a..b| s[i] == r[i] by {
+        assert i < lo;
+    };
+    horner_frame(s, r, a, b, 0);
+}
+
+/// Every varint length is between one and ten bytes.
+pub lemma varint_len_range(v: u64)
+    ensures 1 <= varint_len(v) && varint_len(v) <= 10
+{}
+
+// UTF-8 steps, one lemma per width so that each unfolding of `scalar_width` stays within
+// the native branch limit (the pattern of `std/text/src/string.proof.mkt`).
+
+lemma utf8_step_1(s: Seq<u8>, i: int, e: int)
+    requires 0 <= i && i < e && e <= s.len() && scalar_width(s, i) == 1
+    ensures utf8_span(s, i, e) == utf8_span(s, i + 1, e)
+{}
+
+lemma utf8_step_2(s: Seq<u8>, i: int, e: int)
+    requires 0 <= i && i + 2 <= e && e <= s.len() && scalar_width(s, i) == 2
+    ensures utf8_span(s, i, e) == utf8_span(s, i + 2, e)
+{}
+
+lemma utf8_step_3(s: Seq<u8>, i: int, e: int)
+    requires 0 <= i && i + 3 <= e && e <= s.len() && scalar_width(s, i) == 3
+    ensures utf8_span(s, i, e) == utf8_span(s, i + 3, e)
+{}
+
+lemma utf8_step_4(s: Seq<u8>, i: int, e: int)
+    requires 0 <= i && i + 4 <= e && e <= s.len() && scalar_width(s, i) == 4
+    ensures utf8_span(s, i, e) == utf8_span(s, i + 4, e)
+{}
+
+lemma utf8_stuck_0(s: Seq<u8>, i: int, e: int)
+    requires 0 <= i && i < e && e <= s.len() && scalar_width(s, i) == 0
+    ensures !utf8_span(s, i, e)
+{}
+
+lemma utf8_stuck_2(s: Seq<u8>, i: int, e: int)
+    requires 0 <= i && i < e && e < i + 2 && e <= s.len() && scalar_width(s, i) == 2
+    ensures !utf8_span(s, i, e)
+{}
+
+lemma utf8_stuck_3(s: Seq<u8>, i: int, e: int)
+    requires 0 <= i && i < e && e < i + 3 && e <= s.len() && scalar_width(s, i) == 3
+    ensures !utf8_span(s, i, e)
+{}
+
+lemma utf8_stuck_4(s: Seq<u8>, i: int, e: int)
+    requires 0 <= i && i < e && e < i + 4 && e <= s.len() && scalar_width(s, i) == 4
+    ensures !utf8_span(s, i, e)
+{}

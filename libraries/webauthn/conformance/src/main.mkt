@@ -1,0 +1,706 @@
+// Conformance driver for the webauthn package. Reads records from standard input and
+// prints one line per record (compare.py builds the records and checks the lines).
+//
+// A field is a two-byte big-endian length and that many bytes. A policy byte selects
+// `gateway_policy()` (bit 0 clear) or `backend_policy(bit 1, bit 2, bit 3)`.
+//   1  policy rp_hash32 field(credential id) field(attestation object)   verify_registration
+//      -> `ok <alg> <flags> <count> <public key hex>` or `err <reason>`
+//   2  policy rp_hash32 signature_valid stored_u64 field(authenticator data)  verify_assertion
+//      -> `ok <count>` or `err <reason>`
+//   3  policy flags          -> `<flags_ok> <check_flags reason or ok>`
+//   4  zero_exempt stored_u64 count_u64 (below 2^32)  -> counter_ok as 0 or 1
+//   5  alg_i64 field(key)     -> stored_key_ok as 0 or 1
+//   6  client_policy registration cross_origin top_origin present_mask field(type)
+//      field(challenge) field(origin) field(expected challenge) field(expected origin)
+//      -> `ok` or `err <reason>`; present_mask bit 0 type, 1 challenge, 2 origin
+//   7  field(transport)       -> transport_ok as 0 or 1
+//   8  present field(value)   -> attachment_ok as 0 or 1
+//   9  field(data) hash32     -> `<signed_message hex>`
+//  10  policy registration field(authenticator data)  auth_data
+//      -> `ok <flags> <count> <attested> <id start> <id end> <key start> <key end> <ext start> <ext end> <end>`
+//  11  field(text) field(raw) -> b64url_is as 0 or 1
+
+use webauthn::gateway_policy;
+use webauthn::backend_policy;
+use webauthn::flags_ok;
+use webauthn::check_flags;
+use webauthn::counter_ok;
+use webauthn::stored_key_ok;
+use webauthn::auth_data;
+use webauthn::public_key;
+use webauthn::signed_message;
+use webauthn::verify_registration;
+use webauthn::verify_assertion;
+use webauthn::Error;
+use webauthn::Policy;
+use webauthn::Registration;
+use webauthn::CoseKey;
+use client_data::gateway_client_policy;
+use client_data::backend_client_policy;
+use client_data::check_client_data;
+use client_data::transport_ok;
+use client_data::attachment_ok;
+use client_data::b64url_is;
+use client_data::ClientError;
+use client_data::ClientFields;
+use client_data::ClientPolicy;
+use cbor::Span;
+
+const CAP: usize = 8192;
+const HEX: [u8; 16] = b"0123456789abcdef";
+
+fn byte() -> Option<u8>
+    uses io
+{
+    read_byte()
+}
+
+fn read_u16() -> Option<usize>
+    uses io
+{
+    let hi = match read_byte() {
+        Some(v) => v as usize,
+        None => {
+            return None;
+        }
+    };
+    let lo = match read_byte() {
+        Some(v) => v as usize,
+        None => {
+            return None;
+        }
+    };
+    Some(256 * hi + lo)
+}
+
+fn read_u64() -> Option<u64>
+    uses io
+{
+    let mut v: u64 = 0;
+    let mut i: usize = 0;
+    while i < 8
+        invariant i <= 8
+        decreases 8 - i
+    {
+        let b = match read_byte() {
+            Some(b) => b as u64,
+            None => {
+                return None;
+            }
+        };
+        v = (v % 72057594037927936) * 256 + b;
+        i += 1;
+    }
+    Some(v)
+}
+
+// Reads `n` bytes into out[at..at + n).
+fn read_into(out: &mut [u8], at: usize, n: usize) -> bool
+    uses io
+{
+    if at > out.len() || n > out.len() - at {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && at + n <= out.len()
+        decreases n - i
+    {
+        out[at + i] = match read_byte() {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        i += 1;
+    }
+    true
+}
+
+// Reads a length-prefixed field into out[at..]; returns the index just past it.
+fn read_field(out: &mut [u8], at: usize) -> Option<usize>
+    uses io
+    ensures match result {
+        Some(e) => at <= e && e <= out.len(),
+        None => true,
+    }
+{
+    let n = match read_u16() {
+        Some(n) => n,
+        None => {
+            return None;
+        }
+    };
+    if at > out.len() || n > out.len() - at {
+        return None;
+    }
+    let ok: bool = read_into(&mut out, at, n);
+    if ok {
+        Some(at + n)
+    } else {
+        None
+    }
+}
+
+fn print_hex(data: &[u8], start: usize, end: usize)
+    uses io
+{
+    if start > end || end > data.len() {
+        print_str("!range");
+        return;
+    }
+    let mut pair: [u8; 2] = [0u8; 2];
+    let mut i: usize = start;
+    while i < end
+        invariant start <= i && i <= end && end <= data.len()
+        decreases end - i
+    {
+        pair[0] = HEX[(data[i] / 16) as usize];
+        pair[1] = HEX[(data[i] % 16) as usize];
+        print_bytes(&pair);
+        i += 1;
+    }
+}
+
+fn print_flag(ok: bool)
+    uses io
+{
+    if ok {
+        print_str("1\n");
+    } else {
+        print_str("0\n");
+    }
+}
+
+fn print_error(e: Error)
+    uses io
+{
+    print_str("err ");
+    match e {
+        Error::Cbor => print_str("cbor"),
+        Error::Attestation => print_str("attestation"),
+        Error::TooShort => print_str("too-short"),
+        Error::AttestedFlag => print_str("attested-flag"),
+        Error::CredentialId => print_str("credential-id"),
+        Error::CoseKey => print_str("cose-key"),
+        Error::Algorithm => print_str("algorithm"),
+        Error::Extensions => print_str("extensions"),
+        Error::Trailing => print_str("trailing"),
+        Error::RpIdHash => print_str("rp-id-hash"),
+        Error::UserPresence => print_str("user-presence"),
+        Error::UserVerification => print_str("user-verification"),
+        Error::Backup => print_str("backup"),
+        Error::Signature => print_str("signature"),
+        Error::Counter => print_str("counter"),
+        Error::Space => print_str("space"),
+    }
+    print_str("\n");
+}
+
+fn print_client_error(e: ClientError)
+    uses io
+{
+    print_str("err ");
+    match e {
+        ClientError::Type => print_str("type"),
+        ClientError::Challenge => print_str("challenge"),
+        ClientError::Origin => print_str("origin"),
+        ClientError::CrossOrigin => print_str("cross-origin"),
+        ClientError::TopOrigin => print_str("top-origin"),
+    }
+    print_str("\n");
+}
+
+fn policy(p: u8) -> Policy {
+    if p % 2 == 0 {
+        return gateway_policy();
+    }
+    backend_policy((p / 2) % 2 == 1, (p / 4) % 2 == 1, (p / 8) % 2 == 1)
+}
+
+fn registration(buf: &mut [u8], out: &mut [u8]) -> bool
+    uses io
+{
+    let p = match byte() {
+        Some(v) => policy(v),
+        None => {
+            return false;
+        }
+    };
+    if buf.len() < 32 {
+        return false;
+    }
+    let got_hash: bool = read_into(&mut buf, 0, 32);
+    if !got_hash {
+        return false;
+    }
+    let read_id: Option<usize> = read_field(&mut buf, 32);
+    let start: usize = match read_id {
+        Some(e) => e,
+        None => {
+            return false;
+        }
+    };
+    let read_att: Option<usize> = read_field(&mut buf, start);
+    let end: usize = match read_att {
+        Some(e) => e,
+        None => {
+            return false;
+        }
+    };
+    if end > buf.len() || start > end || start < 32 {
+        return false;
+    }
+    let verified: Result<Registration, Error> =
+        verify_registration(&buf[0..end], start, end, &buf[0..32], &buf[32..start], p);
+    let r: Registration = match verified {
+        Ok(r) => r,
+        Err(e) => {
+            print_error(e);
+            return true;
+        }
+    };
+    let k: CoseKey = CoseKey { alg: r.alg, x_start: r.x_start, x_end: r.x_end, y_start: r.y_start, y_end: r.y_end };
+    let written: Result<usize, Error> = public_key(&buf[0..end], k, &mut out);
+    let n: usize = match written {
+        Ok(n) => n,
+        Err(e) => {
+            print_error(e);
+            return true;
+        }
+    };
+    print_str("ok ");
+    if r.alg == -7 {
+        print_str("-7 ");
+    } else {
+        print_str("-8 ");
+    }
+    print_uint(r.flags as u64);
+    print_str(" ");
+    print_uint(r.sign_count as u64);
+    print_str(" ");
+    print_hex(&out, 0, n);
+    print_str("\n");
+    true
+}
+
+fn assertion(buf: &mut [u8]) -> bool
+    uses io
+{
+    let p = match byte() {
+        Some(v) => policy(v),
+        None => {
+            return false;
+        }
+    };
+    if buf.len() < 32 {
+        return false;
+    }
+    let got_hash: bool = read_into(&mut buf, 0, 32);
+    if !got_hash {
+        return false;
+    }
+    let valid: bool = match byte() {
+        Some(v) => v == 1,
+        None => {
+            return false;
+        }
+    };
+    let stored: u64 = match read_u64() {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    let read_auth: Option<usize> = read_field(&mut buf, 32);
+    let end: usize = match read_auth {
+        Some(e) => e,
+        None => {
+            return false;
+        }
+    };
+    if end > buf.len() || end < 32 {
+        return false;
+    }
+    match verify_assertion(&buf[0..end], 32, end, &buf[0..32], valid, stored, p) {
+        Ok(c) => {
+            print_str("ok ");
+            print_uint(c as u64);
+            print_str("\n");
+        },
+        Err(e) => print_error(e),
+    }
+    true
+}
+
+fn flags_record() -> bool
+    uses io
+{
+    let p = match byte() {
+        Some(v) => policy(v),
+        None => {
+            return false;
+        }
+    };
+    let flags = match byte() {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    if flags_ok(flags, p) {
+        print_str("1 ");
+    } else {
+        print_str("0 ");
+    }
+    match check_flags(flags, p) {
+        Ok(_) => print_str("ok\n"),
+        Err(e) => print_error(e),
+    }
+    true
+}
+
+fn counter_record() -> bool
+    uses io
+{
+    let exempt: bool = match byte() {
+        Some(v) => v == 1,
+        None => {
+            return false;
+        }
+    };
+    let stored: u64 = match read_u64() {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    let wide: u64 = match read_u64() {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    if wide > 4294967295 {
+        return false;
+    }
+    print_flag(counter_ok(stored, wide as u32, exempt));
+    true
+}
+
+fn stored_record(buf: &mut [u8]) -> bool
+    uses io
+{
+    let raw: u64 = match read_u64() {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    // Two's complement: values at or above 2^63 are negative.
+    let alg: i64 = if raw >= 9223372036854775808 {
+        -((18446744073709551615 - raw) as i64) - 1
+    } else {
+        raw as i64
+    };
+    let read_key: Option<usize> = read_field(&mut buf, 0);
+    let n: usize = match read_key {
+        Some(n) => n,
+        None => {
+            return false;
+        }
+    };
+    if n > buf.len() {
+        return false;
+    }
+    print_flag(stored_key_ok(alg, &buf[0..n]));
+    true
+}
+
+fn client_record(buf: &mut [u8]) -> bool
+    uses io
+{
+    let p: ClientPolicy = match byte() {
+        Some(v) => {
+            if v == 0 {
+                gateway_client_policy()
+            } else {
+                backend_client_policy()
+            }
+        },
+        None => {
+            return false;
+        }
+    };
+    let registration: bool = match byte() {
+        Some(v) => v == 1,
+        None => {
+            return false;
+        }
+    };
+    let cross: u8 = match byte() {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    let top: bool = match byte() {
+        Some(v) => v == 1,
+        None => {
+            return false;
+        }
+    };
+    let mask: u8 = match byte() {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    let r1: Option<usize> = read_field(&mut buf, 0);
+    let a: usize = match r1 {
+        Some(n) => n,
+        None => {
+            return false;
+        }
+    };
+    let r2: Option<usize> = read_field(&mut buf, a);
+    let b: usize = match r2 {
+        Some(n) => n,
+        None => {
+            return false;
+        }
+    };
+    let r3: Option<usize> = read_field(&mut buf, b);
+    let c: usize = match r3 {
+        Some(n) => n,
+        None => {
+            return false;
+        }
+    };
+    let r4: Option<usize> = read_field(&mut buf, c);
+    let d: usize = match r4 {
+        Some(n) => n,
+        None => {
+            return false;
+        }
+    };
+    let r5: Option<usize> = read_field(&mut buf, d);
+    let e: usize = match r5 {
+        Some(n) => n,
+        None => {
+            return false;
+        }
+    };
+    let fields: ClientFields = ClientFields {
+        kind: if mask % 2 == 1 { Some(Span { start: 0, end: a }) } else { None },
+        challenge: if (mask / 2) % 2 == 1 { Some(Span { start: a, end: b }) } else { None },
+        origin: if (mask / 4) % 2 == 1 { Some(Span { start: b, end: c }) } else { None },
+        cross_origin: cross,
+        top_origin: top,
+    };
+    if e > buf.len() || a > b || b > c || c > d || d > e {
+        return false;
+    }
+    match check_client_data(&buf[0..e], fields, registration, &buf[c..d], &buf[d..e], p) {
+        Ok(_) => print_str("ok\n"),
+        Err(err) => print_client_error(err),
+    }
+    true
+}
+
+fn transport_record(buf: &mut [u8]) -> bool
+    uses io
+{
+    let read_t: Option<usize> = read_field(&mut buf, 0);
+    let n: usize = match read_t {
+        Some(n) => n,
+        None => {
+            return false;
+        }
+    };
+    if n > buf.len() {
+        return false;
+    }
+    print_flag(transport_ok(&buf[0..n]));
+    true
+}
+
+fn attachment_record(buf: &mut [u8]) -> bool
+    uses io
+{
+    let present: bool = match byte() {
+        Some(v) => v == 1,
+        None => {
+            return false;
+        }
+    };
+    let read_v: Option<usize> = read_field(&mut buf, 0);
+    let n: usize = match read_v {
+        Some(n) => n,
+        None => {
+            return false;
+        }
+    };
+    if n > buf.len() {
+        return false;
+    }
+    print_flag(attachment_ok(present, &buf[0..n]));
+    true
+}
+
+fn signed_record(buf: &mut [u8], out: &mut [u8]) -> bool
+    uses io
+{
+    let read_d: Option<usize> = read_field(&mut buf, 0);
+    let n: usize = match read_d {
+        Some(n) => n,
+        None => {
+            return false;
+        }
+    };
+    if n > buf.len() || buf.len() - n < 32 {
+        return false;
+    }
+    let got_hash: bool = read_into(&mut buf, n, 32);
+    if !got_hash {
+        return false;
+    }
+    let written: Result<usize, Error> = signed_message(&buf[0..n + 32], 0, n, &buf[n..n + 32], &mut out);
+    let m: usize = match written {
+        Ok(m) => m,
+        Err(e) => {
+            print_error(e);
+            return true;
+        }
+    };
+    print_hex(&out, 0, m);
+    print_str("\n");
+    true
+}
+
+fn auth_record(buf: &mut [u8]) -> bool
+    uses io
+{
+    let p = match byte() {
+        Some(v) => policy(v),
+        None => {
+            return false;
+        }
+    };
+    let registration: bool = match byte() {
+        Some(v) => v == 1,
+        None => {
+            return false;
+        }
+    };
+    let read_a: Option<usize> = read_field(&mut buf, 0);
+    let n: usize = match read_a {
+        Some(n) => n,
+        None => {
+            return false;
+        }
+    };
+    if n > buf.len() {
+        return false;
+    }
+    match auth_data(&buf[0..n], 0, n, registration, p) {
+        Ok(a) => {
+            print_str("ok ");
+            print_uint(a.flags as u64);
+            print_str(" ");
+            print_uint(a.sign_count as u64);
+            if a.attested {
+                print_str(" 1 ");
+            } else {
+                print_str(" 0 ");
+            }
+            print_uint(a.id_start as u64);
+            print_str(" ");
+            print_uint(a.key_start as u64);
+            print_str(" ");
+            print_uint(a.key_start as u64);
+            print_str(" ");
+            print_uint(a.key_end as u64);
+            print_str(" ");
+            print_uint(a.key_end as u64);
+            print_str(" ");
+            print_uint(a.end as u64);
+            print_str(" ");
+            print_uint(a.end as u64);
+            print_str("\n");
+        },
+        Err(e) => print_error(e),
+    }
+    true
+}
+
+fn b64_record(buf: &mut [u8]) -> bool
+    uses io
+{
+    let read_t: Option<usize> = read_field(&mut buf, 0);
+    let n: usize = match read_t {
+        Some(n) => n,
+        None => {
+            return false;
+        }
+    };
+    let read_r: Option<usize> = read_field(&mut buf, n);
+    let m: usize = match read_r {
+        Some(m) => m,
+        None => {
+            return false;
+        }
+    };
+    if m > buf.len() || n > m {
+        return false;
+    }
+    print_flag(b64url_is(&buf[0..m], Span { start: 0, end: n }, &buf[n..m]));
+    true
+}
+
+fn main() -> u8
+    uses io
+{
+    let mut buf: [u8; 8192] = [0u8; 8192];
+    let mut out: [u8; 8192] = [0u8; 8192];
+    let mut r: usize = 0;
+    while r < 1048576
+        decreases 1048576 - r
+    {
+        let op = match read_byte() {
+            Some(v) => v,
+            None => {
+                return 0;
+            }
+        };
+        let mut ok: bool = false;
+        if op == 1 {
+            ok = registration(&mut buf, &mut out);
+        } else if op == 2 {
+            ok = assertion(&mut buf);
+        } else if op == 3 {
+            ok = flags_record();
+        } else if op == 4 {
+            ok = counter_record();
+        } else if op == 5 {
+            ok = stored_record(&mut buf);
+        } else if op == 6 {
+            ok = client_record(&mut buf);
+        } else if op == 7 {
+            ok = transport_record(&mut buf);
+        } else if op == 8 {
+            ok = attachment_record(&mut buf);
+        } else if op == 9 {
+            ok = signed_record(&mut buf, &mut out);
+        } else if op == 10 {
+            ok = auth_record(&mut buf);
+        } else if op == 11 {
+            ok = b64_record(&mut buf);
+        }
+        if !ok {
+            return 1;
+        }
+        r += 1;
+    }
+    2
+}

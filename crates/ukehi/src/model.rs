@@ -189,6 +189,29 @@ pub struct Obligation {
     pub goal: Goal,
 }
 
+/// A reserved origin produced only by symbolic call expansion. Its binders
+/// are fresh and occur exclusively in the hypotheses with this origin.
+pub(crate) const SYMBOLIC_MODEL: &str = "symbolic application of a checked contract model";
+
+impl Obligation {
+    pub fn has_symbolic_models(&self) -> bool {
+        self.goal.hyps.iter().any(|h| h.origin == SYMBOLIC_MODEL)
+    }
+
+    /// The canonical statement includes all regenerated premises. An ordinary
+    /// witness proves a stronger goal by forgetting the model-only premises
+    /// and their private binders. No certificate supplies this partition.
+    pub fn for_model_proof(&self, symbolic: bool) -> std::borrow::Cow<'_, Self> {
+        if symbolic || !self.has_symbolic_models() {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut ordinary = self.clone();
+        ordinary.goal.hyps.retain(|h| h.origin != SYMBOLIC_MODEL);
+        ordinary.goal.binders.retain(|b| b.source != SYMBOLIC_MODEL);
+        std::borrow::Cow::Owned(ordinary)
+    }
+}
+
 /// The kind of an assumption-ledger entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

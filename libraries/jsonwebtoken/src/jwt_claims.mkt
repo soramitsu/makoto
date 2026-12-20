@@ -1,0 +1,627 @@
+// Registered-claim validation: bodies. Contracts are in jwt_claims.spec.mkt.
+
+pub fn new_validation() -> Validation {
+    Validation {
+        require_exp: true,
+        require_nbf: false,
+        require_sub: false,
+        require_iss: false,
+        require_aud: false,
+        leeway: 60,
+        reject_tokens_expiring_in_less_than: 0,
+        validate_exp: true,
+        validate_nbf: false,
+        validate_aud: true,
+        has_iss: false,
+        has_aud: false,
+        has_sub: false,
+    }
+}
+
+/// `FAILED` with no value.
+fn failed_num() -> NumClaim
+    ensures result.state == FAILED && result.value == 0
+{
+    NumClaim { state: FAILED, value: 0 }
+}
+
+pub fn numeric(data: &[u8], s: Span) -> Result<NumClaim, u8> {
+    let k = json_read::kind(&data, s);
+    if k == json_read::KIND_ARRAY || k == json_read::KIND_OBJECT {
+        let n = json_read::count(&data, s);
+        let c = match n {
+            Ok(c) => c,
+            Err(_) => {
+                return Err(jwt_alg::JSON);
+            }
+        };
+        if c == 0 {
+            return Ok(failed_num());
+        }
+        return Err(jwt_alg::JSON);
+    }
+    if k != json_read::KIND_NUMBER {
+        if k == json_read::KIND_INVALID {
+            return Err(jwt_alg::JSON);
+        }
+        return Ok(failed_num());
+    }
+    if s.start >= data.len() {
+        return Err(jwt_alg::JSON);
+    }
+    if data[s.start] == 45 {
+        return Ok(failed_num());
+    }
+    if !json_read::is_integer(&data, s) {
+        return Ok(failed_num());
+    }
+    let v = json_read::u64_value(&data, s);
+    match v {
+        Ok(n) => Ok(NumClaim { state: PARSED, value: n }),
+        Err(_) => Ok(failed_num()),
+    }
+}
+
+pub fn text(data: &[u8], s: Span) -> Result<TextClaim, u8> {
+    let k = json_read::kind(&data, s);
+    if k == json_read::KIND_ARRAY || k == json_read::KIND_OBJECT || k == json_read::KIND_INVALID {
+        return Err(jwt_alg::JSON);
+    }
+    if k == json_read::KIND_NULL {
+        return Ok(TextClaim { state: NOT_PRESENT, multiple: false, start: 0, end: 0 });
+    }
+    if k == json_read::KIND_STRING {
+        return Ok(TextClaim { state: PARSED, multiple: false, start: s.start, end: s.end });
+    }
+    Ok(TextClaim { state: FAILED, multiple: false, start: 0, end: 0 })
+}
+
+/// Whether every element of the array `s` is a string.
+fn all_strings(data: &[u8], s: Span) -> bool {
+    let mut at = s.start;
+    while at < s.end
+        invariant s.start <= at
+        decreases s.end - at
+    {
+        let e = json_read::entry(&data, s, at);
+        if e.status == json_read::ENTRY_END {
+            return true;
+        }
+        if e.status != json_read::ENTRY_ITEM {
+            return false;
+        }
+        if json_read::kind(&data, e.value) != json_read::KIND_STRING {
+            return false;
+        }
+        at = e.next;
+    }
+    true
+}
+
+pub fn text_or_set(data: &[u8], s: Span) -> TextClaim {
+    let k = json_read::kind(&data, s);
+    if k == json_read::KIND_NULL {
+        return TextClaim { state: NOT_PRESENT, multiple: false, start: 0, end: 0 };
+    }
+    if k == json_read::KIND_STRING {
+        return TextClaim { state: PARSED, multiple: false, start: s.start, end: s.end };
+    }
+    if k == json_read::KIND_ARRAY && all_strings(&data, s) {
+        return TextClaim { state: PARSED, multiple: true, start: s.start, end: s.end };
+    }
+    TextClaim { state: FAILED, multiple: false, start: 0, end: 0 }
+}
+
+/// A member of the claims object: absent, or present with its value span.
+fn member(data: &[u8], root: Span, name: &[u8]) -> Result<Span, u8>
+    ensures is_err(result) ==> result == Err(jwt_alg::JSON)
+{
+    let r = json_read::get(&data, root, &name);
+    match r {
+        Ok(v) => Ok(v),
+        Err(_) => Err(jwt_alg::JSON),
+    }
+}
+
+fn numeric_member(data: &[u8], root: Span, name: &[u8]) -> Result<NumClaim, u8>
+    ensures is_ok(result) ==> unwrap_spec(result).state <= 2
+    ensures is_err(result) ==> result == Err(jwt_alg::JSON)
+{
+    let got = member(&data, root, &name);
+    let v = match got {
+        Ok(v) => v,
+        Err(_) => {
+            return Err(jwt_alg::JSON);
+        }
+    };
+    if !json_read::present(v) {
+        return Ok(NumClaim { state: NOT_PRESENT, value: 0 });
+    }
+    numeric(&data, v)
+}
+
+fn text_member(data: &[u8], root: Span, name: &[u8]) -> Result<TextClaim, u8>
+    ensures is_ok(result) ==> unwrap_spec(result).state <= 2
+    ensures is_err(result) ==> result == Err(jwt_alg::JSON)
+{
+    let got = member(&data, root, &name);
+    let v = match got {
+        Ok(v) => v,
+        Err(_) => {
+            return Err(jwt_alg::JSON);
+        }
+    };
+    if !json_read::present(v) {
+        return Ok(TextClaim { state: NOT_PRESENT, multiple: false, start: 0, end: 0 });
+    }
+    text(&data, v)
+}
+
+fn set_member(data: &[u8], root: Span, name: &[u8]) -> Result<TextClaim, u8>
+    ensures is_ok(result) ==> unwrap_spec(result).state <= 2
+    ensures is_err(result) ==> result == Err(jwt_alg::JSON)
+{
+    let got = member(&data, root, &name);
+    let v = match got {
+        Ok(v) => v,
+        Err(_) => {
+            return Err(jwt_alg::JSON);
+        }
+    };
+    if !json_read::present(v) {
+        return Ok(TextClaim { state: NOT_PRESENT, multiple: false, start: 0, end: 0 });
+    }
+    Ok(text_or_set(&data, v))
+}
+
+/// Element `i` of the five-element sequence form.
+fn element(data: &[u8], root: Span, i: usize) -> Result<Span, u8>
+    ensures is_err(result) ==> result == Err(jwt_alg::JSON)
+{
+    let r = json_read::element(&data, root, i);
+    match r {
+        Ok(v) => Ok(v),
+        Err(_) => Err(jwt_alg::JSON),
+    }
+}
+
+fn numeric_at(data: &[u8], root: Span, i: usize) -> Result<NumClaim, u8>
+    ensures is_ok(result) ==> unwrap_spec(result).state <= 2
+    ensures is_err(result) ==> result == Err(jwt_alg::JSON)
+{
+    let got = element(&data, root, i);
+    let e = match got {
+        Ok(e) => e,
+        Err(_) => {
+            return Err(jwt_alg::JSON);
+        }
+    };
+    numeric(&data, e)
+}
+
+fn text_at(data: &[u8], root: Span, i: usize) -> Result<TextClaim, u8>
+    ensures is_ok(result) ==> unwrap_spec(result).state <= 2
+    ensures is_err(result) ==> result == Err(jwt_alg::JSON)
+{
+    let got = element(&data, root, i);
+    let e = match got {
+        Ok(e) => e,
+        Err(_) => {
+            return Err(jwt_alg::JSON);
+        }
+    };
+    text(&data, e)
+}
+
+fn set_at(data: &[u8], root: Span, i: usize) -> Result<TextClaim, u8>
+    ensures is_ok(result) ==> unwrap_spec(result).state <= 2
+    ensures is_err(result) ==> result == Err(jwt_alg::JSON)
+{
+    let got = element(&data, root, i);
+    let e = match got {
+        Ok(e) => e,
+        Err(_) => {
+            return Err(jwt_alg::JSON);
+        }
+    };
+    Ok(text_or_set(&data, e))
+}
+
+/// The view of the five claims read by `sequence_view` or `object_view`;
+/// `JSON` when a state is out of range (it never is: the readers' contracts
+/// bound them, and this check keeps the proof local).
+fn make_view(
+    exp_state: u8,
+    exp: u64,
+    nbf_state: u8,
+    nbf: u64,
+    sub_state: u8,
+    sub_start: usize,
+    sub_end: usize,
+    iss_state: u8,
+    iss_multiple: bool,
+    iss_start: usize,
+    iss_end: usize,
+    aud_state: u8,
+    aud_multiple: bool,
+    aud_start: usize,
+    aud_end: usize,
+) -> Result<ClaimsView, u8>
+    ensures is_ok(result) ==> unwrap_spec(result).exp_state <= 2 && unwrap_spec(result).nbf_state <= 2
+        && unwrap_spec(result).sub_state <= 2 && unwrap_spec(result).iss_state <= 2
+        && unwrap_spec(result).aud_state <= 2
+    ensures is_err(result) ==> result == Err(jwt_alg::JSON)
+{
+    if exp_state > 2 || nbf_state > 2 || sub_state > 2 || iss_state > 2 || aud_state > 2 {
+        return Err(jwt_alg::JSON);
+    }
+    Ok(ClaimsView {
+        exp_state: exp_state,
+        exp: exp,
+        nbf_state: nbf_state,
+        nbf: nbf,
+        sub_state: sub_state,
+        sub_start: sub_start,
+        sub_end: sub_end,
+        iss_state: iss_state,
+        iss_multiple: iss_multiple,
+        iss_start: iss_start,
+        iss_end: iss_end,
+        aud_state: aud_state,
+        aud_multiple: aud_multiple,
+        aud_start: aud_start,
+        aud_end: aud_end,
+    })
+}
+
+fn sequence_view(data: &[u8], root: Span) -> Result<ClaimsView, u8>
+    ensures is_ok(result) ==> unwrap_spec(result).exp_state <= 2 && unwrap_spec(result).nbf_state <= 2
+        && unwrap_spec(result).sub_state <= 2 && unwrap_spec(result).iss_state <= 2
+        && unwrap_spec(result).aud_state <= 2
+    ensures is_err(result) ==> result == Err(jwt_alg::JSON)
+{
+    let n = json_read::count(&data, root);
+    match n {
+        Ok(c) => {
+            if c != 5 {
+                return Err(jwt_alg::JSON);
+            }
+        }
+        Err(_) => {
+            return Err(jwt_alg::JSON);
+        }
+    }
+    let r0 = numeric_at(&data, root, 0);
+    let exp = match r0 {
+        Ok(c) => c,
+        Err(_) => {
+            return Err(jwt_alg::JSON);
+        }
+    };
+    let r1 = numeric_at(&data, root, 1);
+    let nbf = match r1 {
+        Ok(c) => c,
+        Err(_) => {
+            return Err(jwt_alg::JSON);
+        }
+    };
+    sequence_rest(&data, root, exp.state, exp.value, nbf.state, nbf.value)
+}
+
+fn sequence_rest(data: &[u8], root: Span, exp_state: u8, exp: u64, nbf_state: u8, nbf: u64) -> Result<ClaimsView, u8>
+    ensures is_ok(result) ==> unwrap_spec(result).exp_state <= 2 && unwrap_spec(result).nbf_state <= 2
+        && unwrap_spec(result).sub_state <= 2 && unwrap_spec(result).iss_state <= 2
+        && unwrap_spec(result).aud_state <= 2
+    ensures is_err(result) ==> result == Err(jwt_alg::JSON)
+{
+    let r2 = text_at(&data, root, 2);
+    let sub = match r2 {
+        Ok(c) => c,
+        Err(_) => {
+            return Err(jwt_alg::JSON);
+        }
+    };
+    sequence_sets(&data, root, exp_state, exp, nbf_state, nbf, sub.state, sub.start, sub.end)
+}
+
+fn sequence_sets(
+    data: &[u8],
+    root: Span,
+    exp_state: u8,
+    exp: u64,
+    nbf_state: u8,
+    nbf: u64,
+    sub_state: u8,
+    sub_start: usize,
+    sub_end: usize,
+) -> Result<ClaimsView, u8>
+    ensures is_ok(result) ==> unwrap_spec(result).exp_state <= 2 && unwrap_spec(result).nbf_state <= 2
+        && unwrap_spec(result).sub_state <= 2 && unwrap_spec(result).iss_state <= 2
+        && unwrap_spec(result).aud_state <= 2
+    ensures is_err(result) ==> result == Err(jwt_alg::JSON)
+{
+    let r3 = set_at(&data, root, 3);
+    let iss = match r3 {
+        Ok(c) => c,
+        Err(_) => {
+            return Err(jwt_alg::JSON);
+        }
+    };
+    let r4 = set_at(&data, root, 4);
+    let aud = match r4 {
+        Ok(c) => c,
+        Err(_) => {
+            return Err(jwt_alg::JSON);
+        }
+    };
+    make_view(
+        exp_state, exp, nbf_state, nbf, sub_state, sub_start, sub_end,
+        iss.state, iss.multiple, iss.start, iss.end, aud.state, aud.multiple, aud.start, aud.end,
+    )
+}
+
+fn object_view(data: &[u8], root: Span) -> Result<ClaimsView, u8>
+    ensures is_ok(result) ==> unwrap_spec(result).exp_state <= 2 && unwrap_spec(result).nbf_state <= 2
+        && unwrap_spec(result).sub_state <= 2 && unwrap_spec(result).iss_state <= 2
+        && unwrap_spec(result).aud_state <= 2
+    ensures is_err(result) ==> result == Err(jwt_alg::JSON)
+{
+    let r0 = numeric_member(&data, root, b"exp");
+    let exp = match r0 {
+        Ok(c) => c,
+        Err(_) => {
+            return Err(jwt_alg::JSON);
+        }
+    };
+    let r1 = numeric_member(&data, root, b"nbf");
+    let nbf = match r1 {
+        Ok(c) => c,
+        Err(_) => {
+            return Err(jwt_alg::JSON);
+        }
+    };
+    object_rest(&data, root, exp.state, exp.value, nbf.state, nbf.value)
+}
+
+fn object_rest(data: &[u8], root: Span, exp_state: u8, exp: u64, nbf_state: u8, nbf: u64) -> Result<ClaimsView, u8>
+    ensures is_ok(result) ==> unwrap_spec(result).exp_state <= 2 && unwrap_spec(result).nbf_state <= 2
+        && unwrap_spec(result).sub_state <= 2 && unwrap_spec(result).iss_state <= 2
+        && unwrap_spec(result).aud_state <= 2
+    ensures is_err(result) ==> result == Err(jwt_alg::JSON)
+{
+    let r2 = text_member(&data, root, b"sub");
+    let sub = match r2 {
+        Ok(c) => c,
+        Err(_) => {
+            return Err(jwt_alg::JSON);
+        }
+    };
+    object_sets(&data, root, exp_state, exp, nbf_state, nbf, sub.state, sub.start, sub.end)
+}
+
+fn object_sets(
+    data: &[u8],
+    root: Span,
+    exp_state: u8,
+    exp: u64,
+    nbf_state: u8,
+    nbf: u64,
+    sub_state: u8,
+    sub_start: usize,
+    sub_end: usize,
+) -> Result<ClaimsView, u8>
+    ensures is_ok(result) ==> unwrap_spec(result).exp_state <= 2 && unwrap_spec(result).nbf_state <= 2
+        && unwrap_spec(result).sub_state <= 2 && unwrap_spec(result).iss_state <= 2
+        && unwrap_spec(result).aud_state <= 2
+    ensures is_err(result) ==> result == Err(jwt_alg::JSON)
+{
+    let r3 = set_member(&data, root, b"iss");
+    let iss = match r3 {
+        Ok(c) => c,
+        Err(_) => {
+            return Err(jwt_alg::JSON);
+        }
+    };
+    let r4 = set_member(&data, root, b"aud");
+    let aud = match r4 {
+        Ok(c) => c,
+        Err(_) => {
+            return Err(jwt_alg::JSON);
+        }
+    };
+    make_view(
+        exp_state, exp, nbf_state, nbf, sub_state, sub_start, sub_end,
+        iss.state, iss.multiple, iss.start, iss.end, aud.state, aud.multiple, aud.start, aud.end,
+    )
+}
+
+pub fn claims_view(data: &[u8], root: Span) -> Result<ClaimsView, u8> {
+    let k = json_read::kind(&data, root);
+    if k == json_read::KIND_ARRAY {
+        return sequence_view(&data, root);
+    }
+    if k != json_read::KIND_OBJECT {
+        return Err(jwt_alg::JSON);
+    }
+    object_view(&data, root)
+}
+
+/// The time checks; `required_ok` is assumed.
+fn times(c: ClaimsView, v: Validation, now: u64) -> u8
+    ensures result == time_result(c, v, now)
+    ensures result == 0 && v.validate_exp ==> c.exp_state != FAILED
+    ensures result == 0 && v.validate_nbf ==> c.nbf_state != FAILED
+    ensures result == 0 && v.validate_exp && c.exp_state == PARSED
+        ==> c.exp >= v.reject_tokens_expiring_in_less_than
+            && c.exp - v.reject_tokens_expiring_in_less_than >= now -% v.leeway
+    ensures result == 0 && v.validate_nbf && c.nbf_state == PARSED ==> c.nbf <= now +% v.leeway
+{
+    if !(v.validate_exp || v.validate_nbf) {
+        return jwt_alg::OK;
+    }
+    if v.validate_exp && c.exp_state == FAILED {
+        return jwt_alg::INVALID_EXP_FORMAT;
+    }
+    if v.validate_nbf && c.nbf_state == FAILED {
+        return jwt_alg::INVALID_NBF_FORMAT;
+    }
+    if c.exp_state == PARSED && c.exp < v.reject_tokens_expiring_in_less_than {
+        return jwt_alg::INVALID_TOKEN;
+    }
+    if c.exp_state == PARSED && v.validate_exp
+        && c.exp - v.reject_tokens_expiring_in_less_than < now -% v.leeway
+    {
+        return jwt_alg::EXPIRED_SIGNATURE;
+    }
+    if c.nbf_state == PARSED && v.validate_nbf && c.nbf > now +% v.leeway {
+        return jwt_alg::IMMATURE_SIGNATURE;
+    }
+    jwt_alg::OK
+}
+
+/// The required-claims check.
+fn required(c: ClaimsView, v: Validation) -> bool
+    ensures result == required_ok(c, v)
+{
+    (!v.require_exp || c.exp_state == PARSED) && (!v.require_nbf || c.nbf_state == PARSED)
+        && (!v.require_sub || c.sub_state == PARSED) && (!v.require_iss || c.iss_state == PARSED)
+        && (!v.require_aud || c.aud_state == PARSED)
+}
+
+pub fn check_times(c: ClaimsView, v: Validation, now: u64) -> u8 {
+    if !required(c, v) {
+        return jwt_alg::MISSING_REQUIRED_CLAIM;
+    }
+    times(c, v, now)
+}
+
+pub fn in_set(data: &[u8], s: Span, set: &[u8]) -> bool {
+    if set.len() == 0 {
+        return false;
+    }
+    let mut start: usize = 0;
+    let mut i: usize = 0;
+    while i < set.len()
+        invariant start <= i && i <= set.len() && set.len() > 0
+        decreases set.len() - i
+    {
+        if set[i] == 0 {
+            if json_read::string_equals(&data, s, &set[start..i]) {
+                return true;
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    json_read::string_equals(&data, s, &set[start..set.len()])
+}
+
+pub fn intersects(data: &[u8], s: Span, set: &[u8]) -> bool {
+    if set.len() == 0 {
+        return false;
+    }
+    if json_read::kind(&data, s) != json_read::KIND_ARRAY {
+        return false;
+    }
+    let mut at = s.start;
+    while at < s.end
+        invariant s.start <= at && set.len() > 0
+        decreases s.end - at
+    {
+        let e = json_read::entry(&data, s, at);
+        if e.status != json_read::ENTRY_ITEM {
+            return false;
+        }
+        if in_set(&data, e.value, &set) {
+            return true;
+        }
+        at = e.next;
+    }
+    false
+}
+
+pub fn claim_matches(data: &[u8], state: u8, multiple: bool, s: Span, set: &[u8]) -> bool {
+    if state != PARSED {
+        return true;
+    }
+    if multiple {
+        return intersects(&data, s, &set);
+    }
+    in_set(&data, s, &set)
+}
+
+/// The checks after the times.
+fn rest(c: ClaimsView, v: Validation, sub_differs: bool, iss_ok: bool, aud_ok: bool) -> u8
+    ensures result == rest_result(c, v, sub_differs, iss_ok, aud_ok)
+    ensures result == 0 || result == jwt_alg::INVALID_ISSUER || result == jwt_alg::INVALID_AUDIENCE
+        || result == jwt_alg::INVALID_SUBJECT
+    ensures result == jwt_alg::INVALID_SUBJECT ==> v.has_sub && c.sub_state == PARSED && sub_differs
+    ensures result == jwt_alg::INVALID_ISSUER ==> v.has_iss && c.iss_state == PARSED && !iss_ok
+    ensures result == jwt_alg::INVALID_AUDIENCE ==> v.validate_aud && c.aud_state == PARSED && (!v.has_aud || !aud_ok)
+    ensures !(v.has_sub && c.sub_state == PARSED && sub_differs) && v.has_iss && c.iss_state == PARSED && !iss_ok
+        ==> result == jwt_alg::INVALID_ISSUER
+    ensures !(v.has_sub && c.sub_state == PARSED && sub_differs) && !(v.has_iss && c.iss_state == PARSED && !iss_ok)
+        && v.validate_aud && c.aud_state == PARSED && (!v.has_aud || !aud_ok) ==> result == jwt_alg::INVALID_AUDIENCE
+{
+    if v.has_sub && c.sub_state == PARSED && sub_differs {
+        return jwt_alg::INVALID_SUBJECT;
+    }
+    if v.has_iss && c.iss_state == PARSED && !iss_ok {
+        return jwt_alg::INVALID_ISSUER;
+    }
+    if !v.validate_aud {
+        return jwt_alg::OK;
+    }
+    if !v.has_aud && c.aud_state == PARSED {
+        return jwt_alg::INVALID_AUDIENCE;
+    }
+    if v.has_aud && c.aud_state == PARSED && !aud_ok {
+        return jwt_alg::INVALID_AUDIENCE;
+    }
+    jwt_alg::OK
+}
+
+pub fn decide(c: ClaimsView, v: Validation, now: u64, sub_differs: bool, iss_ok: bool, aud_ok: bool) -> u8 {
+    if !required(c, v) {
+        return jwt_alg::MISSING_REQUIRED_CLAIM;
+    }
+    let t = times(c, v, now);
+    if t != jwt_alg::OK {
+        return t;
+    }
+    rest(c, v, sub_differs, iss_ok, aud_ok)
+}
+
+pub fn validate(data: &[u8], c: ClaimsView, v: Validation, iss: &[u8], aud: &[u8], sub: &[u8], now: u64) -> u8 {
+    let mut sub_differs = false;
+    if v.has_sub && c.sub_state == PARSED {
+        sub_differs = !json_read::string_equals(&data, Span { start: c.sub_start, end: c.sub_end }, &sub);
+    }
+    let mut iss_ok = true;
+    if v.has_iss {
+        iss_ok = claim_matches(&data, c.iss_state, c.iss_multiple, Span { start: c.iss_start, end: c.iss_end }, &iss);
+    }
+    let mut aud_ok = true;
+    if v.has_aud {
+        aud_ok = claim_matches(&data, c.aud_state, c.aud_multiple, Span { start: c.aud_start, end: c.aud_end }, &aud);
+    }
+    decide(c, v, now, sub_differs, iss_ok, aud_ok)
+}
+
+pub fn check_claims(data: &[u8], v: Validation, iss: &[u8], aud: &[u8], sub: &[u8], now: u64) -> u8 {
+    let parsed = json_scan::parse(&data, json_scan::SERDE_DEPTH, data.len());
+    let root = match parsed {
+        Ok(r) => r,
+        Err(_) => {
+            return jwt_alg::JSON;
+        }
+    };
+    let viewed = claims_view(&data, root);
+    let c = match viewed {
+        Ok(c) => c,
+        Err(_) => {
+            return jwt_alg::JSON;
+        }
+    };
+    validate(&data, c, v, &iss, &aud, &sub, now)
+}

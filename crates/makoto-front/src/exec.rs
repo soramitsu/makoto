@@ -459,6 +459,8 @@ impl<'e, 'a> ItemCx<'e, 'a> {
             }
             ExprKind::Array(xs) => self.exec_array(xs, hint, span),
             ExprKind::Repeat { elem, len } => {
+                // The length is a constant expression even when the element never returns.
+                let n = self.env.eval_array_len(self.cx, len)?;
                 let et = match hint {
                     Some(Ty::Array(t, _)) => Some((**t).clone()),
                     _ => self.exec_synth(elem),
@@ -478,7 +480,6 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                     self.err(codes::BAD_TYPE_POSITION, elem.span, format!("array elements must be scalars, not `{ts}`"));
                     return Err(());
                 }
-                let n = self.env.eval_array_len(self.cx, len)?;
                 if n != 1 && !self.env.is_copy(&et) {
                     self.err(codes::BAD_TYPE_POSITION, elem.span, "a repeated array element must be Copy");
                     return Err(());
@@ -840,7 +841,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 Ok(Some(px))
             }
             ExprKind::Index { base, index } => {
-                let Some(px) = self.exec_place(base)? else { return Ok(None) };
+                let px = self.exec_place(base)?;
                 self.index_place(px, index, e.span)
             }
             _ => {
@@ -850,7 +851,12 @@ impl<'e, 'a> ItemCx<'e, 'a> {
         }
     }
 
-    pub(crate) fn index_place(&mut self, mut px: PlaceX, index: &ast::Expr, span: Span) -> R<Option<PlaceX>> {
+    fn index_place(&mut self, base: Option<PlaceX>, index: &ast::Expr, span: Span) -> R<Option<PlaceX>> {
+        // Like a binary operand, the index cannot silently disappear after a diverging base.
+        let Some(mut px) = base else {
+            self.dead(index.span);
+            return Err(());
+        };
         let et = match &px.ty {
             Ty::Array(t, _) | Ty::Slice(t) | Ty::Vec(t) => (**t).clone(),
             other => {
@@ -902,7 +908,7 @@ impl<'e, 'a> ItemCx<'e, 'a> {
                 Ok(Some(px))
             }
             ExprKind::Index { base, index } => {
-                let Some(px) = self.exec_place_or_temp(base)? else { return Ok(None) };
+                let px = self.exec_place_or_temp(base)?;
                 self.index_place(px, index, e.span)
             }
             ExprKind::Deref(base) if self.env.v02() => {

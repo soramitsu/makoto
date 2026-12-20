@@ -1,0 +1,580 @@
+// Bodies of the DEFLATE compressor and the gzip encoder.
+
+use flate_crc::crc32;
+
+const FIXED_CODE: [u16; 288] = [
+    12, 140, 76, 204, 44, 172, 108, 236, 28, 156, 92, 220, 60, 188, 124, 252,
+    2, 130, 66, 194, 34, 162, 98, 226, 18, 146, 82, 210, 50, 178, 114, 242,
+    10, 138, 74, 202, 42, 170, 106, 234, 26, 154, 90, 218, 58, 186, 122, 250,
+    6, 134, 70, 198, 38, 166, 102, 230, 22, 150, 86, 214, 54, 182, 118, 246,
+    14, 142, 78, 206, 46, 174, 110, 238, 30, 158, 94, 222, 62, 190, 126, 254,
+    1, 129, 65, 193, 33, 161, 97, 225, 17, 145, 81, 209, 49, 177, 113, 241,
+    9, 137, 73, 201, 41, 169, 105, 233, 25, 153, 89, 217, 57, 185, 121, 249,
+    5, 133, 69, 197, 37, 165, 101, 229, 21, 149, 85, 213, 53, 181, 117, 245,
+    13, 141, 77, 205, 45, 173, 109, 237, 29, 157, 93, 221, 61, 189, 125, 253,
+    19, 275, 147, 403, 83, 339, 211, 467, 51, 307, 179, 435, 115, 371, 243, 499,
+    11, 267, 139, 395, 75, 331, 203, 459, 43, 299, 171, 427, 107, 363, 235, 491,
+    27, 283, 155, 411, 91, 347, 219, 475, 59, 315, 187, 443, 123, 379, 251, 507,
+    7, 263, 135, 391, 71, 327, 199, 455, 39, 295, 167, 423, 103, 359, 231, 487,
+    23, 279, 151, 407, 87, 343, 215, 471, 55, 311, 183, 439, 119, 375, 247, 503,
+    15, 271, 143, 399, 79, 335, 207, 463, 47, 303, 175, 431, 111, 367, 239, 495,
+    31, 287, 159, 415, 95, 351, 223, 479, 63, 319, 191, 447, 127, 383, 255, 511,
+    0, 64, 32, 96, 16, 80, 48, 112, 8, 72, 40, 104, 24, 88, 56, 120,
+    4, 68, 36, 100, 20, 84, 52, 116, 3, 131, 67, 195, 35, 163, 99, 227,
+];
+const FIXED_BITS: [u8; 288] = [
+    8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+    8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+    8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+    8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+    8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+    8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+    9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9,
+    9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9,
+    9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9,
+    9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9,
+    9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 7, 7, 7, 7, 7, 7, 7, 7,
+    7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 8, 8, 8, 8, 8, 8, 8, 8,
+];
+const LENGTH_SYMBOL: [u8; 259] = [
+    0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 12, 12, 13,
+    13, 13, 13, 14, 14, 14, 14, 15, 15, 15, 15, 16, 16, 16, 16, 16, 16, 16, 16, 17, 17, 17, 17, 17,
+    17, 17, 17, 18, 18, 18, 18, 18, 18, 18, 18, 19, 19, 19, 19, 19, 19, 19, 19, 20, 20, 20, 20, 20,
+    20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21,
+    21, 21, 21, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 23, 23, 23, 23, 23,
+    23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24,
+    24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 25, 25, 25, 25, 25,
+    25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25,
+    25, 25, 25, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26,
+    26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27,
+    27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 28,
+];
+const LENGTH_BASE: [u16; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258,
+];
+const LENGTH_EXTRA: [u8; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+];
+const DIST_BASE: [u16; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129,
+    193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+];
+const DIST_EXTRA: [u8; 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
+];
+const DIST_SMALL: [u8; 256] = [
+    0, 1, 2, 3, 4, 4, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7, 8, 8, 8, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 9, 9,
+    10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11,
+    12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
+    13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13,
+    14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14,
+    14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14,
+    15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15,
+    15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15,
+];
+const DIST_LARGE: [u8; 256] = [
+    0, 0, 16, 17, 18, 18, 19, 19, 20, 20, 20, 20, 21, 21, 21, 21, 22, 22, 22, 22, 22, 22, 22, 22, 23, 23, 23, 23, 23, 23, 23, 23,
+    24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25,
+    26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26,
+    27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27,
+    28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28,
+    28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28,
+    29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29,
+    29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29,
+];
+const REVERSE5: [u8; 32] = [
+    0, 16, 8, 24, 4, 20, 12, 28, 2, 18, 10, 26, 6, 22, 14, 30, 1, 17, 9, 25, 5, 21, 13, 29, 3, 19, 11, 27, 7, 23, 15, 31,
+];
+
+// Largest output slice used internally (4 GiB): `compress_bound(MAX_INPUT)` is below it.
+const MAX_OUTPUT: usize = 4294967296;
+const HASH_MASK: usize = 32767;
+const WINDOW: usize = 32768;
+const PREV_BASE: usize = 32768;
+const MAX_MATCH: usize = 258;
+
+// A little-endian bit writer: `nacc` (< 8) pending bits in `acc`, `o` bytes written.
+#[derive(Copy)]
+struct Bits {
+    acc: u64,
+    nacc: u32,
+    o: usize,
+}
+
+#[derive(Copy)]
+struct Match {
+    len: usize,
+    dist: usize,
+}
+
+pub fn compress_bound(n: usize) -> usize {
+    n + 9 + (7 * n) / 65535
+}
+
+// Append the low `n` bits of `v`.
+fn put_bits(w: &mut Bits, out: &mut [u8], v: u32, n: u32)
+    requires w.nacc < 8 && n <= 32
+    requires 8 * w.o + w.nacc + n <= 8 * out.len()
+    ensures w.nacc < 8
+    ensures 8 * w.o + w.nacc == 8 * old(w).o + old(w).nacc + n
+{
+    w.acc = w.acc | ((v as u64) <<% w.nacc);
+    w.nacc = w.nacc + n;
+    while w.nacc >= 8
+        invariant 8 * w.o + w.nacc == 8 * old(w).o + old(w).nacc + n
+        invariant 8 * w.o + w.nacc <= 8 * out.len()
+        invariant w.nacc <= 39
+        decreases w.nacc
+    {
+        out[w.o] = (w.acc & 255) as u8;
+        w.acc = w.acc >> 8;
+        w.nacc = w.nacc - 8;
+        w.o = w.o + 1;
+    }
+}
+
+// Flush a partial byte.
+fn align(w: &mut Bits, out: &mut [u8])
+    requires w.nacc < 8
+    requires 8 * w.o + w.nacc <= 8 * out.len()
+    ensures w.nacc == 0
+    ensures 8 * w.o <= 8 * old(w).o + old(w).nacc + 8
+    ensures w.o <= out.len()
+{
+    if w.nacc > 0 {
+        out[w.o] = (w.acc & 255) as u8;
+        w.o = w.o + 1;
+        w.acc = 0;
+        w.nacc = 0;
+    }
+}
+
+// Emit `input[start..start + len]` as one stored block.
+fn stored_block(w: &mut Bits, out: &mut [u8], input: &[u8], start: usize, len: usize, last: bool)
+    requires start + len <= input.len() && len <= 65535
+    requires w.nacc < 8
+    requires 8 * w.o + w.nacc + 56 + 8 * len <= 8 * out.len()
+    ensures w.nacc == 0
+    ensures 8 * w.o <= 8 * old(w).o + old(w).nacc + 43 + 8 * len
+{
+    let mut header: u32 = 0;
+    if last {
+        header = 1;
+    }
+    put_bits(&mut w, &mut out, header, 3);
+    align(&mut w, &mut out);
+    let o: usize = w.o;
+    let l: u32 = len as u32;
+    let nl: u32 = 65535 - l;
+    out[o] = (l & 255) as u8;
+    out[o + 1] = ((l >> 8) & 255) as u8;
+    out[o + 2] = (nl & 255) as u8;
+    out[o + 3] = ((nl >> 8) & 255) as u8;
+    let mut k: usize = 0;
+    while k < len
+        invariant k <= len && o + 4 + len <= out.len()
+        decreases len - k
+    {
+        out[o + 4 + k] = input[start + k];
+        k += 1;
+    }
+    w.o = o + 4 + len;
+}
+
+fn get32(work: &[u8], index: usize) -> usize
+    requires 4 * index + 4 <= work.len()
+{
+    let at: usize = 4 * index;
+    (work[at] as usize) | ((work[at + 1] as usize) <<% 8) | ((work[at + 2] as usize) <<% 16)
+        | ((work[at + 3] as usize) <<% 24)
+}
+
+fn set32(work: &mut [u8], index: usize, v: usize)
+    requires 4 * index + 4 <= work.len()
+{
+    let at: usize = 4 * index;
+    work[at] = (v & 255) as u8;
+    work[at + 1] = ((v >> 8) & 255) as u8;
+    work[at + 2] = ((v >> 16) & 255) as u8;
+    work[at + 3] = ((v >> 24) & 255) as u8;
+}
+
+fn hash3(input: &[u8], i: usize) -> usize
+    requires i + 2 < input.len()
+    ensures result <= HASH_MASK
+{
+    let h: usize = ((input[i] as usize) <<% 10) ^ ((input[i + 1] as usize) <<% 5) ^ (input[i + 2] as usize);
+    h & HASH_MASK
+}
+
+// Record position `i` (stored as `i + 1`) at the head of its hash chain and return the
+// previous head.
+fn insert(input: &[u8], i: usize, work: &mut [u8]) -> usize
+    requires i + 2 < input.len() && input.len() <= MAX_INPUT
+    requires work.len() >= WORK_BYTES
+{
+    let h: usize = hash3(&input, i);
+    let head: usize = get32(&work, h);
+    set32(&mut work, PREV_BASE + (i & HASH_MASK), head);
+    set32(&mut work, h, i + 1);
+    head
+}
+
+// The longest earlier match for `input[i..end]` among at most `chain` hash-chain
+// candidates. Every candidate read from the workspace is checked before use.
+fn longest_match(input: &[u8], i: usize, end: usize, work: &mut [u8], chain: u32) -> Match
+    requires i < end && end <= input.len() && input.len() <= MAX_INPUT
+    requires work.len() >= WORK_BYTES
+    ensures result.len == 0 || (3 <= result.len && result.len <= end - i && result.len <= MAX_MATCH)
+    ensures result.len == 0 || (1 <= result.dist && result.dist <= i && result.dist <= WINDOW)
+{
+    if i + 2 >= input.len() {
+        return Match { len: 0, dist: 0 };
+    }
+    let first: usize = insert(&input, i, &mut work);
+    let room: usize = end - i;
+    let mut limit: usize = MAX_MATCH;
+    if room < MAX_MATCH {
+        limit = room;
+    }
+    if limit < 3 {
+        return Match { len: 0, dist: 0 };
+    }
+    let mut best: usize = 0;
+    let mut best_dist: usize = 0;
+    let mut cand: usize = first;
+    let mut steps: u32 = 0;
+    while steps < chain
+        invariant best < limit && limit <= end - i && limit <= MAX_MATCH
+        invariant best == 0 || (3 <= best && 1 <= best_dist && best_dist <= i && best_dist <= WINDOW)
+        decreases chain - steps
+    {
+        if cand == 0 {
+            break;
+        }
+        let c: usize = cand - 1;
+        if c >= i {
+            break;
+        }
+        if i - c > WINDOW {
+            break;
+        }
+        let mut worth: bool = true;
+        if best > 0 {
+            if input[c + best] != input[i + best] {
+                worth = false;
+            }
+        }
+        if worth {
+            let mut m: usize = 0;
+            while m < limit
+                invariant m <= limit && c < i && i + limit <= end && end <= input.len()
+                decreases limit - m
+            {
+                if input[c + m] != input[i + m] {
+                    break;
+                }
+                m += 1;
+            }
+            if m >= limit {
+                best = m;
+                best_dist = i - c;
+                break;
+            }
+            if m > best {
+                if m >= 3 {
+                    best = m;
+                    best_dist = i - c;
+                }
+            }
+        }
+        let next: usize = get32(&work, PREV_BASE + (c & HASH_MASK));
+        if next >= cand {
+            break;
+        }
+        cand = next;
+        steps += 1;
+    }
+    if best < 3 {
+        return Match { len: 0, dist: 0 };
+    }
+    Match { len: best, dist: best_dist }
+}
+
+// Emit literal or end-of-block `symbol` with the fixed code. False on a table anomaly.
+fn put_symbol(w: &mut Bits, out: &mut [u8], symbol: usize) -> bool
+    requires symbol < 288 && w.nacc < 8
+    requires 8 * w.o + w.nacc + 9 <= 8 * out.len()
+    ensures w.nacc < 8
+    ensures result ==> 8 * w.o + w.nacc <= 8 * old(w).o + old(w).nacc + 9
+{
+    let bits: u32 = FIXED_BITS[symbol] as u32;
+    if bits > 9 {
+        return false;
+    }
+    put_bits(&mut w, &mut out, FIXED_CODE[symbol] as u32, bits);
+    true
+}
+
+// Emit a length and distance pair with the fixed codes. False on a table anomaly.
+fn put_match(w: &mut Bits, out: &mut [u8], len: usize, dist: usize) -> bool
+    requires 3 <= len && len <= MAX_MATCH && 1 <= dist && dist <= WINDOW && w.nacc < 8
+    requires 8 * w.o + w.nacc + 31 <= 8 * out.len()
+    ensures w.nacc < 8
+    ensures result ==> 8 * w.o + w.nacc <= 8 * old(w).o + old(w).nacc + 31
+{
+    let li: usize = LENGTH_SYMBOL[len] as usize;
+    if li >= 29 {
+        return false;
+    }
+    let base: usize = LENGTH_BASE[li] as usize;
+    let extra: u32 = LENGTH_EXTRA[li] as u32;
+    let symbol: usize = 257 + li;
+    let bits: u32 = FIXED_BITS[symbol] as u32;
+    if base > len || extra > 5 || bits > 8 || len - base >= 32 {
+        return false;
+    }
+    let d: usize = dist - 1;
+    let mut di: usize = DIST_LARGE[(d >> 7) & 255] as usize;
+    if d < 256 {
+        di = DIST_SMALL[d] as usize;
+    }
+    if di >= 30 {
+        return false;
+    }
+    let dbase: usize = DIST_BASE[di] as usize;
+    let dextra: u32 = DIST_EXTRA[di] as u32;
+    if dbase > dist || dextra > 13 || dist - dbase >= 8192 {
+        return false;
+    }
+    let code: u32 = (FIXED_CODE[symbol] as u32) | (((len - base) as u32) <<% bits);
+    put_bits(&mut w, &mut out, code, bits + extra);
+    let dcode: u32 = (REVERSE5[di] as u32) | (((dist - dbase) as u32) <<% 5);
+    put_bits(&mut w, &mut out, dcode, 5 + dextra);
+    true
+}
+
+// Try to emit `input[start..start + len]` as one fixed-Huffman block that ends at or
+// before bit `limit`. False when it would not fit (or on any anomaly): the caller then
+// restores the writer and emits a stored block instead.
+fn fixed_block(w: &mut Bits, out: &mut [u8], input: &[u8], start: usize, len: usize, last: bool, work: &mut [u8], chain: u32, limit: usize) -> bool
+    requires start + len <= input.len() && input.len() <= MAX_INPUT
+    requires work.len() >= WORK_BYTES
+    requires out.len() <= MAX_OUTPUT
+    requires w.nacc < 8 && 8 * w.o + w.nacc <= 8 * out.len() && limit <= 8 * out.len()
+    ensures result ==> w.nacc < 8 && 8 * w.o + w.nacc <= limit
+{
+    if 8 * w.o + (w.nacc as usize) + 12 > limit {
+        return false;
+    }
+    let mut header: u32 = 2;
+    if last {
+        header = 3;
+    }
+    put_bits(&mut w, &mut out, header, 3);
+    let end: usize = start + len;
+    let mut i: usize = start;
+    while i < end
+        invariant start <= i && i <= end && end <= input.len()
+        invariant w.nacc < 8 && 8 * w.o + w.nacc + 9 <= limit && limit <= 8 * out.len()
+        decreases end - i
+    {
+        if 8 * w.o + (w.nacc as usize) + 40 > limit {
+            return false;
+        }
+        let m: Match = longest_match(&input, i, end, &mut work, chain);
+        if m.len >= 3 {
+            let ok: bool = put_match(&mut w, &mut out, m.len, m.dist);
+            if !ok {
+                return false;
+            }
+            let mut j: usize = i + 1;
+            let stop: usize = i + m.len;
+            while j < stop
+                invariant i < j && j <= stop && stop <= end
+                decreases stop - j
+            {
+                if j + 2 < input.len() {
+                    let _ = insert(&input, j, &mut work);
+                }
+                j += 1;
+            }
+            i = stop;
+        } else {
+            let ok: bool = put_symbol(&mut w, &mut out, input[i] as usize);
+            if !ok {
+                return false;
+            }
+            i += 1;
+        }
+    }
+    let ok: bool = put_symbol(&mut w, &mut out, 256);
+    if !ok {
+        return false;
+    }
+    true
+}
+
+// Encode one block at the current position: fixed Huffman if it ends no later than the
+// stored block would, else stored. A zero `chain` always stores.
+fn emit_block(w: &mut Bits, out: &mut [u8], input: &[u8], start: usize, len: usize, last: bool, work: &mut [u8], chain: u32)
+    requires start + len <= input.len() && input.len() <= MAX_INPUT && len <= 65535
+    requires work.len() >= WORK_BYTES
+    requires w.nacc < 8
+    requires out.len() <= MAX_OUTPUT
+    requires 8 * w.o + w.nacc + 56 + 8 * len <= 8 * out.len()
+    ensures w.nacc < 8
+    ensures 8 * w.o + w.nacc <= 8 * old(w).o + old(w).nacc + 56 + 8 * len
+{
+    let saved_acc: u64 = w.acc;
+    let saved_nacc: u32 = w.nacc;
+    let saved_o: usize = w.o;
+    let mut extra: usize = 2;
+    if w.nacc <= 5 {
+        extra = 1;
+    }
+    let limit: usize = 8 * (w.o + extra + 4 + len);
+    let mut ok: bool = false;
+    if chain > 0 {
+        ok = fixed_block(&mut w, &mut out, &input, start, len, last, &mut work, chain, limit);
+    }
+    if !ok {
+        w.acc = saved_acc;
+        w.nacc = saved_nacc;
+        w.o = saved_o;
+        stored_block(&mut w, &mut out, &input, start, len, last);
+    }
+}
+
+fn clear(work: &mut [u8])
+{
+    let mut i: usize = 0;
+    while i < work.len()
+        invariant i <= work.len()
+        decreases work.len() - i
+    {
+        work[i] = 0;
+        i += 1;
+    }
+}
+
+// Compress into `out`, which the caller has sized to the bound.
+fn deflate_into(input: &[u8], out: &mut [u8], work: &mut [u8], chain: u32) -> usize
+    requires input.len() <= MAX_INPUT && work.len() >= WORK_BYTES && out.len() <= MAX_OUTPUT
+    requires 65535 * out.len() >= 65542 * input.len() + 524280
+    ensures result <= out.len()
+    ensures 65535 * result <= 65542 * input.len() + 524280
+{
+    let n: usize = input.len();
+    clear(&mut work);
+    let mut w: Bits = Bits { acc: 0, nacc: 0, o: 0 };
+    let mut pos: usize = 0;
+    let mut blocks: usize = 0;
+    while n - pos > BLOCK
+        invariant pos <= n && 65535 * blocks == pos
+        invariant w.nacc < 8 && 8 * w.o + w.nacc <= 8 * pos + 56 * blocks
+        decreases n - pos
+    {
+        emit_block(&mut w, &mut out, &input, pos, BLOCK, false, &mut work, chain);
+        pos += BLOCK;
+        blocks += 1;
+    }
+    let rest: usize = n - pos;
+    emit_block(&mut w, &mut out, &input, pos, rest, true, &mut work, chain);
+    let mut o: usize = w.o;
+    if w.nacc > 0 {
+        out[o] = (w.acc & 255) as u8;
+        o += 1;
+    }
+    o
+}
+
+pub fn deflate(input: &[u8], out: &mut [u8], work: &mut [u8], chain: u32) -> Result<usize, i64> {
+    let n: usize = input.len();
+    if n > MAX_INPUT || work.len() < WORK_BYTES {
+        return Err(E_ARGS);
+    }
+    let bound: usize = compress_bound(n);
+    let mut cap: usize = out.len();
+    if out.len() >= bound {
+        cap = bound;
+    }
+    if 65535 * cap < 65542 * n + 524280 {
+        return Err(E_SPACE);
+    }
+    let written: usize = deflate_into(&input, &mut out[0..cap], &mut work, chain);
+    Ok(written)
+}
+
+pub fn gzip_bound(n: usize) -> usize {
+    compress_bound(n) + 18
+}
+
+fn put_le32(out: &mut [u8], at: usize, v: u32)
+    requires at + 4 <= out.len()
+{
+    out[at] = (v & 255) as u8;
+    out[at + 1] = ((v >> 8) & 255) as u8;
+    out[at + 2] = ((v >> 16) & 255) as u8;
+    out[at + 3] = ((v >> 24) & 255) as u8;
+}
+
+// Write the member into `out`, whose body room (`out.len() - 18`) the caller has sized to
+// the DEFLATE bound.
+fn gzip_into(input: &[u8], out: &mut [u8], work: &mut [u8], chain: u32) -> usize
+    requires input.len() <= MAX_INPUT && work.len() >= WORK_BYTES
+    requires out.len() >= 18 && out.len() - 18 <= MAX_OUTPUT
+    requires 65535 * (out.len() - 18) >= 65542 * input.len() + 524280
+    ensures result <= out.len()
+    ensures 65535 * result <= 65542 * input.len() + 1703910
+{
+    let n: usize = input.len();
+    let body_end: usize = out.len() - 8;
+    let body: usize = deflate_into(&input, &mut out[10..body_end], &mut work, chain);
+    out[0] = 31;
+    out[1] = 139;
+    out[2] = 8;
+    out[3] = 0;
+    out[4] = 0;
+    out[5] = 0;
+    out[6] = 0;
+    out[7] = 0;
+    out[8] = 4;
+    out[9] = 255;
+    let at: usize = 10 + body;
+    let crc: u32 = crc32(&input);
+    let size: u32 = (n & 4294967295) as u32;
+    put_le32(&mut out, at, crc);
+    put_le32(&mut out, at + 4, size);
+    at + 8
+}
+
+pub fn gzip(input: &[u8], out: &mut [u8], work: &mut [u8], chain: u32) -> Result<usize, i64> {
+    let n: usize = input.len();
+    if n > MAX_INPUT {
+        return Err(E_ARGS);
+    }
+    if work.len() < WORK_BYTES {
+        return Err(E_ARGS);
+    }
+    if out.len() < 18 {
+        return Err(E_SPACE);
+    }
+    let bound: usize = compress_bound(n);
+    let mut cap: usize = out.len() - 18;
+    if cap > bound {
+        cap = bound;
+    }
+    if 65535 * cap < 65542 * n + 524280 {
+        return Err(E_SPACE);
+    }
+    let written: usize = gzip_into(&input, &mut out[0..(cap + 18)], &mut work, chain);
+    Ok(written)
+}
+
+#[test]
+fn bound_covers_headers() {
+    let b = compress_bound(0);
+    let c = compress_bound(65535);
+    assert b >= 9 && c >= 65544;
+}

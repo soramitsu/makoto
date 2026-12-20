@@ -1,0 +1,271 @@
+// `web::Query<T>` and `web::Form<T>` decoding as the Niue services run it.
+//
+// Reference: serde_urlencoded 0.7.1 (`src/de.rs`) over form_urlencoded 1.2.3 (`parse`,
+// `decode`, `decode_utf8_lossy`), serde 1.0.229 / serde_core 1.0.229 (derive's `visit_map`
+// order, `de::Error::{unknown_field, unknown_variant, missing_field, duplicate_field}` and
+// `OneOf`), Rust 1.99.1 `str::parse` for integers and `bool`, and actix-web 4.15.0
+// `QueryPayloadError` / `UrlencodedError::Parse` for the text actix answers. NOTES.md quotes
+// the source line of every rule.
+//
+// A typed decode is the caller's own loop, in serde's order:
+//   for each `next_pair` (in input order):
+//     i = name_index(FIELDS, input, key span)
+//     unknown name: `deny_unknown_fields` -> unknown_field_message, else skip the pair
+//     name already seen -> duplicate_field_message (before the value is looked at)
+//     otherwise convert the value now (parse_unsigned / parse_signed / parse_bool /
+//       name_index over the variants / decode for strings); a failure ends the decode
+//   after the last pair: missing required fields in declaration order (first_missing)
+//     -> missing_field_message; `Option` fields are `None` when absent.
+// An `Option<T>` field present with an empty value is `Some("")` for strings and an error
+// for numbers ("cannot parse integer from empty string").
+//
+// Names (`names`) are one string: the field or variant names in declaration order separated
+// by single spaces, each non-empty ASCII without spaces (Rust identifiers and serde renames
+// are). Matching compares the decoded key with each name; for ASCII names that equals
+// serde's comparison of the `from_utf8_lossy` key.
+
+use url::Written;
+
+/// The largest input accepted. actix-http 3.18.12 closes a connection whose request head
+/// reaches 131,072 bytes (`h1/decoder.rs` `MAX_BUFFER_SIZE`), so no query actix hands to
+/// `web::Query` is longer, and `web::Form` bodies are limited to 16,384 bytes by default
+/// (`FormConfig`). The bound also bounds the pair count (at most `MAX_INPUT / 2 + 1`), and
+/// every decoded key and value (at most `3 * MAX_INPUT` bytes).
+pub const MAX_INPUT: usize = 131072;
+
+/// `next_pair` outcomes.
+pub const END: u8 = 0;
+pub const PAIR: u8 = 1;
+pub const TOO_LONG: u8 = 2;
+
+/// One `name=value` sequence: the encoded key is `input[key_start..key_end]`, the encoded
+/// value `input[value_start..value_end]`; the next call starts at `next`.
+#[derive(Copy)]
+pub struct Entry {
+    pub kind: u8,
+    pub key_start: usize,
+    pub key_end: usize,
+    pub value_start: usize,
+    pub value_end: usize,
+    pub next: usize,
+}
+
+pub const NO_ENTRY: Entry = Entry { kind: 0, key_start: 0, key_end: 0, value_start: 0, value_end: 0, next: 0 };
+pub const LONG_ENTRY: Entry = Entry { kind: 2, key_start: 0, key_end: 0, value_start: 0, value_end: 0, next: 0 };
+
+/// Scalar conversion errors, with the text `str::parse` gives (Rust 1.99.1
+/// `core/src/num/error.rs`, `core/src/str/error.rs`).
+pub const ERR_NONE: u8 = 0;
+/// "cannot parse integer from empty string"
+pub const ERR_EMPTY: u8 = 1;
+/// "invalid digit found in string"
+pub const ERR_INVALID_DIGIT: u8 = 2;
+/// "number too large to fit in target type"
+pub const ERR_TOO_LARGE: u8 = 3;
+/// "number too small to fit in target type"
+pub const ERR_TOO_SMALL: u8 = 4;
+/// "provided string was not `true` or `false`"
+pub const ERR_BOOL: u8 = 5;
+
+/// The result of an unsigned conversion: `value` when `error == ERR_NONE`.
+#[derive(Copy)]
+pub struct Unsigned {
+    pub error: u8,
+    pub value: u64,
+}
+
+/// The result of a signed conversion: `value` when `error == ERR_NONE`.
+#[derive(Copy)]
+pub struct Signed {
+    pub error: u8,
+    pub value: i64,
+}
+
+/// `parse_bool` results.
+pub const BOOL_FALSE: u8 = 0;
+pub const BOOL_TRUE: u8 = 1;
+pub const BOOL_ERROR: u8 = 2;
+
+/// How a message is framed:
+/// serde's text alone (`serde::de::value::Error` `Display`);
+pub const FRAME_SERDE: u8 = 0;
+/// `web::Query` (`QueryPayloadError::Deserialize`): "Query deserialize error: {}";
+pub const FRAME_QUERY: u8 = 1;
+/// `web::Form` (`UrlencodedError::Parse`): "Parse error: {}.".
+pub const FRAME_FORM: u8 = 2;
+
+/// No index (`first_missing` when nothing is missing).
+pub const NONE_MISSING: usize = 64;
+
+/// Spans returned by `next_pair` lie in order inside the input.
+pub spec fn entry_shape(e: Entry, at: int, len: int) -> bool {
+    at <= e.key_start && e.key_start <= e.key_end && e.key_end <= e.value_start
+        && e.value_start <= e.value_end && e.value_end <= e.next && e.next <= len && at < e.next
+}
+
+/// The next non-empty `&`-separated sequence from `at`, split at its first `=`
+/// (`form_urlencoded::parse`: `&` only, `;` is an ordinary byte; empty sequences are
+/// skipped; a sequence without `=` has an empty value). `END` when none is left; `TOO_LONG`
+/// when the input exceeds `MAX_INPUT` (the caller refuses the request).
+pub fn next_pair(input: &[u8], at: usize) -> Entry
+    ensures result.kind <= 2
+    ensures input.len() > MAX_INPUT ==> result == LONG_ENTRY
+    ensures input.len() <= MAX_INPUT ==> result.kind != TOO_LONG
+    ensures result.kind == PAIR ==> entry_shape(result, at as int, input.len() as int)
+    ensures result.kind == END ==> result == NO_ENTRY
+    ensures at >= input.len() ==> result.kind != PAIR;
+
+example next_pair(b"a=1&&b", 0) == Entry { kind: 1, key_start: 0, key_end: 1, value_start: 2, value_end: 3, next: 4 };
+example next_pair(b"a=1&&b", 4) == Entry { kind: 1, key_start: 5, key_end: 6, value_start: 6, value_end: 6, next: 6 };
+example next_pair(b"a=1&&b", 6) == NO_ENTRY;
+example next_pair(b"a", 5) != Entry { kind: 1, key_start: 0, key_end: 1, value_start: 1, value_end: 1, next: 1 };
+
+/// A key or value `input[start..end]` decoded as form_urlencoded does it (`+` is a space,
+/// `%XX` a byte, a `%` without two hex digits stays, then invalid UTF-8 replaced by U+FFFD
+/// as `String::from_utf8_lossy` does), written to `out[0..n]`. Refused when the span is out
+/// of range, longer than `MAX_INPUT`, or `out` is shorter than the decoded text (then
+/// before writing anything); `3 * (end - start)` bytes always suffice. (`url::form_decode` does the same but refuses
+/// spans over 4,096 bytes, while a query value can be up to `MAX_INPUT` long.)
+pub fn decode(input: &[u8], start: usize, end: usize, out: &mut [u8]) -> Written
+    ensures result.ok ==> start <= end && end <= input.len() && result.n <= out.len() && result.n <= 3 * (end - start)
+    ensures !result.ok ==> result.n == 0
+    ensures start <= end && end <= input.len() && end - start <= MAX_INPUT && out.len() >= 3 * (end - start) ==> result.ok;
+
+example decode(b"a+%41%zz", 0, 8, [0, 0, 0, 0, 0, 0] => [97, 32, 65, 37, 122, 122]) == Written { ok: true, n: 6 };
+example decode(b"a+%41", 0, 5, [0, 0] => [0, 0]) == Written { ok: false, n: 0 };
+example decode(b"a", 0, 1, b"...." => b"a...") != Written { ok: true, n: 4 };
+
+/// The number of names in a names string (spaces plus one; 0 for the empty string).
+pub fn name_count(names: &[u8]) -> usize
+    ensures result <= names.len()
+    ensures names.len() == 0 ==> result == 0;
+
+example name_count(b"cursor limit status") == 3;
+example name_count(b"") == 0;
+example name_count(b"a") != 2;
+
+/// The index of the name equal to the decoded `input[start..end]`, or `name_count(names)`
+/// (at most `names.len()`) when none is. An out-of-range span matches nothing.
+pub fn name_index(names: &[u8], input: &[u8], start: usize, end: usize) -> usize
+    ensures result <= names.len();
+
+example name_index(b"cursor limit status", b"limit=5", 0, 5) == 1;
+example name_index(b"cursor limit status", b"lim%69t=5", 0, 7) == 1;
+example name_index(b"cursor limit status", b"limits", 0, 6) == 3;
+example name_index(b"a", b"a", 0, 1) != 2;
+
+/// `str::parse::<T>()` of the decoded `input[start..end]` for an unsigned `T` whose `MAX` is
+/// `max` (255, 65535, 4294967295, or `u64::MAX` for `u64` and `usize`, which serde
+/// deserializes through `u64`): an optional `+`, then decimal digits; the first error in
+/// left-to-right order, a non-digit at a position before an overflow at that position.
+pub fn parse_unsigned(input: &[u8], start: usize, end: usize, max: u64) -> Unsigned
+    ensures result.error <= 3
+    ensures result.error == ERR_NONE ==> result.value <= max
+    ensures result.error != ERR_NONE ==> result.value == 0
+    ensures start >= end ==> result.error == ERR_EMPTY;
+
+example parse_unsigned(b"limit=50", 6, 8, 18446744073709551615) == Unsigned { error: 0, value: 50 };
+example parse_unsigned(b"%2B7", 0, 4, 255) == Unsigned { error: 0, value: 7 };
+example parse_unsigned(b"+7", 0, 2, 255) == Unsigned { error: 2, value: 0 };
+example parse_unsigned(b"256", 0, 3, 255) == Unsigned { error: 3, value: 0 };
+example parse_unsigned(b"", 0, 0, 255) == Unsigned { error: 1, value: 0 };
+example parse_unsigned(b"-0", 0, 2, 255) == Unsigned { error: 2, value: 0 };
+example parse_unsigned(b"", 0, 0, 255) != Unsigned { error: 0, value: 0 };
+
+/// `str::parse::<T>()` of the decoded `input[start..end]` for a signed `T` with range
+/// `min..=max` (`min < 0 < max`): an optional sign, then decimal digits.
+pub fn parse_signed(input: &[u8], start: usize, end: usize, min: i64, max: i64) -> Signed
+    requires min < 0 && max > 0
+    ensures result.error <= 4
+    ensures result.error == ERR_NONE ==> min <= result.value && result.value <= max
+    ensures result.error != ERR_NONE ==> result.value == 0
+    ensures start >= end ==> result.error == ERR_EMPTY;
+
+example parse_signed(b"%2D128", 0, 6, -128, 127) == Signed { error: 0, value: -128 };
+example parse_signed(b"%2D129", 0, 6, -128, 127) == Signed { error: 4, value: 0 };
+example parse_signed(b"%2D", 0, 3, -128, 127) == Signed { error: 2, value: 0 };
+example parse_signed(b"128", 0, 3, -128, 127) != Signed { error: 0, value: 128 };
+
+/// `str::parse::<bool>()` of the decoded `input[start..end]`: exactly `true` or `false`.
+pub fn parse_bool(input: &[u8], start: usize, end: usize) -> u8
+    ensures result <= 2;
+
+example parse_bool(b"true", 0, 4) == 1;
+example parse_bool(b"fals%65", 0, 7) == 0;
+example parse_bool(b"True", 0, 4) == 2;
+example parse_bool(b"true", 0, 4) != 3;
+
+/// The lowest field index set in `required` and not in `seen`, or `NONE_MISSING`.
+pub fn first_missing(seen: u64, required: u64) -> usize
+    ensures result <= 64;
+
+example first_missing(1, 3) == 1;
+example first_missing(3, 3) == 64;
+example first_missing(0, 4) == 2;
+example first_missing(0, 4) != 65;
+
+/// The text of a scalar error code (`ERR_*`, 1 to 5), framed.
+pub fn scalar_message(frame: u8, error: u8, out: &mut [u8]) -> Written
+    ensures result.ok ==> result.n <= out.len()
+    ensures !result.ok ==> result.n == 0;
+
+example scalar_message(1, 2, b"......................................................" => b"Query deserialize error: invalid digit found in string") == Written { ok: true, n: 54 };
+example scalar_message(2, 1, b"...................................................." => b"Parse error: cannot parse integer from empty string.") == Written { ok: true, n: 52 };
+example scalar_message(0, 9, b"." => b".") == Written { ok: false, n: 0 };
+example scalar_message(1, 2, b"." => b".") != Written { ok: true, n: 2 };
+
+
+/// `de::Error::unknown_field(key, FIELDS)` for the decoded key `input[start..end]`:
+/// "unknown field `{key}`, expected {one of names}" ("there are no fields" when the names
+/// string is empty), framed.
+pub fn unknown_field_message(frame: u8, input: &[u8], start: usize, end: usize, names: &[u8], out: &mut [u8]) -> Written
+    ensures result.ok ==> result.n <= out.len()
+    ensures !result.ok ==> result.n == 0;
+
+example unknown_field_message(0, b"x", 0, 1, b"a b", b"......................................" => b"unknown field `x`, expected `a` or `b`") == Written { ok: true, n: 38 };
+example unknown_field_message(0, b"x", 0, 1, b"", b"......................................" => b"unknown field `x`, there are no fields") == Written { ok: true, n: 38 };
+example unknown_field_message(0, b"x", 0, 1, b"a b", b"...." => b"....") != Written { ok: true, n: 5 };
+
+
+/// `de::Error::unknown_variant(value, VARIANTS)` for the decoded `input[start..end]`:
+/// "unknown variant `{value}`, expected {one of names}" ("there are no variants" when the
+/// names string is empty), framed.
+pub fn unknown_variant_message(frame: u8, input: &[u8], start: usize, end: usize, names: &[u8], out: &mut [u8]) -> Written
+    ensures result.ok ==> result.n <= out.len()
+    ensures !result.ok ==> result.n == 0;
+
+example unknown_variant_message(2, b"x", 0, 1, b"A B C", b"................................................................" => b"Parse error: unknown variant `x`, expected one of `A`, `B`, `C`.") == Written { ok: true, n: 64 };
+example unknown_variant_message(0, b"a+b", 0, 3, b"A", b"..................................." => b"unknown variant `a b`, expected `A`") == Written { ok: true, n: 35 };
+example unknown_variant_message(0, b"x", 0, 1, b"A", b"..." => b"...") != Written { ok: true, n: 4 };
+
+
+/// `de::Error::duplicate_field(name)`: "duplicate field `{name}`" for name `index` of
+/// `names`, framed. Refused when `index` is not a name.
+pub fn duplicate_field_message(frame: u8, names: &[u8], index: usize, out: &mut [u8]) -> Written
+    ensures result.ok ==> result.n <= out.len()
+    ensures !result.ok ==> result.n == 0;
+
+example duplicate_field_message(1, b"doc_id", 0, b"................................................." => b"Query deserialize error: duplicate field `doc_id`") == Written { ok: true, n: 49 };
+example duplicate_field_message(1, b"doc_id", 1, b"..." => b"...") == Written { ok: false, n: 0 };
+example duplicate_field_message(1, b"doc_id", 0, b"..." => b"...") != Written { ok: true, n: 4 };
+
+
+/// `de::Error::missing_field(name)`: "missing field `{name}`" for name `index` of `names`,
+/// framed. Refused when `index` is not a name.
+pub fn missing_field_message(frame: u8, names: &[u8], index: usize, out: &mut [u8]) -> Written
+    ensures result.ok ==> result.n <= out.len()
+    ensures !result.ok ==> result.n == 0;
+
+example missing_field_message(0, b"device_id client_app", 1, b".........................." => b"missing field `client_app`") == Written { ok: true, n: 26 };
+example missing_field_message(0, b"device_id client_app", 1, b"..." => b"...") != Written { ok: true, n: 4 };
+
+
+/// Any other deserializer text (`de::Error::custom`, e.g. chrono's `ParseError` text for a
+/// `DateTime<Utc>` field), framed.
+pub fn custom_message(frame: u8, text: &[u8], out: &mut [u8]) -> Written
+    ensures result.ok ==> result.n <= out.len()
+    ensures !result.ok ==> result.n == 0;
+
+example custom_message(2, b"premature end of input", b"...................................." => b"Parse error: premature end of input.") == Written { ok: true, n: 36 };
+example custom_message(2, b"premature end of input", b"..." => b"...") != Written { ok: true, n: 4 };
+

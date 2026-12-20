@@ -75,6 +75,18 @@ pub(super) fn prepare_contract_models(goal: &Goal, definitions: &DefinitionBodie
     Ok(Goal { binders: vec![], hyps: vec![], claim: Term::True })
 }
 
+/// The ordinary portfolio first tries the stronger statement that forgets
+/// these facts. Only this selector may use the full guarded call relation.
+pub(super) fn prepare_symbolic_models(
+    obligation: &ukehi::Obligation,
+    definitions: &DefinitionBodies,
+) -> R<Goal> {
+    if !obligation.has_symbolic_models() {
+        return Err("no symbolic contract application".into());
+    }
+    prepare(&obligation.goal, definitions)
+}
+
 pub(super) fn prepare_contract_cases(goal: &Goal, definitions: &DefinitionBodies) -> R<Goal> {
     if !definitions.contract_cases(goal) {
         return Err("finite contract cases do not establish the assertion".into());

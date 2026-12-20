@@ -154,7 +154,7 @@ def compiled(source):
         lib=tmp/"libraw_probe.rlib"
         cmd=["rustc","--edition=2021","--crate-type=rlib","--crate-name","raw_probe",str(src/"lib.rs"),
              "-L","dependency="+str(deps),"-o",str(lib)]
-        for name in ["makoto_base","makoto_core","makoto_validate","num_bigint","num_traits","serde","serde_json"]:
+        for name in ["makoto_base","makoto_core","makoto_validate","makoto_interp","num_bigint","num_traits","serde","serde_json"]:
             cmd.extend(["--extern",name+"="+str(libs[name])])
         subprocess.run(cmd,check=True,env={**os.environ,"CARGO_MANIFEST_DIR":str(GROUND.parent.parent)})
         exe=tmp/"observe"

@@ -58,6 +58,8 @@ pub(in crate::recipe) fn allowed_external(name: &[u8]) -> bool {
             | b"mk_rt_unlock"
             | b"mk_os_arg"
             | b"mk_os_env_get"
+            | b"mk_os_harden_process"
+            | b"mk_os_signal_wait"
             | b"mk_os_open"
             | b"mk_os_read"
             | b"mk_os_read_at"
@@ -70,6 +72,8 @@ pub(in crate::recipe) fn allowed_external(name: &[u8]) -> bool {
             | b"mk_os_unlink"
             | b"mk_os_dir_next"
             | b"mk_os_file_snapshot"
+            | b"mk_os_file_stat"
+            | b"mk_os_path_stat"
             | b"mk_os_steady_ms"
             | b"mk_os_unix_seconds"
             | b"mk_os_unix_ms"
@@ -84,6 +88,8 @@ pub(in crate::recipe) fn allowed_external(name: &[u8]) -> bool {
             | b"mk_os_send"
             | b"mk_os_shutdown"
             | b"mk_os_net_close"
+            | b"mk_os_tcp_nodelay"
+            | b"mk_os_unix_connect"
     )
 }
 
@@ -252,6 +258,10 @@ mod tests {
         assert!(!allowed_import(b"other.dll", b"CreateThread"));
         assert!(!allowed_import(b"KERNEL32.dll", b"CreateProcessW"));
         assert!(allowed_external(b"mk_rt_spawn"));
+        assert!(allowed_external(b"mk_os_file_stat") && allowed_external(b"mk_os_harden_process"));
+        assert!(allowed_external(b"mk_os_tcp_nodelay"));
+        assert!(allowed_external(b"mk_os_unix_connect") && allowed_external(b"mk_os_path_stat"));
+        assert!(allowed_external(b"mk_os_signal_wait"));
         assert!(!allowed_external(b"__imp_CreateThread"));
         assert!(!allowed_external(b"mk_os_tls_client"));
         assert_ne!(id(Target::Arm64Windows), id(Target::X86_64Windows));

@@ -1,0 +1,113 @@
+// Errors of the outbound HTTP client.
+//
+// An error says what failed (`kind`), in which phase of the exchange
+// (`phase`), the status that ended it (`status`: a negative host errno for
+// socket failures, a negative http1 or rq code for protocol and limit
+// failures, zero when this library decided without either), and whether any
+// byte of the request had been accepted by the host (`sent`; when false the
+// server cannot have seen any part of the request). An error never carries
+// a URL, a header value, a body byte or key material, so it can be logged.
+
+/// What failed.
+#[derive(Copy)]
+pub enum Kind {
+    /// The request or configuration was refused before any I/O: a bad
+    /// method, URL, header name or value, a TLS configuration that is not
+    /// complete, a closed or detached client.
+    Invalid,
+    /// The TCP connection could not be established (name resolution,
+    /// refused, unreachable).
+    Connect,
+    /// The TLS handshake or certificate verification failed (unknown CA,
+    /// wrong name, expired certificate), or the server ended the TLS session
+    /// with an alert after the handshake (TLS 1.3 reports a refused client
+    /// certificate at the first read).
+    Tls,
+    /// The exchange deadline passed.
+    Timeout,
+    /// The response broke HTTP/1.1 (head, framing, chunked coding, an
+    /// unexpected 101), or the connection ended before the response was
+    /// complete.
+    Protocol,
+    /// The response head, its field count or its body is larger than the
+    /// limit; the body is never truncated.
+    Limit,
+    /// The established connection failed (reset, broken pipe).
+    Io,
+    /// Too many redirects, or a Location this client cannot follow.
+    Redirect,
+    /// An allocation failed.
+    NoMemory,
+}
+
+/// Phases of an exchange.
+pub const P_NONE: u8 = 0;
+pub const P_CONNECT: u8 = 1;
+pub const P_TLS: u8 = 2;
+pub const P_WRITE: u8 = 3;
+pub const P_HEAD: u8 = 4;
+pub const P_BODY: u8 = 5;
+
+/// Status codes of this library (negative, below every http1 code).
+/// The connection ended before the response head or body was complete.
+pub const E_CLOSED: i64 = -90;
+/// Bytes arrived on an idle pooled connection, or after a complete response.
+pub const E_UNSOLICITED: i64 = -91;
+/// A 101 response to a request that asked for no upgrade, or more interim
+/// (1xx) responses than this client reads.
+pub const E_INTERIM: i64 = -92;
+/// More redirects than the client's limit.
+pub const E_TOO_MANY_REDIRECTS: i64 = -93;
+/// A Location that is not an absolute http/https URL, an absolute path or a
+/// network-path reference this client resolves, or one the URL parser refuses.
+pub const E_LOCATION: i64 = -94;
+/// A redirect to plain http from a client configured `https_only`.
+pub const E_SCHEME: i64 = -95;
+/// A header name the client derives itself or refuses (`host`,
+/// `content-length`, `transfer-encoding`, `connection` and the other
+/// hop-by-hop fields).
+pub const E_RESERVED_HEADER: i64 = -96;
+/// A request method that is not an HTTP token.
+pub const E_METHOD: i64 = -97;
+/// A URL the URL parser refuses.
+pub const E_URL: i64 = -98;
+/// A client detached from its shared state, or an incomplete TLS configuration.
+pub const E_CONFIG: i64 = -99;
+
+/// Why an exchange failed.
+#[derive(Copy)]
+pub struct RqError {
+    pub kind: Kind,
+    pub phase: u8,
+    pub status: i64,
+    pub sent: bool,
+}
+
+/// Darwin and Linux spell the host's "TLS protocol failure" status
+/// (`EPROTO`) as -100 and -71.
+pub const EPROTO_DARWIN: i64 = -100;
+pub const EPROTO_LINUX: i64 = -71;
+
+/// Classify a host failure `status` seen in `phase`. A failure after the
+/// deadline passed (`timed_out`) is a timeout; in the connect and TLS phases
+/// it is a connect or TLS failure; after the handshake, an `EPROTO` status on
+/// a TLS connection is the server's alert (TLS); anything else is I/O.
+pub fn host_failure(phase: u8, status: i64, timed_out: bool, tls: bool, sent: bool) -> RqError
+    ensures result.phase == phase && result.status == status && result.sent == sent
+    ensures timed_out ==> result.kind == Kind::Timeout
+    ensures !timed_out && phase == P_CONNECT ==> result.kind == Kind::Connect
+    ensures !timed_out && phase == P_TLS ==> result.kind == Kind::Tls
+    ensures !timed_out && phase != P_CONNECT && phase != P_TLS && tls
+        && (status == EPROTO_DARWIN || status == EPROTO_LINUX) ==> result.kind == Kind::Tls
+    ensures !timed_out && phase != P_CONNECT && phase != P_TLS && !tls ==> result.kind == Kind::Io;
+
+example host_failure(1, -61, false, false, false) admits RqError { kind: Kind::Connect, phase: 1, status: -61, sent: false };
+example host_failure(1, -61, true, false, false) forbids RqError { kind: Kind::Connect, phase: 1, status: -61, sent: false };
+
+/// An error decided by this library or by the http1 codec (no host status).
+pub fn codec_failure(kind: Kind, phase: u8, status: i64, sent: bool) -> RqError
+    ensures result.kind == kind && result.phase == phase && result.status == status
+        && result.sent == sent;
+
+example codec_failure(Kind::Limit, 5, -25, true) admits RqError { kind: Kind::Limit, phase: 5, status: -25, sent: true };
+example codec_failure(Kind::Limit, 5, -25, true) forbids RqError { kind: Kind::Protocol, phase: 5, status: -25, sent: true };

@@ -1,0 +1,82 @@
+// The redirect policy of reqwest 0.12.28 (`redirect::Policy::limited`, which
+// is the default with a limit of 10) as tower-http 0.6.11 `FollowRedirect`
+// applies it, in pure functions; `rq_client::send` drives them.
+//
+// - Followed statuses: 301, 302, 303, 307 and 308 with a Location field
+//   (follow_redirect/mod.rs:273-307). Without Location the 3xx response is
+//   returned.
+// - 301 and 302 turn POST into GET without a body; 303 turns every method
+//   but HEAD into GET, and drops the body in every case; 307 and 308 keep the
+//   method and the body. Dropping the body also drops the content-type,
+//   content-length, content-encoding and transfer-encoding fields
+//   (mod.rs:264-290).
+// - A hop to another host or port (host_str or port_or_known_default
+//   differ from the previous URL) drops authorization, cookie, cookie2,
+//   proxy-authorization and www-authenticate (reqwest redirect.rs:239-251).
+// - With the referer option (reqwest's default), each followed request
+//   carries `referer: <previous URL>` unless it goes from https to http
+//   (redirect.rs:303-313).
+// - The 11th redirect of a chain is an error (`previous.len() > max`,
+//   redirect.rs:135-140).
+
+use url::Url;
+use url::Error;
+
+/// Not a redirect this policy follows.
+pub const STOP: u8 = 0;
+/// Same method and body (307, 308; 301 and 302 for methods other than POST).
+pub const KEEP: u8 = 1;
+/// GET without a body or payload fields (301 and 302 after POST; 303).
+pub const TO_GET: u8 = 2;
+/// Same method (HEAD) without a body or payload fields (303 after HEAD).
+pub const NO_BODY: u8 = 3;
+
+/// What a redirect with `status` does to a request with `method`.
+pub fn action(status: u16, method: &[u8]) -> u8
+    ensures result <= 3
+    ensures !(status == 301 || status == 302 || status == 303 || status == 307 || status == 308)
+        ==> result == STOP
+    ensures (status == 307 || status == 308) ==> result == KEEP
+    ensures status == 303 ==> result == TO_GET || result == NO_BODY;
+
+example action(307, [80, 79, 83, 84]) admits KEEP;
+example action(200, [71, 69, 84]) forbids KEEP;
+
+/// Whether the two accepted URLs differ in host or in port (the port or the
+/// scheme's default), reqwest's cross-host test. URLs that are not valid
+/// for their buffers count as different hosts.
+pub fn cross_host(a: Url, sa: &[u8], b: Url, sb: &[u8]) -> bool
+    ensures !(a.ok && url::shape(a) && a.len <= sa.len()) || !(b.ok && url::shape(b) && b.len <= sb.len()) ==> result;
+
+example cross_host(url::FAILED, [], url::FAILED, []) admits true;
+example cross_host(url::FAILED, [], url::FAILED, []) forbids false;
+
+/// Resolve a Location value `loc` against the current URL `base`
+/// (serialized in `sb`) into `out`, using `tmp` (at least `sb.len() +
+/// loc.len()` bytes) for the joined reference. Accepted forms: an absolute
+/// `http`/`https` URL, a network-path reference `//host/path` (the current
+/// scheme), an absolute-path reference `/path?query` (the current origin).
+/// Every other form (relative paths, query-only and fragment-only
+/// references, other schemes) and every URL the strict parser refuses gives
+/// `url::FAILED`.
+pub fn resolve(sb: &[u8], base: Url, loc: &[u8], tmp: &mut [u8], out: &mut [u8]) -> Url
+    ensures result.ok ==> url::shape(result) && result.len <= out.len()
+    ensures loc.len() == 0 ==> !result.ok;
+
+example resolve([], url::FAILED, [], [] => [], [] => []) admits url::FAILED;
+example resolve([], url::FAILED, [], [] => [], [] => []) forbids Url {
+    ok: true, error: Error::NoError, scheme: 1, host_kind: 1, host_start: 7, host_end: 8, port: 0,
+    has_port: false, path_start: 8, path_end: 9, has_query: false, query_end: 9, has_fragment: false,
+    len: 9, v4: 0, v6_hi: 0, v6_lo: 0,
+};
+
+/// Copy the field lines of `fields` to `out`, leaving out the sensitive
+/// fields (`drop_sensitive`), the payload fields (`drop_payload`) and any
+/// referer (`drop_referer`). False, with `out` possibly extended by some
+/// lines, when memory runs out; the caller discards `out` then.
+pub fn filter(fields: &[u8], drop_sensitive: bool, drop_payload: bool, drop_referer: bool, out: &mut Vec<u8>) -> bool
+    uses alloc
+    ensures fields.len() == 0 ==> result;
+
+example filter([97, 58, 32, 98, 13, 10], true, true, true, [] => [97, 58, 32, 98, 13, 10]) admits true;
+example filter([], true, true, true, [] => []) forbids false;

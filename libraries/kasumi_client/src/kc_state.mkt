@@ -1,0 +1,288 @@
+// Bodies of niue-core's and kyc-vault's retry rules; contracts in `kc_state.spec.mkt`.
+
+use kc_check::fail;
+use kc_check::done;
+use kc_check::A_OK;
+use kc_check::A_RPC;
+use kc_check::A_INVALID;
+use kc_check::A_LOCAL;
+use kc_check::A_BUSY;
+use kc_check::A_UNKNOWN;
+use kc_check::A_CONFLICT;
+use kc_check::A_REJECTED;
+
+const NEVER: u64 = 18446744073709551615;
+const ROUNDS: u64 = 1000000;
+
+fn now() -> u64
+    uses time
+{
+    let mut clk: deadline::Clock = deadline::clock();
+    clk.now()
+}
+
+/// Eight random octets as a number (zero when the host refuses).
+fn random() -> u64
+    uses rand
+{
+    let mut b: [u8; 8] = [0u8; 8];
+    let r: i64 = os_random(&mut b, 8);
+    let mut v: u64 = 0;
+    let mut i: usize = 0;
+    while i < 8
+        invariant i <= 8
+        decreases 8 - i
+    {
+        v = (v % 72057594037927936) * 256 + (b[i] as u64);
+        i = i + 1;
+    }
+    v
+}
+
+/// niue-core `capacity_pause`: the jittered pause for `attempt`, or 0 when sleeping it
+/// would reach `deadline` (then the refusal is returned).
+fn pause(attempt: u64, deadline: u64) -> u64
+    uses time, rand
+{
+    let p: u64 = kc_check::pause_ms(attempt, random());
+    let t: u64 = now();
+    if deadline::after(t, p) < deadline {
+        return p;
+    }
+    0
+}
+
+fn sleep_ms(ms: u64)
+    uses time
+{
+    let until: u64 = deadline::after(now(), ms);
+    let r: Result<(), i64> = deadline::sleep_until(until);
+}
+
+fn has_pools(c: &Client) -> bool {
+    let w: bool = match c.writes { Some(_) => true, None => false };
+    let r: bool = match c.reads { Some(_) => true, None => false };
+    w && r
+}
+
+pub fn read_snapshot(c: &Client, request_json: &[u8], max_json: usize, out: &mut Vec<u8>) -> Answer {
+    let has: bool = match c.reads { Some(_) => true, None => false };
+    if !has {
+        return kc_rpc::read_snapshot(&c, &request_json, max_json, 0, &mut out);
+    }
+    let deadline: u64 = deadline::after(now(), DEADLINE_MS);
+    let mut attempt: u64 = 0;
+    let mut a: Answer = fail(A_BUSY, kc_check::G_DEADLINE_EXCEEDED, 0, false);
+    while attempt < ROUNDS
+        invariant kc_check::answer_ok(a)
+        decreases ROUNDS - attempt
+    {
+        a = kc_rpc::read_snapshot(&c, &request_json, max_json, deadline, &mut out);
+        if a.ok || !(kc_check::is_capacity(a, true) || kc_check::is_audit_capacity(a)) {
+            return a;
+        }
+        let p: u64 = pause(attempt, deadline);
+        if p == 0 {
+            return a;
+        }
+        sleep_ms(p);
+        attempt = attempt + 1;
+    }
+    a
+}
+
+pub fn query(c: &Client, request_json: &[u8], limit: u64, max_wire: usize, out: &mut Vec<u8>) -> Answer {
+    if limit == 0 || limit > 501 {
+        return fail(A_INVALID, kc_check::G_INTERNAL, 0, false);
+    }
+    let has: bool = match c.reads { Some(_) => true, None => false };
+    if !has {
+        return kc_rpc::query(&c, &request_json, limit, max_wire, 0, &mut out);
+    }
+    let deadline: u64 = deadline::after(now(), DEADLINE_MS);
+    let mut attempt: u64 = 0;
+    let mut a: Answer = fail(A_BUSY, kc_check::G_DEADLINE_EXCEEDED, 0, false);
+    while attempt < ROUNDS
+        invariant kc_check::answer_ok(a)
+        decreases ROUNDS - attempt
+    {
+        a = kc_rpc::query(&c, &request_json, limit, max_wire, deadline, &mut out);
+        if a.ok || !(kc_check::is_capacity(a, true) || kc_check::is_audit_capacity(a)) {
+            return a;
+        }
+        let p: u64 = pause(attempt, deadline);
+        if p == 0 {
+            return a;
+        }
+        sleep_ms(p);
+        attempt = attempt + 1;
+    }
+    a
+}
+
+pub fn admit_capacity(c: &Client, request_json: &[u8], tenant: &[u8], digest: &[u8], out: &mut Vec<u8>) -> Answer {
+    let has: bool = match c.writes { Some(_) => true, None => false };
+    if !has {
+        return kc_rpc::admit_capacity(&c, &request_json, &tenant, &digest, 0, &mut out);
+    }
+    let deadline: u64 = deadline::after(now(), DEADLINE_MS);
+    let mut attempt: u64 = 0;
+    let mut a: Answer = fail(A_BUSY, kc_check::G_DEADLINE_EXCEEDED, 0, false);
+    while attempt < ROUNDS
+        invariant kc_check::answer_ok(a)
+        decreases ROUNDS - attempt
+    {
+        a = kc_rpc::admit_capacity(&c, &request_json, &tenant, &digest, deadline, &mut out);
+        if !a.ok && a.kind == A_RPC && a.grpc == kc_check::G_DEADLINE_EXCEEDED {
+            // `timeout_at(deadline, ...)` ran out: InvalidResponse.
+            return fail(A_INVALID, kc_check::G_INTERNAL, 0, a.sent);
+        }
+        if a.ok || !kc_check::is_capacity(a, false) {
+            return a;
+        }
+        let p: u64 = pause(attempt, deadline);
+        if p == 0 {
+            return a;
+        }
+        sleep_ms(p);
+        attempt = attempt + 1;
+    }
+    a
+}
+
+pub fn lookup_receipt(c: &Client, o: &Original, deadline: u64, out: &mut Vec<u8>) -> Answer {
+    let has: bool = match c.reads { Some(_) => true, None => false };
+    if !has {
+        return kc_rpc::receipt(&c, &o.idempotency_key, &o.tenant, &o.incarnation, &o.principal,
+            &o.digest, &o.targets, deadline, &mut out);
+    }
+    let mut attempt: u64 = 0;
+    let mut a: Answer = fail(A_BUSY, kc_check::G_DEADLINE_EXCEEDED, 0, false);
+    while attempt < ROUNDS
+        invariant kc_check::answer_ok(a)
+        decreases ROUNDS - attempt
+    {
+        if now() >= deadline {
+            // No time left for an RPC slot: Busy.
+            return fail(A_BUSY, kc_check::G_DEADLINE_EXCEEDED, 0, false);
+        }
+        a = kc_rpc::receipt(&c, &o.idempotency_key, &o.tenant, &o.incarnation, &o.principal,
+            &o.digest, &o.targets, deadline, &mut out);
+        if a.ok || !(kc_check::is_capacity(a, false) || kc_check::is_audit_capacity(a)) {
+            return a;
+        }
+        let p: u64 = pause(attempt, deadline);
+        if p == 0 {
+            return a;
+        }
+        sleep_ms(p);
+        attempt = attempt + 1;
+    }
+    a
+}
+
+/// Whether a successful receipt answer carries a retained receipt.
+fn retained(r: Answer) -> bool {
+    r.ok && (r.revision != 0 || r.db != 0)
+}
+
+/// niue-core `receipt_settlement` of a retained receipt `r`.
+fn settle(r: Answer) -> Answer
+    ensures kc_check::answer_ok(result)
+{
+    if r.db == 0 {
+        return done(r.revision, r.count, 0, 0);
+    }
+    if r.db == kc_check::E_CONFLICT {
+        return fail(A_CONFLICT, 0, kc_check::E_CONFLICT, true);
+    }
+    let db: u8 = if r.db <= 16 { r.db } else { 0 };
+    fail(A_REJECTED, 0, db, true)
+}
+
+fn unknown_outcome() -> Answer
+    ensures kc_check::answer_ok(result)
+{
+    fail(A_UNKNOWN, kc_check::G_UNKNOWN, kc_check::E_UNKNOWN_OUTCOME, true)
+}
+
+/// `OfferEnd::Ambiguous`: only a receipt lookup within 5 s may settle the original.
+fn ambiguous(c: &Client, o: &Original, out: &mut Vec<u8>) -> Answer
+    uses alloc, thread, time, rand
+    ensures kc_check::answer_ok(result)
+{
+    let r: Answer = lookup_receipt(&c, &o, deadline::after(now(), DEADLINE_MS), &mut out);
+    if retained(r) {
+        return settle(r);
+    }
+    unknown_outcome()
+}
+
+pub fn mutate(c: &Client, batch_json: &[u8], o: &Original, out: &mut Vec<u8>) -> Answer {
+    if !has_pools(&c) {
+        return fail(A_BUSY, kc_check::G_UNAVAILABLE, 0, false);
+    }
+    let deadline: u64 = deadline::after(now(), MUTATION_DEADLINE_MS);
+    let mut probe_at: u64 = deadline::earliest(deadline::after(now(), PROBE_EVERY_MS), deadline);
+    let mut sent: bool = false;
+    let mut attempt: u64 = 0;
+    while attempt < ROUNDS
+        decreases ROUNDS - attempt
+    {
+        let a: Answer = kc_rpc::mutate(&c, &batch_json, &o.targets, deadline, &mut out);
+        if a.ok {
+            return a;
+        }
+        if a.kind == A_BUSY {
+            // Unsent: no slot before the deadline.
+            if !sent {
+                return fail(A_BUSY, a.grpc, 0, false);
+            }
+            return ambiguous(&c, &o, &mut out);
+        }
+        if a.kind == A_LOCAL && !sent {
+            // Refused before sending (a bad batch or targets): nothing can have applied.
+            return a;
+        }
+        if !kc_check::is_capacity(a, false) {
+            // Failed or Deadline: never sent again.
+            return ambiguous(&c, &o, &mut out);
+        }
+        sent = true;
+        let t: u64 = now();
+        if t >= probe_at && t < deadline {
+            let pd: u64 = deadline::earliest(deadline, deadline::after(t, DEADLINE_MS));
+            let r: Answer = lookup_receipt(&c, &o, pd, &mut out);
+            if retained(r) {
+                return settle(r);
+            }
+            probe_at = deadline::earliest(deadline::after(now(), PROBE_EVERY_MS), deadline);
+        }
+        let p: u64 = pause(attempt, deadline);
+        if p == 0 {
+            return ambiguous(&c, &o, &mut out);
+        }
+        sleep_ms(p);
+        attempt = attempt + 1;
+    }
+    ambiguous(&c, &o, &mut out)
+}
+
+pub fn mutate_conditional(c: &Client, batch_json: &[u8], o: &Original, out: &mut Vec<u8>) -> Answer {
+    if !has_pools(&c) {
+        return fail(A_RPC, kc_check::G_UNAVAILABLE, 0, false);
+    }
+    let a: Answer = kc_rpc::mutate(&c, &batch_json, &o.targets, NEVER, &mut out);
+    if a.ok {
+        return a;
+    }
+    let r: Answer = kc_rpc::receipt(&c, &o.idempotency_key, &o.tenant, &o.incarnation, &o.principal,
+        &o.digest, &o.targets, deadline::after(now(), DEADLINE_MS), &mut out);
+    if r.ok && r.db == 0 && r.revision != 0 {
+        return done(r.revision, r.count, 0, 0);
+    }
+    if r.ok && r.db == kc_check::E_CONFLICT {
+        return fail(A_CONFLICT, 0, kc_check::E_CONFLICT, true);
+    }
+    fail(A_RPC, kc_check::G_UNAVAILABLE, 0, true)
+}

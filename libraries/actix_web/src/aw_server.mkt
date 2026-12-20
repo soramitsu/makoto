@@ -1,0 +1,236 @@
+pub fn new(bound: u64) -> Option<Server> {
+    if bound == 0 {
+        return None;
+    }
+    let made: Result<semaphore::Semaphore, wait::WaitError> = semaphore::new(bound);
+    let sem: semaphore::Semaphore = match made {
+        Ok(s) => s,
+        Err(_) => {
+            return None;
+        }
+    };
+    let inner: ServerInner = ServerInner {
+        sem: sem,
+        bound: bound,
+        stop: atomic_new(0u8),
+        accepted: atomic_new(0u64),
+        served: atomic_new(0u64),
+        lost: atomic_new(0u64),
+    };
+    match shared_try_new(inner) {
+        Some(s) => Some(Server { inner: Some(s) }),
+        None => None,
+    }
+}
+
+fn in_stopped(i: &ServerInner) -> bool
+    uses thread
+{
+    let v: u8 = atomic_load(&i.stop);
+    v != 0
+}
+
+fn in_stop(i: &ServerInner)
+    uses thread
+{
+    atomic_store(&i.stop, 1u8);
+}
+
+fn in_admit(i: &ServerInner, deadline_ms: u64) -> Result<semaphore::Permit, u8>
+    uses alloc, thread, time
+    ensures match result { Ok(_) => true, Err(e) => e == ADMIT_CLOSED || e == ADMIT_WAIT }
+{
+    if in_stopped(&i) {
+        return Err(ADMIT_WAIT);
+    }
+    let got: Result<semaphore::Permit, wait::WaitError> = i.sem.acquire(1, deadline_ms);
+    match got {
+        Ok(p) => Ok(p),
+        Err(e) => {
+            if e.kind == wait::CLOSED {
+                Err(ADMIT_CLOSED)
+            } else {
+                Err(ADMIT_WAIT)
+            }
+        }
+    }
+}
+
+fn in_live(i: &ServerInner) -> u64
+    uses thread
+{
+    let free: u64 = i.sem.available();
+    if free > i.bound { 0 } else { i.bound - free }
+}
+
+fn in_bound(i: &ServerInner) -> u64 {
+    i.bound
+}
+
+fn in_count(c: &Atomic<u64>) -> u64
+    uses thread
+{
+    let v: u64 = atomic_load(&c);
+    v
+}
+
+fn in_bump(c: &Atomic<u64>)
+    uses thread
+{
+    let before: u64 = atomic_fetch_add_wrap(&c, 1u64);
+}
+
+fn in_shutdown(i: &ServerInner, deadline_ms: u64) -> bool
+    uses alloc, thread, time
+{
+    in_stop(&i);
+    let got: Result<semaphore::Permit, wait::WaitError> = i.sem.acquire(i.bound, deadline_ms);
+    match got {
+        Ok(p) => {
+            let units: u64 = p.release();
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn in_accepted(i: &ServerInner) -> u64 uses thread { in_count(&i.accepted) }
+fn in_served(i: &ServerInner) -> u64 uses thread { in_count(&i.served) }
+fn in_lost(i: &ServerInner) -> u64 uses thread { in_count(&i.lost) }
+fn in_note_accepted(i: &ServerInner) uses thread { in_bump(&i.accepted); }
+fn in_note_served(i: &ServerInner) uses thread { in_bump(&i.served); }
+fn in_note_lost(i: &ServerInner) uses thread { in_bump(&i.lost); }
+
+impl Server {
+    pub fn clone(&self) -> Option<Server> {
+        match self.inner {
+            Some(s) => Some(Server { inner: Some(shared_clone(&s)) }),
+            None => None,
+        }
+    }
+
+    pub fn admit(&self, deadline_ms: u64) -> Result<semaphore::Permit, u8> {
+        match self.inner {
+            Some(s) => in_admit(&*s, deadline_ms),
+            None => Err(ADMIT_CLOSED),
+        }
+    }
+
+    pub fn stop(&self) {
+        match self.inner {
+            Some(s) => in_stop(&*s),
+            None => {}
+        }
+    }
+
+    pub fn stopped(&self) -> bool {
+        match self.inner {
+            Some(s) => in_stopped(&*s),
+            None => true,
+        }
+    }
+
+    pub fn live(&self) -> u64 {
+        match self.inner {
+            Some(s) => in_live(&*s),
+            None => 0,
+        }
+    }
+
+    pub fn bound(&self) -> u64 {
+        match self.inner {
+            Some(s) => in_bound(&*s),
+            None => 0,
+        }
+    }
+
+    pub fn note_accepted(&self) {
+        match self.inner {
+            Some(s) => in_note_accepted(&*s),
+            None => {}
+        }
+    }
+
+    pub fn note_served(&self) {
+        match self.inner {
+            Some(s) => in_note_served(&*s),
+            None => {}
+        }
+    }
+
+    pub fn note_lost(&self) {
+        match self.inner {
+            Some(s) => in_note_lost(&*s),
+            None => {}
+        }
+    }
+
+    pub fn accepted(&self) -> u64 {
+        match self.inner {
+            Some(s) => in_accepted(&*s),
+            None => 0,
+        }
+    }
+
+    pub fn served(&self) -> u64 {
+        match self.inner {
+            Some(s) => in_served(&*s),
+            None => 0,
+        }
+    }
+
+    pub fn lost(&self) -> u64 {
+        match self.inner {
+            Some(s) => in_lost(&*s),
+            None => 0,
+        }
+    }
+
+    pub fn shutdown(&self, deadline_ms: u64) -> bool {
+        match self.inner {
+            Some(s) => in_shutdown(&*s, deadline_ms),
+            None => false,
+        }
+    }
+}
+
+pub fn bind(host: &[u8], port: u16, backlog: u32) -> Result<Listener, i64> {
+    let r: Result<socket::TcpListener, socket::NetError> = socket::listen(&host, port, backlog);
+    match r {
+        Ok(l) => Ok(Listener { io: Some(l) }),
+        Err(e) => {
+            let st: i64 = e.status;
+            if st < 0 { Err(st) } else { Err(-1) }
+        }
+    }
+}
+
+impl Listener {
+    pub fn port(&self) -> i64 {
+        match self.io {
+            Some(l) => {
+                let r: Result<u16, socket::NetError> = l.local_port();
+                match r {
+                    Ok(p) => p as i64,
+                    Err(_) => -1,
+                }
+            }
+            None => -1,
+        }
+    }
+
+    pub fn accept(&self, deadline_ms: u64) -> Result<socket::TcpStream, socket::NetError> {
+        match self.io {
+            Some(l) => l.accept(deadline_ms),
+            None => Err(socket::NetError { kind: 4, status: -9 }),
+        }
+    }
+
+    pub fn close(self) -> i64 {
+        let Listener { io } = self;
+        match io {
+            Some(l) => l.close(),
+            None => -9,
+        }
+    }
+}

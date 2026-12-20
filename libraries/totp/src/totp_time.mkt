@@ -1,0 +1,72 @@
+// TOTP: bodies. Contracts are in totp_time.spec.mkt.
+
+pub fn step(now: u64, t0: u64) -> u64 {
+    if now < t0 {
+        return 0;
+    }
+    (now - t0) / 30
+}
+
+pub fn totp(key: &[u8], now: u64, digits: u32) -> u32 {
+    totp_hotp::hotp(&key, step(now, 0), digits)
+}
+
+pub fn window(key: &[u8], counter: u64, before: u64, after: u64, code: u32, digits: u32) -> Result<u64, u8> {
+    let mut first: u64 = 0;
+    if counter >= before {
+        first = counter - before;
+    }
+    let mut last: u64 = 18446744073709551615;
+    if counter <= 18446744073709551615 - after {
+        last = counter + after;
+    }
+    let mut c = first;
+    while c <= last
+        invariant first <= c && (first as int) >= (counter as int) - (before as int)
+        invariant (last as int) <= (counter as int) + (after as int)
+        decreases (last as int) + 1 - (c as int)
+    {
+        let candidate = totp_hotp::hotp(&key, c, digits);
+        if totp_hotp::code_equal(candidate, code) {
+            return Ok(c);
+        }
+        if c == last {
+            return Err(0);
+        }
+        c += 1;
+    }
+    Err(0)
+}
+
+pub fn totp_with(alg: u8, key: &[u8], now: u64, digits: u32) -> u32 {
+    totp_hotp::hotp_with(alg, &key, step(now, 0), digits)
+}
+
+pub fn candidate_allowed(counter: u64, i: u64, has_last: bool, last: u64) -> bool {
+    if counter + i == 0 {
+        return false;
+    }
+    let s: u64 = counter + i - 1;
+    !has_last || s > last
+}
+
+pub fn verify_backend(key: &[u8], counter: u64, has_last: bool, last: u64, code: u32) -> Result<u64, u8> {
+    let mut i: u64 = 0;
+    while i < 3
+        invariant i <= 3 && key.len() <= totp_hotp::MAX_KEY && counter < 9223372036854775807
+        invariant i >= 1 ==> !backend_hit(key@, counter, 0, has_last, last, code)
+        invariant i >= 2 ==> !backend_hit(key@, counter, 1, has_last, last, code)
+        invariant i >= 3 ==> !backend_hit(key@, counter, 2, has_last, last, code)
+        decreases 3 - i
+    {
+        if candidate_allowed(counter, i, has_last, last) {
+            let s: u64 = counter + i - 1;
+            let candidate = totp_hotp::hotp(&key, s, 6);
+            if totp_hotp::code_equal(candidate, code) {
+                return Ok(s);
+            }
+        }
+        i += 1;
+    }
+    Err(NO_MATCH)
+}

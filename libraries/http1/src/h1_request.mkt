@@ -1,0 +1,120 @@
+fn tchar(b: u8) -> bool
+    ensures result == is_tchar(b)
+{
+    TCHAR[b as usize] == 1
+}
+
+fn target_byte(b: u8) -> bool
+    ensures result == is_target_byte(b)
+{
+    TARGET_BYTE[b as usize] == 1
+}
+
+fn digit(b: u8) -> bool
+    ensures result == (48 <= b && b <= 57)
+{
+    b >= 48 && b <= 57
+}
+
+/// Validate the complete request line `data[s..c)` and record its spans in `head`.
+fn request_line(data: &[u8], s: usize, c: usize, head: &mut [usize]) -> i64
+    requires s < c && c <= data.len() && head.len() >= 6
+    ensures head.len() == old(head).len()
+    ensures result == 0 || result == E_METHOD || result == E_TARGET || result == E_VERSION
+        || result == E_VERSION_UNSUPPORTED
+    ensures result == 0 ==> s == head[0] && head[0] < head[1] && head[1] < head[2]
+        && head[2] < head[3] && head[3] + 9 == c && head[4] <= 1
+{
+    let mut m: usize = s;
+    while m < c && tchar(data[m])
+        invariant s <= m && m <= c
+        decreases c - m
+    {
+        m += 1;
+    }
+    if m == s || m == c || data[m] != 32 {
+        return E_METHOD;
+    }
+    let t: usize = m + 1;
+    let mut u: usize = t;
+    while u < c && target_byte(data[u])
+        invariant t <= u && u <= c
+        decreases c - u
+    {
+        u += 1;
+    }
+    if u == t || u == c || data[u] != 32 {
+        return E_TARGET;
+    }
+    let v: usize = u + 1;
+    if c - v != 8 {
+        return E_VERSION;
+    }
+    if data[v] != 72 || data[v + 1] != 84 || data[v + 2] != 84 || data[v + 3] != 80
+        || data[v + 4] != 47 || !digit(data[v + 5]) || data[v + 6] != 46
+        || !digit(data[v + 7])
+    {
+        return E_VERSION;
+    }
+    if data[v + 5] != 49 || (data[v + 7] != 48 && data[v + 7] != 49) {
+        return E_VERSION_UNSUPPORTED;
+    }
+    head[0] = s;
+    head[1] = m;
+    head[2] = t;
+    head[3] = u;
+    head[4] = if data[v + 7] == 49 { 1 } else { 0 };
+    0
+}
+
+pub fn parse_request_head(
+    data: &[u8],
+    max_head: u32,
+    max_line: u32,
+    max_fields: u32,
+    head: &mut [usize],
+    fields: &mut [usize],
+) -> i64 {
+    if head.len() < HEAD_SLOTS {
+        return E_ARGS;
+    }
+    let lim: usize = max_head as usize;
+    let end: usize = if data.len() < lim { data.len() } else { lim };
+    let more: i64 = if data.len() < lim { 0 } else { E_HEAD_TOO_LARGE };
+    let mut p: usize = 0;
+    let mut c: usize = 0;
+    let mut found: bool = false;
+    while p < end && !found
+        invariant p <= end && end <= data.len() && end <= lim && end <= MAX_SCAN
+        invariant found ==> p <= c && c + 2 <= end && c - p >= 1
+        invariant head.len() == old(head).len() && fields.len() == old(fields).len()
+        decreases end - p + (if found { 0 } else { 1 })
+    {
+        let r: i64 = line_end(&data, p, end, max_line);
+        if r == SCAN_MORE {
+            return more;
+        }
+        if r < 0 {
+            return r;
+        }
+        let e: usize = r as usize;
+        if e > p {
+            c = e;
+            found = true;
+        } else {
+            p = e + 2;
+        }
+    }
+    if !found {
+        return more;
+    }
+    let l: i64 = request_line(&data, p, c, &mut head);
+    if l != 0 {
+        return l;
+    }
+    let f: i64 = parse_fields(&data, c + 2, end, max_line, max_fields, &mut fields, &mut head[5..6]);
+    if f == SCAN_MORE {
+        return more;
+    }
+    f
+}

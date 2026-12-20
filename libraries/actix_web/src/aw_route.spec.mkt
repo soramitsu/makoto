@@ -1,0 +1,90 @@
+// Static routing in the way actix-web 4.15 routes the Niue services.
+//
+// A route table is one constant byte string, one route per line:
+//
+//     GET /healthz 1
+//     POST /v1/auth/session 3
+//     @POST /v1/redemptions/{operation_id}/maker 8
+//
+// `METHOD SP PATTERN SP ID`, separated by any number of spaces, lines by LF;
+// empty lines and leading spaces are ignored. METHOD is a token compared byte
+// for byte (case-sensitive, as `http::Method`). PATTERN starts with `/`; each
+// `{name}` part captures one non-empty run of bytes up to the next `/`
+// (actix-router's default `[^/]+`); every other byte matches itself, so a
+// trailing slash is significant. ID is a decimal route id in 1..=65535.
+//
+// Two registration kinds, with actix's outcomes:
+// - `METHOD PATTERN ID` is `App::route`/`Scope::route(path, web::method())`:
+//   the method guard sits on the resource, so a request whose path matches
+//   but whose method does not falls through to later lines and, if nothing
+//   matches, to the default 404 (actix-web `app.rs`, `scope.rs`
+//   `Resource::new(path).add_guards(route.take_guards())`).
+// - `@METHOD PATTERN ID` is `web::resource(path).route(web::method())`: the
+//   resource owns the path, so a request whose path matches is decided by
+//   this line and the consecutive `@` lines with the identical pattern: the
+//   first with the request's method gives its id, otherwise 405 with `Allow`
+//   (actix-web `resource.rs`, default service).
+//
+// Paths are matched after actix-router's requoting (`url.rs`
+// `Quoter::new(b"", b"%/+")`): `%XX` escapes are decoded except those that
+// decode to `%`, `/` or `+`, and malformed escapes stay as they are.
+
+/// No line matches: actix's default service, 404 with an empty body.
+pub const NOT_FOUND: i64 = 0;
+/// A `@` resource matches the path but not the method: 405 with `Allow`.
+pub const METHOD_NOT_ALLOWED: i64 = -1;
+/// The table has a malformed line, or a pattern is malformed or has more
+/// captures than `caps` holds. Test a table once with `check_table`.
+pub const TABLE_ERROR: i64 = -15;
+
+/// Percent-decode the path `data[s..e)` into `out` as actix-router's default
+/// quoter does: each `%HH` (hex digits of either case) becomes its byte
+/// unless that byte is `%`, `/` or `+`; every other byte, including a `%`
+/// not followed by two hex digits, is copied. Returns the decoded length, or
+/// -1 for a span outside `data` or an `out` that is too short. A decoded
+/// byte at or above 0x80 is kept as it is (actix then replaces invalid UTF-8
+/// with U+FFFD; see NOTES.md).
+pub fn requote(data: &[u8], s: usize, e: usize, out: &mut [u8]) -> i64
+    ensures out.len() == old(out).len()
+    ensures result >= -1
+    ensures result >= 0 ==> s <= e && e <= data.len() && result <= e - s && result <= out.len()
+    ensures s > e || e > data.len() ==> result == -1;
+
+example requote([47, 37, 54, 49], 0, 4, [0, 0, 0, 0] => [47, 97, 0, 0]) == 2;
+example requote([47, 37, 54, 49], 0, 5, [0, 0, 0, 0] => [0, 0, 0, 0]) != 2;
+
+/// Route the request method `method` and requoted path `path` through
+/// `table`. Returns the route id (1..=65535) of the deciding line,
+/// `NOT_FOUND`, `METHOD_NOT_ALLOWED` or `TABLE_ERROR`. On a route id the
+/// captures of its pattern are `caps[2k..2k+2)` (spans of `path`) and
+/// `count[0]` is their number.
+pub fn route(table: &[u8], method: &[u8], path: &[u8], caps: &mut [usize], count: &mut [usize]) -> i64
+    ensures caps.len() == old(caps).len() && count.len() == old(count).len()
+    ensures result == NOT_FOUND || result == METHOD_NOT_ALLOWED || result == TABLE_ERROR
+        || (1 <= result && result <= 65535)
+    ensures result >= 1 ==> count.len() >= 1 && 2 * count[0] <= caps.len()
+    ensures table.len() == 0 ==> result == NOT_FOUND;
+
+example route([], [71, 69, 84], [47], [] => [], [0] => [0]) == 0;
+example route([], [71, 69, 84], [47], [] => [], [0] => [0]) != 1;
+
+/// The `Allow` value actix sends with a 405 for this request: the methods of
+/// every line whose pattern matches `path`, in table order, up to and
+/// including the deciding `@` group, joined by `, ` (actix-web
+/// `guard::RegisteredMethods`, `header::Allow`). Returns its length in
+/// `out`, or -1 when `out` is too short or the table is malformed.
+pub fn allowed(table: &[u8], path: &[u8], out: &mut [u8]) -> i64
+    ensures out.len() == old(out).len()
+    ensures result >= -1 && result <= out.len()
+    ensures table.len() == 0 ==> result == 0;
+
+example allowed([], [47], [0] => [0]) == 0;
+example allowed([], [47], [0] => [0]) != 1;
+
+/// Whether every line of `table` is well formed (methods, patterns, ids).
+/// Patterns are checked by matching each against itself.
+pub fn check_table(table: &[u8]) -> bool
+    ensures table.len() == 0 ==> result;
+
+example check_table([]) == true;
+example check_table([]) != false;

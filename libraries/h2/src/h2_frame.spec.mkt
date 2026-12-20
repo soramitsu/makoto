@@ -1,0 +1,303 @@
+// HTTP/2 frame layer (RFC 9113 §4 and §6): the 9-byte frame header, the payload layouts a
+// client reads, and writers for every frame a client sends. Every function is total and
+// works on caller buffers; a decoder reads only inside the slice and window it is given.
+
+/// Frame types (RFC 9113 §6).
+pub const DATA: u8 = 0;
+pub const HEADERS: u8 = 1;
+pub const PRIORITY: u8 = 2;
+pub const RST_STREAM: u8 = 3;
+pub const SETTINGS: u8 = 4;
+pub const PUSH_PROMISE: u8 = 5;
+pub const PING: u8 = 6;
+pub const GOAWAY: u8 = 7;
+pub const WINDOW_UPDATE: u8 = 8;
+pub const CONTINUATION: u8 = 9;
+
+/// Frame flags.
+pub const END_STREAM: u8 = 1;
+pub const ACK: u8 = 1;
+pub const END_HEADERS: u8 = 4;
+pub const PADDED: u8 = 8;
+pub const PRIORITY_FLAG: u8 = 32;
+
+/// Error codes (RFC 9113 §7).
+pub const NO_ERROR: u32 = 0;
+pub const PROTOCOL_ERROR: u32 = 1;
+pub const INTERNAL_ERROR: u32 = 2;
+pub const FLOW_CONTROL_ERROR: u32 = 3;
+pub const SETTINGS_TIMEOUT: u32 = 4;
+pub const STREAM_CLOSED: u32 = 5;
+pub const FRAME_SIZE_ERROR: u32 = 6;
+pub const REFUSED_STREAM: u32 = 7;
+pub const CANCEL: u32 = 8;
+pub const COMPRESSION_ERROR: u32 = 9;
+pub const CONNECT_ERROR: u32 = 10;
+pub const ENHANCE_YOUR_CALM: u32 = 11;
+pub const INADEQUATE_SECURITY: u32 = 12;
+pub const HTTP_1_1_REQUIRED: u32 = 13;
+
+/// Settings identifiers (RFC 9113 §6.5.2).
+pub const SETTINGS_HEADER_TABLE_SIZE: u32 = 1;
+pub const SETTINGS_ENABLE_PUSH: u32 = 2;
+pub const SETTINGS_MAX_CONCURRENT_STREAMS: u32 = 3;
+pub const SETTINGS_INITIAL_WINDOW_SIZE: u32 = 4;
+pub const SETTINGS_MAX_FRAME_SIZE: u32 = 5;
+pub const SETTINGS_MAX_HEADER_LIST_SIZE: u32 = 6;
+
+/// Sizes fixed by the protocol.
+pub const HEAD_LEN: usize = 9;
+pub const DEFAULT_MAX_FRAME: u32 = 16384;
+pub const MAX_FRAME_LIMIT: u32 = 16777215;
+pub const MAX_STREAM_ID: u32 = 2147483647;
+
+/// The client connection preface (RFC 9113 §3.4).
+pub const PREFACE: [u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+/// A decoded frame header. The reserved bit of the stream identifier is dropped on receipt.
+#[derive(Copy)]
+pub struct Head {
+    pub length: u32,
+    pub kind: u8,
+    pub flags: u8,
+    pub stream: u32,
+}
+
+/// Where the content of a DATA or HEADERS payload lies after padding and priority fields
+/// are removed. `code` is the RFC 9113 error code when `ok` is false. `dep` is the stream
+/// dependency of a HEADERS frame with the PRIORITY flag, and zero otherwise.
+#[derive(Copy)]
+pub struct Body {
+    pub ok: bool,
+    pub code: u32,
+    pub start: usize,
+    pub end: usize,
+    pub dep: u32,
+}
+
+/// Big-endian readings of buffer bytes.
+pub spec fn be16_of(b: Seq<u8>, at: int) -> int
+    requires 0 <= at && at + 2 <= b.len()
+{
+    b[at] * 256 + b[at + 1]
+}
+
+pub spec fn be24_of(b: Seq<u8>, at: int) -> int
+    requires 0 <= at && at + 3 <= b.len()
+{
+    b[at] * 65536 + b[at + 1] * 256 + b[at + 2]
+}
+
+pub spec fn be32_of(b: Seq<u8>, at: int) -> int
+    requires 0 <= at && at + 4 <= b.len()
+{
+    b[at] * 16777216 + b[at + 1] * 65536 + b[at + 2] * 256 + b[at + 3]
+}
+
+/// A 31-bit stream identifier or window increment: the top bit is reserved and ignored.
+pub spec fn be31_of(b: Seq<u8>, at: int) -> int
+    requires 0 <= at && at + 4 <= b.len()
+{
+    (b[at] % 128) * 16777216 + b[at + 1] * 65536 + b[at + 2] * 256 + b[at + 3]
+}
+
+/// `n` bytes fit in `buf` from `at`.
+pub spec fn room(len: int, at: int, n: int) -> bool {
+    at <= len && n <= len - at
+}
+
+/// Reads the two big-endian bytes at `at`.
+pub fn be16(buf: &[u8], at: usize) -> u32
+    requires room(buf.len(), at as int, 2)
+    ensures result == be16_of(buf@, at as int);
+
+/// Reads the four big-endian bytes at `at`.
+pub fn be32(buf: &[u8], at: usize) -> u32
+    requires room(buf.len(), at as int, 4)
+    ensures result == be32_of(buf@, at as int);
+
+/// Reads a 31-bit value at `at`, ignoring the reserved top bit.
+pub fn be31(buf: &[u8], at: usize) -> u32
+    requires room(buf.len(), at as int, 4)
+    ensures result == be31_of(buf@, at as int)
+    ensures result <= 2147483647;
+
+/// Writes `v` as four big-endian bytes at `at`. Returns false, changing nothing, when the
+/// four bytes do not fit.
+pub fn put_be32(out: &mut [u8], at: usize, v: u32) -> bool
+    ensures out.len() == old(out).len()
+    ensures result == room(out.len(), at as int, 4)
+    ensures result ==> be32_of(out@, at as int) == v
+    ensures !result ==> out@ == old(out)@;
+
+/// Decodes the frame header at `at`, or `None` when fewer than nine bytes remain.
+pub fn read_head(buf: &[u8], at: usize) -> Option<Head>
+    ensures match result {
+        None => !room(buf.len(), at as int, 9),
+        Some(h) => room(buf.len(), at as int, 9)
+            && h.length == be24_of(buf@, at as int)
+            && h.kind == buf[at + 3]
+            && h.flags == buf[at + 4]
+            && h.stream == be31_of(buf@, at as int + 5),
+    };
+
+/// Writes the frame header `h` at `at`. Returns false, changing nothing, when the header
+/// does not fit or a field is out of range for the wire format.
+pub fn write_head(out: &mut [u8], at: usize, h: Head) -> bool
+    ensures out.len() == old(out).len()
+    ensures result == (room(out.len(), at as int, 9) && h.length <= 16777215 && h.stream <= 2147483647)
+    ensures result ==> be24_of(out@, at as int) == h.length && out[at + 3] == h.kind && out[at + 4] == h.flags
+    ensures !result ==> out@ == old(out)@;
+
+/// The content of the DATA payload `buf[start..end)`: padding is removed when the PADDED
+/// flag is set. Padding as long as the payload or longer is a PROTOCOL_ERROR.
+pub fn data_body(buf: &[u8], start: usize, end: usize, flags: u8) -> Body
+    requires start <= end && end <= buf.len()
+    ensures result.ok ==> start <= result.start && result.start <= result.end && result.end <= end
+    ensures result.ok ==> result.dep == 0
+    ensures !result.ok ==> result.code == PROTOCOL_ERROR
+    ensures (flags & PADDED) == 0 ==> result.ok && result.start == start && result.end == end;
+
+/// The header block fragment of the HEADERS payload `buf[start..end)`: padding and the
+/// priority fields are removed. A payload too short for its fields is a FRAME_SIZE_ERROR,
+/// and padding longer than what remains is a PROTOCOL_ERROR.
+pub fn headers_body(buf: &[u8], start: usize, end: usize, flags: u8) -> Body
+    requires start <= end && end <= buf.len()
+    ensures result.ok ==> start <= result.start && result.start <= result.end && result.end <= end
+    ensures !result.ok ==> result.code == PROTOCOL_ERROR || result.code == FRAME_SIZE_ERROR
+    ensures (flags & PADDED) == 0 && (flags & PRIORITY_FLAG) == 0
+        ==> result.ok && result.start == start && result.end == end && result.dep == 0;
+
+/// Writes a frame with an empty payload (a SETTINGS acknowledgement, an empty DATA or
+/// CONTINUATION frame). Returns the bytes written, 9, or 0 when nothing was written.
+pub fn write_empty(out: &mut [u8], at: usize, kind: u8, flags: u8, stream: u32) -> usize
+    ensures out.len() == old(out).len()
+    ensures result == 0 || result == 9
+    ensures result == 9 <==> (room(out.len(), at as int, 9) && stream <= 2147483647)
+    ensures result == 0 ==> out@ == old(out)@;
+
+/// Writes a PING frame carrying `payload`. Returns 17, or 0 when nothing was written.
+pub fn write_ping(out: &mut [u8], at: usize, ack: bool, payload: [u8; 8]) -> usize
+    ensures out.len() == old(out).len()
+    ensures result == 0 || result == 17
+    ensures result == 17 <==> room(out.len(), at as int, 17)
+    ensures result == 0 ==> out@ == old(out)@;
+
+/// Writes a WINDOW_UPDATE frame. The increment must be in 1..=2^31-1. Returns 13, or 0
+/// when nothing was written.
+pub fn write_window_update(out: &mut [u8], at: usize, stream: u32, increment: u32) -> usize
+    ensures out.len() == old(out).len()
+    ensures result == 0 || result == 13
+    ensures result == 13
+        <==> (room(out.len(), at as int, 13) && stream <= 2147483647 && 1 <= increment
+            && increment <= 2147483647)
+    ensures result == 0 ==> out@ == old(out)@;
+
+/// Writes an RST_STREAM frame. Returns 13, or 0 when nothing was written.
+pub fn write_rst(out: &mut [u8], at: usize, stream: u32, code: u32) -> usize
+    ensures out.len() == old(out).len()
+    ensures result == 0 || result == 13
+    ensures result == 13 <==> (room(out.len(), at as int, 13) && 1 <= stream && stream <= 2147483647)
+    ensures result == 0 ==> out@ == old(out)@;
+
+/// Writes a GOAWAY frame without debug data. Returns 17, or 0 when nothing was written.
+pub fn write_goaway(out: &mut [u8], at: usize, last: u32, code: u32) -> usize
+    ensures out.len() == old(out).len()
+    ensures result == 0 || result == 17
+    ensures result == 17 <==> (room(out.len(), at as int, 17) && last <= 2147483647)
+    ensures result == 0 ==> out@ == old(out)@;
+
+/// Writes one DATA frame carrying `data[start..start + n)`. The payload length never
+/// exceeds `max_frame`. Returns the bytes written, `9 + n`, or 0 when nothing was written.
+pub fn write_data(
+    out: &mut [u8],
+    at: usize,
+    stream: u32,
+    data: &[u8],
+    start: usize,
+    n: usize,
+    end_stream: bool,
+    max_frame: u32,
+) -> usize
+    ensures out.len() == old(out).len()
+    ensures result == 0 || result == n + 9
+    ensures result == n + 9
+        <==> (room(data.len(), start as int, n as int) && n <= max_frame && max_frame <= 16777215
+            && room(out.len(), at as int, n as int + 9) && 1 <= stream && stream <= 2147483647)
+    ensures result == n + 9 ==> be24_of(out@, at as int) == n && n <= max_frame
+    ensures result == 0 ==> out@ == old(out)@;
+
+example be16([1, 2, 3], 1) == 515;
+example be16([1, 2, 3], 1) != 258;
+example be32([0, 0, 1, 2, 3], 1) == 66051;
+example be32([0, 0, 1, 2, 3], 1) != 0;
+example be31([255, 255, 255, 255], 0) == 2147483647;
+example be31([255, 255, 255, 255], 0) != 4294967295;
+example put_be32([0, 0, 0, 0, 0] => [0, 0, 1, 0, 2], 1, 65538) == true;
+example put_be32([0, 0, 0] => [0, 0, 0], 1, 65538) == false;
+example put_be32([0, 0, 0] => [0, 0, 0], 1, 65538) != true;
+example read_head([0, 0, 8, 6, 1, 128, 0, 0, 0], 0)
+    == Some(Head { length: 8, kind: 6, flags: 1, stream: 0 });
+example read_head([0, 0, 8, 6, 1, 0, 0, 0, 0], 1) == None;
+example read_head([0, 0, 8, 6, 1, 0, 0, 0, 3], 0)
+    != Some(Head { length: 8, kind: 6, flags: 1, stream: 0 });
+example write_head(
+    [0, 0, 0, 0, 0, 0, 0, 0, 0] => [0, 0, 4, 8, 0, 0, 0, 0, 1],
+    0,
+    Head { length: 4, kind: 8, flags: 0, stream: 1 },
+) == true;
+example write_head(
+    [0, 0, 0, 0, 0, 0, 0, 0, 0] => [0, 0, 5, 8, 0, 0, 0, 0, 1],
+    0,
+    Head { length: 4, kind: 8, flags: 0, stream: 1 },
+) != true;
+example data_body([0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 7, 0, 0], 9, 13, 8)
+    == Body { ok: true, code: 0, start: 10, end: 11, dep: 0 };
+example data_body([4, 7, 0, 0], 0, 4, 8) == Body { ok: false, code: 1, start: 0, end: 0, dep: 0 };
+example data_body([3, 7, 0, 0], 0, 4, 0) != Body { ok: true, code: 0, start: 1, end: 4, dep: 0 };
+example headers_body([0, 0, 0, 3, 16, 130], 0, 6, 32)
+    == Body { ok: true, code: 0, start: 5, end: 6, dep: 3 };
+example headers_body([130], 0, 1, 0) != Body { ok: false, code: 1, start: 0, end: 0, dep: 0 };
+example write_empty([0, 0, 0, 0, 0, 0, 0, 0, 0] => [0, 0, 0, 4, 1, 0, 0, 0, 0], 0, 4, 1, 0) == 9;
+example write_empty([0, 0, 0, 0, 0, 0, 0, 0] => [0, 0, 0, 0, 0, 0, 0, 0], 0, 4, 1, 0) != 9;
+example write_ping(
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        => [0, 0, 8, 6, 1, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8],
+    0,
+    true,
+    [1, 2, 3, 4, 5, 6, 7, 8],
+) == 17;
+example write_ping([0, 0] => [0, 0], 0, true, [1, 2, 3, 4, 5, 6, 7, 8]) != 17;
+example write_window_update(
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] => [0, 0, 4, 8, 0, 0, 0, 0, 0, 0, 0, 1, 0],
+    0,
+    0,
+    256,
+) == 13;
+example write_window_update([0, 0] => [0, 0], 0, 0, 0) != 13;
+example write_rst(
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] => [0, 0, 4, 3, 0, 0, 0, 0, 1, 0, 0, 0, 8],
+    0,
+    1,
+    8,
+) == 13;
+example write_rst([0, 0] => [0, 0], 0, 0, 8) != 13;
+example write_goaway(
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        => [0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 11],
+    0,
+    0,
+    11,
+) == 17;
+example write_goaway([0, 0] => [0, 0], 0, 0, 0) != 17;
+example write_data(
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] => [0, 0, 2, 0, 1, 0, 0, 0, 3, 7, 8],
+    0,
+    3,
+    [9, 7, 8],
+    1,
+    2,
+    true,
+    16384,
+) == 11;
+example write_data([0, 0] => [0, 0], 0, 3, [9, 7, 8], 1, 2, true, 16384) != 11;

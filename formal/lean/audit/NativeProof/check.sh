@@ -31,6 +31,7 @@ python3 -B audit/NativeProof/context_rules.py
 python3 -B audit/NativeProof/binder_scope.py
 python3 -B audit/NativeProof/goal_inventory.py
 python3 -B audit/NativeProof/assumption_ledger.py
+python3 -B audit/NativeProof/source_assumptions.py
 python3 -B audit/NativeProof/carrier_defaults.py
 python3 -B audit/NativeProof/descent_goal.py
 python3 -B audit/NativeProof/runtime_measure.py
@@ -41,6 +42,7 @@ python3 -B audit/NativeProof/list_bounds.py
 python3 -B audit/NativeProof/record_calls.py
 python3 -B audit/NativeProof/branch_goals.py
 python3 -B audit/NativeProof/loop_goals.py
+python3 -B audit/NativeProof/loop_cut.py
 python3 -B audit/NativeProof/pointwise_store.py
 python3 -B audit/NativeProof/pointwise_ids.py
 python3 -B audit/NativeProof/pointwise_copy.py
@@ -77,10 +79,16 @@ lake env python3 -B audit/NativeProof/kvstore_controls.py --lean
 CASES
 # These fixtures build and independently reproduce executables with cc-macos-arm64/1.
 if [[ "$(uname -s)-$(uname -m)" == Darwin-arm64 ]]; then
-    python3 -B audit/NativeProof/mixed_receipt.py
-    python3 -B audit/NativeProof/bounds_receipt.py
-    python3 -B audit/NativeProof/branch_execution.py
-    python3 -B audit/NativeProof/loop_execution.py
+    MAKOTO_AUDIT_JOBS=1 python3 -B audit/NativeProof/check_group.py <<'FIXTURES'
+python3 -B audit/NativeProof/source_assumption_cases.py
+python3 -B audit/NativeProof/mixed_receipt.py
+python3 -B audit/NativeProof/bounds_receipt.py
+python3 -B audit/NativeProof/branch_execution.py
+python3 -B audit/NativeProof/loop_execution.py
+python3 -B audit/NativeProof/loop_cut_cases.py
+lake env python3 -B audit/NativeProof/symbolic_receipt.py
+lake env python3 -B audit/NativeProof/parsed_assumptions.py
+FIXTURES
 fi
 python3 -B audit/NativeProof/check_group.py <<'MUTATIONS'
 lake env python3 -B audit/NativeProof/receipt_identity.py --controls
@@ -100,6 +108,7 @@ python3 -B audit/NativeProof/context_rules.py --mutations
 python3 -B audit/NativeProof/binder_scope.py --mutations
 python3 -B audit/NativeProof/goal_inventory.py --mutations
 python3 -B audit/NativeProof/assumption_ledger.py --mutations --compiled
+python3 -B audit/NativeProof/source_assumptions.py --mutations
 python3 -B audit/NativeProof/carrier_defaults.py --mutations --declarations
 python3 -B audit/NativeProof/descent_goal.py --mutations
 python3 -B audit/NativeProof/runtime_measure.py --mutations
@@ -110,6 +119,7 @@ python3 -B audit/NativeProof/list_bounds.py --mutations
 python3 -B audit/NativeProof/record_calls.py --mutations
 python3 -B audit/NativeProof/branch_goals.py --mutations
 python3 -B audit/NativeProof/loop_goals.py --mutations
+python3 -B audit/NativeProof/loop_cut.py --mutations
 python3 -B audit/NativeProof/pointwise_store.py --mutations
 python3 -B audit/NativeProof/pointwise_ids.py --mutations
 python3 -B audit/NativeProof/pointwise_copy.py --mutations

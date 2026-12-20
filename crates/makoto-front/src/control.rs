@@ -114,6 +114,14 @@ impl<'e, 'a> ItemCx<'e, 'a> {
             return Err(());
         }
         self.emit(StmtKind::While { head: Vec::new(), cond: Operand::Const(ConstVal::Bool(true)), invariants, decreases, body, unroll: false }, span);
+        // Core keeps the false edge of every `While`, so a `loop` without `break` still has an
+        // exit edge there, which no path takes. Say so in Core, as the front end already
+        // treats what follows as unreachable: otherwise that edge reaches the end of the body
+        // with neither `Return` nor `Unreachable` (E0907). Its obligation has the false edge's
+        // `true = false` among its facts.
+        if !broken {
+            self.emit(StmtKind::Unreachable, span);
+        }
         self.reachable = broken;
         Ok(())
     }

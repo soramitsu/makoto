@@ -1,0 +1,949 @@
+// Conformance driver for the serde_json package. Reads records from standard
+// input and prints one line per record; compare.py builds the records and
+// checks the lines against Python's `json` and an independent Python
+// implementation of the Kasumi canonical rules.
+//
+// Record: op (one byte), names length (two bytes big-endian), document length
+// (four bytes big-endian), the names (NUL-separated, op `x` only), the document.
+//
+//   v  validate:    `ok` | `err K O`
+//   d  dump:        `ok <dump>` | `err K O` (format in compare.py `dump`)
+//   c  canonical (Kasumi), r  canonical (receipt profile):
+//                   `ok <hex> <flags>` | `err K O`; flags: I idempotent, C the
+//                   output passes `check`, L `canonical_len` agrees, V
+//                   `canonical_vec` agrees, S the input itself passes `check`
+//                   (`s` when it does not)
+//   w  writer:      `ok <hex>` | `err K O` | `bad` (slice and Vec writers differ)
+//   k  canonical writer: `ok <hex>` | `refused K`
+//   x  exact object: `ok <mask> <required>` | `err K O`; `<required>` is `p`
+//                   when the first name is present, else `e<kind>`
+
+use json_scan::Span;
+use json_scan::JsonError;
+use json_write::Writer;
+
+const HEX: [u8; 16] = b"0123456789abcdef";
+const MAX_SIZE: usize = 16777216;
+
+fn push(v: &mut Vec<u8>, b: u8)
+    uses alloc
+{
+    let ok = vec_try_reserve(&mut v, 1);
+    if ok {
+        vec_push(&mut v, b);
+    }
+}
+
+fn push_usize(v: &mut Vec<usize>, x: usize)
+    uses alloc
+{
+    let ok = vec_try_reserve(&mut v, 1);
+    if ok {
+        vec_push(&mut v, x);
+    }
+}
+
+fn ok_u64(r: Result<u64, JsonError>) -> bool {
+    match r {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+fn ok_i64(r: Result<i64, JsonError>) -> bool {
+    match r {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+fn ok_u128(r: Result<u128, JsonError>) -> bool {
+    match r {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+fn ok_i128(r: Result<i128, JsonError>) -> bool {
+    match r {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+fn ok_usize(r: Result<usize, JsonError>) -> bool {
+    match r {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+fn ok_span(r: Result<Span, JsonError>) -> bool {
+    match r {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+fn print_hex(data: &[u8])
+    uses io
+{
+    let mut text: [u8; 64] = [0u8; 64];
+    let mut n: usize = 0;
+    let mut i: usize = 0;
+    while i < data.len()
+        invariant i <= data.len() && n < 32
+        decreases data.len() - i
+    {
+        text[2 * n] = HEX[(data[i] / 16) as usize];
+        text[2 * n + 1] = HEX[(data[i] % 16) as usize];
+        n += 1;
+        if n == 32 {
+            print_bytes(&text[0..64]);
+            n = 0;
+        }
+        i += 1;
+    }
+    print_bytes(&text[0..2 * n]);
+}
+
+fn print_u128(v: u128)
+    uses io
+{
+    let mut digits: [u8; 40] = [0u8; 40];
+    let mut n: usize = 0;
+    let mut x = v;
+    while n < 40
+        invariant n <= 40
+        decreases 40 - n
+    {
+        digits[39 - n] = 48 + (x % 10) as u8;
+        n += 1;
+        x = x / 10;
+        if x == 0 {
+            break;
+        }
+    }
+    print_bytes(&digits[40 - n..40]);
+}
+
+fn print_i128(v: i128)
+    uses io
+{
+    if v >= 0 {
+        print_u128(v as u128);
+        return;
+    }
+    print_str("-");
+    let m = 0 - (v + 1);
+    print_u128((m as u128) + 1);
+}
+
+fn print_error(e: JsonError)
+    uses io
+{
+    print_str("err ");
+    print_uint(e.kind as u64);
+    print_str(" ");
+    print_uint(e.offset as u64);
+}
+
+fn bit(ok: bool)
+    uses io
+{
+    if ok {
+        print_str("1");
+    } else {
+        print_str("0");
+    }
+}
+
+fn dump_number(data: &[u8], s: Span)
+    uses io
+{
+    if !json_read::is_integer(&data, s) {
+        print_str("n");
+        match json_read::number_text(&data, s) {
+            Ok(t) => {
+                if t.start <= t.end && t.end <= data.len() {
+                    print_bytes(&data[t.start..t.end]);
+                }
+            },
+            Err(_) => print_str("?"),
+        }
+        match json_read::u64_value(&data, s) {
+            Ok(_) => print_str("/?"),
+            Err(e) => {
+                if e.kind == json_scan::ERR_FLOAT {
+                    print_str("/F");
+                } else {
+                    print_str("/?");
+                }
+            },
+        }
+        return;
+    }
+    let a = json_read::u64_value(&data, s);
+    let b = json_read::i64_value(&data, s);
+    let c = json_read::u128_value(&data, s);
+    let d = json_read::i128_value(&data, s);
+    let mut printed = false;
+    match d {
+        Ok(v) => {
+            print_str("i");
+            print_i128(v);
+            printed = true;
+        },
+        Err(_) => {}
+    }
+    if !printed {
+        match c {
+            Ok(v) => {
+                print_str("i");
+                print_u128(v);
+                printed = true;
+            },
+            Err(_) => {}
+        }
+    }
+    if !printed {
+        print_str("I");
+        match json_read::number_text(&data, s) {
+            Ok(t) => {
+                if t.start <= t.end && t.end <= data.len() {
+                    print_bytes(&data[t.start..t.end]);
+                }
+            },
+            Err(_) => print_str("?"),
+        }
+    }
+    print_str("/");
+    bit(ok_u64(a));
+    bit(ok_i64(b));
+    bit(ok_u128(c));
+    bit(ok_i128(d));
+}
+
+/// Prints `s<hex>` for the string token `s`, checking the reader's views.
+fn dump_string(data: &[u8], s: Span, tag: u8)
+    uses io, alloc
+{
+    let mut text: Vec<u8> = vec_new();
+    let r = json_read::string_vec(&data, s, &mut text);
+    if tag == 107 {
+        print_str("k");
+    } else {
+        print_str("s");
+    }
+    match r {
+        Ok(n) => {
+            print_hex(&text);
+            if n != text.len() {
+                print_str("?n");
+            }
+            match json_read::string_len(&data, s) {
+                Ok(m) => {
+                    if m != n {
+                        print_str("?l");
+                    }
+                },
+                Err(_) => print_str("?l"),
+            }
+            if !json_read::string_equals(&data, s, &text) {
+                print_str("?e");
+            }
+        },
+        Err(_) => print_str("?"),
+    }
+}
+
+fn same(a: Span, b: Span) -> bool {
+    a.start == b.start && a.end == b.end
+}
+
+fn dump(data: &[u8], s: Span, depth: usize)
+    uses io, alloc
+    decreases depth
+{
+    if depth == 0 {
+        print_str("?deep");
+        return;
+    }
+    let k = json_read::kind(&data, s);
+    if k == json_read::KIND_NULL {
+        if json_read::is_null(&data, s) {
+            print_str("z");
+        } else {
+            print_str("?");
+        }
+        return;
+    }
+    if k == json_read::KIND_BOOL {
+        match json_read::boolean(&data, s) {
+            Ok(v) => {
+                if v {
+                    print_str("t");
+                } else {
+                    print_str("f");
+                }
+            },
+            Err(_) => print_str("?"),
+        }
+        return;
+    }
+    if k == json_read::KIND_NUMBER {
+        dump_number(&data, s);
+        return;
+    }
+    if k == json_read::KIND_STRING {
+        dump_string(&data, s, 115);
+        return;
+    }
+    if k != json_read::KIND_ARRAY && k != json_read::KIND_OBJECT {
+        print_str("?kind");
+        return;
+    }
+    let object = k == json_read::KIND_OBJECT;
+    if object {
+        print_str("{");
+        let n = match json_read::count(&data, s) {
+            Ok(m) => m,
+            Err(_) => 0,
+        };
+        let mut scratch: Vec<usize> = vec_new();
+        let mut i: usize = 0;
+        while i < n
+            invariant i <= n
+            decreases n - i
+        {
+            push_usize(&mut scratch, 0);
+            i += 1;
+        }
+        let size = scratch.len();
+        let u = json_read::unique_keys(&data, s, &mut scratch[0..size]);
+        match u {
+            Ok(m) => {
+                if m != n {
+                    print_str("?u");
+                }
+            },
+            Err(e) => {
+                if e.kind == json_scan::ERR_DUPLICATE {
+                    print_str("!");
+                } else {
+                    print_str("?u");
+                }
+            },
+        }
+    } else {
+        print_str("[");
+    }
+    let mut cursor = s.start;
+    let mut index: usize = 0;
+    while cursor < s.end
+        invariant s.start <= cursor && cursor <= s.end
+        decreases s.end - cursor
+    {
+        let e = json_read::entry(&data, s, cursor);
+        if e.status == json_read::ENTRY_END {
+            break;
+        }
+        if e.status != json_read::ENTRY_ITEM {
+            print_str("?entry");
+            return;
+        }
+        if index > 0 {
+            print_str(",");
+        }
+        if object {
+            dump_string(&data, e.key, 107);
+            let mut name: Vec<u8> = vec_new();
+            let r = json_read::string_vec(&data, e.key, &mut name);
+            if ok_usize(r) {
+                match json_read::get(&data, s, &name) {
+                    Ok(v) => {
+                        if !same(v, e.value) {
+                            print_str("?g");
+                        }
+                    },
+                    Err(x) => {
+                        if x.kind == json_scan::ERR_DUPLICATE {
+                            print_str("#");
+                        } else {
+                            print_str("?g");
+                        }
+                    },
+                }
+            }
+            print_str(":");
+        } else {
+            match json_read::element(&data, s, index) {
+                Ok(v) => {
+                    if !same(v, e.value) {
+                        print_str("?x");
+                    }
+                },
+                Err(_) => print_str("?x"),
+            }
+        }
+        dump(&data, e.value, depth - 1);
+        if index < usize::MAX {
+            index += 1;
+        }
+        cursor = e.next;
+    }
+    if !object {
+        match json_read::count(&data, s) {
+            Ok(m) => {
+                if m != index {
+                    print_str("?c");
+                }
+            },
+            Err(_) => print_str("?c"),
+        }
+        print_str("]");
+    } else {
+        print_str("}");
+    }
+}
+
+/// Rewrites the value `s` through both writer families; false when a
+/// writer refused.
+fn rewrite(
+    data: &[u8],
+    s: Span,
+    depth: usize,
+    w: &mut Writer,
+    out: &mut [u8],
+    wv: &mut Writer,
+    outv: &mut Vec<u8>,
+) -> bool
+    uses alloc
+    decreases depth
+{
+    if depth == 0 {
+        return false;
+    }
+    let k = json_read::kind(&data, s);
+    if k == json_read::KIND_NULL {
+        let a = json_write::null(&mut w, &mut out);
+        let b = json_write::null_vec(&mut wv, &mut outv);
+        return a && b;
+    }
+    if k == json_read::KIND_BOOL {
+        let v = match json_read::boolean(&data, s) {
+            Ok(x) => x,
+            Err(_) => {
+                return false;
+            }
+        };
+        let a = json_write::boolean(&mut w, &mut out, v);
+        let b = json_write::boolean_vec(&mut wv, &mut outv, v);
+        return a && b;
+    }
+    if k == json_read::KIND_NUMBER {
+        match json_read::i128_value(&data, s) {
+            Ok(v) => {
+                let a = json_write::signed(&mut w, &mut out, v);
+                let b = json_write::signed_vec(&mut wv, &mut outv, v);
+                return a && b;
+            },
+            Err(_) => {}
+        }
+        match json_read::u128_value(&data, s) {
+            Ok(v) => {
+                let a = json_write::unsigned(&mut w, &mut out, v);
+                let b = json_write::unsigned_vec(&mut wv, &mut outv, v);
+                return a && b;
+            },
+            Err(_) => {}
+        }
+        let a = json_write::raw(&mut w, &mut out, &data, s);
+        let b = json_write::raw_vec(&mut wv, &mut outv, &data, s);
+        return a && b;
+    }
+    if k == json_read::KIND_STRING {
+        let mut text: Vec<u8> = vec_new();
+        let r = json_read::string_vec(&data, s, &mut text);
+        if !ok_usize(r) {
+            return false;
+        }
+        let a = json_write::string(&mut w, &mut out, &text);
+        let b = json_write::string_vec(&mut wv, &mut outv, &text);
+        return a && b;
+    }
+    if s.start >= s.end {
+        return false;
+    }
+    let object = k == json_read::KIND_OBJECT;
+    if object {
+        let a = json_write::begin_object(&mut w, &mut out);
+        let b = json_write::begin_object_vec(&mut wv, &mut outv);
+        if !a || !b {
+            return false;
+        }
+    } else {
+        let a = json_write::begin_array(&mut w, &mut out);
+        let b = json_write::begin_array_vec(&mut wv, &mut outv);
+        if !a || !b {
+            return false;
+        }
+    }
+    let mut cursor = s.start;
+    while cursor < s.end
+        invariant s.start <= cursor && cursor <= s.end
+        decreases s.end - cursor
+    {
+        let e = json_read::entry(&data, s, cursor);
+        if e.status == json_read::ENTRY_END {
+            break;
+        }
+        if e.status != json_read::ENTRY_ITEM {
+            return false;
+        }
+        if object {
+            let mut name: Vec<u8> = vec_new();
+            let r = json_read::string_vec(&data, e.key, &mut name);
+            if !ok_usize(r) {
+                return false;
+            }
+            let a = json_write::key(&mut w, &mut out, &name);
+            let b = json_write::key_vec(&mut wv, &mut outv, &name);
+            if !a || !b {
+                return false;
+            }
+        }
+        let ok = rewrite(&data, e.value, depth - 1, &mut w, &mut out, &mut wv, &mut outv);
+        if !ok {
+            return false;
+        }
+        cursor = e.next;
+    }
+    if object {
+        let a = json_write::end_object(&mut w, &mut out);
+        let b = json_write::end_object_vec(&mut wv, &mut outv);
+        return a && b;
+    }
+    let a = json_write::end_array(&mut w, &mut out);
+    let b = json_write::end_array_vec(&mut wv, &mut outv);
+    a && b
+}
+
+/// Rewrites the value `s` through a canonical-mode Vec writer.
+fn rewrite_canonical(data: &[u8], s: Span, depth: usize, w: &mut Writer, out: &mut Vec<u8>) -> bool
+    uses alloc
+    decreases depth
+{
+    if depth == 0 {
+        return false;
+    }
+    let k = json_read::kind(&data, s);
+    if k == json_read::KIND_NULL {
+        let a = json_write::null_vec(&mut w, &mut out);
+        return a;
+    }
+    if k == json_read::KIND_BOOL {
+        let v = match json_read::boolean(&data, s) {
+            Ok(x) => x,
+            Err(_) => {
+                return false;
+            }
+        };
+        let a = json_write::boolean_vec(&mut w, &mut out, v);
+        return a;
+    }
+    if k == json_read::KIND_NUMBER {
+        match json_read::i128_value(&data, s) {
+            Ok(v) => {
+                let a = json_write::signed_vec(&mut w, &mut out, v);
+                return a;
+            },
+            Err(_) => {}
+        }
+        match json_read::u128_value(&data, s) {
+            Ok(v) => {
+                let a = json_write::unsigned_vec(&mut w, &mut out, v);
+                return a;
+            },
+            Err(_) => {}
+        }
+        let a = json_write::raw_vec(&mut w, &mut out, &data, s);
+        return a;
+    }
+    if k == json_read::KIND_STRING {
+        let mut text: Vec<u8> = vec_new();
+        let r = json_read::string_vec(&data, s, &mut text);
+        if !ok_usize(r) {
+            return false;
+        }
+        let a = json_write::string_vec(&mut w, &mut out, &text);
+        return a;
+    }
+    if s.start >= s.end {
+        return false;
+    }
+    let object = k == json_read::KIND_OBJECT;
+    if object {
+        let a = json_write::begin_object_vec(&mut w, &mut out);
+        if !a {
+            return false;
+        }
+    } else {
+        let a = json_write::begin_array_vec(&mut w, &mut out);
+        if !a {
+            return false;
+        }
+    }
+    let mut cursor = s.start;
+    while cursor < s.end
+        invariant s.start <= cursor && cursor <= s.end
+        decreases s.end - cursor
+    {
+        let e = json_read::entry(&data, s, cursor);
+        if e.status == json_read::ENTRY_END {
+            break;
+        }
+        if e.status != json_read::ENTRY_ITEM {
+            return false;
+        }
+        if object {
+            let mut name: Vec<u8> = vec_new();
+            let r = json_read::string_vec(&data, e.key, &mut name);
+            if !ok_usize(r) {
+                return false;
+            }
+            let a = json_write::key_vec(&mut w, &mut out, &name);
+            if !a {
+                return false;
+            }
+        }
+        let ok = rewrite_canonical(&data, e.value, depth - 1, &mut w, &mut out);
+        if !ok {
+            return false;
+        }
+        cursor = e.next;
+    }
+    if object {
+        let a = json_write::end_object_vec(&mut w, &mut out);
+        return a;
+    }
+    let a = json_write::end_array_vec(&mut w, &mut out);
+    a
+}
+
+fn equal(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.len()
+        invariant i <= a.len() && a.len() == b.len()
+        decreases a.len() - i
+    {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn zeros(v: &mut Vec<u8>, n: usize)
+    uses alloc
+{
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n
+        decreases n - i
+    {
+        push(&mut v, 0);
+        i += 1;
+    }
+}
+
+fn zeros_usize(v: &mut Vec<usize>, n: usize)
+    uses alloc
+{
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n
+        decreases n - i
+    {
+        push_usize(&mut v, 0);
+        i += 1;
+    }
+}
+
+fn op_canonical(data: &[u8], profile: u8)
+    uses io, alloc
+{
+    let n = data.len();
+    if n > MAX_SIZE {
+        print_str("err 1 0");
+        return;
+    }
+    let mut scratch: Vec<usize> = vec_new();
+    zeros_usize(&mut scratch, n / 4 + 1);
+    let mut out: Vec<u8> = vec_new();
+    zeros(&mut out, 2 * n + 2);
+    let ssize = scratch.len();
+    let osize = out.len();
+    let r = json_canon::canonical(&data, profile, MAX_SIZE, &mut scratch[0..ssize], &mut out[0..osize]);
+    let len = match r {
+        Ok(m) => m,
+        Err(e) => {
+            print_error(e);
+            return;
+        }
+    };
+    if len > out.len() {
+        print_str("?");
+        return;
+    }
+    print_str("ok ");
+    print_hex(&out[0..len]);
+    print_str(" ");
+    let mut again: Vec<u8> = vec_new();
+    let rv = json_canon::canonical_vec(&out[0..len], profile, MAX_SIZE, &mut again);
+    if ok_usize(rv) && equal(&again, &out[0..len]) {
+        print_str("I");
+    }
+    let c = json_canon::check(&out[0..len], profile, MAX_SIZE);
+    if ok_span(c) {
+        print_str("C");
+    }
+    let ssize2 = scratch.len();
+    let l = json_canon::canonical_len(&data, profile, MAX_SIZE, &mut scratch[0..ssize2]);
+    match l {
+        Ok(m) => {
+            if m == len {
+                print_str("L");
+            }
+        },
+        Err(_) => {}
+    }
+    let mut v: Vec<u8> = vec_new();
+    let rw = json_canon::canonical_vec(&data, profile, MAX_SIZE, &mut v);
+    if ok_usize(rw) && equal(&v, &out[0..len]) {
+        print_str("V");
+    }
+    let si = json_canon::check(&data, profile, MAX_SIZE);
+    if ok_span(si) {
+        print_str("S");
+    } else {
+        print_str("s");
+    }
+}
+
+fn op_write(data: &[u8], root: Span)
+    uses io, alloc
+{
+    let n = data.len();
+    if n > MAX_SIZE {
+        print_str("err 1 0");
+        return;
+    }
+    let mut buf: Vec<u8> = vec_new();
+    zeros(&mut buf, n + 64);
+    let size = buf.len();
+    let mut w = json_write::new(false);
+    let mut wv = json_write::new(false);
+    let mut outv: Vec<u8> = vec_new();
+    let ok = rewrite(&data, root, 200, &mut w, &mut buf[0..size], &mut wv, &mut outv);
+    if !ok {
+        if w.error.kind != 0 {
+            print_error(w.error);
+        } else {
+            print_error(wv.error);
+        }
+        return;
+    }
+    let a = json_write::finish(w);
+    let b = json_write::finish(wv);
+    match a {
+        Ok(m) => {
+            if m > buf.len() || !ok_usize(b) || !equal(&buf[0..m], &outv) {
+                print_str("bad");
+                return;
+            }
+            print_str("ok ");
+            print_hex(&outv);
+        },
+        Err(e) => print_error(e),
+    }
+}
+
+fn op_canonical_writer(data: &[u8], root: Span)
+    uses io, alloc
+{
+    let mut w = json_write::new(true);
+    let mut out: Vec<u8> = vec_new();
+    let ok = rewrite_canonical(&data, root, 200, &mut w, &mut out);
+    if !ok {
+        print_str("refused ");
+        print_uint(w.error.kind as u64);
+        return;
+    }
+    match json_write::finish(w) {
+        Ok(_) => {
+            print_str("ok ");
+            print_hex(&out);
+        },
+        Err(e) => {
+            print_str("refused ");
+            print_uint(e.kind as u64);
+        },
+    }
+}
+
+fn op_exact(data: &[u8], root: Span, names: &[u8])
+    uses io, alloc
+{
+    match json_read::check_object(&data, root, &names) {
+        Ok(mask) => {
+            print_str("ok ");
+            print_uint(mask);
+            print_str(" ");
+        },
+        Err(e) => {
+            print_error(e);
+            return;
+        }
+    }
+    let mut end: usize = 0;
+    while end < names.len()
+        invariant end <= names.len()
+        decreases names.len() - end
+    {
+        if names[end] == 0 {
+            break;
+        }
+        end += 1;
+    }
+    match json_read::required(&data, root, &names[0..end]) {
+        Ok(v) => {
+            if v.start < v.end {
+                print_str("p");
+            } else {
+                print_str("?");
+            }
+        },
+        Err(e) => {
+            print_str("e");
+            print_uint(e.kind as u64);
+        },
+    }
+}
+
+fn read_into(v: &mut Vec<u8>, n: usize) -> bool
+    uses io, alloc
+{
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n
+        decreases n - i
+    {
+        match read_byte() {
+            Some(b) => push(&mut v, b),
+            None => {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+fn read_number(width: usize) -> Option<usize>
+    uses io
+{
+    let mut v: usize = 0;
+    let mut i: usize = 0;
+    while i < width && i < 4
+        invariant i <= width
+        decreases width - i
+    {
+        let b = match read_byte() {
+            Some(x) => x as usize,
+            None => {
+                return None;
+            }
+        };
+        if v > 16777215 {
+            return None;
+        }
+        v = v * 256 + b;
+        i += 1;
+    }
+    Some(v)
+}
+
+fn main() -> u8
+    uses io, alloc
+{
+    let mut r: usize = 0;
+    while r < 1048576
+        decreases 1048576 - r
+    {
+        let op = match read_byte() {
+            Some(v) => v,
+            None => {
+                return 0;
+            }
+        };
+        let nlen = match read_number(2) {
+            Some(v) => v,
+            None => {
+                return 1;
+            }
+        };
+        let dlen = match read_number(4) {
+            Some(v) => v,
+            None => {
+                return 1;
+            }
+        };
+        let mut names: Vec<u8> = vec_new();
+        let names_ok = read_into(&mut names, nlen);
+        let mut data: Vec<u8> = vec_new();
+        let data_ok = read_into(&mut data, dlen);
+        if !names_ok || !data_ok || data.len() != dlen {
+            return 1;
+        }
+        let n = data.len();
+        if op == 99 {
+            op_canonical(&data[0..n], json_canon::PROFILE_KASUMI);
+        } else {
+            if op == 114 {
+                op_canonical(&data[0..n], json_canon::PROFILE_RECEIPT);
+            } else {
+                let parsed = json_scan::parse(&data[0..n], json_scan::SERDE_DEPTH, MAX_SIZE);
+                match parsed {
+                    Ok(root) => {
+                        if op == 118 {
+                            print_str("ok");
+                        }
+                        if op == 100 {
+                            print_str("ok ");
+                            dump(&data[0..n], root, 200);
+                        }
+                        if op == 119 {
+                            op_write(&data[0..n], root);
+                        }
+                        if op == 107 {
+                            op_canonical_writer(&data[0..n], root);
+                        }
+                        if op == 120 {
+                            let m = names.len();
+                            op_exact(&data[0..n], root, &names[0..m]);
+                        }
+                    },
+                    Err(e) => print_error(e),
+                }
+            }
+        }
+        println();
+        r += 1;
+    }
+    1
+}

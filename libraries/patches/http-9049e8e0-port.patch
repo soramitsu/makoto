@@ -1,0 +1,280 @@
+diff --git a/conformance/compare.py b/conformance/compare.py
+index a077b55..b378850 100644
+--- a/conformance/compare.py
++++ b/conformance/compare.py
+@@ -1,20 +1,44 @@
+-"""Compare every numeric status and byte classification with the pinned Rust http crate."""
++"""Compare the Makoto HTTP types with the pinned Rust http crate."""
++import argparse
++import json
+ from pathlib import Path
+ import subprocess
+-import sys
+ 
++parser = argparse.ArgumentParser(description=__doc__)
++parser.add_argument("compiler", type=Path)
++parser.add_argument("--short-interpreter", action="store_true",
++                    help="run the three 65,534 to 65,536-byte name cases in checked native mode only")
++args = parser.parse_args()
+ here = Path(__file__).resolve().parent
+-compiler = Path(sys.argv[1]).resolve(strict=True)
++compiler = args.compiler.resolve(strict=True)
+ subprocess.run(["cargo", "build", "--locked", "--offline"], cwd=here, check=True)
+ subprocess.run([compiler, "build"], cwd=here, check=True)
+ expected = subprocess.check_output([here / "target/debug/http-types-reference"], cwd=here).splitlines()
+-assert len(expected) == 65536 + 3 * 256 + 256 + 8
+-for label, command in [("checked native", [here / "target/debug/http_types_probe"]),
+-                       ("interpreter", [compiler, "run"])]:
+-    # Only native execution exposes scratch above Makoto's fixed 65,535-element array limit.
+-    actual = subprocess.check_output(command, cwd=here, input=b"N" if label == "checked native" else b"I").splitlines()
+-    if actual != expected:
+-        mismatch = next((i for i, (a, b) in enumerate(zip(actual, expected)) if a != b),
+-                        min(len(actual), len(expected)))
+-        raise ValueError((label, mismatch, actual[mismatch:mismatch+1], expected[mismatch:mismatch+1]))
++if len(expected) != 65536 + 3 * 256 + 256 + 8:
++    raise ValueError("incomplete Rust reference output")
++
++
++def compare(label, actual, reference):
++    if actual != reference:
++        mismatch = next((i for i, (a, b) in enumerate(zip(actual, reference)) if a != b),
++                        min(len(actual), len(reference)))
++        raise ValueError((label, mismatch, actual[mismatch:mismatch+1], reference[mismatch:mismatch+1]))
+     print(f"{label} matched {len(actual)} Rust http 1.5.0 observations.", flush=True)
++
++
++native = subprocess.check_output([here / "target/debug/http_types_probe"], cwd=here, input=b"N")
++compare("checked native", native.splitlines(), expected)
++# The reference interpreter rechecks quantified invariants on every loop iteration.
++if args.short_interpreter:
++    print("Field-name lengths 65534, 65535 and 65536 ran under checked native execution only.", flush=True)
++probe = subprocess.run([compiler, "--message-format", "json", "run"], cwd=here,
++                       input=b"S" if args.short_interpreter else b"I", capture_output=True)
++if probe.returncode:
++    raise RuntimeError(probe.stderr.decode(errors="replace"))
++compare("interpreter", probe.stdout.splitlines(), expected[:-3] if args.short_interpreter else expected)
++runs = [r for r in map(json.loads, probe.stderr.splitlines()) if r["kind"] == "run"]
++if len(runs) != 1 or runs[0]["exit_status"]:
++    raise ValueError(("missing or failed interpreter run", runs))
++print(f'Interpreter reported {runs[0]["unknown_checks"]} unknown checks.')
++if runs[0]["unknown_checks"]:
++    raise ValueError(("unresolved interpreter checks", runs))
+diff --git a/conformance/src/main.mkt b/conformance/src/main.mkt
+index edb3487..49048e3 100644
+--- a/conformance/src/main.mkt
++++ b/conformance/src/main.mkt
+@@ -49,6 +49,11 @@ fn main() uses io {
+     let mode = read_byte();
+     if mode == Some(78u8) {
+         size_cases(&mut scratch_bytes(65536), &mut scratch_bytes(65536));
++    } else if mode == Some(83u8) {
++        // Use small storage when the dynamic contract budget is limited.
++        let mut data = [0u8; 65];
++        let mut out = [0u8; 65];
++        size_cases(&mut data, &mut out);
+     } else {
+         let mut data = [0u8; 65535];
+         let mut out = [0u8; 65535];
+@@ -64,12 +69,18 @@ fn size_cases(data: &mut [u8], out: &mut [u8]) uses io {
+         at += 1;
+     }
+     let mut i: usize = 0;
+-    while i < lengths.len() decreases lengths.len() - i {
++    while i < lengths.len() && (data.len() > 65 || lengths[i] <= data.len())
++        decreases lengths.len() - i
++    {
+         let got = http_field::normalize_name(&data, 0, lengths[i], &mut out);
+         let size: usize = match got { Some(v) => v, None => 0 };
+         let mut sum: u64 = 0;
+         let mut j: usize = 0;
+-        while j < size decreases size - j {
++        while j < size
++            invariant j <= size
++            invariant sum <= 255 * j
++            decreases size - j
++        {
+             sum += out[j] as u64;
+             j += 1;
+         }
+diff --git a/src/http_field.mkt b/src/http_field.mkt
+index 28219b3..a0beb3d 100644
+--- a/src/http_field.mkt
++++ b/src/http_field.mkt
+@@ -6,17 +6,32 @@ pub fn name_byte(b: u8) -> Option<u8> {
+     None
+ }
+ 
++fn fold(b: u8) -> u8
++    ensures result == lower(b)
++{
++    if b >= 65 && b <= 90 { b + 32 } else { b }
++}
++
+ pub fn normalize_name(data: &[u8], start: usize, end: usize, out: &mut [u8]) -> Option<usize> {
+     if start >= end || end > data.len() || end - start > 65535 || end - start > out.len() { return None; }
+     let mut i = start;
+-    while i < end decreases end - i {
++    while i < end
++        invariant start <= i <= end
++        invariant name_tail(data, start as int, end - start) == name_tail(data, i as int, end - i)
++        decreases end - i
++    {
+         if name_byte(data[i]) == None { return None; }
+         i += 1;
+     }
+     i = start;
+-    while i < end decreases end - i {
++    while i < end
++        invariant start <= i <= end
++        invariant forall |j in 0..i - start| out[j] == lower(data[start + j])
++        invariant forall |j in i - start..out.len()| out[j] == old(out)[j]
++        decreases end - i
++    {
+         let b = data[i];
+-        out[i - start] = if b >= 65 && b <= 90 { b + 32 } else { b };
++        out[i - start] = fold(b);
+         i += 1;
+     }
+     Some(end - start)
+@@ -24,9 +39,14 @@ pub fn normalize_name(data: &[u8], start: usize, end: usize, out: &mut [u8]) ->
+ 
+ pub fn value(data: &[u8], start: usize, end: usize) -> ValueKind {
+     if start > end || end > data.len() { return ValueKind::Invalid; }
++    if start == end { return ValueKind::Text; }
+     let mut kind = ValueKind::Text;
+     let mut i = start;
+-    while i < end decreases end - i {
++    while i < end
++        invariant start <= i <= end
++        invariant value_tail(data, start as int, end - start, ValueKind::Text) == value_tail(data, i as int, end - i, kind)
++        decreases end - i
++    {
+         let b = data[i];
+         if (b < 32 && b != 9) || b == 127 { return ValueKind::Invalid; }
+         if b >= 128 { kind = ValueKind::Opaque; }
+diff --git a/src/http_field.spec.mkt b/src/http_field.spec.mkt
+index c51bf7e..e07f887 100644
+--- a/src/http_field.spec.mkt
++++ b/src/http_field.spec.mkt
+@@ -1,9 +1,69 @@
+ /// HeaderValue accepts obs-text in its byte representation. Its text accessor accepts
+ /// visible ASCII (including space) and horizontal tab.
+ pub enum ValueKind { Invalid, Text, Opaque }
++
++spec fn token(b: u8) -> bool {
++    (65 <= b <= 90) || (97 <= b <= 122) || (48 <= b <= 57)
++        || b == 33 || (35 <= b <= 39) || b == 42 || b == 43 || b == 45 || b == 46
++        || b == 94 || b == 95 || b == 96 || b == 124 || b == 126
++}
++
++spec fn name_tail(data: Seq<u8>, at: int, left: int) -> bool
++    requires 0 <= at && 0 <= left && at + left <= data.len()
++    decreases left
++{
++    left == 0 || (token(data[at]) && name_tail(data, at + 1, left - 1))
++}
++
++spec fn lower(b: u8) -> u8 {
++    if 65 <= b <= 90 { (b + 32) as u8 } else { b }
++}
++
++spec fn fits_name(data: Seq<u8>, start: usize, end: usize, cap: int) -> bool {
++    start < end && end <= data.len() && end - start <= 65535 && end - start <= cap
++        && name_tail(data, start as int, end - start)
++}
++
+ /// Return the canonical lower-case header name byte or None for a forbidden byte.
+-pub fn name_byte(b: u8) -> Option<u8>;
++pub fn name_byte(b: u8) -> Option<u8>
++    ensures (result != None) == token(b)
++    ensures match result {
++        Some(c) => 33 <= c <= 126 && (c < 65 || c > 90)
++            && (if 65 <= b <= 90 { c == b + 32 } else { c == b }),
++        None => !(65 <= b <= 90 || 97 <= b <= 122 || 48 <= b <= 57),
++    };
+ /// Normalize a complete header name into caller-owned storage. Failure leaves the output intact.
+-pub fn normalize_name(data: &[u8], start: usize, end: usize, out: &mut [u8]) -> Option<usize>;
++pub fn normalize_name(data: &[u8], start: usize, end: usize, out: &mut [u8]) -> Option<usize>
++    ensures (result != None) == fits_name(data, start, end, out.len())
++    ensures result != None ==> start < end && end <= data.len() && end - start <= out.len()
++        && forall |j in 0..end - start| out[j] == lower(data[start + j])
++    ensures result != None ==> forall |j in end - start..out.len()| out[j] == old(out)[j]
++    ensures match result {
++        Some(n) => start < end <= data.len() && n == end - start
++            && n <= 65535 && n <= out.len(),
++        None => out == old(out),
++    };
++
++spec fn value_tail(data: Seq<u8>, at: int, left: int, kind: ValueKind) -> ValueKind
++    requires 0 <= at && 0 <= left && at + left <= data.len()
++    decreases left
++{
++    if left == 0 { kind } else {
++        let b = data[at];
++        if (b < 32 && b != 9) || b == 127 { ValueKind::Invalid }
++        else { value_tail(data, at + 1, left - 1, if b >= 128 { ValueKind::Opaque } else { kind }) }
++    }
++}
++
+ /// Classify an exact candidate header value without changing its bytes.
+-pub fn value(data: &[u8], start: usize, end: usize) -> ValueKind;
++pub fn value(data: &[u8], start: usize, end: usize) -> ValueKind
++    ensures start <= end && end <= data.len() ==> result == value_tail(data, start as int, end - start, ValueKind::Text)
++    ensures result != ValueKind::Invalid ==> start <= end <= data.len()
++    ensures start == end && end <= data.len() ==> result == ValueKind::Text;
++
++example name_byte(65) == Some(97u8);
++example name_byte(32) != Some(32u8);
++example normalize_name(b"@X-Z:", 1, 4, [0u8; 4] => [120u8, 45, 122, 0]) == Some(3usize);
++example normalize_name(b"X:", 0, 3, [1u8; 2] => [1u8; 2]) != Some(3usize);
++example value([9u8, 255], 0, 2) == ValueKind::Opaque;
++example value([13u8], 0, 2) != ValueKind::Text;
+diff --git a/src/http_status.spec.mkt b/src/http_status.spec.mkt
+index c72c2c8..ffd3765 100644
+--- a/src/http_status.spec.mkt
++++ b/src/http_status.spec.mkt
+@@ -2,8 +2,41 @@
+ /// from 600 through 999 are accepted by http::StatusCode and belong to Other.
+ pub enum Class { Informational, Success, Redirection, ClientError, ServerError, Other }
+ /// Classify any u16 accepted by Rust http::StatusCode::from_u16.
+-pub fn class(code: u16) -> Option<Class>;
++pub fn class(code: u16) -> Option<Class>
++    ensures result == (if code < 100 || code > 999 { None }
++        else if code < 200 { Some(Class::Informational) }
++        else if code < 300 { Some(Class::Success) }
++        else if code < 400 { Some(Class::Redirection) }
++        else if code < 500 { Some(Class::ClientError) }
++        else if code < 600 { Some(Class::ServerError) }
++        else { Some(Class::Other) });
++
++spec fn status_digits(data: Seq<u8>, start: usize, end: usize) -> bool {
++    start + 3 == end && end <= data.len()
++        && 49 <= data[start] <= 57 && 48 <= data[start + 1] <= 57 && 48 <= data[start + 2] <= 57
++}
++
+ /// Parse exactly three ASCII digits at a bounded input range, with a nonzero first digit.
+-pub fn read(data: &[u8], start: usize, end: usize) -> Option<u16>;
++pub fn read(data: &[u8], start: usize, end: usize) -> Option<u16>
++    ensures (result != None) == status_digits(data, start, end)
++    ensures match result {
++        Some(code) => start + 3 == end && end <= data.len() && 100 <= code <= 999
++            && 49 <= data[start] <= 57 && 48 <= data[start + 1] <= 57 && 48 <= data[start + 2] <= 57
++            && code == ((data[start] - 48) as u16) * 100
++                + ((data[start + 1] - 48) as u16) * 10 + (data[start + 2] - 48) as u16,
++        None => true,
++    };
+ /// Encode a valid numeric status into its canonical three ASCII digits.
+-pub fn digits(code: u16) -> Option<[u8; 3]>;
++pub fn digits(code: u16) -> Option<[u8; 3]>
++    ensures match result {
++        Some(d) => 100 <= code <= 999 && d[0] == 48 + (code / 100) as u8
++            && d[1] == 48 + ((code / 10) % 10) as u8 && d[2] == 48 + (code % 10) as u8,
++        None => code < 100 || code > 999,
++    };
++
++example class(599) == Some(Class::ServerError);
++example class(600) != Some(Class::ServerError);
++example read(b"x700x", 1, 4) == Some(700u16);
++example read(b"099", 0, 3) != Some(99u16);
++example digits(100) == Some([49u8, 48, 48]);
++example digits(1000) != Some([49u8, 48, 48]);

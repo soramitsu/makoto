@@ -31,7 +31,7 @@ pub fn countdown_audit_definition(p: &makoto_core::Program, i: usize)
 }
 """)
     artifact = work / "libukehi_audit.rlib"
-    deps = ["makoto_base", "makoto_core", "makoto_validate", "num_bigint", "num_traits", "serde", "serde_json"]
+    deps = ["makoto_base", "makoto_core", "makoto_validate", "makoto_interp", "num_bigint", "num_traits", "serde", "serde_json"]
     rustc = ["rustc", "--crate-name", "ukehi_audit", "--crate-type=rlib", "--edition=2021",
              str(local / "lib.rs"), "-L", "dependency=" + str(libs["makoto_core"].parent), "-o", str(artifact)]
     for dep in deps:

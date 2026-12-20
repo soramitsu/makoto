@@ -687,7 +687,9 @@ impl<'s> Parser<'s> {
     /// §8.5, §8.9): `#[test]`, `#[inline(always)]`, `#[derive(…)]` of `Copy`, `Clone` and `Eq`
     /// on a struct or enum, `#[linear]` on a struct, and `#[err_only_on_alloc_failure]`
     /// on a free function declaration. A total non-generic free function can also
-    /// carry `#[contract_cases(...)]` or `#[contract_model(...)]`. Other derives are
+    /// carry `#[contract_cases(...)]` or `#[contract_model(...)]`. [0.2]
+    /// `#[clear_registers]` marks an exec function definition whose return clears the
+    /// caller-saved registers (D-212); it excludes `#[inline(always)]`. Other derives are
     /// macros, which 0.2 excludes.
     fn check_attrs(&mut self, item: &Item, member: bool) {
         if matches!(item.kind, ItemKind::Example(_) | ItemKind::Use(_) | ItemKind::Mod(_)) {
@@ -757,14 +759,21 @@ impl<'s> Parser<'s> {
                         None
                     }
                 }
+                "clear_registers" if !a.args.is_empty() => Some("`#[clear_registers]` takes no arguments".to_string()),
+                "clear_registers" if !matches!(&item.kind, ItemKind::Fn(f) if f.body.is_some()) => {
+                    Some("`#[clear_registers]` applies only to exec function definitions".to_string())
+                }
+                "clear_registers" if item.attrs.iter().any(|b| b.name.name == "inline") => {
+                    Some("`#[clear_registers]` and `#[inline(always)]` exclude each other: an inlined body has no return of its own".to_string())
+                }
                 "linear" if !a.args.is_empty() => Some("`#[linear]` takes no arguments".to_string()),
                 "linear" if !matches!(item.kind, ItemKind::Struct(_)) => {
                     Some("`#[linear]` applies only to structs".to_string())
                 }
-                "test" | "inline" | "linear" => None,
+                "test" | "inline" | "linear" | "clear_registers" => None,
                 other => Some(format!(
                     "unknown attribute `{other}`; expected `#[derive(…)]`, `#[linear]`, `#[err_only_on_alloc_failure]`, \
-                     `#[contract_cases(…)]`, `#[contract_model(…)]`, `#[test]` or `#[inline(always)]`"
+                     `#[contract_cases(…)]`, `#[contract_model(…)]`, `#[test]`, `#[inline(always)]` or `#[clear_registers]`"
                 )),
             };
             let msg = msg.or_else(|| {

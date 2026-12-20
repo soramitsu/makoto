@@ -14,8 +14,10 @@ built and verified.
 """
 import argparse
 from pathlib import Path
+import shutil
 import tempfile
 
+from mixed_receipt import release_compiler
 from source_assumption_cases import OPEN, Package
 
 CONTROL = '''fn set(a: &mut [u32]) requires a.len() == 1 {
@@ -60,10 +62,10 @@ def refused_at(pkg, text, line_text):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--kamotsu', required=True, type=Path)
+    parser.add_argument('--kamotsu', type=Path, help='release compiler (default: current Cargo build)')
     args = parser.parse_args()
-    compiler = args.kamotsu.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix='makoto-loop-cut-') as temp:
+        compiler = shutil.copy2((args.kamotsu or release_compiler()).resolve(strict=True), Path(temp)/'kamotsu')
         pkg = Package(compiler, Path(temp)/'pkg')
         pkg.write(program())
         if pkg.ledger(0):

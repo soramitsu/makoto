@@ -8,7 +8,7 @@ open EvidenceSource EvidenceReplay EvidenceWire
 
 inductive Mode where
   | original | prepared | halves | push | host | crypto | ctor | guarded | records | finite
-  | equality | sequences | contracts | models | closed_store | record_paths | structural_wf | fold_step
+  | equality | sequences | contracts | models | symbolic | closed_store | record_paths | structural_wf | fold_step
   | map_cancel | map_updates | record_concat
   deriving DecidableEq
 
@@ -18,6 +18,7 @@ def select (expected actual : String) (flag : Bool) : Option Mode :=
   if expected = profile4 then
     if actual = finiteContracts ∧ flag then some .contracts
     else if actual = contractModels ∧ flag then some .models
+    else if actual = symbolicModels ∧ flag then some .symbolic
     else if actual = contiguous ∧ flag then some .halves
     else if actual = guardedPush ∧ flag then some .push
     else if actual = hostEquality ∧ flag then some .host
@@ -43,6 +44,7 @@ def select (expected actual : String) (flag : Bool) : Option Mode :=
 theorem selected (p q : String) (flag : Bool) :
     (select p q flag = some .contracts ↔ p = profile4 ∧ q = finiteContracts ∧ flag = true) ∧
     (select p q flag = some .models ↔ p = profile4 ∧ q = contractModels ∧ flag = true) ∧
+    (select p q flag = some .symbolic ↔ p = profile4 ∧ q = symbolicModels ∧ flag = true) ∧
     (select p q flag = some .halves ↔ p = profile4 ∧ q = contiguous ∧ flag = true) ∧
     (select p q flag = some .push ↔ p = profile4 ∧ q = guardedPush ∧ flag = true) ∧
     (select p q flag = some .host ↔ p = profile4 ∧ q = hostEquality ∧ flag = true) ∧
@@ -71,6 +73,8 @@ theorem selected (p q : String) (flag : Bool) :
     by_cases contracts : q = finiteContracts
     · subst q; simp (config := { decide := true })
     by_cases models : q = contractModels
+    · subst q; simp (config := { decide := true })
+    by_cases symbolic : q = symbolicModels
     · subst q; simp (config := { decide := true })
     by_cases halves : q = contiguous
     · subst q; simp (config := { decide := true })
@@ -115,6 +119,11 @@ structure Prepare (G : Type) where
   contractCases : G → Bool
   contractModels : G → Bool
   truth : G
+  /-- Whether the regenerated obligation contains symbolic model facts.
+  Their derivation, and the erasure of those facts and binders below,
+  are trusted Ukehi operations. Neither comes from the certificate. -/
+  hasSymbolic : G → Bool
+  ordinary : G → G
   normal : G → Option G
   adjacent : G → Option G
   push : G → Option G
@@ -134,7 +143,13 @@ structure Prepare (G : Type) where
   map_updates : G → Option G
   record_concat : G → Option G
 
-def target (p : Prepare G) (g : G) : Mode → Option G
+/-- The profile selects the input to preparation. Only the symbolic route
+may use the extra hypotheses of the original, digest-bound obligation. -/
+def input (p : Prepare G) (g : G) (m : Mode) : G :=
+  if m = .symbolic then g else p.ordinary g
+
+def prepare (p : Prepare G) (g : G) : Mode → Option G
+  | .symbolic => if p.hasSymbolic g then p.normal g else none
   | .contracts => if p.contractCases g then some p.truth else none
   | .models => if p.contractModels g then some p.truth else none
   | .original => some g
@@ -157,6 +172,13 @@ def target (p : Prepare G) (g : G) : Mode → Option G
   | .map_updates => p.map_updates g
   | .record_concat => p.record_concat g
 
+def target (p : Prepare G) (g : G) (m : Mode) : Option G :=
+  prepare p (input p g m) m
+
+theorem ordinary_route (p : Prepare G) (g : G) (m : Mode) (h : m ≠ .symbolic) :
+    target p g m = prepare p (p.ordinary g) m := by
+  simp [target,input,h]
+
 /-- A rules-2 goal satisfying either contract predicate requires the
 corresponding profile, even if a different route has a valid witness. -/
 def authorize (version : String) (p : Prepare G) (g : G) (m : Mode) : Option Unit :=
@@ -171,15 +193,27 @@ theorem authorized (v : String) (p : Prepare G) (g : G) (m : Mode) :
 
 theorem finite_route (p : Prepare G) (g goal : G) (v q : String) (flag : Bool) :
     (select v q flag = some .contracts ∧ target p g .contracts = some goal) ↔
-      v = profile4 ∧ q = finiteContracts ∧ flag = true ∧ p.contractCases g = true ∧ p.truth = goal := by
+      v = profile4 ∧ q = finiteContracts ∧ flag = true ∧ p.contractCases (p.ordinary g) = true ∧ p.truth = goal := by
   rw [(selected v q flag).1]
-  cases h : p.contractCases g <;> simp [target,h,and_assoc]
+  cases h : p.contractCases (p.ordinary g) <;> simp [target,input,prepare,h,and_assoc]
 
 theorem model_route (p : Prepare G) (g goal : G) (v q : String) (flag : Bool) :
     (select v q flag = some .models ∧ target p g .models = some goal) ↔
-      v = profile4 ∧ q = contractModels ∧ flag = true ∧ p.contractModels g = true ∧ p.truth = goal := by
+      v = profile4 ∧ q = contractModels ∧ flag = true ∧ p.contractModels (p.ordinary g) = true ∧ p.truth = goal := by
   rw [(selected v q flag).2.1]
-  cases h : p.contractModels g <;> simp [target,h,and_assoc]
+  cases h : p.contractModels (p.ordinary g) <;> simp [target,input,prepare,h,and_assoc]
+
+/-- A symbolic witness must check the normal preparation of the full
+regenerated goal. The concrete contract projections take priority. -/
+theorem symbolic_route (p : Prepare G) (g goal : G) (v q : String) (flag : Bool) :
+    (select v q flag = some .symbolic ∧ authorize v p g .symbolic = some () ∧
+      target p g .symbolic = some goal) ↔
+      v = profile4 ∧ q = symbolicModels ∧ flag = true ∧
+      p.contractCases g = false ∧ p.contractModels g = false ∧
+      p.hasSymbolic g = true ∧ p.normal g = some goal := by
+  rw [(selected v q flag).2.2.1]
+  by_cases h : v = profile4 <;> cases hs : p.hasSymbolic g <;>
+    simp [h,authorize,target,input,prepare,hs,and_assoc]
 
 theorem conflicting_routes (p : Prepare G) (g : G) (m : Mode)
     (hc : p.contractCases g = true) (hm : p.contractModels g = true) :

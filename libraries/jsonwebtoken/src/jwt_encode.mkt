@@ -1,0 +1,215 @@
+// Token encoding: bodies. Contracts are in jwt_encode.spec.mkt.
+
+use base64::Profile;
+
+/// Base64 of `input` to `out[at..]`, whose size `n` the caller has computed
+/// and checked; returns the new end.
+fn put_base64_at(input: &[u8], out: &mut [u8], at: usize, n: usize) -> usize
+    requires (n as int) == base64::encoded_size(input.len() as int, Profile::UrlSafeNoPad)
+    requires (at as int) + (n as int) <= out.len()
+    ensures (result as int) == (at as int) + (n as int)
+    ensures out.len() == old(out).len()
+{
+    let written = base64::encode(&input, &mut out[at..out.len()], Profile::UrlSafeNoPad);
+    match written {
+        Some(m) => at + m,
+        None => at + n,
+    }
+}
+
+/// The unpadded URL-safe base64 size of `size` bytes, or `None` when it
+/// would overflow.
+fn b64_size(size: usize) -> Option<usize>
+    ensures match result {
+        Some(n) => (n as int) == base64::encoded_size(size as int, Profile::UrlSafeNoPad),
+        None => true,
+    }
+{
+    base64::encoded_len(size, Profile::UrlSafeNoPad)
+}
+
+/// `b64(header) "." b64(claims) "."` at the front of `out`, whose sizes the
+/// caller has computed and checked; returns its length.
+fn write_prefix(header: &[u8], claims: &[u8], out: &mut [u8], hs: usize, cs: usize) -> usize
+    requires (hs as int) == base64::encoded_size(header.len() as int, Profile::UrlSafeNoPad)
+    requires (cs as int) == base64::encoded_size(claims.len() as int, Profile::UrlSafeNoPad)
+    requires (hs as int) + (cs as int) + 2 <= out.len()
+    ensures (result as int) == (hs as int) + (cs as int) + 2
+    ensures out.len() == old(out).len()
+{
+    let a = put_base64_at(&header, &mut out, 0, hs);
+    out[a] = 46;
+    let b = put_base64_at(&claims, &mut out, a + 1, cs);
+    out[b] = 46;
+    b + 1
+}
+
+pub fn signing_input(header: &[u8], claims: &[u8], out: &mut [u8]) -> Result<usize, u8> {
+    let parsed = json_scan::parse(&claims, json_scan::SERDE_DEPTH, claims.len());
+    match parsed {
+        Ok(_) => {}
+        Err(_) => {
+            return Err(jwt_alg::JSON);
+        }
+    }
+    let hsize = b64_size(header.len());
+    let hs = match hsize {
+        Some(n) => n,
+        None => {
+            return Err(jwt_alg::BUFFER);
+        }
+    };
+    let csize = b64_size(claims.len());
+    let cs = match csize {
+        Some(n) => n,
+        None => {
+            return Err(jwt_alg::BUFFER);
+        }
+    };
+    if hs > out.len() || cs > out.len() - hs || out.len() - hs - cs < 2 {
+        return Err(jwt_alg::BUFFER);
+    }
+    let used = write_prefix(&header, &claims, &mut out, hs, cs);
+    Ok(used)
+}
+
+/// The whole token: the prefix, then the base64 of `sig` (`ss` bytes), sizes
+/// computed and checked by the caller; returns its length.
+fn write_signature(sig: &[u8; 64], out: &mut [u8], at: usize, ss: usize) -> usize
+    requires (ss as int) == base64::encoded_size(64, Profile::UrlSafeNoPad)
+    requires (at as int) + (ss as int) <= out.len()
+    ensures (result as int) == (at as int) + (ss as int)
+    ensures out.len() == old(out).len()
+{
+    put_base64_at(&sig, &mut out, at, ss)
+}
+
+/// The three base64 sizes of a token and whether the whole token fits in
+/// `room`: `ok` false when a size overflows or the token does not fit.
+struct TokenSizes {
+    ok: bool,
+    hs: usize,
+    cs: usize,
+    ss: usize,
+}
+
+fn token_sizes(header_len: usize, claims_len: usize, room: usize) -> TokenSizes
+    ensures result.ok ==> (result.hs as int) == base64::encoded_size(header_len as int, Profile::UrlSafeNoPad)
+    ensures result.ok ==> (result.cs as int) == base64::encoded_size(claims_len as int, Profile::UrlSafeNoPad)
+    ensures result.ok ==> (result.ss as int) == base64::encoded_size(64, Profile::UrlSafeNoPad)
+    ensures result.ok ==> (result.hs as int) + (result.cs as int) + 2 + (result.ss as int) <= room
+{
+    let none = TokenSizes { ok: false, hs: 0, cs: 0, ss: 0 };
+    let hsize = b64_size(header_len);
+    let hs = match hsize {
+        Some(n) => n,
+        None => {
+            return none;
+        }
+    };
+    let csize = b64_size(claims_len);
+    let cs = match csize {
+        Some(n) => n,
+        None => {
+            return none;
+        }
+    };
+    let ssize = b64_size(64);
+    let ss = match ssize {
+        Some(n) => n,
+        None => {
+            return none;
+        }
+    };
+    if hs > room || cs > room - hs || room - hs - cs < 2 || ss > room - hs - cs - 2 {
+        return none;
+    }
+    TokenSizes { ok: true, hs: hs, cs: cs, ss: ss }
+}
+
+/// `JSON` when `claims` is not one JSON document.
+fn claims_json(claims: &[u8]) -> u8
+    ensures result == jwt_alg::OK || result == jwt_alg::JSON
+{
+    let parsed = json_scan::parse(&claims, json_scan::SERDE_DEPTH, claims.len());
+    match parsed {
+        Ok(_) => jwt_alg::OK,
+        Err(_) => jwt_alg::JSON,
+    }
+}
+
+/// The EdDSA token for an already serialized header.
+fn sign_eddsa(header: &[u8], claims: &[u8], seed: &[u8; 32], out: &mut [u8]) -> Result<usize, u8>
+    ensures is_ok(result) ==> unwrap_spec(result) <= out.len()
+    ensures is_err(result) ==> forall |k in 0..out.len()| out[k] == old(out)[k]
+    ensures out.len() == old(out).len()
+{
+    let j = claims_json(&claims);
+    if j != jwt_alg::OK {
+        return Err(jwt_alg::JSON);
+    }
+    let z = token_sizes(header.len(), claims.len(), out.len());
+    if !z.ok {
+        return Err(jwt_alg::BUFFER);
+    }
+    let used = write_prefix(&header, &claims, &mut out, z.hs, z.cs);
+    let mut sig = [0u8; 64];
+    let signed = ed25519_dalek::sign(&seed, &out, used - 1, &mut sig);
+    if !signed {
+        return Err(jwt_alg::INVALID_KEY);
+    }
+    let end = write_signature(&sig, &mut out, used, z.ss);
+    Ok(end)
+}
+
+/// The ES256 token for an already serialized header.
+fn sign_es256(header: &[u8], claims: &[u8], secret: &[u8; 32], out: &mut [u8]) -> Result<usize, u8>
+    ensures is_ok(result) ==> unwrap_spec(result) <= out.len()
+    ensures is_err(result) && result != Err(jwt_alg::INVALID_KEY) ==> forall |k in 0..out.len()| out[k] == old(out)[k]
+    ensures out.len() == old(out).len()
+{
+    let j = claims_json(&claims);
+    if j != jwt_alg::OK {
+        return Err(jwt_alg::JSON);
+    }
+    let z = token_sizes(header.len(), claims.len(), out.len());
+    if !z.ok {
+        return Err(jwt_alg::BUFFER);
+    }
+    let valid = p256::secret_key_valid(&secret);
+    if !valid {
+        return Err(jwt_alg::INVALID_KEY);
+    }
+    let used = write_prefix(&header, &claims, &mut out, z.hs, z.cs);
+    let mut sig = [0u8; 64];
+    let signed = p256::sign_sha256(&secret, &out[0..used - 1], &mut sig);
+    if !signed {
+        return Err(jwt_alg::INVALID_KEY);
+    }
+    let end = write_signature(&sig, &mut out, used, z.ss);
+    Ok(end)
+}
+
+pub fn encode_eddsa(kid: &[u8], has_kid: bool, claims: &[u8], seed: &[u8; 32], out: &mut [u8]) -> Result<usize, u8> {
+    let mut header = [0u8; 512];
+    let written = jwt_header::write_new(jwt_alg::EDDSA, &kid, has_kid, &mut header);
+    let hl = match written {
+        Ok(n) => n,
+        Err(e) => {
+            return Err(e);
+        }
+    };
+    sign_eddsa(&header[0..hl], &claims, &seed, &mut out)
+}
+
+pub fn encode_es256(kid: &[u8], has_kid: bool, claims: &[u8], secret: &[u8; 32], out: &mut [u8]) -> Result<usize, u8> {
+    let mut header = [0u8; 512];
+    let written = jwt_header::write_new(jwt_alg::ES256, &kid, has_kid, &mut header);
+    let hl = match written {
+        Ok(n) => n,
+        Err(e) => {
+            return Err(e);
+        }
+    };
+    sign_es256(&header[0..hl], &claims, &secret, &mut out)
+}

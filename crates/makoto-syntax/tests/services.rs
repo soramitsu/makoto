@@ -664,4 +664,6 @@ fn linear_structs_in_spec_files() {
     let tree = accept(SPEC, "#[linear]\npub struct File {\n    h: i64,\n}\n");
     assert_eq!(tree, "(file spec (item (attr linear) pub (struct File (field h i64))))");
     assert_eq!(beyond_0_1(SPEC, "#[linear] pub struct File { h: i64 }"), [codes::BAD_ATTRIBUTE]);
+    // D-212: `#[clear_registers]` is a 0.2 attribute.
+    assert_eq!(beyond_0_1(IMPL, "#[clear_registers] fn f() {}"), [codes::BAD_ATTRIBUTE]);
 }

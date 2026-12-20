@@ -1,0 +1,1132 @@
+fn err(kind: u8, at: usize) -> JsonError {
+    JsonError { kind: kind, offset: at }
+}
+
+/// Records the refusal `kind` unless one is already recorded.
+fn refuse(w: &mut Writer, kind: u8)
+    ensures w.len == old(w).len
+    ensures w.error.kind != 0
+{
+    if w.error.kind == 0 {
+        let at = w.len;
+        if kind == 0 {
+            w.error = JsonError { kind: json_scan::ERR_STATE, offset: at };
+        } else {
+            w.error = JsonError { kind: kind, offset: at };
+        }
+    }
+}
+
+/// Whether the container at depth `d` is an object.
+fn is_object(objects: u128, d: usize) -> bool {
+    if d >= 128 {
+        return false;
+    }
+    let bit = 1u128 <<% (d as u32);
+    (objects & bit) != 0
+}
+
+pub fn new(canonical: bool) -> Writer {
+    Writer {
+        len: 0,
+        depth: 0,
+        objects: 0,
+        keys: [0; 128],
+        first: true,
+        expect: EXPECT_VALUE,
+        canonical: canonical,
+        error: JsonError { kind: 0, offset: 0 },
+    }
+}
+
+pub fn finish(w: Writer) -> Result<usize, JsonError> {
+    if w.error.kind != 0 {
+        return Err(w.error);
+    }
+    if w.expect != EXPECT_DONE {
+        return Err(err(json_scan::ERR_STATE, w.len));
+    }
+    Ok(w.len)
+}
+
+/// Starts a value: 0 when it needs no separator, 1 when a comma goes
+/// first, 2 when refused (the error is recorded).
+fn open_value(w: &mut Writer) -> usize
+    ensures result <= 2
+    ensures w.len == old(w).len
+    ensures result == 2 ==> w.error.kind != 0
+{
+    if w.error.kind != 0 {
+        return 2;
+    }
+    if w.depth > WRITE_DEPTH || w.expect != EXPECT_VALUE {
+        refuse(&mut w, json_scan::ERR_STATE);
+        return 2;
+    }
+    if w.depth > 0 && !w.first && !is_object(w.objects, w.depth - 1) {
+        return 1;
+    }
+    0
+}
+
+/// Records that a value is complete.
+fn close_value(w: &mut Writer)
+    ensures w.len == old(w).len
+{
+    w.first = false;
+    if w.depth == 0 {
+        w.expect = EXPECT_DONE;
+    } else {
+        if is_object(w.objects, w.depth - 1) {
+            w.expect = EXPECT_KEY;
+        } else {
+            w.expect = EXPECT_VALUE;
+        }
+    }
+}
+
+/// Opens a container level after its bracket was written.
+fn open_level(w: &mut Writer, object: bool)
+    ensures w.len == old(w).len
+{
+    let d = w.depth;
+    if d >= WRITE_DEPTH {
+        return;
+    }
+    let bit = 1u128 <<% (d as u32);
+    if object {
+        w.objects = w.objects | bit;
+        if w.canonical {
+            w.keys[d] = NO_KEY;
+        }
+        w.expect = EXPECT_KEY;
+    } else {
+        w.objects = w.objects & !bit;
+        w.expect = EXPECT_VALUE;
+    }
+    w.depth = d + 1;
+    w.first = true;
+}
+
+/// Checks that the innermost container may close now: 0 when it may,
+/// 1 when refused (the error is recorded).
+fn can_close(w: &mut Writer, object: bool) -> usize
+    ensures result <= 1
+    ensures w.len == old(w).len
+    ensures result == 1 ==> w.error.kind != 0
+{
+    if w.error.kind != 0 {
+        return 1;
+    }
+    if w.depth == 0 || w.depth > WRITE_DEPTH {
+        refuse(&mut w, json_scan::ERR_STATE);
+        return 1;
+    }
+    let inner = is_object(w.objects, w.depth - 1);
+    if inner != object {
+        refuse(&mut w, json_scan::ERR_STATE);
+        return 1;
+    }
+    if object && w.expect != EXPECT_KEY {
+        refuse(&mut w, json_scan::ERR_STATE);
+        return 1;
+    }
+    if !object && w.expect != EXPECT_VALUE {
+        refuse(&mut w, json_scan::ERR_STATE);
+        return 1;
+    }
+    0
+}
+
+/// Closes the innermost level after its bracket was written.
+fn close_level(w: &mut Writer)
+    ensures w.len == old(w).len
+{
+    if w.depth == 0 {
+        return;
+    }
+    let d = w.depth - 1;
+    if d < 128 {
+        let bit = 1u128 <<% (d as u32);
+        w.objects = w.objects & !bit;
+    }
+    w.depth = d;
+    close_value(&mut w);
+}
+
+/// The size of the escaped form of the text byte `b`.
+fn escape_size(b: u8) -> usize
+    ensures 1 <= result && result <= 6
+{
+    if b == 34 || b == 92 || b == 8 || b == 9 || b == 10 || b == 12 || b == 13 {
+        return 2;
+    }
+    if b < 32 {
+        return 6;
+    }
+    1
+}
+
+fn hex_lower(d: u8) -> u8 {
+    if d < 10 {
+        return 48 + d;
+    }
+    if d < 16 {
+        return 87 + d;
+    }
+    48
+}
+
+/// Byte `k` of the escaped form of the text byte `b`.
+fn escape_byte(b: u8, k: usize) -> u8 {
+    let size = escape_size(b);
+    if size == 1 {
+        return b;
+    }
+    if k == 0 {
+        return 92;
+    }
+    if size == 2 {
+        if b == 34 {
+            return 34;
+        }
+        if b == 92 {
+            return 92;
+        }
+        if b == 8 {
+            return 98;
+        }
+        if b == 9 {
+            return 116;
+        }
+        if b == 10 {
+            return 110;
+        }
+        if b == 12 {
+            return 102;
+        }
+        return 114;
+    }
+    if k == 1 {
+        return 117;
+    }
+    if k == 2 || k == 3 {
+        return 48;
+    }
+    if k == 4 {
+        return hex_lower(b / 16);
+    }
+    hex_lower(b % 16)
+}
+
+/// The size of the string token for `text`, or `usize::MAX` when the text
+/// is too long to measure.
+fn string_size(text: &[u8]) -> usize
+    ensures result >= 2
+{
+    if text.len() > 1000000000000000 {
+        return usize::MAX;
+    }
+    let mut n: usize = 2;
+    let mut i: usize = 0;
+    while i < text.len()
+        invariant i <= text.len() && text.len() <= 1000000000000000 && 2 <= n && n <= 2 + 6 * i
+        decreases text.len() - i
+    {
+        n += escape_size(text[i]);
+        i += 1;
+    }
+    n
+}
+
+/// The number of decimal digits of `v`.
+fn digit_count(v: u128) -> usize
+    ensures 1 <= result && result <= 39
+{
+    let mut n: usize = 1;
+    let mut x = v;
+    while x >= 10 && n < 39
+        invariant 1 <= n && n <= 39
+        decreases 39 - n
+    {
+        x = x / 10;
+        n += 1;
+    }
+    n
+}
+
+/// Writes the decimal digits of `v` at `buf[at..]`; the end, or 0 when
+/// they do not fit.
+fn put_digits(buf: &mut [u8], at: usize, v: u128) -> usize
+    ensures result == 0 || (at < result && result <= buf.len())
+    ensures buf.len() == old(buf).len()
+{
+    let n = digit_count(v);
+    if at > buf.len() || buf.len() - at < n {
+        return 0;
+    }
+    let mut x = v;
+    let mut k = n;
+    while k > 0
+        invariant k <= n && at + n <= buf.len()
+        decreases k
+    {
+        k -= 1;
+        let d = (x % 10) as u8;
+        buf[at + k] = 48 + d;
+        x = x / 10;
+    }
+    at + n
+}
+
+/// The magnitude of `v`.
+fn magnitude(v: i128) -> u128 {
+    if v >= 0 {
+        return v as u128;
+    }
+    let m = 0 - (v + 1);
+    (m as u128) + 1
+}
+
+/// Byte `k` of the UTF-8 encoding of `code`.
+fn utf8_byte(code: u32, k: usize) -> u8 {
+    if code < 128 {
+        return code as u8;
+    }
+    if code < 2048 {
+        if k == 0 {
+            return (192 + code / 64) as u8;
+        }
+        return (128 + code % 64) as u8;
+    }
+    if code < 65536 {
+        if k == 0 {
+            return (224 + code / 4096) as u8;
+        }
+        if k == 1 {
+            return (128 + (code / 64) % 64) as u8;
+        }
+        return (128 + code % 64) as u8;
+    }
+    if code > 1114111 {
+        return 0;
+    }
+    if k == 0 {
+        return (240 + code / 262144) as u8;
+    }
+    if k == 1 {
+        return (128 + (code / 4096) % 64) as u8;
+    }
+    if k == 2 {
+        return (128 + (code / 64) % 64) as u8;
+    }
+    (128 + code % 64) as u8
+}
+
+fn utf8_len(code: u32) -> usize
+    ensures 1 <= result && result <= 4
+{
+    if code < 128 {
+        return 1;
+    }
+    if code < 2048 {
+        return 2;
+    }
+    if code < 65536 {
+        return 3;
+    }
+    4
+}
+
+/// Orders the key token starting at `prev` in `out` against the raw UTF-8
+/// key `name`, both by the bytes of the decoded key.
+fn key_order(out: &[u8], prev: usize, name: &[u8]) -> u8
+    ensures result <= 3
+{
+    let limit = out.len();
+    if prev >= limit || out[prev] != 34 {
+        return json_read::ORDER_ERROR;
+    }
+    let mut i = prev + 1;
+    let mut j: usize = 0;
+    while i < limit
+        invariant prev < i && i <= limit && limit == out.len() && j <= name.len()
+        decreases limit - i
+    {
+        if out[i] == 34 {
+            if j == name.len() {
+                return json_read::ORDER_EQUAL;
+            }
+            return json_read::ORDER_LESS;
+        }
+        let c = json_scan::char_at(&out, i, limit);
+        if c.next == 0 {
+            return json_read::ORDER_ERROR;
+        }
+        let size = utf8_len(c.code);
+        let mut k: usize = 0;
+        while k < size
+            invariant k <= size && j <= name.len()
+            decreases size - k
+        {
+            if j >= name.len() {
+                return json_read::ORDER_GREATER;
+            }
+            let b = utf8_byte(c.code, k);
+            if b < name[j] {
+                return json_read::ORDER_LESS;
+            }
+            if b > name[j] {
+                return json_read::ORDER_GREATER;
+            }
+            j += 1;
+            k += 1;
+        }
+        i = c.next;
+    }
+    json_read::ORDER_ERROR
+}
+
+/// Checks a key against the previous key of the innermost object in
+/// canonical mode: 0 when it may follow, else the refusal kind.
+fn key_refusal(w: &Writer, out: &[u8], name: &[u8]) -> u8 {
+    if !w.canonical || w.depth == 0 || w.depth > 128 {
+        return 0;
+    }
+    let prev = w.keys[w.depth - 1];
+    if prev == NO_KEY {
+        return 0;
+    }
+    let order = key_order(&out, prev, &name);
+    if order == json_read::ORDER_LESS {
+        return 0;
+    }
+    if order == json_read::ORDER_EQUAL {
+        return json_scan::ERR_DUPLICATE;
+    }
+    if order == json_read::ORDER_GREATER {
+        return json_scan::ERR_ORDER;
+    }
+    json_scan::ERR_STATE
+}
+
+/// Starts a key: the separator size (0 or 1), or 2 when refused.
+fn open_key(w: &mut Writer, out: &[u8], name: &[u8]) -> usize
+    ensures result <= 2
+    ensures w.len == old(w).len
+    ensures result == 2 ==> w.error.kind != 0
+{
+    if w.error.kind != 0 {
+        return 2;
+    }
+    if w.depth == 0 || w.depth > WRITE_DEPTH || w.expect != EXPECT_KEY {
+        refuse(&mut w, json_scan::ERR_STATE);
+        return 2;
+    }
+    if !is_object(w.objects, w.depth - 1) {
+        refuse(&mut w, json_scan::ERR_STATE);
+        return 2;
+    }
+    if !json_scan::utf8_valid(&name) {
+        refuse(&mut w, json_scan::ERR_UTF8);
+        return 2;
+    }
+    let kind = key_refusal(&w, &out, &name);
+    if kind != 0 {
+        refuse(&mut w, kind);
+        return 2;
+    }
+    if w.first {
+        return 0;
+    }
+    1
+}
+
+/// Records a written key whose token starts at output offset `at`.
+fn close_key(w: &mut Writer, at: usize)
+    ensures w.len == old(w).len
+{
+    if w.canonical && w.depth > 0 && w.depth <= 128 {
+        w.keys[w.depth - 1] = at;
+    }
+    w.first = false;
+    w.expect = EXPECT_VALUE;
+}
+
+/// Checks that a raw span may be written: 0 when it may, else the kind.
+fn raw_refusal(w: &Writer, data: &[u8], s: Span) -> u8 {
+    if s.start >= s.end || s.end > data.len() || w.depth > WRITE_DEPTH {
+        return json_scan::ERR_SPAN;
+    }
+    let mut fault = err(json_scan::ERR_NONE, 0);
+    let e = json_scan::value_end(&data, s.start, s.end, WRITE_DEPTH - w.depth, &mut fault);
+    if e == 0 {
+        if fault.kind == 0 {
+            return json_scan::ERR_SPAN;
+        }
+        return fault.kind;
+    }
+    if e != s.end {
+        return json_scan::ERR_SPAN;
+    }
+    if w.canonical && !json_canon::span_canonical(&data, s, json_canon::PROFILE_KASUMI) {
+        return json_scan::ERR_NONCANONICAL;
+    }
+    0
+}
+
+// ---- the fixed-slice family -------------------------------------------
+
+/// Copies `buf[0..n]` to `out[w.len..]` and advances, or refuses whole.
+fn emit_slice(w: &mut Writer, out: &mut [u8], buf: &[u8], n: usize) -> bool
+    requires 0 < n && n <= buf.len()
+    ensures out.len() == old(out).len()
+    ensures result ==> old(w).len < w.len && w.len <= out.len()
+    ensures !result ==> w.len == old(w).len && w.error.kind != 0
+{
+    let at = w.len;
+    let size = out.len();
+    if at > size || size - at < n {
+        let need = if at > usize::MAX - n { usize::MAX } else { at + n };
+        refuse(&mut w, json_scan::ERR_FIT);
+        if w.error.kind == json_scan::ERR_FIT {
+            w.error.offset = need;
+        }
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n <= buf.len() && at + n <= size && size == out.len()
+        decreases n - i
+    {
+        out[at + i] = buf[i];
+        i += 1;
+    }
+    w.len = at + n;
+    true
+}
+
+fn container_slice(w: &mut Writer, out: &mut [u8], object: bool) -> bool
+    ensures out.len() == old(out).len()
+    ensures result ==> old(w).len < w.len && w.len <= out.len()
+    ensures !result ==> w.len == old(w).len && w.error.kind != 0
+{
+    let sep = open_value(&mut w);
+    if sep == 2 {
+        return false;
+    }
+    if w.depth >= WRITE_DEPTH {
+        refuse(&mut w, json_scan::ERR_DEPTH);
+        return false;
+    }
+    let mut buf = [44u8, 0u8];
+    let bracket: u8 = if object { 123 } else { 91 };
+    let mut n: usize = 1;
+    if sep == 1 {
+        buf[1] = bracket;
+        n = 2;
+    } else {
+        buf[0] = bracket;
+    }
+    let ok = emit_slice(&mut w, &mut out, &buf, n);
+    if !ok {
+        return false;
+    }
+    open_level(&mut w, object);
+    true
+}
+
+fn close_slice(w: &mut Writer, out: &mut [u8], object: bool) -> bool
+    ensures out.len() == old(out).len()
+    ensures result ==> old(w).len < w.len && w.len <= out.len()
+    ensures !result ==> w.len == old(w).len && w.error.kind != 0
+{
+    let refused = can_close(&mut w, object);
+    if refused != 0 {
+        return false;
+    }
+    let bracket: u8 = if object { 125 } else { 93 };
+    let buf = [bracket];
+    let ok = emit_slice(&mut w, &mut out, &buf, 1);
+    if !ok {
+        return false;
+    }
+    close_level(&mut w);
+    true
+}
+
+/// Writes a scalar token held in `buf[0..n]` (after a separator if `sep`).
+fn scalar_slice(w: &mut Writer, out: &mut [u8], token: &[u8]) -> bool
+    ensures out.len() == old(out).len()
+    ensures result ==> old(w).len < w.len && w.len <= out.len()
+    ensures !result ==> w.len == old(w).len && w.error.kind != 0
+{
+    let sep = open_value(&mut w);
+    if sep == 2 {
+        return false;
+    }
+    if token.len() == 0 || token.len() > 40 {
+        refuse(&mut w, json_scan::ERR_STATE);
+        return false;
+    }
+    let mut buf = [0u8; 41];
+    let mut n: usize = 0;
+    if sep == 1 {
+        buf[0] = 44;
+        n = 1;
+    }
+    let mut i: usize = 0;
+    while i < token.len()
+        invariant i <= token.len() && token.len() <= 40 && n <= 1 && buf.len() == 41
+        decreases token.len() - i
+    {
+        buf[n + i] = token[i];
+        i += 1;
+    }
+    let total = n + token.len();
+    let ok = emit_slice(&mut w, &mut out, &buf, total);
+    if !ok {
+        return false;
+    }
+    close_value(&mut w);
+    true
+}
+
+/// The decimal text of `v` (with a minus sign when `negative`) in `buf`;
+/// its length.
+fn integer_text(buf: &mut [u8], v: u128, negative: bool) -> usize
+    requires buf.len() == 40
+    ensures result <= 40
+    ensures buf.len() == old(buf).len()
+{
+    let mut at: usize = 0;
+    if negative {
+        buf[0] = 45;
+        at = 1;
+    }
+    let e = put_digits(&mut buf, at, v);
+    e
+}
+
+/// Writes `"` + escaped `text` + `"` at `out[at..]`; the end, or 0.
+fn put_string(out: &mut [u8], at: usize, text: &[u8]) -> usize
+    ensures result == 0 || (at < result && result <= out.len())
+    ensures out.len() == old(out).len()
+{
+    let size = out.len();
+    if at >= size {
+        return 0;
+    }
+    out[at] = 34;
+    let mut a = at + 1;
+    let mut i: usize = 0;
+    while i < text.len()
+        invariant i <= text.len() && at < a && a <= size && size == out.len()
+        decreases text.len() - i
+    {
+        let b = text[i];
+        let m = escape_size(b);
+        if a > size || size - a < m {
+            return 0;
+        }
+        let mut k: usize = 0;
+        while k < m
+            invariant k <= m && a + m <= size && size == out.len()
+            decreases m - k
+        {
+            out[a + k] = escape_byte(b, k);
+            k += 1;
+        }
+        a += m;
+        i += 1;
+    }
+    if a >= size {
+        return 0;
+    }
+    out[a] = 34;
+    a + 1
+}
+
+/// Writes a string token, after a comma when `sep` is 1 and followed by a
+/// colon when `colon`; refuses whole when it does not fit.
+fn text_slice(w: &mut Writer, out: &mut [u8], text: &[u8], sep: usize, colon: bool) -> bool
+    requires sep <= 1
+    ensures out.len() == old(out).len()
+    ensures result ==> old(w).len < w.len && w.len <= out.len()
+    ensures !result ==> w.len == old(w).len && w.error.kind != 0
+{
+    let body = string_size(&text);
+    let extra: usize = if colon { sep + 1 } else { sep };
+    let at = w.len;
+    let size = out.len();
+    if body > usize::MAX - 2 || at > size || size - at < body + extra {
+        refuse(&mut w, json_scan::ERR_FIT);
+        if w.error.kind == json_scan::ERR_FIT {
+            w.error.offset = if body > usize::MAX - 2 || at > usize::MAX - body - 2 { usize::MAX } else { at + body + extra };
+        }
+        return false;
+    }
+    let mut a = at;
+    if sep == 1 {
+        out[a] = 44;
+        a += 1;
+    }
+    let e = put_string(&mut out, a, &text);
+    if e == 0 {
+        refuse(&mut w, json_scan::ERR_FIT);
+        return false;
+    }
+    let mut end = e;
+    if colon {
+        if end >= size {
+            refuse(&mut w, json_scan::ERR_FIT);
+            return false;
+        }
+        out[end] = 58;
+        end += 1;
+    }
+    w.len = end;
+    true
+}
+
+pub fn begin_object(w: &mut Writer, out: &mut [u8]) -> bool {
+    let ok = container_slice(&mut w, &mut out, true);
+    ok
+}
+
+pub fn end_object(w: &mut Writer, out: &mut [u8]) -> bool {
+    let ok = close_slice(&mut w, &mut out, true);
+    ok
+}
+
+pub fn begin_array(w: &mut Writer, out: &mut [u8]) -> bool {
+    let ok = container_slice(&mut w, &mut out, false);
+    ok
+}
+
+pub fn end_array(w: &mut Writer, out: &mut [u8]) -> bool {
+    let ok = close_slice(&mut w, &mut out, false);
+    ok
+}
+
+pub fn key(w: &mut Writer, out: &mut [u8], name: &[u8]) -> bool {
+    let sep = open_key(&mut w, &out, &name);
+    if sep == 2 {
+        return false;
+    }
+    let at = if sep == 1 && w.len < usize::MAX { w.len + 1 } else { w.len };
+    let ok = text_slice(&mut w, &mut out, &name, sep, true);
+    if !ok {
+        return false;
+    }
+    close_key(&mut w, at);
+    true
+}
+
+pub fn string(w: &mut Writer, out: &mut [u8], text: &[u8]) -> bool {
+    let sep = open_value(&mut w);
+    if sep == 2 {
+        return false;
+    }
+    if !json_scan::utf8_valid(&text) {
+        refuse(&mut w, json_scan::ERR_UTF8);
+        return false;
+    }
+    let ok = text_slice(&mut w, &mut out, &text, sep, false);
+    if !ok {
+        return false;
+    }
+    close_value(&mut w);
+    true
+}
+
+pub fn unsigned(w: &mut Writer, out: &mut [u8], v: u128) -> bool {
+    let mut buf = [0u8; 40];
+    let n = integer_text(&mut buf, v, false);
+    if n == 0 {
+        refuse(&mut w, json_scan::ERR_STATE);
+        return false;
+    }
+    let ok = scalar_slice(&mut w, &mut out, &buf[0..n]);
+    ok
+}
+
+pub fn signed(w: &mut Writer, out: &mut [u8], v: i128) -> bool {
+    let mut buf = [0u8; 40];
+    let n = integer_text(&mut buf, magnitude(v), v < 0);
+    if n == 0 {
+        refuse(&mut w, json_scan::ERR_STATE);
+        return false;
+    }
+    let ok = scalar_slice(&mut w, &mut out, &buf[0..n]);
+    ok
+}
+
+pub fn boolean(w: &mut Writer, out: &mut [u8], v: bool) -> bool {
+    if v {
+        let ok = scalar_slice(&mut w, &mut out, b"true");
+        return ok;
+    }
+    let ok = scalar_slice(&mut w, &mut out, b"false");
+    ok
+}
+
+pub fn null(w: &mut Writer, out: &mut [u8]) -> bool {
+    let ok = scalar_slice(&mut w, &mut out, b"null");
+    ok
+}
+
+pub fn raw(w: &mut Writer, out: &mut [u8], data: &[u8], s: Span) -> bool {
+    let sep = open_value(&mut w);
+    if sep == 2 {
+        return false;
+    }
+    let kind = raw_refusal(&w, &data, s);
+    if kind != 0 {
+        refuse(&mut w, kind);
+        return false;
+    }
+    if s.start >= s.end || s.end > data.len() {
+        refuse(&mut w, json_scan::ERR_SPAN);
+        return false;
+    }
+    let at = w.len;
+    let size = out.len();
+    let n = s.end - s.start;
+    if n > usize::MAX - 1 || at > size || size - at < n + sep {
+        refuse(&mut w, json_scan::ERR_FIT);
+        if w.error.kind == json_scan::ERR_FIT {
+            w.error.offset = if n > usize::MAX - 1 || at > usize::MAX - n - 1 { usize::MAX } else { at + n + sep };
+        }
+        return false;
+    }
+    let mut a = at;
+    if sep == 1 {
+        out[a] = 44;
+        a += 1;
+    }
+    let mut i = s.start;
+    while i < s.end
+        invariant s.start <= i && i <= s.end && s.end <= data.len()
+        invariant a == at + sep + (i - s.start) && at + sep + n <= size && size == out.len()
+        decreases s.end - i
+    {
+        out[a] = data[i];
+        a += 1;
+        i += 1;
+    }
+    w.len = a;
+    close_value(&mut w);
+    true
+}
+
+// ---- the Vec family ---------------------------------------------------
+
+/// Appends `b`.
+fn push1(out: &mut Vec<u8>, b: u8) -> bool
+    uses alloc
+{
+    let ok = vec_try_reserve(&mut out, 1);
+    if !ok {
+        return false;
+    }
+    vec_push(&mut out, b);
+    true
+}
+
+/// Appends `bytes` and advances `w.len` by its length, or refuses.
+fn emit_vec(w: &mut Writer, out: &mut Vec<u8>, bytes: &[u8]) -> bool
+    uses alloc
+    ensures result ==> old(w).len < w.len
+    ensures !result ==> w.len == old(w).len && w.error.kind != 0
+{
+    let n = bytes.len();
+    if n == 0 || w.len > usize::MAX - n {
+        refuse(&mut w, json_scan::ERR_SIZE);
+        return false;
+    }
+    let ok = vec_try_reserve(&mut out, n);
+    if !ok {
+        refuse(&mut w, json_scan::ERR_ALLOC);
+        return false;
+    }
+    vec_extend_from_slice(&mut out, &bytes);
+    w.len = w.len + n;
+    true
+}
+
+/// Appends a comma when `sep` is 1, then `bytes`, and advances `w.len` by
+/// both, or refuses (after a refusal `out` may hold the comma).
+fn emit_vec_after(w: &mut Writer, out: &mut Vec<u8>, sep: usize, bytes: &[u8]) -> bool
+    uses alloc
+    requires sep <= 1
+    ensures result ==> old(w).len < w.len
+    ensures !result ==> w.len == old(w).len && w.error.kind != 0
+{
+    let n = bytes.len();
+    if n == 0 || n > usize::MAX - 1 || w.len > usize::MAX - n - 1 {
+        refuse(&mut w, json_scan::ERR_SIZE);
+        return false;
+    }
+    if sep == 1 {
+        let c = push1(&mut out, 44);
+        if !c {
+            refuse(&mut w, json_scan::ERR_ALLOC);
+            return false;
+        }
+    }
+    let ok = vec_try_reserve(&mut out, n);
+    if !ok {
+        refuse(&mut w, json_scan::ERR_ALLOC);
+        return false;
+    }
+    vec_extend_from_slice(&mut out, &bytes);
+    w.len = w.len + n + sep;
+    true
+}
+
+fn container_vec(w: &mut Writer, out: &mut Vec<u8>, object: bool) -> bool
+    uses alloc
+    ensures result ==> old(w).len < w.len
+    ensures !result ==> w.len == old(w).len && w.error.kind != 0
+{
+    let sep = open_value(&mut w);
+    if sep == 2 {
+        return false;
+    }
+    if w.depth >= WRITE_DEPTH {
+        refuse(&mut w, json_scan::ERR_DEPTH);
+        return false;
+    }
+    let bracket: u8 = if object { 123 } else { 91 };
+    let buf = [44u8, bracket];
+    let ok = emit_vec(&mut w, &mut out, &buf[1 - sep..2]);
+    if !ok {
+        return false;
+    }
+    open_level(&mut w, object);
+    true
+}
+
+fn close_vec(w: &mut Writer, out: &mut Vec<u8>, object: bool) -> bool
+    uses alloc
+    ensures result ==> old(w).len < w.len
+    ensures !result ==> w.len == old(w).len && w.error.kind != 0
+{
+    let refused = can_close(&mut w, object);
+    if refused != 0 {
+        return false;
+    }
+    let bracket: u8 = if object { 125 } else { 93 };
+    let buf = [bracket];
+    let ok = emit_vec(&mut w, &mut out, &buf);
+    if !ok {
+        return false;
+    }
+    close_level(&mut w);
+    true
+}
+
+fn scalar_vec(w: &mut Writer, out: &mut Vec<u8>, token: &[u8]) -> bool
+    uses alloc
+    ensures result ==> old(w).len < w.len
+    ensures !result ==> w.len == old(w).len && w.error.kind != 0
+{
+    let sep = open_value(&mut w);
+    if sep == 2 {
+        return false;
+    }
+    if token.len() == 0 || token.len() > 40 {
+        refuse(&mut w, json_scan::ERR_STATE);
+        return false;
+    }
+    let mut buf = [0u8; 41];
+    let mut n: usize = 0;
+    if sep == 1 {
+        buf[0] = 44;
+        n = 1;
+    }
+    let mut i: usize = 0;
+    while i < token.len()
+        invariant i <= token.len() && token.len() <= 40 && n <= 1 && buf.len() == 41
+        decreases token.len() - i
+    {
+        buf[n + i] = token[i];
+        i += 1;
+    }
+    let total = n + token.len();
+    let ok = emit_vec(&mut w, &mut out, &buf[0..total]);
+    if !ok {
+        return false;
+    }
+    close_value(&mut w);
+    true
+}
+
+/// Appends a string token (comma first when `sep` is 1, colon after when
+/// `colon`) and advances `w.len`.
+fn text_vec(w: &mut Writer, out: &mut Vec<u8>, text: &[u8], sep: usize, colon: bool) -> bool
+    uses alloc
+    requires sep <= 1
+    ensures result ==> old(w).len < w.len
+    ensures !result ==> w.len == old(w).len && w.error.kind != 0
+{
+    let body = string_size(&text);
+    let extra: usize = if colon { sep + 1 } else { sep };
+    if body > usize::MAX - 2 || w.len > usize::MAX - body - 2 {
+        refuse(&mut w, json_scan::ERR_SIZE);
+        return false;
+    }
+    let total = body + extra;
+    let reserved = vec_try_reserve(&mut out, total);
+    if !reserved {
+        refuse(&mut w, json_scan::ERR_ALLOC);
+        return false;
+    }
+    let mut ok = true;
+    if sep == 1 {
+        ok = push1(&mut out, 44);
+    }
+    if ok {
+        ok = push1(&mut out, 34);
+    }
+    let mut i: usize = 0;
+    while ok && i < text.len()
+        invariant i <= text.len()
+        decreases text.len() - i
+    {
+        let b = text[i];
+        let m = escape_size(b);
+        let mut k: usize = 0;
+        while ok && k < m
+            invariant k <= m
+            decreases m - k
+        {
+            ok = push1(&mut out, escape_byte(b, k));
+            k += 1;
+        }
+        i += 1;
+    }
+    if ok {
+        ok = push1(&mut out, 34);
+    }
+    if ok && colon {
+        ok = push1(&mut out, 58);
+    }
+    if !ok {
+        refuse(&mut w, json_scan::ERR_ALLOC);
+        return false;
+    }
+    w.len = w.len + total;
+    true
+}
+
+pub fn begin_object_vec(w: &mut Writer, out: &mut Vec<u8>) -> bool {
+    let ok = container_vec(&mut w, &mut out, true);
+    ok
+}
+
+pub fn end_object_vec(w: &mut Writer, out: &mut Vec<u8>) -> bool {
+    let ok = close_vec(&mut w, &mut out, true);
+    ok
+}
+
+pub fn begin_array_vec(w: &mut Writer, out: &mut Vec<u8>) -> bool {
+    let ok = container_vec(&mut w, &mut out, false);
+    ok
+}
+
+pub fn end_array_vec(w: &mut Writer, out: &mut Vec<u8>) -> bool {
+    let ok = close_vec(&mut w, &mut out, false);
+    ok
+}
+
+pub fn key_vec(w: &mut Writer, out: &mut Vec<u8>, name: &[u8]) -> bool {
+    let sep = open_key(&mut w, &out, &name);
+    if sep == 2 {
+        return false;
+    }
+    let base = out.len();
+    let at = if sep == 1 && base < usize::MAX { base + 1 } else { base };
+    let ok = text_vec(&mut w, &mut out, &name, sep, true);
+    if !ok {
+        return false;
+    }
+    close_key(&mut w, at);
+    true
+}
+
+pub fn string_vec(w: &mut Writer, out: &mut Vec<u8>, text: &[u8]) -> bool {
+    let sep = open_value(&mut w);
+    if sep == 2 {
+        return false;
+    }
+    if !json_scan::utf8_valid(&text) {
+        refuse(&mut w, json_scan::ERR_UTF8);
+        return false;
+    }
+    let ok = text_vec(&mut w, &mut out, &text, sep, false);
+    if !ok {
+        return false;
+    }
+    close_value(&mut w);
+    true
+}
+
+pub fn unsigned_vec(w: &mut Writer, out: &mut Vec<u8>, v: u128) -> bool {
+    let mut buf = [0u8; 40];
+    let n = integer_text(&mut buf, v, false);
+    if n == 0 {
+        refuse(&mut w, json_scan::ERR_STATE);
+        return false;
+    }
+    let ok = scalar_vec(&mut w, &mut out, &buf[0..n]);
+    ok
+}
+
+pub fn signed_vec(w: &mut Writer, out: &mut Vec<u8>, v: i128) -> bool {
+    let mut buf = [0u8; 40];
+    let n = integer_text(&mut buf, magnitude(v), v < 0);
+    if n == 0 {
+        refuse(&mut w, json_scan::ERR_STATE);
+        return false;
+    }
+    let ok = scalar_vec(&mut w, &mut out, &buf[0..n]);
+    ok
+}
+
+pub fn boolean_vec(w: &mut Writer, out: &mut Vec<u8>, v: bool) -> bool {
+    if v {
+        let ok = scalar_vec(&mut w, &mut out, b"true");
+        return ok;
+    }
+    let ok = scalar_vec(&mut w, &mut out, b"false");
+    ok
+}
+
+pub fn null_vec(w: &mut Writer, out: &mut Vec<u8>) -> bool {
+    let ok = scalar_vec(&mut w, &mut out, b"null");
+    ok
+}
+
+pub fn raw_vec(w: &mut Writer, out: &mut Vec<u8>, data: &[u8], s: Span) -> bool {
+    let sep = open_value(&mut w);
+    if sep == 2 {
+        return false;
+    }
+    let kind = raw_refusal(&w, &data, s);
+    if kind != 0 {
+        refuse(&mut w, kind);
+        return false;
+    }
+    if s.start >= s.end || s.end > data.len() {
+        refuse(&mut w, json_scan::ERR_SPAN);
+        return false;
+    }
+    let ok = emit_vec_after(&mut w, &mut out, sep, &data[s.start..s.end]);
+    if !ok {
+        return false;
+    }
+    close_value(&mut w);
+    true
+}

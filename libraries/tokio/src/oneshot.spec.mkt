@@ -1,0 +1,123 @@
+// A one-shot cell: one sender hands one byte value to one receiver
+// (monomorphic over `Vec<u8>`, as `mpsc`).
+//
+// `oneshot(max_len)` returns the linear `OneReceiver`; `OneReceiver::sender`
+// makes its one linear `OneSender`. `send` consumes the sender, so a value
+// is sent at most once; closing the sender without sending wakes the
+// receiver with `CLOSED`. Values longer than `max_len` bytes are refused,
+// so a cell never holds more than its creator allowed.
+
+pub struct OneState {
+    max_len: u64,
+    value: Vec<u8>,
+    has_value: bool,
+    tx_made: bool,
+    tx_open: bool,
+    rx_open: bool,
+    rx_waiting: bool,
+    rx_task: u64,
+}
+
+#[linear]
+pub struct OneReceiver {
+    cell: Option<Shared<Mutex<OneState>>>,
+}
+
+#[linear]
+pub struct OneSender {
+    cell: Option<Shared<Mutex<OneState>>>,
+}
+
+/// A failed send, with the value handed back.
+pub struct OneError {
+    pub kind: u8,
+    pub value: Vec<u8>,
+}
+
+/// A cell for one value of at most `max_len` bytes (at least one).
+pub fn oneshot(max_len: u64) -> Result<OneReceiver, WaitError>
+    uses alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => ((e.kind == INVALID && max_len == 0) || e.kind == NO_MEMORY) && e.status == 0,
+    };
+
+example oneshot(0) admits Err(WaitError { kind: INVALID, status: 0 });
+example oneshot(0) forbids Err(WaitError { kind: TIMEOUT, status: 0 });
+
+impl OneReceiver {
+    /// The cell's sender; `INVALID` once one was made, `CLOSED` when detached.
+    pub fn sender(&self) -> Result<OneSender, WaitError>
+        uses thread
+        ensures match result {
+            Ok(_) => true,
+            Err(e) => (e.kind == CLOSED || e.kind == INVALID) && e.status == 0,
+        }
+        ensures match self.cell {
+            None => match result { Ok(_) => false, Err(e) => e.kind == CLOSED },
+            Some(_) => true,
+        };
+
+    /// The value, waiting until `deadline_ms`. `CLOSED` when the sender
+    /// closed without sending, or the value was already taken.
+    pub fn wait(&self, deadline_ms: u64) -> Result<Vec<u8>, WaitError>
+        uses thread, time
+        ensures match result {
+            Ok(_) => true,
+            Err(e) => 1 <= e.kind && e.kind <= 5 && -4095 <= e.status && e.status <= 0,
+        }
+        ensures match self.cell {
+            None => match result { Ok(_) => false, Err(e) => e.kind == CLOSED },
+            Some(_) => true,
+        };
+
+    /// The value if it has arrived: `EMPTY` or `CLOSED` otherwise.
+    pub fn try_take(&self) -> Result<Vec<u8>, WaitError>
+        uses thread
+        ensures match result {
+            Ok(_) => true,
+            Err(e) => (e.kind == CLOSED || e.kind == EMPTY) && e.status == 0,
+        }
+        ensures match self.cell {
+            None => match result { Ok(_) => false, Err(e) => e.kind == CLOSED },
+            Some(_) => true,
+        };
+
+    /// Close the receiver; a later send fails with `CLOSED`. Returns whether
+    /// an untaken value was dropped.
+    pub fn close(self) -> bool
+        uses thread
+        ensures match self.cell { None => !result, Some(_) => true };
+}
+
+example OneReceiver::sender(OneReceiver { cell: None }) admits Err(WaitError { kind: CLOSED, status: 0 });
+example OneReceiver::sender(OneReceiver { cell: None }) forbids Err(WaitError { kind: INVALID, status: 0 });
+example OneReceiver::wait(OneReceiver { cell: None }, 5) admits Err(WaitError { kind: CLOSED, status: 0 });
+example OneReceiver::wait(OneReceiver { cell: None }, 5) forbids Err(WaitError { kind: TIMEOUT, status: 0 });
+example OneReceiver::try_take(OneReceiver { cell: None }) admits Err(WaitError { kind: CLOSED, status: 0 });
+example OneReceiver::try_take(OneReceiver { cell: None }) forbids Err(WaitError { kind: EMPTY, status: 0 });
+example OneReceiver::close(OneReceiver { cell: None }) admits false;
+example OneReceiver::close(OneReceiver { cell: None }) forbids true;
+
+impl OneSender {
+    /// Hand `value` to the receiver and wake it. `CLOSED` when the receiver
+    /// is gone, `INVALID` when the value is longer than the cell allows; the
+    /// value comes back in the error.
+    pub fn send(self, value: Vec<u8>) -> Result<(), OneError>
+        uses thread
+        ensures match result { Ok(_) => true, Err(e) => e.kind == CLOSED || e.kind == INVALID }
+        ensures match self.cell {
+            None => match result { Ok(_) => false, Err(e) => e.kind == CLOSED },
+            Some(_) => true,
+        };
+
+    /// Close without sending; the receiver wakes with `CLOSED`.
+    pub fn close(self) -> bool
+        uses thread
+        ensures match self.cell { None => !result, Some(_) => true };
+}
+
+example OneSender::send(OneSender { cell: None }, [7]) admits Err(OneError { kind: CLOSED, value: [7] });
+example OneSender::send(OneSender { cell: None }, [7]) forbids Ok(());
+example OneSender::close(OneSender { cell: None }) admits false;
+example OneSender::close(OneSender { cell: None }) forbids true;

@@ -1,0 +1,276 @@
+// CORS decisions and response headers matching actix-cors 0.7.2 as the Niue
+// services configure it (see NOTES.md, "CORS"). A policy is given by parameters:
+// - `origins`: the comma-separated allow-list, as in CORS_ALLOW_ORIGINS; elements are
+//   trimmed of ASCII whitespace and empty ones dropped, then matched byte for byte;
+// - `any_origin`: accept every origin (the development escape hatch);
+// - `methods`: the comma-separated allowed methods, case-sensitive, e.g.
+//   `GET, POST, PUT, PATCH, DELETE, OPTIONS`;
+// - `any_header` or `headers`: every request header, or the comma-separated lower-case
+//   allow-list.
+// Preflight failures are 400 responses in actix; actual requests are never blocked,
+// they only lose `Access-Control-Allow-Origin`.
+
+use h1_bytes::TCHAR;
+use h1_bytes::eq_ignore_case;
+use h1_fields::find_field;
+use h1_writer::write_field;
+use h1_writer::write_decimal;
+use h1_writer::E_WRITE_SPACE;
+use h1_writer::E_WRITE_VALUE;
+
+/// `cors_preflight`: the request is not a preflight request.
+pub const CORS_NOT_PREFLIGHT: i64 = 0;
+/// `cors_preflight`: answer 200 with `vec_cors_preflight` headers.
+pub const CORS_PREFLIGHT_OK: i64 = 1;
+/// Preflight without an Origin field ("Request header `Origin` is required but was not provided").
+pub const E_CORS_MISSING_ORIGIN: i64 = -60;
+/// Preflight from an origin outside the allow-list ("Origin is not allowed to make this request").
+pub const E_CORS_ORIGIN_NOT_ALLOWED: i64 = -61;
+/// Access-Control-Request-Method not in `methods` ("Requested method is not allowed").
+pub const E_CORS_METHOD_NOT_ALLOWED: i64 = -63;
+/// Access-Control-Request-Headers with an element that is not a header name.
+pub const E_CORS_BAD_HEADERS: i64 = -64;
+/// Access-Control-Request-Headers with a name outside `headers`.
+pub const E_CORS_HEADERS_NOT_ALLOWED: i64 = -65;
+
+// ---------------------------------------------------------------------------
+// The allow-list property (review F4). `in_list(list, data, s, e)`: `data[s..e)` is
+// an element of the comma-separated `list` after trimming. Stated without
+// existential quantifiers (the prover introduces none): the element's position is
+// found by `element_below`, a bounded disjunction unrolled by recursion.
+
+/// Bytes trimmed from list elements: SP and HTAB, LF, VT, FF, CR.
+pub spec fn is_trim_byte(b: u8) -> bool {
+    b == 32 || (9 <= b && b <= 13)
+}
+
+/// Every byte of `list` between `a` and the comma before it (or the start of the list)
+/// is trimmed.
+pub spec fn clear_before(list: Seq<u8>, a: int) -> bool
+    decreases a
+{
+    if a <= 0 {
+        a == 0
+    } else if a > list.len() {
+        false
+    } else if list[a - 1] == 44 {
+        true
+    } else {
+        is_trim_byte(list[a - 1]) && clear_before(list, a - 1)
+    }
+}
+
+/// Every byte of `list` between `b` and the next comma (or the end, `n == list.len()`)
+/// is trimmed.
+pub spec fn clear_after(list: Seq<u8>, b: int, n: int) -> bool
+    decreases n - b
+{
+    if b >= n {
+        b == n && n == list.len()
+    } else if b < 0 || n != list.len() {
+        false
+    } else if list[b] == 44 {
+        true
+    } else {
+        is_trim_byte(list[b]) && clear_after(list, b + 1, n)
+    }
+}
+
+/// `x[i..i + n)` and `y[s..s + n)` are in range and hold the same bytes.
+pub spec fn bytes_agree(x: Seq<u8>, i: int, y: Seq<u8>, s: int, n: int) -> bool
+    decreases n
+{
+    if n <= 0 {
+        n == 0
+    } else if i < 0 || s < 0 || i + n > x.len() || s + n > y.len() {
+        false
+    } else {
+        x[i + n - 1] == y[s + n - 1] && bytes_agree(x, i, y, s, n - 1)
+    }
+}
+
+/// `list[a..a + (e - s))` is a whole, trimmed, non-empty element of `list` equal to
+/// `data[s..e)`. (With `data[s..e)` free of commas, see `in_list`.)
+pub spec fn element_at(list: Seq<u8>, a: int, data: Seq<u8>, s: int, e: int) -> bool {
+    0 <= s && s < e && e <= data.len() && 0 <= a && a + (e - s) <= list.len()
+        && clear_before(list, a) && clear_after(list, a + (e - s), list.len())
+        && !is_trim_byte(list[a]) && !is_trim_byte(list[a + (e - s) - 1])
+        && bytes_agree(list, a, data, s, e - s)
+}
+
+/// Some `a < m` has `element_at(list, a, data, s, e)`.
+pub spec fn element_below(list: Seq<u8>, data: Seq<u8>, s: int, e: int, m: int) -> bool
+    decreases m
+{
+    if m <= 0 {
+        false
+    } else {
+        element_at(list, m - 1, data, s, e) || element_below(list, data, s, e, m - 1)
+    }
+}
+
+/// `data[s..e)` is an element of the comma-separated `list`, elements trimmed of
+/// ASCII whitespace, compared byte for byte.
+pub spec fn in_list(list: Seq<u8>, data: Seq<u8>, s: int, e: int) -> bool {
+    0 <= s && s <= e && e <= data.len() && (forall |k in s..e| data[k] != 44)
+        && element_below(list, data, s, e, list.len())
+}
+
+/// `b` is the lower-case ASCII letter `lo` or its upper case.
+pub spec fn letter_ci(b: u8, lo: int) -> bool {
+    b == lo || b + 32 == lo
+}
+
+/// `data[s..e)` is `origin` ignoring ASCII case.
+pub spec fn origin_name(data: Seq<u8>, s: int, e: int) -> bool {
+    0 <= s && s + 6 == e && e <= data.len() && letter_ci(data[s], 111) && letter_ci(data[s + 1], 114)
+        && letter_ci(data[s + 2], 105) && letter_ci(data[s + 3], 103) && letter_ci(data[s + 4], 105)
+        && letter_ci(data[s + 5], 110)
+}
+
+/// None of the fields `k..o` (four slots each in `fields`) is named Origin, and they
+/// all fit in `fields`.
+pub spec fn no_origin_between(data: Seq<u8>, fields: Seq<usize>, k: int, o: int) -> bool
+    decreases o - k
+{
+    if k >= o {
+        true
+    } else if k < 0 || 4 * k + 4 > fields.len() {
+        false
+    } else {
+        !origin_name(data, fields[4 * k] as int, fields[4 * k + 1] as int)
+            && no_origin_between(data, fields, k + 1, o)
+    }
+}
+
+/// Scanning fields `k..count` that fit in `fields` (four slots each: name start, name
+/// end, value start, value end), the first field named Origin has a value on the
+/// allow-list `origins`. False when there is no Origin field.
+pub spec fn first_origin_listed(origins: Seq<u8>, data: Seq<u8>, fields: Seq<usize>, count: int, k: int)
+    -> bool
+    decreases count - k
+{
+    if k >= count {
+        false
+    } else if k < 0 || 4 * k + 4 > fields.len() {
+        false
+    } else if origin_name(data, fields[4 * k] as int, fields[4 * k + 1] as int) {
+        in_list(origins, data, fields[4 * k + 2] as int, fields[4 * k + 3] as int)
+    } else {
+        first_origin_listed(origins, data, fields, count, k + 1)
+    }
+}
+
+/// Whether the origin `data[s..e)` is allowed: always with `any_origin`, otherwise when
+/// it equals an element of `origins` byte for byte.
+pub fn cors_origin_allowed(origins: &[u8], any_origin: bool, data: &[u8], s: usize, e: usize)
+    -> bool
+    ensures any_origin ==> result
+    ensures !any_origin && result ==> s <= e && e <= data.len()
+    ensures !any_origin && result ==> in_list(origins@, data@, s as int, e as int);
+
+example cors_origin_allowed([104, 44, 32, 107], false, [107], 0, 1) == true;
+example cors_origin_allowed([104, 44, 32, 107], false, [106], 0, 1) == false;
+example cors_origin_allowed([], true, [106], 0, 1) != false;
+
+// Review F4: the contract itself forbids allowing an origin that is not on the list
+// (a prefix of an element is not an element).
+example cors_origin_allowed([104, 44, 32, 107], false, [106], 0, 1) != true;
+example cors_origin_allowed([104, 107], false, [104], 0, 1) != true;
+
+/// Classify a request with method `data[ms..me)` for CORS preflight, in actix-cors order:
+/// not preflight unless the method is `OPTIONS` and Access-Control-Request-Method is a
+/// token; then the origin (required unless `any_origin`), the requested method, and the
+/// requested headers. `CORS_PREFLIGHT_OK` without `any_origin` implies that the first
+/// Origin field's value is on the allow-list.
+pub fn cors_preflight(
+    data: &[u8],
+    fields: &[usize],
+    count: usize,
+    ms: usize,
+    me: usize,
+    origins: &[u8],
+    any_origin: bool,
+    methods: &[u8],
+    any_header: bool,
+    headers: &[u8],
+) -> i64
+    ensures result == CORS_NOT_PREFLIGHT || result == CORS_PREFLIGHT_OK
+        || (E_CORS_HEADERS_NOT_ALLOWED <= result && result <= E_CORS_MISSING_ORIGIN)
+    ensures count == 0 ==> result == CORS_NOT_PREFLIGHT
+    ensures result == CORS_PREFLIGHT_OK && !any_origin
+        ==> first_origin_listed(origins@, data@, fields@, count as int, 0);
+
+example cors_preflight([71], [], 0, 0, 1, [], true, [], true, []) == CORS_NOT_PREFLIGHT;
+example cors_preflight([71], [], 0, 0, 1, [], true, [], true, []) != CORS_PREFLIGHT_OK;
+
+// Review F4: an OPTIONS preflight from origin `b` with the allow-list `a`: the contract
+// forbids approving it.
+example cors_preflight([79, 80, 84, 73, 79, 78, 83, 79, 114, 105, 103, 105, 110, 98, 97, 99, 99, 101, 115, 115, 45, 99, 111, 110, 116, 114, 111, 108, 45, 114, 101, 113, 117, 101, 115, 116, 45, 109, 101, 116, 104, 111, 100, 71, 69, 84], [7, 13, 13, 14, 14, 43, 43, 46], 2, 0, 7, [97], false, [71, 69, 84], true, []) == E_CORS_ORIGIN_NOT_ALLOWED;
+example cors_preflight([79, 80, 84, 73, 79, 78, 83, 79, 114, 105, 103, 105, 110, 98, 97, 99, 99, 101, 115, 115, 45, 99, 111, 110, 116, 114, 111, 108, 45, 114, 101, 113, 117, 101, 115, 116, 45, 109, 101, 116, 104, 111, 100, 71, 69, 84], [7, 13, 13, 14, 14, 43, 43, 46], 2, 0, 7, [97], false, [71, 69, 84], true, []) != CORS_PREFLIGHT_OK;
+example cors_preflight([79, 80, 84, 73, 79, 78, 83, 79, 114, 105, 103, 105, 110, 98, 97, 99, 99, 101, 115, 115, 45, 99, 111, 110, 116, 114, 111, 108, 45, 114, 101, 113, 117, 101, 115, 116, 45, 109, 101, 116, 104, 111, 100, 71, 69, 84], [7, 13, 13, 14, 14, 43, 43, 46], 2, 0, 7, [98], false, [71, 69, 84], true, []) == CORS_PREFLIGHT_OK;
+
+/// For an actual (not preflight) request: the index of the Origin field to echo in
+/// Access-Control-Allow-Origin, or -1 when there is no Origin field or it is not allowed.
+/// The index names the first Origin field, and without `any_origin` its value is on the
+/// allow-list.
+pub fn cors_actual(data: &[u8], fields: &[usize], count: usize, origins: &[u8], any_origin: bool)
+    -> i64
+    ensures result >= -1
+    ensures result >= 0 ==> result < count && 4 * result + 4 <= fields.len()
+    ensures result >= 0 ==> origin_name(data@, fields[4 * result] as int, fields[4 * result + 1] as int)
+    ensures result >= 0 ==> no_origin_between(data@, fields@, 0, result as int)
+    ensures result >= 0 && !any_origin
+        ==> in_list(origins@, data@, fields[4 * result + 2] as int, fields[4 * result + 3] as int)
+    ensures result >= 0 && !any_origin ==> first_origin_listed(origins@, data@, fields@, count as int, 0);
+
+example cors_actual([], [], 0, [], true) == -1;
+example cors_actual([], [], 0, [], true) != 0;
+
+// Review F4: field 0 is `Origin: b`; with the allow-list `a` the contract forbids echoing it.
+example cors_actual([79, 114, 105, 103, 105, 110, 58, 32, 98], [0, 6, 8, 9], 1, [98], false) == 0;
+example cors_actual([79, 114, 105, 103, 105, 110, 58, 32, 98], [0, 6, 8, 9], 1, [97], false) != 0;
+
+/// Write the preflight response fields at `out[pos..)`: allow-origin echoing the first
+/// Origin field (when there is one), allow-methods (`methods`, when not empty),
+/// allow-headers (the requested list when `any_header`, else `headers` when not empty),
+/// allow-credentials when `credentials`, max-age when `max_age > 0`, and Vary. Returns
+/// the end of what was written, `E_WRITE_SPACE` when `out` is too small, or
+/// `E_WRITE_VALUE` when a configured list is not a valid field value.
+pub fn write_cors_preflight(
+    out: &mut [u8],
+    pos: usize,
+    data: &[u8],
+    fields: &[usize],
+    count: usize,
+    methods: &[u8],
+    any_header: bool,
+    headers: &[u8],
+    max_age: u32,
+    credentials: bool,
+) -> i64
+    ensures out.len() == old(out).len()
+    ensures result == E_WRITE_SPACE || result == E_WRITE_VALUE
+        || (pos + 77 <= result && result <= out.len());
+
+example write_cors_preflight([0] => [0], 0, [], [], 0, [], true, [], 0, false) == E_WRITE_SPACE;
+example write_cors_preflight([0] => [0], 0, [], [], 0, [], true, [], 0, false) != 1;
+
+/// Write the actual-response fields at `out[pos..)`: allow-origin echoing field
+/// `origin_index` (none when it is negative), expose-headers listing `expose` when not
+/// empty, allow-credentials when `credentials`, and Vary.
+pub fn write_cors_actual(
+    out: &mut [u8],
+    pos: usize,
+    data: &[u8],
+    fields: &[usize],
+    origin_index: i64,
+    expose: &[u8],
+    credentials: bool,
+) -> i64
+    ensures out.len() == old(out).len()
+    ensures result == E_WRITE_SPACE || result == E_WRITE_VALUE
+        || (pos + 77 <= result && result <= out.len());
+
+example write_cors_actual([0] => [0], 0, [], [], -1, [], false) == E_WRITE_SPACE;
+example write_cors_actual([0] => [0], 0, [], [], -1, [], false) != 2;

@@ -1,0 +1,320 @@
+// Strict PEM (RFC 7468) and the DER key structures the Niue services load.
+//
+// Used surface in niue-payments (see NOTES.md): the exact Ed25519 checks of
+// backend/src/workload_auth.rs, kyc-vault/src/workload_auth.rs,
+// core/src/workload_auth.rs and core/src/native_browser_allocation.rs
+// (`-----BEGIN PUBLIC KEY-----\n` + one canonical base64 line +
+// `\n-----END PUBLIC KEY-----\n`, fixed DER prefix); jsonwebtoken 10.4
+// `DecodingKey::from_ed_pem`, `EncodingKey::from_ed_pem` and
+// `EncodingKey::from_ec_pem` (Apple ES256 client secret, backend/src/auth.rs);
+// p256 0.13 `SigningKey::from_pkcs8_der` (core kagemusha custody keys).
+//
+// The PEM profile is strict: LF line ends only, every base64 line 64 characters
+// except a final line of 1 to 64, canonical padded base64, the expected label on
+// both delimiter lines, no headers, nothing before BEGIN, and exactly one LF after
+// END. A decoder never repairs input.
+
+/// Why an input was refused.
+#[derive(Copy)]
+pub enum Error {
+    /// The BEGIN or END line is missing or misplaced, or text follows the END line.
+    Framing,
+    /// The label differs from the expected one, or is not an RFC 7468 label.
+    Label,
+    /// An empty line, a line over 64 characters, a short line before the last, or a CR.
+    Line,
+    /// A byte outside the base64 alphabet, or misplaced or missing padding.
+    Base64,
+    /// Nonzero unused bits in the last base64 group.
+    Canonical,
+    /// An output buffer is too small.
+    Buffer,
+    /// A DER tag other than the structure requires.
+    Tag,
+    /// A malformed, non-minimal, indefinite or overlong DER length.
+    Length,
+    /// Bytes after the structure, or after its last field.
+    Trailing,
+    /// An algorithm or curve identifier other than the function reads.
+    Algorithm,
+    /// A version number other than the structure allows.
+    Version,
+    /// A key of the wrong size or form, or a private scalar outside `1..n-1`.
+    Key,
+}
+
+/// One DER tag-length-value: on success `der[start..end]` is the value of the
+/// element whose tag byte is `der[at]`.
+#[derive(Copy)]
+pub struct Tlv {
+    pub ok: bool,
+    pub tag: u8,
+    pub start: usize,
+    pub end: usize,
+}
+
+pub const NO_TLV: Tlv = Tlv { ok: false, tag: 0, start: 0, end: 0 };
+
+/// `SubjectPublicKeyInfo` of an Ed25519 key (RFC 8410) up to the 32 key bytes.
+pub const ED25519_SPKI_PREFIX: [u8; 12] = [48, 42, 48, 5, 6, 3, 43, 101, 112, 3, 33, 0];
+
+/// PKCS#8 v1 `PrivateKeyInfo` of an Ed25519 key up to the 32-byte seed.
+pub const ED25519_PKCS8_PREFIX: [u8; 16] = [48, 46, 2, 1, 0, 48, 5, 6, 3, 43, 101, 112, 4, 34, 4, 32];
+
+/// PKCS#8 v2 `OneAsymmetricKey` of an Ed25519 key up to the seed; the seed is
+/// followed by `ED25519_PKCS8_V2_MIDDLE` and the 32 public key bytes.
+pub const ED25519_PKCS8_V2_PREFIX: [u8; 16] = [48, 81, 2, 1, 1, 48, 5, 6, 3, 43, 101, 112, 4, 34, 4, 32];
+pub const ED25519_PKCS8_V2_MIDDLE: [u8; 3] = [129, 33, 0];
+
+/// `SubjectPublicKeyInfo` of a P-256 key (RFC 5480) up to and including the
+/// uncompressed point marker 0x04.
+pub const P256_SPKI_PREFIX: [u8; 27] = [
+    48, 89, 48, 19, 6, 7, 42, 134, 72, 206, 61, 2, 1, 6, 8, 42, 134, 72, 206, 61, 3, 1, 7, 3, 66, 0, 4,
+];
+
+/// The contents of the PKCS#8 `AlgorithmIdentifier` of a P-256 key:
+/// `id-ecPublicKey` and `prime256v1`.
+pub const P256_ALGORITHM: [u8; 19] = [6, 7, 42, 134, 72, 206, 61, 2, 1, 6, 8, 42, 134, 72, 206, 61, 3, 1, 7];
+
+/// The DER of the `prime256v1` object identifier (1.2.840.10045.3.1.7).
+pub const P256_CURVE: [u8; 10] = [6, 8, 42, 134, 72, 206, 61, 3, 1, 7];
+
+/// The P-256 group order `n`, big-endian.
+pub const P256_ORDER: [u8; 32] = [
+    255, 255, 255, 255, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255,
+    188, 230, 250, 173, 167, 23, 158, 132, 243, 185, 202, 194, 252, 99, 37, 81,
+];
+
+/// Labels of the key PEMs.
+pub const PUBLIC_KEY: [u8; 10] = b"PUBLIC KEY";
+pub const PRIVATE_KEY: [u8; 11] = b"PRIVATE KEY";
+pub const EC_PRIVATE_KEY: [u8; 14] = b"EC PRIVATE KEY";
+
+// ---------------------------------------------------------------------------------------
+// Pure models
+// ---------------------------------------------------------------------------------------
+
+/// `d` begins with `p`.
+pub spec fn starts(d: Seq<u8>, p: Seq<u8>) -> bool {
+    p.len() <= d.len() && forall |i in 0..p.len()| d[i] == p[i]
+}
+
+/// `d[at..at + n]` equals `p[0..n]`.
+pub spec fn same_at(d: Seq<u8>, at: int, p: Seq<u8>, n: int) -> bool {
+    0 <= at && at + n <= d.len() && n <= p.len() && forall |i in 0..n| d[at + i] == p[i]
+}
+
+/// The length of the PEM text `encode` writes for a label of `l` bytes and
+/// `n` bytes of DER: both delimiter lines, the base64 characters and one LF per line.
+pub spec fn pem_len(l: int, n: int) -> int {
+    32 + 2 * l + 4 * ((n + 2) / 3) + (4 * ((n + 2) / 3) + 63) / 64
+}
+
+/// The lengths `encode` accepts.
+pub spec fn encodable(l: int, n: int) -> bool {
+    1 <= l && l <= 64 && 1 <= n && n <= 16777216
+}
+
+// ---------------------------------------------------------------------------------------
+// Contracts: PEM
+// ---------------------------------------------------------------------------------------
+
+/// Decodes the PEM text `text` whose label must be `label` into `out`, returning the
+/// DER length. On error `out` is unchanged.
+pub fn decode(text: &[u8], label: &[u8], out: &mut [u8]) -> Result<usize, Error>
+    ensures is_ok(result) ==> 1 <= unwrap_spec(result) && unwrap_spec(result) <= out.len()
+        && unwrap_spec(result) <= text.len()
+    ensures is_err(result) ==> forall |i in 0..out.len()| out[i] == old(out)[i]
+    ensures text.len() < 37 + 2 * label.len() ==> is_err(result);
+
+example decode([], [65], [] => []) == Err(Error::Framing);
+example decode([], [65], [] => []) != Ok(1);
+
+/// The length of the text `encode` writes, or 0 when `encode` refuses the lengths.
+pub fn encoded_len(label_len: usize, der_len: usize) -> usize
+    ensures encodable(label_len as int, der_len as int) ==> result == pem_len(label_len as int, der_len as int)
+    ensures !encodable(label_len as int, der_len as int) ==> result == 0;
+
+example encoded_len(10, 44) == 113;
+example encoded_len(10, 44) != 112;
+
+/// Writes `der` as a PEM text with `label` into `out`: 64-character lines, LF line
+/// ends, a final LF. Returns the length written; on error `out` is unchanged.
+pub fn encode(label: &[u8], der: &[u8], out: &mut [u8]) -> Result<usize, Error>
+    ensures is_ok(result) ==> encodable(label.len() as int, der.len() as int)
+        && unwrap_spec(result) == pem_len(label.len() as int, der.len() as int)
+        && unwrap_spec(result) <= out.len()
+    ensures is_err(result) ==> forall |i in 0..out.len()| out[i] == old(out)[i]
+    ensures der.len() == 0 ==> is_err(result);
+
+example encode([65], [], [] => []) == Err(Error::Length);
+example encode([65], [], [] => []) != Ok(0);
+
+// ---------------------------------------------------------------------------------------
+// Contracts: DER
+// ---------------------------------------------------------------------------------------
+
+/// Reads the DER element at `der[at..limit]`: a low-number tag, then a definite
+/// length in the shortest form (short form below 128, otherwise 1 to 4 length
+/// bytes with no leading zero and a value that needs them), then the value, which
+/// must end by `limit`. `NO_TLV` on any failure.
+pub fn read_tlv(der: &[u8], at: usize, limit: usize) -> Tlv
+    ensures result.ok ==> at < result.start && result.start <= result.end && result.end <= limit
+        && limit <= der.len()
+    ensures result.ok ==> result.tag == der[at as int] && result.tag % 32 != 31
+    ensures result.ok && at as int + 2 <= der.len() && der[at as int + 1] < 128 ==> result.start == at + 2
+        && result.end == at + 2 + der[at as int + 1]
+    ensures !result.ok ==> result == NO_TLV;
+
+example read_tlv([4, 1, 7], 0, 3) == Tlv { ok: true, tag: 4, start: 2, end: 3 };
+example read_tlv([4, 1, 7], 0, 3) != Tlv { ok: true, tag: 4, start: 2, end: 2 };
+
+/// An Ed25519 `SubjectPublicKeyInfo`: writes the 32 key bytes to `out` and returns 32.
+/// In DER the structure has exactly one encoding, `ED25519_SPKI_PREFIX` then the key.
+pub fn ed25519_public(der: &[u8], out: &mut [u8]) -> Result<usize, Error>
+    ensures is_ok(result) ==> unwrap_spec(result) == 32 && der.len() == 44
+        && starts(der, ED25519_SPKI_PREFIX@) && out.len() >= 32
+        && forall |i in 0..32| out[i] == der[12 + i]
+    ensures is_ok(result) ==> forall |i in 32..out.len()| out[i] == old(out)[i]
+    ensures is_err(result) ==> forall |i in 0..out.len()| out[i] == old(out)[i]
+    ensures der.len() == 44 && starts(der, ED25519_SPKI_PREFIX@) && out.len() >= 32 ==> is_ok(result);
+
+example ed25519_public([], [] => []) == Err(Error::Length);
+example ed25519_public([48, 42, 48, 5, 6, 3, 43, 101, 112, 3, 33, 0, 65, 232, 101, 22, 166, 169, 166, 44, 18, 66, 249, 55, 229, 44, 63, 0, 84, 134, 229, 96, 146, 46, 179, 70, 138, 86, 168, 209, 16, 126, 229, 54], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] => [65, 232, 101, 22, 166, 169, 166, 44, 18, 66, 249, 55, 229, 44, 63, 0, 84, 134, 229, 96, 146, 46, 179, 70, 138, 86, 168, 209, 16, 126, 229, 54]) == Ok(32);
+example ed25519_public([], [] => []) != Ok(32);
+
+/// An Ed25519 PKCS#8 private key: v1 (`ED25519_PKCS8_PREFIX`, seed) returns 0;
+/// v2 with its public key (`ED25519_PKCS8_V2_PREFIX`, seed, `ED25519_PKCS8_V2_MIDDLE`,
+/// public key) also writes the public key and returns 32. The seed goes to `seed`.
+/// Attributes and a v2 key without its public key are refused.
+pub fn ed25519_private(der: &[u8], seed: &mut [u8], public: &mut [u8]) -> Result<usize, Error>
+    ensures is_ok(result) ==> seed.len() >= 32 && der.len() >= 48 && forall |i in 0..32| seed[i] == der[16 + i]
+    ensures is_ok(result) ==> unwrap_spec(result) == 0 || unwrap_spec(result) == 32
+    ensures is_ok(result) && der.len() == 48 ==> unwrap_spec(result) == 0 && starts(der, ED25519_PKCS8_PREFIX@)
+        && forall |i in 0..public.len()| public[i] == old(public)[i]
+    ensures is_ok(result) && der.len() != 48 ==> unwrap_spec(result) == 32 && der.len() == 83
+        && starts(der, ED25519_PKCS8_V2_PREFIX@) && same_at(der, 48, ED25519_PKCS8_V2_MIDDLE@, 3)
+        && public.len() >= 32 && forall |i in 0..32| public[i] == der[51 + i]
+    ensures is_ok(result) ==> forall |i in 32..seed.len()| seed[i] == old(seed)[i]
+    ensures is_ok(result) ==> forall |i in 32..public.len()| public[i] == old(public)[i]
+    ensures is_err(result) ==> forall |i in 0..seed.len()| seed[i] == old(seed)[i]
+    ensures is_err(result) ==> forall |i in 0..public.len()| public[i] == old(public)[i]
+    ensures der.len() == 48 && starts(der, ED25519_PKCS8_PREFIX@) && seed.len() >= 32 ==> is_ok(result);
+
+example ed25519_private([], [] => [], [] => []) == Err(Error::Length);
+example ed25519_private([], [] => [], [] => []) != Ok(0);
+
+/// A P-256 `SubjectPublicKeyInfo` with an uncompressed point: writes the 65 bytes
+/// `04 || X || Y` to `out` and returns 65. A compressed point is refused. Whether the
+/// point is on the curve is for the signature library to check.
+pub fn p256_public(der: &[u8], out: &mut [u8]) -> Result<usize, Error>
+    ensures is_ok(result) ==> unwrap_spec(result) == 65 && der.len() == 91
+        && starts(der, P256_SPKI_PREFIX@) && out.len() >= 65
+        && forall |i in 0..65| out[i] == der[26 + i]
+    ensures is_ok(result) ==> forall |i in 65..out.len()| out[i] == old(out)[i]
+    ensures is_err(result) ==> forall |i in 0..out.len()| out[i] == old(out)[i]
+    ensures der.len() == 91 && starts(der, P256_SPKI_PREFIX@) && out.len() >= 65 ==> is_ok(result);
+
+example p256_public([], [] => []) == Err(Error::Length);
+example p256_public([], [] => []) != Ok(65);
+
+/// A P-256 PKCS#8 v1 private key (`id-ecPublicKey`, `prime256v1`) wrapping a SEC1
+/// `ECPrivateKey`: writes the 32-byte scalar to `scalar` and, when the key carries
+/// its public point, the 65-byte uncompressed point to `public`. Returns 0 or 65,
+/// the length of the public point written. The scalar must be in `1..n-1`; its
+/// OCTET STRING may be 24 to 32 bytes and is left-padded with zeros to 32, as
+/// p256 0.13 `SecretKey::from_slice` does. The scalar is checked in constant time.
+pub fn p256_private(der: &[u8], scalar: &mut [u8], public: &mut [u8]) -> Result<usize, Error>
+    ensures is_ok(result) ==> (unwrap_spec(result) == 0 || unwrap_spec(result) == 65)
+        && scalar.len() >= 32 && public.len() >= 65
+    ensures is_ok(result) ==> forall |i in 32..scalar.len()| scalar[i] == old(scalar)[i]
+    ensures is_ok(result) ==> forall |i in unwrap_spec(result)..public.len()| public[i] == old(public)[i]
+    ensures is_err(result) ==> forall |i in 0..scalar.len()| scalar[i] == old(scalar)[i]
+    ensures is_err(result) ==> forall |i in 0..public.len()| public[i] == old(public)[i]
+    ensures der.len() < 59 ==> is_err(result);
+
+example p256_private([], [] => [], [] => []) == Err(Error::Tag);
+example p256_private([], [] => [], [] => []) != Ok(0);
+// A 24-byte privateKey (the shortest p256 0.13 accepts) is left-padded with zeros.
+example p256_private([48, 57, 2, 1, 0, 48, 19, 6, 7, 42, 134, 72, 206, 61, 2, 1, 6, 8, 42, 134, 72, 206, 61, 3, 1, 7, 4, 31, 48, 29, 2, 1, 1, 4, 24, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] => [0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] => [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) == Ok(0);
+
+/// A SEC1 `ECPrivateKey` (RFC 5915, `EC PRIVATE KEY`) on P-256: version 1, a scalar
+/// of 24 to 32 bytes (left-padded to 32) in `1..n-1`, optional `[0]` parameters naming
+/// `prime256v1`, optional `[1]` uncompressed public point. Outputs as `p256_private`.
+pub fn p256_sec1(der: &[u8], scalar: &mut [u8], public: &mut [u8]) -> Result<usize, Error>
+    ensures is_ok(result) ==> (unwrap_spec(result) == 0 || unwrap_spec(result) == 65)
+        && scalar.len() >= 32 && public.len() >= 65
+    ensures is_ok(result) ==> forall |i in 32..scalar.len()| scalar[i] == old(scalar)[i]
+    ensures is_ok(result) ==> forall |i in unwrap_spec(result)..public.len()| public[i] == old(public)[i]
+    ensures is_err(result) ==> forall |i in 0..scalar.len()| scalar[i] == old(scalar)[i]
+    ensures is_err(result) ==> forall |i in 0..public.len()| public[i] == old(public)[i]
+    ensures der.len() < 31 ==> is_err(result);
+
+example p256_sec1([], [] => [], [] => []) == Err(Error::Tag);
+example p256_sec1([], [] => [], [] => []) != Ok(0);
+// p256 0.13 `SecretKey::from_slice`: 24 to 32 bytes, left-padded; 33 bytes (even with a
+// leading zero) and 23 bytes are refused.
+example p256_sec1([48, 29, 2, 1, 1, 4, 24, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] => [0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] => [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) == Ok(0);
+example p256_sec1([48, 38, 2, 1, 1, 4, 33, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32], [] => [], [] => []) == Err(Error::Key);
+example p256_sec1([48, 40, 2, 1, 1, 4, 23, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 160, 10, 6, 8, 42, 134, 72, 206, 61, 3, 1, 7], [] => [], [] => []) == Err(Error::Key);
+
+// ---------------------------------------------------------------------------------------
+// Contracts: PEM keys (decode, then the DER structure)
+// ---------------------------------------------------------------------------------------
+
+/// `PUBLIC KEY` PEM holding an Ed25519 key: the 32 key bytes (`DecodingKey::from_ed_pem`,
+/// and exactly the services' `exact_ed25519_public_key_pem`).
+pub fn ed25519_public_pem(text: &[u8], out: &mut [u8]) -> Result<usize, Error>
+    ensures is_ok(result) ==> unwrap_spec(result) == 32 && out.len() >= 32
+    ensures is_ok(result) ==> forall |i in 32..out.len()| out[i] == old(out)[i]
+    ensures is_err(result) ==> forall |i in 0..out.len()| out[i] == old(out)[i]
+    ensures text.len() < 57 ==> is_err(result);
+
+example ed25519_public_pem([], [] => []) == Err(Error::Framing);
+example ed25519_public_pem([], [] => []) != Ok(32);
+
+/// `PRIVATE KEY` PEM holding an Ed25519 PKCS#8 key (`EncodingKey::from_ed_pem`).
+pub fn ed25519_private_pem(text: &[u8], seed: &mut [u8], public: &mut [u8]) -> Result<usize, Error>
+    ensures is_ok(result) ==> (unwrap_spec(result) == 0 || unwrap_spec(result) == 32) && seed.len() >= 32
+    ensures is_ok(result) ==> forall |i in 32..seed.len()| seed[i] == old(seed)[i]
+    ensures is_ok(result) ==> forall |i in unwrap_spec(result)..public.len()| public[i] == old(public)[i]
+    ensures is_err(result) ==> forall |i in 0..seed.len()| seed[i] == old(seed)[i]
+    ensures is_err(result) ==> forall |i in 0..public.len()| public[i] == old(public)[i]
+    ensures text.len() < 59 ==> is_err(result);
+
+example ed25519_private_pem([], [] => [], [] => []) == Err(Error::Framing);
+example ed25519_private_pem([], [] => [], [] => []) != Ok(0);
+
+/// `PUBLIC KEY` PEM holding a P-256 key: the 65-byte uncompressed point.
+pub fn p256_public_pem(text: &[u8], out: &mut [u8]) -> Result<usize, Error>
+    ensures is_ok(result) ==> unwrap_spec(result) == 65 && out.len() >= 65
+    ensures is_ok(result) ==> forall |i in 65..out.len()| out[i] == old(out)[i]
+    ensures is_err(result) ==> forall |i in 0..out.len()| out[i] == old(out)[i]
+    ensures text.len() < 57 ==> is_err(result);
+
+example p256_public_pem([], [] => []) == Err(Error::Framing);
+example p256_public_pem([], [] => []) != Ok(65);
+
+/// `PRIVATE KEY` PEM holding a P-256 PKCS#8 key (`EncodingKey::from_ec_pem`).
+pub fn p256_private_pem(text: &[u8], scalar: &mut [u8], public: &mut [u8]) -> Result<usize, Error>
+    ensures is_ok(result) ==> (unwrap_spec(result) == 0 || unwrap_spec(result) == 65) && scalar.len() >= 32
+    ensures is_ok(result) ==> forall |i in 32..scalar.len()| scalar[i] == old(scalar)[i]
+    ensures is_ok(result) ==> forall |i in unwrap_spec(result)..public.len()| public[i] == old(public)[i]
+    ensures is_err(result) ==> forall |i in 0..scalar.len()| scalar[i] == old(scalar)[i]
+    ensures is_err(result) ==> forall |i in 0..public.len()| public[i] == old(public)[i]
+    ensures text.len() < 59 ==> is_err(result);
+
+example p256_private_pem([], [] => [], [] => []) == Err(Error::Framing);
+example p256_private_pem([], [] => [], [] => []) != Ok(0);
+
+/// `EC PRIVATE KEY` PEM holding a SEC1 P-256 key.
+pub fn p256_sec1_pem(text: &[u8], scalar: &mut [u8], public: &mut [u8]) -> Result<usize, Error>
+    ensures is_ok(result) ==> (unwrap_spec(result) == 0 || unwrap_spec(result) == 65) && scalar.len() >= 32
+    ensures is_ok(result) ==> forall |i in 32..scalar.len()| scalar[i] == old(scalar)[i]
+    ensures is_ok(result) ==> forall |i in unwrap_spec(result)..public.len()| public[i] == old(public)[i]
+    ensures is_err(result) ==> forall |i in 0..scalar.len()| scalar[i] == old(scalar)[i]
+    ensures is_err(result) ==> forall |i in 0..public.len()| public[i] == old(public)[i]
+    ensures text.len() < 65 ==> is_err(result);
+
+example p256_sec1_pem([], [] => [], [] => []) == Err(Error::Framing);
+example p256_sec1_pem([], [] => [], [] => []) != Ok(0);

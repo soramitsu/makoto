@@ -1,0 +1,327 @@
+// Conformance driver for the rsa package. Reads length-prefixed records from
+// standard input and prints one decision line per record (see compare.py).
+//
+// Record: op byte, then fields. A field is a two-byte big-endian length and
+// that many bytes; a number is two bytes big-endian.
+//   1  n e digest32 signature min_bits max_bits  verify_pkcs1v15_sha256_prehashed_bits
+//   2  n e signature out_len                     rsavp1, prints the block in hex
+//   3  n e min_bits max_bits                     public_key_ok
+//   4  n e message signature                     verify_pkcs1v15_sha256
+//   5  n e digest32 signature count              count repeated default verifications
+//   6  n e digest32 signature                    verify_pkcs1v15_sha256_prehashed
+
+use rsa::public_key_ok;
+use rsa::rsavp1;
+use rsa::verify_pkcs1v15_sha256;
+use rsa::verify_pkcs1v15_sha256_prehashed;
+use rsa::verify_pkcs1v15_sha256_prehashed_bits;
+
+const CAP: usize = 1024;
+const E_CAP: usize = 64;
+
+fn read_number() -> Option<usize>
+    uses io
+{
+    let hi = match read_byte() {
+        Some(v) => v as usize,
+        None => {
+            return None;
+        }
+    };
+    let lo = match read_byte() {
+        Some(v) => v as usize,
+        None => {
+            return None;
+        }
+    };
+    Some(256 * hi + lo)
+}
+
+// Read a length-prefixed field into the front of out. Returns its length, or
+// None at end of input or when the field does not fit.
+fn read_field(out: &mut [u8]) -> Option<usize>
+    uses io
+{
+    let used = match read_number() {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    if used > out.len() {
+        return None;
+    }
+    let mut i: usize = 0;
+    while i < used
+        invariant i <= used
+        decreases used - i
+    {
+        out[i] = match read_byte() {
+            Some(v) => v,
+            None => {
+                return None;
+            }
+        };
+        i += 1;
+    }
+    Some(used)
+}
+
+fn read_digest(out: &mut [u8; 32]) -> bool
+    uses io
+{
+    let mut i: usize = 0;
+    while i < 32
+        invariant i <= 32
+        decreases 32 - i
+    {
+        out[i] = match read_byte() {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        i += 1;
+    }
+    true
+}
+
+fn hex_digit(v: u8) -> u8
+    requires v < 16
+{
+    if v < 10 { 48 + v } else { 87 + v }
+}
+
+fn print_flag(ok: bool)
+    uses io
+{
+    if ok {
+        print_str("1");
+    } else {
+        print_str("0");
+    }
+    println();
+}
+
+fn print_hex(bytes: &[u8])
+    uses io
+    requires bytes.len() <= CAP
+{
+    let mut text = [0u8; 2048];
+    let mut i: usize = 0;
+    while i < bytes.len()
+        invariant i <= bytes.len()
+        decreases bytes.len() - i
+    {
+        let b = bytes[i];
+        text[2 * i] = hex_digit(b / 16);
+        text[2 * i + 1] = hex_digit(b % 16);
+        i += 1;
+    }
+    print_bytes(&text[0..2 * bytes.len()]);
+}
+
+fn op_key(n: &[u8], e: &[u8]) -> bool
+    uses io
+{
+    let lo = match read_number() {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    let hi = match read_number() {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    print_flag(public_key_ok(&n, &e, lo, hi));
+    true
+}
+
+fn op_verify_bits(n: &[u8], e: &[u8], digest: &[u8; 32], sig: &[u8]) -> bool
+    uses io
+{
+    let lo = match read_number() {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    let hi = match read_number() {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    print_flag(verify_pkcs1v15_sha256_prehashed_bits(&n, &e, &digest, &sig, lo, hi));
+    true
+}
+
+fn op_rsavp1(n: &[u8], e: &[u8], sig: &[u8]) -> bool
+    uses io
+{
+    let ol = match read_number() {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    if ol > CAP {
+        return false;
+    }
+    let mut out = [0u8; 1024];
+    let ok = rsavp1(&n, &e, &sig, &mut out[0..ol]);
+    if ok {
+        print_str("1 ");
+        print_hex(&out[0..ol]);
+        println();
+    } else {
+        print_flag(false);
+    }
+    true
+}
+
+fn op_repeat(n: &[u8], e: &[u8], digest: &[u8; 32], sig: &[u8]) -> bool
+    uses io
+{
+    let count = match read_number() {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    let mut passed: usize = 0;
+    let mut i: usize = 0;
+    while i < count
+        invariant i <= count
+        invariant passed <= i
+        decreases count - i
+    {
+        if verify_pkcs1v15_sha256_prehashed(&n, &e, &digest, &sig) {
+            passed += 1;
+        }
+        i += 1;
+    }
+    print_uint(passed as u64);
+    println();
+    true
+}
+
+fn op_message(n: &[u8], e: &[u8]) -> bool
+    uses io
+{
+    let mut message = [0u8; 4096];
+    let mr = read_field(&mut message);
+    let ml = match mr {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    if ml > 4096 {
+        return false;
+    }
+    let mut sig = [0u8; 1024];
+    let sr = read_field(&mut sig);
+    let sl = match sr {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    if sl > CAP {
+        return false;
+    }
+    print_flag(verify_pkcs1v15_sha256(&n, &e, &message[0..ml], &sig[0..sl]));
+    true
+}
+
+// One record after its op byte. Returns false on malformed input.
+fn record(op: u8) -> bool
+    uses io
+{
+    let mut n = [0u8; 1024];
+    let mut e = [0u8; 64];
+    let nr = read_field(&mut n);
+    let nl = match nr {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    if nl > CAP {
+        return false;
+    }
+    let er = read_field(&mut e);
+    let el = match er {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    if el > E_CAP {
+        return false;
+    }
+    if op == 3 {
+        return op_key(&n[0..nl], &e[0..el]);
+    }
+    if op == 4 {
+        return op_message(&n[0..nl], &e[0..el]);
+    }
+    let mut digest = [0u8; 32];
+    if op != 2 {
+        let got = read_digest(&mut digest);
+        if !got {
+            return false;
+        }
+    }
+    let mut sig = [0u8; 1024];
+    let sr = read_field(&mut sig);
+    let sl = match sr {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    if sl > CAP {
+        return false;
+    }
+    if op == 1 {
+        return op_verify_bits(&n[0..nl], &e[0..el], &digest, &sig[0..sl]);
+    }
+    if op == 2 {
+        return op_rsavp1(&n[0..nl], &e[0..el], &sig[0..sl]);
+    }
+    if op == 5 {
+        return op_repeat(&n[0..nl], &e[0..el], &digest, &sig[0..sl]);
+    }
+    if op == 6 {
+        print_flag(verify_pkcs1v15_sha256_prehashed(&n[0..nl], &e[0..el], &digest, &sig[0..sl]));
+        return true;
+    }
+    false
+}
+
+fn main() -> u8
+    uses io
+{
+    let mut i: usize = 0;
+    while i < 1048576
+        decreases 1048576 - i
+    {
+        let op = match read_byte() {
+            Some(v) => v,
+            None => {
+                return 0;
+            }
+        };
+        let ok = record(op);
+        if !ok {
+            return 1;
+        }
+        i += 1;
+    }
+    2
+}

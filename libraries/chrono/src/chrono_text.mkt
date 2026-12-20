@@ -1,0 +1,412 @@
+// Executable text forms. All digit arithmetic is on unsigned numbers.
+
+use chrono_parse::parse_date;
+
+/// Decimal digit k of v.
+fn dig_of(v: u64, k: u64) -> u64
+    requires k <= 8
+    ensures result as int == dig(v as int, k as int)
+    ensures result < 10
+{
+    if k == 0 {
+        return v % 10;
+    }
+    if k == 1 {
+        return v / 10 % 10;
+    }
+    if k == 2 {
+        return v / 100 % 10;
+    }
+    if k == 3 {
+        return v / 1000 % 10;
+    }
+    if k == 4 {
+        return v / 10000 % 10;
+    }
+    if k == 5 {
+        return v / 100000 % 10;
+    }
+    if k == 6 {
+        return v / 1000000 % 10;
+    }
+    if k == 7 {
+        return v / 10000000 % 10;
+    }
+    v / 100000000 % 10
+}
+
+/// |y| for a year of at most six digits.
+fn abs_year(y: i64) -> u64
+    requires -999999 <= y && y <= 999999
+    ensures result as int == abs(y as int)
+    ensures result <= 999999
+{
+    if y < 0 {
+        return (0 - y) as u64;
+    }
+    y as u64
+}
+
+fn year_width_of(y: i64) -> u64
+    requires -999999 <= y && y <= 999999
+    ensures result as int == year_width(y as int)
+    ensures 4 <= result && result <= 7
+{
+    if 0 <= y && y <= 9999 {
+        return 4;
+    }
+    let a = abs_year(y);
+    if a < 10000 {
+        return 5;
+    }
+    if a < 100000 {
+        return 6;
+    }
+    7
+}
+
+fn year_byte_of(y: i64, w: u64, j: u64) -> u8
+    requires -999999 <= y && y <= 999999
+    requires w as int == year_width(y as int) && j < w
+    ensures result as int == year_byte(y as int, w as int, j as int)
+{
+    if 0 <= y && y <= 9999 {
+        let d = dig_of(y as u64, 3 - j);
+        return (48 + d) as u8;
+    }
+    if j == 0 {
+        if y < 0 {
+            return 45;
+        }
+        return 43;
+    }
+    let d = dig_of(abs_year(y), w - 1 - j);
+    (48 + d) as u8
+}
+
+fn head_byte_of(f: Fields, se: u64, w: u64, j: u64) -> u8
+    requires -999999 <= f.year && f.year <= 999999 && f.month <= 12 && f.day <= 31
+    requires f.hour < 24 && f.minute < 60 && se <= 60
+    requires w as int == year_width(f.year as int) && j < w + 15
+    ensures result as int == head_byte(f.year as int, f.month as int, f.day as int, f.hour as int,
+        f.minute as int, se as int, w as int, j as int)
+{
+    if j < w {
+        let b = year_byte_of(f.year, w, j);
+        return b;
+    }
+    if j == w || j == w + 3 {
+        return 45;
+    }
+    if j < w + 3 {
+        return (48 + dig_of(f.month as u64, w + 2 - j)) as u8;
+    }
+    if j < w + 6 {
+        return (48 + dig_of(f.day as u64, w + 5 - j)) as u8;
+    }
+    if j == w + 6 {
+        return 84;
+    }
+    if j == w + 9 || j == w + 12 {
+        return 58;
+    }
+    if j < w + 9 {
+        return (48 + dig_of(f.hour as u64, w + 8 - j)) as u8;
+    }
+    if j < w + 12 {
+        return (48 + dig_of(f.minute as u64, w + 11 - j)) as u8;
+    }
+    (48 + dig_of(se, w + 14 - j)) as u8
+}
+
+fn code_of(form: SecondsFormat) -> u64
+    ensures result as int == form_code(form)
+    ensures result <= 4
+{
+    match form {
+        SecondsFormat::Secs => 0,
+        SecondsFormat::Millis => 1,
+        SecondsFormat::Micros => 2,
+        SecondsFormat::Nanos => 3,
+        SecondsFormat::AutoSi => 4,
+    }
+}
+
+fn frac_digits_of(code: u64, fr: u64) -> u64
+    requires code <= 4 && fr < 1000000000
+    ensures result as int == frac_digits(code as int, fr as int)
+    ensures result == 0 || result == 3 || result == 6 || result == 9
+{
+    if code == 0 {
+        return 0;
+    }
+    if code == 1 {
+        return 3;
+    }
+    if code == 2 {
+        return 6;
+    }
+    if code == 3 {
+        return 9;
+    }
+    if fr == 0 {
+        return 0;
+    }
+    if fr % 1000000 == 0 {
+        return 3;
+    }
+    if fr % 1000 == 0 {
+        return 6;
+    }
+    9
+}
+
+fn frac_byte_of(fd: u64, fr: u64, k: u64) -> u8
+    requires fd == 3 || fd == 6 || fd == 9
+    requires fr < 1000000000 && k <= fd
+    ensures result as int == frac_byte(fd as int, fr as int, k as int)
+{
+    if k == 0 {
+        return 46;
+    }
+    let v: u64 = if fd == 3 { fr / 1000000 } else if fd == 6 { fr / 1000 } else { fr };
+    assert v as int == frac_value(fd as int, fr as int);
+    (48 + dig_of(v, fd - k)) as u8
+}
+
+fn offset_byte_of(z: bool, o: i32, k: u64) -> u8
+    requires -1439 <= o && o <= 1439
+    ensures result as int == offset_byte(z, o as int, k as int)
+{
+    if z && o == 0 {
+        return 90;
+    }
+    if k == 0 {
+        if o < 0 {
+            return 45;
+        }
+        return 43;
+    }
+    if k == 3 {
+        return 58;
+    }
+    let a: u64 = if o < 0 { (0 - o) as u64 } else { o as u64 };
+    assert a as int == abs(o as int);
+    if k < 3 {
+        return (48 + dig_of(a / 60, 2 - k)) as u8;
+    }
+    if k > 5 {
+        // Past the text: dig of a negative index is the 10^8 digit, 0 here.
+        assert dig((a % 60) as int, 5 - k as int) == 0;
+        return 48;
+    }
+    (48 + dig_of(a % 60, 5 - k)) as u8
+}
+
+/// The printed second and fraction.
+fn shown_sec_of(se: u8, n: u32) -> u64
+    requires se < 60 && n < 2000000000
+    ensures result as int == shown_sec(se as int, n as int)
+    ensures result <= 60
+{
+    if n >= 1000000000 {
+        return se as u64 + 1;
+    }
+    se as u64
+}
+
+fn shown_frac_of(n: u32) -> u64
+    requires n < 2000000000
+    ensures result as int == shown_frac(n as int)
+    ensures result < 1000000000
+{
+    if n >= 1000000000 {
+        return n as u64 - 1000000000;
+    }
+    n as u64
+}
+
+/// Byte j of the RFC 3339 text.
+fn rfc_byte_of(f: Fields, o: i32, form: SecondsFormat, z: bool, j: u64) -> u8
+    requires fields_ok(f, o as int)
+    ensures result as int == rfc_byte(f.year as int, f.month as int, f.day as int, f.hour as int,
+        f.minute as int, f.second as int, f.nanos as int, form_code(form), z, o as int, j as int)
+{
+    let se = shown_sec_of(f.second, f.nanos);
+    let fr = shown_frac_of(f.nanos);
+    let code = code_of(form);
+    let w = year_width_of(f.year);
+    let fd = frac_digits_of(code, fr);
+    let p: u64 = if fd == 0 { w + 15 } else { w + 16 + fd };
+    assert p as int == offset_start(w as int, fd as int);
+    if j < w + 15 {
+        let b = head_byte_of(f, se, w, j);
+        return b;
+    }
+    if j < p {
+        let b = frac_byte_of(fd, fr, j - w - 15);
+        return b;
+    }
+    let b = offset_byte_of(z, o, j - p);
+    b
+}
+
+/// The text length.
+fn rfc_len_of(f: Fields, o: i32, form: SecondsFormat, z: bool) -> u64
+    requires fields_ok(f, o as int)
+    ensures result as int == rfc_len(f.year as int, f.nanos as int, form_code(form), z, o as int)
+    ensures 20 <= result && result <= 38
+{
+    let fr = shown_frac_of(f.nanos);
+    let code = code_of(form);
+    let w = year_width_of(f.year);
+    let fd = frac_digits_of(code, fr);
+    let p: u64 = if fd == 0 { w + 15 } else { w + 16 + fd };
+    assert p as int == offset_start(w as int, fd as int);
+    if z && o == 0 {
+        return p + 1;
+    }
+    p + 6
+}
+
+fn fields_ok_of(f: Fields, o: i32) -> bool
+    ensures result == fields_ok(f, o as int)
+{
+    -999999 <= f.year && f.year <= 999999 && 1 <= f.month && f.month <= 12 && 1 <= f.day
+        && f.day <= 31 && f.hour < 24 && f.minute < 60 && f.second < 60 && f.nanos < 2000000000
+        && -1439 <= o && o <= 1439
+}
+
+pub fn format_rfc3339(f: Fields, offset_minutes: i32, form: SecondsFormat, use_z: bool, out: &mut [u8]) -> usize {
+    if out.len() < 38 || !fields_ok_of(f, offset_minutes) {
+        return 0;
+    }
+    let n = rfc_len_of(f, offset_minutes, form, use_z);
+    let mut j: u64 = 0;
+    while j < n
+        invariant j <= n && 20 <= n && n <= 38 && out.len() >= 38
+        invariant n as int == rfc_len(f.year as int, f.nanos as int, form_code(form), use_z, offset_minutes as int)
+        invariant fields_ok(f, offset_minutes as int)
+        invariant forall |i in 0..j| out[i] == rfc_byte(f.year as int, f.month as int, f.day as int,
+            f.hour as int, f.minute as int, f.second as int, f.nanos as int, form_code(form), use_z,
+            offset_minutes as int, i)
+        decreases n - j
+    {
+        let c = rfc_byte_of(f, offset_minutes, form, use_z, j);
+        out[j as usize] = c;
+        j += 1;
+    }
+    n as usize
+}
+
+fn date_byte_of(y: i64, mo: u8, da: u8, compact: bool, w: u64, j: u64) -> u8
+    requires -999999 <= y && y <= 999999 && mo <= 12 && da <= 31
+    requires w as int == year_width(y as int)
+    requires (j as int) < date_len(y as int, compact)
+    ensures result as int == date_byte(y as int, mo as int, da as int, compact, j as int)
+{
+    if j < w {
+        let b = year_byte_of(y, w, j);
+        return b;
+    }
+    if compact {
+        if j < w + 2 {
+            return (48 + dig_of(mo as u64, w + 1 - j)) as u8;
+        }
+        return (48 + dig_of(da as u64, w + 3 - j)) as u8;
+    }
+    if j == w || j == w + 3 {
+        return 45;
+    }
+    if j < w + 3 {
+        return (48 + dig_of(mo as u64, w + 2 - j)) as u8;
+    }
+    (48 + dig_of(da as u64, w + 5 - j)) as u8
+}
+
+pub fn format_date(year: i64, month: u8, day: u8, compact: bool, out: &mut [u8]) -> usize {
+    if out.len() < 13 || year < -999999 || year > 999999 || month < 1 || month > 12 || day < 1 || day > 31 {
+        return 0;
+    }
+    let w = year_width_of(year);
+    let n: u64 = if compact { w + 4 } else { w + 6 };
+    assert n as int == date_len(year as int, compact);
+    let mut j: u64 = 0;
+    while j < n
+        invariant j <= n && n <= 13 && out.len() >= 13
+        invariant n as int == date_len(year as int, compact)
+        invariant w as int == year_width(year as int)
+        invariant forall |i in 0..j| out[i] == date_byte(year as int, month as int, day as int, compact, i)
+        decreases n - j
+    {
+        let c = date_byte_of(year, month, day, compact, w, j);
+        out[j as usize] = c;
+        j += 1;
+    }
+    n as usize
+}
+
+fn fail_date() -> ParsedDate
+    ensures !result.ok && result.year == 0 && result.month == 0 && result.day == 0
+{
+    ParsedDate { ok: false, year: 0, month: 0, day: 0 }
+}
+
+/// s is the text of the date. The expected text is written to a local
+/// buffer as `format_date` writes it (a quantified fact about written bytes
+/// extends one element at a time), and s is compared with the buffer (a
+/// quantified fact without spec functions). Comparing s with `date_byte`
+/// directly leaves the invariant open: the checker unfolds `date_byte` to
+/// relate the new index and runs out of its budget of lifted `if`-terms.
+fn date_text_matches(s: &[u8], y: i64, mo: u8, da: u8, compact: bool, w: u64) -> bool
+    requires -999999 <= y && y <= 999999 && mo <= 12 && da <= 31
+    requires w as int == year_width(y as int)
+    requires s.len() as int == date_len(y as int, compact)
+    ensures result ==> forall |j in 0..s.len()| s[j] as int == date_byte(y as int, mo as int, da as int,
+        compact, j)
+{
+    let n = s.len();
+    if n > 13 {
+        return false;
+    }
+    let mut buf: [u8; 13] = [0; 13];
+    let mut k: usize = 0;
+    while k < n
+        invariant k <= n && n == s.len() && n <= 13 && buf.len() == 13
+        invariant n as int == date_len(y as int, compact)
+        invariant w as int == year_width(y as int)
+        invariant forall |i in 0..k| buf[i] == date_byte(y as int, mo as int, da as int, compact, i)
+        invariant forall |i in 0..k| s[i] == buf[i]
+        decreases n - k
+    {
+        let c = date_byte_of(y, mo, da, compact, w, k as u64);
+        buf[k] = c;
+        if s[k] != c {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+pub fn parse_date_canonical(s: &[u8]) -> ParsedDate {
+    let p = parse_date(&s);
+    if !p.ok {
+        return fail_date();
+    }
+    if p.year < -999999 || p.year > 999999 || p.month > 12 || p.day > 31 {
+        // Unreachable: parse_date keeps chrono's date range.
+        return fail_date();
+    }
+    let w = year_width_of(p.year);
+    if w + 6 != s.len() as u64 {
+        return fail_date();
+    }
+    let compact = false;
+    assert s.len() as int == date_len(p.year as int, compact);
+    let same = date_text_matches(&s, p.year, p.month, p.day, compact, w);
+    if !same {
+        return fail_date();
+    }
+    p
+}

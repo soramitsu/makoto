@@ -15,7 +15,7 @@ from source_mutations import check_mutations
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
 OUTPUT = HERE / "CarrierDefaultSource.lean"
-SHAPE = "0924e1f5b4bf9a2f4c351f170cbf59e29a5c47ce6444a4851c7ea63428d5c184"
+SHAPE = "09b632a66e0e0d0e88e8ed183073099e63964ebb890a4c7c7dca91539505e36f"
 ITEMS = {
     "makoto-core/src/ty.rs": ["Ty"],
     "ukehi/src/names.rs": ["type_component", "field_component", "type_spelling", "argument_spelling",
@@ -36,6 +36,9 @@ ITEMS = {
                               "tag_variants", "enum_tag", "constructor_tag", "constructor_observation"],
     "ukehi/src/unfold.rs": ["from_program", "declaration_body", "admitted_equation"],
     "ukehi/src/ground.rs": ["default", "carrier", "term"],
+    # V::Sparse shares the integer-list carrier. Pin the delegated
+    # reconstruction of its replicate and indexed edits as well.
+    "ukehi/src/ground/sparse.rs": ["term"],
     "kamotsu/src/native_proof/records.rs": ["parts", "field", "tag", "fresh"],
 }
 CASES = [
@@ -161,7 +164,11 @@ def check_shapes(src):
          "Ty::Vec(e) => type_deps(p, e, out, span)?"),
         ("type_deps(p, k, out, span)?;", "type_deps(p, v, out, span)?;"),
         ("type_deps(p, v, out, span)?;", "type_deps(p, k, out, span)?;"),
-        ("if deps.contains(&i) {", "if false {"),
+        ("if deps.contains(&i) {\n                let f = &p.spec_fns[i];", "if false {"),
+        ("if deps.contains(&i) {\n                if let TypeDef::Refine", "if false {\n                if let TypeDef::Refine"),
+        ("Self::Sparse(_) => Carrier::List(Box::new(Carrier::Int))", "Self::Sparse(_) => Carrier::Int"),
+        ('Term::Const("Makoto.Seq.update"),\n                vec![s, int(i128::from(k)), int(v)]',
+         'Term::Const("Makoto.Seq.update"), vec![s, int(0), int(v)]'),
         ("if deps.contains(&i) || deps.iter().any", "if deps.iter().any"),
         ("for i in spec_order(p)? {", "for i in 0..p.spec_fns.len() {"),
         ("crate::defs::spec_order(p)?;", ""),

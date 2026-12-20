@@ -186,6 +186,32 @@ fn dead_subexpressions_are_diagnosed_even_inside_operand_lists() {
 }
 
 #[test]
+fn diverging_array_operands_cannot_hide_later_source() {
+    for profile in [LanguageProfile::V0_1, LanguageProfile::V0_2] {
+        let check = |body: &str| {
+            let src = format!("fn main() {{ {body} }}");
+            check_linked_package_as(profile, &[("src/main.mkt", src.as_bytes())], &Options::default(), &[])
+        };
+        for (body, code, at) in [
+            ("let z = ({ return; })[{ assume true; 0usize }];", UNREACHABLE_CODE, "{ assume"),
+            ("let a = [0u8; 2]; let z = a[{ return; }][{ assume true; 0usize }];", UNREACHABLE_CODE, "{ assume"),
+            ("let mut a = [0u8; 2]; a[{ return; }][{ assume true; 0usize }] = 0u8;", UNREACHABLE_CODE, "{ assume"),
+            ("let z = [{ return; }; { assume true; 2 }];", NOT_CONSTANT, "assume"),
+            ("let z: [u8; 2] = [{ return; }; { assume true; 2 }];", NOT_CONSTANT, "assume"),
+            ("let z = [{ return; }; 99999usize];", BAD_ARRAY_LENGTH, "99999usize"),
+        ] {
+            let Err(ds) = check(body) else { panic!("accepted {body}") };
+            let offset = "fn main() { ".len() + body.find(at).unwrap();
+            assert!(ds.iter().any(|d| d.code == code && d.span.lo as usize == offset), "{body}: {ds:?}");
+        }
+        // There is no subsequent operand to evaluate in either of these forms.
+        check("let a = [0u8; 2]; let z = a[{ return; }];").unwrap();
+        check("let z: [u8; 2] = [{ return; }; 2];").unwrap();
+        check("let z = [{ return; }; 0];").unwrap();
+    }
+}
+
+#[test]
 fn moves_affect_current_spec_reads_but_preserve_entry_snapshots() {
     let schema = "struct Cell { n:u8 } fn consume(x:Cell) {}";
     let source =

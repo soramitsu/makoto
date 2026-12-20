@@ -1,0 +1,185 @@
+// Building a request: method, absolute URL, header fields, body and an
+// optional per-request timeout.
+//
+// A `Request` keeps its header fields as wire lines `name: value\r\n` in
+// `fields`, names folded to lower case as hyper writes them. The builders
+// work on the parts (`&mut req.fields`, `&mut req.body`) so each one has a
+// small contract: a builder that fails leaves its outputs unchanged and
+// returns a negative code; zero is success.
+//
+// reqwest equivalents: `RequestBuilder::header` (append), `bearer_auth`,
+// `basic_auth`, `body`, `json` (Content-Type application/json unless one is
+// set), `form` (application/x-www-form-urlencoded unless one is set),
+// `timeout`. Differences: header values with leading or trailing whitespace
+// are refused (reqwest accepts them and the server trims them); the fields
+// the client derives itself (`host`, `content-length`) and the hop-by-hop
+// fields (`connection`, `keep-alive`, `proxy-connection`, `te`, `trailer`,
+// `transfer-encoding`, `upgrade`) are refused instead of passed to hyper.
+
+use url::Url;
+use rq_error::Kind;
+use rq_error::RqError;
+
+pub struct Request {
+    pub method: Vec<u8>,
+    /// The URL as `url::parse` serialized it (`send` parses it again).
+    pub url: Vec<u8>,
+    /// Header field lines `name: value\r\n`, names in lower case.
+    pub fields: Vec<u8>,
+    pub body: Vec<u8>,
+    /// Total time for the exchange in milliseconds; 0 uses the client's.
+    pub timeout_ms: u64,
+}
+
+/// A field name that is empty, longer than `MAX_NAME` or not a token.
+pub const E_NAME: i64 = -52;
+/// A field value with a control byte (other than HTAB), CR or LF, surrounding
+/// whitespace, or longer than `MAX_VALUE`.
+pub const E_VALUE: i64 = -53;
+/// A method that is not a token.
+pub const E_METHOD: i64 = -55;
+/// A field the client writes itself or refuses (see above).
+pub const E_RESERVED: i64 = -96;
+/// Memory ran out.
+pub const E_NO_MEMORY: i64 = -12;
+/// An input longer than the encoders take.
+pub const E_TOO_LONG: i64 = -88;
+/// The URL spans are not those of an accepted URL of `url`.
+pub const E_TARGET: i64 = -56;
+
+pub const MAX_NAME: usize = 1024;
+pub const MAX_VALUE: usize = 1048576;
+
+/// Whether `m` is a method token (RFC 9110 §9.1: 1*tchar).
+pub fn method_ok(m: &[u8]) -> bool
+    ensures m.len() == 0 ==> !result;
+
+example method_ok([71, 69, 84]) admits true;
+example method_ok([]) forbids true;
+
+/// Whether `name` (any case) is a field this client writes itself or refuses.
+pub fn reserved_name(name: &[u8]) -> bool
+    ensures name.len() == 0 ==> !result;
+
+example reserved_name([72, 111, 115, 116]) admits true;
+example reserved_name([]) forbids true;
+
+/// A request for `method` and the absolute http or https `url` (parsed with
+/// the strict profile of `url::parse`: no credentials, no IDNA, no dot
+/// segments, at most 4,096 bytes). No fields, an empty body, timeout 0.
+pub fn request(method: &[u8], uri: &[u8]) -> Result<Request, RqError>
+    uses alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => e.kind == Kind::Invalid || e.kind == Kind::NoMemory,
+    }
+    ensures method.len() == 0 ==> match result {
+        Ok(_) => false,
+        Err(e) => e.kind == Kind::Invalid && e.status == rq_error::E_METHOD,
+    };
+
+example request([], [104, 116, 116, 112, 58, 47, 47, 97]) admits Err(RqError { kind: Kind::Invalid, phase: 0, status: rq_error::E_METHOD, sent: false });
+example request([], [104, 116, 116, 112, 58, 47, 47, 97]) forbids Err(RqError { kind: Kind::Timeout, phase: 0, status: rq_error::E_METHOD, sent: false });
+
+/// Append the field `name: value` (`RequestBuilder::header`, which appends).
+/// The name is written in lower case.
+pub fn field(fields: &mut Vec<u8>, name: &[u8], value: &[u8]) -> i64
+    uses alloc
+    ensures result == 0 || result == E_NAME || result == E_VALUE || result == E_RESERVED
+        || result == E_NO_MEMORY
+    ensures result != 0 ==> fields@ == old(fields)@
+    ensures name.len() == 0 ==> result == E_NAME;
+
+example field([] => [120, 58, 32, 121, 13, 10], [88], [121]) admits 0;
+example field([] => [], [], [121]) forbids 0;
+
+/// Whether `fields` has a line for `name` (any case).
+pub fn has_field(fields: &[u8], name: &[u8]) -> bool
+    ensures name.len() == 0 ==> !result;
+
+example has_field([120, 58, 32, 121, 13, 10], [88]) admits true;
+example has_field([120, 58, 32, 121, 13, 10], []) forbids true;
+
+/// Append `authorization: Bearer <token>` (`RequestBuilder::bearer_auth`).
+pub fn bearer_auth(fields: &mut Vec<u8>, token: &[u8]) -> i64
+    uses alloc
+    ensures result <= 0
+    ensures result != 0 ==> fields@ == old(fields)@;
+
+example bearer_auth([] => [], [10]) admits E_VALUE;
+example bearer_auth([] => [], [10]) forbids 1;
+
+/// The standard base64 encoding (with padding) of `input` appended to `out`.
+/// False, with `out` unchanged, when memory runs out or `input` is longer
+/// than `MAX_VALUE`.
+pub fn base64_append(out: &mut Vec<u8>, input: &[u8]) -> bool
+    uses alloc
+    ensures !result ==> out@ == old(out)@;
+
+example base64_append([] => [89, 81, 61, 61], [97]) admits true;
+example base64_append([] => [89, 81, 61, 61], [97]) forbids false;
+
+/// Append `authorization: Basic base64(user ":" password)`
+/// (`RequestBuilder::basic_auth`; reqwest writes `user:` for no password,
+/// which is the same bytes as an empty password).
+pub fn basic_auth(fields: &mut Vec<u8>, user: &[u8], password: &[u8]) -> i64
+    uses alloc
+    ensures result <= 0
+    ensures result != 0 ==> fields@ == old(fields)@;
+
+example basic_auth([] => [97, 117, 116, 104, 111, 114, 105, 122, 97, 116, 105, 111, 110, 58, 32, 66, 97, 115, 105, 99, 32, 89, 84, 112, 105, 13, 10], [97], [98]) admits 0;
+example basic_auth([] => [], [97], [98]) forbids 1;
+
+/// Replace the body with a copy of `bytes` (`RequestBuilder::body`).
+pub fn set_body(body: &mut Vec<u8>, bytes: &[u8]) -> i64
+    uses alloc
+    ensures result == 0 || result == E_NO_MEMORY
+    ensures result != 0 ==> body@ == old(body)@;
+
+example set_body([1] => [2], [2]) admits 0;
+example set_body([1] => [2], [2]) forbids E_NO_MEMORY;
+
+/// A JSON body: the caller's serialized bytes, and `content-type:
+/// application/json` unless a content-type field is present
+/// (`RequestBuilder::json`).
+pub fn json(fields: &mut Vec<u8>, body: &mut Vec<u8>, bytes: &[u8]) -> i64
+    uses alloc
+    ensures result == 0 || result == E_NO_MEMORY;
+
+example json([99, 111, 110, 116, 101, 110, 116, 45, 116, 121, 112, 101, 58, 32, 120, 13, 10] => [99, 111, 110, 116, 101, 110, 116, 45, 116, 121, 112, 101, 58, 32, 120, 13, 10], [] => [123, 125], [123, 125]) admits 0;
+example json([99, 111, 110, 116, 101, 110, 116, 45, 116, 121, 112, 101, 58, 32, 120, 13, 10] => [99, 111, 110, 116, 101, 110, 116, 45, 116, 121, 112, 101, 58, 32, 120, 13, 10], [] => [123, 125], [123, 125]) forbids 1;
+
+/// A form body already encoded by `form_append`, and `content-type:
+/// application/x-www-form-urlencoded` unless one is present
+/// (`RequestBuilder::form`).
+pub fn form(fields: &mut Vec<u8>, body: &mut Vec<u8>, encoded: &[u8]) -> i64
+    uses alloc
+    ensures result == 0 || result == E_NO_MEMORY;
+
+example form([99, 111, 110, 116, 101, 110, 116, 45, 116, 121, 112, 101, 58, 32, 120, 13, 10] => [99, 111, 110, 116, 101, 110, 116, 45, 116, 121, 112, 101, 58, 32, 120, 13, 10], [] => [97, 61, 98], [97, 61, 98]) admits 0;
+example form([99, 111, 110, 116, 101, 110, 116, 45, 116, 121, 112, 101, 58, 32, 120, 13, 10] => [99, 111, 110, 116, 101, 110, 116, 45, 116, 121, 112, 101, 58, 32, 120, 13, 10], [] => [97, 61, 98], [97, 61, 98]) forbids 1;
+
+/// Append one `name=value` pair to a form body, `&`-separated, each part
+/// encoded as `form_urlencoded::byte_serialize` does (serde_urlencoded, which
+/// reqwest's `form` uses).
+pub fn form_append(body: &mut Vec<u8>, name: &[u8], value: &[u8]) -> i64
+    uses alloc
+    ensures result == 0 || result == E_NO_MEMORY || result == E_TOO_LONG
+    ensures result != 0 ==> body@ == old(body)@;
+
+example form_append([] => [97, 61, 98, 43, 99], [97], [98, 32, 99]) admits 0;
+example form_append([] => [97, 61, 98, 43, 99], [97], [98, 32, 99]) forbids E_TOO_LONG;
+
+/// Append the request head to `out`: `METHOD target HTTP/1.1`, the caller's
+/// `fields`, `accept: */*` when `accept_any` and no accept field is present
+/// (reqwest's default header), `host` (host and port unless the scheme's
+/// default, as hyper-util derives it), `content-length` when `body_len > 0`
+/// (hyper sends none for an empty body), and the empty line. The target is
+/// the path and query of `url` (origin form); the fragment is never sent.
+pub fn write_head(method: &[u8], uri: &[u8], u: Url, fields: &[u8], body_len: usize, accept_any: bool, out: &mut Vec<u8>) -> i64
+    uses alloc
+    ensures result == 0 || result == E_METHOD || result == E_TARGET || result == E_NO_MEMORY
+    ensures !u.ok ==> result == E_TARGET;
+
+example write_head([71], [104, 116, 116, 112, 58, 47, 47, 97], url::FAILED, [], 0, true, [] => []) admits E_TARGET;
+example write_head([71], [104, 116, 116, 112, 58, 47, 47, 97], url::FAILED, [], 0, true, [] => []) forbids 0;

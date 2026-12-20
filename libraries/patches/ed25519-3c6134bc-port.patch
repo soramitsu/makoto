@@ -1,0 +1,73 @@
+diff --git a/NOTES.md b/NOTES.md
+new file mode 100644
+index 0000000..cc60ea7
+--- /dev/null
++++ b/NOTES.md
+@@ -0,0 +1,41 @@
++# ed25519: porting notes
++
++## Status
++
++`kamotsu --package libraries/ed25519 check` passes with nothing open: 97 of 97
++obligations, 8 functions, 8 examples (Makoto 0.1, makoto-linear/3).
++`test --native`: 10 of 10 tests and examples agree with the interpreter. The only
++source change against the pin `3c6134bc` is the catalog patch
++`patches/ed25519-3c6134bc-proofs.patch` (examples for `from_bytes`,
++`from_components`, `from_slice` and `to_bytes`), committed on the local branch
++`fix/native-check`. The cumulative diff is `patches/ed25519-3c6134bc-port.patch`.
++
++## Public API
++
++`Signature { r: [u8; 32], s: [u8; 32] }` with `from_components`, `from_bytes`,
++`from_slice` (exactly 64 bytes, otherwise `None`) and `to_bytes`. All four have
++byte-exact functional contracts. The type keeps every bit, including encodings a
++verifier must reject; `ed25519_dalek` does the cryptographic checks.
++
++## What is proved
++
++The byte-exact contracts above, and memory safety.
++
++## Gaps against the Rust crate
++
++The Rust `ed25519` crate also carries PKCS#8 and serde support and the
++`Signer`/`Verifier` traits. None of these is used by the Niue Pay services' Ed25519
++path, which goes through `ed25519_dalek`.
++
++## Conformance
++
++Not applicable beyond the examples; the signature layout is exercised by
++`ed25519_dalek/conformance/openssl_compare.py`.
++
++## Checker limits
++
++None met.
++
++## Decisions for the owner
++
++None.
+diff --git a/src/ed25519.spec.mkt b/src/ed25519.spec.mkt
+index 1667383..9bfe6b0 100644
+--- a/src/ed25519.spec.mkt
++++ b/src/ed25519.spec.mkt
+@@ -25,3 +25,21 @@ pub fn from_slice(bytes: &[u8]) -> Option<Signature>
+ /// Reconstruct the exact unframed signature bytes.
+ pub fn to_bytes(signature: &Signature) -> [u8; 64]
+     ensures forall |i in 0..32| result[i] == signature.r[i] && result[32 + i] == signature.s[i];
++
++const SIGNATURE: Signature = Signature { r: [128; 32], s: [255; 32] };
++const REVERSED: Signature = Signature { r: [255; 32], s: [128; 32] };
++const WIRE: [u8; 64] = [
++    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
++    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
++    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
++    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
++];
++
++example from_components([128; 32], [255; 32]) == SIGNATURE;
++example from_components([128; 32], [255; 32]) != REVERSED;
++example from_bytes(WIRE) == SIGNATURE;
++example from_bytes(WIRE) != REVERSED;
++example from_slice(WIRE) == Some(SIGNATURE);
++example from_slice([128u8; 65]) != Some(SIGNATURE);
++example to_bytes(SIGNATURE) == WIRE;
++example to_bytes(REVERSED) != WIRE;

@@ -1,0 +1,197 @@
+use rq_bytes::eq_ci;
+use rq_bytes::put;
+
+/// `m` is exactly the bytes of `lit` (methods are case-sensitive).
+fn same(m: &[u8], lit: &[u8]) -> bool {
+    if m.len() != lit.len() {
+        return false;
+    }
+    let n: usize = m.len();
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n == m.len() && n == lit.len()
+        decreases n - i
+    {
+        if m[i] != lit[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+pub fn action(status: u16, method: &[u8]) -> u8 {
+    if status == 307 || status == 308 {
+        return KEEP;
+    }
+    if status == 303 {
+        if same(&method, b"HEAD") {
+            return NO_BODY;
+        }
+        return TO_GET;
+    }
+    if status == 301 || status == 302 {
+        if same(&method, b"POST") {
+            return TO_GET;
+        }
+        return KEEP;
+    }
+    STOP
+}
+
+pub fn cross_host(a: Url, sa: &[u8], b: Url, sb: &[u8]) -> bool {
+    if !url::valid(a, sa.len()) || !url::valid(b, sb.len()) {
+        return true;
+    }
+    if url::port_or_default(a) != url::port_or_default(b) {
+        return true;
+    }
+    let al: usize = a.host_end - a.host_start;
+    let bl: usize = b.host_end - b.host_start;
+    if al != bl {
+        return true;
+    }
+    // Hosts are serialized in lower case, so a case-insensitive comparison
+    // equals url's `host_str()` equality.
+    !eq_ci(&sa, a.host_start, &sb, b.host_start, al)
+}
+
+/// Copy `src` to `dst[at..at + src.len())`; returns the end.
+fn copy_to(dst: &mut [u8], at: usize, src: &[u8]) -> usize
+    requires at <= dst.len() && src.len() <= dst.len() - at
+    ensures result == at + src.len() && result <= dst.len()
+    ensures dst.len() == old(dst).len()
+{
+    let n: usize = src.len();
+    let mut k: usize = 0;
+    while k < n
+        invariant k <= n && n == src.len() && at <= dst.len() && n <= dst.len() - at
+        invariant dst.len() == old(dst).len()
+        decreases n - k
+    {
+        dst[at + k] = src[k];
+        k = k + 1;
+    }
+    at + n
+}
+
+/// Whether `loc` starts with a URI scheme followed by `:` (RFC 3986 §3.1).
+fn has_scheme(loc: &[u8]) -> bool {
+    let n: usize = loc.len();
+    if n == 0 {
+        return false;
+    }
+    let first: u8 = loc[0];
+    if !((first >= 65 && first <= 90) || (first >= 97 && first <= 122)) {
+        return false;
+    }
+    let mut i: usize = 1;
+    while i < n
+        invariant i <= n && n == loc.len()
+        decreases n - i
+    {
+        let c: u8 = loc[i];
+        if c == 58 {
+            return true;
+        }
+        let ok: bool = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57)
+            || c == 43 || c == 45 || c == 46;
+        if !ok {
+            return false;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+pub fn resolve(sb: &[u8], base: Url, loc: &[u8], tmp: &mut [u8], out: &mut [u8]) -> Url {
+    let n: usize = loc.len();
+    if n == 0 {
+        return url::FAILED;
+    }
+    if has_scheme(&loc) {
+        let r: Url = url::parse(&loc, &mut out);
+        return r;
+    }
+    if loc[0] != 47 {
+        return url::FAILED;
+    }
+    if !url::valid(base, sb.len()) {
+        return url::FAILED;
+    }
+    let network: bool = n >= 2 && loc[1] == 47;
+    // The prefix kept from the base: `http:`/`https:` for a network-path
+    // reference, the origin for an absolute path.
+    let keep: usize = if network { base.host_start - 2 } else { base.path_start };
+    if keep > tmp.len() || n > tmp.len() - keep {
+        return url::FAILED;
+    }
+    let a: usize = copy_to(&mut tmp, 0, &sb[0..keep]);
+    let e: usize = copy_to(&mut tmp, a, &loc);
+    let r: Url = url::parse(&tmp[0..e], &mut out);
+    r
+}
+
+/// Whether the field line at `f[pos..)` is named `lit` (lower case).
+fn line_named(f: &[u8], pos: usize, lit: &[u8]) -> bool {
+    let n: usize = lit.len();
+    if pos > f.len() || n >= f.len() - pos {
+        return false;
+    }
+    if !eq_ci(&f, pos, &lit, 0, n) {
+        return false;
+    }
+    f[pos + n] == 58
+}
+
+fn sensitive(f: &[u8], pos: usize) -> bool {
+    line_named(&f, pos, b"authorization") || line_named(&f, pos, b"cookie")
+        || line_named(&f, pos, b"cookie2") || line_named(&f, pos, b"proxy-authorization")
+        || line_named(&f, pos, b"www-authenticate")
+}
+
+fn payload(f: &[u8], pos: usize) -> bool {
+    line_named(&f, pos, b"content-type") || line_named(&f, pos, b"content-length")
+        || line_named(&f, pos, b"content-encoding") || line_named(&f, pos, b"transfer-encoding")
+}
+
+/// The index just past the next LF at or after `pos`, or the end.
+fn line_after(f: &[u8], pos: usize) -> usize
+    requires pos < f.len()
+    ensures result > pos && result <= f.len()
+{
+    let n: usize = f.len();
+    let mut i: usize = pos;
+    while i < n
+        invariant pos <= i && i <= n && n == f.len()
+        decreases n - i
+    {
+        if f[i] == 10 {
+            return i + 1;
+        }
+        i = i + 1;
+    }
+    n
+}
+
+pub fn filter(fields: &[u8], drop_sensitive: bool, drop_payload: bool, drop_referer: bool, out: &mut Vec<u8>) -> bool {
+    let n: usize = fields.len();
+    let mut pos: usize = 0;
+    while pos < n
+        invariant pos <= n && n == fields.len()
+        decreases n - pos
+    {
+        let next: usize = line_after(&fields, pos);
+        let drop: bool = (drop_sensitive && sensitive(&fields, pos))
+            || (drop_payload && payload(&fields, pos))
+            || (drop_referer && line_named(&fields, pos, b"referer"));
+        if !drop {
+            let ok: bool = put(&mut out, &fields[pos..next]);
+            if !ok {
+                return false;
+            }
+        }
+        pos = next;
+    }
+    true
+}

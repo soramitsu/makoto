@@ -1,0 +1,242 @@
+// IP address text as Rust's `core::net` reads and writes it (Rust 1.99.1,
+// library/core/src/net/parser.rs and ip_addr.rs), and the address classes the
+// Niue services ask about.
+//
+// Used surface in niue-payments (see NOTES.md): `IpAddr::from_str` and
+// `to_string()` (the canonical-address rule `address.to_string() == value` of
+// kyc-vault/src/audit/client_ip.rs and backend/src/auth_source.rs),
+// `SocketAddr::from_str` (operator-gateway `GATEWAY_BIND_ADDR`) and
+// `Ipv4Addr::is_loopback` / `Ipv6Addr::is_loopback` (core/src/bin/kotodama_deploy.rs).
+
+/// `Option<IpAddr>`: `family` 0 is none (`hi = lo = 0`), 4 is IPv4 (the address
+/// in the low 32 bits of `lo`, `hi = 0`), 6 is IPv6 (`hi` and `lo` are the
+/// big-endian halves). The layout of niue-makoto/client_ip's `Addr`.
+#[derive(Copy)]
+pub struct Ip {
+    pub family: u8,
+    pub hi: u64,
+    pub lo: u64,
+}
+
+pub const NONE: Ip = Ip { family: 0, hi: 0, lo: 0 };
+
+/// `Option<SocketAddr>`: the address fields of `Ip`, the port, and the IPv6
+/// scope id (0 for IPv4 and when absent). The IPv6 flow label is always 0 in
+/// parsed text, so it is not stored.
+#[derive(Copy)]
+pub struct Socket {
+    pub family: u8,
+    pub hi: u64,
+    pub lo: u64,
+    pub port: u16,
+    pub scope: u32,
+}
+
+pub const NO_SOCKET: Socket = Socket { family: 0, hi: 0, lo: 0, port: 0, scope: 0 };
+
+/// Room for the longest rendering (`ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff`).
+pub const MAX_TEXT: usize = 39;
+
+// ---------------------------------------------------------------------------------------
+// Pure models
+// ---------------------------------------------------------------------------------------
+
+pub spec fn is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+/// `t[p..p + len]` is the decimal spelling of `o` without leading zeros (Rust `{}` of a `u8`).
+pub spec fn decimal_at(t: Seq<u8>, p: int, len: int, o: int) -> bool {
+    p >= 0 && p + len <= t.len()
+        && ((len == 1 && is_digit(t[p]) && o == t[p] - 48)
+            || (len == 2 && t[p] >= 49 && t[p] <= 57 && is_digit(t[p + 1])
+                && o == 10 * (t[p] - 48) + (t[p + 1] - 48))
+            || (len == 3 && t[p] >= 49 && t[p] <= 57 && is_digit(t[p + 1]) && is_digit(t[p + 2])
+                && o == 100 * (t[p] - 48) + 10 * (t[p + 1] - 48) + (t[p + 2] - 48)))
+}
+
+/// The number of decimal digits of an octet.
+pub spec fn dec_len(o: int) -> int {
+    if o < 10 { 1 } else if o < 100 { 2 } else { 3 }
+}
+
+/// `t[s..e]` is the four octets `o0.o1.o2.o3` in decimal without leading zeros.
+pub spec fn v4_octets(t: Seq<u8>, s: int, e: int, o0: int, o1: int, o2: int, o3: int) -> bool {
+    let p1 = s + dec_len(o0);
+    let p2 = p1 + 1 + dec_len(o1);
+    let p3 = p2 + 1 + dec_len(o2);
+    0 <= s && e == p3 + 1 + dec_len(o3) && e <= t.len()
+        && s < p1 && p1 < p2 && p2 < p3 && p3 < e
+        && decimal_at(t, s, dec_len(o0), o0) && t[p1] == 46
+        && decimal_at(t, p1 + 1, dec_len(o1), o1) && t[p2] == 46
+        && decimal_at(t, p2 + 1, dec_len(o2), o2) && t[p3] == 46
+        && decimal_at(t, p3 + 1, dec_len(o3), o3)
+}
+
+/// `t[s..e]` is `Ipv4Addr::to_string()` of the address `a`: dotted decimal
+/// without leading zeros. It is also the only text `Ipv4Addr::from_str` reads as `a`.
+pub spec fn v4_spelled_at(t: Seq<u8>, s: int, e: int, a: int) -> bool {
+    0 <= a && a <= 4294967295
+        && v4_octets(t, s, e, a / 16777216, (a / 65536) % 256, (a / 256) % 256, a % 256)
+}
+
+/// A byte `Ipv6Addr::from_str` can accept: a hexadecimal digit of either case,
+/// `:`, or `.` (in an embedded IPv4 address).
+pub spec fn v6_char(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 97 && b <= 102) || (b >= 65 && b <= 70) || b == 58 || b == 46
+}
+
+/// A byte of `Ipv6Addr::to_string()`: lowercase hexadecimal digit, `:`, or `.`
+/// (in the IPv4-mapped form).
+pub spec fn v6_lower(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 97 && b <= 102) || b == 58 || b == 46
+}
+
+/// The address fields are consistent with the family.
+pub spec fn wf(a: Ip) -> bool {
+    (a.family == 0 && a.hi == 0 && a.lo == 0)
+        || (a.family == 4 && a.hi == 0 && a.lo <= 4294967295)
+        || a.family == 6
+}
+
+/// What a parser proves about an accepted text: an IPv4 text is exactly the
+/// dotted decimal of the address; an IPv6 text is 2 to 45 bytes of `v6_char`.
+pub spec fn read_as(t: Seq<u8>, a: Ip) -> bool {
+    (a.family == 4 && v4_spelled_at(t, 0, t.len(), a.lo as int))
+        || (a.family == 6 && t.len() >= 2 && t.len() <= 45 && forall |i in 0..t.len()| v6_char(t[i]))
+}
+
+// ---------------------------------------------------------------------------------------
+// Contracts
+// ---------------------------------------------------------------------------------------
+
+/// `Ipv4Addr::from_str`: four decimal octets of one to three digits, no leading
+/// zeros, each at most 255, separated by `.`, and nothing else.
+pub fn parse_v4(text: &[u8]) -> Ip
+    ensures result.family == 0 || result.family == 4
+    ensures wf(result)
+    ensures result.family == 4 ==> v4_spelled_at(text, 0, text.len() as int, result.lo as int);
+
+example parse_v4([49, 50, 55, 46, 48, 46, 48, 46, 49]) == Ip { family: 4, hi: 0, lo: 2130706433 };
+example parse_v4([48, 49, 46, 50, 46, 51, 46, 52]) == NONE;
+example parse_v4([49, 50, 55, 46, 48, 46, 48, 46, 49]) != Ip { family: 4, hi: 0, lo: 2130706434 };
+
+/// `Ipv6Addr::from_str`: one to four hexadecimal digits per group (either case),
+/// at most one `::` standing for at least one zero group, an embedded IPv4
+/// address only as the last two groups, and nothing else (no zone id).
+pub fn parse_v6(text: &[u8]) -> Ip
+    ensures result.family == 0 || result.family == 6
+    ensures wf(result)
+    ensures result.family == 6 ==> read_as(text, result);
+
+example parse_v6([58, 58, 49]) == Ip { family: 6, hi: 0, lo: 1 };
+example parse_v6([58, 58, 49]) != Ip { family: 4, hi: 0, lo: 1 };
+
+/// `IpAddr::from_str`: an IPv4 text, otherwise an IPv6 text.
+pub fn parse(text: &[u8]) -> Ip
+    ensures wf(result)
+    ensures result.family != 0 ==> read_as(text, result);
+
+example parse([49, 46, 50, 46, 51, 46, 52]) == Ip { family: 4, hi: 0, lo: 16909060 };
+example parse([49, 46, 50, 46, 51, 46, 52]) != Ip { family: 4, hi: 0, lo: 16909061 };
+
+/// The services' canonical-address rule: the address when `IpAddr::from_str`
+/// reads `text` and `to_string()` writes it back unchanged, `NONE` otherwise.
+pub fn canonical(text: &[u8]) -> Ip
+    ensures wf(result)
+    ensures result.family == 4 ==> v4_spelled_at(text, 0, text.len() as int, result.lo as int)
+    ensures result.family == 6 ==> text.len() >= 2 && text.len() <= MAX_TEXT
+        && forall |i in 0..text.len()| v6_lower(text[i]);
+
+example canonical([58, 58, 49]) == Ip { family: 6, hi: 0, lo: 1 };
+example canonical([58, 58, 70]) == NONE;
+example canonical([49, 50, 55, 46, 48, 46, 48, 46, 49]) != Ip { family: 4, hi: 0, lo: 5 };
+
+/// `IpAddr::to_string()` into `out`: dotted decimal for IPv4; for IPv6 the
+/// lowercase groups without leading zeros, the first longest run of two or more
+/// zero groups written `::`, and `::ffff:a.b.c.d` for IPv4-mapped addresses.
+/// Returns the length written, or 0 (with `out` unchanged) for `family` 0, an
+/// unknown family, or an `out` shorter than the rendering.
+pub fn format(a: Ip, out: &mut [u8]) -> usize
+    ensures result <= out.len() && result <= MAX_TEXT
+    ensures forall |i in result..out.len()| out[i] == old(out)[i]
+    ensures a.family != 4 && a.family != 6 ==> result == 0
+    ensures a.family == 4 && a.lo <= 4294967295 && out.len() >= 15 ==> result >= 7 && result <= 15
+    ensures a.family == 6 && out.len() >= MAX_TEXT ==> result >= 2;
+
+example format(Ip { family: 4, hi: 0, lo: 16909060 }, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    => [49, 46, 50, 46, 51, 46, 52, 0, 0, 0, 0, 0, 0, 0, 0]) == 7;
+example format(NONE, [0, 0] => [0, 0]) != 1;
+
+/// `Ipv6Addr::to_ipv4_mapped`: the IPv4 address `a.b.c.d` of `::ffff:a.b.c.d`, `NONE`
+/// for any other value.
+pub fn to_ipv4_mapped(a: Ip) -> Ip
+    ensures (a.family == 6 && a.hi == 0 && a.lo / 4294967296 == 65535)
+        ==> result.family == 4 && result.hi == 0 && result.lo == a.lo % 4294967296
+    ensures !(a.family == 6 && a.hi == 0 && a.lo / 4294967296 == 65535) ==> result == NONE;
+
+example to_ipv4_mapped(Ip { family: 6, hi: 0, lo: 281472812449793 }) == Ip { family: 4, hi: 0, lo: 2130706433 };
+example to_ipv4_mapped(Ip { family: 6, hi: 0, lo: 1 }) != Ip { family: 4, hi: 0, lo: 1 };
+
+/// `IpAddr::to_canonical`: an IPv4-mapped IPv6 address becomes IPv4; anything else
+/// is unchanged.
+pub fn to_canonical(a: Ip) -> Ip
+    ensures (a.family == 6 && a.hi == 0 && a.lo / 4294967296 == 65535)
+        ==> result.family == 4 && result.hi == 0 && result.lo == a.lo % 4294967296
+    ensures !(a.family == 6 && a.hi == 0 && a.lo / 4294967296 == 65535) ==> result == a;
+
+example to_canonical(Ip { family: 6, hi: 0, lo: 281472812449793 }) == Ip { family: 4, hi: 0, lo: 2130706433 };
+example to_canonical(Ip { family: 6, hi: 0, lo: 1 }) != Ip { family: 4, hi: 0, lo: 1 };
+
+/// `IpAddr::is_loopback`: `127.0.0.0/8` for IPv4; exactly `::1` for IPv6 (an
+/// IPv4-mapped `::ffff:127.0.0.1` is not loopback, as in Rust).
+pub fn is_loopback(a: Ip) -> bool
+    ensures result == ((a.family == 4 && a.lo / 16777216 == 127) || (a.family == 6 && a.hi == 0 && a.lo == 1));
+
+example is_loopback(Ip { family: 4, hi: 0, lo: 2130706433 }) == true;
+example is_loopback(Ip { family: 6, hi: 0, lo: 281472812449793 }) != true;
+
+/// `IpAddr::is_unspecified`: `0.0.0.0` or `::`.
+pub fn is_unspecified(a: Ip) -> bool
+    ensures result == ((a.family == 4 && a.lo == 0) || (a.family == 6 && a.hi == 0 && a.lo == 0));
+
+example is_unspecified(Ip { family: 6, hi: 0, lo: 0 }) == true;
+example is_unspecified(NONE) != true;
+
+/// `Ipv4Addr::is_private`: `10.0.0.0/8`, `172.16.0.0/12` and `192.168.0.0/16`. Rust
+/// has no IPv6 counterpart, so every IPv6 address is `false`.
+pub fn is_private(a: Ip) -> bool
+    ensures result == (a.family == 4
+        && (a.lo / 16777216 == 10 || a.lo / 1048576 == 2753 || a.lo / 65536 == 49320));
+
+example is_private(Ip { family: 4, hi: 0, lo: 3232235777 }) == true;
+example is_private(Ip { family: 4, hi: 0, lo: 2130706433 }) != true;
+
+/// `Ipv4Addr::is_link_local` (`169.254.0.0/16`) and `Ipv6Addr::is_unicast_link_local`
+/// (`fe80::/10`).
+pub fn is_link_local(a: Ip) -> bool
+    ensures result == ((a.family == 4 && a.lo / 65536 == 43518)
+        || (a.family == 6 && a.hi / 18014398509481984 == 1018));
+
+example is_link_local(Ip { family: 6, hi: 18338657682652659712, lo: 1 }) == true;
+example is_link_local(Ip { family: 6, hi: 0, lo: 1 }) != true;
+
+/// `Ipv6Addr::is_unique_local`: `fc00::/7`. Every IPv4 address is `false`.
+pub fn is_unique_local(a: Ip) -> bool
+    ensures result == (a.family == 6 && a.hi / 144115188075855872 == 126);
+
+example is_unique_local(Ip { family: 6, hi: 18158513697557839872, lo: 1 }) == true;
+example is_unique_local(Ip { family: 6, hi: 0, lo: 1 }) != true;
+
+/// `SocketAddr::from_str`: `a.b.c.d:port`, or `[v6]:port` with an optional decimal
+/// scope id `[v6%scope]:port`. A port is one or more decimal digits (leading zeros
+/// allowed) of value at most 65535; a scope id likewise at most 4294967295.
+pub fn parse_socket(text: &[u8]) -> Socket
+    ensures result.family == 0 || result.family == 4 || result.family == 6
+    ensures result.family == 0 ==> result == NO_SOCKET
+    ensures result.family == 4 ==> result.hi == 0 && result.lo <= 4294967295 && result.scope == 0;
+
+example parse_socket([49, 46, 50, 46, 51, 46, 52, 58, 56, 48])
+    == Socket { family: 4, hi: 0, lo: 16909060, port: 80, scope: 0 };
+example parse_socket([49, 46, 50, 46, 51, 46, 52, 58, 56, 48])
+    != Socket { family: 4, hi: 0, lo: 16909060, port: 80, scope: 7 };

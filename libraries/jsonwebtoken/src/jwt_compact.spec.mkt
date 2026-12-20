@@ -1,0 +1,47 @@
+// Compact JWS serialization: the segment split of jsonwebtoken 10.4.
+//
+// decoding.rs splits with `rsplitn(2, '.')` twice: the signature is what
+// follows the last dot, the payload what lies between the last two dots, and
+// the header everything before them, dots included (such a header then fails
+// base64). Fewer than two dots is `InvalidToken`. Empty segments pass the
+// split and fail later (base64 of nothing is nothing, which is no JSON).
+
+/// Dot positions of a split token: header `[0, header_end)`, payload
+/// `(header_end, payload_end)`, signature `(payload_end, len)`. The signing
+/// input is `[0, payload_end)`. When `ok` is false (fewer than two dots) both
+/// positions are the token length.
+#[derive(Copy)]
+pub struct Parts {
+    pub ok: bool,
+    pub header_end: usize,
+    pub payload_end: usize,
+}
+
+/// The last dot in `token[0..end)` plus one, or 0 when there is none.
+pub fn last_dot(token: &[u8], end: usize) -> usize
+    requires end <= token.len()
+    ensures result <= end
+    ensures result > 0 ==> token[result - 1] == 46
+    ensures forall |k in result..end| token[k] != 46;
+
+example last_dot(b"a.b.c", 5) == 4;
+example last_dot(b"a.b.c", 3) == 2;
+example last_dot(b"abc", 3) == 0;
+example last_dot(b"a.b.c", 5) != 6;
+
+/// The crate's split: the two last dots of `token`. `ok` is false (the
+/// crate's `InvalidToken`) when it has fewer than two; then both positions
+/// are `token.len()`, so the two ranges below are empty.
+pub fn split(token: &[u8]) -> Parts
+    ensures result.ok ==> result.header_end < result.payload_end && result.payload_end < token.len()
+    ensures result.ok ==> token[result.header_end] == 46 && token[result.payload_end] == 46
+    ensures !result.ok ==> result.header_end == token.len() && result.payload_end == token.len()
+    ensures forall |k in result.header_end + 1..result.payload_end| token[k] != 46
+    ensures forall |k in result.payload_end + 1..token.len()| token[k] != 46;
+
+example split(b"h.p.s") == Parts { ok: true, header_end: 1, payload_end: 3 };
+example split(b"a.b.p.s") == Parts { ok: true, header_end: 3, payload_end: 5 };
+example split(b"..") == Parts { ok: true, header_end: 0, payload_end: 1 };
+example split(b"h.p") == Parts { ok: false, header_end: 3, payload_end: 3 };
+example split(b"") == Parts { ok: false, header_end: 0, payload_end: 0 };
+example split(b"h.p") != Parts { ok: false, header_end: 3, payload_end: 4 };

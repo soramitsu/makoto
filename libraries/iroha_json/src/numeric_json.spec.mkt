@@ -1,0 +1,57 @@
+// Norito JSON forms of Quantity and Numeric (crates/iroha_primitives/src/
+// numeric.rs at Iroha db4e1e46): a JSON string holding the canonical plain
+// decimal (no exponent, no '+', no leading zero before an integer digit, no
+// trailing fractional zero, "0" for zero), as `Display` writes it. Rust
+// refuses any other spelling (`parsed.to_string() != value`).
+use json_scan::Span;
+use json_write::Writer;
+use quantity::Quantity;
+
+/// A signed Numeric: the sign and the magnitude as a canonical Quantity. A
+/// zero magnitude is never negative.
+#[derive(Copy)]
+pub struct Numeric {
+    pub negative: bool,
+    pub value: Quantity,
+}
+
+/// The longest canonical decimal text (155 digits and the point).
+pub const DECIMAL_MAX: usize = 160;
+
+/// Read a Quantity: the JSON string token data[value.start..value.end]
+/// decoded and parsed as `quantity::parse_decimal` does.
+pub fn read_quantity(data: &[u8], value: Span) -> Option<Quantity>
+    ensures match result {
+        Some(q) => q.scale <= 28 && q.magnitude[63] < 128,
+        None => true,
+    };
+
+/// Write the JSON string of a canonical Quantity. A non-canonical value
+/// returns false and leaves the writer and out unchanged.
+pub fn write_quantity(w: &mut Writer, out: &mut [u8], value: Quantity) -> bool
+    ensures out.len() == old(out).len()
+    ensures result ==> old(w).len < w.len && w.len <= out.len();
+
+/// Read a Numeric: an optional '-' and a canonical Quantity; "-0" (any zero
+/// with a sign) is refused. Stricter than Rust by one value: the magnitude
+/// 2^511 (Rust's least mantissa, -2^511) is refused here.
+pub fn read_numeric(data: &[u8], value: Span) -> Option<Numeric>
+    ensures match result {
+        Some(n) => n.value.scale <= 28 && n.value.magnitude[63] < 128,
+        None => true,
+    };
+
+/// Write the JSON string of a Numeric. A negative zero or a non-canonical
+/// magnitude returns false and leaves the writer and out unchanged.
+pub fn write_numeric(w: &mut Writer, out: &mut [u8], value: Numeric) -> bool
+    ensures out.len() == old(out).len()
+    ensures result ==> old(w).len < w.len && w.len <= out.len();
+
+example read_quantity(b"\"1000000\"", Span { start: 0, end: 9 }) == Some(Quantity { magnitude: [64, 66, 15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], scale: 0 });
+example read_quantity(b"\"1000000.0\"", Span { start: 0, end: 11 }) != Some(Quantity { magnitude: [64, 66, 15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], scale: 29 });
+example write_quantity(json_write::fresh() => json_write::state(9, 0, 0, false, 2), [0u8; 9] => [34, 49, 48, 48, 48, 48, 48, 48, 34], Quantity { magnitude: [64, 66, 15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], scale: 0 }) == true;
+example write_quantity(json_write::fresh() => json_write::fresh(), [0u8; 9] => [0u8; 9], Quantity { magnitude: [0u8; 64], scale: 1 }) != true;
+example read_numeric(b"\"-1000000\"", Span { start: 0, end: 10 }) == Some(Numeric { negative: true, value: Quantity { magnitude: [64, 66, 15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], scale: 0 } });
+example read_numeric(b"\"-0\"", Span { start: 0, end: 4 }) != Some(Numeric { negative: true, value: Quantity { magnitude: [0u8; 64], scale: 29 } });
+example write_numeric(json_write::fresh() => json_write::fresh(), [0u8; 4] => [0u8; 4], Numeric { negative: true, value: Quantity { magnitude: [0u8; 64], scale: 0 } }) == false;
+example write_numeric(json_write::fresh() => json_write::fresh(), [0u8; 4] => [0u8; 4], Numeric { negative: true, value: Quantity { magnitude: [0u8; 64], scale: 0 } }) != true;

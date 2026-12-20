@@ -1,0 +1,946 @@
+// Loopback conformance driver for the reqwest library.
+//
+//   rqc MODE URL METHOD CA CERT KEY LIMIT TIMEOUT_MS BODY_KIND BODY_BYTES
+//       REDIRECTS COUNT GAP_MS TASKS BEARER HEADER CONNECT_TIMEOUT_MS EXTRA SEM
+//       PROFILE IDLE_TIMEOUT_MS ALT_URL
+//   rqc names DER_FILE HOST        tokio tls_names::leaf_dns_verdict (the check
+//                                  reqwest runs after a handshake to a DNS name)
+//   rqc dnsid PRESENTED REFERENCE  tls_names::dns_id_matches
+//   rqc dnsbatch FILE              dns_id_matches for each line
+//                                  `PRESENTED REFERENCE`, one `T`/`F` line each
+//   rqc rawtls HOST PORT CA_FILE   what `rq_client::connect` does for https
+//                                  (`os_connect`, then tokio's
+//                                  `socket::tls_client_handle`), then closes
+//                                  the handle again: after a refused upgrade
+//                                  that close must answer -9 (-EBADF), which
+//                                  shows tokio had already closed it
+//
+// MODE `one` sends COUNT requests one after another on one client, sleeping
+// GAP_MS between them; MODE `conc` starts TASKS tasks that each send COUNT
+// requests through clones of one client, at most SEM sends at once (0: no
+// semaphore). CA is a PEM file of trust roots (an empty file is refused by
+// `tls_config`), or `-` for a plain-http client (`plain_client`); CERT and KEY
+// are PEM files or `-`. PROFILE is `-` (the default configuration with
+// TIMEOUT_MS, CONNECT_TIMEOUT_MS and REDIRECTS) or the name of an
+// `rq_profiles` function (`gateway_mtls`, `fi_http`, `fi_time_anchor`, ...),
+// which then replaces those three; `gateway_mtls` uses `mtls_config`.
+// IDLE_TIMEOUT_MS above 0 replaces the pool's idle timeout. ALT_URL, when
+// not `-`, replaces URL for every second request of MODE `one` (requests 1,
+// 3, ...), on the same client. LIMIT is the body buffer size. BODY_KIND
+// is none, raw, json or form, with BODY_BYTES bytes of `a`..`z`. BEARER is a
+// token or `-`. HEADER is a response field name to print or `-`. EXTRA is a
+// request field `name:value` or `-`. Every outcome is one line on stdout.
+
+use std::task;
+use rq_error::Kind;
+use rq_error::RqError;
+use rq_tls::TlsConfig;
+use rq_request::Request;
+use rq_response::Response;
+use rq_client::Client;
+use rq_client::ClientConfig;
+use rq_client::PoolStats;
+
+const NEVER: u64 = 18446744073709551615;
+const MAX_COUNT: u64 = 10000;
+const MAX_TASKS: u64 = 256;
+const MAX_BODY: u64 = 67108864;
+
+fn arg_bytes(i: usize) -> Vec<u8>
+    uses env, alloc
+{
+    let mut buf: [u8; 4096] = [0u8; 4096];
+    let n: i64 = os_arg(i, &mut buf);
+    let mut v: Vec<u8> = vec_new();
+    if n < 1 || n > 4096 {
+        return v;
+    }
+    let len: usize = n as usize;
+    let ok: bool = vec_try_reserve(&mut v, len);
+    if !ok {
+        return v;
+    }
+    vec_extend_from_slice(&mut v, &buf[0..len]);
+    v
+}
+
+fn arg_number(i: usize) -> u64
+    uses env
+{
+    let mut digits: [u8; 12] = [0u8; 12];
+    let n: i64 = os_arg(i, &mut digits);
+    if n < 1 || n > 9 {
+        return 0;
+    }
+    let len: usize = n as usize;
+    let mut v: u64 = 0;
+    let mut k: usize = 0;
+    while k < len
+        invariant k <= len && len <= 9 && v < 1000000000
+        decreases len - k
+    {
+        let c: u8 = digits[k];
+        if c < 48 || c > 57 {
+            return 0;
+        }
+        if v >= 100000000 {
+            return 0;
+        }
+        v = v * 10 + ((c - 48) as u64);
+        k = k + 1;
+    }
+    v
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let n: usize = a.len();
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n == a.len() && n == b.len()
+        decreases n - i
+    {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+/// The whole file at `path`, or an empty vector for `-` or any failure.
+fn read_file(path: &[u8]) -> Vec<u8>
+    uses fs, alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    if path.len() == 0 || same(&path, b"-") {
+        return out;
+    }
+    let h: i64 = os_open(&path, path.len(), 0);
+    if h < 0 {
+        return out;
+    }
+    let mut chunk: [u8; 4096] = [0u8; 4096];
+    let mut rounds: u64 = 0;
+    while rounds < 4096
+        decreases 4096 - rounds
+    {
+        let n: i64 = os_read(h, &mut chunk, 0, 4096);
+        if n <= 0 || n > 4096 {
+            break;
+        }
+        let len: usize = n as usize;
+        let ok: bool = vec_try_reserve(&mut out, len);
+        if !ok {
+            break;
+        }
+        vec_extend_from_slice(&mut out, &chunk[0..len]);
+        rounds = rounds + 1;
+    }
+    let c: i64 = os_close(h);
+    out
+}
+
+/// `n` bytes cycling through `a`..`z`.
+fn pattern(n: usize) -> Vec<u8>
+    uses alloc
+{
+    let mut v: Vec<u8> = vec_new();
+    let ok: bool = vec_try_reserve(&mut v, n);
+    if !ok {
+        return v;
+    }
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n
+        decreases n - i
+    {
+        if v.len() >= vec_capacity(&v) {
+            return v;
+        }
+        vec_push(&mut v, ((i % 26) as u8) + 97);
+        i = i + 1;
+    }
+    v
+}
+
+fn push_all(v: &mut Vec<u8>, b: &[u8]) -> bool
+    uses alloc
+{
+    let ok: bool = vec_try_reserve(&mut v, b.len());
+    if !ok {
+        return false;
+    }
+    if b.len() > vec_capacity(&v) || v.len() > vec_capacity(&v) - b.len() {
+        return false;
+    }
+    vec_extend_from_slice(&mut v, &b);
+    true
+}
+
+/// FNV-1a, 32 bits.
+fn fnv(b: &[u8], n: usize) -> u64 {
+    let mut h: u64 = 2166136261;
+    let m: usize = if n < b.len() { n } else { b.len() };
+    let mut i: usize = 0;
+    while i < m
+        invariant i <= m && m <= b.len() && h < 4294967296
+        decreases m - i
+    {
+        let x: u64 = (h ^ (b[i] as u64)) % 4294967296;
+        h = (x * 16777619) % 4294967296;
+        i = i + 1;
+    }
+    h
+}
+
+fn kind_code(k: Kind) -> u64 {
+    match k {
+        Kind::Invalid => 1,
+        Kind::Connect => 2,
+        Kind::Tls => 3,
+        Kind::Timeout => 4,
+        Kind::Protocol => 5,
+        Kind::Limit => 6,
+        Kind::Io => 7,
+        Kind::Redirect => 8,
+        Kind::NoMemory => 9,
+    }
+}
+
+fn print_kind(code: u64)
+    uses io
+{
+    if code == 1 {
+        print_str("invalid");
+    } else if code == 2 {
+        print_str("connect");
+    } else if code == 3 {
+        print_str("tls");
+    } else if code == 4 {
+        print_str("timeout");
+    } else if code == 5 {
+        print_str("protocol");
+    } else if code == 6 {
+        print_str("limit");
+    } else if code == 7 {
+        print_str("io");
+    } else if code == 8 {
+        print_str("redirect");
+    } else if code == 9 {
+        print_str("nomemory");
+    } else {
+        print_str("unknown");
+    }
+}
+
+fn print_error(i: u64, e: RqError)
+    uses io
+{
+    print_str("err ");
+    print_uint(i);
+    print_str(" kind ");
+    print_kind(kind_code(e.kind));
+    print_str(" phase ");
+    print_uint(e.phase as u64);
+    print_str(" status ");
+    print_int(e.status);
+    print_str(" sent ");
+    print_bool(e.sent);
+    println();
+}
+
+/// Up to 80 bytes of `b[0..n]`, other than printable ASCII shown as `.`.
+fn print_preview(b: &[u8], n: usize)
+    uses io
+{
+    let mut line: [u8; 80] = [0u8; 80];
+    let m: usize = if n < b.len() { n } else { b.len() };
+    let k: usize = if m < 80 { m } else { 80 };
+    let mut i: usize = 0;
+    while i < k
+        invariant i <= k && k <= 80 && k <= b.len()
+        decreases k - i
+    {
+        let c: u8 = b[i];
+        line[i] = if c >= 32 && c <= 126 { c } else { 46 };
+        i = i + 1;
+    }
+    print_bytes(&line[0..k]);
+}
+
+fn print_response(i: u64, r: &Response, out: &[u8], header: &[u8])
+    uses io, alloc
+{
+    print_str("ok ");
+    print_uint(i);
+    print_str(" status ");
+    print_uint(r.status as u64);
+    print_str(" len ");
+    print_uint(r.body_len as u64);
+    print_str(" redirects ");
+    print_uint(r.redirects as u64);
+    print_str(" reused ");
+    print_bool(r.reused);
+    print_str(" fnv ");
+    print_uint(fnv(&out, r.body_len));
+    if header.len() > 0 && !same(&header, b"-") {
+        let mut hv: [u8; 1024] = [0u8; 1024];
+        let n: i64 = rq_response::header_value(&r.head, &r.fields, r.field_count, &header, &mut hv);
+        print_str(" header ");
+        if n >= 0 && n <= 1024 {
+            print_bytes(&hv[0..n as usize]);
+        } else {
+            print_str("<absent>");
+        }
+    }
+    print_str(" url ");
+    print_bytes(&r.url);
+    print_str(" body ");
+    print_preview(&out, r.body_len);
+    println();
+}
+
+fn print_stats(s: PoolStats)
+    uses io
+{
+    print_str("stats idle ");
+    print_uint(s.idle);
+    print_str(" opened ");
+    print_uint(s.opened);
+    print_str(" reused ");
+    print_uint(s.reused);
+    print_str(" stale ");
+    print_uint(s.stale);
+    print_str(" retried ");
+    print_uint(s.retried);
+    print_str(" returned ");
+    print_uint(s.returned);
+    print_str(" closed ");
+    print_uint(s.closed);
+    println();
+}
+
+/// The request settings shared by every send.
+struct Plan {
+    method: Vec<u8>,
+    link: Vec<u8>,
+    kind: Vec<u8>,
+    body_bytes: usize,
+    bearer: Vec<u8>,
+    extra: Vec<u8>,
+    limit: usize,
+}
+
+fn copy(b: &[u8]) -> Vec<u8>
+    uses alloc
+{
+    let mut v: Vec<u8> = vec_new();
+    let ok: bool = push_all(&mut v, &b);
+    v
+}
+
+fn copy_plan(p: &Plan) -> Plan
+    uses alloc
+{
+    Plan {
+        method: copy(&p.method),
+        link: copy(&p.link),
+        kind: copy(&p.kind),
+        body_bytes: p.body_bytes,
+        bearer: copy(&p.bearer),
+        extra: copy(&p.extra),
+        limit: p.limit,
+    }
+}
+
+/// The index of the first `:` in `b`, or `b.len()`.
+fn colon(b: &[u8]) -> usize
+    ensures result <= b.len()
+{
+    let n: usize = b.len();
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n == b.len()
+        decreases n - i
+    {
+        if b[i] == 58 {
+            return i;
+        }
+        i = i + 1;
+    }
+    n
+}
+
+fn build(p: &Plan) -> Result<Request, RqError>
+    uses alloc
+{
+    let made: Result<Request, RqError> = rq_request::request(&p.method, &p.link);
+    let mut req: Request = match made {
+        Ok(r) => r,
+        Err(e) => {
+            return Err(e);
+        }
+    };
+    if p.bearer.len() > 0 && !same(&p.bearer, b"-") {
+        let b: i64 = rq_request::bearer_auth(&mut req.fields, &p.bearer);
+        if b != 0 {
+            return Err(rq_error::codec_failure(Kind::Invalid, 0, b, false));
+        }
+    }
+    if p.extra.len() > 0 && !same(&p.extra, b"-") {
+        let c: usize = colon(&p.extra);
+        if c < p.extra.len() {
+            let f: i64 = rq_request::field(&mut req.fields, &p.extra[0..c], &p.extra[c + 1..p.extra.len()]);
+            if f != 0 {
+                return Err(rq_error::codec_failure(Kind::Invalid, 0, f, false));
+            }
+        }
+    }
+    if p.body_bytes > 0 {
+        let data: Vec<u8> = pattern(p.body_bytes);
+        let mut s: i64 = 0;
+        if same(&p.kind, b"json") {
+            let mut j: Vec<u8> = vec_new();
+            let a: bool = push_all(&mut j, b"{\"d\":\"");
+            let b2: bool = push_all(&mut j, &data);
+            let c2: bool = push_all(&mut j, b"\"}");
+            s = rq_request::json(&mut req.fields, &mut req.body, &j);
+        } else if same(&p.kind, b"form") {
+            let mut f: Vec<u8> = vec_new();
+            let a: i64 = rq_request::form_append(&mut f, b"d", &data);
+            let b3: i64 = rq_request::form_append(&mut f, b"x y", b"1&2");
+            s = rq_request::form(&mut req.fields, &mut req.body, &f);
+        } else {
+            let t: i64 = rq_request::field(&mut req.fields, b"content-type", b"application/octet-stream");
+            s = rq_request::set_body(&mut req.body, &data);
+        }
+        if s != 0 {
+            return Err(rq_error::codec_failure(Kind::Invalid, 0, s, false));
+        }
+    }
+    Ok(req)
+}
+
+fn send_once(c: &Client, p: &Plan, out: &mut [u8]) -> Result<Response, RqError>
+    uses alloc, net, time, thread
+{
+    let made: Result<Request, RqError> = build(&p);
+    let req: Request = match made {
+        Ok(r) => r,
+        Err(e) => {
+            return Err(e);
+        }
+    };
+    let r: Result<Response, RqError> = rq_client::send(&c, &req, &mut out, NEVER);
+    r
+}
+
+fn run_one(c: &Client, p: &Plan, alt: &Plan, use_alt: bool, count: u64, gap_ms: u64, header: &[u8]) -> u8
+    uses io, alloc, net, time, thread
+{
+    let mut out: Vec<u8> = rq_bytes::zeroed(p.limit);
+    if out.len() != p.limit {
+        print_str("no memory for the body buffer");
+        println();
+        return 2;
+    }
+    let mut i: u64 = 0;
+    while i < count
+        decreases count - i
+    {
+        if i > 0 && gap_ms > 0 && gap_ms <= 600000 {
+            let s: i64 = os_sleep_ms(gap_ms as u32);
+        }
+        let r: Result<Response, RqError> = if use_alt && i % 2 == 1 {
+            send_once(&c, &alt, &mut out)
+        } else {
+            send_once(&c, &p, &mut out)
+        };
+        match r {
+            Ok(resp) => {
+                print_response(i, &resp, &out, &header);
+            }
+            Err(e) => {
+                print_error(i, e);
+            }
+        }
+        i = i + 1;
+    }
+    0
+}
+
+/// ok + err * 2^16 + kind * 2^32 + |status| * 2^40 of the first error.
+fn encode(ok: u64, err: u64, kind: u64, status: i64) -> u64 {
+    let o: u64 = if ok < 65535 { ok } else { 65535 };
+    let e: u64 = if err < 65535 { err } else { 65535 };
+    let k: u64 = if kind < 255 { kind } else { 255 };
+    let s0: i64 = if status < 0 && status > -65535 { 0 - status } else if status >= 0 && status < 65535 { status } else { 65535 };
+    let s: u64 = if s0 >= 0 && s0 < 65535 { s0 as u64 } else { 65535 };
+    o + e * 65536 + k * 4294967296 + s * 1099511627776
+}
+
+/// One send, holding a permit of `sem` (when there is one) around it.
+fn send_guarded(c: &Client, p: &Plan, out: &mut [u8], sem: &Option<semaphore::Semaphore>) -> Result<Response, RqError>
+    uses alloc, net, time, thread
+{
+    match sem {
+        None => {}
+        Some(s) => {
+            let got: Result<semaphore::Permit, wait::WaitError> = s.acquire(1, NEVER);
+            match got {
+                Ok(permit) => {
+                    let r1: Result<Response, RqError> = send_once(&c, &p, &mut out);
+                    let left: u64 = permit.release();
+                    return r1;
+                }
+                Err(_) => {
+                    return Err(rq_error::codec_failure(Kind::Io, 0, -1, false));
+                }
+            }
+        }
+    }
+    send_once(&c, &p, &mut out)
+}
+
+fn worker(c: Client, p: Plan, count: u64, sem: Option<semaphore::Semaphore>, slot: joinset::Slot)
+    uses alloc, net, time, thread
+{
+    let mut out: Vec<u8> = rq_bytes::zeroed(p.limit);
+    if out.len() != p.limit {
+        let f: bool = slot.finish(encode(0, count, 9, 12));
+        return;
+    }
+    let mut ok: u64 = 0;
+    let mut err: u64 = 0;
+    let mut first_kind: u64 = 0;
+    let mut first_status: i64 = 0;
+    let mut i: u64 = 0;
+    while i < count && count <= MAX_COUNT
+        invariant ok + err == i && i <= MAX_COUNT
+        decreases count - i
+    {
+        let r: Result<Response, RqError> = send_guarded(&c, &p, &mut out, &sem);
+        match r {
+            Ok(resp) => {
+                if resp.status == 200 {
+                    ok = ok + 1;
+                } else {
+                    if err == 0 {
+                        first_kind = 100;
+                        first_status = resp.status as i64;
+                    }
+                    err = err + 1;
+                }
+            }
+            Err(e) => {
+                if err == 0 {
+                    first_kind = kind_code(e.kind);
+                    first_status = e.status;
+                }
+                err = err + 1;
+            }
+        }
+        i = i + 1;
+    }
+    let f: bool = slot.finish(encode(ok, err, first_kind, first_status));
+}
+
+fn start(set: &joinset::JoinSet, c: Client, p: Plan, count: u64, sem: Option<semaphore::Semaphore>, slot: joinset::Slot) -> bool
+    uses alloc, net, thread, time
+{
+    let sid: u64 = slot.id();
+    let spawned: Result<Task<()>, AllocError> = task::spawn(move || worker(c, p, count, sem, slot));
+    match spawned {
+        Ok(t) => {
+            task_detach(t);
+            true
+        }
+        Err(_) => {
+            let f: bool = set.spawn_failed(sid);
+            false
+        }
+    }
+}
+
+fn sem_clone(sem: &Option<semaphore::Semaphore>) -> Option<semaphore::Semaphore> {
+    match sem {
+        None => {}
+        Some(s) => {
+            return s.clone();
+        }
+    }
+    None
+}
+
+fn run_conc(c: &Client, p: &Plan, tasks: u64, count: u64, sem_bound: u64) -> u8
+    uses io, alloc, net, time, thread
+{
+    let smade: Result<joinset::JoinSet, wait::WaitError> = joinset::join_set(MAX_TASKS);
+    let set: joinset::JoinSet = match smade {
+        Ok(s) => s,
+        Err(_) => {
+            return 2;
+        }
+    };
+    let sem: Option<semaphore::Semaphore> = if sem_bound == 0 {
+        None
+    } else {
+        let m: Result<semaphore::Semaphore, wait::WaitError> = semaphore::new(sem_bound);
+        match m {
+            Ok(s) => Some(s),
+            Err(_) => None,
+        }
+    };
+    let mut started: u64 = 0;
+    let mut failed: u64 = 0;
+    while started < tasks && tasks <= MAX_TASKS
+        invariant started <= MAX_TASKS && failed <= started
+        decreases tasks - started
+    {
+        let slot_got: Result<joinset::Slot, wait::WaitError> = set.admit(NEVER);
+        let slot: joinset::Slot = match slot_got {
+            Ok(s) => s,
+            Err(_) => {
+                break;
+            }
+        };
+        let cl: Option<Client> = c.clone();
+        match cl {
+            Some(cc) => {
+                let s2: Option<semaphore::Semaphore> = sem_clone(&sem);
+                let ok: bool = start(&set, cc, copy_plan(&p), count, s2, slot);
+                if !ok {
+                    failed = failed + 1;
+                }
+            }
+            None => {
+                let f: bool = slot.finish(encode(0, count, 1, 0));
+            }
+        }
+        started = started + 1;
+    }
+    let joined: Result<Vec<u64>, wait::WaitError> = set.join_all(NEVER);
+    let pairs: Vec<u64> = match joined {
+        Ok(v) => v,
+        Err(_) => {
+            print_str("join failed");
+            println();
+            return 2;
+        }
+    };
+    let n: usize = pairs.len();
+    let mut ok: u64 = 0;
+    let mut err: u64 = 0;
+    let mut i: usize = 1;
+    while i < n
+        invariant i >= 1 && ok <= 1000000000000 && err <= 1000000000000
+        decreases n - i
+    {
+        let v: u64 = pairs[i];
+        let o: u64 = v % 65536;
+        let e: u64 = (v / 65536) % 65536;
+        ok = if ok + o <= 1000000000000 { ok + o } else { 1000000000000 };
+        err = if err + e <= 1000000000000 { err + e } else { 1000000000000 };
+        if e > 0 {
+            print_str("task-error kind ");
+            print_uint((v / 4294967296) % 256);
+            print_str(" status ");
+            print_uint(v / 1099511627776);
+            println();
+        }
+        if n - i < 2 {
+            break;
+        }
+        i = i + 2;
+    }
+    print_str("conc tasks ");
+    print_uint(started);
+    print_str(" spawn-failed ");
+    print_uint(failed);
+    print_str(" ok ");
+    print_uint(ok);
+    print_str(" err ");
+    print_uint(err);
+    println();
+    0
+}
+
+/// The `rq_profiles` configuration called `name`.
+fn profile_config(name: &[u8]) -> Option<ClientConfig> {
+    if same(&name, b"default") {
+        return Some(rq_client::default_config());
+    }
+    if same(&name, b"gateway_mtls") {
+        return Some(rq_profiles::gateway_mtls());
+    }
+    if same(&name, b"fi_http") {
+        return Some(rq_profiles::fi_http());
+    }
+    if same(&name, b"fi_oauth") {
+        return Some(rq_profiles::fi_oauth());
+    }
+    if same(&name, b"fi_torii_direct") {
+        return Some(rq_profiles::fi_torii_direct());
+    }
+    if same(&name, b"fi_torii_blocking") {
+        return Some(rq_profiles::fi_torii_blocking(rq_profiles::TORII_REQUEST_TIMEOUT_MS_DEFAULT));
+    }
+    if same(&name, b"fi_cloudkit") {
+        return Some(rq_profiles::fi_cloudkit());
+    }
+    if same(&name, b"fi_kyc_vault") {
+        return Some(rq_profiles::fi_kyc_vault());
+    }
+    if same(&name, b"fi_time_anchor") {
+        return Some(rq_profiles::fi_time_anchor());
+    }
+    if same(&name, b"fi_enrollment") {
+        return Some(rq_profiles::fi_enrollment());
+    }
+    if same(&name, b"vault_audit") {
+        return Some(rq_profiles::vault_audit());
+    }
+    if same(&name, b"iroha_torii") {
+        return Some(rq_profiles::iroha_torii());
+    }
+    None
+}
+
+/// The index of the first `c` in `b[from..to)`, or `to`.
+fn index_of(b: &[u8], from: usize, to: usize, c: u8) -> usize
+    requires from <= to && to <= b.len()
+    ensures from <= result && result <= to
+{
+    let mut i: usize = from;
+    while i < to
+        invariant from <= i && i <= to && to <= b.len()
+        decreases to - i
+    {
+        if b[i] == c {
+            return i;
+        }
+        i = i + 1;
+    }
+    to
+}
+
+/// `rqc dnsbatch FILE`.
+fn run_dnsbatch(path: &[u8]) -> u8
+    uses io, fs, alloc
+{
+    let data: Vec<u8> = read_file(&path);
+    let n: usize = data.len();
+    let mut pos: usize = 0;
+    while pos < n
+        invariant pos <= n && n == data.len()
+        decreases n - pos
+    {
+        let e: usize = index_of(&data, pos, n, 10);
+        let sp: usize = index_of(&data, pos, e, 32);
+        let rs: usize = if sp < e { sp + 1 } else { e };
+        let m: bool = tls_names::dns_id_matches(&data[pos..sp], &data[rs..e]);
+        if m {
+            print_str("T");
+        } else {
+            print_str("F");
+        }
+        println();
+        if e >= n {
+            return 0;
+        }
+        pos = e + 1;
+    }
+    0
+}
+
+/// `rqc names DER_FILE HOST`, `rqc dnsid PRESENTED REFERENCE` and
+/// `rqc dnsbatch FILE`.
+fn run_names(mode: &[u8]) -> u8
+    uses io, env, fs, alloc
+{
+    let a: Vec<u8> = arg_bytes(2);
+    let b: Vec<u8> = arg_bytes(3);
+    if same(&mode, b"dnsbatch") {
+        return run_dnsbatch(&a);
+    }
+    if same(&mode, b"dnsid") {
+        let m: bool = tls_names::dns_id_matches(&a, &b);
+        print_str("dnsid ");
+        print_bool(m);
+        println();
+        return 0;
+    }
+    let der: Vec<u8> = read_file(&a);
+    let v: i64 = tls_names::leaf_dns_verdict(&der, &b);
+    print_str("names ");
+    print_int(v);
+    println();
+    0
+}
+
+/// `rqc rawtls HOST PORT CA_FILE`.
+fn run_rawtls() -> u8
+    uses io, env, fs, net, time, alloc
+{
+    let host: Vec<u8> = arg_bytes(2);
+    let port: u64 = arg_number(3);
+    let ca_path: Vec<u8> = arg_bytes(4);
+    let ca: Vec<u8> = read_file(&ca_path);
+    if host.len() == 0 || port == 0 || port > 65535 {
+        print_str("argument out of range");
+        println();
+        return 2;
+    }
+    let h: i64 = os_connect(&host, host.len(), port as u16, 5000);
+    if h < 0 {
+        print_str("connect ");
+        print_int(h);
+        println();
+        return 1;
+    }
+    let alpn: [u8; 9] = socket::ALPN_HTTP11;
+    let now: i64 = os_steady_ms();
+    let dl: u64 = if now < 0 { NEVER } else { deadline::after(now as u64, 5000) };
+    let up: Result<i64, socket::NetError> = socket::tls_client_handle(h, &host, &ca, b"", b"", &alpn, false, dl);
+    match up {
+        Ok(t) => {
+            print_str("upgrade ok same_handle ");
+            print_bool(t == h);
+            println();
+            let c1: i64 = os_net_close(t);
+            print_str("close ");
+            print_int(c1);
+            println();
+            let c2: i64 = os_net_close(t);
+            print_str("close again ");
+            print_int(c2);
+            println();
+        }
+        Err(e) => {
+            print_str("upgrade err kind ");
+            print_uint(e.kind as u64);
+            print_str(" status ");
+            print_int(e.status);
+            println();
+            let c1: i64 = os_net_close(h);
+            print_str("close after err ");
+            print_int(c1);
+            println();
+        }
+    }
+    0
+}
+
+partial fn main() -> u8
+    uses io, env, fs, alloc, net, time, thread
+{
+    let mode: Vec<u8> = arg_bytes(1);
+    if same(&mode, b"rawtls") {
+        return run_rawtls();
+    }
+    if same(&mode, b"names") || same(&mode, b"dnsid") || same(&mode, b"dnsbatch") {
+        return run_names(&mode);
+    }
+    let link: Vec<u8> = arg_bytes(2);
+    let method: Vec<u8> = arg_bytes(3);
+    let ca_path: Vec<u8> = arg_bytes(4);
+    let cert_path: Vec<u8> = arg_bytes(5);
+    let key_path: Vec<u8> = arg_bytes(6);
+    let ca: Vec<u8> = read_file(&ca_path);
+    let cert: Vec<u8> = read_file(&cert_path);
+    let key: Vec<u8> = read_file(&key_path);
+    let limit: u64 = arg_number(7);
+    let timeout_ms: u64 = arg_number(8);
+    let kind: Vec<u8> = arg_bytes(9);
+    let body_bytes: u64 = arg_number(10);
+    let redirects: u64 = arg_number(11);
+    let count: u64 = arg_number(12);
+    let gap_ms: u64 = arg_number(13);
+    let tasks: u64 = arg_number(14);
+    let bearer: Vec<u8> = arg_bytes(15);
+    let header: Vec<u8> = arg_bytes(16);
+    let connect_ms: u64 = arg_number(17);
+    let extra: Vec<u8> = arg_bytes(18);
+    let sem_bound: u64 = arg_number(19);
+    if limit > MAX_BODY || body_bytes > MAX_BODY || count > MAX_COUNT || tasks > MAX_TASKS || redirects > 100 {
+        print_str("argument out of range");
+        println();
+        return 2;
+    }
+    let profile: Vec<u8> = arg_bytes(20);
+    let mut cfg: ClientConfig = rq_client::default_config();
+    cfg.timeout_ms = timeout_ms;
+    cfg.connect_timeout_ms = connect_ms;
+    cfg.redirect_limit = redirects as u32;
+    let named: bool = profile.len() > 0 && !same(&profile, b"-");
+    if named {
+        let found: Option<ClientConfig> = profile_config(&profile);
+        match found {
+            Some(pc) => {
+                cfg = pc;
+            }
+            None => {
+                print_str("unknown profile");
+                println();
+                return 2;
+            }
+        }
+    }
+    let idle_ms: u64 = arg_number(21);
+    if idle_ms > 0 {
+        cfg.idle_timeout_ms = idle_ms;
+    }
+    let plain: bool = same(&ca_path, b"-");
+    let cmade: Result<Client, RqError> = if plain {
+        rq_client::plain_client(cfg)
+    } else {
+        let tmade: Result<TlsConfig, RqError> = if named && same(&profile, b"gateway_mtls") {
+            rq_tls::mtls_config(&ca, &cert, &key)
+        } else {
+            rq_tls::tls_config(&ca, &cert, &key)
+        };
+        match tmade {
+            Ok(t) => rq_client::client(cfg, t),
+            Err(e) => {
+                print_str("config ");
+                print_error(0, e);
+                return 2;
+            }
+        }
+    };
+    let c: Client = match cmade {
+        Ok(c) => c,
+        Err(e) => {
+            print_str("client ");
+            print_error(0, e);
+            return 2;
+        }
+    };
+    let p: Plan = Plan {
+        method: method,
+        link: link,
+        kind: kind,
+        body_bytes: body_bytes as usize,
+        bearer: bearer,
+        extra: extra,
+        limit: limit as usize,
+    };
+    let alt_link: Vec<u8> = arg_bytes(22);
+    let use_alt: bool = alt_link.len() > 0 && !same(&alt_link, b"-");
+    let mut alt: Plan = copy_plan(&p);
+    if use_alt {
+        alt.link = alt_link;
+    }
+    let code: u8 = if same(&mode, b"conc") {
+        run_conc(&c, &p, tasks, count, sem_bound)
+    } else {
+        run_one(&c, &p, &alt, use_alt, count, gap_ms, &header)
+    };
+    let st: PoolStats = c.stats();
+    print_stats(st);
+    let closed: u64 = c.close_idle();
+    code
+}

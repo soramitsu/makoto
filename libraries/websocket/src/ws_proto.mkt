@@ -1,0 +1,202 @@
+fn with_verdict(p: Proto, v: i64) -> Proto
+    ensures result.verdict == v && result.server == p.server && result.state == p.state
+        && result.rx_op == p.rx_op && result.rx_len == p.rx_len && result.rx_utf8 == p.rx_utf8
+        && result.tx_op == p.tx_op && result.max_message == p.max_message
+        && result.max_frame == p.max_frame
+{
+    Proto {
+        server: p.server,
+        state: p.state,
+        rx_op: p.rx_op,
+        rx_len: p.rx_len,
+        rx_utf8: p.rx_utf8,
+        tx_op: p.tx_op,
+        max_message: p.max_message,
+        max_frame: p.max_frame,
+        verdict: v,
+    }
+}
+
+pub fn new_proto(server: bool, max_message: u64, max_frame: u64) -> Proto {
+    Proto {
+        server: server,
+        state: OPEN,
+        rx_op: 0,
+        rx_len: 0,
+        rx_utf8: 0,
+        tx_op: 0,
+        max_message: max_message,
+        max_frame: max_frame,
+        verdict: 0,
+    }
+}
+
+pub fn rx_header(p: Proto, opcode: u8, fin: bool, len: u64) -> Proto {
+    if p.state >= CLOSE_RECEIVED {
+        return with_verdict(p, E_AFTER_CLOSE);
+    }
+    if opcode >= 8 {
+        return with_verdict(p, RX_CONTROL);
+    }
+    if opcode == 0 && p.rx_op == 0 {
+        return with_verdict(p, E_NO_MESSAGE);
+    }
+    if opcode != 0 && p.rx_op != 0 {
+        return with_verdict(p, E_MESSAGE_OPEN);
+    }
+    if len > p.max_message - p.rx_len {
+        return with_verdict(p, E_MESSAGE_TOO_LARGE);
+    }
+    let op: u8 = if opcode == 0 { p.rx_op } else { opcode };
+    Proto {
+        server: p.server,
+        state: p.state,
+        rx_op: op,
+        rx_len: p.rx_len,
+        rx_utf8: p.rx_utf8,
+        tx_op: p.tx_op,
+        max_message: p.max_message,
+        max_frame: p.max_frame,
+        verdict: RX_DATA,
+    }
+}
+
+pub fn rx_payload(p: Proto, data: &[u8], s: usize, e: usize, fin: bool) -> Proto {
+    let mut utf8: u8 = 0;
+    if p.rx_op == 1 {
+        utf8 = scan(&data, s, e, p.rx_utf8);
+        if utf8 == 8 || (fin && utf8 != 0) {
+            return with_verdict(p, E_UTF8);
+        }
+    }
+    if fin {
+        let done: i64 = if p.rx_op == 1 { MSG_TEXT } else { MSG_BINARY };
+        return Proto {
+            server: p.server,
+            state: p.state,
+            rx_op: 0,
+            rx_len: 0,
+            rx_utf8: 0,
+            tx_op: p.tx_op,
+            max_message: p.max_message,
+            max_frame: p.max_frame,
+            verdict: done,
+        };
+    }
+    Proto {
+        server: p.server,
+        state: p.state,
+        rx_op: p.rx_op,
+        rx_len: p.rx_len + ((e - s) as u64),
+        rx_utf8: utf8,
+        tx_op: p.tx_op,
+        max_message: p.max_message,
+        max_frame: p.max_frame,
+        verdict: MSG_MORE,
+    }
+}
+
+pub fn rx_close(p: Proto, data: &[u8], s: usize, e: usize) -> Proto {
+    let profile: u8 = if p.server { CODES_ACTIX } else { CODES_TUNGSTENITE };
+    let r: i64 = parse_close(&data, s, e, profile);
+    if r < 0 {
+        return with_verdict(p, r);
+    }
+    let next: u8 = if p.state == OPEN { CLOSE_RECEIVED } else { CLOSED };
+    Proto {
+        server: p.server,
+        state: next,
+        rx_op: p.rx_op,
+        rx_len: p.rx_len,
+        rx_utf8: p.rx_utf8,
+        tx_op: p.tx_op,
+        max_message: p.max_message,
+        max_frame: p.max_frame,
+        verdict: r,
+    }
+}
+
+pub fn tx_frame(p: Proto, opcode: u8, fin: bool) -> Proto {
+    if opcode > 10 || (opcode > 2 && opcode < 8) {
+        return with_verdict(p, E_SEND_OPCODE);
+    }
+    if opcode >= 8 && !fin {
+        return with_verdict(p, E_SEND_OPCODE);
+    }
+    if opcode == 8 {
+        if p.state != OPEN && p.state != CLOSE_RECEIVED {
+            return with_verdict(p, E_SEND_AFTER_CLOSE);
+        }
+        let next: u8 = if p.state == OPEN { CLOSE_SENT } else { CLOSED };
+        return Proto {
+            server: p.server,
+            state: next,
+            rx_op: p.rx_op,
+            rx_len: p.rx_len,
+            rx_utf8: p.rx_utf8,
+            tx_op: p.tx_op,
+            max_message: p.max_message,
+            max_frame: p.max_frame,
+            verdict: SEND_OK,
+        };
+    }
+    if p.state != OPEN {
+        return with_verdict(p, E_SEND_AFTER_CLOSE);
+    }
+    if opcode >= 8 {
+        return with_verdict(p, SEND_OK);
+    }
+    if p.tx_op == 0 && opcode == 0 {
+        return with_verdict(p, E_SEND_FRAGMENT);
+    }
+    if p.tx_op != 0 && opcode != 0 {
+        return with_verdict(p, E_SEND_FRAGMENT);
+    }
+    let next_tx: u8 = if fin { 0 } else if opcode == 0 { p.tx_op } else { opcode };
+    Proto {
+        server: p.server,
+        state: p.state,
+        rx_op: p.rx_op,
+        rx_len: p.rx_len,
+        rx_utf8: p.rx_utf8,
+        tx_op: next_tx,
+        max_message: p.max_message,
+        max_frame: p.max_frame,
+        verdict: SEND_OK,
+    }
+}
+
+pub fn error_code(err: i64) -> u16 {
+    if err == E_UTF8 || err == E_CLOSE_UTF8 {
+        return 1007;
+    }
+    if err == E_MESSAGE_TOO_LARGE || err == E_FRAME_TOO_LARGE {
+        return 1009;
+    }
+    1002
+}
+
+#[test]
+fn close_handshake_states() {
+    // We close first: OPEN -> CLOSE_SENT; then nothing but the peer's close.
+    let p0: Proto = new_proto(true, 1000, 1000);
+    let p1: Proto = tx_frame(p0, 8, true);
+    assert p1.verdict == SEND_OK && p1.state == CLOSE_SENT;
+    let p2: Proto = tx_frame(p1, 1, true);
+    assert p2.verdict != SEND_OK;
+    let p3: Proto = tx_frame(p1, 8, true);
+    assert p3.verdict != SEND_OK;
+}
+
+#[test]
+fn fragments_keep_their_type() {
+    let p0: Proto = new_proto(false, 1000, 1000);
+    let p1: Proto = tx_frame(p0, 1, false);
+    assert p1.verdict == SEND_OK && p1.tx_op == 1;
+    let p2: Proto = tx_frame(p1, 2, true);
+    assert p2.verdict != SEND_OK;
+    let p3: Proto = tx_frame(p1, 9, true);
+    assert p3.verdict == SEND_OK && p3.tx_op == 1;
+    let p4: Proto = tx_frame(p3, 0, true);
+    assert p4.verdict == SEND_OK && p4.tx_op == 0;
+}

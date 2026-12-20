@@ -1,0 +1,117 @@
+pub fn clock() -> Clock {
+    Clock { last: 0 }
+}
+
+impl Clock {
+    pub fn observe(&mut self, reading: i64) -> u64 {
+        if reading >= 0 && (reading as u64) >= self.last {
+            self.last = reading as u64;
+        }
+        self.last
+    }
+
+    pub fn now(&mut self) -> u64 {
+        let reading: i64 = os_steady_ms();
+        let t: u64 = self.observe(reading);
+        t
+    }
+
+    pub fn after(&mut self, ms: u64) -> u64 {
+        let t: u64 = self.now();
+        after(t, ms)
+    }
+}
+
+pub fn after(now: u64, ms: u64) -> u64 {
+    if now > NEVER - ms {
+        return NEVER;
+    }
+    now + ms
+}
+
+pub fn earliest(a: u64, b: u64) -> u64 {
+    if a <= b { a } else { b }
+}
+
+pub fn expired(deadline: u64, now: u64) -> bool {
+    deadline != NEVER && now >= deadline
+}
+
+pub fn remaining(deadline: u64, now: u64) -> u64 {
+    if deadline > now { deadline - now } else { 0 }
+}
+
+pub fn connect_timeout(deadline: u64, now: u64) -> u32 {
+    if deadline <= now {
+        return 0;
+    }
+    let left: u64 = deadline - now;
+    if left > 2147483647 {
+        return 2147483647;
+    }
+    left as u32
+}
+
+pub fn jittered(base: u64, random: u64) -> u64 {
+    let mut extra: u64 = random;
+    if random > base {
+        // The remainder lies in 0..=base. The clamp states that bound for the
+        // checker, which does not reason about remainders.
+        let reduced: u64 = random % (base + 1);
+        extra = if reduced > base { base } else { reduced };
+    }
+    if base > NEVER - extra {
+        return NEVER;
+    }
+    base + extra
+}
+
+pub fn pause_before(now: u64, pause: u64, deadline: u64) -> Option<u64> {
+    if now > NEVER - pause {
+        return None;
+    }
+    if now + pause < deadline {
+        return Some(pause);
+    }
+    None
+}
+
+pub fn sleep_until(deadline: u64) -> Result<(), i64> {
+    let r: i64 = os_sleep_until(deadline);
+    if r < 0 {
+        return Err(r);
+    }
+    Ok(())
+}
+
+#[test]
+fn clock_never_goes_back() {
+    let mut c = clock();
+    let a: u64 = c.observe(50);
+    let b: u64 = c.observe(40);
+    let d: u64 = c.observe(-5);
+    let e: u64 = c.observe(60);
+    assert a == 50 && b == 50 && d == 50 && e == 60;
+}
+
+#[test]
+fn deadline_arithmetic_saturates() {
+    let a: u64 = after(NEVER - 3, 10);
+    let b: u64 = after(5, 10);
+    assert a == NEVER && b == 15;
+    let never_passes: bool = expired(NEVER, NEVER);
+    let passes: bool = expired(10, 10);
+    assert !never_passes && passes;
+    let t0: u32 = connect_timeout(10, 20);
+    let t1: u32 = connect_timeout(NEVER, 0);
+    assert t0 == 0 && t1 == 2147483647;
+}
+
+#[test]
+fn jitter_stays_within_twice_the_base() {
+    let a: u64 = jittered(10, 0);
+    let b: u64 = jittered(10, 7);
+    let c: u64 = jittered(10, 18446744073709551615);
+    let z: u64 = jittered(0, 99);
+    assert a == 10 && b == 17 && c >= 10 && c <= 20 && z == 0;
+}

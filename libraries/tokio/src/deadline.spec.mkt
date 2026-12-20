@@ -1,0 +1,133 @@
+// Absolute deadlines in steady-clock milliseconds, in the form the host
+// operations take them (`deadline_ms`, kotowari 01 §8.11). `NEVER`
+// (`u64::MAX`) means no deadline. Every blocking operation of this package
+// takes an absolute deadline, so one deadline bounds a whole sequence of
+// calls (connect, handshake, request, response), as `tokio::time::timeout_at`
+// does for the Rust services.
+//
+// The host does not promise a monotone steady clock (04 §9.12 H5). A `Clock`
+// keeps the largest reading it has returned, so successive `now` results
+// never decrease. A failed reading returns the previous value.
+
+pub const NEVER: u64 = 18446744073709551615;
+
+/// The largest steady reading seen so far, in milliseconds.
+pub struct Clock {
+    last: u64,
+}
+
+/// A clock that has seen no reading.
+pub fn clock() -> Clock
+    ensures result.last == 0;
+
+example clock() admits Clock { last: 0 };
+example clock() forbids Clock { last: 1 };
+
+impl Clock {
+    /// Fold one raw `os_steady_ms` reading into the clock and return the
+    /// monotone time: the larger of the reading and every earlier result.
+    /// A negative (failed) reading leaves the clock unchanged.
+    pub fn observe(&mut self, reading: i64) -> u64
+        ensures result >= old(self).last
+        ensures self.last == result
+        ensures reading >= 0 && reading >= old(self).last ==> result == reading
+        ensures reading < 0 || reading < old(self).last ==> result == old(self).last;
+
+    /// Read the steady clock. Never less than an earlier result of this clock.
+    pub fn now(&mut self) -> u64
+        uses time
+        ensures result >= old(self).last
+        ensures self.last == result;
+
+    /// The deadline `ms` milliseconds from now, saturating at `NEVER`.
+    pub fn after(&mut self, ms: u64) -> u64
+        uses time
+        ensures self.last >= old(self).last
+        ensures self.last + ms <= 18446744073709551615 ==> result == self.last + ms
+        ensures self.last + ms > 18446744073709551615 ==> result == 18446744073709551615;
+}
+
+example Clock::observe(Clock { last: 5 } => Clock { last: 7 }, 7) admits 7;
+example Clock::observe(Clock { last: 5 } => Clock { last: 4 }, 4) forbids 4;
+example Clock::now(Clock { last: 5 } => Clock { last: 100 }) admits 100;
+example Clock::now(Clock { last: 5 } => Clock { last: 4 }) forbids 4;
+example Clock::after(Clock { last: 5 } => Clock { last: 100 }, 20) admits 120;
+example Clock::after(Clock { last: 5 } => Clock { last: 100 }, 20) forbids 25;
+
+/// `now + ms`, saturating at `NEVER`.
+pub fn after(now: u64, ms: u64) -> u64
+    ensures now + ms <= 18446744073709551615 ==> result == now + ms
+    ensures now + ms > 18446744073709551615 ==> result == 18446744073709551615;
+
+example after(10, 5) admits 15;
+example after(18446744073709551610, 10) forbids 4;
+
+/// The earlier of two deadlines.
+pub fn earliest(a: u64, b: u64) -> u64
+    ensures result <= a && result <= b
+    ensures result == a || result == b;
+
+example earliest(7, 3) admits 3;
+example earliest(7, 3) forbids 7;
+
+/// Whether `deadline` has passed at `now`. `NEVER` never passes.
+pub fn expired(deadline: u64, now: u64) -> bool
+    ensures result == (deadline != 18446744073709551615 && now >= deadline);
+
+example expired(15, 15) admits true;
+example expired(15, 14) forbids true;
+
+/// Milliseconds left before `deadline`, or zero once it has passed.
+pub fn remaining(deadline: u64, now: u64) -> u64
+    ensures deadline > now ==> result == deadline - now
+    ensures deadline <= now ==> result == 0;
+
+example remaining(15, 10) admits 5;
+example remaining(15, 20) forbids 5;
+
+/// The `timeout_ms` argument `os_connect` takes for a connection that must be
+/// established by `deadline`: the remaining time clamped to `1..=i32::MAX`
+/// (the host refuses zero and larger values), or zero when the deadline has
+/// already passed.
+pub fn connect_timeout(deadline: u64, now: u64) -> u32
+    ensures deadline <= now ==> result == 0
+    ensures deadline > now ==> 1 <= result && result <= 2147483647
+    ensures deadline > now && deadline - now <= 2147483647 ==> result == deadline - now
+    ensures deadline > now && deadline - now > 2147483647 ==> result == 2147483647;
+
+example connect_timeout(1000, 400) admits 600;
+example connect_timeout(1000, 1000) forbids 1;
+
+/// A jittered pause in `base..=2 * base`: `base` plus `random` reduced into
+/// `0..=base`, saturating at `NEVER`. Pass fresh random bytes as `random`
+/// (as the Kasumi capacity retries take `base + base * rand::random()`).
+pub fn jittered(base: u64, random: u64) -> u64
+    ensures result >= base
+    ensures base + base <= 18446744073709551615 ==> result <= base + base
+    ensures random <= base && base + random <= 18446744073709551615 ==> result == base + random;
+
+example jittered(10, 3) admits 13;
+example jittered(10, 3) forbids 9;
+
+/// The pause to take before retrying at `now`, or `None` when the retry
+/// would not start before `deadline`.
+pub fn pause_before(now: u64, pause: u64, deadline: u64) -> Option<u64>
+    ensures match result {
+        Some(p) => p == pause && now + pause < deadline,
+        None => now + pause >= deadline,
+    };
+
+example pause_before(100, 20, 200) admits Some(20);
+example pause_before(100, 20, 110) forbids Some(20);
+
+/// Sleep until `deadline` (returns at once if it has passed). The error is the
+/// host status, for example cancellation of the calling task.
+pub fn sleep_until(deadline: u64) -> Result<(), i64>
+    uses time
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => -4095 <= e && e <= -1,
+    };
+
+example sleep_until(0) admits Ok(());
+example sleep_until(0) forbids Err(0);

@@ -1,0 +1,297 @@
+// Native driver for the flate2 conformance run (compare.py). Usage:
+//   flate2_driver gzip <chain>       standard input -> one gzip member
+//   flate2_driver deflate <chain>    standard input -> raw DEFLATE
+//   flate2_driver gunzip <limit>     one gzip member -> at most <limit> bytes
+//   flate2_driver inflate <limit>    raw DEFLATE -> at most <limit> bytes
+//   flate2_driver bench <chain> <n>  gzip standard input <n> times, report milliseconds
+// Each prints one record: an 8-byte big-endian signed status, an 8-byte big-endian length
+// and that many bytes.
+
+use flate_deflate::deflate;
+use flate_deflate::compress_bound;
+use flate_inflate::inflate;
+use flate_inflate::Inflated;
+use flate_deflate::gzip;
+use flate_gzip::gunzip;
+
+const INPUT_CAP: usize = 16777216;
+const OUTPUT_CAP: usize = 16842752;
+const WORK: usize = 262144;
+const E_DRIVER: i64 = -7001;
+
+fn get_arg(i: usize, out: &mut [u8]) -> usize
+    uses env
+    ensures result <= out.len()
+{
+    let r: i64 = os_arg(i, &mut out);
+    if r < 0 {
+        return 0;
+    }
+    r as usize
+}
+
+fn parse_u64(b: &[u8], n: usize) -> u64
+    requires n <= b.len()
+{
+    let mut v: u64 = 0;
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && v <= 1000000000000000
+        decreases n - i
+    {
+        let d: u8 = b[i];
+        if d < 48 {
+            return v;
+        }
+        if d > 57 {
+            return v;
+        }
+        if v > 99999999999999 {
+            return v;
+        }
+        v = v * 10 + ((d - 48) as u64);
+        i += 1;
+    }
+    v
+}
+
+fn arg_u64(i: usize) -> u64
+    uses env
+{
+    let mut b: [u8; 32] = [0u8; 32];
+    let n: usize = get_arg(i, &mut b);
+    parse_u64(&b, n)
+}
+
+fn put_u64(out: &mut [u8], at: usize, v: u64)
+    requires at + 8 <= out.len()
+{
+    let mut k: usize = 0;
+    while k < 8
+        invariant k <= 8 && at + 8 <= out.len()
+        decreases 8 - k
+    {
+        out[at + k] = ((v >> ((56 - 8 * k) as u32)) & 255) as u8;
+        k += 1;
+    }
+}
+
+// One record; a length beyond the data (never expected) is reported as a driver failure.
+fn emit(status: i64, data: &[u8], n: usize)
+    uses io
+{
+    let mut head: [u8; 16] = [0u8; 16];
+    if n > data.len() {
+        put_u64(&mut head, 0, E_DRIVER as% u64);
+        print_bytes(&head);
+        return;
+    }
+    put_u64(&mut head, 0, status as% u64);
+    put_u64(&mut head, 8, n as u64);
+    print_bytes(&head);
+    print_bytes(&data[0..n]);
+}
+
+fn emit_code(status: i64)
+    uses io
+{
+    let none: [u8; 0] = [0u8; 0];
+    emit(status, &none, 0);
+}
+
+fn read_stdin(buf: &mut [u8]) -> usize
+    uses io
+    ensures result <= buf.len()
+{
+    let mut n: usize = 0;
+    while n < buf.len()
+        invariant n <= buf.len()
+        decreases buf.len() - n
+    {
+        let b: u8 = match read_byte() {
+            Some(b) => b,
+            None => {
+                return n;
+            }
+        };
+        buf[n] = b;
+        n += 1;
+    }
+    n
+}
+
+fn is(op: &[u8], n: usize, word: &[u8]) -> bool
+    requires n <= op.len()
+{
+    if n != word.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n == word.len() && n <= op.len()
+        decreases n - i
+    {
+        if op[i] != word[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn length_status(k: usize) -> i64 {
+    if k > 1099511627776 {
+        return E_DRIVER;
+    }
+    k as i64
+}
+
+fn chain_arg() -> u32
+    uses env
+{
+    let c: u64 = arg_u64(2);
+    if c > 4096 {
+        return 4096;
+    }
+    c as u32
+}
+
+fn op_compress(input: &[u8], out: &mut [u8], work: &mut [u8], framed: bool) -> u8
+    uses io, env
+{
+    let chain: u32 = chain_arg();
+    let mut r: Result<usize, i64> = Err(E_DRIVER);
+    if framed {
+        r = gzip(&input, &mut out, &mut work, chain);
+    } else {
+        r = deflate(&input, &mut out, &mut work, chain);
+    }
+    match r {
+        Ok(k) => {
+            emit(length_status(k), &out, k);
+        }
+        Err(e) => {
+            emit_code(e);
+        }
+    }
+    0
+}
+
+fn op_decompress(input: &[u8], out: &mut [u8], framed: bool) -> u8
+    uses io, env
+{
+    let wanted: u64 = arg_u64(2);
+    let mut limit: usize = out.len();
+    if wanted < (out.len() as u64) {
+        limit = wanted as usize;
+    }
+    if framed {
+        let r: Result<usize, i64> = gunzip(&input, &mut out[0..limit]);
+        match r {
+            Ok(k) => {
+                emit(length_status(k), &out, k);
+            }
+            Err(e) => {
+                emit_code(e);
+            }
+        }
+        return 0;
+    }
+    let mut done: Inflated = Inflated { consumed: 0, produced: 0 };
+    let d: Result<usize, i64> = inflate(&input, 0, &mut out[0..limit], &mut done);
+    match d {
+        Ok(k) => {
+            let mut tail: [u8; 8] = [0u8; 8];
+            put_u64(&mut tail, 0, done.consumed as u64);
+            emit(length_status(k), &out, k);
+            emit(0, &tail, 8);
+        }
+        Err(e) => {
+            emit_code(e);
+        }
+    }
+    0
+}
+
+fn op_bench(input: &[u8], out: &mut [u8], work: &mut [u8]) -> u8
+    uses io, env, time
+{
+    let chain: u32 = chain_arg();
+    let mut reps: u64 = arg_u64(3);
+    if reps > 1000 {
+        reps = 1000;
+    }
+    let start: i64 = os_steady_ms();
+    let mut last: usize = 0;
+    let mut i: u64 = 0;
+    while i < reps
+        decreases reps - i
+    {
+        let r: Result<usize, i64> = gzip(&input, &mut out, &mut work, chain);
+        match r {
+            Ok(k) => {
+                last = k;
+            }
+            Err(e) => {
+                emit_code(e);
+                return 1;
+            }
+        }
+        i += 1;
+    }
+    let stop: i64 = os_steady_ms();
+    let mut tail: [u8; 8] = [0u8; 8];
+    put_u64(&mut tail, 0, last as u64);
+    let mut elapsed: i64 = E_DRIVER;
+    if start >= 0 {
+        if stop >= start {
+            elapsed = stop - start;
+        }
+    }
+    emit(elapsed, &tail, 8);
+    0
+}
+
+fn run(input: &mut [u8], out: &mut [u8], work: &mut [u8]) -> u8
+    uses io, env, time
+    requires input.len() == INPUT_CAP && out.len() == OUTPUT_CAP && work.len() == WORK
+{
+    let mut op: [u8; 16] = [0u8; 16];
+    let n: usize = get_arg(1, &mut op);
+    let size: usize = read_stdin(&mut input);
+    let is_gzip: bool = is(&op, n, b"gzip");
+    if is_gzip {
+        let r: u8 = op_compress(&input[0..size], &mut out, &mut work, true);
+        return r;
+    }
+    let is_deflate: bool = is(&op, n, b"deflate");
+    if is_deflate {
+        let r: u8 = op_compress(&input[0..size], &mut out, &mut work, false);
+        return r;
+    }
+    let is_gunzip: bool = is(&op, n, b"gunzip");
+    if is_gunzip {
+        let r: u8 = op_decompress(&input[0..size], &mut out, true);
+        return r;
+    }
+    let is_inflate: bool = is(&op, n, b"inflate");
+    if is_inflate {
+        let r: u8 = op_decompress(&input[0..size], &mut out, false);
+        return r;
+    }
+    let is_bench: bool = is(&op, n, b"bench");
+    if is_bench {
+        let r: u8 = op_bench(&input[0..size], &mut out, &mut work);
+        return r;
+    }
+    let _ = compress_bound(0);
+    emit_code(E_DRIVER);
+    2
+}
+
+fn main() -> u8
+    uses io, env, alloc, time
+{
+    let r: u8 = run(&mut scratch_bytes(16777216), &mut scratch_bytes(16842752), &mut scratch_bytes(262144));
+    r
+}

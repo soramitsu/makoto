@@ -1,0 +1,473 @@
+// UUID text and bytes as the `uuid` crate 1.29.0 handles them (niue-core,
+// FI Core backend and KYC vault lock 1.29.0; the operator gateway locks
+// 1.26.0, whose parser differs only in the case of the `urn:uuid:` prefix).
+//
+// A UUID is its 16 bytes in RFC 9562 (big-endian field) order, as
+// `Uuid::as_bytes`. Text positions count from zero.
+
+/// The value of an ASCII hex digit of either case, or 16 for any other byte.
+pub spec fn hexval(b: int) -> int {
+    if 48 <= b && b <= 57 {
+        b - 48
+    } else if 97 <= b && b <= 102 {
+        b - 87
+    } else if 65 <= b && b <= 70 {
+        b - 55
+    } else {
+        16
+    }
+}
+
+/// A lowercase hex digit: [0-9a-f].
+pub spec fn is_lower_hex(b: int) -> bool {
+    (48 <= b && b <= 57) || (97 <= b && b <= 102)
+}
+
+/// The lowercase hex digit of a nibble.
+pub spec fn lower_hex(n: int) -> int {
+    if n < 10 { 48 + n } else { 87 + n }
+}
+
+/// Positions 8, 13, 18 and 23 of the hyphenated text hold the hyphens.
+pub spec fn hyphen_pos(j: int) -> bool {
+    j == 8 || j == 13 || j == 18 || j == 23
+}
+
+/// The value of the hex digit at k, reduced modulo 16 (so a non-digit reads
+/// as 0), or zero past either end. On accepted texts it is the digit value.
+pub spec fn hex_at(s: Seq<u8>, k: int) -> int {
+    if 0 <= k && k < s.len() { hexval(s[k] as int) % 16 } else { 0 }
+}
+
+/// The 36 bytes from o exist and hold hyphens at 8, 13, 18 and 23.
+pub spec fn hyphens_at(s: Seq<u8>, o: int) -> bool {
+    0 <= o && o + 36 <= s.len()
+        && s[o + 8] == 45 && s[o + 13] == 45 && s[o + 18] == 45 && s[o + 23] == 45
+}
+
+/// Hyphens before the digit pair of byte k (0..16) of the hyphenated text.
+pub spec fn gap(k: int) -> int {
+    if k < 4 {
+        0
+    } else if k < 6 {
+        1
+    } else if k < 8 {
+        2
+    } else if k < 10 {
+        3
+    } else {
+        4
+    }
+}
+
+/// Text position of the high digit of byte k, for the text starting at o.
+pub spec fn hi_pos(o: int, k: int) -> int {
+    o + 2 * k + gap(k)
+}
+
+/// A hex digit of either case at p.
+pub spec fn hex_ok(s: Seq<u8>, p: int) -> bool {
+    0 <= p && p < s.len() && hexval(s[p] as int) < 16
+}
+
+/// Hex digits of either case at p and p + 1.
+pub spec fn pair_ok(s: Seq<u8>, p: int) -> bool {
+    hex_ok(s, p) && hex_ok(s, p + 1)
+}
+
+/// The 16 digit pairs of the hyphenated text at o, in four groups (the
+/// pair of byte k starts at hi_pos(o, k)).
+pub spec fn dg0(s: Seq<u8>, o: int) -> bool {
+    pair_ok(s, o) && pair_ok(s, o + 2) && pair_ok(s, o + 4) && pair_ok(s, o + 6)
+}
+
+pub spec fn dg1(s: Seq<u8>, o: int) -> bool {
+    pair_ok(s, o + 9) && pair_ok(s, o + 11) && pair_ok(s, o + 14) && pair_ok(s, o + 16)
+}
+
+pub spec fn dg2(s: Seq<u8>, o: int) -> bool {
+    pair_ok(s, o + 19) && pair_ok(s, o + 21) && pair_ok(s, o + 24) && pair_ok(s, o + 26)
+}
+
+pub spec fn dg3(s: Seq<u8>, o: int) -> bool {
+    pair_ok(s, o + 28) && pair_ok(s, o + 30) && pair_ok(s, o + 32) && pair_ok(s, o + 34)
+}
+
+/// Every non-hyphen byte of the 36 from o is a hex digit of either case.
+pub spec fn digits_at(s: Seq<u8>, o: int) -> bool {
+    dg0(s, o) && dg1(s, o) && dg2(s, o) && dg3(s, o)
+}
+
+/// The hyphenated text xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx starting at o,
+/// with hex digits of either case.
+pub spec fn hyphenated_at(s: Seq<u8>, o: int) -> bool {
+    hyphens_at(s, o) && digits_at(s, o)
+}
+
+/// The 32 hex digits (either case) of the simple form.
+pub spec fn simple_digits(s: Seq<u8>) -> bool {
+    forall |j in 0..s.len()| hexval(s[j] as int) < 16
+}
+
+pub spec fn simple_text(s: Seq<u8>) -> bool {
+    s.len() == 32 && simple_digits(s)
+}
+
+/// `urn:uuid:` at the start, exactly in lower case (uuid 1.26.0).
+pub spec fn urn_lower(s: Seq<u8>) -> bool {
+    9 <= s.len() && s[0] == 117 && s[1] == 114 && s[2] == 110 && s[3] == 58 && s[4] == 117
+        && s[5] == 117 && s[6] == 105 && s[7] == 100 && s[8] == 58
+}
+
+/// `urn:` and `uuid:` at the start in any ASCII case (uuid 1.29.0).
+pub spec fn urn_any_head(s: Seq<u8>) -> bool {
+    9 <= s.len() && (s[0] == 117 || s[0] == 85) && (s[1] == 114 || s[1] == 82)
+        && (s[2] == 110 || s[2] == 78) && s[3] == 58
+}
+
+pub spec fn urn_any_tail(s: Seq<u8>) -> bool {
+    9 <= s.len() && (s[4] == 117 || s[4] == 85) && (s[5] == 117 || s[5] == 85)
+        && (s[6] == 105 || s[6] == 73) && (s[7] == 100 || s[7] == 68) && s[8] == 58
+}
+
+pub spec fn urn_any(s: Seq<u8>) -> bool {
+    urn_any_head(s) && urn_any_tail(s)
+}
+
+pub spec fn urn_prefix(s: Seq<u8>, any_case: bool) -> bool {
+    if any_case { urn_any(s) } else { urn_lower(s) }
+}
+
+/// The accept set of `Uuid::parse_str`: 32 hex digits; the hyphenated form;
+/// the hyphenated form in braces; or the hyphenated form after `urn:uuid:`.
+/// Hex digits may be of either case. Nothing else (no other lengths, no
+/// whitespace, no signs).
+pub spec fn accepted(s: Seq<u8>, any_case: bool) -> bool {
+    if s.len() == 32 {
+        simple_text(s)
+    } else if s.len() == 36 {
+        hyphenated_at(s, 0)
+    } else if s.len() == 38 {
+        s[0] == 123 && s[37] == 125 && hyphenated_at(s, 1)
+    } else if s.len() == 45 {
+        urn_prefix(s, any_case) && hyphenated_at(s, 9)
+    } else {
+        false
+    }
+}
+
+/// Byte k (0..16) of the simple text s.
+pub spec fn simple_byte(s: Seq<u8>, k: int) -> int {
+    hex_at(s, 2 * k) * 16 + hex_at(s, 2 * k + 1)
+}
+
+/// Byte k (0..16) of the hyphenated text starting at o: digit pairs skip
+/// one more hyphen after bytes 3, 5, 7 and 9.
+pub spec fn hyphen_byte(s: Seq<u8>, o: int, k: int) -> int {
+    hex_at(s, hi_pos(o, k)) * 16 + hex_at(s, hi_pos(o, k) + 1)
+}
+
+/// Byte k of the UUID an accepted text denotes.
+pub spec fn text_byte(s: Seq<u8>, k: int) -> int {
+    if s.len() == 32 {
+        simple_byte(s, k)
+    } else if s.len() == 36 {
+        hyphen_byte(s, 0, k)
+    } else if s.len() == 38 {
+        hyphen_byte(s, 1, k)
+    } else {
+        hyphen_byte(s, 9, k)
+    }
+}
+
+/// Every non-hyphen byte of the 36-byte text is a lowercase hex digit.
+pub spec fn lower_digits(s: Seq<u8>) -> bool {
+    forall |j in 0..s.len()| hyphen_pos(j) || is_lower_hex(s[j] as int)
+}
+
+/// The canonical text: lowercase hyphenated, 36 bytes. Exactly the texts
+/// `t` with `Uuid::parse_str(t)` ok and `.hyphenated().to_string() == t`.
+pub spec fn canonical(s: Seq<u8>) -> bool {
+    s.len() == 36 && hyphens_at(s, 0) && lower_digits(s)
+}
+
+/// Nibble i (0..32, high nibble first) of the bytes b, or zero past the end.
+pub spec fn nibble(b: Seq<u8>, i: int) -> int {
+    if 0 <= i && i / 2 < b.len() {
+        if i % 2 == 0 { b[i / 2] as int / 16 } else { b[i / 2] as int % 16 }
+    } else {
+        0
+    }
+}
+
+/// Character j (0..36) of the hyphenated lowercase text of 16 bytes.
+pub spec fn hyphenated_char(b: Seq<u8>, j: int) -> int {
+    if j < 8 {
+        lower_hex(nibble(b, j))
+    } else if j == 8 {
+        45
+    } else if j < 13 {
+        lower_hex(nibble(b, j - 1))
+    } else if j == 13 {
+        45
+    } else if j < 18 {
+        lower_hex(nibble(b, j - 2))
+    } else if j == 18 {
+        45
+    } else if j < 23 {
+        lower_hex(nibble(b, j - 3))
+    } else if j == 23 {
+        45
+    } else {
+        lower_hex(nibble(b, j - 4))
+    }
+}
+
+/// The big-endian value of bytes o..o+4, or zero past the end.
+pub spec fn be32(b: Seq<u8>, o: int) -> int {
+    if 0 <= o && o + 4 <= b.len() {
+        b[o] as int * 16777216 + b[o + 1] as int * 65536 + b[o + 2] as int * 256 + b[o + 3] as int
+    } else {
+        0
+    }
+}
+
+/// The big-endian values of bytes 0..8 and 8..16 (`Uuid::as_u64_pair`).
+pub spec fn be_hi(b: Seq<u8>) -> int {
+    be32(b, 0) * 4294967296 + be32(b, 4)
+}
+
+pub spec fn be_lo(b: Seq<u8>) -> int {
+    be32(b, 8) * 4294967296 + be32(b, 12)
+}
+
+/// Bytes o..o+4 are zero.
+pub spec fn zero4(b: Seq<u8>, o: int) -> bool {
+    0 <= o && o + 4 <= b.len() && b[o] == 0 && b[o + 1] == 0 && b[o + 2] == 0 && b[o + 3] == 0
+}
+
+/// All 16 bytes are zero.
+pub spec fn all_zero(b: Seq<u8>) -> bool {
+    b.len() == 16 && zero4(b, 0) && zero4(b, 4) && zero4(b, 8) && zero4(b, 12)
+}
+
+/// The two halves of a UUID as big-endian integers.
+#[derive(Copy)]
+pub struct U64Pair {
+    pub hi: u64,
+    pub lo: u64,
+}
+
+/// A UUID: its 16 bytes, as `uuid::Uuid` (`as_bytes`, `from_bytes`).
+#[derive(Copy)]
+pub struct Uuid {
+    pub bytes: [u8; 16],
+}
+
+/// A text that is not a UUID. The Rust crate's error describes the first
+/// problem (`ParseChar`, `ParseGroupCount`, ...); the services only test for
+/// failure, so one value stands for all of them.
+#[derive(Copy)]
+pub enum ParseError {
+    Invalid,
+}
+
+/// The `variant` field (byte 8), as `Uuid::get_variant`.
+#[derive(Copy)]
+pub enum Variant {
+    NCS,
+    RFC4122,
+    Microsoft,
+    Future,
+}
+
+/// Parse with the accept set of uuid 1.29.0 `Uuid::parse_str` into a 16-byte
+/// output. False (output unchanged) for a rejected text or a wrong output length.
+pub fn parse_into(s: &[u8], out: &mut [u8]) -> bool
+    ensures result ==> accepted(s@, true) && out.len() == 16
+    ensures !result ==> !accepted(s@, true) || out.len() != 16
+    ensures result ==> forall |k in 0..16| out[k] == text_byte(s@, k)
+    ensures !result ==> out@ == old(out)@;
+
+example parse_into([
+    54, 55, 101, 53, 53, 48, 52, 52, 49, 48, 98, 49, 52, 50, 54, 102,
+    57, 50, 52, 55, 98, 98, 54, 56, 48, 101, 53, 102, 101, 48, 99, 56
+], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] => [
+    103, 229, 80, 68, 16, 177, 66, 111, 146, 71, 187, 104, 14, 95, 224, 200
+]) == true;
+example parse_into([123, 125], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    => [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) == false;
+example parse_into([123, 125], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    => [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) != true;
+
+/// Parse with the accept set of uuid 1.26.0 `Uuid::parse_str` (the operator
+/// gateway's lock): as `parse_into`, but `urn:uuid:` only in lower case.
+pub fn parse_into_v1_26(s: &[u8], out: &mut [u8]) -> bool
+    ensures result ==> accepted(s@, false) && out.len() == 16
+    ensures !result ==> !accepted(s@, false) || out.len() != 16
+    ensures result ==> forall |k in 0..16| out[k] == text_byte(s@, k)
+    ensures !result ==> out@ == old(out)@;
+
+example parse_into_v1_26([123, 125], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    => [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) == false;
+example parse_into_v1_26([
+    48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48,
+    48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 70
+], [9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9] => [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 15
+]) == true;
+example parse_into_v1_26([123, 125], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    => [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) != true;
+
+/// Accept exactly the canonical lowercase hyphenated text: the Rust idiom
+/// `Uuid::parse_str(t).is_ok_and(|u| u.hyphenated().to_string() == t)`.
+pub fn parse_canonical_into(s: &[u8], out: &mut [u8]) -> bool
+    ensures result ==> canonical(s@) && out.len() == 16
+    ensures !result ==> !canonical(s@) || out.len() != 16
+    ensures result ==> forall |k in 0..16| out[k] == text_byte(s@, k)
+    ensures !result ==> out@ == old(out)@;
+
+example parse_canonical_into([123, 125], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    => [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) == false;
+example parse_canonical_into([
+    48, 48, 48, 48, 48, 48, 48, 48, 45, 48, 48, 48, 48, 45, 52, 48, 48, 48,
+    45, 56, 48, 48, 48, 45, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 49
+], [9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9] => [
+    0, 0, 0, 0, 0, 0, 64, 0, 128, 0, 0, 0, 0, 0, 0, 1
+]) == true;
+example parse_canonical_into([123, 125], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    => [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) != true;
+
+/// The canonical text with version digit 4 (byte 14), any variant digit:
+/// niue-makoto/workload `canonical_uuid_v4`, which mirrors the services'
+/// `parse_str` + `get_version_num() == 4` + canonical-spelling checks.
+pub fn is_canonical_v4(s: &[u8]) -> bool
+    ensures result <==> (canonical(s@) && s[14] == 52);
+
+example is_canonical_v4([
+    48, 49, 50, 51, 52, 53, 54, 55, 45, 56, 57, 97, 98, 45, 52, 99, 100, 101,
+    45, 56, 102, 97, 98, 45, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98
+]) == true;
+example is_canonical_v4([52]) == false;
+example is_canonical_v4([52]) != true;
+
+/// Write the lowercase hyphenated text (`Uuid::hyphenated`, `Display`) of
+/// 16 bytes into a 36-byte output; false (output unchanged) on wrong lengths.
+pub fn format_hyphenated(bytes: &[u8], out: &mut [u8]) -> bool
+    ensures result == (bytes.len() == 16 && out.len() == 36)
+    ensures !result ==> out@ == old(out)@
+    ensures result ==> forall |j in 0..36| out[j] == hyphenated_char(bytes@, j);
+
+example format_hyphenated([0, 0, 0, 0, 0, 0, 64, 0, 128, 0, 0, 0, 0, 0, 0, 1], [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+] => [
+    48, 48, 48, 48, 48, 48, 48, 48, 45, 48, 48, 48, 48, 45, 52, 48, 48, 48,
+    45, 56, 48, 48, 48, 45, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 49
+]) == true;
+example format_hyphenated([0], [0] => [0]) == false;
+example format_hyphenated([0], [0] => [0]) != true;
+
+/// Write the 32 lowercase hex digits (`Uuid::simple`) of 16 bytes into a
+/// 32-byte output; false (output unchanged) on wrong lengths.
+pub fn format_simple(bytes: &[u8], out: &mut [u8]) -> bool
+    ensures result == (bytes.len() == 16 && out.len() == 32)
+    ensures !result ==> out@ == old(out)@
+    ensures result ==> forall |i in 0..32| out[i] == lower_hex(nibble(bytes@, i));
+
+example format_simple([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 171], [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+] => [
+    48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48,
+    48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 97, 98
+]) == true;
+example format_simple([0], [0] => [0]) == false;
+example format_simple([0], [0] => [0]) != true;
+
+/// `Uuid::get_version_num`: the high nibble of byte 6.
+pub fn get_version_num(u: &Uuid) -> u8
+    ensures result == u.bytes[6] / 16;
+
+example get_version_num(Uuid { bytes: [0, 0, 0, 0, 0, 0, 64, 0, 128, 0, 0, 0, 0, 0, 0, 1] }) == 4;
+example get_version_num(Uuid { bytes: [0, 0, 0, 0, 0, 0, 64, 0, 128, 0, 0, 0, 0, 0, 0, 1] }) != 0;
+
+/// `Uuid::get_variant`, from the high bits of byte 8.
+pub fn get_variant(u: &Uuid) -> Variant
+    ensures (result == Variant::NCS) == (u.bytes[8] < 128)
+    ensures (result == Variant::RFC4122) == (128 <= u.bytes[8] && u.bytes[8] < 192)
+    ensures (result == Variant::Microsoft) == (192 <= u.bytes[8] && u.bytes[8] < 224)
+    ensures (result == Variant::Future) == (224 <= u.bytes[8]);
+
+example get_variant(Uuid { bytes: [0, 0, 0, 0, 0, 0, 64, 0, 128, 0, 0, 0, 0, 0, 0, 1] }) == Variant::RFC4122;
+example get_variant(Uuid { bytes: [0, 0, 0, 0, 0, 0, 64, 0, 0, 0, 0, 0, 0, 0, 0, 1] }) == Variant::NCS;
+example get_variant(Uuid { bytes: [0, 0, 0, 0, 0, 0, 64, 0, 128, 0, 0, 0, 0, 0, 0, 1] }) != Variant::NCS;
+
+/// `Uuid::nil`: all zero.
+pub fn nil() -> Uuid
+    ensures forall |k in 0..16| result.bytes[k] == 0;
+
+example nil() == Uuid { bytes: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
+example nil() != Uuid { bytes: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1] };
+
+/// `Uuid::is_nil`.
+pub fn is_nil(u: &Uuid) -> bool
+    ensures result == all_zero(u.bytes@);
+
+example is_nil(Uuid { bytes: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }) == true;
+example is_nil(Uuid { bytes: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1] }) == false;
+example is_nil(Uuid { bytes: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1] }) != true;
+
+/// `Builder::from_random_bytes(r).into_uuid()`, the bytes `Uuid::new_v4`
+/// builds from its 16 random bytes: version nibble 4 and the RFC 4122
+/// variant bits 10 are set; every other bit comes from `r`. The caller draws
+/// `r` from the OS entropy source.
+pub fn from_random_bytes(r: [u8; 16]) -> Uuid
+    ensures result.bytes[6] == r[6] % 16 + 64
+    ensures result.bytes[8] == r[8] % 64 + 128
+    ensures forall |k in 0..16| k != 6 && k != 8 ==> result.bytes[k] == r[k];
+
+example from_random_bytes([255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255])
+    == Uuid { bytes: [255, 255, 255, 255, 255, 255, 79, 255, 191, 255, 255, 255, 255, 255, 255, 255] };
+example from_random_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    != Uuid { bytes: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
+
+/// `Uuid::as_u64_pair`: bytes 0..8 and 8..16 read as big-endian integers.
+pub fn as_u64_pair(u: &Uuid) -> U64Pair
+    ensures result.hi as int == be_hi(u.bytes@)
+    ensures result.lo as int == be_lo(u.bytes@);
+
+example as_u64_pair(Uuid { bytes: [0, 0, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 0, 0, 0, 3] }) == U64Pair { hi: 258, lo: 3 };
+example as_u64_pair(Uuid { bytes: [0, 0, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 0, 0, 0, 3] }) != U64Pair { hi: 3, lo: 258 };
+
+/// `Uuid::from_u64_pair`: the big-endian bytes of hi then lo.
+pub fn from_u64_pair(hi: u64, lo: u64) -> Uuid
+    ensures be_hi(result.bytes@) == hi as int
+    ensures be_lo(result.bytes@) == lo as int;
+
+example from_u64_pair(258, 3) == Uuid { bytes: [0, 0, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 0, 0, 0, 3] };
+example from_u64_pair(258, 3) != Uuid { bytes: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
+
+/// `Uuid::parse_str` (uuid 1.29.0) returning the UUID.
+pub fn parse_str(s: &[u8]) -> Result<Uuid, ParseError>
+    ensures is_ok(result) ==> accepted(s@, true)
+    ensures is_err(result) ==> !accepted(s@, true);
+
+example parse_str([123, 125]) == Err(ParseError::Invalid);
+example parse_str([
+    48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48,
+    48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 70
+]) == Ok(Uuid { bytes: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 15] });
+example parse_str([123, 125]) != Ok(Uuid { bytes: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] });
+
+/// The canonical-text parse returning the UUID.
+pub fn parse_canonical(s: &[u8]) -> Result<Uuid, ParseError>
+    ensures is_ok(result) ==> canonical(s@)
+    ensures is_err(result) ==> !canonical(s@);
+
+example parse_canonical([123, 125]) == Err(ParseError::Invalid);
+example parse_canonical([
+    48, 48, 48, 48, 48, 48, 48, 48, 45, 48, 48, 48, 48, 45, 52, 48, 48, 48,
+    45, 56, 48, 48, 48, 45, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 49
+]) == Ok(Uuid { bytes: [0, 0, 0, 0, 0, 0, 64, 0, 128, 0, 0, 0, 0, 0, 0, 1] });
+example parse_canonical([123, 125]) != Ok(Uuid { bytes: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] });

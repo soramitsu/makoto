@@ -1,0 +1,259 @@
+fn hex(b: u8) -> bool
+    ensures result == (HEX[b] < 16)
+{
+    HEX[b as usize] < 16
+}
+
+pub fn path_end(data: &[u8], s: usize, e: usize) -> usize {
+    if s > e || e > data.len() {
+        return s;
+    }
+    let mut p: usize = s;
+    while p < e && data[p] != 63
+        invariant s <= p && p <= e
+        decreases e - p
+    {
+        p += 1;
+    }
+    p
+}
+
+fn scheme_byte(b: u8) -> bool {
+    (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 43 || b == 45
+        || b == 46
+}
+
+pub fn target_form(data: &[u8], s: usize, e: usize) -> i64 {
+    if s >= e || e > data.len() {
+        return -1;
+    }
+    if e - s == 1 && data[s] == 42 {
+        return FORM_ASTERISK;
+    }
+    if data[s] == 47 {
+        return FORM_ORIGIN;
+    }
+    let a: u8 = data[s];
+    if (a >= 97 && a <= 122) || (a >= 65 && a <= 90) {
+        let mut p: usize = s + 1;
+        while p < e && scheme_byte(data[p])
+            invariant s < p && p <= e
+            decreases e - p
+        {
+            p += 1;
+        }
+        if e - p >= 3 && data[p] == 58 && data[p + 1] == 47 && data[p + 2] == 47 {
+            return FORM_ABSOLUTE;
+        }
+    }
+    for k in s..e {
+        let b: u8 = data[k];
+        if b == 47 || b == 63 || b == 64 || TARGET_BYTE[b as usize] != 1 {
+            return -1;
+        }
+    }
+    FORM_AUTHORITY
+}
+
+pub fn pct_decode(
+    data: &[u8],
+    s: usize,
+    e: usize,
+    out: &mut [u8],
+    plus_space: bool,
+    allow_slash: bool,
+    allow_ctl: bool,
+) -> i64 {
+    if s > e || e > data.len() || e > 4294967295 {
+        return -15;
+    }
+    let mut p: usize = s;
+    let mut w: usize = 0;
+    while p < e
+        invariant s <= p && p <= e && e <= data.len() && e <= 4294967295
+        invariant w <= p - s && w <= out.len()
+        invariant out.len() == old(out).len()
+        invariant forall |k in w..out.len()| out[k] == old(out)[k]
+        decreases e - p
+    {
+        let b: u8 = data[p];
+        let mut v: u8 = b;
+        if b == 37 {
+            if e - p < 3 || !hex(data[p + 1]) || !hex(data[p + 2]) {
+                return E_PCT;
+            }
+            v = HEX[data[p + 1] as usize] * 16 + HEX[data[p + 2] as usize];
+            if v == 47 && !allow_slash {
+                return E_PCT_SLASH;
+            }
+            if (v < 32 || v == 127) && !allow_ctl {
+                return E_PCT_CTL;
+            }
+            p += 3;
+        } else {
+            if b == 43 && plus_space {
+                v = 32;
+            }
+            p += 1;
+        }
+        if w >= out.len() {
+            return E_OUT;
+        }
+        out[w] = v;
+        w += 1;
+    }
+    w as i64
+}
+
+/// Whether the encoded name `data[a..b)` decodes (form rules) to exactly `name`; -1 for a
+/// malformed escape, 1 for equal, 0 otherwise.
+fn name_equals(data: &[u8], a: usize, b: usize, name: &[u8]) -> i64
+    requires a <= b && b <= data.len()
+    ensures result >= -1 && result <= 1
+{
+    let mut p: usize = a;
+    let mut j: usize = 0;
+    let mut same: bool = true;
+    while p < b
+        invariant a <= p && p <= b && b <= data.len()
+        decreases b - p
+    {
+        let c: u8 = data[p];
+        let mut v: u8 = c;
+        if c == 37 {
+            if b - p < 3 || !hex(data[p + 1]) || !hex(data[p + 2]) {
+                return -1;
+            }
+            v = HEX[data[p + 1] as usize] * 16 + HEX[data[p + 2] as usize];
+            p += 3;
+        } else {
+            if c == 43 {
+                v = 32;
+            }
+            p += 1;
+        }
+        if j < name.len() && name[j] == v {
+            j += 1;
+        } else {
+            same = false;
+        }
+    }
+    if same && j == name.len() { 1 } else { 0 }
+}
+
+/// The first offset at or after `p` holding `stop`, or `e`.
+fn next_byte(data: &[u8], p: usize, e: usize, stop: u8) -> usize
+    requires p <= e && e <= data.len()
+    ensures p <= result && result <= e
+{
+    let mut q: usize = p;
+    while q < e && data[q] != stop
+        invariant p <= q && q <= e
+        decreases e - q
+    {
+        q += 1;
+    }
+    q
+}
+
+pub fn query_param(data: &[u8], s: usize, e: usize, name: &[u8], out: &mut [usize]) -> i64 {
+    if s > e || e > data.len() || out.len() < 2 {
+        return -15;
+    }
+    let mut found: i64 = 0;
+    let mut vs: usize = s;
+    let mut ve: usize = s;
+    let mut p: usize = s;
+    let mut done: bool = false;
+    while !done
+        invariant s <= p && p <= e && e <= data.len()
+        invariant found >= 0 && found <= 4294967295
+        invariant s <= vs && vs <= ve && ve <= e
+        decreases e - p + (if done { 0 } else { 1 })
+    {
+        let q: usize = next_byte(&data, p, e, 38);
+        if q > p {
+            let eq: usize = next_byte(&data, p, q, 61);
+            let m: i64 = name_equals(&data, p, eq, &name);
+            if m < 0 {
+                return E_PCT;
+            }
+            if m == 1 {
+                if found == 0 {
+                    vs = if eq < q { eq + 1 } else { q };
+                    ve = q;
+                }
+                if found < 4294967295 {
+                    found += 1;
+                }
+            }
+        }
+        if q == e {
+            done = true;
+        } else {
+            p = q + 1;
+        }
+    }
+    out[0] = vs;
+    out[1] = ve;
+    found
+}
+
+pub fn route_match(pattern: &[u8], data: &[u8], s: usize, e: usize, caps: &mut [usize]) -> i64 {
+    if s > e || e > data.len() || pattern.len() > 4294967295 {
+        return -15;
+    }
+    let mut i: usize = 0;
+    let mut p: usize = s;
+    let mut n: usize = 0;
+    while i < pattern.len() || p < e
+        invariant i <= pattern.len() && s <= p && p <= e && e <= data.len()
+        invariant pattern.len() <= 4294967295 && n <= i
+        invariant 2 * n <= caps.len() && caps.len() == old(caps).len()
+        decreases pattern.len() - i + (e - p)
+    {
+        if i == pattern.len() || p == e {
+            return -1;
+        }
+        if pattern[i] == 123 {
+            let mut j: usize = i + 1;
+            while j < pattern.len() && pattern[j] != 125
+                invariant i < j && j <= pattern.len()
+                decreases pattern.len() - j
+            {
+                j += 1;
+            }
+            if j == pattern.len() || j == i + 1 {
+                return -15;
+            }
+            if j + 1 < pattern.len() && pattern[j + 1] != 47 {
+                return -15;
+            }
+            let mut q: usize = p;
+            while q < e && data[q] != 47
+                invariant p <= q && q <= e
+                decreases e - q
+            {
+                q += 1;
+            }
+            if q == p {
+                return -1;
+            }
+            if caps.len() - 2 * n < 2 {
+                return -2;
+            }
+            caps[2 * n] = p;
+            caps[2 * n + 1] = q;
+            n += 1;
+            i = j + 1;
+            p = q;
+        } else {
+            if pattern[i] != data[p] {
+                return -1;
+            }
+            i += 1;
+            p += 1;
+        }
+    }
+    n as i64
+}

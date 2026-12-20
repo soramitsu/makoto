@@ -1,0 +1,118 @@
+// Message body framing (RFC 9112 §6) with request-smuggling hardening.
+//
+// The framing of a message comes from its Content-Length and Transfer-Encoding
+// fields. These functions take the spans written by the head parsers and return
+// one of the BODY_* kinds or a negative error. Rules (requests):
+// - Content-Length is 1*DIGIT, at most u64::MAX; repeated fields must agree.
+// - Transfer-Encoding must be exactly `chunked` (any case), at most one field line,
+//   and only in HTTP/1.1; anything else is refused instead of guessed.
+// - Content-Length together with Transfer-Encoding is refused.
+// - A declared length above `max_body` is refused before any body byte is read.
+
+use h1_bytes::digits;
+use h1_bytes::dec;
+use h1_bytes::eq_ignore_case;
+use h1_fields::fields_have_token;
+
+/// No body: a request without framing fields, or a response that cannot have one.
+pub const BODY_NONE: i64 = 0;
+/// A body of exactly `length[0]` bytes.
+pub const BODY_LENGTH: i64 = 1;
+/// A chunked body; decode it with `h1_chunked`.
+pub const BODY_CHUNKED: i64 = 2;
+/// A response body delimited by the server closing the connection.
+pub const BODY_CLOSE: i64 = 3;
+
+/// Content-Length is not 1*DIGIT or exceeds u64::MAX (400).
+pub const E_CONTENT_LENGTH: i64 = -20;
+/// Two Content-Length fields with different values (400).
+pub const E_CL_CONFLICT: i64 = -21;
+/// Transfer-Encoding in an HTTP/1.0 message, or in more than one field line (400).
+pub const E_TRANSFER_ENCODING: i64 = -22;
+/// A transfer coding other than exactly `chunked` (501).
+pub const E_TE_UNSUPPORTED: i64 = -23;
+/// Both Content-Length and Transfer-Encoding (400).
+pub const E_CL_AND_TE: i64 = -24;
+/// The declared or decoded body is larger than the limit (413).
+pub const E_BODY_TOO_LARGE: i64 = -25;
+
+/// Parse a Content-Length value `data[s..e)`: one or more ASCII digits whose value fits
+/// in u64. On success `out[0]` is that value and the result is 0.
+pub fn content_length(data: &[u8], s: usize, e: usize, out: &mut [u64]) -> i64
+    ensures out.len() == old(out).len()
+    ensures result == 0 || result == E_CONTENT_LENGTH
+    ensures result == 0 ==> out.len() >= 1 && s < e && digits(data@, s as int, e as int)
+        && out[0] == dec(data@, s as int, e as int);
+
+example content_length([52, 50], 0, 2, [0] => [42]) == 0;
+example content_length([52, 120], 0, 2, [0] => [0]) == E_CONTENT_LENGTH;
+example content_length([52, 50], 0, 2, [0] => [41]) != 0;
+
+/// The framing of a request with fields `fields[0..4*count)` and minor version `minor`.
+/// Returns `BODY_NONE`, `BODY_LENGTH` with the length in `length[0]` (at most
+/// `max_body`), `BODY_CHUNKED`, or the first error in field order, then `E_CL_AND_TE`
+/// and `E_BODY_TOO_LARGE`. `E_ARGS` (-15) for spans outside `data` or a short array.
+pub fn request_body(
+    data: &[u8],
+    fields: &[usize],
+    count: usize,
+    minor: usize,
+    max_body: u64,
+    length: &mut [u64],
+) -> i64
+    ensures length.len() == old(length).len()
+    ensures result == BODY_NONE || result == BODY_LENGTH || result == BODY_CHUNKED
+        || result == -15 || (E_BODY_TOO_LARGE <= result && result <= E_CONTENT_LENGTH)
+    ensures result == BODY_LENGTH ==> length.len() >= 1 && length[0] <= max_body
+    ensures result == BODY_CHUNKED ==> minor != 0
+    ensures count == 0 && length.len() >= 1 ==> result == BODY_NONE;
+
+example request_body([], [], 0, 1, 10, [7] => [7]) == BODY_NONE;
+example request_body([], [], 0, 1, 10, [7] => [7]) != BODY_CHUNKED;
+example request_body([], [], 0, 0, 10, [7] => [7]) != BODY_CHUNKED;
+
+/// The framing of a response to a request (`head_request` for HEAD) with status
+/// `status`: `BODY_NONE` for HEAD, 1xx, 204 and 304 without looking at any field;
+/// otherwise as for a request, except that a message with neither field is
+/// `BODY_CLOSE`.
+pub fn response_body(
+    data: &[u8],
+    fields: &[usize],
+    count: usize,
+    minor: usize,
+    status: u16,
+    head_request: bool,
+    max_body: u64,
+    length: &mut [u64],
+) -> i64
+    ensures length.len() == old(length).len()
+    ensures result == BODY_NONE || result == BODY_LENGTH || result == BODY_CHUNKED
+        || result == BODY_CLOSE || result == -15
+        || (E_BODY_TOO_LARGE <= result && result <= E_CONTENT_LENGTH)
+    ensures result == BODY_LENGTH ==> length.len() >= 1 && length[0] <= max_body
+    ensures head_request || status == 204 || status == 304 || (100 <= status && status < 200)
+        ==> result == BODY_NONE
+    ensures count == 0 && length.len() >= 1
+        && !(head_request || status == 204 || status == 304 || (100 <= status && status < 200))
+        ==> result == BODY_CLOSE;
+
+example response_body([], [], 0, 1, 200, false, 10, [7] => [7]) == BODY_CLOSE;
+example response_body([], [], 0, 1, 204, false, 10, [7] => [7]) == BODY_NONE;
+example response_body([], [], 0, 1, 204, false, 10, [7] => [7]) != BODY_CLOSE;
+
+/// Whether the connection stays open after this message: HTTP/1.1 unless a Connection
+/// field lists `close`; HTTP/1.0 only when a Connection field lists `keep-alive` and
+/// none lists `close`.
+pub fn keep_alive(data: &[u8], fields: &[usize], count: usize, minor: usize) -> bool
+    ensures count == 0 ==> result == (minor != 0);
+
+example keep_alive([], [], 0, 1) == true;
+example keep_alive([], [], 0, 0) == false;
+example keep_alive([], [], 0, 0) != true;
+
+/// Whether the request asks for `100-continue` in an Expect field.
+pub fn expects_continue(data: &[u8], fields: &[usize], count: usize) -> bool
+    ensures count == 0 ==> !result;
+
+example expects_continue([], [], 0) == false;
+example expects_continue([], [], 0) != true;

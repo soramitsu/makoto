@@ -1,0 +1,104 @@
+// Small Unicode text rules of the Rust standard library the services rely on, usable from a
+// package with no capabilities at all: every function works over `&[u8]` spans and writes
+// into the caller's buffer.
+//
+// Reference: Rust 1.99.1 (the toolchain pinned by niue-core/rust-toolchain.toml and
+// niue-fi-core/rust-toolchain.toml), Unicode 17.0.0 (`core::char::UNICODE_VERSION`):
+//   `str::to_lowercase`   alloc/src/str.rs 433-465 (final sigma: `map_uppercase_sigma`,
+//                         213-226), `conversions::to_lower` core/src/unicode/unicode_data.rs
+//                         1039-1046, `char::is_cased` / `is_case_ignorable` core/src/char/
+//                         methods.rs 828-834, 1299-1305
+//   `<str as Debug>::fmt` core/src/fmt/mod.rs 2916-2962 with `char::escape_debug_ext`
+//                         core/src/char/methods.rs 478-508 (`escape_grapheme_extender: true`
+//                         for every char, `escape_single_quote: false`,
+//                         `escape_double_quote: true`), `\u{..}` in lowercase hex without
+//                         leading zeros (core/src/escape.rs 137-160)
+//   `str::trim`           core/src/str/mod.rs 2187-2189 (`char::is_whitespace`, methods.rs
+//                         1087-1093)
+// The Unicode tables are generated from that std's own tables by tools/gen_unicode.py (no
+// network; see NOTES.md).
+//
+// Text spans must be valid UTF-8, as a Rust `&str` always is: every function refuses an
+// invalid span rather than guessing, and a span longer than `MAX_TEXT`.
+
+use url::Written;
+
+/// The longest span accepted (16 MiB); longer spans are refused like invalid text.
+pub const MAX_TEXT: usize = 16777216;
+
+/// `lower_fixed` answers.
+pub const LOWER_SAME: u8 = 0;
+pub const LOWER_CHANGES: u8 = 1;
+pub const TEXT_INVALID: u8 = 2;
+
+/// A sub-span `s[start..end]` of a text when `ok`.
+#[derive(Copy)]
+pub struct TextSpan {
+    pub ok: bool,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// `s[start..end].to_lowercase()` (Rust 1.99.1 `str::to_lowercase`, including the
+/// word-final sigma rule, judged within the span as Rust judges it within the `&str`),
+/// written to `out[0..n]`. Refused when the span is out of range or not valid UTF-8, or when
+/// `out` is shorter than the result; `2 * (end - start)` bytes always suffice.
+pub fn lower(s: &[u8], start: usize, end: usize, out: &mut [u8]) -> Written
+    ensures result.ok ==> start <= end && end <= s.len() && result.n <= out.len() && result.n <= 2 * (end - start)
+    ensures !result.ok ==> result.n == 0;
+
+example lower(b"Alice@Example.COM", 0, 17, b"................." => b"alice@example.com") == Written { ok: true, n: 17 };
+example lower(b"\xce\xa3\xce\x91\xce\xa3", 0, 6, b"......" => b"\xcf\x83\xce\xb1\xcf\x82") == Written { ok: true, n: 6 };
+example lower(b"\xc4\xb0", 0, 2, b"..." => b"i\xcc\x87") == Written { ok: true, n: 3 };
+example lower(b"\xe2\x84\xaa", 0, 3, b"." => b"k") == Written { ok: true, n: 1 };
+example lower(b"\xff", 0, 1, b".." => b"..") == Written { ok: false, n: 0 };
+example lower(b"AB", 0, 2, b"." => b".") == Written { ok: false, n: 0 };
+example lower(b"AB", 0, 2, b".." => b"ab") != Written { ok: true, n: 5 };
+
+/// Whether `s[start..end] == s[start..end].to_lowercase()`: `LOWER_SAME` when equal,
+/// `LOWER_CHANGES` when lowercasing changes the text, `TEXT_INVALID` when the span is out of
+/// range or not valid UTF-8. (The text equals its lowercase exactly when no char of it
+/// changes under `to_lower`: the one multi-char mapping, U+0130, and both sigma forms of
+/// U+03A3 differ from their input in their first char.)
+pub fn lower_fixed(s: &[u8], start: usize, end: usize) -> u8
+    ensures result <= 2;
+
+example lower_fixed(b"alice@example.com", 0, 17) == 0;
+example lower_fixed(b"Alice@example.com", 0, 17) == 1;
+example lower_fixed(b"stra\xc3\x9fe", 0, 7) == 0;
+example lower_fixed(b"\xc3\x89", 0, 2) == 1;
+example lower_fixed(b"\xce\xa3", 0, 2) == 1;
+example lower_fixed(b"a\xc0\xafb", 0, 4) == 2;
+example lower_fixed(b"a", 0, 2) == 2;
+example lower_fixed(b"a", 0, 1) != 3;
+
+/// `format!("{:?}", &s[start..end])` (Rust 1.99.1 `<str as Debug>::fmt`), quotes included,
+/// written to `out[0..n]`. Refused when the span is out of range or not valid UTF-8, or when
+/// `out` is shorter than the result; `6 * (end - start) + 2` bytes always suffice.
+pub fn debug_str(s: &[u8], start: usize, end: usize, out: &mut [u8]) -> Written
+    ensures result.ok ==> start <= end && end <= s.len() && 2 <= result.n && result.n <= out.len() && result.n <= 6 * (end - start) + 2
+    ensures !result.ok ==> result.n == 0;
+
+example debug_str(b"HS256", 0, 5, b"......." => b"\"HS256\"") == Written { ok: true, n: 7 };
+example debug_str(b"a\"b\\c'", 0, 6, b".........." => b"\"a\\\"b\\\\c'\"") == Written { ok: true, n: 10 };
+example debug_str(b"\x00\r\n\t\x7f", 0, 5, b"................" => b"\"\\0\\r\\n\\t\\u{7f}\"") == Written { ok: true, n: 16 };
+example debug_str(b"\xcc\x81a\xcc\x81", 0, 5, b"................." => b"\"\\u{301}a\\u{301}\"") == Written { ok: true, n: 17 };
+example debug_str(b"\xc3\xa9\xe2\x80\x8b", 0, 5, b"............" => b"\"\xc3\xa9\\u{200b}\"") == Written { ok: true, n: 12 };
+example debug_str(b"", 0, 0, b".." => b"\"\"") == Written { ok: true, n: 2 };
+example debug_str(b"\xed\xa0\x80", 0, 3, b"................" => b"................") == Written { ok: false, n: 0 };
+example debug_str(b"ab", 0, 2, b"..." => b"...") == Written { ok: false, n: 0 };
+example debug_str(b"ab", 0, 2, b"...." => b"\"ab\"") != Written { ok: true, n: 1 };
+
+/// `s[start..end].trim()` (Rust 1.99.1 `str::trim`: leading and trailing chars with
+/// `char::is_whitespace` removed) as a sub-span. Refused (`ok` false, both bounds 0) when
+/// the span is out of range or not valid UTF-8.
+pub fn trim(s: &[u8], start: usize, end: usize) -> TextSpan
+    ensures result.ok ==> start <= result.start && result.start <= result.end && result.end <= end && end <= s.len()
+    ensures !result.ok ==> result.start == 0 && result.end == 0;
+
+example trim(b" \t a b \n", 0, 8) == TextSpan { ok: true, start: 3, end: 6 };
+example trim(b"\xe3\x80\x80x\xc2\xa0", 0, 6) == TextSpan { ok: true, start: 3, end: 4 };
+example trim(b"\xe2\x80\x8bx", 0, 4) == TextSpan { ok: true, start: 0, end: 4 };
+example trim(b"   ", 0, 3) == TextSpan { ok: true, start: 3, end: 3 };
+example trim(b"\xff ", 0, 2) == TextSpan { ok: false, start: 0, end: 0 };
+example trim(b" a ", 1, 3) != TextSpan { ok: true, start: 0, end: 2 };

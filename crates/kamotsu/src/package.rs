@@ -288,12 +288,16 @@ fn front_profile(language: ofuda::Language) -> makoto_front::LanguageProfile {
     }
 }
 
+/// `carried` names the modules of the toolchain `std` linked as a dependency: their functions
+/// are charged to the package only when its other functions reach them (D-207). It is empty
+/// when `std` itself is checked.
 fn check_snapshot(
     root: &Path,
     snapshot: Snapshot,
     linked: &[String],
     std_modules: &BTreeSet<String>,
     legacy_modules: &BTreeSet<String>,
+    carried: &BTreeSet<String>,
 ) -> Result<Package, LoadError> {
     let fail = |diagnostics: Diagnostics, map: SourceMap| Err(LoadError { diagnostics, map });
     let files: Vec<(&str, &[u8])> = snapshot.paths().filter_map(|p| snapshot.get(p).map(|b| (p, b))).collect();
@@ -317,8 +321,8 @@ fn check_snapshot(
     let granted: BTreeSet<Effect> = manifest.capabilities.iter().map(|c| effect_of(*c)).collect();
     let options = makoto_front::Options { package: manifest.name.clone(), granted: Some(granted) };
     let profile = front_profile(manifest.language);
-    let front = match makoto_front::check_linked_package_with_origins(
-        profile, &files, &options, linked, std_modules, legacy_modules,
+    let front = match makoto_front::check_linked_package_with_carried_std(
+        profile, &files, &options, linked, std_modules, legacy_modules, carried,
     ) {
         Ok(f) => f,
         Err(d) => {

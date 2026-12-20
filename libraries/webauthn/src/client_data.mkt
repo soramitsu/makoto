@@ -1,0 +1,185 @@
+const USB: [u8; 3] = b"usb";
+const NFC: [u8; 3] = b"nfc";
+const BLE: [u8; 3] = b"ble";
+const SMART_CARD: [u8; 10] = b"smart-card";
+const HYBRID: [u8; 6] = b"hybrid";
+const CROSS_PLATFORM: [u8; 14] = b"cross-platform";
+
+pub fn gateway_client_policy() -> ClientPolicy {
+    ClientPolicy { challenge_b64: true, origin_exact: true, check_cross_origin: true, check_top_origin: true }
+}
+
+pub fn backend_client_policy() -> ClientPolicy {
+    ClientPolicy { challenge_b64: false, origin_exact: false, check_cross_origin: false, check_top_origin: false }
+}
+
+/// `a` and `b` hold the same bytes.
+fn eq(a: &[u8], b: &[u8]) -> bool
+    ensures result ==> a.len() == b.len()
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len()
+        invariant a.len() == b.len()
+    {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn span_is(cd: &[u8], s: Span, expected: &[u8]) -> bool {
+    if s.start > s.end {
+        return false;
+    }
+    if s.end > cd.len() {
+        return false;
+    }
+    if s.end - s.start != expected.len() {
+        return false;
+    }
+    for i in 0..expected.len()
+        invariant s.start <= s.end && s.end <= cd.len() && s.end - s.start == expected.len()
+        invariant forall |j in 0..i| cd[s.start + j] == expected[j]
+    {
+        if cd[s.start + i] != expected[i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// The base64url character for a sextet.
+fn sextet(v: u8) -> u8
+    requires v < 64
+{
+    if v < 26 {
+        65 + v
+    } else if v < 52 {
+        71 + v
+    } else if v < 62 {
+        v - 4
+    } else if v == 62 {
+        45
+    } else {
+        95
+    }
+}
+
+/// The four characters at `cd[at..at+4)` encode the three bytes `b0 b1 b2`.
+fn group_is(cd: &[u8], at: usize, b0: u8, b1: u8, b2: u8) -> bool
+    requires at < cd.len() && cd.len() - at >= 4
+{
+    cd[at] == sextet(b0 / 4)
+        && cd[at + 1] == sextet((b0 % 4) * 16 + b1 / 16)
+        && cd[at + 2] == sextet((b1 % 16) * 4 + b2 / 64)
+        && cd[at + 3] == sextet(b2 % 64)
+}
+
+pub fn b64url_is(cd: &[u8], s: Span, raw: &[u8]) -> bool {
+    if s.start > s.end || s.end > cd.len() {
+        return false;
+    }
+    let n: usize = raw.len();
+    let full: usize = n / 3;
+    let rest: usize = n % 3;
+    if full > 4611686018427387903 {
+        return false;
+    }
+    let tail: usize = if rest == 0 { 0 } else { rest + 1 };
+    if s.end - s.start != full * 4 + tail {
+        return false;
+    }
+    for g in 0..full
+        invariant s.start <= s.end && s.end <= cd.len() && s.end - s.start == full * 4 + tail
+        invariant full * 3 + rest == n && n == raw.len()
+    {
+        if !group_is(&cd, s.start + 4 * g, raw[3 * g], raw[3 * g + 1], raw[3 * g + 2]) {
+            return false;
+        }
+    }
+    let at: usize = s.start + 4 * full;
+    if rest == 1 {
+        let b0: u8 = raw[3 * full];
+        return cd[at] == sextet(b0 / 4) && cd[at + 1] == sextet((b0 % 4) * 16);
+    }
+    if rest == 2 {
+        let b0: u8 = raw[3 * full];
+        let b1: u8 = raw[3 * full + 1];
+        return cd[at] == sextet(b0 / 4)
+            && cd[at + 1] == sextet((b0 % 4) * 16 + b1 / 16)
+            && cd[at + 2] == sextet((b1 % 16) * 4);
+    }
+    true
+}
+
+/// `type` names the ceremony.
+fn kind_ok(cd: &[u8], kind: Span, registration: bool) -> bool {
+    if registration {
+        return span_is(&cd, kind, &TYPE_CREATE);
+    }
+    span_is(&cd, kind, &TYPE_GET)
+}
+
+/// `challenge` holds the expected challenge (base64url of it when `b64`).
+fn challenge_ok(cd: &[u8], supplied: Span, challenge: &[u8], b64: bool) -> bool {
+    if b64 {
+        return b64url_is(&cd, supplied, &challenge);
+    }
+    span_is(&cd, supplied, &challenge)
+}
+
+/// `origin` equals the expected origin when `exact`.
+fn origin_ok(cd: &[u8], from: Span, origin: &[u8], exact: bool) -> bool {
+    if exact {
+        return span_is(&cd, from, &origin);
+    }
+    true
+}
+
+pub fn check_client_data(cd: &[u8], f: ClientFields, registration: bool, challenge: &[u8], origin: &[u8], p: ClientPolicy) -> Result<(), ClientError> {
+    let kind: Span = match f.kind {
+        Some(s) => s,
+        None => {
+            return Err(ClientError::Type);
+        }
+    };
+    if !kind_ok(&cd, kind, registration) {
+        return Err(ClientError::Type);
+    }
+    let supplied: Span = match f.challenge {
+        Some(s) => s,
+        None => {
+            return Err(ClientError::Challenge);
+        }
+    };
+    if !challenge_ok(&cd, supplied, &challenge, p.challenge_b64) {
+        return Err(ClientError::Challenge);
+    }
+    let from: Span = match f.origin {
+        Some(s) => s,
+        None => {
+            return Err(ClientError::Origin);
+        }
+    };
+    if !origin_ok(&cd, from, &origin, p.origin_exact) {
+        return Err(ClientError::Origin);
+    }
+    if p.check_cross_origin && f.cross_origin != CROSS_ABSENT && f.cross_origin != CROSS_FALSE {
+        return Err(ClientError::CrossOrigin);
+    }
+    if p.check_top_origin && f.top_origin {
+        return Err(ClientError::TopOrigin);
+    }
+    Ok(())
+}
+
+pub fn transport_ok(t: &[u8]) -> bool {
+    eq(&t, &USB) || eq(&t, &NFC) || eq(&t, &BLE) || eq(&t, &SMART_CARD) || eq(&t, &HYBRID)
+}
+
+pub fn attachment_ok(present: bool, value: &[u8]) -> bool {
+    !present || eq(&value, &CROSS_PLATFORM)
+}

@@ -1,0 +1,97 @@
+use kg_bytes::put;
+use kg_bytes::put_byte;
+use kg_bytes::put_le64;
+
+pub fn wallet_digest_preimage(role: &[u8], body: &[u8], out: &mut [u8]) -> Option<usize> {
+    if out.len() < 35 {
+        return None;
+    }
+    if role.len() > out.len() - 35 {
+        return None;
+    }
+    if body.len() > out.len() - 35 - role.len() {
+        return None;
+    }
+    let prefix: [u8; 26] = DIGEST_PREFIX;
+    let a: Option<usize> = put(&mut out, 0, &prefix);
+    let b: Option<usize> = put(&mut out, 26, &role);
+    let r: usize = 26 + role.len();
+    let c: Option<usize> = put_byte(&mut out, r, 0);
+    let d: Option<usize> = put_le64(&mut out, r + 1, body.len() as u64);
+    let e: Option<usize> = put(&mut out, r + 9, &body);
+    Some(r + 9 + body.len())
+}
+
+pub fn wallet_digest(role: &[u8], body: &[u8], scratch: &mut [u8]) -> Option<[u8; 32]> {
+    let n: Option<usize> = wallet_digest_preimage(&role, &body, &mut scratch);
+    match n {
+        Some(len) => {
+            if len > scratch.len() {
+                return None;
+            }
+            Some(sha2::digest(&scratch[0..len]))
+        },
+        None => None,
+    }
+}
+
+pub fn packed_item_count(n: usize) -> usize {
+    1 + n / 31 + (if n % 31 == 0 { 0 } else { 1 })
+}
+
+pub fn packed_items(bytes: &[u8], out: &mut [u8]) -> Option<usize> {
+    let items: usize = packed_item_count(bytes.len());
+    if items > out.len() / 32 {
+        return None;
+    }
+    let total: usize = 32 * items;
+    let mut k: usize = 0;
+    while k < total
+        invariant k <= total && total <= out.len() && out.len() == old(out).len()
+        decreases total - k
+    {
+        out[k] = 0;
+        k += 1;
+    }
+    let c: Option<usize> = put_le64(&mut out, 0, bytes.len() as u64);
+    let n: usize = bytes.len();
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n == bytes.len() && total <= out.len() && out.len() == old(out).len()
+        invariant total as int == 32 * (1 + (n as int + 30) / 31)
+        decreases n - i
+    {
+        let at: usize = 32 + 32 * (i / 31) + i % 31;
+        if at < out.len() {
+            out[at] = bytes[i];
+        }
+        i += 1;
+    }
+    Some(total)
+}
+
+fn reversed16(out: &mut [u8], at: usize, signature: &[u8; 64], from: usize)
+    requires at as int + 32 <= out.len() as int && from as int + 16 <= 64
+    ensures out.len() == old(out).len()
+{
+    let n: usize = 16;
+    for i in 0..n
+        invariant n == 16 && at as int + 32 <= out.len() as int && from as int + 16 <= 64
+            && out.len() == old(out).len()
+    {
+        out[at + i] = signature[from + 15 - i];
+        out[at + 16 + i] = 0;
+    }
+}
+
+pub fn signed_object_items(message: &[u8; 32], signature: &[u8; 64], out: &mut [u8]) -> Option<usize> {
+    if out.len() < 160 {
+        return None;
+    }
+    let a: Option<usize> = put(&mut out, 0, &message);
+    reversed16(&mut out, 32, &signature, 16);
+    reversed16(&mut out, 64, &signature, 0);
+    reversed16(&mut out, 96, &signature, 48);
+    reversed16(&mut out, 128, &signature, 32);
+    Some(160)
+}

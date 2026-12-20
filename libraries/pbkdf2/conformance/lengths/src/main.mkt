@@ -1,0 +1,115 @@
+// Items 0 through 300 print PBKDF2-HMAC-SHA512 output for an n-byte password
+// (crossing the 128-byte HMAC block), an (n mod 40)-byte salt, 1 to 4
+// iterations and (7 n mod 200) output bytes. Items 301 and 302 print BIP-39
+// seeds at 2048 iterations, the second with a mnemonic longer than the block.
+// lengths.py recomputes every line with hashlib.pbkdf2_hmac.
+
+fn emit(data: &[u8])
+    uses io
+{
+    let mut i: usize = 0;
+    while i < data.len()
+        invariant i <= data.len()
+        decreases data.len() - i
+    {
+        print_uint(data[i] as u64);
+        print_str(" ");
+        i += 1;
+    }
+    println();
+}
+
+// Two big-endian bytes from standard input, or the default at end of input.
+fn read_index(default: usize) -> usize
+    uses io
+{
+    match read_byte() {
+        Some(high) => match read_byte() {
+            Some(low) => (high as usize) * 256 + (low as usize),
+            None => default,
+        },
+        None => default,
+    }
+}
+
+const TOTAL: usize = 303;
+
+fn fill(buf: &mut [u8; 512], n: usize, a: usize, b: usize)
+    requires n <= 4096 && a < 256 && b < 256
+{
+    let mut j: usize = 0;
+    while j < 512
+        invariant j <= 512 && n <= 4096 && a < 256 && b < 256
+        decreases 512 - j
+    {
+        buf[j] = ((j * a + n * b + 1) % 256) as u8;
+        j += 1;
+    }
+}
+
+fn item(n: usize)
+    uses io
+{
+    let mut password = [0u8; 512];
+    let mut salt = [0u8; 512];
+    let mut out = [0u8; 512];
+    if n <= 300 {
+        fill(&mut password, n, 31, 7);
+        fill(&mut salt, n, 13, 3);
+        let s = n % 40;
+        let m = (n * 7) % 200;
+        let iterations = ((n % 4) + 1) as u32;
+        let ok = pbkdf2::derive_sha512(&password[0..n], &salt[0..s], iterations, &mut out[0..m]);
+        if ok {
+            emit(&out[0..m]);
+        } else {
+            println();
+        }
+    } else if n == 301 {
+        let mut seed = [0u8; 64];
+        let a = pbkdf2::derive_sha512(
+            b"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+            b"mnemonicTREZOR",
+            2048,
+            &mut seed,
+        );
+        if a {
+            emit(&seed);
+        } else {
+            println();
+        }
+    } else {
+        let mut long_seed = [0u8; 64];
+        let b = pbkdf2::derive_sha512(
+            b"legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth title",
+            b"mnemonic",
+            2048,
+            &mut long_seed,
+        );
+        if b {
+            emit(&long_seed);
+        } else {
+            println();
+        }
+    }
+}
+
+// Standard input may hold two big-endian 16-bit item indices, first and
+// end; without input every item runs. The interpreter's 10,000,000-step
+// limit makes lengths.py run it over short ranges.
+fn main() -> u8
+    uses io
+{
+    let first = read_index(0);
+    let requested = read_index(TOTAL);
+    let end = if requested > TOTAL { TOTAL } else { requested };
+    let mut n = first;
+    while n < end
+        invariant end <= TOTAL
+        decreases end - n
+    {
+        item(n);
+        n += 1;
+    }
+    0
+}

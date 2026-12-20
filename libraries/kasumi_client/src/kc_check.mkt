@@ -1,0 +1,796 @@
+// Bodies of the result helpers and response checks; contracts in `kc_check.spec.mkt`.
+
+use prost::Span;
+use prost::Field;
+use prost::WireError;
+use kasumi_proto::WriteReceiptView;
+use kasumi_proto::VersionEntryView;
+use kasumi_proto::ReceiptResponseView;
+use kasumi_proto::DatabaseErrorView;
+use kasumi_proto::ScopeView;
+
+// The sixteen ErrorCode wire names, in order, each followed by one space.
+const NAMES: [u8; 219] = b"INVALID_ARGUMENT UNAUTHORIZED FORBIDDEN NOT_FOUND ALREADY_EXISTS CONFLICT SCHEMA_VIOLATION QUOTA_EXCEEDED RESOURCE_EXHAUSTED INDEX_REQUIRED CURSOR_EXPIRED UNAVAILABLE UNKNOWN_OUTCOME CORRUPTION SEALED AUDIT_UNAVAILABLE ";
+
+pub fn fail(kind: u8, grpc: u32, db: u8, sent: bool) -> Answer {
+    Answer {
+        ok: false, kind: kind, grpc: grpc, db: db, sent: sent, refused: false, revision: 0,
+        count: 0, policy_epoch: 0, schema_epoch: 0, start: 0, end: 0,
+    }
+}
+
+pub fn done(revision: u64, count: u64, start: usize, end: usize) -> Answer {
+    Answer {
+        ok: true, kind: A_OK, grpc: 0, db: 0, sent: true, refused: false, revision: revision,
+        count: count, policy_epoch: 0, schema_epoch: 0, start: start, end: end,
+    }
+}
+
+fn invalid() -> Answer
+    ensures answer_ok(result) && !result.ok && result.kind == A_INVALID
+{
+    fail(A_INVALID, G_INTERNAL, 0, true)
+}
+
+/// Whether `a[as_..ae)` equals `b[bs..be)`.
+fn same_range(a: &[u8], as_: usize, ae: usize, b: &[u8], bs: usize, be: usize) -> bool {
+    if as_ > ae || ae > a.len() || bs > be || be > b.len() {
+        return false;
+    }
+    if ae - as_ != be - bs {
+        return false;
+    }
+    let n: usize = ae - as_;
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && as_ + n <= a.len() && bs + n <= b.len()
+        decreases n - i
+    {
+        if a[as_ + i] != b[bs + i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+/// Byte order of `a[as_..ae)` against `b[bs..be)`: 0 less, 1 equal, 2 greater, 3 bad range.
+fn order(a: &[u8], as_: usize, ae: usize, b: &[u8], bs: usize, be: usize) -> u8 {
+    if as_ > ae || ae > a.len() || bs > be || be > b.len() {
+        return 3;
+    }
+    let la: usize = ae - as_;
+    let lb: usize = be - bs;
+    let n: usize = if la < lb { la } else { lb };
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n <= la && n <= lb && as_ + la <= a.len() && bs + lb <= b.len()
+        decreases n - i
+    {
+        let x: u8 = a[as_ + i];
+        let y: u8 = b[bs + i];
+        if x < y {
+            return 0;
+        }
+        if x > y {
+            return 2;
+        }
+        i = i + 1;
+    }
+    if la < lb {
+        return 0;
+    }
+    if la > lb {
+        return 2;
+    }
+    1
+}
+
+pub fn error_code(name: &[u8]) -> u8 {
+    if name.len() < 6 || name.len() > 18 {
+        return 0;
+    }
+    let names: [u8; 219] = NAMES;
+    let mut code: u8 = 1;
+    let mut a: usize = 0;
+    let mut i: usize = 0;
+    while i < 219
+        invariant a <= i && i <= 219 && 1 <= code && code <= 16
+        decreases 219 - i
+    {
+        if names[i] == 32 {
+            if same_range(&names, a, i, &name, 0, name.len()) {
+                return code;
+            }
+            if code == 16 {
+                return 0;
+            }
+            code = code + 1;
+            a = i + 1;
+        }
+        i = i + 1;
+    }
+    0
+}
+
+pub fn database_code(details: &[u8]) -> u8 {
+    if details.len() == 0 {
+        return 0;
+    }
+    let parsed: Result<json_scan::Span, json_scan::JsonError> = json_scan::parse(&details, 128, details.len());
+    let root: json_scan::Span = match parsed {
+        Ok(s) => s,
+        Err(_) => {
+            return 0;
+        }
+    };
+    if json_read::kind(&details, root) != json_read::KIND_OBJECT {
+        return 0;
+    }
+    let code_at: Result<json_scan::Span, json_scan::JsonError> = json_read::get(&details, root, b"code");
+    let cs: json_scan::Span = match code_at {
+        Ok(s) => s,
+        Err(_) => {
+            return 0;
+        }
+    };
+    let message_at: Result<json_scan::Span, json_scan::JsonError> = json_read::get(&details, root, b"message");
+    let ms: json_scan::Span = match message_at {
+        Ok(s) => s,
+        Err(_) => {
+            return 0;
+        }
+    };
+    if json_read::kind(&details, cs) != json_read::KIND_STRING || json_read::kind(&details, ms) != json_read::KIND_STRING {
+        return 0;
+    }
+    let ml: Result<usize, json_scan::JsonError> = json_read::string_len(&details, ms);
+    match ml {
+        Ok(_) => {}
+        Err(_) => {
+            return 0;
+        }
+    }
+    let mut name: Vec<u8> = vec_new();
+    let got: Result<usize, json_scan::JsonError> = json_read::string_vec(&details, cs, &mut name);
+    match got {
+        Ok(_) => error_code(&name),
+        Err(_) => 0,
+    }
+}
+
+pub fn is_transient(a: Answer) -> bool {
+    if a.ok {
+        return false;
+    }
+    if a.kind != A_RPC && a.kind != A_INVALID {
+        return false;
+    }
+    if a.db != 0 {
+        return a.db == E_UNAVAILABLE || a.db == E_UNKNOWN_OUTCOME || a.db == E_RESOURCE_EXHAUSTED;
+    }
+    a.grpc == G_UNAVAILABLE || a.grpc == G_DEADLINE_EXCEEDED || a.grpc == G_CANCELLED
+        || a.grpc == G_UNKNOWN || a.grpc == G_RESOURCE_EXHAUSTED
+}
+
+pub fn is_capacity(a: Answer, read: bool) -> bool {
+    if a.ok || a.grpc != G_RESOURCE_EXHAUSTED {
+        return false;
+    }
+    if a.kind == A_RPC && a.db == E_RESOURCE_EXHAUSTED {
+        return true;
+    }
+    read && (a.kind == A_RPC || a.kind == A_INVALID) && (a.db == 0 || a.db == E_RESOURCE_EXHAUSTED)
+}
+
+pub fn is_audit_capacity(a: Answer) -> bool {
+    !a.ok && (a.kind == A_RPC || a.kind == A_INVALID) && a.db == E_AUDIT_UNAVAILABLE
+        && a.grpc == G_UNAVAILABLE
+}
+
+pub fn pause_ms(attempt: u64, r: u64) -> u64 {
+    let base: u64 = if attempt == 0 { 10 } else if attempt == 1 { 25 } else if attempt == 2 { 50 } else { 100 };
+    base + r % base
+}
+
+/// Whether the raw octet at `s[i]` starts a control character (`i < e`).
+fn control_at(s: &[u8], i: usize, e: usize) -> bool
+    requires i < e && e <= s.len()
+{
+    let b: u8 = s[i];
+    if b < 32 || b == 127 {
+        return true;
+    }
+    b == 194 && i + 1 < e && s[i + 1] >= 128 && s[i + 1] <= 159
+}
+
+pub fn name_ok(s: &[u8]) -> bool {
+    let n: usize = s.len();
+    if n == 0 || n > 256 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n == s.len()
+        decreases n - i
+    {
+        if control_at(&s, i, n) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+/// One escaped path component `p[a..e)`: non-empty, escapes `~0`/`~1` only, no raw `/`,
+/// decoding to 1 to 256 octets without control characters.
+fn component_ok(p: &[u8], a: usize, e: usize) -> bool
+    requires a <= e && e <= p.len()
+{
+    if a >= e {
+        return false;
+    }
+    let mut i: usize = a;
+    let mut n: usize = 0;
+    while i < e
+        invariant a <= i && i <= e && e <= p.len() && n <= i - a
+        decreases e - i
+    {
+        let b: u8 = p[i];
+        if b == 47 {
+            return false;
+        }
+        if b == 126 {
+            if i + 1 >= e {
+                return false;
+            }
+            let c: u8 = p[i + 1];
+            if c != 48 && c != 49 {
+                return false;
+            }
+            i = i + 2;
+        } else {
+            if control_at(&p, i, e) {
+                return false;
+            }
+            i = i + 1;
+        }
+        n = n + 1;
+    }
+    n <= 256
+}
+
+/// `path_ok` of `p[a..e)`.
+fn path_range_ok(p: &[u8], a: usize, e: usize) -> bool
+    requires a <= e && e <= p.len()
+    ensures result ==> e - a >= 4
+{
+    if e - a < 4 || p[a] != 47 {
+        return false;
+    }
+    let mut j: usize = a + 1;
+    while j < e
+        invariant a + 1 <= j && j <= e && e <= p.len()
+        decreases e - j
+    {
+        if p[j] == 47 {
+            return component_ok(&p, a + 1, j) && component_ok(&p, j + 1, e);
+        }
+        j = j + 1;
+    }
+    false
+}
+
+pub fn path_ok(p: &[u8]) -> bool {
+    if p.len() < 4 {
+        return false;
+    }
+    path_range_ok(&p, 0, p.len())
+}
+
+/// Appends `b`; false when memory runs out.
+fn put(out: &mut Vec<u8>, b: u8) -> bool
+    uses alloc
+{
+    let ok: bool = vec_try_reserve(&mut out, 1);
+    if !ok {
+        return false;
+    }
+    vec_push(&mut out, b);
+    true
+}
+
+/// Appends `s` escaped (`~` as `~0`, `/` as `~1`).
+fn put_escaped(out: &mut Vec<u8>, s: &[u8]) -> bool
+    uses alloc
+{
+    let n: usize = s.len();
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n == s.len()
+        decreases n - i
+    {
+        let b: u8 = s[i];
+        if b == 126 || b == 47 {
+            let tilde: bool = put(&mut out, 126);
+            if !tilde {
+                return false;
+            }
+            let digit: u8 = if b == 126 { 48 } else { 49 };
+            let second: bool = put(&mut out, digit);
+            if !second {
+                return false;
+            }
+        } else {
+            let one: bool = put(&mut out, b);
+            if !one {
+                return false;
+            }
+        }
+        i = i + 1;
+    }
+    true
+}
+
+pub fn push_target(out: &mut Vec<u8>, collection: &[u8], id: &[u8]) -> bool {
+    if !name_ok(&collection) || !name_ok(&id) {
+        return false;
+    }
+    let mut v: Vec<u8> = vec_new();
+    if out.len() > 0 {
+        let nl: bool = put(&mut v, 10);
+        if !nl {
+            return false;
+        }
+    }
+    let s1: bool = put(&mut v, 47);
+    if !s1 {
+        return false;
+    }
+    let c1: bool = put_escaped(&mut v, &collection);
+    if !c1 {
+        return false;
+    }
+    let s2: bool = put(&mut v, 47);
+    if !s2 {
+        return false;
+    }
+    let i1: bool = put_escaped(&mut v, &id);
+    if !i1 {
+        return false;
+    }
+    let room: bool = vec_try_reserve(&mut out, v.len());
+    if !room {
+        return false;
+    }
+    vec_extend_from_slice(&mut out, &v);
+    true
+}
+
+/// The end of the line of `t` starting at `a` (the index of its newline, or `t.len()`).
+fn line_end(t: &[u8], a: usize) -> usize
+    requires a <= t.len()
+    ensures a <= result && result <= t.len()
+{
+    let mut i: usize = a;
+    while i < t.len()
+        invariant a <= i && i <= t.len()
+        decreases t.len() - i
+    {
+        if t[i] == 10 {
+            return i;
+        }
+        i = i + 1;
+    }
+    t.len()
+}
+
+pub fn targets_ok(targets: &[u8]) -> bool {
+    let n: usize = targets.len();
+    if n == 0 {
+        return true;
+    }
+    let mut a: usize = 0;
+    let mut pa: usize = 0;
+    let mut pe: usize = 0;
+    let mut first: bool = true;
+    while a < n
+        invariant a <= n && n == targets.len() && pa <= pe && pe <= n
+        decreases n - a
+    {
+        let e: usize = line_end(&targets, a);
+        if !path_range_ok(&targets, a, e) {
+            return false;
+        }
+        if !first && order(&targets, pa, pe, &targets, a, e) != 0 {
+            return false;
+        }
+        first = false;
+        pa = a;
+        pe = e;
+        if e >= n {
+            return true;
+        }
+        a = e + 1;
+    }
+    false
+}
+
+/// Whether the contract field `v` (a span of `buf`) is `kasumi.write-receipt.v1`.
+fn contract_ok(buf: &[u8], s: Span) -> bool {
+    let c: [u8; 23] = kasumi_proto::WRITE_RECEIPT_CONTRACT;
+    same_range(&buf, s.start, s.end, &c, 0, 23)
+}
+
+pub fn check_write_receipt(buf: &[u8], start: usize, end: usize, targets: &[u8]) -> Answer {
+    if start > end || end > buf.len() || !targets_ok(&targets) {
+        return invalid();
+    }
+    let decoded: Result<WriteReceiptView, WireError> = kasumi_proto::decode_write_receipt(&buf, start, end, false);
+    let v: WriteReceiptView = match decoded {
+        Ok(v) => v,
+        Err(_) => {
+            return invalid();
+        }
+    };
+    if !v.contract.present || !contract_ok(&buf, v.contract.value) {
+        return invalid();
+    }
+    if !v.has_revision || v.revision == 0 {
+        return invalid();
+    }
+    let revision: u64 = v.revision;
+    // Walk the versions in wire order, against the targets in order.
+    let mut pos: usize = start;
+    let mut pa: usize = 0;
+    let mut pe: usize = 0;
+    let mut first: bool = true;
+    let mut ta: usize = 0;
+    let mut count: u64 = 0;
+    let matching: bool = targets.len() > 0;
+    while pos < end
+        invariant start <= pos && pos <= end && end <= buf.len() && pa <= pe && pe <= buf.len()
+        invariant ta <= targets.len()
+        decreases end - pos
+    {
+        let got: Result<Field, WireError> = prost::seek_field(&buf, end, &mut pos, kasumi_proto::WRITE_RECEIPT_VERSIONS, false);
+        let f: Field = match got {
+            Ok(f) => f,
+            Err(_) => {
+                break;
+            }
+        };
+        if f.start > f.end || f.end > buf.len() {
+            return invalid();
+        }
+        let ev: Result<VersionEntryView, WireError> = kasumi_proto::decode_version_entry(&buf, f.start, f.end, false);
+        let entry: VersionEntryView = match ev {
+            Ok(x) => x,
+            Err(_) => {
+                return invalid();
+            }
+        };
+        let rev: u64 = if entry.has_revision { entry.revision } else { 0 };
+        let ps: usize = entry.target_path.value.start;
+        let pz: usize = entry.target_path.value.end;
+        if ps > pz || pz > buf.len() || rev != revision || !path_range_ok(&buf, ps, pz) {
+            return invalid();
+        }
+        if !first && order(&buf, pa, pe, &buf, ps, pz) != 0 {
+            return invalid();
+        }
+        if matching {
+            if ta > targets.len() {
+                return invalid();
+            }
+            if ta == targets.len() && count > 0 {
+                // More versions than targets.
+                return invalid();
+            }
+            let te: usize = line_end(&targets, ta);
+            if !same_range(&buf, ps, pz, &targets, ta, te) {
+                return invalid();
+            }
+            ta = if te < targets.len() { te + 1 } else { targets.len() };
+            if te >= targets.len() {
+                ta = targets.len();
+            }
+        }
+        first = false;
+        pa = ps;
+        pe = pz;
+        if count < 18446744073709551615 {
+            count = count + 1;
+        }
+    }
+    if matching && (ta < targets.len() || count == 0) {
+        // Fewer versions than targets.
+        return invalid();
+    }
+    done(revision, count, start, end)
+}
+
+/// The number of targets in a valid non-empty `targets` list.
+fn target_count(t: &[u8]) -> u64 {
+    if t.len() == 0 {
+        return 0;
+    }
+    let mut n: u64 = 1;
+    let mut i: usize = 0;
+    while i < t.len()
+        invariant i <= t.len()
+        decreases t.len() - i
+    {
+        if t[i] == 10 && n < 18446744073709551615 {
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    n
+}
+
+pub fn check_receipt(
+    buf: &[u8],
+    start: usize,
+    end: usize,
+    tenant: &[u8],
+    incarnation: &[u8],
+    principal: &[u8],
+    digest: &[u8],
+    targets: &[u8],
+) -> Answer {
+    if start > end || end > buf.len() {
+        return invalid();
+    }
+    let decoded: Result<ReceiptResponseView, WireError> = kasumi_proto::decode_receipt_response(&buf, start, end, false);
+    let v: ReceiptResponseView = match decoded {
+        Ok(v) => v,
+        Err(_) => {
+            return invalid();
+        }
+    };
+    let ds: usize = v.request_digest.value.start;
+    let de: usize = v.request_digest.value.end;
+    if ds > de || de > buf.len() {
+        return invalid();
+    }
+    if v.outcome == kasumi_proto::OUTCOME_NONE {
+        if de > ds || v.has_scope {
+            // "receipt identity has no outcome"
+            return invalid();
+        }
+        return done(0, 0, start, end);
+    }
+    if !v.has_scope {
+        return invalid();
+    }
+    let ss: usize = v.scope_span.start;
+    let se: usize = v.scope_span.end;
+    if ss > se || se > buf.len() {
+        return invalid();
+    }
+    let sd: Result<ScopeView, WireError> = kasumi_proto::decode_scope(&buf, ss, se, false);
+    let scope: ScopeView = match sd {
+        Ok(x) => x,
+        Err(_) => {
+            return invalid();
+        }
+    };
+    if !same_range(&buf, scope.tenant.value.start, scope.tenant.value.end, &tenant, 0, tenant.len())
+        || !same_range(&buf, scope.incarnation.value.start, scope.incarnation.value.end, &incarnation, 0, incarnation.len())
+        || !same_range(&buf, scope.principal.value.start, scope.principal.value.end, &principal, 0, principal.len())
+    {
+        // RECEIPT_FOR_OTHER_SCOPE
+        return invalid();
+    }
+    if !same_range(&buf, ds, de, &digest, 0, digest.len()) {
+        // RECEIPT_FOR_OTHER_INPUT
+        return invalid();
+    }
+    let os: usize = v.outcome_span.start;
+    let oe: usize = v.outcome_span.end;
+    if os > oe || oe > buf.len() {
+        return invalid();
+    }
+    if v.outcome == kasumi_proto::OUTCOME_COMMITTED {
+        if targets.len() == 0 {
+            // "committed mutation has no targets"
+            return invalid();
+        }
+        let w: Answer = check_write_receipt(&buf, os, oe, &targets);
+        if !w.ok || w.count != target_count(&targets) {
+            return invalid();
+        }
+        return done(w.revision, w.count, start, end);
+    }
+    let rd: Result<DatabaseErrorView, WireError> = kasumi_proto::decode_database_error(&buf, os, oe, false);
+    let rej: DatabaseErrorView = match rd {
+        Ok(x) => x,
+        Err(_) => {
+            return invalid();
+        }
+    };
+    let cs: usize = rej.code.value.start;
+    let ce: usize = rej.code.value.end;
+    if cs > ce || ce > buf.len() {
+        return invalid();
+    }
+    let code: u8 = error_code(&buf[cs..ce]);
+    if code == 0 {
+        return invalid();
+    }
+    let mut a: Answer = done(0, 0, start, end);
+    a.db = code;
+    a
+}
+
+/// A required JSON string member `key` of `object` decoded into a new vector.
+fn json_text(data: &[u8], object: json_scan::Span, key: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let at: Result<json_scan::Span, json_scan::JsonError> = json_read::required(&data, object, &key);
+    let s: json_scan::Span = match at {
+        Ok(s) => s,
+        Err(_) => {
+            return None;
+        }
+    };
+    if json_read::kind(&data, s) != json_read::KIND_STRING {
+        return None;
+    }
+    let mut v: Vec<u8> = vec_new();
+    let got: Result<usize, json_scan::JsonError> = json_read::string_vec(&data, s, &mut v);
+    match got {
+        Ok(_) => Some(v),
+        Err(_) => None,
+    }
+}
+
+/// A required JSON `u64` member `key` of `object`.
+fn json_u64(data: &[u8], object: json_scan::Span, key: &[u8]) -> Option<u64> {
+    let at: Result<json_scan::Span, json_scan::JsonError> = json_read::required(&data, object, &key);
+    let s: json_scan::Span = match at {
+        Ok(s) => s,
+        Err(_) => {
+            return None;
+        }
+    };
+    let got: Result<u64, json_scan::JsonError> = json_read::u64_value(&data, s);
+    match got {
+        Ok(v) => Some(v),
+        Err(_) => None,
+    }
+}
+
+/// Whether the read set of the request contains the Snapshot assertion
+/// `{"kind":"snapshot","incarnation":inc,"policy_epoch":p,"schema_epoch":s}`.
+fn has_snapshot(request: &[u8], read_set: json_scan::Span, inc: &[u8], p: u64, s: u64) -> bool
+    uses alloc
+{
+    let mut cursor: usize = read_set.start;
+    while cursor < read_set.end
+        decreases read_set.end - cursor
+    {
+        let e: json_read::Entry = json_read::entry(&request, read_set, cursor);
+        if e.status != json_read::ENTRY_ITEM {
+            return false;
+        }
+        cursor = e.next;
+        let item: json_scan::Span = e.value;
+        if json_read::kind(&request, item) == json_read::KIND_OBJECT {
+            let kind_at: Result<json_scan::Span, json_scan::JsonError> = json_read::get(&request, item, b"kind");
+            let mut snapshot: bool = false;
+            match kind_at {
+                Ok(k) => {
+                    snapshot = json_read::string_equals(&request, k, b"snapshot");
+                }
+                Err(_) => {}
+            }
+            if snapshot {
+                let ri: Option<Vec<u8>> = json_text(&request, item, b"incarnation");
+                let rp: Option<u64> = json_u64(&request, item, b"policy_epoch");
+                let rs: Option<u64> = json_u64(&request, item, b"schema_epoch");
+                let mut hit: bool = false;
+                match ri {
+                    Some(t) => match rp {
+                        Some(pv) => match rs {
+                            Some(sv) => {
+                                hit = pv == p && sv == s && same_range(&t, 0, t.len(), &inc, 0, inc.len());
+                            }
+                            None => {}
+                        },
+                        None => {}
+                    },
+                    None => {}
+                }
+                if hit {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn check_admission(json: &[u8], request: &[u8], tenant: &[u8], digest: &[u8]) -> Answer {
+    if json.len() > 4096 {
+        // "mutation admission reply exceeds bound"
+        return invalid();
+    }
+    let parsed: Result<json_scan::Span, json_scan::JsonError> = json_scan::parse(&json, 128, 4096);
+    let root: json_scan::Span = match parsed {
+        Ok(s) => s,
+        Err(_) => {
+            return invalid();
+        }
+    };
+    if json_read::kind(&json, root) != json_read::KIND_OBJECT {
+        return invalid();
+    }
+    // deny_unknown_fields: exactly these six members, none repeated.
+    let checked: Result<u64, json_scan::JsonError> = json_read::check_object(&json, root,
+        b"tenant\x00incarnation\x00revision\x00policy_epoch\x00schema_epoch\x00batch_digest");
+    match checked {
+        Ok(bits) => {
+            if bits != 63 {
+                return invalid();
+            }
+        }
+        Err(_) => {
+            return invalid();
+        }
+    }
+    let at: Option<Vec<u8>> = json_text(&json, root, b"tenant");
+    let ai: Option<Vec<u8>> = json_text(&json, root, b"incarnation");
+    let ad: Option<Vec<u8>> = json_text(&json, root, b"batch_digest");
+    let ar: Option<u64> = json_u64(&json, root, b"revision");
+    let ap: Option<u64> = json_u64(&json, root, b"policy_epoch");
+    let as_: Option<u64> = json_u64(&json, root, b"schema_epoch");
+    let mut v: [u64; 3] = [0u64; 3];
+    match ar { Some(x) => { v[0] = x; } None => { return invalid(); } }
+    match ap { Some(x) => { v[1] = x; } None => { return invalid(); } }
+    match as_ { Some(x) => { v[2] = x; } None => { return invalid(); } }
+    let t: Vec<u8> = match at { Some(x) => x, None => { return invalid(); } };
+    let inc: Vec<u8> = match ai { Some(x) => x, None => { return invalid(); } };
+    let d: Vec<u8> = match ad { Some(x) => x, None => { return invalid(); } };
+    if v[1] == 0 || v[2] == 0 {
+        return invalid();
+    }
+    if !same_range(&t, 0, t.len(), &tenant, 0, tenant.len()) || !same_range(&d, 0, d.len(), &digest, 0, digest.len()) {
+        return invalid();
+    }
+    // The request: its expected incarnation and the batch's read set.
+    let rparsed: Result<json_scan::Span, json_scan::JsonError> = json_scan::parse(&request, 128, request.len());
+    let rroot: json_scan::Span = match rparsed {
+        Ok(s) => s,
+        Err(_) => {
+            return invalid();
+        }
+    };
+    let expected: Option<Vec<u8>> = json_text(&request, rroot, b"expected_incarnation");
+    let e: Vec<u8> = match expected { Some(x) => x, None => { return invalid(); } };
+    if !same_range(&inc, 0, inc.len(), &e, 0, e.len()) {
+        return invalid();
+    }
+    let batch_at: Result<json_scan::Span, json_scan::JsonError> = json_read::required(&request, rroot, b"batch");
+    let batch: json_scan::Span = match batch_at {
+        Ok(s) => s,
+        Err(_) => {
+            return invalid();
+        }
+    };
+    let rs_at: Result<json_scan::Span, json_scan::JsonError> = json_read::required(&request, batch, b"read_set");
+    let rs: json_scan::Span = match rs_at {
+        Ok(s) => s,
+        Err(_) => {
+            return invalid();
+        }
+    };
+    if json_read::kind(&request, rs) != json_read::KIND_ARRAY || !has_snapshot(&request, rs, &inc, v[1], v[2]) {
+        return invalid();
+    }
+    let mut a: Answer = done(v[0], 0, 0, 0);
+    a.policy_epoch = v[1];
+    a.schema_epoch = v[2];
+    a
+}

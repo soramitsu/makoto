@@ -11,9 +11,13 @@ use crate::integer::Operation;
 use makoto_core::{BinOp, IntTy};
 
 /// Emitted once, after the fixed 0.1 preludes, by every unit that stores a 128-bit integer.
+/// It declares one name, `mk_u128`. It once also declared `typedef __int128 mk_s128`, which
+/// no generated code used and which is the C name of the struct with Core type id 128
+/// (`layout.rs` names struct `N` `mk_s{N}`), so clang refused every unit with that struct
+/// and a 128-bit integer. A prelude name must stay outside the generated families
+/// (`mk_s{N}`, `mk_e{N}`, `mk_fn{N}`, …); the test below checks it.
 pub(crate) const PRELUDE: &str = r#"typedef unsigned __int128 mk_u128;
-typedef __int128 mk_s128;
-_Static_assert(sizeof(mk_u128) == 16 && sizeof(mk_s128) == 16, "128-bit integer widths");
+_Static_assert(sizeof(mk_u128) == 16 && sizeof(__int128) == 16, "128-bit integer widths");
 "#;
 
 /// Helpers in dependency order, each emitted only when the generated code names it (an
@@ -328,6 +332,20 @@ mod division_tests;
 
 #[cfg(test)]
 mod tests {
+    /// No identifier the prelude declares has the shape of a generated numbered name.
+    #[test]
+    fn prelude_names_stay_outside_the_generated_families() {
+        let families = ["mk_s", "mk_e", "mk_fn", "mk_const", "mk_task", "mk_table", "mk_a"];
+        for word in super::PRELUDE.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+            for family in families {
+                if let Some(rest) = word.strip_prefix(family) {
+                    assert!(!rest.starts_with(|c: char| c.is_ascii_digit()), "{word} is a {family}N name");
+                }
+            }
+        }
+        assert!(!super::PRELUDE.contains("mk_s128"));
+    }
+
     use super::*;
 
     #[test]

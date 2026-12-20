@@ -118,6 +118,7 @@ fn func(partial: bool, intrinsic: Option<Intrinsic>) -> Func {
         public: true,
         test: false,
         inline_always: false,
+        clear_registers: false,
         contract_cases: Vec::new(),
         params: vec![],
         ret: Ty::Unit,

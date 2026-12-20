@@ -1,0 +1,818 @@
+
+/// The largest header list this module will account for, whatever the caller asks.
+const LIST_CAP: usize = 16777216;
+
+pub fn new_table(limit: usize) -> Table {
+    let l = if limit <= TABLE_CAPACITY { limit } else { TABLE_CAPACITY };
+    Table {
+        data: [0u8; 4096],
+        start: [0u16; 128],
+        name_len: [0u16; 128],
+        value_len: [0u16; 128],
+        first: 0,
+        count: 0,
+        tail: 0,
+        used: 0,
+        size: 0,
+        max: l,
+        limit: l,
+    }
+}
+
+pub fn table_size(t: &Table) -> usize {
+    t.size
+}
+
+pub fn table_len(t: &Table) -> usize {
+    t.count
+}
+
+// ---------------------------------------------------------------------------------------
+// Primitives (RFC 7541 §5)
+
+/// The weight of continuation octet `k` (RFC 7541 §5.1): 128^k.
+fn weight(c: u64, k: usize) -> u64
+    requires c <= 127 && k <= 4
+    ensures result <= 127 * 268435456
+{
+    match k {
+        0 => c,
+        1 => c * 128,
+        2 => c * 16384,
+        3 => c * 2097152,
+        _ => c * 268435456,
+    }
+}
+
+/// The largest value of an N-bit prefix, 2^N - 1 (RFC 7541 §5.1).
+fn prefix_max(prefix: u32) -> u64
+    requires 1 <= prefix && prefix <= 8
+    ensures 1 <= result && result <= 255
+{
+    match prefix {
+        1 => 1,
+        2 => 3,
+        3 => 7,
+        4 => 15,
+        5 => 31,
+        6 => 63,
+        7 => 127,
+        _ => 255,
+    }
+}
+
+pub fn decode_int(buf: &[u8], at: usize, end: usize, prefix: u32) -> Int {
+    let bad = Int { ok: false, value: 0, next: 0 };
+    if at >= end {
+        return bad;
+    }
+    let m = prefix_max(prefix);
+    let mut value = (buf[at] as u64) % (m + 1);
+    if value < m {
+        return Int { ok: true, value: value, next: at + 1 };
+    }
+    let mut pos = at + 1;
+    let mut k: usize = 0;
+    while k < 5
+        invariant at < pos && pos <= end && pos == at + 1 + k
+        invariant value <= 4294967295 && k <= 5
+        decreases 5 - k
+    {
+        if pos >= end {
+            return bad;
+        }
+        let b = buf[pos] as u64;
+        value = value + weight(b % 128, k);
+        pos = pos + 1;
+        if b < 128 {
+            if value > 4294967295 {
+                return bad;
+            }
+            return Int { ok: true, value: value, next: pos };
+        }
+        if value > 4294967295 {
+            return bad;
+        }
+        k = k + 1;
+    }
+    bad
+}
+
+/// The number of octets `encode_int` needs for `value` with prefix maximum `m`.
+fn int_len(value: u64, m: u64) -> usize
+    requires 1 <= m && m <= 255 && value <= 4294967295
+    ensures 1 <= result && result <= 6
+    ensures value < m ==> result == 1
+    ensures value >= m ==> result >= 2
+{
+    if value < m {
+        return 1;
+    }
+    let mut v = value - m;
+    let mut n: usize = 1;
+    while v >= 128 && n < 5
+        invariant 1 <= n && n <= 5
+        decreases 5 - n
+    {
+        v = v / 128;
+        n = n + 1;
+    }
+    n + 1
+}
+
+pub fn encode_int(out: &mut [u8], at: usize, value: u64, prefix: u32, first: u8) -> usize {
+    let m = prefix_max(prefix);
+    let need = int_len(value, m);
+    if at > out.len() || out.len() - at < need {
+        return 0;
+    }
+    if value < m {
+        out[at] = first | (value as u8);
+        return 1;
+    }
+    out[at] = first | (m as u8);
+    let mut v = value - m;
+    let mut n: usize = 1;
+    while n < need - 1
+        invariant out.len() == old(out).len()
+        invariant 1 <= n && n <= need - 1
+        decreases need - n
+    {
+        out[at + n] = ((v % 128) + 128) as u8;
+        v = v / 128;
+        n = n + 1;
+    }
+    out[at + n] = (v % 128) as u8;
+    need
+}
+
+/// Copies `src[s..e)` to `out[p..)` when it fits before `lim`.
+fn copy_span(src: &[u8], s: usize, e: usize, out: &mut [u8], p: usize, lim: usize) -> bool
+    requires p <= lim && lim <= out.len()
+    ensures out.len() == old(out).len()
+    ensures result ==> s <= e && e <= src.len() && e - s <= lim - p
+{
+    if s > e || e > src.len() || e - s > lim - p {
+        return false;
+    }
+    let n = e - s;
+    for i in 0..n
+        invariant out.len() == old(out).len()
+    {
+        out[p + i] = src[s + i];
+    }
+    true
+}
+
+fn bad_str(code: u8) -> Str
+    requires code == MALFORMED || code == TOO_LARGE
+    ensures !result.ok && result.code == code
+{
+    Str { ok: false, code: code, len: 0, next: 0 }
+}
+
+pub fn decode_string(buf: &[u8], at: usize, end: usize, out: &mut [u8], oat: usize, lim: usize) -> Str {
+    if at >= end {
+        return bad_str(MALFORMED);
+    }
+    let huff = buf[at] >= 128;
+    let r = decode_int(&buf, at, end, 7);
+    if !r.ok {
+        return bad_str(MALFORMED);
+    }
+    if r.value > (end - r.next) as u64 {
+        return bad_str(MALFORMED);
+    }
+    let s = r.next;
+    let e = s + r.value as usize;
+    if huff {
+        let d = huffman::decode(&buf[s..e], &mut out, oat, lim);
+        match d {
+            Some(n) => {
+                return Str { ok: true, code: DECODED, len: n, next: e };
+            }
+            None => {
+                if (lim - oat) / 2 >= e - s {
+                    return bad_str(MALFORMED);
+                }
+                return bad_str(TOO_LARGE);
+            }
+        }
+    }
+    let copied = copy_span(&buf, s, e, &mut out, oat, lim);
+    if !copied {
+        return bad_str(TOO_LARGE);
+    }
+    Str { ok: true, code: DECODED, len: e - s, next: e }
+}
+
+// ---------------------------------------------------------------------------------------
+// Field lists
+
+pub fn field_at(list: &[u8], at: usize, end: usize) -> Field {
+    let bad = Field { ok: false, name: 0, name_len: 0, value: 0, value_len: 0, next: 0 };
+    if at > end || end - at < 4 {
+        return bad;
+    }
+    let nl = (list[at] as usize) * 256 + list[at + 1] as usize;
+    let vl = (list[at + 2] as usize) * 256 + list[at + 3] as usize;
+    let name = at + 4;
+    if nl > end - name {
+        return bad;
+    }
+    let value = name + nl;
+    if vl > end - value {
+        return bad;
+    }
+    Field { ok: true, name: name, name_len: nl, value: value, value_len: vl, next: value + vl }
+}
+
+/// Writes the four length octets of a field at `p`.
+fn put_lengths(out: &mut [u8], p: usize, nl: usize, vl: usize)
+    requires p <= out.len() && out.len() - p >= 4 && nl <= 65535 && vl <= 65535
+    ensures out.len() == old(out).len()
+{
+    out[p] = (nl / 256) as u8;
+    out[p + 1] = (nl % 256) as u8;
+    out[p + 2] = (vl / 256) as u8;
+    out[p + 3] = (vl % 256) as u8;
+}
+
+pub fn put_field(list: &mut [u8], at: usize, name: &[u8], value: &[u8]) -> usize {
+    let nl = name.len();
+    let vl = value.len();
+    if nl > 65535 || vl > 65535 || at > list.len() || list.len() - at < 4 + nl + vl {
+        return 0;
+    }
+    put_lengths(&mut list, at, nl, vl);
+    let lim = list.len();
+    let a = copy_span(&name, 0, nl, &mut list, at + 4, lim);
+    let b = copy_span(&value, 0, vl, &mut list, at + 4 + nl, lim);
+    4 + nl + vl
+}
+
+// ---------------------------------------------------------------------------------------
+// The dynamic table (RFC 7541 §2.3.2 and §4)
+
+/// `a - b`, or zero when `b > a`.
+fn sat_sub(a: usize, b: usize) -> usize
+    ensures result <= a
+{
+    if a >= b { a - b } else { 0 }
+}
+
+/// Drops the oldest entry.
+fn evict(t: &mut Table)
+    requires ring_ok(t) && t.count > 0
+    ensures ring_ok(t) && t.count == old(t).count - 1 && t.size <= old(t).size
+    ensures t.max == old(t).max && t.limit == old(t).limit
+{
+    let slot = t.first;
+    let len = t.name_len[slot] as usize + t.value_len[slot] as usize;
+    t.first = (slot + 1) % 128;
+    t.count = t.count - 1;
+    t.used = sat_sub(t.used, len);
+    t.size = sat_sub(t.size, len + 32);
+}
+
+/// Empties the table, keeping its maximum and limit.
+fn clear(t: &mut Table)
+    requires ring_ok(t)
+    ensures table_ok(t) && t.count == 0 && t.max == old(t).max && t.limit == old(t).limit
+{
+    t.first = 0;
+    t.count = 0;
+    t.tail = 0;
+    t.used = 0;
+    t.size = 0;
+}
+
+/// Evicts entries until `extra` more octets fit within the maximum size.
+fn make_room(t: &mut Table, extra: usize)
+    requires ring_ok(t) && extra <= 4136
+    ensures ring_ok(t) && t.max == old(t).max && t.limit == old(t).limit
+    ensures t.count == 0 || t.size + extra <= t.max
+    ensures t.count == 0 ==> t.size == 0 && t.used == 0
+{
+    while t.count > 0 && t.size + extra > t.max
+        invariant ring_ok(t) && t.max == old(t).max && t.limit == old(t).limit
+        decreases t.count
+    {
+        evict(&mut t);
+    }
+    if t.count == 0 {
+        t.size = 0;
+        t.used = 0;
+        return;
+    }
+    if t.size + extra > t.max {
+        clear(&mut t);
+    }
+}
+
+/// Applies a dynamic table size update (RFC 7541 §6.3). Refused above the limit.
+fn resize(t: &mut Table, m: u64) -> bool
+    requires table_ok(t)
+    ensures table_ok(t) && t.limit == old(t).limit
+{
+    if m > t.limit as u64 {
+        return false;
+    }
+    t.max = m as usize;
+    make_room(&mut t, 0);
+    if t.size > t.max {
+        clear(&mut t);
+    }
+    true
+}
+
+/// Adds the entry `src[ns..ns+nl): src[vs..vs+vl)` (RFC 7541 §4.4). An entry larger than
+/// the maximum size empties the table and is not added.
+fn insert(t: &mut Table, src: &[u8], ns: usize, nl: usize, vs: usize, vl: usize)
+    requires table_ok(t)
+    ensures table_ok(t) && t.limit == old(t).limit
+{
+    if nl > 4096 || vl > 4096 || ns > src.len() || src.len() - ns < nl || vs > src.len()
+        || src.len() - vs < vl {
+        clear(&mut t);
+        return;
+    }
+    let need = nl + vl + 32;
+    if need > t.max {
+        clear(&mut t);
+        return;
+    }
+    make_room(&mut t, need);
+    if t.size + need > t.max || t.count >= 128 || t.used + nl + vl > 4096 {
+        clear(&mut t);
+        return;
+    }
+    let slot = (t.first + t.count) % 128;
+    let tail = t.tail;
+    t.start[slot] = tail as u16;
+    t.name_len[slot] = nl as u16;
+    t.value_len[slot] = vl as u16;
+    for i in 0..nl
+        invariant ring_ok(t) && t.limit == old(t).limit && tail < 4096
+        invariant t.size + need <= t.max && t.count < 128 && t.used + nl + vl <= 4096
+    {
+        t.data[(tail + i) % 4096] = src[ns + i];
+    }
+    for i in 0..vl
+        invariant ring_ok(t) && t.limit == old(t).limit && tail < 4096
+        invariant t.size + need <= t.max && t.count < 128 && t.used + nl + vl <= 4096
+    {
+        t.data[(tail + nl + i) % 4096] = src[vs + i];
+    }
+    t.tail = (tail + nl + vl) % 4096;
+    t.count = t.count + 1;
+    t.used = t.used + nl + vl;
+    t.size = t.size + need;
+}
+
+/// The lengths of an entry copied out of a table.
+#[derive(Copy)]
+struct Copied {
+    code: u8,
+    name_len: usize,
+    value_len: usize,
+}
+
+fn copy_failed(code: u8) -> Copied
+    ensures result.code == code
+{
+    Copied { code: code, name_len: 0, value_len: 0 }
+}
+
+/// Copies static entry `i` (1..=61): its name, and its value when `with_value`.
+fn copy_static(i: usize, with_value: bool, out: &mut [u8], p: usize, lim: usize) -> Copied
+    requires p <= lim && lim <= out.len() && 1 <= i && i <= 61
+    ensures out.len() == old(out).len()
+    ensures result.code == DECODED ==> result.name_len + result.value_len <= lim - p
+{
+    let ns = NAME_OFF[i - 1] as usize;
+    let ne = NAME_OFF[i] as usize;
+    let a = copy_span(&NAMES, ns, ne, &mut out, p, lim);
+    if !a {
+        return copy_failed(TOO_LARGE);
+    }
+    let nl = ne - ns;
+    if !with_value {
+        return Copied { code: DECODED, name_len: nl, value_len: 0 };
+    }
+    let vs = VALUE_OFF[i - 1] as usize;
+    let ve = VALUE_OFF[i] as usize;
+    let b = copy_span(&VALUES, vs, ve, &mut out, p + nl, lim);
+    if !b {
+        return copy_failed(TOO_LARGE);
+    }
+    Copied { code: DECODED, name_len: nl, value_len: ve - vs }
+}
+
+/// Copies `n` octets of the data ring from `from` to `out[p..)`.
+fn copy_ring(t: &Table, from: usize, n: usize, out: &mut [u8], p: usize, lim: usize) -> bool
+    requires p <= lim && lim <= out.len()
+    ensures out.len() == old(out).len()
+    ensures result ==> n <= lim - p
+{
+    if n > lim - p {
+        return false;
+    }
+    for i in 0..n
+        invariant out.len() == old(out).len()
+    {
+        out[p + i] = t.data[(from % 4096 + i % 4096) % 4096];
+    }
+    true
+}
+
+/// Copies dynamic entry `d` (1 is the newest): its name, and its value when `with_value`.
+fn copy_dynamic(t: &Table, d: u64, with_value: bool, out: &mut [u8], p: usize, lim: usize) -> Copied
+    requires ring_ok(t) && p <= lim && lim <= out.len()
+    ensures out.len() == old(out).len()
+    ensures result.code == DECODED ==> result.name_len + result.value_len <= lim - p
+{
+    if d == 0 || d > t.count as u64 {
+        return copy_failed(MALFORMED);
+    }
+    let k = t.count - d as usize;
+    let slot = (t.first + k) % 128;
+    let from = t.start[slot] as usize;
+    let nl = t.name_len[slot] as usize;
+    let vl = t.value_len[slot] as usize;
+    let a = copy_ring(&t, from, nl, &mut out, p, lim);
+    if !a {
+        return copy_failed(TOO_LARGE);
+    }
+    if !with_value {
+        return Copied { code: DECODED, name_len: nl, value_len: 0 };
+    }
+    let b = copy_ring(&t, from + nl, vl, &mut out, p + nl, lim);
+    if !b {
+        return copy_failed(TOO_LARGE);
+    }
+    Copied { code: DECODED, name_len: nl, value_len: vl }
+}
+
+/// Copies the entry at HPACK index `index` (static first, then dynamic).
+fn copy_entry(t: &Table, index: u64, with_value: bool, out: &mut [u8], p: usize, lim: usize) -> Copied
+    requires ring_ok(t) && p <= lim && lim <= out.len()
+    ensures out.len() == old(out).len()
+    ensures result.code == DECODED ==> result.name_len + result.value_len <= lim - p
+{
+    if index == 0 {
+        return copy_failed(MALFORMED);
+    }
+    if index <= STATIC_LEN {
+        return copy_static(index as usize, with_value, &mut out, p, lim);
+    }
+    copy_dynamic(&t, index - STATIC_LEN, with_value, &mut out, p, lim)
+}
+
+pub fn table_entry(t: &Table, d: u64, out: &mut [u8], at: usize) -> usize {
+    if at > out.len() || out.len() - at < 4 || d == 0 || d > t.count as u64 {
+        return 0;
+    }
+    let lim = out.len();
+    let c = copy_dynamic(&t, d, true, &mut out, at + 4, lim);
+    if c.code != DECODED || c.name_len > 65535 || c.value_len > 65535 {
+        return 0;
+    }
+    put_lengths(&mut out, at, c.name_len, c.value_len);
+    4 + c.name_len + c.value_len
+}
+
+// ---------------------------------------------------------------------------------------
+// The decoder (RFC 7541 §6)
+
+/// The result of decoding one field representation.
+#[derive(Copy)]
+struct Step {
+    code: u8,
+    next: usize,
+    out: usize,
+    size: usize,
+}
+
+fn step_failed(code: u8) -> Step
+    ensures result.code == code
+{
+    Step { code: code, next: 0, out: 0, size: 0 }
+}
+
+/// Decodes the field representation at `pos` (indexed or literal) into a field list
+/// entry at `out[p..lim)`, adding it to the table for incremental indexing.
+fn field(t: &mut Table, block: &[u8], pos: usize, out: &mut [u8], p: usize, lim: usize) -> Step
+    requires table_ok(t) && pos < block.len() && p <= lim && lim <= out.len()
+    ensures table_ok(t) && t.limit == old(t).limit
+    ensures out.len() == old(out).len()
+    ensures result.code == DECODED
+        ==> pos < result.next && result.next <= block.len() && p <= result.out
+            && result.out <= lim && result.size <= 131102
+{
+    let b = block[pos];
+    if lim - p < 4 {
+        return step_failed(TOO_LARGE);
+    }
+    let np = p + 4;
+    if b >= 128 {
+        let r = decode_int(&block, pos, block.len(), 7);
+        if !r.ok {
+            return step_failed(MALFORMED);
+        }
+        let c = copy_entry(&t, r.value, true, &mut out, np, lim);
+        if c.code != DECODED {
+            return step_failed(c.code);
+        }
+        if c.name_len > 65535 || c.value_len > 65535 {
+            return step_failed(TOO_LARGE);
+        }
+        put_lengths(&mut out, p, c.name_len, c.value_len);
+        return Step {
+            code: DECODED,
+            next: r.next,
+            out: np + c.name_len + c.value_len,
+            size: c.name_len + c.value_len + 32,
+        };
+    }
+    let incremental = b >= 64;
+    let prefix: u32 = if incremental { 6 } else { 4 };
+    let r = decode_int(&block, pos, block.len(), prefix);
+    if !r.ok {
+        return step_failed(MALFORMED);
+    }
+    let mut q = r.next;
+    let mut nl: usize = 0;
+    if r.value == 0 {
+        let s = decode_string(&block, q, block.len(), &mut out, np, lim);
+        if !s.ok {
+            return step_failed(s.code);
+        }
+        nl = s.len;
+        q = s.next;
+    } else {
+        let c = copy_entry(&t, r.value, false, &mut out, np, lim);
+        if c.code != DECODED {
+            return step_failed(c.code);
+        }
+        nl = c.name_len;
+    }
+    let vp = np + nl;
+    let v = decode_string(&block, q, block.len(), &mut out, vp, lim);
+    if !v.ok {
+        return step_failed(v.code);
+    }
+    let vl = v.len;
+    if nl > 65535 || vl > 65535 {
+        return step_failed(TOO_LARGE);
+    }
+    put_lengths(&mut out, p, nl, vl);
+    if incremental {
+        insert(&mut t, &out, np, nl, vp, vl);
+    }
+    Step { code: DECODED, next: v.next, out: vp + vl, size: nl + vl + 32 }
+}
+
+fn block_failed(code: u8) -> Block
+    requires code == MALFORMED || code == TOO_LARGE
+    ensures result.status == code
+{
+    Block { status: code, used: 0, count: 0 }
+}
+
+pub fn decode_block(t: &mut Table, block: &[u8], out: &mut [u8], at: usize, max_list: usize) -> Block {
+    if at > out.len() {
+        return block_failed(TOO_LARGE);
+    }
+    let cap = if max_list <= LIST_CAP { max_list } else { LIST_CAP };
+    let lim = out.len();
+    let mut pos: usize = 0;
+    let mut p = at;
+    let mut list: usize = 0;
+    let mut count: usize = 0;
+    let mut seen = false;
+    while pos < block.len()
+        invariant table_ok(t) && t.limit == old(t).limit
+        invariant out.len() == old(out).len() && lim == out.len()
+        invariant at <= p && p <= lim && list <= cap && count <= pos
+        decreases block.len() - pos
+    {
+        let b = block[pos];
+        if b >= 32 && b < 64 {
+            if seen {
+                return block_failed(MALFORMED);
+            }
+            let r = decode_int(&block, pos, block.len(), 5);
+            if !r.ok {
+                return block_failed(MALFORMED);
+            }
+            let resized = resize(&mut t, r.value);
+            if !resized {
+                return block_failed(MALFORMED);
+            }
+            pos = r.next;
+        } else {
+            let s = field(&mut t, &block, pos, &mut out, p, lim);
+            if s.code != DECODED {
+                if s.code == MALFORMED {
+                    return block_failed(MALFORMED);
+                }
+                return block_failed(TOO_LARGE);
+            }
+            if s.size > cap - list {
+                return block_failed(TOO_LARGE);
+            }
+            seen = true;
+            list = list + s.size;
+            count = count + 1;
+            pos = s.next;
+            p = s.out;
+        }
+    }
+    Block { status: DECODED, used: p - at, count: count }
+}
+
+// ---------------------------------------------------------------------------------------
+// The encoder: static-table references and literals without indexing (RFC 7541 §6.1,
+// §6.2.2). It never adds to the peer's dynamic table.
+
+/// `list[a..a+n)` equals the constant span `src[s..e)`.
+fn same_span(list: &[u8], a: usize, n: usize, src: &[u8], s: usize, e: usize) -> bool {
+    if s > e || e > src.len() || e - s != n || a > list.len() || list.len() - a < n {
+        return false;
+    }
+    for i in 0..n {
+        if list[a + i] != src[s + i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// The static entries matching a field: `full` with the same name and value, `named` with
+/// the same name, zero when none.
+#[derive(Copy)]
+struct Match {
+    full: u64,
+    named: u64,
+}
+
+fn find_static(list: &[u8], f: Field) -> Match
+    ensures result.full <= 61 && result.named <= 61
+{
+    let mut full: u64 = 0;
+    let mut named: u64 = 0;
+    for i in 1..62usize
+        invariant full <= 61 && named <= 61
+    {
+        let ns = NAME_OFF[i - 1] as usize;
+        let ne = NAME_OFF[i] as usize;
+        if same_span(&list, f.name, f.name_len, &NAMES, ns, ne) {
+            if named == 0 {
+                named = i as u64;
+            }
+            let vs = VALUE_OFF[i - 1] as usize;
+            let ve = VALUE_OFF[i] as usize;
+            if full == 0 && same_span(&list, f.value, f.value_len, &VALUES, vs, ve) {
+                full = i as u64;
+            }
+        }
+    }
+    Match { full: full, named: named }
+}
+
+/// Encodes the string literal `list[a..a+n)` at `out[p..)`, Huffman coded when `huffman`
+/// is set and that is shorter. Returns the octets written or zero.
+fn encode_string(list: &[u8], a: usize, n: usize, out: &mut [u8], p: usize, huffman: bool) -> usize
+    ensures out.len() == old(out).len()
+    ensures result > 0 ==> p + result <= out.len()
+{
+    if a > list.len() || list.len() - a < n || n > 4294967295 || n > 16777216 {
+        return 0;
+    }
+    let e = a + n;
+    if huffman && n > 0 {
+        let h = huffman::encoded_len(&list[a..e]);
+        if h > 0 && h < n {
+            let k = encode_int(&mut out, p, h as u64, 7, 128);
+            if k == 0 {
+                return 0;
+            }
+            let w = huffman::encode(&list[a..e], &mut out, p + k);
+            if w == 0 {
+                return 0;
+            }
+            return k + w;
+        }
+    }
+    let k = encode_int(&mut out, p, n as u64, 7, 0);
+    if k == 0 {
+        return 0;
+    }
+    let lim = out.len();
+    if p + k > lim {
+        return 0;
+    }
+    let copied = copy_span(&list, a, e, &mut out, p + k, lim);
+    if !copied {
+        return 0;
+    }
+    k + n
+}
+
+/// Encodes one field of a field list.
+fn encode_field(list: &[u8], f: Field, out: &mut [u8], p: usize, huffman: bool) -> usize
+    ensures out.len() == old(out).len()
+    ensures result > 0 ==> p + result <= out.len()
+{
+    let m = find_static(&list, f);
+    if m.full > 0 {
+        return encode_int(&mut out, p, m.full, 7, 128);
+    }
+    let mut k: usize = 0;
+    if m.named > 0 {
+        k = encode_int(&mut out, p, m.named, 4, 0);
+        if k == 0 {
+            return 0;
+        }
+    } else {
+        let a = encode_int(&mut out, p, 0, 4, 0);
+        if a == 0 {
+            return 0;
+        }
+        if p + a > out.len() {
+            return 0;
+        }
+        let b = encode_string(&list, f.name, f.name_len, &mut out, p + a, huffman);
+        if b == 0 {
+            return 0;
+        }
+        k = a + b;
+    }
+    if p > out.len() || k > out.len() - p {
+        return 0;
+    }
+    let v = encode_string(&list, f.value, f.value_len, &mut out, p + k, huffman);
+    if v == 0 {
+        return 0;
+    }
+    k + v
+}
+
+pub fn encode_block(
+    list: &[u8],
+    start: usize,
+    end: usize,
+    out: &mut [u8],
+    at: usize,
+    huffman: bool,
+    zero_table: bool,
+) -> usize {
+    if at > out.len() {
+        return 0;
+    }
+    let mut w: usize = 0;
+    if zero_table {
+        w = encode_int(&mut out, at, 0, 5, 32);
+        if w == 0 {
+            return 0;
+        }
+    }
+    let mut pos = start;
+    while pos < end
+        invariant out.len() == old(out).len() && at + w <= out.len()
+        invariant start <= pos && pos <= end
+        decreases end - pos
+    {
+        let f = field_at(&list, pos, end);
+        if !f.ok {
+            return 0;
+        }
+        let n = encode_field(&list, f, &mut out, at + w, huffman);
+        if n == 0 {
+            return 0;
+        }
+        w = w + n;
+        pos = f.next;
+    }
+    w
+}
+
+// BEGIN GENERATED TABLES (conformance/gen_tables.py)
+/// The static table (RFC 7541 Appendix A): entry i spans NAME_OFF[i-1]..NAME_OFF[i] of
+/// NAMES and VALUE_OFF[i-1]..VALUE_OFF[i] of VALUES.
+const NAMES: [u8; 622] = b":authority:method:method:path:path:scheme:scheme:status:status:status:status:status:status:statusaccept-charsetaccept-encodingaccept-languageaccept-rangesacceptaccess-control-allow-originageallowauthorizationcache-controlcontent-dispositioncontent-encodingcontent-languagecontent-lengthcontent-locationcontent-rangecontent-typecookiedateetagexpectexpiresfromhostif-matchif-modified-sinceif-none-matchif-rangeif-unmodified-sincelast-modifiedlinklocationmax-forwardsproxy-authenticateproxy-authorizationrangerefererrefreshretry-afterserverset-cookiestrict-transport-securitytransfer-encodinguser-agentvaryviawww-authenticate";
+const VALUES: [u8; 62] = b"GETPOST//index.htmlhttphttps200204206304400404500gzip, deflate";
+const NAME_OFF: [u16; 62] = [
+    0, 10, 17, 24, 29, 34, 41, 48, 55, 62, 69, 76, 83, 90, 97, 111,
+    126, 141, 154, 160, 187, 190, 195, 208, 221, 240, 256, 272, 286, 302, 315, 327,
+    333, 337, 341, 347, 354, 358, 362, 370, 387, 400, 408, 427, 440, 444, 452, 464,
+    482, 501, 506, 513, 520, 531, 537, 547, 572, 589, 599, 603, 606, 622,
+];
+const VALUE_OFF: [u16; 62] = [
+    0, 0, 3, 7, 8, 19, 23, 28, 31, 34, 37, 40, 43, 46, 49, 49,
+    62, 62, 62, 62, 62, 62, 62, 62, 62, 62, 62, 62, 62, 62, 62, 62,
+    62, 62, 62, 62, 62, 62, 62, 62, 62, 62, 62, 62, 62, 62, 62, 62,
+    62, 62, 62, 62, 62, 62, 62, 62, 62, 62, 62, 62, 62, 62,
+];
+// END GENERATED TABLES

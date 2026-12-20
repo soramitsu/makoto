@@ -1,0 +1,133 @@
+// What the synchronisation types share: the error a wait ends with, and the
+// FIFO of parked tasks that semaphores, channels and join sets hand turns to.
+//
+// A waiter enqueues itself under the owner's lock, parks, and on every wake
+// looks at its own entry again under the lock. A releaser grants entries in
+// FIFO order under the lock, and wakes the granted tasks one at a time after
+// unlocking (a lock body may only allocate, E0702). A wake can therefore
+// arrive late or twice; every wait loop re-reads its entry, so a stray wake
+// costs one lock round and nothing else.
+
+/// Why a wait or a hand-off ended without its value. `status` is the
+/// `task_park` result for `TIMEOUT` and `CANCELLED`, and zero otherwise.
+pub struct WaitError {
+    pub kind: u8,
+    pub status: i64,
+}
+
+/// The other side is gone: the semaphore, channel or set was closed, every
+/// sender closed, or the receiver closed.
+pub const CLOSED: u8 = 1;
+/// The deadline passed first.
+pub const TIMEOUT: u8 = 2;
+/// The waiting task was cancelled (`task_cancel`).
+pub const CANCELLED: u8 = 3;
+/// An allocation failed; nothing changed.
+pub const NO_MEMORY: u8 = 4;
+/// A request that can never succeed: more permits than the bound, a zero
+/// capacity, a second sender of a one-shot cell, a second joiner.
+pub const INVALID: u8 = 5;
+/// `try_` operation: no room now.
+pub const FULL: u8 = 6;
+/// `try_` operation: nothing to take now.
+pub const EMPTY: u8 = 7;
+
+/// Entry states.
+pub const WAITING: u64 = 0;
+/// Granted; the task has not been woken yet.
+pub const GRANTED: u64 = 1;
+/// Granted and woken.
+pub const WOKEN: u64 = 2;
+/// Woken without a grant because the owner closed.
+pub const RELEASED: u64 = 3;
+/// `Waiters::state` of a ticket that is not queued.
+pub const ABSENT: u64 = 4;
+
+/// The waiting tasks in arrival order: four words per entry (ticket, task,
+/// want, state). Tickets are issued in increasing order and never reused.
+pub struct Waiters {
+    words: Vec<u64>,
+    next_ticket: u64,
+    size: u64,
+}
+
+/// A task to wake, from `Waiters::next_to_wake`.
+pub struct Wake {
+    pub ok: bool,
+    pub task: u64,
+}
+
+/// How a failed `task_park` ends a wait: `TIMEOUT` once the clock reading
+/// `now` has reached the deadline, `CANCELLED` before it.
+pub fn gave_up(parked: i64, now: u64, deadline_ms: u64) -> WaitError
+    requires -4095 <= parked && parked <= -1
+    ensures result.status == parked
+    ensures result.kind == TIMEOUT || result.kind == CANCELLED
+    ensures now >= deadline_ms ==> result.kind == TIMEOUT
+    ensures now < deadline_ms ==> result.kind == CANCELLED;
+
+example gave_up(-60, 10, 10) admits WaitError { kind: TIMEOUT, status: -60 };
+example gave_up(-60, 9, 10) forbids WaitError { kind: TIMEOUT, status: -60 };
+
+/// An error that carries no host status.
+pub fn fail(kind: u8) -> WaitError
+    ensures result.kind == kind && result.status == 0;
+
+example fail(CLOSED) admits WaitError { kind: CLOSED, status: 0 };
+example fail(CLOSED) forbids WaitError { kind: FULL, status: 0 };
+
+impl Waiters {
+    pub fn empty() -> Waiters
+        ensures result.next_ticket == 0 && result.size == 0
+        ensures result.words.len() == 0;
+
+    /// Queue `task` wanting `want` units. `None` when the entry could not be
+    /// allocated (nothing changed).
+    pub fn enqueue(&mut self, task: u64, want: u64) -> Option<u64>
+        uses alloc
+        ensures match result { Some(t) => t == old(self).next_ticket, None => true };
+
+    /// The state of `ticket`'s entry, or `ABSENT`.
+    pub fn state(&self, ticket: u64) -> u64
+        ensures result <= ABSENT;
+
+    /// Remove `ticket`'s entry; its state before removal, or `ABSENT`.
+    pub fn leave(&mut self, ticket: u64) -> u64
+        ensures result <= ABSENT;
+
+    /// Whether some entry is still `WAITING`.
+    pub fn any_waiting(&self) -> bool
+        ensures self.words.len() < 4 ==> !result;
+
+    /// Grant waiting entries in arrival order while their wants fit in
+    /// `room`, stopping at the first that does not (strict FIFO: a large
+    /// request is not overtaken). Returns the units granted.
+    pub fn grant(&mut self, room: u64) -> u64
+        ensures result <= room;
+
+    /// Pick the first granted entry not yet woken and mark it woken; when
+    /// `closing`, also the first waiting entry, marked released.
+    pub fn next_to_wake(&mut self, closing: bool) -> Wake
+        ensures result.ok || result.task == 0;
+
+    /// Number of queued entries.
+    pub fn count(&self) -> u64
+        ensures result == self.size;
+}
+
+example Waiters::empty() admits Waiters { words: [], next_ticket: 0, size: 0 };
+example Waiters::empty() forbids Waiters { words: [], next_ticket: 1, size: 0 };
+example Waiters::enqueue(Waiters { words: [], next_ticket: 3, size: 0 } => Waiters { words: [3, 9, 1, 0], next_ticket: 4, size: 1 }, 9, 1) admits Some(3);
+example Waiters::enqueue(Waiters { words: [], next_ticket: 3, size: 0 } => Waiters { words: [3, 9, 1, 0], next_ticket: 4, size: 1 }, 9, 1) forbids Some(4);
+example Waiters::state(Waiters { words: [3, 9, 1, 2], next_ticket: 4, size: 1 }, 3) admits 2;
+example Waiters::state(Waiters { words: [3, 9, 1, 2], next_ticket: 4, size: 1 }, 3) forbids 5;
+example Waiters::leave(Waiters { words: [3, 9, 1, 1], next_ticket: 4, size: 1 } => Waiters { words: [], next_ticket: 4, size: 0 }, 3) admits 1;
+example Waiters::leave(Waiters { words: [3, 9, 1, 1], next_ticket: 4, size: 1 } => Waiters { words: [], next_ticket: 4, size: 0 }, 3) forbids 7;
+example Waiters::any_waiting(Waiters { words: [], next_ticket: 0, size: 0 }) admits false;
+example Waiters::any_waiting(Waiters { words: [], next_ticket: 0, size: 0 }) forbids true;
+example Waiters::grant(Waiters { words: [3, 9, 2, 0, 4, 8, 2, 0], next_ticket: 5, size: 2 } => Waiters { words: [3, 9, 2, 1, 4, 8, 2, 0], next_ticket: 5, size: 2 }, 3) admits 2;
+example Waiters::grant(Waiters { words: [3, 9, 2, 0, 4, 8, 2, 0], next_ticket: 5, size: 2 } => Waiters { words: [3, 9, 2, 1, 4, 8, 2, 0], next_ticket: 5, size: 2 }, 3) forbids 4;
+example Waiters::next_to_wake(Waiters { words: [], next_ticket: 0, size: 0 } => Waiters { words: [], next_ticket: 0, size: 0 }, true) admits Wake { ok: false, task: 0 };
+example Waiters::next_to_wake(Waiters { words: [], next_ticket: 0, size: 0 } => Waiters { words: [], next_ticket: 0, size: 0 }, true) forbids Wake { ok: false, task: 5 };
+example Waiters::count(Waiters { words: [], next_ticket: 0, size: 0 }) admits 0;
+example Waiters::count(Waiters { words: [], next_ticket: 0, size: 0 }) forbids 1;

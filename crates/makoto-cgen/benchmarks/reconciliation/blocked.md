@@ -115,6 +115,40 @@ remain in the analysis. The per-block 95% intervals excluded parity in
 70/144 elapsed comparisons and 144/144 CPU comparisons. These figures
 describe this machine, workload and implementation of each algorithm.
 
+## Guarded replay follow-up on 2026-12-20
+
+After the guarded Sail capture finished, two fresh builds and a repeat
+on the same Apple M1 Ultra passed the same 120-pair gates. The clocks
+include the measured application code only. The offline proof and Sail
+tools run separately. The optimized safe Rust reference and the Makoto
+NEON specialization were unchanged.
+
+| Study | Both clocks and orders | Elapsed wins | Median elapsed | Median CPU |
+| --- | ---: | ---: | ---: | ---: |
+| Fresh builds | 36/36 | 4,319/4,320 | 1.929× | 1.928× |
+| Same binaries repeated | 36/36 | 4,313/4,320 | 1.907× | 1.906× |
+
+Across these 72 blocks the median speedups were 1.921× elapsed and
+1.920× CPU. The smallest order-balanced elapsed estimate was 1.267×.
+The 95% intervals excluded parity for all 72 blocks on each clock.
+Only four pairs recorded elapsed time greater than twice CPU time for
+either participant. All 8,640 pairs remain in the calculation. The
+machine was less contended than in the preceding replication.
+
+| Workload | Blocks passed | Elapsed wins | Median elapsed |
+| --- | ---: | ---: | ---: |
+| Retail | 8/8 | 959/960 | 1.925× |
+| Late mismatch | 8/8 | 958/960 | 1.926× |
+| Chain, first | 8/8 | 960/960 | 1.903× |
+| Chain, repeat | 8/8 | 958/960 | 1.893× |
+
+The [guarded capture](../../../../formal/native/reconciliation/grouped-arm64.md#guarded-instruction-replay)
+checks the original linked retail image. The measured links have their
+own identities. The comparison includes section and fixup checks against
+the original links. To replay these timings, use the final two commands
+below with `$e/niuepay-machine/retail-steps/measure` as the trial path.
+The two new studies appear as `fresh` and `fresh_repeat` in the comparison.
+
 ## Reproduction
 
 Use the [same environment](../../../../formal/native/reconciliation/grouped-arm64.md#reproduction)

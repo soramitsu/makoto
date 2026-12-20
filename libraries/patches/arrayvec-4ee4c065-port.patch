@@ -1,0 +1,142 @@
+diff --git a/NOTES.md b/NOTES.md
+new file mode 100644
+index 0000000..cb6ddfa
+--- /dev/null
++++ b/NOTES.md
+@@ -0,0 +1,39 @@
++# arrayvec: native-check port notes
++
++Pin `4ee4c065`. Branch `fix/native-check`. First commit applies
++`../patches/arrayvec-4ee4c065-proofs.patch`. Cumulative diff:
++`../patches/arrayvec-4ee4c065-port.patch`.
++
++## Status
++
++Toolchain: `K=/Users/takemiyamakoto/soramitsudev/makoto/target/head-d5d61bd/kamotsu`.
++
++| Check | Command (from `libraries/`) | Result |
++|---|---|---|
++| proofs | `$K --package arrayvec check` | passed: 96 obligations (makoto-linear/3), 12 examples |
++| native | `$K --package arrayvec test --native` | 14 agree with the interpreter, 0 disagree, exit 0 |
++| 0.2 consumer | `libraries/base64/target/probe` | links and calls `new`, `try_push`, `pop` |
++
++At the pin, `check` failed on 3 test asserts (no loop invariant in
++`try_extend_from_slice`). The catalog patch fixes it; this lane added only
++these notes.
++
++## Public API (unchanged)
++
++`Vector` (private `count`, `capacity`), `new(capacity)`, `len`,
++`try_extend_from_slice(v, dst, src, start, count) -> bool`,
++`try_push(v, dst, byte) -> bool`, `pop(v, dst) -> Option<u8>`,
++`truncate(v, count)`. The caller owns the backing slice and passes the same
++one to every call; a refused operation leaves both the length and the
++destination bytes unchanged.
++
++## Missing compared with Rust arrayvec 0.7
++
++Generic element types, `ArrayString`, iterators, `insert`/`remove`/`drain`,
++and owning the storage inside the vector (the caller keeps it, because a
++generic record is specialised once per package in 0.2).
++
++## Conformance
++
++`conformance/` (from the pin) compares with Rust arrayvec; it needs an
++offline cargo build and was not run in this lane.
+diff --git a/src/arrayvec.mkt b/src/arrayvec.mkt
+index e3e4160..56dd5a4 100644
+--- a/src/arrayvec.mkt
++++ b/src/arrayvec.mkt
+@@ -13,6 +13,9 @@ pub fn try_extend_from_slice(v: &mut Vector, dst: &mut [u8], src: &[u8], start:
+     }
+     let mut i: usize = 0;
+     while i < count
++        invariant i <= count
++        invariant forall |j in 0..i| dst[v.count + j] == src[start + j]
++        invariant forall |j in 0..dst.len()| (j < v.count || v.count + i <= j) ==> dst[j] == old(dst)[j]
+         decreases count - i
+     {
+         dst[v.count + i] = src[start + i];
+@@ -23,9 +26,12 @@ pub fn try_extend_from_slice(v: &mut Vector, dst: &mut [u8], src: &[u8], start:
+ }
+ 
+ pub fn try_push(v: &mut Vector, dst: &mut [u8], byte: u8) -> bool {
+-    let element = [byte];
+-    let pushed = try_extend_from_slice(&mut v, &mut dst, &element, 0, 1);
+-    pushed
++    if v.count >= v.capacity || v.capacity > dst.len() {
++        return false;
++    }
++    dst[v.count] = byte;
++    v.count += 1;
++    true
+ }
+ 
+ pub fn pop(v: &mut Vector, dst: &[u8]) -> Option<u8> {
+diff --git a/src/arrayvec.spec.mkt b/src/arrayvec.spec.mkt
+index bd7147a..cb75862 100644
+--- a/src/arrayvec.spec.mkt
++++ b/src/arrayvec.spec.mkt
+@@ -5,13 +5,56 @@ pub struct Vector {
+     capacity: usize,
+ }
+ 
+-pub fn new(capacity: usize) -> Vector;
+-pub fn len(v: &Vector) -> usize;
++pub fn new(capacity: usize) -> Vector
++    ensures result.count == 0 && result.capacity == capacity;
++
++pub fn len(v: &Vector) -> usize
++    ensures result == v.count;
+ 
+ /// Extend from exactly the supplied initialized source range. A refusal leaves
+ /// both the destination storage and the vector length unchanged.
+-pub fn try_extend_from_slice(v: &mut Vector, dst: &mut [u8], src: &[u8], start: usize, count: usize) -> bool;
+-pub fn try_push(v: &mut Vector, dst: &mut [u8], byte: u8) -> bool;
+-pub fn pop(v: &mut Vector, dst: &[u8]) -> Option<u8>;
++pub fn try_extend_from_slice(v: &mut Vector, dst: &mut [u8], src: &[u8], start: usize, count: usize) -> bool
++    ensures result == (old(v).count as int + count <= old(v).capacity && old(v).capacity <= dst.len()
++        && start as int + count <= src.len())
++    ensures v.capacity == old(v).capacity
++    ensures result ==> v.count == old(v).count as int + count && v.count <= v.capacity
++    ensures !result ==> v == old(v) && dst == old(dst)
++    ensures result ==> forall |i in 0..count| dst[old(v).count + i] == src[start + i]
++    ensures forall |i in 0..dst.len()| (i < old(v).count || v.count <= i) ==> dst[i] == old(dst)[i];
++
++pub fn try_push(v: &mut Vector, dst: &mut [u8], byte: u8) -> bool
++    ensures result == (old(v).count < old(v).capacity && old(v).capacity <= dst.len())
++    ensures v.capacity == old(v).capacity
++    ensures result ==> v.count == old(v).count + 1 && v.count <= v.capacity
++    ensures !result ==> v == old(v) && dst == old(dst)
++    ensures result ==> dst[old(v).count] == byte
++    ensures forall |i in 0..dst.len()| (i < old(v).count || v.count <= i) ==> dst[i] == old(dst)[i];
++
++pub fn pop(v: &mut Vector, dst: &[u8]) -> Option<u8>
++    ensures match result {
++        Some(b) => v.count + 1 == old(v).count && old(v).count <= v.capacity
++            && v.capacity == old(v).capacity && v.capacity <= dst.len() && b == dst[v.count],
++        None => v == old(v) && (v.count == 0 || v.capacity > dst.len() || v.count > v.capacity),
++    };
++
+ /// Retain at most the first count bytes.
+-pub fn truncate(v: &mut Vector, count: usize);
++pub fn truncate(v: &mut Vector, count: usize)
++    ensures v.count == (if count < old(v).count { count } else { old(v).count })
++    ensures v.capacity == old(v).capacity;
++
++const EMPTY: Vector = Vector { count: 0, capacity: 2 };
++const ONE: Vector = Vector { count: 1, capacity: 2 };
++const FULL: Vector = Vector { count: 2, capacity: 2 };
++
++example new(2) == EMPTY;
++example new(2) != FULL;
++example len(ONE) == 1;
++example len(ONE) != 2;
++example try_extend_from_slice(ONE => FULL, b"A-" => b"AB", b"XB", 1, 1) == true;
++example try_extend_from_slice(ONE => ONE, b"A-" => b"A-", b"XB", 1, 2) != true;
++example try_push(EMPTY => ONE, b"--" => b"B-", 66) == true;
++example try_push(FULL => FULL, b"AB" => b"AB", 67) != true;
++example pop(FULL => ONE, b"AB") == Some(66);
++example pop(EMPTY => EMPTY, b"AB") != Some(65);
++example truncate(FULL => ONE, 1);
++example truncate(ONE => FULL, 2) != ();

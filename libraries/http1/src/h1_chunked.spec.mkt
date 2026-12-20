@@ -1,0 +1,107 @@
+// Incremental, in-place decoder for the chunked transfer coding (RFC 9112 §7.1).
+//
+// The caller keeps the encoded body in a buffer, appends bytes as they arrive and
+// calls `chunked_decode` with the new end. Decoded data is compacted to the front
+// of the same buffer: after each call `buf[0..st[C_WRITE])` is the body so far and
+// `st[C_READ]` is how many encoded bytes have been consumed. Because framing bytes are
+// removed, the write position never passes the read position. When the result is
+// 1 the message is complete and `buf[st[C_READ]..end)` belongs to the next message.
+//
+// Rules: chunk-size is 1*HEXDIG and must fit in usize (`E_CHUNK_OVERFLOW`);
+// optional whitespace and `;` extensions are skipped but must be field bytes; the
+// size line, extensions included, is at most `max_line` bytes; a chunk whose size
+// would take the body past `max_body` is refused before its data (`E_BODY_TOO_LARGE`);
+// chunk data must be followed by exactly CRLF; trailer fields must be
+// `token ":" field-bytes CRLF` and their bytes, excluding the final CRLF, are at
+// most `max_trailer`. Trailers are validated and discarded.
+//
+// Overhead bound (review F3, Go's CVE-2023-39326 rule): each chunk-size line may
+// spend 16 bytes plus twice its chunk's size; what a line spends beyond that is
+// carried to the next line, and a body whose carried excess passes
+// `CHUNK_OVERHEAD_SLACK` is refused with `E_CHUNK_LINE_TOO_LONG`. So chunk
+// extensions and leading zeros cost at most CHUNK_OVERHEAD_SLACK + 16 per chunk + 2
+// per data byte, and the wire bytes of a body are linear in its decoded bytes
+// rather than `max_line` times them. Between chunks the excess is kept in the
+// `C_TRAILER` slot; callers that rewrite only `C_READ` and `C_WRITE` keep it.
+
+use h1_bytes::TCHAR;
+use h1_bytes::FIELD_BYTE;
+use h1_bytes::HEX;
+
+/// Slots of the decoder state array.
+pub const CHUNK_SLOTS: usize = 6;
+pub const C_PHASE: usize = 0;
+pub const C_READ: usize = 1;
+pub const C_WRITE: usize = 2;
+pub const C_SIZE: usize = 3;
+pub const C_LINE: usize = 4;
+pub const C_TRAILER: usize = 5;
+
+/// The phase of a decoder that has seen the whole message.
+pub const CHUNK_DONE: usize = 13;
+
+/// The chunk-size is missing or has a non-hex byte (400).
+pub const E_CHUNK_SIZE: i64 = -30;
+/// The chunk-size does not fit in usize (400).
+pub const E_CHUNK_OVERFLOW: i64 = -31;
+/// A chunk extension with a refused byte, or whitespace not followed by `;` (400).
+pub const E_CHUNK_EXT: i64 = -32;
+/// Chunk data not followed by CRLF (400).
+pub const E_CHUNK_DELIMITER: i64 = -33;
+/// A malformed trailer field or too many trailer bytes (400).
+pub const E_TRAILER: i64 = -34;
+/// The size line is longer than `max_line`, or the size lines' overhead passed
+/// `CHUNK_OVERHEAD_SLACK` (400).
+pub const E_CHUNK_LINE_TOO_LONG: i64 = -35;
+
+/// The size-line bytes a body may spend beyond 16 + 2 x chunk-size per chunk.
+pub const CHUNK_OVERHEAD_SLACK: usize = 1024;
+
+/// Reset a decoder state. False when `st` is shorter than `CHUNK_SLOTS`.
+pub fn chunked_start(st: &mut [usize]) -> bool
+    ensures st.len() == old(st).len()
+    ensures result == (st.len() >= 6)
+    ensures result ==> st[0] == 0 && st[1] == 0 && st[2] == 0 && st[3] == 0 && st[4] == 0
+        && st[5] == 0;
+
+example chunked_start([1, 2, 3, 4, 5, 6] => [0, 0, 0, 0, 0, 0]) == true;
+example chunked_start([1] => [1]) == false;
+example chunked_start([1] => [1]) != true;
+
+/// Decode `buf[st[C_READ]..end)` in place. Returns 1 when the message is complete, 0
+/// when every byte up to `end` was consumed and more are needed, or the first error:
+/// `E_BARE_LF` (-4), `E_BARE_CR` (-5), `E_BODY_TOO_LARGE` (-25), the `E_CHUNK_*`
+/// codes, `E_TRAILER`, or -15 for an inconsistent state or `end` beyond `buf`. The
+/// state is unspecified after an error. While the phase is at most 7 (before the
+/// last chunk's line ends), `st[C_TRAILER]` is the carried overhead excess.
+pub fn chunked_decode(
+    st: &mut [usize],
+    buf: &mut [u8],
+    end: usize,
+    max_body: usize,
+    max_line: u32,
+    max_trailer: u32,
+) -> i64
+    ensures st.len() == old(st).len() && buf.len() == old(buf).len()
+    ensures result <= 1 && result >= E_CHUNK_LINE_TOO_LONG
+    ensures result >= 0 ==> st.len() >= 6 && st[2] <= st[1] && st[1] <= end
+        && end <= buf.len() && st[2] <= max_body
+    ensures result == 1 ==> st[0] == CHUNK_DONE
+    ensures result == 0 ==> st[1] == end
+    ensures result >= 0 ==> (st[0] <= 7 ==> st[5] <= CHUNK_OVERHEAD_SLACK);
+
+example chunked_decode(
+    [0, 0, 0, 0, 0, 0] => [13, 11, 1, 0, 1, 0],
+    [49, 13, 10, 120, 13, 10, 48, 13, 10, 13, 10] => [120, 13, 10, 120, 13, 10, 48, 13, 10, 13, 10],
+    11, 16, 16, 16,
+) == 1;
+example chunked_decode(
+    [0, 0, 0, 0, 0, 0] => [5, 3, 0, 1, 1, 0],
+    [49, 13, 10] => [49, 13, 10],
+    3, 16, 16, 16,
+) == 0;
+example chunked_decode(
+    [0, 0, 0, 0, 0, 0] => [5, 3, 0, 1, 1, 0],
+    [49, 13, 10] => [49, 13, 10],
+    3, 16, 16, 16,
+) != 1;

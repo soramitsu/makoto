@@ -1,0 +1,44 @@
+// RFC 1951 DEFLATE decompression of stored, fixed-Huffman and dynamic-Huffman blocks, after
+// Mark Adler's `puff`. The output slice is the caller's limit: a stream that would produce
+// more is refused with `E_LIMIT`, and every write is proved to lie inside the slice.
+
+/// A malformed stream: reserved block type, bad stored length, invalid or over-subscribed
+/// code, invalid symbol, or a distance before the start of the output.
+pub const E_FORMAT: i64 = -6002;
+/// The stream would produce more bytes than the output slice holds.
+pub const E_LIMIT: i64 = -6003;
+/// The input ended before the final block did.
+pub const E_TRUNCATED: i64 = -6004;
+
+/// The failure codes of `inflate`.
+pub spec fn inflate_failure(e: i64) -> bool {
+    e == E_FORMAT || e == E_LIMIT || e == E_TRUNCATED
+}
+
+/// Where a successful `inflate` stopped: the input bytes consumed through the end of the
+/// final block (its last partial byte included) and the bytes produced at the front of the
+/// output.
+#[derive(Copy)]
+pub struct Inflated {
+    pub consumed: usize,
+    pub produced: usize,
+}
+
+/// Decompress the raw DEFLATE stream that starts at `input[start]` into the front of `out`
+/// and return the number of bytes produced; `done` receives the consumed and produced
+/// counts on success and is left unchanged on failure.
+pub fn inflate(input: &[u8], start: usize, out: &mut [u8], done: &mut Inflated) -> Result<usize, i64>
+    ensures is_ok(result) ==> unwrap_spec(result) <= out.len()
+    ensures is_ok(result) ==> start <= done.consumed && done.consumed <= input.len() && done.produced == unwrap_spec(result)
+    ensures is_err(result) ==> inflate_failure(err_spec(result));
+
+example inflate([1, 0, 0, 255, 255], 0, [9] => [9], Inflated { consumed: 0, produced: 0 } => Inflated { consumed: 5, produced: 0 }) admits Ok(0);
+example inflate([1, 0, 0, 255, 255], 0, [9] => [9], Inflated { consumed: 0, produced: 0 } => Inflated { consumed: 5, produced: 0 }) forbids Ok(2);
+example inflate([7], 0, [] => [], Inflated { consumed: 0, produced: 0 } => Inflated { consumed: 0, produced: 0 }) admits Err(-6002);
+example inflate([7], 0, [] => [], Inflated { consumed: 0, produced: 0 } => Inflated { consumed: 0, produced: 0 }) forbids Err(-6001);
+example inflate([3, 0], 0, [0] => [0], Inflated { consumed: 0, produced: 0 } => Inflated { consumed: 2, produced: 0 }) admits Ok(0);
+example inflate([3, 0], 0, [0] => [0], Inflated { consumed: 0, produced: 0 } => Inflated { consumed: 2, produced: 0 }) forbids Err(-6005);
+example inflate([75, 4, 0], 0, [0] => [97], Inflated { consumed: 0, produced: 0 } => Inflated { consumed: 3, produced: 1 }) admits Ok(1);
+example inflate([75, 4, 0], 0, [] => [], Inflated { consumed: 0, produced: 0 } => Inflated { consumed: 0, produced: 0 }) admits Err(-6003);
+example inflate([1, 0, 0, 0, 0], 0, [] => [], Inflated { consumed: 0, produced: 0 } => Inflated { consumed: 0, produced: 0 }) admits Err(-6002);
+example inflate([1, 1, 0, 254, 255], 0, [0] => [0], Inflated { consumed: 0, produced: 0 } => Inflated { consumed: 0, produced: 0 }) admits Err(-6004);

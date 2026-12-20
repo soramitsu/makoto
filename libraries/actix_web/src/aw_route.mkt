@@ -1,0 +1,506 @@
+use h1_bytes::HEX;
+use h1_bytes::TCHAR;
+use h1_target::route_match;
+
+/// Kinds of a parsed table line.
+const LINE_BLANK: u8 = 0;
+const LINE_ROUTE: u8 = 1;
+const LINE_RESOURCE: u8 = 2;
+const LINE_ERROR: u8 = 3;
+
+/// One table line: its kind, the method and pattern spans, the route id and
+/// the offset of the next line.
+struct Line {
+    kind: u8,
+    ms: usize,
+    me: usize,
+    ps: usize,
+    pe: usize,
+    id: u64,
+    next: usize,
+}
+
+fn bad_line(next: usize) -> Line
+    ensures result.kind == LINE_ERROR && result.next == next
+{
+    Line { kind: LINE_ERROR, ms: 0, me: 0, ps: 0, pe: 0, id: 0, next: next }
+}
+
+/// The end of the line starting at `i`: the offset of its LF, or `t.len()`.
+fn line_end(t: &[u8], i: usize) -> usize
+    requires i <= t.len()
+    ensures i <= result && result <= t.len()
+{
+    let n: usize = t.len();
+    let mut j: usize = i;
+    while j < n
+        invariant i <= j && j <= n
+        decreases n - j
+    {
+        if t[j] == 10 {
+            return j;
+        }
+        j = j + 1;
+    }
+    n
+}
+
+/// The first offset at or after `j`, below `le`, that is not a space.
+fn skip_spaces(t: &[u8], j: usize, le: usize) -> usize
+    requires j <= le && le <= t.len()
+    ensures j <= result && result <= le
+{
+    let mut k: usize = j;
+    while k < le
+        invariant j <= k && k <= le
+        decreases le - k
+    {
+        if t[k] != 32 {
+            return k;
+        }
+        k = k + 1;
+    }
+    le
+}
+
+/// The end of the token starting at `j` (before `le`).
+fn token_end(t: &[u8], j: usize, le: usize) -> usize
+    requires j <= le && le <= t.len()
+    ensures j <= result && result <= le
+{
+    let mut k: usize = j;
+    while k < le
+        invariant j <= k && k <= le
+        decreases le - k
+    {
+        if TCHAR[t[k] as usize] == 0 {
+            return k;
+        }
+        k = k + 1;
+    }
+    le
+}
+
+/// The end of the non-space run starting at `j` (before `le`).
+fn word_end(t: &[u8], j: usize, le: usize) -> usize
+    requires j <= le && le <= t.len()
+    ensures j <= result && result <= le
+{
+    let mut k: usize = j;
+    while k < le
+        invariant j <= k && k <= le
+        decreases le - k
+    {
+        if t[k] == 32 {
+            return k;
+        }
+        k = k + 1;
+    }
+    le
+}
+
+/// The decimal value of `t[a..b)`: 1 to 5 digits, at most 65535; 0 otherwise.
+fn route_id(t: &[u8], a: usize, b: usize) -> u64
+    requires a <= b && b <= t.len()
+    ensures result <= 65535
+{
+    if b - a < 1 || b - a > 5 {
+        return 0;
+    }
+    let mut v: u64 = 0;
+    let mut k: usize = a;
+    while k < b
+        invariant a <= k && k <= b && v <= 99999
+        decreases b - k
+    {
+        let c: u8 = t[k];
+        if c < 48 || c > 57 {
+            return 0;
+        }
+        if v > 9999 {
+            return 0;
+        }
+        v = v * 10 + ((c - 48) as u64);
+        k = k + 1;
+    }
+    if v > 65535 {
+        return 0;
+    }
+    v
+}
+
+/// The route id after a pattern ending at `pe`: spaces, 1 to 5 digits with a
+/// value in 1..=65535, then only spaces up to `le`; 0 otherwise.
+fn tail_id(t: &[u8], pe: usize, le: usize) -> u64
+    requires pe <= le && le <= t.len()
+    ensures result <= 65535
+{
+    let is: usize = skip_spaces(&t, pe, le);
+    let ie: usize = word_end(&t, is, le);
+    let id: u64 = route_id(&t, is, ie);
+    let rest: usize = skip_spaces(&t, ie, le);
+    if rest != le || is == pe {
+        return 0;
+    }
+    id
+}
+
+/// A route or resource line with checked spans.
+fn good_line(kind: u8, ms: usize, me: usize, ps: usize, pe: usize, id: u64, n: usize) -> Line
+    requires kind == LINE_ROUTE || kind == LINE_RESOURCE
+    requires ms < me && me <= ps && ps < pe && pe <= n && 1 <= id && id <= 65535
+    ensures result.kind == kind && result.ms == ms && result.me == me && result.ps == ps
+    ensures result.pe == pe && result.id == id && result.next == 0
+{
+    Line { kind: kind, ms: ms, me: me, ps: ps, pe: pe, id: id, next: 0 }
+}
+
+/// Parse the content `t[ms..le)` of a non-empty line after its optional `@`
+/// (`res`). `next` is left 0 for the caller.
+fn parse_content(t: &[u8], ms: usize, le: usize, res: bool) -> Line
+    requires ms <= le && le <= t.len()
+    ensures result.kind == LINE_ROUTE || result.kind == LINE_RESOURCE || result.kind == LINE_ERROR
+    ensures result.kind != LINE_ERROR
+        ==> result.ms < result.me && result.me <= result.ps && result.ps < result.pe
+            && result.pe <= t.len() && 1 <= result.id && result.id <= 65535
+{
+    let me: usize = token_end(&t, ms, le);
+    if me == ms {
+        return bad_line(0);
+    }
+    let ps: usize = skip_spaces(&t, me, le);
+    if ps == me || ps == le {
+        return bad_line(0);
+    }
+    if t[ps] != 47 {
+        return bad_line(0);
+    }
+    let pe: usize = word_end(&t, ps, le);
+    if pe == ps {
+        return bad_line(0);
+    }
+    let id: u64 = tail_id(&t, pe, le);
+    if id == 0 {
+        return bad_line(0);
+    }
+    let kind: u8 = if res { LINE_RESOURCE } else { LINE_ROUTE };
+    good_line(kind, ms, me, ps, pe, id, t.len())
+}
+
+/// Parse the line starting at `i`.
+fn parse_line(t: &[u8], i: usize) -> Line
+    requires i < t.len()
+    ensures i < result.next && result.next <= t.len()
+    ensures result.kind == LINE_BLANK || result.kind == LINE_ROUTE
+        || result.kind == LINE_RESOURCE || result.kind == LINE_ERROR
+    ensures result.kind == LINE_ROUTE || result.kind == LINE_RESOURCE
+        ==> result.ms < result.me && result.me <= result.ps && result.ps < result.pe
+            && result.pe <= t.len() && 1 <= result.id && result.id <= 65535
+{
+    let le: usize = line_end(&t, i);
+    let next: usize = if le < t.len() { le + 1 } else { le };
+    let j0: usize = skip_spaces(&t, i, le);
+    if j0 == le {
+        return Line { kind: LINE_BLANK, ms: 0, me: 0, ps: 0, pe: 0, id: 0, next: next };
+    }
+    let res: bool = t[j0] == 64;
+    let ms: usize = if res { j0 + 1 } else { j0 };
+    let c: Line = parse_content(&t, ms, le, res);
+    Line { kind: c.kind, ms: c.ms, me: c.me, ps: c.ps, pe: c.pe, id: c.id, next: next }
+}
+
+/// Whether `t[a..b)` equals `m` byte for byte.
+fn span_is(t: &[u8], a: usize, b: usize, m: &[u8]) -> bool
+    requires a <= b && b <= t.len()
+{
+    if b - a != m.len() {
+        return false;
+    }
+    let mut k: usize = 0;
+    while k < m.len()
+        invariant k <= m.len() && b - a == m.len() && a <= b && b <= t.len()
+        decreases m.len() - k
+    {
+        if t[a + k] != m[k] {
+            return false;
+        }
+        k = k + 1;
+    }
+    true
+}
+
+/// Whether `t[a..b)` and `t[c..d)` hold the same bytes.
+fn spans_equal(t: &[u8], a: usize, b: usize, c: usize, d: usize) -> bool
+    requires a <= b && b <= t.len() && c <= d && d <= t.len()
+{
+    if b - a != d - c {
+        return false;
+    }
+    let len: usize = b - a;
+    let mut k: usize = 0;
+    while k < len
+        invariant k <= len && len == b - a && len == d - c && b <= t.len() && d <= t.len()
+        decreases len - k
+    {
+        if t[a + k] != t[c + k] {
+            return false;
+        }
+        k = k + 1;
+    }
+    true
+}
+
+/// Decide a `@` resource whose first line (pattern `t[ps..pe)`) matched the
+/// path but not the method: the following `@` lines with the same pattern,
+/// skipping empty lines, are its other routes.
+fn resource_rest(t: &[u8], from: usize, ps: usize, pe: usize, method: &[u8]) -> i64
+    requires ps <= pe && pe <= t.len()
+    ensures result == METHOD_NOT_ALLOWED || result == TABLE_ERROR || (1 <= result && result <= 65535)
+{
+    let n: usize = t.len();
+    let mut i: usize = from;
+    while i < n
+        decreases n - i
+    {
+        let ln: Line = parse_line(&t, i);
+        if ln.kind == LINE_ERROR {
+            return TABLE_ERROR;
+        }
+        if ln.kind == LINE_RESOURCE {
+            if !spans_equal(&t, ps, pe, ln.ps, ln.pe) {
+                return METHOD_NOT_ALLOWED;
+            }
+            if span_is(&t, ln.ms, ln.me, &method) {
+                return ln.id as i64;
+            }
+        } else if ln.kind == LINE_ROUTE {
+            return METHOD_NOT_ALLOWED;
+        }
+        i = ln.next;
+    }
+    METHOD_NOT_ALLOWED
+}
+
+pub fn requote(data: &[u8], s: usize, e: usize, out: &mut [u8]) -> i64 {
+    if s > e || e > data.len() || out.len() > 4611686018427387903 {
+        return -1;
+    }
+    let mut i: usize = s;
+    let mut w: usize = 0;
+    while i < e
+        invariant s <= i && i <= e && e <= data.len() && w <= i - s && w <= out.len()
+            && out.len() == old(out).len()
+        decreases e - i
+    {
+        let b: u8 = data[i];
+        if b == 37 && e - i > 2 {
+            let hi: u8 = HEX[data[i + 1] as usize];
+            let lo: u8 = HEX[data[i + 2] as usize];
+            if hi < 16 && lo < 16 {
+                let v: u8 = hi * 16 + lo;
+                if v != 37 && v != 47 && v != 43 {
+                    if w >= out.len() {
+                        return -1;
+                    }
+                    out[w] = v;
+                    w = w + 1;
+                    i = i + 3;
+                    continue;
+                }
+            }
+        }
+        if w >= out.len() {
+            return -1;
+        }
+        out[w] = b;
+        w = w + 1;
+        i = i + 1;
+    }
+    w as i64
+}
+
+pub fn route(table: &[u8], method: &[u8], path: &[u8], caps: &mut [usize], count: &mut [usize]) -> i64 {
+    let n: usize = table.len();
+    if n == 0 {
+        return NOT_FOUND;
+    }
+    if count.len() < 1 {
+        return TABLE_ERROR;
+    }
+    let mut i: usize = 0;
+    while i < n
+        invariant caps.len() == old(caps).len() && count.len() == old(count).len()
+            && count.len() >= 1
+        decreases n - i
+    {
+        let ln: Line = parse_line(&table, i);
+        if ln.kind == LINE_ERROR {
+            return TABLE_ERROR;
+        }
+        if ln.kind != LINE_BLANK {
+            let m: i64 = route_match(&table[ln.ps..ln.pe], &path, 0, path.len(), &mut caps);
+            if m == -15 || m == -2 {
+                return TABLE_ERROR;
+            }
+            if m >= 0 {
+                if span_is(&table, ln.ms, ln.me, &method) {
+                    count[0] = m as usize;
+                    return ln.id as i64;
+                }
+                if ln.kind == LINE_RESOURCE {
+                    let r: i64 = resource_rest(&table, ln.next, ln.ps, ln.pe, &method);
+                    if r >= 1 {
+                        count[0] = m as usize;
+                    }
+                    return r;
+                }
+            }
+        }
+        i = ln.next;
+    }
+    NOT_FOUND
+}
+
+/// Append `", "` (unless at the start) and `t[a..b)` to `out[w..)`; -1 when
+/// it does not fit.
+fn append_method(out: &mut [u8], w: usize, t: &[u8], a: usize, b: usize) -> i64
+    requires a <= b && b <= t.len() && w <= out.len() && out.len() <= 4611686018427387903
+    ensures out.len() == old(out).len()
+    ensures result == -1 || (w <= result && result <= out.len())
+{
+    let sep: usize = if w == 0 { 0 } else { 2 };
+    let len: usize = b - a;
+    if out.len() - w < sep || out.len() - w - sep < len {
+        return -1;
+    }
+    let mut p: usize = w;
+    if sep == 2 {
+        out[p] = 44;
+        out[p + 1] = 32;
+        p = p + 2;
+    }
+    let mut k: usize = 0;
+    while k < len
+        invariant k <= len && p + len - k <= out.len() && len == b - a && b <= t.len()
+            && out.len() == old(out).len() && w <= p
+        decreases len - k
+    {
+        out[p] = t[a + k];
+        p = p + 1;
+        k = k + 1;
+    }
+    p as i64
+}
+
+pub fn allowed(table: &[u8], path: &[u8], out: &mut [u8]) -> i64 {
+    let n: usize = table.len();
+    if n == 0 {
+        return 0;
+    }
+    if out.len() > 4611686018427387903 {
+        return -1;
+    }
+    let mut caps: [usize; 32] = [0usize; 32];
+    let mut w: usize = 0;
+    let mut group: bool = false;
+    let mut gs: usize = 0;
+    let mut ge: usize = 0;
+    let mut i: usize = 0;
+    while i < n
+        invariant w <= out.len() && out.len() == old(out).len() && gs <= ge && ge <= n
+            && n == table.len() && out.len() <= 4611686018427387903
+        decreases n - i
+    {
+        let ln: Line = parse_line(&table, i);
+        if ln.kind == LINE_ERROR {
+            return -1;
+        }
+        if ln.kind != LINE_BLANK {
+            if group {
+                if ln.kind != LINE_RESOURCE || !spans_equal(&table, gs, ge, ln.ps, ln.pe) {
+                    return w as i64;
+                }
+                let r: i64 = append_method(&mut out, w, &table, ln.ms, ln.me);
+                if r < 0 {
+                    return -1;
+                }
+                w = r as usize;
+            } else {
+                let m: i64 = route_match(&table[ln.ps..ln.pe], &path, 0, path.len(), &mut caps);
+                if m == -15 || m == -2 {
+                    return -1;
+                }
+                if m >= 0 {
+                    let r: i64 = append_method(&mut out, w, &table, ln.ms, ln.me);
+                    if r < 0 {
+                        return -1;
+                    }
+                    w = r as usize;
+                    if ln.kind == LINE_RESOURCE {
+                        group = true;
+                        gs = ln.ps;
+                        ge = ln.pe;
+                    }
+                }
+            }
+        }
+        i = ln.next;
+    }
+    w as i64
+}
+
+pub fn check_table(table: &[u8]) -> bool {
+    let n: usize = table.len();
+    let mut caps: [usize; 32] = [0usize; 32];
+    let mut i: usize = 0;
+    while i < n
+        decreases n - i
+    {
+        let ln: Line = parse_line(&table, i);
+        if ln.kind == LINE_ERROR {
+            return false;
+        }
+        if ln.kind != LINE_BLANK {
+            let m: i64 = route_match(&table[ln.ps..ln.pe], &table, ln.ps, ln.pe, &mut caps);
+            if m < 0 {
+                return false;
+            }
+        }
+        i = ln.next;
+    }
+    true
+}
+
+#[test]
+fn routes_print_for_the_native_comparison() uses io {
+    // Known answers are checked over sockets by the conformance driver; here
+    // the interpreter and the native build must agree on the printed values.
+    let mut caps: [usize; 8] = [0usize; 8];
+    let mut count: [usize; 1] = [0usize; 1];
+    let a: i64 = route(b"GET /healthz 1\n@POST /r/{id}/maker 8\n", b"GET", b"/healthz", &mut caps, &mut count);
+    let b: i64 = route(b"GET /healthz 1\n@POST /r/{id}/maker 8\n", b"POST", b"/healthz", &mut caps, &mut count);
+    let c: i64 = route(b"GET /healthz 1\n@POST /r/{id}/maker 8\n", b"GET", b"/r/ab/maker", &mut caps, &mut count);
+    let d: i64 = route(b"GET /healthz 1\n@POST /r/{id}/maker 8\n", b"POST", b"/r/ab/maker", &mut caps, &mut count);
+    print_int(a);
+    print_int(b);
+    print_int(c);
+    print_int(d);
+    print_uint(caps[0] as u64);
+    print_uint(caps[1] as u64);
+    println();
+    let mut allow: [u8; 32] = [0u8; 32];
+    let k: i64 = allowed(b"GET /x 1\n@POST /x 2\n@PUT /x 3\n", b"/x", &mut allow);
+    print_int(k);
+    print_bytes(&allow);
+    println();
+    let mut out: [u8; 16] = [0u8; 16];
+    let q: i64 = requote(b"/%68ealth%7a%2F%25%2b%zz", 0, 24, &mut out);
+    print_int(q);
+    print_bytes(&out);
+    println();
+    print_bool(check_table(b"GET /a 1\n\n  @POST /b/{x} 65535\n"));
+    print_bool(check_table(b"GET /a 0\n"));
+    print_bool(check_table(b"GET a 1\n"));
+    print_bool(check_table(b"GET /a/{x 1\n"));
+    println();
+}

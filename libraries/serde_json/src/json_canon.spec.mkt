@@ -1,0 +1,84 @@
+// Canonical JSON: the byte form Kasumi hashes and Niue receipts sign.
+//
+// The canonical form drops insignificant whitespace, sorts object keys
+// recursively by the bytes of the decoded key, writes strings with
+// serde_json's minimal escaping and keeps number text, normalised as
+// serde_json with `arbitrary_precision` normalises it (`-0` becomes `0`; an
+// exponent is written `e` with an explicit sign). NOTES.md records each
+// rule and its source. A repeated key is refused rather than collapsed.
+//
+// Two profiles:
+// - `PROFILE_KASUMI`: Kasumi documents and the Niue audit envelopes; at most
+//   127 nested containers (`json_scan::SERDE_DEPTH`), every number.
+// - `PROFILE_RECEIPT`: `validation_fee_browser_receipt::canonical_json`;
+//   every value at depth 64 or less, numbers only integers within
+//   `±(2^53 − 1)`.
+
+use json_scan::Span;
+use json_scan::JsonError;
+
+pub const PROFILE_KASUMI: u8 = 0;
+pub const PROFILE_RECEIPT: u8 = 1;
+
+/// The deepest value depth of the receipt profile (the root has depth 0).
+pub const RECEIPT_DEPTH: usize = 64;
+/// The largest integer magnitude of the receipt profile, `2^53 − 1`.
+pub const RECEIPT_INTEGER: i64 = 9007199254740991;
+
+/// Writes the canonical form of the document `data` (at most `max_size`
+/// bytes) into `out` and returns its length. `scratch` sorts object keys:
+/// it needs one slot per member of the objects open at once, and
+/// `data.len() / 4 + 1` slots always suffice (`ERR_SCRATCH` otherwise).
+pub fn canonical(data: &[u8], profile: u8, max_size: usize, scratch: &mut [usize], out: &mut [u8]) -> Result<usize, JsonError>
+    ensures is_ok(result) ==> unwrap_spec(result) <= out.len()
+    ensures is_ok(result) ==> unwrap_spec(result) <= 2 * data.len()
+    ensures out.len() == old(out).len()
+    ensures scratch.len() == old(scratch).len();
+
+/// The length `canonical` would write, without writing.
+pub fn canonical_len(data: &[u8], profile: u8, max_size: usize, scratch: &mut [usize]) -> Result<usize, JsonError>
+    ensures is_ok(result) ==> unwrap_spec(result) <= 2 * data.len()
+    ensures scratch.len() == old(scratch).len();
+
+/// Appends the canonical form of `data` to `out` and returns its length.
+/// Allocates its own scratch.
+pub fn canonical_vec(data: &[u8], profile: u8, max_size: usize, out: &mut Vec<u8>) -> Result<usize, JsonError>
+    uses alloc
+    ensures is_ok(result) ==> unwrap_spec(result) <= 2 * data.len();
+
+/// Accepts `data` only when it is already exactly in canonical form: no
+/// whitespace, keys strictly ascending (so no repeats), canonical string
+/// escapes and canonical number text. Returns the whole span.
+pub fn check(data: &[u8], profile: u8, max_size: usize) -> Result<Span, JsonError>
+    ensures is_ok(result)
+        ==> unwrap_spec(result).start == 0 && unwrap_spec(result).end == data.len()
+            && data.len() <= max_size;
+
+/// Whether the span `s` holds exactly one value in canonical form.
+pub fn span_canonical(data: &[u8], s: Span, profile: u8) -> bool
+    ensures result ==> s.start < s.end && s.end <= data.len();
+
+example canonical(
+    b"{\"b\":1,\"a\":[1E5]}",
+    0,
+    64,
+    [0, 0, 0, 0, 0] => [7, 1, 0, 0, 0],
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] =>
+    [123, 34, 97, 34, 58, 91, 49, 101, 43, 53, 93, 44, 34, 98, 34, 58, 49, 125],
+) == Ok(18);
+example canonical(
+    b"{\"b\":1,\"a\":[1E5]}",
+    0,
+    64,
+    [0, 0, 0, 0, 0] => [7, 1, 0, 0, 0],
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] =>
+    [123, 34, 97, 34, 58, 91, 49, 101, 43, 53, 93, 44, 34, 98, 34, 58, 49, 125],
+) != Ok(19);
+example canonical_len(b" [ -0 ] ", 0, 64, [0] => [0]) == Ok(3);
+example canonical_len(b" [ -0 ] ", 0, 64, [0] => [0]) != Ok(17);
+example canonical_vec(b"{\"b\":1,\"a\":2}", 0, 64, [] => [123, 34, 97, 34, 58, 50, 44, 34, 98, 34, 58, 49, 125]) == Ok(13);
+example canonical_vec(b"1", 0, 64, [] => [49]) != Ok(3);
+example check(b"{\"a\":1}", 0, 64) == Ok(Span { start: 0, end: 7 });
+example check(b"{\"a\":1}", 0, 64) != Ok(Span { start: 0, end: 6 });
+example span_canonical(b"[1]", Span { start: 0, end: 3 }, 0) == true;
+example span_canonical(b"[1]", Span { start: 0, end: 4 }, 0) != true;

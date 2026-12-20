@@ -1,0 +1,396 @@
+// Absolute http and https URLs as the Niue services use them (url 2.5.9, the WHATWG URL
+// Standard), and application/x-www-form-urlencoded (form_urlencoded 1.2.3).
+//
+// The parser is strict: it accepts the URLs that WHATWG parsing leaves unchanged apart
+// from five normalizations (lowercase scheme and domain, canonical IPv6 text, removal of
+// the scheme's default port, `/` for an empty path, and `'` in the query written `%27`)
+// and refuses every input WHATWG would repair or that the services refuse anyway
+// (credentials, other schemes, empty hosts, IDNA, percent-encoded hosts, dot segments,
+// non-URL code points, invalid percent escapes, leading zeros in a port). The URL is
+// serialized into a caller buffer; `Url` holds the spans of its parts there.
+// NOTES.md lists every deliberate difference.
+
+/// Why an input was refused.
+#[derive(Copy)]
+pub enum Error {
+    /// No error (the `error` field of an accepted URL).
+    NoError,
+    /// A byte outside printable ASCII, or a backslash.
+    Character,
+    /// A scheme other than `http://` or `https://` (case-insensitive).
+    Scheme,
+    /// User name or password in the authority.
+    Credentials,
+    /// An empty host, a character outside letters, digits, `-`, `_` and `.`, an empty
+    /// or overlong label, an IDNA (`xn--`) label.
+    Host,
+    /// A host that ends in a number but is not four canonical decimal octets.
+    Ipv4,
+    /// An invalid bracketed IPv6 address.
+    Ipv6,
+    /// An empty port, a non-digit, a leading zero or a value above 65535.
+    Port,
+    /// A path character outside the URL code points, an invalid `%` escape, a dot segment.
+    Path,
+    /// A query character outside the URL code points, or an invalid `%` escape.
+    Query,
+    /// A fragment character outside the URL code points, or an invalid `%` escape.
+    Fragment,
+    /// The input is longer than `MAX_INPUT`.
+    TooLong,
+    /// The output buffer is too small.
+    Buffer,
+    /// A path segment with a tab or line break (`push_segment`).
+    Segment,
+}
+
+pub const HTTP: u8 = 1;
+pub const HTTPS: u8 = 2;
+pub const DOMAIN: u8 = 1;
+pub const IPV4: u8 = 2;
+pub const IPV6: u8 = 3;
+
+/// The longest input `parse` reads.
+pub const MAX_INPUT: usize = 4096;
+
+/// The longest segment, name, value, query or form input the encoders read.
+pub const MAX_PART: usize = 16777216;
+
+/// A URL serialized in a caller buffer `s[0..len]`:
+///   `s[0..host_start]`   `http://` or `https://`
+///   `s[host_start..host_end]`  the host (`[...]` for IPv6)
+///   `:port` when `has_port` (a port other than the scheme's default)
+///   `s[path_start..path_end]`  the path, starting with `/`
+///   `?` then the query `s[path_end + 1..query_end]` when `has_query`
+///   `#` then the fragment `s[query_end + 1..len]` when `has_fragment`
+/// `s[0..path_start]` is `origin().ascii_serialization()`. `v4` (`IPV4`) and
+/// `v6_hi`, `v6_lo` (`IPV6`) hold the address.
+#[derive(Copy)]
+pub struct Url {
+    pub ok: bool,
+    pub error: Error,
+    pub scheme: u8,
+    pub host_kind: u8,
+    pub host_start: usize,
+    pub host_end: usize,
+    pub port: u16,
+    pub has_port: bool,
+    pub path_start: usize,
+    pub path_end: usize,
+    pub has_query: bool,
+    pub query_end: usize,
+    pub has_fragment: bool,
+    pub len: usize,
+    pub v4: u32,
+    pub v6_hi: u64,
+    pub v6_lo: u64,
+}
+
+/// A refused input or operation.
+pub const FAILED: Url = Url {
+    ok: false, error: Error::NoError, scheme: 0, host_kind: 0, host_start: 0, host_end: 0, port: 0,
+    has_port: false, path_start: 0, path_end: 0, has_query: false, query_end: 0, has_fragment: false,
+    len: 0, v4: 0, v6_hi: 0, v6_lo: 0,
+};
+
+/// One `name=value` sequence of a form body: `name` is `input[name_start..name_end]`,
+/// `value` is `input[value_start..value_end]` (both still encoded); parsing resumes at `next`.
+#[derive(Copy)]
+pub struct Pair {
+    pub found: bool,
+    pub name_start: usize,
+    pub name_end: usize,
+    pub value_start: usize,
+    pub value_end: usize,
+    pub next: usize,
+}
+
+pub const NO_PAIR: Pair = Pair { found: false, name_start: 0, name_end: 0, value_start: 0, value_end: 0, next: 0 };
+
+/// The outcome of writing into a caller buffer: `n` bytes when `ok`.
+#[derive(Copy)]
+pub struct Written {
+    pub ok: bool,
+    pub n: usize,
+}
+
+// ---------------------------------------------------------------------------------------
+// Models
+// ---------------------------------------------------------------------------------------
+
+/// The layout of an accepted URL: `http://` (scheme 1) or `https://` (scheme 2) before
+/// the host, a known host kind, ordered non-empty host and path spans.
+pub spec fn shape(u: Url) -> bool {
+    u.scheme >= 1 && u.scheme <= 2 && u.host_start as int == u.scheme as int + 6
+        && u.host_kind >= 1 && u.host_kind <= 3
+        && u.host_start < u.host_end && u.host_end <= u.path_start && u.path_start < u.path_end
+        && u.path_end <= u.query_end && u.query_end <= u.len
+}
+
+/// The flags of an accepted URL agree with its spans.
+pub spec fn flags(u: Url) -> bool {
+    u.has_query == (u.path_end < u.query_end) && u.has_fragment == (u.query_end < u.len)
+        && u.has_port == (u.host_end < u.path_start)
+}
+
+/// A byte `form_urlencoded::byte_serialize` writes unchanged.
+pub spec fn form_plain(b: u8) -> bool {
+    b == 42 || b == 45 || b == 46 || b == 95 || (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+// ---------------------------------------------------------------------------------------
+// Parsing and the origin
+// ---------------------------------------------------------------------------------------
+
+/// `Url::parse(input)` under the strict profile, serialized into `out`. On refusal `out`
+/// is unchanged and `error` says why.
+pub fn parse(input: &[u8], out: &mut [u8]) -> Url
+    ensures result.ok ==> shape(result) && result.len <= out.len()
+    ensures result.ok ==> flags(result)
+    ensures result.ok ==> forall |i in result.len..out.len()| out[i] == old(out)[i]
+    ensures !result.ok ==> forall |i in 0..out.len()| out[i] == old(out)[i]
+    ensures !result.ok ==> result.len == 0 && result.path_start == 0
+    ensures input.len() < 8 ==> !result.ok;
+
+example parse([104, 116, 116, 112, 58, 47, 47, 97], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] => [104, 116, 116, 112, 58, 47, 47, 97, 47, 0]) == Url {
+    ok: true, error: Error::NoError, scheme: 1, host_kind: 1, host_start: 7, host_end: 8, port: 0,
+    has_port: false, path_start: 8, path_end: 9, has_query: false, query_end: 9, has_fragment: false,
+    len: 9, v4: 0, v6_hi: 0, v6_lo: 0,
+};
+example parse([104, 116, 116, 112], [] => []) != Url {
+    ok: true, error: Error::NoError, scheme: 1, host_kind: 1, host_start: 7, host_end: 8, port: 0,
+    has_port: false, path_start: 8, path_end: 9, has_query: false, query_end: 9, has_fragment: false,
+    len: 9, v4: 0, v6_hi: 0, v6_lo: 0,
+};
+
+/// An accepted URL whose serialization fits in `capacity` bytes: what the in-place
+/// operations below require of their input.
+pub fn valid(u: Url, capacity: usize) -> bool
+    ensures result == (u.ok && shape(u) && u.len <= capacity);
+
+example valid(FAILED, 0) == false;
+example valid(FAILED, 0) != true;
+
+/// `url.port_or_known_default()`.
+pub fn port_or_default(u: Url) -> u16
+    ensures u.has_port ==> result == u.port
+    ensures !u.has_port && u.scheme == 1 ==> result == 80
+    ensures !u.has_port && u.scheme == 2 ==> result == 443;
+
+example port_or_default(FAILED) == 0;
+example port_or_default(Url {
+    ok: true, error: Error::NoError, scheme: 2, host_kind: 1, host_start: 8, host_end: 9, port: 0,
+    has_port: false, path_start: 9, path_end: 10, has_query: false, query_end: 10, has_fragment: false,
+    len: 10, v4: 0, v6_hi: 0, v6_lo: 0,
+}) != 80;
+
+/// `a.origin() == b.origin()` for two accepted URLs serialized in `sa` and `sb`.
+pub fn same_origin(a: Url, sa: &[u8], b: Url, sb: &[u8]) -> bool
+    ensures result ==> a.path_start == b.path_start && a.path_start <= sa.len() && b.path_start <= sb.len()
+        && forall |i in 0..a.path_start| sa[i] == sb[i]
+    ensures a.path_start != b.path_start ==> !result;
+
+example same_origin(FAILED, [], FAILED, []) == true;
+example same_origin(FAILED, [], Url {
+    ok: true, error: Error::NoError, scheme: 1, host_kind: 1, host_start: 7, host_end: 8, port: 0,
+    has_port: false, path_start: 8, path_end: 9, has_query: false, query_end: 9, has_fragment: false,
+    len: 9, v4: 0, v6_hi: 0, v6_lo: 0,
+}, [104, 116, 116, 112, 58, 47, 47, 97, 47]) != true;
+
+/// The host is an IPv4 address in 127.0.0.0/8 or the IPv6 address `::1`
+/// (`Ipv4Addr::is_loopback`, `Ipv6Addr::is_loopback` on `url.host()`).
+pub fn is_loopback(u: Url) -> bool
+    ensures result == ((u.host_kind == 2 && u.v4 / 16777216 == 127) || (u.host_kind == 3 && u.v6_hi == 0 && u.v6_lo == 1));
+
+example is_loopback(FAILED) == false;
+example is_loopback(FAILED) != true;
+
+// ---------------------------------------------------------------------------------------
+// Changing a URL in place (`s` holds the serialization of `u`)
+// ---------------------------------------------------------------------------------------
+
+/// `url.path_segments_mut().pop_if_empty()`: drops a trailing `/` from a path other than `/`.
+pub fn pop_if_empty(u: Url, s: &mut [u8]) -> Url
+    requires u.ok && shape(u) && u.len <= s.len()
+    ensures result.ok && shape(result) && result.len <= s.len()
+    ensures result.path_start == u.path_start && result.host_end == u.host_end && result.len <= u.len
+    ensures forall |i in 0..u.path_end - 1| s[i] == old(s)[i]
+    ensures forall |i in u.len..s.len()| s[i] == old(s)[i];
+
+example pop_if_empty(Url {
+    ok: true, error: Error::NoError, scheme: 1, host_kind: 1, host_start: 7, host_end: 8, port: 0,
+    has_port: false, path_start: 8, path_end: 9, has_query: false, query_end: 9, has_fragment: false,
+    len: 9, v4: 0, v6_hi: 0, v6_lo: 0,
+}, [104, 116, 116, 112, 58, 47, 47, 97, 47] => [104, 116, 116, 112, 58, 47, 47, 97, 47]) == Url {
+    ok: true, error: Error::NoError, scheme: 1, host_kind: 1, host_start: 7, host_end: 8, port: 0,
+    has_port: false, path_start: 8, path_end: 9, has_query: false, query_end: 9, has_fragment: false,
+    len: 9, v4: 0, v6_hi: 0, v6_lo: 0,
+};
+example pop_if_empty(Url {
+    ok: true, error: Error::NoError, scheme: 1, host_kind: 1, host_start: 7, host_end: 8, port: 0,
+    has_port: false, path_start: 8, path_end: 9, has_query: false, query_end: 9, has_fragment: false,
+    len: 9, v4: 0, v6_hi: 0, v6_lo: 0,
+}, [104, 116, 116, 112, 58, 47, 47, 97, 47] => [104, 116, 116, 112, 58, 47, 47, 97, 47]) != Url {
+    ok: true, error: Error::NoError, scheme: 1, host_kind: 1, host_start: 7, host_end: 8, port: 0,
+    has_port: false, path_start: 9, path_end: 9, has_query: false, query_end: 9, has_fragment: false,
+    len: 9, v4: 0, v6_hi: 0, v6_lo: 0,
+};
+
+/// `url.path_segments_mut().push(segment)`: appends `/segment` (no `/` after a path of
+/// `/`), percent-encoding the segment like url's special path-segment set; `.` and `..`
+/// change nothing. Refused (with `s` unchanged) when `s` is too small or the segment
+/// holds a tab, CR or LF.
+pub fn push_segment(u: Url, s: &mut [u8], segment: &[u8]) -> Url
+    requires u.ok && shape(u) && u.len <= s.len()
+    ensures result.ok ==> shape(result) && result.len <= s.len() && result.path_start == u.path_start
+        && result.host_end == u.host_end && result.path_end >= u.path_end && result.len >= u.len
+    ensures result.ok ==> forall |i in 0..u.path_end| s[i] == old(s)[i]
+    ensures result.ok ==> forall |i in result.len..s.len()| s[i] == old(s)[i]
+    ensures !result.ok ==> forall |i in 0..s.len()| s[i] == old(s)[i];
+
+example push_segment(Url {
+    ok: true, error: Error::NoError, scheme: 1, host_kind: 1, host_start: 7, host_end: 8, port: 0,
+    has_port: false, path_start: 8, path_end: 9, has_query: false, query_end: 9, has_fragment: false,
+    len: 9, v4: 0, v6_hi: 0, v6_lo: 0,
+}, [104, 116, 116, 112, 58, 47, 47, 97, 47, 0] => [104, 116, 116, 112, 58, 47, 47, 97, 47, 98], [98]) != Url {
+    ok: true, error: Error::NoError, scheme: 1, host_kind: 1, host_start: 7, host_end: 8, port: 0,
+    has_port: false, path_start: 9, path_end: 10, has_query: false, query_end: 10, has_fragment: false,
+    len: 10, v4: 0, v6_hi: 0, v6_lo: 0,
+};
+example push_segment(Url {
+    ok: true, error: Error::NoError, scheme: 1, host_kind: 1, host_start: 7, host_end: 8, port: 0,
+    has_port: false, path_start: 8, path_end: 9, has_query: false, query_end: 9, has_fragment: false,
+    len: 9, v4: 0, v6_hi: 0, v6_lo: 0,
+}, [104, 116, 116, 112, 58, 47, 47, 97, 47, 0] => [104, 116, 116, 112, 58, 47, 47, 97, 47, 98], [98]) == Url {
+    ok: true, error: Error::NoError, scheme: 1, host_kind: 1, host_start: 7, host_end: 8, port: 0,
+    has_port: false, path_start: 8, path_end: 10, has_query: false, query_end: 10, has_fragment: false,
+    len: 10, v4: 0, v6_hi: 0, v6_lo: 0,
+};
+
+/// `url.query_pairs_mut().append_pair(name, value)`: adds `?` when there is no query,
+/// `&` when the query is not empty, then the form-encoded pair; the fragment stays.
+pub fn append_pair(u: Url, s: &mut [u8], name: &[u8], value: &[u8]) -> Url
+    requires u.ok && shape(u) && u.len <= s.len()
+    ensures result.ok ==> shape(result) && result.len <= s.len() && result.path_start == u.path_start
+        && result.path_end == u.path_end && result.has_query && result.len >= u.len
+    ensures result.ok ==> forall |i in 0..u.path_end| s[i] == old(s)[i]
+    ensures result.ok ==> forall |i in result.len..s.len()| s[i] == old(s)[i]
+    ensures !result.ok ==> forall |i in 0..s.len()| s[i] == old(s)[i];
+
+example append_pair(Url {
+    ok: true, error: Error::NoError, scheme: 1, host_kind: 1, host_start: 7, host_end: 8, port: 0,
+    has_port: false, path_start: 8, path_end: 9, has_query: false, query_end: 9, has_fragment: false,
+    len: 9, v4: 0, v6_hi: 0, v6_lo: 0,
+}, [104, 116, 116, 112, 58, 47, 47, 97, 47, 0, 0, 0, 0] => [104, 116, 116, 112, 58, 47, 47, 97, 47, 63, 97, 61, 98], [97], [98]) == Url {
+    ok: true, error: Error::NoError, scheme: 1, host_kind: 1, host_start: 7, host_end: 8, port: 0,
+    has_port: false, path_start: 8, path_end: 9, has_query: true, query_end: 13, has_fragment: false,
+    len: 13, v4: 0, v6_hi: 0, v6_lo: 0,
+};
+example append_pair(Url {
+    ok: true, error: Error::NoError, scheme: 1, host_kind: 1, host_start: 7, host_end: 8, port: 0,
+    has_port: false, path_start: 8, path_end: 9, has_query: false, query_end: 9, has_fragment: false,
+    len: 9, v4: 0, v6_hi: 0, v6_lo: 0,
+}, [104, 116, 116, 112, 58, 47, 47, 97, 47] => [104, 116, 116, 112, 58, 47, 47, 97, 47], [97], [98]) != Url {
+    ok: true, error: Error::NoError, scheme: 1, host_kind: 1, host_start: 7, host_end: 8, port: 0,
+    has_port: false, path_start: 8, path_end: 9, has_query: false, query_end: 9, has_fragment: false,
+    len: 9, v4: 0, v6_hi: 0, v6_lo: 0,
+};
+
+/// `url.set_query(Some(query))` (`present`) or `url.set_query(None)`: tabs, CR and LF are
+/// dropped, the rest is percent-encoded like url's special-query set; the fragment stays.
+pub fn set_query(u: Url, s: &mut [u8], query: &[u8], present: bool) -> Url
+    requires u.ok && shape(u) && u.len <= s.len()
+    ensures result.ok ==> shape(result) && result.len <= s.len() && result.path_start == u.path_start
+        && result.path_end == u.path_end && result.has_query == present
+    ensures result.ok ==> forall |i in 0..u.path_end| s[i] == old(s)[i]
+    ensures !result.ok ==> forall |i in 0..s.len()| s[i] == old(s)[i];
+
+example set_query(Url {
+    ok: true, error: Error::NoError, scheme: 1, host_kind: 1, host_start: 7, host_end: 8, port: 0,
+    has_port: false, path_start: 8, path_end: 9, has_query: false, query_end: 9, has_fragment: false,
+    len: 9, v4: 0, v6_hi: 0, v6_lo: 0,
+}, [104, 116, 116, 112, 58, 47, 47, 97, 47] => [104, 116, 116, 112, 58, 47, 47, 97, 47], [], false) == Url {
+    ok: true, error: Error::NoError, scheme: 1, host_kind: 1, host_start: 7, host_end: 8, port: 0,
+    has_port: false, path_start: 8, path_end: 9, has_query: false, query_end: 9, has_fragment: false,
+    len: 9, v4: 0, v6_hi: 0, v6_lo: 0,
+};
+example set_query(Url {
+    ok: true, error: Error::NoError, scheme: 1, host_kind: 1, host_start: 7, host_end: 8, port: 0,
+    has_port: false, path_start: 8, path_end: 9, has_query: false, query_end: 9, has_fragment: false,
+    len: 9, v4: 0, v6_hi: 0, v6_lo: 0,
+}, [104, 116, 116, 112, 58, 47, 47, 97, 47] => [104, 116, 116, 112, 58, 47, 47, 97, 47], [], false) != Url {
+    ok: true, error: Error::NoError, scheme: 1, host_kind: 1, host_start: 7, host_end: 8, port: 0,
+    has_port: false, path_start: 8, path_end: 9, has_query: true, query_end: 10, has_fragment: false,
+    len: 10, v4: 0, v6_hi: 0, v6_lo: 0,
+};
+
+/// `url.set_path(path)` for a path that the strict parser accepts as it stands (starting
+/// with `/`, URL code points, valid escapes, no dot segment, no `?` or `#`); anything else
+/// is refused with `s` unchanged. The query and fragment stay.
+pub fn set_path(u: Url, s: &mut [u8], path: &[u8]) -> Url
+    requires u.ok && shape(u) && u.len <= s.len()
+    ensures result.ok ==> shape(result) && result.len <= s.len() && result.path_start == u.path_start
+        && result.path_end == u.path_start + path.len()
+    ensures result.ok ==> forall |i in 0..u.path_start| s[i] == old(s)[i]
+    ensures !result.ok ==> forall |i in 0..s.len()| s[i] == old(s)[i]
+    ensures path.len() == 0 ==> !result.ok;
+
+example set_path(Url {
+    ok: true, error: Error::NoError, scheme: 1, host_kind: 1, host_start: 7, host_end: 8, port: 0,
+    has_port: false, path_start: 8, path_end: 9, has_query: false, query_end: 9, has_fragment: false,
+    len: 9, v4: 0, v6_hi: 0, v6_lo: 0,
+}, [104, 116, 116, 112, 58, 47, 47, 97, 47] => [104, 116, 116, 112, 58, 47, 47, 97, 47], []) == Url {
+    ok: false, error: Error::Path, scheme: 0, host_kind: 0, host_start: 0, host_end: 0, port: 0,
+    has_port: false, path_start: 0, path_end: 0, has_query: false, query_end: 0, has_fragment: false,
+    len: 0, v4: 0, v6_hi: 0, v6_lo: 0,
+};
+example set_path(Url {
+    ok: true, error: Error::NoError, scheme: 1, host_kind: 1, host_start: 7, host_end: 8, port: 0,
+    has_port: false, path_start: 8, path_end: 9, has_query: false, query_end: 9, has_fragment: false,
+    len: 9, v4: 0, v6_hi: 0, v6_lo: 0,
+}, [104, 116, 116, 112, 58, 47, 47, 97, 47] => [104, 116, 116, 112, 58, 47, 47, 97, 47], []) != Url {
+    ok: true, error: Error::NoError, scheme: 1, host_kind: 1, host_start: 7, host_end: 8, port: 0,
+    has_port: false, path_start: 8, path_end: 9, has_query: false, query_end: 9, has_fragment: false,
+    len: 9, v4: 0, v6_hi: 0, v6_lo: 0,
+};
+
+// ---------------------------------------------------------------------------------------
+// application/x-www-form-urlencoded
+// ---------------------------------------------------------------------------------------
+
+/// `form_urlencoded::byte_serialize(input)` into `out`: `*-._`, digits and letters as they
+/// are, space as `+`, every other byte `%XX` (uppercase). `out` unchanged when too small.
+pub fn form_serialize(input: &[u8], out: &mut [u8]) -> Written
+    ensures result.ok ==> input.len() <= result.n && result.n <= out.len() && result.n <= 3 * input.len()
+    ensures result.ok ==> forall |i in result.n..out.len()| out[i] == old(out)[i]
+    ensures !result.ok ==> forall |i in 0..out.len()| out[i] == old(out)[i]
+    ensures !result.ok ==> result.n == 0
+    ensures input.len() <= MAX_PART && out.len() >= 3 * input.len() ==> result.ok;
+
+example form_serialize([97, 32, 38], [0, 0, 0, 0, 0] => [97, 43, 37, 50, 54]) == Written { ok: true, n: 5 };
+example form_serialize([97, 32, 38], [0, 0, 0, 0, 0] => [97, 43, 37, 50, 54]) != Written { ok: true, n: 2 };
+
+/// The next non-empty `&`-separated sequence of a form body from `at`, split at its first
+/// `=` (`form_urlencoded::parse`).
+pub fn form_next(input: &[u8], at: usize) -> Pair
+    ensures result.found ==> at <= result.name_start && result.name_start < result.next
+        && result.name_start <= result.name_end && result.name_end <= result.value_start
+        && result.value_start <= result.value_end && result.value_end <= result.next
+        && result.next <= input.len() && (result.name_start < result.name_end || result.name_end < result.value_end || result.value_start == result.name_end + 1)
+    ensures !result.found ==> result == NO_PAIR
+    ensures at >= input.len() ==> !result.found;
+
+example form_next([97, 61, 98], 0) == Pair { found: true, name_start: 0, name_end: 1, value_start: 2, value_end: 3, next: 3 };
+example form_next([97, 61, 98], 0) != Pair { found: true, name_start: 0, name_end: 1, value_start: 2, value_end: 4, next: 3 };
+
+/// A form name or value `input[start..end]` decoded: `+` as space, `%XX` as the byte (a
+/// `%` without two hex digits stays), then invalid UTF-8 replaced by U+FFFD as
+/// `String::from_utf8_lossy` does. `out` unchanged when too small.
+pub fn form_decode(input: &[u8], start: usize, end: usize, out: &mut [u8]) -> Written
+    ensures result.ok ==> start <= end && end <= input.len() && result.n <= out.len() && result.n <= 3 * (end - start)
+    ensures result.ok ==> forall |i in result.n..out.len()| out[i] == old(out)[i]
+    ensures !result.ok ==> forall |i in 0..out.len()| out[i] == old(out)[i]
+    ensures !result.ok ==> result.n == 0;
+
+example form_decode([97, 43, 37, 52, 49], 0, 5, [0, 0, 0] => [97, 32, 65]) == Written { ok: true, n: 3 };
+example form_decode([97, 43, 37, 52, 49], 0, 5, [0, 0, 0] => [97, 32, 65]) != Written { ok: true, n: 16 };

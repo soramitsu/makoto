@@ -1,0 +1,80 @@
+use kg_bytes::put;
+use kg_bytes::put_le64;
+use kg_bytes::get_le64;
+use kg_crc64::crc64;
+
+pub fn write_header(schema: &[u8; 16], payload_len: u64, crc: u64, out: &mut [u8]) -> bool {
+    if out.len() < 40 {
+        return false;
+    }
+    let a: Option<usize> = put_le64(&mut out, 23, payload_len);
+    let b: Option<usize> = put_le64(&mut out, 31, crc);
+    let n: usize = 16;
+    for i in 0..n
+        invariant n == 16 && out.len() >= 40 && out.len() == old(out).len()
+        invariant le64(out@, 23) == payload_len as int && le64(out@, 31) == crc as int
+        invariant forall |k in 0..i| out[6 + k] == schema[k]
+        invariant forall |k in 40..out.len()| out[k] == old(out)[k]
+    {
+        out[6 + i] = schema[i];
+    }
+    out[0] = 78;
+    out[1] = 82;
+    out[2] = 84;
+    out[3] = 48;
+    out[4] = 0;
+    out[5] = 0;
+    out[22] = 0;
+    out[39] = 2;
+    true
+}
+
+pub fn check_header(input: &[u8], schema: &[u8; 16], payload_crc: u64) -> bool {
+    if input.len() < 40 {
+        return false;
+    }
+    if !(input[0] == 78 && input[1] == 82 && input[2] == 84 && input[3] == 48) {
+        return false;
+    }
+    if input[4] != 0 || input[5] != 0 || input[22] != 0 || input[39] != 2 {
+        return false;
+    }
+    let n: usize = 16;
+    for i in 0..n
+        invariant n == 16 && input.len() >= 40
+        invariant forall |k in 0..i| input[6 + k] == schema[k]
+    {
+        if input[6 + i] != schema[i] {
+            return false;
+        }
+    }
+    let length: u64 = get_le64(&input, 23);
+    let crc: u64 = get_le64(&input, 31);
+    let payload: usize = input.len() - 40;
+    if length != payload as u64 {
+        return false;
+    }
+    crc == payload_crc
+}
+
+pub fn schema_preimage(name: &[u8], out: &mut [u8]) -> Option<usize> {
+    let prefix: [u8; 20] = TYPE_NAME_PREFIX;
+    if out.len() < 20 {
+        return None;
+    }
+    if name.len() > out.len() - 20 {
+        return None;
+    }
+    let a: Option<usize> = put(&mut out, 0, &prefix);
+    let b: Option<usize> = put(&mut out, 20, &name);
+    Some(20 + name.len())
+}
+
+pub fn seal(schema: &[u8; 16], out: &mut [u8], frame_len: usize) -> bool {
+    if frame_len < 40 || frame_len > out.len() {
+        return false;
+    }
+    let crc: u64 = crc64(&out[40..frame_len]);
+    let length: u64 = (frame_len - 40) as u64;
+    write_header(&schema, length, crc, &mut out)
+}

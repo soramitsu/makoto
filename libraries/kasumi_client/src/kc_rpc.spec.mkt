@@ -1,0 +1,186 @@
+// The low-level Kasumi client: one function per KasumiData RPC, each one unary call over
+// a `tonic` pool with the response checks of kasumi/crates/kasumi-client (no retries:
+// the Rust `KasumiClient` does not retry either; see `kc_state` for niue-core's rules).
+//
+// Every function takes byte buffers and scalars and returns an `Answer`
+// (`kc_check.spec.mkt`). Response bytes go to `out` (cleared first); `[start, end)` of
+// the answer is the part of `out` the function describes. `deadline` is absolute
+// milliseconds of the steady clock (`tokio::deadline`), `deadline::NEVER` for none.
+
+use kc_check::Answer;
+
+/// The connection to one Kasumi data listener: a pool for writes and one for reads
+/// (the Rust client's `inner` and `read_channel`), and the bearer token. Make one with
+/// `connect`; the fields are public only so that examples can name a client without pools.
+pub struct Client {
+    pub writes: Option<tn_pool::Pool>,
+    pub reads: Option<tn_pool::Pool>,
+    pub token: Vec<u8>,
+}
+
+/// Connection setup of `kasumi-transport::grpc_channel`: TCP connect and TLS 1.3
+/// handshake within 5 s, ALPN `h2` required, a client certificate when `cert_chain` and
+/// `key` are given (PEM), the server certificate verified against `roots` (PEM, never
+/// empty) for `server_name` and, when `pins` is not empty, its SHA-256 among `pins`
+/// (32 octets each). `authority` is the `:authority` (the origin's host, with the port
+/// unless 443). `workers` connections per pool (each carries one call at a time) and a
+/// queue of 64 per pool. `None` when an argument is refused (including a bearer token
+/// outside 1 to 32768 visible ASCII octets) or the pools cannot start; connections
+/// are opened by the first calls.
+pub fn connect(
+    host: &[u8],
+    port: u16,
+    server_name: &[u8],
+    authority: &[u8],
+    roots: &[u8],
+    cert_chain: &[u8],
+    key: &[u8],
+    pins: &[u8],
+    token: &[u8],
+    workers: u64,
+) -> Option<Client>
+    uses alloc, net, time, thread
+    ensures roots.len() == 0 ==> match result { None => true, Some(_) => false };
+
+example connect([108], 443, [108], [108], [], [], [], [], [97], 1) admits None;
+example connect([108], 443, [108], [108], [], [], [], [], [97], 1)
+    forbids Some(Client { writes: None, reads: None, token: [97] });
+
+/// Stops both pools (queued calls still run).
+pub fn close(c: &Client) -> bool
+    uses alloc, thread
+    ensures match c.writes { None => match c.reads { None => !result, Some(_) => true }, Some(_) => true };
+
+example close(Client { writes: None, reads: None, token: [97] }) admits false;
+example close(Client { writes: None, reads: None, token: [97] }) forbids true;
+
+/// `ReadSnapshot`: `request_json` is the `ReadSnapshotRequest` JSON. The reply must be
+/// the strict snapshot envelope (field 1, a canonical length of at most `max_json`
+/// octets, nothing after it); `[start, end)` is the JSON. `grpc-timeout` is sent with a
+/// deadline. The JSON's own limits and semantic checks are the caller's (see NOTES).
+pub fn read_snapshot(c: &Client, request_json: &[u8], max_json: usize, deadline: u64, out: &mut Vec<u8>) -> Answer
+    uses alloc, thread, time
+    ensures kc_check::answer_ok(result);
+
+example read_snapshot(Client { writes: None, reads: None, token: [97] }, [123, 125], 16, 0, [] => [])
+    admits Answer { ok: false, kind: 3, grpc: 14, db: 0, sent: false, refused: false, revision: 0, count: 0,
+        policy_epoch: 0, schema_epoch: 0, start: 0, end: 0 };
+example read_snapshot(Client { writes: None, reads: None, token: [97] }, [123, 125], 16, 0, [] => [])
+    forbids Answer { ok: true, kind: 3, grpc: 14, db: 0, sent: false, refused: false, revision: 0, count: 0,
+        policy_epoch: 0, schema_epoch: 0, start: 0, end: 0 };
+
+/// `Query`: the `QueryResponse` is decoded strictly (the literal traversal) and checked:
+/// not both rows and aggregates, no cursor with aggregates, at most `limit` rows (when
+/// `limit` is not 0), every row with a document whose id is not empty and whose version
+/// is non-zero and at most the revision, every score finite. `revision` and `count`
+/// (rows, or aggregates) describe the reply; `[start, end)` is the whole message, to be
+/// walked with `kasumi_proto` (`prost::seek_field`, `decode_query_row`).
+pub fn query(c: &Client, request_json: &[u8], limit: u64, max_wire: usize, deadline: u64, out: &mut Vec<u8>) -> Answer
+    uses alloc, thread, time
+    ensures kc_check::answer_ok(result);
+
+example query(Client { writes: None, reads: None, token: [97] }, [123, 125], 1, 16, 0, [] => [])
+    admits Answer { ok: false, kind: 3, grpc: 14, db: 0, sent: false, refused: false, revision: 0, count: 0,
+        policy_epoch: 0, schema_epoch: 0, start: 0, end: 0 };
+example query(Client { writes: None, reads: None, token: [97] }, [123, 125], 1, 16, 0, [] => [])
+    forbids Answer { ok: true, kind: 3, grpc: 14, db: 0, sent: false, refused: false, revision: 0, count: 0,
+        policy_epoch: 0, schema_epoch: 0, start: 0, end: 0 };
+
+/// `Get` of `collection`/`id`: no document gives `count == 0`; a document must carry the
+/// requested id, a non-zero version (`revision`) and a body (`[start, end)`), `count == 1`.
+pub fn get(c: &Client, collection: &[u8], id: &[u8], deadline: u64, out: &mut Vec<u8>) -> Answer
+    uses alloc, thread, time
+    ensures kc_check::answer_ok(result);
+
+example get(Client { writes: None, reads: None, token: [97] }, [97], [98], 0, [] => [])
+    admits Answer { ok: false, kind: 3, grpc: 14, db: 0, sent: false, refused: false, revision: 0, count: 0,
+        policy_epoch: 0, schema_epoch: 0, start: 0, end: 0 };
+example get(Client { writes: None, reads: None, token: [97] }, [97], [98], 0, [] => [])
+    forbids Answer { ok: true, kind: 3, grpc: 14, db: 0, sent: false, refused: false, revision: 0, count: 0,
+        policy_epoch: 0, schema_epoch: 0, start: 0, end: 0 };
+
+/// `Mutate` of the `MutationBatch` JSON `batch_json`, whose distinct targets are
+/// `targets` (`kc_check::push_target`, sorted, never empty): the `WriteReceipt` is checked
+/// by `kc_check::check_write_receipt` against them. No `grpc-timeout` (the Rust client
+/// bounds a mutation locally only).
+pub fn mutate(c: &Client, batch_json: &[u8], targets: &[u8], deadline: u64, out: &mut Vec<u8>) -> Answer
+    uses alloc, thread, time
+    ensures kc_check::answer_ok(result);
+
+example mutate(Client { writes: None, reads: None, token: [97] }, [123, 125], [47, 97, 47, 98], 0, [] => [])
+    admits Answer { ok: false, kind: 3, grpc: 14, db: 0, sent: false, refused: false, revision: 0, count: 0,
+        policy_epoch: 0, schema_epoch: 0, start: 0, end: 0 };
+example mutate(Client { writes: None, reads: None, token: [97] }, [123, 125], [47, 97, 47, 98], 0, [] => [])
+    forbids Answer { ok: true, kind: 3, grpc: 14, db: 0, sent: false, refused: false, revision: 0, count: 0,
+        policy_epoch: 0, schema_epoch: 0, start: 0, end: 0 };
+
+/// `AdmitMutationCapacity` of the `AdmitMutationCapacity` JSON `request_json`: a reply of
+/// at most 8192 octets whose JSON passes `kc_check::check_admission` for `tenant` and
+/// the batch digest `digest`.
+pub fn admit_capacity(c: &Client, request_json: &[u8], tenant: &[u8], digest: &[u8], deadline: u64, out: &mut Vec<u8>) -> Answer
+    uses alloc, thread, time
+    ensures kc_check::answer_ok(result);
+
+example admit_capacity(Client { writes: None, reads: None, token: [97] }, [123, 125], [116], [100], 0, [] => [])
+    admits Answer { ok: false, kind: 3, grpc: 14, db: 0, sent: false, refused: false, revision: 0, count: 0,
+        policy_epoch: 0, schema_epoch: 0, start: 0, end: 0 };
+example admit_capacity(Client { writes: None, reads: None, token: [97] }, [123, 125], [116], [100], 0, [] => [])
+    forbids Answer { ok: true, kind: 3, grpc: 14, db: 0, sent: false, refused: false, revision: 0, count: 0,
+        policy_epoch: 0, schema_epoch: 0, start: 0, end: 0 };
+
+/// `Receipt` of `idempotency_key` (`resolve_mutation`): a deadline is required and sent
+/// as `grpc-timeout`; the reply passes `kc_check::check_receipt` for the scope, digest
+/// and targets; an answer that arrives at or after the deadline is DeadlineExceeded.
+pub fn receipt(
+    c: &Client,
+    idempotency_key: &[u8],
+    tenant: &[u8],
+    incarnation: &[u8],
+    principal: &[u8],
+    digest: &[u8],
+    targets: &[u8],
+    deadline: u64,
+    out: &mut Vec<u8>,
+) -> Answer
+    uses alloc, thread, time
+    ensures kc_check::answer_ok(result);
+
+example receipt(Client { writes: None, reads: None, token: [97] }, [107], [116], [105], [112], [100], [], 5, [] => [])
+    admits Answer { ok: false, kind: 3, grpc: 14, db: 0, sent: false, refused: false, revision: 0, count: 0,
+        policy_epoch: 0, schema_epoch: 0, start: 0, end: 0 };
+example receipt(Client { writes: None, reads: None, token: [97] }, [107], [116], [105], [112], [100], [], 5, [] => [])
+    forbids Answer { ok: true, kind: 3, grpc: 14, db: 0, sent: false, refused: false, revision: 0, count: 0,
+        policy_epoch: 0, schema_epoch: 0, start: 0, end: 0 };
+
+/// The staged writes and the remaining calls, by RPC number:
+/// `RPC_BEGIN_STAGED`, `RPC_APPEND_STAGED`, `RPC_FINALIZE_STAGED` (a `WriteReceipt`,
+/// checked without targets: `revision`, `count`), `RPC_STOP_STAGED`, `RPC_STAGED_STATUS`,
+/// `RPC_READ_RESTORE_LINEAGE` (a bytes message: `[start, end)` is its JSON),
+/// `RPC_READ_CHANGE_FEED`, `RPC_OPEN_SNAPSHOT_LEASE`, `RPC_READ_SNAPSHOT_PAGE`,
+/// `RPC_SCAN_SNAPSHOT_PAGE` (the strict envelope with at most `max_json` octets),
+/// `RPC_CLOSE_SNAPSHOT_LEASE` (`request` is the lease id; an empty reply) and
+/// `RPC_COLLECTIONS` (`request` ignored; `count` definitions). `max_json` applies to the
+/// envelope and bytes replies.
+pub const RPC_BEGIN_STAGED: u8 = 1;
+pub const RPC_APPEND_STAGED: u8 = 2;
+pub const RPC_FINALIZE_STAGED: u8 = 3;
+pub const RPC_STOP_STAGED: u8 = 4;
+pub const RPC_STAGED_STATUS: u8 = 5;
+pub const RPC_READ_RESTORE_LINEAGE: u8 = 6;
+pub const RPC_READ_CHANGE_FEED: u8 = 7;
+pub const RPC_OPEN_SNAPSHOT_LEASE: u8 = 8;
+pub const RPC_READ_SNAPSHOT_PAGE: u8 = 9;
+pub const RPC_SCAN_SNAPSHOT_PAGE: u8 = 10;
+pub const RPC_CLOSE_SNAPSHOT_LEASE: u8 = 11;
+pub const RPC_COLLECTIONS: u8 = 12;
+
+pub fn other(c: &Client, rpc: u8, request: &[u8], max_json: usize, deadline: u64, out: &mut Vec<u8>) -> Answer
+    uses alloc, thread, time
+    ensures kc_check::answer_ok(result);
+
+example other(Client { writes: None, reads: None, token: [97] }, 5, [123, 125], 16, 0, [] => [])
+    admits Answer { ok: false, kind: 3, grpc: 14, db: 0, sent: false, refused: false, revision: 0, count: 0,
+        policy_epoch: 0, schema_epoch: 0, start: 0, end: 0 };
+example other(Client { writes: None, reads: None, token: [97] }, 5, [123, 125], 16, 0, [] => [])
+    forbids Answer { ok: true, kind: 3, grpc: 14, db: 0, sent: false, refused: false, revision: 0, count: 0,
+        policy_epoch: 0, schema_epoch: 0, start: 0, end: 0 };

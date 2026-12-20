@@ -1,0 +1,201 @@
+pub fn gave_up(parked: i64, now: u64, deadline_ms: u64) -> WaitError {
+    if now >= deadline_ms {
+        return WaitError { kind: TIMEOUT, status: parked };
+    }
+    WaitError { kind: CANCELLED, status: parked }
+}
+
+pub fn fail(kind: u8) -> WaitError {
+    WaitError { kind: kind, status: 0 }
+}
+
+/// The offset of `ticket`'s entry, or `words.len()` when it is not queued.
+fn find(words: &[u64], ticket: u64) -> usize
+    ensures result == words.len() || result + 3 < words.len()
+{
+    let n: usize = words.len();
+    let mut k: usize = 0;
+    while k < n && n - k > 3
+        invariant k <= n && n == words.len()
+        decreases n - k
+    {
+        if words[k] == ticket {
+            return k;
+        }
+        k = k + 4;
+    }
+    n
+}
+
+impl Waiters {
+    pub fn empty() -> Waiters {
+        let words: Vec<u64> = vec_new();
+        Waiters { words: words, next_ticket: 0, size: 0 }
+    }
+
+    pub fn enqueue(&mut self, task: u64, want: u64) -> Option<u64> {
+        // Work on a local vector: the checker follows the length of a local
+        // through pushes, not of a field reached through `self`.
+        let empty: Vec<u64> = vec_new();
+        let mut w: Vec<u64> = mem_replace(&mut self.words, empty);
+        let ok: bool = vec_try_reserve(&mut w, 4);
+        if !ok {
+            self.words = w;
+            return None;
+        }
+        let ticket: u64 = self.next_ticket;
+        let entry: [u64; 4] = [ticket, task, want, WAITING];
+        vec_extend_from_slice(&mut w, &entry);
+        self.words = w;
+        if self.size < 18446744073709551615 {
+            self.size = self.size + 1;
+        }
+        // Tickets stop advancing at the last value; 2^64 waits do not happen.
+        if ticket < 18446744073709551615 {
+            self.next_ticket = ticket + 1;
+        }
+        Some(ticket)
+    }
+
+    pub fn state(&self, ticket: u64) -> u64 {
+        let k: usize = find(&self.words, ticket);
+        if k == self.words.len() {
+            return ABSENT;
+        }
+        let s: u64 = self.words[k + 3];
+        if s > ABSENT {
+            return ABSENT;
+        }
+        s
+    }
+
+    pub fn leave(&mut self, ticket: u64) -> u64 {
+        let k: usize = find(&self.words, ticket);
+        if k == self.words.len() {
+            return ABSENT;
+        }
+        let mut s: u64 = self.words[k + 3];
+        if s > ABSENT {
+            s = ABSENT;
+        }
+        let mut i: u64 = 0;
+        while i < 4
+            decreases 4 - i
+        {
+            if k < self.words.len() {
+                let gone: u64 = vec_remove(&mut self.words, k);
+            }
+            i = i + 1;
+        }
+        if self.size > 0 {
+            self.size = self.size - 1;
+        }
+        s
+    }
+
+    pub fn any_waiting(&self) -> bool {
+        let n: usize = self.words.len();
+        let mut k: usize = 0;
+        while k < n && n - k > 3
+            invariant k <= n && n == self.words.len()
+            decreases n - k
+        {
+            if self.words[k + 3] == WAITING {
+                return true;
+            }
+            k = k + 4;
+        }
+        false
+    }
+
+    pub fn grant(&mut self, room: u64) -> u64 {
+        let given: u64 = grant_words(&mut self.words, room);
+        given
+    }
+
+    pub fn next_to_wake(&mut self, closing: bool) -> Wake {
+        let w: Wake = wake_words(&mut self.words, closing);
+        w
+    }
+
+    pub fn count(&self) -> u64 {
+        self.size
+    }
+}
+
+fn grant_words(w: &mut [u64], room: u64) -> u64
+    ensures result <= room
+{
+    let n: usize = w.len();
+    let mut k: usize = 0;
+    let mut given: u64 = 0;
+    while k < n && n - k > 3
+        invariant k <= n && n == w.len() && given <= room
+        decreases n - k
+    {
+        if w[k + 3] == WAITING {
+            let want: u64 = w[k + 2];
+            if want > room - given {
+                return given;
+            }
+            given = given + want;
+            w[k + 3] = GRANTED;
+        }
+        k = k + 4;
+    }
+    given
+}
+
+fn wake_words(w: &mut [u64], closing: bool) -> Wake
+    ensures result.ok || result.task == 0
+{
+    let n: usize = w.len();
+    let mut k: usize = 0;
+    while k < n && n - k > 3
+        invariant k <= n && n == w.len()
+        decreases n - k
+    {
+        let s: u64 = w[k + 3];
+        if s == GRANTED {
+            w[k + 3] = WOKEN;
+            return Wake { ok: true, task: w[k + 1] };
+        }
+        if closing && s == WAITING {
+            w[k + 3] = RELEASED;
+            return Wake { ok: true, task: w[k + 1] };
+        }
+        k = k + 4;
+    }
+    Wake { ok: false, task: 0 }
+}
+
+#[test]
+fn waiters_grant_in_arrival_order() uses io, alloc {
+    let mut q: Waiters = Waiters::empty();
+    let a: Option<u64> = q.enqueue(10, 2);
+    let b: Option<u64> = q.enqueue(11, 5);
+    let c: Option<u64> = q.enqueue(12, 1);
+    // Room for 4: the first (2) fits, the second (5) does not, and the
+    // third (1) must not overtake it.
+    let g: u64 = q.grant(4);
+    let w1: Wake = q.next_to_wake(false);
+    let w2: Wake = q.next_to_wake(false);
+    let s0: u64 = q.state(0);
+    let s1: u64 = q.state(1);
+    let gone: u64 = q.leave(1);
+    let g2: u64 = q.grant(2);
+    let w3: Wake = q.next_to_wake(false);
+    let left: u64 = q.count();
+    let closing: Wake = q.next_to_wake(true);
+    print_uint(g);
+    print_uint(if w1.ok { w1.task } else { 0 });
+    print_uint(if w2.ok { 1 } else { 0 });
+    print_uint(s0);
+    print_uint(s1);
+    print_uint(gone);
+    print_uint(g2);
+    print_uint(if w3.ok { w3.task } else { 0 });
+    print_uint(left);
+    print_uint(if closing.ok { 1 } else { 0 });
+    println();
+}

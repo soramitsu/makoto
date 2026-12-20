@@ -1,0 +1,1294 @@
+// Bodies of the owner-private directory, file, lock and journal operations.
+
+use fs_custody::E_INVALID;
+use fs_custody::E_UNSAFE;
+use fs_custody::E_CHANGED;
+use fs_custody::E_TOO_LARGE;
+use fs_custody::E_SHORT;
+use fs_custody::E_VISIBLE;
+use fs_custody::E_TORN;
+use fs_custody::MAX_PATH;
+use fs_custody::MAX_RECORD;
+use fs_custody::RECORD_HEADER;
+use fs_custody::JOURNAL_HEADER;
+use fs_custody::valid_name;
+use fs_custody::valid_exact_path;
+use fs_custody::join_path;
+use fs_custody::crc32_update;
+use fs_custody::put_record_header;
+use fs_custody::recover_records;
+use fs_custody::put_journal_header;
+use fs_custody::read_journal_header;
+use fs_custody::RecordScan;
+
+// Host modes of `os_open` (crates/makoto-cgen/src/host_io.c, open_run).
+const MODE_CREATE_WRITE: u8 = 1;
+const MODE_DIR: u8 = 2;
+const MODE_LOCK: u8 = 3;
+const MODE_PRIVATE_READ: u8 = 4;
+const MODE_CREATE_RW: u8 = 5;
+
+const ENOENT: i64 = -2;
+
+fn empty_path() -> PathBytes
+    ensures result.len == 0
+{
+    PathBytes { len: 0, bytes: [0u8; 1024] }
+}
+
+fn zero_snapshot() -> Snapshot {
+    Snapshot { device: 0, inode: 0, links: 0, size: 0, modified_s: 0, modified_ns: 0, changed_s: 0, changed_ns: 0 }
+}
+
+// Copy `src` into a path buffer; the caller has checked `src.len() <= MAX_PATH`.
+fn path_from(src: &[u8]) -> PathBytes
+    requires src.len() <= MAX_PATH
+    ensures result.len == src.len()
+{
+    let mut p: PathBytes = empty_path();
+    let mut i: usize = 0;
+    while i < src.len()
+        invariant i <= src.len() && src.len() <= MAX_PATH
+        decreases src.len() - i
+    {
+        p.bytes[i] = src[i];
+        i += 1;
+    }
+    p.len = src.len();
+    p
+}
+
+fn word(b: &[u8; 64], at: usize) -> u64
+    requires at + 8 <= 64
+{
+    let mut v: u64 = 0;
+    let mut i: usize = 0;
+    while i < 8
+        invariant i <= 8
+        decreases 8 - i
+    {
+        v = v | ((b[at + i] as u64) <<% ((8 * i) as u32));
+        i += 1;
+    }
+    v
+}
+
+// The eight metadata words of an open regular file.
+fn snapshot_of(h: i64) -> Result<Snapshot, i64>
+    uses fs
+    ensures is_err(result) ==> fs_error(err_spec(result))
+{
+    let mut b: [u8; 64] = [0u8; 64];
+    let r: i64 = os_file_snapshot(h, &mut b);
+    if r < 0 {
+        return Err(r);
+    }
+    Ok(Snapshot {
+        device: word(&b, 0),
+        inode: word(&b, 8),
+        links: word(&b, 16),
+        size: word(&b, 24),
+        modified_s: word(&b, 32),
+        modified_ns: word(&b, 40),
+        changed_s: word(&b, 48),
+        changed_ns: word(&b, 56),
+    })
+}
+
+fn same_object(a: &Snapshot, b: &Snapshot) -> bool {
+    a.device == b.device && a.inode == b.inode
+}
+
+fn unchanged(a: &Snapshot, b: &Snapshot) -> bool {
+    same_object(&a, &b) && a.links == b.links && a.size == b.size && a.modified_s == b.modified_s
+        && a.modified_ns == b.modified_ns && a.changed_s == b.changed_s && a.changed_ns == b.changed_ns
+}
+
+// Close `h` and return `code`: the failure path after a host open.
+fn fail_closing(h: i64, code: i64) -> i64
+    uses fs
+    requires fs_error(code)
+    ensures fs_error(result)
+{
+    let _ = os_close(h);
+    code
+}
+
+// Pass a failure code through unchanged. Returning `Err(fail_code(e))` instead of `Err(e)`
+// for an `e` bound from another call's `Err` keeps the error-set postcondition within the
+// native prover (see NOTES.md, checker notes); for every code a callee can return it is `e`.
+fn fail_code(e: i64) -> i64
+    ensures fs_error(result)
+    ensures fs_error(e) ==> result == e
+{
+    if (-4095 <= e && e <= -1) || (-5007 <= e && e <= -5001) {
+        return e;
+    }
+    E_INVALID
+}
+
+// Open each directory prefix of `p.bytes[..n]` that ends just before a slash, refusing a
+// link in its final component, and, when `whole`, `p.bytes[..n]` itself.
+fn walk(p: &PathBytes, n: usize, whole: bool) -> Result<(), i64>
+    uses fs
+    requires n <= MAX_PATH
+    ensures is_err(result) ==> fs_error(err_spec(result))
+{
+    let mut i: usize = 1;
+    while i < n
+        invariant 1 <= i && n <= MAX_PATH
+        decreases n - i
+    {
+        if p.bytes[i] == 47 {
+            let h: i64 = os_open(&p.bytes, i, MODE_DIR);
+            if h < 0 {
+                return Err(h);
+            }
+            let c: i64 = os_close(h);
+            if c < 0 {
+                return Err(c);
+            }
+        }
+        i += 1;
+    }
+    if whole {
+        let h: i64 = os_open(&p.bytes, n, MODE_DIR);
+        if h < 0 {
+            return Err(h);
+        }
+        let c: i64 = os_close(h);
+        if c < 0 {
+            return Err(c);
+        }
+    }
+    Ok(())
+}
+
+// The path `dir/name` for a directory state, or zero length when it is invalid.
+fn child_path(d: &DirState, name: &[u8]) -> PathBytes
+    ensures result.len <= MAX_PATH
+{
+    if d.path.len > MAX_PATH || d.path.len == 0 {
+        return empty_path();
+    }
+    let mut bytes: [u8; 1024] = [0u8; 1024];
+    let n: usize = join_path(&d.path.bytes[0..d.path.len], &name, &mut bytes);
+    if n > MAX_PATH {
+        return empty_path();
+    }
+    PathBytes { len: n, bytes: bytes }
+}
+
+// Length of the parent spelling of an absolute path whose last slash is at `k`.
+fn parent_len(k: usize) -> usize
+    ensures result >= 1
+    ensures k >= 1 ==> result == k
+    ensures k == 0 ==> result == 1
+{
+    if k == 0 {
+        return 1;
+    }
+    k
+}
+
+// Index of the last slash of `p.bytes[0..p.len]`, 0 when only the leading one.
+fn last_slash_of(p: &PathBytes) -> usize
+    requires 1 <= p.len && p.len <= MAX_PATH
+    ensures result < p.len
+{
+    let mut i: usize = p.len - 1;
+    while i > 0
+        invariant i < p.len && p.len <= MAX_PATH
+        decreases i
+    {
+        if p.bytes[i] == 47 {
+            return i;
+        }
+        i -= 1;
+    }
+    0
+}
+
+// The path of the sibling `name` of the file at `f`, or zero length when it is invalid.
+fn sibling_path(f: &PathBytes, name: &[u8]) -> PathBytes
+    ensures result.len <= MAX_PATH
+{
+    if f.len < 2 || f.len > MAX_PATH {
+        return empty_path();
+    }
+    let k: usize = last_slash_of(&f);
+    let pe: usize = parent_len(k);
+    if pe >= f.len {
+        return empty_path();
+    }
+    let mut bytes: [u8; 1024] = [0u8; 1024];
+    let n: usize = join_path(&f.bytes[0..pe], &name, &mut bytes);
+    if n > MAX_PATH {
+        return empty_path();
+    }
+    PathBytes { len: n, bytes: bytes }
+}
+
+fn dir_ok(d: &DirState) -> bool
+    ensures result ==> d.h >= 1 && 1 <= d.path.len && d.path.len <= MAX_PATH
+{
+    d.h >= 1 && d.path.len >= 1 && d.path.len <= MAX_PATH
+}
+
+fn file_ok(f: &FileState) -> bool
+    ensures result ==> f.h >= 1 && 1 <= f.path.len && f.path.len <= MAX_PATH
+{
+    f.h >= 1 && f.path.len >= 1 && f.path.len <= MAX_PATH
+}
+
+// Open `p` privately (host mode 4) and return its metadata, closing the second handle.
+fn named_snapshot(p: &PathBytes) -> Result<Snapshot, i64>
+    uses fs
+    requires 1 <= p.len && p.len <= MAX_PATH
+    ensures is_err(result) ==> fs_error(err_spec(result))
+{
+    let h: i64 = os_open(&p.bytes, p.len, MODE_PRIVATE_READ);
+    if h < 0 {
+        return Err(h);
+    }
+    let s: Snapshot = match snapshot_of(h) {
+        Ok(s) => s,
+        Err(e) => {
+            return Err(fail_closing(h, e));
+        }
+    };
+    let c: i64 = os_close(h);
+    if c < 0 {
+        return Err(c);
+    }
+    Ok(s)
+}
+
+// The held handle and a fresh named open both match `want` exactly, with one link.
+fn check_custody(h: i64, p: &PathBytes, want: &Snapshot) -> Result<(), i64>
+    uses fs
+    requires 1 <= p.len && p.len <= MAX_PATH
+    ensures is_err(result) ==> fs_error(err_spec(result))
+{
+    let held: Snapshot = match snapshot_of(h) {
+        Ok(s) => s,
+        Err(e) => {
+            return Err(e);
+        }
+    };
+    if held.links != 1 {
+        return Err(E_UNSAFE);
+    }
+    if !unchanged(&held, &want) {
+        return Err(E_CHANGED);
+    }
+    let named: Snapshot = match named_snapshot(&p) {
+        Ok(s) => s,
+        Err(e) => {
+            return Err(e);
+        }
+    };
+    if !unchanged(&named, &want) {
+        return Err(E_CHANGED);
+    }
+    Ok(())
+}
+
+// --- Directories ---------------------------------------------------------------------
+
+pub fn open_dir(path: &[u8]) -> Result<PrivateDir, i64> {
+    if !valid_exact_path(&path) {
+        return Err(E_INVALID);
+    }
+    let p: PathBytes = path_from(&path);
+    match walk(&p, p.len, false) {
+        Ok(_) => {}
+        Err(e) => {
+            return Err(e);
+        }
+    }
+    let h: i64 = os_open(&p.bytes, p.len, MODE_DIR);
+    if h < 0 {
+        return Err(h);
+    }
+    Ok(PrivateDir { st: DirState { h: h, path: p } })
+}
+
+pub fn create_dir(parent: &PrivateDir, name: &[u8]) -> Result<PrivateDir, i64> {
+    if !dir_ok(&parent.st) {
+        return Err(E_INVALID);
+    }
+    let p: PathBytes = child_path(&parent.st, &name);
+    if p.len == 0 {
+        return Err(E_INVALID);
+    }
+    let m: i64 = os_mkdir(&p.bytes, p.len);
+    if m < 0 {
+        return Err(m);
+    }
+    let s: i64 = os_sync(parent.st.h);
+    if s < 0 {
+        return Err(s);
+    }
+    let h: i64 = os_open(&p.bytes, p.len, MODE_DIR);
+    if h < 0 {
+        return Err(h);
+    }
+    let t: i64 = os_sync(h);
+    if t < 0 {
+        return Err(fail_closing(h, t));
+    }
+    Ok(PrivateDir { st: DirState { h: h, path: p } })
+}
+
+pub fn sync_dir(d: &PrivateDir) -> Result<(), i64> {
+    if !dir_ok(&d.st) {
+        return Err(E_INVALID);
+    }
+    let r: i64 = os_sync(d.st.h);
+    if r < 0 {
+        return Err(r);
+    }
+    Ok(())
+}
+
+pub fn revalidate_dir(d: &PrivateDir) -> Result<(), i64> {
+    if !dir_ok(&d.st) {
+        return Err(E_INVALID);
+    }
+    walk(&d.st.path, d.st.path.len, true)
+}
+
+pub fn next_entry(d: &PrivateDir, out: &mut [u8]) -> Result<usize, i64> {
+    if !dir_ok(&d.st) || out.len() == 0 {
+        return Err(E_INVALID);
+    }
+    let r: i64 = os_dir_next(d.st.h, &mut out);
+    if r < 0 {
+        return Err(r);
+    }
+    let n: usize = r as usize;
+    if n == 0 {
+        return Ok(0);
+    }
+    if !valid_name(&out[0..n]) {
+        return Err(E_UNSAFE);
+    }
+    Ok(n)
+}
+
+pub fn close_dir(d: PrivateDir) -> i64 {
+    let PrivateDir { st } = d;
+    if st.h < 1 {
+        return E_INVALID;
+    }
+    os_close(st.h)
+}
+
+// --- Retained files ------------------------------------------------------------------
+
+pub fn open_retained(dir: &PrivateDir, name: &[u8], maximum: u64) -> Result<Retained, i64> {
+    if !dir_ok(&dir.st) {
+        return Err(E_INVALID);
+    }
+    let p: PathBytes = child_path(&dir.st, &name);
+    if p.len == 0 {
+        return Err(E_INVALID);
+    }
+    let h: i64 = os_open(&p.bytes, p.len, MODE_PRIVATE_READ);
+    if h < 0 {
+        return Err(h);
+    }
+    let s: Snapshot = match snapshot_of(h) {
+        Ok(s) => s,
+        Err(e) => {
+            return Err(fail_closing(h, e));
+        }
+    };
+    if s.links != 1 {
+        return Err(fail_closing(h, E_UNSAFE));
+    }
+    if s.size > maximum {
+        return Err(fail_closing(h, E_TOO_LARGE));
+    }
+    match check_custody(h, &p, &s) {
+        Ok(_) => {}
+        Err(e) => {
+            return Err(fail_closing(h, e));
+        }
+    }
+    Ok(Retained { st: FileState { h: h, dir_h: dir.st.h, snap: s, path: p, maximum: maximum, written: 0, created: false } })
+}
+
+pub fn revalidate(f: &Retained) -> Result<(), i64> {
+    if !file_ok(&f.st) {
+        return Err(E_INVALID);
+    }
+    match walk(&f.st.path, f.st.path.len, false) {
+        Ok(_) => {}
+        Err(e) => {
+            return Err(e);
+        }
+    }
+    check_custody(f.st.h, &f.st.path, &f.st.snap)
+}
+
+pub fn retained_size(f: &Retained) -> u64 {
+    f.st.snap.size
+}
+
+pub fn retained_snapshot(f: &Retained) -> Snapshot {
+    f.st.snap
+}
+
+pub fn read_at(f: &Retained, out: &mut [u8], pos: u64) -> Result<usize, i64> {
+    if !file_ok(&f.st) {
+        return Err(E_INVALID);
+    }
+    let len: usize = out.len();
+    let r: i64 = os_read_at(f.st.h, &mut out, 0, len, pos as usize);
+    if r < 0 {
+        return Err(r);
+    }
+    Ok(r as usize)
+}
+
+// Fill `out[start..end]` from byte offset `pos`.
+fn fill_at(h: i64, out: &mut [u8], start: usize, end: usize, pos: u64) -> Result<(), i64>
+    uses fs
+    requires start <= end && end <= out.len()
+    ensures is_err(result) ==> fs_error(err_spec(result))
+{
+    let mut at: usize = start;
+    let mut offset: u64 = pos;
+    while at < end
+        invariant start <= at && at <= end && end <= out.len()
+        decreases end - at
+    {
+        if offset > 9223372036854775807 {
+            return Err(E_TOO_LARGE);
+        }
+        let r: i64 = os_read_at(h, &mut out, at, end - at, offset as usize);
+        if r < 0 {
+            return Err(r);
+        }
+        if r == 0 {
+            return Err(E_SHORT);
+        }
+        let n: usize = r as usize;
+        at += n;
+        offset = offset +% (n as u64);
+    }
+    Ok(())
+}
+
+pub fn read_exact_at(f: &Retained, out: &mut [u8], pos: u64) -> Result<(), i64> {
+    if !file_ok(&f.st) {
+        return Err(E_INVALID);
+    }
+    let len: usize = out.len();
+    fill_at(f.st.h, &mut out, 0, len, pos)
+}
+
+pub fn read_whole(f: &Retained, out: &mut [u8]) -> Result<usize, i64> {
+    if !file_ok(&f.st) {
+        return Err(E_INVALID);
+    }
+    let size: u64 = f.st.snap.size;
+    if size > (out.len() as u64) {
+        return Err(E_TOO_LARGE);
+    }
+    let n: usize = size as usize;
+    match revalidate(&f) {
+        Ok(_) => {}
+        Err(e) => {
+            return Err(e);
+        }
+    }
+    let filled: Result<(), i64> = fill_at(f.st.h, &mut out, 0, n, 0);
+    match filled {
+        Ok(_) => {}
+        Err(e) => {
+            return Err(e);
+        }
+    }
+    let mut probe: [u8; 1] = [0u8; 1];
+    let r: i64 = os_read_at(f.st.h, &mut probe, 0, 1, n);
+    if r < 0 {
+        return Err(r);
+    }
+    if r != 0 {
+        return Err(E_CHANGED);
+    }
+    match revalidate(&f) {
+        Ok(_) => {}
+        Err(e) => {
+            return Err(e);
+        }
+    }
+    Ok(n)
+}
+
+pub fn close_retained(f: Retained) -> i64 {
+    let Retained { st } = f;
+    if st.h < 1 {
+        return E_INVALID;
+    }
+    os_close(st.h)
+}
+
+pub fn read_private(dir: &PrivateDir, name: &[u8], out: &mut [u8], maximum: u64) -> Result<usize, i64> {
+    let f: Retained = match open_retained(&dir, &name, maximum) {
+        Ok(f) => f,
+        Err(e) => {
+            return Err(e);
+        }
+    };
+    let r: Result<usize, i64> = read_whole(&f, &mut out);
+    let c: i64 = close_retained(f);
+    match r {
+        Ok(n) => {
+            if c < 0 {
+                return Err(c);
+            }
+            Ok(n)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+// Index of the last slash of an absolute path.
+fn last_slash(path: &[u8]) -> usize
+    requires path.len() >= 1
+    ensures result < path.len()
+{
+    let mut i: usize = path.len() - 1;
+    while i > 0
+        invariant i < path.len()
+        decreases i
+    {
+        if path[i] == 47 {
+            return i;
+        }
+        i -= 1;
+    }
+    0
+}
+
+pub fn read_private_path(path: &[u8], out: &mut [u8], maximum: u64) -> Result<usize, i64> {
+    let exact: bool = valid_exact_path(&path);
+    if !exact {
+        return Err(E_INVALID);
+    }
+    if path.len() < 2 {
+        return Err(E_INVALID);
+    }
+    let k: usize = last_slash(&path);
+    let pe: usize = parent_len(k);
+    if pe >= path.len() {
+        return Err(E_INVALID);
+    }
+    let d: PrivateDir = match open_dir(&path[0..pe]) {
+        Ok(d) => d,
+        Err(e) => {
+            return Err(fail_code(e));
+        }
+    };
+    let r: Result<usize, i64> = read_private(&d, &path[(k + 1)..path.len()], &mut out, maximum);
+    let c: i64 = close_dir(d);
+    match r {
+        Ok(n) => {
+            if c < 0 {
+                return Err(c);
+            }
+            Ok(n)
+        }
+        Err(e) => Err(e),
+    }
+}
+// --- Exclusive creation and publication ----------------------------------------------
+
+// A freshly created file: handle and metadata.
+#[derive(Copy)]
+struct Opened {
+    h: i64,
+    snap: Snapshot,
+}
+
+// Exclusively create `p` with host mode 1 or 5 and check that it is an empty, single-link,
+// owner-only regular file under a second named open. Closes the handle on failure.
+fn open_new(p: &PathBytes, mode: u8) -> Result<Opened, i64>
+    uses fs
+    requires 1 <= p.len && p.len <= MAX_PATH
+    ensures is_err(result) ==> fs_error(err_spec(result))
+{
+    let h: i64 = os_open(&p.bytes, p.len, mode);
+    if h < 0 {
+        return Err(h);
+    }
+    let s: Snapshot = match snapshot_of(h) {
+        Ok(s) => s,
+        Err(e) => {
+            return Err(fail_closing(h, e));
+        }
+    };
+    if s.links != 1 || s.size != 0 {
+        return Err(fail_closing(h, E_UNSAFE));
+    }
+    let c: Result<(), i64> = check_custody(h, &p, &s);
+    match c {
+        Ok(_) => {}
+        Err(e) => {
+            return Err(fail_closing(h, e));
+        }
+    }
+    Ok(Opened { h: h, snap: s })
+}
+
+// Sync a file and then its directory.
+fn sync_both(h: i64, dir_h: i64) -> Result<(), i64>
+    uses fs
+    ensures is_err(result) ==> fs_error(err_spec(result))
+{
+    let a: i64 = os_sync(h);
+    if a < 0 {
+        return Err(a);
+    }
+    let b: i64 = os_sync(dir_h);
+    if b < 0 {
+        return Err(b);
+    }
+    Ok(())
+}
+
+pub fn create_pending(dir: &PrivateDir, name: &[u8], maximum: u64) -> Result<Pending, i64> {
+    if !dir_ok(&dir.st) {
+        return Err(E_INVALID);
+    }
+    let p: PathBytes = child_path(&dir.st, &name);
+    if p.len == 0 {
+        return Err(E_INVALID);
+    }
+    let o: Opened = match open_new(&p, MODE_CREATE_RW) {
+        Ok(o) => o,
+        Err(e) => {
+            return Err(e);
+        }
+    };
+    let y: Result<(), i64> = sync_both(o.h, dir.st.h);
+    match y {
+        Ok(_) => {}
+        Err(e) => {
+            return Err(fail_closing(o.h, e));
+        }
+    }
+    Ok(Pending { st: FileState { h: o.h, dir_h: dir.st.h, snap: o.snap, path: p, maximum: maximum, written: 0, created: true } })
+}
+
+// Write all of `bytes[start..end]`.
+fn write_range(h: i64, bytes: &[u8], start: usize, end: usize) -> Result<(), i64>
+    uses fs
+    requires start <= end && end <= bytes.len()
+    ensures is_err(result) ==> fs_error(err_spec(result))
+{
+    let mut at: usize = start;
+    while at < end
+        invariant start <= at && at <= end && end <= bytes.len()
+        decreases end - at
+    {
+        let r: i64 = os_write(h, &bytes, at, end - at);
+        if r < 0 {
+            return Err(r);
+        }
+        if r == 0 {
+            return Err(E_SHORT);
+        }
+        at += r as usize;
+    }
+    Ok(())
+}
+
+pub fn write_all(p: Pending, bytes: &[u8]) -> Result<Pending, i64> {
+    let Pending { st } = p;
+    if st.h < 1 {
+        return Err(E_INVALID);
+    }
+    if !file_ok(&st) || !st.created || st.written > st.maximum {
+        return Err(fail_closing(st.h, E_INVALID));
+    }
+    let room: u64 = st.maximum - st.written;
+    if (bytes.len() as u64) > room {
+        return Err(fail_closing(st.h, E_TOO_LARGE));
+    }
+    let w: Result<(), i64> = write_range(st.h, &bytes, 0, bytes.len());
+    match w {
+        Ok(_) => {}
+        Err(e) => {
+            return Err(fail_closing(st.h, e));
+        }
+    }
+    let total: u64 = st.written + (bytes.len() as u64);
+    Ok(Pending { st: FileState { h: st.h, dir_h: st.dir_h, snap: st.snap, path: st.path, maximum: st.maximum, written: total, created: true } })
+}
+
+pub fn abandon(p: Pending) -> i64 {
+    let Pending { st } = p;
+    if st.h < 1 {
+        return E_INVALID;
+    }
+    os_close(st.h)
+}
+
+// Sync a completed writer and check that it holds exactly `written` bytes under custody,
+// then sync its directory.
+fn seal_checks(st: &FileState) -> Result<Snapshot, i64>
+    uses fs
+    requires 1 <= st.path.len && st.path.len <= MAX_PATH
+    ensures is_err(result) ==> fs_error(err_spec(result))
+{
+    let a: i64 = os_sync(st.h);
+    if a < 0 {
+        return Err(a);
+    }
+    let s: Snapshot = match snapshot_of(st.h) {
+        Ok(s) => s,
+        Err(e) => {
+            return Err(e);
+        }
+    };
+    if !same_object(&s, &st.snap) || s.links != 1 {
+        return Err(E_UNSAFE);
+    }
+    if s.size != st.written {
+        return Err(E_CHANGED);
+    }
+    let c: Result<(), i64> = check_custody(st.h, &st.path, &s);
+    match c {
+        Ok(_) => {}
+        Err(e) => {
+            return Err(fail_code(e));
+        }
+    }
+    let b: i64 = os_sync(st.dir_h);
+    if b < 0 {
+        return Err(b);
+    }
+    Ok(s)
+}
+
+pub fn seal(p: Pending) -> Result<Retained, i64> {
+    let Pending { st } = p;
+    if st.h < 1 {
+        return Err(E_INVALID);
+    }
+    if !file_ok(&st) || !st.created {
+        return Err(fail_closing(st.h, E_INVALID));
+    }
+    let checked: Result<Snapshot, i64> = seal_checks(&st);
+    let s: Snapshot = match checked {
+        Ok(s) => s,
+        Err(e) => {
+            return Err(fail_closing(st.h, e));
+        }
+    };
+    Ok(Retained { st: FileState { h: st.h, dir_h: st.dir_h, snap: s, path: st.path, maximum: st.maximum, written: st.written, created: true } })
+}
+
+// After a refused link nothing is visible: remove the staging name if it still names the
+// held object, and sync the directory. Failures are ignored; reconciliation remains.
+fn drop_stage(src: &PathBytes, snap: &Snapshot, dir_h: i64)
+    uses fs
+    requires 1 <= src.len && src.len <= MAX_PATH
+{
+    let named: Result<Snapshot, i64> = named_snapshot(&src);
+    let s: Snapshot = match named {
+        Ok(s) => s,
+        Err(_) => {
+            return;
+        }
+    };
+    if !same_object(&s, &snap) {
+        return;
+    }
+    let u: i64 = os_unlink(&src.bytes, src.len);
+    if u == 0 {
+        let _ = os_sync(dir_h);
+    }
+}
+
+// Link `src` to the absent `dst`, remove `src` and sync the directory. A refused link is
+// returned as is (nothing visible); any later failure is `E_VISIBLE`.
+fn link_then_unlink(src: &PathBytes, dst: &PathBytes, snap: &Snapshot, dir_h: i64) -> Result<(), i64>
+    uses fs
+    requires 1 <= src.len && src.len <= MAX_PATH && 1 <= dst.len && dst.len <= MAX_PATH
+    ensures is_err(result) ==> fs_error(err_spec(result))
+{
+    let l: i64 = os_link(&src.bytes, src.len, &dst.bytes, dst.len);
+    if l < 0 {
+        drop_stage(&src, &snap, dir_h);
+        return Err(l);
+    }
+    let u: i64 = os_unlink(&src.bytes, src.len);
+    if u < 0 {
+        return Err(E_VISIBLE);
+    }
+    let y: i64 = os_sync(dir_h);
+    if y < 0 {
+        return Err(E_VISIBLE);
+    }
+    Ok(())
+}
+
+// After publication: the held object kept its identity, size and modification time, has one
+// link, and is what `dst` opens. Any failure is `E_VISIBLE`.
+fn confirm_published(h: i64, before: &Snapshot, dst: &PathBytes) -> Result<Snapshot, i64>
+    uses fs
+    requires 1 <= dst.len && dst.len <= MAX_PATH
+    ensures is_err(result) ==> err_spec(result) == E_VISIBLE
+{
+    let s: Snapshot = match snapshot_of(h) {
+        Ok(s) => s,
+        Err(_) => {
+            return Err(E_VISIBLE);
+        }
+    };
+    if !same_object(&s, &before) || s.links != 1 || s.size != before.size {
+        return Err(E_VISIBLE);
+    }
+    if s.modified_s != before.modified_s || s.modified_ns != before.modified_ns {
+        return Err(E_VISIBLE);
+    }
+    let c: Result<(), i64> = check_custody(h, &dst, &s);
+    match c {
+        Ok(_) => {}
+        Err(_) => {
+            return Err(E_VISIBLE);
+        }
+    }
+    Ok(s)
+}
+
+pub fn publish(f: Retained, name: &[u8]) -> Result<Retained, i64> {
+    let Retained { st } = f;
+    if st.h < 1 {
+        return Err(E_INVALID);
+    }
+    if !file_ok(&st) || !st.created || st.dir_h < 1 {
+        return Err(fail_closing(st.h, E_INVALID));
+    }
+    let dst: PathBytes = sibling_path(&st.path, &name);
+    if dst.len == 0 {
+        return Err(fail_closing(st.h, E_INVALID));
+    }
+    let c: Result<(), i64> = check_custody(st.h, &st.path, &st.snap);
+    match c {
+        Ok(_) => {}
+        Err(e) => {
+            return Err(fail_closing(st.h, e));
+        }
+    }
+    let l: Result<(), i64> = link_then_unlink(&st.path, &dst, &st.snap, st.dir_h);
+    match l {
+        Ok(_) => {}
+        Err(e) => {
+            return Err(fail_closing(st.h, e));
+        }
+    }
+    let confirmed: Result<Snapshot, i64> = confirm_published(st.h, &st.snap, &dst);
+    let s: Snapshot = match confirmed {
+        Ok(s) => s,
+        Err(e) => {
+            return Err(fail_closing(st.h, e));
+        }
+    };
+    Ok(Retained { st: FileState { h: st.h, dir_h: st.dir_h, snap: s, path: dst, maximum: st.maximum, written: st.written, created: false } })
+}
+
+// Whether a name exists: code 1 with its metadata, 0 when absent, or a negative code.
+#[derive(Copy)]
+struct Probe {
+    code: i64,
+    snap: Snapshot,
+}
+
+// 0 for ENOENT, else the code itself.
+fn absent_or(e: i64) -> i64
+    requires fs_error(e)
+    ensures result == 0 || fs_error(result)
+{
+    if e == ENOENT {
+        return 0;
+    }
+    e
+}
+
+fn probe(p: &PathBytes) -> Probe
+    uses fs
+    requires 1 <= p.len && p.len <= MAX_PATH
+    ensures result.code == 0 || result.code == 1 || fs_error(result.code)
+{
+    let r: Result<Snapshot, i64> = named_snapshot(&p);
+    let mut code: i64 = 1;
+    let mut snap: Snapshot = zero_snapshot();
+    match r {
+        Ok(s) => {
+            snap = s;
+        }
+        Err(e) => {
+            code = absent_or(e);
+        }
+    }
+    Probe { code: code, snap: snap }
+}
+
+pub fn reconcile_publication(dir: &PrivateDir, stage: &[u8], name: &[u8]) -> Result<u8, i64> {
+    if !dir_ok(&dir.st) {
+        return Err(E_INVALID);
+    }
+    let sp: PathBytes = child_path(&dir.st, &stage);
+    let np: PathBytes = child_path(&dir.st, &name);
+    if sp.len == 0 || np.len == 0 {
+        return Err(E_INVALID);
+    }
+    let ss: Probe = probe(&sp);
+    if ss.code < 0 {
+        return Err(ss.code);
+    }
+    if ss.code == 0 {
+        return Ok(0);
+    }
+    let ns: Probe = probe(&np);
+    if ns.code < 0 {
+        return Err(ns.code);
+    }
+    if ns.code == 0 {
+        return Ok(1);
+    }
+    if !same_object(&ss.snap, &ns.snap) || ss.snap.links != 2 {
+        return Err(E_UNSAFE);
+    }
+    let u: i64 = os_unlink(&sp.bytes, sp.len);
+    if u < 0 {
+        return Err(u);
+    }
+    let y: i64 = os_sync(dir.st.h);
+    if y < 0 {
+        return Err(y);
+    }
+    Ok(2)
+}
+
+pub fn remove_private(dir: &PrivateDir, name: &[u8]) -> Result<(), i64> {
+    if !dir_ok(&dir.st) {
+        return Err(E_INVALID);
+    }
+    let p: PathBytes = child_path(&dir.st, &name);
+    if p.len == 0 {
+        return Err(E_INVALID);
+    }
+    let s: Snapshot = match named_snapshot(&p) {
+        Ok(s) => s,
+        Err(e) => {
+            return Err(e);
+        }
+    };
+    if s.links != 1 {
+        return Err(E_UNSAFE);
+    }
+    let u: i64 = os_unlink(&p.bytes, p.len);
+    if u < 0 {
+        return Err(u);
+    }
+    let y: i64 = os_sync(dir.st.h);
+    if y < 0 {
+        return Err(y);
+    }
+    Ok(())
+}
+
+// After a failure between creating the staging file and publishing it, remove the staging
+// name (single-link private file only; result ignored) unless the failure is `E_VISIBLE`,
+// when the publication itself may have happened and `reconcile_publication` decides.
+fn drop_failed(dir: &PrivateDir, stage: &[u8], e: i64) -> i64
+    uses fs
+    requires fs_error(e)
+    ensures fs_error(result)
+    ensures result == e
+{
+    if e != E_VISIBLE {
+        let _ = remove_private(&dir, &stage);
+    }
+    e
+}
+
+pub fn write_new(dir: &PrivateDir, stage: &[u8], name: &[u8], bytes: &[u8]) -> Result<(), i64> {
+    if !dir_ok(&dir.st) {
+        return Err(E_INVALID);
+    }
+    let stage_ok: bool = valid_name(&stage);
+    if !stage_ok {
+        return Err(E_INVALID);
+    }
+    let name_ok: bool = valid_name(&name);
+    if !name_ok {
+        return Err(E_INVALID);
+    }
+    let p: Pending = match create_pending(&dir, &stage, bytes.len() as u64) {
+        Ok(p) => p,
+        Err(e) => {
+            return Err(e);
+        }
+    };
+    let written: Pending = match write_all(p, &bytes) {
+        Ok(w) => w,
+        Err(e) => {
+            return Err(drop_failed(&dir, &stage, e));
+        }
+    };
+    let sealed: Retained = match seal(written) {
+        Ok(r) => r,
+        Err(e) => {
+            return Err(drop_failed(&dir, &stage, e));
+        }
+    };
+    let published: Retained = match publish(sealed, &name) {
+        Ok(f) => f,
+        Err(e) => {
+            return Err(drop_failed(&dir, &stage, e));
+        }
+    };
+    let c: i64 = close_retained(published);
+    if c < 0 {
+        return Err(c);
+    }
+    Ok(())
+}
+// --- Writer locks --------------------------------------------------------------------
+
+pub fn lock(dir: &PrivateDir, name: &[u8]) -> Result<WriterLock, i64> {
+    if !dir_ok(&dir.st) {
+        return Err(E_INVALID);
+    }
+    let p: PathBytes = child_path(&dir.st, &name);
+    if p.len == 0 {
+        return Err(E_INVALID);
+    }
+    let h: i64 = os_open(&p.bytes, p.len, MODE_LOCK);
+    if h < 0 {
+        return Err(h);
+    }
+    let y: i64 = os_sync(dir.st.h);
+    if y < 0 {
+        return Err(fail_closing(h, y));
+    }
+    let s: Snapshot = match named_snapshot(&p) {
+        Ok(s) => s,
+        Err(e) => {
+            return Err(fail_closing(h, e));
+        }
+    };
+    if s.links != 1 {
+        return Err(fail_closing(h, E_UNSAFE));
+    }
+    Ok(WriterLock { h: h })
+}
+
+pub fn unlock(l: WriterLock) -> i64 {
+    let WriterLock { h } = l;
+    if h < 1 {
+        return E_INVALID;
+    }
+    os_close(h)
+}
+
+// --- Append-only journal -------------------------------------------------------------
+
+// Write the segment header and sync the segment and the directory.
+fn start_segment(h: i64, header: &[u8], dir_h: i64) -> Result<(), i64>
+    uses fs
+    requires header.len() >= JOURNAL_HEADER
+    ensures is_err(result) ==> fs_error(err_spec(result))
+{
+    let w: Result<(), i64> = write_range(h, &header, 0, JOURNAL_HEADER);
+    match w {
+        Ok(_) => {}
+        Err(e) => {
+            return Err(fail_code(e));
+        }
+    }
+    sync_both(h, dir_h)
+}
+
+pub fn journal_create(dir: &PrivateDir, name: &[u8], sequence: u32, previous_end: u64, previous_crc: u32, maximum: u64) -> Result<Journal, i64> {
+    if !dir_ok(&dir.st) || sequence == 0 || maximum < (JOURNAL_HEADER as u64) {
+        return Err(E_INVALID);
+    }
+    let p: PathBytes = child_path(&dir.st, &name);
+    if p.len == 0 {
+        return Err(E_INVALID);
+    }
+    let mut header: [u8; 32] = [0u8; 32];
+    let framed: bool = put_journal_header(sequence, previous_end, previous_crc, &mut header);
+    if !framed {
+        return Err(E_INVALID);
+    }
+    let o: Opened = match open_new(&p, MODE_CREATE_WRITE) {
+        Ok(o) => o,
+        Err(e) => {
+            return Err(e);
+        }
+    };
+    let started: Result<(), i64> = start_segment(o.h, &header, dir.st.h);
+    match started {
+        Ok(_) => {}
+        Err(e) => {
+            return Err(fail_closing(o.h, e));
+        }
+    }
+    Ok(Journal { st: JournalState { h: o.h, end: 32, records: 0, maximum: maximum, sequence: sequence, failed: false } })
+}
+
+// Write one framed record and sync it.
+fn append_synced(h: i64, header: &[u8], payload: &[u8]) -> Result<(), i64>
+    uses fs
+    requires header.len() >= RECORD_HEADER
+    ensures is_err(result) ==> fs_error(err_spec(result))
+{
+    let a: Result<(), i64> = write_range(h, &header, 0, RECORD_HEADER);
+    match a {
+        Ok(_) => {}
+        Err(e) => {
+            return Err(fail_code(e));
+        }
+    }
+    let b: Result<(), i64> = write_range(h, &payload, 0, payload.len());
+    match b {
+        Ok(_) => {}
+        Err(e) => {
+            return Err(fail_code(e));
+        }
+    }
+    let y: i64 = os_sync(h);
+    if y < 0 {
+        return Err(y);
+    }
+    Ok(())
+}
+
+// The failure code of an append, or 0.
+fn append_code(h: i64, header: &[u8], payload: &[u8]) -> i64
+    uses fs
+    requires header.len() >= RECORD_HEADER
+    ensures result == 0 || fs_error(result)
+{
+    let r: Result<(), i64> = append_synced(h, &header, &payload);
+    let mut code: i64 = 0;
+    match r {
+        Ok(_) => {}
+        Err(e) => {
+            code = fail_code(e);
+        }
+    }
+    code
+}
+
+pub fn journal_append(j: &mut Journal, payload: &[u8]) -> Result<(), i64> {
+    if j.st.h < 1 || j.st.end > j.st.maximum {
+        return Err(E_INVALID);
+    }
+    if j.st.failed {
+        return Err(E_TORN);
+    }
+    if payload.len() > MAX_RECORD {
+        return Err(E_TOO_LARGE);
+    }
+    let need: u64 = (RECORD_HEADER as u64) + (payload.len() as u64);
+    if need > j.st.maximum - j.st.end {
+        return Err(E_TOO_LARGE);
+    }
+    let mut header: [u8; 8] = [0u8; 8];
+    let framed: bool = put_record_header(&payload, &mut header);
+    if !framed {
+        return Err(E_INVALID);
+    }
+    let code: i64 = append_code(j.st.h, &header, &payload);
+    if code != 0 {
+        j.st.failed = true;
+        return Err(code);
+    }
+    j.st.end = j.st.end + need;
+    j.st.records = j.st.records +% 1;
+    Ok(())
+}
+
+pub fn journal_records(j: &Journal) -> u64 {
+    j.st.records
+}
+
+pub fn journal_close(j: Journal) -> i64 {
+    let Journal { st } = j;
+    if st.h < 1 {
+        return E_INVALID;
+    }
+    os_close(st.h)
+}
+
+pub fn journal_recover(dir: &PrivateDir, name: &[u8], buf: &mut [u8], maximum: u64) -> Result<JournalRecovery, i64> {
+    if !dir_ok(&dir.st) {
+        return Err(E_INVALID);
+    }
+    let f: Retained = match open_retained(&dir, &name, maximum) {
+        Ok(f) => f,
+        Err(e) => {
+            return Err(e);
+        }
+    };
+    let read: Result<usize, i64> = read_whole(&f, &mut buf);
+    let n: usize = match read {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = close_retained(f);
+            return Err(e);
+        }
+    };
+    // Make the observed prefix durable before anything is built on it.
+    let y: i64 = os_sync(f.st.h);
+    let c: i64 = close_retained(f);
+    if y < 0 {
+        return Err(y);
+    }
+    if c < 0 {
+        return Err(c);
+    }
+    if n > buf.len() {
+        return Err(E_TOO_LARGE);
+    }
+    let header: JournalHeader = read_journal_header(&buf, n);
+    if !header.valid {
+        return Ok(JournalRecovery { header: header, records: 0, valid_end: 0, crc: 0, size: n as u64 });
+    }
+    let scan: RecordScan = recover_records(&buf, JOURNAL_HEADER, n);
+    let crc: u32 = crc32_update(0, &buf, 0, scan.valid_end);
+    Ok(JournalRecovery { header: header, records: scan.records, valid_end: scan.valid_end as u64, crc: crc, size: n as u64 })
+}
+
+pub fn segment_follows(previous: &JournalRecovery, next: &JournalHeader) -> bool {
+    if !previous.header.valid || !next.valid {
+        return false;
+    }
+    if previous.header.sequence == 4294967295 {
+        return false;
+    }
+    next.previous_end == previous.valid_end && next.previous_crc == previous.crc
+        && next.sequence == previous.header.sequence + 1
+}
+
+pub fn journal_continue(dir: &PrivateDir, previous: &JournalRecovery, name: &[u8], maximum: u64) -> Result<Journal, i64> {
+    if !dir_ok(&dir.st) {
+        return Err(E_INVALID);
+    }
+    if !previous.header.valid || previous.header.sequence == 4294967295 {
+        return Err(E_TORN);
+    }
+    journal_create(&dir, &name, previous.header.sequence + 1, previous.valid_end, previous.crc, maximum)
+}

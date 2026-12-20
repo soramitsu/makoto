@@ -1,0 +1,573 @@
+// Differential driver for `kasumi_proto`. Reads records from standard input until a
+// zero operation byte or the end of input. A record is: op, flag, a 4-byte big-endian
+// payload length and the payload. For each record it writes a status byte (0 ok,
+// 1-12 the `WireError` variants in declaration order, 21-26 the `FrameError` variants,
+// 13 a size mismatch between the length, `put_*` and `push_*` paths, 14 allocation
+// failure, 99 malformed record), a 4-byte big-endian output length and the output.
+//
+// A view is written field by field: a bytes view as present (1), start (4), end (4);
+// a flag as one byte; a u64 as 8 bytes; a count as 4 bytes. `flag` is the strict mode.
+//
+// Ops (decoders take the whole payload as the message):
+//   1 BytesView of `decode_bytes_message`
+//   2 `decode_json_envelope` with max = first 4 payload bytes: start, end
+//   3 Document   4 GetResponse   5 QueryRow   6 QueryResponse   7 VersionEntry
+//   8 WriteReceipt   9 DatabaseError   10 MutationReceiptScope   11 ReceiptResponse
+//   12 `decode_repeated_bytes` count   13 `decode_empty` count
+//   20 one-field request of the payload   21 string pair: 4-byte first length, first,
+//      second   22 bool request of `flag`
+//   30 `read_frame` and 31 `read_unary` with max = first 4 bytes: start, end
+//   32 frame header for a 4-byte length   33 `parse_grpc_status`: code (1)
+//   34 `code_from_http_status` of a 2-byte status: code (1)   35 `grpc_timeout` of
+//      8-byte nanoseconds: value (4), unit (1)   36 `bearer_token_ok`: one byte
+//   37 `code_value(code_from_u32(n))` of 4 bytes: one byte
+
+use prost::WireError;
+use prost::Span;
+use kasumi_proto::BytesView;
+use kasumi_proto::DocumentView;
+use kasumi_grpc::FrameError;
+
+fn read_vec(n: usize) -> Option<Vec<u8>>
+    uses io, alloc
+{
+    let mut v: Vec<u8> = vec_new();
+    let reserved = vec_try_reserve(&mut v, n);
+    if !reserved {
+        return None;
+    }
+    let mut i: usize = 0;
+    while i < n && v.len() < vec_capacity(&v)
+        decreases n - i
+    {
+        let b = match read_byte() {
+            Some(b) => b,
+            None => {
+                return None;
+            }
+        };
+        vec_push(&mut v, b);
+        i += 1;
+    }
+    if i < n {
+        return None;
+    }
+    Some(v)
+}
+
+fn read_len32() -> Option<usize>
+    uses io
+{
+    let mut n: u64 = 0;
+    let mut i: usize = 0;
+    while i < 4 decreases 4 - i {
+        let b = match read_byte() {
+            Some(b) => b,
+            None => {
+                return None;
+            }
+        };
+        n = (n <<% 8) | (b as u64);
+        if n > 4294967295 {
+            return None;
+        }
+        i += 1;
+    }
+    Some(n as usize)
+}
+
+fn emit(status: u8, out: &[u8])
+    uses io
+{
+    let n = out.len() as u64;
+    let header = [status, (n >> 24) as% u8, (n >> 16) as% u8, (n >> 8) as% u8, n as% u8];
+    print_bytes(&header);
+    print_bytes(&out);
+}
+
+fn code(e: WireError) -> u8 {
+    match e {
+        WireError::Truncated => 1,
+        WireError::VarintOverflow => 2,
+        WireError::NonCanonical => 3,
+        WireError::InvalidKey => 4,
+        WireError::FieldNumber => 5,
+        WireError::WireType => 6,
+        WireError::LengthOverrun => 7,
+        WireError::Utf8 => 8,
+        WireError::Duplicate => 9,
+        WireError::UnknownField => 10,
+        WireError::Missing => 11,
+        WireError::Limit => 12,
+    }
+}
+
+fn frame_code(e: FrameError) -> u8 {
+    match e {
+        FrameError::Incomplete => 21,
+        FrameError::Compressed => 22,
+        FrameError::InvalidFlag => 23,
+        FrameError::TooLarge => 24,
+        FrameError::Trailing => 25,
+        FrameError::Empty => 26,
+    }
+}
+
+fn failed(r: Result<(), AllocError>) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+fn put_be(v: &mut Vec<u8>, x: u64, width: usize)
+    uses alloc
+    requires width <= 8
+{
+    let ok = vec_try_reserve(&mut v, width);
+    if !ok {
+        return;
+    }
+    let mut i: usize = 0;
+    while i < width && v.len() < vec_capacity(&v)
+        decreases width - i
+    {
+        let shift: u32 = ((width - 1 - i) * 8) as u32;
+        let b: u8 = if shift >= 64 { 0 } else { (x >> shift) as% u8 };
+        vec_push(&mut v, b);
+        i += 1;
+    }
+}
+
+fn get_be(p: &[u8], at: usize, width: usize) -> u64 {
+    let mut x: u64 = 0;
+    let mut i: usize = 0;
+    while i < width && at < p.len() && i < p.len() - at
+        decreases width - i
+    {
+        x = (x <<% 8) | (p[at + i] as u64);
+        i += 1;
+    }
+    x
+}
+
+fn put_flag(v: &mut Vec<u8>, b: bool)
+    uses alloc
+{
+    put_be(&mut v, if b { 1 } else { 0 }, 1);
+}
+
+fn put_span(v: &mut Vec<u8>, s: Span)
+    uses alloc
+{
+    put_be(&mut v, s.start as u64, 4);
+    put_be(&mut v, s.end as u64, 4);
+}
+
+fn put_view(v: &mut Vec<u8>, b: BytesView)
+    uses alloc
+{
+    put_flag(&mut v, b.present);
+    put_span(&mut v, b.value);
+}
+
+fn put_document(v: &mut Vec<u8>, d: DocumentView)
+    uses alloc
+{
+    put_view(&mut v, d.id);
+    put_flag(&mut v, d.has_version);
+    put_be(&mut v, d.version, 8);
+    put_view(&mut v, d.body_json);
+}
+
+fn decode(op: u8, p: &[u8], strict: bool)
+    uses io, alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    let n: usize = p.len();
+    if op == 1 {
+        let r = kasumi_proto::decode_bytes_message(&p, 0, n, strict);
+        match r {
+            Ok(b) => { put_view(&mut out, b); emit(0, &out); }
+            Err(e) => emit(code(e), &out),
+        }
+    } else if op == 3 {
+        let r = kasumi_proto::decode_document(&p, 0, n, strict);
+        match r {
+            Ok(d) => { put_document(&mut out, d); emit(0, &out); }
+            Err(e) => emit(code(e), &out),
+        }
+    } else if op == 4 {
+        let r = kasumi_proto::decode_get_response(&p, 0, n, strict);
+        match r {
+            Ok(g) => {
+                put_flag(&mut out, g.has_document);
+                put_document(&mut out, g.document);
+                emit(0, &out);
+            }
+            Err(e) => emit(code(e), &out),
+        }
+    } else if op == 5 {
+        let r = kasumi_proto::decode_query_row(&p, 0, n, strict);
+        match r {
+            Ok(q) => {
+                put_flag(&mut out, q.has_document);
+                put_document(&mut out, q.document);
+                put_flag(&mut out, q.has_score);
+                put_be(&mut out, q.score_bits as u64, 4);
+                emit(0, &out);
+            }
+            Err(e) => emit(code(e), &out),
+        }
+    } else if op == 6 {
+        let r = kasumi_proto::decode_query_response(&p, 0, n, strict);
+        match r {
+            Ok(q) => {
+                put_flag(&mut out, q.has_revision);
+                put_be(&mut out, q.revision, 8);
+                put_be(&mut out, q.rows as u64, 4);
+                put_be(&mut out, q.aggregates as u64, 4);
+                put_view(&mut out, q.cursor);
+                emit(0, &out);
+            }
+            Err(e) => emit(code(e), &out),
+        }
+    } else if op == 7 {
+        let r = kasumi_proto::decode_version_entry(&p, 0, n, strict);
+        match r {
+            Ok(x) => {
+                put_view(&mut out, x.target_path);
+                put_flag(&mut out, x.has_revision);
+                put_be(&mut out, x.revision, 8);
+                emit(0, &out);
+            }
+            Err(e) => emit(code(e), &out),
+        }
+    } else if op == 8 {
+        let r = kasumi_proto::decode_write_receipt(&p, 0, n, strict);
+        match r {
+            Ok(w) => {
+                put_flag(&mut out, w.has_revision);
+                put_be(&mut out, w.revision, 8);
+                put_view(&mut out, w.contract);
+                put_be(&mut out, w.versions as u64, 4);
+                emit(0, &out);
+            }
+            Err(e) => emit(code(e), &out),
+        }
+    } else if op == 9 {
+        let r = kasumi_proto::decode_database_error(&p, 0, n, strict);
+        match r {
+            Ok(x) => {
+                put_view(&mut out, x.code);
+                put_view(&mut out, x.message);
+                emit(0, &out);
+            }
+            Err(e) => emit(code(e), &out),
+        }
+    } else if op == 10 {
+        let r = kasumi_proto::decode_scope(&p, 0, n, strict);
+        match r {
+            Ok(c) => {
+                put_view(&mut out, c.tenant);
+                put_view(&mut out, c.incarnation);
+                put_view(&mut out, c.principal);
+                emit(0, &out);
+            }
+            Err(e) => emit(code(e), &out),
+        }
+    } else if op == 11 {
+        let r = kasumi_proto::decode_receipt_response(&p, 0, n, strict);
+        match r {
+            Ok(x) => {
+                // The output layout predates the span-based view: the nested messages are
+                // read again from their spans, which the reader has already checked.
+                let o: Span = x.outcome_span;
+                let sc: Span = x.scope_span;
+                if o.start > o.end || o.end > n || sc.start > sc.end || sc.end > n {
+                    emit(97, &out);
+                    return;
+                }
+                put_be(&mut out, x.outcome as u64, 1);
+                if x.outcome == 1 {
+                    put_span(&mut out, o);
+                    let w = kasumi_proto::decode_write_receipt(&p, o.start, o.end, strict);
+                    match w {
+                        Ok(c) => {
+                            put_flag(&mut out, c.has_revision);
+                            put_be(&mut out, c.revision, 8);
+                            put_view(&mut out, c.contract);
+                            put_be(&mut out, c.versions as u64, 4);
+                        }
+                        Err(_) => {
+                            emit(98, &out);
+                            return;
+                        }
+                    }
+                } else {
+                    put_span(&mut out, Span { start: 0, end: 0 });
+                    put_flag(&mut out, false);
+                    put_be(&mut out, 0, 8);
+                    put_view(&mut out, BytesView { present: false, value: Span { start: 0, end: 0 } });
+                    put_be(&mut out, 0, 4);
+                }
+                if x.outcome == 2 {
+                    let e = kasumi_proto::decode_database_error(&p, o.start, o.end, strict);
+                    match e {
+                        Ok(d) => {
+                            put_view(&mut out, d.code);
+                            put_view(&mut out, d.message);
+                        }
+                        Err(_) => {
+                            emit(98, &out);
+                            return;
+                        }
+                    }
+                } else {
+                    put_view(&mut out, BytesView { present: false, value: Span { start: 0, end: 0 } });
+                    put_view(&mut out, BytesView { present: false, value: Span { start: 0, end: 0 } });
+                }
+                put_view(&mut out, x.request_digest);
+                put_flag(&mut out, x.has_scope);
+                if x.has_scope {
+                    let c = kasumi_proto::decode_scope(&p, sc.start, sc.end, strict);
+                    match c {
+                        Ok(t) => {
+                            put_view(&mut out, t.tenant);
+                            put_view(&mut out, t.incarnation);
+                            put_view(&mut out, t.principal);
+                        }
+                        Err(_) => {
+                            emit(98, &out);
+                            return;
+                        }
+                    }
+                } else {
+                    put_view(&mut out, BytesView { present: false, value: Span { start: 0, end: 0 } });
+                    put_view(&mut out, BytesView { present: false, value: Span { start: 0, end: 0 } });
+                    put_view(&mut out, BytesView { present: false, value: Span { start: 0, end: 0 } });
+                }
+                emit(0, &out);
+            }
+            Err(e) => emit(code(e), &out),
+        }
+    } else if op == 12 {
+        let r = kasumi_proto::decode_repeated_bytes(&p, 0, n, strict);
+        match r {
+            Ok(c) => { put_be(&mut out, c as u64, 4); emit(0, &out); }
+            Err(e) => emit(code(e), &out),
+        }
+    } else if op == 13 {
+        let r = kasumi_proto::decode_empty(&p, 0, n, strict);
+        match r {
+            Ok(c) => { put_be(&mut out, c as u64, 4); emit(0, &out); }
+            Err(e) => emit(code(e), &out),
+        }
+    } else {
+        emit(99, &out);
+    }
+}
+
+fn with_max(op: u8, p: &[u8])
+    uses io, alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    if p.len() < 4 {
+        emit(99, &out);
+        return;
+    }
+    let max: usize = get_be(&p, 0, 4) as usize;
+    let n: usize = p.len();
+    if op == 2 {
+        let r = kasumi_proto::decode_json_envelope(&p, 4, n, max);
+        match r {
+            Ok(s) => { put_span(&mut out, s); emit(0, &out); }
+            Err(e) => emit(code(e), &out),
+        }
+    } else {
+        let r = if op == 30 { kasumi_grpc::read_frame(&p, 4, n, max) } else { kasumi_grpc::read_unary(&p, 4, n, max) };
+        match r {
+            Ok(s) => { put_span(&mut out, s); emit(0, &out); }
+            Err(e) => emit(frame_code(e), &out),
+        }
+    }
+}
+
+/// Writes `bytes` into a buffer of exactly the computed size and also appends them, and
+/// emits them when both agree with the size.
+fn check_and_emit(expect: usize, put: &[u8], put_end: usize, pushed: &Vec<u8>)
+    uses io
+{
+    if put_end != expect || pushed.len() != expect || put.len() < expect {
+        emit(13, &pushed);
+        return;
+    }
+    let mut k: usize = 0;
+    while k < expect && k < put.len() && k < pushed.len()
+        decreases expect - k
+    {
+        if put[k] != pushed[k] {
+            emit(13, &pushed);
+            return;
+        }
+        k += 1;
+    }
+    emit(0, &pushed);
+}
+
+fn zeroes(n: usize) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(v) => v.len() == n, None => true }
+{
+    let mut v: Vec<u8> = vec_new();
+    let ok = vec_try_reserve(&mut v, n);
+    if !ok {
+        return None;
+    }
+    let mut k: usize = 0;
+    while k < n && v.len() < vec_capacity(&v)
+        decreases n - k
+    {
+        vec_push(&mut v, 0);
+        k += 1;
+    }
+    if v.len() != n {
+        return None;
+    }
+    Some(v)
+}
+
+fn encode(op: u8, p: &[u8], flag: bool)
+    uses io, alloc
+{
+    let empty = [0u8; 0];
+    if p.len() > 1073741824 {
+        emit(99, &empty);
+        return;
+    }
+    if op == 20 {
+        let n: usize = kasumi_proto::bytes_request_len(p.len());
+        let mut buf = match zeroes(n) { Some(v) => v, None => { emit(14, &empty); return; } };
+        let e: usize = kasumi_proto::put_bytes_request(&mut buf, 0, &p);
+        let mut v: Vec<u8> = vec_new();
+        let r = kasumi_proto::push_bytes_request(&mut v, &p);
+        if failed(r) {
+            emit(14, &empty);
+            return;
+        }
+        check_and_emit(n, &buf, e, &v);
+    } else if op == 21 {
+        if p.len() < 4 {
+            emit(99, &empty);
+            return;
+        }
+        let a: usize = get_be(&p, 0, 4) as usize;
+        if a > p.len() - 4 {
+            emit(99, &empty);
+            return;
+        }
+        let b: usize = p.len() - 4 - a;
+        let n: usize = kasumi_proto::string_pair_len(a, b);
+        let mut buf = match zeroes(n) { Some(v) => v, None => { emit(14, &empty); return; } };
+        let e: usize = kasumi_proto::put_string_pair(&mut buf, 0, &p[4..4 + a], &p[4 + a..p.len()]);
+        let mut v: Vec<u8> = vec_new();
+        let r = kasumi_proto::push_string_pair(&mut v, &p[4..4 + a], &p[4 + a..p.len()]);
+        if failed(r) {
+            emit(14, &empty);
+            return;
+        }
+        check_and_emit(n, &buf, e, &v);
+    } else if op == 22 {
+        let mut buf = [0u8; 2];
+        let e: usize = kasumi_proto::put_bool_request(&mut buf, 0, flag);
+        emit(0, &buf[0..e]);
+    } else if op == 32 {
+        let len: usize = get_be(&p, 0, 4) as usize;
+        if len > 4294967295 {
+            emit(99, &empty);
+            return;
+        }
+        let mut buf = [0u8; 5];
+        let e: usize = kasumi_grpc::put_frame_header(&mut buf, 0, len);
+        let mut v: Vec<u8> = vec_new();
+        let r = kasumi_grpc::push_frame_header(&mut v, len);
+        if failed(r) {
+            emit(14, &empty);
+            return;
+        }
+        check_and_emit(5, &buf, e, &v);
+    } else {
+        emit(99, &empty);
+    }
+}
+
+fn grpc(op: u8, p: &[u8])
+    uses io, alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    if op == 33 {
+        let c = kasumi_grpc::parse_grpc_status(&p, 0, p.len());
+        put_be(&mut out, kasumi_grpc::code_value(c) as u64, 1);
+    } else if op == 34 {
+        let s: u16 = (get_be(&p, 0, 2) % 65536) as u16;
+        let c = kasumi_grpc::code_from_http_status(s);
+        put_be(&mut out, kasumi_grpc::code_value(c) as u64, 1);
+    } else if op == 35 {
+        let t = kasumi_grpc::grpc_timeout(get_be(&p, 0, 8));
+        put_be(&mut out, t.value as u64, 4);
+        put_be(&mut out, t.unit as u64, 1);
+    } else if op == 36 {
+        put_flag(&mut out, kasumi_grpc::bearer_token_ok(&p));
+    } else if op == 37 {
+        let n: u32 = (get_be(&p, 0, 4) % 4294967296) as u32;
+        let c = kasumi_grpc::code_from_u32(n);
+        put_be(&mut out, kasumi_grpc::code_value(c) as u64, 1);
+    } else {
+        emit(99, &out);
+        return;
+    }
+    emit(0, &out);
+}
+
+/// Handle one record. Returns false at the end of input.
+fn step() -> bool
+    uses io, alloc
+{
+    let empty = [0u8; 0];
+    let op = match read_byte() {
+        Some(b) => b,
+        None => {
+            return false;
+        }
+    };
+    if op == 0 {
+        return false;
+    }
+    let flag = match read_byte() { Some(b) => b, None => { emit(99, &empty); return false; } };
+    let n = match read_len32() { Some(n) => n, None => { emit(99, &empty); return false; } };
+    let p = match read_vec(n) { Some(v) => v, None => { emit(99, &empty); return false; } };
+    if op == 2 || op == 30 || op == 31 {
+        with_max(op, &p);
+    } else if op <= 13 {
+        decode(op, &p, flag != 0);
+    } else if op >= 20 && op <= 32 {
+        encode(op, &p, flag != 0);
+    } else if op >= 33 && op <= 37 {
+        grpc(op, &p);
+    } else {
+        emit(99, &empty);
+    }
+    true
+}
+
+fn main() -> u8
+    uses io, alloc
+{
+    let mut count: u64 = 0;
+    while count < 1000000000 && step()
+        decreases 1000000000 - count
+    {
+        count += 1;
+    }
+    0
+}

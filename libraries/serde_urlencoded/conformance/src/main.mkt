@@ -1,0 +1,591 @@
+// Differential harness for serde_urlencoded. Reads records `[mode: u8][length: u24 BE]
+// [payload]` from standard input and prints one line per record (see compare.py). A field is
+// `[length: u16 BE][bytes]`.
+//   mode 1  payload is a query or form body: `P` then ` <ks>,<ke>,<vs>,<ve>,<key hex>,
+//           <value hex>` per pair (`-` for empty), or `P L` when the input is too long;
+//   mode 2  payload is one encoded value: `S` then ` e:v` for u8, u16, u32, u64, then for
+//           i8, i16, i32, i64, then ` b` for bool;
+//   mode 3  `[frame][deny][n] field(names) n * ([kind][opt] field(variants)) input`:
+//           a typed decode in serde's order, as a service writes it: `D OK` then one value
+//           per field (`-` absent, hex for strings, decimal for numbers, 0/1 for bool, the
+//           variant index for enums), `D ERR <message hex>`, or `D L` (too long). Kinds:
+//           0 String, 1 u64/usize, 2 u8, 3 u32, 4 i64, 5 i32, 6 bool, 7 unit enum;
+//   mode 5  `[has selected] field(selected) value`: `L <gateway> <fi> <selected_tag>` with
+//           languages as 0 en, 1 niu, 2 ja;
+//   mode 6  `[op][out length: u24 BE] text` (out length 0xFFFFFF: the full scratch buffer):
+//           op 1 `T1 OK <hex>` / `T1 NO` (ue_text::lower), op 2 `T2 <answer>`
+//           (lower_fixed), op 3 `T3 OK <hex>` / `T3 NO` (debug_str), op 4 `T4 <start> <end>` /
+//           `T4 NO` (trim, offsets within the text).
+
+use url::Written;
+use locale::Language;
+use serde_urlencoded::Entry;
+use serde_urlencoded::Unsigned;
+use serde_urlencoded::Signed;
+use ue_text::TextSpan;
+
+#[derive(Copy)]
+struct Field {
+    ok: bool,
+    s: usize,
+    e: usize,
+}
+
+const NO_FIELD: Field = Field { ok: false, s: 0, e: 0 };
+
+const DATA: usize = 140000;
+const DEC: usize = 420000;
+
+fn read_into(target: &mut [u8], length: usize) -> bool
+    uses io
+{
+    if length > target.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < length
+        invariant i <= length && length <= target.len()
+        decreases length - i
+    {
+        match read_byte() {
+            Some(value) => {
+                target[i] = value;
+            },
+            None => {
+                return false;
+            },
+        }
+        i += 1;
+    }
+    true
+}
+
+fn read_u8() -> usize
+    uses io
+    ensures result <= 256
+{
+    match read_byte() {
+        Some(value) => value as usize,
+        None => 256,
+    }
+}
+
+fn field(d: &[u8], at: usize) -> Field
+    ensures result.ok ==> at + 2 <= result.s && result.s <= result.e && result.e <= d.len()
+{
+    if at > d.len() || d.len() - at < 2 {
+        return NO_FIELD;
+    }
+    let n: usize = (d[at] as usize) * 256 + d[at + 1] as usize;
+    if n > d.len() - at - 2 {
+        return NO_FIELD;
+    }
+    Field { ok: true, s: at + 2, e: at + 2 + n }
+}
+
+fn hex_digit(d: u8) -> u8 {
+    if d < 10 {
+        return d + 48;
+    }
+    if d < 16 {
+        return d + 87;
+    }
+    63
+}
+
+/// Prints `b` as lowercase hex, or `-` when empty.
+fn print_hex(b: &[u8])
+    uses io
+{
+    if b.len() == 0 {
+        print_str("-");
+        return;
+    }
+    let mut line: [u8; 64] = [0; 64];
+    let mut i: usize = 0;
+    let mut k: usize = 0;
+    while i < b.len()
+        invariant i <= b.len() && k < 32
+        decreases b.len() - i
+    {
+        line[2 * k] = hex_digit(b[i] / 16);
+        line[2 * k + 1] = hex_digit(b[i] % 16);
+        k += 1;
+        if k == 32 {
+            print_bytes(&line[0..64]);
+            k = 0;
+        }
+        i += 1;
+    }
+    if k > 0 {
+        print_bytes(&line[0..2 * k]);
+    }
+}
+
+fn print_decoded(d: &[u8], s: usize, e: usize, dec: &mut [u8])
+    uses io
+{
+    let w: Written = serde_urlencoded::decode(&d, s, e, &mut dec);
+    if !w.ok || w.n > dec.len() {
+        print_str("!");
+        return;
+    }
+    print_hex(&dec[0..w.n]);
+}
+
+fn print_signed(v: i64)
+    uses io
+{
+    if v < 0 {
+        print_str("-");
+        let m: u64 = ((0 - (v + 1)) as u64) + 1;
+        print_uint(m);
+        return;
+    }
+    print_uint(v as u64);
+}
+
+fn pairs(d: &[u8], dec: &mut [u8])
+    uses io
+{
+    print_str("P");
+    let mut at: usize = 0;
+    let mut steps: usize = 0;
+    while steps <= d.len()
+        decreases d.len() + 1 - steps
+    {
+        let p: Entry = serde_urlencoded::next_pair(&d, at);
+        if p.kind == 2 {
+            print_str(" L\n");
+            return;
+        }
+        if p.kind != 1 {
+            print_str("\n");
+            return;
+        }
+        print_str(" ");
+        print_uint(p.key_start as u64);
+        print_str(",");
+        print_uint(p.key_end as u64);
+        print_str(",");
+        print_uint(p.value_start as u64);
+        print_str(",");
+        print_uint(p.value_end as u64);
+        print_str(",");
+        print_decoded(&d, p.key_start, p.key_end, &mut dec);
+        print_str(",");
+        print_decoded(&d, p.value_start, p.value_end, &mut dec);
+        at = p.next;
+        steps += 1;
+    }
+    print_str("\n");
+}
+
+fn print_unsigned(r: Unsigned)
+    uses io
+{
+    print_str(" ");
+    print_uint(r.error as u64);
+    print_str(":");
+    print_uint(r.value);
+}
+
+fn print_signed_result(r: Signed)
+    uses io
+{
+    print_str(" ");
+    print_uint(r.error as u64);
+    print_str(":");
+    print_signed(r.value);
+}
+
+fn scalars(d: &[u8])
+    uses io
+{
+    print_str("S");
+    let n: usize = d.len();
+    print_unsigned(serde_urlencoded::parse_unsigned(&d, 0, n, 255));
+    print_unsigned(serde_urlencoded::parse_unsigned(&d, 0, n, 65535));
+    print_unsigned(serde_urlencoded::parse_unsigned(&d, 0, n, 4294967295));
+    print_unsigned(serde_urlencoded::parse_unsigned(&d, 0, n, 18446744073709551615));
+    print_signed_result(serde_urlencoded::parse_signed(&d, 0, n, -128, 127));
+    print_signed_result(serde_urlencoded::parse_signed(&d, 0, n, -32768, 32767));
+    print_signed_result(serde_urlencoded::parse_signed(&d, 0, n, -2147483648, 2147483647));
+    print_signed_result(serde_urlencoded::parse_signed(&d, 0, n, -9223372036854775808, 9223372036854775807));
+    print_str(" ");
+    print_uint(serde_urlencoded::parse_bool(&d, 0, n) as u64);
+    print_str("\n");
+}
+
+fn print_message(w: Written, msg: &[u8])
+    uses io
+{
+    if !w.ok || w.n > msg.len() {
+        print_str("D !\n");
+        return;
+    }
+    print_str("D ERR ");
+    print_hex(&msg[0..w.n]);
+    print_str("\n");
+}
+
+/// The unsigned bound of a kind.
+fn kind_max(kind: u8) -> u64 {
+    if kind == 2 {
+        return 255;
+    }
+    if kind == 3 {
+        return 4294967295;
+    }
+    18446744073709551615
+}
+
+fn typed(d: &[u8], msg: &mut [u8], dec: &mut [u8])
+    uses io
+{
+    if d.len() < 3 {
+        print_str("D ?\n");
+        return;
+    }
+    let frame: u8 = d[0];
+    let deny: bool = d[1] != 0;
+    let n: usize = d[2] as usize;
+    if n > 64 {
+        print_str("D ?\n");
+        return;
+    }
+    let nf: Field = field(&d, 3);
+    if !nf.ok {
+        print_str("D ?\n");
+        return;
+    }
+    let mut kinds: [u8; 64] = [0; 64];
+    let mut opts: [u8; 64] = [0; 64];
+    let mut var_s: [usize; 64] = [0; 64];
+    let mut var_e: [usize; 64] = [0; 64];
+    let mut at: usize = nf.e;
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n <= 64
+        decreases n - i
+    {
+        if at > d.len() || d.len() - at < 2 {
+            print_str("D ?\n");
+            return;
+        }
+        kinds[i] = d[at];
+        opts[i] = d[at + 1];
+        let vf: Field = field(&d, at + 2);
+        if !vf.ok {
+            print_str("D ?\n");
+            return;
+        }
+        var_s[i] = vf.s;
+        var_e[i] = vf.e;
+        at = vf.e;
+        i += 1;
+    }
+    let inf: Field = Field { ok: at <= d.len(), s: at, e: d.len() };
+    if !inf.ok || inf.s > inf.e {
+        print_str("D ?\n");
+        return;
+    }
+    let names_s: usize = nf.s;
+    let names_e: usize = nf.e;
+    let in_s: usize = inf.s;
+    let in_e: usize = inf.e;
+    // Field values: present flag, span (strings), number or index.
+    let mut val_s: [usize; 64] = [0; 64];
+    let mut val_e: [usize; 64] = [0; 64];
+    let mut val_u: [u64; 64] = [0; 64];
+    let mut val_i: [i64; 64] = [0; 64];
+    let mut seen: u64 = 0;
+    let mut pos: usize = 0;
+    let mut steps: usize = 0;
+    while steps <= in_e - in_s
+        invariant in_s <= in_e && in_e <= d.len() && names_s <= names_e && names_e <= d.len()
+        decreases in_e - in_s + 1 - steps
+    {
+        let e: Entry = serde_urlencoded::next_pair(&d[in_s..in_e], pos);
+        if e.kind == 2 {
+            print_str("D L\n");
+            return;
+        }
+        if e.kind != 1 {
+            break;
+        }
+        pos = e.next;
+        steps += 1;
+        let idx: usize = serde_urlencoded::name_index(&d[names_s..names_e], &d[in_s..in_e], e.key_start, e.key_end);
+        if idx >= n || idx >= 64 {
+            if deny {
+                let w: Written = serde_urlencoded::unknown_field_message(frame, &d[in_s..in_e], e.key_start, e.key_end, &d[names_s..names_e], &mut msg);
+                print_message(w, &msg);
+                return;
+            }
+            continue;
+        }
+        let bit: u64 = 9223372036854775808 >> ((63 - idx) as u32);
+        if seen & bit != 0 {
+            let w: Written = serde_urlencoded::duplicate_field_message(frame, &d[names_s..names_e], idx, &mut msg);
+            print_message(w, &msg);
+            return;
+        }
+        seen = seen | bit;
+        let kind: u8 = kinds[idx];
+        if kind == 0 {
+            val_s[idx] = e.value_start;
+            val_e[idx] = e.value_end;
+        } else if kind == 1 || kind == 2 || kind == 3 {
+            let r: Unsigned = serde_urlencoded::parse_unsigned(&d[in_s..in_e], e.value_start, e.value_end, kind_max(kind));
+            if r.error != 0 {
+                let w: Written = serde_urlencoded::scalar_message(frame, r.error, &mut msg);
+                print_message(w, &msg);
+                return;
+            }
+            val_u[idx] = r.value;
+        } else if kind == 4 || kind == 5 {
+            let mut lo: i64 = -9223372036854775808;
+            let mut hi: i64 = 9223372036854775807;
+            if kind == 5 {
+                lo = -2147483648;
+                hi = 2147483647;
+            }
+            let r: Signed = serde_urlencoded::parse_signed(&d[in_s..in_e], e.value_start, e.value_end, lo, hi);
+            if r.error != 0 {
+                let w: Written = serde_urlencoded::scalar_message(frame, r.error, &mut msg);
+                print_message(w, &msg);
+                return;
+            }
+            val_i[idx] = r.value;
+        } else if kind == 6 {
+            let b: u8 = serde_urlencoded::parse_bool(&d[in_s..in_e], e.value_start, e.value_end);
+            if b == 2 {
+                let w: Written = serde_urlencoded::scalar_message(frame, 5, &mut msg);
+                print_message(w, &msg);
+                return;
+            }
+            val_u[idx] = b as u64;
+        } else {
+            let vs: usize = var_s[idx];
+            let ve: usize = var_e[idx];
+            if vs > ve || ve > d.len() {
+                print_str("D ?\n");
+                return;
+            }
+            let count: usize = serde_urlencoded::name_count(&d[vs..ve]);
+            let v: usize = serde_urlencoded::name_index(&d[vs..ve], &d[in_s..in_e], e.value_start, e.value_end);
+            if v >= count {
+                let w: Written = serde_urlencoded::unknown_variant_message(frame, &d[in_s..in_e], e.value_start, e.value_end, &d[vs..ve], &mut msg);
+                print_message(w, &msg);
+                return;
+            }
+            val_u[idx] = v as u64;
+        }
+    }
+    let mut required: u64 = 0;
+    let mut j: usize = 0;
+    while j < n
+        invariant j <= n && n <= 64
+        decreases n - j
+    {
+        if opts[j] == 0 {
+            required = required | (9223372036854775808 >> ((63 - j) as u32));
+        }
+        j += 1;
+    }
+    let m: usize = serde_urlencoded::first_missing(seen, required);
+    if m < 64 {
+        let w: Written = serde_urlencoded::missing_field_message(frame, &d[names_s..names_e], m, &mut msg);
+        print_message(w, &msg);
+        return;
+    }
+    print_str("D OK");
+    let mut k: usize = 0;
+    while k < n
+        invariant k <= n && n <= 64 && in_s <= in_e && in_e <= d.len()
+        decreases n - k
+    {
+        print_str(" ");
+        if (seen >> (k as u32)) & 1 == 0 {
+            print_str("-");
+        } else if kinds[k] == 0 {
+            print_str("s");
+            print_decoded(&d[in_s..in_e], val_s[k], val_e[k], &mut dec);
+        } else if kinds[k] == 4 || kinds[k] == 5 {
+            print_signed(val_i[k]);
+        } else {
+            print_uint(val_u[k]);
+        }
+        k += 1;
+    }
+    print_str("\n");
+}
+
+fn lang_code(l: Language) -> u64 {
+    match l {
+        Language::English => 0,
+        Language::Niuean => 1,
+        Language::Japanese => 2,
+    }
+}
+
+fn languages(d: &[u8])
+    uses io
+{
+    if d.len() < 1 {
+        print_str("L ?\n");
+        return;
+    }
+    let sf: Field = field(&d, 1);
+    if !sf.ok {
+        print_str("L ?\n");
+        return;
+    }
+    let mut selected: u8 = 0;
+    if d[0] != 0 {
+        selected = ue_language::selected_tag(&d[sf.s..sf.e]);
+    }
+    let vs: usize = sf.e;
+    let g: Language = ue_language::gateway_language(&d[vs..d.len()]);
+    let f: Language = ue_language::fi_language(selected, &d[vs..d.len()]);
+    let t: u8 = ue_language::selected_tag(&d[vs..d.len()]);
+    print_str("L ");
+    print_uint(lang_code(g));
+    print_str(" ");
+    print_uint(lang_code(f));
+    print_str(" ");
+    print_uint(t as u64);
+    print_str("\n");
+}
+
+/// `NO` or `OK <hex>` and the end of the line.
+fn print_text(w: Written, out: &[u8])
+    uses io
+{
+    if !w.ok || w.n > out.len() {
+        print_str("NO\n");
+        return;
+    }
+    print_str("OK ");
+    print_hex(&out[0..w.n]);
+    print_str("\n");
+}
+
+fn texts(d: &[u8], dec: &mut [u8])
+    uses io
+{
+    if d.len() < 4 {
+        print_str("T ?\n");
+        return;
+    }
+    let op: u8 = d[0];
+    let o0: usize = d[1] as usize;
+    let o1: usize = d[2] as usize;
+    let o2: usize = d[3] as usize;
+    let mut olen: usize = o0 * 65536 + o1 * 256 + o2;
+    if olen == 16777215 || olen > dec.len() {
+        olen = dec.len();
+    }
+    let n: usize = d.len();
+    if op == 1 {
+        let w: Written = ue_text::lower(&d, 4, n, &mut dec[0..olen]);
+        print_str("T1 ");
+        print_text(w, &dec[0..olen]);
+    } else if op == 2 {
+        let r: u8 = ue_text::lower_fixed(&d, 4, n);
+        print_str("T2 ");
+        print_uint(r as u64);
+        print_str("\n");
+    } else if op == 3 {
+        let w: Written = ue_text::debug_str(&d, 4, n, &mut dec[0..olen]);
+        print_str("T3 ");
+        print_text(w, &dec[0..olen]);
+    } else if op == 4 {
+        let r: TextSpan = ue_text::trim(&d, 4, n);
+        if !r.ok {
+            print_str("T4 NO\n");
+            return;
+        }
+        if r.start < 4 || r.end < r.start {
+            print_str("T4 ?\n");
+            return;
+        }
+        print_str("T4 ");
+        print_uint((r.start - 4) as u64);
+        print_str(" ");
+        print_uint((r.end - 4) as u64);
+        print_str("\n");
+    } else {
+        print_str("T ?\n");
+    }
+}
+
+/// A vector of `n` zero bytes (empty when the allocation fails).
+fn zeros(n: usize) -> Vec<u8>
+    uses alloc
+{
+    let mut v: Vec<u8> = vec_new();
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n
+        decreases n - i
+    {
+        let ok: bool = vec_try_reserve(&mut v, 1);
+        if !ok {
+            return v;
+        }
+        vec_push(&mut v, 0);
+        i += 1;
+    }
+    v
+}
+
+fn main() -> u8
+    uses io, alloc
+{
+    let mut data: Vec<u8> = zeros(DATA);
+    let mut dec: Vec<u8> = zeros(DEC);
+    let mut msg: Vec<u8> = zeros(DEC);
+    if data.len() != DATA || dec.len() != DEC || msg.len() != DEC {
+        return 2;
+    }
+    let mut remaining: u64 = 100000000;
+    while remaining > 0
+        decreases remaining
+    {
+        let mode: usize = read_u8();
+        if mode == 256 {
+            return 0;
+        }
+        let l0: usize = read_u8();
+        let l1: usize = read_u8();
+        let l2: usize = read_u8();
+        if l0 > 255 || l1 > 255 || l2 > 255 {
+            return 1;
+        }
+        let len: usize = l0 * 65536 + l1 * 256 + l2;
+        if len > data.len() {
+            return 1;
+        }
+        let got_data: bool = read_into(&mut data, len);
+        if !got_data {
+            return 1;
+        }
+        if mode == 1 {
+            pairs(&data[0..len], &mut dec);
+        } else if mode == 2 {
+            scalars(&data[0..len]);
+        } else if mode == 3 {
+            typed(&data[0..len], &mut msg, &mut dec);
+        } else if mode == 5 {
+            languages(&data[0..len]);
+        } else if mode == 6 {
+            texts(&data[0..len], &mut dec);
+        } else {
+            print_str("?\n");
+        }
+        remaining -= 1;
+    }
+    1
+}

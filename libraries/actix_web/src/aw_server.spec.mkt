@@ -1,0 +1,178 @@
+// The accept side: a listener, the bound on live connections, the stop flag
+// and counters.
+//
+// The bound is a tokio `Semaphore` of `bound` units: the accept loop takes one
+// unit (`admit`) before accepting, and the connection's task gives it back
+// (`Permit::release`) after `Conn::close`. A `Permit` is linear, so every path
+// of the task returns it, and the semaphore's lock invariant `out <= bound`
+// (tokio `semaphore.spec.mkt`) is the connection-count bound. `live()` is
+// `bound - available()`. actix-server's equivalent is `max_connections`
+// (25,600 per worker); when it is reached actix stops accepting, as `admit`
+// does by waiting.
+//
+// `Server` is a cheap handle: clone it into every connection task. A server
+// value built by `Server { inner: None }` is detached: it admits nothing and
+// reports zeros.
+
+pub struct ServerInner {
+    sem: semaphore::Semaphore,
+    bound: u64,
+    stop: Atomic<u8>,
+    accepted: Atomic<u64>,
+    served: Atomic<u64>,
+    lost: Atomic<u64>,
+}
+
+pub struct Server {
+    /// `None` for a detached handle (tests and examples).
+    pub inner: Option<Shared<ServerInner>>,
+}
+
+/// `admit`: the handle is detached or the semaphore is closed.
+pub const ADMIT_CLOSED: u8 = 1;
+/// `admit`: no slot before the deadline, or the server is stopping.
+pub const ADMIT_WAIT: u8 = 2;
+
+/// A server admitting at most `bound` connections at once (at least 1).
+/// `None` when `bound` is zero or memory runs out.
+pub fn new(bound: u64) -> Option<Server>
+    uses alloc, thread
+    ensures bound == 0 ==> match result { Some(_) => false, None => true };
+
+example new(0) == None;
+example new(0) != Some(Server { inner: None });
+
+impl Server {
+    /// Another handle to the same server; `None` for a detached handle.
+    pub fn clone(&self) -> Option<Server>
+        ensures match self.inner { None => match result { Some(_) => false, None => true }, Some(_) => true };
+
+    /// Wait for a free connection slot until `deadline_ms`. `Err(ADMIT_CLOSED)`
+    /// for a detached handle or a closed semaphore, `Err(ADMIT_WAIT)` on
+    /// timeout or after `stop`.
+    pub fn admit(&self, deadline_ms: u64) -> Result<semaphore::Permit, u8>
+        uses alloc, thread, time
+        ensures match result { Ok(_) => true, Err(e) => e == ADMIT_CLOSED || e == ADMIT_WAIT }
+        ensures match self.inner { None => match result { Ok(_) => false, Err(e) => e == ADMIT_CLOSED }, Some(_) => true };
+
+    /// Ask the accept loop and idle connections to stop. Idempotent.
+    pub fn stop(&self)
+        uses thread;
+
+    /// Whether `stop` was called.
+    pub fn stopped(&self) -> bool
+        uses thread
+        ensures match self.inner { None => result, Some(_) => true };
+
+    /// Connections holding a slot now.
+    pub fn live(&self) -> u64
+        uses thread
+        ensures match self.inner { None => result == 0, Some(_) => true };
+
+    /// The bound.
+    pub fn bound(&self) -> u64
+        ensures match self.inner { None => result == 0, Some(_) => true };
+
+    /// Count one accepted connection.
+    pub fn note_accepted(&self)
+        uses thread;
+
+    /// Count one answered request.
+    pub fn note_served(&self)
+        uses thread;
+
+    /// Count one connection lost because its task could not be spawned (the
+    /// stream and the permit moved into the closure are dropped by the
+    /// runtime; see NOTES.md and tokio NOTES finding 9).
+    pub fn note_lost(&self)
+        uses thread;
+
+    /// Connections accepted so far.
+    pub fn accepted(&self) -> u64
+        uses thread
+        ensures match self.inner { None => result == 0, Some(_) => true };
+
+    /// Requests answered so far.
+    pub fn served(&self) -> u64
+        uses thread
+        ensures match self.inner { None => result == 0, Some(_) => true };
+
+    /// Connections lost to spawn failures so far.
+    pub fn lost(&self) -> u64
+        uses thread
+        ensures match self.inner { None => result == 0, Some(_) => true };
+
+    /// Graceful shutdown: `stop`, then wait until every slot is back (every
+    /// connection task has released its permit) or `deadline_ms`. True when
+    /// all connections finished in time (actix-server's graceful shutdown,
+    /// 30 s by default).
+    pub fn shutdown(&self, deadline_ms: u64) -> bool
+        uses alloc, thread, time
+        ensures match self.inner { None => !result, Some(_) => true };
+}
+
+example Server::clone(Server { inner: None }) == None;
+example Server::clone(Server { inner: None }) != Some(Server { inner: None });
+example Server::admit(Server { inner: None }, 0) admits Err(1);
+example Server::admit(Server { inner: None }, 0) forbids Err(2);
+example Server::stopped(Server { inner: None }) == true;
+example Server::stopped(Server { inner: None }) != false;
+example Server::live(Server { inner: None }) == 0;
+example Server::live(Server { inner: None }) != 1;
+example Server::bound(Server { inner: None }) == 0;
+example Server::bound(Server { inner: None }) != 1;
+example Server::accepted(Server { inner: None }) == 0;
+example Server::accepted(Server { inner: None }) != 1;
+example Server::served(Server { inner: None }) == 0;
+example Server::served(Server { inner: None }) != 1;
+example Server::lost(Server { inner: None }) == 0;
+example Server::lost(Server { inner: None }) != 1;
+example Server::shutdown(Server { inner: None }, 0) == false;
+example Server::shutdown(Server { inner: None }, 0) != true;
+example Server::stop(Server { inner: None });
+example Server::note_accepted(Server { inner: None });
+example Server::note_served(Server { inner: None });
+example Server::note_lost(Server { inner: None });
+
+/// A listening socket.
+#[linear]
+pub struct Listener {
+    io: Option<socket::TcpListener>,
+}
+
+/// Listen on `host:port` (port 0 picks a free port) with `backlog` (actix's
+/// default is 1024). The error is the host status (negative).
+pub fn bind(host: &[u8], port: u16, backlog: u32) -> Result<Listener, i64>
+    uses net
+    ensures match result { Ok(_) => true, Err(e) => e < 0 };
+
+example bind([], 0, 1) admits Err(-22);
+example bind([], 0, 1) forbids Err(0);
+
+impl Listener {
+    /// The bound port, or -1.
+    pub fn port(&self) -> i64
+        uses net
+        ensures result >= -1 && result <= 65535
+        ensures match self.io { None => result == -1, Some(_) => true };
+
+    /// The next connection, or an error at `deadline_ms`.
+    pub fn accept(&self, deadline_ms: u64) -> Result<socket::TcpStream, socket::NetError>
+        uses net, time
+        ensures match self.io {
+            None => match result { Ok(_) => false, Err(e) => e.kind == 4 },
+            Some(_) => true,
+        };
+
+    /// Stop listening.
+    pub fn close(self) -> i64
+        uses net
+        ensures match self.io { None => result == -9, Some(_) => true };
+}
+
+example Listener::port(Listener { io: None }) == -1;
+example Listener::port(Listener { io: None }) != 0;
+example Listener::accept(Listener { io: None }, 0) admits Err(socket::NetError { kind: 4, status: -9 });
+example Listener::accept(Listener { io: None }, 0) forbids Err(socket::NetError { kind: 1, status: 0 });
+example Listener::close(Listener { io: None }) == -9;
+example Listener::close(Listener { io: None }) != 0;

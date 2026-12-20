@@ -1,0 +1,122 @@
+/// Why a seal or open was refused.
+#[derive(Copy)]
+pub enum Error {
+    /// A key that is not 32 bytes, a nonce that is not 12 bytes, a message or associated
+    /// data beyond the SP 800-38D limits, a sealed input shorter than the tag, or an
+    /// output window that does not fit.
+    Length,
+    /// The tag does not authenticate the ciphertext and associated data under this key
+    /// and nonce.
+    Authentication,
+    /// A heap reservation failed.
+    Allocation,
+}
+
+/// The longest plaintext SP 800-38D permits under one invocation: 2^39 - 256 bits.
+pub spec fn max_message() -> int {
+    68719476704
+}
+
+/// The longest associated data SP 800-38D permits: 2^64 - 1 bits, in whole bytes.
+pub spec fn max_aad() -> int {
+    2305843009213693951
+}
+
+/// `n` bytes starting at `at` lie inside a buffer of `len` bytes.
+pub spec fn fits(len: int, at: int, n: int) -> bool {
+    0 <= at && 0 <= n && at + n <= len
+}
+
+/// Inputs that AES-256-GCM with a 96-bit nonce accepts.
+pub spec fn valid(key_len: int, nonce_len: int, aad_len: int, message_len: int) -> bool {
+    key_len == 32 && nonce_len == 12 && aad_len <= max_aad() && message_len <= max_message()
+}
+
+/// AES-256-GCM encryption (SP 800-38D, 96-bit nonce, 128-bit tag). Write the ciphertext
+/// followed by the tag to `out[at..at + plaintext.len() + 16]` and return that length.
+/// A refusal writes nothing. Bytes outside the window never change. The hash subkey,
+/// keystream blocks, GHASH output and tag mask are wiped before return; the expanded
+/// key and the GHASH state are not (their fields are private to `aes` and `ghash`;
+/// NOTES.md, "Secret wiping").
+pub fn seal_into(
+    key: &[u8],
+    nonce: &[u8],
+    aad: &[u8],
+    plaintext: &[u8],
+    out: &mut [u8],
+    at: usize,
+) -> Result<usize, Error>
+    ensures is_ok(result) == (valid(key.len(), nonce.len(), aad.len(), plaintext.len())
+        && fits(out.len(), at as int, plaintext.len() + 16))
+    ensures is_ok(result) ==> unwrap_spec(result) == plaintext.len() + 16
+    ensures is_err(result) ==> result == Err(Error::Length) && out@ == old(out)@
+    ensures forall |k in 0..out.len()| (k < at || at + plaintext.len() + 16 <= k) ==> out[k] == old(out)[k];
+
+/// AES-256-GCM decryption. `sealed` is the ciphertext followed by the 16-byte tag. The
+/// tag is checked in constant time before any plaintext is produced; only then is the
+/// plaintext written to `out[at..at + sealed.len() - 16]`. Every refusal, including a
+/// failed authentication, leaves `out` unchanged: no plaintext byte is written before
+/// the tag matches. The expected tag is wiped right after the comparison, and the other
+/// secrets as for `seal_into`.
+pub fn open_into(
+    key: &[u8],
+    nonce: &[u8],
+    aad: &[u8],
+    sealed: &[u8],
+    out: &mut [u8],
+    at: usize,
+) -> Result<usize, Error>
+    ensures is_ok(result) ==> 16 <= sealed.len() && unwrap_spec(result) == sealed.len() - 16
+        && valid(key.len(), nonce.len(), aad.len(), sealed.len() - 16)
+        && fits(out.len(), at as int, sealed.len() - 16)
+    ensures (sealed.len() < 16 || !valid(key.len(), nonce.len(), aad.len(), sealed.len() - 16)
+        || !fits(out.len(), at as int, sealed.len() - 16)) ==> is_err(result)
+    ensures is_err(result) ==> out@ == old(out)@
+    ensures forall |k in 0..out.len()| (k < at || at + sealed.len() - 16 <= k) ==> out[k] == old(out)[k];
+
+// McGrew and Viega, "The Galois/Counter Mode of Operation", test cases 13 and 14.
+const TC14_TAG_AND_CIPHERTEXT: [u8; 32] = [
+    0xce, 0xa7, 0x40, 0x3d, 0x4d, 0x60, 0x6b, 0x6e, 0x07, 0x4e, 0xc5, 0xd3, 0xba, 0xf3, 0x9d, 0x18,
+    0xd0, 0xd1, 0xc8, 0xa7, 0x99, 0x99, 0x6b, 0xf0, 0x26, 0x5b, 0x98, 0xb5, 0xd4, 0x8a, 0xb9, 0x19,
+];
+const TC13_TAG: [u8; 16] = [
+    0x53, 0x0f, 0x8a, 0xfb, 0xc7, 0x45, 0x36, 0xb9, 0xa9, 0x63, 0xb4, 0xf1, 0xc4, 0xcb, 0x73, 0x8b,
+];
+
+example seal_into([0u8; 32], [0u8; 12], [0u8; 0], [0u8; 0], [0u8; 16] => TC13_TAG, 0usize) == Ok(16usize);
+example seal_into([0u8; 32], [0u8; 12], [0u8; 0], [0u8; 0], [0u8; 16] => [0u8; 16], 0usize) != Err(Error::Length);
+example open_into([0u8; 32], [0u8; 12], [0u8; 0], TC14_TAG_AND_CIPHERTEXT, [1u8; 16] => [0u8; 16], 0usize)
+    == Ok(16usize);
+example open_into([0u8; 32], [0u8; 12], [0u8; 0], TC14_TAG_AND_CIPHERTEXT, [1u8; 16] => [0u8; 16], 0usize)
+    != Ok(15usize);
+
+// Test case 14 with the last tag byte changed. The open is refused and `out` keeps its
+// bytes (evaluated); and by the contract, an output holding the plaintext never comes
+// with an error result (proved).
+const TC14_TAMPERED: [u8; 32] = [
+    0xce, 0xa7, 0x40, 0x3d, 0x4d, 0x60, 0x6b, 0x6e, 0x07, 0x4e, 0xc5, 0xd3, 0xba, 0xf3, 0x9d, 0x18,
+    0xd0, 0xd1, 0xc8, 0xa7, 0x99, 0x99, 0x6b, 0xf0, 0x26, 0x5b, 0x98, 0xb5, 0xd4, 0x8a, 0xb9, 0x18,
+];
+example open_into([0u8; 32], [0u8; 12], [0u8; 0], TC14_TAMPERED, [1u8; 16] => [1u8; 16], 0usize)
+    == Err(Error::Authentication);
+example open_into([0u8; 32], [0u8; 12], [0u8; 0], TC14_TAMPERED, [1u8; 16] => [0u8; 16], 0usize)
+    != Err(Error::Authentication);
+
+/// Owned form of `seal_into`: a new vector holding the ciphertext followed by the tag.
+pub fn seal(key: &[u8], nonce: &[u8], aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, Error>
+    uses alloc
+    ensures is_ok(result) ==> valid(key.len(), nonce.len(), aad.len(), plaintext.len())
+    ensures !valid(key.len(), nonce.len(), aad.len(), plaintext.len()) ==> is_err(result);
+
+/// Owned form of `open_into`: a new vector holding the plaintext, produced only after
+/// the tag authenticates. On refusal no plaintext byte has been written anywhere.
+pub fn open(key: &[u8], nonce: &[u8], aad: &[u8], sealed: &[u8]) -> Result<Vec<u8>, Error>
+    uses alloc
+    ensures is_ok(result) ==> 16 <= sealed.len()
+        && valid(key.len(), nonce.len(), aad.len(), sealed.len() - 16)
+    ensures (sealed.len() < 16 || !valid(key.len(), nonce.len(), aad.len(), sealed.len() - 16)) ==> is_err(result);
+
+example seal([0u8; 32], [0u8; 12], [0u8; 0], [0u8; 0]) == Ok([0x53u8, 0x0f, 0x8a, 0xfb, 0xc7, 0x45, 0x36, 0xb9, 0xa9, 0x63, 0xb4, 0xf1, 0xc4, 0xcb, 0x73, 0x8b]);
+example seal([0u8; 31], [0u8; 12], [0u8; 0], [0u8; 0]) != Ok([0x53u8, 0x0f, 0x8a, 0xfb, 0xc7, 0x45, 0x36, 0xb9, 0xa9, 0x63, 0xb4, 0xf1, 0xc4, 0xcb, 0x73, 0x8b]);
+example open([0u8; 32], [0u8; 12], [0u8; 0], TC14_TAG_AND_CIPHERTEXT) == Ok([0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+example open([0u8; 32], [0u8; 12], [0u8; 0], [0u8; 15]) != Ok([0u8]);

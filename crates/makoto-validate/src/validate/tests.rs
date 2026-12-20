@@ -643,6 +643,16 @@ fn recursive_and_entry_function_metadata_cannot_override_the_body() {
         E_CALL_GRAPH,
         "must be present exactly",
     );
+    // D-212: clearing registers is allowed on a recursive function, never with inlining.
+    validate(&changed(|f| f.clear_registers = true)).unwrap();
+    rejects(
+        &changed(|f| {
+            f.clear_registers = true;
+            f.inline_always = true;
+        }),
+        E_CALL_GRAPH,
+        "excludes #[inline(always)]",
+    );
     rejects(
         &changed(|f| f.test = true),
         E_STRUCTURE,

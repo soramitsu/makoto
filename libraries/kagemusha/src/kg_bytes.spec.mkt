@@ -1,0 +1,169 @@
+// Byte helpers shared by the Kagemusha codecs: exact comparison, all-zero tests,
+// little-endian integers at a fixed offset and bounded copies into a caller buffer.
+// Every writer leaves the buffer unchanged when it returns None.
+
+/// `s[at..at+2]` read as a little-endian u16.
+pub spec fn le16(s: Seq<u8>, at: int) -> int
+    requires 0 <= at && at + 2 <= s.len()
+{
+    s[at] + 256 * s[at + 1]
+}
+
+/// `s[at..at+4]` read as a little-endian u32.
+pub spec fn le32(s: Seq<u8>, at: int) -> int
+    requires 0 <= at && at + 4 <= s.len()
+{
+    s[at] + 256 * s[at + 1] + 65536 * s[at + 2] + 16777216 * s[at + 3]
+}
+
+/// `s[at..at+8]` read as a little-endian u64.
+pub spec fn le64(s: Seq<u8>, at: int) -> int
+    requires 0 <= at && at + 8 <= s.len()
+{
+    s[at] + 256 * s[at + 1] + 65536 * s[at + 2] + 16777216 * s[at + 3]
+        + 4294967296 * s[at + 4] + 1099511627776 * s[at + 5] + 281474976710656 * s[at + 6]
+        + 72057594037927936 * s[at + 7]
+}
+
+/// `s[at..at+n]` is all zero.
+pub spec fn zero_run(s: Seq<u8>, at: int, n: int) -> bool
+    requires 0 <= at && 0 <= n && at + n <= s.len()
+{
+    forall |k in 0..n| s[at + k] == 0
+}
+
+/// `s[at..at+t.len()] == t`.
+pub spec fn run_eq(s: Seq<u8>, at: int, t: Seq<u8>) -> bool
+    requires 0 <= at && at + t.len() <= s.len()
+{
+    forall |k in 0..t.len()| s[at + k] == t[k]
+}
+
+/// Byte-exact equality (not constant time: every caller compares public bytes).
+pub fn same(a: &[u8], b: &[u8]) -> bool
+    ensures result == (a@ == b@);
+
+example same(b"ndb.niue", b"ndb.niue") == true;
+example same(b"ndb.niue", b"ndb.niu") == false;
+example same(b"ndb.niue", b"NDB.niue") != true;
+
+/// `s[at..at+n] == t` without reading outside `s`.
+pub fn same_at(s: &[u8], at: usize, t: &[u8]) -> bool
+    ensures result == (at as int + t.len() as int <= s.len() as int && run_eq(s@, at as int, t@))
+    ensures result ==> forall |k in 0..t.len()| s[at + k] == t[k];
+
+example same_at(b"xxniue", 2, b"niue") == true;
+example same_at(b"xxniue", 3, b"niue") == false;
+example same_at(b"xxniue", 1, b"niue") != true;
+
+/// Every byte of `s[at..at+n]` is zero; false when the range leaves `s`.
+pub fn zero_at(s: &[u8], at: usize, n: usize) -> bool
+    ensures result == (at as int + n as int <= s.len() as int && zero_run(s@, at as int, n as int));
+
+example zero_at([0u8; 32], 0, 32) == true;
+example zero_at([1u8, 0, 0], 1, 2) == true;
+example zero_at([1u8, 0, 0], 0, 2) == false;
+example zero_at([0u8; 4], 2, 3) != true;
+
+/// The 32-byte value is all zero (Rust `value == [0; 32]`).
+pub fn is_zero32(v: &[u8; 32]) -> bool
+    ensures result == zero_run(v@, 0, 32);
+
+example is_zero32([0u8; 32]) == true;
+example is_zero32([7u8; 32]) == false;
+example is_zero32([0u8; 32].update(31, 1)) != true;
+
+/// Little-endian u16 at `at`; 0 when out of range.
+pub fn get_le16(s: &[u8], at: usize) -> u64
+    ensures at as int + 2 <= s.len() as int ==> result as int == le16(s@, at as int)
+    ensures at as int + 2 > s.len() as int ==> result == 0
+    ensures result <= 65535;
+
+example get_le16([1u8, 0], 0) == 1;
+example get_le16([0u8, 1, 2], 1) == 513;
+example get_le16([1u8], 0) != 1;
+
+/// Little-endian u32 at `at`; 0 when out of range.
+pub fn get_le32(s: &[u8], at: usize) -> u64
+    ensures at as int + 4 <= s.len() as int ==> result as int == le32(s@, at as int)
+    ensures at as int + 4 > s.len() as int ==> result == 0
+    ensures result <= 4294967295;
+
+example get_le32([4u8, 0, 0, 0], 0) == 4;
+example get_le32([0u8, 0, 0, 1], 0) == 16777216;
+example get_le32([4u8, 0, 0], 0) != 4;
+
+/// Little-endian u64 at `at`; 0 when out of range.
+pub fn get_le64(s: &[u8], at: usize) -> u64
+    ensures at as int + 8 <= s.len() as int ==> result as int == le64(s@, at as int)
+    ensures at as int + 8 > s.len() as int ==> result == 0;
+
+example get_le64([0x88u8, 0xf6, 0x51, 0xc4, 0xa0, 0x01, 0, 0], 0) == 1790000101000;
+example get_le64([1u8, 0, 0, 0, 0, 0, 0, 1], 0) == 72057594037927937;
+example get_le64([1u8, 0, 0, 0, 0, 0, 0], 0) != 1;
+
+/// Copies `src` to `out[at..]`; the new end, or None (out unchanged) when it does not fit.
+pub fn put(out: &mut [u8], at: usize, src: &[u8]) -> Option<usize>
+    ensures out.len() == old(out).len()
+    ensures at as int + src.len() as int <= out.len() as int ==> result == Some((at + src.len()) as usize)
+    ensures at as int + src.len() as int > out.len() as int ==> result == None && out@ == old(out)@
+    ensures result != None ==> forall |k in 0..src.len()| out[at + k] == src[k]
+    ensures forall |k in 0..out.len()| (k < at || k >= at + src.len()) ==> out[k] == old(out)[k];
+
+example put([0u8; 4] => [0u8, 1, 2, 0], 1, [1u8, 2]) == Some(3);
+example put([0u8; 2] => [0u8; 2], 1, [1u8, 2]) == None;
+example put([0u8; 4] => [0u8, 1, 2, 0], 1, [1u8, 2]) != None;
+
+/// Writes one byte at `at`; the new end, or None (out unchanged).
+pub fn put_byte(out: &mut [u8], at: usize, b: u8) -> Option<usize>
+    ensures out.len() == old(out).len()
+    ensures at < out.len() ==> result == Some((at + 1) as usize) && out[at] == b
+    ensures at >= out.len() ==> result == None && out@ == old(out)@
+    ensures forall |k in 0..out.len()| k != at ==> out[k] == old(out)[k];
+
+example put_byte([0u8; 2] => [0u8, 9], 1, 9) == Some(2);
+example put_byte([0u8; 2] => [0u8; 2], 2, 9) == None;
+example put_byte([0u8; 2] => [0u8, 9], 1, 9) != None;
+
+/// Writes `v` as a little-endian u16 at `at`.
+pub fn put_le16(out: &mut [u8], at: usize, v: u64) -> Option<usize>
+    requires v <= 65535
+    ensures out.len() == old(out).len()
+    ensures at as int + 2 <= out.len() as int ==> result == Some((at + 2) as usize) && le16(out@, at as int) == v as int
+    ensures at as int + 2 > out.len() as int ==> result == None && out@ == old(out)@
+    ensures forall |k in 0..out.len()| (k < at || k >= at + 2) ==> out[k] == old(out)[k];
+
+example put_le16([0u8; 2] => [1u8, 0], 0, 1) == Some(2);
+example put_le16([0u8; 1] => [0u8; 1], 0, 1) == None;
+example put_le16([0u8; 2] => [1u8, 0], 0, 1) != None;
+
+/// Writes `v` as a little-endian u32 at `at`.
+pub fn put_le32(out: &mut [u8], at: usize, v: u64) -> Option<usize>
+    requires v <= 4294967295
+    ensures out.len() == old(out).len()
+    ensures at as int + 4 <= out.len() as int ==> result == Some((at + 4) as usize) && le32(out@, at as int) == v as int
+    ensures at as int + 4 > out.len() as int ==> result == None && out@ == old(out)@
+    ensures forall |k in 0..out.len()| (k < at || k >= at + 4) ==> out[k] == old(out)[k];
+
+example put_le32([0u8; 4] => [4u8, 0, 0, 0], 0, 4) == Some(4);
+example put_le32([0u8; 3] => [0u8; 3], 0, 4) == None;
+example put_le32([0u8; 4] => [4u8, 0, 0, 0], 0, 4) != None;
+
+/// Writes `v` as a little-endian u64 at `at`.
+pub fn put_le64(out: &mut [u8], at: usize, v: u64) -> Option<usize>
+    ensures out.len() == old(out).len()
+    ensures at as int + 8 <= out.len() as int ==> result == Some((at + 8) as usize) && le64(out@, at as int) == v as int
+    ensures at as int + 8 > out.len() as int ==> result == None && out@ == old(out)@
+    ensures forall |k in 0..out.len()| (k < at || k >= at + 8) ==> out[k] == old(out)[k];
+
+example put_le64([0u8; 8] => [0x88u8, 0xf6, 0x51, 0xc4, 0xa0, 0x01, 0, 0], 0, 1790000101000) == Some(8);
+example put_le64([0u8; 7] => [0u8; 7], 0, 1) == None;
+example put_le64([0u8; 8] => [1u8, 0, 0, 0, 0, 0, 0, 0], 0, 1) != None;
+
+/// Big-endian `a < b` over equal-length byte strings (public values only).
+pub fn be_less(a: &[u8], b: &[u8]) -> bool
+    ensures result ==> a.len() == b.len() && a@ != b@;
+
+example be_less([0u8, 1], [0u8, 2]) == true;
+example be_less([1u8, 0], [0u8, 255]) == false;
+example be_less([0u8, 2], [0u8, 2]) != true;

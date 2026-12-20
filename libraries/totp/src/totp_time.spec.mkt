@@ -1,0 +1,134 @@
+// TOTP (RFC 6238) with HMAC-SHA-1 and a 30-second step: the time step, the
+// code at a time, and look-around verification as a pure function of the
+// clock reading.
+//
+// The backend computes its step as `max(now, 0) / 30` from a signed clock
+// (fi_models fi_auth `totp_counter`) and applies its own window and replay
+// rule (niue_otp `totp_window`); this module gives RFC 6238 itself and the
+// generic window of its section 5.2.
+
+/// The RFC 6238 step length X used by the services and the RFC's vectors.
+pub const STEP_SECONDS: u64 = 30;
+
+/// The time step `T = floor((now - t0) / 30)`, 0 before `t0`.
+pub fn step(now: u64, t0: u64) -> u64
+    ensures now >= t0 ==> result == (now - t0) / 30
+    ensures now < t0 ==> result == 0;
+
+example step(59, 0) == 1;
+example step(1111111109, 0) == 37037036;
+example step(20000000000, 0) == 666666666;
+example step(10, 20) == 0;
+example step(59, 0) != 2;
+
+/// TOTP(K, T) of RFC 6238 with T0 = 0 and X = 30: HOTP at the step
+/// `now / 30`.
+pub spec fn totp_value(key: Seq<u8>, now: u64, digits: int) -> int {
+    totp_hotp::hotp_value(key, (now / 30) as u64, digits)
+}
+
+/// TOTP(key, now) with `digits` digits, T0 = 0: exactly `totp_value`.
+pub fn totp(key: &[u8], now: u64, digits: u32) -> u32
+    requires key.len() <= totp_hotp::MAX_KEY && 6 <= digits && digits <= 8
+    ensures result as int == totp_value(key@, now, digits as int)
+    ensures (result as int) < totp_hotp::pow10(digits as int);
+
+example totp(b"12345678901234567890", 59, 8) == 94287082;
+example totp(b"12345678901234567890", 1111111109, 8) == 7081804;
+example totp(b"12345678901234567890", 1111111111, 8) == 14050471;
+example totp(b"12345678901234567890", 1234567890, 8) == 89005924;
+example totp(b"12345678901234567890", 2000000000, 8) == 69279037;
+example totp(b"12345678901234567890", 20000000000, 8) == 65353130;
+example totp(b"12345678901234567890", 59, 8) != 100000000;
+
+/// TOTP(key, now) with the HMAC `alg` (`totp_hotp::SHA1`, `SHA256`,
+/// `SHA512`) and `digits` digits, T0 = 0: RFC 6238 appendix A.
+pub fn totp_with(alg: u8, key: &[u8], now: u64, digits: u32) -> u32
+    requires 1 <= alg && alg <= 3 && key.len() <= totp_hotp::MAX_KEY && 6 <= digits && digits <= 8
+    ensures result as int == totp_hotp::hotp_value_with(alg, key@, (now / 30) as u64, digits as int)
+    ensures (result as int) < totp_hotp::pow10(digits as int);
+
+example totp_with(totp_hotp::SHA256, b"12345678901234567890123456789012", 1111111109, 8) == 68084774;
+example totp_with(totp_hotp::SHA512, b"1234567890123456789012345678901234567890123456789012345678901234", 1111111109, 8) == 25091201;
+example totp_with(totp_hotp::SHA1, b"12345678901234567890", 1111111109, 8) == 7081804;
+example totp_with(totp_hotp::SHA256, b"12345678901234567890123456789012", 59, 8) != 100000000;
+
+/// Most steps `window` examines on either side.
+pub const MAX_SKEW: u64 = 10;
+
+/// RFC 6238 section 5.2 verification: the steps `counter - before ..=
+/// counter + after` are tried in increasing order (steps below 0 or above
+/// u64::MAX do not exist) and the first whose code equals `code` is returned;
+/// every comparison is `code_equal`. `NONE` (`Err(0)`) when none matches.
+pub fn window(key: &[u8], counter: u64, before: u64, after: u64, code: u32, digits: u32) -> Result<u64, u8>
+    requires key.len() <= totp_hotp::MAX_KEY && 6 <= digits && digits <= 8
+    requires before <= MAX_SKEW && after <= MAX_SKEW
+    ensures is_ok(result) ==> (unwrap_spec(result) as int) >= (counter as int) - (before as int)
+        && (unwrap_spec(result) as int) <= (counter as int) + (after as int)
+    ensures is_ok(result) ==> totp_hotp::hotp_value(key@, unwrap_spec(result), digits as int) == code as int
+    ensures is_err(result) ==> result == Err(NO_MATCH);
+
+example window(b"12345678901234567890", 1, 1, 1, 287082, 6) == Ok(1);
+example window(b"12345678901234567890", 2, 1, 0, 287082, 6) == Ok(1);
+example window(b"12345678901234567890", 3, 1, 1, 287082, 6) == Err(0);
+example window(b"12345678901234567890", 0, 1, 1, 287082, 6) == Ok(1);
+example window(b"12345678901234567890", 1, 1, 1, 287082, 6) != Ok(3);
+
+/// `window` and `verify_backend` error: no candidate step matched.
+pub const NO_MATCH: u8 = 0;
+
+/// The backend's eligibility of candidate `i` (0, 1, 2) of `verify_totp`
+/// (niue-makoto/otp `candidate_allowed`): the step `counter - 1 + i` exists
+/// (is not negative) and, after an earlier success at `last`, is later than it.
+pub fn candidate_allowed(counter: u64, i: u64, has_last: bool, last: u64) -> bool
+    requires counter < 9223372036854775807 && i <= 2
+    ensures result <==> (counter as int) + (i as int) >= 1
+        && (!has_last || (counter as int) + (i as int) - 1 > (last as int));
+
+example candidate_allowed(0, 0, false, 0) == false;
+example candidate_allowed(0, 1, false, 0) == true;
+example candidate_allowed(100, 1, true, 100) == false;
+example candidate_allowed(100, 2, true, 100) == true;
+example candidate_allowed(100, 2, true, 100) != false;
+
+/// Candidate `i` (0, 1, 2) of `verify_backend` is eligible (as
+/// `candidate_allowed`) and its step `counter - 1 + i` has the 6-digit code
+/// `code`.
+pub spec fn backend_hit(key: Seq<u8>, counter: u64, i: int, has_last: bool, last: u64, code: u32) -> bool {
+    if (counter as int) + i >= 1 && (counter as int) + i - 1 <= 18446744073709551615
+        && (!has_last || (counter as int) + i - 1 > (last as int))
+    {
+        totp_hotp::hotp_value(key, ((counter as int) + i - 1) as u64, 6) == code as int
+    } else {
+        false
+    }
+}
+
+/// `verify_totp` of niue-fi-core/backend/src/auth.rs after the clock reading
+/// and the secret's base32 decoding: `counter` is `max(now, 0) / 30`; the
+/// steps `counter - 1`, `counter`, `counter + 1` are tried in that order,
+/// skipping a step below 0 and, when `has_last`, every step not later than
+/// `last` (replay); the first whose 6-digit HMAC-SHA-1 code equals `code`
+/// (compared with `code_equal`, where the Rust compares with `==`) is
+/// returned. `NO_MATCH` when none does.
+pub fn verify_backend(key: &[u8], counter: u64, has_last: bool, last: u64, code: u32) -> Result<u64, u8>
+    requires key.len() <= totp_hotp::MAX_KEY && counter < 9223372036854775807
+    ensures is_ok(result) ==> (unwrap_spec(result) as int) + 1 >= (counter as int)
+        && (unwrap_spec(result) as int) <= (counter as int) + 1
+    ensures is_ok(result) && has_last ==> unwrap_spec(result) > last
+    ensures is_ok(result) ==> totp_hotp::hotp_value(key@, unwrap_spec(result), 6) == code as int
+    ensures is_ok(result) ==> (unwrap_spec(result) as int) < (counter as int) || !backend_hit(key@, counter, 0, has_last, last, code)
+    ensures is_ok(result) ==> (unwrap_spec(result) as int) < (counter as int) + 1 || !backend_hit(key@, counter, 1, has_last, last, code)
+    ensures is_err(result) ==> !backend_hit(key@, counter, 0, has_last, last, code)
+        && !backend_hit(key@, counter, 1, has_last, last, code) && !backend_hit(key@, counter, 2, has_last, last, code)
+    ensures is_err(result) ==> result == Err(NO_MATCH);
+
+example verify_backend(b"12345678901234567890", 1, false, 0, 755224) == Ok(0);
+example verify_backend(b"12345678901234567890", 1, false, 0, 287082) == Ok(1);
+example verify_backend(b"12345678901234567890", 1, false, 0, 359152) == Ok(2);
+example verify_backend(b"12345678901234567890", 1, true, 1, 287082) == Err(NO_MATCH);
+example verify_backend(b"12345678901234567890", 1, true, 1, 359152) == Ok(2);
+example verify_backend(b"12345678901234567890", 0, false, 0, 755224) == Ok(0);
+example verify_backend(b"12345678901234567890", 3, false, 0, 287082) == Err(NO_MATCH);
+example verify_backend(b"12345678901234567890", 1, false, 0, 287082) != Ok(3);
+example verify_backend(b"12345678901234567890", 1, true, 1, 287082) != Ok(1);

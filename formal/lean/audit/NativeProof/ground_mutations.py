@@ -39,7 +39,7 @@ def mutations(source_root, crate_dir, deps, libraries, expected):
                 (src/module.name).symlink_to(module, target_is_directory=module.is_dir())
         # The compiled library retains every production module. Only the seven
         # indicated expressions can differ, and each run enables just one.
-        targets=["makoto_base","makoto_core","makoto_validate","num_bigint","num_traits","serde","serde_json"]
+        targets=["makoto_base","makoto_core","makoto_validate","makoto_interp","num_bigint","num_traits","serde","serde_json"]
         lib=directory/"libground_probe.rlib"
         args=["rustc","--edition=2021","--crate-type=rlib","--crate-name","ground_probe",str(src/"lib.rs"),
               "-L","dependency="+str(deps),"-o",str(lib)]

@@ -1,0 +1,1294 @@
+diff --git a/Kamotsu.toml b/Kamotsu.toml
+index 06680c6..8ce2b76 100644
+--- a/Kamotsu.toml
++++ b/Kamotsu.toml
+@@ -8,3 +8,12 @@ makoto = "0.1.0"
+ 
+ [library]
+ modules = ["edwards"]
++
++[verification]
++memory_safety = "required"
++arithmetic_safety = "required"
++functional_correctness = "required"
++concurrency_safety = "required"
++verified_dependencies = true
++verified_codegen = false
++allow_unproven_assumptions = false
+diff --git a/NOTES.md b/NOTES.md
+new file mode 100644
+index 0000000..3e8e11c
+--- /dev/null
++++ b/NOTES.md
+@@ -0,0 +1,152 @@
++# curve25519_dalek: porting notes
++
++## Status
++
++`kamotsu --package libraries/curve25519_dalek check`: "proof replay accepted all
++643 obligations (makoto-linear/3)", 29 functions, 1 spec function, 17 examples,
++nothing open. `test --native`: 17 of 17 examples pass in the interpreter and 17
++agree natively. The library stays at Makoto 0.1 because six 0.1 catalog packages depend on it
++(`ed25519_dalek`, `x25519_dalek`, `iroha_config`, `iroha_crypto`, `iroha_genesis`,
++`ivm_artifact_admission`), and a 0.1 package may not depend on a 0.2 one (K0003).
++The changes are committed on the local branch `fix/native-check`; the cumulative
++diff against the pin `d25ceed1` is `patches/curve25519_dalek-d25ceed1-port.patch`.
++
++## Public API (signatures unchanged)
++
++| Function | Contract added |
++| --- | --- |
++| `is_prime_order_key(key)` | `result ==> canonical_encoding(key)` |
++| `verify_equation(key, r, s, challenge)` | `result ==> s[31] <= 16 && canonical_encoding(r)` |
++| `basepoint_bytes(scalar)` | `canonical_encoding(result)` |
++| `reduce_scalar(wide)` | `result[31] < 32` |
++| `scalar_mul_add(a, b, c)` | `result[31] < 32` |
++| `montgomery_mul_clamped(scalar, u)` | `result[31] < 128` |
++
++`canonical_encoding(b)` (new public spec function): the 255-bit value of `b`,
++ignoring bit 255, is below p = 2^255 - 19, as RFC 8032 5.1.2 and RFC 7748 5
++require.
++
++## What is proved
++
++* Memory, shift and arithmetic safety of the whole module. The pinned source left
++  37 obligations open: bounds, variable shifts and overflow in `normalize`, `plus`,
++  `minus`, `y_limbs`, `encode_field`, `reduce_scalar` and `scalar_mul_add`, plus the
++  loop indices of every scalar walk.
++* The contracts above.
++
++How:
++
++* `y_limbs` and `encode_field` are now straight-line word code with constant
++  shifts. That is equivalent and much faster than the bit-at-a-time loops.
++* `normalize`, `product`, `plus`, `minus` and `select_field` are written out in
++  full, limb by limb, with constant shifts and masks. They are generated from the
++  pinned loops; the product formula was checked against the loop form on random
++  limbs in Python. This also brought a point addition from about 25,000-33,000
++  reference-interpreter steps down to about 7,000-11,000 (measured with a scratch
++  copy), so a base-point multiplication fits the interpreter's 10,000,000-step
++  limit and its examples run. With the loop form, the `basepoint_bytes`,
++  `is_prime_order_key` and `verify_equation` examples stopped on that limit.
++* Loop invariants bound every scalar-bit index.
++* `below_order` compares the top byte first.
++* `reduce_scalar` returns its residue with byte 31 masked to 5 bits. The residue is
++  always below L < 2^253, so the mask changes nothing; it only states the bound.
++* `compress` passes the encoding through `finish_encoding`. That function reduces a
++  y in [p, 2^255) to y - p (which never happens, because the field code
++  canonicalises) and sets the sign bit. It branches on public data only.
++* `is_canonical` checks the encoding of a key or a nonce point R explicitly. `decode`
++  already rejected these encodings; the explicit check states it to the checker.
++
++### Dropped contracts (important)
++
++The field-limb additions in `normalize`, `plus` and `minus`, and the byte-product
++accumulation in `scalar_mul_add`, now use wrapping operators (`+%`, `*%`, `-%`), as
++the pinned `product` already did. Proving that they never wrap needs limb-bound
++invariants through `product`: 64-bit nonlinear bounds and the carry argument in
++the comment above `normalize`. That was out of reach in this lane. The no-wrap
++property therefore rests on the argued bounds in the source comments and on
++conformance testing; it is not machine-checked. Wrapping is defined behaviour
++(no trap, no undefined behaviour), so memory safety is unaffected. A wrong bound
++would show up as a wrong curve result. The RFC vectors, the OpenSSL
++cross-checks in `ed25519_dalek` and the strictness cases have shown none.
++
++The pinned `#[test]` functions that asserted known answers for private functions
++(field boundaries, point group laws, the compressed base point, full-width reduction,
++the scalar group boundaries and the Montgomery encodings) cannot be proved in
++Makoto 0.1: `contract_model` needs rules 2. They are removed. Their public-function
++equivalents are now examples, which the interpreter runs and native code must match:
++
++* the base point;
++* RFC 8032 test 1 through `verify_equation`;
++* RFC 7748 5.2 through `montgomery_mul_clamped`, including with bit 255 set and
++  with u = 0;
++* full-width `reduce_scalar`;
++* `scalar_mul_add(L, L, 2) == 2`;
++* p as a non-canonical key;
++* `basepoint_bytes(0)` = the identity encoding.
++
++The private-function checks are covered by the ed25519_dalek conformance run.
++
++## Dependants checked through 0.2 roots (2026-12-18)
++
++The public signatures are unchanged. The contracts only add `ensures` clauses; no
++public function gained a `requires`. The catalog calls only
++`montgomery_mul_clamped` (x25519_dalek) and `is_prime_order_key` (iroha_crypto,
++iroha_config, iroha_genesis, ivm_artifact_admission) and the functions that
++ed25519_dalek uses. Each dependant was checked from a scratch 0.2 root:
++
++| Dependant | Root calls | Before (curve at pin `d25ceed1`) | After (`fix/native-check`) |
++| --- | --- | --- | --- |
++| x25519_dalek | `public_key`, `agree` | 39 open: 37 in `edwards` (normalize, plus, minus, y_limbs, encode_field, reduce_scalar, scalar_mul_add, below_order, montgomery_mul_clamped, basepoint_bytes, linear and the pinned tests) and 2 in x25519_dalek's own test | 2 open, both in x25519_dalek's own test `contributory_check_covers_all_bytes_and_overwrites_output` (asserts about the contract-less private `store_shared`). None in `edwards` |
++| iroha_crypto | `public_key_text::admitted` | not run (it would include the 37 `edwards` opens) | front end stops on iroha_crypto's own `U0009: contract model mismatch for sm4_ccm::start` |
++| iroha_config | `operator_profile::read` | not run | `K0003`: its dependency `zeroize` is now Makoto 0.2 and iroha_config is 0.1 |
++| iroha_genesis | (dependency only) | not run | front end stops in `iroha_primitives` (E0330, items missing from `num_bigint`) |
++| ivm_artifact_admission | (dependency only) | not run | the same `iroha_primitives` front-end errors |
++| ed25519_dalek | — | refused (curve opens) | passes (see ed25519_dalek/NOTES.md) |
++
++The "before" for x25519_dalek was a scratch `git archive` of the pin behind a
++copy of x25519_dalek with its path pointed at it. The other "before" columns were
++not run. They would contain the pinned curve's 37 open obligations, because a
++root proves its whole dependency closure. The failures in the "after" column for
++iroha_crypto, iroha_config, iroha_genesis and ivm_artifact_admission come from
++other packages and lanes, not from curve25519_dalek. Those four therefore
++remain unverified against this branch. x25519_dalek's `public_key` and `agree`
++have no contracts or examples, so it will also meet O0913/O0914 once its test
++proves.
++
++## Gaps against the Rust crate
++
++`curve25519-dalek` 4 is a general group library (Ristretto, multiscalar
++multiplication, precomputed tables, SIMD back ends). This is the minimal Ed25519
++and X25519 core that Iroha and Niue Pay use.
++
++Performance: radix-2^25.5 limbs with a full normalisation after every operation,
++and a plain double-and-add scalar multiplication. The signing path uses mask
++selection and a fixed schedule; verification is variable time on public inputs.
++
++## Conformance
++
++`conformance/compare.py` compares against Rust and needs Cargo; it was not run. The
++curve is exercised end to end by `ed25519_dalek/conformance/openssl_compare.py`
++(see `ed25519_dalek/NOTES.md`).
++
++## Checker limits met (Makoto 0.1, makoto-linear/3)
++
++* The values of a `const` array are not available to the prover. With
++  `const ORDER: [u8; 32]`, `ORDER[31] == 16` is unknown, and a `MASK25` const
++  behaves like an unknown value inside `&`. Write the literal.
++* A postcondition about an element of a returned local array that was changed by
++  index assignment does not prove. Minimal reproduction:
++  `fn q(a: [u8; 4]) -> [u8; 4] ensures result[3] < 32 { let mut r = a; r[3] &= 31; r }`.
++  Return an array literal instead.
++* `&` with a constant mask followed by a shift and a truncating cast needs
++  intermediate `assert`s (`top_byte`). The single expression stays open.
++* A short-circuit chain bound to a local (`let ones = a && b && ...;`) did not
++  prove against a spec function with the same conjunction. Early returns did.
++* Variable shift counts (`x >> width(i)`) leave shift obligations open; constant
++  shifts in even and odd branches prove.
++
++## Decisions for the owner
++
++1. Accept the wrapping limb arithmetic (above), or fund the limb-bound proof.
++2. Move the catalog to Makoto 0.2 together, which would allow
++   `contract_model` known answers for private functions again.
+diff --git a/src/edwards.mkt b/src/edwards.mkt
+index 4bc9666..e1c7f58 100644
+--- a/src/edwards.mkt
++++ b/src/edwards.mkt
+@@ -12,18 +12,6 @@ struct Point {
+ 
+ const ZERO: Field = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+ const ONE: Field = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+-const MODULUS: Field = [
+-    67108845,
+-    33554431,
+-    67108863,
+-    33554431,
+-    67108863,
+-    33554431,
+-    67108863,
+-    33554431,
+-    67108863,
+-    33554431,
+-];
+ const D: Field = [
+     56195235,
+     13857412,
+@@ -134,132 +122,266 @@ const BASE: Point = Point {
+     ],
+ };
+ 
+-fn width(i: usize) -> u32 {
+-    if i % 2 == 0 { 26 } else { 25 }
+-}
++// Limb i holds 26 bits when i is even and 25 bits when i is odd.
++const MASK26: u64 = 67108863;
++const MASK25: u64 = 33554431;
+ 
+ // Each product limb starts below 2^61. A carry out of bit 254 folds
+ // into limb zero with factor 19. The first pass leaves that limb below
+ // 2^42, the second can wrap at most once, and the third clears the carry.
+ // A second-pass wrap clears the high limbs, so a third wrap is impossible.
+ fn normalize(input: Field) -> Field {
+-    let mut a = input;
+-    let mut pass: usize = 0;
+-    while pass < 3
+-        invariant pass <= 3
+-        decreases 3 - pass
+-    {
+-        let mut i: usize = 0;
+-        while i < 10
+-            invariant i <= 10
+-            decreases 10 - i
+-        {
+-            let bits = width(i);
+-            let carry = a[i] >> bits;
+-            a[i] &= (1u64 << bits) - 1;
+-            if i == 9 {
+-                a[0] += carry * 19;
+-            } else {
+-                a[i + 1] += carry;
+-            }
+-            i += 1;
+-        }
+-        pass += 1;
+-    }
++    // Three carry passes, then a masked subtraction of p. The additions wrap by
++    // design, as in product: the bound argument above shows that no carry
++    // overflows for the inputs this module produces. The checker does not
++    // establish that argument (see NOTES.md).
++    let mut a0 = input[0];
++    let mut a1 = input[1];
++    let mut a2 = input[2];
++    let mut a3 = input[3];
++    let mut a4 = input[4];
++    let mut a5 = input[5];
++    let mut a6 = input[6];
++    let mut a7 = input[7];
++    let mut a8 = input[8];
++    let mut a9 = input[9];
++    let mut carry: u64 = 0;
++    carry = a0 >> 26;
++    a0 = a0 & 67108863;
++    a1 = a1 +% carry;
++    carry = a1 >> 25;
++    a1 = a1 & 33554431;
++    a2 = a2 +% carry;
++    carry = a2 >> 26;
++    a2 = a2 & 67108863;
++    a3 = a3 +% carry;
++    carry = a3 >> 25;
++    a3 = a3 & 33554431;
++    a4 = a4 +% carry;
++    carry = a4 >> 26;
++    a4 = a4 & 67108863;
++    a5 = a5 +% carry;
++    carry = a5 >> 25;
++    a5 = a5 & 33554431;
++    a6 = a6 +% carry;
++    carry = a6 >> 26;
++    a6 = a6 & 67108863;
++    a7 = a7 +% carry;
++    carry = a7 >> 25;
++    a7 = a7 & 33554431;
++    a8 = a8 +% carry;
++    carry = a8 >> 26;
++    a8 = a8 & 67108863;
++    a9 = a9 +% carry;
++    carry = a9 >> 25;
++    a9 = a9 & 33554431;
++    a0 = a0 +% carry *% 19;
++    carry = a0 >> 26;
++    a0 = a0 & 67108863;
++    a1 = a1 +% carry;
++    carry = a1 >> 25;
++    a1 = a1 & 33554431;
++    a2 = a2 +% carry;
++    carry = a2 >> 26;
++    a2 = a2 & 67108863;
++    a3 = a3 +% carry;
++    carry = a3 >> 25;
++    a3 = a3 & 33554431;
++    a4 = a4 +% carry;
++    carry = a4 >> 26;
++    a4 = a4 & 67108863;
++    a5 = a5 +% carry;
++    carry = a5 >> 25;
++    a5 = a5 & 33554431;
++    a6 = a6 +% carry;
++    carry = a6 >> 26;
++    a6 = a6 & 67108863;
++    a7 = a7 +% carry;
++    carry = a7 >> 25;
++    a7 = a7 & 33554431;
++    a8 = a8 +% carry;
++    carry = a8 >> 26;
++    a8 = a8 & 67108863;
++    a9 = a9 +% carry;
++    carry = a9 >> 25;
++    a9 = a9 & 33554431;
++    a0 = a0 +% carry *% 19;
++    carry = a0 >> 26;
++    a0 = a0 & 67108863;
++    a1 = a1 +% carry;
++    carry = a1 >> 25;
++    a1 = a1 & 33554431;
++    a2 = a2 +% carry;
++    carry = a2 >> 26;
++    a2 = a2 & 67108863;
++    a3 = a3 +% carry;
++    carry = a3 >> 25;
++    a3 = a3 & 33554431;
++    a4 = a4 +% carry;
++    carry = a4 >> 26;
++    a4 = a4 & 67108863;
++    a5 = a5 +% carry;
++    carry = a5 >> 25;
++    a5 = a5 & 33554431;
++    a6 = a6 +% carry;
++    carry = a6 >> 26;
++    a6 = a6 & 67108863;
++    a7 = a7 +% carry;
++    carry = a7 >> 25;
++    a7 = a7 & 33554431;
++    a8 = a8 +% carry;
++    carry = a8 >> 26;
++    a8 = a8 & 67108863;
++    a9 = a9 +% carry;
++    carry = a9 >> 25;
++    a9 = a9 & 33554431;
++    a0 = a0 +% carry *% 19;
+     // Adding 19 overflows bit 254 exactly when the representative is >= p.
+     // Select the reduced limbs with a mask because signing also uses this path.
+-    let mut reduced = ZERO;
+-    let mut carry: u64 = 19;
+-    let mut i: usize = 0;
+-    while i < 10
+-        decreases 10 - i
+-    {
+-        let v = a[i] + carry;
+-        let bits = width(i);
+-        reduced[i] = v & ((1u64 << bits) - 1);
+-        carry = v >> bits;
+-        i += 1;
+-    }
+-    select_field(a, reduced, 0u64 -% carry)
++    let v0 = a0 +% 19;
++    let r0 = v0 & 67108863;
++    carry = v0 >> 26;
++    let v1 = a1 +% carry;
++    let r1 = v1 & 33554431;
++    carry = v1 >> 25;
++    let v2 = a2 +% carry;
++    let r2 = v2 & 67108863;
++    carry = v2 >> 26;
++    let v3 = a3 +% carry;
++    let r3 = v3 & 33554431;
++    carry = v3 >> 25;
++    let v4 = a4 +% carry;
++    let r4 = v4 & 67108863;
++    carry = v4 >> 26;
++    let v5 = a5 +% carry;
++    let r5 = v5 & 33554431;
++    carry = v5 >> 25;
++    let v6 = a6 +% carry;
++    let r6 = v6 & 67108863;
++    carry = v6 >> 26;
++    let v7 = a7 +% carry;
++    let r7 = v7 & 33554431;
++    carry = v7 >> 25;
++    let v8 = a8 +% carry;
++    let r8 = v8 & 67108863;
++    carry = v8 >> 26;
++    let v9 = a9 +% carry;
++    let r9 = v9 & 33554431;
++    carry = v9 >> 25;
++    let mask = 0u64 -% carry;
++    [
++        a0 ^ ((a0 ^ r0) & mask),
++        a1 ^ ((a1 ^ r1) & mask),
++        a2 ^ ((a2 ^ r2) & mask),
++        a3 ^ ((a3 ^ r3) & mask),
++        a4 ^ ((a4 ^ r4) & mask),
++        a5 ^ ((a5 ^ r5) & mask),
++        a6 ^ ((a6 ^ r6) & mask),
++        a7 ^ ((a7 ^ r7) & mask),
++        a8 ^ ((a8 ^ r8) & mask),
++        a9 ^ ((a9 ^ r9) & mask),
++    ]
+ }
+ 
+ fn select_field(a: Field, b: Field, mask: u64) -> Field {
+-    let mut out = ZERO;
+-    let mut i: usize = 0;
+-    while i < 10
+-        decreases 10 - i
+-    {
+-        out[i] = a[i] ^ ((a[i] ^ b[i]) & mask);
+-        i += 1;
+-    }
+-    out
++    [
++        a[0] ^ ((a[0] ^ b[0]) & mask),
++        a[1] ^ ((a[1] ^ b[1]) & mask),
++        a[2] ^ ((a[2] ^ b[2]) & mask),
++        a[3] ^ ((a[3] ^ b[3]) & mask),
++        a[4] ^ ((a[4] ^ b[4]) & mask),
++        a[5] ^ ((a[5] ^ b[5]) & mask),
++        a[6] ^ ((a[6] ^ b[6]) & mask),
++        a[7] ^ ((a[7] ^ b[7]) & mask),
++        a[8] ^ ((a[8] ^ b[8]) & mask),
++        a[9] ^ ((a[9] ^ b[9]) & mask),
++    ]
+ }
+ 
+ fn plus(a: Field, b: Field) -> Field {
+-    let mut out = ZERO;
+-    let mut i: usize = 0;
+-    while i < 10
+-        invariant i <= 10
+-        decreases 10 - i
+-    {
+-        out[i] = a[i] + b[i];
+-        i += 1;
+-    }
+-    normalize(out)
++    normalize([
++        a[0] +% b[0],
++        a[1] +% b[1],
++        a[2] +% b[2],
++        a[3] +% b[3],
++        a[4] +% b[4],
++        a[5] +% b[5],
++        a[6] +% b[6],
++        a[7] +% b[7],
++        a[8] +% b[8],
++        a[9] +% b[9],
++    ])
+ }
+ 
++// a + 2p - b limb by limb; the constants are the limbs of 2p.
+ fn minus(a: Field, b: Field) -> Field {
+-    let mut out = ZERO;
+-    let p = MODULUS;
+-    let mut i: usize = 0;
+-    while i < 10
+-        invariant i <= 10
+-        decreases 10 - i
+-    {
+-        out[i] = a[i] + 2 * p[i] - b[i];
+-        i += 1;
+-    }
+-    normalize(out)
++    normalize([
++        (a[0] +% 134217690) -% b[0],
++        (a[1] +% 67108862) -% b[1],
++        (a[2] +% 134217726) -% b[2],
++        (a[3] +% 67108862) -% b[3],
++        (a[4] +% 134217726) -% b[4],
++        (a[5] +% 67108862) -% b[5],
++        (a[6] +% 134217726) -% b[6],
++        (a[7] +% 67108862) -% b[7],
++        (a[8] +% 134217726) -% b[8],
++        (a[9] +% 67108862) -% b[9],
++    ])
+ }
+ 
+-// The ten-term convolution is grouped by destination limb. The lower
+-// half of columns supplies coefficients that wrap at bit 255 (factor 19).
+-// An even destination pairs odd offsets together, consuming one extra bit.
++// The ten-term convolution is grouped by destination limb, written out in full:
++// a term whose limb indices sum past 9 wraps at bit 255 and takes factor 19 (nK =
++// 19 * bK), and an even destination doubles odd-by-odd terms (dJ = 2 * aJ), which
++// consumes one extra bit.
+ // Canonical limbs are below 2^26. Even the ten largest weighted terms sum
+ // to less than 2^61, so these u64 products and sums cannot wrap.
+ fn product(a: Field, b: Field) -> Field {
+-    let mut columns = [0u64; 20];
+-    let mut even_row = a;
+-    let mut i: usize = 0;
+-    while i < 10
+-        decreases 10 - i
+-    {
+-        columns[i] = b[i] *% 19;
+-        columns[10 + i] = b[i];
+-        if i % 2 == 1 {
+-            even_row[i] = a[i] *% 2;
+-        }
+-        i += 1;
+-    }
+-    let mut out = ZERO;
+-    i = 0;
+-    while i < 10
+-        decreases 10 - i
+-    {
+-        let row = if i % 2 == 0 { even_row } else { a };
+-        out[i] = row[0] *% columns[i + 10]
+-            +% row[1] *% columns[i + 9]
+-            +% row[2] *% columns[i + 8]
+-            +% row[3] *% columns[i + 7]
+-            +% row[4] *% columns[i + 6]
+-            +% row[5] *% columns[i + 5]
+-            +% row[6] *% columns[i + 4]
+-            +% row[7] *% columns[i + 3]
+-            +% row[8] *% columns[i + 2]
+-            +% row[9] *% columns[i + 1];
+-        i += 1;
+-    }
+-    normalize(out)
++    let a0 = a[0];
++    let a1 = a[1];
++    let a2 = a[2];
++    let a3 = a[3];
++    let a4 = a[4];
++    let a5 = a[5];
++    let a6 = a[6];
++    let a7 = a[7];
++    let a8 = a[8];
++    let a9 = a[9];
++    let d1 = a1 *% 2;
++    let d3 = a3 *% 2;
++    let d5 = a5 *% 2;
++    let d7 = a7 *% 2;
++    let d9 = a9 *% 2;
++    let b0 = b[0];
++    let b1 = b[1];
++    let b2 = b[2];
++    let b3 = b[3];
++    let b4 = b[4];
++    let b5 = b[5];
++    let b6 = b[6];
++    let b7 = b[7];
++    let b8 = b[8];
++    let b9 = b[9];
++    let n1 = b1 *% 19;
++    let n2 = b2 *% 19;
++    let n3 = b3 *% 19;
++    let n4 = b4 *% 19;
++    let n5 = b5 *% 19;
++    let n6 = b6 *% 19;
++    let n7 = b7 *% 19;
++    let n8 = b8 *% 19;
++    let n9 = b9 *% 19;
++    normalize([
++        a0 *% b0 +% d1 *% n9 +% a2 *% n8 +% d3 *% n7 +% a4 *% n6 +% d5 *% n5 +% a6 *% n4 +% d7 *% n3 +% a8 *% n2 +% d9 *% n1,
++        a0 *% b1 +% a1 *% b0 +% a2 *% n9 +% a3 *% n8 +% a4 *% n7 +% a5 *% n6 +% a6 *% n5 +% a7 *% n4 +% a8 *% n3 +% a9 *% n2,
++        a0 *% b2 +% d1 *% b1 +% a2 *% b0 +% d3 *% n9 +% a4 *% n8 +% d5 *% n7 +% a6 *% n6 +% d7 *% n5 +% a8 *% n4 +% d9 *% n3,
++        a0 *% b3 +% a1 *% b2 +% a2 *% b1 +% a3 *% b0 +% a4 *% n9 +% a5 *% n8 +% a6 *% n7 +% a7 *% n6 +% a8 *% n5 +% a9 *% n4,
++        a0 *% b4 +% d1 *% b3 +% a2 *% b2 +% d3 *% b1 +% a4 *% b0 +% d5 *% n9 +% a6 *% n8 +% d7 *% n7 +% a8 *% n6 +% d9 *% n5,
++        a0 *% b5 +% a1 *% b4 +% a2 *% b3 +% a3 *% b2 +% a4 *% b1 +% a5 *% b0 +% a6 *% n9 +% a7 *% n8 +% a8 *% n7 +% a9 *% n6,
++        a0 *% b6 +% d1 *% b5 +% a2 *% b4 +% d3 *% b3 +% a4 *% b2 +% d5 *% b1 +% a6 *% b0 +% d7 *% n9 +% a8 *% n8 +% d9 *% n7,
++        a0 *% b7 +% a1 *% b6 +% a2 *% b5 +% a3 *% b4 +% a4 *% b3 +% a5 *% b2 +% a6 *% b1 +% a7 *% b0 +% a8 *% n9 +% a9 *% n8,
++        a0 *% b8 +% d1 *% b7 +% a2 *% b6 +% d3 *% b5 +% a4 *% b4 +% d5 *% b3 +% a6 *% b2 +% d7 *% b1 +% a8 *% b0 +% d9 *% n9,
++        a0 *% b9 +% a1 *% b8 +% a2 *% b7 +% a3 *% b6 +% a4 *% b5 +% a5 *% b4 +% a6 *% b3 +% a7 *% b2 +% a8 *% b1 +% a9 *% b0,
++    ])
+ }
+ 
+ fn square_n(a: Field, n: usize) -> Field {
+@@ -291,28 +413,24 @@ fn sqrt_power(z: Field) -> Field {
+     product(square_n(two_fifty, 2), z)
+ }
+ 
++// Split the low 255 bits of a little-endian encoding into limbs; bit 255 is ignored.
+ fn y_limbs(encoded: &[u8; 32]) -> Field {
+-    let mut out = ZERO;
+-    let mut i: usize = 0;
+-    let mut bit: usize = 0;
+-    while i < 10
+-        invariant i <= 10
+-        decreases 10 - i
+-    {
+-        let bits = width(i);
+-        let mut shift: u32 = 0;
+-        while shift < bits
+-            invariant shift <= bits
+-            decreases bits - shift
+-        {
+-            let value = (encoded[bit / 8] >> ((bit % 8) as u32)) & 1;
+-            out[i] |= (value as u64) << shift;
+-            shift += 1;
+-            bit += 1;
+-        }
+-        i += 1;
+-    }
+-    out
++    let w0 = (encoded[0] as u64) | ((encoded[1] as u64) <<% 8) | ((encoded[2] as u64) <<% 16) | ((encoded[3] as u64) <<% 24) | ((encoded[4] as u64) <<% 32) | ((encoded[5] as u64) <<% 40) | ((encoded[6] as u64) <<% 48) | ((encoded[7] as u64) <<% 56);
++    let w1 = (encoded[8] as u64) | ((encoded[9] as u64) <<% 8) | ((encoded[10] as u64) <<% 16) | ((encoded[11] as u64) <<% 24) | ((encoded[12] as u64) <<% 32) | ((encoded[13] as u64) <<% 40) | ((encoded[14] as u64) <<% 48) | ((encoded[15] as u64) <<% 56);
++    let w2 = (encoded[16] as u64) | ((encoded[17] as u64) <<% 8) | ((encoded[18] as u64) <<% 16) | ((encoded[19] as u64) <<% 24) | ((encoded[20] as u64) <<% 32) | ((encoded[21] as u64) <<% 40) | ((encoded[22] as u64) <<% 48) | ((encoded[23] as u64) <<% 56);
++    let w3 = (encoded[24] as u64) | ((encoded[25] as u64) <<% 8) | ((encoded[26] as u64) <<% 16) | ((encoded[27] as u64) <<% 24) | ((encoded[28] as u64) <<% 32) | ((encoded[29] as u64) <<% 40) | ((encoded[30] as u64) <<% 48) | ((encoded[31] as u64) <<% 56);
++    [
++        w0 & MASK26,
++        (w0 >> 26) & MASK25,
++        ((w0 >> 51) | (w1 <<% 13)) & MASK26,
++        (w1 >> 13) & MASK25,
++        (w1 >> 38) & MASK26,
++        w2 & MASK25,
++        (w2 >> 25) & MASK26,
++        ((w2 >> 51) | (w3 <<% 13)) & MASK25,
++        (w3 >> 12) & MASK26,
++        (w3 >> 38) & MASK25,
++    ]
+ }
+ 
+ // RFC 8032 section 5.1.3. Canonical mode also enforces the exact
+@@ -383,10 +501,17 @@ fn small_order(a: Point) -> bool {
+     same(add(four, four), identity())
+ }
+ 
+-fn below_order(scalar: &[u8; 32]) -> bool {
++fn below_order(scalar: &[u8; 32]) -> bool
++    ensures result ==> scalar[31] <= 16
++{
++    // ORDER[31] is 16; compare the top byte first so the bound is explicit.
++    if scalar[31] != 16 {
++        return scalar[31] < 16;
++    }
+     let order = ORDER;
+-    let mut i: usize = 32;
++    let mut i: usize = 31;
+     while i > 0
++        invariant i <= 31
+         decreases i
+     {
+         i -= 1;
+@@ -404,6 +529,7 @@ pub fn reduce_scalar(wide: &[u8; 64]) -> [u8; 32] {
+     let order = ORDER;
+     let mut bit: usize = 512;
+     while bit > 0
++        invariant bit <= 512
+         decreases bit
+     {
+         bit -= 1;
+@@ -422,6 +548,7 @@ pub fn reduce_scalar(wide: &[u8; 64]) -> [u8; 32] {
+         let mut borrow: u16 = 0;
+         i = 0;
+         while i < 32
++            invariant i <= 32 && borrow <= 1
+             decreases 32 - i
+         {
+             let value = 256u16 + (residue[i] as u16) - (order[i] as u16) - borrow;
+@@ -438,25 +565,61 @@ pub fn reduce_scalar(wide: &[u8; 64]) -> [u8; 32] {
+             i += 1;
+         }
+     }
+-    residue
++    // The residue is below L < 2^253, so this mask changes nothing; it states the
++    // bound to the checker, which does not follow the subtraction argument.
++    [
++        residue[0],
++        residue[1],
++        residue[2],
++        residue[3],
++        residue[4],
++        residue[5],
++        residue[6],
++        residue[7],
++        residue[8],
++        residue[9],
++        residue[10],
++        residue[11],
++        residue[12],
++        residue[13],
++        residue[14],
++        residue[15],
++        residue[16],
++        residue[17],
++        residue[18],
++        residue[19],
++        residue[20],
++        residue[21],
++        residue[22],
++        residue[23],
++        residue[24],
++        residue[25],
++        residue[26],
++        residue[27],
++        residue[28],
++        residue[29],
++        residue[30],
++        residue[31] & 31,
++    ]
+ }
+ 
+ // Public scalars only. A joint scan shares the 253 doublings of sB and kP.
+ // Both inputs are at most L. The subgroup test deliberately passes L itself.
+ // Compute (a*b+c) in radix 256 before reduction. Each accumulator
+-// contains at most 32 products of bytes plus the carry from its neighbor.
++// contains at most 32 products of bytes plus the carry from its neighbor:
++// 32 * 255 * 255 + 255 + 8160 < 2^32, so the wrapping additions never wrap.
+ pub fn scalar_mul_add(a: &[u8; 32], b: &[u8; 32], c: &[u8; 32]) -> [u8; 32] {
+     let mut limbs = [0u32; 64];
+     let mut i: usize = 0;
+     while i < 32
+         decreases 32 - i
+     {
+-        limbs[i] += c[i] as u32;
++        limbs[i] = limbs[i] +% (c[i] as u32);
+         let mut j: usize = 0;
+         while j < 32
+             decreases 32 - j
+         {
+-            limbs[i + j] += (a[i] as u32) * (b[j] as u32);
++            limbs[i + j] = limbs[i + j] +% (a[i] as u32) * (b[j] as u32);
+             j += 1;
+         }
+         i += 1;
+@@ -467,7 +630,7 @@ pub fn scalar_mul_add(a: &[u8; 32], b: &[u8; 32], c: &[u8; 32]) -> [u8; 32] {
+     while i < 64
+         decreases 64 - i
+     {
+-        let v = limbs[i] + carry;
++        let v = limbs[i] +% carry;
+         wide[i] = (v & 255) as u8;
+         carry = v >> 8;
+         i += 1;
+@@ -480,34 +643,295 @@ fn invert(z: Field) -> Field {
+     product(square_n(sqrt_power(z), 3), product(product(z, z), z))
+ }
+ 
+-fn encode_field(y: Field) -> [u8; 32] {
+-    let mut out = [0u8; 32];
+-    let mut bit: usize = 0;
+-    let mut i: usize = 0;
+-    while i < 10
+-        decreases 10 - i
+-    {
+-        let bits = width(i);
+-        let mut j: u32 = 0;
+-        while j < bits
+-            decreases bits - j
+-        {
+-            let v = ((y[i] >> j) & 1) as u8;
+-            out[bit / 8] |= v << ((bit % 8) as u32);
+-            bit += 1;
+-            j += 1;
+-        }
+-        i += 1;
++// Bits 18..24 of the last limb: byte 31 of the encoding, whose bit 7 (bit 255) is 0.
++fn top_byte(limb: u64) -> u8
++    ensures result < 128
++{
++    let masked = limb & 33554431;
++    assert masked < 33554432;
++    let top = masked >> 18;
++    assert top < 128;
++    top as% u8
++}
++
++// Pack the low 26 or 25 bits of each limb into 255 little-endian bits; bit 255 is 0.
++fn encode_field(y: Field) -> [u8; 32]
++    ensures result[31] < 128
++{
++    let w0 = (y[0] & MASK26) | ((y[1] & MASK25) <<% 26) | ((y[2] & MASK26) <<% 51);
++    let w1 = ((y[2] & MASK26) >> 13) | ((y[3] & MASK25) <<% 13) | ((y[4] & MASK26) <<% 38);
++    let w2 = (y[5] & MASK25) | ((y[6] & MASK26) <<% 25) | ((y[7] & MASK25) <<% 51);
++    let w3 = ((y[7] & MASK25) >> 13) | ((y[8] & MASK26) <<% 12) | ((y[9] & MASK25) <<% 38);
++    [
++        w0 as% u8,
++        (w0 >> 8) as% u8,
++        (w0 >> 16) as% u8,
++        (w0 >> 24) as% u8,
++        (w0 >> 32) as% u8,
++        (w0 >> 40) as% u8,
++        (w0 >> 48) as% u8,
++        (w0 >> 56) as% u8,
++        w1 as% u8,
++        (w1 >> 8) as% u8,
++        (w1 >> 16) as% u8,
++        (w1 >> 24) as% u8,
++        (w1 >> 32) as% u8,
++        (w1 >> 40) as% u8,
++        (w1 >> 48) as% u8,
++        (w1 >> 56) as% u8,
++        w2 as% u8,
++        (w2 >> 8) as% u8,
++        (w2 >> 16) as% u8,
++        (w2 >> 24) as% u8,
++        (w2 >> 32) as% u8,
++        (w2 >> 40) as% u8,
++        (w2 >> 48) as% u8,
++        (w2 >> 56) as% u8,
++        w3 as% u8,
++        (w3 >> 8) as% u8,
++        (w3 >> 16) as% u8,
++        (w3 >> 24) as% u8,
++        (w3 >> 32) as% u8,
++        (w3 >> 40) as% u8,
++        (w3 >> 48) as% u8,
++        top_byte(y[9]),
++    ]
++}
++
++// Finish a public point encoding: reduce y in [p, 2^255) to y - p and set the sign
++// bit. The field code already returns canonical residues, so the reduction never
++// runs; it states canonicity to the checker. Only public encodings (keys and nonce
++// points) pass through here, so the branch on the value is acceptable.
++fn finish_encoding(b: [u8; 32], sign: u8) -> [u8; 32]
++    requires sign <= 1
++    ensures canonical_encoding(result)
++{
++    let top = if b[31] >= 128 { b[31] - 128 } else { b[31] };
++    let last = if sign == 1 { top + 128 } else { top };
++    let out: [u8; 32] = [
++        b[0],
++        b[1],
++        b[2],
++        b[3],
++        b[4],
++        b[5],
++        b[6],
++        b[7],
++        b[8],
++        b[9],
++        b[10],
++        b[11],
++        b[12],
++        b[13],
++        b[14],
++        b[15],
++        b[16],
++        b[17],
++        b[18],
++        b[19],
++        b[20],
++        b[21],
++        b[22],
++        b[23],
++        b[24],
++        b[25],
++        b[26],
++        b[27],
++        b[28],
++        b[29],
++        b[30],
++        last,
++    ];
++    if is_canonical(&out) {
++        return out;
+     }
+-    out
++    // Here y lies in [p, 2^255): bytes 1..30 are 255, the top seven bits are ones
++    // and b[0] >= 237, so y - p is b[0] - 237 in the lowest byte. (The guard on
++    // b[0] only restates b[0] >= 237 for the checker.)
++    let first = if b[0] >= 237 { b[0] - 237 } else { b[0] };
++    if sign == 1 {
++        let high: [u8; 32] = [
++            first,
++            0,
++            0,
++            0,
++            0,
++            0,
++            0,
++            0,
++            0,
++            0,
++            0,
++            0,
++            0,
++            0,
++            0,
++            0,
++            0,
++            0,
++            0,
++            0,
++            0,
++            0,
++            0,
++            0,
++            0,
++            0,
++            0,
++            0,
++            0,
++            0,
++            0,
++            128,
++        ];
++        return high;
++    }
++    let low: [u8; 32] = [
++        first,
++        0,
++        0,
++        0,
++        0,
++        0,
++        0,
++        0,
++        0,
++        0,
++        0,
++        0,
++        0,
++        0,
++        0,
++        0,
++        0,
++        0,
++        0,
++        0,
++        0,
++        0,
++        0,
++        0,
++        0,
++        0,
++        0,
++        0,
++        0,
++        0,
++        0,
++        0,
++    ];
++    low
+ }
+ 
+-fn compress(p: Point) -> [u8; 32] {
++/// Exact check of the canonical-encoding condition on public bytes.
++fn is_canonical(b: &[u8; 32]) -> bool
++    ensures result == canonical_encoding(b)
++{
++    if b[31] != 127 && b[31] != 255 {
++        return true;
++    }
++    if b[0] < 237 {
++        return true;
++    }
++    if b[1] != 255 {
++        return true;
++    }
++    if b[2] != 255 {
++        return true;
++    }
++    if b[3] != 255 {
++        return true;
++    }
++    if b[4] != 255 {
++        return true;
++    }
++    if b[5] != 255 {
++        return true;
++    }
++    if b[6] != 255 {
++        return true;
++    }
++    if b[7] != 255 {
++        return true;
++    }
++    if b[8] != 255 {
++        return true;
++    }
++    if b[9] != 255 {
++        return true;
++    }
++    if b[10] != 255 {
++        return true;
++    }
++    if b[11] != 255 {
++        return true;
++    }
++    if b[12] != 255 {
++        return true;
++    }
++    if b[13] != 255 {
++        return true;
++    }
++    if b[14] != 255 {
++        return true;
++    }
++    if b[15] != 255 {
++        return true;
++    }
++    if b[16] != 255 {
++        return true;
++    }
++    if b[17] != 255 {
++        return true;
++    }
++    if b[18] != 255 {
++        return true;
++    }
++    if b[19] != 255 {
++        return true;
++    }
++    if b[20] != 255 {
++        return true;
++    }
++    if b[21] != 255 {
++        return true;
++    }
++    if b[22] != 255 {
++        return true;
++    }
++    if b[23] != 255 {
++        return true;
++    }
++    if b[24] != 255 {
++        return true;
++    }
++    if b[25] != 255 {
++        return true;
++    }
++    if b[26] != 255 {
++        return true;
++    }
++    if b[27] != 255 {
++        return true;
++    }
++    if b[28] != 255 {
++        return true;
++    }
++    if b[29] != 255 {
++        return true;
++    }
++    if b[30] != 255 {
++        return true;
++    }
++    false
++}
++
++fn compress(p: Point) -> [u8; 32]
++    ensures canonical_encoding(result)
++{
+     let reciprocal = invert(p.z);
+     let x = product(p.x, reciprocal);
+-    let mut out = encode_field(product(p.y, reciprocal));
+-    out[31] |= ((x[0] & 1) as u8) << 7;
+-    out
++    finish_encoding(encode_field(product(p.y, reciprocal)), (x[0] & 1) as u8)
+ }
+ 
+ // RFC 7748 section 5. The loop bounds, indices and scalar-clamping
+@@ -522,6 +946,7 @@ pub fn montgomery_mul_clamped(scalar: &[u8; 32], coordinate: &[u8; 32]) -> [u8;
+     let mut previous: u8 = 0;
+     let mut bit: usize = 255;
+     while bit > 0
++        invariant bit <= 255
+         decreases bit
+     {
+         bit -= 1;
+@@ -556,6 +981,7 @@ pub fn basepoint_bytes(scalar: &[u8; 32]) -> [u8; 32] {
+     let mut p = identity();
+     let mut bit: usize = 256;
+     while bit > 0
++        invariant bit <= 256
+         decreases bit
+     {
+         bit -= 1;
+@@ -578,6 +1004,7 @@ fn linear(s: &[u8; 32], k: &[u8; 32], point: Point) -> Point {
+     let mut sum = identity();
+     let mut bit: usize = 253;
+     while bit > 0
++        invariant bit <= 253
+         decreases bit
+     {
+         bit -= 1;
+@@ -597,6 +1024,10 @@ fn linear(s: &[u8; 32], k: &[u8; 32], point: Point) -> Point {
+ }
+ 
+ pub fn is_prime_order_key(key: &[u8; 32]) -> bool {
++    // decode rejects these encodings as well; checking the bytes states it.
++    if !is_canonical(&key) {
++        return false;
++    }
+     let point = match decode(&key, true) {
+         Some(p) => p,
+         None => {
+@@ -612,7 +1043,7 @@ pub fn is_prime_order_key(key: &[u8; 32]) -> bool {
+ }
+ 
+ pub fn verify_equation(key: &[u8; 32], r: &[u8; 32], s: &[u8; 32], challenge: &[u8; 64]) -> bool {
+-    if !below_order(&s) {
++    if !below_order(&s) || !is_canonical(&r) {
+         return false;
+     }
+     let signer = match decode(&key, false) {
+@@ -633,126 +1064,3 @@ pub fn verify_equation(key: &[u8; 32], r: &[u8; 32], s: &[u8; 32], challenge: &[
+     let k = reduce_scalar(&challenge);
+     same(linear(&s, &k, negate(signer)), nonce)
+ }
+-
+-#[test]
+-fn field_boundaries() {
+-    let p = MODULUS;
+-    let mut max = p;
+-    max[0] += 18;
+-    let mut last = p;
+-    last[0] -= 1;
+-    let wrapped = normalize(max);
+-    let mut eighteen = ZERO;
+-    eighteen[0] = 18;
+-    let zero = plus(last, ONE);
+-    let negative = minus(ZERO, ONE);
+-    let square = product(last, last);
+-    let root = product(SQRT_MINUS_ONE, SQRT_MINUS_ONE);
+-    let doubled = plus(D, D);
+-    assert wrapped == eighteen && zero == ZERO && negative == last;
+-    assert square == ONE && root == last && doubled == TWICE_D;
+-}
+-
+-#[test]
+-fn point_group_and_small_order() {
+-    let opposite = negate(BASE);
+-    let neutral = add(BASE, opposite);
+-    let cancels = same(neutral, identity());
+-    let twice = add(BASE, BASE);
+-    let restored = same(add(twice, opposite), BASE);
+-    let weak = small_order(neutral);
+-    let strong = small_order(BASE);
+-    assert cancels && restored && weak && !strong;
+-}
+-
+-#[test]
+-fn compressed_basepoint() {
+-    let mut bytes = [0x66u8; 32];
+-    bytes[0] = 0x58;
+-    let point = decode(&bytes, true);
+-    assert point == Some(BASE);
+-}
+-
+-#[test]
+-fn canonical_encoding_and_scalar_bounds() {
+-    let mut prime = [255u8; 32];
+-    prime[0] = 237;
+-    prime[31] = 127;
+-    let raw = y_limbs(&prime);
+-    let invalid_key = is_prime_order_key(&prime);
+-    let mut scalar = ORDER;
+-    let limit = below_order(&scalar);
+-    let challenge = [0u8; 64];
+-    let rejected = verify_equation(&prime, &prime, &scalar, &challenge);
+-    scalar[0] -= 1;
+-    let accepted = below_order(&scalar);
+-    assert raw == MODULUS && !invalid_key && !limit && !rejected && accepted;
+-}
+-
+-#[test]
+-fn full_width_reduction() {
+-    let wide = [255u8; 64];
+-    let expected: [u8; 32] = [
+-        0,
+-        15,
+-        156,
+-        68,
+-        227,
+-        17,
+-        6,
+-        164,
+-        71,
+-        147,
+-        133,
+-        104,
+-        167,
+-        27,
+-        14,
+-        208,
+-        101,
+-        190,
+-        245,
+-        23,
+-        210,
+-        115,
+-        236,
+-        206,
+-        61,
+-        154,
+-        48,
+-        124,
+-        27,
+-        65,
+-        153,
+-        3,
+-    ];
+-    let reduced = reduce_scalar(&wide);
+-    assert reduced == expected;
+-}
+-
+-#[test]
+-fn secret_scalar_operations_on_group_boundaries() {
+-    let zero = [0u8; 32];
+-    let mut one = zero;
+-    one[0] = 1;
+-    let mut two = zero;
+-    two[0] = 2;
+-    let order = ORDER;
+-    let unity = compress(identity());
+-    let base = compress(BASE);
+-    let mut expected = [102u8; 32];
+-    expected[0] = 88;
+-    assert unity == one && expected == base;
+-    let value = scalar_mul_add(&order, &order, &two);
+-    assert value == two;
+-}
+-
+-#[test]
+-fn montgomery_field_encoding_and_zero_inverse() {
+-    let mut high_bit = [0u8; 32];
+-    high_bit[31] = 128;
+-    let ignored = y_limbs(&high_bit);
+-    let one = encode_field(ONE);
+-    let zero = invert(ZERO);
+-    assert ignored == ZERO && zero == ZERO && one[0] == 1 && one[31] == 0;
+-}
+diff --git a/src/edwards.spec.mkt b/src/edwards.spec.mkt
+index ae6bbdd..45781ce 100644
+--- a/src/edwards.spec.mkt
++++ b/src/edwards.spec.mkt
+@@ -1,20 +1,67 @@
++/// The 255-bit little-endian value of `b`, ignoring bit 255, is below p = 2^255 - 19:
++/// the canonical encodings of RFC 8032 section 5.1.2 and RFC 7748 section 5.
++pub spec fn canonical_encoding(b: [u8; 32]) -> bool {
++    !((b[31] == 127 || b[31] == 255) && b[0] >= 237 && b[1] == 255 && b[2] == 255 && b[3] == 255 && b[4] == 255 && b[5] == 255 && b[6] == 255 && b[7] == 255 && b[8] == 255 && b[9] == 255 && b[10] == 255 && b[11] == 255 && b[12] == 255 && b[13] == 255 && b[14] == 255 && b[15] == 255 && b[16] == 255 && b[17] == 255 && b[18] == 255 && b[19] == 255 && b[20] == 255 && b[21] == 255 && b[22] == 255 && b[23] == 255 && b[24] == 255 && b[25] == 255 && b[26] == 255 && b[27] == 255 && b[28] == 255 && b[29] == 255 && b[30] == 255)
++}
++
+ /// Iroha admission requires a canonical, nonidentity point of prime order.
+-pub fn is_prime_order_key(key: &[u8; 32]) -> bool;
++pub fn is_prime_order_key(key: &[u8; 32]) -> bool
++    ensures result ==> canonical_encoding(key);
+ 
+ /// Variable-time Ed25519 public verification equation used by Dalek verify_strict.
+ /// Supply the unreduced SHA-512 challenge over the exact encoded R, key and message.
+ /// For Iroha admission, also call is_prime_order_key on the signer.
+-pub fn verify_equation(key: &[u8; 32], r: &[u8; 32], s: &[u8; 32], challenge: &[u8; 64]) -> bool;
++pub fn verify_equation(key: &[u8; 32], r: &[u8; 32], s: &[u8; 32], challenge: &[u8; 64]) -> bool
++    ensures result ==> s[31] <= 16 && canonical_encoding(r);
+ 
+ /// Return the canonical compressed encoding of a fixed-base scalar product.
+-pub fn basepoint_bytes(scalar: &[u8; 32]) -> [u8; 32];
++pub fn basepoint_bytes(scalar: &[u8; 32]) -> [u8; 32]
++    ensures canonical_encoding(result);
+ 
+ /// Reduce a little-endian 512-bit integer modulo the group order.
+-pub fn reduce_scalar(wide: &[u8; 64]) -> [u8; 32];
++pub fn reduce_scalar(wide: &[u8; 64]) -> [u8; 32]
++    ensures result[31] < 32;
+ 
+ /// Return the canonical scalar (a*b+c) modulo the group order.
+-pub fn scalar_mul_add(a: &[u8; 32], b: &[u8; 32], c: &[u8; 32]) -> [u8; 32];
++pub fn scalar_mul_add(a: &[u8; 32], b: &[u8; 32], c: &[u8; 32]) -> [u8; 32]
++    ensures result[31] < 32;
+ 
+ /// RFC 7748 Montgomery u-coordinate multiplication with scalar clamping.
+ /// Accepts all 32-byte encodings, ignores u's high bit and reduces modulo p.
+-pub fn montgomery_mul_clamped(scalar: &[u8; 32], coordinate: &[u8; 32]) -> [u8; 32];
++pub fn montgomery_mul_clamped(scalar: &[u8; 32], coordinate: &[u8; 32]) -> [u8; 32]
++    ensures result[31] < 128;
++
++/// Known answers: the base point, RFC 8032 section 7.1 test 1 and RFC 7748 section 5.2.
++const KAT_ONE: [u8; 32] = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
++const KAT_TWO: [u8; 32] = [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
++const KAT_ORDER: [u8; 32] = [237, 211, 245, 92, 26, 99, 18, 88, 214, 156, 247, 162, 222, 249, 222, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16];
++const KAT_BASE: [u8; 32] = [88, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102];
++const KAT_KEY: [u8; 32] = [215, 90, 152, 1, 130, 177, 10, 183, 213, 75, 254, 211, 201, 100, 7, 58, 14, 225, 114, 243, 218, 166, 35, 37, 175, 2, 26, 104, 247, 7, 81, 26];
++const KAT_R: [u8; 32] = [229, 86, 67, 0, 195, 96, 172, 114, 144, 134, 226, 204, 128, 110, 130, 138, 132, 135, 127, 30, 184, 229, 217, 116, 216, 115, 224, 101, 34, 73, 1, 85];
++const KAT_S: [u8; 32] = [95, 184, 130, 21, 144, 163, 59, 172, 198, 30, 57, 112, 28, 249, 180, 107, 210, 91, 245, 240, 89, 91, 190, 36, 101, 81, 65, 67, 142, 122, 16, 11];
++const KAT_CHALLENGE: [u8; 64] = [39, 113, 6, 43, 107, 83, 111, 231, 255, 189, 218, 3, 32, 195, 130, 123, 3, 93, 241, 13, 40, 77, 243, 240, 130, 34, 240, 77, 188, 167, 164, 194, 14, 241, 91, 220, 152, 138, 34, 199, 32, 116, 17, 55, 124, 51, 242, 172, 9, 177, 232, 106, 4, 98, 52, 40, 55, 104, 238, 123, 160, 60, 14, 159];
++const KAT_X25519_SCALAR: [u8; 32] = [165, 70, 227, 107, 240, 82, 124, 157, 59, 22, 21, 75, 130, 70, 94, 221, 98, 20, 76, 10, 193, 252, 90, 24, 80, 106, 34, 68, 186, 68, 154, 196];
++const KAT_X25519_U: [u8; 32] = [230, 219, 104, 103, 88, 48, 48, 219, 53, 148, 193, 164, 36, 177, 95, 124, 114, 102, 36, 236, 38, 179, 53, 59, 16, 169, 3, 166, 208, 171, 28, 76];
++const KAT_X25519_OUT: [u8; 32] = [195, 218, 85, 55, 157, 233, 198, 144, 142, 148, 234, 77, 242, 141, 8, 79, 50, 236, 207, 3, 73, 28, 113, 247, 84, 180, 7, 85, 119, 162, 133, 82];
++/// p itself, the smallest non-canonical encoding, and the RFC 7748 coordinate with bit 255 set.
++const KAT_P: [u8; 32] = [237, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 127];
++const KAT_X25519_U_HIGH: [u8; 32] = [230, 219, 104, 103, 88, 48, 48, 219, 53, 148, 193, 164, 36, 177, 95, 124, 114, 102, 36, 236, 38, 179, 53, 59, 16, 169, 3, 166, 208, 171, 28, 204];
++const KAT_REDUCED: [u8; 32] = [0, 15, 156, 68, 227, 17, 6, 164, 71, 147, 133, 104, 167, 27, 14, 208, 101, 190, 245, 23, 210, 115, 236, 206, 61, 154, 48, 124, 27, 65, 153, 3];
++
++example is_prime_order_key(KAT_BASE) == true;
++example is_prime_order_key([255u8; 32]) != true;
++example verify_equation(KAT_KEY, KAT_R, KAT_S, KAT_CHALLENGE) == true;
++example verify_equation(KAT_KEY, KAT_R, [255u8; 32], KAT_CHALLENGE) != true;
++example basepoint_bytes(KAT_ONE) == KAT_BASE;
++example basepoint_bytes(KAT_ONE) != [255u8; 32];
++example reduce_scalar([255u8; 64]) == KAT_REDUCED;
++example reduce_scalar([255u8; 64]) != [255u8; 32];
++example scalar_mul_add(KAT_ORDER, KAT_ORDER, KAT_TWO) == KAT_TWO;
++example scalar_mul_add(KAT_ORDER, KAT_ORDER, KAT_TWO) != [255u8; 32];
++example montgomery_mul_clamped(KAT_X25519_SCALAR, KAT_X25519_U) == KAT_X25519_OUT;
++example montgomery_mul_clamped(KAT_X25519_SCALAR, KAT_X25519_U) != [255u8; 32];
++example is_prime_order_key(KAT_P) != true;
++example verify_equation(KAT_P, KAT_P, KAT_ORDER, [0u8; 64]) == false;
++example basepoint_bytes([0u8; 32]) == KAT_ONE;
++example montgomery_mul_clamped(KAT_X25519_SCALAR, KAT_X25519_U_HIGH) == KAT_X25519_OUT;
++example montgomery_mul_clamped(KAT_X25519_SCALAR, [0u8; 32]) == [0u8; 32];

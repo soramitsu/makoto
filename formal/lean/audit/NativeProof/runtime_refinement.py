@@ -17,8 +17,9 @@ from functools import lru_cache
 from pathlib import Path
 
 sys.dont_write_bytecode = True
-from rust_lexical import closing, tokens as lex_tokens
+from rust_lexical import closing, ident, tokens as lex_tokens
 from runtime_entry import MACHINE_INIT
+from runtime_frames import GHOST_BODY
 from source_mutations import check_mutations
 
 # The refusal controls change a single source at a time. Reuse the token
@@ -123,6 +124,41 @@ def cache(api, interp):
         raise ValueError("an Interpreter method destructures or builds Self")
 
 
+def reduction(machine, interp):
+    """The closed-test normalizer enables reduction only on its own fresh machine.
+
+    Screen every occurrence of the private field in exec.rs and its children.
+    The ordinary initializer is checked in source_facts. The guard in the ghost
+    arm and the strict constant evaluator can inspect it but cannot enable it.
+    """
+    exact(machine, "pub(crate) fn reduce_test(p: &'p Program, test: FnId, limits: Limits) -> Option<crate::TestReduction> {",
+          """
+          let mut machine = Self::with_options(p, limits, false, None, &RunOptions::default());
+          machine.reduction = Some((test, BTreeMap::new()));
+          let (Value::Unit, _) = machine.run_main(test, vec![]).ok()? else { return None };
+          if !machine.rec.conformance.is_empty() || machine.rec.dropped != 0 || machine.allocations != 0 || machine.sched.spawned != 0 {
+              return None;
+          }
+          let (_, visits) = machine.reduction?;
+          Some(crate::TestReduction { steps: machine.steps, visits })
+          """, "isolated test reduction")
+    exact(machine, "StmtKind::Ghost(k) => {", GHOST_BODY, "guarded ghost evaluation")
+    constant = item(machine, "fn constant(&mut self, n: u32, ty: &Ty) -> X<Value> {")
+    read = tokens("let mut evaluator = if self.reduction.is_some() { evaluator.strict() } else { evaluator };")
+    if not any(constant[i:i + len(read)] == read for i in range(len(constant))):
+        raise ValueError("changed reduction check at constant evaluation")
+    fields = item(machine, "pub(crate) struct Machine<'p> {")
+    field = tokens("reduction: Option<(FnId, BTreeMap<u32, u64>)>,")
+    if not any(fields[i:i + len(field)] == field for i in range(len(fields))):
+        raise ValueError("changed closed-test field")
+    # Declaration, initialization, assignment and result in reduce_test, and
+    # the two guarded uses checked above. Include raw identifiers in the count.
+    for name, text in interp:
+        if name == "exec.rs" or name.startswith("exec/"):
+            if sum(ident(t) == "reduction" for t in tokens(text)) != (6 if name == "exec.rs" else 0):
+                raise ValueError(f"unreviewed closed-test state in {name}")
+
+
 def source_facts(api, machine, core, interp):
     """The literal source facts listed in `RuntimeRefinement.lean`."""
     exact(
@@ -134,6 +170,7 @@ def source_facts(api, machine, core, interp):
     )
     cache(api, interp)
     exact(machine, MACHINE_SIG, MACHINE_INIT, "initial machine state")
+    reduction(machine, interp)
     exact(
         api,
         "fn on_big_stack<T: Send>(f: impl FnOnce() -> T + Send) -> Result<T, Error> {",
@@ -326,6 +363,10 @@ def refusals(kernel):
     controls = [
         ("machine", "steps: 0,", "steps: 1,",
          "a call starts with a used step"),
+        ("machine", "reduction: None,", "reduction: Some((FnId(0), BTreeMap::new())),",
+         "a call starts in closed-test mode"),
+        ("machine", "self.steps += 1;", "self.r#reduction = Some((FnId(0), BTreeMap::new())); self.steps += 1;",
+         "a step enables closed-test mode after initialization"),
         ("api", 'Error::Internal(format!("the interpreter panicked: {msg}"))', "return Ok(f())",
          "a panic reruns the call"),
         ("api", "exec::Machine::with_options(self.program",

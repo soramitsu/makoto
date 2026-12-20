@@ -1,0 +1,890 @@
+// Differential harness for the http1 codec. Records arrive on standard input:
+// one operation byte, four little-endian u32 parameters, a little-endian u32
+// length and that many data bytes. Each record prints one line.
+
+use h1_request::parse_request_head;
+use h1_response::parse_response_head;
+use h1_framing::request_body;
+use h1_framing::response_body;
+use h1_framing::keep_alive;
+use h1_framing::expects_continue;
+use h1_framing::content_length;
+use h1_chunked::chunked_start;
+use h1_chunked::chunked_decode;
+use h1_fields::list_has_token;
+use h1_fields::media_type;
+use h1_fields::content_type_is;
+use h1_fields::content_type_is_json;
+use h1_fields::bearer_token;
+use h1_fields::authorization_parts;
+use h1_fields::host_valid;
+use h1_fields::request_host;
+use h1_target::path_end;
+use h1_target::target_form;
+use h1_target::pct_decode;
+use h1_target::query_param;
+use h1_target::route_match;
+use h1_writer::write_status_line;
+use h1_writer::write_field;
+use h1_writer::finish_response;
+use h1_writer::write_request_line;
+use h1_writer::finish_request;
+use h1_writer::vec_status_line;
+use h1_writer::vec_field;
+use h1_writer::vec_finish_response;
+use h1_writer::vec_request_line;
+use h1_writer::vec_finish_request;
+use h1_cors::cors_preflight;
+use h1_cors::cors_actual;
+use h1_cors::write_cors_preflight;
+use h1_cors::write_cors_actual;
+use h1_cors::CORS_PREFLIGHT_OK;
+
+const CAP: usize = 65535;
+const FIELD_CAP: usize = 512;
+
+fn next() -> Option<u32>
+    uses io
+{
+    match read_byte() {
+        Some(x) => Some(x as u32),
+        None => None,
+    }
+}
+
+/// A little-endian u32 whose top bit is cleared.
+fn read_u32() -> Option<u32>
+    uses io
+{
+    let b0: u32 = next()?;
+    let b1: u32 = next()?;
+    let b2: u32 = next()?;
+    let b3: u32 = next()?;
+    if b0 > 255 || b1 > 255 || b2 > 255 || b3 > 255 {
+        return None;
+    }
+    Some(b0 + b1 * 256 + b2 * 65536 + (b3 % 128) * 16777216)
+}
+
+fn read_into(target: &mut [u8], length: usize) -> bool
+    uses io
+{
+    if length > target.len() {
+        return false;
+    }
+    for i in 0..length
+        invariant target.len() == old(target).len()
+    {
+        match read_byte() {
+            Some(value) => {
+                target[i] = value;
+            }
+            None => {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn print_spans(v: &[usize], n: usize)
+    uses io
+{
+    for i in 0..n {
+        if i < v.len() {
+            print_str(" ");
+            print_uint(v[i] as u64);
+        }
+    }
+}
+
+fn hex_digit(v: u8) -> u8
+    requires v < 16
+{
+    if v < 10 {
+        return v + 48;
+    }
+    v + 87
+}
+
+/// Prints `b` as lower-case hex, or `-` when empty.
+fn print_hex(b: &[u8])
+    uses io
+{
+    if b.len() == 0 {
+        print_str("-");
+        return;
+    }
+    let mut line: [u8; 64] = [0; 64];
+    let mut k: usize = 0;
+    for i in 0..b.len()
+        invariant k < 32
+    {
+        line[2 * k] = hex_digit(b[i] / 16);
+        line[2 * k + 1] = hex_digit(b[i] % 16);
+        k += 1;
+        if k == 32 {
+            print_bytes(&line[0..64]);
+            k = 0;
+        }
+    }
+    if k > 0 {
+        print_bytes(&line[0..2 * k]);
+    }
+}
+
+fn print_flag(b: bool)
+    uses io
+{
+    if b {
+        print_str(" 1");
+    } else {
+        print_str(" 0");
+    }
+}
+
+fn space_int(v: i64)
+    uses io
+{
+    print_str(" ");
+    print_int(v);
+}
+
+fn space_uint(v: u64)
+    uses io
+{
+    print_str(" ");
+    print_uint(v);
+}
+
+fn op_request(data: &[u8], p0: u32, p1: u32, p2: u32)
+    uses io
+{
+    let mut head = [0usize; 6];
+    let mut fields = [0usize; 512];
+    let r = parse_request_head(&data, p0, p1, p2, &mut head, &mut fields);
+    print_int(r);
+    if r > 0 {
+        print_spans(&head, 6);
+        let n: usize = head[5];
+        if n <= 128 {
+            print_spans(&fields, 4 * n);
+        }
+    }
+    println();
+}
+
+fn op_response(data: &[u8], p0: u32, p1: u32, p2: u32)
+    uses io
+{
+    let mut head = [0usize; 6];
+    let mut fields = [0usize; 512];
+    let r = parse_response_head(&data, p0, p1, p2, &mut head, &mut fields);
+    print_int(r);
+    if r > 0 {
+        print_spans(&head, 6);
+        let n: usize = head[5];
+        if n <= 128 {
+            print_spans(&fields, 4 * n);
+        }
+    }
+    println();
+}
+
+/// Decode the chunked body `rest` in one call and print the outcome.
+fn report_chunked(rest: &[u8], max_body: u32, limits: u32)
+    uses io
+{
+    let mut work = [0u8; 65535];
+    let n: usize = rest.len();
+    if n > 65535 {
+        print_str(" ?");
+        return;
+    }
+    for i in 0..n
+        invariant work.len() == 65535 && n <= 65535 && n == rest.len()
+    {
+        work[i] = rest[i];
+    }
+    let mut st = [0usize; 6];
+    let started = chunked_start(&mut st);
+    if !started {
+        print_str(" ?");
+        return;
+    }
+    let res = chunked_decode(&mut st, &mut work, n, max_body as usize, limits % 65536, limits / 65536);
+    space_int(res);
+    if res >= 0 {
+        space_uint(st[1] as u64);
+        space_uint(st[2] as u64);
+        if res == 1 {
+            let w: usize = st[2];
+            if w <= work.len() {
+                print_str(" ");
+                print_hex(&work[0..w]);
+            }
+        }
+    }
+}
+
+fn report_body(data: &[u8], r: usize, kind: i64, length: u64, max_body: u32, limits: u32)
+    uses io
+{
+    if r > data.len() {
+        print_str(" ?");
+        return;
+    }
+    let rest: usize = data.len() - r;
+    if kind == 1 {
+        if (rest as u64) >= length {
+            let k: usize = length as usize;
+            print_str(" full ");
+            print_hex(&data[r..r + k]);
+        } else {
+            print_str(" partial");
+            space_uint(rest as u64);
+        }
+    } else if kind == 2 {
+        report_chunked(&data[r..data.len()], max_body, limits);
+    } else if kind == 3 {
+        print_str(" close ");
+        print_hex(&data[r..data.len()]);
+    }
+}
+
+fn op_request_body(data: &[u8], p0: u32, p1: u32, p2: u32, p3: u32)
+    uses io
+{
+    let mut head = [0usize; 6];
+    let mut fields = [0usize; 512];
+    let r = parse_request_head(&data, p0, 4096, p1, &mut head, &mut fields);
+    print_int(r);
+    if r <= 0 {
+        println();
+        return;
+    }
+    let count: usize = head[5];
+    let minor: usize = head[4];
+    let mut length = [0u64; 1];
+    let kind = request_body(&data, &fields, count, minor, p2 as u64, &mut length);
+    space_int(kind);
+    if kind == 1 {
+        space_uint(length[0]);
+    } else {
+        print_str(" 0");
+    }
+    print_flag(keep_alive(&data, &fields, count, minor));
+    space_int(request_host(&data, &fields, count, minor));
+    print_flag(expects_continue(&data, &fields, count));
+    if kind >= 0 {
+        report_body(&data, r as usize, kind, length[0], p2, p3);
+    }
+    println();
+}
+
+fn op_response_body(data: &[u8], p0: u32, p1: u32, p2: u32, p3: u32)
+    uses io
+{
+    let mut head = [0usize; 6];
+    let mut fields = [0usize; 512];
+    let r = parse_response_head(&data, p0, 4096, 64, &mut head, &mut fields);
+    print_int(r);
+    if r <= 0 {
+        println();
+        return;
+    }
+    let count: usize = head[5];
+    let minor: usize = head[4];
+    let status: usize = head[0];
+    if status > 999 {
+        print_str(" ?");
+        println();
+        return;
+    }
+    let mut length = [0u64; 1];
+    let kind = response_body(&data, &fields, count, minor, status as u16, p1 % 2 == 1, p2 as u64, &mut length);
+    space_int(kind);
+    if kind == 1 {
+        space_uint(length[0]);
+    } else {
+        print_str(" 0");
+    }
+    print_flag(keep_alive(&data, &fields, count, minor));
+    if kind >= 0 {
+        report_body(&data, r as usize, kind, length[0], p2, p3);
+    }
+    println();
+}
+
+fn op_fields(data: &[u8])
+    uses io
+{
+    let n: usize = data.len();
+    if list_has_token(&data, 0, n, b"close") {
+        print_str("1");
+    } else {
+        print_str("0");
+    }
+    print_flag(list_has_token(&data, 0, n, b"chunked"));
+    let mut mt = [0usize; 4];
+    let ok = media_type(&data, 0, n, &mut mt);
+    print_flag(ok);
+    if ok {
+        print_spans(&mt, 4);
+    }
+    print_flag(content_type_is(&data, 0, n, b"application", b"json"));
+    print_flag(content_type_is_json(&data, 0, n));
+    space_int(bearer_token(&data, 0, n));
+    let mut auth = [0usize; 4];
+    let aok = authorization_parts(&data, 0, n, &mut auth);
+    print_flag(aok);
+    if aok {
+        print_spans(&auth, 4);
+    }
+    print_flag(host_valid(&data, 0, n));
+    let mut cl = [0u64; 1];
+    let c = content_length(&data, 0, n, &mut cl);
+    space_int(c);
+    if c == 0 {
+        space_uint(cl[0]);
+    }
+    println();
+}
+
+fn run_route(i: u32, data: &[u8], s: usize, e: usize, caps: &mut [usize]) -> i64 {
+    let k: u32 = i % 10;
+    if k == 0 {
+        let r: i64 = route_match(b"/healthz", &data, s, e, &mut caps);
+        return r;
+    }
+    if k == 1 {
+        let r: i64 = route_match(b"/redemptions/{operation_id}/maker", &data, s, e, &mut caps);
+        return r;
+    }
+    if k == 2 {
+        let r: i64 = route_match(b"/v1/kyc/submissions/{submissionId}", &data, s, e, &mut caps);
+        return r;
+    }
+    if k == 3 {
+        let r: i64 = route_match(b"/validation-fee/accounts/{account_id}/statement/head", &data, s, e, &mut caps);
+        return r;
+    }
+    if k == 4 {
+        let r: i64 = route_match(b"/{a}/{b}", &data, s, e, &mut caps);
+        return r;
+    }
+    if k == 5 {
+        let r: i64 = route_match(b"/v1/{x}", &data, s, e, &mut caps);
+        return r;
+    }
+    if k == 6 {
+        let r: i64 = route_match(b"/{a}{b}", &data, s, e, &mut caps);
+        return r;
+    }
+    if k == 7 {
+        let r: i64 = route_match(b"/a/{b", &data, s, e, &mut caps);
+        return r;
+    }
+    if k == 8 {
+        let r: i64 = route_match(b"/{a}/{b}/{c}", &data, s, e, &mut caps);
+        return r;
+    }
+    let r: i64 = route_match(b"/x/{}", &data, s, e, &mut caps);
+    r
+}
+
+fn run_query(i: u32, data: &[u8], s: usize, e: usize, out: &mut [usize]) -> i64 {
+    let k: u32 = i % 4;
+    if k == 0 {
+        let r: i64 = query_param(&data, s, e, b"id", &mut out);
+        return r;
+    }
+    if k == 1 {
+        let r: i64 = query_param(&data, s, e, b"page", &mut out);
+        return r;
+    }
+    if k == 2 {
+        let r: i64 = query_param(&data, s, e, b"a b", &mut out);
+        return r;
+    }
+    let r: i64 = query_param(&data, s, e, b"q", &mut out);
+    r
+}
+
+fn op_target(data: &[u8], p0: u32, p1: u32, p2: u32)
+    uses io
+{
+    let n: usize = data.len();
+    let pe: usize = path_end(&data, 0, n);
+    print_uint(pe as u64);
+    space_int(target_form(&data, 0, n));
+    let mut out = [0u8; 4096];
+    let cap: usize = if p2 < 4096 { p2 as usize } else { 4096 };
+    let r = pct_decode(&data, 0, pe, &mut out[0..cap], false, false, false);
+    space_int(r);
+    if r >= 0 && r <= 4096 {
+        let k: usize = r as usize;
+        print_str(" ");
+        print_hex(&out[0..k]);
+    }
+    let qs: usize = if pe < n { pe + 1 } else { n };
+    let q = pct_decode(&data, qs, n, &mut out[0..cap], true, true, false);
+    space_int(q);
+    if q >= 0 && q <= 4096 {
+        let k: usize = q as usize;
+        print_str(" ");
+        print_hex(&out[0..k]);
+    }
+    let mut span = [0usize; 2];
+    let c = run_query(p1, &data, qs, n, &mut span);
+    space_int(c);
+    if c > 0 {
+        print_spans(&span, 2);
+    }
+    let mut caps = [0usize; 4];
+    let m = run_route(p0, &data, 0, pe, &mut caps);
+    space_int(m);
+    if m > 0 && m <= 2 {
+        let k: usize = 2 * (m as usize);
+        print_spans(&caps, k);
+    }
+    println();
+}
+
+/// Parse a message the writer produced and print what the parser sees.
+fn report_written(msg: &[u8], request: bool, body_len: usize, body: &[u8])
+    uses io
+{
+    let mut head = [0usize; 6];
+    let mut fields = [0usize; 512];
+    let mut r: i64 = 0;
+    if request {
+        r = parse_request_head(&msg, 70000, 4096, 64, &mut head, &mut fields);
+    } else {
+        r = parse_response_head(&msg, 70000, 4096, 64, &mut head, &mut fields);
+    }
+    space_int(r);
+    if r <= 0 {
+        return;
+    }
+    let count: usize = head[5];
+    let minor: usize = head[4];
+    let mut length = [0u64; 1];
+    let mut kind: i64 = 0;
+    let mut tag: usize = 0;
+    if request {
+        kind = request_body(&msg, &fields, count, minor, 18446744073709551615, &mut length);
+    } else {
+        tag = head[0];
+        if tag > 999 {
+            print_str(" ?");
+            return;
+        }
+        kind = response_body(&msg, &fields, count, minor, tag as u16, false, 18446744073709551615, &mut length);
+    }
+    space_uint(tag as u64);
+    space_int(kind);
+    if kind == 1 {
+        space_uint(length[0]);
+    } else {
+        print_str(" 0");
+    }
+    let start: usize = r as usize;
+    let mut same: bool = false;
+    if kind == 1 {
+        if length[0] == body_len as u64 && start <= msg.len() && msg.len() - start == body_len
+            && body_len == body.len()
+        {
+            same = true;
+            for k in 0..body_len
+                invariant start + body_len == msg.len() && body_len == body.len()
+            {
+                if msg[start + k] != body[k] {
+                    same = false;
+                }
+            }
+        }
+    } else {
+        same = start == msg.len();
+    }
+    if same {
+        print_str(" same");
+    } else {
+        print_str(" diff");
+    }
+}
+
+fn write_method(out: &mut [u8], i: u32) -> i64 {
+    let k: u32 = i % 6;
+    if k == 0 {
+        let r: i64 = write_request_line(&mut out, 0, b"GET", b"/v1/x?y=1");
+        return r;
+    }
+    if k == 1 {
+        let r: i64 = write_request_line(&mut out, 0, b"POST", b"/v1/x?y=1");
+        return r;
+    }
+    if k == 2 {
+        let r: i64 = write_request_line(&mut out, 0, b"PUT", b"/v1/x?y=1");
+        return r;
+    }
+    if k == 3 {
+        let r: i64 = write_request_line(&mut out, 0, b"DELETE", b"/v1/x?y=1");
+        return r;
+    }
+    if k == 4 {
+        let r: i64 = write_request_line(&mut out, 0, b"BAD METHOD", b"/v1/x?y=1");
+        return r;
+    }
+    let r: i64 = write_request_line(&mut out, 0, b"", b"/v1/x?y=1");
+    r
+}
+
+fn vec_method(out: &mut Vec<u8>, i: u32) -> bool
+    uses alloc
+{
+    let k: u32 = i % 6;
+    if k == 0 {
+        let r: bool = vec_request_line(&mut out, b"GET", b"/v1/x?y=1");
+        return r;
+    }
+    if k == 1 {
+        let r: bool = vec_request_line(&mut out, b"POST", b"/v1/x?y=1");
+        return r;
+    }
+    if k == 2 {
+        let r: bool = vec_request_line(&mut out, b"PUT", b"/v1/x?y=1");
+        return r;
+    }
+    if k == 3 {
+        let r: bool = vec_request_line(&mut out, b"DELETE", b"/v1/x?y=1");
+        return r;
+    }
+    if k == 4 {
+        let r: bool = vec_request_line(&mut out, b"BAD METHOD", b"/v1/x?y=1");
+        return r;
+    }
+    let r: bool = vec_request_line(&mut out, b"", b"/v1/x?y=1");
+    r
+}
+
+fn op_write_fixed(data: &[u8], p0: u32, p1: u32, p2: u32, split: usize)
+    requires split <= data.len()
+    uses io
+{
+    let request: bool = p1 / 2 % 2 == 1;
+    let with_length: bool = p1 / 4 % 2 == 1;
+    let mut buf = [0u8; 65535];
+    let cap: usize = if p2 < 65535 { p2 as usize } else { 65535 };
+    let mut a: i64 = 0;
+    if request {
+        a = write_method(&mut buf[0..cap], p0);
+    } else {
+        let status: u16 = if p0 < 65536 { p0 as u16 } else { 0 };
+        a = write_status_line(&mut buf[0..cap], 0, status);
+    }
+    if a < 0 {
+        print_int(a);
+        println();
+        return;
+    }
+    let b = write_field(&mut buf[0..cap], a as usize, b"x-trace", &data[0..split]);
+    if b < 0 {
+        print_int(b);
+        println();
+        return;
+    }
+    let mut c: i64 = 0;
+    if request {
+        c = finish_request(&mut buf[0..cap], b as usize, &data[split..data.len()], with_length);
+    } else {
+        let status: u16 = if p0 < 65536 { p0 as u16 } else { 0 };
+        c = finish_response(&mut buf[0..cap], b as usize, status, &data[split..data.len()]);
+    }
+    if c < 0 || c > 65535 {
+        print_int(c);
+        println();
+        return;
+    }
+    let n: usize = c as usize;
+    print_str("ok");
+    space_uint(n as u64);
+    print_str(" ");
+    print_hex(&buf[0..n]);
+    report_written(&buf[0..n], request, data.len() - split, &data[split..data.len()]);
+    println();
+}
+
+fn op_write_vec(data: &[u8], p0: u32, p1: u32, split: usize)
+    requires split <= data.len()
+    uses io, alloc
+{
+    let request: bool = p1 / 2 % 2 == 1;
+    let with_length: bool = p1 / 4 % 2 == 1;
+    let status: u16 = if p0 < 65536 { p0 as u16 } else { 0 };
+    let mut v: Vec<u8> = vec_new();
+    let mut ok: bool = false;
+    if request {
+        ok = vec_method(&mut v, p0);
+    } else {
+        ok = vec_status_line(&mut v, status);
+    }
+    if ok {
+        ok = vec_field(&mut v, b"x-trace", &data[0..split]);
+    }
+    if ok {
+        if request {
+            ok = vec_finish_request(&mut v, &data[split..data.len()], with_length);
+        } else {
+            ok = vec_finish_response(&mut v, status, &data[split..data.len()]);
+        }
+    }
+    if !ok {
+        print_str("fail");
+        println();
+        return;
+    }
+    print_str("ok");
+    space_uint(v.len() as u64);
+    print_str(" ");
+    print_hex(&v);
+    report_written(&v, request, data.len() - split, &data[split..data.len()]);
+    println();
+}
+
+fn op_write(data: &[u8], p0: u32, p1: u32, p2: u32, p3: u32)
+    uses io, alloc
+{
+    let split: usize = if (p3 as usize) < data.len() { p3 as usize } else { data.len() };
+    if p1 % 2 == 1 {
+        op_write_vec(&data, p0, p1, split);
+    } else {
+        op_write_fixed(&data, p0, p1, p2, split);
+    }
+}
+
+fn run_preflight(cfg: u32, data: &[u8], fields: &[usize], count: usize, ms: usize, me: usize) -> i64 {
+    let k: u32 = cfg % 5;
+    if k == 0 {
+        return cors_preflight(&data, &fields, count, ms, me,
+            b"https://wallet.niue.test, https://admin.niue.test", false,
+            b"GET, POST, PUT, PATCH, DELETE, OPTIONS", true, b"");
+    }
+    if k == 1 {
+        return cors_preflight(&data, &fields, count, ms, me, b"https://operator.niue.test", false,
+            b"GET, POST, PUT, OPTIONS", false,
+            b"authorization, content-type, x-request-id, x-correlation-id, idempotency-key");
+    }
+    if k == 2 {
+        return cors_preflight(&data, &fields, count, ms, me, b"", false, b"", false, b"");
+    }
+    if k == 3 {
+        return cors_preflight(&data, &fields, count, ms, me, b"", true,
+            b"GET, POST, PUT, PATCH, DELETE, OPTIONS", true, b"");
+    }
+    cors_preflight(&data, &fields, count, ms, me, b"https://wallet.niue.test", false,
+        b"GET, POST", false, b"content-type")
+}
+
+fn write_preflight(out: &mut [u8], cfg: u32, data: &[u8], fields: &[usize], count: usize) -> i64 {
+    let k: u32 = cfg % 5;
+    if k == 0 {
+        let r: i64 = write_cors_preflight(&mut out, 0, &data, &fields, count,
+            b"GET, POST, PUT, PATCH, DELETE, OPTIONS", true, b"", 3600, false);
+        return r;
+    }
+    if k == 1 {
+        let r: i64 = write_cors_preflight(&mut out, 0, &data, &fields, count, b"GET, POST, PUT, OPTIONS",
+            false, b"authorization, content-type, x-request-id, x-correlation-id, idempotency-key",
+            600, false);
+        return r;
+    }
+    if k == 2 {
+        let r: i64 = write_cors_preflight(&mut out, 0, &data, &fields, count, b"", false, b"", 0, false);
+        return r;
+    }
+    if k == 3 {
+        let r: i64 = write_cors_preflight(&mut out, 0, &data, &fields, count,
+            b"GET, POST, PUT, PATCH, DELETE, OPTIONS", true, b"", 3600, false);
+        return r;
+    }
+    let r: i64 = write_cors_preflight(&mut out, 0, &data, &fields, count, b"GET, POST", false,
+        b"content-type", 0, true);
+    r
+}
+
+fn run_actual(cfg: u32, data: &[u8], fields: &[usize], count: usize) -> i64 {
+    let k: u32 = cfg % 5;
+    if k == 0 {
+        return cors_actual(&data, &fields, count, b"https://wallet.niue.test, https://admin.niue.test", false);
+    }
+    if k == 1 {
+        return cors_actual(&data, &fields, count, b"https://operator.niue.test", false);
+    }
+    if k == 2 {
+        return cors_actual(&data, &fields, count, b"", false);
+    }
+    if k == 3 {
+        return cors_actual(&data, &fields, count, b"", true);
+    }
+    cors_actual(&data, &fields, count, b"https://wallet.niue.test", false)
+}
+
+fn write_actual(out: &mut [u8], cfg: u32, data: &[u8], fields: &[usize], index: i64) -> i64 {
+    let k: u32 = cfg % 5;
+    if k == 0 || k == 3 {
+        let r: i64 = write_cors_actual(&mut out, 0, &data, &fields, index, b"content-type", false);
+        return r;
+    }
+    if k == 4 {
+        let r: i64 = write_cors_actual(&mut out, 0, &data, &fields, index, b"x-request-id", true);
+        return r;
+    }
+    let r: i64 = write_cors_actual(&mut out, 0, &data, &fields, index, b"", false);
+    r
+}
+
+fn print_written(buf: &[u8], n: i64)
+    uses io
+{
+    if n >= 0 && (n as u64) <= (buf.len() as u64) {
+        let k: usize = n as usize;
+        print_hex(&buf[0..k]);
+    } else {
+        print_int(n);
+    }
+}
+
+fn op_cors(data: &[u8], p0: u32)
+    uses io
+{
+    let mut head = [0usize; 6];
+    let mut fields = [0usize; 512];
+    let r = parse_request_head(&data, 8192, 4096, 64, &mut head, &mut fields);
+    if r <= 0 {
+        print_int(r);
+        println();
+        return;
+    }
+    let count: usize = head[5];
+    let pre = run_preflight(p0, &data, &fields, count, head[0], head[1]);
+    let mut buf = [0u8; 16384];
+    if pre == CORS_PREFLIGHT_OK {
+        let n = write_preflight(&mut buf, p0, &data, &fields, count);
+        print_str("1 ");
+        print_written(&buf, n);
+    } else if pre < 0 {
+        print_int(pre);
+    } else {
+        let index = run_actual(p0, &data, &fields, count);
+        let n = write_actual(&mut buf, p0, &data, &fields, index);
+        print_str("0");
+        space_int(index);
+        print_str(" ");
+        print_written(&buf, n);
+    }
+    println();
+}
+
+/// Feed the chunked decoder `step` bytes at a time; the outcome must not depend on it.
+fn op_chunked_split(data: &[u8], p0: u32, p1: u32, p2: u32, p3: u32)
+    uses io
+{
+    let mut work = [0u8; 65535];
+    let n: usize = data.len();
+    if n > 65535 {
+        print_str("?");
+        println();
+        return;
+    }
+    for i in 0..n
+        invariant work.len() == 65535 && n <= 65535 && n == data.len()
+    {
+        work[i] = data[i];
+    }
+    let mut st = [0usize; 6];
+    let started = chunked_start(&mut st);
+    if !started {
+        print_str("?");
+        println();
+        return;
+    }
+    let step: usize = if p0 == 0 { 1 } else { p0 as usize };
+    let mut end: usize = 0;
+    let mut res: i64 = 0;
+    let mut going: bool = true;
+    while going
+        invariant end <= n && n <= 65535
+        decreases n - end + (if going { 1 } else { 0 })
+    {
+        end = if n - end < step { n } else { end + step };
+        res = chunked_decode(&mut st, &mut work, end, p1 as usize, p2, p3);
+        if res != 0 || end == n {
+            going = false;
+        }
+    }
+    print_int(res);
+    if res >= 0 {
+        space_uint(st[1] as u64);
+        space_uint(st[2] as u64);
+        if res == 1 {
+            let w: usize = st[2];
+            if w <= work.len() {
+                print_str(" ");
+                print_hex(&work[0..w]);
+            }
+        }
+    }
+    println();
+}
+
+partial fn main() -> u8
+    uses io, alloc
+{
+    let mut data = [0u8; 65535];
+    let mut running: bool = true;
+    while running {
+        let op = match read_byte() {
+            Some(x) => x,
+            None => {
+                return 0;
+            }
+        };
+        let p0 = match read_u32() { Some(x) => x, None => { return 1; } };
+        let p1 = match read_u32() { Some(x) => x, None => { return 1; } };
+        let p2 = match read_u32() { Some(x) => x, None => { return 1; } };
+        let p3 = match read_u32() { Some(x) => x, None => { return 1; } };
+        let len = match read_u32() { Some(x) => x, None => { return 1; } };
+        let n: usize = len as usize;
+        if n > CAP {
+            return 2;
+        }
+        let ok = read_into(&mut data, n);
+        if !ok {
+            return 1;
+        }
+        if op == 1 {
+            op_request(&data[0..n], p0, p1, p2);
+        } else if op == 2 {
+            op_response(&data[0..n], p0, p1, p2);
+        } else if op == 3 {
+            op_request_body(&data[0..n], p0, p1, p2, p3);
+        } else if op == 4 {
+            op_response_body(&data[0..n], p0, p1, p2, p3);
+        } else if op == 5 {
+            op_fields(&data[0..n]);
+        } else if op == 6 {
+            op_target(&data[0..n], p0, p1, p2);
+        } else if op == 7 {
+            op_write(&data[0..n], p0, p1, p2, p3);
+        } else if op == 8 {
+            op_cors(&data[0..n], p0);
+        } else if op == 9 {
+            op_chunked_split(&data[0..n], p0, p1, p2, p3);
+        } else {
+            print_str("unknown");
+            println();
+        }
+    }
+    0
+}

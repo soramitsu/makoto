@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod initialization;
 mod snapshot;
+mod symbolic_models;
 
 /// Where an obligation is attributed (and how it is ordered, ch. 04 §1.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -44,11 +45,13 @@ pub(crate) struct State {
     pub cur: Vec<Option<Term>>,
     /// Logical variables in scope for bound occurrences (`assert forall`, pattern payloads).
     pub bound: BTreeMap<u32, Term>,
+    /// Calls known to have completed on every incoming path.
+    observations: Vec<symbolic_models::Observation>,
 }
 
 impl State {
     pub fn new(nlocals: usize) -> State {
-        State { binders: Vec::new(), facts: Vec::new(), cur: vec![None; nlocals], bound: BTreeMap::new() }
+        State { binders: Vec::new(), facts: Vec::new(), cur: vec![None; nlocals], bound: BTreeMap::new(), observations: vec![] }
     }
 
     pub fn fact(&mut self, term: Term, origin: impl Into<String>) {
@@ -80,6 +83,7 @@ pub(crate) struct Exec<'p> {
     pub entry: Vec<Option<Term>>,
     pub this: This,
     next_version: Vec<u32>,
+    models: Option<Box<symbolic_models::Expansion>>,
     pub drafts: Vec<Draft>,
     pub case_bindings: BTreeMap<u32, BTreeMap<usize, Term>>,
     /// [0.2] The loops being executed, innermost last (ch. 04 §9.7).
@@ -139,6 +143,7 @@ impl<'p> Exec<'p> {
             entry: vec![None; locals.len()],
             this,
             next_version: vec![0; locals.len()],
+            models: None,
             drafts: Vec::new(),
             case_bindings: BTreeMap::new(),
             loops: Vec::new(),
@@ -208,6 +213,11 @@ impl<'p> Exec<'p> {
 
     #[allow(clippy::too_many_arguments)]
     pub fn raise(&mut self, st: &State, key: Key, class: Class, span: Span, description: String, hint: Option<Hint>, claim: Term) {
+        // The ordinary execution of every callee raises its own obligations
+        // once, independently of any symbolic instances at callers.
+        if self.in_model() {
+            return;
+        }
         let span = match self.dispatch_span {
             Some(Some(at)) => at,
             _ => span,
@@ -1010,7 +1020,9 @@ impl<'p> Exec<'p> {
                 Ok(None)
             }
             StmtKind::Ghost(k) => {
-                self.ghost(&mut st, k, s.site, span)?;
+                if !self.in_model() {
+                    self.ghost(&mut st, k, s.site, span)?;
+                }
                 Ok(Some(st))
             }
             StmtKind::Break { depth } => {
@@ -1441,7 +1453,11 @@ impl<'p> Exec<'p> {
             let why = if Some(*l) == dst { format!("result of the call at s{site}") } else { format!("written back by the call at s{site}") };
             new_versions.insert(*l, self.alloc(st, *l, &why, span)?);
         }
-        // 5. Summary facts.
+        // 5. Summary facts. Capture the input snapshot and the same fresh
+        // outputs used by the ordinary in-out rule, before any write-back.
+        if self.models.is_some() {
+            self.apply_model(st, fid, &snap, cr.as_ref(), &cws);
+        }
         let origin = format!("s{site}: summary of `{}`", f.name);
         if let Some(cr) = &cr {
             self.wf_fact(st, &f.ret, &cr.var(), &origin, span)?;
@@ -1779,7 +1795,10 @@ impl<'p> Exec<'p> {
         binders.sort_by_key(|b| b.bv.id);
         // The edges of a loop exit join share the binders of the body before they diverge.
         binders.dedup_by_key(|b| b.bv.id);
-        let mut out = State { binders, facts: incoming.facts.clone(), cur: vec![None; incoming.cur.len()], bound: incoming.bound.clone() };
+        let mut out = State {
+            binders, facts: incoming.facts.clone(), cur: vec![None; incoming.cur.len()],
+            bound: incoming.bound.clone(), observations: incoming.observations.clone(),
+        };
         // 1. Initialization is intersected; join versions where incoming versions differ.
         let mut joins = Vec::new();
         for l in 0..incoming.cur.len() {
@@ -1801,7 +1820,12 @@ impl<'p> Exec<'p> {
         // 3. Facts learned in each arm after its entry test, guarded by it.
         for (c, mark, a) in &s {
             for h in &a.facts[*mark..] {
-                out.fact(imp(c.clone(), h.term.clone()), format!("{at}, guarded by its arm: {}", h.origin));
+                let origin = if h.origin == SYMBOLIC_MODEL {
+                    SYMBOLIC_MODEL.to_owned()
+                } else {
+                    format!("{at}, guarded by its arm: {}", h.origin)
+                };
+                out.fact(imp(c.clone(), h.term.clone()), origin);
             }
         }
         // 4. Guarded equations of the join versions.
@@ -2010,6 +2034,9 @@ impl<'p> Exec<'p> {
             Some(o) => Some(self.operand(st, o, span)?),
             None => None,
         };
+        if self.in_model() {
+            return self.model_return(st, v, span);
+        }
         let mut env = Env { cur: self.entry.clone(), old: self.entry.clone(), result: v.clone(), ..Env::default() };
         for prm in &f.params {
             if prm.mode == ParamMode::RefMut {

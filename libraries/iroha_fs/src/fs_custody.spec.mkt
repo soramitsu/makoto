@@ -1,0 +1,153 @@
+// Pure custody rules shared by the file operations of this package: portable child names,
+// exact absolute directory spellings, path joining, CRC-32 and the framing of the
+// append-only journal. Nothing here touches the file system.
+
+/// An invalid name, path, handle, bound or argument. Nothing was attempted.
+pub const E_INVALID: i64 = -5001;
+/// Custody was refused: not a regular file, more than one link, or a size or link count
+/// that the operation does not admit.
+pub const E_UNSAFE: i64 = -5002;
+/// A file's identity or metadata changed between two observations of one operation.
+pub const E_CHANGED: i64 = -5003;
+/// The data exceeds the caller's byte bound or buffer.
+pub const E_TOO_LARGE: i64 = -5004;
+/// A transfer made no progress, or a file ended before its observed size.
+pub const E_SHORT: i64 = -5005;
+/// The destination is published, but a later step failed (staging-name removal,
+/// directory sync or the final custody check). Reconcile before any retry.
+pub const E_VISIBLE: i64 = -5006;
+/// A journal header or record chain is inconsistent.
+pub const E_TORN: i64 = -5007;
+
+/// Longest child name in bytes.
+pub const MAX_NAME: usize = 255;
+/// Longest path in bytes. The host refuses a path of `PATH_MAX` (1024) bytes or more.
+pub const MAX_PATH: usize = 1023;
+/// Most components in an exact path, as in Rust `iroha_fs`.
+pub const MAX_COMPONENTS: usize = 128;
+/// Bytes before the payload of a journal record: length and CRC-32, both little-endian.
+pub const RECORD_HEADER: usize = 8;
+/// Largest journal record payload.
+pub const MAX_RECORD: usize = 16777216;
+/// Bytes of a journal segment header.
+pub const JOURNAL_HEADER: usize = 32;
+
+/// Every failure value of this package: a host code or a library refusal.
+pub spec fn fs_error(e: i64) -> bool {
+    (-4095 <= e && e <= -1) || (-5007 <= e && e <= -5001)
+}
+
+/// One path component: 1 to 255 bytes, no slash or NUL, and not `.` or `..`.
+pub spec fn single_component(s: Seq<u8>) -> bool {
+    1 <= s.len() && s.len() <= 255
+        && (forall |i in 0..s.len()| s[i] != 47 && s[i] != 0)
+        && !(s.len() == 1 && s[0] == 46)
+        && !(s.len() == 2 && s[0] == 46 && s[1] == 46)
+}
+
+/// The outcome of scanning journal records: how many complete records were found and
+/// where the valid prefix ends.
+#[derive(Copy)]
+pub struct RecordScan {
+    pub records: u64,
+    pub valid_end: usize,
+}
+
+/// A decoded journal segment header. `valid` is false for a missing, short, foreign or
+/// corrupt header, and then every other field is zero.
+#[derive(Copy)]
+pub struct JournalHeader {
+    pub valid: bool,
+    pub sequence: u32,
+    pub previous_end: u64,
+    pub previous_crc: u32,
+}
+
+/// A portable child name, as Rust `iroha_fs` admits on every host: one component of
+/// printable ASCII, without `\ : < > | " ? *`, not ending in `.` or space, and not a
+/// reserved Windows device stem (`CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`,
+/// `COM1`..`COM9`, `LPT1`..`LPT9`, any case). Non-ASCII names are refused (Rust admits
+/// UTF-8 names other than the superscript device names).
+pub fn valid_name(name: &[u8]) -> bool
+    ensures result ==> single_component(name@);
+
+/// An exact absolute directory spelling, as Rust `PrivateDirectory::open_exact` requires:
+/// `/` alone, or `/` followed by at most 128 portable names separated by single slashes,
+/// with no trailing slash, and at most `MAX_PATH` bytes in all.
+pub fn valid_exact_path(path: &[u8]) -> bool
+    ensures result ==> 1 <= path.len() && path.len() <= MAX_PATH && path[0] == 47
+    ensures result ==> forall |i in 0..path.len()| path[i] != 0;
+
+/// Write `dir/name` (or `/name` under the root) into the front of `out` and return its
+/// length. Returns zero, leaving `out` unchanged, for an invalid directory or name or when
+/// the result would not fit `out` or `MAX_PATH`.
+pub fn join_path(dir: &[u8], name: &[u8], out: &mut [u8]) -> usize
+    ensures result <= out.len()
+    ensures result <= MAX_PATH
+    ensures result == 0 ==> out@ == old(out)@;
+
+/// Continue a finalized CRC-32 (ISO-HDLC, as zlib and gzip) over `data[start..end]`.
+pub fn crc32_update(crc: u32, data: &[u8], start: usize, end: usize) -> u32
+    requires start <= end && end <= data.len()
+    ensures start == end ==> result == crc;
+
+/// The CRC-32 of `data`.
+pub fn crc32(data: &[u8]) -> u32
+    ensures data.len() == 0 ==> result == 0;
+
+/// Write the 8-byte header of a journal record carrying `payload`: the payload length and
+/// the CRC-32 of the length bytes followed by the payload, both little-endian. Refuses,
+/// leaving `out` unchanged, a payload above `MAX_RECORD` or an `out` shorter than 8.
+pub fn put_record_header(payload: &[u8], out: &mut [u8]) -> bool
+    ensures result <==> (payload.len() <= MAX_RECORD && out.len() >= RECORD_HEADER)
+    ensures !result ==> out@ == old(out)@;
+
+/// The end of the complete, checksummed record that starts at `at` and lies within
+/// `buf[..end]`, or zero when that record is torn: a short header, a length above
+/// `MAX_RECORD`, a short payload or a CRC mismatch.
+pub fn scan_record(buf: &[u8], at: usize, end: usize) -> usize
+    requires end <= buf.len()
+    ensures result == 0 || (at + RECORD_HEADER <= result && result <= end)
+    ensures at + RECORD_HEADER > end ==> result == 0;
+
+/// Count the complete records from `start` and stop at the first torn one. Bytes after the
+/// valid prefix are never interpreted.
+pub fn recover_records(buf: &[u8], start: usize, end: usize) -> RecordScan
+    requires start <= end && end <= buf.len()
+    ensures start <= result.valid_end && result.valid_end <= end
+    ensures end < start + RECORD_HEADER ==> result.valid_end == start && result.records == 0;
+
+/// Write a journal segment header: magic `IROHAFSJ`, version 1, the segment's sequence
+/// number (from 1), the valid length and CRC-32 of its predecessor (zero for the first
+/// segment), and the CRC-32 of the preceding 28 bytes. Refuses, leaving `out` unchanged, a
+/// zero sequence or an `out` shorter than 32.
+pub fn put_journal_header(sequence: u32, previous_end: u64, previous_crc: u32, out: &mut [u8]) -> bool
+    ensures result <==> (sequence >= 1 && out.len() >= JOURNAL_HEADER)
+    ensures !result ==> out@ == old(out)@;
+
+/// Decode the segment header at the start of `buf[..end]`.
+pub fn read_journal_header(buf: &[u8], end: usize) -> JournalHeader
+    requires end <= buf.len()
+    ensures result.valid ==> end >= JOURNAL_HEADER && result.sequence >= 1
+    ensures !result.valid ==> result.sequence == 0 && result.previous_end == 0 && result.previous_crc == 0;
+
+example valid_name([97, 46, 106]) admits true;
+example valid_name([97, 47, 98]) forbids true;
+example valid_exact_path([47, 116]) admits true;
+example valid_exact_path([116]) forbids true;
+example join_path([47], [97], [0, 0, 0] => [47, 97, 0]) admits 2;
+example join_path([47], [97], [0, 0, 0] => [47, 97, 0]) forbids 4;
+example crc32_update(7, [1], 0, 0) admits 7;
+example crc32_update(7, [1], 0, 0) forbids 8;
+example crc32([]) admits 0;
+example crc32([]) forbids 1;
+example put_record_header([], [0, 0] => [0, 0]) admits false;
+example put_record_header([], [0, 0] => [0, 0]) forbids true;
+example scan_record([0, 0, 0], 0, 3) admits 0;
+example scan_record([0, 0, 0], 0, 3) forbids 3;
+example recover_records([0, 0, 0], 0, 3) admits RecordScan { records: 0, valid_end: 0 };
+example recover_records([0, 0, 0], 0, 3) forbids RecordScan { records: 0, valid_end: 4 };
+example put_journal_header(0, 0, 0, [0, 0] => [0, 0]) admits false;
+example put_journal_header(0, 0, 0, [0, 0] => [0, 0]) forbids true;
+example read_journal_header([0, 0], 2) admits JournalHeader { valid: false, sequence: 0, previous_end: 0, previous_crc: 0 };
+example read_journal_header([0, 0], 2) forbids JournalHeader { valid: true, sequence: 0, previous_end: 0, previous_crc: 0 };

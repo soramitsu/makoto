@@ -1,0 +1,223 @@
+// ECDSA over NIST P-256 (secp256r1, prime256v1).
+//
+// Keys and signature scalars are fixed-width big-endian byte strings. Public keys are SEC1
+// encodings: 65 bytes `04 || x || y` or 33 bytes `02 || x` / `03 || x`. The identity and the
+// hybrid tags 06/07 are refused. Every failure is a `false` (or a zero length); an output
+// buffer is written only on success.
+//
+// The contracts state the encoding facts that the linear checker proves. The arithmetic
+// itself (field, scalar and point formulas) is checked against openssl and a Python
+// big-integer model by conformance/compare.py, not by these contracts.
+
+/// The shape of an accepted SEC1 public key encoding.
+pub spec fn sec1_shape(key: Seq<u8>) -> bool {
+    (key.len() == 65 && key[0] == 4) || (key.len() == 33 && (key[0] == 2 || key[0] == 3))
+}
+
+/// Reports whether `key` is a valid SEC1 encoding of a P-256 point other than the
+/// identity: the coordinates are below p and the point satisfies y^2 = x^3 - 3x + b.
+pub fn public_key_valid(key: &[u8]) -> bool
+    ensures result ==> sec1_shape(key@);
+
+/// Re-encodes a valid SEC1 public key (either form) as the 65-byte uncompressed form.
+/// An uncompressed input is copied unchanged.
+pub fn public_key_uncompressed(key: &[u8], out: &mut [u8; 65]) -> bool
+    ensures result ==> sec1_shape(key@) && out[0] == 4
+    ensures result && key.len() == 65 ==> out@ == key@
+    ensures !result ==> out == old(out);
+
+/// Re-encodes a valid SEC1 public key (either form) as the 33-byte compressed form.
+pub fn public_key_compressed(key: &[u8], out: &mut [u8; 33]) -> bool
+    ensures result ==> sec1_shape(key@) && (out[0] == 2 || out[0] == 3)
+    ensures !result ==> out == old(out);
+
+/// Imports raw 32-byte big-endian affine coordinates (a JWK `x` and `y`) as an
+/// uncompressed SEC1 key, refusing coordinates that are not below p or not on the curve.
+pub fn public_key_from_coordinates(x: &[u8; 32], y: &[u8; 32], out: &mut [u8; 65]) -> bool
+    ensures result ==> out[0] == 4
+    ensures result ==> forall |i in 0..32| out[1 + i] == x[i]
+    ensures result ==> forall |i in 0..32| out[33 + i] == y[i]
+    ensures !result ==> out == old(out);
+
+/// Reports whether a 32-byte big-endian secret scalar d satisfies 1 <= d < n.
+/// Constant time in the value of `secret`; the stack it used is overwritten before it
+/// returns (NOTES.md, "Secrets in memory").
+pub fn secret_key_valid(secret: &[u8; 32]) -> bool
+    ensures result ==> !(forall |i in 0..32| secret[i] == 0);
+
+/// Derives the uncompressed SEC1 public key d*G of a secret scalar 1 <= d < n.
+/// No branch or memory address depends on the secret (checked in the arm64 machine code,
+/// NOTES.md), and the stack it used is overwritten before it returns.
+pub fn public_key_from_secret(secret: &[u8; 32], out: &mut [u8; 65]) -> bool
+    ensures result ==> out[0] == 4
+    ensures result ==> !(forall |i in 0..32| secret[i] == 0)
+    ensures !result ==> out == old(out);
+
+/// ECDSA verification over a caller-computed 32-byte digest. Requires 1 <= r, s < n and
+/// accepts both s and n - s, like p256 0.13, ring and AWS-LC (WebAuthn, DPoP, JWS ES256).
+/// The key is any valid SEC1 encoding. Variable time: public inputs only.
+pub fn verify_prehashed(key: &[u8], digest: &[u8; 32], r: &[u8; 32], s: &[u8; 32]) -> bool
+    ensures result ==> sec1_shape(key@)
+    ensures result ==> !(forall |i in 0..32| r[i] == 0)
+    ensures result ==> !(forall |i in 0..32| s[i] == 0);
+
+/// As `verify_prehashed`, and also refuses s > (n - 1) / 2 (the low-S rule of BIP 62 and
+/// k256). No caller in niue-payments requires this; it is provided for protocols that do.
+pub fn verify_prehashed_low_s(key: &[u8], digest: &[u8; 32], r: &[u8; 32], s: &[u8; 32]) -> bool
+    ensures result ==> sec1_shape(key@)
+    ensures result ==> !(forall |i in 0..32| r[i] == 0)
+    ensures result ==> !(forall |i in 0..32| s[i] == 0)
+    ensures result ==> s[0] <= 127;
+
+/// `verify_prehashed` for a 64-byte `r || s` signature (JWS ES256, COSE).
+pub fn verify_prehashed_raw(key: &[u8], digest: &[u8; 32], signature: &[u8]) -> bool
+    ensures result ==> sec1_shape(key@) && signature.len() == 64;
+
+/// `verify_prehashed` for a strict ASN.1 DER `SEQUENCE { INTEGER r, INTEGER s }`
+/// signature (WebAuthn assertions, X.509), as accepted by `der_to_raw`.
+pub fn verify_prehashed_der(key: &[u8], digest: &[u8; 32], der: &[u8]) -> bool
+    ensures result ==> sec1_shape(key@)
+    ensures result ==> 8 <= der.len() && der.len() <= 72 && der[0] == 48;
+
+/// One INTEGER at d[p..] that ends by d[n] and that `der_to_raw` accepts: tag 2, a
+/// short-form length of 1 to 33 octets, a non-negative and minimal encoding (no leading
+/// zero octet unless the next octet has its top bit set) and at most 256 bits of value
+/// (33 octets only with a leading zero octet).
+pub spec fn strict_der_int(d: Seq<u8>, n: int, p: int) -> bool {
+    n <= d.len() && 0 <= p && p + 3 <= n && d[p] == 2 && 1 <= d[p + 1] && d[p + 1] <= 33
+        && p + 2 + d[p + 1] <= n && d[p + 2] < 128
+        && !(d[p + 1] > 1 && d[p + 2] == 0 && d[p + 3] < 128)
+        && (d[p + 1] == 33 ==> d[p + 2] == 0)
+}
+
+/// d[0..n] is a strict DER ECDSA signature: `30 len` with a short-form length covering
+/// the rest, then two `strict_der_int` INTEGERs, the second ending exactly at n.
+pub spec fn strict_der(d: Seq<u8>, n: int) -> bool {
+    8 <= n && n <= 72 && n <= d.len() && d[0] == 48 && d[1] + 2 == n
+        && strict_der_int(d, n, 2) && strict_der_int(d, n, 4 + d[3])
+        && 6 + d[3] + d[5 + d[3]] == n
+}
+
+/// Byte j of the 32-byte big-endian value whose minimal encoding is d[at..at + len]: the
+/// encoding right-aligned with zeros in front; a leading zero octet (len 33) drops out.
+pub spec fn int_byte(d: Seq<u8>, at: int, len: int, j: int) -> int
+    requires 0 <= at && 0 <= len && at + len <= d.len() && 0 <= j && j < 32
+{
+    if j + len >= 32 { d[at + len - 32 + j] as int } else { 0 }
+}
+
+/// Strict DER decoding of an ECDSA signature into fixed-width `r || s`. Accepts exactly
+/// the `strict_der` encodings: definite short-form lengths, two non-negative minimally
+/// encoded INTEGERs of at most 256 bits each and no trailing bytes; `out` then holds the
+/// two values right-aligned. Range checks against n are left to verification.
+pub fn der_to_raw(der: &[u8], out: &mut [u8; 64]) -> bool
+    ensures result ==> 8 <= der.len() && der.len() <= 72
+    ensures result ==> der[0] == 48 && der[1] + 2 == der.len()
+    ensures !result ==> out == old(out)
+    ensures result <==> strict_der(der@, der.len())
+    ensures result ==> forall |j in 0..32| out[j] == int_byte(der@, 4, der[3] as int, j)
+    ensures result ==> forall |j in 0..32|
+        out[32 + j] == int_byte(der@, 6 + der[3] as int, der[5 + der[3]] as int, j);
+
+/// Minimal DER encoding of a fixed-width `r || s` signature. Returns the encoded length,
+/// which is between 8 and 72; `out[0..result]` holds a `strict_der` encoding whose two
+/// INTEGERs have the values of `raw`, so `der_to_raw` of it returns `raw` (the lemma
+/// `der_round_trip`), and the rest of `out` is zero.
+pub fn raw_to_der(raw: &[u8; 64], out: &mut [u8; 72]) -> usize
+    ensures 8 <= result && result <= 72
+    ensures out[0] == 48 && out[1] + 2 == result
+    ensures strict_der(out@, result as int)
+    ensures forall |j in 0..32| int_byte(out@, 4, out[3] as int, j) == raw[j]
+    ensures forall |j in 0..32|
+        int_byte(out@, 6 + out[3] as int, out[5 + out[3]] as int, j) == raw[32 + j]
+    ensures forall |k in result..72| out[k] == 0;
+
+/// ECDSA signing over a 32-byte digest with a caller-supplied nonce k. Fails unless
+/// 1 <= secret, k < n, and in the negligible cases r = 0 or s = 0. The output is `r || s`
+/// without low-S normalisation (as p256 0.13 signs). A k that is reused, biased or
+/// predictable discloses the secret key: prefer `sign_prehashed_rfc6979`.
+pub fn sign_prehashed(secret: &[u8; 32], digest: &[u8; 32], k: &[u8; 32], out: &mut [u8; 64]) -> bool
+    ensures result ==> !(forall |i in 0..32| secret[i] == 0)
+    ensures result ==> !(forall |i in 0..32| k[i] == 0)
+    ensures !result ==> out == old(out);
+
+/// The deterministic nonce that p256 0.13 (rfc6979 0.4.0) derives for `secret` and
+/// `digest`: RFC 6979 section 3.2 with HMAC-SHA-256 (qlen = hlen = 256, no additional
+/// data), except that the digest bytes enter the HMAC as given, not reduced modulo n. The
+/// two differ only for a digest >= n (NOTES.md). Fails for an invalid secret.
+pub fn rfc6979_nonce(secret: &[u8; 32], digest: &[u8; 32], out: &mut [u8; 32]) -> bool
+    ensures result ==> !(forall |i in 0..32| secret[i] == 0)
+    ensures result ==> !(forall |i in 0..32| out[i] == 0)
+    ensures !result ==> out == old(out);
+
+/// ECDSA signing over a 32-byte digest with the `rfc6979_nonce` nonce: the same signature
+/// that p256 0.13 `SigningKey::sign_prehash` produces, for every digest.
+pub fn sign_prehashed_rfc6979(secret: &[u8; 32], digest: &[u8; 32], out: &mut [u8; 64]) -> bool
+    ensures result ==> !(forall |i in 0..32| secret[i] == 0)
+    ensures !result ==> out == old(out);
+
+/// ECDSA-SHA-256 verification of `message` (the ES256 and WebAuthn rule), accepting high S.
+pub fn verify_sha256(key: &[u8], message: &[u8], r: &[u8; 32], s: &[u8; 32]) -> bool
+    ensures result ==> sec1_shape(key@)
+    ensures result ==> !(forall |i in 0..32| r[i] == 0)
+    ensures result ==> !(forall |i in 0..32| s[i] == 0);
+
+/// Deterministic ECDSA-SHA-256 signature of `message`: p256 0.13 `SigningKey::sign`.
+pub fn sign_sha256(secret: &[u8; 32], message: &[u8], out: &mut [u8; 64]) -> bool
+    ensures result ==> !(forall |i in 0..32| secret[i] == 0)
+    ensures !result ==> out == old(out);
+
+example public_key_valid([0u8; 65]) == false;
+example public_key_valid([4u8; 3]) != true;
+
+example public_key_uncompressed([0u8; 65], [0u8; 65] => [0u8; 65]) == false;
+example public_key_uncompressed([4u8; 3], [0u8; 65] => [4u8; 65]) != true;
+
+example public_key_compressed([0u8; 33], [0u8; 33] => [0u8; 33]) == false;
+example public_key_compressed([2u8; 3], [0u8; 33] => [2u8; 33]) != true;
+
+example public_key_from_coordinates([0u8; 32], [0u8; 32], [0u8; 65] => [0u8; 65]) == false;
+example public_key_from_coordinates([0u8; 32], [0u8; 32], [0u8; 65] => [0u8; 65]) != true;
+
+example secret_key_valid([0u8; 32]) == false;
+example secret_key_valid([0u8; 32]) != true;
+
+example public_key_from_secret([0u8; 32], [0u8; 65] => [0u8; 65]) == false;
+example public_key_from_secret([0u8; 32], [0u8; 65] => [4u8; 65]) != true;
+
+example verify_prehashed([4u8; 65], [0u8; 32], [1u8; 32], [1u8; 32]) == false;
+example verify_prehashed([4u8; 65], [0u8; 32], [0u8; 32], [1u8; 32]) != true;
+
+example verify_prehashed_low_s([4u8; 65], [0u8; 32], [1u8; 32], [1u8; 32]) == false;
+example verify_prehashed_low_s([4u8; 65], [0u8; 32], [1u8; 32], [255u8; 32]) != true;
+
+example verify_prehashed_raw([4u8; 65], [0u8; 32], [1u8; 64]) == false;
+example verify_prehashed_raw([4u8; 65], [0u8; 32], [1u8; 63]) != true;
+
+example verify_prehashed_der([4u8; 65], [0u8; 32], [48u8; 8]) == false;
+example verify_prehashed_der([4u8; 65], [0u8; 32], [48u8; 7]) != true;
+
+example der_to_raw([48u8, 6, 2, 1, 1, 2, 1, 1], [0u8; 64] => [0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]) == true;
+example der_to_raw([49u8, 6, 2, 1, 1, 2, 1, 1], [0u8; 64] => [1u8; 64]) != true;
+
+example raw_to_der([0u8; 64], [0u8; 72] => [48u8, 6, 2, 1, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) == 8;
+example raw_to_der([0u8; 64], [0u8; 72] => [0u8; 72]) != 8;
+
+example sign_prehashed([0u8; 32], [0u8; 32], [1u8; 32], [0u8; 64] => [0u8; 64]) == false;
+example sign_prehashed([0u8; 32], [0u8; 32], [1u8; 32], [0u8; 64] => [1u8; 64]) != true;
+
+example rfc6979_nonce([0u8; 32], [0u8; 32], [0u8; 32] => [0u8; 32]) == false;
+example rfc6979_nonce([0u8; 32], [0u8; 32], [0u8; 32] => [1u8; 32]) != true;
+
+example sign_prehashed_rfc6979([0u8; 32], [0u8; 32], [0u8; 64] => [0u8; 64]) == false;
+example sign_prehashed_rfc6979([0u8; 32], [0u8; 32], [0u8; 64] => [1u8; 64]) != true;
+
+example verify_sha256([4u8; 65], [97u8; 3], [1u8; 32], [1u8; 32]) == false;
+example verify_sha256([4u8; 65], [97u8; 3], [0u8; 32], [1u8; 32]) != true;
+
+example sign_sha256([0u8; 32], [97u8; 3], [0u8; 64] => [0u8; 64]) == false;
+example sign_sha256([0u8; 32], [97u8; 3], [0u8; 64] => [1u8; 64]) != true;
+
+example der_to_raw([48u8, 6, 2, 1, 1, 2, 1, 1], [0u8; 64] => [0u8; 64]) != false;
+example der_to_raw([48u8, 7, 2, 2, 0, 1, 2, 1, 1], [7u8; 64] => [7u8; 64]) == false;
+example raw_to_der([0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], [9u8; 72] => [48u8, 6, 2, 1, 1, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) == 8;

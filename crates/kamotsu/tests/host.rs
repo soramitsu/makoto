@@ -48,6 +48,11 @@ fn native_qualifications_never_pass_without_their_prerequisites() {
         "a_byte_wipe_release_runs_and_verifies",
         "file_handles_bounds_and_durable_links",
         "file_snapshot_agrees_with_descriptor_metadata_and_preserves_failed_outputs",
+        "services_host_additions_run_natively_on_real_files",
+        "a_loop_left_only_by_return_builds_and_runs",
+        "sanitizers_run_every_harnessed_case_before_refusing_a_skipped_one",
+        "a_constant_extends_a_vector_natively",
+        "wide_integer_examples_run_natively_and_agree",
     ]);
     common::assert_qualifications(
         &["tls13_alpn_leaf_and_failure_closes_socket", "silent_tls_peer_obeys_deadline"],
@@ -462,13 +467,10 @@ fn main() -> u8 uses io {
         } else {
             rc = os_tls_verified(fd, &host, 9, &protocol, 1);
         }
-        if alpn[0] == 110 || alpn[0] == 117 {
-            if rc >= 0 { return 3; }
-        } else {
-            if rc != 0 { return 4; }
-            let closed = os_close(fd);
-            assert closed == 0;
-        }
+        // D-211: the test certificate is in no store `os_tls_verified` reads (one fixed
+        // file compiled into libcrypto), whatever SSL_CERT_FILE or SSL_CERT_DIR name, so
+        // every mode is refused; a refusal closes the socket.
+        if rc >= 0 { return 3; }
         return 0;
     }
     let upgrade = os_tls_connect(fd, &host, 9, &alpn, 1);
@@ -553,6 +555,9 @@ fn main() -> u8 uses io {
         .arg("y")
         .output()
         .unwrap();
+    // `os_tls_verified` never trusts what the environment names (D-211): by IP address and
+    // by DNS name with SSL_CERT_FILE naming the server's own certificate, a wrong name, and
+    // no environment at all, each is refused.
     for mode in ["v", "d", "n", "u"] {
         let mut verified = Command::new(cmd.get_program());
         verified.current_dir(dir.path()).arg(mode);
@@ -560,14 +565,15 @@ fn main() -> u8 uses io {
             verified.env("SSL_CERT_FILE", dir.path().join("crt"));
         }
         let output = verified.output().unwrap();
-        assert!(output.status.success(), "verified TLS mode {mode}: {output:?}");
+        assert!(output.status.success(), "verified TLS mode {mode} must be refused: {output:?}");
     }
     // The certificate the first, unverified handshake wrote, before the runs below
     // replace the file.
     let peer = fs::read(dir.path().join("d"));
     // The host runtime loads no OpenSSL configuration file (D-159). A configuration that
     // would leave the client without algorithms, or with a ciphersuite the server does
-    // not offer, changes neither a verified nor an unverified handshake.
+    // not offer, does not change an unverified handshake (mode `x`); the verified mode
+    // `v` stays refused (D-211), so since D-211 only mode `x` tests D-159 here.
     for configuration in [null_provider_configuration(&dir), ciphersuite_configuration(&dir)] {
         for mode in ["v", "x"] {
             // Mode `x` creates the file it writes the peer's certificate to.
@@ -580,16 +586,15 @@ fn main() -> u8 uses io {
         }
         assert_eq!(fs::read(dir.path().join("d")).unwrap(), want, "under {}", configuration.display());
     }
-    // The trust store of `os_tls_verified` is OpenSSL's default one (D-160): the file
-    // `SSL_CERT_FILE` names, and the hashed directories `SSL_CERT_DIR` names. Here the
-    // test certificate is trusted through a directory alone.
+    // Nor through a hashed directory that `SSL_CERT_DIR` names (D-211; before it, D-160
+    // trusted this directory).
     let hash = String::from_utf8(openssl(&dir, &["x509", "-in", "crt", "-noout", "-subject_hash"])).unwrap();
     fs::create_dir(dir.path().join("roots")).unwrap();
     fs::copy(dir.path().join("crt"), dir.path().join("roots").join(format!("{}.0", hash.trim()))).unwrap();
     let mut directory = Command::new(cmd.get_program());
     directory.current_dir(dir.path()).arg("v").env("SSL_CERT_DIR", dir.path().join("roots"));
     let output = directory.output().unwrap();
-    assert!(output.status.success(), "verified TLS with a trusted directory: {output:?}");
+    assert!(output.status.success(), "verified TLS must ignore SSL_CERT_DIR: {output:?}");
     let mut server = server;
     let _ = server.kill();
     let _ = server.wait();
@@ -867,4 +872,734 @@ fn proof_enumeration_refuses_file_snapshot_before_interpretation() {
     assert_eq!(run.code, 1, "{}", run.summary());
     assert!(run.has_error("U0006"), "{}", run.summary());
     assert!(run.summary().contains("external host operations: os_file_snapshot"), "{}", run.summary());
+}
+
+// ---- D-206: process hardening, symlink-free opens, file mode and owner ----------------------
+
+/// The example package of kotowari/DECISIONS.md D-206, copied into a scratch directory.
+fn host_additions() -> Dir {
+    let dir = Dir::new("host-additions");
+    common::copy_package(&common::repo().join("examples/0.2/host_additions"), dir.path());
+    dir
+}
+
+/// A 0.2 package with the strict services manifest, the given grants and policy.
+fn services_package(source: &str, grants: &[&str], allow_partial: bool) -> Dir {
+    let dir = Dir::new("services-host");
+    fs::create_dir(dir.path().join("src")).unwrap();
+    let mut manifest = String::from(
+        "[package]\nname = \"host\"\nversion = \"0.1.0\"\nedition = \"2027\"\n[toolchain]\nmakoto = \"0.2.0\"\nproof_profile = \"makoto-linear/4\"\n[verification]\nmemory_safety = \"required\"\narithmetic_safety = \"required\"\nfunctional_correctness = \"required\"\nconcurrency_safety = \"required\"\nverified_dependencies = true\nverified_codegen = false\nallow_unproven_assumptions = false\n[capabilities]\n",
+    );
+    for grant in grants {
+        manifest.push_str(&format!("{grant} = true\n"));
+    }
+    fs::write(dir.path().join("Kamotsu.toml"), manifest).unwrap();
+    let mut policy = format!("[capabilities]\nallow = {grants:?}\n");
+    if allow_partial {
+        policy.push_str("[policy]\nallow_partial = true\n");
+    }
+    fs::write(dir.path().join("Kotowari.toml"), policy).unwrap();
+    fs::write(dir.path().join("src/main.mkt"), source).unwrap();
+    dir
+}
+
+#[test]
+fn services_host_additions_check_and_promise_no_success() {
+    // The example calls every addition; every obligation closes under the strict policy.
+    let example = host_additions();
+    let checked = kamotsu_without_lean(example.path(), &["check"]);
+    assert_eq!(checked.code, 0, "{}", checked.summary());
+
+    // H2 and H5: the contracts give a range, never success or a value of the world.
+    for (claim, effects) in [
+        ("let r = os_harden_process(); assert r == 0;", &["env"][..]),
+        ("let mut b: [u8; 64] = [0u8; 64]; let r = os_file_stat(3, &mut b); assert r == 64;", &["fs"]),
+        ("let mut b: [u8; 64] = [0u8; 64]; let r = os_file_stat(3, &mut b); assert r < 0 || b[0] == 0;", &["fs"]),
+        ("let r = os_open(b\"/etc\", 4, 7); assert r >= 1;", &["fs"]),
+    ] {
+        let source = format!("fn main() uses {} {{ {claim} }}", effects.join(", "));
+        let open = services_package(&source, effects, false);
+        let refused = kamotsu_without_lean(open.path(), &["check"]);
+        assert_eq!(refused.code, 1, "{claim}: {}", refused.summary());
+        assert!(refused.has_error("K0201"), "{claim}: {}", refused.summary());
+    }
+    // What the contracts do give: the range, and a window of exactly 64 bytes.
+    let source = "fn main() uses env, fs {
+    let r = os_harden_process();
+    assert r == 0 || (-4095 <= r && r <= -1);
+    let mut b: [u8; 80] = [7u8; 80];
+    let s = os_file_stat(3, &mut b);
+    assert s == 64 || s < 0;
+    assert b[64] == 7 && b[79] == 7;
+    let o = os_open(b\"/etc\", 4, 6);
+    assert o >= 1 || o < 0;
+}";
+    let kept = services_package(source, &["env", "fs"], false);
+    let checked = kamotsu_without_lean(kept.path(), &["check"]);
+    assert_eq!(checked.code, 0, "{}", checked.summary());
+
+    // Each charges its effect: hardening `env`, the stat `fs`.
+    let denied = services_package("fn main() uses fs { let r = os_harden_process(); }", &["fs"], false);
+    let refused = kamotsu_without_lean(denied.path(), &["check"]);
+    assert!(refused.messages_of("E0700").iter().any(|m| m.contains("`env`")), "{}", refused.summary());
+    let denied = services_package("fn main() uses env { let mut b: [u8; 64] = [0u8; 64]; let r = os_file_stat(1, &mut b); }", &["env"], false);
+    let refused = kamotsu_without_lean(denied.path(), &["check"]);
+    assert!(refused.messages_of("E0700").iter().any(|m| m.contains("`fs`")), "{}", refused.summary());
+
+    // They are 0.2 operations: a 0.1 package does not see them.
+    let legacy = package("fn main() uses io { let r = os_harden_process(); }");
+    let refused = kamotsu(legacy.path(), &["check"]);
+    assert_eq!(refused.code, 1, "{}", refused.summary());
+}
+
+#[test]
+fn the_tls_server_without_client_auth_is_a_net_operation_that_promises_no_success() {
+    // D-210: `os_tls_server_no_client_auth` has the status range of `os_tls_server`.
+    let call = "let h: i64 = 3; let c: [u8; 1] = [99u8; 1]; let r = os_tls_server_no_client_auth(h, &c[0..1], &c[0..1], &c[0..0], 0);";
+    let kept = services_package(
+        &format!("fn main() uses net {{ {call} assert r == 0 || (-4095 <= r && r <= -1); }}"),
+        &["net"],
+        false,
+    );
+    let checked = kamotsu_without_lean(kept.path(), &["check"]);
+    assert_eq!(checked.code, 0, "{}", checked.summary());
+    let claimed = services_package(&format!("fn main() uses net {{ {call} assert r == 0; }}"), &["net"], false);
+    let refused = kamotsu_without_lean(claimed.path(), &["check"]);
+    assert_eq!(refused.code, 1, "{}", refused.summary());
+    assert!(refused.has_error("K0201"), "{}", refused.summary());
+    // It charges `net`, and a 0.1 package does not see it.
+    let denied = services_package(&format!("fn main() uses fs {{ {call} }}"), &["fs"], false);
+    let refused = kamotsu_without_lean(denied.path(), &["check"]);
+    assert!(refused.messages_of("E0700").iter().any(|m| m.contains("`net`")), "{}", refused.summary());
+    let legacy = package(&format!("fn main() uses io {{ {call} }}"));
+    let refused = kamotsu(legacy.path(), &["check"]);
+    assert_eq!(refused.code, 1, "{}", refused.summary());
+}
+
+#[test]
+fn tcp_nodelay_is_a_net_operation_that_promises_no_success() {
+    // D-213: `os_tcp_nodelay` returns 0 or a negative status; nothing promises 0.
+    let call = "let h: i64 = 3; let r = os_tcp_nodelay(h, 1);";
+    let kept = services_package(
+        &format!("fn main() uses net {{ {call} assert r == 0 || (-4095 <= r && r <= -1); }}"),
+        &["net"],
+        false,
+    );
+    let checked = kamotsu_without_lean(kept.path(), &["check"]);
+    assert_eq!(checked.code, 0, "{}", checked.summary());
+    let claimed = services_package(&format!("fn main() uses net {{ {call} assert r == 0; }}"), &["net"], false);
+    let refused = kamotsu_without_lean(claimed.path(), &["check"]);
+    assert_eq!(refused.code, 1, "{}", refused.summary());
+    assert!(refused.has_error("K0201"), "{}", refused.summary());
+    // It charges `net`, and a 0.1 package does not see it.
+    let denied = services_package(&format!("fn main() uses fs {{ {call} }}"), &["fs"], false);
+    let refused = kamotsu_without_lean(denied.path(), &["check"]);
+    assert!(refused.messages_of("E0700").iter().any(|m| m.contains("`net`")), "{}", refused.summary());
+    let legacy = package(&format!("fn main() uses io {{ {call} }}"));
+    let refused = kamotsu(legacy.path(), &["check"]);
+    assert_eq!(refused.code, 1, "{}", refused.summary());
+}
+
+#[test]
+fn unix_connect_and_path_stat_promise_no_success() {
+    // D-214: `os_unix_connect` gives a handle or a negative status, `os_path_stat` 64 or a
+    // negative status; nothing promises success.
+    let call = "let r = os_unix_connect(b\"/run/w.sock\", 11, 1000);";
+    let kept = services_package(
+        &format!("fn main() uses net {{ {call} assert r >= 1 || (-4095 <= r && r <= -1); }}"),
+        &["net"],
+        false,
+    );
+    let checked = kamotsu_without_lean(kept.path(), &["check"]);
+    assert_eq!(checked.code, 0, "{}", checked.summary());
+    let claimed = services_package(&format!("fn main() uses net {{ {call} assert r >= 1; }}"), &["net"], false);
+    let refused = kamotsu_without_lean(claimed.path(), &["check"]);
+    assert_eq!(refused.code, 1, "{}", refused.summary());
+    assert!(refused.has_error("K0201"), "{}", refused.summary());
+    let stat = "let mut b: [u8; 64] = [0u8; 64]; let r = os_path_stat(b\"/run/w.sock\", 11, &mut b);";
+    let kept = services_package(
+        &format!("fn main() uses fs {{ {stat} assert r == 64 || (-4095 <= r && r <= -1); }}"),
+        &["fs"],
+        false,
+    );
+    let checked = kamotsu_without_lean(kept.path(), &["check"]);
+    assert_eq!(checked.code, 0, "{}", checked.summary());
+    let claimed = services_package(&format!("fn main() uses fs {{ {stat} assert r == 64; }}"), &["fs"], false);
+    let refused = kamotsu_without_lean(claimed.path(), &["check"]);
+    assert!(refused.has_error("K0201"), "{}", refused.summary());
+    // Connecting charges `net` and the stat `fs`; a 0.1 package sees neither.
+    let denied = services_package(&format!("fn main() uses fs {{ {call} }}"), &["fs"], false);
+    let refused = kamotsu_without_lean(denied.path(), &["check"]);
+    assert!(refused.messages_of("E0700").iter().any(|m| m.contains("`net`")), "{}", refused.summary());
+    let denied = services_package(&format!("fn main() uses net {{ {stat} }}"), &["net"], false);
+    let refused = kamotsu_without_lean(denied.path(), &["check"]);
+    assert!(refused.messages_of("E0700").iter().any(|m| m.contains("`fs`")), "{}", refused.summary());
+    for legacy in [format!("fn main() uses io {{ {call} }}"), format!("fn main() uses io {{ {stat} }}")] {
+        let legacy = package(&legacy);
+        let refused = kamotsu(legacy.path(), &["check"]);
+        assert_eq!(refused.code, 1, "{}", refused.summary());
+    }
+}
+
+#[test]
+fn signal_wait_reports_only_the_three_stop_signals() {
+    // D-215: `os_signal_wait` gives 2, 3, 15 or a negative status; nothing promises a
+    // signal, and no other number is possible.
+    let call = "let r = os_signal_wait(1000);";
+    let kept = services_package(
+        &format!("fn main() uses env {{ {call} assert r == 2 || r == 3 || r == 15 || (-4095 <= r && r <= -1); assert r != 9; }}"),
+        &["env"],
+        false,
+    );
+    let checked = kamotsu_without_lean(kept.path(), &["check"]);
+    assert_eq!(checked.code, 0, "{}", checked.summary());
+    for claim in ["r == 15", "r >= 2", "r < 0"] {
+        let claimed = services_package(&format!("fn main() uses env {{ {call} assert {claim}; }}"), &["env"], false);
+        let refused = kamotsu_without_lean(claimed.path(), &["check"]);
+        assert_eq!(refused.code, 1, "{claim}: {}", refused.summary());
+        assert!(refused.has_error("K0201"), "{claim}: {}", refused.summary());
+    }
+    // It charges `env`, and a 0.1 package does not see it.
+    let denied = services_package(&format!("fn main() uses net {{ {call} }}"), &["net"], false);
+    let refused = kamotsu_without_lean(denied.path(), &["check"]);
+    assert!(refused.messages_of("E0700").iter().any(|m| m.contains("`env`")), "{}", refused.summary());
+    let legacy = package(&format!("fn main() uses io {{ {call} }}"));
+    let refused = kamotsu(legacy.path(), &["check"]);
+    assert_eq!(refused.code, 1, "{}", refused.summary());
+}
+
+#[test]
+fn the_interpreter_refuses_the_host_additions() {
+    for (call, effect, name) in [
+        ("let r = os_harden_process();", "env", "os_harden_process"),
+        ("let r = os_signal_wait(0);", "env", "os_signal_wait"),
+        ("let r = os_tcp_nodelay(3, 1);", "net", "os_tcp_nodelay"),
+        ("let r = os_unix_connect(b\"/run/w.sock\", 11, 1000);", "net", "os_unix_connect"),
+        ("let mut b: [u8; 64] = [0u8; 64]; let r = os_path_stat(b\"/run/w.sock\", 11, &mut b);", "fs", "os_path_stat"),
+        ("let mut b: [u8; 64] = [0u8; 64]; let r = os_file_stat(1, &mut b);", "fs", "os_file_stat"),
+        ("let r = os_open(b\"/etc\", 4, 7);", "fs", "os_open"),
+    ] {
+        let source = format!("fn main() {{}}\n#[test]\nfn calls() uses {effect} {{ {call} }}\n");
+        let dir = services_package(&source, &[effect], false);
+        let checked = kamotsu_without_lean(dir.path(), &["check"]);
+        assert_eq!(checked.code, 0, "{}", checked.summary());
+        let run = kamotsu_without_lean(dir.path(), &["test"]);
+        assert_eq!(run.code, 1, "{}", run.summary());
+        let refusal = format!("{name} requires checked native execution");
+        assert!(run.messages_of("K0507").iter().any(|m| m.contains(&refusal)), "{}", run.summary());
+    }
+}
+
+/// One line of the example's output for argument `index` and open mode `mode`.
+struct Probe {
+    open: i64,
+    stat: Option<(i64, Vec<u64>)>,
+}
+
+fn probes(stdout: &str) -> std::collections::BTreeMap<(usize, u8), Probe> {
+    let mut out = std::collections::BTreeMap::new();
+    for line in stdout.lines().filter(|l| l.starts_with(|c: char| c.is_ascii_digit())) {
+        let f: Vec<i64> = line.split(' ').map(|w| w.parse().unwrap()).collect();
+        let stat = (f.len() > 3).then(|| {
+            let bytes: Vec<u8> = f[4..].iter().map(|&b| b as u8).collect();
+            let words = bytes.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+            (f[3], words)
+        });
+        out.insert((f[0] as usize, f[1] as u8), Probe { open: f[2], stat });
+    }
+    out
+}
+
+/// An errno value as this host numbers it (`-errno` is the status).
+/// D-215: a built program that waits for stop signals receives them from another process,
+/// sent by PID: SIGTERM starts its graceful path, which runs out or is forced by a second
+/// signal; SIGINT and SIGQUIT stop it at once (examples/0.2/stop_signal).
+#[test]
+#[ignore = "requires the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
+fn stop_signals_reach_a_waiting_program_by_pid() {
+    use std::io::{BufRead, BufReader};
+
+    enum Step {
+        Send(&'static str),
+        Expect(&'static str),
+    }
+    use Step::*;
+    require_native_tools();
+    let dir = Dir::new("stop-signal");
+    common::copy_package(&common::repo().join("examples/0.2/stop_signal"), dir.path());
+    let built = kamotsu_without_lean(dir.path(), &["build"]);
+    assert_eq!(built.code, 0, "{}", built.summary());
+    // The release build also checks the linked imports (`sigaction`, `pipe`, ...: C0713).
+    let release = kamotsu_without_lean(dir.path(), &["build", "--release", "--unreviewed"]);
+    assert_eq!(release.code, 0, "{}", release.summary());
+    let ready = format!("ready {}", -errno(60, 110)); // -ETIMEDOUT: installed, nothing yet
+    for (profile, steps) in ["debug", "release"].into_iter().flat_map(|profile| [
+        &[Send("TERM"), Expect("signal 15"), Expect("drained")][..],
+        &[Send("TERM"), Expect("signal 15"), Send("INT"), Expect("forced 2")][..],
+        &[Send("INT"), Expect("signal 2")][..],
+        &[Send("QUIT"), Expect("signal 3")][..],
+    ].map(|steps| (profile, steps))) {
+        let exe = dir.path().join("target").join(profile).join("stop_signal");
+        let mut child = Command::new(&exe).stdout(Stdio::piped()).spawn().unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        assert_eq!(lines.next().unwrap().unwrap(), ready);
+        for step in steps {
+            match step {
+                Send(sig) => {
+                    let pid = child.id().to_string();
+                    assert!(Command::new("kill").arg(format!("-{sig}")).arg(&pid).status().unwrap().success());
+                }
+                Expect(line) => assert_eq!(lines.next().unwrap().unwrap(), *line),
+            }
+        }
+        assert!(lines.next().is_none());
+        let status = child.wait().unwrap();
+        assert_eq!(status.code(), Some(0), "{status:?}");
+    }
+}
+
+fn errno(macos: i64, linux: i64) -> i64 {
+    if cfg!(target_os = "macos") { macos } else { linux }
+}
+
+fn id(flag: &str) -> u64 {
+    let out = Command::new("id").arg(flag).output().unwrap();
+    String::from_utf8(out.stdout).unwrap().trim().parse().unwrap()
+}
+
+#[test]
+#[ignore = "requires the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
+fn services_host_additions_run_natively_on_real_files() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    require_native_tools();
+    let pkg = host_additions();
+    let built = kamotsu_without_lean(pkg.path(), &["build"]);
+    assert_eq!(built.code, 0, "{}", built.summary());
+    // A release build checks the linked imports against the recipe's list (C0713): the
+    // calls added for the services import `openat`, `fstatat`, `getegid`, `strchr` and
+    // `strrchr`.
+    let release = kamotsu_without_lean(pkg.path(), &["build", "--release", "--unreviewed"]);
+    assert_eq!(release.code, 0, "{}", release.summary());
+    let root = fs::canonicalize(pkg.path()).unwrap().join("fixtures");
+    fs::create_dir(&root).unwrap();
+    let file = |name: &str, mode: u32| {
+        let p = root.join(name);
+        fs::write(&p, b"private").unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(mode)).unwrap();
+        p
+    };
+    let f600 = file("key-0600", 0o600);
+    let f400 = file("key-0400", 0o400);
+    let f640 = file("key-0640", 0o640);
+    let d700 = root.join("vault");
+    fs::create_dir(&d700).unwrap();
+    fs::set_permissions(&d700, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(d700.join("inner"), b"inner").unwrap();
+    std::os::unix::fs::symlink(&f600, root.join("final-link")).unwrap();
+    std::os::unix::fs::symlink(&d700, root.join("dir-link")).unwrap();
+    let fifo = root.join("fifo");
+    assert!(Command::new("mkfifo").arg("-m").arg("600").arg(&fifo).status().unwrap().success());
+    // D-214: a listening socket, made owner-only, in a short directory (sun_path holds 104
+    // bytes on macOS).
+    let short = fs::canonicalize("/tmp").unwrap().join(format!("mk-host-additions-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&short);
+    fs::create_dir(&short).unwrap();
+    let socket = short.join("w.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+    let text = |p: &Path| p.to_str().unwrap().to_string();
+    let args = [
+        text(&f600),                                   // 1
+        text(&f400),                                   // 2
+        text(&f640),                                   // 3
+        text(&d700),                                   // 4
+        text(&root.join("final-link")),                // 5: a link as the last component
+        text(&root.join("dir-link/inner")),            // 6: a link as a middle component
+        text(&fifo),                                   // 7
+        text(&root.join("missing")),                   // 8
+        format!("{}/./key-0600", root.display()),      // 9: not canonical
+        "fixtures/key-0600".to_string(),               // 10: relative
+        text(&f600.join("x")),                         // 11: a file as a middle component
+        text(&root.join("dir-link")),                  // 12: a link to a directory, last
+        text(&socket),                                 // 13: a listening Unix socket (D-214)
+    ];
+    let out = Command::new(pkg.path().join("target/debug/host_additions")).args(&args).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let got = probes(&stdout);
+    let (eloop, enotdir, einval, enoent) = (-errno(62, 40), -errno(20, 20), -errno(22, 22), -errno(2, 2));
+    let (euid, egid) = (id("-u"), id("-g"));
+    // Exact modes, owner and identity, through a handle opened with no link followed.
+    for (index, path, mode, kind) in [(1, &f600, 0o600, 0o100000), (2, &f400, 0o400, 0o100000), (3, &f640, 0o640, 0o100000), (4, &d700, 0o700, 0o040000)] {
+        let wanted = if kind == 0o040000 { 7 } else { 6 };
+        let p = &got[&(index, wanted)];
+        assert!(p.open >= 1, "{index}: {}", p.open);
+        let (status, w) = p.stat.as_ref().unwrap();
+        assert_eq!(*status, 64);
+        let m = fs::symlink_metadata(path).unwrap();
+        assert_eq!(w[0], m.mode() as u64, "{index}: mode");
+        assert_eq!(w[0] & 0o7777, mode, "{index}: permission bits");
+        assert_eq!(w[0] & 0o170000, kind, "{index}: type");
+        assert_eq!((w[1], w[2]), (m.uid() as u64, m.gid() as u64), "{index}: owner");
+        assert_eq!((w[3], w[4]), (euid, egid), "{index}: effective ids");
+        assert_eq!((w[5], w[6], w[7]), (m.dev(), m.ino(), m.nlink()), "{index}: identity");
+        let other = &got[&(index, 13 - wanted)];
+        assert_eq!(other.open, if kind == 0o040000 { einval } else { enotdir }, "{index}: other mode");
+    }
+    for (index, six, seven) in [
+        (5, eloop, eloop),
+        (6, eloop, eloop),
+        (7, einval, enotdir), // a FIFO: refused, not waited on
+        (8, enoent, enoent),
+        (9, einval, einval),
+        (10, einval, einval),
+        (11, enotdir, enotdir),
+        (12, eloop, eloop),
+    ] {
+        assert_eq!((got[&(index, 6)].open, got[&(index, 7)].open), (six, seven), "argument {index}\n{stdout}");
+    }
+    // Process hardening: Linux only; elsewhere -ENOTSUP and no change.
+    let harden = stdout.lines().find_map(|l| l.strip_prefix("harden ")).unwrap();
+    assert_eq!(harden, if cfg!(target_os = "linux") { "0".to_string() } else { format!("{}", -errno(45, 95)) });
+    // os_listen takes a bare IPv6 literal (not a bracketed one) and binds a port.
+    let listen: Vec<&str> = stdout.lines().filter(|l| l.starts_with("listen ")).collect();
+    assert_eq!(listen.len(), 4, "{stdout}");
+    for (line, host) in listen.iter().zip(["::1", "[::1]", "::", "127.0.0.1"]) {
+        let f: Vec<&str> = line.split(' ').collect();
+        assert_eq!(f[1], host);
+        let status: i64 = f[2].parse().unwrap();
+        if host == "[::1]" {
+            assert_eq!(status, -errno(65, 113), "{line}"); // EHOSTUNREACH: the name does not resolve
+        } else {
+            assert!(status >= 1, "{line}");
+            let port: i64 = f[3].parse().unwrap();
+            assert!((1..=65535).contains(&port), "{line}");
+        }
+    }
+    // D-213: TCP_NODELAY set and cleared on a stream; the flag 2 and a listener refused.
+    let nodelay = stdout.lines().find_map(|l| l.strip_prefix("nodelay")).unwrap();
+    assert_eq!(nodelay, format!(" 0 0 {} {}", -22, -9), "{stdout}");
+    // D-214: os_path_stat describes what each path names without opening it or following a
+    // link; os_unix_connect reaches only the socket.
+    let line = |prefix: &str, index: usize| -> Vec<i64> {
+        let head = format!("{prefix} {index} ");
+        let rest = stdout.lines().find_map(|l| l.strip_prefix(head.as_str())).unwrap_or_else(|| panic!("{head}\n{stdout}"));
+        rest.split(' ').map(|w| w.parse().unwrap()).collect()
+    };
+    let enotsock = -errno(38, 88);
+    // os_unix_connect refuses a path that does not fit `sun_path` (104 bytes on macOS, 108
+    // on Linux, with its NUL) before it looks the path up; the fixtures here may be longer.
+    let sun = if cfg!(target_os = "macos") { 104 } else { 108 };
+    let unix_status = |index: usize, otherwise: i64| {
+        if args[index - 1].len() >= sun { -errno(63, 36) } else { otherwise }
+    };
+    for (index, path, kind) in [
+        (1, f600.clone(), 0o100000),
+        (2, f400.clone(), 0o100000),
+        (3, f640.clone(), 0o100000),
+        (4, d700.clone(), 0o040000),
+        (7, fifo.clone(), 0o010000),
+        (13, socket.clone(), 0o140000),
+    ] {
+        let f = line("path", index);
+        assert_eq!(f[0], 64, "path {index}\n{stdout}");
+        let bytes: Vec<u8> = f[1..].iter().map(|&b| b as u8).collect();
+        let w: Vec<u64> = bytes.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+        let m = fs::symlink_metadata(&path).unwrap();
+        assert_eq!(w[0], m.mode() as u64, "path {index}: mode");
+        assert_eq!(w[0] & 0o170000, kind, "path {index}: type");
+        assert_eq!((w[1], w[2], w[3], w[4]), (m.uid() as u64, m.gid() as u64, euid, egid), "path {index}: ids");
+        assert_eq!((w[5], w[6], w[7]), (m.dev(), m.ino(), m.nlink()), "path {index}: identity");
+        let connected = line("unix", index)[0];
+        if index == 13 {
+            assert!(connected >= 1, "unix {index}: {connected}");
+        } else {
+            assert_eq!(connected, unix_status(index, enotsock), "unix {index}");
+        }
+    }
+    for (index, status) in [(5, eloop), (6, eloop), (8, enoent), (9, einval), (10, einval), (11, enotdir), (12, eloop)] {
+        assert_eq!((line("path", index)[0], line("unix", index)[0]), (status, unix_status(index, status)), "argument {index}\n{stdout}");
+    }
+    drop(listener);
+    fs::remove_dir_all(&short).unwrap();
+}
+
+/// Regression (E0907 surfaced as E0890 "ill-formed Core"): a `loop` that no `break` leaves.
+const LOOPS: &str = r#"partial fn first_at_least(n: u8) -> u8 {
+    let mut i: u8 = 0;
+    loop {
+        if i >= n { return i; }
+        i = i + 1;
+    }
+}
+partial fn serve() uses io {
+    loop {
+        print_str("x");
+    }
+}
+partial fn main() -> u8 uses io {
+    first_at_least(3)
+}
+"#;
+
+#[test]
+fn a_loop_without_break_checks_with_its_exit_closed() {
+    let dir = services_package(LOOPS, &["io"], true);
+    let checked = kamotsu_without_lean(dir.path(), &["check"]);
+    assert_eq!(checked.code, 0, "{}", checked.summary());
+}
+
+#[test]
+#[ignore = "requires the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
+fn a_loop_left_only_by_return_builds_and_runs() {
+    require_native_tools();
+    let dir = services_package(LOOPS, &["io"], true);
+    let built = kamotsu_without_lean(dir.path(), &["build"]);
+    assert_eq!(built.code, 0, "{}", built.summary());
+    let status = Command::new(dir.path().join("target/debug/host")).status().unwrap();
+    assert_eq!(status.code(), Some(3));
+}
+
+/// D-212: a function marked `#[clear_registers]` goes through the recipe's checked build
+/// (its C screen accepts the exact attribute prefix and the guard) and runs as without it.
+#[test]
+#[ignore = "requires the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
+fn a_function_that_clears_registers_builds_and_runs() {
+    require_native_tools();
+    let source = "#[clear_registers]
+fn secret(x: u64, depth: u8) -> u64 decreases depth {
+    if depth > 0 { return secret(x, depth - 1); }
+    let w: u128 = (x as u128) * 3;
+    if w < 1000 { return w as u64; }
+    0
+}
+partial fn main() -> u8 { let y: u64 = secret(17, 2); if y == 51 { return 4; } 0 }";
+    let dir = services_package(source, &["io"], true);
+    let built = kamotsu_without_lean(dir.path(), &["build"]);
+    assert_eq!(built.code, 0, "{}", built.summary());
+    let status = Command::new(dir.path().join("target/debug/host")).status().unwrap();
+    assert_eq!(status.code(), Some(4));
+    let released = kamotsu_without_lean(dir.path(), &["build", "--release", "--unreviewed"]);
+    assert_eq!(released.code, 0, "{}", released.summary());
+    let status = Command::new(dir.path().join("target/release/host")).status().unwrap();
+    assert_eq!(status.code(), Some(4));
+}
+
+// ---- `test --native --sanitize` with a case that has no native harness ----------------------
+
+const PARTIAL_SUITE: &str = r#"pub fn spend(t: Token) -> u8 {
+    let Token { n } = t;
+    n
+}
+
+pub fn add(a: u8, b: u8) -> u8 {
+    a + b
+}
+
+#[test]
+fn adds() {
+    let x = add(2, 3);
+    assert x == 5;
+}
+
+fn main() {}
+"#;
+
+/// The examples of `spend` manufacture a linear value, so they have no native harness
+/// (K0506); those of `add` have one.
+const PARTIAL_EXAMPLES: &str = r#"#[linear]
+pub struct Token { pub n: u8 }
+
+pub fn spend(t: Token) -> u8
+    ensures result == t.n;
+
+pub fn add(a: u8, b: u8) -> u8
+    requires a < 100 && b < 100
+    ensures result == a + b;
+
+example spend(Token { n: 1 }) == 1;
+example spend(Token { n: 2 }) != 1;
+example add(1, 2) == 3;
+example add(1, 2) != 4;
+"#;
+
+/// A skipped case still fails sanitizer qualification (K0102, ch. 05 §11.3), but only
+/// after both instrumented builds have run every case that has a native harness:
+/// ThreadSanitizer also runs when the AddressSanitizer pass skipped a case.
+#[test]
+#[ignore = "requires the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
+fn sanitizers_run_every_harnessed_case_before_refusing_a_skipped_one() {
+    require_native_tools();
+    let dir = services_package(PARTIAL_SUITE, &["io"], false);
+    fs::write(dir.path().join("src/main.spec.mkt"), PARTIAL_EXAMPLES).unwrap();
+    let plain = kamotsu_without_lean(dir.path(), &["test", "--native"]);
+    assert_eq!(plain.code, 0, "{}", plain.summary());
+    let skipped = plain.messages_of("K0506");
+    assert_eq!(skipped.len(), 2, "{}", plain.summary());
+    assert!(skipped.iter().all(|m| m.contains("cannot manufacture a linear resource")), "{}", plain.summary());
+    let sanitized = kamotsu_without_lean(dir.path(), &["test", "--native", "--sanitize"]);
+    assert_ne!(sanitized.code, 0, "{}", sanitized.summary());
+    assert!(sanitized.messages_of("K0102").iter().any(|m| m.contains("asan requires a nonempty suite")), "{}", sanitized.summary());
+    for mode in ["asan", "tsan"] {
+        let ran = |kind: &str, name: &str| {
+            sanitized.messages.iter().any(|m| m["kind"] == kind && m["name"].as_str().is_some_and(|n| n.ends_with(name)) && m["mode"] == mode && m["passed"] == true)
+        };
+        assert!(ran("test", "adds"), "the harnessed test did not pass under {mode}:\n{}", sanitized.summary());
+        assert!(ran("example", "@example3") && ran("example", "@example4"), "the harnessed examples did not pass under {mode}:\n{}", sanitized.summary());
+    }
+}
+
+/// Regression (C0101 "vec_extend_from_slice takes a shared slice" at `build`, after the
+/// front end and the proofs had accepted the program): a package constant as the source.
+/// Each extension has its own reservation: the length of `v` after an earlier extension in
+/// the same branch is not available to the next precondition (K0207).
+const CONSTANT_EXTEND: &str = r#"const H2: [u8; 3] = [2u8, 104, 50];
+const NONE: [u8; 0] = [];
+
+fn main() -> u8
+    uses alloc, io
+{
+    let mut v: Vec<u8> = vec_new();
+    let first: bool = vec_try_reserve(&mut v, 3);
+    if first {
+        vec_extend_from_slice(&mut v, &H2);
+    }
+    let empty: bool = vec_try_reserve(&mut v, 0);
+    if empty {
+        vec_extend_from_slice(&mut v, &NONE);
+    }
+    let second: bool = vec_try_reserve(&mut v, 3);
+    if second {
+        vec_extend_from_slice(&mut v, &H2);
+    }
+    print_bytes(&v);
+    0
+}
+"#;
+
+#[test]
+#[ignore = "requires the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
+fn a_constant_extends_a_vector_natively() {
+    require_native_tools();
+    let dir = services_package(CONSTANT_EXTEND, &["alloc", "io"], false);
+    let built = kamotsu_without_lean(dir.path(), &["build"]);
+    assert_eq!(built.code, 0, "{}", built.summary());
+    let out = Command::new(dir.path().join("target/debug/host")).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, [2, 104, 50, 2, 104, 50]);
+}
+
+// ---- 128-bit example arguments and results in the native harness ----------------------------
+
+const WIDE: &str = r#"pub fn add_amount(a: u128, b: u128) -> (bool, u128) {
+    if a > u128::MAX - b { (false, 0) } else { (true, a + b) }
+}
+
+pub fn half(a: u128) -> u128 {
+    a / 2
+}
+
+pub fn pred(a: i128) -> i128 {
+    a - 1
+}
+
+fn main() {}
+"#;
+
+/// Arguments of 2^127 and more (the interpreter holds them outside `i128`) and results
+/// outside `u64` and `i64`; `add_amount(u128::MAX, 1)` is the case `core_fees` could not run.
+const WIDE_SPEC: &str = r#"pub fn add_amount(a: u128, b: u128) -> (bool, u128)
+    ensures result.0 ==> result.1 as int == a as int + b as int
+    ensures !result.0 ==> a as int + b as int > u128::MAX as int;
+
+pub fn half(a: u128) -> u128
+    ensures result as int * 2 <= a as int;
+
+pub fn pred(a: i128) -> i128
+    requires a > i128::MIN
+    ensures result as int == a as int - 1;
+
+example add_amount(u128::MAX, 1) == (false, 0);
+example add_amount(18446744073709551615, 1) == (true, 18446744073709551616);
+example add_amount(1, 2) != (false, 0);
+example half(340282366920938463463374607431768211455) == 170141183460469231731687303715884105727;
+example half(36893488147419103232) == 18446744073709551616;
+example half(200000000000000000000000000000000000001) == 100000000000000000000000000000000000000;
+example half(4) != 3;
+example pred(170141183460469231731687303715884105727) == 170141183460469231731687303715884105726;
+example pred(-9223372036854775808) == -9223372036854775809;
+example pred(-170141183460469231731687303715884105727) == -170141183460469231731687303715884105728;
+example pred(1) != 1;
+"#;
+
+/// Regression: such an argument was not run natively (`K0506` "a value of an unsupported
+/// shape for type u128"), and such a result made the native run fault on the checked cast
+/// to the 64-bit console intrinsics (`K0505`, status 102). Every case now runs and agrees.
+#[test]
+#[ignore = "requires the Xcode tools of recipe cc-macos-arm64/1 on arm64 macOS; run with `-- --ignored`"]
+fn wide_integer_examples_run_natively_and_agree() {
+    require_native_tools();
+    let dir = services_package(WIDE, &[], false);
+    fs::write(dir.path().join("src/main.spec.mkt"), WIDE_SPEC).unwrap();
+    let run = kamotsu_without_lean(dir.path(), &["test", "--native"]);
+    assert_eq!(run.code, 0, "{}", run.summary());
+    assert!(run.messages_of("K0506").is_empty() && run.messages_of("K0505").is_empty(), "{}", run.summary());
+    let agreed = run.messages.iter().filter(|m| m["kind"] == "example" && m["mode"] == "native" && m["passed"] == true && m["skipped"] == false).count();
+    assert_eq!(agreed, WIDE_SPEC.matches("example ").count(), "{}", run.summary());
+}
+
+/// A 0.2 package of the D-207 graph: `name`, the module `name`, a strict manifest with `extra`
+/// appended, the source and the contract of its one public function.
+fn graph_package(base: &Path, name: &str, extra: &str, source: &str, spec: &str) {
+    let dir = base.join(name);
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(
+        dir.join("Kamotsu.toml"),
+        format!(
+            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2027\"\n[toolchain]\nmakoto = \"0.2.0\"\nproof_profile = \"makoto-linear/4\"\n[verification]\nmemory_safety = \"required\"\narithmetic_safety = \"required\"\nfunctional_correctness = \"required\"\nconcurrency_safety = \"required\"\n{extra}"
+        ),
+    )
+    .unwrap();
+    let module = if extra.contains("[library]") { name } else { "main" };
+    fs::write(dir.join(format!("src/{module}.mkt")), source).unwrap();
+    if !spec.is_empty() {
+        fs::write(dir.join(format!("src/{module}.spec.mkt")), spec).unwrap();
+    }
+}
+
+/// D-207: the toolchain links one `std` for the whole source graph. `texty` imports
+/// `std::string`, whose allocating functions then link into every package of the graph. No
+/// package grants anything and none reaches an allocating function, so none is charged for
+/// them (before D-207, `quiet` failed with `E0701` for `String::try_clone`, `try_from` and
+/// `try_push_str`). A package that does reach an allocating `std` function still needs the
+/// grant.
+#[test]
+fn a_package_is_charged_only_for_the_std_functions_it_reaches() {
+    let d = Dir::new("std-reach");
+    let quiet = "pub fn seven() -> u8 { 7 }\n";
+    let quiet_spec = "pub fn seven() -> u8 ensures result == 7;\nexample seven() == 7;\nexample seven() != 6;\n";
+    graph_package(d.path(), "quiet", "[library]\nmodules = [\"quiet\"]\n", quiet, quiet_spec);
+    graph_package(
+        d.path(),
+        "texty",
+        "[library]\nmodules = [\"texty\"]\n",
+        "use std::string::String;\n\npub fn nine() -> u8 { let s = String::new(); if s.byte_len() == 0 { 9 } else { 9 } }\n",
+        "pub fn nine() -> u8 ensures result == 9;\nexample nine() == 9;\nexample nine() != 8;\n",
+    );
+    let deps = "[dependencies]\nquiet = { path = \"../quiet\" }\ntexty = { path = \"../texty\" }\n";
+    graph_package(d.path(), "app", deps, "fn main() -> u8 { quiet::seven() + texty::nine() }\n", "");
+    let checked = kamotsu_without_lean(&d.path().join("app"), &["check"]);
+    assert_eq!(checked.code, 0, "{}", checked.summary());
+    assert!(!checked.has_error("E0701"), "{}", checked.summary());
+
+    // The control: `quiet` now reaches `String::try_from`, so it must declare and be granted
+    // `alloc`; the refusal names its own function.
+    let reaching = "use std::string::String;\n\npub fn seven() -> u8 {\n    match String::try_from(\"x\") { Ok(s) => 7, Err(e) => 7 }\n}\n";
+    let spec = quiet_spec.replace("-> u8 ensures", "-> u8 uses alloc ensures");
+    graph_package(d.path(), "quiet", "[library]\nmodules = [\"quiet\"]\n", reaching, &spec);
+    let refused = kamotsu_without_lean(&d.path().join("app"), &["check"]);
+    assert_eq!(refused.code, 1, "{}", refused.summary());
+    assert!(refused.has_error("E0701"), "{}", refused.summary());
+    assert!(refused.messages_of("E0701").iter().any(|m| m.contains("`quiet::seven` uses `alloc`")), "{}", refused.summary());
 }

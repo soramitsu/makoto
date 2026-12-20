@@ -1,0 +1,799 @@
+use wait::WaitError;
+use wait::Waiters;
+use wait::Wake;
+use wait::fail;
+use wait::gave_up;
+use wait::CLOSED;
+use wait::TIMEOUT;
+use wait::NO_MEMORY;
+use wait::INVALID;
+use wait::FULL;
+use wait::EMPTY;
+use wait::GRANTED;
+use wait::WOKEN;
+use wait::RELEASED;
+use wait::ABSENT;
+
+const ROUNDS: u64 = 18446744073709551615;
+
+// Lock-body outcomes (see semaphore.mkt: callers branch on them at run time).
+const GOT: u8 = 0;
+const QUEUED: u8 = 1;
+const SHUT: u8 = 2;
+const NO_ROOM: u8 = 4;
+const NO_MEM: u8 = 5;
+const PENDING: u8 = 6;
+const BROKEN: u8 = 7;
+
+/// A send's lock round: the message comes back unless it was enqueued.
+struct Put {
+    code: u8,
+    ticket: u64,
+    wake: bool,
+    task: u64,
+    msg: Vec<u8>,
+}
+
+/// A receive's lock round.
+struct Got {
+    code: u8,
+    more: bool,
+    msg: Vec<u8>,
+}
+
+/// The outcome of a receive: kind zero with the message, or an error kind.
+struct Taken {
+    kind: u8,
+    status: i64,
+    msg: Vec<u8>,
+}
+
+struct Leaving {
+    last: bool,
+    wake: bool,
+    task: u64,
+}
+
+fn put_msg(p: Put) -> Vec<u8> {
+    let mut q: Put = p;
+    let none: Vec<u8> = vec_new();
+    let m: Vec<u8> = mem_replace(&mut q.msg, none);
+    m
+}
+
+fn got_msg(g: Got) -> Vec<u8> {
+    let mut q: Got = g;
+    let none: Vec<u8> = vec_new();
+    let m: Vec<u8> = mem_replace(&mut q.msg, none);
+    m
+}
+
+fn taken_msg(t: Taken) -> Vec<u8> {
+    let mut q: Taken = t;
+    let none: Vec<u8> = vec_new();
+    let m: Vec<u8> = mem_replace(&mut q.msg, none);
+    m
+}
+
+// The capacity counters. Each helper preserves `count + reserved <= cap`.
+
+fn admit_now(m: &mut Meta) -> bool {
+    if m.count + m.reserved < m.cap {
+        m.count = m.count + 1;
+        return true;
+    }
+    false
+}
+
+fn use_reserved(m: &mut Meta) -> bool {
+    if m.reserved >= 1 {
+        m.reserved = m.reserved - 1;
+        m.count = m.count + 1;
+        return true;
+    }
+    false
+}
+
+fn unreserve(m: &mut Meta) {
+    if m.reserved >= 1 {
+        m.reserved = m.reserved - 1;
+    }
+}
+
+fn uncount(m: &mut Meta) {
+    if m.count >= 1 {
+        m.count = m.count - 1;
+    }
+}
+
+fn reserve_for(m: &mut Meta, g: u64) -> bool {
+    if g <= m.cap - m.count - m.reserved {
+        m.reserved = m.reserved + g;
+        return true;
+    }
+    false
+}
+
+fn clear_count(m: &mut Meta) {
+    m.count = 0;
+}
+
+/// Append `msg`; `Some(msg)` back when the queue could not grow.
+fn push_msg(q: &mut Vec<Vec<u8>>, msg: Vec<u8>) -> Option<Vec<u8>>
+    uses alloc
+{
+    if q.len() >= vec_capacity(&q) {
+        let ok: bool = vec_try_reserve(&mut q, 1);
+        if !ok {
+            return Some(msg);
+        }
+    }
+    if q.len() < vec_capacity(&q) {
+        vec_push(&mut q, msg);
+        return None;
+    }
+    Some(msg)
+}
+
+fn pop_msg(q: &mut Vec<Vec<u8>>) -> Option<Vec<u8>> {
+    if q.len() == 0 {
+        return None;
+    }
+    let m: Vec<u8> = vec_remove(&mut q, 0);
+    Some(m)
+}
+
+/// Reserve freed room for the first waiting senders.
+fn grant_senders(s: &mut ChanState) -> u64 {
+    if !s.rx_open {
+        return 0;
+    }
+    let room: u64 = s.meta.cap - s.meta.count - s.meta.reserved;
+    let given: u64 = s.queue.grant(room);
+    let counted: bool = reserve_for(&mut s.meta, given);
+    given
+}
+
+fn sent(s: &mut ChanState) -> Put {
+    let none: Vec<u8> = vec_new();
+    if s.rx_waiting {
+        s.rx_waiting = false;
+        return Put { code: GOT, ticket: 0, wake: true, task: s.rx_task, msg: none };
+    }
+    Put { code: GOT, ticket: 0, wake: false, task: 0, msg: none }
+}
+
+fn refused(code: u8, msg: Vec<u8>) -> Put {
+    Put { code: code, ticket: 0, wake: false, task: 0, msg: msg }
+}
+
+/// A send's first lock round: enqueue now, or (with `wait`) join the
+/// senders' queue, handing the message back.
+fn offer(s: &mut ChanState, msg: Vec<u8>, me: u64, wait: bool) -> Put
+    uses alloc
+{
+    if !s.rx_open {
+        return refused(SHUT, msg);
+    }
+    let busy: bool = s.queue.any_waiting();
+    if !busy {
+        let admitted: bool = admit_now(&mut s.meta);
+        if admitted {
+            let back: Option<Vec<u8>> = push_msg(&mut s.slots, msg);
+            match back {
+                None => {
+                    return sent(&mut s);
+                }
+                Some(m) => {
+                    uncount(&mut s.meta);
+                    return refused(NO_MEM, m);
+                }
+            }
+        }
+    }
+    if !wait {
+        return refused(NO_ROOM, msg);
+    }
+    let queued: Option<u64> = s.queue.enqueue(me, 1);
+    match queued {
+        Some(t) => Put { code: QUEUED, ticket: t, wake: false, task: 0, msg: msg },
+        None => refused(NO_MEM, msg),
+    }
+}
+
+/// After a wake: the reservation is ours (entry removed), the channel
+/// closed, or still waiting.
+fn settle(s: &mut ChanState, ticket: u64) -> u8 {
+    let st: u64 = s.queue.state(ticket);
+    if st == GRANTED || st == WOKEN {
+        let gone: u64 = s.queue.leave(ticket);
+        return GOT;
+    }
+    if !s.rx_open || st == RELEASED || st == ABSENT {
+        let gone: u64 = s.queue.leave(ticket);
+        return SHUT;
+    }
+    PENDING
+}
+
+/// The wait ended: leave the queue unless the reservation arrived first.
+fn withdraw(s: &mut ChanState, ticket: u64) -> u8 {
+    let st: u64 = s.queue.leave(ticket);
+    if st == GRANTED || st == WOKEN {
+        return GOT;
+    }
+    PENDING
+}
+
+/// Enqueue under a reservation obtained by waiting.
+fn deliver(s: &mut ChanState, msg: Vec<u8>) -> Put
+    uses alloc
+{
+    if !s.rx_open {
+        unreserve(&mut s.meta);
+        return refused(SHUT, msg);
+    }
+    let used: bool = use_reserved(&mut s.meta);
+    if !used {
+        return refused(BROKEN, msg);
+    }
+    let back: Option<Vec<u8>> = push_msg(&mut s.slots, msg);
+    match back {
+        None => sent(&mut s),
+        Some(m) => {
+            uncount(&mut s.meta);
+            let given: u64 = grant_senders(&mut s);
+            refused(NO_MEM, m)
+        }
+    }
+}
+
+/// A receive's lock round. Without `wait` an empty queue answers `NO_ROOM`
+/// and clears the receiver's parked flag.
+fn take(s: &mut ChanState, me: u64, wait: bool) -> Got {
+    let m: Option<Vec<u8>> = pop_msg(&mut s.slots);
+    match m {
+        Some(v) => {
+            uncount(&mut s.meta);
+            s.rx_waiting = false;
+            let given: u64 = grant_senders(&mut s);
+            return Got { code: GOT, more: given > 0, msg: v };
+        }
+        None => {}
+    }
+    let none: Vec<u8> = vec_new();
+    if s.senders == 0 {
+        s.rx_waiting = false;
+        return Got { code: SHUT, more: false, msg: none };
+    }
+    if !wait {
+        s.rx_waiting = false;
+        return Got { code: NO_ROOM, more: false, msg: none };
+    }
+    s.rx_waiting = true;
+    s.rx_task = me;
+    Got { code: PENDING, more: false, msg: none }
+}
+
+fn next_wake(s: &mut ChanState) -> Wake {
+    let w: Wake = s.queue.next_to_wake(!s.rx_open);
+    w
+}
+
+fn add_sender(s: &mut ChanState) -> bool {
+    if s.senders == 18446744073709551615 {
+        return false;
+    }
+    s.senders = s.senders + 1;
+    true
+}
+
+fn drop_sender(s: &mut ChanState) -> Leaving {
+    if s.senders > 0 {
+        s.senders = s.senders - 1;
+    }
+    let last: bool = s.senders == 0;
+    if last && s.rx_waiting {
+        s.rx_waiting = false;
+        return Leaving { last: true, wake: true, task: s.rx_task };
+    }
+    Leaving { last: last, wake: false, task: 0 }
+}
+
+fn shut(s: &mut ChanState) -> u64 {
+    s.rx_open = false;
+    s.rx_waiting = false;
+    let none: Vec<Vec<u8>> = vec_new();
+    let old_slots: Vec<Vec<u8>> = mem_replace(&mut s.slots, none);
+    let dropped: u64 = old_slots.len() as u64;
+    clear_count(&mut s.meta);
+    dropped
+}
+
+fn queued_msgs(s: &mut ChanState) -> u64 {
+    s.meta.count
+}
+
+fn steady_now() -> u64
+    uses time
+{
+    let now: i64 = os_steady_ms();
+    if now < 0 {
+        return 0;
+    }
+    now as u64
+}
+
+fn wake_senders(cell: &Shared<Mutex<ChanState>>)
+    uses thread
+{
+    let mut rounds: u64 = 0;
+    while rounds < ROUNDS
+        decreases ROUNDS - rounds
+    {
+        let w: Wake = cell.with_lock(|s: &mut ChanState| next_wake(&mut s));
+        if !w.ok {
+            return;
+        }
+        task_unpark(w.task);
+        rounds = rounds + 1;
+    }
+}
+
+fn sent_ok() -> SendError
+    ensures result.kind == 0 && result.status == 0
+{
+    let none: Vec<u8> = vec_new();
+    SendError { kind: 0, status: 0, msg: none }
+}
+
+fn send_failed(kind: u8, status: i64, msg: Vec<u8>) -> SendError
+    ensures result.kind == kind && result.status == status
+{
+    SendError { kind: kind, status: status, msg: msg }
+}
+
+/// Wait for a reservation: kind zero once the reservation is ours.
+fn await_room(cell: &Shared<Mutex<ChanState>>, ticket: u64, deadline_ms: u64) -> WaitError
+    uses thread, time
+    ensures result.kind <= 5 && -4095 <= result.status && result.status <= 0
+{
+    let mut rounds: u64 = 0;
+    while rounds < ROUNDS
+        decreases ROUNDS - rounds
+    {
+        let parked: i64 = task_park(deadline_ms);
+        if parked < 0 {
+            let last: u8 = cell.with_lock(|s: &mut ChanState| withdraw(&mut s, ticket));
+            if last == GOT {
+                return fail(0);
+            }
+            let now: u64 = steady_now();
+            return gave_up(parked, now, deadline_ms);
+        }
+        let seen: u8 = cell.with_lock(|s: &mut ChanState| settle(&mut s, ticket));
+        if seen == GOT {
+            return fail(0);
+        }
+        if seen == SHUT {
+            return fail(CLOSED);
+        }
+        rounds = rounds + 1;
+    }
+    let last: u8 = cell.with_lock(|s: &mut ChanState| withdraw(&mut s, ticket));
+    if last == GOT {
+        return fail(0);
+    }
+    fail(TIMEOUT)
+}
+
+fn finish_put(p: Put) -> SendError
+    uses thread
+    ensures result.kind <= 5 && result.status == 0
+{
+    if p.code == GOT {
+        if p.wake {
+            task_unpark(p.task);
+        }
+        return sent_ok();
+    }
+    if p.code == SHUT {
+        return send_failed(CLOSED, 0, put_msg(p));
+    }
+    if p.code == NO_MEM {
+        return send_failed(NO_MEMORY, 0, put_msg(p));
+    }
+    send_failed(INVALID, 0, put_msg(p))
+}
+
+fn send_cell(cell: &Shared<Mutex<ChanState>>, msg: Vec<u8>, deadline_ms: u64) -> SendError
+    uses alloc, thread, time
+    ensures result.kind <= 5 && -4095 <= result.status && result.status <= 0
+{
+    let me: u64 = task_current();
+    let first: Put = cell.with_lock(move |s: &mut ChanState| offer(&mut s, msg, me, true));
+    if first.code != QUEUED {
+        let done: SendError = finish_put(first);
+        return done;
+    }
+    let ticket: u64 = first.ticket;
+    let held: Vec<u8> = put_msg(first);
+    let waited: WaitError = await_room(&cell, ticket, deadline_ms);
+    if waited.kind != 0 {
+        return send_failed(waited.kind, waited.status, held);
+    }
+    let fin: Put = cell.with_lock(move |s: &mut ChanState| deliver(&mut s, held));
+    let failed_room: bool = fin.code == NO_MEM;
+    let done: SendError = finish_put(fin);
+    if failed_room {
+        wake_senders(&cell);
+    }
+    done
+}
+
+fn try_send_cell(cell: &Shared<Mutex<ChanState>>, msg: Vec<u8>) -> SendError
+    uses alloc, thread
+    ensures result.kind == 0 || result.kind == CLOSED || result.kind == FULL || result.kind == NO_MEMORY
+    ensures result.status == 0
+{
+    let first: Put = cell.with_lock(move |s: &mut ChanState| offer(&mut s, msg, 0, false));
+    if first.code == GOT {
+        if first.wake {
+            task_unpark(first.task);
+        }
+        return sent_ok();
+    }
+    if first.code == SHUT {
+        return send_failed(CLOSED, 0, put_msg(first));
+    }
+    if first.code == NO_MEM {
+        return send_failed(NO_MEMORY, 0, put_msg(first));
+    }
+    send_failed(FULL, 0, put_msg(first))
+}
+
+fn received(msg: Vec<u8>) -> Taken
+    ensures result.kind == 0 && result.status == 0
+{
+    Taken { kind: 0, status: 0, msg: msg }
+}
+
+fn not_received(kind: u8, status: i64) -> Taken
+    ensures result.kind == kind && result.status == status
+{
+    let none: Vec<u8> = vec_new();
+    Taken { kind: kind, status: status, msg: none }
+}
+
+fn recv_cell(cell: &Shared<Mutex<ChanState>>, deadline_ms: u64) -> Taken
+    uses alloc, thread, time
+    ensures result.kind <= 5 && -4095 <= result.status && result.status <= 0
+{
+    let me: u64 = task_current();
+    let mut rounds: u64 = 0;
+    while rounds < ROUNDS
+        decreases ROUNDS - rounds
+    {
+        let got: Got = cell.with_lock(|s: &mut ChanState| take(&mut s, me, true));
+        if got.code == GOT {
+            if got.more {
+                wake_senders(&cell);
+            }
+            return received(got_msg(got));
+        }
+        if got.code == SHUT {
+            return not_received(CLOSED, 0);
+        }
+        let parked: i64 = task_park(deadline_ms);
+        if parked < 0 {
+            let last: Got = cell.with_lock(|s: &mut ChanState| take(&mut s, me, false));
+            if last.code == GOT {
+                if last.more {
+                    wake_senders(&cell);
+                }
+                return received(got_msg(last));
+            }
+            if last.code == SHUT {
+                return not_received(CLOSED, 0);
+            }
+            let now: u64 = steady_now();
+            let e: WaitError = gave_up(parked, now, deadline_ms);
+            return not_received(e.kind, e.status);
+        }
+        rounds = rounds + 1;
+    }
+    not_received(TIMEOUT, 0)
+}
+
+fn try_recv_cell(cell: &Shared<Mutex<ChanState>>) -> Taken
+    uses thread
+    ensures result.kind == 0 || result.kind == CLOSED || result.kind == EMPTY
+    ensures result.status == 0
+{
+    let got: Got = cell.with_lock(|s: &mut ChanState| take(&mut s, 0, false));
+    if got.code == GOT {
+        if got.more {
+            wake_senders(&cell);
+        }
+        return received(got_msg(got));
+    }
+    if got.code == SHUT {
+        return not_received(CLOSED, 0);
+    }
+    not_received(EMPTY, 0)
+}
+
+fn add_sender_cell(cell: &Shared<Mutex<ChanState>>) -> bool
+    uses thread
+{
+    let ok: bool = cell.with_lock(|s: &mut ChanState| add_sender(&mut s));
+    ok
+}
+
+fn close_sender_cell(cell: &Shared<Mutex<ChanState>>) -> bool
+    uses thread
+{
+    let d: Leaving = cell.with_lock(|s: &mut ChanState| drop_sender(&mut s));
+    if d.wake {
+        task_unpark(d.task);
+    }
+    d.last
+}
+
+fn close_receiver_cell(cell: &Shared<Mutex<ChanState>>) -> u64
+    uses thread
+{
+    let dropped: u64 = cell.with_lock(|s: &mut ChanState| shut(&mut s));
+    wake_senders(&cell);
+    dropped
+}
+
+fn queued_cell(cell: &Shared<Mutex<ChanState>>) -> u64
+    uses thread
+{
+    let n: u64 = cell.with_lock(|s: &mut ChanState| queued_msgs(&mut s));
+    n
+}
+
+pub fn channel(cap: u64) -> Result<Receiver, WaitError> {
+    if cap == 0 {
+        return Err(fail(INVALID));
+    }
+    let mut slots: Vec<Vec<u8>> = vec_new();
+    let room: bool = vec_try_reserve(&mut slots, cap as usize);
+    if !room {
+        return Err(fail(NO_MEMORY));
+    }
+    let q: Waiters = Waiters::empty();
+    let state: ChanState = ChanState {
+        meta: Meta { cap: cap, count: 0, reserved: 0 },
+        slots: slots,
+        senders: 0,
+        rx_open: true,
+        rx_waiting: false,
+        rx_task: 0,
+        queue: q,
+    };
+    let made: Option<Shared<Mutex<ChanState>>> = shared_try_new(Mutex::new(state));
+    match made {
+        Some(cell) => Ok(Receiver { cell: Some(cell) }),
+        None => Err(fail(NO_MEMORY)),
+    }
+}
+
+fn new_sender(cell: &Shared<Mutex<ChanState>>) -> Result<Sender, WaitError>
+    uses thread
+    ensures match result { Ok(_) => true, Err(e) => e.kind == CLOSED && e.status == 0 }
+{
+    let ok: bool = add_sender_cell(&cell);
+    if !ok {
+        return Err(fail(CLOSED));
+    }
+    Ok(Sender { cell: Some(shared_clone(&cell)) })
+}
+
+fn recv_msg(cell: &Shared<Mutex<ChanState>>, deadline_ms: u64) -> Result<Vec<u8>, WaitError>
+    uses alloc, thread, time
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => 1 <= e.kind && e.kind <= 5 && -4095 <= e.status && e.status <= 0,
+    }
+{
+    let t: Taken = recv_cell(&cell, deadline_ms);
+    if t.kind != 0 {
+        return Err(WaitError { kind: t.kind, status: t.status });
+    }
+    Ok(taken_msg(t))
+}
+
+fn try_recv_msg(cell: &Shared<Mutex<ChanState>>) -> Result<Vec<u8>, WaitError>
+    uses thread
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => (e.kind == CLOSED || e.kind == EMPTY) && e.status == 0,
+    }
+{
+    let t: Taken = try_recv_cell(&cell);
+    if t.kind != 0 {
+        return Err(WaitError { kind: t.kind, status: t.status });
+    }
+    Ok(taken_msg(t))
+}
+
+fn send_msg(cell: &Shared<Mutex<ChanState>>, msg: Vec<u8>, deadline_ms: u64) -> Result<(), SendError>
+    uses alloc, thread, time
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => 1 <= e.kind && e.kind <= 5 && -4095 <= e.status && e.status <= 0,
+    }
+{
+    let r: SendError = send_cell(&cell, msg, deadline_ms);
+    if r.kind != 0 {
+        return Err(r);
+    }
+    Ok(())
+}
+
+fn try_send_msg(cell: &Shared<Mutex<ChanState>>, msg: Vec<u8>) -> Result<(), SendError>
+    uses alloc, thread
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => (e.kind == CLOSED || e.kind == FULL || e.kind == NO_MEMORY) && e.status == 0,
+    }
+{
+    let r: SendError = try_send_cell(&cell, msg);
+    if r.kind != 0 {
+        return Err(r);
+    }
+    Ok(())
+}
+
+impl Receiver {
+    pub fn sender(&self) -> Result<Sender, WaitError> {
+        match self.cell {
+            None => {}
+            Some(cell) => {
+                return new_sender(&cell);
+            }
+        }
+        Err(fail(CLOSED))
+    }
+
+    pub fn recv(&self, deadline_ms: u64) -> Result<Vec<u8>, WaitError> {
+        match self.cell {
+            None => {}
+            Some(cell) => {
+                return recv_msg(&cell, deadline_ms);
+            }
+        }
+        Err(fail(CLOSED))
+    }
+
+    pub fn try_recv(&self) -> Result<Vec<u8>, WaitError> {
+        match self.cell {
+            None => {}
+            Some(cell) => {
+                return try_recv_msg(&cell);
+            }
+        }
+        Err(fail(CLOSED))
+    }
+
+    pub fn queued(&self) -> u64 {
+        match self.cell {
+            None => 0,
+            Some(cell) => queued_cell(&cell),
+        }
+    }
+
+    pub fn close(self) -> u64 {
+        let Receiver { cell } = self;
+        match cell {
+            None => 0,
+            Some(c) => close_receiver_cell(&c),
+        }
+    }
+}
+
+impl Sender {
+    pub fn clone(&self) -> Result<Sender, WaitError> {
+        match self.cell {
+            None => {}
+            Some(cell) => {
+                return new_sender(&cell);
+            }
+        }
+        Err(fail(CLOSED))
+    }
+
+    pub fn send(&self, msg: Vec<u8>, deadline_ms: u64) -> Result<(), SendError> {
+        match self.cell {
+            None => {}
+            Some(cell) => {
+                return send_msg(&cell, msg, deadline_ms);
+            }
+        }
+        Err(send_failed(CLOSED, 0, msg))
+    }
+
+    pub fn try_send(&self, msg: Vec<u8>) -> Result<(), SendError> {
+        match self.cell {
+            None => {}
+            Some(cell) => {
+                return try_send_msg(&cell, msg);
+            }
+        }
+        Err(send_failed(CLOSED, 0, msg))
+    }
+
+    pub fn close(self) -> bool {
+        let Sender { cell } = self;
+        match cell {
+            None => false,
+            Some(c) => close_sender_cell(&c),
+        }
+    }
+}
+
+fn bytes(s: &[u8]) -> Vec<u8>
+    uses alloc
+{
+    let mut v: Vec<u8> = vec_new();
+    let ok: bool = vec_try_reserve(&mut v, s.len());
+    if ok {
+        vec_extend_from_slice(&mut v, &s);
+    }
+    v
+}
+
+#[test]
+fn messages_arrive_in_order_and_fill_up_to_the_capacity() uses io, alloc, thread, time {
+    let made: Result<Receiver, WaitError> = channel(2);
+    match made {
+        Ok(rx) => {
+            let txr: Result<Sender, WaitError> = rx.sender();
+            match txr {
+                Ok(tx) => {
+                    let a: Result<(), SendError> = tx.try_send(bytes(b"one"));
+                    let b: Result<(), SendError> = tx.try_send(bytes(b"two"));
+                    let c: Result<(), SendError> = tx.try_send(bytes(b"three"));
+                    match c {
+                        Ok(_) => print_uint(99),
+                        Err(e) => {
+                            // FULL, and the refused message ("three", 5 bytes) comes back.
+                            print_uint(e.kind as u64);
+                            print_str(" ");
+                            print_uint(e.msg.len() as u64);
+                        }
+                    }
+                    println();
+                    let q: u64 = rx.queued();
+                    print_uint(q);
+                    println();
+                    let first: Result<Vec<u8>, WaitError> = rx.try_recv();
+                    match first {
+                        Ok(m) => print_uint(m.len() as u64),
+                        Err(e) => print_uint(99),
+                    }
+                    println();
+                    let last: bool = tx.close();
+                    let second: Result<Vec<u8>, WaitError> = rx.recv(18446744073709551615);
+                    match second {
+                        Ok(m) => print_uint(m.len() as u64),
+                        Err(e) => print_uint(99),
+                    }
+                    println();
+                    let third: Result<Vec<u8>, WaitError> = rx.recv(18446744073709551615);
+                    match third {
+                        Ok(m) => print_uint(99),
+                        Err(e) => print_uint(e.kind as u64),
+                    }
+                    println();
+                }
+                Err(e) => {}
+            }
+            let dropped: u64 = rx.close();
+        }
+        Err(e) => {}
+    }
+}

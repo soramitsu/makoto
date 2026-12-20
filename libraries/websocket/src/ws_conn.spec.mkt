@@ -1,0 +1,329 @@
+// A WebSocket connection without I/O: frames in, events out; messages in, frames out.
+//
+// The caller owns the transport and four buffers:
+//
+//   inb   received bytes; `start..end` is the window not consumed yet. A frame is
+//         decoded only when all of it is in the window, so `inb` must hold the largest
+//         frame accepted: `max_frame + 14` bytes.
+//   msg   the data message being reassembled (`max_message` bytes suffice).
+//   ctl   the payload of the last control frame (125 bytes suffice).
+//   wbuf  one encoded frame (14 bytes more than the largest payload sent).
+//
+// `next_frame` decodes one frame from the window and says what happened; on `EV_NEED`
+// the caller reads until the window holds `len` bytes (calling `compact` first when
+// `inb.len() - start < len`) and calls it again. `encode` and `encode_close` write one
+// frame into `wbuf` after `ws_proto::tx_frame` allowed it; the caller sends
+// `wbuf[0..event)`. The I/O layer over tokio streams is ws_io; any other transport (the
+// actix_web lane's `Upgraded`) drives these functions with the same short loop.
+//
+// What the protocol owes the peer is the caller's to send, from the event: a pong with
+// the ping's payload while the state is OPEN (tungstenite answers pings itself; the
+// vault answers them in its loop), and after the peer's first close an echo of its
+// payload (`encode(c, OP_CLOSE, true, ctl, 0, len, …)`), as tungstenite does and as the
+// vault does with `session.close(reason)`; the bytes are the same.
+
+use ws_utf8::run;
+use ws_frame::Head;
+use ws_frame::parse_header;
+use ws_frame::write_header;
+use ws_frame::header_ok;
+use ws_frame::payload_len;
+use ws_frame::low7;
+use ws_frame::mask_copy;
+use ws_frame::write_close;
+use ws_frame::char_boundary_prefix;
+use ws_frame::known_opcode;
+use ws_frame::code_allowed;
+use ws_frame::CODES_ACTIX;
+use ws_frame::NEED_MORE;
+use ws_frame::E_OPCODE;
+use ws_frame::E_FRAME_TOO_LARGE;
+use ws_frame::OP_CLOSE;
+use ws_proto::Proto;
+use ws_proto::proto_ok;
+use ws_proto::new_proto;
+use ws_proto::rx_header;
+use ws_proto::rx_payload;
+use ws_proto::rx_close;
+use ws_proto::tx_frame;
+use ws_proto::OPEN;
+use ws_proto::CLOSE_SENT;
+use ws_proto::CLOSE_RECEIVED;
+use ws_proto::CLOSED;
+use ws_proto::SEND_OK;
+use ws_proto::MSG_MORE;
+use ws_proto::MSG_TEXT;
+use ws_proto::E_SEND_OPCODE;
+use ws_proto::E_SEND_AFTER_CLOSE;
+use ws_proto::E_SEND_FRAGMENT;
+
+/// The window does not hold a whole frame: read until it holds `len` bytes.
+pub const EV_NEED: i64 = 0;
+/// A complete text message (valid UTF-8) is in `msg[0..len)`.
+pub const EV_TEXT: i64 = 1;
+/// A complete binary message is in `msg[0..len)`.
+pub const EV_BINARY: i64 = 2;
+/// A data frame was taken; the message continues. `msg[0..len)` holds it so far.
+pub const EV_FRAGMENT: i64 = 3;
+/// The peer's close frame: payload in `ctl[0..len)`, status `code` (0 for none).
+pub const EV_CLOSE: i64 = 8;
+/// A ping: payload in `ctl[0..len)`.
+pub const EV_PING: i64 = 9;
+/// A pong: payload in `ctl[0..len)`.
+pub const EV_PONG: i64 = 10;
+/// A caller buffer (`msg`, `ctl` or `wbuf`) is too short for the frame.
+pub const E_BUFFER: i64 = -64;
+/// `encode_close`: the code may not be sent or the reason is not UTF-8.
+pub const E_CLOSE_PAYLOAD: i64 = -43;
+
+/// Connection state. `start..end` is the unconsumed window of `inb`; `event` the result
+/// of the last step (an `EV_` code, a byte count from `encode`, or a negative error);
+/// `len` and `code` its details.
+#[derive(Copy)]
+pub struct Conn {
+    pub p: Proto,
+    pub start: usize,
+    pub end: usize,
+    pub event: i64,
+    pub len: usize,
+    pub code: u16,
+}
+
+/// The connection invariant for an input buffer of `inb_len` bytes.
+pub spec fn conn_ok(c: Conn, inb_len: int) -> bool {
+    proto_ok(c.p) && c.start <= c.end && c.end <= inb_len
+}
+
+/// A connection after a completed handshake, with `pending` bytes already received in
+/// `inb[0..pending)` (what the peer sent right after its head).
+pub fn open(server: bool, max_message: u64, max_frame: u64, pending: usize) -> Conn
+    ensures proto_ok(result.p) && result.p.state == OPEN && result.p.server == server
+    ensures result.p.rx_op == 0 && result.p.tx_op == 0
+    ensures result.p.max_message == max_message && result.p.max_frame == max_frame
+    ensures result.start == 0 && result.end == pending && result.event == 0;
+
+example open(true, 100, 100, 3) == Conn {
+    p: Proto { server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: 0 },
+    start: 0, end: 3, event: 0, len: 0, code: 0,
+};
+example open(true, 100, 100, 3) != Conn {
+    p: Proto { server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: 0 },
+    start: 0, end: 0, event: 0, len: 0, code: 0,
+};
+
+/// Decode the frame at the start of the window `inb[c.start..c.end)`.
+///
+/// - `EV_NEED`: nothing changed; the frame (or its header) needs a window of `len`
+///   bytes, more than are there, and at most `14 + max_frame`.
+/// - `EV_TEXT`, `EV_BINARY`, `EV_FRAGMENT`: a data frame was unmasked into `msg` after
+///   the part of the message already there; a text message is validated as it arrives
+///   (the UTF-8 state is carried across fragments and an invalid byte fails the frame
+///   that holds it).
+/// - `EV_CLOSE`, `EV_PING`, `EV_PONG`: the control payload is in `ctl[0..len)`; a close
+///   moves OPEN to CLOSE_RECEIVED and CLOSE_SENT to CLOSED.
+/// - negative: the `parse_header`, `ws_proto` or close-payload error, or `E_BUFFER`;
+///   the state and the window are unchanged and the caller fails the connection with
+///   `ws_proto::error_code(event)`.
+pub fn next_frame(c: Conn, inb: &[u8], msg: &mut [u8], ctl: &mut [u8]) -> Conn
+    requires conn_ok(c, inb.len() as int)
+    ensures msg.len() == old(msg).len() && ctl.len() == old(ctl).len()
+    ensures conn_ok(result, inb.len() as int) && result.end == c.end
+    ensures result.p.server == c.p.server && result.p.max_message == c.p.max_message
+        && result.p.max_frame == c.p.max_frame && result.p.tx_op == c.p.tx_op
+    ensures result.event == EV_NEED || result.event == EV_TEXT || result.event == EV_BINARY
+        || result.event == EV_FRAGMENT || result.event == EV_CLOSE || result.event == EV_PING
+        || result.event == EV_PONG || result.event < 0
+    ensures result.event <= EV_NEED ==> result.start == c.start && result.p == c.p && result.code == 0
+    ensures result.event < 0 ==> result.len == 0
+    ensures result.event == EV_NEED ==> result.len > c.end - c.start
+        && result.len <= 14 + c.p.max_frame
+    ensures c.end - c.start < 2 ==> result.event == EV_NEED && result.len == 2
+    ensures result.event > EV_NEED ==> result.start > c.start
+    ensures (result.event == EV_TEXT || result.event == EV_BINARY || result.event == EV_FRAGMENT)
+        ==> result.len <= c.p.max_message && result.len <= msg.len()
+        && result.p.state == c.p.state && c.p.state <= CLOSE_SENT
+    ensures (result.event == EV_TEXT || result.event == EV_BINARY) ==> result.p.rx_op == 0
+    ensures result.event == EV_TEXT ==> run(msg@, c.p.rx_len as int, result.len as int, c.p.rx_utf8 as int) == 0
+    ensures result.event == EV_FRAGMENT ==> result.p.rx_op != 0 && result.p.rx_len == result.len
+    ensures (result.event == EV_CLOSE || result.event == EV_PING || result.event == EV_PONG)
+        ==> result.len <= 125 && result.len <= ctl.len() && c.p.state <= CLOSE_SENT
+        && result.p.rx_op == c.p.rx_op && result.p.rx_len == c.p.rx_len
+    ensures (result.event == EV_PING || result.event == EV_PONG) ==> result.p.state == c.p.state
+    ensures result.event == EV_CLOSE ==> result.p.state
+        == (if c.p.state == OPEN { CLOSE_RECEIVED } else { CLOSED });
+
+example next_frame(Conn {
+        p: Proto { server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: 0 },
+        start: 0, end: 11, event: 0, len: 0, code: 0,
+    }, [0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58],
+    [0u8; 5] => [72, 101, 108, 108, 111], [0u8; 1] => [0u8; 1])
+    == Conn {
+        p: Proto { server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: MSG_TEXT },
+        start: 11, end: 11, event: EV_TEXT, len: 5, code: 0,
+    };
+example next_frame(Conn {
+        p: Proto { server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: 0 },
+        start: 0, end: 1, event: 0, len: 0, code: 0,
+    }, [0x81], [0u8; 5] => [0u8; 5], [0u8; 1] => [0u8; 1])
+    == Conn {
+        p: Proto { server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: 0 },
+        start: 0, end: 1, event: EV_NEED, len: 2, code: 0,
+    };
+example next_frame(Conn {
+        p: Proto { server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: 0 },
+        start: 0, end: 8, event: 0, len: 0, code: 0,
+    }, [0x88, 0x82, 0, 0, 0, 0, 0x03, 0xe8], [0u8; 5] => [0u8; 5], [0u8; 2] => [3, 232])
+    == Conn {
+        p: Proto { server: true, state: CLOSE_RECEIVED, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: 1000 },
+        start: 8, end: 8, event: EV_CLOSE, len: 2, code: 1000,
+    };
+example next_frame(Conn {
+        p: Proto { server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: 0 },
+        start: 0, end: 7, event: 0, len: 0, code: 0,
+    }, [0x81, 0x05, 0x48, 0x65, 0x6c, 0x6c, 0x6f], [0u8; 5] => [0u8; 5], [0u8; 1] => [0u8; 1])
+    == Conn {
+        p: Proto { server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: 0 },
+        start: 0, end: 7, event: -3, len: 0, code: 0,
+    };
+example next_frame(Conn {
+        p: Proto { server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: 0 },
+        start: 0, end: 8, event: 0, len: 0, code: 0,
+    }, [0x81, 0x82, 0, 0, 0, 0, 0xc3, 0x28], [0u8; 2] => [0xc3, 0x28], [0u8; 1] => [0u8; 1])
+    != Conn {
+        p: Proto { server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: MSG_TEXT },
+        start: 8, end: 8, event: EV_TEXT, len: 2, code: 0,
+    };
+example next_frame(Conn {
+        p: Proto { server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: 0 },
+        start: 0, end: 8, event: 0, len: 0, code: 0,
+    }, [0x81, 0x82, 0, 0, 0, 0, 0xc3, 0x28], [0u8; 2] => [0xc3, 0x28], [0u8; 1] => [0u8; 1])
+    == Conn {
+        p: Proto { server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: 0 },
+        start: 0, end: 8, event: -34, len: 0, code: 0,
+    };
+
+/// Move the window `inb[c.start..c.end)` to the front of `inb`. Afterwards
+/// `inb[0..end - start)` holds the bytes the window held.
+pub fn compact(c: Conn, inb: &mut [u8]) -> Conn
+    requires c.start <= c.end && c.end <= inb.len()
+    ensures inb.len() == old(inb).len()
+    ensures result.start == 0 && result.end == c.end - c.start && result.p == c.p
+        && result.event == c.event && result.len == c.len && result.code == c.code
+    ensures forall |i in 0..result.end| inb[i] == old(inb)[c.start + i];
+
+example compact(Conn {
+        p: Proto { server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: 0 },
+        start: 2, end: 4, event: 0, len: 0, code: 0,
+    }, [1, 2, 3, 4] => [3, 4, 3, 4])
+    == Conn {
+        p: Proto { server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: 0 },
+        start: 0, end: 2, event: 0, len: 0, code: 0,
+    };
+example compact(Conn {
+        p: Proto { server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: 0 },
+        start: 2, end: 4, event: 0, len: 0, code: 0,
+    }, [1, 2, 3, 4] => [3, 4, 3, 4])
+    != Conn {
+        p: Proto { server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: 0 },
+        start: 2, end: 4, event: 0, len: 0, code: 0,
+    };
+
+/// Encode one frame with `opcode`, `fin` and payload `data[s..e)` into `wbuf`, if
+/// `ws_proto::tx_frame` allows it. A server's frame is unmasked; a client's is masked
+/// with `k0..k3` (the caller draws a fresh key per frame, RFC 6455 §5.3). On success
+/// `event` is the frame's length, `wbuf[0..event)` is the frame (a header
+/// `parse_header` accepts and the payload, masked) and `p` is the state after it. On a
+/// refusal (`E_SEND_*`, or `E_BUFFER` when `wbuf` is shorter than the payload plus 14)
+/// nothing was written and the state is unchanged.
+pub fn encode(c: Conn, opcode: u8, fin: bool, data: &[u8], s: usize, e: usize, k0: u8, k1: u8, k2: u8, k3: u8, wbuf: &mut [u8]) -> Conn
+    requires proto_ok(c.p) && s <= e && e <= data.len()
+    ensures wbuf.len() == old(wbuf).len()
+    ensures proto_ok(result.p) && result.start == c.start && result.end == c.end
+        && result.len == c.len && result.code == c.code
+    ensures result.event > 0 || result.event == E_BUFFER || result.event == E_SEND_OPCODE
+        || result.event == E_SEND_AFTER_CLOSE || result.event == E_SEND_FRAGMENT
+    ensures result.event <= 0 ==> result.p == c.p
+    ensures result.event > 0 ==> result.event <= wbuf.len() && known_opcode(opcode as int)
+        && (opcode >= 8 ==> fin && e - s <= 125)
+    ensures result.event > 0 ==> header_ok(wbuf@, !c.p.server, (e - s) as int)
+        && payload_len(wbuf@) == e - s && low7(wbuf[0] as int) == opcode && (wbuf[0] >= 128) == fin
+    ensures result.event > 0 && opcode != OP_CLOSE ==> c.p.state == OPEN && result.p.state == OPEN
+    ensures result.event > 0 && opcode == OP_CLOSE ==> (c.p.state == OPEN || c.p.state == CLOSE_RECEIVED)
+        && result.p.state == (if c.p.state == OPEN { CLOSE_SENT } else { CLOSED })
+    ensures result.event > 0 && opcode < 8 ==> (c.p.tx_op == 0) == (opcode != 0);
+
+example encode(Conn {
+        p: Proto { server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: 0 },
+        start: 0, end: 0, event: 0, len: 0, code: 0,
+    }, 1, true, b"hi", 0, 2, 0, 0, 0, 0,
+    [0u8; 16] => [0x81, 2, 104, 105, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    == Conn {
+        p: Proto { server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: SEND_OK },
+        start: 0, end: 0, event: 4, len: 0, code: 0,
+    };
+example encode(Conn {
+        p: Proto { server: false, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: 0 },
+        start: 0, end: 0, event: 0, len: 0, code: 0,
+    }, 1, true, b"Hello", 0, 5, 0x37, 0xfa, 0x21, 0x3d,
+    [0u8; 19] => [0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58, 0, 0, 0, 0, 0, 0, 0, 0])
+    == Conn {
+        p: Proto { server: false, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: SEND_OK },
+        start: 0, end: 0, event: 11, len: 0, code: 0,
+    };
+example encode(Conn {
+        p: Proto { server: true, state: CLOSE_SENT, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: 0 },
+        start: 0, end: 0, event: 0, len: 0, code: 0,
+    }, 1, true, b"hi", 0, 2, 0, 0, 0, 0, [0u8; 16] => [0u8; 16])
+    == Conn {
+        p: Proto { server: true, state: CLOSE_SENT, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: 0 },
+        start: 0, end: 0, event: E_SEND_AFTER_CLOSE, len: 0, code: 0,
+    };
+example encode(Conn {
+        p: Proto { server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: 0 },
+        start: 0, end: 0, event: 0, len: 0, code: 0,
+    }, 1, true, b"hi", 0, 2, 0, 0, 0, 0, [0u8; 15] => [0u8; 15])
+    != Conn {
+        p: Proto { server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: SEND_OK },
+        start: 0, end: 0, event: 4, len: 0, code: 0,
+    };
+
+/// Encode a close frame with `code` and the longest prefix of `reason` that is at most
+/// 123 bytes and ends on a character boundary (actix-ws `Session::close`). Refused with
+/// `E_CLOSE_PAYLOAD` when the code may not be sent (1000..=1003, 1007..=1014,
+/// 3000..=4999) or the reason is not UTF-8; otherwise as `encode`.
+pub fn encode_close(c: Conn, code: u16, reason: &[u8], k0: u8, k1: u8, k2: u8, k3: u8, wbuf: &mut [u8]) -> Conn
+    requires proto_ok(c.p)
+    ensures wbuf.len() == old(wbuf).len()
+    ensures proto_ok(result.p) && result.start == c.start && result.end == c.end
+    ensures result.event <= 0 ==> result.p == c.p
+    ensures result.event > 0 ==> result.event <= wbuf.len() && (c.p.state == OPEN || c.p.state == CLOSE_RECEIVED)
+        && result.p.state == (if c.p.state == OPEN { CLOSE_SENT } else { CLOSED })
+    ensures result.event > 0 ==> code_allowed(code as int, CODES_ACTIX)
+    ensures result.event != 0
+    ensures result.len == c.len && result.code == c.code;
+
+example encode_close(Conn {
+        p: Proto { server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: 0 },
+        start: 0, end: 0, event: 0, len: 0, code: 0,
+    }, 1008, b"ok", 0, 0, 0, 0,
+    [0u8; 18] => [0x88, 4, 3, 240, 111, 107, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    == Conn {
+        p: Proto { server: true, state: CLOSE_SENT, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: SEND_OK },
+        start: 0, end: 0, event: 6, len: 0, code: 0,
+    };
+example encode_close(Conn {
+        p: Proto { server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: 0 },
+        start: 0, end: 0, event: 0, len: 0, code: 0,
+    }, 1005, b"ok", 0, 0, 0, 0, [0u8; 18] => [0u8; 18])
+    == Conn {
+        p: Proto { server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: 0 },
+        start: 0, end: 0, event: E_CLOSE_PAYLOAD, len: 0, code: 0,
+    };
+example encode_close(Conn {
+        p: Proto { server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: 0 },
+        start: 0, end: 0, event: 0, len: 0, code: 0,
+    }, 1005, b"ok", 0, 0, 0, 0, [0u8; 18] => [0u8; 18])
+    != Conn {
+        p: Proto { server: true, state: CLOSE_SENT, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: SEND_OK },
+        start: 0, end: 0, event: 6, len: 0, code: 0,
+    };

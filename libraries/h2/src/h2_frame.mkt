@@ -1,0 +1,214 @@
+fn fail(code: u32) -> Body
+    ensures !result.ok && result.code == code && result.dep == 0
+{
+    Body { ok: false, code: code, start: 0, end: 0, dep: 0 }
+}
+
+/// Writes three big-endian bytes that are already known to fit, leaving the two bytes
+/// after them unchanged.
+fn put3(out: &mut [u8], at: usize, v: u32)
+    requires room(out.len(), at as int, 5) && v <= 16777215
+    ensures out.len() == old(out).len()
+    ensures be24_of(out@, at as int) == v
+    ensures out[at + 3] == old(out)[at + 3] && out[at + 4] == old(out)[at + 4]
+{
+    let b0 = v / 65536;
+    let r0 = v % 65536;
+    let b1 = r0 / 256;
+    let b2 = r0 % 256;
+    out[at] = b0 as u8;
+    out[at + 1] = b1 as u8;
+    out[at + 2] = b2 as u8;
+}
+
+/// Writes four big-endian bytes that are already known to fit.
+fn put4(out: &mut [u8], at: usize, v: u32)
+    requires room(out.len(), at as int, 4)
+    ensures out.len() == old(out).len()
+    ensures be32_of(out@, at as int) == v
+{
+    let b0 = v / 16777216;
+    let r0 = v % 16777216;
+    let b1 = r0 / 65536;
+    let r1 = r0 % 65536;
+    let b2 = r1 / 256;
+    let b3 = r1 % 256;
+    out[at] = b0 as u8;
+    out[at + 1] = b1 as u8;
+    out[at + 2] = b2 as u8;
+    out[at + 3] = b3 as u8;
+}
+
+/// Writes a frame header whose fields are already known to fit. The length bytes are
+/// written last so that their reading is the final fact about the buffer.
+fn head9(out: &mut [u8], at: usize, length: u32, kind: u8, flags: u8, stream: u32)
+    requires room(out.len(), at as int, 9) && length <= 16777215 && stream <= 2147483647
+    ensures out.len() == old(out).len()
+    ensures be24_of(out@, at as int) == length && out[at + 3] == kind && out[at + 4] == flags
+{
+    put4(&mut out, at + 5, stream);
+    out[at + 3] = kind;
+    out[at + 4] = flags;
+    put3(&mut out, at, length);
+}
+
+pub fn be16(buf: &[u8], at: usize) -> u32 {
+    (buf[at] as u32) * 256 + buf[at + 1] as u32
+}
+
+pub fn be32(buf: &[u8], at: usize) -> u32 {
+    (buf[at] as u32) * 16777216 + (buf[at + 1] as u32) * 65536 + (buf[at + 2] as u32) * 256
+        + buf[at + 3] as u32
+}
+
+pub fn be31(buf: &[u8], at: usize) -> u32 {
+    ((buf[at] % 128) as u32) * 16777216 + (buf[at + 1] as u32) * 65536
+        + (buf[at + 2] as u32) * 256 + buf[at + 3] as u32
+}
+
+pub fn put_be32(out: &mut [u8], at: usize, v: u32) -> bool {
+    if at > out.len() || out.len() - at < 4 {
+        return false;
+    }
+    put4(&mut out, at, v);
+    true
+}
+
+pub fn read_head(buf: &[u8], at: usize) -> Option<Head> {
+    if at > buf.len() || buf.len() - at < 9 {
+        return None;
+    }
+    let length = (buf[at] as u32) * 65536 + (buf[at + 1] as u32) * 256 + buf[at + 2] as u32;
+    let stream = be31(&buf, at + 5);
+    Some(Head { length: length, kind: buf[at + 3], flags: buf[at + 4], stream: stream })
+}
+
+pub fn write_head(out: &mut [u8], at: usize, h: Head) -> bool {
+    if at > out.len() || out.len() - at < 9 || h.length > 16777215 || h.stream > 2147483647 {
+        return false;
+    }
+    head9(&mut out, at, h.length, h.kind, h.flags, h.stream);
+    true
+}
+
+pub fn data_body(buf: &[u8], start: usize, end: usize, flags: u8) -> Body {
+    if (flags & PADDED) == 0 {
+        return Body { ok: true, code: 0, start: start, end: end, dep: 0 };
+    }
+    if start == end {
+        return fail(PROTOCOL_ERROR);
+    }
+    let pad = buf[start] as usize;
+    if pad > end - start - 1 {
+        return fail(PROTOCOL_ERROR);
+    }
+    Body { ok: true, code: 0, start: start + 1, end: end - pad, dep: 0 }
+}
+
+pub fn headers_body(buf: &[u8], start: usize, end: usize, flags: u8) -> Body {
+    let padded = (flags & PADDED) != 0;
+    let prioritised = (flags & PRIORITY_FLAG) != 0;
+    if !padded && !prioritised {
+        return Body { ok: true, code: 0, start: start, end: end, dep: 0 };
+    }
+    let mut at = start;
+    let mut pad: usize = 0;
+    if padded {
+        if at == end {
+            return fail(FRAME_SIZE_ERROR);
+        }
+        pad = buf[at] as usize;
+        at = at + 1;
+    }
+    let mut dep: u32 = 0;
+    if prioritised {
+        if end - at < 5 {
+            return fail(FRAME_SIZE_ERROR);
+        }
+        dep = be31(&buf, at);
+        at = at + 5;
+    }
+    if pad > end - at {
+        return fail(PROTOCOL_ERROR);
+    }
+    Body { ok: true, code: 0, start: at, end: end - pad, dep: dep }
+}
+
+pub fn write_empty(out: &mut [u8], at: usize, kind: u8, flags: u8, stream: u32) -> usize {
+    if at > out.len() || out.len() - at < 9 || stream > 2147483647 {
+        return 0;
+    }
+    head9(&mut out, at, 0, kind, flags, stream);
+    9
+}
+
+pub fn write_ping(out: &mut [u8], at: usize, ack: bool, payload: [u8; 8]) -> usize {
+    if at > out.len() || out.len() - at < 17 {
+        return 0;
+    }
+    for i in 0..8usize
+        invariant out.len() == old(out).len()
+    {
+        out[at + 9 + i] = payload[i];
+    }
+    let flags: u8 = if ack { ACK } else { 0 };
+    head9(&mut out, at, 8, PING, flags, 0);
+    17
+}
+
+pub fn write_window_update(out: &mut [u8], at: usize, stream: u32, increment: u32) -> usize {
+    if at > out.len() || out.len() - at < 13 || stream > 2147483647 || increment == 0
+        || increment > 2147483647 {
+        return 0;
+    }
+    head9(&mut out, at, 4, WINDOW_UPDATE, 0, stream);
+    put4(&mut out, at + 9, increment);
+    13
+}
+
+pub fn write_rst(out: &mut [u8], at: usize, stream: u32, code: u32) -> usize {
+    if at > out.len() || out.len() - at < 13 || stream == 0 || stream > 2147483647 {
+        return 0;
+    }
+    head9(&mut out, at, 4, RST_STREAM, 0, stream);
+    put4(&mut out, at + 9, code);
+    13
+}
+
+pub fn write_goaway(out: &mut [u8], at: usize, last: u32, code: u32) -> usize {
+    if at > out.len() || out.len() - at < 17 || last > 2147483647 {
+        return 0;
+    }
+    head9(&mut out, at, 8, GOAWAY, 0, 0);
+    put4(&mut out, at + 9, last);
+    put4(&mut out, at + 13, code);
+    17
+}
+
+pub fn write_data(
+    out: &mut [u8],
+    at: usize,
+    stream: u32,
+    data: &[u8],
+    start: usize,
+    n: usize,
+    end_stream: bool,
+    max_frame: u32,
+) -> usize {
+    if max_frame > 16777215 || n > max_frame as usize || start > data.len()
+        || data.len() - start < n {
+        return 0;
+    }
+    if at > out.len() || out.len() - at < n + 9 || stream == 0 || stream > 2147483647 {
+        return 0;
+    }
+    let base = at + 9;
+    for i in 0..n
+        invariant out.len() == old(out).len()
+    {
+        out[base + i] = data[start + i];
+    }
+    let flags: u8 = if end_stream { END_STREAM } else { 0 };
+    head9(&mut out, at, n as u32, DATA, flags, stream);
+    n + 9
+}

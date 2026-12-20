@@ -1,0 +1,91 @@
+// Differential harness for tokio's `tls_names` (review F2). Records arrive on
+// standard input: one operation byte, a little-endian u16 length and that many
+// bytes (A), a little-endian u16 length and that many bytes (B). Each record
+// prints one line:
+//   op 1: dns_id_matches(A, B)   -> 1 or 0
+//   op 2: host_kind(A)           -> 0..3
+//   op 3: leaf_dns_verdict(A, B) -> 0 or a negative code
+// A or B longer than 16,384 bytes ends the run with exit status 2.
+
+use tls_names::dns_id_matches;
+use tls_names::host_kind;
+use tls_names::leaf_dns_verdict;
+
+fn read_u16() -> Option<usize>
+    uses io
+{
+    let lo: u8 = read_byte()?;
+    let hi: u8 = read_byte()?;
+    Some((lo as usize) + (hi as usize) * 256)
+}
+
+fn read_into(target: &mut [u8], length: usize) -> bool
+    uses io
+{
+    if length > target.len() {
+        return false;
+    }
+    for i in 0..length
+        invariant target.len() == old(target).len()
+    {
+        match read_byte() {
+            Some(value) => {
+                target[i] = value;
+            }
+            None => {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+partial fn main() -> u8
+    uses io, alloc
+{
+    let mut a = [0u8; 16384];
+    let mut b = [0u8; 16384];
+    let mut running: bool = true;
+    while running {
+        let op = match read_byte() {
+            Some(x) => x,
+            None => {
+                return 0;
+            }
+        };
+        let na: usize = match read_u16() { Some(x) => x, None => { return 1; } };
+        if na > 16384 {
+            return 2;
+        }
+        let got_a: bool = read_into(&mut a, na);
+        if !got_a {
+            return 1;
+        }
+        let nb: usize = match read_u16() { Some(x) => x, None => { return 1; } };
+        if nb > 16384 {
+            return 2;
+        }
+        let got_b: bool = read_into(&mut b, nb);
+        if !got_b {
+            return 1;
+        }
+        if op == 1 {
+            let m: bool = dns_id_matches(&a[0..na], &b[0..nb]);
+            if m {
+                print_str("1");
+            } else {
+                print_str("0");
+            }
+        } else if op == 2 {
+            let k: u8 = host_kind(&a[0..na]);
+            print_uint(k as u64);
+        } else if op == 3 {
+            let v: i64 = leaf_dns_verdict(&a[0..na], &b[0..nb]);
+            print_int(v);
+        } else {
+            print_str("unknown");
+        }
+        println();
+    }
+    0
+}

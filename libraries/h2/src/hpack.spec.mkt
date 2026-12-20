@@ -1,0 +1,378 @@
+// HPACK (RFC 7541): integer and string primitives, the static table, the dynamic table
+// with size updates and eviction, a strict decoder with a bounded header list, and a
+// simple encoder that uses static-table references and literals without indexing.
+//
+// A *field list* is the form in which this module hands header fields to and from the
+// connection engine: each field is two big-endian octets of name length, two of value
+// length, the name and the value. `field_at` reads one field, `put_field` appends one.
+
+/// Entries of the static table (RFC 7541 Appendix A).
+pub const STATIC_LEN: u64 = 61;
+
+/// Octets of dynamic table storage, and the largest table size a decoder accepts.
+pub const TABLE_CAPACITY: usize = 4096;
+
+/// Slots of the dynamic table. Every entry counts at least 32 octets, so 4096 / 32.
+pub const TABLE_SLOTS: usize = 128;
+
+/// Decoder outcomes.
+pub const DECODED: u8 = 0;
+/// The block is not valid HPACK: a COMPRESSION_ERROR (RFC 9113 §4.3).
+pub const MALFORMED: u8 = 1;
+/// The decoded header list is larger than the bound or than the output buffer.
+pub const TOO_LARGE: u8 = 2;
+
+/// The dynamic table: entries in a ring of slots, their octets in a ring over `data`.
+/// `size` is the RFC 7541 §4.1 size, `max` the current maximum set by size updates, and
+/// `limit` the SETTINGS_HEADER_TABLE_SIZE the decoder advertised.
+///
+/// The fields are public so that other modules' specifications can name a table value.
+/// Every operation requires `table_ok` or `ring_ok` and re-checks each index it uses.
+pub struct Table {
+    pub data: [u8; 4096],
+    pub start: [u16; 128],
+    pub name_len: [u16; 128],
+    pub value_len: [u16; 128],
+    pub first: usize,
+    pub count: usize,
+    pub tail: usize,
+    pub used: usize,
+    pub size: usize,
+    pub max: usize,
+    pub limit: usize,
+}
+
+/// The ring bookkeeping is in range.
+pub spec fn ring_ok(t: Table) -> bool {
+    t.max <= t.limit && t.limit <= 4096 && t.count <= 128 && t.first < 128 && t.tail < 4096
+        && t.used <= 4096 && t.size <= 4096
+}
+
+/// The ring is in range and the table is within its negotiated size.
+pub spec fn table_ok(t: Table) -> bool {
+    ring_ok(t) && t.size <= t.max
+}
+
+/// The result of decoding an integer (RFC 7541 §5.1): its value and the position after it.
+#[derive(Copy)]
+pub struct Int {
+    pub ok: bool,
+    pub value: u64,
+    pub next: usize,
+}
+
+/// The result of decoding a string (RFC 7541 §5.2): the decoded length and the position
+/// after it in the block. `code` is MALFORMED or TOO_LARGE when `ok` is false.
+#[derive(Copy)]
+pub struct Str {
+    pub ok: bool,
+    pub code: u8,
+    pub len: usize,
+    pub next: usize,
+}
+
+/// One field of a field list: the name and value spans and where the next field starts.
+#[derive(Copy)]
+pub struct Field {
+    pub ok: bool,
+    pub name: usize,
+    pub name_len: usize,
+    pub value: usize,
+    pub value_len: usize,
+    pub next: usize,
+}
+
+/// The result of decoding a header block: the octets of field list written and the
+/// number of fields.
+#[derive(Copy)]
+pub struct Block {
+    pub status: u8,
+    pub used: usize,
+    pub count: usize,
+}
+
+/// An empty dynamic table for a decoder that advertised `limit` (capped at 4096).
+pub fn new_table(limit: usize) -> Table
+    ensures table_ok(result) && result.count == 0 && result.size == 0
+    ensures result.limit == (if limit <= 4096 { limit } else { 4096 })
+    ensures result.max == result.limit;
+
+/// The current size of the dynamic table in RFC 7541 octets.
+pub fn table_size(t: &Table) -> usize
+    ensures result == t.size;
+
+/// The number of entries in the dynamic table.
+pub fn table_len(t: &Table) -> usize
+    ensures result == t.count;
+
+/// Writes dynamic table entry `d` (1 is the newest) as a field list entry at `out[at..]`.
+/// Returns the octets written, or zero when there is no such entry or it does not fit.
+pub fn table_entry(t: &Table, d: u64, out: &mut [u8], at: usize) -> usize
+    requires ring_ok(t)
+    ensures out.len() == old(out).len()
+    ensures result > 0 ==> 1 <= d && d <= t.count && at + result <= out.len();
+
+/// Decodes the integer at `at` with an N-bit prefix, reading no further than `end`. Values
+/// above 2^32-1 and encodings longer than five continuation octets are refused.
+pub fn decode_int(buf: &[u8], at: usize, end: usize, prefix: u32) -> Int
+    requires at <= end && end <= buf.len() && 1 <= prefix && prefix <= 8
+    ensures result.ok ==> at < result.next && result.next <= end && result.value <= 4294967295;
+
+/// Encodes `value` with an N-bit prefix at `at`, the bits of `first` above the prefix
+/// forming the representation's pattern. Returns the octets written, at most six, or zero
+/// when they do not fit.
+pub fn encode_int(out: &mut [u8], at: usize, value: u64, prefix: u32, first: u8) -> usize
+    requires 1 <= prefix && prefix <= 8 && value <= 4294967295
+    ensures out.len() == old(out).len()
+    ensures result <= 6
+    ensures result > 0 ==> at + result <= out.len()
+    ensures result == 0 ==> out@ == old(out)@;
+
+/// Decodes the string literal at `at` of `buf[..end)` into `out[oat..lim)`, undoing Huffman
+/// coding when the H bit is set.
+pub fn decode_string(buf: &[u8], at: usize, end: usize, out: &mut [u8], oat: usize, lim: usize) -> Str
+    requires at <= end && end <= buf.len() && oat <= lim && lim <= out.len()
+    ensures out.len() == old(out).len()
+    ensures result.ok ==> at < result.next && result.next <= end && result.len <= lim - oat
+    ensures !result.ok ==> result.code == MALFORMED || result.code == TOO_LARGE;
+
+/// Reads the field at `at` of the field list `list[..end)`.
+pub fn field_at(list: &[u8], at: usize, end: usize) -> Field
+    requires end <= list.len()
+    ensures result.ok
+        ==> at + 4 == result.name
+            && result.name + result.name_len == result.value
+            && result.value + result.value_len == result.next
+            && result.next <= end;
+
+/// Appends the field `name: value` to a field list at `at`. Returns the octets written,
+/// `4 + name.len() + value.len()`, or zero when they do not fit or a length exceeds 65535.
+pub fn put_field(list: &mut [u8], at: usize, name: &[u8], value: &[u8]) -> usize
+    ensures list.len() == old(list).len()
+    ensures result == 0 || result == 4 + name.len() + value.len()
+    ensures result > 0 ==> at + result <= list.len() && name.len() <= 65535 && value.len() <= 65535;
+
+/// Decodes the complete header block `block` into a field list at `out[at..]`. A dynamic
+/// table size update is accepted only before the first field and only up to the table's
+/// limit. The header list size (RFC 9113 §6.5.2: name, value and 32 octets per field) may
+/// not exceed `max_list`. The table stays within its negotiated size whatever the input.
+pub fn decode_block(t: &mut Table, block: &[u8], out: &mut [u8], at: usize, max_list: usize) -> Block
+    requires table_ok(t)
+    ensures table_ok(t) && t.limit == old(t).limit
+    ensures out.len() == old(out).len()
+    ensures result.status == DECODED ==> at + result.used <= out.len()
+    ensures result.status == DECODED || result.status == MALFORMED || result.status == TOO_LARGE;
+
+/// Encodes the field list `list[start..end)` as a header block at `out[at..]`, with a
+/// dynamic table size update to zero first when `zero_table` is set. Fields use static
+/// table references where one matches and literals without indexing otherwise, with
+/// Huffman coding where it is shorter and `huffman` is set. Returns the octets written,
+/// or zero when the list is malformed or the block does not fit.
+pub fn encode_block(
+    list: &[u8],
+    start: usize,
+    end: usize,
+    out: &mut [u8],
+    at: usize,
+    huffman: bool,
+    zero_table: bool,
+) -> usize
+    requires start <= end && end <= list.len()
+    ensures out.len() == old(out).len()
+    ensures result > 0 ==> at + result <= out.len();
+
+example new_table(256) == Table {
+    data: [0; 4096],
+    start: [0; 128],
+    name_len: [0; 128],
+    value_len: [0; 128],
+    first: 0,
+    count: 0,
+    tail: 0,
+    used: 0,
+    size: 0,
+    max: 256,
+    limit: 256,
+};
+example new_table(9000) != Table {
+    data: [0; 4096],
+    start: [0; 128],
+    name_len: [0; 128],
+    value_len: [0; 128],
+    first: 0,
+    count: 0,
+    tail: 0,
+    used: 0,
+    size: 0,
+    max: 9000,
+    limit: 9000,
+};
+example table_size(Table {
+    data: [0; 4096],
+    start: [0; 128],
+    name_len: [0; 128],
+    value_len: [0; 128],
+    first: 0,
+    count: 1,
+    tail: 3,
+    used: 3,
+    size: 35,
+    max: 4096,
+    limit: 4096,
+}) == 35;
+example table_size(Table {
+    data: [0; 4096],
+    start: [0; 128],
+    name_len: [0; 128],
+    value_len: [0; 128],
+    first: 0,
+    count: 1,
+    tail: 3,
+    used: 3,
+    size: 35,
+    max: 4096,
+    limit: 4096,
+}) != 3;
+example table_len(Table {
+    data: [0; 4096],
+    start: [0; 128],
+    name_len: [0; 128],
+    value_len: [0; 128],
+    first: 0,
+    count: 1,
+    tail: 3,
+    used: 3,
+    size: 35,
+    max: 4096,
+    limit: 4096,
+}) == 1;
+example table_len(Table {
+    data: [0; 4096],
+    start: [0; 128],
+    name_len: [0; 128],
+    value_len: [0; 128],
+    first: 0,
+    count: 1,
+    tail: 3,
+    used: 3,
+    size: 35,
+    max: 4096,
+    limit: 4096,
+}) != 0;
+example table_entry(
+    Table {
+        data: [0; 4096],
+        start: [0; 128],
+        name_len: [0; 128],
+        value_len: [0; 128],
+        first: 0,
+        count: 0,
+        tail: 0,
+        used: 0,
+        size: 0,
+        max: 4096,
+        limit: 4096,
+    },
+    1,
+    [0, 0, 0, 0] => [0, 0, 0, 0],
+    0,
+) == 0;
+example table_entry(
+    Table {
+        data: [0; 4096],
+        start: [0; 128],
+        name_len: [0; 128],
+        value_len: [0; 128],
+        first: 0,
+        count: 0,
+        tail: 0,
+        used: 0,
+        size: 0,
+        max: 4096,
+        limit: 4096,
+    },
+    1,
+    [0, 0, 0, 0] => [0, 0, 0, 0],
+    0,
+) != 4;
+example decode_int([31, 154, 10], 0, 3, 5) == Int { ok: true, value: 1337, next: 3 };
+example decode_int([31, 154], 0, 2, 5) == Int { ok: false, value: 0, next: 0 };
+example decode_int([10], 0, 1, 5) != Int { ok: true, value: 10, next: 2 };
+example encode_int([0, 0, 0] => [31, 154, 10], 0, 1337, 5, 0) == 3;
+example encode_int([0, 0] => [0, 0], 0, 1337, 5, 0) != 3;
+example decode_string([3, 97, 98, 99], 0, 4, [0, 0, 0] => [97, 98, 99], 0, 3)
+    == Str { ok: true, code: 0, len: 3, next: 4 };
+example decode_string([3, 97, 98, 99], 0, 4, [0, 0, 0] => [97, 98, 99], 0, 3)
+    != Str { ok: true, code: 0, len: 4, next: 4 };
+example field_at([0, 1, 0, 2, 97, 98, 99], 0, 7)
+    == Field { ok: true, name: 4, name_len: 1, value: 5, value_len: 2, next: 7 };
+example field_at([0, 1, 0, 2, 97, 98, 99], 0, 7)
+    != Field { ok: true, name: 4, name_len: 1, value: 5, value_len: 2, next: 8 };
+example put_field([0, 0, 0, 0, 0, 0, 0] => [0, 1, 0, 2, 97, 98, 99], 0, [97], [98, 99]) == 7;
+example put_field([0, 0, 0, 0, 0, 0] => [0, 0, 0, 0, 0, 0], 0, [97], [98, 99]) != 7;
+example decode_block(
+    Table {
+        data: [0; 4096],
+        start: [0; 128],
+        name_len: [0; 128],
+        value_len: [0; 128],
+        first: 0,
+        count: 0,
+        tail: 0,
+        used: 0,
+        size: 0,
+        max: 4096,
+        limit: 4096,
+    } => Table {
+        data: [0; 4096],
+        start: [0; 128],
+        name_len: [0; 128],
+        value_len: [0; 128],
+        first: 0,
+        count: 0,
+        tail: 0,
+        used: 0,
+        size: 0,
+        max: 4096,
+        limit: 4096,
+    },
+    [130],
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] => [0, 7, 0, 3, 58, 109, 101, 116, 104, 111, 100, 71, 69, 84],
+    0,
+    16384,
+) == Block { status: 0, used: 14, count: 1 };
+example decode_block(
+    Table {
+        data: [0; 4096],
+        start: [0; 128],
+        name_len: [0; 128],
+        value_len: [0; 128],
+        first: 0,
+        count: 0,
+        tail: 0,
+        used: 0,
+        size: 0,
+        max: 4096,
+        limit: 4096,
+    } => Table {
+        data: [0; 4096],
+        start: [0; 128],
+        name_len: [0; 128],
+        value_len: [0; 128],
+        first: 0,
+        count: 0,
+        tail: 0,
+        used: 0,
+        size: 5000,
+        max: 4096,
+        limit: 4096,
+    },
+    [130],
+    [0, 0] => [0, 0],
+    0,
+    16384,
+) != Block { status: 1, used: 0, count: 0 };
+example encode_block([0, 7, 0, 3, 58, 109, 101, 116, 104, 111, 100, 71, 69, 84], 0, 14, [0] => [130], 0, false, false)
+    == 1;
+example encode_block([0, 7, 0, 3, 58, 109, 101, 116, 104, 111, 100, 71, 69, 84], 0, 14, [0] => [130], 0, false, false)
+    != 2;

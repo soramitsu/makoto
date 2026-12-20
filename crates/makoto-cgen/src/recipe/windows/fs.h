@@ -147,7 +147,10 @@ static int64_t open_path(const WCHAR *path, uint8_t mode, bool temporary) {
     return save_handle((uintptr_t)h, mode == 2 ? DIRECTORY : mode == 3 ? LOCKFILE : REGULAR);
 }
 int64_t mk_os_open(const uint8_t *p, uint64_t cap, uint64_t n, uint8_t mode) {
-    if (mode > 5) return -22;
+    if (mode > 7) return -22;
+    // Modes 6 and 7 (no link in any component, D-206) have no Windows walk yet.
+    if (mode > 5) return -95; // ENOTSUP
+
     if (cancelled()) return -125;
     WCHAR *path = path_arg(p, cap, n);
     if (!path) return -22;
@@ -326,6 +329,24 @@ int64_t mk_os_file_snapshot(int64_t id, uint8_t *out, uint64_t cap) {
     stamp(times.changed, words + 6);
     memcpy(out, words, 64);
     return end_io(s, 64);
+}
+// POSIX mode bits and numeric owners do not describe a Windows security descriptor
+// (D-206). Nothing is written.
+int64_t mk_os_file_stat(int64_t id, uint8_t *out, uint64_t cap) {
+    (void)id;
+    (void)out;
+    (void)cap;
+    return -95; // ENOTSUP
+}
+
+// D-214: the path form of os_file_stat, refused for the same reason. Nothing is written.
+int64_t mk_os_path_stat(const uint8_t *path, uint64_t cap, uint64_t n, uint8_t *out, uint64_t out_cap) {
+    (void)path;
+    (void)cap;
+    (void)n;
+    (void)out;
+    (void)out_cap;
+    return -95; // ENOTSUP
 }
 
 // FileFullDirectoryInfo returns several records per call. Keep the unread

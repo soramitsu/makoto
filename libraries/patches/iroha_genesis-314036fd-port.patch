@@ -1,0 +1,815 @@
+diff --git a/Kamotsu.toml b/Kamotsu.toml
+index 456c68f..90c31c7 100644
+--- a/Kamotsu.toml
++++ b/Kamotsu.toml
+@@ -7,7 +7,7 @@ edition = "2027"
+ makoto = "0.1.0"
+ 
+ [library]
+-modules = ["genesis_fees", "genesis_epoch", "genesis_roster"]
++modules = ["genesis_fees", "genesis_epoch", "genesis_roster", "signed_genesis"]
+ 
+ [dependencies]
+ iroha_primitives = { path = "../iroha_primitives" }
+diff --git a/NOTES.md b/NOTES.md
+new file mode 100644
+index 0000000..7649e07
+--- /dev/null
++++ b/NOTES.md
+@@ -0,0 +1,111 @@
++# iroha_genesis port notes (lane D)
++
++Catalog pin `314036fd`, local branch `fix/native-check`. Lane D (NIUE-SURFACE
++item 18) adds `signed_genesis`. The inherited modules (`genesis_roster`,
++`genesis_fees`, `genesis_epoch`) belong to the Iroha integration lane, which
++closed their open obligations on 2026-12-19 (f679d6b, ab92b73, 3a302ff);
++lane D committed `signed_genesis` on top once the library checked.
++
++## `signed_genesis` (lane D)
++
++`decode(wire, used) -> Option<SignedGenesis>` ports
++`iroha_genesis::decode_signed_genesis` (crates/iroha_genesis/src/
++bounded_manifest.rs:197 at Iroha db4e1e46) for Niue's use: decode the
++versioned compact SignedBlock frame Torii serves for height 1 without an
++operator SHA-256 pin, and return the header hash (`SignedBlock::hash()`),
++entries root, creation time and the spans of the four SignedBlock fields, so
++the caller can compare the hash with its NetworkId and then authenticate the
++signer and roster (`genesis_roster::read_issued` does that for pinned
++files). `MAX_SIGNED_GENESIS_BYTES_V1` = 64 MiB as Rust.
++
++Accepted: version byte 1 and the whole declared frame
++(`compact_record::signed_block`), exactly four SignedBlock fields, a header
++of at most 512 bytes that `block_header::decode` accepts, height 1, no
++parent, and transaction entries whose Merkle root equals the header's.
++Stricter than Rust: instruction payloads inside the entries are not decoded
++(the caller's authentication reads the ones it uses), and a mismatched
++entries root is refused at decode time rather than later.
++
++Evidence so far: in the probe check below `signed_genesis` contributes no
++open obligation (front end and its own obligations pass); its examples are
++refusals only. No known-answer genesis has been run through it: the only
++recorded genesis bodies are the ones `genesis_roster`'s conformance uses
++with their SHA-256 pins, and that run needs the library to check first.
++
++## How this library checks
++
++0.1 library, checked through 0.2 roots in the committed in-place closure
++(libraries/ivm_abi/conformance/lane_d/check.sh). A root that calls only
++`signed_genesis::decode` (`probe_signed_genesis`) checks the whole library:
++
++```sh
++libraries/ivm_abi/conformance/lane_d/check.sh probe_signed_genesis probe_iroha_genesis
++```
++
++- Before 2026-12-19 12:50 (frozen kamotsu `target/head-d5d61bd`): 36 open
++  obligations, all in the inherited modules (`genesis_roster` 17,
++  `genesis_fees` 10, `genesis_epoch` 9), in the committed closure and in the
++  services export alike; `signed_genesis` added none.
++- 2026-12-19 after the integration lane's 3a302ff, with `signed_genesis`
++  from the working tree: `probe_signed_genesis` check passed, 24,001
++  obligations, 1,383 functions, 948 examples (closure prepared about 13:00).
++  The integration lane's run of the same probe at 12:50 gave 23,819, 1,367
++  functions, 943 examples, with the same iroha_genesis tree (3a302ff plus
++  the uncommitted `signed_genesis`, so the module was in both). The 182
++  obligations, 16 functions and 5 examples are `iroha_data_model` 0ebf7cc
++  (12:51:45, "Add account_address::refusal and instruction_box::frame_schema":
++  `account_address::refusal` with 14 private helpers and
++  `instruction_box::frame_schema`, 16 functions and 5 examples in its diff),
++  which landed between the two closures. Reproduced with check.sh's OVERRIDE: iroha_data_model at
++  b7b0815 (its tip at 12:50) gives 23,819 / 1,367 / 943, at 9e4fd70 (its tip
++  at 13:00, notes only after 0ebf7cc) 24,001 / 1,383 / 948. kamotsu prints
++  only totals (also with `--message-format json`), so no per-module count
++  exists; the attribution rests on the one changed library and the exact
++  function and example counts. After iroha_data_model dcbf61d (13:07, a new
++  fee module) the same probe gives 24,138.
++
++## `signed_genesis` conformance (written, blocked)
++
++`conformance/signed_genesis` (uncommitted: it does not check yet) decodes
++signed genesis bodies that Rust wrote and compares the header hash with the
++hash Rust recorded next to each, then checks seven mutations per body for
++refusal (truncated, trailing byte, version 2, schema byte, payload byte,
++empty, 40-byte prefix):
++
++```sh
++DRIVERS=iroha_genesis/conformance/signed_genesis libraries/ivm_abi/conformance/lane_d/check.sh drivers
++```
++
++Known answers: 183 `genesis.signed.nrt` files, each next to a
++`genesis.expected_hash`, under `~/soramitsudev/byacco2/.local/` (local test
++networks of another project on this Mac, written 2026-12-11 to 12-19 by
++`kagami localnet`). kagami came from that project's sibling Iroha checkout,
++`byacco2/.siblings/iroha`, cloned from the shared Iroha checkout on
++2026-12-11 00:20 and checked out at 6b37af41 at 00:24, never moved since
++(its reflog), which is the `IROHA_COMMIT` of byacco2's
++`rust-sibling-pins.env`. 6b37af41 is an ancestor of db4e1e46 (427 commits
++earlier). Between the two, `git diff 6b37af41 db4e1e46` changes nothing in
++`crates/norito/src`, only a test file in `crates/iroha_data_model/src/block`,
++and in the account and transaction code only verification logic and
++constructors (`AccountId` still serialises its controller: account.rs
++`SerializePayload` now reads `self.controller()`); so the SignedBlock frame,
++header and entry encoding these files use are the same at db4e1e46. All
++183 carry the same frame schema hash (b19667a9...). The files are not
++copied here.
++
++Blocked: building the driver (2026-12-19 13:20 and 13:43, closure with
++iroha_data_model dcbf61d) leaves one obligation of the inherited
++`genesis_fees` open, `genesis_fees::policy#s49.overflow.1` at
++src/genesis_fees.mkt:325 (`r.at += 1`, "no bounded linear refutation;
++omitted premise: unsupported nested quantifier"), although
++`probe_signed_genesis` proves the same library in the same closure. So the
++proof of that line depends on the program that links the library. It is the
++integration lane's module (lane D does not touch it); reported to the
++coordinator. No body has gone through `decode` yet.
++
++## Public API
++
++`genesis_epoch`: `npos_context`, `permissioned_context`, `global`,
++`encode_global`; `genesis_fees`: `original`, `global`, `policy`;
++`genesis_roster`: `read`, `read_issued`; `signed_genesis` (new):
++`decode`, `SignedGenesis`, `MAX_SIGNED_GENESIS_BYTES_V1`.
+diff --git a/src/genesis_epoch.mkt b/src/genesis_epoch.mkt
+index c7062f1..3a5d0ce 100644
+--- a/src/genesis_epoch.mkt
++++ b/src/genesis_epoch.mkt
+@@ -7,7 +7,9 @@ fn scalar(w: &mut Writer, out: &mut [u8], width: usize, value: u64) {
+     encoder::write_word(&mut w, &mut out, width, value);
+ }
+ 
+-fn generation(roster: &Roster) -> [u8; 32] {
++fn generation(roster: &Roster) -> [u8; 32]
++    requires roster.count <= 31
++{
+     let mut h = sha2::new();
+     let tag = b"iroha:validator-generation:v1\0";
+     let version = [1u8, 0];
+@@ -19,10 +21,16 @@ fn generation(roster: &Roster) -> [u8; 32] {
+     sha2::update(&mut h, &zero);
+     sha2::update(&mut h, &count);
+     let mut i: usize = 0;
+-    while i < roster.count decreases roster.count - i {
++    while i < roster.count
++        invariant i <= roster.count && roster.count <= 31
++        decreases roster.count - i
++    {
+         let mut key = [0u8; 48];
+         let mut j: usize = 0;
+-        while j < key.len() decreases key.len() - j {
++        while j < key.len()
++            invariant j <= key.len() && i < roster.count && roster.count <= 31
++            decreases key.len() - j
++        {
+             key[j] = roster.keys[i * 48 + j];
+             j += 1;
+         }
+@@ -32,7 +40,9 @@ fn generation(roster: &Roster) -> [u8; 32] {
+     sha2::finalize(&h)
+ }
+ 
+-fn authorization(w: &mut Writer, out: &mut [u8], roster: &Roster, last: u64) {
++fn authorization(w: &mut Writer, out: &mut [u8], roster: &Roster, last: u64)
++    requires roster.count <= 31
++{
+     let mark = encoder::begin_field(&mut w, &mut out);
+     scalar(&mut w, &mut out, 2, 1);
+     encoder::write_field(&mut w, &mut out, &roster.header_hash);
+@@ -51,18 +61,26 @@ fn authorization(w: &mut Writer, out: &mut [u8], roster: &Roster, last: u64) {
+     encoder::finish_field(&mut w, &mut out, mark);
+ }
+ 
+-fn committee(w: &mut Writer, out: &mut [u8], roster: &Roster) {
++fn committee(w: &mut Writer, out: &mut [u8], roster: &Roster)
++    requires roster.count <= 31
++{
+     let mark = encoder::begin_field(&mut w, &mut out);
+     encoder::write_count(&mut w, &mut out, roster.count as u64);
+     let mut i: usize = 0;
+-    while i < roster.count decreases roster.count - i {
++    while i < roster.count
++        invariant i <= roster.count && roster.count <= 31
++        decreases roster.count - i
++    {
+         let member = encoder::begin_field(&mut w, &mut out);
+         let peer = encoder::begin_field(&mut w, &mut out);
+         let public_key = encoder::begin_field(&mut w, &mut out);
+         encoder::write_count(&mut w, &mut out, 49);
+         scalar(&mut w, &mut out, 1, 2);
+         let mut j: usize = 0;
+-        while j < 48 decreases 48 - j {
++        while j < 48
++            invariant j <= 48 && i < roster.count && roster.count <= 31
++            decreases 48 - j
++        {
+             scalar(&mut w, &mut out, 1, roster.keys[48*i+j] as u64);
+             j += 1;
+         }
+@@ -70,7 +88,10 @@ fn committee(w: &mut Writer, out: &mut [u8], roster: &Roster) {
+         encoder::finish_field(&mut w, &mut out, peer);
+         let mut pop = [0u8; 96];
+         j = 0;
+-        while j < pop.len() decreases pop.len() - j {
++        while j < pop.len()
++            invariant j <= pop.len() && i < roster.count && roster.count <= 31
++            decreases pop.len() - j
++        {
+             pop[j] = roster.proofs[96*i+j];
+             j += 1;
+         }
+@@ -83,7 +104,10 @@ fn committee(w: &mut Writer, out: &mut [u8], roster: &Roster) {
+     encoder::finish_field(&mut w, &mut out, mark);
+ }
+ 
+-fn encode(roster: &Roster, layout: DaLayout, last: u64, seed: [u8; 32], mode: u64, bytes: &mut [u8]) -> Option<usize> {
++fn encode(roster: &Roster, layout: DaLayout, last: u64, seed: [u8; 32], mode: u64, bytes: &mut [u8]) -> Option<usize>
++    ensures (last == 0 || seed == [0u8; 32] || (roster.header_hash[31] & 1) == 0
++        || !(4 <= roster.count && roster.count <= 31 && roster.count % 3 == 1)) ==> result == None
++{
+     if !sumeragi::global_size(roster.count) || (roster.header_hash[31] & 1) == 0
+         || seed == [0u8; 32] || last == 0
+         || da_manifest::geometry(layout.max_payload, layout) == None {
+@@ -120,7 +144,10 @@ fn framed_digest(bytes: &[u8], n: usize) -> Option<[u8; 32]> {
+     Some(digest)
+ }
+ 
+-fn context(roster: &Roster, layout: DaLayout, last: u64, seed: [u8; 32], mode: u64) -> Option<[u8; 32]> {
++fn context(roster: &Roster, layout: DaLayout, last: u64, seed: [u8; 32], mode: u64) -> Option<[u8; 32]>
++    ensures (last == 0 || seed == [0u8; 32] || (roster.header_hash[31] & 1) == 0
++        || !(4 <= roster.count && roster.count <= 31 && roster.count % 3 == 1)) ==> result == None
++{
+     let mut bytes = [0u8; 8192];
+     let size = encode(&roster, layout, last, seed, mode, &mut bytes);
+     match size { Some(n) => framed_digest(&bytes, n), None => None }
+diff --git a/src/genesis_epoch.spec.mkt b/src/genesis_epoch.spec.mkt
+index 7d79a1c..5a4d996 100644
+--- a/src/genesis_epoch.spec.mkt
++++ b/src/genesis_epoch.spec.mkt
+@@ -3,10 +3,20 @@ use da_manifest::DaLayout;
+ 
+ /// Derive the canonical generation-zero context from the verified roster and signed
+ /// NPoS parameters. The caller authenticates the supplied deployment and election.
+-pub fn npos_context(roster: &Roster, layout: DaLayout, last: u64, seed: [u8; 32]) -> Option<[u8; 32]>;
++/// Refused (None) for a zero last height, an all-zero seed, a network hash without the
++/// low bit of its last byte set, or a roster that is not a Global production size.
++#[contract_model("sha256:9e280fb188b549ee55636c5dad02a1f0e51cb8a5f4771f4c62e051cf92c224ea")]
++pub fn npos_context(roster: &Roster, layout: DaLayout, last: u64, seed: [u8; 32]) -> Option<[u8; 32]>
++    ensures (last == 0 || seed == [0u8; 32] || (roster.header_hash[31] & 1) == 0
++        || !(4 <= roster.count && roster.count <= 31 && roster.count % 3 == 1)) ==> result == None;
+ /// Derive the fixed permissioned genesis interval and network-specific leader seed
+ /// when hashing the initial permissioned context. The caller authenticates its inputs.
+-pub fn permissioned_context(roster: &Roster, layout: DaLayout) -> Option<[u8; 32]>;
++/// Refused (None) for a network hash without the low bit of its last byte set or a roster
++/// that is not a Global production size. The pure model decides the layout cases.
++#[contract_model("sha256:2a55c2c068ef3d5d21fcd4da4eb7fbd885a652a4706493e24a6ce356277dee18")]
++pub fn permissioned_context(roster: &Roster, layout: DaLayout) -> Option<[u8; 32]>
++    ensures ((roster.header_hash[31] & 1) == 0
++        || !(4 <= roster.count && roster.count <= 31 && roster.count % 3 == 1)) ==> result == None;
+ 
+ /// The Global generation-zero signing context and its inclusive last height.
+ #[derive(Copy)]
+@@ -16,7 +26,11 @@ pub struct GlobalEpoch {
+ }
+ /// Reconstruct the initial Global signing context using the roster and the policy
+ /// decoded from the same operator-pinned signed genesis original.
+-pub fn global(roster: &Roster, policy: &genesis_consensus::Initial) -> Option<GlobalEpoch>;
++/// Refused (None) for an independent data space or a roster that is not a Global
++/// production size, or whose network hash lacks the low bit of its last byte.
++pub fn global(roster: &Roster, policy: &genesis_consensus::Initial) -> Option<GlobalEpoch>
++    ensures (policy.handshake.dataspace_id != 0 || (roster.header_hash[31] & 1) == 0
++        || !(4 <= roster.count && roster.count <= 31 && roster.count % 3 == 1)) ==> result == None;
+ 
+ /// Location of the bare epoch in the caller's canonical signed-context frame.
+ #[derive(Copy)]
+@@ -27,4 +41,50 @@ pub struct EncodedGlobal {
+ /// Write the canonical Global generation-zero frame into a caller-owned buffer.
+ /// Eight KiB suffices for every supported committee. Use only a successful result.
+ /// The original bare context occupies payload.start..payload.end in the same buffer.
+-pub fn encode_global(roster: &Roster, policy: &genesis_consensus::Initial, out: &mut [u8]) -> Option<EncodedGlobal>;
++/// Refused (None) under the same conditions as global(); an independent data space is
++/// refused before anything is written.
++pub fn encode_global(roster: &Roster, policy: &genesis_consensus::Initial, out: &mut [u8]) -> Option<EncodedGlobal>
++    ensures (policy.handshake.dataspace_id != 0 || (roster.header_hash[31] & 1) == 0
++        || !(4 <= roster.count && roster.count <= 31 && roster.count % 3 == 1)) ==> result == None
++    ensures policy.handshake.dataspace_id != 0 ==> out == old(out);
++
++const UNSET_NETWORK: Roster = Roster { header_hash: [0u8; 32], count: 4, keys: [0u8; 1488], proofs: [0u8; 2976] };
++const FOUR: Roster = Roster { header_hash: [1u8; 32], count: 4, keys: [0u8; 1488], proofs: [0u8; 2976] };
++const LAYOUT: DaLayout = DaLayout {
++    chunk_size: 262144, data_shards: 4, parity_shards: 2, max_payload: 16777216, max_chunks: 1024,
++};
++const DATASPACE: genesis_consensus::Initial = genesis_consensus::Initial {
++    handshake: genesis_consensus::Metadata {
++        npos: false,
++        block_cadence_ms: 0,
++        wire_protocol_version: 0,
++        consensus_fingerprint: [0u8; 32],
++        layout: LAYOUT,
++        nexus_amx_context_hash: [0u8; 32],
++        execution_policy_hash: [0u8; 32],
++        dataspace_id: 1,
++        parent_network: [0u8; 32],
++    },
++    election: genesis_consensus::Election {
++        epoch_seed: [0u8; 32],
++        epoch_length_blocks: 0,
++        xor_asset_definition_id: [0u8; 16],
++        max_validators: 0,
++        min_self_bond: quantity::Quantity { magnitude: [0u8; 64], scale: 0 },
++        min_nomination_bond: quantity::Quantity { magnitude: [0u8; 64], scale: 0 },
++        finality_margin_blocks: 0,
++        evidence_horizon_blocks: 0,
++        activation_lag_blocks: 0,
++        slashing_delay_blocks: 0,
++    },
++};
++
++example npos_context(FOUR, LAYOUT, 0, [1u8; 32]) == None;
++example npos_context(FOUR, LAYOUT, 0, [1u8; 32]) != Some([0u8; 32]);
++example permissioned_context(UNSET_NETWORK, LAYOUT) == None;
++example permissioned_context(UNSET_NETWORK, LAYOUT) != Some([0u8; 32]);
++example global(FOUR, DATASPACE) == None;
++example global(FOUR, DATASPACE) != Some(GlobalEpoch { context: [0u8; 32], last_height: 0 });
++example encode_global(FOUR, DATASPACE, [0u8; 4] => [0u8; 4]) == None;
++example encode_global(FOUR, DATASPACE, [0u8; 4] => [0u8; 4]) != Some(EncodedGlobal {
++    payload: payload::Span { start: 0, end: 0 }, last_height: 0 });
+diff --git a/src/genesis_fees.mkt b/src/genesis_fees.mkt
+index 92bb88c..bf76529 100644
+--- a/src/genesis_fees.mkt
++++ b/src/genesis_fees.mkt
+@@ -6,12 +6,19 @@ struct Cursor {
+     at: usize,
+     end: usize,
+ }
+-fn take(d: &[u8], r: &mut Cursor, expected: &[u8]) -> bool {
++fn take(d: &[u8], r: &mut Cursor, expected: &[u8]) -> bool
++    requires r.end <= d.len()
++    ensures r.end == old(r).end
++    ensures result ==> r.at == old(r).at + expected.len() && r.at <= r.end
++    ensures !result ==> r.at == old(r).at
++{
+     if r.at > r.end || expected.len() > r.end - r.at {
+         return false;
+     }
+     let mut i: usize = 0;
+     while i < expected.len()
++        invariant i <= expected.len() && r.at <= r.end && expected.len() <= r.end - r.at
++        invariant r.end <= d.len() && r.at == old(r).at && r.end == old(r).end
+         decreases expected.len() - i
+     {
+         if d[r.at + i] != expected[i] {
+@@ -22,13 +29,23 @@ fn take(d: &[u8], r: &mut Cursor, expected: &[u8]) -> bool {
+     r.at += expected.len();
+     true
+ }
+-fn string(d: &[u8], r: &mut Cursor) -> Option<Span> {
++fn string(d: &[u8], r: &mut Cursor) -> Option<Span>
++    requires r.end <= d.len()
++    ensures r.end == old(r).end
++    ensures match result {
++        Some(s) => old(r).at + 2 <= r.at && r.at <= r.end
++            && old(r).at < s.start && s.start <= s.end && s.end < r.at,
++        None => old(r).at <= r.at,
++    }
++{
+     if r.at >= r.end || d[r.at] != 34 {
+         return None;
+     }
+     r.at += 1;
+     let start = r.at;
+     while r.at < r.end && d[r.at] != 34
++        invariant start <= r.at && r.at <= r.end && r.end <= d.len()
++        invariant start == old(r).at + 1 && r.end == old(r).end
+         decreases r.end - r.at
+     {
+         // Every supported scalar has a canonical unescaped representation.
+@@ -44,7 +61,14 @@ fn string(d: &[u8], r: &mut Cursor) -> Option<Span> {
+     r.at += 1;
+     Some(Span { start: start, end: end })
+ }
+-fn money(d: &[u8], r: &mut Cursor, key: &[u8]) -> Option<Quantity> {
++fn money(d: &[u8], r: &mut Cursor, key: &[u8]) -> Option<Quantity>
++    requires r.end <= d.len()
++    ensures r.end == old(r).end && old(r).at <= r.at
++    ensures match result {
++        Some(_) => old(r).at + key.len() + 2 <= r.at && r.at <= r.end,
++        None => true,
++    }
++{
+     let ok = take(&d, &mut r, &key);
+     if !ok {
+         return None;
+@@ -55,7 +79,14 @@ fn money(d: &[u8], r: &mut Cursor, key: &[u8]) -> Option<Quantity> {
+         None => None,
+     }
+ }
+-fn account(d: &[u8], r: &mut Cursor, network: u16) -> Option<[u8; 32]> {
++fn account(d: &[u8], r: &mut Cursor, network: u16) -> Option<[u8; 32]>
++    requires r.end <= d.len()
++    ensures r.end == old(r).end && old(r).at <= r.at
++    ensures match result {
++        Some(_) => old(r).at + 2 <= r.at && r.at <= r.end,
++        None => true,
++    }
++{
+     let read = string(&d, &mut r);
+     let s = match read {
+         Some(v) => v,
+@@ -98,7 +129,14 @@ struct Fields {
+     per_instruction: Quantity,
+     per_gas: Quantity,
+ }
+-fn fields(d: &[u8], json: Span, network: u16) -> Option<Fields> {
++fn fields(d: &[u8], json: Span, network: u16) -> Option<Fields>
++    ensures match result {
++        // {"base_fee":"…" then ,"fee_asset_id": at least: 12 + 2 + 16 bytes.
++        Some(f) => json.start + 30 <= json.end && json.end <= d.len()
++            && json.start <= f.exempt.start && f.exempt.start <= f.exempt.end && f.exempt.end <= json.end,
++        None => true,
++    }
++{
+     if json.start > json.end || json.end > d.len() {
+         return None;
+     }
+@@ -186,6 +224,8 @@ fn fields(d: &[u8], json: Span, network: u16) -> Option<Fields> {
+     let mut n: usize = 0;
+     let mut prior = [0u8; 32];
+     while r.at < r.end && d[r.at] != 93
++        invariant start <= r.at && start + n <= r.at && r.at <= r.end
++        invariant r.end == json.end && json.end <= d.len() && json.start + 30 <= start
+         decreases r.end - r.at
+     {
+         if n != 0 {
+@@ -277,9 +317,17 @@ pub fn policy(wire: &[u8], json: Span, discriminant: u16, out: &mut [u8]) -> Opt
+     let mut r = Cursor { at: f.exempt.start, end: f.exempt.end };
+     let mut i: usize = 0;
+     while i < f.count
++        invariant r.at <= r.end && r.end == f.exempt.end && f.exempt.end <= json.end
++        invariant json.end <= wire.len() && json.start + 30 <= json.end
+         decreases f.count - i
+     {
+         if i != 0 {
++            // Skip the separator. At the end of the span account() could only refuse
++            // (its Some case needs two bytes), so refusing here is the same outcome,
++            // and the bound on the step no longer rests on the length of the wire.
++            if r.at >= r.end {
++                return None;
++            }
+             r.at += 1;
+         }
+         let v = account(&wire, &mut r, discriminant);
+diff --git a/src/genesis_fees.spec.mkt b/src/genesis_fees.spec.mkt
+index 04363e9..9fd7f1a 100644
+--- a/src/genesis_fees.spec.mkt
++++ b/src/genesis_fees.spec.mkt
+@@ -15,7 +15,11 @@ pub fn original(
+     used: usize,
+     original_sha256: [u8; 32],
+     issuer: [u8; 32],
+-) -> Option<Span>;
++) -> Option<Span>
++    ensures match result {
++        Some(_) => 41 <= used && used <= wire.len(),
++        None => true,
++    };
+ /// Recover all eight typed fields and emit the complete compact canonical frame.
+ /// Supports single Ed25519 accounts in the selected I105 address-network policy.
+ pub fn global(
+@@ -25,7 +29,30 @@ pub fn global(
+     issuer: [u8; 32],
+     discriminant: u16,
+     out: &mut [u8],
+-) -> Option<Projection>;
++) -> Option<Projection>
++    ensures match result {
++        Some(_) => 41 <= used && used <= wire.len(),
++        None => true,
++    }
++    ensures !(41 <= used && used <= wire.len()) ==> out == old(out);
+ /// Encode the canonical fee JSON value separately from its signed origin. Only a
+ /// successful global() binds this projection to its authenticated genesis owner.
+-pub fn policy(wire: &[u8], json: Span, discriminant: u16, out: &mut [u8]) -> Option<Projection>;
++/// A successful projection implies a JSON span within the buffer of at least 30 bytes
++/// (the base fee member and the fee asset key).
++pub fn policy(wire: &[u8], json: Span, discriminant: u16, out: &mut [u8]) -> Option<Projection>
++    ensures match result {
++        Some(_) => json.start + 30 <= json.end && json.end <= wire.len(),
++        None => true,
++    }
++    ensures !(json.start + 30 <= json.end && json.end <= wire.len()) ==> out == old(out);
++
++const NO_PROJECTION: Projection = Projection {
++    original: Span { start: 0, end: 0 }, payload: Span { start: 0, end: 0 }, exemptions: 0,
++};
++
++example original([1u8; 8], 8, [0u8; 32], [0u8; 32]) == None;
++example original([1u8; 8], 8, [0u8; 32], [0u8; 32]) != Some(Span { start: 0, end: 0 });
++example global([1u8; 8], 8, [0u8; 32], [0u8; 32], 753, [0u8; 4] => [0u8; 4]) == None;
++example global([1u8; 8], 8, [0u8; 32], [0u8; 32], 753, [0u8; 4] => [0u8; 4]) != Some(NO_PROJECTION);
++example policy([1u8; 8], Span { start: 0, end: 8 }, 753, [0u8; 4] => [0u8; 4]) == None;
++example policy([1u8; 8], Span { start: 0, end: 8 }, 753, [0u8; 4] => [0u8; 4]) != Some(NO_PROJECTION);
+diff --git a/src/genesis_roster.mkt b/src/genesis_roster.mkt
+index b9f0f7b..55fa6b2 100644
+--- a/src/genesis_roster.mkt
++++ b/src/genesis_roster.mkt
+@@ -13,10 +13,13 @@ fn insert(r: &mut Roster, key: &[u8; 48], pop: &[u8; 96]) -> bool {
+     let mut at: usize = 0;
+     let mut selected = false;
+     while at < r.count && !selected
++        invariant r.count < 31 && at <= r.count
++        invariant selected ==> at < r.count
+         decreases 2 * (r.count - at) + if selected { 0 } else { 1 }
+     {
+         let mut i: usize = 0;
+         while i < 48 && r.keys[48 * at + i] == key[i]
++            invariant i <= 48 && at < r.count && r.count < 31
+             decreases 48 - i
+         {
+             i += 1;
+@@ -35,10 +38,12 @@ fn insert(r: &mut Roster, key: &[u8; 48], pop: &[u8; 96]) -> bool {
+     }
+     let mut seat = r.count;
+     while seat > at
++        invariant at <= seat && seat <= r.count && r.count < 31
+         decreases seat - at
+     {
+         let mut i: usize = 0;
+         while i < 96
++            invariant i <= 96 && at < seat && seat <= r.count && r.count < 31
+             decreases 96 - i
+         {
+             r.proofs[96 * seat + i] = r.proofs[96 * (seat - 1) + i];
+@@ -51,6 +56,7 @@ fn insert(r: &mut Roster, key: &[u8; 48], pop: &[u8; 96]) -> bool {
+     }
+     let mut i: usize = 0;
+     while i < 96
++        invariant i <= 96 && at <= r.count && r.count < 31
+         decreases 96 - i
+     {
+         r.proofs[96 * at + i] = pop[i];
+@@ -235,7 +241,9 @@ fn entry(wire: &[u8], row: Span, roster: &mut Roster, issuer: Option<[u8; 32]>)
+     done(&ops)
+ }
+ 
+-fn pinned(data: &[u8], used: usize, expected: [u8; 32]) -> bool {
++fn pinned(data: &[u8], used: usize, expected: [u8; 32]) -> bool
++    requires used <= data.len()
++{
+     if used == data.len() {
+         return sha2::digest(&data) == expected;
+     }
+@@ -243,10 +251,12 @@ fn pinned(data: &[u8], used: usize, expected: [u8; 32]) -> bool {
+     let mut chunk = [0u8; 256];
+     let mut at: usize = 0;
+     while used - at >= chunk.len()
++        invariant at <= used && used <= data.len()
+         decreases used - at
+     {
+         let mut i: usize = 0;
+         while i < chunk.len()
++            invariant i <= chunk.len() && at + chunk.len() <= used && used <= data.len()
+             decreases chunk.len() - i
+         {
+             chunk[i] = data[at + i];
+@@ -256,6 +266,7 @@ fn pinned(data: &[u8], used: usize, expected: [u8; 32]) -> bool {
+         at += chunk.len();
+     }
+     while at < used
++        invariant at <= used && used <= data.len()
+         decreases used - at
+     {
+         let b = [data[at]];
+@@ -301,13 +312,16 @@ fn signed_header(wire: &[u8], sigs: Span, key: &[u8; 32], identity: &[u8; 32]) -
+     ed25519_dalek::verify_prime_order(&key, &bytes, &identity)
+ }
+ 
+-fn signed_entries(wire: &[u8], inputs: Span, root: [u8; 32]) -> bool {
++fn signed_entries(wire: &[u8], inputs: Span, root: [u8; 32]) -> bool
++    requires inputs.start <= inputs.end && inputs.end <= wire.len()
++{
+     if root == [0u8; 32] {
+         return false;
+     }
+     let mut entries = block_entries::start(Deployment { genesis: true, network: [0u8; 32] });
+     let mut at = inputs.start;
+     while at < inputs.end
++        invariant at <= inputs.end && inputs.end <= wire.len()
+         decreases inputs.end - at
+     {
+         let accepted = block_entries::push(&mut entries, wire[at]);
+@@ -324,7 +338,13 @@ fn inspect(
+     used: usize,
+     expected_sha256: [u8; 32],
+     issuer: Option<[u8; 32]>,
+-) -> Option<Roster> {
++) -> Option<Roster>
++    ensures match result {
++        Some(r) => 41 <= used && used <= wire.len() && used <= 8388608 && wire[0] == 1
++            && 4 <= r.count && r.count <= 31 && r.count % 3 == 1,
++        None => true,
++    }
++{
+     if used > wire.len() || used < 41 || used > 8388608 || !pinned(&wire, used, expected_sha256) {
+         return None;
+     }
+diff --git a/src/genesis_roster.spec.mkt b/src/genesis_roster.spec.mkt
+index eca912b..57df3f7 100644
+--- a/src/genesis_roster.spec.mkt
++++ b/src/genesis_roster.spec.mkt
+@@ -10,7 +10,14 @@ pub struct Roster {
+ }
+ /// Open an operator-pinned V1 genesis and verify the unique peer registrations and every proof.
+ /// The SHA-256 pin covers the entire original file, including the version and Norito header.
+-pub fn read(wire: &[u8], used: usize, expected_sha256: [u8; 32]) -> Option<Roster>;
++/// A successful read implies a complete V1 frame (version byte 1) of 41 bytes to 8 MiB
++/// within the buffer, and a roster of a Global production size (4 to 31 seats, 3f + 1).
++pub fn read(wire: &[u8], used: usize, expected_sha256: [u8; 32]) -> Option<Roster>
++    ensures match result {
++        Some(r) => 41 <= used && used <= wire.len() && used <= 8388608 && wire[0] == 1
++            && 4 <= r.count && r.count <= 31 && r.count % 3 == 1,
++        None => true,
++    };
+ 
+ /// Also authenticate the sole index-zero block signature, all sole-authority genesis-domain
+ /// transactions, and their ordered Merkle commitment under an independent Ed25519 signer.
+@@ -19,4 +26,20 @@ pub fn read_issued(
+     used: usize,
+     expected_sha256: [u8; 32],
+     signer: [u8; 32],
+-) -> Option<Roster>;
++) -> Option<Roster>
++    ensures match result {
++        Some(r) => 41 <= used && used <= wire.len() && used <= 8388608 && wire[0] == 1
++            && 4 <= r.count && r.count <= 31 && r.count % 3 == 1,
++        None => true,
++    };
++
++// Construct the large key and proof buffers in the specification so their
++// representation stays compact inside Some.
++spec fn empty_roster() -> Roster {
++    Roster { header_hash: [0u8; 32], count: 0, keys: [0u8; 1488], proofs: [0u8; 2976] }
++}
++
++example read([1u8; 8], 8, [0u8; 32]) == None;
++example read([1u8; 8], 8, [0u8; 32]) != Some(empty_roster());
++example read_issued([1u8; 8], 8, [0u8; 32], [0u8; 32]) == None;
++example read_issued([1u8; 8], 8, [0u8; 32], [0u8; 32]) != Some(empty_roster());
+diff --git a/src/signed_genesis.mkt b/src/signed_genesis.mkt
+new file mode 100644
+index 0000000..5b9c874
+--- /dev/null
++++ b/src/signed_genesis.mkt
+@@ -0,0 +1,92 @@
++use signed_payload::Deployment;
++use compact_record::reader;
++use compact_record::field;
++use compact_record::done;
++
++// The transaction entries of a genesis block hash to the header's root.
++fn entries_match(wire: &[u8], inputs: Span, root: [u8; 32]) -> bool
++    requires inputs.start <= inputs.end && inputs.end <= wire.len()
++{
++    if root == [0u8; 32] {
++        return false;
++    }
++    let mut entries = block_entries::start(Deployment { genesis: true, network: [0u8; 32] });
++    let mut at = inputs.start;
++    while at < inputs.end
++        invariant inputs.start <= at && at <= inputs.end && inputs.end <= wire.len()
++        decreases inputs.end - at
++    {
++        let accepted = block_entries::push(&mut entries, wire[at]);
++        if !accepted {
++            return false;
++        }
++        at += 1;
++    }
++    block_entries::matches_root(&entries, Some(root))
++}
++
++pub fn decode(wire: &[u8], used: usize) -> Option<SignedGenesis> {
++    if used > wire.len() || used < 41 || used > MAX_SIGNED_GENESIS_BYTES_V1 {
++        return None;
++    }
++    let framed = compact_record::signed_block(&wire, used);
++    let block = match framed {
++        Some(v) => v,
++        None => {
++            return None;
++        }
++    };
++    let mut outer = reader(&wire, block);
++    let signatures = field(&wire, &mut outer);
++    let body = field(&wire, &mut outer);
++    let execution = field(&wire, &mut outer);
++    let certificate = field(&wire, &mut outer);
++    if !done(&outer) {
++        return None;
++    }
++    let mut root = reader(&wire, body);
++    let header = field(&wire, &mut root);
++    let inputs = field(&wire, &mut root);
++    if !root.ok || header.end - header.start > 512 || header.end > used || inputs.end > used {
++        return None;
++    }
++    let mut bytes = [0u8; 512];
++    let n = header.end - header.start;
++    let mut j: usize = 0;
++    while j < n
++        invariant j <= n && n <= 512 && header.start <= header.end && header.end <= wire.len()
++            && n == header.end - header.start
++        decreases n - j
++    {
++        bytes[j] = wire[header.start + j];
++        j += 1;
++    }
++    let decoded = block_header::decode(&bytes, n);
++    let identity = match decoded {
++        Some(v) => v,
++        None => {
++            return None;
++        }
++    };
++    let mut hdr = reader(&wire, header);
++    let height = field(&wire, &mut hdr);
++    let parent = field(&wire, &mut hdr);
++    if !hdr.ok
++        || compact_record::word(&wire, height, 8) != Some(1u64)
++        || parent.end - parent.start != 1
++        || wire[parent.start] != 0
++        || identity.height != 1
++        || !entries_match(&wire, inputs, identity.entry_root) {
++        return None;
++    }
++    Some(SignedGenesis {
++        hash: identity.hash,
++        entry_root: identity.entry_root,
++        creation_time_ms: identity.creation_time_ms,
++        signatures: signatures,
++        header: header,
++        inputs: inputs,
++        execution: execution,
++        certificate: certificate,
++    })
++}
+diff --git a/src/signed_genesis.spec.mkt b/src/signed_genesis.spec.mkt
+new file mode 100644
+index 0000000..09b31c0
+--- /dev/null
++++ b/src/signed_genesis.spec.mkt
+@@ -0,0 +1,57 @@
++// `iroha_genesis::decode_signed_genesis` (NIUE-SURFACE item 18): decode one
++// in-memory signed genesis body, the versioned compact SignedBlock frame that
++// Torii serves for height 1, without an operator SHA-256 pin. Unlike
++// `genesis_roster::read`, nothing is trusted here: the caller compares the
++// returned header hash with its NetworkId (`NetworkId::from_genesis_hash`)
++// and then authenticates the signer and roster.
++use payload::Span;
++
++/// `SIGNED_GENESIS_MAX_BYTES_V1` (64 MiB).
++pub const MAX_SIGNED_GENESIS_BYTES_V1: usize = 67108864;
++
++/// A decoded signed genesis: the header identity and the spans of the
++/// SignedBlock fields in the caller's buffer.
++#[derive(Copy)]
++pub struct SignedGenesis {
++    /// `SignedBlock::hash()`, the marked `HashOf<BlockHeader>`.
++    pub hash: [u8; 32],
++    /// The header's transaction entries root (nonzero, marked).
++    pub entry_root: [u8; 32],
++    pub creation_time_ms: u64,
++    pub signatures: Span,
++    pub header: Span,
++    pub inputs: Span,
++    pub execution: Span,
++    pub certificate: Span,
++}
++
++/// Decode wire[0..used]: version byte 1 and the whole declared compact
++/// SignedBlock frame, the four SignedBlock fields with nothing after them, a
++/// header of at most 512 bytes that `block_header::decode` accepts, height 1,
++/// no parent, and transaction entries whose Merkle root equals the header's
++/// entry root. Empty and oversized bodies are refused (64 MiB, as Rust).
++/// Stricter than Rust: instruction payloads inside the entries are not
++/// decoded here (the caller's authentication reads the ones it uses), and an
++/// entries root that does not match the header is refused at decode time
++/// rather than by the later authentication.
++pub fn decode(wire: &[u8], used: usize) -> Option<SignedGenesis>
++    ensures match result {
++        Some(g) => 41 <= used && used <= wire.len() && used <= 67108864
++            && g.header.start <= g.header.end && g.header.end <= used
++            && g.inputs.start <= g.inputs.end && g.inputs.end <= used,
++        None => true,
++    };
++
++const NO_GENESIS: SignedGenesis = SignedGenesis {
++    hash: [0u8; 32],
++    entry_root: [0u8; 32],
++    creation_time_ms: 0,
++    signatures: Span { start: 0, end: 0 },
++    header: Span { start: 0, end: 0 },
++    inputs: Span { start: 0, end: 0 },
++    execution: Span { start: 0, end: 0 },
++    certificate: Span { start: 0, end: 0 },
++};
++
++example decode([1u8; 8], 8) == None;
++example decode([1u8; 8], 8) != Some(NO_GENESIS);

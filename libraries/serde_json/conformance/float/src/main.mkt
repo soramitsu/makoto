@@ -1,0 +1,158 @@
+// Conformance driver for json_float. Reads records from standard input and
+// prints one line per record; compare_float.py builds the records and derives
+// every expected line independently (Python float arithmetic and repr).
+//
+// Records (integers big-endian):
+//   'p' positive(1) significand(8) exponent(4, two's complement)
+//       -> `<from_parts bits, 16 hex digits> <shortest text or none>`
+//   's' bits(8) capacity(1) at(1)
+//       -> `<text>` or `none`; the text is written into a zeroed buffer of
+//          `capacity` bytes at offset `at`; a `!` is printed first when any
+//          byte outside the returned range changed.
+
+const HEX: [u8; 16] = b"0123456789abcdef";
+
+fn read_u64(width: usize) -> Option<u64>
+    uses io
+{
+    let mut v: u64 = 0;
+    let mut i: usize = 0;
+    while i < width && i < 8
+        invariant i <= width
+        decreases width - i
+    {
+        let b = match read_byte() {
+            Some(x) => x,
+            None => {
+                return None;
+            }
+        };
+        v = (v <<% 8u32) | (b as u64);
+        i += 1;
+    }
+    Some(v)
+}
+
+fn print_hex64(v: u64)
+    uses io
+{
+    let mut text: [u8; 16] = [0u8; 16];
+    let mut i: usize = 0;
+    while i < 16
+        invariant i <= 16
+        decreases 16 - i
+    {
+        let shift = ((15 - i) * 4) as u32;
+        text[i] = HEX[((v >> shift) % 16) as usize];
+        i += 1;
+    }
+    print_bytes(&text[0..16]);
+}
+
+fn print_text(bits: u64, capacity: usize, at: usize)
+    uses io
+{
+    let mut out: [u8; 64] = [0u8; 64];
+    let mut c = capacity;
+    if c > 64 {
+        c = 64;
+    }
+    let n = json_float::shortest(bits, &mut out[0..c], at);
+    if n == 0 {
+        let mut j: usize = 0;
+        while j < 64
+            invariant j <= 64
+            decreases 64 - j
+        {
+            if out[j] != 0 {
+                print_str("!");
+                break;
+            }
+            j += 1;
+        }
+        print_str("none");
+        return;
+    }
+    let mut touched = false;
+    let mut j: usize = 0;
+    while j < 64
+        invariant j <= 64
+        decreases 64 - j
+    {
+        if (j < at || j >= n) && out[j] != 0 {
+            touched = true;
+        }
+        j += 1;
+    }
+    if touched {
+        print_str("!");
+    }
+    print_bytes(&out[at..n]);
+}
+
+fn main() -> u8
+    uses io
+{
+    let mut r: u64 = 0;
+    while r < 1000000000
+        decreases 1000000000 - r
+    {
+        let op = match read_byte() {
+            Some(v) => v,
+            None => {
+                return 0;
+            }
+        };
+        if op == 112 {
+            let positive = match read_byte() {
+                Some(v) => v,
+                None => {
+                    return 1;
+                }
+            };
+            let significand = match read_u64(8) {
+                Some(v) => v,
+                None => {
+                    return 1;
+                }
+            };
+            let exponent = match read_u64(4) {
+                Some(v) => v,
+                None => {
+                    return 1;
+                }
+            };
+            let bits = json_float::from_parts(positive == 1, significand, (exponent as% u32) as% i32);
+            print_hex64(bits);
+            print_str(" ");
+            print_text(bits, 64, 0);
+        } else {
+            if op == 115 {
+                let bits = match read_u64(8) {
+                    Some(v) => v,
+                    None => {
+                        return 1;
+                    }
+                };
+                let capacity = match read_byte() {
+                    Some(v) => v,
+                    None => {
+                        return 1;
+                    }
+                };
+                let at = match read_byte() {
+                    Some(v) => v,
+                    None => {
+                        return 1;
+                    }
+                };
+                print_text(bits, capacity as usize, at as usize);
+            } else {
+                return 2;
+            }
+        }
+        println();
+        r += 1;
+    }
+    1
+}

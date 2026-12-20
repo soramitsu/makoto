@@ -383,6 +383,11 @@ fn function(p: &Program, id: FnId, f: &Func, cases: Option<&makoto_interp::Check
     }
     let body = f.body.as_ref().ok_or_else(|| shape(f.span, "a function without a body"))?;
     let mut ex = Exec::new(p, &f.locals, This::Fn(id));
+    // Pins in every reachable declaration have already been checked. Test
+    // functions retain the independent concrete projection rule.
+    if cases.is_some() && !f.test {
+        ex.enable_models();
+    }
     let ids: Vec<LocalId> = params.iter().map(|(l, _)| *l).collect();
     let mut st = entry_state(&mut ex, &ids, f.span)?;
     assume_requires(&ex, &mut st, &f.requires)?;

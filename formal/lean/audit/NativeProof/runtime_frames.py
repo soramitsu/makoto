@@ -11,6 +11,27 @@ from runtime_arithmetic import block
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
 
+# The arithmetic checker starts with both contract checking and closed-test
+# reduction disabled. Keep the entire ghost arm so an action outside either
+# guard changes this audit even when both guarded bodies are untouched.
+GHOST_BODY = """
+    if self.check {
+        let mut bounds = Vec::new();
+        self.ghost(fr, s.site, s.span, k, &mut bounds)?;
+    } else if let Some((test, visits)) = &mut self.reduction {
+        if *test == fr.fid {
+            let GhostKind::Assert { prop, .. } = k else { return internal("unsupported closed test ghost") };
+            let env = Env::new(&fr.slots, Some(&fr.entry));
+            let mut evaluator = Evaluator::new(self.p, self.limits).strict();
+            if !matches!(evaluator.truth(&env, prop), Ok(true)) {
+                return Err(Abort::Inconclusive("closed test assertion did not reduce to true".into()));
+            }
+            *visits.entry(s.site.0).or_default() += 1;
+        }
+    }
+    Ok(Step::Next)
+"""
+
 
 def compact(s):
     # This subset has no strings containing whitespace apart from diagnostics.
@@ -316,10 +337,10 @@ def translated(source):
         },""",
         "StmtKind::While{..}=>Ok(Step::Loop(s)),",
         "StmtKind::Call{dst,callee,args,ghost_args}=>self.call(fr,s,*dst,callee,args,ghost_args),",
-        "StmtKind::Ghost(k)=>{if self.check{let mut bounds=Vec::new();self.ghost(fr,s.site,s.span,k,&mut bounds)?;}Ok(Step::Next)}",
     ]:
         if compact(fragment) not in compact(source):
             raise ValueError(f"unsupported block dispatch {fragment}")
+    exact(source, "StmtKind::Ghost(k) => {", GHOST_BODY)
     exact(source, "StmtKind::Return { value } => {", """
         let v=match value{Some(o)=>self.operand(fr,o)?,None=>Value::Unit,};
         if self.check{self.check_return(fr,s,&v);}
@@ -391,6 +412,7 @@ def main():
         ("done.slots.truncate(done.nparams);", "done.slots.truncate(0);"),
         ("Writeback::Root(pl.local)", "Writeback::Root(LocalId(0))"),
         ("std::mem::replace(&mut finals[k], Slot::Uninit)", "Slot::Uninit"),
+        ("StmtKind::Ghost(k) => {", "StmtKind::Ghost(k) => { fr.slots.clear();"),
     ]:
         if source.count(original) != 1:
             raise ValueError(f"missing frame mutant target: {original}")
@@ -446,7 +468,7 @@ def writeAt (s : Slots) (p : CoreExec.Place) (v : Value) : Option Slots := do
     elif path.read_text() != text:
         raise SystemExit("Rust frame handling changed; regenerate and prove the frame semantics")
     print(
-        "Matched slots, single-index places and frame scheduling, rejected five frame mutants and lifted the bounds mutant."
+        "Matched slots, single-index places and frame scheduling, rejected six frame mutants and lifted the bounds mutant."
     )
 
 

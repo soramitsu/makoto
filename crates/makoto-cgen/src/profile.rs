@@ -29,6 +29,7 @@ fn type_02(def: &TypeDef) -> bool {
 
 pub(crate) fn func_02(f: &Func) -> bool {
     f.partial
+        || f.clear_registers
         || f.effects.iter().any(|e| e.is_02())
         || f.intrinsic.is_some_and(Intrinsic::is_02)
         || ty_02(&f.ret)

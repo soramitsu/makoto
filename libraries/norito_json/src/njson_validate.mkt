@@ -1,0 +1,626 @@
+// The validator: one pass over the text with a recursive value scanner
+// (depth bounded by `room`), the number range rule, and a duplicate-key
+// check per object at its closing brace. Contracts: njson_validate.spec.mkt.
+
+use njson_lex::skip_ws;
+use njson_lex::string_end;
+use njson_lex::number_end;
+use njson_lex::number_in_range;
+use njson_lex::literal_end;
+
+/// One decoded character of a key: a Unicode scalar value and the offset
+/// just past its source form. `end` marks the closing quote (or a malformed
+/// form, which a validated key never has).
+#[derive(Copy)]
+struct Cp {
+    end: bool,
+    code: u32,
+    next: usize,
+}
+
+fn cp_end(p: usize) -> Cp
+    ensures result.end
+{
+    Cp { end: true, code: 0, next: p }
+}
+
+fn hex_digit(b: u8) -> u32
+    ensures result <= 16
+{
+    if b >= 48 && b <= 57 {
+        return (b - 48) as u32;
+    }
+    if b >= 65 && b <= 70 {
+        return (b - 55) as u32;
+    }
+    if b >= 97 && b <= 102 {
+        return (b - 87) as u32;
+    }
+    16
+}
+
+fn hex4(text: &[u8], at: usize) -> u32
+    requires at <= text.len()
+    ensures result <= 65536
+    ensures result < 65536 ==> text.len() - at >= 4
+{
+    if text.len() - at < 4 {
+        return 65536;
+    }
+    let a = hex_digit(text[at]);
+    let b = hex_digit(text[at + 1]);
+    let c = hex_digit(text[at + 2]);
+    let d = hex_digit(text[at + 3]);
+    if a > 15 || b > 15 || c > 15 || d > 15 {
+        return 65536;
+    }
+    a * 4096 + b * 256 + c * 16 + d
+}
+
+fn cont(b: u8) -> u32
+    ensures result <= 64
+{
+    if b >= 128 && b <= 191 {
+        return (b - 128) as u32;
+    }
+    64
+}
+
+/// Decodes the escape at `p` (a backslash) the way `decode_string_with_output`
+/// does (lib.rs 4220-4256): simple escapes, `\uXXXX`, and a high surrogate
+/// escape followed by a low one as one scalar value.
+fn escape_cp(text: &[u8], p: usize) -> Cp
+    requires p < text.len()
+    ensures !result.end ==> p < result.next && result.next <= text.len()
+{
+    let n = text.len();
+    if n - p < 2 {
+        return cp_end(p);
+    }
+    let c = text[p + 1];
+    if c == 34 || c == 92 || c == 47 {
+        return Cp { end: false, code: c as u32, next: p + 2 };
+    }
+    if c == 98 {
+        return Cp { end: false, code: 8, next: p + 2 };
+    }
+    if c == 102 {
+        return Cp { end: false, code: 12, next: p + 2 };
+    }
+    if c == 110 {
+        return Cp { end: false, code: 10, next: p + 2 };
+    }
+    if c == 114 {
+        return Cp { end: false, code: 13, next: p + 2 };
+    }
+    if c == 116 {
+        return Cp { end: false, code: 9, next: p + 2 };
+    }
+    if c != 117 {
+        return cp_end(p);
+    }
+    let u = hex4(&text, p + 2);
+    if u > 65535 {
+        return cp_end(p);
+    }
+    if u >= 55296 && u <= 56319 && n - p >= 12 {
+        if text[p + 6] == 92 && text[p + 7] == 117 {
+            let l = hex4(&text, p + 8);
+            if l >= 56320 && l <= 57343 {
+                return Cp { end: false, code: 65536 + (u - 55296) * 1024 + (l - 56320), next: p + 12 };
+            }
+        }
+    }
+    Cp { end: false, code: u, next: p + 6 }
+}
+
+/// Decodes the raw UTF-8 sequence at `p` (lead byte at least 0x80).
+fn raw_cp(text: &[u8], p: usize) -> Cp
+    requires p < text.len()
+    ensures !result.end ==> p < result.next && result.next <= text.len()
+{
+    let n = text.len();
+    let b = text[p];
+    if b >= 194 && b <= 223 {
+        if n - p < 2 {
+            return cp_end(p);
+        }
+        let c = cont(text[p + 1]);
+        if c > 63 {
+            return cp_end(p);
+        }
+        return Cp { end: false, code: ((b - 192) as u32) * 64 + c, next: p + 2 };
+    }
+    if b >= 224 && b <= 239 {
+        if n - p < 3 {
+            return cp_end(p);
+        }
+        let c = cont(text[p + 1]);
+        let d = cont(text[p + 2]);
+        if c > 63 || d > 63 {
+            return cp_end(p);
+        }
+        return Cp { end: false, code: ((b - 224) as u32) * 4096 + c * 64 + d, next: p + 3 };
+    }
+    if b >= 240 && b <= 244 {
+        if n - p < 4 {
+            return cp_end(p);
+        }
+        let c = cont(text[p + 1]);
+        let d = cont(text[p + 2]);
+        let e = cont(text[p + 3]);
+        if c > 63 || d > 63 || e > 63 {
+            return cp_end(p);
+        }
+        return Cp {
+            end: false,
+            code: ((b - 240) as u32) * 262144 + c * 4096 + d * 64 + e,
+            next: p + 4,
+        };
+    }
+    cp_end(p)
+}
+
+/// The character of a string body at `p`.
+fn next_cp(text: &[u8], p: usize) -> Cp
+    requires p <= text.len()
+    ensures !result.end ==> p < result.next && result.next <= text.len()
+{
+    if p >= text.len() {
+        return cp_end(p);
+    }
+    let b = text[p];
+    if b == 34 {
+        return cp_end(p);
+    }
+    if b == 92 {
+        let r = escape_cp(&text, p);
+        return r;
+    }
+    if b < 128 {
+        return Cp { end: false, code: b as u32, next: p + 1 };
+    }
+    let r = raw_cp(&text, p);
+    r
+}
+
+/// Compares the decoded texts of the string tokens whose opening quotes are
+/// at `a` and `b`, scalar value by scalar value: 0 less, 1 equal, 2 greater.
+/// Equal results are exactly equal decoded keys (the Rust compares the
+/// decoded `String`s in its `BTreeSet`; UTF-8 is injective).
+fn key_cmp(text: &[u8], a: usize, b: usize) -> u8
+    ensures result <= 2
+{
+    let n = text.len();
+    if a >= n || b >= n {
+        return 1;
+    }
+    let mut i = a + 1;
+    let mut j = b + 1;
+    while i < n
+        invariant i <= n && j <= n && n == text.len()
+        decreases n - i
+    {
+        let x = next_cp(&text, i);
+        let y = next_cp(&text, j);
+        if x.end && y.end {
+            return 1;
+        }
+        if x.end {
+            return 0;
+        }
+        if y.end {
+            return 2;
+        }
+        if x.code < y.code {
+            return 0;
+        }
+        if x.code > y.code {
+            return 2;
+        }
+        i = x.next;
+        j = y.next;
+    }
+    let x = next_cp(&text, i);
+    let y = next_cp(&text, j);
+    if x.end && y.end {
+        return 1;
+    }
+    if x.end {
+        return 0;
+    }
+    2
+}
+
+/// Restores the max-heap order of `keys[lo..lo + n]` below `root0`.
+fn sift(text: &[u8], keys: &mut [usize], lo: usize, root0: usize, n: usize)
+    requires lo <= keys.len() && n <= keys.len() - lo
+    ensures keys.len() == old(keys).len()
+{
+    let klen = keys.len();
+    let mut root = root0;
+    while root < n / 2
+        invariant keys.len() == klen && lo <= klen && n <= klen - lo
+        decreases n - root
+    {
+        let mut child = 2 * root + 1;
+        if child + 1 < n {
+            let c = key_cmp(&text, keys[lo + child], keys[lo + child + 1]);
+            if c == 0 {
+                child += 1;
+            }
+        }
+        let d = key_cmp(&text, keys[lo + root], keys[lo + child]);
+        if d != 0 {
+            return;
+        }
+        let t = keys[lo + root];
+        keys[lo + root] = keys[lo + child];
+        keys[lo + child] = t;
+        root = child;
+    }
+}
+
+/// Heap sort of `keys[lo..hi]` by decoded key.
+fn sort_keys(text: &[u8], keys: &mut [usize], lo: usize, hi: usize)
+    requires lo <= hi && hi <= keys.len()
+    ensures keys.len() == old(keys).len()
+{
+    let klen = keys.len();
+    let n = hi - lo;
+    let mut start = n / 2;
+    while start > 0
+        invariant keys.len() == klen && lo <= hi && hi <= klen && n == hi - lo
+        decreases start
+    {
+        start -= 1;
+        sift(&text, &mut keys, lo, start, n);
+    }
+    let mut end = n;
+    while end > 1
+        invariant keys.len() == klen && lo <= hi && hi <= klen && n == hi - lo && end <= n
+        decreases end
+    {
+        end -= 1;
+        let t = keys[lo];
+        keys[lo] = keys[lo + end];
+        keys[lo + end] = t;
+        sift(&text, &mut keys, lo, 0, end);
+    }
+}
+
+/// Whether the keys whose token offsets are `keys[lo..hi]` are pairwise
+/// distinct after decoding. Sorts `keys[lo..hi]`.
+fn keys_unique(text: &[u8], keys: &mut [usize], lo: usize, hi: usize) -> bool
+    requires lo <= hi && hi <= keys.len()
+    ensures keys.len() == old(keys).len()
+{
+    if hi - lo < 2 {
+        return true;
+    }
+    sort_keys(&text, &mut keys, lo, hi);
+    let mut k = lo + 1;
+    while k < hi
+        invariant lo < k && hi <= keys.len()
+        decreases hi - k
+    {
+        let c = key_cmp(&text, keys[k - 1], keys[k]);
+        if c == 1 {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// The value start after the key token at `i` and its colon, or 0.
+fn key_colon(text: &[u8], i: usize) -> usize
+    requires i <= text.len()
+    ensures result == 0 || (i < result && result <= text.len())
+{
+    let k = string_end(&text, i);
+    if k == 0 {
+        return 0;
+    }
+    let c = skip_ws(&text, k);
+    if c >= text.len() {
+        return 0;
+    }
+    if text[c] != 58 {
+        return 0;
+    }
+    let v = skip_ws(&text, c + 1);
+    v
+}
+
+/// The end of the (already validated) value at `v`, found lexically, or 0.
+fn value_skip(text: &[u8], v: usize) -> usize
+    requires v <= text.len()
+    ensures result == 0 || (v < result && result <= text.len())
+{
+    let n = text.len();
+    if v >= n {
+        return 0;
+    }
+    let b = text[v];
+    if b == 34 {
+        let e = string_end(&text, v);
+        return e;
+    }
+    if b != 91 && b != 123 {
+        let mut i = v + 1;
+        while i < n
+            invariant v < i && i <= n && n == text.len()
+            decreases n - i
+        {
+            let c = text[i];
+            if c == 44 || c == 93 || c == 125 || c == 58 {
+                return i;
+            }
+            if c == 32 || c == 9 || c == 10 || c == 13 {
+                return i;
+            }
+            i += 1;
+        }
+        return i;
+    }
+    let mut depth: usize = 0;
+    let mut i = v;
+    while i < n
+        invariant v <= i && i <= n && n == text.len() && depth <= i - v
+        decreases n - i
+    {
+        let c = text[i];
+        if c == 34 {
+            let e = string_end(&text, i);
+            if e == 0 {
+                return 0;
+            }
+            i = e;
+        } else {
+            if c == 91 || c == 123 {
+                depth += 1;
+            } else if c == 93 || c == 125 {
+                if depth <= 1 {
+                    return i + 1;
+                }
+                depth -= 1;
+            }
+            i += 1;
+        }
+    }
+    0
+}
+
+/// The offset of the next member's key token after the member whose key
+/// token is at `k`, or 0 after the last member.
+fn member_next(text: &[u8], k: usize) -> usize
+    requires k <= text.len()
+    ensures result == 0 || (k < result && result <= text.len())
+{
+    let v = key_colon(&text, k);
+    if v == 0 {
+        return 0;
+    }
+    let e = value_skip(&text, v);
+    if e == 0 {
+        return 0;
+    }
+    let j = skip_ws(&text, e);
+    if j >= text.len() {
+        return 0;
+    }
+    if text[j] != 44 {
+        return 0;
+    }
+    let r = skip_ws(&text, j + 1);
+    r
+}
+
+/// Whether the key at `i` equals any key from the member at `j` onwards.
+fn key_seen_from(text: &[u8], i: usize, j0: usize) -> bool
+    requires j0 <= text.len()
+{
+    let n = text.len();
+    let mut j = j0;
+    while j != 0 && j < n
+        invariant j <= n && n == text.len()
+        decreases n - j
+    {
+        let c = key_cmp(&text, i, j);
+        if c == 1 {
+            return true;
+        }
+        let jn = member_next(&text, j);
+        if jn == 0 {
+            return false;
+        }
+        j = jn;
+    }
+    false
+}
+
+/// The duplicate-key check without working memory, for an object whose keys
+/// did not fit: every member's key against every later member's key.
+fn object_unique_slow(text: &[u8], open: usize) -> bool
+    requires open < text.len()
+{
+    let n = text.len();
+    let mut i = skip_ws(&text, open + 1);
+    while i < n
+        invariant i <= n && n == text.len()
+        decreases n - i
+    {
+        let next = member_next(&text, i);
+        if next == 0 {
+            return true;
+        }
+        let seen = key_seen_from(&text, i, next);
+        if seen {
+            return false;
+        }
+        i = next;
+    }
+    true
+}
+
+/// The duplicate-key check of the object opened at `open`, whose `count`
+/// key offsets are `keys[top..top + count]` when `stored`.
+fn members_unique(
+    text: &[u8],
+    keys: &mut [usize],
+    top: usize,
+    count: usize,
+    stored: bool,
+    open: usize,
+) -> bool
+    requires top <= keys.len() && count <= keys.len() - top && open < text.len()
+    ensures keys.len() == old(keys).len()
+{
+    if stored {
+        let ok = keys_unique(&text, &mut keys, top, top + count);
+        return ok;
+    }
+    object_unique_slow(&text, open)
+}
+
+/// A string, number or literal at `pos`.
+fn scan_scalar(text: &[u8], pos: usize) -> usize
+    requires pos < text.len()
+    ensures result == 0 || (pos < result && result <= text.len())
+{
+    let b = text[pos];
+    if b == 34 {
+        let e = string_end(&text, pos);
+        return e;
+    }
+    if b == 116 || b == 102 || b == 110 {
+        let e = literal_end(&text, pos);
+        return e;
+    }
+    let e = number_end(&text, pos);
+    if e == 0 {
+        return 0;
+    }
+    if !number_in_range(&text, pos, e) {
+        return 0;
+    }
+    e
+}
+
+/// Scans the value that starts exactly at `pos`. `room` is the number of
+/// nesting levels still allowed below it (MAX_DEPTH minus its depth).
+/// `keys[top..]` is free working memory. Returns the end of the value, or 0.
+fn scan(text: &[u8], pos: usize, room: usize, keys: &mut [usize], top: usize) -> usize
+    requires pos <= text.len() && top <= keys.len()
+    ensures result == 0 || (pos < result && result <= text.len())
+    ensures result != 0 ==> value_lead(text[pos])
+    ensures keys.len() == old(keys).len()
+    decreases room
+{
+    let n = text.len();
+    if pos >= n {
+        return 0;
+    }
+    let b = text[pos];
+    if b != 91 && b != 123 {
+        if b == 34 || b == 45 || (b >= 48 && b <= 57) || b == 116 || b == 102 || b == 110 {
+            let e = scan_scalar(&text, pos);
+            return e;
+        }
+        return 0;
+    }
+    let object = b == 123;
+    let close: u8 = if object { 125 } else { 93 };
+    let klen = keys.len();
+    let mut i = skip_ws(&text, pos + 1);
+    if i < n && text[i] == close {
+        return i + 1;
+    }
+    let mut count: usize = 0;
+    let mut stored = true;
+    while i < n
+        invariant pos < i && i <= n && n == text.len()
+        invariant keys.len() == klen && top <= klen && count <= klen - top
+        invariant b == 91 || b == 123
+        decreases n - i
+    {
+        let mut v = i;
+        if object {
+            let c = key_colon(&text, i);
+            if c == 0 {
+                return 0;
+            }
+            if stored && count < klen - top {
+                keys[top + count] = i;
+                count += 1;
+            } else {
+                stored = false;
+            }
+            v = c;
+        }
+        if room == 0 {
+            return 0;
+        }
+        let e = scan(&text, v, room - 1, &mut keys, top + count);
+        if e == 0 {
+            return 0;
+        }
+        let j = skip_ws(&text, e);
+        if j >= n {
+            return 0;
+        }
+        if text[j] == close {
+            if object {
+                let ok = members_unique(&text, &mut keys, top, count, stored, pos);
+                if !ok {
+                    return 0;
+                }
+            }
+            return j + 1;
+        }
+        if text[j] != 44 {
+            return 0;
+        }
+        i = skip_ws(&text, j + 1);
+    }
+    0
+}
+
+fn no_root() -> Root
+    ensures !result.ok
+{
+    Root { ok: false, start: 0, end: 0 }
+}
+
+pub fn root(text: &[u8], root_depth: usize, scratch: &mut [usize]) -> Root {
+    if root_depth == 0 || root_depth > MAX_DEPTH {
+        return no_root();
+    }
+    let s = skip_ws(&text, 0);
+    let e = scan(&text, s, MAX_DEPTH - root_depth, &mut scratch, 0);
+    if e == 0 {
+        return no_root();
+    }
+    let t = skip_ws(&text, e);
+    if t != text.len() {
+        return no_root();
+    }
+    Root { ok: true, start: s, end: e }
+}
+
+pub fn validate_with(text: &[u8], root_depth: usize, scratch: &mut [usize]) -> bool {
+    let r = root(&text, root_depth, &mut scratch);
+    r.ok
+}
+
+pub fn validate_at_depth(text: &[u8], root_depth: usize) -> bool {
+    let mut keys: [usize; 1024] = [0; 1024];
+    let r = root(&text, root_depth, &mut keys);
+    r.ok
+}
+
+pub fn validate(text: &[u8]) -> bool {
+    let ok = validate_at_depth(&text, 1);
+    ok
+}

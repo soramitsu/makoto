@@ -1,0 +1,1585 @@
+/// No stream slot.
+const NO_SLOT: usize = 32;
+
+fn ev(kind: u8, stream: u32, code: u32) -> Event
+    ensures result.kind == kind && result.consumed == 0
+{
+    Event { kind: kind, stream: stream, code: code, start: 0, end: 0, end_stream: false, consumed: 0 }
+}
+
+fn clamp_window(w: u32) -> u32
+    ensures 65535 <= result && result <= 2147483647
+{
+    if w < 65535 {
+        return 65535;
+    }
+    if w > 2147483647 {
+        return 2147483647;
+    }
+    w
+}
+
+pub fn client(stream_window: u32, conn_window: u32, max_list: u32) -> Conn {
+    let sw = clamp_window(stream_window);
+    let cw = clamp_window(conn_window);
+    let ml = if max_list > 16384 { 16384 } else { max_list };
+    Conn {
+        closed: false,
+        closing: false,
+        preface_pending: true,
+        peer_settings_seen: false,
+        settings_acked: false,
+        goaway_received: false,
+        goaway_last: 2147483647,
+        local_window: sw,
+        conn_target: cw,
+        max_list: ml,
+        peer_initial_window: 65535,
+        peer_max_frame: 16384,
+        peer_max_streams: 4294967295,
+        peer_table_size: 4096,
+        peer_max_list: 4294967295,
+        send_window: 65535,
+        recv_window: 65535,
+        conn_pending: cw - 65535,
+        next_id: 1,
+        active: 0,
+        used: [false; 32],
+        sid: [0u32; 32],
+        lclosed: [false; 32],
+        rclosed: [false; 32],
+        headers_seen: [false; 32],
+        swin: [0i64; 32],
+        rwin: [0i64; 32],
+        spending: [0u32; 32],
+        block: [0u8; 16384],
+        block_len: 0,
+        block_open: false,
+        block_stream: 0,
+        block_end_stream: false,
+        block_error: 0,
+        continuations: 0,
+        table: hpack::new_table(4096),
+        encoder_zeroed: false,
+        acks: 0,
+        pings: [0u8; 32],
+        ping_count: 0,
+        my_ping: [0u8; 8],
+        my_ping_queued: false,
+        my_ping_outstanding: false,
+        rst_sid: [0u32; 8],
+        rst_code: [0u32; 8],
+        rst_count: 0,
+        goaway_pending: false,
+        goaway_code: 0,
+        idle_frames: 0,
+    }
+}
+
+pub fn is_closed(c: &Conn) -> bool {
+    c.closed
+}
+
+/// The slot of open stream `stream`, or NO_SLOT.
+fn find_slot(c: &Conn, stream: u32) -> usize
+    ensures result <= 32
+    ensures result < 32 ==> c.used[result] && c.sid[result] == stream
+{
+    if stream == 0 {
+        return NO_SLOT;
+    }
+    for k in 0..32usize {
+        if c.used[k] && c.sid[k] == stream {
+            return k;
+        }
+    }
+    NO_SLOT
+}
+
+/// A slot that holds no stream, or NO_SLOT.
+fn free_index(c: &Conn) -> usize
+    ensures result <= 32
+{
+    for k in 0..32usize {
+        if !c.used[k] {
+            return k;
+        }
+    }
+    NO_SLOT
+}
+
+/// A stream this client has not opened: even identifiers belong to the server, which may
+/// not open streams while push is disabled; odd ones from `next_id` on are unused.
+fn is_idle(c: &Conn, stream: u32) -> bool {
+    stream % 2 == 0 || stream >= c.next_id
+}
+
+pub fn send_capacity(c: &Conn, stream: u32) -> i64 {
+    let k = find_slot(&c, stream);
+    if k >= NO_SLOT || c.lclosed[k] {
+        return 0;
+    }
+    let s = c.swin[k];
+    let w = c.send_window;
+    let m = if s < w { s } else { w };
+    if m <= 0 || m > 2147483647 {
+        return 0;
+    }
+    m
+}
+
+fn free_slot(c: &mut Conn, k: usize)
+    requires conn_ok(c) && k < 32
+    ensures conn_ok(c)
+    ensures c.rst_count == old(c).rst_count && c.peer_max_frame == old(c).peer_max_frame
+{
+    c.used[k] = false;
+    c.sid[k] = 0;
+    c.spending[k] = 0;
+    if c.active > 0 {
+        c.active = c.active - 1;
+    }
+}
+
+fn conn_error(c: &mut Conn, code: u32) -> Event
+    requires conn_ok(c)
+    ensures conn_ok(c) && result.kind == EV_CONN_ERROR && result.consumed == 0
+{
+    c.closed = true;
+    c.closing = true;
+    c.goaway_pending = true;
+    c.goaway_code = code;
+    c.block_open = false;
+    ev(EV_CONN_ERROR, 0, code)
+}
+
+/// Counts a frame that reports nothing; too many in a row is a flood.
+fn idle(c: &mut Conn) -> Event
+    requires conn_ok(c)
+    ensures conn_ok(c)
+    ensures result.kind == EV_NONE || result.kind == EV_CONN_ERROR
+{
+    if c.idle_frames >= MAX_IDLE_FRAMES {
+        let e = conn_error(&mut c, h2_frame::ENHANCE_YOUR_CALM);
+        return e;
+    }
+    c.idle_frames = c.idle_frames + 1;
+    ev(EV_NONE, 0, 0)
+}
+
+fn queue_rst(c: &mut Conn, stream: u32, code: u32) -> bool
+    requires conn_ok(c)
+    ensures conn_ok(c)
+    ensures result ==> c.rst_count == old(c).rst_count + 1
+{
+    let n = c.rst_count;
+    if n >= MAX_PENDING_RESETS {
+        return false;
+    }
+    c.rst_sid[n] = stream;
+    c.rst_code[n] = code;
+    c.rst_count = n + 1;
+    true
+}
+
+/// Resets the stream in slot `k` for a protocol violation (RFC 9113 §5.4.2).
+fn stream_error(c: &mut Conn, k: usize, code: u32) -> Event
+    requires conn_ok(c) && k < 32
+    ensures conn_ok(c)
+    ensures result.kind == EV_STREAM_ERROR || result.kind == EV_CONN_ERROR
+{
+    let stream = c.sid[k];
+    free_slot(&mut c, k);
+    let queued = queue_rst(&mut c, stream, code);
+    if !queued {
+        let e = conn_error(&mut c, h2_frame::ENHANCE_YOUR_CALM);
+        return e;
+    }
+    ev(EV_STREAM_ERROR, stream, code)
+}
+
+/// Queues connection credit for released octets once half the window is used.
+fn release_conn(c: &mut Conn)
+    requires conn_ok(c)
+    ensures conn_ok(c)
+{
+    let avail = c.recv_window + c.conn_pending as i64;
+    let inc = flow::refill(avail, c.conn_target as i64);
+    c.conn_pending = c.conn_pending + inc;
+}
+
+/// Queues stream credit for released octets once half the window is used.
+fn release_stream(c: &mut Conn, k: usize)
+    requires conn_ok(c) && k < 32
+    ensures conn_ok(c)
+{
+    let w = c.rwin[k];
+    let p = c.spending[k] as i64;
+    let target = c.local_window as i64;
+    if target > flow::MAX_WINDOW || w < 0 || w > target || p > target - w {
+        return;
+    }
+    let inc = flow::refill(w + p, target);
+    c.spending[k] = c.spending[k] + inc;
+}
+
+/// The peer ended its side of the stream in slot `k`.
+fn remote_close(c: &mut Conn, k: usize)
+    requires conn_ok(c) && k < 32
+    ensures conn_ok(c)
+{
+    c.rclosed[k] = true;
+    if c.lclosed[k] {
+        free_slot(&mut c, k);
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Receiving
+
+/// Copies `src[s..e)` to `dst[at..)` when it fits.
+fn fill(dst: &mut [u8], at: usize, src: &[u8], s: usize, e: usize) -> bool
+    ensures dst.len() == old(dst).len()
+    ensures result ==> s <= e && e <= src.len() && at <= dst.len() && e - s <= dst.len() - at
+{
+    if s > e || e > src.len() || at > dst.len() || e - s > dst.len() - at {
+        return false;
+    }
+    let n = e - s;
+    for i in 0..n
+        invariant dst.len() == old(dst).len()
+    {
+        dst[at + i] = src[s + i];
+    }
+    true
+}
+
+fn on_data(c: &mut Conn, input: &[u8], ps: usize, pe: usize, flags: u8, stream: u32) -> Event
+    requires conn_ok(c) && ps <= pe && pe <= input.len() && pe - ps <= 16384
+    ensures conn_ok(c)
+    ensures result.kind != EV_NEED_MORE && result.kind != EV_CLOSED
+    ensures result.kind == EV_DATA ==> ps <= result.start && result.start <= result.end && result.end <= pe
+    ensures result.kind != EV_GOAWAY && result.kind != EV_HEADERS && result.kind != EV_TRAILERS
+        && result.kind != EV_FLUSH
+{
+    let len = (pe - ps) as u32;
+    if stream == 0 {
+        let e = conn_error(&mut c, h2_frame::PROTOCOL_ERROR);
+        return e;
+    }
+    let w = flow::debit(c.recv_window, len);
+    if !w.ok {
+        let e = conn_error(&mut c, h2_frame::FLOW_CONTROL_ERROR);
+        return e;
+    }
+    c.recv_window = w.value;
+    let body = h2_frame::data_body(&input, ps, pe, flags);
+    if !body.ok {
+        let e = conn_error(&mut c, h2_frame::PROTOCOL_ERROR);
+        return e;
+    }
+    let k = find_slot(&c, stream);
+    if k >= NO_SLOT {
+        if is_idle(&c, stream) {
+            let e = conn_error(&mut c, h2_frame::PROTOCOL_ERROR);
+            return e;
+        }
+        release_conn(&mut c);
+        let e = idle(&mut c);
+        return e;
+    }
+    release_conn(&mut c);
+    if !c.headers_seen[k] {
+        let e = stream_error(&mut c, k, h2_frame::PROTOCOL_ERROR);
+        return e;
+    }
+    if c.rclosed[k] {
+        let e = stream_error(&mut c, k, h2_frame::STREAM_CLOSED);
+        return e;
+    }
+    let sw = c.rwin[k];
+    if sw < 0 || sw > flow::MAX_WINDOW {
+        let e = stream_error(&mut c, k, h2_frame::FLOW_CONTROL_ERROR);
+        return e;
+    }
+    let d = flow::debit(sw, len);
+    if !d.ok {
+        let e = stream_error(&mut c, k, h2_frame::FLOW_CONTROL_ERROR);
+        return e;
+    }
+    c.rwin[k] = d.value;
+    let es = (flags & h2_frame::END_STREAM) != 0;
+    if es {
+        remote_close(&mut c, k);
+    } else {
+        release_stream(&mut c, k);
+        if body.start == body.end {
+            let e = idle(&mut c);
+            return e;
+        }
+    }
+    c.idle_frames = 0;
+    Event {
+        kind: EV_DATA,
+        stream: stream,
+        code: 0,
+        start: body.start,
+        end: body.end,
+        end_stream: es,
+        consumed: 0,
+    }
+}
+
+/// `list[s..s+n)` equals `lit`.
+fn same_bytes(list: &[u8], s: usize, n: usize, lit: &[u8]) -> bool {
+    if n != lit.len() || s > list.len() || list.len() - s < n {
+        return false;
+    }
+    for i in 0..n {
+        if list[s + i] != lit[i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// A field name of lowercase visible ASCII without a colon (RFC 9113 §8.2.1).
+fn name_ok(list: &[u8], s: usize, n: usize) -> bool {
+    if n == 0 || s > list.len() || list.len() - s < n {
+        return false;
+    }
+    for i in 0..n {
+        let b = list[s + i];
+        if b <= 32 || b >= 127 || (b >= 65 && b <= 90) || b == 58 {
+            return false;
+        }
+    }
+    true
+}
+
+/// A field value without NUL, CR or LF and without surrounding whitespace.
+fn value_ok(list: &[u8], s: usize, n: usize) -> bool {
+    if s > list.len() || list.len() - s < n {
+        return false;
+    }
+    if n > 0 {
+        let first = list[s];
+        let last = list[s + n - 1];
+        if first == 32 || first == 9 || last == 32 || last == 9 {
+            return false;
+        }
+    }
+    for i in 0..n {
+        let b = list[s + i];
+        if b == 0 || b == 10 || b == 13 {
+            return false;
+        }
+    }
+    true
+}
+
+/// A connection-specific field, which HTTP/2 forbids (RFC 9113 §8.2.2), or `te` with a
+/// value other than `trailers`.
+fn forbidden(list: &[u8], f: hpack::Field) -> bool {
+    let n = f.name;
+    let l = f.name_len;
+    if same_bytes(&list, n, l, b"connection") || same_bytes(&list, n, l, b"proxy-connection")
+        || same_bytes(&list, n, l, b"keep-alive") || same_bytes(&list, n, l, b"transfer-encoding")
+        || same_bytes(&list, n, l, b"upgrade") {
+        return true;
+    }
+    same_bytes(&list, n, l, b"te") && !same_bytes(&list, f.value, f.value_len, b"trailers")
+}
+
+/// Response kinds of `response_kind`.
+const MALFORMED_RESPONSE: u8 = 0;
+const FINAL_RESPONSE: u8 = 1;
+const INTERIM_RESPONSE: u8 = 2;
+
+/// Classifies a response header list (one `:status` of three digits first; 1xx other
+/// than 101 is interim) or trailer list (no pseudo-header fields), RFC 9113 §8.1 and
+/// §8.3.2.
+fn response_kind(list: &[u8], end: usize, trailers: bool) -> u8 {
+    if end > list.len() {
+        return MALFORMED_RESPONSE;
+    }
+    let mut at: usize = 0;
+    let mut regular = false;
+    let mut status = false;
+    let mut interim = false;
+    while at < end
+        decreases end - at
+    {
+        let f = hpack::field_at(&list, at, end);
+        if !f.ok || f.name_len == 0 {
+            return MALFORMED_RESPONSE;
+        }
+        if !value_ok(&list, f.value, f.value_len) {
+            return MALFORMED_RESPONSE;
+        }
+        if list[f.name] == 58 {
+            if trailers || regular || status {
+                return MALFORMED_RESPONSE;
+            }
+            if !same_bytes(&list, f.name, f.name_len, b":status") || f.value_len != 3 {
+                return MALFORMED_RESPONSE;
+            }
+            let a = list[f.value];
+            let b = list[f.value + 1];
+            let d = list[f.value + 2];
+            if a < 49 || a > 57 || b < 48 || b > 57 || d < 48 || d > 57 {
+                return MALFORMED_RESPONSE;
+            }
+            if a == 49 {
+                if b == 48 && d == 49 {
+                    return MALFORMED_RESPONSE;
+                }
+                interim = true;
+            }
+            status = true;
+        } else {
+            regular = true;
+            if !name_ok(&list, f.name, f.name_len) || forbidden(&list, f) {
+                return MALFORMED_RESPONSE;
+            }
+        }
+        at = f.next;
+    }
+    if trailers {
+        return FINAL_RESPONSE;
+    }
+    if !status {
+        return MALFORMED_RESPONSE;
+    }
+    if interim { INTERIM_RESPONSE } else { FINAL_RESPONSE }
+}
+
+/// A request field list this client may send: `:method`, `:scheme` and `:path` (and
+/// optionally `:authority`) once each and first, then regular fields.
+fn valid_request(list: &[u8], start: usize, end: usize) -> bool {
+    if start > end || end > list.len() {
+        return false;
+    }
+    let mut at = start;
+    let mut regular = false;
+    let mut seen: u8 = 0;
+    while at < end
+        decreases end - at
+    {
+        let f = hpack::field_at(&list, at, end);
+        if !f.ok || f.name_len == 0 || !value_ok(&list, f.value, f.value_len) {
+            return false;
+        }
+        if list[f.name] == 58 {
+            if regular {
+                return false;
+            }
+            let mut bit: u8 = 0;
+            if same_bytes(&list, f.name, f.name_len, b":method") {
+                bit = 1;
+            } else if same_bytes(&list, f.name, f.name_len, b":scheme") {
+                bit = 2;
+            } else if same_bytes(&list, f.name, f.name_len, b":path") {
+                bit = 4;
+            } else if same_bytes(&list, f.name, f.name_len, b":authority") {
+                bit = 8;
+            }
+            if bit == 0 || (seen & bit) != 0 || f.value_len == 0 {
+                return false;
+            }
+            seen = seen | bit;
+        } else {
+            regular = true;
+            if !name_ok(&list, f.name, f.name_len) || forbidden(&list, f) {
+                return false;
+            }
+        }
+        at = f.next;
+    }
+    (seen & 7) == 7
+}
+
+/// Records a response header block or trailers on the stream in slot `k`.
+fn accept_headers(c: &mut Conn, k: usize, end_stream: bool)
+    requires conn_ok(c) && k < 32
+    ensures conn_ok(c)
+{
+    c.headers_seen[k] = true;
+    c.idle_frames = 0;
+    if end_stream {
+        remote_close(&mut c, k);
+    }
+}
+
+/// Decodes the assembled header block into `fields`.
+fn decode_pending(c: &mut Conn, fields: &mut [u8]) -> hpack::Block
+    requires conn_ok(c)
+    ensures conn_ok(c)
+    ensures fields.len() == old(fields).len()
+    ensures result.status == hpack::DECODED ==> result.used <= fields.len()
+{
+    let n = c.block_len;
+    let ml = c.max_list as usize;
+    let r = hpack::decode_block(&mut c.table, &c.block[0..n], &mut fields, 0, ml);
+    r
+}
+
+/// Decodes the assembled header block and reports it.
+fn finish(c: &mut Conn, fields: &mut [u8]) -> Event
+    requires conn_ok(c)
+    ensures conn_ok(c)
+    ensures fields.len() == old(fields).len()
+    ensures result.kind != EV_NEED_MORE && result.kind != EV_CLOSED && result.kind != EV_DATA
+        && result.kind != EV_GOAWAY && result.kind != EV_FLUSH
+    ensures result.kind == EV_HEADERS || result.kind == EV_TRAILERS
+        ==> result.start <= result.end && result.end <= fields.len()
+{
+    let r = decode_pending(&mut c, &mut fields);
+    if r.status == hpack::MALFORMED {
+        let e = conn_error(&mut c, h2_frame::COMPRESSION_ERROR);
+        return e;
+    }
+    if r.status != hpack::DECODED {
+        let e = conn_error(&mut c, h2_frame::ENHANCE_YOUR_CALM);
+        return e;
+    }
+    let stream = c.block_stream;
+    let es = c.block_end_stream;
+    let k = find_slot(&c, stream);
+    if k >= NO_SLOT {
+        let e = idle(&mut c);
+        return e;
+    }
+    if c.block_error != 0 {
+        let code = c.block_error;
+        let e = stream_error(&mut c, k, code);
+        return e;
+    }
+    if c.rclosed[k] {
+        let e = stream_error(&mut c, k, h2_frame::STREAM_CLOSED);
+        return e;
+    }
+    let trailers = c.headers_seen[k];
+    if trailers && !es {
+        let e = stream_error(&mut c, k, h2_frame::PROTOCOL_ERROR);
+        return e;
+    }
+    let rk = response_kind(&fields, r.used, trailers);
+    if rk == MALFORMED_RESPONSE || (rk == INTERIM_RESPONSE && es) {
+        let e = stream_error(&mut c, k, h2_frame::PROTOCOL_ERROR);
+        return e;
+    }
+    if rk == INTERIM_RESPONSE {
+        let e = idle(&mut c);
+        return e;
+    }
+    accept_headers(&mut c, k, es);
+    let kind = if trailers { EV_TRAILERS } else { EV_HEADERS };
+    Event { kind: kind, stream: stream, code: 0, start: 0, end: r.used, end_stream: es, consumed: 0 }
+}
+
+/// Starts a header block with the fragment `input[s..e)`.
+fn start_block(c: &mut Conn, input: &[u8], s: usize, e: usize, stream: u32, end_stream: bool, err: u32) -> bool
+    requires conn_ok(c)
+    ensures conn_ok(c)
+{
+    if s > e || e > input.len() || e - s > BLOCK_CAP {
+        return false;
+    }
+    let n = e - s;
+    for i in 0..n
+        invariant conn_ok(c) && n <= 16384 && s + n <= input.len()
+    {
+        c.block[i] = input[s + i];
+    }
+    c.block_len = n;
+    c.block_stream = stream;
+    c.block_end_stream = end_stream;
+    c.continuations = 0;
+    c.block_error = err;
+    true
+}
+
+/// Appends the fragment `input[s..e)` to the header block.
+fn extend_block(c: &mut Conn, input: &[u8], s: usize, e: usize) -> bool
+    requires conn_ok(c)
+    ensures conn_ok(c)
+{
+    let at = c.block_len;
+    if s > e || e > input.len() || at > BLOCK_CAP || e - s > BLOCK_CAP - at {
+        return false;
+    }
+    let n = e - s;
+    for i in 0..n
+        invariant conn_ok(c) && c.block_len == at && at + n <= 16384 && s + n <= input.len()
+    {
+        c.block[at + i] = input[s + i];
+    }
+    c.block_len = at + n;
+    true
+}
+
+fn on_headers(
+    c: &mut Conn,
+    input: &[u8],
+    ps: usize,
+    pe: usize,
+    flags: u8,
+    stream: u32,
+    fields: &mut [u8],
+) -> Event
+    requires conn_ok(c) && ps <= pe && pe <= input.len() && pe - ps <= 16384
+    ensures conn_ok(c)
+    ensures fields.len() == old(fields).len()
+    ensures result.kind != EV_NEED_MORE && result.kind != EV_CLOSED && result.kind != EV_DATA
+        && result.kind != EV_GOAWAY && result.kind != EV_FLUSH
+    ensures result.kind == EV_HEADERS || result.kind == EV_TRAILERS
+        ==> result.start <= result.end && result.end <= fields.len()
+{
+    if stream == 0 || is_idle(&c, stream) {
+        let e = conn_error(&mut c, h2_frame::PROTOCOL_ERROR);
+        return e;
+    }
+    let body = h2_frame::headers_body(&input, ps, pe, flags);
+    if !body.ok {
+        let e = conn_error(&mut c, body.code);
+        return e;
+    }
+    let err = if (flags & h2_frame::PRIORITY_FLAG) != 0 && body.dep == stream { h2_frame::PROTOCOL_ERROR } else { 0 };
+    let copied = start_block(&mut c, &input, body.start, body.end, stream, (flags & h2_frame::END_STREAM) != 0, err);
+    if !copied {
+        let e = conn_error(&mut c, h2_frame::ENHANCE_YOUR_CALM);
+        return e;
+    }
+    if (flags & h2_frame::END_HEADERS) != 0 {
+        let e = finish(&mut c, &mut fields);
+        return e;
+    }
+    c.block_open = true;
+    ev(EV_NONE, 0, 0)
+}
+
+fn on_continuation(
+    c: &mut Conn,
+    input: &[u8],
+    ps: usize,
+    pe: usize,
+    flags: u8,
+    fields: &mut [u8],
+) -> Event
+    requires conn_ok(c) && ps <= pe && pe <= input.len() && pe - ps <= 16384
+    ensures conn_ok(c)
+    ensures fields.len() == old(fields).len()
+    ensures result.kind != EV_NEED_MORE && result.kind != EV_CLOSED && result.kind != EV_DATA
+        && result.kind != EV_GOAWAY && result.kind != EV_FLUSH
+    ensures result.kind == EV_HEADERS || result.kind == EV_TRAILERS
+        ==> result.start <= result.end && result.end <= fields.len()
+{
+    if !c.block_open {
+        let e = conn_error(&mut c, h2_frame::PROTOCOL_ERROR);
+        return e;
+    }
+    if c.continuations >= MAX_CONTINUATIONS {
+        let e = conn_error(&mut c, h2_frame::ENHANCE_YOUR_CALM);
+        return e;
+    }
+    c.continuations = c.continuations + 1;
+    let copied = extend_block(&mut c, &input, ps, pe);
+    if !copied {
+        let e = conn_error(&mut c, h2_frame::ENHANCE_YOUR_CALM);
+        return e;
+    }
+    if (flags & h2_frame::END_HEADERS) != 0 {
+        c.block_open = false;
+        let e = finish(&mut c, &mut fields);
+        return e;
+    }
+    ev(EV_NONE, 0, 0)
+}
+
+fn on_priority(c: &mut Conn, input: &[u8], ps: usize, pe: usize, stream: u32) -> Event
+    requires conn_ok(c) && ps <= pe && pe <= input.len()
+    ensures conn_ok(c)
+    ensures result.kind == EV_NONE || result.kind == EV_STREAM_ERROR || result.kind == EV_CONN_ERROR
+{
+    if stream == 0 {
+        let e = conn_error(&mut c, h2_frame::PROTOCOL_ERROR);
+        return e;
+    }
+    let k = find_slot(&c, stream);
+    if pe - ps != 5 {
+        if k < NO_SLOT {
+            let e = stream_error(&mut c, k, h2_frame::FRAME_SIZE_ERROR);
+            return e;
+        }
+        let e = idle(&mut c);
+        return e;
+    }
+    let dep = h2_frame::be31(&input, ps);
+    if dep == stream && k < NO_SLOT {
+        let e = stream_error(&mut c, k, h2_frame::PROTOCOL_ERROR);
+        return e;
+    }
+    let e = idle(&mut c);
+    e
+}
+
+fn on_rst(c: &mut Conn, input: &[u8], ps: usize, pe: usize, stream: u32) -> Event
+    requires conn_ok(c) && ps <= pe && pe <= input.len()
+    ensures conn_ok(c)
+    ensures result.kind == EV_NONE || result.kind == EV_RESET || result.kind == EV_CONN_ERROR
+{
+    if pe - ps != 4 {
+        let e = conn_error(&mut c, h2_frame::FRAME_SIZE_ERROR);
+        return e;
+    }
+    if stream == 0 || is_idle(&c, stream) {
+        let e = conn_error(&mut c, h2_frame::PROTOCOL_ERROR);
+        return e;
+    }
+    let code = h2_frame::be32(&input, ps);
+    let k = find_slot(&c, stream);
+    if k >= NO_SLOT {
+        let e = idle(&mut c);
+        return e;
+    }
+    free_slot(&mut c, k);
+    ev(EV_RESET, stream, code)
+}
+
+/// Moves every open stream's send window by a change of SETTINGS_INITIAL_WINDOW_SIZE.
+fn shift_windows(c: &mut Conn, before: u32, after: u32) -> bool
+    requires conn_ok(c) && before <= 2147483647 && after <= 2147483647
+    ensures conn_ok(c)
+{
+    for k in 0..32usize
+        invariant conn_ok(c)
+    {
+        if c.used[k] {
+            let w = c.swin[k];
+            if w < flow::MIN_WINDOW || w > flow::MAX_WINDOW {
+                return false;
+            }
+            let s = flow::shift(w, before, after);
+            if !s.ok {
+                return false;
+            }
+            c.swin[k] = s.value;
+        }
+    }
+    true
+}
+
+/// Applies one setting; returns the RFC 9113 error code, zero when accepted.
+fn apply_setting(c: &mut Conn, id: u32, value: u32) -> u32
+    requires conn_ok(c)
+    ensures conn_ok(c)
+{
+    if id == h2_frame::SETTINGS_HEADER_TABLE_SIZE {
+        c.peer_table_size = value;
+    } else if id == h2_frame::SETTINGS_ENABLE_PUSH {
+        if value != 0 {
+            return h2_frame::PROTOCOL_ERROR;
+        }
+    } else if id == h2_frame::SETTINGS_MAX_CONCURRENT_STREAMS {
+        c.peer_max_streams = value;
+    } else if id == h2_frame::SETTINGS_INITIAL_WINDOW_SIZE {
+        if value > 2147483647 {
+            return h2_frame::FLOW_CONTROL_ERROR;
+        }
+        let before = c.peer_initial_window;
+        let shifted = shift_windows(&mut c, before, value);
+        if !shifted {
+            return h2_frame::FLOW_CONTROL_ERROR;
+        }
+        c.peer_initial_window = value;
+    } else if id == h2_frame::SETTINGS_MAX_FRAME_SIZE {
+        if value < 16384 || value > 16777215 {
+            return h2_frame::PROTOCOL_ERROR;
+        }
+        c.peer_max_frame = value;
+    } else if id == h2_frame::SETTINGS_MAX_HEADER_LIST_SIZE {
+        c.peer_max_list = value;
+    }
+    0
+}
+
+fn apply_settings(c: &mut Conn, input: &[u8], ps: usize, pe: usize) -> u32
+    requires conn_ok(c) && ps <= pe && pe <= input.len()
+    ensures conn_ok(c)
+{
+    let mut at = ps;
+    while pe - at >= 6
+        invariant conn_ok(c) && ps <= at && at <= pe
+        decreases pe - at
+    {
+        let id = h2_frame::be16(&input, at);
+        let value = h2_frame::be32(&input, at + 2);
+        let r = apply_setting(&mut c, id, value);
+        if r != 0 {
+            return r;
+        }
+        at = at + 6;
+    }
+    0
+}
+
+fn on_settings(c: &mut Conn, input: &[u8], ps: usize, pe: usize, flags: u8, stream: u32) -> Event
+    requires conn_ok(c) && ps <= pe && pe <= input.len()
+    ensures conn_ok(c)
+    ensures result.kind == EV_NONE || result.kind == EV_SETTINGS || result.kind == EV_CONN_ERROR
+{
+    if stream != 0 {
+        let e = conn_error(&mut c, h2_frame::PROTOCOL_ERROR);
+        return e;
+    }
+    let len = pe - ps;
+    if (flags & h2_frame::ACK) != 0 {
+        if len != 0 {
+            let e = conn_error(&mut c, h2_frame::FRAME_SIZE_ERROR);
+            return e;
+        }
+        c.settings_acked = true;
+        let e = idle(&mut c);
+        return e;
+    }
+    if len % 6 != 0 {
+        let e = conn_error(&mut c, h2_frame::FRAME_SIZE_ERROR);
+        return e;
+    }
+    let r = apply_settings(&mut c, &input, ps, pe);
+    if r != 0 {
+        let e = conn_error(&mut c, r);
+        return e;
+    }
+    if c.acks >= MAX_PENDING_ACKS {
+        let e = conn_error(&mut c, h2_frame::ENHANCE_YOUR_CALM);
+        return e;
+    }
+    c.acks = c.acks + 1;
+    c.peer_settings_seen = true;
+    let i = idle(&mut c);
+    if i.kind == EV_CONN_ERROR {
+        return i;
+    }
+    ev(EV_SETTINGS, 0, 0)
+}
+
+fn on_ping(c: &mut Conn, input: &[u8], ps: usize, pe: usize, flags: u8, stream: u32) -> Event
+    requires conn_ok(c) && ps <= pe && pe <= input.len()
+    ensures conn_ok(c)
+    ensures result.kind == EV_NONE || result.kind == EV_PONG || result.kind == EV_CONN_ERROR
+{
+    if stream != 0 {
+        let e = conn_error(&mut c, h2_frame::PROTOCOL_ERROR);
+        return e;
+    }
+    if pe - ps != 8 {
+        let e = conn_error(&mut c, h2_frame::FRAME_SIZE_ERROR);
+        return e;
+    }
+    if (flags & h2_frame::ACK) != 0 {
+        if c.my_ping_outstanding && same_bytes(&input, ps, 8, &c.my_ping) {
+            c.my_ping_outstanding = false;
+            return ev(EV_PONG, 0, 0);
+        }
+        let e = idle(&mut c);
+        return e;
+    }
+    let n = c.ping_count;
+    if n >= MAX_PENDING_PINGS {
+        let e = conn_error(&mut c, h2_frame::ENHANCE_YOUR_CALM);
+        return e;
+    }
+    let copied = fill(&mut c.pings, 8 * n, &input, ps, pe);
+    if copied {
+        c.ping_count = n + 1;
+    }
+    let e = idle(&mut c);
+    e
+}
+
+fn on_goaway(c: &mut Conn, input: &[u8], ps: usize, pe: usize, stream: u32) -> Event
+    requires conn_ok(c) && ps <= pe && pe <= input.len()
+    ensures conn_ok(c)
+    ensures result.kind == EV_GOAWAY || result.kind == EV_CONN_ERROR
+    ensures result.kind == EV_GOAWAY ==> ps <= result.start && result.start <= result.end && result.end <= pe
+{
+    if stream != 0 {
+        let e = conn_error(&mut c, h2_frame::PROTOCOL_ERROR);
+        return e;
+    }
+    if pe - ps < 8 {
+        let e = conn_error(&mut c, h2_frame::FRAME_SIZE_ERROR);
+        return e;
+    }
+    let last = h2_frame::be31(&input, ps);
+    let code = h2_frame::be32(&input, ps + 4);
+    if last < c.goaway_last {
+        c.goaway_last = last;
+    }
+    c.goaway_received = true;
+    c.closing = true;
+    let bound = c.goaway_last;
+    for k in 0..32usize
+        invariant conn_ok(c)
+    {
+        if c.used[k] && c.sid[k] > bound {
+            free_slot(&mut c, k);
+        }
+    }
+    Event {
+        kind: EV_GOAWAY,
+        stream: last,
+        code: code,
+        start: ps + 8,
+        end: pe,
+        end_stream: false,
+        consumed: 0,
+    }
+}
+
+fn on_window_update(c: &mut Conn, input: &[u8], ps: usize, pe: usize, stream: u32) -> Event
+    requires conn_ok(c) && ps <= pe && pe <= input.len()
+    ensures conn_ok(c)
+    ensures result.kind == EV_NONE || result.kind == EV_WINDOW || result.kind == EV_STREAM_ERROR
+        || result.kind == EV_CONN_ERROR
+{
+    if pe - ps != 4 {
+        let e = conn_error(&mut c, h2_frame::FRAME_SIZE_ERROR);
+        return e;
+    }
+    let inc = h2_frame::be31(&input, ps);
+    if stream == 0 {
+        if inc == 0 {
+            let e = conn_error(&mut c, h2_frame::PROTOCOL_ERROR);
+            return e;
+        }
+        let w = flow::credit(c.send_window, inc);
+        if !w.ok {
+            let e = conn_error(&mut c, h2_frame::FLOW_CONTROL_ERROR);
+            return e;
+        }
+        c.send_window = w.value;
+        let i = idle(&mut c);
+        if i.kind == EV_CONN_ERROR {
+            return i;
+        }
+        return ev(EV_WINDOW, 0, 0);
+    }
+    if is_idle(&c, stream) {
+        let e = conn_error(&mut c, h2_frame::PROTOCOL_ERROR);
+        return e;
+    }
+    let k = find_slot(&c, stream);
+    if k >= NO_SLOT {
+        let e = idle(&mut c);
+        return e;
+    }
+    if inc == 0 {
+        let e = stream_error(&mut c, k, h2_frame::PROTOCOL_ERROR);
+        return e;
+    }
+    let s = c.swin[k];
+    if s < flow::MIN_WINDOW || s > flow::MAX_WINDOW {
+        let e = stream_error(&mut c, k, h2_frame::FLOW_CONTROL_ERROR);
+        return e;
+    }
+    let w = flow::credit(s, inc);
+    if !w.ok {
+        let e = stream_error(&mut c, k, h2_frame::FLOW_CONTROL_ERROR);
+        return e;
+    }
+    c.swin[k] = w.value;
+    let i = idle(&mut c);
+    if i.kind == EV_CONN_ERROR {
+        return i;
+    }
+    ev(EV_WINDOW, stream, 0)
+}
+
+/// Handles a frame that carries no stream content.
+fn control(c: &mut Conn, input: &[u8], ps: usize, pe: usize, kind: u8, flags: u8, stream: u32) -> Event
+    requires conn_ok(c) && ps <= pe && pe <= input.len()
+    ensures conn_ok(c)
+    ensures result.kind != EV_NEED_MORE && result.kind != EV_CLOSED && result.kind != EV_DATA
+        && result.kind != EV_GOAWAY && result.kind != EV_HEADERS && result.kind != EV_TRAILERS
+        && result.kind != EV_FLUSH
+{
+    if kind == h2_frame::PRIORITY {
+        let e = on_priority(&mut c, &input, ps, pe, stream);
+        return e;
+    }
+    if kind == h2_frame::RST_STREAM {
+        let e = on_rst(&mut c, &input, ps, pe, stream);
+        return e;
+    }
+    if kind == h2_frame::SETTINGS {
+        let e = on_settings(&mut c, &input, ps, pe, flags, stream);
+        return e;
+    }
+    if kind == h2_frame::PUSH_PROMISE {
+        let e = conn_error(&mut c, h2_frame::PROTOCOL_ERROR);
+        return e;
+    }
+    if kind == h2_frame::PING {
+        let e = on_ping(&mut c, &input, ps, pe, flags, stream);
+        return e;
+    }
+    if kind == h2_frame::WINDOW_UPDATE {
+        let e = on_window_update(&mut c, &input, ps, pe, stream);
+        return e;
+    }
+    let e = idle(&mut c);
+    e
+}
+
+/// Handles one complete frame whose payload is `input[ps..pe)`.
+fn dispatch(
+    c: &mut Conn,
+    input: &[u8],
+    ps: usize,
+    pe: usize,
+    kind: u8,
+    flags: u8,
+    stream: u32,
+    fields: &mut [u8],
+) -> Event
+    requires conn_ok(c) && ps <= pe && pe <= input.len() && pe - ps <= 16384
+    ensures conn_ok(c)
+    ensures fields.len() == old(fields).len()
+    ensures result.kind != EV_NEED_MORE && result.kind != EV_CLOSED && result.kind != EV_FLUSH
+    ensures result.kind == EV_DATA || result.kind == EV_GOAWAY
+        ==> ps <= result.start && result.start <= result.end && result.end <= pe
+    ensures result.kind == EV_HEADERS || result.kind == EV_TRAILERS
+        ==> result.start <= result.end && result.end <= fields.len()
+{
+    if c.block_open && (kind != h2_frame::CONTINUATION || stream != c.block_stream) {
+        let e = conn_error(&mut c, h2_frame::PROTOCOL_ERROR);
+        return e;
+    }
+    if !c.peer_settings_seen && (kind != h2_frame::SETTINGS || (flags & h2_frame::ACK) != 0) {
+        let e = conn_error(&mut c, h2_frame::PROTOCOL_ERROR);
+        return e;
+    }
+    if kind == h2_frame::DATA {
+        let e = on_data(&mut c, &input, ps, pe, flags, stream);
+        return e;
+    }
+    if kind == h2_frame::HEADERS {
+        let e = on_headers(&mut c, &input, ps, pe, flags, stream, &mut fields);
+        return e;
+    }
+    if kind == h2_frame::CONTINUATION {
+        let e = on_continuation(&mut c, &input, ps, pe, flags, &mut fields);
+        return e;
+    }
+    if kind == h2_frame::GOAWAY {
+        let e = on_goaway(&mut c, &input, ps, pe, stream);
+        return e;
+    }
+    let e = control(&mut c, &input, ps, pe, kind, flags, stream);
+    e
+}
+
+pub fn step(c: &mut Conn, input: &[u8], start: usize, end: usize, fields: &mut [u8]) -> Event {
+    if c.closed {
+        return ev(EV_CLOSED, 0, 0);
+    }
+    let avail = end - start;
+    if avail < 9 {
+        return ev(EV_NEED_MORE, 0, 0);
+    }
+    let len = (input[start] as usize) * 65536 + (input[start + 1] as usize) * 256
+        + input[start + 2] as usize;
+    let kind = input[start + 3];
+    let flags = input[start + 4];
+    let stream = h2_frame::be31(&input, start + 5);
+    if len > LOCAL_MAX_FRAME as usize {
+        let mut e = conn_error(&mut c, h2_frame::FRAME_SIZE_ERROR);
+        e.consumed = 9;
+        return e;
+    }
+    if avail - 9 < len {
+        return ev(EV_NEED_MORE, 0, 0);
+    }
+    let reply = (flags & h2_frame::ACK) == 0;
+    if c.rst_count >= MAX_PENDING_RESETS
+        || (kind == h2_frame::PING && reply && c.ping_count >= MAX_PENDING_PINGS)
+        || (kind == h2_frame::SETTINGS && reply && c.acks >= MAX_PENDING_ACKS) {
+        return ev(EV_FLUSH, 0, 0);
+    }
+    let ps = start + 9;
+    let pe = ps + len;
+    let mut e = dispatch(&mut c, &input, ps, pe, kind, flags, stream, &mut fields);
+    e.consumed = 9 + len;
+    e
+}
+
+// ---------------------------------------------------------------------------------------
+// Sending
+
+/// Writes the connection preface and this client's SETTINGS (RFC 9113 §3.4): push
+/// disabled, the stream receive window and the header list bound. Returns 51 or 0.
+fn write_preface(out: &mut [u8], at: usize, window: u32, max_list: u32) -> usize
+    ensures out.len() == old(out).len()
+    ensures result == 0 || (result == 51 && at + 51 <= out.len())
+{
+    if at > out.len() || out.len() - at < 51 {
+        return 0;
+    }
+    let p = h2_frame::PREFACE;
+    for i in 0..24usize
+        invariant out.len() == old(out).len()
+    {
+        out[at + i] = p[i];
+    }
+    let h = h2_frame::Head { length: 18, kind: h2_frame::SETTINGS, flags: 0, stream: 0 };
+    let ok = h2_frame::write_head(&mut out, at + 24, h);
+    let base = at + 33;
+    out[base] = 0;
+    out[base + 1] = 2;
+    let a = h2_frame::put_be32(&mut out, base + 2, 0);
+    out[base + 6] = 0;
+    out[base + 7] = 4;
+    let b = h2_frame::put_be32(&mut out, base + 8, window);
+    out[base + 12] = 0;
+    out[base + 13] = 6;
+    let d = h2_frame::put_be32(&mut out, base + 14, max_list);
+    51
+}
+
+fn flush_acks(c: &mut Conn, out: &mut [u8], at: usize, w: usize) -> usize
+    requires conn_ok(c) && at <= out.len() && w <= out.len() - at
+    ensures conn_ok(c) && out.len() == old(out).len()
+    ensures w <= result && result <= out.len() - at
+{
+    let mut n = w;
+    while c.acks > 0
+        invariant conn_ok(c) && out.len() == old(out).len() && w <= n && n <= out.len() - at
+        decreases c.acks
+    {
+        let k = h2_frame::write_empty(&mut out, at + n, h2_frame::SETTINGS, h2_frame::ACK, 0);
+        if k == 0 {
+            return n;
+        }
+        n = n + k;
+        c.acks = c.acks - 1;
+    }
+    n
+}
+
+fn flush_pings(c: &mut Conn, out: &mut [u8], at: usize, w: usize) -> usize
+    requires conn_ok(c) && at <= out.len() && w <= out.len() - at
+    ensures conn_ok(c) && out.len() == old(out).len()
+    ensures w <= result && result <= out.len() - at
+{
+    let mut n = w;
+    while c.ping_count > 0
+        invariant conn_ok(c) && out.len() == old(out).len() && w <= n && n <= out.len() - at
+        decreases c.ping_count
+    {
+        let i = c.ping_count - 1;
+        let mut payload = [0u8; 8];
+        for j in 0..8usize {
+            payload[j] = c.pings[8 * i + j];
+        }
+        let k = h2_frame::write_ping(&mut out, at + n, true, payload);
+        if k == 0 {
+            return n;
+        }
+        n = n + k;
+        c.ping_count = i;
+    }
+    if c.my_ping_queued {
+        let k = h2_frame::write_ping(&mut out, at + n, false, c.my_ping);
+        if k > 0 {
+            n = n + k;
+            c.my_ping_queued = false;
+            c.my_ping_outstanding = true;
+        }
+    }
+    n
+}
+
+/// Writes the WINDOW_UPDATE queued for the stream in slot `s`, if it fits.
+fn grant(c: &mut Conn, s: usize, out: &mut [u8], at: usize, n: usize) -> usize
+    requires conn_ok(c) && s < 32 && at <= out.len() && n <= out.len() - at
+    ensures conn_ok(c) && out.len() == old(out).len()
+    ensures n <= result && result <= out.len() - at
+{
+    let inc = c.spending[s];
+    if !c.used[s] || inc == 0 || c.rclosed[s] {
+        return n;
+    }
+    let r = c.rwin[s];
+    if r < 0 || r > flow::MAX_WINDOW - inc as i64 {
+        return n;
+    }
+    let k = h2_frame::write_window_update(&mut out, at + n, c.sid[s], inc);
+    if k == 0 {
+        return n;
+    }
+    c.rwin[s] = r + inc as i64;
+    c.spending[s] = 0;
+    n + k
+}
+
+fn flush_updates(c: &mut Conn, out: &mut [u8], at: usize, w: usize) -> usize
+    requires conn_ok(c) && at <= out.len() && w <= out.len() - at
+    ensures conn_ok(c) && out.len() == old(out).len()
+    ensures w <= result && result <= out.len() - at
+{
+    let mut n = w;
+    let pending = c.conn_pending;
+    if pending > 0 {
+        let k = h2_frame::write_window_update(&mut out, at + n, 0, pending);
+        if k == 0 {
+            return n;
+        }
+        n = n + k;
+        c.recv_window = c.recv_window + pending as i64;
+        c.conn_pending = 0;
+    }
+    for s in 0..32usize
+        invariant conn_ok(c) && out.len() == old(out).len() && w <= n && n <= out.len() - at
+    {
+        n = grant(&mut c, s, &mut out, at, n);
+    }
+    n
+}
+
+fn flush_resets(c: &mut Conn, out: &mut [u8], at: usize, w: usize) -> usize
+    requires conn_ok(c) && at <= out.len() && w <= out.len() - at
+    ensures conn_ok(c) && out.len() == old(out).len()
+    ensures w <= result && result <= out.len() - at
+{
+    let mut n = w;
+    while c.rst_count > 0
+        invariant conn_ok(c) && out.len() == old(out).len() && w <= n && n <= out.len() - at
+        decreases c.rst_count
+    {
+        let i = c.rst_count - 1;
+        let k = h2_frame::write_rst(&mut out, at + n, c.rst_sid[i], c.rst_code[i]);
+        if k == 0 && c.rst_sid[i] != 0 {
+            return n;
+        }
+        n = n + k;
+        c.rst_count = i;
+    }
+    if c.goaway_pending {
+        let k = h2_frame::write_goaway(&mut out, at + n, 0, c.goaway_code);
+        if k > 0 {
+            n = n + k;
+            c.goaway_pending = false;
+        }
+    }
+    n
+}
+
+pub fn flush(c: &mut Conn, out: &mut [u8], at: usize) -> usize {
+    if at > out.len() {
+        return 0;
+    }
+    let mut w: usize = 0;
+    if c.preface_pending {
+        w = write_preface(&mut out, at, c.local_window, c.max_list);
+        if w == 0 {
+            return 0;
+        }
+        c.preface_pending = false;
+    }
+    w = flush_acks(&mut c, &mut out, at, w);
+    w = flush_pings(&mut c, &mut out, at, w);
+    w = flush_updates(&mut c, &mut out, at, w);
+    w = flush_resets(&mut c, &mut out, at, w);
+    w
+}
+
+/// Splits the header block `out[at+9..at+9+b)` into a HEADERS frame and CONTINUATION
+/// frames of at most `m` octets each, moving the fragments to make room for the frame
+/// headers. Returns the octets of frames written, or zero when they do not fit.
+fn write_block(out: &mut [u8], at: usize, b: usize, m: u32, stream: u32, end_stream: bool) -> usize
+    requires 16384 <= m && m <= 16777215 && 1 <= stream && stream <= 2147483647
+    ensures out.len() == old(out).len()
+    ensures result > 0 ==> at + result <= out.len()
+{
+    let mm = m as usize;
+    if at > out.len() || out.len() - at < 9 || b > out.len() - at - 9 {
+        return 0;
+    }
+    let es: u8 = if end_stream { h2_frame::END_STREAM } else { 0 };
+    if b <= mm {
+        let h = h2_frame::Head { length: b as u32, kind: h2_frame::HEADERS, flags: es | h2_frame::END_HEADERS, stream: stream };
+        let ok = h2_frame::write_head(&mut out, at, h);
+        if !ok {
+            return 0;
+        }
+        return 9 + b;
+    }
+    // The last fragment starts at `last`; `extra` fragments precede it.
+    let mut last: usize = 0;
+    let mut extra: usize = 0;
+    while b - last > mm
+        invariant last <= b && 16384 * extra <= last
+        decreases b - last
+    {
+        last = last + mm;
+        extra = extra + 1;
+    }
+    if out.len() - at - 9 - b < 9 * extra {
+        return 0;
+    }
+    // Move fragments right, last first, each by 9 octets per frame header before it.
+    let mut cs = last;
+    let mut clen = b - last;
+    let mut cn = extra;
+    while cn > 0
+        invariant cs <= b && clen <= b && cn <= extra
+        decreases cn
+    {
+        let src = at + 9 + cs;
+        let dst = src + 9 * cn;
+        if dst > out.len() || out.len() - dst < clen || src > out.len() || out.len() - src < clen {
+            return 0;
+        }
+        let mut j = clen;
+        while j > 0
+            invariant j <= clen && out.len() == old(out).len()
+            decreases j
+        {
+            out[dst + j - 1] = out[src + j - 1];
+            j = j - 1;
+        }
+        if cs < mm {
+            return 0;
+        }
+        cs = cs - mm;
+        clen = mm;
+        cn = cn - 1;
+    }
+    // Write the frame headers.
+    let mut pos = at;
+    let mut rem = b;
+    let mut first = true;
+    while rem > 0
+        invariant pos <= out.len() && out.len() == old(out).len() && at <= pos
+        decreases rem
+    {
+        let len = if rem > mm { mm } else { rem };
+        let kind = if first { h2_frame::HEADERS } else { h2_frame::CONTINUATION };
+        let mut flags: u8 = if first { es } else { 0 };
+        if len == rem {
+            flags = flags | h2_frame::END_HEADERS;
+        }
+        if out.len() - pos < 9 || out.len() - pos - 9 < len {
+            return 0;
+        }
+        let h = h2_frame::Head { length: len as u32, kind: kind, flags: flags, stream: stream };
+        let ok = h2_frame::write_head(&mut out, pos, h);
+        if !ok {
+            return 0;
+        }
+        pos = pos + 9 + len;
+        rem = rem - len;
+        first = false;
+    }
+    pos - at
+}
+
+fn refused(code: u32) -> Sent
+    requires code != SENT
+    ensures result.code == code && result.written == 0 && result.stream == 0 && result.sent == 0
+{
+    Sent { code: code, stream: 0, written: 0, sent: 0 }
+}
+
+/// Moves to the next client stream identifier after one was used.
+fn advance(c: &mut Conn, stream: u32)
+    requires conn_ok(c) && stream <= 2147483647
+    ensures conn_ok(c)
+{
+    c.next_id = stream + 2;
+    c.encoder_zeroed = true;
+    c.idle_frames = 0;
+    if c.active < 32 {
+        c.active = c.active + 1;
+    }
+}
+
+/// Puts a new stream in slot `k`.
+fn open_slot(c: &mut Conn, k: usize, stream: u32, end_stream: bool)
+    requires conn_ok(c) && k < 32
+    ensures conn_ok(c)
+{
+    c.used[k] = true;
+    c.sid[k] = stream;
+    c.lclosed[k] = end_stream;
+    c.rclosed[k] = false;
+    c.headers_seen[k] = false;
+    c.swin[k] = c.peer_initial_window as i64;
+    c.rwin[k] = c.local_window as i64;
+    c.spending[k] = 0;
+}
+
+pub fn request(
+    c: &mut Conn,
+    list: &[u8],
+    start: usize,
+    end: usize,
+    end_stream: bool,
+    out: &mut [u8],
+    at: usize,
+) -> Sent {
+    if c.closed || c.closing || c.goaway_received {
+        return refused(SEND_CLOSED);
+    }
+    if !valid_request(&list, start, end) {
+        return refused(SEND_INVALID);
+    }
+    let stream = c.next_id;
+    if stream == 0 || stream % 2 != 1 || stream > h2_frame::MAX_STREAM_ID || c.active as u64 >= c.peer_max_streams as u64 {
+        return refused(SEND_LIMIT);
+    }
+    let k = free_index(&c);
+    if k >= NO_SLOT {
+        return refused(SEND_LIMIT);
+    }
+    if at > out.len() || out.len() - at < 10 {
+        return refused(SEND_BLOCKED);
+    }
+    let zero = !c.encoder_zeroed;
+    let b = hpack::encode_block(&list, start, end, &mut out, at + 9, true, zero);
+    if b == 0 {
+        return refused(SEND_BLOCKED);
+    }
+    let w = write_block(&mut out, at, b, c.peer_max_frame, stream, end_stream);
+    if w == 0 {
+        return refused(SEND_BLOCKED);
+    }
+    advance(&mut c, stream);
+    open_slot(&mut c, k, stream, end_stream);
+    Sent { code: SENT, stream: stream, written: w, sent: 0 }
+}
+
+/// Takes `n` sent octets off the connection send window.
+fn debit_send(c: &mut Conn, n: usize)
+    requires conn_ok(c) && n <= 2147483647
+    ensures conn_ok(c)
+    ensures c.peer_max_frame == old(c).peer_max_frame
+{
+    let w = c.send_window - n as i64;
+    if w < flow::MIN_WINDOW {
+        return;
+    }
+    c.send_window = w;
+}
+
+/// Takes `n` sent octets off the send window of the stream in slot `k`.
+fn debit_stream(c: &mut Conn, k: usize, n: usize)
+    requires conn_ok(c) && k < 32 && n <= 2147483647
+    ensures conn_ok(c)
+    ensures c.peer_max_frame == old(c).peer_max_frame
+{
+    let s = c.swin[k];
+    if s < flow::MIN_WINDOW + n as i64 {
+        return;
+    }
+    c.swin[k] = s - n as i64;
+    c.idle_frames = 0;
+}
+
+/// This side ended the stream in slot `k`.
+fn local_close(c: &mut Conn, k: usize)
+    requires conn_ok(c) && k < 32
+    ensures conn_ok(c)
+    ensures c.peer_max_frame == old(c).peer_max_frame
+{
+    c.lclosed[k] = true;
+    if !c.rclosed[k] {
+        return;
+    }
+    free_slot(&mut c, k);
+}
+
+/// Accounts for `n` octets sent on the stream in slot `k`.
+fn charge(c: &mut Conn, k: usize, n: usize, end_stream: bool)
+    requires conn_ok(c) && k < 32 && n <= 2147483647
+    ensures conn_ok(c)
+    ensures c.peer_max_frame == old(c).peer_max_frame
+{
+    debit_send(&mut c, n);
+    debit_stream(&mut c, k, n);
+    if end_stream {
+        local_close(&mut c, k);
+    }
+}
+
+pub fn send_data(
+    c: &mut Conn,
+    stream: u32,
+    data: &[u8],
+    start: usize,
+    end: usize,
+    end_stream: bool,
+    out: &mut [u8],
+    at: usize,
+) -> Sent {
+    if c.closed {
+        return refused(SEND_CLOSED);
+    }
+    let k = find_slot(&c, stream);
+    if k >= NO_SLOT || c.lclosed[k] {
+        return refused(SEND_INVALID);
+    }
+    if at > out.len() || out.len() - at < 9 {
+        return refused(SEND_BLOCKED);
+    }
+    let room = out.len() - at - 9;
+    let want = end - start;
+    let s = c.swin[k];
+    let mut n = flow::sendable(c.send_window, s, want, c.peer_max_frame);
+    if n > room {
+        n = room;
+    }
+    let es = end_stream && n == want;
+    if n == 0 && !es {
+        return refused(SEND_BLOCKED);
+    }
+    if n > 2147483647 || (n > 0 && (n as i64 > c.send_window || n as i64 > s)) {
+        return refused(SEND_BLOCKED);
+    }
+    let w = h2_frame::write_data(&mut out, at, stream, &data, start, n, es, c.peer_max_frame);
+    if w == 0 {
+        return refused(SEND_BLOCKED);
+    }
+    charge(&mut c, k, n, es);
+    Sent { code: SENT, stream: stream, written: w, sent: n }
+}
+
+pub fn reset_stream(c: &mut Conn, stream: u32, code: u32) -> bool {
+    let k = find_slot(&c, stream);
+    if k >= NO_SLOT || c.rst_count >= MAX_PENDING_RESETS {
+        return false;
+    }
+    free_slot(&mut c, k);
+    let queued = queue_rst(&mut c, stream, code);
+    queued
+}
+
+pub fn goaway(c: &mut Conn, code: u32) {
+    let fatal = code != h2_frame::NO_ERROR;
+    c.closing = true;
+    c.goaway_pending = true;
+    c.goaway_code = code;
+    c.closed = c.closed || fatal;
+}
+
+pub fn ping(c: &mut Conn, payload: [u8; 8]) -> bool {
+    if c.closed || c.my_ping_queued || c.my_ping_outstanding {
+        return false;
+    }
+    c.my_ping = payload;
+    c.my_ping_queued = true;
+    true
+}

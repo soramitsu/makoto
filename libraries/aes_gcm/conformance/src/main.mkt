@@ -1,0 +1,118 @@
+// Differential driver. Reads records from standard input until a zero operation byte
+// or end of input. A record is: op (1 seal, 2 open), key length, key, nonce length,
+// nonce, 4-byte big-endian AAD length, AAD, 4-byte big-endian message length, message.
+// For each record it writes a status byte (0 ok, 1 length, 2 authentication,
+// 3 allocation, 9 malformed input), a 4-byte big-endian output length and the output.
+
+use aes_gcm::Error;
+
+fn read_vec(n: usize) -> Option<Vec<u8>>
+    uses io, alloc
+{
+    let mut v: Vec<u8> = vec_new();
+    let reserved = vec_try_reserve(&mut v, n);
+    if !reserved {
+        return None;
+    }
+    let mut i: usize = 0;
+    while i < n && v.len() < vec_capacity(&v)
+        decreases n - i
+    {
+        let b = match read_byte() {
+            Some(b) => b,
+            None => {
+                return None;
+            }
+        };
+        vec_push(&mut v, b);
+        i += 1;
+    }
+    if i < n {
+        return None;
+    }
+    Some(v)
+}
+
+fn read_len32() -> Option<usize>
+    uses io
+{
+    let mut n: u64 = 0;
+    let mut i: usize = 0;
+    while i < 4 decreases 4 - i {
+        let b = match read_byte() {
+            Some(b) => b,
+            None => {
+                return None;
+            }
+        };
+        n = (n <<% 8) | (b as u64);
+        if n > 4294967295 {
+            return None;
+        }
+        i += 1;
+    }
+    Some(n as usize)
+}
+
+fn emit(status: u8, out: &[u8])
+    uses io
+{
+    let n = out.len() as u64;
+    let header = [status, (n >> 24) as% u8, (n >> 16) as% u8, (n >> 8) as% u8, n as% u8];
+    print_bytes(&header);
+    print_bytes(&out);
+}
+
+fn code(e: Error) -> u8 {
+    match e {
+        Error::Length => 1,
+        Error::Authentication => 2,
+        Error::Allocation => 3,
+    }
+}
+
+/// Handle one record. Returns false at the end of input.
+fn step() -> bool
+    uses io, alloc
+{
+    let empty = [0u8; 0];
+    let op = match read_byte() {
+        Some(b) => b,
+        None => {
+            return false;
+        }
+    };
+    if op == 0 {
+        return false;
+    }
+    let klen = match read_byte() { Some(b) => b as usize, None => { emit(9, &empty); return false; } };
+    let key = match read_vec(klen) { Some(v) => v, None => { emit(9, &empty); return false; } };
+    let nlen = match read_byte() { Some(b) => b as usize, None => { emit(9, &empty); return false; } };
+    let nonce = match read_vec(nlen) { Some(v) => v, None => { emit(9, &empty); return false; } };
+    let alen = match read_len32() { Some(n) => n, None => { emit(9, &empty); return false; } };
+    let aad = match read_vec(alen) { Some(v) => v, None => { emit(9, &empty); return false; } };
+    let mlen = match read_len32() { Some(n) => n, None => { emit(9, &empty); return false; } };
+    let message = match read_vec(mlen) { Some(v) => v, None => { emit(9, &empty); return false; } };
+    let outcome = if op == 1 {
+        aes_gcm::seal(&key, &nonce, &aad, &message)
+    } else {
+        aes_gcm::open(&key, &nonce, &aad, &message)
+    };
+    match outcome {
+        Ok(v) => emit(0, &v),
+        Err(e) => emit(code(e), &empty),
+    }
+    true
+}
+
+fn main() -> u8
+    uses io, alloc
+{
+    let mut count: u64 = 0;
+    while count < 1000000000 && step()
+        decreases 1000000000 - count
+    {
+        count += 1;
+    }
+    0
+}

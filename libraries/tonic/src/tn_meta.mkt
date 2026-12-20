@@ -1,0 +1,230 @@
+// Bodies of the metadata helpers. Contracts are in `tn_meta.spec.mkt`.
+
+pub fn same(list: &[u8], at: usize, n: usize, name: &[u8]) -> bool {
+    if n != name.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n == name.len() && at + n <= list.len()
+        decreases n - i
+    {
+        if list[at + i] != name[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+/// Copies `src` to `list[at..]`; the caller has checked that it fits.
+fn copy_in(list: &mut [u8], at: usize, src: &[u8])
+    requires at <= list.len() && src.len() <= list.len() - at
+    ensures list.len() == old(list).len()
+{
+    let mut i: usize = 0;
+    while i < src.len()
+        invariant i <= src.len() && at + src.len() <= list.len()
+        invariant list.len() == old(list).len()
+        decreases src.len() - i
+    {
+        list[at + i] = src[i];
+        i = i + 1;
+    }
+}
+
+pub fn put_field2(list: &mut [u8], at: usize, name: &[u8], a: &[u8], b: &[u8]) -> usize {
+    let nl: usize = name.len();
+    if nl > 65535 || a.len() > 65535 || b.len() > 65535 - a.len() {
+        return 0;
+    }
+    let vl: usize = a.len() + b.len();
+    let total: usize = 4 + nl + vl;
+    if at > list.len() || list.len() - at < total {
+        return 0;
+    }
+    list[at] = (nl / 256) as u8;
+    list[at + 1] = (nl % 256) as u8;
+    list[at + 2] = (vl / 256) as u8;
+    list[at + 3] = (vl % 256) as u8;
+    copy_in(&mut list, at + 4, &name);
+    copy_in(&mut list, at + 4 + nl, &a);
+    copy_in(&mut list, at + 4 + nl + a.len(), &b);
+    total
+}
+
+/// Appends `name: value` at `list[at..]`, returning the new end, or zero when it does not fit.
+fn add(list: &mut [u8], at: usize, name: &[u8], value: &[u8]) -> usize
+    requires at <= list.len()
+    ensures list.len() == old(list).len()
+    ensures result == 0 || (at < result && result <= list.len())
+{
+    let w: usize = hpack::put_field(&mut list, at, &name, &value);
+    if w == 0 {
+        return 0;
+    }
+    at + w
+}
+
+pub fn request_fields(
+    list: &mut [u8],
+    authority: &[u8],
+    path: &[u8],
+    timed: bool,
+    t: Timeout,
+    token: &[u8],
+) -> usize {
+    let n_method: [u8; 7] = NAME_METHOD;
+    let v_post: [u8; 4] = VALUE_POST;
+    let n_scheme: [u8; 7] = NAME_SCHEME;
+    let v_https: [u8; 5] = VALUE_HTTPS;
+    let n_path: [u8; 5] = NAME_PATH;
+    let n_authority: [u8; 10] = NAME_AUTHORITY;
+    let n_te: [u8; 2] = NAME_TE;
+    let v_trailers: [u8; 8] = VALUE_TRAILERS;
+    let n_ct: [u8; 12] = NAME_CONTENT_TYPE;
+    let v_grpc: [u8; 16] = VALUE_GRPC;
+    let mut at: usize = add(&mut list, 0, &n_method, &v_post);
+    if at == 0 {
+        return 0;
+    }
+    at = add(&mut list, at, &n_scheme, &v_https);
+    if at == 0 {
+        return 0;
+    }
+    at = add(&mut list, at, &n_path, &path);
+    if at == 0 {
+        return 0;
+    }
+    at = add(&mut list, at, &n_authority, &authority);
+    if at == 0 {
+        return 0;
+    }
+    at = add(&mut list, at, &n_te, &v_trailers);
+    if at == 0 {
+        return 0;
+    }
+    at = add(&mut list, at, &n_ct, &v_grpc);
+    if at == 0 {
+        return 0;
+    }
+    if timed {
+        let mut tv: [u8; 9] = [0u8; 9];
+        let n: usize = tn_status::put_timeout(&mut tv, 0, t);
+        if n == 0 {
+            return 0;
+        }
+        let n_timeout: [u8; 12] = NAME_TIMEOUT;
+        at = add(&mut list, at, &n_timeout, &tv[0..n]);
+        if at == 0 {
+            return 0;
+        }
+    }
+    if token.len() > 0 {
+        let n_auth: [u8; 13] = NAME_AUTHORIZATION;
+        let v_bearer: [u8; 7] = VALUE_BEARER;
+        let w: usize = put_field2(&mut list, at, &n_auth, &v_bearer, &token);
+        if w == 0 {
+            return 0;
+        }
+        at = at + w;
+    }
+    at
+}
+
+/// The value of a three-digit `:status`, or 0.
+fn http_status(list: &[u8], at: usize, n: usize) -> u32
+    requires at <= list.len() && n <= list.len() - at
+    ensures result <= 999
+{
+    if n != 3 {
+        return 0;
+    }
+    let a: u8 = list[at];
+    let b: u8 = list[at + 1];
+    let c: u8 = list[at + 2];
+    if a < 48 || a > 57 || b < 48 || b > 57 || c < 48 || c > 57 {
+        return 0;
+    }
+    ((a - 48) as u32) * 100 + ((b - 48) as u32) * 10 + ((c - 48) as u32)
+}
+
+pub fn read_meta(list: &[u8], start: usize, end: usize) -> Meta {
+    let n_status: [u8; 7] = NAME_STATUS;
+    let n_gs: [u8; 11] = NAME_GRPC_STATUS;
+    let n_gm: [u8; 12] = NAME_GRPC_MESSAGE;
+    let n_gd: [u8; 23] = NAME_GRPC_DETAILS;
+    let n_ge: [u8; 13] = NAME_GRPC_ENCODING;
+    let v_identity: [u8; 8] = VALUE_IDENTITY;
+    let mut http: u32 = 0;
+    let mut seen_http: bool = false;
+    let mut hs: bool = false;
+    let mut ss: usize = 0;
+    let mut se: usize = 0;
+    let mut hm: bool = false;
+    let mut ms: usize = 0;
+    let mut me: usize = 0;
+    let mut hd: bool = false;
+    let mut ds: usize = 0;
+    let mut de: usize = 0;
+    let mut he: bool = false;
+    let mut ident: bool = false;
+    let mut ok: bool = true;
+    let mut at: usize = start;
+    while at < end
+        invariant start <= at && at <= end && end <= list.len()
+        invariant ss <= se && se <= end
+        invariant ms <= me && me <= end
+        invariant ds <= de && de <= end
+        invariant http <= 999
+        decreases end - at
+    {
+        let f: hpack::Field = hpack::field_at(&list, at, end);
+        if !f.ok || f.next <= at {
+            ok = false;
+            break;
+        }
+        let vs: usize = f.value;
+        let ve: usize = f.next;
+        proof {
+            assert vs <= ve;
+            assert ve <= end;
+        }
+        if same(&list, f.name, f.name_len, &n_status) {
+            if !seen_http {
+                http = http_status(&list, vs, f.value_len);
+                seen_http = true;
+            }
+        } else if same(&list, f.name, f.name_len, &n_gs) {
+            if !hs {
+                hs = true;
+                ss = vs;
+                se = ve;
+            }
+        } else if same(&list, f.name, f.name_len, &n_gm) {
+            if !hm {
+                hm = true;
+                ms = vs;
+                me = ve;
+            }
+        } else if same(&list, f.name, f.name_len, &n_gd) {
+            if !hd {
+                hd = true;
+                ds = vs;
+                de = ve;
+            }
+        } else if same(&list, f.name, f.name_len, &n_ge) {
+            if !he {
+                he = true;
+                ident = same(&list, vs, f.value_len, &v_identity);
+            }
+        }
+        at = f.next;
+    }
+    Meta {
+        ok: ok, http: http, has_status: hs, status_start: ss, status_end: se,
+        has_message: hm, message_start: ms, message_end: me,
+        has_details: hd, details_start: ds, details_end: de,
+        has_encoding: he, identity: ident,
+    }
+}

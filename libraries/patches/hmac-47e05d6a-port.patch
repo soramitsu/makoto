@@ -1,0 +1,1275 @@
+diff --git a/Kamotsu.toml b/Kamotsu.toml
+index f690a0d..a1d4fdc 100644
+--- a/Kamotsu.toml
++++ b/Kamotsu.toml
+@@ -7,7 +7,8 @@ edition = "2027"
+ makoto = "0.1.0"
+ 
+ [library]
+-modules = ["hmac"]
++modules = ["hmac", "hmac_sha1", "hmac_sha512"]
+ 
+ [dependencies]
++sha1 = { path = "../sha1" }
+ sha2 = { path = "../sha2" }
+diff --git a/NOTES.md b/NOTES.md
+new file mode 100644
+index 0000000..ed01427
+--- /dev/null
++++ b/NOTES.md
+@@ -0,0 +1,143 @@
++# hmac: port notes
++
++## Status
++
++HMAC-SHA-256 (`hmac`), HMAC-SHA-1 (`hmac_sha1`) and HMAC-SHA-512
++(`hmac_sha512`) pass `check` with nothing open and `test --native` on branch
++`fix/native-check` (from pin `47e05d6a`). At the pin, `check` refused
++compilation: three RFC 4231 test asserts were open because no function had a
++contract. All three HMACs link as path dependencies of 0.2 roots
++(`libraries/sha2/target/probe` and `conformance/lengths`, both makoto 0.2.0
++with makoto-linear/4).
++
++| Check | Command (from the makoto checkout) | Result |
++| --- | --- | --- |
++| Proofs | `target/head-d5d61bd/kamotsu --package libraries/hmac check` | 1259 of 1259 obligations (makoto-linear/3), 61 functions, 64 examples |
++| Native | `target/head-d5d61bd/kamotsu --package libraries/hmac test --native` | 76 agree, 0 disagree |
++| 0.2 probe | `target/head-d5d61bd/kamotsu --package libraries/sha2/target/probe check`, then `test --native` | 1276 of 1276 obligations (makoto-linear/4); 79 agree, 0 disagree |
++| Conformance | `python3.12 conformance/lengths.py --kamotsu …` | native: 2712 of 2712 lines (302 items) match Python `hmac`; interpreter: 2712 of 2712 (all items) match |
++| 0.2 root | `target/head-d5d61bd/kamotsu --package libraries/hmac/conformance/lengths check` | 1343 of 1343 obligations (makoto-linear/4) |
++
++## Commits on fix/native-check
++
++1. `dba419e` specifies HMAC-SHA-256 functionally and adds `tags_equal`.
++2. `a8339ac` adds `hmac_sha1` and `hmac_sha512` and declares the `sha1`
++   dependency.
++
++Cumulative diff: `libraries/patches/hmac-47e05d6a-port.patch`. The sibling
++changes these rely on are committed on the `fix/native-check` branches of
++`sha2` (`9602280`: public SHA-512 `initial512`, `appended`, `finished`,
++`finalize_full`) and `sha1` (`23afbc9`: `byte_count`, `message_limit`).
++
++## Public API
++
++Each module has the same shape; public signatures of the original
++HMAC-SHA-256 functions are unchanged.
++
++| | `hmac` (SHA-256) | `hmac_sha1` | `hmac_sha512` |
++| --- | --- | --- | --- |
++| state | `HmacSha256` | `HmacSha1` | `HmacSha512` |
++| `new(key)` | yes | yes (key below 2^61 bytes) | yes |
++| `update(ctx, message)` | yes | yes (inner length below 2^61 bytes) | yes |
++| `finalize(ctx)` | `[u8; 32]` | `[u8; 20]` | `[u8; 64]` |
++| `authenticate(key, message)` | `[u8; 32]` | `[u8; 20]` | `[u8; 64]` |
++| `verify(ctx, tag) -> bool` | yes | yes | yes |
++
++`hmac::tags_equal(expected, supplied) -> bool` compares two byte strings in
++constant time (below); every `verify` uses it.
++
++Specification functions for clients, per module: `block_digest(key)`,
++`key_byte`, `padded(key, digest, pad, n)`, `keyed_mac(key, digest,
++message)`, `mac(ctx)`; `hmac_sha1::absorbed(ctx)`.
++
++## What is proved
++
++- `new`: the inner hash has absorbed `key block XOR 0x36`, the stored outer
++  pad is `key block XOR 0x5c`, where the key block is the key or, for a key
++  longer than the block (64 bytes; 128 for SHA-512), its digest, zero padded.
++- `update`: the inner hash absorbs the message, the outer pad is unchanged.
++- `finalize`: `H(outer pad || H(inner))`, i.e. RFC 2104.
++- `authenticate`: `keyed_mac(key, block_digest(key), message)`, the RFC 2104
++  tag of the whole message.
++- `verify`: true exactly when the supplied tag equals the tag of the current
++  prefix (so a tag of the wrong length is refused).
++- `tags_equal`: true exactly when the two byte strings are equal.
++- Examples proved from these contracts include RFC 4231 case 2
++  (HMAC-SHA-256 and HMAC-SHA-512) and RFC 2202 case 2 (HMAC-SHA-1).
++
++## Constant time, and what it means for the emitted C
++
++`tags_equal` returns false at once when the lengths differ: lengths are
++public. Otherwise it visits every byte, adds a 0/1 difference flag computed
++arithmetically (`((x + 256 - y) % 256 + 255) / 256`, no comparison of the
++bytes) and tests the sum once after the loop. In the C emitted by
++`target/head-d5d61bd/makotoc emit-c --library libraries/hmac` (inspected as
++`mk_fn47` and `mk_fn49`), the loop has no branch or memory index that depends
++on byte values except the checked build's overflow guards
++(`mk_i_add_fails`/`mk_i_sub_fails`), whose conditions involve the byte values
++but are proved never taken; division and remainder are by the constant 256.
++
++What this does not give: there is no compiler barrier or `volatile`, so a C
++compiler could in principle rewrite the loop; nothing is checked at the
++machine-code level; key material is not erased; and the HMAC computations
++themselves (SHA-1/256/512 compression) are table-free but were not audited
++for timing. Treat "constant time" as "no secret-dependent control flow or
++indexing in the Makoto source and the emitted C".
++
++## Conformance
++
++`conformance/lengths/` (makoto 0.2.0 root) prints, for message lengths 0
++through 300 under keys of `(5 n) mod 200` bytes (covering keys longer than
++the 64- and 128-byte blocks), the HMAC-SHA-1, -256 and -512 tags, the same
++tags computed in three streamed pieces, and the `verify` result of each; then
++a 4,096-byte message under a 150-byte key. `conformance/lengths.py` compares
++every line with Python 3.12's `hmac` module.
++
++```sh
++target/head-d5d61bd/kamotsu --package libraries/hmac/conformance/lengths check
++/opt/homebrew/bin/python3.12 libraries/hmac/conformance/lengths.py \
++    --kamotsu target/head-d5d61bd/kamotsu
++```
++
++The RFC 4231 whole-tag asserts that were open at the pin are covered there
++and by the proved examples.
++
++## Checker limits hit (with minimal reproductions)
++
++1. Symbolic bitwise operations are not supported: proving `x ^ y == 0 <==> x
++   == y` for symbolic bytes fails with "unsupported bit operation or shift".
++   Hence the arithmetic difference flag in `tags_equal`.
++2. `result <==> (forall |j in 0..n| a[j] == b[j])` as a postcondition fails
++   with "nested quantifier"; `a.subrange(0, i) == b.subrange(0, i)` as an
++   invariant fails with "number of branches". The proof uses
++   `forall |j in 0..i| (difference == 0 ==> a[j] == b[j])` and
++   `a == b ==> difference == 0`.
++3. Under makoto-linear/4 the overflow obligation of `difference + distance`
++   with a byte-valued distance fails with "number of branches" (it passes
++   under linear/3); a 0/1 flag with invariant `difference <= i` passes both.
++4. Well-formedness of an array-valued spec function fails when another
++   package's spec-function result built from a `match` is an argument of a
++   cross-package spec function:
++   `sha512::finished(sha512::appended(sha512::initial(Algorithm::Sha512), key))`
++   gives "unsupported specification function call", while
++   `sha512::finished(sha512::initial(Algorithm::Sha512))` and the same
++   expression with a match-free `sha512::initial512()` pass. Hence
++   `initial512` in sha2.
++5. Struct-valued spec functions such as `keyed(key) -> HmacSha256` or a
++   top-level `if` choosing between two `sha2::appended` states failed
++   well-formedness ("specification unfolding"); contracts are stated field
++   by field instead.
++
++## Missing compared with the Rust crate
++
++The Rust `hmac` crate is generic over any block hash (`Hmac<D>`), offers
++`Mac::verify_truncated_left`, `reset` and key-length errors for fixed-key
++MACs. Here there are three fixed instantiations; HMAC-SHA3-512 lives in
++`hkdf::hkdf_sha3_512::authenticate` (its only Niue use). Truncated-tag
++verification is not offered.
++
++## Decisions for the owner
++
++- Whether to accept "constant time" as defined above, or to require a
++  compiler-level barrier in the C back end before `tags_equal` is relied on
++  against a local timing adversary.
+diff --git a/README.md b/README.md
+index 895ef08..8a464d6 100644
+--- a/README.md
++++ b/README.md
+@@ -1,4 +1,10 @@
+-# HMAC-SHA-256
++# HMAC-SHA-256, HMAC-SHA-1 and HMAC-SHA-512
++
++The `hmac` module is HMAC-SHA-256. The `hmac_sha1` module (HOTP and TOTP
++codes) and the `hmac_sha512` module (PBKDF2 seed derivation) have the same
++functions with 20- and 64-byte tags; `hmac_sha1` also imports the Makoto
++`sha1` package. `hmac::tags_equal` compares tags without a data-dependent
++branch; see NOTES.md for what that means in the emitted C.
+ 
+ Add the local `hmac` package to a consumer's Kamotsu dependencies. It imports
+ the Makoto `sha2` package. Use `authenticate` for a complete message or
+diff --git a/conformance/lengths.py b/conformance/lengths.py
+new file mode 100644
+index 0000000..b02cea7
+--- /dev/null
++++ b/conformance/lengths.py
+@@ -0,0 +1,110 @@
++"""Compare the Makoto HMAC functions with Python's hmac module.
++
++Runs the lengths package in the interpreter and as a checked native build and
++compares every printed line with hmac and hashlib: HMAC-SHA-1, HMAC-SHA-256
++and HMAC-SHA-512 over message lengths 0 through 300 with key lengths
++(5 n) mod 200, three-piece streams of the same messages, verification of each
++streamed tag, and a 4,096-byte message under a 150-byte key.
++"""
++
++import argparse
++import hashlib
++import hmac
++import subprocess
++import sys
++from pathlib import Path
++
++HERE = Path(__file__).resolve().parent
++PACKAGE = HERE / "lengths"
++BINARY = "hmac_lengths"
++
++
++def pattern(n: int, length: int, a: int, b: int) -> bytes:
++    return bytes((j * a + n * b + 1) % 256 for j in range(length))
++
++
++def line(digest: bytes) -> str:
++    return "".join(f"{b} " for b in digest)
++
++
++def items() -> list[list[str]]:
++    out = []
++    for n in range(301):
++        msg = pattern(n, n, 31, 7)
++        key = pattern(n, (n * 5) % 200, 13, 3)
++        tags = [line(hmac.new(key, msg, h).digest()) for h in (hashlib.sha1, hashlib.sha256, hashlib.sha512)]
++        out.append(tags + [row for t in tags for row in (t, "1")])
++    msg = pattern(301, 4096, 31, 7)
++    key = pattern(301, 150, 13, 3)
++    out.append([line(hmac.new(key, msg, h).digest()) for h in (hashlib.sha1, hashlib.sha256, hashlib.sha512)])
++    return out
++
++
++def expected() -> list[str]:
++    return [row for item in items() for row in item]
++
++
++def compare(label: str, actual: list[str], wanted: list[str]) -> bool:
++    if len(actual) != len(wanted):
++        print(f"{label}: {len(actual)} lines, expected {len(wanted)}")
++        return False
++    bad = [i for i, (a, w) in enumerate(zip(actual, wanted)) if a.strip() != w.strip()]
++    if bad:
++        print(f"{label}: {len(bad)} of {len(wanted)} lines differ, first at line {bad[0] + 1}")
++        return False
++    return True
++
++
++def interpreter(kamotsu: Path, all_items: list[list[str]]) -> bool:
++    """Run the interpreter over ranges short enough for its step limit."""
++    first, chunk, lines, skipped = 0, 16, 0, []
++    while first < len(all_items):
++        end = min(first + chunk, len(all_items))
++        request = bytes([first >> 8, first & 255, end >> 8, end & 255])
++        done = subprocess.run([kamotsu, "run"], cwd=PACKAGE, input=request, capture_output=True)
++        if done.returncode != 0:
++            if b"execution steps" in done.stdout + done.stderr:
++                if chunk == 1:
++                    skipped.append(first)
++                    first += 1
++                else:
++                    chunk = max(1, chunk // 2)
++                continue
++            sys.stderr.buffer.write(done.stderr[-4000:])
++            print(f"interpreter: run over items {first}..{end} failed")
++            return False
++        wanted = [row for item in all_items[first:end] for row in item]
++        if not compare(f"interpreter items {first}..{end}", done.stdout.decode().splitlines(), wanted):
++            return False
++        lines += len(wanted)
++        first = end
++    ran = len(all_items) - len(skipped)
++    note = f"; items {skipped} exceed the interpreter step limit and run natively only" if skipped else ""
++    print(f"interpreter: {lines} lines from {ran} of {len(all_items)} items match{note}")
++    return True
++
++
++def main() -> int:
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--kamotsu", type=Path, required=True)
++    parser.add_argument("--backend", choices=("both", "interpreter", "native"), default="both")
++    args = parser.parse_args()
++    kamotsu = args.kamotsu.resolve()
++    all_items = items()
++    wanted = [row for item in all_items for row in item]
++    ok = True
++    if args.backend in ("both", "native"):
++        subprocess.run([kamotsu, "build"], cwd=PACKAGE, check=True, stdout=subprocess.DEVNULL)
++        native = subprocess.run([PACKAGE / "target/debug" / BINARY], cwd=PACKAGE, input=b"", check=True,
++                                stdout=subprocess.PIPE).stdout.decode().splitlines()
++        if compare("native", native, wanted):
++            print(f"native: all {len(wanted)} lines from {len(all_items)} items match")
++        else:
++            ok = False
++    if args.backend in ("both", "interpreter"):
++        ok &= interpreter(kamotsu, all_items)
++    return 0 if ok else 1
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/conformance/lengths/Kamotsu.toml b/conformance/lengths/Kamotsu.toml
+new file mode 100644
+index 0000000..01fd234
+--- /dev/null
++++ b/conformance/lengths/Kamotsu.toml
+@@ -0,0 +1,23 @@
++[package]
++name = "hmac_lengths"
++version = "0.1.0"
++edition = "2027"
++
++[toolchain]
++makoto = "0.2.0"
++proof_profile = "makoto-linear/4"
++
++[verification]
++memory_safety = "required"
++arithmetic_safety = "required"
++functional_correctness = "required"
++concurrency_safety = "required"
++verified_dependencies = true
++verified_codegen = false
++allow_unproven_assumptions = false
++
++[capabilities]
++io = true
++
++[dependencies]
++hmac = { path = "../.." }
+diff --git a/conformance/lengths/src/main.mkt b/conformance/lengths/src/main.mkt
+new file mode 100644
+index 0000000..692c1ba
+--- /dev/null
++++ b/conformance/lengths/src/main.mkt
+@@ -0,0 +1,129 @@
++// Items 0 through 300 print HMAC-SHA-1, HMAC-SHA-256 and HMAC-SHA-512 tags
++// of an n-byte message under a (5 n mod 200)-byte key, then each tag computed
++// in three streamed pieces followed by 1 when verify accepts it. Item 301
++// prints the three tags of a 4,096-byte message under a 150-byte key.
++// lengths.py recomputes every line with Python's hmac module.
++
++fn emit(data: &[u8])
++    uses io
++{
++    let mut i: usize = 0;
++    while i < data.len()
++        invariant i <= data.len()
++        decreases data.len() - i
++    {
++        print_uint(data[i] as u64);
++        print_str(" ");
++        i += 1;
++    }
++    println();
++}
++
++// Two big-endian bytes from standard input, or the default at end of input.
++fn read_index(default: usize) -> usize
++    uses io
++{
++    match read_byte() {
++        Some(high) => match read_byte() {
++            Some(low) => (high as usize) * 256 + (low as usize),
++            None => default,
++        },
++        None => default,
++    }
++}
++
++const TOTAL: usize = 302;
++
++fn flag(value: bool)
++    uses io
++{
++    if value {
++        print_str("1");
++    } else {
++        print_str("0");
++    }
++    println();
++}
++
++fn fill(buf: &mut [u8; 4096], n: usize, a: usize, b: usize)
++    requires n <= 4096 && a < 256 && b < 256
++{
++    let mut j: usize = 0;
++    while j < 4096
++        invariant j <= 4096 && n <= 4096 && a < 256 && b < 256
++        decreases 4096 - j
++    {
++        buf[j] = ((j * a + n * b + 1) % 256) as u8;
++        j += 1;
++    }
++}
++
++fn item(n: usize)
++    uses io
++{
++    let mut msg = [0u8; 4096];
++    let mut key = [0u8; 4096];
++    if n <= 300 {
++        fill(&mut msg, n, 31, 7);
++        fill(&mut key, n, 13, 3);
++        let k = (n * 5) % 200;
++        let a = n / 3;
++        let b = (2 * n) / 3;
++        let t1 = hmac_sha1::authenticate(&key[0..k], &msg[0..n]);
++        emit(&t1);
++        let t256 = hmac::authenticate(&key[0..k], &msg[0..n]);
++        emit(&t256);
++        let t512 = hmac_sha512::authenticate(&key[0..k], &msg[0..n]);
++        emit(&t512);
++        let mut c1 = hmac_sha1::new(&key[0..k]);
++        hmac_sha1::update(&mut c1, &msg[0..a]);
++        hmac_sha1::update(&mut c1, &msg[a..b]);
++        hmac_sha1::update(&mut c1, &msg[b..n]);
++        let s1 = hmac_sha1::finalize(&c1);
++        emit(&s1);
++        flag(hmac_sha1::verify(&c1, &t1));
++        let mut c256 = hmac::new(&key[0..k]);
++        hmac::update(&mut c256, &msg[0..a]);
++        hmac::update(&mut c256, &msg[a..b]);
++        hmac::update(&mut c256, &msg[b..n]);
++        let s256 = hmac::finalize(&c256);
++        emit(&s256);
++        flag(hmac::verify(&c256, &t256));
++        let mut c512 = hmac_sha512::new(&key[0..k]);
++        hmac_sha512::update(&mut c512, &msg[0..a]);
++        hmac_sha512::update(&mut c512, &msg[a..b]);
++        hmac_sha512::update(&mut c512, &msg[b..n]);
++        let s512 = hmac_sha512::finalize(&c512);
++        emit(&s512);
++        flag(hmac_sha512::verify(&c512, &t512));
++    } else {
++        fill(&mut msg, 301, 31, 7);
++        fill(&mut key, 301, 13, 3);
++        let l1 = hmac_sha1::authenticate(&key[0..150], &msg);
++        emit(&l1);
++        let l256 = hmac::authenticate(&key[0..150], &msg);
++        emit(&l256);
++        let l512 = hmac_sha512::authenticate(&key[0..150], &msg);
++        emit(&l512);
++    }
++}
++
++// Standard input may hold two big-endian 16-bit item indices, first and
++// end; without input every item runs. The interpreter's 10,000,000-step
++// limit makes lengths.py run it over short ranges.
++fn main() -> u8
++    uses io
++{
++    let first = read_index(0);
++    let requested = read_index(TOTAL);
++    let end = if requested > TOTAL { TOTAL } else { requested };
++    let mut n = first;
++    while n < end
++        invariant end <= TOTAL
++        decreases end - n
++    {
++        item(n);
++        n += 1;
++    }
++    0
++}
+diff --git a/src/hmac.mkt b/src/hmac.mkt
+index 4bf23e1..be25df8 100644
+--- a/src/hmac.mkt
++++ b/src/hmac.mkt
+@@ -1,36 +1,42 @@
+-pub fn new(key: &[u8]) -> HmacSha256 {
+-    let mut pad = [0u8; 64];
+-    let mut i: usize = 0;
++fn key_byte_of(key: &[u8], digest: &[u8; 32], i: usize) -> u8
++    requires i < 64
++    ensures result == key_byte(key, digest, i as int)
++{
+     if key.len() > 64 {
+-        let digest = sha2::digest(&key);
+-        while i < digest.len()
+-            invariant i <= digest.len()
+-            decreases digest.len() - i
+-        {
+-            pad[i] = digest[i];
+-            i += 1;
+-        }
++        if i < 32 { digest[i] } else { 0 }
+     } else {
+-        while i < key.len()
+-            invariant i <= key.len()
+-            decreases key.len() - i
+-        {
+-            pad[i] = key[i];
+-            i += 1;
+-        }
++        if i < key.len() { key[i] } else { 0 }
++    }
++}
++
++// SHA-256 of the empty string: the digest a short key's block ignores.
++const EMPTY_DIGEST: [u8; 32] = [
++    0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14, 0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f, 0xb9, 0x24,
++    0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c, 0xa4, 0x95, 0x99, 0x1b, 0x78, 0x52, 0xb8, 0x55,
++];
++
++pub fn new(key: &[u8]) -> HmacSha256 {
++    let mut digest = EMPTY_DIGEST;
++    if key.len() > 64 {
++        digest = sha2::digest(&key);
+     }
++    let mut inner_pad = [0u8; 64];
+     let mut outer_pad = [0u8; 64];
+-    i = 0;
+-    while i < pad.len()
+-        invariant i <= pad.len()
+-        decreases pad.len() - i
++    let mut i: usize = 0;
++    while i < 64
++        invariant i <= 64
++        invariant digest == block_digest(key)
++        invariant inner_pad == padded(key, digest, 0x36, i as int)
++        invariant outer_pad == padded(key, digest, 0x5c, i as int)
++        decreases 64 - i
+     {
+-        outer_pad[i] = pad[i] ^ 0x5c;
+-        pad[i] ^= 0x36;
++        let byte = key_byte_of(&key, &digest, i);
++        inner_pad[i] = byte ^ 0x36;
++        outer_pad[i] = byte ^ 0x5c;
+         i += 1;
+     }
+     let mut inner = sha2::new();
+-    sha2::update(&mut inner, &pad);
++    sha2::update(&mut inner, &inner_pad);
+     HmacSha256 { inner: inner, outer_pad: outer_pad }
+ }
+ 
+@@ -52,114 +58,63 @@ pub fn authenticate(key: &[u8], message: &[u8]) -> [u8; 32] {
+     finalize(&ctx)
+ }
+ 
+-pub fn verify(ctx: &HmacSha256, tag: &[u8]) -> bool {
+-    if tag.len() != 32 {
++// Zero when the bytes are equal and one otherwise. Uses additions, a
++// subtraction, a power-of-two remainder and a power-of-two quotient, which
++// compile to branch-free instructions.
++fn differs(x: u8, y: u8) -> u64
++    ensures result <= 1
++    ensures (result == 0) <==> (x == y)
++{
++    (((x as u64) + 256 - (y as u64)) % 256 + 255) / 256
++}
++
++pub fn tags_equal(expected: &[u8], supplied: &[u8]) -> bool {
++    if expected.len() != supplied.len() {
+         return false;
+     }
+-    let expected = finalize(&ctx);
+-    let mut difference: u8 = 0;
++    let mut difference: u64 = 0;
+     let mut i: usize = 0;
+-    while i < 32
+-        invariant i <= 32
+-        decreases 32 - i
++    while i < expected.len()
++        invariant i <= expected.len() && expected.len() == supplied.len()
++        invariant difference <= i
++        invariant forall |j in 0..i| (difference == 0 ==> expected[j] == supplied[j])
++        invariant expected == supplied ==> difference == 0
++        decreases expected.len() - i
+     {
+-        difference |= expected[i] ^ tag[i];
++        difference = difference + differs(expected[i], supplied[i]);
+         i += 1;
+     }
+     difference == 0
+ }
+ 
+-#[test]
+-fn rfc4231_case_1_incremental_and_full_tag_only() {
+-    let key = [0x0bu8; 20];
+-    let first = b"Hi ";
+-    let second = b"There";
+-    let expected: [u8; 32] = [
+-        0xb0,
+-        0x34,
+-        0x4c,
+-        0x61,
+-        0xd8,
+-        0xdb,
+-        0x38,
+-        0x53,
+-        0x5c,
+-        0xa8,
+-        0xaf,
+-        0xce,
+-        0xaf,
+-        0x0b,
+-        0xf1,
+-        0x2b,
+-        0x88,
+-        0x1d,
+-        0xc2,
+-        0x00,
+-        0xc9,
+-        0x83,
+-        0x3d,
+-        0xa7,
+-        0x26,
+-        0xe9,
+-        0x37,
+-        0x6c,
+-        0x2e,
+-        0x32,
+-        0xcf,
+-        0xf7,
+-    ];
+-    let mut ctx = new(&key);
+-    update(&mut ctx, &first);
+-    let prefix = finalize(&ctx);
+-    assert prefix != expected;
+-    update(&mut ctx, &second);
+-    let accepted = verify(&ctx, &expected);
+-    let mut corrupt = expected;
+-    corrupt[31] ^= 1;
+-    let changed = verify(&ctx, &corrupt);
+-    let short = [0u8; 31];
+-    let truncated = verify(&ctx, &short);
+-    assert accepted && !changed && !truncated;
++pub fn verify(ctx: &HmacSha256, tag: &[u8]) -> bool {
++    let expected = finalize(&ctx);
++    tags_equal(&expected, &tag)
+ }
+ 
+ #[test]
+-fn rfc4231_case_6_long_key() {
++fn one_shot_tag_verifies_against_stream() {
+     let key = [0xaau8; 131];
+     let message = b"Test Using Larger Than Block-Size Key - Hash Key First";
+-    let expected: [u8; 32] = [
+-        0x60,
+-        0xe4,
+-        0x31,
+-        0x59,
+-        0x1e,
+-        0xe0,
+-        0xb6,
+-        0x7f,
+-        0x0d,
+-        0x8a,
+-        0x26,
+-        0xaa,
+-        0xcb,
+-        0xf5,
+-        0xb7,
+-        0x7f,
+-        0x8e,
+-        0x0b,
+-        0xc6,
+-        0x21,
+-        0x37,
+-        0x28,
+-        0xc5,
+-        0x14,
+-        0x05,
+-        0x46,
+-        0x04,
+-        0x0f,
+-        0x0e,
+-        0xe3,
+-        0x7f,
+-        0x54,
+-    ];
+-    let tag = authenticate(&key, &message);
+-    assert tag == expected;
++    let direct = authenticate(&key, &message);
++    let mut ctx = new(&key);
++    update(&mut ctx, &message);
++    let accepted = verify(&ctx, &direct);
++    assert accepted;
++}
++
++#[test]
++fn verify_refuses_altered_and_short_tags() {
++    let key = [0x0bu8; 20];
++    let message = b"Hi There";
++    let mut ctx = new(&key);
++    update(&mut ctx, &message);
++    let tag = finalize(&ctx);
++    let accepted = verify(&ctx, &tag);
++    let mut altered = tag;
++    altered[31] = altered[31] +% 1;
++    let refused = verify(&ctx, &altered);
++    let short = [0u8; 31];
++    let truncated = verify(&ctx, &short);
++    assert accepted && !refused && !truncated;
+ }
+diff --git a/src/hmac.spec.mkt b/src/hmac.spec.mkt
+index 795ef3c..3b1ebbf 100644
+--- a/src/hmac.spec.mkt
++++ b/src/hmac.spec.mkt
+@@ -6,18 +6,119 @@ pub struct HmacSha256 {
+     outer_pad: [u8; 64],
+ }
+ 
++// RFC 2104 section 2: the key block is the key itself, zero-filled to the
++// 64-byte SHA-256 block, or the key's SHA-256 digest when the key is longer.
++// The digest is passed separately so that each definition's result is well
++// formed from its own arguments.
++
++/// SHA-256 of a key longer than one block, or SHA-256 of the empty string for
++/// a shorter key, whose key block does not depend on this digest.
++pub spec fn block_digest(key: Seq<u8>) -> [u8; 32] {
++    sha2::finished(if key.len() > 64 { sha2::appended(sha2::initial(), key) } else { sha2::initial() })
++}
++
++/// Byte i of the key block.
++pub spec fn key_byte(key: Seq<u8>, digest: [u8; 32], i: int) -> u8
++    requires 0 <= i < 64
++{
++    if key.len() > 64 {
++        if i < 32 { digest[i] } else { 0 }
++    } else {
++        if i < key.len() { key[i] } else { 0 }
++    }
++}
++
++/// The first n bytes of the key block XOR a pad byte, then zeros.
++pub spec fn padded(key: Seq<u8>, digest: [u8; 32], pad: u8, n: int) -> [u8; 64]
++    requires 0 <= n <= 64
++    decreases n
++{
++    if n == 0 {
++        [0u8; 64]
++    } else {
++        padded(key, digest, pad, n - 1).update(n - 1, key_byte(key, digest, n - 1) ^ pad)
++    }
++}
++
++/// HMAC-SHA-256 of a complete message under a key, given the key's
++/// block_digest. Contracts pass block_digest(key) for the digest.
++pub spec fn keyed_mac(key: Seq<u8>, digest: [u8; 32], message: Seq<u8>) -> [u8; 32] {
++    sha2::finished(
++        sha2::appended(
++            sha2::appended(sha2::initial(), padded(key, digest, 0x5c, 64)),
++            sha2::finished(sha2::appended(sha2::appended(sha2::initial(), padded(key, digest, 0x36, 64)), message)),
++        ),
++    )
++}
++
++/// SHA-256(outer pad || SHA-256(inner pad || message)).
++pub spec fn mac(ctx: HmacSha256) -> [u8; 32] {
++    sha2::finished(
++        sha2::appended(sha2::appended(sha2::initial(), ctx.outer_pad), sha2::finished(ctx.inner)),
++    )
++}
++
+ /// Start a new message. Keys longer than a SHA-256 block are hashed first.
+-pub fn new(key: &[u8]) -> HmacSha256;
++pub fn new(key: &[u8]) -> HmacSha256
++    ensures result.inner == sha2::appended(sha2::initial(), padded(key, block_digest(key), 0x36, 64))
++    ensures result.outer_pad == padded(key, block_digest(key), 0x5c, 64);
+ 
+ /// Append bytes in order, including across SHA-256 block boundaries.
+-pub fn update(ctx: &mut HmacSha256, message: &[u8]);
++pub fn update(ctx: &mut HmacSha256, message: &[u8])
++    ensures ctx.inner == sha2::appended(old(ctx).inner, message)
++    ensures ctx.outer_pad == old(ctx).outer_pad;
+ 
+ /// Compute the current full tag without consuming the prefix.
+-pub fn finalize(ctx: &HmacSha256) -> [u8; 32];
++pub fn finalize(ctx: &HmacSha256) -> [u8; 32]
++    ensures result == mac(ctx);
+ 
+ /// Compute a full tag for a complete message.
+-pub fn authenticate(key: &[u8], message: &[u8]) -> [u8; 32];
++pub fn authenticate(key: &[u8], message: &[u8]) -> [u8; 32]
++    ensures result == keyed_mac(key, block_digest(key), message);
+ 
+-/// Compare a supplied full tag to the tag of the current prefix.
++/// Compare a supplied full tag to the tag of the current prefix. Every byte
++/// is examined; only the public length can end the comparison early.
+ pub fn verify(ctx: &HmacSha256, tag: &[u8]) -> bool
+-    ensures result ==> tag.len() == 32;
++    ensures result ==> tag.len() == 32
++    ensures result <==> tag == mac(ctx);
++
++/// Compare two byte strings without a data-dependent branch or early exit.
++/// The lengths are treated as public: unequal lengths return false at once.
++pub fn tags_equal(expected: &[u8], supplied: &[u8]) -> bool
++    ensures result <==> expected == supplied;
++
++example new(b"") == HmacSha256 {
++    inner: sha2::appended(sha2::initial(), [0x36u8; 64]),
++    outer_pad: [0x5cu8; 64],
++};
++example new(b"") != HmacSha256 { inner: sha2::initial(), outer_pad: [0x36u8; 64] };
++example update(
++    HmacSha256 { inner: sha2::initial(), outer_pad: [0x5cu8; 64] } => HmacSha256 {
++        inner: sha2::appended(sha2::initial(), b"abc"),
++        outer_pad: [0x5cu8; 64],
++    },
++    b"abc",
++);
++example update(
++    HmacSha256 { inner: sha2::initial(), outer_pad: [0x5cu8; 64] } => HmacSha256 {
++        inner: sha2::initial(),
++        outer_pad: [0x36u8; 64],
++    },
++    b"",
++) != ();
++// SHA-256(0x5c repeated 64 times || SHA-256 of the empty string).
++example finalize(HmacSha256 { inner: sha2::initial(), outer_pad: [0x5cu8; 64] }) == [
++    0x77, 0xd4, 0x7d, 0xad, 0x86, 0xee, 0xe8, 0x51, 0x5a, 0xd2, 0x50, 0x83, 0x0c, 0xd1, 0xab, 0x24,
++    0x54, 0x70, 0xe0, 0x3c, 0x6c, 0x91, 0x95, 0x39, 0xea, 0xc9, 0xc9, 0x7d, 0x16, 0x5d, 0x92, 0xfd,
++];
++example finalize(HmacSha256 { inner: sha2::initial(), outer_pad: [0x5cu8; 64] }) != [0u8; 32];
++// RFC 4231 test case 2.
++example authenticate(b"Jefe", b"what do ya want for nothing?") == [
++    0x5b, 0xdc, 0xc1, 0x46, 0xbf, 0x60, 0x75, 0x4e, 0x6a, 0x04, 0x24, 0x26, 0x08, 0x95, 0x75, 0xc7,
++    0x5a, 0x00, 0x3f, 0x08, 0x9d, 0x27, 0x39, 0x83, 0x9d, 0xec, 0x58, 0xb9, 0x64, 0xec, 0x38, 0x43,
++];
++example authenticate(b"Jefe", b"what do ya want for nothing?") != [0u8; 32];
++example verify(HmacSha256 { inner: sha2::initial(), outer_pad: [0x5cu8; 64] }, [0u8; 31]) == false;
++example verify(HmacSha256 { inner: sha2::initial(), outer_pad: [0x5cu8; 64] }, [0u8; 33]) != true;
++example tags_equal(b"tag", b"tag") == true;
++example tags_equal(b"tag", b"taG") != true;
+diff --git a/src/hmac_sha1.mkt b/src/hmac_sha1.mkt
+new file mode 100644
+index 0000000..f57cbed
+--- /dev/null
++++ b/src/hmac_sha1.mkt
+@@ -0,0 +1,80 @@
++fn key_byte_of(key: &[u8], digest: &[u8; 20], i: usize) -> u8
++    requires i < 64
++    ensures result == key_byte(key, digest, i as int)
++{
++    if key.len() > 64 {
++        if i < 20 { digest[i] } else { 0 }
++    } else {
++        if i < key.len() { key[i] } else { 0 }
++    }
++}
++
++// SHA-1 of the empty string: the digest a short key's block ignores.
++const EMPTY_DIGEST: [u8; 20] = [
++    0xda, 0x39, 0xa3, 0xee, 0x5e, 0x6b, 0x4b, 0x0d, 0x32, 0x55, 0xbf, 0xef, 0x95, 0x60, 0x18, 0x90,
++    0xaf, 0xd8, 0x07, 0x09,
++];
++
++pub fn new(key: &[u8]) -> HmacSha1 {
++    let mut digest = EMPTY_DIGEST;
++    if key.len() > 64 {
++        digest = sha1::digest(&key);
++    }
++    let mut inner_pad = [0u8; 64];
++    let mut outer_pad = [0u8; 64];
++    let mut i: usize = 0;
++    while i < 64
++        invariant i <= 64
++        invariant digest == block_digest(key)
++        invariant inner_pad == padded(key, digest, 0x36, i as int)
++        invariant outer_pad == padded(key, digest, 0x5c, i as int)
++        decreases 64 - i
++    {
++        let byte = key_byte_of(&key, &digest, i);
++        inner_pad[i] = byte ^ 0x36;
++        outer_pad[i] = byte ^ 0x5c;
++        i += 1;
++    }
++    let mut inner = sha1::new();
++    sha1::update(&mut inner, &inner_pad);
++    HmacSha1 { inner: inner, outer_pad: outer_pad }
++}
++
++pub fn update(ctx: &mut HmacSha1, message: &[u8]) {
++    sha1::update(&mut ctx.inner, &message);
++}
++
++pub fn finalize(ctx: &HmacSha1) -> [u8; 20] {
++    let inner = sha1::finalize(&ctx.inner);
++    let mut outer = sha1::new();
++    sha1::update(&mut outer, &ctx.outer_pad);
++    sha1::update(&mut outer, &inner);
++    sha1::finalize(&outer)
++}
++
++pub fn authenticate(key: &[u8], message: &[u8]) -> [u8; 20] {
++    let mut ctx = new(&key);
++    update(&mut ctx, &message);
++    finalize(&ctx)
++}
++
++pub fn verify(ctx: &HmacSha1, tag: &[u8]) -> bool {
++    let expected = finalize(&ctx);
++    hmac::tags_equal(&expected, &tag)
++}
++
++#[test]
++fn totp_counter_tag_verifies_and_rejects_alterations() {
++    let key = b"12345678901234567890";
++    let counter = [0u8, 0, 0, 0, 0, 0, 0, 1];
++    let direct = authenticate(&key, &counter);
++    let mut ctx = new(&key);
++    update(&mut ctx, &counter);
++    let accepted = verify(&ctx, &direct);
++    let mut altered = direct;
++    altered[19] = altered[19] +% 1;
++    let refused = verify(&ctx, &altered);
++    let short = [0u8; 19];
++    let truncated = verify(&ctx, &short);
++    assert accepted && !refused && !truncated;
++}
+diff --git a/src/hmac_sha1.spec.mkt b/src/hmac_sha1.spec.mkt
+new file mode 100644
+index 0000000..070a6cc
+--- /dev/null
++++ b/src/hmac_sha1.spec.mkt
+@@ -0,0 +1,121 @@
++use sha1::Sha1;
++
++/// Incremental HMAC-SHA-1 state for a single message (RFC 2104 over SHA-1,
++/// as used by RFC 4226 HOTP and RFC 6238 TOTP).
++pub struct HmacSha1 {
++    inner: Sha1,
++    outer_pad: [u8; 64],
++}
++
++/// SHA-1 of a key longer than one 64-byte block, or SHA-1 of the empty string
++/// for a shorter key, whose key block does not depend on this digest.
++pub spec fn block_digest(key: Seq<u8>) -> [u8; 20] {
++    sha1::finished(if key.len() > 64 { sha1::appended(sha1::initial(), key) } else { sha1::initial() })
++}
++
++/// Byte i of the 64-byte key block: the key or its digest, then zeros.
++pub spec fn key_byte(key: Seq<u8>, digest: [u8; 20], i: int) -> u8
++    requires 0 <= i < 64
++{
++    if key.len() > 64 {
++        if i < 20 { digest[i] } else { 0 }
++    } else {
++        if i < key.len() { key[i] } else { 0 }
++    }
++}
++
++/// The first n bytes of the key block XOR a pad byte, then zeros.
++pub spec fn padded(key: Seq<u8>, digest: [u8; 20], pad: u8, n: int) -> [u8; 64]
++    requires 0 <= n <= 64
++    decreases n
++{
++    if n == 0 {
++        [0u8; 64]
++    } else {
++        padded(key, digest, pad, n - 1).update(n - 1, key_byte(key, digest, n - 1) ^ pad)
++    }
++}
++
++/// HMAC-SHA-1 of a complete message, given block_digest(key).
++pub spec fn keyed_mac(key: Seq<u8>, digest: [u8; 20], message: Seq<u8>) -> [u8; 20] {
++    sha1::finished(
++        sha1::appended(
++            sha1::appended(sha1::initial(), padded(key, digest, 0x5c, 64)),
++            sha1::finished(sha1::appended(sha1::appended(sha1::initial(), padded(key, digest, 0x36, 64)), message)),
++        ),
++    )
++}
++
++/// SHA-1(outer pad || SHA-1(inner pad || message)).
++pub spec fn mac(ctx: HmacSha1) -> [u8; 20] {
++    sha1::finished(sha1::appended(sha1::appended(sha1::initial(), ctx.outer_pad), sha1::finished(ctx.inner)))
++}
++
++/// Bytes absorbed by the inner hash, including the 64-byte inner pad.
++pub spec fn absorbed(ctx: HmacSha1) -> int {
++    sha1::byte_count(ctx.inner)
++}
++
++/// Start a new message. Keys longer than a SHA-1 block are hashed first.
++pub fn new(key: &[u8]) -> HmacSha1
++    requires key.len() <= sha1::message_limit()
++    ensures result.inner == sha1::appended(sha1::initial(), padded(key, block_digest(key), 0x36, 64))
++    ensures result.outer_pad == padded(key, block_digest(key), 0x5c, 64)
++    ensures absorbed(result) == 64;
++
++/// Append bytes in order. The inner message stays within SHA-1's length limit.
++pub fn update(ctx: &mut HmacSha1, message: &[u8])
++    requires absorbed(ctx) + message.len() <= sha1::message_limit()
++    ensures ctx.inner == sha1::appended(old(ctx).inner, message)
++    ensures ctx.outer_pad == old(ctx).outer_pad
++    ensures absorbed(ctx) == absorbed(old(ctx)) + message.len();
++
++/// Compute the current 20-byte tag without consuming the prefix.
++pub fn finalize(ctx: &HmacSha1) -> [u8; 20]
++    requires absorbed(ctx) <= sha1::message_limit()
++    ensures result == mac(ctx);
++
++/// Compute the tag of a complete message.
++pub fn authenticate(key: &[u8], message: &[u8]) -> [u8; 20]
++    requires key.len() <= sha1::message_limit() && 64 + message.len() <= sha1::message_limit()
++    ensures result == keyed_mac(key, block_digest(key), message);
++
++/// Compare a supplied full tag to the tag of the current prefix, without a
++/// data-dependent branch. Only the public length can end the comparison early.
++pub fn verify(ctx: &HmacSha1, tag: &[u8]) -> bool
++    requires absorbed(ctx) <= sha1::message_limit()
++    ensures result <==> tag == mac(ctx);
++
++example new(b"") == HmacSha1 {
++    inner: sha1::appended(sha1::initial(), [0x36u8; 64]),
++    outer_pad: [0x5cu8; 64],
++};
++example new(b"") != HmacSha1 { inner: sha1::initial(), outer_pad: [0x36u8; 64] };
++example update(
++    HmacSha1 { inner: sha1::initial(), outer_pad: [0x5cu8; 64] } => HmacSha1 {
++        inner: sha1::appended(sha1::initial(), b"abc"),
++        outer_pad: [0x5cu8; 64],
++    },
++    b"abc",
++);
++example update(
++    HmacSha1 { inner: sha1::initial(), outer_pad: [0x5cu8; 64] } => HmacSha1 {
++        inner: sha1::initial(),
++        outer_pad: [0x36u8; 64],
++    },
++    b"",
++) != ();
++// SHA-1(0x5c repeated 64 times || SHA-1 of the empty string).
++example finalize(HmacSha1 { inner: sha1::initial(), outer_pad: [0x5cu8; 64] }) == [
++    0xe2, 0xe9, 0x35, 0x28, 0xd4, 0x41, 0xa5, 0x9d, 0x19, 0xf2, 0xc7, 0x07, 0x26, 0x91, 0x96, 0x18,
++    0x53, 0xb0, 0x53, 0xfa,
++];
++example finalize(HmacSha1 { inner: sha1::initial(), outer_pad: [0x5cu8; 64] }) != [0u8; 20];
++// RFC 2202 test case 2.
++example authenticate(b"Jefe", b"what do ya want for nothing?") == [
++    0xef, 0xfc, 0xdf, 0x6a, 0xe5, 0xeb, 0x2f, 0xa2, 0xd2, 0x74, 0x16, 0xd5, 0xf1, 0x84, 0xdf, 0x9c,
++    0x25, 0x9a, 0x7c, 0x79,
++];
++example authenticate(b"Jefe", b"what do ya want for nothing?") != [0u8; 20];
++example verify(HmacSha1 { inner: sha1::initial(), outer_pad: [0x5cu8; 64] }, [0u8; 19]) == false;
++example verify(HmacSha1 { inner: sha1::initial(), outer_pad: [0x5cu8; 64] }, [0u8; 21]) != true;
+diff --git a/src/hmac_sha512.mkt b/src/hmac_sha512.mkt
+new file mode 100644
+index 0000000..20a82b9
+--- /dev/null
++++ b/src/hmac_sha512.mkt
+@@ -0,0 +1,86 @@
++use sha512::Algorithm;
++
++fn key_byte_of(key: &[u8], digest: &[u8; 64], i: usize) -> u8
++    requires i < 128
++    ensures result == key_byte(key, digest, i as int)
++{
++    if key.len() > 128 {
++        if i < 64 { digest[i] } else { 0 }
++    } else {
++        if i < key.len() { key[i] } else { 0 }
++    }
++}
++
++// SHA-512 of the empty string: the digest a short key's block ignores.
++const EMPTY_DIGEST: [u8; 64] = [
++    0xcf, 0x83, 0xe1, 0x35, 0x7e, 0xef, 0xb8, 0xbd, 0xf1, 0x54, 0x28, 0x50, 0xd6, 0x6d, 0x80, 0x07,
++    0xd6, 0x20, 0xe4, 0x05, 0x0b, 0x57, 0x15, 0xdc, 0x83, 0xf4, 0xa9, 0x21, 0xd3, 0x6c, 0xe9, 0xce,
++    0x47, 0xd0, 0xd1, 0x3c, 0x5d, 0x85, 0xf2, 0xb0, 0xff, 0x83, 0x18, 0xd2, 0x87, 0x7e, 0xec, 0x2f,
++    0x63, 0xb9, 0x31, 0xbd, 0x47, 0x41, 0x7a, 0x81, 0xa5, 0x38, 0x32, 0x7a, 0xf9, 0x27, 0xda, 0x3e,
++];
++
++pub fn new(key: &[u8]) -> HmacSha512 {
++    let mut digest = EMPTY_DIGEST;
++    if key.len() > 128 {
++        let mut long = sha512::new(Algorithm::Sha512);
++        sha512::update(&mut long, &key);
++        digest = sha512::finalize_full(&long);
++    }
++    let mut inner_pad = [0u8; 128];
++    let mut outer_pad = [0u8; 128];
++    let mut i: usize = 0;
++    while i < 128
++        invariant i <= 128
++        invariant digest == block_digest(key)
++        invariant inner_pad == padded(key, digest, 0x36, i as int)
++        invariant outer_pad == padded(key, digest, 0x5c, i as int)
++        decreases 128 - i
++    {
++        let byte = key_byte_of(&key, &digest, i);
++        inner_pad[i] = byte ^ 0x36;
++        outer_pad[i] = byte ^ 0x5c;
++        i += 1;
++    }
++    let mut inner = sha512::new(Algorithm::Sha512);
++    sha512::update(&mut inner, &inner_pad);
++    HmacSha512 { inner: inner, outer_pad: outer_pad }
++}
++
++pub fn update(ctx: &mut HmacSha512, message: &[u8]) {
++    sha512::update(&mut ctx.inner, &message);
++}
++
++pub fn finalize(ctx: &HmacSha512) -> [u8; 64] {
++    let inner = sha512::finalize_full(&ctx.inner);
++    let mut outer = sha512::new(Algorithm::Sha512);
++    sha512::update(&mut outer, &ctx.outer_pad);
++    sha512::update(&mut outer, &inner);
++    sha512::finalize_full(&outer)
++}
++
++pub fn authenticate(key: &[u8], message: &[u8]) -> [u8; 64] {
++    let mut ctx = new(&key);
++    update(&mut ctx, &message);
++    finalize(&ctx)
++}
++
++pub fn verify(ctx: &HmacSha512, tag: &[u8]) -> bool {
++    let expected = finalize(&ctx);
++    hmac::tags_equal(&expected, &tag)
++}
++
++#[test]
++fn long_key_tag_verifies_and_rejects_alterations() {
++    let key = [0xaau8; 131];
++    let message = b"Test Using Larger Than Block-Size Key - Hash Key First";
++    let direct = authenticate(&key, &message);
++    let mut ctx = new(&key);
++    update(&mut ctx, &message);
++    let accepted = verify(&ctx, &direct);
++    let mut altered = direct;
++    altered[63] = altered[63] +% 1;
++    let refused = verify(&ctx, &altered);
++    let short = [0u8; 63];
++    let truncated = verify(&ctx, &short);
++    assert accepted && !refused && !truncated;
++}
+diff --git a/src/hmac_sha512.spec.mkt b/src/hmac_sha512.spec.mkt
+new file mode 100644
+index 0000000..e6500f7
+--- /dev/null
++++ b/src/hmac_sha512.spec.mkt
+@@ -0,0 +1,143 @@
++use sha512::Hasher;
++
++/// Incremental HMAC-SHA-512 state for a single message (RFC 2104 over SHA-512,
++/// RFC 4231), as used by PBKDF2-HMAC-SHA512 seed derivation.
++pub struct HmacSha512 {
++    inner: Hasher,
++    outer_pad: [u8; 128],
++}
++
++/// SHA-512 of a key longer than one 128-byte block, or SHA-512 of the empty
++/// string for a shorter key, whose key block does not depend on this digest.
++pub spec fn block_digest(key: Seq<u8>) -> [u8; 64] {
++    sha512::finished(
++        if key.len() > 128 {
++            sha512::appended(sha512::initial512(), key)
++        } else {
++            sha512::initial512()
++        },
++    )
++}
++
++/// Byte i of the 128-byte key block: the key or its digest, then zeros.
++pub spec fn key_byte(key: Seq<u8>, digest: [u8; 64], i: int) -> u8
++    requires 0 <= i < 128
++{
++    if key.len() > 128 {
++        if i < 64 { digest[i] } else { 0 }
++    } else {
++        if i < key.len() { key[i] } else { 0 }
++    }
++}
++
++/// The first n bytes of the key block XOR a pad byte, then zeros.
++pub spec fn padded(key: Seq<u8>, digest: [u8; 64], pad: u8, n: int) -> [u8; 128]
++    requires 0 <= n <= 128
++    decreases n
++{
++    if n == 0 {
++        [0u8; 128]
++    } else {
++        padded(key, digest, pad, n - 1).update(n - 1, key_byte(key, digest, n - 1) ^ pad)
++    }
++}
++
++/// HMAC-SHA-512 of a complete message, given block_digest(key).
++pub spec fn keyed_mac(key: Seq<u8>, digest: [u8; 64], message: Seq<u8>) -> [u8; 64] {
++    sha512::finished(
++        sha512::appended(
++            sha512::appended(
++                sha512::initial512(),
++                padded(key, digest, 0x5c, 128),
++            ),
++            sha512::finished(
++                sha512::appended(
++                    sha512::appended(
++                        sha512::initial512(),
++                        padded(key, digest, 0x36, 128),
++                    ),
++                    message,
++                ),
++            ),
++        ),
++    )
++}
++
++/// SHA-512(outer pad || SHA-512(inner pad || message)), where the inner hash
++/// is the full 64-byte chaining value.
++pub spec fn mac(ctx: HmacSha512) -> [u8; 64] {
++    sha512::finished(
++        sha512::appended(
++            sha512::appended(sha512::initial512(), ctx.outer_pad),
++            sha512::finished(ctx.inner),
++        ),
++    )
++}
++
++/// Start a new message. Keys longer than a SHA-512 block are hashed first.
++pub fn new(key: &[u8]) -> HmacSha512
++    ensures result.inner == sha512::appended(
++        sha512::initial512(),
++        padded(key, block_digest(key), 0x36, 128),
++    )
++    ensures result.outer_pad == padded(key, block_digest(key), 0x5c, 128);
++
++/// Append bytes in order.
++pub fn update(ctx: &mut HmacSha512, message: &[u8])
++    ensures ctx.inner == sha512::appended(old(ctx).inner, message)
++    ensures ctx.outer_pad == old(ctx).outer_pad;
++
++/// Compute the current 64-byte tag without consuming the prefix.
++pub fn finalize(ctx: &HmacSha512) -> [u8; 64]
++    ensures result == mac(ctx);
++
++/// Compute the tag of a complete message.
++pub fn authenticate(key: &[u8], message: &[u8]) -> [u8; 64]
++    ensures result == keyed_mac(key, block_digest(key), message);
++
++/// Compare a supplied full tag to the tag of the current prefix, without a
++/// data-dependent branch. Only the public length can end the comparison early.
++pub fn verify(ctx: &HmacSha512, tag: &[u8]) -> bool
++    ensures result <==> tag == mac(ctx);
++
++
++example new(b"") == HmacSha512 {
++    inner: sha512::appended(sha512::initial512(), [0x36u8; 128]),
++    outer_pad: [0x5cu8; 128],
++};
++example new(b"") != HmacSha512 {
++    inner: sha512::initial512(),
++    outer_pad: [0x36u8; 128],
++};
++example update(
++    HmacSha512 { inner: sha512::initial512(), outer_pad: [0x5cu8; 128] } => HmacSha512 {
++        inner: sha512::appended(sha512::initial512(), b"abc"),
++        outer_pad: [0x5cu8; 128],
++    },
++    b"abc",
++);
++example update(
++    HmacSha512 { inner: sha512::initial512(), outer_pad: [0x5cu8; 128] } => HmacSha512 {
++        inner: sha512::initial512(),
++        outer_pad: [0x36u8; 128],
++    },
++    b"",
++) != ();
++// SHA-512(0x5c repeated 128 times || SHA-512 of the empty string).
++example finalize(HmacSha512 { inner: sha512::initial512(), outer_pad: [0x5cu8; 128] }) == [
++    0x14, 0x81, 0x20, 0x5b, 0xc2, 0x7a, 0xa1, 0x13, 0xf1, 0x76, 0xf8, 0x8d, 0xa2, 0x36, 0x55, 0xe0,
++    0x22, 0xa5, 0xba, 0xfe, 0xda, 0x33, 0x61, 0x2f, 0xe5, 0x8f, 0x19, 0xb9, 0x91, 0x3d, 0xeb, 0xc2,
++    0xc8, 0x2f, 0xad, 0x7b, 0x3c, 0xe7, 0xf9, 0x96, 0x7e, 0x43, 0x75, 0x2c, 0x57, 0x16, 0x6e, 0x25,
++    0x2b, 0x22, 0xc4, 0x41, 0x4e, 0x5b, 0x11, 0xcc, 0x19, 0x72, 0x13, 0x6d, 0xde, 0x17, 0x73, 0x76,
++];
++example finalize(HmacSha512 { inner: sha512::initial512(), outer_pad: [0x5cu8; 128] }) != [0u8; 64];
++// RFC 4231 test case 2.
++example authenticate(b"Jefe", b"what do ya want for nothing?") == [
++    0x16, 0x4b, 0x7a, 0x7b, 0xfc, 0xf8, 0x19, 0xe2, 0xe3, 0x95, 0xfb, 0xe7, 0x3b, 0x56, 0xe0, 0xa3,
++    0x87, 0xbd, 0x64, 0x22, 0x2e, 0x83, 0x1f, 0xd6, 0x10, 0x27, 0x0c, 0xd7, 0xea, 0x25, 0x05, 0x54,
++    0x97, 0x58, 0xbf, 0x75, 0xc0, 0x5a, 0x99, 0x4a, 0x6d, 0x03, 0x4f, 0x65, 0xf8, 0xf0, 0xe6, 0xfd,
++    0xca, 0xea, 0xb1, 0xa3, 0x4d, 0x4a, 0x6b, 0x4b, 0x63, 0x6e, 0x07, 0x0a, 0x38, 0xbc, 0xe7, 0x37,
++];
++example authenticate(b"Jefe", b"what do ya want for nothing?") != [0u8; 64];
++example verify(HmacSha512 { inner: sha512::initial512(), outer_pad: [0x5cu8; 128] }, [0u8; 63]) == false;
++example verify(HmacSha512 { inner: sha512::initial512(), outer_pad: [0x5cu8; 128] }, [0u8; 65]) != true;

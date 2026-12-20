@@ -1,0 +1,636 @@
+// Conformance driver for the jsonwebtoken and totp packages. Reads records
+// from standard input and prints one line per record (see compare.py).
+//
+// A record is an op byte, then fields. A field is a two-byte big-endian
+// length and that many bytes. Numbers are 8-byte big-endian fields; flags
+// are fields of 0/1 bytes.
+//   1  decode       token family key exponent allowed flags11 leeway reject iss aud sub now
+//                   prints `0 <alg> <allowed index> <exp state> <nbf state> <aud state>` or `E <code>`
+//   2  claims       payload flags11 leeway reject iss aud sub now
+//                   prints the claims result code (0 when accepted)
+//   3  encode EdDSA claims has_kid kid seed32       prints `0 <token>` or `E <code>`
+//   4  encode ES256 claims has_kid kid scalar32     prints `0 <token>` or `E <code>`
+//   5  jwks         jwks kid                        prints `E <code>`, or `0 <count>` and
+//                   then ` N` (no such kid) or ` K <kty> <hex...>`: for EC the 65-byte
+//                   point and the thumbprint, for RSA n and e, for OKP x
+//   6  pem          kind(1 ed public, 2 ed private, 3 ec private) text
+//                   prints `0 <hex>` or `E <code>`
+//   7  hotp         key counter digits alg(1 SHA-1, 2 SHA-256, 3 SHA-512)   prints the code
+//   8  totp window  key counter before after code digits   prints `0 <step>` or `E`
+//   9  thumbprint   x32 y32                         prints the RFC 7638 thumbprint
+//  10  header       token                           prints `0 <alg> <typ hex or -> <kid hex or ->`
+//                   (the JSON string tokens, quotes included) or `E <code>`
+//  11  backend      key counter has_last last code  prints `0 <step>` or `E`
+//  12  parse code   text digits                     prints `0 <value>` or `E`
+
+use json_scan::Span;
+use jwt_claims::Validation;
+
+const FAIL: usize = 65536;
+
+fn read_number() -> usize
+    uses io
+{
+    let hi = match read_byte() {
+        Some(v) => v as usize,
+        None => {
+            return FAIL;
+        }
+    };
+    let lo = match read_byte() {
+        Some(v) => v as usize,
+        None => {
+            return FAIL;
+        }
+    };
+    256 * hi + lo
+}
+
+// Reads a field into the front of out: its length, or FAIL at end of input
+// or when it does not fit.
+fn field(out: &mut [u8]) -> usize
+    uses io
+{
+    let used = read_number();
+    if used > out.len() {
+        return FAIL;
+    }
+    let mut i: usize = 0;
+    while i < used
+        invariant i <= used && used <= out.len()
+        decreases used - i
+    {
+        out[i] = match read_byte() {
+            Some(v) => v,
+            None => {
+                return FAIL;
+            }
+        };
+        i += 1;
+    }
+    used
+}
+
+fn word(b: &[u8; 8], at: usize) -> u64
+    requires at <= 4
+    ensures result <= 4294967295
+{
+    (b[at] as u64) * 16777216 + (b[at + 1] as u64) * 65536 + (b[at + 2] as u64) * 256 + (b[at + 3] as u64)
+}
+
+// Reads an 8-byte big-endian number. `ok` is false at end of input or when
+// the field is not 8 bytes.
+#[derive(Copy)]
+struct Number {
+    ok: bool,
+    value: u64,
+}
+
+fn number() -> Number
+    uses io
+{
+    let mut b = [0u8; 8];
+    let n = field(&mut b);
+    if n != 8 {
+        return Number { ok: false, value: 0 };
+    }
+    let hi = word(&b, 0);
+    let lo = word(&b, 4);
+    Number { ok: true, value: hi * 4294967296 + lo }
+}
+
+fn hex_digit(v: u8) -> u8
+    requires v < 16
+{
+    if v < 10 {
+        return 48 + v;
+    }
+    87 + v
+}
+
+fn print_hex(bytes: &[u8])
+    uses io
+{
+    let mut i: usize = 0;
+    while i < bytes.len()
+        invariant i <= bytes.len()
+        decreases bytes.len() - i
+    {
+        let mut t = [0u8; 2];
+        t[0] = hex_digit(bytes[i] / 16);
+        t[1] = hex_digit(bytes[i] % 16);
+        print_bytes(&t);
+        i += 1;
+    }
+}
+
+fn print_code(code: u8)
+    uses io
+{
+    print_str("E ");
+    print_uint(code as u64);
+    println();
+}
+
+// The settings fields shared by ops 1 and 2. `ok` is false on bad input.
+#[derive(Copy)]
+struct Settings {
+    ok: bool,
+    v: Validation,
+}
+
+fn settings() -> Settings
+    uses io
+{
+    let mut f = [0u8; 11];
+    let fl = field(&mut f);
+    let leeway = number();
+    let reject = number();
+    let v = Validation {
+        require_exp: f[0] == 1,
+        require_nbf: f[1] == 1,
+        require_sub: f[2] == 1,
+        require_iss: f[3] == 1,
+        require_aud: f[4] == 1,
+        leeway: leeway.value,
+        reject_tokens_expiring_in_less_than: reject.value,
+        validate_exp: f[5] == 1,
+        validate_nbf: f[6] == 1,
+        validate_aud: f[7] == 1,
+        has_iss: f[8] == 1,
+        has_aud: f[9] == 1,
+        has_sub: f[10] == 1,
+    };
+    Settings { ok: fl == 11 && leeway.ok && reject.ok, v: v }
+}
+
+fn op_decode() -> bool
+    uses io
+{
+    let mut token = [0u8; 16384];
+    let tl = field(&mut token);
+    let mut fam = [0u8; 1];
+    let fl = field(&mut fam);
+    let mut key = [0u8; 1024];
+    let kl = field(&mut key);
+    let mut exponent = [0u8; 64];
+    let el = field(&mut exponent);
+    let mut allowed = [0u8; 16];
+    let al = field(&mut allowed);
+    let s = settings();
+    let mut iss = [0u8; 1024];
+    let il = field(&mut iss);
+    let mut aud = [0u8; 1024];
+    let dl = field(&mut aud);
+    let mut sub = [0u8; 1024];
+    let sl = field(&mut sub);
+    let now = number();
+    if tl > token.len() || fl != 1 || kl > key.len() || el > exponent.len() || al > allowed.len() {
+        return false;
+    }
+    if il > iss.len() || dl > aud.len() || sl > sub.len() || !s.ok || !now.ok {
+        return false;
+    }
+    let mut header_buf = [0u8; 16384];
+    let mut payload_buf = [0u8; 16384];
+    let r = jwt_verify::decode(
+        &token[0..tl],
+        &mut header_buf,
+        &mut payload_buf,
+        fam[0],
+        &key[0..kl],
+        &exponent[0..el],
+        &allowed[0..al],
+        s.v,
+        &iss[0..il],
+        &aud[0..dl],
+        &sub[0..sl],
+        now.value,
+    );
+    match r {
+        Ok(d) => {
+            print_str("0 ");
+            print_uint(d.alg as u64);
+            print_str(" ");
+            print_uint(d.allowed_index as u64);
+            print_str(" ");
+            print_uint(d.exp_state as u64);
+            print_str(" ");
+            print_uint(d.nbf_state as u64);
+            print_str(" ");
+            print_uint(d.aud_state as u64);
+            println();
+        }
+        Err(e) => {
+            print_code(e);
+        }
+    }
+    true
+}
+
+fn op_claims() -> bool
+    uses io
+{
+    let mut payload = [0u8; 16384];
+    let pl = field(&mut payload);
+    let s = settings();
+    let mut iss = [0u8; 1024];
+    let il = field(&mut iss);
+    let mut aud = [0u8; 1024];
+    let dl = field(&mut aud);
+    let mut sub = [0u8; 1024];
+    let sl = field(&mut sub);
+    let now = number();
+    if pl > payload.len() || il > iss.len() || dl > aud.len() || sl > sub.len() || !s.ok || !now.ok {
+        return false;
+    }
+    let code = jwt_claims::check_claims(&payload[0..pl], s.v, &iss[0..il], &aud[0..dl], &sub[0..sl], now.value);
+    print_uint(code as u64);
+    println();
+    true
+}
+
+fn op_encode(es256: bool) -> bool
+    uses io
+{
+    let mut claims = [0u8; 8192];
+    let cl = field(&mut claims);
+    let mut flag = [0u8; 1];
+    let hl = field(&mut flag);
+    let mut kid = [0u8; 512];
+    let kl = field(&mut kid);
+    let mut secret = [0u8; 32];
+    let sl = field(&mut secret);
+    if cl > claims.len() || hl != 1 || kl > kid.len() || sl != 32 {
+        return false;
+    }
+    let mut out = [0u8; 16384];
+    let mut r: Result<usize, u8> = Err(0);
+    if es256 {
+        r = jwt_encode::encode_es256(&kid[0..kl], flag[0] == 1, &claims[0..cl], &secret, &mut out);
+    } else {
+        r = jwt_encode::encode_eddsa(&kid[0..kl], flag[0] == 1, &claims[0..cl], &secret, &mut out);
+    }
+    let w = zeroize::bytes(&mut secret);
+    match r {
+        Ok(n) => {
+            print_str("0 ");
+            print_bytes(&out[0..n]);
+            println();
+        }
+        Err(e) => {
+            print_code(e);
+        }
+    }
+    w == 0
+}
+
+fn print_member(data: &[u8], key: Span, name: &[u8])
+    uses io
+{
+    let mut text = [0u8; 2048];
+    let mut out = [0u8; 1536];
+    let r = jwt_jwk::member_base64(&data, key, &name, &mut text, &mut out);
+    print_str(" ");
+    match r {
+        Ok(n) => {
+            print_hex(&out[0..n]);
+        }
+        Err(e) => {
+            print_str("E");
+            print_uint(e as u64);
+        }
+    }
+}
+
+fn op_jwks() -> bool
+    uses io
+{
+    // The wire format caps a field at 65535 bytes.
+    let mut data = [0u8; 65535];
+    let dl = field(&mut data);
+    let mut kid = [0u8; 512];
+    let kl = field(&mut kid);
+    if dl > data.len() || kl > kid.len() {
+        return false;
+    }
+    let checked = jwt_jwk::jwks_check(&data[0..dl]);
+    let set = match checked {
+        Ok(s) => s,
+        Err(e) => {
+            print_code(e);
+            return true;
+        }
+    };
+    print_str("0 ");
+    print_uint(set.count as u64);
+    let found = jwt_jwk::jwk_with_kid(&data[0..dl], Span { start: set.keys_start, end: set.keys_end }, &kid[0..kl]);
+    let key = match found {
+        Ok(k) => k,
+        Err(_) => {
+            print_str(" N");
+            println();
+            return true;
+        }
+    };
+    print_str(" K");
+    if jwt_jwk::member_is(&data[0..dl], key, b"kty", b"EC") {
+        print_str(" EC ");
+        let mut text = [0u8; 256];
+        let mut point = [0u8; 65];
+        let p = jwt_jwk::ec_point(&data[0..dl], key, &mut text, &mut point);
+        match p {
+            Ok(_) => {
+                print_hex(&point);
+                let mut x = [0u8; 32];
+                let mut y = [0u8; 32];
+                let mut i: usize = 0;
+                while i < 32
+                    invariant i <= 32
+                    decreases 32 - i
+                {
+                    x[i] = point[1 + i];
+                    y[i] = point[33 + i];
+                    i += 1;
+                }
+                let mut t = [0u8; 43];
+                let ok = jwt_jwk::ec_thumbprint(&x, &y, &mut t);
+                if ok {
+                    print_str(" ");
+                    print_bytes(&t);
+                }
+            }
+            Err(e) => {
+                print_str("E");
+                print_uint(e as u64);
+            }
+        }
+    } else if jwt_jwk::member_is(&data[0..dl], key, b"kty", b"RSA") {
+        print_str(" RSA");
+        print_member(&data[0..dl], key, b"n");
+        print_member(&data[0..dl], key, b"e");
+    } else if jwt_jwk::member_is(&data[0..dl], key, b"kty", b"OKP") {
+        print_str(" OKP");
+        print_member(&data[0..dl], key, b"x");
+    } else {
+        print_str(" other");
+    }
+    println();
+    true
+}
+
+fn op_pem() -> bool
+    uses io
+{
+    let mut kind = [0u8; 1];
+    let nl = field(&mut kind);
+    let mut text = [0u8; 4096];
+    let tl = field(&mut text);
+    if nl != 1 || tl > text.len() {
+        return false;
+    }
+    let mut out = [0u8; 32];
+    let mut code: u8 = jwt_alg::INVALID_KEY_FORMAT;
+    if kind[0] == 1 {
+        code = jwt_key::ed_public_pem(&text[0..tl], &mut out);
+    } else if kind[0] == 2 {
+        code = jwt_key::ed_private_pem(&text[0..tl], &mut out);
+    } else if kind[0] == 3 {
+        code = jwt_key::ec_private_pem(&text[0..tl], &mut out);
+    }
+    if code == jwt_alg::OK {
+        print_str("0 ");
+        print_hex(&out);
+        println();
+    } else {
+        print_code(code);
+    }
+    let w = zeroize::bytes(&mut out);
+    w == 0
+}
+
+fn op_hotp() -> bool
+    uses io
+{
+    let mut key = [0u8; 1024];
+    let kl = field(&mut key);
+    let counter = number();
+    let digits = number();
+    let alg = number();
+    if kl > key.len() || !counter.ok || !digits.ok || digits.value < 6 || digits.value > 8 {
+        return false;
+    }
+    if !alg.ok || alg.value < 1 || alg.value > 3 {
+        return false;
+    }
+    let code = totp_hotp::hotp_with(alg.value as u8, &key[0..kl], counter.value, digits.value as u32);
+    print_uint(code as u64);
+    println();
+    true
+}
+
+fn op_window() -> bool
+    uses io
+{
+    let mut key = [0u8; 1024];
+    let kl = field(&mut key);
+    let counter = number();
+    let before = number();
+    let after = number();
+    let code = number();
+    let digits = number();
+    if kl > key.len() || !counter.ok || !before.ok || !after.ok || !code.ok || !digits.ok {
+        return false;
+    }
+    if digits.value < 6 || digits.value > 8 || before.value > 10 || after.value > 10 || code.value > 4294967295 {
+        return false;
+    }
+    let r = totp_time::window(&key[0..kl], counter.value, before.value, after.value, code.value as u32, digits.value as u32);
+    match r {
+        Ok(step) => {
+            print_str("0 ");
+            print_uint(step);
+            println();
+        }
+        Err(_) => {
+            print_str("E");
+            println();
+        }
+    }
+    true
+}
+
+fn op_thumbprint() -> bool
+    uses io
+{
+    let mut x = [0u8; 32];
+    let xl = field(&mut x);
+    let mut y = [0u8; 32];
+    let yl = field(&mut y);
+    if xl != 32 || yl != 32 {
+        return false;
+    }
+    let mut t = [0u8; 43];
+    let ok = jwt_jwk::ec_thumbprint(&x, &y, &mut t);
+    if ok {
+        print_bytes(&t);
+    } else {
+        print_str("E");
+    }
+    println();
+    true
+}
+
+fn print_token(data: &[u8], start: usize, end: usize)
+    uses io
+{
+    print_str(" ");
+    if start < end && end <= data.len() {
+        print_hex(&data[start..end]);
+    } else {
+        print_str("-");
+    }
+}
+
+fn op_header() -> bool
+    uses io
+{
+    let mut token = [0u8; 16384];
+    let tl = field(&mut token);
+    if tl > token.len() {
+        return false;
+    }
+    let mut header_buf = [0u8; 16384];
+    let r = jwt_verify::decode_header(&token[0..tl], &mut header_buf);
+    match r {
+        Ok(h) => {
+            print_str("0 ");
+            print_uint(h.alg as u64);
+            print_token(&header_buf, h.typ_start, h.typ_end);
+            print_token(&header_buf, h.kid_start, h.kid_end);
+            println();
+        }
+        Err(e) => {
+            print_code(e);
+        }
+    }
+    true
+}
+
+fn op_backend() -> bool
+    uses io
+{
+    let mut key = [0u8; 1024];
+    let kl = field(&mut key);
+    let counter = number();
+    let has_last = number();
+    let last = number();
+    let code = number();
+    if kl > key.len() || !counter.ok || !has_last.ok || !last.ok || !code.ok {
+        return false;
+    }
+    if counter.value >= 9223372036854775807 || code.value > 4294967295 {
+        return false;
+    }
+    let r = totp_time::verify_backend(&key[0..kl], counter.value, has_last.value == 1, last.value, code.value as u32);
+    match r {
+        Ok(step) => {
+            print_str("0 ");
+            print_uint(step);
+            println();
+        }
+        Err(_) => {
+            print_str("E");
+            println();
+        }
+    }
+    true
+}
+
+fn op_parse_code() -> bool
+    uses io
+{
+    let mut text = [0u8; 64];
+    let tl = field(&mut text);
+    let digits = number();
+    if tl > text.len() || !digits.ok || digits.value > 16 {
+        return false;
+    }
+    let r = totp_hotp::parse_code(&text[0..tl], digits.value as u32);
+    match r {
+        Ok(v) => {
+            print_str("0 ");
+            print_uint(v as u64);
+            println();
+        }
+        Err(_) => {
+            print_str("E");
+            println();
+        }
+    }
+    true
+}
+
+fn record(op: u8) -> bool
+    uses io
+{
+    if op == 1 {
+        return op_decode();
+    }
+    if op == 2 {
+        return op_claims();
+    }
+    if op == 3 {
+        return op_encode(false);
+    }
+    if op == 4 {
+        return op_encode(true);
+    }
+    if op == 5 {
+        return op_jwks();
+    }
+    if op == 6 {
+        return op_pem();
+    }
+    if op == 7 {
+        return op_hotp();
+    }
+    if op == 8 {
+        return op_window();
+    }
+    if op == 9 {
+        return op_thumbprint();
+    }
+    if op == 10 {
+        return op_header();
+    }
+    if op == 11 {
+        return op_backend();
+    }
+    if op == 12 {
+        return op_parse_code();
+    }
+    false
+}
+
+fn main() -> u8
+    uses io
+{
+    let mut i: usize = 0;
+    while i < 1048576
+        decreases 1048576 - i
+    {
+        let op = match read_byte() {
+            Some(v) => v,
+            None => {
+                return 0;
+            }
+        };
+        let ok = record(op);
+        if !ok {
+            return 1;
+        }
+        i += 1;
+    }
+    2
+}

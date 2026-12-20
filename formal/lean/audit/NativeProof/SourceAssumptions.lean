@@ -1,7 +1,7 @@
 import audit.NativeProof.AssumptionLedger
 import audit.NativeProof.SourceAssumptionRules
 
-/-! Source assumption inventory over a modeled item and piece list, down to the
+/-! Source assumption inventory over a modeled 0.1 item and piece list, down to the
 Core ledger gate of `AssumptionLedger`.
 
 `Step` is a modeled proof step and `Stmt` a modeled executable piece; both nest
@@ -14,14 +14,14 @@ short-circuit constant. A `while` loop carries the pieces of its condition and
 its body. The leaf piece stands for every statement and operand that contains
 neither a block nor proof code.
 
-There is no map in this development from the parsed Rust AST to these pieces.
-In particular the model does not represent which children of an expression the
-front end lowers when an earlier child never completes. When this module was
-written the front end skipped an index after a diverging base and a repeat
-length after a diverging element without a diagnostic, so an `assume` in those
-children reached neither Core nor the ledger; `source_assumption_cases.py`
-checks these programs as regressions. The theorems below are statements about
-the modeled list, not about parsed source.
+The companion `ParsedAssumptions` module maps a projection of parsed syntax
+to these pieces. The Rust observer supplies that projection. Neither model
+proves which children the compiler accepts when an earlier child never
+completes. In the compiler,
+an index following a diverging base is unreachable. A repeat length is
+checked as a constant regardless of the element's reachability.
+`source_assumption_cases.py` checks both decisions on the actual compiler.
+The theorems below concern the modeled list.
 
 Each Boolean of `SourceAssumptionRules` is set by `source_assumptions.py` from
 the presence of one reviewed text snippet in the front end; the parser
@@ -242,18 +242,20 @@ def fnTable : List Item → List (List Stmt)
   | .function b :: t => (if registerFn then [b] else []) ++ fnTable t
   | _ :: t => fnTable t
 
-/-- Model of `lower_lemma`. -/
+/-- Model of `lower_lemma`. The entry buffer starts empty in 0.1 because
+the loader excludes trait laws. The proof must be appended before numbering. -/
 def lowerLemma (site : Nat → Nat) (l : ParsedLemma) : LemmaItem :=
   ⟨l.name, match l.body with
     | none => if axiomAbsentBody then none else some []
-    | some steps => some (lowerList site steps)⟩
+    | some steps => some (if lemmaProof then lowerList site steps else [])⟩
 
 /-- Model of `lower_fn`: the body block taken from the item context after
 `exec_fn_body`. -/
 def lowerFn (site : Nat → Nat) (body : List Stmt) : FunctionItem :=
   ⟨false, some (if fnBody then seq site bodyStatements body else []), true⟩
 
-/-- Model of `elaborate`: on success every table entry is lowered and kept. -/
+/-- Model of `elaborate` for 0.1. The loader excludes generic declarations,
+so the template filters cannot skip any entry. -/
 def coreLemmas (site : Nat → Nat) (items : List Item) : List LemmaItem :=
   (lemmaTable items).flatMap fun l => if keepLemma then [lowerLemma site l] else []
 
@@ -319,7 +321,7 @@ theorem admitted_source (items : List Item) (site : Nat → Nat) (required suffi
       simp only [coreLemmas, keepLemma, if_true, List.mem_flatMap, List.mem_singleton]
       exact ⟨_, mem_lemmaTable_lemma member, rfl⟩
     obtain ⟨steps, eq, free⟩ := admitted.1 _ core
-    simp only [lowerLemma, Option.some.injEq] at eq
+    simp only [lowerLemma, lemmaProof, if_true, Option.some.injEq] at eq
     exact (list_exact site xs).mp (eq ▸ free)
   | axiomDecl n =>
     have core : lowerLemma site ⟨n, none⟩ ∈ coreLemmas site items := by

@@ -1,0 +1,518 @@
+use deadline::NEVER;
+use deadline::connect_timeout;
+use tls_names::host_kind;
+use tls_names::leaf_dns_verdict;
+use tls_names::HOST_DNS;
+use tls_names::HOST_INVALID;
+use tls_names::NAME_OK;
+
+/// A host failure, classified by the deadline: once the deadline has passed
+/// the failure is a timeout. The status is kept either way.
+fn failure(code: i64, deadline_ms: u64) -> NetError
+    uses time
+    requires -4095 <= code && code <= -1
+    ensures result.status == code
+    ensures result.kind == TIMEOUT || result.kind == HOST
+{
+    if deadline_ms != NEVER {
+        let now: i64 = os_steady_ms();
+        if now >= 0 && (now as u64) >= deadline_ms {
+            return NetError { kind: TIMEOUT, status: code };
+        }
+    }
+    NetError { kind: HOST, status: code }
+}
+
+fn host_failure(code: i64) -> NetError
+    requires -4095 <= code && code <= -1
+    ensures result.status == code && result.kind == HOST
+{
+    NetError { kind: HOST, status: code }
+}
+
+fn refused(status: i64) -> NetError
+    requires status == EBADF || status == EINVAL
+    ensures result.status == status && result.kind == INVALID
+{
+    NetError { kind: INVALID, status: status }
+}
+
+fn steady_now() -> u64
+    uses time
+{
+    let now: i64 = os_steady_ms();
+    if now < 0 {
+        return 0;
+    }
+    now as u64
+}
+
+/// Receive at most `out.len()` bytes.
+fn recv_some(h: i64, out: &mut [u8], deadline_ms: u64) -> Result<usize, NetError>
+    uses net, time
+    ensures match result {
+        Ok(n) => n <= out.len(),
+        Err(e) => (e.kind == TIMEOUT && -4095 <= e.status && e.status <= -1)
+            || (e.kind == HOST && -4095 <= e.status && e.status <= -1)
+            || (e.kind == INVALID && e.status == -9),
+    }
+{
+    if h <= 0 {
+        return Err(refused(EBADF));
+    }
+    let len: usize = out.len();
+    if len == 0 {
+        return Ok(0);
+    }
+    let r: i64 = os_recv(h, &mut out, 0, len, deadline_ms);
+    if r < 0 {
+        return Err(failure(r, deadline_ms));
+    }
+    Ok(r as usize)
+}
+
+/// Receive exactly `out.len()` bytes: each call fills the next part of the
+/// window `[filled, len)`, so the window is covered when `filled == len`.
+fn recv_exact(h: i64, out: &mut [u8], deadline_ms: u64) -> Result<usize, NetError>
+    uses net, time
+    ensures match result {
+        Ok(n) => n == out.len(),
+        Err(e) => (e.kind == TIMEOUT && -4095 <= e.status && e.status <= -1)
+            || (e.kind == HOST && -4095 <= e.status && e.status <= -1)
+            || (e.kind == EOF && e.status == 0)
+            || (e.kind == INVALID && e.status == -9),
+    }
+{
+    let len: usize = out.len();
+    if len == 0 {
+        return Ok(0);
+    }
+    if h <= 0 {
+        return Err(refused(EBADF));
+    }
+    let mut filled: usize = 0;
+    while filled < len
+        invariant filled <= len && len == out.len()
+        decreases len - filled
+    {
+        let r: i64 = os_recv(h, &mut out, filled, len - filled, deadline_ms);
+        if r < 0 {
+            return Err(failure(r, deadline_ms));
+        }
+        if r == 0 {
+            return Err(NetError { kind: EOF, status: 0 });
+        }
+        filled = filled + (r as usize);
+    }
+    Ok(filled)
+}
+
+/// Send all of `bytes`; each accepted count advances the acknowledged prefix.
+fn send_all(h: i64, bytes: &[u8], deadline_ms: u64) -> Result<usize, NetError>
+    uses net, time
+    ensures match result {
+        Ok(n) => n == bytes.len(),
+        Err(e) => (e.kind == TIMEOUT && -4095 <= e.status && e.status <= -1)
+            || (e.kind == HOST && -4095 <= e.status && e.status <= -1)
+            || (e.kind == EOF && e.status == 0)
+            || (e.kind == INVALID && e.status == -9),
+    }
+{
+    let len: usize = bytes.len();
+    if len == 0 {
+        return Ok(0);
+    }
+    if h <= 0 {
+        return Err(refused(EBADF));
+    }
+    let mut sent: usize = 0;
+    while sent < len
+        invariant sent <= len
+        decreases len - sent
+    {
+        let r: i64 = os_send(h, &bytes, sent, len - sent, deadline_ms);
+        if r < 0 {
+            return Err(failure(r, deadline_ms));
+        }
+        if r == 0 {
+            return Err(NetError { kind: EOF, status: 0 });
+        }
+        sent = sent + (r as usize);
+    }
+    Ok(sent)
+}
+
+fn shutdown_tx(h: i64) -> Result<(), NetError>
+    uses net
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => (e.kind == HOST && -4095 <= e.status && e.status <= -1)
+            || (e.kind == INVALID && e.status == -9),
+    }
+{
+    if h <= 0 {
+        return Err(refused(EBADF));
+    }
+    let r: i64 = os_shutdown(h, 1);
+    if r < 0 {
+        return Err(host_failure(r));
+    }
+    Ok(())
+}
+
+/// After a TLS handshake to the DNS name `host`: 0 when the peer's leaf
+/// certificate has a `dNSName` entry that matches `host` under webpki's rules
+/// (`tls_names`, review F2), 1 when it has none, or the negative host status
+/// of reading the certificate (-ENOBUFS above 16 KiB of DER).
+fn peer_names(h: i64, host: &[u8]) -> i64
+    uses net
+    ensures result == 0 || result == 1 || (-4095 <= result && result <= -1)
+{
+    let mut der: [u8; 16384] = [0u8; 16384];
+    let n: i64 = os_tls_peer_der(h, &mut der);
+    if n < 0 {
+        return n;
+    }
+    let len: usize = n as usize;
+    let v: i64 = leaf_dns_verdict(&der[0..len], &host);
+    if v == NAME_OK {
+        return 0;
+    }
+    1
+}
+
+/// The arguments of `tls_client` other than the handle and the roots: a host
+/// that is an IP literal the host runtime also parses, or a DNS name valid
+/// under webpki's reference rules (review F2); a complete or absent client
+/// identity; a well-formed ALPN list, nonempty when one is required.
+fn client_args_ok(kind: u8, cert_chain: &[u8], key: &[u8], alpn: &[u8], require_alpn: bool) -> bool
+    ensures result ==> kind != HOST_INVALID
+{
+    if kind == HOST_INVALID {
+        return false;
+    }
+    if (cert_chain.len() == 0) != (key.len() == 0) {
+        return false;
+    }
+    if require_alpn && alpn.len() == 0 {
+        return false;
+    }
+    alpn_list_ok(&alpn)
+}
+
+/// After the host's handshake on `handle` succeeded: the checks the host does
+/// not make. For a DNS name, OpenSSL's default host flags also accept a
+/// subject CN without a DNS SAN and partial wildcards, so a webpki match is
+/// required too (review F2); then the required ALPN selection. Every failure
+/// closes the socket.
+fn finish_client(handle: i64, host: &[u8], kind: u8, require_alpn: bool) -> Result<i64, NetError>
+    uses net
+    ensures match result {
+        Ok(h) => h == handle,
+        Err(e) => (e.kind == HOST && -4095 <= e.status && e.status <= 0)
+            || (e.kind == NO_ALPN && e.status == 0),
+    }
+{
+    if kind == HOST_DNS {
+        let names: i64 = peer_names(handle, &host);
+        if names != 0 {
+            let closed: i64 = os_net_close(handle);
+            if names < 0 {
+                return Err(host_failure(names));
+            }
+            return Err(NetError { kind: HOST, status: 0 });
+        }
+    }
+    if require_alpn {
+        let mut selected: [u8; 255] = [0u8; 255];
+        let n: i64 = os_tls_alpn(handle, &mut selected);
+        if n < 0 {
+            let closed: i64 = os_net_close(handle);
+            return Err(host_failure(n));
+        }
+        if n == 0 {
+            let closed: i64 = os_net_close(handle);
+            return Err(NetError { kind: NO_ALPN, status: 0 });
+        }
+    }
+    Ok(handle)
+}
+
+pub fn tls_client_handle(handle: i64, host: &[u8], roots: &[u8], cert_chain: &[u8], key: &[u8], alpn: &[u8], require_alpn: bool, deadline_ms: u64) -> Result<i64, NetError> {
+    if handle <= 0 {
+        return Err(refused(EBADF));
+    }
+    // Empty `roots` would make the host fall back to OpenSSL's default
+    // store, which SSL_CERT_FILE / SSL_CERT_DIR control (review F1).
+    if roots.len() == 0 {
+        let closed: i64 = os_net_close(handle);
+        return Err(refused(EINVAL));
+    }
+    let kind: u8 = host_kind(&host);
+    let args_ok: bool = client_args_ok(kind, &cert_chain, &key, &alpn, require_alpn);
+    if !args_ok {
+        let closed: i64 = os_net_close(handle);
+        return Err(refused(EINVAL));
+    }
+    let r: i64 = os_tls_client(handle, &host, host.len(), &roots, &cert_chain, &key, &alpn, deadline_ms);
+    if r < 0 {
+        // The host closed the socket.
+        return Err(failure(r, deadline_ms));
+    }
+    let done: Result<i64, NetError> = finish_client(handle, &host, kind, require_alpn);
+    done
+}
+
+fn close_handle(h: i64) -> i64
+    uses net
+    ensures -4095 <= result && result <= 0
+    ensures h <= 0 ==> result == -9
+{
+    if h <= 0 {
+        return EBADF;
+    }
+    os_net_close(h)
+}
+
+pub fn listen(host: &[u8], port: u16, backlog: u32) -> Result<TcpListener, NetError> {
+    if host.len() == 0 {
+        return Err(refused(EINVAL));
+    }
+    let h: i64 = os_listen(&host, host.len(), port, backlog);
+    if h < 0 {
+        return Err(host_failure(h));
+    }
+    Ok(TcpListener { handle: h })
+}
+
+pub fn connect(host: &[u8], port: u16, deadline_ms: u64) -> Result<TcpStream, NetError> {
+    if host.len() == 0 || port == 0 {
+        return Err(refused(EINVAL));
+    }
+    let now: u64 = steady_now();
+    let timeout: u32 = connect_timeout(deadline_ms, now);
+    if timeout == 0 {
+        return Err(NetError { kind: TIMEOUT, status: 0 });
+    }
+    let h: i64 = os_connect(&host, host.len(), port, timeout);
+    if h < 0 {
+        return Err(failure(h, deadline_ms));
+    }
+    Ok(TcpStream { handle: h })
+}
+
+pub fn connect_tls(host: &[u8], port: u16, roots: &[u8], cert_chain: &[u8], key: &[u8], alpn: &[u8], require_alpn: bool, deadline_ms: u64) -> Result<TlsStream, NetError> {
+    // No trust anchors is refused before connecting: there is no fallback to
+    // a default or system store (review finding F1).
+    if roots.len() == 0 {
+        return Err(refused(EINVAL));
+    }
+    let opened: Result<TcpStream, NetError> = connect(&host, port, deadline_ms);
+    let s: TcpStream = match opened {
+        Ok(s) => s,
+        Err(e) => {
+            return Err(e);
+        }
+    };
+    let upgraded: Result<TlsStream, NetError> = s.tls_client(&host, &roots, &cert_chain, &key, &alpn, require_alpn, deadline_ms);
+    upgraded
+}
+
+pub fn alpn_list_ok(list: &[u8]) -> bool {
+    let len: usize = list.len();
+    if len > 65535 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < len
+        invariant i <= len && len <= 65535 && len == list.len()
+        invariant i > 0 ==> 1 <= list[0] && list[0] + 1 <= len
+        decreases len - i
+    {
+        let n: usize = list[i] as usize;
+        if n == 0 || n > len - i - 1 {
+            return false;
+        }
+        i = i + 1 + n;
+    }
+    true
+}
+
+impl TcpListener {
+    pub fn local_port(&self) -> Result<u16, NetError> {
+        if self.handle <= 0 {
+            return Err(refused(EBADF));
+        }
+        let p: i64 = os_local_port(self.handle);
+        if p < 0 {
+            return Err(host_failure(p));
+        }
+        Ok(p as u16)
+    }
+
+    pub fn accept(&self, deadline_ms: u64) -> Result<TcpStream, NetError> {
+        if self.handle <= 0 {
+            return Err(refused(EBADF));
+        }
+        let h: i64 = os_accept(self.handle, deadline_ms);
+        if h < 0 {
+            return Err(failure(h, deadline_ms));
+        }
+        Ok(TcpStream { handle: h })
+    }
+
+    pub fn close(self) -> i64 {
+        let TcpListener { handle } = self;
+        close_handle(handle)
+    }
+}
+
+impl TcpStream {
+    pub fn read(&self, out: &mut [u8], deadline_ms: u64) -> Result<usize, NetError> {
+        let r: Result<usize, NetError> = recv_some(self.handle, &mut out, deadline_ms);
+        r
+    }
+
+    pub fn read_exact(&self, out: &mut [u8], deadline_ms: u64) -> Result<usize, NetError> {
+        let r: Result<usize, NetError> = recv_exact(self.handle, &mut out, deadline_ms);
+        r
+    }
+
+    pub fn write_all(&self, bytes: &[u8], deadline_ms: u64) -> Result<usize, NetError> {
+        send_all(self.handle, &bytes, deadline_ms)
+    }
+
+    pub fn shutdown_write(&self) -> Result<(), NetError> {
+        shutdown_tx(self.handle)
+    }
+
+    pub fn close(self) -> i64 {
+        let TcpStream { handle } = self;
+        close_handle(handle)
+    }
+
+    pub fn tls_client(self, host: &[u8], roots: &[u8], cert_chain: &[u8], key: &[u8], alpn: &[u8], require_alpn: bool, deadline_ms: u64) -> Result<TlsStream, NetError> {
+        let TcpStream { handle } = self;
+        // One body for both forms: the raw-handle upgrade owns the trust rule
+        // (review F1) and the name check (review F2).
+        let r: Result<i64, NetError> = tls_client_handle(handle, &host, &roots, &cert_chain, &key, &alpn, require_alpn, deadline_ms);
+        match r {
+            Ok(h) => Ok(TlsStream { handle: h }),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn tls_server(self, client_roots: &[u8], cert_chain: &[u8], key: &[u8], alpn: &[u8], deadline_ms: u64) -> Result<TlsStream, NetError> {
+        let TcpStream { handle } = self;
+        if handle <= 0 {
+            return Err(refused(EBADF));
+        }
+        // Empty `client_roots` would make the host skip client-certificate
+        // verification (review F1); that is `tls_server_no_client_auth`.
+        if client_roots.len() == 0 {
+            let closed: i64 = os_net_close(handle);
+            return Err(refused(EINVAL));
+        }
+        let list_ok: bool = alpn_list_ok(&alpn);
+        if cert_chain.len() == 0 || key.len() == 0 || !list_ok {
+            let closed: i64 = os_net_close(handle);
+            return Err(refused(EINVAL));
+        }
+        let r: i64 = os_tls_server(handle, &client_roots, &cert_chain, &key, &alpn, deadline_ms);
+        if r < 0 {
+            // The host closed the socket.
+            return Err(failure(r, deadline_ms));
+        }
+        Ok(TlsStream { handle: handle })
+    }
+
+    pub fn tls_server_no_client_auth(self, cert_chain: &[u8], key: &[u8], alpn: &[u8], deadline_ms: u64) -> Result<TlsStream, NetError> {
+        let TcpStream { handle } = self;
+        if handle <= 0 {
+            return Err(refused(EBADF));
+        }
+        let list_ok: bool = alpn_list_ok(&alpn);
+        if cert_chain.len() == 0 || key.len() == 0 || !list_ok {
+            let closed: i64 = os_net_close(handle);
+            return Err(refused(EINVAL));
+        }
+        let none: [u8; 1] = [0u8; 1];
+        let r: i64 = os_tls_server(handle, &none[0..0], &cert_chain, &key, &alpn, deadline_ms);
+        if r < 0 {
+            // The host closed the socket.
+            return Err(failure(r, deadline_ms));
+        }
+        Ok(TlsStream { handle: handle })
+    }
+}
+
+impl TlsStream {
+    pub fn read(&self, out: &mut [u8], deadline_ms: u64) -> Result<usize, NetError> {
+        let r: Result<usize, NetError> = recv_some(self.handle, &mut out, deadline_ms);
+        r
+    }
+
+    pub fn read_exact(&self, out: &mut [u8], deadline_ms: u64) -> Result<usize, NetError> {
+        let r: Result<usize, NetError> = recv_exact(self.handle, &mut out, deadline_ms);
+        r
+    }
+
+    pub fn write_all(&self, bytes: &[u8], deadline_ms: u64) -> Result<usize, NetError> {
+        send_all(self.handle, &bytes, deadline_ms)
+    }
+
+    pub fn shutdown_write(&self) -> Result<(), NetError> {
+        shutdown_tx(self.handle)
+    }
+
+    pub fn alpn(&self, out: &mut [u8]) -> Result<usize, NetError> {
+        if self.handle <= 0 {
+            return Err(refused(EBADF));
+        }
+        let n: i64 = os_tls_alpn(self.handle, &mut out);
+        if n < 0 {
+            return Err(host_failure(n));
+        }
+        Ok(n as usize)
+    }
+
+    pub fn peer_certificate(&self, out: &mut [u8]) -> Result<usize, NetError> {
+        if self.handle <= 0 {
+            return Err(refused(EBADF));
+        }
+        let n: i64 = os_tls_peer_der(self.handle, &mut out);
+        if n < 0 {
+            return Err(host_failure(n));
+        }
+        Ok(n as usize)
+    }
+
+    pub fn close(self) -> i64 {
+        let TlsStream { handle } = self;
+        close_handle(handle)
+    }
+}
+
+#[test]
+fn alpn_lists_follow_the_wire_format() uses io {
+    // Closed evaluation of the loop is beyond the checker; the native run
+    // compares the printed verdicts with the interpreter (expected 1111000).
+    print_bool(alpn_list_ok(&ALPN_H2));
+    print_bool(alpn_list_ok(&ALPN_HTTP11));
+    print_bool(alpn_list_ok(b"\x02h2\x08http/1.1"));
+    print_bool(alpn_list_ok(b""));
+    print_bool(alpn_list_ok(b"\x00"));
+    print_bool(alpn_list_ok(b"\x03h2"));
+    print_bool(alpn_list_ok(b"\x02h2\x01"));
+    println();
+}
+
+#[test]
+fn forged_handles_are_refused_without_a_host_call() uses net, time {
+    let s = TcpStream { handle: 0 };
+    let mut buf: [u8; 4] = [0u8; 4];
+    let r = s.read(&mut buf, NEVER);
+    let w = s.write_all(b"x", NEVER);
+    let c: i64 = s.close();
+    assert c == EBADF;
+}

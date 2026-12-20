@@ -1,0 +1,341 @@
+// Conformance driver for the ciborium package. Reads records from standard input and
+// prints one line per record (compare.py builds the records and checks the lines).
+//
+// Record: mode, max_depth, max_items (two bytes big-endian), length (two bytes
+// big-endian), then that many bytes of CBOR.
+//   mode bit 0  canonical (shortest-form heads required)
+//   mode bit 1  exact (`cbor::exact`; otherwise the prefix decoder `cbor::item`)
+//   mode bit 2  also re-encode the item with the encoder and print it in hex
+//   mode bit 3  also look the map up: text key "authData" and integer keys 1, 3, -1, -2
+//
+// Line: `err <reason>`, or `ok <end> <value>` with the value in reference.py's `dump`
+// format, read back through `cbor::child`, followed by ` <hex>` (bit 2) and by
+// ` <lookup>` for each looked-up key (bit 3): `-` when absent, else the value's start.
+
+use cbor::item;
+use cbor::exact;
+use cbor::child;
+use cbor::get_int;
+use cbor::get_text;
+use cbor::head;
+use cbor::put_head;
+use cbor::put_int;
+use cbor::put_string;
+use cbor::put_simple;
+use cbor::Error;
+use cbor::Head;
+use cbor::Item;
+use cbor::Limits;
+
+const CAP: usize = 16384;
+const HEX: [u8; 16] = b"0123456789abcdef";
+
+fn read_u16() -> Option<usize>
+    uses io
+{
+    let hi = match read_byte() {
+        Some(v) => v as usize,
+        None => {
+            return None;
+        }
+    };
+    let lo = match read_byte() {
+        Some(v) => v as usize,
+        None => {
+            return None;
+        }
+    };
+    Some(256 * hi + lo)
+}
+
+fn print_reason(e: Error)
+    uses io
+{
+    match e {
+        Error::Truncated => print_str("truncated"),
+        Error::Reserved => print_str("reserved"),
+        Error::Indefinite => print_str("indefinite"),
+        Error::Unsupported => print_str("unsupported"),
+        Error::NonCanonical => print_str("non-canonical"),
+        Error::Depth => print_str("depth"),
+        Error::Items => print_str("items"),
+        Error::Utf8 => print_str("utf8"),
+        Error::Duplicate => print_str("duplicate"),
+        Error::Trailing => print_str("trailing"),
+        Error::Limits => print_str("limits"),
+        Error::Missing => print_str("missing"),
+        Error::Type => print_str("type"),
+        Error::Space => print_str("space"),
+    }
+}
+
+// Hex of data[start..end), 32 bytes per write.
+fn print_hex(data: &[u8], start: usize, end: usize) -> bool
+    uses io
+{
+    if start > end || end > data.len() {
+        return false;
+    }
+    let mut pair: [u8; 2] = [0u8; 2];
+    let mut i: usize = start;
+    while i < end
+        invariant start <= i && i <= end && end <= data.len()
+        decreases end - i
+    {
+        pair[0] = HEX[(data[i] / 16) as usize];
+        pair[1] = HEX[(data[i] % 16) as usize];
+        print_bytes(&pair);
+        i += 1;
+    }
+    true
+}
+
+// The value of `it` in reference.py's dump format; containers are read with `child`.
+fn dump(data: &[u8], it: Item, depth: usize, lim: Limits) -> bool
+    uses io
+    requires depth <= 70
+    decreases 70 - depth
+{
+    if it.major == 0 || it.major == 1 {
+        if it.major == 0 {
+            print_str("u");
+        } else {
+            print_str("n");
+        }
+        print_uint(it.arg);
+        return true;
+    }
+    if it.major == 2 || it.major == 3 {
+        if it.major == 2 {
+            print_str("b");
+        } else {
+            print_str("t");
+        }
+        return print_hex(&data, it.body, it.end);
+    }
+    if it.major == 7 {
+        if it.info == 20 {
+            print_str("F");
+        } else if it.info == 21 {
+            print_str("T");
+        } else {
+            print_str("N");
+        }
+        return true;
+    }
+    if depth >= 70 || it.arg > 1000000 || (it.major != 4 && it.major != 5) {
+        return false;
+    }
+    let map: bool = it.major == 5;
+    if map {
+        print_str("{");
+    } else {
+        print_str("[");
+    }
+    let mut k: u64 = 0;
+    while k < it.arg
+        invariant depth < 70 && it.arg <= 1000000
+        decreases it.arg - k
+    {
+        if k > 0 {
+            print_str(",");
+        }
+        let first: u64 = if map { 2 * k } else { k };
+        let found: Result<Item, Error> = child(&data, it, first, lim);
+        let c: Item = match found {
+            Ok(c) => c,
+            Err(_) => {
+                return false;
+            }
+        };
+        if !dump(&data, c, depth + 1, lim) {
+            return false;
+        }
+        if map {
+            print_str(":");
+            let value: Result<Item, Error> = child(&data, it, first + 1, lim);
+            let v: Item = match value {
+                Ok(v) => v,
+                Err(_) => {
+                    return false;
+                }
+            };
+            if !dump(&data, v, depth + 1, lim) {
+                return false;
+            }
+        }
+        k += 1;
+    }
+    if map {
+        print_str("}");
+    } else {
+        print_str("]");
+    }
+    true
+}
+
+// Re-encodes the well-formed item data[start..stop) head by head with the encoder.
+fn reencode(data: &[u8], start: usize, stop: usize, out: &mut [u8]) -> Option<usize>
+{
+    if stop > data.len() || start > stop {
+        return None;
+    }
+    let mut pos: usize = start;
+    let mut o: usize = 0;
+    while pos < stop
+        invariant start <= pos && pos <= stop && stop <= data.len()
+        decreases stop - pos
+    {
+        let read: Result<Head, Error> = head(&data, pos, stop, false);
+        let h: Head = match read {
+            Ok(h) => h,
+            Err(_) => {
+                return None;
+            }
+        };
+        if h.body <= pos || h.body > stop {
+            return None;
+        }
+        let mut next: usize = h.body;
+        let mut written: Result<usize, Error> = Err(Error::Type);
+        if h.major == 7 {
+            written = put_simple(&mut out, o, h.info);
+        } else if h.major <= 1 && h.arg <= 9223372036854775807 {
+            let a: i64 = h.arg as i64;
+            let v: i64 = if h.major == 0 { a } else { -1 - a };
+            written = put_int(&mut out, o, v);
+        } else if h.major == 2 || h.major == 3 {
+            if h.arg > (stop - h.body) as u64 {
+                return None;
+            }
+            next = h.body + h.arg as usize;
+            written = put_string(&mut out, o, &data[h.body..next], h.major == 3);
+        } else {
+            written = put_head(&mut out, o, h.major, h.arg);
+        }
+        o = match written {
+            Ok(n) => n,
+            Err(_) => {
+                return None;
+            }
+        };
+        pos = next;
+    }
+    Some(o)
+}
+
+fn print_found(found: Result<Item, Error>)
+    uses io
+{
+    print_str(" ");
+    match found {
+        Ok(v) => print_uint(v.start as u64),
+        Err(_) => print_str("-"),
+    }
+}
+
+fn record(mode: u8, data: &[u8], lim: Limits, out: &mut [u8])
+    uses io
+{
+    let decoded: Result<Item, Error> = if mode / 2 % 2 == 1 {
+        exact(&data, 0, data.len(), lim)
+    } else {
+        item(&data, 0, data.len(), lim)
+    };
+    let it: Item = match decoded {
+        Ok(it) => it,
+        Err(e) => {
+            print_str("err ");
+            print_reason(e);
+            print_str("\n");
+            return;
+        }
+    };
+    print_str("ok ");
+    print_uint(it.end as u64);
+    print_str(" ");
+    if !dump(&data, it, 0, lim) {
+        print_str("!dump");
+    }
+    if mode / 4 % 2 == 1 {
+        print_str(" ");
+        let n: Option<usize> = reencode(&data, it.start, it.end, &mut out);
+        match n {
+            Some(n) => {
+                if n <= out.len() {
+                    let shown: bool = print_hex(&out, 0, n);
+                    if !shown {
+                        print_str("!hex");
+                    }
+                } else {
+                    print_str("!encode");
+                }
+            },
+            None => print_str("!encode"),
+        }
+    }
+    if mode / 8 % 2 == 1 {
+        print_found(get_text(&data, it, b"authData", lim));
+        print_found(get_int(&data, it, 1, lim));
+        print_found(get_int(&data, it, 3, lim));
+        print_found(get_int(&data, it, -1, lim));
+        print_found(get_int(&data, it, -2, lim));
+    }
+    print_str("\n");
+}
+
+fn main() -> u8
+    uses io
+{
+    let mut data: [u8; 16384] = [0u8; 16384];
+    let mut out: [u8; 32768] = [0u8; 32768];
+    let mut r: usize = 0;
+    while r < 1048576
+        decreases 1048576 - r
+    {
+        let mode = match read_byte() {
+            Some(v) => v,
+            None => {
+                return 0;
+            }
+        };
+        let depth = match read_byte() {
+            Some(v) => v as usize,
+            None => {
+                return 1;
+            }
+        };
+        let items = match read_u16() {
+            Some(v) => v,
+            None => {
+                return 1;
+            }
+        };
+        let len = match read_u16() {
+            Some(v) => v,
+            None => {
+                return 1;
+            }
+        };
+        if len > CAP {
+            return 1;
+        }
+        let mut i: usize = 0;
+        while i < len
+            invariant i <= len && len <= CAP
+            decreases len - i
+        {
+            data[i] = match read_byte() {
+                Some(v) => v,
+                None => {
+                    return 1;
+                }
+            };
+            i += 1;
+        }
+        let lim: Limits = Limits { max_depth: depth, max_items: items, canonical: mode % 2 == 1 };
+        record(mode, &data[0..len], lim, &mut out);
+        r += 1;
+    }
+    2
+}

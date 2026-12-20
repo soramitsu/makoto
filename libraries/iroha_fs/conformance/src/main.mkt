@@ -1,0 +1,787 @@
+// Native driver for the iroha_fs conformance run (compare.py). Usage:
+//   iroha_fs_driver <op> <arguments...>
+// Results go to standard output as records: an 8-byte big-endian signed status, an 8-byte
+// big-endian length and that many bytes. Progress acknowledgements of the long-running
+// writers (`jwrite`, `jcont`, `writeloop`, `lock`) go to standard error, which is
+// unbuffered, as 8-byte big-endian counters, so that a killed writer has reported exactly
+// the steps that completed.
+
+use fs_custody::E_INVALID;
+use fs_files::PrivateDir;
+use fs_files::Journal;
+use fs_files::JournalRecovery;
+use fs_files::WriterLock;
+use fs_files::open_dir;
+use fs_files::create_dir;
+use fs_files::close_dir;
+use fs_files::next_entry;
+use fs_files::revalidate_dir;
+use fs_files::read_private;
+use fs_files::read_private_path;
+use fs_files::write_new;
+use fs_files::reconcile_publication;
+use fs_files::remove_private;
+use fs_files::lock;
+use fs_files::unlock;
+use fs_files::journal_create;
+use fs_files::journal_append;
+use fs_files::journal_close;
+use fs_files::journal_recover;
+use fs_files::journal_continue;
+use fs_files::journal_records;
+
+const CAP: usize = 8388608;
+const NO_LIMIT: u64 = 1099511627776;
+
+fn get_arg(i: usize, out: &mut [u8]) -> usize
+    uses env
+    ensures result <= out.len()
+{
+    let r: i64 = os_arg(i, &mut out);
+    if r < 0 {
+        return 0;
+    }
+    r as usize
+}
+
+fn parse_u64(b: &[u8], n: usize) -> u64
+    requires n <= b.len()
+{
+    let mut v: u64 = 0;
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && v <= 1000000000000000
+        decreases n - i
+    {
+        let d: u8 = b[i];
+        if d < 48 {
+            return v;
+        }
+        if d > 57 {
+            return v;
+        }
+        if v > 99999999999999 {
+            return v;
+        }
+        v = v * 10 + ((d - 48) as u64);
+        i += 1;
+    }
+    v
+}
+
+fn arg_u64(i: usize) -> u64
+    uses env
+{
+    let mut b: [u8; 32] = [0u8; 32];
+    let n: usize = get_arg(i, &mut b);
+    parse_u64(&b, n)
+}
+
+fn put_u64(out: &mut [u8], at: usize, v: u64)
+    requires at + 8 <= out.len()
+{
+    let mut k: usize = 0;
+    while k < 8
+        invariant k <= 8 && at + 8 <= out.len()
+        decreases 8 - k
+    {
+        out[at + k] = ((v >> ((56 - 8 * k) as u32)) & 255) as u8;
+        k += 1;
+    }
+}
+
+// One record; a length beyond the data (never expected) is reported as a driver failure.
+fn emit(status: i64, data: &[u8], n: usize)
+    uses io
+{
+    let mut head: [u8; 16] = [0u8; 16];
+    if n > data.len() {
+        put_u64(&mut head, 0, E_INVALID as% u64);
+        print_bytes(&head);
+        return;
+    }
+    put_u64(&mut head, 0, status as% u64);
+    put_u64(&mut head, 8, n as u64);
+    print_bytes(&head);
+    print_bytes(&data[0..n]);
+}
+
+fn emit_code(status: i64)
+    uses io
+{
+    let none: [u8; 0] = [0u8; 0];
+    emit(status, &none, 0);
+}
+
+fn ack(v: u64)
+    uses io
+{
+    let mut b: [u8; 8] = [0u8; 8];
+    put_u64(&mut b, 0, v);
+    eprint_bytes(&b);
+}
+
+fn read_stdin(buf: &mut [u8]) -> usize
+    uses io
+    ensures result <= buf.len()
+{
+    let mut n: usize = 0;
+    while n < buf.len()
+        invariant n <= buf.len()
+        decreases buf.len() - n
+    {
+        let b: u8 = match read_byte() {
+            Some(b) => b,
+            None => {
+                return n;
+            }
+        };
+        buf[n] = b;
+        n += 1;
+    }
+    n
+}
+
+fn is(op: &[u8], n: usize, word: &[u8]) -> bool
+    requires n <= op.len()
+{
+    if n != word.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n == word.len() && n <= op.len()
+        decreases n - i
+    {
+        if op[i] != word[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// Write `prefix` then the decimal digits of `v` into `out`; returns the length.
+fn decimal_name(prefix: u8, v: u64, out: &mut [u8]) -> usize
+    requires out.len() >= 24
+    ensures result <= out.len()
+{
+    let mut digits: [u8; 20] = [0u8; 20];
+    let mut k: usize = 0;
+    let mut x: u64 = v;
+    while k < 20
+        invariant k <= 20
+        decreases 20 - k
+    {
+        digits[k] = 48 + ((x % 10) as u8);
+        x = x / 10;
+        k += 1;
+        if x == 0 {
+            break;
+        }
+    }
+    out[0] = prefix;
+    let mut i: usize = 0;
+    while i < k
+        invariant i <= k && k <= 20 && out.len() >= 24
+        decreases k - i
+    {
+        out[1 + i] = digits[k - 1 - i];
+        i += 1;
+    }
+    1 + k
+}
+
+// Content of version `v` of the write loop, and of journal record `v`.
+fn fill(buf: &mut [u8], v: u64, size: usize, journal: bool)
+    requires size <= buf.len()
+{
+    let mut j: usize = 0;
+    let seed: u64 = (v % 251) * 31;
+    while j < size
+        invariant j <= size && size <= buf.len()
+        decreases size - j
+    {
+        let jj: u64 = (j % 256) as u64;
+        buf[j] = ((seed + jj * 7) % 256) as u8;
+        j += 1;
+    }
+    if journal {
+        if size >= 8 {
+            put_u64(&mut buf, 0, v);
+        }
+    }
+}
+
+fn dir_arg(i: usize, out: &mut [u8]) -> usize
+    uses env
+    requires out.len() == 1024
+    ensures result <= 1024
+{
+    get_arg(i, &mut out)
+}
+
+fn op_opendir() -> u8
+    uses io, fs, env
+{
+    let mut dp: [u8; 1024] = [0u8; 1024];
+    let dn: usize = dir_arg(2, &mut dp);
+    let d: PrivateDir = match open_dir(&dp[0..dn]) {
+        Ok(d) => d,
+        Err(e) => {
+            emit_code(e);
+            return 1;
+        }
+    };
+    let r: Result<(), i64> = revalidate_dir(&d);
+    let c: i64 = close_dir(d);
+    match r {
+        Ok(_) => {
+            emit_code(c);
+        }
+        Err(e) => {
+            emit_code(e);
+        }
+    }
+    0
+}
+
+fn op_mkdir() -> u8
+    uses io, fs, env
+{
+    let mut dp: [u8; 1024] = [0u8; 1024];
+    let dn: usize = dir_arg(2, &mut dp);
+    let mut nm: [u8; 256] = [0u8; 256];
+    let nn: usize = get_arg(3, &mut nm);
+    let d: PrivateDir = match open_dir(&dp[0..dn]) {
+        Ok(d) => d,
+        Err(e) => {
+            emit_code(e);
+            return 1;
+        }
+    };
+    let r: Result<PrivateDir, i64> = create_dir(&d, &nm[0..nn]);
+    match r {
+        Ok(child) => {
+            let _ = close_dir(child);
+            emit_code(0);
+        }
+        Err(e) => {
+            emit_code(e);
+        }
+    }
+    let _ = close_dir(d);
+    0
+}
+
+fn op_list(buf: &mut [u8]) -> u8
+    uses io, fs, env
+    requires buf.len() == CAP
+{
+    let mut dp: [u8; 1024] = [0u8; 1024];
+    let dn: usize = dir_arg(2, &mut dp);
+    let d: PrivateDir = match open_dir(&dp[0..dn]) {
+        Ok(d) => d,
+        Err(e) => {
+            emit_code(e);
+            return 1;
+        }
+    };
+    let mut used: usize = 0;
+    let mut count: u32 = 0;
+    let mut status: i64 = 0;
+    while count < 4096
+        invariant used <= buf.len()
+        decreases 4096 - count
+    {
+        if used + 257 > buf.len() {
+            break;
+        }
+        let mut name: [u8; 256] = [0u8; 256];
+        let r: Result<usize, i64> = next_entry(&d, &mut name);
+        let n: usize = match r {
+            Ok(n) => n,
+            Err(e) => {
+                status = e;
+                break;
+            }
+        };
+        if n == 0 {
+            break;
+        }
+        let mut k: usize = 0;
+        while k < n
+            invariant k <= n && n <= 256 && used + 257 <= buf.len()
+            decreases n - k
+        {
+            buf[used + k] = name[k];
+            k += 1;
+        }
+        buf[used + n] = 10;
+        used = used + n + 1;
+        count += 1;
+    }
+    let _ = close_dir(d);
+    emit(status, &buf, used);
+    0
+}
+
+fn size_status(k: usize) -> i64 {
+    if k > 1099511627776 {
+        return E_INVALID;
+    }
+    k as i64
+}
+
+fn op_read(buf: &mut [u8]) -> u8
+    uses io, fs, env
+    requires buf.len() == CAP
+{
+    let mut dp: [u8; 1024] = [0u8; 1024];
+    let dn: usize = dir_arg(2, &mut dp);
+    let mut nm: [u8; 256] = [0u8; 256];
+    let nn: usize = get_arg(3, &mut nm);
+    let max: u64 = arg_u64(4);
+    let d: PrivateDir = match open_dir(&dp[0..dn]) {
+        Ok(d) => d,
+        Err(e) => {
+            emit_code(e);
+            return 1;
+        }
+    };
+    let r: Result<usize, i64> = read_private(&d, &nm[0..nn], &mut buf, max);
+    let _ = close_dir(d);
+    match r {
+        Ok(k) => {
+            emit(size_status(k), &buf, k);
+        }
+        Err(e) => {
+            emit_code(e);
+        }
+    }
+    0
+}
+
+fn op_readpath(buf: &mut [u8]) -> u8
+    uses io, fs, env
+    requires buf.len() == CAP
+{
+    let mut dp: [u8; 1024] = [0u8; 1024];
+    let dn: usize = dir_arg(2, &mut dp);
+    let max: u64 = arg_u64(3);
+    let r: Result<usize, i64> = read_private_path(&dp[0..dn], &mut buf, max);
+    match r {
+        Ok(k) => {
+            emit(size_status(k), &buf, k);
+        }
+        Err(e) => {
+            emit_code(e);
+        }
+    }
+    0
+}
+
+fn op_write(buf: &mut [u8]) -> u8
+    uses io, fs, env
+    requires buf.len() == CAP
+{
+    let mut dp: [u8; 1024] = [0u8; 1024];
+    let dn: usize = dir_arg(2, &mut dp);
+    let mut stage: [u8; 256] = [0u8; 256];
+    let sn: usize = get_arg(3, &mut stage);
+    let mut nm: [u8; 256] = [0u8; 256];
+    let nn: usize = get_arg(4, &mut nm);
+    let size: usize = read_stdin(&mut buf);
+    let d: PrivateDir = match open_dir(&dp[0..dn]) {
+        Ok(d) => d,
+        Err(e) => {
+            emit_code(e);
+            return 1;
+        }
+    };
+    let r: Result<(), i64> = write_new(&d, &stage[0..sn], &nm[0..nn], &buf[0..size]);
+    let _ = close_dir(d);
+    match r {
+        Ok(_) => {
+            emit_code(0);
+        }
+        Err(e) => {
+            emit_code(e);
+        }
+    }
+    0
+}
+
+fn op_writeloop(buf: &mut [u8]) -> u8
+    uses io, fs, env
+    requires buf.len() == CAP
+{
+    let mut dp: [u8; 1024] = [0u8; 1024];
+    let dn: usize = dir_arg(2, &mut dp);
+    let count: u64 = arg_u64(3);
+    let wanted: u64 = arg_u64(4);
+    if wanted > (CAP as u64) {
+        emit_code(E_INVALID);
+        return 1;
+    }
+    let size: usize = wanted as usize;
+    let d: PrivateDir = match open_dir(&dp[0..dn]) {
+        Ok(d) => d,
+        Err(e) => {
+            emit_code(e);
+            return 1;
+        }
+    };
+    let mut v: u64 = 0;
+    let mut status: i64 = 0;
+    while v < count
+        invariant size <= buf.len()
+        decreases count - v
+    {
+        let mut stage: [u8; 32] = [0u8; 32];
+        let sl: usize = decimal_name(115, v, &mut stage);
+        let mut name: [u8; 32] = [0u8; 32];
+        let nl: usize = decimal_name(102, v, &mut name);
+        fill(&mut buf, v, size, false);
+        let r: Result<(), i64> = write_new(&d, &stage[0..sl], &name[0..nl], &buf[0..size]);
+        match r {
+            Ok(_) => {
+                ack(v);
+            }
+            Err(e) => {
+                status = e;
+                break;
+            }
+        }
+        v += 1;
+    }
+    let _ = close_dir(d);
+    emit_code(status);
+    0
+}
+
+fn op_reconcile() -> u8
+    uses io, fs, env
+{
+    let mut dp: [u8; 1024] = [0u8; 1024];
+    let dn: usize = dir_arg(2, &mut dp);
+    let mut stage: [u8; 256] = [0u8; 256];
+    let sn: usize = get_arg(3, &mut stage);
+    let mut nm: [u8; 256] = [0u8; 256];
+    let nn: usize = get_arg(4, &mut nm);
+    let d: PrivateDir = match open_dir(&dp[0..dn]) {
+        Ok(d) => d,
+        Err(e) => {
+            emit_code(e);
+            return 1;
+        }
+    };
+    let r: Result<u8, i64> = reconcile_publication(&d, &stage[0..sn], &nm[0..nn]);
+    let _ = close_dir(d);
+    match r {
+        Ok(k) => {
+            emit_code(k as i64);
+        }
+        Err(e) => {
+            emit_code(e);
+        }
+    }
+    0
+}
+
+fn op_remove() -> u8
+    uses io, fs, env
+{
+    let mut dp: [u8; 1024] = [0u8; 1024];
+    let dn: usize = dir_arg(2, &mut dp);
+    let mut nm: [u8; 256] = [0u8; 256];
+    let nn: usize = get_arg(3, &mut nm);
+    let d: PrivateDir = match open_dir(&dp[0..dn]) {
+        Ok(d) => d,
+        Err(e) => {
+            emit_code(e);
+            return 1;
+        }
+    };
+    let r: Result<(), i64> = remove_private(&d, &nm[0..nn]);
+    let _ = close_dir(d);
+    match r {
+        Ok(_) => {
+            emit_code(0);
+        }
+        Err(e) => {
+            emit_code(e);
+        }
+    }
+    0
+}
+
+fn op_lock() -> u8
+    uses io, fs, env
+{
+    let mut dp: [u8; 1024] = [0u8; 1024];
+    let dn: usize = dir_arg(2, &mut dp);
+    let mut nm: [u8; 256] = [0u8; 256];
+    let nn: usize = get_arg(3, &mut nm);
+    let d: PrivateDir = match open_dir(&dp[0..dn]) {
+        Ok(d) => d,
+        Err(e) => {
+            emit_code(e);
+            return 1;
+        }
+    };
+    let r: Result<WriterLock, i64> = lock(&d, &nm[0..nn]);
+    let l: WriterLock = match r {
+        Ok(l) => l,
+        Err(e) => {
+            ack(1);
+            let _ = close_dir(d);
+            emit_code(e);
+            return 1;
+        }
+    };
+    ack(0);
+    // Hold the lock until standard input closes.
+    let mut k: u32 = 0;
+    while k < 1000000
+        decreases 1000000 - k
+    {
+        let b: Option<u8> = read_byte();
+        match b {
+            Some(_) => {}
+            None => {
+                break;
+            }
+        }
+        k += 1;
+    }
+    let u: i64 = unlock(l);
+    let _ = close_dir(d);
+    emit_code(u);
+    0
+}
+
+// Append records `first..first + count` of `size` bytes, acknowledging each on stderr.
+fn append_run(j: &mut Journal, buf: &mut [u8], first: u64, count: u64, size: usize) -> i64
+    uses io, fs
+    requires size <= buf.len()
+{
+    let mut i: u64 = 0;
+    while i < count
+        invariant size <= buf.len()
+        decreases count - i
+    {
+        let index: u64 = first +% i;
+        fill(&mut buf, index, size, true);
+        let r: Result<(), i64> = journal_append(&mut j, &buf[0..size]);
+        match r {
+            Ok(_) => {
+                ack(index);
+            }
+            Err(e) => {
+                return e;
+            }
+        }
+        i += 1;
+    }
+    0
+}
+
+fn op_jwrite(buf: &mut [u8]) -> u8
+    uses io, fs, env
+    requires buf.len() == CAP
+{
+    let mut dp: [u8; 1024] = [0u8; 1024];
+    let dn: usize = dir_arg(2, &mut dp);
+    let mut nm: [u8; 256] = [0u8; 256];
+    let nn: usize = get_arg(3, &mut nm);
+    let count: u64 = arg_u64(4);
+    let wanted: u64 = arg_u64(5);
+    if wanted > (CAP as u64) {
+        emit_code(E_INVALID);
+        return 1;
+    }
+    let size: usize = wanted as usize;
+    let d: PrivateDir = match open_dir(&dp[0..dn]) {
+        Ok(d) => d,
+        Err(e) => {
+            emit_code(e);
+            return 1;
+        }
+    };
+    let r: Result<Journal, i64> = journal_create(&d, &nm[0..nn], 1, 0, 0, NO_LIMIT);
+    let mut j: Journal = match r {
+        Ok(j) => j,
+        Err(e) => {
+            let _ = close_dir(d);
+            emit_code(e);
+            return 1;
+        }
+    };
+    let status: i64 = append_run(&mut j, &mut buf, 0, count, size);
+    let _ = journal_close(j);
+    let _ = close_dir(d);
+    emit_code(status);
+    0
+}
+
+fn op_jcont(buf: &mut [u8]) -> u8
+    uses io, fs, env
+    requires buf.len() == CAP
+{
+    let mut dp: [u8; 1024] = [0u8; 1024];
+    let dn: usize = dir_arg(2, &mut dp);
+    let mut prev: [u8; 256] = [0u8; 256];
+    let pn: usize = get_arg(3, &mut prev);
+    let mut nm: [u8; 256] = [0u8; 256];
+    let nn: usize = get_arg(4, &mut nm);
+    let count: u64 = arg_u64(5);
+    let wanted: u64 = arg_u64(6);
+    if wanted > (CAP as u64) {
+        emit_code(E_INVALID);
+        return 1;
+    }
+    let size: usize = wanted as usize;
+    let d: PrivateDir = match open_dir(&dp[0..dn]) {
+        Ok(d) => d,
+        Err(e) => {
+            emit_code(e);
+            return 1;
+        }
+    };
+    let recovered: Result<JournalRecovery, i64> = journal_recover(&d, &prev[0..pn], &mut buf, CAP as u64);
+    let rec: JournalRecovery = match recovered {
+        Ok(rec) => rec,
+        Err(e) => {
+            let _ = close_dir(d);
+            emit_code(e);
+            return 1;
+        }
+    };
+    let r: Result<Journal, i64> = journal_continue(&d, &rec, &nm[0..nn], NO_LIMIT);
+    let mut j: Journal = match r {
+        Ok(j) => j,
+        Err(e) => {
+            let _ = close_dir(d);
+            emit_code(e);
+            return 1;
+        }
+    };
+    let status: i64 = append_run(&mut j, &mut buf, rec.records, count, size);
+    let _ = journal_records(&j);
+    let _ = journal_close(j);
+    let _ = close_dir(d);
+    emit_code(status);
+    0
+}
+
+fn op_jrecover(buf: &mut [u8]) -> u8
+    uses io, fs, env
+    requires buf.len() == CAP
+{
+    let mut dp: [u8; 1024] = [0u8; 1024];
+    let dn: usize = dir_arg(2, &mut dp);
+    let mut nm: [u8; 256] = [0u8; 256];
+    let nn: usize = get_arg(3, &mut nm);
+    let d: PrivateDir = match open_dir(&dp[0..dn]) {
+        Ok(d) => d,
+        Err(e) => {
+            emit_code(e);
+            return 1;
+        }
+    };
+    let r: Result<JournalRecovery, i64> = journal_recover(&d, &nm[0..nn], &mut buf, CAP as u64);
+    let _ = close_dir(d);
+    let rec: JournalRecovery = match r {
+        Ok(rec) => rec,
+        Err(e) => {
+            emit_code(e);
+            return 1;
+        }
+    };
+    let mut fields: [u8; 64] = [0u8; 64];
+    let mut valid: u64 = 0;
+    if rec.header.valid {
+        valid = 1;
+    }
+    put_u64(&mut fields, 0, valid);
+    put_u64(&mut fields, 8, rec.header.sequence as u64);
+    put_u64(&mut fields, 16, rec.header.previous_end);
+    put_u64(&mut fields, 24, rec.header.previous_crc as u64);
+    put_u64(&mut fields, 32, rec.records);
+    put_u64(&mut fields, 40, rec.valid_end);
+    put_u64(&mut fields, 48, rec.crc as u64);
+    put_u64(&mut fields, 56, rec.size);
+    emit(0, &fields, 64);
+    if rec.valid_end > (buf.len() as u64) {
+        emit_code(E_INVALID);
+        return 1;
+    }
+    let end: usize = rec.valid_end as usize;
+    emit(0, &buf, end);
+    0
+}
+
+fn run(buf: &mut [u8]) -> u8
+    uses io, fs, env
+    requires buf.len() == CAP
+{
+    let mut op: [u8; 16] = [0u8; 16];
+    let n: usize = get_arg(1, &mut op);
+    if is(&op, n, b"opendir") {
+        return op_opendir();
+    }
+    if is(&op, n, b"mkdir") {
+        return op_mkdir();
+    }
+    if is(&op, n, b"list") {
+        let r: u8 = op_list(&mut buf);
+        return r;
+    }
+    if is(&op, n, b"read") {
+        let r: u8 = op_read(&mut buf);
+        return r;
+    }
+    if is(&op, n, b"readpath") {
+        let r: u8 = op_readpath(&mut buf);
+        return r;
+    }
+    if is(&op, n, b"write") {
+        let r: u8 = op_write(&mut buf);
+        return r;
+    }
+    if is(&op, n, b"writeloop") {
+        let r: u8 = op_writeloop(&mut buf);
+        return r;
+    }
+    if is(&op, n, b"reconcile") {
+        return op_reconcile();
+    }
+    if is(&op, n, b"remove") {
+        return op_remove();
+    }
+    if is(&op, n, b"lock") {
+        return op_lock();
+    }
+    if is(&op, n, b"jwrite") {
+        let r: u8 = op_jwrite(&mut buf);
+        return r;
+    }
+    if is(&op, n, b"jcont") {
+        let r: u8 = op_jcont(&mut buf);
+        return r;
+    }
+    if is(&op, n, b"jrecover") {
+        let r: u8 = op_jrecover(&mut buf);
+        return r;
+    }
+    emit_code(E_INVALID);
+    2
+}
+
+fn main() -> u8
+    uses io, fs, env, alloc
+{
+    let r: u8 = run(&mut scratch_bytes(8388608));
+    r
+}

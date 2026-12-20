@@ -1,0 +1,268 @@
+// Results and the response checks of the Kasumi client, ported from
+// kasumi/crates/kasumi-client/src (lib.rs, mutation_receipt.rs) and the retry
+// classification of niue-core/src/kasumi_state.rs. Everything here is pure: no I/O.
+
+/// `Answer.kind`.
+/// Answered and checked.
+pub const A_OK: u8 = 0;
+/// The call failed with gRPC status `grpc`; `db` is the Kasumi error code the server put
+/// in `grpc-status-details-bin`, 0 when it sent none (the Rust `Transport` error).
+pub const A_RPC: u8 = 1;
+/// Answered, but the response failed the client's checks (the Rust `InvalidResponse`
+/// and `DecodeRejected`); `grpc` is the code the Rust client reports for it.
+pub const A_INVALID: u8 = 2;
+/// Refused before anything was sent: a bad argument, a bearer token outside 1 to 32768
+/// visible ASCII octets, a request over the size limit, or no memory.
+pub const A_LOCAL: u8 = 3;
+/// Not sent: no connection slot before the deadline (niue-core's `Busy`).
+pub const A_BUSY: u8 = 4;
+/// A write whose outcome its receipt could not settle (niue-core's `UnknownOutcome`).
+pub const A_UNKNOWN: u8 = 5;
+/// A write settled by its retained receipt as a `CONFLICT` rejection.
+pub const A_CONFLICT: u8 = 6;
+/// A write settled by its retained receipt as another rejection (`db`).
+pub const A_REJECTED: u8 = 7;
+
+/// gRPC codes used here (tonic numbering).
+pub const G_CANCELLED: u32 = 1;
+pub const G_UNKNOWN: u32 = 2;
+pub const G_INVALID_ARGUMENT: u32 = 3;
+pub const G_DEADLINE_EXCEEDED: u32 = 4;
+pub const G_RESOURCE_EXHAUSTED: u32 = 8;
+pub const G_OUT_OF_RANGE: u32 = 11;
+pub const G_INTERNAL: u32 = 13;
+pub const G_UNAVAILABLE: u32 = 14;
+pub const G_DATA_LOSS: u32 = 15;
+
+/// Kasumi `ErrorCode` values (`db`), in the order of `kasumi_types::ErrorCode`; 0 is none.
+pub const E_INVALID_ARGUMENT: u8 = 1;
+pub const E_UNAUTHORIZED: u8 = 2;
+pub const E_FORBIDDEN: u8 = 3;
+pub const E_NOT_FOUND: u8 = 4;
+pub const E_ALREADY_EXISTS: u8 = 5;
+pub const E_CONFLICT: u8 = 6;
+pub const E_SCHEMA_VIOLATION: u8 = 7;
+pub const E_QUOTA_EXCEEDED: u8 = 8;
+pub const E_RESOURCE_EXHAUSTED: u8 = 9;
+pub const E_INDEX_REQUIRED: u8 = 10;
+pub const E_CURSOR_EXPIRED: u8 = 11;
+pub const E_UNAVAILABLE: u8 = 12;
+pub const E_UNKNOWN_OUTCOME: u8 = 13;
+pub const E_CORRUPTION: u8 = 14;
+pub const E_SEALED: u8 = 15;
+pub const E_AUDIT_UNAVAILABLE: u8 = 16;
+
+/// The result of every client function. `revision`, `count`, `policy_epoch`,
+/// `schema_epoch` and the span `[start, end)` of the function's output buffer are
+/// described with each function; they are zero when unused.
+#[derive(Copy)]
+pub struct Answer {
+    pub ok: bool,
+    pub kind: u8,
+    pub grpc: u32,
+    pub db: u8,
+    pub sent: bool,
+    pub refused: bool,
+    pub revision: u64,
+    pub count: u64,
+    pub policy_epoch: u64,
+    pub schema_epoch: u64,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// An answer is well formed: success exactly for `A_OK`, codes in range.
+pub spec fn answer_ok(a: Answer) -> bool {
+    a.ok == (a.kind == A_OK) && a.kind <= 7 && a.grpc <= 16 && a.db <= 16 && a.start <= a.end
+}
+
+/// A failed answer.
+pub fn fail(kind: u8, grpc: u32, db: u8, sent: bool) -> Answer
+    requires 1 <= kind && kind <= 7 && grpc <= 16 && db <= 16
+    ensures answer_ok(result) && !result.ok && result.kind == kind && result.grpc == grpc
+    ensures result.db == db && result.sent == sent && !result.refused && result.revision == 0;
+
+example fail(2, 13, 0, true) == Answer { ok: false, kind: 2, grpc: 13, db: 0, sent: true, refused: false,
+    revision: 0, count: 0, policy_epoch: 0, schema_epoch: 0, start: 0, end: 0 };
+example fail(2, 13, 0, true) != Answer { ok: true, kind: 2, grpc: 13, db: 0, sent: true, refused: false,
+    revision: 0, count: 0, policy_epoch: 0, schema_epoch: 0, start: 0, end: 0 };
+
+/// A successful answer.
+pub fn done(revision: u64, count: u64, start: usize, end: usize) -> Answer
+    requires start <= end
+    ensures answer_ok(result) && result.ok && result.revision == revision && result.count == count
+    ensures result.start == start && result.end == end && result.sent && result.db == 0;
+
+example done(7, 1, 0, 3) == Answer { ok: true, kind: 0, grpc: 0, db: 0, sent: true, refused: false,
+    revision: 7, count: 1, policy_epoch: 0, schema_epoch: 0, start: 0, end: 3 };
+example done(7, 1, 0, 3) != Answer { ok: true, kind: 0, grpc: 0, db: 0, sent: true, refused: false,
+    revision: 8, count: 1, policy_epoch: 0, schema_epoch: 0, start: 0, end: 3 };
+
+/// The `ErrorCode` named by its wire name `name` (`"CONFLICT"` is `E_CONFLICT`), or 0.
+pub fn error_code(name: &[u8]) -> u8
+    ensures result <= 16
+    ensures name.len() < 6 || name.len() > 18 ==> result == 0;
+
+example error_code([67, 79, 78, 70, 76, 73, 67, 84]) == 6;
+example error_code([67, 79, 78, 70, 76, 73, 67]) == 0;
+example error_code([67, 79, 78]) != 6;
+
+/// The Kasumi error code in `grpc-status-details-bin`: the JSON object
+/// `{"code": <ErrorCode name>, "message": <string>}` (other members ignored, a repeated
+/// `code` or `message` refused), as `serde_json::from_slice::<kasumi_types::Error>`
+/// reads it; 0 when the details are not such an object.
+pub fn database_code(details: &[u8]) -> u8
+    uses alloc
+    ensures result <= 16
+    ensures details.len() == 0 ==> result == 0;
+
+example database_code([123, 34, 99, 111, 100, 101, 34, 58, 34, 67, 79, 78, 70, 76, 73, 67, 84, 34, 44, 34, 109, 101, 115, 115, 97, 103, 101, 34, 58, 34, 120, 34, 125]) == 6;
+example database_code([]) == 0;
+example database_code([]) != 6;
+
+/// Whether the same request can succeed when sent again later
+/// (`ClientError::is_transient`): with a Kasumi code, UNAVAILABLE, UNKNOWN_OUTCOME or
+/// RESOURCE_EXHAUSTED; otherwise gRPC Unavailable, DeadlineExceeded, Cancelled, Unknown
+/// or ResourceExhausted. Local refusals and invalid responses are not transient.
+pub fn is_transient(a: Answer) -> bool
+    ensures result ==> !a.ok;
+
+example is_transient(Answer { ok: false, kind: 1, grpc: 14, db: 0, sent: true, refused: false,
+    revision: 0, count: 0, policy_epoch: 0, schema_epoch: 0, start: 0, end: 0 }) == true;
+example is_transient(Answer { ok: false, kind: 1, grpc: 14, db: 6, sent: true, refused: false,
+    revision: 0, count: 0, policy_epoch: 0, schema_epoch: 0, start: 0, end: 0 }) == false;
+example is_transient(Answer { ok: true, kind: 0, grpc: 0, db: 0, sent: true, refused: false,
+    revision: 0, count: 0, policy_epoch: 0, schema_epoch: 0, start: 0, end: 0 }) != true;
+
+/// Refused for capacity alone (niue-core `is_capacity`): gRPC ResourceExhausted with
+/// the Kasumi code RESOURCE_EXHAUSTED, or, for a bounded read (`read`), without any
+/// Kasumi code, as the read's `DecodeRejected` form reports it.
+pub fn is_capacity(a: Answer, read: bool) -> bool
+    ensures result ==> !a.ok && a.grpc == G_RESOURCE_EXHAUSTED;
+
+example is_capacity(Answer { ok: false, kind: 1, grpc: 8, db: 9, sent: true, refused: false,
+    revision: 0, count: 0, policy_epoch: 0, schema_epoch: 0, start: 0, end: 0 }, false) == true;
+example is_capacity(Answer { ok: false, kind: 1, grpc: 8, db: 0, sent: true, refused: false,
+    revision: 0, count: 0, policy_epoch: 0, schema_epoch: 0, start: 0, end: 0 }, false) == false;
+example is_capacity(Answer { ok: false, kind: 1, grpc: 8, db: 0, sent: true, refused: false,
+    revision: 0, count: 0, policy_epoch: 0, schema_epoch: 0, start: 0, end: 0 }, true) == true;
+example is_capacity(Answer { ok: false, kind: 1, grpc: 14, db: 9, sent: true, refused: false,
+    revision: 0, count: 0, policy_epoch: 0, schema_epoch: 0, start: 0, end: 0 }, true) != true;
+
+/// A read or receipt whose release audit Kasumi could not commit (niue-core
+/// `is_audit_capacity`): Kasumi code AUDIT_UNAVAILABLE with gRPC Unavailable.
+pub fn is_audit_capacity(a: Answer) -> bool
+    ensures result ==> !a.ok && a.grpc == G_UNAVAILABLE && a.db == E_AUDIT_UNAVAILABLE;
+
+example is_audit_capacity(Answer { ok: false, kind: 1, grpc: 14, db: 16, sent: true, refused: false,
+    revision: 0, count: 0, policy_epoch: 0, schema_epoch: 0, start: 0, end: 0 }) == true;
+example is_audit_capacity(Answer { ok: false, kind: 1, grpc: 13, db: 16, sent: true, refused: false,
+    revision: 0, count: 0, policy_epoch: 0, schema_epoch: 0, start: 0, end: 0 }) != true;
+
+/// niue-core's capacity pause in milliseconds for retry `attempt` (0-based) with the
+/// random value `r`: the base 10, 25, 50, then 100 ms for every later attempt, plus
+/// `r mod base` (the Rust client adds `base * U[0, 1)`).
+pub fn pause_ms(attempt: u64, r: u64) -> u64
+    ensures 10 <= result && result < 200;
+
+example pause_ms(0, 3) == 13;
+example pause_ms(5, 250) == 150;
+example pause_ms(1, 0) != 200;
+
+/// `kasumi_types::validate_name` of a UTF-8 name: 1 to 256 octets and no control
+/// character (U+0000 to U+001F, U+007F to U+009F).
+pub fn name_ok(s: &[u8]) -> bool
+    ensures result ==> 1 <= s.len() && s.len() <= 256;
+
+example name_ok([97, 98]) == true;
+example name_ok([]) == false;
+example name_ok([]) != true;
+
+/// Whether `p` is a canonical target path on the wire (`mutation_receipt.rs`
+/// `canonical_target_path_on_wire`): `/<collection>/<id>`, each component with `~`
+/// written `~0` and `/` written `~1`, decoding to a valid name, and nothing else.
+pub fn path_ok(p: &[u8]) -> bool
+    ensures result ==> p.len() >= 4;
+
+example path_ok([47, 97, 47, 98]) == true;
+example path_ok([47, 97, 47, 126, 49]) == true;
+example path_ok([47, 97, 47, 126, 50]) == false;
+example path_ok([47, 97, 98]) != true;
+
+/// Appends the canonical target path of `collection` and `id` to `out` (and a newline
+/// first when `out` is not empty), for building the `targets` list of `check_receipt`
+/// and the mutate functions. False when a name is invalid or memory runs out.
+pub fn push_target(out: &mut Vec<u8>, collection: &[u8], id: &[u8]) -> bool
+    uses alloc
+    ensures result ==> 1 <= collection.len() && collection.len() <= 256 && 1 <= id.len() && id.len() <= 256;
+
+example push_target([] => [47, 97, 47, 98], [97], [98]) == true;
+example push_target([] => [], [], [98]) == false;
+example push_target([] => [], [], [98]) != true;
+
+/// Whether `targets` is a newline-separated list of canonical target paths in strictly
+/// ascending byte order (the original batch's distinct targets, sorted). Empty is
+/// allowed and means "no batch to match".
+pub fn targets_ok(targets: &[u8]) -> bool
+    ensures targets.len() == 0 ==> result
+    ensures (targets.len() > 0 && targets.len() < 4) ==> !result;
+
+example targets_ok([47, 97, 47, 98, 10, 47, 97, 47, 99]) == true;
+example targets_ok([47, 97, 47, 99, 10, 47, 97, 47, 98]) == false;
+example targets_ok([]) != false;
+example targets_ok([47, 97]) != true;
+
+/// Checks the `WriteReceipt` in `buf[start..end)` as `decode_write_receipt` does
+/// (contract `kasumi.write-receipt.v1`, revision non-zero, every target path canonical,
+/// strictly ascending, each entry at the receipt revision) and, when `targets` is not
+/// empty, as `verify_committed_write_receipt` does (exactly those targets). `revision`
+/// is the receipt revision and `count` the number of versions; failures are
+/// `A_INVALID` with gRPC Internal.
+pub fn check_write_receipt(buf: &[u8], start: usize, end: usize, targets: &[u8]) -> Answer
+    ensures answer_ok(result)
+    ensures result.ok ==> result.revision != 0;
+
+example check_write_receipt([], 0, 0, []) admits Answer { ok: false, kind: 2, grpc: 13, db: 0, sent: true,
+    refused: false, revision: 0, count: 0, policy_epoch: 0, schema_epoch: 0, start: 0, end: 0 };
+example check_write_receipt([], 0, 0, []) forbids Answer { ok: true, kind: 0, grpc: 0, db: 0, sent: true,
+    refused: false, revision: 0, count: 0, policy_epoch: 0, schema_epoch: 0, start: 0, end: 0 };
+
+/// Checks the `ReceiptResponse` in `buf[start..end)` against the expected scope
+/// (`tenant`, `incarnation`, `principal`), the original batch digest `digest` and its
+/// targets, as `verify_mutation_receipt` does. On success: no outcome gives
+/// `revision == 0 && db == 0` (no receipt retained); a committed receipt gives its
+/// revision; a rejection gives `db`, the parsed Kasumi code (never 0).
+pub fn check_receipt(
+    buf: &[u8],
+    start: usize,
+    end: usize,
+    tenant: &[u8],
+    incarnation: &[u8],
+    principal: &[u8],
+    digest: &[u8],
+    targets: &[u8],
+) -> Answer
+    uses alloc
+    ensures answer_ok(result);
+
+example check_receipt([], 0, 0, [], [], [], [], []) admits Answer { ok: true, kind: 0, grpc: 0, db: 0,
+    sent: true, refused: false, revision: 0, count: 0, policy_epoch: 0, schema_epoch: 0, start: 0, end: 0 };
+example check_receipt([], 0, 0, [], [], [], [], []) forbids Answer { ok: true, kind: 2, grpc: 0, db: 0,
+    sent: true, refused: false, revision: 0, count: 0, policy_epoch: 0, schema_epoch: 0, start: 0, end: 0 };
+
+/// Checks a `MutationCapacityAdmission` JSON reply `json` against the request JSON it
+/// answers (`AdmitMutationCapacity`: its `expected_incarnation` and the Snapshot
+/// assertions of `batch.read_set`), the expected tenant and the batch digest, as
+/// `KasumiClient::admit_mutation_capacity` does: at most 4096 octets, exactly the six
+/// members, tenant, incarnation and digest equal, both epochs non-zero, and the
+/// admitted Snapshot assertion present in the read set. `revision`, `policy_epoch` and
+/// `schema_epoch` are the admitted values.
+pub fn check_admission(json: &[u8], request: &[u8], tenant: &[u8], digest: &[u8]) -> Answer
+    uses alloc
+    ensures answer_ok(result)
+    ensures result.ok ==> result.policy_epoch != 0 && result.schema_epoch != 0;
+
+example check_admission([], [], [], []) admits Answer { ok: false, kind: 2, grpc: 13, db: 0, sent: true,
+    refused: false, revision: 0, count: 0, policy_epoch: 0, schema_epoch: 0, start: 0, end: 0 };
+example check_admission([], [], [], []) forbids Answer { ok: true, kind: 0, grpc: 0, db: 0, sent: true,
+    refused: false, revision: 0, count: 0, policy_epoch: 0, schema_epoch: 0, start: 0, end: 0 };

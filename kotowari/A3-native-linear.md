@@ -1233,8 +1233,8 @@ Check the result and all mutable outputs, then apply normal write-back.
 Each application uses the normalization limits, including 100,000,000
 steps and depth 2,000. All such applications share 500,000,000 steps
 per caller. Any failure discards the entire projection. The proof
-portfolio may still try the ordinary obligations. There is no general
-symbolic unfolding rule for open callers.
+portfolio may still try the ordinary obligations. Non-test callers use
+the separate symbolic rule below.
 
 If a completed transfer used any model application, its projection has a
 distinct origin. When ground reduction establishes the assertion in
@@ -1244,6 +1244,58 @@ projection, checks its origin, repeats the reduction and checks the
 serialized linear witness for `True`. Neither the finite selector nor
 the base profile may substitute for this selector. Calls resolved only
 by finite equations keep their existing selector.
+
+### Symbolic callers
+
+Under rules 2 a call in an ordinary function can use the checked model
+without a concrete argument tuple. Use the entry snapshot from
+[§9.3 of the verification rules](04-verification.md) after proving the argument
+checks, disjointness, requirements and any recursive descent. Relate
+the results to the ordinary fresh call symbols before write-back. A
+non-unit result comes first, followed by the final mutable referents
+in parameter order. The rule neither reads the target assertion nor
+executes the enclosing function on sample inputs.
+
+1. For an earlier completed call to the same function that dominates the
+   current call, add the implication from pairwise equal inputs to
+   pairwise equal outputs. Identical terms need no equality premise.
+   A join retains the common incoming call history. This rule works
+   independently of the size of the callee body.
+2. [Symbolically execute](../crates/ukehi/src/symex/symbolic_models.rs)
+   the pure model from its actual inputs. Use fresh identities for
+   internal versions. Reuse the existing rules for assignments, guarded
+   joins, checked operations and loop cuts. Ignore ghost steps during
+   expansion. The original function still checks them. The checked pin
+   covers the reachable helpers, so they can be expanded recursively.
+   A recursive edge or unavailable helper expansion retains the ordinary
+   call summary. Loop invariants, termination and helper contracts are
+   checked separately in the original bodies.
+3. At each normal return, conjoin the path facts with equalities for
+   **all** of that path's outputs. Add the disjunction across returns.
+   For a single path add its conjuncts directly. Variables shared by a
+   common prefix keep one identity. Variables private to an untaken arm
+   are unconstrained on the taken path. The caller's own joins retain
+   the guards on these facts. Never use a proper subset of the exits.
+4. Limit expansion to eight active bodies, 256 statements across a
+   caller, 256 locals per expanded function, 64 parameters per call,
+   16 return paths per expanded body and 512 binders per return.
+   Charge the return facts, outputs and space for their connecting
+   equations against an expansion budget of 8,192 term nodes. The
+   final statement can grow further when the caller joins paths.
+   Congruence keeps at most 16 observations on a path and charges input
+   terms and generated comparisons against a separate 8,192 nodes.
+   Exhaustion omits the unavailable inference. An unproved obligation
+   stays open.
+
+The canonical goal contains these premises and their fresh binders.
+Its normal statement digest includes them. Ordinary selectors first try
+the stronger goal obtained by dropping the model premises and their
+private binders. Only `makoto-linear/4-symbolic-models/1` with
+`prepared = true` may use the full symbolic goal. It requires an actual
+model premise and applies the version 4 preparation and serialized
+witness checks to the original claim. The verifier reconstructs the
+partition from Ukehi. Evidence supplies no bodies, argument valuations,
+guards, or extra assumptions.
 
 ## 6. Closed test assertions
 

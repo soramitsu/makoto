@@ -1,0 +1,45 @@
+//! A stop trigger for a service (kotowari/DECISIONS.md D-215), with the stop rules of
+//! actix-server: SIGTERM stops gracefully, SIGINT and SIGQUIT at once.
+//!
+//! The first `os_signal_wait` installs the handler; called with 0 it does not wait, so the
+//! program installs it before it says it is ready. It prints `ready <status>` (-ETIMEDOUT:
+//! nothing has arrived), then waits. On a signal it prints `signal <number>`. After SIGTERM
+//! it gives in-flight work up to two seconds, during which a second signal forces the stop:
+//! it prints `forced <number>` or, when the time passes, `drained`. It exits with 0 after a
+//! signal and with 1 if none arrives within ten minutes. A service does the same in a task
+//! of its own and calls its server's stop where this prints.
+
+fn main() -> u8
+    uses io, env
+{
+    let first: i64 = os_signal_wait(0);
+    print_str("ready ");
+    print_int(first);
+    println();
+    let mut waited: u32 = 0;
+    while waited < 600
+        decreases 600 - waited
+    {
+        let r: i64 = os_signal_wait(1000);
+        if r > 0 {
+            print_str("signal ");
+            print_int(r);
+            println();
+            if r == 15 {
+                let again: i64 = os_signal_wait(2000);
+                if again > 0 {
+                    print_str("forced ");
+                    print_int(again);
+                } else {
+                    print_str("drained");
+                }
+                println();
+            }
+            return 0;
+        }
+        waited = waited + 1;
+    }
+    print_str("no signal");
+    println();
+    1
+}

@@ -1,0 +1,246 @@
+// The span reader and the exact-object helpers.
+//
+// Every function takes spans of the original input and checks them: a span
+// outside the input, or one that does not hold the expected value, gives
+// `ERR_SPAN` or `ERR_TYPE` instead of a fault. Nothing allocates except the
+// `_vec` conveniences. Spans returned lie inside the spans passed in.
+
+use json_scan::Span;
+use json_scan::JsonError;
+
+/// Value kinds, decided by the first byte of a span.
+pub const KIND_INVALID: u8 = 0;
+pub const KIND_NULL: u8 = 1;
+pub const KIND_BOOL: u8 = 2;
+pub const KIND_NUMBER: u8 = 3;
+pub const KIND_STRING: u8 = 4;
+pub const KIND_ARRAY: u8 = 5;
+pub const KIND_OBJECT: u8 = 6;
+
+/// `entry` results.
+pub const ENTRY_END: u8 = 0;
+pub const ENTRY_ITEM: u8 = 1;
+pub const ENTRY_ERROR: u8 = 2;
+
+/// String order results.
+pub const ORDER_LESS: u8 = 0;
+pub const ORDER_EQUAL: u8 = 1;
+pub const ORDER_GREATER: u8 = 2;
+pub const ORDER_ERROR: u8 = 3;
+
+/// Most names in an allow-list for `check_object`.
+pub const MAX_NAMES: usize = 64;
+
+/// One step of iteration over an array or object. For `ENTRY_ITEM`, `value`
+/// is the element or member value and, in an object, `key` is the key string
+/// token (quotes included); in an array `key` is empty at `value.start`.
+/// Pass `next` as the cursor of the following call. For `ENTRY_ERROR`,
+/// `error` says why.
+#[derive(Copy)]
+pub struct Entry {
+    pub status: u8,
+    pub key: Span,
+    pub value: Span,
+    pub next: usize,
+    pub error: JsonError,
+}
+
+/// The kind of the value in `s`, from its first byte (no full validation).
+pub fn kind(data: &[u8], s: Span) -> u8
+    ensures result <= 6
+    ensures (s.start >= s.end || s.end > data.len()) ==> result == KIND_INVALID;
+
+/// Whether a lookup found its member: a present value span is never empty.
+pub fn present(s: Span) -> bool
+    ensures result == (s.start < s.end);
+
+/// The next element or member of `container` after `cursor`. Start with
+/// `cursor == container.start`. Sibling spans come out in order and do not
+/// overlap: each item starts after the cursor and ends at `next`.
+pub fn entry(data: &[u8], container: Span, cursor: usize) -> Entry
+    ensures result.status == ENTRY_ITEM
+        ==> cursor < result.key.start && result.key.start <= result.key.end
+            && result.key.end <= result.value.start
+            && result.value.start < result.value.end
+            && result.value.end == result.next && result.next < container.end
+            && container.end <= data.len()
+    ensures result.status <= 2;
+
+/// The number of elements or members of `container`.
+pub fn count(data: &[u8], container: Span) -> Result<usize, JsonError>
+    ensures is_ok(result) ==> unwrap_spec(result) <= data.len();
+
+/// Element `index` of `array`.
+pub fn element(data: &[u8], array: Span, index: usize) -> Result<Span, JsonError>
+    ensures is_ok(result)
+        ==> array.start < unwrap_spec(result).start
+            && unwrap_spec(result).start < unwrap_spec(result).end
+            && unwrap_spec(result).end < array.end && array.end <= data.len();
+
+/// The value of member `key` (raw UTF-8, compared with the decoded keys) of
+/// `object`, or the empty span at `object.end` when absent. A key that occurs
+/// twice is `ERR_DUPLICATE`.
+pub fn get(data: &[u8], object: Span, key: &[u8]) -> Result<Span, JsonError>
+    ensures is_ok(result)
+        ==> unwrap_spec(result).start <= unwrap_spec(result).end
+            && unwrap_spec(result).end <= object.end && object.end <= data.len();
+
+/// As `get`, but an absent member is `ERR_MISSING`.
+pub fn required(data: &[u8], object: Span, key: &[u8]) -> Result<Span, JsonError>
+    ensures is_ok(result)
+        ==> object.start < unwrap_spec(result).start
+            && unwrap_spec(result).start < unwrap_spec(result).end
+            && unwrap_spec(result).end < object.end && object.end <= data.len();
+
+/// Whether `s` is exactly the literal `null`.
+pub fn is_null(data: &[u8], s: Span) -> bool
+    ensures result ==> s.start < s.end && s.end <= data.len();
+
+/// The literal `true` or `false` in `s`.
+pub fn boolean(data: &[u8], s: Span) -> Result<bool, JsonError>
+    ensures is_ok(result) ==> s.start < s.end && s.end <= data.len();
+
+/// The decoded length in bytes of the string token `s`.
+pub fn string_len(data: &[u8], s: Span) -> Result<usize, JsonError>
+    ensures is_ok(result) ==> s.start < s.end && s.end <= data.len();
+
+/// Decodes the string token `s` into `out` and returns its length. When it
+/// does not fit, `ERR_FIT` carries the required length as its offset and
+/// `out` is unchanged.
+pub fn string(data: &[u8], s: Span, out: &mut [u8]) -> Result<usize, JsonError>
+    ensures is_ok(result) ==> unwrap_spec(result) <= out.len()
+    ensures out.len() == old(out).len();
+
+/// Appends the decoded string token `s` to `out` and returns its length.
+pub fn string_vec(data: &[u8], s: Span, out: &mut Vec<u8>) -> Result<usize, JsonError>
+    uses alloc
+    ensures is_ok(result) ==> s.start < s.end && s.end <= data.len();
+
+/// The body of the string token `s` (between the quotes) when it has no
+/// escapes, so that its bytes are the decoded value. `ERR_ESCAPE` otherwise.
+pub fn string_body(data: &[u8], s: Span) -> Result<Span, JsonError>
+    ensures is_ok(result)
+        ==> s.start < unwrap_spec(result).start
+            && unwrap_spec(result).start <= unwrap_spec(result).end
+            && unwrap_spec(result).end < s.end && s.end <= data.len();
+
+/// Whether the string token `s` decodes to exactly `text`.
+pub fn string_equals(data: &[u8], s: Span, text: &[u8]) -> bool
+    ensures result ==> s.start < s.end && s.end <= data.len();
+
+/// Compares the decoded values of the string tokens `a` and `b` by bytes
+/// (code point order): `ORDER_LESS`, `ORDER_EQUAL`, `ORDER_GREATER`, or
+/// `ORDER_ERROR` for a malformed token.
+pub fn string_order(data: &[u8], a: Span, b: Span) -> u8
+    ensures result <= 3;
+
+/// Whether `s` is a number token without fraction or exponent.
+pub fn is_integer(data: &[u8], s: Span) -> bool
+    ensures result ==> s.start < s.end && s.end <= data.len();
+
+/// `s` itself when it is exactly one number token: the decimal text, with
+/// any fraction and exponent, for callers that keep numbers as text.
+pub fn number_text(data: &[u8], s: Span) -> Result<Span, JsonError>
+    ensures is_ok(result)
+        ==> unwrap_spec(result).start == s.start && unwrap_spec(result).end == s.end
+            && s.start < s.end && s.end <= data.len();
+
+/// The integer token `s` as `u64`. `-0` reads as 0. A fraction or exponent is
+/// `ERR_FLOAT`; a value outside the type is `ERR_RANGE`.
+pub fn u64_value(data: &[u8], s: Span) -> Result<u64, JsonError>
+    ensures is_ok(result) ==> s.start < s.end && s.end <= data.len();
+
+/// The integer token `s` as `i64`.
+pub fn i64_value(data: &[u8], s: Span) -> Result<i64, JsonError>
+    ensures is_ok(result) ==> s.start < s.end && s.end <= data.len();
+
+/// The integer token `s` as `u128`.
+pub fn u128_value(data: &[u8], s: Span) -> Result<u128, JsonError>
+    ensures is_ok(result) ==> s.start < s.end && s.end <= data.len();
+
+/// The integer token `s` as `i128`.
+pub fn i128_value(data: &[u8], s: Span) -> Result<i128, JsonError>
+    ensures is_ok(result) ==> s.start < s.end && s.end <= data.len();
+
+/// `s` itself when it holds exactly one JSON value with at most `max_depth`
+/// nested containers: a captured raw value (serde_json's `RawValue`).
+pub fn raw(data: &[u8], s: Span, max_depth: usize) -> Result<Span, JsonError>
+    ensures is_ok(result)
+        ==> unwrap_spec(result).start == s.start && unwrap_spec(result).end == s.end
+            && s.start < s.end && s.end <= data.len();
+
+/// Checks every member key of `object` against `names`, a list of raw UTF-8
+/// names separated by NUL bytes (at most `MAX_NAMES`; an empty slice allows
+/// nothing). A key outside the list is `ERR_UNKNOWN`, a repeated key is
+/// `ERR_DUPLICATE`, both at the key's offset. Returns the set of names
+/// present, bit `i` for name `i`.
+pub fn check_object(data: &[u8], object: Span, names: &[u8]) -> Result<u64, JsonError>
+    ensures is_ok(result) ==> object.end <= data.len();
+
+/// Rejects a repeated key in `object` (compared decoded) and returns the
+/// member count. `scratch` must hold one slot per member (`ERR_SCRATCH`
+/// otherwise); it is used to sort the keys, `O(m log m)` comparisons.
+pub fn unique_keys(data: &[u8], object: Span, scratch: &mut [usize]) -> Result<usize, JsonError>
+    ensures is_ok(result) ==> unwrap_spec(result) <= scratch.len()
+    ensures scratch.len() == old(scratch).len();
+
+example kind(b"[1]", Span { start: 0, end: 3 }) == 5;
+example kind(b"[1]", Span { start: 0, end: 4 }) != 5;
+example present(Span { start: 1, end: 2 }) == true;
+example present(Span { start: 2, end: 2 }) != true;
+example entry(b"[7,8]", Span { start: 0, end: 5 }, 0) == Entry {
+    status: 1,
+    key: Span { start: 1, end: 1 },
+    value: Span { start: 1, end: 2 },
+    next: 2,
+    error: JsonError { kind: 0, offset: 0 },
+};
+example entry(b"[7,8]", Span { start: 0, end: 5 }, 0) != Entry {
+    status: 1,
+    key: Span { start: 1, end: 1 },
+    value: Span { start: 1, end: 2 },
+    next: 5,
+    error: JsonError { kind: 0, offset: 0 },
+};
+example count(b"[7,8]", Span { start: 0, end: 5 }) == Ok(2);
+example count(b"[7,8]", Span { start: 0, end: 5 }) != Ok(6);
+example element(b"[7,8]", Span { start: 0, end: 5 }, 1) == Ok(Span { start: 3, end: 4 });
+example element(b"[7,8]", Span { start: 0, end: 5 }, 1) != Ok(Span { start: 3, end: 5 });
+example get(b"{\"a\":1}", Span { start: 0, end: 7 }, b"a") == Ok(Span { start: 5, end: 6 });
+example get(b"{\"a\":1}", Span { start: 0, end: 7 }, b"a") != Ok(Span { start: 5, end: 8 });
+example required(b"{\"a\":1}", Span { start: 0, end: 7 }, b"a") == Ok(Span { start: 5, end: 6 });
+example required(b"{\"a\":1}", Span { start: 0, end: 7 }, b"a") != Ok(Span { start: 6, end: 6 });
+example is_null(b"null", Span { start: 0, end: 4 }) == true;
+example is_null(b"null", Span { start: 0, end: 5 }) != true;
+example boolean(b"true", Span { start: 0, end: 4 }) == Ok(true);
+example boolean(b"true", Span { start: 0, end: 5 }) != Ok(true);
+example string_len(b"\"\\u00e9\"", Span { start: 0, end: 8 }) == Ok(2);
+example string_len(b"\"\\u00e9\"", Span { start: 0, end: 9 }) != Ok(2);
+example string(b"\"ab\"", Span { start: 0, end: 4 }, [0, 0] => [97, 98]) == Ok(2);
+example string(b"\"ab\"", Span { start: 0, end: 4 }, [0, 0] => [97, 98]) != Ok(3);
+example string_vec(b"\"ab\"", Span { start: 0, end: 4 }, [] => [97, 98]) == Ok(2);
+example string_vec(b"\"ab\"", Span { start: 0, end: 5 }, [] => [97, 98]) != Ok(2);
+example string_body(b"\"ab\"", Span { start: 0, end: 4 }) == Ok(Span { start: 1, end: 3 });
+example string_body(b"\"ab\"", Span { start: 0, end: 4 }) != Ok(Span { start: 1, end: 4 });
+example string_equals(b"\"a\\u0062\"", Span { start: 0, end: 9 }, b"ab") == true;
+example string_equals(b"\"ab\"", Span { start: 0, end: 5 }, b"ab") != true;
+example string_order(b"\"a\"\"b\"", Span { start: 0, end: 3 }, Span { start: 3, end: 6 }) == 0;
+example string_order(b"\"a\"\"b\"", Span { start: 0, end: 3 }, Span { start: 3, end: 6 }) != 4;
+example is_integer(b"-12", Span { start: 0, end: 3 }) == true;
+example is_integer(b"-12", Span { start: 0, end: 4 }) != true;
+example number_text(b"1.5", Span { start: 0, end: 3 }) == Ok(Span { start: 0, end: 3 });
+example number_text(b"1.5", Span { start: 0, end: 3 }) != Ok(Span { start: 0, end: 2 });
+example u64_value(b"42", Span { start: 0, end: 2 }) == Ok(42);
+example u64_value(b"42", Span { start: 0, end: 3 }) != Ok(42);
+example i64_value(b"-42", Span { start: 0, end: 3 }) == Ok(-42);
+example i64_value(b"-42", Span { start: 0, end: 4 }) != Ok(-42);
+example u128_value(b"42", Span { start: 0, end: 2 }) == Ok(42);
+example u128_value(b"42", Span { start: 0, end: 3 }) != Ok(42);
+example i128_value(b"-42", Span { start: 0, end: 3 }) == Ok(-42);
+example i128_value(b"-42", Span { start: 0, end: 4 }) != Ok(-42);
+example raw(b"[1]", Span { start: 0, end: 3 }, 4) == Ok(Span { start: 0, end: 3 });
+example raw(b"[1]", Span { start: 0, end: 3 }, 4) != Ok(Span { start: 0, end: 2 });
+example check_object(b"{\"a\":1}", Span { start: 0, end: 7 }, b"b\0a") == Ok(2);
+example check_object(b"{\"a\":1}", Span { start: 0, end: 8 }, b"b\0a") != Ok(2);
+example unique_keys(b"{\"a\":1}", Span { start: 0, end: 7 }, [0] => [1]) == Ok(1);
+example unique_keys(b"{\"a\":1}", Span { start: 0, end: 7 }, [0] => [1]) != Ok(2);

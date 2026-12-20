@@ -1,0 +1,127 @@
+// `Accept-Language` items and BCP 47 language tags as the Niue services read them.
+//
+// Reference: actix-web 4.15 `AcceptLanguage::parse` (actix-http 3.18.12
+// `from_comma_delimited` and `QualityItem::from_str`, `Quality::try_from(f32)`;
+// operator-gateway pins actix-http 3.13.6, whose code is the same), actix-web
+// `Preference::from_str`, language-tags 0.3.2 `LanguageTag::parse` and
+// `primary_language`, and `str::trim` for `Language::from_tag`
+// (niue-fi-core/backend/src/locale.rs).
+//
+// The negotiation policies (FI: explicit ranges over `*`; gateway: `*` is English)
+// stay in niue-makoto/locale; this library hands it each item's range and quality.
+
+/// One item of an `Accept-Language` header value that actix keeps. `value[start..end]`
+/// is the language range: `*` when `any`, otherwise a well-formed language tag whose
+/// primary language subtag is `value[start..primary_end]` (for grandfathered and
+/// private-use tags, the whole tag, as language-tags reports it). `quality` is actix's
+/// `Quality` in thousandths. Parsing resumes at `next`.
+#[derive(Copy)]
+pub struct Item {
+    pub found: bool,
+    pub any: bool,
+    pub start: usize,
+    pub end: usize,
+    pub primary_end: usize,
+    pub quality: u16,
+    pub next: usize,
+}
+
+pub const NO_ITEM: Item = Item { found: false, any: false, start: 0, end: 0, primary_end: 0, quality: 0, next: 0 };
+
+/// A parsed language tag: `text[start..end]` is the tag, `text[start..primary_end]` its
+/// primary language as `LanguageTag::primary_language` compares it.
+#[derive(Copy)]
+pub struct Tag {
+    pub ok: bool,
+    pub start: usize,
+    pub end: usize,
+    pub primary_end: usize,
+}
+
+pub const NO_TAG: Tag = Tag { ok: false, start: 0, end: 0, primary_end: 0 };
+
+/// A byte `http::HeaderValue::to_str` accepts: tab or 32..=126.
+pub spec fn visible_byte(b: u8) -> bool {
+    b == 9 || (b >= 32 && b <= 126)
+}
+
+/// A byte a well-formed language tag can contain: ASCII letter, digit or `-`.
+pub spec fn tag_byte(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45
+}
+
+/// ASCII lowercase.
+pub spec fn lower(b: u8) -> int {
+    if b >= 65 && b <= 90 { b as int + 32 } else { b as int }
+}
+
+/// Every byte of `t[s..e]` is a tag byte.
+pub spec fn tag_bytes(t: Seq<u8>, s: int, e: int) -> bool {
+    0 <= s && e <= t.len() && (forall |i in s..e| tag_byte(t[i]))
+}
+
+/// The index of the first byte of the header value that `HeaderValue::to_str` refuses,
+/// or `value.len()`. Actix can read the value only when the result is `value.len()`;
+/// otherwise `AcceptLanguage::parse` fails as a whole and both services answer English.
+pub fn first_invisible(value: &[u8]) -> usize
+    ensures result <= value.len()
+    ensures forall |i in 0..result| visible_byte(value[i])
+    ensures result < value.len() ==> !visible_byte(value[result as int]);
+
+example first_invisible([101, 110, 9, 32, 126]) == 5;
+example first_invisible([101, 110, 9, 32, 126]) != 4;
+example first_invisible([101, 195, 169]) == 1;
+
+/// The next item actix keeps from the header value `value`, starting at byte `at`
+/// (0 for the first). Items that actix drops (empty, malformed quality, malformed
+/// tag) are skipped. A caller that numbers the items it gets from 0 reproduces
+/// `header.iter().enumerate()`. Meaningful when `visible(value)`.
+pub fn next_item(value: &[u8], at: usize) -> Item
+    ensures result.found ==> at <= result.start && result.start < result.primary_end
+        && result.primary_end <= result.end && result.end <= result.next
+        && result.next <= value.len() && at < result.next && result.quality <= 1000
+    ensures result.found && result.any ==> result.end == result.start + 1 && value[result.start as int] == 42
+        && result.primary_end == result.end
+    ensures result.found && !result.any ==> tag_bytes(value, result.start as int, result.end as int)
+    ensures !result.found ==> result == NO_ITEM
+    ensures at >= value.len() ==> !result.found;
+
+example next_item([101, 110], 0) == Item { found: true, any: false, start: 0, end: 2, primary_end: 2, quality: 1000, next: 2 };
+example next_item([101, 110], 0) != Item { found: true, any: true, start: 0, end: 2, primary_end: 2, quality: 1000, next: 2 };
+example next_item([], 0) == NO_ITEM;
+
+/// `LanguageTag::parse(text)` on the whole of `text`.
+pub fn parse_tag(text: &[u8]) -> Tag
+    ensures result.ok ==> result.start == 0 && result.end == text.len() && 0 < result.primary_end
+        && result.primary_end <= text.len() && tag_bytes(text, 0, text.len() as int)
+    ensures !result.ok ==> result == NO_TAG;
+
+example parse_tag([101, 110, 45, 85, 83]) == Tag { ok: true, start: 0, end: 5, primary_end: 2 };
+example parse_tag([101, 110, 95, 85, 83]) != Tag { ok: true, start: 0, end: 5, primary_end: 2 };
+example parse_tag([101, 110, 45]) == NO_TAG;
+
+/// `text.trim().parse::<LanguageTag>()` (`Language::from_tag`): Unicode white space is
+/// trimmed first, as `str::trim` does on the UTF-8 text.
+pub fn parse_trimmed(text: &[u8]) -> Tag
+    ensures result.ok ==> result.start < result.primary_end && result.primary_end <= result.end
+        && result.end <= text.len() && tag_bytes(text, result.start as int, result.end as int)
+    ensures !result.ok ==> result == NO_TAG;
+
+example parse_trimmed([32, 106, 97, 10]) == Tag { ok: true, start: 1, end: 3, primary_end: 3 };
+example parse_trimmed([32, 106, 95]) != Tag { ok: true, start: 1, end: 3, primary_end: 3 };
+
+/// The span `a[s..e]` equals `lit` ignoring ASCII case, where `lit` is lower case.
+pub spec fn span_eq_ci(a: Seq<u8>, s: int, e: int, lit: Seq<u8>) -> bool {
+    0 <= s && s <= e && e <= a.len() && e - s == lit.len()
+        && (forall |k in 0..lit.len()| lower(a[s + k]) == lit[k])
+}
+
+/// `a[start..end]` equals the lower-case literal `lit` ignoring ASCII case: for such a
+/// literal this is `str::eq_ignore_ascii_case` (the services compare primary subtags
+/// with "en", "niu" and "ja"). An out-of-range span is never equal.
+pub fn eq_ignore_case(a: &[u8], start: usize, end: usize, lit: &[u8]) -> bool
+    ensures result == span_eq_ci(a@, start as int, end as int, lit@);
+
+example eq_ignore_case([69, 110, 45], 0, 2, [101, 110]) == true;
+example eq_ignore_case([69, 110, 45], 0, 3, [101, 110]) != true;
+example eq_ignore_case([69, 110, 45], 0, 3, [101, 110]) == false;

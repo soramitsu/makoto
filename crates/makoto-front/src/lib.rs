@@ -158,10 +158,12 @@ pub struct FnEffects {
 /// Effect facts for Komainu and the Ofuda (ch. 01 §5.2, ch. 05 §6.2 `capabilities`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EffectFacts {
-    /// Every package-defined function, in `Program.fns` order.
+    /// Every package-defined function, in `Program.fns` order. [0.2] A function of a module of
+    /// the carried `std` ([`check_linked_package_with_carried_std`]) is listed only when a
+    /// function outside those modules reaches it by calls (D-207).
     pub per_fn: Vec<FnEffects>,
-    /// The union of the declared effects of every package-defined function (private
-    /// functions and tests included): the effects that occur statically.
+    /// The union of the declared effects of every function in `per_fn` (private functions and
+    /// tests included): the effects that occur statically.
     pub used: Vec<Effect>,
     /// The union of the declared effects of the functions reachable from the entry point.
     pub reachable: Vec<Effect>,
@@ -261,6 +263,27 @@ pub fn check_linked_package_with_origins(
     std_modules: &BTreeSet<String>,
     legacy_modules: &BTreeSet<String>,
 ) -> Result<FrontOutput, Diagnostics> {
+    check_linked_package_with_carried_std(profile, files, options, linked, std_modules, legacy_modules, &BTreeSet::new())
+}
+
+/// [0.2] Like [`check_linked_package_with_origins`], naming the modules of the toolchain `std`
+/// that the driver links as a dependency (`carried`, ch. 05 §11.4). The driver selects one
+/// set of `std` modules for the whole source graph, so a package can link modules that only a
+/// sibling dependency imports. A function of a carried module is charged to the package (the
+/// [`EffectFacts`] `per_fn` and `used` sets, and so Komainu's `E0701`) only when a function
+/// outside the carried modules reaches it by calls (D-207). Every function is still elaborated,
+/// validated and proved. The driver passes an empty set when it checks `std` itself, whose
+/// modules are then the package's own; with an empty set this is
+/// [`check_linked_package_with_origins`].
+pub fn check_linked_package_with_carried_std(
+    profile: LanguageProfile,
+    files: &[(&str, &[u8])],
+    options: &Options,
+    linked: &[String],
+    std_modules: &BTreeSet<String>,
+    legacy_modules: &BTreeSet<String>,
+    carried: &BTreeSet<String>,
+) -> Result<FrontOutput, Diagnostics> {
     let mut diags = Diagnostics::new();
     let loaded = match load::load(files, linked, profile, &mut diags) {
         Some(l) if !diags.has_errors() => l,
@@ -270,7 +293,7 @@ pub fn check_linked_package_with_origins(
     let parts = elaborate(&mut env);
     diags.extend(std::mem::take(&mut env.diags));
     let Some(parts) = parts.filter(|_| !diags.has_errors()) else { return Err(failure(diags)) };
-    let output = assemble(&mut env, &loaded, parts, options);
+    let output = assemble(&mut env, &loaded, parts, options, carried);
     match output {
         Ok(out) => Ok(out),
         Err(d) => {
@@ -692,9 +715,15 @@ pub(crate) fn lower_02(files: &[(&str, &str)]) -> Result<Program, Diagnostics> {
     assemble_program(&mut env, &loaded, parts, &options).map(|(p, _)| p)
 }
 
-fn assemble(env: &mut Env, loaded: &load::Loaded, parts: Parts, options: &Options) -> Result<FrontOutput, Diagnostics> {
+fn assemble(
+    env: &mut Env,
+    loaded: &load::Loaded,
+    parts: Parts,
+    options: &Options,
+    carried: &BTreeSet<String>,
+) -> Result<FrontOutput, Diagnostics> {
     let (program, parts) = assemble_program(env, loaded, parts, options)?;
-    finish(env, loaded, program, parts, options)
+    finish(env, loaded, program, parts, options, carried)
 }
 
 /// What `finish` needs of the elaborated parts after the program is built.
@@ -832,7 +861,14 @@ fn assemble_program(env: &mut Env, loaded: &load::Loaded, parts: Parts, options:
 }
 
 /// Validate the program and collect the facts for the driver.
-fn finish(env: &mut Env, loaded: &load::Loaded, program: Program, parts: Rest, options: &Options) -> Result<FrontOutput, Diagnostics> {
+fn finish(
+    env: &mut Env,
+    loaded: &load::Loaded,
+    program: Program,
+    parts: Rest,
+    options: &Options,
+    carried: &BTreeSet<String>,
+) -> Result<FrontOutput, Diagnostics> {
     let validate = if env.v02() { makoto_validate::validate_02 } else { makoto_validate::validate };
     if let Err(ds) = validate(&program) {
         let mut out = Diagnostics::new();
@@ -869,9 +905,23 @@ fn finish(env: &mut Env, loaded: &load::Loaded, program: Program, parts: Rest, o
 
     // Facts for the driver.
     let first = env::FIRST_USER_FN as usize;
+    // [0.2] A function of the carried `std` is charged only when a function outside it
+    // reaches it by calls (D-207). Calls through closures and function values are direct
+    // calls in Core (D-165), so the call graph is complete.
+    let is_carried = |k: usize| carried.contains(&program.fns[k].name.module);
+    let mut reached = BTreeSet::new();
+    let mut pending: Vec<usize> = (first..first + parts.charged.len()).filter(|&k| !is_carried(k)).collect();
+    while let Some(i) = pending.pop() {
+        if reached.insert(i) {
+            pending.extend(shimenawa::fn_callees(&program.fns[i]));
+        }
+    }
     let mut per_fn = Vec::new();
     let mut used = BTreeSet::new();
     for (k, f) in program.fns.iter().enumerate().skip(first).take(parts.charged.len()) {
+        if is_carried(k) && !reached.contains(&k) {
+            continue;
+        }
         used.extend(f.effects.iter().copied());
         per_fn.push(FnEffects {
             func: FnId(k as u32),

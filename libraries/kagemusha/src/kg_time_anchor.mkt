@@ -1,0 +1,101 @@
+use kg_bytes::put;
+use kg_bytes::put_le16;
+use kg_bytes::put_le64;
+use kg_bytes::zero_at;
+use kg_frame::check_header;
+use kg_frame::SCHEMA_TIME_ANCHOR;
+use kg_keys::signature_canonical;
+use kg_keys::field_canonical;
+
+pub fn transcript(scheme_id: &[u8; 32], wallet_id: &[u8; 32], nonce: &[u8; 32], issuer_time_ms: u64,
+    signer_certificate: &[u8; 32], out: &mut [u8]) -> Option<usize> {
+    if out.len() < 138 {
+        return None;
+    }
+    let a: Option<usize> = put(&mut out, 2, &scheme_id);
+    let b: Option<usize> = put(&mut out, 34, &wallet_id);
+    let c: Option<usize> = put(&mut out, 66, &nonce);
+    let d: Option<usize> = put(&mut out, 106, &signer_certificate);
+    let e: Option<usize> = put_le64(&mut out, 98, issuer_time_ms);
+    let f: Option<usize> = put_le16(&mut out, 0, 1);
+    Some(138)
+}
+
+fn prefixes(out: &mut [u8])
+    requires out.len() >= 251
+    ensures out.len() == old(out).len()
+    ensures layout_ok(out@.subrange(0, 251))
+    ensures forall |k in 0..out.len()| !(k == 40 || k == 41 || k == 42 || k == 45 || k == 78 || k == 111
+        || k == 144 || k == 153 || k == 186) ==> out[k] == old(out)[k]
+{
+    out[40] = 144;
+    out[41] = 1;
+    out[42] = 2;
+    out[45] = 32;
+    out[78] = 32;
+    out[111] = 32;
+    out[144] = 8;
+    out[153] = 32;
+    out[186] = 64;
+}
+
+pub fn write_payload(scheme_id: &[u8; 32], wallet_id: &[u8; 32], nonce: &[u8; 32], issuer_time_ms: u64,
+    signer_certificate: &[u8; 32], signature: &[u8; 64], out: &mut [u8]) -> Option<usize> {
+    if out.len() < 251 {
+        return None;
+    }
+    let a: Option<usize> = put(&mut out, 46, &scheme_id);
+    let b: Option<usize> = put(&mut out, 79, &wallet_id);
+    let c: Option<usize> = put(&mut out, 112, &nonce);
+    let d: Option<usize> = put(&mut out, 154, &signer_certificate);
+    let e: Option<usize> = put(&mut out, 187, &signature);
+    let f: Option<usize> = put_le64(&mut out, 145, issuer_time_ms);
+    let g: Option<usize> = put_le16(&mut out, 43, 1);
+    prefixes(&mut out);
+    Some(251)
+}
+
+fn layout_bytes(input: &[u8]) -> bool
+    requires input.len() == 251
+    ensures result == layout_ok(input@)
+{
+    input[40] == 144 && input[41] == 1 && input[42] == 2 && input[45] == 32 && input[78] == 32
+        && input[111] == 32 && input[144] == 8 && input[153] == 32 && input[186] == 64
+}
+
+pub fn check_frame(input: &[u8], payload_crc: u64) -> u8 {
+    if input.len() == 0 || input.len() > 512 {
+        return FRAME_BOUND;
+    }
+    if input.len() != 251 {
+        return FRAME_NONCANONICAL;
+    }
+    let schema: [u8; 16] = SCHEMA_TIME_ANCHOR;
+    let header: bool = check_header(&input, &schema, payload_crc);
+    if !header {
+        return FRAME_NONCANONICAL;
+    }
+    let layout: bool = layout_bytes(&input);
+    if !layout {
+        return FRAME_NONCANONICAL;
+    }
+    let sig: bool = signature_canonical(&input, 187);
+    if !sig {
+        return FRAME_NONCANONICAL;
+    }
+    if input[43] != 1 || input[44] != 0 {
+        return FRAME_INVALID;
+    }
+    let z1: bool = zero_at(&input, 46, 32);
+    let z2: bool = zero_at(&input, 79, 32);
+    let z3: bool = zero_at(&input, 112, 32);
+    let z4: bool = zero_at(&input, 154, 32);
+    if z1 || z2 || z3 || z4 {
+        return FRAME_INVALID;
+    }
+    let field: bool = field_canonical(&input, 154);
+    if !field {
+        return FRAME_INVALID;
+    }
+    FRAME_OK
+}

@@ -1,0 +1,56 @@
+// Client side: the strict, incremental RFC 9112 response head parser.
+//
+// Same calling convention, limits and field rules as `h1_request`. The status line
+// is `HTTP/1.x SP 3DIGIT SP reason CRLF` with the code in 100..=599; the reason
+// phrase may be empty but the space before it is required. Leading empty lines
+// are not skipped. Interim (1xx) responses are returned like any other head; the
+// caller reads the next head after one.
+
+use h1_head::E_ARGS;
+use h1_head::E_HEAD_TOO_LARGE;
+use h1_head::E_STATUS;
+use h1_head::E_VERSION;
+use h1_head::E_VERSION_UNSUPPORTED;
+use h1_head::HEAD_SLOTS;
+use h1_head::MAX_SCAN;
+use h1_head::SCAN_MORE;
+use h1_head::line_end;
+use h1_head::parse_fields;
+
+/// Parse a response head from the start of `data`. On success
+/// `head = [status, 0, reason_start, reason_end, minor, field_count]` and the fields are
+/// in `fields` as for requests.
+pub fn parse_response_head(
+    data: &[u8],
+    max_head: u32,
+    max_line: u32,
+    max_fields: u32,
+    head: &mut [usize],
+    fields: &mut [usize],
+) -> i64
+    ensures head.len() == old(head).len() && fields.len() == old(fields).len()
+    ensures result <= data.len() && result <= max_head
+    ensures result >= E_ARGS
+    ensures result > 0 ==> head.len() >= 6
+    ensures result > 0 ==> 100 <= head[0] && head[0] <= 599 && head[2] <= head[3]
+        && head[3] + 2 < result && head[4] <= 1
+    ensures result > 0 ==> head[5] <= max_fields && 4 * head[5] <= fields.len();
+
+example parse_response_head(
+    [72, 84, 84, 80, 47, 49, 46, 49, 32, 50, 48, 48, 32, 79, 75, 13, 10, 13, 10],
+    64, 64, 4,
+    [0, 0, 0, 0, 0, 0] => [200, 0, 13, 15, 1, 0],
+    [] => [],
+) == 19;
+example parse_response_head(
+    [72, 84, 84, 80, 47, 49, 46, 49, 32, 50, 48, 48, 13, 10, 13, 10],
+    64, 64, 4,
+    [0, 0, 0, 0, 0, 0] => [0, 0, 0, 0, 0, 0],
+    [] => [],
+) == E_STATUS;
+example parse_response_head(
+    [72, 84, 84, 80, 47, 49, 46, 49, 32, 50, 48, 48, 32, 79, 75, 13, 10, 13, 10],
+    64, 64, 4,
+    [0, 0, 0, 0, 0, 0] => [99, 0, 13, 15, 1, 0],
+    [] => [],
+) != 19;

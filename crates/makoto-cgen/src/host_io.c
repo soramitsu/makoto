@@ -1,6 +1,6 @@
 /* Host operations of checked-native Makoto programs: the handle table, files and
- * directories (fs), arguments and environment (env), clocks and sleeps (time), entropy
- * (rand) and console bytes (io). Each Makoto slice crosses this boundary with its actual
+ * directories (fs), arguments, environment and process attributes (env), clocks and sleeps (time), entropy
+ * (rand), console bytes (io) and stop signals (env). Each Makoto slice crosses this boundary with its actual
  * length, separate from the requested span.
  *
  * Every entry point keeps its row of the host contract table (Kotowari 04 §9.12): it
@@ -16,6 +16,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,7 +25,10 @@
 #include <time.h>
 #include <unistd.h>
 #if MK_EPOLL
+#include <sys/prctl.h>
 #include <sys/random.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
 #endif
 #ifdef MK_OPENSSL
 #include <openssl/crypto.h>
@@ -303,30 +307,301 @@ int64_t mk_os_env_get(const uint8_t *name, uint64_t name_len, uint8_t *out, uint
     return -ENOENT;
 }
 
+/* --- Process attributes (env, D-206) ---------------------------------------------------
+ *
+ * What a private Linux service does before it reads keys: no core dump (RLIMIT_CORE soft
+ * and hard limits 0) and not dumpable, which also stops a ptrace attach by another process
+ * of the same user. Each setting is read back, so success means the kernel holds both.
+ * Both are process-wide, never raised again by this runtime, and kept by every thread and
+ * task. A second call is harmless. Elsewhere nothing changes and the result is -ENOTSUP:
+ * whether to run unprotected is the caller's decision.
+ * Contract: result = 0. */
+int64_t mk_os_harden_process(void) {
+#if MK_EPOLL
+    const struct rlimit zero = {0, 0};
+    struct rlimit now;
+    if (setrlimit(RLIMIT_CORE, &zero) != 0) return mk_err(errno);
+    if (getrlimit(RLIMIT_CORE, &now) != 0) return mk_err(errno);
+    if (now.rlim_cur != 0 || now.rlim_max != 0) return -EPERM;
+    if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0) return mk_err(errno);
+    int dumpable = prctl(PR_GET_DUMPABLE, 0, 0, 0, 0);
+    if (dumpable < 0) return mk_err(errno);
+    return dumpable == 0 ? 0 : -EPERM;
+#else
+    return -ENOTSUP;
+#endif
+}
+
+/* --- Stop signals (env, D-215) ----------------------------------------------------------
+ * The first os_signal_wait installs one handler for SIGINT, SIGQUIT and SIGTERM, kept for
+ * the rest of the process. The handler only writes the signal's number as one byte to a
+ * non-blocking pipe, with write(2), which is async-signal-safe, and restores errno. A
+ * waiter reads the next byte, so each delivered signal is reported once, to one waiter,
+ * in arrival order. A signal that arrives while the same signal is still pending merges
+ * with it (POSIX), and a full pipe (thousands of unread signals) drops the newest. Before
+ * the first call these signals keep their action; afterwards they no longer end the
+ * process, so a program that calls this keeps waiting for as long as it should stop on
+ * request. SA_RESTART restarts interrupted system calls; the runtime's own waits treat
+ * EINTR as a spurious wake-up. */
+static const int stop_signals[3] = {SIGINT, SIGQUIT, SIGTERM};
+static int stop_pipe[2] = {-1, -1};
+static int stop_error;
+static pthread_once_t stop_once = PTHREAD_ONCE_INIT;
+
+static void stop_handler(int sig) {
+    int saved = errno;
+    unsigned char b = (unsigned char)sig;
+    ssize_t r = write(stop_pipe[1], &b, 1);
+    (void)r;
+    errno = saved;
+}
+
+static void stop_install(void) {
+    int p[2];
+#if MK_EPOLL
+    if (pipe2(p, O_CLOEXEC | O_NONBLOCK) != 0) {
+        stop_error = errno;
+        return;
+    }
+#else
+    if (pipe(p) != 0) {
+        stop_error = errno;
+        return;
+    }
+    for (int i = 0; i < 2; ++i) {
+        int fl = fcntl(p[i], F_GETFL);
+        if (fl < 0 || fcntl(p[i], F_SETFL, fl | O_NONBLOCK) != 0 || fcntl(p[i], F_SETFD, FD_CLOEXEC) != 0) {
+            stop_error = errno;
+            close(p[0]);
+            close(p[1]);
+            return;
+        }
+    }
+#endif
+    stop_pipe[0] = p[0];
+    stop_pipe[1] = p[1];
+    struct sigaction sa, old[3];
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = stop_handler;
+    sa.sa_flags = SA_RESTART;
+    sigemptyset(&sa.sa_mask);
+    for (int i = 0; i < 3; ++i) (void)sigaddset(&sa.sa_mask, stop_signals[i]);
+    for (int i = 0; i < 3; ++i) {
+        if (sigaction(stop_signals[i], &sa, &old[i]) != 0) {
+            stop_error = errno;
+            while (i--) (void)sigaction(stop_signals[i], &old[i], NULL);
+            return;
+        }
+    }
+    /* A mask inherited across exec could block them in every thread: unblock them here. */
+    (void)pthread_sigmask(SIG_UNBLOCK, &sa.sa_mask, NULL);
+}
+
+/* Contract: result in {2, 3, 15}. `ms` is at most INT_MAX; 0 reports a signal already
+ * received and otherwise returns -ETIMEDOUT at once. */
+int64_t mk_os_signal_wait(uint32_t ms) {
+    if (ms > INT_MAX) return -EINVAL;
+    int64_t err = mk_rt_check_cancel();
+    if (err) return err;
+    (void)pthread_once(&stop_once, stop_install);
+    if (stop_error) return mk_err(stop_error);
+    uint64_t deadline = mk_rt_now_ms() + ms;
+    /* Each waiter waits on its own descriptor of the pipe: a reactor keys registrations on
+     * the descriptor, so two waiters on one worker must not share one. */
+    int fd = fcntl(stop_pipe[0], F_DUPFD_CLOEXEC, 0);
+    if (fd < 0) return mk_err(errno);
+    for (;;) {
+        unsigned char b;
+        ssize_t got = read(fd, &b, 1);
+        if (got == 1) {
+            err = b == SIGINT || b == SIGQUIT || b == SIGTERM ? (int64_t)b : -EIO;
+            break;
+        }
+        if (got < 0 && errno == EINTR) continue;
+        if (got == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) {
+            err = got == 0 ? -EIO : mk_err(errno);
+            break;
+        }
+        if (ms == 0) {
+            err = -ETIMEDOUT;
+            break;
+        }
+        int w = mk_rt_wait_fd(NULL, fd, MK_WAIT_READ, deadline);
+        if (w) {
+            err = w;
+            break;
+        }
+    }
+    close(fd);
+    return err;
+}
+
 /* --- Files and directories (fs) -------------------------------------------------------- */
 
 struct open_job { const char *path; uint8_t mode; int64_t result; };
+
+/* Modes 6 and 7 take "/" or "/c1/.../ck" only: absolute, every component nonempty and
+ * neither "." nor "..", no trailing slash. With no link followed either, the opened object
+ * is the one the path names lexically. */
+static bool canonical_absolute(const char *p) {
+    if (p[0] != '/') return false;
+    if (!p[1]) return true;
+    for (const char *c = p + 1;;) {
+        const char *slash = strchr(c, '/');
+        size_t n = slash ? (size_t)(slash - c) : strlen(c);
+        if (n == 0 || (n == 1 && c[0] == '.') || (n == 2 && c[0] == '.' && c[1] == '.')) return false;
+        if (!slash) return true;
+        c = slash + 1;
+    }
+}
+
+/* Each intermediate directory of the walk: a directory, never through a link, opened for
+ * search only (O_PATH on Linux, O_SEARCH on macOS), so search permission suffices, as for
+ * an ordinary path lookup. With O_PATH, O_NOFOLLOW opens a link itself; O_DIRECTORY then
+ * refuses it (ENOTDIR). */
+#if defined(O_PATH)
+#define WALK_FLAGS (O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+#elif defined(O_SEARCH)
+#define WALK_FLAGS (O_SEARCH | O_NOFOLLOW | O_CLOEXEC)
+#else
+#define WALK_FLAGS (O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+#endif
+
+static int open_at(int dir, const char *name, int flags) {
+    int fd;
+    do { fd = openat(dir, name, flags); } while (fd < 0 && errno == EINTR);
+    return fd;
+}
+
+/* After a failed O_NOFOLLOW openat of `name` in `dir`: -ELOOP when `name` is a symbolic
+ * link (systems report ELOOP or ENOTDIR for one, depending on the other flags), else the
+ * error itself. */
+static int64_t walk_error(int dir, const char *name, int e) {
+    struct stat st;
+    if (fstatat(dir, name, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(st.st_mode)) return -ELOOP;
+    return mk_err(e);
+}
+
+/* Open a canonical absolute path from "/" one component at a time, each relative to the
+ * descriptor of its parent, which stays open until the child is open, so no component can
+ * be replaced by a link between two steps. Intermediate components use WALK_FLAGS, the last
+ * one `flags` (which hold O_NOFOLLOW). A descriptor, or a negative status. */
+static int64_t open_walk(const char *path, int flags) {
+    char buf[PATH_MAX];
+    size_t len = strlen(path);
+    if (len >= sizeof buf) return -ENAMETOOLONG;
+    memcpy(buf, path, len + 1);
+    if (!buf[1]) {
+        int fd = open_at(AT_FDCWD, "/", flags);
+        return fd < 0 ? mk_err(errno) : fd;
+    }
+    int dir = open_at(AT_FDCWD, "/", WALK_FLAGS);
+    if (dir < 0) return mk_err(errno);
+    for (char *c = buf + 1;;) {
+        char *slash = strchr(c, '/');
+        if (slash) *slash = 0;
+        int fd = open_at(dir, c, slash ? WALK_FLAGS : flags);
+        int64_t err = fd < 0 ? walk_error(dir, c, errno) : 0;
+        close(dir);
+        if (err) return err;
+        if (!slash) return fd;
+        /* O_DIRECTORY | O_NOFOLLOW already refuse a link; check what was opened anyway. */
+        struct stat st;
+        if (fstat(fd, &st) != 0) err = mk_err(errno);
+        else if (S_ISLNK(st.st_mode)) err = -ELOOP;
+        else if (!S_ISDIR(st.st_mode)) err = -ENOTDIR;
+        if (err) {
+            close(fd);
+            return err;
+        }
+        dir = fd;
+        c = slash + 1;
+    }
+}
+
+#if MK_EPOLL
+/* openat2(2) (Linux 5.6) resolves the whole path with RESOLVE_NO_SYMLINKS. The layout is
+ * the kernel's struct open_how; the system call number is the same on x86-64 and arm64. */
+#ifndef SYS_openat2
+#define SYS_openat2 437
+#endif
+struct mk_open_how { uint64_t flags, mode, resolve; };
+#define MK_RESOLVE_NO_SYMLINKS UINT64_C(0x04)
+
+static int64_t open_no_links(const char *path, int flags) {
+    struct mk_open_how how = {(uint64_t)(unsigned)flags, 0, MK_RESOLVE_NO_SYMLINKS};
+    long fd;
+    do { fd = syscall(SYS_openat2, AT_FDCWD, path, &how, sizeof how); } while (fd < 0 && errno == EINTR);
+    if (fd >= 0) return fd;
+    /* An older kernel, or a seccomp filter written before openat2, which reports EPERM. */
+    if (errno != ENOSYS && errno != EPERM) return mk_err(errno);
+    return open_walk(path, flags);
+}
+#else
+static int64_t open_no_links(const char *path, int flags) { return open_walk(path, flags); }
+#endif
+
+int64_t mk_path_parent(char *path, const char **name, struct stat *st) {
+    if (!canonical_absolute(path) || !path[1]) return -EINVAL;
+    char *last = strrchr(path, '/');
+    *name = last + 1;
+    int64_t dir;
+    if (last == path) {
+        int fd = open_at(AT_FDCWD, "/", WALK_FLAGS);
+        dir = fd < 0 ? mk_err(errno) : fd;
+    } else {
+        *last = 0;
+        dir = open_no_links(path, WALK_FLAGS);
+        *last = '/';
+    }
+    if (dir < 0) return dir;
+    int fd = (int)dir, rc;
+    struct stat parent;
+    int64_t err = 0;
+    if (fstat(fd, &parent) != 0) err = mk_err(errno);
+    else if (!S_ISDIR(parent.st_mode)) err = -ENOTDIR;
+    else {
+        do { rc = fstatat(fd, *name, st, AT_SYMLINK_NOFOLLOW); } while (rc != 0 && errno == EINTR);
+        if (rc != 0) err = mk_err(errno);
+        else if (S_ISLNK(st->st_mode)) err = -ELOOP;
+    }
+    if (err) {
+        close(fd);
+        return err;
+    }
+    return fd;
+}
 
 static void open_run(void *arg) {
     struct open_job *j = arg;
     int flags = O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK;
     switch (j->mode) {
         case 0:
-        case 4: flags |= O_RDONLY; break;
+        case 4:
+        case 6: flags |= O_RDONLY; break;
         case 1: flags |= O_WRONLY | O_CREAT | O_EXCL; break;
         case 5: flags |= O_RDWR | O_CREAT | O_EXCL; break;
-        case 2: flags |= O_RDONLY | O_DIRECTORY; break;
+        case 2:
+        case 7: flags |= O_RDONLY | O_DIRECTORY; break;
         default: flags |= O_RDWR | O_CREAT; break; /* 3: lock file */
     }
-    int fd = open(j->path, flags, 0600);
-    if (fd < 0) {
+    int fd;
+    if (j->mode >= 6) {
+        int64_t r = open_no_links(j->path, flags);
+        if (r < 0) {
+            j->result = r;
+            return;
+        }
+        fd = (int)r;
+    } else if ((fd = open(j->path, flags, 0600)) < 0) {
         j->result = mk_err(errno);
         return;
     }
     struct stat st;
     int64_t err = 0;
+    bool directory = j->mode == 2 || j->mode == 7;
     if (fstat(fd, &st) < 0) err = mk_err(errno);
-    else if (j->mode != 2 && !S_ISREG(st.st_mode)) err = -EINVAL;
+    else if (!directory && !S_ISREG(st.st_mode)) err = -EINVAL; /* O_DIRECTORY checks 2, 7 */
     else if (j->mode == 4 && (st.st_uid != geteuid() || (st.st_mode & 0077))) err = -EACCES;
     else if (j->mode == 3 && flock(fd, LOCK_EX | LOCK_NB)) err = mk_err(errno);
     if (err) close(fd);
@@ -334,18 +609,19 @@ static void open_run(void *arg) {
 }
 
 /* Modes: 0 read, 1 create for writing, 2 directory, 3 lock file (created, exclusively
- * locked), 4 read an owner-only file, 5 create for reading and writing.
+ * locked), 4 read an owner-only file, 5 create for reading and writing, and (D-206) 6 read
+ * and 7 directory by a canonical absolute path with no link in any component (-ELOOP).
  * Contract: result >= 1. */
 int64_t mk_os_open(const uint8_t *path, uint64_t cap, uint64_t n, uint8_t mode) {
     char p[PATH_MAX];
     int64_t err = mk_string_arg(path, cap, n, p, sizeof p);
     if (err) return err;
-    if (mode > 5) return -EINVAL;
+    if (mode > 7 || (mode >= 6 && !canonical_absolute(p))) return -EINVAL;
     if ((err = mk_rt_check_cancel())) return err;
     struct open_job j = {p, mode, 0};
     mk_rt_offload(open_run, &j);
     if (j.result < 0) return j.result;
-    mk_kind kind = mode == 2 ? MK_DIR : mode == 3 ? MK_LOCK : MK_FILE;
+    mk_kind kind = mode == 2 || mode == 7 ? MK_DIR : mode == 3 ? MK_LOCK : MK_FILE;
     return mk_handle_save((int)j.result, kind, 0);
 }
 
@@ -545,6 +821,64 @@ int64_t mk_os_file_snapshot(int64_t h, uint8_t *out, uint64_t cap) {
     for (unsigned i = 0; i < 8; ++i)
         for (unsigned j = 0; j < 8; ++j) out[8 * i + j] = (uint8_t)(words[i] >> (8 * j));
     return 64;
+}
+
+/* Type, permission bits and owner of a file, directory or lock handle (D-206): eight
+ * little-endian words (st_mode with its type and twelve permission bits, owner uid, owner
+ * gid, the process's effective uid and gid at the call, device, inode, links). Device,
+ * inode and links are encoded as os_file_snapshot encodes them, so the two compare.
+ * Contract: result = 64; window [0, 64). */
+static int64_t stat_words(const struct stat *st, uint8_t *out) {
+    const uint64_t words[8] = {
+        (uint64_t)st->st_mode, (uint64_t)st->st_uid, (uint64_t)st->st_gid,
+        (uint64_t)geteuid(), (uint64_t)getegid(),
+        (uint64_t)st->st_dev, (uint64_t)st->st_ino, (uint64_t)st->st_nlink
+    };
+    for (unsigned i = 0; i < 8; ++i)
+        for (unsigned j = 0; j < 8; ++j) out[8 * i + j] = (uint8_t)(words[i] >> (8 * j));
+    return 64;
+}
+
+int64_t mk_os_file_stat(int64_t h, uint8_t *out, uint64_t cap) {
+    if (cap < 64) return -ENOBUFS;
+    int64_t err;
+    mk_entry *e = mk_handle_acquire(h, MK_KIND(MK_FILE) | MK_KIND(MK_DIR) | MK_KIND(MK_LOCK), &err);
+    if (!e) return err;
+    struct stat st;
+    int rc;
+    do { rc = fstat(e->fd, &st); } while (rc < 0 && errno == EINTR);
+    int saved = errno;
+    mk_handle_release(e);
+    if (rc < 0) return mk_err(saved);
+    return stat_words(&st, out);
+}
+
+struct path_stat_job { char *path; struct stat st; int64_t result; };
+
+static void path_stat_run(void *arg) {
+    struct path_stat_job *j = arg;
+    const char *name;
+    int64_t dir = mk_path_parent(j->path, &name, &j->st);
+    if (dir >= 0) close((int)dir);
+    j->result = dir < 0 ? dir : 0;
+}
+
+/* The object a canonical absolute path names, with no link in any component, the last
+ * included (-ELOOP), described as os_file_stat describes a handle (D-214): a socket, which
+ * cannot be opened, can be checked before and after a connection. -EINVAL for any other
+ * path. Contract: result = 64; window [0, 64). */
+int64_t mk_os_path_stat(const uint8_t *path, uint64_t cap, uint64_t n, uint8_t *out, uint64_t out_cap) {
+    if (out_cap < 64) return -ENOBUFS;
+    char p[PATH_MAX];
+    int64_t err = mk_string_arg(path, cap, n, p, sizeof p);
+    if (err) return err;
+    if (!canonical_absolute(p) || !p[1]) return -EINVAL;
+    if ((err = mk_rt_check_cancel())) return err;
+    struct path_stat_job j;
+    memset(&j, 0, sizeof j);
+    j.path = p;
+    mk_rt_offload(path_stat_run, &j);
+    return j.result < 0 ? j.result : stat_words(&j.st, out);
 }
 
 /* --- Clocks and sleeps (time) ---------------------------------------------------------- */

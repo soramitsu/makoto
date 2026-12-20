@@ -1,0 +1,85 @@
+// Throughput of AES-256-GCM over 64 KiB chunks. Reads from standard input the number
+// of chunks per run (one byte), the number of runs (one byte) and, optionally, a mode
+// byte: 0 or absent times seal_into then open_into, 1 seal_into only, 2 open_into only
+// (after one untimed seal). Prints the elapsed wall milliseconds of each part of each
+// run. bench/cpu.py runs it per mode and reports CPU time instead, which is what to
+// compare on a loaded machine. Exit status 4 means an open failed to authenticate.
+
+fn chunk(n: usize) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut v: Vec<u8> = vec_new();
+    let reserved = vec_try_reserve(&mut v, n);
+    if !reserved {
+        return None;
+    }
+    let mut i: usize = 0;
+    while i < n && v.len() < vec_capacity(&v)
+        decreases n - i
+    {
+        vec_push(&mut v, (i % 251) as u8);
+        i += 1;
+    }
+    Some(v)
+}
+
+fn main() -> u8
+    uses io, alloc, time
+{
+    let chunks = match read_byte() { Some(b) => b as u64, None => { return 1; } };
+    let runs = match read_byte() { Some(b) => b as u64, None => { return 1; } };
+    let mode = match read_byte() { Some(b) => b, None => 0u8 };
+    let key = [7u8; 32];
+    let mut nonce = [9u8; 12];
+    let aad = [1u8; 64];
+    let plain = match chunk(65536) { Some(v) => v, None => { return 2; } };
+    let mut sealed = match chunk(65552) { Some(v) => v, None => { return 2; } };
+    let mut opened = match chunk(65536) { Some(v) => v, None => { return 2; } };
+    let mut failed = false;
+    if mode == 2 {
+        let first = aes_gcm::seal_into(&key, &nonce, &aad, &plain, &mut sealed, 0);
+        match first {
+            Ok(m) => {}
+            Err(e) => {
+                return 3;
+            }
+        }
+    }
+    let mut run: u64 = 0;
+    while run < runs decreases runs - run {
+        let start = os_steady_ms();
+        let mut i: u64 = 0;
+        if mode != 2 {
+            while i < chunks decreases chunks - i {
+                nonce[0] = i as% u8;
+                let r = aes_gcm::seal_into(&key, &nonce, &aad, &plain, &mut sealed, 0);
+                i += 1;
+            }
+        }
+        let middle = os_steady_ms();
+        if mode != 1 {
+            i = 0;
+            while i < chunks decreases chunks - i {
+                let r = aes_gcm::open_into(&key, &nonce, &aad, &sealed, &mut opened, 0);
+                match r {
+                    Ok(m) => {}
+                    Err(e) => {
+                        failed = true;
+                    }
+                }
+                i += 1;
+            }
+        }
+        let end = os_steady_ms();
+        print_str("seal_ms ");
+        print_int(middle -% start);
+        print_str(" open_ms ");
+        print_int(end -% middle);
+        println();
+        run += 1;
+    }
+    if failed {
+        return 4;
+    }
+    0
+}

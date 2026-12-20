@@ -1,0 +1,890 @@
+// Strict PEM and DER key structures: bodies. Contracts are in pem.spec.mkt.
+
+const BEGIN: [u8; 11] = b"-----BEGIN ";
+const END: [u8; 9] = b"-----END ";
+const DASHES: [u8; 5] = b"-----";
+
+/// The outcome of checking a PEM body: the number of base64 characters (padding
+/// included) and of padding characters.
+#[derive(Copy)]
+struct Body {
+    ok: bool,
+    error: Error,
+    chars: usize,
+    pad: usize,
+}
+
+/// Where a SEC1 `ECPrivateKey` keeps its scalar (`scalar_len` bytes, 24 to 32) and
+/// its optional public point.
+#[derive(Copy)]
+struct EcKey {
+    ok: bool,
+    error: Error,
+    scalar: usize,
+    scalar_len: usize,
+    public: usize,
+    has_public: bool,
+}
+
+/// An RFC 7468 label character: printable ASCII other than `-`.
+fn is_labelchar(b: u8) -> bool {
+    b >= 33 && b <= 126 && b != 45
+}
+
+/// An RFC 7468 label of 1 to 64 bytes: label characters, with single `-` or space
+/// separators between them.
+fn label_ok(l: &[u8]) -> bool
+    ensures result ==> l.len() >= 1 && l.len() <= 64
+{
+    if l.len() < 1 || l.len() > 64 {
+        return false;
+    }
+    if !is_labelchar(l[0]) || !is_labelchar(l[l.len() - 1]) {
+        return false;
+    }
+    let mut i: usize = 1;
+    while i < l.len()
+        invariant 1 <= i && i <= l.len()
+        decreases l.len() - i
+    {
+        if !is_labelchar(l[i]) {
+            if l[i] != 45 && l[i] != 32 {
+                return false;
+            }
+            if !is_labelchar(l[i - 1]) {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+/// `t[at..at + p.len()]` equals `p`.
+fn match_at(t: &[u8], at: usize, p: &[u8]) -> bool
+    ensures result ==> at <= t.len() && p.len() <= t.len() - at
+    ensures result ==> same_at(t, at as int, p, p.len() as int)
+{
+    if at > t.len() || p.len() > t.len() - at {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < p.len()
+        invariant i <= p.len() && p.len() <= t.len() - at
+        invariant forall |j in 0..i| t[at + j] == p[j]
+        decreases p.len() - i
+    {
+        if t[at + i] != p[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// `d` begins with `p`.
+fn prefix(d: &[u8], p: &[u8]) -> bool
+    ensures result == starts(d, p)
+{
+    if p.len() > d.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < p.len()
+        invariant i <= p.len() && p.len() <= d.len()
+        invariant forall |j in 0..i| d[j] == p[j]
+        decreases p.len() - i
+    {
+        if d[i] != p[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Copies `src[at..at + n]` to `dst[0..n]`.
+fn copy(src: &[u8], at: usize, dst: &mut [u8], n: usize)
+    requires at <= src.len() && n <= src.len() - at && n <= dst.len()
+    ensures forall |i in 0..n| dst[i] == src[at + i]
+    ensures forall |i in n..dst.len()| dst[i] == old(dst)[i]
+{
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n <= dst.len() && n <= src.len() - at
+        invariant forall |j in 0..i| dst[j] == src[at + j]
+        invariant forall |j in n..dst.len()| dst[j] == old(dst)[j]
+        decreases n - i
+    {
+        dst[i] = src[at + i];
+        i += 1;
+    }
+}
+
+/// All ones when `lo <= x <= hi`, zero otherwise, for `x`, `lo`, `hi` below 2^63.
+/// No branch: a wrapped difference has its top bit set exactly when it is negative.
+fn in_range(x: u64, lo: u64, hi: u64) -> u64 {
+    let outside: u64 = ((x -% lo) | (hi -% x)) >> 63;
+    outside -% 1
+}
+
+/// The value of a base64 character, 64 for any other byte. Branch-free (key text
+/// is secret): each character class gives an all-ones or all-zeros mask, and the
+/// value is the OR of the masked candidates. Callers test `>= 64` for "not base64".
+fn b64_value(c: u8) -> u64 {
+    let x: u64 = c as u64;
+    let upper: u64 = in_range(x, 65, 90);
+    let lower: u64 = in_range(x, 97, 122);
+    let digit: u64 = in_range(x, 48, 57);
+    let plus: u64 = in_range(x, 43, 43);
+    let slash: u64 = in_range(x, 47, 47);
+    let valid: u64 = upper | lower | digit | plus | slash;
+    (upper & (x -% 65)) | (lower & (x -% 71)) | (digit & (x + 4)) | (plus & 62) | (slash & 63) | (!valid & 64)
+}
+
+/// The base64 character of the sextet `v`. Branch-free (the DER may be a private
+/// key): the offset from `v` is built from masks for `v >= 26`, `>= 52`, `>= 62` and
+/// `>= 63`: +65, +71, -4, then 43 and 47 for 62 and 63.
+fn b64_char(v: u64) -> u8
+    requires v <= 63
+{
+    let ge26: u64 = 0 -% ((25 -% v) >> 63);
+    let ge52: u64 = 0 -% ((51 -% v) >> 63);
+    let ge62: u64 = 0 -% ((61 -% v) >> 63);
+    let ge63: u64 = 0 -% ((62 -% v) >> 63);
+    let up: u64 = ((v + 65) +% (ge26 & 6)) +% (ge63 & 3);
+    let c: u64 = (up -% (ge52 & 75)) -% (ge62 & 15);
+    c as% u8
+}
+
+/// The sextet of base64 character `ci` of the body `t[b..f]` (64 per line), 0 for
+/// padding or a position outside the body; 64 or more for a byte that is not base64.
+fn sextet(t: &[u8], b: usize, f: usize, ci: usize) -> u64
+    requires b <= f && f <= t.len() && ci <= f - b
+{
+    let room: usize = f - b - ci;
+    if ci / 64 >= room {
+        return 0;
+    }
+    let pos: usize = b + ci + ci / 64;
+    b64_value(t[pos])
+}
+
+/// Checks the base64 lines of the body `t[b..f]`.
+fn body(t: &[u8], b: usize, f: usize) -> Body
+    requires b <= f && f <= t.len()
+    ensures result.ok ==> result.chars <= f - b && result.chars % 4 == 0 && result.chars >= 4
+        && result.pad <= 2
+{
+    let blen: usize = f - b;
+    if blen < 5 || t[f - 1] != 10 {
+        return Body { ok: false, error: Error::Line, chars: 0, pad: 0 };
+    }
+    let mut o: usize = 0;
+    let mut chars: usize = 0;
+    let mut col: usize = 0;
+    let mut pad: usize = 0;
+    while o < blen
+        invariant o <= blen && chars <= o && col <= 64 && pad <= 2 && b + blen == f && f <= t.len()
+        decreases blen - o
+    {
+        let c: u8 = t[b + o];
+        if c == 10 {
+            if col == 0 {
+                return Body { ok: false, error: Error::Line, chars: 0, pad: 0 };
+            }
+            if o + 1 != blen && col != 64 {
+                return Body { ok: false, error: Error::Line, chars: 0, pad: 0 };
+            }
+            col = 0;
+        } else {
+            if col == 64 {
+                return Body { ok: false, error: Error::Line, chars: 0, pad: 0 };
+            }
+            if c == 61 {
+                if pad == 2 {
+                    return Body { ok: false, error: Error::Base64, chars: 0, pad: 0 };
+                }
+                pad += 1;
+            } else {
+                if pad > 0 {
+                    return Body { ok: false, error: Error::Base64, chars: 0, pad: 0 };
+                }
+                if b64_value(c) >= 64 {
+                    if c == 13 {
+                        return Body { ok: false, error: Error::Line, chars: 0, pad: 0 };
+                    }
+                    return Body { ok: false, error: Error::Base64, chars: 0, pad: 0 };
+                }
+            }
+            chars += 1;
+            col += 1;
+        }
+        o += 1;
+    }
+    if chars % 4 != 0 || chars < 4 {
+        return Body { ok: false, error: Error::Base64, chars: 0, pad: 0 };
+    }
+    // Canonical encoding: the unused low bits of the last data character are zero.
+    if pad == 1 && sextet(&t, b, f, chars - 2) % 4 != 0 {
+        return Body { ok: false, error: Error::Canonical, chars: 0, pad: 0 };
+    }
+    if pad == 2 && sextet(&t, b, f, chars - 3) % 16 != 0 {
+        return Body { ok: false, error: Error::Canonical, chars: 0, pad: 0 };
+    }
+    Body { ok: true, error: Error::Line, chars: chars, pad: pad }
+}
+
+/// Decodes the checked body `t[b..f]` of `chars` base64 characters into `out[0..n]`.
+fn write_body(t: &[u8], b: usize, f: usize, chars: usize, out: &mut [u8], n: usize)
+    requires b <= f && f <= t.len() && chars <= f - b && n <= out.len()
+    ensures forall |i in n..out.len()| out[i] == old(out)[i]
+{
+    let quads: usize = chars / 4;
+    let mut q: usize = 0;
+    while q < quads
+        invariant q <= quads && quads * 4 <= chars && chars <= f - b && n <= out.len()
+        invariant forall |i in n..out.len()| out[i] == old(out)[i]
+        decreases quads - q
+    {
+        let v0: u64 = sextet(&t, b, f, 4 * q) % 64;
+        let v1: u64 = sextet(&t, b, f, 4 * q + 1) % 64;
+        let v2: u64 = sextet(&t, b, f, 4 * q + 2) % 64;
+        let v3: u64 = sextet(&t, b, f, 4 * q + 3) % 64;
+        if 3 * q < n {
+            out[3 * q] = (v0 * 4 + v1 / 16) as u8;
+        }
+        if 3 * q + 1 < n {
+            out[3 * q + 1] = ((v1 % 16) * 16 + v2 / 4) as u8;
+        }
+        if 3 * q + 2 < n {
+            out[3 * q + 2] = ((v2 % 4) * 64 + v3) as u8;
+        }
+        q += 1;
+    }
+}
+
+/// The outcome of `decode_into` and `encode_into`.
+#[derive(Copy)]
+struct Done {
+    ok: bool,
+    error: Error,
+    n: usize,
+}
+
+fn fail(e: Error) -> Done
+    ensures !result.ok
+{
+    Done { ok: false, error: e, n: 0 }
+}
+
+fn decode_into(text: &[u8], label: &[u8], out: &mut [u8]) -> Done
+    ensures result.ok ==> 1 <= result.n && result.n <= out.len() && result.n <= text.len()
+    ensures result.ok ==> forall |i in result.n..out.len()| out[i] == old(out)[i]
+    ensures !result.ok ==> forall |i in 0..out.len()| out[i] == old(out)[i]
+    ensures text.len() < 37 + 2 * label.len() ==> !result.ok
+{
+    if !label_ok(&label) {
+        return fail(Error::Label);
+    }
+    let l: usize = label.len();
+    if text.len() < 37 + 2 * l {
+        return fail(Error::Framing);
+    }
+    if !match_at(&text, 0, &BEGIN) {
+        return fail(Error::Framing);
+    }
+    if !match_at(&text, 11, &label) {
+        return fail(Error::Label);
+    }
+    if !match_at(&text, 11 + l, &DASHES) {
+        return fail(Error::Framing);
+    }
+    if text[16 + l] != 10 {
+        return fail(Error::Framing);
+    }
+    let f: usize = text.len() - (15 + l);
+    if !match_at(&text, f, &END) {
+        return fail(Error::Framing);
+    }
+    if !match_at(&text, f + 9, &label) {
+        return fail(Error::Label);
+    }
+    if !match_at(&text, f + 9 + l, &DASHES) {
+        return fail(Error::Framing);
+    }
+    if text[text.len() - 1] != 10 {
+        return fail(Error::Framing);
+    }
+    let bd: Body = body(&text, 17 + l, f);
+    if !bd.ok {
+        return fail(bd.error);
+    }
+    let n: usize = bd.chars / 4 * 3 - bd.pad;
+    if n > out.len() {
+        return fail(Error::Buffer);
+    }
+    write_body(&text, 17 + l, f, bd.chars, &mut out, n);
+    Done { ok: true, error: Error::Line, n: n }
+}
+
+pub fn decode(text: &[u8], label: &[u8], out: &mut [u8]) -> Result<usize, Error> {
+    let d: Done = decode_into(&text, &label, &mut out);
+    if !d.ok {
+        return Err(d.error);
+    }
+    Ok(d.n)
+}
+
+pub fn encoded_len(label_len: usize, der_len: usize) -> usize {
+    if label_len < 1 || label_len > 64 || der_len < 1 || der_len > 16777216 {
+        return 0;
+    }
+    let c: usize = 4 * ((der_len + 2) / 3);
+    32 + 2 * label_len + c + (c + 63) / 64
+}
+
+/// Writes `x` at `out[p]` when `p < n`; the next position.
+fn put(out: &mut [u8], p: usize, n: usize, x: u8) -> usize
+    requires p <= n && n <= out.len()
+    ensures result <= n && result >= p
+    ensures forall |i in n..out.len()| out[i] == old(out)[i]
+{
+    if p < n {
+        out[p] = x;
+        return p + 1;
+    }
+    p
+}
+
+/// Writes `src` from `out[p]` on, within `out[0..n]`.
+fn put_bytes(out: &mut [u8], p: usize, n: usize, src: &[u8]) -> usize
+    requires p <= n && n <= out.len()
+    ensures result <= n && result >= p
+    ensures forall |i in n..out.len()| out[i] == old(out)[i]
+{
+    let mut at: usize = p;
+    let mut i: usize = 0;
+    while i < src.len()
+        invariant i <= src.len() && p <= at && at <= n && n <= out.len()
+        invariant forall |j in n..out.len()| out[j] == old(out)[j]
+        decreases src.len() - i
+    {
+        at = put(&mut out, at, n, src[i]);
+        i += 1;
+    }
+    at
+}
+
+/// Writes base64 character number `ci` and, after every 64th, a line end.
+fn put_b64(out: &mut [u8], p: usize, n: usize, ci: usize, x: u8) -> usize
+    requires p <= n && n <= out.len()
+    ensures result <= n && result >= p
+    ensures forall |i in n..out.len()| out[i] == old(out)[i]
+{
+    let at: usize = put(&mut out, p, n, x);
+    if ci % 64 == 63 {
+        return put(&mut out, at, n, 10);
+    }
+    at
+}
+
+/// Writes the four base64 characters of group `g` of `der` (padding included).
+fn put_group(out: &mut [u8], p: usize, n: usize, der: &[u8], g: usize) -> usize
+    requires p <= n && n <= out.len() && der.len() <= 16777216 && g < (der.len() + 2) / 3
+    ensures result <= n && result >= p
+    ensures forall |i in n..out.len()| out[i] == old(out)[i]
+{
+    let len: usize = der.len();
+    let i0: usize = 3 * g;
+    let b0: u64 = byte_or_zero(&der, i0);
+    let b1: u64 = byte_or_zero(&der, i0 + 1);
+    let b2: u64 = byte_or_zero(&der, i0 + 2);
+    let c0: u8 = b64_char(b0 / 4);
+    let c1: u8 = b64_char((b0 % 4) * 16 + b1 / 16);
+    let mut c2: u8 = 61;
+    if i0 + 1 < len {
+        c2 = b64_char((b1 % 16) * 4 + b2 / 64);
+    }
+    let mut c3: u8 = 61;
+    if i0 + 2 < len {
+        c3 = b64_char(b2 % 64);
+    }
+    let mut at: usize = put_b64(&mut out, p, n, 4 * g, c0);
+    at = put_b64(&mut out, at, n, 4 * g + 1, c1);
+    at = put_b64(&mut out, at, n, 4 * g + 2, c2);
+    at = put_b64(&mut out, at, n, 4 * g + 3, c3);
+    at
+}
+
+/// `d[i]`, or 0 past the end.
+fn byte_or_zero(d: &[u8], i: usize) -> u64
+    ensures result <= 255
+{
+    if i < d.len() {
+        return d[i] as u64;
+    }
+    0
+}
+
+fn encode_into(label: &[u8], der: &[u8], out: &mut [u8]) -> Done
+    ensures result.ok ==> encodable(label.len() as int, der.len() as int)
+        && result.n == pem_len(label.len() as int, der.len() as int) && result.n <= out.len()
+    ensures result.ok ==> forall |i in result.n..out.len()| out[i] == old(out)[i]
+    ensures !result.ok ==> forall |i in 0..out.len()| out[i] == old(out)[i]
+    ensures der.len() == 0 ==> !result.ok
+{
+    if !label_ok(&label) {
+        return fail(Error::Label);
+    }
+    if der.len() < 1 || der.len() > 16777216 {
+        return fail(Error::Length);
+    }
+    let n: usize = encoded_len(label.len(), der.len());
+    if n > out.len() {
+        return fail(Error::Buffer);
+    }
+    let mut p: usize = put_bytes(&mut out, 0, n, &BEGIN);
+    p = put_bytes(&mut out, p, n, &label);
+    p = put_bytes(&mut out, p, n, &DASHES);
+    p = put(&mut out, p, n, 10);
+    let groups: usize = (der.len() + 2) / 3;
+    let mut g: usize = 0;
+    while g < groups
+        invariant g <= groups && groups == (der.len() + 2) / 3 && der.len() <= 16777216
+        invariant p <= n && n <= out.len()
+        invariant forall |i in n..out.len()| out[i] == old(out)[i]
+        decreases groups - g
+    {
+        p = put_group(&mut out, p, n, &der, g);
+        g += 1;
+    }
+    if (4 * groups) % 64 != 0 {
+        p = put(&mut out, p, n, 10);
+    }
+    p = put_bytes(&mut out, p, n, &END);
+    p = put_bytes(&mut out, p, n, &label);
+    p = put_bytes(&mut out, p, n, &DASHES);
+    p = put(&mut out, p, n, 10);
+    Done { ok: true, error: Error::Line, n: n }
+}
+
+pub fn encode(label: &[u8], der: &[u8], out: &mut [u8]) -> Result<usize, Error> {
+    let d: Done = encode_into(&label, &der, &mut out);
+    if !d.ok {
+        return Err(d.error);
+    }
+    Ok(d.n)
+}
+
+pub fn read_tlv(der: &[u8], at: usize, limit: usize) -> Tlv {
+    if limit > der.len() || at >= limit || limit - at < 2 {
+        return NO_TLV;
+    }
+    let tag: u8 = der[at];
+    if tag % 32 == 31 {
+        return NO_TLV;
+    }
+    let l0: u8 = der[at + 1];
+    let mut start: usize = at + 2;
+    let mut len: usize = l0 as usize;
+    if l0 >= 128 {
+        let k: usize = (l0 - 128) as usize;
+        if k < 1 || k > 4 || limit - at - 2 < k {
+            return NO_TLV;
+        }
+        // The first length byte is nonzero, and the long form is needed.
+        if der[at + 2] == 0 {
+            return NO_TLV;
+        }
+        let mut v: usize = 0;
+        let mut i: usize = 0;
+        while i < k
+            invariant i <= k && k <= 4 && at + 2 + k <= limit && limit <= der.len()
+            invariant v < 256 * 256 * 256 * 256
+            invariant i <= 3 ==> v < 16777216
+            invariant i <= 2 ==> v < 65536
+            invariant i <= 1 ==> v < 256
+            invariant i == 0 ==> v == 0
+            decreases k - i
+        {
+            v = v * 256 + der[at + 2 + i] as usize;
+            i += 1;
+        }
+        if v < 128 {
+            return NO_TLV;
+        }
+        start = at + 2 + k;
+        len = v;
+    }
+    if len > limit - start {
+        return NO_TLV;
+    }
+    Tlv { ok: true, tag: tag, start: start, end: start + len }
+}
+
+pub fn ed25519_public(der: &[u8], out: &mut [u8]) -> Result<usize, Error> {
+    if der.len() != 44 {
+        return Err(Error::Length);
+    }
+    if !prefix(&der, &ED25519_SPKI_PREFIX) {
+        return Err(Error::Algorithm);
+    }
+    if out.len() < 32 {
+        return Err(Error::Buffer);
+    }
+    copy(&der, 12, &mut out, 32);
+    Ok(32)
+}
+
+pub fn ed25519_private(der: &[u8], seed: &mut [u8], public: &mut [u8]) -> Result<usize, Error> {
+    if der.len() == 48 {
+        if !prefix(&der, &ED25519_PKCS8_PREFIX) {
+            return Err(Error::Algorithm);
+        }
+        if seed.len() < 32 {
+            return Err(Error::Buffer);
+        }
+        copy(&der, 16, &mut seed, 32);
+        return Ok(0);
+    }
+    if der.len() != 83 {
+        return Err(Error::Length);
+    }
+    if !prefix(&der, &ED25519_PKCS8_V2_PREFIX) {
+        return Err(Error::Algorithm);
+    }
+    if !match_at(&der, 48, &ED25519_PKCS8_V2_MIDDLE) {
+        return Err(Error::Key);
+    }
+    if seed.len() < 32 || public.len() < 32 {
+        return Err(Error::Buffer);
+    }
+    copy(&der, 16, &mut seed, 32);
+    copy(&der, 51, &mut public, 32);
+    Ok(32)
+}
+
+pub fn p256_public(der: &[u8], out: &mut [u8]) -> Result<usize, Error> {
+    if der.len() != 91 {
+        return Err(Error::Length);
+    }
+    if !prefix(&der, &P256_SPKI_PREFIX) {
+        return Err(Error::Algorithm);
+    }
+    if out.len() < 65 {
+        return Err(Error::Buffer);
+    }
+    copy(&der, 26, &mut out, 65);
+    Ok(65)
+}
+
+/// The big-endian scalar `d[p..p + len]`, left-padded with zeros to 32 bytes, is in
+/// `1..n-1` for the P-256 order `n`. Constant time in the scalar bytes: a borrow
+/// chain `x - n` from the least significant byte and an OR of all bytes, with no
+/// early exit; the loops run on `len` (public) only, and the one branch is on the
+/// answer.
+fn scalar_in_range(d: &[u8], p: usize, len: usize) -> bool
+    requires p <= d.len() && len <= d.len() - p && len <= 32
+{
+    let mut borrow: u64 = 0;
+    let mut acc: u64 = 0;
+    let mut k: usize = 0;
+    while k < len
+        invariant k <= len && len <= 32 && p <= d.len() && len <= d.len() - p
+        decreases len - k
+    {
+        let x: u64 = d[p + len - 1 - k] as u64;
+        let y: u64 = P256_ORDER[31 - k] as u64;
+        borrow = ((x -% y) -% borrow) >> 63;
+        acc = acc | x;
+        k += 1;
+    }
+    while k < 32
+        invariant k <= 32
+        decreases 32 - k
+    {
+        let y: u64 = P256_ORDER[31 - k] as u64;
+        borrow = ((0 -% y) -% borrow) >> 63;
+        k += 1;
+    }
+    let nonzero: u64 = (acc | (0 -% acc)) >> 63;
+    (nonzero & borrow) == 1
+}
+
+fn ec_fail(e: Error) -> EcKey
+    ensures !result.ok && !result.has_public
+{
+    EcKey { ok: false, error: e, scalar: 0, scalar_len: 0, public: 0, has_public: false }
+}
+
+/// The optional fields of an `ECPrivateKey` after its scalar.
+#[derive(Copy)]
+struct Tail {
+    ok: bool,
+    error: Error,
+    public: usize,
+    has_public: bool,
+}
+
+fn tail_fail(e: Error) -> Tail
+    ensures !result.ok && !result.has_public
+{
+    Tail { ok: false, error: e, public: 0, has_public: false }
+}
+
+/// The optional `[0]` parameters (which must name `prime256v1`) and `[1]` public key
+/// (a BIT STRING with no unused bits holding `04 || X || Y`) of an `ECPrivateKey`,
+/// which must fill `der[at0..e]` exactly. Only structure bytes and the public point
+/// are read here, never the scalar.
+fn ec_tail(der: &[u8], at0: usize, e: usize) -> Tail
+    requires at0 <= e && e <= der.len()
+    ensures result.ok && result.has_public ==> result.public <= der.len() && 65 <= der.len() - result.public
+{
+    let mut at: usize = at0;
+    if at < e && der[at] == 160 {
+        let params: Tlv = read_tlv(&der, at, e);
+        if !params.ok {
+            return tail_fail(Error::Length);
+        }
+        if params.end - params.start != 10 || !match_at(&der, params.start, &P256_CURVE) {
+            return tail_fail(Error::Algorithm);
+        }
+        at = params.end;
+    }
+    let mut public: usize = 0;
+    let mut has_public: bool = false;
+    if at < e && der[at] == 161 {
+        let wrap: Tlv = read_tlv(&der, at, e);
+        if !wrap.ok {
+            return tail_fail(Error::Length);
+        }
+        let bits: Tlv = read_tlv(&der, wrap.start, wrap.end);
+        if !bits.ok || bits.tag != 3 || bits.end != wrap.end {
+            return tail_fail(Error::Tag);
+        }
+        if bits.end - bits.start != 66 || der[bits.start] != 0 || der[bits.start + 1] != 4 {
+            return tail_fail(Error::Key);
+        }
+        public = bits.start + 1;
+        has_public = true;
+        at = wrap.end;
+    }
+    if at != e {
+        return tail_fail(Error::Trailing);
+    }
+    Tail { ok: true, error: Error::Tag, public: public, has_public: has_public }
+}
+
+/// The SEC1 `ECPrivateKey` that is exactly `der[s..e]`. The scalar OCTET STRING may
+/// be 24 to 32 bytes, as p256 0.13 (`SecretKey::from_slice`) accepts.
+fn ec_private_key(der: &[u8], s: usize, e: usize) -> EcKey
+    requires s <= e && e <= der.len()
+    ensures result.ok ==> 24 <= result.scalar_len && result.scalar_len <= 32
+        && result.scalar <= der.len() && result.scalar_len <= der.len() - result.scalar
+    ensures result.ok && result.has_public ==> result.public <= der.len() && 65 <= der.len() - result.public
+{
+    let seq: Tlv = read_tlv(&der, s, e);
+    if !seq.ok || seq.tag != 48 {
+        return ec_fail(Error::Tag);
+    }
+    if seq.end != e {
+        return ec_fail(Error::Trailing);
+    }
+    let ver: Tlv = read_tlv(&der, seq.start, seq.end);
+    if !ver.ok || ver.tag != 2 {
+        return ec_fail(Error::Tag);
+    }
+    if ver.end - ver.start != 1 || der[ver.start] != 1 {
+        return ec_fail(Error::Version);
+    }
+    let pk: Tlv = read_tlv(&der, ver.end, seq.end);
+    if !pk.ok || pk.tag != 4 {
+        return ec_fail(Error::Tag);
+    }
+    let plen: usize = pk.end - pk.start;
+    if plen < 24 || plen > 32 {
+        return ec_fail(Error::Key);
+    }
+    if !scalar_in_range(&der, pk.start, plen) {
+        return ec_fail(Error::Key);
+    }
+    let t: Tail = ec_tail(&der, pk.end, seq.end);
+    if !t.ok {
+        return ec_fail(t.error);
+    }
+    EcKey { ok: true, error: Error::Tag, scalar: pk.start, scalar_len: plen, public: t.public, has_public: t.has_public }
+}
+
+/// Sets `dst[0..n]` to zero.
+fn zero_prefix(dst: &mut [u8], n: usize)
+    requires n <= dst.len()
+    ensures forall |i in n..dst.len()| dst[i] == old(dst)[i]
+{
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n <= dst.len()
+        invariant forall |j in n..dst.len()| dst[j] == old(dst)[j]
+        decreases n - i
+    {
+        dst[i] = 0;
+        i += 1;
+    }
+}
+
+/// Copies `src[at..at + n]` to `dst[to..to + n]`.
+fn copy_into(src: &[u8], at: usize, dst: &mut [u8], to: usize, n: usize)
+    requires at <= src.len() && n <= src.len() - at && to <= dst.len() && n <= dst.len() - to
+    ensures forall |i in to + n..dst.len()| dst[i] == old(dst)[i]
+{
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && to <= dst.len() && n <= dst.len() - to && n <= src.len() - at
+        invariant forall |j in to + n..dst.len()| dst[j] == old(dst)[j]
+        decreases n - i
+    {
+        dst[to + i] = src[at + i];
+        i += 1;
+    }
+}
+
+/// Writes the scalar (left-padded with zeros to 32 bytes) and the optional public
+/// point of a checked key.
+fn ec_output(der: &[u8], k: EcKey, scalar: &mut [u8], public: &mut [u8]) -> Result<usize, Error>
+    requires k.ok ==> 24 <= k.scalar_len && k.scalar_len <= 32
+        && k.scalar <= der.len() && k.scalar_len <= der.len() - k.scalar
+    requires k.ok && k.has_public ==> k.public <= der.len() && 65 <= der.len() - k.public
+    ensures is_ok(result) ==> (unwrap_spec(result) == 0 || unwrap_spec(result) == 65)
+        && scalar.len() >= 32 && public.len() >= 65
+    ensures is_ok(result) ==> forall |i in 32..scalar.len()| scalar[i] == old(scalar)[i]
+    ensures is_ok(result) ==> forall |i in unwrap_spec(result)..public.len()| public[i] == old(public)[i]
+    ensures is_err(result) ==> forall |i in 0..scalar.len()| scalar[i] == old(scalar)[i]
+    ensures is_err(result) ==> forall |i in 0..public.len()| public[i] == old(public)[i]
+{
+    if !k.ok {
+        return Err(k.error);
+    }
+    if scalar.len() < 32 || public.len() < 65 {
+        return Err(Error::Buffer);
+    }
+    let pad: usize = 32 - k.scalar_len;
+    zero_prefix(&mut scalar, pad);
+    copy_into(&der, k.scalar, &mut scalar, pad, k.scalar_len);
+    if k.has_public {
+        copy(&der, k.public, &mut public, 65);
+        return Ok(65);
+    }
+    Ok(0)
+}
+
+/// The `ECPrivateKey` inside a P-256 PKCS#8 v1 `PrivateKeyInfo` that is exactly `der`.
+fn pkcs8_ec_key(der: &[u8]) -> EcKey
+    ensures result.ok ==> 24 <= result.scalar_len && result.scalar_len <= 32
+        && result.scalar <= der.len() && result.scalar_len <= der.len() - result.scalar
+    ensures result.ok && result.has_public ==> result.public <= der.len() && 65 <= der.len() - result.public
+{
+    let outer: Tlv = read_tlv(&der, 0, der.len());
+    if !outer.ok || outer.tag != 48 {
+        return ec_fail(Error::Tag);
+    }
+    if outer.end != der.len() {
+        return ec_fail(Error::Trailing);
+    }
+    let ver: Tlv = read_tlv(&der, outer.start, outer.end);
+    if !ver.ok || ver.tag != 2 {
+        return ec_fail(Error::Tag);
+    }
+    if ver.end - ver.start != 1 || der[ver.start] != 0 {
+        return ec_fail(Error::Version);
+    }
+    let alg: Tlv = read_tlv(&der, ver.end, outer.end);
+    if !alg.ok || alg.tag != 48 {
+        return ec_fail(Error::Tag);
+    }
+    if alg.end - alg.start != 19 || !match_at(&der, alg.start, &P256_ALGORITHM) {
+        return ec_fail(Error::Algorithm);
+    }
+    let oct: Tlv = read_tlv(&der, alg.end, outer.end);
+    if !oct.ok || oct.tag != 4 {
+        return ec_fail(Error::Tag);
+    }
+    // No attributes and no v2 public key field.
+    if oct.end != outer.end {
+        return ec_fail(Error::Trailing);
+    }
+    let k: EcKey = ec_private_key(&der, oct.start, oct.end);
+    k
+}
+
+pub fn p256_private(der: &[u8], scalar: &mut [u8], public: &mut [u8]) -> Result<usize, Error> {
+    if der.len() < 59 {
+        return Err(Error::Tag);
+    }
+    let k: EcKey = pkcs8_ec_key(&der);
+    let r: Result<usize, Error> = ec_output(&der, k, &mut scalar, &mut public);
+    r
+}
+
+pub fn p256_sec1(der: &[u8], scalar: &mut [u8], public: &mut [u8]) -> Result<usize, Error> {
+    if der.len() < 31 {
+        return Err(Error::Tag);
+    }
+    let k: EcKey = ec_private_key(&der, 0, der.len());
+    let r: Result<usize, Error> = ec_output(&der, k, &mut scalar, &mut public);
+    r
+}
+
+pub fn ed25519_public_pem(text: &[u8], out: &mut [u8]) -> Result<usize, Error> {
+    let mut der: [u8; 256] = [0; 256];
+    let n: usize = decode(&text, &PUBLIC_KEY, &mut der)?;
+    let r: Result<usize, Error> = ed25519_public(&der[0..n], &mut out);
+    r
+}
+
+// The private-key wrappers decode into a stack buffer and wipe it with
+// `zeroize::bytes` (a volatile store loop) on every path before returning. On a
+// decoding error the buffer is still all zeros (`decode_into` leaves `out`
+// unchanged), and it is wiped anyway so that no path depends on that.
+
+pub fn ed25519_private_pem(text: &[u8], seed: &mut [u8], public: &mut [u8]) -> Result<usize, Error> {
+    let mut der: [u8; 256] = [0; 256];
+    let d: Done = decode_into(&text, &PRIVATE_KEY, &mut der);
+    if !d.ok {
+        let w0: i64 = zeroize::bytes(&mut der);
+        return Err(d.error);
+    }
+    let r: Result<usize, Error> = ed25519_private(&der[0..d.n], &mut seed, &mut public);
+    let w: i64 = zeroize::bytes(&mut der);
+    r
+}
+
+pub fn p256_public_pem(text: &[u8], out: &mut [u8]) -> Result<usize, Error> {
+    let mut der: [u8; 256] = [0; 256];
+    let n: usize = decode(&text, &PUBLIC_KEY, &mut der)?;
+    let r: Result<usize, Error> = p256_public(&der[0..n], &mut out);
+    r
+}
+
+pub fn p256_private_pem(text: &[u8], scalar: &mut [u8], public: &mut [u8]) -> Result<usize, Error> {
+    let mut der: [u8; 256] = [0; 256];
+    let d: Done = decode_into(&text, &PRIVATE_KEY, &mut der);
+    if !d.ok {
+        let w0: i64 = zeroize::bytes(&mut der);
+        return Err(d.error);
+    }
+    let r: Result<usize, Error> = p256_private(&der[0..d.n], &mut scalar, &mut public);
+    let w: i64 = zeroize::bytes(&mut der);
+    r
+}
+
+pub fn p256_sec1_pem(text: &[u8], scalar: &mut [u8], public: &mut [u8]) -> Result<usize, Error> {
+    let mut der: [u8; 256] = [0; 256];
+    let d: Done = decode_into(&text, &EC_PRIVATE_KEY, &mut der);
+    if !d.ok {
+        let w0: i64 = zeroize::bytes(&mut der);
+        return Err(d.error);
+    }
+    let r: Result<usize, Error> = p256_sec1(&der[0..d.n], &mut scalar, &mut public);
+    let w: i64 = zeroize::bytes(&mut der);
+    r
+}

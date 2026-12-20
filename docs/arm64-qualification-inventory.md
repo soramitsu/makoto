@@ -221,11 +221,31 @@ proves identical publication under changes confined to 861 of 1,391
 register objects for the measured A64 dispatch. Without dispatch filtering
 the [corresponding theorem](../formal/native/reconciliation/SeededSupport.lean)
 covers 38. The static object ranges and direct references were checked
-on both model links. Faithful step semantics, complete attribution of
-semantic effects to the generated C graph, observation and entry-image
-correspondence, and the treatment of indirect storage remain assumptions.
+on both model links. The graph projection alone assumes faithful steps,
+the attribution of semantic effects to the generated C graph, observation
+and entry-image correspondence, and mediation of indirect storage.
 Changing debug status outside the selected profile halted execution
 at the first instruction with the same visible entry state.
+
+The [guarded replay](../formal/native/reconciliation/grouped-arm64.md#guarded-instruction-replay)
+adds a separate executable interpretation of the reached words.
+[OperationalEffects](../formal/native/reconciliation/OperationalEffects.lean)
+proves the decoded effects faithful to the script evaluator, including
+faults. For the guarded interpreter, agreement on the 44 control fields
+and 96 descriptor bytes suffices for [equal visible outcomes and ordered
+events](../formal/native/reconciliation/OperationalTrace.lean) at any step
+bound from an equal visible state. This result covers the interpreter.
+The projection for the generated Arm model still needs a correspondence
+proof.
+
+[RetailEnd](../formal/native/reconciliation/RetailEnd.lean) derives the
+result bytes from accepted replay and the independent boot, seed, image
+and history records. [HeapProvenance](../formal/native/reconciliation/HeapProvenance.lean)
+checks the ownership chain for each allocation. The [epoch audit](../formal/native/reconciliation/HeapWatch.lean)
+checks the observed in-place resize during the first instruction.
+Allocation identity is explicit in the model. Raw C pointers, transient
+operations, the GMP implementation, evidence acquisition and the compiled
+replay remain in the trust boundary. See the [coverage and commands](native-proof-tasks.md#guarded-arm64-retail-replay-on-2026-12-20).
 
 Agreement of the complete model revisions,
 general equivalence in a single verified machine model, dynamic loading,

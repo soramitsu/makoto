@@ -1,0 +1,1548 @@
+// Bodies of the connection pool and of the unary call on one connection. The contracts of
+// the public functions are in `tn_pool.spec.mkt`; everything else here is private (the
+// call needs `conn::conn_ok` of an engine that only its worker owns).
+
+use std::task;
+use conn::Conn;
+use tn_body::Asm;
+use tn_meta::Meta;
+use tn_call::Link;
+use tn_call::failure;
+use tn_call::KIND_OK;
+use tn_call::KIND_STATUS;
+use tn_call::KIND_PROTOCOL;
+use tn_call::KIND_TRANSPORT;
+use tn_call::KIND_LOCAL;
+use tn_call::KIND_TIMEOUT;
+
+const ROUNDS: u64 = 18446744073709551615;
+
+// Slot states.
+const FREE: u8 = 0;
+const QUEUED: u8 = 1;
+const RUNNING: u8 = 2;
+const DONE: u8 = 3;
+const ABANDONED: u8 = 4;
+
+// Lock-body outcomes (callers branch on them at run time).
+const GOT: u8 = 0;
+const SHUT: u8 = 1;
+const FULL: u8 = 2;
+const IDLE: u8 = 3;
+const WAITING: u8 = 4;
+const GAVE_UP_QUEUED: u8 = 5;
+const GAVE_UP_RUNNING: u8 = 6;
+const LOST: u8 = 7;
+
+// How a caller looks at its slot.
+const LOOK: u8 = 0;
+const UNQUEUE: u8 = 1;
+const ABANDON: u8 = 2;
+
+// RST_STREAM code for a call this client gives up (CANCEL).
+const H2_CANCEL: u32 = 8;
+
+// =======================================================================================
+// One unary call on one connection.
+
+/// A failed outcome with the HTTP/2 error code `h2` of a reset or GOAWAY.
+fn failure_h2(code: u32, h2: u32, refused: bool) -> Outcome
+    requires 1 <= code && code <= 16
+    ensures tn_call::outcome_ok(result) && !result.ok && result.sent
+{
+    Outcome {
+        ok: false, kind: KIND_PROTOCOL, code: code, sent: true, refused: refused, fresh: false,
+        h2: h2, net: 0, http: 0, ended: false, status_zero: false, complete: false,
+    }
+}
+
+/// The outcome of a transport failure `e`. `sent`: request octets may have reached the
+/// server. `bound`: the deadline of the failed operation was the call's deadline.
+fn net_failure(e: socket::NetError, sent: bool, bound: bool) -> Outcome
+    ensures tn_call::outcome_ok(result) && !result.ok && result.sent == sent
+{
+    if e.kind == socket::TIMEOUT && bound {
+        return Outcome {
+            ok: false, kind: KIND_TIMEOUT, code: tn_status::DEADLINE_EXCEEDED, sent: sent,
+            refused: false, fresh: false, h2: 0, net: e.status, http: 0, ended: false,
+            status_zero: false, complete: false,
+        };
+    }
+    let code: u32 = if sent { tn_status::UNKNOWN } else { tn_status::UNAVAILABLE };
+    Outcome {
+        ok: false, kind: KIND_TRANSPORT, code: code, sent: sent, refused: false, fresh: false,
+        h2: 0, net: e.status, http: 0, ended: false, status_zero: false, complete: false,
+    }
+}
+
+/// The successful outcome: only after trailers that ended the stream with `grpc-status` 0
+/// following one complete message.
+fn success(http: u32, ended: bool, zero: bool, complete: bool) -> Outcome
+    requires ended && zero && complete
+    ensures tn_call::outcome_ok(result) && result.ok
+{
+    Outcome {
+        ok: true, kind: KIND_OK, code: 0, sent: true, refused: false, fresh: false, h2: 0,
+        net: 0, http: http, ended: ended, status_zero: zero, complete: complete,
+    }
+}
+
+/// The outcome `o` again, marked `fresh`, checked at run time (a value that crossed the
+/// board or came back from `open` carries no proof).
+fn checked(o: Outcome, fresh: bool) -> Outcome
+    ensures tn_call::outcome_ok(result)
+{
+    let r: Outcome = Outcome {
+        ok: o.ok, kind: o.kind, code: o.code, sent: o.sent, refused: o.refused, fresh: fresh,
+        h2: o.h2, net: o.net, http: o.http, ended: o.ended, status_zero: o.status_zero,
+        complete: o.complete,
+    };
+    if r.ok && r.kind == KIND_OK && r.code == 0 && r.ended && r.status_zero && r.complete {
+        return r;
+    }
+    if !r.ok && r.kind != KIND_OK && 1 <= r.code && r.code <= 16 {
+        return r;
+    }
+    failure(KIND_LOCAL, tn_status::INTERNAL, o.sent)
+}
+
+/// Whether the call is over (`done`) and whether its stream must be reset (`cancel`).
+#[derive(Copy)]
+struct Flow {
+    done: bool,
+    cancel: bool,
+}
+
+/// The response state of the call's stream (`stream` 0 while no call is running).
+#[derive(Copy)]
+struct Resp {
+    stream: u32,
+    headers: bool,
+    http: u32,
+}
+
+/// The final status of a header or trailer field list: `kind` is `KIND_OK` for
+/// `grpc-status` 0 with a valid `grpc-message`, `KIND_STATUS` for another status, and
+/// `KIND_PROTOCOL` when the status is missing or malformed or the message or details do not
+/// decode. `code` is the code tonic reports.
+#[derive(Copy)]
+struct Fin {
+    kind: u8,
+    code: u32,
+}
+
+/// Marks the call over.
+fn stop(f: &mut Flow, cancel: bool) {
+    f.done = true;
+    f.cancel = cancel;
+}
+
+/// A placeholder outcome for "go on" (`Flow.done` is not set).
+fn more() -> Outcome
+    ensures tn_call::outcome_ok(result)
+{
+    failure(KIND_PROTOCOL, tn_status::INTERNAL, true)
+}
+
+/// Copies `src[0..n)` onto the end of `dst`; false when memory runs out.
+fn keep(dst: &mut Vec<u8>, src: &[u8], n: usize) -> bool
+    uses alloc
+    requires n <= src.len()
+{
+    let ok: bool = vec_try_reserve(&mut dst, n);
+    if !ok {
+        return false;
+    }
+    vec_extend_from_slice(&mut dst, &src[0..n]);
+    true
+}
+
+/// Reads the final status from `m` (a field list in `l.fields`), decoding `grpc-message`
+/// and `grpc-status-details-bin` into `reply`.
+fn final_status(l: &mut Link, m: Meta, http: u32, reply: &mut Reply) -> Fin
+    uses alloc
+    ensures result.kind == KIND_OK ==> result.code == 0
+    ensures result.kind != KIND_OK ==> (result.kind == KIND_STATUS || result.kind == KIND_PROTOCOL)
+        && 1 <= result.code && result.code <= 16
+{
+    if !m.has_status {
+        let hc: u32 = tn_status::http_code(http);
+        return Fin { kind: KIND_PROTOCOL, code: hc };
+    }
+    if m.status_end > l.fields.len() || m.status_start > m.status_end {
+        return Fin { kind: KIND_PROTOCOL, code: tn_status::INTERNAL };
+    }
+    let st: Option<u32> = tn_status::parse_status(&l.fields, m.status_start, m.status_end);
+    let mut code: u32 = 0;
+    match st {
+        Some(c) => {
+            code = c;
+        }
+        None => {
+            // tonic's Code::from_bytes reports Unknown for a value it does not know.
+            return Fin { kind: KIND_PROTOCOL, code: tn_status::UNKNOWN };
+        }
+    }
+    let mut text_ok: bool = true;
+    if m.has_message {
+        let fields: Vec<u8> = mem_replace(&mut l.fields, vec_new());
+        if m.message_end > fields.len() || m.message_start > m.message_end {
+            let back: Vec<u8> = mem_replace(&mut l.fields, fields);
+            return Fin { kind: KIND_PROTOCOL, code: tn_status::INTERNAL };
+        }
+        let got: Option<usize> = tn_status::percent_decode(&fields, m.message_start, m.message_end, &mut l.text);
+        let back: Vec<u8> = mem_replace(&mut l.fields, fields);
+        match got {
+            Some(n) => {
+                if n <= l.text.len() {
+                    text_ok = tn_status::utf8_ok(&l.text, 0, n);
+                    if text_ok {
+                        let kept: bool = keep(&mut reply.message, &l.text, n);
+                    }
+                } else {
+                    text_ok = false;
+                }
+            }
+            None => {
+                text_ok = false;
+            }
+        }
+    }
+    if m.has_details {
+        let fields: Vec<u8> = mem_replace(&mut l.fields, vec_new());
+        if m.details_end > fields.len() || m.details_start > m.details_end {
+            let back: Vec<u8> = mem_replace(&mut l.fields, fields);
+            return Fin { kind: KIND_PROTOCOL, code: tn_status::INTERNAL };
+        }
+        let got: Option<usize> = tn_status::base64_decode(&fields, m.details_start, m.details_end, &mut l.text);
+        let back: Vec<u8> = mem_replace(&mut l.fields, fields);
+        match got {
+            Some(n) => {
+                if n <= l.text.len() {
+                    let kept: bool = keep(&mut reply.details, &l.text, n);
+                }
+            }
+            None => {
+                // tonic panics on an undecodable details header; this client refuses it.
+                return Fin { kind: KIND_PROTOCOL, code: tn_status::INTERNAL };
+            }
+        }
+    }
+    if !text_ok {
+        // tonic replaces the status with Unknown when grpc-message is not UTF-8.
+        return Fin { kind: KIND_PROTOCOL, code: tn_status::UNKNOWN };
+    }
+    if code == 0 {
+        return Fin { kind: KIND_OK, code: 0 };
+    }
+    Fin { kind: KIND_STATUS, code: code }
+}
+
+/// Response HEADERS on the call's stream.
+fn on_headers(l: &mut Link, r: &mut Resp, e: conn::Event, reply: &mut Reply, f: &mut Flow) -> Outcome
+    uses alloc
+    ensures tn_call::outcome_ok(result)
+{
+    let cancel: bool = !e.end_stream;
+    if e.start > e.end || e.end > l.fields.len() {
+        stop(&mut f, cancel);
+        return failure(KIND_PROTOCOL, tn_status::INTERNAL, true);
+    }
+    let m: Meta = tn_meta::read_meta(&l.fields, e.start, e.end);
+    if !m.ok {
+        stop(&mut f, cancel);
+        return failure(KIND_PROTOCOL, tn_status::INTERNAL, true);
+    }
+    if m.has_encoding && !m.identity {
+        // No compression was offered: tonic's "Content is compressed with ... which isn't
+        // supported".
+        stop(&mut f, cancel);
+        return failure(KIND_PROTOCOL, tn_status::UNIMPLEMENTED, true);
+    }
+    if m.has_status {
+        // Trailers-only response.
+        let fin: Fin = final_status(&mut l, m, m.http, &mut reply);
+        stop(&mut f, cancel);
+        if fin.kind == KIND_OK {
+            // grpc-status 0 without a message: tonic's "Missing response message.".
+            return failure(KIND_PROTOCOL, tn_status::INTERNAL, true);
+        }
+        return failure(fin.kind, fin.code, true);
+    }
+    if m.http != 200 {
+        let hc: u32 = tn_status::http_code(m.http);
+        stop(&mut f, cancel);
+        return failure(KIND_PROTOCOL, hc, true);
+    }
+    if e.end_stream {
+        // 200 ended without grpc-status: tonic 0.14.8 reports Unknown.
+        stop(&mut f, false);
+        return failure(KIND_PROTOCOL, tn_status::UNKNOWN, true);
+    }
+    r.headers = true;
+    r.http = m.http;
+    more()
+}
+
+/// Response trailers on the call's stream; `done` and `len` describe the message so far.
+fn on_trailers(l: &mut Link, r: &Resp, e: conn::Event, done: bool, len: usize, reply: &mut Reply, f: &mut Flow) -> Outcome
+    uses alloc
+    ensures tn_call::outcome_ok(result)
+{
+    let cancel: bool = !e.end_stream;
+    if e.start > e.end || e.end > l.fields.len() {
+        stop(&mut f, cancel);
+        return failure(KIND_PROTOCOL, tn_status::INTERNAL, true);
+    }
+    let m: Meta = tn_meta::read_meta(&l.fields, e.start, e.end);
+    if !m.ok {
+        stop(&mut f, cancel);
+        return failure(KIND_PROTOCOL, tn_status::INTERNAL, true);
+    }
+    let fin: Fin = final_status(&mut l, m, r.http, &mut reply);
+    stop(&mut f, cancel);
+    if fin.kind != KIND_OK {
+        return failure(fin.kind, fin.code, true);
+    }
+    let zero: bool = fin.kind == KIND_OK;
+    let complete: bool = done && reply.body.len() == len;
+    if !complete || !e.end_stream || !zero {
+        // grpc-status 0 without (all of) the message: "Missing response message.".
+        return failure(KIND_PROTOCOL, tn_status::INTERNAL, true);
+    }
+    success(r.http, e.end_stream, zero, complete)
+}
+
+/// Response DATA on the call's stream.
+fn on_data(l: &Link, r: &Resp, e: conn::Event, a: &mut Asm, reply: &mut Reply, max: usize, f: &mut Flow) -> Outcome
+    uses alloc
+    requires tn_body::asm_ok(a, max)
+    ensures tn_body::asm_ok(a, max)
+    ensures tn_call::outcome_ok(result)
+{
+    let cancel: bool = !e.end_stream;
+    if !r.headers || e.start > e.end || e.end > l.inbuf.len() {
+        stop(&mut f, cancel);
+        return failure(KIND_PROTOCOL, tn_status::INTERNAL, true);
+    }
+    let fed: u8 = tn_body::feed(&mut a, &l.inbuf, e.start, e.end, &mut reply.body, max);
+    if fed == tn_body::FEED_TOO_LARGE {
+        stop(&mut f, cancel);
+        return failure(KIND_PROTOCOL, tn_status::OUT_OF_RANGE, true);
+    }
+    if fed == tn_body::FEED_NOMEM {
+        stop(&mut f, cancel);
+        return failure(KIND_LOCAL, tn_status::RESOURCE_EXHAUSTED, true);
+    }
+    if fed != tn_body::FEED_OK {
+        stop(&mut f, cancel);
+        return failure(KIND_PROTOCOL, tn_status::INTERNAL, true);
+    }
+    if e.end_stream {
+        // The stream ended without trailers, so without grpc-status.
+        stop(&mut f, false);
+        if unfinished(&a) {
+            // tonic: "Unexpected EOF decoding stream." for octets of an unfinished message.
+            return failure(KIND_PROTOCOL, tn_status::INTERNAL, true);
+        }
+        return failure(KIND_PROTOCOL, tn_status::UNKNOWN, true);
+    }
+    more()
+}
+
+/// Whether octets of an unfinished message are buffered, as tonic's decoder sees it at
+/// the end of the body: a partial prefix, or a prefix and part of the message. A complete
+/// prefix with none of a non-empty message leaves tonic's buffer empty.
+fn unfinished(a: &Asm) -> bool {
+    !a.done && a.have > 0 && !(a.have == 5 && a.got == 0)
+}
+
+/// A reset of the call's stream (by the server, or by the engine for a stream error).
+/// `cut`: octets of an unfinished message are buffered.
+fn on_reset(r: &Resp, e: conn::Event, cut: bool, f: &mut Flow) -> Outcome
+    ensures tn_call::outcome_ok(result)
+{
+    stop(&mut f, false);
+    if e.kind == conn::EV_RESET && r.headers && (e.code == 0 || e.code == H2_CANCEL) {
+        // hyper turns RST_STREAM NO_ERROR or CANCEL after the response headers into a clean
+        // end of the body, so tonic finds no grpc-status and reports Unknown, or Internal
+        // ("Unexpected EOF decoding stream.") when part of a message was buffered.
+        if cut {
+            return failure_h2(tn_status::INTERNAL, e.code, false);
+        }
+        return failure_h2(tn_status::UNKNOWN, e.code, false);
+    }
+    let code: u32 = tn_status::h2_code(e.code);
+    failure_h2(code, e.code, e.kind == conn::EV_RESET && e.code == 7)
+}
+
+/// Handles one event of the engine.
+fn handle(l: &mut Link, r: &mut Resp, e: conn::Event, a: &mut Asm, reply: &mut Reply, max: usize, f: &mut Flow) -> Outcome
+    uses alloc
+    requires tn_body::asm_ok(a, max)
+    ensures tn_body::asm_ok(a, max)
+    ensures tn_call::outcome_ok(result)
+{
+    let mine: bool = r.stream != 0 && e.stream == r.stream;
+    if e.kind == conn::EV_GOAWAY {
+        l.draining = true;
+        if r.stream != 0 && r.stream > e.stream {
+            // The server did not process our stream (it may be sent again).
+            stop(&mut f, false);
+            let code: u32 = tn_status::h2_code(e.code);
+            return failure_h2(code, e.code, true);
+        }
+        return more();
+    }
+    if e.kind == conn::EV_CONN_ERROR {
+        l.broken = true;
+        stop(&mut f, false);
+        let code: u32 = tn_status::h2_code(e.code);
+        return failure_h2(code, e.code, false);
+    }
+    if !mine {
+        return more();
+    }
+    if e.kind == conn::EV_HEADERS {
+        return on_headers(&mut l, &mut r, e, &mut reply, &mut f);
+    }
+    if e.kind == conn::EV_TRAILERS {
+        let done: bool = a.done;
+        let len: usize = a.len;
+        return on_trailers(&mut l, &r, e, done, len, &mut reply, &mut f);
+    }
+    if e.kind == conn::EV_DATA {
+        return on_data(&l, &r, e, &mut a, &mut reply, max, &mut f);
+    }
+    if e.kind == conn::EV_RESET || e.kind == conn::EV_STREAM_ERROR {
+        let cut: bool = unfinished(&a);
+        return on_reset(&r, e, cut, &mut f);
+    }
+    more()
+}
+
+/// Writes every frame the engine has queued, each write bounded by `deadline`.
+fn flush_now(s: &socket::TlsStream, c: &mut Conn, l: &mut Link, deadline: u64) -> bool
+    uses net, time
+    requires conn::conn_ok(c)
+    ensures conn::conn_ok(c)
+{
+    let mut k: u32 = 0;
+    while k < 64
+        invariant conn::conn_ok(c)
+        decreases 64 - k
+    {
+        k = k + 1;
+        let n: usize = conn::flush(&mut c, &mut l.out, 0);
+        if n == 0 {
+            return true;
+        }
+        if n > l.out.len() {
+            l.broken = true;
+            return false;
+        }
+        let w: Result<usize, socket::NetError> = s.write_all(&l.out[0..n], deadline);
+        match w {
+            Ok(_) => {}
+            Err(_) => {
+                l.broken = true;
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Moves `buf[at..end)` to the front of `buf`.
+fn shift_down(buf: &mut [u8], at: usize, end: usize)
+    requires at <= end && end <= buf.len()
+    ensures buf.len() == old(buf).len()
+{
+    let left: usize = end - at;
+    let mut i: usize = 0;
+    while i < left
+        invariant i <= left && at + left <= buf.len()
+        invariant buf.len() == old(buf).len()
+        decreases left - i
+    {
+        buf[i] = buf[at + i];
+        i = i + 1;
+    }
+}
+
+/// Keeps the unconsumed input `inbuf[at..end)`, moved to the front.
+fn compact(l: &mut Link, at: usize, end: usize)
+{
+    if at > end || end > l.inbuf.len() {
+        l.have = 0;
+        l.broken = true;
+        return;
+    }
+    shift_down(&mut l.inbuf, at, end);
+    l.have = end - at;
+}
+
+/// Steps the engine over the buffered input, handling each event.
+fn drain(
+    s: &socket::TlsStream,
+    c: &mut Conn,
+    l: &mut Link,
+    r: &mut Resp,
+    a: &mut Asm,
+    reply: &mut Reply,
+    max: usize,
+    deadline: u64,
+    f: &mut Flow,
+) -> Outcome
+    uses alloc, net, time
+    requires conn::conn_ok(c) && tn_body::asm_ok(a, max)
+    ensures conn::conn_ok(c) && tn_body::asm_ok(a, max)
+    ensures tn_call::outcome_ok(result)
+{
+    let stop_at: usize = l.have;
+    let mut at: usize = 0;
+    let mut k: u32 = 0;
+    while at < stop_at && k < 100000
+        invariant conn::conn_ok(c) && tn_body::asm_ok(a, max)
+        invariant at <= stop_at
+        decreases 100000 - k
+    {
+        k = k + 1;
+        let inbuf: Vec<u8> = mem_replace(&mut l.inbuf, vec_new());
+        if stop_at > inbuf.len() {
+            let b0: Vec<u8> = mem_replace(&mut l.inbuf, inbuf);
+            l.broken = true;
+            stop(&mut f, false);
+            return failure(KIND_PROTOCOL, tn_status::INTERNAL, true);
+        }
+        let mut fields: Vec<u8> = mem_replace(&mut l.fields, vec_new());
+        let e: conn::Event = conn::step(&mut c, &inbuf, at, stop_at, &mut fields);
+        let b1: Vec<u8> = mem_replace(&mut l.inbuf, inbuf);
+        let b2: Vec<u8> = mem_replace(&mut l.fields, fields);
+        if e.consumed == 0 {
+            if e.kind == conn::EV_FLUSH {
+                let ok: bool = flush_now(&s, &mut c, &mut l, deadline);
+                if !ok {
+                    stop(&mut f, false);
+                    return failure(KIND_TRANSPORT, tn_status::UNKNOWN, true);
+                }
+            } else if e.kind == conn::EV_CLOSED {
+                l.broken = true;
+                stop(&mut f, false);
+                return failure(KIND_TRANSPORT, tn_status::UNKNOWN, true);
+            } else {
+                break;
+            }
+        } else {
+            if e.consumed > stop_at - at {
+                l.broken = true;
+                stop(&mut f, false);
+                return failure(KIND_PROTOCOL, tn_status::INTERNAL, true);
+            }
+            at = at + e.consumed;
+            let o: Outcome = handle(&mut l, &mut r, e, &mut a, &mut reply, max, &mut f);
+            if f.done {
+                compact(&mut l, at, stop_at);
+                return o;
+            }
+        }
+    }
+    compact(&mut l, at, stop_at);
+    let ok: bool = flush_now(&s, &mut c, &mut l, deadline);
+    if !ok {
+        stop(&mut f, false);
+        return failure(KIND_TRANSPORT, tn_status::UNKNOWN, true);
+    }
+    more()
+}
+
+/// Reads whatever is waiting on an idle connection without blocking (a deadline that has
+/// passed), so that a GOAWAY or a closed connection is seen before a request is written.
+/// Returns whether the connection can carry a new stream.
+fn poll_idle(s: &socket::TlsStream, c: &mut Conn, l: &mut Link, reply: &mut Reply, deadline: u64) -> bool
+    uses alloc, net, time
+    requires conn::conn_ok(c)
+    ensures conn::conn_ok(c)
+{
+    let have: usize = l.have;
+    let cap: usize = l.inbuf.len();
+    if have >= cap {
+        l.broken = true;
+        return false;
+    }
+    let d: u64 = deadline::earliest(1, deadline);
+    let got: Result<usize, socket::NetError> = s.read(&mut l.inbuf[have..cap], d);
+    match got {
+        Err(e) => {
+            if e.kind != socket::TIMEOUT {
+                l.broken = true;
+                return false;
+            }
+        }
+        Ok(n) => {
+            if n == 0 || n > cap - have {
+                l.broken = true;
+                return false;
+            }
+            l.have = have + n;
+            let mut r: Resp = Resp { stream: 0, headers: false, http: 0 };
+            let mut a: Asm = tn_body::fresh();
+            let mut f: Flow = Flow { done: false, cancel: false };
+            let o: Outcome = drain(&s, &mut c, &mut l, &mut r, &mut a, &mut reply, 0, deadline, &mut f);
+            if f.done {
+                l.broken = true;
+                return false;
+            }
+        }
+    }
+    !l.broken && !l.draining && !conn::is_closed(&c)
+}
+
+/// Puts DATA frames for the rest of the message (the five-octet prefix, then `msg`) into
+/// `l.out[pos..]` as flow control allows; returns the new end.
+fn fill_data(
+    c: &mut Conn,
+    l: &mut Link,
+    stream: u32,
+    prefix: &[u8; 5],
+    pdone: &mut usize,
+    msg: &[u8],
+    mdone: &mut usize,
+    pos: usize,
+) -> usize
+    requires conn::conn_ok(c)
+    requires pdone <= 5 && mdone <= msg.len()
+    ensures conn::conn_ok(c)
+    ensures pdone <= 5 && mdone <= msg.len()
+    ensures result >= pos
+{
+    let mut at: usize = pos;
+    let mut k: u32 = 0;
+    while k < 64
+        invariant conn::conn_ok(c)
+        invariant pdone <= 5 && mdone <= msg.len()
+        invariant at >= pos
+        decreases 64 - k
+    {
+        k = k + 1;
+        if pdone < 5 {
+            let last: bool = msg.len() == 0;
+            let sd: conn::Sent = conn::send_data(&mut c, stream, &prefix, pdone, 5, last, &mut l.out, at);
+            if sd.code != conn::SENT || sd.sent == 0 {
+                return at;
+            }
+            if sd.sent > 5 - pdone || sd.written > 18446744073709551615 - at {
+                return at;
+            }
+            pdone = pdone + sd.sent;
+            at = at + sd.written;
+        } else if mdone < msg.len() {
+            let sd: conn::Sent = conn::send_data(&mut c, stream, &msg, mdone, msg.len(), true, &mut l.out, at);
+            if sd.code != conn::SENT || sd.sent == 0 {
+                return at;
+            }
+            if sd.sent > msg.len() - mdone || sd.written > 18446744073709551615 - at {
+                return at;
+            }
+            mdone = mdone + sd.sent;
+            at = at + sd.written;
+        } else {
+            return at;
+        }
+    }
+    at
+}
+
+/// The `grpc-timeout` duration for `ms` milliseconds, in nanoseconds (saturating).
+fn nanos(ms: u64) -> u64 {
+    if ms > 18446744073709 {
+        return 18446744073709551615;
+    }
+    ms * 1000000
+}
+
+/// The call on an open connection `s`.
+fn exchange(
+    s: &socket::TlsStream,
+    c: &mut Conn,
+    l: &mut Link,
+    t: &Target,
+    w: &Work,
+    reply: &mut Reply,
+) -> Outcome
+    uses alloc, net, time
+    requires conn::conn_ok(c)
+    ensures conn::conn_ok(c)
+    ensures tn_call::outcome_ok(result)
+{
+    let deadline: u64 = w.deadline;
+    let mut clk: deadline::Clock = deadline::clock();
+    let now: u64 = clk.now();
+    if deadline::expired(deadline, now) {
+        return failure(KIND_TIMEOUT, tn_status::DEADLINE_EXCEEDED, false);
+    }
+    let rem: u64 = deadline::remaining(deadline, now);
+    let tm: tn_status::Timeout = tn_status::timeout(nanos(rem));
+    let timed: bool = w.timed && deadline != deadline::NEVER;
+    let n: usize = tn_meta::request_fields(&mut l.list, &t.authority, &w.path, timed, tm, &w.token);
+    if n == 0 {
+        return failure(KIND_LOCAL, tn_status::INTERNAL, false);
+    }
+    let at0: usize = conn::flush(&mut c, &mut l.out, 0);
+    if at0 > l.out.len() {
+        l.broken = true;
+        return failure(KIND_LOCAL, tn_status::INTERNAL, false);
+    }
+    let list: Vec<u8> = mem_replace(&mut l.list, vec_new());
+    if n > list.len() {
+        let b0: Vec<u8> = mem_replace(&mut l.list, list);
+        l.broken = true;
+        return failure(KIND_LOCAL, tn_status::INTERNAL, false);
+    }
+    let sent: conn::Sent = conn::request(&mut c, &list, 0, n, false, &mut l.out, at0);
+    let back: Vec<u8> = mem_replace(&mut l.list, list);
+    if sent.code != conn::SENT {
+        if at0 > 0 {
+            // Control frames were taken from the engine but not written.
+            l.broken = true;
+        }
+        if sent.code == conn::SEND_LIMIT || sent.code == conn::SEND_CLOSED {
+            l.draining = true;
+            return failure(KIND_PROTOCOL, tn_status::UNAVAILABLE, false);
+        }
+        return failure(KIND_LOCAL, tn_status::INTERNAL, false);
+    }
+    let stream: u32 = sent.stream;
+    let msg_len: usize = w.msg.len();
+    let mut prefix: [u8; 5] = [0u8; 5];
+    let x1: usize = msg_len / 256;
+    let x2: usize = x1 / 256;
+    let x3: usize = x2 / 256;
+    prefix[1] = (x3 % 256) as u8;
+    prefix[2] = (x2 % 256) as u8;
+    prefix[3] = (x1 % 256) as u8;
+    prefix[4] = (msg_len % 256) as u8;
+    let mut pdone: usize = 0;
+    let mut mdone: usize = 0;
+    if sent.written > l.out.len() || at0 > l.out.len() - sent.written {
+        l.broken = true;
+        return failure(KIND_LOCAL, tn_status::INTERNAL, false);
+    }
+    let pos: usize = fill_data(&mut c, &mut l, stream, &prefix, &mut pdone, &w.msg, &mut mdone, at0 + sent.written);
+    if pos > l.out.len() {
+        l.broken = true;
+        return failure(KIND_LOCAL, tn_status::INTERNAL, false);
+    }
+    // From here on request octets may reach the server.
+    let wr: Result<usize, socket::NetError> = s.write_all(&l.out[0..pos], deadline);
+    match wr {
+        Ok(_) => {}
+        Err(e) => {
+            l.broken = true;
+            return net_failure(e, true, true);
+        }
+    }
+    let mut r: Resp = Resp { stream: stream, headers: false, http: 0 };
+    let mut a: Asm = tn_body::fresh();
+    let max: usize = w.max_recv;
+    let mut rounds: u64 = 0;
+    while rounds < tn_call::MAX_ROUNDS
+        invariant conn::conn_ok(c) && tn_body::asm_ok(a, max)
+        invariant pdone <= 5 && mdone <= w.msg.len()
+        decreases tn_call::MAX_ROUNDS - rounds
+    {
+        rounds = rounds + 1;
+        let t_now: u64 = clk.now();
+        if deadline::expired(deadline, t_now) {
+            let q: bool = conn::reset_stream(&mut c, stream, H2_CANCEL);
+            return failure(KIND_TIMEOUT, tn_status::DEADLINE_EXCEEDED, true);
+        }
+        if (pdone < 5 || mdone < w.msg.len()) && conn::send_capacity(&c, stream) > 0 {
+            let p0: usize = conn::flush(&mut c, &mut l.out, 0);
+            if p0 > l.out.len() {
+                l.broken = true;
+                return failure(KIND_PROTOCOL, tn_status::INTERNAL, true);
+            }
+            let p: usize = fill_data(&mut c, &mut l, stream, &prefix, &mut pdone, &w.msg, &mut mdone, p0);
+            if p > l.out.len() {
+                l.broken = true;
+                return failure(KIND_PROTOCOL, tn_status::INTERNAL, true);
+            }
+            if p > 0 {
+                let w2: Result<usize, socket::NetError> = s.write_all(&l.out[0..p], deadline);
+                match w2 {
+                    Ok(_) => {}
+                    Err(e) => {
+                        l.broken = true;
+                        return net_failure(e, true, true);
+                    }
+                }
+            }
+            if p > p0 {
+                continue;
+            }
+        }
+        let have: usize = l.have;
+        let cap: usize = l.inbuf.len();
+        if have >= cap {
+            l.broken = true;
+            return failure(KIND_PROTOCOL, tn_status::INTERNAL, true);
+        }
+        let got: Result<usize, socket::NetError> = s.read(&mut l.inbuf[have..cap], deadline);
+        match got {
+            Err(e) => {
+                if e.kind == socket::TIMEOUT {
+                    // A timed-out read leaves the TLS stream usable: cancel the stream and
+                    // keep the connection (the RST_STREAM goes out with the next call).
+                    let q: bool = conn::reset_stream(&mut c, stream, H2_CANCEL);
+                    return net_failure(e, true, true);
+                }
+                l.broken = true;
+                return net_failure(e, true, true);
+            }
+            Ok(k) => {
+                if k == 0 || k > cap - have {
+                    // The server closed the connection in the middle of the call.
+                    l.broken = true;
+                    return failure(KIND_TRANSPORT, tn_status::UNKNOWN, true);
+                }
+                l.have = have + k;
+            }
+        }
+        let mut f: Flow = Flow { done: false, cancel: false };
+        let o: Outcome = drain(&s, &mut c, &mut l, &mut r, &mut a, &mut reply, max, deadline, &mut f);
+        if f.done {
+            if f.cancel && !l.broken {
+                let q: bool = conn::reset_stream(&mut c, stream, H2_CANCEL);
+                let flushed: bool = flush_now(&s, &mut c, &mut l, deadline);
+            }
+            return o;
+        }
+    }
+    l.broken = true;
+    failure(KIND_PROTOCOL, tn_status::INTERNAL, true)
+}
+
+/// Whether the buffers of `l` have their sizes.
+fn sized(l: &Link) -> bool {
+    l.inbuf.len() == tn_call::IN_CAP && l.out.len() == tn_call::OUT_CAP
+        && l.fields.len() == tn_call::FIELDS_CAP && l.list.len() == tn_call::LIST_CAP
+        && l.text.len() == tn_call::TEXT_CAP && l.have < tn_call::IN_CAP
+}
+
+/// A vector of `n` zero octets, or `None` when memory runs out.
+fn zero_vec(n: usize) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut v: Vec<u8> = vec_new();
+    let ok: bool = vec_try_reserve(&mut v, n);
+    if !ok {
+        return None;
+    }
+    let mut i: usize = 0;
+    while i < n
+        decreases n - i
+    {
+        if v.len() >= vec_capacity(&v) {
+            return None;
+        }
+        vec_push(&mut v, 0);
+        i = i + 1;
+    }
+    Some(v)
+}
+
+/// Whether the server's leaf certificate hashes to one of `pins`.
+fn leaf_pinned(s: &socket::TlsStream, pins: &[u8]) -> bool
+    uses alloc, net
+{
+    let made: Option<Vec<u8>> = zero_vec(65536);
+    match made {
+        None => false,
+        Some(der) => {
+            let mut buf: Vec<u8> = der;
+            let got: Result<usize, socket::NetError> = s.peer_certificate(&mut buf);
+            match got {
+                Ok(n) => {
+                    if n > buf.len() {
+                        return false;
+                    }
+                    let digest: [u8; 32] = sha2::digest(&buf[0..n]);
+                    tn_call::pinned(&pins, &digest)
+                }
+                Err(_) => false,
+            }
+        }
+    }
+}
+
+/// Connects to `t` (TCP, TLS 1.3 with ALPN `h2` required, client certificate, server name
+/// and pin checks) within `earliest(deadline, now + t.connect_ms)`. Nothing is sent.
+fn open(t: &Target, deadline: u64) -> Result<socket::TlsStream, Outcome>
+    uses alloc, net, time
+{
+    let mut clk: deadline::Clock = deadline::clock();
+    let limit: u64 = clk.after(t.connect_ms);
+    let d: u64 = deadline::earliest(deadline, limit);
+    let bound: bool = d == deadline;
+    if t.roots.len() == 0 {
+        // An empty trust list would fall back to the system store: refused.
+        return Err(failure(KIND_LOCAL, tn_status::INVALID_ARGUMENT, false));
+    }
+    let tcp: Result<socket::TcpStream, socket::NetError> = socket::connect(&t.host, t.port, d);
+    match tcp {
+        Err(e) => {
+            return Err(net_failure(e, false, bound));
+        }
+        Ok(sock) => {
+            let alpn: [u8; 3] = socket::ALPN_H2;
+            let tls: Result<socket::TlsStream, socket::NetError> =
+                sock.tls_client(&t.server_name, &t.roots, &t.cert_chain, &t.key, &alpn, true, d);
+            match tls {
+                Err(e) => {
+                    return Err(net_failure(e, false, bound));
+                }
+                Ok(ts) => {
+                    let mut sel: [u8; 255] = [0u8; 255];
+                    let chosen: Result<usize, socket::NetError> = ts.alpn(&mut sel);
+                    let mut h2: bool = false;
+                    match chosen {
+                        Ok(n) => {
+                            h2 = n == 2 && sel[0] == 104 && sel[1] == 50;
+                        }
+                        Err(_) => {}
+                    }
+                    if !h2 {
+                        // "RPC peer did not negotiate HTTP/2".
+                        let r: i64 = ts.close();
+                        return Err(failure(KIND_TRANSPORT, tn_status::UNAVAILABLE, false));
+                    }
+                    if t.pins.len() > 0 {
+                        let ok: bool = leaf_pinned(&ts, &t.pins);
+                        if !ok {
+                            // "configured peer certificate does not match".
+                            let r: i64 = ts.close();
+                            return Err(failure(KIND_TRANSPORT, tn_status::UNAVAILABLE, false));
+                        }
+                    }
+                    return Ok(ts);
+                }
+            }
+        }
+    }
+}
+
+/// Closes the connection, if any.
+fn shutdown(live: Option<socket::TlsStream>)
+    uses net
+{
+    match live {
+        Some(s) => {
+            let r: i64 = s.close();
+        }
+        None => {}
+    }
+}
+
+/// Keeps `s` in `live` for the next call, or closes it when the connection cannot carry
+/// another stream.
+fn keep_or_close(live: &mut Option<socket::TlsStream>, s: socket::TlsStream, l: &Link)
+    uses net
+{
+    if l.broken || l.draining {
+        let r: i64 = s.close();
+        return;
+    }
+    let prev: Option<socket::TlsStream> = mem_replace(&mut live, Some(s));
+    shutdown(prev);
+}
+
+/// One unary call: on the open connection when it is still usable, otherwise on a new one.
+fn unary(
+    live: &mut Option<socket::TlsStream>,
+    c: &mut Conn,
+    l: &mut Link,
+    t: &Target,
+    w: &Work,
+    reply: &mut Reply,
+) -> Outcome
+    uses alloc, net, time
+    requires conn::conn_ok(c)
+    ensures conn::conn_ok(c)
+    ensures tn_call::outcome_ok(result)
+{
+    let old_body: Vec<u8> = mem_replace(&mut reply.body, vec_new());
+    let old_message: Vec<u8> = mem_replace(&mut reply.message, vec_new());
+    let old_details: Vec<u8> = mem_replace(&mut reply.details, vec_new());
+    if !sized(&l) {
+        return failure(KIND_LOCAL, tn_status::INTERNAL, false);
+    }
+    if w.msg.len() > t.max_send || w.msg.len() > tn_call::MAX_MESSAGE {
+        // tonic: "Error, encoded message length too large".
+        return failure(KIND_LOCAL, tn_status::OUT_OF_RANGE, false);
+    }
+    let cur: Option<socket::TlsStream> = mem_replace(&mut live, None);
+    match cur {
+        Some(s) => {
+            let mut usable: bool = !l.broken && !l.draining && !conn::is_closed(&c);
+            if usable {
+                usable = poll_idle(&s, &mut c, &mut l, &mut reply, w.deadline);
+            }
+            if usable {
+                let o: Outcome = exchange(&s, &mut c, &mut l, &t, &w, &mut reply);
+                keep_or_close(&mut live, s, &l);
+                return o;
+            }
+            let r: i64 = s.close();
+        }
+        None => {}
+    }
+    let stale: Conn = mem_replace(&mut c, conn::client(tn_call::STREAM_WINDOW, tn_call::CONN_WINDOW, 16384));
+    l.have = 0;
+    l.draining = false;
+    l.broken = false;
+    if l.connects < 18446744073709551615 {
+        l.connects = l.connects + 1;
+    }
+    let opened: Result<socket::TlsStream, Outcome> = open(&t, w.deadline);
+    match opened {
+        Err(o) => checked(o, true),
+        Ok(s) => {
+            let o: Outcome = exchange(&s, &mut c, &mut l, &t, &w, &mut reply);
+            keep_or_close(&mut live, s, &l);
+            checked(o, true)
+        }
+    }
+}
+
+// =======================================================================================
+// The board shared by callers and workers.
+
+struct Submitted {
+    code: u8,
+    slot: usize,
+    wake: bool,
+    worker: u64,
+}
+
+struct Taken {
+    code: u8,
+    slot: usize,
+    work: Work,
+}
+
+struct Collected {
+    code: u8,
+    done: Done,
+}
+
+struct Finished {
+    wake: bool,
+    caller: u64,
+}
+
+fn no_work() -> Work
+    uses alloc
+{
+    Work { path: vec_new(), token: vec_new(), msg: vec_new(), timed: false, max_recv: 0, deadline: 0 }
+}
+
+fn no_done() -> Done
+    uses alloc
+{
+    Done {
+        outcome: failure(KIND_LOCAL, tn_status::INTERNAL, false),
+        body: vec_new(), message: vec_new(), details: vec_new(),
+    }
+}
+
+fn empty_job() -> Job
+    uses alloc
+{
+    Job { state: FREE, seq: 0, caller: 0, work: no_work(), done: no_done() }
+}
+
+/// Puts `w` into a free slot (lock body). Each slot is replaced as a whole, once.
+fn submit(b: &mut Board, me: u64, w: Work) -> Submitted
+    uses alloc
+{
+    if b.closed {
+        return Submitted { code: SHUT, slot: 0, wake: false, worker: 0 };
+    }
+    let n: usize = b.jobs.len();
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n == b.jobs.len()
+        decreases n - i
+    {
+        if b.jobs[i].state == FREE {
+            let job: Job = Job { state: QUEUED, seq: b.next_seq, caller: me, work: w, done: no_done() };
+            let prev: Job = mem_replace(&mut b.jobs[i], job);
+            if b.next_seq < 18446744073709551615 {
+                b.next_seq = b.next_seq + 1;
+            }
+            let k: usize = b.idle.len();
+            if k > 0 {
+                let worker: u64 = vec_remove(&mut b.idle, k - 1);
+                return Submitted { code: GOT, slot: i, wake: true, worker: worker };
+            }
+            return Submitted { code: GOT, slot: i, wake: false, worker: 0 };
+        }
+        i = i + 1;
+    }
+    Submitted { code: FULL, slot: 0, wake: false, worker: 0 }
+}
+
+/// Registers worker `me` as idle once (lock body helper).
+fn register_idle(b: &mut Board, me: u64)
+    uses alloc
+{
+    let k: usize = b.idle.len();
+    let mut j: usize = 0;
+    while j < k
+        invariant j <= k && k == b.idle.len()
+        decreases k - j
+    {
+        if b.idle[j] == me {
+            return;
+        }
+        j = j + 1;
+    }
+    let ok: bool = vec_try_reserve(&mut b.idle, 1);
+    if ok {
+        vec_push(&mut b.idle, me);
+    }
+}
+
+/// Takes the oldest queued job for worker `me`, or registers it as idle (lock body).
+fn take_job(b: &mut Board, me: u64) -> Taken
+    uses alloc
+{
+    let n: usize = b.jobs.len();
+    let mut best: usize = n;
+    let mut best_seq: u64 = 18446744073709551615;
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n == b.jobs.len()
+        invariant best == n || best < n
+        decreases n - i
+    {
+        if b.jobs[i].state == QUEUED && (best == n || b.jobs[i].seq < best_seq) {
+            best = i;
+            best_seq = b.jobs[i].seq;
+        }
+        i = i + 1;
+    }
+    if best < n && best < b.jobs.len() {
+        let prior: Job = mem_replace(&mut b.jobs[best], empty_job());
+        let mut j: Job = prior;
+        let w: Work = mem_replace(&mut j.work, no_work());
+        j.state = RUNNING;
+        if best < b.jobs.len() {
+            let blank: Job = mem_replace(&mut b.jobs[best], j);
+        }
+        return Taken { code: GOT, slot: best, work: w };
+    }
+    if b.closed {
+        if b.workers > 0 {
+            b.workers = b.workers - 1;
+        }
+        return Taken { code: SHUT, slot: 0, work: no_work() };
+    }
+    register_idle(&mut b, me);
+    Taken { code: IDLE, slot: 0, work: no_work() }
+}
+
+/// Stores the response of the job in `slot` (lock body).
+fn finish_job(b: &mut Board, slot: usize, d: Done) -> Finished
+    uses alloc
+{
+    if slot >= b.jobs.len() {
+        return Finished { wake: false, caller: 0 };
+    }
+    let st: u8 = b.jobs[slot].state;
+    if st == RUNNING {
+        let caller: u64 = b.jobs[slot].caller;
+        let seq: u64 = b.jobs[slot].seq;
+        let job: Job = Job { state: DONE, seq: seq, caller: caller, work: no_work(), done: d };
+        let prev: Job = mem_replace(&mut b.jobs[slot], job);
+        return Finished { wake: true, caller: caller };
+    }
+    if st == ABANDONED {
+        let prev: Job = mem_replace(&mut b.jobs[slot], empty_job());
+    }
+    Finished { wake: false, caller: 0 }
+}
+
+/// The caller's look at its slot (lock body). `mode` UNQUEUE gives up a job that no
+/// worker took yet; ABANDON also gives up a running one.
+fn collect(b: &mut Board, slot: usize, mode: u8) -> Collected
+    uses alloc
+{
+    if slot >= b.jobs.len() {
+        return Collected { code: LOST, done: no_done() };
+    }
+    let st: u8 = b.jobs[slot].state;
+    if st == DONE {
+        let prior: Job = mem_replace(&mut b.jobs[slot], empty_job());
+        let mut j: Job = prior;
+        let d: Done = mem_replace(&mut j.done, no_done());
+        return Collected { code: GOT, done: d };
+    }
+    if st == QUEUED && mode != LOOK {
+        let prior: Job = mem_replace(&mut b.jobs[slot], empty_job());
+        return Collected { code: GAVE_UP_QUEUED, done: no_done() };
+    }
+    if st == RUNNING && mode == ABANDON {
+        let caller: u64 = b.jobs[slot].caller;
+        let seq: u64 = b.jobs[slot].seq;
+        let job: Job = Job { state: ABANDONED, seq: seq, caller: caller, work: no_work(), done: no_done() };
+        let prior: Job = mem_replace(&mut b.jobs[slot], job);
+        return Collected { code: GAVE_UP_RUNNING, done: no_done() };
+    }
+    if st == QUEUED || st == RUNNING {
+        return Collected { code: WAITING, done: no_done() };
+    }
+    Collected { code: LOST, done: no_done() }
+}
+
+/// Marks the board closed and hands back the idle workers to wake (lock body).
+fn close_board(b: &mut Board) -> Vec<u64>
+    uses alloc
+{
+    b.closed = true;
+    mem_replace(&mut b.idle, vec_new())
+}
+
+/// A worker that could not get buffers leaves the board (lock body).
+fn leave(b: &mut Board) -> u64 {
+    if b.workers > 0 {
+        b.workers = b.workers - 1;
+    }
+    b.workers
+}
+
+/// Counts a worker in (lock body).
+fn count_worker(b: &mut Board) -> u64 {
+    if b.workers < 18446744073709551615 {
+        b.workers = b.workers + 1;
+    }
+    b.workers
+}
+
+fn taken_work(t: Taken) -> Work
+    uses alloc
+{
+    let mut q: Taken = t;
+    mem_replace(&mut q.work, no_work())
+}
+
+fn collected_done(c: Collected) -> Done
+    uses alloc
+{
+    let mut q: Collected = c;
+    mem_replace(&mut q.done, no_done())
+}
+
+/// A copy of `s`, or `None` when memory runs out.
+fn copy(s: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut v: Vec<u8> = vec_new();
+    let ok: bool = vec_try_reserve(&mut v, s.len());
+    if !ok {
+        return None;
+    }
+    vec_extend_from_slice(&mut v, &s);
+    Some(v)
+}
+
+fn copy_target(t: &Target) -> Option<Target>
+    uses alloc
+{
+    Some(Target {
+        host: copy(&t.host)?,
+        port: t.port,
+        server_name: copy(&t.server_name)?,
+        authority: copy(&t.authority)?,
+        roots: copy(&t.roots)?,
+        cert_chain: copy(&t.cert_chain)?,
+        key: copy(&t.key)?,
+        pins: copy(&t.pins)?,
+        connect_ms: t.connect_ms,
+        max_send: t.max_send,
+    })
+}
+
+/// The worker task: owns one connection and serves jobs until the pool closes.
+fn worker(cell: Shared<Mutex<Board>>, t: Target)
+    uses alloc, net, time, thread
+{
+    let me: u64 = task_current();
+    let made: Option<tn_call::Link> = tn_call::new_link();
+    let mut link: tn_call::Link = match made {
+        Some(l) => l,
+        None => {
+            // Without buffers this worker serves nothing; it leaves the board.
+            let gone: u64 = lock_leave(&cell);
+            return;
+        }
+    };
+    let mut c: Conn = conn::client(tn_call::STREAM_WINDOW, tn_call::CONN_WINDOW, 16384);
+    let mut live: Option<socket::TlsStream> = None;
+    let mut reply: Reply = Reply { body: vec_new(), message: vec_new(), details: vec_new() };
+    let mut rounds: u64 = 0;
+    while rounds < ROUNDS
+        invariant conn::conn_ok(c)
+        decreases ROUNDS - rounds
+    {
+        rounds = rounds + 1;
+        let tk: Taken = cell.with_lock(|b: &mut Board| take_job(&mut b, me));
+        if tk.code == SHUT {
+            break;
+        }
+        if tk.code == IDLE {
+            let mut clk: deadline::Clock = deadline::clock();
+            let until: u64 = clk.after(IDLE_PARK_MS);
+            let parked: i64 = task_park(until);
+            continue;
+        }
+        let slot: usize = tk.slot;
+        let w: Work = taken_work(tk);
+        let o: Outcome = unary(&mut live, &mut c, &mut link, &t, &w, &mut reply);
+        let rb: Vec<u8> = mem_replace(&mut reply.body, vec_new());
+        let rm: Vec<u8> = mem_replace(&mut reply.message, vec_new());
+        let rd: Vec<u8> = mem_replace(&mut reply.details, vec_new());
+        let d: Done = Done { outcome: o, body: rb, message: rm, details: rd };
+        let f: Finished = cell.with_lock(move |b: &mut Board| finish_job(&mut b, slot, d));
+        if f.wake {
+            task_unpark(f.caller);
+        }
+    }
+    shutdown(live);
+}
+
+fn lock_leave(cell: &Shared<Mutex<Board>>) -> u64
+    uses thread
+{
+    cell.with_lock(|b: &mut Board| leave(&mut b))
+}
+
+fn lock_count(cell: &Shared<Mutex<Board>>) -> u64
+    uses thread
+{
+    cell.with_lock(|b: &mut Board| count_worker(&mut b))
+}
+
+fn spawn_worker(mine: Shared<Mutex<Board>>, tc: Target) -> bool
+    uses alloc, net, time, thread
+{
+    let spawned: Result<Task<()>, AllocError> = task::spawn(move || worker(mine, tc));
+    match spawned {
+        Ok(h) => {
+            task_detach(h);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+pub fn start(t: &Target, workers: u64, queue: u64) -> Option<Pool> {
+    if !tn_call::target_ok(&t) {
+        return None;
+    }
+    if workers == 0 || workers > MAX_WORKERS || queue > MAX_QUEUE {
+        return None;
+    }
+    let slots: usize = (workers + queue) as usize;
+    let mut jobs: Vec<Job> = vec_new();
+    let ok: bool = vec_try_reserve(&mut jobs, slots);
+    if !ok {
+        return None;
+    }
+    let mut i: usize = 0;
+    while i < slots
+        invariant i <= slots
+        decreases slots - i
+    {
+        if jobs.len() >= vec_capacity(&jobs) {
+            return None;
+        }
+        vec_push(&mut jobs, empty_job());
+        i = i + 1;
+    }
+    let mut idle: Vec<u64> = vec_new();
+    let ok2: bool = vec_try_reserve(&mut idle, workers as usize);
+    if !ok2 {
+        return None;
+    }
+    let board: Board = Board { jobs: jobs, next_seq: 0, idle: idle, closed: false, workers: 0 };
+    let made: Option<Shared<Mutex<Board>>> = shared_try_new(Mutex::new(board));
+    let cell: Shared<Mutex<Board>> = match made {
+        Some(c) => c,
+        None => {
+            return None;
+        }
+    };
+    let mut started: u64 = 0;
+    let mut k: u64 = 0;
+    while k < workers
+        invariant k <= workers && started <= k
+        decreases workers - k
+    {
+        k = k + 1;
+        let copied: Option<Target> = copy_target(&t);
+        match copied {
+            None => {}
+            Some(tc) => {
+                let counted: u64 = lock_count(&cell);
+                let mine: Shared<Mutex<Board>> = shared_clone(&cell);
+                let ok3: bool = spawn_worker(mine, tc);
+                if ok3 {
+                    started = started + 1;
+                } else {
+                    let gone: u64 = lock_leave(&cell);
+                }
+            }
+        }
+    }
+    if started == 0 {
+        return None;
+    }
+    Some(Pool { cell: Some(cell) })
+}
+
+pub fn share(p: &Pool) -> Option<Pool> {
+    match p.cell {
+        None => None,
+        Some(cell) => Some(Pool { cell: Some(shared_clone(&cell)) }),
+    }
+}
+
+/// Moves a finished job's response into `reply` and returns its checked outcome.
+fn deliver(d: Done, reply: &mut Reply) -> Outcome
+    uses alloc
+    ensures tn_call::outcome_ok(result)
+{
+    let mut q: Done = d;
+    let body: Vec<u8> = mem_replace(&mut q.body, vec_new());
+    let message: Vec<u8> = mem_replace(&mut q.message, vec_new());
+    let details: Vec<u8> = mem_replace(&mut q.details, vec_new());
+    let b0: Vec<u8> = mem_replace(&mut reply.body, body);
+    let m0: Vec<u8> = mem_replace(&mut reply.message, message);
+    let d0: Vec<u8> = mem_replace(&mut reply.details, details);
+    let o: Outcome = q.outcome;
+    checked(o, o.fresh)
+}
+
+fn call_cell(
+    cell: &Shared<Mutex<Board>>,
+    path: &[u8],
+    token: &[u8],
+    timed: bool,
+    msg: Vec<u8>,
+    max_recv: usize,
+    deadline: u64,
+    reply: &mut Reply,
+) -> Outcome
+    uses alloc, thread, time
+    ensures tn_call::outcome_ok(result)
+{
+    let me: u64 = task_current();
+    let p: Option<Vec<u8>> = copy(&path);
+    let tk: Option<Vec<u8>> = copy(&token);
+    let w: Work = match p {
+        None => {
+            return failure(KIND_LOCAL, tn_status::RESOURCE_EXHAUSTED, false);
+        }
+        Some(pv) => match tk {
+            None => {
+                return failure(KIND_LOCAL, tn_status::RESOURCE_EXHAUSTED, false);
+            }
+            Some(tv) => Work { path: pv, token: tv, msg: msg, timed: timed, max_recv: max_recv, deadline: deadline },
+        },
+    };
+    let sb: Submitted = cell.with_lock(move |b: &mut Board| submit(&mut b, me, w));
+    if sb.code == SHUT {
+        return failure(KIND_LOCAL, tn_status::UNAVAILABLE, false);
+    }
+    if sb.code != GOT {
+        return failure(KIND_LOCAL, tn_status::RESOURCE_EXHAUSTED, false);
+    }
+    if sb.wake {
+        task_unpark(sb.worker);
+    }
+    let slot: usize = sb.slot;
+    let hard: u64 = deadline::after(deadline, GRACE_MS);
+    let mut clk: deadline::Clock = deadline::clock();
+    let mut rounds: u64 = 0;
+    while rounds < ROUNDS
+        decreases ROUNDS - rounds
+    {
+        rounds = rounds + 1;
+        let now: u64 = clk.now();
+        let mut mode: u8 = LOOK;
+        if deadline::expired(hard, now) {
+            mode = ABANDON;
+        } else if deadline::expired(deadline, now) {
+            mode = UNQUEUE;
+        }
+        let col: Collected = cell.with_lock(move |b: &mut Board| collect(&mut b, slot, mode));
+        if col.code == GOT {
+            return deliver(collected_done(col), &mut reply);
+        }
+        if col.code == GAVE_UP_QUEUED {
+            return failure(KIND_TIMEOUT, tn_status::DEADLINE_EXCEEDED, false);
+        }
+        if col.code == GAVE_UP_RUNNING {
+            return failure(KIND_TIMEOUT, tn_status::DEADLINE_EXCEEDED, true);
+        }
+        if col.code != WAITING {
+            return failure(KIND_LOCAL, tn_status::INTERNAL, true);
+        }
+        let until: u64 = if deadline::expired(deadline, now) { hard } else { deadline };
+        let parked: i64 = task_park(until);
+    }
+    failure(KIND_TIMEOUT, tn_status::DEADLINE_EXCEEDED, true)
+}
+
+pub fn call(
+    p: &Pool,
+    path: &[u8],
+    token: &[u8],
+    timed: bool,
+    msg: Vec<u8>,
+    max_recv: usize,
+    deadline: u64,
+    reply: &mut Reply,
+) -> Outcome {
+    match p.cell {
+        None => failure(KIND_LOCAL, tn_status::UNAVAILABLE, false),
+        Some(cell) => call_cell(&cell, &path, &token, timed, msg, max_recv, deadline, &mut reply),
+    }
+}
+
+fn close_cell(cell: &Shared<Mutex<Board>>) -> bool
+    uses alloc, thread
+{
+    let idle: Vec<u64> = cell.with_lock(|b: &mut Board| close_board(&mut b));
+    let n: usize = idle.len();
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n == idle.len()
+        decreases n - i
+    {
+        task_unpark(idle[i]);
+        i = i + 1;
+    }
+    true
+}
+
+pub fn close(p: &Pool) -> bool {
+    match p.cell {
+        None => false,
+        Some(cell) => {
+            close_cell(&cell)
+        }
+    }
+}

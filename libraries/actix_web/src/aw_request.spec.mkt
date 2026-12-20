@@ -1,0 +1,164 @@
+// The request as a handler sees it, without the codec: method, path and query
+// spans, path captures, header lookup and the body bytes. `aw_conn::next`
+// fills one per request; `aw_conn::Request` wraps it so that it is answered
+// exactly once. Spans are byte offsets: header spans into `head`, capture
+// spans into `path`. A span read from a function here still needs a bounds
+// check before slicing (`s <= e && e <= v.len()`), because facts about `Vec`
+// fields do not cross calls (NOTES.md, "Checker limits").
+
+/// One parsed request.
+pub struct RequestData {
+    /// The request head as received: request line, fields and final CRLF.
+    pub head: Vec<u8>,
+    /// Field `k` is `fields[4k..4k+4) = [name_start, name_end, value_start,
+    /// value_end]`, offsets into `head`, values without surrounding blanks.
+    pub fields: Vec<usize>,
+    /// The number of fields.
+    pub count: usize,
+    /// The method `head[method_s..method_e)`.
+    pub method_s: usize,
+    pub method_e: usize,
+    /// The request target `head[target_s..target_e)`.
+    pub target_s: usize,
+    pub target_e: usize,
+    /// End of the raw path: the `?` before the query, or `target_e`.
+    pub path_e: usize,
+    /// 0 for HTTP/1.0, 1 for HTTP/1.1.
+    pub minor: usize,
+    /// The path after actix-router's requoting (`aw_route::requote`); routing
+    /// and captures use it.
+    pub path: Vec<u8>,
+    /// The id `route` returned.
+    pub route: i64,
+    /// Capture `k` of the matched pattern is `path[caps[2k]..caps[2k+1])`.
+    pub caps: Vec<usize>,
+    /// The body, once `Conn::read_body` or `Conn::read_json` succeeded.
+    pub body: Vec<u8>,
+    /// `h1_framing::BODY_NONE`, `BODY_LENGTH` or `BODY_CHUNKED`.
+    pub framing: i64,
+    /// The Content-Length for `BODY_LENGTH`.
+    pub declared: u64,
+    /// The body has been read into `body`, or there is none.
+    pub body_read: bool,
+    /// The request allows the connection to stay open (`h1_framing::keep_alive`).
+    pub keep_alive: bool,
+    /// CORS: the Origin field echoed in Access-Control-Allow-Origin, or -1.
+    pub origin: i64,
+}
+
+/// `bearer`: one Authorization field of the form `Bearer <token>`.
+pub const BEARER_OK: i64 = 1;
+/// `bearer`: no Authorization field ("missing bearer").
+pub const BEARER_MISSING: i64 = 0;
+/// `bearer`: more than one Authorization field ("duplicate bearer").
+pub const BEARER_DUPLICATE: i64 = -1;
+/// `bearer`: not `Bearer ` followed by a non-empty visible token.
+pub const BEARER_INVALID: i64 = -2;
+
+impl RequestData {
+    /// Whether the method is `m` (case-sensitive, as `http::Method`).
+    pub fn method_is(&self, m: &[u8]) -> bool
+        ensures result ==> self.method_s <= self.method_e && self.method_e <= self.head.len()
+            && self.method_e - self.method_s == m.len();
+
+    /// Whether the method is HEAD.
+    pub fn is_head(&self) -> bool
+        ensures result ==> self.method_s <= self.method_e && self.method_e - self.method_s == 4;
+
+    /// The first field named `name` (lower case; names compare ignoring case):
+    /// its index, with its value span in `span[0..2)`, or -1.
+    /// (`HeaderMap::get`.)
+    pub fn header(&self, name: &[u8], span: &mut [usize]) -> i64
+        ensures span.len() == old(span).len()
+        ensures result >= -1
+        ensures result >= 0 ==> span.len() >= 2 && span[0] <= span[1]
+        ensures self.count == 0 ==> result == -1;
+
+    /// The only field named `name`: its index and value span, -1 when there is
+    /// none, -2 when there is more than one.
+    pub fn single_header(&self, name: &[u8], span: &mut [usize]) -> i64
+        ensures span.len() == old(span).len()
+        ensures result >= -2
+        ensures result >= 0 ==> span.len() >= 2 && span[0] <= span[1]
+        ensures self.count == 0 ==> result == -1;
+
+    /// The operator gateway's bearer rule (`verify_operator_bearer`): exactly
+    /// one Authorization field, `Bearer ` then a non-empty token of visible
+    /// ASCII. On `BEARER_OK` the token span is `span[0..2)`.
+    pub fn bearer(&self, span: &mut [usize]) -> i64
+        ensures span.len() == old(span).len()
+        ensures result == BEARER_OK || result == BEARER_MISSING || result == BEARER_DUPLICATE
+            || result == BEARER_INVALID
+        ensures result == BEARER_OK ==> span.len() >= 2 && span[0] < span[1]
+        ensures self.count == 0 ==> result == BEARER_MISSING;
+
+    /// The query parameter `name` (see `h1_target::query_param`): the number of
+    /// pairs with that name, the raw value span of the first in `span[0..2)`;
+    /// 0 when there is no query.
+    pub fn query(&self, name: &[u8], span: &mut [usize]) -> i64
+        ensures span.len() == old(span).len()
+        ensures result >= -43
+        ensures self.path_e >= self.target_e ==> result == 0;
+
+    /// The span of capture `k` of the matched route in `path`.
+    pub fn capture(&self, k: usize, span: &mut [usize]) -> bool
+        ensures span.len() == old(span).len()
+        ensures result ==> span.len() >= 2 && span[0] <= span[1];
+
+    /// actix-web's JSON content-type rule: the first Content-Type field is a
+    /// media type whose subtype is `json` or ends in `+json`.
+    pub fn content_type_json(&self) -> bool
+        ensures self.count == 0 ==> !result;
+
+    /// actix-web's `web::Form` content-type rule (`UrlEncoded::new`): the
+    /// first Content-Type field is a well-formed media type
+    /// `application/x-www-form-urlencoded` (any case), and its `charset`
+    /// parameter, if any, is a WHATWG label of UTF-8 (`utf-8`, `utf8`,
+    /// `unicode-1-1-utf-8`, `unicode11utf8`, `unicode20utf8`,
+    /// `x-unicode20utf8`; any case, optionally quoted). actix also accepts the
+    /// other WHATWG encodings and decodes with them; they are refused here
+    /// (NOTES.md).
+    pub fn content_type_form(&self) -> bool
+        ensures self.count == 0 ==> !result;
+
+    /// Whether the requoted path is exactly `p`.
+    pub fn path_is(&self, p: &[u8]) -> bool
+        ensures result ==> self.path.len() == p.len();
+
+    /// Route through `table` (`aw_route::route`) and keep the id and captures.
+    pub fn route(&mut self, table: &[u8]) -> i64
+        uses alloc
+        ensures result == self.route
+        ensures table.len() == 0 ==> result == 0;
+
+    /// The `Allow` value for a 405 (`aw_route::allowed`) in `out`.
+    pub fn allowed(&self, table: &[u8], out: &mut [u8]) -> i64
+        ensures out.len() == old(out).len()
+        ensures table.len() == 0 ==> result == 0;
+}
+
+example RequestData::method_is(RequestData { head: [71, 69, 84, 32, 47, 97, 63, 120, 61, 49, 32, 72, 84, 84, 80, 47, 49, 46, 49, 13, 10, 72, 111, 115, 116, 58, 32, 104, 13, 10, 65, 117, 116, 104, 111, 114, 105, 122, 97, 116, 105, 111, 110, 58, 32, 66, 101, 97, 114, 101, 114, 32, 116, 111, 107, 13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 84, 121, 112, 101, 58, 32, 97, 112, 112, 108, 105, 99, 97, 116, 105, 111, 110, 47, 106, 115, 111, 110, 13, 10, 13, 10], fields: [21, 25, 27, 28, 30, 43, 45, 55, 57, 69, 71, 87], count: 3, method_s: 0, method_e: 3, target_s: 4, target_e: 10, path_e: 6, minor: 1, path: [47, 97], route: 0, caps: [0, 2], body: [], framing: 0, declared: 0, body_read: true, keep_alive: true, origin: -1 }, [71, 69, 84]) == true;
+example RequestData::method_is(RequestData { head: [], fields: [], count: 0, method_s: 0, method_e: 0, target_s: 0, target_e: 0, path_e: 0, minor: 1, path: [], route: 0, caps: [], body: [], framing: 0, declared: 0, body_read: true, keep_alive: true, origin: -1 }, [71, 69, 84]) != true;
+example RequestData::is_head(RequestData { head: [71, 69, 84, 32, 47, 97, 63, 120, 61, 49, 32, 72, 84, 84, 80, 47, 49, 46, 49, 13, 10, 72, 111, 115, 116, 58, 32, 104, 13, 10, 65, 117, 116, 104, 111, 114, 105, 122, 97, 116, 105, 111, 110, 58, 32, 66, 101, 97, 114, 101, 114, 32, 116, 111, 107, 13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 84, 121, 112, 101, 58, 32, 97, 112, 112, 108, 105, 99, 97, 116, 105, 111, 110, 47, 106, 115, 111, 110, 13, 10, 13, 10], fields: [21, 25, 27, 28, 30, 43, 45, 55, 57, 69, 71, 87], count: 3, method_s: 0, method_e: 3, target_s: 4, target_e: 10, path_e: 6, minor: 1, path: [47, 97], route: 0, caps: [0, 2], body: [], framing: 0, declared: 0, body_read: true, keep_alive: true, origin: -1 }) == false;
+example RequestData::is_head(RequestData { head: [], fields: [], count: 0, method_s: 0, method_e: 0, target_s: 0, target_e: 0, path_e: 0, minor: 1, path: [], route: 0, caps: [], body: [], framing: 0, declared: 0, body_read: true, keep_alive: true, origin: -1 }) != true;
+example RequestData::header(RequestData { head: [], fields: [], count: 0, method_s: 0, method_e: 0, target_s: 0, target_e: 0, path_e: 0, minor: 1, path: [], route: 0, caps: [], body: [], framing: 0, declared: 0, body_read: true, keep_alive: true, origin: -1 }, [104, 111, 115, 116], [0, 0] => [0, 0]) == -1;
+example RequestData::header(RequestData { head: [], fields: [], count: 0, method_s: 0, method_e: 0, target_s: 0, target_e: 0, path_e: 0, minor: 1, path: [], route: 0, caps: [], body: [], framing: 0, declared: 0, body_read: true, keep_alive: true, origin: -1 }, [104, 111, 115, 116], [0, 0] => [0, 0]) != 0;
+example RequestData::single_header(RequestData { head: [], fields: [], count: 0, method_s: 0, method_e: 0, target_s: 0, target_e: 0, path_e: 0, minor: 1, path: [], route: 0, caps: [], body: [], framing: 0, declared: 0, body_read: true, keep_alive: true, origin: -1 }, [104, 111, 115, 116], [0, 0] => [0, 0]) == -1;
+example RequestData::single_header(RequestData { head: [], fields: [], count: 0, method_s: 0, method_e: 0, target_s: 0, target_e: 0, path_e: 0, minor: 1, path: [], route: 0, caps: [], body: [], framing: 0, declared: 0, body_read: true, keep_alive: true, origin: -1 }, [104, 111, 115, 116], [0, 0] => [0, 0]) != 0;
+example RequestData::bearer(RequestData { head: [], fields: [], count: 0, method_s: 0, method_e: 0, target_s: 0, target_e: 0, path_e: 0, minor: 1, path: [], route: 0, caps: [], body: [], framing: 0, declared: 0, body_read: true, keep_alive: true, origin: -1 }, [0, 0] => [0, 0]) == 0;
+example RequestData::bearer(RequestData { head: [], fields: [], count: 0, method_s: 0, method_e: 0, target_s: 0, target_e: 0, path_e: 0, minor: 1, path: [], route: 0, caps: [], body: [], framing: 0, declared: 0, body_read: true, keep_alive: true, origin: -1 }, [0, 0] => [0, 0]) != 1;
+example RequestData::query(RequestData { head: [], fields: [], count: 0, method_s: 0, method_e: 0, target_s: 0, target_e: 0, path_e: 0, minor: 1, path: [], route: 0, caps: [], body: [], framing: 0, declared: 0, body_read: true, keep_alive: true, origin: -1 }, [120], [0, 0] => [0, 0]) == 0;
+example RequestData::query(RequestData { head: [], fields: [], count: 0, method_s: 0, method_e: 0, target_s: 0, target_e: 0, path_e: 0, minor: 1, path: [], route: 0, caps: [], body: [], framing: 0, declared: 0, body_read: true, keep_alive: true, origin: -1 }, [120], [0, 0] => [0, 0]) != 1;
+example RequestData::capture(RequestData { head: [71, 69, 84, 32, 47, 97, 63, 120, 61, 49, 32, 72, 84, 84, 80, 47, 49, 46, 49, 13, 10, 72, 111, 115, 116, 58, 32, 104, 13, 10, 65, 117, 116, 104, 111, 114, 105, 122, 97, 116, 105, 111, 110, 58, 32, 66, 101, 97, 114, 101, 114, 32, 116, 111, 107, 13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 84, 121, 112, 101, 58, 32, 97, 112, 112, 108, 105, 99, 97, 116, 105, 111, 110, 47, 106, 115, 111, 110, 13, 10, 13, 10], fields: [21, 25, 27, 28, 30, 43, 45, 55, 57, 69, 71, 87], count: 3, method_s: 0, method_e: 3, target_s: 4, target_e: 10, path_e: 6, minor: 1, path: [47, 97], route: 0, caps: [0, 2], body: [], framing: 0, declared: 0, body_read: true, keep_alive: true, origin: -1 }, 0, [0, 0] => [0, 2]) == true;
+example RequestData::capture(RequestData { head: [], fields: [], count: 0, method_s: 0, method_e: 0, target_s: 0, target_e: 0, path_e: 0, minor: 1, path: [], route: 0, caps: [], body: [], framing: 0, declared: 0, body_read: true, keep_alive: true, origin: -1 }, 0, [] => []) != true;
+example RequestData::content_type_json(RequestData { head: [71, 69, 84, 32, 47, 97, 63, 120, 61, 49, 32, 72, 84, 84, 80, 47, 49, 46, 49, 13, 10, 72, 111, 115, 116, 58, 32, 104, 13, 10, 65, 117, 116, 104, 111, 114, 105, 122, 97, 116, 105, 111, 110, 58, 32, 66, 101, 97, 114, 101, 114, 32, 116, 111, 107, 13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 84, 121, 112, 101, 58, 32, 97, 112, 112, 108, 105, 99, 97, 116, 105, 111, 110, 47, 106, 115, 111, 110, 13, 10, 13, 10], fields: [21, 25, 27, 28, 30, 43, 45, 55, 57, 69, 71, 87], count: 3, method_s: 0, method_e: 3, target_s: 4, target_e: 10, path_e: 6, minor: 1, path: [47, 97], route: 0, caps: [0, 2], body: [], framing: 0, declared: 0, body_read: true, keep_alive: true, origin: -1 }) == true;
+example RequestData::content_type_json(RequestData { head: [], fields: [], count: 0, method_s: 0, method_e: 0, target_s: 0, target_e: 0, path_e: 0, minor: 1, path: [], route: 0, caps: [], body: [], framing: 0, declared: 0, body_read: true, keep_alive: true, origin: -1 }) != true;
+example RequestData::path_is(RequestData { head: [71, 69, 84, 32, 47, 97, 63, 120, 61, 49, 32, 72, 84, 84, 80, 47, 49, 46, 49, 13, 10, 72, 111, 115, 116, 58, 32, 104, 13, 10, 65, 117, 116, 104, 111, 114, 105, 122, 97, 116, 105, 111, 110, 58, 32, 66, 101, 97, 114, 101, 114, 32, 116, 111, 107, 13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 84, 121, 112, 101, 58, 32, 97, 112, 112, 108, 105, 99, 97, 116, 105, 111, 110, 47, 106, 115, 111, 110, 13, 10, 13, 10], fields: [21, 25, 27, 28, 30, 43, 45, 55, 57, 69, 71, 87], count: 3, method_s: 0, method_e: 3, target_s: 4, target_e: 10, path_e: 6, minor: 1, path: [47, 97], route: 0, caps: [0, 2], body: [], framing: 0, declared: 0, body_read: true, keep_alive: true, origin: -1 }, [47, 97]) == true;
+example RequestData::path_is(RequestData { head: [], fields: [], count: 0, method_s: 0, method_e: 0, target_s: 0, target_e: 0, path_e: 0, minor: 1, path: [], route: 0, caps: [], body: [], framing: 0, declared: 0, body_read: true, keep_alive: true, origin: -1 }, [47, 97]) != true;
+example RequestData::route(RequestData { head: [], fields: [], count: 0, method_s: 0, method_e: 0, target_s: 0, target_e: 0, path_e: 0, minor: 1, path: [], route: 0, caps: [], body: [], framing: 0, declared: 0, body_read: true, keep_alive: true, origin: -1 } => RequestData { head: [], fields: [], count: 0, method_s: 0, method_e: 0, target_s: 0, target_e: 0, path_e: 0, minor: 1, path: [], route: 0, caps: [], body: [], framing: 0, declared: 0, body_read: true, keep_alive: true, origin: -1 }, []) == 0;
+example RequestData::route(RequestData { head: [], fields: [], count: 0, method_s: 0, method_e: 0, target_s: 0, target_e: 0, path_e: 0, minor: 1, path: [], route: 0, caps: [], body: [], framing: 0, declared: 0, body_read: true, keep_alive: true, origin: -1 } => RequestData { head: [], fields: [], count: 0, method_s: 0, method_e: 0, target_s: 0, target_e: 0, path_e: 0, minor: 1, path: [], route: 0, caps: [], body: [], framing: 0, declared: 0, body_read: true, keep_alive: true, origin: -1 }, []) != 1;
+example RequestData::allowed(RequestData { head: [], fields: [], count: 0, method_s: 0, method_e: 0, target_s: 0, target_e: 0, path_e: 0, minor: 1, path: [], route: 0, caps: [], body: [], framing: 0, declared: 0, body_read: true, keep_alive: true, origin: -1 }, [], [0] => [0]) == 0;
+example RequestData::allowed(RequestData { head: [], fields: [], count: 0, method_s: 0, method_e: 0, target_s: 0, target_e: 0, path_e: 0, minor: 1, path: [], route: 0, caps: [], body: [], framing: 0, declared: 0, body_read: true, keep_alive: true, origin: -1 }, [], [0] => [0]) != 1;
+example RequestData::content_type_form(RequestData { head: [80, 79, 83, 84, 32, 47, 99, 98, 32, 72, 84, 84, 80, 47, 49, 46, 49, 13, 10, 72, 111, 115, 116, 58, 32, 104, 13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 84, 121, 112, 101, 58, 32, 65, 112, 112, 108, 105, 99, 97, 116, 105, 111, 110, 47, 88, 45, 87, 87, 87, 45, 70, 111, 114, 109, 45, 85, 114, 108, 101, 110, 99, 111, 100, 101, 100, 59, 32, 99, 104, 97, 114, 115, 101, 116, 61, 85, 84, 70, 45, 56, 13, 10, 13, 10], fields: [19, 23, 25, 26, 28, 40, 42, 90], count: 2, method_s: 0, method_e: 4, target_s: 5, target_e: 8, path_e: 8, minor: 1, path: [47, 99, 98], route: 0, caps: [], body: [], framing: 0, declared: 0, body_read: true, keep_alive: true, origin: -1 }) == true;
+example RequestData::content_type_form(RequestData { head: [], fields: [], count: 0, method_s: 0, method_e: 0, target_s: 0, target_e: 0, path_e: 0, minor: 1, path: [], route: 0, caps: [], body: [], framing: 0, declared: 0, body_read: true, keep_alive: true, origin: -1 }) != true;
+example RequestData::content_type_form(RequestData { head: [80, 79, 83, 84, 32, 47, 99, 98, 32, 72, 84, 84, 80, 47, 49, 46, 49, 13, 10, 72, 111, 115, 116, 58, 32, 104, 13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 84, 121, 112, 101, 58, 32, 97, 112, 112, 108, 105, 99, 97, 116, 105, 111, 110, 47, 120, 45, 119, 119, 119, 45, 102, 111, 114, 109, 45, 117, 114, 108, 101, 110, 99, 111, 100, 101, 100, 59, 32, 99, 104, 97, 114, 115, 101, 116, 61, 108, 97, 116, 105, 110, 49, 13, 10, 13, 10], fields: [19, 23, 25, 26, 28, 40, 42, 91], count: 2, method_s: 0, method_e: 4, target_s: 5, target_e: 8, path_e: 8, minor: 1, path: [47, 99, 98], route: 0, caps: [], body: [], framing: 0, declared: 0, body_read: true, keep_alive: true, origin: -1 }) == false;

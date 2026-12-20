@@ -89,6 +89,7 @@ fn record(b: &mut ProgramBuilder, i: Intrinsic, args: &[Ty]) -> FnId {
         public: true,
         test: false,
         inline_always: false,
+        clear_registers: false,
         contract_cases: Vec::new(),
         params,
         ret: sig.ret,
@@ -1217,6 +1218,70 @@ fn constant_loans_read_one_copy_in_read_only_data() {
     assert_eq!(c.matches("static const mk_a4_uint8_t mk_const0 =").count(), 1, "{c}");
 }
 
+/// Regression (C0101 "vec_extend_from_slice takes a shared slice" after the proofs had
+/// passed): the source of `vec_extend_from_slice(&mut v, &C)` is a constant loan
+/// (`Arg::Const`), of bytes, of an empty array, or of wider elements.
+#[test]
+fn vectors_extend_from_constant_loans() {
+    use HeapOp::*;
+    let mut b = ProgramBuilder::new("const_extend");
+    let new = heap(&mut b, VecNew, u8t());
+    let reserve = heap(&mut b, VecTryReserve, u8t());
+    let extend = heap(&mut b, VecExtendFromSlice, u8t());
+    let new64 = heap(&mut b, VecNew, u64t());
+    let reserve64 = heap(&mut b, VecTryReserve, u64t());
+    let extend64 = heap(&mut b, VecExtendFromSlice, u64t());
+    b.add_const("main", "H2", Ty::Array(bx(u8t()), 3), s_int_array(IntTy::U8, &[2, 104, 50]));
+    b.add_const("main", "EMPTY", Ty::Array(bx(u8t()), 0), s_int_array(IntTy::U8, &[]));
+    b.add_const("main", "W", Ty::Array(bx(u64t()), 2), s_int_array(IntTy::U64, &[7, 9]));
+    let mut f = FnBuilder::new("main", "main", Ty::Unit);
+    f.uses(Effect::Alloc).uses(Effect::Io);
+    let v = f.local_mut("v", Ty::Vec(bx(u8t())));
+    let w = f.local_mut("w", Ty::Vec(bx(u64t())));
+    let ok = f.local("ok", Ty::Bool);
+    let ok64 = f.local("ok64", Ty::Bool);
+    let n = f.local("n", usize_t());
+    let n64_ = f.local("n64", u64t());
+    let j = f.local("j", usize_t());
+    let byte = f.local("byte", u8t());
+    let byte64 = f.local("byte64", u64t());
+    let k = f.local("k", usize_t());
+    let item = f.local("item", u64t());
+    let body = [
+        vec![
+            call(Some(v), new, vec![]),
+            call(Some(ok), reserve, vec![Arg::Mut(pl(v)), val(idx(6))]),
+            call(None, extend, vec![Arg::Mut(pl(v)), Arg::Const(0)]),
+            call(None, extend, vec![Arg::Mut(pl(v)), Arg::Const(1)]),
+            call(None, extend, vec![Arg::Mut(pl(v)), Arg::Const(0)]),
+            let_(n, Rvalue::Len(pl(v))),
+            let_(n64_, cast(copy(n), IntTy::U64)),
+        ],
+        put(n64_),
+        vec![
+            bounds_check(j, idx(4), pl(v)),
+            let_(byte, Rvalue::Load(pl_index(pl(v), j))),
+            let_(byte64, cast(copy(byte), IntTy::U64)),
+        ],
+        put(byte64),
+        vec![
+            call(Some(w), new64, vec![]),
+            call(Some(ok64), reserve64, vec![Arg::Mut(pl(w)), val(idx(2))]),
+            call(None, extend64, vec![Arg::Mut(pl(w)), Arg::Const(2)]),
+            bounds_check(k, idx(1), pl(w)),
+            let_(item, Rvalue::Load(pl_index(pl(w), k))),
+        ],
+        put(item),
+        vec![st(StmtKind::Drop { place: pl(v) }), st(StmtKind::Drop { place: pl(w) })],
+    ]
+    .concat();
+    main_fn(&mut b, f, body);
+    let program = b.finish();
+    both(&program, &[], "6\n104\n9\n");
+    let c = emit(&program, Mode::Release);
+    assert!(!c.contains("mk_const1"), "the empty array needs no object:\n{c}");
+}
+
 #[test]
 fn tasks_locks_and_atomics_follow_the_runtime_protocol() {
     use BinOp::*;
@@ -1675,4 +1740,47 @@ fn test_suites_take_the_runtime_values_and_0_1_suites_keep_their_bytes() {
     let limit = c.find("mk_rt_set_max_handles(UINT32_C(1024));").expect("handle bound");
     let start = c.find("mk_rt_main(argc, argv, mk_entry, &status, UINT32_C(3), UINT32_C(512));").expect("entry");
     assert!(limit < start, "{c}");
+}
+
+/// D-212: a `#[clear_registers]` function is emitted never inlined, with clang's
+/// `zero_call_used_regs("all")`, after a guard that stops the build on a compiler or target
+/// that cannot honour it. The program computes and prints the same in every build.
+#[test]
+fn cleared_registers_change_only_the_definition_attributes() {
+    let source = "#[clear_registers] fn secret(x: u64, depth: u8) -> u64 decreases depth {
+            if depth > 0 { return secret(x, depth - 1); }
+            let w: u128 = (x as u128) * (x as u128);
+            ((w >> 3) as u64) ^ 0x5a5a
+        }
+        fn main() uses io { let y: u64 = secret(1234567, 1); print_uint(y); println(); }";
+    let program = |text: &str| {
+        let options = makoto_front::Options { package: "clearing".into(), granted: None };
+        makoto_front::check_linked_package_as(
+            makoto_front::LanguageProfile::V0_2, &[("src/main.mkt", text.as_bytes())], &options, &[],
+        ).unwrap_or_else(|e| panic!("{e:?}")).program
+    };
+    let marked = program(source);
+    // Blanks of the same length keep every span, so checked fault messages are equal.
+    let plain = program(&source.replace("#[clear_registers] ", &" ".repeat("#[clear_registers] ".len())));
+    let id = super::function(&marked, "secret");
+    assert!(marked.fns[id.index()].clear_registers);
+    let expected = format!("{}\n", ((1234567u128 * 1234567) >> 3) as u64 ^ 0x5a5a);
+    both(&marked, &[], &expected);
+    both(&plain, &[], &expected);
+    for mode in [Mode::Checked, Mode::Release] {
+        let c = emit(&marked, mode);
+        let definition = format!("{}uint64_t mk_fn{}(", crate::emit::CLEAR_REGISTERS, id.0);
+        // The declaration and the definition, nothing else.
+        assert_eq!(c.matches(&definition).count(), 2, "{mode:?}\n{c}");
+        assert_eq!(c.matches(crate::emit::CLEAR_REGISTERS_GUARD).count(), 1, "{mode:?}");
+        let unguarded = c.replace(crate::emit::CLEAR_REGISTERS_GUARD, "");
+        assert_eq!(unguarded.matches("zero_call_used_regs").count(), 2, "{mode:?}: the two signatures\n{c}");
+        let p = emit(&plain, mode);
+        assert!(!p.contains("zero_call_used_regs") && !p.contains("noinline"), "{mode:?}");
+        // Apart from the guard and the storage of `secret`, the units are the same.
+        let normalized = c
+            .replace(crate::emit::CLEAR_REGISTERS_GUARD, "")
+            .replace(crate::emit::CLEAR_REGISTERS, "static ");
+        assert_eq!(normalized, p, "{mode:?}");
+    }
 }

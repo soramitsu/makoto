@@ -1,0 +1,515 @@
+// Differential driver for `prost`. Reads records from standard input until a zero
+// operation byte or the end of input. A record is: op, flag, a 4-byte big-endian payload
+// length and the payload. For each record it writes a status byte (0 ok, 1-12 the
+// `WireError` variants in declaration order, 13 a size mismatch between the `*_len`,
+// `put_*` and `push_*` paths, 14 allocation failure, 99 malformed record), a 4-byte
+// big-endian output length and the output.
+//
+// Ops:
+//   1 read_varint(payload, canonical = flag): value (8) and end position (4)
+//   2 read_field until the end (canonical = flag): per field number (4), wire type (1),
+//     value (8), start (4), end (4); on error the fields so far and the error position (4)
+//   3 push_varint(u64 payload): the bytes
+//   4 encode a list of fields with the `*_len`, `put_*` and `push_*` paths: the bytes
+//     Entry: kind (1), number (4), then kind 0 value (8), kind 1 value (8), kind 5 value
+//     (4), kind 2 length (4) and bytes, kind 6 count (4) and count values (8 each)
+//   5 utf8_valid(payload): one byte
+//   6 count_packed_varints(payload, canonical = flag): count (4)
+//   7 zigzag64(i64 payload), unzigzag64(u64 payload): two values (8 each)
+//   8 count_fields(payload, canonical = flag, limit = 64): count (4)
+
+use prost::WireError;
+use prost::Field;
+
+fn read_vec(n: usize) -> Option<Vec<u8>>
+    uses io, alloc
+{
+    let mut v: Vec<u8> = vec_new();
+    let reserved = vec_try_reserve(&mut v, n);
+    if !reserved {
+        return None;
+    }
+    let mut i: usize = 0;
+    while i < n && v.len() < vec_capacity(&v)
+        decreases n - i
+    {
+        let b = match read_byte() {
+            Some(b) => b,
+            None => {
+                return None;
+            }
+        };
+        vec_push(&mut v, b);
+        i += 1;
+    }
+    if i < n {
+        return None;
+    }
+    Some(v)
+}
+
+fn read_len32() -> Option<usize>
+    uses io
+{
+    let mut n: u64 = 0;
+    let mut i: usize = 0;
+    while i < 4 decreases 4 - i {
+        let b = match read_byte() {
+            Some(b) => b,
+            None => {
+                return None;
+            }
+        };
+        n = (n <<% 8) | (b as u64);
+        if n > 4294967295 {
+            return None;
+        }
+        i += 1;
+    }
+    Some(n as usize)
+}
+
+fn emit(status: u8, out: &[u8])
+    uses io
+{
+    let n = out.len() as u64;
+    let header = [status, (n >> 24) as% u8, (n >> 16) as% u8, (n >> 8) as% u8, n as% u8];
+    print_bytes(&header);
+    print_bytes(&out);
+}
+
+fn code(e: WireError) -> u8 {
+    match e {
+        WireError::Truncated => 1,
+        WireError::VarintOverflow => 2,
+        WireError::NonCanonical => 3,
+        WireError::InvalidKey => 4,
+        WireError::FieldNumber => 5,
+        WireError::WireType => 6,
+        WireError::LengthOverrun => 7,
+        WireError::Utf8 => 8,
+        WireError::Duplicate => 9,
+        WireError::UnknownField => 10,
+        WireError::Missing => 11,
+        WireError::Limit => 12,
+    }
+}
+
+/// Appends `x` as `width` big-endian bytes, ignoring allocation failure (the driver
+/// reports a short output, which the harness treats as a mismatch).
+fn put_be(v: &mut Vec<u8>, x: u64, width: usize)
+    uses alloc
+    requires width <= 8
+{
+    let ok = vec_try_reserve(&mut v, width);
+    if !ok {
+        return;
+    }
+    let mut i: usize = 0;
+    while i < width && v.len() < vec_capacity(&v)
+        decreases width - i
+    {
+        let shift: u32 = ((width - 1 - i) * 8) as u32;
+        let b: u8 = if shift >= 64 { 0 } else { (x >> shift) as% u8 };
+        vec_push(&mut v, b);
+        i += 1;
+    }
+}
+
+fn get_be(p: &[u8], at: usize, width: usize) -> u64 {
+    let mut x: u64 = 0;
+    let mut i: usize = 0;
+    while i < width && at < p.len() && i < p.len() - at
+        decreases width - i
+    {
+        x = (x <<% 8) | (p[at + i] as u64);
+        i += 1;
+    }
+    x
+}
+
+fn op_read_varint(p: &[u8], canonical: bool)
+    uses io, alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    let mut pos: usize = 0;
+    let r: Result<u64, WireError> = prost::read_varint(&p, p.len(), &mut pos, canonical);
+    match r {
+        Ok(v) => {
+            put_be(&mut out, v, 8);
+            put_be(&mut out, pos as u64, 4);
+            emit(0, &out);
+        }
+        Err(e) => emit(code(e), &out),
+    }
+}
+
+fn op_read_fields(p: &[u8], canonical: bool)
+    uses io, alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    let mut pos: usize = 0;
+    while pos < p.len()
+        decreases p.len() - pos
+    {
+        let at: usize = pos;
+        let r: Result<Field, WireError> = prost::read_field(&p, p.len(), &mut pos, canonical);
+        match r {
+            Ok(f) => {
+                put_be(&mut out, f.number as u64, 4);
+                put_be(&mut out, f.wire_type as u64, 1);
+                put_be(&mut out, f.value, 8);
+                put_be(&mut out, f.start as u64, 4);
+                put_be(&mut out, f.end as u64, 4);
+            }
+            Err(e) => {
+                put_be(&mut out, at as u64, 4);
+                emit(code(e), &out);
+                return;
+            }
+        }
+    }
+    emit(0, &out);
+}
+
+fn op_push_varint(p: &[u8])
+    uses io, alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    let r = prost_encode::push_varint(&mut out, get_be(&p, 0, 8));
+    if failed(r) {
+        emit(14, &out);
+        return;
+    }
+    emit(0, &out);
+}
+
+fn failed(r: Result<(), AllocError>) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+/// One field of an op-4 entry list at `p[i..]`, appended to `v` with `push_*` and
+/// written into `buf` at `at` with `put_*` (`at` advances). Returns the next payload
+/// position, or 0 with `status` set on a malformed entry, a size mismatch or an
+/// allocation failure.
+fn encode_one(p: &[u8], i: usize, v: &mut Vec<u8>, buf: &mut [u8], at: &mut usize, status: &mut u8) -> usize
+    uses alloc
+{
+    if i > p.len() || p.len() - i < 5 || p.len() > 1073741824 {
+        status = 99;
+        return 0;
+    }
+    let kind: u8 = p[i];
+    let number64: u64 = get_be(&p, i + 1, 4);
+    if number64 < 1 || number64 > 536870911 {
+        status = 99;
+        return 0;
+    }
+    let number: u32 = number64 as u32;
+    let j: usize = i + 5;
+    let before: usize = v.len();
+    let a: usize = at;
+    if kind == 0 || kind == 1 {
+        if p.len() - j < 8 {
+            status = 99;
+            return 0;
+        }
+        let x: u64 = get_be(&p, j, 8);
+        let n: usize = if kind == 0 { prost_encode::varint_field_len(number, x) } else { prost_encode::fixed64_field_len(number) };
+        if a > buf.len() || buf.len() - a < n {
+            status = 99;
+            return 0;
+        }
+        let mut e: usize = 0;
+        let mut bad: bool = false;
+        if kind == 0 {
+            e = prost_encode::put_varint_field(&mut buf, a, number, x);
+            let r = prost_encode::push_varint_field(&mut v, number, x);
+            bad = failed(r);
+        } else {
+            e = prost_encode::put_fixed64_field(&mut buf, a, number, x);
+            let r = prost_encode::push_fixed64_field(&mut v, number, x);
+            bad = failed(r);
+        }
+        if bad {
+            status = 14;
+            return 0;
+        }
+        if e != a + n || v.len() < before || v.len() - before != n {
+            status = 13;
+            return 0;
+        }
+        at = e;
+        return j + 8;
+    }
+    if kind == 5 {
+        if p.len() - j < 4 {
+            status = 99;
+            return 0;
+        }
+        let x: u32 = (get_be(&p, j, 4) % 4294967296) as u32;
+        let n: usize = prost_encode::fixed32_field_len(number);
+        if a > buf.len() || buf.len() - a < n {
+            status = 99;
+            return 0;
+        }
+        let e: usize = prost_encode::put_fixed32_field(&mut buf, a, number, x);
+        let r = prost_encode::push_fixed32_field(&mut v, number, x);
+        if failed(r) {
+            status = 14;
+            return 0;
+        }
+        if e != a + n || v.len() < before || v.len() - before != n {
+            status = 13;
+            return 0;
+        }
+        at = e;
+        return j + 4;
+    }
+    if kind == 2 {
+        if p.len() - j < 4 {
+            status = 99;
+            return 0;
+        }
+        let len: usize = get_be(&p, j, 4) as usize;
+        if len > p.len() - (j + 4) {
+            status = 99;
+            return 0;
+        }
+        let n: usize = prost_encode::len_field_len(number, len);
+        if a > buf.len() || buf.len() - a < n {
+            status = 99;
+            return 0;
+        }
+        let e: usize = prost_encode::put_len_field(&mut buf, a, number, &p, j + 4, j + 4 + len);
+        let r = prost_encode::push_len_field(&mut v, number, &p[j + 4..j + 4 + len]);
+        if failed(r) {
+            status = 14;
+            return 0;
+        }
+        if e != a + n || v.len() < before || v.len() - before != n {
+            status = 13;
+            return 0;
+        }
+        at = e;
+        return j + 4 + len;
+    }
+    if kind == 6 {
+        if p.len() - j < 4 {
+            status = 99;
+            return 0;
+        }
+        let count: usize = get_be(&p, j, 4) as usize;
+        if count > (p.len() - (j + 4)) / 8 {
+            status = 99;
+            return 0;
+        }
+        let mut values: Vec<u64> = vec_new();
+        let ok = vec_try_reserve(&mut values, count);
+        if !ok {
+            status = 14;
+            return 0;
+        }
+        let mut k: usize = 0;
+        while k < count && values.len() < vec_capacity(&values)
+            decreases count - k
+        {
+            vec_push(&mut values, get_be(&p, j + 4 + 8 * k, 8));
+            k += 1;
+        }
+        if values.len() != count {
+            status = 14;
+            return 0;
+        }
+        let payload: usize = prost_encode::packed_varints_len(&values);
+        let n: usize = if count == 0 { 0 } else { prost_encode::len_field_len(number, payload) };
+        if a > buf.len() || buf.len() - a < n {
+            status = 99;
+            return 0;
+        }
+        let e: usize = prost_encode::put_packed_varints(&mut buf, a, number, &values);
+        if count > 0 {
+            let r = prost_encode::push_len_header(&mut v, number, payload);
+            if failed(r) {
+                status = 14;
+                return 0;
+            }
+            let mut q: usize = 0;
+            while q < count && q < values.len()
+                decreases count - q
+            {
+                let s = prost_encode::push_varint(&mut v, values[q]);
+                if failed(s) {
+                    status = 14;
+                    return 0;
+                }
+                q += 1;
+            }
+        }
+        if e != a + n || v.len() < before || v.len() - before != n {
+            status = 13;
+            return 0;
+        }
+        at = e;
+        return j + 4 + 8 * count;
+    }
+    status = 99;
+    0
+}
+
+fn op_encode(p: &[u8])
+    uses io, alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    let mut buf: Vec<u8> = vec_new();
+    if p.len() > 1073741824 {
+        emit(99, &out);
+        return;
+    }
+    let cap: usize = 2 * p.len() + 64;
+    let ok = vec_try_reserve(&mut buf, cap);
+    if !ok {
+        emit(14, &out);
+        return;
+    }
+    let mut k: usize = 0;
+    while k < cap && buf.len() < vec_capacity(&buf)
+        decreases cap - k
+    {
+        vec_push(&mut buf, 0);
+        k += 1;
+    }
+    let mut i: usize = 0;
+    let mut at: usize = 0;
+    let mut status: u8 = 0;
+    while i < p.len()
+        decreases p.len() - i
+    {
+        let ni: usize = encode_one(&p, i, &mut out, &mut buf, &mut at, &mut status);
+        if ni <= i {
+            if status == 0 {
+                status = 99;
+            }
+            emit(status, &out);
+            return;
+        }
+        i = ni;
+    }
+    if at != out.len() {
+        emit(13, &out);
+        return;
+    }
+    let mut k: usize = 0;
+    while k < at && k < buf.len() && k < out.len()
+        decreases at - k
+    {
+        if buf[k] != out[k] {
+            emit(13, &out);
+            return;
+        }
+        k += 1;
+    }
+    emit(0, &out);
+}
+
+fn op_utf8(p: &[u8])
+    uses io, alloc
+{
+    let ok = prost::utf8_valid(&p, 0, p.len());
+    let b = if ok { [1u8] } else { [0u8] };
+    emit(0, &b);
+}
+
+fn op_count_packed(p: &[u8], canonical: bool)
+    uses io, alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    let r = prost::count_packed_varints(&p, 0, p.len(), canonical);
+    match r {
+        Ok(n) => {
+            put_be(&mut out, n as u64, 4);
+            emit(0, &out);
+        }
+        Err(e) => emit(code(e), &out),
+    }
+}
+
+fn op_count_fields(p: &[u8], canonical: bool)
+    uses io, alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    let r = prost::count_fields(&p, 0, p.len(), canonical, 64);
+    match r {
+        Ok(n) => {
+            put_be(&mut out, n as u64, 4);
+            emit(0, &out);
+        }
+        Err(e) => emit(code(e), &out),
+    }
+}
+
+fn op_zigzag(p: &[u8])
+    uses io, alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    let raw: u64 = get_be(&p, 0, 8);
+    let signed: i64 = raw as% i64;
+    put_be(&mut out, prost::zigzag64(signed), 8);
+    put_be(&mut out, prost::unzigzag64(raw) as% u64, 8);
+    emit(0, &out);
+}
+
+/// Handle one record. Returns false at the end of input.
+fn step() -> bool
+    uses io, alloc
+{
+    let empty = [0u8; 0];
+    let op = match read_byte() {
+        Some(b) => b,
+        None => {
+            return false;
+        }
+    };
+    if op == 0 {
+        return false;
+    }
+    let flag = match read_byte() { Some(b) => b, None => { emit(99, &empty); return false; } };
+    let n = match read_len32() { Some(n) => n, None => { emit(99, &empty); return false; } };
+    let p = match read_vec(n) { Some(v) => v, None => { emit(99, &empty); return false; } };
+    let canonical: bool = flag != 0;
+    if op == 1 {
+        op_read_varint(&p, canonical);
+    } else if op == 2 {
+        op_read_fields(&p, canonical);
+    } else if op == 3 {
+        op_push_varint(&p);
+    } else if op == 4 {
+        op_encode(&p);
+    } else if op == 5 {
+        op_utf8(&p);
+    } else if op == 6 {
+        op_count_packed(&p, canonical);
+    } else if op == 7 {
+        op_zigzag(&p);
+    } else if op == 8 {
+        op_count_fields(&p, canonical);
+    } else {
+        emit(99, &empty);
+    }
+    true
+}
+
+fn main() -> u8
+    uses io, alloc
+{
+    let mut count: u64 = 0;
+    while count < 1000000000 && step()
+        decreases 1000000000 - count
+    {
+        count += 1;
+    }
+    0
+}

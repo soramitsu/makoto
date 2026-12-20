@@ -93,21 +93,27 @@ const IMPORTS: &[&str] = &[
 // Additional libSystem calls used by the embedded host, networking and scheduler
 // units on arm64. The linker dead-strips unused routines. No third-party archive
 // is part of this recipe and no symbol from one is permitted as a dynamic import.
+// Services lane: `_openat`, `_fstatat`, `_getegid` and `_strchr` for the open modes that
+// follow no link and `os_file_stat` (D-206), `_strrchr` for `os_path_stat` and
+// `os_unix_connect` (D-214), `_pipe`, `_pthread_once`, `_pthread_sigmask` and `_sigaction`
+// for `os_signal_wait` (D-215).
 const RUNTIME_IMPORTS: &[&str] = &[
     "___chkstk_darwin", "___error", "__tlv_bootstrap", "_abort", "_accept",
-    "_arc4random_buf", "_bind", "_clock_gettime", "_close", "_closedir",
-    "_connect", "_environ", "_fclose", "_fcntl", "_fdopendir", "_fileno",
-    "_flock", "_freeaddrinfo", "_fstat", "_fsync", "_getaddrinfo", "_geteuid",
-    "_getsockname", "_getsockopt", "_kevent", "_kqueue", "_link", "_listen",
-    "_malloc", "_memchr", "_mkdir", "_mmap", "_mprotect", "_munmap",
-    "_nanosleep", "_open", "_os_unfair_lock_lock", "_os_unfair_lock_trylock",
-    "_os_unfair_lock_unlock", "_poll", "_posix_memalign", "_pread",
-    "_pthread_attr_destroy", "_pthread_attr_init", "_pthread_attr_setdetachstate",
-    "_pthread_attr_setstacksize", "_pthread_cond_signal", "_pthread_cond_wait",
-    "_pthread_create", "_pthread_mutex_init", "_pthread_mutex_lock",
-    "_pthread_mutex_unlock", "_read", "_readdir", "_realloc", "_recv",
-    "_sched_yield", "_send", "_setsockopt", "_shutdown", "_snprintf", "_socket",
-    "_strcmp", "_strlen", "_strncmp", "_sysconf", "_tmpfile", "_unlink", "_write",
+    "_arc4random_buf", "_bind", "_clock_gettime", "_close", "_closedir", "_connect",
+    "_environ", "_fclose", "_fcntl", "_fdopendir", "_fileno", "_flock",
+    "_freeaddrinfo", "_fstat", "_fstatat", "_fsync", "_getaddrinfo", "_getegid",
+    "_geteuid", "_getsockname", "_getsockopt", "_kevent", "_kqueue", "_link",
+    "_listen", "_malloc", "_memchr", "_mkdir", "_mmap", "_mprotect", "_munmap",
+    "_nanosleep", "_open", "_openat", "_os_unfair_lock_lock",
+    "_os_unfair_lock_trylock", "_os_unfair_lock_unlock", "_pipe", "_poll",
+    "_posix_memalign", "_pread", "_pthread_attr_destroy", "_pthread_attr_init",
+    "_pthread_attr_setdetachstate", "_pthread_attr_setstacksize",
+    "_pthread_cond_signal", "_pthread_cond_wait", "_pthread_create",
+    "_pthread_mutex_init", "_pthread_mutex_lock", "_pthread_mutex_unlock",
+    "_pthread_once", "_pthread_sigmask", "_read", "_readdir", "_realloc", "_recv",
+    "_sched_yield", "_send", "_setsockopt", "_shutdown", "_sigaction", "_snprintf",
+    "_socket", "_strchr", "_strcmp", "_strlen", "_strncmp", "_strrchr", "_sysconf",
+    "_tmpfile", "_unlink", "_write",
 ];
 const RUNTIME_CC: &[&str] = &["-fno-gnu-inline-asm", "-fstack-check"];
 const UNIT_CC: &[&str] = &["-MD", "-MF", "unit.d", "-MT", "program.o", "-c"];
@@ -924,6 +930,7 @@ fn check_translation_unit(source: &str) -> Result<(), Diagnostics> {
         // `translation_unit_with` emits them, each in the same slot.
         rest = rest.strip_prefix(crate::int128::PRELUDE).unwrap_or(rest);
         rest = rest.strip_prefix(crate::tasks::ATOMIC_PRELUDE).unwrap_or(rest);
+        rest = rest.strip_prefix(crate::emit::CLEAR_REGISTERS_GUARD).unwrap_or(rest);
         rest = rest.strip_prefix('\n').unwrap_or(rest);
         let rest = rest
             .strip_prefix(crate::parallel_loops::INTERLEAVE_TARGET)
@@ -958,10 +965,12 @@ fn check_translation_unit(source: &str) -> Result<(), Diagnostics> {
             return Err(error());
         }
     }
-    // Only this exact declaration prefix uses an attribute in generated executables.
+    // Only these exact declaration prefixes use an attribute in generated executables.
     // Continue screening the result type, name, parameters and body as usual.
     for word in source.lines().flat_map(|line| {
-        line.strip_prefix(crate::emit::INLINE_ALWAYS).unwrap_or(line)
+        line.strip_prefix(crate::emit::INLINE_ALWAYS)
+            .or_else(|| line.strip_prefix(crate::emit::CLEAR_REGISTERS))
+            .unwrap_or(line)
             .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
     }) {
         if matches!(word, "asm" | "_Pragma")
@@ -1984,6 +1993,17 @@ mod tests {
         check_translation_unit(hinted).unwrap();
         assert!(check_translation_unit(&hinted.replace("always_inline", "constructor")).is_err());
         assert!(check_translation_unit(&hinted.replace("int mk_fn5", "__attribute__((constructor)) int mk_fn5")).is_err());
+        // D-212: the exact register-clearing prefix, and its guard only in its prelude slot.
+        let clearing = format!("{}int mk_fn5(void);", crate::emit::CLEAR_REGISTERS);
+        check_translation_unit(&clearing).unwrap();
+        assert!(check_translation_unit(&clearing.replace("noinline, ", "")).is_err());
+        assert!(check_translation_unit(&clearing.replace("\"all\"", "\"used\"")).is_err());
+        let guarded = format!("{}\n{}{}\n{clearing}", crate::emit::HEADER, crate::tasks::ATOMIC_PRELUDE, crate::emit::CLEAR_REGISTERS_GUARD);
+        check_translation_unit(&guarded).unwrap();
+        let alone = format!("{}\n{}\n{clearing}", crate::emit::HEADER, crate::emit::CLEAR_REGISTERS_GUARD);
+        check_translation_unit(&alone).unwrap();
+        assert!(check_translation_unit(&alone.replace("__aarch64__", "__arm__")).is_err());
+        assert!(check_translation_unit(&format!("{clearing}\n{}", crate::emit::CLEAR_REGISTERS_GUARD)).is_err());
         let prelude = [
             crate::emit::HEADER,
             include_str!("utf8.c"),
@@ -2227,6 +2247,7 @@ int main(void) {
                 public: true,
                 test: false,
                 inline_always: false,
+                clear_registers: false,
                 contract_cases: Vec::new(),
                 params,
                 ret: sig.ret,

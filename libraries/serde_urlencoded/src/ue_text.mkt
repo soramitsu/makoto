@@ -1,0 +1,546 @@
+// Unicode text rules: bodies. Contracts are in ue_text.spec.mkt; the tables in ue_tables.
+
+use ue_tables::props;
+use ue_tables::lower_char;
+use ue_tables::LOWER_MULTI;
+
+const NO_TEXT: Written = Written { ok: false, n: 0 };
+const NO_TEXT_SPAN: TextSpan = TextSpan { ok: false, start: 0, end: 0 };
+const SIGMA: u32 = 931;
+
+/// One char of a UTF-8 text: code point `c` in `w` bytes when `ok`.
+#[derive(Copy)]
+struct Cp {
+    ok: bool,
+    c: u32,
+    w: usize,
+}
+
+const BAD_CP: Cp = Cp { ok: false, c: 0, w: 1 };
+
+fn cont(b: u8) -> bool
+    ensures result == (b >= 128 && b <= 191)
+{
+    b >= 128 && b <= 191
+}
+
+/// The char starting at `s[p]`, as Rust's UTF-8 validation (`core::str::validations`)
+/// accepts it: no overlong forms, no surrogates, nothing above U+10FFFF.
+fn cp_at(s: &[u8], p: usize, e: usize) -> Cp
+    requires p < e && e <= s.len()
+    ensures result.ok ==> 1 <= result.w && result.w <= 4 && result.w <= e - p && result.c <= 1114111
+    ensures result.ok && result.w == 1 ==> result.c < 128
+    ensures result.ok && result.w == 2 ==> result.c >= 128 && result.c < 2048
+    ensures result.ok && result.w == 3 ==> result.c >= 2048 && result.c < 65536
+    ensures result.ok && result.w == 4 ==> result.c >= 65536
+{
+    let b0: u8 = s[p];
+    if b0 < 128 {
+        return Cp { ok: true, c: b0 as u32, w: 1 };
+    }
+    let left: usize = e - p;
+    if b0 >= 194 && b0 <= 223 {
+        if left < 2 || !cont(s[p + 1]) {
+            return BAD_CP;
+        }
+        let c: u32 = (b0 as u32 - 192) * 64 + (s[p + 1] as u32 - 128);
+        return Cp { ok: true, c: c, w: 2 };
+    }
+    if b0 >= 224 && b0 <= 239 {
+        if left < 3 {
+            return BAD_CP;
+        }
+        let b1: u8 = s[p + 1];
+        let b2: u8 = s[p + 2];
+        let lo: u8 = if b0 == 224 { 160 } else { 128 };
+        let hi: u8 = if b0 == 237 { 159 } else { 191 };
+        if b1 < lo || b1 > hi || !cont(b2) {
+            return BAD_CP;
+        }
+        let c: u32 = (b0 as u32 - 224) * 4096 + (b1 as u32 - 128) * 64 + (b2 as u32 - 128);
+        return Cp { ok: true, c: c, w: 3 };
+    }
+    if b0 >= 240 && b0 <= 244 {
+        if left < 4 {
+            return BAD_CP;
+        }
+        let b1: u8 = s[p + 1];
+        let b2: u8 = s[p + 2];
+        let b3: u8 = s[p + 3];
+        let lo: u8 = if b0 == 240 { 144 } else { 128 };
+        let hi: u8 = if b0 == 244 { 143 } else { 191 };
+        if b1 < lo || b1 > hi || !cont(b2) || !cont(b3) {
+            return BAD_CP;
+        }
+        let c: u32 = (b0 as u32 - 240) * 262144 + (b1 as u32 - 128) * 4096 + (b2 as u32 - 128) * 64 + (b3 as u32 - 128);
+        return Cp { ok: true, c: c, w: 4 };
+    }
+    BAD_CP
+}
+
+/// Whether `s[start..end]` is a valid UTF-8 span.
+fn valid_text(s: &[u8], start: usize, end: usize) -> bool
+    ensures result ==> start <= end && end <= s.len() && end - start <= MAX_TEXT
+{
+    if start > end || end > s.len() || end - start > MAX_TEXT {
+        return false;
+    }
+    let mut p: usize = start;
+    while p < end
+        invariant start <= p && p <= end && end <= s.len()
+        decreases end - p
+    {
+        let x: Cp = cp_at(&s, p, end);
+        if !x.ok {
+            return false;
+        }
+        p += x.w;
+    }
+    true
+}
+
+/// The UTF-8 length of code point `c`.
+fn cp_len(c: u32) -> usize
+    ensures 1 <= result && result <= 4
+    ensures c < 128 ==> result == 1
+    ensures c < 2048 ==> result <= 2
+    ensures c < 65536 ==> result <= 3
+{
+    if c < 128 {
+        return 1;
+    }
+    if c < 2048 {
+        return 2;
+    }
+    if c < 65536 {
+        return 3;
+    }
+    4
+}
+
+/// Writes code point `c` (at most U+10FFFF) at `out[q..]`; the number of bytes written, or
+/// 0 (nothing written) when `out` has no room for them.
+fn put_cp(out: &mut [u8], q: usize, c: u32) -> usize
+    requires c <= 1114111
+    ensures result <= 4
+    ensures result > 0 ==> q <= out.len() && result <= out.len() - q
+    ensures c < 2048 ==> result <= 2
+{
+    if q > out.len() {
+        return 0;
+    }
+    let room: usize = out.len() - q;
+    if c < 128 {
+        if room < 1 {
+            return 0;
+        }
+        out[q] = c as u8;
+        return 1;
+    }
+    if c < 2048 {
+        if room < 2 {
+            return 0;
+        }
+        out[q] = (192 + c / 64) as u8;
+        out[q + 1] = (128 + c % 64) as u8;
+        return 2;
+    }
+    if c < 65536 {
+        if room < 3 {
+            return 0;
+        }
+        out[q] = (224 + c / 4096) as u8;
+        out[q + 1] = (128 + (c / 64) % 64) as u8;
+        out[q + 2] = (128 + c % 64) as u8;
+        return 3;
+    }
+    if room < 4 {
+        return 0;
+    }
+    out[q] = (240 + c / 262144) as u8;
+    out[q + 1] = (128 + (c / 4096) % 64) as u8;
+    out[q + 2] = (128 + (c / 64) % 64) as u8;
+    out[q + 3] = (128 + c % 64) as u8;
+    4
+}
+
+fn ignorable(f: u32) -> bool {
+    f == 2 || f == 3 || f == 6 || f == 7
+}
+
+/// `case_ignorable_then_cased` over the chars of `s[p..e]` in order.
+fn cased_after(s: &[u8], p0: usize, e: usize) -> bool
+    requires p0 <= e && e <= s.len()
+{
+    let mut p: usize = p0;
+    while p < e
+        invariant p0 <= p && p <= e && e <= s.len()
+        decreases e - p
+    {
+        let x: Cp = cp_at(&s, p, e);
+        if !x.ok {
+            return false;
+        }
+        let f: u32 = props(x.c);
+        if !ignorable(f) {
+            return f >= 4;
+        }
+        p += x.w;
+    }
+    false
+}
+
+/// `case_ignorable_then_cased` over the chars of `s[s0..p]` in reverse order.
+fn cased_before(s: &[u8], s0: usize, p0: usize) -> bool
+    requires s0 <= p0 && p0 <= s.len()
+{
+    let mut p: usize = p0;
+    while p > s0
+        invariant s0 <= p && p <= p0 && p0 <= s.len()
+        decreases p - s0
+    {
+        // The start of the char that ends at `p`.
+        let mut q: usize = p - 1;
+        while q > s0 && cont(s[q])
+            invariant s0 <= q && q < p
+            decreases q - s0
+        {
+            q -= 1;
+        }
+        let x: Cp = cp_at(&s, q, p);
+        if !x.ok {
+            return false;
+        }
+        let f: u32 = props(x.c);
+        if !ignorable(f) {
+            return f >= 4;
+        }
+        p = q;
+    }
+    false
+}
+
+/// The lowercase of the char `x` at `s[p..]` within the text `s[start..end]`: a code point,
+/// or `LOWER_MULTI` for U+0130.
+fn lower_at(s: &[u8], start: usize, end: usize, p: usize, x: Cp) -> u32
+    requires start <= p && p <= end && end <= s.len() && x.ok && x.w <= end - p && x.c <= 1114111
+    ensures result <= 1114112
+    ensures x.c < 128 ==> result < 192
+{
+    if x.c == SIGMA {
+        let after: usize = p + x.w;
+        if cased_before(&s, start, p) && !cased_after(&s, after, end) {
+            return 962;
+        }
+        return 963;
+    }
+    lower_char(x.c)
+}
+
+/// The UTF-8 length of a `lower_at` result.
+fn lower_len(m: u32) -> usize
+    requires m <= 1114112
+    ensures 1 <= result && result <= 4
+    ensures m < 192 ==> result <= 2
+{
+    if m == LOWER_MULTI {
+        return 3;
+    }
+    cp_len(m)
+}
+
+pub fn lower(s: &[u8], start: usize, end: usize, out: &mut [u8]) -> Written {
+    if !valid_text(&s, start, end) {
+        return NO_TEXT;
+    }
+    // Size first, so that a short `out` is refused before anything is written.
+    let mut need: usize = 0;
+    let mut p: usize = start;
+    while p < end
+        invariant start <= p && p <= end && end <= s.len() && end - start <= MAX_TEXT && need <= 2 * (p - start)
+        decreases end - p
+    {
+        let x: Cp = cp_at(&s, p, end);
+        if !x.ok {
+            return NO_TEXT;
+        }
+        let m: u32 = lower_at(&s, start, end, p, x);
+        need += lower_len(m);
+        p += x.w;
+    }
+    if need > out.len() {
+        return NO_TEXT;
+    }
+    let mut q: usize = 0;
+    let mut r: usize = start;
+    while r < end
+        invariant start <= r && r <= end && end <= s.len() && q <= 2 * (r - start) && q <= out.len()
+        decreases end - r
+    {
+        let x: Cp = cp_at(&s, r, end);
+        if !x.ok {
+            return NO_TEXT;
+        }
+        let m: u32 = lower_at(&s, start, end, r, x);
+        if m == LOWER_MULTI {
+            if q > out.len() || out.len() - q < 3 {
+                return NO_TEXT;
+            }
+            out[q] = 105;
+            out[q + 1] = 204;
+            out[q + 2] = 135;
+            q += 3;
+        } else {
+            let wrote: usize = put_cp(&mut out, q, m);
+            if wrote == 0 {
+                return NO_TEXT;
+            }
+            q += wrote;
+        }
+        r += x.w;
+    }
+    Written { ok: true, n: q }
+}
+
+pub fn lower_fixed(s: &[u8], start: usize, end: usize) -> u8 {
+    if !valid_text(&s, start, end) {
+        return TEXT_INVALID;
+    }
+    let mut p: usize = start;
+    while p < end
+        invariant start <= p && p <= end && end <= s.len()
+        decreases end - p
+    {
+        let x: Cp = cp_at(&s, p, end);
+        if !x.ok {
+            return TEXT_INVALID;
+        }
+        if x.c == SIGMA || lower_char(x.c) != x.c {
+            return LOWER_CHANGES;
+        }
+        p += x.w;
+    }
+    LOWER_SAME
+}
+
+/// Digits of `c` in hexadecimal without leading zeros (at least one).
+fn hex_digits(c: u32) -> usize
+    ensures 1 <= result && result <= 6
+    ensures c < 256 ==> result <= 2
+    ensures c < 4096 ==> result <= 3
+    ensures c < 65536 ==> result <= 4
+{
+    if c < 16 {
+        return 1;
+    }
+    if c < 256 {
+        return 2;
+    }
+    if c < 4096 {
+        return 3;
+    }
+    if c < 65536 {
+        return 4;
+    }
+    if c < 1048576 {
+        return 5;
+    }
+    6
+}
+
+fn hex_digit(d: u32) -> u8 {
+    if d < 10 {
+        return (48 + d) as u8;
+    }
+    if d < 16 {
+        return (87 + d) as u8;
+    }
+    48
+}
+
+/// The second byte of a backslash escape for `c` (`\"`, `\\`, `\n`, `\t`, `\r`, `\0`), or 0.
+fn backslash_of(c: u32) -> u8 {
+    if c == 34 {
+        return 34;
+    }
+    if c == 92 {
+        return 92;
+    }
+    if c == 10 {
+        return 110;
+    }
+    if c == 9 {
+        return 116;
+    }
+    if c == 13 {
+        return 114;
+    }
+    if c == 0 {
+        return 48;
+    }
+    0
+}
+
+/// How `<str as Debug>::fmt` writes the char `x`: 0 verbatim, 1 backslash escape, 2 `\u{..}`.
+fn debug_kind(x: Cp) -> u8
+    ensures result <= 2
+{
+    if backslash_of(x.c) != 0 {
+        return 1;
+    }
+    if (x.c >= 32 && x.c <= 126) || x.c == 65438 || x.c == 65439 {
+        return 0;
+    }
+    let f: u32 = props(x.c);
+    if f == 1 || f == 3 || f == 5 || f == 7 {
+        return 2;
+    }
+    0
+}
+
+/// The output length for char `x`.
+fn debug_len(x: Cp) -> usize
+    requires x.ok && 1 <= x.w && x.w <= 4 && x.c <= 1114111
+    requires x.w == 1 ==> x.c < 128
+    requires x.w == 2 ==> x.c < 2048
+    requires x.w == 3 ==> x.c < 65536
+    ensures result <= 6 * x.w
+{
+    let k: u8 = debug_kind(x);
+    if k == 1 {
+        return 2;
+    }
+    if k == 2 {
+        return 4 + hex_digits(x.c);
+    }
+    x.w
+}
+
+pub fn debug_str(s: &[u8], start: usize, end: usize, out: &mut [u8]) -> Written {
+    if !valid_text(&s, start, end) {
+        return NO_TEXT;
+    }
+    let mut need: usize = 2;
+    let mut p: usize = start;
+    while p < end
+        invariant start <= p && p <= end && end <= s.len() && end - start <= MAX_TEXT && 2 <= need && need <= 6 * (p - start) + 2
+        decreases end - p
+    {
+        let x: Cp = cp_at(&s, p, end);
+        if !x.ok {
+            return NO_TEXT;
+        }
+        need += debug_len(x);
+        p += x.w;
+    }
+    if need > out.len() {
+        return NO_TEXT;
+    }
+    out[0] = 34;
+    let mut q: usize = 1;
+    let mut r: usize = start;
+    while r < end
+        invariant start <= r && r <= end && end <= s.len() && 1 <= q && q <= 6 * (r - start) + 1 && q <= out.len()
+        decreases end - r
+    {
+        let x: Cp = cp_at(&s, r, end);
+        if !x.ok {
+            return NO_TEXT;
+        }
+        let kind: u8 = debug_kind(x);
+        let nd: usize = hex_digits(x.c);
+        let k: usize = if kind == 1 { 2 } else if kind == 2 { 4 + nd } else { x.w };
+        if out.len() - q < k {
+            return NO_TEXT;
+        }
+        if kind == 1 {
+            out[q] = 92;
+            out[q + 1] = backslash_of(x.c);
+        } else if kind == 2 {
+            out[q] = 92;
+            out[q + 1] = 117;
+            out[q + 2] = 123;
+            let mut div: u32 = 1;
+            let mut j: usize = 1;
+            while j < nd
+                invariant 1 <= j && j <= nd && nd <= 6 && div <= 1048576
+                decreases nd - j
+            {
+                if div <= 65536 {
+                    div = div * 16;
+                }
+                j += 1;
+            }
+            let mut i: usize = 0;
+            while i < nd
+                invariant i <= nd && nd <= 6 && q + 4 + nd <= out.len()
+                decreases nd - i
+            {
+                let d: u32 = if div == 0 { 0 } else { (x.c / div) % 16 };
+                out[q + 3 + i] = hex_digit(d);
+                div = div / 16;
+                i += 1;
+            }
+            out[q + 3 + nd] = 125;
+        } else {
+            let mut i: usize = 0;
+            while i < x.w
+                invariant i <= x.w && x.w == k && q + k <= out.len() && r + x.w <= end && end <= s.len()
+                decreases x.w - i
+            {
+                out[q + i] = s[r + i];
+                i += 1;
+            }
+        }
+        q += k;
+        r += x.w;
+    }
+    if q >= out.len() {
+        return NO_TEXT;
+    }
+    out[q] = 34;
+    Written { ok: true, n: q + 1 }
+}
+
+/// `char::is_whitespace` (White_Space; unicode_data.rs `white_space`, checked equal to this
+/// list by tools/gen_unicode.py).
+fn is_white_space(c: u32) -> bool {
+    c == 32 || (c >= 9 && c <= 13) || c == 133 || c == 160 || c == 5760 || (c >= 8192 && c <= 8202)
+        || c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288
+}
+
+pub fn trim(s: &[u8], start: usize, end: usize) -> TextSpan {
+    if !valid_text(&s, start, end) {
+        return NO_TEXT_SPAN;
+    }
+    let mut p: usize = start;
+    while p < end
+        invariant start <= p && p <= end && end <= s.len()
+        decreases end - p
+    {
+        let x: Cp = cp_at(&s, p, end);
+        if !x.ok || !is_white_space(x.c) {
+            break;
+        }
+        p += x.w;
+    }
+    let mut e: usize = end;
+    while e > p
+        invariant start <= p && p <= e && e <= end && end <= s.len()
+        decreases e - p
+    {
+        let mut q: usize = e - 1;
+        while q > p && cont(s[q])
+            invariant p <= q && q < e
+            decreases q - p
+        {
+            q -= 1;
+        }
+        let x: Cp = cp_at(&s, q, e);
+        if !x.ok || !is_white_space(x.c) {
+            break;
+        }
+        e = q;
+    }
+    TextSpan { ok: true, start: p, end: e }
+}

@@ -41,6 +41,14 @@ static inline bool mk_span_ok(uint64_t cap, uint64_t start, uint64_t n) {
  * 0, or -EINVAL (empty, used > cap, an interior NUL) or -ENAMETOOLONG (used >= max). */
 int64_t mk_string_arg(const uint8_t *buf, uint64_t cap, uint64_t used, char *out, size_t max);
 
+struct stat;
+/* D-214: the parent directory of `path`, a canonical absolute path other than "/", opened
+ * with no link in any component (the walk of os_open modes 6 and 7), and in *st the lstat
+ * of the last component, which must not be a link either (-ELOOP). *name points at that
+ * component inside `path`. A directory descriptor the caller closes, or a negative status
+ * (-EINVAL for any other path). Blocks on the file system: call it from mk_rt_offload. */
+int64_t mk_path_parent(char *path, const char **name, struct stat *st);
+
 /* A broken invariant of the runtime or of the code calling it. Writes one line to standard
  * error with write(2), takes no lock, and aborts. Never used for an outside-world error,
  * which is always returned to the caller. */

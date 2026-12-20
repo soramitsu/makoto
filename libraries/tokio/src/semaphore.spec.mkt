@@ -1,0 +1,134 @@
+// A counting semaphore with linear permits and FIFO hand-off.
+//
+// `Semaphore` is a handle to shared state (clone it for each task).
+// `acquire(n, deadline)` returns a linear `Permit` for `n` units; the only way
+// to dispose of a permit is `release`, so units cannot leak on any path.
+// Waiters are served strictly in arrival order: a request that does not fit
+// yet holds back the smaller requests that arrived after it, as tokio's
+// `Semaphore` does.
+//
+// The bound is a lock invariant: `Count` refines `out <= bound`, and every
+// write of the count happens inside the lock body, where the checker proves
+// it preserved. Units are counted out when a waiter is granted, before it
+// wakes, so a woken waiter never competes again.
+
+pub struct Count {
+    bound: u64,
+    out: u64,
+} invariant |c| c.out <= c.bound
+
+pub struct SemState {
+    count: Count,
+    closed: bool,
+    queue: Waiters,
+}
+
+pub struct Semaphore {
+    cell: Option<Shared<Mutex<SemState>>>,
+}
+
+pub struct Held {
+    cell: Option<Shared<Mutex<SemState>>>,
+    n: u64,
+}
+
+/// `n` units of a semaphore, returned by `release`.
+#[linear]
+pub struct Permit {
+    held: Held,
+}
+
+pub spec fn live(s: Semaphore) -> bool {
+    match s.cell { Some(_) => true, None => false }
+}
+
+/// A semaphore of `bound` units (at least one).
+pub fn new(bound: u64) -> Result<Semaphore, WaitError>
+    uses alloc
+    ensures match result {
+        Ok(s) => live(s),
+        Err(e) => ((e.kind == INVALID && bound == 0) || e.kind == NO_MEMORY) && e.status == 0,
+    };
+
+example new(0) admits Err(WaitError { kind: INVALID, status: 0 });
+example new(0) forbids Err(WaitError { kind: TIMEOUT, status: 0 });
+
+impl Semaphore {
+    /// Another handle to the same semaphore; `None` for a detached handle.
+    pub fn clone(&self) -> Option<Semaphore>
+        ensures match self.cell {
+            None => match result { Some(_) => false, None => true },
+            Some(_) => match result { Some(s) => live(s), None => false },
+        };
+
+    /// Wait until `n` units are granted, in arrival order, or `deadline_ms`.
+    /// `n` above the bound is `INVALID`; zero units are granted at once.
+    pub fn acquire(&self, n: u64, deadline_ms: u64) -> Result<Permit, WaitError>
+        uses alloc, thread, time
+        ensures match result {
+            Ok(_) => true,
+            Err(e) => 1 <= e.kind && e.kind <= 5 && -4095 <= e.status && e.status <= 0,
+        }
+        ensures match self.cell {
+            None => match result { Ok(_) => false, Err(e) => e.kind == CLOSED },
+            Some(_) => true,
+        };
+
+    /// Take `n` units now if they are free and nobody is queued; `FULL` otherwise.
+    pub fn try_acquire(&self, n: u64) -> Result<Permit, WaitError>
+        uses thread
+        ensures match result {
+            Ok(_) => true,
+            Err(e) => (e.kind == CLOSED || e.kind == INVALID || e.kind == FULL) && e.status == 0,
+        }
+        ensures match self.cell {
+            None => match result { Ok(_) => false, Err(e) => e.kind == CLOSED },
+            Some(_) => true,
+        };
+
+    /// Units free now (zero once closed).
+    pub fn available(&self) -> u64
+        uses thread
+        ensures match self.cell { None => result == 0, Some(_) => true };
+
+    /// Tasks queued now.
+    pub fn waiting(&self) -> u64
+        uses thread
+        ensures match self.cell { None => result == 0, Some(_) => true };
+
+    /// Refuse new acquisitions and wake every waiter with `CLOSED`. Permits
+    /// already held stay valid and are released as usual.
+    pub fn close(&self) -> bool
+        uses thread
+        ensures match self.cell { None => !result, Some(_) => true };
+}
+
+example Semaphore::clone(Semaphore { cell: None }) admits None;
+example Semaphore::clone(Semaphore { cell: None }) forbids Some(Semaphore { cell: None });
+example Semaphore::acquire(Semaphore { cell: None }, 1, 5) admits Err(WaitError { kind: CLOSED, status: 0 });
+example Semaphore::acquire(Semaphore { cell: None }, 1, 5) forbids Err(WaitError { kind: TIMEOUT, status: 0 });
+example Semaphore::try_acquire(Semaphore { cell: None }, 1) admits Err(WaitError { kind: CLOSED, status: 0 });
+example Semaphore::try_acquire(Semaphore { cell: None }, 1) forbids Err(WaitError { kind: FULL, status: 0 });
+example Semaphore::available(Semaphore { cell: None }) admits 0;
+example Semaphore::available(Semaphore { cell: None }) forbids 1;
+example Semaphore::waiting(Semaphore { cell: None }) admits 0;
+example Semaphore::waiting(Semaphore { cell: None }) forbids 1;
+example Semaphore::close(Semaphore { cell: None }) admits false;
+example Semaphore::close(Semaphore { cell: None }) forbids true;
+
+impl Permit {
+    /// The units this permit holds.
+    pub fn units(&self) -> u64
+        ensures result == self.held.n;
+
+    /// Return the units and hand them to the waiters in arrival order.
+    /// Returns the units given back.
+    pub fn release(self) -> u64
+        uses thread
+        ensures match self.held.cell { None => result == 0, Some(_) => result == self.held.n };
+}
+
+example Permit::units(Permit { held: Held { cell: None, n: 3 } }) admits 3;
+example Permit::units(Permit { held: Held { cell: None, n: 3 } }) forbids 2;
+example Permit::release(Permit { held: Held { cell: None, n: 3 } }) admits 0;
+example Permit::release(Permit { held: Held { cell: None, n: 3 } }) forbids 3;

@@ -15,7 +15,7 @@ ROOT = HERE.parents[3]
 TARGET = HERE / "AssumptionLedgerSource.lean"
 # Includes complete Rust items. A new nested field, enum constructor, early
 # return, table filter, or later mutation of the collected ledger requires review.
-SHAPE = "c527ddb14c0e385676c0ffd17a7997d6e2f45c2e2b4851cf46203a8dac6c1ffe"
+SHAPE = "ececa6ef2d4c5b6f541b6a2aed9d0c72f839f9e9509678097fbf03a458e7b146"
 ITEMS = {
     "makoto-core/src/exec.rs": ["Func", "Stmt", "StmtKind", "SwitchArm", "GhostStmt", "GhostKind", "GhostArm"],
     "makoto-core/src/lib.rs": ["Program", "Lemma", "is_axiom"],
@@ -58,6 +58,19 @@ MUTATIONS = [
     ("byteRecords", "if *f != intrinsic_func(i) {", "if false {"),
     ("schemaRecords", "f.body.is_some() || !f.span.is_dummy()", "false || !f.span.is_dummy()"),
     ("rejectNonempty", "if g.obligations.ledger.is_empty() {", "if true {"),
+]
+# The Lean gate proves absence. These changes preserve the number of entries,
+# so compare the fields independently in the compiled observer.
+ENTRY_CONTROLS = [
+    ("kind: LedgerKind::Assume,", "kind: LedgerKind::Axiom,"),
+    ('format!("{item}#s{}", site.0)', 'format!("{item}#s{}", site.0 + 1)'),
+    ("id: id.clone(), span, statement:", "id: id.clone(), span: Span { hi: span.hi + 1, ..span }, statement:"),
+    ("statement: pretty::spec(p, locals, prop)", 'statement: format!("{} ", pretty::spec(p, locals, prop))'),
+    ("kind: LedgerKind::Axiom,", "kind: LedgerKind::Assume,"),
+    ("id: axiom_id(l),", 'id: format!("{}!", axiom_id(l)),'),
+    ("span: l.span, statement", "span: Span { hi: l.span.hi + 1, ..l.span }, statement"),
+    ("span: l.span, statement", 'span: l.span, statement: statement + " "'),
+    ("let order: BTreeMap<&str, usize>", "entries.reverse(); let order: BTreeMap<&str, usize>"),
 ]
 
 
@@ -150,8 +163,12 @@ def compiled_controls():
     base += "\n".join(item(rust, name) for name in ("walk_ghost", "walk_stmts", "ledger"))
     base += "\n" + item(gate, "check_ledger")
     changed = [base.replace(old, new) for _, old, new in MUTATIONS if old in base]
+    for old, new in ENTRY_CONTROLS:
+        if base.count(old) != 1:
+            raise ValueError(f"ambiguous compiled control: {old}")
+        changed.append(base.replace(old, new))
     artifacts = subprocess.check_output(
-        ["cargo", "build", "--offline", "--locked", "-p", "ukehi", "--message-format=json"],
+        ["cargo", "build", "--offline", "--locked", "-p", "ukehi", "-p", "makoto-front", "--message-format=json"],
         cwd=ROOT, text=True,
     )
     libraries = {}
@@ -171,7 +188,7 @@ def compiled_controls():
         (where / "main.rs").write_text("#![allow(dead_code)]\n" + "\n".join(modules))
         args = ["rustc", "--edition=2021", "-Dwarnings", str(where / "main.rs"),
                 "-L", "dependency=" + str(libraries["makoto_base"].parent), "-o", str(where / "observer")]
-        for name in ["ukehi", "makoto_core", "makoto_base", "makoto_validate"]:
+        for name in ["ukehi", "makoto_core", "makoto_base", "makoto_front", "makoto_validate"]:
             args += ["--extern", f"{name}={libraries[name]}"]
         subprocess.run(args, check=True)
         subprocess.run([where / "observer"], check=True)
@@ -183,22 +200,32 @@ def check_shapes(src):
     # Generic instances, qualified trait names and inherent views
     # require the same injective spelling in ledger statements.
     guard = """if s.contains('<') || s.ends_with("::view") {"""
-    for old, new in [(guard, guard.replace("contains", "starts_with")),
-                     (guard, "if s.contains('<') {"),
-                     ('write!(text, "{b:02x}")', 'write!(text, "{b:x}")'),
-                     ("Ghost(GhostKind),", "Ghost(GhostKind), NewProof(Block),"),
-                     ("LemmaCall { lemma: LemmaId, args: Vec<Spec> },",
-                      "LemmaCall { lemma: LemmaId, args: Vec<Spec>, subproof: Vec<GhostStmt> },"),
-                     ("Ok((entries, out))", "Ok((entries.into_iter().take(1).collect(), out))")]:
+    controls = [
+        (guard, guard.replace("contains", "starts_with")),
+        (guard, "if s.contains('<') {"),
+        ('write!(text, "{b:02x}")', 'write!(text, "{b:x}")'),
+        ("Ghost(GhostKind),", "Ghost(GhostKind), NewProof(Block),"),
+        ("LemmaCall { lemma: LemmaId, args: Vec<Spec> },",
+         "LemmaCall { lemma: LemmaId, args: Vec<Spec>, subproof: Vec<GhostStmt> },"),
+        ("Ok((entries, out))", "Ok((entries.into_iter().take(1).collect(), out))"),
+        ("f.inline_always || f.clear_registers || !f.contract_cases.is_empty()", "f.inline_always || !f.contract_cases.is_empty()"),
+        *ENTRY_CONTROLS,
+    ]
+    for old, new in controls:
         if src.count(old) != 1:
             raise ValueError(f"ambiguous shape control: {old}")
+        # A field inside a pinned rule fails extraction before the shape digest.
+        affected = [name for name, rule, _ in MUTATIONS if old in rule]
+        expected = (f"ambiguous or missing production ledger rule {affected[0]}"
+                    if affected else "unrecognized Core, validator, assumption ledger or admission rule (")
         try:
             translate(src.replace(old, new))
         except ValueError as e:
-            if "unrecognized Core" not in str(e):
+            if not str(e).startswith(expected):
                 raise
         else:
             raise ValueError(f"shape control accepted: {new}")
+    print(f"Refused {len(controls)} unexpected Core, ledger or spelling changes.")
 
 
 def main():
@@ -217,7 +244,7 @@ def main():
     if args.mutations:
         check_mutations(src, translate, TARGET.name, ["AssumptionLedgerSource", "AssumptionLedger"],
                         [(old, new, "AssumptionLedger") for _, old, new in MUTATIONS])
-        print("Checked 18 altered traversal, validation and admission rules and six unexpected Core/ledger or spelling shapes.")
+        print(f"Checked {len(MUTATIONS)} altered traversal, validation and admission rules.")
     if args.compiled:
         compiled_controls()
 

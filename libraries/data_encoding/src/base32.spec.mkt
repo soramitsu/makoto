@@ -1,0 +1,315 @@
+// RFC 4648 base32 as data-encoding 2.11.1 implements BASE32 and BASE32_NOPAD:
+// the alphabet A-Z 2-7, most significant bit first, upper case only, padding
+// `=` for BASE32, and canonical trailing bits required when decoding.
+
+/// The byte at index k of s, or zero past either end.
+pub spec fn byte_at(s: Seq<u8>, k: int) -> int {
+    if 0 <= k && k < s.len() { s[k] as int } else { 0 }
+}
+
+/// The 5-bit group j of the bit string of s (most significant bit first).
+/// Group j lies in the 5-byte block j / 8 at slot j % 8.
+pub spec fn group(s: Seq<u8>, j: int) -> int {
+    let b = 5 * (j / 8);
+    let t = j % 8;
+    if t == 0 {
+        byte_at(s, b) / 8
+    } else if t == 1 {
+        byte_at(s, b) % 8 * 4 + byte_at(s, b + 1) / 64
+    } else if t == 2 {
+        byte_at(s, b + 1) / 2 % 32
+    } else if t == 3 {
+        byte_at(s, b + 1) % 2 * 16 + byte_at(s, b + 2) / 16
+    } else if t == 4 {
+        byte_at(s, b + 2) % 16 * 2 + byte_at(s, b + 3) / 128
+    } else if t == 5 {
+        byte_at(s, b + 3) / 4 % 32
+    } else if t == 6 {
+        byte_at(s, b + 3) % 4 * 8 + byte_at(s, b + 4) / 32
+    } else {
+        byte_at(s, b + 4) % 32
+    }
+}
+
+/// The symbol for a 5-bit value.
+pub spec fn symbol(v: int) -> int {
+    if v < 26 { 65 + v } else { 24 + v }
+}
+
+/// Symbols written for n input bytes without padding: ceil(8 n / 5).
+pub spec fn nopad_len(n: int) -> int {
+    (8 * n + 4) / 5
+}
+
+/// Symbols written for n input bytes with padding: 8 ceil(n / 5).
+pub spec fn pad_len(n: int) -> int {
+    (n + 4) / 5 * 8
+}
+
+/// Output symbol j: a group symbol, then `=` padding.
+pub spec fn enc_char(s: Seq<u8>, j: int) -> int {
+    if j < nopad_len(s.len()) { symbol(group(s, j)) } else { 61 }
+}
+
+pub spec fn enc_len(n: int, pad: bool) -> int {
+    if pad { pad_len(n) } else { nopad_len(n) }
+}
+
+/// Exact encoded length, as data-encoding `encode_len`. `None` when it does
+/// not fit in usize (data-encoding panics above usize::MAX / 512 bytes).
+pub fn encode_len(n: usize, pad: bool) -> Option<usize>
+    ensures match result {
+        Some(m) => m == enc_len(n as int, pad),
+        None => enc_len(n as int, pad) > 18446744073709551615,
+    };
+
+example encode_len(0, false) == Some(0);
+example encode_len(1, false) == Some(2);
+example encode_len(5, false) == Some(8);
+example encode_len(1, true) == Some(8);
+example encode_len(6, true) == Some(16);
+example encode_len(1, true) != Some(2);
+
+/// Encode into an output slice of exactly `encode_len` bytes; false (and
+/// the output unchanged) when the output length is wrong.
+pub fn encode(input: &[u8], pad: bool, output: &mut [u8]) -> bool
+    ensures result == (output.len() == enc_len(input.len() as int, pad))
+    ensures !result ==> output@ == old(output)@
+    ensures result ==> forall |j in 0..output.len()|
+        output[j] == enc_char(input@, j);
+
+example encode([102] , false, [0, 0] => [77, 89]) == true;
+example encode([102] , true, [0, 0, 0, 0, 0, 0, 0, 0] => [77, 89, 61, 61, 61, 61, 61, 61]) == true;
+example encode([102] , true, [0, 0] => [0, 0]) == false;
+example encode([102] , false, [0, 0] => [77, 89]) != false;
+
+/// The 5-bit value of a symbol, or 32 for a byte outside the alphabet.
+pub spec fn value(b: int) -> int {
+    if 65 <= b && b <= 90 { b - 65 } else if 50 <= b && b <= 55 { b - 24 } else { 32 }
+}
+
+/// The value of symbol k of s, or zero past either end.
+pub spec fn val_at(s: Seq<u8>, k: int) -> int {
+    if 0 <= k && k < s.len() { value(s[k] as int) } else { 0 }
+}
+
+/// Every byte of s is a symbol.
+pub spec fn all_symbols(s: Seq<u8>) -> bool {
+    forall |k in 0..s.len()| value(s[k] as int) < 32
+}
+
+/// Decoded byte k of the symbol string s (symbol block k / 5, slot k % 5).
+pub spec fn unbyte(s: Seq<u8>, k: int) -> int {
+    let c = 8 * (k / 5);
+    let t = k % 5;
+    if t == 0 {
+        val_at(s, c) * 8 + val_at(s, c + 1) / 4
+    } else if t == 1 {
+        val_at(s, c + 1) % 4 * 64 + val_at(s, c + 2) * 2 + val_at(s, c + 3) / 16
+    } else if t == 2 {
+        val_at(s, c + 3) % 16 * 16 + val_at(s, c + 4) / 2
+    } else if t == 3 {
+        val_at(s, c + 4) % 2 * 128 + val_at(s, c + 5) * 4 + val_at(s, c + 6) / 8
+    } else {
+        val_at(s, c + 6) % 8 * 32 + val_at(s, c + 7)
+    }
+}
+
+/// An unpadded length data-encoding accepts: n mod 8 in {0, 2, 4, 5, 7}.
+pub spec fn nopad_len_ok(n: int) -> bool {
+    n % 8 != 1 && n % 8 != 3 && n % 8 != 6
+}
+
+/// Decoded length of n unpadded symbols: floor(5 n / 8).
+pub spec fn nopad_dec_len(n: int) -> int {
+    n / 8 * 5 + n % 8 * 5 / 8
+}
+
+/// The unused low bits of the last symbol are zero (canonical encoding).
+/// 2, 4, 5 and 7 trailing symbols leave 2, 4, 1 and 3 unused bits.
+pub spec fn trailing_ok(s: Seq<u8>) -> bool {
+    (s.len() % 8 == 2 ==> value(s[s.len() - 1] as int) % 4 == 0)
+        && (s.len() % 8 == 4 ==> value(s[s.len() - 1] as int) % 16 == 0)
+        && (s.len() % 8 == 5 ==> value(s[s.len() - 1] as int) % 2 == 0)
+        && (s.len() % 8 == 7 ==> value(s[s.len() - 1] as int) % 8 == 0)
+}
+
+/// The unpadded inputs BASE32_NOPAD decodes.
+pub spec fn nopad_valid(s: Seq<u8>) -> bool {
+    nopad_len_ok(s.len()) && all_symbols(s) && trailing_ok(s)
+}
+
+/// data-encoding `DecodeError` (kind and input position), plus
+/// `OutputLength` for an output slice whose length is not `decode_len`
+/// (data-encoding panics there).
+#[derive(Copy)]
+pub enum DecodeError {
+    Length(usize),
+    Symbol(usize),
+    Trailing(usize),
+    Padding(usize),
+    OutputLength,
+}
+
+/// Output slice length for decoding n symbols, as data-encoding
+/// `decode_len`: `5 n / 8` for BASE32_NOPAD, `n / 8 * 5` for BASE32 (an upper
+/// bound there: padding makes the decoded length shorter, and `decode_pad`
+/// returns it). `None` for a length data-encoding refuses (`Length`).
+pub fn decode_len(n: usize, pad: bool) -> Option<usize>
+    ensures match result {
+        Some(m) => (pad ==> n % 8 == 0 && m as int == n as int / 8 * 5)
+            && (!pad ==> nopad_len_ok(n as int) && m as int == nopad_dec_len(n as int)),
+        None => (pad && n % 8 != 0) || (!pad && !nopad_len_ok(n as int)),
+    };
+
+example decode_len(2, false) == Some(1);
+example decode_len(3, false) == None;
+example decode_len(8, true) == Some(5);
+example decode_len(9, true) == None;
+example decode_len(8, true) != Some(4);
+
+/// BASE32_NOPAD decode into an output slice of exactly `5 n / 8` bytes.
+/// Returns the decoded length. Errors are those of data-encoding, at the same
+/// positions (checked by the conformance harness, not stated here): Length at
+/// n - 1 for an impossible length, Symbol at the first byte outside the
+/// alphabet, Trailing at n - 1 for non-zero unused bits. `OutputLength` when
+/// the output slice has the wrong length. The output is unchanged on error
+/// (data-encoding `decode_mut` may write a prefix).
+pub fn decode_nopad(input: &[u8], output: &mut [u8]) -> Result<usize, DecodeError>
+    ensures is_ok(result) ==> nopad_valid(input@)
+    ensures is_ok(result) ==> output.len() == nopad_dec_len(input.len())
+    ensures is_err(result) ==> !nopad_valid(input@) || output.len() != nopad_dec_len(input.len())
+    ensures is_ok(result) ==> unwrap_spec(result) == output.len()
+    ensures is_ok(result) ==> forall |k in 0..output.len()| output[k] == unbyte(input@, k)
+    ensures is_err(result) ==> output@ == old(output)@;
+
+example decode_nopad([77, 89], [0] => [102]) == Ok(1);
+example decode_nopad([77, 90], [0] => [0]) == Err(DecodeError::Trailing(1));
+example decode_nopad([77], [] => []) == Err(DecodeError::Length(0));
+example decode_nopad([109, 89], [0] => [0]) == Err(DecodeError::Symbol(0));
+example decode_nopad([77, 89], [0] => [102]) != Ok(0);
+
+/// Byte k of s is a symbol.
+pub spec fn sv(s: Seq<u8>, k: int) -> bool {
+    0 <= k && k < s.len() && value(s[k] as int) < 32
+}
+
+/// Byte k of s is `=`.
+pub spec fn eq_at(s: Seq<u8>, k: int) -> bool {
+    0 <= k && k < s.len() && s[k] == 61
+}
+
+/// The low 1, 2, 3 or 4 bits of symbol k are zero.
+pub spec fn low1(s: Seq<u8>, k: int) -> bool {
+    0 <= k && k < s.len() && value(s[k] as int) % 2 == 0
+}
+
+pub spec fn low2(s: Seq<u8>, k: int) -> bool {
+    0 <= k && k < s.len() && value(s[k] as int) % 4 == 0
+}
+
+pub spec fn low3(s: Seq<u8>, k: int) -> bool {
+    0 <= k && k < s.len() && value(s[k] as int) % 8 == 0
+}
+
+pub spec fn low4(s: Seq<u8>, k: int) -> bool {
+    0 <= k && k < s.len() && value(s[k] as int) % 16 == 0
+}
+
+/// The first 2, 4, 5, 7 or 8 bytes of the block at c are symbols.
+pub spec fn syms2(s: Seq<u8>, c: int) -> bool {
+    sv(s, c) && sv(s, c + 1)
+}
+
+pub spec fn syms4(s: Seq<u8>, c: int) -> bool {
+    syms2(s, c) && sv(s, c + 2) && sv(s, c + 3)
+}
+
+pub spec fn syms5(s: Seq<u8>, c: int) -> bool {
+    syms4(s, c) && sv(s, c + 4)
+}
+
+pub spec fn syms7(s: Seq<u8>, c: int) -> bool {
+    syms5(s, c) && sv(s, c + 5) && sv(s, c + 6)
+}
+
+pub spec fn syms8(s: Seq<u8>, c: int) -> bool {
+    syms7(s, c) && sv(s, c + 7)
+}
+
+/// The block at c ends with `=` from byte 7, 5, 4 or 2 of the block on.
+pub spec fn pads7(s: Seq<u8>, c: int) -> bool {
+    eq_at(s, c + 7)
+}
+
+pub spec fn pads5(s: Seq<u8>, c: int) -> bool {
+    eq_at(s, c + 5) && eq_at(s, c + 6) && pads7(s, c)
+}
+
+pub spec fn pads4(s: Seq<u8>, c: int) -> bool {
+    eq_at(s, c + 4) && pads5(s, c)
+}
+
+pub spec fn pads2(s: Seq<u8>, c: int) -> bool {
+    eq_at(s, c + 2) && eq_at(s, c + 3) && pads4(s, c)
+}
+
+/// The five block shapes BASE32 accepts: 8 symbols, or 7, 5, 4 or 2
+/// symbols with zero unused bits in the last one, then `=` to the end.
+pub spec fn d8(s: Seq<u8>, c: int) -> bool {
+    syms8(s, c)
+}
+
+pub spec fn d7(s: Seq<u8>, c: int) -> bool {
+    syms7(s, c) && pads7(s, c) && low3(s, c + 6)
+}
+
+pub spec fn d5(s: Seq<u8>, c: int) -> bool {
+    syms5(s, c) && pads5(s, c) && low1(s, c + 4)
+}
+
+pub spec fn d4(s: Seq<u8>, c: int) -> bool {
+    syms4(s, c) && pads4(s, c) && low4(s, c + 3)
+}
+
+pub spec fn d2(s: Seq<u8>, c: int) -> bool {
+    syms2(s, c) && pads2(s, c) && low2(s, c + 1)
+}
+
+/// A block BASE32 accepts.
+pub spec fn block_ok(s: Seq<u8>, c: int) -> bool {
+    d8(s, c) || d7(s, c) || d5(s, c) || d4(s, c) || d2(s, c)
+}
+
+/// The first b blocks are accepted.
+pub spec fn blocks_ok(s: Seq<u8>, b: int) -> bool
+    decreases b
+{
+    if b <= 0 { true } else { blocks_ok(s, b - 1) && block_ok(s, 8 * (b - 1)) }
+}
+
+/// The padded inputs BASE32 decodes. As in data-encoding, a padded block may
+/// be followed by more blocks (concatenated encodings).
+pub spec fn pad_valid(s: Seq<u8>) -> bool {
+    s.len() % 8 == 0 && blocks_ok(s, s.len() / 8)
+}
+
+/// BASE32 (padded) decode into an output slice of exactly `n / 8 * 5` bytes,
+/// as data-encoding `decode_mut`; returns the decoded length. Errors: Length
+/// at n - n % 8 for a length that is not a multiple of 8, then per block in
+/// order Padding at the first `=` of a bad padding run, Symbol at the first
+/// byte outside the alphabet, Trailing at the last symbol of a block with
+/// non-zero unused bits. The output is unchanged on error. The decoded bytes
+/// themselves are checked by the conformance harness, not stated here.
+pub fn decode_pad(input: &[u8], output: &mut [u8]) -> Result<usize, DecodeError>
+    ensures is_ok(result) ==> pad_valid(input@)
+    ensures is_ok(result) ==> output.len() == input.len() / 8 * 5
+    ensures is_err(result) ==> !pad_valid(input@) || output.len() != input.len() / 8 * 5
+    ensures is_ok(result) ==> unwrap_spec(result) <= output.len()
+    ensures is_err(result) ==> output@ == old(output)@;
+
+example decode_pad([77, 89, 61, 61, 61, 61, 61, 61], [0, 0, 0, 0, 0] => [102, 0, 0, 0, 0]) == Ok(1);
+example decode_pad([77, 89], [0] => [0]) == Err(DecodeError::Length(0));
+example decode_pad([77, 89, 61, 61, 61, 61, 61, 77], [0, 0, 0, 0, 0] => [0, 0, 0, 0, 0]) == Err(DecodeError::Symbol(2));
+example decode_pad([77, 89, 89, 61, 61, 61, 61, 61], [0, 0, 0, 0, 0] => [0, 0, 0, 0, 0]) == Err(DecodeError::Padding(3));
+example decode_pad([77, 89], [0] => [0]) != Ok(0);

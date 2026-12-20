@@ -1,0 +1,42 @@
+// Norito JSON form of AssetId (crates/iroha_data_model/src/asset/id.rs at
+// Iroha db4e1e46): a JSON string holding the balance-bucket literal
+// `<Base58 definition>#<I105 account>` with an optional `#dataspace:<id>`.
+// Reading trims surrounding white space as Rust's `parse_literal_parts` does.
+use json_scan::Span;
+use json_write::Writer;
+use ledger_literal::AssetId;
+
+/// The longest literal (decoded string) accepted.
+pub const LITERAL_MAX: usize = 16384;
+
+/// Decode the JSON string token data[value.start..value.end] and parse it as
+/// `ledger_literal::asset_id` does under `discriminant`; the account's
+/// canonical bytes go to out[at..account_end]. Refusal leaves out unchanged.
+pub fn read(data: &[u8], value: Span, discriminant: u16, out: &mut [u8], at: usize) -> Option<AssetId>
+    ensures match result {
+        Some(a) => at + 36 <= a.account_end && a.account_end <= out.len() && a.account_end - at <= 4096,
+        None => out == old(out),
+    };
+
+/// Write the JSON string of `ledger_literal::format_asset_id` for the
+/// definition, the canonical account address account[start..end] and the
+/// scope. A value that has no literal returns false and leaves the writer and
+/// out unchanged.
+pub fn write(
+    w: &mut Writer,
+    out: &mut [u8],
+    definition: [u8; 16],
+    account: &[u8],
+    start: usize,
+    end: usize,
+    discriminant: u16,
+    scoped: bool,
+    dataspace: u64,
+) -> bool
+    ensures out.len() == old(out).len()
+    ensures result ==> old(w).len < w.len && w.len <= out.len();
+
+example read(b"\"#\"", Span { start: 0, end: 3 }, 753, [0u8; 4] => [0u8; 4], 0) == None;
+example read(b"\"#\"", Span { start: 0, end: 3 }, 753, [0u8; 4] => [0u8; 4], 0) != Some(AssetId { definition: [0u8; 16], account_end: 4, scoped: false, dataspace: 0 });
+example write(json_write::fresh() => json_write::fresh(), [0u8; 4] => [0u8; 4], [0u8; 16], [2u8, 0], 0, 2, 753, false, 0) == false;
+example write(json_write::fresh() => json_write::fresh(), [0u8; 4] => [0u8; 4], [0u8; 16], [2u8, 0], 0, 2, 753, false, 0) != true;

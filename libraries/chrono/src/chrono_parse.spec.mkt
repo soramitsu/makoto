@@ -1,0 +1,842 @@
+// The text parsers niue-payments uses, with chrono 0.4.45's accept sets and
+// error kinds:
+//
+// - `parse_rfc3339` / `rfc3339_error`: `DateTime::parse_from_rfc3339`
+//   (strict; `format/parse.rs` `parse_rfc3339`).
+// - `parse_rfc3339_relaxed` / `rfc3339_relaxed_error`: `str::parse::<DateTime<Utc>>`
+//   and `str::parse::<DateTime<FixedOffset>>`, which serde's `Deserialize` for
+//   `DateTime<Utc>` uses (`FromStr for DateTime<FixedOffset>`: Unicode
+//   whitespace before every number, signed years of any length, `UTC` or offsets
+//   without a colon).
+// - `parse_date` / `date_error`: `NaiveDate::parse_from_str(s, "%Y-%m-%d")`.
+// - `parse_date_relaxed` / `date_relaxed_error`: `str::parse::<NaiveDate>`, which
+//   serde's `Deserialize` for `NaiveDate` uses.
+//   (`parse_date_canonical`, the round-trip form, is in chrono_text.)
+// - `error_text`: the `Display` text of `ParseError` for a kind.
+//
+// Results are flat records with an `ok` flag; on failure every other field is
+// zero. The `*_error` functions return chrono's `ParseErrorKind` of the same
+// input as a number (`PE_*`; 0 when the input parses), and each contract
+// decides it: the spec functions below follow chrono's code step by step, in
+// its order, so the kind of a refusal is the kind of the first check chrono
+// fails. Input is the UTF-8 text; the parsers read bytes.
+//
+// Kinds in the spec functions are numbers: 1 out of range, 2 impossible,
+// 4 invalid, 5 too short, 6 too long (3 not enough and 7 bad format never
+// occur on these entries).
+
+use chrono_civil::valid_date;
+use chrono_time::utc_secs;
+use chrono_time::valid_instant;
+use chrono_time::valid_offset;
+use chrono_time::DATE_YEAR_MAX;
+use chrono_time::DATE_YEAR_MIN;
+use chrono_time::SECS_MAX;
+use chrono_time::SECS_MIN;
+
+/// A parsed instant and the offset it was written with.
+#[derive(Copy)]
+pub struct ParsedDateTime {
+    pub ok: bool,
+    pub secs: i64,
+    pub nanos: u32,
+    pub offset_minutes: i32,
+}
+
+/// A parsed date.
+#[derive(Copy)]
+pub struct ParsedDate {
+    pub ok: bool,
+    pub year: i64,
+    pub month: u8,
+    pub day: u8,
+}
+
+/// chrono 0.4.45 `ParseErrorKind` (`format/mod.rs`), numbered in declaration
+/// order from 1. 0: the text parsed.
+pub const PE_NONE: u8 = 0;
+pub const PE_OUT_OF_RANGE: u8 = 1;
+pub const PE_IMPOSSIBLE: u8 = 2;
+pub const PE_NOT_ENOUGH: u8 = 3;
+pub const PE_INVALID: u8 = 4;
+pub const PE_TOO_SHORT: u8 = 5;
+pub const PE_TOO_LONG: u8 = 6;
+pub const PE_BAD_FORMAT: u8 = 7;
+
+/// The longest `Display` text (`PE_NOT_ENOUGH`): a buffer this long holds any.
+pub const PE_TEXT_MAX: usize = 44;
+
+/// Length of the text of kind k; 0 for 0 and for numbers that are no kind.
+pub spec fn text_len(k: int) -> int {
+    if k == 1 { 21 } else if k == 2 { 40 } else if k == 3 { 44 } else if k == 4 { 33 }
+    else if k == 5 { 22 } else if k == 6 { 14 } else if k == 7 { 32 } else { 0 }
+}
+
+/// The text of kind 1 (OutOfRange) is at the front of o: "input is out of range".
+pub spec fn text_1(o: Seq<u8>) -> bool {
+    o.len() >= 21 && o[0] == 105 && o[1] == 110 && o[2] == 112 && o[3] == 117 && o[4] == 116
+        && o[5] == 32 && o[6] == 105 && o[7] == 115 && o[8] == 32 && o[9] == 111 && o[10] == 117
+        && o[11] == 116 && o[12] == 32 && o[13] == 111 && o[14] == 102 && o[15] == 32
+        && o[16] == 114 && o[17] == 97 && o[18] == 110 && o[19] == 103 && o[20] == 101
+}
+
+/// The text of kind 2 (Impossible) is at the front of o: "no possible date and time matching input".
+pub spec fn text_2(o: Seq<u8>) -> bool {
+    o.len() >= 40 && o[0] == 110 && o[1] == 111 && o[2] == 32 && o[3] == 112 && o[4] == 111
+        && o[5] == 115 && o[6] == 115 && o[7] == 105 && o[8] == 98 && o[9] == 108 && o[10] == 101
+        && o[11] == 32 && o[12] == 100 && o[13] == 97 && o[14] == 116 && o[15] == 101 && o[16] == 32
+        && o[17] == 97 && o[18] == 110 && o[19] == 100 && o[20] == 32 && o[21] == 116
+        && o[22] == 105 && o[23] == 109 && o[24] == 101 && o[25] == 32 && o[26] == 109
+        && o[27] == 97 && o[28] == 116 && o[29] == 99 && o[30] == 104 && o[31] == 105
+        && o[32] == 110 && o[33] == 103 && o[34] == 32 && o[35] == 105 && o[36] == 110
+        && o[37] == 112 && o[38] == 117 && o[39] == 116
+}
+
+/// The text of kind 3 (NotEnough) is at the front of o: "input is not enough for unique date and time".
+pub spec fn text_3(o: Seq<u8>) -> bool {
+    o.len() >= 44 && o[0] == 105 && o[1] == 110 && o[2] == 112 && o[3] == 117 && o[4] == 116
+        && o[5] == 32 && o[6] == 105 && o[7] == 115 && o[8] == 32 && o[9] == 110 && o[10] == 111
+        && o[11] == 116 && o[12] == 32 && o[13] == 101 && o[14] == 110 && o[15] == 111
+        && o[16] == 117 && o[17] == 103 && o[18] == 104 && o[19] == 32 && o[20] == 102
+        && o[21] == 111 && o[22] == 114 && o[23] == 32 && o[24] == 117 && o[25] == 110
+        && o[26] == 105 && o[27] == 113 && o[28] == 117 && o[29] == 101 && o[30] == 32
+        && o[31] == 100 && o[32] == 97 && o[33] == 116 && o[34] == 101 && o[35] == 32 && o[36] == 97
+        && o[37] == 110 && o[38] == 100 && o[39] == 32 && o[40] == 116 && o[41] == 105
+        && o[42] == 109 && o[43] == 101
+}
+
+/// The text of kind 4 (Invalid) is at the front of o: "input contains invalid characters".
+pub spec fn text_4(o: Seq<u8>) -> bool {
+    o.len() >= 33 && o[0] == 105 && o[1] == 110 && o[2] == 112 && o[3] == 117 && o[4] == 116
+        && o[5] == 32 && o[6] == 99 && o[7] == 111 && o[8] == 110 && o[9] == 116 && o[10] == 97
+        && o[11] == 105 && o[12] == 110 && o[13] == 115 && o[14] == 32 && o[15] == 105
+        && o[16] == 110 && o[17] == 118 && o[18] == 97 && o[19] == 108 && o[20] == 105
+        && o[21] == 100 && o[22] == 32 && o[23] == 99 && o[24] == 104 && o[25] == 97 && o[26] == 114
+        && o[27] == 97 && o[28] == 99 && o[29] == 116 && o[30] == 101 && o[31] == 114
+        && o[32] == 115
+}
+
+/// The text of kind 5 (TooShort) is at the front of o: "premature end of input".
+pub spec fn text_5(o: Seq<u8>) -> bool {
+    o.len() >= 22 && o[0] == 112 && o[1] == 114 && o[2] == 101 && o[3] == 109 && o[4] == 97
+        && o[5] == 116 && o[6] == 117 && o[7] == 114 && o[8] == 101 && o[9] == 32 && o[10] == 101
+        && o[11] == 110 && o[12] == 100 && o[13] == 32 && o[14] == 111 && o[15] == 102
+        && o[16] == 32 && o[17] == 105 && o[18] == 110 && o[19] == 112 && o[20] == 117
+        && o[21] == 116
+}
+
+/// The text of kind 6 (TooLong) is at the front of o: "trailing input".
+pub spec fn text_6(o: Seq<u8>) -> bool {
+    o.len() >= 14 && o[0] == 116 && o[1] == 114 && o[2] == 97 && o[3] == 105 && o[4] == 108
+        && o[5] == 105 && o[6] == 110 && o[7] == 103 && o[8] == 32 && o[9] == 105 && o[10] == 110
+        && o[11] == 112 && o[12] == 117 && o[13] == 116
+}
+
+/// The text of kind 7 (BadFormat) is at the front of o: "bad or unsupported format string".
+pub spec fn text_7(o: Seq<u8>) -> bool {
+    o.len() >= 32 && o[0] == 98 && o[1] == 97 && o[2] == 100 && o[3] == 32 && o[4] == 111
+        && o[5] == 114 && o[6] == 32 && o[7] == 117 && o[8] == 110 && o[9] == 115 && o[10] == 117
+        && o[11] == 112 && o[12] == 112 && o[13] == 111 && o[14] == 114 && o[15] == 116
+        && o[16] == 101 && o[17] == 100 && o[18] == 32 && o[19] == 102 && o[20] == 111
+        && o[21] == 114 && o[22] == 109 && o[23] == 97 && o[24] == 116 && o[25] == 32
+        && o[26] == 115 && o[27] == 116 && o[28] == 114 && o[29] == 105 && o[30] == 110
+        && o[31] == 103
+}
+
+/// The `Display` text of kind k (chrono 0.4.45 `format/mod.rs`) is at the
+/// front of o; true for numbers that are no kind.
+pub spec fn text_is(o: Seq<u8>, k: int) -> bool {
+    if k == 1 {
+        text_1(o)
+    } else if k == 2 {
+        text_2(o)
+    } else if k == 3 {
+        text_3(o)
+    } else if k == 4 {
+        text_4(o)
+    } else if k == 5 {
+        text_5(o)
+    } else if k == 6 {
+        text_6(o)
+    } else if k == 7 {
+        text_7(o)
+    } else {
+        true
+    }
+}
+
+/// Byte k of s, or 0 past either end.
+pub spec fn byte_at(s: Seq<u8>, k: int) -> int {
+    if 0 <= k && k < s.len() { s[k] as int } else { 0 }
+}
+
+/// Byte k of s is c / lies in lo..=hi (false past either end).
+pub spec fn byte_is(s: Seq<u8>, k: int, c: int) -> bool {
+    0 <= k && k < s.len() && s[k] as int == c
+}
+
+pub spec fn byte_in(s: Seq<u8>, k: int, lo: int, hi: int) -> bool {
+    0 <= k && k < s.len() && lo <= s[k] as int && s[k] as int <= hi
+}
+
+/// Two- and four-digit decimal fields at k.
+pub spec fn d2(s: Seq<u8>, k: int) -> int {
+    (byte_at(s, k) - 48) * 10 + byte_at(s, k + 1) - 48
+}
+
+pub spec fn d4(s: Seq<u8>, k: int) -> int {
+    d2(s, k) * 100 + d2(s, k + 2)
+}
+
+pub spec fn is_dig(b: int) -> bool {
+    48 <= b && b <= 57
+}
+
+/// An ASCII digit at k (false past either end).
+pub spec fn dig_at(s: Seq<u8>, k: int) -> bool {
+    byte_in(s, k, 48, 57)
+}
+
+/// `YYYY-MM-DD[Tt ]HH:MM:SS` at the start of s, in four parts.
+pub spec fn head_a(s: Seq<u8>) -> bool {
+    s.len() >= 19 && is_dig(s[0] as int) && is_dig(s[1] as int) && is_dig(s[2] as int)
+        && is_dig(s[3] as int) && s[4] == 45
+}
+
+pub spec fn head_b(s: Seq<u8>) -> bool {
+    s.len() >= 19 && is_dig(s[5] as int) && is_dig(s[6] as int) && s[7] == 45
+        && is_dig(s[8] as int) && is_dig(s[9] as int)
+}
+
+pub spec fn head_c(s: Seq<u8>) -> bool {
+    s.len() >= 19 && (s[10] == 84 || s[10] == 116 || s[10] == 32) && is_dig(s[11] as int)
+        && is_dig(s[12] as int) && s[13] == 58
+}
+
+pub spec fn head_d(s: Seq<u8>) -> bool {
+    s.len() >= 19 && is_dig(s[14] as int) && is_dig(s[15] as int) && s[16] == 58
+        && is_dig(s[17] as int) && is_dig(s[18] as int)
+}
+
+pub spec fn strict_head(s: Seq<u8>) -> bool {
+    head_a(s) && head_b(s) && head_c(s) && head_d(s)
+}
+
+/// A second field of 60 (a leap second) is second 59 plus one second of
+/// nanoseconds.
+pub spec fn sec59(v: int) -> int {
+    if v == 60 { 59 } else { v }
+}
+
+/// A Unicode White_Space character (Rust `char::is_whitespace`) of one, two
+/// or three UTF-8 bytes starts at i.
+pub spec fn ws1(s: Seq<u8>, i: int) -> bool {
+    byte_in(s, i, 9, 13) || byte_is(s, i, 32)
+}
+
+pub spec fn ws2(s: Seq<u8>, i: int) -> bool {
+    byte_is(s, i, 194) && (byte_is(s, i + 1, 133) || byte_is(s, i + 1, 160))
+}
+
+pub spec fn ws3(s: Seq<u8>, i: int) -> bool {
+    (byte_is(s, i, 225) && byte_is(s, i + 1, 154) && byte_is(s, i + 2, 128))
+        || (byte_is(s, i, 226) && byte_is(s, i + 1, 128)
+            && (byte_in(s, i + 2, 128, 138) || byte_is(s, i + 2, 168) || byte_is(s, i + 2, 169)
+                || byte_is(s, i + 2, 175)))
+        || (byte_is(s, i, 226) && byte_is(s, i + 1, 129) && byte_is(s, i + 2, 159))
+        || (byte_is(s, i, 227) && byte_is(s, i + 1, 128) && byte_is(s, i + 2, 128))
+}
+
+/// `str::trim_start` from i: the position after the whitespace run at i
+/// (scanning up to e; steps are constants, as the termination check needs).
+pub spec fn ws_to(s: Seq<u8>, i: int, e: int) -> int
+    decreases e - i
+{
+    if i >= e {
+        i
+    } else if ws1(s, i) {
+        ws_to(s, i + 1, e)
+    } else if ws2(s, i) {
+        ws_to(s, i + 2, e)
+    } else if ws3(s, i) {
+        ws_to(s, i + 3, e)
+    } else {
+        i
+    }
+}
+
+pub spec fn ws_end(s: Seq<u8>, i: int) -> int {
+    ws_to(s, i, s.len())
+}
+
+/// `trim_start_matches(|c| c == ':' || c.is_whitespace())` from i
+/// (`scan::colon_or_space`).
+pub spec fn cws_to(s: Seq<u8>, i: int, e: int) -> int
+    decreases e - i
+{
+    if i >= e {
+        i
+    } else if byte_is(s, i, 58) || ws1(s, i) {
+        cws_to(s, i + 1, e)
+    } else if ws2(s, i) {
+        cws_to(s, i + 2, e)
+    } else if ws3(s, i) {
+        cws_to(s, i + 3, e)
+    } else {
+        i
+    }
+}
+
+pub spec fn cws_end(s: Seq<u8>, i: int) -> int {
+    cws_to(s, i, s.len())
+}
+
+/// The end of the run of ASCII digits from i, stopping at lim.
+pub spec fn run_end(s: Seq<u8>, i: int, lim: int) -> int
+    decreases lim - i
+{
+    if i >= lim { i } else if dig_at(s, i) { run_end(s, i + 1, lim) } else { i }
+}
+
+/// The decimal value of s[lo..hi].
+pub spec fn dec(s: Seq<u8>, lo: int, hi: int) -> int
+    decreases hi - lo
+{
+    if hi <= lo {
+        0
+    } else if lo < 0 || hi > s.len() {
+        0
+    } else {
+        dec(s, lo, hi - 1) * 10 + (s[hi - 1] - 48)
+    }
+}
+
+/// `scan::number(&s[a..], 1, w)`: its kind (0, too short or invalid), the end
+/// of the at most w digits it reads, and their value.
+pub spec fn num_kind(s: Seq<u8>, a: int) -> int {
+    if a >= s.len() { 5 } else if !dig_at(s, a) { 4 } else { 0 }
+}
+
+pub spec fn num_lim(s: Seq<u8>, a: int, w: int) -> int {
+    if a + w < s.len() { a + w } else { s.len() }
+}
+
+pub spec fn num_end(s: Seq<u8>, a: int, w: int) -> int {
+    run_end(s, a, num_lim(s, a, w))
+}
+
+/// `scan::number(&s[b..], 1, usize::MAX)`: an i64 overflow is out of range.
+pub spec fn unb_kind(s: Seq<u8>, b: int) -> int {
+    if num_kind(s, b) != 0 {
+        num_kind(s, b)
+    } else if dec(s, b, run_end(s, b, s.len())) > 9223372036854775807 {
+        1
+    } else {
+        0
+    }
+}
+
+/// The `Numeric::Year` item (width 4, signed) with `Parsed::set_year`, at t,
+/// where the item's own leading whitespace has been skipped: `-` or `+` and
+/// any number of digits (then a value outside i32 is out of range), or 1 to 4
+/// digits.
+pub spec fn year_signed(s: Seq<u8>, t: int) -> bool {
+    byte_is(s, t, 45) || byte_is(s, t, 43)
+}
+
+/// The signed form: the magnitude after the sign, the value, the kind.
+pub spec fn ys_mag(s: Seq<u8>, t: int) -> int {
+    dec(s, t + 1, run_end(s, t + 1, s.len()))
+}
+
+pub spec fn ys_val(s: Seq<u8>, t: int) -> int {
+    if byte_is(s, t, 45) { 0 - ys_mag(s, t) } else { ys_mag(s, t) }
+}
+
+pub spec fn ys_kind(s: Seq<u8>, t: int) -> int {
+    if unb_kind(s, t + 1) != 0 {
+        unb_kind(s, t + 1)
+    } else if ys_val(s, t) < -2147483648 || ys_val(s, t) > 2147483647 {
+        1
+    } else {
+        0
+    }
+}
+
+pub spec fn year_end(s: Seq<u8>, t: int) -> int {
+    if year_signed(s, t) { run_end(s, t + 1, s.len()) } else { num_end(s, t, 4) }
+}
+
+pub spec fn year_val(s: Seq<u8>, t: int) -> int {
+    if year_signed(s, t) { ys_val(s, t) } else { dec(s, t, num_end(s, t, 4)) }
+}
+
+pub spec fn year_kind(s: Seq<u8>, t: int) -> int {
+    if year_signed(s, t) { ys_kind(s, t) } else { num_kind(s, t) }
+}
+
+/// A separator and the two-digit field after it, with the setter's range
+/// lo..=hi: at q (after whitespace when sp, chrono's `Item::Space`) the byte c
+/// (c = 84 stands for the date-time separator `T`, `t` or space), then a
+/// `Numeric` item of width 2 (whitespace, 1 or 2 digits).
+pub spec fn sep_at(s: Seq<u8>, p: int, sp: bool) -> int {
+    if sp { ws_end(s, p) } else { p }
+}
+
+pub spec fn sep_ok(s: Seq<u8>, q: int, c: int) -> bool {
+    if c == 84 { byte_is(s, q, 84) || byte_is(s, q, 116) || byte_is(s, q, 32) } else { byte_is(s, q, c) }
+}
+
+pub spec fn f2_at(s: Seq<u8>, p: int, sp: bool) -> int {
+    ws_end(s, sep_at(s, p, sp) + 1)
+}
+
+pub spec fn sf_end(s: Seq<u8>, p: int, sp: bool) -> int {
+    num_end(s, f2_at(s, p, sp), 2)
+}
+
+pub spec fn sf_val(s: Seq<u8>, p: int, sp: bool) -> int {
+    dec(s, f2_at(s, p, sp), sf_end(s, p, sp))
+}
+
+pub spec fn sf_kind(s: Seq<u8>, p: int, sp: bool, c: int, lo: int, hi: int) -> int {
+    if sep_at(s, p, sp) >= s.len() {
+        5
+    } else if !sep_ok(s, sep_at(s, p, sp), c) {
+        4
+    } else if num_kind(s, f2_at(s, p, sp)) != 0 {
+        num_kind(s, f2_at(s, p, sp))
+    } else if sf_val(s, p, sp) < lo || sf_val(s, p, sp) > hi {
+        1
+    } else {
+        0
+    }
+}
+
+/// `Fixed::Nanosecond` at p: nothing unless a `.`; then `scan::nanosecond`
+/// (at least one digit; the whole digit run is consumed).
+pub spec fn frac_kind(s: Seq<u8>, p: int) -> int {
+    if byte_is(s, p, 46) { num_kind(s, p + 1) } else { 0 }
+}
+
+pub spec fn frac_end(s: Seq<u8>, p: int) -> int {
+    if byte_is(s, p, 46) { run_end(s, p + 1, s.len()) } else { p }
+}
+
+/// `scan::timezone_offset(s, sep, true, false, true)` at p: Z or z; or a sign
+/// (`+`, `-`, U+2212) and two hour digits (`off_head_kind`), the separator
+/// (one `:` with `scan::char` when strict: too short at the end, invalid otherwise; `scan::colon_or_space` when
+/// relaxed) and two minute digits at m (`off_min_kind`).
+pub spec fn sign_w(s: Seq<u8>, p: int) -> int {
+    if byte_is(s, p, 43) || byte_is(s, p, 45) {
+        1
+    } else if byte_is(s, p, 226) && byte_is(s, p + 1, 136) && byte_is(s, p + 2, 146) {
+        3
+    } else {
+        0
+    }
+}
+
+pub spec fn is_zulu(s: Seq<u8>, p: int) -> bool {
+    byte_is(s, p, 90) || byte_is(s, p, 122)
+}
+
+pub spec fn off_head_kind(s: Seq<u8>, p: int) -> int {
+    if p >= s.len() {
+        5
+    } else if sign_w(s, p) == 0 {
+        4
+    } else if s.len() - (p + sign_w(s, p)) < 2 {
+        5
+    } else if !dig_at(s, p + sign_w(s, p)) || !dig_at(s, p + sign_w(s, p) + 1) {
+        4
+    } else {
+        0
+    }
+}
+
+pub spec fn off_min_kind(s: Seq<u8>, m: int) -> int {
+    if s.len() - m < 2 {
+        5
+    } else if byte_in(s, m, 48, 53) && dig_at(s, m + 1) {
+        0
+    } else if byte_in(s, m, 54, 57) && dig_at(s, m + 1) {
+        1
+    } else {
+        4
+    }
+}
+
+/// Where the minutes start, strict and relaxed.
+pub spec fn min_s(s: Seq<u8>, p: int) -> int {
+    p + sign_w(s, p) + 3
+}
+
+pub spec fn min_r(s: Seq<u8>, p: int) -> int {
+    cws_end(s, p + sign_w(s, p) + 2)
+}
+
+pub spec fn off_kind_s(s: Seq<u8>, p: int) -> int {
+    if is_zulu(s, p) {
+        0
+    } else if off_head_kind(s, p) != 0 {
+        off_head_kind(s, p)
+    } else if p + sign_w(s, p) + 2 >= s.len() {
+        5
+    } else if !byte_is(s, p + sign_w(s, p) + 2, 58) {
+        4
+    } else {
+        off_min_kind(s, min_s(s, p))
+    }
+}
+
+pub spec fn off_kind_r(s: Seq<u8>, p: int) -> int {
+    if is_zulu(s, p) {
+        0
+    } else if off_head_kind(s, p) != 0 {
+        off_head_kind(s, p)
+    } else {
+        off_min_kind(s, min_r(s, p))
+    }
+}
+
+/// The end of an offset read at p with minutes at m, and its value in
+/// minutes east (hours may reach 99 here).
+pub spec fn off_end(s: Seq<u8>, p: int, m: int) -> int {
+    if is_zulu(s, p) { p + 1 } else { m + 2 }
+}
+
+pub spec fn off_val(s: Seq<u8>, p: int, m: int) -> int {
+    if is_zulu(s, p) {
+        0
+    } else if byte_is(s, p, 43) {
+        d2(s, p + sign_w(s, p)) * 60 + d2(s, m)
+    } else {
+        0 - (d2(s, p + sign_w(s, p)) * 60 + d2(s, m))
+    }
+}
+
+/// `NaiveDate::from_ymd_opt` accepts the date.
+pub spec fn date_ok(y: int, mo: int, da: int) -> bool {
+    DATE_YEAR_MIN as int <= y && y <= DATE_YEAR_MAX as int && valid_date(y, mo, da)
+}
+
+/// chrono has an instant for the local time at offset o: 2 (impossible) when
+/// not, else 0.
+pub spec fn inst_kind(y: int, mo: int, da: int, hh: int, mi: int, se: int, o: int) -> int {
+    if utc_secs(y, mo, da, hh, mi, sec59(se), o) < SECS_MIN as int
+        || utc_secs(y, mo, da, hh, mi, sec59(se), o) > SECS_MAX as int {
+        2
+    } else {
+        0
+    }
+}
+
+/// `parse_rfc3339`, step by step: the head (too short, invalid digits and
+/// separators of the date, then `NaiveDate::from_ymd_opt`, then those of the
+/// time), the fraction, `NaiveTime::from_hms_nano_opt`, the offset, nothing
+/// after it (too long), `FixedOffset::east_opt`. An instant outside chrono's
+/// range cannot happen with a four-digit year (chrono has `unreachable!()`
+/// there); the spec says impossible.
+pub spec fn strict_kind(s: Seq<u8>) -> int {
+    if s.len() < 19 {
+        5
+    } else if !(head_a(s) && head_b(s)) {
+        4
+    } else if !valid_date(d4(s, 0), d2(s, 5), d2(s, 8)) {
+        1
+    } else if !(head_c(s) && head_d(s)) {
+        4
+    } else {
+        sk_frac(s)
+    }
+}
+
+pub spec fn sk_frac(s: Seq<u8>) -> int {
+    if frac_kind(s, 19) != 0 {
+        frac_kind(s, 19)
+    } else if d2(s, 11) > 23 || d2(s, 14) > 59 || d2(s, 17) > 60 {
+        1
+    } else {
+        sk_off(s, frac_end(s, 19))
+    }
+}
+
+pub spec fn sk_off(s: Seq<u8>, p: int) -> int {
+    if off_kind_s(s, p) != 0 {
+        off_kind_s(s, p)
+    } else if off_end(s, p, min_s(s, p)) != s.len() {
+        6
+    } else if off_val(s, p, min_s(s, p)) <= -1440 || off_val(s, p, min_s(s, p)) >= 1440 {
+        1
+    } else {
+        inst_kind(d4(s, 0), d2(s, 5), d2(s, 8), d2(s, 11), d2(s, 14), d2(s, 17), off_val(s, p, min_s(s, p)))
+    }
+}
+
+/// The offset the strict parser read.
+pub spec fn strict_off(s: Seq<u8>) -> int {
+    off_val(s, frac_end(s, 19), min_s(s, frac_end(s, 19)))
+}
+
+/// `Parsed::to_datetime` after the relaxed parser filled year to offset:
+/// `NaiveDate::from_ymd_opt` (out of range), `FixedOffset::east_opt` (out of
+/// range), then `from_local_datetime` (no instant: impossible).
+pub spec fn final_kind(y: int, mo: int, da: int, hh: int, mi: int, se: int, o: int) -> int {
+    if !date_ok(y, mo, da) {
+        1
+    } else if o <= -1440 || o >= 1440 {
+        1
+    } else {
+        inst_kind(y, mo, da, hh, mi, se, o)
+    }
+}
+
+/// `FromStr for DateTime<FixedOffset>`: `parse_rfc3339_relaxed` item by item
+/// (each stage below is one item group, with the values read so far), then
+/// trailing whitespace only (too long), then `to_datetime`.
+pub spec fn relaxed_kind(s: Seq<u8>) -> int {
+    rk_year(s, ws_end(s, 0))
+}
+
+pub spec fn rk_year(s: Seq<u8>, t: int) -> int {
+    if year_kind(s, t) != 0 { year_kind(s, t) } else { rk_mo(s, year_end(s, t), year_val(s, t)) }
+}
+
+pub spec fn rk_mo(s: Seq<u8>, p: int, y: int) -> int {
+    if sf_kind(s, p, true, 45, 1, 12) != 0 {
+        sf_kind(s, p, true, 45, 1, 12)
+    } else {
+        rk_da(s, sf_end(s, p, true), y, sf_val(s, p, true))
+    }
+}
+
+pub spec fn rk_da(s: Seq<u8>, p: int, y: int, mo: int) -> int {
+    if sf_kind(s, p, true, 45, 1, 31) != 0 {
+        sf_kind(s, p, true, 45, 1, 31)
+    } else {
+        rk_hh(s, sf_end(s, p, true), y, mo, sf_val(s, p, true))
+    }
+}
+
+pub spec fn rk_hh(s: Seq<u8>, p: int, y: int, mo: int, da: int) -> int {
+    if sf_kind(s, p, false, 84, 0, 23) != 0 {
+        sf_kind(s, p, false, 84, 0, 23)
+    } else {
+        rk_mi(s, sf_end(s, p, false), y, mo, da, sf_val(s, p, false))
+    }
+}
+
+pub spec fn rk_mi(s: Seq<u8>, p: int, y: int, mo: int, da: int, hh: int) -> int {
+    if sf_kind(s, p, true, 58, 0, 59) != 0 {
+        sf_kind(s, p, true, 58, 0, 59)
+    } else {
+        rk_se(s, sf_end(s, p, true), y, mo, da, hh, sf_val(s, p, true))
+    }
+}
+
+pub spec fn rk_se(s: Seq<u8>, p: int, y: int, mo: int, da: int, hh: int, mi: int) -> int {
+    if sf_kind(s, p, true, 58, 0, 60) != 0 {
+        sf_kind(s, p, true, 58, 0, 60)
+    } else {
+        rk_fr(s, sf_end(s, p, true), y, mo, da, hh, mi, sf_val(s, p, true))
+    }
+}
+
+pub spec fn rk_fr(s: Seq<u8>, p: int, y: int, mo: int, da: int, hh: int, mi: int, se: int) -> int {
+    if frac_kind(s, p) != 0 {
+        frac_kind(s, p)
+    } else {
+        rk_zone(s, ws_end(s, frac_end(s, p)), y, mo, da, hh, mi, se)
+    }
+}
+
+/// `"UTC"` in any ASCII case at q.
+pub spec fn utc_at(s: Seq<u8>, q: int) -> bool {
+    (byte_is(s, q, 85) || byte_is(s, q, 117)) && (byte_is(s, q + 1, 84) || byte_is(s, q + 1, 116))
+        && (byte_is(s, q + 2, 67) || byte_is(s, q + 2, 99))
+}
+
+/// At q, after the whitespace following the time.
+pub spec fn rk_zone(s: Seq<u8>, q: int, y: int, mo: int, da: int, hh: int, mi: int, se: int) -> int {
+    if utc_at(s, q) {
+        rk_end(s, q + 3, y, mo, da, hh, mi, se, 0)
+    } else if off_kind_r(s, q) != 0 {
+        off_kind_r(s, q)
+    } else {
+        rk_end(s, off_end(s, q, min_r(s, q)), y, mo, da, hh, mi, se, off_val(s, q, min_r(s, q)))
+    }
+}
+
+pub spec fn rk_end(s: Seq<u8>, p: int, y: int, mo: int, da: int, hh: int, mi: int, se: int, o: int) -> int {
+    if ws_end(s, p) != s.len() { 6 } else { final_kind(y, mo, da, hh, mi, se, o) }
+}
+
+/// The date items. sp false: `NaiveDate::parse_from_str(s, "%Y-%m-%d")`
+/// (StrftimeItems gives `Year`, `Literal("-")`, `Month`, `Literal("-")`,
+/// `Day`; nothing may follow). sp true: `FromStr for NaiveDate` (a `Space`
+/// item before each `-` and at the end). Then `to_naive_date`.
+pub spec fn date_kind(s: Seq<u8>, sp: bool) -> int {
+    dk_year(s, ws_end(s, 0), sp)
+}
+
+pub spec fn dk_year(s: Seq<u8>, t: int, sp: bool) -> int {
+    if year_kind(s, t) != 0 { year_kind(s, t) } else { dk_mo(s, year_end(s, t), year_val(s, t), sp) }
+}
+
+pub spec fn dk_mo(s: Seq<u8>, p: int, y: int, sp: bool) -> int {
+    if sf_kind(s, p, sp, 45, 1, 12) != 0 {
+        sf_kind(s, p, sp, 45, 1, 12)
+    } else {
+        dk_da(s, sf_end(s, p, sp), y, sf_val(s, p, sp), sp)
+    }
+}
+
+pub spec fn dk_da(s: Seq<u8>, p: int, y: int, mo: int, sp: bool) -> int {
+    if sf_kind(s, p, sp, 45, 1, 31) != 0 {
+        sf_kind(s, p, sp, 45, 1, 31)
+    } else {
+        dk_end(s, sf_end(s, p, sp), y, mo, sf_val(s, p, sp), sp)
+    }
+}
+
+pub spec fn dk_end(s: Seq<u8>, p: int, y: int, mo: int, da: int, sp: bool) -> int {
+    if sep_at(s, p, sp) != s.len() { 6 } else if !date_ok(y, mo, da) { 1 } else { 0 }
+}
+
+/// `DateTime::parse_from_rfc3339`. The fraction may have any number of
+/// digits (the first nine count); the offset is Z, z, or a sign (`+`, `-`,
+/// U+2212) with HH:MM up to 23:59.
+pub fn parse_rfc3339(s: &[u8]) -> ParsedDateTime
+    ensures result.ok == (strict_kind(s@) == 0)
+    ensures result.ok ==> strict_head(s@)
+    ensures result.ok ==> valid_instant(result.secs as int, result.nanos as int)
+        && valid_offset(result.offset_minutes as int)
+    ensures result.ok ==> result.offset_minutes as int == strict_off(s@)
+    ensures result.ok ==> result.secs as int == utc_secs(d4(s@, 0), d2(s@, 5), d2(s@, 8), d2(s@, 11),
+        d2(s@, 14), sec59(d2(s@, 17)), result.offset_minutes as int)
+    ensures result.ok ==> (d2(s@, 17) == 60) == (result.nanos >= 1000000000)
+    ensures !result.ok ==> result.secs == 0 && result.nanos == 0 && result.offset_minutes == 0;
+
+example parse_rfc3339(b"2024-02-29T07:05:09Z")
+    == ParsedDateTime { ok: true, secs: 1709190309, nanos: 0, offset_minutes: 0 };
+example parse_rfc3339(b"2024-02-29t07:05:09.5-11:00")
+    == ParsedDateTime { ok: true, secs: 1709229909, nanos: 500000000, offset_minutes: -660 };
+example parse_rfc3339(b"2023-02-29T07:05:09Z")
+    == ParsedDateTime { ok: false, secs: 0, nanos: 0, offset_minutes: 0 };
+example parse_rfc3339(b"x") != ParsedDateTime { ok: true, secs: 0, nanos: 0, offset_minutes: 0 };
+
+/// chrono's error kind for `DateTime::parse_from_rfc3339(s)`, 0 when it parses.
+pub fn rfc3339_error(s: &[u8]) -> u8
+    ensures result as int == strict_kind(s@)
+    ensures result <= 7;
+
+example rfc3339_error(b"2015-01-20T17:35:20-08:00") == 0;
+example rfc3339_error(b"2015-01-20_17:35:20-08:00") == 4;
+example rfc3339_error(b"2015-02-30T17:35:20-08:00") == 1;
+example rfc3339_error(b"2015-01-20T17:35:20-24:00") == 1;
+example rfc3339_error(b"2015-01-20T17:35:20Zulu") == 6;
+example rfc3339_error(b"2015-01-20T17:35:20-08:0") == 5;
+example rfc3339_error(b"2015-01-20T") == 5;
+example rfc3339_error(b"2015-01-20T00:00:1-08:00") == 4;
+example rfc3339_error(b"2015-01-20T17:35:20-08:00") != 4;
+
+/// `s.parse::<DateTime<Utc>>()` (serde's form), with the offset it carried.
+pub fn parse_rfc3339_relaxed(s: &[u8]) -> ParsedDateTime
+    ensures result.ok == (relaxed_kind(s@) == 0)
+    ensures result.ok ==> valid_instant(result.secs as int, result.nanos as int)
+        && valid_offset(result.offset_minutes as int)
+    ensures !result.ok ==> result.secs == 0 && result.nanos == 0 && result.offset_minutes == 0;
+
+example parse_rfc3339_relaxed(b"2024-2-29 7:5:9 UTC")
+    == ParsedDateTime { ok: true, secs: 1709190309, nanos: 0, offset_minutes: 0 };
+example parse_rfc3339_relaxed(b"x")
+    == ParsedDateTime { ok: false, secs: 0, nanos: 0, offset_minutes: 0 };
+example parse_rfc3339_relaxed(b"x") != ParsedDateTime { ok: false, secs: 1, nanos: 0, offset_minutes: 0 };
+
+/// chrono's error kind for `s.parse::<DateTime<Utc>>()` and for serde's
+/// `Deserialize` of `DateTime<Utc>` (whose message is the kind's text), 0 when
+/// it parses.
+pub fn rfc3339_relaxed_error(s: &[u8]) -> u8
+    ensures result as int == relaxed_kind(s@)
+    ensures result <= 7;
+
+example rfc3339_relaxed_error(b"2012-12-12T12:12:12Z ") == 0;
+example rfc3339_relaxed_error(b"") == 5;
+example rfc3339_relaxed_error(b"2012-12-12T12:12:12ZZ") == 6;
+example rfc3339_relaxed_error(b"+802701-12-12T12:12:12Z") == 1;
+example rfc3339_relaxed_error(b"+262142-12-31T23:59:59-00:01") == 2;
+example rfc3339_relaxed_error(b"2012-12-12 T12:12:12Z") == 4;
+example rfc3339_relaxed_error(b"2012-12-12T12:12:12") == 5;
+example rfc3339_relaxed_error(b"2012-12-12T12:12:12") != 0;
+
+/// `NaiveDate::parse_from_str(s, "%Y-%m-%d")`: whitespace may precede each
+/// number; the year is 1 to 4 digits, or a sign and any number of digits;
+/// month and day are 1 or 2 digits; nothing may follow.
+pub fn parse_date(s: &[u8]) -> ParsedDate
+    ensures result.ok == (date_kind(s@, false) == 0)
+    ensures result.ok ==> valid_date(result.year as int, result.month as int, result.day as int)
+        && DATE_YEAR_MIN <= result.year && result.year <= DATE_YEAR_MAX
+    ensures !result.ok ==> result.year == 0 && result.month == 0 && result.day == 0;
+
+example parse_date(b"2024-2-9") == ParsedDate { ok: true, year: 2024, month: 2, day: 9 };
+example parse_date(b"2023-2-29") == ParsedDate { ok: false, year: 0, month: 0, day: 0 };
+example parse_date(b"2023-2-29") != ParsedDate { ok: true, year: 2023, month: 2, day: 29 };
+
+/// chrono's error kind for `NaiveDate::parse_from_str(s, "%Y-%m-%d")`, 0 when
+/// it parses.
+pub fn date_error(s: &[u8]) -> u8
+    ensures result as int == date_kind(s@, false)
+    ensures result <= 7;
+
+example date_error(b"2014-57") == 1;
+example date_error(b"2014-5") == 5;
+example date_error(b"2024-02-09 ") == 6;
+example date_error(b"2023-02-29") == 1;
+example date_error(b"2024 -02-09") == 4;
+example date_error(b"2024-02-09") == 0;
+example date_error(b"2024-02-09") != 6;
+
+/// `s.parse::<NaiveDate>()` and serde's `Deserialize` of `NaiveDate`:
+/// whitespace may also precede each `-` and follow the day.
+pub fn parse_date_relaxed(s: &[u8]) -> ParsedDate
+    ensures result.ok == (date_kind(s@, true) == 0)
+    ensures result.ok ==> valid_date(result.year as int, result.month as int, result.day as int)
+        && DATE_YEAR_MIN <= result.year && result.year <= DATE_YEAR_MAX
+    ensures !result.ok ==> result.year == 0 && result.month == 0 && result.day == 0;
+
+example parse_date_relaxed(b"    -123456 - 1 - 2    ") == ParsedDate { ok: true, year: -123456, month: 1, day: 2 };
+example parse_date_relaxed(b"9999999-9-9") == ParsedDate { ok: false, year: 0, month: 0, day: 0 };
+example parse_date_relaxed(b"9999999-9-9") != ParsedDate { ok: true, year: 9999999, month: 9, day: 9 };
+
+/// chrono's error kind for `s.parse::<NaiveDate>()`, 0 when it parses.
+pub fn date_relaxed_error(s: &[u8]) -> u8
+    ensures result as int == date_kind(s@, true)
+    ensures result <= 7;
+
+example date_relaxed_error(b"2015-2 -18") == 0;
+example date_relaxed_error(b"2014-01") == 5;
+example date_relaxed_error(b"9999999-9-9") == 4;
+example date_relaxed_error(b"2014-13-01") == 1;
+example date_relaxed_error(b"2014-13-01") != 0;
+
+/// Writes the `Display` text of a `ParseError` of kind `kind` (chrono 0.4.45
+/// `format/mod.rs`) to the front of `out` and returns its length. Returns 0
+/// and writes nothing when `kind` is no failure kind or `out` is shorter than
+/// the text (`PE_TEXT_MAX` bytes always suffice).
+pub fn error_text(kind: u8, out: &mut [u8]) -> usize
+    ensures out.len() == old(out).len()
+    ensures result as int == (if out.len() >= text_len(kind as int) { text_len(kind as int) } else { 0 })
+    ensures result > 0 ==> text_is(out@, kind as int)
+    ensures forall |j in result..out.len()| out[j] == old(out)[j];
+
+example error_text(6, b"..............." => b"trailing input.") == 14;
+example error_text(1, b"....................." => b"input is out of range") == 21;
+example error_text(5, b"......................" => b"premature end of input") == 22;
+example error_text(4, b"................................." => b"input contains invalid characters") == 33;
+example error_text(2, b"........................................" => b"no possible date and time matching input") == 40;
+example error_text(3, b"............................................" => b"input is not enough for unique date and time") == 44;
+example error_text(7, b"................................" => b"bad or unsupported format string") == 32;
+example error_text(0, b"..." => b"...") == 0;
+example error_text(6, b"..." => b"...") == 0;
+example error_text(6, b"..." => b"...") != 14;

@@ -1,0 +1,2135 @@
+diff --git a/NOTES.md b/NOTES.md
+new file mode 100644
+index 0000000..05f78f1
+--- /dev/null
++++ b/NOTES.md
+@@ -0,0 +1,384 @@
++# ed25519_dalek: porting notes (replaces Rust `ed25519-dalek` 2)
++
++## Status
++
++With the frozen compiler (`K=/Users/takemiyamakoto/soramitsudev/makoto/target/head-d5d61bd/kamotsu`,
++`XDG_CACHE_HOME=<package>/target/xdg-cache`), 2026-12-19:
++
++* `$K --package . check`: "proof replay accepted all 1983 obligations (makoto-linear/3)",
++  80 functions, 43 spec functions, 0 lemmas, 71 examples (dependencies included), nothing
++  open. Before `verifying_key_valid` was added (same compiler, same day): 1528 obligations,
++  74 functions, 34 spec functions, 63 examples.
++* `$K --package . test --native`: 83 of 83 tests and examples pass in the interpreter,
++  including those of `sha2`, `ed25519` and `curve25519_dalek`, and 83 agree natively
++  (75 and 75 before).
++* The 0.2 driver root `conformance/native` (makoto-linear/4), which calls every public
++  function including `verifying_key_valid`: `$K build` there accepted all 2010 obligations.
++  Its `key_verdict` restates `ensures ed25519_dalek::small_order_encoding(key) ==> result`
++  over the call, which shows that a 0.2 caller (fi_admin) can carry the fact in its own
++  contracts.
++
++Makoto 0.1, because 0.1 catalog packages (`iroha_data_model`, `iroha_genesis`,
++`iroha_p2p`, `ivm`, `ivm_artifact_admission`) depend on it. It depends on the repaired
++`sha2` by path. The changes are committed on the local branch `fix/native-check`; the
++cumulative diff against the pin `26f27cbd` is `patches/ed25519_dalek-26f27cbd-port.patch`.
++
++## Public API (existing signatures unchanged; one function added)
++
++| Function | Contract |
++| --- | --- |
++| `public_key(seed: &[u8; 32]) -> [u8; 32]` | RFC 8032 key derivation from the 32-byte seed; `canonical_encoding(result)` |
++| `sign(seed, message, used, out: &mut [u8; 64]) -> bool` | deterministic Ed25519 over `message[0..used]`; true exactly when `used <= message.len()`; false leaves `out` unchanged |
++| `verify_strict(key, signature, message) -> bool` | dalek 2.x `verify_strict` semantics (below); `result ==> signature[63] <= 16` |
++| `verify_prime_order(key, signature, message) -> bool` | additionally a canonical, non-identity, prime-order key (Iroha admission); `result ==> canonical_encoding(key) && signature[63] <= 16` |
++| `verify_prime_order_prefix(key, signature, message, used)` | the same over `message[0..used]`; `result ==> used <= message.len()` too |
++| `verify_prime_order_range(key, signature, message, start, end)` | the same over `message[start..end]`; `result ==> start <= end <= message.len()` too |
++| `verifying_key_valid(key: &[u8; 32]) -> bool` | ed25519-dalek 2 `VerifyingKey::from_bytes(key).is_ok()` (added 2026-12-19, below); proved: `small_order_encoding(key) ==> result` |
++
++`verify_strict` follows dalek 2.x: it rejects S >= L (non-canonical scalar), rejects
++small-order A and small-order R, requires R to be canonical (it compares the
++re-encoded point), and checks the cofactorless equation [S]B = R + [k]A. A point
++with both a prime-order and a torsion component can pass, as in dalek; use
++`verify_prime_order` where subgroup membership matters.
++
++## `verifying_key_valid`: `VerifyingKey::from_bytes` (added 2026-12-19)
++
++Asked for by the `fi_admin` lane (`fad_authority::point_step`, `fad_gov`), which waits on a
++`pending_curve25519_decompress` placeholder. It answers what Rust's
++`ed25519_dalek::VerifyingKey::from_bytes(&[u8; 32])` answers: true for `Ok`, false for
++`Err`.
++
++### Exact semantics, from the pinned sources
++
++`niue-core/Cargo.lock` and `niue-fi-core/backend/Cargo.lock` pin ed25519-dalek 2.2.0 (used by
++`niue-core` and `niue-fi-core-api`) on curve25519-dalek 4.1.3. (The Iroha crates use
++ed25519-dalek 3.0.0 on curve25519-dalek 5.0.0, whose `from_bytes`, `decompress` and `step_1`
++read the same.) Read under `~/.cargo/registry/src/index.crates.io-*/`:
++
++* ed25519-dalek-2.2.0 `src/verifying.rs:165-173`: `from_bytes` is
++  `CompressedEdwardsY(*bytes).decompress().ok_or(InternalError::PointDecompression)?` and
++  nothing else.
++* curve25519-dalek-4.1.3 `src/edwards.rs:194-202`: `decompress` returns `Some` exactly when
++  `step_1`'s `is_valid_y_coord` is set. `step_1` (209-220) computes y from the bytes,
++  u = y^2 - 1, v = d y^2 + 1 and `sqrt_ratio_i(&u, &v)`. `step_2` (223-239) only negates X by
++  the sign bit and never refuses.
++* curve25519-dalek-4.1.3 `src/field.rs:231-289` (`sqrt_ratio_i`): true when u = 0, or when
++  v != 0 and u/v is a square. `was_nonzero_square` (286) is `correct_sign_sqrt |
++  flipped_sign_sqrt`, and with u = 0 the check value is 0 = u, so u = 0 counts.
++
++The cases where dalek is laxer than RFC 8032, reproduced and not tightened:
++
++1. **A non-canonical y is reduced, not refused.** curve25519-dalek-4.1.3
++   `src/backend/serial/u64/field.rs:328-338`, the warning on `from_bytes`: "It masks the high
++   bit, but it will happily decode 2^255 - 18 to 1". y = p + k for k = 0..18 (that is, every
++   value in [p, 2^255)) is accepted exactly when y = k is: k in {0, 1, 3, 4, 5, 6, 9, 10, 14,
++   15, 16, 18}. The edwards code does the same (`decode(.., false)` normalises the limbs).
++2. **The sign bit with x = 0 is not refused.** `step_2` (edwards.rs:231-232) calls
++   `X.conditional_negate(compressed_sign_bit)` and returns; there is no negative-zero check.
++   x = 0 exactly for y = 1 and y = p - 1 (and the alias p + 1); all three with bit 255 set
++   are accepted. More generally the sign bit never changes the verdict.
++3. **Small-order points and the identity are accepted.** `from_bytes` does not call
++   `is_weak` (verifying.rs:185-190 is a separate method). The fourteen encodings of the eight
++   points of order dividing 8 (the y values 0, 1, p - 1 and the two order-8 values, the
++   aliases p and p + 1, each with either sign bit) are accepted. `verify_strict` and
++   `verify_prime_order` still refuse those keys.
++
++### How it is computed
++
++`edwards` (curve25519_dalek) has a decompression, the private `decode`, but no public one,
++and this lane was to touch curve25519_dalek only if the export could not be written
++otherwise. It can: `verify_equation(key, r, s, challenge)` first runs exactly
++`decode(key, false)` (y reduced, sign bit allowed with x = 0, the RFC 8032 5.1.3 square-root
++check, which equals `sqrt_ratio_i`'s verdict), and with R = the base point B, S = 1 and an
++all-zero challenge (k = 0) its equation [S]B = R + [k]A becomes [1]B = B, true for every A.
++Its other refusals do not depend on A except `small_order(A)`, so the fourteen small-order
++encodings are accepted first by an exact byte check (`is_small_order_encoding`, proved equal
++to the spec predicate `small_order_encoding`). Consequences:
++
++* The key decode is the same code that `verify_strict` uses, so whenever
++  `verifying_key_valid` refuses a key, `decode(key, false)` failed and `verify_strict`
++  refuses that key with every signature; `verify_prime_order` decodes canonically, which
++  refuses a superset. This is an argument over the code, not a proof (below).
++* Speed (checked native build through the driver, this loaded machine, median of 3 runs of
++  3000): 0.55 ms for a key that decodes, 0.023 ms for one that does not. A public
++  decompression in `edwards` would make both about 0.02 ms (decisions, below).
++* If `verify_equation` ever gains a refusal that depends on S = 1, R = B or k = 0, this
++  export breaks; its examples and `conformance/verifying_key_compare.py` would show it.
++
++No secret is involved (public keys only), so constant time is not required. The function
++branches on the key bytes and on the decode result.
++
++### What is proved, and what is not
++
++* Proved (nothing open): memory and arithmetic safety, termination, and
++  `ensures small_order_encoding(key) ==> result`: every encoding of a point of order dividing
++  8, including the identity, the aliases p and p + 1 and the sign bit with x = 0, is
++  accepted. That is laxness cases 3 and 2 and part of 1, stated as a contract. Examples
++  (interpreter and native): the identity and the signed order-2 encoding accepted (two
++  negative examples: the contract forbids `false` for them), the RFC 8032 test 1 key and
++  y = p + 3 accepted, y = 2, y = p + 2 and y = 1/3 refused.
++* **Weakened contract (stated here as required).** The wanted contract is
++  `result == decompresses(key)`, with `decompresses` the spec predicate in
++  `ed25519_dalek.spec.mkt`: `encoded_y(b)` is the low 255 bits reduced modulo p and
++  `decompresses(b)` is `exists |x: int| 0 <= x < p && ((d y^2 + 1) x^2 - (y^2 - 1)) % p == 0`.
++  It does not prove under makoto-linear/3. With `ensures result == decompresses(key)` added
++  (log kept at `target/lane-vk/check-math-contract.log` while it exists), `check` leaves the
++  postcondition open at both returns ("unsupported nested quantifier [K0207]", "no bounded
++  linear refutation") and every example open, even the identity, whose witness is x = 0:
++  the prover does not instantiate the existential, and the field code is limb arithmetic with
++  products of variables and wrapping additions (see curve25519_dalek/NOTES.md, "Dropped
++  contracts") with no abstraction function to integers. So `decompresses` and `encoded_y`
++  stay in the spec file as the reviewed statement of meaning, and the equality is checked by
++  conformance only. Nothing is assumed or axiomatised.
++* Not proved: that `verify_strict` / `verify_prime_order` refuse whenever
++  `verifying_key_valid` refuses. Their key decode happens inside curve25519_dalek's
++  `verify_equation` and `is_prime_order_key`, whose public contracts say nothing about the
++  key; stating it needs a spec predicate tied to `decode`, which would need either a
++  contract model of the field code (0.2 `contract_model`, not available to this 0.1 package)
++  or the mathematical predicate above (not provable here). The existing code was left as it
++  is. The conformance run checks it weakly (below).
++
++### Conformance
++
++`XDG_CACHE_HOME=$PWD/target/xdg-cache python3.12 -B conformance/verifying_key_compare.py --kamotsu $K`
++builds the driver (`conformance/native`, record 5) and compares every verdict with an
++independent Python reference written from the sources above: pure integers, the residue
++decided by Euler's criterion on u v (the port uses the RFC 8032 root candidate), every
++acceptance backed by a root from Atkin's method checked by v x^2 = u, every refusal by
++Euler's value p - 1. No Python Ed25519 library is installed (`nacl`, `cryptography` and
++others are absent), and `openssl pkey -pubcheck` reports "Key is valid" for y = 2 and for
++y = 1/3, so OpenSSL does not check the point; there is no second opinion.
++
++Result on 2026-12-19 (seed 20261219, `target/lane-vk/vk-compare-100k-final.log`, with the
++final driver), 0 disagreements everywhere:
++
++```
++Rust test assertions: 12 keys, 11 accepted, 1 refused, 0 disagreements
++32-byte values in the Rust crates: 113 keys, 64 accepted, 49 refused, 0 disagreements
++small order: EIGHT_TORSION orders [1, 2, 4, 4, 8, 8, 8, 8]; 14 encodings (both signs, aliases); spec small_order_encoding equals that set on them and on 114240 one-byte changes of them
++EIGHT_TORSION as dalek compresses it: 8 keys, 8 accepted, 0 refused, 0 disagreements
++small-order encodings with both signs and aliases: 14 keys, 14 accepted, 0 refused, 0 disagreements
++y = p .. 2^255 - 1 and y = 0 .. 18, both signs: 76 keys, 48 accepted, 28 refused, 0 disagreements
++sign bit with x = 0: 3 keys, 3 accepted, 0 refused, 0 disagreements
++random 32-byte strings (seed 20261219): 100000 keys, 50009 accepted, 49991 refused, 0 disagreements
++sign-flipped twins of the first 2000 random strings: 2000 keys, 971 accepted, 1029 refused, 0 disagreements
++verifiers: verify_strict and verify_prime_order refuse all 658 probes over 329 refused keys
++verifying_key_valid agrees with the ed25519-dalek 2.2.0 reference on every case; random acceptance share 0.5001 (50009 of 100000)
++```
++
++* "Rust test assertions" are the keys whose decompression a Rust test asserts:
++  ed25519-dalek 2.2.0 `tests/ed25519.rs` (the SHA(abc) key, `EIGHT_TORSION_4`,
++  `PUBLIC_KEY_BYTES`), `tests/pkcs8.rs` `PK_BYTES`, `tests/examples/pubkey.der`;
++  curve25519-dalek 4.1.3 `ED25519_BASEPOINT_COMPRESSED`, the basepoint with the sign bit
++  set (`decompression_sign_handling`), `BASE2_CMPRSSD`, `BASE16_CMPRSSD`,
++  `A_TIMES_BASEPOINT`, `DOUBLE_SCALAR_MULT_RESULT`; and the one refusal,
++  `montgomery_to_edwards_rejects_twist` (u = 2, so y = 1/3). Its u = -1 case is refused
++  before decompression and is not a decompression case. The reference agrees with each
++  asserted outcome.
++* "32-byte values in the Rust crates" is every 32-byte literal (`hex!` strings and
++  32-element arrays) in the `.rs` files of ed25519-dalek 2.2.0, curve25519-dalek 4.1.3,
++  ed25519 2.2.3, ed25519-dalek 3.0.0 and curve25519-dalek 5.0.0, plus the keys in their DER
++  and PEM test files. Most are not keys (scalars, coordinates); they are compared anyway.
++  The large test-vector files the Rust tests read (`TESTVECTORS`, `VALIDATIONVECTORS`) are
++  not in the published crates and were not available.
++* The small-order set is derived from curve25519-dalek's `EIGHT_TORSION` limbs (u64
++  backend), each point's order checked with affine Edwards addition in the script.
++  `small_order_encoding` is parsed from the spec file and evaluated in Python on the set
++  and on every one-byte change of each member: it equals the set. With the proof that
++  `is_small_order_encoding` equals the predicate, this ties the code's table to the curve.
++* The verifier probes are weak evidence: a refused key is paired with the RFC test 1
++  signature and with R = the key; a random key would fail those anyway. The real argument
++  is the shared decode (above).
++* The harness detects disagreement: with the reference replaced by an RFC-strict one
++  (refuse y >= p and the sign bit with x = 0) it reports 37 disagreements (3 among the crate
++  values, 6 small-order encodings, 25 non-canonical or small y, 3 sign-bit cases) and stops
++  with an error.
++
++A second corpus, `--no-build --random 250000 --seed 77`
++(`target/lane-vk/vk-compare-250k-seed77.log`): 125051 accepted, 124949 refused, 0
++disagreements, every fixed case as above.
++
++`openssl_compare.py` (below) was re-run after the change with unchanged results.
++
++## What is proved
++
++* The contracts above. For example, a non-canonical S (top byte above 16) can
++  never verify, and a key with a non-canonical encoding never passes the
++  prime-order check.
++* Memory and arithmetic safety, including the message-range copy loop of the
++  challenge hash (new loop invariants and a `requires` on `challenge`).
++
++Source changes besides the contracts:
++
++* `challenge` returns `Option`: `None` only if SHA-512 refused its 64-byte output
++  (impossible, but the loop over the message hid that from the checker). Both
++  verifiers then return false, so they fail closed. The pinned code asserted it.
++* `verify_strict` and `verify_prime_order_range` reject `signature[63] > 16`
++  before any work. `verify_equation` rejected those signatures too; the guard
++  states the bound on the signature bytes.
++
++Examples (interpreter and native):
++
++* `public_key` of RFC 8032 test 1;
++* `verify_strict` accepting tests 1 and 2, and rejecting a wrong message and a
++  wrong S;
++* refusals that need no group work for `sign` (an extent past the message),
++  `verify_prime_order` (a non-canonical key) and the prefix and range variants
++  (spans outside the message).
++
++The reference interpreter stops at 10,000,000 steps. Signing needs two base-point
++multiplications, and prime-order verification adds a multiplication by the group
++order, so their RFC known answers do not fit. They are checked natively by
++`conformance/openssl_compare.py`.
++
++The pinned test `challenge_hashes_wire_order` asserted a SHA-512 known answer for a
++private function. It cannot be proved in Makoto 0.1 and is replaced by the
++test 2 examples, which check the same wire order.
++
++## Dependants
++
++The public signatures are unchanged, and no public function gained a
++`requires`. The contracts only add `ensures` clauses. Callers in the catalog:
++
++* iroha: `public_key`, `sign`;
++* iroha_data_model: `public_key`, `sign`, `verify_prime_order`;
++* iroha_genesis, iroha_p2p: `verify_prime_order`;
++* ivm: `verify_prime_order_range`;
++* ivm_artifact_admission: `verify_prime_order_prefix`;
++* jsonwebtoken: `verify_strict`, `sign`.
++
++They were not checked against this branch; see curve25519_dalek/NOTES.md for why
++the iroha and ivm closures cannot be checked today.
++
++`verifying_key_valid` (2026-12-19) only adds a function and spec functions under the
++`ed25519_dalek` module; no existing contract, signature or body changed. Its caller-to-be
++is `niue-makoto/services/fi_admin` (`fad_authority::point_step`, `fad_gov`; owned by
++another lane, not edited here). Direct dependants by path today: `jsonwebtoken`, and in
++`niue-makoto/services`: `fi_admin`, `fi_auth`, `core`, `core_fees`, `operator_gateway`
++(with `server` and `conformance/driver`), `tools/derive_key_material`. Dependant checks
++after the change: see "Dependant checks (2026-12-19)" below.
++
++### Dependant checks (2026-12-19)
++
++After commit `92b62d5`, each with `$K --package <dir> check` and
++`XDG_CACHE_HOME=<dir>/target/xdg-cache` (logs under `target/lane-vk/` while they exist):
++
++| Package | Result |
++| --- | --- |
++| `niue-makoto/services/fi_admin` | passed: 14365 obligations (makoto-linear/4), 771 functions, 347 spec functions, 71 lemmas, 1266 examples |
++| `niue-makoto/services/fi_auth` | passed: 18082 obligations |
++| `niue-makoto/services/core_fees` | passed: 11346 obligations |
++| `niue-makoto/services/operator_gateway` | passed: 10943 obligations |
++| `niue-makoto/services/tools/derive_key_material` | passed: 23807 obligations (cold store: 23161 searches) |
++| `libraries/jsonwebtoken` | passed: 9362 obligations |
++| `libraries/iroha` | 35013 replays, 1 open obligation, in iroha's own `finality_proof::context_id` (postcondition); none in `ed25519_dalek` or `edwards` |
++| `niue-makoto/services/core` | front end stops in core's own sources (`E0330`: `aw_route`, `route_of` not found; another lane is mid-edit) |
++| `libraries/iroha_data_model`, `iroha_genesis`, `ivm_artifact_admission` | `U0009: contract cases and models require rules 2` in a dependency (`blake2::start` for ivm_artifact_admission) |
++| `libraries/iroha_p2p` | `K0003`: its dependency `getrandom` is Makoto 0.2 |
++| `libraries/ivm` | `E0332`: `aes_block::cipher_round` and `undo_cipher_round` are private |
++
++None of the failures is in this library. No package calls `verifying_key_valid` yet;
++the driver root `conformance/native` (makoto-linear/4) does, and its build accepted all
++2010 obligations. fi_admin had already passed at 10:31 (12341 obligations, its own
++earlier state) before this change.
++
++## Constant-time status of signing
++
++Signing uses the secret scalar in `basepoint_bytes`, a fixed 256-step
++double-and-add that selects with masks, never branches on scalar bits, and uses
++no secret-indexed tables. It also uses it in `scalar_mul_add` and `reduce_scalar`:
++fixed loops, a masked conditional subtraction, no secret branches. The SHA-512
++nonce derivation in `sha2` is data-independent. The field code normalises with
++masks.
++
++Not established:
++
++* The S0 back end's machine code has not been reviewed for timing.
++* Copies of the seed and the expanded key that the compiler leaves in memory are
++  not erased (no zeroizing primitive).
++* `finish_encoding` branches on the encoded R and A, which are public.
++
++Verification is variable time by design (public inputs only).
++
++## Gaps against the Rust crate
++
++* No `SigningKey`/`VerifyingKey` types, PKCS#8, batch verification, prehashed
++  (Ed25519ph) or context (Ed25519ctx) variants. The Niue Pay services use plain
++  Ed25519 sign and verify.
++* Speed (checked native build, M1 Ultra under heavy shared load, 64-byte message,
++  median of 5 runs of 20): **sign 1.45 ms, verify_strict 0.40 ms**. dalek with
++  precomputed tables and SIMD takes roughly 20 and 40 microseconds, so this is
++  about 70 times slower for signing and about 10 times slower for verification.
++  Fine for request signing and receipt verification at Niue Pay volumes; not for
++  bulk batch verification.
++
++## Conformance
++
++`python3.12 -B conformance/openssl_compare.py --kamotsu $K` runs the native
++driver in `conformance/native/` against:
++
++1. RFC 8032 section 7.1 tests 1, 2, 3 and SHA(abc): public keys, signatures and
++   both verdicts.
++2. Strictness: the cases of `compare.py`. These are a non-canonical S (S = L,
++   S + L), changed R, S, message and key, small-order, invalid and non-canonical
++   identity keys and nonces, and the C2SP CCTV mixed-order vector, which strict
++   accepts and prime-order rejects. Added to them: order-2 and order-8 points as
++   A and as R, S with its top bits set, S + 2L, and R with its sign bit flipped.
++   OpenSSL's verdicts are printed for comparison.
++3. Throwaway OpenSSL keys (4 from `openssl genpkey`, the rest random seeds wrapped
++   as PKCS#8):
++   * Makoto's public keys and signatures must equal OpenSSL's byte for byte;
++   * OpenSSL must accept every Makoto signature, and both Makoto verifiers must
++     accept every OpenSSL signature;
++   * a bit-flipped signature or an extended message must be rejected.
++4. Timing: median of 5 runs of 20 signs and 20 `verify_strict` calls.
++
++Re-run on 2026-12-19 after `verifying_key_valid` was added (same arguments, twice, the
++second with the final driver): the same four lines, with timing sign 0.95 / 0.85 ms and
++verify_strict 0.50 / 0.40 ms on a heavily loaded machine.
++`conformance/verifying_key_compare.py` is described in the `verifying_key_valid` section.
++
++Result on 2026-12-18 (`--keys 24`, seed 20261218):
++
++```
++RFC 8032 section 7.1: 4 public keys, signatures and verdicts match.
++strictness: 28 cases give the expected dalek-2 strict and prime-order verdicts.
++  OpenSSL differs from verify_strict on: none
++OpenSSL 4.1.1: 24 keys (4 from genpkey): public keys and signatures identical, each side accepts the other's, 48 tampered signatures or messages rejected.
++timing (checked native build, 64-byte message, median of 5 runs of 20): sign 1.45 ms, verify_strict 0.40 ms
++```
++
++`conformance/compare.py` (the Rust oracle) needs Cargo and was not run.
++
++The cofactored-versus-cofactorless distinction is exercised only by the CCTV
++mixed-order vector. A crafted R + T case (T an 8-torsion point) would need
++Python curve arithmetic and was not added.
++
++## Checker limits met
++
++* Under Makoto 0.1, a known-answer `assert` on a private function (SHA-512 here)
++  cannot be proved, because `contract_model` needs rules 2.
++* `edwards::canonical_encoding` from another package works in contracts; it is
++  stated as an explicit conjunction, because the quantified form did not unfold.
++* An existential over `int` is never instantiated (makoto-linear/3). Minimal case:
++  `ensures result == decompresses(key)` with `decompresses(b) = exists |x: int| 0 <= x < p
++  && (... * x * x - ...) % p == 0` leaves even `example verifying_key_valid(VK_IDENTITY)
++  == true` open ("no bounded linear refutation [K0207]"), although x = 0 is a witness and
++  the remaining arithmetic is over literals. The body's postcondition reports "unsupported
++  nested quantifier [K0207]". So no contract can mention square roots modulo p here.
++
++## Decisions for the owner
++
++1. Speed (above).
++2. Whether Niue Pay needs `verify_strict` or `verify_prime_order`. The Rust
++   backend uses dalek's `verify_strict`, which `verify_strict` matches.
++3. `verifying_key_valid` goes through `verify_equation` (0.55 ms for a key that
++   decodes) because curve25519_dalek exports no decompression. A public
++   `edwards::decompresses(encoded) -> bool` returning `decode(encoded, false).is_some()`
++   (a few lines in curve25519_dalek, its own repository and patch) would make it about
++   0.02 ms and remove the dependence on `verify_equation`'s refusals. Not done: this lane
++   was to touch curve25519_dalek only if the export could not be written without it.
++4. The `verifying_key_valid` contract is weakened (small-order encodings accepted,
++   proved; equality with `decompresses`, conformance only). Proving the equality needs an
++   integer abstraction of the field limbs with nonlinear reasoning, which makoto-linear
++   does not do. Accept, or fund that work.
+diff --git a/conformance/native/Kamotsu.toml b/conformance/native/Kamotsu.toml
+new file mode 100644
+index 0000000..aef115d
+--- /dev/null
++++ b/conformance/native/Kamotsu.toml
+@@ -0,0 +1,25 @@
++[package]
++name = "ed25519_native"
++version = "0.1.0"
++edition = "2027"
++
++[toolchain]
++makoto = "0.2.0"
++proof_profile = "makoto-linear/4"
++
++[dependencies]
++ed25519_dalek = { path = "../.." }
++
++[verification]
++memory_safety = "required"
++arithmetic_safety = "required"
++functional_correctness = "required"
++concurrency_safety = "required"
++verified_dependencies = true
++verified_codegen = false
++allow_unproven_assumptions = false
++
++[capabilities]
++io = true
++alloc = true
++time = true
+diff --git a/conformance/native/src/main.mkt b/conformance/native/src/main.mkt
+new file mode 100644
+index 0000000..1d7f90a
+--- /dev/null
++++ b/conformance/native/src/main.mkt
+@@ -0,0 +1,205 @@
++// Differential driver for openssl_compare.py. Records on standard input:
++//   1, seed[32]                                   -> public key (32 bytes)
++//   2, seed[32], len u32 BE, message              -> signature (64 bytes)
++//   3, key[32], signature[64], len u32 BE, message -> strict and prime-order verdicts (2 bytes)
++//   4, seed[32], count u32 BE, len u32 BE, message -> elapsed ms of count signs, then count verifies
++//   5, key[32]                                    -> verifying_key_valid verdict (1 byte)
++//   0 or end of input                             -> stop
++// Every answer is a status byte (0 ok, 9 malformed input) followed by its bytes.
++
++fn read_into(out: &mut [u8]) -> bool
++    uses io
++{
++    let mut i: usize = 0;
++    while i < out.len()
++        decreases out.len() - i
++    {
++        out[i] = match read_byte() {
++            Some(b) => b,
++            None => {
++                return false;
++            }
++        };
++        i += 1;
++    }
++    true
++}
++
++fn read_len32() -> Option<usize>
++    uses io
++{
++    let mut n: u64 = 0;
++    let mut i: usize = 0;
++    while i < 4 decreases 4 - i {
++        let b = match read_byte() {
++            Some(b) => b,
++            None => {
++                return None;
++            }
++        };
++        n = (n <<% 8) | (b as u64);
++        if n > 4294967295 {
++            return None;
++        }
++        i += 1;
++    }
++    Some(n as usize)
++}
++
++fn read_message() -> Option<Vec<u8>>
++    uses io, alloc
++{
++    let n = match read_len32() {
++        Some(n) => n,
++        None => {
++            return None;
++        }
++    };
++    let mut v: Vec<u8> = vec_new();
++    let reserved = vec_try_reserve(&mut v, n);
++    if !reserved {
++        return None;
++    }
++    let mut i: usize = 0;
++    while i < n && v.len() < vec_capacity(&v)
++        decreases n - i
++    {
++        let b = match read_byte() {
++            Some(b) => b,
++            None => {
++                return None;
++            }
++        };
++        vec_push(&mut v, b);
++        i += 1;
++    }
++    if i < n {
++        return None;
++    }
++    Some(v)
++}
++
++// verifying_key_valid through a caller's own contract: a 0.2 caller gets the proved fact
++// that the small-order encodings are accepted, stated with the library's spec predicate.
++fn key_verdict(key: &[u8; 32]) -> bool
++    ensures ed25519_dalek::small_order_encoding(key) ==> result
++{
++    ed25519_dalek::verifying_key_valid(&key)
++}
++
++fn fail() -> bool
++    uses io
++{
++    let status = [9u8];
++    print_bytes(&status);
++    false
++}
++
++fn step() -> bool
++    uses io, alloc, time
++{
++    let op = match read_byte() {
++        Some(b) => b,
++        None => {
++            return false;
++        }
++    };
++    let ok = [0u8];
++    if op == 1 {
++        let mut seed = [0u8; 32];
++        let got_seed = read_into(&mut seed);
++        if !got_seed { return fail(); }
++        let key = ed25519_dalek::public_key(&seed);
++        print_bytes(&ok);
++        print_bytes(&key);
++        return true;
++    }
++    if op == 2 {
++        let mut seed = [0u8; 32];
++        let got_seed = read_into(&mut seed);
++        if !got_seed { return fail(); }
++        let message = match read_message() { Some(v) => v, None => { return fail(); } };
++        let mut signature = [0u8; 64];
++        let signed = ed25519_dalek::sign(&seed, &message, message.len(), &mut signature);
++        if !signed { return fail(); }
++        print_bytes(&ok);
++        print_bytes(&signature);
++        return true;
++    }
++    if op == 3 {
++        let mut key = [0u8; 32];
++        let mut signature = [0u8; 64];
++        let got_key = read_into(&mut key);
++        if !got_key { return fail(); }
++        let got_signature = read_into(&mut signature);
++        if !got_signature { return fail(); }
++        let message = match read_message() { Some(v) => v, None => { return fail(); } };
++        let strict = ed25519_dalek::verify_strict(&key, &signature, &message);
++        let prime = ed25519_dalek::verify_prime_order(&key, &signature, &message);
++        let verdicts = [if strict { 1u8 } else { 0u8 }, if prime { 1u8 } else { 0u8 }];
++        print_bytes(&ok);
++        print_bytes(&verdicts);
++        return true;
++    }
++    if op == 5 {
++        let mut key = [0u8; 32];
++        let got_key = read_into(&mut key);
++        if !got_key { return fail(); }
++        let valid = key_verdict(&key);
++        let verdict = [if valid { 1u8 } else { 0u8 }];
++        print_bytes(&ok);
++        print_bytes(&verdict);
++        return true;
++    }
++    if op == 4 {
++        let mut seed = [0u8; 32];
++        let got_seed = read_into(&mut seed);
++        if !got_seed { return fail(); }
++        let count = match read_len32() { Some(n) => n, None => { return fail(); } };
++        let message = match read_message() { Some(v) => v, None => { return fail(); } };
++        let key = ed25519_dalek::public_key(&seed);
++        let mut signature = [0u8; 64];
++        let start = os_steady_ms();
++        let mut i: usize = 0;
++        while i < count decreases count - i {
++            let signed = ed25519_dalek::sign(&seed, &message, message.len(), &mut signature);
++            i += 1;
++        }
++        let middle = os_steady_ms();
++        let mut accepted: usize = 0;
++        i = 0;
++        while i < count
++            invariant accepted <= i
++            decreases count - i
++        {
++            if ed25519_dalek::verify_strict(&key, &signature, &message) {
++                accepted += 1;
++            }
++            i += 1;
++        }
++        let end = os_steady_ms();
++        let sign_ms = (middle -% start) as% u64;
++        let verify_ms = (end -% middle) as% u64;
++        let report = [
++            (sign_ms >> 24) as% u8, (sign_ms >> 16) as% u8, (sign_ms >> 8) as% u8, sign_ms as% u8,
++            (verify_ms >> 24) as% u8, (verify_ms >> 16) as% u8, (verify_ms >> 8) as% u8, verify_ms as% u8,
++            if accepted == count { 1u8 } else { 0u8 },
++        ];
++        print_bytes(&ok);
++        print_bytes(&report);
++        return true;
++    }
++    false
++}
++
++fn main() -> u8
++    uses io, alloc, time
++{
++    let mut count: u64 = 0;
++    while count < 1000000000 && step()
++        decreases 1000000000 - count
++    {
++        count += 1;
++    }
++    0
++}
+diff --git a/conformance/openssl_compare.py b/conformance/openssl_compare.py
+new file mode 100644
+index 0000000..81fa259
+--- /dev/null
++++ b/conformance/openssl_compare.py
+@@ -0,0 +1,225 @@
++#!/usr/bin/env python3
++"""Compare checked native Makoto Ed25519 with the OpenSSL CLI and fixed vectors.
++
++* RFC 8032 section 7.1 tests 1, 2, 3 and SHA(abc): public keys, signatures, verdicts.
++* Throwaway keys generated by `openssl genpkey` and random seeds wrapped as PKCS#8:
++  Makoto's public key and signature must equal OpenSSL's byte for byte (Ed25519
++  signing is deterministic), OpenSSL must accept every Makoto signature, and Makoto
++  must accept every OpenSSL signature under both verifiers.
++* Strictness: the cases of compare.py (non-canonical S, small-order A and R,
++  non-canonical encodings, a mixed-order key and nonce) plus order-2 and order-8
++  points, with the expected verdicts of ed25519-dalek 2 verify_strict and of the
++  prime-order admission check. OpenSSL's own verdicts are printed for reference.
++* Timing: median milliseconds per sign and per verify_strict over several runs.
++
++Usage: python3.12 -B openssl_compare.py --kamotsu PATH [--keys N]
++"""
++import argparse
++import hashlib
++import os
++from pathlib import Path
++import random
++import statistics
++import struct
++import subprocess
++import sys
++import tempfile
++
++HERE = Path(__file__).resolve().parent
++sys.path.insert(0, str(HERE))
++from compare import cases  # noqa: E402  (vectors only; no Rust is run)
++
++PKCS8_PREFIX = bytes.fromhex("302e020100300506032b657004220420")
++SPKI_PREFIX = bytes.fromhex("302a300506032b6570032100")
++L = 2**252 + 27742317777372353535851937790883648493
++P = 2**255 - 19
++
++RFC = [
++    ("RFC 8032 test 1", "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
++     "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a", b"",
++     "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"),
++    ("RFC 8032 test 2", "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
++     "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c", bytes.fromhex("72"),
++     "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"),
++    ("RFC 8032 test 3", "c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7",
++     "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025", bytes.fromhex("af82"),
++     "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a"),
++    ("RFC 8032 SHA(abc)", "833fe62409237b9d62ec77587520911e9a759cec1d19755b7da901b96dca3d42",
++     "ec172b93ad5e563bf4932c70e1245034c35467ef2efd4d64ebf819683467e2bf", hashlib.sha512(b"abc").digest(),
++     "dc2a4459e7369633a52b1bf277839a00201009a3efbf3ecb69bea2186c26b58909351fc9ac90b3ecfdfbc7c66431e0303dca179c138ac17ad9bef1177331a704"),
++]
++
++
++def le(n):
++    return n.to_bytes(32, "little")
++
++
++def extra_strictness():
++    _, key, sig, msg = RFC[0][0], bytes.fromhex(RFC[0][2]), bytes.fromhex(RFC[0][4]), RFC[0][3]
++    r, s = sig[:32], sig[32:]
++    order8 = [bytes.fromhex("c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a"),
++              bytes.fromhex("26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05")]
++    yield "order-2 key", le(P - 1), sig, msg, "00"
++    yield "order-2 R", key, le(P - 1) + s, msg, "00"
++    for n, point in enumerate(order8):
++        yield f"order-8 key {n}", point, sig, msg, "00"
++        yield f"order-8 R {n}", key, point + s, msg, "00"
++    yield "S with top bits set", key, r + s[:31] + bytes([s[31] | 0xE0]), msg, "00"
++    yield "S + 2L", key, r + (int.from_bytes(s, "little") + 2 * L).to_bytes(32, "little"), msg, "00"
++    yield "R sign bit flipped", key, r[:31] + bytes([r[31] ^ 0x80]) + s, msg, "00"
++
++
++class Driver:
++    def __init__(self, binary):
++        self.binary = binary
++
++    def run(self, records):
++        out = subprocess.run([self.binary], input=b"".join(records) + b"\0", capture_output=True, check=True).stdout
++        return out
++
++    def public_keys(self, seeds):
++        out = self.run([b"\1" + s for s in seeds])
++        assert len(out) == 33 * len(seeds) and all(out[33 * i] == 0 for i in range(len(seeds)))
++        return [out[33 * i + 1:33 * i + 33] for i in range(len(seeds))]
++
++    def signatures(self, pairs):
++        out = self.run([b"\2" + s + struct.pack(">I", len(m)) + m for s, m in pairs])
++        assert len(out) == 65 * len(pairs) and all(out[65 * i] == 0 for i in range(len(pairs)))
++        return [out[65 * i + 1:65 * i + 65] for i in range(len(pairs))]
++
++    def verdicts(self, triples):
++        out = self.run([b"\3" + k + g + struct.pack(">I", len(m)) + m for k, g, m in triples])
++        assert len(out) == 3 * len(triples) and all(out[3 * i] == 0 for i in range(len(triples)))
++        return [f"{out[3 * i + 1]}{out[3 * i + 2]}" for i in range(len(triples))]
++
++    def timing(self, seed, count, message):
++        out = self.run([b"\4" + seed + struct.pack(">II", count, len(message)) + message])
++        assert len(out) == 10 and out[0] == 0 and out[9] == 1, out
++        sign_ms, verify_ms = struct.unpack(">II", out[1:9])
++        return sign_ms / count, verify_ms / count
++
++
++def openssl(*args, data=None, check=True):
++    return subprocess.run(["openssl", *args], input=data, capture_output=True, check=check)
++
++
++def write_key(tmp, name, seed):
++    der = tmp / f"{name}.der"
++    der.write_bytes(PKCS8_PREFIX + seed)
++    pem = tmp / f"{name}.pem"
++    openssl("pkey", "-inform", "DER", "-in", str(der), "-out", str(pem))
++    return pem
++
++
++def openssl_public(pem):
++    der = openssl("pkey", "-in", str(pem), "-pubout", "-outform", "DER").stdout
++    assert der.startswith(SPKI_PREFIX) and len(der) == 44
++    return der[12:]
++
++
++def openssl_seed(pem):
++    der = openssl("pkey", "-in", str(pem), "-outform", "DER").stdout
++    assert der.startswith(PKCS8_PREFIX) and len(der) == 48
++    return der[16:]
++
++
++def openssl_sign(tmp, pem, message):
++    msg = tmp / "msg.bin"
++    msg.write_bytes(message)
++    return openssl("pkeyutl", "-sign", "-inkey", str(pem), "-rawin", "-in", str(msg)).stdout
++
++
++def openssl_verify(tmp, public, message, signature):
++    pub = tmp / "pub.der"
++    pub.write_bytes(SPKI_PREFIX + public)
++    msg, sig = tmp / "msg.bin", tmp / "sig.bin"
++    msg.write_bytes(message)
++    sig.write_bytes(signature)
++    r = openssl("pkeyutl", "-verify", "-pubin", "-keyform", "DER", "-inkey", str(pub), "-rawin",
++                "-in", str(msg), "-sigfile", str(sig), check=False)
++    return r.returncode == 0
++
++
++def main():
++    ap = argparse.ArgumentParser(description=__doc__)
++    ap.add_argument("--kamotsu", required=True, type=Path)
++    ap.add_argument("--keys", type=int, default=24)
++    ap.add_argument("--seed", type=int, default=20261218)
++    ap.add_argument("--timing-runs", type=int, default=5)
++    args = ap.parse_args()
++    native = HERE / "native"
++    subprocess.run([str(args.kamotsu), "build"], cwd=native, check=True, capture_output=True)
++    driver = Driver(native / "target/debug/ed25519_native")
++    rng = random.Random(args.seed)
++
++    seeds = [bytes.fromhex(v[1]) for v in RFC]
++    keys = driver.public_keys(seeds)
++    sigs = driver.signatures([(s, v[3]) for s, v in zip(seeds, RFC)])
++    verdicts = driver.verdicts([(bytes.fromhex(v[2]), bytes.fromhex(v[4]), v[3]) for v in RFC])
++    for v, k, g, d in zip(RFC, keys, sigs, verdicts):
++        assert k.hex() == v[2] and g.hex() == v[4] and d == "11", v[0]
++    print(f"RFC 8032 section 7.1: {len(RFC)} public keys, signatures and verdicts match.", flush=True)
++
++    vectors = list(cases()) + list(extra_strictness())
++    got = driver.verdicts([(k, g, m) for _, k, g, m, _ in vectors])
++    with tempfile.TemporaryDirectory() as t:
++        tmp = Path(t)
++        disagreements = []
++        for (name, k, g, m, want), have in zip(vectors, got):
++            if have != want:
++                raise SystemExit(f"strictness case {name!r}: expected {want}, Makoto {have}")
++            try:
++                ossl = openssl_verify(tmp, k, m, g)
++            except subprocess.CalledProcessError:
++                ossl = False
++            if ossl != (want[0] == "1"):
++                disagreements.append(f"{name} (OpenSSL {'accepts' if ossl else 'rejects'})")
++        print(f"strictness: {len(vectors)} cases give the expected dalek-2 strict and prime-order verdicts.", flush=True)
++        print("  OpenSSL differs from verify_strict on: " + (", ".join(disagreements) or "none"), flush=True)
++
++        lengths = [0, 1, 2, 31, 32, 63, 64, 65, 111, 112, 127, 128, 129, 255, 256, 1000, 4096]
++        pairs, pems = [], []
++        for n in range(args.keys):
++            if n < 4:
++                pem = tmp / f"gen{n}.pem"
++                openssl("genpkey", "-algorithm", "ed25519", "-out", str(pem))
++                seed = openssl_seed(pem)
++            else:
++                seed = rng.randbytes(32)
++                pem = write_key(tmp, f"k{n}", seed)
++            message = rng.randbytes(lengths[n % len(lengths)] if n < len(lengths) else rng.randrange(0, 600))
++            pairs.append((seed, message))
++            pems.append(pem)
++        makoto_keys = driver.public_keys([s for s, _ in pairs])
++        makoto_sigs = driver.signatures(pairs)
++        ossl_sigs = []
++        for (seed, message), pem, key, sig in zip(pairs, pems, makoto_keys, makoto_sigs):
++            assert openssl_public(pem) == key, "public key differs from OpenSSL"
++            theirs = openssl_sign(tmp, pem, message)
++            assert theirs == sig, "signature differs from OpenSSL"
++            assert openssl_verify(tmp, key, message, sig), "OpenSSL rejects a Makoto signature"
++            ossl_sigs.append(theirs)
++        accepted = driver.verdicts([(k, g, m) for k, g, (_, m) in zip(makoto_keys, ossl_sigs, pairs)])
++        assert all(v == "11" for v in accepted), accepted
++        tampered = []
++        for k, g, (_, m) in zip(makoto_keys, ossl_sigs, pairs):
++            i = rng.randrange(64)
++            tampered.append((k, g[:i] + bytes([g[i] ^ (1 << rng.randrange(8))]) + g[i + 1:], m))
++            tampered.append((k, g, m + b"\0"))
++        rejected = driver.verdicts(tampered)
++        assert all(v == "00" for v in rejected), rejected
++        print(f"OpenSSL {openssl('version').stdout.split()[1].decode()}: {len(pairs)} keys ({min(4, len(pairs))} from genpkey): "
++              f"public keys and signatures identical, each side accepts the other's, "
++              f"{len(tampered)} tampered signatures or messages rejected.", flush=True)
++
++    seed = rng.randbytes(32)
++    message = rng.randbytes(64)
++    runs = [driver.timing(seed, 20, message) for _ in range(args.timing_runs)]
++    sign = statistics.median(r[0] for r in runs)
++    verify = statistics.median(r[1] for r in runs)
++    print(f"timing (checked native build, 64-byte message, median of {len(runs)} runs of 20): "
++          f"sign {sign:.2f} ms, verify_strict {verify:.2f} ms", flush=True)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/conformance/verifying_key_compare.py b/conformance/verifying_key_compare.py
+new file mode 100644
+index 0000000..95245f3
+--- /dev/null
++++ b/conformance/verifying_key_compare.py
+@@ -0,0 +1,402 @@
++#!/usr/bin/env python3
++"""Compare ed25519_dalek::verifying_key_valid with ed25519-dalek 2.2.0 VerifyingKey::from_bytes.
++
++niue-core and niue-fi-core/backend pin ed25519-dalek 2.2.0, which decompresses with
++curve25519-dalek 4.1.3. The reference below is written from those sources, not from the
++Makoto port:
++
++* ed25519-dalek 2.2.0 src/verifying.rs:165-173: `from_bytes` is `decompress()` and nothing
++  else (no `is_weak`, no canonical check).
++* curve25519-dalek 4.1.3 src/edwards.rs:194-239: `decompress` returns `Some` exactly when
++  `step_1`'s `is_valid_y_coord` is set; `step_2` only applies the sign bit to X and never
++  refuses.
++* curve25519-dalek 4.1.3 src/backend/serial/u64/field.rs:326-363: `from_bytes` masks bit 255
++  and does not reduce, "it will happily decode 2^255 - 18 to 1"; all arithmetic is modulo p.
++* curve25519-dalek 4.1.3 src/field.rs:231-289: `sqrt_ratio_i(u, v)` returns true when u = 0
++  or when v != 0 and u/v is a square, false when v = 0 and u != 0 or u/v is not a square.
++
++So the key is accepted exactly when, with y the low 255 bits reduced modulo p, u = y^2 - 1 and
++v = d y^2 + 1, u = 0 or (v != 0 and u v is a quadratic residue). The reference decides the
++residue by Euler's criterion on u v (the port uses the RFC 8032 square-root candidate) and
++backs every acceptance with an explicit root found by Atkin's method, checked by v x^2 = u.
++
++Cases:
++1. every 32-byte value in the Rust crates' sources and test data under ~/.cargo/registry
++   (ed25519-dalek 2.2.0, curve25519-dalek 4.1.3, ed25519 2.2.3; the 3.0.0/5.0.0 crates that
++   the Iroha crates use too, which decompress the same way), with the verdicts their tests
++   assert where they assert one;
++2. the eight points of curve25519-dalek's EIGHT_TORSION, the identity among them, with both
++   sign bits and their non-canonical aliases, cross-checked against the spec predicate
++   `small_order_encoding` parsed from src/ed25519_dalek.spec.mkt;
++3. every non-canonical encoding (y = p, p + 1, ..., 2^255 - 1) and y = 0..18, both sign bits;
++4. the sign bit with x = 0 (y = 1, p - 1, p + 1);
++5. random 32-byte strings (default 100,000), plus their sign-flipped twins for a sample.
++
++Also, for every refused key among the fixed cases and a sample of refused random keys,
++verify_strict and verify_prime_order must refuse (a weak check: see NOTES.md).
++
++Usage: python3.12 -B conformance/verifying_key_compare.py --kamotsu $K [--random N] [--seed S]
++       [--no-build]
++"""
++import argparse
++import base64
++import os
++from pathlib import Path
++import random
++import re
++import struct
++import subprocess
++import sys
++
++HERE = Path(__file__).resolve().parent
++PACKAGE = HERE.parent
++REGISTRY = Path.home() / ".cargo/registry/src"
++
++P = 2**255 - 19
++D = (-121665 * pow(121666, P - 2, P)) % P
++LOW255 = (1 << 255) - 1
++
++
++# ---------------------------------------------------------------- reference
++
++def reference_valid(b):
++    """VerifyingKey::from_bytes(b).is_ok() of ed25519-dalek 2.2.0 (see the module comment)."""
++    y = (int.from_bytes(b, "little") & LOW255) % P
++    u = (y * y - 1) % P
++    v = (D * y * y + 1) % P
++    if u == 0:
++        return True
++    if v == 0:
++        return False
++    return pow(u * v % P, (P - 1) // 2, P) == 1
++
++
++def certify(b, verdict):
++    """Back a verdict with a witness: a root x of v x^2 = u, or Euler's -1 for a non-residue."""
++    y = (int.from_bytes(b, "little") & LOW255) % P
++    u = (y * y - 1) % P
++    v = (D * y * y + 1) % P
++    if verdict:
++        if u == 0:
++            x = 0
++        else:
++            a = u * pow(v, P - 2, P) % P
++            e = pow(2 * a % P, (P - 5) // 8, P)       # Atkin, p = 5 mod 8
++            i = 2 * a * e * e % P
++            x = a * e * (i - 1) % P
++        assert (v * x * x - u) % P == 0, f"no root for accepted {b.hex()}"
++    else:
++        assert v != 0 and u != 0 and pow(u * v % P, (P - 1) // 2, P) == P - 1, b.hex()
++
++
++def le(n):
++    return n.to_bytes(32, "little")
++
++
++# ------------------------------------------------------------ Rust vectors
++
++CRATES = ["ed25519-dalek-2.2.0", "curve25519-dalek-4.1.3", "ed25519-2.2.3",
++          "ed25519-dalek-3.0.0", "curve25519-dalek-5.0.0"]
++HEX64 = re.compile(r'hex!\(\s*"([0-9a-fA-F]{64})"\s*\)')
++ARRAY = re.compile(r"\[((?:\s*(?:0x[0-9a-fA-F]+|\d+)(?:u8)?\s*,){31}\s*(?:0x[0-9a-fA-F]+|\d+)(?:u8)?\s*,?\s*)\]")
++SPKI_ED25519 = bytes.fromhex("302a300506032b6570032100")
++
++
++def literal_bytes(body):
++    """The integers of a Rust array literal body (hex, or decimal with leading zeros)."""
++    out = []
++    for t in body.split(","):
++        t = t.strip().removesuffix("u8")
++        if t:
++            out.append(int(t, 16) if t.lower().startswith("0x") else int(t, 10))
++    return out
++
++
++def line_of(text, at):
++    return text.count("\n", 0, at) + 1
++
++
++def registry_root():
++    roots = sorted(REGISTRY.glob("*/ed25519-dalek-2.2.0"))
++    if not roots:
++        raise SystemExit("ed25519-dalek-2.2.0 sources not found under ~/.cargo/registry/src")
++    return roots[0].parent
++
++
++def scan_registry():
++    """Every 32-byte literal in the crates' .rs files, and keys in their DER/PEM test data."""
++    root = registry_root()
++    found = {}
++    for crate in CRATES:
++        base = root / crate
++        if not base.is_dir():
++            continue
++        for path in sorted(base.rglob("*")):
++            rel = f"{crate}/{path.relative_to(base)}"
++            if path.suffix == ".rs":
++                text = path.read_text(errors="replace")
++                for m in HEX64.finditer(text):
++                    found.setdefault(bytes.fromhex(m.group(1)), f"{rel}:{text.count(chr(10), 0, m.start()) + 1}")
++                for m in ARRAY.finditer(text):
++                    values = literal_bytes(m.group(1))
++                    if len(values) == 32 and all(0 <= x <= 255 for x in values):
++                        found.setdefault(bytes(values), f"{rel}:{text.count(chr(10), 0, m.start()) + 1}")
++            elif path.suffix in (".der", ".pem"):
++                data = path.read_bytes()
++                if path.suffix == ".pem":
++                    body = b"".join(l for l in data.splitlines() if l and not l.startswith(b"-----"))
++                    data = base64.b64decode(body)
++                if data.startswith(SPKI_ED25519) and len(data) == 44:
++                    found.setdefault(data[12:], f"{rel} (SubjectPublicKeyInfo)")
++                at = data.find(bytes.fromhex("812100"))     # PKCS#8 v2 [1] publicKey
++                if at >= 0 and len(data) >= at + 35:
++                    found.setdefault(data[at + 3:at + 35], f"{rel} (PKCS#8 v2 public key)")
++    return found
++
++
++def rust_assertions(root):
++    """Public keys whose decompression a Rust test asserts, with the asserted outcome."""
++    def read(rel, name):
++        text = (root / rel).read_text()
++        at = text.index(name)
++        hits = [m for m in (HEX64.search(text, at), ARRAY.search(text, at)) if m]
++        m = min(hits, key=lambda m: m.start())
++        data = bytes.fromhex(m.group(1)) if m.re is HEX64 else bytes(literal_bytes(m.group(1)))
++        assert len(data) == 32, (rel, name)
++        return data, f"{rel}:{line_of(text, at)}"
++
++    def use(rel, needle, after):
++        text = (root / rel).read_text()
++        return f"{rel}:{line_of(text, text.index(needle, text.index(after)))}"
++
++    cases = []
++    ed = "ed25519-dalek-2.2.0/tests/"
++    key, at = read(f"{ed}ed25519.rs", "let pub_bytes = hex!")
++    cases.append((f"{at} SHA(abc) key; from_bytes(..).unwrap() at "
++                  f"{use(f'{ed}ed25519.rs', 'VerifyingKey::from_bytes(&pub_bytes).unwrap()', 'let pub_bytes = hex!')}", key, True))
++    key, at = read(f"{ed}ed25519.rs", "const EIGHT_TORSION_4")
++    cases.append((f"{at} EIGHT_TORSION_4 (order 2); decompress().unwrap() at "
++                  f"{use(f'{ed}ed25519.rs', 'WEAK_PUBKEY.decompress().unwrap()', 'fn pick_r')}", key, True))
++    key, at = read(f"{ed}ed25519.rs", "static PUBLIC_KEY_BYTES")
++    cases.append((f"{at} PUBLIC_KEY_BYTES; from_bytes(..).unwrap() at "
++                  f"{use(f'{ed}ed25519.rs', 'VerifyingKey::from_bytes(&PUBLIC_KEY_BYTES).unwrap()', 'static PUBLIC_KEY_BYTES')}", key, True))
++    key, at = read(f"{ed}pkcs8.rs", "const PK_BYTES")
++    cases.append((f"{at} PK_BYTES; from_bytes(..).unwrap() at "
++                  f"{use(f'{ed}pkcs8.rs', 'VerifyingKey::from_bytes(&PK_BYTES).unwrap()', 'const PK_BYTES')}", key, True))
++    der = (root / f"{ed}examples/pubkey.der").read_bytes()
++    assert der.startswith(SPKI_ED25519) and len(der) == 44
++    cases.append((f"{ed}examples/pubkey.der (from_public_key_der)", der[12:], True))
++    cu = "curve25519-dalek-4.1.3/src/"
++    base, at = read(f"{cu}constants.rs", "pub const ED25519_BASEPOINT_COMPRESSED")
++    cases.append((f"{at} ED25519_BASEPOINT_COMPRESSED; decompress().unwrap() at "
++                  f"{use(f'{cu}edwards.rs', '.decompress()', 'fn basepoint_decompression_compression')}", base, True))
++    cases.append((f"minus basepoint (sign bit set); decompress().unwrap() at "
++                  f"{use(f'{cu}edwards.rs', '.decompress()', 'fn decompression_sign_handling')}",
++                  base[:31] + bytes([base[31] | 0x80]), True))
++    for name in ("BASE2_CMPRSSD", "BASE16_CMPRSSD", "A_TIMES_BASEPOINT", "DOUBLE_SCALAR_MULT_RESULT"):
++        key, at = read(f"{cu}edwards.rs", f"static {name}")
++        cases.append((f"{at} {name} (a compressed multiple of B)", key, True))
++    # montgomery_to_edwards_rejects_twist: u = 2 maps to y = (u - 1)/(u + 1) = 1/3, and its
++    # decompression fails. u = -1 is refused before decompression (to_edwards checks
++    # u == MINUS_ONE first), so it is not a decompression case.
++    cases.append((f"u = 2 -> y = 1/3; to_edwards(0).is_none() at "
++                  f"{use(f'{cu}montgomery.rs', 'two.to_edwards(0).is_none()', 'fn montgomery_to_edwards_rejects_twist')}",
++                  le(pow(3, P - 2, P)), False))
++    return cases
++
++
++# ------------------------------------------------------------ small order
++
++def eight_torsion(root):
++    """curve25519-dalek 4.1.3 EIGHT_TORSION (u64 backend limbs, radix 2^51) as (x, y)."""
++    text = (root / "curve25519-dalek-4.1.3/src/backend/serial/u64/constants.rs").read_text()
++    block = text[text.index("pub const EIGHT_TORSION_INNER_DOC_HIDDEN"):]
++    block = block[:block.index("];") + 2]
++    limbs = [[int(x) for x in re.findall(r"\d+", m)] for m in re.findall(r"from_limbs\(\[([^\]]*)\]\)", block)]
++    assert len(limbs) == 32, len(limbs)
++    value = lambda l: sum(v << (51 * i) for i, v in enumerate(l)) % P
++    points = []
++    for n in range(8):
++        X, Y, Z, T = (value(l) for l in limbs[4 * n:4 * n + 4])
++        zi = pow(Z, P - 2, P)
++        points.append((X * zi % P, Y * zi % P))
++    return points
++
++
++def add(p1, p2):
++    (x1, y1), (x2, y2) = p1, p2
++    t = D * x1 * x2 * y1 * y2 % P
++    return ((x1 * y2 + y1 * x2) * pow(1 + t, P - 2, P) % P,
++            (y1 * y2 + x1 * x2) * pow(1 - t, P - 2, P) % P)
++
++
++def order(pt):
++    acc, n = pt, 1
++    while acc != (0, 1):
++        acc, n = add(acc, pt), n + 1
++        assert n <= 8, "not a small-order point"
++    return n
++
++
++def small_order_set(points):
++    """Every 32-byte encoding that names a point of order dividing 8 (both signs, aliases)."""
++    ys = {y for _, y in points}
++    out = set()
++    for y in ys:
++        for low in (y, y + P):
++            if low <= LOW255:
++                out.add(le(low))
++                out.add(le(low | (1 << 255)))
++    return out
++
++
++def spec_small_order_predicate():
++    """small_order_encoding and its four parts, translated from the spec file into Python."""
++    text = (PACKAGE / "src/ed25519_dalek.spec.mkt").read_text()
++    names = ["y_zero_or_one_encoding", "y_near_p_encoding", "y_order8_a_encoding",
++             "y_order8_b_encoding", "small_order_encoding"]
++    env = {}
++    for name in names:
++        m = re.search(r"pub spec fn " + name + r"\(b: \[u8; 32\]\) -> bool \{(.*?)\n\}", text, re.S)
++        body = " ".join(m.group(1).split()).replace("&&", " and ").replace("||", " or ")
++        exec(f"def {name}(b):\n    return {body}\n", env)
++    return env["small_order_encoding"]
++
++
++# ------------------------------------------------------------ driver
++
++class Driver:
++    def __init__(self, binary):
++        self.binary = binary
++
++    def run(self, records):
++        return subprocess.run([self.binary], input=b"".join(records) + b"\0",
++                              capture_output=True, check=True).stdout
++
++    def valid(self, keys):
++        out = self.run([b"\5" + k for k in keys])
++        assert len(out) == 2 * len(keys) and all(out[2 * i] == 0 for i in range(len(keys))), len(out)
++        return [out[2 * i + 1] == 1 for i in range(len(keys))]
++
++    def verdicts(self, triples):
++        out = self.run([b"\3" + k + g + struct.pack(">I", len(m)) + m for k, g, m in triples])
++        assert len(out) == 3 * len(triples) and all(out[3 * i] == 0 for i in range(len(triples)))
++        return [f"{out[3 * i + 1]}{out[3 * i + 2]}" for i in range(len(triples))]
++
++
++RFC1_SIG = bytes.fromhex("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b")
++
++
++def main():
++    ap = argparse.ArgumentParser(description=__doc__)
++    ap.add_argument("--kamotsu", required=True, type=Path)
++    ap.add_argument("--random", type=int, default=100_000)
++    ap.add_argument("--seed", type=int, default=20261219)
++    ap.add_argument("--no-build", action="store_true")
++    args = ap.parse_args()
++    native = HERE / "native"
++    if not args.no_build:
++        subprocess.run([str(args.kamotsu), "build"], cwd=native, check=True, capture_output=True)
++    driver = Driver(native / "target/debug/ed25519_native")
++    root = registry_root()
++    failures = []
++
++    def compare(label, items):
++        """items: list of (name, key, expected or None). Returns the port's verdicts."""
++        keys = [k for _, k, _ in items]
++        have = driver.valid(keys)
++        accepted = 0
++        for (name, key, expected), got in zip(items, have):
++            want = reference_valid(key)
++            certify(key, want)
++            if expected is not None and expected != want:
++                failures.append(f"{label}: reference {want} but the Rust test asserts {expected}: {name} {key.hex()}")
++            if got != want:
++                failures.append(f"{label}: Makoto {got}, reference {want}: {name} {key.hex()}")
++            accepted += want
++        print(f"{label}: {len(items)} keys, {accepted} accepted, {len(items) - accepted} refused, "
++              f"{sum(g != reference_valid(k) for (_, k, _), g in zip(items, have))} disagreements", flush=True)
++        return have
++
++    # 1. Rust vectors.
++    asserted = rust_assertions(root)
++    compare("Rust test assertions", asserted)
++    scanned = scan_registry()
++    compare("32-byte values in the Rust crates", [(src, k, None) for k, src in sorted(scanned.items(), key=lambda kv: kv[1])])
++
++    # 2. Small order.
++    points = eight_torsion(root)
++    orders = sorted(order(pt) for pt in points)
++    assert orders == [1, 2, 4, 4, 8, 8, 8, 8], orders
++    for x, y in points:
++        assert (-x * x + y * y - 1 - D * x * x * y * y) % P == 0, "EIGHT_TORSION point off the curve"
++    canonical = [le(y | ((x & 1) << 255)) for x, y in points]
++    family = small_order_set(points)
++    assert len(family) == 14, len(family)
++    predicate = spec_small_order_predicate()
++    assert all(predicate(list(k)) for k in family), "spec small_order_encoding misses a small-order encoding"
++    perturbed = 0
++    for k in family:
++        for i in range(32):
++            for v in range(256):
++                if v != k[i]:
++                    probe = k[:i] + bytes([v]) + k[i + 1:]
++                    perturbed += 1
++                    if predicate(list(probe)) != (probe in family):
++                        failures.append(f"spec small_order_encoding wrong at {probe.hex()}")
++    print(f"small order: EIGHT_TORSION orders {orders}; {len(family)} encodings (both signs, aliases); "
++          f"spec small_order_encoding equals that set on them and on {perturbed} one-byte changes of them", flush=True)
++    compare("EIGHT_TORSION as dalek compresses it", [(f"EIGHT_TORSION[{n}]", k, True) for n, k in enumerate(canonical)])
++    compare("small-order encodings with both signs and aliases", [("small order", k, True) for k in sorted(family)])
++
++    # 3. Non-canonical and small y, 4. the sign bit with x = 0.
++    edge = []
++    for k in range(19):
++        for sign in (0, 1):
++            edge.append((f"y = p + {k}" + (", sign bit" if sign else ""), le((P + k) | (sign << 255)), None))
++            edge.append((f"y = {k}" + (", sign bit" if sign else ""), le(k | (sign << 255)), None))
++    compare("y = p .. 2^255 - 1 and y = 0 .. 18, both signs", edge)
++    xzero = [(f"y = {name}, sign bit set (x = 0)", le(y | (1 << 255)), True)
++             for name, y in (("1", 1), ("p - 1", P - 1), ("p + 1", P + 1))]
++    compare("sign bit with x = 0", xzero)
++    # Every encoding in [p, 2^255) agrees with its canonical alias, as dalek's reduction says.
++    for k in range(19):
++        for sign in (0, 1):
++            assert reference_valid(le((P + k) | (sign << 255))) == reference_valid(le(k))
++
++    # 5. Random strings.
++    rng = random.Random(args.seed)
++    rand = [rng.randbytes(32) for _ in range(args.random)]
++    have = compare(f"random 32-byte strings (seed {args.seed})", [("random", k, None) for k in rand])
++    accepted = sum(have)
++    share = accepted / max(1, len(rand))
++    if not 0.45 < share < 0.55:
++        failures.append(f"random acceptance share {share:.4f} is not near one half")
++    twins = [(f"random {i} with bit 255 flipped", k[:31] + bytes([k[31] ^ 0x80]), None)
++             for i, k in enumerate(rand[:2000])]
++    twin_have = compare("sign-flipped twins of the first 2000 random strings", twins)
++    if any(a != b for a, b in zip(have[:2000], twin_have)):
++        failures.append("the sign bit changed a verdict")
++
++    # Verifiers refuse refused keys (weak: a random signature fails anyway).
++    refused = [k for _, k, _ in asserted + edge if not reference_valid(k)]
++    refused += [k for k, h in zip(rand, have) if not h][:300]
++    probes = [(k, RFC1_SIG, b"") for k in refused] + [(k, k + RFC1_SIG[32:], b"") for k in refused]
++    verdicts = driver.verdicts(probes)
++    bad = [k.hex() for (k, _, _), v in zip(probes, verdicts) if v != "00"]
++    if bad:
++        failures.append(f"a verifier accepted a key that verifying_key_valid refuses: {bad[:3]}")
++    print(f"verifiers: verify_strict and verify_prime_order refuse all {len(probes)} probes over "
++          f"{len(refused)} refused keys" if not bad else "verifiers: FAILED", flush=True)
++
++    if failures:
++        print(f"{len(failures)} FAILURES", file=sys.stderr)
++        for f in failures[:40]:
++            print("  " + f, file=sys.stderr)
++        raise SystemExit(1)
++    print(f"verifying_key_valid agrees with the ed25519-dalek 2.2.0 reference on every case; "
++          f"random acceptance share {share:.4f} ({accepted} of {len(rand)})", flush=True)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/src/ed25519_dalek.mkt b/src/ed25519_dalek.mkt
+index b3aa02d..44a75d7 100644
+--- a/src/ed25519_dalek.mkt
++++ b/src/ed25519_dalek.mkt
+@@ -1,7 +1,11 @@
+ use sha512::Algorithm;
+ 
+ // Hash the original wire bytes, streaming the message without a concatenation buffer.
+-fn challenge(r: &[u8; 32], key: &[u8; 32], message: &[u8], start: usize, end: usize) -> [u8; 64] {
++// None only if SHA-512 refused its 64-byte output, which cannot happen; callers then
++// reject the signature (fail closed) instead of verifying against a made-up digest.
++fn challenge(r: &[u8; 32], key: &[u8; 32], message: &[u8], start: usize, end: usize) -> Option<[u8; 64]>
++    requires start <= end && end <= message.len()
++{
+     let mut ctx = sha512::new(Algorithm::Sha512);
+     sha512::update(&mut ctx, &r);
+     sha512::update(&mut ctx, &key);
+@@ -12,12 +16,16 @@ fn challenge(r: &[u8; 32], key: &[u8; 32], message: &[u8], start: usize, end: us
+         let mut at = start;
+         let mut block = [0u8; 128];
+         while at < end
++            invariant start <= at && at <= end && end <= message.len()
+             decreases end - at
+         {
+             let remaining = end - at;
+             let n = if remaining < 128 { remaining } else { 128usize };
+             let mut i: usize = 0;
+-            while i < n decreases n - i {
++            while i < n
++                invariant i <= n && n <= 128 && at + n <= end
++                decreases n - i
++            {
+                 block[i] = message[at + i];
+                 i += 1;
+             }
+@@ -28,8 +36,10 @@ fn challenge(r: &[u8; 32], key: &[u8; 32], message: &[u8], start: usize, end: us
+     }
+     let mut digest = [0u8; 64];
+     let ok = sha512::finalize(&ctx, &mut digest);
+-    assert ok;
+-    digest
++    if !ok {
++        return None;
++    }
++    Some(digest)
+ }
+ 
+ fn expanded(seed: &[u8; 32]) -> [u8; 64] {
+@@ -98,8 +108,18 @@ pub fn sign(seed: &[u8; 32], message: &[u8], used: usize, out: &mut [u8; 64]) ->
+ }
+ 
+ pub fn verify_strict(key: &[u8; 32], signature: &[u8; 64], message: &[u8]) -> bool {
++    // S >= 2^252 + 2^253 can never be below the group order; verify_equation rejects
++    // it too, and this states the bound on the signature bytes directly.
++    if signature[63] > 16 {
++        return false;
++    }
+     let sig = ed25519::from_bytes(&signature);
+-    let digest = challenge(&sig.r, &key, &message, 0, message.len());
++    let digest = match challenge(&sig.r, &key, &message, 0, message.len()) {
++        Some(d) => d,
++        None => {
++            return false;
++        }
++    };
+     edwards::verify_equation(&key, &sig.r, &sig.s, &digest)
+ }
+ 
+@@ -112,155 +132,469 @@ pub fn verify_prime_order_prefix(key: &[u8; 32], signature: &[u8; 64], message:
+ }
+ 
+ pub fn verify_prime_order_range(key: &[u8; 32], signature: &[u8; 64], message: &[u8], start: usize, end: usize) -> bool {
+-    if start > end || end > message.len() || !edwards::is_prime_order_key(&key) { return false; }
++    if start > end || end > message.len() || signature[63] > 16 || !edwards::is_prime_order_key(&key) {
++        return false;
++    }
+     // The strict equation against a prime-order A also binds R to the prime subgroup.
+     let sig = ed25519::from_bytes(&signature);
+-    let digest = challenge(&sig.r, &key, &message, start, end);
++    let digest = match challenge(&sig.r, &key, &message, start, end) {
++        Some(d) => d,
++        None => {
++            return false;
++        }
++    };
+     edwards::verify_equation(&key, &sig.r, &sig.s, &digest)
+ }
+ 
+-// SHA-512 of R || A || M for RFC 8032 section 7.1, TEST 2.
+-#[test]
+-fn challenge_hashes_wire_order() {
+-    let key: [u8; 32] = [
+-        61,
+-        64,
+-        23,
+-        195,
+-        232,
+-        67,
+-        137,
+-        90,
+-        146,
+-        183,
+-        10,
+-        167,
+-        77,
+-        27,
+-        126,
+-        188,
+-        156,
+-        152,
+-        44,
+-        207,
+-        46,
+-        196,
+-        150,
+-        140,
+-        192,
+-        205,
+-        85,
+-        241,
+-        42,
+-        244,
+-        102,
+-        12,
+-    ];
+-    let r: [u8; 32] = [
+-        146,
+-        160,
+-        9,
+-        169,
+-        240,
+-        212,
+-        202,
+-        184,
+-        114,
+-        14,
+-        130,
+-        11,
+-        95,
+-        100,
+-        37,
+-        64,
+-        162,
+-        178,
+-        123,
+-        84,
+-        22,
+-        80,
+-        63,
+-        143,
+-        179,
+-        118,
+-        34,
+-        35,
+-        235,
+-        219,
+-        105,
+-        218,
+-    ];
+-    let msg = [114u8];
+-    let expected: [u8; 64] = [
+-        162,
+-        113,
+-        223,
+-        13,
+-        43,
+-        13,
+-        3,
+-        189,
+-        23,
+-        180,
+-        237,
+-        154,
+-        75,
+-        106,
+-        253,
+-        223,
+-        46,
+-        115,
+-        40,
+-        127,
+-        214,
+-        48,
+-        241,
+-        161,
+-        55,
+-        216,
+-        124,
+-        232,
+-        115,
+-        165,
+-        145,
+-        204,
+-        49,
+-        182,
+-        221,
+-        133,
+-        42,
+-        152,
+-        181,
+-        221,
+-        18,
+-        38,
+-        254,
+-        153,
+-        61,
+-        130,
+-        40,
+-        39,
+-        140,
+-        235,
+-        162,
+-        31,
+-        128,
+-        184,
+-        252,
+-        149,
+-        152,
+-        106,
+-        112,
+-        215,
+-        30,
+-        223,
+-        63,
+-        175,
+-    ];
+-    let actual = challenge(&r, &key, &msg, 0, msg.len());
+-    assert actual == expected;
++// ed25519-dalek 2 VerifyingKey::from_bytes succeeds exactly when curve25519-dalek 4 decompresses
++// the key. edwards exports no decompression, so this asks verify_equation, whose first group step
++// is that decompression (edwards::decode with canonical false: y reduced modulo p, the sign bit
++// allowed with x = 0, the square-root check of RFC 8032 section 5.1.3). It is given the base point
++// B as R, S = 1 and an all-zero challenge, so k = 0 and the equation [S]B = R + [k]A is [1]B = B,
++// which holds for every A that decompresses. verify_equation also refuses a small-order A, which
++// decompression accepts, so the fourteen encodings of the eight small-order points are accepted
++// first. The keys are public; nothing here needs constant time.
++pub fn verifying_key_valid(key: &[u8; 32]) -> bool {
++    if is_small_order_encoding(&key) {
++        return true;
++    }
++    let base: [u8; 32] = [88, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102];
++    let one: [u8; 32] = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
++    let challenge = [0u8; 64];
++    edwards::verify_equation(&key, &base, &one, &challenge)
++}
++
++// Exact check of small_order_encoding on public bytes.
++fn is_small_order_encoding(b: &[u8; 32]) -> bool
++    ensures result == small_order_encoding(b)
++{
++    if is_y_zero_or_one(&b) {
++        return true;
++    }
++    if is_y_near_p(&b) {
++        return true;
++    }
++    if is_y_order8_a(&b) {
++        return true;
++    }
++    is_y_order8_b(&b)
++}
++
++// Exact check of y_zero_or_one_encoding on public bytes.
++fn is_y_zero_or_one(b: &[u8; 32]) -> bool
++    ensures result == y_zero_or_one_encoding(b)
++{
++    if b[31] != 0 && b[31] != 128 {
++        return false;
++    }
++    if b[0] > 1 {
++        return false;
++    }
++    if b[1] != 0 {
++        return false;
++    }
++    if b[2] != 0 {
++        return false;
++    }
++    if b[3] != 0 {
++        return false;
++    }
++    if b[4] != 0 {
++        return false;
++    }
++    if b[5] != 0 {
++        return false;
++    }
++    if b[6] != 0 {
++        return false;
++    }
++    if b[7] != 0 {
++        return false;
++    }
++    if b[8] != 0 {
++        return false;
++    }
++    if b[9] != 0 {
++        return false;
++    }
++    if b[10] != 0 {
++        return false;
++    }
++    if b[11] != 0 {
++        return false;
++    }
++    if b[12] != 0 {
++        return false;
++    }
++    if b[13] != 0 {
++        return false;
++    }
++    if b[14] != 0 {
++        return false;
++    }
++    if b[15] != 0 {
++        return false;
++    }
++    if b[16] != 0 {
++        return false;
++    }
++    if b[17] != 0 {
++        return false;
++    }
++    if b[18] != 0 {
++        return false;
++    }
++    if b[19] != 0 {
++        return false;
++    }
++    if b[20] != 0 {
++        return false;
++    }
++    if b[21] != 0 {
++        return false;
++    }
++    if b[22] != 0 {
++        return false;
++    }
++    if b[23] != 0 {
++        return false;
++    }
++    if b[24] != 0 {
++        return false;
++    }
++    if b[25] != 0 {
++        return false;
++    }
++    if b[26] != 0 {
++        return false;
++    }
++    if b[27] != 0 {
++        return false;
++    }
++    if b[28] != 0 {
++        return false;
++    }
++    if b[29] != 0 {
++        return false;
++    }
++    if b[30] != 0 {
++        return false;
++    }
++    true
++}
++
++// Exact check of y_near_p_encoding on public bytes.
++fn is_y_near_p(b: &[u8; 32]) -> bool
++    ensures result == y_near_p_encoding(b)
++{
++    if b[31] != 127 && b[31] != 255 {
++        return false;
++    }
++    if b[0] < 236 || b[0] > 238 {
++        return false;
++    }
++    if b[1] != 255 {
++        return false;
++    }
++    if b[2] != 255 {
++        return false;
++    }
++    if b[3] != 255 {
++        return false;
++    }
++    if b[4] != 255 {
++        return false;
++    }
++    if b[5] != 255 {
++        return false;
++    }
++    if b[6] != 255 {
++        return false;
++    }
++    if b[7] != 255 {
++        return false;
++    }
++    if b[8] != 255 {
++        return false;
++    }
++    if b[9] != 255 {
++        return false;
++    }
++    if b[10] != 255 {
++        return false;
++    }
++    if b[11] != 255 {
++        return false;
++    }
++    if b[12] != 255 {
++        return false;
++    }
++    if b[13] != 255 {
++        return false;
++    }
++    if b[14] != 255 {
++        return false;
++    }
++    if b[15] != 255 {
++        return false;
++    }
++    if b[16] != 255 {
++        return false;
++    }
++    if b[17] != 255 {
++        return false;
++    }
++    if b[18] != 255 {
++        return false;
++    }
++    if b[19] != 255 {
++        return false;
++    }
++    if b[20] != 255 {
++        return false;
++    }
++    if b[21] != 255 {
++        return false;
++    }
++    if b[22] != 255 {
++        return false;
++    }
++    if b[23] != 255 {
++        return false;
++    }
++    if b[24] != 255 {
++        return false;
++    }
++    if b[25] != 255 {
++        return false;
++    }
++    if b[26] != 255 {
++        return false;
++    }
++    if b[27] != 255 {
++        return false;
++    }
++    if b[28] != 255 {
++        return false;
++    }
++    if b[29] != 255 {
++        return false;
++    }
++    if b[30] != 255 {
++        return false;
++    }
++    true
+ }
+ 
++// Exact check of y_order8_a_encoding on public bytes.
++fn is_y_order8_a(b: &[u8; 32]) -> bool
++    ensures result == y_order8_a_encoding(b)
++{
++    if b[31] != 5 && b[31] != 133 {
++        return false;
++    }
++    if b[0] != 38 {
++        return false;
++    }
++    if b[1] != 232 {
++        return false;
++    }
++    if b[2] != 149 {
++        return false;
++    }
++    if b[3] != 143 {
++        return false;
++    }
++    if b[4] != 194 {
++        return false;
++    }
++    if b[5] != 178 {
++        return false;
++    }
++    if b[6] != 39 {
++        return false;
++    }
++    if b[7] != 176 {
++        return false;
++    }
++    if b[8] != 69 {
++        return false;
++    }
++    if b[9] != 195 {
++        return false;
++    }
++    if b[10] != 244 {
++        return false;
++    }
++    if b[11] != 137 {
++        return false;
++    }
++    if b[12] != 242 {
++        return false;
++    }
++    if b[13] != 239 {
++        return false;
++    }
++    if b[14] != 152 {
++        return false;
++    }
++    if b[15] != 240 {
++        return false;
++    }
++    if b[16] != 213 {
++        return false;
++    }
++    if b[17] != 223 {
++        return false;
++    }
++    if b[18] != 172 {
++        return false;
++    }
++    if b[19] != 5 {
++        return false;
++    }
++    if b[20] != 211 {
++        return false;
++    }
++    if b[21] != 198 {
++        return false;
++    }
++    if b[22] != 51 {
++        return false;
++    }
++    if b[23] != 57 {
++        return false;
++    }
++    if b[24] != 177 {
++        return false;
++    }
++    if b[25] != 56 {
++        return false;
++    }
++    if b[26] != 2 {
++        return false;
++    }
++    if b[27] != 136 {
++        return false;
++    }
++    if b[28] != 109 {
++        return false;
++    }
++    if b[29] != 83 {
++        return false;
++    }
++    if b[30] != 252 {
++        return false;
++    }
++    true
++}
++
++// Exact check of y_order8_b_encoding on public bytes.
++fn is_y_order8_b(b: &[u8; 32]) -> bool
++    ensures result == y_order8_b_encoding(b)
++{
++    if b[31] != 122 && b[31] != 250 {
++        return false;
++    }
++    if b[0] != 199 {
++        return false;
++    }
++    if b[1] != 23 {
++        return false;
++    }
++    if b[2] != 106 {
++        return false;
++    }
++    if b[3] != 112 {
++        return false;
++    }
++    if b[4] != 61 {
++        return false;
++    }
++    if b[5] != 77 {
++        return false;
++    }
++    if b[6] != 216 {
++        return false;
++    }
++    if b[7] != 79 {
++        return false;
++    }
++    if b[8] != 186 {
++        return false;
++    }
++    if b[9] != 60 {
++        return false;
++    }
++    if b[10] != 11 {
++        return false;
++    }
++    if b[11] != 118 {
++        return false;
++    }
++    if b[12] != 13 {
++        return false;
++    }
++    if b[13] != 16 {
++        return false;
++    }
++    if b[14] != 103 {
++        return false;
++    }
++    if b[15] != 15 {
++        return false;
++    }
++    if b[16] != 42 {
++        return false;
++    }
++    if b[17] != 32 {
++        return false;
++    }
++    if b[18] != 83 {
++        return false;
++    }
++    if b[19] != 250 {
++        return false;
++    }
++    if b[20] != 44 {
++        return false;
++    }
++    if b[21] != 57 {
++        return false;
++    }
++    if b[22] != 204 {
++        return false;
++    }
++    if b[23] != 198 {
++        return false;
++    }
++    if b[24] != 78 {
++        return false;
++    }
++    if b[25] != 199 {
++        return false;
++    }
++    if b[26] != 253 {
++        return false;
++    }
++    if b[27] != 119 {
++        return false;
++    }
++    if b[28] != 146 {
++        return false;
++    }
++    if b[29] != 172 {
++        return false;
++    }
++    if b[30] != 3 {
++        return false;
++    }
++    true
++}
++
++// The wire order of the challenge, SHA-512(R || A || M), is checked by the RFC 8032
++// TEST 2 example of verify_strict in ed25519_dalek.spec.mkt (a one-byte message).
++
+ #[test]
+ fn rejects_out_of_range_encodings() {
+     let key = [255u8; 32];
+diff --git a/src/ed25519_dalek.spec.mkt b/src/ed25519_dalek.spec.mkt
+index 12e6429..ed8ba66 100644
+--- a/src/ed25519_dalek.spec.mkt
++++ b/src/ed25519_dalek.spec.mkt
+@@ -1,12 +1,15 @@
+ /// Ordinary Ed25519 with the single-signature checks of Dalek verify_strict.
+ /// Only use this variable-time function on public inputs.
+-pub fn verify_strict(key: &[u8; 32], signature: &[u8; 64], message: &[u8]) -> bool;
++pub fn verify_strict(key: &[u8; 32], signature: &[u8; 64], message: &[u8]) -> bool
++    ensures result ==> signature[63] <= 16;
+ 
+ /// Iroha admission additionally requires a canonical, nonidentity, prime-order key.
+-pub fn verify_prime_order(key: &[u8; 32], signature: &[u8; 64], message: &[u8]) -> bool;
++pub fn verify_prime_order(key: &[u8; 32], signature: &[u8; 64], message: &[u8]) -> bool
++    ensures result ==> edwards::canonical_encoding(key) && signature[63] <= 16;
+ 
+ /// Derive an RFC 8032 Ed25519 verification key from the original 32-byte seed.
+-pub fn public_key(seed: &[u8; 32]) -> [u8; 32];
++pub fn public_key(seed: &[u8; 32]) -> [u8; 32]
++    ensures edwards::canonical_encoding(result);
+ 
+ /// Sign exactly the message prefix with ordinary deterministic Ed25519.
+ pub fn sign(seed: &[u8; 32], message: &[u8], used: usize, out: &mut [u8; 64]) -> bool
+@@ -14,7 +17,158 @@ pub fn sign(seed: &[u8; 32], message: &[u8], used: usize, out: &mut [u8; 64]) ->
+     ensures !result ==> out == old(out);
+ 
+ /// Apply Iroha's prime-order verification to exactly the initialized prefix of a message.
+-pub fn verify_prime_order_prefix(key: &[u8; 32], signature: &[u8; 64], message: &[u8], used: usize) -> bool;
++pub fn verify_prime_order_prefix(key: &[u8; 32], signature: &[u8; 64], message: &[u8], used: usize) -> bool
++    ensures result ==> used <= message.len() && edwards::canonical_encoding(key) && signature[63] <= 16;
+ 
+ /// Verify a prime-order signature over only message[start..end] in the original buffer.
+-pub fn verify_prime_order_range(key: &[u8; 32], signature: &[u8; 64], message: &[u8], start: usize, end: usize) -> bool;
++pub fn verify_prime_order_range(key: &[u8; 32], signature: &[u8; 64], message: &[u8], start: usize, end: usize) -> bool
++    ensures result ==> start <= end && end <= message.len()
++        && edwards::canonical_encoding(key) && signature[63] <= 16;
++
++/// p = 2^255 - 19.
++pub spec fn field_prime() -> int {
++    57896044618658097711785492504343953926634992332820282019728792003956564819949
++}
++
++/// The twisted Edwards constant d = -121665/121666 modulo p.
++pub spec fn edwards_d() -> int {
++    37095705934669439343138083508754565189542113879843219016388785533085940283555
++}
++
++/// The y-coordinate a compressed point names: the low 255 bits of `b` read little-endian (bit
++/// 255, the sign of x, is ignored), reduced modulo p. curve25519-dalek 4
++/// `FieldElement::from_bytes` masks bit 255 and does not refuse a value in [p, 2^255).
++pub spec fn encoded_y(b: [u8; 32]) -> int {
++    (b[0] + 256 * (b[1] + 256 * (b[2] + 256 * (b[3] + 256 * (b[4] + 256 * (b[5] + 256 * (b[6] +
++        256 * (b[7] + 256 * (b[8] + 256 * (b[9] + 256 * (b[10] + 256 * (b[11] + 256 * (b[12] + 256
++        * (b[13] + 256 * (b[14] + 256 * (b[15] + 256 * (b[16] + 256 * (b[17] + 256 * (b[18] + 256 *
++        (b[19] + 256 * (b[20] + 256 * (b[21] + 256 * (b[22] + 256 * (b[23] + 256 * (b[24] + 256 *
++        (b[25] + 256 * (b[26] + 256 * (b[27] + 256 * (b[28] + 256 * (b[29] + 256 * (b[30] + 256 *
++        (b[31] % 128))))))))))))))))))))))))))))))))
++        % field_prime()
++}
++
++/// curve25519-dalek 4 `CompressedEdwardsY::decompress` succeeds, which is when ed25519-dalek 2
++/// `VerifyingKey::from_bytes` returns Ok: some x has (d y^2 + 1) x^2 = y^2 - 1 modulo p, that
++/// is, (y^2 - 1)/(d y^2 + 1) has a square root. Neither the sign bit (x = 0 with the sign bit
++/// set is accepted) nor the order of the point matters.
++pub spec fn decompresses(b: [u8; 32]) -> bool {
++    exists |x: int| 0 <= x && x < field_prime()
++        && ((edwards_d() * encoded_y(b) * encoded_y(b) + 1) * x * x - (encoded_y(b) * encoded_y(b) - 1))
++            % field_prime() == 0
++}
++
++/// y = 0 or y = 1, with either sign bit: b[0] is 0 or 1, bytes 1 to 30 are 0 and byte 31 is 0
++/// or 128.
++pub spec fn y_zero_or_one_encoding(b: [u8; 32]) -> bool {
++    b[0] <= 1 && b[1] == 0 && b[2] == 0 && b[3] == 0 && b[4] == 0 && b[5] == 0 && b[6] == 0 &&
++        b[7] == 0 && b[8] == 0 && b[9] == 0 && b[10] == 0 && b[11] == 0 && b[12] == 0 &&
++        b[13] == 0 && b[14] == 0 && b[15] == 0 && b[16] == 0 && b[17] == 0 && b[18] == 0 &&
++        b[19] == 0 && b[20] == 0 && b[21] == 0 && b[22] == 0 && b[23] == 0 && b[24] == 0 &&
++        b[25] == 0 && b[26] == 0 && b[27] == 0 && b[28] == 0 && b[29] == 0 && b[30] == 0 &&
++        (b[31] == 0 || b[31] == 128)
++}
++
++/// y = p - 1, p or p + 1 (b[0] = 236, 237 or 238, bytes 1 to 30 all 255, low seven bits of
++/// byte 31 all ones), with either sign bit. p and p + 1 are non-canonical aliases of 0 and 1.
++pub spec fn y_near_p_encoding(b: [u8; 32]) -> bool {
++    b[0] >= 236 && b[0] <= 238 && b[1] == 255 && b[2] == 255 && b[3] == 255 && b[4] == 255 &&
++        b[5] == 255 && b[6] == 255 && b[7] == 255 && b[8] == 255 && b[9] == 255 &&
++        b[10] == 255 && b[11] == 255 && b[12] == 255 && b[13] == 255 && b[14] == 255 &&
++        b[15] == 255 && b[16] == 255 && b[17] == 255 && b[18] == 255 && b[19] == 255 &&
++        b[20] == 255 && b[21] == 255 && b[22] == 255 && b[23] == 255 && b[24] == 255 &&
++        b[25] == 255 && b[26] == 255 && b[27] == 255 && b[28] == 255 && b[29] == 255 &&
++        b[30] == 255 && (b[31] == 127 || b[31] == 255)
++}
++
++/// The order-8 y-coordinate 26e8958f...6d53fc05, with either sign bit.
++pub spec fn y_order8_a_encoding(b: [u8; 32]) -> bool {
++    b[0] == 38 && b[1] == 232 && b[2] == 149 && b[3] == 143 && b[4] == 194 && b[5] == 178 &&
++        b[6] == 39 && b[7] == 176 && b[8] == 69 && b[9] == 195 && b[10] == 244 &&
++        b[11] == 137 && b[12] == 242 && b[13] == 239 && b[14] == 152 && b[15] == 240 &&
++        b[16] == 213 && b[17] == 223 && b[18] == 172 && b[19] == 5 && b[20] == 211 &&
++        b[21] == 198 && b[22] == 51 && b[23] == 57 && b[24] == 177 && b[25] == 56 &&
++        b[26] == 2 && b[27] == 136 && b[28] == 109 && b[29] == 83 && b[30] == 252 &&
++        (b[31] == 5 || b[31] == 133)
++}
++
++/// The order-8 y-coordinate c7176a70...92ac037a = p minus the other, with either sign bit.
++pub spec fn y_order8_b_encoding(b: [u8; 32]) -> bool {
++    b[0] == 199 && b[1] == 23 && b[2] == 106 && b[3] == 112 && b[4] == 61 && b[5] == 77 &&
++        b[6] == 216 && b[7] == 79 && b[8] == 186 && b[9] == 60 && b[10] == 11 &&
++        b[11] == 118 && b[12] == 13 && b[13] == 16 && b[14] == 103 && b[15] == 15 &&
++        b[16] == 42 && b[17] == 32 && b[18] == 83 && b[19] == 250 && b[20] == 44 &&
++        b[21] == 57 && b[22] == 204 && b[23] == 198 && b[24] == 78 && b[25] == 199 &&
++        b[26] == 253 && b[27] == 119 && b[28] == 146 && b[29] == 172 && b[30] == 3 &&
++        (b[31] == 122 || b[31] == 250)
++}
++
++/// The 255-bit value of `b` (bit 255 ignored) is the y-coordinate of one of the eight points
++/// of order dividing 8, or the non-canonical alias of one: 0 and p (the two points of order
++/// 4), 1 and p + 1 (the identity), p - 1 (order 2) and the two order-8 values. Each of these
++/// decompresses with either sign bit.
++pub spec fn small_order_encoding(b: [u8; 32]) -> bool {
++    y_zero_or_one_encoding(b) || y_near_p_encoding(b) || y_order8_a_encoding(b) || y_order8_b_encoding(b)
++}
++
++/// Dalek 2 `VerifyingKey::from_bytes(key).is_ok()`: the key decompresses to a curve point,
++/// `decompresses(key)`. As in dalek, a y in [p, 2^255) is reduced, not refused, the sign bit is
++/// not refused when x = 0, and the identity and the other small-order points are accepted
++/// (`from_bytes` does not call `is_weak`): verify_strict and verify_prime_order refuse those.
++/// Public keys only; variable time. Proved: every small-order encoding is accepted. That the
++/// result equals decompresses(key) is shown by conformance/verifying_key_compare.py, not proved
++/// (see NOTES.md).
++pub fn verifying_key_valid(key: &[u8; 32]) -> bool
++    ensures small_order_encoding(key) ==> result;
++
++/// RFC 8032 section 7.1, TEST 1: seed, public key and signature of the empty message.
++const KAT_SEED: [u8; 32] = [157, 97, 177, 157, 239, 253, 90, 96, 186, 132, 74, 244, 146, 236, 44, 196, 68, 73, 197, 105, 123, 50, 105, 25, 112, 59, 172, 3, 28, 174, 127, 96];
++const KAT_KEY: [u8; 32] = [215, 90, 152, 1, 130, 177, 10, 183, 213, 75, 254, 211, 201, 100, 7, 58, 14, 225, 114, 243, 218, 166, 35, 37, 175, 2, 26, 104, 247, 7, 81, 26];
++const KAT_SIGNATURE: [u8; 64] = [229, 86, 67, 0, 195, 96, 172, 114, 144, 134, 226, 204, 128, 110, 130, 138, 132, 135, 127, 30, 184, 229, 217, 116, 216, 115, 224, 101, 34, 73, 1, 85, 95, 184, 130, 21, 144, 163, 59, 172, 198, 30, 57, 112, 28, 249, 180, 107, 210, 91, 245, 240, 89, 91, 190, 36, 101, 81, 65, 67, 142, 122, 16, 11];
++/// RFC 8032 section 7.1, TEST 2: public key and signature of the message 0x72.
++const KAT_KEY2: [u8; 32] = [61, 64, 23, 195, 232, 67, 137, 90, 146, 183, 10, 167, 77, 27, 126, 188, 156, 152, 44, 207, 46, 196, 150, 140, 192, 205, 85, 241, 42, 244, 102, 12];
++const KAT_SIGNATURE2: [u8; 64] = [146, 160, 9, 169, 240, 212, 202, 184, 114, 14, 130, 11, 95, 100, 37, 64, 162, 178, 123, 84, 22, 80, 63, 143, 179, 118, 34, 35, 235, 219, 105, 218, 8, 90, 193, 228, 62, 21, 153, 110, 69, 143, 54, 19, 208, 241, 29, 140, 56, 123, 46, 174, 180, 48, 42, 238, 176, 13, 41, 22, 18, 187, 12, 0];
++/// TEST 1 with S replaced by 2^256 - 1, which is not below the group order.
++const KAT_BAD_S: [u8; 64] = [229, 86, 67, 0, 195, 96, 172, 114, 144, 134, 226, 204, 128, 110, 130, 138, 132, 135, 127, 30, 184, 229, 217, 116, 216, 115, 224, 101, 34, 73, 1, 85, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255];
++
++// Examples run in the reference interpreter, which stops at 10,000,000 steps. A
++// verification fits; signing (two base-point multiplications) and prime-order
++// verification (an extra multiplication by the group order) do not, so their
++// known answers are in conformance/openssl_compare.py and their examples here are
++// the refusals that need no group work.
++example verify_strict(KAT_KEY, KAT_SIGNATURE, [0u8; 0]) == true;
++example verify_strict(KAT_KEY, KAT_BAD_S, [0u8; 0]) != true;
++example verify_strict(KAT_KEY2, KAT_SIGNATURE2, [114u8]) == true;
++example verify_strict(KAT_KEY2, KAT_SIGNATURE2, [115u8]) == false;
++example verify_prime_order([255u8; 32], KAT_SIGNATURE, [0u8; 0]) == false;
++example verify_prime_order([255u8; 32], KAT_SIGNATURE, [0u8; 0]) != true;
++example public_key(KAT_SEED) == KAT_KEY;
++example public_key(KAT_SEED) != [255u8; 32];
++example sign(KAT_SEED, [0u8; 0], 1usize, [0u8; 64] => [0u8; 64]) == false;
++example sign(KAT_SEED, [0u8; 0], 1usize, [0u8; 64] => [0u8; 64]) != true;
++example verify_prime_order_prefix(KAT_KEY, KAT_SIGNATURE, [7u8; 3], 4usize) == false;
++example verify_prime_order_prefix(KAT_KEY, KAT_SIGNATURE, [7u8; 3], 4usize) != true;
++example verify_prime_order_range(KAT_KEY, KAT_SIGNATURE, [7u8; 3], 2usize, 1usize) == false;
++example verify_prime_order_range(KAT_KEY, KAT_SIGNATURE, [7u8; 3], 2usize, 1usize) != true;
++
++/// Keys for verifying_key_valid: the identity (y = 1), y = p - 1 with the sign bit set (the
++/// order-2 point, x = 0), y = 2 (not on the curve), y = p + 3 (the non-canonical alias of the
++/// valid y = 3), y = p + 2 (the alias of 2), and y = 1/3, which curve25519-dalek's test
++/// `montgomery_to_edwards_rejects_twist` reaches from the twist point u = 2.
++const VK_IDENTITY: [u8; 32] = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
++const VK_ORDER2_SIGNED: [u8; 32] = [236, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255];
++const VK_Y2: [u8; 32] = [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
++const VK_P_PLUS_3: [u8; 32] = [240, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 127];
++const VK_P_PLUS_2: [u8; 32] = [239, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 127];
++const VK_ONE_THIRD: [u8; 32] = [73, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85];
++
++// The small-order encodings take no group work. The other keys run one verify_equation in the
++// interpreter, which fits its step limit (as the verify_strict examples above do).
++example verifying_key_valid(VK_IDENTITY) == true;
++example verifying_key_valid(VK_IDENTITY) != false;
++example verifying_key_valid(VK_ORDER2_SIGNED) != false;
++example verifying_key_valid(KAT_KEY) == true;
++example verifying_key_valid(VK_P_PLUS_3) == true;
++example verifying_key_valid(VK_Y2) == false;
++example verifying_key_valid(VK_P_PLUS_2) == false;
++example verifying_key_valid(VK_ONE_THIRD) == false;

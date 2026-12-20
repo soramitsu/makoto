@@ -1,0 +1,167 @@
+diff --git a/NOTES.md b/NOTES.md
+new file mode 100644
+index 0000000..dc5e9e1
+--- /dev/null
++++ b/NOTES.md
+@@ -0,0 +1,76 @@
++# subtle: native-check port notes
++
++Pin `cf6f209b`. Branch `fix/native-check`. First commit applies
++`../patches/subtle-cf6f209b-proofs.patch`. Cumulative diff:
++`../patches/subtle-cf6f209b-port.patch`.
++
++## Status
++
++Toolchain: `K=/Users/takemiyamakoto/soramitsudev/makoto/target/head-d5d61bd/kamotsu`.
++
++| Check | Command (from `libraries/`) | Result |
++|---|---|---|
++| proofs | `$K --package subtle check` | passed: 66 obligations (makoto-linear/3), 12 examples |
++| native | `$K --package subtle test --native` | 14 agree with the interpreter, 0 disagree, exit 0 |
++| 0.2 consumer | `libraries/base64/target/probe` | links and calls `equal`, `reveal`, `byte_equal`, `select_byte` |
++
++At the pin, `check` failed on the test asserts (no loop invariant for
++`equal_range`). The catalog patch alone fixes it; this lane added only these
++notes.
++
++## Public API (unchanged)
++
++`Choice { value: u8 }` (always 0 or 1), `reveal`, `from_byte` (0 and 1
++only), `byte_equal`, `equal`, `equal_range(a, a_start, b, b_start, count)`,
++`select_byte(a, b, choice)`. Contracts state exact results: `equal_range` is
++1 exactly when both public ranges are in bounds and every byte pair is
++equal; `select_byte` returns `a` for 0 and `b` for 1.
++
++## What the emitted C guarantees, and what it does not
++
++The proofs speak about results, not time. Makoto has no notion of constant
++time and no optimisation barrier. Rust `subtle` passes each `Choice` through
++`core::hint::black_box` (formerly a volatile read) to stop LLVM from
++recognising it as a Boolean; nothing equivalent exists here.
++
++The source is written in constant-time shape: `equal_range` ORs the XOR of
++every byte pair over the whole public range with no data-dependent exit,
++`byte_equal` is `((d | -d) >> 7) ^ 1` and `select_byte` is
++`a ^ (mask & (a ^ b))`. Checked on 2026-12-18 with
++`makotoc emit-c --release --library .` and Apple clang 21.0.0 `-O3`
++(`cc -O3 -c`, then `objdump -d`):
++
++* arm64: `byte_equal` becomes `cmp` + `cset eq`; `select_byte` is
++  `sub/and/neg/and/orr`, no branch; `equal` and `equal_range` vectorise the
++  OR-accumulation (`eor.16b`/`orr.16b`) and finish with `tst` + `cset`. The
++  only conditional branches compare lengths, starts and the loop counter.
++* x86-64 (`-target x86_64-apple-macos12`): `byte_equal` is `cmp` + `sete`;
++  `select_byte` is `neg/xor/and/xor`; `equal_range`'s jumps test only the
++  range checks and the loop counter.
++
++So with this compiler no branch or memory index depends on secret bytes.
++Clang did recognise `byte_equal`'s bit trick as an equality test, which
++shows that the optimiser understands the expression; a future compiler could
++in principle turn the accumulation loop into an early exit. Re-check the
++disassembly after any compiler or flag change. Debug ("checked") native
++builds add bounds checks on indices, which are public.
++
++Comparison with `niue-payments/niue-makoto/ct_compare`: same method (shape
++in source, disassembly checked with clang 21 `-O3`, `cmp`/`csinc`/`ccmp` on
++arm64). One difference: `ct_compare::bytes_eq` scans `max(left.len(),
++right.len())` positions even when the lengths differ, whereas
++`subtle::equal` returns false at once on a length mismatch. Lengths are
++public in Rust `subtle` too (`ConstantTimeEq for [T]` returns early on
++unequal lengths), so this matches the crate being ported; use
++`ct_compare::bytes_eq` where even the length must not leak.
++
++## Missing compared with Rust subtle 2.6
++
++`ConditionallySelectable`/`ConditionallyNegatable` for wider integers,
++`CtOption`, `ConstantTimeGreater`/`Less`, `Choice` combinators (`&`, `|`,
++`!`). Only byte equality and byte selection exist.
++
++## Conformance
++
++`conformance/compare.py` (from the pin) compares 66,648 records with Rust
++subtle 2.6.1; it needs an offline cargo build and was not run in this lane.
+diff --git a/src/subtle.mkt b/src/subtle.mkt
+index 54841b1..4ca6ef2 100644
+--- a/src/subtle.mkt
++++ b/src/subtle.mkt
+@@ -18,7 +18,11 @@ pub fn equal_range(a: &[u8], a_start: usize, b: &[u8], b_start: usize, count: us
+     if count > a.len() - a_start || count > b.len() - b_start { return Choice { value: 0 }; }
+     let mut difference: u8 = 0;
+     let mut i: usize = 0;
+-    while i < count decreases count - i {
++    while i < count
++        invariant i <= count
++        invariant difference == differences(a, a_start as int, b, b_start as int, i as int)
++        decreases count - i
++    {
+         difference |= a[a_start + i] ^ b[b_start + i];
+         i += 1;
+     }
+diff --git a/src/subtle.spec.mkt b/src/subtle.spec.mkt
+index ea8944a..961339e 100644
+--- a/src/subtle.spec.mkt
++++ b/src/subtle.spec.mkt
+@@ -5,14 +5,57 @@ pub struct Choice {
+ }
+ 
+ /// Reveal the Boolean result after all comparisons that depend on it have finished.
+-pub fn reveal(c: Choice) -> bool;
++pub fn reveal(c: Choice) -> bool
++    ensures result == (c.value == 1);
+ /// Convert exactly 0 or 1 into a choice.
+-pub fn from_byte(v: u8) -> Option<Choice>;
++pub fn from_byte(v: u8) -> Option<Choice>
++    ensures match result {
++        Some(c) => v <= 1 && c.value == v,
++        None => v > 1,
++    };
++// Fold each pair into a single difference byte, without early return.
++pub spec fn differences(a: Seq<u8>, at: int, b: Seq<u8>, bt: int, n: int) -> u8
++    requires 0 <= n && 0 <= at && 0 <= bt && at + n <= a.len() && bt + n <= b.len()
++    decreases n
++{
++    if n == 0 { 0u8 } else {
++        differences(a, at, b, bt, n - 1) | (a[at + n - 1] ^ b[bt + n - 1])
++    }
++}
++
++pub spec fn equal_bit(x: u8) -> u8 {
++    ((x | (0u8 -% x)) >> 7) ^ 1
++}
++
+ /// Compare two bytes using bitwise arithmetic.
+-pub fn byte_equal(a: u8, b: u8) -> Choice;
++pub fn byte_equal(a: u8, b: u8) -> Choice
++    ensures result.value == equal_bit(a ^ b);
+ /// Compare two byte strings. Differing public lengths yield a false choice.
+-pub fn equal(a: &[u8], b: &[u8]) -> Choice;
++pub fn equal(a: &[u8], b: &[u8]) -> Choice
++    ensures result.value == (if a.len() != b.len() { 0u8 } else {
++        equal_bit(differences(a, 0, b, 0, a.len()))
++    });
+ /// Compare a public number of initialized bytes at each start. An invalid extent is false.
+-pub fn equal_range(a: &[u8], a_start: usize, b: &[u8], b_start: usize, count: usize) -> Choice;
++pub fn equal_range(a: &[u8], a_start: usize, b: &[u8], b_start: usize, count: usize) -> Choice
++    ensures result.value == (if a_start as int + count <= a.len() && b_start as int + count <= b.len() {
++        equal_bit(differences(a, a_start as int, b, b_start as int, count as int))
++    } else { 0u8 });
+ /// Select the second byte when the choice is one, otherwise the first.
+-pub fn select_byte(a: u8, b: u8, c: Choice) -> u8;
++pub fn select_byte(a: u8, b: u8, c: Choice) -> u8
++    ensures result == (a ^ ((0u8 -% c.value) & (a ^ b)));
++
++const YES: Choice = Choice { value: 1 };
++const NO: Choice = Choice { value: 0 };
++
++example reveal(YES) == true;
++example reveal(NO) != true;
++example from_byte(1) == Some(YES);
++example from_byte(2) != Some(NO);
++example byte_equal(255, 255) == YES;
++example byte_equal(255, 127) != YES;
++example equal(b"ab", b"ab") == YES;
++example equal(b"x", b"xx") != YES;
++example equal_range(b"AB", 1, b"BX", 0, 1) == YES;
++example equal_range(b"AB", 2, b"X", 0, 1) != YES;
++example select_byte(17, 29, YES) == 29;
++example select_byte(17, 29, NO) != 29;

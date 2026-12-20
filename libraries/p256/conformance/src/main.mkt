@@ -1,0 +1,400 @@
+// Conformance driver for the p256 package. Reads one command per line on stdin and
+// prints one result line per command. Fields are lower-case hex separated by single
+// spaces; `-` stands for an empty field. compare.py generates the corpus and checks the
+// answers against openssl and the Python model in p256_ref.py.
+//
+//   A key                  public_key_valid                  -> 0 | 1
+//   U key | C key          public_key_uncompressed/compressed -> 0 | 1 hex
+//   J x y                  public_key_from_coordinates       -> 0 | 1 hex
+//   Q d | P d              secret_key_valid | public_key_from_secret
+//   V/L key digest r s     verify_prehashed / _low_s         -> 0 | 1
+//   W key digest sig       verify_prehashed_raw
+//   D key digest der       verify_prehashed_der
+//   M key msg r s          verify_sha256
+//   S d digest k           sign_prehashed                    -> 0 | 1 hex
+//   R d digest | K d digest  sign_prehashed_rfc6979 | rfc6979_nonce
+//   G d msg                sign_sha256
+//   E der | F raw          der_to_raw | raw_to_der
+//   B count key digest r s  time `count` verifications        -> ms
+//   T count d digest       time `count` RFC 6979 signatures   -> ms
+
+use p256::public_key_valid;
+use p256::public_key_uncompressed;
+use p256::public_key_compressed;
+use p256::public_key_from_coordinates;
+use p256::secret_key_valid;
+use p256::public_key_from_secret;
+use p256::verify_prehashed;
+use p256::verify_prehashed_low_s;
+use p256::verify_prehashed_raw;
+use p256::verify_prehashed_der;
+use p256::verify_sha256;
+use p256::sign_prehashed;
+use p256::sign_prehashed_rfc6979;
+use p256::rfc6979_nonce;
+use p256::sign_sha256;
+use p256::der_to_raw;
+use p256::raw_to_der;
+
+const FIELD_MAX: usize = 4096;
+const LINE_MAX: usize = 40000;
+
+fn hex_digit(c: u8) -> u64 {
+    if c >= 48u8 && c <= 57u8 {
+        return (c - 48u8) as u64;
+    }
+    if c >= 97u8 && c <= 102u8 {
+        return (c - 87u8) as u64;
+    }
+    if c >= 65u8 && c <= 70u8 {
+        return (c - 55u8) as u64;
+    }
+    16
+}
+
+fn hex_char(v: u8) -> u8 {
+    if v < 10u8 {
+        return 48u8 + v;
+    }
+    if v < 16u8 {
+        return 87u8 + v;
+    }
+    63u8
+}
+
+/// Reads one line (without the newline) into `line`. Returns its length, or -1 at end of
+/// input before any byte. Over-long lines are truncated (at most 1 MiB is consumed).
+fn read_line(line: &mut [u8; 40000]) -> i64
+    uses io
+{
+    let mut n: usize = 0;
+    let mut any: bool = false;
+    for step in 0usize..1048576usize
+        invariant n <= 40000
+    {
+        let b: Option<u8> = read_byte();
+        match b {
+            None => {
+                break;
+            }
+            Some(c) => {
+                any = true;
+                if c == 10u8 {
+                    break;
+                }
+                if n < LINE_MAX {
+                    line[n] = c;
+                    n = n + 1;
+                }
+            }
+        }
+    }
+    if !any {
+        return -1;
+    }
+    n as i64
+}
+
+/// Decodes the hex field number `index` (0 is the command letter) of line[0..n] into
+/// `out`. Returns the byte count, or -1 when the field is missing or malformed.
+fn field(line: &[u8; 40000], n: usize, index: usize, out: &mut [u8; 4096]) -> i64
+    requires n <= 40000
+{
+    let mut pos: usize = 0;
+    let mut k: usize = 0;
+    while k < index && pos < n
+        invariant pos <= n
+        decreases n - pos
+    {
+        if line[pos] == 32u8 {
+            k = k + 1;
+        }
+        pos = pos + 1;
+    }
+    if k < index {
+        return -1;
+    }
+    let start: usize = pos;
+    while pos < n && line[pos] != 32u8
+        invariant start <= pos && pos <= n
+        decreases n - pos
+    {
+        pos = pos + 1;
+    }
+    let len: usize = pos - start;
+    if len == 1 && line[start] == 45u8 {
+        return 0;
+    }
+    if len % 2 != 0 || len / 2 > FIELD_MAX {
+        return -1;
+    }
+    let count: usize = len / 2;
+    for i in 0usize..count {
+        let hi: u64 = hex_digit(line[start + 2 * i]);
+        let lo: u64 = hex_digit(line[start + 2 * i + 1]);
+        if hi > 15 || lo > 15 {
+            return -1;
+        }
+        out[i] = (hi * 16 + lo) as u8;
+    }
+    count as i64
+}
+
+fn fixed32(src: &[u8; 4096], len: i64, out: &mut [u8; 32]) -> bool {
+    if len != 32 {
+        return false;
+    }
+    for i in 0usize..32usize {
+        out[i] = src[i];
+    }
+    true
+}
+
+fn fixed64(src: &[u8; 4096], len: i64, out: &mut [u8; 64]) -> bool {
+    if len != 64 {
+        return false;
+    }
+    for i in 0usize..64usize {
+        out[i] = src[i];
+    }
+    true
+}
+
+fn print_hex(b: &[u8], n: usize)
+    uses io
+    requires n <= b.len()
+{
+    let mut text: [u8; 8192] = [0u8; 8192];
+    let mut k: usize = 0;
+    for i in 0usize..n
+        invariant k <= 8192
+    {
+        if k + 2 <= 8192 {
+            text[k] = hex_char(b[i] >> 4);
+            text[k + 1] = hex_char(b[i] & 15u8);
+            k = k + 2;
+        }
+    }
+    print_bytes(&text[0..k]);
+}
+
+fn print_flag(ok: bool)
+    uses io
+{
+    if ok {
+        print_str("1");
+    } else {
+        print_str("0");
+    }
+}
+
+fn print_flag_hex(ok: bool, b: &[u8])
+    uses io
+{
+    if ok {
+        print_str("1 ");
+        print_hex(&b, b.len());
+    } else {
+        print_str("0");
+    }
+}
+
+fn len_of(v: i64) -> usize
+    ensures result <= 4096
+{
+    if v < 0 || v > 4096 {
+        return 0;
+    }
+    v as usize
+}
+
+fn handle(line: &[u8; 40000], n: usize)
+    uses io, time
+    requires n <= 40000
+{
+    if n == 0 {
+        return;
+    }
+    let op: u8 = line[0];
+    let mut a: [u8; 4096] = [0u8; 4096];
+    let mut b: [u8; 4096] = [0u8; 4096];
+    let mut c: [u8; 4096] = [0u8; 4096];
+    let mut d: [u8; 4096] = [0u8; 4096];
+    let mut e: [u8; 4096] = [0u8; 4096];
+    let la: i64 = field(&line, n, 1, &mut a);
+    let lb: i64 = field(&line, n, 2, &mut b);
+    let lc: i64 = field(&line, n, 3, &mut c);
+    let ld: i64 = field(&line, n, 4, &mut d);
+    let le: i64 = field(&line, n, 5, &mut e);
+    let ka: usize = len_of(la);
+    let kb: usize = len_of(lb);
+    let kc: usize = len_of(lc);
+    let mut x32: [u8; 32] = [0u8; 32];
+    let mut y32: [u8; 32] = [0u8; 32];
+    let mut z32: [u8; 32] = [0u8; 32];
+    if op == 65u8 {
+        // A key
+        print_flag(la >= 0 && public_key_valid(&a[0..ka]));
+    } else if op == 85u8 {
+        // U key
+        let mut out: [u8; 65] = [0u8; 65];
+        let ok: bool = public_key_uncompressed(&a[0..ka], &mut out);
+        print_flag_hex(ok && la >= 0, &out);
+    } else if op == 67u8 {
+        // C key
+        let mut out: [u8; 33] = [0u8; 33];
+        let ok: bool = public_key_compressed(&a[0..ka], &mut out);
+        print_flag_hex(ok && la >= 0, &out);
+    } else if op == 74u8 {
+        // J x y
+        let mut out: [u8; 65] = [0u8; 65];
+        let fx: bool = fixed32(&a, la, &mut x32);
+        let fy: bool = fixed32(&b, lb, &mut y32);
+        let ok: bool = public_key_from_coordinates(&x32, &y32, &mut out);
+        print_flag_hex(fx && fy && ok, &out);
+    } else if op == 81u8 {
+        // Q d
+        let fd: bool = fixed32(&a, la, &mut x32);
+        print_flag(fd && secret_key_valid(&x32));
+    } else if op == 80u8 {
+        // P d
+        let mut out: [u8; 65] = [0u8; 65];
+        let fd: bool = fixed32(&a, la, &mut x32);
+        let ok: bool = public_key_from_secret(&x32, &mut out);
+        print_flag_hex(fd && ok, &out);
+    } else if op == 86u8 || op == 76u8 {
+        // V/L key digest r s
+        let fh: bool = fixed32(&b, lb, &mut x32);
+        let fr: bool = fixed32(&c, lc, &mut y32);
+        let fs: bool = fixed32(&d, ld, &mut z32);
+        let ok: bool = if op == 86u8 {
+            verify_prehashed(&a[0..ka], &x32, &y32, &z32)
+        } else {
+            verify_prehashed_low_s(&a[0..ka], &x32, &y32, &z32)
+        };
+        print_flag(la >= 0 && fh && fr && fs && ok);
+    } else if op == 87u8 {
+        // W key digest sig
+        let fh: bool = fixed32(&b, lb, &mut x32);
+        print_flag(la >= 0 && lc >= 0 && fh && verify_prehashed_raw(&a[0..ka], &x32, &c[0..kc]));
+    } else if op == 68u8 {
+        // D key digest der
+        let fh: bool = fixed32(&b, lb, &mut x32);
+        print_flag(la >= 0 && lc >= 0 && fh && verify_prehashed_der(&a[0..ka], &x32, &c[0..kc]));
+    } else if op == 77u8 {
+        // M key msg r s
+        let fr: bool = fixed32(&c, lc, &mut y32);
+        let fs: bool = fixed32(&d, ld, &mut z32);
+        print_flag(la >= 0 && lb >= 0 && fr && fs && verify_sha256(&a[0..ka], &b[0..kb], &y32, &z32));
+    } else if op == 83u8 {
+        // S d digest k
+        let mut out: [u8; 64] = [0u8; 64];
+        let fd: bool = fixed32(&a, la, &mut x32);
+        let fh: bool = fixed32(&b, lb, &mut y32);
+        let fk: bool = fixed32(&c, lc, &mut z32);
+        let ok: bool = sign_prehashed(&x32, &y32, &z32, &mut out);
+        print_flag_hex(fd && fh && fk && ok, &out);
+    } else if op == 82u8 {
+        // R d digest
+        let mut out: [u8; 64] = [0u8; 64];
+        let fd: bool = fixed32(&a, la, &mut x32);
+        let fh: bool = fixed32(&b, lb, &mut y32);
+        let ok: bool = sign_prehashed_rfc6979(&x32, &y32, &mut out);
+        print_flag_hex(fd && fh && ok, &out);
+    } else if op == 75u8 {
+        // K d digest
+        let mut out: [u8; 32] = [0u8; 32];
+        let fd: bool = fixed32(&a, la, &mut x32);
+        let fh: bool = fixed32(&b, lb, &mut y32);
+        let ok: bool = rfc6979_nonce(&x32, &y32, &mut out);
+        print_flag_hex(fd && fh && ok, &out);
+    } else if op == 71u8 {
+        // G d msg
+        let mut out: [u8; 64] = [0u8; 64];
+        let fd: bool = fixed32(&a, la, &mut x32);
+        let ok: bool = sign_sha256(&x32, &b[0..kb], &mut out);
+        print_flag_hex(fd && lb >= 0 && ok, &out);
+    } else if op == 69u8 {
+        // E der
+        let mut out: [u8; 64] = [0u8; 64];
+        let ok: bool = der_to_raw(&a[0..ka], &mut out);
+        print_flag_hex(la >= 0 && ok, &out);
+    } else if op == 70u8 {
+        // F raw
+        let mut raw: [u8; 64] = [0u8; 64];
+        let mut out: [u8; 72] = [0u8; 72];
+        let fr: bool = fixed64(&a, la, &mut raw);
+        if fr {
+            let used: usize = raw_to_der(&raw, &mut out);
+            print_str("1 ");
+            print_hex(&out, used);
+        } else {
+            print_str("0");
+        }
+    } else if op == 66u8 {
+        // B count key digest r s
+        let fh: bool = fixed32(&c, lc, &mut x32);
+        let fr: bool = fixed32(&d, ld, &mut y32);
+        let fs: bool = fixed32(&e, le, &mut z32);
+        let count: u64 = if la == 4 { ((a[0] as u64) << 24) | ((a[1] as u64) << 16) | ((a[2] as u64) << 8) | (a[3] as u64) } else { 0 };
+        let mut hits: u64 = 0;
+        let start: i64 = os_steady_ms();
+        let mut i: u64 = 0;
+        while i < count
+            invariant hits <= i
+            decreases count - i
+        {
+            if verify_prehashed(&b[0..kb], &x32, &y32, &z32) {
+                hits = hits + 1;
+            }
+            i = i + 1;
+        }
+        let stop: i64 = os_steady_ms();
+        let elapsed: i64 = if start >= 0 && stop >= start && fh && fr && fs { stop - start } else { -1 };
+        print_int(elapsed);
+        print_str(" ");
+        print_uint(hits);
+    } else if op == 84u8 {
+        // T count d digest
+        let fd: bool = fixed32(&b, lb, &mut x32);
+        let fh: bool = fixed32(&c, lc, &mut y32);
+        let count: u64 = if la == 4 { ((a[0] as u64) << 24) | ((a[1] as u64) << 16) | ((a[2] as u64) << 8) | (a[3] as u64) } else { 0 };
+        let mut hits: u64 = 0;
+        let mut out: [u8; 64] = [0u8; 64];
+        let start: i64 = os_steady_ms();
+        let mut i: u64 = 0;
+        while i < count
+            invariant hits <= i
+            decreases count - i
+        {
+            let ok: bool = sign_prehashed_rfc6979(&x32, &y32, &mut out);
+            if ok {
+                hits = hits + 1;
+            }
+            i = i + 1;
+        }
+        let stop: i64 = os_steady_ms();
+        let elapsed: i64 = if start >= 0 && stop >= start && fd && fh { stop - start } else { -1 };
+        print_int(elapsed);
+        print_str(" ");
+        print_uint(hits);
+    } else {
+        print_str("?");
+    }
+    println();
+}
+
+fn main()
+    uses io, time
+{
+    let mut line: [u8; 40000] = [0u8; 40000];
+    for line_no in 0usize..100000000usize {
+        let n: i64 = read_line(&mut line);
+        if n < 0 {
+            break;
+        }
+        if n <= 40000 {
+            handle(&line, n as usize);
+        }
+    }
+}

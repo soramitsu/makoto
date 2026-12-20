@@ -1,0 +1,96 @@
+use kg_bytes::zero_at;
+
+pub fn cmp_be32(s: &[u8], at: usize, c: &[u8; 32]) -> i8 {
+    if at > s.len() {
+        return -2;
+    }
+    if s.len() - at < 32 {
+        return -2;
+    }
+    let n: usize = 32;
+    for i in 0..n
+        invariant n == 32 && at as int + 32 <= s.len() as int
+        invariant forall |k in 0..i| s[at + k] == c[k]
+    {
+        if s[at + i] < c[i] {
+            return -1;
+        }
+        if s[at + i] > c[i] {
+            return 1;
+        }
+    }
+    0
+}
+
+pub fn scalar_in_range(s: &[u8], at: usize) -> bool {
+    let order: [u8; 32] = ORDER;
+    let c: i8 = cmp_be32(&s, at, &order);
+    if c != -1 {
+        return false;
+    }
+    let z: bool = zero_at(&s, at, 32);
+    !z
+}
+
+pub fn signature_canonical(s: &[u8], at: usize) -> bool {
+    if at > s.len() {
+        return false;
+    }
+    if s.len() - at < 64 {
+        return false;
+    }
+    let r_ok: bool = scalar_in_range(&s, at);
+    if !r_ok {
+        return false;
+    }
+    let s_ok: bool = scalar_in_range(&s, at + 32);
+    if !s_ok {
+        return false;
+    }
+    let half: [u8; 32] = HALF_ORDER;
+    let c: i8 = cmp_be32(&s, at + 32, &half);
+    if c == 1 || c == -2 {
+        return false;
+    }
+    if s[at + 32] > 127 {
+        return false;
+    }
+    true
+}
+
+pub fn public_key_canonical(s: &[u8], at: usize) -> bool {
+    if at > s.len() {
+        return false;
+    }
+    if s.len() - at < 65 {
+        return false;
+    }
+    if s[at] != 4 {
+        return false;
+    }
+    p256::public_key_valid(&s[at..at + 65])
+}
+
+pub fn field_canonical(s: &[u8], at: usize) -> bool {
+    if at > s.len() {
+        return false;
+    }
+    if s.len() - at < 32 {
+        return false;
+    }
+    let modulus: [u8; 32] = FIELD_MODULUS;
+    let mut i: usize = 32;
+    while i > 0
+        invariant i <= 32 && at as int + 32 <= s.len() as int
+        decreases i
+    {
+        i -= 1;
+        if s[at + i] < modulus[i] {
+            return true;
+        }
+        if s[at + i] > modulus[i] {
+            return false;
+        }
+    }
+    false
+}

@@ -1,0 +1,1291 @@
+// Executable parsers over bytes. Each function below does one of chrono's
+// steps and states, in its contract, the spec function of the same step, so
+// the kind a parser returns is decided step by step in chrono's order.
+// Positions only move forward; every scan stays inside the input.
+
+use chrono_civil::days_from_civil;
+use chrono_time::from_local;
+use chrono_time::Fields;
+
+/// A date-time outcome: chrono's kind (0 when parsed) and the instant.
+#[derive(Copy)]
+struct Out {
+    kind: u8,
+    secs: i64,
+    nanos: u32,
+    offset_minutes: i32,
+}
+
+spec fn out_ok(r: Out) -> bool {
+    r.kind <= 7
+        && (r.kind == 0 ==> valid_instant(r.secs as int, r.nanos as int)
+            && valid_offset(r.offset_minutes as int))
+        && (r.kind != 0 ==> r.secs == 0 && r.nanos == 0 && r.offset_minutes == 0)
+}
+
+fn fail(k: u8) -> Out
+    requires 1 <= k && k <= 7
+    ensures result.kind == k && out_ok(result)
+{
+    Out { kind: k, secs: 0, nanos: 0, offset_minutes: 0 }
+}
+
+/// A date outcome.
+#[derive(Copy)]
+struct DOut {
+    kind: u8,
+    year: i64,
+    month: u8,
+    day: u8,
+}
+
+spec fn dout_ok(r: DOut) -> bool {
+    r.kind <= 7
+        && (r.kind == 0 ==> valid_date(r.year as int, r.month as int, r.day as int)
+            && DATE_YEAR_MIN <= r.year && r.year <= DATE_YEAR_MAX)
+        && (r.kind != 0 ==> r.year == 0 && r.month == 0 && r.day == 0)
+}
+
+fn dfail(k: u8) -> DOut
+    requires 1 <= k && k <= 7
+    ensures result.kind == k && dout_ok(result)
+{
+    DOut { kind: k, year: 0, month: 0, day: 0 }
+}
+
+fn is_digit(b: u8) -> bool
+    ensures result == (48 <= b && b <= 57)
+{
+    48 <= b && b <= 57
+}
+
+/// Whitespace of one, two or three bytes at i.
+fn ws1_ok(s: &[u8], i: usize) -> bool
+    requires i <= s.len()
+    ensures result == ws1(s@, i as int)
+{
+    i < s.len() && ((9 <= s[i] && s[i] <= 13) || s[i] == 32)
+}
+
+fn ws2_ok(s: &[u8], i: usize) -> bool
+    requires i <= s.len()
+    ensures result == ws2(s@, i as int)
+    ensures result ==> i + 2 <= s.len()
+{
+    s.len() - i >= 2 && s[i] == 194 && (s[i + 1] == 133 || s[i + 1] == 160)
+}
+
+fn ws3_ok(s: &[u8], i: usize) -> bool
+    requires i <= s.len()
+    ensures result == ws3(s@, i as int)
+    ensures result ==> i + 3 <= s.len()
+{
+    if s.len() - i < 3 {
+        return false;
+    }
+    let b = s[i];
+    let c = s[i + 1];
+    let d = s[i + 2];
+    (b == 225 && c == 154 && d == 128)
+        || (b == 226 && c == 128 && ((128 <= d && d <= 138) || d == 168 || d == 169 || d == 175))
+        || (b == 226 && c == 129 && d == 159)
+        || (b == 227 && c == 128 && d == 128)
+}
+
+/// `str::trim_start`: skip Unicode whitespace from i.
+fn skip_ws(s: &[u8], i: usize) -> usize
+    requires i <= s.len()
+    ensures result as int == ws_end(s@, i as int)
+    ensures i <= result && result <= s.len()
+{
+    let mut j = i;
+    while j < s.len()
+        invariant i <= j && j <= s.len()
+        invariant ws_to(s@, j as int, s.len() as int) == ws_to(s@, i as int, s.len() as int)
+        decreases s.len() - j
+    {
+        if ws1_ok(&s, j) {
+            j += 1;
+        } else if ws2_ok(&s, j) {
+            j += 2;
+        } else if ws3_ok(&s, j) {
+            j += 3;
+        } else {
+            return j;
+        }
+    }
+    j
+}
+
+/// `trim_start_matches(|c| c == ':' || c.is_whitespace())`.
+fn skip_colon_ws(s: &[u8], i: usize) -> usize
+    requires i <= s.len()
+    ensures result as int == cws_end(s@, i as int)
+    ensures i <= result && result <= s.len()
+{
+    let mut j = i;
+    while j < s.len()
+        invariant i <= j && j <= s.len()
+        invariant cws_to(s@, j as int, s.len() as int) == cws_to(s@, i as int, s.len() as int)
+        decreases s.len() - j
+    {
+        if s[j] == 58 || ws1_ok(&s, j) {
+            j += 1;
+        } else if ws2_ok(&s, j) {
+            j += 2;
+        } else if ws3_ok(&s, j) {
+            j += 3;
+        } else {
+            return j;
+        }
+    }
+    j
+}
+
+/// A scanned item: chrono's kind (0 when read), the position after it and
+/// its value.
+#[derive(Copy)]
+struct Num {
+    kind: u8,
+    end: usize,
+    value: u64,
+}
+
+/// `scan::number(&s[a..], 1, w)` for w up to 4.
+fn number(s: &[u8], a: usize, w: usize) -> Num
+    requires a <= s.len() && 1 <= w && w <= 4
+    ensures result.kind as int == num_kind(s@, a as int)
+    ensures result.kind == 0 ==> result.end as int == num_end(s@, a as int, w as int)
+        && result.value as int == dec(s@, a as int, result.end as int)
+        && result.end <= s.len() && result.value <= 9999 && (w <= 2 ==> result.value <= 99)
+{
+    let n = s.len();
+    if a >= n {
+        return Num { kind: 5, end: a, value: 0 };
+    }
+    if !is_digit(s[a]) {
+        return Num { kind: 4, end: a, value: 0 };
+    }
+    let mut lim = n;
+    if n - a > w {
+        lim = a + w;
+    }
+    let mut j = a;
+    let mut v: u64 = 0;
+    while j < lim && is_digit(s[j])
+        invariant a <= j && j <= lim && lim <= n && n == s.len()
+        invariant lim as int == num_lim(s@, a as int, w as int)
+        invariant lim - a <= w
+        invariant run_end(s@, j as int, lim as int) == run_end(s@, a as int, lim as int)
+        invariant v as int == dec(s@, a as int, j as int)
+        invariant j - a == 0 ==> v == 0
+        invariant j - a <= 1 ==> v <= 9
+        invariant j - a <= 2 ==> v <= 99
+        invariant j - a <= 3 ==> v <= 999
+        invariant v <= 9999
+        decreases lim - j
+    {
+        v = v * 10 + (s[j] - 48) as u64;
+        j += 1;
+    }
+    Num { kind: 0, end: j, value: v }
+}
+
+/// `scan::number(&s[b..], 1, usize::MAX)` (the digits after a year's sign).
+fn unbounded(s: &[u8], b: usize) -> Num
+    requires b <= s.len()
+    ensures result.kind as int == unb_kind(s@, b as int)
+    ensures result.kind == 0 ==> result.end as int == run_end(s@, b as int, s.len() as int)
+        && result.value as int == dec(s@, b as int, result.end as int)
+        && result.end <= s.len() && result.value <= 9223372036854775807
+{
+    let n = s.len();
+    if b >= n {
+        return Num { kind: 5, end: b, value: 0 };
+    }
+    if !is_digit(s[b]) {
+        return Num { kind: 4, end: b, value: 0 };
+    }
+    let mut j = b;
+    let mut v: u64 = 0;
+    let mut over = false;
+    while j < n && is_digit(s[j])
+        invariant b <= j && j <= n && n == s.len()
+        invariant run_end(s@, j as int, n as int) == run_end(s@, b as int, n as int)
+        invariant !over ==> v as int == dec(s@, b as int, j as int) && v <= 9223372036854775807
+        invariant over ==> dec(s@, b as int, j as int) > 9223372036854775807
+        decreases n - j
+    {
+        let d = (s[j] - 48) as u64;
+        if !over {
+            if v > 922337203685477580 || (v == 922337203685477580 && d > 7) {
+                over = true;
+            } else {
+                v = v * 10 + d;
+            }
+        }
+        j += 1;
+    }
+    if over {
+        return Num { kind: 1, end: b, value: 0 };
+    }
+    Num { kind: 0, end: j, value: v }
+}
+
+/// A year item: kind, end and value.
+#[derive(Copy)]
+struct Yr {
+    kind: u8,
+    end: usize,
+    value: i64,
+}
+
+/// The signed year form at t: `-` or `+`, then `scan::number(.., 1,
+/// usize::MAX)`, then the i32 range of `Parsed::set_year`.
+fn signed_year(s: &[u8], t: usize) -> Yr
+    requires t < s.len() && (s[t] == 45 || s[t] == 43)
+    ensures result.kind as int == ys_kind(s@, t as int)
+    ensures result.kind <= 7
+    ensures result.kind == 0 ==> result.end as int == run_end(s@, t as int + 1, s.len() as int)
+        && result.value as int == ys_val(s@, t as int) && result.end <= s.len()
+        && -2147483648 <= result.value && result.value <= 2147483647
+{
+    let u = unbounded(&s, t + 1);
+    if u.kind != 0 {
+        return Yr { kind: u.kind, end: t, value: 0 };
+    }
+    assert u.value as int == ys_mag(s@, t as int);
+    if s[t] == 45 {
+        if u.value > 2147483648 {
+            return Yr { kind: 1, end: t, value: 0 };
+        }
+        return Yr { kind: 0, end: u.end, value: 0 - (u.value as i64) };
+    }
+    if u.value > 2147483647 {
+        return Yr { kind: 1, end: t, value: 0 };
+    }
+    Yr { kind: 0, end: u.end, value: u.value as i64 }
+}
+
+/// `Numeric::Year` with `Parsed::set_year` at t (whitespace skipped).
+fn year_item(s: &[u8], t: usize) -> Yr
+    requires t <= s.len()
+    ensures result.kind as int == year_kind(s@, t as int)
+    ensures result.kind <= 7
+    ensures result.kind == 0 ==> result.end as int == year_end(s@, t as int)
+        && result.value as int == year_val(s@, t as int) && result.end <= s.len()
+        && -2147483648 <= result.value && result.value <= 2147483647
+{
+    if t < s.len() && (s[t] == 45 || s[t] == 43) {
+        return signed_year(&s, t);
+    }
+    let num = number(&s, t, 4);
+    if num.kind != 0 {
+        return Yr { kind: num.kind, end: t, value: 0 };
+    }
+    Yr { kind: 0, end: num.end, value: num.value as i64 }
+}
+
+/// A separator and the two-digit field after it, range lo..=hi.
+fn sep_field(s: &[u8], p: usize, sp: bool, c: u8, lo: u64, hi: u64) -> Num
+    requires p <= s.len() && lo <= hi && hi <= 99
+    ensures result.kind as int == sf_kind(s@, p as int, sp, c as int, lo as int, hi as int)
+    ensures result.kind <= 7
+    ensures result.kind == 0 ==> result.end as int == sf_end(s@, p as int, sp)
+        && result.value as int == sf_val(s@, p as int, sp)
+        && lo <= result.value && result.value <= hi && result.end <= s.len()
+{
+    let mut q = p;
+    if sp {
+        q = skip_ws(&s, p);
+    }
+    if q >= s.len() {
+        return Num { kind: 5, end: p, value: 0 };
+    }
+    let b = s[q];
+    let mut ok = b == c;
+    if c == 84 {
+        ok = b == 84 || b == 116 || b == 32;
+    }
+    if !ok {
+        return Num { kind: 4, end: p, value: 0 };
+    }
+    let t = skip_ws(&s, q + 1);
+    let num = number(&s, t, 2);
+    if num.kind != 0 {
+        return Num { kind: num.kind, end: p, value: 0 };
+    }
+    if num.value < lo || num.value > hi {
+        return Num { kind: 1, end: p, value: 0 };
+    }
+    num
+}
+
+/// v * 10^(9 - k), the value of k fraction digits in nanoseconds.
+fn scale_frac(v: u64, k: usize) -> u64
+    requires v <= 999999999
+    ensures result <= 99999999900000000
+{
+    if k == 1 {
+        return v * 100000000;
+    }
+    if k == 2 {
+        return v * 10000000;
+    }
+    if k == 3 {
+        return v * 1000000;
+    }
+    if k == 4 {
+        return v * 100000;
+    }
+    if k == 5 {
+        return v * 10000;
+    }
+    if k == 6 {
+        return v * 1000;
+    }
+    if k == 7 {
+        return v * 100;
+    }
+    if k == 8 {
+        return v * 10;
+    }
+    v
+}
+
+/// `Fixed::Nanosecond` at p: nothing unless a `.`; then `scan::nanosecond`:
+/// at least one digit, the first nine scaled to nanoseconds, later digits
+/// skipped.
+fn frac_item(s: &[u8], p: usize) -> Num
+    requires p <= s.len()
+    ensures result.kind as int == frac_kind(s@, p as int)
+    ensures result.kind <= 7
+    ensures result.kind == 0 ==> result.end as int == frac_end(s@, p as int)
+        && result.end <= s.len() && result.value < 1000000000
+{
+    let n = s.len();
+    if p >= n || s[p] != 46 {
+        return Num { kind: 0, end: p, value: 0 };
+    }
+    let q = p + 1;
+    if q >= n {
+        return Num { kind: 5, end: p, value: 0 };
+    }
+    if !is_digit(s[q]) {
+        return Num { kind: 4, end: p, value: 0 };
+    }
+    let mut j = q;
+    let mut v: u64 = 0;
+    let mut k: usize = 0;
+    while j < n && is_digit(s[j])
+        invariant q <= j && j <= n && n == s.len()
+        invariant run_end(s@, j as int, n as int) == run_end(s@, q as int, n as int)
+        invariant v <= 999999999 && k <= 9
+        decreases n - j
+    {
+        if k < 9 {
+            // Nine digits stay below 10^9; the cap is never reached.
+            if v < 100000000 {
+                v = v * 10 + (s[j] - 48) as u64;
+            } else {
+                v = 999999999;
+            }
+            k += 1;
+        }
+        j += 1;
+    }
+    let mut value = scale_frac(v, k);
+    if value > 999999999 {
+        // Unreachable: k digits are below 10^k, scaled below 10^9.
+        value = 999999999;
+    }
+    Num { kind: 0, end: j, value: value }
+}
+
+/// A scanned offset: kind, end and minutes east (hours may reach 99 here;
+/// the caller applies `FixedOffset::east_opt`).
+#[derive(Copy)]
+struct Off {
+    kind: u8,
+    end: usize,
+    minutes: i64,
+}
+
+/// Width of the offset sign at p: 1 for + or -, 3 for U+2212, 0 otherwise.
+fn sign_width(s: &[u8], p: usize) -> usize
+    requires p <= s.len()
+    ensures result as int == sign_w(s@, p as int)
+    ensures result > 0 ==> p + result <= s.len()
+{
+    let n = s.len();
+    if p >= n {
+        return 0;
+    }
+    if s[p] == 43 || s[p] == 45 {
+        return 1;
+    }
+    if n - p >= 3 && s[p] == 226 && s[p + 1] == 136 && s[p + 2] == 146 {
+        return 3;
+    }
+    0
+}
+
+/// The sign and the hour digits of an offset at p.
+fn off_head(s: &[u8], p: usize) -> u8
+    requires p <= s.len()
+    ensures result as int == off_head_kind(s@, p as int)
+    ensures result <= 7
+    ensures result == 0 ==> sign_w(s@, p as int) > 0 && p + sign_w(s@, p as int) + 2 <= s.len()
+{
+    let n = s.len();
+    if p >= n {
+        return 5;
+    }
+    let w = sign_width(&s, p);
+    if w == 0 {
+        return 4;
+    }
+    if n - (p + w) < 2 {
+        return 5;
+    }
+    if !is_digit(s[p + w]) || !is_digit(s[p + w + 1]) {
+        return 4;
+    }
+    0
+}
+
+/// The minute digits at m of an offset whose sign and hours at p were read.
+fn off_tail(s: &[u8], p: usize, m: usize) -> Off
+    requires p < s.len() && m <= s.len()
+    requires !is_zulu(s@, p as int) && off_head_kind(s@, p as int) == 0
+    ensures result.kind as int == off_min_kind(s@, m as int)
+    ensures result.kind <= 7
+    ensures result.kind == 0 ==> result.end as int == m + 2 && result.end <= s.len()
+        && result.minutes as int == off_val(s@, p as int, m as int)
+    ensures -5999 <= result.minutes && result.minutes <= 5999
+{
+    let n = s.len();
+    if n - m < 2 {
+        return Off { kind: 5, end: p, minutes: 0 };
+    }
+    let a = s[m];
+    let b = s[m + 1];
+    if 48 <= a && a <= 53 && is_digit(b) {
+        let h = p + sign_width(&s, p);
+        let total = (((s[h] - 48) as i64) * 10 + ((s[h + 1] - 48) as i64)) * 60
+            + ((a - 48) as i64) * 10 + ((b - 48) as i64);
+        if s[p] == 43 {
+            return Off { kind: 0, end: m + 2, minutes: total };
+        }
+        return Off { kind: 0, end: m + 2, minutes: 0 - total };
+    }
+    if 54 <= a && a <= 57 && is_digit(b) {
+        return Off { kind: 1, end: p, minutes: 0 };
+    }
+    Off { kind: 4, end: p, minutes: 0 }
+}
+
+/// `scan::timezone_offset(s, |s| scan::char(s, b':'), true, false, true)`.
+fn offset_strict(s: &[u8], p: usize) -> Off
+    requires p <= s.len()
+    ensures result.kind as int == off_kind_s(s@, p as int)
+    ensures result.kind <= 7
+    ensures result.kind == 0 ==> result.end as int == off_end(s@, p as int, min_s(s@, p as int))
+        && result.end <= s.len() && result.minutes as int == off_val(s@, p as int, min_s(s@, p as int))
+    ensures -5999 <= result.minutes && result.minutes <= 5999
+{
+    let n = s.len();
+    if p < n && (s[p] == 90 || s[p] == 122) {
+        return Off { kind: 0, end: p + 1, minutes: 0 };
+    }
+    let hk = off_head(&s, p);
+    if hk != 0 {
+        return Off { kind: hk, end: p, minutes: 0 };
+    }
+    let h = p + sign_width(&s, p);
+    if h + 2 >= n {
+        return Off { kind: 5, end: p, minutes: 0 };
+    }
+    if s[h + 2] != 58 {
+        return Off { kind: 4, end: p, minutes: 0 };
+    }
+    assert (h + 3) as int == min_s(s@, p as int);
+    off_tail(&s, p, h + 3)
+}
+
+/// `scan::timezone_offset(s, scan::colon_or_space, true, false, true)`.
+fn offset_relaxed(s: &[u8], p: usize) -> Off
+    requires p <= s.len()
+    ensures result.kind as int == off_kind_r(s@, p as int)
+    ensures result.kind <= 7
+    ensures result.kind == 0 ==> result.end as int == off_end(s@, p as int, min_r(s@, p as int))
+        && result.end <= s.len() && result.minutes as int == off_val(s@, p as int, min_r(s@, p as int))
+    ensures -5999 <= result.minutes && result.minutes <= 5999
+{
+    let n = s.len();
+    if p < n && (s[p] == 90 || s[p] == 122) {
+        return Off { kind: 0, end: p + 1, minutes: 0 };
+    }
+    let hk = off_head(&s, p);
+    if hk != 0 {
+        return Off { kind: hk, end: p, minutes: 0 };
+    }
+    let h = p + sign_width(&s, p);
+    let m = skip_colon_ws(&s, h + 2);
+    off_tail(&s, p, m)
+}
+
+/// The two-digit field at k, whose bytes are digits.
+fn d2_of(s: &[u8], k: usize) -> u8
+    requires k + 1 < s.len() && is_dig(s[k] as int) && is_dig(s[k + 1] as int)
+    ensures result as int == d2(s@, k as int) && result <= 99
+{
+    (s[k] - 48) * 10 + (s[k + 1] - 48)
+}
+
+fn head_a_ok(s: &[u8]) -> bool
+    requires s.len() >= 19
+    ensures result == head_a(s@)
+{
+    48 <= s[0] && s[0] <= 57 && 48 <= s[1] && s[1] <= 57 && 48 <= s[2] && s[2] <= 57
+        && 48 <= s[3] && s[3] <= 57 && s[4] == 45
+}
+
+fn head_b_ok(s: &[u8]) -> bool
+    requires s.len() >= 19
+    ensures result == head_b(s@)
+{
+    48 <= s[5] && s[5] <= 57 && 48 <= s[6] && s[6] <= 57 && s[7] == 45 && 48 <= s[8]
+        && s[8] <= 57 && 48 <= s[9] && s[9] <= 57
+}
+
+fn head_c_ok(s: &[u8]) -> bool
+    requires s.len() >= 19
+    ensures result == head_c(s@)
+{
+    (s[10] == 84 || s[10] == 116 || s[10] == 32) && 48 <= s[11] && s[11] <= 57 && 48 <= s[12]
+        && s[12] <= 57 && s[13] == 58
+}
+
+fn head_d_ok(s: &[u8]) -> bool
+    requires s.len() >= 19
+    ensures result == head_d(s@)
+{
+    48 <= s[14] && s[14] <= 57 && 48 <= s[15] && s[15] <= 57 && s[16] == 58 && 48 <= s[17]
+        && s[17] <= 57 && 48 <= s[18] && s[18] <= 57
+}
+
+/// `NaiveDate::from_ymd_opt(y, mo, da)` is a date.
+fn date_valid(y: i64, mo: u8, da: u8) -> bool
+    ensures result == date_ok(y as int, mo as int, da as int)
+{
+    if y < DATE_YEAR_MIN || y > DATE_YEAR_MAX {
+        return false;
+    }
+    match days_from_civil(y, mo, da) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+/// The instant of a valid local time at offset o; impossible when chrono
+/// has none.
+fn instant_at(y: i64, mo: u8, da: u8, hh: u8, mi: u8, se: u8, nano: u64, o: i64) -> Out
+    requires date_ok(y as int, mo as int, da as int) && hh <= 23 && mi <= 59 && se <= 60
+    requires nano < 1000000000 && -1439 <= o && o <= 1439
+    ensures out_ok(result)
+    ensures result.kind as int == inst_kind(y as int, mo as int, da as int, hh as int, mi as int,
+        se as int, o as int)
+    ensures result.kind == 0 ==> result.secs as int == utc_secs(y as int, mo as int, da as int,
+            hh as int, mi as int, sec59(se as int), o as int)
+        && result.offset_minutes as int == o as int && (se == 60) == (result.nanos >= 1000000000)
+{
+    let mut second = se;
+    let mut nn = nano;
+    if se == 60 {
+        second = 59;
+        nn = nano + 1000000000;
+    }
+    assert second as int == sec59(se as int);
+    let f = Fields { year: y, month: mo, day: da, hour: hh, minute: mi, second: second, nanos: nn as u32 };
+    match from_local(f, o as i32) {
+        Some(d) => Out { kind: 0, secs: d.secs, nanos: d.nanos, offset_minutes: o as i32 },
+        None => fail(2),
+    }
+}
+
+/// The date of a strict head: `NaiveDate::from_ymd_opt` of its digits.
+fn strict_date_ok(s: &[u8]) -> bool
+    requires head_a(s@) && head_b(s@)
+    ensures result == valid_date(d4(s@, 0), d2(s@, 5), d2(s@, 8))
+{
+    let year = (d2_of(&s, 0) as i64) * 100 + (d2_of(&s, 2) as i64);
+    let month = d2_of(&s, 5);
+    let day = d2_of(&s, 8);
+    date_valid(year, month, day)
+}
+
+/// The instant of a strict head at offset o with `frac` nanoseconds.
+fn s_inst(s: &[u8], frac: u64, o: i64) -> Out
+    requires strict_head(s@) && valid_date(d4(s@, 0), d2(s@, 5), d2(s@, 8))
+    requires d2(s@, 11) <= 23 && d2(s@, 14) <= 59 && d2(s@, 17) <= 60
+    requires frac < 1000000000 && -1439 <= o && o <= 1439
+    ensures out_ok(result)
+    ensures result.kind as int == inst_kind(d4(s@, 0), d2(s@, 5), d2(s@, 8), d2(s@, 11), d2(s@, 14),
+        d2(s@, 17), o as int)
+    ensures result.kind == 0 ==> result.secs as int == utc_secs(d4(s@, 0), d2(s@, 5), d2(s@, 8),
+            d2(s@, 11), d2(s@, 14), sec59(d2(s@, 17)), o as int)
+        && result.offset_minutes as int == o as int
+        && (d2(s@, 17) == 60) == (result.nanos >= 1000000000)
+{
+    let year = (d2_of(&s, 0) as i64) * 100 + (d2_of(&s, 2) as i64);
+    instant_at(year, d2_of(&s, 5), d2_of(&s, 8), d2_of(&s, 11), d2_of(&s, 14), d2_of(&s, 17), frac, o)
+}
+
+/// The offset of the strict parser at p, then nothing after it, then
+/// `FixedOffset::east_opt`.
+fn s_off(s: &[u8], p: usize, frac: u64) -> Out
+    requires p <= s.len() && strict_head(s@) && valid_date(d4(s@, 0), d2(s@, 5), d2(s@, 8))
+    requires d2(s@, 11) <= 23 && d2(s@, 14) <= 59 && d2(s@, 17) <= 60 && frac < 1000000000
+    ensures out_ok(result)
+    ensures result.kind as int == sk_off(s@, p as int)
+    ensures result.kind == 0 ==> result.offset_minutes as int == off_val(s@, p as int, min_s(s@, p as int))
+        && result.secs as int == utc_secs(d4(s@, 0), d2(s@, 5), d2(s@, 8), d2(s@, 11), d2(s@, 14),
+            sec59(d2(s@, 17)), result.offset_minutes as int)
+        && (d2(s@, 17) == 60) == (result.nanos >= 1000000000)
+{
+    let off = offset_strict(&s, p);
+    if off.kind != 0 {
+        return fail(off.kind);
+    }
+    if off.end != s.len() {
+        return fail(6);
+    }
+    if off.minutes <= -1440 || off.minutes >= 1440 {
+        return fail(1);
+    }
+    s_inst(&s, frac, off.minutes)
+}
+
+/// The fraction and the time fields of a strict head.
+fn s_frac(s: &[u8]) -> Out
+    requires strict_head(s@) && valid_date(d4(s@, 0), d2(s@, 5), d2(s@, 8))
+    ensures out_ok(result)
+    ensures result.kind as int == sk_frac(s@)
+    ensures result.kind == 0 ==> result.offset_minutes as int == strict_off(s@)
+        && result.secs as int == utc_secs(d4(s@, 0), d2(s@, 5), d2(s@, 8), d2(s@, 11), d2(s@, 14),
+            sec59(d2(s@, 17)), result.offset_minutes as int)
+        && (d2(s@, 17) == 60) == (result.nanos >= 1000000000)
+{
+    let fr = frac_item(&s, 19);
+    if fr.kind != 0 {
+        return fail(fr.kind);
+    }
+    if d2_of(&s, 11) > 23 || d2_of(&s, 14) > 59 || d2_of(&s, 17) > 60 {
+        return fail(1);
+    }
+    s_off(&s, fr.end, fr.value)
+}
+
+/// `parse_rfc3339`, in chrono's order.
+fn strict_core(s: &[u8]) -> Out
+    ensures result.kind as int == strict_kind(s@)
+    ensures out_ok(result)
+    ensures result.kind == 0 ==> strict_head(s@)
+        && result.offset_minutes as int == strict_off(s@)
+        && result.secs as int == utc_secs(d4(s@, 0), d2(s@, 5), d2(s@, 8), d2(s@, 11),
+            d2(s@, 14), sec59(d2(s@, 17)), result.offset_minutes as int)
+        && (d2(s@, 17) == 60) == (result.nanos >= 1000000000)
+{
+    if s.len() < 19 {
+        return fail(5);
+    }
+    if !(head_a_ok(&s) && head_b_ok(&s)) {
+        return fail(4);
+    }
+    if !strict_date_ok(&s) {
+        return fail(1);
+    }
+    if !(head_c_ok(&s) && head_d_ok(&s)) {
+        return fail(4);
+    }
+    s_frac(&s)
+}
+
+pub fn parse_rfc3339(s: &[u8]) -> ParsedDateTime {
+    let r = strict_core(&s);
+    ParsedDateTime { ok: r.kind == 0, secs: r.secs, nanos: r.nanos, offset_minutes: r.offset_minutes }
+}
+
+pub fn rfc3339_error(s: &[u8]) -> u8 {
+    let r = strict_core(&s);
+    r.kind
+}
+
+/// `to_datetime` after the relaxed parser (see `final_kind`).
+fn r_final(y: i64, mo: u64, da: u64, hh: u64, mi: u64, se: u64, nano: u64, o: i64) -> Out
+    requires -2147483648 <= y && y <= 2147483647 && 1 <= mo && mo <= 12 && 1 <= da && da <= 31
+    requires hh <= 23 && mi <= 59 && se <= 60 && nano < 1000000000 && -5999 <= o && o <= 5999
+    ensures result.kind as int == final_kind(y as int, mo as int, da as int, hh as int, mi as int,
+        se as int, o as int)
+    ensures out_ok(result)
+{
+    if !date_valid(y, mo as u8, da as u8) {
+        return fail(1);
+    }
+    if o <= -1440 || o >= 1440 {
+        return fail(1);
+    }
+    instant_at(y, mo as u8, da as u8, hh as u8, mi as u8, se as u8, nano, o)
+}
+
+/// After the offset: only whitespace may follow.
+fn r_end(s: &[u8], p: usize, y: i64, mo: u64, da: u64, hh: u64, mi: u64, se: u64, nano: u64, o: i64) -> Out
+    requires p <= s.len()
+    requires -2147483648 <= y && y <= 2147483647 && 1 <= mo && mo <= 12 && 1 <= da && da <= 31
+    requires hh <= 23 && mi <= 59 && se <= 60 && nano < 1000000000 && -5999 <= o && o <= 5999
+    ensures result.kind as int == rk_end(s@, p as int, y as int, mo as int, da as int, hh as int,
+        mi as int, se as int, o as int)
+    ensures out_ok(result)
+{
+    let e = skip_ws(&s, p);
+    if e != s.len() {
+        return fail(6);
+    }
+    r_final(y, mo, da, hh, mi, se, nano, o)
+}
+
+/// `"UTC"` in any ASCII case at q.
+fn utc_ok(s: &[u8], q: usize) -> bool
+    requires q <= s.len()
+    ensures result == utc_at(s@, q as int)
+{
+    s.len() - q >= 3 && (s[q] == 85 || s[q] == 117) && (s[q + 1] == 84 || s[q + 1] == 116)
+        && (s[q + 2] == 67 || s[q + 2] == 99)
+}
+
+/// `UTC` (any ASCII case) or an offset at q.
+fn r_zone(s: &[u8], q: usize, y: i64, mo: u64, da: u64, hh: u64, mi: u64, se: u64, nano: u64) -> Out
+    requires q <= s.len()
+    requires -2147483648 <= y && y <= 2147483647 && 1 <= mo && mo <= 12 && 1 <= da && da <= 31
+    requires hh <= 23 && mi <= 59 && se <= 60 && nano < 1000000000
+    ensures result.kind as int == rk_zone(s@, q as int, y as int, mo as int, da as int, hh as int,
+        mi as int, se as int)
+    ensures out_ok(result)
+{
+    if utc_ok(&s, q) {
+        return r_end(&s, q + 3, y, mo, da, hh, mi, se, nano, 0);
+    }
+    let off = offset_relaxed(&s, q);
+    if off.kind != 0 {
+        return fail(off.kind);
+    }
+    r_end(&s, off.end, y, mo, da, hh, mi, se, nano, off.minutes)
+}
+
+fn r_fr(s: &[u8], p: usize, y: i64, mo: u64, da: u64, hh: u64, mi: u64, se: u64) -> Out
+    requires p <= s.len()
+    requires -2147483648 <= y && y <= 2147483647 && 1 <= mo && mo <= 12 && 1 <= da && da <= 31
+    requires hh <= 23 && mi <= 59 && se <= 60
+    ensures result.kind as int == rk_fr(s@, p as int, y as int, mo as int, da as int, hh as int,
+        mi as int, se as int)
+    ensures out_ok(result)
+{
+    let fr = frac_item(&s, p);
+    if fr.kind != 0 {
+        return fail(fr.kind);
+    }
+    let q = skip_ws(&s, fr.end);
+    r_zone(&s, q, y, mo, da, hh, mi, se, fr.value)
+}
+
+fn r_se(s: &[u8], p: usize, y: i64, mo: u64, da: u64, hh: u64, mi: u64) -> Out
+    requires p <= s.len()
+    requires -2147483648 <= y && y <= 2147483647 && 1 <= mo && mo <= 12 && 1 <= da && da <= 31
+    requires hh <= 23 && mi <= 59
+    ensures result.kind as int == rk_se(s@, p as int, y as int, mo as int, da as int, hh as int,
+        mi as int)
+    ensures out_ok(result)
+{
+    let f = sep_field(&s, p, true, 58, 0, 60);
+    if f.kind != 0 {
+        return fail(f.kind);
+    }
+    r_fr(&s, f.end, y, mo, da, hh, mi, f.value)
+}
+
+fn r_mi(s: &[u8], p: usize, y: i64, mo: u64, da: u64, hh: u64) -> Out
+    requires p <= s.len()
+    requires -2147483648 <= y && y <= 2147483647 && 1 <= mo && mo <= 12 && 1 <= da && da <= 31
+    requires hh <= 23
+    ensures result.kind as int == rk_mi(s@, p as int, y as int, mo as int, da as int, hh as int)
+    ensures out_ok(result)
+{
+    let f = sep_field(&s, p, true, 58, 0, 59);
+    if f.kind != 0 {
+        return fail(f.kind);
+    }
+    r_se(&s, f.end, y, mo, da, hh, f.value)
+}
+
+fn r_hh(s: &[u8], p: usize, y: i64, mo: u64, da: u64) -> Out
+    requires p <= s.len()
+    requires -2147483648 <= y && y <= 2147483647 && 1 <= mo && mo <= 12 && 1 <= da && da <= 31
+    ensures result.kind as int == rk_hh(s@, p as int, y as int, mo as int, da as int)
+    ensures out_ok(result)
+{
+    let f = sep_field(&s, p, false, 84, 0, 23);
+    if f.kind != 0 {
+        return fail(f.kind);
+    }
+    r_mi(&s, f.end, y, mo, da, f.value)
+}
+
+fn r_da(s: &[u8], p: usize, y: i64, mo: u64) -> Out
+    requires p <= s.len()
+    requires -2147483648 <= y && y <= 2147483647 && 1 <= mo && mo <= 12
+    ensures result.kind as int == rk_da(s@, p as int, y as int, mo as int)
+    ensures out_ok(result)
+{
+    let f = sep_field(&s, p, true, 45, 1, 31);
+    if f.kind != 0 {
+        return fail(f.kind);
+    }
+    r_hh(&s, f.end, y, mo, f.value)
+}
+
+fn r_mo(s: &[u8], p: usize, y: i64) -> Out
+    requires p <= s.len()
+    requires -2147483648 <= y && y <= 2147483647
+    ensures result.kind as int == rk_mo(s@, p as int, y as int)
+    ensures out_ok(result)
+{
+    let f = sep_field(&s, p, true, 45, 1, 12);
+    if f.kind != 0 {
+        return fail(f.kind);
+    }
+    r_da(&s, f.end, y, f.value)
+}
+
+/// `FromStr for DateTime<FixedOffset>`, in chrono's order.
+fn relaxed_core(s: &[u8]) -> Out
+    ensures result.kind as int == relaxed_kind(s@)
+    ensures out_ok(result)
+{
+    let t = skip_ws(&s, 0);
+    let y = year_item(&s, t);
+    if y.kind != 0 {
+        return fail(y.kind);
+    }
+    r_mo(&s, y.end, y.value)
+}
+
+pub fn parse_rfc3339_relaxed(s: &[u8]) -> ParsedDateTime {
+    let r = relaxed_core(&s);
+    ParsedDateTime { ok: r.kind == 0, secs: r.secs, nanos: r.nanos, offset_minutes: r.offset_minutes }
+}
+
+pub fn rfc3339_relaxed_error(s: &[u8]) -> u8 {
+    let r = relaxed_core(&s);
+    r.kind
+}
+
+/// After the day: nothing (or, with sp, only whitespace) may follow; then
+/// `NaiveDate::from_ymd_opt`.
+fn d_end(s: &[u8], p: usize, y: i64, mo: u64, da: u64, sp: bool) -> DOut
+    requires p <= s.len()
+    requires -2147483648 <= y && y <= 2147483647 && 1 <= mo && mo <= 12 && 1 <= da && da <= 31
+    ensures result.kind as int == dk_end(s@, p as int, y as int, mo as int, da as int, sp)
+    ensures dout_ok(result)
+{
+    let mut e = p;
+    if sp {
+        e = skip_ws(&s, p);
+    }
+    if e != s.len() {
+        return dfail(6);
+    }
+    if !date_valid(y, mo as u8, da as u8) {
+        return dfail(1);
+    }
+    DOut { kind: 0, year: y, month: mo as u8, day: da as u8 }
+}
+
+fn d_da(s: &[u8], p: usize, y: i64, mo: u64, sp: bool) -> DOut
+    requires p <= s.len()
+    requires -2147483648 <= y && y <= 2147483647 && 1 <= mo && mo <= 12
+    ensures result.kind as int == dk_da(s@, p as int, y as int, mo as int, sp)
+    ensures dout_ok(result)
+{
+    let f = sep_field(&s, p, sp, 45, 1, 31);
+    if f.kind != 0 {
+        return dfail(f.kind);
+    }
+    d_end(&s, f.end, y, mo, f.value, sp)
+}
+
+fn d_mo(s: &[u8], p: usize, y: i64, sp: bool) -> DOut
+    requires p <= s.len()
+    requires -2147483648 <= y && y <= 2147483647
+    ensures result.kind as int == dk_mo(s@, p as int, y as int, sp)
+    ensures dout_ok(result)
+{
+    let f = sep_field(&s, p, sp, 45, 1, 12);
+    if f.kind != 0 {
+        return dfail(f.kind);
+    }
+    d_da(&s, f.end, y, f.value, sp)
+}
+
+/// The date items, in chrono's order (see `date_kind`).
+fn date_core(s: &[u8], sp: bool) -> DOut
+    ensures result.kind as int == date_kind(s@, sp)
+    ensures dout_ok(result)
+{
+    let t = skip_ws(&s, 0);
+    let y = year_item(&s, t);
+    if y.kind != 0 {
+        return dfail(y.kind);
+    }
+    d_mo(&s, y.end, y.value, sp)
+}
+
+pub fn parse_date(s: &[u8]) -> ParsedDate {
+    let r = date_core(&s, false);
+    ParsedDate { ok: r.kind == 0, year: r.year, month: r.month, day: r.day }
+}
+
+pub fn date_error(s: &[u8]) -> u8 {
+    let r = date_core(&s, false);
+    r.kind
+}
+
+pub fn parse_date_relaxed(s: &[u8]) -> ParsedDate {
+    let r = date_core(&s, true);
+    ParsedDate { ok: r.kind == 0, year: r.year, month: r.month, day: r.day }
+}
+
+pub fn date_relaxed_error(s: &[u8]) -> u8 {
+    let r = date_core(&s, true);
+    r.kind
+}
+
+fn text_len_of(kind: u8) -> usize
+    ensures result as int == text_len(kind as int)
+{
+    if kind == 1 {
+        return 21;
+    }
+    if kind == 2 {
+        return 40;
+    }
+    if kind == 3 {
+        return 44;
+    }
+    if kind == 4 {
+        return 33;
+    }
+    if kind == 5 {
+        return 22;
+    }
+    if kind == 6 {
+        return 14;
+    }
+    if kind == 7 {
+        return 32;
+    }
+    0
+}
+
+pub fn error_text(kind: u8, out: &mut [u8]) -> usize {
+    let len = text_len_of(kind);
+    if len == 0 || out.len() < len {
+        return 0;
+    }
+    if kind == 1 {
+        put_text_1(&mut out);
+    } else if kind == 2 {
+        put_text_2(&mut out);
+    } else if kind == 3 {
+        put_text_3(&mut out);
+    } else if kind == 4 {
+        put_text_4(&mut out);
+    } else if kind == 5 {
+        put_text_5(&mut out);
+    } else if kind == 6 {
+        put_text_6(&mut out);
+    } else {
+        put_text_7(&mut out);
+    }
+    len
+}
+
+/// OutOfRange: "input is out of range".
+fn put_text_1(out: &mut [u8])
+    requires out.len() >= 21
+    ensures out.len() == old(out).len()
+    ensures text_1(out@)
+    ensures forall |j in 21..out.len()| out[j] == old(out)[j]
+{
+    out[0] = 105;
+    out[1] = 110;
+    out[2] = 112;
+    out[3] = 117;
+    out[4] = 116;
+    out[5] = 32;
+    out[6] = 105;
+    out[7] = 115;
+    out[8] = 32;
+    out[9] = 111;
+    out[10] = 117;
+    out[11] = 116;
+    out[12] = 32;
+    out[13] = 111;
+    out[14] = 102;
+    out[15] = 32;
+    out[16] = 114;
+    out[17] = 97;
+    out[18] = 110;
+    out[19] = 103;
+    out[20] = 101;
+}
+
+/// Impossible: "no possible date and time matching input".
+fn put_text_2(out: &mut [u8])
+    requires out.len() >= 40
+    ensures out.len() == old(out).len()
+    ensures text_2(out@)
+    ensures forall |j in 40..out.len()| out[j] == old(out)[j]
+{
+    out[0] = 110;
+    out[1] = 111;
+    out[2] = 32;
+    out[3] = 112;
+    out[4] = 111;
+    out[5] = 115;
+    out[6] = 115;
+    out[7] = 105;
+    out[8] = 98;
+    out[9] = 108;
+    out[10] = 101;
+    out[11] = 32;
+    out[12] = 100;
+    out[13] = 97;
+    out[14] = 116;
+    out[15] = 101;
+    out[16] = 32;
+    out[17] = 97;
+    out[18] = 110;
+    out[19] = 100;
+    out[20] = 32;
+    out[21] = 116;
+    out[22] = 105;
+    out[23] = 109;
+    out[24] = 101;
+    out[25] = 32;
+    out[26] = 109;
+    out[27] = 97;
+    out[28] = 116;
+    out[29] = 99;
+    out[30] = 104;
+    out[31] = 105;
+    out[32] = 110;
+    out[33] = 103;
+    out[34] = 32;
+    out[35] = 105;
+    out[36] = 110;
+    out[37] = 112;
+    out[38] = 117;
+    out[39] = 116;
+}
+
+/// NotEnough: "input is not enough for unique date and time".
+fn put_text_3(out: &mut [u8])
+    requires out.len() >= 44
+    ensures out.len() == old(out).len()
+    ensures text_3(out@)
+    ensures forall |j in 44..out.len()| out[j] == old(out)[j]
+{
+    out[0] = 105;
+    out[1] = 110;
+    out[2] = 112;
+    out[3] = 117;
+    out[4] = 116;
+    out[5] = 32;
+    out[6] = 105;
+    out[7] = 115;
+    out[8] = 32;
+    out[9] = 110;
+    out[10] = 111;
+    out[11] = 116;
+    out[12] = 32;
+    out[13] = 101;
+    out[14] = 110;
+    out[15] = 111;
+    out[16] = 117;
+    out[17] = 103;
+    out[18] = 104;
+    out[19] = 32;
+    out[20] = 102;
+    out[21] = 111;
+    out[22] = 114;
+    out[23] = 32;
+    out[24] = 117;
+    out[25] = 110;
+    out[26] = 105;
+    out[27] = 113;
+    out[28] = 117;
+    out[29] = 101;
+    out[30] = 32;
+    out[31] = 100;
+    out[32] = 97;
+    out[33] = 116;
+    out[34] = 101;
+    out[35] = 32;
+    out[36] = 97;
+    out[37] = 110;
+    out[38] = 100;
+    out[39] = 32;
+    out[40] = 116;
+    out[41] = 105;
+    out[42] = 109;
+    out[43] = 101;
+}
+
+/// Invalid: "input contains invalid characters".
+fn put_text_4(out: &mut [u8])
+    requires out.len() >= 33
+    ensures out.len() == old(out).len()
+    ensures text_4(out@)
+    ensures forall |j in 33..out.len()| out[j] == old(out)[j]
+{
+    out[0] = 105;
+    out[1] = 110;
+    out[2] = 112;
+    out[3] = 117;
+    out[4] = 116;
+    out[5] = 32;
+    out[6] = 99;
+    out[7] = 111;
+    out[8] = 110;
+    out[9] = 116;
+    out[10] = 97;
+    out[11] = 105;
+    out[12] = 110;
+    out[13] = 115;
+    out[14] = 32;
+    out[15] = 105;
+    out[16] = 110;
+    out[17] = 118;
+    out[18] = 97;
+    out[19] = 108;
+    out[20] = 105;
+    out[21] = 100;
+    out[22] = 32;
+    out[23] = 99;
+    out[24] = 104;
+    out[25] = 97;
+    out[26] = 114;
+    out[27] = 97;
+    out[28] = 99;
+    out[29] = 116;
+    out[30] = 101;
+    out[31] = 114;
+    out[32] = 115;
+}
+
+/// TooShort: "premature end of input".
+fn put_text_5(out: &mut [u8])
+    requires out.len() >= 22
+    ensures out.len() == old(out).len()
+    ensures text_5(out@)
+    ensures forall |j in 22..out.len()| out[j] == old(out)[j]
+{
+    out[0] = 112;
+    out[1] = 114;
+    out[2] = 101;
+    out[3] = 109;
+    out[4] = 97;
+    out[5] = 116;
+    out[6] = 117;
+    out[7] = 114;
+    out[8] = 101;
+    out[9] = 32;
+    out[10] = 101;
+    out[11] = 110;
+    out[12] = 100;
+    out[13] = 32;
+    out[14] = 111;
+    out[15] = 102;
+    out[16] = 32;
+    out[17] = 105;
+    out[18] = 110;
+    out[19] = 112;
+    out[20] = 117;
+    out[21] = 116;
+}
+
+/// TooLong: "trailing input".
+fn put_text_6(out: &mut [u8])
+    requires out.len() >= 14
+    ensures out.len() == old(out).len()
+    ensures text_6(out@)
+    ensures forall |j in 14..out.len()| out[j] == old(out)[j]
+{
+    out[0] = 116;
+    out[1] = 114;
+    out[2] = 97;
+    out[3] = 105;
+    out[4] = 108;
+    out[5] = 105;
+    out[6] = 110;
+    out[7] = 103;
+    out[8] = 32;
+    out[9] = 105;
+    out[10] = 110;
+    out[11] = 112;
+    out[12] = 117;
+    out[13] = 116;
+}
+
+/// BadFormat: "bad or unsupported format string".
+fn put_text_7(out: &mut [u8])
+    requires out.len() >= 32
+    ensures out.len() == old(out).len()
+    ensures text_7(out@)
+    ensures forall |j in 32..out.len()| out[j] == old(out)[j]
+{
+    out[0] = 98;
+    out[1] = 97;
+    out[2] = 100;
+    out[3] = 32;
+    out[4] = 111;
+    out[5] = 114;
+    out[6] = 32;
+    out[7] = 117;
+    out[8] = 110;
+    out[9] = 115;
+    out[10] = 117;
+    out[11] = 112;
+    out[12] = 112;
+    out[13] = 111;
+    out[14] = 114;
+    out[15] = 116;
+    out[16] = 101;
+    out[17] = 100;
+    out[18] = 32;
+    out[19] = 102;
+    out[20] = 111;
+    out[21] = 114;
+    out[22] = 109;
+    out[23] = 97;
+    out[24] = 116;
+    out[25] = 32;
+    out[26] = 115;
+    out[27] = 116;
+    out[28] = 114;
+    out[29] = 105;
+    out[30] = 110;
+    out[31] = 103;
+}
+

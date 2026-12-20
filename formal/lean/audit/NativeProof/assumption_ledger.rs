@@ -72,7 +72,16 @@ pub fn observes() -> bool {
     let mut ids = vec!["audit::unused".to_string()];
     ids.extend((1..=6).map(|n| format!("audit::proof#s{n}")));
     ids.extend((7..=12).map(|n| format!("audit::uncalled#s{n}")));
-    entries.iter().map(|e| &e.id).eq(ids.iter()) && !compiler_accepts(entries)
+    let declared = format!("{} audit::unused: requires [] ensures []", LedgerKind::Axiom.as_str());
+    let fields_match = entries.iter().enumerate().all(|(i, entry)| {
+        let (kind, statement) = if i == 0 {
+            (LedgerKind::Axiom, declared.as_str())
+        } else {
+            (LedgerKind::Assume, "false")
+        };
+        entry.kind == kind && entry.span == Span::DUMMY && entry.statement == statement
+    });
+    fields_match && entries.iter().map(|e| &e.id).eq(ids.iter()) && !compiler_accepts(entries)
 }
 
 pub fn validated_examples() {
@@ -93,6 +102,27 @@ pub fn validated_examples() {
     let obligations = ukehi::enumerate_with(&modeled, ukehi::Rules::V2).expect("pinned pure function");
     assert_eq!(obligations.ledger.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["audit::uncalled#s0"]);
     assert!(!compiler_accepts(obligations.ledger));
+    let mut flagged = p.clone();
+    flagged.fns[0].clear_registers = true;
+    assert!(ukehi::enumerate_with(&flagged, ukehi::Rules::V2).is_err());
+
+    // The effect filter for carried modules must leave the ledger untouched.
+    let text = "pub fn quiet(n: u8) -> u8 { n }
+        #[clear_registers] pub fn hidden() uses alloc { assume false; }";
+    let files = [("src/main.mkt", "use std::text; fn main() -> u8 { text::quiet(0) }".as_bytes()),
+                 ("src/text.mkt", text.as_bytes())];
+    let modules = BTreeSet::from(["text".to_owned()]);
+    let checked = makoto_front::check_linked_package_with_carried_std(
+        makoto_front::LanguageProfile::V0_2, &files,
+        &makoto_front::Options { package: "app".into(), granted: Some(BTreeSet::new()) },
+        &["text".to_owned()], &modules, &BTreeSet::new(), &modules,
+    ).unwrap_or_else(|d| panic!("{}", d.render(&makoto_front::source_map(&files))));
+    assert!(checked.effects.used.is_empty());
+    assert!(checked.effects.per_fn.iter().all(|f| f.name.to_string() != "text::hidden"));
+    assert!(checked.program.fns.iter().any(|f| f.name.to_string() == "text::hidden" && f.clear_registers));
+    let obs = ukehi::enumerate_with(&checked.program, ukehi::Rules::V2).unwrap();
+    assert_eq!(obs.ledger.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["text::hidden#s0"]);
+    assert!(!compiler_accepts(obs.ledger));
     let mut required = p.clone();
     required.fns[0].body = Some(vec![inline(0)]);
     assert!(ukehi::enumerate(&required).is_err());

@@ -1,0 +1,534 @@
+// Server-name rules of rustls-webpki, applied by `socket::TcpStream::tls_client`
+// after the host's handshake (review finding F2). See tls_names.spec.mkt.
+
+fn is_digit(c: u8) -> bool
+    ensures result == (c >= 48 && c <= 57)
+{
+    c >= 48 && c <= 57
+}
+
+/// Letters and `_` (webpki accepts `_` in labels); digits and `-` are separate.
+fn is_letter(c: u8) -> bool
+    ensures result == ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95)
+{
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+fn is_hex(c: u8) -> bool
+    ensures result == ((c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102))
+{
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)
+}
+
+fn lower(c: u8) -> u8 {
+    if c >= 65 && c <= 90 {
+        return c + 32;
+    }
+    c
+}
+
+/// webpki `is_valid_dns_id` for `b[s..e)`: the presented role (a SAN entry,
+/// wildcards allowed, not absolute) when `presented`, otherwise the
+/// reference role (the host: no wildcard, one trailing dot allowed).
+fn dns_id_valid(b: &[u8], s: usize, e: usize, presented: bool) -> bool
+    requires s <= e && e <= b.len()
+    ensures result ==> s < e && e - s <= 253
+    ensures result ==> (b[s] != 42 ==> forall |j in s..e| b[j] != 42)
+    ensures result ==> (b[s] == 42 ==> presented && s + 2 <= e && b[s + 1] == 46
+        && forall |j in s + 2..e| b[j] != 42)
+{
+    if e == s || e - s > 253 {
+        return false;
+    }
+    let wild: bool = presented && b[s] == 42;
+    let mut i: usize = s;
+    let mut dots: usize = 0;
+    if wild {
+        if e - s < 3 || b[s + 1] != 46 {
+            return false;
+        }
+        i = s + 2;
+        dots = 1;
+    }
+    let first: usize = i;
+    let mut label: usize = 0;
+    let mut numeric: bool = false;
+    let mut hyphen_end: bool = false;
+    while i < e
+        invariant first <= i && i <= e && e <= b.len() && s <= first
+        invariant label <= 63 && dots <= i - s
+        invariant wild ==> first == s + 2 && b[s] == 42 && b[s + 1] == 46
+        invariant !wild ==> first == s
+        invariant forall |j in first..i| b[j] != 42
+        decreases e - i
+    {
+        let c: u8 = b[i];
+        if c == 45 {
+            if label == 0 || label == 63 {
+                return false;
+            }
+            numeric = false;
+            hyphen_end = true;
+            label = label + 1;
+        } else if is_digit(c) {
+            if label == 63 {
+                return false;
+            }
+            if label == 0 {
+                numeric = true;
+            }
+            hyphen_end = false;
+            label = label + 1;
+        } else if is_letter(c) {
+            if label == 63 {
+                return false;
+            }
+            numeric = false;
+            hyphen_end = false;
+            label = label + 1;
+        } else if c == 46 {
+            if label == 0 || hyphen_end {
+                return false;
+            }
+            dots = dots + 1;
+            label = 0;
+        } else {
+            return false;
+        }
+        i = i + 1;
+    }
+    if label == 0 && presented {
+        return false;
+    }
+    if hyphen_end || numeric {
+        return false;
+    }
+    if wild {
+        let count: usize = if label == 0 { dots } else { dots + 1 };
+        if count < 3 {
+            return false;
+        }
+    }
+    true
+}
+
+/// webpki `presented_id_matches_reference_id` once both are valid: `*` (the
+/// whole first presented label) stands for one or more bytes of the first
+/// reference label; the rest compares ASCII case-insensitively; a reference
+/// may carry one extra trailing dot.
+fn match_valid(p: &[u8], ps: usize, pe: usize, r: &[u8]) -> bool
+    requires ps < pe && pe <= p.len()
+{
+    let rn: usize = r.len();
+    let mut i: usize = ps;
+    let mut j: usize = 0;
+    if p[ps] == 42 {
+        while j < rn && r[j] != 46
+            invariant j <= rn && rn == r.len()
+            decreases rn - j
+        {
+            j = j + 1;
+        }
+        if j == 0 || j == rn {
+            return false;
+        }
+        i = ps + 1;
+    }
+    while i < pe
+        invariant ps <= i && i <= pe && pe <= p.len() && j <= rn && rn == r.len()
+        decreases pe - i
+    {
+        if j == rn {
+            return false;
+        }
+        if lower(p[i]) != lower(r[j]) {
+            return false;
+        }
+        i = i + 1;
+        j = j + 1;
+    }
+    if j == rn {
+        return true;
+    }
+    rn - j == 1 && r[j] == 46
+}
+
+/// The presented identifier `p[ps..pe)` matches `reference` (both validated).
+fn span_matches(p: &[u8], ps: usize, pe: usize, reference: &[u8]) -> bool
+    requires ps <= pe && pe <= p.len()
+    ensures result ==> ps < pe && reference.len() > 0
+    ensures result ==> (p[ps] != 42 ==> forall |j in ps..pe| p[j] != 42)
+    ensures result ==> (p[ps] == 42 ==> ps + 2 <= pe && p[ps + 1] == 46
+        && forall |j in ps + 2..pe| p[j] != 42)
+{
+    let rn: usize = reference.len();
+    let presented_ok: bool = dns_id_valid(&p, ps, pe, true);
+    if !presented_ok {
+        return false;
+    }
+    let reference_ok: bool = dns_id_valid(&reference, 0, rn, false);
+    if !reference_ok {
+        return false;
+    }
+    match_valid(&p, ps, pe, &reference)
+}
+
+pub fn dns_id_matches(presented: &[u8], reference: &[u8]) -> bool {
+    span_matches(&presented, 0, presented.len(), &reference)
+}
+
+/// Dotted-quad IPv4 in `b[s..e)` as inet_pton(AF_INET) accepts it, without
+/// leading zeros (both glibc and BSD refuse those too).
+fn ipv4_span(b: &[u8], s: usize, e: usize) -> bool
+    requires s <= e && e <= b.len()
+    ensures result ==> 7 <= e - s && e - s <= 15
+{
+    if e == s || e - s > 15 {
+        return false;
+    }
+    let mut i: usize = s;
+    let mut parts: usize = 0;
+    let mut digits: usize = 0;
+    let mut value: usize = 0;
+    while i < e
+        invariant s <= i && i <= e && e <= b.len()
+        invariant parts <= 3 && digits <= 3 && value <= 255
+        invariant parts + parts + digits <= i - s
+        decreases e - i
+    {
+        let c: u8 = b[i];
+        if is_digit(c) {
+            let d: usize = (c - 48) as usize;
+            if digits == 3 || (digits > 0 && value == 0) {
+                return false;
+            }
+            if value > 25 || (value == 25 && d > 5) {
+                return false;
+            }
+            value = value * 10 + d;
+            digits = digits + 1;
+        } else if c == 46 {
+            if digits == 0 || parts == 3 {
+                return false;
+            }
+            parts = parts + 1;
+            digits = 0;
+            value = 0;
+        } else {
+            return false;
+        }
+        i = i + 1;
+    }
+    digits > 0 && parts == 3
+}
+
+/// An IPv6 literal as inet_pton(AF_INET6) accepts it (groups of 1 to 4 hex
+/// digits, at most one `::` standing for at least one group, an optional
+/// dotted-quad tail), with no zone and no brackets.
+fn ipv6_literal(b: &[u8]) -> bool
+    ensures result ==> 2 <= b.len() && b.len() <= 45
+{
+    let n: usize = b.len();
+    if n < 2 || n > 45 {
+        return false;
+    }
+    let mut i: usize = 0;
+    let mut groups: usize = 0;
+    let mut gap: bool = false;
+    if b[0] == 58 {
+        if b[1] != 58 {
+            return false;
+        }
+        gap = true;
+        i = 2;
+    }
+    while i < n
+        invariant i <= n && n == b.len() && groups <= 8
+        decreases n - i
+    {
+        let start: usize = i;
+        let mut k: usize = i;
+        while k < n && k - start < 5 && is_hex(b[k])
+            invariant start <= k && k <= n && n == b.len()
+            decreases n - k
+        {
+            k = k + 1;
+        }
+        if k < n && b[k] == 46 {
+            if groups > 6 || !ipv4_span(&b, start, n) {
+                return false;
+            }
+            groups = groups + 2;
+            i = n;
+        } else {
+            let digits: usize = k - start;
+            if digits == 0 || digits > 4 || groups == 8 {
+                return false;
+            }
+            groups = groups + 1;
+            i = k;
+            if i < n {
+                if b[i] != 58 {
+                    return false;
+                }
+                i = i + 1;
+                if i == n {
+                    return false;
+                }
+                if b[i] == 58 {
+                    if gap {
+                        return false;
+                    }
+                    gap = true;
+                    i = i + 1;
+                }
+            }
+        }
+    }
+    if gap {
+        return groups <= 7;
+    }
+    groups == 8
+}
+
+pub fn host_kind(host: &[u8]) -> u8 {
+    if host.len() == 0 {
+        return HOST_INVALID;
+    }
+    if ipv4_span(&host, 0, host.len()) {
+        return HOST_IPV4;
+    }
+    if ipv6_literal(&host) {
+        return HOST_IPV6;
+    }
+    if dns_id_valid(&host, 0, host.len(), false) {
+        return HOST_DNS;
+    }
+    HOST_INVALID
+}
+
+/// The DER header at `der[at..end)`: writes `[tag, content_start, content_end]`.
+/// Only one-byte tags and definite lengths up to 65,535 in minimal form.
+fn tlv(der: &[u8], at: usize, end: usize, out: &mut [usize]) -> bool
+    requires end <= der.len() && out.len() == 3
+    ensures out.len() == 3
+    ensures result ==> at < out[1] && out[1] <= out[2] && out[2] <= end && out[0] <= 255
+{
+    if at >= end || end - at < 2 {
+        return false;
+    }
+    let tag: u8 = der[at];
+    if tag == 31 || tag == 63 || tag == 95 || tag == 127 || tag == 159 || tag == 191
+        || tag == 223 || tag == 255
+    {
+        return false;
+    }
+    let first: u8 = der[at + 1];
+    let mut start: usize = at + 2;
+    let mut len: usize = 0;
+    if first < 128 {
+        len = first as usize;
+    } else if first == 129 {
+        if end - start < 1 {
+            return false;
+        }
+        let b: usize = der[start] as usize;
+        if b < 128 {
+            return false;
+        }
+        len = b;
+        start = start + 1;
+    } else if first == 130 {
+        if end - start < 2 {
+            return false;
+        }
+        let hi: usize = der[start] as usize;
+        let lo: usize = der[start + 1] as usize;
+        if hi == 0 {
+            return false;
+        }
+        len = hi * 256 + lo;
+        start = start + 2;
+    } else {
+        return false;
+    }
+    if len > end - start {
+        return false;
+    }
+    out[0] = tag as usize;
+    out[1] = start;
+    out[2] = start + len;
+    true
+}
+
+/// The span of the extensions SEQUENCE of the DER certificate `der`, written
+/// to `out[0..2)`, or why not (`E_CERT_MALFORMED`, `E_NO_SAN` for a
+/// certificate without extensions).
+fn extensions_span(der: &[u8], out: &mut [usize]) -> i64
+    requires out.len() == 2
+    ensures out.len() == 2
+    ensures result == NAME_OK || result == E_CERT_MALFORMED || result == E_NO_SAN
+    ensures result == NAME_OK ==> out[0] <= out[1] && out[1] <= der.len()
+{
+    let n: usize = der.len();
+    let mut t: [usize; 3] = [0usize; 3];
+    let cert: bool = tlv(&der, 0, n, &mut t);
+    if !cert || t[0] != 48 || t[2] != n {
+        return E_CERT_MALFORMED;
+    }
+    let cs: usize = t[1];
+    let ce: usize = t[2];
+    let tbs: bool = tlv(&der, cs, ce, &mut t);
+    if !tbs || t[0] != 48 {
+        return E_CERT_MALFORMED;
+    }
+    let te: usize = t[2];
+    let mut p: usize = t[1];
+    let mut es: usize = 0;
+    let mut ee: usize = 0;
+    let mut found: bool = false;
+    while p < te
+        invariant p <= te && te <= n && n == der.len()
+        invariant found ==> es <= ee && ee <= n
+        decreases te - p
+    {
+        let ok: bool = tlv(&der, p, te, &mut t);
+        if !ok {
+            return E_CERT_MALFORMED;
+        }
+        if t[0] == 163 {
+            if found {
+                return E_CERT_MALFORMED;
+            }
+            found = true;
+            es = t[1];
+            ee = t[2];
+        }
+        p = t[2];
+    }
+    if !found {
+        return E_NO_SAN;
+    }
+    let seq: bool = tlv(&der, es, ee, &mut t);
+    if !seq || t[0] != 48 || t[2] != ee {
+        return E_CERT_MALFORMED;
+    }
+    out[0] = t[1];
+    out[1] = t[2];
+    NAME_OK
+}
+
+/// The span of the subject alternative name extension's value (GeneralNames)
+/// inside the extensions `der[xs..xe)`, written to `out[0..2)`.
+fn san_span(der: &[u8], xs: usize, xe: usize, out: &mut [usize]) -> i64
+    requires xs <= xe && xe <= der.len() && out.len() == 2
+    ensures out.len() == 2
+    ensures result == NAME_OK || result == E_CERT_MALFORMED || result == E_NO_SAN
+        || result == E_SAN_DUPLICATE
+    ensures result == NAME_OK ==> out[0] <= out[1] && out[1] <= der.len()
+{
+    let mut t: [usize; 3] = [0usize; 3];
+    let mut q: usize = xs;
+    let mut count: usize = 0;
+    let mut ss: usize = 0;
+    let mut se: usize = 0;
+    while q < xe
+        invariant xs <= q && q <= xe && xe <= der.len()
+        invariant count <= 1 && (count == 1 ==> ss <= se && se <= der.len())
+        decreases xe - q
+    {
+        let ext: bool = tlv(&der, q, xe, &mut t);
+        if !ext || t[0] != 48 {
+            return E_CERT_MALFORMED;
+        }
+        let a: usize = t[1];
+        let z: usize = t[2];
+        q = t[2];
+        let oid: bool = tlv(&der, a, z, &mut t);
+        if !oid || t[0] != 6 {
+            return E_CERT_MALFORMED;
+        }
+        let os: usize = t[1];
+        let oe: usize = t[2];
+        if oe - os == 3 && der[os] == 85 && der[os + 1] == 29 && der[os + 2] == 17 {
+            let next: bool = tlv(&der, oe, z, &mut t);
+            if !next {
+                return E_CERT_MALFORMED;
+            }
+            let mut tag: usize = t[0];
+            let mut vs: usize = t[1];
+            let mut ve: usize = t[2];
+            if tag == 1 {
+                let value: bool = tlv(&der, ve, z, &mut t);
+                if !value {
+                    return E_CERT_MALFORMED;
+                }
+                tag = t[0];
+                vs = t[1];
+                ve = t[2];
+            }
+            if tag != 4 || ve != z {
+                return E_CERT_MALFORMED;
+            }
+            if count == 1 {
+                return E_SAN_DUPLICATE;
+            }
+            count = 1;
+            ss = vs;
+            se = ve;
+        }
+    }
+    if count == 0 {
+        return E_NO_SAN;
+    }
+    out[0] = ss;
+    out[1] = se;
+    NAME_OK
+}
+
+pub fn leaf_dns_verdict(der: &[u8], reference: &[u8]) -> i64 {
+    let rn: usize = reference.len();
+    let reference_ok: bool = dns_id_valid(&reference, 0, rn, false);
+    if !reference_ok {
+        return E_BAD_REFERENCE;
+    }
+    let mut span: [usize; 2] = [0usize; 2];
+    let x: i64 = extensions_span(&der, &mut span);
+    if x != NAME_OK {
+        return x;
+    }
+    let xs: usize = span[0];
+    let xe: usize = span[1];
+    let s: i64 = san_span(&der, xs, xe, &mut span);
+    if s != NAME_OK {
+        return s;
+    }
+    let gs: usize = span[0];
+    let ge: usize = span[1];
+    let mut t: [usize; 3] = [0usize; 3];
+    let names: bool = tlv(&der, gs, ge, &mut t);
+    if !names || t[0] != 48 || t[2] != ge {
+        return E_CERT_MALFORMED;
+    }
+    let mut g: usize = t[1];
+    let mut matched: bool = false;
+    while g < ge
+        invariant g <= ge && ge <= der.len()
+        decreases ge - g
+    {
+        let ok: bool = tlv(&der, g, ge, &mut t);
+        if !ok {
+            return E_CERT_MALFORMED;
+        }
+        let vs: usize = t[1];
+        let ve: usize = t[2];
+        if t[0] == 130 && !matched {
+            matched = span_matches(&der, vs, ve, &reference);
+        }
+        g = ve;
+    }
+    if matched {
+        return NAME_OK;
+    }
+    E_NAME_MISMATCH
+}

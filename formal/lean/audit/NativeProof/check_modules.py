@@ -6,6 +6,7 @@ import subprocess
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from graphlib import TopologicalSorter
 from pathlib import Path
+from threading import Lock
 
 HERE = Path(__file__).resolve().parent
 FORMAL = HERE.parents[1]
@@ -14,6 +15,8 @@ PREFIX = "audit.NativeProof."
 
 def main():
     modules = {p.stem: p for p in sorted(HERE.glob("*.lean"))}
+    if not modules:
+        raise SystemExit("No NativeProof modules found")
     dependencies = {}
     for name, source in modules.items():
         local = set()
@@ -28,13 +31,18 @@ def main():
 
     output = FORMAL / ".lake/build/lib/lean/audit/NativeProof"
     output.mkdir(parents=True, exist_ok=True)
+    progress = Lock()
+
     def check(name):
-        print(f"Checking {PREFIX}{name}", flush=True)
+        with progress:
+            print(f"Checking {PREFIX}{name}", flush=True)
         subprocess.run(
             ["lean", "-DwarningAsError=true", "-o", output / (name + ".olean"), modules[name]],
             cwd=FORMAL, check=True,
         )
         subprocess.run(["leanchecker", PREFIX + name], cwd=FORMAL, check=True)
+        with progress:
+            print(f"Replayed {PREFIX}{name}", flush=True)
 
     # Never release a dependent until both compilation and standalone replay
     # have succeeded. Keep the default serial on memory-constrained hosts.

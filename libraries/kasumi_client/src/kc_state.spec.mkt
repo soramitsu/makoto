@@ -1,0 +1,126 @@
+// The Niue services' retry rules around the low-level client, ported exactly from
+// niue-core/src/kasumi_state.rs (also used by niue-fi-core/backend) and
+// niue-fi-core/kyc-vault/src/kasumi_native.rs. The gateway (`otp_store.rs`) does not
+// retry: it calls `kc_rpc` directly with 5 s deadlines.
+//
+// niue-core: reads and receipt lookups are bounded by 5 s and asked again after a
+// capacity refusal (`kc_check::is_capacity`) or an audit-capacity refusal
+// (`is_audit_capacity`); capacity admission is bounded by 5 s and asked again after a
+// capacity refusal only; a mutation is bounded by 20 s and the exact original is
+// offered again only after a capacity refusal, its retained receipt probed every 5 s
+// while refused; any other failure is settled by a receipt lookup (5 s) or reported as
+// `A_UNKNOWN`. Pauses between attempts are 10, 25, 50, then 100 ms, each plus up to
+// the same again at random, and no pause reaches the deadline. A call that finds no
+// connection slot before its deadline is `A_BUSY`.
+
+use kc_check::Answer;
+use kc_rpc::Client;
+
+/// niue-core `DEADLINE`, `MUTATION_DEADLINE`, `CAPACITY_PROBE_EVERY` (milliseconds).
+pub const DEADLINE_MS: u64 = 5000;
+pub const MUTATION_DEADLINE_MS: u64 = 20000;
+pub const PROBE_EVERY_MS: u64 = 5000;
+
+/// The identity of an original mutation for its receipt: the receipt scope, the batch's
+/// idempotency key and digest, and its distinct targets (`kc_check::push_target`).
+pub struct Original {
+    pub idempotency_key: Vec<u8>,
+    pub tenant: Vec<u8>,
+    pub incarnation: Vec<u8>,
+    pub principal: Vec<u8>,
+    pub digest: Vec<u8>,
+    pub targets: Vec<u8>,
+}
+
+/// `KasumiState::snapshot`: `ReadSnapshot` within 5 s, asked again after capacity or
+/// audit-capacity refusals.
+pub fn read_snapshot(c: &Client, request_json: &[u8], max_json: usize, out: &mut Vec<u8>) -> Answer
+    uses alloc, thread, time, rand
+    ensures kc_check::answer_ok(result);
+
+example read_snapshot(Client { writes: None, reads: None, token: [97] }, [123, 125], 16, [] => [])
+    admits Answer { ok: false, kind: 3, grpc: 14, db: 0, sent: false, refused: false, revision: 0, count: 0,
+        policy_epoch: 0, schema_epoch: 0, start: 0, end: 0 };
+example read_snapshot(Client { writes: None, reads: None, token: [97] }, [123, 125], 16, [] => [])
+    forbids Answer { ok: true, kind: 3, grpc: 14, db: 0, sent: false, refused: false, revision: 0, count: 0,
+        policy_epoch: 0, schema_epoch: 0, start: 0, end: 0 };
+
+/// `KasumiState::query`: `limit` must be 1 to 501 (else `A_INVALID`, sending nothing);
+/// `Query` within 5 s, asked again after capacity or audit-capacity refusals.
+pub fn query(c: &Client, request_json: &[u8], limit: u64, max_wire: usize, out: &mut Vec<u8>) -> Answer
+    uses alloc, thread, time, rand
+    ensures kc_check::answer_ok(result);
+
+example query(Client { writes: None, reads: None, token: [97] }, [123, 125], 0, 16, [] => [])
+    admits Answer { ok: false, kind: 2, grpc: 13, db: 0, sent: false, refused: false, revision: 0, count: 0,
+        policy_epoch: 0, schema_epoch: 0, start: 0, end: 0 };
+example query(Client { writes: None, reads: None, token: [97] }, [123, 125], 0, 16, [] => [])
+    forbids Answer { ok: true, kind: 2, grpc: 13, db: 0, sent: false, refused: false, revision: 0, count: 0,
+        policy_epoch: 0, schema_epoch: 0, start: 0, end: 0 };
+
+/// `KasumiState::admit_mutation_capacity`: within 5 s (running out is `A_INVALID`, the
+/// Rust `InvalidResponse`), asked again after capacity refusals only.
+pub fn admit_capacity(c: &Client, request_json: &[u8], tenant: &[u8], digest: &[u8], out: &mut Vec<u8>) -> Answer
+    uses alloc, thread, time, rand
+    ensures kc_check::answer_ok(result);
+
+example admit_capacity(Client { writes: None, reads: None, token: [97] }, [123, 125], [116], [100], [] => [])
+    admits Answer { ok: false, kind: 3, grpc: 14, db: 0, sent: false, refused: false, revision: 0, count: 0,
+        policy_epoch: 0, schema_epoch: 0, start: 0, end: 0 };
+example admit_capacity(Client { writes: None, reads: None, token: [97] }, [123, 125], [116], [100], [] => [])
+    forbids Answer { ok: true, kind: 3, grpc: 14, db: 0, sent: false, refused: false, revision: 0, count: 0,
+        policy_epoch: 0, schema_epoch: 0, start: 0, end: 0 };
+
+/// `KasumiState::lookup_receipt` until `deadline`: `Receipt` asked again after capacity
+/// or audit-capacity refusals. The answer is `kc_rpc::receipt`'s.
+pub fn lookup_receipt(c: &Client, o: &Original, deadline: u64, out: &mut Vec<u8>) -> Answer
+    uses alloc, thread, time, rand
+    ensures kc_check::answer_ok(result);
+
+example lookup_receipt(Client { writes: None, reads: None, token: [97] },
+    Original { idempotency_key: [107], tenant: [116], incarnation: [105], principal: [112], digest: [100],
+        targets: [47, 97, 47, 98] }, 5, [] => [])
+    admits Answer { ok: false, kind: 3, grpc: 14, db: 0, sent: false, refused: false, revision: 0, count: 0,
+        policy_epoch: 0, schema_epoch: 0, start: 0, end: 0 };
+example lookup_receipt(Client { writes: None, reads: None, token: [97] },
+    Original { idempotency_key: [107], tenant: [116], incarnation: [105], principal: [112], digest: [100],
+        targets: [47, 97, 47, 98] }, 5, [] => [])
+    forbids Answer { ok: true, kind: 3, grpc: 14, db: 0, sent: false, refused: false, revision: 0, count: 0,
+        policy_epoch: 0, schema_epoch: 0, start: 0, end: 0 };
+
+/// `KasumiState::mutate` of `batch_json` (the original `o`): `A_OK` with the receipt
+/// revision when it committed (answered or settled by its receipt); `A_CONFLICT` or
+/// `A_REJECTED` (with `db`) when its receipt shows a rejection; `A_BUSY` when nothing
+/// was ever sent; `A_UNKNOWN` when no receipt settles it.
+pub fn mutate(c: &Client, batch_json: &[u8], o: &Original, out: &mut Vec<u8>) -> Answer
+    uses alloc, thread, time, rand
+    ensures kc_check::answer_ok(result);
+
+example mutate(Client { writes: None, reads: None, token: [97] }, [123, 125],
+    Original { idempotency_key: [107], tenant: [116], incarnation: [105], principal: [112], digest: [100],
+        targets: [47, 97, 47, 98] }, [] => [])
+    admits Answer { ok: false, kind: 4, grpc: 14, db: 0, sent: false, refused: false, revision: 0, count: 0,
+        policy_epoch: 0, schema_epoch: 0, start: 0, end: 0 };
+example mutate(Client { writes: None, reads: None, token: [97] }, [123, 125],
+    Original { idempotency_key: [107], tenant: [116], incarnation: [105], principal: [112], digest: [100],
+        targets: [47, 97, 47, 98] }, [] => [])
+    forbids Answer { ok: true, kind: 4, grpc: 14, db: 0, sent: false, refused: false, revision: 0, count: 0,
+        policy_epoch: 0, schema_epoch: 0, start: 0, end: 0 };
+
+/// kyc-vault `mutate_conditional`: `Mutate` without a deadline; on any failure the
+/// receipt is resolved once within 5 s. `A_OK` when committed (answered or by
+/// receipt), `A_CONFLICT` for a CONFLICT rejection, otherwise `A_RPC` Unavailable.
+pub fn mutate_conditional(c: &Client, batch_json: &[u8], o: &Original, out: &mut Vec<u8>) -> Answer
+    uses alloc, thread, time
+    ensures kc_check::answer_ok(result);
+
+example mutate_conditional(Client { writes: None, reads: None, token: [97] }, [123, 125],
+    Original { idempotency_key: [107], tenant: [116], incarnation: [105], principal: [112], digest: [100],
+        targets: [47, 97, 47, 98] }, [] => [])
+    admits Answer { ok: false, kind: 1, grpc: 14, db: 0, sent: false, refused: false, revision: 0, count: 0,
+        policy_epoch: 0, schema_epoch: 0, start: 0, end: 0 };
+example mutate_conditional(Client { writes: None, reads: None, token: [97] }, [123, 125],
+    Original { idempotency_key: [107], tenant: [116], incarnation: [105], principal: [112], digest: [100],
+        targets: [47, 97, 47, 98] }, [] => [])
+    forbids Answer { ok: true, kind: 1, grpc: 14, db: 0, sent: false, refused: false, revision: 0, count: 0,
+        policy_epoch: 0, schema_epoch: 0, start: 0, end: 0 };

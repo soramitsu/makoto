@@ -66,7 +66,9 @@ def extract(s):
     if digest(actual + rest) != FINGERPRINT:
         raise ValueError(f"Ukehi codec/guard/wrapper matcher changed: {digest(actual + rest)}")
     fp = (ROOT / "footprint.rs").read_text()
-    helpers = fp[fp.index("fn integer("):fp.index("\n}",fp.index("pub fn element_range("))+2]
+    # element_range accepts only the length-of-subject guard. Include
+    # the shared guard parser and its rejection of mismatched subjects.
+    helpers = fp[fp.index("fn integer("):fp.index("\n}",fp.index("pub(crate) fn element_guard("))+2]
     if digest(helpers) != RANGE: raise ValueError("Ukehi interval/domain helper changed")
     b = Builder(["s", "at_", "v", "r"])
     def convert(expr):
@@ -92,7 +94,7 @@ def extract(s):
 
 
 FINGERPRINT = "a1af6714c86c319fd7904561dd901d0afe00b2260c3c6eafc9072c826a09e129"
-RANGE = "72b446f227024c7d50a31793307151a3c0f33b51823afbbe1c74425f355e4b51"
+RANGE = "dce721f767311e93ddb4d14ba215b5d9af65ba42eefe834851ff6cf8109611f5"
 
 
 def main():

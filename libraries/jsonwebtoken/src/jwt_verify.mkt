@@ -1,0 +1,590 @@
+// Signature verification and decode: bodies. Contracts are in jwt_verify.spec.mkt.
+
+use base64::Profile;
+
+pub fn position(allowed: &[u8], alg: u8) -> usize {
+    let mut i: usize = 0;
+    while i < allowed.len()
+        invariant i <= allowed.len()
+        invariant forall |k in 0..i| allowed[k] != alg
+        decreases allowed.len() - i
+    {
+        if allowed[i] == alg {
+            return i;
+        }
+        i += 1;
+    }
+    allowed.len()
+}
+
+pub fn first_other_family(allowed: &[u8], f: u8) -> usize {
+    let mut i: usize = 0;
+    while i < allowed.len()
+        invariant i <= allowed.len() && 1 <= f && f <= 4
+        invariant forall |k in 0..i| jwt_alg::in_family(allowed[k] as int, f as int)
+        decreases allowed.len() - i
+    {
+        if jwt_alg::family(allowed[i]) != f {
+            return i;
+        }
+        i += 1;
+    }
+    allowed.len()
+}
+
+pub fn verify_eddsa(key: &[u8], message: &[u8], signature: &[u8]) -> bool {
+    if key.len() != 32 || signature.len() != 64 {
+        return false;
+    }
+    if !ed_key_canonical(&key) {
+        return false;
+    }
+    let mut k = [0u8; 32];
+    let mut i: usize = 0;
+    while i < 32
+        invariant i <= 32 && key.len() == 32
+        invariant forall |m in 0..i| k[m] == key[m]
+        decreases 32 - i
+    {
+        k[i] = key[i];
+        i += 1;
+    }
+    let mut sg = [0u8; 64];
+    let mut j: usize = 0;
+    while j < 64
+        invariant j <= 64 && signature.len() == 64
+        invariant forall |m in 0..j| sg[m] == signature[m]
+        decreases 64 - j
+    {
+        sg[j] = signature[j];
+        j += 1;
+    }
+    ed25519_dalek::verify_strict(&k, &sg, &message)
+}
+
+pub fn ed_key_canonical(key: &[u8]) -> bool {
+    // A public key: no need for constant time.
+    if key[31] % 128 != 127 || key[0] < 237 {
+        return true;
+    }
+    if !(key[1] == 255 && key[2] == 255 && key[3] == 255 && key[4] == 255 && key[5] == 255 && key[6] == 255 && key[7] == 255 && key[8] == 255 && key[9] == 255 && key[10] == 255) {
+        return true;
+    }
+    if !(key[11] == 255 && key[12] == 255 && key[13] == 255 && key[14] == 255 && key[15] == 255 && key[16] == 255 && key[17] == 255 && key[18] == 255 && key[19] == 255 && key[20] == 255) {
+        return true;
+    }
+    if !(key[21] == 255 && key[22] == 255 && key[23] == 255 && key[24] == 255 && key[25] == 255 && key[26] == 255 && key[27] == 255 && key[28] == 255 && key[29] == 255 && key[30] == 255) {
+        return true;
+    }
+    false
+}
+
+pub fn verify_es256(key: &[u8], message: &[u8], signature: &[u8]) -> bool {
+    let digest = sha2::digest(&message);
+    p256::verify_prehashed_raw(&key, &digest, &signature)
+}
+
+pub fn verify_rs256(n: &[u8], e: &[u8], message: &[u8], signature: &[u8]) -> bool {
+    rsa::verify_pkcs1v15_sha256(&n, &e, &message, &signature)
+}
+
+pub fn verify_signature(alg: u8, family: u8, key: &[u8], exponent: &[u8], message: &[u8], signature: &[u8]) -> bool {
+    if jwt_alg::family(alg) != family {
+        return false;
+    }
+    if alg == jwt_alg::EDDSA {
+        return verify_eddsa(&key, &message, &signature);
+    }
+    if alg == jwt_alg::ES256 {
+        return verify_es256(&key, &message, &signature);
+    }
+    if alg == jwt_alg::RS256 {
+        return verify_rs256(&key, &exponent, &message, &signature);
+    }
+    false
+}
+
+pub fn segment(token: &[u8], start: usize, end: usize, out: &mut [u8]) -> Result<usize, u8> {
+    let size = base64::decoded_len(&token[start..end], Profile::UrlSafeNoPad);
+    let n = match size {
+        Some(n) => n,
+        None => {
+            return Err(jwt_alg::BASE64);
+        }
+    };
+    if n > out.len() {
+        return Err(jwt_alg::BUFFER);
+    }
+    let decoded = base64::decode(&token[start..end], &mut out, Profile::UrlSafeNoPad);
+    let m = match decoded {
+        Some(m) => m,
+        None => {
+            return Err(jwt_alg::BASE64);
+        }
+    };
+    if m > out.len() {
+        return Err(jwt_alg::BUFFER);
+    }
+    Ok(m)
+}
+
+/// The header step shared by `decode_header` and `decode`: `code` is `OK`
+/// or the error; the other fields are meaningful when it is `OK`. A record
+/// with a status field rather than a `Result` keeps the callers' proofs
+/// within the checker's reach (NOTES.md "Checker limits").
+#[derive(Copy)]
+struct HeaderStep {
+    code: u8,
+    alg: u8,
+    typ_start: usize,
+    typ_end: usize,
+    kid_start: usize,
+    kid_end: usize,
+    header_len: usize,
+    header_end: usize,
+    payload_end: usize,
+}
+
+fn failed_header(code: u8) -> HeaderStep
+    ensures result.code == code
+{
+    HeaderStep {
+        code: code,
+        alg: 0,
+        typ_start: 0,
+        typ_end: 0,
+        kid_start: 0,
+        kid_end: 0,
+        header_len: 0,
+        header_end: 0,
+        payload_end: 0,
+    }
+}
+
+/// Whether a parsed header's algorithm and spans are in range: always, by
+/// `jwt_header::parse`'s contract; checked again so that the proofs of the
+/// callers stay local.
+fn header_shape(alg: u8, typ_start: usize, typ_end: usize, kid_start: usize, kid_end: usize, header_len: usize) -> bool
+    ensures result == (1 <= alg && alg <= 12 && typ_start <= typ_end && typ_end <= header_len
+        && kid_start <= kid_end && kid_end <= header_len)
+{
+    if alg < 1 || alg > 12 {
+        return false;
+    }
+    if typ_start > typ_end || typ_end > header_len {
+        return false;
+    }
+    if kid_start > kid_end || kid_end > header_len {
+        return false;
+    }
+    true
+}
+
+/// Split, header segment decoded into `header_buf`, header parsed.
+fn read_header(token: &[u8], header_buf: &mut [u8]) -> HeaderStep
+    ensures result.code == jwt_alg::OK ==> result.header_len <= header_buf.len()
+        && 1 <= result.alg && result.alg <= 12
+        && result.typ_start <= result.typ_end && result.typ_end <= result.header_len
+        && result.kid_start <= result.kid_end && result.kid_end <= result.header_len
+        && result.header_end < result.payload_end && result.payload_end < token.len()
+    ensures result.code == jwt_alg::OK || result.code == jwt_alg::INVALID_TOKEN || result.code == jwt_alg::BASE64
+        || result.code == jwt_alg::BUFFER || result.code == jwt_alg::JSON
+    ensures header_buf.len() == old(header_buf).len()
+{
+    let parts = jwt_compact::split(&token);
+    if !parts.ok {
+        return failed_header(jwt_alg::INVALID_TOKEN);
+    }
+    if !(parts.header_end < parts.payload_end && parts.payload_end < token.len()) {
+        return failed_header(jwt_alg::INVALID_TOKEN);
+    }
+    let decoded = segment(&token, 0, parts.header_end, &mut header_buf);
+    let hlen = match decoded {
+        Ok(n) => n,
+        Err(e) => {
+            if e == jwt_alg::BUFFER {
+                return failed_header(jwt_alg::BUFFER);
+            }
+            return failed_header(jwt_alg::BASE64);
+        }
+    };
+    if hlen > header_buf.len() {
+        return failed_header(jwt_alg::BUFFER);
+    }
+    let parsed = jwt_header::parse(&header_buf[0..hlen]);
+    let header = match parsed {
+        Ok(h) => h,
+        Err(_) => {
+            return failed_header(jwt_alg::JSON);
+        }
+    };
+    if !header_shape(header.alg, header.typ_start, header.typ_end, header.kid_start, header.kid_end, hlen) {
+        return failed_header(jwt_alg::JSON);
+    }
+    HeaderStep {
+        code: jwt_alg::OK,
+        alg: header.alg,
+        typ_start: header.typ_start,
+        typ_end: header.typ_end,
+        kid_start: header.kid_start,
+        kid_end: header.kid_end,
+        header_len: hlen,
+        header_end: parts.header_end,
+        payload_end: parts.payload_end,
+    }
+}
+
+pub fn decode_header(token: &[u8], header_buf: &mut [u8]) -> Result<HeaderOnly, u8> {
+    let h = read_header(&token, &mut header_buf);
+    if h.code != jwt_alg::OK {
+        return Err(h.code);
+    }
+    Ok(HeaderOnly {
+        alg: h.alg,
+        typ_start: h.typ_start,
+        typ_end: h.typ_end,
+        kid_start: h.kid_start,
+        kid_end: h.kid_end,
+        header_len: h.header_len,
+    })
+}
+
+/// The supported algorithms.
+fn supported(alg: u8) -> bool
+    ensures result == (alg == jwt_alg::EDDSA || alg == jwt_alg::ES256 || alg == jwt_alg::RS256)
+{
+    alg == jwt_alg::EDDSA || alg == jwt_alg::ES256 || alg == jwt_alg::RS256
+}
+
+/// The algorithm checks of `decode`, in the crate's order: `alg` in the
+/// allow-list (at `index`, from `position`), the key's family is `alg`'s,
+/// every allowed algorithm is of that family, and `alg` is supported here.
+/// `allowed` holds `alg` when this passes, so the crate's
+/// `MissingAlgorithm` (an empty list) cannot happen.
+fn check_alg(allowed: &[u8], family: u8, alg: u8, index: usize) -> u8
+    ensures result == jwt_alg::OK ==> index < allowed.len() && allowed[index] == alg
+    ensures result == jwt_alg::OK ==> jwt_alg::in_family(alg as int, family as int)
+    ensures result == jwt_alg::OK ==> forall |k in 0..allowed.len()| jwt_alg::in_family(allowed[k] as int, family as int)
+    ensures result == jwt_alg::OK ==> alg == jwt_alg::EDDSA || alg == jwt_alg::ES256 || alg == jwt_alg::RS256
+    ensures result == jwt_alg::OK || result == jwt_alg::INVALID_ALGORITHM || result == jwt_alg::INVALID_KEY_FORMAT
+        || result == jwt_alg::UNSUPPORTED
+{
+    if index >= allowed.len() {
+        return jwt_alg::INVALID_ALGORITHM;
+    }
+    if allowed[index] != alg {
+        return jwt_alg::INVALID_ALGORITHM;
+    }
+    if jwt_alg::family(alg) != family {
+        return jwt_alg::INVALID_KEY_FORMAT;
+    }
+    if family < 1 || family > 4 {
+        return jwt_alg::INVALID_KEY_FORMAT;
+    }
+    let other = first_other_family(&allowed, family);
+    if other < allowed.len() {
+        return jwt_alg::INVALID_ALGORITHM;
+    }
+    if !supported(alg) {
+        return jwt_alg::UNSUPPORTED;
+    }
+    jwt_alg::OK
+}
+
+/// The signature step of `decode`: the signature segment after
+/// `payload_end` verified over `token[0..payload_end)`.
+fn check_signature(token: &[u8], payload_end: usize, alg: u8, family: u8, key: &[u8], exponent: &[u8]) -> u8
+    requires payload_end < token.len()
+    ensures result == jwt_alg::OK || result == jwt_alg::INVALID_SIGNATURE || result == jwt_alg::BASE64
+{
+    let mut sig = [0u8; 512];
+    let decoded = segment(&token, payload_end + 1, token.len(), &mut sig);
+    let slen = match decoded {
+        Ok(n) => n,
+        Err(e) => {
+            // A well-formed signature longer than any supported key's: the
+            // crate would decode it and fail verification.
+            if e == jwt_alg::BUFFER {
+                return jwt_alg::INVALID_SIGNATURE;
+            }
+            return jwt_alg::BASE64;
+        }
+    };
+    if slen > sig.len() {
+        return jwt_alg::INVALID_SIGNATURE;
+    }
+    if !verify_signature(alg, family, &key, &exponent, &token[0..payload_end], &sig[0..slen]) {
+        return jwt_alg::INVALID_SIGNATURE;
+    }
+    jwt_alg::OK
+}
+
+/// The payload step of `decode`, with a status field as in `HeaderStep`.
+#[derive(Copy)]
+struct PayloadStep {
+    code: u8,
+    payload_len: usize,
+    exp_state: u8,
+    exp: u64,
+    nbf_state: u8,
+    nbf: u64,
+    sub_state: u8,
+    iss_state: u8,
+    aud_state: u8,
+}
+
+fn failed_payload(code: u8) -> PayloadStep
+    ensures result.code == code
+{
+    PayloadStep {
+        code: code,
+        payload_len: 0,
+        exp_state: 0,
+        exp: 0,
+        nbf_state: 0,
+        nbf: 0,
+        sub_state: 0,
+        iss_state: 0,
+        aud_state: 0,
+    }
+}
+
+/// `jwt_claims::validate` of the view `c` of `data`, and the states
+/// `decode` reports.
+fn validated(
+    data: &[u8],
+    c: ClaimsView,
+    v: Validation,
+    iss: &[u8],
+    aud: &[u8],
+    sub: &[u8],
+    now: u64,
+) -> PayloadStep
+    ensures result.code == jwt_alg::OK ==> result.payload_len == data.len()
+    ensures result.code == jwt_alg::OK ==> (!v.require_exp || result.exp_state == jwt_claims::PARSED)
+        && (!v.require_nbf || result.nbf_state == jwt_claims::PARSED)
+        && (!v.require_sub || result.sub_state == jwt_claims::PARSED)
+        && (!v.require_iss || result.iss_state == jwt_claims::PARSED)
+        && (!v.require_aud || result.aud_state == jwt_claims::PARSED)
+    ensures result.code == jwt_alg::OK && v.validate_exp ==> result.exp_state != jwt_claims::FAILED
+    ensures result.code == jwt_alg::OK && v.validate_nbf ==> result.nbf_state != jwt_claims::FAILED
+    ensures result.code == jwt_alg::OK && v.validate_exp && result.exp_state == jwt_claims::PARSED
+        ==> result.exp >= v.reject_tokens_expiring_in_less_than
+            && result.exp - v.reject_tokens_expiring_in_less_than >= now -% v.leeway
+    ensures result.code == jwt_alg::OK && v.validate_nbf && result.nbf_state == jwt_claims::PARSED
+        ==> result.nbf <= now +% v.leeway
+    ensures result.code == jwt_alg::OK && v.validate_aud && result.aud_state == jwt_claims::PARSED ==> v.has_aud
+    ensures result.code <= jwt_alg::INVALID_NBF_FORMAT
+{
+    let code = jwt_claims::validate(&data, c, v, &iss, &aud, &sub, now);
+    if code != jwt_alg::OK {
+        return failed_payload(code);
+    }
+    PayloadStep {
+        code: jwt_alg::OK,
+        payload_len: data.len(),
+        exp_state: c.exp_state,
+        exp: c.exp,
+        nbf_state: c.nbf_state,
+        nbf: c.nbf,
+        sub_state: c.sub_state,
+        iss_state: c.iss_state,
+        aud_state: c.aud_state,
+    }
+}
+
+/// The payload step of `decode`: the payload segment decoded into
+/// `payload_buf`, parsed, viewed as `ClaimsForValidation` and validated.
+fn check_payload(
+    token: &[u8],
+    start: usize,
+    end: usize,
+    payload_buf: &mut [u8],
+    v: Validation,
+    iss: &[u8],
+    aud: &[u8],
+    sub: &[u8],
+    now: u64,
+) -> PayloadStep
+    requires start <= end && end <= token.len()
+    ensures result.code == jwt_alg::OK ==> result.payload_len <= payload_buf.len()
+    ensures result.code == jwt_alg::OK ==> (!v.require_exp || result.exp_state == jwt_claims::PARSED)
+        && (!v.require_nbf || result.nbf_state == jwt_claims::PARSED)
+        && (!v.require_sub || result.sub_state == jwt_claims::PARSED)
+        && (!v.require_iss || result.iss_state == jwt_claims::PARSED)
+        && (!v.require_aud || result.aud_state == jwt_claims::PARSED)
+    ensures result.code == jwt_alg::OK && v.validate_exp ==> result.exp_state != jwt_claims::FAILED
+    ensures result.code == jwt_alg::OK && v.validate_nbf ==> result.nbf_state != jwt_claims::FAILED
+    ensures result.code == jwt_alg::OK && v.validate_exp && result.exp_state == jwt_claims::PARSED
+        ==> result.exp >= v.reject_tokens_expiring_in_less_than
+            && result.exp - v.reject_tokens_expiring_in_less_than >= now -% v.leeway
+    ensures result.code == jwt_alg::OK && v.validate_nbf && result.nbf_state == jwt_claims::PARSED
+        ==> result.nbf <= now +% v.leeway
+    ensures result.code == jwt_alg::OK && v.validate_aud && result.aud_state == jwt_claims::PARSED ==> v.has_aud
+    ensures result.code <= jwt_alg::BUFFER
+    ensures payload_buf.len() == old(payload_buf).len()
+{
+    let decoded = segment(&token, start, end, &mut payload_buf);
+    let plen = match decoded {
+        Ok(n) => n,
+        Err(e) => {
+            if e == jwt_alg::BUFFER {
+                return failed_payload(jwt_alg::BUFFER);
+            }
+            return failed_payload(jwt_alg::BASE64);
+        }
+    };
+    if plen > payload_buf.len() {
+        return failed_payload(jwt_alg::BUFFER);
+    }
+    let parsed = json_scan::parse(&payload_buf[0..plen], json_scan::SERDE_DEPTH, plen);
+    let root = match parsed {
+        Ok(r) => r,
+        Err(_) => {
+            return failed_payload(jwt_alg::JSON);
+        }
+    };
+    let viewed = jwt_claims::claims_view(&payload_buf[0..plen], root);
+    let c = match viewed {
+        Ok(c) => c,
+        Err(_) => {
+            return failed_payload(jwt_alg::JSON);
+        }
+    };
+    validated(&payload_buf[0..plen], c, v, &iss, &aud, &sub, now)
+}
+
+/// `decode`'s result from what its steps established, passed in as
+/// preconditions; `decode`'s contract then follows from this function's by
+/// substitution. (Building the record in `decode` itself leaves its
+/// contract open: the checker does not follow the fifteen fields of the
+/// result through the steps' records, NOTES.md "Checker limits".)
+fn decoded_result(
+    allowed: &[u8],
+    family: u8,
+    v: Validation,
+    now: u64,
+    header_cap: usize,
+    payload_cap: usize,
+    alg: u8,
+    typ_start: usize,
+    typ_end: usize,
+    kid_start: usize,
+    kid_end: usize,
+    header_len: usize,
+    payload_len: usize,
+    index: usize,
+    exp_state: u8,
+    exp: u64,
+    nbf_state: u8,
+    nbf: u64,
+    sub_state: u8,
+    iss_state: u8,
+    aud_state: u8,
+) -> Result<Decoded, u8>
+    requires index < allowed.len() && allowed[index] == alg
+    requires jwt_alg::in_family(alg as int, family as int)
+    requires forall |k in 0..allowed.len()| jwt_alg::in_family(allowed[k] as int, family as int)
+    requires alg == jwt_alg::EDDSA || alg == jwt_alg::ES256 || alg == jwt_alg::RS256
+    requires header_len <= header_cap && payload_len <= payload_cap
+    requires typ_start <= typ_end && typ_end <= header_len && kid_start <= kid_end && kid_end <= header_len
+    requires (!v.require_exp || exp_state == jwt_claims::PARSED)
+        && (!v.require_nbf || nbf_state == jwt_claims::PARSED)
+        && (!v.require_sub || sub_state == jwt_claims::PARSED)
+        && (!v.require_iss || iss_state == jwt_claims::PARSED)
+        && (!v.require_aud || aud_state == jwt_claims::PARSED)
+    requires v.validate_exp ==> exp_state != jwt_claims::FAILED
+    requires v.validate_nbf ==> nbf_state != jwt_claims::FAILED
+    requires v.validate_exp && exp_state == jwt_claims::PARSED
+        ==> exp >= v.reject_tokens_expiring_in_less_than
+            && exp - v.reject_tokens_expiring_in_less_than >= now -% v.leeway
+    requires v.validate_nbf && nbf_state == jwt_claims::PARSED ==> nbf <= now +% v.leeway
+    requires v.validate_aud && aud_state == jwt_claims::PARSED ==> v.has_aud
+    ensures is_ok(result) ==> unwrap_spec(result).allowed_index < allowed.len()
+        && allowed[unwrap_spec(result).allowed_index] == unwrap_spec(result).alg
+    ensures is_ok(result) ==> jwt_alg::in_family(unwrap_spec(result).alg as int, family as int)
+    ensures is_ok(result) ==> forall |k in 0..allowed.len()| jwt_alg::in_family(allowed[k] as int, family as int)
+    ensures is_ok(result) ==> unwrap_spec(result).alg == jwt_alg::EDDSA
+        || unwrap_spec(result).alg == jwt_alg::ES256 || unwrap_spec(result).alg == jwt_alg::RS256
+    ensures is_ok(result) ==> unwrap_spec(result).header_len <= header_cap
+        && unwrap_spec(result).payload_len <= payload_cap
+    ensures is_ok(result) ==> spans_ok(unwrap_spec(result))
+    ensures is_ok(result) ==> states_ok(unwrap_spec(result), v)
+    ensures is_ok(result) ==> times_ok(unwrap_spec(result), v, now)
+    ensures is_ok(result) ==> allowed.len() > 0
+    ensures is_ok(result)
+{
+    Ok(Decoded {
+        alg: alg,
+        typ_start: typ_start,
+        typ_end: typ_end,
+        kid_start: kid_start,
+        kid_end: kid_end,
+        header_len: header_len,
+        payload_len: payload_len,
+        allowed_index: index,
+        exp_state: exp_state,
+        exp: exp,
+        nbf_state: nbf_state,
+        nbf: nbf,
+        sub_state: sub_state,
+        iss_state: iss_state,
+        aud_state: aud_state,
+    })
+}
+
+pub fn decode(
+    token: &[u8],
+    header_buf: &mut [u8],
+    payload_buf: &mut [u8],
+    family: u8,
+    key: &[u8],
+    exponent: &[u8],
+    allowed: &[u8],
+    v: Validation,
+    iss: &[u8],
+    aud: &[u8],
+    sub: &[u8],
+    now: u64,
+) -> Result<Decoded, u8> {
+    let h = read_header(&token, &mut header_buf);
+    if h.code != jwt_alg::OK {
+        return Err(h.code);
+    }
+    let index = position(&allowed, h.alg);
+    let a = check_alg(&allowed, family, h.alg, index);
+    if a != jwt_alg::OK {
+        return Err(a);
+    }
+    let s = check_signature(&token, h.payload_end, h.alg, family, &key, &exponent);
+    if s != jwt_alg::OK {
+        return Err(s);
+    }
+    let c = check_payload(&token, h.header_end + 1, h.payload_end, &mut payload_buf, v, &iss, &aud, &sub, now);
+    if c.code != jwt_alg::OK {
+        return Err(c.code);
+    }
+    decoded_result(
+        &allowed,
+        family,
+        v,
+        now,
+        header_buf.len(),
+        payload_buf.len(),
+        h.alg,
+        h.typ_start,
+        h.typ_end,
+        h.kid_start,
+        h.kid_end,
+        h.header_len,
+        c.payload_len,
+        index,
+        c.exp_state,
+        c.exp,
+        c.nbf_state,
+        c.nbf,
+        c.sub_state,
+        c.iss_state,
+        c.aud_state,
+    )
+}

@@ -1,0 +1,590 @@
+use wait::WaitError;
+use wait::Waiters;
+use wait::Wake;
+use wait::fail;
+use wait::gave_up;
+use wait::CLOSED;
+use wait::TIMEOUT;
+use wait::NO_MEMORY;
+use wait::INVALID;
+use wait::GRANTED;
+use wait::WOKEN;
+use wait::RELEASED;
+use wait::ABSENT;
+
+const ROUNDS: u64 = 18446744073709551615;
+const LAST: u64 = 18446744073709551615;
+
+// Lock-body outcomes (callers branch on them at run time).
+const GOT: u8 = 0;
+const QUEUED: u8 = 1;
+const SHUT: u8 = 2;
+const BUSY: u8 = 3;
+const NO_MEM: u8 = 5;
+const PENDING: u8 = 6;
+
+struct Entry {
+    code: u8,
+    ticket: u64,
+    id: u64,
+}
+
+struct Finished {
+    found: bool,
+    wake: bool,
+    task: u64,
+}
+
+struct Collected {
+    code: u8,
+    results: Vec<u64>,
+}
+
+fn collected_results(c: Collected) -> Vec<u64> {
+    let mut q: Collected = c;
+    let none: Vec<u64> = vec_new();
+    let r: Vec<u64> = mem_replace(&mut q.results, none);
+    r
+}
+
+fn start(r: &mut Running, n: u64) -> bool {
+    if n <= r.limit - r.running {
+        r.running = r.running + n;
+        return true;
+    }
+    false
+}
+
+fn stop(r: &mut Running) {
+    if r.running >= 1 {
+        r.running = r.running - 1;
+    }
+}
+
+fn add_id(list: &mut Vec<u64>, id: u64) -> bool
+    uses alloc
+{
+    let ok: bool = vec_try_reserve(&mut list, 1);
+    if !ok {
+        return false;
+    }
+    vec_push(&mut list, id);
+    true
+}
+
+fn remove_id(list: &mut Vec<u64>, id: u64) -> bool {
+    let n: usize = list.len();
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n == list.len()
+        decreases n - i
+    {
+        if list[i] == id {
+            let gone: u64 = vec_remove(&mut list, i);
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+/// Make room for one more result pair per counted worker, so recording a
+/// result never has to allocate.
+fn room_for_results(list: &mut Vec<u64>, workers: u64) -> bool
+    uses alloc
+{
+    if workers > 1152921504606846976 {
+        return false;
+    }
+    let extra: u64 = workers * 2;
+    let ok: bool = vec_try_reserve(&mut list, extra as usize);
+    ok
+}
+
+fn record(list: &mut Vec<u64>, id: u64, value: u64) -> bool
+    uses alloc
+{
+    let pair: [u64; 2] = [id, value];
+    let cap: usize = vec_capacity(&list);
+    let len: usize = list.len();
+    if cap >= len && cap - len >= 2 {
+        vec_extend_from_slice(&mut list, &pair);
+        return true;
+    }
+    let ok: bool = vec_try_reserve(&mut list, 2);
+    if !ok {
+        return false;
+    }
+    vec_extend_from_slice(&mut list, &pair);
+    true
+}
+
+/// Give a counted worker its id; `None` (and the count given back by the
+/// caller) when the bookkeeping could not grow.
+fn register(s: &mut SetState) -> Option<u64>
+    uses alloc
+{
+    let id: u64 = s.next_id;
+    let added: bool = add_id(&mut s.live, id);
+    if !added {
+        return None;
+    }
+    let workers: u64 = s.run.running;
+    let roomy: bool = room_for_results(&mut s.results, workers);
+    if !roomy {
+        let gone: bool = remove_id(&mut s.live, id);
+        return None;
+    }
+    if id < LAST {
+        s.next_id = id + 1;
+    }
+    Some(id)
+}
+
+fn regrant(s: &mut SetState) -> u64 {
+    if s.closed {
+        return 0;
+    }
+    let room: u64 = s.run.limit - s.run.running;
+    let given: u64 = s.queue.grant(room);
+    let counted: bool = start(&mut s.run, given);
+    given
+}
+
+fn counted_entry(s: &mut SetState) -> Entry
+    uses alloc
+{
+    let id: Option<u64> = register(&mut s);
+    match id {
+        Some(i) => Entry { code: GOT, ticket: 0, id: i },
+        None => {
+            stop(&mut s.run);
+            let given: u64 = regrant(&mut s);
+            Entry { code: NO_MEM, ticket: 0, id: 0 }
+        }
+    }
+}
+
+fn enter(s: &mut SetState, me: u64) -> Entry
+    uses alloc
+{
+    if s.closed {
+        return Entry { code: SHUT, ticket: 0, id: 0 };
+    }
+    let busy: bool = s.queue.any_waiting();
+    if !busy {
+        let started: bool = start(&mut s.run, 1);
+        if started {
+            let e: Entry = counted_entry(&mut s);
+            return e;
+        }
+    }
+    let queued: Option<u64> = s.queue.enqueue(me, 1);
+    match queued {
+        Some(t) => Entry { code: QUEUED, ticket: t, id: 0 },
+        None => Entry { code: NO_MEM, ticket: 0, id: 0 },
+    }
+}
+
+/// After a wake: counted (entry removed, id issued), closed, or waiting.
+fn settle(s: &mut SetState, ticket: u64) -> Entry
+    uses alloc
+{
+    let st: u64 = s.queue.state(ticket);
+    if st == GRANTED || st == WOKEN {
+        let gone: u64 = s.queue.leave(ticket);
+        let e: Entry = counted_entry(&mut s);
+        return e;
+    }
+    if s.closed || st == RELEASED || st == ABSENT {
+        let gone: u64 = s.queue.leave(ticket);
+        return Entry { code: SHUT, ticket: 0, id: 0 };
+    }
+    Entry { code: PENDING, ticket: 0, id: 0 }
+}
+
+fn withdraw(s: &mut SetState, ticket: u64) -> Entry
+    uses alloc
+{
+    let st: u64 = s.queue.leave(ticket);
+    if st == GRANTED || st == WOKEN {
+        let e: Entry = counted_entry(&mut s);
+        return e;
+    }
+    Entry { code: PENDING, ticket: 0, id: 0 }
+}
+
+fn done(s: &mut SetState, id: u64, value: u64, keep: bool) -> Finished
+    uses alloc
+{
+    let found: bool = remove_id(&mut s.live, id);
+    if !found {
+        return Finished { found: false, wake: false, task: 0 };
+    }
+    stop(&mut s.run);
+    if keep {
+        let kept: bool = record(&mut s.results, id, value);
+        if !kept && s.lost < LAST {
+            s.lost = s.lost + 1;
+        }
+    }
+    let given: u64 = regrant(&mut s);
+    if s.run.running == 0 && s.joiner {
+        return Finished { found: true, wake: true, task: s.joiner_task };
+    }
+    Finished { found: true, wake: false, task: 0 }
+}
+
+fn collect(s: &mut SetState, me: u64, wait: bool) -> Collected {
+    let none: Vec<u64> = vec_new();
+    if s.joiner && s.joiner_task != me {
+        return Collected { code: BUSY, results: none };
+    }
+    if s.run.running == 0 {
+        s.joiner = false;
+        let r: Vec<u64> = mem_replace(&mut s.results, none);
+        return Collected { code: GOT, results: r };
+    }
+    if !wait {
+        s.joiner = false;
+        return Collected { code: PENDING, results: none };
+    }
+    s.joiner = true;
+    s.joiner_task = me;
+    Collected { code: PENDING, results: none }
+}
+
+fn next_wake(s: &mut SetState) -> Wake {
+    let w: Wake = s.queue.next_to_wake(s.closed);
+    w
+}
+
+fn shut(s: &mut SetState) -> bool {
+    let first: bool = !s.closed;
+    s.closed = true;
+    first
+}
+
+fn running_now(s: &mut SetState) -> u64 {
+    s.run.running
+}
+
+fn lost_now(s: &mut SetState) -> u64 {
+    s.lost
+}
+
+fn steady_now() -> u64
+    uses time
+{
+    let now: i64 = os_steady_ms();
+    if now < 0 {
+        return 0;
+    }
+    now as u64
+}
+
+fn wake_admitters(cell: &Shared<Mutex<SetState>>)
+    uses thread
+{
+    let mut rounds: u64 = 0;
+    while rounds < ROUNDS
+        decreases ROUNDS - rounds
+    {
+        let w: Wake = cell.with_lock(|s: &mut SetState| next_wake(&mut s));
+        if !w.ok {
+            return;
+        }
+        task_unpark(w.task);
+        rounds = rounds + 1;
+    }
+}
+
+struct Admitted {
+    kind: u8,
+    status: i64,
+    id: u64,
+}
+
+fn admitted(id: u64) -> Admitted
+    ensures result.kind == 0 && result.status == 0
+{
+    Admitted { kind: 0, status: 0, id: id }
+}
+
+fn refused(e: WaitError) -> Admitted
+    ensures result.kind == e.kind && result.status == e.status
+{
+    Admitted { kind: e.kind, status: e.status, id: 0 }
+}
+
+/// Wait for a turn: kind zero with the id, or the error.
+fn admit_cell(cell: &Shared<Mutex<SetState>>, deadline_ms: u64) -> Admitted
+    uses alloc, thread, time
+    ensures result.kind <= 5 && -4095 <= result.status && result.status <= 0
+{
+    let me: u64 = task_current();
+    let first: Entry = cell.with_lock(|s: &mut SetState| enter(&mut s, me));
+    if first.code == GOT {
+        return admitted(first.id);
+    }
+    if first.code == SHUT {
+        return refused(fail(CLOSED));
+    }
+    if first.code != QUEUED {
+        wake_admitters(&cell);
+        return refused(fail(NO_MEMORY));
+    }
+    let ticket: u64 = first.ticket;
+    let mut rounds: u64 = 0;
+    while rounds < ROUNDS
+        decreases ROUNDS - rounds
+    {
+        let parked: i64 = task_park(deadline_ms);
+        if parked < 0 {
+            let last: Entry = cell.with_lock(|s: &mut SetState| withdraw(&mut s, ticket));
+            wake_admitters(&cell);
+            if last.code == GOT {
+                return admitted(last.id);
+            }
+            if last.code == NO_MEM {
+                return refused(fail(NO_MEMORY));
+            }
+            let now: u64 = steady_now();
+            return refused(gave_up(parked, now, deadline_ms));
+        }
+        let seen: Entry = cell.with_lock(|s: &mut SetState| settle(&mut s, ticket));
+        if seen.code == GOT {
+            return admitted(seen.id);
+        }
+        if seen.code == SHUT {
+            return refused(fail(CLOSED));
+        }
+        if seen.code == NO_MEM {
+            wake_admitters(&cell);
+            return refused(fail(NO_MEMORY));
+        }
+        rounds = rounds + 1;
+    }
+    let last: Entry = cell.with_lock(|s: &mut SetState| withdraw(&mut s, ticket));
+    wake_admitters(&cell);
+    if last.code == GOT {
+        return admitted(last.id);
+    }
+    refused(fail(TIMEOUT))
+}
+
+fn admit_slot(cell: &Shared<Mutex<SetState>>, deadline_ms: u64) -> Result<Slot, WaitError>
+    uses alloc, thread, time
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => 1 <= e.kind && e.kind <= 5 && -4095 <= e.status && e.status <= 0,
+    }
+{
+    let got: Admitted = admit_cell(&cell, deadline_ms);
+    if got.kind != 0 {
+        return Err(WaitError { kind: got.kind, status: got.status });
+    }
+    Ok(Slot { inner: SlotInner { cell: Some(shared_clone(&cell)), id: got.id } })
+}
+
+fn finish_cell(cell: &Shared<Mutex<SetState>>, id: u64, value: u64, keep: bool) -> bool
+    uses alloc, thread
+{
+    let f: Finished = cell.with_lock(|s: &mut SetState| done(&mut s, id, value, keep));
+    if f.wake {
+        task_unpark(f.task);
+    }
+    wake_admitters(&cell);
+    f.found
+}
+
+fn join_cell(cell: &Shared<Mutex<SetState>>, deadline_ms: u64) -> Result<Vec<u64>, WaitError>
+    uses alloc, thread, time
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => 1 <= e.kind && e.kind <= 5 && -4095 <= e.status && e.status <= 0,
+    }
+{
+    let me: u64 = task_current();
+    let mut rounds: u64 = 0;
+    while rounds < ROUNDS
+        decreases ROUNDS - rounds
+    {
+        let c: Collected = cell.with_lock(|s: &mut SetState| collect(&mut s, me, true));
+        if c.code == GOT {
+            return Ok(collected_results(c));
+        }
+        if c.code == BUSY {
+            return Err(fail(INVALID));
+        }
+        let parked: i64 = task_park(deadline_ms);
+        if parked < 0 {
+            let last: Collected = cell.with_lock(|s: &mut SetState| collect(&mut s, me, false));
+            if last.code == GOT {
+                return Ok(collected_results(last));
+            }
+            let now: u64 = steady_now();
+            return Err(gave_up(parked, now, deadline_ms));
+        }
+        rounds = rounds + 1;
+    }
+    Err(fail(TIMEOUT))
+}
+
+fn close_cell(cell: &Shared<Mutex<SetState>>)
+    uses thread
+{
+    let first: bool = cell.with_lock(|s: &mut SetState| shut(&mut s));
+    wake_admitters(&cell);
+}
+
+fn running_cell(cell: &Shared<Mutex<SetState>>) -> u64
+    uses thread
+{
+    let n: u64 = cell.with_lock(|s: &mut SetState| running_now(&mut s));
+    n
+}
+
+fn lost_cell(cell: &Shared<Mutex<SetState>>) -> u64
+    uses thread
+{
+    let n: u64 = cell.with_lock(|s: &mut SetState| lost_now(&mut s));
+    n
+}
+
+pub fn join_set(limit: u64) -> Result<JoinSet, WaitError> {
+    if limit == 0 {
+        return Err(fail(INVALID));
+    }
+    let live: Vec<u64> = vec_new();
+    let results: Vec<u64> = vec_new();
+    let q: Waiters = Waiters::empty();
+    let state: SetState = SetState {
+        run: Running { limit: limit, running: 0 },
+        closed: false,
+        next_id: 0,
+        live: live,
+        results: results,
+        lost: 0,
+        queue: q,
+        joiner: false,
+        joiner_task: 0,
+    };
+    let made: Option<Shared<Mutex<SetState>>> = shared_try_new(Mutex::new(state));
+    match made {
+        Some(cell) => Ok(JoinSet { cell: Some(cell) }),
+        None => Err(fail(NO_MEMORY)),
+    }
+}
+
+impl JoinSet {
+    pub fn clone(&self) -> Option<JoinSet> {
+        match self.cell {
+            None => None,
+            Some(cell) => Some(JoinSet { cell: Some(shared_clone(&cell)) }),
+        }
+    }
+
+    pub fn admit(&self, deadline_ms: u64) -> Result<Slot, WaitError> {
+        match self.cell {
+            None => {}
+            Some(cell) => {
+                return admit_slot(&cell, deadline_ms);
+            }
+        }
+        Err(fail(CLOSED))
+    }
+
+    pub fn spawn_failed(&self, id: u64) -> bool {
+        match self.cell {
+            None => false,
+            Some(cell) => finish_cell(&cell, id, 0, false),
+        }
+    }
+
+    pub fn running(&self) -> u64 {
+        match self.cell {
+            None => 0,
+            Some(cell) => running_cell(&cell),
+        }
+    }
+
+    pub fn lost(&self) -> u64 {
+        match self.cell {
+            None => 0,
+            Some(cell) => lost_cell(&cell),
+        }
+    }
+
+    pub fn join_all(&self, deadline_ms: u64) -> Result<Vec<u64>, WaitError> {
+        match self.cell {
+            None => {}
+            Some(cell) => {
+                return join_cell(&cell, deadline_ms);
+            }
+        }
+        Err(fail(CLOSED))
+    }
+
+    pub fn close(&self) -> bool {
+        match self.cell {
+            None => false,
+            Some(cell) => {
+                close_cell(&cell);
+                true
+            }
+        }
+    }
+}
+
+impl Slot {
+    pub fn id(&self) -> u64 {
+        self.inner.id
+    }
+
+    pub fn finish(self, value: u64) -> bool {
+        let Slot { inner } = self;
+        let SlotInner { cell, id } = inner;
+        match cell {
+            None => false,
+            Some(c) => finish_cell(&c, id, value, true),
+        }
+    }
+}
+
+#[test]
+fn slots_are_counted_and_results_collected() uses io, alloc, thread, time {
+    let made: Result<JoinSet, WaitError> = join_set(2);
+    match made {
+        Ok(set) => {
+            let a: Result<Slot, WaitError> = set.admit(18446744073709551615);
+            let b: Result<Slot, WaitError> = set.admit(18446744073709551615);
+            print_uint(set.running());
+            println();
+            match a {
+                Ok(s) => {
+                    let f: bool = s.finish(10);
+                }
+                Err(e) => print_uint(99),
+            }
+            match b {
+                Ok(s) => {
+                    let id: u64 = s.id();
+                    let again: bool = set.spawn_failed(id);
+                    print_uint(if again { 1 } else { 0 });
+                    let twice: bool = s.finish(20);
+                    print_uint(if twice { 1 } else { 0 });
+                    println();
+                }
+                Err(e) => print_uint(99),
+            }
+            let all: Result<Vec<u64>, WaitError> = set.join_all(18446744073709551615);
+            match all {
+                Ok(r) => print_uint(r.len() as u64),
+                Err(e) => print_uint(99),
+            }
+            println();
+        }
+        Err(e) => {}
+    }
+}

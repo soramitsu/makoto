@@ -1,0 +1,165 @@
+// The JOSE header of jsonwebtoken 10.4 (header.rs): deserialization of the
+// decoded header bytes exactly as `serde_json::from_slice::<Header>`, and the
+// serialization of `Header::new(alg)` with an optional `kid`.
+//
+// Acceptance (see NOTES.md, "Header"):
+// - the document is one JSON object (the `flatten` field makes serde use
+//   `deserialize_map`, so the array form of structs is refused);
+// - `alg` is present and is the string name of an algorithm, or the
+//   one-member object `{"NAME": null}` (serde_json's externally tagged enum);
+// - `typ`, `cty`, `jku`, `kid`, `x5u`, `x5t`, `x5t#S256`, `enc`, `zip`,
+//   `url`, `nonce` are null or strings; `x5c` and `crit` are null or arrays of
+//   strings; `jwk` is null or a crate `Jwk` (jwt_jwk::crate_jwk_ok);
+// - a known member never repeats; every other member has a string value
+//   (`extras: HashMap<String, String>`), and those may repeat.
+// `crit` is never enforced and `jwk` never used by the crate. Only the
+// members a Niue service reads (`alg`, `typ`, `kid`) are returned.
+
+use json_scan::Span;
+
+/// A deserialized header. `typ` and `kid` are the spans of their string
+/// tokens in the decoded header (quotes included), or `0..0` when the member
+/// is absent or null.
+#[derive(Copy)]
+pub struct Header {
+    pub alg: u8,
+    pub typ_start: usize,
+    pub typ_end: usize,
+    pub kid_start: usize,
+    pub kid_end: usize,
+    /// The number of members outside the known fields (`extras`).
+    pub extras: usize,
+}
+
+/// `extra_count` refusal.
+pub const NO_COUNT: usize = 18446744073709551615;
+
+/// The index of the known header field named by the key token `key`
+/// (1 `typ`, 2 `alg`, 3 `cty`, 4 `jku`, 5 `jwk`, 6 `kid`, 7 `x5u`, 8 `x5c`,
+/// 9 `x5t`, 10 `x5t#S256`, 11 `crit`, 12 `enc`, 13 `zip`, 14 `url`,
+/// 15 `nonce`), compared after unescaping, or 0.
+pub fn field(data: &[u8], key: Span) -> usize
+    ensures result <= 15;
+
+example field(b"\"alg\"", Span { start: 0, end: 5 }) == 2;
+example field(b"\"x5t#S256\"", Span { start: 0, end: 10 }) == 10;
+example field(b"\"\\u006bid\"", Span { start: 0, end: 10 }) == 6;
+example field(b"\"ALG\"", Span { start: 0, end: 5 }) == 0;
+example field(b"\"alg\"", Span { start: 0, end: 5 }) != 16;
+
+/// The algorithm of an `alg` value: its string form or the externally tagged
+/// form `{"NAME": null}`; `ALG_NONE` otherwise.
+pub fn alg_value(data: &[u8], s: Span) -> u8
+    ensures result <= 12;
+
+example alg_value(b"\"EdDSA\"", Span { start: 0, end: 7 }) == 12;
+example alg_value(b"{\"ES256\":null}", Span { start: 0, end: 14 }) == 4;
+example alg_value(b"{\"ES256\":{}}", Span { start: 0, end: 12 }) == 0;
+example alg_value(b"[\"ES256\"]", Span { start: 0, end: 9 }) == 0;
+example alg_value(b"\"EdDSA\"", Span { start: 0, end: 7 }) != 13;
+
+/// The number of members of the object `root` whose names are not known
+/// header fields, or `NO_COUNT` when one of them has a value that is not a
+/// string (`extras` is a `HashMap<String, String>`) or the object is malformed.
+pub fn extra_count(data: &[u8], root: Span) -> usize
+    ensures result != NO_COUNT ==> result <= data.len();
+
+example extra_count(b"{\"alg\":1,\"x\":\"y\"}", Span { start: 0, end: 17 }) == 1;
+example extra_count(b"{\"x\":\"y\",\"x\":\"z\"}", Span { start: 0, end: 17 }) == 2;
+example extra_count(b"{\"x\":1}", Span { start: 0, end: 7 }) == NO_COUNT;
+example extra_count(b"{\"x\":\"y\"}", Span { start: 0, end: 9 }) != 18446744073709551614;
+
+/// Deserializes the decoded header `data` (the whole slice) as the crate's
+/// `Header`. Errors are `JSON`.
+pub fn parse(data: &[u8]) -> Result<Header, u8>
+    ensures is_ok(result) ==> 1 <= unwrap_spec(result).alg && unwrap_spec(result).alg <= 12
+    ensures is_ok(result) ==> unwrap_spec(result).typ_start <= unwrap_spec(result).typ_end
+        && unwrap_spec(result).typ_end <= data.len()
+    ensures is_ok(result) ==> unwrap_spec(result).kid_start <= unwrap_spec(result).kid_end
+        && unwrap_spec(result).kid_end <= data.len()
+    ensures is_err(result) ==> result == Err(jwt_alg::JSON);
+
+example parse(b"{\"alg\":\"EdDSA\",\"typ\":\"JWT\"}") == Ok(Header {
+    alg: 12,
+    typ_start: 21,
+    typ_end: 26,
+    kid_start: 0,
+    kid_end: 0,
+    extras: 0,
+});
+example parse(b"{\"typ\":\"JWT\"}") == Err(jwt_alg::JSON);
+example parse(b"{\"alg\":\"EdDSA\",\"x\":1}") == Err(jwt_alg::JSON);
+example parse(b"{\"alg\":\"EdDSA\",\"typ\":null,\"typ\":null}") == Err(jwt_alg::JSON);
+example parse(b"[\"EdDSA\"]") == Err(jwt_alg::JSON);
+example parse(b"{\"alg\":\"none\"}") != Ok(Header {
+    alg: 13,
+    typ_start: 0,
+    typ_end: 0,
+    kid_start: 0,
+    kid_end: 0,
+    extras: 0,
+});
+
+/// Bytes serde_json writes for the byte `b` inside a string: 2 for `"`, `\`
+/// and the five named controls, 6 for any other byte below 0x20 (`\u00XX`),
+/// 1 otherwise.
+pub spec fn esc_size(b: u8) -> int {
+    if b == 34 || b == 92 || b == 8 || b == 9 || b == 10 || b == 12 || b == 13 {
+        2
+    } else if b < 32 {
+        6
+    } else {
+        1
+    }
+}
+
+/// Bytes the escaped form of `text[j..n)` takes (`n` is `text.len()` at
+/// every use).
+pub spec fn esc_rest(text: Seq<u8>, j: int, n: int) -> int
+    decreases n - j
+{
+    if j >= n {
+        0
+    } else if j < 0 || n > text.len() {
+        0
+    } else {
+        esc_size(text[j]) + esc_rest(text, j + 1, n)
+    }
+}
+
+/// Writes `text` as a JSON string the way serde_json's serializer escapes it
+/// (`"` and `\` with a backslash; \b \t \n \f \r; other bytes below 0x20 as
+/// `\u00XX` with lowercase hex; everything else unchanged) into `out` from
+/// `at`. Returns the new end, `at + 2 + esc_rest(text, 0, text.len())`, or 0 when it does
+/// not fit; the size is checked before the first write, so a refusal leaves
+/// `out` unchanged.
+pub fn put_string(out: &mut [u8], at: usize, text: &[u8]) -> usize
+    ensures result == 0 || (at < result && result <= out.len())
+    ensures result != 0 ==> (result as int) == (at as int) + 2 + esc_rest(text@, 0, text.len())
+    ensures result == 0 ==> forall |k in 0..out.len()| out[k] == old(out)[k]
+    ensures out.len() == old(out).len();
+
+example put_string([0u8; 4] => [34u8, 97, 98, 34], 0, b"ab") == 4;
+example put_string([0u8; 8] => [0u8, 34, 92, 34, 92, 110, 34, 0], 1, b"\"\n") == 7;
+example put_string([0u8; 3] => [0u8; 3], 0, b"ab") == 0;
+example put_string([0u8; 3] => [0u8; 3], 0, b"ab") != 4;
+example put_string([7u8; 4] => [7u8; 4], 1, b"\n") == 0;
+example put_string([7u8; 5] => [7u8, 34, 92, 110, 34], 1, b"\n") == 5;
+example put_string([0u8; 7] => [0u8; 7], 0, [1u8]) == 0;
+example put_string([0u8; 8] => [34u8, 92, 117, 48, 48, 48, 49, 34], 0, [1u8]) == 8;
+
+/// The JSON of `Header::new(alg)` with `kid` set when `has_kid`:
+/// `{"typ":"JWT","alg":"NAME"}` or `{"typ":"JWT","alg":"NAME","kid":KID}`,
+/// written as `serde_json::to_vec` does (struct field order, compact
+/// escaping). Returns the length; `BUFFER` when `out` is too small, `JSON`
+/// when `kid` is not UTF-8, `UNSUPPORTED` for no algorithm. Every refusal is
+/// decided before the first write and leaves `out` unchanged.
+pub fn write_new(alg: u8, kid: &[u8], has_kid: bool, out: &mut [u8]) -> Result<usize, u8>
+    ensures is_ok(result) ==> unwrap_spec(result) <= out.len()
+    ensures is_err(result) ==> forall |k in 0..out.len()| out[k] == old(out)[k]
+    ensures out.len() == old(out).len();
+
+example write_new(12, b"", false, [0u8; 27] => [123u8, 34, 116, 121, 112, 34, 58, 34, 74, 87, 84, 34, 44, 34, 97, 108, 103, 34, 58, 34, 69, 100, 68, 83, 65, 34, 125]) == Ok(27);
+example write_new(12, b"", false, [] => []) == Err(jwt_alg::BUFFER);
+example write_new(12, b"", false, [] => []) != Ok(1);
+example write_new(12, b"k", true, [0u8; 30] => [0u8; 30]) == Err(jwt_alg::BUFFER);

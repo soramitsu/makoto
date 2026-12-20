@@ -1,0 +1,144 @@
+// A bounded pool of connections for unary gRPC calls, shared by any number of caller tasks.
+//
+// Concurrency design. Each connection is owned by one worker task: the linear
+// `socket::TlsStream`, the `h2` engine and the buffers live in that task's locals and are
+// never shared, so the host's rule of one blocking operation per handle holds by
+// construction, and a stream that fails is closed by the task that owns it. A worker
+// carries one call at a time (one HTTP/2 stream per connection at a time). Callers and
+// workers meet in one `Shared<Mutex<Board>>`: a fixed array of job slots (workers +
+// queue), FIFO by sequence number. A caller moves its request into a free slot, wakes an
+// idle worker and parks until its slot is done; a worker takes the oldest queued job,
+// runs the call on its connection, moves the response into the slot and wakes the
+// caller. Wake-ups use `task_unpark`, whose permit makes a wake that arrives before the
+// park return at once; every wait re-checks the slot, so stray wakes are harmless.
+//
+// Why not one multiplexed connection with a driver task: a task cannot wait on its socket
+// and on a request channel at once (no select; a blocking read holds the handle), and a
+// linear stream cannot be placed in a `Shared` or `Vec` (E0666) for a second task to
+// write. Polling with short read deadlines would add latency and CPU. N connections with
+// one stream each need N TLS handshakes and N server connections instead of one; the
+// services bound in-flight calls far below 64 (niue-core: 24 per state owner).
+//
+// Bounds: at most `MAX_WORKERS` connections and `MAX_QUEUE` waiting jobs per pool; a call
+// that finds every slot taken fails at once with RESOURCE_EXHAUSTED and nothing sent
+// (tonic's channel would make it wait for buffer room instead). No queue grows without
+// bound. A caller waits for a queued job only until the call's deadline, and for a running
+// one until the deadline plus `GRACE_MS` (the worker's own socket operations end at the
+// deadline); a job given up while running is marked abandoned and its slot is freed by
+// the worker when the call returns.
+
+use tn_call::Outcome;
+use tn_call::Target;
+use tn_call::Reply;
+
+pub const MAX_WORKERS: u64 = 64;
+pub const MAX_QUEUE: u64 = 256;
+/// How long past the call's deadline a caller waits for a running job to report.
+pub const GRACE_MS: u64 = 5000;
+/// How long an idle worker parks before looking at the board again.
+pub const IDLE_PARK_MS: u64 = 60000;
+
+/// One request moved through the board.
+pub struct Work {
+    path: Vec<u8>,
+    token: Vec<u8>,
+    msg: Vec<u8>,
+    timed: bool,
+    max_recv: usize,
+    deadline: u64,
+}
+
+/// One response moved back.
+pub struct Done {
+    outcome: Outcome,
+    body: Vec<u8>,
+    message: Vec<u8>,
+    details: Vec<u8>,
+}
+
+/// One job slot.
+pub struct Job {
+    state: u8,
+    seq: u64,
+    caller: u64,
+    work: Work,
+    done: Done,
+}
+
+/// The state callers and workers share.
+pub struct Board {
+    jobs: Vec<Job>,
+    next_seq: u64,
+    idle: Vec<u64>,
+    closed: bool,
+    workers: u64,
+}
+
+/// A pool handle; clone it (`share`) for each task.
+pub struct Pool {
+    cell: Option<Shared<Mutex<Board>>>,
+}
+
+/// Whether the handle refers to a pool.
+pub spec fn live(p: Pool) -> bool {
+    match p.cell { Some(_) => true, None => false }
+}
+
+/// Starts a pool of `workers` connections to `t` with room for `queue` waiting calls.
+/// `None` when `t` is not usable (`tn_call::target_ok`), the sizes are out of range (1 to
+/// `MAX_WORKERS`, 0 to `MAX_QUEUE`), memory runs out or no worker task could be started.
+/// Workers connect on their first call, not here.
+pub fn start(t: &Target, workers: u64, queue: u64) -> Option<Pool>
+    uses alloc, net, time, thread
+    ensures match result { Some(p) => live(p), None => true };
+
+example start(Target { host: [], port: 0, server_name: [], authority: [], roots: [], cert_chain: [],
+    key: [], pins: [], connect_ms: 0, max_send: 0 }, 0, 0) admits None;
+example start(Target { host: [], port: 0, server_name: [], authority: [], roots: [], cert_chain: [],
+    key: [], pins: [], connect_ms: 0, max_send: 0 }, 0, 0) forbids Some(Pool { cell: None });
+
+/// Another handle to the same pool (`None` for a handle that refers to none).
+pub fn share(p: &Pool) -> Option<Pool>
+    ensures match p.cell {
+        None => match result { Some(_) => false, None => true },
+        Some(_) => match result { Some(q) => live(q), None => false },
+    };
+
+example share(Pool { cell: None }) admits None;
+example share(Pool { cell: None }) forbids Some(Pool { cell: None });
+
+/// One unary call of `path` with the encoded message `msg` (moved to the worker), carrying
+/// `token` as `authorization: Bearer <token>` when it is not empty and `grpc-timeout` when
+/// `timed`, accepting a response message of at most `max_recv` octets, and ending by
+/// `deadline` (absolute `os_steady_ms` milliseconds; `deadline::NEVER` for none). On
+/// success `reply.body` is the response message.
+pub fn call(
+    p: &Pool,
+    path: &[u8],
+    token: &[u8],
+    timed: bool,
+    msg: Vec<u8>,
+    max_recv: usize,
+    deadline: u64,
+    reply: &mut Reply,
+) -> Outcome
+    uses alloc, thread, time
+    ensures tn_call::outcome_ok(result);
+
+example call(Pool { cell: None }, [47], [], false, [], 16, 0,
+    Reply { body: [], message: [], details: [] } => Reply { body: [], message: [], details: [] })
+    admits Outcome { ok: false, kind: 5, code: 14, sent: false, refused: false, fresh: false, h2: 0,
+        net: 0, http: 0, ended: false, status_zero: false, complete: false };
+example call(Pool { cell: None }, [47], [], false, [], 16, 0,
+    Reply { body: [], message: [], details: [] } => Reply { body: [], message: [], details: [] })
+    forbids Outcome { ok: true, kind: 0, code: 0, sent: false, refused: false, fresh: false, h2: 0,
+        net: 0, http: 0, ended: false, status_zero: false, complete: false };
+
+/// Stops the pool: new calls are refused, queued calls still run, then the workers close
+/// their connections and end.
+pub fn close(p: &Pool) -> bool
+    uses alloc, thread
+    ensures match p.cell { None => !result, Some(_) => true };
+
+example close(Pool { cell: None }) admits false;
+example close(Pool { cell: None }) forbids true;

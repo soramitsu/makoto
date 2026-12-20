@@ -1,0 +1,316 @@
+// WebSocket client for the conformance driver client_peer.py (loopback only).
+//
+// usage: websocket_client_conformance PORT COUNT
+//
+// Makes COUNT connections to 127.0.0.1:PORT one after the other. Each one does the
+// opening handshake (tungstenite 0.26 request and response rules) for the target
+// `/events`, then echoes every text or binary message with the same type, answers
+// pings, echoes the peer's close, and on the text message `please close` runs the
+// closing handshake itself with code 1000 and reason `bye`. A protocol error is
+// answered with a close carrying `ws_proto::error_code`. One line per connection:
+//
+//   conn I connect STATUS                 the TCP connection failed
+//   conn I handshake EVENT                the opening handshake failed
+//   conn I close CODE LEN msgs M          the peer closed; CODE 0 means no status code
+//   conn I closed EVENT msgs M            our closing handshake ended with EVENT
+//   conn I error EVENT sent CODE msgs M len L  a protocol error; a close CODE was sent
+//   conn I io EVENT msgs M len L               the transport ended or failed
+//   conn I send EVENT msgs M              an echo could not be sent
+
+use ws_conn::Conn;
+use ws_conn::EV_TEXT;
+use ws_conn::EV_BINARY;
+use ws_conn::EV_CLOSE;
+use ws_conn::EV_PING;
+use ws_conn::EV_PONG;
+use ws_io::Io;
+use ws_io::io_close;
+use ws_io::read_event;
+use ws_io::send_frame;
+use ws_io::send_close;
+use ws_io::close_handshake;
+use ws_io::client_handshake;
+use ws_proto::error_code;
+
+const NEVER: u64 = 18446744073709551615;
+const MAX_FRAME: u64 = 1048576;
+const MAX_MESSAGE: u64 = 1048576;
+const INB: usize = 1048600;
+const MSG: usize = 1048576;
+const WBUF: usize = 1048600;
+const IDLE_MS: u64 = 10000;
+
+const L_CONNECT: u8 = 0;
+const L_HANDSHAKE: u8 = 1;
+const L_CLOSE: u8 = 2;
+const L_ERROR: u8 = 3;
+const L_IO: u8 = 4;
+const L_SEND: u8 = 5;
+const L_CLOSED: u8 = 6;
+
+fn arg_number(i: usize) -> u64
+    uses env
+{
+    let mut digits: [u8; 12] = [0u8; 12];
+    let n: i64 = os_arg(i, &mut digits);
+    if n < 1 || n > 9 {
+        return 0;
+    }
+    let len: usize = n as usize;
+    let mut v: u64 = 0;
+    let mut k: usize = 0;
+    while k < len
+        invariant k <= len && len <= 9 && v < 1000000000
+        decreases len - k
+    {
+        let c: u8 = digits[k];
+        if c < 48 || c > 57 {
+            return 0;
+        }
+        if v >= 100000000 {
+            return 0;
+        }
+        v = v * 10 + ((c - 48) as u64);
+        k = k + 1;
+    }
+    v
+}
+
+/// `n` zero bytes, or fewer when allocation fails.
+fn zeros(n: usize) -> Vec<u8>
+    uses alloc
+{
+    let mut v: Vec<u8> = vec_new();
+    let ok: bool = vec_try_reserve(&mut v, n);
+    if !ok {
+        return v;
+    }
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n
+        decreases n - i
+    {
+        if v.len() >= vec_capacity(&v) {
+            return v;
+        }
+        vec_push(&mut v, 0);
+        i = i + 1;
+    }
+    v
+}
+
+fn line(idx: u64, what: u8, event: i64)
+    uses io
+{
+    print_str("conn ");
+    print_uint(idx);
+    if what == L_CONNECT {
+        print_str(" connect ");
+    } else if what == L_HANDSHAKE {
+        print_str(" handshake ");
+    } else if what == L_CLOSE {
+        print_str(" close ");
+    } else if what == L_ERROR {
+        print_str(" error ");
+    } else if what == L_IO {
+        print_str(" io ");
+    } else if what == L_CLOSED {
+        print_str(" closed ");
+    } else {
+        print_str(" send ");
+    }
+    print_int(event);
+}
+
+fn msgs_line(msgs: u64)
+    uses io
+{
+    print_str(" msgs ");
+    print_uint(msgs);
+    println();
+}
+
+/// `msg[0..len)` is the text `please close`.
+fn is_close_request(msg: &[u8], len: usize) -> bool {
+    let want: [u8; 12] = [112, 108, 101, 97, 115, 101, 32, 99, 108, 111, 115, 101];
+    if len != 12 || msg.len() < 12 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < 12
+        invariant i <= 12 && msg.len() >= 12
+        decreases 12 - i
+    {
+        if msg[i] != want[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+/// Write `127.0.0.1:PORT` (as tungstenite sends the authority) to `out`; returns its length.
+fn host_with_port(out: &mut [u8], port: u16) -> usize
+    requires out.len() >= 15
+    ensures result <= 15 && out.len() == old(out).len()
+{
+    let prefix: [u8; 10] = [49, 50, 55, 46, 48, 46, 48, 46, 49, 58];
+    let mut i: usize = 0;
+    while i < 10
+        invariant i <= 10 && out.len() >= 15 && out.len() == old(out).len()
+        decreases 10 - i
+    {
+        out[i] = prefix[i];
+        i = i + 1;
+    }
+    let mut digits: [u8; 5] = [0u8; 5];
+    let mut n: u64 = port as u64;
+    let mut k: usize = 0;
+    while k < 5
+        invariant k <= 5
+        decreases 5 - k
+    {
+        digits[k] = ((n % 10) as u8) + 48;
+        n = n / 10;
+        k = k + 1;
+        if n == 0 {
+            return copy_digits(&mut out, &digits, k);
+        }
+    }
+    copy_digits(&mut out, &digits, 5)
+}
+
+/// Append `digits[0..k)` reversed after the 10-byte prefix.
+fn copy_digits(out: &mut [u8], digits: &[u8], k: usize) -> usize
+    requires out.len() >= 15 && k <= 5 && digits.len() >= 5
+    ensures result <= 15 && out.len() == old(out).len()
+{
+    let mut j: usize = 0;
+    while j < k
+        invariant j <= k && k <= 5 && out.len() >= 15 && out.len() == old(out).len()
+        decreases k - j
+    {
+        out[10 + j] = digits[k - 1 - j];
+        j = j + 1;
+    }
+    10 + k
+}
+
+partial fn run(io: &Io, inb: &mut [u8], msg: &mut [u8], ctl: &mut [u8], wbuf: &mut [u8], port: u16, idx: u64) -> u64
+    uses io, net, time, rand
+{
+    let mut clock: deadline::Clock = deadline::clock();
+    let d0: u64 = clock.after(IDLE_MS);
+    let mut host: [u8; 16] = [0u8; 16];
+    let hn: usize = host_with_port(&mut host, port);
+    let c0: Conn = client_handshake(&io, &host[0..hn], b"/events", &mut inb, &mut wbuf, MAX_MESSAGE, MAX_FRAME, d0);
+    if c0.event != 0 {
+        line(idx, L_HANDSHAKE, c0.event);
+        println();
+        return 0;
+    }
+    let mut c: Conn = c0;
+    let mut msgs: u64 = 0;
+    while msgs < NEVER
+        invariant ws_conn::conn_ok(c, inb.len() as int)
+        invariant inb.len() == old(inb).len() && msg.len() == old(msg).len()
+        invariant ctl.len() == old(ctl).len() && wbuf.len() == old(wbuf).len()
+    {
+        let d: u64 = clock.after(IDLE_MS);
+        let e: Conn = read_event(&io, c, &mut inb, &mut msg, &mut ctl, &mut wbuf, d);
+        if e.event == EV_TEXT && is_close_request(&msg, e.len) {
+            let k: Conn = close_handshake(&io, e, 1000, b"bye", &mut inb, &mut msg, &mut ctl, &mut wbuf, d);
+            line(idx, L_CLOSED, k.event);
+            print_str(" code ");
+            print_uint(k.code as u64);
+            msgs_line(msgs);
+            return msgs;
+        }
+        if e.event == EV_TEXT || e.event == EV_BINARY {
+            let op: u8 = if e.event == EV_TEXT { 1 } else { 2 };
+            let k: Conn = send_frame(&io, e, op, true, &msg, 0, e.len, &mut wbuf, d);
+            if k.event != 0 {
+                line(idx, L_SEND, k.event);
+                msgs_line(msgs);
+                return msgs;
+            }
+            if msgs < NEVER {
+                msgs = msgs + 1;
+            }
+            c = Conn { p: k.p, start: e.start, end: e.end, event: 0, len: 0, code: 0 };
+        } else if e.event == EV_PING || e.event == EV_PONG {
+            c = e;
+        } else if e.event == EV_CLOSE {
+            line(idx, L_CLOSE, e.code as i64);
+            print_str(" ");
+            print_uint(e.len as u64);
+            msgs_line(msgs);
+            return msgs;
+        } else if e.event < 0 && e.event >= -34 {
+            let code: u16 = error_code(e.event);
+            let k: Conn = send_close(&io, e, code, b"", &mut wbuf, d);
+            line(idx, L_ERROR, e.event);
+            print_str(" sent ");
+            print_uint(code as u64);
+            print_str(" msgs ");
+            print_uint(msgs);
+            print_str(" len ");
+            print_uint(e.len as u64);
+            println();
+            return msgs;
+        } else {
+            line(idx, L_IO, e.event);
+            print_str(" msgs ");
+            print_uint(msgs);
+            print_str(" len ");
+            print_uint(e.len as u64);
+            println();
+            return msgs;
+        }
+    }
+    msgs
+}
+
+partial fn main() -> u8
+    uses io, env, alloc, net, time, thread, rand
+{
+    let port_arg: u64 = arg_number(1);
+    let count: u64 = arg_number(2);
+    if port_arg == 0 || port_arg > 65535 {
+        print_str("usage: websocket_client_conformance PORT COUNT");
+        println();
+        return 2;
+    }
+    let port: u16 = port_arg as u16;
+    let mut inb: Vec<u8> = zeros(INB);
+    let mut msg: Vec<u8> = zeros(MSG);
+    let mut wbuf: Vec<u8> = zeros(WBUF);
+    let mut ctl: [u8; 125] = [0u8; 125];
+    if inb.len() != INB || msg.len() != MSG || wbuf.len() != WBUF {
+        print_str("out of memory");
+        println();
+        return 1;
+    }
+    let mut clock: deadline::Clock = deadline::clock();
+    let mut made: u64 = 0;
+    while made < count {
+        let d: u64 = clock.after(10000);
+        let conn: Result<socket::TcpStream, socket::NetError> = socket::connect(b"127.0.0.1", port, d);
+        match conn {
+            Ok(s) => {
+                let io: Io = Io::Tcp(s);
+                let n: u64 = run(&io, &mut inb, &mut msg, &mut ctl, &mut wbuf, port, made);
+                let closed: i64 = io_close(io);
+            }
+            Err(e) => {
+                line(made, L_CONNECT, e.status);
+                println();
+            }
+        }
+        made = made + 1;
+    }
+    print_str("done ");
+    print_uint(made);
+    println();
+    0
+}

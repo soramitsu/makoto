@@ -1,0 +1,93 @@
+// Accept-Language choice: bodies. Contracts are in ue_language.spec.mkt.
+
+use locale::GwState;
+use locale::GW_START;
+use locale::FiState;
+use locale::FI_START;
+use language_tags::Tag;
+
+pub fn item_kind(value: &[u8], it: Item) -> u8 {
+    if it.any {
+        return 0;
+    }
+    if language_tags::eq_ignore_case(&value, it.start, it.primary_end, b"en") {
+        return 1;
+    }
+    if language_tags::eq_ignore_case(&value, it.start, it.primary_end, b"niu") {
+        return 2;
+    }
+    if language_tags::eq_ignore_case(&value, it.start, it.primary_end, b"ja") {
+        return 3;
+    }
+    4
+}
+
+pub fn gateway_language(value: &[u8]) -> Language {
+    let bad: usize = language_tags::first_invisible(&value);
+    if bad != value.len() {
+        return Language::English;
+    }
+    // i18n.rs skips an item whose quality is not above the current weight and stops at
+    // weight 1000; `gw_observe` leaves the state unchanged for such items, so observing
+    // every item in order gives the same state.
+    let mut s: GwState = GW_START;
+    let mut at: usize = 0;
+    let mut position: u64 = 0;
+    while at < value.len()
+        invariant at <= value.len()
+        invariant position <= at as u64
+        decreases value.len() - at
+    {
+        let it: Item = language_tags::next_item(&value, at);
+        if !it.found {
+            return locale::gw_finish(&s, true);
+        }
+        let kind: u8 = item_kind(&value, it);
+        locale::gw_observe(&mut s, kind, it.quality, position);
+        position += 1;
+        at = it.next;
+    }
+    locale::gw_finish(&s, true)
+}
+
+pub fn selected_tag(tag: &[u8]) -> u8 {
+    let t: Tag = language_tags::parse_trimmed(&tag);
+    if !t.ok {
+        return 0;
+    }
+    if language_tags::eq_ignore_case(&tag, t.start, t.primary_end, b"en") {
+        return 1;
+    }
+    if language_tags::eq_ignore_case(&tag, t.start, t.primary_end, b"niu") {
+        return 2;
+    }
+    if language_tags::eq_ignore_case(&tag, t.start, t.primary_end, b"ja") {
+        return 3;
+    }
+    0
+}
+
+pub fn fi_language(selected: u8, value: &[u8]) -> Language {
+    let mut s: FiState = FI_START;
+    let bad: usize = language_tags::first_invisible(&value);
+    if bad != value.len() {
+        return locale::fi_finish(&s, selected, false);
+    }
+    let mut at: usize = 0;
+    let mut position: u64 = 0;
+    while at < value.len()
+        invariant at <= value.len()
+        invariant position <= at as u64
+        decreases value.len() - at
+    {
+        let it: Item = language_tags::next_item(&value, at);
+        if !it.found {
+            return locale::fi_finish(&s, selected, true);
+        }
+        let kind: u8 = item_kind(&value, it);
+        locale::fi_observe(&mut s, kind, it.quality, position);
+        position += 1;
+        at = it.next;
+    }
+    locale::fi_finish(&s, selected, true)
+}

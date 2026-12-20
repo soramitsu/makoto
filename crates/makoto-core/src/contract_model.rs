@@ -430,6 +430,7 @@ mod tests {
             public: true,
             test: false,
             inline_always: false,
+            clear_registers: false,
             contract_cases: vec![],
             params,
             ret: Ty::Unit,

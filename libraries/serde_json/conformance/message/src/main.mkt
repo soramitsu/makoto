@@ -1,0 +1,479 @@
+// Conformance driver for json_message. Reads records from standard input and
+// prints one line per record; compare_message.py builds the records and
+// derives every expected line independently (serde_oracle.py, the Rust
+// Debug model of conformance/debug, its own transcription of error.rs
+// `parse_line_col`).
+//
+// Integers are big-endian. A text is a 2-byte length and that many bytes (at
+// most 4096). `cap` and `at` are 2 bytes each; `index` is 8 bytes.
+//   'c' code(1) cap at                      -> code_text
+//   'l' index text(data)                    -> `<line_of> <column_of>`
+//   'p' index cap at text(data)             -> put_position
+//   's' code(1) index cap at text(data)     -> syntax_message
+//   't' cap at text                         -> put_text
+//   'u' cap at v(8)                         -> put_u64
+//   'i' cap at v(8)                         -> put_i64 (v as two's complement)
+//   'x' kind(1) bits(8) cap at text         -> put_unexpected
+//   'T' kind(1) bits(8) cap at text text    -> invalid_type(text, expected)
+//   'V' kind(1) bits(8) cap at text text    -> invalid_value(text, expected)
+//   'n' len(8) cap at text                  -> invalid_length
+//   'm' cap at text                         -> missing_field
+//   'd' cap at text                         -> duplicate_field
+//   'o' cap at text                         -> one_of
+//   'f' cap at text text                    -> unknown_field(field, names)
+//   'v' cap at text text                    -> unknown_variant(variant, names)
+//   'M' index cap at text(msg) text(data)   -> custom_message
+// A writer record prints `<result> <hex of out[0..cap]>`: `out` is a buffer
+// of `cap` bytes (at most 32768) filled with 0xFF before the call, and the
+// function receives exactly that slice.
+
+const HEX: [u8; 16] = b"0123456789abcdef";
+const TEXT_MAX: usize = 4096;
+const OUT_MAX: usize = 32768;
+
+fn read_uint(width: usize) -> Option<u64>
+    uses io
+{
+    let mut v: u64 = 0;
+    let mut i: usize = 0;
+    while i < width && i < 8
+        invariant i <= width
+        decreases width - i
+    {
+        let b = match read_byte() {
+            Some(x) => x,
+            None => {
+                return None;
+            }
+        };
+        v = (v <<% 8u32) | (b as u64);
+        i += 1;
+    }
+    Some(v)
+}
+
+/// Reads a 2-byte length and that many bytes into `buf`; the length, or
+/// None on EOF or a length above TEXT_MAX.
+fn read_text(buf: &mut [u8]) -> Option<usize>
+    uses io
+    requires buf.len() == TEXT_MAX
+{
+    let size = buf.len();
+    let length = match read_uint(2) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    if length > 4096 {
+        return None;
+    }
+    let n = length as usize;
+    let mut k: usize = 0;
+    while k < n
+        invariant k <= n && n <= TEXT_MAX && size == buf.len() && size == TEXT_MAX
+        decreases n - k
+    {
+        let b = match read_byte() {
+            Some(x) => x,
+            None => {
+                return None;
+            }
+        };
+        buf[k] = b;
+        k += 1;
+    }
+    Some(n)
+}
+
+/// Prints `out[from..to]` as lowercase hex, 128 bytes at a time.
+fn print_hex(out: &[u8], from: usize, to: usize)
+    uses io
+    requires from <= to && to <= out.len()
+{
+    let mut line: [u8; 256] = [0u8; 256];
+    let mut n: usize = 0;
+    let mut i = from;
+    while i < to
+        invariant from <= i && i <= to && to <= out.len() && n <= 256
+        decreases to - i
+    {
+        if n > 254 {
+            print_bytes(&line[0..n]);
+            n = 0;
+        }
+        let b = out[i];
+        line[n] = HEX[(b / 16) as usize];
+        line[n + 1] = HEX[(b % 16) as usize];
+        n += 2;
+        i += 1;
+    }
+    print_bytes(&line[0..n]);
+}
+
+/// Fills `out[0..cap]` with 0xFF.
+fn fill(out: &mut [u8], cap: usize)
+    requires cap <= out.len()
+{
+    let size = out.len();
+    let mut j: usize = 0;
+    while j < cap
+        invariant j <= cap && cap <= size && size == out.len()
+        decreases cap - j
+    {
+        out[j] = 255;
+        j += 1;
+    }
+}
+
+fn report(out: &[u8], cap: usize, r: usize)
+    uses io
+    requires cap <= out.len()
+{
+    print_uint(r as u64);
+    print_str(" ");
+    print_hex(&out, 0, cap);
+}
+
+/// Reads `cap` and `at`; `cap` is clamped to OUT_MAX.
+fn read_cap() -> Option<usize>
+    uses io
+{
+    let c = match read_uint(2) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let mut cap = c as usize;
+    if cap > OUT_MAX {
+        cap = OUT_MAX;
+    }
+    Some(cap)
+}
+
+fn read_at() -> Option<usize>
+    uses io
+{
+    let a = match read_uint(2) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    Some(a as usize)
+}
+
+fn op_code() -> u8
+    uses io
+{
+    let code = match read_uint(1) { Some(v) => v, None => { return 1; } };
+    let cap = match read_cap() { Some(v) => v, None => { return 1; } };
+    if cap > OUT_MAX {
+        return 3;
+    }
+    let at = match read_at() { Some(v) => v, None => { return 1; } };
+    let mut out: [u8; 32768] = [0u8; 32768];
+    fill(&mut out, cap);
+    let r = json_message::code_text(code as% u8, &mut out[0..cap], at);
+    report(&out, cap, r);
+    0
+}
+
+fn op_lines() -> u8
+    uses io
+{
+    let index = match read_uint(8) { Some(v) => v, None => { return 1; } };
+    let mut data: [u8; 4096] = [0u8; 4096];
+    let n_read = read_text(&mut data);
+    let n = match n_read { Some(v) => v, None => { return 1; } };
+    if n > TEXT_MAX {
+        return 3;
+    }
+    let line = json_message::line_of(&data[0..n], index as usize);
+    let column = json_message::column_of(&data[0..n], index as usize);
+    print_uint(line as u64);
+    print_str(" ");
+    print_uint(column as u64);
+    0
+}
+
+fn op_position(with_code: bool) -> u8
+    uses io
+{
+    let mut code: u64 = 0;
+    if with_code {
+        code = match read_uint(1) { Some(v) => v, None => { return 1; } };
+    }
+    let index = match read_uint(8) { Some(v) => v, None => { return 1; } };
+    let cap = match read_cap() { Some(v) => v, None => { return 1; } };
+    if cap > OUT_MAX {
+        return 3;
+    }
+    let at = match read_at() { Some(v) => v, None => { return 1; } };
+    let mut data: [u8; 4096] = [0u8; 4096];
+    let n_read = read_text(&mut data);
+    let n = match n_read { Some(v) => v, None => { return 1; } };
+    if n > TEXT_MAX {
+        return 3;
+    }
+    let mut out: [u8; 32768] = [0u8; 32768];
+    fill(&mut out, cap);
+    let mut r: usize = 0;
+    if with_code {
+        r = json_message::syntax_message(&data[0..n], code as% u8, index as usize, &mut out[0..cap], at);
+    } else {
+        r = json_message::put_position(&data[0..n], index as usize, &mut out[0..cap], at);
+    }
+    report(&out, cap, r);
+    0
+}
+
+fn op_number(op: u8) -> u8
+    uses io
+{
+    let cap = match read_cap() { Some(v) => v, None => { return 1; } };
+    if cap > OUT_MAX {
+        return 3;
+    }
+    let at = match read_at() { Some(v) => v, None => { return 1; } };
+    let v = match read_uint(8) { Some(x) => x, None => { return 1; } };
+    let mut out: [u8; 32768] = [0u8; 32768];
+    fill(&mut out, cap);
+    let mut r: usize = 0;
+    if op == 117 {
+        r = json_message::put_u64(&mut out[0..cap], at, v);
+    } else {
+        r = json_message::put_i64(&mut out[0..cap], at, v as% i64);
+    }
+    report(&out, cap, r);
+    0
+}
+
+fn op_unexpected(op: u8) -> u8
+    uses io
+{
+    let kind = match read_uint(1) { Some(v) => v, None => { return 1; } };
+    let bits = match read_uint(8) { Some(v) => v, None => { return 1; } };
+    let cap = match read_cap() { Some(v) => v, None => { return 1; } };
+    if cap > OUT_MAX {
+        return 3;
+    }
+    let at = match read_at() { Some(v) => v, None => { return 1; } };
+    let mut text: [u8; 4096] = [0u8; 4096];
+    let n_read = read_text(&mut text);
+    let n = match n_read { Some(v) => v, None => { return 1; } };
+    if n > TEXT_MAX {
+        return 3;
+    }
+    let mut expected: [u8; 4096] = [0u8; 4096];
+    let mut e: usize = 0;
+    if op != 120 {
+        let e_read = read_text(&mut expected);
+        e = match e_read { Some(v) => v, None => { return 1; } };
+        if e > TEXT_MAX {
+            return 3;
+        }
+    }
+    let mut out: [u8; 32768] = [0u8; 32768];
+    fill(&mut out, cap);
+    let mut r: usize = 0;
+    if op == 120 {
+        r = json_message::put_unexpected(&mut out[0..cap], at, kind as% u8, bits, &text[0..n]);
+    } else {
+        if op == 84 {
+            r = json_message::invalid_type(&mut out[0..cap], at, kind as% u8, bits, &text[0..n], &expected[0..e]);
+        } else {
+            r = json_message::invalid_value(&mut out[0..cap], at, kind as% u8, bits, &text[0..n], &expected[0..e]);
+        }
+    }
+    report(&out, cap, r);
+    0
+}
+
+fn op_length() -> u8
+    uses io
+{
+    let len = match read_uint(8) { Some(v) => v, None => { return 1; } };
+    let cap = match read_cap() { Some(v) => v, None => { return 1; } };
+    if cap > OUT_MAX {
+        return 3;
+    }
+    let at = match read_at() { Some(v) => v, None => { return 1; } };
+    let mut expected: [u8; 4096] = [0u8; 4096];
+    let e_read = read_text(&mut expected);
+    let e = match e_read { Some(v) => v, None => { return 1; } };
+    if e > TEXT_MAX {
+        return 3;
+    }
+    let mut out: [u8; 32768] = [0u8; 32768];
+    fill(&mut out, cap);
+    let r = json_message::invalid_length(&mut out[0..cap], at, len, &expected[0..e]);
+    report(&out, cap, r);
+    0
+}
+
+/// 't' put_text, 'm' missing_field, 'd' duplicate_field, 'o' one_of.
+fn op_one_text(op: u8) -> u8
+    uses io
+{
+    let cap = match read_cap() { Some(v) => v, None => { return 1; } };
+    if cap > OUT_MAX {
+        return 3;
+    }
+    let at = match read_at() { Some(v) => v, None => { return 1; } };
+    let mut text: [u8; 4096] = [0u8; 4096];
+    let n_read = read_text(&mut text);
+    let n = match n_read { Some(v) => v, None => { return 1; } };
+    if n > TEXT_MAX {
+        return 3;
+    }
+    let mut out: [u8; 32768] = [0u8; 32768];
+    fill(&mut out, cap);
+    let mut r: usize = 0;
+    if op == 116 {
+        r = json_message::put_text(&mut out[0..cap], at, &text[0..n]);
+    } else {
+        if op == 109 {
+            r = json_message::missing_field(&mut out[0..cap], at, &text[0..n]);
+        } else {
+            if op == 100 {
+                r = json_message::duplicate_field(&mut out[0..cap], at, &text[0..n]);
+            } else {
+                r = json_message::one_of(&mut out[0..cap], at, &text[0..n]);
+            }
+        }
+    }
+    report(&out, cap, r);
+    0
+}
+
+/// 'f' unknown_field, 'v' unknown_variant.
+fn op_unknown(op: u8) -> u8
+    uses io
+{
+    let cap = match read_cap() { Some(v) => v, None => { return 1; } };
+    if cap > OUT_MAX {
+        return 3;
+    }
+    let at = match read_at() { Some(v) => v, None => { return 1; } };
+    let mut name: [u8; 4096] = [0u8; 4096];
+    let n_read = read_text(&mut name);
+    let n = match n_read { Some(v) => v, None => { return 1; } };
+    if n > TEXT_MAX {
+        return 3;
+    }
+    let mut names: [u8; 4096] = [0u8; 4096];
+    let m_read = read_text(&mut names);
+    let m = match m_read { Some(v) => v, None => { return 1; } };
+    if m > TEXT_MAX {
+        return 3;
+    }
+    let mut out: [u8; 32768] = [0u8; 32768];
+    fill(&mut out, cap);
+    let mut r: usize = 0;
+    if op == 102 {
+        r = json_message::unknown_field(&mut out[0..cap], at, &name[0..n], &names[0..m]);
+    } else {
+        r = json_message::unknown_variant(&mut out[0..cap], at, &name[0..n], &names[0..m]);
+    }
+    report(&out, cap, r);
+    0
+}
+
+fn op_custom() -> u8
+    uses io
+{
+    let index = match read_uint(8) { Some(v) => v, None => { return 1; } };
+    let cap = match read_cap() { Some(v) => v, None => { return 1; } };
+    if cap > OUT_MAX {
+        return 3;
+    }
+    let at = match read_at() { Some(v) => v, None => { return 1; } };
+    let mut msg: [u8; 4096] = [0u8; 4096];
+    let n_read = read_text(&mut msg);
+    let n = match n_read { Some(v) => v, None => { return 1; } };
+    if n > TEXT_MAX {
+        return 3;
+    }
+    let mut data: [u8; 4096] = [0u8; 4096];
+    let m_read = read_text(&mut data);
+    let m = match m_read { Some(v) => v, None => { return 1; } };
+    if m > TEXT_MAX {
+        return 3;
+    }
+    let mut out: [u8; 32768] = [0u8; 32768];
+    fill(&mut out, cap);
+    let r = json_message::custom_message(&msg[0..n], &data[0..m], index as usize, &mut out[0..cap], at);
+    report(&out, cap, r);
+    0
+}
+
+fn dispatch(op: u8) -> u8
+    uses io
+{
+    if op == 99 {
+        let s = op_code();
+        return s;
+    }
+    if op == 108 {
+        let s = op_lines();
+        return s;
+    }
+    if op == 112 {
+        let s = op_position(false);
+        return s;
+    }
+    if op == 115 {
+        let s = op_position(true);
+        return s;
+    }
+    if op == 117 || op == 105 {
+        let s = op_number(op);
+        return s;
+    }
+    if op == 120 || op == 84 || op == 86 {
+        let s = op_unexpected(op);
+        return s;
+    }
+    if op == 110 {
+        let s = op_length();
+        return s;
+    }
+    if op == 116 || op == 109 || op == 100 || op == 111 {
+        let s = op_one_text(op);
+        return s;
+    }
+    if op == 102 || op == 118 {
+        let s = op_unknown(op);
+        return s;
+    }
+    if op == 77 {
+        let s = op_custom();
+        return s;
+    }
+    2
+}
+
+fn main() -> u8
+    uses io
+{
+    let mut r: u64 = 0;
+    while r < 1000000000
+        decreases 1000000000 - r
+    {
+        let op = match read_byte() {
+            Some(v) => v,
+            None => {
+                return 0;
+            }
+        };
+        let s = dispatch(op);
+        if s != 0 {
+            return s;
+        }
+        println();
+        r += 1;
+    }
+    1
+}

@@ -1,0 +1,522 @@
+// The Kasumi wire messages of `kasumi.proto` (package `kasumi.v1`): request encoders and
+// span-based response readers. JSON payloads stay opaque byte spans.
+//
+// Each reader takes the message as `buf[start..end)` and a mode:
+// - `strict == false` decodes as the Rust `prost` crate does: unknown fields are skipped,
+//   a repeated scalar, string or bytes field keeps its last occurrence, and a declared
+//   field with the wrong wire type is refused. Two deliberate differences: a singular
+//   message field (or a `oneof` member) that occurs twice is refused with `Duplicate`
+//   (`prost` merges or replaces it), and groups are refused (`prost` skips them).
+// - `strict == true` adds the rules of the Kasumi client's literal traversal
+//   (`kasumi-client/src/literal_decode/wire.rs`): canonical varints, no unknown field and
+//   no repeated singular field.
+// A `string` field is checked to be UTF-8 in both modes. Every returned span lies inside
+// `[start, end)`.
+
+use prost::WireError;
+use prost::Field;
+use prost::Span;
+use prost::field_in;
+use prost_encode::len_field_size;
+use prost::wrote;
+use prost_utf8::utf8_span;
+
+/// The literal identity of the current native write-receipt contract.
+pub const WRITE_RECEIPT_CONTRACT: [u8; 23] = b"kasumi.write-receipt.v1";
+
+/// Field numbers for walking repeated fields with `prost::seek_field`.
+pub const QUERY_RESPONSE_ROWS: u32 = 2;
+pub const QUERY_RESPONSE_AGGREGATES: u32 = 3;
+pub const WRITE_RECEIPT_VERSIONS: u32 = 3;
+pub const COLLECTIONS_DEFINITIONS: u32 = 1;
+
+/// `ReceiptResponse.outcome`: none, `committed` or `rejected`.
+pub const OUTCOME_NONE: u8 = 0;
+pub const OUTCOME_COMMITTED: u8 = 1;
+pub const OUTCOME_REJECTED: u8 = 2;
+
+/// A `string` or `bytes` field: whether it occurred and its payload span. An absent
+/// field has an empty span at the start of its message.
+#[derive(Copy)]
+pub struct BytesView {
+    pub present: bool,
+    pub value: Span,
+}
+
+/// `Document { string id = 1; uint64 version = 2; bytes body_json = 3; }`
+#[derive(Copy)]
+pub struct DocumentView {
+    pub id: BytesView,
+    pub has_version: bool,
+    pub version: u64,
+    pub body_json: BytesView,
+}
+
+/// `GetResponse { optional Document document = 1; }`
+#[derive(Copy)]
+pub struct GetResponseView {
+    pub has_document: bool,
+    pub document: DocumentView,
+}
+
+/// `QueryRow { Document document = 1; optional float score = 2; }`. The score is
+/// returned as its IEEE 754 bits.
+#[derive(Copy)]
+pub struct QueryRowView {
+    pub has_document: bool,
+    pub document: DocumentView,
+    pub has_score: bool,
+    pub score_bits: u32,
+}
+
+/// `QueryResponse { uint64 revision = 1; repeated QueryRow rows = 2;
+/// repeated bytes aggregates_json = 3; optional string cursor = 4; }`. Rows and
+/// aggregates are counted and checked; walk them with `prost::seek_field`.
+#[derive(Copy)]
+pub struct QueryResponseView {
+    pub has_revision: bool,
+    pub revision: u64,
+    pub rows: usize,
+    pub aggregates: usize,
+    pub cursor: BytesView,
+}
+
+/// `VersionEntry { string target_path = 1; uint64 revision = 2; }`
+#[derive(Copy)]
+pub struct VersionEntryView {
+    pub target_path: BytesView,
+    pub has_revision: bool,
+    pub revision: u64,
+}
+
+/// `WriteReceipt { uint64 revision = 1; string contract = 2;
+/// repeated VersionEntry versions = 3; }`. Entries are counted and checked, in wire
+/// order and with duplicates kept, as `prost` keeps them.
+#[derive(Copy)]
+pub struct WriteReceiptView {
+    pub has_revision: bool,
+    pub revision: u64,
+    pub contract: BytesView,
+    pub versions: usize,
+}
+
+/// `DatabaseError { string code = 1; string message = 2; }`
+#[derive(Copy)]
+pub struct DatabaseErrorView {
+    pub code: BytesView,
+    pub message: BytesView,
+}
+
+/// `MutationReceiptScope { string tenant = 1; string incarnation = 2; string principal = 3; }`
+#[derive(Copy)]
+pub struct ScopeView {
+    pub tenant: BytesView,
+    pub incarnation: BytesView,
+    pub principal: BytesView,
+}
+
+/// `ReceiptResponse { oneof outcome { WriteReceipt committed = 1; DatabaseError rejected = 2; }
+/// string request_digest = 3; MutationReceiptScope scope = 4; }`. The reader checks the
+/// nested messages and returns their spans: `outcome_span` is the payload of the
+/// committed receipt (`outcome == OUTCOME_COMMITTED`, read it with
+/// `decode_write_receipt`) or of the rejection (`OUTCOME_REJECTED`,
+/// `decode_database_error`), and `scope_span` the payload of the scope (`decode_scope`).
+/// An absent message has an empty span at the start of the response.
+#[derive(Copy)]
+pub struct ReceiptResponseView {
+    pub outcome: u8,
+    pub outcome_span: Span,
+    pub request_digest: BytesView,
+    pub has_scope: bool,
+    pub scope_span: Span,
+}
+
+/// `[s.start, s.end)` lies inside `[lo, hi)`.
+pub spec fn within(s: Span, lo: int, hi: int) -> bool {
+    lo <= s.start && s.start <= s.end && s.end <= hi
+}
+
+/// A string field inside `[lo, hi)` whose bytes are UTF-8.
+pub spec fn text_in(v: BytesView, s: Seq<u8>, lo: int, hi: int) -> bool {
+    within(v.value, lo, hi) && hi <= s.len() && utf8_span(s, v.value.start as int, v.value.end as int)
+}
+
+pub spec fn document_in(d: DocumentView, s: Seq<u8>, lo: int, hi: int) -> bool {
+    text_in(d.id, s, lo, hi) && within(d.body_json.value, lo, hi)
+}
+
+pub spec fn query_row_in(r: QueryRowView, s: Seq<u8>, lo: int, hi: int) -> bool {
+    document_in(r.document, s, lo, hi)
+}
+
+pub spec fn version_entry_in(v: VersionEntryView, s: Seq<u8>, lo: int, hi: int) -> bool {
+    text_in(v.target_path, s, lo, hi)
+}
+
+pub spec fn write_receipt_in(w: WriteReceiptView, s: Seq<u8>, lo: int, hi: int) -> bool {
+    text_in(w.contract, s, lo, hi) && w.versions <= hi - lo
+}
+
+pub spec fn database_error_in(e: DatabaseErrorView, s: Seq<u8>, lo: int, hi: int) -> bool {
+    text_in(e.code, s, lo, hi) && text_in(e.message, s, lo, hi)
+}
+
+pub spec fn scope_in(c: ScopeView, s: Seq<u8>, lo: int, hi: int) -> bool {
+    text_in(c.tenant, s, lo, hi) && text_in(c.incarnation, s, lo, hi) && text_in(c.principal, s, lo, hi)
+}
+
+pub spec fn receipt_response_in(r: ReceiptResponseView, s: Seq<u8>, lo: int, hi: int) -> bool {
+    r.outcome <= 2
+        && within(r.outcome_span, lo, hi)
+        && text_in(r.request_digest, s, lo, hi)
+        && within(r.scope_span, lo, hi)
+}
+
+/// The size of a message whose only field is field 1 holding `n` bytes (empty when
+/// `n == 0`, as proto3 leaves out a default value).
+pub spec fn bytes_request_size(n: int) -> int {
+    if n == 0 { 0 } else { len_field_size(1, n) }
+}
+
+/// The size of string field 2 holding `n` bytes (empty when `n == 0`).
+pub spec fn second_string_size(n: int) -> int {
+    if n == 0 { 0 } else { len_field_size(2, n) }
+}
+
+/// The size of a message with string fields 1 and 2 holding `a` and `b` bytes.
+pub spec fn string_pair_size(a: int, b: int) -> int {
+    bytes_request_size(a) + second_string_size(b)
+}
+
+// ---------------------------------------------------------------------------------------
+// Request encoders
+
+/// The size of a one-field request: every `{ bytes request_json = 1; }` message (the
+/// JSON requests of ReadSnapshot, Query, Mutate, the staged-transaction and lease calls,
+/// AdmitMutationCapacity, ReadRestoreLineage, ReadChangeFeed, ...) and the one-string
+/// requests `ReceiptRequest` and `SnapshotLeaseReference`.
+pub fn bytes_request_len(n: usize) -> usize
+    requires n <= 4611686018427387903
+    ensures result == bytes_request_size(n as int);
+
+example bytes_request_len(0) == 0;
+example bytes_request_len(2) == 4;
+example bytes_request_len(200) == 203;
+example bytes_request_len(2) != 3;
+
+/// Writes a one-field request whose payload is `src`. A `string` field must hold UTF-8,
+/// which the server checks.
+pub fn put_bytes_request(out: &mut [u8], at: usize, src: &[u8]) -> usize
+    requires src.len() <= 4611686018427387903
+    requires at + bytes_request_size(src.len() as int) <= out.len()
+    ensures result == at + bytes_request_size(src.len() as int)
+    ensures wrote(old(out)@, out@, at as int, result as int);
+
+example put_bytes_request([0, 0, 0, 0] => [10, 2, 123, 125], 0, [123, 125]) == 4;
+example put_bytes_request([9] => [9], 0, []) == 0;
+example put_bytes_request([0, 0, 0, 0] => [10, 2, 123, 125], 0, [123, 125]) != 3;
+
+/// Appends a one-field request whose payload is `src`: the bytes `put_bytes_request`
+/// writes (compared by the conformance harness). A failure leaves `v` unchanged.
+#[err_only_on_alloc_failure]
+pub fn push_bytes_request(v: &mut Vec<u8>, src: &[u8]) -> Result<(), AllocError>
+    uses alloc
+    requires src.len() <= 4611686018427387903
+    ensures is_err(result) ==> v@ == old(v)@;
+
+example push_bytes_request([] => [10, 2, 123, 125], [123, 125]) == Ok(());
+example push_bytes_request([] => [10, 2, 123, 125], [123, 125]) != Err(AllocError);
+
+/// The size of a request with string fields 1 and 2: `GetRequest { collection, id }`,
+/// `AuthorityReceiptRequest { tenant, command_id }` and
+/// `ControlChangeReference { command_id, authority_partition }`.
+pub fn string_pair_len(a: usize, b: usize) -> usize
+    requires a <= 4611686018427387903 && b <= 4611686018427387903
+    ensures result == string_pair_size(a as int, b as int);
+
+example string_pair_len(4, 5) == 13;
+example string_pair_len(0, 5) == 7;
+example string_pair_len(4, 5) != 12;
+
+/// Writes a request with string fields 1 and 2 (UTF-8, checked by the server). An empty
+/// string is left out, as proto3 leaves out default values.
+pub fn put_string_pair(out: &mut [u8], at: usize, first: &[u8], second: &[u8]) -> usize
+    requires first.len() <= 4611686018427387903 && second.len() <= 4611686018427387903
+    requires at + string_pair_size(first.len() as int, second.len() as int) <= out.len()
+    ensures result == at + string_pair_size(first.len() as int, second.len() as int)
+    ensures wrote(old(out)@, out@, at as int, result as int);
+
+example put_string_pair([0, 0, 0, 0, 0, 0] => [10, 1, 100, 18, 1, 120], 0, [100], [120]) == 6;
+example put_string_pair([0, 0, 0] => [18, 1, 120], 0, [], [120]) == 3;
+example put_string_pair([0, 0, 0, 0, 0, 0] => [10, 1, 100, 18, 1, 120], 0, [100], [120]) != 5;
+
+/// Appends a request with string fields 1 and 2: the bytes `put_string_pair` writes
+/// (compared by the conformance harness), assembled in a scratch vector so that a failure
+/// leaves `v` unchanged.
+#[err_only_on_alloc_failure]
+pub fn push_string_pair(v: &mut Vec<u8>, first: &[u8], second: &[u8]) -> Result<(), AllocError>
+    uses alloc
+    requires first.len() <= 4611686018427387903 && second.len() <= 4611686018427387903
+    ensures is_err(result) ==> v@ == old(v)@;
+
+example push_string_pair([] => [10, 1, 100, 18, 1, 120], [100], [120]) == Ok(());
+example push_string_pair([] => [10, 1, 100, 18, 1, 120], [100], [120]) != Err(AllocError);
+
+/// Writes `SetSuspendedRequest { bool suspended = 1; }`: two bytes, or none for false.
+pub fn put_bool_request(out: &mut [u8], at: usize, value: bool) -> usize
+    requires at + 2 <= out.len()
+    ensures result == at + (if value { 2 } else { 0 })
+    ensures wrote(old(out)@, out@, at as int, result as int);
+
+example put_bool_request([0, 0] => [8, 1], 0, true) == 2;
+example put_bool_request([0, 0] => [0, 0], 0, false) == 0;
+example put_bool_request([0, 0] => [8, 1], 0, true) != 1;
+
+// ---------------------------------------------------------------------------------------
+// Response readers
+
+/// Reads a message whose only declared field is `bytes` field 1: the JSON responses
+/// (`ReadSnapshotResponse`, `StagedTransactionStatusResponse`, `MutationCapacityResponse`,
+/// `ReadRestoreLineageResponse`, `ReadChangeFeedResponse`, `SnapshotLeaseResponse`,
+/// `SnapshotScanPageResponse`, ...).
+pub fn decode_bytes_message(buf: &[u8], start: usize, end: usize, strict: bool) -> Result<BytesView, WireError>
+    requires start <= end && end <= buf.len()
+    ensures is_ok(result) ==> within(unwrap_spec(result).value, start as int, end as int);
+
+example decode_bytes_message([10, 1, 120], 0, 3, true) == Ok(BytesView { present: true, value: Span { start: 2, end: 3 } });
+example decode_bytes_message([16, 1, 10, 1, 120], 0, 5, false) == Ok(BytesView { present: true, value: Span { start: 4, end: 5 } });
+example decode_bytes_message([16, 1, 10, 1, 120], 0, 5, true) == Err(WireError::UnknownField);
+example decode_bytes_message([], 0, 0, true) == Ok(BytesView { present: false, value: Span { start: 0, end: 0 } });
+example decode_bytes_message([10, 1, 120], 0, 3, true) != Ok(BytesView { present: true, value: Span { start: 2, end: 4 } });
+
+/// Reads the snapshot JSON envelope exactly as the Kasumi client does
+/// (`snapshot_decode/transport.rs`): tag byte 10, a canonical length of at most `max`,
+/// then exactly that many bytes to the end. Returns the JSON span.
+pub fn decode_json_envelope(buf: &[u8], start: usize, end: usize, max: usize) -> Result<Span, WireError>
+    requires start <= end && end <= buf.len()
+    ensures is_ok(result) ==> within(unwrap_spec(result), start as int, end as int)
+    ensures is_ok(result) ==> unwrap_spec(result).end == end && unwrap_spec(result).end - unwrap_spec(result).start <= max;
+
+example decode_json_envelope([10, 2, 123, 125], 0, 4, 16) == Ok(Span { start: 2, end: 4 });
+example decode_json_envelope([10, 130, 0, 123, 125], 0, 5, 16) == Err(WireError::NonCanonical);
+example decode_json_envelope([10, 2, 123, 125, 0], 0, 5, 16) == Err(WireError::LengthOverrun);
+example decode_json_envelope([10, 2, 123, 125], 0, 4, 1) == Err(WireError::Limit);
+example decode_json_envelope([18, 0], 0, 2, 16) == Err(WireError::Missing);
+example decode_json_envelope([10, 2, 123, 125], 0, 4, 16) != Ok(Span { start: 2, end: 3 });
+
+/// Reads a `Document`.
+pub fn decode_document(buf: &[u8], start: usize, end: usize, strict: bool) -> Result<DocumentView, WireError>
+    requires start <= end && end <= buf.len()
+    ensures is_ok(result) ==> document_in(unwrap_spec(result), buf@, start as int, end as int);
+
+example decode_document([10, 1, 97, 16, 7, 26, 2, 123, 125], 0, 9, true) == Ok(DocumentView {
+    id: BytesView { present: true, value: Span { start: 2, end: 3 } },
+    has_version: true,
+    version: 7,
+    body_json: BytesView { present: true, value: Span { start: 7, end: 9 } },
+});
+example decode_document([10, 1, 255], 0, 3, false) == Err(WireError::Utf8);
+example decode_document([16, 7, 16, 8], 0, 4, true) == Err(WireError::Duplicate);
+example decode_document([17, 7, 0, 0, 0, 0, 0, 0, 0], 0, 9, false) == Err(WireError::WireType);
+example decode_document([16, 7], 0, 2, true) != Ok(DocumentView {
+    id: BytesView { present: false, value: Span { start: 0, end: 0 } },
+    has_version: true,
+    version: 7,
+    body_json: BytesView { present: true, value: Span { start: 1, end: 5 } },
+});
+
+/// Reads a `GetResponse`. An absent document is an ordinary result.
+pub fn decode_get_response(buf: &[u8], start: usize, end: usize, strict: bool) -> Result<GetResponseView, WireError>
+    requires start <= end && end <= buf.len()
+    ensures is_ok(result) ==> document_in(unwrap_spec(result).document, buf@, start as int, end as int);
+
+example decode_get_response([], 0, 0, true) == Ok(GetResponseView {
+    has_document: false,
+    document: DocumentView {
+        id: BytesView { present: false, value: Span { start: 0, end: 0 } },
+        has_version: false,
+        version: 0,
+        body_json: BytesView { present: false, value: Span { start: 0, end: 0 } },
+    },
+});
+example decode_get_response([10, 2, 16, 1, 10, 0], 0, 6, false) == Err(WireError::Duplicate);
+example decode_get_response([10, 2, 16, 1], 0, 4, true) != Ok(GetResponseView {
+    has_document: true,
+    document: DocumentView {
+        id: BytesView { present: false, value: Span { start: 0, end: 9 } },
+        has_version: false,
+        version: 0,
+        body_json: BytesView { present: false, value: Span { start: 0, end: 0 } },
+    },
+});
+
+/// Reads a `QueryRow`.
+pub fn decode_query_row(buf: &[u8], start: usize, end: usize, strict: bool) -> Result<QueryRowView, WireError>
+    requires start <= end && end <= buf.len()
+    ensures is_ok(result) ==> query_row_in(unwrap_spec(result), buf@, start as int, end as int);
+
+example decode_query_row([21, 0, 0, 128, 63], 0, 5, true) == Ok(QueryRowView {
+    has_document: false,
+    document: DocumentView {
+        id: BytesView { present: false, value: Span { start: 0, end: 0 } },
+        has_version: false,
+        version: 0,
+        body_json: BytesView { present: false, value: Span { start: 0, end: 0 } },
+    },
+    has_score: true,
+    score_bits: 1065353216,
+});
+example decode_query_row([21, 0, 0, 128], 0, 4, false) == Err(WireError::Truncated);
+example decode_query_row([21, 0, 0, 128, 63], 0, 5, true) != Ok(QueryRowView {
+    has_document: false,
+    document: DocumentView {
+        id: BytesView { present: false, value: Span { start: 0, end: 0 } },
+        has_version: false,
+        version: 0,
+        body_json: BytesView { present: false, value: Span { start: 9, end: 0 } },
+    },
+    has_score: true,
+    score_bits: 1065353216,
+});
+
+/// Reads a `QueryResponse`, checking every row and aggregate.
+pub fn decode_query_response(buf: &[u8], start: usize, end: usize, strict: bool) -> Result<QueryResponseView, WireError>
+    requires start <= end && end <= buf.len()
+    ensures is_ok(result) ==> text_in(unwrap_spec(result).cursor, buf@, start as int, end as int)
+    ensures is_ok(result)
+        ==> unwrap_spec(result).rows <= end - start && unwrap_spec(result).aggregates <= end - start;
+
+example decode_query_response([8, 9, 18, 0, 26, 1, 49, 34, 1, 99], 0, 10, true) == Ok(QueryResponseView {
+    has_revision: true,
+    revision: 9,
+    rows: 1,
+    aggregates: 1,
+    cursor: BytesView { present: true, value: Span { start: 9, end: 10 } },
+});
+example decode_query_response([8, 9, 8, 9], 0, 4, true) == Err(WireError::Duplicate);
+example decode_query_response([8, 9, 8, 10], 0, 4, false) == Ok(QueryResponseView {
+    has_revision: true,
+    revision: 10,
+    rows: 0,
+    aggregates: 0,
+    cursor: BytesView { present: false, value: Span { start: 0, end: 0 } },
+});
+example decode_query_response([8, 9], 0, 2, true) != Ok(QueryResponseView {
+    has_revision: true,
+    revision: 9,
+    rows: 3,
+    aggregates: 0,
+    cursor: BytesView { present: false, value: Span { start: 0, end: 0 } },
+});
+
+/// Reads a `VersionEntry`.
+pub fn decode_version_entry(buf: &[u8], start: usize, end: usize, strict: bool) -> Result<VersionEntryView, WireError>
+    requires start <= end && end <= buf.len()
+    ensures is_ok(result) ==> version_entry_in(unwrap_spec(result), buf@, start as int, end as int);
+
+example decode_version_entry([10, 2, 47, 97, 16, 5], 0, 6, true) == Ok(VersionEntryView {
+    target_path: BytesView { present: true, value: Span { start: 2, end: 4 } },
+    has_revision: true,
+    revision: 5,
+});
+example decode_version_entry([16, 128, 0], 0, 3, true) == Err(WireError::NonCanonical);
+example decode_version_entry([16, 5], 0, 2, true) != Ok(VersionEntryView {
+    target_path: BytesView { present: true, value: Span { start: 0, end: 3 } },
+    has_revision: true,
+    revision: 5,
+});
+
+/// Reads a `WriteReceipt`, checking every version entry.
+pub fn decode_write_receipt(buf: &[u8], start: usize, end: usize, strict: bool) -> Result<WriteReceiptView, WireError>
+    requires start <= end && end <= buf.len()
+    ensures is_ok(result) ==> write_receipt_in(unwrap_spec(result), buf@, start as int, end as int);
+
+example decode_write_receipt([8, 7, 18, 1, 107, 26, 0, 26, 0], 0, 9, true) == Ok(WriteReceiptView {
+    has_revision: true,
+    revision: 7,
+    contract: BytesView { present: true, value: Span { start: 4, end: 5 } },
+    versions: 2,
+});
+example decode_write_receipt([26, 2, 24, 1], 0, 4, true) == Err(WireError::UnknownField);
+example decode_write_receipt([8, 7], 0, 2, true) != Ok(WriteReceiptView {
+    has_revision: true,
+    revision: 7,
+    contract: BytesView { present: false, value: Span { start: 0, end: 0 } },
+    versions: 3,
+});
+
+/// Reads a `DatabaseError`.
+pub fn decode_database_error(buf: &[u8], start: usize, end: usize, strict: bool) -> Result<DatabaseErrorView, WireError>
+    requires start <= end && end <= buf.len()
+    ensures is_ok(result) ==> database_error_in(unwrap_spec(result), buf@, start as int, end as int);
+
+example decode_database_error([10, 1, 67, 18, 1, 109], 0, 6, true) == Ok(DatabaseErrorView {
+    code: BytesView { present: true, value: Span { start: 2, end: 3 } },
+    message: BytesView { present: true, value: Span { start: 5, end: 6 } },
+});
+example decode_database_error([10, 1, 67, 10, 1, 68], 0, 6, true) == Err(WireError::Duplicate);
+example decode_database_error([10, 1, 67], 0, 3, true) != Ok(DatabaseErrorView {
+    code: BytesView { present: true, value: Span { start: 2, end: 4 } },
+    message: BytesView { present: false, value: Span { start: 0, end: 0 } },
+});
+
+/// Reads a `MutationReceiptScope`.
+pub fn decode_scope(buf: &[u8], start: usize, end: usize, strict: bool) -> Result<ScopeView, WireError>
+    requires start <= end && end <= buf.len()
+    ensures is_ok(result) ==> scope_in(unwrap_spec(result), buf@, start as int, end as int);
+
+example decode_scope([10, 1, 116, 26, 1, 112], 0, 6, true) == Ok(ScopeView {
+    tenant: BytesView { present: true, value: Span { start: 2, end: 3 } },
+    incarnation: BytesView { present: false, value: Span { start: 0, end: 0 } },
+    principal: BytesView { present: true, value: Span { start: 5, end: 6 } },
+});
+example decode_scope([34, 0], 0, 2, true) == Err(WireError::UnknownField);
+example decode_scope([], 0, 0, true) != Ok(ScopeView {
+    tenant: BytesView { present: true, value: Span { start: 0, end: 0 } },
+    incarnation: BytesView { present: false, value: Span { start: 0, end: 1 } },
+    principal: BytesView { present: false, value: Span { start: 0, end: 0 } },
+});
+
+/// Reads a `ReceiptResponse`, checking the committed receipt, the rejection and the
+/// scope with the readers above (so reading them again from their spans succeeds).
+pub fn decode_receipt_response(buf: &[u8], start: usize, end: usize, strict: bool) -> Result<ReceiptResponseView, WireError>
+    requires start <= end && end <= buf.len()
+    ensures is_ok(result) ==> receipt_response_in(unwrap_spec(result), buf@, start as int, end as int);
+
+example decode_receipt_response([18, 3, 10, 1, 67, 26, 1, 100], 0, 8, true) == Ok(ReceiptResponseView {
+    outcome: 2,
+    outcome_span: Span { start: 2, end: 5 },
+    request_digest: BytesView { present: true, value: Span { start: 7, end: 8 } },
+    has_scope: false,
+    scope_span: Span { start: 0, end: 0 },
+});
+example decode_receipt_response([10, 0, 18, 0], 0, 4, false) == Err(WireError::Duplicate);
+example decode_receipt_response([], 0, 0, true) != Ok(ReceiptResponseView {
+    outcome: 3,
+    outcome_span: Span { start: 0, end: 0 },
+    request_digest: BytesView { present: false, value: Span { start: 0, end: 0 } },
+    has_scope: false,
+    scope_span: Span { start: 0, end: 0 },
+});
+
+/// Reads a message of repeated `bytes` field 1 (`CollectionsResponse`) and returns the
+/// count. Walk the entries with `prost::seek_field`.
+pub fn decode_repeated_bytes(buf: &[u8], start: usize, end: usize, strict: bool) -> Result<usize, WireError>
+    requires start <= end && end <= buf.len()
+    ensures is_ok(result) ==> unwrap_spec(result) <= end - start;
+
+example decode_repeated_bytes([10, 1, 123, 10, 0], 0, 5, true) == Ok(2);
+example decode_repeated_bytes([8, 1], 0, 2, true) == Err(WireError::WireType);
+example decode_repeated_bytes([10, 1, 123], 0, 3, true) != Ok(4);
+
+/// Reads a message that declares no field (`CloseSnapshotLeaseResponse`,
+/// `CollectionsRequest`) and returns the number of unknown fields skipped. Strict mode
+/// refuses any field.
+pub fn decode_empty(buf: &[u8], start: usize, end: usize, strict: bool) -> Result<usize, WireError>
+    requires start <= end && end <= buf.len()
+    ensures is_ok(result) ==> unwrap_spec(result) <= end - start
+    ensures is_ok(result) && strict ==> start == end;
+
+example decode_empty([8, 1], 0, 2, false) == Ok(1);
+example decode_empty([8, 1], 0, 2, true) == Err(WireError::UnknownField);
+example decode_empty([], 0, 0, true) != Ok(1);

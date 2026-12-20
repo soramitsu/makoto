@@ -1,0 +1,828 @@
+// Demo server over the actix_web library, for the conformance driver
+// (`../drive.py`) and the soak (`../soak.py`). Loopback only.
+//
+//     actix_web_demo <mode> <port> [<bound>]
+//
+// mode `g`: the operator gateway's App (route table, CORS, JSON limit 8192
+// with errors mapped to its 400 INVALID_REQUEST envelope, PayloadConfig 8192);
+// mode `c`: niue-core's App (31 routes, the four `web::resource` routes with
+// their JSON limits, CORS from the deploy example); mode `v`: kyc-vault's App
+// (every /v1 route a `web::resource`, DefaultHeaders, a streamed route, the
+// WebSocket route as a 101 hand-off). Handlers are canned: they read bodies
+// through the library's gates and echo what they got, so the driver can
+// check the library, not the services' logic. Each table ends with the
+// demo's own routes under `/__demo/` (stats, streaming, 101 echo, slow, stop).
+//
+// Prints `port <n>` once listening; after `POST /__demo/stop` it stops
+// accepting, waits for every connection (graceful stop, 30 s) and prints
+// the counters.
+
+use std::task;
+use aw_config::Settings;
+use aw_conn::Conn;
+use aw_conn::Request;
+use aw_conn::State;
+use aw_request::RequestData;
+use aw_response::Response;
+use h1_writer::write_decimal;
+
+const NEVER: u64 = 18446744073709551615;
+const MAX_CONN_REQUESTS: u64 = 1000000;
+
+const MODE_GATEWAY: u8 = 103;
+const MODE_CORE: u8 = 99;
+const MODE_VAULT: u8 = 118;
+
+/// What a route does in the demo.
+const H_HEALTH: u8 = 1;
+const H_JSON: u8 = 2;
+const H_BYTES: u8 = 3;
+const H_INFO: u8 = 4;
+const H_BEARER: u8 = 5;
+const H_STREAM: u8 = 6;
+const H_WS: u8 = 7;
+const H_STATS: u8 = 8;
+const H_STOP: u8 = 9;
+const H_SLOW: u8 = 10;
+const H_EMPTY_BODY: u8 = 11;
+const H_FORM: u8 = 12;
+
+// ---------------------------------------------------------------------------
+// Route tables (ids are distinct across the three tables).
+
+fn route_of(mode: u8, d: &mut RequestData) -> i64
+    uses alloc
+{
+    if mode == MODE_GATEWAY {
+        let id: i64 = d.route(b"GET /healthz 1\nPOST /v1/auth/operator/otp/start 2\nPOST /v1/auth/session 3\nGET /v1/auth/whoami 4\nGET /v1/auth/security-keys 5\nPUT /v1/niue/retail-limit-policy 6\nGET /v1/audit/events 7\nGET /v1/metrics 8\nGET /__demo/stats 900\nGET /__demo/stream 901\nGET /__demo/ws 902\nPOST /__demo/stop 903\nGET /__demo/slow 904\nPOST /__demo/form 905\nGET /__demo/ws-stream 906\n");
+        return id;
+    }
+    if mode == MODE_CORE {
+        let id: i64 = d.route(b"GET /healthz 101\nPOST /v1/kagemusha/enrollment/challenge 102\nPOST /v1/kagemusha/enrollment/finish 103\nPOST /v1/kagemusha/time-anchor 104\nGET /v1/native-admission/context 105\nPOST /v1/native-admission/accounts 106\nPOST /v1/native-admission/multisig/review 107\nPOST /v1/native-admission/multisig/request 108\nPOST /v1/native-admission/multisig/prepare 109\nPOST /v1/native-admission/multisig/signed 110\nPOST /v1/native-admission/multisig/finality 111\nPOST /v1/native-admission/multisig/proposal-finality 112\nPOST /v1/native-admission/redemption/prepare 113\nGET /v1/capabilities 114\nGET /v1/redemptions/{operation_id} 115\n@POST /v1/redemptions/{operation_id}/maker 116\n@POST /v1/redemptions/{operation_id}/checker 117\n@POST /v1/redemptions/{operation_id}/verification-receipt 118\nGET /v1/validation-fee/policy 119\nGET /v1/validation-fee/status 120\n@POST /v1/validation-fee/verification-receipt 121\nPOST /v1/validation-fee/quote 122\nGET /v1/validation-fee/accounts/{account_id}/status 123\nGET /v1/validation-fee/accounts/{account_id}/statement/head 124\nPOST /v1/validation-fee/accounts/{account_id}/statement 125\nGET /v1/niue/retail-limit-policy 126\nPUT /v1/niue/retail-limit-policy 127\nGET /v1/readiness 128\nGET /v1/metrics 129\nPOST /v1/audit/events 130\nGET /v1/audit/events 131\nGET /__demo/stats 900\nGET /__demo/stream 901\nGET /__demo/ws 902\nPOST /__demo/stop 903\nGET /__demo/slow 904\nPOST /__demo/form 905\nGET /__demo/ws-stream 906\n");
+        return id;
+    }
+    let id: i64 = d.route(b"GET /healthz 201\n@GET /v1/capabilities 202\n@POST /v1/audit/events 203\n@GET /v1/audit/events 204\n@POST /v1/kyc/submissions 205\n@GET /v1/kyc/submissions 206\n@GET /v1/kyc/submissions/me 207\n@GET /v1/kyc/submissions/by-idempotency-key 208\n@GET /v1/kyc/submissions/me/status/ws 209\n@GET /v1/kyc/submissions/{submissionId} 210\n@POST /v1/kyc/submissions/{submissionId}/decision 211\n@POST /v1/kyc/submissions/{submissionId}/decrypt-lease 212\n@GET /v1/kyc/submissions/{submissionId}/decrypt-stream 213\n@POST /v1/kyc/decrypt-lease/release 214\n@POST /v1/recovery/requests 215\n@GET /v1/recovery/requests 216\n@GET /v1/recovery/requests/by-idempotency-key 217\n@GET /v1/recovery/requests/{requestId} 218\nGET /__demo/stats 900\nGET /__demo/stream 901\nGET /__demo/ws 902\nPOST /__demo/stop 903\nGET /__demo/slow 904\nPOST /__demo/form 905\nGET /__demo/ws-stream 906\n");
+    id
+}
+
+/// The `Allow` value of a 405 in `out`; its length (0 when it does not fit).
+fn allowed_of(mode: u8, d: &RequestData, out: &mut [u8]) -> usize
+    ensures out.len() == old(out).len()
+    ensures result <= out.len()
+{
+    let n: i64 = if mode == MODE_CORE {
+        d.allowed(b"GET /healthz 101\nPOST /v1/kagemusha/enrollment/challenge 102\nPOST /v1/kagemusha/enrollment/finish 103\nPOST /v1/kagemusha/time-anchor 104\nGET /v1/native-admission/context 105\nPOST /v1/native-admission/accounts 106\nPOST /v1/native-admission/multisig/review 107\nPOST /v1/native-admission/multisig/request 108\nPOST /v1/native-admission/multisig/prepare 109\nPOST /v1/native-admission/multisig/signed 110\nPOST /v1/native-admission/multisig/finality 111\nPOST /v1/native-admission/multisig/proposal-finality 112\nPOST /v1/native-admission/redemption/prepare 113\nGET /v1/capabilities 114\nGET /v1/redemptions/{operation_id} 115\n@POST /v1/redemptions/{operation_id}/maker 116\n@POST /v1/redemptions/{operation_id}/checker 117\n@POST /v1/redemptions/{operation_id}/verification-receipt 118\nGET /v1/validation-fee/policy 119\nGET /v1/validation-fee/status 120\n@POST /v1/validation-fee/verification-receipt 121\nPOST /v1/validation-fee/quote 122\nGET /v1/validation-fee/accounts/{account_id}/status 123\nGET /v1/validation-fee/accounts/{account_id}/statement/head 124\nPOST /v1/validation-fee/accounts/{account_id}/statement 125\nGET /v1/niue/retail-limit-policy 126\nPUT /v1/niue/retail-limit-policy 127\nGET /v1/readiness 128\nGET /v1/metrics 129\nPOST /v1/audit/events 130\nGET /v1/audit/events 131\nGET /__demo/stats 900\nGET /__demo/stream 901\nGET /__demo/ws 902\nPOST /__demo/stop 903\nGET /__demo/slow 904\nPOST /__demo/form 905\nGET /__demo/ws-stream 906\n", &mut out)
+    } else if mode == MODE_VAULT {
+        d.allowed(b"GET /healthz 201\n@GET /v1/capabilities 202\n@POST /v1/audit/events 203\n@GET /v1/audit/events 204\n@POST /v1/kyc/submissions 205\n@GET /v1/kyc/submissions 206\n@GET /v1/kyc/submissions/me 207\n@GET /v1/kyc/submissions/by-idempotency-key 208\n@GET /v1/kyc/submissions/me/status/ws 209\n@GET /v1/kyc/submissions/{submissionId} 210\n@POST /v1/kyc/submissions/{submissionId}/decision 211\n@POST /v1/kyc/submissions/{submissionId}/decrypt-lease 212\n@GET /v1/kyc/submissions/{submissionId}/decrypt-stream 213\n@POST /v1/kyc/decrypt-lease/release 214\n@POST /v1/recovery/requests 215\n@GET /v1/recovery/requests 216\n@GET /v1/recovery/requests/by-idempotency-key 217\n@GET /v1/recovery/requests/{requestId} 218\nGET /__demo/stats 900\nGET /__demo/stream 901\nGET /__demo/ws 902\nPOST /__demo/stop 903\nGET /__demo/slow 904\nPOST /__demo/form 905\nGET /__demo/ws-stream 906\n", &mut out)
+    } else {
+        0
+    };
+    if n < 0 {
+        return 0;
+    }
+    let k: usize = n as usize;
+    if k > out.len() {
+        return 0;
+    }
+    k
+}
+
+/// What route `id` does and its body limit (the service's JsonConfig /
+/// PayloadConfig limit, or the vault's MAX_BODY_BYTES).
+struct Spec {
+    kind: u8,
+    limit: u64,
+}
+
+fn mk(kind: u8, limit: u64) -> Spec {
+    Spec { kind: kind, limit: limit }
+}
+
+fn spec_of(id: i64) -> Spec {
+    if id == 900 { return mk(H_STATS, 0); }
+    if id == 901 { return mk(H_STREAM, 0); }
+    if id == 902 || id == 906 { return mk(H_WS, 0); }
+    if id == 903 { return mk(H_STOP, 0); }
+    if id == 904 { return mk(H_SLOW, 0); }
+    if id == 905 { return mk(H_FORM, 16384); }
+    // operator gateway
+    if id == 1 { return mk(H_HEALTH, 0); }
+    if id == 2 || id == 3 { return mk(H_JSON, 8192); }
+    if id == 4 || id == 5 { return mk(H_BEARER, 0); }
+    if id == 6 { return mk(H_BYTES, 8192); }
+    if id == 7 || id == 8 { return mk(H_INFO, 0); }
+    // niue-core
+    if id == 101 { return mk(H_HEALTH, 0); }
+    if id == 102 || id == 103 { return mk(H_BYTES, 262144); }
+    if id == 104 { return mk(H_BYTES, 4096); }
+    if id == 106 || id == 107 { return mk(H_BYTES, 262144); }
+    if id >= 108 && id <= 112 { return mk(H_BYTES, 262144); }
+    if id == 113 || id == 122 || id == 125 || id == 127 { return mk(H_JSON, 2097152); }
+    if id == 116 { return mk(H_JSON, 16384); }
+    if id == 117 || id == 118 || id == 121 { return mk(H_JSON, 1024); }
+    if id == 126 { return mk(H_EMPTY_BODY, 262144); }
+    if id == 130 { return mk(H_BYTES, 262144); }
+    if id >= 101 && id <= 131 { return mk(H_INFO, 0); }
+    // kyc-vault
+    if id == 201 { return mk(H_HEALTH, 0); }
+    if id == 203 { return mk(H_JSON, 2097152); }
+    if id == 205 || id == 211 || id == 212 || id == 214 || id == 215 { return mk(H_BYTES, 26214400); }
+    if id == 209 { return mk(H_WS, 0); }
+    if id == 213 { return mk(H_STREAM, 0); }
+    mk(H_INFO, 0)
+}
+
+// ---------------------------------------------------------------------------
+// Settings per mode.
+
+fn bytes_of(b: &[u8]) -> Vec<u8>
+    uses alloc
+{
+    let mut v: Vec<u8> = vec_new();
+    let ok: bool = vec_try_reserve(&mut v, b.len());
+    if ok {
+        vec_extend_from_slice(&mut v, &b);
+    }
+    v
+}
+
+fn settings(mode: u8) -> Settings
+    uses alloc
+{
+    let mut s: Settings = aw_config::defaults();
+    s.cors = true;
+    if mode == MODE_GATEWAY {
+        // operator-gateway/src/main.rs: one portal origin, four methods,
+        // five headers, max_age(600).
+        s.cors_origins = bytes_of(b"https://niue-gateway.soramitsu.io");
+        s.cors_methods = bytes_of(b"GET, POST, PUT, OPTIONS");
+        s.cors_headers = bytes_of(b"authorization, content-type, x-request-id, x-correlation-id, idempotency-key");
+        s.cors_max_age = 600;
+    } else if mode == MODE_CORE {
+        // niue-core/src/main.rs build_cors with CORS_ALLOW_ORIGINS from the
+        // deploy example.
+        s.cors_origins = bytes_of(b"https://niue-gateway.soramitsu.io,https://niue-ndb.soramitsu.io");
+        s.cors_methods = bytes_of(b"GET, POST, PUT, PATCH, DELETE, OPTIONS");
+        s.cors_any_header = true;
+        s.cors_expose_any = true;
+        s.cors_max_age = 3600;
+    } else {
+        // kyc-vault/src/main.rs: build_cors with one origin, DefaultHeaders
+        // outside CORS, MAX_BODY_BYTES 25 MiB.
+        s.cors_origins = bytes_of(b"https://niue-ndb.soramitsu.io");
+        s.cors_methods = bytes_of(b"GET, POST, OPTIONS");
+        s.cors_any_header = true;
+        s.cors_expose_any = true;
+        s.cors_max_age = 3600;
+        s.default_headers = bytes_of(b"cache-control: no-store\r\npragma: no-cache\r\nx-content-type-options: nosniff\r\nreferrer-policy: no-referrer\r\n");
+        s.max_body = 26214400;
+    }
+    s
+}
+
+// ---------------------------------------------------------------------------
+// Small byte helpers.
+
+fn put(v: &mut Vec<u8>, b: &[u8]) -> bool
+    uses alloc
+{
+    let ok: bool = vec_try_reserve(&mut v, b.len());
+    if !ok {
+        return false;
+    }
+    vec_extend_from_slice(&mut v, &b);
+    true
+}
+
+fn put_num(v: &mut Vec<u8>, n: u64) -> bool
+    uses alloc
+{
+    let mut digits: [u8; 24] = [0u8; 24];
+    let e: i64 = write_decimal(&mut digits, 0, n);
+    if e < 1 || e > 24 {
+        return false;
+    }
+    let k: usize = e as usize;
+    put(&mut v, &digits[0..k])
+}
+
+/// Append `src[s..e)` when the span is inside `src`.
+fn put_span(v: &mut Vec<u8>, src: &[u8], s: usize, e: usize) -> bool
+    uses alloc
+{
+    if s > e || e > src.len() {
+        return false;
+    }
+    put(&mut v, &src[s..e])
+}
+
+/// Set every byte of `b` to `v`.
+fn fill_bytes(b: &mut [u8], v: u8)
+    ensures b.len() == old(b).len()
+{
+    let n: usize = b.len();
+    for k in 0..n
+        invariant b.len() == n
+    {
+        b[k] = v;
+    }
+}
+
+/// Append up to `n` zero bytes (fewer when memory runs out).
+fn zeros(v: &mut Vec<u8>, n: usize)
+    uses alloc
+{
+    let ok: bool = vec_try_reserve(&mut v, n);
+    if !ok {
+        return;
+    }
+    let mut k: usize = 0;
+    while k < n
+        decreases n - k
+    {
+        let cap: usize = vec_capacity(&v);
+        if v.len() >= cap {
+            return;
+        }
+        vec_push(&mut v, 0u8);
+        k = k + 1;
+    }
+}
+
+/// The decimal value of `src[s..e)` (at most 9 digits), or `dflt`.
+fn span_number(src: &[u8], s: usize, e: usize, dflt: u64) -> u64 {
+    if s >= e || e > src.len() || e - s > 9 {
+        return dflt;
+    }
+    let mut v: u64 = 0;
+    let mut k: usize = s;
+    while k < e
+        invariant s <= k && k <= e && e <= src.len() && v < 1000000000
+        decreases e - k
+    {
+        let c: u8 = src[k];
+        if c < 48 || c > 57 {
+            return dflt;
+        }
+        if v >= 100000000 {
+            return dflt;
+        }
+        v = v * 10 + ((c - 48) as u64);
+        k = k + 1;
+    }
+    v
+}
+
+/// The query parameter `name` as a number, or `dflt`.
+fn query_number(d: &RequestData, name: &[u8], dflt: u64) -> u64 {
+    let mut span: [usize; 2] = [0usize; 2];
+    let n: i64 = d.query(&name, &mut span);
+    if n < 1 {
+        return dflt;
+    }
+    span_number(&d.head, span[0], span[1], dflt)
+}
+
+// ---------------------------------------------------------------------------
+// Handlers.
+
+/// The gateway's JsonConfig error handler: every JSON extraction error is
+/// 400 `INVALID_REQUEST` with `Cache-Control: no-store` (main.rs:198-203, en).
+fn gateway_invalid() -> Response
+    uses alloc
+{
+    let mut r: Response = aw_response::json(400, b"{\"error\":{\"code\":\"INVALID_REQUEST\",\"message\":\"Request is invalid.\",\"details\":{}}}");
+    let a: bool = r.header(b"cache-control", b"no-store");
+    r
+}
+
+fn gateway_unauthorized() -> Response
+    uses alloc
+{
+    let mut r: Response = aw_response::json(401, b"{\"error\":{\"code\":\"UNAUTHORIZED\",\"message\":\"Authentication is required.\",\"details\":{}}}");
+    let a: bool = r.header(b"cache-control", b"no-store");
+    r
+}
+
+/// `route=<id>\npath=<requoted path>\ncap0=..\ncap1=..\nquery=<raw cursor value>\n`.
+fn info(d: &RequestData, id: i64) -> Response
+    uses alloc
+{
+    let mut b: Vec<u8> = vec_new();
+    let a0: bool = put(&mut b, b"route=");
+    let a1: bool = put_num(&mut b, if id >= 0 { id as u64 } else { 0 });
+    let a2: bool = put(&mut b, b"\npath=");
+    let a3: bool = put_span(&mut b, &d.path, 0, d.path.len());
+    let mut span: [usize; 2] = [0usize; 2];
+    let c0: bool = d.capture(0, &mut span);
+    if c0 {
+        let a4: bool = put(&mut b, b"\ncap0=");
+        let a5: bool = put_span(&mut b, &d.path, span[0], span[1]);
+    }
+    let c1: bool = d.capture(1, &mut span);
+    if c1 {
+        let a6: bool = put(&mut b, b"\ncap1=");
+        let a7: bool = put_span(&mut b, &d.path, span[0], span[1]);
+    }
+    let q: i64 = d.query(b"cursor", &mut span);
+    if q >= 1 {
+        let a8: bool = put(&mut b, b"\nquery=");
+        let a9: bool = put_span(&mut b, &d.head, span[0], span[1]);
+    }
+    let a10: bool = put(&mut b, b"\n");
+    let mut r: Response = aw_response::text(200, &b);
+    let h: bool = r.header(b"cache-control", b"no-store");
+    r
+}
+
+fn stats(srv: &aw_server::Server) -> Response
+    uses alloc, thread
+{
+    let mut b: Vec<u8> = vec_new();
+    let a0: bool = put(&mut b, b"{\"accepted\":");
+    let a1: bool = put_num(&mut b, srv.accepted());
+    let a2: bool = put(&mut b, b",\"served\":");
+    let a3: bool = put_num(&mut b, srv.served());
+    let a4: bool = put(&mut b, b",\"live\":");
+    let a5: bool = put_num(&mut b, srv.live());
+    let a6: bool = put(&mut b, b",\"lost\":");
+    let a7: bool = put_num(&mut b, srv.lost());
+    let a8: bool = put(&mut b, b"}");
+    aw_response::json(200, &b)
+}
+
+fn bearer(d: &RequestData) -> Response
+    uses alloc
+{
+    let mut span: [usize; 2] = [0usize; 2];
+    let r: i64 = d.bearer(&mut span);
+    if r != aw_request::BEARER_OK {
+        return gateway_unauthorized();
+    }
+    let mut b: Vec<u8> = vec_new();
+    let a0: bool = put(&mut b, b"{\"token_bytes\":");
+    let n: u64 = if span[0] <= span[1] { (span[1] - span[0]) as u64 } else { 0 };
+    let a1: bool = put_num(&mut b, n);
+    let a2: bool = put(&mut b, b"}");
+    let mut resp: Response = aw_response::json(200, &b);
+    let h: bool = resp.header(b"cache-control", b"no-store");
+    resp
+}
+
+/// A streamed body: `n` chunks (query `n`, default 3) of `size` bytes
+/// (query `size`, default 16), chunk `i` filled with `a` + i mod 26.
+fn stream(conn: &Conn, st: &mut State, req: Request, cfg: &Settings)
+    uses alloc, net, thread, time
+{
+    let n0: u64 = query_number(&req.data, b"n", 3);
+    let size0: u64 = query_number(&req.data, b"size", 16);
+    let n: u64 = if n0 > 100000 { 100000 } else { n0 };
+    let size: usize = if size0 > 65536 { 65536 } else { size0 as usize };
+    let mut head: Response = aw_response::new(200);
+    let h: bool = head.header(b"content-type", b"text/plain; charset=utf-8");
+    let mut ch: aw_conn::Chunked = conn.start_stream(&mut st, req, head, &cfg);
+    let mut piece: Vec<u8> = vec_new();
+    zeros(&mut piece, size);
+    let mut i: u64 = 0;
+    while i < n
+        decreases n - i
+    {
+        let fill: u8 = 97 + ((i % 26) as u8);
+        fill_bytes(&mut piece, fill);
+        let ok: bool = conn.send_chunk(&mut st, &mut ch, &piece, &cfg);
+        if !ok {
+            i = n;
+        } else {
+            i = i + 1;
+        }
+    }
+    let ended: bool = conn.end_stream(&mut st, ch, &cfg);
+}
+
+/// Hold the request for `ms` (query, default 1000, at most 20000) then answer.
+fn slow(d: &RequestData) -> Response
+    uses alloc, time
+{
+    let ms0: u64 = query_number(&d, b"ms", 1000);
+    let ms: u64 = if ms0 > 20000 { 20000 } else { ms0 };
+    let mut clock: deadline::Clock = deadline::clock();
+    let until: u64 = clock.after(ms);
+    let slept: Result<(), i64> = deadline::sleep_until(until);
+    aw_response::text(200, b"slow done")
+}
+
+/// The handler of every route but streaming and upgrade.
+fn handle(conn: &Conn, st: &mut State, req: &mut Request, id: i64, mode: u8, srv: &aw_server::Server, cfg: &Settings) -> Response
+    uses alloc, net, thread, time
+{
+    let sp: Spec = spec_of(id);
+    if sp.kind == H_HEALTH {
+        let mut r: Response = aw_response::empty(200);
+        let h: bool = r.header(b"cache-control", b"no-store");
+        return r;
+    }
+    if sp.kind == H_JSON {
+        let code: i64 = conn.read_json(&mut st, &mut req, sp.limit, &cfg);
+        if code != aw_response::READ_OK {
+            if mode == MODE_GATEWAY {
+                return gateway_invalid();
+            }
+            return aw_response::json_error(code, req.data.declared, sp.limit);
+        }
+        let mut r: Response = aw_response::json(200, &req.data.body);
+        let h: bool = r.header(b"cache-control", b"no-store");
+        return r;
+    }
+    if sp.kind == H_BYTES || sp.kind == H_EMPTY_BODY {
+        let code: i64 = conn.read_body(&mut st, &mut req, sp.limit, &cfg);
+        if code != aw_response::READ_OK {
+            return aw_response::payload_error(code);
+        }
+        if sp.kind == H_EMPTY_BODY && req.data.body.len() > 0 {
+            return aw_response::json(400, b"{\"error\":{\"code\":\"INVALID_REQUEST\",\"message\":\"body must be empty\",\"details\":{}}}");
+        }
+        if sp.kind == H_EMPTY_BODY {
+            return info(&req.data, id);
+        }
+        let mut r: Response = aw_response::new(200);
+        let h: bool = r.header(b"content-type", b"application/octet-stream");
+        let a: bool = r.append(&req.data.body);
+        return r;
+    }
+    if sp.kind == H_FORM {
+        // web::Form with the default FormConfig (16384), as the backend's
+        // Apple sign-in callback: content type first, then the length.
+        if !req.data.content_type_form() {
+            return aw_response::form_error(aw_response::E_FORM_CONTENT_TYPE, 0, sp.limit);
+        }
+        let code: i64 = conn.read_body(&mut st, &mut req, sp.limit, &cfg);
+        if code != aw_response::READ_OK {
+            return aw_response::form_error(code, req.data.declared, sp.limit);
+        }
+        let mut r: Response = aw_response::new(200);
+        let h: bool = r.header(b"content-type", b"application/x-www-form-urlencoded");
+        let a: bool = r.append(&req.data.body);
+        return r;
+    }
+    if sp.kind == H_BEARER {
+        return bearer(&req.data);
+    }
+    if sp.kind == H_STATS {
+        return stats(&srv);
+    }
+    if sp.kind == H_STOP {
+        srv.stop();
+        return aw_response::text(200, b"stopping");
+    }
+    if sp.kind == H_SLOW {
+        return slow(&req.data);
+    }
+    info(&req.data, id)
+}
+
+/// Answer one request. Returns the request when the route asks for the 101
+/// hand-off (the caller owns the connection and must upgrade it).
+fn dispatch(conn: &Conn, st: &mut State, req: Request, mode: u8, srv: &aw_server::Server, cfg: &Settings) -> Option<Request>
+    uses alloc, net, thread, time
+{
+    let mut q: Request = req;
+    let id: i64 = route_of(mode, &mut q.data);
+    if id == aw_route::NOT_FOUND || id == aw_route::TABLE_ERROR {
+        let ok: bool = conn.respond(&mut st, q, aw_response::not_found(), &cfg);
+        return None;
+    }
+    if id == aw_route::METHOD_NOT_ALLOWED {
+        let mut allow: [u8; 512] = [0u8; 512];
+        let n: usize = allowed_of(mode, &q.data, &mut allow);
+        let resp: Response = aw_response::method_not_allowed(&allow[0..n]);
+        let ok: bool = conn.respond(&mut st, q, resp, &cfg);
+        return None;
+    }
+    let sp: Spec = spec_of(id);
+    if sp.kind == H_WS {
+        return Some(q);
+    }
+    if sp.kind == H_STREAM {
+        stream(&conn, &mut st, q, &cfg);
+        return None;
+    }
+    let resp: Response = handle(&conn, &mut st, &mut q, id, mode, &srv, &cfg);
+    let ok: bool = conn.respond(&mut st, q, resp, &cfg);
+    None
+}
+
+/// Serve requests until the connection is done or a request asks for the
+/// 101 hand-off.
+fn run(conn: &Conn, st: &mut State, mode: u8, srv: &aw_server::Server, cfg: &Settings) -> Option<Request>
+    uses alloc, net, thread, time
+{
+    let limit: u64 = MAX_CONN_REQUESTS;
+    let mut rounds: u64 = 0;
+    while rounds < limit
+        decreases limit - rounds
+    {
+        rounds = rounds + 1;
+        let got: Option<Request> = conn.next(&mut st, &cfg);
+        match got {
+            None => {
+                return None;
+            }
+            Some(req) => {
+                let up: Option<Request> = dispatch(&conn, &mut st, req, mode, &srv, &cfg);
+                match up {
+                    Some(r) => {
+                        return Some(r);
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The 101 hand-off: answer with 101 and echo raw bytes until the peer ends
+/// the stream (the WebSocket frame codec is the `websocket` library's job).
+/// Echo over the raw tokio stream after `Upgraded::into_stream`, as the
+/// `websocket` lane's `ws_io::Io` uses it: the bytes the State holds go out
+/// first (moved with `take_buffered_into`, no allocation), then the stream.
+fn echo_plain(t: &socket::TcpStream, first: &[u8])
+    uses net, time
+{
+    let mut clock: deadline::Clock = deadline::clock();
+    if first.len() > 0 {
+        let d0: u64 = clock.after(10000);
+        let w0: Result<usize, socket::NetError> = t.write_all(&first, d0);
+    }
+    let mut buf: [u8; 4096] = [0u8; 4096];
+    let mut rounds: u64 = 0;
+    while rounds < 1000000
+        decreases 1000000 - rounds
+    {
+        rounds = rounds + 1;
+        let d: u64 = clock.after(10000);
+        let got: Result<usize, socket::NetError> = t.read(&mut buf, d);
+        let k: usize = match got { Ok(n) => n, Err(_) => 0 };
+        if k == 0 || k > buf.len() {
+            rounds = 1000000;
+        } else {
+            let d2: u64 = clock.after(10000);
+            let w: Result<usize, socket::NetError> = t.write_all(&buf[0..k], d2);
+            let ok: bool = match w { Ok(_) => true, Err(_) => false };
+            if !ok {
+                rounds = 1000000;
+            }
+        }
+    }
+    let half: Result<(), socket::NetError> = t.shutdown_write();
+}
+
+fn echo_stream(u: aw_conn::Upgraded, st: &mut State)
+    uses net, time
+{
+    let mut first: [u8; 8192] = [0u8; 8192];
+    let held: usize = st.buffered();
+    let n: usize = st.take_buffered_into(&mut first);
+    let io: Result<Result<socket::TcpStream, socket::TlsStream>, i64> = u.into_stream();
+    match io {
+        Ok(r) => match r {
+            Ok(t) => {
+                if n == held && n <= first.len() {
+                    echo_plain(&t, &first[0..n]);
+                }
+                let closed: i64 = t.close();
+            }
+            Err(tls) => {
+                let closed: i64 = tls.close();
+            }
+        },
+        Err(_) => {}
+    }
+}
+
+fn upgrade_echo(conn: Conn, st: &mut State, req: Request, cfg: &Settings)
+    uses alloc, net, thread, time
+{
+    let raw: bool = req.data.route == 906;
+    let mut resp: Response = aw_response::new(101);
+    let a: bool = resp.header(b"upgrade", b"websocket");
+    let b: bool = resp.header(b"sec-websocket-accept", b"demo");
+    let up: Option<aw_conn::Upgraded> = conn.upgrade(&mut st, req, resp, &cfg);
+    if raw {
+        match up {
+            Some(u) => {
+                echo_stream(u, &mut st);
+            }
+            None => {}
+        }
+        return;
+    }
+    let first: Vec<u8> = st.take_buffered();
+    match up {
+        Some(u) => {
+            let mut clock: deadline::Clock = deadline::clock();
+            if first.len() > 0 {
+                let d0: u64 = clock.after(10000);
+                let w0: bool = u.write_all(&first, d0);
+            }
+            let mut buf: [u8; 4096] = [0u8; 4096];
+            let mut rounds: u64 = 0;
+            while rounds < 1000000
+                decreases 1000000 - rounds
+            {
+                rounds = rounds + 1;
+                let d: u64 = clock.after(10000);
+                let n: i64 = u.read(&mut buf, d);
+                if n <= 0 {
+                    rounds = 1000000;
+                } else {
+                    let k: usize = n as usize;
+                    if k > buf.len() {
+                        rounds = 1000000;
+                    } else {
+                        let d2: u64 = clock.after(10000);
+                        let w: bool = u.write_all(&buf[0..k], d2);
+                        if !w {
+                            rounds = 1000000;
+                        }
+                    }
+                }
+            }
+            let half: bool = u.shutdown_write();
+            let closed: i64 = u.close();
+        }
+        None => {}
+    }
+}
+
+/// One connection's task.
+fn serve(handle: Option<aw_server::Server>, cfg: Shared<Settings>, mode: u8, s: socket::TcpStream, permit: semaphore::Permit)
+    uses alloc, net, thread, time
+{
+    match handle {
+        Some(srv) => {
+            serve_conn(srv, cfg, mode, s);
+        }
+        None => {
+            let closed: i64 = s.close();
+        }
+    }
+    let units: u64 = permit.release();
+}
+
+fn serve_conn(srv: aw_server::Server, cfg: Shared<Settings>, mode: u8, s: socket::TcpStream)
+    uses alloc, net, thread, time
+{
+    let opened: Option<Conn> = aw_conn::open(Some(s));
+    match opened {
+        Some(conn) => {
+            let mut st: State = aw_conn::state(&srv);
+            let up: Option<Request> = run(&conn, &mut st, mode, &srv, &*cfg);
+            match up {
+                Some(req) => {
+                    upgrade_echo(conn, &mut st, req, &*cfg);
+                }
+                None => {
+                    let closed: i64 = conn.close(&st, &*cfg);
+                }
+            }
+        }
+        None => {}
+    }
+}
+
+fn start(srv: &aw_server::Server, cfg: &Shared<Settings>, mode: u8, s: socket::TcpStream, permit: semaphore::Permit) -> bool
+    uses alloc, net, thread, time
+{
+    // A closure inside a `match` arm is refused (E0207), so the handle is
+    // matched inside the task.
+    let handle: Option<aw_server::Server> = srv.clone();
+    let c: Shared<Settings> = shared_clone(&cfg);
+    let spawned: Result<Task<()>, AllocError> = task::spawn(move || serve(handle, c, mode, s, permit));
+    match spawned {
+        Ok(t) => {
+            task_detach(t);
+            true
+        }
+        Err(_) => {
+            // The stream and the permit were moved into the closure that
+            // never ran (tokio NOTES finding 9): count it.
+            srv.note_lost();
+            false
+        }
+    }
+}
+
+fn arg_number(i: usize, dflt: u64) -> u64
+    uses env
+{
+    let mut digits: [u8; 12] = [0u8; 12];
+    let n: i64 = os_arg(i, &mut digits);
+    if n < 1 || n > 9 {
+        return dflt;
+    }
+    let len: usize = n as usize;
+    span_number(&digits, 0, len, dflt)
+}
+
+fn arg_mode() -> u8
+    uses env
+{
+    let mut b: [u8; 4] = [0u8; 4];
+    let n: i64 = os_arg(1, &mut b);
+    if n != 1 {
+        return 0;
+    }
+    let m: u8 = b[0];
+    if m == MODE_GATEWAY || m == MODE_CORE || m == MODE_VAULT { m } else { 0 }
+}
+
+partial fn main() -> u8
+    uses io, env, alloc, net, time, thread
+{
+    let mode: u8 = arg_mode();
+    if mode == 0 {
+        print_str("usage: actix_web_demo g|c|v <port> [<bound>]");
+        println();
+        return 2;
+    }
+    let port_arg: u64 = arg_number(2, 0);
+    let port: u16 = if port_arg <= 65535 { port_arg as u16 } else { 0 };
+    let bound: u64 = arg_number(3, 1024);
+    let made: Option<Shared<Settings>> = shared_try_new(settings(mode));
+    let cfg: Shared<Settings> = match made {
+        Some(c) => c,
+        None => {
+            return 1;
+        }
+    };
+    let smade: Option<aw_server::Server> = aw_server::new(bound);
+    let srv: aw_server::Server = match smade {
+        Some(s) => s,
+        None => {
+            return 1;
+        }
+    };
+    let bound_l: Result<aw_server::Listener, i64> = aw_server::bind(b"127.0.0.1", port, 1024);
+    let lst: aw_server::Listener = match bound_l {
+        Ok(l) => l,
+        Err(e) => {
+            print_str("listen failed ");
+            print_int(e);
+            println();
+            return 1;
+        }
+    };
+    print_str("port ");
+    print_int(lst.port());
+    println();
+    let mut clock: deadline::Clock = deadline::clock();
+    let poll: u64 = (*cfg).poll_ms;
+    let mut refused: u64 = 0;
+    loop {
+        if srv.stopped() {
+            break;
+        }
+        let d: u64 = clock.after(poll);
+        let admitted: Result<semaphore::Permit, u8> = srv.admit(d);
+        let permit: semaphore::Permit = match admitted {
+            Ok(p) => p,
+            Err(e) => {
+                if e == aw_server::ADMIT_CLOSED {
+                    break;
+                }
+                continue;
+            }
+        };
+        let d2: u64 = clock.after(poll);
+        let acc: Result<socket::TcpStream, socket::NetError> = lst.accept(d2);
+        match acc {
+            Ok(s) => {
+                let started: bool = start(&srv, &cfg, mode, s, permit);
+                if !started && refused < NEVER {
+                    refused = refused + 1;
+                }
+            }
+            Err(_) => {
+                let units: u64 = permit.release();
+            }
+        }
+    }
+    let lc: i64 = lst.close();
+    let grace: u64 = clock.after(30000);
+    let drained: bool = srv.shutdown(grace);
+    print_str("stopped graceful ");
+    print_bool(drained);
+    print_str(" accepted ");
+    print_uint(srv.accepted());
+    print_str(" served ");
+    print_uint(srv.served());
+    print_str(" live ");
+    print_uint(srv.live());
+    print_str(" lost ");
+    print_uint(srv.lost());
+    print_str(" refused ");
+    print_uint(refused);
+    println();
+    if drained { 0 } else { 3 }
+}

@@ -1,0 +1,1186 @@
+use cbor::Item;
+
+// ---------------------------------------------------------------------------------------
+// Policies
+
+pub fn gateway_policy() -> Policy {
+    Policy {
+        require_uv: true,
+        refuse_backup: true,
+        check_attested_flag: true,
+        min_credential_id: 1,
+        max_credential_id: 1023,
+        strict_tail: true,
+        cose_exact: true,
+        allow_es256: true,
+        allow_ed25519: true,
+        attestation_exact: true,
+        counter_zero_exempt: false,
+        flags_first: false,
+        cbor: Limits { max_depth: 8, max_items: 64, canonical: false },
+    }
+}
+
+pub fn backend_policy(require_uv: bool, allow_es256: bool, allow_ed25519: bool) -> Policy {
+    Policy {
+        require_uv: require_uv,
+        refuse_backup: false,
+        check_attested_flag: false,
+        min_credential_id: 0,
+        max_credential_id: 65535,
+        strict_tail: false,
+        cose_exact: false,
+        allow_es256: allow_es256,
+        allow_ed25519: allow_ed25519,
+        attestation_exact: false,
+        counter_zero_exempt: true,
+        flags_first: true,
+        cbor: Limits { max_depth: 16, max_items: 256, canonical: false },
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Flags and counter
+
+pub fn flags_ok(flags: u8, p: Policy) -> bool {
+    let up: bool = flags % 2 == 1;
+    let uv: bool = (flags / 4) % 2 == 1;
+    let be: bool = (flags / 8) % 2 == 1;
+    let bs: bool = (flags / 16) % 2 == 1;
+    up && (!p.require_uv || uv) && (!p.refuse_backup || (!be && !bs))
+}
+
+pub fn check_flags(flags: u8, p: Policy) -> Result<u8, Error> {
+    if flags % 2 != 1 {
+        return Err(Error::UserPresence);
+    }
+    if p.require_uv && (flags / 4) % 2 != 1 {
+        return Err(Error::UserVerification);
+    }
+    if p.refuse_backup && ((flags / 8) % 2 == 1 || (flags / 16) % 2 == 1) {
+        return Err(Error::Backup);
+    }
+    Ok(flags)
+}
+
+pub fn counter_ok(stored: u64, count: u32, zero_exempt: bool) -> bool {
+    let c: u64 = count as u64;
+    if zero_exempt {
+        return stored == 0 || c == 0 || c > stored;
+    }
+    (stored == 0 && c == 0) || c > stored
+}
+
+pub fn rp_id_hash_ok(data: &[u8], start: usize, end: usize, expected: &[u8]) -> bool {
+    if expected.len() != 32 {
+        return false;
+    }
+    if end > data.len() || start >= end || end - start < 32 {
+        return false;
+    }
+    let width: usize = 32;
+    for i in 0..width
+        invariant width == 32 && expected.len() == 32 && end <= data.len() && start < end && end - start >= 32
+        invariant forall |j in 0..i| data[start + j] == expected[j]
+    {
+        if data[start + i] != expected[i] {
+            return false;
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------------------
+// Authenticator data
+
+/// Four bytes in network byte order.
+fn read_u32(data: &[u8], i: usize) -> u32
+    requires i < data.len() && data.len() - i >= 4
+    ensures result == be32(data@, i as int)
+{
+    (data[i] as u32) * 16777216 + (data[i + 1] as u32) * 65536 + (data[i + 2] as u32) * 256
+        + (data[i + 3] as u32)
+}
+
+/// The end of the CBOR item (the COSE key) that starts at `first`.
+fn item_end(data: &[u8], first: usize, end: usize, lim: Limits) -> Result<usize, Error>
+    requires end <= data.len()
+    ensures match result {
+        Ok(n) => first < n && n <= end,
+        Err(_) => true,
+    }
+{
+    let decoded: Result<Item, cbor::Error> = cbor::item(&data, first, end, lim);
+    let stop: usize = match decoded {
+        Ok(k) => k.end,
+        Err(_) => {
+            return Err(Error::Cbor);
+        }
+    };
+    Ok(stop)
+}
+
+/// The end of what follows the parsed part at `at`. Strict: the extensions map when ED is
+/// set, then the end of the data. Otherwise nothing is examined.
+fn tail_end(data: &[u8], at: usize, end: usize, flags: u8, p: Policy) -> Result<usize, Error>
+    requires end <= data.len() && at <= end
+    ensures match result {
+        Ok(n) => at <= n && n <= end && (p.strict_tail ==> n == end),
+        Err(_) => true,
+    }
+{
+    if !p.strict_tail {
+        return Ok(at);
+    }
+    let mut stop: usize = at;
+    if (flags / 128) % 2 == 1 {
+        let decoded: Result<Item, cbor::Error> = cbor::item(&data, at, end, p.cbor);
+        let major: u8 = match decoded {
+            Ok(m) => m.major,
+            Err(_) => {
+                return Err(Error::Cbor);
+            }
+        };
+        let after: usize = match decoded {
+            Ok(m) => m.end,
+            Err(_) => {
+                return Err(Error::Cbor);
+            }
+        };
+        if major != 5 {
+            return Err(Error::Extensions);
+        }
+        stop = after;
+    }
+    if stop != end {
+        return Err(Error::Trailing);
+    }
+    Ok(stop)
+}
+
+/// The authenticator data `data[start..end)` without attested credential data.
+fn plain(data: &[u8], start: usize, end: usize, p: Policy) -> Result<AuthData, Error>
+    requires end <= data.len() && start < end && end - start >= 37
+    requires p.check_attested_flag ==> !attested_flag(data[start + 32] as int)
+    ensures match result {
+        Ok(a) => end <= data.len() && start < end && end - start >= 37
+            && start + 37 <= a.end && a.end <= end,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(a) => p.strict_tail ==> a.end == end,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(a) => end <= data.len() && start < end && end - start >= 37
+            && a.flags == data[start + 32] && a.sign_count == be32(data@, start as int + 33)
+            && !a.attested
+            && (p.check_attested_flag ==> !attested_flag(a.flags as int)),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(a) => a.aaguid == start + 37 && a.aaguid <= a.id_start && a.id_start <= a.key_start
+            && a.key_start <= a.key_end && a.key_end <= a.end,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(a) => !a.attested && a.id_start == start + 37 && a.key_end == start + 37,
+        Err(_) => true,
+    }
+{
+    let flags: u8 = data[start + 32];
+    let count: u32 = read_u32(&data, start + 33);
+    let at: usize = start + 37;
+    let rest: Result<usize, Error> = tail_end(&data, at, end, flags, p);
+    let stop: usize = match rest {
+        Ok(n) => n,
+        Err(e) => {
+            return Err(e);
+        }
+    };
+    if stop < at {
+        return Err(Error::Trailing);
+    }
+    if stop > end {
+        return Err(Error::Trailing);
+    }
+    let a: AuthData = AuthData {
+        flags: flags,
+        sign_count: count,
+        attested: false,
+        aaguid: at,
+        id_start: at,
+        key_start: at,
+        key_end: at,
+        end: stop,
+    };
+    Ok(a)
+}
+
+/// The authenticator data `data[start..end)` with its attested credential data located:
+/// the COSE key is `data[key_start..key_end)`.
+fn attested(data: &[u8], start: usize, end: usize, key_start: usize, key_end: usize, p: Policy) -> Result<AuthData, Error>
+    requires end <= data.len() && start < end && end - start >= 37
+    requires start + 55 <= key_start && key_start < key_end && key_end <= end
+    requires key_start - (start + 55) >= p.min_credential_id
+    requires key_start - (start + 55) <= p.max_credential_id
+    requires attested_flag(data[start + 32] as int)
+    ensures match result {
+        Ok(a) => end <= data.len() && start < end && end - start >= 37
+            && start + 37 <= a.end && a.end <= end,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(a) => p.strict_tail ==> a.end == end,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(a) => end <= data.len() && start < end && end - start >= 37
+            && a.flags == data[start + 32] && a.sign_count == be32(data@, start as int + 33)
+            && a.attested && attested_flag(a.flags as int),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(a) => a.aaguid == start + 37 && a.aaguid <= a.id_start && a.id_start <= a.key_start
+            && a.key_start <= a.key_end && a.key_end <= a.end,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(a) => a.attested && a.id_start == start + 55 && a.key_start < a.key_end
+            && a.key_start - a.id_start >= p.min_credential_id
+            && a.key_start - a.id_start <= p.max_credential_id,
+        Err(_) => true,
+    }
+{
+    let flags: u8 = data[start + 32];
+    let count: u32 = read_u32(&data, start + 33);
+    let rest: Result<usize, Error> = tail_end(&data, key_end, end, flags, p);
+    let stop: usize = match rest {
+        Ok(n) => n,
+        Err(e) => {
+            return Err(e);
+        }
+    };
+    if stop < key_end {
+        return Err(Error::Trailing);
+    }
+    if stop > end {
+        return Err(Error::Trailing);
+    }
+    let a: AuthData = AuthData {
+        flags: flags,
+        sign_count: count,
+        attested: true,
+        aaguid: start + 37,
+        id_start: start + 55,
+        key_start: key_start,
+        key_end: key_end,
+        end: stop,
+    };
+    Ok(a)
+}
+
+/// The registration case of `auth_data`: locates the credential id and the COSE key.
+fn registered(data: &[u8], start: usize, end: usize, p: Policy) -> Result<AuthData, Error>
+    requires end <= data.len() && start < end && end - start >= 37
+    requires attested_flag(data[start + 32] as int)
+    ensures match result {
+        Ok(a) => end <= data.len() && start < end && end - start >= 37
+            && start + 37 <= a.end && a.end <= end,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(a) => p.strict_tail ==> a.end == end,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(a) => end <= data.len() && start < end && end - start >= 37
+            && a.flags == data[start + 32] && a.sign_count == be32(data@, start as int + 33)
+            && a.attested && attested_flag(a.flags as int),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(a) => a.aaguid == start + 37 && a.aaguid <= a.id_start && a.id_start <= a.key_start
+            && a.key_start <= a.key_end && a.key_end <= a.end,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(a) => a.attested && a.id_start == start + 55 && a.key_start < a.key_end
+            && a.key_start - a.id_start >= p.min_credential_id
+            && a.key_start - a.id_start <= p.max_credential_id,
+        Err(_) => true,
+    }
+{
+    let at: usize = start + 37;
+    if end - at < 18 {
+        return Err(Error::TooShort);
+    }
+    let length: usize = (data[at + 16] as usize) * 256 + (data[at + 17] as usize);
+    let first: usize = at + 18;
+    if length < p.min_credential_id {
+        return Err(Error::CredentialId);
+    }
+    if length > p.max_credential_id {
+        return Err(Error::CredentialId);
+    }
+    if length > end - first {
+        return Err(Error::CredentialId);
+    }
+    let key_start: usize = first + length;
+    let located: Result<usize, Error> = item_end(&data, key_start, end, p.cbor);
+    let key_end: usize = match located {
+        Ok(n) => n,
+        Err(e) => {
+            return Err(e);
+        }
+    };
+    // Both verifiers decode the COSE key inside the parse, before the extensions and the
+    // end of the data are examined.
+    let parsed_key: Result<CoseKey, Error> = cose_key(&data, key_start, key_end, p);
+    match parsed_key {
+        Ok(_) => {},
+        Err(e) => {
+            return Err(e);
+        }
+    }
+    let r: Result<AuthData, Error> = attested(&data, start, end, key_start, key_end, p);
+    r
+}
+
+pub fn auth_data(data: &[u8], start: usize, end: usize, registration: bool, p: Policy) -> Result<AuthData, Error> {
+    if end > data.len() {
+        return Err(Error::TooShort);
+    }
+    if start >= end {
+        return Err(Error::TooShort);
+    }
+    if end - start < 37 {
+        return Err(Error::TooShort);
+    }
+    let flags: u8 = data[start + 32];
+    let at_set: bool = (flags / 64) % 2 == 1;
+    if registration {
+        if !at_set {
+            return Err(Error::AttestedFlag);
+        }
+        let full: Result<AuthData, Error> = registered(&data, start, end, p);
+        return full;
+    }
+    if p.check_attested_flag {
+        if at_set {
+            return Err(Error::AttestedFlag);
+        }
+        let checked: Result<AuthData, Error> = plain(&data, start, end, p);
+        return checked;
+    }
+    let r: Result<AuthData, Error> = plain(&data, start, end, p);
+    r
+}
+
+// ---------------------------------------------------------------------------------------
+// COSE keys
+
+/// The payload start of the byte string under `label` (`Ok(body)`), or of its end when
+/// `want_end`.
+fn coordinate(data: &[u8], key: Item, label: i64, want_end: bool, lim: Limits) -> Result<usize, Error>
+    ensures match result {
+        Ok(n) => key.body <= n && n <= key.end,
+        Err(_) => true,
+    }
+{
+    let found: Result<Item, cbor::Error> = cbor::get_int(&data, key, label, lim);
+    let major: u8 = match found {
+        Ok(v) => v.major,
+        Err(_) => {
+            return Err(Error::CoseKey);
+        }
+    };
+    let body: usize = match found {
+        Ok(v) => v.body,
+        Err(_) => {
+            return Err(Error::CoseKey);
+        }
+    };
+    let stop: usize = match found {
+        Ok(v) => v.end,
+        Err(_) => {
+            return Err(Error::CoseKey);
+        }
+    };
+    if major != 2 {
+        return Err(Error::CoseKey);
+    }
+    if body > stop {
+        return Err(Error::CoseKey);
+    }
+    if body < key.body {
+        return Err(Error::CoseKey);
+    }
+    if stop > key.end {
+        return Err(Error::CoseKey);
+    }
+    if want_end {
+        return Ok(stop);
+    }
+    Ok(body)
+}
+
+/// What the map `key` holds under `label`: 0 when absent (or the lookup fails), 1 for a
+/// value that is not an integer, 2 for an integer other than `value`, 3 for `value`.
+fn member(data: &[u8], key: Item, label: i64, value: i64, lim: Limits) -> u8
+    ensures result <= 3
+{
+    let found: Result<Item, cbor::Error> = cbor::get_int(&data, key, label, lim);
+    let v: Item = match found {
+        Ok(v) => v,
+        Err(_) => {
+            return 0;
+        }
+    };
+    if v.major > 1 {
+        return 1;
+    }
+    if cbor::is_int(v, value) {
+        return 3;
+    }
+    2
+}
+
+/// Which algorithm the kty, alg and crv members select: 7 for ES256 (2, -7, 1), 8 for
+/// EdDSA (1, -8, 6), 0 when a member is missing, (backend) not an integer, or the triple
+/// is another one.
+fn selected(data: &[u8], key: Item, p: Policy) -> u8
+    ensures result == 0 || result == 7 || result == 8
+{
+    let kty_es: u8 = member(&data, key, 1, 2, p.cbor);
+    let alg_es: u8 = member(&data, key, 3, -7, p.cbor);
+    let crv_es: u8 = member(&data, key, -1, 1, p.cbor);
+    if kty_es == 0 {
+        return 0;
+    }
+    if alg_es == 0 {
+        return 0;
+    }
+    if crv_es == 0 {
+        return 0;
+    }
+    if !p.cose_exact {
+        if kty_es == 1 {
+            return 0;
+        }
+        if alg_es == 1 {
+            return 0;
+        }
+        if crv_es == 1 {
+            return 0;
+        }
+    }
+    if kty_es == 3 {
+        if alg_es == 3 {
+            if crv_es == 3 {
+                return 7;
+            }
+        }
+    }
+    let kty_ed: u8 = member(&data, key, 1, 1, p.cbor);
+    let alg_ed: u8 = member(&data, key, 3, -8, p.cbor);
+    let crv_ed: u8 = member(&data, key, -1, 6, p.cbor);
+    if kty_ed == 3 {
+        if alg_ed == 3 {
+            if crv_ed == 3 {
+                return 8;
+            }
+        }
+    }
+    0
+}
+
+/// The EdDSA key once its `x` coordinate is located.
+fn eddsa(x_start: usize, x_end: usize, start: usize, end: usize, p: Policy) -> Result<CoseKey, Error>
+    requires start < x_start && x_start <= x_end && x_end <= end
+    requires p.cose_exact ==> x_end - x_start == 32
+    ensures match result {
+        Ok(k) => k.alg == -8 && p.allow_ed25519 && k.x_start == x_start && k.x_end == x_end
+            && k.y_start == x_end && k.y_end == x_end,
+        Err(_) => true,
+    }
+{
+    if !p.allow_ed25519 {
+        return Err(Error::Algorithm);
+    }
+    let k: CoseKey = CoseKey { alg: -8, x_start: x_start, x_end: x_end, y_start: x_end, y_end: x_end };
+    Ok(k)
+}
+
+/// The ES256 key once both coordinates are located.
+fn es256(x_start: usize, x_end: usize, y_start: usize, y_end: usize, p: Policy) -> Result<CoseKey, Error>
+    ensures match result {
+        Ok(k) => k.alg == -7 && p.allow_es256 && k.x_start == x_start && k.x_end == x_end
+            && k.y_start == y_start && k.y_end == y_end,
+        Err(_) => true,
+    }
+{
+    if !p.allow_es256 {
+        return Err(Error::Algorithm);
+    }
+    let k: CoseKey = CoseKey { alg: -7, x_start: x_start, x_end: x_end, y_start: y_start, y_end: y_end };
+    Ok(k)
+}
+
+/// The `y` coordinate, then the ES256 key.
+fn with_y(data: &[u8], key: Item, x_start: usize, x_end: usize, start: usize, end: usize, p: Policy) -> Result<CoseKey, Error>
+    requires end <= data.len() && start < key.body && key.body <= key.end && key.end == end
+    requires start < x_start && x_start <= x_end && x_end <= end
+    requires p.cose_exact ==> x_end - x_start == 32
+    ensures match result {
+        Ok(k) => k.alg == -7 && p.allow_es256,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(k) => end <= data.len()
+            && start < k.x_start && k.x_start <= k.x_end && k.x_end <= end
+            && start < k.y_start && k.y_start <= k.y_end && k.y_end <= end,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(k) => (p.cose_exact ==> k.x_end - k.x_start == 32)
+            && (p.cose_exact ==> k.y_end - k.y_start == 32),
+        Err(_) => true,
+    }
+{
+    let r3: Result<usize, Error> = coordinate(&data, key, -3, false, p.cbor);
+    let y_start: usize = match r3 {
+        Ok(n) => n,
+        Err(e) => {
+            return Err(e);
+        }
+    };
+    let r4: Result<usize, Error> = coordinate(&data, key, -3, true, p.cbor);
+    let y_end: usize = match r4 {
+        Ok(n) => n,
+        Err(e) => {
+            return Err(e);
+        }
+    };
+    if y_start > y_end {
+        return Err(Error::CoseKey);
+    }
+    if p.cose_exact {
+        if y_end - y_start != 32 {
+            return Err(Error::CoseKey);
+        }
+    }
+    let r: Result<CoseKey, Error> = es256(x_start, x_end, y_start, y_end, p);
+    r
+}
+
+/// `cose_key` once the map item `key` = `data[start..end)` is decoded.
+fn cose_map(data: &[u8], key: Item, start: usize, end: usize, p: Policy) -> Result<CoseKey, Error>
+    requires end <= data.len() && start < key.body && key.body <= key.end && key.end == end
+    ensures match result {
+        Ok(k) => (k.alg == -7 || k.alg == -8)
+            && (k.alg == -7 ==> p.allow_es256)
+            && (k.alg == -8 ==> p.allow_ed25519),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(k) => end <= data.len()
+            && start < k.x_start && k.x_start <= k.x_end && k.x_end <= end
+            && start < k.y_start && k.y_start <= k.y_end && k.y_end <= end
+            && (k.alg == -8 ==> k.y_start == k.y_end),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(k) => (p.cose_exact ==> k.x_end - k.x_start == 32)
+            && (p.cose_exact && k.alg == -7 ==> k.y_end - k.y_start == 32),
+        Err(_) => true,
+    }
+{
+    let alg: u8 = selected(&data, key, p);
+    if alg == 0 {
+        return Err(Error::CoseKey);
+    }
+    // The gateway counts the members before reading the coordinates.
+    if p.cose_exact {
+        if alg == 7 {
+            if key.arg != 5 {
+                return Err(Error::CoseKey);
+            }
+        }
+        if alg == 8 {
+            if key.arg != 4 {
+                return Err(Error::CoseKey);
+            }
+        }
+    }
+    let r1: Result<usize, Error> = coordinate(&data, key, -2, false, p.cbor);
+    let x_start: usize = match r1 {
+        Ok(n) => n,
+        Err(e) => {
+            return Err(e);
+        }
+    };
+    let r2: Result<usize, Error> = coordinate(&data, key, -2, true, p.cbor);
+    let x_end: usize = match r2 {
+        Ok(n) => n,
+        Err(e) => {
+            return Err(e);
+        }
+    };
+    if x_start > x_end {
+        return Err(Error::CoseKey);
+    }
+    if p.cose_exact {
+        if x_end - x_start != 32 {
+            return Err(Error::CoseKey);
+        }
+    }
+    if alg == 8 {
+        let ed: Result<CoseKey, Error> = eddsa(x_start, x_end, start, end, p);
+        return ed;
+    }
+    let r: Result<CoseKey, Error> = with_y(&data, key, x_start, x_end, start, end, p);
+    r
+}
+
+pub fn cose_key(data: &[u8], start: usize, end: usize, p: Policy) -> Result<CoseKey, Error> {
+    if end > data.len() {
+        return Err(Error::CoseKey);
+    }
+    let decoded: Result<Item, cbor::Error> = cbor::exact(&data, start, end, p.cbor);
+    let key: Item = match decoded {
+        Ok(k) => k,
+        Err(_) => {
+            return Err(Error::Cbor);
+        }
+    };
+    if key.major != 5 {
+        return Err(Error::CoseKey);
+    }
+    if key.body <= start {
+        return Err(Error::CoseKey);
+    }
+    if key.body > key.end {
+        return Err(Error::CoseKey);
+    }
+    if key.end != end {
+        return Err(Error::CoseKey);
+    }
+    let r: Result<CoseKey, Error> = cose_map(&data, key, start, end, p);
+    r
+}
+
+/// Copies `data[from..to)` to `out[at..]` and returns the end.
+fn copy_span(data: &[u8], from: usize, to: usize, out: &mut [u8], at: usize) -> Result<usize, Error>
+    ensures out.len() == old(out).len()
+    ensures match result {
+        Ok(n) => from <= to && n == at + (to - from) && n <= out.len(),
+        Err(_) => true,
+    }
+{
+    if to > data.len() {
+        return Err(Error::Space);
+    }
+    if from > to {
+        return Err(Error::Space);
+    }
+    if at > out.len() {
+        return Err(Error::Space);
+    }
+    if to - from > out.len() - at {
+        return Err(Error::Space);
+    }
+    let n: usize = to - from;
+    for i in 0..n
+        invariant to <= data.len() && from + n == to && at + n <= out.len()
+        invariant out.len() == old(out).len()
+    {
+        out[at + i] = data[from + i];
+    }
+    Ok(at + n)
+}
+
+pub fn public_key(data: &[u8], k: CoseKey, out: &mut [u8]) -> Result<usize, Error> {
+    if k.alg == -8 {
+        let whole: Result<usize, Error> = copy_span(&data, k.x_start, k.x_end, &mut out, 0);
+        return whole;
+    }
+    if k.alg != -7 {
+        return Err(Error::CoseKey);
+    }
+    if out.len() == 0 {
+        return Err(Error::Space);
+    }
+    out[0] = 4;
+    let first: Result<usize, Error> = copy_span(&data, k.x_start, k.x_end, &mut out, 1);
+    let mid: usize = match first {
+        Ok(n) => n,
+        Err(e) => {
+            return Err(e);
+        }
+    };
+    let second: Result<usize, Error> = copy_span(&data, k.y_start, k.y_end, &mut out, mid);
+    second
+}
+
+pub fn stored_key_ok(alg: i64, key: &[u8]) -> bool {
+    if alg == -7 {
+        return key.len() == 65 && key[0] == 4;
+    }
+    alg == -8 && key.len() == 32
+}
+
+// ---------------------------------------------------------------------------------------
+// Attestation object
+
+/// The payload of the `authData` member of the map `obj`, which must be a byte string
+/// inside `data(start..end)`; `Ok(body)`, or its end when `want_end`.
+fn auth_member(data: &[u8], obj: Item, start: usize, end: usize, want_end: bool, lim: Limits) -> Result<usize, Error>
+    ensures match result {
+        Ok(n) => start < n && n <= end,
+        Err(_) => true,
+    }
+{
+    let found: Result<Item, cbor::Error> = cbor::get_text(&data, obj, b"authData", lim);
+    let v: Item = match found {
+        Ok(v) => v,
+        Err(_) => {
+            return Err(Error::Attestation);
+        }
+    };
+    let major: u8 = v.major;
+    let body: usize = v.body;
+    let stop: usize = v.end;
+    if major != 2 {
+        return Err(Error::Attestation);
+    }
+    if body <= start {
+        return Err(Error::Attestation);
+    }
+    if body > stop {
+        return Err(Error::Attestation);
+    }
+    if stop > end {
+        return Err(Error::Attestation);
+    }
+    if want_end {
+        return Ok(stop);
+    }
+    Ok(body)
+}
+
+/// The gateway's checks on `fmt` and `attStmt`: exactly three members, `fmt` text,
+/// `attStmt` a map, and an empty statement for `none`. Returns the end of `attStmt`.
+fn statement_end(data: &[u8], obj: Item, lim: Limits) -> Result<usize, Error>
+    ensures match result {
+        Ok(n) => n <= data.len(),
+        Err(_) => true,
+    }
+{
+    if obj.arg != 3 {
+        return Err(Error::Attestation);
+    }
+    let format: Result<Item, cbor::Error> = cbor::get_text(&data, obj, b"fmt", lim);
+    let f: Item = match format {
+        Ok(v) => v,
+        Err(_) => {
+            return Err(Error::Attestation);
+        }
+    };
+    let statement: Result<Item, cbor::Error> = cbor::get_text(&data, obj, b"attStmt", lim);
+    let st: Item = match statement {
+        Ok(v) => v,
+        Err(_) => {
+            return Err(Error::Attestation);
+        }
+    };
+    if f.major != 3 {
+        return Err(Error::Attestation);
+    }
+    if st.major != 5 {
+        return Err(Error::Attestation);
+    }
+    if st.arg != 0 {
+        if cbor::text_is(&data, f, b"none") {
+            return Err(Error::Attestation);
+        }
+    }
+    let stop: usize = st.end;
+    if stop > data.len() {
+        return Err(Error::Attestation);
+    }
+    Ok(stop)
+}
+
+/// `attestation` once the top-level map `obj` is decoded.
+fn members(data: &[u8], obj: Item, start: usize, end: usize, exact: bool, lim: Limits) -> Result<Attestation, Error>
+    requires end <= data.len()
+    ensures match result {
+        Ok(a) => end <= data.len() && start < a.auth_start
+            && a.auth_start <= a.auth_end && a.auth_end <= end,
+        Err(_) => true,
+    }
+{
+    let r1: Result<usize, Error> = auth_member(&data, obj, start, end, false, lim);
+    let auth_start: usize = match r1 {
+        Ok(n) => n,
+        Err(e) => {
+            return Err(e);
+        }
+    };
+    let r2: Result<usize, Error> = auth_member(&data, obj, start, end, true, lim);
+    let auth_end: usize = match r2 {
+        Ok(n) => n,
+        Err(e) => {
+            return Err(e);
+        }
+    };
+    if auth_start > auth_end {
+        return Err(Error::Attestation);
+    }
+    if auth_start <= start {
+        return Err(Error::Attestation);
+    }
+    if auth_end > end {
+        return Err(Error::Attestation);
+    }
+    if !exact {
+        let loose: Attestation = Attestation {
+            fmt_start: start,
+            fmt_end: start,
+            statement_start: start,
+            statement_end: start,
+            auth_start: auth_start,
+            auth_end: auth_end,
+        };
+        return Ok(loose);
+    }
+    let checked: Result<usize, Error> = statement_end(&data, obj, lim);
+    let stmt_end: usize = match checked {
+        Ok(n) => n,
+        Err(e) => {
+            return Err(e);
+        }
+    };
+    let fmt_start: usize = fmt_body(&data, obj, false, lim);
+    let fmt_end: usize = fmt_body(&data, obj, true, lim);
+    let stmt_start: usize = stmt_head(&data, obj, lim);
+    let strict: Attestation = Attestation {
+        fmt_start: fmt_start,
+        fmt_end: fmt_end,
+        statement_start: stmt_start,
+        statement_end: stmt_end,
+        auth_start: auth_start,
+        auth_end: auth_end,
+    };
+    Ok(strict)
+}
+
+/// The payload start (or end, `want_end`) of the `fmt` member; 0 when absent.
+fn fmt_body(data: &[u8], obj: Item, want_end: bool, lim: Limits) -> usize {
+    let format: Result<Item, cbor::Error> = cbor::get_text(&data, obj, b"fmt", lim);
+    match format {
+        Ok(v) => {
+            if want_end {
+                v.end
+            } else {
+                v.body
+            }
+        },
+        Err(_) => 0,
+    }
+}
+
+/// The start of the `attStmt` member; 0 when absent.
+fn stmt_head(data: &[u8], obj: Item, lim: Limits) -> usize {
+    let statement: Result<Item, cbor::Error> = cbor::get_text(&data, obj, b"attStmt", lim);
+    match statement {
+        Ok(v) => v.start,
+        Err(_) => 0,
+    }
+}
+
+pub fn attestation(data: &[u8], start: usize, end: usize, p: Policy) -> Result<Attestation, Error> {
+    if end > data.len() {
+        return Err(Error::Cbor);
+    }
+    let mut decoded: Result<Item, cbor::Error> = cbor::item(&data, start, end, p.cbor);
+    if p.attestation_exact {
+        decoded = cbor::exact(&data, start, end, p.cbor);
+    }
+    let obj: Item = match decoded {
+        Ok(v) => v,
+        Err(_) => {
+            return Err(Error::Cbor);
+        }
+    };
+    if obj.major != 5 {
+        return Err(Error::Attestation);
+    }
+    let r: Result<Attestation, Error> = members(&data, obj, start, end, p.attestation_exact, p.cbor);
+    r
+}
+
+// ---------------------------------------------------------------------------------------
+// Signed message
+
+pub fn signed_message(data: &[u8], start: usize, end: usize, client_hash: &[u8], out: &mut [u8]) -> Result<usize, Error> {
+    if client_hash.len() != 32 {
+        return Err(Error::Space);
+    }
+    if start > end {
+        return Err(Error::Space);
+    }
+    if end > data.len() {
+        return Err(Error::Space);
+    }
+    let n: usize = end - start;
+    if out.len() < 32 {
+        return Err(Error::Space);
+    }
+    if n > out.len() - 32 {
+        return Err(Error::Space);
+    }
+    for i in 0..n
+        invariant start + n == end && end <= data.len() && n + 32 <= out.len()
+        invariant out.len() == old(out).len()
+        invariant forall |j in 0..i| out[j] == data[start + j]
+    {
+        out[i] = data[start + i];
+    }
+    let width: usize = 32;
+    for i in 0..width
+        invariant width == 32 && start + n == end && end <= data.len() && n + 32 <= out.len() && client_hash.len() == 32
+        invariant out.len() == old(out).len()
+        invariant forall |j in 0..n| out[j] == data[start + j]
+        invariant forall |j in 0..i| out[n + j] == client_hash[j]
+    {
+        out[n + i] = client_hash[i];
+    }
+    Ok(n + 32)
+}
+
+// ---------------------------------------------------------------------------------------
+// Ceremonies
+
+/// `data[from..to)` holds the bytes of `expected`.
+fn same_span(data: &[u8], from: usize, to: usize, expected: &[u8]) -> bool
+    ensures result ==> from <= to && to <= data.len() && to - from == expected.len()
+{
+    if from > to {
+        return false;
+    }
+    if to > data.len() {
+        return false;
+    }
+    if to - from != expected.len() {
+        return false;
+    }
+    for i in 0..expected.len()
+        invariant from <= to && to <= data.len() && to - from == expected.len()
+    {
+        if data[from + i] != expected[i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// The checks after parsing: rpIdHash, ceremony flags, credential id.
+fn accept(data: &[u8], start: usize, end: usize, flags: u8, sign_count: u32, id_start: usize, id_end: usize, k: CoseKey, rp_id_hash: &[u8], credential_id: &[u8], p: Policy) -> Result<Registration, Error>
+    requires attested_flag(flags as int) && (k.alg == -7 || k.alg == -8)
+    ensures match result {
+        Ok(r) => flags_accepted(r.flags as int, p),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(r) => attested_flag(r.flags as int),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(r) => r.id_start <= r.id_end && r.id_end <= data.len()
+            && r.id_end - r.id_start == credential_id.len(),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(r) => r.alg == -7 || r.alg == -8,
+        Err(_) => true,
+    }
+{
+    if !rp_id_hash_ok(&data, start, end, &rp_id_hash) {
+        return Err(Error::RpIdHash);
+    }
+    let checked: Result<u8, Error> = check_flags(flags, p);
+    match checked {
+        Ok(_) => {},
+        Err(e) => {
+            return Err(e);
+        }
+    }
+    if !same_span(&data, id_start, id_end, &credential_id) {
+        return Err(Error::CredentialId);
+    }
+    let r: Registration = Registration {
+        flags: flags,
+        sign_count: sign_count,
+        id_start: id_start,
+        id_end: id_end,
+        alg: k.alg,
+        x_start: k.x_start,
+        x_end: k.x_end,
+        y_start: k.y_start,
+        y_end: k.y_end,
+    };
+    Ok(r)
+}
+
+/// `verify_registration` once the authenticator data `data[start..end)` is located.
+fn register(data: &[u8], start: usize, end: usize, rp_id_hash: &[u8], credential_id: &[u8], p: Policy) -> Result<Registration, Error>
+    ensures match result {
+        Ok(r) => flags_accepted(r.flags as int, p),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(r) => attested_flag(r.flags as int),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(r) => r.id_start <= r.id_end && r.id_end <= data.len()
+            && r.id_end - r.id_start == credential_id.len(),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(r) => r.alg == -7 || r.alg == -8,
+        Err(_) => true,
+    }
+{
+    let parsed: Result<AuthData, Error> = auth_data(&data, start, end, true, p);
+    let a: AuthData = match parsed {
+        Ok(a) => a,
+        Err(e) => {
+            return Err(e);
+        }
+    };
+    let keyed: Result<CoseKey, Error> = cose_key(&data, a.key_start, a.key_end, p);
+    let k: CoseKey = match keyed {
+        Ok(k) => k,
+        Err(e) => {
+            return Err(e);
+        }
+    };
+    let r: Result<Registration, Error> = accept(&data, start, end, a.flags, a.sign_count, a.id_start, a.key_start, k, &rp_id_hash, &credential_id, p);
+    r
+}
+
+/// The backend's first registration checks on the authenticator data `data[start..end)`:
+/// at least 55 bytes, the rpIdHash, then the ceremony flags.
+fn flags_before_parse(data: &[u8], start: usize, end: usize, rp_id_hash: &[u8], p: Policy) -> Result<u8, Error>
+    ensures is_ok(result) ==> start <= end
+{
+    if end > data.len() {
+        return Err(Error::TooShort);
+    }
+    if start > end {
+        return Err(Error::TooShort);
+    }
+    if end - start < 55 {
+        return Err(Error::TooShort);
+    }
+    if !rp_id_hash_ok(&data, start, end, &rp_id_hash) {
+        return Err(Error::RpIdHash);
+    }
+    let flags: u8 = data[start + 32];
+    let r: Result<u8, Error> = check_flags(flags, p);
+    r
+}
+
+pub fn verify_registration(data: &[u8], start: usize, end: usize, rp_id_hash: &[u8], credential_id: &[u8], p: Policy) -> Result<Registration, Error> {
+    if rp_id_hash.len() != 32 {
+        return Err(Error::RpIdHash);
+    }
+    let decoded: Result<Attestation, Error> = attestation(&data, start, end, p);
+    let auth_start: usize = match decoded {
+        Ok(a) => a.auth_start,
+        Err(e) => {
+            return Err(e);
+        }
+    };
+    let auth_end: usize = match decoded {
+        Ok(a) => a.auth_end,
+        Err(e) => {
+            return Err(e);
+        }
+    };
+    if p.flags_first {
+        let first: Result<u8, Error> = flags_before_parse(&data, auth_start, auth_end, &rp_id_hash, p);
+        match first {
+            Ok(_) => {},
+            Err(e) => {
+                return Err(e);
+            }
+        }
+    }
+    let r: Result<Registration, Error> = register(&data, auth_start, auth_end, &rp_id_hash, &credential_id, p);
+    r
+}
+
+/// The last assertion steps, once the flags are accepted: the caller's signature verdict
+/// and the counter rule.
+fn counted(data: &[u8], start: usize, end: usize, signature_valid: bool, stored_count: u64, p: Policy) -> Result<u32, Error>
+    requires end <= data.len() && start < end && end - start >= 37
+    requires flags_accepted(data[start + 32] as int, p)
+    ensures match result {
+        Ok(c) => signature_valid
+            && end <= data.len() && start < end && end - start >= 37
+            && flags_accepted(data[start + 32] as int, p)
+            && c == be32(data@, start as int + 33)
+            && counter_accepted(stored_count as int, c as int, p.counter_zero_exempt),
+        Err(_) => true,
+    }
+    ensures !signature_valid ==> is_err(result)
+{
+    if !signature_valid {
+        return Err(Error::Signature);
+    }
+    let count: u32 = read_u32(&data, start + 33);
+    if !counter_ok(stored_count, count, p.counter_zero_exempt) {
+        return Err(Error::Counter);
+    }
+    Ok(count)
+}
+
+pub fn verify_assertion(data: &[u8], start: usize, end: usize, rp_id_hash: &[u8], signature_valid: bool, stored_count: u64, p: Policy) -> Result<u32, Error> {
+    if rp_id_hash.len() != 32 {
+        return Err(Error::RpIdHash);
+    }
+    if end > data.len() {
+        return Err(Error::TooShort);
+    }
+    if start >= end {
+        return Err(Error::TooShort);
+    }
+    if end - start < 37 {
+        return Err(Error::TooShort);
+    }
+    let parsed: Result<AuthData, Error> = auth_data(&data, start, end, false, p);
+    match parsed {
+        Ok(_) => {},
+        Err(e) => {
+            return Err(e);
+        }
+    }
+    if !rp_id_hash_ok(&data, start, end, &rp_id_hash) {
+        return Err(Error::RpIdHash);
+    }
+    let flags: u8 = data[start + 32];
+    if !flags_ok(flags, p) {
+        let why: Result<u8, Error> = check_flags(flags, p);
+        let reason: Error = match why {
+            Ok(_) => Error::UserPresence,
+            Err(e) => e,
+        };
+        return Err(reason);
+    }
+    let r: Result<u32, Error> = counted(&data, start, end, signature_valid, stored_count, p);
+    r
+}

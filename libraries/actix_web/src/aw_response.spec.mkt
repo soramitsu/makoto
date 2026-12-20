@@ -1,0 +1,213 @@
+// Responses as values: status, header lines, body. A handler builds one and
+// gives it to `Conn::respond` together with the request; the connection adds
+// the framing (`content-length`, `connection`, `date`), the CORS response
+// headers and the service's default headers, the way actix-http's encoder and
+// the actix-cors / DefaultHeaders middleware do (see NOTES.md, "Responses").
+//
+// The error builders reproduce actix-web 4.15's default `ResponseError`
+// responses: the status of `status_code()` and the `Display` text as a
+// `text/plain; charset=utf-8` body (actix-web `error/response_error.rs`,
+// `error/mod.rs`, actix-http `error.rs`).
+
+/// Body read outcomes shared with `aw_conn` (`read_body`, `read_json`).
+pub const READ_OK: i64 = 0;
+/// The JSON gate: the Content-Type is missing or not JSON (`JsonPayloadError::ContentType`).
+pub const E_CONTENT_TYPE: i64 = -1;
+/// The declared Content-Length is above the limit; nothing was read
+/// (`JsonPayloadError::OverflowKnownLength`, `PayloadError::Overflow`).
+pub const E_LENGTH_OVER: i64 = -2;
+/// A chunked body grew past the limit (`JsonPayloadError::Overflow`, `PayloadError::Overflow`).
+pub const E_STREAM_OVER: i64 = -3;
+/// The peer ended the stream before the body was complete (`PayloadError::Incomplete`).
+pub const E_INCOMPLETE: i64 = -4;
+/// Malformed chunked framing.
+pub const E_MALFORMED: i64 = -5;
+/// The body deadline passed (no actix equivalent; see NOTES.md).
+pub const E_BODY_TIMEOUT: i64 = -6;
+/// Memory for the body could not be reserved.
+pub const E_NO_MEMORY: i64 = -7;
+/// The connection is closed or unusable.
+pub const E_CLOSED: i64 = -8;
+/// The form gate: the Content-Type is missing or not
+/// `application/x-www-form-urlencoded` with a UTF-8 charset
+/// (`UrlencodedError::ContentType`).
+pub const E_FORM_CONTENT_TYPE: i64 = -9;
+
+/// A response under construction.
+pub struct Response {
+    /// Status code, 100 to 599.
+    pub status: u16,
+    /// Header field lines, each `name: value\r\n`, names in lower case.
+    pub headers: Vec<u8>,
+    /// The distinct header names, `, `-separated, in the order first set
+    /// (what actix-cors lists for `expose_any_header`).
+    pub names: Vec<u8>,
+    /// The body.
+    pub body: Vec<u8>,
+    /// Close the connection after this response.
+    pub close: bool,
+    /// A header or body append was refused; `respond` sends 500 instead.
+    pub failed: bool,
+}
+
+/// An empty response with `status`.
+pub fn new(status: u16) -> Response
+    ensures result.status == status && !result.close && !result.failed
+    ensures result.headers.len() == 0 && result.body.len() == 0 && result.names.len() == 0;
+
+example new(200) == Response { status: 200, headers: [], names: [], body: [], close: false, failed: false };
+example new(200) != Response { status: 201, headers: [], names: [], body: [], close: false, failed: false };
+
+impl Response {
+    /// Append the header `name: value` (the name lower-cased, as actix's
+    /// `HeaderName` stores it). Refused, with `failed` set and the lines
+    /// unchanged, when the name is not a token of at most 256 bytes or the
+    /// value has bytes other than field bytes or leading or trailing blanks.
+    pub fn header(&mut self, name: &[u8], value: &[u8]) -> bool
+        uses alloc
+        ensures self.status == old(self).status
+        ensures name.len() == 0 ==> !result && self.failed;
+
+    /// Append `bytes` to the body. Refused, with `failed` set, when memory runs out.
+    pub fn append(&mut self, bytes: &[u8]) -> bool
+        uses alloc
+        ensures self.status == old(self).status
+        ensures result ==> self.body@ == old(self).body@.concat(bytes@)
+        ensures !result ==> self.failed;
+
+    /// Whether a header named `name` (any case) has been set.
+    pub fn has_header(&self, name: &[u8]) -> bool
+        ensures self.headers.len() == 0 ==> !result;
+}
+
+example Response::header(
+    Response { status: 200, headers: [], names: [], body: [], close: false, failed: false }
+        => Response { status: 200, headers: [], names: [], body: [], close: false, failed: true },
+    [], [120],
+) == false;
+example Response::header(
+    Response { status: 200, headers: [], names: [], body: [], close: false, failed: false }
+        => Response { status: 200, headers: [], names: [], body: [], close: false, failed: true },
+    [], [120],
+) != true;
+example Response::append(
+    Response { status: 200, headers: [], names: [], body: [], close: false, failed: false }
+        => Response { status: 200, headers: [], names: [], body: [], close: false, failed: false },
+    [],
+) == true;
+example Response::append(
+    Response { status: 200, headers: [], names: [], body: [], close: false, failed: false }
+        => Response { status: 200, headers: [], names: [], body: [120], close: false, failed: false },
+    [121],
+) != true;
+example Response::has_header(
+    Response { status: 200, headers: [], names: [], body: [], close: false, failed: false },
+    [120],
+) == false;
+example Response::has_header(
+    Response { status: 200, headers: [], names: [], body: [], close: false, failed: false },
+    [120],
+) != true;
+
+/// `status` with no headers and an empty body (`HttpResponse::build(s).finish()`).
+pub fn empty(status: u16) -> Response
+    ensures result.status == status && result.body.len() == 0 && !result.failed;
+
+example empty(404) == Response { status: 404, headers: [], names: [], body: [], close: false, failed: false };
+example empty(404) != Response { status: 200, headers: [], names: [], body: [], close: false, failed: false };
+
+/// `status` with `content-type: application/json` and `body`
+/// (`HttpResponse::build(s).json(..)`; the service serialises the value).
+pub fn json(status: u16, body: &[u8]) -> Response
+    uses alloc
+    ensures result.status == status;
+
+example json(200, []) == Response { status: 200, headers: [99, 111, 110, 116, 101, 110, 116, 45, 116, 121, 112, 101, 58, 32, 97, 112, 112, 108, 105, 99, 97, 116, 105, 111, 110, 47, 106, 115, 111, 110, 13, 10], names: [99, 111, 110, 116, 101, 110, 116, 45, 116, 121, 112, 101], body: [], close: false, failed: false };
+example json(200, []) != Response { status: 201, headers: [99, 111, 110, 116, 101, 110, 116, 45, 116, 121, 112, 101, 58, 32, 97, 112, 112, 108, 105, 99, 97, 116, 105, 111, 110, 47, 106, 115, 111, 110, 13, 10], names: [99, 111, 110, 116, 101, 110, 116, 45, 116, 121, 112, 101], body: [], close: false, failed: false };
+
+/// `status` with `content-type: text/plain; charset=utf-8` and `body`, the
+/// form of actix's default error responses.
+pub fn text(status: u16, body: &[u8]) -> Response
+    uses alloc
+    ensures result.status == status;
+
+example text(400, []) == Response { status: 400, headers: [99, 111, 110, 116, 101, 110, 116, 45, 116, 121, 112, 101, 58, 32, 116, 101, 120, 116, 47, 112, 108, 97, 105, 110, 59, 32, 99, 104, 97, 114, 115, 101, 116, 61, 117, 116, 102, 45, 56, 13, 10], names: [99, 111, 110, 116, 101, 110, 116, 45, 116, 121, 112, 101], body: [], close: false, failed: false };
+example text(400, []) != Response { status: 200, headers: [99, 111, 110, 116, 101, 110, 116, 45, 116, 121, 112, 101, 58, 32, 116, 101, 120, 116, 47, 112, 108, 97, 105, 110, 59, 32, 99, 104, 97, 114, 115, 101, 116, 61, 117, 116, 102, 45, 56, 13, 10], names: [99, 111, 110, 116, 101, 110, 116, 45, 116, 121, 112, 101], body: [], close: false, failed: false };
+
+/// actix-web's default service: 404 with an empty body.
+pub fn not_found() -> Response
+    ensures result.status == 404 && result.body.len() == 0;
+
+example not_found() == Response { status: 404, headers: [], names: [], body: [], close: false, failed: false };
+example not_found() != Response { status: 405, headers: [], names: [], body: [], close: false, failed: false };
+
+/// A resource's default service: 405 with `allow: <allow>` (the methods of
+/// `aw_route::allowed`) and an empty body.
+pub fn method_not_allowed(allow: &[u8]) -> Response
+    uses alloc
+    ensures result.status == 405;
+
+example method_not_allowed([]) == Response { status: 405, headers: [97, 108, 108, 111, 119, 58, 32, 13, 10], names: [97, 108, 108, 111, 119], body: [], close: false, failed: false };
+example method_not_allowed([]) != Response { status: 404, headers: [97, 108, 108, 111, 119, 58, 32, 13, 10], names: [97, 108, 108, 111, 119], body: [], close: false, failed: false };
+
+/// actix-web's response for a failed `web::Json` extraction with `limit`:
+/// `E_CONTENT_TYPE` 400 "Content type error"; `E_LENGTH_OVER` 413 "JSON payload
+/// (<length> bytes) is larger than allowed (limit: <limit> bytes)."; `E_STREAM_OVER`
+/// 413 "JSON payload has exceeded limit (<limit> bytes)."; `E_INCOMPLETE` 400
+/// "Error that occur during reading payload: payload reached EOF before
+/// completing: None"; `E_MALFORMED` (a malformed chunked body, including
+/// one over `h1_chunked`'s overhead bound) 400 "Error that occur during
+/// reading payload: can not decode content-encoding" (actix-http's dispatcher
+/// gives the payload `PayloadError::EncodingCorrupted`); `E_BODY_TIMEOUT` 408
+/// empty; any other code 500 empty.
+pub fn json_error(code: i64, length: u64, limit: u64) -> Response
+    uses alloc
+    ensures code == E_CONTENT_TYPE ==> result.status == 400
+    ensures code == E_LENGTH_OVER || code == E_STREAM_OVER ==> result.status == 413
+    ensures code == E_MALFORMED ==> result.status == 400;
+
+example json_error(-1, 0, 0) == Response { status: 400, headers: [99, 111, 110, 116, 101, 110, 116, 45, 116, 121, 112, 101, 58, 32, 116, 101, 120, 116, 47, 112, 108, 97, 105, 110, 59, 32, 99, 104, 97, 114, 115, 101, 116, 61, 117, 116, 102, 45, 56, 13, 10], names: [99, 111, 110, 116, 101, 110, 116, 45, 116, 121, 112, 101], body: [67, 111, 110, 116, 101, 110, 116, 32, 116, 121, 112, 101, 32, 101, 114, 114, 111, 114], close: false, failed: false };
+example json_error(-2, 9, 8) != Response { status: 400, headers: [99, 111, 110, 116, 101, 110, 116, 45, 116, 121, 112, 101, 58, 32, 116, 101, 120, 116, 47, 112, 108, 97, 105, 110, 59, 32, 99, 104, 97, 114, 115, 101, 116, 61, 117, 116, 102, 45, 56, 13, 10], names: [99, 111, 110, 116, 101, 110, 116, 45, 116, 121, 112, 101], body: [67, 111, 110, 116, 101, 110, 116, 32, 116, 121, 112, 101, 32, 101, 114, 114, 111, 114], close: false, failed: false };
+
+/// actix-web's response for a failed `web::Bytes` / `String` extraction
+/// (`PayloadConfig`): `E_LENGTH_OVER` and `E_STREAM_OVER` 413 "payload reached
+/// size limit"; `E_INCOMPLETE` 400 "payload reached EOF before completing:
+/// None" and `E_MALFORMED` 400 "can not decode content-encoding" (the
+/// `PayloadError` texts themselves, without the `JsonPayloadError` prefix);
+/// the other codes as `json_error`.
+pub fn payload_error(code: i64) -> Response
+    uses alloc
+    ensures code == E_LENGTH_OVER || code == E_STREAM_OVER ==> result.status == 413
+    ensures code == E_INCOMPLETE ==> result.status == 400
+    ensures code == E_MALFORMED ==> result.status == 400;
+
+example payload_error(-2) == Response { status: 413, headers: [99, 111, 110, 116, 101, 110, 116, 45, 116, 121, 112, 101, 58, 32, 116, 101, 120, 116, 47, 112, 108, 97, 105, 110, 59, 32, 99, 104, 97, 114, 115, 101, 116, 61, 117, 116, 102, 45, 56, 13, 10], names: [99, 111, 110, 116, 101, 110, 116, 45, 116, 121, 112, 101], body: [112, 97, 121, 108, 111, 97, 100, 32, 114, 101, 97, 99, 104, 101, 100, 32, 115, 105, 122, 101, 32, 108, 105, 109, 105, 116], close: false, failed: false };
+example payload_error(-3) != Response { status: 400, headers: [99, 111, 110, 116, 101, 110, 116, 45, 116, 121, 112, 101, 58, 32, 116, 101, 120, 116, 47, 112, 108, 97, 105, 110, 59, 32, 99, 104, 97, 114, 115, 101, 116, 61, 117, 116, 102, 45, 56, 13, 10], names: [99, 111, 110, 116, 101, 110, 116, 45, 116, 121, 112, 101], body: [112, 97, 121, 108, 111, 97, 100, 32, 114, 101, 97, 99, 104, 101, 100, 32, 115, 105, 122, 101, 32, 108, 105, 109, 105, 116], close: false, failed: false };
+
+/// actix-web's response for a body that fails deserialisation:
+/// 400 "Json deserialize error: <message>" (`message` is serde_json's text).
+pub fn json_deserialize_error(message: &[u8]) -> Response
+    uses alloc
+    ensures result.status == 400;
+
+example json_deserialize_error([]) == Response { status: 400, headers: [99, 111, 110, 116, 101, 110, 116, 45, 116, 121, 112, 101, 58, 32, 116, 101, 120, 116, 47, 112, 108, 97, 105, 110, 59, 32, 99, 104, 97, 114, 115, 101, 116, 61, 117, 116, 102, 45, 56, 13, 10], names: [99, 111, 110, 116, 101, 110, 116, 45, 116, 121, 112, 101], body: [74, 115, 111, 110, 32, 100, 101, 115, 101, 114, 105, 97, 108, 105, 122, 101, 32, 101, 114, 114, 111, 114, 58, 32], close: false, failed: false };
+example json_deserialize_error([]) != Response { status: 413, headers: [99, 111, 110, 116, 101, 110, 116, 45, 116, 121, 112, 101, 58, 32, 116, 101, 120, 116, 47, 112, 108, 97, 105, 110, 59, 32, 99, 104, 97, 114, 115, 101, 116, 61, 117, 116, 102, 45, 56, 13, 10], names: [99, 111, 110, 116, 101, 110, 116, 45, 116, 121, 112, 101], body: [74, 115, 111, 110, 32, 100, 101, 115, 101, 114, 105, 97, 108, 105, 122, 101, 32, 101, 114, 114, 111, 114, 58, 32], close: false, failed: false };
+
+/// actix-web's response for a failed `web::Form` extraction with `limit`
+/// (`UrlencodedError`): `E_FORM_CONTENT_TYPE` 415 "Content type error.";
+/// `E_LENGTH_OVER` and `E_STREAM_OVER` 413 "URL encoded payload is larger
+/// (<length> bytes) than allowed (limit: <limit> bytes)." (for a streamed
+/// body actix prints the bytes held when the limit was crossed; pass what
+/// the caller knows, see NOTES.md); `E_INCOMPLETE` 400 "Error that occur
+/// during reading payload: payload reached EOF before completing: None.";
+/// `E_MALFORMED` 400 "Error that occur during reading payload: can not
+/// decode content-encoding."; the other codes as `json_error`.
+pub fn form_error(code: i64, length: u64, limit: u64) -> Response
+    uses alloc
+    ensures code == E_FORM_CONTENT_TYPE ==> result.status == 415
+    ensures code == E_LENGTH_OVER || code == E_STREAM_OVER ==> result.status == 413
+    ensures code == E_INCOMPLETE ==> result.status == 400
+    ensures code == E_MALFORMED ==> result.status == 400;
+
+example form_error(-9, 0, 0) == Response { status: 415, headers: [99, 111, 110, 116, 101, 110, 116, 45, 116, 121, 112, 101, 58, 32, 116, 101, 120, 116, 47, 112, 108, 97, 105, 110, 59, 32, 99, 104, 97, 114, 115, 101, 116, 61, 117, 116, 102, 45, 56, 13, 10], names: [99, 111, 110, 116, 101, 110, 116, 45, 116, 121, 112, 101], body: [67, 111, 110, 116, 101, 110, 116, 32, 116, 121, 112, 101, 32, 101, 114, 114, 111, 114, 46], close: false, failed: false };
+example form_error(-9, 0, 0) != Response { status: 400, headers: [99, 111, 110, 116, 101, 110, 116, 45, 116, 121, 112, 101, 58, 32, 116, 101, 120, 116, 47, 112, 108, 97, 105, 110, 59, 32, 99, 104, 97, 114, 115, 101, 116, 61, 117, 116, 102, 45, 56, 13, 10], names: [99, 111, 110, 116, 101, 110, 116, 45, 116, 121, 112, 101], body: [67, 111, 110, 116, 101, 110, 116, 32, 116, 121, 112, 101, 32, 101, 114, 114, 111, 114, 46], close: false, failed: false };

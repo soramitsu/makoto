@@ -202,8 +202,17 @@ fn run_loaded(ctx: &Ctx, pkg: &Package, native: bool, report: Option<&Path>, opt
         failed += harness::compare(&verified, &tests, &examples, &work, r, None, world).map_err(explain)?;
         if failed == 0 && options.sanitize {
             use makoto_cgen::recipe::Sanitizer;
+            // A skipped case or an empty suite fails sanitizer qualification (ch. 05 §11.3),
+            // but only after both instrumented builds have run every case that has a native
+            // harness: ThreadSanitizer also runs when the AddressSanitizer pass skipped one.
+            let mut incomplete = None;
             for san in [Sanitizer::Address, Sanitizer::Thread] {
-                failed += harness::compare(&verified, &tests, &examples, &work, r, Some(san), world).map_err(explain)?;
+                let (disagreements, refusal) = harness::compare_cases(&verified, &tests, &examples, &work, r, Some(san), world).map_err(explain)?;
+                failed += disagreements;
+                incomplete = incomplete.or(refusal);
+            }
+            if let Some(refusal) = incomplete {
+                return Err(explain(refusal));
             }
         }
     }

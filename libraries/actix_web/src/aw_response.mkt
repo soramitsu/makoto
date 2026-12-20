@@ -1,0 +1,328 @@
+use h1_bytes::TCHAR;
+use h1_bytes::FIELD_BYTE;
+use h1_bytes::eq_ignore_case;
+use h1_writer::write_decimal;
+
+pub fn new(status: u16) -> Response {
+    Response { status: status, headers: vec_new(), names: vec_new(), body: vec_new(), close: false, failed: false }
+}
+
+/// Append `bytes` to `out`; false when memory runs out.
+fn put_vec(out: &mut Vec<u8>, bytes: &[u8]) -> bool
+    uses alloc
+    ensures result ==> out@ == old(out)@.concat(bytes@)
+{
+    let ok: bool = vec_try_reserve(&mut out, bytes.len());
+    if !ok {
+        return false;
+    }
+    vec_extend_from_slice(&mut out, &bytes);
+    true
+}
+
+/// Whether `value` is a field value actix accepts and http1 can write:
+/// field bytes only, no leading or trailing SP or HTAB.
+fn value_ok(value: &[u8]) -> bool {
+    let n: usize = value.len();
+    if n > 0 {
+        let a: u8 = value[0];
+        let z: u8 = value[n - 1];
+        if a == 32 || a == 9 || z == 32 || z == 9 {
+            return false;
+        }
+    }
+    for k in 0..n {
+        if FIELD_BYTE[value[k] as usize] != 1 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Lower-case `name` into `out[0..name.len())`; false when it is empty, longer
+/// than `out`, or not a token.
+fn lower_name(name: &[u8], out: &mut [u8]) -> bool
+    ensures out.len() == old(out).len()
+    ensures result ==> name.len() >= 1 && name.len() <= out.len()
+{
+    let n: usize = name.len();
+    if n == 0 || n > out.len() {
+        return false;
+    }
+    for k in 0..n
+        invariant n <= out.len() && out.len() == old(out).len()
+    {
+        let b: u8 = name[k];
+        if TCHAR[b as usize] != 1 {
+            return false;
+        }
+        out[k] = if b >= 65 && b <= 90 { b + 32 } else { b };
+    }
+    true
+}
+
+/// Whether the `, `-separated list `list` has an element equal to `name`
+/// ignoring case.
+fn list_has(list: &[u8], name: &[u8]) -> bool {
+    let n: usize = list.len();
+    let mut s: usize = 0;
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n == list.len()
+        decreases n - i
+    {
+        if list[i] == 44 {
+            if eq_ignore_case(&list, s, i, &name) {
+                return true;
+            }
+            s = if n - i >= 2 { i + 2 } else { n };
+        }
+        i = i + 1;
+    }
+    eq_ignore_case(&list, s, n, &name)
+}
+
+/// Whether some line of `headers` (`name: value\r\n` lines) has the name `name`
+/// ignoring case.
+fn lines_have(headers: &[u8], name: &[u8]) -> bool
+    ensures headers.len() == 0 ==> !result
+{
+    let n: usize = headers.len();
+    if n == 0 {
+        return false;
+    }
+    let mut line: usize = 0;
+    let mut i: usize = 0;
+    let mut in_name: bool = true;
+    while i < n
+        invariant line <= i && i <= n && n == headers.len()
+        decreases n - i
+    {
+        let b: u8 = headers[i];
+        if in_name && b == 58 {
+            if eq_ignore_case(&headers, line, i, &name) {
+                return true;
+            }
+            in_name = false;
+        }
+        if b == 10 {
+            line = i + 1;
+            in_name = true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+impl Response {
+    pub fn header(&mut self, name: &[u8], value: &[u8]) -> bool {
+        let mut low: [u8; 256] = [0u8; 256];
+        let named: bool = lower_name(&name, &mut low);
+        if !named || !value_ok(&value) {
+            self.failed = true;
+            return false;
+        }
+        let n: usize = name.len();
+        let a: bool = put_vec(&mut self.headers, &low[0..n]);
+        let b: bool = put_vec(&mut self.headers, b": ");
+        let c: bool = put_vec(&mut self.headers, &value);
+        let d: bool = put_vec(&mut self.headers, b"\r\n");
+        if !(a && b && c && d) {
+            self.failed = true;
+            return false;
+        }
+        if !list_has(&self.names, &low[0..n]) {
+            let e: bool = if self.names.len() > 0 { put_vec(&mut self.names, b", ") } else { true };
+            let f: bool = put_vec(&mut self.names, &low[0..n]);
+            if !(e && f) {
+                self.failed = true;
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn append(&mut self, bytes: &[u8]) -> bool {
+        let ok: bool = put_vec(&mut self.body, &bytes);
+        if !ok {
+            self.failed = true;
+        }
+        ok
+    }
+
+    pub fn has_header(&self, name: &[u8]) -> bool {
+        lines_have(&self.headers, &name)
+    }
+}
+
+pub fn empty(status: u16) -> Response {
+    new(status)
+}
+
+pub fn json(status: u16, body: &[u8]) -> Response {
+    let mut r: Response = new(status);
+    let a: bool = r.header(b"content-type", b"application/json");
+    let b: bool = r.append(&body);
+    r
+}
+
+pub fn text(status: u16, body: &[u8]) -> Response {
+    let mut r: Response = new(status);
+    let a: bool = r.header(b"content-type", b"text/plain; charset=utf-8");
+    let b: bool = r.append(&body);
+    r
+}
+
+pub fn not_found() -> Response {
+    new(404)
+}
+
+pub fn method_not_allowed(allow: &[u8]) -> Response {
+    let mut r: Response = new(405);
+    let a: bool = r.header(b"allow", &allow);
+    r
+}
+
+/// Append the decimal digits of `n` to `out`.
+fn put_decimal(out: &mut Vec<u8>, n: u64) -> bool
+    uses alloc
+{
+    let mut digits: [u8; 24] = [0u8; 24];
+    let e: i64 = write_decimal(&mut digits, 0, n);
+    if e < 1 || e > 24 {
+        return false;
+    }
+    let k: usize = e as usize;
+    put_vec(&mut out, &digits[0..k])
+}
+
+/// "JSON payload (<length> bytes) is larger than allowed (limit: <limit> bytes)."
+fn known_length_text(length: u64, limit: u64) -> Vec<u8>
+    uses alloc
+{
+    let mut m: Vec<u8> = vec_new();
+    let a: bool = put_vec(&mut m, b"JSON payload (");
+    let b: bool = put_decimal(&mut m, length);
+    let c: bool = put_vec(&mut m, b" bytes) is larger than allowed (limit: ");
+    let d: bool = put_decimal(&mut m, limit);
+    let e: bool = put_vec(&mut m, b" bytes).");
+    m
+}
+
+/// "JSON payload has exceeded limit (<limit> bytes)."
+fn stream_over_text(limit: u64) -> Vec<u8>
+    uses alloc
+{
+    let mut m: Vec<u8> = vec_new();
+    let a: bool = put_vec(&mut m, b"JSON payload has exceeded limit (");
+    let b: bool = put_decimal(&mut m, limit);
+    let c: bool = put_vec(&mut m, b" bytes).");
+    m
+}
+
+pub fn json_error(code: i64, length: u64, limit: u64) -> Response {
+    if code == E_CONTENT_TYPE {
+        return text(400, b"Content type error");
+    }
+    if code == E_LENGTH_OVER {
+        let m: Vec<u8> = known_length_text(length, limit);
+        return text(413, &m);
+    }
+    if code == E_STREAM_OVER {
+        let m: Vec<u8> = stream_over_text(limit);
+        return text(413, &m);
+    }
+    other_error(code)
+}
+
+/// The responses `json_error` and `payload_error` share.
+fn other_error(code: i64) -> Response
+    uses alloc
+    ensures code == E_INCOMPLETE ==> result.status == 400
+    ensures code == E_MALFORMED ==> result.status == 400
+{
+    if code == E_INCOMPLETE {
+        return text(400, b"Error that occur during reading payload: payload reached EOF before completing: None");
+    }
+    if code == E_MALFORMED {
+        let r: Response = text(400, b"Error that occur during reading payload: can not decode content-encoding");
+        return r;
+    }
+    if code == E_BODY_TIMEOUT {
+        return empty(408);
+    }
+    empty(500)
+}
+
+pub fn payload_error(code: i64) -> Response {
+    if code == E_LENGTH_OVER || code == E_STREAM_OVER {
+        return text(413, b"payload reached size limit");
+    }
+    if code == E_INCOMPLETE {
+        return text(400, b"payload reached EOF before completing: None");
+    }
+    if code == E_MALFORMED {
+        return text(400, b"can not decode content-encoding");
+    }
+    other_error(code)
+}
+
+/// "URL encoded payload is larger (<length> bytes) than allowed (limit: <limit> bytes)."
+fn form_over_text(length: u64, limit: u64) -> Vec<u8>
+    uses alloc
+{
+    let mut m: Vec<u8> = vec_new();
+    let a: bool = put_vec(&mut m, b"URL encoded payload is larger (");
+    let b: bool = put_decimal(&mut m, length);
+    let c: bool = put_vec(&mut m, b" bytes) than allowed (limit: ");
+    let d: bool = put_decimal(&mut m, limit);
+    let e: bool = put_vec(&mut m, b" bytes).");
+    m
+}
+
+pub fn form_error(code: i64, length: u64, limit: u64) -> Response {
+    if code == E_FORM_CONTENT_TYPE {
+        return text(415, b"Content type error.");
+    }
+    if code == E_LENGTH_OVER || code == E_STREAM_OVER {
+        let m: Vec<u8> = form_over_text(length, limit);
+        return text(413, &m);
+    }
+    if code == E_INCOMPLETE {
+        return text(400, b"Error that occur during reading payload: payload reached EOF before completing: None.");
+    }
+    if code == E_MALFORMED {
+        return text(400, b"Error that occur during reading payload: can not decode content-encoding.");
+    }
+    other_error(code)
+}
+
+pub fn json_deserialize_error(message: &[u8]) -> Response {
+    let mut r: Response = text(400, b"Json deserialize error: ");
+    let a: bool = r.append(&message);
+    r
+}
+
+#[test]
+fn json_error_texts_print_for_the_native_comparison() uses alloc, io {
+    let a: Response = json_error(E_LENGTH_OVER, 8193, 8192);
+    print_bytes(&a.body);
+    println();
+    let b: Response = json_error(E_STREAM_OVER, 0, 16384);
+    print_bytes(&b.body);
+    println();
+    let mut c: Response = json(200, b"{}");
+    let ok: bool = c.header(b"Cache-Control", b"no-store");
+    let dup: bool = c.header(b"cache-control", b"private");
+    let bad: bool = c.header(b"x", b" padded");
+    print_bytes(&c.headers);
+    print_bytes(&c.names);
+    println();
+    print_bool(ok);
+    print_bool(dup);
+    print_bool(bad);
+    print_bool(c.failed);
+    print_bool(c.has_header(b"CACHE-control"));
+    print_bool(c.has_header(b"cache"));
+    println();
+}

@@ -1,0 +1,288 @@
+use h1_fields::find_field;
+use h1_fields::single_field;
+use h1_fields::bearer_token;
+use h1_fields::content_type_is_json;
+use h1_fields::content_type_is;
+use h1_bytes::eq_ignore_case;
+use h1_target::query_param;
+
+/// Whether `v[s..e)` equals `m` byte for byte.
+fn span_eq(v: &[u8], s: usize, e: usize, m: &[u8]) -> bool
+    ensures result ==> s <= e && e <= v.len() && e - s == m.len()
+{
+    if s > e || e > v.len() || e - s != m.len() {
+        return false;
+    }
+    let n: usize = m.len();
+    for k in 0..n
+        invariant s <= e && e <= v.len() && e - s == n && n == m.len()
+    {
+        if v[s + k] != m[k] {
+            return false;
+        }
+    }
+    true
+}
+
+/// Value span of field `i` into `span[0..2)`; false when the field table is
+/// inconsistent.
+fn value_span(fields: &[usize], i: usize, span: &mut [usize]) -> bool
+    ensures span.len() == old(span).len()
+    ensures result ==> span.len() >= 2 && span[0] <= span[1]
+{
+    if span.len() < 2 || i > fields.len() / 4 || fields.len() / 4 - i < 1 {
+        return false;
+    }
+    let vs: usize = fields[4 * i + 2];
+    let ve: usize = fields[4 * i + 3];
+    if vs > ve {
+        return false;
+    }
+    span[0] = vs;
+    span[1] = ve;
+    true
+}
+
+/// Whether `b` is optional whitespace in a media type.
+fn ows(b: u8) -> bool {
+    b == 32 || b == 9
+}
+
+/// Whether the charset value `v[a..b)` (quotes already removed) is one of the
+/// WHATWG labels of UTF-8 (`encoding_rs::Encoding::for_label`).
+fn utf8_label(v: &[u8], a: usize, b: usize) -> bool {
+    eq_ignore_case(&v, a, b, b"utf-8") || eq_ignore_case(&v, a, b, b"utf8")
+        || eq_ignore_case(&v, a, b, b"unicode-1-1-utf-8")
+        || eq_ignore_case(&v, a, b, b"unicode11utf8")
+        || eq_ignore_case(&v, a, b, b"unicode20utf8")
+        || eq_ignore_case(&v, a, b, b"x-unicode20utf8")
+}
+
+/// The charset parameter starting at `a` (just after `charset=`) and ending
+/// before `e` (the next `;` or the end of the value): whether it names UTF-8.
+fn charset_value_ok(v: &[u8], a: usize, e: usize) -> bool {
+    if a > e || e > v.len() {
+        return false;
+    }
+    let mut z: usize = e;
+    while z > a
+        invariant a <= z && z <= e && e <= v.len()
+        decreases z - a
+    {
+        if !ows(v[z - 1]) {
+            break;
+        }
+        z = z - 1;
+    }
+    if z - a >= 2 && v[a] == 34 && v[z - 1] == 34 {
+        return utf8_label(&v, a + 1, z - 1);
+    }
+    utf8_label(&v, a, z)
+}
+
+/// The end of the parameter starting at `a`: the next `;` before `e`, or `e`.
+fn param_end(v: &[u8], a: usize, e: usize) -> usize
+    requires a <= e && e <= v.len()
+    ensures a <= result && result <= e
+{
+    let mut k: usize = a;
+    while k < e
+        invariant a <= k && k <= e
+        decreases e - k
+    {
+        if v[k] == 59 {
+            return k;
+        }
+        k = k + 1;
+    }
+    e
+}
+
+/// Whether the media type `v[s..e)` has no `charset` parameter, or one that
+/// names UTF-8. The media type itself is checked by `content_type_is`.
+fn charset_utf8(v: &[u8], s: usize, e: usize) -> bool {
+    if s > e || e > v.len() {
+        return false;
+    }
+    let mut i: usize = param_end(&v, s, e);
+    while i < e
+        invariant s <= i && i <= e && e <= v.len()
+        decreases e - i
+    {
+        let mut a: usize = i + 1;
+        while a < e
+            invariant i < a && a <= e && e <= v.len()
+            decreases e - a
+        {
+            if !ows(v[a]) {
+                break;
+            }
+            a = a + 1;
+        }
+        let pe: usize = param_end(&v, a, e);
+        if pe - a >= 8 && eq_ignore_case(&v, a, a + 8, b"charset=") {
+            return charset_value_ok(&v, a + 8, pe);
+        }
+        i = pe;
+    }
+    true
+}
+
+impl RequestData {
+    pub fn method_is(&self, m: &[u8]) -> bool {
+        span_eq(&self.head, self.method_s, self.method_e, &m)
+    }
+
+    pub fn is_head(&self) -> bool {
+        span_eq(&self.head, self.method_s, self.method_e, b"HEAD")
+    }
+
+    pub fn header(&self, name: &[u8], span: &mut [usize]) -> i64 {
+        if self.count == 0 {
+            return -1;
+        }
+        let i: i64 = find_field(&self.head, &self.fields, self.count, 0, &name);
+        if i < 0 {
+            return -1;
+        }
+        let ok: bool = value_span(&self.fields, i as usize, &mut span);
+        if !ok {
+            return -1;
+        }
+        i
+    }
+
+    pub fn single_header(&self, name: &[u8], span: &mut [usize]) -> i64 {
+        if self.count == 0 {
+            return -1;
+        }
+        let i: i64 = single_field(&self.head, &self.fields, self.count, &name);
+        if i < 0 {
+            return i;
+        }
+        let ok: bool = value_span(&self.fields, i as usize, &mut span);
+        if !ok {
+            return -1;
+        }
+        i
+    }
+
+    pub fn bearer(&self, span: &mut [usize]) -> i64 {
+        if self.count == 0 {
+            return BEARER_MISSING;
+        }
+        let mut v: [usize; 2] = [0usize; 2];
+        let i: i64 = single_field(&self.head, &self.fields, self.count, b"authorization");
+        if i == -1 {
+            return BEARER_MISSING;
+        }
+        if i < 0 {
+            return BEARER_DUPLICATE;
+        }
+        let ok: bool = value_span(&self.fields, i as usize, &mut v);
+        if !ok {
+            return BEARER_INVALID;
+        }
+        let t: i64 = bearer_token(&self.head, v[0], v[1]);
+        if t < 0 || span.len() < 2 {
+            return BEARER_INVALID;
+        }
+        let ts: usize = t as usize;
+        if ts >= v[1] {
+            return BEARER_INVALID;
+        }
+        span[0] = ts;
+        span[1] = v[1];
+        BEARER_OK
+    }
+
+    pub fn query(&self, name: &[u8], span: &mut [usize]) -> i64 {
+        if self.path_e >= self.target_e {
+            return 0;
+        }
+        query_param(&self.head, self.path_e + 1, self.target_e, &name, &mut span)
+    }
+
+    pub fn capture(&self, k: usize, span: &mut [usize]) -> bool {
+        let n: usize = self.caps.len() / 2;
+        if k >= n || span.len() < 2 {
+            return false;
+        }
+        let s: usize = self.caps[2 * k];
+        let e: usize = self.caps[2 * k + 1];
+        if s > e || e > self.path.len() {
+            return false;
+        }
+        span[0] = s;
+        span[1] = e;
+        true
+    }
+
+    pub fn content_type_json(&self) -> bool {
+        if self.count == 0 {
+            return false;
+        }
+        let i: i64 = find_field(&self.head, &self.fields, self.count, 0, b"content-type");
+        if i < 0 {
+            return false;
+        }
+        let mut v: [usize; 2] = [0usize; 2];
+        let ok: bool = value_span(&self.fields, i as usize, &mut v);
+        if !ok {
+            return false;
+        }
+        content_type_is_json(&self.head, v[0], v[1])
+    }
+
+    pub fn content_type_form(&self) -> bool {
+        if self.count == 0 {
+            return false;
+        }
+        let i: i64 = find_field(&self.head, &self.fields, self.count, 0, b"content-type");
+        if i < 0 {
+            return false;
+        }
+        let mut v: [usize; 2] = [0usize; 2];
+        let ok: bool = value_span(&self.fields, i as usize, &mut v);
+        if !ok {
+            return false;
+        }
+        if !content_type_is(&self.head, v[0], v[1], b"application", b"x-www-form-urlencoded") {
+            return false;
+        }
+        charset_utf8(&self.head, v[0], v[1])
+    }
+
+    pub fn path_is(&self, p: &[u8]) -> bool {
+        span_eq(&self.path, 0, self.path.len(), &p)
+    }
+
+    pub fn route(&mut self, table: &[u8]) -> i64 {
+        let mut caps: [usize; 32] = [0usize; 32];
+        let mut count: [usize; 1] = [0usize; 1];
+        let ms: usize = self.method_s;
+        let me: usize = self.method_e;
+        let mut id: i64 = 0;
+        if ms <= me && me <= self.head.len() {
+            id = aw_route::route(&table, &self.head[ms..me], &self.path, &mut caps, &mut count);
+        }
+        self.route = id;
+        let mut kept: Vec<usize> = vec_new();
+        if id >= 1 {
+            let n: usize = count[0];
+            if n <= 16 && 2 * n <= 32 {
+                let ok: bool = vec_try_reserve(&mut kept, 2 * n);
+                let cap: usize = vec_capacity(&kept);
+                if ok && cap >= 2 * n {
+                    vec_extend_from_slice(&mut kept, &caps[0..2 * n]);
+                }
+            }
+        }
+        self.caps = kept;
+        id
+    }
+
+    pub fn allowed(&self, table: &[u8], out: &mut [u8]) -> i64 {
+        aw_route::allowed(&table, &self.path, &mut out)
+    }
+}
