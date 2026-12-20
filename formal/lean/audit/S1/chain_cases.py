@@ -3,6 +3,7 @@
 import json
 
 from chain_inputs import CASES
+from chain_print import Quoter
 from cross_cases import OPTION_BYTE
 import flow_controls
 import projection_terms
@@ -20,22 +21,49 @@ namespace Makoto.S1.Chain.Cases
 open Windows NativeProof.CoreJson Projection
 set_option maxRecDepth 50000
 set_option maxHeartbeats 100000000
+
+private structure Evidence where
+  row : Row
+  lines : List String
+  ok : row.checked = true
+  printed : lines = row.lines
+
+private def proveRow (r : Row) (s : List String) (ok : r.checked = true) (printed : s = r.lines) : Evidence :=
+   ⟨r,s,ok,printed⟩
+
+private def inventory (es : List Evidence) : Inventory :=
+  ⟨2,es.map Evidence.row,es.map Evidence.lines⟩
+
+private theorem inventory_ok (es : List Evidence) (q : Chain.Shape) (h : q.goals = (inventory es).rows)
+    (unique : decide ((inventory es).rows.map Row.id).Nodup = true) :
+    Chain.Matches q (inventory es) := by
+  refine ⟨h,?_⟩
+  simp only [Inventory.checked,Bool.and_eq_true,beq_iff_eq]
+  refine ⟨⟨⟨rfl,unique⟩,?_⟩,?_⟩
+  · apply List.all_eq_true.mpr
+    intro r hr
+    obtain ⟨a,_,rfl⟩ := List.mem_map.mp hr
+    exact a.ok
+  · simp only [inventory,List.map_map]
+    exact List.map_congr_left fun e _ => e.printed
 """
 
 
-def evidence(raw, info, shape):
+def evidence(raw, info, shape, quoter):
     from production import tree
 
     return f"""
 private def witness : J := {tree(json.loads(raw))}
 def bytes : CoreBytes.Bytes := ({len(raw)}, 0x{raw[::-1].hex()})
 def program : Chain.Shape := {shape}
-def observed : Inventory := {projection_terms.inventory(info)}
+private def evidence : List Evidence := {quoter.rows(info)}
+def observed : Inventory := inventory evidence
 
 private theorem encoded : CoreBytes.encode 64 witness = some bytes := by decide +kernel
 private theorem parsed : Chain.decode witness = some program := by core_refl
 theorem source : CoreBytes.Projected bytes Chain.decode program := ⟨64,witness,encoded,parsed⟩
-theorem matched : Chain.Matches program observed := ⟨by core_refl, by decide +kernel⟩
+theorem matched : Chain.Matches program observed :=
+  inventory_ok evidence program (by core_refl) (by decide +kernel)
 """
 
 
@@ -107,7 +135,8 @@ def generate(directory, exe, work, controls, kamotsu):
         if kamotsu is not None:
             verify_release(kamotsu, raw, info, sources=(src, spec), alloc=True)
         print(f"Observed {info['core']} with {len(raw)} bytes and {count} {case} goals", flush=True)
-        text = HEADER + f"\nnamespace {case}\n" + evidence(raw, info, shape) + ACCEPT
+        quoter = Quoter()
+        text = evidence(raw, info, shape, quoter) + ACCEPT
         if controls:
             text += OPTION_BYTE
             for edit, candidate, changed, changes, failed, *sample in edits:
@@ -116,8 +145,9 @@ def generate(directory, exe, work, controls, kamotsu):
                 if kamotsu is not None:
                     verify_release(kamotsu, altered, goals, sources=(candidate, spec),
                                    open_ids=(failed,), alloc=True)
-                text += f"\nnamespace {edit}\n" + evidence(altered, goals, changed)
+                text += f"\nnamespace {edit}\n" + evidence(altered, goals, changed, quoter)
                 text += rejection(case, goals, failed, *sample)
                 text += f"\nend {edit}\n"
+        text = HEADER + f"\nnamespace {case}\n" + quoter.declarations() + "\n" + text
         text += f"\nend {case}\n\nend Makoto.S1.Chain.Cases\n"
         (directory / f"ObservedChain{case}.lean").write_bytes(text.encode("utf-8"))
