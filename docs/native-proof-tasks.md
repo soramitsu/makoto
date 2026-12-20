@@ -234,7 +234,7 @@ loop cuts, propagates outer jumps through nested loops, and consumes a
 moved switch input before processing the arms. [Masks](../formal/lean/audit/S1/Masks.lean)
 proves the per-root transfer and [Binders](../formal/lean/audit/S1/Binders.lean)
 connects sorted, deduplicated identities to the join proof. The 228 Ukehi
-tests and all 36 native proof regressions passed, including the seven
+tests and all 38 native proof regressions passed, including the seven
 acceptance fixtures and both signed Norito revisions. The separate pinned
 library replayed 2,804/2,804. The ignored tests require the historical
 Git objects in the three library repositories.
@@ -5255,7 +5255,11 @@ They cover colliding keys, empty keys and values, refused requests and
 an attempted change to a returned copy. Those cases also passed with
 AddressSanitizer and UndefinedBehaviorSanitizer. The
 [driver](../formal/lean/audit/NativeProof/byte_copy.py) detected a changed
-copy at each of the four sites.
+copy at each of the four sites. Those sites still borrow shared places.
+The emitter also accepts a package constant as the slice source. A
+separate source pin checks this path, including the zero count for an
+empty constant. The four-site proof does not establish general lowering
+of package constants.
 
 The [caller proof](../formal/lean/audit/NativeProof/DemoExecution.lean.inc)
 instantiates all six comparison obligations at their reached loop states.
