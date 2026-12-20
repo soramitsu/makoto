@@ -53,9 +53,10 @@ The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
    add seven goals and six failures. The [dynamic array cases](../formal/lean/audit/S1/dynamic_cases.py)
    add 29 goals and twelve failures. The [mixed array calls](../formal/lean/audit/S1/array_cases.py)
    add 197 goals and nineteen failures. The [mixed control cases](../formal/lean/audit/S1/cross_cases.py)
-   add 163 goals and fifteen failures. Across all 65 fixtures, 67 source
+   add 163 goals and fifteen failures. The [two-array cases](../formal/lean/audit/S1/multi_cases.py)
+   add 52 goals and eleven failures. Across all 71 fixtures, 73 source
    variants pass independent verification and locked rebuilds.
-   The release gate refuses 115 other variants. Source diagnostics
+   The release gate refuses 126 other variants. Source diagnostics
    for invalid loans and moves are counted separately.
 3. The [observer](../formal/lean/audit/S1/production.rs) and
    [release comparisons](../formal/lean/audit/S1/production.py) still mediate
@@ -134,6 +135,18 @@ The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
    connects the modeled heap result to the option premises and the
    selected switch arm. The allocator and actual reclamation of memory
    remain outside the model.
+   [MultiRelease](../formal/lean/audit/S1/MultiRelease.lean) connects
+   sequences of calls and nested positive upper-bound guards to two
+   independently sized arrays in each of the three control forms.
+   Each helper borrows one mutable byte per root. The first uses the
+   cursor for both indices. Subsequent calls may reverse the roots
+   and use a literal first index. The [order proof](../formal/lean/audit/S1/MultiOrder.lean)
+   pairs all bounds IDs with decoded calls. [Replay](../formal/lean/audit/S1/MultiReplay.lean)
+   reads the argument plans and helper assignments from Core and uses
+   the decoded shape for guards and index operands. It proves exact
+   outputs and preservation of untouched cells for this transfer helper.
+   Nonempty else arms, nested loops and repeated transfers of multiple
+   moved owners remain outside this family.
    [LinearRelease](../formal/lean/audit/S1/LinearRelease.lean) derives
    payload correctness and ownership safety from two projections of
    each private by-value procedure. The ownership proof permits arbitrary

@@ -2,7 +2,7 @@
 
 [Package.sound](Package.lean) proves `AllGoals core → Correct core` for
 finite tables of interpreted functions and contracts. [Schema.lean](Schema.lean)
-projects canonical Core bytes into typed syntax. Eleven proofs connect programs
+projects canonical Core bytes into typed syntax. Twelve proofs connect programs
 from the compiler to the execution model. [Release.lean](Release.lean)
 checks an addition family through scheduled execution. [ScalarTable.lean](ScalarTable.lean)
 checks whole tables of straight-line arithmetic functions. [FlowRelease.lean](FlowRelease.lean)
@@ -19,6 +19,8 @@ checks element and slice borrows at computed indices.
 lists with computed endpoints, shared and exclusive loans, copies and moves.
 [CrossRelease.lean](CrossRelease.lean) covers mixed slice calls inside
 a conditional, a countdown loop and a directly recursive function.
+[MultiRelease.lean](MultiRelease.lean) covers repeated calls on two arrays
+under nested guards in each of those three forms.
 [LinearRelease.lean](LinearRelease.lean)
 checks by-value transfers and cleanup of boxed words.
 This maintainer audit does not raise the assurance stage of a release.
@@ -40,7 +42,7 @@ python3 -B formal/lean/audit/S1/check.py --release --controls --kamotsu target/r
 
 `--release` selects the Rust build for the observer. Without `--kamotsu`,
 the command still observes the compiler and runs the Lean checks, but skips
-native releases. Without `--controls`, it observes the 65 original programs
+native releases. Without `--controls`, it observes the 71 original programs
 and skips their source mutations.
 The script builds all Lean modules in a new temporary directory, replays each
 with `leanchecker` and audits the transitive dependencies of the named
@@ -649,6 +651,44 @@ One widens the loop invariant while leaving the input bound unchanged.
 Others isolate nondecreasing steps, underflow, overlap, empty or oversized
 ranges, invalid helper accesses and incorrect final lengths.
 
+## Repeated calls on two arrays
+
+[MultiDecode](MultiDecode.lean) reads a private procedure with two mutable
+byte arrays of independently declared sizes, an index and a byte. The
+helper copies the second borrowed cell into the first and writes the
+byte to the second. A branch uses the input index. A countdown loop or
+directly recursive procedure uses the decremented counter. Each body
+starts by borrowing both arrays at that index in parameter order.
+Further calls can reverse the roots and use a literal for the first
+index. A guard compares the index with a positive literal. The nonempty
+then arm and the continuation can both contain more calls and guards.
+The else arm is empty. The decoder tracks site and temporary numbers
+through skipped blocks and checks the exact operands of both bounds
+checks against the two loan paths.
+
+[MultiGoals](MultiGoals.lean) rebuilds every ordered row, including
+the guarded facts, both returned values and both fresh versions at each
+join. [MultiOrder](MultiOrder.lean) separately enumerates the actual
+call statements and proves that the two bounds IDs per helper agree in
+order with the entire bounds inventory. [MultiSufficient](MultiSufficient.lean)
+allows arbitrary byte replies when proving that later indices still fit.
+[MultiNecessary](MultiNecessary.lean) derives the converse. Index zero
+reaches every nested call. The largest admitted index checks both
+lengths, including at loop heads above the entry limit. The smallest
+positive counter tests subtraction and strict descent. [MultiProbe](MultiProbe.lean)
+constructs one valuation for each such path through all preceding updates.
+
+[MultiReplay](MultiReplay.lean) executes the helper assignments and
+the argument plans of the decoded calls. The enclosing decoded shape
+supplies guard and index operands. [MultiTotal](MultiTotal.lean) proves
+the exact pair of outputs for every admitted input and sufficient fuel.
+Each output byte comes from one of the original arrays or the byte
+argument. A position outside the reached writes keeps its original
+value. [MultiRelease](MultiRelease.lean) ties the result to the same
+Core bytes and statements. The [six programs](multi_inputs.py) cover
+52 obligations. Eleven edits each falsify one identified row, including
+an access in the innermost guard and an access after both joins.
+
 ## Remaining boundary
 
 [Inventory](inventory.py) detects changes to constructor names and contract
@@ -660,8 +700,10 @@ for the production intrinsic and host adapters. Host reply restrictions are
 runtime assumptions. Task handle discipline and the full runtime scheduler
 trace also need a production bridge. The mixed control proof covers one
 helper site with two ranges in a fixed order and an optional box.
-Multiple sites, nested control flow, general nested paths, multiple roots
-and other helper bodies need the same end-to-end treatment.
+The repeated-call proof covers two distinct array roots and one byte
+transfer helper. Combining multiple slice or box calls with these joins,
+nonempty alternatives, nested loops, more roots, nested places and
+additional helper bodies remains open.
 Partial moves, other noncopy aggregates, allocator and destructor
 behavior, indirect calls, mutual recursion, public contract cases and
 procedures allowed to diverge remain open. The per-call
