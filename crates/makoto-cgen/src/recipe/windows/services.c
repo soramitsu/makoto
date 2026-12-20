@@ -106,6 +106,10 @@ int64_t mk_os_env_get(const uint8_t *name, uint64_t n, uint8_t *out, uint64_t ca
     }
     return -2;
 }
+// Core-dump limits and dumpability are Linux process attributes (D-206).
+int64_t mk_os_harden_process(void) { return -95; } // ENOTSUP
+// Stop signals are POSIX; a Windows service stops through its control handler (D-215).
+int64_t mk_os_signal_wait(uint32_t ms) { (void)ms; return -95; } // ENOTSUP
 int64_t mk_vec_env_copy(uint8_t *out, uint64_t cap, uint64_t *len) {
     if (cap >= env_bytes) {
         if (env_bytes) memcpy(out, environment, env_bytes);

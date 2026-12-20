@@ -1,0 +1,152 @@
+pub fn content_length(data: &[u8], s: usize, e: usize, out: &mut [u64]) -> i64 {
+    if out.len() < 1 || s >= e || e > data.len() {
+        return E_CONTENT_LENGTH;
+    }
+    let mut v: u64 = 0;
+    let mut i: usize = s;
+    while i < e
+        invariant s <= i && i <= e && e <= data.len()
+        invariant forall |k in s..i| 48 <= data[k] && data[k] <= 57
+        invariant v == dec(data@, s as int, i as int)
+        decreases e - i
+    {
+        let b: u8 = data[i];
+        if b < 48 || b > 57 {
+            return E_CONTENT_LENGTH;
+        }
+        let d: u64 = (b - 48) as u64;
+        if v > (18446744073709551615 - d) / 10 {
+            return E_CONTENT_LENGTH;
+        }
+        v = v * 10 + d;
+        i += 1;
+    }
+    out[0] = v;
+    0
+}
+
+/// Shared scan of Content-Length and Transfer-Encoding. Returns `BODY_NONE` when
+/// neither is present, `BODY_LENGTH` with the value in `length[0]`, `BODY_CHUNKED`,
+/// or an error.
+fn framing(data: &[u8], fields: &[usize], count: usize, minor: usize, max_body: u64, length: &mut [u64])
+    -> i64
+    requires length.len() >= 1
+    ensures length.len() == old(length).len()
+    ensures result == BODY_NONE || result == BODY_LENGTH || result == BODY_CHUNKED
+        || result == -15 || (E_BODY_TOO_LARGE <= result && result <= E_CONTENT_LENGTH)
+    ensures result == BODY_LENGTH ==> length[0] <= max_body
+    ensures result == BODY_CHUNKED ==> minor != 0
+    ensures count == 0 ==> result == BODY_NONE
+{
+    let mut cl_seen: bool = false;
+    let mut cl: u64 = 0;
+    let mut te_seen: bool = false;
+    let mut k: usize = 0;
+    let mut at: usize = 0;
+    let mut one = [0u64; 1];
+    while k < count
+        invariant at == 4 * k
+        invariant length.len() == old(length).len() && length.len() >= 1
+        invariant te_seen ==> minor != 0
+        invariant k <= count && (k == 0 ==> !cl_seen && !te_seen)
+        decreases count - k
+    {
+        if fields.len() < 4 || at > fields.len() - 4 {
+            return -15;
+        }
+        let ns: usize = fields[at];
+        let ne: usize = fields[at + 1];
+        let vs: usize = fields[at + 2];
+        let ve: usize = fields[at + 3];
+        if eq_ignore_case(&data, ns, ne, b"content-length") {
+            let r: i64 = content_length(&data, vs, ve, &mut one);
+            if r != 0 {
+                return E_CONTENT_LENGTH;
+            }
+            if cl_seen && one[0] != cl {
+                return E_CL_CONFLICT;
+            }
+            cl = one[0];
+            cl_seen = true;
+        } else if eq_ignore_case(&data, ns, ne, b"transfer-encoding") {
+            if minor == 0 || te_seen {
+                return E_TRANSFER_ENCODING;
+            }
+            if !eq_ignore_case(&data, vs, ve, b"chunked") {
+                return E_TE_UNSUPPORTED;
+            }
+            te_seen = true;
+        }
+        k += 1;
+        at += 4;
+    }
+    if cl_seen && te_seen {
+        return E_CL_AND_TE;
+    }
+    if te_seen {
+        return BODY_CHUNKED;
+    }
+    if cl_seen {
+        if cl > max_body {
+            return E_BODY_TOO_LARGE;
+        }
+        length[0] = cl;
+        return BODY_LENGTH;
+    }
+    BODY_NONE
+}
+
+pub fn request_body(
+    data: &[u8],
+    fields: &[usize],
+    count: usize,
+    minor: usize,
+    max_body: u64,
+    length: &mut [u64],
+) -> i64 {
+    if length.len() < 1 {
+        return -15;
+    }
+    let r: i64 = framing(&data, &fields, count, minor, max_body, &mut length);
+    r
+}
+
+pub fn response_body(
+    data: &[u8],
+    fields: &[usize],
+    count: usize,
+    minor: usize,
+    status: u16,
+    head_request: bool,
+    max_body: u64,
+    length: &mut [u64],
+) -> i64 {
+    if head_request || status == 204 || status == 304 || (status >= 100 && status < 200) {
+        return BODY_NONE;
+    }
+    if length.len() < 1 {
+        return -15;
+    }
+    let r: i64 = framing(&data, &fields, count, minor, max_body, &mut length);
+    if r == BODY_NONE {
+        return BODY_CLOSE;
+    }
+    r
+}
+
+pub fn keep_alive(data: &[u8], fields: &[usize], count: usize, minor: usize) -> bool {
+    if count == 0 {
+        return minor != 0;
+    }
+    if fields_have_token(&data, &fields, count, b"connection", b"close") {
+        return false;
+    }
+    if minor != 0 {
+        return true;
+    }
+    fields_have_token(&data, &fields, count, b"connection", b"keep-alive")
+}
+
+pub fn expects_continue(data: &[u8], fields: &[usize], count: usize) -> bool {
+    fields_have_token(&data, &fields, count, b"expect", b"100-continue")
+}

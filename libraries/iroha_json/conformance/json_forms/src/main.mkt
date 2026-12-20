@@ -1,0 +1,360 @@
+// Differential harness for iroha_json. Reads records
+//   [op: u8][discriminant: u16 BE][data length: u16 BE][data]
+// from standard input and prints one line per record (see compare.py). For
+// the read operations `data` is a JSON document whose root is the token.
+//   1 AccountId read             A <canonical hex> | E
+//   2 AccountId write [bytes]     J <json hex> | E
+//   3 AssetDefinitionId read      D <uuid hex> | E
+//   4 AssetDefinitionId write [uuid 16]  J <json hex> | E
+//   5 AssetId read                I <uuid hex> <account hex> <scoped> <dataspace> | E
+//   6 AssetId write [uuid 16][scoped][dataspace u64 BE][account]  J <json hex> | E
+//   7 Quantity read, then write   J <json hex> | E
+//   8 Numeric read, then write    N <negative> J <json hex> | E
+//   9 NetworkId read              H <hash hex> | E
+//  10 NetworkId write [hash 32]   J <json hex> | E
+//  11 ChainId read                C <text hex> | E
+//  12 ChainId write [text]        J <json hex> | E
+use json_scan::Span;
+use json_write::Writer;
+use ledger_literal::AssetId;
+use numeric_json::Numeric;
+
+const DATA_MAX: usize = 32768;
+const OUT_MAX: usize = 32768;
+
+fn read_into(target: &mut [u8], length: usize) -> bool
+    uses io
+{
+    if length > target.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < length
+        invariant i <= length && length <= target.len()
+        decreases length - i
+    {
+        match read_byte() {
+            Some(value) => {
+                target[i] = value;
+            },
+            None => {
+                return false;
+            },
+        }
+        i += 1;
+    }
+    true
+}
+
+fn read_u8() -> usize
+    uses io
+    ensures result <= 256
+{
+    match read_byte() {
+        Some(value) => value as usize,
+        None => 256,
+    }
+}
+
+fn digit(v: u8) -> u8
+    requires v < 16
+{
+    if v < 10 { v + 48 } else { v + 87 }
+}
+
+/// Prints data[start..end] as lowercase hex, or `-` when empty.
+fn print_hex(data: &[u8], start: usize, end: usize)
+    uses io
+{
+    if start >= end || end > data.len() {
+        print_str("-");
+        return;
+    }
+    let mut pair: [u8; 2] = [0; 2];
+    let mut i = start;
+    while i < end
+        invariant start <= i && i <= end && end <= data.len()
+        decreases end - i
+    {
+        pair[0] = digit(data[i] / 16);
+        pair[1] = digit(data[i] % 16);
+        print_bytes(&pair[0..2]);
+        i += 1;
+    }
+}
+
+fn print_u64(v: u64)
+    uses io
+{
+    let mut digits = [0u8; 20];
+    let mut n: usize = 0;
+    let mut x = v;
+    digits[0] = 48;
+    if x == 0 {
+        n = 1;
+    }
+    while x > 0 && n < 20
+        invariant n <= 20
+        decreases x
+    {
+        digits[n] = (x % 10) as u8 + 48;
+        x = x / 10;
+        n += 1;
+    }
+    let mut rev = [0u8; 20];
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n <= 20
+        decreases n - i
+    {
+        rev[i] = digits[n - 1 - i];
+        i += 1;
+    }
+    print_bytes(&rev[0..n]);
+}
+
+fn root(data: &[u8], used: usize) -> Option<Span> {
+    if used > data.len() {
+        return None;
+    }
+    let parsed = json_scan::parse(&data[0..used], 64, used);
+    match parsed {
+        Ok(s) => Some(s),
+        Err(_) => None,
+    }
+}
+
+fn written(w: Writer, out: &[u8], ok: bool)
+    uses io
+{
+    if !ok {
+        print_str("E\n");
+        return;
+    }
+    match json_write::finish(w) {
+        Ok(n) => {
+            print_str("J ");
+            print_hex(&out, 0, n);
+            print_str("\n");
+        },
+        Err(_) => {
+            print_str("E\n");
+        },
+    }
+}
+
+fn one(op: usize, discriminant: u16, data: &[u8], used: usize)
+    uses io
+{
+    if used > data.len() {
+        print_str("E\n");
+        return;
+    }
+    let mut out: [u8; OUT_MAX] = [0; OUT_MAX];
+    let mut w = json_write::new(false);
+    if op == 2 {
+        let ok = account_id_json::write(&mut w, &mut out, &data, 0, used, discriminant);
+        written(w, &out, ok);
+        return;
+    }
+    if op == 4 {
+        if used != 16 {
+            print_str("E\n");
+            return;
+        }
+        let mut id = [0u8; 16];
+        let mut i: usize = 0;
+        while i < 16
+            invariant i <= 16 && used == 16 && used <= data.len()
+            decreases 16 - i
+        {
+            id[i] = data[i];
+            i += 1;
+        }
+        let ok = asset_definition_id_json::write(&mut w, &mut out, id);
+        written(w, &out, ok);
+        return;
+    }
+    if op == 6 {
+        if used < 25 || used > data.len() {
+            print_str("E\n");
+            return;
+        }
+        let mut id = [0u8; 16];
+        let mut i: usize = 0;
+        while i < 16
+            invariant i <= 16 && 25 <= used && used <= data.len()
+            decreases 16 - i
+        {
+            id[i] = data[i];
+            i += 1;
+        }
+        let scoped = data[16] != 0;
+        let dataspace: u64 = ((data[17] as u64) << 56) | ((data[18] as u64) << 48)
+            | ((data[19] as u64) << 40) | ((data[20] as u64) << 32)
+            | ((data[21] as u64) << 24) | ((data[22] as u64) << 16)
+            | ((data[23] as u64) << 8) | (data[24] as u64);
+        let ok = asset_id_json::write(&mut w, &mut out, id, &data, 25, used, discriminant, scoped, dataspace);
+        written(w, &out, ok);
+        return;
+    }
+    if op == 10 {
+        if used != 32 {
+            print_str("E\n");
+            return;
+        }
+        let mut hash = [0u8; 32];
+        let mut i: usize = 0;
+        while i < 32
+            invariant i <= 32 && used == 32 && used <= data.len()
+            decreases 32 - i
+        {
+            hash[i] = data[i];
+            i += 1;
+        }
+        let ok = network_id_json::write(&mut w, &mut out, hash);
+        written(w, &out, ok);
+        return;
+    }
+    if op == 12 {
+        let ok = chain_id_json::write(&mut w, &mut out, &data, 0, used);
+        written(w, &out, ok);
+        return;
+    }
+    let token = match root(&data, used) {
+        Some(s) => s,
+        None => {
+            print_str("E\n");
+            return;
+        }
+    };
+    if op == 1 {
+        let r = account_id_json::read(&data, token, discriminant, &mut out, 0);
+        match r {
+            Some(n) => {
+                print_str("A ");
+                print_hex(&out, 0, n);
+                print_str("\n");
+            },
+            None => {
+                print_str("E\n");
+            },
+        }
+    } else if op == 3 {
+        match asset_definition_id_json::read(&data, token) {
+            Some(id) => {
+                print_str("D ");
+                print_hex(&id, 0, 16);
+                print_str("\n");
+            },
+            None => {
+                print_str("E\n");
+            },
+        }
+    } else if op == 5 {
+        let found: Option<AssetId> = asset_id_json::read(&data, token, discriminant, &mut out, 0);
+        match found {
+            Some(a) => {
+                print_str("I ");
+                print_hex(&a.definition, 0, 16);
+                print_str(" ");
+                print_hex(&out, 0, a.account_end);
+                if a.scoped {
+                    print_str(" 1 ");
+                } else {
+                    print_str(" 0 ");
+                }
+                print_u64(a.dataspace);
+                print_str("\n");
+            },
+            None => {
+                print_str("E\n");
+            },
+        }
+    } else if op == 7 {
+        match numeric_json::read_quantity(&data, token) {
+            Some(q) => {
+                let ok = numeric_json::write_quantity(&mut w, &mut out, q);
+                written(w, &out, ok);
+            },
+            None => {
+                print_str("E\n");
+            },
+        }
+    } else if op == 8 {
+        let found: Option<Numeric> = numeric_json::read_numeric(&data, token);
+        match found {
+            Some(n) => {
+                if n.negative {
+                    print_str("N 1 ");
+                } else {
+                    print_str("N 0 ");
+                }
+                let ok = numeric_json::write_numeric(&mut w, &mut out, n);
+                written(w, &out, ok);
+            },
+            None => {
+                print_str("E\n");
+            },
+        }
+    } else if op == 9 {
+        match network_id_json::read(&data, token) {
+            Some(h) => {
+                print_str("H ");
+                print_hex(&h, 0, 32);
+                print_str("\n");
+            },
+            None => {
+                print_str("E\n");
+            },
+        }
+    } else if op == 11 {
+        let r = chain_id_json::read(&data, token, &mut out, 0);
+        match r {
+            Some(n) => {
+                print_str("C ");
+                print_hex(&out, 0, n);
+                print_str("\n");
+            },
+            None => {
+                print_str("E\n");
+            },
+        }
+    } else {
+        print_str("E\n");
+    }
+}
+
+fn main() -> u8
+    uses io
+{
+    let mut data: [u8; DATA_MAX] = [0; DATA_MAX];
+    let mut count: usize = 0;
+    while count < 1000000
+        decreases 1000000 - count
+    {
+        let op = read_u8();
+        if op == 256 {
+            return 0;
+        }
+        let d_hi = read_u8();
+        let d_lo = read_u8();
+        let l_hi = read_u8();
+        let l_lo = read_u8();
+        if d_hi > 255 || d_lo > 255 || l_hi > 255 || l_lo > 255 {
+            return 1;
+        }
+        let discriminant = (d_hi * 256 + d_lo) as u16;
+        let n = l_hi * 256 + l_lo;
+        if n > DATA_MAX {
+            return 1;
+        }
+        let filled = read_into(&mut data, n);
+        if !filled {
+            return 1;
+        }
+        one(op, discriminant, &data, n);
+        count += 1;
+    }
+    2
+}

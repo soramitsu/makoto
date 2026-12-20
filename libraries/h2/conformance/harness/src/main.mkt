@@ -1,0 +1,532 @@
+// Conformance driver for the h2 library. Reads commands from standard input, each one
+// octet of operation, four big-endian octets of length and the payload, and prints one
+// line per command for conformance/compare.py to check against the Python reference.
+//
+//   T limit(2)          new HPACK decoder table with this limit
+//   D block             decode a header block with the current table
+//   E flags list        encode a field list (bit 0 Huffman, bit 1 size update to zero)
+//   H string            Huffman-decode
+//   h string            Huffman-encode
+//   F bytes             split into frames and report each header and payload body
+//
+// Connection engine (one client connection at a time):
+//
+//   N sw(4) cw(4) ml(4)             new client connection
+//   S bytes                         append to the input and step until the engine needs
+//                                   more input, wants a flush or is closed; one line of events
+//   W room(4)                       flush pending frames into `room` octets
+//   R flags room(4) list            open a request stream (flags bit 0: end of stream)
+//   A stream(4) flags room(4) data  send one DATA frame
+//   X stream(4) code(4)             reset a stream
+//   G code(4)                       send GOAWAY
+//   P payload(8)                    send PING
+//   C stream(4)                     report closed and the stream's send capacity
+
+use hpack::Table;
+use conn::Conn;
+
+const CAP: usize = 65535;
+
+fn read_u8() -> Option<u8>
+    uses io
+{
+    read_byte()
+}
+
+/// Reads `n` octets into `buf`; false at end of input or when they do not fit.
+fn read_into(buf: &mut [u8], n: usize) -> bool
+    uses io
+    ensures buf.len() == old(buf).len()
+{
+    if n > buf.len() {
+        return false;
+    }
+    for i in 0..n
+        invariant buf.len() == old(buf).len()
+    {
+        match read_byte() {
+            Some(b) => {
+                buf[i] = b;
+            }
+            None => {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+const HEX: [u8; 16] = b"0123456789abcdef";
+
+/// Prints `b[s..e)` in hexadecimal.
+fn hex(b: &[u8], s: usize, e: usize)
+    uses io
+{
+    if s > e || e > b.len() {
+        print_str("?");
+        return;
+    }
+    let mut line = [0u8; 512];
+    let mut at = s;
+    while at < e
+        decreases e - at
+    {
+        let n = if e - at < 256 { e - at } else { 256 };
+        for i in 0..n {
+            let v = b[at + i];
+            line[2 * i] = HEX[(v / 16) as usize];
+            line[2 * i + 1] = HEX[(v % 16) as usize];
+        }
+        print_bytes(&line[0..2 * n]);
+        at = at + n;
+    }
+}
+
+/// Prints a field list as `name=value` pairs in hexadecimal, separated by spaces.
+fn fields(list: &[u8], s: usize, e: usize)
+    uses io
+{
+    let mut at = s;
+    while at < e
+        decreases e - at
+    {
+        if e > list.len() {
+            print_str(" ?");
+            return;
+        }
+        let f = hpack::field_at(&list, at, e);
+        if !f.ok {
+            print_str(" ?");
+            return;
+        }
+        print_str(" ");
+        hex(&list, f.name, f.value);
+        print_str("=");
+        hex(&list, f.value, f.next);
+        at = f.next;
+    }
+}
+
+fn decode(t: &mut Table, payload: &[u8], n: usize, out: &mut [u8])
+    uses io
+    requires hpack::table_ok(t)
+    ensures hpack::table_ok(t)
+{
+    if n > payload.len() {
+        print_str("D bad");
+        println();
+        return;
+    }
+    let r = hpack::decode_block(&mut t, &payload[0..n], &mut out, 0, 16384);
+    print_str("D ");
+    print_uint(r.status as u64);
+    print_str(" ");
+    print_uint(hpack::table_size(&t) as u64);
+    if r.status == hpack::DECODED && r.used <= out.len() {
+        fields(&out, 0, r.used);
+    }
+    print_str(" |");
+    let count = hpack::table_len(&t);
+    let mut entry = [0u8; 8200];
+    for d in 1..count + 1 {
+        let w = hpack::table_entry(&t, d as u64, &mut entry, 0);
+        if w > 0 {
+            fields(&entry, 0, w);
+        }
+    }
+    println();
+}
+
+fn encode(payload: &[u8], n: usize, out: &mut [u8])
+    uses io
+{
+    if n < 1 || n > payload.len() {
+        print_str("E bad");
+        println();
+        return;
+    }
+    let flags = payload[0];
+    let w = hpack::encode_block(&payload, 1, n, &mut out, 0, (flags & 1) != 0, (flags & 2) != 0);
+    print_str("E ");
+    print_uint(w as u64);
+    print_str(" ");
+    hex(&out, 0, w);
+    println();
+}
+
+fn huffman_decode(payload: &[u8], n: usize, out: &mut [u8])
+    uses io
+{
+    if n > payload.len() {
+        print_str("H bad");
+        println();
+        return;
+    }
+    let lim = out.len();
+    let r = huffman::decode(&payload[0..n], &mut out, 0, lim);
+    match r {
+        Some(k) => {
+            print_str("H 1 ");
+            hex(&out, 0, k);
+        }
+        None => {
+            print_str("H 0 ");
+        }
+    }
+    println();
+}
+
+fn huffman_encode(payload: &[u8], n: usize, out: &mut [u8])
+    uses io
+{
+    if n > payload.len() {
+        print_str("h bad");
+        println();
+        return;
+    }
+    let w = huffman::encode(&payload[0..n], &mut out, 0);
+    print_str("h ");
+    print_uint(huffman::encoded_len(&payload[0..n]) as u64);
+    print_str(" ");
+    hex(&out, 0, w);
+    println();
+}
+
+/// Splits `payload[..n)` into frames and prints, for each, the header fields and the body
+/// of DATA and HEADERS frames after padding and priority removal.
+fn frames(payload: &[u8], n: usize)
+    uses io
+{
+    if n > payload.len() {
+        print_str("F bad");
+        println();
+        return;
+    }
+    print_str("F");
+    let mut at: usize = 0;
+    while at < n
+        decreases n - at
+    {
+        let h = h2_frame::read_head(&payload[0..n], at);
+        match h {
+            None => {
+                print_str(" rest ");
+                print_uint((n - at) as u64);
+                println();
+                return;
+            }
+            Some(head) => {
+                let start = at + 9;
+                if head.length as usize > n - start {
+                    print_str(" partial ");
+                    print_uint((n - at) as u64);
+                    println();
+                    return;
+                }
+                let end = start + head.length as usize;
+                print_str(" [");
+                print_uint(head.length as u64);
+                print_str(" ");
+                print_uint(head.kind as u64);
+                print_str(" ");
+                print_uint(head.flags as u64);
+                print_str(" ");
+                print_uint(head.stream as u64);
+                if head.kind == h2_frame::DATA || head.kind == h2_frame::HEADERS {
+                    let body = if head.kind == h2_frame::DATA {
+                        h2_frame::data_body(&payload, start, end, head.flags)
+                    } else {
+                        h2_frame::headers_body(&payload, start, end, head.flags)
+                    };
+                    if body.ok {
+                        print_str(" ok ");
+                        print_uint((body.start - start) as u64);
+                        print_str(" ");
+                        print_uint((end - body.end) as u64);
+                        print_str(" ");
+                        print_uint(body.dep as u64);
+                    } else {
+                        print_str(" err ");
+                        print_uint(body.code as u64);
+                    }
+                }
+                print_str("]");
+                at = end;
+            }
+        }
+    }
+    println();
+}
+
+/// Prints one engine event.
+fn event(e: conn::Event, input: &[u8], fl: &[u8])
+    uses io
+{
+    print_str(" ");
+    print_uint(e.kind as u64);
+    print_str(" ");
+    print_uint(e.stream as u64);
+    print_str(" ");
+    print_uint(e.code as u64);
+    if e.end_stream {
+        print_str(" 1 ");
+    } else {
+        print_str(" 0 ");
+    }
+    print_uint(e.consumed as u64);
+    if e.kind == conn::EV_DATA || e.kind == conn::EV_GOAWAY {
+        print_str(" d:");
+        hex(&input, e.start, e.end);
+    } else if e.kind == conn::EV_HEADERS || e.kind == conn::EV_TRAILERS {
+        fields(&fl, e.start, e.end);
+    }
+    print_str(" ;");
+}
+
+/// Appends `payload[..n)` to the pending input and steps the engine over it.
+fn feed(c: &mut Conn, inbuf: &mut [u8], have: usize, payload: &[u8], n: usize, fl: &mut [u8]) -> usize
+    uses io
+    requires conn::conn_ok(c)
+    ensures conn::conn_ok(c)
+    ensures inbuf.len() == old(inbuf).len()
+{
+    if n > payload.len() || have > inbuf.len() || n > inbuf.len() - have {
+        print_str("S overflow");
+        println();
+        return 0;
+    }
+    for i in 0..n
+        invariant inbuf.len() == old(inbuf).len()
+    {
+        inbuf[have + i] = payload[i];
+    }
+    let end = have + n;
+    let mut at: usize = 0;
+    print_str("S");
+    let mut steps: usize = 0;
+    while at < end && steps < 1000000
+        invariant conn::conn_ok(c) && at <= end && end <= inbuf.len() && inbuf.len() == old(inbuf).len()
+        decreases 1000000 - steps
+    {
+        steps = steps + 1;
+        let e = conn::step(&mut c, &inbuf, at, end, &mut fl);
+        if e.consumed == 0 {
+            if e.kind != conn::EV_NEED_MORE {
+                event(e, &inbuf, &fl);
+            }
+            break;
+        }
+        event(e, &inbuf, &fl);
+        if e.consumed > end - at {
+            break;
+        }
+        at = at + e.consumed;
+        if e.kind == conn::EV_CONN_ERROR {
+            break;
+        }
+    }
+    // Keep the unconsumed octets at the front.
+    let left = end - at;
+    for i in 0..left
+        invariant inbuf.len() == old(inbuf).len() && at + left <= inbuf.len()
+    {
+        inbuf[i] = inbuf[at + i];
+    }
+    print_str(" left ");
+    print_uint(left as u64);
+    println();
+    left
+}
+
+/// The room a command asked for, as an offset into `out` so that `out.len() - at == room`.
+fn room_at(payload: &[u8], at: usize, n: usize, cap: usize) -> usize {
+    if n > payload.len() || at > n || n - at < 4 {
+        return 0;
+    }
+    let room = h2_frame::be32(&payload, at) as usize;
+    if room >= cap { 0 } else { cap - room }
+}
+
+fn print_sent(op: u8, s: conn::Sent, out: &[u8], at: usize)
+    uses io
+{
+    let tag = [op, 32u8];
+    print_bytes(&tag);
+    print_uint(s.code as u64);
+    print_str(" ");
+    print_uint(s.stream as u64);
+    print_str(" ");
+    print_uint(s.written as u64);
+    print_str(" ");
+    print_uint(s.sent as u64);
+    print_str(" ");
+    if at <= out.len() && s.written <= out.len() - at {
+        hex(&out, at, at + s.written);
+    }
+    println();
+}
+
+fn engine(op: u8, c: &mut Conn, payload: &[u8], n: usize, out: &mut [u8])
+    uses io
+    requires conn::conn_ok(c)
+    ensures conn::conn_ok(c)
+{
+    let cap = out.len();
+    if n > payload.len() {
+        print_str("bad");
+        println();
+        return;
+    }
+    if op == 87 {
+        let at = room_at(&payload, 0, n, cap);
+        let w = conn::flush(&mut c, &mut out, at);
+        print_str("W ");
+        print_uint(w as u64);
+        print_str(" ");
+        if at <= out.len() && w <= out.len() - at {
+            hex(&out, at, at + w);
+        }
+        println();
+    } else if op == 82 {
+        if n < 5 {
+            print_str("R bad");
+            println();
+            return;
+        }
+        let at = room_at(&payload, 1, n, cap);
+        let s = conn::request(&mut c, &payload, 5, n, (payload[0] & 1) != 0, &mut out, at);
+        print_sent(82, s, &out, at);
+    } else if op == 65 {
+        if n < 9 {
+            print_str("A bad");
+            println();
+            return;
+        }
+        let stream = h2_frame::be32(&payload, 0);
+        let at = room_at(&payload, 5, n, cap);
+        let s = conn::send_data(&mut c, stream, &payload, 9, n, (payload[4] & 1) != 0, &mut out, at);
+        print_sent(65, s, &out, at);
+    } else if op == 88 {
+        if n < 8 {
+            print_str("X bad");
+            println();
+            return;
+        }
+        let ok = conn::reset_stream(&mut c, h2_frame::be32(&payload, 0), h2_frame::be32(&payload, 4));
+        if ok {
+            print_str("X 1");
+            println();
+        } else {
+            print_str("X 0");
+            println();
+        }
+    } else if op == 71 {
+        if n < 4 {
+            print_str("G bad");
+            println();
+            return;
+        }
+        conn::goaway(&mut c, h2_frame::be32(&payload, 0));
+        print_str("G");
+        println();
+    } else if op == 80 {
+        if n < 8 {
+            print_str("P bad");
+            println();
+            return;
+        }
+        let mut p = [0u8; 8];
+        for i in 0..8usize {
+            p[i] = payload[i];
+        }
+        let ok = conn::ping(&mut c, p);
+        if ok {
+            print_str("P 1");
+            println();
+        } else {
+            print_str("P 0");
+            println();
+        }
+    } else if op == 67 {
+        if n < 4 {
+            print_str("C bad");
+            println();
+            return;
+        }
+        let cap = conn::send_capacity(&c, h2_frame::be32(&payload, 0));
+        if conn::is_closed(&c) {
+            print_str("C 1 ");
+        } else {
+            print_str("C 0 ");
+        }
+        print_int(cap);
+        println();
+    } else {
+        print_str("unknown");
+        println();
+    }
+}
+
+fn main() -> u8
+    uses io
+{
+    let mut t = hpack::new_table(4096);
+    let mut payload = [0u8; 65535];
+    let mut out = [0u8; 65535];
+    let mut c = conn::client(65535, 65535, 16384);
+    let mut inbuf = [0u8; 65535];
+    let mut fl = [0u8; 16384];
+    let mut have: usize = 0;
+    let mut count: u64 = 0;
+    while count < 100000000
+        invariant hpack::table_ok(t) && conn::conn_ok(c)
+        decreases 100000000 - count
+    {
+        count = count + 1;
+        let mut head = [0u8; 5];
+        let got = read_into(&mut head, 5);
+        if !got {
+            return 0;
+        }
+        let op = head[0];
+        let n = h2_frame::be32(&head, 1) as usize;
+        let body = read_into(&mut payload, n);
+        if !body {
+            print_str("short");
+            println();
+            return 1;
+        }
+        if op == 84 {
+            let limit = if n >= 2 { h2_frame::be16(&payload, 0) as usize } else { 4096 };
+            t = hpack::new_table(limit);
+            print_str("T ");
+            print_uint(hpack::table_size(&t) as u64);
+            println();
+        } else if op == 68 {
+            decode(&mut t, &payload, n, &mut out);
+        } else if op == 69 {
+            encode(&payload, n, &mut out);
+        } else if op == 72 {
+            huffman_decode(&payload, n, &mut out);
+        } else if op == 104 {
+            huffman_encode(&payload, n, &mut out);
+        } else if op == 70 {
+            frames(&payload, n);
+        } else if op == 78 {
+            if n < 12 {
+                print_str("N bad");
+                println();
+            } else {
+                c = conn::client(h2_frame::be32(&payload, 0), h2_frame::be32(&payload, 4), h2_frame::be32(&payload, 8));
+                have = 0;
+                print_str("N");
+                println();
+            }
+        } else if op == 83 {
+            have = feed(&mut c, &mut inbuf, have, &payload, n, &mut fl);
+        } else {
+            engine(op, &mut c, &payload, n, &mut out);
+        }
+    }
+    0
+}

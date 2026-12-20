@@ -1,0 +1,322 @@
+// The gRPC pieces of a Kasumi call that sit around the protobuf messages: method paths,
+// the five-byte length-prefixed message frame, `grpc-status` codes, the `grpc-timeout`
+// value and the bearer-token rule. Each follows what the Rust client does
+// (`kasumi-client/src/lib.rs`, `transport.rs`) and what tonic 0.14 does underneath it.
+
+use prost::Span;
+use prost::wrote;
+
+// ---------------------------------------------------------------------------------------
+// Method paths of `service KasumiData` (HTTP/2 `:path`).
+
+pub const PATH_GET: [u8; 25] = b"/kasumi.v1.KasumiData/Get";
+pub const PATH_QUERY: [u8; 27] = b"/kasumi.v1.KasumiData/Query";
+pub const PATH_READ_SNAPSHOT: [u8; 34] = b"/kasumi.v1.KasumiData/ReadSnapshot";
+pub const PATH_READ_RESTORE_LINEAGE: [u8; 40] = b"/kasumi.v1.KasumiData/ReadRestoreLineage";
+pub const PATH_READ_CHANGE_FEED: [u8; 36] = b"/kasumi.v1.KasumiData/ReadChangeFeed";
+pub const PATH_BEGIN_STAGED_TRANSACTION: [u8; 44] = b"/kasumi.v1.KasumiData/BeginStagedTransaction";
+pub const PATH_APPEND_STAGED_CHUNK: [u8; 39] = b"/kasumi.v1.KasumiData/AppendStagedChunk";
+pub const PATH_FINALIZE_STAGED_TRANSACTION: [u8; 47] = b"/kasumi.v1.KasumiData/FinalizeStagedTransaction";
+pub const PATH_STOP_STAGED_TRANSACTION: [u8; 43] = b"/kasumi.v1.KasumiData/StopStagedTransaction";
+pub const PATH_STAGED_TRANSACTION_STATUS: [u8; 45] = b"/kasumi.v1.KasumiData/StagedTransactionStatus";
+pub const PATH_OPEN_SNAPSHOT_LEASE: [u8; 39] = b"/kasumi.v1.KasumiData/OpenSnapshotLease";
+pub const PATH_READ_SNAPSHOT_PAGE: [u8; 38] = b"/kasumi.v1.KasumiData/ReadSnapshotPage";
+pub const PATH_SCAN_SNAPSHOT_PAGE: [u8; 38] = b"/kasumi.v1.KasumiData/ScanSnapshotPage";
+pub const PATH_CLOSE_SNAPSHOT_LEASE: [u8; 40] = b"/kasumi.v1.KasumiData/CloseSnapshotLease";
+pub const PATH_MUTATE: [u8; 28] = b"/kasumi.v1.KasumiData/Mutate";
+pub const PATH_ADMIT_MUTATION_CAPACITY: [u8; 43] = b"/kasumi.v1.KasumiData/AdmitMutationCapacity";
+pub const PATH_COLLECTIONS: [u8; 33] = b"/kasumi.v1.KasumiData/Collections";
+pub const PATH_RECEIPT: [u8; 29] = b"/kasumi.v1.KasumiData/Receipt";
+
+/// Request headers every call carries besides `:path` and `authorization`.
+pub const CONTENT_TYPE: [u8; 16] = b"application/grpc";
+pub const TE_TRAILERS: [u8; 8] = b"trailers";
+pub const BEARER_PREFIX: [u8; 7] = b"Bearer ";
+
+/// The longest bearer token the Rust client accepts.
+pub const MAX_BEARER_TOKEN: usize = 32768;
+/// The Rust client's bound on request and response metadata.
+pub const MAX_METADATA: usize = 65536;
+/// The client's message limits: 8 MiB + 64 KiB encoded, 16 MiB decoded.
+pub const MAX_ENCODED_MESSAGE: usize = 8454144;
+pub const MAX_DECODED_MESSAGE: usize = 16777216;
+/// Bytes before every message: the compression flag and a big-endian length.
+pub const FRAME_HEADER: usize = 5;
+
+/// Why a message frame was refused.
+#[derive(Copy)]
+pub enum FrameError {
+    /// Fewer bytes than the header or the announced length.
+    Incomplete,
+    /// The compression flag is 1; the client negotiates no compression.
+    Compressed,
+    /// The compression flag is neither 0 nor 1.
+    InvalidFlag,
+    /// The announced length exceeds the caller's limit.
+    TooLarge,
+    /// Bytes follow the single message of a unary response.
+    Trailing,
+    /// A unary response without a message.
+    Empty,
+}
+
+/// The gRPC status codes.
+#[derive(Copy)]
+pub enum GrpcCode {
+    Ok,
+    Cancelled,
+    Unknown,
+    InvalidArgument,
+    DeadlineExceeded,
+    NotFound,
+    AlreadyExists,
+    PermissionDenied,
+    ResourceExhausted,
+    FailedPrecondition,
+    Aborted,
+    OutOfRange,
+    Unimplemented,
+    Internal,
+    Unavailable,
+    DataLoss,
+    Unauthenticated,
+}
+
+/// The numeric value of a code.
+pub spec fn code_num(c: GrpcCode) -> int {
+    match c {
+        GrpcCode::Ok => 0,
+        GrpcCode::Cancelled => 1,
+        GrpcCode::Unknown => 2,
+        GrpcCode::InvalidArgument => 3,
+        GrpcCode::DeadlineExceeded => 4,
+        GrpcCode::NotFound => 5,
+        GrpcCode::AlreadyExists => 6,
+        GrpcCode::PermissionDenied => 7,
+        GrpcCode::ResourceExhausted => 8,
+        GrpcCode::FailedPrecondition => 9,
+        GrpcCode::Aborted => 10,
+        GrpcCode::OutOfRange => 11,
+        GrpcCode::Unimplemented => 12,
+        GrpcCode::Internal => 13,
+        GrpcCode::Unavailable => 14,
+        GrpcCode::DataLoss => 15,
+        GrpcCode::Unauthenticated => 16,
+    }
+}
+
+/// The big-endian 32-bit value at `s[a..a + 4)`.
+pub spec fn be32(s: Seq<u8>, a: int) -> int {
+    prost::byte_at(s, a) * 16777216 + prost::byte_at(s, a + 1) * 65536
+        + prost::byte_at(s, a + 2) * 256 + prost::byte_at(s, a + 3)
+}
+
+/// The code of a `grpc-status` value as tonic's `Code::from_bytes` reads it: one digit
+/// `0`-`9`, or `10`-`16`; anything else is Unknown (2).
+pub spec fn status_digits(s: Seq<u8>, a: int, b: int) -> int {
+    if b - a == 1 && 48 <= prost::byte_at(s, a) && prost::byte_at(s, a) <= 57 {
+        prost::byte_at(s, a) - 48
+    } else if b - a == 2 && prost::byte_at(s, a) == 49
+        && 48 <= prost::byte_at(s, a + 1) && prost::byte_at(s, a + 1) <= 54 {
+        10 + prost::byte_at(s, a + 1) - 48
+    } else {
+        2
+    }
+}
+
+/// The code tonic reports for a response without `grpc-status`, from its HTTP status.
+pub spec fn http_code(status: int) -> int {
+    if status == 400 {
+        13
+    } else if status == 401 {
+        16
+    } else if status == 403 {
+        7
+    } else if status == 404 {
+        12
+    } else if status == 429 || status == 502 || status == 503 || status == 504 {
+        14
+    } else {
+        2
+    }
+}
+
+/// The `grpc-timeout` unit tonic picks: the most precise of n, u, m, S, M, H whose value
+/// has at most eight digits.
+pub spec fn timeout_unit(nanos: int) -> int {
+    if nanos <= 99999999 {
+        110
+    } else if nanos / 1000 <= 99999999 {
+        117
+    } else if nanos / 1000000 <= 99999999 {
+        109
+    } else if nanos / 1000000000 <= 99999999 {
+        83
+    } else if nanos / 60000000000 <= 99999999 {
+        77
+    } else {
+        72
+    }
+}
+
+/// The `grpc-timeout` value in `timeout_unit(nanos)`.
+pub spec fn timeout_value(nanos: int) -> int {
+    if nanos <= 99999999 {
+        nanos
+    } else if nanos / 1000 <= 99999999 {
+        nanos / 1000
+    } else if nanos / 1000000 <= 99999999 {
+        nanos / 1000000
+    } else if nanos / 1000000000 <= 99999999 {
+        nanos / 1000000000
+    } else if nanos / 60000000000 <= 99999999 {
+        nanos / 60000000000
+    } else {
+        nanos / 3600000000000
+    }
+}
+
+/// A bearer token the Rust client accepts: 1 to 32768 visible ASCII bytes.
+pub spec fn token_ok(s: Seq<u8>) -> bool {
+    1 <= s.len() && s.len() <= 32768 && visible(s, 0, s.len() as int)
+}
+
+/// Every byte of `s[i..e)` is visible ASCII (33 to 126).
+pub spec fn visible(s: Seq<u8>, i: int, e: int) -> bool
+    decreases e - i
+{
+    if i >= e {
+        true
+    } else if i < 0 || e > s.len() {
+        false
+    } else {
+        33 <= s[i] && s[i] <= 126 && visible(s, i + 1, e)
+    }
+}
+
+/// A `grpc-timeout` value: up to eight decimal digits and a unit letter.
+#[derive(Copy)]
+pub struct Timeout {
+    pub value: u32,
+    pub unit: u8,
+}
+
+// ---------------------------------------------------------------------------------------
+// Message frames
+
+/// Writes the frame header of an uncompressed message of `len` bytes.
+pub fn put_frame_header(out: &mut [u8], at: usize, len: usize) -> usize
+    requires len <= 4294967295 && at + 5 <= out.len()
+    ensures result == at + 5
+    ensures out[at] == 0 && be32(out@, at as int + 1) == len
+    ensures wrote(old(out)@, out@, at as int, result as int);
+
+example put_frame_header([0, 0, 0, 0, 0] => [0, 0, 0, 1, 2], 0, 258) == 5;
+example put_frame_header([9, 9, 9, 9, 9] => [0, 0, 0, 0, 0], 0, 0) == 5;
+example put_frame_header([0, 0, 0, 0, 0] => [0, 0, 0, 1, 2], 0, 258) != 4;
+
+/// Appends the frame header of an uncompressed message of `len` bytes: the five bytes
+/// `put_frame_header` writes. A failure leaves `v` unchanged.
+#[err_only_on_alloc_failure]
+pub fn push_frame_header(v: &mut Vec<u8>, len: usize) -> Result<(), AllocError>
+    uses alloc
+    requires len <= 4294967295
+    ensures is_err(result) ==> v@ == old(v)@;
+
+example push_frame_header([] => [0, 0, 0, 0, 7], 7) == Ok(());
+example push_frame_header([] => [0, 0, 0, 0, 7], 7) != Err(AllocError);
+
+/// Reads the frame at `buf[start..end)` and returns the span of its message, which is
+/// at most `max` bytes. Bytes after the frame are left to the caller.
+pub fn read_frame(buf: &[u8], start: usize, end: usize, max: usize) -> Result<Span, FrameError>
+    requires start <= end && end <= buf.len()
+    ensures is_ok(result) ==> start + 5 <= end && buf[start] == 0
+    ensures is_ok(result) ==> unwrap_spec(result).start == start + 5
+    ensures is_ok(result) ==> unwrap_spec(result).end - unwrap_spec(result).start == be32(buf@, start as int + 1)
+    ensures is_ok(result) ==> unwrap_spec(result).end <= end && unwrap_spec(result).end - unwrap_spec(result).start <= max;
+
+example read_frame([0, 0, 0, 0, 2, 8, 1, 0], 0, 8, 16) == Ok(Span { start: 5, end: 7 });
+example read_frame([0, 0, 0, 0], 0, 4, 16) == Err(FrameError::Incomplete);
+example read_frame([1, 0, 0, 0, 0], 0, 5, 16) == Err(FrameError::Compressed);
+example read_frame([2, 0, 0, 0, 0], 0, 5, 16) == Err(FrameError::InvalidFlag);
+example read_frame([0, 0, 0, 0, 9], 0, 5, 4) == Err(FrameError::TooLarge);
+example read_frame([0, 0, 0, 0, 2, 8], 0, 6, 16) == Err(FrameError::Incomplete);
+example read_frame([0, 0, 0, 0, 2, 8, 1], 0, 7, 16) != Ok(Span { start: 5, end: 8 });
+
+/// Reads the body of a unary response: exactly one frame, ending at `end`.
+pub fn read_unary(buf: &[u8], start: usize, end: usize, max: usize) -> Result<Span, FrameError>
+    requires start <= end && end <= buf.len()
+    ensures is_ok(result) ==> start + 5 <= end && buf[start] == 0
+    ensures is_ok(result) ==> unwrap_spec(result).start == start + 5 && unwrap_spec(result).end == end
+    ensures is_ok(result) ==> end - start - 5 == be32(buf@, start as int + 1) && end - start - 5 <= max;
+
+example read_unary([0, 0, 0, 0, 2, 8, 1], 0, 7, 16) == Ok(Span { start: 5, end: 7 });
+example read_unary([0, 0, 0, 0, 1, 8, 1], 0, 7, 16) == Err(FrameError::Trailing);
+example read_unary([], 0, 0, 16) == Err(FrameError::Empty);
+example read_unary([0, 0, 0, 0, 2, 8, 1], 0, 7, 16) != Ok(Span { start: 5, end: 6 });
+
+// ---------------------------------------------------------------------------------------
+// Status codes
+
+/// The code with value `n`; values above 16 are Unknown, as in tonic.
+pub fn code_from_u32(n: u32) -> GrpcCode
+    ensures n <= 16 ==> code_num(result) == n
+    ensures n > 16 ==> code_num(result) == 2;
+
+example code_from_u32(8) == GrpcCode::ResourceExhausted;
+example code_from_u32(99) == GrpcCode::Unknown;
+example code_from_u32(8) != GrpcCode::Unavailable;
+
+/// The value of a code.
+pub fn code_value(c: GrpcCode) -> u32
+    ensures result == code_num(c);
+
+example code_value(GrpcCode::Unauthenticated) == 16;
+example code_value(GrpcCode::Ok) != 1;
+
+/// Parses a `grpc-status` value `buf[start..end)` exactly as tonic does.
+pub fn parse_grpc_status(buf: &[u8], start: usize, end: usize) -> GrpcCode
+    requires start <= end && end <= buf.len()
+    ensures code_num(result) == status_digits(buf@, start as int, end as int);
+
+example parse_grpc_status([49, 52], 0, 2) == GrpcCode::Unavailable;
+example parse_grpc_status([48], 0, 1) == GrpcCode::Ok;
+example parse_grpc_status([49, 55], 0, 2) == GrpcCode::Unknown;
+example parse_grpc_status([48, 53], 0, 2) == GrpcCode::Unknown;
+example parse_grpc_status([32, 53], 0, 2) == GrpcCode::Unknown;
+example parse_grpc_status([53], 0, 1) != GrpcCode::Unknown;
+
+/// The code of a response that carries no `grpc-status`, from its HTTP status.
+pub fn code_from_http_status(status: u16) -> GrpcCode
+    ensures code_num(result) == http_code(status as int);
+
+example code_from_http_status(503) == GrpcCode::Unavailable;
+example code_from_http_status(200) == GrpcCode::Unknown;
+example code_from_http_status(401) != GrpcCode::Unknown;
+
+// ---------------------------------------------------------------------------------------
+// Request metadata
+
+/// The `grpc-timeout` value tonic sends for a deadline of `nanos` nanoseconds. Write it
+/// as the decimal digits of `value` followed by the byte `unit`.
+pub fn grpc_timeout(nanos: u64) -> Timeout
+    ensures result.unit == timeout_unit(nanos as int)
+    ensures result.value == timeout_value(nanos as int)
+    ensures result.value <= 99999999;
+
+example grpc_timeout(500000000) == Timeout { value: 500000, unit: 117 };
+example grpc_timeout(5000000000) == Timeout { value: 5000000, unit: 117 };
+example grpc_timeout(200000000000) == Timeout { value: 200000, unit: 109 };
+example grpc_timeout(18446744073709551615) == Timeout { value: 5124095, unit: 72 };
+example grpc_timeout(7) == Timeout { value: 7, unit: 110 };
+example grpc_timeout(7) != Timeout { value: 7, unit: 117 };
+
+/// Whether `token` is a bearer token the Rust client sends.
+pub fn bearer_token_ok(token: &[u8]) -> bool
+    ensures result ==> token_ok(token@)
+    ensures token_ok(token@) ==> result;
+
+example bearer_token_ok([97, 98]) == true;
+example bearer_token_ok([97, 32]) == false;
+example bearer_token_ok([]) == false;
+example bearer_token_ok([97]) != false;

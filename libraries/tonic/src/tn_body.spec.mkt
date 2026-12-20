@@ -1,0 +1,60 @@
+// The length-prefixed message of a unary response (gRPC over HTTP/2: one octet compressed
+// flag, four octets big-endian length, the message), assembled from DATA payloads as they
+// arrive. tonic 0.14.6 rules (codec/decode.rs 150-200): flag 1 without a negotiated
+// `grpc-encoding` is Internal, any flag other than 0 and 1 is Internal, a length above the
+// limit is OutOfRange. This client negotiates no compression, so flag 1 is always refused.
+// A unary response carries exactly one message: octets after it are refused here (tonic's
+// unary path would decode and drop further messages).
+
+pub const FEED_OK: u8 = 0;
+/// The compressed flag is 1; no compression was negotiated.
+pub const FEED_COMPRESSED: u8 = 1;
+/// The compressed flag is neither 0 nor 1.
+pub const FEED_BAD_FLAG: u8 = 2;
+/// The announced length exceeds the limit.
+pub const FEED_TOO_LARGE: u8 = 3;
+/// Octets follow the single message.
+pub const FEED_EXTRA: u8 = 4;
+/// Memory for the message could not be reserved.
+pub const FEED_NOMEM: u8 = 5;
+
+/// Assembly state: `have` prefix octets seen, the announced `len`, `got` message octets
+/// received, `done` once the whole message is in.
+#[derive(Copy)]
+pub struct Asm {
+    pub head: [u8; 5],
+    pub have: usize,
+    pub len: usize,
+    pub got: usize,
+    pub done: bool,
+}
+
+/// The assembly state is consistent for the limit `max`.
+pub spec fn asm_ok(a: Asm, max: usize) -> bool {
+    a.have <= 5 && a.got <= a.len && a.len <= max && (a.done ==> a.have == 5 && a.got == a.len)
+}
+
+/// A fresh assembly state.
+pub fn fresh() -> Asm
+    ensures result.have == 0 && result.len == 0 && result.got == 0 && !result.done;
+
+example fresh() == Asm { head: [0, 0, 0, 0, 0], have: 0, len: 0, got: 0, done: false };
+example fresh() != Asm { head: [0, 0, 0, 0, 0], have: 0, len: 0, got: 0, done: true };
+
+/// Appends the message octets of `data[start..end)` to `body`, at most `max` in all.
+pub fn feed(a: &mut Asm, data: &[u8], start: usize, end: usize, body: &mut Vec<u8>, max: usize) -> u8
+    uses alloc
+    requires start <= end && end <= data.len()
+    requires asm_ok(a, max)
+    ensures asm_ok(a, max)
+    ensures result <= 5;
+
+example feed(Asm { head: [0, 0, 0, 0, 0], have: 0, len: 0, got: 0, done: false }
+        => Asm { head: [0, 0, 0, 0, 1], have: 5, len: 1, got: 1, done: true },
+    [0, 0, 0, 0, 1, 7], 0, 6, [] => [7], 16) == 0;
+example feed(Asm { head: [0, 0, 0, 0, 0], have: 0, len: 0, got: 0, done: false }
+        => Asm { head: [1, 0, 0, 0, 0], have: 5, len: 0, got: 0, done: false },
+    [1, 0, 0, 0, 1, 7], 0, 6, [] => [], 16) == 1;
+example feed(Asm { head: [0, 0, 0, 0, 0], have: 0, len: 0, got: 0, done: false }
+        => Asm { head: [0, 0, 0, 0, 1], have: 5, len: 1, got: 1, done: true },
+    [0, 0, 0, 0, 1, 7], 0, 6, [] => [7], 16) != 6;

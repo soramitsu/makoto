@@ -1,0 +1,227 @@
+// The connection state machine of RFC 6455 §5.4-§5.5 and §7, sans I/O.
+//
+// `Proto` is a Copy value; every step takes the state and returns the next one with a
+// `verdict`. The receive steps are called for each frame header `parse_header` accepted
+// and for its payload; the send step `tx_frame` is called before every frame written,
+// and a frame may only be written when it returns verdict `SEND_OK`. Its contract is the
+// send-side safety property: nothing after our close or after the close handshake,
+// only a close in reply to the peer's close, and no data frame of another type, and no
+// new message, inside a fragmented message (continuations only).
+//
+// States follow tungstenite 0.26 `WebSocketState`: OPEN (Active), CLOSE_SENT
+// (ClosedByUs), CLOSE_RECEIVED (ClosedByPeer: our reply is owed), CLOSED
+// (CloseAcknowledged).
+
+use ws_utf8::run;
+use ws_utf8::scan;
+use ws_frame::known_opcode;
+use ws_frame::code_allowed;
+use ws_frame::parse_close;
+use ws_frame::CODES_ACTIX;
+use ws_frame::CODES_TUNGSTENITE;
+use ws_frame::E_CLOSE_SHORT;
+use ws_frame::E_CLOSE_CODE;
+use ws_frame::E_CLOSE_UTF8;
+use ws_frame::E_FRAME_TOO_LARGE;
+
+/// Both sides may send and receive.
+pub const OPEN: u8 = 0;
+/// We sent a close frame and wait for the peer's.
+pub const CLOSE_SENT: u8 = 1;
+/// The peer sent a close frame; our reply is owed.
+pub const CLOSE_RECEIVED: u8 = 2;
+/// Both close frames have been sent; the transport is to be closed.
+pub const CLOSED: u8 = 3;
+
+/// The frame may be sent.
+pub const SEND_OK: i64 = 0;
+/// A frame after our close or after the close handshake (tungstenite SendAfterClosing).
+pub const E_SEND_AFTER_CLOSE: i64 = -40;
+/// A continuation with no message in progress, or a new message (text or binary)
+/// while a fragmented message is in progress.
+pub const E_SEND_FRAGMENT: i64 = -41;
+/// An undefined opcode, or a fragmented control frame.
+pub const E_SEND_OPCODE: i64 = -42;
+
+/// The frame's payload is part of the data message in progress.
+pub const RX_DATA: i64 = 1;
+/// The frame is a control frame; its payload follows.
+pub const RX_CONTROL: i64 = 2;
+/// A frame arrived after the peer's close (tungstenite ReceivedAfterClosing).
+pub const E_AFTER_CLOSE: i64 = -30;
+/// A continuation frame with no message in progress (UnexpectedContinueFrame). Close 1002.
+pub const E_NO_MESSAGE: i64 = -31;
+/// A text or binary frame inside a fragmented message (ExpectedFragment). Close 1002.
+pub const E_MESSAGE_OPEN: i64 = -32;
+/// The message would exceed the message limit (MessageTooLong). Close 1009.
+pub const E_MESSAGE_TOO_LARGE: i64 = -33;
+/// A text message that is not valid UTF-8 (§8.1). Close 1007.
+pub const E_UTF8: i64 = -34;
+
+/// More fragments of the message follow.
+pub const MSG_MORE: i64 = 0;
+/// A complete text message.
+pub const MSG_TEXT: i64 = 1;
+/// A complete binary message.
+pub const MSG_BINARY: i64 = 2;
+
+/// The connection state. `rx_op` is the opcode of the incoming message in progress (0
+/// for none), `rx_len` its length so far and `rx_utf8` its UTF-8 automaton state; `tx_op`
+/// the opcode of the outgoing fragmented message in progress (0 for none).
+#[derive(Copy)]
+pub struct Proto {
+    pub server: bool,
+    pub state: u8,
+    pub rx_op: u8,
+    pub rx_len: u64,
+    pub rx_utf8: u8,
+    pub tx_op: u8,
+    pub max_message: u64,
+    pub max_frame: u64,
+    pub verdict: i64,
+}
+
+/// The invariant every step keeps: the message in progress never exceeds the limit.
+pub spec fn proto_ok(p: Proto) -> bool {
+    p.state <= 3 && p.rx_op <= 2 && p.rx_len <= p.max_message && p.rx_utf8 <= 8 && p.tx_op <= 2
+        && (p.rx_op == 0 ==> p.rx_len == 0 && p.rx_utf8 == 0)
+}
+
+/// A fresh connection after the handshake. `max_frame` bounds one frame's payload
+/// (the header parser's limit) and `max_message` a reassembled message.
+pub fn new_proto(server: bool, max_message: u64, max_frame: u64) -> Proto
+    ensures proto_ok(result) && result.state == OPEN && result.server == server
+    ensures result.rx_op == 0 && result.tx_op == 0 && result.verdict == 0
+    ensures result.max_message == max_message && result.max_frame == max_frame;
+
+example new_proto(true, 65536, 65536) == Proto {
+    server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0,
+    max_message: 65536, max_frame: 65536, verdict: 0,
+};
+example new_proto(true, 65536, 65536) != Proto {
+    server: true, state: CLOSED, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0,
+    max_message: 65536, max_frame: 65536, verdict: 0,
+};
+
+/// Judge a frame header against the state (§5.4 fragmentation, §5.5 after close,
+/// the message limit). On `RX_DATA` a text or binary frame starts a message (`rx_op`
+/// set); the payload is then given to `rx_payload`. On `RX_CONTROL` the payload goes to
+/// `rx_close` for a close frame. On an error the state is unchanged apart from the
+/// verdict; the caller closes the connection.
+pub fn rx_header(p: Proto, opcode: u8, fin: bool, len: u64) -> Proto
+    requires proto_ok(p) && known_opcode(opcode as int) && (opcode >= 8 ==> fin && len <= 125)
+    ensures proto_ok(result)
+    ensures result.verdict == RX_DATA || result.verdict == RX_CONTROL
+        || (result.verdict <= E_AFTER_CLOSE && result.verdict >= E_MESSAGE_TOO_LARGE)
+    ensures result.verdict >= 0 ==> p.state <= CLOSE_SENT
+    ensures result.verdict == RX_CONTROL ==> opcode >= 8 && result.rx_op == p.rx_op
+        && result.rx_len == p.rx_len && result.rx_utf8 == p.rx_utf8
+    ensures result.verdict == RX_DATA ==> opcode < 8 && (opcode == 0) == (p.rx_op != 0)
+        && result.rx_op == (if opcode == 0 { p.rx_op } else { opcode })
+        && result.rx_len == p.rx_len && result.rx_len + len <= result.max_message
+    ensures result.state == p.state && result.tx_op == p.tx_op && result.server == p.server
+        && result.max_message == p.max_message && result.max_frame == p.max_frame
+        && result.rx_utf8 == p.rx_utf8;
+
+example rx_header(Proto { server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: 0 }, 1, true, 5)
+    == Proto { server: true, state: OPEN, rx_op: 1, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: RX_DATA };
+example rx_header(Proto { server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: 0 }, 0, true, 5)
+    == Proto { server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: E_NO_MESSAGE };
+example rx_header(Proto { server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: 0 }, 2, true, 101)
+    == Proto { server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: E_MESSAGE_TOO_LARGE };
+example rx_header(Proto { server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: 0 }, 0, true, 5)
+    != Proto { server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: RX_DATA };
+
+/// Take the payload `data[s..e)` of a data frame `rx_header` accepted, already unmasked.
+/// A text message's bytes go through the UTF-8 automaton, the state carried across
+/// fragments; an invalid byte fails at the fragment that contains it. With `fin` the
+/// message is complete (`MSG_TEXT` or `MSG_BINARY`) and the state returns to no message.
+pub fn rx_payload(p: Proto, data: &[u8], s: usize, e: usize, fin: bool) -> Proto
+    requires proto_ok(p) && p.rx_op != 0 && s <= e && e <= data.len()
+    requires p.rx_len + (e - s) <= p.max_message
+    ensures proto_ok(result)
+    ensures result.verdict == MSG_MORE || result.verdict == MSG_TEXT || result.verdict == MSG_BINARY
+        || result.verdict == E_UTF8
+    ensures result.verdict == MSG_MORE ==> !fin && result.rx_op == p.rx_op
+        && result.rx_len == p.rx_len + (e - s)
+    ensures result.verdict == MSG_TEXT ==> fin && p.rx_op == 1 && result.rx_op == 0
+        && run(data@, s as int, e as int, p.rx_utf8 as int) == 0
+    ensures result.verdict == MSG_BINARY ==> fin && p.rx_op == 2 && result.rx_op == 0
+    ensures result.verdict == E_UTF8 ==> p.rx_op == 1
+    ensures result.state == p.state && result.tx_op == p.tx_op && result.server == p.server
+        && result.max_message == p.max_message && result.max_frame == p.max_frame;
+
+example rx_payload(Proto { server: true, state: OPEN, rx_op: 1, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: 0 }, b"hi", 0, 2, true)
+    == Proto { server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: MSG_TEXT };
+example rx_payload(Proto { server: true, state: OPEN, rx_op: 1, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: 0 }, b"\xc3\x28", 0, 2, true)
+    == Proto { server: true, state: OPEN, rx_op: 1, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: E_UTF8 };
+example rx_payload(Proto { server: true, state: OPEN, rx_op: 1, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: 0 }, b"\xc3", 0, 1, false)
+    == Proto { server: true, state: OPEN, rx_op: 1, rx_len: 1, rx_utf8: 1, tx_op: 0, max_message: 100, max_frame: 100, verdict: MSG_MORE };
+example rx_payload(Proto { server: true, state: OPEN, rx_op: 2, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: 0 }, b"hi", 0, 2, true)
+    != Proto { server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: MSG_TEXT };
+
+/// Take the payload `data[s..e)` of a close frame. A valid payload moves OPEN to
+/// CLOSE_RECEIVED (our reply is owed) and CLOSE_SENT to CLOSED; the verdict is the status
+/// code, or 0 when the payload is empty. An invalid payload (one byte, a code outside the
+/// side's set, a reason that is not UTF-8) leaves the state and gives the error.
+/// A server judges codes as actix-http does, a client as tungstenite does.
+pub fn rx_close(p: Proto, data: &[u8], s: usize, e: usize) -> Proto
+    requires proto_ok(p) && p.state <= CLOSE_SENT && s <= e && e <= data.len()
+    ensures proto_ok(result)
+    ensures result.verdict >= 0 ==> result.state == (if p.state == OPEN { CLOSE_RECEIVED } else { CLOSED })
+    ensures result.verdict > 0 ==> code_allowed(result.verdict as int, if p.server { CODES_ACTIX } else { CODES_TUNGSTENITE })
+    ensures e - s == 1 ==> result.verdict == E_CLOSE_SHORT
+    ensures result.verdict < 0 ==> result.state == p.state
+        && (result.verdict == E_CLOSE_SHORT || result.verdict == E_CLOSE_CODE || result.verdict == E_CLOSE_UTF8)
+    ensures result.tx_op == p.tx_op && result.rx_op == p.rx_op && result.rx_len == p.rx_len
+        && result.server == p.server && result.max_message == p.max_message
+        && result.max_frame == p.max_frame;
+
+example rx_close(Proto { server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: 0 }, [0x03, 0xe8], 0, 2)
+    == Proto { server: true, state: CLOSE_RECEIVED, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: 1000 };
+example rx_close(Proto { server: false, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: 0 }, [0x03, 0xf6], 0, 2)
+    == Proto { server: false, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: E_CLOSE_CODE };
+example rx_close(Proto { server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: 0 }, [0x03], 0, 1)
+    != Proto { server: true, state: CLOSE_RECEIVED, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: 0 };
+
+/// Whether a frame with `opcode` and `fin` may be sent now, and the state after it.
+pub fn tx_frame(p: Proto, opcode: u8, fin: bool) -> Proto
+    requires proto_ok(p)
+    ensures proto_ok(result)
+    ensures result.verdict == SEND_OK || result.verdict == E_SEND_AFTER_CLOSE
+        || result.verdict == E_SEND_FRAGMENT || result.verdict == E_SEND_OPCODE
+    ensures result.verdict == SEND_OK ==> known_opcode(opcode as int) && (opcode >= 8 ==> fin)
+    ensures result.verdict == SEND_OK && opcode != 8 ==> p.state == OPEN && result.state == OPEN
+    ensures result.verdict == SEND_OK && opcode == 8 ==> (p.state == OPEN || p.state == CLOSE_RECEIVED)
+        && result.state == (if p.state == OPEN { CLOSE_SENT } else { CLOSED })
+    ensures result.verdict == SEND_OK && opcode < 8 && p.tx_op == 0 ==> opcode == 1 || opcode == 2
+    ensures result.verdict == SEND_OK && opcode < 8 && p.tx_op != 0 ==> opcode == 0
+    ensures result.verdict == SEND_OK && opcode < 8 ==> result.tx_op
+        == (if fin { 0 } else if opcode == 0 { p.tx_op } else { opcode })
+    ensures result.verdict == SEND_OK && opcode >= 8 ==> result.tx_op == p.tx_op
+    ensures result.verdict != SEND_OK ==> result.state == p.state && result.tx_op == p.tx_op
+    ensures opcode == 8 && fin && (p.state == OPEN || p.state == CLOSE_RECEIVED) ==> result.verdict == SEND_OK
+    ensures known_opcode(opcode as int) && p.state == OPEN && (opcode >= 8 ==> fin)
+        && (opcode < 8 ==> (p.tx_op == 0) == (opcode != 0)) ==> result.verdict == SEND_OK
+    ensures result.rx_op == p.rx_op && result.rx_len == p.rx_len && result.rx_utf8 == p.rx_utf8
+        && result.server == p.server && result.max_message == p.max_message
+        && result.max_frame == p.max_frame;
+
+example tx_frame(Proto { server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: 0 }, 1, true)
+    == Proto { server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: SEND_OK };
+example tx_frame(Proto { server: true, state: CLOSE_SENT, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: 0 }, 1, true)
+    == Proto { server: true, state: CLOSE_SENT, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: E_SEND_AFTER_CLOSE };
+example tx_frame(Proto { server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 1, max_message: 100, max_frame: 100, verdict: 0 }, 2, true)
+    == Proto { server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 1, max_message: 100, max_frame: 100, verdict: E_SEND_FRAGMENT };
+example tx_frame(Proto { server: true, state: CLOSE_SENT, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: 0 }, 9, true)
+    != Proto { server: true, state: CLOSE_SENT, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: SEND_OK };
+
+/// The close code to send after a receive error: 1009 for a message or frame over the
+/// limit, 1007 for invalid UTF-8, 1002 for any other protocol error (RFC 6455 §7.4.1).
+pub fn error_code(err: i64) -> u16
+    ensures result == (if err == E_UTF8 || err == E_CLOSE_UTF8 { 1007 }
+        else if err == E_MESSAGE_TOO_LARGE || err == E_FRAME_TOO_LARGE { 1009 } else { 1002 });
+
+example error_code(E_UTF8) == 1007;
+example error_code(E_MESSAGE_TOO_LARGE) == 1009;
+example error_code(E_NO_MESSAGE) != 1009;

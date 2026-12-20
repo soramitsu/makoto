@@ -1,0 +1,108 @@
+// The Norito V1 frame header that wraps every canonical Kagemusha value
+// (norito::encode_canonical / decode_canonical_with_limits at Iroha db4e1e46):
+//
+//   0..4    magic "NRT0"
+//   4       major 0
+//   5       minor 0
+//   6..22   schema hash: SHA-256("norito:v1:type-name" || 0x00 || type name)[0..16]
+//   22      compression 0 (none)
+//   23..31  payload length, u64 little-endian
+//   31..39  CRC-64/XZ of the payload, u64 little-endian
+//   39      layout flags 0x02 (compact per-value lengths)
+//   40..    payload (no padding for any Kagemusha value: every frame vector has
+//           frame_len == 40 + payload length)
+//
+// The canonical decoder accepts a frame only if the decoded value re-encodes to
+// exactly the same bytes, so any other flag, minor, compression or length value is
+// refused. The CRC is computed by the caller (norito's extend_crc_range, not yet
+// linkable: see NOTES.md) and passed in as `payload_crc`.
+
+use kg_bytes::le64;
+
+pub const HEADER_BYTES: usize = 40;
+pub const FLAGS_COMPACT: u8 = 2;
+/// "NRT0".
+pub const MAGIC: [u8; 4] = [78, 82, 84, 48];
+/// `norito:v1:type-name` and a NUL.
+pub const TYPE_NAME_PREFIX: [u8; 20] = [110, 111, 114, 105, 116, 111, 58, 118, 49, 58, 116, 121, 112, 101, 45, 110, 97, 109, 101, 0];
+
+/// Schema hashes (first 16 bytes of SHA-256 over TYPE_NAME_PREFIX || name). The
+/// conformance script recomputes each from its type name; the four wallet ones equal
+/// `frames[].frame_hash_hex` of fixtures/kagemusha/wallet_v1_vectors.json.
+/// iroha_data_model::kagemusha::kagemusha_wallet_v1::KagemushaWalletTimeAnchorV1
+pub const SCHEMA_TIME_ANCHOR: [u8; 16] = [51, 112, 213, 52, 43, 139, 229, 101, 165, 47, 99, 186, 171, 106, 48, 202];
+/// iroha_data_model::kagemusha::kagemusha_wallet_v1::KagemushaWalletSignerCertificateV1
+pub const SCHEMA_CERTIFICATE: [u8; 16] = [124, 118, 215, 217, 70, 21, 175, 1, 207, 20, 4, 155, 92, 108, 129, 140];
+/// iroha_data_model::kagemusha::kagemusha_wallet_v1::KagemushaWalletCertificateSetV1
+pub const SCHEMA_CERTIFICATE_SET: [u8; 16] = [128, 26, 49, 159, 196, 80, 117, 137, 5, 19, 245, 178, 87, 221, 246, 160];
+/// iroha_data_model::kagemusha::kagemusha_wallet_v1::KagemushaWalletSchemeV1
+pub const SCHEMA_SCHEME: [u8; 16] = [137, 44, 61, 164, 246, 222, 229, 190, 163, 42, 37, 75, 175, 186, 113, 196];
+/// iroha_data_model::kagemusha::kagemusha_wallet_v1::KagemushaWalletCredentialV1
+pub const SCHEMA_CREDENTIAL: [u8; 16] = [39, 31, 149, 111, 161, 156, 220, 247, 37, 6, 112, 72, 62, 97, 250, 67];
+/// iroha.kagemusha.enrollment.permit.v1
+pub const SCHEMA_PERMIT: [u8; 16] = [202, 194, 21, 245, 92, 0, 158, 184, 105, 230, 37, 72, 245, 129, 255, 127];
+
+/// The header bytes of a canonical frame of `s.len() - 40` payload bytes.
+pub spec fn header_ok(s: Seq<u8>, schema: Seq<u8>, crc: int) -> bool
+    requires s.len() >= 40 && schema.len() == 16
+{
+    s[0] == 78 && s[1] == 82 && s[2] == 84 && s[3] == 48 && s[4] == 0 && s[5] == 0
+        && (forall |i in 0..16| s[6 + i] == schema[i])
+        && s[22] == 0 && le64(s, 23) == s.len() - 40 && le64(s, 31) == crc && s[39] == 2
+}
+
+/// Writes the 40-byte header to `out[0..40]`. False (out unchanged) when `out` is shorter.
+pub fn write_header(schema: &[u8; 16], payload_len: u64, crc: u64, out: &mut [u8]) -> bool
+    ensures out.len() == old(out).len()
+    ensures result == (out.len() >= 40)
+    ensures !result ==> out@ == old(out)@
+    ensures result ==> out[0] == 78 && out[1] == 82 && out[2] == 84 && out[3] == 48
+        && out[4] == 0 && out[5] == 0 && out[22] == 0 && out[39] == 2
+    ensures result ==> le64(out@, 23) == payload_len as int && le64(out@, 31) == crc as int
+    ensures result ==> forall |i in 0..16| out[6 + i] == schema[i]
+    ensures forall |k in 40..out.len()| out[k] == old(out)[k];
+
+example write_header(SCHEMA_TIME_ANCHOR, 211, 3769635809930501966, [0u8; 40] => [0x4eu8, 0x52, 0x54, 0x30, 0, 0, 0x33, 0x70, 0xd5, 0x34, 0x2b, 0x8b, 0xe5, 0x65, 0xa5, 0x2f, 0x63, 0xba, 0xab, 0x6a, 0x30, 0xca, 0, 0xd3, 0, 0, 0, 0, 0, 0, 0, 0x4e, 0xdf, 0x7f, 0xf7, 0xcb, 0x6f, 0x50, 0x34, 2]) == true;
+example write_header(SCHEMA_TIME_ANCHOR, 211, 0, [0u8; 39] => [0u8; 39]) == false;
+example write_header(SCHEMA_TIME_ANCHOR, 211, 0, [0u8; 39] => [0u8; 39]) != true;
+
+/// The header of `input` is canonical for `schema`, its length field is
+/// `input.len() - 40` and its CRC field equals `payload_crc`.
+pub fn check_header(input: &[u8], schema: &[u8; 16], payload_crc: u64) -> bool
+    ensures result ==> input.len() >= 40
+    ensures result ==> input[0] == 78 && input[1] == 82 && input[2] == 84 && input[3] == 48
+        && input[4] == 0 && input[5] == 0 && input[22] == 0 && input[39] == 2
+    ensures result ==> le64(input@, 23) == input.len() as int - 40 && le64(input@, 31) == payload_crc as int
+    ensures result ==> forall |i in 0..16| input[6 + i] == schema[i];
+
+example check_header([0x4eu8, 0x52, 0x54, 0x30, 0, 0, 0x33, 0x70, 0xd5, 0x34, 0x2b, 0x8b, 0xe5, 0x65, 0xa5, 0x2f, 0x63, 0xba, 0xab, 0x6a, 0x30, 0xca, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2], SCHEMA_TIME_ANCHOR, 0) == true;
+example check_header([0x4eu8, 0x52, 0x54, 0x30, 0, 0, 0x33, 0x70, 0xd5, 0x34, 0x2b, 0x8b, 0xe5, 0x65, 0xa5, 0x2f, 0x63, 0xba, 0xab, 0x6a, 0x30, 0xca, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], SCHEMA_TIME_ANCHOR, 0) == false;
+example check_header([0x4eu8, 0x52, 0x54, 0x30, 0, 0, 0x33, 0x70, 0xd5, 0x34, 0x2b, 0x8b, 0xe5, 0x65, 0xa5, 0x2f, 0x63, 0xba, 0xab, 0x6a, 0x30, 0xca, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], SCHEMA_TIME_ANCHOR, 0) != true;
+example check_header([0u8; 39], SCHEMA_TIME_ANCHOR, 0) != true;
+
+/// TYPE_NAME_PREFIX || name, the SHA-256 preimage of a schema hash.
+pub fn schema_preimage(name: &[u8], out: &mut [u8]) -> Option<usize>
+    ensures out.len() == old(out).len()
+    ensures 20 + name.len() as int <= out.len() as int ==> result == Some((20 + name.len()) as usize)
+    ensures 20 + name.len() as int > out.len() as int ==> result == None && out@ == old(out)@;
+
+example schema_preimage(b"u8", [0u8; 22] => [110u8, 111, 114, 105, 116, 111, 58, 118, 49, 58, 116, 121, 112, 101, 45, 110, 97, 109, 101, 0, 117, 56]) == Some(22);
+example schema_preimage(b"u8", [0u8; 21] => [0u8; 21]) == None;
+example schema_preimage(b"u8", [0u8; 21] => [0u8; 21]) != Some(22);
+
+/// Writes the header of the frame `out[0..frame_len]` over `out[0..40]`: payload length
+/// `frame_len - 40` and the CRC-64/XZ of `out[40..frame_len]` (kg_crc64). The payload is
+/// left as it is. False (out unchanged) when `frame_len` is below 40 or beyond `out`.
+pub fn seal(schema: &[u8; 16], out: &mut [u8], frame_len: usize) -> bool
+    ensures out.len() == old(out).len()
+    ensures result == (frame_len >= 40 && frame_len <= out.len())
+    ensures !result ==> out@ == old(out)@
+    ensures result ==> out[0] == 78 && out[1] == 82 && out[2] == 84 && out[3] == 48
+        && out[4] == 0 && out[5] == 0 && out[22] == 0 && out[39] == 2
+    ensures result ==> le64(out@, 23) == frame_len as int - 40
+    ensures result ==> forall |i in 0..16| out[6 + i] == schema[i]
+    ensures forall |k in 40..out.len()| out[k] == old(out)[k];
+
+example seal(SCHEMA_TIME_ANCHOR, [0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 97] => [0x4eu8, 0x52, 0x54, 0x30, 0, 0, 0x33, 0x70, 0xd5, 0x34, 0x2b, 0x8b, 0xe5, 0x65, 0xa5, 0x2f, 0x63, 0xba, 0xab, 0x6a, 0x30, 0xca, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0x05, 0x2b, 0x65, 0x2e, 0x77, 0x84, 0x02, 0x33, 2, 97], 41) == true;
+example seal(SCHEMA_TIME_ANCHOR, [0u8; 41] => [0u8; 41], 42) == false;
+example seal(SCHEMA_TIME_ANCHOR, [0u8; 41] => [0u8; 41], 39) != true;

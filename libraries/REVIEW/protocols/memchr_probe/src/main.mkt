@@ -1,0 +1,126 @@
+// Worst case of libraries/memchr find/rfind: haystack "a" * N, needle
+// "a" * (M - 1) + "b" (no match; every offset compares M bytes).
+//
+//   probe N M      prints "find N M elapsed_ms T" and the same for rfind
+
+fn arg_number(i: usize) -> u64
+    uses env
+{
+    let mut digits: [u8; 12] = [0u8; 12];
+    let n: i64 = os_arg(i, &mut digits);
+    if n < 1 || n > 9 {
+        return 0;
+    }
+    let len: usize = n as usize;
+    let mut v: u64 = 0;
+    let mut k: usize = 0;
+    while k < len
+        invariant k <= len && len <= 9 && v < 1000000000
+        decreases len - k
+    {
+        let c: u8 = digits[k];
+        if c < 48 || c > 57 {
+            return 0;
+        }
+        if v >= 100000000 {
+            return 0;
+        }
+        v = v * 10 + ((c - 48) as u64);
+        k = k + 1;
+    }
+    v
+}
+
+fn filled(n: usize, last: u8) -> Vec<u8>
+    uses alloc
+{
+    let mut v: Vec<u8> = vec_new();
+    let ok: bool = vec_try_reserve(&mut v, n);
+    if !ok {
+        return v;
+    }
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n
+        decreases n - i
+    {
+        if v.len() < vec_capacity(&v) {
+            if i + 1 == n {
+                vec_push(&mut v, last);
+            } else {
+                vec_push(&mut v, 97);
+            }
+        }
+        i = i + 1;
+    }
+    v
+}
+
+fn steady() -> u64
+    uses time
+{
+    let t: i64 = os_steady_ms();
+    if t < 0 { 0 } else { t as u64 }
+}
+
+fn show(what: &[u8], n: usize, m: usize, t0: u64, t1: u64, found: bool)
+    uses io
+{
+    print_bytes(&what);
+    print_str(" ");
+    print_uint(n as u64);
+    print_str(" ");
+    print_uint(m as u64);
+    print_str(" elapsed_ms ");
+    if t1 >= t0 { print_uint(t1 - t0); } else { print_uint(0); }
+    if found { print_str(" found"); } else { print_str(" none"); }
+    println();
+}
+
+partial fn main() -> u8
+    uses io, env, alloc, time
+{
+    let n: usize = arg_number(1) as usize;
+    let m: usize = arg_number(2) as usize;
+    if n == 0 || m == 0 {
+        print_str("usage: probe N M");
+        println();
+        return 2;
+    }
+    let data: Vec<u8> = filled(n, 97);
+    let needle: Vec<u8> = filled(m, 98);
+    if data.len() != n || needle.len() != m {
+        print_str("alloc failed");
+        println();
+        return 1;
+    }
+    let mut scratch: Vec<usize> = vec_new();
+    let ok: bool = vec_try_reserve(&mut scratch, m);
+    if !ok {
+        return 1;
+    }
+    let mut i: usize = 0;
+    while i < m
+        invariant i <= m
+        decreases m - i
+    {
+        if scratch.len() < vec_capacity(&scratch) {
+            vec_push(&mut scratch, 0);
+        }
+        i = i + 1;
+    }
+    if scratch.len() < m {
+        return 1;
+    }
+    let t0: u64 = steady();
+    let r: Option<usize> = memchr::find(&data, &needle, &mut scratch);
+    let t1: u64 = steady();
+    let rf: bool = match r { Some(k) => true, None => false };
+    show(b"find", n, m, t0, t1, rf);
+    let t2: u64 = steady();
+    let q: Option<usize> = memchr::rfind(&data, &needle, &mut scratch);
+    let t3: u64 = steady();
+    let qf: bool = match q { Some(k) => true, None => false };
+    show(b"rfind", n, m, t2, t3, qf);
+    0
+}

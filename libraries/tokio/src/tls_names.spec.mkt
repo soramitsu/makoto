@@ -1,0 +1,89 @@
+// Server-name checks of rustls-webpki, applied after the host's TLS handshake
+// (REVIEW/protocols F2).
+//
+// The host runtime (crates/makoto-cgen/src/host_net.c `client_bind`) verifies
+// the chain and calls OpenSSL's `SSL_set1_host` with default flags. Those
+// flags fall back to the subject CN when a certificate has no DNS subject
+// alternative name, and accept partial wildcards such as `f*.example.test`.
+// The Rust services (reqwest with rustls/webpki) do neither. So
+// `socket::TcpStream::tls_client`, after a handshake to a DNS name, reads the
+// leaf certificate (`os_tls_peer_der`) and requires a `dNSName` entry that
+// matches under the rules below: a connection is accepted only when both
+// OpenSSL and these rules accept the name. No code here reads the subject.
+//
+// Rules (rustls-webpki `subject_name/dns_name.rs`: `is_valid_dns_id`,
+// `presented_id_matches_reference_id`, and `verify_dns_names`):
+// - A name is 1 to 253 bytes of labels made of letters, digits, `-` and `_`,
+//   separated by single dots. A label is 1 to 63 bytes and neither starts nor
+//   ends with `-`. The last label is not all digits.
+// - A presented name (a SAN entry) never ends with a dot. A wildcard is
+//   allowed only as the whole first label `*.`, followed by at least two
+//   labels. `*` stands for one or more bytes of the first reference label.
+// - A reference name (the host) has no wildcard and may end with one dot.
+// - Comparison is ASCII case-insensitive.
+// - Only `dNSName` entries of the subject alternative name extension count.
+//   An entry that is not a valid presented name is skipped (as webpki skips
+//   it). No extension, no matching entry, two SAN extensions, or DER that
+//   cannot be walked is a refusal. (webpki stops at the first match; here a
+//   malformed entry after the match still refuses, which is stricter.)
+//
+// IP hosts are not checked here: the host matches them against IP SANs only
+// (`X509_VERIFY_PARAM_set1_ip_asc` never reads the CN), as webpki does.
+// `host_kind` decides which: its IPv4 and IPv6 forms are subsets of what
+// inet_pton accepts, and its DNS form never parses as an address, so the
+// host and this module always agree on the kind.
+
+/// `host_kind`: neither an IP literal nor a valid reference DNS name.
+pub const HOST_INVALID: u8 = 0;
+/// `host_kind`: a DNS name (webpki reference rules).
+pub const HOST_DNS: u8 = 1;
+/// `host_kind`: a dotted-quad IPv4 literal without leading zeros.
+pub const HOST_IPV4: u8 = 2;
+/// `host_kind`: an IPv6 literal without zone or brackets.
+pub const HOST_IPV6: u8 = 3;
+
+/// `leaf_dns_verdict`: a `dNSName` entry matches.
+pub const NAME_OK: i64 = 0;
+/// The certificate has no subject alternative name extension.
+pub const E_NO_SAN: i64 = -1;
+/// No `dNSName` entry matches the reference name.
+pub const E_NAME_MISMATCH: i64 = -2;
+/// The DER could not be walked to the subject alternative names.
+pub const E_CERT_MALFORMED: i64 = -3;
+/// More than one subject alternative name extension.
+pub const E_SAN_DUPLICATE: i64 = -4;
+/// The reference name is not a valid DNS name.
+pub const E_BAD_REFERENCE: i64 = -5;
+
+/// Whether the presented identifier `presented` (a `dNSName` SAN entry)
+/// matches the reference identifier `reference` (the host) under webpki's
+/// rules. A wildcard is only ever the whole first label: a match never comes
+/// from a `*` anywhere else (no partial wildcards).
+pub fn dns_id_matches(presented: &[u8], reference: &[u8]) -> bool
+    ensures result ==> presented.len() > 0 && reference.len() > 0
+    ensures result ==> (presented[0] != 42 ==> forall |j in 0..presented.len()| presented[j] != 42)
+    ensures result ==> (presented[0] == 42 ==> 2 <= presented.len() && presented[1] == 46
+        && forall |j in 2..presented.len()| presented[j] != 42);
+
+example dns_id_matches([42, 46, 97, 46, 98], [120, 46, 97, 46, 98]) == true;
+example dns_id_matches([102, 42, 46, 97, 46, 98], [102, 120, 46, 97, 46, 98]) != true;
+
+/// Which kind of name `host` is (`HOST_*`).
+pub fn host_kind(host: &[u8]) -> u8
+    ensures result <= 3
+    ensures host.len() == 0 ==> result == HOST_INVALID
+    ensures result == HOST_IPV4 ==> 7 <= host.len() && host.len() <= 15
+    ensures result != HOST_INVALID ==> 1 <= host.len() && host.len() <= 253;
+
+example host_kind([49, 46, 50, 46, 51, 46, 52]) == HOST_IPV4;
+example host_kind([49, 46, 50]) != HOST_IPV4;
+
+/// Whether the DER certificate `der` has a subject alternative name extension
+/// with a `dNSName` entry that matches `reference` (`NAME_OK`), or why not.
+pub fn leaf_dns_verdict(der: &[u8], reference: &[u8]) -> i64
+    ensures result == NAME_OK || result == E_NO_SAN || result == E_NAME_MISMATCH
+        || result == E_CERT_MALFORMED || result == E_SAN_DUPLICATE || result == E_BAD_REFERENCE
+    ensures reference.len() == 0 ==> result == E_BAD_REFERENCE;
+
+example leaf_dns_verdict([48, 20, 48, 18, 163, 16, 48, 14, 48, 12, 6, 3, 85, 29, 17, 4, 5, 48, 3, 130, 1, 97], [97]) == NAME_OK;
+example leaf_dns_verdict([48, 0], []) != NAME_OK;

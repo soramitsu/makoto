@@ -1,0 +1,1686 @@
+// Strict http(s) URLs and form encoding: bodies. Contracts are in url.spec.mkt.
+
+/// The scratch buffer of `parse`: the serialization is at most three times the input
+/// (each `'` of the query becomes `%27`) plus the IPv6 text.
+const SCRATCH: usize = 12352;
+
+/// The longest form component `form_decode` reads.
+const MAX_FORM: usize = 4096;
+
+#[derive(Copy)]
+struct V6 {
+    ok: bool,
+    hi: u64,
+    lo: u64,
+}
+
+const NO_V6: V6 = V6 { ok: false, hi: 0, lo: 0 };
+
+/// A parsed host: `t[hs..he]` is its text in the input (inside the brackets for IPv6),
+/// `after` the first index after it.
+#[derive(Copy)]
+struct Host {
+    ok: bool,
+    error: Error,
+    kind: u8,
+    hs: usize,
+    he: usize,
+    after: usize,
+    v4: u32,
+    hi: u64,
+    lo: u64,
+}
+
+fn host_fail(e: Error) -> Host
+    ensures !result.ok
+{
+    Host { ok: false, error: e, kind: 0, hs: 0, he: 0, after: 0, v4: 0, hi: 0, lo: 0 }
+}
+
+fn fail_url(e: Error) -> Url
+    ensures !result.ok && result.len == 0 && result.path_start == 0
+{
+    Url {
+        ok: false, error: e, scheme: 0, host_kind: 0, host_start: 0, host_end: 0, port: 0,
+        has_port: false, path_start: 0, path_end: 0, has_query: false, query_end: 0, has_fragment: false,
+        len: 0, v4: 0, v6_hi: 0, v6_lo: 0,
+    }
+}
+
+fn is_digit(b: u8) -> bool
+    ensures result == (b >= 48 && b <= 57)
+{
+    b >= 48 && b <= 57
+}
+
+fn is_alpha(b: u8) -> bool
+    ensures result == ((b >= 65 && b <= 90) || (b >= 97 && b <= 122))
+{
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+fn is_alnum(b: u8) -> bool
+    ensures result == ((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122))
+{
+    is_digit(b) || is_alpha(b)
+}
+
+/// The value of a hexadecimal digit, 16 for any other byte.
+fn hexv(b: u8) -> u64
+    ensures result <= 16
+{
+    if b >= 48 && b <= 57 {
+        return (b - 48) as u64;
+    }
+    if b >= 97 && b <= 102 {
+        return (b - 87) as u64;
+    }
+    if b >= 65 && b <= 70 {
+        return (b - 55) as u64;
+    }
+    16
+}
+
+fn lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 {
+        return b + 32;
+    }
+    b
+}
+
+/// A URL code point of the WHATWG URL Standard below 128.
+fn url_cp(b: u8) -> bool {
+    is_alnum(b) || b == 33 || b == 36 || (b >= 38 && b <= 47) || b == 58 || b == 59 || b == 61 || b == 63
+        || b == 64 || b == 95 || b == 126
+}
+
+fn hex_upper(d: u64) -> u8
+    requires d <= 15
+{
+    if d < 10 {
+        return (d + 48) as u8;
+    }
+    (d + 55) as u8
+}
+
+/// The layout check of `shape`, run on every URL before it is returned.
+fn layout_ok(u: Url) -> bool
+    ensures result == shape(u)
+{
+    u.scheme >= 1 && u.scheme <= 2 && u.host_start == (u.scheme as usize) + 6
+        && u.host_kind >= 1 && u.host_kind <= 3
+        && u.host_start < u.host_end && u.host_end <= u.path_start && u.path_start < u.path_end
+        && u.path_end <= u.query_end && u.query_end <= u.len
+}
+
+/// The flag check of `flags`.
+fn flags_ok(u: Url) -> bool
+    ensures result == flags(u)
+{
+    u.has_query == (u.path_end < u.query_end) && u.has_fragment == (u.query_end < u.len)
+        && u.has_port == (u.host_end < u.path_start)
+}
+
+// ---------------------------------------------------------------------------------------
+// Scanning the input
+// ---------------------------------------------------------------------------------------
+
+/// Every byte is printable ASCII other than `\`.
+fn chars_ok(t: &[u8]) -> bool {
+    let mut i: usize = 0;
+    while i < t.len()
+        invariant i <= t.len()
+        decreases t.len() - i
+    {
+        if t[i] < 33 || t[i] > 126 || t[i] == 92 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// 7 for `http://`, 8 for `https://` (scheme letters in any case), 0 otherwise.
+fn scheme_len(t: &[u8]) -> usize
+    ensures result == 0 || (result == 7 && t.len() >= 7) || (result == 8 && t.len() >= 8)
+{
+    if t.len() < 7 {
+        return 0;
+    }
+    if lower_byte(t[0]) != 104 || lower_byte(t[1]) != 116 || lower_byte(t[2]) != 116 || lower_byte(t[3]) != 112 {
+        return 0;
+    }
+    if t[4] == 58 && t[5] == 47 && t[6] == 47 {
+        return 7;
+    }
+    if t.len() >= 8 && lower_byte(t[4]) == 115 && t[5] == 58 && t[6] == 47 && t[7] == 47 {
+        return 8;
+    }
+    0
+}
+
+/// The first index at or after `i` holding one of `a`, `b`, `c`, or `t.len()`.
+fn find3(t: &[u8], i: usize, a: u8, b: u8, c: u8) -> usize
+    requires i <= t.len()
+    ensures i <= result && result <= t.len()
+{
+    let mut j: usize = i;
+    while j < t.len()
+        invariant i <= j && j <= t.len()
+        decreases t.len() - j
+    {
+        if t[j] == a || t[j] == b || t[j] == c {
+            return j;
+        }
+        j += 1;
+    }
+    t.len()
+}
+
+/// The first index in `t[i..e]` holding `x`, or `e`.
+fn find_in(t: &[u8], i: usize, e: usize, x: u8) -> usize
+    requires i <= e && e <= t.len()
+    ensures i <= result && result <= e
+{
+    let mut j: usize = i;
+    while j < e
+        invariant i <= j && j <= e
+        decreases e - j
+    {
+        if t[j] == x {
+            return j;
+        }
+        j += 1;
+    }
+    e
+}
+
+// ---------------------------------------------------------------------------------------
+// Hosts
+// ---------------------------------------------------------------------------------------
+
+/// url's `parse_ipv6addr` (the WHATWG IPv6 parser) on `t[s..e]`.
+fn parse_v6(t: &[u8], s: usize, e: usize) -> V6
+    requires s <= e && e <= t.len()
+{
+    if e - s < 2 {
+        return NO_V6;
+    }
+    let mut pieces: [u64; 8] = [0; 8];
+    let mut pp: usize = 0;
+    let mut cp: usize = 0;
+    let mut compress: bool = false;
+    let mut i: usize = s;
+    let mut v4: bool = false;
+    let mut v4_at: usize = s;
+    if t[s] == 58 {
+        if t[s + 1] != 58 {
+            return NO_V6;
+        }
+        i = s + 2;
+        pp = 1;
+        cp = 1;
+        compress = true;
+    }
+    while i < e
+        invariant s <= i && i <= e && pp <= 8 && cp <= pp && s <= v4_at && v4_at <= e
+        decreases e - i
+    {
+        if pp == 8 {
+            return NO_V6;
+        }
+        if t[i] == 58 {
+            if compress {
+                return NO_V6;
+            }
+            i += 1;
+            pp += 1;
+            cp = pp;
+            compress = true;
+            continue;
+        }
+        let start: usize = i;
+        let mut value: u64 = 0;
+        let mut k: usize = 0;
+        while k < 4 && i < e
+            invariant start <= i && i <= e && k <= 4 && i == start + k && value <= 65535
+            decreases 4 - k
+        {
+            let d: u64 = hexv(t[i]);
+            if d == 16 {
+                break;
+            }
+            value = (value % 4096) * 16 + d;
+            i += 1;
+            k += 1;
+        }
+        if i < e {
+            if t[i] == 46 {
+                if i == start {
+                    return NO_V6;
+                }
+                if pp > 6 {
+                    return NO_V6;
+                }
+                v4 = true;
+                v4_at = start;
+                break;
+            } else if t[i] == 58 {
+                i += 1;
+                if i == e {
+                    return NO_V6;
+                }
+            } else {
+                return NO_V6;
+            }
+        }
+        pieces[pp] = value;
+        pp += 1;
+    }
+    if v4 {
+        let mut j: usize = v4_at;
+        let mut seen: usize = 0;
+        while j < e
+            invariant v4_at <= j && j <= e && seen <= 4 && pp <= 8 && cp <= pp
+            decreases e - j
+        {
+            if seen > 0 {
+                if seen < 4 && t[j] == 46 {
+                    j += 1;
+                } else {
+                    return NO_V6;
+                }
+            }
+            if seen == 4 {
+                return NO_V6;
+            }
+            let j0: usize = j;
+            let mut piece: u64 = 0;
+            while j < e
+                invariant j0 <= j && j <= e && piece <= 255
+                decreases e - j
+            {
+                if !is_digit(t[j]) {
+                    break;
+                }
+                if j > j0 && piece == 0 {
+                    return NO_V6;
+                }
+                piece = piece * 10 + (t[j] - 48) as u64;
+                if piece > 255 {
+                    return NO_V6;
+                }
+                j += 1;
+            }
+            if j == j0 {
+                return NO_V6;
+            }
+            if pp >= 8 {
+                return NO_V6;
+            }
+            pieces[pp] = (pieces[pp] % 256) * 256 + piece;
+            seen += 1;
+            if seen == 2 || seen == 4 {
+                pp += 1;
+            }
+        }
+        if seen != 4 {
+            return NO_V6;
+        }
+    }
+    if !compress && pp != 8 {
+        return NO_V6;
+    }
+    let n0: usize = pp - cp;
+    let p0: u64 = final_piece(&pieces, compress, cp, n0, 0) % 65536;
+    let p1: u64 = final_piece(&pieces, compress, cp, n0, 1) % 65536;
+    let p2: u64 = final_piece(&pieces, compress, cp, n0, 2) % 65536;
+    let p3: u64 = final_piece(&pieces, compress, cp, n0, 3) % 65536;
+    let p4: u64 = final_piece(&pieces, compress, cp, n0, 4) % 65536;
+    let p5: u64 = final_piece(&pieces, compress, cp, n0, 5) % 65536;
+    let p6: u64 = final_piece(&pieces, compress, cp, n0, 6) % 65536;
+    let p7: u64 = final_piece(&pieces, compress, cp, n0, 7) % 65536;
+    V6 {
+        ok: true,
+        hi: p0 * 281474976710656 + p1 * 4294967296 + p2 * 65536 + p3,
+        lo: p4 * 281474976710656 + p5 * 4294967296 + p6 * 65536 + p7,
+    }
+}
+
+/// Piece `k` after url's compression swap: the pieces from `cp` move to the end.
+fn final_piece(pieces: &[u64; 8], compress: bool, cp: usize, n0: usize, k: usize) -> u64
+    requires k < 8 && cp <= 8 && n0 <= 8 - cp
+{
+    if !compress || k < cp {
+        return pieces[k];
+    }
+    if k + n0 >= 8 {
+        return pieces[cp + k + n0 - 8];
+    }
+    0
+}
+
+/// A canonical decimal octet `t[s..e]`: 1 to 3 digits, no leading zero, at most 255;
+/// 256 otherwise.
+fn octet(t: &[u8], s: usize, e: usize) -> u64
+    requires s <= e && e <= t.len()
+    ensures result <= 256
+{
+    let n: usize = e - s;
+    if n < 1 || n > 3 {
+        return 256;
+    }
+    if n > 1 && t[s] == 48 {
+        return 256;
+    }
+    let mut v: u64 = 0;
+    let mut i: usize = s;
+    while i < e
+        invariant s <= i && i <= e && v <= 255
+        decreases e - i
+    {
+        if !is_digit(t[i]) {
+            return 256;
+        }
+        v = v * 10 + (t[i] - 48) as u64;
+        if v > 255 {
+            return 256;
+        }
+        i += 1;
+    }
+    v
+}
+
+/// The host `t[s..e]` as four canonical decimal octets, or 4294967296.
+fn ipv4_host(t: &[u8], s: usize, e: usize) -> u64
+    requires s <= e && e <= t.len()
+    ensures result <= 4294967296
+{
+    let d1: usize = find_in(&t, s, e, 46);
+    if d1 == e {
+        return 4294967296;
+    }
+    let d2: usize = find_in(&t, d1 + 1, e, 46);
+    if d2 == e {
+        return 4294967296;
+    }
+    let d3: usize = find_in(&t, d2 + 1, e, 46);
+    if d3 == e {
+        return 4294967296;
+    }
+    if find_in(&t, d3 + 1, e, 46) != e {
+        return 4294967296;
+    }
+    let a: u64 = octet(&t, s, d1);
+    let b: u64 = octet(&t, d1 + 1, d2);
+    let c: u64 = octet(&t, d2 + 1, d3);
+    let d: u64 = octet(&t, d3 + 1, e);
+    if a > 255 || b > 255 || c > 255 || d > 255 {
+        return 4294967296;
+    }
+    a * 16777216 + b * 65536 + c * 256 + d
+}
+
+/// The last label of `t[s..e]` "ends in a number" (WHATWG): all digits, or `0x`/`0X`
+/// followed by hexadecimal digits only.
+fn ends_in_number(t: &[u8], s: usize, e: usize) -> bool
+    requires s < e && e <= t.len()
+{
+    let mut l: usize = e;
+    while l > s
+        invariant s <= l && l <= e
+        decreases l
+    {
+        if t[l - 1] == 46 {
+            break;
+        }
+        l -= 1;
+    }
+    if l == e {
+        return false;
+    }
+    let mut digits: bool = true;
+    let mut i: usize = l;
+    while i < e
+        invariant l <= i && i <= e
+        decreases e - i
+    {
+        if !is_digit(t[i]) {
+            digits = false;
+        }
+        i += 1;
+    }
+    if digits {
+        return true;
+    }
+    if e - l >= 2 && t[l] == 48 && (t[l + 1] == 120 || t[l + 1] == 88) {
+        let mut j: usize = l + 2;
+        while j < e
+            invariant l + 2 <= j && j <= e
+            decreases e - j
+        {
+            if hexv(t[j]) == 16 {
+                return false;
+            }
+            j += 1;
+        }
+        return true;
+    }
+    false
+}
+
+/// A domain under the strict profile: letters, digits, `-`, `_`, labels of 1 to 63
+/// bytes separated by single dots, at most 253 bytes, no `xn--` label.
+fn domain_ok(t: &[u8], s: usize, e: usize) -> bool
+    requires s <= e && e <= t.len()
+{
+    if e <= s || e - s > 253 {
+        return false;
+    }
+    let mut label: usize = s;
+    let mut i: usize = s;
+    while i < e
+        invariant s <= label && label <= i && i <= e
+        decreases e - i
+    {
+        let c: u8 = t[i];
+        if c == 46 {
+            if i == label || i - label > 63 {
+                return false;
+            }
+            if xn_label(&t, label, i) {
+                return false;
+            }
+            label = i + 1;
+        } else if !is_alnum(c) && c != 45 && c != 95 {
+            return false;
+        }
+        i += 1;
+    }
+    if e == label || e - label > 63 {
+        return false;
+    }
+    !xn_label(&t, label, e)
+}
+
+/// The label `t[s..e]` starts with `xn--` (any case).
+fn xn_label(t: &[u8], s: usize, e: usize) -> bool
+    requires s <= e && e <= t.len()
+{
+    e - s >= 4 && lower_byte(t[s]) == 120 && lower_byte(t[s + 1]) == 110 && t[s + 2] == 45 && t[s + 3] == 45
+}
+
+/// The host of the authority `t[i..a]`.
+fn host_of(t: &[u8], i: usize, a: usize) -> Host
+    requires i <= a && a <= t.len()
+    ensures result.ok ==> i <= result.hs && result.hs < result.he && result.he <= result.after && result.after <= a
+    ensures result.ok ==> result.kind == 1 || result.kind == 2 || result.kind == 3
+{
+    if i >= a {
+        return host_fail(Error::Host);
+    }
+    if t[i] == 91 {
+        let c: usize = find_in(&t, i + 1, a, 93);
+        if c == a {
+            return host_fail(Error::Ipv6);
+        }
+        let v: V6 = parse_v6(&t, i + 1, c);
+        if !v.ok || c <= i + 1 {
+            return host_fail(Error::Ipv6);
+        }
+        let after: usize = c + 1;
+        if after < a && t[after] != 58 {
+            return host_fail(Error::Ipv6);
+        }
+        return Host { ok: true, error: Error::NoError, kind: 3, hs: i + 1, he: c, after: after, v4: 0, hi: v.hi, lo: v.lo };
+    }
+    let he: usize = find_in(&t, i, a, 58);
+    if he == i || !domain_ok(&t, i, he) {
+        return host_fail(Error::Host);
+    }
+    if ends_in_number(&t, i, he) {
+        let v: u64 = ipv4_host(&t, i, he);
+        if v > 4294967295 {
+            return host_fail(Error::Ipv4);
+        }
+        return Host { ok: true, error: Error::NoError, kind: 2, hs: i, he: he, after: he, v4: v as u32, hi: 0, lo: 0 };
+    }
+    Host { ok: true, error: Error::NoError, kind: 1, hs: i, he: he, after: he, v4: 0, hi: 0, lo: 0 }
+}
+
+/// The port `t[s..e]`: 1 to 5 digits, no leading zero (other than `0` itself), at most
+/// 65535; 65536 otherwise.
+fn port_of(t: &[u8], s: usize, e: usize) -> u64
+    requires s <= e && e <= t.len()
+    ensures result <= 65536
+{
+    let n: usize = e - s;
+    if n < 1 || n > 5 {
+        return 65536;
+    }
+    if n > 1 && t[s] == 48 {
+        return 65536;
+    }
+    let mut v: u64 = 0;
+    let mut i: usize = s;
+    while i < e
+        invariant s <= i && i <= e && v <= 65535
+        decreases e - i
+    {
+        if !is_digit(t[i]) {
+            return 65536;
+        }
+        v = v * 10 + (t[i] - 48) as u64;
+        if v > 65535 {
+            return 65536;
+        }
+        i += 1;
+    }
+    v
+}
+
+// ---------------------------------------------------------------------------------------
+// Path, query, fragment
+// ---------------------------------------------------------------------------------------
+
+/// `t[i]` is `%` followed by two hexadecimal digits before `e`.
+fn escape_at(t: &[u8], i: usize, e: usize) -> bool
+    requires i < e && e <= t.len()
+{
+    e - i >= 3 && hexv(t[i + 1]) < 16 && hexv(t[i + 2]) < 16
+}
+
+/// Every byte of `t[s..e]` is a URL code point or starts a valid `%` escape; `?` and
+/// `#` are refused when `no_q` / always respectively.
+fn component_ok(t: &[u8], s: usize, e: usize, no_q: bool) -> bool
+    requires s <= e && e <= t.len()
+{
+    let mut i: usize = s;
+    while i < e
+        invariant s <= i && i <= e
+        decreases e - i
+    {
+        let c: u8 = t[i];
+        if c == 37 {
+            if !escape_at(&t, i, e) {
+                return false;
+            }
+        } else if !url_cp(c) {
+            return false;
+        } else if no_q && c == 63 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// `t[s..e]` is `.` or `..`, or one of their `%2e` spellings (url's dot segments).
+fn dot_segment(t: &[u8], s: usize, e: usize) -> bool
+    requires s <= e && e <= t.len()
+{
+    let n: usize = e - s;
+    if n == 1 {
+        return t[s] == 46;
+    }
+    if n == 2 {
+        return t[s] == 46 && t[s + 1] == 46;
+    }
+    if n == 3 {
+        return pct2e(&t, s);
+    }
+    if n == 4 {
+        return (t[s] == 46 && pct2e(&t, s + 1)) || (pct2e(&t, s) && t[s + 3] == 46);
+    }
+    if n == 6 {
+        return pct2e(&t, s) && pct2e(&t, s + 3);
+    }
+    false
+}
+
+/// `t[i..i + 3]` is `%2e` or `%2E`.
+fn pct2e(t: &[u8], i: usize) -> bool
+    requires i <= t.len() && 3 <= t.len() - i
+{
+    t[i] == 37 && t[i + 1] == 50 && (t[i + 2] == 101 || t[i + 2] == 69)
+}
+
+/// A path `t[s..e]` starting with `/` that WHATWG parsing leaves as it is.
+fn path_ok(t: &[u8], s: usize, e: usize, no_q: bool) -> bool
+    requires s <= e && e <= t.len()
+{
+    if s >= e || t[s] != 47 {
+        return false;
+    }
+    if !component_ok(&t, s, e, no_q) {
+        return false;
+    }
+    let mut seg: usize = s + 1;
+    let mut i: usize = s + 1;
+    while i < e
+        invariant s + 1 <= seg && seg <= i && i <= e
+        decreases e - i
+    {
+        if t[i] == 47 {
+            if dot_segment(&t, seg, i) {
+                return false;
+            }
+            seg = i + 1;
+        }
+        i += 1;
+    }
+    !dot_segment(&t, seg, e)
+}
+
+// ---------------------------------------------------------------------------------------
+// Writing (cursor `p`, never past `lim`)
+// ---------------------------------------------------------------------------------------
+
+fn put(s: &mut [u8], p: usize, lim: usize, x: u8) -> usize
+    requires p <= lim && lim <= s.len()
+    ensures p <= result && result <= lim && result <= p + 1
+    ensures forall |i in 0..p| s[i] == old(s)[i]
+    ensures forall |i in lim..s.len()| s[i] == old(s)[i]
+{
+    if p < lim {
+        s[p] = x;
+        return p + 1;
+    }
+    p
+}
+
+/// `%XX` of `b`.
+fn put_pct(s: &mut [u8], p: usize, lim: usize, b: u8) -> usize
+    requires p <= lim && lim <= s.len()
+    ensures p <= result && result <= lim
+    ensures forall |i in 0..p| s[i] == old(s)[i]
+    ensures forall |i in lim..s.len()| s[i] == old(s)[i]
+{
+    let mut q: usize = put(&mut s, p, lim, 37);
+    q = put(&mut s, q, lim, hex_upper((b / 16) as u64));
+    q = put(&mut s, q, lim, hex_upper((b % 16) as u64));
+    q
+}
+
+/// Copies `t[a..b]`, lowercased when `lower`, with `'` written `%27` when `q27`.
+fn put_copy(s: &mut [u8], p: usize, lim: usize, t: &[u8], a: usize, b: usize, lower: bool, q27: bool) -> usize
+    requires p <= lim && lim <= s.len() && a <= b && b <= t.len()
+    ensures p <= result && result <= lim
+    ensures forall |i in 0..p| s[i] == old(s)[i]
+    ensures forall |i in lim..s.len()| s[i] == old(s)[i]
+{
+    let mut q: usize = p;
+    let mut i: usize = a;
+    while i < b
+        invariant a <= i && i <= b && p <= q && q <= lim
+        invariant forall |j in 0..p| s[j] == old(s)[j]
+        invariant forall |j in lim..s.len()| s[j] == old(s)[j]
+        decreases b - i
+    {
+        let c: u8 = t[i];
+        if q27 && c == 39 {
+            q = put_pct(&mut s, q, lim, 39);
+        } else if lower {
+            q = put(&mut s, q, lim, lower_byte(c));
+        } else {
+            q = put(&mut s, q, lim, c);
+        }
+        i += 1;
+    }
+    q
+}
+
+fn put_port(s: &mut [u8], p: usize, lim: usize, v: u64) -> usize
+    requires p <= lim && lim <= s.len() && v <= 65535
+    ensures p <= result && result <= lim
+{
+    let mut q: usize = p;
+    if v >= 10000 {
+        q = put(&mut s, q, lim, (v / 10000 + 48) as u8);
+    }
+    if v >= 1000 {
+        q = put(&mut s, q, lim, ((v / 1000) % 10 + 48) as u8);
+    }
+    if v >= 100 {
+        q = put(&mut s, q, lim, ((v / 100) % 10 + 48) as u8);
+    }
+    if v >= 10 {
+        q = put(&mut s, q, lim, ((v / 10) % 10 + 48) as u8);
+    }
+    put(&mut s, q, lim, (v % 10 + 48) as u8)
+}
+
+fn put_hex(s: &mut [u8], p: usize, lim: usize, g: u64) -> usize
+    requires p <= lim && lim <= s.len() && g <= 65535
+    ensures p <= result && result <= lim
+{
+    let mut q: usize = p;
+    if g >= 4096 {
+        q = put(&mut s, q, lim, hex_lower(g / 4096));
+    }
+    if g >= 256 {
+        q = put(&mut s, q, lim, hex_lower((g / 256) % 16));
+    }
+    if g >= 16 {
+        q = put(&mut s, q, lim, hex_lower((g / 16) % 16));
+    }
+    put(&mut s, q, lim, hex_lower(g % 16))
+}
+
+fn hex_lower(d: u64) -> u8
+    requires d <= 15
+{
+    if d < 10 {
+        return (d + 48) as u8;
+    }
+    (d + 87) as u8
+}
+
+/// Group `k` of an IPv6 address.
+fn group_of(hi: u64, lo: u64, k: usize) -> u64
+    requires k < 8
+    ensures result <= 65535
+{
+    let mut w: u64 = lo;
+    if k < 4 {
+        w = hi;
+    }
+    let j: usize = k % 4;
+    if j == 0 {
+        return w / 281474976710656;
+    }
+    if j == 1 {
+        return (w / 4294967296) % 65536;
+    }
+    if j == 2 {
+        return (w / 65536) % 65536;
+    }
+    w % 65536
+}
+
+/// The WHATWG IPv6 serializer: lowercase hexadecimal groups, the first longest run of
+/// two or more zero groups written `::`, no dotted IPv4 form.
+fn put_v6(s: &mut [u8], p: usize, lim: usize, hi: u64, lo: u64) -> usize
+    requires p <= lim && lim <= s.len()
+    ensures p <= result && result <= lim
+{
+    let mut zs: usize = 0;
+    let mut zl: usize = 0;
+    let mut cs: usize = 0;
+    let mut cl: usize = 0;
+    let mut k: usize = 0;
+    while k < 8
+        invariant k <= 8 && cl <= k && cs <= k && zl <= k && zs + zl <= k && cs + cl <= k
+        decreases 8 - k
+    {
+        if group_of(hi, lo, k) == 0 {
+            if cl == 0 {
+                cs = k;
+            }
+            cl += 1;
+            if cl > zl {
+                zs = cs;
+                zl = cl;
+            }
+        } else {
+            cl = 0;
+        }
+        k += 1;
+    }
+    let mut q: usize = p;
+    if zl < 2 {
+        zs = 8;
+        zl = 0;
+    }
+    let mut a: usize = 0;
+    while a < 8
+        invariant a <= 8 && p <= q && q <= lim
+        decreases 8 - a
+    {
+        if a == zs {
+            q = put(&mut s, q, lim, 58);
+            if a == 0 {
+                q = put(&mut s, q, lim, 58);
+            }
+            if zs + zl >= 8 {
+                break;
+            }
+            a = zs + zl;
+        }
+        q = put_hex(&mut s, q, lim, group_of(hi, lo, a));
+        if a < 7 {
+            q = put(&mut s, q, lim, 58);
+        }
+        a += 1;
+    }
+    q
+}
+
+// ---------------------------------------------------------------------------------------
+// Parsing
+// ---------------------------------------------------------------------------------------
+
+/// The number of decimal digits of a port.
+fn dec_len(v: u64) -> usize
+    requires v <= 65535
+    ensures result >= 1 && result <= 5
+{
+    if v >= 10000 {
+        return 5;
+    }
+    if v >= 1000 {
+        return 4;
+    }
+    if v >= 100 {
+        return 3;
+    }
+    if v >= 10 {
+        return 2;
+    }
+    1
+}
+
+/// The length of `t[s..e]` with every `'` written `%27`.
+fn q27_len(t: &[u8], s: usize, e: usize) -> usize
+    requires s <= e && e <= t.len() && e - s <= MAX_INPUT
+    ensures result >= e - s && result <= 3 * (e - s)
+{
+    let mut n: usize = 0;
+    let mut i: usize = s;
+    while i < e
+        invariant s <= i && i <= e && e - s <= MAX_INPUT && n >= i - s && n <= 3 * (i - s)
+        decreases e - i
+    {
+        if t[i] == 39 {
+            n += 3;
+        } else {
+            n += 1;
+        }
+        i += 1;
+    }
+    n
+}
+
+/// Writes the serialization of a validated URL into `s[0..lim]`: the scheme (`k` is 7
+/// or 8), the host `h`, the port, the path `t[a..pe]` (`/` when empty), the query
+/// `t[pe + 1..qe]` and the fragment `t[qe + 1..]`.
+fn render(t: &[u8], s: &mut [u8], lim: usize, k: usize, h: Host, has_port: bool, port: u16, a: usize, pe: usize,
+          has_query: bool, qe: usize, has_fragment: bool)
+    requires lim <= s.len() && a <= pe && pe <= qe && qe <= t.len() && h.hs <= h.he && h.he <= t.len()
+    requires has_query ==> pe < qe
+    requires has_fragment ==> qe < t.len()
+{
+    let mut p: usize = put(&mut s, 0, lim, 104);
+    p = put(&mut s, p, lim, 116);
+    p = put(&mut s, p, lim, 116);
+    p = put(&mut s, p, lim, 112);
+    if k == 8 {
+        p = put(&mut s, p, lim, 115);
+    }
+    p = put(&mut s, p, lim, 58);
+    p = put(&mut s, p, lim, 47);
+    p = put(&mut s, p, lim, 47);
+    if h.kind == 3 {
+        p = put(&mut s, p, lim, 91);
+        p = put_v6(&mut s, p, lim, h.hi, h.lo);
+        p = put(&mut s, p, lim, 93);
+    } else {
+        p = put_copy(&mut s, p, lim, &t, h.hs, h.he, true, false);
+    }
+    if has_port {
+        p = put(&mut s, p, lim, 58);
+        p = put_port(&mut s, p, lim, port as u64);
+    }
+    if a < pe {
+        p = put_copy(&mut s, p, lim, &t, a, pe, false, false);
+    } else {
+        p = put(&mut s, p, lim, 47);
+    }
+    if has_query {
+        p = put(&mut s, p, lim, 63);
+        p = put_copy(&mut s, p, lim, &t, pe + 1, qe, false, true);
+    }
+    if has_fragment {
+        p = put(&mut s, p, lim, 35);
+        p = put_copy(&mut s, p, lim, &t, qe + 1, t.len(), false, false);
+    }
+}
+
+fn parse_into(t: &[u8], s: &mut [u8]) -> Url
+    ensures result.ok ==> shape(result) && result.len <= s.len()
+    ensures result.ok ==> flags(result)
+    ensures !result.ok ==> result.len == 0 && result.path_start == 0
+    ensures t.len() < 8 ==> !result.ok
+{
+    let n: usize = t.len();
+    if n > MAX_INPUT {
+        return fail_url(Error::TooLong);
+    }
+    if !chars_ok(&t) {
+        return fail_url(Error::Character);
+    }
+    let k: usize = scheme_len(&t);
+    if k == 0 || n < 8 {
+        return fail_url(Error::Scheme);
+    }
+    let a: usize = find3(&t, k, 47, 63, 35);
+    if find_in(&t, k, a, 64) != a {
+        return fail_url(Error::Credentials);
+    }
+    let h: Host = host_of(&t, k, a);
+    if !h.ok {
+        return fail_url(h.error);
+    }
+    let mut port: u16 = 0;
+    let mut has_port: bool = false;
+    if h.after < a {
+        let v: u64 = port_of(&t, h.after + 1, a);
+        if v > 65535 {
+            return fail_url(Error::Port);
+        }
+        if !((k == 7 && v == 80) || (k == 8 && v == 443)) {
+            has_port = true;
+            port = v as u16;
+        }
+    }
+    let pe: usize = find3(&t, a, 63, 35, 35);
+    if a < pe && !path_ok(&t, a, pe, false) {
+        return fail_url(Error::Path);
+    }
+    let mut qe: usize = pe;
+    let mut has_query: bool = false;
+    if pe < n && t[pe] == 63 {
+        qe = find_in(&t, pe + 1, n, 35);
+        if !component_ok(&t, pe + 1, qe, false) {
+            return fail_url(Error::Query);
+        }
+        has_query = true;
+    }
+    let mut has_fragment: bool = false;
+    if qe < n {
+        if !component_ok(&t, qe + 1, n, false) {
+            return fail_url(Error::Fragment);
+        }
+        has_fragment = true;
+    }
+    let mut host_len: usize = h.he - h.hs;
+    if h.kind == 3 {
+        let mut tmp: [u8; 48] = [0; 48];
+        let v6_len: usize = put_v6(&mut tmp, 0, 48, h.hi, h.lo);
+        host_len = v6_len + 2;
+    }
+    let hs: usize = k;
+    let he: usize = hs + host_len;
+    let mut ps: usize = he;
+    if has_port {
+        ps = he + 1 + dec_len(port as u64);
+    }
+    let mut path_len: usize = 1;
+    if a < pe {
+        path_len = pe - a;
+    }
+    let ppe: usize = ps + path_len;
+    let mut pqe: usize = ppe;
+    if has_query {
+        pqe = ppe + 1 + q27_len(&t, pe + 1, qe);
+    }
+    let mut len: usize = pqe;
+    if has_fragment {
+        len = pqe + (n - qe);
+    }
+    if len > s.len() {
+        return fail_url(Error::Buffer);
+    }
+    let mut scheme: u8 = 1;
+    if k == 8 {
+        scheme = 2;
+    }
+    let u: Url = Url {
+        ok: true, error: Error::NoError, scheme: scheme, host_kind: h.kind, host_start: hs, host_end: he,
+        port: port, has_port: has_port, path_start: ps, path_end: ppe, has_query: has_query,
+        query_end: pqe, has_fragment: has_fragment, len: len, v4: h.v4, v6_hi: h.hi, v6_lo: h.lo,
+    };
+    if !layout_ok(u) || !flags_ok(u) {
+        return fail_url(Error::Buffer);
+    }
+    render(&t, &mut s, len, k, h, has_port, port, a, pe, has_query, qe, has_fragment);
+    u
+}
+
+/// Copies `src[0..n]` to `dst[0..n]`.
+fn copy_prefix(src: &[u8], dst: &mut [u8], n: usize)
+    requires n <= src.len() && n <= dst.len()
+    ensures forall |i in 0..n| dst[i] == src[i]
+    ensures forall |i in n..dst.len()| dst[i] == old(dst)[i]
+{
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n <= dst.len() && n <= src.len()
+        invariant forall |j in 0..i| dst[j] == src[j]
+        invariant forall |j in n..dst.len()| dst[j] == old(dst)[j]
+        decreases n - i
+    {
+        dst[i] = src[i];
+        i += 1;
+    }
+}
+
+pub fn parse(input: &[u8], out: &mut [u8]) -> Url {
+    let mut scratch: [u8; SCRATCH] = [0; SCRATCH];
+    let u: Url = parse_into(&input, &mut scratch);
+    if !u.ok {
+        return u;
+    }
+    if u.len > out.len() {
+        return fail_url(Error::Buffer);
+    }
+    copy_prefix(&scratch, &mut out, u.len);
+    u
+}
+
+pub fn valid(u: Url, capacity: usize) -> bool {
+    u.ok && layout_ok(u) && u.len <= capacity
+}
+
+pub fn port_or_default(u: Url) -> u16 {
+    if u.has_port {
+        return u.port;
+    }
+    if u.scheme == 1 {
+        return 80;
+    }
+    if u.scheme == 2 {
+        return 443;
+    }
+    0
+}
+
+pub fn same_origin(a: Url, sa: &[u8], b: Url, sb: &[u8]) -> bool {
+    if a.path_start != b.path_start || a.path_start > sa.len() || b.path_start > sb.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.path_start
+        invariant i <= a.path_start && a.path_start <= sa.len() && a.path_start <= sb.len()
+        invariant forall |j in 0..i| sa[j] == sb[j]
+        decreases a.path_start - i
+    {
+        if sa[i] != sb[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub fn is_loopback(u: Url) -> bool {
+    (u.host_kind == 2 && u.v4 / 16777216 == 127) || (u.host_kind == 3 && u.v6_hi == 0 && u.v6_lo == 1)
+}
+
+// ---------------------------------------------------------------------------------------
+// Moving the tail of a serialization
+// ---------------------------------------------------------------------------------------
+
+/// Moves `s[a..b]` to `s[a + d..b + d]`.
+fn move_right(s: &mut [u8], a: usize, b: usize, d: usize)
+    requires a <= b && b <= s.len() && d <= s.len() - b
+    ensures forall |i in 0..a + d| s[i] == old(s)[i]
+    ensures forall |i in b + d..s.len()| s[i] == old(s)[i]
+{
+    let mut j: usize = b;
+    while j > a
+        invariant a <= j && j <= b
+        invariant forall |i in 0..a + d| s[i] == old(s)[i]
+        invariant forall |i in b + d..s.len()| s[i] == old(s)[i]
+        decreases j
+    {
+        s[j - 1 + d] = s[j - 1];
+        j -= 1;
+    }
+}
+
+/// Moves `s[a..b]` to `s[a - d..b - d]`.
+fn move_left(s: &mut [u8], a: usize, b: usize, d: usize)
+    requires d <= a && a <= b && b <= s.len()
+    ensures forall |i in 0..a - d| s[i] == old(s)[i]
+    ensures forall |i in b..s.len()| s[i] == old(s)[i]
+{
+    let mut j: usize = a;
+    while j < b
+        invariant a <= j && j <= b
+        invariant forall |i in 0..a - d| s[i] == old(s)[i]
+        invariant forall |i in b..s.len()| s[i] == old(s)[i]
+        decreases b - j
+    {
+        s[j - d] = s[j];
+        j += 1;
+    }
+}
+
+/// Replaces `s[from..to]` (inside `s[0..len]`) by a gap of `ins` bytes; the caller then
+/// fills it. The new length is `len - (to - from) + ins`, checked against `s.len()`.
+fn open_gap(s: &mut [u8], from: usize, to: usize, len: usize, ins: usize)
+    requires from <= to && to <= len && len <= s.len() && ins <= s.len() - (len - (to - from))
+    ensures forall |i in 0..from| s[i] == old(s)[i]
+    ensures ins >= to - from ==> forall |i in len - (to - from) + ins..s.len()| s[i] == old(s)[i]
+    ensures ins < to - from ==> forall |i in len..s.len()| s[i] == old(s)[i]
+{
+    let old_span: usize = to - from;
+    if ins >= old_span {
+        move_right(&mut s, to, len, ins - old_span);
+    } else {
+        move_left(&mut s, to, len, old_span - ins);
+    }
+}
+
+pub fn pop_if_empty(u: Url, s: &mut [u8]) -> Url {
+    if u.path_end - u.path_start <= 1 || s[u.path_end - 1] != 47 {
+        return u;
+    }
+    let v: Url = Url {
+        ok: true, error: Error::NoError, scheme: u.scheme, host_kind: u.host_kind, host_start: u.host_start,
+        host_end: u.host_end, port: u.port, has_port: u.has_port, path_start: u.path_start, path_end: u.path_end - 1,
+        has_query: u.has_query, query_end: u.query_end - 1, has_fragment: u.has_fragment, len: u.len - 1, v4: u.v4, v6_hi: u.v6_hi,
+        v6_lo: u.v6_lo,
+    };
+    if !layout_ok(v) {
+        return u;
+    }
+    move_left(&mut s, u.path_end, u.len, 1);
+    v
+}
+
+/// Whether url's special path-segment set percent-encodes `b`.
+fn segment_escaped(b: u8) -> bool {
+    b < 32 || b > 126 || b == 32 || b == 34 || b == 35 || b == 37 || b == 47 || b == 60 || b == 62 || b == 63
+        || b == 92 || b == 94 || b == 96 || b == 123 || b == 125
+}
+
+/// Whether url's special-query set percent-encodes `b`.
+fn query_escaped(b: u8) -> bool {
+    b < 32 || b > 126 || b == 32 || b == 34 || b == 35 || b == 39 || b == 60 || b == 62
+}
+
+/// The bytes one input byte becomes: `kind` 0 path segment, 1 query (tab and line
+/// breaks dropped), 2 form.
+fn width(c: u8, kind: u8) -> usize
+    ensures result <= 3
+    ensures kind != 1 ==> result >= 1
+{
+    if kind == 1 {
+        if c == 9 || c == 10 || c == 13 {
+            return 0;
+        }
+        if query_escaped(c) {
+            return 3;
+        }
+        return 1;
+    }
+    if kind == 0 {
+        if segment_escaped(c) {
+            return 3;
+        }
+        return 1;
+    }
+    if form_byte(c) || c == 32 {
+        return 1;
+    }
+    3
+}
+
+/// The encoded length of `t`, at most `3 * t.len()`.
+fn encoded_len(t: &[u8], kind: u8) -> usize
+    requires t.len() <= MAX_PART
+    ensures result <= 3 * t.len()
+    ensures kind != 1 ==> result >= t.len()
+{
+    let mut n: usize = 0;
+    let mut i: usize = 0;
+    while i < t.len()
+        invariant i <= t.len() && t.len() <= MAX_PART && n <= 3 * i
+        invariant kind != 1 ==> n >= i
+        decreases t.len() - i
+    {
+        n += width(t[i], kind);
+        i += 1;
+    }
+    n
+}
+
+fn form_byte(b: u8) -> bool
+    ensures result == form_plain(b)
+{
+    b == 42 || b == 45 || b == 46 || b == 95 || is_digit(b) || is_alpha(b)
+}
+
+/// Writes one input byte as `width` counts it.
+fn put_one(s: &mut [u8], p: usize, lim: usize, c: u8, kind: u8) -> usize
+    requires p <= lim && lim <= s.len()
+    ensures p <= result && result <= lim
+    ensures forall |i in 0..p| s[i] == old(s)[i]
+    ensures forall |i in lim..s.len()| s[i] == old(s)[i]
+{
+    let w: usize = width(c, kind);
+    if w == 0 {
+        return p;
+    }
+    if kind == 2 && c == 32 {
+        return put(&mut s, p, lim, 43);
+    }
+    if w == 3 {
+        return put_pct(&mut s, p, lim, c);
+    }
+    put(&mut s, p, lim, c)
+}
+
+/// Writes `t` encoded as `encoded_len` counts it.
+fn put_encoded(s: &mut [u8], p: usize, lim: usize, t: &[u8], kind: u8) -> usize
+    requires p <= lim && lim <= s.len()
+    ensures p <= result && result <= lim
+    ensures forall |i in 0..p| s[i] == old(s)[i]
+    ensures forall |i in lim..s.len()| s[i] == old(s)[i]
+{
+    let mut q: usize = p;
+    let mut i: usize = 0;
+    while i < t.len()
+        invariant i <= t.len() && p <= q && q <= lim && lim <= s.len()
+        invariant forall |j in 0..p| s[j] == old(s)[j]
+        invariant forall |j in lim..s.len()| s[j] == old(s)[j]
+        decreases t.len() - i
+    {
+        q = put_one(&mut s, q, lim, t[i], kind);
+        i += 1;
+    }
+    q
+}
+
+/// Opens a gap of `ins` bytes at `at` in `s[0..len]` and writes `/` (when `slash`) and
+/// the encoded segment into it.
+fn insert_segment(s: &mut [u8], at: usize, len: usize, slash: bool, seg: &[u8], ins: usize)
+    requires at <= len && len <= s.len() && ins <= s.len() - len
+    ensures forall |i in 0..at| s[i] == old(s)[i]
+    ensures forall |i in len + ins..s.len()| s[i] == old(s)[i]
+{
+    open_gap(&mut s, at, at, len, ins);
+    let lim: usize = at + ins;
+    let mut p: usize = at;
+    if slash {
+        p = put(&mut s, p, lim, 47);
+    }
+    p = put_encoded(&mut s, p, lim, &seg, 0);
+}
+
+/// Opens a gap of `ins` bytes at `at` in `s[0..len]` and writes `sep` (unless 0), the
+/// form-encoded name, `=` and the form-encoded value into it.
+fn insert_pair(s: &mut [u8], at: usize, len: usize, sep: u8, name: &[u8], value: &[u8], ins: usize)
+    requires at <= len && len <= s.len() && ins <= s.len() - len
+    ensures forall |i in 0..at| s[i] == old(s)[i]
+    ensures forall |i in len + ins..s.len()| s[i] == old(s)[i]
+{
+    open_gap(&mut s, at, at, len, ins);
+    let lim: usize = at + ins;
+    let mut p: usize = at;
+    if sep != 0 {
+        p = put(&mut s, p, lim, sep);
+    }
+    write_kv(&mut s, p, lim, &name, &value);
+}
+
+/// Writes the form-encoded name, `=` and the form-encoded value at `s[p..lim]`.
+fn write_kv(s: &mut [u8], p: usize, lim: usize, name: &[u8], value: &[u8])
+    requires p <= lim && lim <= s.len()
+    ensures forall |i in 0..p| s[i] == old(s)[i]
+    ensures forall |i in lim..s.len()| s[i] == old(s)[i]
+{
+    let mut q: usize = put_encoded(&mut s, p, lim, &name, 2);
+    q = put(&mut s, q, lim, 61);
+    q = put_encoded(&mut s, q, lim, &value, 2);
+}
+
+/// Replaces `s[from..to]` (inside `s[0..len]`) by `?` and the encoded query when
+/// `present` (`ins` bytes), by nothing otherwise (`ins` is 0).
+fn replace_query(s: &mut [u8], from: usize, to: usize, len: usize, query: &[u8], present: bool, ins: usize)
+    requires from <= to && to <= len && len <= s.len() && ins <= s.len() - (len - (to - from))
+    ensures forall |i in 0..from| s[i] == old(s)[i]
+{
+    open_gap(&mut s, from, to, len, ins);
+    if present {
+        let lim: usize = from + ins;
+        let mut p: usize = put(&mut s, from, lim, 63);
+        p = put_encoded(&mut s, p, lim, &query, 1);
+    }
+}
+
+/// Replaces `s[from..to]` (inside `s[0..len]`) by `path`.
+fn replace_path(s: &mut [u8], from: usize, to: usize, len: usize, path: &[u8])
+    requires from <= to && to <= len && len <= s.len() && path.len() <= s.len() - (len - (to - from))
+    ensures forall |i in 0..from| s[i] == old(s)[i]
+{
+    open_gap(&mut s, from, to, len, path.len());
+    let p: usize = put_copy(&mut s, from, from + path.len(), &path, 0, path.len(), false, false);
+}
+
+/// The segment contains a tab, CR or LF.
+fn has_tab_or_newline(t: &[u8]) -> bool {
+    let mut i: usize = 0;
+    while i < t.len()
+        invariant i <= t.len()
+        decreases t.len() - i
+    {
+        if t[i] == 9 || t[i] == 10 || t[i] == 13 {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+pub fn push_segment(u: Url, s: &mut [u8], segment: &[u8]) -> Url {
+    if segment.len() > MAX_PART {
+        return fail_url(Error::Buffer);
+    }
+    if has_tab_or_newline(&segment) {
+        return fail_url(Error::Segment);
+    }
+    let sl: usize = segment.len();
+    if (sl == 1 && segment[0] == 46) || (sl == 2 && segment[0] == 46 && segment[1] == 46) {
+        return u;
+    }
+    let mut slash: bool = false;
+    let mut sw: usize = 0;
+    if u.path_end - u.path_start > 1 {
+        slash = true;
+        sw = 1;
+    }
+    let enc: usize = encoded_len(&segment, 0);
+    let room: usize = s.len() - u.len;
+    if enc > room || sw > room - enc {
+        return fail_url(Error::Buffer);
+    }
+    let ins: usize = sw + enc;
+    let v: Url = Url {
+        ok: true, error: Error::NoError, scheme: u.scheme, host_kind: u.host_kind, host_start: u.host_start,
+        host_end: u.host_end, port: u.port, has_port: u.has_port, path_start: u.path_start, path_end: u.path_end + ins,
+        has_query: u.has_query, query_end: u.query_end + ins, has_fragment: u.has_fragment, len: u.len + ins, v4: u.v4, v6_hi: u.v6_hi,
+        v6_lo: u.v6_lo,
+    };
+    if !layout_ok(v) {
+        return fail_url(Error::Buffer);
+    }
+    insert_segment(&mut s, u.path_end, u.len, slash, &segment, ins);
+    v
+}
+
+pub fn append_pair(u: Url, s: &mut [u8], name: &[u8], value: &[u8]) -> Url {
+    if name.len() > MAX_PART || value.len() > MAX_PART {
+        return fail_url(Error::Buffer);
+    }
+    let mut sep: u8 = 38;
+    let mut sw: usize = 1;
+    if !u.has_query {
+        sep = 63;
+    } else if u.query_end - u.path_end == 1 {
+        sep = 0;
+        sw = 0;
+    }
+    let ne: usize = encoded_len(&name, 2);
+    let ve: usize = encoded_len(&value, 2);
+    let room: usize = s.len() - u.len;
+    if ne > room || ve > room - ne || sw + 1 > room - ne - ve {
+        return fail_url(Error::Buffer);
+    }
+    let ins: usize = sw + ne + 1 + ve;
+    let v: Url = Url {
+        ok: true, error: Error::NoError, scheme: u.scheme, host_kind: u.host_kind, host_start: u.host_start,
+        host_end: u.host_end, port: u.port, has_port: u.has_port, path_start: u.path_start, path_end: u.path_end,
+        has_query: true, query_end: u.query_end + ins, has_fragment: u.has_fragment, len: u.len + ins, v4: u.v4, v6_hi: u.v6_hi,
+        v6_lo: u.v6_lo,
+    };
+    if !layout_ok(v) {
+        return fail_url(Error::Buffer);
+    }
+    insert_pair(&mut s, u.query_end, u.len, sep, &name, &value, ins);
+    v
+}
+
+pub fn set_query(u: Url, s: &mut [u8], query: &[u8], present: bool) -> Url {
+    if query.len() > MAX_PART {
+        return fail_url(Error::Buffer);
+    }
+    let old_span: usize = u.query_end - u.path_end;
+    let room: usize = s.len() - (u.len - old_span);
+    let mut ins: usize = 0;
+    if present {
+        let qe: usize = encoded_len(&query, 1);
+        if qe >= room {
+            return fail_url(Error::Buffer);
+        }
+        ins = qe + 1;
+    }
+    let new_len: usize = u.len - old_span + ins;
+    let v: Url = Url {
+        ok: true, error: Error::NoError, scheme: u.scheme, host_kind: u.host_kind, host_start: u.host_start,
+        host_end: u.host_end, port: u.port, has_port: u.has_port, path_start: u.path_start, path_end: u.path_end,
+        has_query: present, query_end: u.path_end + ins, has_fragment: u.has_fragment, len: new_len, v4: u.v4, v6_hi: u.v6_hi,
+        v6_lo: u.v6_lo,
+    };
+    if !layout_ok(v) {
+        return fail_url(Error::Buffer);
+    }
+    replace_query(&mut s, u.path_end, u.query_end, u.len, &query, present, ins);
+    v
+}
+
+pub fn set_path(u: Url, s: &mut [u8], path: &[u8]) -> Url {
+    if !path_ok(&path, 0, path.len(), true) {
+        return fail_url(Error::Path);
+    }
+    let old_span: usize = u.path_end - u.path_start;
+    let pl: usize = path.len();
+    if pl > s.len() - (u.len - old_span) {
+        return fail_url(Error::Buffer);
+    }
+    let pe: usize = u.path_start + pl;
+    let qe: usize = pe + (u.query_end - u.path_end);
+    let len: usize = qe + (u.len - u.query_end);
+    let v: Url = Url {
+        ok: true, error: Error::NoError, scheme: u.scheme, host_kind: u.host_kind, host_start: u.host_start,
+        host_end: u.host_end, port: u.port, has_port: u.has_port, path_start: u.path_start, path_end: pe,
+        has_query: u.has_query, query_end: qe, has_fragment: u.has_fragment, len: len, v4: u.v4, v6_hi: u.v6_hi,
+        v6_lo: u.v6_lo,
+    };
+    if !layout_ok(v) {
+        return fail_url(Error::Buffer);
+    }
+    replace_path(&mut s, u.path_start, u.path_end, u.len, &path);
+    v
+}
+
+// ---------------------------------------------------------------------------------------
+// application/x-www-form-urlencoded
+// ---------------------------------------------------------------------------------------
+
+pub fn form_serialize(input: &[u8], out: &mut [u8]) -> Written {
+    if input.len() > MAX_PART {
+        return Written { ok: false, n: 0 };
+    }
+    let n: usize = encoded_len(&input, 2);
+    if n > out.len() {
+        return Written { ok: false, n: 0 };
+    }
+    let p: usize = put_encoded(&mut out, 0, n, &input, 2);
+    Written { ok: true, n: n }
+}
+
+pub fn form_next(input: &[u8], at: usize) -> Pair {
+    let len: usize = input.len();
+    let mut p: usize = at;
+    while p < len
+        invariant at <= p
+        decreases len - p
+    {
+        let amp: usize = find_in(&input, p, len, 38);
+        if amp > p {
+            let eq: usize = find_in(&input, p, amp, 61);
+            let mut vs: usize = amp;
+            if eq < amp {
+                vs = eq + 1;
+            }
+            let mut next: usize = len;
+            if amp < len {
+                next = amp + 1;
+            }
+            return Pair { found: true, name_start: p, name_end: eq, value_start: vs, value_end: amp, next: next };
+        }
+        p = amp + 1;
+    }
+    NO_PAIR
+}
+
+/// The decoded byte at `t[i]` (`+` as space, `%XX` as its byte) and the bytes it takes.
+#[derive(Copy)]
+struct Dec {
+    b: u8,
+    w: usize,
+}
+
+fn decode_at(t: &[u8], i: usize, e: usize) -> Dec
+    requires i < e && e <= t.len()
+    ensures result.w >= 1 && result.w <= e - i
+{
+    let c: u8 = t[i];
+    if c == 43 {
+        return Dec { b: 32, w: 1 };
+    }
+    if c == 37 && e - i >= 3 {
+        let h: u64 = hexv(t[i + 1]);
+        let l: u64 = hexv(t[i + 2]);
+        if h < 16 && l < 16 {
+            return Dec { b: (h * 16 + l) as u8, w: 3 };
+        }
+    }
+    Dec { b: c, w: 1 }
+}
+
+/// The number of bytes of the valid UTF-8 prefix of a sequence starting at `d[i]`
+/// (`Utf8Chunks`): the whole character when valid, otherwise the maximal valid prefix
+/// (at least 1) that one U+FFFD replaces. `full` says whether it is a whole character.
+#[derive(Copy)]
+struct Seq8 {
+    n: usize,
+    full: bool,
+}
+
+fn utf8_at(d: &[u8], i: usize, m: usize) -> Seq8
+    requires i < m && m <= d.len()
+    ensures result.n >= 1 && result.n <= m - i && result.n <= 4
+{
+    let b: u8 = d[i];
+    if b < 128 {
+        return Seq8 { n: 1, full: true };
+    }
+    let mut width: usize = 0;
+    if b >= 194 && b <= 223 {
+        width = 2;
+    } else if b >= 224 && b <= 239 {
+        width = 3;
+    } else if b >= 240 && b <= 244 {
+        width = 4;
+    }
+    if width == 0 {
+        return Seq8 { n: 1, full: false };
+    }
+    if m - i < 2 {
+        return Seq8 { n: 1, full: false };
+    }
+    let c1: u8 = d[i + 1];
+    let mut lo: u8 = 128;
+    let mut hi: u8 = 191;
+    if b == 224 {
+        lo = 160;
+    } else if b == 237 {
+        hi = 159;
+    } else if b == 240 {
+        lo = 144;
+    } else if b == 244 {
+        hi = 143;
+    }
+    if c1 < lo || c1 > hi {
+        return Seq8 { n: 1, full: false };
+    }
+    if width == 2 {
+        return Seq8 { n: 2, full: true };
+    }
+    if m - i < 3 || d[i + 2] < 128 || d[i + 2] > 191 {
+        return Seq8 { n: 2, full: false };
+    }
+    if width == 3 {
+        return Seq8 { n: 3, full: true };
+    }
+    if m - i < 4 || d[i + 3] < 128 || d[i + 3] > 191 {
+        return Seq8 { n: 3, full: false };
+    }
+    Seq8 { n: 4, full: true }
+}
+
+pub fn form_decode(input: &[u8], start: usize, end: usize, out: &mut [u8]) -> Written {
+    if start > end || end > input.len() || end - start > MAX_FORM {
+        return Written { ok: false, n: 0 };
+    }
+    let mut d: [u8; MAX_FORM] = [0; MAX_FORM];
+    let mut m: usize = 0;
+    let mut i: usize = start;
+    while i < end
+        invariant start <= i && i <= end && m <= i - start && end - start <= MAX_FORM
+        decreases end - i
+    {
+        let x: Dec = decode_at(&input, i, end);
+        d[m] = x.b;
+        m += 1;
+        i += x.w;
+    }
+    // Size of the lossy UTF-8 text first, so that `out` stays unchanged when too small.
+    let mut need: usize = 0;
+    let mut j: usize = 0;
+    while j < m
+        invariant j <= m && m <= MAX_FORM && need <= 3 * j
+        decreases m - j
+    {
+        let sq: Seq8 = utf8_at(&d, j, m);
+        if sq.full {
+            need += sq.n;
+        } else {
+            need += 3;
+        }
+        j += sq.n;
+    }
+    if need > out.len() || need > 3 * (end - start) {
+        return Written { ok: false, n: 0 };
+    }
+    let mut p: usize = 0;
+    let mut k: usize = 0;
+    while k < m
+        invariant k <= m && m <= MAX_FORM && p <= need && need <= out.len()
+        invariant forall |x in need..out.len()| out[x] == old(out)[x]
+        decreases m - k
+    {
+        let sq: Seq8 = utf8_at(&d, k, m);
+        if sq.full {
+            let mut c: usize = 0;
+            while c < sq.n
+                invariant c <= sq.n && sq.n <= m - k && p <= need && need <= out.len()
+                invariant forall |x in need..out.len()| out[x] == old(out)[x]
+                decreases sq.n - c
+            {
+                p = put(&mut out, p, need, d[k + c]);
+                c += 1;
+            }
+        } else {
+            p = put(&mut out, p, need, 239);
+            p = put(&mut out, p, need, 191);
+            p = put(&mut out, p, need, 189);
+        }
+        k += sq.n;
+    }
+    Written { ok: true, n: need }
+}

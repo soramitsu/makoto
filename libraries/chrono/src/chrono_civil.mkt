@@ -1,0 +1,283 @@
+// Executable civil-date arithmetic. Years are shifted by 2_500_001 eras of 400
+// years (1_000_000_400) and days by 365_243_365_624 so that every division is
+// an unsigned division by a constant.
+
+/// shifted_start(q) in u64 for shifted years 1..=2_000_000_402.
+fn shifted_year_start(q: u64) -> u64
+    requires 1 <= q && q <= 2000000402
+    ensures result == shifted_start(q as int)
+{
+    let p = q - 1;
+    365 * q + p / 4 - p / 100 + p / 400
+}
+
+/// Leap test on a non-negative (shifted) year.
+fn leap_u64(q: u64) -> u64
+    ensures result == leap_days(q as int)
+{
+    if q % 4 != 0 {
+        return 0;
+    }
+    if q % 100 != 0 {
+        return 1;
+    }
+    if q % 400 != 0 {
+        return 0;
+    }
+    1
+}
+
+/// Euclidean residue of an i64 modulo 400, without signed division.
+fn euclid_mod400(x: i64) -> u64
+    ensures result as int == x as int % 400
+    ensures result < 400
+{
+    if x >= 0 {
+        return (x as u64) % 400;
+    }
+    let k = (-(x + 1)) as u64;
+    let r = k % 400;
+    399 - r
+}
+
+/// Euclidean residue of an i64 modulo 7, without signed division.
+fn euclid_mod7(x: i64) -> u64
+    ensures result as int == x as int % 7
+    ensures result < 7
+{
+    if x >= 0 {
+        return (x as u64) % 7;
+    }
+    let k = (-(x + 1)) as u64;
+    let r = k % 7;
+    6 - r
+}
+
+pub fn is_leap_year(year: i64) -> bool {
+    // The Euclidean residue modulo 400 decides the leap rule.
+    let u = euclid_mod400(year);
+    let l = leap_u64(u);
+    proof {
+        assert (year as int) % 4 == (u as int) % 4;
+        assert (year as int) % 100 == (u as int) % 100;
+        assert (year as int) % 400 == (u as int) % 400;
+    }
+    l == 1
+}
+
+pub fn month_length(year: i64, month: u8) -> Option<u8> {
+    if month < 1 || month > 12 {
+        return None;
+    }
+    if month == 2 {
+        if is_leap_year(year) {
+            return Some(29);
+        }
+        return Some(28);
+    }
+    if month == 4 || month == 6 || month == 9 || month == 11 {
+        return Some(30);
+    }
+    Some(31)
+}
+
+pub fn days_from_civil(year: i64, month: u8, day: u8) -> Option<i64> {
+    if year < YEAR_MIN || year > YEAR_MAX {
+        return None;
+    }
+    if day < 1 || month < 1 || month > 12 {
+        return None;
+    }
+    // Every month has at least 28 days, so the month length (and the leap
+    // test) is needed only for days 29..31.
+    if day > 28 {
+        let dim = month_length(year, month);
+        let n = match dim {
+            Some(n) => n,
+            None => {
+                return None;
+            }
+        };
+        if day > n {
+            return None;
+        }
+    }
+    assert valid_date(year as int, month as int, day as int);
+    // March-based year: March is month 0, January and February close the
+    // previous March-year as months 10 and 11. Both choices are selects, not
+    // branches, so the C has no data-dependent jump here.
+    let q = (year + 1000000400) as u64;
+    let spring = month > 2;
+    let mp: u64 = if spring { month as u64 - 3 } else { month as u64 + 9 };
+    let qs: u64 = if spring { q + 1 } else { q };
+    let march = shifted_year_start(qs) - 306;
+    let shifted = march + (153 * mp + 2) / 5 + day as u64 - 1;
+    if spring {
+        proof {
+            encode_spring(year as int, month as int, day as int, q as int, mp as int);
+        }
+    } else {
+        proof {
+            encode_winter(year as int, month as int, day as int, q as int, mp as int);
+        }
+    }
+    Some(shifted as i64 - 365243365624)
+}
+
+pub fn civil_from_days(days: i64) -> Option<CivilDate> {
+    if days < DAY_MIN || days > DAY_MAX {
+        return None;
+    }
+    let zz = (days + 365243365624) as u64;
+    // March-year estimate; the March-year containing zz is e or e + 1
+    // (March 1 of shifted year q is shifted_start(q + 1) - 306).
+    let e = 400 * (zz - 61) / 146097;
+    let next = e + 1;
+    proof {
+        march_window(zz as int, e as int, next as int);
+    }
+    let sb = shifted_year_start(next + 1) - 306;
+    let leap_next = leap_u64(next);
+    assert e as int == est_of(days as int);
+    // The March-year is `next` when zz is on or after its March 1, else `e`.
+    // Both values are selects, not branches.
+    let ge = zz >= sb;
+    let q: u64 = if ge { next } else { e };
+    let doy: u64 = if ge { zz - sb } else { zz + 365 + leap_next - sb };
+    if ge {
+        assert doy as int + shifted_start(q as int + 1) - 306 == zz as int;
+        assert doy as int < 365 + leap_days(q as int + 1);
+        assert q as int == mq_of(days as int);
+    } else {
+        assert doy as int + shifted_start(q as int + 1) - 306 == zz as int;
+        assert doy as int < 365 + leap_days(q as int + 1);
+        assert q as int == mq_of(days as int);
+    }
+    proof {
+        march_year_bounds(q as int, zz as int, doy as int);
+    }
+    assert doy as int == doy_of(days as int);
+    let mp = (5 * doy + 2) / 153;
+    assert mp as int == mp_of(days as int);
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    assert day as int == civil_day_of(days as int);
+    let y0 = q as i64 - 1000000400;
+    // March..December (mp < 10) stay in the March-year; January and February
+    // belong to the next calendar year. Again selects, not branches.
+    let spring = mp < 10;
+    let m64: u64 = if spring { mp + 3 } else { mp - 9 };
+    let year: i64 = if spring { y0 } else { y0 + 1 };
+    let month = m64 as u8;
+    let dd = day as u8;
+    if spring {
+        proof {
+            decode_spring_shifted(q as int, doy as int, mp as int, day as int, y0 as int, mp as int + 3);
+        }
+        assert valid_date(year as int, month as int, dd as int);
+        assert day_number(year as int, month as int, dd as int) == days as int;
+        assert YEAR_MIN <= year && year <= YEAR_MAX;
+        assert year as int == civil_year_of(days as int);
+        assert month as int == civil_month_of(days as int);
+    } else {
+        proof {
+            decode_winter_shifted(q as int, doy as int, mp as int, day as int, y0 as int + 1, mp as int - 9);
+        }
+        assert valid_date(year as int, month as int, dd as int);
+        assert day_number(year as int, month as int, dd as int) == days as int;
+        assert YEAR_MIN <= year && year <= YEAR_MAX;
+        assert year as int == civil_year_of(days as int);
+        assert month as int == civil_month_of(days as int);
+    }
+    Some(CivilDate { year: year, month: month, day: dd })
+}
+
+pub fn iso_weekday(days: i64) -> u8 {
+    let w = euclid_mod7(days);
+    let k = w + 3;
+    let k2 = if k >= 7 { k - 7 } else { k };
+    assert k2 as int == (days as int + 3) % 7;
+    (k2 + 1) as u8
+}
+
+#[test]
+fn days_in_month_applies_leap_century_rules() {
+    // iroha_primitives calendar.rs::days_in_month_applies_leap_century_rules
+    let a = month_length(2024, 2);
+    let b = month_length(2000, 2);
+    let c = month_length(1900, 2);
+    let d = month_length(2023, 4);
+    let e = month_length(2023, 12);
+    let f = month_length(2023, 0);
+    assert a == Some(29u8) && b == Some(29u8) && c == Some(28u8);
+    assert d == Some(30u8) && e == Some(31u8) && f == None;
+}
+
+#[test]
+fn civil_date_conversion_roundtrips_known_dates() {
+    // calendar.rs::civil_date_conversion_roundtrips_known_dates
+    match days_from_civil(1970, 1, 1) {
+        Some(z) => {
+            let c = civil_from_days(z);
+            assert c == Some(CivilDate { year: 1970, month: 1, day: 1 });
+        }
+        None => {
+            assert false;
+        }
+    }
+    match days_from_civil(1999, 12, 31) {
+        Some(z) => {
+            let c = civil_from_days(z);
+            assert c == Some(CivilDate { year: 1999, month: 12, day: 31 });
+        }
+        None => {
+            assert false;
+        }
+    }
+    match days_from_civil(2000, 2, 29) {
+        Some(z) => {
+            let c = civil_from_days(z);
+            assert c == Some(CivilDate { year: 2000, month: 2, day: 29 });
+        }
+        None => {
+            assert false;
+        }
+    }
+    match days_from_civil(2024, 3, 1) {
+        Some(z) => {
+            let c = civil_from_days(z);
+            assert c == Some(CivilDate { year: 2024, month: 3, day: 1 });
+        }
+        None => {
+            assert false;
+        }
+    }
+    match days_from_civil(2400, 2, 29) {
+        Some(z) => {
+            let c = civil_from_days(z);
+            assert c == Some(CivilDate { year: 2400, month: 2, day: 29 });
+        }
+        None => {
+            assert false;
+        }
+    }
+}
+
+#[test]
+fn days_from_civil_rejects_invalid_month_and_day() {
+    // calendar.rs::days_from_civil_rejects_invalid_month_and_day
+    let a = days_from_civil(2024, 0, 1);
+    let b = days_from_civil(2024, 13, 1);
+    let c = days_from_civil(2024, 2, 0);
+    let d = days_from_civil(2023, 2, 29);
+    assert a == None && b == None && c == None && d == None;
+}
+
+#[test]
+fn leap_years_and_weekdays() {
+    let a = is_leap_year(2024);
+    let b = is_leap_year(1900);
+    let c = is_leap_year(2000);
+    let w = iso_weekday(20631);
+    assert a && !b && c;
+    assert w == 6;
+}

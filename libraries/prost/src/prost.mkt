@@ -1,0 +1,759 @@
+// Bodies of the wire primitives. Contracts are in `prost.spec.mkt`.
+
+pub fn encoded_len_varint(v: u64) -> usize {
+    if v < 128 {
+        1
+    } else if v < 16384 {
+        2
+    } else if v < 2097152 {
+        3
+    } else if v < 268435456 {
+        4
+    } else if v < 34359738368 {
+        5
+    } else if v < 4398046511104 {
+        6
+    } else if v < 562949953421312 {
+        7
+    } else if v < 72057594037927936 {
+        8
+    } else if v < 9223372036854775808 {
+        9
+    } else {
+        10
+    }
+}
+
+pub fn put_varint(out: &mut [u8], at: usize, v: u64) -> usize {
+    let mut k: usize = at;
+    let mut x: u64 = v;
+    while x >= 128
+        invariant at <= k && k + varint_len(x) == at + varint_len(v)
+        invariant k == at || x >= 1
+        invariant out.len() == old(out).len()
+        invariant horner(out@, at as int, k as int, x as int) == v
+        invariant forall |j in at..k| out[j] >= 128
+        invariant forall |j in 0..out.len()| (j < at || j >= k) ==> out[j] == old(out)[j]
+        decreases x
+    {
+        ghost let before = out@;
+        proof {
+            len_step(x);
+        }
+        let digit: u8 = (x % 128) as u8;
+        out[k] = digit + 128;
+        proof {
+            assert low7(out[k]) == digit;
+            assert digit + 128 * (x / 128) == x;
+            horner_frame(before, out@, at as int, k as int, x as int);
+            horner_snoc(out@, at as int, k as int, (x / 128) as int);
+            assert horner(out@, at as int, (k + 1) as int, (x / 128) as int)
+                == horner(out@, at as int, k as int, x as int);
+        }
+        x = x / 128;
+        k += 1;
+    }
+    ghost let before = out@;
+    out[k] = x as u8;
+    proof {
+        assert low7(out[k]) == x;
+        horner_frame(before, out@, at as int, k as int, x as int);
+        horner_snoc(out@, at as int, k as int, 0);
+        assert horner(out@, at as int, (k + 1) as int, 0) == horner(out@, at as int, k as int, x as int);
+    }
+    k + 1
+}
+
+pub fn read_varint(buf: &[u8], end: usize, pos: &mut usize, canonical: bool) -> Result<u64, WireError> {
+    let start: usize = pos;
+    let i: usize = varint_scan(&buf, end, start);
+    if i == end {
+        return Err(WireError::Truncated);
+    }
+    if i - start == 10 {
+        return Err(WireError::VarintOverflow);
+    }
+    proof {
+        assert byte_at(buf@, i as int) == buf[i] as int;
+    }
+    if canonical && i > start && buf[i] == 0 {
+        return Err(WireError::NonCanonical);
+    }
+    let r: Result<u64, WireError> = varint_fold(&buf, &mut pos, i);
+    r
+}
+
+/// The first byte at or after `start` that ends a varint, or `end`, or `start + 10`.
+fn varint_scan(buf: &[u8], end: usize, start: usize) -> usize
+    requires start <= end && end <= buf.len()
+    ensures start <= result && result <= end && result - start <= 10
+    ensures result < end && result - start < 10 ==> buf[result] < 128
+    ensures result < end && result - start < 10
+        ==> varint_stop(buf@, start as int, end as int, start as int + 10) == result
+    ensures result == end ==> varint_stop(buf@, start as int, end as int, start as int + 10) == -1
+    ensures result - start == 10 ==> varint_stop(buf@, start as int, end as int, start as int + 10) == -1
+{
+    let mut i: usize = start;
+    while i < end && i - start < 10 && buf[i] >= 128
+        invariant start <= i && i <= end && i - start <= 10
+        invariant varint_stop(buf@, start as int, end as int, start as int + 10)
+            == varint_stop(buf@, i as int, end as int, start as int + 10)
+        decreases end - i
+    {
+        i += 1;
+    }
+    i
+}
+
+/// The value of the varint bytes `buf[pos..=last]`, with `pos` moved after them, or
+/// `VarintOverflow` when it needs more than 64 bits.
+fn varint_fold(buf: &[u8], pos: &mut usize, last: usize) -> Result<u64, WireError>
+    requires pos <= last && last < buf.len()
+    ensures is_ok(result) ==> horner(buf@, old(pos) as int, last as int + 1, 0) <= 18446744073709551615
+    ensures horner(buf@, old(pos) as int, last as int + 1, 0) <= 18446744073709551615 ==> is_ok(result)
+    ensures is_ok(result) ==> unwrap_spec(result) == horner(buf@, old(pos) as int, last as int + 1, 0)
+    ensures is_ok(result) ==> pos == last + 1
+    ensures is_err(result) ==> pos == old(pos)
+{
+    let start: usize = pos;
+    let mut value: u64 = 0;
+    let mut k: usize = last + 1;
+    while k > start
+        invariant start <= k && k <= last + 1
+        invariant value == horner(buf@, k as int, last as int + 1, 0)
+        invariant pos == start
+        decreases k
+    {
+        k -= 1;
+        let b: u8 = buf[k];
+        let low: u64 = (b % 128) as u64;
+        proof {
+            assert low7(b) == low;
+            assert horner(buf@, k as int, last as int + 1, 0)
+                == low7(buf[k]) + 128 * horner(buf@, k as int + 1, last as int + 1, 0);
+        }
+        if value > 144115188075855871 {
+            proof {
+                horner_mono(buf@, start as int, k as int, last as int + 1);
+                assert horner(buf@, k as int, last as int + 1, 0) >= 128 * 144115188075855872;
+            }
+            return Err(WireError::VarintOverflow);
+        }
+        value = value * 128 + low;
+    }
+    pos = last + 1;
+    Ok(value)
+}
+
+pub fn zigzag64(n: i64) -> u64 {
+    if n >= 0 {
+        (n as u64) * 2
+    } else {
+        ((-(n + 1)) as u64) * 2 + 1
+    }
+}
+
+pub fn unzigzag64(u: u64) -> i64 {
+    let half: u64 = u / 2;
+    if u % 2 == 0 {
+        half as i64
+    } else {
+        -(half as i64) - 1
+    }
+}
+
+pub fn zigzag32(n: i32) -> u32 {
+    if n >= 0 {
+        (n as u32) * 2
+    } else {
+        ((-(n + 1)) as u32) * 2 + 1
+    }
+}
+
+pub fn unzigzag32(u: u32) -> i32 {
+    let half: u32 = u / 2;
+    if u % 2 == 0 {
+        half as i32
+    } else {
+        -(half as i32) - 1
+    }
+}
+
+pub fn varint_to_bool(v: u64) -> bool {
+    v != 0
+}
+
+pub fn varint_to_u32(v: u64) -> u32 {
+    (v % 4294967296) as u32
+}
+
+pub fn varint_to_i32(v: u64) -> i32 {
+    let low: u64 = v % 4294967296;
+    if low >= 2147483648 {
+        ((low as i64) - 4294967296) as i32
+    } else {
+        low as i32
+    }
+}
+
+pub fn varint_to_i64(v: u64) -> i64 {
+    if v >= 9223372036854775808 {
+        ((v - 9223372036854775808) as i64) - 9223372036854775807 - 1
+    } else {
+        v as i64
+    }
+}
+
+pub fn i64_to_varint(n: i64) -> u64 {
+    if n >= 0 {
+        n as u64
+    } else {
+        u64::MAX - ((-(n + 1)) as u64)
+    }
+}
+
+pub fn read_fixed32(buf: &[u8], end: usize, pos: &mut usize) -> Result<u32, WireError> {
+    let p: usize = pos;
+    if end - p < 4 {
+        return Err(WireError::Truncated);
+    }
+    let b0: u32 = buf[p] as u32;
+    let b1: u32 = buf[p + 1] as u32;
+    let b2: u32 = buf[p + 2] as u32;
+    let b3: u32 = buf[p + 3] as u32;
+    let v: u32 = b0 + 256 * (b1 + 256 * (b2 + 256 * b3));
+    proof {
+        assert le(buf@, p as int + 3, p as int + 4, 0) == b3;
+        assert le(buf@, p as int + 2, p as int + 4, 0) == b2 + 256 * b3;
+        assert le(buf@, p as int + 1, p as int + 4, 0) == b1 + 256 * (b2 + 256 * b3);
+        assert le(buf@, p as int, p as int + 4, 0) == v;
+    }
+    pos = p + 4;
+    Ok(v)
+}
+
+pub fn read_fixed64(buf: &[u8], end: usize, pos: &mut usize) -> Result<u64, WireError> {
+    let p: usize = pos;
+    if end - p < 8 {
+        return Err(WireError::Truncated);
+    }
+    let lo: u64 = le32_at(&buf, p);
+    let hi: u64 = le32_at(&buf, p + 4);
+    let v: u64 = lo + 4294967296 * hi;
+    proof {
+        le_split8(buf@, p as int);
+    }
+    pos = p + 8;
+    Ok(v)
+}
+
+/// The little-endian value of `buf[p..p + 4)`.
+fn le32_at(buf: &[u8], p: usize) -> u64
+    requires p + 4 <= buf.len()
+    ensures result == le(buf@, p as int, p as int + 4, 0)
+    ensures result <= 4294967295
+{
+    let b0: u64 = buf[p] as u64;
+    let b1: u64 = buf[p + 1] as u64;
+    let b2: u64 = buf[p + 2] as u64;
+    let b3: u64 = buf[p + 3] as u64;
+    proof {
+        le4_of(buf@, p as int, 0);
+    }
+    b0 + 256 * (b1 + 256 * (b2 + 256 * b3))
+}
+
+pub fn put_fixed32(out: &mut [u8], at: usize, v: u32) -> usize {
+    let x1: u32 = v / 256;
+    let x2: u32 = x1 / 256;
+    let x3: u32 = x2 / 256;
+    let d0: u8 = (v % 256) as u8;
+    let d1: u8 = (x1 % 256) as u8;
+    let d2: u8 = (x2 % 256) as u8;
+    let d3: u8 = x3 as u8;
+    out[at] = d0;
+    out[at + 1] = d1;
+    out[at + 2] = d2;
+    out[at + 3] = d3;
+    proof {
+        assert out[at] == d0;
+        assert out[at + 1] == d1;
+        assert out[at + 2] == d2;
+        assert out[at + 3] == d3;
+        le4_of(out@, at as int, 0);
+        assert v as int == d0 as int + 256 * (x1 as int);
+        assert x1 as int == d1 as int + 256 * (x2 as int);
+        assert x2 as int == d2 as int + 256 * (x3 as int);
+    }
+    at + 4
+}
+
+pub fn put_fixed64(out: &mut [u8], at: usize, v: u64) -> usize {
+    let lo: u32 = (v % 4294967296) as u32;
+    let hi: u32 = (v / 4294967296) as u32;
+    let m: usize = put_fixed32(&mut out, at, lo);
+    ghost let mid = out@;
+    let e: usize = put_fixed32(&mut out, m, hi);
+    proof {
+        assert forall |i in at..m| mid[i] == out[i] by {
+            assert i < m;
+        };
+        le_frame(mid, out@, at as int, m as int, 0);
+        le_split8(out@, at as int);
+        wrote_trans(old(out)@, mid, out@, at as int, m as int, e as int);
+        assert v as int == lo as int + 4294967296 * (hi as int);
+    }
+    e
+}
+
+pub fn key_len(number: u32) -> usize {
+    encoded_len_varint((number as u64) * 8)
+}
+
+pub fn put_key(out: &mut [u8], at: usize, number: u32, wire_type: u8) -> usize {
+    proof {
+        key_len_same(number, wire_type);
+    }
+    put_varint(&mut out, at, (number as u64) * 8 + (wire_type as u64))
+}
+
+pub fn read_field(buf: &[u8], end: usize, pos: &mut usize, canonical: bool) -> Result<Field, WireError> {
+    let mut p: usize = pos;
+    let key: u64 = read_varint(&buf, end, &mut p, canonical)?;
+    let q: u64 = key / 8;
+    if q > 536870911 {
+        return Err(WireError::InvalidKey);
+    }
+    let wire_type: u8 = (key % 8) as u8;
+    let number: u32 = q as u32;
+    let known: bool = wire_type == 0 || wire_type == 1 || wire_type == 2 || wire_type == 5;
+    if !known {
+        return Err(WireError::WireType);
+    }
+    if number == 0 {
+        return Err(WireError::FieldNumber);
+    }
+    proof {
+        assert number as int * 8 + wire_type as int == key as int;
+        assert key_value(number, wire_type) == key;
+    }
+    let r: Result<Field, WireError> = field_body(&buf, end, &mut pos, p, number, wire_type, canonical);
+    r
+}
+
+/// Reads the value of a field whose key spans `buf[pos..at)` and moves `pos` past the
+/// field.
+fn field_body(
+    buf: &[u8],
+    end: usize,
+    pos: &mut usize,
+    at: usize,
+    number: u32,
+    wire_type: u8,
+    canonical: bool,
+) -> Result<Field, WireError>
+    requires pos < at && at <= end && end <= buf.len()
+    requires 1 <= number && number <= 536870911
+    requires wire_type == 0 || wire_type == 1 || wire_type == 2 || wire_type == 5
+    ensures is_ok(result) ==> at < pos && pos <= end
+    ensures is_ok(result) ==> old(pos) < unwrap_spec(result).start
+    ensures is_ok(result) ==> unwrap_spec(result).start <= unwrap_spec(result).end
+    ensures is_ok(result) ==> unwrap_spec(result).end == pos
+    ensures is_ok(result) ==> field_in(unwrap_spec(result), buf@, old(pos) as int, pos as int)
+    ensures is_ok(result) ==> unwrap_spec(result).number == number
+    ensures is_ok(result) ==> unwrap_spec(result).wire_type == wire_type
+    ensures is_ok(result) && wire_type != 2 ==> unwrap_spec(result).start == at
+    ensures is_err(result) ==> pos == old(pos)
+{
+    let lo: usize = pos;
+    let mut p: usize = at;
+    if wire_type == 0 {
+        let v: u64 = read_varint(&buf, end, &mut p, canonical)?;
+        let f0: Field = varint_field(&buf, lo, number, v, at, p);
+        pos = p;
+        return Ok(f0);
+    }
+    if wire_type == 5 {
+        let w: u32 = read_fixed32(&buf, end, &mut p)?;
+        let f5: Field = fixed32_field(&buf, lo, number, w as u64, at, p);
+        pos = p;
+        return Ok(f5);
+    }
+    if wire_type == 1 {
+        let x: u64 = read_fixed64(&buf, end, &mut p)?;
+        let f1: Field = fixed64_field(&buf, lo, number, x, at, p);
+        pos = p;
+        return Ok(f1);
+    }
+    let n: u64 = read_varint(&buf, end, &mut p, canonical)?;
+    if n > (end - p) as u64 {
+        return Err(WireError::LengthOverrun);
+    }
+    let after: usize = p + (n as usize);
+    let f2: Field = len_field(&buf, lo, number, n, p, after);
+    pos = after;
+    Ok(f2)
+}
+
+/// A varint field whose value bytes are `buf[start..end)`.
+fn varint_field(buf: &[u8], lo: usize, number: u32, value: u64, start: usize, end: usize) -> Field
+    requires lo < start && start < end && end - start <= 10 && end <= buf.len()
+    requires 1 <= number && number <= 536870911
+    requires value == horner(buf@, start as int, end as int, 0)
+    ensures field_in(result, buf@, lo as int, end as int)
+    ensures result.number == number && result.wire_type == 0 && result.start == start && result.end == end
+{
+    Field { number: number, wire_type: 0, value: value, start: start, end: end }
+}
+
+/// A 32-bit field whose bytes are `buf[start..end)`.
+fn fixed32_field(buf: &[u8], lo: usize, number: u32, value: u64, start: usize, end: usize) -> Field
+    requires lo < start && end == start + 4 && end <= buf.len()
+    requires 1 <= number && number <= 536870911
+    requires value == le(buf@, start as int, end as int, 0)
+    ensures field_in(result, buf@, lo as int, end as int)
+    ensures result.number == number && result.wire_type == 5 && result.start == start && result.end == end
+{
+    Field { number: number, wire_type: 5, value: value, start: start, end: end }
+}
+
+/// A 64-bit field whose bytes are `buf[start..end)`.
+fn fixed64_field(buf: &[u8], lo: usize, number: u32, value: u64, start: usize, end: usize) -> Field
+    requires lo < start && end == start + 8 && end <= buf.len()
+    requires 1 <= number && number <= 536870911
+    requires value == le(buf@, start as int, end as int, 0)
+    ensures field_in(result, buf@, lo as int, end as int)
+    ensures result.number == number && result.wire_type == 1 && result.start == start && result.end == end
+{
+    Field { number: number, wire_type: 1, value: value, start: start, end: end }
+}
+
+/// A length-delimited field whose payload is `[start, end)`.
+fn len_field(buf: &[u8], lo: usize, number: u32, n: u64, start: usize, end: usize) -> Field
+    requires lo < start && start <= end && end - start == n
+    requires 1 <= number && number <= 536870911
+    ensures field_in(result, buf@, lo as int, end as int)
+    ensures result.number == number && result.wire_type == 2 && result.start == start && result.end == end
+{
+    Field { number: number, wire_type: 2, value: n, start: start, end: end }
+}
+
+pub fn seek_field(buf: &[u8], end: usize, pos: &mut usize, number: u32, canonical: bool) -> Result<Field, WireError> {
+    let first: usize = pos;
+    let mut p: usize = first;
+    while p < end
+        invariant first <= p && p <= end && pos == first
+        decreases end - p
+    {
+        let before: usize = p;
+        let r: Result<Field, WireError> = read_field(&buf, end, &mut p, canonical);
+        let f: Field = r?;
+        if f.number == number {
+            proof {
+                assert field_in(f, buf@, before as int, p as int);
+                assert first <= before && before < f.start;
+                assert field_in(f, buf@, first as int, p as int);
+            }
+            pos = p;
+            return Ok(f);
+        }
+    }
+    Err(WireError::Missing)
+}
+
+pub fn count_fields(buf: &[u8], start: usize, end: usize, canonical: bool, limit: usize) -> Result<usize, WireError> {
+    let mut p: usize = start;
+    let mut count: usize = 0;
+    while p < end
+        invariant start <= p && p <= end && count <= limit && count <= p - start
+        decreases end - p
+    {
+        if count == limit {
+            return Err(WireError::Limit);
+        }
+        let r: Result<Field, WireError> = read_field(&buf, end, &mut p, canonical);
+        r?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+pub fn count_packed_varints(buf: &[u8], start: usize, end: usize, canonical: bool) -> Result<usize, WireError> {
+    let mut p: usize = start;
+    let mut count: usize = 0;
+    while p < end
+        invariant start <= p && p <= end && count <= p - start
+        decreases end - p
+    {
+        let r: Result<u64, WireError> = read_varint(&buf, end, &mut p, canonical);
+        r?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+pub fn packed_fixed_count(start: usize, end: usize, width: usize) -> Result<usize, WireError> {
+    let n: usize = end - start;
+    if width == 4 {
+        if n % 4 != 0 {
+            return Err(WireError::Truncated);
+        }
+        return Ok(n / 4);
+    }
+    if n % 8 != 0 {
+        return Err(WireError::Truncated);
+    }
+    Ok(n / 8)
+}
+
+fn is_cont(b: u8) -> bool
+    ensures result == (128 <= b && b <= 191)
+{
+    128 <= b && b <= 191
+}
+
+/// The width of the scalar at `buf[i]`, or zero, exactly as `prost_utf8::scalar_width`.
+fn width_at(buf: &[u8], i: usize) -> usize
+    requires i < buf.len()
+    ensures result == scalar_width(buf@, i as int)
+    ensures result <= 4
+{
+    let b0: u8 = buf[i];
+    let left: usize = buf.len() - i;
+    if b0 < 128 {
+        return 1;
+    }
+    if 194 <= b0 && b0 <= 223 {
+        if left > 1 && is_cont(buf[i + 1]) {
+            return 2;
+        }
+        return 0;
+    }
+    if 224 <= b0 && b0 <= 239 {
+        if left > 2 && is_cont(buf[i + 1]) && is_cont(buf[i + 2])
+            && !(b0 == 224 && buf[i + 1] < 160)
+            && !(b0 == 237 && buf[i + 1] >= 160)
+        {
+            return 3;
+        }
+        return 0;
+    }
+    if 240 <= b0 && b0 <= 244 {
+        if left > 3 && is_cont(buf[i + 1]) && is_cont(buf[i + 2]) && is_cont(buf[i + 3])
+            && !(b0 == 240 && buf[i + 1] < 144)
+            && !(b0 == 244 && buf[i + 1] >= 144)
+        {
+            return 4;
+        }
+        return 0;
+    }
+    0
+}
+
+pub fn utf8_valid(buf: &[u8], start: usize, end: usize) -> bool {
+    let mut i: usize = start;
+    while i < end
+        invariant start <= i && i <= end
+        invariant utf8_span(buf@, start as int, end as int) == utf8_span(buf@, i as int, end as int)
+        decreases end - i
+    {
+        let w: usize = width_at(&buf, i);
+        if w == 0 {
+            proof {
+                utf8_stuck_0(buf@, i as int, end as int);
+            }
+            return false;
+        }
+        if w > end - i {
+            proof {
+                if w == 2 {
+                    utf8_stuck_2(buf@, i as int, end as int);
+                } else if w == 3 {
+                    utf8_stuck_3(buf@, i as int, end as int);
+                } else {
+                    utf8_stuck_4(buf@, i as int, end as int);
+                }
+            }
+            return false;
+        }
+        proof {
+            if w == 1 {
+                utf8_step_1(buf@, i as int, end as int);
+            } else if w == 2 {
+                utf8_step_2(buf@, i as int, end as int);
+            } else if w == 3 {
+                utf8_step_3(buf@, i as int, end as int);
+            } else {
+                utf8_step_4(buf@, i as int, end as int);
+            }
+        }
+        i = i + w;
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------------------
+// Round trips, proved for every input. Each returns `true` and its contract says so.
+
+/// A varint written by `put_varint` reads back as the same value in both modes, and
+/// `read_varint` stops right after it.
+fn varint_roundtrip(v: u64, canonical: bool) -> bool
+    ensures result
+{
+    let mut out = [0u8; 10];
+    let n: usize = put_varint(&mut out, 0, v);
+    proof {
+        stop_of_shape(out@, 0, 0, n as int, n as int);
+    }
+    let mut pos: usize = 0;
+    let r: Result<u64, WireError> = read_varint(&out, n, &mut pos, canonical);
+    match r {
+        Ok(x) => x == v && pos == n,
+        Err(_) => false,
+    }
+}
+
+/// Zigzag coding is a bijection on 64-bit integers.
+fn zigzag64_roundtrip(n: i64) -> bool
+    ensures result
+{
+    let u: u64 = zigzag64(n);
+    let back: i64 = unzigzag64(u);
+    proof {
+        if n >= 0 {
+            assert u as int == 2 * (n as int);
+            assert (u as int) % 2 == 0;
+            assert (u as int) / 2 == n as int;
+        } else {
+            assert u as int == -2 * (n as int) - 1;
+            assert (u as int) % 2 == 1;
+            assert (u as int) / 2 == -(n as int) - 1;
+        }
+    }
+    back == n
+}
+
+/// Zigzag coding is a bijection on 32-bit integers.
+fn zigzag32_roundtrip(m: i32) -> bool
+    ensures result
+{
+    let u: u32 = zigzag32(m);
+    let back: i32 = unzigzag32(u);
+    proof {
+        if m >= 0 {
+            assert u as int == 2 * (m as int);
+            assert (u as int) % 2 == 0;
+            assert (u as int) / 2 == m as int;
+        } else {
+            assert u as int == -2 * (m as int) - 1;
+            assert (u as int) % 2 == 1;
+            assert (u as int) / 2 == -(m as int) - 1;
+        }
+    }
+    back == m
+}
+
+/// `int64` values survive their varint form.
+fn int64_roundtrip(n: i64) -> bool
+    ensures result
+{
+    let v: u64 = i64_to_varint(n);
+    let back: i64 = varint_to_i64(v);
+    back == n
+}
+
+/// `int32` values survive their ten-byte varint form.
+fn int32_roundtrip(m: i32) -> bool
+    ensures result
+{
+    let v: u64 = i64_to_varint(m as i64);
+    let back: i32 = varint_to_i32(v);
+    proof {
+        if m < 0 {
+            assert v as int == (m as int + 4294967296) + 4294967295 * 4294967296;
+            assert (v as int) % 4294967296 == m as int + 4294967296;
+        } else {
+            assert v as int == m as int;
+            assert (v as int) % 4294967296 == m as int;
+        }
+    }
+    back == m
+}
+
+/// A 32-bit value reads back as written.
+fn fixed32_roundtrip(a: u32) -> bool
+    ensures result
+{
+    let mut out = [0u8; 4];
+    let n: usize = put_fixed32(&mut out, 0, a);
+    let mut pos: usize = 0;
+    let x: Result<u32, WireError> = read_fixed32(&out, n, &mut pos);
+    match x {
+        Ok(xa) => xa == a && pos == 4,
+        Err(_) => false,
+    }
+}
+
+/// A 64-bit value reads back as written.
+fn fixed64_roundtrip(b: u64) -> bool
+    ensures result
+{
+    let mut out = [0u8; 8];
+    let n: usize = put_fixed64(&mut out, 0, b);
+    let mut pos: usize = 0;
+    let y: Result<u64, WireError> = read_fixed64(&out, n, &mut pos);
+    match y {
+        Ok(yb) => yb == b && pos == 8,
+        Err(_) => false,
+    }
+}
+
+/// A key and a varint value written by `put_key` and `put_varint` read back as the same
+/// field number, wire type and value.
+fn varint_field_roundtrip(number: u32, v: u64) -> bool
+    requires 1 <= number && number <= 536870911
+    ensures result
+{
+    let mut out = [0u8; 15];
+    let k: usize = put_key(&mut out, 0, number, 0);
+    ghost let keyed = out@;
+    let n: usize = put_varint(&mut out, k, v);
+    proof {
+        horner_frame(keyed, out@, 0, k as int, 0);
+        assert forall |i in 0..k - 1| out[i] >= 128 by {
+            assert out[i] == keyed[i];
+        };
+        assert out[k - 1] == keyed[k - 1];
+        stop_of_shape(out@, 0, 0, k as int, n as int);
+        stop_of_shape(out@, k as int, k as int, n as int, n as int);
+    }
+    let mut pos: usize = 0;
+    let r: Result<u64, WireError> = read_varint(&out, n, &mut pos, true);
+    match r {
+        Ok(key) => {
+            if pos != k || key != (number as u64) * 8 {
+                return false;
+            }
+            let s: Result<u64, WireError> = read_varint(&out, n, &mut pos, true);
+            match s {
+                Ok(x) => x == v && pos == n,
+                Err(_) => false,
+            }
+        }
+        Err(_) => false,
+    }
+}
+
+#[test]
+fn round_trips_hold_at_the_limits() {
+    let a: bool = varint_roundtrip(0, true);
+    let b: bool = varint_roundtrip(18446744073709551615, false);
+    let c: bool = zigzag64_roundtrip(-9223372036854775808);
+    let d: bool = zigzag32_roundtrip(-2147483648);
+    let e: bool = int64_roundtrip(-1);
+    let f: bool = int32_roundtrip(-2147483648);
+    let g: bool = fixed32_roundtrip(4294967295);
+    let h: bool = fixed64_roundtrip(18446744073709551615);
+    let i: bool = varint_field_roundtrip(536870911, 300);
+    assert a && b && c && d && e && f && g && h && i;
+}

@@ -1,0 +1,495 @@
+fn refused(status: i64) -> Head
+    ensures result.status == status
+{
+    Head { status: status, fin: false, opcode: 0, masked: false, len: 0, k0: 0, k1: 0, k2: 0, k3: 0 }
+}
+
+fn check_first(b0: u8, b1: u8, server: bool) -> i64
+    ensures (result == 0) == first_ok(b0 as int, b1 as int, server)
+    ensures result <= 0 && result >= E_CONTROL_TOO_LONG
+{
+    let fin: bool = b0 >= 128;
+    let op: u8 = if fin { b0 - 128 } else { b0 };
+    let masked: bool = b1 >= 128;
+    let len7: u8 = if masked { b1 - 128 } else { b1 };
+    proof {
+        assert low7(b0 as int) == op as int;
+        assert low7(b1 as int) == len7 as int;
+    }
+    if op >= 16 {
+        return E_RESERVED_BITS;
+    }
+    if op > 10 || (op > 2 && op < 8) {
+        return E_OPCODE;
+    }
+    if server && !masked {
+        return E_UNMASKED;
+    }
+    if !server && masked {
+        return E_MASKED;
+    }
+    if op >= 8 {
+        if !fin {
+            return E_CONTROL_FRAGMENTED;
+        }
+        if len7 > 125 {
+            return E_CONTROL_TOO_LONG;
+        }
+    }
+    0
+}
+
+fn read_len(data: &[u8], len7: u8) -> u64
+    requires data.len() >= 2 && len7 as int == low7(data[1] as int)
+    requires len7 == 126 ==> data.len() >= 4
+    requires len7 == 127 ==> data.len() >= 10
+    ensures result == payload_len(data@)
+{
+    if len7 < 126 {
+        return len7 as u64;
+    }
+    if len7 == 126 {
+        let v16: u64 = (data[2] as u64) * 256 + (data[3] as u64);
+        proof {
+            assert be16(data@) == v16 as int;
+        }
+        return v16;
+    }
+    let v64: u64 = (data[2] as u64) * 72057594037927936 + (data[3] as u64) * 281474976710656
+        + (data[4] as u64) * 1099511627776 + (data[5] as u64) * 4294967296
+        + (data[6] as u64) * 16777216 + (data[7] as u64) * 65536 + (data[8] as u64) * 256
+        + (data[9] as u64);
+    proof {
+        assert be64(data@) == v64 as int;
+    }
+    v64
+}
+
+pub fn parse_header(data: &[u8], server: bool, max_frame: u64) -> Head {
+    let n: usize = data.len();
+    if n < 2 {
+        return refused(NEED_MORE);
+    }
+    let b0: u8 = data[0];
+    let b1: u8 = data[1];
+    let f: i64 = check_first(b0, b1, server);
+    if f < 0 {
+        return refused(f);
+    }
+    let fin: bool = b0 >= 128;
+    let op: u8 = if fin { b0 - 128 } else { b0 };
+    let masked: bool = b1 >= 128;
+    let len7: u8 = if masked { b1 - 128 } else { b1 };
+    let ext: usize = if len7 == 126 { 2 } else if len7 == 127 { 8 } else { 0 };
+    let size: usize = if masked { 6 + ext } else { 2 + ext };
+    proof {
+        assert low7(b0 as int) == op as int;
+        assert low7(b1 as int) == len7 as int;
+        assert ext_bytes(b1 as int) == ext as int;
+        assert header_len(b1 as int) == size as int;
+    }
+    if n < 2 + ext {
+        return refused(NEED_MORE);
+    }
+    let len: u64 = read_len(&data, len7);
+    if len7 == 126 && len < 126 {
+        proof {
+            assert be16(data@) == len as int;
+            assert !length_ok(data@);
+        }
+        return refused(E_LENGTH_NOT_MINIMAL);
+    }
+    if len7 == 127 && data[2] >= 128 {
+        proof {
+            assert !length_ok(data@);
+        }
+        return refused(E_LENGTH_TOO_HIGH);
+    }
+    if len7 == 127 && len < 65536 {
+        proof {
+            assert be64(data@) == len as int;
+            assert !length_ok(data@);
+        }
+        return refused(E_LENGTH_NOT_MINIMAL);
+    }
+    proof {
+        assert length_ok(data@);
+    }
+    if len > max_frame {
+        return refused(E_FRAME_TOO_LARGE);
+    }
+    if n < size {
+        return refused(NEED_MORE);
+    }
+    proof {
+        assert header_ok(data@, server, max_frame as int);
+    }
+    if masked {
+        return Head {
+            status: size as i64,
+            fin: fin,
+            opcode: op,
+            masked: true,
+            len: len,
+            k0: data[size - 4],
+            k1: data[size - 3],
+            k2: data[size - 2],
+            k3: data[size - 1],
+        };
+    }
+    Head { status: size as i64, fin: fin, opcode: op, masked: false, len: len, k0: 0, k1: 0, k2: 0, k3: 0 }
+}
+
+fn put_key(out: &mut [u8], at: usize, k0: u8, k1: u8, k2: u8, k3: u8)
+    requires at <= out.len() && 4 <= out.len() - at
+    ensures out.len() == old(out).len()
+    ensures out[at] == k0 && out[at + 1] == k1 && out[at + 2] == k2 && out[at + 3] == k3
+    ensures forall |i in 0..at| out[i] == old(out)[i]
+{
+    out[at] = k0;
+    out[at + 1] = k1;
+    out[at + 2] = k2;
+    out[at + 3] = k3;
+}
+
+fn put_be16(out: &mut [u8], v: u64)
+    requires out.len() >= 4 && v < 65536
+    ensures out.len() == old(out).len()
+    ensures out[2] * 256 + out[3] == v
+    ensures forall |i in 4..out.len()| out[i] == old(out)[i]
+{
+    out[2] = (v / 256) as u8;
+    out[3] = (v % 256) as u8;
+}
+
+fn put_be64(out: &mut [u8], v: u64)
+    requires out.len() >= 10 && v < 9223372036854775808
+    ensures out.len() == old(out).len()
+    ensures out[2] < 128
+    ensures out[2] * 72057594037927936 + out[3] * 281474976710656 + out[4] * 1099511627776
+        + out[5] * 4294967296 + out[6] * 16777216 + out[7] * 65536 + out[8] * 256 + out[9] == v
+    ensures forall |i in 10..out.len()| out[i] == old(out)[i]
+{
+    let v1: u64 = v / 256;
+    let v2: u64 = v1 / 256;
+    let v3: u64 = v2 / 256;
+    let v4: u64 = v3 / 256;
+    let v5: u64 = v4 / 256;
+    let v6: u64 = v5 / 256;
+    let v7: u64 = v6 / 256;
+    proof {
+        assert v1 < 36028797018963968;
+        assert v2 < 140737488355328;
+        assert v3 < 549755813888;
+        assert v4 < 2147483648;
+        assert v5 < 8388608;
+        assert v6 < 32768;
+        assert v7 < 128;
+    }
+    out[9] = (v % 256) as u8;
+    out[8] = (v1 % 256) as u8;
+    out[7] = (v2 % 256) as u8;
+    out[6] = (v3 % 256) as u8;
+    out[5] = (v4 % 256) as u8;
+    out[4] = (v5 % 256) as u8;
+    out[3] = (v6 % 256) as u8;
+    out[2] = v7 as u8;
+}
+
+fn first_byte(fin: bool, opcode: u8) -> u8
+    requires opcode < 16
+    ensures low7(result as int) == opcode && (result >= 128) == fin
+{
+    if fin { 128 + opcode } else { opcode }
+}
+
+fn emit7(out: &mut [u8], fin: bool, opcode: u8, len: u64, masked: bool, k0: u8, k1: u8, k2: u8, k3: u8) -> usize
+    requires known_opcode(opcode as int) && (opcode >= 8 ==> fin) && len < 126
+    requires out.len() >= (if masked { 6 } else { 2 })
+    ensures out.len() == old(out).len()
+    ensures result == (if masked { 6 } else { 2 })
+    ensures header_len(out[1] as int) == result && header_ok(out@, masked, len as int)
+    ensures payload_len(out@) == len && low7(out[0] as int) == opcode && (out[0] >= 128) == fin
+    ensures masked ==> out[result - 4] == k0 && out[result - 3] == k1 && out[result - 2] == k2
+        && out[result - 1] == k3
+{
+    let b0: u8 = first_byte(fin, opcode);
+    if masked {
+        put_key(&mut out, 2, k0, k1, k2, k3);
+        out[0] = b0;
+        out[1] = 128 + (len as u8);
+        proof {
+            assert low7(out[1] as int) == len as int;
+            assert first_ok(out[0] as int, out[1] as int, masked);
+            assert header_len(out[1] as int) == 6;
+            assert payload_len(out@) == len as int;
+            assert length_ok(out@);
+        }
+        return 6;
+    }
+    out[0] = b0;
+    out[1] = len as u8;
+    proof {
+        assert low7(out[1] as int) == len as int;
+        assert first_ok(out[0] as int, out[1] as int, masked);
+        assert header_len(out[1] as int) == 2;
+        assert payload_len(out@) == len as int;
+        assert length_ok(out@);
+    }
+    2
+}
+
+fn emit16(out: &mut [u8], fin: bool, opcode: u8, len: u64, masked: bool, k0: u8, k1: u8, k2: u8, k3: u8) -> usize
+    requires known_opcode(opcode as int) && opcode < 8 && 126 <= len && len < 65536
+    requires out.len() >= (if masked { 8 } else { 4 })
+    ensures out.len() == old(out).len()
+    ensures result == (if masked { 8 } else { 4 })
+    ensures header_len(out[1] as int) == result && header_ok(out@, masked, len as int)
+    ensures payload_len(out@) == len && low7(out[0] as int) == opcode && (out[0] >= 128) == fin
+    ensures masked ==> out[result - 4] == k0 && out[result - 3] == k1 && out[result - 2] == k2
+        && out[result - 1] == k3
+{
+    let b0: u8 = first_byte(fin, opcode);
+    if masked {
+        put_key(&mut out, 4, k0, k1, k2, k3);
+        put_be16(&mut out, len);
+        out[0] = b0;
+        out[1] = 254;
+        proof {
+            assert low7(out[1] as int) == 126;
+            assert first_ok(out[0] as int, out[1] as int, masked);
+            assert header_len(out[1] as int) == 8;
+            assert be16(out@) == len as int;
+            assert payload_len(out@) == len as int;
+            assert length_ok(out@);
+        }
+        return 8;
+    }
+    put_be16(&mut out, len);
+    out[0] = b0;
+    out[1] = 126;
+    proof {
+        assert low7(out[1] as int) == 126;
+        assert first_ok(out[0] as int, out[1] as int, masked);
+        assert header_len(out[1] as int) == 4;
+        assert be16(out@) == len as int;
+        assert payload_len(out@) == len as int;
+        assert length_ok(out@);
+    }
+    4
+}
+
+fn emit64(out: &mut [u8], fin: bool, opcode: u8, len: u64, masked: bool, k0: u8, k1: u8, k2: u8, k3: u8) -> usize
+    requires known_opcode(opcode as int) && opcode < 8 && 65536 <= len && len < 9223372036854775808
+    requires out.len() >= (if masked { 14 } else { 10 })
+    ensures out.len() == old(out).len()
+    ensures result == (if masked { 14 } else { 10 })
+    ensures header_len(out[1] as int) == result && header_ok(out@, masked, len as int)
+    ensures payload_len(out@) == len && low7(out[0] as int) == opcode && (out[0] >= 128) == fin
+    ensures masked ==> out[result - 4] == k0 && out[result - 3] == k1 && out[result - 2] == k2
+        && out[result - 1] == k3
+{
+    let b0: u8 = first_byte(fin, opcode);
+    if masked {
+        put_key(&mut out, 10, k0, k1, k2, k3);
+        put_be64(&mut out, len);
+        out[0] = b0;
+        out[1] = 255;
+        proof {
+            assert low7(out[1] as int) == 127;
+            assert first_ok(out[0] as int, out[1] as int, masked);
+            assert header_len(out[1] as int) == 14;
+            assert be64(out@) == len as int;
+            assert payload_len(out@) == len as int;
+            assert length_ok(out@);
+        }
+        return 14;
+    }
+    put_be64(&mut out, len);
+    out[0] = b0;
+    out[1] = 127;
+    proof {
+        assert low7(out[1] as int) == 127;
+        assert first_ok(out[0] as int, out[1] as int, masked);
+        assert header_len(out[1] as int) == 10;
+        assert be64(out@) == len as int;
+        assert payload_len(out@) == len as int;
+        assert length_ok(out@);
+    }
+    10
+}
+
+pub fn write_header(out: &mut [u8], fin: bool, opcode: u8, len: u64, masked: bool, k0: u8, k1: u8, k2: u8, k3: u8) -> usize {
+    if opcode > 10 || (opcode > 2 && opcode < 8) {
+        return 0;
+    }
+    if opcode >= 8 && (!fin || len > 125) {
+        return 0;
+    }
+    if len >= 9223372036854775808 {
+        return 0;
+    }
+    let ext: usize = if len < 126 { 0 } else if len < 65536 { 2 } else { 8 };
+    let size: usize = if masked { 6 + ext } else { 2 + ext };
+    if out.len() < size {
+        return 0;
+    }
+    if ext == 0 {
+        return emit7(&mut out, fin, opcode, len, masked, k0, k1, k2, k3);
+    }
+    if ext == 2 {
+        return emit16(&mut out, fin, opcode, len, masked, k0, k1, k2, k3);
+    }
+    emit64(&mut out, fin, opcode, len, masked, k0, k1, k2, k3)
+}
+
+pub fn mask_copy(src: &[u8], from: usize, len: usize, out: &mut [u8], at: usize, k0: u8, k1: u8, k2: u8, k3: u8) {
+    let n: usize = out.len();
+    let mut i: usize = 0;
+    let mut r0: u8 = k0;
+    let mut r1: u8 = k1;
+    let mut r2: u8 = k2;
+    let mut r3: u8 = k3;
+    while i < len
+        invariant i <= len && n == out.len()
+        invariant r0 == key_byte(k0, k1, k2, k3, i as int) && r1 == key_byte(k0, k1, k2, k3, (i + 1) as int)
+        invariant r2 == key_byte(k0, k1, k2, k3, (i + 2) as int) && r3 == key_byte(k0, k1, k2, k3, (i + 3) as int)
+        invariant forall |j in 0..i| out[at + j] == (src[from + j] ^ key_byte(k0, k1, k2, k3, j))
+        invariant forall |j in 0..at| out[j] == old(out)[j]
+        invariant forall |j in at + len..n| out[j] == old(out)[j]
+        decreases len - i
+    {
+        proof {
+            key_byte_step(k0, k1, k2, k3, (i + 4) as int);
+        }
+        out[at + i] = src[from + i] ^ r0;
+        let t: u8 = r0;
+        r0 = r1;
+        r1 = r2;
+        r2 = r3;
+        r3 = t;
+        i += 1;
+    }
+}
+
+pub fn mask_round_trip(src: &[u8], tmp: &mut [u8], out: &mut [u8], k0: u8, k1: u8, k2: u8, k3: u8) {
+    let n: usize = src.len();
+    mask_copy(&src, 0, n, &mut tmp, 0, k0, k1, k2, k3);
+    mask_copy(&tmp, 0, n, &mut out, 0, k0, k1, k2, k3);
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n == src.len() && n == tmp.len() && n == out.len()
+        invariant forall |j in 0..n| tmp[j] == (src[j] ^ key_byte(k0, k1, k2, k3, j))
+        invariant forall |j in 0..n| out[j] == (tmp[j] ^ key_byte(k0, k1, k2, k3, j))
+        invariant forall |j in 0..i| out[j] == src[j]
+        decreases n - i
+    {
+        proof {
+            assert tmp[i] == (src[i] ^ key_byte(k0, k1, k2, k3, i as int));
+            assert out[i] == (tmp[i] ^ key_byte(k0, k1, k2, k3, i as int));
+            xor_involution(src[i], key_byte(k0, k1, k2, k3, i as int));
+            assert out[i] == src[i];
+        }
+        i += 1;
+    }
+}
+
+pub fn close_code_ok(code: u16, profile: u8) -> bool {
+    if code >= 1000 && code <= 1003 {
+        return true;
+    }
+    if code >= 1007 && code <= 1013 {
+        return true;
+    }
+    if code == 1014 {
+        return profile == CODES_ACTIX;
+    }
+    code >= 3000 && code <= 4999
+}
+
+pub fn parse_close(d: &[u8], s: usize, e: usize, profile: u8) -> i64 {
+    if e == s {
+        return 0;
+    }
+    if e - s == 1 {
+        return E_CLOSE_SHORT;
+    }
+    let code: u16 = (d[s] as u16) * 256 + (d[s + 1] as u16);
+    if !close_code_ok(code, profile) {
+        return E_CLOSE_CODE;
+    }
+    if !valid(&d, s + 2, e) {
+        return E_CLOSE_UTF8;
+    }
+    code as i64
+}
+
+pub fn write_close(out: &mut [u8], code: u16, reason: &[u8]) -> usize {
+    if !close_code_ok(code, CODES_ACTIX) {
+        return 0;
+    }
+    let n: usize = reason.len();
+    if n > 123 || out.len() < n + 2 {
+        return 0;
+    }
+    if !valid(&reason, 0, n) {
+        return 0;
+    }
+    let m: usize = out.len();
+    out[0] = (code / 256) as u8;
+    out[1] = (code % 256) as u8;
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n + 2 <= m && m == out.len()
+        invariant out[0] * 256 + out[1] == code
+        invariant forall |j in 0..i| out[j + 2] == reason[j]
+        decreases n - i
+    {
+        out[i + 2] = reason[i];
+        i += 1;
+    }
+    n + 2
+}
+
+pub fn char_boundary_prefix(reason: &[u8], limit: usize) -> usize {
+    let n: usize = reason.len();
+    if n <= limit {
+        return n;
+    }
+    let mut end: usize = limit;
+    while end > 0
+        invariant end <= limit && limit < n
+        decreases end
+    {
+        let b: u8 = reason[end];
+        if b < 128 || b >= 192 {
+            return end;
+        }
+        end -= 1;
+    }
+    0
+}
+
+#[test]
+fn rfc_6455_section_5_7_examples() {
+    // A single-frame unmasked text message ("Hello") is a valid header for a client and
+    // refused by a server; the masked one the other way round.
+    let plain: [u8; 7] = [0x81, 0x05, 0x48, 0x65, 0x6c, 0x6c, 0x6f];
+    let h = parse_header(&plain, false, 125);
+    let as_server = parse_header(&plain, true, 125);
+    let masked: [u8; 11] = [0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58];
+    let m = parse_header(&masked, true, 125);
+    let as_client = parse_header(&masked, false, 125);
+    assert as_server.status <= 0 && as_client.status <= 0;
+    assert h.status == 0 || h.status == 2;
+    assert m.status == 0 || m.status == 6;
+}
+
+#[test]
+fn written_headers_parse_back() {
+    let mut out: [u8; 14] = [0; 14];
+    let n: usize = write_header(&mut out, true, OP_BINARY, 70000, true, 1, 2, 3, 4);
+    assert n == 14;
+    let h = parse_header(&out, true, 70000);
+    assert h.status == 14 && h.len == 70000 && h.opcode == OP_BINARY && h.fin;
+}

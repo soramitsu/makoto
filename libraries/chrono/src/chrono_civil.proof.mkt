@@ -1,0 +1,477 @@
+// Lemmas about the civil-date model. Nothing here is trusted: every lemma is
+// proved by the embedded makoto-linear/3 checker.
+
+/// Floor division by 4 steps by one exactly at multiples of 4.
+pub lemma div_step4(y: int)
+    ensures y / 4 - (y - 1) / 4 == (if y % 4 == 0 { 1 } else { 0 })
+{
+}
+
+/// Floor division by 100 steps by one exactly at multiples of 100.
+pub lemma div_step100(y: int)
+    ensures y / 100 - (y - 1) / 100 == (if y % 100 == 0 { 1 } else { 0 })
+{
+}
+
+/// Floor division by 400 steps by one exactly at multiples of 400.
+pub lemma div_step400(y: int)
+    ensures y / 400 - (y - 1) / 400 == (if y % 400 == 0 { 1 } else { 0 })
+{
+}
+
+/// Divisibility chain 400 | y => 100 | y => 4 | y.
+pub lemma div_chain(y: int)
+    ensures y % 400 == 0 ==> y % 100 == 0
+    ensures y % 100 == 0 ==> y % 4 == 0
+{
+}
+
+/// Consecutive year starts differ by the length of the year (raw form).
+pub lemma year_step_raw(y: int)
+    ensures year_start(y + 1) - year_start(y) == 365 + (if is_leap(y) { 1 } else { 0 })
+{
+    div_step4(y);
+    div_step100(y);
+    div_step400(y);
+    div_chain(y);
+}
+
+/// Consecutive year starts differ by the length of the year.
+pub lemma year_step(y: int)
+    ensures year_start(y + 1) - year_start(y) == 365 + leap_days(y)
+{
+    year_step_raw(y);
+    assert leap_days(y) == (if is_leap(y) { 1 } else { 0 });
+}
+
+/// The month-offset table is the running sum of the month lengths.
+pub lemma month_offset_step(y: int, m: int)
+    requires 1 <= m && m <= 11
+    ensures month_offset(y, m + 1) == month_offset(y, m) + days_in_month(y, m)
+{
+    if m < 2 {
+        assert month_offset(y, 2) == month_offset(y, 1) + days_in_month(y, 1);
+    } else if m < 3 {
+        assert month_offset(y, 3) == month_offset(y, 2) + days_in_month(y, 2);
+    } else if m < 4 {
+        assert month_offset(y, 4) == month_offset(y, 3) + days_in_month(y, 3);
+    } else if m < 5 {
+        assert month_offset(y, 5) == month_offset(y, 4) + days_in_month(y, 4);
+    } else if m < 6 {
+        assert month_offset(y, 6) == month_offset(y, 5) + days_in_month(y, 5);
+    } else if m < 7 {
+        assert month_offset(y, 7) == month_offset(y, 6) + days_in_month(y, 6);
+    } else if m < 8 {
+        assert month_offset(y, 8) == month_offset(y, 7) + days_in_month(y, 7);
+    } else if m < 9 {
+        assert month_offset(y, 9) == month_offset(y, 8) + days_in_month(y, 8);
+    } else if m < 10 {
+        assert month_offset(y, 10) == month_offset(y, 9) + days_in_month(y, 9);
+    } else if m < 11 {
+        assert month_offset(y, 11) == month_offset(y, 10) + days_in_month(y, 10);
+    } else {
+        assert month_offset(y, 12) == month_offset(y, 11) + days_in_month(y, 11);
+    }
+}
+
+/// December ends the year.
+pub lemma month_offset_year_end(y: int)
+    ensures month_offset(y, 12) + days_in_month(y, 12) == year_start(y + 1) - year_start(y)
+{
+    year_step(y);
+}
+
+/// The March-based closed form of the month offsets from March to December:
+/// month_offset(y, mp + 3) = 59 + leap + floor((153 mp + 2) / 5).
+pub lemma month_table(y: int, mp: int)
+    requires 0 <= mp && mp <= 9
+    ensures month_offset(y, mp + 3) == 59 + leap_days(y) + (153 * mp + 2) / 5
+{
+    if mp == 0 {
+        assert (153 * mp + 2) / 5 == 0;
+    } else if mp == 1 {
+        assert (153 * mp + 2) / 5 == 31;
+    } else if mp == 2 {
+        assert (153 * mp + 2) / 5 == 61;
+    } else if mp == 3 {
+        assert (153 * mp + 2) / 5 == 92;
+    } else if mp == 4 {
+        assert (153 * mp + 2) / 5 == 122;
+    } else if mp == 5 {
+        assert (153 * mp + 2) / 5 == 153;
+    } else if mp == 6 {
+        assert (153 * mp + 2) / 5 == 184;
+    } else if mp == 7 {
+        assert (153 * mp + 2) / 5 == 214;
+    } else if mp == 8 {
+        assert (153 * mp + 2) / 5 == 245;
+    } else {
+        assert (153 * mp + 2) / 5 == 275;
+    }
+}
+
+/// Shifting a year by a whole number of 400-year eras shifts its start by
+/// 146097 days per era. Used with the executable shift of 2_500_001 eras.
+pub lemma year_start_shift(y: int)
+    ensures year_start(y + 1000000400) == year_start(y) + 365242646097
+{
+    assert (y + 1000000400 - 1) / 4 == (y - 1) / 4 + 250000100;
+    assert (y + 1000000400 - 1) / 100 == (y - 1) / 100 + 10000004;
+    assert (y + 1000000400 - 1) / 400 == (y - 1) / 400 + 2500001;
+}
+
+
+/// The shifted closed form agrees with the model.
+pub lemma shifted_start_model(q: int)
+    ensures shifted_start(q) == year_start(q - 1000000400) + 365243365624
+{
+    assert (q - 1) / 4 == (q - 1000000400 - 1) / 4 + 250000100;
+    assert (q - 1) / 100 == (q - 1000000400 - 1) / 100 + 10000004;
+    assert (q - 1) / 400 == (q - 1000000400 - 1) / 400 + 2500001;
+}
+
+/// Leap years repeat every 400 years.
+pub lemma leap_shift(y: int)
+    ensures leap_days(y + 1000000400) == leap_days(y)
+{
+    assert (y + 1000000400) % 4 == y % 4;
+    assert (y + 1000000400) % 100 == y % 100;
+    assert (y + 1000000400) % 400 == y % 400;
+}
+
+/// The March-year estimate used by `civil_from_days`: with
+/// e = floor(400 (zz - 61) / 146097), the shifted day zz lies in March-year e
+/// or e + 1 (March 1 of shifted year q is shifted_start(q + 1) - 306).
+pub lemma march_estimate(zz: int)
+    requires 61 <= zz
+    ensures shifted_start((400 * (zz - 61)) / 146097 + 1) - 306 <= zz
+    ensures zz < shifted_start((400 * (zz - 61)) / 146097 + 3) - 306
+{
+}
+
+/// Decoding a day of the March-based year in March..December (doy < 306):
+/// mp = floor((5 doy + 2) / 153) and d = doy - floor((153 mp + 2) / 5) + 1.
+pub lemma decode_spring(y: int, doy: int, mp: int, d: int)
+    requires 0 <= doy && doy < 306
+    requires mp == (5 * doy + 2) / 153
+    requires d == doy - (153 * mp + 2) / 5 + 1
+    ensures 0 <= mp && mp <= 9
+    ensures valid_date(y, mp + 3, d)
+    ensures month_offset(y, mp + 3) + d - 1 == 59 + leap_days(y) + doy
+{
+    month_table(y, mp);
+    if mp < 1 {
+        assert mp == 0;
+        assert (153 * mp + 2) / 5 == 0;
+        assert d == doy - 0 + 1;
+        assert valid_date(y, 3, d);
+        assert valid_date(y, mp + 3, d);
+    } else if mp < 2 {
+        assert mp == 1;
+        assert (153 * mp + 2) / 5 == 31;
+        assert d == doy - 31 + 1;
+        assert valid_date(y, 4, d);
+        assert valid_date(y, mp + 3, d);
+    } else if mp < 3 {
+        assert mp == 2;
+        assert (153 * mp + 2) / 5 == 61;
+        assert d == doy - 61 + 1;
+        assert valid_date(y, 5, d);
+        assert valid_date(y, mp + 3, d);
+    } else if mp < 4 {
+        assert mp == 3;
+        assert (153 * mp + 2) / 5 == 92;
+        assert d == doy - 92 + 1;
+        assert valid_date(y, 6, d);
+        assert valid_date(y, mp + 3, d);
+    } else if mp < 5 {
+        assert mp == 4;
+        assert (153 * mp + 2) / 5 == 122;
+        assert d == doy - 122 + 1;
+        assert valid_date(y, 7, d);
+        assert valid_date(y, mp + 3, d);
+    } else if mp < 6 {
+        assert mp == 5;
+        assert (153 * mp + 2) / 5 == 153;
+        assert d == doy - 153 + 1;
+        assert valid_date(y, 8, d);
+        assert valid_date(y, mp + 3, d);
+    } else if mp < 7 {
+        assert mp == 6;
+        assert (153 * mp + 2) / 5 == 184;
+        assert d == doy - 184 + 1;
+        assert valid_date(y, 9, d);
+        assert valid_date(y, mp + 3, d);
+    } else if mp < 8 {
+        assert mp == 7;
+        assert (153 * mp + 2) / 5 == 214;
+        assert d == doy - 214 + 1;
+        assert valid_date(y, 10, d);
+        assert valid_date(y, mp + 3, d);
+    } else if mp < 9 {
+        assert mp == 8;
+        assert (153 * mp + 2) / 5 == 245;
+        assert d == doy - 245 + 1;
+        assert valid_date(y, 11, d);
+        assert valid_date(y, mp + 3, d);
+    } else {
+        assert mp == 9;
+        assert (153 * mp + 2) / 5 == 275;
+        assert d == doy - 275 + 1;
+        assert valid_date(y, 12, d);
+        assert valid_date(y, mp + 3, d);
+    }
+}
+
+/// Decoding a day of the March-based year in January..February of the next
+/// calendar year y + 1 (306 <= doy < 365 + leap_days(y + 1)).
+pub lemma decode_winter(y: int, doy: int, mp: int, d: int)
+    requires 306 <= doy && doy < 365 + leap_days(y + 1)
+    requires mp == (5 * doy + 2) / 153
+    requires d == doy - (153 * mp + 2) / 5 + 1
+    ensures 10 <= mp && mp <= 11
+    ensures valid_date(y + 1, mp - 9, d)
+    ensures month_offset(y + 1, mp - 9) + d - 1 == doy - 306
+{
+    if doy < 337 {
+        assert mp == 10;
+        assert d == doy - 305;
+        assert valid_date(y + 1, 1, d);
+        assert valid_date(y + 1, mp - 9, d);
+    } else {
+        assert mp == 11;
+        assert d == doy - 336;
+        assert days_in_month(y + 1, 2) == 28 + leap_days(y + 1);
+        assert valid_date(y + 1, 2, d);
+        assert valid_date(y + 1, mp - 9, d);
+    }
+}
+
+/// The March-year window used by `civil_from_days`, in shifted terms. With
+/// e = floor(400 (zz - 61) / 146097) and n = e + 1, the shifted day zz lies
+/// between March 1 of shifted years e and e + 2.
+pub lemma march_window(zz: int, e: int, n: int)
+    requires 61 <= zz
+    requires e == (400 * (zz - 61)) / 146097
+    requires n == e + 1
+    ensures shifted_start(n) - 306 <= zz
+    ensures zz < shifted_start(n + 2) - 306
+    ensures shifted_start(n + 1) - shifted_start(n) == 365 + leap_days(n)
+    ensures shifted_start(n + 2) - shifted_start(n + 1) == 365 + leap_days(n + 1)
+{
+    march_estimate(zz);
+    shifted_start_model(n);
+    shifted_start_model(n + 1);
+    shifted_start_model(n + 2);
+    year_step(n - 1000000400);
+    year_step(n + 1 - 1000000400);
+    leap_shift(n - 1000000400);
+    leap_shift(n + 1 - 1000000400);
+}
+
+/// A day doy (< 306) of the March-year of shifted year q is in March..December
+/// of calendar year q - 1_000_000_400.
+pub lemma decode_spring_shifted(q: int, doy: int, mp: int, d: int, y: int, m: int)
+    requires 0 <= doy && doy < 306
+    requires mp == (5 * doy + 2) / 153
+    requires d == doy - (153 * mp + 2) / 5 + 1
+    requires y == q - 1000000400
+    requires m == mp + 3
+    ensures 0 <= mp && mp <= 9
+    ensures 1 <= d && d <= 31
+    ensures valid_date(y, m, d)
+    ensures day_number(y, m, d) == doy + shifted_start(q + 1) - 306 - 365243365624
+{
+    decode_spring(q - 1000000400, doy, mp, d);
+    shifted_start_model(q + 1);
+    year_step(q - 1000000400);
+}
+
+/// A day doy (>= 306) of the March-year of shifted year q is in January or
+/// February of calendar year q - 1_000_000_400 + 1.
+pub lemma decode_winter_shifted(q: int, doy: int, mp: int, d: int, y: int, m: int)
+    requires 306 <= doy && doy < 365 + leap_days(q + 1)
+    requires mp == (5 * doy + 2) / 153
+    requires d == doy - (153 * mp + 2) / 5 + 1
+    requires y == q - 1000000400 + 1
+    requires m == mp - 9
+    ensures 10 <= mp && mp <= 11
+    ensures 1 <= d && d <= 31
+    ensures valid_date(y, m, d)
+    ensures day_number(y, m, d) == doy + shifted_start(q + 1) - 306 - 365243365624
+{
+    leap_shift(q - 1000000400 + 1);
+    decode_winter(q - 1000000400, doy, mp, d);
+    shifted_start_model(q + 1);
+}
+
+/// Day number of a date in March..December from the shifted closed form.
+pub lemma encode_spring(y: int, m: int, d: int, q: int, mp: int)
+    requires 3 <= m && m <= 12
+    requires mp == m - 3
+    requires q == y + 1000000400
+    ensures day_number(y, m, d) == shifted_start(q + 1) - 306 + (153 * mp + 2) / 5 + d - 1 - 365243365624
+{
+    month_table(y, mp);
+    year_step(y);
+    shifted_start_model(q + 1);
+}
+
+/// Day number of a date in January..February from the shifted closed form.
+pub lemma encode_winter(y: int, m: int, d: int, q: int, mp: int)
+    requires 1 <= m && m <= 2
+    requires mp == m + 9
+    requires q == y + 1000000400
+    ensures day_number(y, m, d) == shifted_start(q) - 306 + (153 * mp + 2) / 5 + d - 1 - 365243365624
+{
+    shifted_start_model(q);
+    if m == 1 {
+        assert (153 * mp + 2) / 5 == 306;
+    } else {
+        assert (153 * mp + 2) / 5 == 337;
+    }
+}
+
+/// Linear envelope of the shifted closed form: 365.2425 per year within two days.
+pub lemma shifted_start_envelope(x: int)
+    ensures 400 * shifted_start(x) >= 146097 * (x - 1) + 146000 - 700
+    ensures 400 * shifted_start(x) <= 146097 * (x - 1) + 146000 + 396
+{
+}
+
+/// The March-year selected for a supported shifted day lies in the supported
+/// range, and the boundary March-years contribute only their in-range part.
+pub lemma march_year_bounds(q: int, zz: int, doy: int)
+    requires 146096 <= zz && zz <= 730485146461
+    requires doy + shifted_start(q + 1) - 306 == zz
+    requires 0 <= doy && doy < 366
+    ensures 399 <= q && q <= 2000000400
+    ensures q == 399 ==> doy >= 306
+    ensures q == 2000000400 ==> doy < 306
+{
+    shifted_start_envelope(q + 1);
+    if q == 399 {
+        assert shifted_start(400) == 146096;
+    }
+    if q == 2000000400 {
+        assert shifted_start(2000000401) == 730485146462;
+    }
+}
+
+/// A leap correction is zero or one.
+pub lemma leap_days_bounds(y: int)
+    ensures 0 <= leap_days(y) && leap_days(y) <= 1
+{
+    if is_leap(y) {
+        assert leap_days(y) == 1;
+    } else {
+        assert leap_days(y) == 0;
+    }
+}
+
+/// Months have 28 to 31 days.
+pub lemma days_in_month_bounds(y: int, m: int)
+    ensures 28 <= days_in_month(y, m) && days_in_month(y, m) <= 31
+{
+    leap_days_bounds(y);
+}
+
+/// Month offsets are non-negative.
+pub lemma month_offset_nonneg(y: int, m: int)
+    ensures month_offset(y, m) >= 0
+{
+    leap_days_bounds(y);
+}
+
+/// A month ends within its year.
+pub lemma month_end_within_year(y: int, m: int)
+    requires 1 <= m && m <= 12
+    ensures month_offset(y, m) + days_in_month(y, m) <= 365 + leap_days(y)
+{
+    if m < 2 {
+        assert month_offset(y, 1) + days_in_month(y, 1) <= 365 + leap_days(y);
+    } else if m < 3 {
+        assert month_offset(y, 2) + days_in_month(y, 2) <= 365 + leap_days(y);
+    } else if m < 4 {
+        assert month_offset(y, 3) + days_in_month(y, 3) <= 365 + leap_days(y);
+    } else if m < 5 {
+        assert month_offset(y, 4) + days_in_month(y, 4) <= 365 + leap_days(y);
+    } else if m < 6 {
+        assert month_offset(y, 5) + days_in_month(y, 5) <= 365 + leap_days(y);
+    } else if m < 7 {
+        assert month_offset(y, 6) + days_in_month(y, 6) <= 365 + leap_days(y);
+    } else if m < 8 {
+        assert month_offset(y, 7) + days_in_month(y, 7) <= 365 + leap_days(y);
+    } else if m < 9 {
+        assert month_offset(y, 8) + days_in_month(y, 8) <= 365 + leap_days(y);
+    } else if m < 10 {
+        assert month_offset(y, 9) + days_in_month(y, 9) <= 365 + leap_days(y);
+    } else if m < 11 {
+        assert month_offset(y, 10) + days_in_month(y, 10) <= 365 + leap_days(y);
+    } else if m < 12 {
+        assert month_offset(y, 11) + days_in_month(y, 11) <= 365 + leap_days(y);
+    } else {
+        assert month_offset(y, 12) + days_in_month(y, 12) <= 365 + leap_days(y);
+    }
+}
+
+/// A valid date lies within its year, and so does the whole of its month.
+pub lemma date_in_year(y: int, m: int, d: int)
+    requires valid_date(y, m, d)
+    ensures year_start(y) <= day_number(y, m, d)
+    ensures day_number(y, m, 1) == day_number(y, m, d) - d + 1
+    ensures day_number(y, m, 1) + days_in_month(y, m) <= year_start(y + 1)
+{
+    month_end_within_year(y, m);
+    month_offset_nonneg(y, m);
+    year_step(y);
+}
+
+/// Year starts increase with the year.
+pub lemma year_start_monotone(a: int, b: int)
+    requires a < b
+    ensures year_start(a + 1) <= year_start(b)
+{
+    if b > a + 1 {
+        assert 400 * year_start(b) >= 146097 * b - 287811596;
+        assert 400 * year_start(a + 1) <= 146097 * (a + 1) - 287810501;
+    }
+}
+
+/// Months of one year follow each other.
+pub lemma month_offset_monotone(y: int, a: int, b: int)
+    requires 1 <= a && a < b && b <= 12
+    ensures month_offset(y, a) + days_in_month(y, a) <= month_offset(y, b)
+    decreases b - a
+{
+    if b == a + 1 {
+        month_offset_step(y, a);
+    } else {
+        month_offset_monotone(y, a, b - 1);
+        month_offset_step(y, b - 1);
+        days_in_month_bounds(y, b - 1);
+    }
+}
+
+/// Distinct valid dates have distinct day numbers: the date with a given day
+/// number is unique.
+pub lemma day_number_injective(y1: int, m1: int, d1: int, y2: int, m2: int, d2: int)
+    requires valid_date(y1, m1, d1)
+    requires valid_date(y2, m2, d2)
+    requires day_number(y1, m1, d1) == day_number(y2, m2, d2)
+    ensures y1 == y2 && m1 == m2 && d1 == d2
+{
+    date_in_year(y1, m1, d1);
+    date_in_year(y2, m2, d2);
+    if y1 < y2 {
+        year_start_monotone(y1, y2);
+    } else if y2 < y1 {
+        year_start_monotone(y2, y1);
+    } else {
+        if m1 < m2 {
+            month_offset_monotone(y1, m1, m2);
+        } else if m2 < m1 {
+            month_offset_monotone(y1, m2, m1);
+        }
+    }
+}

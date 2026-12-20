@@ -570,6 +570,146 @@ MAKOTO_TEST_SAIL_ADAPTER="$work/adapter/sail-steps" MAKOTO_SAIL_RUN="$whole/run"
   "$py" -OB "$d/vector_continuous_tests.py" -v
 ```
 
+### Guarded instruction replay
+
+[step_replay.py](step_replay.py) adds an independent instruction
+interpreter, a second observation channel and an allocation monitor to
+the uninterrupted run. Use the same evidence, runtime, model snapshot,
+decoder sources and local Lean installation as above. Each output must
+be new. The capture needs several GiB of disk space. Live mode links
+the guarded model, boots it once and checks its recordings. Archive
+mode runs the independent checks on private copies and never executes
+a program from the supplied directory.
+
+```sh
+"$py" -OB "$d/step_replay.py" --evidence "$e" --snapshot "$work/armv9.c.gz" \
+  --sail-source "$sail" --runtime "$work/runtime/lib" --gmp "$(brew --prefix gmp)" \
+  --lean-bin "$LEAN_BIN" --jobs 5 --output "$work/steps"
+"$py" -OB "$d/step_replay.py" --evidence "$e" --snapshot "$work/armv9.c.gz" \
+  --sail-source "$sail" --archive "$work/steps/run" --lean-bin "$LEAN_BIN" \
+  --jobs 5 --output "$work/rechecked"
+cmp "$work/steps/retail/checked.json" "$work/rechecked/retail/checked.json"
+"$py" -OB "$d/sail_heap_tests.py" --build "$work/steps/model" --run "$work/steps/run"
+MAKOTO_TEST_STEP_RUNNER="$work/rechecked/retail/lean/check-steps" \
+  MAKOTO_TEST_STEP_RUN="$work/steps/run" "$py" -OB "$d/step_replay_tests.py"
+```
+
+Only use a locally built, trusted model and runner in these tests.
+Keep archive inputs outside the build directories.
+
+The 2026-12-20 capture used the pinned generated model object built
+locally with the allocation guards. Regenerating the C sources and
+headers reproduced every build input. The archived report records a
+separate replay of the completed live capture. See the [qualification
+log and reproduction commands](../../../docs/native-proof-tasks.md#guarded-arm64-retail-replay-on-2026-12-20).
+The full-run check fixes all twelve heap counters for this observer
+and build profile. A change to its instrumentation or allocation
+behavior requires a new qualification.
+
+#### What each instruction establishes
+
+[RetailDecode](RetailDecode.lean) decodes the instruction fields at
+the reached retail sites. Its domain is the loaded image and audited PC
+schedule. It does not implement arbitrary A64 encodings. A [caller regression](RetailImmediates.lean) distinguishes the six
+MOV aliases of ORR immediate, which preserve flags, from TST, which
+updates them. The [array
+backend](RetailBackend.lean) refetches the word, computes the next PC
+and explicit writes, checks the access policy and replays the ordered
+bytes. No later state or register values come from the recorder.
+[RetailRefinement](RetailRefinement.lean) proves that a successful
+backend step on a valid state implements the normal instruction
+semantics, preserves register widths and respects the store policy.
+
+[step_stream.h](step_stream.h) records one little-endian packet for
+each instruction. The header contains the next PC, fetched word,
+event count, data count, write bit and changed-slot count. A tag denotes
+one descriptor byte, instruction byte or indexed data occurrence in
+time order. Data occurrences carry an address and byte even when a
+write leaves memory unchanged. A change carries its index and 64-bit
+value. [RetailDelta](RetailDelta.lean) and [RetailPacket](RetailPacket.lean)
+cover all 97 slots, including both halves of every Q register, and
+prove that successful records partition the input. [RetailTransfer](RetailTransfer.lean)
+checks the transfer order. [RetailCoalescing](RetailCoalescing.lean)
+relates shared descriptor reads to the per-byte checks for the 13
+boot spans. The monitor checks descriptor values before emitting tags.
+
+[OperationalEffects](OperationalEffects.lean) derives faithful step
+semantics for the bounded script machine, including traps. The
+[guarded interpretation](OperationalGuard.lean) checks the selected
+control and translation profile. [OperationalTrace](OperationalTrace.lean)
+proves that changing hidden cells while keeping the values actually
+read unchanged preserves the ordered modeled trace and visible outcome,
+including early faults. This theorem concerns the modeled events.
+The Arm model contains other controls, such as debug halt, that can
+affect real execution.
+
+[RetailWalk](RetailWalk.lean) inverts both loops of the replay function
+used by the executable. [RetailSchedule](RetailSchedule.lean) recovers
+the ordered PCs and all 33 closing observations from successful replay.
+[RetailWire](RetailWire.lean) reconstructs the visible states from
+the recorded slots and buffers. [RetailEnd.result](RetailEnd.lean)
+derives each published byte from replay acceptance and a reference
+record. The record describes only the opening, the seed and code
+images, the PC schedule and the reference checkpoints. The theorem
+constructs a bank satisfying the control and translation profile.
+The trace theorem also permits any other bank satisfying that profile.
+
+The kernel checks these implications. The native Lean executable
+evaluates the large concrete run. The Lean compiler, external loaders,
+extraction of the observations and the connection to the pinned Sail
+implementation remain trusted.
+
+#### Indirect register storage
+
+[sail_heap.c](sail_heap.c) tracks allocation extents and distinct
+identities across resizing. It watches reachable headers, vector
+pointers, capacities and limb locations at instruction boundaries.
+The [instrumenter](sail_heap.py) guards 516 vector accesses in the
+generated model and 168 explicit long-bit header dereferences in the
+runtime. The observer also checks Z register access before import and
+sampling. Zero-capacity GMP limb storage grants no byte access.
+
+[HeapSafety](HeapSafety.lean), [HeapABI](HeapABI.lean) and
+[HeapProvenance](HeapProvenance.lean) check byte ranges, LP64
+arithmetic, owner and parent relationships, disjointness and allocation
+lifetimes. [OperationalHeap](OperationalHeap.lean) connects successful
+modeled heap events to the current allocation table. An old allocation
+identifier cannot authorize an operation after an address is reused.
+The tables cover register storage. Temporary allocations in the C process
+are outside that proof.
+
+The [isolated first instruction](sail_heap_epoch.py) additionally
+records allocator and runtime operations across a resize. This uses
+a separate process whose first instruction packet is compared to the
+continuous capture. ASLR addresses vary. The event proof requires
+the observed same-address resize. The following commands regenerate
+the request from the pinned fixture.
+
+```sh
+"$py" -OB - "$d" "$e" "$work/request" <<'PY'
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[1])
+import vector_continuous as c
+live, columns, _ = c.seg.fixtures((Path(sys.argv[2])/"niuepay-vector/chain/measure").read_bytes())
+with Path(sys.argv[3]).open("xb") as f:
+    f.write(c.boot_image(live, columns)[0])
+PY
+"$py" -OB "$d/sail_heap_epoch.py" --build "$work/steps/model" --request "$work/request" \
+  --output "$work/epoch" --mutations
+"$py" -OB "$d/heap_certificate.py" --heap "$work/epoch/heap.bin" --samples 2 \
+  --epoch --lean-bin "$LEAN_BIN" --output "$work/epoch-proof"
+MAKOTO_TEST_HEAP_LEAN="$work/epoch-proof/lean" MAKOTO_TEST_LEAN_BIN="$LEAN_BIN" \
+  MAKOTO_TEST_EPOCH_RUN="$work/epoch" "$py" -OB "$d/heap_certificate_tests.py"
+```
+
+The API and allocator observations do not expose GMP internals.
+Allocation IDs belong to the monitor and the model. Raw C pointers
+do not carry them. A boundary snapshot cannot exclude transient
+changes inside a step. Native memory provenance, correspondence of
+all instrumented operations to the modeled events and absence of
+races remain assumptions.
+
 ## Whole executions and limits
 
 [Batch execution](vector_execution.py) runs 246 complete calls per

@@ -1,6 +1,6 @@
 import audit.NativeProof.LoopCutSource
 
-/-! Loop cut facts in an abstract local-slot semantics of Core blocks.
+/-! Loop cut facts in an abstract local-slot semantics of rules-1 Core blocks.
 
 At a `while` statement Ukehi gives a fresh version to each local of the
 modified set of the head and body that `init_after` selects and that has a
@@ -30,8 +30,13 @@ about a model of that step.
 
 Scope of the semantics. `Block` is a hand-written relation over
 `Nat → Option V`; there is no theorem relating it to the interpreter. It is
-meant to admit, for validated Core and normal completion, every caller-slot
-effect of `makoto-interp` (checked by code comparison only): written values are
+meant to admit, for validated 0.1 Core and normal completion, every caller-slot
+effect of `makoto-interp` (checked by code comparison only). The rules-1
+admission scan excludes payload bindings, transfers to outer loops and the
+other 0.2 forms. The model observes the value held by a slot, so switching
+a whole aggregate from private to shared storage on a copy or shared loan
+leaves the observed slot unchanged. Exclusive loans are compared after
+`complete_call` commits each write. The written values are
 arbitrary, every branch, arm and loop exit is allowed, an assignment or `&mut`
 argument may replace its whole root, every ghost step may be skipped, and the
 nested steps of an assertion proof may run any number of times. It does not
@@ -49,7 +54,7 @@ execution for entry simulation are outside this module.
 
 The 41 Booleans of `LoopCutSource` are set by `loop_cut.py` from the presence
 of reviewed text snippets in Ukehi's `modified_set`, in the cut and allocator
-of `while_` and `alloc_at`, and in `enumerate` and the validator's
+of `while_` and `alloc_at`, and in `enumerate_with` and the validator's
 loop-condition and move rules. Flipping a flag makes this module fail to
 compile; that tests the sensitivity of the proof to the flag, not the behavior
 of changed Rust, which is never compiled. -/
@@ -398,7 +403,7 @@ def Cut (head body : List Stmt) (l : Nat) : Prop :=
   (cutHead = true ∧ ModBlock l head) ∨ (cutBody = true ∧ ModBlock l body)
 
 /-- A non-moving loop condition, a premise. By code inspection validation
-supplies it: `enumerate` validates the program first, the validator requires
+supplies it. `enumerate_with` validates the program first, `loop_round` requires
 type `bool`, `bool` is a Copy type, and a `Move` of a Copy-typed local is
 refused (`validate.rs`). The flags record those snippets. -/
 def ValidCond (c : Operand) : Prop :=

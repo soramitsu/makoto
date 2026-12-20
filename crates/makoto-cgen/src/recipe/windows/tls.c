@@ -11,6 +11,7 @@
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <openssl/pem.h>
+#include <openssl/x509v3.h>
 #include "tls.h"
 
 struct mk_tls {
@@ -185,6 +186,9 @@ int64_t mk_tls_prepare(mk_tls **result, uintptr_t fd, enum mk_tls_mode mode,
         bool verify = mode != MK_TLS_CONNECT;
         unsigned char ip[16];
         bool literal = InetPtonA(AF_INET, name, ip) == 1 || InetPtonA(AF_INET6, name, ip) == 1;
+        // Never the subject CN, never a partial wildcard (D-209), as in host_net.c.
+        if (verify)
+            SSL_set_hostflags(ssl, X509_CHECK_FLAG_NEVER_CHECK_SUBJECT | X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
         if (verify && (literal ? X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), name)
                                : SSL_set1_host(ssl, name)) != 1) err = -22;
         if (!err && (!verify || !literal) && SSL_set_tlsext_host_name(ssl, name) != 1) err = -22;

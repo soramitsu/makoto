@@ -1,0 +1,400 @@
+// Signature verification and `decode` of jsonwebtoken 10.4 with the
+// aws_lc_rs backend, for the algorithms the Niue services use (EdDSA,
+// ES256, RS256). Every other algorithm fails closed with `UNSUPPORTED`.
+//
+// `decode` follows decoding.rs step by step: split, header, allow-list,
+// key family (`verifier_factory`), family of every allowed algorithm,
+// signature over `header.payload`, payload, claims. The caller's claims type
+// is checked by the caller on the returned payload (NOTES.md).
+//
+// Every record here holds scalars only (the checker does not follow records
+// nested in records through `Result`).
+
+use json_scan::Span;
+use jwt_claims::ClaimsView;
+use jwt_claims::Validation;
+
+/// A decoded header: its algorithm, the spans of the `typ` and `kid` string
+/// tokens in the caller's header buffer (`0..0` when absent or null), and the
+/// length of the header JSON in that buffer.
+#[derive(Copy)]
+pub struct HeaderOnly {
+    pub alg: u8,
+    pub typ_start: usize,
+    pub typ_end: usize,
+    pub kid_start: usize,
+    pub kid_end: usize,
+    pub header_len: usize,
+}
+
+/// A token that passed `decode`. The header fields are as in `HeaderOnly`
+/// (spans index the header buffer); the payload buffer holds `payload_len`
+/// bytes of claims JSON; `allowed_index` is where the header algorithm sits
+/// in the allow-list. The claim fields are the `TryParse` states (and values
+/// of `exp`, `nbf`) of `jwt_claims::ClaimsView` for those claims.
+#[derive(Copy)]
+pub struct Decoded {
+    pub alg: u8,
+    pub typ_start: usize,
+    pub typ_end: usize,
+    pub kid_start: usize,
+    pub kid_end: usize,
+    pub header_len: usize,
+    pub payload_len: usize,
+    pub allowed_index: usize,
+    pub exp_state: u8,
+    pub exp: u64,
+    pub nbf_state: u8,
+    pub nbf: u64,
+    pub sub_state: u8,
+    pub iss_state: u8,
+    pub aud_state: u8,
+}
+
+/// The first index of `alg` in `allowed`, or `allowed.len()`.
+pub fn position(allowed: &[u8], alg: u8) -> usize
+    ensures result <= allowed.len()
+    ensures result < allowed.len() ==> allowed[result] == alg
+    ensures forall |k in 0..result| allowed[k] != alg;
+
+example position([12u8], 12) == 0;
+example position([6u8, 4], 4) == 1;
+example position([12u8], 6) == 1;
+example position([], 6) == 0;
+example position([12u8], 12) != 1;
+
+/// The first index of `allowed` whose algorithm is not of family `f`, or
+/// `allowed.len()` when all are.
+pub fn first_other_family(allowed: &[u8], f: u8) -> usize
+    requires 1 <= f && f <= 4
+    ensures result <= allowed.len()
+    ensures forall |k in 0..result| jwt_alg::in_family(allowed[k] as int, f as int)
+    ensures result < allowed.len() ==> !jwt_alg::in_family(allowed[result] as int, f as int);
+
+example first_other_family([12u8], 4) == 1;
+example first_other_family([6u8, 4], 2) == 1;
+example first_other_family([6u8, 7], 2) == 2;
+example first_other_family([12u8], 4) != 2;
+
+/// The Ed25519 point encoding `key` has a canonical y coordinate (its low
+/// 255 bits, little-endian, are below 2^255 - 19, which is exactly when the
+/// formula below fails). AWS-LC refuses a key that fails this before
+/// verifying: s2n-bignum `edwards25519_decode` (the path on x86-64 and
+/// aarch64) and the portable `x25519_ge_frombytes_vartime` both reject
+/// y >= p; ed25519_dalek's decompression does not.
+pub fn ed_key_canonical(key: &[u8]) -> bool
+    requires key.len() == 32
+    ensures (key[31] % 128 == 127 && key[0] >= 237 && key[1] == 255 && key[2] == 255 && key[3] == 255 && key[4] == 255 &&
+        key[5] == 255 && key[6] == 255 && key[7] == 255 && key[8] == 255 && key[9] == 255 && key[10] == 255 &&
+        key[11] == 255 && key[12] == 255 && key[13] == 255 && key[14] == 255 && key[15] == 255 && key[16] == 255 &&
+        key[17] == 255 && key[18] == 255 && key[19] == 255 && key[20] == 255 && key[21] == 255 && key[22] == 255 &&
+        key[23] == 255 && key[24] == 255 && key[25] == 255 && key[26] == 255 && key[27] == 255 && key[28] == 255 &&
+        key[29] == 255 && key[30] == 255) ==> !result
+    ensures !result ==> (key[31] % 128 == 127 && key[0] >= 237 && key[1] == 255 && key[2] == 255 && key[3] == 255 && key[4] == 255 &&
+        key[5] == 255 && key[6] == 255 && key[7] == 255 && key[8] == 255 && key[9] == 255 && key[10] == 255 &&
+        key[11] == 255 && key[12] == 255 && key[13] == 255 && key[14] == 255 && key[15] == 255 && key[16] == 255 &&
+        key[17] == 255 && key[18] == 255 && key[19] == 255 && key[20] == 255 && key[21] == 255 && key[22] == 255 &&
+        key[23] == 255 && key[24] == 255 && key[25] == 255 && key[26] == 255 && key[27] == 255 && key[28] == 255 &&
+        key[29] == 255 && key[30] == 255);
+
+example ed_key_canonical([0u8; 32]) == true;
+example ed_key_canonical([237u8, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 127]) == false;
+example ed_key_canonical([255u8, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255]) == false;
+example ed_key_canonical([236u8, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 127]) == true;
+example ed_key_canonical([0u8; 32]) != false;
+
+/// EdDSA over `message` with a raw 32-byte Ed25519 key and a 64-byte
+/// signature as AWS-LC `ED25519_verify` decides it, except that the small-order
+/// keys and R points AWS-LC accepts are refused: a canonical key
+/// (`ed_key_canonical`), then ed25519_dalek `verify_strict` (S below L, R
+/// compared by its canonical encoding, cofactorless equation; NOTES.md
+/// "EdDSA").
+pub fn verify_eddsa(key: &[u8], message: &[u8], signature: &[u8]) -> bool
+    ensures result ==> key.len() == 32 && signature.len() == 64
+    ensures result ==> !(key[31] % 128 == 127 && key[0] >= 237 && key[1] == 255 && key[2] == 255 && key[3] == 255 && key[4] == 255 &&
+        key[5] == 255 && key[6] == 255 && key[7] == 255 && key[8] == 255 && key[9] == 255 && key[10] == 255 &&
+        key[11] == 255 && key[12] == 255 && key[13] == 255 && key[14] == 255 && key[15] == 255 && key[16] == 255 &&
+        key[17] == 255 && key[18] == 255 && key[19] == 255 && key[20] == 255 && key[21] == 255 && key[22] == 255 &&
+        key[23] == 255 && key[24] == 255 && key[25] == 255 && key[26] == 255 && key[27] == 255 && key[28] == 255 &&
+        key[29] == 255 && key[30] == 255)
+    ensures result ==> signature[63] <= 16;
+
+example verify_eddsa([0u8; 31], [], [0u8; 64]) == false;
+example verify_eddsa([0u8; 32], [], [0u8; 63]) == false;
+example verify_eddsa([0u8; 31], [], [0u8; 64]) != true;
+
+/// ES256 (`ECDSA_P256_SHA256_FIXED`): SHA-256 of `message`, a 64-byte
+/// `r || s` signature with `1 <= r, s < n` (high S accepted), and any SEC1
+/// encoding of a valid point as the key.
+pub fn verify_es256(key: &[u8], message: &[u8], signature: &[u8]) -> bool
+    ensures result ==> signature.len() == 64;
+
+example verify_es256([4u8], [], [0u8; 64]) == false;
+example verify_es256([4u8], [], [0u8; 63]) != true;
+
+/// RS256 (`RSA_PKCS1_2048_8192_SHA256` with `RsaPublicKeyComponents`) for
+/// moduli of 2048 to 4096 bits: `n` and `e` big-endian without leading
+/// zeros, the signature exactly as long as `n` and below it.
+pub fn verify_rs256(n: &[u8], e: &[u8], message: &[u8], signature: &[u8]) -> bool
+    ensures result ==> signature.len() == n.len();
+
+example verify_rs256([1u8, 0, 1], [3u8], [], [0u8, 1, 2]) == false;
+example verify_rs256([1u8, 0, 1], [3u8], [], [0u8, 1]) != true;
+
+/// The signature check of the algorithm `alg` with a key of family `family`:
+/// the Ed key is `key` (32 bytes), the EC key `key` (SEC1), the RSA key the
+/// modulus `key` and exponent `exponent`.
+pub fn verify_signature(alg: u8, family: u8, key: &[u8], exponent: &[u8], message: &[u8], signature: &[u8]) -> bool
+    ensures result ==> jwt_alg::family_of(alg as int) == family as int
+    ensures result ==> alg == jwt_alg::EDDSA || alg == jwt_alg::ES256 || alg == jwt_alg::RS256;
+
+example verify_signature(1, 1, [0u8; 32], [], [], [0u8; 32]) == false;
+example verify_signature(12, 3, [0u8; 32], [], [], [0u8; 64]) == false;
+example verify_signature(1, 1, [0u8; 32], [], [], [0u8; 32]) != true;
+
+/// Strict URL-safe unpadded base64 of `token[start..end)` into `out`:
+/// `BASE64` when it does not decode, `BUFFER` when it does not fit. `out` is
+/// scratch: nothing is promised about its contents after a refusal.
+pub fn segment(token: &[u8], start: usize, end: usize, out: &mut [u8]) -> Result<usize, u8>
+    requires start <= end && end <= token.len()
+    ensures is_ok(result) ==> unwrap_spec(result) <= out.len()
+    ensures is_err(result) ==> result == Err(jwt_alg::BASE64) || result == Err(jwt_alg::BUFFER)
+    ensures out.len() == old(out).len();
+
+example segment(b"x.AQAB", 2, 6, [0u8; 3] => [1u8, 0, 1]) == Ok(3);
+example segment(b"x.AQA=", 2, 6, [0u8; 3] => [0u8; 3]) == Err(jwt_alg::BASE64);
+example segment(b"x.AQAB", 2, 6, [0u8; 2] => [0u8; 2]) == Err(jwt_alg::BUFFER);
+example segment(b"x.AQAB", 2, 6, [0u8; 3] => [1u8, 0, 1]) != Ok(4);
+
+/// `decode_header`: split, then the header segment decoded into `header_buf`
+/// and deserialized. No signature is checked. Errors: `INVALID_TOKEN`,
+/// `BASE64`, `BUFFER`, `JSON`. `header_buf` is scratch: nothing is promised
+/// about its contents after a refusal.
+pub fn decode_header(token: &[u8], header_buf: &mut [u8]) -> Result<HeaderOnly, u8>
+    ensures is_ok(result) ==> unwrap_spec(result).header_len <= header_buf.len()
+    ensures is_ok(result) ==> 1 <= unwrap_spec(result).alg && unwrap_spec(result).alg <= 12
+    ensures is_ok(result) ==> unwrap_spec(result).typ_start <= unwrap_spec(result).typ_end
+        && unwrap_spec(result).typ_end <= unwrap_spec(result).header_len
+    ensures is_ok(result) ==> unwrap_spec(result).kid_start <= unwrap_spec(result).kid_end
+        && unwrap_spec(result).kid_end <= unwrap_spec(result).header_len
+    ensures header_buf.len() == old(header_buf).len();
+
+example decode_header(b"e30.e30", [0u8; 8] => [0u8; 8]) == Err(jwt_alg::INVALID_TOKEN);
+example decode_header(b"e30.e30.", [0u8; 8] => [123u8, 125, 0, 0, 0, 0, 0, 0]) == Err(jwt_alg::JSON);
+example decode_header(b"eyJhbGciOiJFZERTQSIsImtpZCI6ImsxIn0.e30.", [0u8; 32] => [123u8, 34, 97, 108, 103, 34, 58, 34, 69, 100, 68, 83, 65, 34, 44, 34, 107, 105, 100, 34, 58, 34, 107, 49, 34, 125, 0, 0, 0, 0, 0, 0]) == Ok(HeaderOnly {
+    alg: 12,
+    typ_start: 0,
+    typ_end: 0,
+    kid_start: 21,
+    kid_end: 25,
+    header_len: 26,
+});
+example decode_header(b"e30.e30", [0u8; 8] => [0u8; 8]) != Ok(HeaderOnly {
+    alg: 13,
+    typ_start: 0,
+    typ_end: 0,
+    kid_start: 0,
+    kid_end: 0,
+    header_len: 0,
+});
+
+/// The `typ` and `kid` spans of a `Decoded` lie within its header JSON.
+pub spec fn spans_ok(d: Decoded) -> bool {
+    d.typ_start <= d.typ_end && d.typ_end <= d.header_len && d.kid_start <= d.kid_end && d.kid_end <= d.header_len
+}
+
+/// The claim states of a `Decoded` meet `v`: every required registered
+/// claim is `PARSED`, a validated `exp` or `nbf` is not `FAILED`, and a
+/// `PARSED` `aud` under `validate_aud` had an expected audience.
+pub spec fn states_ok(d: Decoded, v: Validation) -> bool {
+    (!v.require_exp || d.exp_state == jwt_claims::PARSED)
+        && (!v.require_nbf || d.nbf_state == jwt_claims::PARSED)
+        && (!v.require_sub || d.sub_state == jwt_claims::PARSED)
+        && (!v.require_iss || d.iss_state == jwt_claims::PARSED)
+        && (!v.require_aud || d.aud_state == jwt_claims::PARSED)
+        && (!v.validate_exp || d.exp_state != jwt_claims::FAILED)
+        && (!v.validate_nbf || d.nbf_state != jwt_claims::FAILED)
+        && (!v.validate_aud || d.aud_state != jwt_claims::PARSED || v.has_aud)
+}
+
+/// The time checks a `Decoded` passed at `now`: a validated `PARSED` `exp`
+/// is at least `reject_tokens_expiring_in_less_than` and `exp - reject >=
+/// now - leeway`; a validated `PARSED` `nbf` is at most `now + leeway` (both
+/// clock sums wrapping, as the crate's are in release builds).
+pub spec fn times_ok(d: Decoded, v: Validation, now: u64) -> bool {
+    (!v.validate_exp || d.exp_state != jwt_claims::PARSED
+        || (d.exp >= v.reject_tokens_expiring_in_less_than
+            && d.exp - v.reject_tokens_expiring_in_less_than >= now -% v.leeway))
+        && (!v.validate_nbf || d.nbf_state != jwt_claims::PARSED || d.nbf <= now +% v.leeway)
+}
+
+/// `decode::<T>(token, key, validation)` up to the deserialization of `T`.
+/// `family`, `key`, `exponent` are the `DecodingKey`; `allowed` is
+/// `validation.algorithms`; `v`, `iss`, `aud`, `sub` the rest of the
+/// validation (jwt_claims); `now` the clock. The header is decoded into
+/// `header_buf` and the claims into `payload_buf`; both are scratch, and
+/// nothing is promised about their contents after a refusal.
+///
+/// On success the header algorithm is in the allow-list, every allowed
+/// algorithm and the key share the header algorithm's family, the signature
+/// verified over `header.payload` with that algorithm, and the claims passed
+/// `jwt_claims::validate` (whose contract states the whole decision); the
+/// clauses below restate its required-claim, time and audience parts on the
+/// returned claim states.
+pub fn decode(
+    token: &[u8],
+    header_buf: &mut [u8],
+    payload_buf: &mut [u8],
+    family: u8,
+    key: &[u8],
+    exponent: &[u8],
+    allowed: &[u8],
+    v: Validation,
+    iss: &[u8],
+    aud: &[u8],
+    sub: &[u8],
+    now: u64,
+) -> Result<Decoded, u8>
+    ensures is_ok(result) ==> unwrap_spec(result).allowed_index < allowed.len()
+        && allowed[unwrap_spec(result).allowed_index] == unwrap_spec(result).alg
+    ensures is_ok(result) ==> jwt_alg::in_family(unwrap_spec(result).alg as int, family as int)
+    ensures is_ok(result) ==> forall |k in 0..allowed.len()| jwt_alg::in_family(allowed[k] as int, family as int)
+    ensures is_ok(result) ==> unwrap_spec(result).alg == jwt_alg::EDDSA
+        || unwrap_spec(result).alg == jwt_alg::ES256 || unwrap_spec(result).alg == jwt_alg::RS256
+    ensures is_ok(result) ==> unwrap_spec(result).header_len <= header_buf.len()
+        && unwrap_spec(result).payload_len <= payload_buf.len()
+    ensures is_ok(result) ==> spans_ok(unwrap_spec(result))
+    ensures is_ok(result) ==> states_ok(unwrap_spec(result), v)
+    ensures is_ok(result) ==> times_ok(unwrap_spec(result), v, now)
+    ensures is_ok(result) ==> allowed.len() > 0
+    ensures header_buf.len() == old(header_buf).len() && payload_buf.len() == old(payload_buf).len();
+
+example decode(
+    b"e30.e30",
+    [0u8; 4] => [0u8; 4],
+    [0u8; 4] => [0u8; 4],
+    4,
+    [0u8; 32],
+    [],
+    [],
+    Validation {
+        require_exp: true, require_nbf: false, require_sub: false, require_iss: false, require_aud: false,
+        leeway: 60, reject_tokens_expiring_in_less_than: 0, validate_exp: true, validate_nbf: false,
+        validate_aud: true, has_iss: false, has_aud: false, has_sub: false,
+    },
+    [],
+    [],
+    [],
+    0,
+) == Err(jwt_alg::INVALID_TOKEN);
+example decode(
+    b"eyJhbGciOiJSUzI1NiJ9.e30.",
+    [0u8; 16] => [123u8, 34, 97, 108, 103, 34, 58, 34, 82, 83, 50, 53, 54, 34, 125, 0],
+    [0u8; 4] => [0u8; 4],
+    4,
+    [0u8; 32],
+    [],
+    [12u8],
+    Validation {
+        require_exp: true, require_nbf: false, require_sub: false, require_iss: false, require_aud: false,
+        leeway: 60, reject_tokens_expiring_in_less_than: 0, validate_exp: true, validate_nbf: false,
+        validate_aud: true, has_iss: false, has_aud: false, has_sub: false,
+    },
+    [],
+    [],
+    [],
+    0,
+) == Err(jwt_alg::INVALID_ALGORITHM);
+example decode(
+    b"eyJhbGciOiJFZERTQSJ9.e30.",
+    [0u8; 16] => [123u8, 34, 97, 108, 103, 34, 58, 34, 69, 100, 68, 83, 65, 34, 125, 0],
+    [0u8; 4] => [0u8; 4],
+    3,
+    [0u8; 32],
+    [],
+    [12u8],
+    Validation {
+        require_exp: true, require_nbf: false, require_sub: false, require_iss: false, require_aud: false,
+        leeway: 60, reject_tokens_expiring_in_less_than: 0, validate_exp: true, validate_nbf: false,
+        validate_aud: true, has_iss: false, has_aud: false, has_sub: false,
+    },
+    [],
+    [],
+    [],
+    0,
+) == Err(jwt_alg::INVALID_KEY_FORMAT);
+example decode(
+    b"eyJhbGciOiJFZERTQSJ9.e30.",
+    [0u8; 16] => [123u8, 34, 97, 108, 103, 34, 58, 34, 69, 100, 68, 83, 65, 34, 125, 0],
+    [0u8; 4] => [0u8; 4],
+    4,
+    [0u8; 32],
+    [],
+    [12u8, 4],
+    Validation {
+        require_exp: true, require_nbf: false, require_sub: false, require_iss: false, require_aud: false,
+        leeway: 60, reject_tokens_expiring_in_less_than: 0, validate_exp: true, validate_nbf: false,
+        validate_aud: true, has_iss: false, has_aud: false, has_sub: false,
+    },
+    [],
+    [],
+    [],
+    0,
+) == Err(jwt_alg::INVALID_ALGORITHM);
+example decode(
+    b"eyJhbGciOiJFZERTQSJ9.e30.A",
+    [0u8; 16] => [123u8, 34, 97, 108, 103, 34, 58, 34, 69, 100, 68, 83, 65, 34, 125, 0],
+    [0u8; 4] => [0u8; 4],
+    4,
+    [0u8; 32],
+    [],
+    [12u8],
+    Validation {
+        require_exp: true, require_nbf: false, require_sub: false, require_iss: false, require_aud: false,
+        leeway: 60, reject_tokens_expiring_in_less_than: 0, validate_exp: true, validate_nbf: false,
+        validate_aud: true, has_iss: false, has_aud: false, has_sub: false,
+    },
+    [],
+    [],
+    [],
+    0,
+) == Err(jwt_alg::BASE64);
+example decode(
+    b"eyJhbGciOiJFZERTQSJ9.e30.AAAA",
+    [0u8; 16] => [123u8, 34, 97, 108, 103, 34, 58, 34, 69, 100, 68, 83, 65, 34, 125, 0],
+    [0u8; 4] => [0u8; 4],
+    4,
+    [0u8; 32],
+    [],
+    [12u8],
+    Validation {
+        require_exp: true, require_nbf: false, require_sub: false, require_iss: false, require_aud: false,
+        leeway: 60, reject_tokens_expiring_in_less_than: 0, validate_exp: true, validate_nbf: false,
+        validate_aud: true, has_iss: false, has_aud: false, has_sub: false,
+    },
+    [],
+    [],
+    [],
+    0,
+) == Err(jwt_alg::INVALID_SIGNATURE);
+example decode(
+    b"e30.e30",
+    [0u8; 4] => [0u8; 4],
+    [0u8; 4] => [0u8; 4],
+    4,
+    [0u8; 32],
+    [],
+    [12u8],
+    Validation {
+        require_exp: true, require_nbf: false, require_sub: false, require_iss: false, require_aud: false,
+        leeway: 60, reject_tokens_expiring_in_less_than: 0, validate_exp: true, validate_nbf: false,
+        validate_aud: true, has_iss: false, has_aud: false, has_sub: false,
+    },
+    [],
+    [],
+    [],
+    0,
+) != Ok(Decoded {
+    alg: 12, typ_start: 0, typ_end: 0, kid_start: 0, kid_end: 0, header_len: 0, payload_len: 0,
+    allowed_index: 0, exp_state: 0, exp: 0, nbf_state: 0, nbf: 0, sub_state: 0, iss_state: 0, aud_state: 0,
+});

@@ -1,0 +1,239 @@
+diff --git a/NOTES.md b/NOTES.md
+new file mode 100644
+index 0000000..62f75f4
+--- /dev/null
++++ b/NOTES.md
+@@ -0,0 +1,58 @@
++# polyval: porting notes
++
++## Status
++
++`kamotsu --package libraries/polyval check` passes with nothing open: 165 of 165
++obligations (Makoto 0.1, makoto-linear/3). `test --native`: 12 of 12 examples agree
++with the interpreter, and every positive example reports the same observed outcome.
++The changes are committed on the local branch `fix/native-check`; the cumulative
++diff against the pin `f01e4c27` is `patches/polyval-f01e4c27-port.patch`.
++
++## Public API
++
++Unchanged from the pin: `new`, `update`, `update_padded`, `update_padded_range`,
++`finalize`, `mul_x`. New public spec functions for contracts and examples in other
++packages: `le_half`, `le_bytes`, `value`, `is_zero`, `same_key` and `state`, which
++builds a `Polyval` value (its fields stay private).
++
++## What is proved
++
++* `new` returns a zero accumulator holding the key.
++* `update`, `update_padded` and `update_padded_range` never change the key words.
++  `update_padded_range` returns true exactly for a valid half-open range and leaves
++  the state unchanged otherwise.
++* `finalize` returns `value(state)`, the little-endian bytes of the accumulator.
++* `mul_x` equals the shift-and-reduce formula over the two 64-bit halves.
++* Memory and arithmetic safety of every function.
++
++To make these provable, `read_half` and `little_bytes` are now straight-line
++expressions (with `<<%`, which cannot wrap there) instead of loops with variable
++shifts. The arithmetic is unchanged.
++
++## Gaps against the Rust crate
++
++The GF(2^128) multiplication itself has no functional contract, and the examples
++are structural (zero accumulator, unchanged key, invalid ranges, `mul_x` of x^0 and
++x^127). The product is checked only by `aes_gcm`'s conformance run, which compares
++every GCM tag with an independent Python GHASH and with OpenSSL's GMAC. RustCrypto `polyval` 0.7 uses CLMUL/PMULL when
++available; this implementation is bit-serial: 128 masked iterations per block,
++constant time in the data, about 25 to 50 times slower than PMULL.
++
++## Conformance
++
++`conformance/compare.py` compares against RustCrypto `polyval 0.7.3` and needs a
++Rust build, which this lane was not allowed to run, so it was not rerun. GHASH (built
++on this library) is cross-checked against OpenSSL's GMAC through
++`aes_gcm/conformance/compare.py` (see `aes_gcm/NOTES.md`).
++
++## Checker limits met
++
++* A loop over a variable shift count (`x << (8 * i)`) leaves the shift and overflow
++  obligations open; the straight-line form proves. Minimal shape:
++  `while i < 8 { v |= (b[o + i] as u64) << (8 * i); i += 1; }`.
++* A postcondition about a field of a `&mut` struct after a loop needs the field's
++  value copied before the loop and an `invariant` naming it.
++
++## Decisions for the owner
++
++None.
+diff --git a/src/polyval.mkt b/src/polyval.mkt
+index ba95347..c48f6b6 100644
+--- a/src/polyval.mkt
++++ b/src/polyval.mkt
+@@ -1,28 +1,26 @@
+ fn read_half(block: &[u8; 16], offset: usize) -> u64
+     requires offset <= 8
++    ensures result == le_half(block, offset as int)
+ {
+-    let mut half = 0u64;
+-    let mut i: usize = 0;
+-    while i < 8
+-        decreases 8 - i
+-    {
+-        half = half | ((block[offset + i] as u64) <<% ((i as u32) * 8));
+-        i += 1;
+-    }
+-    half
++    (block[offset] as u64)
++        | ((block[offset + 1] as u64) <<% 8)
++        | ((block[offset + 2] as u64) <<% 16)
++        | ((block[offset + 3] as u64) <<% 24)
++        | ((block[offset + 4] as u64) <<% 32)
++        | ((block[offset + 5] as u64) <<% 40)
++        | ((block[offset + 6] as u64) <<% 48)
++        | ((block[offset + 7] as u64) <<% 56)
+ }
+ 
+-fn little_bytes(low: u64, high: u64) -> [u8; 16] {
+-    let words = [low, high];
+-    let mut out = [0u8; 16];
+-    let mut i: usize = 0;
+-    while i < 16
+-        decreases 16 - i
+-    {
+-        out[i] = (words[i / 8] >> (((i % 8) as u32) * 8)) as% u8;
+-        i += 1;
+-    }
+-    out
++fn little_bytes(low: u64, high: u64) -> [u8; 16]
++    ensures result == le_bytes(low, high)
++{
++    [
++        low as% u8, (low >> 8) as% u8, (low >> 16) as% u8, (low >> 24) as% u8,
++        (low >> 32) as% u8, (low >> 40) as% u8, (low >> 48) as% u8, (low >> 56) as% u8,
++        high as% u8, (high >> 8) as% u8, (high >> 16) as% u8, (high >> 24) as% u8,
++        (high >> 32) as% u8, (high >> 40) as% u8, (high >> 48) as% u8, (high >> 56) as% u8,
++    ]
+ }
+ 
+ pub fn mul_x(block: &[u8; 16]) -> [u8; 16] {
+@@ -81,8 +79,11 @@ pub fn update_padded_range(state: &mut Polyval, data: &[u8], start: usize, end:
+     if start > end || end > data.len() {
+         return false;
+     }
++    let key_high = state.key_high;
++    let key_low = state.key_low;
+     let mut pos = start;
+     while pos < end
++        invariant state.key_high == key_high && state.key_low == key_low
+         decreases end - pos
+     {
+         let mut block = [0u8; 16];
+diff --git a/src/polyval.spec.mkt b/src/polyval.spec.mkt
+index 561bae1..b92b36b 100644
+--- a/src/polyval.spec.mkt
++++ b/src/polyval.spec.mkt
+@@ -6,23 +6,100 @@ pub struct Polyval {
+     low: u64,
+ }
+ 
++/// Little-endian 64-bit word at `o` and `o + 8` of a 16-byte block.
++pub spec fn le_half(b: [u8; 16], o: int) -> u64
++    requires 0 <= o && o <= 8
++{
++    (b[o] as u64)
++        | ((b[o + 1] as u64) <<% 8)
++        | ((b[o + 2] as u64) <<% 16)
++        | ((b[o + 3] as u64) <<% 24)
++        | ((b[o + 4] as u64) <<% 32)
++        | ((b[o + 5] as u64) <<% 40)
++        | ((b[o + 6] as u64) <<% 48)
++        | ((b[o + 7] as u64) <<% 56)
++}
++
++/// The 16 little-endian bytes of the field element `high * 2^64 + low`.
++pub spec fn le_bytes(low: u64, high: u64) -> [u8; 16] {
++    [
++        low as% u8, (low >> 8) as% u8, (low >> 16) as% u8, (low >> 24) as% u8,
++        (low >> 32) as% u8, (low >> 40) as% u8, (low >> 48) as% u8, (low >> 56) as% u8,
++        high as% u8, (high >> 8) as% u8, (high >> 16) as% u8, (high >> 24) as% u8,
++        (high >> 32) as% u8, (high >> 40) as% u8, (high >> 48) as% u8, (high >> 56) as% u8,
++    ]
++}
++
++/// The current accumulator value in little-endian field order.
++pub spec fn value(p: Polyval) -> [u8; 16] {
++    le_bytes(p.low, p.high)
++}
++
++/// True when the accumulator holds zero.
++pub spec fn is_zero(p: Polyval) -> bool {
++    p.high == 0 && p.low == 0
++}
++
++/// True when both accumulators were prepared from the same subkey.
++pub spec fn same_key(a: Polyval, b: Polyval) -> bool {
++    a.key_high == b.key_high && a.key_low == b.key_low
++}
++
++/// The state with the given prepared subkey words and accumulator words.
++/// Specifications of composed hashes use it to name concrete states.
++pub spec fn state(key_high: u64, key_low: u64, high: u64, low: u64) -> Polyval {
++    Polyval { key_high: key_high, key_low: key_low, high: high, low: low }
++}
++
+ /// Initialize the accumulator to zero and prepare the 128-bit POLYVAL subkey.
+-pub fn new(key: &[u8; 16]) -> Polyval;
++pub fn new(key: &[u8; 16]) -> Polyval
++    ensures is_zero(result);
+ 
+-/// Absorb a single complete 16-byte block.
+-pub fn update(state: &mut Polyval, block: &[u8; 16]);
++/// Absorb a single complete 16-byte block. The subkey is unchanged.
++pub fn update(state: &mut Polyval, block: &[u8; 16])
++    ensures same_key(state, old(state));
+ 
+ /// Absorb a half-open range, zero-padding its final partial block. Invalid ranges
+ /// return false with the accumulator unchanged.
+ pub fn update_padded_range(state: &mut Polyval, data: &[u8], start: usize, end: usize) -> bool
+     ensures result == (start <= end && end <= data.len())
+-    ensures !result ==> state == old(state);
++    ensures !result ==> state == old(state)
++    ensures same_key(state, old(state));
+ 
+ /// Absorb one independent byte string. A partial last block gets zero padding.
+-pub fn update_padded(state: &mut Polyval, data: &[u8]);
++pub fn update_padded(state: &mut Polyval, data: &[u8])
++    ensures same_key(state, old(state));
+ 
+ /// Return the current 128-bit POLYVAL value in little-endian field order.
+-pub fn finalize(state: &Polyval) -> [u8; 16];
++pub fn finalize(state: &Polyval) -> [u8; 16]
++    ensures result == value(state);
+ 
+ /// Multiply a little-endian field element by x modulo the POLYVAL polynomial.
+-pub fn mul_x(block: &[u8; 16]) -> [u8; 16];
++pub fn mul_x(block: &[u8; 16]) -> [u8; 16]
++    ensures result == le_bytes(
++        (le_half(block, 0) <<% 1) ^ (le_half(block, 8) >> 63),
++        (le_half(block, 8) <<% 1) ^ (le_half(block, 0) >> 63)
++            ^ (0xc200000000000000u64 & (0u64 -% (le_half(block, 8) >> 63))),
++    );
++
++const ZERO: Polyval = Polyval { key_high: 0, key_low: 0, high: 0, low: 0 };
++const ONE: Polyval = Polyval { key_high: 0, key_low: 0, high: 0, low: 1 };
++const KEYED: Polyval = Polyval { key_high: 7, key_low: 9, high: 0, low: 0 };
++const REKEYED: Polyval = Polyval { key_high: 8, key_low: 9, high: 0, low: 0 };
++
++example new([0u8; 16]) == ZERO;
++example new([1u8; 16]) != ONE;
++example update(KEYED => KEYED, [0u8; 16]);
++example update(KEYED => REKEYED, [0u8; 16]) forbids ();
++example update_padded_range(KEYED => KEYED, [1u8, 2, 3], 2usize, 1usize) == false;
++example update_padded_range(KEYED => ONE, [1u8, 2, 3], 2usize, 1usize) != false;
++example update_padded(KEYED => KEYED, [0u8; 0]);
++example update_padded(KEYED => REKEYED, [1u8, 2, 3]) forbids ();
++example finalize(ONE) == [1u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
++example finalize(ONE) != [0u8; 16];
++// x * 1 = x: the low coefficient moves up one bit.
++example mul_x([1u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
++    == [2u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
++// x * x^127 folds the overflow into the reduction polynomial.
++example mul_x([0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128])
++    != [0u8; 16];

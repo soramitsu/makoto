@@ -1,0 +1,772 @@
+fn fail(fault: &mut JsonError, kind: u8, at: usize) {
+    fault.kind = kind;
+    fault.offset = at;
+}
+
+pub fn skip_ws(data: &[u8], pos: usize, end: usize) -> usize {
+    let mut i = pos;
+    while i < end
+        invariant pos <= i && i <= end && end <= data.len()
+        decreases end - i
+    {
+        let b = data[i];
+        if b != 32 && b != 9 && b != 10 && b != 13 {
+            return i;
+        }
+        i += 1;
+    }
+    i
+}
+
+fn digits_end(data: &[u8], pos: usize, end: usize) -> usize
+    requires pos <= end && end <= data.len()
+    ensures pos <= result && result <= end
+{
+    let mut i = pos;
+    while i < end
+        invariant pos <= i && i <= end && end <= data.len()
+        decreases end - i
+    {
+        let b = data[i];
+        if b < 48 || b > 57 {
+            return i;
+        }
+        i += 1;
+    }
+    i
+}
+
+pub fn number_end(data: &[u8], pos: usize, end: usize, fault: &mut JsonError) -> usize {
+    let mut i = pos;
+    if i < end && data[i] == 45 {
+        i += 1;
+    }
+    if i >= end {
+        fail(&mut fault, ERR_NUMBER, i);
+        return 0;
+    }
+    let b = data[i];
+    if b == 48 {
+        i += 1;
+        if i < end && data[i] >= 48 && data[i] <= 57 {
+            fail(&mut fault, ERR_NUMBER, i);
+            return 0;
+        }
+    } else if b >= 49 && b <= 57 {
+        i = digits_end(&data, i + 1, end);
+    } else {
+        fail(&mut fault, ERR_NUMBER, i);
+        return 0;
+    }
+    if i < end && data[i] == 46 {
+        let f = digits_end(&data, i + 1, end);
+        if f == i + 1 {
+            fail(&mut fault, ERR_NUMBER, f);
+            return 0;
+        }
+        i = f;
+    }
+    if i < end && (data[i] == 101 || data[i] == 69) {
+        let mut j = i + 1;
+        if j < end && (data[j] == 43 || data[j] == 45) {
+            j += 1;
+        }
+        let f = digits_end(&data, j, end);
+        if f == j {
+            fail(&mut fault, ERR_NUMBER, f);
+            return 0;
+        }
+        i = f;
+    }
+    i
+}
+
+/// Width of the UTF-8 sequence led by `b`, or 0 when `b` cannot lead one.
+fn utf8_width(b: u8) -> usize
+    ensures result == 0 || (2 <= result && result <= 4)
+    ensures result == 2 ==> 194 <= b && b <= 223
+    ensures result == 3 ==> 224 <= b && b <= 239
+    ensures result == 4 ==> 240 <= b && b <= 244
+{
+    if b >= 194 && b <= 223 {
+        return 2;
+    }
+    if b >= 224 && b <= 239 {
+        return 3;
+    }
+    if b >= 240 && b <= 244 {
+        return 4;
+    }
+    0
+}
+
+/// Lowest allowed second byte after the lead `b`.
+fn utf8_low(b: u8) -> u8
+    ensures result >= 128
+{
+    if b == 224 {
+        return 160;
+    }
+    if b == 240 {
+        return 144;
+    }
+    128
+}
+
+/// Highest allowed second byte after the lead `b`.
+fn utf8_high(b: u8) -> u8
+    ensures result <= 191
+    ensures b == 244 ==> result == 143
+{
+    if b == 237 {
+        return 159;
+    }
+    if b == 244 {
+        return 143;
+    }
+    191
+}
+
+fn utf8_end(data: &[u8], i: usize, end: usize, fault: &mut JsonError) -> usize
+    requires i < end && end <= data.len()
+    ensures result == 0 || (i < result && result <= end)
+{
+    let b = data[i];
+    let width = utf8_width(b);
+    if width == 0 || end - i < width {
+        fail(&mut fault, ERR_UTF8, i);
+        return 0;
+    }
+    let c = data[i + 1];
+    if c < utf8_low(b) || c > utf8_high(b) {
+        fail(&mut fault, ERR_UTF8, i);
+        return 0;
+    }
+    let mut k: usize = 2;
+    while k < width
+        invariant 2 <= k && k <= width && width <= end - i && end <= data.len() && i < end
+        decreases width - k
+    {
+        let d = data[i + k];
+        if d < 128 || d > 191 {
+            fail(&mut fault, ERR_UTF8, i);
+            return 0;
+        }
+        k += 1;
+    }
+    i + width
+}
+
+fn hex_digit(b: u8) -> u32
+    ensures result <= 16
+{
+    if b >= 48 && b <= 57 {
+        return (b - 48) as u32;
+    }
+    if b >= 65 && b <= 70 {
+        return (b - 55) as u32;
+    }
+    if b >= 97 && b <= 102 {
+        return (b - 87) as u32;
+    }
+    16
+}
+
+/// The value of four hex digits at `at`, or 65536 when they are absent or
+/// malformed.
+fn hex4(data: &[u8], at: usize, end: usize) -> u32
+    requires at <= end && end <= data.len()
+    ensures result <= 65536
+    ensures result < 65536 ==> end - at >= 4
+{
+    if end - at < 4 {
+        return 65536;
+    }
+    let a = hex_digit(data[at]);
+    let b = hex_digit(data[at + 1]);
+    let c = hex_digit(data[at + 2]);
+    let d = hex_digit(data[at + 3]);
+    if a > 15 || b > 15 || c > 15 || d > 15 {
+        return 65536;
+    }
+    a * 4096 + b * 256 + c * 16 + d
+}
+
+fn escape_end(data: &[u8], i: usize, end: usize, fault: &mut JsonError) -> usize
+    requires i < end && end <= data.len()
+    ensures result == 0 || (i < result && result <= end)
+{
+    if end - i < 2 {
+        fail(&mut fault, ERR_EOF, end);
+        return 0;
+    }
+    let c = data[i + 1];
+    if c == 34 || c == 92 || c == 47 || c == 98 {
+        return i + 2;
+    }
+    if c == 102 || c == 110 || c == 114 || c == 116 {
+        return i + 2;
+    }
+    if c != 117 {
+        fail(&mut fault, ERR_ESCAPE, i);
+        return 0;
+    }
+    let u = hex4(&data, i + 2, end);
+    if u > 65535 {
+        fail(&mut fault, ERR_ESCAPE, i);
+        return 0;
+    }
+    if u >= 56320 && u <= 57343 {
+        fail(&mut fault, ERR_SURROGATE, i);
+        return 0;
+    }
+    if u < 55296 || u > 56319 {
+        return i + 6;
+    }
+    if end - i < 12 {
+        fail(&mut fault, ERR_SURROGATE, i);
+        return 0;
+    }
+    if data[i + 6] != 92 || data[i + 7] != 117 {
+        fail(&mut fault, ERR_SURROGATE, i);
+        return 0;
+    }
+    let l = hex4(&data, i + 8, end);
+    if l < 56320 || l > 57343 {
+        fail(&mut fault, ERR_SURROGATE, i);
+        return 0;
+    }
+    i + 12
+}
+
+pub fn string_end(data: &[u8], pos: usize, end: usize, fault: &mut JsonError) -> usize {
+    if pos >= end {
+        fail(&mut fault, ERR_EOF, end);
+        return 0;
+    }
+    if data[pos] != 34 {
+        fail(&mut fault, ERR_SYNTAX, pos);
+        return 0;
+    }
+    let mut i = pos + 1;
+    while i < end
+        invariant pos < i && i <= end && end <= data.len()
+        decreases end - i
+    {
+        let b = data[i];
+        if b == 34 {
+            return i + 1;
+        }
+        if b == 92 {
+            let e = escape_end(&data, i, end, &mut fault);
+            if e == 0 {
+                return 0;
+            }
+            i = e;
+        } else if b < 32 {
+            fail(&mut fault, ERR_CONTROL, i);
+            return 0;
+        } else if b < 128 {
+            i += 1;
+        } else {
+            let e = utf8_end(&data, i, end, &mut fault);
+            if e == 0 {
+                return 0;
+            }
+            i = e;
+        }
+    }
+    fail(&mut fault, ERR_EOF, end);
+    0
+}
+
+/// The end of the literal `w` at `pos`.
+fn word_end(data: &[u8], pos: usize, end: usize, w: &[u8], fault: &mut JsonError) -> usize
+    requires pos <= end && end <= data.len() && w.len() >= 1
+    ensures result == 0 || (pos < result && result <= end)
+{
+    let mut k: usize = 0;
+    while k < w.len()
+        invariant k <= w.len() && k <= end - pos && pos <= end && end <= data.len()
+        decreases w.len() - k
+    {
+        if k >= end - pos {
+            fail(&mut fault, ERR_EOF, end);
+            return 0;
+        }
+        if data[pos + k] != w[k] {
+            fail(&mut fault, ERR_SYNTAX, pos + k);
+            return 0;
+        }
+        k += 1;
+    }
+    pos + w.len()
+}
+
+/// The recursive value scanner. `room` is the number of containers that may
+/// still open.
+fn scan(data: &[u8], pos: usize, end: usize, room: usize, fault: &mut JsonError) -> usize
+    requires pos <= end && end <= data.len()
+    ensures result == 0 || (pos < result && result <= end)
+    decreases room
+{
+    if pos >= end {
+        fail(&mut fault, ERR_EOF, end);
+        return 0;
+    }
+    let b = data[pos];
+    if b == 34 {
+        let e = string_end(&data, pos, end, &mut fault);
+        return e;
+    }
+    if b == 45 || (b >= 48 && b <= 57) {
+        let e = number_end(&data, pos, end, &mut fault);
+        return e;
+    }
+    if b == 116 {
+        let e = word_end(&data, pos, end, b"true", &mut fault);
+        return e;
+    }
+    if b == 102 {
+        let e = word_end(&data, pos, end, b"false", &mut fault);
+        return e;
+    }
+    if b == 110 {
+        let e = word_end(&data, pos, end, b"null", &mut fault);
+        return e;
+    }
+    if b != 91 && b != 123 {
+        fail(&mut fault, ERR_SYNTAX, pos);
+        return 0;
+    }
+    if room == 0 {
+        fail(&mut fault, ERR_DEPTH, pos);
+        return 0;
+    }
+    let object = b == 123;
+    let close: u8 = if object { 125 } else { 93 };
+    let mut i = skip_ws(&data, pos + 1, end);
+    if i < end && data[i] == close {
+        return i + 1;
+    }
+    while i < end
+        invariant pos < i && i <= end && end <= data.len()
+        decreases end - i
+    {
+        let mut v = i;
+        if object {
+            if data[i] != 34 {
+                fail(&mut fault, ERR_SYNTAX, i);
+                return 0;
+            }
+            let k = string_end(&data, i, end, &mut fault);
+            if k == 0 {
+                return 0;
+            }
+            let c = skip_ws(&data, k, end);
+            if c >= end {
+                fail(&mut fault, ERR_EOF, end);
+                return 0;
+            }
+            if data[c] != 58 {
+                fail(&mut fault, ERR_SYNTAX, c);
+                return 0;
+            }
+            v = skip_ws(&data, c + 1, end);
+        }
+        let e = scan(&data, v, end, room - 1, &mut fault);
+        if e == 0 {
+            return 0;
+        }
+        let j = skip_ws(&data, e, end);
+        if j >= end {
+            fail(&mut fault, ERR_EOF, end);
+            return 0;
+        }
+        if data[j] == close {
+            return j + 1;
+        }
+        if data[j] != 44 {
+            fail(&mut fault, ERR_SYNTAX, j);
+            return 0;
+        }
+        i = skip_ws(&data, j + 1, end);
+    }
+    fail(&mut fault, ERR_EOF, end);
+    0
+}
+
+pub fn value_end(data: &[u8], pos: usize, end: usize, max_depth: usize, fault: &mut JsonError) -> usize {
+    let room = if max_depth > MAX_DEPTH { MAX_DEPTH } else { max_depth };
+    let e = scan(&data, pos, end, room, &mut fault);
+    e
+}
+
+fn bad_char() -> Char
+    ensures result.next == 0 && result.code == 0
+{
+    Char { code: 0, next: 0 }
+}
+
+/// Decodes the escape at `pos` (a backslash).
+fn escape_char(data: &[u8], pos: usize, end: usize) -> Char
+    requires pos < end && end <= data.len()
+    ensures result.next == 0 || (pos < result.next && result.next <= end)
+    ensures result.code <= 1114111
+{
+    if end - pos < 2 {
+        return bad_char();
+    }
+    let c = data[pos + 1];
+    if c == 34 || c == 92 || c == 47 {
+        return Char { code: c as u32, next: pos + 2 };
+    }
+    if c == 98 {
+        return Char { code: 8, next: pos + 2 };
+    }
+    if c == 102 {
+        return Char { code: 12, next: pos + 2 };
+    }
+    if c == 110 {
+        return Char { code: 10, next: pos + 2 };
+    }
+    if c == 114 {
+        return Char { code: 13, next: pos + 2 };
+    }
+    if c == 116 {
+        return Char { code: 9, next: pos + 2 };
+    }
+    if c != 117 {
+        return bad_char();
+    }
+    let u = hex4(&data, pos + 2, end);
+    if u > 65535 {
+        return bad_char();
+    }
+    if u >= 56320 && u <= 57343 {
+        return bad_char();
+    }
+    if u < 55296 || u > 56319 {
+        return Char { code: u, next: pos + 6 };
+    }
+    if end - pos < 12 {
+        return bad_char();
+    }
+    if data[pos + 6] != 92 || data[pos + 7] != 117 {
+        return bad_char();
+    }
+    let l = hex4(&data, pos + 8, end);
+    if l < 56320 || l > 57343 {
+        return bad_char();
+    }
+    Char { code: 65536 + (u - 55296) * 1024 + (l - 56320), next: pos + 12 }
+}
+
+/// Decodes the multi-byte UTF-8 sequence at `pos`.
+fn utf8_char(data: &[u8], pos: usize, end: usize) -> Char
+    requires pos < end && end <= data.len()
+    ensures result.next == 0 || (pos < result.next && result.next <= end)
+    ensures result.code <= 1114111
+{
+    let b = data[pos];
+    let width = utf8_width(b);
+    if width == 0 || end - pos < width {
+        return bad_char();
+    }
+    let c1 = data[pos + 1];
+    if c1 < utf8_low(b) || c1 > utf8_high(b) {
+        return bad_char();
+    }
+    if width == 2 {
+        let code = ((b - 192) as u32) * 64 + ((c1 - 128) as u32);
+        return Char { code: code, next: pos + 2 };
+    }
+    let c2 = data[pos + 2];
+    if c2 < 128 || c2 > 191 {
+        return bad_char();
+    }
+    if width == 3 {
+        let code = ((b - 224) as u32) * 4096 + ((c1 - 128) as u32) * 64 + ((c2 - 128) as u32);
+        return Char { code: code, next: pos + 3 };
+    }
+    let c3 = data[pos + 3];
+    if c3 < 128 || c3 > 191 {
+        return bad_char();
+    }
+    let low = ((c2 - 128) as u32) * 64 + ((c3 - 128) as u32);
+    if b == 244 {
+        if c1 > 143 {
+            return bad_char();
+        }
+        let code = 1048576 + ((c1 - 128) as u32) * 4096 + low;
+        return Char { code: code, next: pos + 4 };
+    }
+    let plane = (b - 240) as u32;
+    let mid = (c1 - 128) as u32;
+    if plane > 3 || mid > 63 || low > 4095 {
+        return bad_char();
+    }
+    let code = plane * 262144 + mid * 4096 + low;
+    Char { code: code, next: pos + 4 }
+}
+
+pub fn char_at(data: &[u8], pos: usize, end: usize) -> Char {
+    if pos >= end {
+        return bad_char();
+    }
+    let b = data[pos];
+    if b == 92 {
+        let c = escape_char(&data, pos, end);
+        return c;
+    }
+    if b < 128 {
+        return Char { code: b as u32, next: pos + 1 };
+    }
+    let c = utf8_char(&data, pos, end);
+    c
+}
+
+pub fn utf8_valid(text: &[u8]) -> bool {
+    let mut fault = JsonError { kind: ERR_NONE, offset: 0 };
+    let n = text.len();
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n == text.len()
+        decreases n - i
+    {
+        if text[i] < 128 {
+            i += 1;
+        } else {
+            let e = utf8_end(&text, i, n, &mut fault);
+            if e == 0 {
+                return false;
+            }
+            i = e;
+        }
+    }
+    true
+}
+
+/// The letter of the two-byte escape of `code`, or 0 when it has none.
+fn short_escape(code: u32) -> u8 {
+    if code == 34 {
+        return 34;
+    }
+    if code == 92 {
+        return 92;
+    }
+    if code == 8 {
+        return 98;
+    }
+    if code == 12 {
+        return 102;
+    }
+    if code == 10 {
+        return 110;
+    }
+    if code == 13 {
+        return 114;
+    }
+    if code == 9 {
+        return 116;
+    }
+    0
+}
+
+fn hex_lower(v: u32) -> u8
+    requires v < 16
+{
+    if v < 10 {
+        return (48 + v) as u8;
+    }
+    (87 + v) as u8
+}
+
+pub fn char_size(code: u32) -> usize {
+    if short_escape(code) != 0 {
+        return 2;
+    }
+    if code < 32 {
+        return 6;
+    }
+    if code < 128 {
+        return 1;
+    }
+    if code < 2048 {
+        return 2;
+    }
+    if code < 65536 {
+        return 3;
+    }
+    4
+}
+
+pub fn put_char(out: &mut [u8], at: usize, code: u32) -> usize {
+    if at > out.len() {
+        return 0;
+    }
+    let room = out.len() - at;
+    let letter = short_escape(code);
+    if letter != 0 {
+        if room < 2 {
+            return 0;
+        }
+        out[at] = 92;
+        out[at + 1] = letter;
+        return at + 2;
+    }
+    if code < 32 {
+        if room < 6 {
+            return 0;
+        }
+        out[at] = 92;
+        out[at + 1] = 117;
+        out[at + 2] = 48;
+        out[at + 3] = 48;
+        if code >= 16 {
+            out[at + 4] = 49;
+            out[at + 5] = hex_lower(code - 16);
+        } else {
+            out[at + 4] = 48;
+            out[at + 5] = hex_lower(code);
+        }
+        return at + 6;
+    }
+    if code < 128 {
+        if room < 1 {
+            return 0;
+        }
+        out[at] = code as u8;
+        return at + 1;
+    }
+    if code < 2048 {
+        if room < 2 {
+            return 0;
+        }
+        out[at] = (192 + code / 64) as u8;
+        out[at + 1] = (128 + code % 64) as u8;
+        return at + 2;
+    }
+    if code >= 55296 && code <= 57343 {
+        return 0;
+    }
+    if code < 65536 {
+        if room < 3 {
+            return 0;
+        }
+        out[at] = (224 + code / 4096) as u8;
+        out[at + 1] = (128 + (code / 64) % 64) as u8;
+        out[at + 2] = (128 + code % 64) as u8;
+        return at + 3;
+    }
+    if code > 1114111 {
+        return 0;
+    }
+    if room < 4 {
+        return 0;
+    }
+    out[at] = (240 + code / 262144) as u8;
+    out[at + 1] = (128 + (code / 4096) % 64) as u8;
+    out[at + 2] = (128 + (code / 64) % 64) as u8;
+    out[at + 3] = (128 + code % 64) as u8;
+    at + 4
+}
+
+/// The one-byte structural token `b` at `at`, or an error token.
+fn structural(b: u8, at: usize) -> Token
+    requires at < usize::MAX
+    ensures result.kind != TOKEN_ERROR ==> result.span.start == at && result.span.end == at + 1
+{
+    let mut kind = TOKEN_ERROR;
+    if b == 123 {
+        kind = TOKEN_BEGIN_OBJECT;
+    } else if b == 125 {
+        kind = TOKEN_END_OBJECT;
+    } else if b == 91 {
+        kind = TOKEN_BEGIN_ARRAY;
+    } else if b == 93 {
+        kind = TOKEN_END_ARRAY;
+    } else if b == 58 {
+        kind = TOKEN_COLON;
+    } else if b == 44 {
+        kind = TOKEN_COMMA;
+    }
+    if kind == TOKEN_ERROR {
+        return Token { kind: TOKEN_ERROR, span: Span { start: at, end: at }, fault: ERR_SYNTAX };
+    }
+    Token { kind: kind, span: Span { start: at, end: at + 1 }, fault: ERR_NONE }
+}
+
+/// The string, number or literal token at `s`, or an error token.
+fn scalar_token(data: &[u8], s: usize) -> Token
+    requires s < data.len()
+    ensures result.kind != TOKEN_ERROR
+        ==> s == result.span.start && result.span.start < result.span.end
+            && result.span.end <= data.len()
+{
+    let n = data.len();
+    let b = data[s];
+    let mut fault = JsonError { kind: ERR_NONE, offset: 0 };
+    let mut kind = TOKEN_ERROR;
+    let mut e: usize = 0;
+    if b == 34 {
+        kind = TOKEN_STRING;
+        e = string_end(&data, s, n, &mut fault);
+    } else if b == 45 || (b >= 48 && b <= 57) {
+        kind = TOKEN_NUMBER;
+        e = number_end(&data, s, n, &mut fault);
+    } else if b == 116 {
+        kind = TOKEN_TRUE;
+        e = word_end(&data, s, n, b"true", &mut fault);
+    } else if b == 102 {
+        kind = TOKEN_FALSE;
+        e = word_end(&data, s, n, b"false", &mut fault);
+    } else if b == 110 {
+        kind = TOKEN_NULL;
+        e = word_end(&data, s, n, b"null", &mut fault);
+    } else {
+        fail(&mut fault, ERR_SYNTAX, s);
+    }
+    if e == 0 {
+        return Token { kind: TOKEN_ERROR, span: Span { start: fault.offset, end: fault.offset }, fault: fault.kind };
+    }
+    Token { kind: kind, span: Span { start: s, end: e }, fault: ERR_NONE }
+}
+
+pub fn token(data: &[u8], pos: usize) -> Token {
+    let n = data.len();
+    if pos > n {
+        return Token { kind: TOKEN_ERROR, span: Span { start: pos, end: pos }, fault: ERR_SPAN };
+    }
+    let s = skip_ws(&data, pos, n);
+    if s >= n {
+        return Token { kind: TOKEN_END, span: Span { start: n, end: n }, fault: ERR_NONE };
+    }
+    let b = data[s];
+    let t = structural(b, s);
+    if t.kind != TOKEN_ERROR {
+        return t;
+    }
+    scalar_token(&data, s)
+}
+
+pub fn parse(data: &[u8], max_depth: usize, max_size: usize) -> Result<Span, JsonError> {
+    let n = data.len();
+    if n > max_size {
+        return Err(JsonError { kind: ERR_SIZE, offset: max_size });
+    }
+    let s = skip_ws(&data, 0, n);
+    if s >= n {
+        return Err(JsonError { kind: ERR_EOF, offset: n });
+    }
+    let mut fault = JsonError { kind: ERR_NONE, offset: 0 };
+    let e = value_end(&data, s, n, max_depth, &mut fault);
+    if e == 0 {
+        return Err(fault);
+    }
+    let t = skip_ws(&data, e, n);
+    if t != n {
+        return Err(JsonError { kind: ERR_TRAILING, offset: t });
+    }
+    Ok(Span { start: s, end: e })
+}

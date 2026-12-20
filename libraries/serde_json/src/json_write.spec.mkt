@@ -1,0 +1,292 @@
+// An append-only JSON writer: compact output (no whitespace) with
+// serde_json's minimal string escaping, into a fixed `&mut [u8]` or onto a
+// `&mut Vec<u8>`.
+//
+// A `Writer` holds the nesting state. Each call writes one token (with the
+// comma it needs) or refuses: a refusal records the first error in
+// `Writer.error` and every later call refuses too. `finish` returns the
+// written length once exactly one complete value has been written.
+//
+// The slice calls write at `out[w.len..]` and never past `out.len()`: a token
+// that does not fit is refused whole with `ERR_FIT`, whose offset is the
+// length the output would need. The Vec calls append; `w.len` counts the
+// bytes this writer appended. Use one family per writer.
+//
+// In canonical mode the writer also refuses (`ERR_ORDER`, `ERR_DUPLICATE`)
+// any object key that does not sort strictly after the previous key of the
+// same object, by the bytes of the decoded key, and any raw span not already
+// canonical (`ERR_NONCANONICAL`). Its output is then exactly the Kasumi
+// canonical form of the document written.
+//
+// Keys and strings are given as raw UTF-8 text (`ERR_UTF8` otherwise).
+
+use json_scan::Span;
+use json_scan::JsonError;
+
+/// A value may follow: at the root, in an array, or after a key.
+pub const EXPECT_VALUE: u8 = 0;
+/// Inside an object, before a key or the end of the object.
+pub const EXPECT_KEY: u8 = 1;
+/// The root value is complete.
+pub const EXPECT_DONE: u8 = 2;
+
+/// The deepest nesting the writer opens: serde_json's limit, so that any
+/// document written reads back.
+pub const WRITE_DEPTH: usize = 127;
+/// `Writer.keys` entry of an object with no key yet.
+pub const NO_KEY: usize = 18446744073709551615;
+
+pub struct Writer {
+    /// Bytes written.
+    pub len: usize,
+    /// Open containers.
+    pub depth: usize,
+    /// Bit `d` set: the container at depth `d` (0 outermost) is an object.
+    pub objects: u128,
+    /// Canonical mode only: the output offset of the last key of the
+    /// object at each depth, or `NO_KEY`.
+    pub keys: [usize; 128],
+    /// No element or member yet in the innermost container.
+    pub first: bool,
+    pub expect: u8,
+    pub canonical: bool,
+    /// The first refusal; kind `ERR_NONE` while there is none.
+    pub error: JsonError,
+}
+
+/// A writer with nothing written.
+pub fn new(canonical: bool) -> Writer
+    ensures result.len == 0 && result.depth == 0 && result.expect == EXPECT_VALUE
+    ensures result.canonical == canonical && result.error.kind == 0;
+
+/// The written length, once one complete value has been written and
+/// nothing was refused.
+pub fn finish(w: Writer) -> Result<usize, JsonError>
+    ensures is_ok(result) ==> unwrap_spec(result) == w.len
+    ensures is_ok(result) ==> w.expect == EXPECT_DONE && w.error.kind == 0;
+
+pub fn begin_object(w: &mut Writer, out: &mut [u8]) -> bool
+    ensures out.len() == old(out).len()
+    ensures result ==> old(w).len < w.len && w.len <= out.len()
+    ensures !result ==> w.len == old(w).len && w.error.kind != 0;
+
+pub fn end_object(w: &mut Writer, out: &mut [u8]) -> bool
+    ensures out.len() == old(out).len()
+    ensures result ==> old(w).len < w.len && w.len <= out.len()
+    ensures !result ==> w.len == old(w).len && w.error.kind != 0;
+
+pub fn begin_array(w: &mut Writer, out: &mut [u8]) -> bool
+    ensures out.len() == old(out).len()
+    ensures result ==> old(w).len < w.len && w.len <= out.len()
+    ensures !result ==> w.len == old(w).len && w.error.kind != 0;
+
+pub fn end_array(w: &mut Writer, out: &mut [u8]) -> bool
+    ensures out.len() == old(out).len()
+    ensures result ==> old(w).len < w.len && w.len <= out.len()
+    ensures !result ==> w.len == old(w).len && w.error.kind != 0;
+
+/// Writes the object key `name` and its colon.
+pub fn key(w: &mut Writer, out: &mut [u8], name: &[u8]) -> bool
+    ensures out.len() == old(out).len()
+    ensures result ==> old(w).len < w.len && w.len <= out.len()
+    ensures !result ==> w.len == old(w).len && w.error.kind != 0;
+
+pub fn string(w: &mut Writer, out: &mut [u8], text: &[u8]) -> bool
+    ensures out.len() == old(out).len()
+    ensures result ==> old(w).len < w.len && w.len <= out.len()
+    ensures !result ==> w.len == old(w).len && w.error.kind != 0;
+
+/// Writes an unsigned integer (any of `u8` through `u128`, widened).
+pub fn unsigned(w: &mut Writer, out: &mut [u8], v: u128) -> bool
+    ensures out.len() == old(out).len()
+    ensures result ==> old(w).len < w.len && w.len <= out.len()
+    ensures !result ==> w.len == old(w).len && w.error.kind != 0;
+
+/// Writes a signed integer (any of `i8` through `i128`, widened).
+pub fn signed(w: &mut Writer, out: &mut [u8], v: i128) -> bool
+    ensures out.len() == old(out).len()
+    ensures result ==> old(w).len < w.len && w.len <= out.len()
+    ensures !result ==> w.len == old(w).len && w.error.kind != 0;
+
+pub fn boolean(w: &mut Writer, out: &mut [u8], v: bool) -> bool
+    ensures out.len() == old(out).len()
+    ensures result ==> old(w).len < w.len && w.len <= out.len()
+    ensures !result ==> w.len == old(w).len && w.error.kind != 0;
+
+pub fn null(w: &mut Writer, out: &mut [u8]) -> bool
+    ensures out.len() == old(out).len()
+    ensures result ==> old(w).len < w.len && w.len <= out.len()
+    ensures !result ==> w.len == old(w).len && w.error.kind != 0;
+
+/// Copies the span `s` of `data`, which must hold exactly one valid value
+/// (no surrounding whitespace) within the remaining nesting budget.
+pub fn raw(w: &mut Writer, out: &mut [u8], data: &[u8], s: Span) -> bool
+    ensures out.len() == old(out).len()
+    ensures result ==> old(w).len < w.len && w.len <= out.len()
+    ensures !result ==> w.len == old(w).len && w.error.kind != 0;
+
+pub fn begin_object_vec(w: &mut Writer, out: &mut Vec<u8>) -> bool
+    uses alloc
+    ensures result ==> old(w).len < w.len
+    ensures !result ==> w.len == old(w).len && w.error.kind != 0;
+
+pub fn end_object_vec(w: &mut Writer, out: &mut Vec<u8>) -> bool
+    uses alloc
+    ensures result ==> old(w).len < w.len
+    ensures !result ==> w.len == old(w).len && w.error.kind != 0;
+
+pub fn begin_array_vec(w: &mut Writer, out: &mut Vec<u8>) -> bool
+    uses alloc
+    ensures result ==> old(w).len < w.len
+    ensures !result ==> w.len == old(w).len && w.error.kind != 0;
+
+pub fn end_array_vec(w: &mut Writer, out: &mut Vec<u8>) -> bool
+    uses alloc
+    ensures result ==> old(w).len < w.len
+    ensures !result ==> w.len == old(w).len && w.error.kind != 0;
+
+pub fn key_vec(w: &mut Writer, out: &mut Vec<u8>, name: &[u8]) -> bool
+    uses alloc
+    ensures result ==> old(w).len < w.len
+    ensures !result ==> w.len == old(w).len && w.error.kind != 0;
+
+pub fn string_vec(w: &mut Writer, out: &mut Vec<u8>, text: &[u8]) -> bool
+    uses alloc
+    ensures result ==> old(w).len < w.len
+    ensures !result ==> w.len == old(w).len && w.error.kind != 0;
+
+pub fn unsigned_vec(w: &mut Writer, out: &mut Vec<u8>, v: u128) -> bool
+    uses alloc
+    ensures result ==> old(w).len < w.len
+    ensures !result ==> w.len == old(w).len && w.error.kind != 0;
+
+pub fn signed_vec(w: &mut Writer, out: &mut Vec<u8>, v: i128) -> bool
+    uses alloc
+    ensures result ==> old(w).len < w.len
+    ensures !result ==> w.len == old(w).len && w.error.kind != 0;
+
+pub fn boolean_vec(w: &mut Writer, out: &mut Vec<u8>, v: bool) -> bool
+    uses alloc
+    ensures result ==> old(w).len < w.len
+    ensures !result ==> w.len == old(w).len && w.error.kind != 0;
+
+pub fn null_vec(w: &mut Writer, out: &mut Vec<u8>) -> bool
+    uses alloc
+    ensures result ==> old(w).len < w.len
+    ensures !result ==> w.len == old(w).len && w.error.kind != 0;
+
+pub fn raw_vec(w: &mut Writer, out: &mut Vec<u8>, data: &[u8], s: Span) -> bool
+    uses alloc
+    ensures result ==> old(w).len < w.len
+    ensures !result ==> w.len == old(w).len && w.error.kind != 0;
+
+/// A fresh writer, as `new(false)` returns it.
+pub spec fn fresh() -> Writer {
+    Writer {
+        len: 0,
+        depth: 0,
+        objects: 0,
+        keys: [0; 128],
+        first: true,
+        expect: 0,
+        canonical: false,
+        error: JsonError { kind: 0, offset: 0 },
+    }
+}
+
+/// A non-canonical writer with no error and zeroed keys.
+pub spec fn state(len: usize, depth: usize, objects: u128, first: bool, expect: u8) -> Writer {
+    Writer {
+        len: len,
+        depth: depth,
+        objects: objects,
+        keys: [0; 128],
+        first: first,
+        expect: expect,
+        canonical: false,
+        error: JsonError { kind: 0, offset: 0 },
+    }
+}
+
+/// A non-canonical writer at `len` holding the refusal `kind`.
+pub spec fn refused(len: usize, depth: usize, objects: u128, first: bool, expect: u8, kind: u8, offset: usize) -> Writer {
+    Writer {
+        len: len,
+        depth: depth,
+        objects: objects,
+        keys: [0; 128],
+        first: first,
+        expect: expect,
+        canonical: false,
+        error: JsonError { kind: kind, offset: offset },
+    }
+}
+
+example new(false) == fresh();
+example new(false) != state(1, 0, 0, true, 0);
+example finish(state(4, 0, 0, false, 2)) == Ok(4);
+example finish(state(4, 0, 0, false, 2)) != Ok(5);
+
+example begin_object(fresh() => state(1, 1, 1, true, 1), [0] => [123]) == true;
+example begin_object(fresh() => state(1, 1, 1, true, 1), [0] => [123]) != false;
+example end_object(state(1, 1, 1, true, 1) => state(2, 0, 0, false, 2), [123, 0] => [123, 125]) == true;
+example end_object(state(1, 1, 1, true, 1) => state(2, 0, 0, false, 2), [123, 0] => [123, 125]) != false;
+example begin_array(fresh() => state(1, 1, 0, true, 0), [0] => [91]) == true;
+example begin_array(fresh() => state(1, 1, 0, true, 0), [0] => [91]) != false;
+example end_array(state(1, 1, 0, true, 0) => state(2, 0, 0, false, 2), [91, 0] => [91, 93]) == true;
+example end_array(state(1, 1, 0, true, 0) => state(2, 0, 0, false, 2), [91, 0] => [91, 93]) != false;
+example key(
+    state(1, 1, 1, true, 1) => state(5, 1, 1, false, 0),
+    [123, 0, 0, 0, 0] => [123, 34, 97, 34, 58],
+    b"a",
+) == true;
+example key(
+    state(1, 1, 1, true, 1) => state(5, 1, 1, false, 0),
+    [123, 0, 0, 0, 0] => [123, 34, 97, 34, 58],
+    b"a",
+) != false;
+example string(fresh() => state(4, 0, 0, false, 2), [0, 0, 0, 0] => [34, 92, 110, 34], b"\n") == true;
+example string(fresh() => state(4, 0, 0, false, 2), [0, 0] => [0, 0], b"\n") != true;
+example unsigned(fresh() => state(2, 0, 0, false, 2), [0, 0] => [52, 50], 42) == true;
+example unsigned(fresh() => state(2, 0, 0, false, 2), [0] => [0], 42) != true;
+example signed(fresh() => state(2, 0, 0, false, 2), [0, 0] => [45, 55], -7) == true;
+example signed(fresh() => state(2, 0, 0, false, 2), [0] => [0], -7) != true;
+example boolean(fresh() => state(4, 0, 0, false, 2), [0, 0, 0, 0] => [116, 114, 117, 101], true) == true;
+example boolean(fresh() => state(4, 0, 0, false, 2), [0, 0] => [0, 0], true) != true;
+example null(fresh() => state(4, 0, 0, false, 2), [0, 0, 0, 0] => [110, 117, 108, 108]) == true;
+example null(fresh() => refused(0, 0, 0, true, 0, 18, 4), [0, 0] => [0, 0]) != true;
+example raw(
+    fresh() => state(3, 0, 0, false, 2),
+    [0, 0, 0] => [91, 49, 93],
+    b" [1] ",
+    Span { start: 1, end: 4 },
+) == true;
+example raw(
+    fresh() => state(3, 0, 0, false, 2),
+    [0, 0] => [0, 0],
+    b" [1] ",
+    Span { start: 1, end: 4 },
+) != true;
+
+example begin_object_vec(fresh() => state(1, 1, 1, true, 1), [] => [123]) == true;
+example begin_object_vec(fresh() => state(1, 1, 1, true, 1), [] => [123]) != false;
+example end_object_vec(state(1, 1, 1, true, 1) => state(2, 0, 0, false, 2), [123] => [123, 125]) == true;
+example end_object_vec(state(1, 1, 1, true, 1) => state(2, 0, 0, false, 2), [123] => [123, 125]) != false;
+example begin_array_vec(fresh() => state(1, 1, 0, true, 0), [] => [91]) == true;
+example begin_array_vec(fresh() => state(1, 1, 0, true, 0), [] => [91]) != false;
+example end_array_vec(state(1, 1, 0, true, 0) => state(2, 0, 0, false, 2), [91] => [91, 93]) == true;
+example end_array_vec(state(1, 1, 0, true, 0) => state(2, 0, 0, false, 2), [91] => [91, 93]) != false;
+example key_vec(state(1, 1, 1, true, 1) => state(5, 1, 1, false, 0), [123] => [123, 34, 97, 34, 58], b"a") == true;
+example key_vec(state(1, 1, 1, true, 1) => state(5, 1, 1, false, 0), [123] => [123, 34, 97, 34, 58], b"a") != false;
+example string_vec(fresh() => state(4, 0, 0, false, 2), [] => [34, 92, 110, 34], b"\n") == true;
+example string_vec(fresh() => state(4, 0, 0, false, 2), [] => [34, 92, 110, 34], b"\n") != false;
+example unsigned_vec(fresh() => state(2, 0, 0, false, 2), [] => [52, 50], 42) == true;
+example unsigned_vec(fresh() => state(2, 0, 0, false, 2), [] => [52, 50], 42) != false;
+example signed_vec(fresh() => state(2, 0, 0, false, 2), [] => [45, 55], -7) == true;
+example signed_vec(fresh() => state(2, 0, 0, false, 2), [] => [45, 55], -7) != false;
+example boolean_vec(fresh() => state(5, 0, 0, false, 2), [] => [102, 97, 108, 115, 101], false) == true;
+example boolean_vec(fresh() => state(5, 0, 0, false, 2), [] => [102, 97, 108, 115, 101], false) != false;
+example null_vec(fresh() => state(4, 0, 0, false, 2), [] => [110, 117, 108, 108]) == true;
+example null_vec(fresh() => state(4, 0, 0, false, 2), [] => [110, 117, 108, 108]) != false;
+example raw_vec(fresh() => state(3, 0, 0, false, 2), [] => [91, 49, 93], b" [1] ", Span { start: 1, end: 4 }) == true;
+example raw_vec(fresh() => state(3, 0, 0, false, 2), [] => [91, 49, 93], b" [1] ", Span { start: 1, end: 4 }) != false;

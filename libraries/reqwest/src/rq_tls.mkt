@@ -1,0 +1,112 @@
+use rq_error::P_NONE;
+use rq_bytes::contains_from;
+use rq_bytes::copy_of;
+
+fn refused(status: i64) -> RqError
+    ensures result.kind == Kind::Invalid && result.status == status && result.phase == P_NONE
+{
+    RqError { kind: Kind::Invalid, phase: P_NONE, status: status, sent: false }
+}
+
+fn no_memory() -> RqError
+    ensures result.kind == Kind::NoMemory
+{
+    RqError { kind: Kind::NoMemory, phase: P_NONE, status: -12, sent: false }
+}
+
+fn has_certificate(pem: &[u8]) -> bool {
+    contains_from(&pem, b"-----BEGIN CERTIFICATE-----", 0)
+}
+
+fn has_plain_key(pem: &[u8]) -> bool {
+    if !contains_from(&pem, b"PRIVATE KEY-----", 0) {
+        return false;
+    }
+    !contains_from(&pem, b"ENCRYPTED", 0)
+}
+
+/// 0 when the three values make a usable configuration, else the refusal.
+fn validate(roots: &[u8], cert_chain: &[u8], key: &[u8]) -> i64
+    ensures result == 0 || result == E_ROOTS || result == E_PEM_SIZE || result == E_IDENTITY
+    ensures roots.len() == 0 ==> result == E_ROOTS
+    ensures result == 0 ==> roots.len() > 0 && (cert_chain.len() == 0) == (key.len() == 0)
+{
+    if roots.len() == 0 {
+        return E_ROOTS;
+    }
+    if roots.len() > MAX_PEM || cert_chain.len() > MAX_PEM || key.len() > MAX_PEM {
+        return E_PEM_SIZE;
+    }
+    if !has_certificate(&roots) {
+        return E_ROOTS;
+    }
+    if (cert_chain.len() == 0) != (key.len() == 0) {
+        return E_IDENTITY;
+    }
+    if cert_chain.len() > 0 && (!has_certificate(&cert_chain) || !has_plain_key(&key)) {
+        return E_IDENTITY;
+    }
+    0
+}
+
+pub fn usable(t: &TlsConfig) -> bool {
+    t.roots.len() > 0 && (t.cert_chain.len() == 0) == (t.key.len() == 0)
+}
+
+/// The configuration after `validate` accepted the inputs.
+fn build(roots: &[u8], cert_chain: &[u8], key: &[u8]) -> Result<TlsConfig, RqError>
+    uses alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => e.kind == Kind::NoMemory,
+    }
+{
+    let rv: Vec<u8> = copy_of(&roots);
+    if rv.len() != roots.len() {
+        return Err(no_memory());
+    }
+    let cv: Vec<u8> = copy_of(&cert_chain);
+    if cv.len() != cert_chain.len() {
+        return Err(no_memory());
+    }
+    let kv: Vec<u8> = copy_of(&key);
+    if kv.len() != key.len() {
+        return Err(no_memory());
+    }
+    Ok(TlsConfig { roots: rv, cert_chain: cv, key: kv })
+}
+
+pub fn tls_config(roots: &[u8], cert_chain: &[u8], key: &[u8]) -> Result<TlsConfig, RqError> {
+    let v: i64 = validate(&roots, &cert_chain, &key);
+    if v != 0 {
+        return Err(refused(v));
+    }
+    let r: Result<TlsConfig, RqError> = build(&roots, &cert_chain, &key);
+    match r {
+        Ok(c) => {
+            return Ok(c);
+        }
+        Err(e) => {
+            return Err(e);
+        }
+    }
+}
+
+pub fn mtls_config(roots: &[u8], cert_chain: &[u8], key: &[u8]) -> Result<TlsConfig, RqError> {
+    if roots.len() > 0 && (cert_chain.len() == 0 || key.len() == 0) {
+        return Err(refused(E_IDENTITY));
+    }
+    let v: i64 = validate(&roots, &cert_chain, &key);
+    if v != 0 {
+        return Err(refused(v));
+    }
+    let r: Result<TlsConfig, RqError> = build(&roots, &cert_chain, &key);
+    match r {
+        Ok(c) => {
+            return Ok(c);
+        }
+        Err(e) => {
+            return Err(e);
+        }
+    }
+}

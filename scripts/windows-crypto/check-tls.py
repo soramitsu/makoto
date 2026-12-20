@@ -128,11 +128,13 @@ def exercise(binary, directory):
     case("V", tls12=True, expected=-71)
     case("M", ca="root", store="other", mutual=True, protocol="http/1.1")
     case("M", ca="root", name="127.0.0.1")
-    case("M", protocol=None)
+    case("M", ca="root", protocol=None)
+    # An empty trust list is refused, even with SSL_CERT_FILE naming the right root (D-208).
+    case("M", expected=-22)
     case("M", ca="other", expected=-71)
     case("M", ca="root", mutual=True, key="server", expected=-22)
-    case("A", expected=-22)
-    case("T", expected=-110)
+    case("A", ca="root", expected=-22)
+    case("T", ca="root", expected=-110)
     # A malformed explicit root must not select the otherwise valid default.
     case("M", credentials={"MAKOTO_TLS_CA": ""}, expected=-22)
     case("M", credentials={"MAKOTO_TLS_CA": "x" * 4097}, expected=-22)

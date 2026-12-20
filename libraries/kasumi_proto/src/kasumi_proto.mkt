@@ -1,0 +1,571 @@
+// Bodies of the Kasumi message encoders and readers. Contracts are in
+// `kasumi_proto.spec.mkt`.
+
+use prost::read_field;
+use prost::read_varint;
+use prost::utf8_valid;
+use prost_encode::len_field_len;
+use prost_encode::put_len_field;
+use prost_encode::push_len_field;
+use prost::wrote_trans;
+
+// ---------------------------------------------------------------------------------------
+// Request encoders
+
+pub fn bytes_request_len(n: usize) -> usize {
+    if n == 0 {
+        return 0;
+    }
+    len_field_len(1, n)
+}
+
+pub fn put_bytes_request(out: &mut [u8], at: usize, src: &[u8]) -> usize {
+    if src.len() == 0 {
+        return at;
+    }
+    put_len_field(&mut out, at, 1, &src, 0, src.len())
+}
+
+pub fn push_bytes_request(v: &mut Vec<u8>, src: &[u8]) -> Result<(), AllocError> {
+    if src.len() == 0 {
+        return Ok(());
+    }
+    push_len_field(&mut v, 1, &src)
+}
+
+pub fn string_pair_len(a: usize, b: usize) -> usize {
+    let mut n: usize = bytes_request_len(a);
+    if b > 0 {
+        n = n + len_field_len(2, b);
+    }
+    n
+}
+
+pub fn put_string_pair(out: &mut [u8], at: usize, first: &[u8], second: &[u8]) -> usize {
+    proof {
+        second_size_nonneg(second.len() as int);
+    }
+    let p: usize = put_bytes_request(&mut out, at, &first);
+    if second.len() == 0 {
+        return p;
+    }
+    ghost let mid = out@;
+    let q: usize = put_len_field(&mut out, p, 2, &second, 0, second.len());
+    proof {
+        wrote_trans(old(out)@, mid, out@, at as int, p as int, q as int);
+    }
+    q
+}
+
+pub fn push_string_pair(v: &mut Vec<u8>, first: &[u8], second: &[u8]) -> Result<(), AllocError> {
+    let mut w: Vec<u8> = vec_new();
+    if first.len() > 0 {
+        push_len_field(&mut w, 1, &first)?;
+    }
+    if second.len() > 0 {
+        push_len_field(&mut w, 2, &second)?;
+    }
+    let room: bool = vec_try_reserve(&mut v, w.len());
+    if !room {
+        return Err(AllocError);
+    }
+    vec_extend_from_slice(&mut v, &w);
+    Ok(())
+}
+
+pub fn put_bool_request(out: &mut [u8], at: usize, value: bool) -> usize {
+    if !value {
+        return at;
+    }
+    out[at] = 8;
+    out[at + 1] = 1;
+    at + 2
+}
+
+// ---------------------------------------------------------------------------------------
+// Field helpers
+
+/// The next field, with only the span facts the readers below need. `prost::read_field`
+/// also states the field's value and key; leaving them out keeps every reader's proof
+/// context within the native branch limits.
+fn next_field(buf: &[u8], end: usize, pos: &mut usize, strict: bool) -> Result<Field, WireError>
+    requires pos <= end && end <= buf.len()
+    ensures is_ok(result) ==> old(pos) < pos && pos <= end
+    ensures is_ok(result) ==> old(pos) < unwrap_spec(result).start
+    ensures is_ok(result) ==> unwrap_spec(result).start <= unwrap_spec(result).end
+    ensures is_ok(result) ==> unwrap_spec(result).end == pos
+    ensures is_err(result) ==> pos == old(pos)
+{
+    let r: Result<Field, WireError> = read_field(&buf, end, &mut pos, strict);
+    r
+}
+
+/// A `string` field: the wire type, repetition and UTF-8 are checked.
+fn take_string(buf: &[u8], f: Field, prev: BytesView, strict: bool, lo: usize, hi: usize) -> Result<BytesView, WireError>
+    requires lo <= f.start && f.start <= f.end && f.end <= hi && hi <= buf.len()
+    ensures is_ok(result) ==> unwrap_spec(result).present
+    ensures is_ok(result) ==> text_in(unwrap_spec(result), buf@, lo as int, hi as int)
+{
+    if f.wire_type != 2 {
+        return Err(WireError::WireType);
+    }
+    if strict && prev.present {
+        return Err(WireError::Duplicate);
+    }
+    if !utf8_valid(&buf, f.start, f.end) {
+        return Err(WireError::Utf8);
+    }
+    Ok(BytesView { present: true, value: Span { start: f.start, end: f.end } })
+}
+
+/// A `bytes` field: the wire type and repetition are checked.
+fn take_bytes(f: Field, prev: BytesView, strict: bool, lo: usize, hi: usize) -> Result<BytesView, WireError>
+    requires lo <= f.start && f.start <= f.end && f.end <= hi
+    ensures is_ok(result) ==> unwrap_spec(result).present
+    ensures is_ok(result) ==> within(unwrap_spec(result).value, lo as int, hi as int)
+{
+    if f.wire_type != 2 {
+        return Err(WireError::WireType);
+    }
+    if strict && prev.present {
+        return Err(WireError::Duplicate);
+    }
+    Ok(BytesView { present: true, value: Span { start: f.start, end: f.end } })
+}
+
+/// A singular varint field (`uint64`).
+fn take_varint(f: Field, seen: bool, strict: bool) -> Result<u64, WireError> {
+    if f.wire_type != 0 {
+        return Err(WireError::WireType);
+    }
+    if strict && seen {
+        return Err(WireError::Duplicate);
+    }
+    Ok(f.value)
+}
+
+/// A singular embedded message field: the wire type is checked and a second occurrence is
+/// refused in both modes.
+fn take_message(f: Field, seen: bool) -> Result<(), WireError> {
+    if f.wire_type != 2 {
+        return Err(WireError::WireType);
+    }
+    if seen {
+        return Err(WireError::Duplicate);
+    }
+    Ok(())
+}
+
+/// The empty view of an absent field of the message that starts at `at`.
+fn absent(at: usize) -> BytesView
+    ensures !result.present && result.value.start == at && result.value.end == at
+{
+    BytesView { present: false, value: Span { start: at, end: at } }
+}
+
+fn empty_document(at: usize) -> DocumentView
+    ensures result.id.value.start == at && result.id.value.end == at
+    ensures result.body_json.value.start == at && result.body_json.value.end == at
+{
+    DocumentView { id: absent(at), has_version: false, version: 0, body_json: absent(at) }
+}
+
+// ---------------------------------------------------------------------------------------
+// Response readers
+
+pub fn decode_bytes_message(buf: &[u8], start: usize, end: usize, strict: bool) -> Result<BytesView, WireError> {
+    let mut value: BytesView = absent(start);
+    let mut pos: usize = start;
+    while pos < end
+        invariant start <= pos && pos <= end
+        invariant within(value.value, start as int, end as int)
+        decreases end - pos
+    {
+        let r: Result<Field, WireError> = next_field(&buf, end, &mut pos, strict);
+        let f: Field = r?;
+        if f.number == 1 {
+            let t: Result<BytesView, WireError> = take_bytes(f, value, strict, start, end);
+            value = t?;
+        } else if strict {
+            return Err(WireError::UnknownField);
+        }
+    }
+    Ok(value)
+}
+
+pub fn decode_json_envelope(buf: &[u8], start: usize, end: usize, max: usize) -> Result<Span, WireError> {
+    if start == end || buf[start] != 10 {
+        return Err(WireError::Missing);
+    }
+    let mut pos: usize = start + 1;
+    let r: Result<u64, WireError> = read_varint(&buf, end, &mut pos, true);
+    let n: u64 = r?;
+    if n > max as u64 {
+        return Err(WireError::Limit);
+    }
+    if n != (end - pos) as u64 {
+        return Err(WireError::LengthOverrun);
+    }
+    Ok(Span { start: pos, end: end })
+}
+
+pub fn decode_document(buf: &[u8], start: usize, end: usize, strict: bool) -> Result<DocumentView, WireError> {
+    let mut id: BytesView = absent(start);
+    let mut has_version: bool = false;
+    let mut version: u64 = 0;
+    let mut body: BytesView = absent(start);
+    let mut pos: usize = start;
+    while pos < end
+        invariant start <= pos && pos <= end
+        invariant text_in(id, buf@, start as int, end as int)
+        invariant within(body.value, start as int, end as int)
+        decreases end - pos
+    {
+        let r: Result<Field, WireError> = next_field(&buf, end, &mut pos, strict);
+        let f: Field = r?;
+        if f.number == 1 {
+            let t: Result<BytesView, WireError> = take_string(&buf, f, id, strict, start, end);
+            id = t?;
+        } else if f.number == 2 {
+            let t: Result<u64, WireError> = take_varint(f, has_version, strict);
+            version = t?;
+            has_version = true;
+        } else if f.number == 3 {
+            let t: Result<BytesView, WireError> = take_bytes(f, body, strict, start, end);
+            body = t?;
+        } else if strict {
+            return Err(WireError::UnknownField);
+        }
+    }
+    Ok(DocumentView { id: id, has_version: has_version, version: version, body_json: body })
+}
+
+pub fn decode_get_response(buf: &[u8], start: usize, end: usize, strict: bool) -> Result<GetResponseView, WireError> {
+    let mut has_document: bool = false;
+    let mut document: DocumentView = empty_document(start);
+    let mut pos: usize = start;
+    while pos < end
+        invariant start <= pos && pos <= end
+        invariant document_in(document, buf@, start as int, end as int)
+        decreases end - pos
+    {
+        let r: Result<Field, WireError> = next_field(&buf, end, &mut pos, strict);
+        let f: Field = r?;
+        if f.number == 1 {
+            let m: Result<(), WireError> = take_message(f, has_document);
+            m?;
+            let d: Result<DocumentView, WireError> = decode_document(&buf, f.start, f.end, strict);
+            document = d?;
+            proof {
+                document_widen(document, buf@, f.start as int, f.end as int, start as int, end as int);
+            }
+            has_document = true;
+        } else if strict {
+            return Err(WireError::UnknownField);
+        }
+    }
+    Ok(GetResponseView { has_document: has_document, document: document })
+}
+
+pub fn decode_query_row(buf: &[u8], start: usize, end: usize, strict: bool) -> Result<QueryRowView, WireError> {
+    let mut has_document: bool = false;
+    let mut document: DocumentView = empty_document(start);
+    let mut has_score: bool = false;
+    let mut score_bits: u32 = 0;
+    let mut pos: usize = start;
+    while pos < end
+        invariant start <= pos && pos <= end
+        invariant document_in(document, buf@, start as int, end as int)
+        decreases end - pos
+    {
+        let r: Result<Field, WireError> = next_field(&buf, end, &mut pos, strict);
+        let f: Field = r?;
+        if f.number == 1 {
+            let m: Result<(), WireError> = take_message(f, has_document);
+            m?;
+            let d: Result<DocumentView, WireError> = decode_document(&buf, f.start, f.end, strict);
+            document = d?;
+            proof {
+                document_widen(document, buf@, f.start as int, f.end as int, start as int, end as int);
+            }
+            has_document = true;
+        } else if f.number == 2 {
+            if f.wire_type != 5 {
+                return Err(WireError::WireType);
+            }
+            if strict && has_score {
+                return Err(WireError::Duplicate);
+            }
+            score_bits = (f.value % 4294967296) as u32;
+            has_score = true;
+        } else if strict {
+            return Err(WireError::UnknownField);
+        }
+    }
+    Ok(QueryRowView { has_document: has_document, document: document, has_score: has_score, score_bits: score_bits })
+}
+
+pub fn decode_query_response(buf: &[u8], start: usize, end: usize, strict: bool) -> Result<QueryResponseView, WireError> {
+    let mut has_revision: bool = false;
+    let mut revision: u64 = 0;
+    let mut rows: usize = 0;
+    let mut aggregates: usize = 0;
+    let mut cursor: BytesView = absent(start);
+    let mut pos: usize = start;
+    while pos < end
+        invariant start <= pos && pos <= end
+        invariant rows + aggregates <= pos - start
+        invariant text_in(cursor, buf@, start as int, end as int)
+        decreases end - pos
+    {
+        let r: Result<Field, WireError> = next_field(&buf, end, &mut pos, strict);
+        let f: Field = r?;
+        if f.number == 1 {
+            let t: Result<u64, WireError> = take_varint(f, has_revision, strict);
+            revision = t?;
+            has_revision = true;
+        } else if f.number == 2 {
+            if f.wire_type != 2 {
+                return Err(WireError::WireType);
+            }
+            let row: Result<QueryRowView, WireError> = decode_query_row(&buf, f.start, f.end, strict);
+            row?;
+            rows += 1;
+        } else if f.number == 3 {
+            if f.wire_type != 2 {
+                return Err(WireError::WireType);
+            }
+            aggregates += 1;
+        } else if f.number == 4 {
+            let t: Result<BytesView, WireError> = take_string(&buf, f, cursor, strict, start, end);
+            cursor = t?;
+        } else if strict {
+            return Err(WireError::UnknownField);
+        }
+    }
+    Ok(QueryResponseView {
+        has_revision: has_revision,
+        revision: revision,
+        rows: rows,
+        aggregates: aggregates,
+        cursor: cursor,
+    })
+}
+
+pub fn decode_version_entry(buf: &[u8], start: usize, end: usize, strict: bool) -> Result<VersionEntryView, WireError> {
+    let mut target_path: BytesView = absent(start);
+    let mut has_revision: bool = false;
+    let mut revision: u64 = 0;
+    let mut pos: usize = start;
+    while pos < end
+        invariant start <= pos && pos <= end
+        invariant text_in(target_path, buf@, start as int, end as int)
+        decreases end - pos
+    {
+        let r: Result<Field, WireError> = next_field(&buf, end, &mut pos, strict);
+        let f: Field = r?;
+        if f.number == 1 {
+            let t: Result<BytesView, WireError> = take_string(&buf, f, target_path, strict, start, end);
+            target_path = t?;
+        } else if f.number == 2 {
+            let t: Result<u64, WireError> = take_varint(f, has_revision, strict);
+            revision = t?;
+            has_revision = true;
+        } else if strict {
+            return Err(WireError::UnknownField);
+        }
+    }
+    Ok(VersionEntryView { target_path: target_path, has_revision: has_revision, revision: revision })
+}
+
+pub fn decode_write_receipt(buf: &[u8], start: usize, end: usize, strict: bool) -> Result<WriteReceiptView, WireError> {
+    let mut has_revision: bool = false;
+    let mut revision: u64 = 0;
+    let mut contract: BytesView = absent(start);
+    let mut versions: usize = 0;
+    let mut pos: usize = start;
+    while pos < end
+        invariant start <= pos && pos <= end
+        invariant versions <= pos - start
+        invariant text_in(contract, buf@, start as int, end as int)
+        decreases end - pos
+    {
+        let r: Result<Field, WireError> = next_field(&buf, end, &mut pos, strict);
+        let f: Field = r?;
+        if f.number == 1 {
+            let t: Result<u64, WireError> = take_varint(f, has_revision, strict);
+            revision = t?;
+            has_revision = true;
+        } else if f.number == 2 {
+            let t: Result<BytesView, WireError> = take_string(&buf, f, contract, strict, start, end);
+            contract = t?;
+        } else if f.number == 3 {
+            if f.wire_type != 2 {
+                return Err(WireError::WireType);
+            }
+            let e: Result<VersionEntryView, WireError> = decode_version_entry(&buf, f.start, f.end, strict);
+            e?;
+            versions += 1;
+        } else if strict {
+            return Err(WireError::UnknownField);
+        }
+    }
+    Ok(WriteReceiptView { has_revision: has_revision, revision: revision, contract: contract, versions: versions })
+}
+
+pub fn decode_database_error(buf: &[u8], start: usize, end: usize, strict: bool) -> Result<DatabaseErrorView, WireError> {
+    let mut code: BytesView = absent(start);
+    let mut message: BytesView = absent(start);
+    let mut pos: usize = start;
+    while pos < end
+        invariant start <= pos && pos <= end
+        invariant text_in(code, buf@, start as int, end as int)
+        invariant text_in(message, buf@, start as int, end as int)
+        decreases end - pos
+    {
+        let r: Result<Field, WireError> = next_field(&buf, end, &mut pos, strict);
+        let f: Field = r?;
+        if f.number == 1 {
+            let t: Result<BytesView, WireError> = take_string(&buf, f, code, strict, start, end);
+            code = t?;
+        } else if f.number == 2 {
+            let t: Result<BytesView, WireError> = take_string(&buf, f, message, strict, start, end);
+            message = t?;
+        } else if strict {
+            return Err(WireError::UnknownField);
+        }
+    }
+    Ok(DatabaseErrorView { code: code, message: message })
+}
+
+pub fn decode_scope(buf: &[u8], start: usize, end: usize, strict: bool) -> Result<ScopeView, WireError> {
+    let mut tenant: BytesView = absent(start);
+    let mut incarnation: BytesView = absent(start);
+    let mut principal: BytesView = absent(start);
+    let mut pos: usize = start;
+    while pos < end
+        invariant start <= pos && pos <= end
+        invariant text_in(tenant, buf@, start as int, end as int)
+        invariant text_in(incarnation, buf@, start as int, end as int)
+        invariant text_in(principal, buf@, start as int, end as int)
+        decreases end - pos
+    {
+        let r: Result<Field, WireError> = next_field(&buf, end, &mut pos, strict);
+        let f: Field = r?;
+        if f.number == 1 {
+            let t: Result<BytesView, WireError> = take_string(&buf, f, tenant, strict, start, end);
+            tenant = t?;
+        } else if f.number == 2 {
+            let t: Result<BytesView, WireError> = take_string(&buf, f, incarnation, strict, start, end);
+            incarnation = t?;
+        } else if f.number == 3 {
+            let t: Result<BytesView, WireError> = take_string(&buf, f, principal, strict, start, end);
+            principal = t?;
+        } else if strict {
+            return Err(WireError::UnknownField);
+        }
+    }
+    Ok(ScopeView { tenant: tenant, incarnation: incarnation, principal: principal })
+}
+
+pub fn decode_receipt_response(buf: &[u8], start: usize, end: usize, strict: bool) -> Result<ReceiptResponseView, WireError> {
+    let mut outcome: u8 = 0;
+    let mut outcome_span: Span = span_of(start, start);
+    let mut request_digest: BytesView = absent(start);
+    let mut has_scope: bool = false;
+    let mut scope_span: Span = span_of(start, start);
+    let mut pos: usize = start;
+    while pos < end
+        invariant start <= pos && pos <= end
+        invariant outcome <= 2
+        invariant within(outcome_span, start as int, end as int)
+        invariant text_in(request_digest, buf@, start as int, end as int)
+        invariant within(scope_span, start as int, end as int)
+        decreases end - pos
+    {
+        let r: Result<Field, WireError> = next_field(&buf, end, &mut pos, strict);
+        let f: Field = r?;
+        if f.number == 1 {
+            let m: Result<(), WireError> = take_message(f, outcome != 0);
+            m?;
+            let w: Result<WriteReceiptView, WireError> = decode_write_receipt(&buf, f.start, f.end, strict);
+            w?;
+            outcome_span = span_of(f.start, f.end);
+            outcome = 1;
+        } else if f.number == 2 {
+            let m: Result<(), WireError> = take_message(f, outcome != 0);
+            m?;
+            let e: Result<DatabaseErrorView, WireError> = decode_database_error(&buf, f.start, f.end, strict);
+            e?;
+            outcome_span = span_of(f.start, f.end);
+            outcome = 2;
+        } else if f.number == 3 {
+            let t: Result<BytesView, WireError> = take_string(&buf, f, request_digest, strict, start, end);
+            request_digest = t?;
+        } else if f.number == 4 {
+            let m: Result<(), WireError> = take_message(f, has_scope);
+            m?;
+            let c: Result<ScopeView, WireError> = decode_scope(&buf, f.start, f.end, strict);
+            c?;
+            scope_span = span_of(f.start, f.end);
+            has_scope = true;
+        } else if strict {
+            return Err(WireError::UnknownField);
+        }
+    }
+    Ok(ReceiptResponseView {
+        outcome: outcome,
+        outcome_span: outcome_span,
+        request_digest: request_digest,
+        has_scope: has_scope,
+        scope_span: scope_span,
+    })
+}
+
+/// The span `[a, b)`.
+fn span_of(a: usize, b: usize) -> Span
+    ensures result.start == a && result.end == b
+{
+    Span { start: a, end: b }
+}
+
+pub fn decode_repeated_bytes(buf: &[u8], start: usize, end: usize, strict: bool) -> Result<usize, WireError> {
+    let mut count: usize = 0;
+    let mut pos: usize = start;
+    while pos < end
+        invariant start <= pos && pos <= end
+        invariant count <= pos - start
+        decreases end - pos
+    {
+        let r: Result<Field, WireError> = next_field(&buf, end, &mut pos, strict);
+        let f: Field = r?;
+        if f.number == 1 {
+            if f.wire_type != 2 {
+                return Err(WireError::WireType);
+            }
+            count += 1;
+        } else if strict {
+            return Err(WireError::UnknownField);
+        }
+    }
+    Ok(count)
+}
+
+pub fn decode_empty(buf: &[u8], start: usize, end: usize, strict: bool) -> Result<usize, WireError> {
+    let mut count: usize = 0;
+    let mut pos: usize = start;
+    while pos < end
+        invariant start <= pos && pos <= end
+        invariant count <= pos - start
+        invariant strict ==> pos == start
+        decreases end - pos
+    {
+        if strict {
+            return Err(WireError::UnknownField);
+        }
+        let r: Result<Field, WireError> = next_field(&buf, end, &mut pos, false);
+        r?;
+        count += 1;
+    }
+    Ok(count)
+}

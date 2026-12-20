@@ -1,0 +1,474 @@
+// Conformance driver for kasumi_client, driven line by line by conformance/run.py.
+//
+//   kasumi_client_conformance HOST PORT CA CERT KEY TOKEN
+//
+// Commands (tokens separated by single spaces; TARGETS is a comma-separated list of
+// canonical target paths, `-` for none):
+//   S rpc|state CASE MAX_JSON      read_snapshot
+//   Q rpc|state CASE LIMIT         query
+//   G ID                           get of collection `c`
+//   M rpc|state|cond CASE TARGETS  mutate (Original: key CASE, scope t/inc-1/p, digest d)
+//   R CASE TARGETS                 receipt (5 s deadline)
+//   A rpc|state CASE               admit_capacity (tenant t, digest d)
+//   O RPC                          other(RPC, "{}")
+//   Q! / X                         closes the client and prints BYE
+// Each prints `A kind grpc db sent refused revision count policy_epoch schema_epoch
+// start end ms out_len`, or `E` for a malformed command.
+
+const LINE_CAP: usize = 2048;
+
+fn arg_bytes(i: usize) -> Vec<u8>
+    uses env, alloc
+{
+    let mut buf: [u8; 4096] = [0u8; 4096];
+    let n: i64 = os_arg(i, &mut buf);
+    let mut v: Vec<u8> = vec_new();
+    if n < 1 {
+        return v;
+    }
+    let len: usize = n as usize;
+    let ok: bool = vec_try_reserve(&mut v, len);
+    if !ok {
+        return v;
+    }
+    vec_extend_from_slice(&mut v, &buf[0..len]);
+    v
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let n: usize = a.len();
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n == a.len() && n == b.len()
+        decreases n - i
+    {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn number(s: &[u8], a: usize, e: usize) -> Option<u64> {
+    if a >= e || e > s.len() || e - a > 18 {
+        return None;
+    }
+    let mut v: u64 = 0;
+    let mut i: usize = a;
+    while i < e
+        invariant a <= i && i <= e && e <= s.len() && e - a <= 18
+        invariant v < 1000000000000000000
+        decreases e - i
+    {
+        let c: u8 = s[i];
+        if c < 48 || c > 57 {
+            return None;
+        }
+        if v >= 100000000000000000 {
+            return None;
+        }
+        v = v * 10 + ((c - 48) as u64);
+        i = i + 1;
+    }
+    Some(v)
+}
+
+fn read_file(path: &[u8]) -> Vec<u8>
+    uses fs, alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    if path.len() == 0 || same(&path, b"-") {
+        return out;
+    }
+    let h: i64 = os_open(&path, path.len(), 0);
+    if h < 0 {
+        return out;
+    }
+    let mut chunk: [u8; 4096] = [0u8; 4096];
+    let mut rounds: u64 = 0;
+    while rounds < 4096
+        decreases 4096 - rounds
+    {
+        let n: i64 = os_read(h, &mut chunk, 0, 4096);
+        if n <= 0 {
+            break;
+        }
+        let len: usize = n as usize;
+        if len > 4096 {
+            break;
+        }
+        let ok: bool = vec_try_reserve(&mut out, len);
+        if !ok {
+            break;
+        }
+        vec_extend_from_slice(&mut out, &chunk[0..len]);
+        rounds = rounds + 1;
+    }
+    let c: i64 = os_close(h);
+    out
+}
+
+#[derive(Copy)]
+struct Line {
+    len: usize,
+    eof: bool,
+}
+
+fn read_line(buf: &mut [u8]) -> Line
+    uses io
+    ensures result.len <= buf.len()
+{
+    let cap: usize = buf.len();
+    let mut n: usize = 0;
+    let mut rounds: u64 = 0;
+    while rounds < 1000000
+        invariant n <= cap && cap == buf.len()
+        decreases 1000000 - rounds
+    {
+        rounds = rounds + 1;
+        let b: Option<u8> = read_byte();
+        match b {
+            None => {
+                return Line { len: n, eof: n == 0 };
+            }
+            Some(x) => {
+                if x == 10 {
+                    return Line { len: n, eof: false };
+                }
+                if n < cap {
+                    buf[n] = x;
+                    n = n + 1;
+                }
+            }
+        }
+    }
+    Line { len: n, eof: false }
+}
+
+fn token_start(s: &[u8], len: usize, k: usize) -> usize
+    requires len <= s.len()
+    ensures result <= len
+{
+    let mut i: usize = 0;
+    let mut seen: usize = 0;
+    while i < len
+        invariant i <= len && len <= s.len() && seen <= i
+        decreases len - i
+    {
+        if seen == k {
+            return i;
+        }
+        if s[i] == 32 {
+            seen = seen + 1;
+        }
+        i = i + 1;
+    }
+    len
+}
+
+fn token_end(s: &[u8], len: usize, a: usize) -> usize
+    requires a <= len && len <= s.len()
+    ensures a <= result && result <= len
+{
+    let mut i: usize = a;
+    while i < len
+        invariant a <= i && i <= len && len <= s.len()
+        decreases len - i
+    {
+        if s[i] == 32 {
+            return i;
+        }
+        i = i + 1;
+    }
+    len
+}
+
+/// Token `k` as bytes; with `commas`, each `,` becomes a newline and `-` is empty.
+fn tok(s: &[u8], len: usize, k: usize, commas: bool) -> Vec<u8>
+    uses alloc
+    requires len <= s.len()
+{
+    let a: usize = token_start(&s, len, k);
+    let e: usize = token_end(&s, len, a);
+    let mut v: Vec<u8> = vec_new();
+    if commas && e > a && e - a == 1 && s[a] == 45 {
+        return v;
+    }
+    let ok: bool = vec_try_reserve(&mut v, e - a);
+    if !ok {
+        return v;
+    }
+    let mut i: usize = a;
+    while i < e
+        invariant a <= i && i <= e && e <= len && len <= s.len()
+        decreases e - i
+    {
+        if v.len() >= vec_capacity(&v) {
+            return v;
+        }
+        let c: u8 = s[i];
+        vec_push(&mut v, if commas && c == 44 { 10 } else { c });
+        i = i + 1;
+    }
+    v
+}
+
+fn tok_number(s: &[u8], len: usize, k: usize) -> u64
+    requires len <= s.len()
+{
+    let a: usize = token_start(&s, len, k);
+    let e: usize = token_end(&s, len, a);
+    match number(&s, a, e) {
+        Some(v) => v,
+        None => 0,
+    }
+}
+
+fn b2u(b: bool) -> u64 {
+    if b { 1 } else { 0 }
+}
+
+fn in_ms(ms: u64) -> u64
+    uses time
+{
+    let mut clk: deadline::Clock = deadline::clock();
+    clk.after(ms)
+}
+
+fn now() -> u64
+    uses time
+{
+    let mut clk: deadline::Clock = deadline::clock();
+    clk.now()
+}
+
+fn show(a: kc_check::Answer, t0: u64, out_len: usize)
+    uses io, time
+{
+    let t1: u64 = now();
+    print_str("A ");
+    print_uint(a.kind as u64);
+    print_str(" ");
+    print_uint(a.grpc as u64);
+    print_str(" ");
+    print_uint(a.db as u64);
+    print_str(" ");
+    print_uint(b2u(a.sent));
+    print_str(" ");
+    print_uint(b2u(a.refused));
+    print_str(" ");
+    print_uint(a.revision);
+    print_str(" ");
+    print_uint(a.count);
+    print_str(" ");
+    print_uint(a.policy_epoch);
+    print_str(" ");
+    print_uint(a.schema_epoch);
+    print_str(" ");
+    print_uint(a.start as u64);
+    print_str(" ");
+    print_uint(a.end as u64);
+    print_str(" ");
+    print_uint(if t1 >= t0 { t1 - t0 } else { 0 });
+    print_str(" ");
+    print_uint(out_len as u64);
+    println();
+}
+
+fn bad()
+    uses io
+{
+    print_str("E");
+    println();
+}
+
+/// The `AdmitMutationCapacity` request naming `case` in `batch.case`.
+fn admission_request(case: &[u8]) -> Vec<u8>
+    uses alloc
+{
+    let mut v: Vec<u8> = vec_new();
+    let head: [u8; 138] = b"{\"expected_incarnation\":\"inc-1\",\"batch\":{\"read_set\":[{\"kind\":\"snapshot\",\"incarnation\":\"inc-1\",\"policy_epoch\":3,\"schema_epoch\":4}],\"case\":\"";
+    let tail: [u8; 3] = b"\"}}";
+    if case.len() > 1024 {
+        return v;
+    }
+    let ok: bool = vec_try_reserve(&mut v, 141 + case.len());
+    if !ok {
+        return v;
+    }
+    vec_extend_from_slice(&mut v, &head);
+    if case.len() > vec_capacity(&v) - v.len() {
+        return v;
+    }
+    vec_extend_from_slice(&mut v, &case);
+    if 3 > vec_capacity(&v) - v.len() {
+        return v;
+    }
+    vec_extend_from_slice(&mut v, &tail);
+    v
+}
+
+fn original(case: &[u8], targets: &[u8]) -> kc_state::Original
+    uses alloc
+{
+    let mut key: Vec<u8> = vec_new();
+    let ok: bool = vec_try_reserve(&mut key, case.len());
+    if ok {
+        vec_extend_from_slice(&mut key, &case);
+    }
+    let mut t: Vec<u8> = vec_new();
+    let ok2: bool = vec_try_reserve(&mut t, targets.len());
+    if ok2 {
+        vec_extend_from_slice(&mut t, &targets);
+    }
+    let mut tenant: Vec<u8> = vec_new();
+    let mut inc: Vec<u8> = vec_new();
+    let mut principal: Vec<u8> = vec_new();
+    let mut digest: Vec<u8> = vec_new();
+    let r1: bool = vec_try_reserve(&mut tenant, 1);
+    if r1 { vec_push(&mut tenant, 116); }
+    let r2: bool = vec_try_reserve(&mut inc, 5);
+    let inc_text: [u8; 5] = b"inc-1";
+    if r2 { vec_extend_from_slice(&mut inc, &inc_text); }
+    let r3: bool = vec_try_reserve(&mut principal, 1);
+    if r3 { vec_push(&mut principal, 112); }
+    let r4: bool = vec_try_reserve(&mut digest, 1);
+    if r4 { vec_push(&mut digest, 100); }
+    kc_state::Original { idempotency_key: key, tenant: tenant, incarnation: inc, principal: principal, digest: digest, targets: t }
+}
+
+fn run(c: &kc_rpc::Client, line: &[u8], len: usize)
+    uses io, alloc, net, time, thread, rand
+    requires len <= line.len() && len > 0
+{
+    let mut out: Vec<u8> = vec_new();
+    let cmd: u8 = line[0];
+    let mode: Vec<u8> = tok(&line, len, 1, false);
+    let state: bool = same(&mode, b"state");
+    let cond: bool = same(&mode, b"cond");
+    let t0: u64 = now();
+    if cmd == 83 {
+        let case: Vec<u8> = tok(&line, len, 2, false);
+        let max: u64 = tok_number(&line, len, 3);
+        let a: kc_check::Answer = if state {
+            kc_state::read_snapshot(&c, &case, max as usize, &mut out)
+        } else {
+            kc_rpc::read_snapshot(&c, &case, max as usize, in_ms(5000), &mut out)
+        };
+        show(a, t0, out.len());
+    } else if cmd == 81 {
+        let case: Vec<u8> = tok(&line, len, 2, false);
+        let limit: u64 = tok_number(&line, len, 3);
+        let a: kc_check::Answer = if state {
+            kc_state::query(&c, &case, limit, 1048576, &mut out)
+        } else {
+            kc_rpc::query(&c, &case, limit, 1048576, in_ms(5000), &mut out)
+        };
+        show(a, t0, out.len());
+    } else if cmd == 71 {
+        let id: Vec<u8> = tok(&line, len, 1, false);
+        let a: kc_check::Answer = kc_rpc::get(&c, b"c", &id, in_ms(5000), &mut out);
+        show(a, t0, out.len());
+    } else if cmd == 77 {
+        let case: Vec<u8> = tok(&line, len, 2, false);
+        let targets: Vec<u8> = tok(&line, len, 3, true);
+        let o: kc_state::Original = original(&case, &targets);
+        let a: kc_check::Answer = if state {
+            kc_state::mutate(&c, &case, &o, &mut out)
+        } else if cond {
+            kc_state::mutate_conditional(&c, &case, &o, &mut out)
+        } else {
+            kc_rpc::mutate(&c, &case, &targets, in_ms(5000), &mut out)
+        };
+        show(a, t0, out.len());
+    } else if cmd == 82 {
+        let case: Vec<u8> = tok(&line, len, 1, false);
+        let targets: Vec<u8> = tok(&line, len, 2, true);
+        let a: kc_check::Answer = kc_rpc::receipt(&c, &case, b"t", b"inc-1", b"p", b"d", &targets, in_ms(5000), &mut out);
+        show(a, t0, out.len());
+    } else if cmd == 65 {
+        let case: Vec<u8> = tok(&line, len, 2, false);
+        let req: Vec<u8> = admission_request(&case);
+        let a: kc_check::Answer = if state {
+            kc_state::admit_capacity(&c, &req, b"t", b"d", &mut out)
+        } else {
+            kc_rpc::admit_capacity(&c, &req, b"t", b"d", in_ms(5000), &mut out)
+        };
+        show(a, t0, out.len());
+    } else if cmd == 79 {
+        let rpc: u64 = tok_number(&line, len, 1);
+        let a: kc_check::Answer = kc_rpc::other(&c, (rpc % 256) as u8, b"{}", 4096, in_ms(5000), &mut out);
+        show(a, t0, out.len());
+    } else {
+        bad();
+    }
+}
+
+partial fn main() -> u8
+    uses io, env, fs, alloc, net, time, thread, rand
+{
+    let host: Vec<u8> = arg_bytes(1);
+    let port_text: Vec<u8> = arg_bytes(2);
+    let port: u64 = match number(&port_text, 0, port_text.len()) { Some(p) => p, None => 0 };
+    let ca_path: Vec<u8> = arg_bytes(3);
+    let cert_path: Vec<u8> = arg_bytes(4);
+    let key_path: Vec<u8> = arg_bytes(5);
+    let roots: Vec<u8> = read_file(&ca_path);
+    let cert: Vec<u8> = read_file(&cert_path);
+    let key: Vec<u8> = read_file(&key_path);
+    let token: Vec<u8> = arg_bytes(6);
+    if port == 0 || port > 65535 {
+        print_str("usage: kasumi_client_conformance HOST PORT CA CERT KEY TOKEN");
+        println();
+        return 2;
+    }
+    let mut authority: Vec<u8> = vec_new();
+    let ok: bool = vec_try_reserve(&mut authority, 16);
+    if ok && port_text.len() <= 6 {
+        let local: [u8; 10] = b"localhost:";
+        vec_extend_from_slice(&mut authority, &local);
+        if port_text.len() <= vec_capacity(&authority) - authority.len() {
+            vec_extend_from_slice(&mut authority, &port_text);
+        }
+    }
+    let empty: [u8; 0] = [];
+    let made: Option<kc_rpc::Client> = kc_rpc::connect(&host, port as u16, b"localhost", &authority, &roots,
+        &cert, &key, &empty, &token, 2);
+    let c: kc_rpc::Client = match made {
+        Some(c) => c,
+        None => {
+            print_str("START FAILED");
+            println();
+            return 3;
+        }
+    };
+    print_str("READY");
+    println();
+    let mut buf: [u8; 2048] = [0u8; 2048];
+    let mut rounds: u64 = 0;
+    while rounds < 100000000
+        decreases 100000000 - rounds
+    {
+        rounds = rounds + 1;
+        let ln: Line = read_line(&mut buf);
+        if ln.eof {
+            break;
+        }
+        let len: usize = ln.len;
+        if len == 0 {
+            continue;
+        }
+        if buf[0] == 88 {
+            break;
+        }
+        run(&c, &buf, len);
+    }
+    let closed: bool = kc_rpc::close(&c);
+    print_str("BYE");
+    println();
+    0
+}

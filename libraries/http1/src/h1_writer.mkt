@@ -1,0 +1,598 @@
+/// Copy `bytes` to `out[pos..)`; -1 when they do not fit.
+fn put(out: &mut [u8], pos: usize, bytes: &[u8]) -> i64
+    ensures out.len() == old(out).len()
+    ensures result == -1 || (result == pos + bytes.len() && result <= out.len()
+        && result <= 18446744073709551615)
+    ensures result >= 0 ==> forall |k in 0..bytes.len()| out[pos + k] == bytes[k]
+    ensures result >= 0 ==> forall |i in result..out.len()| out[i] == old(out)[i]
+    ensures pos <= out.len() && bytes.len() <= out.len() - pos && out.len() <= 4611686018427387903
+        ==> result >= 0
+{
+    if pos > out.len() || out.len() - pos < bytes.len() || out.len() > 4611686018427387903 {
+        return -1;
+    }
+    for k in 0..bytes.len()
+        invariant pos + bytes.len() <= out.len() && out.len() == old(out).len()
+        invariant forall |j in 0..k| out[pos + j] == bytes[j]
+        invariant forall |i in pos + bytes.len()..out.len()| out[i] == old(out)[i]
+    {
+        out[pos + k] = bytes[k];
+    }
+    (pos + bytes.len()) as i64
+}
+
+/// The number of decimal digits of `n`.
+fn digit_count(n: u64) -> usize
+    ensures result == width(n as int) && 1 <= result && result <= 20
+{
+    proof {
+        width_u64(n as int);
+    }
+    let mut k: usize = 1;
+    let mut v: u64 = n;
+    while v >= 10
+        invariant 1 <= k && k - 1 + width(v as int) == width(n as int) && v <= n
+        decreases v
+    {
+        proof {
+            width_step(v as int);
+            width_pos((v / 10) as int);
+        }
+        v = v / 10;
+        k = k + 1;
+    }
+    proof {
+        width_step(v as int);
+    }
+    k
+}
+
+/// Write the digits of `n` to exactly `d[lo..end)`.
+fn write_digits(d: &mut [u8], lo: usize, end: usize, n: u64)
+    requires lo < end && end <= d.len() && end - lo == width(n as int)
+    ensures d.len() == old(d).len()
+    ensures digits(d@, lo as int, end as int) && dec(d@, lo as int, end as int) == n
+    ensures forall |i in end..d.len()| d[i] == old(d)[i]
+    decreases n
+{
+    proof {
+        width_step(n as int);
+        width_pos((n / 10) as int);
+    }
+    let last: usize = end - 1;
+    let low: u8 = (n % 10) as u8;
+    d[last] = 48 + low;
+    if n >= 10 {
+        write_digits(&mut d, lo, last, n / 10);
+        proof {
+            assert d[last] == 48 + low;
+            assert dec(d@, lo as int, last as int) == n / 10;
+            dec_step(d@, lo as int, end as int);
+            assert dec(d@, lo as int, end as int) == dec(d@, lo as int, last as int) * 10 + low;
+            assert dec(d@, lo as int, end as int) == n;
+        }
+    } else {
+        proof {
+            assert last == lo;
+            assert dec(d@, lo as int, last as int) == 0;
+            dec_step(d@, lo as int, end as int);
+            assert dec(d@, lo as int, end as int) == low;
+        }
+    }
+}
+
+pub fn write_decimal(out: &mut [u8], pos: usize, n: u64) -> i64 {
+    let w: usize = digit_count(n);
+    if pos > out.len() || out.len() - pos < w || out.len() > 4611686018427387903 {
+        return E_WRITE_SPACE;
+    }
+    write_digits(&mut out, pos, pos + w, n);
+    (pos + w) as i64
+}
+
+fn reason_low(out: &mut [u8], pos: usize, status: u16) -> i64
+    requires pos <= out.len() && out.len() <= 4611686018427387903
+    ensures out.len() == old(out).len()
+    ensures result == -1 || (pos <= result && result <= out.len())
+{
+    if status == 100 { return put(&mut out, pos, b"Continue"); }
+    if status == 101 { return put(&mut out, pos, b"Switching Protocols"); }
+    if status == 200 { return put(&mut out, pos, b"OK"); }
+    if status == 201 { return put(&mut out, pos, b"Created"); }
+    if status == 202 { return put(&mut out, pos, b"Accepted"); }
+    if status == 203 { return put(&mut out, pos, b"Non Authoritative Information"); }
+    if status == 204 { return put(&mut out, pos, b"No Content"); }
+    if status == 205 { return put(&mut out, pos, b"Reset Content"); }
+    if status == 206 { return put(&mut out, pos, b"Partial Content"); }
+    if status == 300 { return put(&mut out, pos, b"Multiple Choices"); }
+    if status == 301 { return put(&mut out, pos, b"Moved Permanently"); }
+    if status == 302 { return put(&mut out, pos, b"Found"); }
+    if status == 303 { return put(&mut out, pos, b"See Other"); }
+    if status == 304 { return put(&mut out, pos, b"Not Modified"); }
+    if status == 307 { return put(&mut out, pos, b"Temporary Redirect"); }
+    if status == 308 { return put(&mut out, pos, b"Permanent Redirect"); }
+    pos as i64
+}
+
+fn reason_4a(out: &mut [u8], pos: usize, status: u16) -> i64
+    requires pos <= out.len() && out.len() <= 4611686018427387903
+    ensures out.len() == old(out).len()
+    ensures result == -1 || (pos <= result && result <= out.len())
+{
+    if status == 400 { return put(&mut out, pos, b"Bad Request"); }
+    if status == 401 { return put(&mut out, pos, b"Unauthorized"); }
+    if status == 402 { return put(&mut out, pos, b"Payment Required"); }
+    if status == 403 { return put(&mut out, pos, b"Forbidden"); }
+    if status == 404 { return put(&mut out, pos, b"Not Found"); }
+    if status == 405 { return put(&mut out, pos, b"Method Not Allowed"); }
+    if status == 406 { return put(&mut out, pos, b"Not Acceptable"); }
+    if status == 408 { return put(&mut out, pos, b"Request Timeout"); }
+    if status == 409 { return put(&mut out, pos, b"Conflict"); }
+    if status == 410 { return put(&mut out, pos, b"Gone"); }
+    if status == 411 { return put(&mut out, pos, b"Length Required"); }
+    if status == 412 { return put(&mut out, pos, b"Precondition Failed"); }
+    if status == 413 { return put(&mut out, pos, b"Payload Too Large"); }
+    if status == 414 { return put(&mut out, pos, b"URI Too Long"); }
+    if status == 415 { return put(&mut out, pos, b"Unsupported Media Type"); }
+    pos as i64
+}
+
+fn reason_4b(out: &mut [u8], pos: usize, status: u16) -> i64
+    requires pos <= out.len() && out.len() <= 4611686018427387903
+    ensures out.len() == old(out).len()
+    ensures result == -1 || (pos <= result && result <= out.len())
+{
+    if status == 416 { return put(&mut out, pos, b"Range Not Satisfiable"); }
+    if status == 417 { return put(&mut out, pos, b"Expectation Failed"); }
+    if status == 421 { return put(&mut out, pos, b"Misdirected Request"); }
+    if status == 422 { return put(&mut out, pos, b"Unprocessable Entity"); }
+    if status == 423 { return put(&mut out, pos, b"Locked"); }
+    if status == 425 { return put(&mut out, pos, b"Too Early"); }
+    if status == 426 { return put(&mut out, pos, b"Upgrade Required"); }
+    if status == 428 { return put(&mut out, pos, b"Precondition Required"); }
+    if status == 429 { return put(&mut out, pos, b"Too Many Requests"); }
+    if status == 431 { return put(&mut out, pos, b"Request Header Fields Too Large"); }
+    if status == 451 { return put(&mut out, pos, b"Unavailable For Legal Reasons"); }
+    pos as i64
+}
+
+fn reason_5(out: &mut [u8], pos: usize, status: u16) -> i64
+    requires pos <= out.len() && out.len() <= 4611686018427387903
+    ensures out.len() == old(out).len()
+    ensures result == -1 || (pos <= result && result <= out.len())
+{
+    if status == 500 { return put(&mut out, pos, b"Internal Server Error"); }
+    if status == 501 { return put(&mut out, pos, b"Not Implemented"); }
+    if status == 502 { return put(&mut out, pos, b"Bad Gateway"); }
+    if status == 503 { return put(&mut out, pos, b"Service Unavailable"); }
+    if status == 504 { return put(&mut out, pos, b"Gateway Timeout"); }
+    if status == 505 { return put(&mut out, pos, b"HTTP Version Not Supported"); }
+    pos as i64
+}
+
+/// The reason phrase of `status` (the http crate's), or nothing for unknown codes.
+fn status_reason(out: &mut [u8], pos: usize, status: u16) -> i64
+    ensures out.len() == old(out).len()
+    ensures result == -1 || (pos <= result && result <= out.len())
+{
+    if pos > out.len() || out.len() > 4611686018427387903 {
+        return -1;
+    }
+    if status < 400 {
+        let r: i64 = reason_low(&mut out, pos, status);
+        return r;
+    }
+    if status <= 415 {
+        let r: i64 = reason_4a(&mut out, pos, status);
+        return r;
+    }
+    if status < 500 {
+        let r: i64 = reason_4b(&mut out, pos, status);
+        return r;
+    }
+    let r: i64 = reason_5(&mut out, pos, status);
+    r
+}
+
+pub fn write_status_line(out: &mut [u8], pos: usize, status: u16) -> i64 {
+    if status < 100 || status > 599 {
+        return E_WRITE_STATUS;
+    }
+    if pos > out.len() || out.len() - pos < 15 || out.len() > 4611686018427387903 {
+        return E_WRITE_SPACE;
+    }
+    let a: i64 = put(&mut out, pos, b"HTTP/1.1 ");
+    if a < 0 {
+        return E_WRITE_SPACE;
+    }
+    let p: usize = a as usize;
+    out[p] = 48 + (status / 100) as u8;
+    out[p + 1] = 48 + ((status / 10) % 10) as u8;
+    out[p + 2] = 48 + (status % 10) as u8;
+    out[p + 3] = 32;
+    let r: i64 = status_reason(&mut out, p + 4, status);
+    if r < 0 {
+        return E_WRITE_SPACE;
+    }
+    let e: i64 = put(&mut out, r as usize, b"\r\n");
+    if e < 0 {
+        return E_WRITE_SPACE;
+    }
+    e
+}
+
+fn valid_name(name: &[u8]) -> bool
+    ensures result ==> name.len() >= 1
+{
+    if name.len() == 0 {
+        return false;
+    }
+    for k in 0..name.len() {
+        if TCHAR[name[k] as usize] != 1 {
+            return false;
+        }
+    }
+    true
+}
+
+fn valid_value(value: &[u8]) -> bool {
+    let n: usize = value.len();
+    if n > 0 {
+        let a: u8 = value[0];
+        let z: u8 = value[n - 1];
+        if a == 32 || a == 9 || z == 32 || z == 9 {
+            return false;
+        }
+    }
+    for k in 0..n {
+        if FIELD_BYTE[value[k] as usize] != 1 {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn write_field(out: &mut [u8], pos: usize, name: &[u8], value: &[u8]) -> i64 {
+    if !valid_name(&name) {
+        return E_WRITE_NAME;
+    }
+    if !valid_value(&value) {
+        return E_WRITE_VALUE;
+    }
+    let a: i64 = put(&mut out, pos, &name);
+    if a < 0 {
+        return E_WRITE_SPACE;
+    }
+    let b: i64 = put(&mut out, a as usize, b": ");
+    if b < 0 {
+        return E_WRITE_SPACE;
+    }
+    let c: i64 = put(&mut out, b as usize, &value);
+    if c < 0 {
+        return E_WRITE_SPACE;
+    }
+    let d: i64 = put(&mut out, c as usize, b"\r\n");
+    if d < 0 {
+        return E_WRITE_SPACE;
+    }
+    d
+}
+
+/// The body at `out[bstart..)`, then the digits of `n` at `out[lo..dend)` before it, so
+/// that the body bytes survive by the digit writer's frame condition.
+fn digits_and_body(out: &mut [u8], lo: usize, dend: usize, bstart: usize, n: u64, body: &[u8]) -> i64
+    requires lo < dend && dend <= bstart && dend - lo == width(n as int)
+    requires bstart <= out.len() && body.len() <= out.len() - bstart
+    requires out.len() <= 4611686018427387903
+    ensures out.len() == old(out).len()
+    ensures result == bstart + body.len()
+    ensures digits(out@, lo as int, dend as int) && dec(out@, lo as int, dend as int) == n
+    ensures forall |k in 0..body.len()| out[bstart + k] == body[k]
+{
+    let e: i64 = put(&mut out, bstart, &body);
+    proof {
+        assert e == bstart + body.len();
+        assert forall |k in 0..body.len()| out[bstart + k] == body[k];
+    }
+    write_digits(&mut out, lo, dend, n);
+    proof {
+        assert forall |k in 0..body.len()| out[bstart + k] == body[k];
+    }
+    (bstart + body.len()) as i64
+}
+
+/// `content-length: <n>\r\n\r\n` then `body`.
+fn length_and_body(out: &mut [u8], pos: usize, body: &[u8]) -> i64
+    ensures out.len() == old(out).len()
+    ensures result >= 0 || result == E_WRITE_SPACE
+    ensures result >= 0 ==> pos + 21 + body.len() <= result && result <= out.len()
+        && digits(out@, pos + 16, result - body.len() - 4)
+        && dec(out@, pos + 16, result - body.len() - 4) == body.len()
+    ensures result >= 0 ==> forall |k in 0..body.len()| out[result - body.len() + k] == body[k]
+{
+    let n: u64 = body.len() as u64;
+    let w: usize = digit_count(n);
+    if pos > out.len() || out.len() > 4611686018427387903 || out.len() - pos < 20 + w
+        || out.len() - pos - 20 - w < body.len()
+    {
+        return E_WRITE_SPACE;
+    }
+    let a: i64 = put(&mut out, pos, b"content-length: ");
+    let dend: usize = pos + 16 + w;
+    let c: i64 = put(&mut out, dend, b"\r\n\r\n");
+    let bstart: usize = dend + 4;
+    let e: i64 = digits_and_body(&mut out, pos + 16, dend, bstart, n, &body);
+    e
+}
+
+pub fn finish_response(out: &mut [u8], pos: usize, status: u16, body: &[u8]) -> i64 {
+    if (status >= 100 && status < 200) || status == 204 || status == 304 {
+        if body.len() != 0 {
+            return E_WRITE_BODY;
+        }
+        let r: i64 = put(&mut out, pos, b"\r\n");
+        if r < 0 {
+            return E_WRITE_SPACE;
+        }
+        return r;
+    }
+    length_and_body(&mut out, pos, &body)
+}
+
+pub fn write_request_line(out: &mut [u8], pos: usize, method: &[u8], target: &[u8]) -> i64 {
+    if !valid_name(&method) {
+        return E_WRITE_METHOD;
+    }
+    if target.len() == 0 {
+        return E_WRITE_TARGET;
+    }
+    for k in 0..target.len() {
+        if TARGET_BYTE[target[k] as usize] != 1 {
+            return E_WRITE_TARGET;
+        }
+    }
+    let a: i64 = put(&mut out, pos, &method);
+    if a < 0 {
+        return E_WRITE_SPACE;
+    }
+    let b: i64 = put(&mut out, a as usize, b" ");
+    if b < 0 {
+        return E_WRITE_SPACE;
+    }
+    let c: i64 = put(&mut out, b as usize, &target);
+    if c < 0 {
+        return E_WRITE_SPACE;
+    }
+    let d: i64 = put(&mut out, c as usize, b" HTTP/1.1\r\n");
+    if d < 0 {
+        return E_WRITE_SPACE;
+    }
+    d
+}
+
+pub fn finish_request(out: &mut [u8], pos: usize, body: &[u8], with_length: bool) -> i64 {
+    if with_length || body.len() > 0 {
+        return length_and_body(&mut out, pos, &body);
+    }
+    let r: i64 = put(&mut out, pos, b"\r\n");
+    if r < 0 {
+        return E_WRITE_SPACE;
+    }
+    r
+}
+
+pub fn write_chunk(out: &mut [u8], pos: usize, data: &[u8]) -> i64 {
+    if pos > out.len() || out.len() > 4611686018427387903 {
+        return E_WRITE_SPACE;
+    }
+    if data.len() == 0 {
+        return pos as i64;
+    }
+    let mut hex = [0u8; 16];
+    let mut v: usize = data.len();
+    let mut w: usize = 0;
+    while v > 0 && w < 16
+        invariant w <= 16
+        decreases v
+    {
+        let d: usize = v % 16;
+        hex[15 - w] = if d < 10 { 48 + d as u8 } else { 87 + d as u8 };
+        v = v / 16;
+        w += 1;
+    }
+    if out.len() - pos < w + 4 || out.len() - pos - w - 4 < data.len() {
+        return E_WRITE_SPACE;
+    }
+    let a: i64 = put(&mut out, pos, &hex[16 - w..16]);
+    if a < 0 {
+        return E_WRITE_SPACE;
+    }
+    let b: i64 = put(&mut out, a as usize, b"\r\n");
+    if b < 0 {
+        return E_WRITE_SPACE;
+    }
+    let c: i64 = put(&mut out, b as usize, &data);
+    if c < 0 {
+        return E_WRITE_SPACE;
+    }
+    let d: i64 = put(&mut out, c as usize, b"\r\n");
+    if d < 0 {
+        return E_WRITE_SPACE;
+    }
+    d
+}
+
+pub fn write_last_chunk(out: &mut [u8], pos: usize) -> i64 {
+    let r: i64 = put(&mut out, pos, b"0\r\n\r\n");
+    if r < 0 {
+        return E_WRITE_SPACE;
+    }
+    r
+}
+
+pub fn vec_put(out: &mut Vec<u8>, bytes: &[u8]) -> bool {
+    let reserved: bool = vec_try_reserve(&mut out, bytes.len());
+    if !reserved {
+        return false;
+    }
+    vec_extend_from_slice(&mut out, &bytes);
+    true
+}
+
+pub fn vec_status_line(out: &mut Vec<u8>, status: u16) -> bool {
+    let mut line = [0u8; 64];
+    let n: i64 = write_status_line(&mut line, 0, status);
+    if n < 15 || n > 64 || status < 100 || status > 599 {
+        return false;
+    }
+    let k: usize = n as usize;
+    vec_put(&mut out, &line[0..k])
+}
+
+pub fn vec_field(out: &mut Vec<u8>, name: &[u8], value: &[u8]) -> bool {
+    if !valid_name(&name) || !valid_value(&value) {
+        return false;
+    }
+    let a: bool = vec_put(&mut out, &name);
+    if !a {
+        return false;
+    }
+    let b: bool = vec_put(&mut out, b": ");
+    if !b {
+        return false;
+    }
+    let c: bool = vec_put(&mut out, &value);
+    if !c {
+        return false;
+    }
+    vec_put(&mut out, b"\r\n")
+}
+
+/// `content-length: <n>\r\n\r\n`, digits written last.
+fn length_line(out: &mut [u8], pos: usize, n: u64) -> i64
+    ensures out.len() == old(out).len()
+    ensures result >= 0 || result == E_WRITE_SPACE
+    ensures result >= 0 ==> pos + 21 <= result && result <= out.len()
+        && digits(out@, pos + 16, result - 4) && dec(out@, pos + 16, result - 4) == n
+{
+    let w: usize = digit_count(n);
+    if pos > out.len() || out.len() > 4611686018427387903 || out.len() - pos < 20 + w {
+        return E_WRITE_SPACE;
+    }
+    let a: i64 = put(&mut out, pos, b"content-length: ");
+    if a < 0 {
+        return E_WRITE_SPACE;
+    }
+    let dend: usize = pos + 16 + w;
+    let c: i64 = put(&mut out, dend, b"\r\n\r\n");
+    if c < 0 {
+        return E_WRITE_SPACE;
+    }
+    write_digits(&mut out, pos + 16, dend, n);
+    c
+}
+
+/// Append `content-length: <body.len()>\r\n\r\n` and the body.
+fn vec_length_and_body(out: &mut Vec<u8>, body: &[u8]) -> bool
+    uses alloc
+{
+    let mut head = [0u8; 48];
+    let n: i64 = length_line(&mut head, 0, body.len() as u64);
+    if n < 21 || n > 48 {
+        return false;
+    }
+    let k: usize = n as usize;
+    let a: bool = vec_put(&mut out, &head[0..k]);
+    if !a {
+        return false;
+    }
+    vec_put(&mut out, &body)
+}
+
+pub fn vec_finish_response(out: &mut Vec<u8>, status: u16, body: &[u8]) -> bool {
+    if (status >= 100 && status < 200) || status == 204 || status == 304 {
+        if body.len() != 0 {
+            return false;
+        }
+        return vec_put(&mut out, b"\r\n");
+    }
+    vec_length_and_body(&mut out, &body)
+}
+
+pub fn vec_request_line(out: &mut Vec<u8>, method: &[u8], target: &[u8]) -> bool {
+    if !valid_name(&method) || target.len() == 0 {
+        return false;
+    }
+    for k in 0..target.len() {
+        if TARGET_BYTE[target[k] as usize] != 1 {
+            return false;
+        }
+    }
+    let a: bool = vec_put(&mut out, &method);
+    if !a {
+        return false;
+    }
+    let b: bool = vec_put(&mut out, b" ");
+    if !b {
+        return false;
+    }
+    let c: bool = vec_put(&mut out, &target);
+    if !c {
+        return false;
+    }
+    vec_put(&mut out, b" HTTP/1.1\r\n")
+}
+
+pub fn vec_finish_request(out: &mut Vec<u8>, body: &[u8], with_length: bool) -> bool {
+    if with_length || body.len() > 0 {
+        return vec_length_and_body(&mut out, &body);
+    }
+    vec_put(&mut out, b"\r\n")
+}
+
+pub fn vec_chunk(out: &mut Vec<u8>, data: &[u8]) -> bool {
+    if data.len() == 0 {
+        return true;
+    }
+    let mut size = [0u8; 18];
+    let mut v: usize = data.len();
+    let mut w: usize = 0;
+    while v > 0 && w < 16
+        invariant w <= 16
+        decreases v
+    {
+        let d: usize = v % 16;
+        size[15 - w] = if d < 10 { 48 + d as u8 } else { 87 + d as u8 };
+        v = v / 16;
+        w += 1;
+    }
+    size[16] = 13;
+    size[17] = 10;
+    let a: bool = vec_put(&mut out, &size[16 - w..18]);
+    if !a {
+        return false;
+    }
+    let b: bool = vec_put(&mut out, &data);
+    if !b {
+        return false;
+    }
+    vec_put(&mut out, b"\r\n")
+}
+
+/// Round trip: the Content-Length digits `finish_response` writes parse back, through
+/// `h1_framing::content_length`, to the body length. Proved from the two contracts and
+/// executed by `test --native`.
+#[test]
+fn written_length_parses_back() {
+    let mut out = [0u8; 64];
+    let body: [u8; 5] = [104, 101, 108, 108, 111];
+    let r = finish_response(&mut out, 0, 200, &body);
+    if r >= 0 {
+        let e: usize = (r as usize) - 9;
+        let mut n = [0u64; 1];
+        let c = content_length(&out, 16, e, &mut n);
+        if c == 0 {
+            assert n[0] == 5;
+        }
+    }
+}

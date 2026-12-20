@@ -1,0 +1,348 @@
+// One HTTP/1.1 connection, served by one task: read request heads with
+// deadlines, hand each request to the service, write each response, keep the
+// connection alive or close it. This is actix-http's h1 dispatcher for the
+// Niue services (actix-http 3.18 `h1/dispatcher.rs`, `h1/codec.rs`,
+// `h1/encoder.rs`); NOTES.md lists every behaviour with its source and every
+// difference.
+//
+// Linearity carries the per-request guarantees:
+// - `Conn` is linear: the task must `close` it (or `upgrade` it) on every path.
+// - `Request` is linear and is consumed only by `respond`, `start_stream` or
+//   `upgrade`, so every request is answered exactly once: at most once because
+//   the value is gone after the first, at least once because it cannot be
+//   dropped.
+// - `Chunked` (a streaming response in progress) is linear and consumed only
+//   by `end_stream`.
+// - `Upgraded` (a connection after 101) is linear and consumed only by its
+//   `close`.
+
+/// Per-connection state, owned by the connection's task next to its
+/// `Conn`: the receive buffer (grown up to `max_head`), the output buffer,
+/// the clock, request count and the closing flags.
+pub struct State {
+    buf: Vec<u8>,
+    start: usize,
+    used: usize,
+    out: Vec<u8>,
+    served: u64,
+    last: u64,
+    opened: u64,
+    closing: bool,
+    broken: bool,
+    linger: bool,
+    eof: bool,
+    srv: Option<aw_server::Server>,
+}
+
+/// A connection's transport: `Ok` plain TCP, `Err` TLS (std's `Result` is
+/// used as the two-way sum because the checker handles it natively).
+#[linear]
+pub struct Conn {
+    io: Option<Result<socket::TcpStream, socket::TlsStream>>,
+}
+
+/// A request that must be answered exactly once.
+#[linear]
+pub struct Request {
+    pub data: aw_request::RequestData,
+}
+
+/// A streaming response in progress.
+#[linear]
+pub struct Chunked {
+    mode: u8,
+}
+
+/// A connection after `101 Switching Protocols`, owned by the protocol that
+/// took it over (WebSocket). The bytes that arrived after the upgrade request
+/// head are in `State::take_buffered`.
+#[linear]
+pub struct Upgraded {
+    io: Option<Result<socket::TcpStream, socket::TlsStream>>,
+}
+
+/// `Upgraded::read`: the deadline passed.
+pub const UP_TIMEOUT: i64 = -1;
+/// `Upgraded::read`: the transport failed.
+pub const UP_ERROR: i64 = -2;
+/// `Upgraded::read`: the connection is closed.
+pub const UP_CLOSED: i64 = -9;
+
+/// Fresh state for one accepted connection; counts the connection as
+/// accepted. The head deadline of the first request runs from the first
+/// `next`.
+pub fn state(srv: &aw_server::Server) -> State
+    uses thread
+    ensures result.served == 0 && result.start == 0 && result.used == 0 && !result.closing;
+
+impl State {
+    /// Requests read on this connection.
+    pub fn served(&self) -> u64
+        ensures result == self.served;
+
+    /// Whether the connection will not read another request.
+    pub fn closing(&self) -> bool
+        ensures result == (self.closing || self.broken);
+
+    /// Take the received bytes not consumed yet: after `Conn::upgrade`, the
+    /// first bytes of the new protocol. Allocates; if the allocation fails
+    /// the bytes are lost, so a protocol that must not lose them uses
+    /// `buffered` and `take_buffered_into`.
+    pub fn take_buffered(&mut self) -> Vec<u8>
+        uses alloc
+        ensures self.start == 0 && self.used == 0;
+
+    /// The number of received bytes not consumed yet: after `Conn::upgrade`,
+    /// every byte received after the upgrade request head that `read_body`
+    /// did not consume.
+    pub fn buffered(&self) -> usize
+        ensures self.start <= self.used && self.used <= self.buf.len() ==> result == self.used - self.start
+        ensures !(self.start <= self.used && self.used <= self.buf.len()) ==> result == 0;
+
+    /// Move the received bytes not consumed yet to `out[0..n)` without
+    /// allocating and return `n` (`buffered()`), the state then holding none.
+    /// When `out` is shorter than `buffered()`, return 0 and change nothing.
+    pub fn take_buffered_into(&mut self, out: &mut [u8]) -> usize
+        ensures out.len() == old(out).len()
+        ensures result <= out.len()
+        ensures old(self.start) <= old(self.used) && old(self.used) <= old(self.buf).len()
+            && old(self.used) - old(self.start) <= out.len()
+            ==> result == old(self.used) - old(self.start) && self.start == 0 && self.used == 0
+        ensures old(self.start) <= old(self.used) && old(self.used) - old(self.start) > out.len()
+            ==> result == 0 && self.start == old(self.start) && self.used == old(self.used)
+        ensures result > 0 ==> old(self.start) + result <= old(self.buf).len()
+            && forall |j in 0..result| out[j] == old(self.buf)[old(self.start) + j];
+}
+
+/// Serve an accepted plain stream; `None` only for `None`.
+pub fn open(s: Option<socket::TcpStream>) -> Option<Conn>
+    ensures match s {
+        None => match result { Some(_) => false, None => true },
+        Some(_) => match result { Some(_) => true, None => false },
+    };
+
+/// Run the TLS 1.3 server handshake on an accepted stream, asking for no
+/// client certificate (`TcpStream::tls_server_no_client_auth` with
+/// `cert_chain`, `key`, `alpn`) within `timeout_ms`. A failed handshake
+/// closes the stream and gives `None`.
+pub fn open_tls(
+    s: Option<socket::TcpStream>,
+    cert_chain: &[u8],
+    key: &[u8],
+    alpn: &[u8],
+    timeout_ms: u64,
+) -> Option<Conn>
+    uses net, time
+    ensures match s { None => match result { Some(_) => false, None => true }, Some(_) => true };
+
+/// As `open_tls`, but the client must present a certificate that chains to
+/// `client_roots` (`TcpStream::tls_server`). Empty `client_roots` is
+/// refused (tokio refuses it; the stream is closed and the result is
+/// `None`): there is no way to turn client verification off here.
+pub fn open_mtls(
+    s: Option<socket::TcpStream>,
+    client_roots: &[u8],
+    cert_chain: &[u8],
+    key: &[u8],
+    alpn: &[u8],
+    timeout_ms: u64,
+) -> Option<Conn>
+    uses net, time
+    ensures match s { None => match result { Some(_) => false, None => true }, Some(_) => true }
+    ensures client_roots.len() == 0 ==> match result { Some(_) => false, None => true };
+
+impl Conn {
+    /// The next request, or `None` when the connection is done: the peer
+    /// closed it, the keep-alive or head deadline passed, the server is
+    /// stopping and the connection is idle, a malformed or oversized head was
+    /// answered (400, 408, 431, 413) or a previous response closed it. CORS
+    /// preflight requests are answered here and never returned.
+    pub fn next(&self, st: &mut State, cfg: &aw_config::Settings) -> Option<Request>
+        uses alloc, net, thread, time
+        ensures match self.io { None => match result { Some(_) => false, None => true }, Some(_) => true };
+
+    /// Read the request body into `req.data.body`, at most `limit` bytes
+    /// (`PayloadConfig` / `JsonConfig` limit): `READ_OK`, or `E_LENGTH_OVER`
+    /// (Content-Length above `limit`, nothing read), `E_STREAM_OVER`,
+    /// `E_INCOMPLETE`, `E_MALFORMED`, `E_BODY_TIMEOUT`, `E_NO_MEMORY`,
+    /// `E_CLOSED`. A body already read, or no body, is `READ_OK` at once.
+    pub fn read_body(&self, st: &mut State, req: &mut Request, limit: u64, cfg: &aw_config::Settings) -> i64
+        uses alloc, net, time
+        ensures result <= 0 && result >= -8
+        ensures old(req).data.body_read ==> result == 0;
+
+    /// actix-web's `web::Json` gate: `E_CONTENT_TYPE` unless the Content-Type
+    /// is JSON (checked first, as `JsonBody::new` does), then `read_body`.
+    pub fn read_json(&self, st: &mut State, req: &mut Request, limit: u64, cfg: &aw_config::Settings) -> i64
+        uses alloc, net, time
+        ensures result <= 0 && result >= -8
+        ensures old(req).data.count == 0 ==> result == -1;
+
+    /// Answer `req` with `resp`, adding `content-length`, `connection` when
+    /// needed, `date`, the CORS response headers and the default headers.
+    /// HEAD answers carry no body bytes. False when the connection is closed
+    /// or the write failed. Consumes the request.
+    pub fn respond(&self, st: &mut State, req: Request, resp: aw_response::Response, cfg: &aw_config::Settings) -> bool
+        uses alloc, net, thread, time
+        ensures match self.io { None => !result, Some(_) => true };
+
+    /// Answer `req` with the head of `resp` and a streamed body:
+    /// `transfer-encoding: chunked` for HTTP/1.1, a close-delimited body for
+    /// HTTP/1.0 (as actix-http's encoder does for `BodySize::Stream`). A
+    /// non-empty `resp.body` is sent as the first chunk. Consumes the request.
+    pub fn start_stream(&self, st: &mut State, req: Request, resp: aw_response::Response, cfg: &aw_config::Settings) -> Chunked
+        uses alloc, net, thread, time
+        ensures match self.io { None => result.mode == 0, Some(_) => true };
+
+    /// Send one chunk of a streamed body (empty data sends nothing). False
+    /// when the connection failed; the stream must still be ended.
+    pub fn send_chunk(&self, st: &mut State, ch: &mut Chunked, data: &[u8], cfg: &aw_config::Settings) -> bool
+        uses alloc, net, time
+        ensures old(ch).mode == 0 ==> !result;
+
+    /// End a streamed body (`0\r\n\r\n` for chunked). False when the
+    /// connection failed; the connection then closes.
+    pub fn end_stream(&self, st: &mut State, ch: Chunked, cfg: &aw_config::Settings) -> bool
+        uses alloc, net, time
+        ensures ch.mode == 0 ==> !result;
+
+    /// Answer `req` with `resp` (status 101 and the protocol's headers; a
+    /// `connection: upgrade` field is added unless `resp` has a Connection
+    /// field) and give the transport to the caller; the bytes received after
+    /// the request head stay in `st` (`take_buffered`). The connection leaves
+    /// the request loop without being closed; its slot in the server bound
+    /// stays taken until the task releases its permit after
+    /// `Upgraded::close`. `None` when the 101 could not be written (the
+    /// transport is then closed).
+    pub fn upgrade(self, st: &mut State, req: Request, resp: aw_response::Response, cfg: &aw_config::Settings) -> Option<Upgraded>
+        uses alloc, net, thread, time
+        ensures match self.io { None => match result { Some(_) => false, None => true }, Some(_) => true };
+
+    /// Close the connection: half-close, then drain unread request bytes
+    /// for up to `linger_ms` when some may be in flight (actix
+    /// `client_disconnect_timeout`), then release the socket. -9 when
+    /// already closed.
+    pub fn close(self, st: &State, cfg: &aw_config::Settings) -> i64
+        uses net, time
+        ensures match self.io { None => result == -9, Some(_) => true };
+
+    /// Whether the connection has a transport.
+    pub fn is_open(&self) -> bool
+        ensures match self.io { None => !result, Some(_) => true };
+
+    /// Whether the transport is TLS.
+    pub fn is_tls(&self) -> bool
+        ensures match self.io { None => !result, Some(_) => true };
+}
+
+impl Upgraded {
+    /// Receive bytes from the transport: the count (0 when the peer ended
+    /// the stream), or `UP_TIMEOUT`, `UP_ERROR`, `UP_CLOSED`.
+    pub fn read(&self, out: &mut [u8], deadline_ms: u64) -> i64
+        uses net, time
+        ensures out.len() == old(out).len()
+        ensures result >= -9 && result <= out.len()
+        ensures match self.io { None => result == -9, Some(_) => true };
+
+    /// Send all of `bytes` by `deadline_ms`.
+    pub fn write_all(&self, bytes: &[u8], deadline_ms: u64) -> bool
+        uses net, time
+        ensures match self.io { None => !result, Some(_) => true };
+
+    /// Half-close (TLS: close_notify).
+    pub fn shutdown_write(&self) -> bool
+        uses net
+        ensures match self.io { None => !result, Some(_) => true };
+
+    /// Whether there is a transport.
+    pub fn is_open(&self) -> bool
+        ensures match self.io { None => !result, Some(_) => true };
+
+    /// Whether the transport is TLS.
+    pub fn is_tls(&self) -> bool
+        ensures match self.io { None => !result, Some(_) => true };
+
+    /// Release the transport. -9 when already closed.
+    pub fn close(self) -> i64
+        uses net
+        ensures match self.io { None => result == -9, Some(_) => true };
+
+    /// Hand the transport itself to the protocol that took the connection
+    /// over (`websocket`'s `ws_io::Io::Tcp` / `Io::Tls`): `Ok(Ok(tcp))`,
+    /// `Ok(Err(tls))`, or `Err(UP_CLOSED)` when there is none. Reads and writes
+    /// nothing. At hand-over: the 101 head has been written in full; the
+    /// connection has read from the stream only into its `State`, so every
+    /// byte received after the upgrade request head (less what `read_body`
+    /// consumed, if the service called it) is in the `State` (`buffered`,
+    /// `take_buffered_into`) and must be fed to the new protocol first;
+    /// nothing has been read past those bytes. Over TLS, records the TLS
+    /// layer decrypted ahead stay inside the `TlsStream` and come out of its
+    /// next read. The caller owns the stream and closes it. The value is
+    /// the one `upgrade` received (moved out unchanged: inner `Ok` for plain
+    /// TCP, inner `Err` for TLS, as `is_tls` reports); the contract states
+    /// the transport/no-transport correspondence, the checker refusing the
+    /// deeper match (NOTES.md "Checker limits"). The outer `Result` (rather
+    /// than `Option`) lets the package's negative example be written: a
+    /// stream cannot be written as a literal outside tokio.
+    pub fn into_stream(self) -> Result<Result<socket::TcpStream, socket::TlsStream>, i64>
+        ensures match self.io {
+            None => match result { Ok(_) => false, Err(c) => c == UP_CLOSED },
+            Some(_) => match result { Ok(_) => true, Err(_) => false },
+        };
+}
+
+example state(aw_server::Server { inner: None }) == State { buf: [], start: 0, used: 0, out: [], served: 0, last: 0, opened: 0, closing: false, broken: false, linger: false, eof: false, srv: None };
+example state(aw_server::Server { inner: None }) != State { buf: [], start: 0, used: 0, out: [], served: 1, last: 0, opened: 0, closing: false, broken: false, linger: false, eof: false, srv: None };
+example State::served(State { buf: [], start: 0, used: 0, out: [], served: 0, last: 0, opened: 0, closing: false, broken: false, linger: false, eof: false, srv: None }) == 0;
+example State::served(State { buf: [], start: 0, used: 0, out: [], served: 0, last: 0, opened: 0, closing: false, broken: false, linger: false, eof: false, srv: None }) != 1;
+example State::closing(State { buf: [], start: 0, used: 0, out: [], served: 0, last: 0, opened: 0, closing: false, broken: false, linger: false, eof: false, srv: None }) == false;
+example State::closing(State { buf: [], start: 0, used: 0, out: [], served: 0, last: 0, opened: 0, closing: false, broken: false, linger: false, eof: false, srv: None }) != true;
+example State::take_buffered(State { buf: [], start: 0, used: 0, out: [], served: 0, last: 0, opened: 0, closing: false, broken: false, linger: false, eof: false, srv: None } => State { buf: [], start: 0, used: 0, out: [], served: 0, last: 0, opened: 0, closing: false, broken: false, linger: false, eof: false, srv: None }) == [];
+example State::take_buffered(State { buf: [], start: 0, used: 0, out: [], served: 0, last: 0, opened: 0, closing: false, broken: false, linger: false, eof: false, srv: None } => State { buf: [], start: 1, used: 0, out: [], served: 0, last: 0, opened: 0, closing: false, broken: false, linger: false, eof: false, srv: None }) != [];
+example open(None) == None;
+example open(None) != Some(Conn { io: None });
+example open_tls(None, [], [], [], 0) == None;
+example open_tls(None, [], [], [], 0) != Some(Conn { io: None });
+example open_mtls(None, [], [], [], [], 0) == None;
+example open_mtls(None, [], [], [], [], 0) != Some(Conn { io: None });
+example Conn::next(Conn { io: None }, State { buf: [], start: 0, used: 0, out: [], served: 0, last: 0, opened: 0, closing: false, broken: false, linger: false, eof: false, srv: None } => State { buf: [], start: 0, used: 0, out: [], served: 0, last: 0, opened: 0, closing: false, broken: false, linger: false, eof: false, srv: None }, aw_config::Settings { max_head: 131072, max_line: 131072, max_fields: 96, max_chunk_line: 4096, max_trailer: 8192, max_body: 16777216, head_timeout_ms: 5000, keep_alive_ms: 5000, body_timeout_ms: 30000, write_timeout_ms: 30000, linger_ms: 1000, poll_ms: 200, max_requests: 1000000, cors: false, cors_any_origin: false, cors_origins: [], cors_methods: [], cors_any_header: false, cors_headers: [], cors_expose_any: false, cors_expose: [], cors_max_age: 0, cors_credentials: false, default_headers: [] }) == None;
+example Conn::next(Conn { io: None }, State { buf: [], start: 0, used: 0, out: [], served: 0, last: 0, opened: 0, closing: false, broken: false, linger: false, eof: false, srv: None } => State { buf: [], start: 0, used: 0, out: [], served: 0, last: 0, opened: 0, closing: false, broken: false, linger: false, eof: false, srv: None }, aw_config::Settings { max_head: 131072, max_line: 131072, max_fields: 96, max_chunk_line: 4096, max_trailer: 8192, max_body: 16777216, head_timeout_ms: 5000, keep_alive_ms: 5000, body_timeout_ms: 30000, write_timeout_ms: 30000, linger_ms: 1000, poll_ms: 200, max_requests: 1000000, cors: false, cors_any_origin: false, cors_origins: [], cors_methods: [], cors_any_header: false, cors_headers: [], cors_expose_any: false, cors_expose: [], cors_max_age: 0, cors_credentials: false, default_headers: [] }) != Some(Request { data: aw_request::RequestData { head: [], fields: [], count: 0, method_s: 0, method_e: 0, target_s: 0, target_e: 0, path_e: 0, minor: 1, path: [], route: 0, caps: [], body: [], framing: 0, declared: 0, body_read: true, keep_alive: true, origin: -1 } });
+example Conn::read_body(Conn { io: None }, State { buf: [], start: 0, used: 0, out: [], served: 0, last: 0, opened: 0, closing: false, broken: false, linger: false, eof: false, srv: None } => State { buf: [], start: 0, used: 0, out: [], served: 0, last: 0, opened: 0, closing: false, broken: false, linger: false, eof: false, srv: None }, Request { data: aw_request::RequestData { head: [], fields: [], count: 0, method_s: 0, method_e: 0, target_s: 0, target_e: 0, path_e: 0, minor: 1, path: [], route: 0, caps: [], body: [], framing: 0, declared: 0, body_read: true, keep_alive: true, origin: -1 } } => Request { data: aw_request::RequestData { head: [], fields: [], count: 0, method_s: 0, method_e: 0, target_s: 0, target_e: 0, path_e: 0, minor: 1, path: [], route: 0, caps: [], body: [], framing: 0, declared: 0, body_read: true, keep_alive: true, origin: -1 } }, 10, aw_config::Settings { max_head: 131072, max_line: 131072, max_fields: 96, max_chunk_line: 4096, max_trailer: 8192, max_body: 16777216, head_timeout_ms: 5000, keep_alive_ms: 5000, body_timeout_ms: 30000, write_timeout_ms: 30000, linger_ms: 1000, poll_ms: 200, max_requests: 1000000, cors: false, cors_any_origin: false, cors_origins: [], cors_methods: [], cors_any_header: false, cors_headers: [], cors_expose_any: false, cors_expose: [], cors_max_age: 0, cors_credentials: false, default_headers: [] }) == 0;
+example Conn::read_body(Conn { io: None }, State { buf: [], start: 0, used: 0, out: [], served: 0, last: 0, opened: 0, closing: false, broken: false, linger: false, eof: false, srv: None } => State { buf: [], start: 0, used: 0, out: [], served: 0, last: 0, opened: 0, closing: false, broken: false, linger: false, eof: false, srv: None }, Request { data: aw_request::RequestData { head: [], fields: [], count: 0, method_s: 0, method_e: 0, target_s: 0, target_e: 0, path_e: 0, minor: 1, path: [], route: 0, caps: [], body: [], framing: 0, declared: 0, body_read: true, keep_alive: true, origin: -1 } } => Request { data: aw_request::RequestData { head: [], fields: [], count: 0, method_s: 0, method_e: 0, target_s: 0, target_e: 0, path_e: 0, minor: 1, path: [], route: 0, caps: [], body: [], framing: 0, declared: 0, body_read: true, keep_alive: true, origin: -1 } }, 10, aw_config::Settings { max_head: 131072, max_line: 131072, max_fields: 96, max_chunk_line: 4096, max_trailer: 8192, max_body: 16777216, head_timeout_ms: 5000, keep_alive_ms: 5000, body_timeout_ms: 30000, write_timeout_ms: 30000, linger_ms: 1000, poll_ms: 200, max_requests: 1000000, cors: false, cors_any_origin: false, cors_origins: [], cors_methods: [], cors_any_header: false, cors_headers: [], cors_expose_any: false, cors_expose: [], cors_max_age: 0, cors_credentials: false, default_headers: [] }) != -8;
+example Conn::read_json(Conn { io: None }, State { buf: [], start: 0, used: 0, out: [], served: 0, last: 0, opened: 0, closing: false, broken: false, linger: false, eof: false, srv: None } => State { buf: [], start: 0, used: 0, out: [], served: 0, last: 0, opened: 0, closing: false, broken: false, linger: false, eof: false, srv: None }, Request { data: aw_request::RequestData { head: [], fields: [], count: 0, method_s: 0, method_e: 0, target_s: 0, target_e: 0, path_e: 0, minor: 1, path: [], route: 0, caps: [], body: [], framing: 0, declared: 0, body_read: true, keep_alive: true, origin: -1 } } => Request { data: aw_request::RequestData { head: [], fields: [], count: 0, method_s: 0, method_e: 0, target_s: 0, target_e: 0, path_e: 0, minor: 1, path: [], route: 0, caps: [], body: [], framing: 0, declared: 0, body_read: true, keep_alive: true, origin: -1 } }, 10, aw_config::Settings { max_head: 131072, max_line: 131072, max_fields: 96, max_chunk_line: 4096, max_trailer: 8192, max_body: 16777216, head_timeout_ms: 5000, keep_alive_ms: 5000, body_timeout_ms: 30000, write_timeout_ms: 30000, linger_ms: 1000, poll_ms: 200, max_requests: 1000000, cors: false, cors_any_origin: false, cors_origins: [], cors_methods: [], cors_any_header: false, cors_headers: [], cors_expose_any: false, cors_expose: [], cors_max_age: 0, cors_credentials: false, default_headers: [] }) == -1;
+example Conn::read_json(Conn { io: None }, State { buf: [], start: 0, used: 0, out: [], served: 0, last: 0, opened: 0, closing: false, broken: false, linger: false, eof: false, srv: None } => State { buf: [], start: 0, used: 0, out: [], served: 0, last: 0, opened: 0, closing: false, broken: false, linger: false, eof: false, srv: None }, Request { data: aw_request::RequestData { head: [], fields: [], count: 0, method_s: 0, method_e: 0, target_s: 0, target_e: 0, path_e: 0, minor: 1, path: [], route: 0, caps: [], body: [], framing: 0, declared: 0, body_read: true, keep_alive: true, origin: -1 } } => Request { data: aw_request::RequestData { head: [], fields: [], count: 0, method_s: 0, method_e: 0, target_s: 0, target_e: 0, path_e: 0, minor: 1, path: [], route: 0, caps: [], body: [], framing: 0, declared: 0, body_read: true, keep_alive: true, origin: -1 } }, 10, aw_config::Settings { max_head: 131072, max_line: 131072, max_fields: 96, max_chunk_line: 4096, max_trailer: 8192, max_body: 16777216, head_timeout_ms: 5000, keep_alive_ms: 5000, body_timeout_ms: 30000, write_timeout_ms: 30000, linger_ms: 1000, poll_ms: 200, max_requests: 1000000, cors: false, cors_any_origin: false, cors_origins: [], cors_methods: [], cors_any_header: false, cors_headers: [], cors_expose_any: false, cors_expose: [], cors_max_age: 0, cors_credentials: false, default_headers: [] }) != 0;
+example Conn::respond(Conn { io: None }, State { buf: [], start: 0, used: 0, out: [], served: 0, last: 0, opened: 0, closing: false, broken: false, linger: false, eof: false, srv: None } => State { buf: [], start: 0, used: 0, out: [], served: 0, last: 0, opened: 0, closing: false, broken: false, linger: false, eof: false, srv: None }, Request { data: aw_request::RequestData { head: [], fields: [], count: 0, method_s: 0, method_e: 0, target_s: 0, target_e: 0, path_e: 0, minor: 1, path: [], route: 0, caps: [], body: [], framing: 0, declared: 0, body_read: true, keep_alive: true, origin: -1 } }, aw_response::Response { status: 200, headers: [], names: [], body: [], close: false, failed: false }, aw_config::Settings { max_head: 131072, max_line: 131072, max_fields: 96, max_chunk_line: 4096, max_trailer: 8192, max_body: 16777216, head_timeout_ms: 5000, keep_alive_ms: 5000, body_timeout_ms: 30000, write_timeout_ms: 30000, linger_ms: 1000, poll_ms: 200, max_requests: 1000000, cors: false, cors_any_origin: false, cors_origins: [], cors_methods: [], cors_any_header: false, cors_headers: [], cors_expose_any: false, cors_expose: [], cors_max_age: 0, cors_credentials: false, default_headers: [] }) == false;
+example Conn::respond(Conn { io: None }, State { buf: [], start: 0, used: 0, out: [], served: 0, last: 0, opened: 0, closing: false, broken: false, linger: false, eof: false, srv: None } => State { buf: [], start: 0, used: 0, out: [], served: 0, last: 0, opened: 0, closing: false, broken: false, linger: false, eof: false, srv: None }, Request { data: aw_request::RequestData { head: [], fields: [], count: 0, method_s: 0, method_e: 0, target_s: 0, target_e: 0, path_e: 0, minor: 1, path: [], route: 0, caps: [], body: [], framing: 0, declared: 0, body_read: true, keep_alive: true, origin: -1 } }, aw_response::Response { status: 200, headers: [], names: [], body: [], close: false, failed: false }, aw_config::Settings { max_head: 131072, max_line: 131072, max_fields: 96, max_chunk_line: 4096, max_trailer: 8192, max_body: 16777216, head_timeout_ms: 5000, keep_alive_ms: 5000, body_timeout_ms: 30000, write_timeout_ms: 30000, linger_ms: 1000, poll_ms: 200, max_requests: 1000000, cors: false, cors_any_origin: false, cors_origins: [], cors_methods: [], cors_any_header: false, cors_headers: [], cors_expose_any: false, cors_expose: [], cors_max_age: 0, cors_credentials: false, default_headers: [] }) != true;
+example Conn::start_stream(Conn { io: None }, State { buf: [], start: 0, used: 0, out: [], served: 0, last: 0, opened: 0, closing: false, broken: false, linger: false, eof: false, srv: None } => State { buf: [], start: 0, used: 0, out: [], served: 0, last: 0, opened: 0, closing: false, broken: false, linger: false, eof: false, srv: None }, Request { data: aw_request::RequestData { head: [], fields: [], count: 0, method_s: 0, method_e: 0, target_s: 0, target_e: 0, path_e: 0, minor: 1, path: [], route: 0, caps: [], body: [], framing: 0, declared: 0, body_read: true, keep_alive: true, origin: -1 } }, aw_response::Response { status: 200, headers: [], names: [], body: [], close: false, failed: false }, aw_config::Settings { max_head: 131072, max_line: 131072, max_fields: 96, max_chunk_line: 4096, max_trailer: 8192, max_body: 16777216, head_timeout_ms: 5000, keep_alive_ms: 5000, body_timeout_ms: 30000, write_timeout_ms: 30000, linger_ms: 1000, poll_ms: 200, max_requests: 1000000, cors: false, cors_any_origin: false, cors_origins: [], cors_methods: [], cors_any_header: false, cors_headers: [], cors_expose_any: false, cors_expose: [], cors_max_age: 0, cors_credentials: false, default_headers: [] }) == Chunked { mode: 0 };
+example Conn::start_stream(Conn { io: None }, State { buf: [], start: 0, used: 0, out: [], served: 0, last: 0, opened: 0, closing: false, broken: false, linger: false, eof: false, srv: None } => State { buf: [], start: 0, used: 0, out: [], served: 0, last: 0, opened: 0, closing: false, broken: false, linger: false, eof: false, srv: None }, Request { data: aw_request::RequestData { head: [], fields: [], count: 0, method_s: 0, method_e: 0, target_s: 0, target_e: 0, path_e: 0, minor: 1, path: [], route: 0, caps: [], body: [], framing: 0, declared: 0, body_read: true, keep_alive: true, origin: -1 } }, aw_response::Response { status: 200, headers: [], names: [], body: [], close: false, failed: false }, aw_config::Settings { max_head: 131072, max_line: 131072, max_fields: 96, max_chunk_line: 4096, max_trailer: 8192, max_body: 16777216, head_timeout_ms: 5000, keep_alive_ms: 5000, body_timeout_ms: 30000, write_timeout_ms: 30000, linger_ms: 1000, poll_ms: 200, max_requests: 1000000, cors: false, cors_any_origin: false, cors_origins: [], cors_methods: [], cors_any_header: false, cors_headers: [], cors_expose_any: false, cors_expose: [], cors_max_age: 0, cors_credentials: false, default_headers: [] }) != Chunked { mode: 1 };
+example Conn::send_chunk(Conn { io: None }, State { buf: [], start: 0, used: 0, out: [], served: 0, last: 0, opened: 0, closing: false, broken: false, linger: false, eof: false, srv: None } => State { buf: [], start: 0, used: 0, out: [], served: 0, last: 0, opened: 0, closing: false, broken: false, linger: false, eof: false, srv: None }, Chunked { mode: 0 } => Chunked { mode: 0 }, [], aw_config::Settings { max_head: 131072, max_line: 131072, max_fields: 96, max_chunk_line: 4096, max_trailer: 8192, max_body: 16777216, head_timeout_ms: 5000, keep_alive_ms: 5000, body_timeout_ms: 30000, write_timeout_ms: 30000, linger_ms: 1000, poll_ms: 200, max_requests: 1000000, cors: false, cors_any_origin: false, cors_origins: [], cors_methods: [], cors_any_header: false, cors_headers: [], cors_expose_any: false, cors_expose: [], cors_max_age: 0, cors_credentials: false, default_headers: [] }) == false;
+example Conn::send_chunk(Conn { io: None }, State { buf: [], start: 0, used: 0, out: [], served: 0, last: 0, opened: 0, closing: false, broken: false, linger: false, eof: false, srv: None } => State { buf: [], start: 0, used: 0, out: [], served: 0, last: 0, opened: 0, closing: false, broken: false, linger: false, eof: false, srv: None }, Chunked { mode: 0 } => Chunked { mode: 0 }, [], aw_config::Settings { max_head: 131072, max_line: 131072, max_fields: 96, max_chunk_line: 4096, max_trailer: 8192, max_body: 16777216, head_timeout_ms: 5000, keep_alive_ms: 5000, body_timeout_ms: 30000, write_timeout_ms: 30000, linger_ms: 1000, poll_ms: 200, max_requests: 1000000, cors: false, cors_any_origin: false, cors_origins: [], cors_methods: [], cors_any_header: false, cors_headers: [], cors_expose_any: false, cors_expose: [], cors_max_age: 0, cors_credentials: false, default_headers: [] }) != true;
+example Conn::end_stream(Conn { io: None }, State { buf: [], start: 0, used: 0, out: [], served: 0, last: 0, opened: 0, closing: false, broken: false, linger: false, eof: false, srv: None } => State { buf: [], start: 0, used: 0, out: [], served: 0, last: 0, opened: 0, closing: true, broken: false, linger: false, eof: false, srv: None }, Chunked { mode: 0 }, aw_config::Settings { max_head: 131072, max_line: 131072, max_fields: 96, max_chunk_line: 4096, max_trailer: 8192, max_body: 16777216, head_timeout_ms: 5000, keep_alive_ms: 5000, body_timeout_ms: 30000, write_timeout_ms: 30000, linger_ms: 1000, poll_ms: 200, max_requests: 1000000, cors: false, cors_any_origin: false, cors_origins: [], cors_methods: [], cors_any_header: false, cors_headers: [], cors_expose_any: false, cors_expose: [], cors_max_age: 0, cors_credentials: false, default_headers: [] }) == false;
+example Conn::end_stream(Conn { io: None }, State { buf: [], start: 0, used: 0, out: [], served: 0, last: 0, opened: 0, closing: false, broken: false, linger: false, eof: false, srv: None } => State { buf: [], start: 0, used: 0, out: [], served: 0, last: 0, opened: 0, closing: true, broken: false, linger: false, eof: false, srv: None }, Chunked { mode: 0 }, aw_config::Settings { max_head: 131072, max_line: 131072, max_fields: 96, max_chunk_line: 4096, max_trailer: 8192, max_body: 16777216, head_timeout_ms: 5000, keep_alive_ms: 5000, body_timeout_ms: 30000, write_timeout_ms: 30000, linger_ms: 1000, poll_ms: 200, max_requests: 1000000, cors: false, cors_any_origin: false, cors_origins: [], cors_methods: [], cors_any_header: false, cors_headers: [], cors_expose_any: false, cors_expose: [], cors_max_age: 0, cors_credentials: false, default_headers: [] }) != true;
+example Conn::upgrade(Conn { io: None }, State { buf: [], start: 0, used: 0, out: [], served: 0, last: 0, opened: 0, closing: false, broken: false, linger: false, eof: false, srv: None } => State { buf: [], start: 0, used: 0, out: [], served: 0, last: 0, opened: 0, closing: false, broken: false, linger: false, eof: false, srv: None }, Request { data: aw_request::RequestData { head: [], fields: [], count: 0, method_s: 0, method_e: 0, target_s: 0, target_e: 0, path_e: 0, minor: 1, path: [], route: 0, caps: [], body: [], framing: 0, declared: 0, body_read: true, keep_alive: true, origin: -1 } }, aw_response::Response { status: 200, headers: [], names: [], body: [], close: false, failed: false }, aw_config::Settings { max_head: 131072, max_line: 131072, max_fields: 96, max_chunk_line: 4096, max_trailer: 8192, max_body: 16777216, head_timeout_ms: 5000, keep_alive_ms: 5000, body_timeout_ms: 30000, write_timeout_ms: 30000, linger_ms: 1000, poll_ms: 200, max_requests: 1000000, cors: false, cors_any_origin: false, cors_origins: [], cors_methods: [], cors_any_header: false, cors_headers: [], cors_expose_any: false, cors_expose: [], cors_max_age: 0, cors_credentials: false, default_headers: [] }) == None;
+example Conn::upgrade(Conn { io: None }, State { buf: [], start: 0, used: 0, out: [], served: 0, last: 0, opened: 0, closing: false, broken: false, linger: false, eof: false, srv: None } => State { buf: [], start: 0, used: 0, out: [], served: 0, last: 0, opened: 0, closing: false, broken: false, linger: false, eof: false, srv: None }, Request { data: aw_request::RequestData { head: [], fields: [], count: 0, method_s: 0, method_e: 0, target_s: 0, target_e: 0, path_e: 0, minor: 1, path: [], route: 0, caps: [], body: [], framing: 0, declared: 0, body_read: true, keep_alive: true, origin: -1 } }, aw_response::Response { status: 200, headers: [], names: [], body: [], close: false, failed: false }, aw_config::Settings { max_head: 131072, max_line: 131072, max_fields: 96, max_chunk_line: 4096, max_trailer: 8192, max_body: 16777216, head_timeout_ms: 5000, keep_alive_ms: 5000, body_timeout_ms: 30000, write_timeout_ms: 30000, linger_ms: 1000, poll_ms: 200, max_requests: 1000000, cors: false, cors_any_origin: false, cors_origins: [], cors_methods: [], cors_any_header: false, cors_headers: [], cors_expose_any: false, cors_expose: [], cors_max_age: 0, cors_credentials: false, default_headers: [] }) != Some(Upgraded { io: None });
+example Conn::close(Conn { io: None }, State { buf: [], start: 0, used: 0, out: [], served: 0, last: 0, opened: 0, closing: false, broken: false, linger: false, eof: false, srv: None }, aw_config::Settings { max_head: 131072, max_line: 131072, max_fields: 96, max_chunk_line: 4096, max_trailer: 8192, max_body: 16777216, head_timeout_ms: 5000, keep_alive_ms: 5000, body_timeout_ms: 30000, write_timeout_ms: 30000, linger_ms: 1000, poll_ms: 200, max_requests: 1000000, cors: false, cors_any_origin: false, cors_origins: [], cors_methods: [], cors_any_header: false, cors_headers: [], cors_expose_any: false, cors_expose: [], cors_max_age: 0, cors_credentials: false, default_headers: [] }) == -9;
+example Conn::close(Conn { io: None }, State { buf: [], start: 0, used: 0, out: [], served: 0, last: 0, opened: 0, closing: false, broken: false, linger: false, eof: false, srv: None }, aw_config::Settings { max_head: 131072, max_line: 131072, max_fields: 96, max_chunk_line: 4096, max_trailer: 8192, max_body: 16777216, head_timeout_ms: 5000, keep_alive_ms: 5000, body_timeout_ms: 30000, write_timeout_ms: 30000, linger_ms: 1000, poll_ms: 200, max_requests: 1000000, cors: false, cors_any_origin: false, cors_origins: [], cors_methods: [], cors_any_header: false, cors_headers: [], cors_expose_any: false, cors_expose: [], cors_max_age: 0, cors_credentials: false, default_headers: [] }) != 0;
+example Conn::is_open(Conn { io: None }) == false;
+example Conn::is_open(Conn { io: None }) != true;
+example Conn::is_tls(Conn { io: None }) == false;
+example Conn::is_tls(Conn { io: None }) != true;
+example Upgraded::read(Upgraded { io: None }, [0] => [0], 0) == -9;
+example Upgraded::read(Upgraded { io: None }, [0] => [0], 0) != 0;
+example Upgraded::write_all(Upgraded { io: None }, [], 0) == false;
+example Upgraded::write_all(Upgraded { io: None }, [], 0) != true;
+example Upgraded::shutdown_write(Upgraded { io: None }) == false;
+example Upgraded::shutdown_write(Upgraded { io: None }) != true;
+example Upgraded::is_open(Upgraded { io: None }) == false;
+example Upgraded::is_open(Upgraded { io: None }) != true;
+example Upgraded::is_tls(Upgraded { io: None }) == false;
+example Upgraded::is_tls(Upgraded { io: None }) != true;
+example Upgraded::close(Upgraded { io: None }) == -9;
+example Upgraded::close(Upgraded { io: None }) != 0;
+example State::buffered(State { buf: [7, 8, 9], start: 1, used: 3, out: [], served: 0, last: 0, opened: 0, closing: false, broken: false, linger: false, eof: false, srv: None }) == 2;
+example State::buffered(State { buf: [7, 8, 9], start: 1, used: 3, out: [], served: 0, last: 0, opened: 0, closing: false, broken: false, linger: false, eof: false, srv: None }) != 3;
+example State::take_buffered_into(State { buf: [7, 8, 9], start: 1, used: 3, out: [], served: 0, last: 0, opened: 0, closing: false, broken: false, linger: false, eof: false, srv: None } => State { buf: [7, 8, 9], start: 0, used: 0, out: [], served: 0, last: 0, opened: 0, closing: false, broken: false, linger: false, eof: false, srv: None }, [0, 0, 0] => [8, 9, 0]) == 2;
+example State::take_buffered_into(State { buf: [7, 8, 9], start: 1, used: 3, out: [], served: 0, last: 0, opened: 0, closing: false, broken: false, linger: false, eof: false, srv: None } => State { buf: [7, 8, 9], start: 1, used: 3, out: [], served: 0, last: 0, opened: 0, closing: false, broken: false, linger: false, eof: false, srv: None }, [0] => [0]) == 0;
+example State::take_buffered_into(State { buf: [7, 8, 9], start: 1, used: 3, out: [], served: 0, last: 0, opened: 0, closing: false, broken: false, linger: false, eof: false, srv: None } => State { buf: [7, 8, 9], start: 1, used: 3, out: [], served: 0, last: 0, opened: 0, closing: false, broken: false, linger: false, eof: false, srv: None }, [0] => [0]) != 2;
+example Upgraded::into_stream(Upgraded { io: None }) == Err(-9);
+example Upgraded::into_stream(Upgraded { io: None }) != Err(-2);

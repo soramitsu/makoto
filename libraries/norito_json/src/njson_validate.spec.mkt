@@ -1,0 +1,69 @@
+// Norito's strict JSON validator, `norito::json::validate_json` and
+// `validate_json_at_depth` (Iroha db4e1e461d8eb75c1c3254fb69379a3214be5a95,
+// crates/norito/src/lib.rs 2121-2145), as an accept-or-refuse decision over a
+// byte slice. The rules, with Rust file and line, are in NOTES.md.
+//
+// The Rust takes `&str`. These functions take bytes and also refuse any text
+// that is not well-formed UTF-8, so `validate(b)` answers what
+// `std::str::from_utf8(b).is_ok() && validate_json(s).is_ok()` answers.
+//
+// Duplicate keys (compared after unescaping) are found with the caller's
+// working memory `scratch`: one entry per key of the objects open at a time.
+// With `scratch.len() > text.len() / 4` no object ever overflows it and the
+// check is O(k log k) per object of k keys. An object whose keys do not fit
+// is checked by rescanning it, O(k x object length): the answer is the same,
+// only slower. `validate` and `validate_at_depth` bring their own 1024
+// entries, enough for every text of at most 4096 bytes.
+
+use njson_lex::MAX_DEPTH;
+use njson_lex::is_ws;
+use njson_lex::value_lead;
+
+/// Entries in the working memory of `validate` and `validate_at_depth`.
+pub const OWN_SCRATCH: usize = 1024;
+
+/// The root value of an accepted document: `text[start..end]`, with only
+/// JSON whitespace before and after it. `ok` is false for a refused text.
+#[derive(Copy)]
+pub struct Root {
+    pub ok: bool,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// Validates `text` as one complete JSON document whose root sits at nesting
+/// depth `root_depth` (1 for a standalone document) and returns its root span.
+/// `scratch` is working memory; its contents on return are unspecified.
+pub fn root(text: &[u8], root_depth: usize, scratch: &mut [usize]) -> Root
+    ensures scratch.len() == old(scratch).len()
+    ensures result.ok ==> 1 <= root_depth && root_depth <= MAX_DEPTH
+    ensures result.ok ==> result.start < result.end && result.end <= text.len()
+    ensures result.ok ==> forall |j in 0..result.start| is_ws(text[j])
+    ensures result.ok ==> forall |j in result.end..text.len()| is_ws(text[j])
+    ensures result.ok ==> value_lead(text[result.start]);
+
+/// `validate_json_at_depth(text, root_depth).is_ok()` with the caller's
+/// working memory.
+pub fn validate_with(text: &[u8], root_depth: usize, scratch: &mut [usize]) -> bool
+    ensures scratch.len() == old(scratch).len()
+    ensures result ==> 1 <= root_depth && root_depth <= MAX_DEPTH
+    ensures result ==> text.len() > 0;
+
+/// `validate_json_at_depth(text, root_depth).is_ok()`.
+pub fn validate_at_depth(text: &[u8], root_depth: usize) -> bool
+    ensures result ==> 1 <= root_depth && root_depth <= MAX_DEPTH
+    ensures result ==> text.len() > 0;
+
+/// `validate_json(text).is_ok()`: a standalone document (root depth 1).
+pub fn validate(text: &[u8]) -> bool
+    ensures result ==> text.len() > 0;
+
+example root(b" [1] ", 1, [0] => [0]) == Root { ok: true, start: 1, end: 4 };
+example root(b" [1] ", 1, [0] => [0]) != Root { ok: true, start: 1, end: 6 };
+example validate_with(b"[1,2]", 1, [0, 0] => [0, 0]) == true;
+example validate_with(b"[1,2]", 34, [0, 0] => [0, 0]) != true;
+example validate_at_depth(b"[]", 33) == true;
+example validate_at_depth(b"[]", 0) != true;
+example validate(b"{\"a\":[1,true,null]}") == true;
+example validate(b"{\"a\":1,\"a\":2}") == false;
+example validate(b"") != true;

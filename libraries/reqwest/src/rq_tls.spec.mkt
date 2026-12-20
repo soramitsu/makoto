@@ -1,0 +1,109 @@
+// TLS configuration of a client, as a value.
+//
+// The host runtime performs the handshake (kotowari 01 §8.11 `os_tls_client`,
+// crates/makoto-cgen/src/host_net.c): TLS 1.3 only, the peer's chain verified
+// against the trust roots, its DNS name (sent as SNI) or IP address verified
+// against the URL host, the client certificate presented when one is
+// configured, ALPN `http/1.1` offered. Verification cannot be turned off.
+// The upgrade is tokio's `socket::tls_client_handle` (the body of tokio's own
+// TLS client), so the trust rule and the server-name rule are tokio's: empty
+// roots are refused before any TLS host call; the host must be an IP literal
+// or a DNS name valid under webpki's rules (`tls_names::host_kind`; reqwest
+// also refuses such a host before connecting, `E_BAD_NAME`); after the
+// handshake to a DNS name a subject alternative name must match under the
+// rules of rustls/webpki (`tls_names::leaf_dns_verdict`), so a certificate
+// whose only name is its subject CN, or whose name is a partial wildcard, is
+// refused (REVIEW/protocols F2; the host's OpenSSL accepts both), with
+// `Kind::Tls`, phase `P_TLS`, status `E_NAME_MISMATCH`.
+//
+// Trust is always explicit: `roots` must hold at least one `CERTIFICATE` block,
+// and exactly those certificates are trusted. reqwest's equivalent is
+// `tls_built_in_root_certs(false).add_root_certificate(..)`. There is no mode
+// that uses the host's default OpenSSL store: the host falls back to that
+// store when the roots are empty (REVIEW/protocols F1), so an empty or
+// certificate-free bundle is refused here, before any connection, and
+// `rq_client` refuses again before every handshake. A service that wants the
+// public web PKI ships a pinned bundle (for example Mozilla's list, which
+// reqwest 0.12 bundles as webpki-roots) or reads a distribution bundle file and
+// passes its bytes.
+//
+// The key PEM is copied into the configuration and kept for the client's
+// lifetime (each new connection hands it to the host). Makoto has no
+// destructors, so the copy is not wiped when the client is dropped.
+
+use rq_error::Kind;
+use rq_error::RqError;
+
+/// The largest PEM input accepted (each of roots, chain and key).
+pub const MAX_PEM: usize = 4194304;
+
+/// Status codes of a refused configuration (with `Kind::Invalid`).
+/// The roots hold no `CERTIFICATE` block (an empty bundle included).
+pub const E_ROOTS: i64 = -81;
+/// Only one of certificate chain and key, a chain without a certificate, an
+/// encrypted or missing key, or (`mtls_config`) no identity at all.
+pub const E_IDENTITY: i64 = -82;
+/// An input longer than `MAX_PEM`.
+pub const E_PEM_SIZE: i64 = -83;
+/// Refused by tokio's name check after the handshake (`Kind::Tls`, phase
+/// `P_TLS`): no `dNSName` entry of the leaf certificate matches the host
+/// under webpki's rules (no SAN at all, as in a CN-only certificate; partial
+/// wildcards; malformed or duplicate SAN extensions). tokio reports all of
+/// them as one outcome (`HOST`, status 0). -84, -86 and -87, the finer codes
+/// of the former `rq_names`, are no longer produced.
+pub const E_NAME_MISMATCH: i64 = -85;
+/// The https host is neither an IP literal nor a DNS name valid under
+/// webpki's rules (`Kind::Invalid`, before any connection).
+pub const E_BAD_NAME: i64 = -88;
+
+pub struct TlsConfig {
+    pub roots: Vec<u8>,
+    pub cert_chain: Vec<u8>,
+    pub key: Vec<u8>,
+}
+
+/// Whether `t` can be used for a handshake: trust roots present, and the
+/// certificate chain and key both present or both absent.
+pub fn usable(t: &TlsConfig) -> bool
+    ensures result ==> t.roots.len() > 0
+    ensures result ==> (t.cert_chain.len() == 0) == (t.key.len() == 0);
+
+example usable(TlsConfig { roots: [1], cert_chain: [], key: [] }) admits true;
+example usable(TlsConfig { roots: [], cert_chain: [], key: [] }) forbids true;
+
+/// A TLS configuration trusting exactly the certificates of the PEM bundle
+/// `roots` (at least one `CERTIFICATE` block). `cert_chain` (PEM, leaf first)
+/// and `key` (PEM, unencrypted) are both empty or both present: the client
+/// certificate (reqwest's `identity`). The host parses the PEM at each
+/// handshake; these checks refuse configurations that cannot work and every
+/// configuration that would fall back to the host's default store.
+pub fn tls_config(roots: &[u8], cert_chain: &[u8], key: &[u8]) -> Result<TlsConfig, RqError>
+    uses alloc
+    ensures match result {
+        Ok(_) => roots.len() > 0 && (cert_chain.len() == 0) == (key.len() == 0),
+        Err(e) => e.kind == Kind::Invalid || e.kind == Kind::NoMemory,
+    }
+    ensures roots.len() == 0 ==> match result {
+        Ok(_) => false,
+        Err(e) => e.kind == Kind::Invalid && e.status == E_ROOTS,
+    };
+
+example tls_config([], [], []) admits Err(RqError { kind: Kind::Invalid, phase: 0, status: E_ROOTS, sent: false });
+example tls_config([], [], []) forbids Ok(TlsConfig { roots: [], cert_chain: [], key: [] });
+
+/// `tls_config` for a client that must present a certificate (the gateway's
+/// `mtls_client`, which always sets `identity`): an empty chain or key is
+/// refused with `E_IDENTITY`.
+pub fn mtls_config(roots: &[u8], cert_chain: &[u8], key: &[u8]) -> Result<TlsConfig, RqError>
+    uses alloc
+    ensures match result {
+        Ok(_) => roots.len() > 0 && cert_chain.len() > 0 && key.len() > 0,
+        Err(e) => e.kind == Kind::Invalid || e.kind == Kind::NoMemory,
+    }
+    ensures roots.len() > 0 && (cert_chain.len() == 0 || key.len() == 0) ==> match result {
+        Ok(_) => false,
+        Err(e) => e.kind == Kind::Invalid && e.status == E_IDENTITY,
+    };
+
+example mtls_config([45], [], []) admits Err(RqError { kind: Kind::Invalid, phase: 0, status: E_IDENTITY, sent: false });
+example mtls_config([45], [], []) forbids Ok(TlsConfig { roots: [45], cert_chain: [], key: [] });

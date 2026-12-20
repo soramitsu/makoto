@@ -8,15 +8,16 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 mod ukehi {
+    pub(super) use super::Obligation;
     pub struct DefinitionBodies;
     // The Ukehi predicate and projection are trusted inputs to this dispatch
     // audit. Different goal numbers distinguish positive and negative cases.
     impl DefinitionBodies {
         pub fn contract_cases(&self, goal: &usize) -> bool {
-            matches!(*goal, 18 | 20)
+            matches!(*goal, 18 | 20 | 2118)
         }
         pub fn contract_models(&self, goal: &usize) -> bool {
-            matches!(*goal, 19 | 20)
+            matches!(*goal, 19 | 20 | 2119)
         }
     }
     #[derive(Clone, Copy)]
@@ -26,6 +27,53 @@ type Branches = Vec<Vec<Vec<i128>>>;
 struct Obligation {
     id: String,
     goal: usize,
+}
+// Run the actual Ukehi erasure code on ordered marker lists. The two
+// distinct ordinary markers catch accidental truncation or reordering.
+// Goal numbers stand for complete input or erased statements at the
+// remaining matrix boundaries.
+mod projection {
+    #[derive(Clone, PartialEq)]
+    pub struct Hyp { origin: &'static str }
+    #[derive(Clone, PartialEq)]
+    pub struct Binder { source: &'static str }
+    #[derive(Clone, PartialEq)]
+    struct Goal { binders: Vec<Binder>, hyps: Vec<Hyp> }
+    #[derive(Clone)]
+    pub struct Obligation { goal: Goal }
+    // PROJECTION
+    fn symbolic_goal(g: usize) -> bool {
+        matches!(g, 2118 | 2119 | 2121 | 2122)
+    }
+    pub fn input(g: usize) -> Obligation {
+        let tags = if symbolic_goal(g) {
+            vec![SYMBOLIC_MODEL, "first", SYMBOLIC_MODEL, "last"]
+        } else {
+            vec!["first", "last"]
+        };
+        Obligation { goal: Goal {
+            binders: tags.iter().rev().map(|&source| Binder {source}).collect(),
+            hyps: tags.iter().map(|&origin| Hyp {origin}).collect(),
+        }}
+    }
+    pub fn number(g: usize, symbolic: bool) -> usize {
+        let full = input(g);
+        let selected = full.for_model_proof(symbolic);
+        if selected.goal == full.goal {
+            return g;
+        }
+        assert!(symbolic_goal(g) && selected.goal == input(g-2100).goal);
+        g-2100
+    }
+}
+
+impl Obligation {
+    fn has_symbolic_models(&self) -> bool {
+        projection::input(self.goal).has_symbolic_models()
+    }
+    fn for_model_proof(&self, symbolic: bool) -> Box<Self> {
+        Box::new(Self {id: self.id.clone(), goal: projection::number(self.goal, symbolic)})
+    }
 }
 struct Obligations {
     rules: ukehi::Rules,
@@ -98,8 +146,15 @@ mod audit_decoder {
     }
     mod linear4 {
         use super::*;
+        use ukehi::DefinitionBodies;
+        type Goal = usize;
+        type R<T> = Result<T, String>;
+        // SYMBOLIC
         pub(super) fn prepare(g: &usize, _: &ukehi::DefinitionBodies) -> Result<usize, String> {
             record(format!("prepare({g})"));
+            if *g == 2122 {
+                return Err("preparation declined".into());
+            }
             Ok(*g + 100)
         }
         pub(super) fn prepare_contiguous(g: &usize, _: &ukehi::DefinitionBodies) -> Result<usize, String> {
@@ -274,10 +329,20 @@ fn main() {
     };
     for name in args {
         g.obligations.rules = if name.starts_with("v4-") { ukehi::Rules::V2 } else { ukehi::Rules::V1 };
-        g.obligations.list[0].goal = if name.starts_with("v4-contracts") {
+        // The two conflict controls have both a concrete predicate and
+        // symbolic facts. Erasing the facts recovers goals 18 and 19.
+        g.obligations.list[0].goal = if name == "v4-contracts-symbolic" {
+            2118
+        } else if name == "v4-models-symbolic" {
+            2119
+        } else if name.starts_with("v4-contracts") {
             18
         } else if name.starts_with("v4-models") {
             19
+        } else if name == "v4-symbolic-declined" {
+            2122
+        } else if name.starts_with("v4-symbolic") {
+            2121
         } else if name.starts_with("v4-both-") {
             20
         } else {

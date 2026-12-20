@@ -1,0 +1,178 @@
+// Differential harness for data_encoding. Reads records
+// `[mode: u8][length: u8][bytes]` from standard input and prints one line per
+// record: mode 0 encodes the bytes, mode 1 decodes them (see compare.py).
+
+use base32::decode_nopad;
+use base32::decode_pad;
+use base32::encode;
+use base32::encode_len;
+use base32::DecodeError;
+
+fn read_into(target: &mut [u8], length: usize) -> bool
+    uses io
+{
+    if length > target.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < length
+        invariant i <= length && length <= target.len()
+        decreases length - i
+    {
+        match read_byte() {
+            Some(value) => {
+                target[i] = value;
+            },
+            None => {
+                return false;
+            },
+        }
+        i += 1;
+    }
+    true
+}
+
+fn encode_one(data: &[u8], pad: bool)
+    uses io
+{
+    let m = match encode_len(data.len(), pad) {
+        Some(v) => v,
+        None => {
+            print_str("none");
+            return;
+        },
+    };
+    if m > 512 {
+        print_str("big");
+        return;
+    }
+    let mut buf: [u8; 512] = [0; 512];
+    let ok: bool = encode(&data, pad, &mut buf[0..m]);
+    if !ok {
+        print_str("refused");
+        return;
+    }
+    print_str("ok ");
+    print_uint(m as u64);
+    print_str(" ");
+    print_bytes(&buf[0..m]);
+}
+
+fn print_error(e: DecodeError)
+    uses io
+{
+    match e {
+        DecodeError::Length(p) => {
+            print_str("err L ");
+            print_uint(p as u64);
+        },
+        DecodeError::Symbol(p) => {
+            print_str("err S ");
+            print_uint(p as u64);
+        },
+        DecodeError::Trailing(p) => {
+            print_str("err T ");
+            print_uint(p as u64);
+        },
+        DecodeError::Padding(p) => {
+            print_str("err P ");
+            print_uint(p as u64);
+        },
+        DecodeError::OutputLength => {
+            print_str("err O 0");
+        },
+    }
+}
+
+fn print_decoded(out: &[u8], k: usize)
+    uses io
+{
+    print_str("ok ");
+    print_uint(k as u64);
+    print_str(" ");
+    let mut i: usize = 0;
+    while i < k && i < out.len()
+        invariant i <= k
+        decreases k - i
+    {
+        print_uint(out[i] as u64);
+        print_str(",");
+        i += 1;
+    }
+}
+
+fn decode_one(text: &[u8], pad: bool)
+    uses io
+{
+    let n = text.len();
+    let mut m = n / 8 * 5 + n % 8 * 5 / 8;
+    if pad {
+        m = n / 8 * 5;
+    }
+    let mut buf: [u8; 256] = [0; 256];
+    if m > 256 {
+        print_str("big");
+        return;
+    }
+    if pad {
+        let r: Result<usize, DecodeError> = decode_pad(&text, &mut buf[0..m]);
+        print_result(r, &buf[0..m]);
+    } else {
+        let r: Result<usize, DecodeError> = decode_nopad(&text, &mut buf[0..m]);
+        print_result(r, &buf[0..m]);
+    }
+}
+
+fn print_result(r: Result<usize, DecodeError>, out: &[u8])
+    uses io
+{
+    match r {
+        Ok(k) => {
+            print_decoded(&out, k);
+        },
+        Err(e) => {
+            print_error(e);
+        },
+    }
+}
+
+fn main() -> u8
+    uses io
+{
+    let mut remaining: u64 = 100000000;
+    while remaining > 0
+        decreases remaining
+    {
+        let mode: u8 = match read_byte() {
+            Some(value) => value,
+            None => {
+                return 0;
+            },
+        };
+        let length: usize = match read_byte() {
+            Some(value) => value as usize,
+            None => {
+                return 1;
+            },
+        };
+        let mut text: [u8; 255] = [0; 255];
+        let ok: bool = read_into(&mut text, length);
+        if !ok {
+            return 1;
+        }
+        if mode == 0 {
+            print_str("E ");
+            encode_one(&text[0..length], true);
+            print_str(" | ");
+            encode_one(&text[0..length], false);
+        } else {
+            print_str("D ");
+            decode_one(&text[0..length], false);
+            print_str(" | ");
+            decode_one(&text[0..length], true);
+        }
+        println();
+        remaining -= 1;
+    }
+    1
+}

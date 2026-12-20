@@ -1,0 +1,189 @@
+// Conformance driver for json_debug. Reads records from standard input and
+// prints one line per record; compare_debug.py builds the records and derives
+// every expected line independently (a Python transcription of Rust 1.99.1's
+// predicates and of the `impl Debug for str` loop).
+//
+// Records (integers big-endian):
+//   'e' code(4)
+//       -> `1` or `0`: json_debug::escapes(code)
+//   'd' capacity(2) at(2) from(2) to(2) length(2) text(length)
+//       -> `<debug_str_len> <debug_str result> <text>`, where the text is the
+//          hex of out[at..result], or `none` when the result is 0. `out` is a
+//          zeroed buffer of `capacity` bytes (at most 32768); a `!` before the
+//          text means a byte of out[0..capacity] outside the returned range
+//          (any byte, for 0) was written. debug_str only receives that slice.
+
+const HEX: [u8; 16] = b"0123456789abcdef";
+const TEXT_MAX: usize = 4096;
+const OUT_MAX: usize = 32768;
+
+fn read_uint(width: usize) -> Option<u64>
+    uses io
+{
+    let mut v: u64 = 0;
+    let mut i: usize = 0;
+    while i < width && i < 8
+        invariant i <= width
+        decreases width - i
+    {
+        let b = match read_byte() {
+            Some(x) => x,
+            None => {
+                return None;
+            }
+        };
+        v = (v <<% 8u32) | (b as u64);
+        i += 1;
+    }
+    Some(v)
+}
+
+/// Prints `out[from..to]` as lowercase hex, 128 bytes at a time.
+fn print_hex(out: &[u8], from: usize, to: usize)
+    uses io
+    requires from <= to && to <= out.len()
+{
+    let mut line: [u8; 256] = [0u8; 256];
+    let mut n: usize = 0;
+    let mut i = from;
+    while i < to
+        invariant from <= i && i <= to && to <= out.len() && n <= 256
+        decreases to - i
+    {
+        if n > 254 {
+            print_bytes(&line[0..n]);
+            n = 0;
+        }
+        let b = out[i];
+        line[n] = HEX[(b / 16) as usize];
+        line[n + 1] = HEX[(b % 16) as usize];
+        n += 2;
+        i += 1;
+    }
+    print_bytes(&line[0..n]);
+}
+
+fn debug_record(text: &[u8], from: usize, to: usize, capacity: usize, at: usize)
+    uses io
+{
+    let mut out: [u8; 32768] = [0u8; 32768];
+    let mut c = capacity;
+    if c > OUT_MAX {
+        c = OUT_MAX;
+    }
+    let len = json_debug::debug_str_len(&text, from, to);
+    let r = json_debug::debug_str(&text, from, to, &mut out[0..c], at);
+    print_uint(len as u64);
+    print_str(" ");
+    print_uint(r as u64);
+    print_str(" ");
+    let mut touched = false;
+    let mut j: usize = 0;
+    while j < c
+        invariant j <= c && c <= OUT_MAX
+        decreases c - j
+    {
+        if (r == 0 || j < at || j >= r) && out[j] != 0 {
+            touched = true;
+        }
+        j += 1;
+    }
+    if touched {
+        print_str("!");
+    }
+    if r == 0 {
+        print_str("none");
+        return;
+    }
+    if at < r && r <= OUT_MAX {
+        print_hex(&out, at, r);
+    } else {
+        print_str("?");
+    }
+}
+
+fn main() -> u8
+    uses io
+{
+    let mut text: [u8; 4096] = [0u8; 4096];
+    let mut r: u64 = 0;
+    while r < 1000000000
+        decreases 1000000000 - r
+    {
+        let op = match read_byte() {
+            Some(v) => v,
+            None => {
+                return 0;
+            }
+        };
+        if op == 101 {
+            let code = match read_uint(4) {
+                Some(v) => v,
+                None => {
+                    return 1;
+                }
+            };
+            if json_debug::escapes(code as% u32) {
+                print_str("1");
+            } else {
+                print_str("0");
+            }
+        } else {
+            if op != 100 {
+                return 2;
+            }
+            let capacity = match read_uint(2) {
+                Some(v) => v,
+                None => {
+                    return 1;
+                }
+            };
+            let at = match read_uint(2) {
+                Some(v) => v,
+                None => {
+                    return 1;
+                }
+            };
+            let from = match read_uint(2) {
+                Some(v) => v,
+                None => {
+                    return 1;
+                }
+            };
+            let to = match read_uint(2) {
+                Some(v) => v,
+                None => {
+                    return 1;
+                }
+            };
+            let length = match read_uint(2) {
+                Some(v) => v,
+                None => {
+                    return 1;
+                }
+            };
+            if length > 4096 {
+                return 3;
+            }
+            let n = length as usize;
+            let mut k: usize = 0;
+            while k < n
+                invariant k <= n && n <= TEXT_MAX
+                decreases n - k
+            {
+                let b = match read_byte() {
+                    Some(x) => x,
+                    None => {
+                        return 1;
+                    }
+                };
+                text[k] = b;
+                k += 1;
+            }
+            debug_record(&text[0..n], from as usize, to as usize, capacity as usize, at as usize);
+        }
+        println();
+        r += 1;
+    }
+    1
+}

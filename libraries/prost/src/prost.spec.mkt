@@ -1,0 +1,505 @@
+// Protocol Buffers (proto3) wire primitives with the decoding rules of the Rust `prost`
+// crate 0.14: varints of at most ten bytes whose value fits in 64 bits, keys of at most
+// 32 bits with a nonzero field number, and the wire types varint (0), 64-bit (1),
+// length-delimited (2) and 32-bit (5). Groups (3, 4) and the unassigned types (6, 7) are
+// refused. Every reader works on `buf[pos..end)` of a caller buffer, moves `pos` only on
+// success, and returns spans as index pairs into `buf`.
+//
+// `canonical == true` adds the rule of Kasumi's strict client traversal: a varint of two
+// or more bytes may not end in a zero byte (no redundant high groups). `prost` accepts
+// such varints, so `canonical == false` reproduces `prost`.
+
+use prost_utf8::utf8_span;
+use prost_utf8::scalar_width;
+
+/// Why an input was refused. Message decoders in other packages use the same values.
+#[derive(Copy)]
+pub enum WireError {
+    /// The input ends inside a key, a varint or a fixed-width value.
+    Truncated,
+    /// A varint runs past ten bytes, or its value does not fit in 64 bits.
+    VarintOverflow,
+    /// A varint has a redundant trailing zero byte (canonical decoding only).
+    NonCanonical,
+    /// A key does not fit in 32 bits.
+    InvalidKey,
+    /// The field number is zero.
+    FieldNumber,
+    /// A group or unassigned wire type, or a declared field with the wrong wire type.
+    WireType,
+    /// A declared length runs past the end of the enclosing message.
+    LengthOverrun,
+    /// A `string` field is not well-formed UTF-8.
+    Utf8,
+    /// A singular field occurs again where the decoder forbids it.
+    Duplicate,
+    /// A field the message does not declare, where the decoder forbids it.
+    UnknownField,
+    /// A field the caller requires is absent.
+    Missing,
+    /// A count or size limit was exceeded.
+    Limit,
+}
+
+/// Wire type 0: a varint.
+pub const WIRE_VARINT: u8 = 0;
+/// Wire type 1: eight little-endian bytes.
+pub const WIRE_FIXED64: u8 = 1;
+/// Wire type 2: a varint length and that many bytes.
+pub const WIRE_LEN: u8 = 2;
+/// Wire type 5: four little-endian bytes.
+pub const WIRE_FIXED32: u8 = 5;
+/// The largest field number, 2^29 - 1.
+pub const MAX_FIELD: u32 = 536870911;
+/// The longest varint.
+pub const MAX_VARINT_LEN: usize = 10;
+
+/// One field read from the wire. For a varint field `value` is the integer and
+/// `[start, end)` holds its varint bytes. For a fixed-width field `value` is the
+/// little-endian integer and `[start, end)` its bytes. For a length-delimited field
+/// `value` is the length and `[start, end)` the payload.
+#[derive(Copy)]
+pub struct Field {
+    pub number: u32,
+    pub wire_type: u8,
+    pub value: u64,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// A span `[start, end)` of an input buffer.
+#[derive(Copy)]
+pub struct Span {
+    pub start: usize,
+    pub end: usize,
+}
+
+/// `s[i]`, or zero outside the sequence.
+pub spec fn byte_at(s: Seq<u8>, i: int) -> int {
+    if 0 <= i && i < s.len() { s[i] as int } else { 0 }
+}
+
+/// The seven payload bits of one varint byte.
+pub spec fn low7(b: u8) -> int {
+    if b >= 128 { b as int - 128 } else { b as int }
+}
+
+/// The little-endian base-128 value of the varint bytes `s[a..b)`, continued by the
+/// value `t` of whatever follows. A varint's value is `horner(s, a, b, 0)`.
+pub spec fn horner(s: Seq<u8>, a: int, b: int, t: int) -> int
+    decreases b - a
+{
+    if b <= a {
+        t
+    } else if a < 0 || b > s.len() {
+        t
+    } else {
+        low7(s[a]) + 128 * horner(s, a + 1, b, t)
+    }
+}
+
+/// The little-endian base-256 value of `s[a..b)`, continued by `t`.
+pub spec fn le(s: Seq<u8>, a: int, b: int, t: int) -> int
+    decreases b - a
+{
+    if b <= a {
+        t
+    } else if a < 0 || b > s.len() {
+        t
+    } else {
+        s[a] as int + 256 * le(s, a + 1, b, t)
+    }
+}
+
+/// The first byte without a continuation bit in `s[j..min(e, lim))`, or -1 when there
+/// is none. A varint that starts at `a` ends after `varint_stop(s, a, e, a + 10)`.
+pub spec fn varint_stop(s: Seq<u8>, j: int, e: int, lim: int) -> int
+    decreases e - j
+{
+    if j >= e {
+        -1
+    } else if j >= lim || j < 0 || j >= s.len() {
+        -1
+    } else if s[j] < 128 {
+        j
+    } else {
+        varint_stop(s, j + 1, e, lim)
+    }
+}
+
+/// `read_varint` accepts the varint at `a` before `e`: at most ten bytes, a value of at
+/// most 64 bits and, when `canonical`, no redundant trailing zero byte.
+pub spec fn varint_ok(s: Seq<u8>, a: int, e: int, canonical: bool) -> bool {
+    let stop = varint_stop(s, a, e, a + 10);
+    stop >= 0
+        && horner(s, a, stop + 1, 0) <= 18446744073709551615
+        && (!canonical || stop == a || byte_at(s, stop) != 0)
+}
+
+/// The position after the varint that starts at `a`, when `varint_ok` holds.
+pub spec fn key_end(s: Seq<u8>, a: int, e: int) -> int {
+    varint_stop(s, a, e, a + 10) + 1
+}
+
+/// The bytes `s[a..b)` are one varint: every byte but the last has its continuation bit.
+pub spec fn varint_shape(s: Seq<u8>, a: int, b: int) -> bool {
+    0 <= a && a < b && b <= s.len()
+        && (forall |j in a..b - 1| s[j] >= 128)
+        && s[b - 1] < 128
+}
+
+/// The varint `s[a..b)` has no redundant trailing zero byte.
+pub spec fn minimal(s: Seq<u8>, a: int, b: int) -> bool {
+    b - a == 1 || byte_at(s, b - 1) != 0
+}
+
+/// The length of the shortest varint for `v`.
+pub spec fn varint_len(v: u64) -> int {
+    if v < 128 {
+        1
+    } else if v < 16384 {
+        2
+    } else if v < 2097152 {
+        3
+    } else if v < 268435456 {
+        4
+    } else if v < 34359738368 {
+        5
+    } else if v < 4398046511104 {
+        6
+    } else if v < 562949953421312 {
+        7
+    } else if v < 72057594037927936 {
+        8
+    } else if v < 9223372036854775808 {
+        9
+    } else {
+        10
+    }
+}
+
+/// The key of a field: its number shifted left by three, then the wire type.
+pub spec fn key_value(number: u32, wire_type: u8) -> u64 {
+    (number as int * 8 + wire_type as int) as u64
+}
+
+/// The length of a field key.
+pub spec fn key_len_of(number: u32) -> int {
+    varint_len((number as int * 8) as u64)
+}
+
+/// Only `out[a..b)` may differ between the two states.
+pub spec fn wrote(before: Seq<u8>, after: Seq<u8>, a: int, b: int) -> bool {
+    after.len() == before.len()
+        && forall |j in 0..after.len()| (j < a || j >= b) ==> after[j] == before[j]
+}
+
+/// A field read from `s[lo..hi)` with the properties `read_field` guarantees.
+pub spec fn field_in(f: Field, s: Seq<u8>, lo: int, hi: int) -> bool {
+    lo < f.start
+        && f.start <= f.end
+        && f.end == hi
+        && 1 <= f.number
+        && f.number <= 536870911
+        && (f.wire_type == 0 || f.wire_type == 1 || f.wire_type == 2 || f.wire_type == 5)
+        && (f.wire_type == 0
+            ==> f.start < f.end
+                && f.end - f.start <= 10
+                && f.value == horner(s, f.start as int, f.end as int, 0))
+        && (f.wire_type == 1 ==> f.end - f.start == 8 && f.value == le(s, f.start as int, f.end as int, 0))
+        && (f.wire_type == 2 ==> f.end - f.start == f.value)
+        && (f.wire_type == 5 ==> f.end - f.start == 4 && f.value == le(s, f.start as int, f.end as int, 0))
+}
+
+/// The zigzag code of a signed integer.
+pub spec fn zz(n: int) -> int {
+    if n >= 0 { 2 * n } else { -2 * n - 1 }
+}
+
+/// The signed integer of a zigzag code.
+pub spec fn unzz(u: int) -> int {
+    if u % 2 == 0 { u / 2 } else { -(u / 2) - 1 }
+}
+
+// ---------------------------------------------------------------------------------------
+// Varints
+
+/// The length of the shortest varint for `v`, between 1 and 10.
+pub fn encoded_len_varint(v: u64) -> usize
+    ensures result == varint_len(v)
+    ensures 1 <= result && result <= 10;
+
+example encoded_len_varint(0) == 1;
+example encoded_len_varint(127) == 1;
+example encoded_len_varint(128) == 2;
+example encoded_len_varint(18446744073709551615) == 10;
+example encoded_len_varint(128) != 1;
+
+/// Writes the shortest varint for `v` at `out[at..]` and returns the position after it.
+pub fn put_varint(out: &mut [u8], at: usize, v: u64) -> usize
+    requires at + varint_len(v) <= out.len()
+    ensures result == at + varint_len(v)
+    ensures at < result
+    ensures varint_shape(out@, at as int, result as int)
+    ensures minimal(out@, at as int, result as int)
+    ensures horner(out@, at as int, result as int, 0) == v
+    ensures wrote(old(out)@, out@, at as int, result as int);
+
+example put_varint([0, 0, 0] => [172, 2, 0], 0, 300) == 2;
+example put_varint([9, 0] => [9, 1], 1, 1) == 2;
+example put_varint([0, 0] => [5, 0], 0, 5) != 2;
+
+/// Reads the varint at `buf[pos..end)`. On success `pos` moves past it.
+pub fn read_varint(buf: &[u8], end: usize, pos: &mut usize, canonical: bool) -> Result<u64, WireError>
+    requires pos <= end && end <= buf.len()
+    ensures is_ok(result) ==> varint_ok(buf@, old(pos) as int, end as int, canonical)
+    ensures varint_ok(buf@, old(pos) as int, end as int, canonical) ==> is_ok(result)
+    ensures is_ok(result) ==> old(pos) < pos && pos <= end && pos - old(pos) <= 10
+    ensures is_ok(result)
+        ==> pos == varint_stop(buf@, old(pos) as int, end as int, old(pos) as int + 10) + 1
+    ensures is_ok(result) ==> unwrap_spec(result) == horner(buf@, old(pos) as int, pos as int, 0)
+    ensures is_err(result) ==> pos == old(pos);
+
+example read_varint([172, 2, 7], 3, 0 => 2, false) == Ok(300);
+example read_varint([128, 0], 2, 0 => 2, false) == Ok(0);
+example read_varint([128, 0], 2, 0 => 0, true) == Err(WireError::NonCanonical);
+example read_varint([128], 1, 0 => 0, false) == Err(WireError::Truncated);
+example read_varint([172, 2], 2, 0 => 2, false) != Ok(301);
+
+/// The zigzag code of a 64-bit signed integer (`sint64`).
+pub fn zigzag64(n: i64) -> u64
+    ensures result == zz(n as int);
+
+example zigzag64(0) == 0;
+example zigzag64(-1) == 1;
+example zigzag64(1) == 2;
+example zigzag64(-9223372036854775808) == 18446744073709551615;
+example zigzag64(1) != 1;
+
+/// The signed integer of a 64-bit zigzag code.
+pub fn unzigzag64(u: u64) -> i64
+    ensures result == unzz(u as int);
+
+example unzigzag64(3) == -2;
+example unzigzag64(18446744073709551615) == -9223372036854775808;
+example unzigzag64(4) != -2;
+
+/// The zigzag code of a 32-bit signed integer (`sint32`).
+pub fn zigzag32(n: i32) -> u32
+    ensures result == zz(n as int);
+
+example zigzag32(-2147483648) == 4294967295;
+example zigzag32(2) == 4;
+example zigzag32(2) != 3;
+
+/// The signed integer of a 32-bit zigzag code.
+pub fn unzigzag32(u: u32) -> i32
+    ensures result == unzz(u as int);
+
+example unzigzag32(4294967294) == 2147483647;
+example unzigzag32(1) == -1;
+example unzigzag32(1) != 1;
+
+/// A `bool` field's value: nonzero is true.
+pub fn varint_to_bool(v: u64) -> bool
+    ensures result == (v != 0);
+
+example varint_to_bool(2) == true;
+example varint_to_bool(0) != true;
+
+/// A `uint32` field's value: the low 32 bits.
+pub fn varint_to_u32(v: u64) -> u32
+    ensures result == v % 4294967296;
+
+example varint_to_u32(4294967297) == 1;
+example varint_to_u32(5) != 6;
+
+/// An `int32` field's value: the low 32 bits in two's complement.
+pub fn varint_to_i32(v: u64) -> i32
+    ensures v % 4294967296 < 2147483648 ==> result == v % 4294967296
+    ensures v % 4294967296 >= 2147483648 ==> result == v % 4294967296 - 4294967296;
+
+example varint_to_i32(18446744073709551615) == -1;
+example varint_to_i32(7) == 7;
+example varint_to_i32(7) != -7;
+
+/// An `int64` field's value: all 64 bits in two's complement.
+pub fn varint_to_i64(v: u64) -> i64
+    ensures v < 9223372036854775808 ==> result == v
+    ensures v >= 9223372036854775808 ==> result == v - 18446744073709551616;
+
+example varint_to_i64(18446744073709551614) == -2;
+example varint_to_i64(7) != -7;
+
+/// The varint of an `int32` or `int64` value: negative values take ten bytes.
+pub fn i64_to_varint(n: i64) -> u64
+    ensures n >= 0 ==> result == n
+    ensures n < 0 ==> result == n + 18446744073709551616;
+
+example i64_to_varint(-1) == 18446744073709551615;
+example i64_to_varint(5) == 5;
+example i64_to_varint(5) != 6;
+
+// ---------------------------------------------------------------------------------------
+// Fixed-width values
+
+/// Reads four little-endian bytes at `buf[pos..end)`.
+pub fn read_fixed32(buf: &[u8], end: usize, pos: &mut usize) -> Result<u32, WireError>
+    requires pos <= end && end <= buf.len()
+    ensures is_ok(result) <==> end - old(pos) >= 4
+    ensures is_ok(result) ==> pos == old(pos) + 4
+    ensures is_ok(result) ==> unwrap_spec(result) == le(buf@, old(pos) as int, pos as int, 0)
+    ensures is_err(result) ==> pos == old(pos);
+
+example read_fixed32([1, 2, 0, 0, 9], 5, 0 => 4) == Ok(513);
+example read_fixed32([1, 2, 0], 3, 0 => 0) == Err(WireError::Truncated);
+example read_fixed32([1, 2, 0, 0], 4, 0 => 4) != Ok(258);
+
+/// Reads eight little-endian bytes at `buf[pos..end)`.
+pub fn read_fixed64(buf: &[u8], end: usize, pos: &mut usize) -> Result<u64, WireError>
+    requires pos <= end && end <= buf.len()
+    ensures is_ok(result) <==> end - old(pos) >= 8
+    ensures is_ok(result) ==> pos == old(pos) + 8
+    ensures is_ok(result) ==> unwrap_spec(result) == le(buf@, old(pos) as int, pos as int, 0)
+    ensures is_err(result) ==> pos == old(pos);
+
+example read_fixed64([0, 0, 0, 0, 0, 0, 0, 128], 8, 0 => 8) == Ok(9223372036854775808);
+example read_fixed64([1, 0, 0, 0, 0, 0, 0], 7, 0 => 0) == Err(WireError::Truncated);
+example read_fixed64([1, 0, 0, 0, 0, 0, 0, 0], 8, 0 => 8) != Ok(2);
+
+/// Writes `v` as four little-endian bytes at `out[at..]`.
+pub fn put_fixed32(out: &mut [u8], at: usize, v: u32) -> usize
+    requires at + 4 <= out.len()
+    ensures result == at + 4
+    ensures le(out@, at as int, result as int, 0) == v
+    ensures wrote(old(out)@, out@, at as int, result as int);
+
+example put_fixed32([0, 0, 0, 0] => [1, 2, 0, 0], 0, 513) == 4;
+example put_fixed32([0, 0, 0, 0] => [1, 2, 0, 0], 0, 513) != 3;
+
+/// Writes `v` as eight little-endian bytes at `out[at..]`.
+pub fn put_fixed64(out: &mut [u8], at: usize, v: u64) -> usize
+    requires at + 8 <= out.len()
+    ensures result == at + 8
+    ensures le(out@, at as int, result as int, 0) == v
+    ensures wrote(old(out)@, out@, at as int, result as int);
+
+example put_fixed64([0, 0, 0, 0, 0, 0, 0, 0] => [255, 0, 0, 0, 0, 0, 0, 1], 0, 72057594037928191) == 8;
+example put_fixed64([0, 0, 0, 0, 0, 0, 0, 0] => [1, 0, 0, 0, 0, 0, 0, 0], 0, 1) != 7;
+
+// ---------------------------------------------------------------------------------------
+// Keys and fields
+
+/// The length of the key of field `number`, between 1 and 5.
+pub fn key_len(number: u32) -> usize
+    requires number <= 536870911
+    ensures result == key_len_of(number)
+    ensures 1 <= result && result <= 5;
+
+example key_len(1) == 1;
+example key_len(15) == 1;
+example key_len(16) == 2;
+example key_len(536870911) == 5;
+example key_len(16) != 1;
+
+/// Writes the key of field `number` with `wire_type` at `out[at..]`.
+pub fn put_key(out: &mut [u8], at: usize, number: u32, wire_type: u8) -> usize
+    requires 1 <= number && number <= 536870911 && wire_type < 8
+    requires at + key_len_of(number) <= out.len()
+    ensures result == at + key_len_of(number)
+    ensures at < result
+    ensures varint_shape(out@, at as int, result as int)
+    ensures minimal(out@, at as int, result as int)
+    ensures horner(out@, at as int, result as int, 0) == key_value(number, wire_type)
+    ensures wrote(old(out)@, out@, at as int, result as int);
+
+example put_key([0, 0] => [10, 0], 0, 1, 2) == 1;
+example put_key([0, 0] => [130, 1], 0, 16, 2) == 2;
+example put_key([0, 0] => [10, 0], 0, 1, 2) != 2;
+
+/// Reads one complete field at `buf[pos..end)`: its key, then its varint, its four or
+/// eight bytes, or its length and payload. Unknown fields are skipped by reading them
+/// with this function and ignoring the result. The span facts are also stated on their
+/// own, so that a caller can use them without unfolding `field_in`.
+pub fn read_field(buf: &[u8], end: usize, pos: &mut usize, canonical: bool) -> Result<Field, WireError>
+    requires pos <= end && end <= buf.len()
+    ensures is_ok(result) ==> old(pos) < pos && pos <= end
+    ensures is_ok(result) ==> old(pos) < unwrap_spec(result).start
+    ensures is_ok(result) ==> unwrap_spec(result).start <= unwrap_spec(result).end
+    ensures is_ok(result) ==> unwrap_spec(result).end == pos
+    ensures is_ok(result) ==> field_in(unwrap_spec(result), buf@, old(pos) as int, pos as int)
+    ensures is_ok(result)
+        ==> key_value(unwrap_spec(result).number, unwrap_spec(result).wire_type)
+            == horner(buf@, old(pos) as int, key_end(buf@, old(pos) as int, end as int), 0)
+    ensures is_ok(result) && unwrap_spec(result).wire_type != 2
+        ==> unwrap_spec(result).start == key_end(buf@, old(pos) as int, end as int)
+    ensures is_err(result) ==> pos == old(pos);
+
+example read_field([8, 150, 1], 3, 0 => 3, false) == Ok(Field { number: 1, wire_type: 0, value: 150, start: 1, end: 3 });
+example read_field([18, 2, 104, 105], 4, 0 => 4, false) == Ok(Field { number: 2, wire_type: 2, value: 2, start: 2, end: 4 });
+example read_field([18, 3, 104, 105], 4, 0 => 0, false) == Err(WireError::LengthOverrun);
+example read_field([0, 1], 2, 0 => 0, false) == Err(WireError::FieldNumber);
+example read_field([11, 12], 2, 0 => 0, false) == Err(WireError::WireType);
+example read_field([8, 1], 2, 0 => 2, false) != Ok(Field { number: 1, wire_type: 0, value: 2, start: 1, end: 2 });
+
+/// Skips fields until one numbered `number` and returns it, with `pos` after it.
+/// `Missing`, with `pos` unchanged, when no such field occurs before `end`. Walk a
+/// repeated field by calling this until it returns `Missing`.
+pub fn seek_field(buf: &[u8], end: usize, pos: &mut usize, number: u32, canonical: bool) -> Result<Field, WireError>
+    requires pos <= end && end <= buf.len()
+    requires 1 <= number
+    ensures is_ok(result) ==> old(pos) < pos && pos <= end
+    ensures is_ok(result)
+        ==> unwrap_spec(result).number == number && field_in(unwrap_spec(result), buf@, old(pos) as int, pos as int)
+    ensures is_err(result) ==> pos == old(pos);
+
+example seek_field([8, 1, 18, 1, 7], 5, 0 => 5, 2, false) == Ok(Field { number: 2, wire_type: 2, value: 1, start: 4, end: 5 });
+example seek_field([8, 1], 2, 0 => 0, 2, false) == Err(WireError::Missing);
+example seek_field([8, 1, 18, 1, 7], 5, 0 => 5, 2, false) != Ok(Field { number: 1, wire_type: 0, value: 1, start: 1, end: 2 });
+
+/// Checks that `buf[start..end)` is a sequence of at most `limit` well-formed fields and
+/// returns their count.
+pub fn count_fields(buf: &[u8], start: usize, end: usize, canonical: bool, limit: usize) -> Result<usize, WireError>
+    requires start <= end && end <= buf.len()
+    ensures is_ok(result) ==> unwrap_spec(result) <= limit && unwrap_spec(result) <= end - start;
+
+example count_fields([8, 1, 18, 0], 0, 4, false, 8) == Ok(2);
+example count_fields([8, 1, 18, 0], 0, 4, false, 1) == Err(WireError::Limit);
+example count_fields([8], 0, 1, false, 8) == Err(WireError::Truncated);
+example count_fields([8, 1], 0, 2, false, 8) != Ok(3);
+
+// ---------------------------------------------------------------------------------------
+// Packed repeated scalars and strings
+
+/// Checks that `buf[start..end)` is a packed run of varints and returns their count.
+/// Read the values with `read_varint` bounded by `end`.
+pub fn count_packed_varints(buf: &[u8], start: usize, end: usize, canonical: bool) -> Result<usize, WireError>
+    requires start <= end && end <= buf.len()
+    ensures is_ok(result) ==> unwrap_spec(result) <= end - start;
+
+example count_packed_varints([1, 172, 2, 0], 0, 4, false) == Ok(3);
+example count_packed_varints([1, 172], 0, 2, false) == Err(WireError::Truncated);
+example count_packed_varints([1, 2], 0, 2, false) != Ok(3);
+
+/// The count of a packed run of `width`-byte values (4 for `fixed32`, `sfixed32` and
+/// `float`, 8 for `fixed64`, `sfixed64` and `double`) spanning `[start, end)`.
+pub fn packed_fixed_count(start: usize, end: usize, width: usize) -> Result<usize, WireError>
+    requires start <= end && (width == 4 || width == 8)
+    ensures is_ok(result) <==> (end - start) % width == 0
+    ensures is_ok(result) && width == 4 ==> unwrap_spec(result) * 4 == end - start
+    ensures is_ok(result) && width == 8 ==> unwrap_spec(result) * 8 == end - start;
+
+example packed_fixed_count(2, 10, 4) == Ok(2);
+example packed_fixed_count(0, 6, 4) == Err(WireError::Truncated);
+example packed_fixed_count(0, 8, 8) != Ok(2);
+
+/// Whether `buf[start..end)` is well-formed UTF-8, as `prost_utf8::utf8_span` (std's
+/// definition, copied) defines it.
+pub fn utf8_valid(buf: &[u8], start: usize, end: usize) -> bool
+    requires start <= end && end <= buf.len()
+    ensures result == utf8_span(buf@, start as int, end as int);
+
+example utf8_valid([104, 195, 169], 0, 3) == true;
+example utf8_valid([195, 40], 0, 2) == false;
+example utf8_valid([237, 160, 128], 0, 3) == false;
+example utf8_valid([104, 195, 169], 0, 2) != true;

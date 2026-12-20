@@ -1,0 +1,69 @@
+// Text and JSON forms of Hash and HashOf<T> (crates/iroha_crypto/src/hash.rs
+// at Iroha db4e1e46). Two forms are in use:
+// - Display and FromStr: 64 hex digits (`Display` writes lower case;
+//   `from_str` takes one optional `0x`/`0X` and either case). Niue's own
+//   JSON (transaction, proposal, entrypoint and block hashes) uses this form.
+// - Norito JSON (`JsonSerialize`/`JsonDeserialize`): the checked literal
+//   `hash:<64 upper-case hex>#<CRC-16/CCITT-FALSE of everything before '#'>`,
+//   the same literal as NetworkId.
+// Every parse requires the hash marker (an odd last byte), as Rust does.
+use json_scan::Span;
+use json_write::Writer;
+
+/// Hash::from_str over text[start..end]: an optional `0x` or `0X`, then
+/// exactly 64 hex digits of either case; the last byte must be odd.
+pub fn parse_hex(text: &[u8], start: usize, end: usize) -> Option<[u8; 32]>
+    ensures match result {
+        Some(h) => h[31] & 1 == 1 && start <= end && end <= text.len(),
+        None => true,
+    };
+
+/// Display: the 64 lower-case hex digits of hash at out[at..at + 64]; returns
+/// the end. Too small a destination gives None and leaves it unchanged.
+pub fn format_hex(hash: [u8; 32], out: &mut [u8], at: usize) -> Option<usize>
+    ensures out.len() == old(out).len()
+    ensures match result {
+        Some(e) => at <= out.len() && e == at + 64 && e <= out.len(),
+        None => out == old(out),
+    };
+
+/// Decode the JSON string token data[value.start..value.end] and parse it as
+/// `parse_hex` does.
+pub fn read_hex(data: &[u8], value: Span) -> Option<[u8; 32]>
+    ensures match result {
+        Some(h) => h[31] & 1 == 1,
+        None => true,
+    };
+
+/// Write the Display form of hash as a JSON string.
+pub fn write_hex(w: &mut Writer, out: &mut [u8], hash: [u8; 32]) -> bool
+    ensures out.len() == old(out).len()
+    ensures result ==> old(w).len < w.len && w.len <= out.len();
+
+/// Norito JSON: decode the JSON string token and parse the checked literal.
+/// Stricter than Rust: Rust's parser also takes the body `0X<64 digits>`
+/// (its checksum then covers `hash:0X...`); this port refuses it.
+pub fn read_literal(data: &[u8], value: Span) -> Option<[u8; 32]>
+    ensures match result {
+        Some(h) => h[31] & 1 == 1,
+        None => true,
+    };
+
+/// Norito JSON: write the checked literal of a marked hash as a JSON string.
+/// An unmarked hash returns false and leaves the writer and out unchanged.
+pub fn write_literal(w: &mut Writer, out: &mut [u8], hash: [u8; 32]) -> bool
+    ensures out.len() == old(out).len()
+    ensures result ==> old(w).len < w.len && w.len <= out.len();
+
+example parse_hex(b"0x1111111111111111111111111111111111111111111111111111111111111111", 0, 66) == Some([17u8; 32]);
+example parse_hex(b"1111111111111111111111111111111111111111111111111111111111111111", 0, 64) != Some([16u8; 32]);
+example format_hex([171u8; 32], [0u8; 64] => [97, 98, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98], 0) == Some(64);
+example format_hex([171u8; 32], [0u8; 63] => [0u8; 63], 0) != Some(64);
+example read_hex(b"\"ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB\"", Span { start: 0, end: 66 }) == Some([171u8; 32]);
+example read_hex(b"\"abababababababababababababababababababababababababababababababab\"", Span { start: 0, end: 66 }) != Some([170u8; 32]);
+example write_hex(json_write::fresh() => json_write::state(66, 0, 0, false, 2), [0u8; 66] => [34, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98, 34], [171u8; 32]) == true;
+example write_hex(json_write::fresh() => json_write::fresh(), [0u8; 66] => [0u8; 66], [171u8; 32]) != true;
+example read_literal(b"\"hash:1313131313131313131313131313131313131313131313131313131313131313#9CE1\"", Span { start: 0, end: 76 }) == Some([19u8; 32]);
+example read_literal(b"\"hash:1313131313131313131313131313131313131313131313131313131313131313#9CE1\"", Span { start: 0, end: 76 }) != Some([18u8; 32]);
+example write_literal(json_write::fresh() => json_write::fresh(), [0u8; 76] => [0u8; 76], [18u8; 32]) == false;
+example write_literal(json_write::fresh() => json_write::fresh(), [0u8; 76] => [0u8; 76], [19u8; 32]) != true;

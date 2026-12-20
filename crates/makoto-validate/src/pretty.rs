@@ -185,6 +185,9 @@ fn func(out: &mut String, p: &Program, id: FnId, f: &Func) {
     if f.inline_always {
         flags.push("inline(always)".to_string());
     }
+    if f.clear_registers {
+        flags.push("clear_registers".to_string());
+    }
     if f.partial {
         flags.push("partial".to_string());
     }

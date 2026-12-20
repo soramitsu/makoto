@@ -1,0 +1,393 @@
+// TCP listeners and streams, and TLS 1.3 streams, over the `net` host
+// operations of kotowari 01 §8.11. Each handle is a linear value whose
+// consuming operation is `close` (or a TLS upgrade, which consumes the TCP
+// stream). Every early return consumes the handle it owns, so no path leaks a
+// socket.
+//
+// Deadlines are absolute `os_steady_ms` values (`deadline::NEVER` for none).
+// A read or write waits only for its own deadline; the same deadline can be
+// passed to every call of an exchange to bound the whole exchange.
+//
+// One blocking operation per handle at a time: a second concurrent blocking
+// call on the same handle returns -EBUSY from the host. These wrappers are
+// linear and cannot be shared between tasks, so that only arises through
+// `Shared` values built around them by a caller.
+
+/// Why an operation failed. `status` is the host status that ended it
+/// (negative), or zero where this module decided without a host call.
+pub struct NetError {
+    pub kind: u8,
+    pub status: i64,
+}
+
+/// The deadline had passed when the operation gave up. `status` is the host
+/// status (normally -ETIMEDOUT), or zero when the deadline had passed before
+/// any host call.
+pub const TIMEOUT: u8 = 1;
+/// The peer ended the stream before `read_exact` filled its window, or a
+/// send made no progress. `status` is zero.
+pub const EOF: u8 = 2;
+/// Any other host failure: refused or reset connections, TLS handshake and
+/// verification failures, cancellation of the calling task. `status` is the
+/// host status, or zero when `tls_client` refused the server certificate's
+/// names after the handshake (no `dNSName` matches under webpki's rules,
+/// `tls_names`). TLS failures close the socket.
+pub const HOST: u8 = 3;
+/// Refused by this module before any host call: an empty host name, port
+/// zero, a malformed ALPN list, an incomplete client identity, a closed or
+/// forged handle. `status` is -EINVAL (-22) or -EBADF (-9).
+pub const INVALID: u8 = 4;
+/// The TLS peer selected no ALPN protocol although one was required. The
+/// connection was closed. `status` is zero.
+pub const NO_ALPN: u8 = 5;
+
+pub const EBADF: i64 = -9;
+pub const EINVAL: i64 = -22;
+
+/// ALPN wire-format lists (length byte, then the protocol name).
+pub const ALPN_H2: [u8; 3] = [2, 104, 50];
+pub const ALPN_HTTP11: [u8; 9] = [8, 104, 116, 116, 112, 47, 49, 46, 49];
+
+#[linear]
+pub struct TcpListener {
+    handle: i64,
+}
+
+#[linear]
+pub struct TcpStream {
+    handle: i64,
+}
+
+#[linear]
+pub struct TlsStream {
+    handle: i64,
+}
+
+/// Bind and listen on `host:port` (`SO_REUSEADDR`). Port 0 picks a free port,
+/// which `local_port` reports. Bind to the loopback address behind a reverse
+/// proxy.
+pub fn listen(host: &[u8], port: u16, backlog: u32) -> Result<TcpListener, NetError>
+    uses net
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => 1 <= e.kind && e.kind <= 5 && -4095 <= e.status && e.status <= 0,
+    }
+    ensures match result { Ok(_) => true, Err(e) => e.kind != TIMEOUT && e.kind != EOF && e.kind != NO_ALPN };
+
+example listen([], 8080, 16) admits Err(NetError { kind: INVALID, status: -22 });
+example listen([], 8080, 16) forbids Err(NetError { kind: EOF, status: 0 });
+
+/// Connect to `host:port`, giving up at `deadline_ms`. Name resolution runs
+/// before the deadline applies and is not bounded by it (host runtime).
+pub fn connect(host: &[u8], port: u16, deadline_ms: u64) -> Result<TcpStream, NetError>
+    uses net, time
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => 1 <= e.kind && e.kind <= 5 && -4095 <= e.status && e.status <= 0,
+    }
+    ensures match result { Ok(_) => true, Err(e) => e.kind != EOF && e.kind != NO_ALPN };
+
+example connect([], 443, 0) admits Err(NetError { kind: INVALID, status: -22 });
+example connect([], 443, 0) forbids Err(NetError { kind: EOF, status: 0 });
+
+/// Connect, then upgrade to TLS 1.3 as `TcpStream::tls_client` does, both
+/// bounded by `deadline_ms`. Empty `roots` is refused (`INVALID`, -EINVAL)
+/// before connecting.
+pub fn connect_tls(host: &[u8], port: u16, roots: &[u8], cert_chain: &[u8], key: &[u8], alpn: &[u8], require_alpn: bool, deadline_ms: u64) -> Result<TlsStream, NetError>
+    uses net, time
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => 1 <= e.kind && e.kind <= 5 && -4095 <= e.status && e.status <= 0,
+    }
+    ensures match result { Ok(_) => true, Err(e) => e.kind != EOF }
+    ensures is_ok(result) ==> roots.len() > 0
+    ensures roots.len() == 0 ==> match result {
+        Ok(_) => false,
+        Err(e) => e.kind == INVALID && e.status == EINVAL,
+    };
+
+example connect_tls([], 443, [], [], [], [2, 104, 50], true, 0) admits Err(NetError { kind: INVALID, status: -22 });
+example connect_tls([], 443, [], [], [], [2, 104, 50], true, 0) forbids Err(NetError { kind: EOF, status: 0 });
+example connect_tls([108, 111], 443, [], [], [], [], false, 18446744073709551615) admits Err(NetError { kind: INVALID, status: -22 });
+example connect_tls([108, 111], 443, [], [], [], [], false, 18446744073709551615) forbids Err(NetError { kind: TIMEOUT, status: 0 });
+
+/// Upgrade the raw connected TCP handle `handle` (from `os_connect`) to a TLS
+/// 1.3 client, exactly as `TcpStream::tls_client` does (which is a wrapper
+/// over this function): the same arguments, refusals, name check and errors.
+/// For callers that must keep raw handles, such as a keep-alive pool (no std
+/// collection holds a linear `TlsStream`). Ownership of `handle` passes to
+/// this call: every failure closes it, except a `handle <= 0`, which is
+/// refused (`INVALID`, -EBADF) without a host call. Empty `roots` (no default
+/// or system store, review F1) and a `host` that is neither an IP literal nor
+/// a valid DNS name (`tls_names::host_kind`) are refused (`INVALID`, -EINVAL)
+/// before any TLS host call. After the handshake to a DNS name the leaf must
+/// carry a matching `dNSName` entry under webpki's rules (`HOST`, status 0
+/// otherwise, review F2). On success it returns `handle`, now a TLS stream:
+/// use the `os_*` net calls on it and close it with `os_net_close`.
+pub fn tls_client_handle(handle: i64, host: &[u8], roots: &[u8], cert_chain: &[u8], key: &[u8], alpn: &[u8], require_alpn: bool, deadline_ms: u64) -> Result<i64, NetError>
+    uses net, time
+    ensures match result {
+        Ok(h) => h == handle && h > 0,
+        Err(e) => 1 <= e.kind && e.kind <= 5 && -4095 <= e.status && e.status <= 0,
+    }
+    ensures match result { Ok(_) => true, Err(e) => e.kind != EOF }
+    ensures handle <= 0 ==> match result { Ok(_) => false, Err(e) => e.kind == INVALID && e.status == EBADF }
+    ensures is_ok(result) ==> roots.len() > 0
+    ensures roots.len() == 0 ==> match result { Ok(_) => false, Err(e) => e.kind == INVALID }
+    ensures handle > 0 && roots.len() == 0 ==> match result {
+        Ok(_) => false,
+        Err(e) => e.kind == INVALID && e.status == EINVAL,
+    }
+    ensures host.len() == 0 ==> match result { Ok(_) => false, Err(e) => e.kind == INVALID }
+    ensures is_ok(result) ==> 1 <= host.len() && host.len() <= 253;
+
+example tls_client_handle(0, [104], [1], [], [], [], false, 5) admits Err(NetError { kind: INVALID, status: -9 });
+example tls_client_handle(0, [104], [1], [], [], [], false, 5) forbids Ok(0);
+example tls_client_handle(0, [], [], [], [], [], false, 5) forbids Err(NetError { kind: HOST, status: 0 });
+
+/// Whether `list` is a well-formed ALPN wire-format list, as the host checks
+/// it: entries of one length byte (1 to 255) followed by that many bytes, at
+/// most 65,535 bytes in all. The empty list offers nothing.
+pub fn alpn_list_ok(list: &[u8]) -> bool
+    ensures result ==> list.len() <= 65535
+    ensures result && list.len() > 0 ==> 1 <= list[0] && list[0] + 1 <= list.len()
+    ensures list.len() == 0 ==> result;
+
+example alpn_list_ok([2, 104, 50]) admits true;
+example alpn_list_ok([3, 104, 50]) forbids true;
+
+impl TcpListener {
+    /// The bound port.
+    pub fn local_port(&self) -> Result<u16, NetError>
+        uses net
+        ensures match result {
+            Ok(p) => p >= 1,
+            Err(e) => 1 <= e.kind && e.kind <= 5 && -4095 <= e.status && e.status <= 0,
+        }
+        ensures match result { Ok(_) => true, Err(e) => e.kind != TIMEOUT && e.kind != EOF && e.kind != NO_ALPN };
+
+    /// Wait for the next connection until `deadline_ms`.
+    pub fn accept(&self, deadline_ms: u64) -> Result<TcpStream, NetError>
+        uses net, time
+        ensures match result {
+            Ok(_) => true,
+            Err(e) => 1 <= e.kind && e.kind <= 5 && -4095 <= e.status && e.status <= 0,
+        }
+        ensures match result { Ok(_) => true, Err(e) => e.kind != EOF && e.kind != NO_ALPN };
+
+    /// Stop listening. The handle is consumed even when the host reports an error.
+    pub fn close(self) -> i64
+        uses net
+        ensures -4095 <= result && result <= 0
+        ensures self.handle <= 0 ==> result == -9;
+}
+
+example TcpListener::local_port(TcpListener { handle: 0 }) admits Err(NetError { kind: INVALID, status: -9 });
+example TcpListener::local_port(TcpListener { handle: 0 }) forbids Ok(0);
+example TcpListener::accept(TcpListener { handle: 0 }, 5) admits Err(NetError { kind: INVALID, status: -9 });
+example TcpListener::accept(TcpListener { handle: 0 }, 5) forbids Err(NetError { kind: EOF, status: 0 });
+example TcpListener::close(TcpListener { handle: 0 }) admits -9;
+example TcpListener::close(TcpListener { handle: 0 }) forbids 1;
+
+impl TcpStream {
+    /// Receive some bytes into `out` (at most its length). Zero means the
+    /// peer ended the stream, for a nonempty `out`.
+    pub fn read(&self, out: &mut [u8], deadline_ms: u64) -> Result<usize, NetError>
+        uses net, time
+        ensures match result {
+            Ok(n) => n <= out.len(),
+            Err(e) => 1 <= e.kind && e.kind <= 5 && -4095 <= e.status && e.status <= 0,
+        }
+        ensures match result { Ok(_) => true, Err(e) => e.kind != EOF && e.kind != NO_ALPN };
+
+    /// Fill all of `out`. Success means every byte of the window was received:
+    /// the received counts add up to `out.len()`. End of stream first is `EOF`.
+    pub fn read_exact(&self, out: &mut [u8], deadline_ms: u64) -> Result<usize, NetError>
+        uses net, time
+        ensures match result {
+            Ok(n) => n == out.len(),
+            Err(e) => 1 <= e.kind && e.kind <= 5 && -4095 <= e.status && e.status <= 0,
+        }
+        ensures match result { Ok(_) => true, Err(e) => e.kind != NO_ALPN };
+
+    /// Send all of `bytes`. Success means the host accepted every byte: the
+    /// accepted counts add up to `bytes.len()`.
+    pub fn write_all(&self, bytes: &[u8], deadline_ms: u64) -> Result<usize, NetError>
+        uses net, time
+        ensures match result {
+            Ok(n) => n == bytes.len(),
+            Err(e) => 1 <= e.kind && e.kind <= 5 && -4095 <= e.status && e.status <= 0,
+        }
+        ensures match result { Ok(_) => true, Err(e) => e.kind != NO_ALPN };
+
+    /// Half-close: no more bytes will be sent. Reading continues.
+    pub fn shutdown_write(&self) -> Result<(), NetError>
+        uses net
+        ensures match result {
+            Ok(_) => true,
+            Err(e) => 1 <= e.kind && e.kind <= 5 && -4095 <= e.status && e.status <= 0,
+        }
+        ensures match result { Ok(_) => true, Err(e) => e.kind != TIMEOUT && e.kind != EOF && e.kind != NO_ALPN };
+
+    /// Close the connection. The handle is consumed even when the host reports an error.
+    pub fn close(self) -> i64
+        uses net
+        ensures -4095 <= result && result <= 0
+        ensures self.handle <= 0 ==> result == -9;
+
+    /// Upgrade to a TLS 1.3 client. The server's chain must verify against
+    /// exactly the certificates in `roots` (PEM, at least one) and name
+    /// `host` (a DNS name, sent as SNI, or an IP address). `host` must be an
+    /// IPv4 or IPv6 literal or a DNS name valid under webpki's rules
+    /// (`tls_names::host_kind`), else `INVALID`. For a DNS name the leaf must
+    /// also carry a matching `dNSName` entry under webpki's rules: never the
+    /// subject CN, a wildcard only as a whole first label (`HOST` with status
+    /// 0 otherwise, after the handshake). Empty `roots` is
+    /// refused (`INVALID`) before any TLS host call: there is no default or
+    /// system store, so a missing or empty CA file cannot widen trust. To
+    /// trust public CAs, read a bundle file and pass its bytes. A nonempty
+    /// `cert_chain` (PEM, leaf first) and `key` (PEM, unencrypted) present a
+    /// client certificate for mutual TLS. `alpn` is the wire-format list
+    /// offered; with `require_alpn` the server must select one of them.
+    /// Consumes the TCP stream: every failure closes the socket. A wrapper
+    /// over `tls_client_handle`, which does the same on a raw handle.
+    pub fn tls_client(self, host: &[u8], roots: &[u8], cert_chain: &[u8], key: &[u8], alpn: &[u8], require_alpn: bool, deadline_ms: u64) -> Result<TlsStream, NetError>
+        uses net, time
+        ensures match result {
+            Ok(_) => true,
+            Err(e) => 1 <= e.kind && e.kind <= 5 && -4095 <= e.status && e.status <= 0,
+        }
+        ensures match result { Ok(_) => true, Err(e) => e.kind != EOF }
+        ensures is_ok(result) ==> roots.len() > 0
+        ensures roots.len() == 0 ==> match result { Ok(_) => false, Err(e) => e.kind == INVALID }
+        ensures host.len() == 0 ==> match result { Ok(_) => false, Err(e) => e.kind == INVALID }
+        ensures is_ok(result) ==> 1 <= host.len() && host.len() <= 253;
+
+    /// Upgrade an accepted stream to a TLS 1.3 server presenting `cert_chain`
+    /// (PEM, leaf first) and `key`, requiring a client certificate that
+    /// chains to `client_roots` (PEM, at least one). Empty `client_roots` is
+    /// refused (`INVALID`) before any TLS host call, so an empty CA file
+    /// cannot turn client authentication off; a server that authenticates no
+    /// client says so with `tls_server_no_client_auth`. A nonempty `alpn`
+    /// list requires the client to offer one of them, chosen in server
+    /// preference order. Consumes the TCP stream: every failure closes the
+    /// socket.
+    pub fn tls_server(self, client_roots: &[u8], cert_chain: &[u8], key: &[u8], alpn: &[u8], deadline_ms: u64) -> Result<TlsStream, NetError>
+        uses net, time
+        ensures match result {
+            Ok(_) => true,
+            Err(e) => 1 <= e.kind && e.kind <= 5 && -4095 <= e.status && e.status <= 0,
+        }
+        ensures match result { Ok(_) => true, Err(e) => e.kind != EOF && e.kind != NO_ALPN }
+        ensures is_ok(result) ==> client_roots.len() > 0
+        ensures client_roots.len() == 0 ==> match result { Ok(_) => false, Err(e) => e.kind == INVALID };
+
+    /// Upgrade an accepted stream to a TLS 1.3 server that asks for no
+    /// client certificate (server authentication only), as rustls's
+    /// `with_no_client_auth`. Otherwise as `tls_server`.
+    pub fn tls_server_no_client_auth(self, cert_chain: &[u8], key: &[u8], alpn: &[u8], deadline_ms: u64) -> Result<TlsStream, NetError>
+        uses net, time
+        ensures match result {
+            Ok(_) => true,
+            Err(e) => 1 <= e.kind && e.kind <= 5 && -4095 <= e.status && e.status <= 0,
+        }
+        ensures match result { Ok(_) => true, Err(e) => e.kind != EOF && e.kind != NO_ALPN }
+        ensures is_ok(result) ==> cert_chain.len() > 0 && key.len() > 0;
+}
+
+example TcpStream::read(TcpStream { handle: 0 }, [0] => [0], 5) admits Err(NetError { kind: INVALID, status: -9 });
+example TcpStream::read(TcpStream { handle: 0 }, [0] => [0], 5) forbids Ok(2);
+example TcpStream::read_exact(TcpStream { handle: 1 }, [] => [], 5) admits Ok(0);
+example TcpStream::read_exact(TcpStream { handle: 1 }, [] => [], 5) forbids Ok(1);
+example TcpStream::write_all(TcpStream { handle: 1 }, [], 5) admits Ok(0);
+example TcpStream::write_all(TcpStream { handle: 1 }, [], 5) forbids Ok(1);
+example TcpStream::shutdown_write(TcpStream { handle: 0 }) admits Err(NetError { kind: INVALID, status: -9 });
+example TcpStream::shutdown_write(TcpStream { handle: 0 }) forbids Err(NetError { kind: EOF, status: 0 });
+example TcpStream::close(TcpStream { handle: 0 }) admits -9;
+example TcpStream::close(TcpStream { handle: 0 }) forbids 1;
+example TcpStream::tls_client(TcpStream { handle: 0 }, [104], [], [], [], [], false, 5) admits Err(NetError { kind: INVALID, status: -9 });
+example TcpStream::tls_client(TcpStream { handle: 0 }, [104], [], [], [], [], false, 5) forbids Err(NetError { kind: EOF, status: 0 });
+example TcpStream::tls_server(TcpStream { handle: 0 }, [], [1], [1], [], 5) admits Err(NetError { kind: INVALID, status: -9 });
+example TcpStream::tls_server(TcpStream { handle: 0 }, [], [1], [1], [], 5) forbids Err(NetError { kind: NO_ALPN, status: 0 });
+example TcpStream::tls_server_no_client_auth(TcpStream { handle: 0 }, [1], [1], [], 5) admits Err(NetError { kind: INVALID, status: -9 });
+example TcpStream::tls_server_no_client_auth(TcpStream { handle: 0 }, [1], [1], [], 5) forbids Err(NetError { kind: NO_ALPN, status: 0 });
+
+impl TlsStream {
+    /// Receive some decrypted bytes into `out`. Zero means the peer sent
+    /// close_notify, for a nonempty `out`. A server that rejected this
+    /// client's certificate reports it here, at the first read (TLS 1.3).
+    pub fn read(&self, out: &mut [u8], deadline_ms: u64) -> Result<usize, NetError>
+        uses net, time
+        ensures match result {
+            Ok(n) => n <= out.len(),
+            Err(e) => 1 <= e.kind && e.kind <= 5 && -4095 <= e.status && e.status <= 0,
+        }
+        ensures match result { Ok(_) => true, Err(e) => e.kind != EOF && e.kind != NO_ALPN };
+
+    /// Fill all of `out`, as `TcpStream::read_exact`.
+    pub fn read_exact(&self, out: &mut [u8], deadline_ms: u64) -> Result<usize, NetError>
+        uses net, time
+        ensures match result {
+            Ok(n) => n == out.len(),
+            Err(e) => 1 <= e.kind && e.kind <= 5 && -4095 <= e.status && e.status <= 0,
+        }
+        ensures match result { Ok(_) => true, Err(e) => e.kind != NO_ALPN };
+
+    /// Send all of `bytes`, as `TcpStream::write_all`. After a failed or
+    /// timed-out TLS send the stream is broken (the host refuses further I/O).
+    pub fn write_all(&self, bytes: &[u8], deadline_ms: u64) -> Result<usize, NetError>
+        uses net, time
+        ensures match result {
+            Ok(n) => n == bytes.len(),
+            Err(e) => 1 <= e.kind && e.kind <= 5 && -4095 <= e.status && e.status <= 0,
+        }
+        ensures match result { Ok(_) => true, Err(e) => e.kind != NO_ALPN };
+
+    /// Send close_notify and half-close the socket. Reading continues.
+    pub fn shutdown_write(&self) -> Result<(), NetError>
+        uses net
+        ensures match result {
+            Ok(_) => true,
+            Err(e) => 1 <= e.kind && e.kind <= 5 && -4095 <= e.status && e.status <= 0,
+        }
+        ensures match result { Ok(_) => true, Err(e) => e.kind != TIMEOUT && e.kind != EOF && e.kind != NO_ALPN };
+
+    /// The ALPN protocol the handshake selected, copied into `out`; zero for none.
+    pub fn alpn(&self, out: &mut [u8]) -> Result<usize, NetError>
+        uses net
+        ensures match result {
+            Ok(n) => n <= out.len() && n <= 255,
+            Err(e) => 1 <= e.kind && e.kind <= 5 && -4095 <= e.status && e.status <= 0,
+        }
+        ensures match result { Ok(_) => true, Err(e) => e.kind != TIMEOUT && e.kind != EOF && e.kind != NO_ALPN };
+
+    /// The peer's leaf certificate (DER) copied into `out`.
+    pub fn peer_certificate(&self, out: &mut [u8]) -> Result<usize, NetError>
+        uses net
+        ensures match result {
+            Ok(n) => 1 <= n && n <= out.len(),
+            Err(e) => 1 <= e.kind && e.kind <= 5 && -4095 <= e.status && e.status <= 0,
+        }
+        ensures match result { Ok(_) => true, Err(e) => e.kind != TIMEOUT && e.kind != EOF && e.kind != NO_ALPN };
+
+    /// Send close_notify (without waiting for the peer's) and close.
+    pub fn close(self) -> i64
+        uses net
+        ensures -4095 <= result && result <= 0
+        ensures self.handle <= 0 ==> result == -9;
+}
+
+example TlsStream::read(TlsStream { handle: 0 }, [0] => [0], 5) admits Err(NetError { kind: INVALID, status: -9 });
+example TlsStream::read(TlsStream { handle: 0 }, [0] => [0], 5) forbids Ok(2);
+example TlsStream::read_exact(TlsStream { handle: 1 }, [] => [], 5) admits Ok(0);
+example TlsStream::read_exact(TlsStream { handle: 1 }, [] => [], 5) forbids Ok(1);
+example TlsStream::write_all(TlsStream { handle: 1 }, [], 5) admits Ok(0);
+example TlsStream::write_all(TlsStream { handle: 1 }, [], 5) forbids Ok(1);
+example TlsStream::shutdown_write(TlsStream { handle: 0 }) admits Err(NetError { kind: INVALID, status: -9 });
+example TlsStream::shutdown_write(TlsStream { handle: 0 }) forbids Err(NetError { kind: EOF, status: 0 });
+example TlsStream::alpn(TlsStream { handle: 0 }, [0, 0] => [0, 0]) admits Err(NetError { kind: INVALID, status: -9 });
+example TlsStream::alpn(TlsStream { handle: 0 }, [0, 0] => [0, 0]) forbids Ok(3);
+example TlsStream::peer_certificate(TlsStream { handle: 0 }, [0] => [0]) admits Err(NetError { kind: INVALID, status: -9 });
+example TlsStream::peer_certificate(TlsStream { handle: 0 }, [0] => [0]) forbids Ok(0);
+example TlsStream::close(TlsStream { handle: 0 }) admits -9;
+example TlsStream::close(TlsStream { handle: 0 }) forbids 1;

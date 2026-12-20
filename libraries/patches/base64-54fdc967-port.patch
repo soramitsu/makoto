@@ -1,0 +1,1001 @@
+diff --git a/NOTES.md b/NOTES.md
+new file mode 100644
+index 0000000..3d330af
+--- /dev/null
++++ b/NOTES.md
+@@ -0,0 +1,236 @@
++# base64: native-check port notes
++
++Pin `54fdc967`. Branch `fix/native-check`. First commit applies
++`../patches/base64-54fdc967-proofs.patch`. Cumulative diff:
++`../patches/base64-54fdc967-port.patch`.
++
++## Status
++
++Toolchain: `K=/Users/takemiyamakoto/soramitsudev/makoto/target/head-d5d61bd/kamotsu`.
++
++| Check | Command (from `libraries/`) | Result |
++|---|---|---|
++| proofs | `$K --package base64 check` | passed: 378 obligations (makoto-linear/3), 17 functions, 10 spec functions, 8 examples |
++| native | `$K --package base64 test --native` | 12 agree with the interpreter, 0 disagree, exit 0 |
++| Python conformance | `/opt/homebrew/bin/python3.12 -B base64/conformance/python_compare.py` | 94,491 calls agree with Python 3.12.16 `base64`, 0 mismatches |
++| 0.2 consumer | `$K --package base64/target/probe check`, then `run` | check passed: 2,972 obligations (makoto-linear/4) over all eleven libraries, 122 functions, 131 examples; native binary prints `0`, exit 0; `run --world` prints `0`, exit 0 |
++
++At the pin, `check` failed (open bounds in `encode`, the refusal test). The
++catalog proofs patch fixes that. The package stays at `makoto = "0.1.0"`
++because 0.1 catalog packages depend on it (`iroha_torii_shared`,
++`tungstenite`); a 0.2 root re-proves it under makoto-linear/4 (see the
++probe below).
++
++## Public API
++
++* `Profile { Standard, UrlSafeNoPad, StandardNoPad }` (`StandardNoPad` is
++  new; no dependent matches exhaustively on `Profile`).
++* `encoded_len(size, profile) -> Option<usize>`: exact; `None` only on
++  `usize` overflow.
++* `encode(input, output, profile) -> Option<usize>`: `Some(n)` writes
++  exactly `output[0 .. n]`, the rest unchanged; `None` leaves `output`
++  unchanged.
++* `decoded_len(input, profile) -> Option<usize>` (new): `Some(n)` exactly
++  when `decode` accepts the string, with `n` the number of bytes it writes.
++* `decode(input, output, profile) -> Option<usize>`: `Some(n)` means the
++  string is valid and `n == decoded_size`; `None` leaves `output`
++  unchanged and means the string is invalid or the output too short.
++
++## Decoding rules (all profiles strict)
++
++No whitespace or byte outside the profile's alphabet; unused trailing bits
++must be zero; a tail of one symbol is refused.
++
++| Profile | Alphabet | Padding on encode | Padding on decode | Rust base64 0.22 engine |
++|---|---|---|---|---|
++| `Standard` | `+/` | to a multiple of 4 | required and canonical (`len % 4 == 0`) | `general_purpose::STANDARD` |
++| `UrlSafeNoPad` | `-_` | none | `=` refused | `general_purpose::URL_SAFE_NO_PAD` (JWT, WebAuthn, DPoP) |
++| `StandardNoPad` | `+/` | none | `=` refused | `general_purpose::STANDARD_NO_PAD` |
++
++Because every accepted string is the canonical encoding of its bytes,
++`decode(.., Profile::Standard)` already implements the middleware's
++`decode_canonical_base64` (decode with `STANDARD`, then refuse unless
++re-encoding gives the input back) in
++`niue-fi-core/kyc-vault/src/crypto.rs:372` and
++`niue-fi-core/backend/src/totp_crypto.rs:158`. The TOTP copy also refuses
++the empty string and surrounding whitespace; a port must keep its
++`is_empty()` check, since `decode(b"", ..)` returns `Some(0)`.
++
++Configurations in use in `niue-payments` (ripgrep over `*.rs`, excluding
++`target/` and `niue-makoto/`, 2026-12-18): `STANDARD` 216 references,
++`URL_SAFE_NO_PAD` 182, `STANDARD_NO_PAD` 1
++(`niue-fi-core/backend/src/bin/fi_offline_governance.rs:256`, encode only);
++no `URL_SAFE`, `GeneralPurposeConfig` or custom padding mode. All six crates
++use `base64 = "0.22"`.
++
++## What changed against the pin and why
++
++* Catalog patch (first commit): contracts for the private helpers and loop
++  invariants so that `encode`, `decode` and the tests prove; examples.
++* `StandardNoPad` profile, for the one `STANDARD_NO_PAD` use.
++* `decoded_len`, so callers can size a buffer exactly or validate without a
++  destination.
++* Profile documentation (the table above), a test for the new profile,
++  refusals for `StandardNoPad` and exact decoded lengths.
++* `conformance/python_compare.py` and `conformance/python_client/`.
++
++## Conformance
++
++`conformance/python_compare.py` builds a checked native 0.2 client in a
++temporary directory and, for each profile, compares the length query, the
++call result and every byte of the destination window (plus a guard byte on
++each side) with Python 3.12 `base64`: every input length 0 to 300 (two
++random inputs each, capacities exact, one short, one long), random strings
++of every length, every one-byte message, all 256 substitutions at each
++position of nine encodings, insertion of whitespace, padding and foreign
++alphabet bytes at each position, truncations, doubled strings, padding
++corruptions and 4,096 random strings. Python's validating decoder accepts
++nonzero unused bits and both alphabets, so the oracle is "decode, then
++re-encode and compare". Per profile: 6,800 to 6,900 valid decodes, about
++21,200 invalid strings, 600 undersized decode buffers, 1,460 encodes and
++600 undersized encode buffers; 94,491 calls in all.
++
++## Probe consumer
++
++`libraries/base64/target/probe/` is a 0.2 root (`makoto = "0.2.0"`,
++`makoto-linear/4`, strict `[verification]`, `io` and `rand`) that depends
++on all eleven libraries of this lane by path and calls their main
++functions. It is scratch (under `target/`) and is not committed.
++
++```sh
++K=/Users/takemiyamakoto/soramitsudev/makoto/target/head-d5d61bd/kamotsu
++$K --package base64/target/probe check
++$K --package base64/target/probe build && base64/target/probe/target/debug/probe
++$K --package base64/target/probe run --world base64/target/probe/world.json
++```
++
++`world.json` supplies 64 random bytes for the interpreter. The 0.2 root
++re-proves every dependency under makoto-linear/4, which does not assume
++the 2^26 slice-length bound of makoto-linear/3. It found one overflow in
++`memchr` and one vacuous refusal proof in `percent_encoding`, both fixed
++(see their NOTES). The four conformance clients (base64, hex, itoa,
++percent_encoding) are 0.2 roots too.
++
++```toml
++[package]
++name = "probe"
++version = "0.1.0"
++edition = "2027"
++
++[toolchain]
++makoto = "0.2.0"
++proof_profile = "makoto-linear/4"
++
++[verification]
++memory_safety = "required"
++arithmetic_safety = "required"
++functional_correctness = "required"
++concurrency_safety = "required"
++verified_dependencies = true
++verified_codegen = false
++allow_unproven_assumptions = false
++
++[dependencies]
++arrayvec = { path = "../../../arrayvec" }
++base64 = { path = "../.." }
++byteorder = { path = "../../../byteorder" }
++bytes = { path = "../../../bytes" }
++getrandom = { path = "../../../getrandom" }
++hex = { path = "../../../hex" }
++itoa = { path = "../../../itoa" }
++memchr = { path = "../../../memchr" }
++percent_encoding = { path = "../../../percent_encoding" }
++subtle = { path = "../../../subtle" }
++zeroize = { path = "../../../zeroize" }
++
++[capabilities]
++io = true
++rand = true
++```
++
++```makoto
++// A 0.2 root that links all eleven encoding and utility libraries as path
++// dependencies and calls their main functions. Exit status 0 and the line
++// "0" mean every call returned the expected value.
++use base64::Profile;
++use byteorder::Endian;
++use hex::LetterCase;
++
++fn main() -> u8
++    uses io, rand
++{
++    let mut failures: u64 = 0;
++
++    let mut text = [0u8; 8];
++    let encoded = base64::encode(b"foo", &mut text, Profile::UrlSafeNoPad);
++    let mut raw = [0u8; 4];
++    let decoded = base64::decode(b"Zm9v", &mut raw, Profile::Standard);
++    let exact = base64::decoded_len(b"Zm8", Profile::StandardNoPad);
++    if encoded != Some(4usize) || decoded != Some(3usize) || exact != Some(2usize) { failures += 1; }
++
++    let mut hexed = [0u8; 6];
++    let hex_ok = hex::encode(b"foo", &mut hexed, LetterCase::Lower);
++    let mut unhexed = [0u8; 2];
++    let hex_error = hex::decode(b"0aF9", &mut unhexed);
++    if !hex_ok || hex_error != None { failures += 1; }
++
++    let same = subtle::reveal(subtle::equal(b"ab", b"ab"));
++    let picked = subtle::select_byte(1, 2, subtle::byte_equal(7, 7));
++    if !same || picked != 2 { failures += 1; }
++
++    let mut secret = [7u8; 4];
++    let wiped = zeroize::bytes(&mut secret);
++    if wiped != 0 || secret[0] != 0 || secret[3] != 0 { failures += 1; }
++
++    let mut seed = [0u8; 16];
++    let status = getrandom::fill(&mut seed);
++    if status != 0 { failures += 1; }
++    let word: Result<u64, i64> = getrandom::random_u64();
++    match word {
++        Ok(_) => {}
++        Err(_) => { failures += 1; }
++    }
++
++    let mut digits = [0u8; 20];
++    let end = itoa::format_i64(&mut digits, 0, -1234);
++    if end != Some(5usize) { failures += 1; }
++
++    let set = percent_encoding::non_alphanumeric();
++    let mut escaped = [0u8; 9];
++    let escaped_size = percent_encoding::encode(b"a b", set, &mut escaped);
++    let mut plain = [0u8; 3];
++    let plain_size = percent_encoding::decode(b"a%20b", &mut plain);
++    if escaped_size != Some(5usize) || plain_size != Some(3usize) { failures += 1; }
++
++    let at = memchr::memchr(98, b"abc");
++    let mut scratch = [0usize; 2];
++    let found = memchr::find(b"abcabc", b"ca", &mut scratch);
++    if at != Some(1usize) || found != Some(2usize) { failures += 1; }
++
++    let pair = [1u8, 2];
++    let value = byteorder::read_uint(&pair, 0, 2, 2, Endian::Big);
++    if value != Some(258u64) { failures += 1; }
++
++    let mut storage = [0u8; 8];
++    let mut buf = bytes::empty();
++    let put = bytes::put_uint(&mut buf, &mut storage, 2, Endian::Little, 513);
++    let got = bytes::try_get_uint(&mut buf, &storage, 2, Endian::Little);
++    if !put || got != Some(513u64) { failures += 1; }
++
++    let mut cells = [0u8; 4];
++    let mut vector = arrayvec::new(4);
++    let pushed = arrayvec::try_push(&mut vector, &mut cells, 9);
++    let popped = arrayvec::pop(&mut vector, &cells);
++    if !pushed || popped != Some(9u8) { failures += 1; }
++
++    print_uint(failures);
++    println();
++    if failures == 0 { 0 } else { 1 }
++}
++```
++
++## Missing compared with Rust base64 0.22
++
++Engines with custom alphabets or lenient padding, streaming
++encoders/decoders, `Vec`/`String` helpers (callers supply buffers), and the
++indifferent-padding decode mode (no middleware use).
+diff --git a/conformance/python_client/src/main.mkt b/conformance/python_client/src/main.mkt
+new file mode 100644
+index 0000000..284838a
+--- /dev/null
++++ b/conformance/python_client/src/main.mkt
+@@ -0,0 +1,81 @@
++// Reads requests on standard input and writes each result and the whole
++// destination window, so that the runner can compare every byte.
++use base64::Profile;
++
++fn byte() -> u8
++    uses io
++{
++    match read_byte() { Some(v) => v, None => 0 }
++}
++
++fn word() -> usize
++    uses io
++{
++    let a = byte();
++    let b = byte();
++    (a as usize) + (b as usize) * 256
++}
++
++fn emit(value: Option<usize>)
++    uses io
++{
++    match value {
++        Some(n) => { print_uint(n as u64); },
++        None => { print_str("-"); },
++    }
++    println();
++}
++
++// Request: operation (0 encode, 1 decode), profile, input length, output
++// capacity, input bytes. Response: the length query, the call result, then
++// the output slice with one guard byte on each side.
++fn probe()
++    uses io
++{
++    let kind = byte();
++    let which = byte();
++    let n = word();
++    let cap = word();
++    if n > 1024 || cap > 1024 { return; }
++    let mut input = [0u8; 1024];
++    let mut out = [181u8; 1026];
++    let mut i: usize = 0;
++    while i < n
++        invariant i <= n
++        decreases n - i
++    {
++        input[i] = byte();
++        i += 1;
++    }
++    let profile = if which == 0 {
++        Profile::Standard
++    } else if which == 1 {
++        Profile::UrlSafeNoPad
++    } else {
++        Profile::StandardNoPad
++    };
++    if kind == 0 {
++        emit(base64::encoded_len(n, profile));
++        let r = base64::encode(&input[0..n], &mut out[1..cap + 1], profile);
++        emit(r);
++    } else {
++        emit(base64::decoded_len(&input[0..n], profile));
++        let r = base64::decode(&input[0..n], &mut out[1..cap + 1], profile);
++        emit(r);
++    }
++    print_bytes(&out[0..cap + 2]);
++}
++
++fn main()
++    uses io
++{
++    let n = word();
++    let mut i: usize = 0;
++    while i < n
++        invariant i <= n
++        decreases n - i
++    {
++        probe();
++        i += 1;
++    }
++}
+diff --git a/conformance/python_compare.py b/conformance/python_compare.py
+new file mode 100644
+index 0000000..39fb332
+--- /dev/null
++++ b/conformance/python_compare.py
+@@ -0,0 +1,167 @@
++"""Compare the Makoto base64 library with Python 3.12's base64 module.
++
++Builds the checked native client under python_client/ in a temporary directory and
++feeds it every input length from 0 to 300, every one-byte message, all 256
++substitutions at each position of short encodings, whitespace, padding and
++alphabet corruptions, truncations and random bytes, in all three profiles.
++"""
++
++import argparse
++import base64
++import binascii
++from collections import Counter
++from itertools import islice
++import os
++from pathlib import Path
++import random
++import shutil
++import struct
++import subprocess
++import sys
++import tempfile
++
++HERE = Path(__file__).resolve().parent
++LIBRARY = HERE.parent
++DEFAULT_KAMOTSU = LIBRARY.parents[1] / "target/head-d5d61bd/kamotsu"
++GUARD = 181
++PROFILES = ("standard", "url_safe_no_pad", "standard_no_pad")
++
++
++def encode(raw, profile):
++    if profile == "standard":
++        return base64.b64encode(raw)
++    if profile == "url_safe_no_pad":
++        return base64.urlsafe_b64encode(raw).rstrip(b"=")
++    return base64.b64encode(raw).rstrip(b"=")
++
++
++def decode(text, profile):
++    """Rust base64 0.22 strict decoding: Python's decoder, then a re-encode.
++
++    Python's validating decoder still accepts nonzero unused bits and, with
++    altchars, both alphabets. A string is canonical only if re-encoding the
++    decoded bytes gives it back exactly.
++    """
++    padded = text if profile == "standard" else text + b"=" * (-len(text) % 4)
++    altchars = b"-_" if profile == "url_safe_no_pad" else None
++    try:
++        raw = base64.b64decode(padded, altchars=altchars, validate=True)
++    except (binascii.Error, ValueError):
++        return None
++    return raw if encode(raw, profile) == text else None
++
++
++def cases(profile, rng):
++    """Yield (operation, data, capacity)."""
++    for n in range(301):
++        for seed in range(2):
++            raw = rng.randbytes(n)
++            text = encode(raw, profile)
++            for cap in sorted({len(text) - 1, len(text), len(text) + 1}):
++                if cap >= 0:
++                    yield "encode", raw, cap
++            for cap in sorted({n - 1, n, n + 1, 1024}):
++                if cap >= 0:
++                    yield "decode", text, cap
++            yield "decode", rng.randbytes(n), 1024
++    for b in range(256):
++        yield "encode", bytes([b]), 4
++        yield "decode", encode(bytes([b]), profile), 2
++    for raw in (b"", b"f", b"fo", b"foo", b"foob", b"fooba", b"foobar", rng.randbytes(16), rng.randbytes(17)):
++        text = encode(raw, profile)
++        for i in range(len(text)):
++            for b in range(256):
++                yield "decode", text[:i] + bytes([b]) + text[i + 1:], 32
++        for i in range(len(text) + 1):
++            yield "decode", text[:i], 32
++            for token in (b" ", b"\n", b"\r\n", b"\t", b"=", b"==", b"\0", b"\xff", b"+", b"/", b"-", b"_", b".", b"A"):
++                yield "decode", text[:i] + token + text[i:], 32
++        yield "decode", text + text, 64
++        yield "decode", text + b"=", 32
++        yield "decode", text + b"==", 32
++        yield "decode", text.rstrip(b"="), 32
++    for n in range(32):
++        for token in (b"=", b"==", b"===", b"====", b"A=", b"AA=", b"AAA=", b"A==", b"AB==", b"AC==", b"ABC=", b"ABD="):
++            yield "decode", b"A" * n + token, 1024
++            yield "decode", b"A" * n + token + b"AAAA", 1024
++    for _ in range(4096):
++        yield "decode", rng.randbytes(rng.randrange(301)), rng.randrange(401)
++
++
++def build(kamotsu, work):
++    package = work / "client"
++    shutil.copytree(HERE / "python_client" / "src", package / "src")
++    dependency = os.path.relpath(LIBRARY, package)
++    (package / "Kamotsu.toml").write_text(f'''[package]
++name = "base64_conformance"
++version = "0.1.0"
++edition = "2027"
++
++[toolchain]
++makoto = "0.2.0"
++proof_profile = "makoto-linear/4"
++
++[dependencies]
++base64 = {{ path = "{dependency}" }}
++
++[capabilities]
++io = true
++''')
++    env = dict(os.environ, ELAN_HOME=str(work / "absent"))
++    subprocess.run([kamotsu, "--package", package, "build"], env=env, check=True)
++    return package / "target/debug/base64_conformance"
++
++
++def run(binary, batch):
++    records = [struct.pack("<BBHH", op == "decode", PROFILES.index(profile), len(data), cap) + data
++               for profile, op, data, cap in batch]
++    request = struct.pack("<H", len(batch)) + b"".join(records)
++    return subprocess.run([binary], input=request, stdout=subprocess.PIPE, check=True).stdout
++
++
++def expected_response(profile, op, data, cap):
++    window = bytearray([GUARD]) * (cap + 2)
++    if op == "encode":
++        result = encode(data, profile)
++        size = b"%d\n" % len(result)
++    else:
++        result = decode(data, profile)
++        size = b"-\n" if result is None else b"%d\n" % len(result)
++    if result is None or len(result) > cap:
++        kind = "invalid" if result is None else "undersized"
++        return kind, size + b"-\n" + bytes(window)
++    window[1:1 + len(result)] = result
++    return "ok", size + b"%d\n" % len(result) + bytes(window)
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--kamotsu", type=Path, default=DEFAULT_KAMOTSU)
++    parser.add_argument("--binary", type=Path, help="reuse a client built earlier")
++    args = parser.parse_args()
++    rng = random.Random(0xB64)
++    counts = Counter()
++    with tempfile.TemporaryDirectory(prefix="makoto-base64-") as temporary:
++        binary = args.binary or build(args.kamotsu.resolve(), Path(temporary).resolve())
++        everything = ((profile, *case) for profile in PROFILES for case in cases(profile, rng))
++        while batch := list(islice(everything, 4096)):
++            output = run(binary, batch)
++            offset = 0
++            for profile, op, data, cap in batch:
++                kind, expected = expected_response(profile, op, data, cap)
++                actual = output[offset:offset + len(expected)]
++                if actual != expected:
++                    raise SystemExit(f"MISMATCH {profile} {op} cap={cap} input={data.hex()}\n"
++                                     f"expected {expected[:80]!r}\nactual   {actual[:80]!r}")
++                offset += len(expected)
++                counts[(profile, op, kind)] += 1
++            if offset != len(output):
++                raise SystemExit("unexpected trailing output from the client")
++    total = sum(counts.values())
++    for key in sorted(counts):
++        print(" ".join(key), counts[key])
++    print(f"base64: {total} calls agreed with Python {sys.version.split()[0]}, 0 mismatches")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/src/base64.mkt b/src/base64.mkt
+index 609af08..232ec4c 100644
+--- a/src/base64.mkt
++++ b/src/base64.mkt
+@@ -14,32 +14,20 @@ pub fn encoded_len(size: usize, profile: Profile) -> Option<usize> {
+     Some(groups * 4 + tail)
+ }
+ 
+-fn sextet(c: u8, profile: Profile) -> u8 {
++fn sextet(c: u8, profile: Profile) -> u8
++    ensures result == code(c, profile)
++{
+     if 65 <= c && c <= 90 {
+-        return c - 65;
+-    }
+-    if 97 <= c && c <= 122 {
+-        return c - 71;
+-    }
+-    if 48 <= c && c <= 57 {
+-        return c + 4;
+-    }
+-    if profile == Profile::Standard {
+-        if c == 43 {
+-            return 62;
+-        }
+-        if c == 47 {
+-            return 63;
+-        }
++        c - 65
++    } else if 97 <= c && c <= 122 {
++        c - 71
++    } else if 48 <= c && c <= 57 {
++        c + 4
++    } else if profile != Profile::UrlSafeNoPad {
++        if c == 43 { 62 } else if c == 47 { 63 } else { 64 }
+     } else {
+-        if c == 45 {
+-            return 62;
+-        }
+-        if c == 95 {
+-            return 63;
+-        }
++        if c == 45 { 62 } else if c == 95 { 63 } else { 64 }
+     }
+-    64
+ }
+ 
+ pub fn encode(input: &[u8], output: &mut [u8], profile: Profile) -> Option<usize> {
+@@ -52,59 +40,120 @@ pub fn encode(input: &[u8], output: &mut [u8], profile: Profile) -> Option<usize
+     if size > output.len() {
+         return None;
+     }
+-    let digits = if profile == Profile::Standard {
++    let digits = if profile != Profile::UrlSafeNoPad {
+         b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+     } else {
+         b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+     };
+-    let mut i: usize = 0;
+-    let mut j: usize = 0;
+-    while input.len() - i >= 3
+-        invariant i <= input.len() && j <= size
+-        decreases input.len() - i
++    let mut k: usize = 0;
++    while k < size
++        invariant k <= size
++        invariant forall |i in 0..k| output[i] == encoded_byte(input, profile, i)
++        invariant forall |i in size..output.len()| output[i] == old(output)[i]
++        decreases size - k
+     {
+-        let a = input[i];
+-        let b = input[i + 1];
+-        let c = input[i + 2];
+-        output[j] = digits[(a >> 2) as usize];
+-        output[j + 1] = digits[(((a & 3) << 4) | (b >> 4)) as usize];
+-        output[j + 2] = digits[(((b & 15) << 2) | (c >> 6)) as usize];
+-        output[j + 3] = digits[(c & 63) as usize];
+-        i += 3;
+-        j += 4;
++        output[k] = encode_digit(&input, profile, &digits, k);
++        k += 1;
+     }
+-    let rest = input.len() - i;
+-    if rest > 0 {
+-        let a = input[i];
+-        let b: u8 = if rest == 2 { input[i + 1] } else { 0 };
+-        output[j] = digits[(a >> 2) as usize];
+-        output[j + 1] = digits[(((a & 3) << 4) | (b >> 4)) as usize];
+-        if rest == 2 {
+-            output[j + 2] = digits[((b & 15) << 2) as usize];
+-        }
+-        if profile == Profile::Standard {
+-            if rest == 1 {
+-                output[j + 2] = 61;
+-            }
+-            output[j + 3] = 61;
++    Some(size)
++}
++
++fn encode_digit(input: &[u8], profile: Profile, digits: &[u8; 64], k: usize) -> u8
++    requires digits == alphabet(profile)
++    ensures result == encoded_byte(input, profile, k as int)
++{
++    let i = (k / 4) * 3;
++    let pos = k % 4;
++    let a = if i < input.len() { input[i] } else { 0u8 };
++    let b = if i + 1 < input.len() { input[i + 1] } else { 0u8 };
++    let c = if i + 2 < input.len() { input[i + 2] } else { 0u8 };
++    if pos == 0 {
++        digits[(a >> 2) as usize]
++    } else if pos == 1 {
++        digits[(((a & 3) << 4) | (b >> 4)) as usize]
++    } else if pos == 2 {
++        if i + 1 >= input.len() { 61u8 } else { digits[(((b & 15) << 2) | (c >> 6)) as usize] }
++    } else {
++        if i + 2 >= input.len() { 61u8 } else { digits[(c & 63) as usize] }
++    }
++}
++
++fn symbols_in(input: &[u8], profile: Profile) -> usize
++    ensures result == symbol_count(input, profile)
++    ensures result <= input.len()
++{
++    let n = input.len();
++    if profile == Profile::Standard && n > 0 && input[n - 1] == 61 {
++        if n > 1 && input[n - 2] == 61 { n - 2 } else { n - 1 }
++    } else {
++        n
++    }
++}
++
++fn valid_code(value: u8, tail: usize, last: bool) -> bool
++    ensures result == admissible(value, tail as int, last)
++{
++    value < 64 && !(last && ((tail == 2 && (value & 15) != 0) || (tail == 3 && (value & 3) != 0)))
++}
++
++fn valid_symbols(input: &[u8], profile: Profile, symbols: usize) -> bool
++    requires symbols <= input.len()
++    ensures result == valid_suffix(input, profile, symbols as int, symbols as int)
++{
++    let tail = symbols % 4;
++    let mut n = symbols;
++    while n > 0
++        invariant n <= symbols
++        invariant valid_suffix(input, profile, symbols as int, symbols as int)
++            == valid_suffix(input, profile, symbols as int, n as int)
++        decreases n
++    {
++        let value = sextet(input[symbols - n], profile);
++        let last = n == 1;
++        if !valid_code(value, tail, last) {
++            return false;
+         }
++        n -= 1;
++    }
++    true
++}
++
++fn decode_digit(input: &[u8], profile: Profile, k: usize) -> u8
++    requires k + k / 3 + 1 < input.len()
++    ensures result == decoded_byte(input, profile, k as int)
++{
++    let i = k + k / 3;
++    let a = sextet(input[i], profile);
++    let b = sextet(input[i + 1], profile);
++    if k % 3 == 0 {
++        ((a & 63) << 2) | (b >> 4)
++    } else if k % 3 == 1 {
++        ((a & 15) << 4) | (b >> 2)
++    } else {
++        ((a & 3) << 6) | b
+     }
+-    Some(size)
++}
++
++pub fn decoded_len(input: &[u8], profile: Profile) -> Option<usize> {
++    if profile == Profile::Standard && input.len() % 4 != 0 {
++        return None;
++    }
++    let symbols = symbols_in(&input, profile);
++    let tail = symbols % 4;
++    if tail == 1 {
++        return None;
++    }
++    if !valid_symbols(&input, profile, symbols) {
++        return None;
++    }
++    Some((symbols / 4) * 3 + (if tail == 0 { 0 } else { tail - 1 }))
+ }
+ 
+ pub fn decode(input: &[u8], output: &mut [u8], profile: Profile) -> Option<usize> {
+-    let mut symbols = input.len();
+-    if profile == Profile::Standard {
+-        if symbols % 4 != 0 {
+-            return None;
+-        }
+-        if symbols > 0 && input[symbols - 1] == 61 {
+-            symbols -= 1;
+-            if input[symbols - 1] == 61 {
+-                symbols -= 1;
+-            }
+-        }
++    if profile == Profile::Standard && input.len() % 4 != 0 {
++        return None;
+     }
++    let symbols = symbols_in(&input, profile);
+     let tail = symbols % 4;
+     if tail == 1 {
+         return None;
+@@ -113,48 +162,30 @@ pub fn decode(input: &[u8], output: &mut [u8], profile: Profile) -> Option<usize
+     if size > output.len() {
+         return None;
+     }
+-    let mut i: usize = 0;
+-    while i < symbols
+-        invariant i <= symbols
+-        decreases symbols - i
+-    {
+-        let value = sextet(input[i], profile);
+-        if value >= 64 {
+-            return None;
+-        }
+-        if i == symbols - 1
+-            && ((tail == 2 && (value & 15) != 0) || (tail == 3 && (value & 3) != 0)) {
+-            return None;
+-        }
+-        i += 1;
++    if !valid_symbols(&input, profile, symbols) {
++        return None;
+     }
+-    i = 0;
+-    let mut j: usize = 0;
+-    while i < symbols
+-        invariant i <= symbols && j <= size
+-        decreases symbols - i
++    let mut k: usize = 0;
++    while k < size
++        invariant k <= size
++        invariant forall |i in 0..k| output[i] == decoded_byte(input, profile, i)
++        invariant forall |i in size..output.len()| output[i] == old(output)[i]
++        decreases size - k
+     {
+-        let remain = symbols - i;
+-        let a = sextet(input[i], profile);
+-        let b = sextet(input[i + 1], profile);
+-        output[j] = ((a & 63) << 2) | (b >> 4);
+-        if remain == 2 {
+-            return Some(size);
+-        }
+-        let c = sextet(input[i + 2], profile);
+-        output[j + 1] = ((b & 15) << 4) | (c >> 2);
+-        if remain == 3 {
+-            return Some(size);
+-        }
+-        let d = sextet(input[i + 3], profile);
+-        output[j + 2] = ((c & 3) << 6) | d;
+-        i += 4;
+-        j += 3;
++        output[k] = decode_digit(&input, profile, k);
++        k += 1;
+     }
+     Some(size)
+ }
+ 
+-fn check_vector(raw: &[u8], text: &[u8], profile: Profile) {
++fn check_vector(raw: &[u8], text: &[u8], profile: Profile)
++    requires raw.len() <= 12 && text.len() <= 12
++    requires valid(text, profile)
++    requires encoded_size(raw.len(), profile) == text.len()
++    requires decoded_size(text, profile) == raw.len()
++    requires forall |k in 0..text.len()| text[k] == encoded_byte(raw, profile, k)
++    requires forall |k in 0..raw.len()| raw[k] == decoded_byte(text, profile, k)
++{
+     let mut encoded = [255u8; 12];
+     let mut decoded = [255u8; 12];
+     let count = encode(&raw, &mut encoded, profile);
+@@ -210,9 +241,17 @@ fn rfc4648_and_url_alphabet() {
+     check_vector(&symbols, &url, Profile::UrlSafeNoPad);
+     check_vector(&fo, &unpadded, Profile::UrlSafeNoPad);
+     check_vector(&empty, &empty_text, Profile::UrlSafeNoPad);
++    let unpadded_standard = b"+///+w";
++    let fo_standard = b"Zm8";
++    check_vector(&symbols, &unpadded_standard, Profile::StandardNoPad);
++    check_vector(&fo, &fo_standard, Profile::StandardNoPad);
++    check_vector(&foobar, &foobar_text, Profile::StandardNoPad);
++    check_vector(&empty, &empty_text, Profile::StandardNoPad);
+ }
+ 
+-fn require_refusal(text: &[u8], profile: Profile) {
++fn require_refusal(text: &[u8], profile: Profile)
++    requires !valid(text, profile)
++{
+     let mut out = [163u8; 12];
+     let decoded = decode(&text, &mut out, profile);
+     assert decoded == None && out == [163u8; 12];
+@@ -248,6 +287,24 @@ fn rejects_invalid_alphabets_padding_and_bits() {
+     require_refusal(&two_unpadded, Profile::UrlSafeNoPad);
+     let three_unpadded = b"Zm9";
+     require_refusal(&three_unpadded, Profile::UrlSafeNoPad);
++    require_refusal(&url_padding, Profile::StandardNoPad);
++    require_refusal(&three_unpadded, Profile::StandardNoPad);
++    let url_symbol = b"-w";
++    require_refusal(&url_symbol, Profile::StandardNoPad);
++    let newline = b"Zm9v\n";
++    require_refusal(&newline, Profile::StandardNoPad);
++}
++
++#[test]
++fn decoded_lengths_are_exact() {
++    let text = b"Zm9vYg==";
++    let url = b"-___-w";
++    let bad_bits = b"Zh==";
++    let a = decoded_len(&text, Profile::Standard);
++    let b = decoded_len(&url, Profile::UrlSafeNoPad);
++    let c = decoded_len(&bad_bits, Profile::Standard);
++    let d = decoded_len(&text, Profile::UrlSafeNoPad);
++    assert a == Some(4usize) && b == Some(4usize) && c == None && d == None;
+ }
+ 
+ #[test]
+diff --git a/src/base64.spec.mkt b/src/base64.spec.mkt
+index 137e27a..67debcb 100644
+--- a/src/base64.spec.mkt
++++ b/src/base64.spec.mkt
+@@ -1,35 +1,157 @@
+-/// RFC 4648 alphabets and padding policies used by Iroha.
++/// RFC 4648 alphabets and padding policies. Decoding is strict in every
++/// profile: no whitespace or other bytes outside the alphabet, zero unused
++/// trailing bits, and padding exactly where the profile requires it, so each
++/// accepted string is the canonical encoding of its bytes.
+ pub enum Profile {
++    /// `+/` alphabet, padded to a multiple of four. Rust base64 0.22
++    /// `general_purpose::STANDARD`, whose decoder requires canonical padding.
+     Standard,
++    /// `-_` alphabet without padding, as JWT, WebAuthn and DPoP use it. Rust
++    /// base64 0.22 `general_purpose::URL_SAFE_NO_PAD`, which refuses padding.
+     UrlSafeNoPad,
++    /// `+/` alphabet without padding. Rust base64 0.22
++    /// `general_purpose::STANDARD_NO_PAD`, which refuses padding.
++    StandardNoPad,
++}
++
++pub spec fn encoded_size(size: int, profile: Profile) -> int {
++    4 * (size / 3) + (if size % 3 == 0 { 0 } else if profile == Profile::Standard { 4 } else { size % 3 + 1 })
++}
++
++spec fn alphabet(profile: Profile) -> [u8; 64] {
++    if profile != Profile::UrlSafeNoPad {
++        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
++    } else {
++        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
++    }
++}
++
++pub spec fn encoded_byte(input: Seq<u8>, profile: Profile, k: int) -> u8
++    requires k >= 0
++{
++    let digits = alphabet(profile);
++    let i = (k / 4) * 3;
++    let pos = k % 4;
++    let a = if i < input.len() { input[i] } else { 0u8 };
++    let b = if i + 1 < input.len() { input[i + 1] } else { 0u8 };
++    let c = if i + 2 < input.len() { input[i + 2] } else { 0u8 };
++    if pos == 0 {
++        digits[(a >> 2) as int]
++    } else if pos == 1 {
++        digits[(((a & 3) << 4) | (b >> 4)) as int]
++    } else if pos == 2 {
++        if i + 1 >= input.len() { 61u8 } else { digits[(((b & 15) << 2) | (c >> 6)) as int] }
++    } else {
++        if i + 2 >= input.len() { 61u8 } else { digits[(c & 63) as int] }
++    }
+ }
+ 
+ /// Exact encoded length, or None if the size would overflow usize.
+ pub fn encoded_len(size: usize, profile: Profile) -> Option<usize>
+     ensures match result {
+-        Some(n) => n
+-            == 4 * (size / 3)
+-                + (if size % 3 == 0 {
+-                    0
+-                } else if profile == Profile::Standard {
+-                    4
+-                } else {
+-                    size % 3 + 1
+-                }),
+-        None => true,
++        Some(n) => n == encoded_size(size as int, profile),
++        None => encoded_size(size as int, profile) > usize::MAX,
+     };
+ 
+ /// Write the canonical encoding to the beginning of output, returning the number written.
+ pub fn encode(input: &[u8], output: &mut [u8], profile: Profile) -> Option<usize>
+     ensures match result {
+-        Some(n) => n <= output.len() && forall |i in n..output.len()| output[i] == old(output)[i],
+-        None => output == old(output),
++        Some(n) => n == encoded_size(input.len(), profile) && n <= output.len(),
++        None => output == old(output) && encoded_size(input.len(), profile) > output.len(),
++    }
++    ensures forall |i in 0..output.len()| (match result { Some(n) => i >= n, None => false }) ==> output[i] == old(output)[i]
++    ensures forall |i in 0..output.len()| (match result { Some(n) => i < n, None => false }) ==> output[i] == encoded_byte(input, profile, i);
++
++spec fn code(c: u8, profile: Profile) -> u8 {
++    if 65 <= c && c <= 90 {
++        (c - 65) as u8
++    } else if 97 <= c && c <= 122 {
++        (c - 71) as u8
++    } else if 48 <= c && c <= 57 {
++        (c + 4) as u8
++    } else if profile != Profile::UrlSafeNoPad {
++        if c == 43 { 62 } else if c == 47 { 63 } else { 64 }
++    } else {
++        if c == 45 { 62 } else if c == 95 { 63 } else { 64 }
++    }
++}
++
++spec fn symbol_count(input: Seq<u8>, profile: Profile) -> int {
++    let n = input.len();
++    if profile == Profile::Standard && n > 0 && input[n - 1] == 61 {
++        if n > 1 && input[n - 2] == 61 { n - 2 } else { n - 1 }
++    } else {
++        n
++    }
++}
++
++spec fn admissible(value: u8, tail: int, last: bool) -> bool {
++    value < 64 && !(last && ((tail == 2 && (value & 15) != 0) || (tail == 3 && (value & 3) != 0)))
++}
++
++spec fn valid_suffix(input: Seq<u8>, profile: Profile, symbols: int, n: int) -> bool
++    requires 0 <= n <= symbols <= input.len()
++    decreases n
++{
++    n == 0 || (admissible(code(input[symbols - n], profile), symbols % 4, n == 1)
++        && valid_suffix(input, profile, symbols, n - 1))
++}
++
++pub spec fn valid(input: Seq<u8>, profile: Profile) -> bool {
++    let symbols = symbol_count(input, profile);
++    (profile != Profile::Standard || input.len() % 4 == 0)
++        && symbols % 4 != 1
++        && valid_suffix(input, profile, symbols, symbols)
++}
++
++pub spec fn decoded_size(input: Seq<u8>, profile: Profile) -> int {
++    let symbols = symbol_count(input, profile);
++    let tail = symbols % 4;
++    (symbols / 4) * 3 + (if tail == 0 { 0 } else { tail - 1 })
++}
++
++pub spec fn decoded_byte(input: Seq<u8>, profile: Profile, k: int) -> u8
++    requires 0 <= k
++{
++    let i = k + k / 3;
++    if i + 1 >= input.len() {
++        0u8
++    } else {
++        let a = code(input[i], profile);
++        let b = code(input[i + 1], profile);
++        if k % 3 == 0 {
++            ((a & 63) << 2) | (b >> 4)
++        } else if k % 3 == 1 {
++            ((a & 15) << 4) | (b >> 2)
++        } else {
++            ((a & 3) << 6) | b
++        }
++    }
++}
++
++/// The exact number of bytes that decode writes for a complete canonical
++/// string, or None when decode refuses the string at every capacity.
++pub fn decoded_len(input: &[u8], profile: Profile) -> Option<usize>
++    ensures match result {
++        Some(n) => valid(input, profile) && n == decoded_size(input, profile),
++        None => !valid(input, profile),
+     };
+ 
+ /// Decode one complete canonical string. Invalid bytes, padding, unused tail bits
+ /// or insufficient capacity leave all of output intact.
+ pub fn decode(input: &[u8], output: &mut [u8], profile: Profile) -> Option<usize>
+     ensures match result {
+-        Some(n) => n <= output.len() && forall |i in n..output.len()| output[i] == old(output)[i],
+-        None => output == old(output),
+-    };
++        Some(n) => valid(input, profile) && n == decoded_size(input, profile) && n <= output.len(),
++        None => output == old(output) && (!valid(input, profile) || decoded_size(input, profile) > output.len()),
++    }
++    ensures forall |i in 0..output.len()| (match result { Some(n) => i >= n, None => false }) ==> output[i] == old(output)[i]
++    ensures forall |i in 0..output.len()| (match result { Some(n) => i < n, None => false }) ==> output[i] == decoded_byte(input, profile, i);
++
++example encoded_len(1, Profile::Standard) == Some(4usize);
++example encoded_len(1, Profile::UrlSafeNoPad) != Some(4usize);
++example encode(b"f", [0u8; 5] => [90u8, 103, 61, 61, 0], Profile::Standard) == Some(4usize);
++example encode(b"f", [0u8; 5] => [90u8, 103, 61, 61, 1], Profile::Standard) != Some(4usize);
++example decode(b"Zg==", [0u8; 2] => [102u8, 0], Profile::Standard) == Some(1usize);
++example decode(b"Zg==", [0u8; 2] => [102u8, 1], Profile::Standard) != Some(1usize);
++example decoded_len(b"Zg==", Profile::Standard) == Some(1usize);
++example decoded_len(b"Zh==", Profile::Standard) != Some(1usize);

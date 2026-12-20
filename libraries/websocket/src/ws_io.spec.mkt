@@ -1,0 +1,366 @@
+// WebSocket connections over tokio streams (plain TCP or TLS).
+//
+// The transport is the linear `Io`; the connection state is the Copy value
+// `ws_conn::Conn`; the caller owns the four buffers ws_conn describes (`inb`, `msg`,
+// `ctl`, `wbuf`). Every call takes an absolute deadline (`deadline::NEVER` for none),
+// applied to each read and write it makes. One blocking operation runs on a stream at
+// a time (the host refuses a second with -EBUSY), so reading and writing alternate:
+// `read_event` writes the pong or the close echo it owes between reads.
+//
+// Every frame written goes through `ws_conn::encode`, so through `ws_proto::tx_frame`:
+// the send-side properties of ws_proto hold for the bytes on the wire. Server frames
+// are unmasked; client frames are masked with a fresh key from the OS per frame.
+//
+// Server side: `server_handshake` reads and judges the request head itself;
+// `server_accept` starts from a head somebody else parsed (the actix_web lane's
+// request loop), so the two meet with a thin adapter. Client side: `client_handshake`.
+
+use socket::TcpStream;
+use socket::TlsStream;
+use socket::NetError;
+use ws_proto::Proto;
+use ws_proto::proto_ok;
+use ws_proto::OPEN;
+use ws_proto::CLOSE_SENT;
+use ws_proto::CLOSE_RECEIVED;
+use ws_proto::CLOSED;
+use ws_proto::SEND_OK;
+use ws_frame::known_opcode;
+use ws_frame::OP_PONG;
+use ws_frame::OP_CLOSE;
+use ws_conn::Conn;
+use ws_conn::conn_ok;
+use ws_conn::open;
+use ws_conn::next_frame;
+use ws_conn::compact;
+use ws_conn::encode;
+use ws_conn::encode_close;
+use ws_conn::EV_NEED;
+use ws_conn::EV_TEXT;
+use ws_conn::EV_BINARY;
+use ws_conn::EV_FRAGMENT;
+use ws_conn::EV_CLOSE;
+use ws_conn::EV_PING;
+use ws_conn::EV_PONG;
+use ws_conn::E_BUFFER;
+use ws_handshake::check_request;
+use ws_handshake::write_accept;
+use ws_handshake::write_refusal;
+use ws_handshake::new_key;
+use ws_handshake::write_request_head;
+use ws_handshake::finish_head;
+use ws_handshake::check_response;
+use ws_handshake::HS_OK;
+use ws_handshake::C_OK;
+use ws_handshake::KEY_LEN;
+use h1_request::parse_request_head;
+use h1_response::parse_response_head;
+
+/// The transport under a WebSocket connection. `Gone` holds nothing: every operation
+/// on it fails with `E_GONE` and closing it is free.
+pub enum Io {
+    Tcp(TcpStream),
+    Tls(TlsStream),
+    Gone,
+}
+
+/// The deadline passed. Bytes received so far stay in the window.
+pub const E_TIMEOUT: i64 = -60;
+/// The peer ended the stream.
+pub const E_EOF: i64 = -61;
+/// Any other transport failure.
+pub const E_IO: i64 = -62;
+/// The transport is `Io::Gone`.
+pub const E_GONE: i64 = -63;
+/// The handshake head was malformed or did not fit in `inb`.
+pub const E_HEAD: i64 = -65;
+/// `read_event` or `close_handshake` saw 2^32 frames or reads without an event.
+pub const E_STALL: i64 = -66;
+
+/// Receive at most `out.len()` bytes (at most 2^62). Returns the count (0 at end of
+/// stream for a non-empty `out`) or `E_TIMEOUT`, `E_IO`, `E_GONE`, `E_BUFFER`.
+pub fn io_read(io: &Io, out: &mut [u8], deadline: u64) -> i64
+    uses net, time
+    ensures out.len() == old(out).len()
+    ensures result <= out.len()
+    ensures result >= 0 || result == E_TIMEOUT || result == E_IO || result == E_GONE || result == E_BUFFER
+    ensures match io { Io::Gone => result == E_GONE, Io::Tcp(_) => result != E_GONE, Io::Tls(_) => result != E_GONE };
+
+example io_read(Io::Gone, [0] => [0], 5) == E_GONE;
+example io_read(Io::Gone, [0] => [0], 5) != 1;
+
+/// Send all of `bytes`. Returns 0 or `E_TIMEOUT`, `E_EOF`, `E_IO`, `E_GONE`.
+pub fn io_write(io: &Io, bytes: &[u8], deadline: u64) -> i64
+    uses net, time
+    ensures result == 0 || result == E_TIMEOUT || result == E_EOF || result == E_IO || result == E_GONE
+    ensures match io { Io::Gone => result == E_GONE, Io::Tcp(_) => result != E_GONE, Io::Tls(_) => result != E_GONE };
+
+example io_write(Io::Gone, [1, 2], 5) == E_GONE;
+example io_write(Io::Gone, [1, 2], 5) != 0;
+
+/// Close the transport. Returns 0 or the host error.
+pub fn io_close(io: Io) -> i64
+    uses net
+    ensures -4095 <= result && result <= 0;
+
+example io_close(Io::Gone) == 0;
+example io_close(Io::Gone) != 1;
+
+/// Make the window `inb[c.start..c.end)` hold at least `need` bytes: move it to the
+/// front of `inb` when it would not fit, then read until it does. On failure `event`
+/// is the I/O error (`E_EOF` for end of stream, `E_BUFFER` when `need > inb.len()`) and
+/// the bytes received so far stay in the window. On `Io::Gone` the window is not moved.
+/// `len` and `code` are passed through unchanged.
+pub fn fill(io: &Io, inb: &mut [u8], c: Conn, need: usize, deadline: u64) -> Conn
+    uses net, time
+    requires c.start <= c.end && c.end <= inb.len()
+    ensures inb.len() == old(inb).len()
+    ensures result.start <= result.end && result.end <= inb.len() && result.p == c.p
+    ensures result.len == c.len && result.code == c.code
+    ensures result.event == 0 ==> result.end - result.start >= need
+    ensures result.event == 0 || result.event == E_TIMEOUT || result.event == E_EOF
+        || result.event == E_IO || result.event == E_GONE || result.event == E_BUFFER
+    ensures match io {
+        Io::Gone => result.start == c.start && result.end == c.end
+            && (need <= inb.len() && c.end - c.start < need ==> result.event == E_GONE),
+        Io::Tcp(_) => true,
+        Io::Tls(_) => true,
+    };
+
+example fill(Io::Gone, [7, 8] => [7, 8], Conn {
+        p: Proto { server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 9, max_frame: 9, verdict: 0 },
+        start: 0, end: 2, event: 5, len: 0, code: 0,
+    }, 1, 5)
+    == Conn {
+        p: Proto { server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 9, max_frame: 9, verdict: 0 },
+        start: 0, end: 2, event: 0, len: 0, code: 0,
+    };
+example fill(Io::Gone, [7, 8] => [7, 8], Conn {
+        p: Proto { server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 9, max_frame: 9, verdict: 0 },
+        start: 1, end: 2, event: 0, len: 0, code: 0,
+    }, 2, 5)
+    == Conn {
+        p: Proto { server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 9, max_frame: 9, verdict: 0 },
+        start: 1, end: 2, event: E_GONE, len: 0, code: 0,
+    };
+example fill(Io::Gone, [7, 8] => [7, 8], Conn {
+        p: Proto { server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 9, max_frame: 9, verdict: 0 },
+        start: 0, end: 1, event: 0, len: 0, code: 0,
+    }, 3, 5)
+    != Conn {
+        p: Proto { server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 9, max_frame: 9, verdict: 0 },
+        start: 0, end: 1, event: 0, len: 0, code: 0,
+    };
+
+/// Write one frame with `opcode`, `fin` and payload `data[s..e)` if `tx_frame` allows
+/// it; the state after it is `result.p`. `event` is 0 when the whole frame was written,
+/// the `encode` refusal when nothing was written (state unchanged), or an I/O error
+/// (the state counts the frame as sent: the connection is unusable).
+pub fn send_frame(io: &Io, c: Conn, opcode: u8, fin: bool, data: &[u8], s: usize, e: usize, wbuf: &mut [u8], deadline: u64) -> Conn
+    uses net, time, rand
+    requires proto_ok(c.p) && s <= e && e <= data.len()
+    ensures wbuf.len() == old(wbuf).len()
+    ensures proto_ok(result.p) && result.start == c.start && result.end == c.end
+        && result.len == c.len && result.code == c.code
+    ensures result.event <= 0
+    ensures result.event == 0 ==> known_opcode(opcode as int) && (opcode >= 8 ==> fin)
+    ensures result.event == 0 && opcode != OP_CLOSE ==> c.p.state == OPEN && result.p.state == OPEN
+    ensures result.event == 0 && opcode == OP_CLOSE ==> (c.p.state == OPEN || c.p.state == CLOSE_RECEIVED)
+        && result.p.state == (if c.p.state == OPEN { CLOSE_SENT } else { CLOSED })
+    ensures result.event == 0 && opcode < 8 ==> (c.p.tx_op == 0) == (opcode != 0);
+
+example send_frame(Io::Gone, Conn {
+        p: Proto { server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 9, max_frame: 9, verdict: 0 },
+        start: 0, end: 0, event: 0, len: 0, code: 0,
+    }, 1, true, b"hi", 0, 2,
+    [0u8; 16] => [129, 2, 104, 105, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 5)
+    == Conn {
+        p: Proto { server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 9, max_frame: 9, verdict: SEND_OK },
+        start: 0, end: 0, event: E_GONE, len: 0, code: 0,
+    };
+example send_frame(Io::Gone, Conn {
+        p: Proto { server: true, state: CLOSE_SENT, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 9, max_frame: 9, verdict: 0 },
+        start: 0, end: 0, event: 0, len: 0, code: 0,
+    }, 1, true, b"hi", 0, 2,
+    [0u8; 16] => [0u8; 16], 5)
+    != Conn {
+        p: Proto { server: true, state: CLOSE_SENT, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 9, max_frame: 9, verdict: SEND_OK },
+        start: 0, end: 0, event: 0, len: 0, code: 0,
+    };
+
+/// Send a close frame with `code` and `reason` (cut to 123 bytes at a character
+/// boundary). `event` as for `send_frame`.
+pub fn send_close(io: &Io, c: Conn, code: u16, reason: &[u8], wbuf: &mut [u8], deadline: u64) -> Conn
+    uses net, time, rand
+    requires proto_ok(c.p)
+    ensures wbuf.len() == old(wbuf).len()
+    ensures proto_ok(result.p) && result.start == c.start && result.end == c.end
+        && result.len == c.len && result.code == c.code
+    ensures result.event <= 0
+    ensures result.event == 0 ==> (c.p.state == OPEN || c.p.state == CLOSE_RECEIVED)
+        && result.p.state == (if c.p.state == OPEN { CLOSE_SENT } else { CLOSED });
+
+example send_close(Io::Gone, Conn {
+        p: Proto { server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 9, max_frame: 9, verdict: 0 },
+        start: 0, end: 0, event: 0, len: 0, code: 0,
+    }, 1000, b"",
+    [0u8; 16] => [136, 2, 3, 232, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 5)
+    == Conn {
+        p: Proto { server: true, state: CLOSE_SENT, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 9, max_frame: 9, verdict: SEND_OK },
+        start: 0, end: 0, event: E_GONE, len: 0, code: 0,
+    };
+example send_close(Io::Gone, Conn {
+        p: Proto { server: true, state: CLOSE_SENT, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 9, max_frame: 9, verdict: 0 },
+        start: 0, end: 0, event: 0, len: 0, code: 0,
+    }, 1000, b"",
+    [0u8; 16] => [0u8; 16], 5)
+    != Conn {
+        p: Proto { server: true, state: CLOSE_SENT, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 9, max_frame: 9, verdict: SEND_OK },
+        start: 0, end: 0, event: 0, len: 0, code: 0,
+    };
+
+/// Read until a complete data message, a control frame or an error, by `deadline`.
+/// A ping is answered with a pong (while OPEN) and the peer's first close with the
+/// echo of its payload before this returns. On a protocol error `event` is the
+/// `next_frame` error and nothing was sent: the caller sends a close with
+/// `ws_proto::error_code(event)` (the vault: 1002 "protocol error") and closes.
+/// Every error reports `len` 0 and `code` 0 (no frame length and no close code go
+/// with an error). A transport that is already gone, with no complete frame header
+/// buffered, gives `E_GONE` and leaves the connection as it was.
+pub fn read_event(io: &Io, c: Conn, inb: &mut [u8], msg: &mut [u8], ctl: &mut [u8], wbuf: &mut [u8], deadline: u64) -> Conn
+    uses net, time, rand
+    requires conn_ok(c, inb.len() as int)
+    ensures inb.len() == old(inb).len() && msg.len() == old(msg).len()
+    ensures ctl.len() == old(ctl).len() && wbuf.len() == old(wbuf).len()
+    ensures conn_ok(result, inb.len() as int)
+    ensures result.event == EV_TEXT || result.event == EV_BINARY || result.event == EV_CLOSE
+        || result.event == EV_PING || result.event == EV_PONG || result.event < 0
+    ensures (result.event == EV_TEXT || result.event == EV_BINARY) ==> result.len <= result.p.max_message
+        && result.len <= msg.len()
+    ensures (result.event == EV_CLOSE || result.event == EV_PING || result.event == EV_PONG)
+        ==> result.len <= 125 && result.len <= ctl.len()
+    ensures result.event == EV_CLOSE ==> result.p.state == CLOSED
+    ensures result.event < 0 ==> result.len == 0 && result.code == 0
+    ensures match io {
+        Io::Gone => c.end - c.start < 2 && inb.len() >= 2 ==> result.event == E_GONE
+            && result.p == c.p && result.start == c.start && result.end == c.end
+            && result.len == 0 && result.code == 0,
+        Io::Tcp(_) => true,
+        Io::Tls(_) => true,
+    };
+
+example read_event(Io::Gone, Conn {
+        p: Proto { server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 9, max_frame: 9, verdict: 0 },
+        start: 0, end: 0, event: 0, len: 0, code: 0,
+    },
+    [0u8; 23] => [0u8; 23], [0u8; 9] => [0u8; 9], [0u8; 125] => [0u8; 125], [0u8; 23] => [0u8; 23], 5)
+    == Conn {
+        p: Proto { server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 9, max_frame: 9, verdict: 0 },
+        start: 0, end: 0, event: E_GONE, len: 0, code: 0,
+    };
+example read_event(Io::Gone, Conn {
+        p: Proto { server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 9, max_frame: 9, verdict: 0 },
+        start: 0, end: 0, event: 0, len: 0, code: 0,
+    },
+    [0u8; 23] => [0u8; 23], [0u8; 9] => [0u8; 9], [0u8; 125] => [0u8; 125], [0u8; 23] => [0u8; 23], 5)
+    != Conn {
+        p: Proto { server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 9, max_frame: 9, verdict: 0 },
+        start: 0, end: 0, event: EV_FRAGMENT, len: 0, code: 0,
+    };
+
+/// The closing handshake (RFC 6455 §7.1.2): send a close with `code` and `reason` if one
+/// is still owed (OPEN or CLOSE_RECEIVED), then, while the peer's close is still to
+/// come, read and discard until it arrives, an error or `deadline`. `event` is
+/// `EV_CLOSE` when both closes have been exchanged (state CLOSED). The caller then
+/// closes the transport (a server first, RFC 6455 §7.1.1).
+pub fn close_handshake(io: &Io, c: Conn, code: u16, reason: &[u8], inb: &mut [u8], msg: &mut [u8], ctl: &mut [u8], wbuf: &mut [u8], deadline: u64) -> Conn
+    uses net, time, rand
+    requires conn_ok(c, inb.len() as int)
+    ensures inb.len() == old(inb).len() && msg.len() == old(msg).len()
+    ensures ctl.len() == old(ctl).len() && wbuf.len() == old(wbuf).len()
+    ensures conn_ok(result, inb.len() as int)
+    ensures result.event == EV_CLOSE ==> result.p.state == CLOSED
+    ensures result.event < 0 ==> result.len == 0 && result.code == 0;
+
+example close_handshake(Io::Gone, Conn {
+        p: Proto { server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 9, max_frame: 9, verdict: 0 },
+        start: 0, end: 0, event: 0, len: 0, code: 0,
+    }, 1000, b"",
+    [0u8; 23] => [0u8; 23], [0u8; 9] => [0u8; 9], [0u8; 125] => [0u8; 125],
+    [0u8; 23] => [136, 2, 3, 232, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 5)
+    == Conn {
+        p: Proto { server: true, state: CLOSE_SENT, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 9, max_frame: 9, verdict: SEND_OK },
+        start: 0, end: 0, event: E_GONE, len: 0, code: 0,
+    };
+example close_handshake(Io::Gone, Conn {
+        p: Proto { server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 9, max_frame: 9, verdict: 0 },
+        start: 0, end: 0, event: 0, len: 0, code: 0,
+    }, 1000, b"",
+    [0u8; 23] => [0u8; 23], [0u8; 9] => [0u8; 9], [0u8; 125] => [0u8; 125],
+    [0u8; 23] => [136, 2, 3, 232, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 5)
+    != Conn {
+        p: Proto { server: true, state: CLOSE_SENT, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 9, max_frame: 9, verdict: SEND_OK },
+        start: 0, end: 50, event: E_GONE, len: 0, code: 0,
+    };
+
+/// Answer a request head that somebody else read and parsed into `head` and `fields`
+/// (`count` fields; `h1_request::parse_request_head`): judge it with
+/// `ws_handshake::check_request` (actix rules unless `strict`) and write the 101, or
+/// actix's refusal response. Returns `HS_OK` after the 101, the refusal code
+/// (`ws_handshake::R_*`) after the refusal, `E_BUFFER` when `wbuf` holds less than 256
+/// bytes, or an I/O error.
+pub fn server_accept(io: &Io, data: &[u8], head: &[usize], fields: &[usize], count: usize, strict: bool, wbuf: &mut [u8], deadline: u64) -> i64
+    uses net, time
+    ensures wbuf.len() == old(wbuf).len()
+    ensures result <= 0;
+
+example server_accept(Io::Gone, [80, 79, 83, 84, 32, 47, 32, 72, 84, 84, 80, 47, 49, 46, 49, 13, 10, 13, 10],
+    [0, 4, 5, 6, 1, 0], [], 0, false, [0u8; 4] => [0u8; 4], 5) == E_BUFFER;
+example server_accept(Io::Gone, [80, 79, 83, 84, 32, 47, 32, 72, 84, 84, 80, 47, 49, 46, 49, 13, 10, 13, 10],
+    [0, 4, 5, 6, 1, 0], [], 0, false, [0u8; 4] => [0u8; 4], 5) != 1;
+
+/// Server handshake on an accepted stream: read the request head into `inb` (at most
+/// `inb.len()` bytes and 64 fields), then `server_accept`. On `event == 0` the
+/// connection is open and the bytes after the head are the window `inb[0..end)`;
+/// otherwise `event` is the refusal code (the refusal was written), `E_HEAD`, or an
+/// I/O error, and the caller closes the transport.
+pub fn server_handshake(io: &Io, inb: &mut [u8], wbuf: &mut [u8], strict: bool, max_message: u64, max_frame: u64, deadline: u64) -> Conn
+    uses net, time
+    ensures inb.len() == old(inb).len() && wbuf.len() == old(wbuf).len()
+    ensures conn_ok(result, inb.len() as int) && result.p.server && result.p.state == OPEN
+    ensures result.start == 0 && result.event <= 0
+    ensures result.p.max_message == max_message && result.p.max_frame == max_frame;
+
+example server_handshake(Io::Gone, [0u8; 8] => [0u8; 8], [0u8; 256] => [0u8; 256], false, 9, 9, 5)
+    == Conn {
+        p: Proto { server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 9, max_frame: 9, verdict: 0 },
+        start: 0, end: 0, event: E_GONE, len: 0, code: 0,
+    };
+example server_handshake(Io::Gone, [0u8; 8] => [0u8; 8], [0u8; 8] => [0u8; 8], false, 9, 9, 5)
+    != Conn {
+        p: Proto { server: true, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 9, max_frame: 9, verdict: 0 },
+        start: 0, end: 0, event: 1, len: 0, code: 0,
+    };
+
+/// Client handshake: write the request for `host` and `target` with a fresh key (the
+/// fields of tungstenite 0.26.2, in its order), read the response head into `inb` and
+/// judge it with `check_response`. On `event == 0` the connection is open and the bytes
+/// after the head are the window `inb[0..end)`; otherwise `event` is a
+/// `ws_handshake::C_*` code, `E_HEAD`, `E_BUFFER`, or an I/O or OS error.
+pub fn client_handshake(io: &Io, host: &[u8], target: &[u8], inb: &mut [u8], wbuf: &mut [u8], max_message: u64, max_frame: u64, deadline: u64) -> Conn
+    uses net, time, rand
+    ensures inb.len() == old(inb).len() && wbuf.len() == old(wbuf).len()
+    ensures conn_ok(result, inb.len() as int) && !result.p.server && result.p.state == OPEN
+    ensures result.start == 0 && result.event <= 0
+    ensures result.p.max_message == max_message && result.p.max_frame == max_frame;
+
+example client_handshake(Io::Gone, b"h", b"/", [0u8; 8] => [0u8; 8], [0u8; 8] => [0u8; 8], 9, 9, 5)
+    == Conn {
+        p: Proto { server: false, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 9, max_frame: 9, verdict: 0 },
+        start: 0, end: 0, event: E_BUFFER, len: 0, code: 0,
+    };
+example client_handshake(Io::Gone, b"h", b"/", [0u8; 8] => [0u8; 8], [0u8; 8] => [0u8; 8], 9, 9, 5)
+    != Conn {
+        p: Proto { server: false, state: OPEN, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 9, max_frame: 9, verdict: 0 },
+        start: 0, end: 0, event: 1, len: 0, code: 0,
+    };

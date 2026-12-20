@@ -16,10 +16,13 @@
 #include <limits.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 #ifdef MK_TLS
 #include <openssl/err.h>
@@ -282,6 +285,100 @@ int64_t mk_os_shutdown(int64_t h, uint8_t how) {
 /* Streams and listeners; never cancelled. Contract: result = 0. */
 int64_t mk_os_net_close(int64_t h) { return mk_handle_close(h, MK_SOCKET_KINDS); }
 
+/* TCP_NODELAY on a connected stream (D-213): on 1 sends small writes at once, on 0 restores
+ * Nagle's coalescing, the default of every stream. A TLS stream is the same socket. A
+ * listener or a file handle is -EBADF; on above 1 is -EINVAL. Never cancelled and never
+ * blocks. Contract: result = 0. */
+int64_t mk_os_tcp_nodelay(int64_t h, uint8_t on) {
+    if (on > 1) return -EINVAL;
+    int64_t err;
+    mk_entry *e = mk_handle_acquire(h, MK_KIND(MK_STREAM), &err);
+    if (!e) return err;
+    int value = on;
+    int rc = setsockopt(e->fd, IPPROTO_TCP, TCP_NODELAY, &value, sizeof value);
+    int saved = errno;
+    mk_handle_release(e);
+    return rc == 0 ? 0 : mk_err(saved);
+}
+
+struct unix_job { char *path; struct stat st; int64_t result; };
+
+/* The walk of os_path_stat: the last component's lstat, no link in any component. */
+static void unix_check_run(void *arg) {
+    struct unix_job *j = arg;
+    const char *name;
+    int64_t dir = mk_path_parent(j->path, &name, &j->st);
+    if (dir >= 0) close((int)dir);
+    j->result = dir < 0 ? dir : 0;
+}
+
+static int64_t unix_check(char *path, struct stat *st) {
+    struct unix_job j;
+    memset(&j, 0, sizeof j);
+    j.path = path;
+    mk_rt_offload(unix_check_run, &j);
+    *st = j.st;
+    return j.result;
+}
+
+/* The Unix stream socket at a canonical absolute path with no link in any component, the
+ * last included (D-214). macOS has no public connectat(2), so the path is checked, then
+ * connected to by name, then checked again: both walks open every directory without
+ * following a link (os_path_stat's walk), the last component must be a socket
+ * (-ENOTSOCK), and the second walk must find the same device and inode as the first, else
+ * the connection is closed (-ESTALE). Between the walks the kernel resolves the name as
+ * usual, so a process that can write to a directory on the path could point the
+ * connection elsewhere and restore the path in that window; the caller's custody rule (an
+ * owner-only parent) leaves that to the owner and root. The whole path must fit sun_path
+ * (-ENAMETOOLONG). `ms` bounds the connection: a listener whose queue is full (EAGAIN on
+ * Linux) is tried again until the deadline (-ETIMEDOUT). The result is a stream handle
+ * like os_connect's. Contract: result >= 1. */
+int64_t mk_os_unix_connect(const uint8_t *path, uint64_t cap, uint64_t n, uint32_t ms) {
+    char p[PATH_MAX];
+    int64_t err = mk_string_arg(path, cap, n, p, sizeof p);
+    if (err) return err;
+    if (!ms || ms > INT_MAX) return -EINVAL;
+    struct sockaddr_un address;
+    memset(&address, 0, sizeof address);
+    address.sun_family = AF_UNIX;
+    if (strlen(p) >= sizeof address.sun_path) return -ENAMETOOLONG;
+    memcpy(address.sun_path, p, strlen(p));
+    if ((err = mk_rt_check_cancel())) return err;
+    uint64_t deadline = mk_rt_now_ms() + ms;
+    struct stat before, after;
+    if ((err = unix_check(p, &before))) return err;
+    if (!S_ISSOCK(before.st_mode)) return -ENOTSOCK;
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    int e = fd < 0 ? errno : socket_setup(fd);
+    while (!e) {
+        if (connect(fd, (const struct sockaddr *)&address, (socklen_t)sizeof address) == 0) break;
+        e = errno;
+        if (e == EINPROGRESS || e == EINTR) {
+            int w = mk_rt_wait_fd(NULL, fd, MK_WAIT_WRITE, deadline);
+            socklen_t size = sizeof e;
+            if (w) e = -w;
+            else if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &e, &size) != 0) e = errno;
+            break;
+        }
+        if (e != EAGAIN && e != EWOULDBLOCK) break;
+        uint64_t now = mk_rt_now_ms();
+        if (now >= deadline) {
+            e = ETIMEDOUT;
+            break;
+        }
+        int w = mk_rt_sleep_until(now + 10 < deadline ? now + 10 : deadline);
+        e = w ? -w : 0;
+    }
+    if (!e) {
+        int64_t again = unix_check(p, &after);
+        if (again) e = (int)-again;
+        else if (after.st_dev != before.st_dev || after.st_ino != before.st_ino) e = ESTALE;
+    }
+    if (!e) return mk_handle_save(fd, MK_STREAM, ms);
+    if (fd >= 0) close(fd);
+    return mk_err(e);
+}
+
 void mk_net_tls_free(void *tls, bool broken) {
 #ifdef MK_TLS
     if (!tls) return;
@@ -299,11 +396,16 @@ void mk_net_tls_free(void *tls, bool broken) {
 /* --- TLS client -------------------------------------------------------------------------
  *
  * Verification. os_tls_verified and os_tls_client check the peer's chain and its DNS name
- * (SSL_set1_host) or IP address (X509_VERIFY_PARAM_set1_ip_asc). The trust store is
- * OpenSSL's default store, read when the operation runs: the file SSL_CERT_FILE names,
- * else cert.pem in the directory compiled into the archive, and the hashed directory
- * SSL_CERT_DIR names, else certs in that directory (Kotowari 01 §6.4); or, for
- * os_tls_client with a non-empty ca_pem, exactly the certificates in ca_pem. A DNS name is
+ * (SSL_set1_host) or IP address (X509_VERIFY_PARAM_set1_ip_asc). The trust store of
+ * os_tls_verified is one fixed file, read when the operation runs: cert.pem in the
+ * directory compiled into the archive (X509_get_default_cert_file). SSL_CERT_FILE and
+ * SSL_CERT_DIR are not consulted, so the environment cannot change what it trusts
+ * (Kotowari 01 §6.4, D-211).
+ * A DNS name matches only a dNSName of the leaf's subjectAltName, never its subject CN,
+ * and a wildcard only as the whole left-most label (D-209).
+ * That of os_tls_client is exactly the certificates in ca_pem, which must be non-empty: an
+ * empty ca_pem is -EINVAL and closes the socket, so a missing or empty roots file cannot
+ * widen trust to whatever the default store or the environment names (D-208). A DNS name is
  * also sent as SNI; os_tls_connect sends SNI for every name and verifies nothing (SoraNet
  * authenticates the DER leaf in its own protocol). Every failure closes the socket, so no
  * plaintext use follows a failed upgrade. */
@@ -338,6 +440,10 @@ static SSL_CTX *tls_context(bool verified, bool server) {
 static int64_t client_bind(SSL *ssl, mk_entry *e, const char *name, bool verified) {
     unsigned char ip[16];
     bool ip_literal = inet_pton(AF_INET, name, ip) == 1 || inet_pton(AF_INET6, name, ip) == 1;
+    /* Only subjectAltName identifiers name the peer, never the subject CN, and a wildcard
+     * must be the whole left-most label (RFC 9525 §6.3, D-209). */
+    if (verified)
+        SSL_set_hostflags(ssl, X509_CHECK_FLAG_NEVER_CHECK_SUBJECT | X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
     if (verified && !(ip_literal ? X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), name) == 1
                                  : SSL_set1_host(ssl, name) == 1))
         return -EINVAL;
@@ -347,6 +453,22 @@ static int64_t client_bind(SSL *ssl, mk_entry *e, const char *name, bool verifie
 
 static bool verified_peer(SSL *ssl) {
     return SSL_get0_peer_certificate(ssl) && SSL_get_verify_result(ssl) == X509_V_OK;
+}
+
+#ifdef MK_RT_TESTING
+/* Test builds only: the file os_tls_verified reads in place of the compiled-in one. */
+const char *mk_rt_test_system_roots;
+#endif
+
+/* The trust store of os_tls_verified (D-211): exactly the certificates of the file compiled
+ * into libcrypto, never a file or directory the environment names. A missing or unreadable
+ * file leaves the store empty, so verification fails. */
+static void load_system_roots(SSL_CTX *ctx) {
+    const char *file = X509_get_default_cert_file();
+#ifdef MK_RT_TESTING
+    if (mk_rt_test_system_roots) file = mk_rt_test_system_roots;
+#endif
+    if (X509_STORE_load_file(SSL_CTX_get_cert_store(ctx), file) != 1) ERR_clear_error();
 }
 
 /* Fail an upgrade: free the TLS state, close the socket, return `err`. */
@@ -377,7 +499,8 @@ static int64_t tls_upgrade(int64_t h, const uint8_t *host, uint64_t cap, uint64_
     memcpy(proto + 1, alpn, (size_t)an);
     SSL_CTX *ctx = tls_context(verified, false);
     SSL *ssl = NULL;
-    if (ctx && (!verified || SSL_CTX_set_default_verify_paths(ctx) == 1)) ssl = SSL_new(ctx);
+    if (ctx && verified) load_system_roots(ctx);
+    if (ctx) ssl = SSL_new(ctx);
     SSL_CTX_free(ctx);
     if (!ssl) return upgrade_failed(e, NULL, -ENOMEM);
     uint64_t deadline = e->timeout_ms ? mk_rt_now_ms() + e->timeout_ms : MK_NO_DEADLINE;
@@ -495,15 +618,15 @@ int64_t mk_os_tls_client(int64_t h, const uint8_t *host, uint64_t cap, uint64_t 
     }
     char name[NI_MAXHOST];
     err = mk_string_arg(host, cap, n, name, sizeof name);
+    /* An empty trust list is refused, never replaced by the default store (D-208). */
     if (!err && (!alpn_list_ok(alpn, alpn_len) || (cert_len == 0) != (key_len == 0) ||
-                 ca_len > INT_MAX || cert_len > INT_MAX || key_len > INT_MAX))
+                 ca_len == 0 || ca_len > INT_MAX || cert_len > INT_MAX || key_len > INT_MAX))
         err = -EINVAL;
     if (!err) err = mk_rt_check_cancel();
     if (err) return upgrade_failed(e, NULL, err);
     SSL_CTX *ctx = tls_context(true, false);
     if (!ctx) return upgrade_failed(e, NULL, -ENOMEM);
-    err = ca_len ? load_roots(ctx, ca, ca_len)
-                 : SSL_CTX_set_default_verify_paths(ctx) == 1 ? 0 : -ENOMEM;
+    err = load_roots(ctx, ca, ca_len);
     if (!err && cert_len) err = load_identity(ctx, cert, cert_len, key, key_len);
     SSL *ssl = err ? NULL : SSL_new(ctx);
     SSL_CTX_free(ctx);
@@ -536,9 +659,14 @@ static int select_protocol(SSL *ssl, const unsigned char **out, unsigned char *l
     return SSL_TLSEXT_ERR_OK;
 }
 
-int64_t mk_os_tls_server(int64_t h, const uint8_t *ca, uint64_t ca_len,
-                         const uint8_t *cert, uint64_t cert_len, const uint8_t *key, uint64_t key_len,
-                         const uint8_t *alpn, uint64_t alpn_len, uint64_t deadline) {
+/* The two server upgrades. With client_auth the client must present a certificate that
+ * chains to ca_pem, which must be nonempty: an empty one is -EINVAL and closes the socket,
+ * so an empty CA file cannot turn client authentication off (D-210). Without it no client
+ * certificate is requested (os_tls_server_no_client_auth). */
+static int64_t tls_server_upgrade(int64_t h, const uint8_t *ca, uint64_t ca_len,
+                                  const uint8_t *cert, uint64_t cert_len, const uint8_t *key,
+                                  uint64_t key_len, const uint8_t *alpn, uint64_t alpn_len,
+                                  uint64_t deadline, bool client_auth) {
     int64_t err;
     mk_entry *e = mk_handle_acquire(h, MK_KIND(MK_STREAM), &err);
     if (!e) return err;
@@ -546,8 +674,9 @@ int64_t mk_os_tls_server(int64_t h, const uint8_t *ca, uint64_t ca_len,
         mk_handle_release(e);
         return -EBADF;
     }
-    if (!cert_len || !key_len || !key || !cert || (ca_len && !ca) || (alpn_len && !alpn) ||
-        ca_len > INT_MAX || cert_len > INT_MAX || key_len > INT_MAX || !alpn_list_ok(alpn, alpn_len))
+    if (!cert_len || !key_len || !key || !cert || client_auth != (ca_len != 0) || (ca_len && !ca) ||
+        (alpn_len && !alpn) || ca_len > INT_MAX || cert_len > INT_MAX || key_len > INT_MAX ||
+        !alpn_list_ok(alpn, alpn_len))
         return upgrade_failed(e, NULL, -EINVAL);
     if ((err = mk_rt_check_cancel())) return upgrade_failed(e, NULL, err);
     SSL_CTX *ctx = tls_context(ca_len != 0, true);
@@ -573,6 +702,20 @@ int64_t mk_os_tls_server(int64_t h, const uint8_t *ca, uint64_t ca_len,
     e->tls = ssl;
     mk_handle_release(e);
     return 0;
+}
+
+int64_t mk_os_tls_server(int64_t h, const uint8_t *ca, uint64_t ca_len,
+                         const uint8_t *cert, uint64_t cert_len, const uint8_t *key, uint64_t key_len,
+                         const uint8_t *alpn, uint64_t alpn_len, uint64_t deadline) {
+    return tls_server_upgrade(h, ca, ca_len, cert, cert_len, key, key_len, alpn, alpn_len,
+                              deadline, true);
+}
+
+int64_t mk_os_tls_server_no_client_auth(int64_t h, const uint8_t *cert, uint64_t cert_len,
+                                        const uint8_t *key, uint64_t key_len,
+                                        const uint8_t *alpn, uint64_t alpn_len, uint64_t deadline) {
+    return tls_server_upgrade(h, NULL, 0, cert, cert_len, key, key_len, alpn, alpn_len,
+                              deadline, false);
 }
 
 /* The peer's leaf certificate in DER. Contract: 1 <= result <= cap; window [0, cap). */

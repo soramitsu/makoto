@@ -1,0 +1,148 @@
+// Header field utilities over the spans written by the head parsers.
+//
+// `fields[4k..4k+4)` is `[name_start, name_end, value_start, value_end]` of field
+// `k`, and `count` is the number of fields. Every function checks spans against
+// `data` and refuses out-of-range input instead of trusting it.
+
+use h1_bytes::TCHAR;
+use h1_bytes::FIELD_BYTE;
+use h1_bytes::HEX;
+use h1_bytes::is_tchar;
+use h1_bytes::eq_ignore_case;
+
+/// The Host field is missing from an HTTP/1.1 request, repeated, or invalid (400).
+pub const E_HOST: i64 = -26;
+
+/// Index of the first field at or after `from` whose name equals the lower-case `name`
+/// ignoring case, or -1. Fields with out-of-range spans never match.
+pub fn find_field(data: &[u8], fields: &[usize], count: usize, from: usize, name: &[u8]) -> i64
+    ensures result >= -1
+    ensures result >= 0 ==> from <= result && result < count && 4 * result + 4 <= fields.len();
+
+example find_field([97, 98], [0, 1, 1, 2], 1, 0, [97]) == 0;
+example find_field([97, 98], [0, 1, 1, 2], 1, 0, [98]) == -1;
+example find_field([97, 98], [0, 1, 1, 2], 1, 1, [97]) != 0;
+
+/// Index of the only field named `name`; -1 when there is none and -2 when there is more
+/// than one.
+pub fn single_field(data: &[u8], fields: &[usize], count: usize, name: &[u8]) -> i64
+    ensures result >= -2
+    ensures result >= 0 ==> result < count && 4 * result + 4 <= fields.len();
+
+example single_field([97, 98], [0, 1, 1, 2], 1, [97]) == 0;
+example single_field([97, 98], [0, 1, 1, 2, 0, 1, 1, 2], 2, [97]) == -2;
+example single_field([97, 98], [0, 1, 1, 2], 1, [97]) != 1;
+
+/// Whether the comma-separated list `data[s..e)` has an element equal to the lower-case
+/// `token` ignoring case. Elements are trimmed of SP and HTAB; empty elements are skipped.
+pub fn list_has_token(data: &[u8], s: usize, e: usize, token: &[u8]) -> bool
+    ensures result ==> s <= e && e <= data.len();
+
+example list_has_token([97, 44, 32, 66], 0, 4, [98]) == true;
+example list_has_token([97, 44, 32, 66], 0, 4, [99]) == false;
+example list_has_token([97, 44, 32, 66], 0, 5, [98]) != true;
+
+/// Whether any field named `name` has `token` in its comma-separated value.
+pub fn fields_have_token(data: &[u8], fields: &[usize], count: usize, name: &[u8], token: &[u8])
+    -> bool
+    ensures result ==> count >= 1 && fields.len() >= 4;
+
+example fields_have_token([99, 107], [0, 1, 1, 2], 1, [99], [107]) == true;
+example fields_have_token([99, 107], [0, 1, 1, 2], 1, [99], [99]) == false;
+example fields_have_token([99, 107], [0, 1, 1, 2], 0, [99], [107]) != true;
+
+/// Parse the media type `type "/" subtype *( OWS ";" OWS [ token "=" ( token /
+/// quoted-string ) ] )` in `data[s..e)`. On success `out[0..4)` holds the type and
+/// subtype spans. Anything else, including a missing subtype or a malformed parameter,
+/// is refused.
+pub fn media_type(data: &[u8], s: usize, e: usize, out: &mut [usize]) -> bool
+    ensures out.len() == old(out).len()
+    ensures result ==> out.len() >= 4 && s <= out[0] && out[0] < out[1] && out[1] < out[2]
+        && out[2] < out[3] && out[3] <= e && e <= data.len();
+
+example media_type([97, 47, 98], 0, 3, [0, 0, 0, 0] => [0, 1, 2, 3]) == true;
+example media_type([97, 47], 0, 2, [0, 0, 0, 0] => [0, 0, 0, 0]) == false;
+example media_type([97, 47, 98], 0, 4, [0, 0, 0, 0] => [0, 1, 2, 3]) != true;
+
+/// Whether `data[s..e)` is a well-formed media type with the given lower-case type and
+/// subtype, ignoring case and parameters.
+pub fn content_type_is(data: &[u8], s: usize, e: usize, type_name: &[u8], subtype: &[u8]) -> bool
+    ensures result ==> s < e && e <= data.len();
+
+example content_type_is([97, 47, 98], 0, 3, [97], [98]) == true;
+example content_type_is([97, 47, 98], 0, 3, [97], [99]) == false;
+example content_type_is([97, 47, 98], 0, 4, [97], [98]) != true;
+
+/// Whether `data[s..e)` is a well-formed media type whose subtype is `json` or ends in
+/// `+json`, of any type, as actix-web's JSON extractor accepts.
+pub fn content_type_is_json(data: &[u8], s: usize, e: usize) -> bool
+    ensures result ==> s < e && e <= data.len();
+
+example content_type_is_json([97, 47, 106, 115, 111, 110], 0, 6) == true;
+example content_type_is_json([97, 47, 106, 115, 111], 0, 5) == false;
+example content_type_is_json([97, 47, 106, 115, 111, 110], 0, 7) != true;
+
+/// `data[s..e)` is `Bearer ` (case-sensitive, one space) followed by a non-empty token
+/// of visible ASCII bytes.
+pub spec fn exact_bearer(data: Seq<u8>, s: int, e: int) -> bool {
+    0 <= s && s + 8 <= e && e <= data.len() && e <= 4294967295 && bearer_prefix(data, s)
+        && visible_run(data, s + 7, e)
+}
+
+/// `data[s..s+7)` is `Bearer `.
+pub spec fn bearer_prefix(data: Seq<u8>, s: int) -> bool {
+    0 <= s && s + 7 <= data.len() && data[s] == 66 && data[s + 1] == 101 && data[s + 2] == 97 && data[s + 3] == 114
+        && data[s + 4] == 101 && data[s + 5] == 114 && data[s + 6] == 32
+}
+
+/// Every byte of `data[a..e)` is visible ASCII.
+pub spec fn visible_run(data: Seq<u8>, a: int, e: int) -> bool {
+    0 <= a && e <= data.len() && (forall |k in a..e| 33 <= data[k] && data[k] <= 126)
+}
+
+/// The start of the token in an exact `Bearer <token>` value `data[s..e)`, or -1. The
+/// scheme is case-sensitive and followed by exactly one space; the token runs to `e`, is
+/// non-empty and has only visible ASCII (no SP, HTAB, CR, LF, FF or obs-text). This is
+/// `exact_bearer_token` of niue-core applied to `HeaderValue::to_str`.
+pub fn bearer_token(data: &[u8], s: usize, e: usize) -> i64
+    ensures result == -1 || result == s + 7
+    ensures result >= 0 ==> exact_bearer(data@, s as int, e as int);
+
+example bearer_token([66, 101, 97, 114, 101, 114, 32, 120], 0, 8) == 7;
+example bearer_token([98, 101, 97, 114, 101, 114, 32, 120], 0, 8) == -1;
+example bearer_token([66, 101, 97, 114, 101, 114, 32, 32, 120], 0, 9) != 7;
+example bearer_token([66, 101, 97, 114, 101, 114, 32, 120], 0, 8) != 8;
+
+/// Split an Authorization value into exactly two parts separated by ASCII whitespace,
+/// as `split_ascii_whitespace` does in niue-fi-core: `out = [scheme_start, scheme_end,
+/// token_start, token_end]`. Values that are not visible ASCII, SP and HTAB are refused.
+pub fn authorization_parts(data: &[u8], s: usize, e: usize, out: &mut [usize]) -> bool
+    ensures out.len() == old(out).len()
+    ensures result ==> out.len() >= 4 && s <= out[0] && out[0] < out[1] && out[1] < out[2]
+        && out[2] < out[3] && out[3] <= e && e <= data.len();
+
+example authorization_parts([97, 32, 98], 0, 3, [0, 0, 0, 0] => [0, 1, 2, 3]) == true;
+example authorization_parts([97, 32], 0, 2, [0, 0, 0, 0] => [0, 0, 0, 0]) == false;
+example authorization_parts([97, 32, 98], 0, 4, [0, 0, 0, 0] => [0, 1, 2, 3]) != true;
+
+/// Whether `data[s..e)` is a valid Host value: `uri-host [ ":" port ]` where uri-host is
+/// a bracketed IPv6 literal (hex digits, `:` and `.`) or a reg-name (unreserved,
+/// sub-delims and `%HH`), possibly empty, and port is 1 to 5 digits up to 65535.
+pub fn host_valid(data: &[u8], s: usize, e: usize) -> bool
+    ensures result ==> s <= e && e <= data.len();
+
+example host_valid([97, 58, 56, 48], 0, 4) == true;
+example host_valid([97, 58], 0, 2) == false;
+example host_valid([97, 58, 56, 48], 0, 5) != true;
+
+/// The Host rule of RFC 9112 §3.2 for a request: index of its only Host field, -1 when
+/// an HTTP/1.0 request has none, or `E_HOST` when an HTTP/1.1 request has none, or any
+/// request has more than one or an invalid one.
+pub fn request_host(data: &[u8], fields: &[usize], count: usize, minor: usize) -> i64
+    ensures result >= E_HOST
+    ensures result >= 0 ==> result < count && 4 * result + 4 <= fields.len()
+    ensures result == -1 ==> minor == 0;
+
+example request_host([104, 97], [0, 1, 1, 2], 1, 1) == E_HOST;
+example request_host([104, 97], [0, 1, 1, 1], 0, 0) == -1;
+example request_host([104, 97], [0, 1, 1, 1], 0, 1) != -1;

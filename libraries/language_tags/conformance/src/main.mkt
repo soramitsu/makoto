@@ -1,0 +1,142 @@
+// Differential harness for language_tags. Reads records `[mode: u8][length: u16 BE][bytes]`
+// from standard input and prints one line per record (see compare.py):
+//   mode 1  header value: `V <first_invisible>` then ` any,start,end,primary_end,quality,next`
+//           for every item `next_item` returns, in order;
+//   mode 2  `parse_tag`, mode 3 `parse_trimmed`: `T <ok> <start> <end> <primary_end>`;
+//   mode 4  `[start][end][b length][b][a]`: `Q <eq_ignore_case>`.
+
+use language_tags::Item;
+use language_tags::Tag;
+
+fn read_into(target: &mut [u8], length: usize) -> bool
+    uses io
+{
+    if length > target.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < length
+        invariant i <= length && length <= target.len()
+        decreases length - i
+    {
+        match read_byte() {
+            Some(value) => {
+                target[i] = value;
+            },
+            None => {
+                return false;
+            },
+        }
+        i += 1;
+    }
+    true
+}
+
+fn read_u8() -> usize
+    uses io
+    ensures result <= 256
+{
+    match read_byte() {
+        Some(value) => value as usize,
+        None => 256,
+    }
+}
+
+fn flag(b: bool)
+    uses io
+{
+    if b {
+        print_str("1");
+    } else {
+        print_str("0");
+    }
+}
+
+fn items(v: &[u8])
+    uses io
+{
+    print_str("V ");
+    print_uint(language_tags::first_invisible(&v) as u64);
+    let mut at: usize = 0;
+    while at < v.len()
+        decreases v.len() - at
+    {
+        let it: Item = language_tags::next_item(&v, at);
+        if !it.found {
+            print_str("\n");
+            return;
+        }
+        print_str(" ");
+        flag(it.any);
+        print_str(",");
+        print_uint(it.start as u64);
+        print_str(",");
+        print_uint(it.end as u64);
+        print_str(",");
+        print_uint(it.primary_end as u64);
+        print_str(",");
+        print_uint(it.quality as u64);
+        print_str(",");
+        print_uint(it.next as u64);
+        at = it.next;
+    }
+    print_str("\n");
+}
+
+fn tag(t: Tag)
+    uses io
+{
+    print_str("T ");
+    flag(t.ok);
+    print_str(" ");
+    print_uint(t.start as u64);
+    print_str(" ");
+    print_uint(t.end as u64);
+    print_str(" ");
+    print_uint(t.primary_end as u64);
+    print_str("\n");
+}
+
+fn main() -> u8
+    uses io
+{
+    let mut remaining: u64 = 100000000;
+    while remaining > 0
+        decreases remaining
+    {
+        let mode: usize = read_u8();
+        if mode == 256 {
+            return 0;
+        }
+        let l0: usize = read_u8();
+        let l1: usize = read_u8();
+        if l0 > 255 || l1 > 255 {
+            return 1;
+        }
+        let len: usize = l0 * 256 + l1;
+        let mut data: [u8; 65535] = [0; 65535];
+        let got_data: bool = read_into(&mut data, len);
+        if !got_data {
+            return 1;
+        }
+        if mode == 1 {
+            items(&data[0..len]);
+        } else if mode == 2 {
+            tag(language_tags::parse_tag(&data[0..len]));
+        } else if mode == 3 {
+            tag(language_tags::parse_trimmed(&data[0..len]));
+        } else if mode == 4 {
+            if len < 3 || (data[2] as usize) > len - 3 {
+                return 1;
+            }
+            let bl: usize = data[2] as usize;
+            print_str("Q ");
+            flag(language_tags::eq_ignore_case(&data[3 + bl..len], data[0] as usize, data[1] as usize, &data[3..3 + bl]));
+            print_str("\n");
+        } else {
+            print_str("?\n");
+        }
+        remaining -= 1;
+    }
+    1
+}

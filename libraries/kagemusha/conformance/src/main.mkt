@@ -1,0 +1,646 @@
+// Differential harness for the kagemusha library. Reads records
+//   [op: u8][a length: u16 BE][a][b length: u16 BE][b][p1: u64 BE][p2: u64 BE][p3: u64 BE]
+// from standard input and prints one line per record (see compare.py):
+//   `N` (refused / None), `B <0|1>`, `U <n>`, `I <n>` (signed), or `O <hex>`.
+// Ops 64-66 (kg_credential validate, decode_canonical, verify_enrollment) too.
+// Ops 48-57 (kg_challenge codec and digests) and 58-63 (kg_permit frame, body, transcript,
+// signing message, decode_canonical, seven-frame originals digest) were added the same day.
+// Ops 40-47 (kg_verify: Poseidon signing message and certificate digests, scheme decode,
+// certificate verify and verify_role, certificate-set validate and lookup; set_certificate
+// prints U <result + 3>) were added on 2026-12-19 for Iroha lane E.
+// Ops 30-39 (CRC-64/XZ, H(role, body) with a 16 KiB scratch, the scheme id of a frame, the credential codec, frame sealing and the three
+// transcripts) were added on 2026-12-19 when the lane was taken over.
+// Output buffers start filled with 0xAA and are printed whole where the function
+// writes into a caller buffer, so the reference can check bytes outside the written
+// range too.
+
+const DATA_MAX: usize = 8192;
+
+fn read_into(target: &mut [u8], length: usize) -> bool
+    uses io
+{
+    if length > target.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < length
+        invariant i <= length && length <= target.len()
+        decreases length - i
+    {
+        match read_byte() {
+            Some(value) => {
+                target[i] = value;
+            },
+            None => {
+                return false;
+            },
+        }
+        i += 1;
+    }
+    true
+}
+
+fn read_u8() -> usize
+    uses io
+    ensures result <= 256
+{
+    match read_byte() {
+        Some(value) => value as usize,
+        None => 256,
+    }
+}
+
+fn read_u16() -> usize
+    uses io
+    ensures result <= 65536
+{
+    let hi: usize = read_u8();
+    let lo: usize = read_u8();
+    if hi > 255 || lo > 255 {
+        return 65536;
+    }
+    hi * 256 + lo
+}
+
+fn read_u64() -> u64
+    uses io
+{
+    let mut v: u64 = 0;
+    let mut i: usize = 0;
+    while i < 8
+        invariant i <= 8
+        decreases 8 - i
+    {
+        let b: usize = read_u8();
+        if b > 255 {
+            return 0;
+        }
+        v = (v % 72057594037927936) * 256 + b as u64;
+        i += 1;
+    }
+    v
+}
+
+fn hex_digit(v: u8) -> u8
+    requires v < 16
+{
+    if v < 10 {
+        return v + 48;
+    }
+    v + 87
+}
+
+fn print_hex(b: &[u8])
+    uses io
+{
+    if b.len() == 0 {
+        print_str("-");
+        return;
+    }
+    let mut line: [u8; 64] = [0; 64];
+    let mut i: usize = 0;
+    let mut k: usize = 0;
+    while i < b.len()
+        invariant i <= b.len() && k < 32
+        decreases b.len() - i
+    {
+        line[2 * k] = hex_digit(b[i] / 16);
+        line[2 * k + 1] = hex_digit(b[i] % 16);
+        k += 1;
+        i += 1;
+        if k == 32 {
+            print_bytes(&line[0..64]);
+            k = 0;
+        }
+    }
+    if k > 0 {
+        print_bytes(&line[0..2 * k]);
+    }
+}
+
+fn out_bool(v: bool)
+    uses io
+{
+    if v {
+        print_str("B 1\n");
+    } else {
+        print_str("B 0\n");
+    }
+}
+
+fn out_uint(v: u64)
+    uses io
+{
+    print_str("U ");
+    print_uint(v);
+    print_str("\n");
+}
+
+fn out_bytes(b: &[u8])
+    uses io
+{
+    print_str("O ");
+    print_hex(&b);
+    print_str("\n");
+}
+
+fn out_opt_len(r: Option<usize>, b: &[u8])
+    uses io
+{
+    match r {
+        Some(n) => {
+            print_str("O ");
+            print_uint(n as u64);
+            print_str(" ");
+            print_hex(&b);
+            print_str("\n");
+        },
+        None => {
+            print_str("N ");
+            print_hex(&b);
+            print_str("\n");
+        },
+    }
+}
+
+fn out_digest(r: Option<[u8; 32]>)
+    uses io
+{
+    match r {
+        Some(d) => {
+            out_bytes(&d);
+        },
+        None => {
+            print_str("N\n");
+        },
+    }
+}
+
+fn copy32(s: &[u8], at: usize) -> [u8; 32] {
+    let mut v: [u8; 32] = [0; 32];
+    if at > s.len() || s.len() - at < 32 {
+        return v;
+    }
+    let mut i: usize = 0;
+    while i < 32
+        invariant i <= 32 && at + 32 <= s.len()
+        decreases 32 - i
+    {
+        v[i] = s[at + i];
+        i += 1;
+    }
+    v
+}
+
+fn copy64(s: &[u8], at: usize) -> [u8; 64] {
+    let mut v: [u8; 64] = [0; 64];
+    if at > s.len() || s.len() - at < 64 {
+        return v;
+    }
+    let mut i: usize = 0;
+    while i < 64
+        invariant i <= 64 && at + 64 <= s.len()
+        decreases 64 - i
+    {
+        v[i] = s[at + i];
+        i += 1;
+    }
+    v
+}
+
+fn copy65(s: &[u8], at: usize) -> [u8; 65] {
+    let mut v: [u8; 65] = [0; 65];
+    if at > s.len() || s.len() - at < 65 {
+        return v;
+    }
+    let mut i: usize = 0;
+    while i < 65
+        invariant i <= 65 && at + 65 <= s.len()
+        decreases 65 - i
+    {
+        v[i] = s[at + i];
+        i += 1;
+    }
+    v
+}
+
+fn copy16(s: &[u8]) -> [u8; 16] {
+    let mut v: [u8; 16] = [0; 16];
+    if s.len() < 16 {
+        return v;
+    }
+    let mut i: usize = 0;
+    while i < 16
+        invariant i <= 16 && 16 <= s.len()
+        decreases 16 - i
+    {
+        v[i] = s[i];
+        i += 1;
+    }
+    v
+}
+
+fn fill_from(out: &mut [u8], a: &[u8])
+    ensures out.len() == old(out).len()
+{
+    let n: usize = min(out.len(), a.len());
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n <= out.len() && n <= a.len() && out.len() == old(out).len()
+        decreases n - i
+    {
+        out[i] = a[i];
+        i += 1;
+    }
+}
+
+fn min(a: usize, b: usize) -> usize
+    ensures result <= a && result <= b
+{
+    if a < b {
+        return a;
+    }
+    b
+}
+
+fn run(op: usize, a: &[u8], b: &[u8], p1: u64, p2: u64, p3: u64)
+    uses io
+{
+    let mut out: [u8; 1024] = [170; 1024];
+    let cap: usize = min(p3 as usize % 65536, 1024);
+    if op >= 40 {
+        run_codecs(op, &a, &b, p1, p2, p3);
+        return;
+    }
+    if op == 1 {
+        let schema: [u8; 16] = copy16(&a);
+        let ok: bool = kg_frame::write_header(&schema, p1, p2, &mut out[0..cap]);
+        if ok {
+            out_bytes(&out[0..cap]);
+        } else {
+            print_str("N\n");
+        }
+    } else if op == 2 {
+        let schema: [u8; 16] = copy16(&b);
+        out_bool(kg_frame::check_header(&a, &schema, p1));
+    } else if op == 3 {
+        out_uint(kg_time_anchor::check_frame(&a, p1) as u64);
+    } else if op == 4 {
+        out_uint(kg_certificate::check_frame(&a, p1) as u64);
+    } else if op == 5 {
+        let n: i8 = kg_certificate::check_set_frame(&a, p1);
+        if n < 0 {
+            print_str("U 255\n");
+        } else {
+            out_uint(n as u64);
+        }
+    } else if op == 6 {
+        out_uint(kg_scheme::check_frame(&a, p1) as u64);
+    } else if op == 7 {
+        out_bool(kg_keys::signature_canonical(&a, p1 as usize % 65536));
+    } else if op == 8 {
+        out_bool(kg_keys::public_key_canonical(&a, p1 as usize % 65536));
+    } else if op == 9 {
+        out_bool(kg_keys::field_canonical(&a, p1 as usize % 65536));
+    } else if op == 10 {
+        let mut scratch: [u8; DATA_MAX] = [0; DATA_MAX];
+        let c: usize = min(cap * 4, DATA_MAX);
+        let d: Option<[u8; 32]> = kg_digest::wallet_digest(&a, &b, &mut scratch[0..c]);
+        out_digest(d);
+    } else if op == 11 {
+        let scheme: [u8; 32] = copy32(&a, 0);
+        let wallet: [u8; 32] = copy32(&a, 32);
+        let nonce: [u8; 32] = copy32(&a, 64);
+        let cert: [u8; 32] = copy32(&a, 96);
+        let sig: [u8; 64] = copy64(&a, 128);
+        let r: Option<usize> = kg_time_anchor::write_payload(&scheme, &wallet, &nonce, p1, &cert, &sig, &mut out[0..cap]);
+        out_opt_len(r, &out[0..cap]);
+    } else if op == 12 {
+        let scheme: [u8; 32] = copy32(&a, 0);
+        let key: [u8; 65] = copy65(&a, 32);
+        let sig: [u8; 64] = copy64(&a, 97);
+        let r: Option<usize> = kg_certificate::write_payload(&scheme, (p1 % 4294967296) as u32, &key, p2, &sig, &mut out[0..cap]);
+        out_opt_len(r, &out[0..cap]);
+    } else if op == 13 {
+        let network: [u8; 32] = copy32(&a, 0);
+        let key: [u8; 65] = copy65(&a, 32);
+        let relation: [u8; 32] = copy32(&a, 97);
+        let provider: [u8; 32] = copy32(&a, 129);
+        let r: Option<usize> = kg_scheme::write_payload(&network, &key, &relation, &provider, &mut out[0..cap]);
+        out_opt_len(r, &out[0..cap]);
+    } else if op == 14 {
+        if b.len() < 2 {
+            print_str("X\n");
+            return;
+        }
+        let r: Option<usize> = kg_permit::transcript(b[0], b[1], &a, p1, p2, p3, &mut out[0..574]);
+        out_opt_len(r, &out[0..574]);
+    } else if op == 15 {
+        let mut scratch: [u8; DATA_MAX] = [0; DATA_MAX];
+        let c: usize = min(cap * 4, DATA_MAX);
+        let d: Option<[u8; 32]> = kg_permit::scope_digest((p1 % 256) as u8, &a, &mut scratch[0..c]);
+        out_digest(d);
+    } else if op == 16 {
+        let r: Option<usize> = kg_permit::originals_append(&mut out[0..cap], p1 as usize % 1024, (p2 % 256) as u8, &a);
+        out_opt_len(r, &out[0..cap]);
+    } else if op == 17 {
+        print_str("R ");
+        if kg_refusal::known(p1) { print_str("1"); } else { print_str("0"); }
+        if kg_refusal::is_eligibility(p1) { print_str("1"); } else { print_str("0"); }
+        if kg_refusal::applies_to(p1, true) { print_str("1"); } else { print_str("0"); }
+        if kg_refusal::applies_to(p1, false) { print_str("1"); } else { print_str("0"); }
+        print_str(" ");
+        print_uint(kg_refusal::class(p1) as u64);
+        print_str(" ");
+        print_uint(kg_refusal::parse_code(&a));
+        print_str("\n");
+    } else if op == 18 {
+        let r: Option<usize> = kg_challenge::challenge_transcript(&a, &mut out[0..cap]);
+        out_opt_len(r, &out[0..cap]);
+    } else if op == 19 {
+        let d: [u8; 32] = copy32(&a, 0);
+        let key: [u8; 65] = copy65(&a, 32);
+        let r: Option<usize> = kg_challenge::enrollment_key_transcript(&d, &key, &mut out[0..cap]);
+        out_opt_len(r, &out[0..cap]);
+    } else if op == 20 {
+        let s: [u8; 32] = copy32(&a, 0);
+        let asset: [u8; 32] = copy32(&a, 32);
+        let key: [u8; 65] = copy65(&a, 64);
+        let e: [u8; 32] = copy32(&a, 129);
+        let r: Option<usize> = kg_challenge::wallet_id_transcript(&s, &asset, &key, &e, &mut out[0..cap]);
+        out_opt_len(r, &out[0..cap]);
+    } else if op == 21 {
+        let mut scratch: [u8; 1024] = [0; 1024];
+        let c: usize = min(cap, 1024);
+        let d: Option<[u8; 32]> = kg_permit::signing_message(&a, &mut scratch[0..c]);
+        out_digest(d);
+    } else if op == 22 {
+        let r: Option<usize> = kg_digest::packed_items(&a, &mut out[0..cap]);
+        out_opt_len(r, &out[0..cap]);
+    } else if op == 23 {
+        let m: [u8; 32] = copy32(&a, 0);
+        let sig: [u8; 64] = copy64(&b, 0);
+        let r: Option<usize> = kg_digest::signed_object_items(&m, &sig, &mut out[0..cap]);
+        out_opt_len(r, &out[0..cap]);
+    } else if op == 24 {
+        let r: Option<usize> = kg_certificate::write_single_set_payload(&a, &mut out[0..cap]);
+        out_opt_len(r, &out[0..cap]);
+    } else if op == 25 {
+        let r: Option<usize> = kg_frame::schema_preimage(&a, &mut out[0..cap]);
+        out_opt_len(r, &out[0..cap]);
+    } else if op == 26 {
+        out_bool(kg_certificate::set_is_single(&a, &b));
+    } else if op == 27 {
+        out_bool(kg_permit::body_valid((p1 % 256) as u8, (p2 % 256) as u8, &a, kg_bytes::get_le64(&b, 0), kg_bytes::get_le64(&b, 8), kg_bytes::get_le64(&b, 16)));
+    } else if op == 28 {
+        out_bool(kg_challenge::challenge_valid(&a));
+    } else if op == 29 {
+        let id: [u8; 32] = copy32(&a, 0);
+        out_bool(kg_scheme::network_id_valid(&id));
+    } else if op == 30 {
+        out_uint(kg_crc64::crc64(&a));
+    } else if op == 31 {
+        out_uint(kg_credential::check_frame(&a, p1) as u64);
+    } else if op == 32 {
+        let r: Option<usize> = kg_credential::transcript_from_frame(&a, &mut out[0..cap]);
+        out_opt_len(r, &out[0..cap]);
+    } else if op == 33 {
+        let sig: [u8; 64] = copy64(&b, 0);
+        let r: Option<usize> = kg_credential::write_payload(&a, &sig, &mut out[0..cap]);
+        out_opt_len(r, &out[0..cap]);
+    } else if op == 34 {
+        let schema: [u8; 16] = copy16(&b);
+        fill_from(&mut out[0..cap], &a);
+        let ok: bool = kg_frame::seal(&schema, &mut out[0..cap], p1 as usize % 65536);
+        if ok {
+            out_opt_len(Some(1), &out[0..cap]);
+        } else {
+            out_opt_len(None, &out[0..cap]);
+        }
+    } else if op == 35 {
+        let scheme: [u8; 32] = copy32(&a, 0);
+        let wallet: [u8; 32] = copy32(&a, 32);
+        let nonce: [u8; 32] = copy32(&a, 64);
+        let cert: [u8; 32] = copy32(&a, 96);
+        let r: Option<usize> = kg_time_anchor::transcript(&scheme, &wallet, &nonce, p1, &cert, &mut out[0..cap]);
+        out_opt_len(r, &out[0..cap]);
+    } else if op == 36 {
+        let scheme: [u8; 32] = copy32(&a, 0);
+        let key: [u8; 65] = copy65(&a, 32);
+        let r: Option<usize> = kg_certificate::transcript(&scheme, (p1 % 4294967296) as u32, &key, p2, &mut out[0..cap]);
+        out_opt_len(r, &out[0..cap]);
+    } else if op == 37 {
+        let network: [u8; 32] = copy32(&a, 0);
+        let key: [u8; 65] = copy65(&a, 32);
+        let relation: [u8; 32] = copy32(&a, 97);
+        let provider: [u8; 32] = copy32(&a, 129);
+        let r: Option<usize> = kg_scheme::transcript(&network, &key, &relation, &provider, &mut out[0..cap]);
+        out_opt_len(r, &out[0..cap]);
+    } else if op == 38 {
+        let mut big: [u8; 16384] = [0; 16384];
+        let d: Option<[u8; 32]> = kg_digest::wallet_digest(&a, &b, &mut big);
+        out_digest(d);
+    } else if op == 39 {
+        let mut scratch: [u8; 1024] = [0; 1024];
+        let d: Option<[u8; 32]> = kg_scheme::frame_scheme_id(&a, &mut scratch[0..cap]);
+        out_digest(d);
+    } else {
+        print_str("X\n");
+    }
+}
+
+/// Ops 40-63 (added 2026-12-19 for Iroha lane E), split from run for the front end's
+/// nesting limit.
+fn run_codecs(op: usize, a: &[u8], b: &[u8], p1: u64, p2: u64, p3: u64)
+    uses io
+{
+    let mut out: [u8; 1024] = [170; 1024];
+    let cap: usize = min(p3 as usize % 65536, 1024);
+    if op == 40 {
+        let d: Option<[u8; 32]> = kg_verify::signing_message(p1, &a);
+        out_digest(d);
+    } else if op == 41 {
+        let d: Option<[u8; 32]> = kg_verify::payload_digest(&a, p1 as usize % 65536);
+        out_digest(d);
+    } else if op == 42 {
+        let d: Option<[u8; 32]> = kg_verify::certificate_digest(&a);
+        out_digest(d);
+    } else if op == 43 {
+        let id: [u8; 32] = copy32(&b, 0);
+        out_uint(kg_verify::scheme_decode_canonical(&a, &id) as u64);
+    } else if op == 44 {
+        out_uint(kg_verify::certificate_verify(&a, &b) as u64);
+    } else if op == 45 {
+        out_uint(kg_verify::certificate_verify_role(&a, &b, (p1 % 4294967296) as u32) as u64);
+    } else if op == 46 {
+        out_uint(kg_verify::set_validate(&a) as u64);
+    } else if op == 47 {
+        let d: [u8; 32] = copy32(&b, 0);
+        let r: i64 = kg_verify::set_certificate(&a, &d, (p1 % 4294967296) as u32);
+        if r < -3 || r > 100000 {
+            print_str("X\n");
+        } else {
+            out_uint((r + 3) as u64);
+        }
+    } else if op == 48 {
+        out_bool(kg_challenge::payload_shape(&a, p1 as usize % 65536));
+    } else if op == 49 {
+        out_uint(kg_challenge::check_payload(&a, p1 as usize % 65536) as u64);
+    } else if op == 50 {
+        out_uint(kg_challenge::check_frame(&a, p1) as u64);
+    } else if op == 51 {
+        let mut d: [u8; 192] = [170; 192];
+        let ok: bool = kg_challenge::payload_digests(&a, p1 as usize % 65536, &mut d);
+        if ok {
+            out_bytes(&d);
+        } else {
+            print_str("N ");
+            print_hex(&d);
+            print_str("\n");
+        }
+    } else if op == 52 {
+        let r: Option<usize> = kg_challenge::write_payload(&a, &mut out[0..cap], p2 as usize % 65536);
+        out_opt_len(r, &out[0..cap]);
+    } else if op == 53 {
+        let r: Option<usize> = kg_challenge::write_frame(&a, &mut out[0..cap]);
+        out_opt_len(r, &out[0..cap]);
+    } else if op == 54 {
+        let d: Option<[u8; 32]> = kg_challenge::payload_challenge_digest(&a, p1 as usize % 65536);
+        out_digest(d);
+    } else if op == 55 {
+        let d: Option<[u8; 32]> = kg_challenge::challenge_digest(&a);
+        out_digest(d);
+    } else if op == 56 {
+        let cd: [u8; 32] = copy32(&a, 0);
+        let key: [u8; 65] = copy65(&a, 32);
+        let d: Option<[u8; 32]> = kg_challenge::enrollment_id(&cd, &key);
+        out_digest(d);
+    } else if op == 57 {
+        let sid: [u8; 32] = copy32(&a, 0);
+        let asset: [u8; 32] = copy32(&a, 32);
+        let key: [u8; 65] = copy65(&a, 64);
+        let eid: [u8; 32] = copy32(&a, 129);
+        let d: Option<[u8; 32]> = kg_challenge::wallet_id(&sid, &asset, &key, &eid);
+        out_digest(d);
+    } else if op == 58 {
+        out_uint(kg_permit::frame_shape(&a, p1) as u64);
+    } else if op == 59 {
+        out_bool(kg_permit::frame_body_valid(&a));
+    } else if op == 60 {
+        let mut t: [u8; 574] = [170; 574];
+        let ok: bool = kg_permit::frame_transcript(&a, &mut t);
+        if ok {
+            out_bytes(&t);
+        } else {
+            print_str("N ");
+            print_hex(&t);
+            print_str("\n");
+        }
+    } else if op == 61 {
+        let d: Option<[u8; 32]> = kg_permit::frame_signing_message(&a);
+        out_digest(d);
+    } else if op == 62 {
+        let split: usize = p1 as usize % 65536;
+        if split > b.len() {
+            print_str("X\n");
+        } else {
+            out_uint(kg_permit::decode_canonical(&a, &b[0..split], &b[split..b.len()]) as u64);
+        }
+    } else if op == 63 {
+        originals(&a, &b);
+    } else if op == 64 {
+        out_bool(kg_credential::validate(&a));
+    } else if op == 65 {
+        let sid: [u8; 32] = copy32(&b, 0);
+        out_uint(kg_credential::decode_canonical(&a, &sid) as u64);
+    } else if op == 66 {
+        enrollment(&a, &b, p1 as usize % 65536, p2 as usize % 65536, p3 as usize % 65536);
+    } else {
+        print_str("X\n");
+    }
+}
+
+/// Op 66: `b` is scheme (s bytes) || certificate (c bytes) || payment key (65) || challenge.
+fn enrollment(a: &[u8], b: &[u8], s: usize, c: usize, at: usize)
+    uses io
+{
+    if s > b.len() || c > b.len() - s || b.len() - s - c < 65 {
+        print_str("X\n");
+        return;
+    }
+    let key: [u8; 65] = copy65(&b, s + c);
+    let r: u8 = kg_credential::verify_enrollment(&a, &b[0..s], &b[s..s + c], &b[s + c + 65..b.len()], at, &key);
+    out_uint(r as u64);
+}
+
+/// Op 63: seven originals concatenated in `a`, their lengths as u16 BE in `b`.
+fn originals(a: &[u8], b: &[u8])
+    uses io
+{
+    if b.len() != 14 {
+        print_str("X\n");
+        return;
+    }
+    let n1: usize = b[0] as usize * 256 + b[1] as usize;
+    let n2: usize = b[2] as usize * 256 + b[3] as usize;
+    let n3: usize = b[4] as usize * 256 + b[5] as usize;
+    let n4: usize = b[6] as usize * 256 + b[7] as usize;
+    let n5: usize = b[8] as usize * 256 + b[9] as usize;
+    let n6: usize = b[10] as usize * 256 + b[11] as usize;
+    let n7: usize = b[12] as usize * 256 + b[13] as usize;
+    if n1 + n2 + n3 + n4 + n5 + n6 + n7 != a.len() {
+        print_str("X\n");
+        return;
+    }
+    let o2: usize = n1;
+    let o3: usize = o2 + n2;
+    let o4: usize = o3 + n3;
+    let o5: usize = o4 + n4;
+    let o6: usize = o5 + n5;
+    let o7: usize = o6 + n6;
+    let d: Option<[u8; 32]> = kg_permit::originals_digest(&a[0..o2], &a[o2..o3], &a[o3..o4], &a[o4..o5],
+        &a[o5..o6], &a[o6..o7], &a[o7..a.len()]);
+    out_digest(d);
+}
+
+fn main()
+    uses io
+{
+    let mut a: [u8; DATA_MAX] = [0; DATA_MAX];
+    let mut b: [u8; DATA_MAX] = [0; DATA_MAX];
+    let mut guard: usize = 0;
+    while guard < 1000000
+        invariant guard <= 1000000
+        decreases 1000000 - guard
+    {
+        guard += 1;
+        let op: usize = read_u8();
+        if op > 255 {
+            return;
+        }
+        let la: usize = read_u16();
+        if la > DATA_MAX {
+            print_str("X\n");
+            return;
+        }
+        let got_a: bool = read_into(&mut a, la);
+        if !got_a {
+            print_str("X\n");
+            return;
+        }
+        let lb: usize = read_u16();
+        if lb > DATA_MAX {
+            print_str("X\n");
+            return;
+        }
+        let got_b: bool = read_into(&mut b, lb);
+        if !got_b {
+            print_str("X\n");
+            return;
+        }
+        let p1: u64 = read_u64();
+        let p2: u64 = read_u64();
+        let p3: u64 = read_u64();
+        run(op, &a[0..la], &b[0..lb], p1, p2, p3);
+    }
+}

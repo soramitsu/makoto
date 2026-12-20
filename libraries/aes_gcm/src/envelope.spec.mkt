@@ -1,0 +1,213 @@
+// Niue Pay envelope formats around AES-256-GCM, byte for byte as the Rust services
+// define them (niue-fi-core/kyc-vault/src/crypto.rs and
+// niue-fi-core/backend/src/totp_crypto.rs). See NOTES.md for the formats.
+
+use aes_gcm::Error;
+
+/// The eight big-endian bytes of `n`, the length prefix of each associated-data part.
+pub spec fn be64(n: u64) -> [u8; 8] {
+    [
+        ((n / 72057594037927936) % 256) as u8,
+        ((n / 281474976710656) % 256) as u8,
+        ((n / 1099511627776) % 256) as u8,
+        ((n / 4294967296) % 256) as u8,
+        ((n / 16777216) % 256) as u8,
+        ((n / 65536) % 256) as u8,
+        ((n / 256) % 256) as u8,
+        (n % 256) as u8,
+    ]
+}
+
+/// The chunk nonce: `base` with the big-endian `index` XORed into its last four bytes.
+pub spec fn chunk_nonce_of(base: [u8; 12], index: u32) -> [u8; 12] {
+    [
+        base[0], base[1], base[2], base[3], base[4], base[5], base[6], base[7],
+        base[8] ^ ((index / 16777216) % 256) as u8,
+        base[9] ^ ((index / 65536) % 256) as u8,
+        base[10] ^ ((index / 256) % 256) as u8,
+        base[11] ^ (index % 256) as u8,
+    ]
+}
+
+/// `niue.kyc-vault.envelope`, the first part of the kyc-vault associated data.
+pub const RECORD_DOMAIN: [u8; 23] = [110, 105, 117, 101, 46, 107, 121, 99, 45, 118, 97, 117, 108, 116, 46, 101, 110, 118, 101, 108, 111, 112, 101];
+/// The envelope version `2`.
+pub const RECORD_VERSION: [u8; 1] = [50];
+/// `niue.fi-core.totp-record.v1`, the first field of the TOTP-seed associated data.
+pub const TOTP_SCHEMA: [u8; 27] = [110, 105, 117, 101, 46, 102, 105, 45, 99, 111, 114, 101, 46, 116, 111, 116, 112, 45, 114, 101, 99, 111, 114, 100, 46, 118, 49];
+/// The separator of the TOTP-seed associated data.
+pub const NUL: [u8; 1] = [0];
+
+/// ASCII digit of `n` at decimal place `p`.
+pub spec fn digit_of(n: u32, p: u32) -> u8
+    requires p > 0
+{
+    (48 + (n / p) % 10) as u8
+}
+
+/// The ten decimal digits of `n`, with leading zeros.
+pub spec fn digits10(n: u32) -> [u8; 10] {
+    [
+        digit_of(n, 1000000000),
+        digit_of(n, 100000000),
+        digit_of(n, 10000000),
+        digit_of(n, 1000000),
+        digit_of(n, 100000),
+        digit_of(n, 10000),
+        digit_of(n, 1000),
+        digit_of(n, 100),
+        digit_of(n, 10),
+        digit_of(n, 1),
+    ]
+}
+
+/// Number of digits of `n` without leading zeros, as Rust's `u32::to_string` writes it.
+pub spec fn decimal_len(n: u32) -> u64 {
+    if n < 10 { 1 } else if n < 100 { 2 } else if n < 1000 { 3 } else if n < 10000 { 4 } else if n < 100000 { 5 } else if n < 1000000 { 6 } else if n < 10000000 { 7 } else if n < 100000000 { 8 } else if n < 1000000000 { 9 } else { 10 }
+}
+
+/// The kyc-vault v2 associated data (`RecordAad::encode` in crypto.rs) is the
+/// length-prefixed parts `niue.kyc-vault.envelope`, `2`, the scheme, record kind,
+/// dataspace id, record id, field, item id and the chunk index in decimal (an empty
+/// part for a whole payload). The private builder `record_aad` is proved to produce
+/// exactly this for whole payloads; the decimal index part of chunks is checked by
+/// known answers (chunks 2, 10 and 2^32 - 1) and conformance/envelope.py.
+
+/// The kyc-vault scheme names `aesgcm` and `aesgcm-chunked`.
+pub const SCHEME_AESGCM: [u8; 6] = [97, 101, 115, 103, 99, 109];
+pub const SCHEME_CHUNKED: [u8; 14] = [97, 101, 115, 103, 99, 109, 45, 99, 104, 117, 110, 107, 101, 100];
+
+/// Append one length-prefixed part: its length as eight big-endian bytes, then its
+/// bytes. Build `labeled_associated_data(label, context, key_id)` of totp_crypto.rs
+/// by pushing the label, each context part and the key id in that order. On a
+/// failed reservation the vector may hold the length bytes alone; discard it.
+pub fn push_part(v: &mut Vec<u8>, part: &[u8]) -> Result<(), Error>
+    uses alloc
+    ensures is_ok(result) ==> v@ == old(v)@.concat(be64(part.len() as u64)@).concat(part@)
+    ensures is_err(result) ==> result == Err(Error::Allocation);
+
+/// Nonce of chunk `index` of a chunked kyc-vault payload (`chunk_nonce` in crypto.rs).
+pub fn chunk_nonce(base: &[u8; 12], index: u32) -> [u8; 12]
+    ensures result == chunk_nonce_of(base, index);
+
+/// `n / d` rounded up.
+pub spec fn ceil_div(n: int, d: int) -> int
+    requires d > 0
+{
+    n / d + (if n % d == 0 { 0 } else { 1 })
+}
+
+/// Number of chunks of a chunked payload, as `encrypt_payload_chunked` computes it:
+/// refused for a zero chunk size, an empty payload or more than 2^32 - 1 chunks.
+pub fn chunk_count(len: usize, chunk_size: usize) -> Option<u32>
+    ensures match result {
+        Some(c) => chunk_size > 0 && len > 0 && c == ceil_div(len as int, chunk_size as int),
+        None => chunk_size == 0 || len == 0 || ceil_div(len as int, chunk_size as int) > 4294967295,
+    };
+
+/// Seal a whole kyc-vault v2 payload (`encrypt_payload`): AES-256-GCM under `nonce`
+/// with the kyc-vault v2 associated data for scheme `aesgcm` and no chunk index.
+pub fn seal_record(
+    key: &[u8],
+    nonce: &[u8],
+    record_kind: &[u8],
+    dataspace_id: &[u8],
+    record_id: &[u8],
+    field: &[u8],
+    item_id: &[u8],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, Error>
+    uses alloc
+    ensures (key.len() != 32 || nonce.len() != 12) ==> is_err(result);
+
+/// Open a whole kyc-vault v2 payload (`decrypt_payload` after its scheme checks).
+pub fn open_record(
+    key: &[u8],
+    nonce: &[u8],
+    record_kind: &[u8],
+    dataspace_id: &[u8],
+    record_id: &[u8],
+    field: &[u8],
+    item_id: &[u8],
+    sealed: &[u8],
+) -> Result<Vec<u8>, Error>
+    uses alloc
+    ensures (key.len() != 32 || nonce.len() != 12 || sealed.len() < 16) ==> is_err(result);
+
+/// Seal chunk `index` of a chunked payload (`encrypt_payload_chunked`): nonce
+/// `chunk_nonce(base, index)`, associated data for scheme `aesgcm-chunked` and chunk `index`.
+pub fn seal_record_chunk(
+    key: &[u8],
+    base: &[u8; 12],
+    index: u32,
+    record_kind: &[u8],
+    dataspace_id: &[u8],
+    record_id: &[u8],
+    field: &[u8],
+    item_id: &[u8],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, Error>
+    uses alloc
+    ensures key.len() != 32 ==> is_err(result);
+
+/// Open chunk `index` of a chunked payload (`decrypt_payload_chunk` after its checks).
+pub fn open_record_chunk(
+    key: &[u8],
+    base: &[u8; 12],
+    index: u32,
+    record_kind: &[u8],
+    dataspace_id: &[u8],
+    record_id: &[u8],
+    field: &[u8],
+    item_id: &[u8],
+    sealed: &[u8],
+) -> Result<Vec<u8>, Error>
+    uses alloc
+    ensures (key.len() != 32 || sealed.len() < 16) ==> is_err(result);
+
+/// Seal a TOTP seed under `associated_data(dataspace_id, user_id, key_id)` of totp_crypto.rs:
+/// `niue.fi-core.totp-record.v1`, NUL, dataspace id, NUL, user id, NUL, key id.
+pub fn seal_totp(
+    key: &[u8],
+    nonce: &[u8],
+    dataspace_id: &[u8],
+    user_id: &[u8],
+    key_id: &[u8],
+    secret: &[u8],
+) -> Result<Vec<u8>, Error>
+    uses alloc
+    ensures (key.len() != 32 || nonce.len() != 12) ==> is_err(result);
+
+/// Open a TOTP seed sealed by `seal_totp` for exactly this dataspace, user and key id.
+pub fn open_totp(
+    key: &[u8],
+    nonce: &[u8],
+    dataspace_id: &[u8],
+    user_id: &[u8],
+    key_id: &[u8],
+    sealed: &[u8],
+) -> Result<Vec<u8>, Error>
+    uses alloc
+    ensures (key.len() != 32 || nonce.len() != 12 || sealed.len() < 16) ==> is_err(result);
+
+example push_part([1u8] => [1u8, 0, 0, 0, 0, 0, 0, 0, 2, 7, 9], [7u8, 9]) == Ok(());
+example push_part([1u8] => [1u8, 0, 0, 0, 0, 0, 0, 0, 2, 9, 7], [7u8, 9]) != Ok(());
+example chunk_nonce([6u8; 12], 1) == [6u8, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 7];
+example chunk_nonce([6u8; 12], 256) != [6u8, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6];
+example chunk_count(24usize, 8usize) == Some(3u32);
+example chunk_count(0usize, 8usize) != Some(1u32);
+// Known answers from conformance/envelope.py, an independent Python statement of the formats.
+example seal_record([7u8; 32], [5u8; 12], b"kyc_submission", b"ds", b"r1", b"payload", b"", b"hi") == Ok([0x8a, 0x98, 0xd9, 0x72, 0x2c, 0xe3, 0x53, 0x52, 0x3b, 0xdc, 0xed, 0xff, 0xd6, 0xe3, 0x03, 0x90, 0x50, 0x09]);
+example seal_record([7u8; 31], [5u8; 12], b"kyc_submission", b"ds", b"r1", b"payload", b"", b"hi") != Ok([0x8a, 0x98, 0xd9, 0x72, 0x2c, 0xe3, 0x53, 0x52, 0x3b, 0xdc, 0xed, 0xff, 0xd6, 0xe3, 0x03, 0x90, 0x50, 0x09]);
+example open_record([7u8; 32], [5u8; 12], b"kyc_submission", b"ds", b"r1", b"payload", b"", [0x8a, 0x98, 0xd9, 0x72, 0x2c, 0xe3, 0x53, 0x52, 0x3b, 0xdc, 0xed, 0xff, 0xd6, 0xe3, 0x03, 0x90, 0x50, 0x09]) == Ok([104u8, 105]);
+example open_record([7u8; 32], [5u8; 12], b"kyc_submission", b"ds", b"r1", b"payload", b"", [0u8; 15]) != Ok([104u8, 105]);
+example seal_record_chunk([9u8; 32], [6u8; 12], 2u32, b"kyc_submission", b"ds", b"r1", b"document", b"d1", b"ta") == Ok([0x8a, 0xc9, 0x8f, 0xcf, 0xc0, 0xf3, 0xa6, 0x12, 0xc7, 0x3e, 0x94, 0xff, 0x23, 0xd3, 0x59, 0xcb, 0xdc, 0x6a]);
+example seal_record_chunk([9u8; 32], [6u8; 12], 4294967295u32, b"kyc_submission", b"ds", b"r1", b"document", b"d1", b"ta") == Ok([0xb0, 0xe6, 0xab, 0x3d, 0x1e, 0xf0, 0x2d, 0x65, 0xf4, 0xf7, 0xc8, 0x4b, 0xf3, 0x23, 0xbb, 0x9a, 0x6b, 0x8b]);
+example seal_record_chunk([9u8; 32], [6u8; 12], 10u32, b"kyc_submission", b"ds", b"r1", b"document", b"d1", b"ta") == Ok([0x91, 0x7f, 0xae, 0xd6, 0x65, 0x46, 0x76, 0x05, 0xcf, 0x4d, 0x0a, 0xad, 0xbd, 0x1a, 0x8d, 0x8f, 0x29, 0x0b]);
+example seal_record_chunk([9u8; 16], [6u8; 12], 2u32, b"kyc_submission", b"ds", b"r1", b"document", b"d1", b"ta") != Ok([0x8a, 0xc9, 0x8f, 0xcf, 0xc0, 0xf3, 0xa6, 0x12, 0xc7, 0x3e, 0x94, 0xff, 0x23, 0xd3, 0x59, 0xcb, 0xdc, 0x6a]);
+example open_record_chunk([9u8; 32], [6u8; 12], 2u32, b"kyc_submission", b"ds", b"r1", b"document", b"d1", [0x8a, 0xc9, 0x8f, 0xcf, 0xc0, 0xf3, 0xa6, 0x12, 0xc7, 0x3e, 0x94, 0xff, 0x23, 0xd3, 0x59, 0xcb, 0xdc, 0x6a]) == Ok([116u8, 97]);
+example open_record_chunk([9u8; 32], [6u8; 12], 2u32, b"kyc_submission", b"ds", b"r1", b"document", b"d1", [0u8; 15]) != Ok([116u8, 97]);
+example seal_totp([0x42u8; 32], [3u8; 12], b"ndb.niue", b"u1", b"test-v1", b"JBSW") == Ok([0x9b, 0x2e, 0x61, 0x47, 0xd3, 0xfd, 0x0c, 0xad, 0x3f, 0x8d, 0xfd, 0x94, 0x8b, 0xc3, 0x72, 0xef, 0x08, 0x6d, 0x0b, 0x64]);
+example seal_totp([0x42u8; 32], [3u8; 11], b"ndb.niue", b"u1", b"test-v1", b"JBSW") != Ok([0x9b, 0x2e, 0x61, 0x47, 0xd3, 0xfd, 0x0c, 0xad, 0x3f, 0x8d, 0xfd, 0x94, 0x8b, 0xc3, 0x72, 0xef, 0x08, 0x6d, 0x0b, 0x64]);
+example open_totp([0x42u8; 32], [3u8; 12], b"ndb.niue", b"u1", b"test-v1", [0x9b, 0x2e, 0x61, 0x47, 0xd3, 0xfd, 0x0c, 0xad, 0x3f, 0x8d, 0xfd, 0x94, 0x8b, 0xc3, 0x72, 0xef, 0x08, 0x6d, 0x0b, 0x64]) == Ok([74u8, 66, 83, 87]);
+example open_totp([0x42u8; 32], [3u8; 12], b"ndb.niue", b"u1", b"test-v1", [0u8; 15]) != Ok([74u8, 66, 83, 87]);

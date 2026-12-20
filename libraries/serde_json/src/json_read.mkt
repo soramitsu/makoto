@@ -1,0 +1,1005 @@
+use json_scan::Char;
+
+fn err(kind: u8, at: usize) -> JsonError {
+    JsonError { kind: kind, offset: at }
+}
+
+fn no_error() -> JsonError {
+    JsonError { kind: json_scan::ERR_NONE, offset: 0 }
+}
+
+/// Whether `s` is a nonempty span inside `data`.
+fn inside(data: &[u8], s: Span) -> bool
+    ensures result ==> s.start < s.end && s.end <= data.len()
+{
+    s.start < s.end && s.end <= data.len()
+}
+
+pub fn kind(data: &[u8], s: Span) -> u8 {
+    if !inside(&data, s) {
+        return KIND_INVALID;
+    }
+    let b = data[s.start];
+    if b == 110 {
+        return KIND_NULL;
+    }
+    if b == 116 || b == 102 {
+        return KIND_BOOL;
+    }
+    if b == 45 || (b >= 48 && b <= 57) {
+        return KIND_NUMBER;
+    }
+    if b == 34 {
+        return KIND_STRING;
+    }
+    if b == 91 {
+        return KIND_ARRAY;
+    }
+    if b == 123 {
+        return KIND_OBJECT;
+    }
+    KIND_INVALID
+}
+
+pub fn present(s: Span) -> bool {
+    s.start < s.end
+}
+
+fn entry_error(kind: u8, at: usize) -> Entry
+    ensures result.status == ENTRY_ERROR
+{
+    Entry {
+        status: ENTRY_ERROR,
+        key: Span { start: at, end: at },
+        value: Span { start: at, end: at },
+        next: at,
+        error: err(kind, at),
+    }
+}
+
+fn entry_end(at: usize) -> Entry
+    ensures result.status == ENTRY_END
+{
+    Entry {
+        status: ENTRY_END,
+        key: Span { start: at, end: at },
+        value: Span { start: at, end: at },
+        next: at,
+        error: no_error(),
+    }
+}
+
+/// Whether `c` is a bracketed array or object span inside `data`.
+fn container_ok(data: &[u8], c: Span) -> bool
+    ensures result ==> c.start < c.end && c.end - c.start >= 2 && c.end <= data.len()
+{
+    if c.end > data.len() || c.start >= c.end || c.end - c.start < 2 {
+        return false;
+    }
+    let open = data[c.start];
+    let close = data[c.end - 1];
+    (open == 91 && close == 93) || (open == 123 && close == 125)
+}
+
+pub fn entry(data: &[u8], container: Span, cursor: usize) -> Entry {
+    if !container_ok(&data, container) {
+        return entry_error(json_scan::ERR_TYPE, container.start);
+    }
+    let limit = container.end - 1;
+    let object = data[container.start] == 123;
+    if cursor < container.start || cursor > limit {
+        return entry_error(json_scan::ERR_SPAN, cursor);
+    }
+    let mut p = container.start;
+    if cursor == container.start {
+        p = json_scan::skip_ws(&data, container.start + 1, limit);
+        if p == limit {
+            return entry_end(limit);
+        }
+    } else {
+        let q = json_scan::skip_ws(&data, cursor, limit);
+        if q == limit {
+            return entry_end(limit);
+        }
+        if data[q] != 44 {
+            return entry_error(json_scan::ERR_SYNTAX, q);
+        }
+        p = json_scan::skip_ws(&data, q + 1, limit);
+    }
+    let mut fault = no_error();
+    let mut key = Span { start: p, end: p };
+    let mut v = p;
+    if object {
+        let k = json_scan::string_end(&data, p, limit, &mut fault);
+        if k == 0 {
+            return entry_error(fault.kind, fault.offset);
+        }
+        let c = json_scan::skip_ws(&data, k, limit);
+        if c >= limit {
+            return entry_error(json_scan::ERR_EOF, c);
+        }
+        if data[c] != 58 {
+            return entry_error(json_scan::ERR_SYNTAX, c);
+        }
+        key = Span { start: p, end: k };
+        v = json_scan::skip_ws(&data, c + 1, limit);
+    }
+    let e = json_scan::value_end(&data, v, limit, json_scan::MAX_DEPTH, &mut fault);
+    if e == 0 {
+        return entry_error(fault.kind, fault.offset);
+    }
+    Entry { status: ENTRY_ITEM, key: key, value: Span { start: v, end: e }, next: e, error: no_error() }
+}
+
+pub fn count(data: &[u8], container: Span) -> Result<usize, JsonError> {
+    if !container_ok(&data, container) {
+        return Err(err(json_scan::ERR_TYPE, container.start));
+    }
+    let mut n: usize = 0;
+    let mut at = container.start;
+    while at < container.end
+        invariant n <= at && at <= container.end && container.end <= data.len()
+        decreases container.end - at
+    {
+        let e = entry(&data, container, at);
+        if e.status == ENTRY_END {
+            return Ok(n);
+        }
+        if e.status != ENTRY_ITEM {
+            return Err(e.error);
+        }
+        n += 1;
+        at = e.next;
+    }
+    Ok(n)
+}
+
+pub fn element(data: &[u8], array: Span, index: usize) -> Result<Span, JsonError> {
+    if !container_ok(&data, array) || data[array.start] != 91 {
+        return Err(err(json_scan::ERR_TYPE, array.start));
+    }
+    let mut n: usize = 0;
+    let mut at = array.start;
+    while at < array.end
+        invariant array.start <= at && at <= array.end && array.end <= data.len()
+        decreases array.end - at
+    {
+        let e = entry(&data, array, at);
+        if e.status == ENTRY_END {
+            return Err(err(json_scan::ERR_MISSING, at));
+        }
+        if e.status != ENTRY_ITEM {
+            return Err(e.error);
+        }
+        if n == index {
+            return Ok(e.value);
+        }
+        if n < index {
+            n += 1;
+        }
+        at = e.next;
+    }
+    Err(err(json_scan::ERR_MISSING, at))
+}
+
+/// Whether `object` is a bracketed object span inside `data`.
+fn object_ok(data: &[u8], object: Span) -> bool
+    ensures result ==> object.start < object.end && object.end <= data.len()
+{
+    if !container_ok(&data, object) {
+        return false;
+    }
+    data[object.start] == 123
+}
+
+pub fn get(data: &[u8], object: Span, key: &[u8]) -> Result<Span, JsonError> {
+    if !object_ok(&data, object) {
+        return Err(err(json_scan::ERR_TYPE, object.start));
+    }
+    let mut found = Span { start: object.end, end: object.end };
+    let mut seen = false;
+    let mut at = object.start;
+    while at < object.end
+        invariant object.start <= at && at <= object.end && object.end <= data.len()
+        invariant found.start <= found.end && found.end <= object.end
+        decreases object.end - at
+    {
+        let e = entry(&data, object, at);
+        if e.status == ENTRY_END {
+            return Ok(found);
+        }
+        if e.status != ENTRY_ITEM {
+            return Err(e.error);
+        }
+        if string_equals(&data, e.key, &key) {
+            if seen {
+                return Err(err(json_scan::ERR_DUPLICATE, e.key.start));
+            }
+            seen = true;
+            found = e.value;
+        }
+        at = e.next;
+    }
+    Ok(found)
+}
+
+pub fn required(data: &[u8], object: Span, key: &[u8]) -> Result<Span, JsonError> {
+    if !object_ok(&data, object) {
+        return Err(err(json_scan::ERR_TYPE, object.start));
+    }
+    let mut found = Span { start: object.end, end: object.end };
+    let mut seen = false;
+    let mut at = object.start;
+    while at < object.end
+        invariant object.start <= at && at <= object.end && object.end <= data.len()
+        invariant seen ==> object.start < found.start && found.start < found.end && found.end < object.end
+        decreases object.end - at
+    {
+        let e = entry(&data, object, at);
+        if e.status == ENTRY_END {
+            if !seen {
+                return Err(err(json_scan::ERR_MISSING, object.start));
+            }
+            return Ok(found);
+        }
+        if e.status != ENTRY_ITEM {
+            return Err(e.error);
+        }
+        if string_equals(&data, e.key, &key) {
+            if seen {
+                return Err(err(json_scan::ERR_DUPLICATE, e.key.start));
+            }
+            seen = true;
+            found = e.value;
+        }
+        at = e.next;
+    }
+    Err(err(json_scan::ERR_MISSING, object.start))
+}
+
+/// Whether `s` is exactly the literal `w`.
+fn literal_is(data: &[u8], s: Span, w: &[u8]) -> bool
+    ensures result ==> s.start < s.end && s.end <= data.len()
+{
+    if !inside(&data, s) || s.end - s.start != w.len() {
+        return false;
+    }
+    let mut k: usize = 0;
+    while k < w.len()
+        invariant k <= w.len() && w.len() == s.end - s.start && s.end <= data.len() && s.start < s.end
+        decreases w.len() - k
+    {
+        if data[s.start + k] != w[k] {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+pub fn is_null(data: &[u8], s: Span) -> bool {
+    literal_is(&data, s, b"null")
+}
+
+pub fn boolean(data: &[u8], s: Span) -> Result<bool, JsonError> {
+    if literal_is(&data, s, b"true") {
+        return Ok(true);
+    }
+    if literal_is(&data, s, b"false") {
+        return Ok(false);
+    }
+    Err(err(json_scan::ERR_TYPE, s.start))
+}
+
+/// Whether `s` is exactly one well-formed string token.
+fn string_ok(data: &[u8], s: Span) -> bool
+    ensures result ==> s.start < s.end && s.end - s.start >= 2 && s.end <= data.len()
+{
+    if !inside(&data, s) || s.end - s.start < 2 {
+        return false;
+    }
+    let mut fault = no_error();
+    let e = json_scan::string_end(&data, s.start, s.end, &mut fault);
+    e == s.end
+}
+
+/// The UTF-8 length of the code point `code`.
+fn utf8_size(code: u32) -> usize
+    ensures 1 <= result && result <= 4
+{
+    if code < 128 {
+        return 1;
+    }
+    if code < 2048 {
+        return 2;
+    }
+    if code < 65536 {
+        return 3;
+    }
+    4
+}
+
+/// Writes `code` as plain UTF-8 at `at`; the offset after it, or 0 when it
+/// does not fit or is not a scalar value.
+fn utf8_put(out: &mut [u8], at: usize, code: u32) -> usize
+    ensures result == 0 || (at < result && result <= out.len())
+    ensures out.len() == old(out).len()
+{
+    if at > out.len() {
+        return 0;
+    }
+    let room = out.len() - at;
+    if code < 128 {
+        if room < 1 {
+            return 0;
+        }
+        out[at] = code as u8;
+        return at + 1;
+    }
+    if code < 2048 {
+        if room < 2 {
+            return 0;
+        }
+        out[at] = (192 + code / 64) as u8;
+        out[at + 1] = (128 + code % 64) as u8;
+        return at + 2;
+    }
+    if code >= 55296 && code <= 57343 {
+        return 0;
+    }
+    if code < 65536 {
+        if room < 3 {
+            return 0;
+        }
+        out[at] = (224 + code / 4096) as u8;
+        out[at + 1] = (128 + (code / 64) % 64) as u8;
+        out[at + 2] = (128 + code % 64) as u8;
+        return at + 3;
+    }
+    if code > 1114111 || room < 4 {
+        return 0;
+    }
+    out[at] = (240 + code / 262144) as u8;
+    out[at + 1] = (128 + (code / 4096) % 64) as u8;
+    out[at + 2] = (128 + (code / 64) % 64) as u8;
+    out[at + 3] = (128 + code % 64) as u8;
+    at + 4
+}
+
+/// The decoded length of the body `[from, to)` of a checked string token,
+/// or `usize::MAX` when it is malformed.
+fn body_len(data: &[u8], from: usize, to: usize) -> usize
+    requires from <= to && to <= data.len()
+{
+    let mut i = from;
+    let mut n: usize = 0;
+    while i < to
+        invariant from <= i && i <= to && to <= data.len()
+        decreases to - i
+    {
+        let c = json_scan::char_at(&data, i, to);
+        if c.next == 0 || n > usize::MAX - 8 {
+            return usize::MAX;
+        }
+        n += utf8_size(c.code);
+        i = c.next;
+    }
+    n
+}
+
+pub fn string_len(data: &[u8], s: Span) -> Result<usize, JsonError> {
+    if !string_ok(&data, s) {
+        return Err(err(json_scan::ERR_TYPE, s.start));
+    }
+    let n = body_len(&data, s.start + 1, s.end - 1);
+    if n == usize::MAX {
+        return Err(err(json_scan::ERR_SPAN, s.start));
+    }
+    Ok(n)
+}
+
+pub fn string(data: &[u8], s: Span, out: &mut [u8]) -> Result<usize, JsonError> {
+    if !string_ok(&data, s) {
+        return Err(err(json_scan::ERR_TYPE, s.start));
+    }
+    let from = s.start + 1;
+    let to = s.end - 1;
+    let need = body_len(&data, from, to);
+    if need == usize::MAX {
+        return Err(err(json_scan::ERR_SPAN, s.start));
+    }
+    if need > out.len() {
+        return Err(err(json_scan::ERR_FIT, need));
+    }
+    let mut i = from;
+    let mut at: usize = 0;
+    while i < to
+        invariant from <= i && i <= to && to <= data.len() && at <= out.len()
+        invariant out.len() == old(out).len()
+        decreases to - i
+    {
+        let c = json_scan::char_at(&data, i, to);
+        if c.next == 0 {
+            return Err(err(json_scan::ERR_SPAN, i));
+        }
+        let w = utf8_put(&mut out, at, c.code);
+        if w == 0 {
+            return Err(err(json_scan::ERR_FIT, need));
+        }
+        at = w;
+        i = c.next;
+    }
+    Ok(at)
+}
+
+pub fn string_vec(data: &[u8], s: Span, out: &mut Vec<u8>) -> Result<usize, JsonError> {
+    if !string_ok(&data, s) {
+        return Err(err(json_scan::ERR_TYPE, s.start));
+    }
+    let from = s.start + 1;
+    let to = s.end - 1;
+    let need = body_len(&data, from, to);
+    if need == usize::MAX {
+        return Err(err(json_scan::ERR_SPAN, s.start));
+    }
+    let reserved = vec_try_reserve(&mut out, need);
+    if !reserved {
+        return Err(err(json_scan::ERR_ALLOC, need));
+    }
+    let mut buf = [0u8; 4];
+    let mut i = from;
+    while i < to
+        invariant from <= i && i <= to && to <= data.len() && buf.len() == 4
+        decreases to - i
+    {
+        let c = json_scan::char_at(&data, i, to);
+        if c.next == 0 {
+            return Err(err(json_scan::ERR_SPAN, i));
+        }
+        let w = utf8_put(&mut buf, 0, c.code);
+        if w == 0 {
+            return Err(err(json_scan::ERR_SPAN, i));
+        }
+        let room = vec_try_reserve(&mut out, w);
+        if !room {
+            return Err(err(json_scan::ERR_ALLOC, need));
+        }
+        vec_extend_from_slice(&mut out, &buf[0..w]);
+        i = c.next;
+    }
+    Ok(need)
+}
+
+pub fn string_body(data: &[u8], s: Span) -> Result<Span, JsonError> {
+    if !string_ok(&data, s) {
+        return Err(err(json_scan::ERR_TYPE, s.start));
+    }
+    let from = s.start + 1;
+    let to = s.end - 1;
+    let mut i = from;
+    while i < to
+        invariant from <= i && i <= to && to <= data.len()
+        decreases to - i
+    {
+        if data[i] == 92 {
+            return Err(err(json_scan::ERR_ESCAPE, i));
+        }
+        i += 1;
+    }
+    Ok(Span { start: from, end: to })
+}
+
+/// Whether the body `[from, to)` of a string token decodes to
+/// `text[tfrom..tto]`.
+fn body_equals(data: &[u8], from: usize, to: usize, text: &[u8], tfrom: usize, tto: usize) -> bool
+    requires from <= to && to <= data.len() && tfrom <= tto && tto <= text.len()
+{
+    let mut buf = [0u8; 4];
+    let mut i = from;
+    let mut j = tfrom;
+    while i < to
+        invariant from <= i && i <= to && to <= data.len()
+        invariant tfrom <= j && j <= tto && tto <= text.len() && buf.len() == 4
+        decreases to - i
+    {
+        let c = json_scan::char_at(&data, i, to);
+        if c.next == 0 {
+            return false;
+        }
+        let w = utf8_put(&mut buf, 0, c.code);
+        if w == 0 || tto - j < w {
+            return false;
+        }
+        let mut k: usize = 0;
+        while k < w
+            invariant k <= w && w <= 4 && w <= tto - j && tto <= text.len() && buf.len() == 4
+            decreases w - k
+        {
+            if text[j + k] != buf[k] {
+                return false;
+            }
+            k += 1;
+        }
+        j += w;
+        i = c.next;
+    }
+    j == tto
+}
+
+pub fn string_equals(data: &[u8], s: Span, text: &[u8]) -> bool {
+    if !string_ok(&data, s) {
+        return false;
+    }
+    body_equals(&data, s.start + 1, s.end - 1, &text, 0, text.len())
+}
+
+/// Compares the string bodies starting at `a` (bounded by `la`) and `b`
+/// (bounded by `lb`), each ending at an unescaped quote.
+fn order_at(data: &[u8], a: usize, la: usize, b: usize, lb: usize) -> u8
+    requires a <= la && la <= data.len() && b <= lb && lb <= data.len()
+    ensures result <= 3
+{
+    let mut i = a;
+    let mut j = b;
+    while i <= la && j <= lb
+        invariant a <= i && i <= la && b <= j && j <= lb && la <= data.len() && lb <= data.len()
+        decreases (la - i) + (lb - j)
+    {
+        let end_a = i >= la || data[i] == 34;
+        let end_b = j >= lb || data[j] == 34;
+        if end_a && end_b {
+            return ORDER_EQUAL;
+        }
+        if end_a {
+            return ORDER_LESS;
+        }
+        if end_b {
+            return ORDER_GREATER;
+        }
+        let ca = json_scan::char_at(&data, i, la);
+        let cb = json_scan::char_at(&data, j, lb);
+        if ca.next == 0 || cb.next == 0 {
+            return ORDER_ERROR;
+        }
+        if ca.code < cb.code {
+            return ORDER_LESS;
+        }
+        if ca.code > cb.code {
+            return ORDER_GREATER;
+        }
+        i = ca.next;
+        j = cb.next;
+    }
+    ORDER_ERROR
+}
+
+pub fn string_order(data: &[u8], a: Span, b: Span) -> u8 {
+    if !string_ok(&data, a) || !string_ok(&data, b) {
+        return ORDER_ERROR;
+    }
+    order_at(&data, a.start + 1, a.end - 1, b.start + 1, b.end - 1)
+}
+
+/// Whether `s` is exactly one number token.
+fn number_ok(data: &[u8], s: Span) -> bool
+    ensures result ==> s.start < s.end && s.end <= data.len()
+{
+    if !inside(&data, s) {
+        return false;
+    }
+    let mut fault = no_error();
+    let e = json_scan::number_end(&data, s.start, s.end, &mut fault);
+    e == s.end
+}
+
+/// Whether `[from, to)` holds only digits (and a leading minus at `from`).
+fn integer_digits(data: &[u8], from: usize, to: usize) -> bool
+    requires from <= to && to <= data.len()
+{
+    let mut i = from;
+    while i < to
+        invariant from <= i && i <= to && to <= data.len()
+        decreases to - i
+    {
+        let b = data[i];
+        if b == 46 || b == 101 || b == 69 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub fn is_integer(data: &[u8], s: Span) -> bool {
+    if !number_ok(&data, s) {
+        return false;
+    }
+    integer_digits(&data, s.start, s.end)
+}
+
+pub fn number_text(data: &[u8], s: Span) -> Result<Span, JsonError> {
+    if !number_ok(&data, s) {
+        return Err(err(json_scan::ERR_TYPE, s.start));
+    }
+    Ok(Span { start: s.start, end: s.end })
+}
+
+/// The magnitude of the digits `[from, to)`, or `bound + 1` once it exceeds
+/// `bound` (which must be below `u128::MAX`).
+fn magnitude(data: &[u8], from: usize, to: usize, bound: u128) -> u128
+    requires from <= to && to <= data.len() && bound < 340282366920938463463374607431768211455u128
+    ensures result <= bound + 1
+{
+    let mut v: u128 = 0;
+    let mut i = from;
+    while i < to
+        invariant from <= i && i <= to && to <= data.len() && v <= bound
+        decreases to - i
+    {
+        let b = data[i];
+        if b < 48 || b > 57 {
+            return bound + 1;
+        }
+        let d = (b - 48) as u128;
+        if v > 34028236692093846346337460743176821145u128 {
+            return bound + 1;
+        }
+        let t = v * 10;
+        if t > bound || bound - t < d {
+            return bound + 1;
+        }
+        v = t + d;
+        i += 1;
+    }
+    v
+}
+
+/// Reads the integer token `s`: its sign, and its magnitude capped at
+/// `bound + 1`. `fault` is set and 0 returned for a non-integer.
+fn integer(data: &[u8], s: Span, bound: u128, negative: &mut bool, fault: &mut JsonError) -> u128
+    requires bound < 340282366920938463463374607431768211455u128
+    ensures result <= bound + 1
+{
+    if !number_ok(&data, s) {
+        fault.kind = json_scan::ERR_TYPE;
+        fault.offset = s.start;
+        return 0;
+    }
+    if !integer_digits(&data, s.start, s.end) {
+        fault.kind = json_scan::ERR_FLOAT;
+        fault.offset = s.start;
+        return 0;
+    }
+    let mut from = s.start;
+    if data[from] == 45 {
+        negative = true;
+        from += 1;
+    }
+    let v = magnitude(&data, from, s.end, bound);
+    v
+}
+
+pub fn u64_value(data: &[u8], s: Span) -> Result<u64, JsonError> {
+    let mut fault = no_error();
+    let mut negative = false;
+    let bound: u128 = 18446744073709551615;
+    let v = integer(&data, s, bound, &mut negative, &mut fault);
+    if fault.kind != json_scan::ERR_NONE {
+        return Err(fault);
+    }
+    if !inside(&data, s) {
+        return Err(err(json_scan::ERR_TYPE, s.start));
+    }
+    if v > bound || (negative && v != 0) {
+        return Err(err(json_scan::ERR_RANGE, s.start));
+    }
+    Ok(v as u64)
+}
+
+pub fn i64_value(data: &[u8], s: Span) -> Result<i64, JsonError> {
+    let mut fault = no_error();
+    let mut negative = false;
+    let bound: u128 = 9223372036854775808;
+    let v = integer(&data, s, bound, &mut negative, &mut fault);
+    if fault.kind != json_scan::ERR_NONE {
+        return Err(fault);
+    }
+    if !inside(&data, s) {
+        return Err(err(json_scan::ERR_TYPE, s.start));
+    }
+    if v > bound || (!negative && v == bound) {
+        return Err(err(json_scan::ERR_RANGE, s.start));
+    }
+    if v == bound {
+        return Ok(i64::MIN);
+    }
+    let m = v as i64;
+    if negative {
+        return Ok(0 - m);
+    }
+    Ok(m)
+}
+
+pub fn u128_value(data: &[u8], s: Span) -> Result<u128, JsonError> {
+    let mut fault = no_error();
+    let mut negative = false;
+    let bound: u128 = 340282366920938463463374607431768211454;
+    let v = integer(&data, s, bound, &mut negative, &mut fault);
+    if fault.kind != json_scan::ERR_NONE {
+        return Err(fault);
+    }
+    if !inside(&data, s) {
+        return Err(err(json_scan::ERR_TYPE, s.start));
+    }
+    if negative && v != 0 {
+        return Err(err(json_scan::ERR_RANGE, s.start));
+    }
+    if v > bound {
+        // Exactly u128::MAX is the one value the capped magnitude cannot
+        // tell from an overflow; read it by comparing the text.
+        if is_u128_max(&data, s) {
+            return Ok(340282366920938463463374607431768211455u128);
+        }
+        return Err(err(json_scan::ERR_RANGE, s.start));
+    }
+    Ok(v)
+}
+
+/// Whether `s` is the decimal text of `u128::MAX`.
+fn is_u128_max(data: &[u8], s: Span) -> bool {
+    literal_is(&data, s, b"340282366920938463463374607431768211455")
+}
+
+pub fn i128_value(data: &[u8], s: Span) -> Result<i128, JsonError> {
+    let mut fault = no_error();
+    let mut negative = false;
+    let bound: u128 = 170141183460469231731687303715884105728;
+    let v = integer(&data, s, bound, &mut negative, &mut fault);
+    if fault.kind != json_scan::ERR_NONE {
+        return Err(fault);
+    }
+    if !inside(&data, s) {
+        return Err(err(json_scan::ERR_TYPE, s.start));
+    }
+    if v > bound || (!negative && v == bound) {
+        return Err(err(json_scan::ERR_RANGE, s.start));
+    }
+    if v == bound {
+        return Ok(i128::MIN);
+    }
+    let m = v as i128;
+    if negative {
+        return Ok(0 - m);
+    }
+    Ok(m)
+}
+
+pub fn raw(data: &[u8], s: Span, max_depth: usize) -> Result<Span, JsonError> {
+    if !inside(&data, s) {
+        return Err(err(json_scan::ERR_SPAN, s.start));
+    }
+    let mut fault = no_error();
+    let e = json_scan::value_end(&data, s.start, s.end, max_depth, &mut fault);
+    if e == 0 {
+        return Err(fault);
+    }
+    if e != s.end {
+        return Err(err(json_scan::ERR_SPAN, e));
+    }
+    Ok(Span { start: s.start, end: s.end })
+}
+
+/// The end of the name starting at `from`: the next NUL byte or the end.
+fn name_end(names: &[u8], from: usize) -> usize
+    requires from <= names.len()
+    ensures from <= result && result <= names.len()
+{
+    let mut i = from;
+    while i < names.len()
+        invariant from <= i && i <= names.len()
+        decreases names.len() - i
+    {
+        if names[i] == 0 {
+            return i;
+        }
+        i += 1;
+    }
+    i
+}
+
+/// Whether the NUL-separated `names` holds at most `MAX_NAMES` names.
+fn names_ok(names: &[u8]) -> bool {
+    let mut separators: usize = 0;
+    let mut i: usize = 0;
+    while i < names.len()
+        invariant i <= names.len() && separators <= i
+        decreases names.len() - i
+    {
+        if names[i] == 0 {
+            separators += 1;
+        }
+        i += 1;
+    }
+    separators < MAX_NAMES
+}
+
+/// The index of the first name equal to the key token `key` in the
+/// NUL-separated `names`, or `MAX_NAMES` when none matches.
+fn name_index(data: &[u8], key: Span, names: &[u8]) -> usize
+    requires key.start < key.end && key.end - key.start >= 2 && key.end <= data.len()
+    ensures result <= MAX_NAMES
+{
+    if names.len() == 0 {
+        return MAX_NAMES;
+    }
+    let mut index: usize = 0;
+    let mut from: usize = 0;
+    while from <= names.len()
+        invariant from <= names.len() && index < MAX_NAMES
+        decreases names.len() - from
+    {
+        let to = name_end(&names, from);
+        if body_equals(&data, key.start + 1, key.end - 1, &names, from, to) {
+            return index;
+        }
+        if to >= names.len() || index + 1 >= MAX_NAMES {
+            return MAX_NAMES;
+        }
+        index += 1;
+        from = to + 1;
+    }
+    MAX_NAMES
+}
+
+pub fn check_object(data: &[u8], object: Span, names: &[u8]) -> Result<u64, JsonError> {
+    if !object_ok(&data, object) {
+        return Err(err(json_scan::ERR_TYPE, object.start));
+    }
+    if !names_ok(&names) {
+        return Err(err(json_scan::ERR_NAMES, 0));
+    }
+    let mut mask: u64 = 0;
+    let mut at = object.start;
+    while at < object.end
+        invariant object.start <= at && at <= object.end && object.end <= data.len()
+        decreases object.end - at
+    {
+        let e = entry(&data, object, at);
+        if e.status == ENTRY_END {
+            return Ok(mask);
+        }
+        if e.status != ENTRY_ITEM {
+            return Err(e.error);
+        }
+        if e.key.end - e.key.start < 2 || e.key.end > data.len() {
+            return Err(err(json_scan::ERR_SYNTAX, e.key.start));
+        }
+        let index = name_index(&data, e.key, &names);
+        if index >= MAX_NAMES {
+            return Err(err(json_scan::ERR_UNKNOWN, e.key.start));
+        }
+        let bit = 1u64 <<% (index as u32);
+        if mask & bit != 0 {
+            return Err(err(json_scan::ERR_DUPLICATE, e.key.start));
+        }
+        mask = mask | bit;
+        at = e.next;
+    }
+    Ok(mask)
+}
+
+/// Orders the key tokens starting at `a` and `b` inside `[0, limit)`.
+fn key_less(data: &[u8], a: usize, b: usize, limit: usize) -> bool
+    requires limit <= data.len()
+{
+    if a >= limit || b >= limit {
+        return false;
+    }
+    order_at(&data, a + 1, limit, b + 1, limit) == ORDER_LESS
+}
+
+/// Restores the heap order below `start` in `keys[0..n]`.
+fn sift(data: &[u8], keys: &mut [usize], start: usize, n: usize, limit: usize)
+    requires n <= keys.len() && limit <= data.len()
+    ensures keys.len() == old(keys).len()
+{
+    let mut root = start;
+    while root < n
+        invariant n <= keys.len() && keys.len() == old(keys).len() && limit <= data.len()
+        decreases n - root
+    {
+        if root > (n - 1) / 2 {
+            return;
+        }
+        let child = 2 * root + 1;
+        if child >= n {
+            return;
+        }
+        let mut pick = child;
+        if child + 1 < n && key_less(&data, keys[child], keys[child + 1], limit) {
+            pick = child + 1;
+        }
+        if !key_less(&data, keys[root], keys[pick], limit) {
+            return;
+        }
+        slice_swap(&mut keys, root, pick);
+        root = pick;
+    }
+}
+
+/// Heap-sorts the key positions `keys[0..n]` by decoded key.
+fn sort_keys(data: &[u8], keys: &mut [usize], n: usize, limit: usize)
+    requires n <= keys.len() && limit <= data.len()
+    ensures keys.len() == old(keys).len()
+{
+    if n < 2 {
+        return;
+    }
+    let mut i = n / 2;
+    while i > 0
+        invariant i <= n && n <= keys.len() && keys.len() == old(keys).len() && limit <= data.len()
+        decreases i
+    {
+        i -= 1;
+        sift(&data, &mut keys, i, n, limit);
+    }
+    let mut last = n;
+    while last > 1
+        invariant last <= n && n <= keys.len() && keys.len() == old(keys).len() && limit <= data.len()
+        decreases last
+    {
+        last -= 1;
+        slice_swap(&mut keys, 0, last);
+        sift(&data, &mut keys, 0, last, limit);
+    }
+}
+
+pub fn unique_keys(data: &[u8], object: Span, scratch: &mut [usize]) -> Result<usize, JsonError> {
+    if !object_ok(&data, object) {
+        return Err(err(json_scan::ERR_TYPE, object.start));
+    }
+    let mut m: usize = 0;
+    let mut at = object.start;
+    while at < object.end
+        invariant object.start <= at && at <= object.end && object.end <= data.len()
+        invariant m <= scratch.len() && scratch.len() == old(scratch).len()
+        decreases object.end - at
+    {
+        let e = entry(&data, object, at);
+        if e.status == ENTRY_END {
+            break;
+        }
+        if e.status != ENTRY_ITEM {
+            return Err(e.error);
+        }
+        if m >= scratch.len() {
+            return Err(err(json_scan::ERR_SCRATCH, e.key.start));
+        }
+        scratch[m] = e.key.start;
+        m += 1;
+        at = e.next;
+    }
+    let limit = object.end;
+    sort_keys(&data, &mut scratch, m, limit);
+    let mut i: usize = 1;
+    while i < m
+        invariant 1 <= i && m <= scratch.len() && limit <= data.len()
+        decreases m - i
+    {
+        let a = scratch[i - 1];
+        let b = scratch[i];
+        if a >= limit || b >= limit {
+            return Err(err(json_scan::ERR_SPAN, a));
+        }
+        let order = order_at(&data, a + 1, limit, b + 1, limit);
+        if order == ORDER_EQUAL {
+            let later = if a > b { a } else { b };
+            return Err(err(json_scan::ERR_DUPLICATE, later));
+        }
+        if order == ORDER_ERROR {
+            return Err(err(json_scan::ERR_SPAN, a));
+        }
+        i += 1;
+    }
+    Ok(m)
+}

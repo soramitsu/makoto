@@ -1,0 +1,219 @@
+// HOTP (RFC 4226) with HMAC-SHA-1, and the HMAC-SHA-256 and HMAC-SHA-512
+// variants of RFC 6238: the counter block, dynamic truncation to 6, 7 or 8
+// digits, zero-padded formatting, parsing and constant-time comparison.
+//
+// The backend's `totp_code(secret, counter)` (niue-fi-core/backend/src/auth.rs)
+// is `hotp(secret, counter, 6)`; its window and replay rule is
+// `totp_time::verify_backend`.
+
+/// The HMAC of RFC 6238: SHA-1 (RFC 4226 and the services), SHA-256, SHA-512.
+pub const SHA1: u8 = 1;
+pub const SHA256: u8 = 2;
+pub const SHA512: u8 = 3;
+
+/// `parse_code` error: not exactly `digits` ASCII digits.
+pub const INVALID_CODE: u8 = 1;
+
+/// 10^digits for the digit counts RFC 4226 allows here (6, 7, 8).
+pub spec fn pow10(digits: int) -> int {
+    if digits == 6 {
+        1000000
+    } else if digits == 7 {
+        10000000
+    } else if digits == 8 {
+        100000000
+    } else {
+        1
+    }
+}
+
+/// Largest key `hotp` accepts.
+pub const MAX_KEY: usize = 1048576;
+
+/// The RFC 4226 counter block C: the counter as 8 bytes, most significant
+/// first.
+pub spec fn counter_bytes(counter: u64) -> [u8; 8] {
+    [
+        (counter >> 56) as% u8,
+        (counter >> 48) as% u8,
+        (counter >> 40) as% u8,
+        (counter >> 32) as% u8,
+        (counter >> 24) as% u8,
+        (counter >> 16) as% u8,
+        (counter >> 8) as% u8,
+        counter as% u8,
+    ]
+}
+
+/// RFC 4226 section 5.3: dynamic truncation of a 20-byte HMAC-SHA-1 value
+/// (offset = low four bits of the last byte, 31 bits from there, big-endian)
+/// reduced modulo 10^digits.
+pub spec fn truncated(mac: [u8; 20], digits: int) -> int {
+    ((mac[(mac[19] % 16) as int] % 128) as int * 16777216
+        + mac[(mac[19] % 16) as int + 1] as int * 65536 + mac[(mac[19] % 16) as int + 2] as int * 256
+        + mac[(mac[19] % 16) as int + 3] as int) % pow10(digits)
+}
+
+/// HOTP(K, C) of RFC 4226 with `digits` digits: HMAC-SHA-1 (hmac_sha1's
+/// `keyed_mac`, RFC 2104) of the key over the counter block, truncated.
+pub spec fn hotp_value(key: Seq<u8>, counter: u64, digits: int) -> int {
+    truncated(hmac_sha1::keyed_mac(key, hmac_sha1::block_digest(key), counter_bytes(counter)@), digits)
+}
+
+/// The 8-byte big-endian counter block.
+pub fn counter_block(counter: u64) -> [u8; 8]
+    ensures result == counter_bytes(counter)
+    ensures counter == 0 ==> result == [0u8; 8];
+
+example counter_block(1) == [0u8, 0, 0, 0, 0, 0, 0, 1];
+example counter_block(258) == [0u8, 0, 0, 0, 0, 0, 1, 2];
+example counter_block(0) != [1u8, 0, 0, 0, 0, 0, 0, 0];
+
+/// Dynamic truncation of `mac` reduced to `digits` decimal digits.
+pub fn truncate(mac: &[u8; 20], digits: u32) -> u32
+    requires 6 <= digits && digits <= 8
+    ensures result as int == ((mac[(mac[19] % 16) as int] % 128) as int * 16777216
+        + mac[(mac[19] % 16) as int + 1] as int * 65536 + mac[(mac[19] % 16) as int + 2] as int * 256
+        + mac[(mac[19] % 16) as int + 3] as int) % pow10(digits as int)
+    ensures (result as int) < pow10(digits as int)
+    ensures result as int == truncated(mac, digits as int);
+
+example truncate([204u8, 147, 207, 24, 80, 141, 148, 147, 76, 100, 182, 93, 139, 167, 102, 127, 183, 205, 228, 176], 6) == 755224;
+example truncate([117u8, 164, 138, 25, 212, 203, 225, 0, 100, 78, 138, 193, 57, 126, 234, 116, 122, 45, 51, 171], 6) == 287082;
+example truncate([11u8, 172, 183, 250, 8, 47, 239, 48, 120, 34, 17, 147, 139, 193, 197, 231, 4, 22, 255, 68], 6) == 359152;
+example truncate([102u8, 194, 130, 39, 208, 58, 45, 85, 41, 38, 47, 240, 22, 161, 230, 239, 118, 85, 126, 206], 6) == 969429;
+example truncate([169u8, 4, 201, 0, 166, 75, 53, 144, 152, 116, 179, 62, 97, 197, 147, 138, 142, 21, 237, 28], 6) == 338314;
+example truncate([163u8, 126, 120, 61, 123, 114, 51, 192, 131, 212, 246, 41, 38, 199, 162, 95, 35, 141, 3, 22], 6) == 254676;
+example truncate([188u8, 156, 210, 133, 97, 4, 44, 131, 242, 25, 50, 77, 60, 96, 114, 86, 192, 50, 114, 174], 6) == 287922;
+example truncate([164u8, 251, 150, 12, 11, 192, 110, 30, 171, 184, 4, 229, 179, 151, 205, 196, 180, 85, 150, 250], 6) == 162583;
+example truncate([27u8, 60, 137, 246, 94, 108, 158, 136, 48, 18, 5, 40, 35, 68, 63, 4, 139, 67, 50, 219], 6) == 399871;
+example truncate([22u8, 55, 64, 152, 9, 166, 121, 220, 105, 130, 7, 49, 12, 140, 127, 192, 114, 144, 217, 229], 6) == 520489;
+example truncate([204u8, 147, 207, 24, 80, 141, 148, 147, 76, 100, 182, 93, 139, 167, 102, 127, 183, 205, 228, 176], 8) == 84755224;
+example truncate([204u8, 147, 207, 24, 80, 141, 148, 147, 76, 100, 182, 93, 139, 167, 102, 127, 183, 205, 228, 176], 6) != 0;
+
+/// HOTP(key, counter) with `digits` digits: exactly `hotp_value`.
+pub fn hotp(key: &[u8], counter: u64, digits: u32) -> u32
+    requires key.len() <= MAX_KEY && 6 <= digits && digits <= 8
+    ensures result as int == hotp_value(key@, counter, digits as int)
+    ensures (result as int) < pow10(digits as int);
+
+example hotp(b"12345678901234567890", 0, 6) == 755224;
+example hotp(b"12345678901234567890", 1, 6) == 287082;
+example hotp(b"12345678901234567890", 2, 6) == 359152;
+example hotp(b"12345678901234567890", 3, 6) == 969429;
+example hotp(b"12345678901234567890", 4, 6) == 338314;
+example hotp(b"12345678901234567890", 5, 6) == 254676;
+example hotp(b"12345678901234567890", 6, 6) == 287922;
+example hotp(b"12345678901234567890", 7, 6) == 162583;
+example hotp(b"12345678901234567890", 8, 6) == 399871;
+example hotp(b"12345678901234567890", 9, 6) == 520489;
+example hotp(b"12345678901234567890", 0, 6) != 1000000;
+
+/// `truncated` for a tag of 20 or more bytes (the 32- and 64-byte tags of
+/// RFC 6238's HMAC-SHA-256 and HMAC-SHA-512): the offset is the low four
+/// bits of the last byte.
+pub spec fn truncated_tag(mac: Seq<u8>, digits: int) -> int
+    requires mac.len() >= 20
+{
+    ((mac[(mac[mac.len() - 1] % 16) as int] % 128) as int * 16777216
+        + mac[(mac[mac.len() - 1] % 16) as int + 1] as int * 65536
+        + mac[(mac[mac.len() - 1] % 16) as int + 2] as int * 256
+        + mac[(mac[mac.len() - 1] % 16) as int + 3] as int) % pow10(digits)
+}
+
+/// RFC 6238 `generateTOTP` at counter `counter` with the HMAC `alg`:
+/// `hotp_value` for `SHA1`; HMAC-SHA-256 (hmac's `keyed_mac`) or
+/// HMAC-SHA-512 (hmac_sha512's) over the counter block, truncated, for the
+/// others.
+pub spec fn hotp_value_with(alg: u8, key: Seq<u8>, counter: u64, digits: int) -> int {
+    if alg == SHA256 {
+        truncated_tag(hmac::keyed_mac(key, hmac::block_digest(key), counter_bytes(counter)@)@, digits)
+    } else if alg == SHA512 {
+        truncated_tag(hmac_sha512::keyed_mac(key, hmac_sha512::block_digest(key), counter_bytes(counter)@)@, digits)
+    } else {
+        hotp_value(key, counter, digits)
+    }
+}
+
+/// Dynamic truncation (RFC 4226 5.3) of a tag of 20 or more bytes: the offset
+/// is the low four bits of the last byte. For the 32- and 64-byte tags of
+/// RFC 6238's HMAC-SHA-256 and HMAC-SHA-512.
+pub fn truncate_tag(mac: &[u8], digits: u32) -> u32
+    requires 20 <= mac.len() && 6 <= digits && digits <= 8
+    ensures result as int == ((mac[(mac[mac.len() - 1] % 16) as int] % 128) as int * 16777216
+        + mac[(mac[mac.len() - 1] % 16) as int + 1] as int * 65536
+        + mac[(mac[mac.len() - 1] % 16) as int + 2] as int * 256
+        + mac[(mac[mac.len() - 1] % 16) as int + 3] as int) % pow10(digits as int)
+    ensures (result as int) < pow10(digits as int)
+    ensures result as int == truncated_tag(mac@, digits as int);
+
+example truncate_tag([57u8, 37, 20, 201, 221, 65, 101, 212, 112, 148, 86, 6, 44, 120, 224, 78, 22, 230, 135, 24, 81, 89, 81, 51, 59, 219, 139, 38, 202, 163, 5, 60], 8) == 46119246;
+example truncate_tag([111u8, 118, 243, 36, 35, 12, 239, 218, 29, 63, 101, 48, 154, 11, 173, 179, 110, 252, 233, 82, 138, 218, 100, 150, 125, 113, 228, 233, 215, 76, 74, 163, 127, 231, 101, 15, 147, 26, 184, 109, 220, 204, 45, 56, 150, 45, 114, 14, 230, 38, 162, 15, 235, 49, 27, 72, 90, 146, 227, 187, 7, 150, 223, 40], 8) == 90693936;
+example truncate_tag([204u8, 147, 207, 24, 80, 141, 148, 147, 76, 100, 182, 93, 139, 167, 102, 127, 183, 205, 228, 176], 6) == 755224;
+example truncate_tag([204u8, 147, 207, 24, 80, 141, 148, 147, 76, 100, 182, 93, 139, 167, 102, 127, 183, 205, 228, 176], 6) != 1000000;
+
+/// HOTP with the HMAC `alg` (`SHA1`, `SHA256` or `SHA512`): RFC 6238's
+/// `generateTOTP` at a counter. `SHA1` is exactly `hotp`.
+pub fn hotp_with(alg: u8, key: &[u8], counter: u64, digits: u32) -> u32
+    requires 1 <= alg && alg <= 3 && key.len() <= MAX_KEY && 6 <= digits && digits <= 8
+    ensures result as int == hotp_value_with(alg, key@, counter, digits as int)
+    ensures alg == SHA1 ==> result as int == hotp_value(key@, counter, digits as int)
+    ensures (result as int) < pow10(digits as int);
+
+example hotp_with(SHA256, b"12345678901234567890123456789012", 1, 8) == 46119246;
+example hotp_with(SHA512, b"1234567890123456789012345678901234567890123456789012345678901234", 1, 8) == 90693936;
+example hotp_with(SHA1, b"12345678901234567890", 1, 8) == 94287082;
+example hotp_with(SHA256, b"12345678901234567890123456789012", 1, 8) != 100000000;
+
+/// Writes `code` as exactly `digits` decimal digits with leading zeros to the
+/// front of `out`. False, with `out` unchanged, when `digits` is not 6, 7 or
+/// 8, `code` has more digits, or `out` is shorter.
+pub fn format(code: u32, digits: u32, out: &mut [u8]) -> bool
+    ensures result ==> 6 <= digits && digits <= 8 && digits as int <= out.len()
+        && (code as int) < pow10(digits as int)
+    ensures result ==> forall |k in 0..digits as int| 48 <= out[k] && out[k] <= 57
+    ensures !result ==> forall |k in 0..out.len()| out[k] == old(out)[k]
+    ensures out.len() == old(out).len();
+
+example format(1234, 6, [0u8; 6] => [48u8, 48, 49, 50, 51, 52]) == true;
+example format(7081804, 8, [0u8; 8] => [48u8, 55, 48, 56, 49, 56, 48, 52]) == true;
+example format(1000000, 6, [0u8; 6] => [0u8; 6]) == false;
+example format(1234, 6, [0u8; 5] => [0u8; 5]) == false;
+example format(1234, 6, [0u8; 6] => [48u8, 48, 49, 50, 51, 52]) != false;
+
+/// Constant-time equality of two codes: no branch or early exit depends on
+/// their values.
+pub fn code_equal(a: u32, b: u32) -> bool
+    ensures result == (a == b);
+
+example code_equal(755224, 755224) == true;
+example code_equal(755224, 755225) == false;
+example code_equal(0, 2147483648) == false;
+example code_equal(755224, 755224) != false;
+
+/// Constant-time equality of two submitted code strings (subtle::equal):
+/// the time depends only on the lengths.
+pub fn text_equal(a: &[u8], b: &[u8]) -> bool
+    ensures result ==> a.len() == b.len();
+
+example text_equal(b"755224", b"755224") == true;
+example text_equal(b"755224", b"755225") == false;
+example text_equal(b"755224", b"75522") == false;
+example text_equal(b"755224", b"75522") != true;
+
+/// Exactly `digits` ASCII digits (6, 7 or 8) and their decimal value; for 6
+/// digits this is the `otp::parse_code` the backend applies to a submitted
+/// TOTP code. Anything else (signs, spaces, other lengths) is `INVALID_CODE`.
+pub fn parse_code(text: &[u8], digits: u32) -> Result<u32, u8>
+    ensures is_ok(result) ==> 6 <= digits && digits <= 8 && text.len() == digits as int
+        && (unwrap_spec(result) as int) < pow10(digits as int)
+    ensures is_ok(result) ==> forall |k in 0..text.len()| 48 <= text[k] && text[k] <= 57
+    ensures is_err(result) ==> result == Err(INVALID_CODE);
+
+example parse_code(b"755224", 6) == Ok(755224);
+example parse_code(b"000001", 6) == Ok(1);
+example parse_code(b"07081804", 8) == Ok(7081804);
+example parse_code(b"75522", 6) == Err(INVALID_CODE);
+example parse_code(b"+55224", 6) == Err(INVALID_CODE);
+example parse_code(b"7552240", 6) == Err(INVALID_CODE);
+example parse_code(b"75522", 6) != Ok(75522);

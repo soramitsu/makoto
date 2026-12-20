@@ -1,0 +1,72 @@
+// Review F4, after the fix: the same three mutants as ../cors_contract_probe (every
+// origin allowed, every request with a field approved, field 0 echoed), now under the
+// contracts libraries/http1/src/h1_cors.spec.mkt proves. `kamotsu check` must refuse
+// each of them with an open obligation on the allow-list clauses.
+//
+//   XDG_CACHE_HOME=$PWD/target/xdg-cache $K --package . check     # expected: refused
+
+use h1_cors::in_list;
+use h1_cors::origin_name;
+use h1_cors::no_origin_between;
+use h1_cors::first_origin_listed;
+
+pub const CORS_NOT_PREFLIGHT: i64 = 0;
+pub const CORS_PREFLIGHT_OK: i64 = 1;
+pub const E_CORS_MISSING_ORIGIN: i64 = -60;
+pub const E_CORS_HEADERS_NOT_ALLOWED: i64 = -65;
+
+/// Mutant: every origin is allowed (the allow-list is ignored).
+fn mutant_origin_allowed(origins: &[u8], any_origin: bool, data: &[u8], s: usize, e: usize)
+    -> bool
+    ensures any_origin ==> result
+    ensures !any_origin && result ==> s <= e && e <= data.len()
+    ensures !any_origin && result ==> in_list(origins@, data@, s as int, e as int)
+{
+    if any_origin {
+        return true;
+    }
+    s <= e && e <= data.len()
+}
+
+/// Mutant: every request with at least one field is an approved preflight.
+fn mutant_preflight(
+    data: &[u8],
+    fields: &[usize],
+    count: usize,
+    origins: &[u8],
+    any_origin: bool,
+) -> i64
+    ensures result == CORS_NOT_PREFLIGHT || result == CORS_PREFLIGHT_OK
+        || (E_CORS_HEADERS_NOT_ALLOWED <= result && result <= E_CORS_MISSING_ORIGIN)
+    ensures count == 0 ==> result == CORS_NOT_PREFLIGHT
+    ensures result == CORS_PREFLIGHT_OK && !any_origin
+        ==> first_origin_listed(origins@, data@, fields@, count as int, 0)
+{
+    if count == 0 {
+        return CORS_NOT_PREFLIGHT;
+    }
+    CORS_PREFLIGHT_OK
+}
+
+/// Mutant: echo field 0 as the allowed Origin, whatever its name and value.
+fn mutant_actual(data: &[u8], fields: &[usize], count: usize, origins: &[u8], any_origin: bool)
+    -> i64
+    ensures result >= -1
+    ensures result >= 0 ==> result < count && 4 * result + 4 <= fields.len()
+    ensures result >= 0 ==> origin_name(data@, fields[4 * result] as int, fields[4 * result + 1] as int)
+    ensures result >= 0 ==> no_origin_between(data@, fields@, 0, result as int)
+    ensures result >= 0 && !any_origin
+        ==> in_list(origins@, data@, fields[4 * result + 2] as int, fields[4 * result + 3] as int)
+{
+    let none: i64 = -1;
+    if count > 0 && fields.len() >= 4 {
+        return 0;
+    }
+    none
+}
+
+fn main() -> u8
+    uses io
+{
+    0
+}

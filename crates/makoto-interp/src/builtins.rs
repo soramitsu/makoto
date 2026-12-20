@@ -532,7 +532,8 @@ impl<'p> Machine<'p> {
                 fill(val_mut(params, 0)?, &bytes)?;
                 Ok(Outcome::Done(int(0)))
             }
-            // `fs`, `net` and the cryptographic operations (D-197).
+            // `fs`, `net` and the cryptographic operations (D-197), and process hardening
+            // (`env`, D-206): a test world has no process attributes to change.
             _ => Err(Abort::Io(std::io::Error::other(format!("{} requires checked native execution", op.name())))),
         }
     }

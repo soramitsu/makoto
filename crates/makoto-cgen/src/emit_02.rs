@@ -403,6 +403,19 @@ impl Function<'_, '_> {
         }
     }
 
+    /// The data pointer and length of an array constant lent as a slice of any element type,
+    /// for an intrinsic that reads it in place (`vec_extend_from_slice`).
+    fn constant_slice(&mut self, n: u32, span: Span) -> GenResult<(String, String)> {
+        match self.register_constant(n, true, span)?.base(self.program) {
+            Ty::Array(element, 0) => {
+                let element = self.layout.name(&element, span)?;
+                Ok((format!("&({element}){{0}}"), "UINT64_C(0)".to_owned()))
+            }
+            Ty::Array(_, len) => Ok((format!("mk_const{n}.data"), format!("UINT64_C({len})"))),
+            _ => Err(bad_core(span, "a slice loan of a constant that is not an array")),
+        }
+    }
+
     /// `Arg::Const(n)`: a shared loan of package constant `n`.
     fn constant_loan(&mut self, n: u32, formal: &Ty, span: Span) -> GenResult<String> {
         let as_slice = matches!(self.shape(formal), Ty::Slice(_));
@@ -801,10 +814,15 @@ impl Function<'_, '_> {
                 let t = self.element(&param_ty(0)?, span)?;
                 let p = self.layout.name(&t, span)?;
                 let (_, v) = self.loan_arg(&args[0], span)?;
-                let Arg::Shared(s) = &args[1] else {
-                    return Err(bad_core(span, "vec_extend_from_slice takes a shared slice"));
+                // The source is a shared loan of a place or of a package constant (`&C`).
+                let (data, len) = match &args[1] {
+                    Arg::Shared(s) => {
+                        let (_, data, len) = self.slice_parts(s, span)?;
+                        (data, len)
+                    }
+                    Arg::Const(n) => self.constant_slice(*n, span)?,
+                    _ => return Err(bad_core(span, "vec_extend_from_slice takes a shared slice")),
                 };
-                let (_, data, len) = self.slice_parts(s, span)?;
                 self.out.begin("");
                 self.out.line(format!("uint64_t count = {len};"));
                 self.guard(format!("count > ({v}).cap - ({v}).len"));

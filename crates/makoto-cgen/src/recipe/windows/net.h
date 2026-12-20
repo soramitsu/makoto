@@ -42,7 +42,8 @@ WIN int recv(uintptr_t, void *, int, int);
 WIN int shutdown(uintptr_t, int);
 WIN int closesocket(uintptr_t);
 
-enum { WS_WOULD_BLOCK = 10035, WS_SOL_SOCKET = 0xffff, WS_EXCLUSIVEADDRUSE = -5, WS_ERROR = 0x1007 };
+enum { WS_WOULD_BLOCK = 10035, WS_SOL_SOCKET = 0xffff, WS_EXCLUSIVEADDRUSE = -5, WS_ERROR = 0x1007,
+       WS_IPPROTO_TCP = 6, WS_TCP_NODELAY = 1 };
 
 /* Use the same negative status codes as the other services hosts. Never
  * expose raw WSA error numbers outside the host contract's [-4095, -1]. */
@@ -362,6 +363,29 @@ int64_t mk_os_shutdown(int64_t h, uint8_t how) {
 }
 
 int64_t mk_os_net_close(int64_t h) { return close_handle(h, STREAM | LISTENER); }
+
+/* D-214: no Unix domain sockets in this runtime yet (Windows has AF_UNIX since 10 1803,
+ * but nothing here is built or run on Windows). Nothing is opened. */
+int64_t mk_os_unix_connect(const uint8_t *path, uint64_t cap, uint64_t n, uint32_t ms) {
+    (void)path;
+    (void)cap;
+    (void)n;
+    (void)ms;
+    return -95; // ENOTSUP
+}
+
+/* D-213: TCP_NODELAY on a connected stream, plain or TLS; a listener is -EBADF. */
+int64_t mk_os_tcp_nodelay(int64_t h, uint8_t on) {
+    if (on > 1) return -22;
+    slot *s;
+    int64_t result = ws_acquire(h, STREAM, &s);
+    if (result) return result;
+    int value = on;
+    if (setsockopt(s->raw, WS_IPPROTO_TCP, WS_TCP_NODELAY, &value, sizeof value))
+        result = ws_error(WSAGetLastError());
+    ws_release(s);
+    return result;
+}
 #ifdef MAKOTO_WINDOWS_CRYPTO
 
 int64_t mk_tls_wait(slot *s, int writing, uint64_t deadline) {
@@ -371,7 +395,8 @@ int64_t mk_tls_wait(slot *s, int writing, uint64_t deadline) {
 static int64_t ws_upgrade(int64_t h, const uint8_t *host, uint64_t cap, uint64_t n,
                           const uint8_t *ca, uint64_t ca_len, const uint8_t *cert, uint64_t cert_len,
                           const uint8_t *key, uint64_t key_len, const uint8_t *alpn, uint64_t ac,
-                          uint64_t an, enum mk_tls_mode mode, uint64_t deadline) {
+                          uint64_t an, enum mk_tls_mode mode, uint64_t deadline,
+                          bool no_client_auth) {
     slot *s;
     int64_t err = ws_acquire(h, STREAM, &s);
     if (err) return err;
@@ -382,6 +407,14 @@ static int64_t ws_upgrade(int64_t h, const uint8_t *host, uint64_t cap, uint64_t
     }
     mk_tls *session = NULL;
     if (n > cap || an > ac) err = -22;
+    // os_tls_client trusts exactly ca_pem, and os_tls_server requires a client certificate
+    // chaining to it: an empty one is refused (D-208, D-210), never replaced by the default
+    // store or read as "no client authentication", which only
+    // os_tls_server_no_client_auth asks for. The stream is closed below like any rejected
+    // argument.
+    if ((mode == MK_TLS_CLIENT || (mode == MK_TLS_SERVER && !no_client_auth)) && ca_len == 0)
+        err = -22;
+    if (no_client_auth && ca_len != 0) err = -22;
     if (!err) err = cancelled();
     if (!err) {
         // Loading the trust store can touch the file system.
@@ -408,12 +441,12 @@ static int64_t ws_upgrade(int64_t h, const uint8_t *host, uint64_t cap, uint64_t
 
 int64_t mk_os_tls_connect(int64_t h, const uint8_t *host, uint64_t cap, uint64_t n,
                           const uint8_t *alpn, uint64_t ac, uint64_t an) {
-    return ws_upgrade(h, host, cap, n, NULL, 0, NULL, 0, NULL, 0, alpn, ac, an, MK_TLS_CONNECT, 0);
+    return ws_upgrade(h, host, cap, n, NULL, 0, NULL, 0, NULL, 0, alpn, ac, an, MK_TLS_CONNECT, 0, false);
 }
 
 int64_t mk_os_tls_verified(int64_t h, const uint8_t *host, uint64_t cap, uint64_t n,
                            const uint8_t *alpn, uint64_t ac, uint64_t an) {
-    return ws_upgrade(h, host, cap, n, NULL, 0, NULL, 0, NULL, 0, alpn, ac, an, MK_TLS_VERIFIED, 0);
+    return ws_upgrade(h, host, cap, n, NULL, 0, NULL, 0, NULL, 0, alpn, ac, an, MK_TLS_VERIFIED, 0, false);
 }
 
 int64_t mk_os_tls_client(int64_t h, const uint8_t *host, uint64_t cap, uint64_t n,
@@ -421,14 +454,21 @@ int64_t mk_os_tls_client(int64_t h, const uint8_t *host, uint64_t cap, uint64_t 
                          const uint8_t *key, uint64_t key_len, const uint8_t *alpn,
                          uint64_t alpn_len, uint64_t deadline) {
     return ws_upgrade(h, host, cap, n, ca, ca_len, cert, cert_len, key, key_len,
-                      alpn, alpn_len, alpn_len, MK_TLS_CLIENT, deadline);
+                      alpn, alpn_len, alpn_len, MK_TLS_CLIENT, deadline, false);
 }
 
 int64_t mk_os_tls_server(int64_t h, const uint8_t *ca, uint64_t ca_len,
                          const uint8_t *cert, uint64_t cert_len, const uint8_t *key, uint64_t key_len,
                          const uint8_t *alpn, uint64_t alpn_len, uint64_t deadline) {
     return ws_upgrade(h, NULL, 0, 0, ca, ca_len, cert, cert_len, key, key_len,
-                      alpn, alpn_len, alpn_len, MK_TLS_SERVER, deadline);
+                      alpn, alpn_len, alpn_len, MK_TLS_SERVER, deadline, false);
+}
+
+int64_t mk_os_tls_server_no_client_auth(int64_t h, const uint8_t *cert, uint64_t cert_len,
+                                        const uint8_t *key, uint64_t key_len,
+                                        const uint8_t *alpn, uint64_t alpn_len, uint64_t deadline) {
+    return ws_upgrade(h, NULL, 0, 0, NULL, 0, cert, cert_len, key, key_len,
+                      alpn, alpn_len, alpn_len, MK_TLS_SERVER, deadline, true);
 }
 
 static int64_t ws_tls_read(int64_t h, uint8_t *out, uint64_t cap, bool der) {

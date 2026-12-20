@@ -1,0 +1,63 @@
+use h1_fields::find_field;
+use h1_fields::single_field;
+
+pub fn is_success(status: u16) -> bool {
+    status >= 200 && status <= 299
+}
+
+/// Copy the value of field `i` (an index `find_field` or `single_field`
+/// returned) into `out`: its length, -1 for spans outside `head`, -2 when
+/// `out` is too small.
+fn copy_value(head: &[u8], fields: &[usize], i: i64, out: &mut [u8]) -> i64
+    ensures out.len() == old(out).len()
+    ensures result >= -2
+    ensures result >= 0 ==> result <= out.len()
+    ensures result < 0 ==> forall |j in 0..out.len()| out[j] == old(out)[j]
+{
+    if i < 0 || i > 1000000 {
+        return -1;
+    }
+    let k: usize = i as usize;
+    if 4 * k + 4 > fields.len() {
+        return -1;
+    }
+    let s: usize = fields[4 * k + 2];
+    let e: usize = fields[4 * k + 3];
+    if s > e || e > head.len() {
+        return -1;
+    }
+    let n: usize = e - s;
+    if n > out.len() || n > 9223372036854775807 {
+        return -2;
+    }
+    let mut j: usize = 0;
+    while j < n
+        invariant j <= n && n <= out.len() && s <= e && e <= head.len() && n == e - s
+        invariant n <= 9223372036854775807
+        invariant out.len() == old(out).len()
+        decreases n - j
+    {
+        out[j] = head[s + j];
+        j = j + 1;
+    }
+    n as i64
+}
+
+pub fn header_value(head: &[u8], fields: &[usize], count: usize, name: &[u8], out: &mut [u8]) -> i64 {
+    let i: i64 = find_field(&head, &fields, count, 0, &name);
+    if i < 0 {
+        return -1;
+    }
+    copy_value(&head, &fields, i, &mut out)
+}
+
+pub fn single_header_value(head: &[u8], fields: &[usize], count: usize, name: &[u8], out: &mut [u8]) -> i64 {
+    let i: i64 = single_field(&head, &fields, count, &name);
+    if i == -2 {
+        return -3;
+    }
+    if i < 0 {
+        return -1;
+    }
+    copy_value(&head, &fields, i, &mut out)
+}

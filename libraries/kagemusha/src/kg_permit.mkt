@@ -1,0 +1,429 @@
+use kg_bytes::put;
+use kg_bytes::put_byte;
+use kg_bytes::put_le16;
+use kg_bytes::put_le64;
+use kg_bytes::zero_at;
+use kg_bytes::get_le64;
+use kg_bytes::same_at;
+use kg_frame::check_header;
+use kg_frame::SCHEMA_PERMIT;
+use kg_crc64::payload_crc;
+
+pub fn window_valid(created_at_ms: u64, expires_at_ms: u64, observed_at_ms: u64) -> bool {
+    created_at_ms != 0 && expires_at_ms > created_at_ms && observed_at_ms >= created_at_ms
+        && observed_at_ms < expires_at_ms
+}
+
+pub fn body_valid(platform: u8, purpose: u8, digests: &[u8], created_at_ms: u64, expires_at_ms: u64,
+    observed_at_ms: u64) -> bool {
+    if digests.len() != 544 {
+        return false;
+    }
+    if !(platform == 1 || platform == 2) || !(purpose == 1 || purpose == 2) {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < 17
+        invariant i <= 17 && digests.len() == 544
+        decreases 17 - i
+    {
+        let z: bool = zero_at(&digests, 32 * i, 32);
+        if z {
+            return false;
+        }
+        i += 1;
+    }
+    window_valid(created_at_ms, expires_at_ms, observed_at_ms)
+}
+
+pub fn transcript(platform: u8, purpose: u8, digests: &[u8], created_at_ms: u64, expires_at_ms: u64,
+    observed_at_ms: u64, out: &mut [u8]) -> Option<usize> {
+    if out.len() < 574 || digests.len() != 544 {
+        return None;
+    }
+    let a: Option<usize> = put(&mut out, 6, &digests);
+    let b: Option<usize> = put_le64(&mut out, 550, created_at_ms);
+    let c: Option<usize> = put_le64(&mut out, 558, expires_at_ms);
+    let d: Option<usize> = put_le64(&mut out, 566, observed_at_ms);
+    let e: Option<usize> = put_le16(&mut out, 4, 1);
+    let f: Option<usize> = put_le16(&mut out, 0, 1);
+    out[2] = platform;
+    out[3] = purpose;
+    Some(574)
+}
+
+pub fn signing_message(transcript: &[u8], scratch: &mut [u8]) -> Option<[u8; 32]> {
+    if transcript.len() != 574 || scratch.len() < 616 {
+        return None;
+    }
+    let domain: [u8; 34] = MESSAGE_DOMAIN;
+    let a: Option<usize> = put(&mut scratch, 0, &domain);
+    let b: Option<usize> = put_le64(&mut scratch, 34, 574);
+    let c: Option<usize> = put(&mut scratch, 42, &transcript);
+    Some(sha2::digest(&scratch[0..616]))
+}
+
+pub fn scope_label_len(role: u8) -> usize {
+    if role == 1 {
+        return 14;
+    }
+    if role == 2 {
+        return 2;
+    }
+    if role == 3 {
+        return 5;
+    }
+    if role == 4 {
+        return 7;
+    }
+    0
+}
+
+fn put_label(out: &mut [u8], at: usize, role: u8) -> Option<usize>
+    ensures out.len() == old(out).len()
+{
+    if role == 1 {
+        let label: [u8; 14] = [115, 101, 114, 118, 105, 99, 101, 45, 111, 114, 105, 103, 105, 110];
+        return put(&mut out, at, &label);
+    }
+    if role == 2 {
+        let label: [u8; 2] = [102, 105];
+        return put(&mut out, at, &label);
+    }
+    if role == 3 {
+        let label: [u8; 5] = [97, 99, 116, 111, 114];
+        return put(&mut out, at, &label);
+    }
+    if role == 4 {
+        let label: [u8; 7] = [114, 101, 108, 101, 97, 115, 101];
+        return put(&mut out, at, &label);
+    }
+    None
+}
+
+pub fn scope_preimage(role: u8, original: &[u8], out: &mut [u8]) -> Option<usize> {
+    if role == 0 || role > 4 || original.len() == 0 || original.len() > 16384 {
+        return None;
+    }
+    let label: usize = scope_label_len(role);
+    let total: usize = 33 + label + 9 + original.len();
+    if total > out.len() {
+        return None;
+    }
+    let domain: [u8; 33] = SCOPE_DOMAIN;
+    let a: Option<usize> = put(&mut out, 0, &domain);
+    let b: Option<usize> = put_label(&mut out, 33, role);
+    let c: Option<usize> = put_byte(&mut out, 33 + label, 0);
+    let d: Option<usize> = put_le64(&mut out, 34 + label, original.len() as u64);
+    let e: Option<usize> = put(&mut out, 42 + label, &original);
+    Some(total)
+}
+
+pub fn scope_digest(role: u8, original: &[u8], scratch: &mut [u8]) -> Option<[u8; 32]> {
+    let n: Option<usize> = scope_preimage(role, &original, &mut scratch);
+    match n {
+        Some(len) => {
+            if len > scratch.len() {
+                return None;
+            }
+            Some(sha2::digest(&scratch[0..len]))
+        },
+        None => None,
+    }
+}
+
+pub fn original_bound(tag: u8) -> usize {
+    if tag == 1 || tag == 3 || tag == 4 || tag == 7 {
+        return 1024;
+    }
+    if tag == 2 || tag == 5 {
+        return 512;
+    }
+    if tag == 6 {
+        return 4096;
+    }
+    0
+}
+
+pub fn originals_append(out: &mut [u8], at: usize, tag: u8, original: &[u8]) -> Option<usize> {
+    let bound: usize = original_bound(tag);
+    if bound == 0 || original.len() == 0 || original.len() > bound {
+        return None;
+    }
+    if at > out.len() {
+        return None;
+    }
+    if out.len() - at < 9 || original.len() > out.len() - at - 9 {
+        return None;
+    }
+    let a: Option<usize> = put_byte(&mut out, at, tag);
+    let b: Option<usize> = put_le64(&mut out, at + 1, original.len() as u64);
+    let c: Option<usize> = put(&mut out, at + 9, &original);
+    Some(at + 9 + original.len())
+}
+
+/// The fixed length bytes of a 713-byte permit frame.
+fn lengths_ok(s: &[u8]) -> bool
+    requires s.len() == 713
+{
+    if s[40] != 222 || s[41] != 4 || s[42] != 2 || s[45] != 4 || s[50] != 4 || s[55] != 201 || s[56] != 1 {
+        return false;
+    }
+    if s[621] != 8 || s[630] != 8 || s[639] != 8 || s[648] != 64 {
+        return false;
+    }
+    let mut j: usize = 0;
+    while j < 11
+        invariant j <= 11 && s.len() == 713
+        decreases 11 - j
+    {
+        if s[258 + 33 * j] != 32 {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+pub fn frame_shape(input: &[u8], payload_crc: u64) -> u8 {
+    if input.len() == 0 || input.len() > MAX_BYTES {
+        return FRAME_BOUND;
+    }
+    if input.len() != FRAME_BYTES || !check_header(&input, &SCHEMA_PERMIT, payload_crc) {
+        return FRAME_NONCANONICAL;
+    }
+    if !lengths_ok(&input) {
+        return FRAME_NONCANONICAL;
+    }
+    if !(input[46] == 1 || input[46] == 2) || input[47] != 0 || input[48] != 0 || input[49] != 0 {
+        return FRAME_NONCANONICAL;
+    }
+    if !(input[51] == 1 || input[51] == 2) || input[52] != 0 || input[53] != 0 || input[54] != 0 {
+        return FRAME_NONCANONICAL;
+    }
+    if !kg_challenge::payload_shape(&input, 57) {
+        return FRAME_NONCANONICAL;
+    }
+    if !kg_keys::signature_canonical(&input, 649) {
+        return FRAME_NONCANONICAL;
+    }
+    FRAME_OK
+}
+
+pub fn frame_body_valid(permit: &[u8]) -> bool {
+    if permit.len() != 713 {
+        return false;
+    }
+    if permit[43] != 1 || permit[44] != 0 {
+        return false;
+    }
+    if kg_challenge::check_payload(&permit, 57) != kg_challenge::FRAME_OK {
+        return false;
+    }
+    let mut j: usize = 0;
+    while j < 11
+        invariant j <= 11 && permit.len() == 713
+        decreases 11 - j
+    {
+        let z: bool = zero_at(&permit, 259 + 33 * j, 32);
+        if z {
+            return false;
+        }
+        j += 1;
+    }
+    window_valid(get_le64(&permit, 622), get_le64(&permit, 631), get_le64(&permit, 640))
+}
+
+/// Copies src[from..from+n] to out[to..to+n].
+fn place(out: &mut [u8], to: usize, src: &[u8], from: usize, n: usize)
+    requires to as int + n as int <= out.len() as int && from as int + n as int <= src.len() as int
+    ensures out.len() == old(out).len()
+{
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && out.len() == old(out).len()
+        invariant to as int + n as int <= out.len() as int && from as int + n as int <= src.len() as int
+        decreases n - i
+    {
+        out[to + i] = src[from + i];
+        i += 1;
+    }
+}
+
+pub fn frame_transcript(permit: &[u8], out: &mut [u8; 574]) -> bool {
+    if permit.len() != 713 {
+        return false;
+    }
+    let mut k: usize = 0;
+    while k < 6
+        invariant k <= 6 && permit.len() == 713
+        decreases 6 - k
+    {
+        place(&mut out, 6 + 32 * k, &permit, 61 + 33 * k, 32);
+        k += 1;
+    }
+    let mut j: usize = 0;
+    while j < 11
+        invariant j <= 11 && permit.len() == 713
+        decreases 11 - j
+    {
+        place(&mut out, 198 + 32 * j, &permit, 259 + 33 * j, 32);
+        j += 1;
+    }
+    place(&mut out, 550, &permit, 622, 8);
+    place(&mut out, 558, &permit, 631, 8);
+    place(&mut out, 566, &permit, 640, 8);
+    out[0] = permit[43];
+    out[1] = permit[44];
+    out[2] = permit[46];
+    out[3] = permit[51];
+    out[4] = permit[58];
+    out[5] = permit[59];
+    true
+}
+
+pub fn frame_signing_message(permit: &[u8]) -> Option<[u8; 32]> {
+    if permit.len() != 713 {
+        return None;
+    }
+    let mut t: [u8; 574] = [0; 574];
+    let built: bool = frame_transcript(&permit, &mut t);
+    let mut scratch: [u8; 616] = [0; 616];
+    signing_message(&t, &mut scratch)
+}
+
+/// The scope rule of verify on frames of the right lengths.
+fn scope_ok(permit: &[u8], scheme: &[u8], certificate: &[u8], scheme_id: &[u8; 32]) -> bool
+    requires permit.len() == 713 && scheme.len() == 208 && certificate.len() == 222
+{
+    if !same_at(&permit, 61, &scheme_id) {
+        return false;
+    }
+    let mut network: [u8; 32] = [0; 32];
+    place(&mut network, 0, &scheme, 44, 32);
+    if !same_at(&permit, 259, &network) {
+        return false;
+    }
+    let d: Option<[u8; 32]> = kg_verify::certificate_digest(&certificate);
+    match d {
+        None => {
+            return false;
+        },
+        Some(v) => {
+            return same_at(&permit, 589, &v);
+        },
+    }
+}
+
+/// The permit signature under the 222-byte certificate's key.
+fn permit_signature_ok(permit: &[u8], certificate: &[u8]) -> bool
+    requires permit.len() == 713 && certificate.len() == 222
+{
+    let m: Option<[u8; 32]> = frame_signing_message(&permit);
+    let mut message: [u8; 32] = [0; 32];
+    match m {
+        None => {
+            return false;
+        },
+        Some(v) => {
+            message = v;
+        },
+    }
+    let mut r: [u8; 32] = [0; 32];
+    let mut s: [u8; 32] = [0; 32];
+    place(&mut r, 0, &permit, 649, 32);
+    place(&mut s, 0, &permit, 681, 32);
+    p256::verify_sha256(&certificate[83..148], &message, &r, &s)
+}
+
+/// The scheme id of a scheme frame that decodes and validates, or None.
+fn valid_scheme_id(scheme: &[u8]) -> Option<[u8; 32]> {
+    if scheme.len() != 208 {
+        return None;
+    }
+    let crc: u64 = payload_crc(&scheme);
+    if kg_scheme::check_frame(&scheme, crc) != kg_scheme::FRAME_OK {
+        return None;
+    }
+    let mut scratch: [u8; 204] = [0; 204];
+    let id: Option<[u8; 32]> = kg_scheme::frame_scheme_id(&scheme, &mut scratch);
+    id
+}
+
+pub fn decode_canonical(permit: &[u8], scheme: &[u8], certificate: &[u8]) -> u8 {
+    let crc: u64 = payload_crc(&permit);
+    let shape: u8 = frame_shape(&permit, crc);
+    if shape != FRAME_OK {
+        return shape;
+    }
+    if !frame_body_valid(&permit) {
+        return FRAME_INVALID;
+    }
+    let sid: Option<[u8; 32]> = valid_scheme_id(&scheme);
+    let mut id: [u8; 32] = [0; 32];
+    match sid {
+        None => {
+            return FRAME_INVALID;
+        },
+        Some(v) => {
+            id = v;
+        },
+    }
+    if scheme.len() != 208 {
+        return FRAME_INVALID;
+    }
+    let c: u8 = kg_verify::certificate_verify_role(&certificate, &scheme, 1);
+    if c != 0 {
+        if c > 6 {
+            return FRAME_INVALID;
+        }
+        return c;
+    }
+    if certificate.len() != 222 {
+        return FRAME_INVALID;
+    }
+    if !scope_ok(&permit, &scheme, &certificate, &id) {
+        return SCOPE_MISMATCH;
+    }
+    if !permit_signature_ok(&permit, &certificate) {
+        return PERMIT_SIGNATURE;
+    }
+    FRAME_OK
+}
+
+pub fn originals_digest(e1: &[u8], scheme: &[u8], app: &[u8], policy: &[u8], certificate: &[u8],
+    account: &[u8], asset: &[u8]) -> Option<[u8; 32]> {
+    if e1.len() == 0 || e1.len() > 1024 || scheme.len() == 0 || scheme.len() > 512 {
+        return None;
+    }
+    if app.len() == 0 || app.len() > 1024 || policy.len() == 0 || policy.len() > 1024 {
+        return None;
+    }
+    if certificate.len() == 0 || certificate.len() > 512 || account.len() == 0 || account.len() > 4096 {
+        return None;
+    }
+    if asset.len() == 0 || asset.len() > 1024 {
+        return None;
+    }
+    let mut ctx: sha2::Sha256 = sha2::new();
+    let domain: [u8; 37] = ORIGINALS_DOMAIN;
+    sha2::update(&mut ctx, &domain);
+    absorb(&mut ctx, 1, &e1);
+    absorb(&mut ctx, 2, &scheme);
+    absorb(&mut ctx, 3, &app);
+    absorb(&mut ctx, 4, &policy);
+    absorb(&mut ctx, 5, &certificate);
+    absorb(&mut ctx, 6, &account);
+    absorb(&mut ctx, 7, &asset);
+    Some(sha2::finalize(&ctx))
+}
+
+/// tag || LE64(len) || original into the originals hash.
+fn absorb(ctx: &mut sha2::Sha256, tag: u8, original: &[u8]) {
+    let mut head: [u8; 9] = [0; 9];
+    head[0] = tag;
+    let n: u64 = original.len() as u64;
+    let w: Option<usize> = put_le64(&mut head, 1, n);
+    sha2::update(&mut ctx, &head);
+    sha2::update(&mut ctx, &original);
+}

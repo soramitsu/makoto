@@ -1,0 +1,162 @@
+pub fn open(server: bool, max_message: u64, max_frame: u64, pending: usize) -> Conn {
+    Conn { p: new_proto(server, max_message, max_frame), start: 0, end: pending, event: 0, len: 0, code: 0 }
+}
+
+/// The header length announced by the bytes present: 2 before the second byte arrives,
+/// then 2 + extended length + masking key.
+fn header_need(inb: &[u8], s: usize, e: usize) -> usize
+    requires s <= e && e <= inb.len()
+    ensures 2 <= result && result <= 14
+{
+    if e - s < 2 {
+        return 2;
+    }
+    let b1: u8 = inb[s + 1];
+    let len7: u8 = if b1 >= 128 { b1 - 128 } else { b1 };
+    let ext: usize = if len7 == 126 { 2 } else if len7 == 127 { 8 } else { 0 };
+    if b1 >= 128 { 6 + ext } else { 2 + ext }
+}
+
+fn refuse(c: Conn, event: i64) -> Conn
+    requires event < 0
+    ensures result.p == c.p && result.start == c.start && result.end == c.end
+    ensures result.event == event && result.event < 0 && result.len == 0 && result.code == 0
+{
+    Conn { p: c.p, start: c.start, end: c.end, event: event, len: 0, code: 0 }
+}
+
+pub fn next_frame(c: Conn, inb: &[u8], msg: &mut [u8], ctl: &mut [u8]) -> Conn {
+    let s: usize = c.start;
+    let e: usize = c.end;
+    let avail: usize = e - s;
+    if avail < 2 {
+        return Conn { p: c.p, start: s, end: e, event: EV_NEED, len: 2, code: 0 };
+    }
+    let h: Head = parse_header(&inb[s..e], c.p.server, c.p.max_frame);
+    if h.status == NEED_MORE {
+        let mut need: usize = header_need(&inb, s, e);
+        if need <= avail {
+            need = avail + 1;
+        }
+        return Conn { p: c.p, start: s, end: e, event: EV_NEED, len: need, code: 0 };
+    }
+    if h.status < 0 {
+        return refuse(c, h.status);
+    }
+    let hl: usize = h.status as usize;
+    let op: u8 = h.opcode;
+    let fin: bool = h.fin;
+    let plen: u64 = h.len;
+    // parse_header proves these; repeating them keeps the steps below local.
+    if op > 10 || (op > 2 && op < 8) || (op >= 8 && (!fin || plen > 125)) || hl > avail {
+        return refuse(c, E_OPCODE);
+    }
+    if plen > c.p.max_frame || plen > 4611686018427387903 {
+        return refuse(c, E_FRAME_TOO_LARGE);
+    }
+    let n: usize = plen as usize;
+    if n > avail - hl {
+        return Conn { p: c.p, start: s, end: e, event: EV_NEED, len: hl + n, code: 0 };
+    }
+    let at: usize = s + hl;
+    let next: usize = at + n;
+    if op >= 8 {
+        let p1: Proto = rx_header(c.p, op, fin, plen);
+        if p1.verdict < 0 {
+            return refuse(c, p1.verdict);
+        }
+        if n > ctl.len() {
+            return refuse(c, E_BUFFER);
+        }
+        mask_copy(&inb, at, n, &mut ctl, 0, h.k0, h.k1, h.k2, h.k3);
+        if op == OP_CLOSE {
+            let p2: Proto = rx_close(p1, &ctl, 0, n);
+            if p2.verdict < 0 {
+                return refuse(c, p2.verdict);
+            }
+            if p2.verdict > 65535 {
+                return refuse(c, E_OPCODE);
+            }
+            let code: u16 = p2.verdict as u16;
+            return Conn { p: p2, start: next, end: e, event: EV_CLOSE, len: n, code: code };
+        }
+        let ev: i64 = if op == 9 { EV_PING } else { EV_PONG };
+        return Conn { p: p1, start: next, end: e, event: ev, len: n, code: 0 };
+    }
+    let p1: Proto = rx_header(c.p, op, fin, plen);
+    if p1.verdict < 0 {
+        return refuse(c, p1.verdict);
+    }
+    let off: usize = p1.rx_len as usize;
+    if off > msg.len() || n > msg.len() - off {
+        return refuse(c, E_BUFFER);
+    }
+    mask_copy(&inb, at, n, &mut msg, off, h.k0, h.k1, h.k2, h.k3);
+    let p2: Proto = rx_payload(p1, &msg, off, off + n, fin);
+    if p2.verdict < 0 {
+        return refuse(c, p2.verdict);
+    }
+    if p2.verdict == MSG_MORE {
+        return Conn { p: p2, start: next, end: e, event: EV_FRAGMENT, len: off + n, code: 0 };
+    }
+    let ev: i64 = if p2.verdict == MSG_TEXT { EV_TEXT } else { EV_BINARY };
+    Conn { p: p2, start: next, end: e, event: ev, len: off + n, code: 0 }
+}
+
+pub fn compact(c: Conn, inb: &mut [u8]) -> Conn {
+    let s: usize = c.start;
+    let w: usize = c.end - c.start;
+    let m: usize = inb.len();
+    let mut i: usize = 0;
+    while i < w
+        invariant i <= w && s + w <= m && m == inb.len()
+        invariant forall |j in 0..i| inb[j] == old(inb)[s + j]
+        invariant forall |j in i..m| inb[j] == old(inb)[j]
+        decreases w - i
+    {
+        inb[i] = inb[s + i];
+        i += 1;
+    }
+    Conn { p: c.p, start: 0, end: w, event: c.event, len: c.len, code: c.code }
+}
+
+pub fn encode(c: Conn, opcode: u8, fin: bool, data: &[u8], s: usize, e: usize, k0: u8, k1: u8, k2: u8, k3: u8, wbuf: &mut [u8]) -> Conn {
+    let n: usize = e - s;
+    let m: usize = wbuf.len();
+    if m < 14 || m - 14 < n || m > 4611686018427387903 {
+        return Conn { p: c.p, start: c.start, end: c.end, event: E_BUFFER, len: c.len, code: c.code };
+    }
+    if opcode >= 8 && n > 125 {
+        return Conn { p: c.p, start: c.start, end: c.end, event: E_SEND_OPCODE, len: c.len, code: c.code };
+    }
+    let p1: Proto = tx_frame(c.p, opcode, fin);
+    if p1.verdict != SEND_OK {
+        return Conn { p: c.p, start: c.start, end: c.end, event: p1.verdict, len: c.len, code: c.code };
+    }
+    let masked: bool = !c.p.server;
+    let len: u64 = n as u64;
+    let ext: usize = if len < 126 { 0 } else if len < 65536 { 2 } else { 8 };
+    let hl: usize = if masked { 6 + ext } else { 2 + ext };
+    let a0: u8 = if masked { k0 } else { 0 };
+    let a1: u8 = if masked { k1 } else { 0 };
+    let a2: u8 = if masked { k2 } else { 0 };
+    let a3: u8 = if masked { k3 } else { 0 };
+    mask_copy(&data, s, n, &mut wbuf, hl, a0, a1, a2, a3);
+    let w: usize = write_header(&mut wbuf, fin, opcode, len, masked, a0, a1, a2, a3);
+    if w != hl {
+        // write_header's contract rules this out for a defined opcode and a buffer of
+        // at least 14 bytes.
+        return Conn { p: c.p, start: c.start, end: c.end, event: E_BUFFER, len: c.len, code: c.code };
+    }
+    Conn { p: p1, start: c.start, end: c.end, event: (hl + n) as i64, len: c.len, code: c.code }
+}
+
+pub fn encode_close(c: Conn, code: u16, reason: &[u8], k0: u8, k1: u8, k2: u8, k3: u8, wbuf: &mut [u8]) -> Conn {
+    let cut: usize = char_boundary_prefix(&reason, 123);
+    let mut pl: [u8; 125] = [0u8; 125];
+    let n: usize = write_close(&mut pl, code, &reason[0..cut]);
+    if n == 0 {
+        return Conn { p: c.p, start: c.start, end: c.end, event: E_CLOSE_PAYLOAD, len: c.len, code: c.code };
+    }
+    encode(c, OP_CLOSE, true, &pl, 0, n, k0, k1, k2, k3, &mut wbuf)
+}

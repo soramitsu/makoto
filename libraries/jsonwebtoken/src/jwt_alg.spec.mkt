@@ -1,0 +1,146 @@
+// JWS algorithm names, their families and the error kinds of jsonwebtoken 10.4.
+//
+// The codes follow the declaration order of `jsonwebtoken::Algorithm`
+// (algorithms.rs): HS256 = 1 ... EdDSA = 12. 0 is no algorithm. Families follow
+// `Algorithm::family()`.
+
+use json_scan::Span;
+
+pub const ALG_NONE: u8 = 0;
+pub const HS256: u8 = 1;
+pub const HS384: u8 = 2;
+pub const HS512: u8 = 3;
+pub const ES256: u8 = 4;
+pub const ES384: u8 = 5;
+pub const RS256: u8 = 6;
+pub const RS384: u8 = 7;
+pub const RS512: u8 = 8;
+pub const PS256: u8 = 9;
+pub const PS384: u8 = 10;
+pub const PS512: u8 = 11;
+pub const EDDSA: u8 = 12;
+
+/// `AlgorithmFamily`: no family, Hmac, Rsa, Ec, Ed.
+pub const FAMILY_NONE: u8 = 0;
+pub const FAMILY_HMAC: u8 = 1;
+pub const FAMILY_RSA: u8 = 2;
+pub const FAMILY_EC: u8 = 3;
+pub const FAMILY_ED: u8 = 4;
+
+/// Error kinds. 1 to 16 are `jsonwebtoken::errors::ErrorKind` variants; the
+/// rest are failures of this port that the crate reports through other kinds.
+pub const OK: u8 = 0;
+/// `InvalidToken`: fewer than three segments, or `exp` below
+/// `reject_tokens_expiring_in_less_than`.
+pub const INVALID_TOKEN: u8 = 1;
+/// `InvalidSignature`.
+pub const INVALID_SIGNATURE: u8 = 2;
+/// `InvalidKeyFormat`: the key family differs from the header algorithm's.
+pub const INVALID_KEY_FORMAT: u8 = 3;
+/// `MissingRequiredClaim` (the crate also names the claim).
+pub const MISSING_REQUIRED_CLAIM: u8 = 4;
+/// `ExpiredSignature`.
+pub const EXPIRED_SIGNATURE: u8 = 5;
+/// `InvalidIssuer`.
+pub const INVALID_ISSUER: u8 = 6;
+/// `InvalidAudience`.
+pub const INVALID_AUDIENCE: u8 = 7;
+/// `InvalidSubject`.
+pub const INVALID_SUBJECT: u8 = 8;
+/// `ImmatureSignature`.
+pub const IMMATURE_SIGNATURE: u8 = 9;
+/// `InvalidAlgorithm`: the header algorithm is not allowed, or an allowed
+/// algorithm belongs to another family than the header's.
+pub const INVALID_ALGORITHM: u8 = 10;
+/// `MissingAlgorithm`: the allow-list is empty.
+pub const MISSING_ALGORITHM: u8 = 11;
+/// `InvalidClaimFormat("exp")`.
+pub const INVALID_EXP_FORMAT: u8 = 12;
+/// `InvalidClaimFormat("nbf")`.
+pub const INVALID_NBF_FORMAT: u8 = 13;
+/// `Base64`: a segment or key component is not strict URL-safe unpadded base64.
+pub const BASE64: u8 = 14;
+/// `Json`: the header or claims do not deserialize.
+pub const JSON: u8 = 15;
+/// `InvalidRsaKey` / `InvalidEcdsaKey`: a key component is malformed.
+pub const INVALID_KEY: u8 = 16;
+/// This port: a caller buffer is too small.
+pub const BUFFER: u8 = 17;
+/// This port: the algorithm is not implemented here (HS*, ES384, RS384,
+/// RS512, PS*). No Niue service allows one of them; a token using one fails.
+pub const UNSUPPORTED: u8 = 18;
+/// This port: a JWKS has no key with the requested `kid`, or a JWK lacks a
+/// member the caller needs.
+pub const NOT_FOUND: u8 = 19;
+
+/// `family_of(alg) == f` for a family `f` in 1..4, as one formula (the
+/// checker cannot use the if-chain of `family_of` under a quantifier).
+pub spec fn in_family(alg: int, f: int) -> bool {
+    (f == 1 && 1 <= alg && alg <= 3) || (f == 2 && 6 <= alg && alg <= 11)
+        || (f == 3 && 4 <= alg && alg <= 5) || (f == 4 && alg == 12)
+}
+
+pub spec fn family_of(alg: int) -> int {
+    if 1 <= alg && alg <= 3 {
+        1
+    } else if 6 <= alg && alg <= 11 {
+        2
+    } else if alg == 4 || alg == 5 {
+        3
+    } else if alg == 12 {
+        4
+    } else {
+        0
+    }
+}
+
+/// `Algorithm::family()`; `FAMILY_NONE` for a code that is no algorithm.
+pub fn family(alg: u8) -> u8
+    ensures result as int == family_of(alg as int)
+    ensures result <= 4
+    ensures result != 0 ==> in_family(alg as int, result as int)
+    ensures result == 0 ==> !in_family(alg as int, 1) && !in_family(alg as int, 2)
+        && !in_family(alg as int, 3) && !in_family(alg as int, 4);
+
+example family(EDDSA) == FAMILY_ED;
+example family(ES256) == FAMILY_EC;
+example family(RS256) == FAMILY_RSA;
+example family(HS256) == FAMILY_HMAC;
+example family(0) == FAMILY_NONE;
+example family(13) != FAMILY_ED;
+
+/// The serde name of `alg`: every name has five bytes. Zeros for no algorithm.
+pub fn name(alg: u8) -> [u8; 5]
+    ensures (alg < 1 || alg > 12) ==> result == [0u8; 5];
+
+example name(EDDSA) == [69u8, 100, 68, 83, 65];
+example name(ES256) == [69u8, 83, 50, 53, 54];
+example name(RS256) == [82u8, 83, 50, 53, 54];
+example name(0) == [0u8; 5];
+example name(0) != [69u8, 68, 68, 83, 65];
+
+/// The algorithm whose serde name is exactly `text`, compared byte for byte,
+/// or `ALG_NONE`. The derived `Deserialize` of `Algorithm` matches variant
+/// names exactly (no case folding, no aliases).
+pub fn from_name(text: &[u8]) -> u8
+    ensures result <= 12
+    ensures text.len() != 5 ==> result == ALG_NONE;
+
+example from_name(b"EdDSA") == EDDSA;
+example from_name(b"RS256") == RS256;
+example from_name(b"ES256") == ES256;
+example from_name(b"PS512") == PS512;
+example from_name(b"EDDSA") == ALG_NONE;
+example from_name(b"none") == ALG_NONE;
+example from_name(b"EdDS") != EDDSA;
+
+/// The algorithm named by the JSON string token `s` of `data`, compared after
+/// unescaping (serde_json hands the decoded string to the variant matcher),
+/// or `ALG_NONE` when `s` is no string token or names no algorithm.
+pub fn from_json_string(data: &[u8], s: Span) -> u8
+    ensures result <= 12;
+
+example from_json_string(b"\"EdDSA\"", Span { start: 0, end: 7 }) == EDDSA;
+example from_json_string(b"\"E\\u0053256\"", Span { start: 0, end: 12 }) == ES256;
+example from_json_string(b"\"eddsa\"", Span { start: 0, end: 7 }) == ALG_NONE;
+example from_json_string(b"\"EdDSA\"", Span { start: 0, end: 7 }) != 13;

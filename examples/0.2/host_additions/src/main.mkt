@@ -1,0 +1,162 @@
+//! The host operations added for service ports (kotowari/DECISIONS.md D-206), called
+//! natively: process hardening, the open modes 6 and 7 that follow no symbolic link in
+//! any component, and `os_file_stat`; `os_path_stat` and `os_unix_connect` (D-214) on the
+//! same paths; then `os_listen` on IPv6 literals and `os_tcp_nodelay` (D-213) on a loopback
+//! stream.
+//!
+//! It prints `harden <status>`, then for each argument (a path) one line per open mode:
+//!
+//!     <argument index> <mode> <open status> [<stat status> <the 64 stat bytes>]
+//!
+//! and the lines `path <argument index> <status> [<the 64 stat bytes>]` and `unix <argument
+//! index> <status>`, then one `listen <host> <status> <port>` line per host, and finally `nodelay <set> <clear>
+//! <flag 2> <listener>`, the four statuses of `nodelay_on`. The stat bytes are eight
+//! little-endian words: mode, owner, group, effective uid, effective gid, device, inode,
+//! links. What each status means is in kotowari/01-language.md §6.4.
+
+/// The 64 bytes of a stat record, each after a space.
+fn print_record(record: &[u8])
+    uses io
+    requires record.len() >= 64
+{
+    let mut k: usize = 0;
+    while k < 64
+        invariant k <= 64
+        decreases 64 - k
+    {
+        print_str(" ");
+        print_uint(record[k] as u64);
+        k = k + 1;
+    }
+}
+
+/// Opens `path[0..n]` with `mode` (6: a regular file, 7: a directory; a canonical absolute
+/// path with no link anywhere) and prints the status, then, for an open handle, the status
+/// and bytes of its stat record.
+fn probe(index: usize, path: &[u8], n: usize, mode: u8)
+    uses io, fs
+{
+    print_uint(index as u64);
+    print_str(" ");
+    print_uint(mode as u64);
+    print_str(" ");
+    let h: i64 = os_open(&path, n, mode);
+    print_int(h);
+    if h >= 1 {
+        let mut record: [u8; 64] = [0u8; 64];
+        let s: i64 = os_file_stat(h, &mut record);
+        print_str(" ");
+        print_int(s);
+        if s == 64 {
+            print_record(&record);
+        }
+        let closed: i64 = os_close(h);
+    }
+    println();
+}
+
+/// Describes `path[0..n]` with `os_path_stat` and connects to it with `os_unix_connect`
+/// (D-214), printing the two statuses and, for a description, its bytes.
+fn probe_path(index: usize, path: &[u8], n: usize)
+    uses io, fs, net
+{
+    print_str("path ");
+    print_uint(index as u64);
+    print_str(" ");
+    let mut record: [u8; 64] = [0u8; 64];
+    let s: i64 = os_path_stat(&path, n, &mut record);
+    print_int(s);
+    if s == 64 {
+        print_record(&record);
+    }
+    println();
+    print_str("unix ");
+    print_uint(index as u64);
+    print_str(" ");
+    let c: i64 = os_unix_connect(&path, n, 1000);
+    print_int(c);
+    if c >= 1 {
+        let closed: i64 = os_net_close(c);
+    }
+    println();
+}
+
+/// Listens on `host` at an ephemeral port and prints the status and the bound port.
+fn listen_on(host: &[u8])
+    uses io, net
+{
+    print_str("listen ");
+    print_bytes(&host);
+    print_str(" ");
+    let l: i64 = os_listen(&host, host.len(), 0, 16);
+    print_int(l);
+    if l >= 1 {
+        let port: i64 = os_local_port(l);
+        print_str(" ");
+        print_int(port);
+        let closed: i64 = os_net_close(l);
+    }
+    println();
+}
+
+/// Connects to a listener on `host` and prints the statuses of `os_tcp_nodelay` setting and
+/// clearing the option on the stream, then refusing the flag 2 and the listener handle.
+fn nodelay_on(host: &[u8])
+    uses io, net
+{
+    print_str("nodelay");
+    let l: i64 = os_listen(&host, host.len(), 0, 4);
+    if l >= 1 {
+        let port: i64 = os_local_port(l);
+        if port >= 1 {
+            let c: i64 = os_connect(&host, host.len(), port as u16, 5000);
+            if c >= 1 {
+                let set: i64 = os_tcp_nodelay(c, 1);
+                let clear: i64 = os_tcp_nodelay(c, 0);
+                let flag: i64 = os_tcp_nodelay(c, 2);
+                let listener: i64 = os_tcp_nodelay(l, 1);
+                print_str(" ");
+                print_int(set);
+                print_str(" ");
+                print_int(clear);
+                print_str(" ");
+                print_int(flag);
+                print_str(" ");
+                print_int(listener);
+                let stream_closed: i64 = os_net_close(c);
+            }
+        }
+        let closed: i64 = os_net_close(l);
+    }
+    println();
+}
+
+fn main() -> u8
+    uses io, env, fs, net
+{
+    // A service hardens first, before it opens anything private.
+    let hardened: i64 = os_harden_process();
+    print_str("harden ");
+    print_int(hardened);
+    println();
+    let mut path: [u8; 1024] = [0u8; 1024];
+    let mut i: usize = 1;
+    while i < 64
+        decreases 64 - i
+    {
+        let n: i64 = os_arg(i, &mut path);
+        if n < 0 {
+            break;
+        }
+        probe(i, &path, n as usize, 6);
+        probe(i, &path, n as usize, 7);
+        probe_path(i, &path, n as usize);
+        i = i + 1;
+    }
+    listen_on(b"::1");
+    listen_on(b"[::1]");
+    listen_on(b"::");
+    listen_on(b"127.0.0.1");
+    nodelay_on(b"127.0.0.1");
+    0
+}

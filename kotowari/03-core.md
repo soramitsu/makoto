@@ -74,7 +74,7 @@ LocalDecl := origin: LocalOrigin, ty, ghost, mutable, span
 LocalOrigin := Source { name, shadow } | Temp(n)
 Clause    := prop: Spec, origin: SpecFile | Inline | Refinement, span
 
-Func      := name, public, test, inline_always?, params: [Param], ret: Ty, locals: [LocalDecl],
+Func      := name, public, test, inline_always?, clear_registers?, params: [Param], ret: Ty, locals: [LocalDecl],
              requires: [Clause], ensures: [Clause], decreases: [Spec],
              effects: [Effect], body: Block?, intrinsic: Intrinsic?, span
 Param     := local: LocalId, mode: Value | Ref | RefMut | Ghost
@@ -238,6 +238,13 @@ Notes on the model:
 - **Inlining.** The `inline_always` code generation flag is true on a nonrecursive executable
   definition marked `#[inline(always)]`. Its default is false and canonical Core omits the
   field at that value.
+- **[0.2] Register clearing.** The `clear_registers` code generation flag is true on an
+  executable definition marked `#[clear_registers]` (D-212). Its default is false and
+  canonical Core omits the field at that value, so the Core of every other function, and its
+  digest, is unchanged. A function with it has no `inline_always` and is not an intrinsic
+  record. It has no logical meaning: no obligation, contract or proof rule refers to it. It
+  binds the native code generator (ch. 05 §11): the function is never inlined and each of its
+  returns clears the caller-saved registers that do not hold the result.
 - **Intrinsics** are `Func` entries with `intrinsic` set, no body, effect `Io`, no clauses
   and a fixed result. The five output records return `()` and come first in `fns`,
   in `Intrinsic` order. Checked input uses one additional `ReadByte` record with

@@ -1,0 +1,241 @@
+// Named client configurations: the builder settings of every reqwest client
+// in the Niue Pay services (reqwest 0.12.28), one function each, plus the
+// response limits and per-request timeouts those services use. NOTES.md
+// ("Service client configurations") maps each to its Rust source.
+//
+// Every profile keeps the library defaults for the head limits (hyper's
+// 417,792 bytes and 100 fields), the pool (32 idle connections per origin, 64
+// in all, 90 s idle timeout), `accept: */*` and the referer on followed
+// redirects. Clients that called `.redirect(Policy::none())` get
+// `redirect_limit` 0; clients that kept reqwest's default get
+// `DEFAULT_REDIRECTS` (10). None sets `https_only`.
+//
+// Where the Rust service reads a response without a bound (`text()`,
+// `json()`, `bytes()`), this library still needs a buffer size; those choices
+// are listed in NOTES.md for the owner and are not constants here.
+
+use rq_client::ClientConfig;
+
+/// The gateway's cap on a Core proxy response (`2 << 20`; over it, 502).
+pub const GATEWAY_CORE_RESPONSE_MAX: usize = 2097152;
+/// The gateway's cap on a Core proxy request body.
+pub const GATEWAY_CORE_REQUEST_MAX: usize = 8192;
+/// FI Core's cap on a Google or Apple JWKS document (`OAUTH_JWKS_MAX_BYTES`).
+pub const OAUTH_JWKS_MAX_BYTES: usize = 262144;
+/// FI Core's cap on Torii contract-state and native-owner responses (1 MiB).
+pub const TORII_RESPONSE_MAX: usize = 1048576;
+/// Core's time-anchor request and response caps
+/// (`kagemusha_time_anchor::MAX_HTTP_BODY_BYTES`, `MAX_HTTP_RESPONSE_BYTES`).
+pub const TIME_ANCHOR_REQUEST_MAX: usize = 256;
+pub const TIME_ANCHOR_RESPONSE_MAX: usize = 8192;
+/// Core's enrollment response cap (`kagemusha_issuer::MAX_HTTP_RESPONSE_BYTES`
+/// = ceil(262144 / 3) * 4 + 128).
+pub const ENROLLMENT_RESPONSE_MAX: usize = 349656;
+/// The Iroha SDK's response cap (`DEFAULT_MAX_RESPONSE_BYTES`, 64 MiB).
+pub const IROHA_RESPONSE_MAX: usize = 67108864;
+/// Defaults of the per-request timeouts read from the environment:
+/// `IROHA_TORII_REQUEST_TIMEOUT_MS` and `KYC_VAULT_LOOKUP_TIMEOUT_MS`.
+pub const TORII_REQUEST_TIMEOUT_MS_DEFAULT: u64 = 8000;
+pub const KYC_VAULT_LOOKUP_TIMEOUT_MS_DEFAULT: u64 = 3000;
+
+/// The operator gateway's two mTLS clients, email delivery
+/// (`GATEWAY_DELIVERY_*`) and the Core proxy (`GATEWAY_CORE_*`):
+/// `Client::builder().identity(..).tls_built_in_root_certs(false)
+/// .add_root_certificate(..).redirect(Policy::none()).timeout(8 s)`
+/// (niue-core/operator-gateway/src/config.rs `mtls_client`). Pair it with
+/// `rq_tls::mtls_config(ca, cert, key)`; read Core responses into a buffer of
+/// `GATEWAY_CORE_RESPONSE_MAX` bytes (a `Limit` error is the gateway's 502).
+pub fn gateway_mtls() -> ClientConfig
+    ensures result.timeout_ms == 8000 && result.connect_timeout_ms == 0
+    ensures result.redirect_limit == 0 && !result.https_only && result.referer && result.accept_any
+    ensures result.max_head == 417792 && result.max_fields == 100
+    ensures result.max_idle_per_origin == 32 && result.pool_slots == 64 && result.idle_timeout_ms == 90000;
+example gateway_mtls() admits ClientConfig {
+    timeout_ms: 8000, connect_timeout_ms: 0, redirect_limit: 0, https_only: false, referer: true, accept_any: true,
+    max_head: 417792, max_fields: 100, max_idle_per_origin: 32, pool_slots: 64, idle_timeout_ms: 90000,
+};
+example gateway_mtls() forbids ClientConfig {
+    timeout_ms: 8000, connect_timeout_ms: 0, redirect_limit: 1, https_only: false, referer: true, accept_any: true,
+    max_head: 417792, max_fields: 100, max_idle_per_origin: 32, pool_slots: 64, idle_timeout_ms: 90000,
+};
+
+/// FI Core's `state.http`: `Client::builder().timeout(10 s)` with the default
+/// redirect policy, `Policy::limited(10)` (niue-fi-core/backend/src/main.rs,
+/// `http`). Twilio email delivery and the Core retail-limit policy read.
+pub fn fi_http() -> ClientConfig
+    ensures result.timeout_ms == 10000 && result.connect_timeout_ms == 0
+    ensures result.redirect_limit == 10 && !result.https_only && result.referer && result.accept_any
+    ensures result.max_head == 417792 && result.max_fields == 100
+    ensures result.max_idle_per_origin == 32 && result.pool_slots == 64 && result.idle_timeout_ms == 90000;
+example fi_http() admits ClientConfig {
+    timeout_ms: 10000, connect_timeout_ms: 0, redirect_limit: 10, https_only: false, referer: true, accept_any: true,
+    max_head: 417792, max_fields: 100, max_idle_per_origin: 32, pool_slots: 64, idle_timeout_ms: 90000,
+};
+example fi_http() forbids ClientConfig {
+    timeout_ms: 10000, connect_timeout_ms: 0, redirect_limit: 0, https_only: false, referer: true, accept_any: true,
+    max_head: 417792, max_fields: 100, max_idle_per_origin: 32, pool_slots: 64, idle_timeout_ms: 90000,
+};
+
+/// FI Core's `oauth_http`: `connect_timeout(2 s)`, `timeout(4 s)`,
+/// `redirect(Policy::none())` (main.rs, `oauth_http`). Google and Apple JWKS
+/// reads into `OAUTH_JWKS_MAX_BYTES`, the Apple token exchange.
+pub fn fi_oauth() -> ClientConfig
+    ensures result.timeout_ms == 4000 && result.connect_timeout_ms == 2000
+    ensures result.redirect_limit == 0 && !result.https_only && result.referer && result.accept_any
+    ensures result.max_head == 417792 && result.max_fields == 100
+    ensures result.max_idle_per_origin == 32 && result.pool_slots == 64 && result.idle_timeout_ms == 90000;
+example fi_oauth() admits ClientConfig {
+    timeout_ms: 4000, connect_timeout_ms: 2000, redirect_limit: 0, https_only: false, referer: true, accept_any: true,
+    max_head: 417792, max_fields: 100, max_idle_per_origin: 32, pool_slots: 64, idle_timeout_ms: 90000,
+};
+example fi_oauth() forbids ClientConfig {
+    timeout_ms: 4000, connect_timeout_ms: 2000, redirect_limit: 1, https_only: false, referer: true, accept_any: true,
+    max_head: 417792, max_fields: 100, max_idle_per_origin: 32, pool_slots: 64, idle_timeout_ms: 90000,
+};
+
+/// FI Core's `internal_torii_http`: `build_direct_http_client(10 s)`,
+/// `timeout(10 s)`, no proxy, the default redirect policy
+/// (`Policy::limited(10)`; main.rs `build_direct_http_client`). Owner POST
+/// responses are read into `TORII_RESPONSE_MAX` bytes (registration.rs).
+pub fn fi_torii_direct() -> ClientConfig
+    ensures result.timeout_ms == 10000 && result.connect_timeout_ms == 0
+    ensures result.redirect_limit == 10 && !result.https_only && result.referer && result.accept_any
+    ensures result.max_head == 417792 && result.max_fields == 100
+    ensures result.max_idle_per_origin == 32 && result.pool_slots == 64 && result.idle_timeout_ms == 90000;
+example fi_torii_direct() admits ClientConfig {
+    timeout_ms: 10000, connect_timeout_ms: 0, redirect_limit: 10, https_only: false, referer: true, accept_any: true,
+    max_head: 417792, max_fields: 100, max_idle_per_origin: 32, pool_slots: 64, idle_timeout_ms: 90000,
+};
+example fi_torii_direct() forbids ClientConfig {
+    timeout_ms: 10000, connect_timeout_ms: 0, redirect_limit: 0, https_only: false, referer: true, accept_any: true,
+    max_head: 417792, max_fields: 100, max_idle_per_origin: 32, pool_slots: 64, idle_timeout_ms: 90000,
+};
+
+/// FI Core's blocking Torii client: `timeout(IROHA_TORII_REQUEST_TIMEOUT_MS,
+/// default 8000)`, `redirect(Policy::none())`, no proxy, the `x-api-token`
+/// default header (add it to each request with `rq_request::field`)
+/// (iroha_client.rs). Contract-state reads into `TORII_RESPONSE_MAX` bytes.
+/// `timeout_ms` is the environment value. Here 0 means no timeout, while
+/// reqwest's `timeout(Duration::ZERO)` fails every request at once, so the
+/// caller refuses or maps 0 when it reads the variable.
+pub fn fi_torii_blocking(timeout_ms: u64) -> ClientConfig
+    ensures result.timeout_ms == timeout_ms && result.connect_timeout_ms == 0
+    ensures result.redirect_limit == 0 && !result.https_only && result.referer && result.accept_any
+    ensures result.max_head == 417792 && result.max_fields == 100
+    ensures result.max_idle_per_origin == 32 && result.pool_slots == 64 && result.idle_timeout_ms == 90000;
+example fi_torii_blocking(8000) admits ClientConfig {
+    timeout_ms: 8000, connect_timeout_ms: 0, redirect_limit: 0, https_only: false, referer: true, accept_any: true,
+    max_head: 417792, max_fields: 100, max_idle_per_origin: 32, pool_slots: 64, idle_timeout_ms: 90000,
+};
+example fi_torii_blocking(8000) forbids ClientConfig {
+    timeout_ms: 8000, connect_timeout_ms: 0, redirect_limit: 1, https_only: false, referer: true, accept_any: true,
+    max_head: 417792, max_fields: 100, max_idle_per_origin: 32, pool_slots: 64, idle_timeout_ms: 90000,
+};
+
+/// FI Core's CloudKit client: `timeout(10 s)` with the default redirect
+/// policy, `Policy::limited(10)` (main.rs `CloudKitClient::new`).
+pub fn fi_cloudkit() -> ClientConfig
+    ensures result.timeout_ms == 10000 && result.connect_timeout_ms == 0
+    ensures result.redirect_limit == 10 && !result.https_only && result.referer && result.accept_any
+    ensures result.max_head == 417792 && result.max_fields == 100
+    ensures result.max_idle_per_origin == 32 && result.pool_slots == 64 && result.idle_timeout_ms == 90000;
+example fi_cloudkit() admits ClientConfig {
+    timeout_ms: 10000, connect_timeout_ms: 0, redirect_limit: 10, https_only: false, referer: true, accept_any: true,
+    max_head: 417792, max_fields: 100, max_idle_per_origin: 32, pool_slots: 64, idle_timeout_ms: 90000,
+};
+example fi_cloudkit() forbids ClientConfig {
+    timeout_ms: 10000, connect_timeout_ms: 0, redirect_limit: 0, https_only: false, referer: true, accept_any: true,
+    max_head: 417792, max_fields: 100, max_idle_per_origin: 32, pool_slots: 64, idle_timeout_ms: 90000,
+};
+
+/// FI Core's KYC vault lookup: `reqwest::Client::new()` (no client timeout,
+/// `Policy::limited(10)`) with a per-request `timeout(KYC_VAULT_LOOKUP_TIMEOUT_MS)`
+/// (kyc.rs): set `Request.timeout_ms` to the configured value, default
+/// `KYC_VAULT_LOOKUP_TIMEOUT_MS_DEFAULT`. reqwest built a new client per
+/// lookup, so it never reused a connection; one long-lived client does.
+pub fn fi_kyc_vault() -> ClientConfig
+    ensures result.timeout_ms == 0 && result.connect_timeout_ms == 0
+    ensures result.redirect_limit == 10 && !result.https_only && result.referer && result.accept_any
+    ensures result.max_head == 417792 && result.max_fields == 100
+    ensures result.max_idle_per_origin == 32 && result.pool_slots == 64 && result.idle_timeout_ms == 90000;
+example fi_kyc_vault() admits ClientConfig {
+    timeout_ms: 0, connect_timeout_ms: 0, redirect_limit: 10, https_only: false, referer: true, accept_any: true,
+    max_head: 417792, max_fields: 100, max_idle_per_origin: 32, pool_slots: 64, idle_timeout_ms: 90000,
+};
+example fi_kyc_vault() forbids ClientConfig {
+    timeout_ms: 0, connect_timeout_ms: 0, redirect_limit: 0, https_only: false, referer: true, accept_any: true,
+    max_head: 417792, max_fields: 100, max_idle_per_origin: 32, pool_slots: 64, idle_timeout_ms: 90000,
+};
+
+/// FI Core's Kagemusha time-anchor relay: `redirect(Policy::none())`,
+/// `retry(never())`, `connect_timeout(500 ms)`, `timeout(2 s)`
+/// (routes_kagemusha_time_anchor.rs). This library never repeats a request
+/// whose bytes may have reached the server, which is all `retry(never())`
+/// rules out on HTTP/1.1. Responses into `TIME_ANCHOR_RESPONSE_MAX` bytes;
+/// `Kind::Timeout` is the relay's 504.
+pub fn fi_time_anchor() -> ClientConfig
+    ensures result.timeout_ms == 2000 && result.connect_timeout_ms == 500
+    ensures result.redirect_limit == 0 && !result.https_only && result.referer && result.accept_any
+    ensures result.max_head == 417792 && result.max_fields == 100
+    ensures result.max_idle_per_origin == 32 && result.pool_slots == 64 && result.idle_timeout_ms == 90000;
+example fi_time_anchor() admits ClientConfig {
+    timeout_ms: 2000, connect_timeout_ms: 500, redirect_limit: 0, https_only: false, referer: true, accept_any: true,
+    max_head: 417792, max_fields: 100, max_idle_per_origin: 32, pool_slots: 64, idle_timeout_ms: 90000,
+};
+example fi_time_anchor() forbids ClientConfig {
+    timeout_ms: 2000, connect_timeout_ms: 500, redirect_limit: 1, https_only: false, referer: true, accept_any: true,
+    max_head: 417792, max_fields: 100, max_idle_per_origin: 32, pool_slots: 64, idle_timeout_ms: 90000,
+};
+
+/// FI Core's Kagemusha enrollment relay: `redirect(Policy::none())`,
+/// `connect_timeout(2 s)`, `timeout(10 s)` (routes_kagemusha_issuer.rs).
+/// Responses into `ENROLLMENT_RESPONSE_MAX` bytes.
+pub fn fi_enrollment() -> ClientConfig
+    ensures result.timeout_ms == 10000 && result.connect_timeout_ms == 2000
+    ensures result.redirect_limit == 0 && !result.https_only && result.referer && result.accept_any
+    ensures result.max_head == 417792 && result.max_fields == 100
+    ensures result.max_idle_per_origin == 32 && result.pool_slots == 64 && result.idle_timeout_ms == 90000;
+example fi_enrollment() admits ClientConfig {
+    timeout_ms: 10000, connect_timeout_ms: 2000, redirect_limit: 0, https_only: false, referer: true, accept_any: true,
+    max_head: 417792, max_fields: 100, max_idle_per_origin: 32, pool_slots: 64, idle_timeout_ms: 90000,
+};
+example fi_enrollment() forbids ClientConfig {
+    timeout_ms: 10000, connect_timeout_ms: 2000, redirect_limit: 1, https_only: false, referer: true, accept_any: true,
+    max_head: 417792, max_fields: 100, max_idle_per_origin: 32, pool_slots: 64, idle_timeout_ms: 90000,
+};
+
+/// The KYC vault's audit sink: `connect_timeout(5 s)`, `timeout(20 s)`,
+/// `redirect(Policy::none())` (kyc-vault/src/audit.rs `new_with_account_id`).
+pub fn vault_audit() -> ClientConfig
+    ensures result.timeout_ms == 20000 && result.connect_timeout_ms == 5000
+    ensures result.redirect_limit == 0 && !result.https_only && result.referer && result.accept_any
+    ensures result.max_head == 417792 && result.max_fields == 100
+    ensures result.max_idle_per_origin == 32 && result.pool_slots == 64 && result.idle_timeout_ms == 90000;
+example vault_audit() admits ClientConfig {
+    timeout_ms: 20000, connect_timeout_ms: 5000, redirect_limit: 0, https_only: false, referer: true, accept_any: true,
+    max_head: 417792, max_fields: 100, max_idle_per_origin: 32, pool_slots: 64, idle_timeout_ms: 90000,
+};
+example vault_audit() forbids ClientConfig {
+    timeout_ms: 20000, connect_timeout_ms: 5000, redirect_limit: 1, https_only: false, referer: true, accept_any: true,
+    max_head: 417792, max_fields: 100, max_idle_per_origin: 32, pool_slots: 64, idle_timeout_ms: 90000,
+};
+
+/// The Iroha SDK's blocking transport: `redirect(Policy::none())`,
+/// `retry(never())`, `connect_timeout(10 s)`, `timeout(60 s)`
+/// (iroha/crates/iroha/src/http_default.rs
+/// `base_blocking_http_client_builder`); per-call timeouts go in
+/// `Request.timeout_ms`; responses into `IROHA_RESPONSE_MAX` bytes. The SDK
+/// trusts Mozilla's roots (webpki-roots): pass that bundle to `tls_config`.
+pub fn iroha_torii() -> ClientConfig
+    ensures result.timeout_ms == 60000 && result.connect_timeout_ms == 10000
+    ensures result.redirect_limit == 0 && !result.https_only && result.referer && result.accept_any
+    ensures result.max_head == 417792 && result.max_fields == 100
+    ensures result.max_idle_per_origin == 32 && result.pool_slots == 64 && result.idle_timeout_ms == 90000;
+example iroha_torii() admits ClientConfig {
+    timeout_ms: 60000, connect_timeout_ms: 10000, redirect_limit: 0, https_only: false, referer: true, accept_any: true,
+    max_head: 417792, max_fields: 100, max_idle_per_origin: 32, pool_slots: 64, idle_timeout_ms: 90000,
+};
+example iroha_torii() forbids ClientConfig {
+    timeout_ms: 60000, connect_timeout_ms: 10000, redirect_limit: 1, https_only: false, referer: true, accept_any: true,
+    max_head: 417792, max_fields: 100, max_idle_per_origin: 32, pool_slots: 64, idle_timeout_ms: 90000,
+};

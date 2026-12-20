@@ -9,6 +9,7 @@ def falseBranch : Bool := true
 def allArms : Bool := true
 def allSteps : Bool := true
 def axiomAbsentBody : Bool := true
+def lemmaProof : Bool := true
 def execAssume : Bool := true
 def execAssert : Bool := true
 def execProof : Bool := true

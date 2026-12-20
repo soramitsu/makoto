@@ -22,6 +22,37 @@ def test (condition branch : Bool) : Prop :=
 theorem taken (condition branch : Bool) : test condition branch ↔ condition = branch := by
   cases condition <;> cases branch <;> simp [test, elseMatchesFalse]
 
+/-- The caller expansion uses an inner executor. Only the ordinary
+execution raises the callee's own drafts. -/
+def raises (inModel : Bool) : Bool := if skipModelDrafts then !inModel else inModel
+
+theorem raises_exactly (inModel : Bool) : raises inModel = true ↔ inModel = false := by
+  simp [raises, skipModelDrafts]
+
+/-- At a join, the list of observations retained for future congruence
+comes from before the split. An observation unique to one branch cannot
+be used on a path through a different branch. -/
+def observations (incoming first : List α) : List α :=
+  if incomingOnly then incoming else first
+
+theorem observations_dominate (incoming first : List α) :
+    observations incoming first = incoming := by
+  simp [observations, incomingOnly]
+
+/-- Model the reserved origin by `true`. Guarding an arm must commute with
+discarding symbolic facts for a witness using any ordinary selector. -/
+def guardFact (c : Prop) (h : Bool × Prop) : Bool × Prop :=
+  (if preserveModelOrigin then h.1 else !h.1, if guardFacts then c → h.2 else c ∧ h.2)
+
+theorem guard_erases (c : Prop) (hs : List (Bool × Prop)) :
+    ((hs.map (guardFact c)).filter fun h => !h.1) =
+      (hs.filter fun h => !h.1).map fun h => (false, c → h.2) := by
+  induction hs with
+  | nil => rfl
+  | cons h hs ih =>
+    rcases h with ⟨tag, p⟩
+    cases tag <;> simp [guardFact, preserveModelOrigin, guardFacts, ih]
+
 structure Arm (V : Type) where
   guard : Prop
   facts : List Prop

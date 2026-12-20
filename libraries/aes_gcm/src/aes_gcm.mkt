@@ -1,0 +1,323 @@
+// AES-256-GCM over caller buffers (NIST SP 800-38D), composed from the aes block
+// cipher, the ctr 32-bit counter and the ghash universal hash.
+//
+// Secret wiping. Every secret buffer this module owns is cleared with
+// `zeroize::bytes` (volatile byte stores in the native code) on every path that has
+// created it: the hash subkey H = E_K(0^128), each keystream block (the counter block
+// is encrypted in place, so one buffer holds both), the GHASH output, the E_K(J0) tag
+// mask, the tag in `seal_into` and the expected tag in `open_into` (right after the
+// comparison, before the verdict is acted on). The refusals that return before the key
+// is expanded hold no secret. Not wiped, because their fields are private to their
+// libraries: the expanded key inside `aes_block::Schedule` and the GHASH state
+// (`ghash::GHash`, which holds a multiple of H and the accumulator); NOTES.md,
+// "Secret wiping", lists them with the change each library would need.
+
+/// The longest plaintext in bytes, 2^36 - 32.
+const MAX_MESSAGE: u64 = 68719476704;
+/// The longest associated data in bytes, 2^61 - 1.
+const MAX_AAD: u64 = 2305843009213693951;
+
+/// Clear a 16-byte secret block in place with volatile stores (`zeroize::bytes`).
+fn wipe16(block: &mut [u8; 16])
+    ensures forall |k in 0..16| block[k] == 0
+{
+    let w: i64 = zeroize::bytes(&mut block);
+}
+
+/// Compare the 16 expected tag bytes with `sealed[from..from + 16]` in constant time:
+/// `subtle::equal_range` ORs the XOR of every byte pair, with no early exit.
+fn tag_matches(expected: &[u8; 16], sealed: &[u8], from: usize) -> bool
+    requires from <= sealed.len() && 16 <= sealed.len() - from
+{
+    subtle::reveal(subtle::equal_range(&expected, 0, &sealed, from, 16))
+}
+
+/// The pre-counter block J0 = nonce || 0^31 || 1 of a 96-bit nonce (public).
+fn pre_counter(nonce: &[u8]) -> [u8; 16]
+    requires nonce.len() == 12
+{
+    let mut j0 = [0u8; 16];
+    let mut i: usize = 0;
+    while i < 12 decreases 12 - i {
+        j0[i] = nonce[i];
+        i += 1;
+    }
+    j0[15] = 1;
+    j0
+}
+
+/// Write `input[from..from + n] ^ keystream` to `out[at..at + n]`, where keystream block
+/// `i` is E_K(inc32^(i + 1)(J0)). One buffer holds each counter block and, encrypted in
+/// place, its keystream block; it is wiped before return.
+fn apply_keystream(
+    keys: &aes_block::Schedule,
+    j0: &[u8; 16],
+    input: &[u8],
+    from: usize,
+    n: usize,
+    out: &mut [u8],
+    at: usize,
+)
+    requires aes_block::valid_schedule(keys)
+    requires from <= input.len() && n <= input.len() - from
+    requires at <= out.len() && n <= out.len() - at
+    requires n <= 68719476704
+    ensures forall |k in 0..out.len()| (k < at || at + n <= k) ==> out[k] == old(out)[k]
+{
+    let mut block = [0u8; 16];
+    let mut done: usize = 0;
+    let mut index: u32 = 0;
+    while done < n
+        invariant done <= n
+        invariant forall |k in 0..out.len()| (k < at || at + n <= k) ==> out[k] == old(out)[k]
+        decreases n - done
+    {
+        block = ctr32_be::block_at(&j0, index +% 1);
+        let encrypted = aes_block::encrypt_block(&keys, &mut block, 0);
+        let width = if n - done < 16 { n - done } else { 16usize };
+        let mut i: usize = 0;
+        while i < width
+            invariant i <= width && width <= 16 && done + width <= n
+            invariant forall |k in 0..out.len()| (k < at || at + n <= k) ==> out[k] == old(out)[k]
+            decreases width - i
+        {
+            out[at + done + i] = input[from + done + i] ^ block[i];
+            i += 1;
+        }
+        done += width;
+        index = index +% 1;
+    }
+    wipe16(&mut block);
+}
+
+/// Write the 16-byte tag over `aad` and `text[from..from + n]` to `mac`:
+/// GHASH_H(aad, text) XOR E_K(J0). The GHASH output and the mask E_K(J0) are wiped
+/// before return. The GHASH state itself is `ghash`'s and is not wiped (NOTES.md).
+fn tag_into(
+    keys: &aes_block::Schedule,
+    h: &[u8; 16],
+    j0: &[u8; 16],
+    aad: &[u8],
+    text: &[u8],
+    from: usize,
+    n: usize,
+    mac: &mut [u8; 16],
+)
+    requires aes_block::valid_schedule(keys)
+    requires from <= text.len() && n <= text.len() - from
+    requires aad.len() <= 2305843009213693951 && n <= 68719476704
+{
+    let mut hash = ghash::new(&h);
+    let a = ghash::update_padded_range(&mut hash, &aad, 0, aad.len());
+    let c = ghash::update_padded_range(&mut hash, &text, from, from + n);
+    let mut lengths = [0u8; 16];
+    let mut abits = 8 * (aad.len() as u64);
+    let mut cbits = 8 * (n as u64);
+    let mut i: usize = 0;
+    while i < 8 decreases 8 - i {
+        lengths[7 - i] = abits as% u8;
+        lengths[15 - i] = cbits as% u8;
+        abits = abits >> 8;
+        cbits = cbits >> 8;
+        i += 1;
+    }
+    ghash::update(&mut hash, &lengths);
+    let mut digest = ghash::finalize(&hash);
+    let mut mask = [0u8; 16];
+    i = 0;
+    while i < 16 decreases 16 - i {
+        mask[i] = j0[i];
+        i += 1;
+    }
+    let encrypted = aes_block::encrypt_block(&keys, &mut mask, 0);
+    i = 0;
+    while i < 16 decreases 16 - i {
+        mac[i] = digest[i] ^ mask[i];
+        i += 1;
+    }
+    wipe16(&mut digest);
+    wipe16(&mut mask);
+}
+
+pub fn seal_into(
+    key: &[u8],
+    nonce: &[u8],
+    aad: &[u8],
+    plaintext: &[u8],
+    out: &mut [u8],
+    at: usize,
+) -> Result<usize, Error> {
+    let n = plaintext.len();
+    if key.len() != 32 || nonce.len() != 12 || aad.len() as u64 > MAX_AAD || n as u64 > MAX_MESSAGE {
+        return Err(Error::Length);
+    }
+    if at > out.len() || out.len() - at < n || out.len() - at - n < 16 {
+        return Err(Error::Length);
+    }
+    seal_core(&key, &nonce, &aad, &plaintext, &mut out, at);
+    Ok(n + 16)
+}
+
+/// `seal_into` after its length checks: the ciphertext to `out[at..at + n]` and the tag
+/// to `out[at + n..at + n + 16]`, n = plaintext.len(). H and the tag are wiped before
+/// return (the keystream and GHASH buffers inside `apply_keystream` and `tag_into`).
+fn seal_core(key: &[u8], nonce: &[u8], aad: &[u8], plaintext: &[u8], out: &mut [u8], at: usize)
+    requires key.len() == 32 && nonce.len() == 12
+    requires aad.len() <= 2305843009213693951 && plaintext.len() <= 68719476704
+    requires at <= out.len() && plaintext.len() <= out.len() - at
+    requires 16 <= out.len() - at - plaintext.len()
+    ensures forall |k in 0..out.len()| (k < at || at + plaintext.len() + 16 <= k) ==> out[k] == old(out)[k]
+{
+    let n = plaintext.len();
+    // The expanded key is `aes_block`'s opaque type: its bytes cannot be wiped here.
+    // Matching the schedule directly (no wrapper struct) keeps the copies the C
+    // compiler makes of it to two (stack scan, NOTES.md).
+    let keys = match aes_block::schedule(&key) {
+        Some(k) => k,
+        None => {
+            return;
+        }
+    };
+    let mut h = [0u8; 16];
+    let hashed = aes_block::encrypt_block(&keys, &mut h, 0);
+    let j0 = pre_counter(&nonce);
+    apply_keystream(&keys, &j0, &plaintext, 0, n, &mut out, at);
+    let mut mac = [0u8; 16];
+    tag_into(&keys, &h, &j0, &aad, &out, at, n, &mut mac);
+    wipe16(&mut h);
+    let mut i: usize = 0;
+    while i < 16
+        invariant i <= 16
+        invariant forall |k in 0..out.len()| (k < at || at + n + 16 <= k) ==> out[k] == old(out)[k]
+        decreases 16 - i
+    {
+        out[at + n + i] = mac[i];
+        i += 1;
+    }
+    wipe16(&mut mac);
+}
+
+pub fn open_into(
+    key: &[u8],
+    nonce: &[u8],
+    aad: &[u8],
+    sealed: &[u8],
+    out: &mut [u8],
+    at: usize,
+) -> Result<usize, Error> {
+    if sealed.len() < 16 {
+        return Err(Error::Length);
+    }
+    let n = sealed.len() - 16;
+    if key.len() != 32 || nonce.len() != 12 || aad.len() as u64 > MAX_AAD || n as u64 > MAX_MESSAGE {
+        return Err(Error::Length);
+    }
+    if at > out.len() || out.len() - at < n {
+        return Err(Error::Length);
+    }
+    let authentic = open_core(&key, &nonce, &aad, &sealed, &mut out, at);
+    if !authentic {
+        return Err(Error::Authentication);
+    }
+    Ok(n)
+}
+
+/// `open_into` after its length checks. Computes the expected tag over the ciphertext
+/// `sealed[0..n]`, n = sealed.len() - 16, compares it with `sealed[n..n + 16]` in
+/// constant time, and only on a match writes the plaintext to `out[at..at + n]`. A
+/// mismatch returns false with `out` unchanged. H and the expected tag are wiped before
+/// the verdict is acted on.
+fn open_core(key: &[u8], nonce: &[u8], aad: &[u8], sealed: &[u8], out: &mut [u8], at: usize) -> bool
+    requires key.len() == 32 && nonce.len() == 12 && 16 <= sealed.len()
+    requires aad.len() <= 2305843009213693951 && sealed.len() - 16 <= 68719476704
+    requires at <= out.len() && sealed.len() - 16 <= out.len() - at
+    ensures !result ==> out@ == old(out)@
+    ensures forall |k in 0..out.len()| (k < at || at + sealed.len() - 16 <= k) ==> out[k] == old(out)[k]
+{
+    let n = sealed.len() - 16;
+    let keys = match aes_block::schedule(&key) {
+        Some(k) => k,
+        None => {
+            return false;
+        }
+    };
+    let mut h = [0u8; 16];
+    let hashed = aes_block::encrypt_block(&keys, &mut h, 0);
+    let j0 = pre_counter(&nonce);
+    let mut expected = [0u8; 16];
+    tag_into(&keys, &h, &j0, &aad, &sealed, 0, n, &mut expected);
+    wipe16(&mut h);
+    let same = tag_matches(&expected, &sealed, n);
+    wipe16(&mut expected);
+    if !same {
+        return false;
+    }
+    apply_keystream(&keys, &j0, &sealed, 0, n, &mut out, at);
+    true
+}
+
+/// A new vector of `n` zero bytes, or `None` when the reservation fails. Callers check
+/// the length they receive.
+fn zeroed(n: usize) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut v: Vec<u8> = vec_new();
+    assert v@.len() == 0;
+    let reserved = vec_try_reserve(&mut v, n);
+    if !reserved {
+        return None;
+    }
+    let mut i: usize = 0;
+    while i < n && v.len() < vec_capacity(&v)
+        decreases n - i
+    {
+        vec_push(&mut v, 0);
+        i += 1;
+    }
+    Some(v)
+}
+
+pub fn seal(key: &[u8], nonce: &[u8], aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, Error> {
+    let n = plaintext.len();
+    if key.len() != 32 || nonce.len() != 12 || aad.len() as u64 > MAX_AAD || n as u64 > MAX_MESSAGE {
+        return Err(Error::Length);
+    }
+    let mut out = match zeroed(n + 16) {
+        Some(v) => v,
+        None => {
+            return Err(Error::Allocation);
+        }
+    };
+    if out.len() != n + 16 {
+        return Err(Error::Allocation);
+    }
+    let sealed = seal_into(&key, &nonce, &aad, &plaintext, &mut out, 0);
+    match sealed {
+        Ok(m) => Ok(out),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn open(key: &[u8], nonce: &[u8], aad: &[u8], sealed: &[u8]) -> Result<Vec<u8>, Error> {
+    if sealed.len() < 16 {
+        return Err(Error::Length);
+    }
+    let n = sealed.len() - 16;
+    if key.len() != 32 || nonce.len() != 12 || aad.len() as u64 > MAX_AAD || n as u64 > MAX_MESSAGE {
+        return Err(Error::Length);
+    }
+    let mut out = match zeroed(n) {
+        Some(v) => v,
+        None => {
+            return Err(Error::Allocation);
+        }
+    };
+    if out.len() != n {
+        return Err(Error::Allocation);
+    }
+    let opened = open_into(&key, &nonce, &aad, &sealed, &mut out, 0);
+    match opened {
+        Ok(m) => Ok(out),
+        Err(e) => Err(e),
+    }
+}

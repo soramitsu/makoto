@@ -1,0 +1,136 @@
+// JSON Web Keys: the crate's `Jwk` acceptance (header `jwk` member), the
+// backend's JWKS shape and key selection, key components, and the RFC 7638
+// thumbprint of a P-256 key (DPoP `jkt`).
+//
+// Every function reads a JSON document that json_scan::parse accepted; spans
+// are those of json_read. Nothing allocates.
+
+use json_scan::Span;
+
+/// Most keys `validate_jwks` admits (backend `OAUTH_JWKS_MAX_KEYS`).
+pub const MAX_KEYS: usize = 64;
+/// Longest `kid` `validate_jwks` admits, in bytes.
+pub const MAX_KID: usize = 128;
+/// Largest JWKS body `fetch_jwks` reads (backend `OAUTH_JWKS_MAX_BYTES`).
+pub const MAX_JWKS_BYTES: usize = 262144;
+
+/// A JWKS that passed `jwks_check`: the span `keys_start..keys_end` of the
+/// `keys` array and its length.
+#[derive(Copy)]
+pub struct Jwks {
+    pub keys_start: usize,
+    pub keys_end: usize,
+    pub count: usize,
+}
+
+/// Lengths of decoded RSA components.
+#[derive(Copy)]
+pub struct RsaParts {
+    pub n_len: usize,
+    pub e_len: usize,
+}
+
+/// Whether `code` has the Unicode `White_Space` property, the set Rust's
+/// `str::trim` removes.
+pub fn unicode_space(code: u32) -> bool
+    ensures (code == 32 || (9 <= code && code <= 13)) ==> result
+    ensures (code > 32 && code < 133) ==> !result;
+
+example unicode_space(32) == true;
+example unicode_space(12288) == true;
+example unicode_space(133) == true;
+example unicode_space(65) == false;
+example unicode_space(65) != true;
+
+/// Whether the JSON value `s` of `data` deserializes as jsonwebtoken 10.4
+/// `Jwk` (jwk.rs): an object whose common parameters (`use`, `key_ops`,
+/// `alg`, `kid`, `x5u`, `x5c`, `x5t`, `x5t#S256`) have their serde types and
+/// appear at most once, and that matches one of the untagged
+/// `AlgorithmParameters` variants (EC: kty, crv, x, y; RSA: kty, n, e; oct:
+/// kty, k; OKP: kty, crv, x). See NOTES.md for the serde rules reproduced.
+pub fn crate_jwk_ok(data: &[u8], s: Span) -> bool
+    ensures result ==> s.start < s.end && s.end <= data.len();
+
+example crate_jwk_ok(b"{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"AA\"}", Span { start: 0, end: 38 }) == true;
+example crate_jwk_ok(b"{\"kty\":\"RSA\",\"n\":\"AQ\",\"e\":\"AQ\",\"alg\":{\"X\":{}}}", Span { start: 0, end: 46 }) == true;
+example crate_jwk_ok(b"{\"kty\":\"EC\",\"x\":\"AA\"}", Span { start: 0, end: 21 }) == false;
+example crate_jwk_ok(b"{\"kty\":\"oct\",\"k\":\"AA\",\"kid\":1}", Span { start: 0, end: 30 }) == false;
+example crate_jwk_ok(b"{}", Span { start: 0, end: 5 }) != true;
+
+/// Parses a JWKS body as the backend's `serde_json::from_slice::<JwkSet>` and
+/// `validate_jwks` do: an object with a `keys` array of 1 to 64 objects whose
+/// members `kid`, `kty`, `n`, `e`, `x`, `y`, `crv`, `alg`, `use` are strings
+/// or null and occur at most once; every `kid` present, 1 to 128 bytes, not
+/// starting or ending with Unicode white space, and unique.
+pub fn jwks_check(data: &[u8]) -> Result<Jwks, u8>
+    ensures is_ok(result) ==> 1 <= unwrap_spec(result).count && unwrap_spec(result).count <= MAX_KEYS
+    ensures is_ok(result) ==> unwrap_spec(result).keys_start < unwrap_spec(result).keys_end
+        && unwrap_spec(result).keys_end <= data.len()
+    ensures is_ok(result) ==> data.len() <= MAX_JWKS_BYTES
+    ensures is_err(result) ==> result == Err(jwt_alg::JSON);
+
+example jwks_check(b"{\"keys\":[{\"kid\":\"a\"}]}") == Ok(Jwks { keys_start: 8, keys_end: 21, count: 1 });
+example jwks_check(b"{\"keys\":[]}") == Err(jwt_alg::JSON);
+example jwks_check(b"{\"keys\":[{\"kid\":\" a\"}]}") == Err(jwt_alg::JSON);
+example jwks_check(b"{\"keys\":[{\"kid\":\"a\"},{\"kid\":\"a\"}]}") == Err(jwt_alg::JSON);
+example jwks_check(b"{\"keys\":[]}") != Ok(Jwks { keys_start: 8, keys_end: 10, count: 0 });
+
+/// `jwk_with_kid`: the first element of `keys` whose `kid` is a string equal
+/// to `kid` after unescaping, or `NOT_FOUND`.
+pub fn jwk_with_kid(data: &[u8], keys: Span, kid: &[u8]) -> Result<Span, u8>
+    ensures is_ok(result) ==> keys.start < unwrap_spec(result).start
+        && unwrap_spec(result).start < unwrap_spec(result).end
+        && unwrap_spec(result).end < keys.end && keys.end <= data.len();
+
+example jwk_with_kid(b"[{\"kid\":\"a\"},{\"kid\":\"b\"}]", Span { start: 0, end: 25 }, b"b") == Ok(Span { start: 13, end: 24 });
+example jwk_with_kid(b"[{\"kid\":\"a\"}]", Span { start: 0, end: 13 }, b"c") == Err(jwt_alg::NOT_FOUND);
+example jwk_with_kid(b"[{\"kid\":\"a\"}]", Span { start: 0, end: 13 }, b"a") != Ok(Span { start: 0, end: 13 });
+
+/// Whether member `name` of the object `key` is a string equal to `value`
+/// after unescaping (`key.kty.as_deref() == Some("RSA")` and the like). A
+/// repeated member is false.
+pub fn member_is(data: &[u8], key: Span, name: &[u8], value: &[u8]) -> bool
+    ensures result ==> key.end <= data.len();
+
+example member_is(b"{\"use\":\"sig\"}", Span { start: 0, end: 13 }, b"use", b"sig") == true;
+example member_is(b"{\"use\":\"enc\"}", Span { start: 0, end: 13 }, b"use", b"sig") == false;
+example member_is(b"{}", Span { start: 0, end: 9 }, b"use", b"sig") != true;
+
+/// Unescapes the string member `name` of the object `key` into `text` and
+/// decodes it as strict URL-safe unpadded base64 into `out`, returning the
+/// decoded length: the `b64_decode` of a JWK component. `NOT_FOUND` when the
+/// member is absent or null, `JSON` when it is no string, `BASE64` when it
+/// does not decode, `BUFFER` when `text` or `out` is too small. `text` and
+/// `out` are scratch: nothing is promised about their contents after a
+/// refusal (they may hold a partial value).
+pub fn member_base64(data: &[u8], key: Span, name: &[u8], text: &mut [u8], out: &mut [u8]) -> Result<usize, u8>
+    ensures is_ok(result) ==> unwrap_spec(result) <= out.len()
+    ensures out.len() == old(out).len() && text.len() == old(text).len();
+
+example member_base64(b"{\"e\":\"AQAB\"}", Span { start: 0, end: 12 }, b"e", [0u8; 4] => [65u8, 81, 65, 66], [0u8; 3] => [1u8, 0, 1]) == Ok(3);
+example member_base64(b"{\"e\":\"AQA=\"}", Span { start: 0, end: 12 }, b"e", [0u8; 4] => [65u8, 81, 65, 61], [0u8; 3] => [0u8; 3]) == Err(jwt_alg::BASE64);
+example member_base64(b"{\"e\":\"AQAB\"}", Span { start: 0, end: 12 }, b"n", [0u8; 4] => [0u8; 4], [0u8; 3] => [0u8; 3]) == Err(jwt_alg::NOT_FOUND);
+example member_base64(b"{\"e\":\"AQAB\"}", Span { start: 0, end: 12 }, b"e", [0u8; 4] => [65u8, 81, 65, 66], [0u8; 3] => [1u8, 0, 1]) != Ok(4);
+
+/// `DecodingKey::from_ec_components(x, y)`: `04 || b64_decode(x) ||
+/// b64_decode(y)`, which the crate accepts whenever the two decoded lengths add
+/// up to 64 (it never checks 32 + 32). The point itself is checked when a
+/// signature is verified. `text` receives the unescaped members. `text` and
+/// `out` are scratch: nothing is promised about their contents after a
+/// refusal.
+pub fn ec_point(data: &[u8], key: Span, text: &mut [u8], out: &mut [u8; 65]) -> Result<usize, u8>
+    ensures is_ok(result) ==> unwrap_spec(result) == 65 && out[0] == 4
+    ensures text.len() == old(text).len();
+
+example ec_point(b"{\"x\":\"AA\",\"y\":\"AA\"}", Span { start: 0, end: 19 }, [0u8; 4] => [65u8, 65, 0, 0], [0u8; 65] => [0u8; 65]) == Err(jwt_alg::INVALID_KEY);
+example ec_point(b"{\"x\":\"AA\"}", Span { start: 0, end: 10 }, [0u8; 4] => [65u8, 65, 0, 0], [0u8; 65] => [0u8; 65]) == Err(jwt_alg::NOT_FOUND);
+example ec_point(b"{\"x\":\"AA\"}", Span { start: 0, end: 10 }, [0u8; 4] => [65u8, 65, 0, 0], [0u8; 65] => [0u8; 65]) != Ok(65);
+
+/// The RFC 7638 SHA-256 thumbprint of a P-256 key, base64url without
+/// padding: `b64url(SHA-256({"crv":"P-256","kty":"EC","x":X,"y":Y}))` with X
+/// and Y the unpadded base64url coordinates (backend device_proof.rs `jkt`).
+pub fn ec_thumbprint(x: &[u8; 32], y: &[u8; 32], out: &mut [u8; 43]) -> bool
+    ensures !result ==> out == old(out);
+
+example ec_thumbprint([0u8; 32], [0u8; 32], [0u8; 43] => [89u8, 102, 55, 100, 120, 78, 65, 52, 89, 50, 122, 85, 113, 98, 113, 78, 119, 50, 101, 115, 119, 75, 87, 115, 107, 49, 119, 76, 82, 71, 95, 68, 71, 70, 51, 118, 67, 116, 116, 84, 50, 88, 81]) == true;
+example ec_thumbprint([0u8; 32], [0u8; 32], [0u8; 43] => [89u8, 102, 55, 100, 120, 78, 65, 52, 89, 50, 122, 85, 113, 98, 113, 78, 119, 50, 101, 115, 119, 75, 87, 115, 107, 49, 119, 76, 82, 71, 95, 68, 71, 70, 51, 118, 67, 116, 116, 84, 50, 88, 81]) != false;

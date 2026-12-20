@@ -1,0 +1,203 @@
+use kg_bytes::put;
+use kg_bytes::put_le16;
+use kg_bytes::zero_at;
+use kg_frame::check_header;
+
+pub fn challenge_valid(digests: &[u8]) -> bool {
+    if digests.len() != 192 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < 6
+        invariant i <= 6 && digests.len() == 192
+        decreases 6 - i
+    {
+        let z: bool = zero_at(&digests, 32 * i, 32);
+        if z {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub fn challenge_transcript(digests: &[u8], out: &mut [u8]) -> Option<usize> {
+    if out.len() < 194 || digests.len() != 192 {
+        return None;
+    }
+    let a: Option<usize> = put(&mut out, 2, &digests);
+    let b: Option<usize> = put_le16(&mut out, 0, 1);
+    Some(194)
+}
+
+pub fn enrollment_key_transcript(challenge_digest: &[u8; 32], payment_key: &[u8; 65], out: &mut [u8]) -> Option<usize> {
+    if out.len() < 97 {
+        return None;
+    }
+    let a: Option<usize> = put(&mut out, 0, &challenge_digest);
+    let b: Option<usize> = put(&mut out, 32, &payment_key);
+    Some(97)
+}
+
+pub fn wallet_id_transcript(scheme_id: &[u8; 32], asset_digest: &[u8; 32], payment_key: &[u8; 65],
+    enrollment_id: &[u8; 32], out: &mut [u8]) -> Option<usize> {
+    if out.len() < 161 {
+        return None;
+    }
+    let a: Option<usize> = put(&mut out, 0, &scheme_id);
+    let b: Option<usize> = put(&mut out, 32, &asset_digest);
+    let c: Option<usize> = put(&mut out, 64, &payment_key);
+    let d: Option<usize> = put(&mut out, 129, &enrollment_id);
+    Some(161)
+}
+
+/// Copies src[from..from+32] to out[to..to+32].
+fn place32(out: &mut [u8], to: usize, src: &[u8], from: usize)
+    requires to as int + 32 <= out.len() as int && from as int + 32 <= src.len() as int
+    ensures out.len() == old(out).len()
+{
+    let mut i: usize = 0;
+    while i < 32
+        invariant i <= 32 && out.len() == old(out).len()
+        invariant to as int + 32 <= out.len() as int && from as int + 32 <= src.len() as int
+        decreases 32 - i
+    {
+        out[to + i] = src[from + i];
+        i += 1;
+    }
+}
+
+pub fn payload_shape(s: &[u8], at: usize) -> bool {
+    if at > s.len() || s.len() - at < 201 {
+        return false;
+    }
+    s[at] == 2 && s[at + 3] == 32 && s[at + 36] == 32 && s[at + 69] == 32 && s[at + 102] == 32
+        && s[at + 135] == 32 && s[at + 168] == 32
+}
+
+pub fn check_payload(s: &[u8], at: usize) -> u8 {
+    if !payload_shape(&s, at) {
+        return FRAME_NONCANONICAL;
+    }
+    if s[at + 1] != 1 || s[at + 2] != 0 {
+        return FRAME_INVALID;
+    }
+    let mut k: usize = 0;
+    while k < 6
+        invariant k <= 6 && at as int + 201 <= s.len() as int
+        decreases 6 - k
+    {
+        let z: bool = zero_at(&s, at + 4 + 33 * k, 32);
+        if z {
+            return FRAME_INVALID;
+        }
+        k += 1;
+    }
+    FRAME_OK
+}
+
+pub fn check_frame(input: &[u8], payload_crc: u64) -> u8 {
+    if input.len() == 0 || input.len() > MAX_BYTES {
+        return FRAME_BOUND;
+    }
+    if input.len() != FRAME_BYTES || !check_header(&input, &SCHEMA, payload_crc) {
+        return FRAME_NONCANONICAL;
+    }
+    check_payload(&input, 40)
+}
+
+pub fn payload_digests(s: &[u8], at: usize, out: &mut [u8; 192]) -> bool {
+    if at > s.len() || s.len() - at < 201 {
+        return false;
+    }
+    let mut k: usize = 0;
+    while k < 6
+        invariant k <= 6 && at as int + 201 <= s.len() as int
+        decreases 6 - k
+    {
+        place32(&mut out, 32 * k, &s, at + 4 + 33 * k);
+        k += 1;
+    }
+    true
+}
+
+pub fn write_payload(digests: &[u8], out: &mut [u8], at: usize) -> Option<usize> {
+    if digests.len() != 192 || at > out.len() || out.len() - at < 201 {
+        return None;
+    }
+    let mut k: usize = 0;
+    while k < 6
+        invariant k <= 6 && digests.len() == 192 && at as int + 201 <= out.len() as int
+        invariant out.len() == old(out).len()
+        decreases 6 - k
+    {
+        place32(&mut out, at + 4 + 33 * k, &digests, 32 * k);
+        k += 1;
+    }
+    out[at] = 2;
+    out[at + 1] = 1;
+    out[at + 2] = 0;
+    out[at + 3] = 32;
+    out[at + 36] = 32;
+    out[at + 69] = 32;
+    out[at + 102] = 32;
+    out[at + 135] = 32;
+    out[at + 168] = 32;
+    Some(at + 201)
+}
+
+pub fn write_frame(digests: &[u8], out: &mut [u8]) -> Option<usize> {
+    if digests.len() != 192 || out.len() < 241 {
+        return None;
+    }
+    let w: Option<usize> = write_payload(&digests, &mut out, 40);
+    let sealed: bool = kg_frame::seal(&SCHEMA, &mut out, 241);
+    Some(241)
+}
+
+pub fn payload_challenge_digest(s: &[u8], at: usize) -> Option<[u8; 32]> {
+    if at > s.len() || s.len() - at < 201 {
+        return None;
+    }
+    let mut t: [u8; 194] = [0; 194];
+    let mut k: usize = 0;
+    while k < 6
+        invariant k <= 6 && at as int + 201 <= s.len() as int
+        decreases 6 - k
+    {
+        place32(&mut t, 2 + 32 * k, &s, at + 4 + 33 * k);
+        k += 1;
+    }
+    t[0] = s[at + 1];
+    t[1] = s[at + 2];
+    let role: [u8; 20] = kg_digest::ROLE_ENROLLMENT_CHALLENGE;
+    let mut scratch: [u8; 512] = [0; 512];
+    kg_digest::wallet_digest(&role, &t, &mut scratch)
+}
+
+pub fn challenge_digest(digests: &[u8]) -> Option<[u8; 32]> {
+    if digests.len() != 192 {
+        return None;
+    }
+    let mut t: [u8; 194] = [0; 194];
+    let w: Option<usize> = challenge_transcript(&digests, &mut t);
+    let role: [u8; 20] = kg_digest::ROLE_ENROLLMENT_CHALLENGE;
+    let mut scratch: [u8; 512] = [0; 512];
+    kg_digest::wallet_digest(&role, &t, &mut scratch)
+}
+
+pub fn enrollment_id(challenge_digest: &[u8; 32], payment_key: &[u8; 65]) -> Option<[u8; 32]> {
+    let mut t: [u8; 97] = [0; 97];
+    let w: Option<usize> = enrollment_key_transcript(&challenge_digest, &payment_key, &mut t);
+    let role: [u8; 13] = kg_digest::ROLE_ENROLLMENT_ID;
+    let mut scratch: [u8; 512] = [0; 512];
+    kg_digest::wallet_digest(&role, &t, &mut scratch)
+}
+
+pub fn wallet_id(scheme_id: &[u8; 32], asset_digest: &[u8; 32], payment_key: &[u8; 65], enrollment_id: &[u8; 32]) -> Option<[u8; 32]> {
+    let mut t: [u8; 161] = [0; 161];
+    let w: Option<usize> = wallet_id_transcript(&scheme_id, &asset_digest, &payment_key, &enrollment_id, &mut t);
+    let role: [u8; 9] = kg_digest::ROLE_WALLET_ID;
+    let mut scratch: [u8; 512] = [0; 512];
+    kg_digest::wallet_digest(&role, &t, &mut scratch)
+}

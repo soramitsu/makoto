@@ -64,6 +64,8 @@ run_cmd
   checkNativeProofAxioms `NativeProof.EvidencePreparation.authorized
   checkNativeProofAxioms `NativeProof.EvidencePreparation.finite_route
   checkNativeProofAxioms `NativeProof.EvidencePreparation.model_route
+  checkNativeProofAxioms `NativeProof.EvidencePreparation.ordinary_route
+  checkNativeProofAxioms `NativeProof.EvidencePreparation.symbolic_route
   checkNativeProofAxioms `NativeProof.EvidencePreparation.conflicting_routes
   checkNativeProofAxioms `NativeProof.ServiceReceipt.original_at
   checkNativeProofAxioms `NativeProof.ServiceReceipt.accepted

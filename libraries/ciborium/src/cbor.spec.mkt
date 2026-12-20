@@ -1,0 +1,461 @@
+// Strict, bounded CBOR (RFC 8949) over caller buffers.
+//
+// Accepted subset: unsigned and negative integers (major 0 and 1), byte strings (2), UTF-8
+// text strings (3), arrays (4), maps (5), and the simple values false, true and null
+// (0xf4, 0xf5, 0xf6). Everything else is refused: tags (6), floats and every other simple
+// value (7), indefinite lengths and the reserved additional information 28..30.
+//
+// Every position is an index into `data`. An item that starts at `at` occupies
+// `data[at..end)` of the item: `Item.start == at`, `Item.body` is the index after the head
+// (the payload of a string, the first child of an array or map), and `Item.end` the index
+// after the whole item.
+
+/// Why an input was refused.
+#[derive(Copy)]
+pub enum Error {
+    /// The input ends inside an item, or the requested window is not inside the buffer.
+    Truncated,
+    /// Additional information 28, 29 or 30.
+    Reserved,
+    /// An indefinite length (additional information 31), including a stray break byte.
+    Indefinite,
+    /// A tag, a float, or a simple value other than false, true and null.
+    Unsupported,
+    /// `Limits.canonical` is set and an argument is not in its shortest form.
+    NonCanonical,
+    /// A container would hold an item deeper than `Limits.max_depth`.
+    Depth,
+    /// An array or map declares more than `Limits.max_items` entries (pairs, for a map).
+    Items,
+    /// A text string is not well-formed UTF-8.
+    Utf8,
+    /// A map holds two keys with equal values.
+    Duplicate,
+    /// Bytes follow a complete item where the whole window must be consumed.
+    Trailing,
+    /// `Limits.max_depth` exceeds `DEPTH_CAP` or `Limits.max_items` exceeds `ITEMS_CAP`.
+    Limits,
+    /// A lookup found no entry with the requested key or index.
+    Missing,
+    /// A lookup was applied to an item of the wrong major type, or to an `Item` that does
+    /// not lie inside the buffer.
+    Type,
+    /// The encoder's output buffer is too small, or a reservation failed.
+    Space,
+}
+
+/// Decoder bounds. `max_depth` is the deepest permitted nesting level, with the outermost
+/// item at level 0; at most `DEPTH_CAP`. `max_items` bounds each array's element count and
+/// each map's pair count; at most `ITEMS_CAP`. `canonical` requires every argument in its shortest form
+/// (RFC 8949 §4.2.1); without it, any of the four argument widths is accepted.
+#[derive(Copy)]
+pub struct Limits {
+    pub max_depth: usize,
+    pub max_items: usize,
+    pub canonical: bool,
+}
+
+/// One initial byte and its argument. `info` is the additional information (0..27).
+#[derive(Copy)]
+pub struct Head {
+    pub major: u8,
+    pub info: u8,
+    pub arg: u64,
+    pub body: usize,
+}
+
+/// A complete, validated item `data[start..end)`. For integers `arg` is the value (a
+/// negative integer denotes `-1 - arg`); for strings it is the payload length; for arrays
+/// and maps the entry count; for simple values it equals `info` (20, 21 or 22).
+#[derive(Copy)]
+pub struct Item {
+    pub major: u8,
+    pub info: u8,
+    pub arg: u64,
+    pub start: usize,
+    pub body: usize,
+    pub end: usize,
+}
+
+/// A half-open index interval `[start, end)`.
+#[derive(Copy)]
+pub struct Span {
+    pub start: usize,
+    pub end: usize,
+}
+
+/// The largest supported `Limits.max_depth`; it bounds the decoder's recursion.
+pub const DEPTH_CAP: usize = 64;
+pub const ITEMS_CAP: usize = 4294967296;
+
+pub const MAJOR_UNSIGNED: u8 = 0;
+pub const MAJOR_NEGATIVE: u8 = 1;
+pub const MAJOR_BYTES: u8 = 2;
+pub const MAJOR_TEXT: u8 = 3;
+pub const MAJOR_ARRAY: u8 = 4;
+pub const MAJOR_MAP: u8 = 5;
+pub const MAJOR_SIMPLE: u8 = 7;
+
+/// The shortest-form head width for an argument.
+pub spec fn head_width(arg: int) -> int {
+    if arg < 24 {
+        1
+    } else if arg < 256 {
+        2
+    } else if arg < 65536 {
+        3
+    } else if arg < 4294967296 {
+        5
+    } else {
+        9
+    }
+}
+
+/// The head width the additional information `info` (0..27) selects.
+pub spec fn info_width(info: int) -> int {
+    if info < 24 {
+        1
+    } else if info == 24 {
+        2
+    } else if info == 25 {
+        3
+    } else if info == 26 {
+        5
+    } else {
+        9
+    }
+}
+
+/// The `n` (1, 2, 4 or 8) bytes at `i` read in network byte order; 0 outside `s`.
+pub spec fn be_value(s: Seq<u8>, i: int, n: int) -> int {
+    if i < 0 || i + n > s.len() {
+        0
+    } else if n == 1 {
+        s[i] as int
+    } else if n == 2 {
+        s[i] as int * 256 + s[i + 1] as int
+    } else if n == 4 {
+        s[i] as int * 16777216 + s[i + 1] as int * 65536 + s[i + 2] as int * 256 + s[i + 3] as int
+    } else if n == 8 {
+        (s[i] as int * 16777216 + s[i + 1] as int * 65536 + s[i + 2] as int * 256
+            + s[i + 3] as int) * 4294967296
+            + s[i + 4] as int * 16777216 + s[i + 5] as int * 65536 + s[i + 6] as int * 256
+            + s[i + 7] as int
+    } else {
+        0
+    }
+}
+
+/// The argument of the head at `at`: the additional information itself below 24, otherwise
+/// the following one, two, four or eight bytes in network byte order.
+pub spec fn arg_value(s: Seq<u8>, at: int) -> int {
+    if at < 0 || at >= s.len() {
+        0
+    } else if s[at] as int % 32 < 24 {
+        s[at] as int % 32
+    } else {
+        be_value(s, at + 1, info_width(s[at] as int % 32) - 1)
+    }
+}
+
+/// The head at `at` is well-formed in `s[..end)`: definite additional information, the
+/// argument bytes present, and, under `canonical`, the argument in its shortest form.
+pub spec fn head_ok(s: Seq<u8>, at: int, end: int, canonical: bool) -> bool {
+    0 <= at && at < end && end <= s.len()
+        && s[at] as int % 32 < 28
+        && at + info_width(s[at] as int % 32) <= end
+        && (!canonical || info_width(s[at] as int % 32) == head_width(arg_value(s, at)))
+}
+
+/// The shape of an accepted item after its head: strings and scalars exactly as long as
+/// their heads say, containers within the entry bound, no tag, and only false, true and null
+/// among the simple values.
+pub spec fn tail_shaped(major: int, info: int, arg: int, body: int, end: int, lim: Limits) -> bool {
+    body <= end
+        && major != 6
+        && (major <= 1 ==> end == body)
+        && ((major == 2 || major == 3) ==> end == body + arg)
+        && ((major == 4 || major == 5) ==> arg <= lim.max_items)
+        && (major == 7 ==> 20 <= info && info <= 22 && end == body)
+}
+
+/// The local shape of an accepted item: a head of at least one byte, then `tail_shaped`.
+pub spec fn shaped(it: Item, lim: Limits) -> bool {
+    it.start < it.body
+        && tail_shaped(it.major as int, it.info as int, it.arg as int, it.body as int, it.end as int, lim)
+}
+
+/// Reads the head at `at`: accepted exactly when `head_ok`. Refusals are `Truncated` (the
+/// head does not fit in `data[at..end)`, or `end > data.len()`), `Reserved` and
+/// `Indefinite` (additional information 28..31) and `NonCanonical`.
+pub fn head(data: &[u8], at: usize, end: usize, canonical: bool) -> Result<Head, Error>
+    ensures match result {
+        Ok(h) => at < h.body && h.body <= end && end <= data.len()
+            && h.major == data[at] / 32 && h.info == data[at] % 32 && h.info < 28
+            && (h.info < 24 ==> h.arg == h.info)
+            && h.body == at + info_width(h.info as int)
+            && h.arg == arg_value(data@, at as int),
+        Err(_) => true,
+    }
+    ensures is_ok(result) ==> head_ok(data@, at as int, end as int, canonical)
+    ensures head_ok(data@, at as int, end as int, canonical) ==> is_ok(result)
+    ensures end <= data.len() && at < end && data[at] % 32 < 24 ==> is_ok(result)
+    ensures end <= data.len() && at < end && data[at] % 32 >= 28 ==> is_err(result);
+
+/// Validates the complete item that starts at `at` and ends at or before `end` (a prefix
+/// decode: bytes after the item are not examined). Every nested item is validated with the
+/// same `lim`, every text string is checked to be UTF-8, and every map is checked for
+/// duplicate keys by value (so, without `canonical`, two encodings of one integer are
+/// duplicates). Well-formedness and the bounds are checked over the whole item first, and
+/// duplicate keys after that. Refuses when `lim.max_depth > DEPTH_CAP` or
+/// `lim.max_items > ITEMS_CAP`.
+pub fn item(data: &[u8], at: usize, end: usize, lim: Limits) -> Result<Item, Error>
+    ensures match result {
+        Ok(it) => end <= data.len() && at < end && it.start == at && at < it.end && it.end <= end,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(it) => it.major == data[at] / 32
+            && it.info == data[at] % 32
+            && it.arg == arg_value(data@, at as int)
+            && it.body == at + info_width(it.info as int),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(it) => shaped(it, lim),
+        Err(_) => true,
+    }
+    ensures is_ok(result) ==> lim.max_depth <= DEPTH_CAP && head_ok(data@, at as int, end as int, lim.canonical)
+    ensures lim.max_depth > DEPTH_CAP ==> is_err(result)
+    ensures lim.max_items > ITEMS_CAP ==> is_err(result)
+    ensures end <= data.len() && at < end && data[at] / 32 == 6 ==> is_err(result)
+    ensures end <= data.len() && at < end && data[at] % 32 >= 28 ==> is_err(result);
+
+/// `item` over the whole window `data[start..end)`: refuses with `Trailing` when bytes
+/// follow the item.
+pub fn exact(data: &[u8], start: usize, end: usize, lim: Limits) -> Result<Item, Error>
+    ensures match result {
+        Ok(it) => end <= data.len() && start < end && it.start == start && it.end == end,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(it) => it.major == data[start] / 32 && it.arg == arg_value(data@, start as int),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(it) => shaped(it, lim),
+        Err(_) => true,
+    }
+    ensures end <= data.len() && start < end && data[start] / 32 == 6 ==> is_err(result);
+
+/// The `index`-th child of an array or map item (a map's children alternate key, value),
+/// validated with `lim`. `Type` for another major type or an item outside the buffer,
+/// `Missing` past the last child.
+pub fn child(data: &[u8], parent: Item, index: u64, lim: Limits) -> Result<Item, Error>
+    ensures match result {
+        Ok(c) => parent.body <= c.start && c.end <= parent.end && parent.end <= data.len(),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(c) => shaped(c, lim),
+        Err(_) => true,
+    }
+    ensures parent.major != 4 && parent.major != 5 ==> is_err(result)
+    ensures parent.major == 4 && index >= parent.arg ==> is_err(result);
+
+/// The value stored under the integer key `key` in a map item (keys compare by value).
+pub fn get_int(data: &[u8], map: Item, key: i64, lim: Limits) -> Result<Item, Error>
+    ensures match result {
+        Ok(v) => map.body <= v.start && v.end <= map.end && map.end <= data.len(),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(v) => shaped(v, lim),
+        Err(_) => true,
+    }
+    ensures map.major != 5 ==> is_err(result);
+
+/// The value stored under the text key `key` in a map item.
+pub fn get_text(data: &[u8], map: Item, key: &[u8], lim: Limits) -> Result<Item, Error>
+    ensures match result {
+        Ok(v) => map.body <= v.start && v.end <= map.end && map.end <= data.len(),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(v) => shaped(v, lim),
+        Err(_) => true,
+    }
+    ensures map.major != 5 ==> is_err(result);
+
+/// The value of an unsigned integer item.
+pub fn uint(it: Item) -> Option<u64>
+    ensures it.major == 0 ==> result == Some(it.arg)
+    ensures it.major != 0 ==> result == None;
+
+/// The value of an integer item: `arg` for major 0, `-1 - arg` for major 1.
+pub fn integer(it: Item) -> Option<i128>
+    ensures match result {
+        Some(v) => (it.major == 0 && v == it.arg) || (it.major == 1 && v == -1 - it.arg),
+        None => it.major > 1,
+    };
+
+/// The item is the integer `v`.
+pub fn is_int(it: Item, v: i64) -> bool
+    ensures result == ((v >= 0 && it.major == 0 && it.arg == v)
+        || (v < 0 && it.major == 1 && it.arg == -1 - v));
+
+/// The payload span of a byte string item.
+pub fn bytes(it: Item) -> Option<Span>
+    ensures it.major == 2 ==> result == Some(Span { start: it.body, end: it.end })
+    ensures it.major != 2 ==> result == None;
+
+/// The payload span of a text string item.
+pub fn text(it: Item) -> Option<Span>
+    ensures it.major == 3 ==> result == Some(Span { start: it.body, end: it.end })
+    ensures it.major != 3 ==> result == None;
+
+/// The value of a boolean item.
+pub fn boolean(it: Item) -> Option<bool>
+    ensures it.major == 7 && it.info == 20 ==> result == Some(false)
+    ensures it.major == 7 && it.info == 21 ==> result == Some(true)
+    ensures !(it.major == 7 && (it.info == 20 || it.info == 21)) ==> result == None;
+
+/// The item is null.
+pub fn is_null(it: Item) -> bool
+    ensures result == (it.major == 7 && it.info == 22);
+
+/// A text string item whose payload is exactly `s`.
+pub fn text_is(data: &[u8], it: Item, s: &[u8]) -> bool
+    ensures result ==> it.major == 3 && it.end <= data.len() && it.body <= it.end
+        && it.end - it.body == s.len()
+        && forall |i in 0..s.len()| data[it.body + i] == s[i]
+    ensures it.major != 3 ==> !result;
+
+/// Two validated items denote the same value (same heads in preorder, same string payloads).
+pub fn equal(data: &[u8], a: Item, b: Item) -> bool
+    ensures result ==> a.major == b.major && a.arg == b.arg;
+
+// ---------------------------------------------------------------------------------------
+// Encoding (shortest form only)
+
+/// Writes the shortest-form head of `(major, arg)` at `out[at..]` and returns its end.
+/// `Type` for a major type above 7, `Space` when the head does not fit.
+pub fn put_head(out: &mut [u8], at: usize, major: u8, arg: u64) -> Result<usize, Error>
+    ensures out.len() == old(out).len()
+    ensures match result {
+        Ok(n) => at < n && n <= out.len() && n == at + head_width(arg as int),
+        Err(_) => true,
+    }
+    ensures major > 7 ==> is_err(result)
+    ensures major <= 7 && at < out.len() && out.len() - at >= 9 ==> is_ok(result);
+
+/// Writes the integer `v` (major 0 for `v >= 0`, otherwise major 1 with argument `-1 - v`).
+pub fn put_int(out: &mut [u8], at: usize, v: i64) -> Result<usize, Error>
+    ensures out.len() == old(out).len()
+    ensures match result {
+        Ok(n) => at < n && n <= out.len(),
+        Err(_) => true,
+    }
+    ensures at < out.len() && out.len() - at >= 9 ==> is_ok(result);
+
+/// Writes a byte string (`text` false) or a text string (`text` true; `Utf8` unless `s` is
+/// well-formed UTF-8) holding `s`.
+pub fn put_string(out: &mut [u8], at: usize, s: &[u8], text: bool) -> Result<usize, Error>
+    ensures out.len() == old(out).len()
+    ensures match result {
+        Ok(n) => at + s.len() < n && n <= out.len(),
+        Err(_) => true,
+    };
+
+/// Writes false, true or null (`simple` 20, 21 or 22).
+pub fn put_simple(out: &mut [u8], at: usize, simple: u8) -> Result<usize, Error>
+    ensures out.len() == old(out).len()
+    ensures match result {
+        Ok(n) => n == at + 1 && n <= out.len(),
+        Err(_) => true,
+    }
+    ensures simple < 20 || simple > 22 ==> is_err(result)
+    ensures 20 <= simple && simple <= 22 && at < out.len() ==> is_ok(result);
+
+// ---------------------------------------------------------------------------------------
+// Examples. `L` below is the gateway's limits: depth 8, 64 entries, any argument width.
+
+example head([24, 100], 0, 2, false) == Ok(Head { major: 0, info: 24, arg: 100, body: 2 });
+example head([24, 5], 0, 2, true) == Err(Error::NonCanonical);
+example head([24, 100], 0, 2, false) != Ok(Head { major: 0, info: 24, arg: 100, body: 1 });
+
+example item([161, 1, 32], 0, 3, Limits { max_depth: 8, max_items: 64, canonical: false })
+    == Ok(Item { major: 5, info: 1, arg: 1, start: 0, body: 1, end: 3 });
+example item([162, 1, 0, 1, 0], 0, 5, Limits { max_depth: 8, max_items: 64, canonical: false })
+    == Err(Error::Duplicate);
+example item([192, 0], 0, 2, Limits { max_depth: 8, max_items: 64, canonical: false })
+    != Ok(Item { major: 6, info: 0, arg: 0, start: 0, body: 1, end: 2 });
+
+example exact([161, 1, 32], 0, 3, Limits { max_depth: 8, max_items: 64, canonical: false })
+    == Ok(Item { major: 5, info: 1, arg: 1, start: 0, body: 1, end: 3 });
+example exact([1, 0], 0, 2, Limits { max_depth: 8, max_items: 64, canonical: false })
+    == Err(Error::Trailing);
+example exact([1, 0], 0, 2, Limits { max_depth: 8, max_items: 64, canonical: false })
+    != Ok(Item { major: 0, info: 1, arg: 1, start: 0, body: 1, end: 1 });
+
+example child([130, 1, 2], Item { major: 4, info: 2, arg: 2, start: 0, body: 1, end: 3 }, 1,
+        Limits { max_depth: 8, max_items: 64, canonical: false })
+    == Ok(Item { major: 0, info: 2, arg: 2, start: 2, body: 3, end: 3 });
+example child([1], Item { major: 0, info: 1, arg: 1, start: 0, body: 1, end: 1 }, 0,
+        Limits { max_depth: 8, max_items: 64, canonical: false })
+    != Ok(Item { major: 0, info: 1, arg: 1, start: 0, body: 1, end: 1 });
+
+example get_int([161, 1, 32], Item { major: 5, info: 1, arg: 1, start: 0, body: 1, end: 3 }, 1,
+        Limits { max_depth: 8, max_items: 64, canonical: false })
+    == Ok(Item { major: 1, info: 0, arg: 0, start: 2, body: 3, end: 3 });
+example get_int([1], Item { major: 0, info: 1, arg: 1, start: 0, body: 1, end: 1 }, 1,
+        Limits { max_depth: 8, max_items: 64, canonical: false })
+    != Ok(Item { major: 0, info: 1, arg: 1, start: 0, body: 1, end: 1 });
+
+example get_text([161, 97, 120, 1], Item { major: 5, info: 1, arg: 1, start: 0, body: 1, end: 4 },
+        [120], Limits { max_depth: 8, max_items: 64, canonical: false })
+    == Ok(Item { major: 0, info: 1, arg: 1, start: 3, body: 4, end: 4 });
+example get_text([1], Item { major: 0, info: 1, arg: 1, start: 0, body: 1, end: 1 }, [120],
+        Limits { max_depth: 8, max_items: 64, canonical: false })
+    != Ok(Item { major: 0, info: 1, arg: 1, start: 0, body: 1, end: 1 });
+
+example uint(Item { major: 0, info: 5, arg: 5, start: 0, body: 1, end: 1 }) == Some(5);
+example uint(Item { major: 1, info: 0, arg: 0, start: 0, body: 1, end: 1 }) != Some(0);
+
+example integer(Item { major: 1, info: 0, arg: 0, start: 0, body: 1, end: 1 }) == Some(-1);
+example integer(Item { major: 1, info: 0, arg: 0, start: 0, body: 1, end: 1 }) != Some(0);
+
+example is_int(Item { major: 1, info: 0, arg: 0, start: 0, body: 1, end: 1 }, -1) == true;
+example is_int(Item { major: 0, info: 1, arg: 1, start: 0, body: 1, end: 1 }, -1) != true;
+
+example bytes(Item { major: 2, info: 1, arg: 1, start: 0, body: 1, end: 2 }) == Some(Span { start: 1, end: 2 });
+example bytes(Item { major: 3, info: 1, arg: 1, start: 0, body: 1, end: 2 }) != Some(Span { start: 1, end: 2 });
+
+example text(Item { major: 3, info: 1, arg: 1, start: 0, body: 1, end: 2 }) == Some(Span { start: 1, end: 2 });
+example text(Item { major: 2, info: 1, arg: 1, start: 0, body: 1, end: 2 }) != Some(Span { start: 1, end: 2 });
+
+example boolean(Item { major: 7, info: 21, arg: 21, start: 0, body: 1, end: 1 }) == Some(true);
+example boolean(Item { major: 7, info: 21, arg: 21, start: 0, body: 1, end: 1 }) != Some(false);
+
+example is_null(Item { major: 7, info: 22, arg: 22, start: 0, body: 1, end: 1 }) == true;
+example is_null(Item { major: 7, info: 20, arg: 20, start: 0, body: 1, end: 1 }) != true;
+
+example text_is([97, 120], Item { major: 3, info: 1, arg: 1, start: 0, body: 1, end: 2 }, [120]) == true;
+example text_is([1], Item { major: 0, info: 1, arg: 1, start: 0, body: 1, end: 1 }, []) != true;
+
+example equal([1, 1], Item { major: 0, info: 1, arg: 1, start: 0, body: 1, end: 1 },
+    Item { major: 0, info: 1, arg: 1, start: 1, body: 2, end: 2 }) == true;
+example equal([1, 2], Item { major: 0, info: 1, arg: 1, start: 0, body: 1, end: 1 },
+    Item { major: 0, info: 2, arg: 2, start: 1, body: 2, end: 2 }) != true;
+
+example put_head([0, 0] => [24, 100], 0, 0, 100) == Ok(2);
+example put_head([0, 0] => [24, 100], 0, 0, 100) != Ok(1);
+
+example put_int([0] => [32], 0, -1) == Ok(1);
+example put_int([0] => [32], 0, -1) != Ok(2);
+
+example put_string([0, 0] => [65, 120], 0, [120], false) == Ok(2);
+example put_string([0, 0] => [65, 120], 0, [120], false) != Ok(1);
+
+example put_simple([0] => [246], 0, 22) == Ok(1);
+example put_simple([0] => [0], 0, 7) != Ok(1);

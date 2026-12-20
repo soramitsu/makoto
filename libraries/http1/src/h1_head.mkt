@@ -1,0 +1,147 @@
+fn field_byte(b: u8) -> bool
+    ensures result == is_field_byte(b)
+{
+    FIELD_BYTE[b as usize] == 1
+}
+
+fn tchar(b: u8) -> bool
+    ensures result == is_tchar(b)
+{
+    TCHAR[b as usize] == 1
+}
+
+fn ows(b: u8) -> bool
+    ensures result == is_ows(b)
+{
+    b == 32 || b == 9
+}
+
+pub fn line_end(data: &[u8], start: usize, end: usize, max_line: u32) -> i64 {
+    if start > end || end > data.len() || end > MAX_SCAN {
+        return E_ARGS;
+    }
+    let limit: usize = max_line as usize;
+    let mut p: usize = start;
+    while p < end
+        invariant start <= p && p <= end && end <= data.len() && end <= MAX_SCAN
+        invariant p - start <= limit
+        invariant forall |k in start..p| is_field_byte(data[k])
+        decreases end - p
+    {
+        let b: u8 = data[p];
+        if b == 13 {
+            if p + 1 == end {
+                return SCAN_MORE;
+            }
+            if data[p + 1] == 10 {
+                return p as i64;
+            }
+            return E_BARE_CR;
+        }
+        if b == 10 {
+            return E_BARE_LF;
+        }
+        if p - start >= limit {
+            return E_LINE_TOO_LONG;
+        }
+        if !field_byte(b) {
+            return E_CTL;
+        }
+        p += 1;
+    }
+    SCAN_MORE
+}
+
+/// Validate one complete, non-empty field line `data[s..c)` and write its four offsets
+/// to `out[0..4)`. Returns 0 or `E_OBS_FOLD` / `E_FIELD_NAME`.
+fn field_line(data: &[u8], s: usize, c: usize, out: &mut [usize]) -> i64
+    requires s < c && c <= data.len() && out.len() == 4
+    ensures out.len() == 4
+    ensures result == 0 || result == E_OBS_FOLD || result == E_FIELD_NAME
+{
+    if ows(data[s]) {
+        return E_OBS_FOLD;
+    }
+    let mut n: usize = s;
+    while n < c && tchar(data[n])
+        invariant s <= n && n <= c
+        decreases c - n
+    {
+        n += 1;
+    }
+    if n == s || n == c || data[n] != 58 {
+        return E_FIELD_NAME;
+    }
+    let mut vs: usize = n + 1;
+    while vs < c && ows(data[vs])
+        invariant n < vs && vs <= c
+        decreases c - vs
+    {
+        vs += 1;
+    }
+    let mut ve: usize = c;
+    while ve > vs && ows(data[ve - 1])
+        invariant vs <= ve && ve <= c
+        decreases ve - vs
+    {
+        ve -= 1;
+    }
+    out[0] = s;
+    out[1] = n;
+    out[2] = vs;
+    out[3] = ve;
+    0
+}
+
+pub fn parse_fields(
+    data: &[u8],
+    pos: usize,
+    end: usize,
+    max_line: u32,
+    max_fields: u32,
+    fields: &mut [usize],
+    count: &mut [usize],
+) -> i64 {
+    if count.len() < 1 || pos > end || end > data.len() || end > MAX_SCAN {
+        return E_ARGS;
+    }
+    let cap: usize = max_fields as usize;
+    let mut n: usize = 0;
+    let mut p: usize = pos;
+    while p < end
+        invariant pos <= p && p <= end && end <= data.len() && end <= MAX_SCAN
+        invariant n <= cap && 4 * n <= fields.len()
+        invariant fields.len() == old(fields).len() && count.len() == old(count).len()
+        invariant count.len() >= 1
+        decreases end - p
+    {
+        let r: i64 = line_end(&data, p, end, max_line);
+        if r < 0 {
+            return r;
+        }
+        let c: usize = r as usize;
+        if c == p {
+            count[0] = n;
+            return (c + 2) as i64;
+        }
+        if n >= cap || fields.len() - 4 * n < 4 {
+            return E_TOO_MANY_FIELDS;
+        }
+        let at: usize = 4 * n;
+        let f: i64 = field_line(&data, p, c, &mut fields[at..at + 4]);
+        if f != 0 {
+            return f;
+        }
+        n += 1;
+        p = c + 2;
+    }
+    SCAN_MORE
+}
+
+#[test]
+fn complete_lines_end_in_crlf() {
+    let a = line_end(b"Host: x\r\n", 0, 9, 64);
+    assert a < 0 || (a + 2 <= 9 && a <= 64);
+    let b = line_end(b"Host: x\r\n", 3, 2, 64);
+    assert b < 0;
+}

@@ -1,0 +1,409 @@
+use wait::WaitError;
+use wait::fail;
+use wait::gave_up;
+use wait::CLOSED;
+use wait::TIMEOUT;
+use wait::NO_MEMORY;
+use wait::INVALID;
+use wait::EMPTY;
+
+const ROUNDS: u64 = 18446744073709551615;
+
+// Lock-body outcomes (callers branch on them at run time).
+const GOT: u8 = 0;
+const SHUT: u8 = 2;
+const NO_ROOM: u8 = 4;
+const PENDING: u8 = 6;
+const TOO_BIG: u8 = 8;
+const AGAIN: u8 = 9;
+
+struct Got {
+    code: u8,
+    value: Vec<u8>,
+}
+
+struct Sent {
+    code: u8,
+    wake: bool,
+    task: u64,
+    value: Vec<u8>,
+}
+
+struct Woken {
+    dropped: bool,
+    wake: bool,
+    task: u64,
+}
+
+/// The outcome of a wait: kind zero with the value, or an error kind.
+struct Taken {
+    kind: u8,
+    status: i64,
+    value: Vec<u8>,
+}
+
+fn got_value(g: Got) -> Vec<u8> {
+    let mut q: Got = g;
+    let none: Vec<u8> = vec_new();
+    let v: Vec<u8> = mem_replace(&mut q.value, none);
+    v
+}
+
+fn sent_value(p: Sent) -> Vec<u8> {
+    let mut q: Sent = p;
+    let none: Vec<u8> = vec_new();
+    let v: Vec<u8> = mem_replace(&mut q.value, none);
+    v
+}
+
+fn taken_value(t: Taken) -> Vec<u8> {
+    let mut q: Taken = t;
+    let none: Vec<u8> = vec_new();
+    let v: Vec<u8> = mem_replace(&mut q.value, none);
+    v
+}
+
+fn take_value(s: &mut OneState, me: u64, wait: bool) -> Got {
+    if s.has_value {
+        let none: Vec<u8> = vec_new();
+        let v: Vec<u8> = mem_replace(&mut s.value, none);
+        s.has_value = false;
+        s.rx_waiting = false;
+        return Got { code: GOT, value: v };
+    }
+    let empty: Vec<u8> = vec_new();
+    if s.tx_made && !s.tx_open {
+        s.rx_waiting = false;
+        return Got { code: SHUT, value: empty };
+    }
+    if !wait {
+        s.rx_waiting = false;
+        return Got { code: NO_ROOM, value: empty };
+    }
+    s.rx_waiting = true;
+    s.rx_task = me;
+    Got { code: PENDING, value: empty }
+}
+
+fn put_value(s: &mut OneState, v: Vec<u8>) -> Sent {
+    // The sender is consumed by `send` whatever happens next.
+    s.tx_open = false;
+    let wake: bool = s.rx_waiting;
+    s.rx_waiting = false;
+    if !s.rx_open {
+        return Sent { code: SHUT, wake: false, task: 0, value: v };
+    }
+    if (v.len() as u64) > s.max_len {
+        return Sent { code: TOO_BIG, wake: wake, task: s.rx_task, value: v };
+    }
+    let none: Vec<u8> = vec_new();
+    let before: Vec<u8> = mem_replace(&mut s.value, v);
+    s.has_value = true;
+    Sent { code: GOT, wake: wake, task: s.rx_task, value: none }
+}
+
+fn make_sender(s: &mut OneState) -> u8 {
+    if s.tx_made {
+        return AGAIN;
+    }
+    s.tx_made = true;
+    s.tx_open = true;
+    GOT
+}
+
+fn close_tx(s: &mut OneState) -> Woken {
+    s.tx_open = false;
+    if s.rx_waiting {
+        s.rx_waiting = false;
+        return Woken { dropped: false, wake: true, task: s.rx_task };
+    }
+    Woken { dropped: false, wake: false, task: 0 }
+}
+
+fn close_rx(s: &mut OneState) -> bool {
+    s.rx_open = false;
+    s.rx_waiting = false;
+    let dropped: bool = s.has_value;
+    s.has_value = false;
+    let none: Vec<u8> = vec_new();
+    let before: Vec<u8> = mem_replace(&mut s.value, none);
+    dropped
+}
+
+fn steady_now() -> u64
+    uses time
+{
+    let now: i64 = os_steady_ms();
+    if now < 0 {
+        return 0;
+    }
+    now as u64
+}
+
+fn received(v: Vec<u8>) -> Taken
+    ensures result.kind == 0 && result.status == 0
+{
+    Taken { kind: 0, status: 0, value: v }
+}
+
+fn not_received(kind: u8, status: i64) -> Taken
+    ensures result.kind == kind && result.status == status
+{
+    let none: Vec<u8> = vec_new();
+    Taken { kind: kind, status: status, value: none }
+}
+
+fn wait_cell(cell: &Shared<Mutex<OneState>>, deadline_ms: u64) -> Taken
+    uses thread, time
+    ensures result.kind <= 5 && -4095 <= result.status && result.status <= 0
+{
+    let me: u64 = task_current();
+    let mut rounds: u64 = 0;
+    while rounds < ROUNDS
+        decreases ROUNDS - rounds
+    {
+        let got: Got = cell.with_lock(|s: &mut OneState| take_value(&mut s, me, true));
+        if got.code == GOT {
+            return received(got_value(got));
+        }
+        if got.code == SHUT {
+            return not_received(CLOSED, 0);
+        }
+        let parked: i64 = task_park(deadline_ms);
+        if parked < 0 {
+            let last: Got = cell.with_lock(|s: &mut OneState| take_value(&mut s, me, false));
+            if last.code == GOT {
+                return received(got_value(last));
+            }
+            if last.code == SHUT {
+                return not_received(CLOSED, 0);
+            }
+            let now: u64 = steady_now();
+            let e: WaitError = gave_up(parked, now, deadline_ms);
+            return not_received(e.kind, e.status);
+        }
+        rounds = rounds + 1;
+    }
+    not_received(TIMEOUT, 0)
+}
+
+fn wait_value(cell: &Shared<Mutex<OneState>>, deadline_ms: u64) -> Result<Vec<u8>, WaitError>
+    uses thread, time
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => 1 <= e.kind && e.kind <= 5 && -4095 <= e.status && e.status <= 0,
+    }
+{
+    let t: Taken = wait_cell(&cell, deadline_ms);
+    if t.kind != 0 {
+        return Err(WaitError { kind: t.kind, status: t.status });
+    }
+    Ok(taken_value(t))
+}
+
+fn try_value(cell: &Shared<Mutex<OneState>>) -> Result<Vec<u8>, WaitError>
+    uses thread
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => (e.kind == CLOSED || e.kind == EMPTY) && e.status == 0,
+    }
+{
+    let got: Got = cell.with_lock(|s: &mut OneState| take_value(&mut s, 0, false));
+    if got.code == SHUT {
+        return Err(fail(CLOSED));
+    }
+    if got.code != GOT {
+        return Err(fail(EMPTY));
+    }
+    Ok(got_value(got))
+}
+
+fn new_sender(cell: &Shared<Mutex<OneState>>) -> Result<OneSender, WaitError>
+    uses thread
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => e.kind == INVALID && e.status == 0,
+    }
+{
+    let code: u8 = cell.with_lock(|s: &mut OneState| make_sender(&mut s));
+    if code != GOT {
+        return Err(fail(INVALID));
+    }
+    Ok(OneSender { cell: Some(shared_clone(&cell)) })
+}
+
+fn send_value(cell: &Shared<Mutex<OneState>>, value: Vec<u8>) -> Result<(), OneError>
+    uses thread
+    ensures match result { Ok(_) => true, Err(e) => e.kind == CLOSED || e.kind == INVALID }
+{
+    let r: Sent = cell.with_lock(move |s: &mut OneState| put_value(&mut s, value));
+    if r.wake {
+        task_unpark(r.task);
+    }
+    if r.code == GOT {
+        return Ok(());
+    }
+    let kind: u8 = if r.code == TOO_BIG { INVALID } else { CLOSED };
+    Err(OneError { kind: kind, value: sent_value(r) })
+}
+
+fn close_tx_cell(cell: &Shared<Mutex<OneState>>) -> bool
+    uses thread
+{
+    let w: Woken = cell.with_lock(|s: &mut OneState| close_tx(&mut s));
+    if w.wake {
+        task_unpark(w.task);
+    }
+    true
+}
+
+fn close_rx_cell(cell: &Shared<Mutex<OneState>>) -> bool
+    uses thread
+{
+    let dropped: bool = cell.with_lock(|s: &mut OneState| close_rx(&mut s));
+    dropped
+}
+
+pub fn oneshot(max_len: u64) -> Result<OneReceiver, WaitError> {
+    if max_len == 0 {
+        return Err(fail(INVALID));
+    }
+    let none: Vec<u8> = vec_new();
+    let state: OneState = OneState {
+        max_len: max_len,
+        value: none,
+        has_value: false,
+        tx_made: false,
+        tx_open: false,
+        rx_open: true,
+        rx_waiting: false,
+        rx_task: 0,
+    };
+    let made: Option<Shared<Mutex<OneState>>> = shared_try_new(Mutex::new(state));
+    match made {
+        Some(cell) => Ok(OneReceiver { cell: Some(cell) }),
+        None => Err(fail(NO_MEMORY)),
+    }
+}
+
+impl OneReceiver {
+    pub fn sender(&self) -> Result<OneSender, WaitError> {
+        match self.cell {
+            None => {}
+            Some(cell) => {
+                return new_sender(&cell);
+            }
+        }
+        Err(fail(CLOSED))
+    }
+
+    pub fn wait(&self, deadline_ms: u64) -> Result<Vec<u8>, WaitError> {
+        match self.cell {
+            None => {}
+            Some(cell) => {
+                return wait_value(&cell, deadline_ms);
+            }
+        }
+        Err(fail(CLOSED))
+    }
+
+    pub fn try_take(&self) -> Result<Vec<u8>, WaitError> {
+        match self.cell {
+            None => {}
+            Some(cell) => {
+                return try_value(&cell);
+            }
+        }
+        Err(fail(CLOSED))
+    }
+
+    pub fn close(self) -> bool {
+        let OneReceiver { cell } = self;
+        match cell {
+            None => false,
+            Some(c) => close_rx_cell(&c),
+        }
+    }
+}
+
+impl OneSender {
+    pub fn send(self, value: Vec<u8>) -> Result<(), OneError> {
+        let OneSender { cell } = self;
+        match cell {
+            None => {}
+            Some(c) => {
+                return send_value(&c, value);
+            }
+        }
+        Err(OneError { kind: CLOSED, value: value })
+    }
+
+    pub fn close(self) -> bool {
+        let OneSender { cell } = self;
+        match cell {
+            None => false,
+            Some(c) => close_tx_cell(&c),
+        }
+    }
+}
+
+fn bytes(s: &[u8]) -> Vec<u8>
+    uses alloc
+{
+    let mut v: Vec<u8> = vec_new();
+    let ok: bool = vec_try_reserve(&mut v, s.len());
+    if ok {
+        vec_extend_from_slice(&mut v, &s);
+    }
+    v
+}
+
+#[test]
+fn a_value_is_handed_over_once() uses io, alloc, thread, time {
+    let made: Result<OneReceiver, WaitError> = oneshot(8);
+    match made {
+        Ok(rx) => {
+            let txr: Result<OneSender, WaitError> = rx.sender();
+            let again: Result<OneSender, WaitError> = rx.sender();
+            match again {
+                Ok(t2) => {
+                    let c2: bool = t2.close();
+                    print_uint(99);
+                }
+                Err(e) => print_uint(e.kind as u64),
+            }
+            println();
+            match txr {
+                Ok(tx) => {
+                    let early: Result<Vec<u8>, WaitError> = rx.try_take();
+                    match early {
+                        Ok(v) => print_uint(99),
+                        Err(e) => print_uint(e.kind as u64),
+                    }
+                    println();
+                    let r: Result<(), OneError> = tx.send(bytes(b"done"));
+                    match r {
+                        Ok(_) => print_uint(0),
+                        Err(e) => print_uint(e.kind as u64),
+                    }
+                    println();
+                    let v: Result<Vec<u8>, WaitError> = rx.wait(18446744073709551615);
+                    match v {
+                        Ok(b) => print_uint(b.len() as u64),
+                        Err(e) => print_uint(99),
+                    }
+                    println();
+                    let w: Result<Vec<u8>, WaitError> = rx.wait(18446744073709551615);
+                    match w {
+                        Ok(b) => print_uint(99),
+                        Err(e) => print_uint(e.kind as u64),
+                    }
+                    println();
+                }
+                Err(e) => {}
+            }
+            let dropped: bool = rx.close();
+        }
+        Err(e) => {}
+    }
+}

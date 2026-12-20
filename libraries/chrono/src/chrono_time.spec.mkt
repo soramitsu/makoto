@@ -1,0 +1,506 @@
+// Instants, fixed offsets and signed durations as chrono 0.4.45 has them.
+//
+// A `DateTime` is chrono's `DateTime<Utc>`: whole Unix seconds (leap seconds
+// not counted) and a nanosecond part. As in chrono, a nanosecond part of
+// 1_000_000_000 or more marks a leap second and is allowed only in the last
+// second of a minute. Offsets are whole minutes east of UTC with magnitude at
+// most 23:59, the offsets RFC 3339 text can carry (Pacific/Niue is -660).
+// A `TimeDelta` is chrono's: seconds and a nanosecond part in 0..1e9, at most
+// i64::MAX milliseconds in magnitude. The clock is the caller's: nothing here
+// reads it.
+
+use chrono_civil::civil_day_of;
+use chrono_civil::civil_month_of;
+use chrono_civil::civil_year_of;
+use chrono_civil::day_number;
+use chrono_civil::valid_date;
+use chrono_civil::CivilDate;
+
+/// The instants chrono represents: 0:00:00 on 1 January -262143 to
+/// 23:59:59.999999999 on 31 December 262142 (`NaiveDateTime::MIN`/`MAX`).
+pub const SECS_MIN: i64 = -8334601228800;
+pub const SECS_MAX: i64 = 8210266876799;
+/// Day numbers of `NaiveDate::MIN` and `NaiveDate::MAX`, and their years.
+pub const DATE_DAY_MIN: i64 = -96465292;
+pub const DATE_DAY_MAX: i64 = 95026236;
+pub const DATE_YEAR_MIN: i64 = -262143;
+pub const DATE_YEAR_MAX: i64 = 262142;
+/// Pacific/Niue: UTC-11 all year.
+pub const NIUE_OFFSET_MINUTES: i32 = -660;
+
+/// Nanoseconds from the epoch of a (seconds, nanoseconds) pair.
+pub spec fn total(s: int, n: int) -> int {
+    s * 1000000000 + n
+}
+
+/// An instant chrono represents.
+pub spec fn valid_instant(s: int, n: int) -> bool {
+    SECS_MIN <= s && s <= SECS_MAX && 0 <= n && n < 2000000000
+        && (n >= 1000000000 ==> s % 60 == 59)
+}
+
+/// An offset of whole minutes, magnitude at most 23:59.
+pub spec fn valid_offset(o: int) -> bool {
+    -1439 <= o && o <= 1439
+}
+
+/// A duration chrono represents: |total| <= i64::MAX milliseconds.
+pub spec fn valid_delta(s: int, n: int) -> bool {
+    0 <= n && n < 1000000000
+        && -9223372036854775807000000 <= total(s, n) && total(s, n) <= 9223372036854775807000000
+}
+
+/// Local seconds, local day number and seconds into the local day.
+pub spec fn local_secs(s: int, o: int) -> int {
+    s + 60 * o
+}
+
+pub spec fn local_day(s: int, o: int) -> int {
+    local_secs(s, o) / 86400
+}
+
+pub spec fn local_sod(s: int, o: int) -> int {
+    local_secs(s, o) % 86400
+}
+
+/// Local wall-clock time of day is valid for `NaiveTime::from_hms_nano_opt`.
+pub spec fn valid_hms(h: int, mi: int, sec: int, n: int) -> bool {
+    0 <= h && h < 24 && 0 <= mi && mi < 60 && 0 <= sec && sec < 60 && 0 <= n
+        && n < 2000000000 && (n >= 1000000000 ==> sec == 59)
+}
+
+/// The Unix seconds of a local wall-clock time at offset o.
+pub spec fn utc_secs(y: int, m: int, d: int, h: int, mi: int, sec: int, o: int) -> int {
+    day_number(y, m, d) * 86400 + h * 3600 + mi * 60 + sec - 60 * o
+}
+
+/// A chrono `DateTime<Utc>`.
+#[derive(Copy)]
+pub struct DateTime {
+    pub secs: i64,
+    pub nanos: u32,
+}
+
+/// A local date and wall-clock time; `nanos` >= 1e9 marks a leap second.
+#[derive(Copy)]
+pub struct Fields {
+    pub year: i64,
+    pub month: u8,
+    pub day: u8,
+    pub hour: u8,
+    pub minute: u8,
+    pub second: u8,
+    pub nanos: u32,
+}
+
+/// A chrono `TimeDelta`.
+#[derive(Copy)]
+pub struct TimeDelta {
+    pub secs: i64,
+    pub nanos: u32,
+}
+
+/// The instant is one chrono represents.
+pub fn is_valid(d: DateTime) -> bool
+    ensures result == valid_instant(d.secs as int, d.nanos as int);
+
+example is_valid(DateTime { secs: 59, nanos: 1500000000 }) == true;
+example is_valid(DateTime { secs: 58, nanos: 1500000000 }) == false;
+example is_valid(DateTime { secs: 58, nanos: 1500000000 }) != true;
+
+/// `DateTime::from_timestamp(secs, nanos)`.
+pub fn from_timestamp(secs: i64, nanos: u32) -> Option<DateTime>
+    ensures match result {
+        Some(d) => d.secs == secs && d.nanos == nanos && valid_instant(secs as int, nanos as int),
+        None => !valid_instant(secs as int, nanos as int),
+    };
+
+example from_timestamp(0, 0) == Some(DateTime { secs: 0, nanos: 0 });
+example from_timestamp(-1, 1000000000) == Some(DateTime { secs: -1, nanos: 1000000000 });
+example from_timestamp(0, 1000000000) == None;
+example from_timestamp(8210266876800, 0) == None;
+example from_timestamp(0, 0) != None;
+
+/// `DateTime::from_timestamp_millis(ms)`.
+pub fn from_timestamp_millis(ms: i64) -> Option<DateTime>
+    ensures match result {
+        Some(d) => total(d.secs as int, d.nanos as int) == ms as int * 1000000
+            && d.nanos < 1000000000 && valid_instant(d.secs as int, d.nanos as int),
+        None => ms < SECS_MIN as int * 1000 || ms > SECS_MAX as int * 1000 + 999,
+    };
+
+example from_timestamp_millis(1500) == Some(DateTime { secs: 1, nanos: 500000000 });
+example from_timestamp_millis(-1) == Some(DateTime { secs: -1, nanos: 999000000 });
+example from_timestamp_millis(8210266876800000) == None;
+example from_timestamp_millis(-1) != Some(DateTime { secs: 0, nanos: 1000000 });
+
+/// `DateTime::timestamp_millis`: seconds times 1000 plus the whole
+/// milliseconds of the nanosecond part (which counts a leap second's extra
+/// second). `None` exactly for an instant chrono cannot represent.
+pub fn timestamp_millis(d: DateTime) -> Option<i64>
+    ensures match result {
+        Some(m) => valid_instant(d.secs as int, d.nanos as int)
+            && m as int == d.secs as int * 1000 + d.nanos as int / 1000000,
+        None => !valid_instant(d.secs as int, d.nanos as int),
+    };
+
+example timestamp_millis(DateTime { secs: -1, nanos: 999000000 }) == Some(-1);
+example timestamp_millis(DateTime { secs: 58, nanos: 1000000000 }) == None;
+example timestamp_millis(DateTime { secs: -1, nanos: 999000000 }) != Some(-1001);
+
+/// `DateTime::timestamp_micros`.
+pub fn timestamp_micros(d: DateTime) -> Option<i64>
+    ensures match result {
+        Some(m) => valid_instant(d.secs as int, d.nanos as int)
+            && m as int == d.secs as int * 1000000 + d.nanos as int / 1000,
+        None => !valid_instant(d.secs as int, d.nanos as int),
+    };
+
+example timestamp_micros(DateTime { secs: 1, nanos: 1999 }) == Some(1000001);
+example timestamp_micros(DateTime { secs: 58, nanos: 1000000000 }) == None;
+example timestamp_micros(DateTime { secs: 1, nanos: 1999 }) != Some(1000002);
+
+/// The local date and time of an instant at a fixed offset
+/// (`with_timezone(&FixedOffset::east_opt(60 * offset))`, then the field
+/// accessors). The nanosecond part is the instant's, leap second included.
+pub fn to_local(d: DateTime, offset_minutes: i32) -> Option<Fields>
+    ensures match result {
+        Some(f) => valid_instant(d.secs as int, d.nanos as int) && valid_offset(offset_minutes as int),
+        None => !valid_instant(d.secs as int, d.nanos as int) || !valid_offset(offset_minutes as int),
+    }
+    ensures match result {
+        Some(f) => valid_date(f.year as int, f.month as int, f.day as int)
+            && day_number(f.year as int, f.month as int, f.day as int)
+                == local_day(d.secs as int, offset_minutes as int),
+        None => true,
+    }
+    ensures match result {
+        Some(f) => f.year as int == civil_year_of(local_day(d.secs as int, offset_minutes as int))
+            && f.month as int == civil_month_of(local_day(d.secs as int, offset_minutes as int))
+            && f.day as int == civil_day_of(local_day(d.secs as int, offset_minutes as int)),
+        None => true,
+    }
+    ensures match result {
+        Some(f) => f.hour as int == local_sod(d.secs as int, offset_minutes as int) / 3600
+            && f.minute as int == local_sod(d.secs as int, offset_minutes as int) % 3600 / 60
+            && f.second as int == local_sod(d.secs as int, offset_minutes as int) % 60
+            && f.nanos == d.nanos,
+        None => true,
+    };
+
+example to_local(DateTime { secs: 0, nanos: 5 }, 0)
+    == Some(Fields { year: 1970, month: 1, day: 1, hour: 0, minute: 0, second: 0, nanos: 5 });
+example to_local(DateTime { secs: 0, nanos: 0 }, -660)
+    == Some(Fields { year: 1969, month: 12, day: 31, hour: 13, minute: 0, second: 0, nanos: 0 });
+example to_local(DateTime { secs: 0, nanos: 0 }, 1440) == None;
+example to_local(DateTime { secs: 0, nanos: 0 }, 0) != None;
+
+/// A local date and wall-clock time at a fixed offset as an instant
+/// (`NaiveDate::from_ymd_opt`, `NaiveTime::from_hms_nano_opt`, then
+/// `from_local_datetime`). `None` exactly when the date is not a date of
+/// years -262143..=262142, the time is not a time, the offset is not
+/// admissible or the instant is outside chrono's range.
+pub fn from_local(f: Fields, offset_minutes: i32) -> Option<DateTime>
+    ensures match result {
+        Some(d) => DATE_YEAR_MIN <= f.year && f.year <= DATE_YEAR_MAX
+            && valid_date(f.year as int, f.month as int, f.day as int)
+            && valid_hms(f.hour as int, f.minute as int, f.second as int, f.nanos as int)
+            && valid_offset(offset_minutes as int)
+            && d.secs as int == utc_secs(f.year as int, f.month as int, f.day as int,
+                f.hour as int, f.minute as int, f.second as int, offset_minutes as int)
+            && d.nanos == f.nanos
+            && valid_instant(d.secs as int, d.nanos as int),
+        None => f.year < DATE_YEAR_MIN || f.year > DATE_YEAR_MAX
+            || !valid_date(f.year as int, f.month as int, f.day as int)
+            || !valid_hms(f.hour as int, f.minute as int, f.second as int, f.nanos as int)
+            || !valid_offset(offset_minutes as int)
+            || utc_secs(f.year as int, f.month as int, f.day as int,
+                f.hour as int, f.minute as int, f.second as int, offset_minutes as int) < SECS_MIN
+            || utc_secs(f.year as int, f.month as int, f.day as int,
+                f.hour as int, f.minute as int, f.second as int, offset_minutes as int) > SECS_MAX,
+    };
+
+example from_local(Fields { year: 1970, month: 1, day: 1, hour: 0, minute: 0, second: 1, nanos: 0 }, 0)
+    == Some(DateTime { secs: 1, nanos: 0 });
+example from_local(Fields { year: 1969, month: 12, day: 31, hour: 13, minute: 0, second: 0, nanos: 0 }, -660)
+    == Some(DateTime { secs: 0, nanos: 0 });
+example from_local(Fields { year: 2023, month: 2, day: 29, hour: 0, minute: 0, second: 0, nanos: 0 }, 0)
+    == None;
+example from_local(Fields { year: 1970, month: 1, day: 1, hour: 0, minute: 0, second: 1, nanos: 0 }, 0)
+    != None;
+
+/// Day number (days since 1970-01-01) of the local date (`date_naive`).
+pub fn local_date_days(d: DateTime, offset_minutes: i32) -> Option<i64>
+    ensures match result {
+        Some(n) => valid_instant(d.secs as int, d.nanos as int) && valid_offset(offset_minutes as int)
+            && n as int == local_day(d.secs as int, offset_minutes as int),
+        None => !valid_instant(d.secs as int, d.nanos as int) || !valid_offset(offset_minutes as int),
+    };
+
+example local_date_days(DateTime { secs: 0, nanos: 0 }, -660) == Some(-1);
+example local_date_days(DateTime { secs: 86399, nanos: 0 }, 0) == Some(0);
+example local_date_days(DateTime { secs: 0, nanos: 0 }, -660) != Some(0);
+
+/// `NaiveDate::from_epoch_days`: the date of a day number in chrono's range.
+pub fn date_from_epoch_days(days: i64) -> Option<CivilDate>
+    ensures match result {
+        Some(c) => DATE_DAY_MIN <= days && days <= DATE_DAY_MAX
+            && valid_date(c.year as int, c.month as int, c.day as int)
+            && day_number(c.year as int, c.month as int, c.day as int) == days as int,
+        None => days < DATE_DAY_MIN || days > DATE_DAY_MAX,
+    };
+
+example date_from_epoch_days(0) == Some(CivilDate { year: 1970, month: 1, day: 1 });
+example date_from_epoch_days(95026237) == None;
+example date_from_epoch_days(0) != None;
+
+/// `TimeDelta::new(secs, nanos)`.
+pub fn delta_new(secs: i64, nanos: u32) -> Option<TimeDelta>
+    ensures match result {
+        Some(t) => t.secs == secs && t.nanos == nanos && valid_delta(secs as int, nanos as int),
+        None => !valid_delta(secs as int, nanos as int),
+    };
+
+example delta_new(-9223372036854776, 193000000) == Some(TimeDelta { secs: -9223372036854776, nanos: 193000000 });
+example delta_new(9223372036854775, 808000000) == None;
+example delta_new(1, 1000000000) == None;
+example delta_new(1, 0) != None;
+
+/// `TimeDelta::try_seconds`, `try_minutes`, `try_hours`, `try_days`.
+pub fn seconds(n: i64) -> Option<TimeDelta>
+    ensures match result {
+        Some(t) => t.secs == n && t.nanos == 0 && valid_delta(n as int, 0),
+        None => !valid_delta(n as int, 0),
+    };
+
+example seconds(-9223372036854775) == Some(TimeDelta { secs: -9223372036854775, nanos: 0 });
+example seconds(9223372036854776) == None;
+example seconds(1) != None;
+
+pub fn minutes(n: i64) -> Option<TimeDelta>
+    ensures match result {
+        Some(t) => t.secs as int == 60 * n as int && t.nanos == 0 && valid_delta(60 * n as int, 0),
+        None => !valid_delta(60 * n as int, 0),
+    };
+
+example minutes(-5) == Some(TimeDelta { secs: -300, nanos: 0 });
+example minutes(153722867280913) == None;
+example minutes(-5) != None;
+
+pub fn hours(n: i64) -> Option<TimeDelta>
+    ensures match result {
+        Some(t) => t.secs as int == 3600 * n as int && t.nanos == 0 && valid_delta(3600 * n as int, 0),
+        None => !valid_delta(3600 * n as int, 0),
+    };
+
+example hours(2) == Some(TimeDelta { secs: 7200, nanos: 0 });
+example hours(2562047788016) == None;
+example hours(2) != None;
+
+pub fn days(n: i64) -> Option<TimeDelta>
+    ensures match result {
+        Some(t) => t.secs as int == 86400 * n as int && t.nanos == 0 && valid_delta(86400 * n as int, 0),
+        None => !valid_delta(86400 * n as int, 0),
+    };
+
+example days(-1) == Some(TimeDelta { secs: -86400, nanos: 0 });
+example days(106751991168) == None;
+example days(-1) != None;
+
+/// `TimeDelta::try_milliseconds`.
+pub fn milliseconds(n: i64) -> Option<TimeDelta>
+    ensures match result {
+        Some(t) => total(t.secs as int, t.nanos as int) == n as int * 1000000
+            && valid_delta(t.secs as int, t.nanos as int),
+        None => n as int == -9223372036854775808,
+    };
+
+example milliseconds(-1) == Some(TimeDelta { secs: -1, nanos: 999000000 });
+example milliseconds(-1) != None;
+
+/// Seconds and days rounded toward zero, as Rust's integer division rounds.
+pub spec fn tdiv_sec(a: int) -> int {
+    if a >= 0 { a / 1000000000 } else { 0 - (0 - a) / 1000000000 }
+}
+
+pub spec fn tdiv_day(a: int) -> int {
+    if a >= 0 { a / 86400 } else { 0 - (0 - a) / 86400 }
+}
+
+/// `TimeDelta::num_seconds`: whole seconds, rounded toward zero.
+pub fn num_seconds(t: TimeDelta) -> Option<i64>
+    ensures match result {
+        Some(x) => valid_delta(t.secs as int, t.nanos as int)
+            && x as int == tdiv_sec(total(t.secs as int, t.nanos as int)),
+        None => !valid_delta(t.secs as int, t.nanos as int),
+    };
+
+example num_seconds(TimeDelta { secs: -2, nanos: 500000000 }) == Some(-1);
+example num_seconds(TimeDelta { secs: 1, nanos: 1000000000 }) == None;
+example num_seconds(TimeDelta { secs: -2, nanos: 500000000 }) != Some(-2);
+
+/// `TimeDelta::num_days`: whole days, rounded toward zero.
+pub fn num_days(t: TimeDelta) -> Option<i64>
+    ensures match result {
+        Some(x) => valid_delta(t.secs as int, t.nanos as int)
+            && x as int == tdiv_day(tdiv_sec(total(t.secs as int, t.nanos as int))),
+        None => !valid_delta(t.secs as int, t.nanos as int),
+    };
+
+example num_days(TimeDelta { secs: -86401, nanos: 0 }) == Some(-1);
+example num_days(TimeDelta { secs: 1, nanos: 1000000000 }) == None;
+example num_days(TimeDelta { secs: -86401, nanos: 0 }) != Some(-2);
+
+/// `TimeDelta::num_nanoseconds`: `None` when the total does not fit an i64.
+pub fn num_nanoseconds(t: TimeDelta) -> Option<i64>
+    ensures match result {
+        Some(x) => valid_delta(t.secs as int, t.nanos as int)
+            && x as int == total(t.secs as int, t.nanos as int),
+        None => !valid_delta(t.secs as int, t.nanos as int)
+            || total(t.secs as int, t.nanos as int) < -9223372036854775808
+            || total(t.secs as int, t.nanos as int) > 9223372036854775807,
+    };
+
+example num_nanoseconds(TimeDelta { secs: -1, nanos: 1 }) == Some(-999999999);
+example num_nanoseconds(TimeDelta { secs: 9223372037, nanos: 0 }) == None;
+example num_nanoseconds(TimeDelta { secs: -1, nanos: 1 }) != Some(-1000000001);
+
+/// Adding to a leap second leaves it for the following second (chrono's
+/// `NaiveTime::overflowing_add_signed`): the leap second's extra second is
+/// dropped when the sum reaches a later second.
+pub spec fn escapes(n: int, ts: int, tn: int) -> bool {
+    n >= 1000000000 && (ts > 0 || (ts == 0 && tn > 0 && n + tn >= 2000000000))
+}
+
+/// The sum stays inside the leap second, keeping its seconds.
+pub spec fn stays(n: int, ts: int, tn: int) -> bool {
+    n >= 1000000000 && ((ts == 0 && n + tn < 2000000000) || (ts == -1 && tn > 0))
+}
+
+/// The nanoseconds of the sum of an instant and a duration.
+pub spec fn sum_total(s: int, n: int, ts: int, tn: int) -> int {
+    total(s, n) + total(ts, tn)
+}
+
+/// The sum lands outside chrono's range.
+pub spec fn sum_out(s: int, n: int, ts: int, tn: int) -> bool {
+    (escapes(n, ts, tn) && (sum_total(s, n, ts, tn) - 1000000000 < total(SECS_MIN as int, 0)
+        || sum_total(s, n, ts, tn) - 1000000000 >= total(SECS_MAX as int + 1, 0)))
+        || (!escapes(n, ts, tn) && !stays(n, ts, tn)
+            && (sum_total(s, n, ts, tn) < total(SECS_MIN as int, 0)
+                || sum_total(s, n, ts, tn) >= total(SECS_MAX as int + 1, 0)))
+}
+
+/// `DateTime::checked_add_signed`.
+pub fn checked_add_signed(d: DateTime, t: TimeDelta) -> Option<DateTime>
+    ensures match result {
+        Some(r) => valid_instant(d.secs as int, d.nanos as int)
+            && valid_delta(t.secs as int, t.nanos as int)
+            && valid_instant(r.secs as int, r.nanos as int),
+        None => !valid_instant(d.secs as int, d.nanos as int)
+            || !valid_delta(t.secs as int, t.nanos as int)
+            || sum_out(d.secs as int, d.nanos as int, t.secs as int, t.nanos as int),
+    }
+    ensures match result {
+        Some(r) => escapes(d.nanos as int, t.secs as int, t.nanos as int) ==>
+            total(r.secs as int, r.nanos as int)
+                == sum_total(d.secs as int, d.nanos as int, t.secs as int, t.nanos as int) - 1000000000,
+        None => true,
+    }
+    ensures match result {
+        Some(r) => !escapes(d.nanos as int, t.secs as int, t.nanos as int) ==>
+            total(r.secs as int, r.nanos as int)
+                == sum_total(d.secs as int, d.nanos as int, t.secs as int, t.nanos as int),
+        None => true,
+    }
+    ensures match result {
+        Some(r) => stays(d.nanos as int, t.secs as int, t.nanos as int) ==> r.secs == d.secs,
+        None => true,
+    }
+    ensures match result {
+        Some(r) => !stays(d.nanos as int, t.secs as int, t.nanos as int) ==> r.nanos < 1000000000,
+        None => true,
+    };
+
+example checked_add_signed(DateTime { secs: 10, nanos: 0 }, TimeDelta { secs: -1, nanos: 500000000 })
+    == Some(DateTime { secs: 9, nanos: 500000000 });
+example checked_add_signed(DateTime { secs: 59, nanos: 1500000000 }, TimeDelta { secs: 1, nanos: 0 })
+    == Some(DateTime { secs: 60, nanos: 500000000 });
+example checked_add_signed(DateTime { secs: 8210266876799, nanos: 0 }, TimeDelta { secs: 1, nanos: 0 })
+    == None;
+example checked_add_signed(DateTime { secs: 10, nanos: 0 }, TimeDelta { secs: -1, nanos: 500000000 })
+    != None;
+
+/// `DateTime::checked_sub_signed`: adding the negated duration.
+pub fn checked_sub_signed(d: DateTime, t: TimeDelta) -> Option<DateTime>
+    ensures match result {
+        Some(r) => valid_instant(d.secs as int, d.nanos as int)
+            && valid_delta(t.secs as int, t.nanos as int)
+            && valid_instant(r.secs as int, r.nanos as int),
+        None => !valid_instant(d.secs as int, d.nanos as int)
+            || !valid_delta(t.secs as int, t.nanos as int)
+            || d.nanos >= 1000000000
+            || total(d.secs as int, d.nanos as int) - total(t.secs as int, t.nanos as int) < total(SECS_MIN as int, 0)
+            || total(d.secs as int, d.nanos as int) - total(t.secs as int, t.nanos as int) >= total(SECS_MAX as int + 1, 0),
+    }
+    ensures match result {
+        Some(r) => d.nanos < 1000000000 ==>
+            total(r.secs as int, r.nanos as int)
+                == total(d.secs as int, d.nanos as int) - total(t.secs as int, t.nanos as int),
+        None => true,
+    };
+
+example checked_sub_signed(DateTime { secs: 10, nanos: 0 }, TimeDelta { secs: 1, nanos: 500000000 })
+    == Some(DateTime { secs: 8, nanos: 500000000 });
+example checked_sub_signed(DateTime { secs: -8334601228800, nanos: 0 }, TimeDelta { secs: 0, nanos: 1 })
+    == None;
+example checked_sub_signed(DateTime { secs: 10, nanos: 0 }, TimeDelta { secs: 1, nanos: 500000000 })
+    != None;
+
+/// chrono counts a leap second when the later time of day is past the
+/// earlier one and the earlier is a leap second (or the reverse).
+pub spec fn adj_up(as_: int, an: int, bs: int, bn: int) -> bool {
+    as_ % 86400 > bs % 86400 && bn >= 1000000000
+}
+
+pub spec fn adj_down(as_: int, an: int, bs: int, bn: int) -> bool {
+    !adj_up(as_, an, bs, bn) && as_ % 86400 < bs % 86400 && an >= 1000000000
+}
+
+/// `DateTime::signed_duration_since`: a - b.
+pub fn signed_duration_since(a: DateTime, b: DateTime) -> Option<TimeDelta>
+    ensures match result {
+        Some(r) => valid_instant(a.secs as int, a.nanos as int)
+            && valid_instant(b.secs as int, b.nanos as int)
+            && valid_delta(r.secs as int, r.nanos as int),
+        None => !valid_instant(a.secs as int, a.nanos as int)
+            || !valid_instant(b.secs as int, b.nanos as int),
+    }
+    ensures match result {
+        Some(r) => adj_up(a.secs as int, a.nanos as int, b.secs as int, b.nanos as int) ==>
+            total(r.secs as int, r.nanos as int)
+                == total(a.secs as int, a.nanos as int) - total(b.secs as int, b.nanos as int) + 1000000000,
+        None => true,
+    }
+    ensures match result {
+        Some(r) => adj_down(a.secs as int, a.nanos as int, b.secs as int, b.nanos as int) ==>
+            total(r.secs as int, r.nanos as int)
+                == total(a.secs as int, a.nanos as int) - total(b.secs as int, b.nanos as int) - 1000000000,
+        None => true,
+    }
+    ensures match result {
+        Some(r) => !adj_up(a.secs as int, a.nanos as int, b.secs as int, b.nanos as int)
+            && !adj_down(a.secs as int, a.nanos as int, b.secs as int, b.nanos as int) ==>
+            total(r.secs as int, r.nanos as int)
+                == total(a.secs as int, a.nanos as int) - total(b.secs as int, b.nanos as int),
+        None => true,
+    };
+
+example signed_duration_since(DateTime { secs: 1, nanos: 0 }, DateTime { secs: 2, nanos: 500000000 })
+    == Some(TimeDelta { secs: -2, nanos: 500000000 });
+example signed_duration_since(DateTime { secs: 60, nanos: 0 }, DateTime { secs: 59, nanos: 1000000000 })
+    == Some(TimeDelta { secs: 1, nanos: 0 });
+example signed_duration_since(DateTime { secs: 1, nanos: 0 }, DateTime { secs: 2, nanos: 2000000000 })
+    == None;
+example signed_duration_since(DateTime { secs: 1, nanos: 0 }, DateTime { secs: 2, nanos: 500000000 })
+    != None;

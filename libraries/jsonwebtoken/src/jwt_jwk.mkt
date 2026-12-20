@@ -1,0 +1,632 @@
+// JSON Web Keys: bodies. Contracts are in jwt_jwk.spec.mkt.
+
+use base64::Profile;
+
+pub fn unicode_space(code: u32) -> bool {
+    if code == 32 || (code >= 9 && code <= 13) {
+        return true;
+    }
+    if code < 133 {
+        return false;
+    }
+    if code == 133 || code == 160 || code == 5760 {
+        return true;
+    }
+    if code >= 8192 && code <= 8202 {
+        return true;
+    }
+    code == 8232 || code == 8233 || code == 8239 || code == 8287 || code == 12288
+}
+
+/// Whether `s` is null or the member was absent (an empty span).
+fn absent_or_null(data: &[u8], s: Span) -> bool {
+    if !json_read::present(s) {
+        return true;
+    }
+    json_read::is_null(&data, s)
+}
+
+/// `Option<String>`: absent, null or a string.
+fn opt_string(data: &[u8], s: Span) -> bool {
+    if absent_or_null(&data, s) {
+        return true;
+    }
+    json_read::kind(&data, s) == json_read::KIND_STRING
+}
+
+/// Whether `s` is an array whose elements are all strings.
+fn string_array(data: &[u8], s: Span) -> bool {
+    if json_read::kind(&data, s) != json_read::KIND_ARRAY {
+        return false;
+    }
+    let mut at = s.start;
+    while at < s.end
+        invariant s.start <= at
+        decreases s.end - at
+    {
+        let e = json_read::entry(&data, s, at);
+        if e.status == json_read::ENTRY_END {
+            return true;
+        }
+        if e.status != json_read::ENTRY_ITEM {
+            return false;
+        }
+        if json_read::kind(&data, e.value) != json_read::KIND_STRING {
+            return false;
+        }
+        at = e.next;
+    }
+    true
+}
+
+/// `Option<Vec<String>>`: absent, null or an array of strings.
+fn opt_string_array(data: &[u8], s: Span) -> bool {
+    if absent_or_null(&data, s) {
+        return true;
+    }
+    string_array(&data, s)
+}
+
+/// A member lookup: `ok` is false for a repeated member or a non-object;
+/// `value` is empty when the member is absent.
+#[derive(Copy)]
+struct Found {
+    ok: bool,
+    value: Span,
+}
+
+/// Looks up `name` in `object`.
+fn lookup(data: &[u8], object: Span, name: &[u8]) -> Found {
+    let r = json_read::get(&data, object, &name);
+    match r {
+        Ok(v) => Found { ok: true, value: v },
+        Err(_) => Found { ok: false, value: Span { start: 0, end: 0 } },
+    }
+}
+
+/// The common parameter `alg` of a crate `Jwk`: `Option<KeyAlgorithm>` through
+/// serde's owned content deserializer. Any string names a variant (unknown
+/// names map to `UNKNOWN_ALGORITHM`); the map form needs exactly one member
+/// whose value is null or an empty object.
+fn key_alg_ok(data: &[u8], s: Span) -> bool {
+    if absent_or_null(&data, s) {
+        return true;
+    }
+    let k = json_read::kind(&data, s);
+    if k == json_read::KIND_STRING {
+        return true;
+    }
+    if k != json_read::KIND_OBJECT {
+        return false;
+    }
+    let n = json_read::count(&data, s);
+    match n {
+        Ok(c) => {
+            if c != 1 {
+                return false;
+            }
+        }
+        Err(_) => {
+            return false;
+        }
+    }
+    let e = json_read::entry(&data, s, s.start);
+    if e.status != json_read::ENTRY_ITEM {
+        return false;
+    }
+    if json_read::is_null(&data, e.value) {
+        return true;
+    }
+    if json_read::kind(&data, e.value) != json_read::KIND_OBJECT {
+        return false;
+    }
+    let inner = json_read::count(&data, e.value);
+    match inner {
+        Ok(c) => c == 0,
+        Err(_) => false,
+    }
+}
+
+/// A unit variant through serde's borrowed content deserializer: the string
+/// `name`, or an object with the single member `name` whose value is null.
+fn unit_variant(data: &[u8], s: Span, name: &[u8]) -> bool {
+    let k = json_read::kind(&data, s);
+    if k == json_read::KIND_STRING {
+        return json_read::string_equals(&data, s, &name);
+    }
+    if k != json_read::KIND_OBJECT {
+        return false;
+    }
+    let n = json_read::count(&data, s);
+    match n {
+        Ok(c) => {
+            if c != 1 {
+                return false;
+            }
+        }
+        Err(_) => {
+            return false;
+        }
+    }
+    let e = json_read::entry(&data, s, s.start);
+    if e.status != json_read::ENTRY_ITEM {
+        return false;
+    }
+    json_read::string_equals(&data, e.key, &name) && json_read::is_null(&data, e.value)
+}
+
+/// `EllipticCurve`: P-256, P-384, P-521 or Ed25519.
+fn curve_ok(data: &[u8], s: Span) -> bool {
+    unit_variant(&data, s, b"P-256") || unit_variant(&data, s, b"P-384")
+        || unit_variant(&data, s, b"P-521") || unit_variant(&data, s, b"Ed25519")
+}
+
+/// A required `String` member of a variant struct; false when absent,
+/// repeated or not a string.
+fn required_string(data: &[u8], object: Span, name: &[u8]) -> bool {
+    let f = lookup(&data, object, &name);
+    if !f.ok {
+        return false;
+    }
+    json_read::kind(&data, f.value) == json_read::KIND_STRING
+}
+
+/// The `kty` member of a variant struct is the unit variant `name`.
+fn kty_is(data: &[u8], object: Span, name: &[u8]) -> bool {
+    let f = lookup(&data, object, b"kty");
+    if !f.ok || !json_read::present(f.value) {
+        return false;
+    }
+    unit_variant(&data, f.value, &name)
+}
+
+/// The `crv` member of a variant struct is an `EllipticCurve`.
+fn crv_ok(data: &[u8], object: Span) -> bool {
+    let f = lookup(&data, object, b"crv");
+    if !f.ok || !json_read::present(f.value) {
+        return false;
+    }
+    curve_ok(&data, f.value)
+}
+
+/// One of the untagged `AlgorithmParameters` variants matches.
+fn parameters_ok(data: &[u8], s: Span) -> bool {
+    if kty_is(&data, s, b"EC") && crv_ok(&data, s) && required_string(&data, s, b"x")
+        && required_string(&data, s, b"y")
+    {
+        return true;
+    }
+    if kty_is(&data, s, b"RSA") && required_string(&data, s, b"n") && required_string(&data, s, b"e") {
+        return true;
+    }
+    if kty_is(&data, s, b"oct") && required_string(&data, s, b"k") {
+        return true;
+    }
+    kty_is(&data, s, b"OKP") && crv_ok(&data, s) && required_string(&data, s, b"x")
+}
+
+/// The `CommonParameters` of a crate `Jwk`.
+fn common_ok(data: &[u8], s: Span) -> bool {
+    let f1 = lookup(&data, s, b"use");
+    if !f1.ok || !opt_string(&data, f1.value) {
+        return false;
+    }
+    let f2 = lookup(&data, s, b"key_ops");
+    if !f2.ok || !opt_string_array(&data, f2.value) {
+        return false;
+    }
+    let f3 = lookup(&data, s, b"alg");
+    if !f3.ok || !key_alg_ok(&data, f3.value) {
+        return false;
+    }
+    let f4 = lookup(&data, s, b"kid");
+    if !f4.ok || !opt_string(&data, f4.value) {
+        return false;
+    }
+    let f5 = lookup(&data, s, b"x5u");
+    if !f5.ok || !opt_string(&data, f5.value) {
+        return false;
+    }
+    let f6 = lookup(&data, s, b"x5c");
+    if !f6.ok || !opt_string_array(&data, f6.value) {
+        return false;
+    }
+    let f7 = lookup(&data, s, b"x5t");
+    if !f7.ok || !opt_string(&data, f7.value) {
+        return false;
+    }
+    let f8 = lookup(&data, s, b"x5t#S256");
+    f8.ok && opt_string(&data, f8.value)
+}
+
+pub fn crate_jwk_ok(data: &[u8], s: Span) -> bool {
+    if json_read::kind(&data, s) != json_read::KIND_OBJECT {
+        return false;
+    }
+    if !(s.start < s.end && s.end <= data.len()) {
+        return false;
+    }
+    common_ok(&data, s) && parameters_ok(&data, s)
+}
+
+/// The nine `JwkKey` members are null or strings and none repeats.
+fn jwk_key_ok(data: &[u8], key: Span) -> bool {
+    if json_read::kind(&data, key) != json_read::KIND_OBJECT {
+        return false;
+    }
+    let f1 = lookup(&data, key, b"kid");
+    if !f1.ok || !opt_string(&data, f1.value) {
+        return false;
+    }
+    let f2 = lookup(&data, key, b"kty");
+    if !f2.ok || !opt_string(&data, f2.value) {
+        return false;
+    }
+    let f3 = lookup(&data, key, b"n");
+    if !f3.ok || !opt_string(&data, f3.value) {
+        return false;
+    }
+    let f4 = lookup(&data, key, b"e");
+    if !f4.ok || !opt_string(&data, f4.value) {
+        return false;
+    }
+    let f5 = lookup(&data, key, b"x");
+    if !f5.ok || !opt_string(&data, f5.value) {
+        return false;
+    }
+    let f6 = lookup(&data, key, b"y");
+    if !f6.ok || !opt_string(&data, f6.value) {
+        return false;
+    }
+    let f7 = lookup(&data, key, b"crv");
+    if !f7.ok || !opt_string(&data, f7.value) {
+        return false;
+    }
+    let f8 = lookup(&data, key, b"alg");
+    if !f8.ok || !opt_string(&data, f8.value) {
+        return false;
+    }
+    let f9 = lookup(&data, key, b"use");
+    f9.ok && opt_string(&data, f9.value)
+}
+
+/// `validate_jwks` on one `kid`: a string of 1 to 128 decoded bytes whose
+/// first and last characters are not Unicode white space (`kid.trim() == kid`).
+fn kid_ok(data: &[u8], kid: Span) -> bool {
+    if json_read::kind(&data, kid) != json_read::KIND_STRING {
+        return false;
+    }
+    if !(kid.start < kid.end && kid.end - kid.start >= 2 && kid.end <= data.len()) {
+        return false;
+    }
+    let len = json_read::string_len(&data, kid);
+    match len {
+        Ok(n) => {
+            if n < 1 || n > MAX_KID {
+                return false;
+            }
+        }
+        Err(_) => {
+            return false;
+        }
+    }
+    let body_end = kid.end - 1;
+    let mut pos = kid.start + 1;
+    let mut first = true;
+    let mut last: u32 = 0;
+    while pos < body_end
+        invariant pos <= body_end && body_end <= data.len()
+        decreases body_end - pos
+    {
+        let c = json_scan::char_at(&data, pos, body_end);
+        if c.next == 0 {
+            return false;
+        }
+        if first && unicode_space(c.code) {
+            return false;
+        }
+        first = false;
+        last = c.code;
+        pos = c.next;
+    }
+    !unicode_space(last)
+}
+
+/// Whether an element of `keys` that starts before the cursor `limit` (the
+/// elements already read) has a `kid` equal to the string token `kid`.
+fn kid_seen(data: &[u8], keys: Span, limit: usize, kid: Span) -> bool {
+    let mut at = keys.start;
+    while at < limit
+        invariant keys.start <= at
+        decreases limit - at
+    {
+        let e = json_read::entry(&data, keys, at);
+        if e.status != json_read::ENTRY_ITEM {
+            return false;
+        }
+        let kf = lookup(&data, e.value, b"kid");
+        if kf.ok && json_read::string_order(&data, kf.value, kid) == json_read::ORDER_EQUAL {
+            return true;
+        }
+        at = e.next;
+    }
+    false
+}
+
+pub fn jwks_check(data: &[u8]) -> Result<Jwks, u8> {
+    if data.len() > MAX_JWKS_BYTES {
+        return Err(jwt_alg::JSON);
+    }
+    let parsed = json_scan::parse(&data, json_scan::SERDE_DEPTH, MAX_JWKS_BYTES);
+    let root = match parsed {
+        Ok(r) => r,
+        Err(_) => {
+            return Err(jwt_alg::JSON);
+        }
+    };
+    if json_read::kind(&data, root) != json_read::KIND_OBJECT {
+        return Err(jwt_alg::JSON);
+    }
+    let got = json_read::get(&data, root, b"keys");
+    let keys = match got {
+        Ok(k) => k,
+        Err(_) => {
+            return Err(jwt_alg::JSON);
+        }
+    };
+    if json_read::kind(&data, keys) != json_read::KIND_ARRAY {
+        return Err(jwt_alg::JSON);
+    }
+    if !(keys.start < keys.end && keys.end <= data.len()) {
+        return Err(jwt_alg::JSON);
+    }
+    let count = jwks_scan(&data, keys);
+    if count < 1 || count > MAX_KEYS {
+        return Err(jwt_alg::JSON);
+    }
+    Ok(Jwks { keys_start: keys.start, keys_end: keys.end, count: count })
+}
+
+/// The members of the `keys` array `keys`: every element a valid crate `Jwk`
+/// with a `kid` (1 to 128 bytes, no surrounding Unicode space) that no
+/// earlier element has, at most `MAX_KEYS` of them. Their number, or 0 when
+/// one fails.
+fn jwks_scan(data: &[u8], keys: Span) -> usize
+    ensures result <= MAX_KEYS
+{
+    let mut count: usize = 0;
+    let mut at = keys.start;
+    while at < keys.end
+        invariant keys.start <= at && count <= MAX_KEYS
+        decreases keys.end - at
+    {
+        let e = json_read::entry(&data, keys, at);
+        if e.status == json_read::ENTRY_END {
+            return count;
+        }
+        if e.status != json_read::ENTRY_ITEM {
+            return 0;
+        }
+        if !jwk_key_ok(&data, e.value) {
+            return 0;
+        }
+        if count >= MAX_KEYS {
+            return 0;
+        }
+        let kf = lookup(&data, e.value, b"kid");
+        if !kf.ok || !kid_ok(&data, kf.value) {
+            return 0;
+        }
+        if kid_seen(&data, keys, at, kf.value) {
+            return 0;
+        }
+        count += 1;
+        at = e.next;
+    }
+    0
+}
+
+pub fn jwk_with_kid(data: &[u8], keys: Span, kid: &[u8]) -> Result<Span, u8> {
+    if json_read::kind(&data, keys) != json_read::KIND_ARRAY {
+        return Err(jwt_alg::NOT_FOUND);
+    }
+    let mut at = keys.start;
+    while at < keys.end
+        invariant keys.start <= at
+        decreases keys.end - at
+    {
+        let e = json_read::entry(&data, keys, at);
+        if e.status != json_read::ENTRY_ITEM {
+            return Err(jwt_alg::NOT_FOUND);
+        }
+        if json_read::kind(&data, e.value) == json_read::KIND_OBJECT {
+            let kf = lookup(&data, e.value, b"kid");
+            if kf.ok && json_read::present(kf.value) && json_read::string_equals(&data, kf.value, &kid)
+            {
+                return Ok(e.value);
+            }
+        }
+        at = e.next;
+    }
+    Err(jwt_alg::NOT_FOUND)
+}
+
+pub fn member_is(data: &[u8], key: Span, name: &[u8], value: &[u8]) -> bool {
+    if json_read::kind(&data, key) != json_read::KIND_OBJECT {
+        return false;
+    }
+    let f = lookup(&data, key, &name);
+    if !f.ok || !json_read::present(f.value) {
+        return false;
+    }
+    if !(key.end <= data.len()) {
+        return false;
+    }
+    json_read::string_equals(&data, f.value, &value)
+}
+
+/// Strict URL-safe unpadded base64 of `text[0..n)` into `out`.
+fn decode_text(text: &[u8], n: usize, out: &mut [u8]) -> Result<usize, u8>
+    requires n <= text.len()
+    ensures is_ok(result) ==> unwrap_spec(result) <= out.len()
+    ensures out.len() == old(out).len()
+{
+    let size = base64::decoded_len(&text[0..n], Profile::UrlSafeNoPad);
+    let m = match size {
+        Some(m) => m,
+        None => {
+            return Err(jwt_alg::BASE64);
+        }
+    };
+    if m > out.len() {
+        return Err(jwt_alg::BUFFER);
+    }
+    let decoded = base64::decode(&text[0..n], &mut out, Profile::UrlSafeNoPad);
+    let k = match decoded {
+        Some(k) => k,
+        None => {
+            return Err(jwt_alg::BASE64);
+        }
+    };
+    if k > out.len() {
+        return Err(jwt_alg::BUFFER);
+    }
+    Ok(k)
+}
+
+pub fn member_base64(data: &[u8], key: Span, name: &[u8], text: &mut [u8], out: &mut [u8]) -> Result<usize, u8> {
+    if json_read::kind(&data, key) != json_read::KIND_OBJECT {
+        return Err(jwt_alg::JSON);
+    }
+    let f = lookup(&data, key, &name);
+    if !f.ok {
+        return Err(jwt_alg::JSON);
+    }
+    let v = f.value;
+    if absent_or_null(&data, v) {
+        return Err(jwt_alg::NOT_FOUND);
+    }
+    if json_read::kind(&data, v) != json_read::KIND_STRING {
+        return Err(jwt_alg::JSON);
+    }
+    let unescaped = json_read::string(&data, v, &mut text);
+    let n = match unescaped {
+        Ok(n) => n,
+        Err(_) => {
+            return Err(jwt_alg::BUFFER);
+        }
+    };
+    if n > text.len() {
+        return Err(jwt_alg::BUFFER);
+    }
+    decode_text(&text, n, &mut out)
+}
+
+pub fn ec_point(data: &[u8], key: Span, text: &mut [u8], out: &mut [u8; 65]) -> Result<usize, u8> {
+    let xr = member_base64(&data, key, b"x", &mut text, &mut out[1..65]);
+    let xl = match xr {
+        Ok(n) => n,
+        Err(e) => {
+            if e == jwt_alg::BUFFER {
+                return Err(jwt_alg::INVALID_KEY);
+            }
+            return Err(e);
+        }
+    };
+    if xl > 64 {
+        return Err(jwt_alg::INVALID_KEY);
+    }
+    let yr = member_base64(&data, key, b"y", &mut text, &mut out[1 + xl..65]);
+    let yl = match yr {
+        Ok(n) => n,
+        Err(e) => {
+            if e == jwt_alg::BUFFER {
+                return Err(jwt_alg::INVALID_KEY);
+            }
+            return Err(e);
+        }
+    };
+    if xl + yl != 64 {
+        return Err(jwt_alg::INVALID_KEY);
+    }
+    out[0] = 4;
+    Ok(65)
+}
+
+/// Copies `src` to `buf[at..at + src.len()]`; false when it does not fit.
+fn put(buf: &mut [u8], at: usize, src: &[u8]) -> bool
+    ensures buf.len() == old(buf).len()
+{
+    if at > buf.len() || src.len() > buf.len() - at {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < src.len()
+        invariant i <= src.len() && src.len() <= buf.len() - at && buf.len() == old(buf).len()
+        decreases src.len() - i
+    {
+        buf[at + i] = src[i];
+        i += 1;
+    }
+    true
+}
+
+pub fn ec_thumbprint(x: &[u8; 32], y: &[u8; 32], out: &mut [u8; 43]) -> bool {
+    let mut json = [0u8; 126];
+    let put1 = put(&mut json, 0, b"{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"");
+    if !put1 {
+        return false;
+    }
+    let xe = base64::encode(&x, &mut json[31..74], Profile::UrlSafeNoPad);
+    match xe {
+        Some(n) => {
+            if n != 43 {
+                return false;
+            }
+        }
+        None => {
+            return false;
+        }
+    }
+    let put2 = put(&mut json, 74, b"\",\"y\":\"");
+    if !put2 {
+        return false;
+    }
+    let ye = base64::encode(&y, &mut json[81..124], Profile::UrlSafeNoPad);
+    match ye {
+        Some(n) => {
+            if n != 43 {
+                return false;
+            }
+        }
+        None => {
+            return false;
+        }
+    }
+    let put3 = put(&mut json, 124, b"\"}");
+    if !put3 {
+        return false;
+    }
+    let digest = sha2::digest(&json);
+    let mut encoded = [0u8; 43];
+    let de = base64::encode(&digest, &mut encoded, Profile::UrlSafeNoPad);
+    match de {
+        Some(n) => {
+            if n != 43 {
+                return false;
+            }
+        }
+        None => {
+            return false;
+        }
+    }
+    let mut i: usize = 0;
+    while i < 43
+        invariant i <= 43
+        decreases 43 - i
+    {
+        out[i] = encoded[i];
+        i += 1;
+    }
+    true
+}

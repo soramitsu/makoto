@@ -1,0 +1,251 @@
+// Bodies of the gRPC framing, status and metadata helpers. Contracts are in
+// `kasumi_grpc.spec.mkt`.
+
+pub fn put_frame_header(out: &mut [u8], at: usize, len: usize) -> usize {
+    let x1: usize = len / 256;
+    let x2: usize = x1 / 256;
+    let x3: usize = x2 / 256;
+    let d3: u8 = (len % 256) as u8;
+    let d2: u8 = (x1 % 256) as u8;
+    let d1: u8 = (x2 % 256) as u8;
+    let d0: u8 = x3 as u8;
+    out[at] = 0;
+    out[at + 1] = d0;
+    out[at + 2] = d1;
+    out[at + 3] = d2;
+    out[at + 4] = d3;
+    proof {
+        assert out[at] == 0;
+        assert out[at + 1] == d0;
+        assert out[at + 2] == d1;
+        assert out[at + 3] == d2;
+        assert out[at + 4] == d3;
+        be32_of(out@, at as int + 1);
+        assert len as int == d3 as int + 256 * (x1 as int);
+        assert x1 as int == d2 as int + 256 * (x2 as int);
+        assert x2 as int == d1 as int + 256 * (x3 as int);
+    }
+    at + 5
+}
+
+pub fn push_frame_header(v: &mut Vec<u8>, len: usize) -> Result<(), AllocError> {
+    let mut tmp = [0u8; 5];
+    let n: usize = put_frame_header(&mut tmp, 0, len);
+    let reserved: bool = vec_try_reserve(&mut v, n);
+    if !reserved {
+        return Err(AllocError);
+    }
+    vec_extend_from_slice(&mut v, &tmp);
+    Ok(())
+}
+
+pub fn read_frame(buf: &[u8], start: usize, end: usize, max: usize) -> Result<Span, FrameError> {
+    let mut n: usize = 0;
+    let r: Result<(), FrameError> = frame_len(&buf, start, end, max, &mut n);
+    r?;
+    proof {
+        assert n == be32(buf@, start as int + 1);
+        assert n <= end - start - 5 && n <= max;
+    }
+    let body: usize = start + 5;
+    let stop: usize = body + n;
+    Ok(Span { start: body, end: stop })
+}
+
+pub fn read_unary(buf: &[u8], start: usize, end: usize, max: usize) -> Result<Span, FrameError> {
+    if start == end {
+        return Err(FrameError::Empty);
+    }
+    let mut n: usize = 0;
+    let r: Result<(), FrameError> = frame_len(&buf, start, end, max, &mut n);
+    r?;
+    if n != end - start - 5 {
+        return Err(FrameError::Trailing);
+    }
+    Ok(Span { start: start + 5, end: end })
+}
+
+/// Checks the frame at `buf[start..end)` as `read_frame` states and stores its message
+/// length in `n`.
+fn frame_len(buf: &[u8], start: usize, end: usize, max: usize, n: &mut usize) -> Result<(), FrameError>
+    requires start <= end && end <= buf.len()
+    ensures is_ok(result) ==> start + 5 <= end && buf[start] == 0
+    ensures is_ok(result) ==> n == be32(buf@, start as int + 1)
+    ensures is_ok(result) ==> n <= end - start - 5 && n <= max
+{
+    if end - start < 5 {
+        return Err(FrameError::Incomplete);
+    }
+    let flag: u8 = buf[start];
+    if flag == 1 {
+        return Err(FrameError::Compressed);
+    }
+    if flag != 0 {
+        return Err(FrameError::InvalidFlag);
+    }
+    let len: usize = (buf[start + 1] as usize) * 16777216 + (buf[start + 2] as usize) * 65536
+        + (buf[start + 3] as usize) * 256 + (buf[start + 4] as usize);
+    proof {
+        be32_of(buf@, start as int + 1);
+    }
+    if len > max {
+        return Err(FrameError::TooLarge);
+    }
+    if len > end - start - 5 {
+        return Err(FrameError::Incomplete);
+    }
+    n = len;
+    Ok(())
+}
+
+pub fn code_from_u32(n: u32) -> GrpcCode {
+    // A search tree of `<` tests, so that every return knows `n` exactly without a chain
+    // of sixteen disequalities.
+    if n > 16 {
+        return GrpcCode::Unknown;
+    }
+    if n < 8 {
+        if n < 4 {
+            if n < 2 {
+                if n < 1 {
+                    return GrpcCode::Ok;
+                }
+                return GrpcCode::Cancelled;
+            }
+            if n < 3 {
+                return GrpcCode::Unknown;
+            }
+            return GrpcCode::InvalidArgument;
+        }
+        if n < 6 {
+            if n < 5 {
+                return GrpcCode::DeadlineExceeded;
+            }
+            return GrpcCode::NotFound;
+        }
+        if n < 7 {
+            return GrpcCode::AlreadyExists;
+        }
+        return GrpcCode::PermissionDenied;
+    }
+    if n < 12 {
+        if n < 10 {
+            if n < 9 {
+                return GrpcCode::ResourceExhausted;
+            }
+            return GrpcCode::FailedPrecondition;
+        }
+        if n < 11 {
+            return GrpcCode::Aborted;
+        }
+        return GrpcCode::OutOfRange;
+    }
+    if n < 14 {
+        if n < 13 {
+            return GrpcCode::Unimplemented;
+        }
+        return GrpcCode::Internal;
+    }
+    if n < 15 {
+        return GrpcCode::Unavailable;
+    }
+    if n < 16 {
+        return GrpcCode::DataLoss;
+    }
+    GrpcCode::Unauthenticated
+}
+
+pub fn code_value(c: GrpcCode) -> u32 {
+    match c {
+        GrpcCode::Ok => 0,
+        GrpcCode::Cancelled => 1,
+        GrpcCode::Unknown => 2,
+        GrpcCode::InvalidArgument => 3,
+        GrpcCode::DeadlineExceeded => 4,
+        GrpcCode::NotFound => 5,
+        GrpcCode::AlreadyExists => 6,
+        GrpcCode::PermissionDenied => 7,
+        GrpcCode::ResourceExhausted => 8,
+        GrpcCode::FailedPrecondition => 9,
+        GrpcCode::Aborted => 10,
+        GrpcCode::OutOfRange => 11,
+        GrpcCode::Unimplemented => 12,
+        GrpcCode::Internal => 13,
+        GrpcCode::Unavailable => 14,
+        GrpcCode::DataLoss => 15,
+        GrpcCode::Unauthenticated => 16,
+    }
+}
+
+pub fn parse_grpc_status(buf: &[u8], start: usize, end: usize) -> GrpcCode {
+    let n: usize = end - start;
+    if n == 1 {
+        let d: u8 = buf[start];
+        if 48 <= d && d <= 57 {
+            return code_from_u32((d - 48) as u32);
+        }
+        return GrpcCode::Unknown;
+    }
+    if n == 2 {
+        let a: u8 = buf[start];
+        let b: u8 = buf[start + 1];
+        if a == 49 && 48 <= b && b <= 54 {
+            return code_from_u32(10 + (b - 48) as u32);
+        }
+    }
+    GrpcCode::Unknown
+}
+
+pub fn code_from_http_status(status: u16) -> GrpcCode {
+    if status == 400 {
+        GrpcCode::Internal
+    } else if status == 401 {
+        GrpcCode::Unauthenticated
+    } else if status == 403 {
+        GrpcCode::PermissionDenied
+    } else if status == 404 {
+        GrpcCode::Unimplemented
+    } else if status == 429 || status == 502 || status == 503 || status == 504 {
+        GrpcCode::Unavailable
+    } else {
+        GrpcCode::Unknown
+    }
+}
+
+pub fn grpc_timeout(nanos: u64) -> Timeout {
+    if nanos <= 99999999 {
+        return Timeout { value: nanos as u32, unit: 110 };
+    }
+    if nanos / 1000 <= 99999999 {
+        return Timeout { value: (nanos / 1000) as u32, unit: 117 };
+    }
+    if nanos / 1000000 <= 99999999 {
+        return Timeout { value: (nanos / 1000000) as u32, unit: 109 };
+    }
+    if nanos / 1000000000 <= 99999999 {
+        return Timeout { value: (nanos / 1000000000) as u32, unit: 83 };
+    }
+    if nanos / 60000000000 <= 99999999 {
+        return Timeout { value: (nanos / 60000000000) as u32, unit: 77 };
+    }
+    Timeout { value: (nanos / 3600000000000) as u32, unit: 72 }
+}
+
+pub fn bearer_token_ok(token: &[u8]) -> bool {
+    if token.len() == 0 || token.len() > 32768 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < token.len()
+        invariant i <= token.len()
+        invariant visible(token@, 0, token.len() as int) == visible(token@, i as int, token.len() as int)
+        decreases token.len() - i
+    {
+        let b: u8 = token[i];
+        if b < 33 || b > 126 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}

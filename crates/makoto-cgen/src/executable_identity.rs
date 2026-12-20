@@ -73,7 +73,8 @@ pub(crate) fn executable_graph(program: &Program, entry: FnId) -> Option<Program
     let mut ids = vec![entry];
     while let Some(id) = ids.get(graph.fns.len()) {
         let mut f = program.func(*id).clone();
-        if !f.effects.is_empty() || f.intrinsic.is_some() {
+        // D-212: a function that clears registers keeps its own code, never a substitute.
+        if !f.effects.is_empty() || f.intrinsic.is_some() || f.clear_registers {
             return None;
         }
         f.span = Span::DUMMY;

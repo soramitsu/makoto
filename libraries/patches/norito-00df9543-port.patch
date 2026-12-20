@@ -1,0 +1,117 @@
+diff --git a/src/encoder.spec.mkt b/src/encoder.spec.mkt
+index f90c5d6..28c1705 100644
+--- a/src/encoder.spec.mkt
++++ b/src/encoder.spec.mkt
+@@ -54,6 +54,7 @@ spec fn write_state(
+ }
+ 
+ /// Start writing at the payload offset for the root type's archived alignment.
++#[contract_model("sha256:82c47e1a601822e31d8bcb7756ace8354aee906d4a4c820b9a3f78356d6d2f1e")]
+ pub fn start(layout: Layout, alignment: usize) -> Writer
+     ensures result.layout == layout && result.alignment == alignment
+     ensures result.pos == frame::offset(layout, alignment)
+@@ -73,6 +74,7 @@ pub fn write_word(w: &mut Writer, out: &mut [u8], width: usize, value: u64)
+ pub fn write_signed(w: &mut Writer, out: &mut [u8], width: usize, value: i64)
+     ensures write_state(old(w), w, old(out), out, false);
+ 
++#[contract_model("sha256:db0e7e00a80eb7c5018e5e4c3a14ea4d67f77f9a619eaf18cf3c22805a5595c8")]
+ pub fn write_nonzero(w: &mut Writer, out: &mut [u8], width: usize, value: u64)
+     ensures write_state(old(w), w, old(out), out, false);
+ 
+@@ -96,9 +98,11 @@ pub fn write_count(w: &mut Writer, out: &mut [u8], value: u64)
+ pub fn write_tag(w: &mut Writer, out: &mut [u8], value: u32)
+     ensures write_state(old(w), w, old(out), out, false);
+ 
++#[contract_model("sha256:0aa86ccdb9fdf0f59e7699743a92774d1bad778b263d1411b944766482d960e9")]
+ pub fn write_field(w: &mut Writer, out: &mut [u8], bytes: &[u8])
+     ensures write_state(old(w), w, old(out), out, true);
+ 
++#[contract_model("sha256:913d7c31efe02183e73fd852b3e6d159ad7db9c74d0d4eddcd3d195afbc449e9")]
+ pub fn write_bytes(w: &mut Writer, out: &mut [u8], bytes: &[u8])
+     ensures write_state(old(w), w, old(out), out, false);
+ 
+@@ -114,6 +118,7 @@ pub fn write_option(w: &mut Writer, out: &mut [u8], present: bool, bytes: &[u8])
+ pub fn write_result(w: &mut Writer, out: &mut [u8], error: bool, bytes: &[u8])
+     ensures write_state(old(w), w, old(out), out, true);
+ 
++#[contract_model("sha256:6558c522d6fd73a9bd6ee8577cf4603d3b5a48d2fe46d14fa9b799eb83b541ce")]
+ pub fn begin_field(w: &mut Writer, out: &mut [u8]) -> Mark
+     ensures result.at == old(w).pos && result.parent == old(w).open
+     ensures out == old(out)
+@@ -125,6 +130,7 @@ pub fn begin_field(w: &mut Writer, out: &mut [u8]) -> Mark
+     ensures !w.failed
+         ==> w.pos == old(w).pos + (if old(w).layout == Layout::Fixed { 8 } else { 1 });
+ 
++#[contract_model("sha256:ae332a2584c5f4ca158eeac1ea4ec7baec1f6ab98de4c8b4635627183b0fb812")]
+ pub fn finish_field(w: &mut Writer, out: &mut [u8], mark: Mark)
+     ensures (old(w).failed || old(w).open != mark.at) ==> w.failed && out == old(out)
+     ensures w.failed ==> out == old(out)
+@@ -132,6 +138,7 @@ pub fn finish_field(w: &mut Writer, out: &mut [u8], mark: Mark)
+ 
+ /// Write the frame after a successful encoding with every nested field closed.
+ /// A minor-0 header records the lengths actually emitted throughout this root.
++#[contract_model("sha256:c1fa356c39b869a97cedc37c48a147763f2548531563d0328a364f8b261f0957")]
+ pub fn seal(w: &Writer, out: &mut [u8], schema: &[u8]) -> Option<usize>
+     ensures w.failed || w.open != usize::MAX ==> result == None
+     ensures match result {
+diff --git a/src/frame.spec.mkt b/src/frame.spec.mkt
+index a9ee094..7b963c4 100644
+--- a/src/frame.spec.mkt
++++ b/src/frame.spec.mkt
+@@ -93,7 +93,7 @@ spec fn magic(data: Seq<u8>) -> bool {
+         && data[4] == 0
+ }
+ 
+-spec fn declared(data: Seq<u8>) -> Layout
++pub spec fn declared(data: Seq<u8>) -> Layout
+     requires data.len() >= 40
+ {
+     if data[5] == 1 {
+@@ -127,7 +127,7 @@ spec fn padded(data: Seq<u8>, start: int) -> bool {
+     40 <= start <= data.len() && forall |i in 40..start| data[i] == 0
+ }
+ 
+-spec fn valid(data: Seq<u8>, used: int, schema: Seq<u8>, alignment: usize) -> bool {
++pub spec fn valid(data: Seq<u8>, used: int, schema: Seq<u8>, alignment: usize) -> bool {
+     if used < 40 || used > data.len() || !metadata(data, schema) {
+         false
+     } else {
+@@ -139,12 +139,20 @@ spec fn valid(data: Seq<u8>, used: int, schema: Seq<u8>, alignment: usize) -> bo
+     }
+ }
+ 
++/// Check the payload CRC of a compact frame at an arbitrary byte offset.
++/// The header occupies 40 bytes and stores its little-endian CRC at 31.
++pub spec fn carries_checksum(data: Seq<u8>, at: int, end: int) -> bool {
++    0 <= at && at + 40 <= end <= data.len()
++        && word(data.subrange(at, at + 40), 31, 8) == continued(0, data, at + 40, end)
++}
++
+ /// First payload byte for the declared layout. Zero denotes an invalid alignment.
+ pub fn payload_start(layout: Layout, alignment: usize) -> usize
+     ensures result == 0 || result >= 40
+     ensures result == offset(layout, alignment);
+ 
+ /// Seal a payload already encoded in its final position within the output.
++#[contract_model("sha256:ea68bca74f26be1078b3f6099661698d2cff50c0b061e34e5f926ddf0ced1d1e")]
+ pub fn seal_frame(
+     out: &mut [u8],
+     schema: &[u8],
+@@ -178,6 +186,7 @@ pub fn seal_frame(
+ /// Write an uncompressed NRT0 frame for the supplied 16-byte root schema digest.
+ /// Pass the layout actually emitted. Fixed and compact use minor 0, dense uses minor 1.
+ /// Alignment is the Rust archived type's alignment. Returns the number of bytes written.
++#[contract_model("sha256:0628c653a478b2ad7a6d66c2e419b3190540a3a97c2353dae2b5c09e9f326e7f")]
+ pub fn write_frame(
+     out: &mut [u8],
+     schema: &[u8],
+diff --git a/src/sha256.spec.mkt b/src/sha256.spec.mkt
+index d8b6aa8..446926b 100644
+--- a/src/sha256.spec.mkt
++++ b/src/sha256.spec.mkt
+@@ -1,4 +1,5 @@
+ /// Return the 16-byte Norito root-frame identity for a declared name's UTF-8 bytes.
++#[contract_model("sha256:6b69c1c735300b677b957dc649bd4e23c563917c340850b64fa7498a8964685b")]
+ pub fn schema_hash(name: &[u8]) -> [u8; 16]
+     ensures result
+         == sha2::finished(

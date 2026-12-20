@@ -1,0 +1,279 @@
+// RSA public-key operations for signature verification (RFC 8017).
+// Verification only: no private-key operation is provided. Every input is
+// public, so no routine here runs in constant time.
+
+/// Number of significant bits in one byte.
+pub spec fn byte_bit_len(b: int) -> int {
+    if b >= 128 {
+        8
+    } else if b >= 64 {
+        7
+    } else if b >= 32 {
+        6
+    } else if b >= 16 {
+        5
+    } else if b >= 8 {
+        4
+    } else if b >= 4 {
+        3
+    } else if b >= 2 {
+        2
+    } else if b >= 1 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Bit length of a big-endian magnitude whose first byte is not zero.
+pub spec fn be_bit_len(v: Seq<u8>) -> int {
+    if v.len() == 0 { 0 } else { 8 * (v.len() - 1) + byte_bit_len(v[0] as int) }
+}
+
+/// The modulus is odd, has no leading zero byte, and its bit length lies in
+/// `max(2048, min_bits) ..= min(4096, max_bits)`.
+pub spec fn modulus_ok(n: Seq<u8>, min_bits: int, max_bits: int) -> bool {
+    n.len() >= 1
+        && n[0] != 0
+        && n[n.len() - 1] % 2 == 1
+        && be_bit_len(n) >= 2048
+        && be_bit_len(n) >= min_bits
+        && be_bit_len(n) <= 4096
+        && be_bit_len(n) <= max_bits
+}
+
+/// The public exponent is odd, has no leading zero byte and lies in `3 .. 2^33`.
+/// This is the rule of aws-lc `is_public_component_of_rsa_key_good` together
+/// with the aws-lc-rs rejection of empty or zero-led components.
+pub spec fn exponent_ok(e: Seq<u8>) -> bool {
+    e.len() >= 1
+        && e[0] != 0
+        && e[e.len() - 1] % 2 == 1
+        && (e.len() >= 2 || e[0] >= 3)
+        && (e.len() <= 4 || (e.len() == 5 && e[0] == 1))
+}
+
+/// Both public components are acceptable.
+pub spec fn key_ok(n: Seq<u8>, e: Seq<u8>, min_bits: int, max_bits: int) -> bool {
+    modulus_ok(n, min_bits, max_bits) && exponent_ok(e)
+}
+
+/// Comparing `left` bytes from position `i`, the big-endian `a` is below `b`.
+pub spec fn be_less_from(a: Seq<u8>, b: Seq<u8>, i: int, left: int) -> bool
+    requires 0 <= i && 0 <= left && i + left <= a.len() && i + left <= b.len()
+    decreases left
+{
+    if left == 0 {
+        false
+    } else if a[i] != b[i] {
+        a[i] < b[i]
+    } else {
+        be_less_from(a, b, i + 1, left - 1)
+    }
+}
+
+/// Two big-endian magnitudes of the same length, the first numerically smaller.
+pub spec fn be_less(a: Seq<u8>, b: Seq<u8>) -> bool {
+    a.len() == b.len() && be_less_from(a, b, 0, a.len())
+}
+
+/// Byte `j` of the DER `DigestInfo` prefix for SHA-256 (RFC 8017 §9.2, note 1):
+/// 30 31 30 0d 06 09 60 86 48 01 65 03 04 02 01 05 00 04 20.
+pub spec fn sha256_prefix_byte(j: int) -> int {
+    if j == 0 {
+        48
+    } else if j == 1 {
+        49
+    } else if j == 2 {
+        48
+    } else if j == 3 {
+        13
+    } else if j == 4 {
+        6
+    } else if j == 5 {
+        9
+    } else if j == 6 {
+        96
+    } else if j == 7 {
+        134
+    } else if j == 8 {
+        72
+    } else if j == 9 {
+        1
+    } else if j == 10 {
+        101
+    } else if j == 11 {
+        3
+    } else if j == 12 {
+        4
+    } else if j == 13 {
+        2
+    } else if j == 14 {
+        1
+    } else if j == 15 {
+        5
+    } else if j == 16 {
+        0
+    } else if j == 17 {
+        4
+    } else {
+        32
+    }
+}
+
+/// Byte `i` of EMSA-PKCS1-v1_5 with SHA-256 for a `k`-byte modulus
+/// (RFC 8017 §9.2): `00 01`, then `k - 54` bytes `ff`, then `00`, the 19-byte
+/// `DigestInfo` prefix and the 32-byte digest.
+pub spec fn em_byte(k: int, digest: Seq<u8>, i: int) -> int {
+    if i == 0 {
+        0
+    } else if i == 1 {
+        1
+    } else if i < k - 52 {
+        255
+    } else if i == k - 52 {
+        0
+    } else if i < k - 32 {
+        sha256_prefix_byte(i - (k - 51))
+    } else if 0 <= i - (k - 32) && i - (k - 32) < digest.len() {
+        digest[i - (k - 32)] as int
+    } else {
+        -1
+    }
+}
+
+// Byte `j` of a big-endian magnitude counted from its least significant end.
+spec fn byte_at_end(v: Seq<u8>, j: int) -> int {
+    if 0 <= j && j < v.len() { v[v.len() - 1 - j] as int } else { 0 }
+}
+
+// Limb `i` (64 bits, little-endian limb order) of a big-endian magnitude.
+spec fn limb_of(v: Seq<u8>, i: int) -> int {
+    byte_at_end(v, 8 * i)
+        + 256 * byte_at_end(v, 8 * i + 1)
+        + 65536 * byte_at_end(v, 8 * i + 2)
+        + 16777216 * byte_at_end(v, 8 * i + 3)
+        + 4294967296 * byte_at_end(v, 8 * i + 4)
+        + 1099511627776 * byte_at_end(v, 8 * i + 5)
+        + 281474976710656 * byte_at_end(v, 8 * i + 6)
+        + 72057594037927936 * byte_at_end(v, 8 * i + 7)
+}
+
+// Byte `r` of a 64-bit limb, `r = 0` least significant.
+spec fn limb_byte(w: int, r: int) -> int {
+    if r == 0 {
+        w % 256
+    } else if r == 1 {
+        w / 256 % 256
+    } else if r == 2 {
+        w / 65536 % 256
+    } else if r == 3 {
+        w / 16777216 % 256
+    } else if r == 4 {
+        w / 4294967296 % 256
+    } else if r == 5 {
+        w / 1099511627776 % 256
+    } else if r == 6 {
+        w / 281474976710656 % 256
+    } else {
+        w / 72057594037927936
+    }
+}
+
+// Comparing the low `i` limbs from the top, `a` is at least `b`.
+spec fn limbs_ge_from(a: Seq<u64>, b: Seq<u64>, i: int) -> bool
+    requires 0 <= i && i <= a.len() && i <= b.len()
+    decreases i
+{
+    if i == 0 {
+        true
+    } else if a[i - 1] != b[i - 1] {
+        a[i - 1] > b[i - 1]
+    } else {
+        limbs_ge_from(a, b, i - 1)
+    }
+}
+
+/// Accept the big-endian public components `n` and `e` of an RSA key whose
+/// modulus has between `max(2048, min_bits)` and `min(4096, max_bits)` bits.
+pub fn public_key_ok(n_be: &[u8], e_be: &[u8], min_bits: usize, max_bits: usize) -> bool
+    ensures result == key_ok(n_be@, e_be@, min_bits as int, max_bits as int);
+
+example public_key_ok([1u8, 0, 1], [1u8, 0, 1], 2048, 4096) == false;
+example public_key_ok([1u8, 0, 1], [1u8, 0, 1], 2048, 4096) != true;
+
+/// RSAVP1 (RFC 8017 §5.2.2) for a key with a 2048- to 4096-bit modulus: write
+/// `signature^e mod n` as `n_be.len()` big-endian bytes to the front of `out`.
+/// Returns false, leaving `out` unchanged, when the key is not acceptable, the
+/// signature length differs from the modulus length, `out` is shorter, or the
+/// signature is not below the modulus.
+pub fn rsavp1(n_be: &[u8], e_be: &[u8], signature: &[u8], out: &mut [u8]) -> bool
+    ensures result ==> key_ok(n_be@, e_be@, 2048, 4096)
+    ensures result ==> signature.len() == n_be.len() && n_be.len() <= out.len()
+    ensures result ==> be_less(signature@, n_be@)
+    ensures !result ==> out@ == old(out)@
+    ensures out.len() == old(out).len()
+    ensures result ==> forall |i in n_be.len()..out.len()| out[i] == old(out)[i];
+
+example rsavp1([1u8, 0, 1], [3u8], [0u8, 1, 2], [0u8, 0, 0] => [0u8, 0, 0]) == false;
+example rsavp1([1u8, 0, 1], [3u8], [0u8, 1, 2], [0u8, 0, 0] => [0u8, 0, 0]) != true;
+
+/// RSASSA-PKCS1-v1_5 verification with SHA-256 (RFC 8017 §8.2.2) of a
+/// precomputed message digest, for a key whose modulus has between
+/// `max(2048, min_bits)` and `min(4096, max_bits)` bits. The recovered block is
+/// compared with the complete expected encoding; the padding is never parsed.
+pub fn verify_pkcs1v15_sha256_prehashed_bits(
+    n_be: &[u8],
+    e_be: &[u8],
+    digest: &[u8; 32],
+    signature: &[u8],
+    min_bits: usize,
+    max_bits: usize,
+) -> bool
+    ensures result ==> key_ok(n_be@, e_be@, min_bits as int, max_bits as int)
+    ensures result ==> signature.len() == n_be.len()
+    ensures result ==> be_less(signature@, n_be@);
+
+example verify_pkcs1v15_sha256_prehashed_bits(
+    [1u8, 0, 1],
+    [3u8],
+    [0u8; 32],
+    [0u8, 1],
+    2048,
+    4096,
+) == false;
+example verify_pkcs1v15_sha256_prehashed_bits(
+    [1u8, 0, 1],
+    [3u8],
+    [0u8; 32],
+    [0u8, 1],
+    2048,
+    4096,
+) != true;
+
+/// RSASSA-PKCS1-v1_5 verification with SHA-256 of a precomputed digest, for a
+/// key whose modulus has 2048 to 4096 bits. This is the RS256 check of
+/// `jsonwebtoken` with the aws-lc backend, restricted to moduli of at most 4096 bits.
+pub fn verify_pkcs1v15_sha256_prehashed(
+    n_be: &[u8],
+    e_be: &[u8],
+    digest: &[u8; 32],
+    signature: &[u8],
+) -> bool
+    ensures result ==> key_ok(n_be@, e_be@, 2048, 4096)
+    ensures result ==> signature.len() == n_be.len()
+    ensures result ==> be_less(signature@, n_be@);
+
+example verify_pkcs1v15_sha256_prehashed([1u8, 0, 1], [3u8], [0u8; 32], [0u8, 1]) == false;
+example verify_pkcs1v15_sha256_prehashed([1u8, 0, 1], [3u8], [0u8; 32], [0u8, 1]) != true;
+
+/// RSASSA-PKCS1-v1_5 verification with SHA-256 of a whole message, for a key
+/// whose modulus has 2048 to 4096 bits: the RS256 signature check of a JWT
+/// over its signing input. The digest is `sha2::digest(message)`.
+pub fn verify_pkcs1v15_sha256(n_be: &[u8], e_be: &[u8], message: &[u8], signature: &[u8]) -> bool
+    ensures result ==> key_ok(n_be@, e_be@, 2048, 4096)
+    ensures result ==> signature.len() == n_be.len()
+    ensures result ==> be_less(signature@, n_be@);
+
+example verify_pkcs1v15_sha256([1u8, 0, 1], [3u8], [97u8, 98, 99], [0u8, 1]) == false;
+example verify_pkcs1v15_sha256([1u8, 0, 1], [3u8], [97u8, 98, 99], [0u8, 1]) != true;

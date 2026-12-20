@@ -1,0 +1,767 @@
+diff --git a/src/bech32_checksum.mkt b/src/bech32_checksum.mkt
+index 6bba283..85c99d0 100644
+--- a/src/bech32_checksum.mkt
++++ b/src/bech32_checksum.mkt
+@@ -1,103 +1,148 @@
+-fn feed(state: u32, value: u8) -> u32 {
++fn feed(state: u32, value: u8) -> u32
++    ensures result == polymod(state, value)
++{
+     let high = state >> 25;
+-    let mut next = ((state & 0x01ffffff) << 5) ^ (value as u32);
+-    let generators = [0x3b6a57b2u32, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
+-    let mut i: usize = 0;
+-    while i < 5
+-        decreases 5 - i
+-    {
+-        if ((high >> (i as u32)) & 1) != 0 {
+-            next = next ^ generators[i];
+-        }
+-        i += 1;
+-    }
+-    next
++    let a = ((state & 0x01ffffff) << 5) ^ (value as u32);
++    let b = if (high & 1) != 0 { a ^ 0x3b6a57b2 } else { a };
++    let c = if (high & 2) != 0 { b ^ 0x26508e6d } else { b };
++    let d = if (high & 4) != 0 { c ^ 0x1ea119fa } else { c };
++    let e = if (high & 8) != 0 { d ^ 0x3d4233dd } else { d };
++    if (high & 16) != 0 { e ^ 0x2a1462b3 } else { e }
+ }
+ 
+-pub fn digits(
+-    variant: Variant,
+-    hrp: &[u8],
+-    hrp_len: usize,
+-    data: &[u8],
+-    size: usize,
+-) -> Option<[u8; 6]> {
+-    if hrp_len == 0
+-        || hrp_len > 83
+-        || hrp_len > hrp.len()
+-        || size > data.len()
+-        || size > 635
+-        || hrp_len + 7 + (size * 8 + 4) / 5 > 1023 {
+-        return None;
+-    }
+-    let mut state: u32 = 1;
++fn printable_hrp(hrp: &[u8], h: usize) -> bool
++    requires h <= hrp.len()
++    ensures result == printable(hrp, 0, h as int, false, false)
++{
+     let mut upper = false;
+     let mut lower = false;
+     let mut i: usize = 0;
+-    while i < hrp_len
+-        decreases hrp_len - i
++    while i < h
++        invariant i <= h
++        invariant printable(hrp, 0, h as int, false, false) == printable(hrp, i as int, h - i, upper, lower)
++        decreases h - i
+     {
+         let c = hrp[i];
+         if c < 33 || c > 126 {
+-            return None;
++            return false;
+         }
+-        let capital = c >= 65 && c <= 90;
+-        upper = upper || capital;
+-        lower = lower || (c >= 97 && c <= 122);
+-        if upper && lower {
+-            return None;
++        let u = upper || (c >= 65 && c <= 90);
++        let l = lower || (c >= 97 && c <= 122);
++        if u && l {
++            return false;
+         }
+-        let normalized = if capital { c + 32 } else { c };
+-        state = feed(state, normalized >> 5);
++        proof { printable_step(hrp, i as int, h - i, upper, lower, u, l); }
++        upper = u;
++        lower = l;
++        i += 1;
++    }
++    true
++}
++
++fn prefix(hrp: &[u8], h: usize) -> u32
++    requires h <= hrp.len()
++    ensures result == lower_bits(hrp, h as int, h as int)
++{
++    let mut state: u32 = 1;
++    let mut i: usize = 0;
++    while i < h
++        invariant i <= h
++        invariant state == upper_bits(hrp, i as int)
++        decreases h - i
++    {
++        state = feed(state, lowercase(hrp[i]) >> 5);
+         i += 1;
+     }
+     state = feed(state, 0);
+     i = 0;
+-    while i < hrp_len
+-        decreases hrp_len - i
++    while i < h
++        invariant i <= h
++        invariant state == lower_bits(hrp, h as int, i as int)
++        decreases h - i
+     {
+         state = feed(state, hrp[i] & 31);
+         i += 1;
+     }
++    state
++}
++
++fn checksum(variant: Variant, input: u32) -> [u8; 6]
++    ensures result == finish(variant, input)
++    ensures result[0] < 32 && result[1] < 32 && result[2] < 32
++        && result[3] < 32 && result[4] < 32 && result[5] < 32
++{
++    let mut state = input;
++    let mut i: usize = 0;
++    while i < 6
++        invariant i <= 6
++        invariant state == extend(input, i as int)
++        decreases 6 - i
++    {
++        state = feed(state, 0);
++        i += 1;
++    }
++    let residue = state ^ (if variant == Variant::Bech32 { 1u32 } else { 0x2bc830a3u32 });
++    [
++        ((residue >> 25) & 31) as u8,
++        ((residue >> 20) & 31) as u8,
++        ((residue >> 15) & 31) as u8,
++        ((residue >> 10) & 31) as u8,
++        ((residue >> 5) & 31) as u8,
++        (residue & 31) as u8,
++    ]
++}
++
++fn consume(data: &[u8], size: usize, initial: u32) -> u32
++    requires size <= data.len()
++    ensures result == absorb(data, 0, size as int, initial, 0, 0)
++{
++    let mut state = initial;
++    let mut i: usize = 0;
+     let mut bits: u32 = 0;
+     let mut remaining: u32 = 0;
+-    i = 0;
+     while i < size
++        invariant i <= size
++        invariant remaining < 5
++        invariant absorb(data, 0, size as int, initial, 0, 0)
++            == absorb(data, i as int, size - i, state, bits, remaining as int)
+         decreases size - i
+     {
+         bits = ((bits & 15) << 8) | (data[i] as u32);
+-        remaining += 8;
+-        while remaining >= 5
+-            decreases remaining
+-        {
++        remaining += 3;
++        state = feed(state, ((bits >> remaining) & 31) as u8);
++        if remaining >= 5 {
+             remaining -= 5;
+             state = feed(state, ((bits >> remaining) & 31) as u8);
+         }
+         i += 1;
+     }
+     if remaining > 0 {
+-        state = feed(state, ((bits << (5 - remaining)) & 31) as u8);
+-    }
+-    i = 0;
+-    while i < 6
+-        decreases 6 - i
+-    {
+-        state = feed(state, 0);
+-        i += 1;
++        state = feed(state, ((((bits & 15) << 5) >> remaining) & 31) as u8);
+     }
+-    let residue = state
+-        ^ match variant {
+-            Variant::Bech32 => 1u32,
+-            Variant::Bech32m => 0x2bc830a3u32,
+-        };
+-    let mut out = [0u8; 6];
+-    i = 0;
+-    while i < 6
+-        decreases 6 - i
+-    {
+-        out[i] = ((residue >> (5 * (5 - i) as u32)) & 31) as u8;
+-        i += 1;
++    state
++}
++
++pub fn digits(
++    variant: Variant,
++    hrp: &[u8],
++    hrp_len: usize,
++    data: &[u8],
++    size: usize,
++) -> Option<[u8; 6]> {
++    if hrp_len == 0
++        || hrp_len > 83
++        || hrp_len > hrp.len()
++        || size > data.len()
++        || size > 635
++        || hrp_len + 7 + (size * 8 + 4) / 5 > 1023 {
++        return None;
+     }
+-    Some(out)
++    if !printable_hrp(&hrp, hrp_len) { return None; }
++    let initial = prefix(&hrp, hrp_len);
++    if size == 0 { return Some(checksum(variant, initial)); }
++    let state = consume(&data, size, initial);
++    proof { exact_state(state, absorb(data, 0, size as int, lower_bits(hrp, hrp_len as int, hrp_len as int), 0, 0)); }
++    Some(checksum(variant, state))
+ }
+ 
+ #[test]
+@@ -121,7 +166,9 @@ fn invalid_hrp_and_excessive_code_length_are_refused() {
+     assert invalid == None && too_long == None && fits != None;
+ }
+ 
+-fn lowercase(c: u8) -> u8 {
++fn lowercase(c: u8) -> u8
++    ensures result == folded(c)
++{
+     if c >= 65 && c <= 90 { c + 32 } else { c }
+ }
+ 
+@@ -143,55 +190,107 @@ pub fn encode(
+     if length > output.len() {
+         return None;
+     }
+-    let alphabet = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
++    write_hrp(&hrp, hrp_len, &mut output);
++    if size != 0 { write_digits(hrp_len, &data, size, &mut output, length); }
++    write_checksum(&mut output, length - 6, &tail);
++    Some(length)
++}
++
++fn write_hrp(hrp: &[u8], h: usize, output: &mut [u8])
++    requires h <= hrp.len() && h < output.len()
++    ensures output[h] == 49
++    ensures forall |j in 0..h| output[j] == folded(hrp[j])
++{
+     let mut i: usize = 0;
+-    while i < hrp_len
+-        decreases hrp_len - i
++    while i < h
++        invariant i <= h
++        invariant forall |j in 0..i| output[j] == folded(hrp[j])
++        decreases h - i
+     {
+         output[i] = lowercase(hrp[i]);
+         i += 1;
+     }
+-    output[hrp_len] = 49;
++    output[h] = 49;
++}
++
++// The caller has written the HRP and reserved the complete output.
++fn write_digits(
++    hrp_len: usize, data: &[u8], size: usize,
++    output: &mut [u8], length: usize,
++)
++    requires size <= data.len()
++    requires length == hrp_len + 7 + (size * 8 + 4) / 5 && length <= output.len()
++{
++    let mut i: usize = 0;
+     let mut at = hrp_len + 1;
+     let mut bits: u32 = 0;
+     let mut remaining: u32 = 0;
+-    i = 0;
+     while i < size
++        invariant i <= size
++        invariant remaining < 5
++        invariant 5 * (at as int - hrp_len as int - 1) + remaining as int == 8 * i as int
+         decreases size - i
+     {
+         bits = ((bits & 15) << 8) | data[i] as u32;
+         remaining += 8;
+         while remaining >= 5
++            invariant remaining <= 12
++            invariant 5 * (at as int - hrp_len as int - 1) + remaining as int == 8 * (i as int + 1)
+             decreases remaining
+         {
+             remaining -= 5;
+-            output[at] = alphabet[((bits >> remaining) & 31) as usize];
++            assert at < length;
++            output[at] = ALPHABET[((bits >> remaining) & 31) as usize];
+             at += 1;
+         }
+         i += 1;
+     }
+     if remaining > 0 {
+-        output[at] = alphabet[((bits << (5 - remaining)) & 31) as usize];
++        assert at < length;
++        output[at] = ALPHABET[((((bits & 15) << 5) >> remaining) & 31) as usize];
+         at += 1;
+     }
+-    i = 0;
++    assert at + 6 == length;
++}
++
++fn checksum_symbol(tail: &[u8; 6], i: usize) -> u8
++    requires i < 6
++    ensures result == check_char(tail, i as int)
++{
++    ALPHABET[(tail[i] & 31) as usize]
++}
++
++fn write_checksum(output: &mut [u8], at: usize, tail: &[u8; 6])
++    requires at + 6 <= output.len()
++    ensures forall |j in 0..at| output[j] == old(output)[j]
++    ensures forall |j in 0..6| output[at + j] == check_char(tail, j)
++{
++    let mut i: usize = 0;
+     while i < 6
++        invariant i <= 6
++        invariant forall |j in 0..at| output[j] == old(output)[j]
++        invariant forall |j in 0..i| output[at + j] == check_char(tail, j)
+         decreases 6 - i
+     {
+-        output[at + i] = alphabet[tail[i] as usize];
++        output[at + i] = checksum_symbol(&tail, i);
+         i += 1;
+     }
+-    Some(length)
+ }
+ 
+-fn symbol(c: u8) -> Option<u8> {
+-    let alphabet = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
++fn symbol(c: u8) -> Option<u8>
++    ensures match result {
++        Some(v) => v < 32 && v == symbol_index(c, 0, 32),
++        None => symbol_index(c, 0, 32) == 32,
++    }
++{
+     let lower = lowercase(c);
+     let mut i: usize = 0;
+     while i < 32
++        invariant i <= 32
++        invariant symbol_index(c, 0, 32) == symbol_index(c, i as int, 32 - i)
+         decreases 32 - i
+     {
+-        if alphabet[i] == lower {
++        if ALPHABET[i] == lower {
+             return Some(i as u8);
+         }
+         i += 1;
+@@ -199,102 +298,112 @@ fn symbol(c: u8) -> Option<u8> {
+     None
+ }
+ 
+-pub fn decode(
+-    variant: Variant,
+-    hrp: &[u8],
+-    hrp_len: usize,
+-    text: &[u8],
+-    size: usize,
+-    output: &mut [u8],
+-) -> Option<usize> {
+-    if hrp_len == 0
+-        || hrp_len > 83
+-        || hrp_len > hrp.len()
+-        || size > 1023
+-        || size > text.len()
+-        || size < hrp_len + 7
+-        || text[hrp_len] != 49 {
+-        return None;
+-    }
+-    let length = (size - hrp_len - 7) * 5 / 8;
+-    if length > output.len() {
+-        return None;
+-    }
+-    let mut state: u32 = 1;
+-    let mut upper = false;
+-    let mut lower = false;
+-    let mut want_upper = false;
+-    let mut want_lower = false;
++fn prefix_matches(text: &[u8], hrp: &[u8], h: usize) -> bool
++    requires h <= text.len() && h <= hrp.len()
++    ensures result == matching(text, hrp, 0, h as int)
++{
+     let mut i: usize = 0;
+-    while i < size
+-        decreases size - i
++    while i < h
++        invariant i <= h
++        invariant matching(text, hrp, 0, h as int) == matching(text, hrp, i as int, h - i)
++        decreases h - i
+     {
+-        let c = text[i];
+-        upper = upper || (c >= 65 && c <= 90);
+-        lower = lower || (c >= 97 && c <= 122);
+-        if upper && lower {
+-            return None;
+-        }
+-        if i < hrp_len {
+-            let h = hrp[i];
+-            if h < 33 || h > 126 || lowercase(h) != lowercase(c) {
+-                return None;
+-            }
+-            want_upper = want_upper || (h >= 65 && h <= 90);
+-            want_lower = want_lower || (h >= 97 && h <= 122);
+-            if want_upper && want_lower {
+-                return None;
+-            }
+-            state = feed(state, lowercase(c) >> 5);
++        if lowercase(text[i]) != lowercase(hrp[i]) {
++            return false;
+         }
+         i += 1;
+     }
+-    state = feed(state, 0);
+-    i = 0;
+-    while i < hrp_len
+-        decreases hrp_len - i
+-    {
+-        state = feed(state, text[i] & 31);
+-        i += 1;
+-    }
+-    let mut values = [0u8; 1023];
+-    i = hrp_len + 1;
++    true
++}
++
++fn check_symbols(
++    text: &[u8], start: usize, size: usize, initial: u32, expected: u32, values: &mut [u8; 1023],
++) -> bool
++    requires start <= size <= text.len() && size <= 1023
++    ensures result == verified(text, start as int, size - start, initial, expected)
++{
++    let mut state = initial;
++    let mut i = start;
+     while i < size
++        invariant start <= i <= size
++        invariant verified(text, start as int, size - start, initial, expected)
++            == verified(text, i as int, size - i, state, expected)
+         decreases size - i
+     {
+         let v = match symbol(text[i]) {
+             Some(v) => v,
+             None => {
+-                return None;
++                return false;
+             }
+         };
+         values[i] = v;
+         state = feed(state, v);
+         i += 1;
+     }
+-    let residue = match variant {
+-        Variant::Bech32 => 1u32,
+-        Variant::Bech32m => 0x2bc830a3u32,
+-    };
+-    if state != residue {
+-        return None;
+-    }
++    state == expected
++}
++
++fn unpack(values: &[u8; 1023], hrp_len: usize, size: usize, output: &mut [u8], length: usize) -> usize
++    requires hrp_len + 7 <= size <= 1023 && length == (size - hrp_len - 7) * 5 / 8 && length <= output.len()
++    ensures result == length
++{
+     let mut bits: u32 = 0;
+     let mut remaining: u32 = 0;
+     let mut written: usize = 0;
+-    i = hrp_len + 1;
++    let mut i = hrp_len + 1;
+     while i < size - 6
++        invariant i <= size - 6
++        invariant remaining < 8
++        invariant 8 * written as int + remaining as int == 5 * (i as int - hrp_len as int - 1)
+         decreases size - 6 - i
+     {
+         bits = ((bits & 127) << 5) | values[i] as u32;
+         remaining += 5;
+         if remaining >= 8 {
+             remaining -= 8;
++            assert written < length;
+             output[written] = ((bits >> remaining) & 255) as u8;
+             written += 1;
+         }
+         i += 1;
+     }
++    written
++}
++
++pub fn decode(
++    variant: Variant,
++    hrp: &[u8],
++    hrp_len: usize,
++    text: &[u8],
++    size: usize,
++    output: &mut [u8],
++) -> Option<usize> {
++    if hrp_len == 0
++        || hrp_len > 83
++        || hrp_len > hrp.len()
++        || size > 1023
++        || size > text.len()
++        || size < hrp_len + 7
++        || text[hrp_len] != 49 {
++        return None;
++    }
++    let length = (size - hrp_len - 7) * 5 / 8;
++    if length > output.len() {
++        return None;
++    }
++    if !printable_hrp(&hrp, hrp_len) || !printable_hrp(&text, size)
++        || !prefix_matches(&text, &hrp, hrp_len) {
++        return None;
++    }
++    let state = prefix(&text, hrp_len);
++    let residue = if variant == Variant::Bech32 { 1u32 } else { 0x2bc830a3u32 };
++    let mut values = [0u8; 1023];
++    let ok = check_symbols(&text, hrp_len + 1, size, state, residue, &mut values);
++    if !ok {
++        return None;
++    }
++    if length == 0 { return Some(0usize); }
++    let written = unpack(&values, hrp_len, size, &mut output, length);
+     Some(written)
+ }
+ 
+diff --git a/src/bech32_checksum.proof.mkt b/src/bech32_checksum.proof.mkt
+new file mode 100644
+index 0000000..49a8b67
+--- /dev/null
++++ b/src/bech32_checksum.proof.mkt
+@@ -0,0 +1,13 @@
++lemma printable_step(hrp: Seq<u8>, at: int, left: int, upper: bool, lower: bool, u: bool, l: bool)
++    requires 0 <= at && 0 < left && at + left <= hrp.len()
++    requires 33 <= hrp[at] <= 126
++    requires u == (upper || (65 <= hrp[at] <= 90))
++    requires l == (lower || (97 <= hrp[at] <= 122))
++    requires !(u && l)
++    ensures printable(hrp, at, left, upper, lower) == printable(hrp, at + 1, left - 1, u, l)
++{}
++
++lemma exact_state(state: u32, value: int)
++    requires state == value
++    ensures state == value as% u32
++{}
+diff --git a/src/bech32_checksum.spec.mkt b/src/bech32_checksum.spec.mkt
+index ba4f7d2..00495a4 100644
+--- a/src/bech32_checksum.spec.mkt
++++ b/src/bech32_checksum.spec.mkt
+@@ -3,6 +3,111 @@ pub enum Variant {
+     Bech32m,
+ }
+ 
++spec fn folded(c: u8) -> u8 {
++    if 65 <= c <= 90 { (c + 32) as u8 } else { c }
++}
++
++spec fn printable(hrp: Seq<u8>, at: int, left: int, upper: bool, lower: bool) -> bool
++    requires 0 <= at && 0 <= left && at + left <= hrp.len()
++    decreases left
++{
++    if left == 0 { true } else {
++        let c = hrp[at];
++        let u = upper || (65 <= c <= 90);
++        let l = lower || (97 <= c <= 122);
++        33 <= c <= 126 && !(u && l) && printable(hrp, at + 1, left - 1, u, l)
++    }
++}
++
++spec fn fits(hrp: Seq<u8>, h: int, data: Seq<u8>, size: int) -> bool {
++    1 <= h <= 83 && h <= hrp.len() && 0 <= size <= data.len() && size <= 635
++        && h + 7 + (size * 8 + 4) / 5 <= 1023 && printable(hrp, 0, h, false, false)
++}
++
++spec fn polymod(state: u32, value: u8) -> u32 {
++    let high = state >> 25;
++    let a = ((state & 0x01ffffff) << 5) ^ (value as u32);
++    let b = if (high & 1) != 0 { a ^ 0x3b6a57b2 } else { a };
++    let c = if (high & 2) != 0 { b ^ 0x26508e6d } else { b };
++    let d = if (high & 4) != 0 { c ^ 0x1ea119fa } else { c };
++    let e = if (high & 8) != 0 { d ^ 0x3d4233dd } else { d };
++    if (high & 16) != 0 { e ^ 0x2a1462b3 } else { e }
++}
++
++spec fn upper_bits(hrp: Seq<u8>, n: int) -> u32
++    requires 0 <= n <= hrp.len()
++    decreases n
++{
++    if n == 0 { 1u32 }
++    else { polymod(upper_bits(hrp, n - 1), folded(hrp[n - 1]) >> 5) }
++}
++
++spec fn lower_bits(hrp: Seq<u8>, h: int, n: int) -> u32
++    requires 0 <= n <= h <= hrp.len()
++    decreases n
++{
++    if n == 0 { polymod(upper_bits(hrp, h), 0) }
++    else { polymod(lower_bits(hrp, h, n - 1), hrp[n - 1] & 31) }
++}
++
++spec fn extend(state: u32, n: int) -> u32
++    requires 0 <= n
++    decreases n
++{
++    if n == 0 { state } else { polymod(extend(state, n - 1), 0) }
++}
++
++spec fn check_value(variant: Variant) -> u32 {
++    if variant == Variant::Bech32 { 1u32 } else { 0x2bc830a3u32 }
++}
++
++spec fn finish(variant: Variant, state: u32) -> [u8; 6] {
++    let residue = extend(state, 6) ^ check_value(variant);
++    [
++        ((residue >> 25) & 31) as u8,
++        ((residue >> 20) & 31) as u8,
++        ((residue >> 15) & 31) as u8,
++        ((residue >> 10) & 31) as u8,
++        ((residue >> 5) & 31) as u8,
++        (residue & 31) as u8,
++    ]
++}
++
++// With fewer than five bits pending, one byte produces one or two
++// five-bit groups. Pad the final group on the right with zeroes.
++spec fn absorb(
++    data: Seq<u8>, at: int, left: int, state: u32, bits: u32, remaining: int,
++) -> int
++    requires 0 <= at && 0 <= left && at + left <= data.len()
++    requires 0 <= remaining < 5
++    decreases left
++{
++    if left == 0 {
++        if remaining == 0 { state as int }
++        else { polymod(state, ((((bits & 15) << 5) >> (remaining as u32)) & 31) as u8) as int }
++    } else {
++        let word = ((bits & 15) << 8) | (data[at] as u32);
++        let k = remaining + 3;
++        let next = polymod(state, ((word >> (k as u32)) & 31) as u8);
++        if k >= 5 {
++            let n = k - 5;
++            absorb(data, at + 1, left - 1, polymod(next, ((word >> (n as u32)) & 31) as u8), word, n)
++        } else {
++            absorb(data, at + 1, left - 1, next, word, k)
++        }
++    }
++}
++
++pub spec fn checksum_digits(
++    variant: Variant, hrp: Seq<u8>, h: int, data: Seq<u8>, size: int,
++) -> [u8; 6]
++    requires 0 <= h <= hrp.len() && 0 <= size <= data.len()
++{
++    let initial = lower_bits(hrp, h, h);
++    if size == 0 { finish(variant, initial) }
++    else { finish(variant, absorb(data, 0, size, initial, 0, 0) as% u32) }
++}
++
+ /// Return the six five-bit checksum digits for a Bech32 or Bech32m encoding.
+ /// Validates the ASCII HRP and 1023-character BCH code length. The caller
+ /// owns the printable alphabet and any enclosing address representation.
+@@ -12,7 +117,27 @@ pub fn digits(
+     hrp_len: usize,
+     data: &[u8],
+     size: usize,
+-) -> Option<[u8; 6]>;
++) -> Option<[u8; 6]>
++    ensures (result != None) == fits(hrp, hrp_len as int, data, size as int)
++    ensures size == 0 && fits(hrp, hrp_len as int, data, size as int)
++        ==> result == Some(finish(variant, lower_bits(hrp, hrp_len as int, hrp_len as int)))
++    ensures hrp_len <= hrp.len() && size <= data.len() && result != None
++        ==> result == Some(checksum_digits(variant, hrp, hrp_len as int, data, size as int))
++    ensures match result {
++        Some(tail) => 1 <= hrp_len <= 83 && hrp_len <= hrp.len() && size <= data.len() && size <= 635
++            && hrp_len + 7 + (size * 8 + 4) / 5 <= 1023
++            && tail[0] < 32 && tail[1] < 32 && tail[2] < 32
++            && tail[3] < 32 && tail[4] < 32 && tail[5] < 32,
++        None => true,
++    };
++
++const ALPHABET: [u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
++
++spec fn check_char(tail: [u8; 6], at: int) -> u8
++    requires 0 <= at < 6
++{
++    ALPHABET[(tail[at] & 31) as int]
++}
+ 
+ /// Encode binary data as a lowercase Bech32 or Bech32m string in caller storage.
+ /// On refusal the output remains unchanged.
+@@ -23,7 +148,52 @@ pub fn encode(
+     data: &[u8],
+     size: usize,
+     output: &mut [u8],
+-) -> Option<usize>;
++) -> Option<usize>
++    ensures (result != None) == (fits(hrp, hrp_len as int, data, size as int)
++        && hrp_len + 7 + (size * 8 + 4) / 5 <= output.len())
++    ensures result != None && size == 0 ==> hrp_len <= hrp.len() && hrp_len + 7 <= output.len()
++        && output[hrp_len] == 49 && (forall |j in 0..hrp_len| output[j] == folded(hrp[j]))
++        && (forall |j in 0..6| output[hrp_len + 1 + j]
++            == check_char(finish(variant, lower_bits(hrp, hrp_len as int, hrp_len as int)), j))
++    ensures match result {
++        Some(n) => 1 <= hrp_len <= 83 && hrp_len <= hrp.len() && size <= data.len()
++            && n == hrp_len + 7 + (size * 8 + 4) / 5 && n <= 1023 && n <= output.len(),
++        None => output == old(output),
++    };
++
++spec fn matching(text: Seq<u8>, hrp: Seq<u8>, at: int, left: int) -> bool
++    requires 0 <= at && 0 <= left && at + left <= text.len() && at + left <= hrp.len()
++    decreases left
++{
++    left == 0 || (folded(text[at]) == folded(hrp[at]) && matching(text, hrp, at + 1, left - 1))
++}
++
++// Return 32 when no five-bit symbol has this spelling.
++spec fn symbol_index(c: u8, at: int, left: int) -> u8
++    requires 0 <= at && 0 <= left && at + left <= 32
++    decreases left
++{
++    if left == 0 { 32u8 } else if ALPHABET[at] == folded(c) { at as u8 }
++    else { symbol_index(c, at + 1, left - 1) }
++}
++
++spec fn verified(text: Seq<u8>, at: int, left: int, state: u32, expected: u32) -> bool
++    requires 0 <= at && 0 <= left && at + left <= text.len()
++    decreases left
++{
++    if left == 0 { state == expected } else {
++        let v = symbol_index(text[at], 0, 32);
++        v != 32 && verified(text, at + 1, left - 1, polymod(state, v), expected)
++    }
++}
++
++spec fn checked(variant: Variant, hrp: Seq<u8>, h: int, text: Seq<u8>, size: int, capacity: int) -> bool {
++    1 <= h <= 83 && h <= hrp.len() && h + 7 <= size <= 1023 && size <= text.len()
++        && text[h] == 49 && (size - h - 7) * 5 / 8 <= capacity
++        && printable(hrp, 0, h, false, false) && printable(text, 0, size, false, false)
++        && matching(text, hrp, 0, h)
++        && verified(text, h + 1, size - h - 1, lower_bits(text, h, h), check_value(variant))
++}
+ 
+ /// Check a Bech32 or Bech32m string with the selected HRP and decode its binary payload.
+ /// Ordinary checked strings accept either uniform case and discard leftover data bits,
+@@ -35,4 +205,18 @@ pub fn decode(
+     text: &[u8],
+     size: usize,
+     output: &mut [u8],
+-) -> Option<usize>;
++) -> Option<usize>
++    ensures (result != None) == checked(variant, hrp, hrp_len as int, text, size as int, output.len())
++    ensures result == Some(0usize) ==> output == old(output)
++    ensures match result {
++        Some(n) => 1 <= hrp_len <= 83 && hrp_len <= hrp.len() && hrp_len + 7 <= size <= 1023
++            && size <= text.len() && n == (size - hrp_len - 7) * 5 / 8 && n <= output.len(),
++        None => output == old(output),
++    };
++
++example digits(Variant::Bech32, b"a", 2, b"", 0) == None;
++example digits(Variant::Bech32m, b"bc", 2, b"", 1) != Some([0u8; 6]);
++example encode(Variant::Bech32, b"bc", 2, b"", 0, [9u8; 8] => [9u8; 8]) == None;
++example encode(Variant::Bech32m, b"a", 0, b"", 0, [9u8; 8] => [9u8; 8]) != Some(8usize);
++example decode(Variant::Bech32m, b"a", 1, b"a1lqfn3", 7, [9u8; 2] => [9u8; 2]) == None;
++example decode(Variant::Bech32, b"a", 1, b"a12uel5l", 9, [9u8; 2] => [9u8; 2]) != Some(0usize);

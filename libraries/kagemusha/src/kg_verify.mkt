@@ -1,0 +1,289 @@
+fn copy_at(s: &[u8], at: usize, out: &mut [u8], to: usize, n: usize)
+    requires at as int + n as int <= s.len() as int && to as int + n as int <= out.len() as int
+    ensures out.len() == old(out).len()
+    ensures forall |k in 0..n| out[to + k] == s[at + k]
+    ensures forall |k in 0..out.len()| (k < to || k >= to + n) ==> out[k] == old(out)[k]
+{
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && at as int + n as int <= s.len() as int && to as int + n as int <= out.len() as int
+        invariant out.len() == old(out).len()
+        invariant forall |k in 0..i| out[to + k] == s[at + k]
+        invariant forall |k in 0..out.len()| (k < to || k >= to + n) ==> out[k] == old(out)[k]
+        decreases n - i
+    {
+        out[to + i] = s[at + i];
+        i += 1;
+    }
+}
+
+pub fn signing_message(domain: u64, body: &[u8]) -> Option<[u8; 32]> {
+    if body.len() > 4096 {
+        return None;
+    }
+    let f: pasta_field::Fp = pasta_hash::fp_hash_packed_bytes(domain, &body);
+    Some(pasta_field::fp_to_repr(f))
+}
+
+pub fn payload_transcript(s: &[u8], at: usize, out: &mut [u8; 108]) -> bool {
+    if at > s.len() || s.len() - at < 182 {
+        return false;
+    }
+    copy_at(&s, at + 5, &mut out, 2, 32);
+    copy_at(&s, at + 43, &mut out, 35, 65);
+    copy_at(&s, at + 109, &mut out, 100, 8);
+    out[0] = s[at + 2];
+    out[1] = s[at + 3];
+    out[34] = s[at + 38];
+    true
+}
+
+pub fn payload_digest(s: &[u8], at: usize) -> Option<[u8; 32]> {
+    if at > s.len() || s.len() - at < 182 {
+        return None;
+    }
+    let mut body: [u8; 108] = [0; 108];
+    let built: bool = payload_transcript(&s, at, &mut body);
+    let message: Option<[u8; 32]> = signing_message(kg_certificate::SIGNING_DOMAIN, &body);
+    let mut m: [u8; 32] = [0; 32];
+    match message {
+        None => {
+            return None;
+        },
+        Some(v) => {
+            m = v;
+        },
+    }
+    let mut signature: [u8; 64] = [0; 64];
+    copy_at(&s, at + 118, &mut signature, 0, 64);
+    let mut items: [u8; 160] = [0; 160];
+    let placed: Option<usize> = kg_digest::signed_object_items(&m, &signature, &mut items);
+    pasta_hash::fp_hash_with_domain_reduced(kg_certificate::OBJECT_DOMAIN, &items)
+}
+
+pub fn certificate_digest(frame: &[u8]) -> Option<[u8; 32]> {
+    if frame.len() != 222 {
+        return None;
+    }
+    let d: Option<[u8; 32]> = payload_digest(&frame, 40);
+    d
+}
+
+/// 1, 2 or 3 for a frame check result that is not FRAME_OK.
+fn frame_code(c: u8) -> u8
+    ensures result >= 1 && result <= 3
+    ensures (c == 1 || c == 2) ==> result == c
+{
+    if c == 1 || c == 2 {
+        return c;
+    }
+    3
+}
+
+pub fn scheme_decode_canonical(frame: &[u8], expected_scheme_id: &[u8; 32]) -> u8 {
+    if frame.len() == 0 || frame.len() > kg_scheme::MAX_BYTES {
+        return 1;
+    }
+    let crc: u64 = payload_crc(&frame);
+    let c: u8 = kg_scheme::check_frame(&frame, crc);
+    if c != kg_scheme::FRAME_OK {
+        return frame_code(c);
+    }
+    let mut scratch: [u8; 204] = [0; 204];
+    let id: Option<[u8; 32]> = kg_scheme::frame_scheme_id(&frame, &mut scratch);
+    match id {
+        None => {
+            return 3;
+        },
+        Some(v) => {
+            if same(&v, &expected_scheme_id) {
+                return VERIFY_OK;
+            }
+            return VERIFY_OTHER_SCHEME;
+        },
+    }
+}
+
+/// The scheme id of a canonical scheme frame, or None.
+fn scheme_id_of(scheme: &[u8]) -> Option<[u8; 32]> {
+    if scheme.len() != 208 {
+        return None;
+    }
+    let crc: u64 = payload_crc(&scheme);
+    if kg_scheme::check_frame(&scheme, crc) != kg_scheme::FRAME_OK {
+        return None;
+    }
+    let mut scratch: [u8; 204] = [0; 204];
+    let id: Option<[u8; 32]> = kg_scheme::frame_scheme_id(&scheme, &mut scratch);
+    id
+}
+
+/// Whether the certificate frame names `id` at 45..77.
+fn names_scheme(certificate: &[u8], id: &[u8; 32]) -> bool
+    requires certificate.len() == 222
+{
+    let mut named: [u8; 32] = [0; 32];
+    copy_at(&certificate, 45, &mut named, 0, 32);
+    same(&named, &id)
+}
+
+/// The root signature of a 222-byte certificate frame under the 208-byte scheme frame's
+/// root key (77..142).
+fn root_signature_ok(certificate: &[u8], scheme: &[u8]) -> bool
+    requires certificate.len() == 222 && scheme.len() == 208
+{
+    let mut body: [u8; 108] = [0; 108];
+    let built: bool = payload_transcript(&certificate, 40, &mut body);
+    let message: Option<[u8; 32]> = signing_message(kg_certificate::SIGNING_DOMAIN, &body);
+    let mut m: [u8; 32] = [0; 32];
+    match message {
+        None => {
+            return false;
+        },
+        Some(v) => {
+            m = v;
+        },
+    }
+    let mut r: [u8; 32] = [0; 32];
+    let mut s: [u8; 32] = [0; 32];
+    copy_at(&certificate, 158, &mut r, 0, 32);
+    copy_at(&certificate, 190, &mut s, 0, 32);
+    p256::verify_sha256(&scheme[77..142], &m, &r, &s)
+}
+
+pub fn certificate_verify(certificate: &[u8], scheme: &[u8]) -> u8 {
+    if certificate.len() == 0 || certificate.len() > kg_certificate::MAX_BYTES {
+        return 1;
+    }
+    let crc: u64 = payload_crc(&certificate);
+    let c: u8 = kg_certificate::check_frame(&certificate, crc);
+    if c != kg_certificate::FRAME_OK {
+        return frame_code(c);
+    }
+    let id: Option<[u8; 32]> = scheme_id_of(&scheme);
+    let mut sid: [u8; 32] = [0; 32];
+    match id {
+        None => {
+            return 3;
+        },
+        Some(v) => {
+            sid = v;
+        },
+    }
+    if scheme.len() != 208 {
+        return 3;
+    }
+    if !names_scheme(&certificate, &sid) {
+        return VERIFY_OTHER_SCHEME;
+    }
+    if !root_signature_ok(&certificate, &scheme) {
+        return VERIFY_SIGNATURE;
+    }
+    VERIFY_OK
+}
+
+pub fn certificate_verify_role(certificate: &[u8], scheme: &[u8], role: u32) -> u8 {
+    let v: u8 = certificate_verify(&certificate, &scheme);
+    if v != VERIFY_OK {
+        return v;
+    }
+    if certificate[78] as u32 != role {
+        return VERIFY_ROLE;
+    }
+    VERIFY_OK
+}
+
+pub fn set_entry_at(i: usize) -> usize {
+    52 + 184 * i
+}
+
+/// Whether `a` sorts strictly before `b` in unsigned byte order (byte 0 first).
+fn before(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let n: usize = 32;
+    for i in 0..n
+        invariant n == 32
+    {
+        if a[i] < b[i] {
+            return true;
+        }
+        if a[i] > b[i] {
+            return false;
+        }
+    }
+    false
+}
+
+/// The digest of entry `i` of a set frame of `count` entries, or zeros (never reached
+/// for a frame check_set_frame accepted).
+fn entry_digest(set: &[u8], i: usize) -> [u8; 32]
+    requires i <= 2
+{
+    let d: Option<[u8; 32]> = payload_digest(&set, 52 + 184 * i);
+    match d {
+        None => {
+            return [0; 32];
+        },
+        Some(v) => {
+            return v;
+        },
+    }
+}
+
+pub fn set_validate(set: &[u8]) -> u8 {
+    if set.len() < 49 {
+        return 2;
+    }
+    let crc: u64 = payload_crc(&set);
+    let count: i8 = kg_certificate::check_set_frame(&set, crc);
+    if count < 0 {
+        return 2;
+    }
+    if count <= 1 {
+        return VERIFY_OK;
+    }
+    let d0: [u8; 32] = entry_digest(&set, 0);
+    let d1: [u8; 32] = entry_digest(&set, 1);
+    if !before(&d0, &d1) {
+        return VERIFY_ORDER;
+    }
+    if count == 3 {
+        let d2: [u8; 32] = entry_digest(&set, 2);
+        if !before(&d1, &d2) {
+            return VERIFY_ORDER;
+        }
+    }
+    VERIFY_OK
+}
+
+pub fn set_certificate(set: &[u8], digest: &[u8; 32], role: u32) -> i64 {
+    if set.len() < 49 {
+        return -3;
+    }
+    let crc: u64 = payload_crc(&set);
+    let count: i8 = kg_certificate::check_set_frame(&set, crc);
+    if count < 0 {
+        return -3;
+    }
+    let n: usize = count as usize;
+    for i in 0..n
+        invariant n <= 3 && n as int == count as int
+        invariant set.len() as int == 40 + (if count == 0 { 9 } else { 10 + 184 * count as int })
+    {
+        let at: usize = 52 + 184 * i;
+        let d: Option<[u8; 32]> = payload_digest(&set, at);
+        match d {
+            None => {
+                return -3;
+            },
+            Some(v) => {
+                if same(&v, &digest) {
+                    if set[at + 38] as u32 != role {
+                        return -2;
+                    }
+                    return at as i64;
+                }
+            },
+        }
+    }
+    -1
+}

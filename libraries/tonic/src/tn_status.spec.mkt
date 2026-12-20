@@ -1,0 +1,240 @@
+// gRPC status codes and the pure pieces of status handling, as tonic 0.14.6 does them:
+// `Code::from_bytes` (status.rs 876-903), the HTTP fallback of `infer_grpc_status`
+// (status.rs 777-840), `code_from_h2` (status.rs 393-412), the `grpc-timeout` unit choice
+// (request.rs 397-431), percent-decoding of `grpc-message` (status.rs 470-473) and the
+// base64 alphabet of `grpc-status-details-bin` (util.rs, STANDARD with indifferent padding).
+
+pub const OK: u32 = 0;
+pub const CANCELLED: u32 = 1;
+pub const UNKNOWN: u32 = 2;
+pub const INVALID_ARGUMENT: u32 = 3;
+pub const DEADLINE_EXCEEDED: u32 = 4;
+pub const NOT_FOUND: u32 = 5;
+pub const ALREADY_EXISTS: u32 = 6;
+pub const PERMISSION_DENIED: u32 = 7;
+pub const RESOURCE_EXHAUSTED: u32 = 8;
+pub const FAILED_PRECONDITION: u32 = 9;
+pub const ABORTED: u32 = 10;
+pub const OUT_OF_RANGE: u32 = 11;
+pub const UNIMPLEMENTED: u32 = 12;
+pub const INTERNAL: u32 = 13;
+pub const UNAVAILABLE: u32 = 14;
+pub const DATA_LOSS: u32 = 15;
+pub const UNAUTHENTICATED: u32 = 16;
+
+/// The byte at `i`, or 0 outside `s`.
+pub spec fn at(s: Seq<u8>, i: int) -> int {
+    if 0 <= i && i < s.len() { s[i] as int } else { 0 }
+}
+
+/// The code a `grpc-status` value `s[a..b)` names, as `Code::from_bytes` reads it: one
+/// digit `0`-`9`, or `10`-`16`. Anything else is -1 (tonic reports Unknown for it; this
+/// client reports a protocol error with code Unknown).
+pub spec fn status_of(s: Seq<u8>, a: int, b: int) -> int {
+    if b - a == 1 && 48 <= at(s, a) && at(s, a) <= 57 {
+        at(s, a) - 48
+    } else if b - a == 2 && at(s, a) == 49 && 48 <= at(s, a + 1) && at(s, a + 1) <= 54 {
+        at(s, a + 1) - 38
+    } else {
+        -1
+    }
+}
+
+/// The code tonic reports for a response without `grpc-status`, from its HTTP status.
+pub spec fn http_code_of(status: int) -> int {
+    if status == 400 {
+        13
+    } else if status == 401 {
+        16
+    } else if status == 403 {
+        7
+    } else if status == 404 {
+        12
+    } else if status == 429 || status == 502 || status == 503 || status == 504 {
+        14
+    } else {
+        2
+    }
+}
+
+/// tonic's `code_from_h2` for an HTTP/2 error code.
+pub spec fn h2_code_of(reason: int) -> int {
+    if reason == 0 || reason == 1 || reason == 2 || reason == 3 || reason == 4
+        || reason == 9 || reason == 10 {
+        13
+    } else if reason == 7 {
+        14
+    } else if reason == 8 {
+        1
+    } else if reason == 11 {
+        8
+    } else if reason == 12 {
+        7
+    } else {
+        2
+    }
+}
+
+/// The `grpc-timeout` unit tonic picks for a duration in nanoseconds: the most precise of
+/// n, u, m, S, M, H whose value has at most eight digits.
+pub spec fn unit_of(nanos: int) -> int {
+    if nanos <= 99999999 {
+        110
+    } else if nanos / 1000 <= 99999999 {
+        117
+    } else if nanos / 1000000 <= 99999999 {
+        109
+    } else if nanos / 1000000000 <= 99999999 {
+        83
+    } else if nanos / 60000000000 <= 99999999 {
+        77
+    } else {
+        72
+    }
+}
+
+/// The `grpc-timeout` value in `unit_of(nanos)`.
+pub spec fn value_of(nanos: int) -> int {
+    if nanos <= 99999999 {
+        nanos
+    } else if nanos / 1000 <= 99999999 {
+        nanos / 1000
+    } else if nanos / 1000000 <= 99999999 {
+        nanos / 1000000
+    } else if nanos / 1000000000 <= 99999999 {
+        nanos / 1000000000
+    } else if nanos / 60000000000 <= 99999999 {
+        nanos / 60000000000
+    } else {
+        nanos / 3600000000000
+    }
+}
+
+/// The value of an ASCII hexadecimal digit, or -1.
+pub spec fn hex_of(b: int) -> int {
+    if 48 <= b && b <= 57 {
+        b - 48
+    } else if 65 <= b && b <= 70 {
+        b - 55
+    } else if 97 <= b && b <= 102 {
+        b - 87
+    } else {
+        -1
+    }
+}
+
+/// The value of a base64 (standard alphabet) character, or -1.
+pub spec fn b64_of(b: int) -> int {
+    if 65 <= b && b <= 90 {
+        b - 65
+    } else if 97 <= b && b <= 122 {
+        b - 71
+    } else if 48 <= b && b <= 57 {
+        b + 4
+    } else if b == 43 {
+        62
+    } else if b == 47 {
+        63
+    } else {
+        -1
+    }
+}
+
+/// A `grpc-timeout` value: at most eight decimal digits and a unit letter.
+#[derive(Copy)]
+pub struct Timeout {
+    pub value: u64,
+    pub unit: u8,
+}
+
+/// The code of the `grpc-status` value `v[start..end)`, or `None` when it is not one of
+/// the seventeen codes.
+pub fn parse_status(v: &[u8], start: usize, end: usize) -> Option<u32>
+    requires start <= end && end <= v.len()
+    ensures match result {
+        Some(c) => c as int == status_of(v@, start as int, end as int) && c <= 16,
+        None => status_of(v@, start as int, end as int) == -1,
+    };
+
+example parse_status([48], 0, 1) == Some(0);
+example parse_status([49, 54], 0, 2) == Some(16);
+example parse_status([49, 55], 0, 2) == None;
+example parse_status([48, 48], 0, 2) != Some(0);
+
+/// The code for a response that ended without `grpc-status`, from its HTTP status.
+pub fn http_code(status: u32) -> u32
+    ensures result as int == http_code_of(status as int) && result <= 16;
+
+example http_code(503) == 14;
+example http_code(200) == 2;
+example http_code(404) != 14;
+
+/// The code for a stream or connection ended with an HTTP/2 error code.
+pub fn h2_code(reason: u32) -> u32
+    ensures result as int == h2_code_of(reason as int) && result <= 16;
+
+example h2_code(7) == 14;
+example h2_code(8) == 1;
+example h2_code(0) == 13;
+example h2_code(5) != 13;
+
+/// The `grpc-timeout` tonic sends for a remaining duration of `nanos`.
+pub fn timeout(nanos: u64) -> Timeout
+    ensures result.value as int == value_of(nanos as int)
+    ensures result.unit as int == unit_of(nanos as int)
+    ensures result.value <= 99999999;
+
+example timeout(500000000) == Timeout { value: 500000, unit: 117 };
+example timeout(99999999) == Timeout { value: 99999999, unit: 110 };
+example timeout(5000000000) != Timeout { value: 5000, unit: 117 };
+
+/// Writes the `grpc-timeout` value as ASCII (digits, then the unit) at `out[at..]` and
+/// returns the octets written, or 0 when they do not fit.
+pub fn put_timeout(out: &mut [u8], at: usize, t: Timeout) -> usize
+    requires t.value <= 99999999
+    ensures out.len() == old(out).len()
+    ensures result <= 9
+    ensures result > 0 ==> at + result <= out.len() && out[at + result - 1] == t.unit;
+
+example put_timeout([0, 0, 0, 0] => [53, 48, 48, 117], 0, Timeout { value: 500, unit: 117 }) == 4;
+example put_timeout([0, 0] => [0, 0], 0, Timeout { value: 500, unit: 117 }) == 0;
+example put_timeout([0, 0, 0] => [48, 110, 0], 0, Timeout { value: 0, unit: 110 }) != 10;
+
+/// Percent-decodes `src[start..end)` into `out` as the `percent-encoding` crate does:
+/// `%` followed by two hexadecimal digits is that octet, any other octet (including a `%`
+/// not followed by two digits) is itself. Returns the octets written, or `None` when
+/// `out` is too short.
+pub fn percent_decode(src: &[u8], start: usize, end: usize, out: &mut [u8]) -> Option<usize>
+    requires start <= end && end <= src.len()
+    ensures out.len() == old(out).len()
+    ensures match result { Some(n) => n <= out.len() && n <= end - start, None => true };
+
+example percent_decode([97, 37, 50, 48, 98], 0, 5, [0, 0, 0, 0] => [97, 32, 98, 0]) == Some(3);
+example percent_decode([37, 50], 0, 2, [0, 0] => [37, 50]) == Some(2);
+example percent_decode([97, 98], 0, 2, [0] => [0]) == None;
+example percent_decode([97], 0, 1, [0] => [97]) != Some(2);
+
+/// Decodes base64 (standard alphabet) `src[start..end)` into `out`, padding optional as
+/// tonic's STANDARD engine (indifferent padding) accepts it. Refused (`None`): a length of
+/// 1 modulo 4 once padding is removed, characters outside the alphabet, padding that does
+/// not make the length a multiple of four, nonzero trailing bits, or too short an `out`.
+pub fn base64_decode(src: &[u8], start: usize, end: usize, out: &mut [u8]) -> Option<usize>
+    requires start <= end && end <= src.len()
+    ensures out.len() == old(out).len()
+    ensures match result { Some(n) => n <= out.len() && n <= end - start, None => true };
+
+example base64_decode([97, 71, 107], 0, 3, [0, 0] => [104, 105]) == Some(2);
+example base64_decode([97, 71, 107, 61], 0, 4, [0, 0] => [104, 105]) == Some(2);
+example base64_decode([97, 71, 108], 0, 3, [0, 0] => [0, 0]) == None;
+example base64_decode([97, 71, 107], 0, 3, [0, 0] => [104, 105]) != Some(3);
+
+/// Whether `s[start..end)` is well-formed UTF-8 (RFC 3629: no overlong forms, no
+/// surrogates, nothing above U+10FFFF).
+pub fn utf8_ok(s: &[u8], start: usize, end: usize) -> bool
+    requires start <= end && end <= s.len()
+    ensures start == end ==> result;
+
+example utf8_ok([104, 195, 169], 0, 3) == true;
+example utf8_ok([237, 160, 128], 0, 3) == false;
+example utf8_ok([192, 128], 0, 2) == false;
+example utf8_ok([], 0, 0) != false;

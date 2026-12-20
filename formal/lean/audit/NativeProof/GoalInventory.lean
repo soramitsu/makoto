@@ -43,7 +43,7 @@ and digest functions are parameters, so no hash injectivity is required. -/
 def emitted (render : List B → List H → C → S) (digest : S → Hash)
     (entries : List (I × Goal B H C)) : List (I × S × Hash) :=
   (obligations entries).map fun (id, g) =>
-    let s := render g.binders (hypotheses g.hyps) g.claim
+    let s := render (allBinders g.binders) (hypotheses g.hyps) g.claim
     (id, s, digest s)
 
 theorem emitted_exact (render : List B → List H → C → S) (digest : S → Hash)

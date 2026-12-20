@@ -1,0 +1,74 @@
+// Server side: the strict, incremental RFC 9112 request head parser.
+//
+// Call `parse_request_head` with every byte received so far. It returns the head
+// length when the head is complete, 0 when more bytes are needed, or a negative
+// error code of `h1_head`. Limits are parameters: the whole head (including
+// any leading empty lines and the final empty line), each line, and the field count.
+
+use h1_head::E_ARGS;
+use h1_head::E_HEAD_TOO_LARGE;
+use h1_head::E_LINE_TOO_LONG;
+use h1_head::E_METHOD;
+use h1_head::E_VERSION_UNSUPPORTED;
+use h1_head::E_FIELD_NAME;
+use h1_head::E_TARGET;
+use h1_head::E_VERSION;
+use h1_head::HEAD_SLOTS;
+use h1_head::MAX_SCAN;
+use h1_head::SCAN_MORE;
+use h1_head::line_end;
+use h1_head::parse_fields;
+use h1_bytes::TCHAR;
+use h1_bytes::TARGET_BYTE;
+use h1_bytes::is_tchar;
+use h1_bytes::is_target_byte;
+
+/// Parse a request head from the start of `data`.
+///
+/// On success (`result > 0`) the head is `data[0..result)`, and
+/// `head = [method_start, method_end, target_start, target_end, minor, field_count]`
+/// with `minor` 0 or 1 for HTTP/1.0 or HTTP/1.1. Field `k` is
+/// `fields[4k..4k+4) = [name_start, name_end, value_start, value_end]`.
+///
+/// Rules: leading CRLF lines are skipped; the request line is
+/// `token SP target SP HTTP/1.x CRLF` with single spaces; field lines are
+/// `token ":" OWS value OWS CRLF`. Bare LF, bare CR, NUL and other control bytes,
+/// obs-fold, whitespace before the colon, non-token names and versions other than
+/// 1.0 and 1.1 are refused. `0` means the head is incomplete and still fits the
+/// head limit; once `max_head` bytes are present without a complete head the result
+/// is `E_HEAD_TOO_LARGE`. Arrays are unspecified unless `result > 0`.
+pub fn parse_request_head(
+    data: &[u8],
+    max_head: u32,
+    max_line: u32,
+    max_fields: u32,
+    head: &mut [usize],
+    fields: &mut [usize],
+) -> i64
+    ensures head.len() == old(head).len() && fields.len() == old(fields).len()
+    ensures result <= data.len() && result <= max_head
+    ensures result >= E_ARGS
+    ensures result > 0 ==> head.len() >= 6
+    ensures result > 0 ==> head[0] < head[1] && head[1] < head[2] && head[2] < head[3]
+        && head[3] + 10 < result
+    ensures result > 0 ==> head[4] <= 1
+    ensures result > 0 ==> head[5] <= max_fields && 4 * head[5] <= fields.len();
+
+example parse_request_head(
+    [71, 69, 84, 32, 47, 32, 72, 84, 84, 80, 47, 49, 46, 49, 13, 10, 13, 10],
+    64, 64, 4,
+    [0, 0, 0, 0, 0, 0] => [0, 3, 4, 5, 1, 0],
+    [] => [],
+) == 18;
+example parse_request_head(
+    [71, 69, 84, 32, 47, 32, 72, 84, 84, 80, 47, 49, 46, 49, 13, 10, 13],
+    64, 64, 4,
+    [0, 0, 0, 0, 0, 0] => [0, 3, 4, 5, 1, 0],
+    [] => [],
+) == 0;
+example parse_request_head(
+    [71, 69, 84, 32, 47, 32, 72, 84, 84, 80, 47, 49, 46, 49, 13, 10, 13, 10],
+    64, 64, 4,
+    [0, 0, 0, 0, 0, 0] => [0, 3, 4, 5, 1, 0],
+    [] => [],
+) != 19;

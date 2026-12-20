@@ -1,0 +1,482 @@
+/// Iterations of the read loops before they give up with `E_STALL` (each iteration
+/// takes a frame or receives at least one byte).
+const ROUNDS: u64 = 4294967296;
+/// Buffers longer than this are refused, so that byte counts fit in `i64`.
+const BIG: usize = 4611686018427387903;
+/// Fields a handshake head may carry.
+const HEAD_FIELDS: u32 = 64;
+
+/// `socket::NetError::kind` of a failed read: `TIMEOUT` is 1; reads never report `EOF`.
+fn read_status(kind: u8) -> i64
+    ensures result == E_TIMEOUT || result == E_IO
+{
+    if kind == 1 { E_TIMEOUT } else { E_IO }
+}
+
+/// `socket::NetError::kind` of a failed write: `TIMEOUT` 1, `EOF` 2 (no progress).
+fn write_status(kind: u8) -> i64
+    ensures result == E_TIMEOUT || result == E_EOF || result == E_IO
+{
+    if kind == 1 {
+        return E_TIMEOUT;
+    }
+    if kind == 2 {
+        return E_EOF;
+    }
+    E_IO
+}
+
+pub fn io_read(io: &Io, out: &mut [u8], deadline: u64) -> i64 {
+    match io {
+        Io::Tcp(s) => {
+            if out.len() > BIG {
+                return E_BUFFER;
+            }
+            let r: Result<usize, NetError> = s.read(&mut out, deadline);
+            match r {
+                Ok(n) => {
+                    return n as i64;
+                }
+                Err(e) => {
+                    return read_status(e.kind);
+                }
+            }
+        }
+        Io::Tls(s) => {
+            if out.len() > BIG {
+                return E_BUFFER;
+            }
+            let r: Result<usize, NetError> = s.read(&mut out, deadline);
+            match r {
+                Ok(n) => {
+                    return n as i64;
+                }
+                Err(e) => {
+                    return read_status(e.kind);
+                }
+            }
+        }
+        Io::Gone => {
+            return E_GONE;
+        }
+    }
+}
+
+pub fn io_write(io: &Io, bytes: &[u8], deadline: u64) -> i64 {
+    match io {
+        Io::Tcp(s) => {
+            let r: Result<usize, NetError> = s.write_all(&bytes, deadline);
+            match r {
+                Ok(_) => {
+                    return 0;
+                }
+                Err(e) => {
+                    return write_status(e.kind);
+                }
+            }
+        }
+        Io::Tls(s) => {
+            let r: Result<usize, NetError> = s.write_all(&bytes, deadline);
+            match r {
+                Ok(_) => {
+                    return 0;
+                }
+                Err(e) => {
+                    return write_status(e.kind);
+                }
+            }
+        }
+        Io::Gone => {
+            return E_GONE;
+        }
+    }
+}
+
+pub fn io_close(io: Io) -> i64 {
+    match io {
+        Io::Tcp(s) => {
+            return s.close();
+        }
+        Io::Tls(s) => {
+            return s.close();
+        }
+        Io::Gone => {
+            return 0;
+        }
+    }
+}
+
+pub fn fill(io: &Io, inb: &mut [u8], c: Conn, need: usize, deadline: u64) -> Conn {
+    let m: usize = inb.len();
+    if need > m {
+        return Conn { p: c.p, start: c.start, end: c.end, event: E_BUFFER, len: c.len, code: c.code };
+    }
+    if c.end - c.start >= need {
+        return Conn { p: c.p, start: c.start, end: c.end, event: 0, len: c.len, code: c.code };
+    }
+    match io {
+        Io::Gone => {
+            return Conn { p: c.p, start: c.start, end: c.end, event: E_GONE, len: c.len, code: c.code };
+        }
+        Io::Tcp(_) => {
+            return fill_stream(&io, &mut inb, c, need, deadline);
+        }
+        Io::Tls(_) => {
+            return fill_stream(&io, &mut inb, c, need, deadline);
+        }
+    }
+}
+
+/// `fill` over a live stream, for a window shorter than `need <= inb.len()`.
+fn fill_stream(io: &Io, inb: &mut [u8], c: Conn, need: usize, deadline: u64) -> Conn
+    uses net, time
+    requires c.start <= c.end && c.end <= inb.len() && need <= inb.len()
+    ensures inb.len() == old(inb).len()
+    ensures result.start <= result.end && result.end <= inb.len() && result.p == c.p
+    ensures result.len == c.len && result.code == c.code
+    ensures result.event == 0 ==> result.end - result.start >= need
+    ensures result.event == 0 || result.event == E_TIMEOUT || result.event == E_EOF
+        || result.event == E_IO || result.event == E_GONE || result.event == E_BUFFER
+{
+    let m: usize = inb.len();
+    let mut start: usize = c.start;
+    let mut end: usize = c.end;
+    if m - start < need {
+        let moved: Conn = compact(c, &mut inb);
+        start = moved.start;
+        end = moved.end;
+    }
+    while end - start < need
+        invariant start <= end && end <= m && m == inb.len() && need <= m - start
+        decreases m - end
+    {
+        let r: i64 = io_read(&io, &mut inb[end..m], deadline);
+        if r < 0 {
+            return Conn { p: c.p, start: start, end: end, event: r, len: c.len, code: c.code };
+        }
+        if r == 0 {
+            return Conn { p: c.p, start: start, end: end, event: E_EOF, len: c.len, code: c.code };
+        }
+        end = end + (r as usize);
+    }
+    Conn { p: c.p, start: start, end: end, event: 0, len: c.len, code: c.code }
+}
+
+/// A masking key: four random bytes for a client, zero for a server (whose frames are
+/// not masked). `ok` is false when the OS refused entropy.
+struct Key {
+    ok: bool,
+    k0: u8,
+    k1: u8,
+    k2: u8,
+    k3: u8,
+}
+
+fn frame_key(server: bool) -> Key
+    uses rand
+{
+    if server {
+        return Key { ok: true, k0: 0, k1: 0, k2: 0, k3: 0 };
+    }
+    let mut key: [u8; 4] = [0u8; 4];
+    let r: i64 = getrandom::fill(&mut key);
+    if r < 0 {
+        return Key { ok: false, k0: 0, k1: 0, k2: 0, k3: 0 };
+    }
+    Key { ok: true, k0: key[0], k1: key[1], k2: key[2], k3: key[3] }
+}
+
+pub fn send_frame(io: &Io, c: Conn, opcode: u8, fin: bool, data: &[u8], s: usize, e: usize, wbuf: &mut [u8], deadline: u64) -> Conn {
+    let k: Key = frame_key(c.p.server);
+    if !k.ok {
+        return Conn { p: c.p, start: c.start, end: c.end, event: E_IO, len: c.len, code: c.code };
+    }
+    let c1: Conn = encode(c, opcode, fin, &data, s, e, k.k0, k.k1, k.k2, k.k3, &mut wbuf);
+    if c1.event <= 0 {
+        return c1;
+    }
+    let n: usize = c1.event as usize;
+    let w: i64 = io_write(&io, &wbuf[0..n], deadline);
+    Conn { p: c1.p, start: c1.start, end: c1.end, event: w, len: c1.len, code: c1.code }
+}
+
+pub fn send_close(io: &Io, c: Conn, code: u16, reason: &[u8], wbuf: &mut [u8], deadline: u64) -> Conn {
+    let k: Key = frame_key(c.p.server);
+    if !k.ok {
+        return Conn { p: c.p, start: c.start, end: c.end, event: E_IO, len: c.len, code: c.code };
+    }
+    let c1: Conn = encode_close(c, code, &reason, k.k0, k.k1, k.k2, k.k3, &mut wbuf);
+    if c1.event <= 0 {
+        return c1;
+    }
+    let n: usize = c1.event as usize;
+    let w: i64 = io_write(&io, &wbuf[0..n], deadline);
+    Conn { p: c1.p, start: c1.start, end: c1.end, event: w, len: c1.len, code: c1.code }
+}
+
+/// One step of `read_event`: one frame, or one `fill`. `event` 0 means keep going
+/// (more bytes arrived, or a fragment was taken); anything else is `read_event`'s
+/// answer.
+fn round(io: &Io, c: Conn, inb: &mut [u8], msg: &mut [u8], ctl: &mut [u8], wbuf: &mut [u8], deadline: u64) -> Conn
+    uses net, time, rand
+    requires conn_ok(c, inb.len() as int)
+    ensures inb.len() == old(inb).len() && msg.len() == old(msg).len()
+    ensures ctl.len() == old(ctl).len() && wbuf.len() == old(wbuf).len()
+    ensures conn_ok(result, inb.len() as int)
+    ensures result.event == 0 || result.event == EV_TEXT || result.event == EV_BINARY
+        || result.event == EV_CLOSE || result.event == EV_PING || result.event == EV_PONG
+        || result.event < 0
+    ensures (result.event == EV_TEXT || result.event == EV_BINARY) ==> result.len <= result.p.max_message
+        && result.len <= msg.len()
+    ensures (result.event == EV_CLOSE || result.event == EV_PING || result.event == EV_PONG)
+        ==> result.len <= 125 && result.len <= ctl.len()
+    ensures result.event == EV_CLOSE ==> result.p.state == CLOSED
+    ensures result.event < 0 ==> result.len == 0 && result.code == 0
+    ensures match io {
+        Io::Gone => c.end - c.start < 2 && inb.len() >= 2 ==> result.event == E_GONE
+            && result.p == c.p && result.start == c.start && result.end == c.end
+            && result.len == 0 && result.code == 0,
+        Io::Tcp(_) => true,
+        Io::Tls(_) => true,
+    }
+{
+    let f: Conn = next_frame(c, &inb, &mut msg, &mut ctl);
+    if f.event == EV_NEED {
+        let g: Conn = fill(&io, &mut inb, f, f.len, deadline);
+        if g.event != 0 {
+            return Conn { p: g.p, start: g.start, end: g.end, event: g.event, len: 0, code: 0 };
+        }
+        return Conn { p: g.p, start: g.start, end: g.end, event: 0, len: 0, code: 0 };
+    }
+    if f.event == EV_FRAGMENT {
+        return Conn { p: f.p, start: f.start, end: f.end, event: 0, len: 0, code: 0 };
+    }
+    if f.event == EV_PING {
+        if f.p.state != OPEN {
+            return f;
+        }
+        let k: Conn = send_frame(&io, f, OP_PONG, true, &ctl, 0, f.len, &mut wbuf, deadline);
+        if k.event < 0 {
+            return Conn { p: k.p, start: f.start, end: f.end, event: k.event, len: 0, code: 0 };
+        }
+        return Conn { p: k.p, start: f.start, end: f.end, event: EV_PING, len: f.len, code: 0 };
+    }
+    if f.event == EV_CLOSE {
+        if f.p.state != CLOSE_RECEIVED {
+            return f;
+        }
+        let k: Conn = send_frame(&io, f, OP_CLOSE, true, &ctl, 0, f.len, &mut wbuf, deadline);
+        if k.event < 0 {
+            return Conn { p: k.p, start: f.start, end: f.end, event: k.event, len: 0, code: 0 };
+        }
+        return Conn { p: k.p, start: f.start, end: f.end, event: EV_CLOSE, len: f.len, code: f.code };
+    }
+    f
+}
+
+pub fn read_event(io: &Io, c: Conn, inb: &mut [u8], msg: &mut [u8], ctl: &mut [u8], wbuf: &mut [u8], deadline: u64) -> Conn {
+    let first: Conn = round(&io, c, &mut inb, &mut msg, &mut ctl, &mut wbuf, deadline);
+    if first.event != 0 {
+        return first;
+    }
+    let mut cur: Conn = first;
+    let mut rounds: u64 = 1;
+    while rounds < ROUNDS
+        invariant conn_ok(cur, inb.len() as int)
+        invariant inb.len() == old(inb).len() && msg.len() == old(msg).len()
+        invariant ctl.len() == old(ctl).len() && wbuf.len() == old(wbuf).len()
+        invariant match io {
+            Io::Gone => !(c.end - c.start < 2 && inb.len() >= 2),
+            Io::Tcp(_) => true,
+            Io::Tls(_) => true,
+        }
+        decreases ROUNDS - rounds
+    {
+        rounds = rounds + 1;
+        let r: Conn = round(&io, cur, &mut inb, &mut msg, &mut ctl, &mut wbuf, deadline);
+        if r.event != 0 {
+            return r;
+        }
+        cur = r;
+    }
+    Conn { p: cur.p, start: cur.start, end: cur.end, event: E_STALL, len: 0, code: 0 }
+}
+
+pub fn close_handshake(io: &Io, c: Conn, code: u16, reason: &[u8], inb: &mut [u8], msg: &mut [u8], ctl: &mut [u8], wbuf: &mut [u8], deadline: u64) -> Conn {
+    let mut cur: Conn = c;
+    if c.p.state == OPEN || c.p.state == CLOSE_RECEIVED {
+        let k: Conn = send_close(&io, c, code, &reason, &mut wbuf, deadline);
+        if k.event < 0 {
+            return Conn { p: k.p, start: k.start, end: k.end, event: k.event, len: 0, code: 0 };
+        }
+        cur = k;
+    }
+    if cur.p.state == CLOSED {
+        return Conn { p: cur.p, start: cur.start, end: cur.end, event: EV_CLOSE, len: 0, code: 0 };
+    }
+    if cur.p.state != CLOSE_SENT {
+        return Conn { p: cur.p, start: cur.start, end: cur.end, event: E_STALL, len: 0, code: 0 };
+    }
+    let mut rounds: u64 = 0;
+    while rounds < ROUNDS
+        invariant conn_ok(cur, inb.len() as int) && cur.p.state == CLOSE_SENT
+        invariant inb.len() == old(inb).len() && msg.len() == old(msg).len()
+        invariant ctl.len() == old(ctl).len() && wbuf.len() == old(wbuf).len()
+        decreases ROUNDS - rounds
+    {
+        rounds = rounds + 1;
+        let f: Conn = next_frame(cur, &inb, &mut msg, &mut ctl);
+        if f.event == EV_NEED {
+            let g: Conn = fill(&io, &mut inb, f, f.len, deadline);
+            if g.event != 0 {
+                return Conn { p: g.p, start: g.start, end: g.end, event: g.event, len: 0, code: 0 };
+            }
+            cur = g;
+        } else if f.event < 0 || f.event == EV_CLOSE {
+            return f;
+        } else {
+            cur = f;
+        }
+    }
+    Conn { p: cur.p, start: cur.start, end: cur.end, event: E_STALL, len: 0, code: 0 }
+}
+
+pub fn server_accept(io: &Io, data: &[u8], head: &[usize], fields: &[usize], count: usize, strict: bool, wbuf: &mut [u8], deadline: u64) -> i64 {
+    if wbuf.len() < 256 {
+        return E_BUFFER;
+    }
+    let mut key: [usize; 2] = [0usize; 2];
+    let v: i64 = check_request(&data, &head, &fields, count, strict, &mut key);
+    if v == HS_OK {
+        let ks: usize = key[0];
+        let ke: usize = key[1];
+        let n: i64 = write_accept(&mut wbuf, &data, ks, ke);
+        if n < 0 {
+            return E_BUFFER;
+        }
+        let w: i64 = io_write(&io, &wbuf[0..(n as usize)], deadline);
+        if w < 0 {
+            return w;
+        }
+        return HS_OK;
+    }
+    let r: i64 = write_refusal(&mut wbuf, v);
+    if r < 0 {
+        return E_BUFFER;
+    }
+    let w: i64 = io_write(&io, &wbuf[0..(r as usize)], deadline);
+    if w < 0 {
+        return w;
+    }
+    v
+}
+
+/// What `read_head` read: `status` is the head length (positive), `E_HEAD`, or an I/O
+/// error; `got` is the number of bytes received into `inb`.
+struct Got {
+    status: i64,
+    got: usize,
+}
+
+/// Read into `inb` until it starts with a complete request head (`request`) or response
+/// head, parsed into `head` and `fields` (at most 64 fields and `inb.len()` bytes).
+fn read_head(io: &Io, inb: &mut [u8], request: bool, head: &mut [usize], fields: &mut [usize], deadline: u64) -> Got
+    uses net, time
+    ensures inb.len() == old(inb).len() && head.len() == old(head).len() && fields.len() == old(fields).len()
+    ensures result.got <= inb.len()
+    ensures result.status > 0 ==> result.status <= result.got && head.len() >= 6
+        && head[5] <= 64 && 4 * head[5] <= fields.len()
+    ensures result.status <= 0 ==> result.status == E_HEAD || result.status == E_EOF
+        || result.status == E_TIMEOUT || result.status == E_IO || result.status == E_GONE
+        || result.status == E_BUFFER
+{
+    let m: usize = inb.len();
+    let max_head: u32 = if m > 4294967295 { 4294967295 } else { m as u32 };
+    let mut got: usize = 0;
+    while got <= m
+        invariant got <= m && m == inb.len()
+        invariant head.len() == old(head).len() && fields.len() == old(fields).len()
+        decreases m - got + 1
+    {
+        let mut r: i64 = 0;
+        if request {
+            r = parse_request_head(&inb[0..got], max_head, max_head, HEAD_FIELDS, &mut head, &mut fields);
+        } else {
+            r = parse_response_head(&inb[0..got], max_head, max_head, HEAD_FIELDS, &mut head, &mut fields);
+        }
+        if r > 0 {
+            return Got { status: r, got: got };
+        }
+        if r < 0 || got == m {
+            return Got { status: E_HEAD, got: got };
+        }
+        let n: i64 = io_read(&io, &mut inb[got..m], deadline);
+        if n < 0 {
+            return Got { status: n, got: got };
+        }
+        if n == 0 {
+            return Got { status: E_EOF, got: got };
+        }
+        got = got + (n as usize);
+    }
+    Got { status: E_HEAD, got: 0 }
+}
+
+pub fn server_handshake(io: &Io, inb: &mut [u8], wbuf: &mut [u8], strict: bool, max_message: u64, max_frame: u64, deadline: u64) -> Conn {
+    let base: Conn = open(true, max_message, max_frame, 0);
+    if wbuf.len() < 256 {
+        return Conn { p: base.p, start: 0, end: 0, event: E_BUFFER, len: 0, code: 0 };
+    }
+    let mut head: [usize; 6] = [0usize; 6];
+    let mut fields: [usize; 256] = [0usize; 256];
+    let h: Got = read_head(&io, &mut inb, true, &mut head, &mut fields, deadline);
+    if h.status <= 0 {
+        return Conn { p: base.p, start: 0, end: 0, event: h.status, len: 0, code: 0 };
+    }
+    let hl: usize = h.status as usize;
+    let count: usize = head[5];
+    let v: i64 = server_accept(&io, &inb[0..hl], &head, &fields, count, strict, &mut wbuf, deadline);
+    if v != HS_OK {
+        return Conn { p: base.p, start: 0, end: 0, event: v, len: 0, code: 0 };
+    }
+    let rest: Conn = Conn { p: base.p, start: hl, end: h.got, event: 0, len: 0, code: 0 };
+    compact(rest, &mut inb)
+}
+
+pub fn client_handshake(io: &Io, host: &[u8], target: &[u8], inb: &mut [u8], wbuf: &mut [u8], max_message: u64, max_frame: u64, deadline: u64) -> Conn {
+    let base: Conn = open(false, max_message, max_frame, 0);
+    if wbuf.len() < 256 {
+        return Conn { p: base.p, start: 0, end: 0, event: E_BUFFER, len: 0, code: 0 };
+    }
+    let mut key: [u8; 24] = [0u8; 24];
+    let kr: i64 = new_key(&mut key);
+    if kr != 24 {
+        return Conn { p: base.p, start: 0, end: 0, event: E_IO, len: 0, code: 0 };
+    }
+    let p: i64 = write_request_head(&mut wbuf, &host, &target, &key);
+    if p < 0 {
+        return Conn { p: base.p, start: 0, end: 0, event: p, len: 0, code: 0 };
+    }
+    let q: i64 = finish_head(&mut wbuf, p as usize);
+    if q < 0 {
+        return Conn { p: base.p, start: 0, end: 0, event: q, len: 0, code: 0 };
+    }
+    let w: i64 = io_write(&io, &wbuf[0..(q as usize)], deadline);
+    if w < 0 {
+        return Conn { p: base.p, start: 0, end: 0, event: w, len: 0, code: 0 };
+    }
+    let mut head: [usize; 6] = [0usize; 6];
+    let mut fields: [usize; 256] = [0usize; 256];
+    let h: Got = read_head(&io, &mut inb, false, &mut head, &mut fields, deadline);
+    if h.status <= 0 {
+        return Conn { p: base.p, start: 0, end: 0, event: h.status, len: 0, code: 0 };
+    }
+    let hl: usize = h.status as usize;
+    let count: usize = head[5];
+    let v: i64 = check_response(&inb[0..hl], &head, &fields, count, &key);
+    if v != C_OK {
+        return Conn { p: base.p, start: 0, end: 0, event: v, len: 0, code: 0 };
+    }
+    let rest: Conn = Conn { p: base.p, start: hl, end: h.got, event: 0, len: 0, code: 0 };
+    compact(rest, &mut inb)
+}

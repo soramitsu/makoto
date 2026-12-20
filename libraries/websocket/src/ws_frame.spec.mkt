@@ -1,0 +1,342 @@
+// RFC 6455 §5 frames: header parsing and writing, masking, close payloads.
+//
+// Sans-I/O over caller buffers. `parse_header` accepts a header exactly when it
+// satisfies every §5.2 rule a receiver must check with no extension negotiated
+// (`header_ok`), and `write_header` only produces headers that `parse_header`
+// accepts with the same fields. No extension is ever negotiated, so the three
+// reserved bits must be zero (permessage-deflate is refused at the handshake).
+
+use ws_utf8::run;
+use ws_utf8::valid;
+
+/// Continuation frame.
+pub const OP_CONTINUATION: u8 = 0;
+/// Text frame (UTF-8 payload).
+pub const OP_TEXT: u8 = 1;
+/// Binary frame.
+pub const OP_BINARY: u8 = 2;
+/// Close control frame.
+pub const OP_CLOSE: u8 = 8;
+/// Ping control frame.
+pub const OP_PING: u8 = 9;
+/// Pong control frame.
+pub const OP_PONG: u8 = 10;
+
+/// The longest header: 2 bytes, an 8-byte length and a 4-byte masking key.
+pub const MAX_HEADER: usize = 14;
+/// The longest control-frame payload (§5.5).
+pub const MAX_CONTROL: usize = 125;
+
+/// More bytes are needed before the header can be judged.
+pub const NEED_MORE: i64 = 0;
+/// RSV1, RSV2 or RSV3 is set and no extension was negotiated (§5.2). Close 1002.
+pub const E_RESERVED_BITS: i64 = -1;
+/// A reserved opcode, 3..=7 or 11..=15 (§5.2). Close 1002.
+pub const E_OPCODE: i64 = -2;
+/// A server received an unmasked frame (§5.1). Close 1002.
+pub const E_UNMASKED: i64 = -3;
+/// A client received a masked frame (§5.1). Close 1002.
+pub const E_MASKED: i64 = -4;
+/// A control frame without FIN (§5.5). Close 1002.
+pub const E_CONTROL_FRAGMENTED: i64 = -5;
+/// A control frame payload longer than 125 bytes (§5.5). Close 1002.
+pub const E_CONTROL_TOO_LONG: i64 = -6;
+/// A 16-bit or 64-bit length that fits a shorter form (§5.2: "the minimal number of
+/// bytes MUST be used"). Close 1002.
+pub const E_LENGTH_NOT_MINIMAL: i64 = -7;
+/// A 64-bit length with the most significant bit set (§5.2). Close 1002.
+pub const E_LENGTH_TOO_HIGH: i64 = -8;
+/// A payload length above the receiver's frame limit. Close 1009.
+pub const E_FRAME_TOO_LARGE: i64 = -9;
+
+/// The low seven bits of a byte.
+pub spec fn low7(b: int) -> int {
+    if b >= 128 { b - 128 } else { b }
+}
+
+/// Opcodes RFC 6455 defines.
+pub spec fn known_opcode(op: int) -> bool {
+    (0 <= op && op <= 2) || (8 <= op && op <= 10)
+}
+
+/// The rules on the first two header bytes `b0` (FIN, RSV1-3, opcode) and `b1` (MASK,
+/// 7-bit length): reserved bits clear (§5.2), a defined opcode (§5.2), the mask bit set
+/// exactly when the receiver is a server (§5.1), and control frames final with at most
+/// 125 bytes (§5.5).
+pub spec fn first_ok(b0: int, b1: int, server: bool) -> bool {
+    low7(b0) < 16 && known_opcode(low7(b0)) && (b1 >= 128) == server
+        && (low7(b0) >= 8 ==> b0 >= 128 && low7(b1) <= 125)
+}
+
+/// Bytes of extended length announced by the second header byte.
+pub spec fn ext_bytes(b1: int) -> int {
+    if low7(b1) == 126 { 2 } else if low7(b1) == 127 { 8 } else { 0 }
+}
+
+/// Header length announced by the second header byte.
+pub spec fn header_len(b1: int) -> int {
+    2 + ext_bytes(b1) + (if b1 >= 128 { 4 } else { 0 })
+}
+
+/// The 16-bit extended length, big-endian in bytes 2..4.
+pub spec fn be16(d: Seq<u8>) -> int {
+    if d.len() < 4 { 0 } else { d[2] * 256 + d[3] }
+}
+
+/// The 64-bit extended length, big-endian in bytes 2..10.
+pub spec fn be64(d: Seq<u8>) -> int {
+    if d.len() < 10 {
+        0
+    } else {
+        d[2] * 72057594037927936 + d[3] * 281474976710656 + d[4] * 1099511627776
+            + d[5] * 4294967296 + d[6] * 16777216 + d[7] * 65536 + d[8] * 256 + d[9]
+    }
+}
+
+/// The payload length a header announces.
+pub spec fn payload_len(d: Seq<u8>) -> int {
+    if d.len() < 2 {
+        0
+    } else if low7(d[1] as int) < 126 {
+        low7(d[1] as int)
+    } else if low7(d[1] as int) == 126 {
+        be16(d)
+    } else {
+        be64(d)
+    }
+}
+
+/// Minimal length encoding and a clear most significant bit in the 64-bit form (§5.2).
+pub spec fn length_ok(d: Seq<u8>) -> bool {
+    d.len() >= 2 && (low7(d[1] as int) == 126 ==> be16(d) >= 126)
+        && (low7(d[1] as int) == 127 ==> d.len() >= 10 && d[2] < 128 && be64(d) >= 65536)
+}
+
+/// Every rule RFC 6455 §5 puts on a received frame header when no extension is
+/// negotiated, for a receiver that is a server (`server`: frames must be masked) or a
+/// client (frames must not be masked), with a payload limit `max`.
+pub spec fn header_ok(d: Seq<u8>, server: bool, max: int) -> bool {
+    d.len() >= 2 && first_ok(d[0] as int, d[1] as int, server) && d.len() >= header_len(d[1] as int)
+        && length_ok(d) && payload_len(d) <= max
+}
+
+/// A decoded frame header. `status` is the header length when positive, `NEED_MORE`,
+/// or one of the `E_` codes. `k0..k3` is the masking key (zero when unmasked).
+#[derive(Copy)]
+pub struct Head {
+    pub status: i64,
+    pub fin: bool,
+    pub opcode: u8,
+    pub masked: bool,
+    pub len: u64,
+    pub k0: u8,
+    pub k1: u8,
+    pub k2: u8,
+    pub k3: u8,
+}
+
+/// Decode the frame header at the start of `data` for a server (`server`) or client
+/// receiver with frame limit `max_frame`. Accepts exactly the headers `header_ok`
+/// describes; refuses as soon as the bytes present violate a rule; asks for more bytes
+/// only while fewer than the announced header length (at most 14) are present.
+pub fn parse_header(data: &[u8], server: bool, max_frame: u64) -> Head
+    ensures (result.status > 0) == header_ok(data@, server, max_frame as int)
+    ensures result.status > 0 ==> result.status == header_len(data[1] as int)
+    ensures result.status > 0 ==> result.len == payload_len(data@)
+    ensures result.status > 0 ==> result.opcode == low7(data[0] as int)
+        && result.fin == (data[0] >= 128) && result.masked == server
+    ensures result.status > 0 && server ==> result.k0 == data[result.status - 4]
+        && result.k1 == data[result.status - 3] && result.k2 == data[result.status - 2]
+        && result.k3 == data[result.status - 1]
+    ensures result.status == NEED_MORE ==> data.len() < 14
+    ensures result.status <= 14 && result.status >= E_FRAME_TOO_LARGE
+    ensures result.status == E_FRAME_TOO_LARGE ==> data.len() >= 2
+        && first_ok(data[0] as int, data[1] as int, server) && length_ok(data@)
+        && payload_len(data@) > max_frame;
+
+example parse_header([0x81, 0x05, 0x48, 0x65, 0x6c, 0x6c, 0x6f], false, 125) == Head {
+    status: 2, fin: true, opcode: 1, masked: false, len: 5, k0: 0, k1: 0, k2: 0, k3: 0,
+};
+example parse_header([0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58], true, 125) == Head {
+    status: 6, fin: true, opcode: 1, masked: true, len: 5, k0: 0x37, k1: 0xfa, k2: 0x21, k3: 0x3d,
+};
+example parse_header([0x82, 0x7e, 0x01, 0x00], false, 65536) == Head {
+    status: 4, fin: true, opcode: 2, masked: false, len: 256, k0: 0, k1: 0, k2: 0, k3: 0,
+};
+example parse_header([0x82, 0x7f, 0, 0, 0, 0, 0, 1, 0, 0], false, 65536) == Head {
+    status: 10, fin: true, opcode: 2, masked: false, len: 65536, k0: 0, k1: 0, k2: 0, k3: 0,
+};
+example parse_header([0x81, 0x05], true, 125) != Head {
+    status: 2, fin: true, opcode: 1, masked: false, len: 5, k0: 0, k1: 0, k2: 0, k3: 0,
+};
+example parse_header([0x81], true, 125) == Head {
+    status: NEED_MORE, fin: false, opcode: 0, masked: false, len: 0, k0: 0, k1: 0, k2: 0, k3: 0,
+};
+example parse_header([0x81, 0x85, 0x37, 0xfa, 0x21], true, 125) == Head {
+    status: NEED_MORE, fin: false, opcode: 0, masked: false, len: 0, k0: 0, k1: 0, k2: 0, k3: 0,
+};
+example parse_header([0xc1, 0x80, 0, 0, 0, 0], true, 125) == Head {
+    status: E_RESERVED_BITS, fin: false, opcode: 0, masked: false, len: 0, k0: 0, k1: 0, k2: 0, k3: 0,
+};
+example parse_header([0x83, 0x80, 0, 0, 0, 0], true, 125) == Head {
+    status: E_OPCODE, fin: false, opcode: 0, masked: false, len: 0, k0: 0, k1: 0, k2: 0, k3: 0,
+};
+example parse_header([0x81, 0x05, 0x48, 0x65, 0x6c, 0x6c, 0x6f], true, 125) == Head {
+    status: E_UNMASKED, fin: false, opcode: 0, masked: false, len: 0, k0: 0, k1: 0, k2: 0, k3: 0,
+};
+example parse_header([0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58], false, 125) == Head {
+    status: E_MASKED, fin: false, opcode: 0, masked: false, len: 0, k0: 0, k1: 0, k2: 0, k3: 0,
+};
+example parse_header([0x09, 0x80, 0, 0, 0, 0], true, 125) == Head {
+    status: E_CONTROL_FRAGMENTED, fin: false, opcode: 0, masked: false, len: 0, k0: 0, k1: 0, k2: 0, k3: 0,
+};
+example parse_header([0x89, 0xfe, 0, 126, 0, 0, 0, 0], true, 1000) == Head {
+    status: E_CONTROL_TOO_LONG, fin: false, opcode: 0, masked: false, len: 0, k0: 0, k1: 0, k2: 0, k3: 0,
+};
+example parse_header([0x82, 0x7e, 0x00, 0x7d], false, 1000) == Head {
+    status: E_LENGTH_NOT_MINIMAL, fin: false, opcode: 0, masked: false, len: 0, k0: 0, k1: 0, k2: 0, k3: 0,
+};
+example parse_header([0x82, 0x7f, 0, 0, 0, 0, 0, 0, 0xff, 0xff], false, 1000000) == Head {
+    status: E_LENGTH_NOT_MINIMAL, fin: false, opcode: 0, masked: false, len: 0, k0: 0, k1: 0, k2: 0, k3: 0,
+};
+example parse_header([0x82, 0x7f, 0x80, 0, 0, 0, 0, 0, 0, 0], false, 18446744073709551615) == Head {
+    status: E_LENGTH_TOO_HIGH, fin: false, opcode: 0, masked: false, len: 0, k0: 0, k1: 0, k2: 0, k3: 0,
+};
+example parse_header([0x82, 0x7f, 0, 0, 0, 0, 0, 1, 0, 1], false, 65536) == Head {
+    status: E_FRAME_TOO_LARGE, fin: false, opcode: 0, masked: false, len: 0, k0: 0, k1: 0, k2: 0, k3: 0,
+};
+
+/// Write a frame header into `out[0..result)` with the minimal length form. Returns 0,
+/// writing nothing, when the opcode is not defined, a control frame is fragmented or
+/// longer than 125 bytes, the length needs the most significant bit, or `out` is too
+/// short. A positive result is a header `parse_header` accepts with these fields.
+pub fn write_header(out: &mut [u8], fin: bool, opcode: u8, len: u64, masked: bool, k0: u8, k1: u8, k2: u8, k3: u8) -> usize
+    ensures out.len() == old(out).len()
+    ensures result <= 14
+    ensures result > 0 ==> result == (if masked { 6 } else { 2 })
+        + (if len < 126 { 0 } else if len < 65536 { 2 } else { 8 })
+    ensures result > 0 ==> result <= out.len() && header_len(out[1] as int) == result
+    ensures result > 0 ==> header_ok(out@, masked, len as int)
+    ensures result > 0 ==> payload_len(out@) == len
+    ensures result > 0 ==> low7(out[0] as int) == opcode && (out[0] >= 128) == fin
+    ensures result > 0 && masked ==> out[result - 4] == k0 && out[result - 3] == k1
+        && out[result - 2] == k2 && out[result - 1] == k3
+    ensures result == 0 ==> forall |i in 0..out.len()| out[i] == old(out)[i]
+    ensures known_opcode(opcode as int) && (opcode >= 8 ==> fin && len <= 125)
+        && len < 9223372036854775808 && out.len() >= 14 ==> result > 0;
+
+example write_header([0, 0, 0] => [0x89, 0x00, 0], true, 9, 0, false, 0, 0, 0, 0) == 2;
+example write_header([0, 0, 0, 0, 0, 0] => [0x8a, 0x85, 1, 2, 3, 4], true, 10, 5, true, 1, 2, 3, 4) == 6;
+example write_header([0, 0] => [0, 0], true, 3, 0, false, 0, 0, 0, 0) == 0;
+example write_header([0, 0, 0] => [0x89, 0x00, 0], true, 9, 0, false, 0, 0, 0, 0) != 3;
+
+/// Byte `n` of the masking key stream `k0 k1 k2 k3 k0 k1 …` (key[n mod 4]).
+pub spec fn key_byte(k0: u8, k1: u8, k2: u8, k3: u8, n: int) -> u8
+    requires n >= 0
+    decreases n
+{
+    if n <= 0 {
+        k0
+    } else if n == 1 {
+        k1
+    } else if n == 2 {
+        k2
+    } else if n == 3 {
+        k3
+    } else {
+        key_byte(k0, k1, k2, k3, n - 4)
+    }
+}
+
+/// `out[at + i] = src[from + i] XOR key_byte(i)` for `i < len` (§5.3), leaving the rest
+/// of `out` unchanged. Masking and unmasking are the same operation.
+pub fn mask_copy(src: &[u8], from: usize, len: usize, out: &mut [u8], at: usize, k0: u8, k1: u8, k2: u8, k3: u8)
+    requires from <= src.len() && len <= src.len() - from
+    requires at <= out.len() && len <= out.len() - at
+    ensures out.len() == old(out).len()
+    ensures forall |i in 0..len| out[at + i] == (src[from + i] ^ key_byte(k0, k1, k2, k3, i))
+    ensures forall |i in 0..at| out[i] == old(out)[i]
+    ensures forall |i in at + len..out.len()| out[i] == old(out)[i];
+
+example mask_copy(b"Hello", 0, 5, [0, 0, 0, 0, 0, 9] => [0x7f, 0x9f, 0x4d, 0x51, 0x58, 9], 0, 0x37, 0xfa, 0x21, 0x3d);
+example mask_copy(b"Hello", 0, 5, [0, 0, 0, 0, 0, 9] => [0x7f, 0x9f, 0x4d, 0x51, 0x58, 0], 0, 0x37, 0xfa, 0x21, 0x3d) != ();
+
+/// Masking is an involution: masking `src` into `tmp` and `tmp` into `out` with the same
+/// key gives `src` back, byte for byte.
+pub fn mask_round_trip(src: &[u8], tmp: &mut [u8], out: &mut [u8], k0: u8, k1: u8, k2: u8, k3: u8)
+    requires tmp.len() == src.len() && out.len() == src.len()
+    ensures tmp.len() == src.len() && out.len() == src.len()
+    ensures forall |i in 0..src.len()| out[i] == src[i];
+
+example mask_round_trip(b"Hello", [0, 0, 0, 0, 0] => [0x7f, 0x9f, 0x4d, 0x51, 0x58], [0, 0, 0, 0, 0] => [0x48, 0x65, 0x6c, 0x6c, 0x6f], 0x37, 0xfa, 0x21, 0x3d);
+example mask_round_trip(b"Hello", [0, 0, 0, 0, 0] => [0x7f, 0x9f, 0x4d, 0x51, 0x58], [0, 0, 0, 0, 0] => [0x48, 0x65, 0x6c, 0x6c, 0], 0x37, 0xfa, 0x21, 0x3d) != ();
+
+/// Close codes actix-http 3.18.12 accepts in a received close frame
+/// (`Parser::try_parse_close_payload`): 1000..=1003, 1007..=1014, 3000..=4999.
+pub const CODES_ACTIX: u8 = 1;
+/// Close codes tungstenite 0.26 accepts (`CloseCode::is_allowed`): 1000..=1003,
+/// 1007..=1013, 3000..=4999.
+pub const CODES_TUNGSTENITE: u8 = 2;
+
+/// The closed set of close codes a peer may send, per profile (RFC 6455 §7.4).
+pub spec fn code_allowed(code: int, profile: u8) -> bool {
+    (1000 <= code && code <= 1003) || (1007 <= code && code <= 1013)
+        || (code == 1014 && profile == CODES_ACTIX) || (3000 <= code && code <= 4999)
+}
+
+/// Whether a received close code is in the profile's set.
+pub fn close_code_ok(code: u16, profile: u8) -> bool
+    ensures result == code_allowed(code as int, profile);
+
+example close_code_ok(1000, CODES_ACTIX) == true;
+example close_code_ok(1014, CODES_ACTIX) == true;
+example close_code_ok(1014, CODES_TUNGSTENITE) == false;
+example close_code_ok(1005, CODES_ACTIX) != true;
+
+/// A close payload was one byte long (§5.5.1). Close 1002.
+pub const E_CLOSE_SHORT: i64 = -20;
+/// A close code outside the profile's set (§7.4). Close 1002.
+pub const E_CLOSE_CODE: i64 = -21;
+/// A close reason that is not valid UTF-8 (§5.5.1, §8.1). Close 1007.
+pub const E_CLOSE_UTF8: i64 = -22;
+
+/// Judge the close payload `d[s..e)`: 0 for an empty payload (no status code), the
+/// status code for a valid one, or an `E_CLOSE_` code.
+pub fn parse_close(d: &[u8], s: usize, e: usize, profile: u8) -> i64
+    requires s <= e && e <= d.len()
+    ensures (result == 0) == (e == s)
+    ensures result > 0 ==> e - s >= 2 && result == d[s] * 256 + d[s + 1]
+        && code_allowed(result as int, profile) && run(d@, (s + 2) as int, e as int, 0) == 0
+    ensures (result == E_CLOSE_SHORT) == (e - s == 1)
+    ensures result >= 0 || result == E_CLOSE_SHORT || result == E_CLOSE_CODE || result == E_CLOSE_UTF8;
+
+example parse_close([0x03, 0xe8, 0x62, 0x79, 0x65], 0, 5, CODES_ACTIX) == 1000;
+example parse_close([0x03, 0xed], 0, 2, CODES_ACTIX) == E_CLOSE_CODE;
+example parse_close([0x03, 0xe8, 0xff], 0, 3, CODES_ACTIX) == E_CLOSE_UTF8;
+example parse_close([0x03], 0, 1, CODES_ACTIX) != 0;
+
+/// Write the close payload `code` + `reason` into `out[0..result)`. Returns 0 when the
+/// code is not one an endpoint may send (1000..=1003, 1007..=1014, 3000..=4999), the
+/// reason is not valid UTF-8, the payload would exceed 125 bytes, or `out` is too short.
+pub fn write_close(out: &mut [u8], code: u16, reason: &[u8]) -> usize
+    ensures out.len() == old(out).len()
+    ensures result > 0 ==> result == reason.len() + 2 && result <= 125 && result <= out.len()
+        && out[0] * 256 + out[1] == code && code_allowed(code as int, CODES_ACTIX)
+        && forall |i in 0..reason.len()| out[i + 2] == reason[i]
+    ensures result == 0 ==> forall |i in 0..out.len()| out[i] == old(out)[i];
+
+example write_close([0, 0, 0, 0] => [0x03, 0xf0, 0x6f, 0x6b], 1008, b"ok") == 4;
+example write_close([0, 0, 0, 0] => [0, 0, 0, 0], 1005, b"ok") == 0;
+example write_close([0, 0, 0, 0] => [0x03, 0xf0, 0x6f, 0x6b], 1008, b"ok") != 3;
+
+/// The longest prefix of `reason[0..n)` that is at most `limit` bytes and ends on a
+/// UTF-8 character boundary, as actix-ws truncates close reasons to 123 bytes
+/// (`str::is_char_boundary`: a boundary is the end, or a byte that is not 0x80..=0xBF).
+pub fn char_boundary_prefix(reason: &[u8], limit: usize) -> usize
+    ensures result <= limit && result <= reason.len()
+    ensures result > 0 && result < reason.len() ==> reason[result] < 128 || reason[result] >= 192
+    ensures reason.len() <= limit ==> result == reason.len();
+
+example char_boundary_prefix(b"ab\xc3\xa9", 3) == 2;
+example char_boundary_prefix(b"abc", 3) == 3;
+example char_boundary_prefix(b"ab\xc3\xa9", 3) != 3;

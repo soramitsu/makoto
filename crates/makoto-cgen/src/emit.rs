@@ -24,6 +24,23 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 pub(crate) const INLINE_ALWAYS: &str = "static inline __attribute__((always_inline)) ";
+/// [0.2] The storage of a `#[clear_registers]` function (D-212): never inlined, so it keeps
+/// its own returns; no tail calls, so every exit is a return of its own (a tail call would
+/// clear before the callee runs and let the callee return to the caller uncleared); and each
+/// return clears every caller-saved register that does not carry the result (clang's
+/// `zero_call_used_regs("all")`, general and vector registers).
+pub(crate) const CLEAR_REGISTERS: &str =
+    "static __attribute__((noinline, disable_tail_calls, zero_call_used_regs(\"all\"))) ";
+/// [0.2] Emitted after the other preludes by a unit with a `#[clear_registers]` function. A C
+/// compiler other than clang, one without either attribute, or a target other than x86-64 and
+/// AArch64 (where clang accepts the attribute and may clear nothing, as it does for 32-bit
+/// ARM) stops the build instead of dropping the clearing silently.
+pub(crate) const CLEAR_REGISTERS_GUARD: &str = r##"#if !defined(__clang__) || !defined(__has_attribute) || !(defined(__x86_64__) || defined(__aarch64__))
+#error "#[clear_registers] needs clang on an x86-64 or AArch64 target"
+#elif !__has_attribute(zero_call_used_regs) || !__has_attribute(disable_tail_calls)
+#error "#[clear_registers] needs a clang with zero_call_used_regs and disable_tail_calls"
+#endif
+"##;
 pub(crate) const MAIN_WITH_ARGS: &str = "int main(int argc, char **argv)";
 
 pub(crate) const LOCAL_DECLARATIONS: &str = r#"#if defined(__clang__) || defined(__GNUC__)
@@ -323,11 +340,12 @@ pub(super) fn translation_unit_inner(
         let id = FnId(index as u32);
         let inferred = counted.as_ref().and_then(|plans| plans[index]);
         let inline = mode == Mode::Release
+            && !func.clear_registers
             && (func.inline_always
                 || inferred.is_some_and(|hint| hint.inline)
                 || accumulators.as_ref().is_some_and(|plans| plans[index]));
         let name = route.map_or_else(|| format!("mk_fn{index}"), |r: Path| r.name(id));
-        let ordinary = signature(&mut layout, func, &name, 0, route, inline)?;
+        let ordinary = signature(&mut layout, func, &name, 0, route, inline, func.clear_registers)?;
         writeln!(declarations, "{ordinary};").expect("String write");
         let count = reuse.slots(index).len();
         let projected = route.is_none() && projections.body(id);
@@ -335,7 +353,7 @@ pub(super) fn translation_unit_inner(
             code.begin(&ordinary);
         } else {
             let body_name = if projected { format!("mk_project_fn{index}") } else { format!("mk_reuse_fn{index}") };
-            let implementation = signature(&mut layout, func, &body_name, count, None, inline || projected)?;
+            let implementation = signature(&mut layout, func, &body_name, count, None, inline || projected, false)?;
             writeln!(declarations, "{implementation};").expect("String write");
             code.begin(&ordinary);
             let mut args: Vec<_> = func
@@ -692,6 +710,9 @@ pub(super) fn translation_unit_inner(
     if layout.atomics || inputs.is_some() || test_process {
         algorithms.push_str(crate::tasks::ATOMIC_PRELUDE);
     }
+    if program.fns.iter().any(|f| f.clear_registers && f.body.is_some()) {
+        algorithms.push_str(CLEAR_REGISTERS_GUARD);
+    }
     if needs_checked_fault {
         declarations.push_str(CHECKED_FAULT);
     }
@@ -970,6 +991,7 @@ fn signature(
     caches: usize,
     route: Option<Path>,
     inline: bool,
+    clear_registers: bool,
 ) -> GenResult<String> {
     if matches!(func.ret, Ty::Slice(_)) {
         return Err(unsupported(func.span, "returning a slice"));
@@ -985,7 +1007,9 @@ fn signature(
     } else {
         params.join(", ")
     };
-    let storage = if inline {
+    let storage = if clear_registers {
+        CLEAR_REGISTERS
+    } else if inline {
         INLINE_ALWAYS
     } else {
         "static "

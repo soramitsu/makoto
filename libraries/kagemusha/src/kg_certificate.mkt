@@ -1,0 +1,243 @@
+use kg_bytes::put;
+use kg_bytes::put_byte;
+use kg_bytes::put_le16;
+use kg_bytes::put_le32;
+use kg_bytes::put_le64;
+use kg_bytes::get_le32;
+use kg_bytes::zero_at;
+use kg_bytes::same_at;
+use kg_frame::check_header;
+use kg_frame::SCHEMA_CERTIFICATE;
+use kg_frame::SCHEMA_CERTIFICATE_SET;
+use kg_keys::signature_canonical;
+use kg_keys::public_key_canonical;
+
+pub fn role_valid(tag: u64) -> bool {
+    tag == 1 || tag == 3 || tag == 4 || tag == 5
+}
+
+pub fn transcript(scheme_id: &[u8; 32], role: u32, key: &[u8; 65], serial: u64, out: &mut [u8]) -> Option<usize> {
+    if out.len() < 108 {
+        return None;
+    }
+    let ok: bool = role_valid(role as u64);
+    if !ok {
+        return None;
+    }
+    let a: Option<usize> = put(&mut out, 2, &scheme_id);
+    let b: Option<usize> = put(&mut out, 35, &key);
+    let c: Option<usize> = put_le64(&mut out, 100, serial);
+    let d: Option<usize> = put_le16(&mut out, 0, 1);
+    out[34] = role as u8;
+    Some(108)
+}
+
+fn prefixes(out: &mut [u8], at: usize)
+    requires at as int + 182 <= out.len() as int
+    ensures out.len() == old(out).len()
+    ensures payload_layout(out@, at as int)
+{
+    out[at] = 116;
+    out[at + 1] = 2;
+    out[at + 4] = 32;
+    out[at + 37] = 4;
+    out[at + 42] = 65;
+    out[at + 108] = 8;
+    out[at + 117] = 64;
+}
+
+pub fn write_payload(scheme_id: &[u8; 32], role: u32, key: &[u8; 65], serial: u64, signature: &[u8; 64],
+    out: &mut [u8]) -> Option<usize> {
+    if out.len() < 222 {
+        return None;
+    }
+    let ok: bool = role_valid(role as u64);
+    if !ok {
+        return None;
+    }
+    let a: Option<usize> = put(&mut out, 45, &scheme_id);
+    let b: Option<usize> = put(&mut out, 83, &key);
+    let c: Option<usize> = put(&mut out, 158, &signature);
+    let d: Option<usize> = put_le64(&mut out, 149, serial);
+    let e: Option<usize> = put_le32(&mut out, 78, role as u64);
+    let f: Option<usize> = put_le16(&mut out, 42, 1);
+    prefixes(&mut out, 40);
+    Some(222)
+}
+
+fn layout_bytes(s: &[u8], at: usize) -> bool
+    requires at as int + 182 <= s.len() as int
+    ensures result == payload_layout(s@, at as int)
+{
+    s[at] == 116 && s[at + 1] == 2 && s[at + 4] == 32 && s[at + 37] == 4 && s[at + 42] == 65
+        && s[at + 108] == 8 && s[at + 117] == 64
+}
+
+pub fn payload_shape(s: &[u8], at: usize) -> bool {
+    if at > s.len() {
+        return false;
+    }
+    if s.len() - at < 182 {
+        return false;
+    }
+    let layout: bool = layout_bytes(&s, at);
+    if !layout {
+        return false;
+    }
+    let tag: u64 = get_le32(&s, at + 38);
+    let role: bool = role_valid(tag);
+    if !role {
+        return false;
+    }
+    signature_canonical(&s, at + 118)
+}
+
+pub fn check_payload(s: &[u8], at: usize) -> u8 {
+    let shape: bool = payload_shape(&s, at);
+    if !shape {
+        return FRAME_NONCANONICAL;
+    }
+    let key: bool = public_key_canonical(&s, at + 43);
+    if !key {
+        return FRAME_NONCANONICAL;
+    }
+    if s[at + 2] != 1 || s[at + 3] != 0 {
+        return FRAME_INVALID;
+    }
+    let zero: bool = zero_at(&s, at + 5, 32);
+    if zero {
+        return FRAME_INVALID;
+    }
+    FRAME_OK
+}
+
+pub fn check_frame(input: &[u8], payload_crc: u64) -> u8 {
+    if input.len() == 0 || input.len() > 512 {
+        return FRAME_BOUND;
+    }
+    if input.len() != 222 {
+        return FRAME_NONCANONICAL;
+    }
+    let schema: [u8; 16] = SCHEMA_CERTIFICATE;
+    let header: bool = check_header(&input, &schema, payload_crc);
+    if !header {
+        return FRAME_NONCANONICAL;
+    }
+    check_payload(&input, 40)
+}
+
+pub fn set_payload_bytes(count: usize) -> usize {
+    if count == 0 {
+        return 9;
+    }
+    10 + 184 * count
+}
+
+fn set_prefix_ok(input: &[u8], count: usize) -> bool
+    requires input.len() >= 50
+{
+    if count == 0 {
+        return input[40] == 8;
+    }
+    if count == 1 {
+        return input[40] == 192 && input[41] == 1;
+    }
+    if count == 2 {
+        return input[40] == 248 && input[41] == 2;
+    }
+    input[40] == 176 && input[41] == 4
+}
+
+pub fn check_set_frame(input: &[u8], payload_crc: u64) -> i8 {
+    if input.len() < 49 || input.len() > 4096 {
+        return -1;
+    }
+    let schema: [u8; 16] = SCHEMA_CERTIFICATE_SET;
+    let header: bool = check_header(&input, &schema, payload_crc);
+    if !header {
+        return -1;
+    }
+    if input.len() == 49 {
+        let empty: bool = input[40] == 8 && zero_at(&input, 41, 8);
+        if empty {
+            return 0;
+        }
+        return -1;
+    }
+    if input.len() < 50 {
+        return -1;
+    }
+    let count_at: usize = 42;
+    let count_lo: u8 = input[count_at];
+    let rest_zero: bool = zero_at(&input, 43, 7);
+    if !rest_zero || count_lo == 0 || count_lo > 3 {
+        return -1;
+    }
+    let count: usize = count_lo as usize;
+    if input.len() != 50 + 184 * count {
+        return -1;
+    }
+    let prefix: bool = set_prefix_ok(&input, count);
+    if !prefix {
+        return -1;
+    }
+    let mut i: usize = 0;
+    while i < count
+        invariant i <= count && count <= 3 && input.len() == 50 + 184 * count
+        decreases count - i
+    {
+        let at: usize = 50 + 184 * i;
+        if input[at] != 182 || input[at + 1] != 1 {
+            return -1;
+        }
+        let ok: u8 = check_payload(&input, at + 2);
+        if ok != FRAME_OK {
+            return -1;
+        }
+        i += 1;
+    }
+    count as i8
+}
+
+pub fn write_single_set_payload(certificate_frame: &[u8], out: &mut [u8]) -> Option<usize> {
+    if out.len() < 234 || certificate_frame.len() != 222 {
+        return None;
+    }
+    let n: usize = 182;
+    for i in 0..n
+        invariant n == 182 && out.len() >= 234 && certificate_frame.len() == 222 && out.len() == old(out).len()
+    {
+        out[52 + i] = certificate_frame[40 + i];
+    }
+    out[40] = 192;
+    out[41] = 1;
+    out[42] = 1;
+    out[43] = 0;
+    out[44] = 0;
+    out[45] = 0;
+    out[46] = 0;
+    out[47] = 0;
+    out[48] = 0;
+    out[49] = 0;
+    out[50] = 182;
+    out[51] = 1;
+    Some(234)
+}
+
+pub fn set_is_single(set_frame: &[u8], certificate_frame: &[u8]) -> bool {
+    if set_frame.len() != 234 || certificate_frame.len() != 222 {
+        return false;
+    }
+    if set_frame[42] != 1 {
+        return false;
+    }
+    let n: usize = 182;
+    for i in 0..n
+        invariant n == 182 && set_frame.len() == 234 && certificate_frame.len() == 222
+    {
+        if set_frame[52 + i] != certificate_frame[40 + i] {
+            return false;
+        }
+    }
+    true
+}

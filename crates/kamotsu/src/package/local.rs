@@ -136,7 +136,7 @@ fn compile(control: &Path, mut graph: graph::Graph, mut measure: Option<&mut Mea
                 link_std(&std_files, &name, &node.edges, &mut closure, &mut carried)?;
             }
             let pkg = if name == root_name && node.manifest.library.is_none() && closure.is_empty() {
-                check_snapshot(&node.directory, node.snapshot.clone(), &[], &BTreeSet::new(), &BTreeSet::new())?
+                check_snapshot(&node.directory, node.snapshot.clone(), &[], &BTreeSet::new(), &BTreeSet::new(), &BTreeSet::new())?
             } else {
                 link(&node.directory, &node.snapshot, &node.manifest, &closure, false)?
             };
@@ -334,7 +334,11 @@ fn link(
     }
     let merged = Snapshot::from_files(sources, own.lock().map(<[u8]>::to_vec))
         .map_err(LoadError::without_map)?;
-    let mut pkg = check_snapshot(root, merged, &linked, std_modules, &legacy_modules)?;
+    // The graph links one `std` (`carried_sources`), which can hold modules that only a
+    // sibling dependency imports; a package is charged only for the `std` functions it
+    // reaches (D-207). `std` itself is charged for all of its own functions.
+    let carried = if compiling_std { &empty } else { std_modules };
+    let mut pkg = check_snapshot(root, merged, &linked, std_modules, &legacy_modules, carried)?;
     // The linked namespace has unique module names. Enforce ownership from
     // the source closure, including impls with no methods or only proof items.
     let owner = |module: &str| libraries.iter().find_map(|(name, lib)| {

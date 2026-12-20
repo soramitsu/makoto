@@ -22,11 +22,16 @@
 #include <ftw.h>
 #include <limits.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <pthread.h>
 #include <signal.h>
+#if defined(__linux__)
+#include <sys/prctl.h>
+#endif
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include <openssl/err.h>
@@ -200,7 +205,7 @@ static void rows_open_paths(void) {
         if (k % 17 == 0 && n > 2 && n <= cap) in.buf[1] = in.copy[GUARD + 1] = 0;
         int64_t rc = mk_os_open(in.buf, cap, n, mode);
         range(rc, 1, INT64_MAX, "os_open");
-        if (n == 0 || n > cap || mode > 5) CHECK_EQ(rc, -EINVAL);
+        if (n == 0 || n > cap || mode > 7) CHECK_EQ(rc, -EINVAL);
         lent_check(&in, 0, 0, "os_open (input)");
         if (rc >= 1) CHECK_EQ(mk_os_close(rc), 0);
         if (n == strlen(path)) unlink(path);
@@ -397,6 +402,239 @@ static void rows_dir_snapshot_temp(void) {
     note("fs rows: os_dir_next, os_file_snapshot, os_tempfile, directory os_sync");
 }
 
+/* --- D-206: os_open modes 6 and 7, os_file_stat, os_harden_process --------------------- */
+
+static uint64_t word_at(const uint8_t *b, int i) {
+    uint64_t w = 0;
+    for (int j = 0; j < 8; ++j) w |= (uint64_t)b[8 * i + j] << (8 * j);
+    return w;
+}
+
+/* os_file_stat of `h` against lstat(path): all eight words, the window and the result. */
+static void stat_matches(int64_t h, const char *path, mode_t type, mode_t bits) {
+    lent out = lent_new(80);
+    int64_t rc = mk_os_file_stat(h, out.buf, 80);
+    range(rc, 64, 64, "os_file_stat");
+    CHECK_EQ(rc, 64);
+    lent_check(&out, 0, 64, "os_file_stat");
+    struct stat st;
+    CHECK(lstat(path, &st) == 0);
+    CHECK_EQ(word_at(out.buf, 0), (uint64_t)st.st_mode);
+    CHECK_EQ(word_at(out.buf, 0) & S_IFMT, (uint64_t)type);
+    CHECK_EQ(word_at(out.buf, 0) & 07777, (uint64_t)bits);
+    CHECK_EQ(word_at(out.buf, 1), (uint64_t)st.st_uid);
+    CHECK_EQ(word_at(out.buf, 2), (uint64_t)st.st_gid);
+    CHECK_EQ(word_at(out.buf, 3), (uint64_t)geteuid());
+    CHECK_EQ(word_at(out.buf, 4), (uint64_t)getegid());
+    CHECK_EQ(word_at(out.buf, 5), (uint64_t)st.st_dev);
+    CHECK_EQ(word_at(out.buf, 6), (uint64_t)st.st_ino);
+    CHECK_EQ(word_at(out.buf, 7), (uint64_t)st.st_nlink);
+    lent_free(&out);
+}
+
+/* Modes 6 and 7 against the system's own whole-path refusal where it has one (macOS
+ * O_NOFOLLOW_ANY): both open, or both refuse. */
+static void same_as_system(const char *path, uint8_t mode, int64_t rc) {
+#ifdef O_NOFOLLOW_ANY
+    int fd = open(path, O_RDONLY | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC | (mode == 7 ? O_DIRECTORY : 0));
+    struct stat st;
+    bool opens = fd >= 0 && fstat(fd, &st) == 0 && (mode == 7 || S_ISREG(st.st_mode));
+    if (fd >= 0) close(fd);
+    if (opens != (rc >= 1)) {
+        fprintf(stderr, "os_open mode %u of %s: %lld, O_NOFOLLOW_ANY %s\n", mode, path, (long long)rc,
+                opens ? "opens" : "refuses");
+        abort();
+    }
+#else
+    (void)path;
+    (void)mode;
+    (void)rc;
+#endif
+}
+
+static int64_t open_checked(const char *path, uint8_t mode) {
+    int64_t rc = open_path(path, mode);
+    range(rc, 1, INT64_MAX, "os_open");
+    if (mode >= 6 && path[0] == '/') same_as_system(path, mode, rc);
+    return rc;
+}
+
+static void rows_additions(void) {
+    char real[PATH_MAX], path[PATH_MAX + 64], sub[PATH_MAX + 64], other[PATH_MAX + 64];
+    CHECK(realpath(dir_path, real) != NULL);
+    /* Files with exactly the modes a service checks. */
+    static const mode_t bits[] = {0600, 0400, 0640};
+    for (int i = 0; i < 3; ++i) {
+        CHECK((size_t)snprintf(path, sizeof path, "%s/add-%o", real, (unsigned)bits[i]) < sizeof path);
+        unlink(path);
+        int fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
+        CHECK(fd >= 0);
+        CHECK(write(fd, "abc", 3) == 3);
+        CHECK(fchmod(fd, bits[i]) == 0);
+        close(fd);
+        int64_t h = open_checked(path, 6);
+        CHECK(h >= 1);
+        stat_matches(h, path, S_IFREG, bits[i]);
+        uint8_t b[4] = {0};
+        CHECK_EQ(mk_os_read(h, b, 4, 0, 4), 3);
+        CHECK(!memcmp(b, "abc", 3));
+        uint8_t snap[64], st[64];
+        CHECK_EQ(mk_os_file_snapshot(h, snap, 64), 64);
+        CHECK_EQ(mk_os_file_stat(h, st, 64), 64);
+        for (int w = 0; w < 3; ++w) CHECK_EQ(word_at(snap, w), word_at(st, 5 + w)); /* dev, ino, links */
+        CHECK_EQ(mk_os_close(h), 0);
+        int64_t owner_only = open_path(path, 4);
+        if (bits[i] & 0077) CHECK_EQ(owner_only, -EACCES);
+        else {
+            CHECK(owner_only >= 1);
+            CHECK_EQ(mk_os_close(owner_only), 0);
+        }
+    }
+    CHECK((size_t)snprintf(path, sizeof path, "%s/add-600", real) < sizeof path);
+    /* A 0700 directory, by mode 7; mode 6 refuses it and mode 7 refuses a file. */
+    CHECK((size_t)snprintf(sub, sizeof sub, "%s/add-dir", real) < sizeof sub);
+    rmdir(sub);
+    CHECK(mkdir(sub, 0700) == 0 && chmod(sub, 0700) == 0);
+    int64_t d = open_checked(sub, 7);
+    CHECK(d >= 1);
+    stat_matches(d, sub, S_IFDIR, 0700);
+    uint8_t name[256];
+    CHECK_EQ(mk_os_dir_next(d, name, sizeof name), 0); /* empty: a real directory handle */
+    CHECK_EQ(mk_os_sync(d), 0);
+    CHECK_EQ(mk_os_close(d), 0);
+    CHECK_EQ(open_checked(sub, 6), -EINVAL);
+    CHECK_EQ(open_checked(path, 7), -ENOTDIR);
+    d = open_checked("/", 7);
+    CHECK(d >= 1);
+    CHECK_EQ(mk_os_close(d), 0);
+    CHECK_EQ(open_checked("/", 6), -EINVAL);
+    /* A link as the last component, to a file and to a directory. */
+    CHECK((size_t)snprintf(other, sizeof other, "%s/add-final-link", real) < sizeof other);
+    unlink(other);
+    CHECK(symlink(path, other) == 0);
+    CHECK_EQ(open_checked(other, 6), -ELOOP);
+    CHECK_EQ(open_checked(other, 7), -ELOOP);
+    unlink(other);
+    CHECK(symlink(sub, other) == 0);
+    CHECK_EQ(open_checked(other, 7), -ELOOP);
+    CHECK_EQ(open_checked(other, 6), -ELOOP);
+    /* A link as a middle component: modes 0 and 2 follow it, 6 and 7 refuse. */
+    char inner[PATH_MAX + 128];
+    CHECK((size_t)snprintf(inner, sizeof inner, "%s/inner", sub) < sizeof inner);
+    int fd = open(inner, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    CHECK(fd >= 0);
+    close(fd);
+    CHECK((size_t)snprintf(inner, sizeof inner, "%s/inner", other) < sizeof inner);
+    int64_t followed = open_path(inner, 0);
+    CHECK(followed >= 1);
+    CHECK_EQ(mk_os_close(followed), 0);
+    CHECK_EQ(open_checked(inner, 6), -ELOOP);
+    unlink(other);
+    CHECK((size_t)snprintf(other, sizeof other, "%s/add-mid-link", real) < sizeof other);
+    unlink(other);
+    CHECK(symlink(real, other) == 0);
+    CHECK((size_t)snprintf(inner, sizeof inner, "%s/add-dir", other) < sizeof inner);
+    followed = open_path(inner, 2);
+    CHECK(followed >= 1);
+    CHECK_EQ(mk_os_close(followed), 0);
+    CHECK_EQ(open_checked(inner, 7), -ELOOP);
+    unlink(other);
+    /* The scratch directory as the system names it, when that path holds a link
+     * (macOS: /var and /tmp are links into /private). */
+    char lexical[sizeof dir_path];
+    size_t m = 0;
+    for (const char *c = dir_path; *c; ++c)
+        if (!(*c == '/' && m && lexical[m - 1] == '/')) lexical[m++] = *c; /* TMPDIR may end in '/' */
+    lexical[m] = 0;
+    CHECK((size_t)snprintf(inner, sizeof inner, "%s/add-600", lexical) < sizeof inner);
+    if (strcmp(real, lexical)) {
+        CHECK_EQ(open_checked(inner, 6), -ELOOP);
+        note("additions: the scratch path holds a link; modes 6 and 7 refuse it");
+    } else {
+        int64_t direct = open_checked(inner, 6);
+        CHECK(direct >= 1);
+        CHECK_EQ(mk_os_close(direct), 0);
+    }
+    if (strcmp(lexical, dir_path)) CHECK_EQ(open_path(dir_path, 7), -EINVAL); /* "//" */
+    /* A FIFO: refused at once, never waited on. */
+    CHECK((size_t)snprintf(other, sizeof other, "%s/add-fifo", real) < sizeof other);
+    unlink(other);
+    CHECK(mkfifo(other, 0600) == 0);
+    CHECK_EQ(open_checked(other, 6), -EINVAL);
+    CHECK_EQ(open_checked(other, 7), -ENOTDIR);
+    CHECK_EQ(open_path(other, 0), -EINVAL); /* unchanged: mode 0 refuses it too */
+    unlink(other);
+    /* Missing components and a file as a middle component. */
+    CHECK((size_t)snprintf(other, sizeof other, "%s/add-missing", real) < sizeof other);
+    CHECK_EQ(open_checked(other, 6), -ENOENT);
+    CHECK((size_t)snprintf(other, sizeof other, "%s/add-missing/x", real) < sizeof other);
+    CHECK_EQ(open_checked(other, 6), -ENOENT);
+    CHECK((size_t)snprintf(other, sizeof other, "%s/x", path) < sizeof other);
+    CHECK_EQ(open_checked(other, 6), -ENOTDIR);
+    /* Only canonical absolute paths. */
+    static const char *const shapes[] = {"%s/./add-600", "%s/../%s/add-600", "%s//add-600", "%s/add-dir/", "%s/add-600/."};
+    const char *base = strrchr(real, '/') + 1;
+    for (size_t i = 0; i < sizeof shapes / sizeof shapes[0]; ++i) {
+        CHECK((size_t)snprintf(other, sizeof other, shapes[i], real, base) < sizeof other);
+        CHECK_EQ(open_path(other, 6), -EINVAL);
+        CHECK_EQ(open_path(other, 7), -EINVAL);
+    }
+    CHECK_EQ(open_path("add-600", 6), -EINVAL);
+    CHECK_EQ(open_path("", 7), -EINVAL);
+    CHECK_EQ(open_path("//", 7), -EINVAL);
+    /* os_file_stat: kinds, windows, forged handles. */
+    int64_t f = open_path(path, 6);
+    CHECK(f >= 1);
+    for (int k = 0; k < 300; ++k) {
+        uint64_t len = pick_len();
+        lent out = lent_new(len);
+        int choice = (int)(rng_next(&seed) % 6);
+        int64_t h = choice == 0 ? forged(f) : choice == 1 ? wrong_kinds[rng_next(&seed) % (uint64_t)wrong_count] : f;
+        int64_t rc = mk_os_file_stat(h, out.buf, len);
+        range(rc, 64, 64, "os_file_stat");
+        bool file_kind = h == f || h == wrong_kinds[2] || h == wrong_kinds[3]; /* file, directory, lock */
+        if (len < 64) CHECK_EQ(rc, -ENOBUFS);
+        else if (!file_kind) CHECK_EQ(rc, -EBADF);
+        else CHECK_EQ(rc, 64);
+        lent_check(&out, 0, rc >= 0 ? 64 : 0, "os_file_stat");
+        lent_free(&out);
+    }
+    CHECK_EQ(mk_os_close(f), 0);
+    CHECK_EQ(mk_os_file_stat(f, name, 64), -EBADF); /* closed */
+    /* Random modes and paths stay within the contract. */
+    for (int k = 0; k < 200; ++k) {
+        const char *p = k % 3 == 0 ? path : k % 3 == 1 ? sub : dir_path;
+        uint8_t mode = (uint8_t)(6 + rng_next(&seed) % 2);
+        int64_t rc = open_checked(p, mode);
+        if (rc >= 1) CHECK_EQ(mk_os_close(rc), 0);
+    }
+    /* Process hardening: the harness process itself. */
+    struct rlimit before, after;
+    CHECK(getrlimit(RLIMIT_CORE, &before) == 0);
+    int64_t hardened = mk_os_harden_process();
+    range(hardened, 0, 0, "os_harden_process");
+    CHECK(getrlimit(RLIMIT_CORE, &after) == 0);
+#if defined(__linux__)
+    CHECK_EQ(hardened, 0);
+    CHECK(after.rlim_cur == 0 && after.rlim_max == 0);
+    CHECK_EQ(prctl(PR_GET_DUMPABLE, 0, 0, 0, 0), 0);
+    CHECK_EQ(mk_os_harden_process(), 0); /* a second call is harmless */
+    note("additions: os_harden_process 0, RLIMIT_CORE 0/0, not dumpable");
+#else
+    CHECK_EQ(hardened, -ENOTSUP);
+    CHECK(after.rlim_cur == before.rlim_cur && after.rlim_max == before.rlim_max); /* nothing changed */
+    note("additions: os_harden_process is -ENOTSUP on this host, nothing changed");
+#endif
+    CHECK((size_t)snprintf(inner, sizeof inner, "%s/inner", sub) < sizeof inner);
+    unlink(inner);
+    rmdir(sub);
+    for (int i = 0; i < 3; ++i) {
+        CHECK((size_t)snprintf(other, sizeof other, "%s/add-%o", real, (unsigned)bits[i]) < sizeof other);
+        unlink(other);
+    }
+    note("fs rows: os_open modes 6 and 7, os_file_stat (D-206)");
+}
+
 /* --- time, rand, console -------------------------------------------------------------- */
 
 static void rows_time_rand_console(void) {
@@ -572,7 +810,382 @@ static void rows_net(void) {
     note("net rows: listen, connect, accept, local_port, send, recv, shutdown, close");
 }
 
+/* The descriptor of a TCP socket with this local and peer port (the test cannot see the
+ * handle table, and each end of a loopback pair has a distinct port pair). */
+static int fd_with_ports(int64_t local, int64_t peer) {
+    for (int fd = 0; fd < 4096; ++fd) {
+        struct sockaddr_storage a, b;
+        socklen_t al = sizeof a, bl = sizeof b;
+        if (getsockname(fd, (struct sockaddr *)&a, &al) != 0 || getpeername(fd, (struct sockaddr *)&b, &bl) != 0) continue;
+        if (a.ss_family != AF_INET || b.ss_family != AF_INET) continue;
+        if (ntohs(((struct sockaddr_in *)&a)->sin_port) == local && ntohs(((struct sockaddr_in *)&b)->sin_port) == peer) return fd;
+    }
+    CHECK(!"no descriptor with these ports");
+    return -1;
+}
+
+static int nodelay_of(int fd) {
+    int value = -1;
+    socklen_t size = sizeof value;
+    CHECK(getsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &value, &size) == 0);
+    return value != 0;
+}
+
+/* D-213: os_tcp_nodelay sets and clears TCP_NODELAY on either end of a stream and nothing
+ * else; the default stays off; listeners, files and closed handles are -EBADF. */
+static void rows_nodelay(void) {
+    int64_t l = listen_loopback(), c, s;
+    tcp_pair(l, &c, &s);
+    int64_t lp = port_of(l), cp = port_of(c);
+    int cfd = fd_with_ports(cp, lp), sfd = fd_with_ports(lp, cp);
+    CHECK(!nodelay_of(cfd) && !nodelay_of(sfd)); /* streams start with Nagle on */
+    for (int k = 0; k < 64; ++k) {
+        uint8_t on = (uint8_t)(k < 8 ? k % 2 : rng_next(&seed) % 4);
+        bool client = rng_next(&seed) % 2;
+        int fd = client ? cfd : sfd, other = client ? sfd : cfd;
+        int before = nodelay_of(fd), other_before = nodelay_of(other);
+        int64_t rc = mk_os_tcp_nodelay(client ? c : s, on);
+        range(rc, 0, 0, "os_tcp_nodelay");
+        CHECK_EQ(rc, on > 1 ? -EINVAL : 0);
+        CHECK_EQ(nodelay_of(fd), on > 1 ? before : on);
+        CHECK_EQ(nodelay_of(other), other_before);
+    }
+    CHECK_EQ(mk_os_tcp_nodelay(c, 1), 0);
+    static const uint8_t pattern[3] = {1, 2, 3};
+    uint8_t b[3];
+    CHECK_EQ(mk_os_send(c, pattern, 3, 0, 3, now_ms() + SLACK_MS), 3);
+    uint64_t got = 0;
+    while (got < 3) {
+        int64_t n = mk_os_recv(s, b, 3, got, 3 - got, now_ms() + SLACK_MS);
+        CHECK(n >= 1);
+        got += (uint64_t)n;
+    }
+    CHECK(!memcmp(b, pattern, 3));
+    CHECK_EQ(mk_os_tcp_nodelay(l, 1), -EBADF);
+    int64_t f = make_file("row-nodelay", NULL);
+    CHECK_EQ(mk_os_tcp_nodelay(f, 1), -EBADF);
+    CHECK_EQ(mk_os_close(f), 0);
+    CHECK_EQ(mk_os_net_close(c), 0);
+    CHECK_EQ(mk_os_tcp_nodelay(c, 0), -EBADF);
+    CHECK_EQ(mk_os_tcp_nodelay(0, 1), -EBADF);
+    CHECK_EQ(mk_os_net_close(s), 0);
+    CHECK_EQ(mk_os_net_close(l), 0);
+    note("nodelay rows: set, clear, default off, bad flag, wrong kinds");
+}
+
+/* D-214: os_unix_connect and os_path_stat. */
+static int64_t unix_connect(const char *path) {
+    int64_t rc = mk_os_unix_connect((const uint8_t *)path, strlen(path), strlen(path), 60000);
+    range(rc, 1, INT64_MAX, "os_unix_connect");
+    return rc;
+}
+
+/* os_path_stat through a canaried slice of 80 bytes: [0, 64) written on success, nothing
+ * on an error. */
+static int64_t path_stat(const char *path, uint8_t out[64]) {
+    lent b = lent_new(80);
+    int64_t rc = mk_os_path_stat((const uint8_t *)path, strlen(path), strlen(path), b.buf, 80);
+    range(rc, 64, 64, "os_path_stat");
+    lent_check(&b, 0, rc == 64 ? 64 : 0, "os_path_stat");
+    if (rc == 64) memcpy(out, b.buf, 64);
+    lent_free(&b);
+    return rc;
+}
+
+/* The eight words against lstat(path). */
+static void path_words_match(const uint8_t w[64], const char *path, mode_t type) {
+    struct stat st;
+    CHECK(lstat(path, &st) == 0);
+    CHECK_EQ(word_at(w, 0), (uint64_t)st.st_mode);
+    CHECK_EQ(word_at(w, 0) & S_IFMT, (uint64_t)type);
+    CHECK_EQ(word_at(w, 1), (uint64_t)st.st_uid);
+    CHECK_EQ(word_at(w, 2), (uint64_t)st.st_gid);
+    CHECK_EQ(word_at(w, 3), (uint64_t)geteuid());
+    CHECK_EQ(word_at(w, 4), (uint64_t)getegid());
+    CHECK_EQ(word_at(w, 5), (uint64_t)st.st_dev);
+    CHECK_EQ(word_at(w, 6), (uint64_t)st.st_ino);
+    CHECK_EQ(word_at(w, 7), (uint64_t)st.st_nlink);
+}
+
+/* A listening Unix socket at an absolute path, made owner-only before listen. */
+static int unix_listener(const char *path) {
+    struct sockaddr_un a;
+    memset(&a, 0, sizeof a);
+    a.sun_family = AF_UNIX;
+    CHECK(strlen(path) < sizeof a.sun_path);
+    memcpy(a.sun_path, path, strlen(path));
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    CHECK(fd >= 0);
+    unlink(path);
+    CHECK(bind(fd, (struct sockaddr *)&a, sizeof a) == 0);
+    CHECK(chmod(path, 0600) == 0);
+    CHECK(listen(fd, 4) == 0);
+    return fd;
+}
+
+/* A connection with bytes both ways and the custody check of the Kagemusha exchange (the
+ * same eight words before and after); links as the last and a middle component, a file, a
+ * directory, a file as a middle component, a missing name, a stale socket file, paths that
+ * are not canonical, bad arguments, and the window of os_path_stat. */
+static void rows_unix(void) {
+    char real[PATH_MAX], base[PATH_MAX], dir[PATH_MAX + 64], sock[PATH_MAX + 64], p[PATH_MAX + 200];
+    CHECK(realpath(dir_path, real) != NULL);
+    /* sun_path holds 104 bytes on macOS and the listener binds the absolute path. */
+    if (strlen(real) < 80) {
+        CHECK((size_t)snprintf(base, sizeof base, "%s", real) < sizeof base);
+    } else {
+        char tmp[PATH_MAX];
+        CHECK(realpath("/tmp", tmp) != NULL);
+        CHECK((size_t)snprintf(base, sizeof base, "%s/mk-unix-XXXXXX", tmp) < sizeof base);
+        CHECK(mkdtemp(base) != NULL);
+    }
+    CHECK((size_t)snprintf(dir, sizeof dir, "%s/unix", base) < sizeof dir);
+    CHECK(mkdir(dir, 0700) == 0);
+    CHECK((size_t)snprintf(sock, sizeof sock, "%s/s", dir) < sizeof sock);
+    int lfd = unix_listener(sock);
+    uint8_t before[64], after[64], w[64];
+    CHECK_EQ(path_stat(sock, before), 64);
+    path_words_match(before, sock, S_IFSOCK);
+    CHECK_EQ(word_at(before, 0) & 07777, (uint64_t)0600);
+    CHECK_EQ(word_at(before, 1), (uint64_t)geteuid());
+    int64_t c = unix_connect(sock);
+    CHECK(c >= 1);
+    int sfd = accept(lfd, NULL, NULL);
+    CHECK(sfd >= 0);
+    static const uint8_t ping[4] = {'p', 'i', 'n', 'g'};
+    CHECK_EQ(mk_os_send(c, ping, 4, 0, 4, now_ms() + SLACK_MS), 4);
+    uint8_t got[4];
+    size_t have = 0;
+    while (have < 4) {
+        ssize_t r = read(sfd, got + have, 4 - have);
+        CHECK(r > 0);
+        have += (size_t)r;
+    }
+    CHECK(!memcmp(got, ping, 4));
+    CHECK(write(sfd, "pong", 4) == 4);
+    uint8_t reply[4];
+    uint64_t n = 0;
+    while (n < 4) {
+        int64_t r = mk_os_recv(c, reply, 4, n, 4 - n, now_ms() + SLACK_MS);
+        CHECK(r >= 1);
+        n += (uint64_t)r;
+    }
+    CHECK(!memcmp(reply, "pong", 4));
+    CHECK_EQ(mk_os_local_port(c), -ENOTCONN); /* no port: not TCP */
+    int64_t nodelay = mk_os_tcp_nodelay(c, 1);
+    range(nodelay, 0, 0, "os_tcp_nodelay");
+    CHECK(nodelay < 0); /* no TCP option on a Unix stream */
+    CHECK_EQ(mk_os_shutdown(c, 1), 0);
+    uint8_t end;
+    CHECK_EQ(read(sfd, &end, 1), 0);
+    CHECK_EQ(path_stat(sock, after), 64);
+    CHECK(!memcmp(before, after, 64));
+    CHECK_EQ(mk_os_net_close(c), 0);
+    CHECK_EQ(mk_os_net_close(c), -EBADF);
+    close(sfd);
+    /* A link as the last component, and as a middle one. */
+    CHECK((size_t)snprintf(p, sizeof p, "%s/link", dir) < sizeof p);
+    unlink(p);
+    CHECK(symlink(sock, p) == 0);
+    CHECK_EQ(unix_connect(p), -ELOOP);
+    CHECK_EQ(path_stat(p, w), -ELOOP);
+    CHECK(unlink(p) == 0);
+    CHECK((size_t)snprintf(p, sizeof p, "%s/unix-link", base) < sizeof p);
+    unlink(p);
+    CHECK(symlink(dir, p) == 0);
+    CHECK((size_t)snprintf(p, sizeof p, "%s/unix-link/s", base) < sizeof p);
+    CHECK_EQ(unix_connect(p), -ELOOP);
+    CHECK_EQ(path_stat(p, w), -ELOOP);
+    CHECK((size_t)snprintf(p, sizeof p, "%s/unix-link", base) < sizeof p);
+    CHECK(unlink(p) == 0);
+    /* A file and a directory: described, never connected; a file as a middle component. */
+    CHECK((size_t)snprintf(p, sizeof p, "%s/f", dir) < sizeof p);
+    int ffd = open(p, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    CHECK(ffd >= 0);
+    close(ffd);
+    CHECK_EQ(unix_connect(p), -ENOTSOCK);
+    CHECK_EQ(path_stat(p, w), 64);
+    path_words_match(w, p, S_IFREG);
+    CHECK_EQ(unix_connect(dir), -ENOTSOCK);
+    CHECK_EQ(path_stat(dir, w), 64);
+    path_words_match(w, dir, S_IFDIR);
+    CHECK((size_t)snprintf(p, sizeof p, "%s/f/s", dir) < sizeof p);
+    CHECK_EQ(unix_connect(p), -ENOTDIR);
+    CHECK_EQ(path_stat(p, w), -ENOTDIR);
+    CHECK((size_t)snprintf(p, sizeof p, "%s/missing", dir) < sizeof p);
+    CHECK_EQ(unix_connect(p), -ENOENT);
+    CHECK_EQ(path_stat(p, w), -ENOENT);
+    /* A socket file nobody listens on. */
+    close(lfd);
+    CHECK_EQ(unix_connect(sock), -ECONNREFUSED);
+    CHECK_EQ(path_stat(sock, w), 64);
+    path_words_match(w, sock, S_IFSOCK);
+    /* Paths that are not canonical and absolute. */
+    const char *suffixes[] = {"/./s", "/../unix/s", "//s", "/s/"};
+    for (int i = 0; i < 4; ++i) {
+        CHECK((size_t)snprintf(p, sizeof p, "%s%s", dir, suffixes[i]) < sizeof p);
+        CHECK_EQ(unix_connect(p), -EINVAL);
+        CHECK_EQ(path_stat(p, w), -EINVAL);
+    }
+    const char *plain[] = {"unix/s", "s", "/"};
+    for (int i = 0; i < 3; ++i) {
+        CHECK_EQ(unix_connect(plain[i]), -EINVAL);
+        CHECK_EQ(path_stat(plain[i], w), -EINVAL);
+    }
+    /* Bad arguments: an empty or overlong used prefix, an interior NUL, a zero timeout, a
+     * path longer than PATH_MAX, and an output shorter than 64 bytes. */
+    size_t len = strlen(sock);
+    for (int k = 0; k < 32; ++k) {
+        uint64_t bad = pick_bad_count(len);
+        CHECK_EQ(mk_os_unix_connect((const uint8_t *)sock, len, bad, 60000), -EINVAL);
+        lent b = lent_new(64);
+        CHECK_EQ(mk_os_path_stat((const uint8_t *)sock, len, bad, b.buf, 64), -EINVAL);
+        lent_check(&b, 0, 0, "os_path_stat");
+        lent_free(&b);
+    }
+    char nul[PATH_MAX + 64];
+    memcpy(nul, sock, len);
+    nul[len - 2] = 0;
+    CHECK_EQ(mk_os_unix_connect((const uint8_t *)nul, len, len, 60000), -EINVAL);
+    CHECK_EQ(mk_os_unix_connect((const uint8_t *)sock, len, len, 0), -EINVAL);
+    /* A path that cannot fit sun_path (104 bytes on macOS, 108 on Linux) is refused before
+     * any lookup; os_path_stat has no such limit. */
+    char longer[200];
+    memset(longer, 'a', sizeof longer);
+    longer[0] = '/';
+    CHECK_EQ(mk_os_unix_connect((const uint8_t *)longer, 120, 120, 60000), -ENAMETOOLONG);
+    CHECK_EQ(mk_os_path_stat((const uint8_t *)longer, 120, 120, w, 64), -ENOENT);
+    char *huge = malloc(PATH_MAX + 2);
+    CHECK(huge != NULL);
+    memset(huge, 'a', PATH_MAX + 1);
+    huge[0] = '/';
+    CHECK_EQ(mk_os_unix_connect((const uint8_t *)huge, PATH_MAX + 1, PATH_MAX + 1, 60000), -ENAMETOOLONG);
+    CHECK_EQ(mk_os_path_stat((const uint8_t *)huge, PATH_MAX + 1, PATH_MAX + 1, w, 64), -ENAMETOOLONG);
+    free(huge);
+    for (uint64_t cap = 0; cap < 64; cap += 9) {
+        lent b = lent_new(cap);
+        CHECK_EQ(mk_os_path_stat((const uint8_t *)sock, len, len, b.buf, cap), -ENOBUFS);
+        lent_check(&b, 0, 0, "os_path_stat");
+        lent_free(&b);
+    }
+    CHECK((size_t)snprintf(p, sizeof p, "%s/f", dir) < sizeof p);
+    CHECK(unlink(p) == 0 && unlink(sock) == 0 && rmdir(dir) == 0);
+    if (strcmp(base, real)) CHECK(rmdir(base) == 0);
+    note("unix rows: connect, custody words, links, kinds, stale socket, canonical paths, arguments");
+}
+
+/* --- D-215: os_signal_wait --------------------------------------------------------------
+ * Run last among the rows that need no task runtime: from the first call on, SIGINT,
+ * SIGQUIT and SIGTERM no longer end this process. */
+struct killer { int sig; unsigned delay_ms; };
+
+static void *killer_main(void *arg) {
+    struct killer *k = arg;
+    struct timespec ts = {.tv_sec = k->delay_ms / 1000, .tv_nsec = (long)(k->delay_ms % 1000) * 1000000L};
+    (void)nanosleep(&ts, NULL);
+    CHECK(kill(getpid(), k->sig) == 0); /* to the whole process, by its PID */
+    return NULL;
+}
+
+/* Send `sig` to this process by PID from another thread after `delay_ms`, while the caller
+ * waits; the wait reports it. */
+static void wait_for_kill(int sig, unsigned delay_ms) {
+    struct killer k = {sig, delay_ms};
+    pthread_t t;
+    CHECK(pthread_create(&t, NULL, killer_main, &k) == 0);
+    uint64_t t0 = now_ms();
+    int64_t rc = mk_os_signal_wait(60000);
+    CHECK(pthread_join(t, NULL) == 0);
+    CHECK_EQ(rc, sig);
+    CHECK(now_ms() - t0 < 60000);
+}
+
+static int lowest_free_fd(void) {
+    int fd = dup(0);
+    CHECK(fd >= 0);
+    close(fd);
+    return fd;
+}
+
+static void handler_of(int sig, struct sigaction *out) { CHECK(sigaction(sig, NULL, out) == 0); }
+
+struct sigwaiter { uint32_t ms; int64_t rc; };
+
+static void sigwaiter_entry(void *block, void *ret) {
+    (void)ret;
+    struct sigwaiter *w = block;
+    w->rc = mk_os_signal_wait(w->ms);
+}
+
+static void rows_signal(void) {
+    const int sigs[3] = {SIGINT, SIGQUIT, SIGTERM};
+    struct sigaction before[3], now;
+    for (int i = 0; i < 3; ++i) handler_of(sigs[i], &before[i]);
+    /* H1: an invalid timeout is refused before anything is installed. */
+    CHECK_EQ(mk_os_signal_wait((uint32_t)INT_MAX + 1), -EINVAL);
+    CHECK_EQ(mk_os_signal_wait(UINT32_MAX), -EINVAL);
+    for (int i = 0; i < 3; ++i) {
+        handler_of(sigs[i], &now);
+        CHECK(now.sa_handler == before[i].sa_handler);
+    }
+    /* The first call installs the handler; nothing has arrived. */
+    CHECK_EQ(mk_os_signal_wait(0), -ETIMEDOUT);
+    for (int i = 0; i < 3; ++i) {
+        handler_of(sigs[i], &now);
+        CHECK(now.sa_handler != SIG_DFL && now.sa_handler != SIG_IGN);
+        CHECK(now.sa_flags & SA_RESTART);
+    }
+    uint64_t t0 = now_ms();
+    CHECK_EQ(mk_os_signal_wait(30), -ETIMEDOUT);
+    CHECK(now_ms() >= t0 + 30);
+    /* Each signal, sent to the process by PID while a wait is blocked. */
+    wait_for_kill(SIGTERM, 20);
+    wait_for_kill(SIGINT, 20);
+    wait_for_kill(SIGQUIT, 20);
+    /* Signals received before the wait are kept, in arrival order, each reported once. */
+    CHECK(raise(SIGTERM) == 0);
+    CHECK(raise(SIGINT) == 0);
+    CHECK_EQ(mk_os_signal_wait(60000), SIGTERM);
+    CHECK_EQ(mk_os_signal_wait(60000), SIGINT);
+    CHECK_EQ(mk_os_signal_wait(0), -ETIMEDOUT);
+    /* A timeout of 0 reports a signal already received without waiting. */
+    CHECK(raise(SIGQUIT) == 0);
+    int64_t rc;
+    uint64_t deadline = now_ms() + SLACK_MS;
+    while ((rc = mk_os_signal_wait(0)) == -ETIMEDOUT && now_ms() < deadline) mk_os_sleep_ms(1);
+    CHECK_EQ(rc, SIGQUIT);
+    /* Every wait closes its own descriptor. */
+    int fd = lowest_free_fd();
+    for (int i = 0; i < 100; ++i) CHECK_EQ(mk_os_signal_wait(i % 2), -ETIMEDOUT);
+    CHECK_EQ(lowest_free_fd(), fd);
+    if (tasks_mode) {
+        /* Two waiting tasks, one signal: exactly one of them gets it. */
+        struct sigwaiter a = {1500, 1}, b = {1500, 1};
+        uint64_t ta = mk_rt_spawn(sigwaiter_entry, &a, 0), tb = mk_rt_spawn(sigwaiter_entry, &b, 0);
+        CHECK(ta && tb);
+        mk_os_sleep_ms(50);
+        CHECK(kill(getpid(), SIGTERM) == 0);
+        mk_rt_join(ta, NULL);
+        mk_rt_join(tb, NULL);
+        CHECK((a.rc == SIGTERM && b.rc == -ETIMEDOUT) || (a.rc == -ETIMEDOUT && b.rc == SIGTERM));
+        /* A cancelled waiter returns -ECANCELED. */
+        struct sigwaiter c = {60000, 1};
+        uint64_t tc = mk_rt_spawn(sigwaiter_entry, &c, 0);
+        CHECK(tc);
+        mk_os_sleep_ms(20);
+        mk_rt_cancel(tc);
+        mk_rt_join(tc, NULL);
+        CHECK_EQ(c.rc, -ECANCELED);
+        CHECK_EQ(mk_os_signal_wait(0), -ETIMEDOUT);
+    }
+    note(tasks_mode ? "signal rows: install, refusal, kill by PID, order, poll, descriptors, two waiters, cancellation"
+                    : "signal rows: install, refusal, kill by PID, order, poll, descriptors");
+}
+
 /* --- TLS: an OpenSSL server on a plain thread, certificates made here ----------------- */
+
+/* host_net.c, test builds only (D-211). */
+extern const char *mk_rt_test_system_roots;
 
 typedef struct { EVP_PKEY *key; X509 *cert; char *pem, *key_pem; } identity;
 static identity root_ca, inter_ca, server_id, client_id, other_ca;
@@ -633,6 +1246,7 @@ typedef struct {
     int fd, behaviour, port;
     _Atomic int handshakes, client_certs;
     pthread_t thread;
+    const identity *leaf; /* server_id when NULL */
 } tls_server;
 
 static int select_alpn(SSL *ssl, const unsigned char **out, unsigned char *outlen,
@@ -652,9 +1266,10 @@ static void *server_main(void *arg) {
     SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
     CHECK(ctx);
     SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION);
-    CHECK(SSL_CTX_use_certificate(ctx, server_id.cert) == 1);
+    const identity *leaf = srv->leaf ? srv->leaf : &server_id;
+    CHECK(SSL_CTX_use_certificate(ctx, leaf->cert) == 1);
     CHECK(SSL_CTX_add1_chain_cert(ctx, inter_ca.cert) == 1);
-    CHECK(SSL_CTX_use_PrivateKey(ctx, server_id.key) == 1);
+    CHECK(SSL_CTX_use_PrivateKey(ctx, leaf->key) == 1);
     if (srv->behaviour != SRV_NO_ALPN) SSL_CTX_set_alpn_select_cb(ctx, select_alpn, NULL);
     if (srv->behaviour == SRV_REQUIRE_CLIENT) {
         X509_STORE_add_cert(SSL_CTX_get_cert_store(ctx), root_ca.cert);
@@ -687,9 +1302,10 @@ static void *server_main(void *arg) {
     return NULL;
 }
 
-static void server_start(tls_server *srv, int behaviour) {
+static void server_start_leaf(tls_server *srv, int behaviour, const identity *leaf) {
     memset(srv, 0, sizeof *srv);
     srv->behaviour = behaviour;
+    srv->leaf = leaf;
     srv->fd = socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
     socklen_t size = sizeof a;
@@ -697,6 +1313,17 @@ static void server_start(tls_server *srv, int behaviour) {
     CHECK(getsockname(srv->fd, (struct sockaddr *)&a, &size) == 0);
     srv->port = ntohs(a.sin_port);
     CHECK(pthread_create(&srv->thread, NULL, server_main, srv) == 0);
+}
+
+static void server_start(tls_server *srv, int behaviour) {
+    server_start_leaf(srv, behaviour, NULL);
+}
+
+static void identity_free(identity *id) {
+    X509_free(id->cert);
+    EVP_PKEY_free(id->key);
+    free(id->pem);
+    free(id->key_pem);
 }
 
 static void server_stop(tls_server *srv) {
@@ -730,6 +1357,78 @@ static void echo_round(int64_t h) {
         got += (uint64_t)rc;
     }
     CHECK(!memcmp(msg, back, sizeof msg));
+}
+
+/* A raw OpenSSL client for the server rows: trusts root_ca, checks "localhost", presents
+ * `cert` (chained through inter_ca) or no certificate, writes "ping" and expects it back. */
+typedef struct { int port; const identity *cert; int outcome; pthread_t thread; } raw_client;
+
+static void *raw_client_main(void *arg) {
+    raw_client *c = arg;
+    c->outcome = -1;
+    SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+    CHECK(ctx);
+    SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION);
+    CHECK(X509_STORE_add_cert(SSL_CTX_get_cert_store(ctx), root_ca.cert) == 1);
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+    if (c->cert) {
+        CHECK(SSL_CTX_use_certificate(ctx, c->cert->cert) == 1);
+        CHECK(SSL_CTX_add1_chain_cert(ctx, inter_ca.cert) == 1);
+        CHECK(SSL_CTX_use_PrivateKey(ctx, c->cert->key) == 1);
+    }
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons((uint16_t)c->port),
+                            .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    if (fd >= 0 && connect(fd, (struct sockaddr *)&a, sizeof a) == 0) {
+        SSL *ssl = SSL_new(ctx);
+        CHECK(ssl && SSL_set_fd(ssl, fd) == 1 && SSL_set1_host(ssl, "localhost") == 1);
+        char b[4];
+        /* In TLS 1.3 a refused client certificate surfaces at the client's first read. */
+        if (SSL_connect(ssl) == 1 && SSL_write(ssl, "ping", 4) == 4 && SSL_read(ssl, b, 4) == 4 &&
+            !memcmp(b, "ping", 4))
+            c->outcome = 0;
+        SSL_free(ssl);
+    }
+    if (fd >= 0) close(fd);
+    SSL_CTX_free(ctx);
+    ERR_clear_error();
+    return NULL;
+}
+
+/* One server upgrade on loopback against raw_client. Returns the upgrade's status; on
+ * success the server echoes four bytes, on failure the socket must already be closed. The
+ * client completes its round exactly when the upgrade succeeded. */
+static int64_t server_round(const char *ca, const char *chain, const identity *cert, bool client_auth) {
+    int64_t l = listen_loopback();
+    raw_client c = {.port = (int)port_of(l), .cert = cert, .outcome = -1};
+    CHECK(pthread_create(&c.thread, NULL, raw_client_main, &c) == 0);
+    int64_t s = mk_os_accept(l, now_ms() + SLACK_MS);
+    CHECK(s >= 1);
+    CHECK_EQ(mk_os_net_close(l), 0);
+    const uint8_t *key = (const uint8_t *)server_id.key_pem;
+    uint64_t key_len = strlen(server_id.key_pem);
+    int64_t rc = client_auth
+        ? mk_os_tls_server(s, (const uint8_t *)ca, strlen(ca), (const uint8_t *)chain, strlen(chain),
+                           key, key_len, NULL, 0, now_ms() + SLACK_MS)
+        : mk_os_tls_server_no_client_auth(s, (const uint8_t *)chain, strlen(chain), key, key_len,
+                                          NULL, 0, now_ms() + SLACK_MS);
+    if (rc == 0) {
+        CHECK_EQ(mk_os_tcp_nodelay(s, 1), 0); /* D-213: a TLS stream is the same socket */
+        uint8_t b[4];
+        uint64_t got = 0;
+        while (got < 4) {
+            int64_t n = mk_os_recv(s, b, 4, got, 4 - got, now_ms() + SLACK_MS);
+            CHECK(n >= 1);
+            got += (uint64_t)n;
+        }
+        CHECK_EQ(mk_os_send(s, b, 4, 0, 4, now_ms() + SLACK_MS), 4);
+        CHECK_EQ(mk_os_net_close(s), 0);
+    } else {
+        CHECK_EQ(mk_os_net_close(s), -EBADF);
+    }
+    CHECK(pthread_join(c.thread, NULL) == 0);
+    CHECK_EQ(c.outcome == 0, rc == 0);
+    return rc;
 }
 
 static void tls_tests(void) {
@@ -792,6 +1491,24 @@ static void tls_tests(void) {
     CHECK_EQ(tls_open(&srv, "127.0.0.1", other_ca.pem, NULL, NULL, alpn, now_ms() + SLACK_MS, &h), -EPROTO);
     CHECK_EQ(mk_os_net_close(h), -EBADF);
 
+    /* A DNS name matches only a subjectAltName dNSName, and a wildcard only as the whole
+     * left-most label (D-209): a leaf whose subject CN is the name but which has no SAN,
+     * and a partial wildcard, are refused; a whole-label wildcard is accepted. */
+    identity cn_only = make_identity("cn.example.test", &inter_ca, false, NULL);
+    identity partial = make_identity("partial", &inter_ca, false, "DNS:f*.example.test");
+    identity whole = make_identity("whole", &inter_ca, false, "DNS:*.example.test");
+    tls_server cn_srv, partial_srv, whole_srv;
+    server_start_leaf(&cn_srv, SRV_ECHO, &cn_only);
+    server_start_leaf(&partial_srv, SRV_ECHO, &partial);
+    server_start_leaf(&whole_srv, SRV_ECHO, &whole);
+    CHECK_EQ(tls_open(&cn_srv, "cn.example.test", root_ca.pem, NULL, NULL, alpn, now_ms() + SLACK_MS, &h), -EPROTO);
+    CHECK_EQ(mk_os_net_close(h), -EBADF);
+    CHECK_EQ(tls_open(&partial_srv, "foo.example.test", root_ca.pem, NULL, NULL, alpn, now_ms() + SLACK_MS, &h), -EPROTO);
+    CHECK_EQ(mk_os_net_close(h), -EBADF);
+    CHECK_EQ(tls_open(&whole_srv, "foo.example.test", root_ca.pem, NULL, NULL, alpn, now_ms() + SLACK_MS, &h), 0);
+    echo_round(h);
+    CHECK_EQ(mk_os_net_close(h), 0);
+
     /* Invalid arguments: refused, and the socket is closed. */
     const char *bad_alpn[] = {"\x00", "\x05h2", ("\x02h2\x03" "ab")};
     for (int i = 0; i < 3; ++i) {
@@ -837,15 +1554,42 @@ static void tls_tests(void) {
     CHECK(now_ms() >= t0 + 60);
     CHECK_EQ(mk_os_close(h), -EBADF);
 
-    /* The default store, through SSL_CERT_FILE, and the 0.1 upgrades. */
+    /* The default store, through SSL_CERT_FILE, and the 0.1 upgrades. os_tls_client never
+     * uses it: an empty ca_pem is refused and closes the socket even when SSL_CERT_FILE names
+     * the right root, so an empty roots file cannot widen trust (D-208). */
     char ca_file[600];
     make_path(ca_file, sizeof ca_file, "roots.pem");
     FILE *f = fopen(ca_file, "w");
     fputs(root_ca.pem, f);
     fclose(f);
     setenv("SSL_CERT_FILE", ca_file, 1);
-    CHECK_EQ(tls_open(&srv, "127.0.0.1", NULL, NULL, NULL, alpn, now_ms() + SLACK_MS, &h), 0);
-    CHECK_EQ(mk_os_close(h), 0);
+    CHECK_EQ(tls_open(&srv, "127.0.0.1", NULL, NULL, NULL, alpn, now_ms() + SLACK_MS, &h), -EINVAL);
+    CHECK_EQ(mk_os_net_close(h), -EBADF);
+    CHECK_EQ(tls_open(&srv, "localhost", "", client_chain, client_id.key_pem, alpn, now_ms() + SLACK_MS, &h), -EINVAL);
+    CHECK_EQ(mk_os_recv(h, b, 8, 0, 8, 0), -EBADF);
+    /* os_tls_verified reads one fixed file and never the environment (D-211): with
+     * SSL_CERT_FILE, or SSL_CERT_DIR, naming the test root it still refuses the peer. The
+     * test builds then point the fixed file at the root (mk_rt_test_system_roots, compiled
+     * only under MK_RT_TESTING) for the rows that need a trusted peer. */
+    h = connect_port(srv.port);
+    CHECK_EQ(mk_os_tls_verified(h, (const uint8_t *)"localhost", 9, 9, (const uint8_t *)"h2", 2, 2), -EPROTO);
+    CHECK_EQ(mk_os_close(h), -EBADF);
+    unsetenv("SSL_CERT_FILE");
+    char roots_dir[600], hashed[700];
+    make_path(roots_dir, sizeof roots_dir, "hashed-roots");
+    CHECK(mkdir(roots_dir, 0700) == 0);
+    CHECK((size_t)snprintf(hashed, sizeof hashed, "%s/%08lx.0", roots_dir,
+                           X509_subject_name_hash(root_ca.cert)) < sizeof hashed);
+    f = fopen(hashed, "w");
+    CHECK(f != NULL);
+    fputs(root_ca.pem, f);
+    fclose(f);
+    setenv("SSL_CERT_DIR", roots_dir, 1);
+    h = connect_port(srv.port);
+    CHECK_EQ(mk_os_tls_verified(h, (const uint8_t *)"localhost", 9, 9, (const uint8_t *)"h2", 2, 2), -EPROTO);
+    CHECK_EQ(mk_os_close(h), -EBADF);
+    unsetenv("SSL_CERT_DIR");
+    mk_rt_test_system_roots = ca_file;
     h = connect_port(srv.port);
     CHECK_EQ(mk_os_tls_verified(h, (const uint8_t *)"localhost", 9, 9, (const uint8_t *)"h2", 2, 2), 0);
     echo_round(h);
@@ -862,7 +1606,37 @@ static void tls_tests(void) {
     h = connect_port(srv.port);
     CHECK_EQ(mk_os_tls_verified(h, (const uint8_t *)"x", 1, 1, (const uint8_t *)"h2", 2, 0), -EINVAL);
     CHECK_EQ(mk_os_close(h), -EBADF);
-    unsetenv("SSL_CERT_FILE");
+    /* The same name rules for os_tls_verified (D-209). */
+    h = connect_port(cn_srv.port);
+    CHECK_EQ(mk_os_tls_verified(h, (const uint8_t *)"cn.example.test", 15, 15, (const uint8_t *)"h2", 2, 2), -EPROTO);
+    CHECK_EQ(mk_os_close(h), -EBADF);
+    h = connect_port(partial_srv.port);
+    CHECK_EQ(mk_os_tls_verified(h, (const uint8_t *)"foo.example.test", 16, 16, (const uint8_t *)"h2", 2, 2), -EPROTO);
+    CHECK_EQ(mk_os_close(h), -EBADF);
+    h = connect_port(whole_srv.port);
+    CHECK_EQ(mk_os_tls_verified(h, (const uint8_t *)"foo.example.test", 16, 16, (const uint8_t *)"h2", 2, 2), 0);
+    CHECK_EQ(mk_os_close(h), 0);
+    mk_rt_test_system_roots = NULL;
+
+    /* Server rows (D-210): os_tls_server requires a client certificate that chains to a
+     * nonempty ca_pem. An empty ca_pem is refused before any TLS state and closes the
+     * socket, so an empty CA file cannot turn client authentication off;
+     * os_tls_server_no_client_auth is the explicit form that asks for no certificate. */
+    char *server_chain = concat(server_id.pem, inter_ca.pem);
+    CHECK_EQ(server_round(root_ca.pem, server_chain, &client_id, true), 0);
+    CHECK_EQ(server_round(root_ca.pem, server_chain, NULL, true), -EPROTO);
+    CHECK_EQ(server_round(other_ca.pem, server_chain, &client_id, true), -EPROTO);
+    CHECK_EQ(server_round("", server_chain, NULL, true), -EINVAL);
+    CHECK_EQ(server_round("", server_chain, &client_id, true), -EINVAL);
+    CHECK_EQ(server_round(NULL, server_chain, NULL, false), 0);
+    CHECK_EQ(server_round(NULL, server_chain, &client_id, false), 0);
+    free(server_chain);
+    server_stop(&cn_srv);
+    server_stop(&partial_srv);
+    server_stop(&whole_srv);
+    identity_free(&cn_only);
+    identity_free(&partial);
+    identity_free(&whole);
 
     server_stop(&srv);
     server_stop(&mtls);
@@ -1536,11 +2310,15 @@ static void root(void *ret) {
     if (want("paths")) rows_open_paths();
     if (want("fileio")) rows_file_io();
     if (want("dir")) rows_dir_snapshot_temp();
+    if (want("additions")) rows_additions();
     if (want("time")) rows_time_rand_console();
     if (want("net")) rows_net();
+    if (want("net")) rows_nodelay();
+    if (want("net") || want("unix")) rows_unix();
     if (want("tls")) tls_tests();
     if (want("crypto")) crypto_rows();
     if (want("handles")) handle_tests();
+    if (want("signal")) rows_signal();
     if (tasks_mode) {
         if (want("spawnalloc")) spawn_alloc_tests();
         if (want("momentary")) momentary_hold_tests();

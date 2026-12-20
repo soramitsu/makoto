@@ -1,0 +1,74 @@
+// Canonical forms of the wallet's P-256 values (iroha_data_model
+// kagemusha_wallet_v1/keys.rs at Iroha db4e1e46):
+//
+// * KagemushaDevicePublicKeyV1: exactly 65 bytes, tag 0x04, a point on the curve
+//   (`P256VerifyingKey::from_sec1_bytes`), which re-encodes to the same bytes.
+// * KagemushaDeviceSignatureV1: exactly 64 bytes `r || s` big-endian with
+//   1 <= r, s < n (`Signature::from_slice`) and s <= (n - 1) / 2
+//   (`normalize_s() == self`).
+//
+// Both checks run inside Norito decoding, so a frame carrying a non-canonical key or
+// signature is refused by the canonical decoder itself. The curve test is
+// p256::public_key_valid (libraries/p256).
+
+use kg_bytes::zero_run;
+
+/// The order n of the P-256 group, big-endian.
+pub const ORDER: [u8; 32] = [255, 255, 255, 255, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 188, 230, 250, 173, 167, 23, 158, 132, 243, 185, 202, 194, 252, 99, 37, 81];
+/// (n - 1) / 2, the largest low S, big-endian.
+pub const HALF_ORDER: [u8; 32] = [127, 255, 255, 255, 128, 0, 0, 0, 127, 255, 255, 255, 255, 255, 255, 255, 222, 115, 125, 86, 211, 139, 207, 66, 121, 220, 229, 97, 126, 49, 146, 168];
+
+pub const KEY_BYTES: usize = 65;
+pub const SIGNATURE_BYTES: usize = 64;
+
+/// `s[at..at+32]` as a big-endian integer compared with `c`: -1 less, 0 equal, 1 greater.
+/// -2 when the range leaves `s`.
+pub fn cmp_be32(s: &[u8], at: usize, c: &[u8; 32]) -> i8
+    ensures result >= -2 && result <= 1
+    ensures result == -2 <==> at as int + 32 > s.len() as int
+    ensures result == 0 ==> forall |k in 0..32| s[at + k] == c[k];
+
+example cmp_be32(ORDER, 0, ORDER) == 0;
+example cmp_be32(HALF_ORDER, 0, ORDER) == -1;
+example cmp_be32(ORDER, 0, HALF_ORDER) == 1;
+example cmp_be32([0u8; 31], 0, ORDER) != 0;
+
+/// 1 <= s[at..at+32] < n.
+pub fn scalar_in_range(s: &[u8], at: usize) -> bool
+    ensures result ==> at as int + 32 <= s.len() as int && !zero_run(s@, at as int, 32);
+
+example scalar_in_range(HALF_ORDER, 0) == true;
+example scalar_in_range(ORDER, 0) == false;
+example scalar_in_range([0u8; 32], 0) != true;
+
+/// `s[at..at+64]` is a canonical KagemushaDeviceSignatureV1: both scalars in [1, n)
+/// and a low S.
+pub fn signature_canonical(s: &[u8], at: usize) -> bool
+    ensures result ==> at as int + 64 <= s.len() as int
+    ensures result ==> !zero_run(s@, at as int, 32) && !zero_run(s@, at as int + 32, 32)
+    ensures result ==> s[at + 32] <= 127;
+
+// The TimeAnchor signature of wallet_v1_vectors.json and its high-S twin.
+example signature_canonical([0xf5u8, 0x03, 0x1a, 0x59, 0x44, 0x2d, 0xdd, 0x4b, 0x93, 0xa6, 0x34, 0xe2, 0x8c, 0x76, 0x44, 0xdf, 0xce, 0xdf, 0x79, 0xf4, 0x0a, 0x97, 0xa1, 0x19, 0x7f, 0x00, 0x54, 0xa1, 0x39, 0x80, 0x64, 0xab, 0x15, 0x2e, 0xf4, 0xad, 0xdd, 0x10, 0x73, 0xa8, 0x4b, 0x1d, 0xeb, 0xc6, 0xa1, 0x18, 0x6a, 0x54, 0x53, 0x26, 0xe7, 0xa2, 0x24, 0xb7, 0x2f, 0x39, 0x0a, 0x83, 0x24, 0xeb, 0x03, 0xab, 0xba, 0x8e], 0) == true;
+example signature_canonical([0xf5u8, 0x03, 0x1a, 0x59, 0x44, 0x2d, 0xdd, 0x4b, 0x93, 0xa6, 0x34, 0xe2, 0x8c, 0x76, 0x44, 0xdf, 0xce, 0xdf, 0x79, 0xf4, 0x0a, 0x97, 0xa1, 0x19, 0x7f, 0x00, 0x54, 0xa1, 0x39, 0x80, 0x64, 0xab, 0xea, 0xd1, 0x0b, 0x51, 0x22, 0xef, 0x8c, 0x58, 0xb4, 0xe2, 0x14, 0x39, 0x5e, 0xe7, 0x95, 0xab, 0x69, 0xc0, 0x13, 0x0b, 0x82, 0x60, 0x6f, 0x4b, 0xe9, 0x36, 0xa5, 0xd7, 0xf8, 0xb7, 0x6a, 0xc3], 0) == false;
+example signature_canonical([0xf5u8, 0x03, 0x1a, 0x59, 0x44, 0x2d, 0xdd, 0x4b, 0x93, 0xa6, 0x34, 0xe2, 0x8c, 0x76, 0x44, 0xdf, 0xce, 0xdf, 0x79, 0xf4, 0x0a, 0x97, 0xa1, 0x19, 0x7f, 0x00, 0x54, 0xa1, 0x39, 0x80, 0x64, 0xab, 0xea, 0xd1, 0x0b, 0x51, 0x22, 0xef, 0x8c, 0x58, 0xb4, 0xe2, 0x14, 0x39, 0x5e, 0xe7, 0x95, 0xab, 0x69, 0xc0, 0x13, 0x0b, 0x82, 0x60, 0x6f, 0x4b, 0xe9, 0x36, 0xa5, 0xd7, 0xf8, 0xb7, 0x6a, 0xc3], 0) != true;
+
+/// `s[at..at+65]` is a canonical KagemushaDevicePublicKeyV1.
+pub fn public_key_canonical(s: &[u8], at: usize) -> bool
+    ensures result ==> at as int + 65 <= s.len() as int && s[at] == 4;
+
+example public_key_canonical([0u8; 65], 0) == false;
+example public_key_canonical([0u8; 65], 0) != true;
+
+/// The Pallas base-field modulus p, little-endian (KAGEMUSHA_WALLET_FIELD_MODULUS_V1).
+pub const FIELD_MODULUS: [u8; 32] = [1, 0, 0, 0, 237, 48, 45, 153, 27, 249, 76, 9, 252, 152, 70, 34, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 64];
+
+/// `s[at..at+32]`, read little-endian, is below p
+/// (kagemusha_wallet_is_canonical_field_v1): a canonical sigma-field value.
+pub fn field_canonical(s: &[u8], at: usize) -> bool
+    ensures result ==> at as int + 32 <= s.len() as int;
+
+example field_canonical([7u8; 32], 0) == true;
+example field_canonical(FIELD_MODULUS, 0) == false;
+example field_canonical([0u8; 32].update(31, 65), 0) == false;
+example field_canonical([7u8; 31], 0) != true;

@@ -427,6 +427,17 @@ fn items_attributes_and_modifiers() {
     assert_eq!(errs(IMPL, "#[inline(always)] #[inline(always)] fn f() {}"), [codes::BAD_ATTRIBUTE]);
     assert_eq!(errs(IMPL, "#[inline(always)] struct S {}"), [codes::BAD_ATTRIBUTE]);
     assert_eq!(errs(SPEC, "#[inline(always)] fn f();"), [codes::BAD_ATTRIBUTE]);
+    // [0.2] D-212: an exec function definition, no arguments, once, never with inlining.
+    assert_eq!(
+        ok(IMPL, "#[clear_registers] fn f() {}"),
+        "(file impl (item (attr clear_registers) (fn f (params) (body (block)))))"
+    );
+    assert_eq!(errs(IMPL, "#[clear_registers(all)] fn f() {}"), [codes::BAD_ATTRIBUTE]);
+    assert_eq!(errs(IMPL, "#[clear_registers] #[clear_registers] fn f() {}"), [codes::BAD_ATTRIBUTE]);
+    assert_eq!(errs(IMPL, "#[clear_registers] struct S {}"), [codes::BAD_ATTRIBUTE]);
+    assert_eq!(errs(SPEC, "#[clear_registers] fn f();"), [codes::BAD_ATTRIBUTE]);
+    assert_eq!(errs(IMPL, "#[clear_registers] #[inline(always)] fn f() {}"), [codes::BAD_ATTRIBUTE]);
+    assert_eq!(errs(IMPL, "#[inline(always)] #[clear_registers] fn f() {}"), [codes::BAD_ATTRIBUTE]);
     assert_eq!(errs(IMPL, "#[test] struct S {}"), [codes::BAD_ATTRIBUTE]);
     assert_eq!(errs(IMPL, "#[derive(Debug)] struct S {}"), [codes::Unsupported::Macros.code()]);
     assert_eq!(errs(IMPL, "#[derive(Copy)] fn f() {}"), [codes::BAD_ATTRIBUTE]);

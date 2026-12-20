@@ -1,0 +1,724 @@
+// IP address text: bodies. Contracts are in ipaddr.spec.mkt.
+
+/// A decimal octet read at a position.
+#[derive(Copy)]
+struct Dec {
+    ok: bool,
+    value: u64,
+    len: usize,
+}
+
+/// An IPv4 address read at a position, and where the reading stopped.
+#[derive(Copy)]
+struct V4 {
+    ok: bool,
+    lo: u64,
+    end: usize,
+}
+
+/// A group of one to four hexadecimal digits.
+#[derive(Copy)]
+struct Group {
+    ok: bool,
+    value: u64,
+    len: usize,
+}
+
+/// A run of colon-separated groups (Rust's `read_groups`): how many were read,
+/// whether the last two came from an embedded IPv4 address, and where it stopped.
+#[derive(Copy)]
+struct Run {
+    n: usize,
+    v4: bool,
+    end: usize,
+}
+
+/// An IPv6 address read at a position (Rust's `read_ipv6_addr`).
+#[derive(Copy)]
+struct V6 {
+    ok: bool,
+    hi: u64,
+    lo: u64,
+    end: usize,
+}
+
+/// A decimal number read after a separator (`read_port`, `read_scope_id`).
+#[derive(Copy)]
+struct Num {
+    ok: bool,
+    value: u64,
+    end: usize,
+}
+
+fn is_dec(b: u8) -> bool
+    ensures result <==> is_digit(b)
+{
+    b >= 48 && b <= 57
+}
+
+/// Rust's `read_radix_max_digits(10, 3, false)` at `t[p..e]`: one to three digits,
+/// a fourth digit fails, a leading `0` must stand alone, and the value must fit
+/// a `u8`.
+fn decimal(t: &[u8], p: usize, e: usize) -> Dec
+    requires p <= e && e <= t.len()
+    ensures result.ok ==> p + result.len <= e && result.value <= 255 && result.len >= 1
+    ensures result.ok ==> decimal_at(t, p as int, result.len as int, result.value as int)
+    ensures result.ok ==> result.len as int == dec_len(result.value as int)
+{
+    if p >= e || !is_dec(t[p]) {
+        return Dec { ok: false, value: 0, len: 0 };
+    }
+    let d0: u64 = (t[p] - 48) as u64;
+    if p + 1 >= e || !is_dec(t[p + 1]) {
+        return Dec { ok: true, value: d0, len: 1 };
+    }
+    if d0 == 0 {
+        return Dec { ok: false, value: 0, len: 0 };
+    }
+    let d1: u64 = (t[p + 1] - 48) as u64;
+    if p + 2 >= e || !is_dec(t[p + 2]) {
+        return Dec { ok: true, value: 10 * d0 + d1, len: 2 };
+    }
+    if p + 3 < e && is_dec(t[p + 3]) {
+        return Dec { ok: false, value: 0, len: 0 };
+    }
+    let v: u64 = 100 * d0 + 10 * d1 + (t[p + 2] - 48) as u64;
+    if v > 255 {
+        return Dec { ok: false, value: 0, len: 0 };
+    }
+    Dec { ok: true, value: v, len: 3 }
+}
+
+/// Rust's `read_ipv4_addr` at `t[s..e]`: the address and where it ends (the
+/// caller decides whether anything may follow).
+fn v4_at(t: &[u8], s: usize, e: usize) -> V4
+    requires s <= e && e <= t.len()
+    ensures result.ok ==> s < result.end && result.end <= e && result.lo <= 4294967295
+    ensures result.ok ==> v4_spelled_at(t, s as int, result.end as int, result.lo as int)
+{
+    let a: Dec = decimal(&t, s, e);
+    if !a.ok {
+        return V4 { ok: false, lo: 0, end: s };
+    }
+    let p1: usize = s + a.len;
+    if p1 >= e || t[p1] != 46 {
+        return V4 { ok: false, lo: 0, end: s };
+    }
+    let b: Dec = decimal(&t, p1 + 1, e);
+    if !b.ok {
+        return V4 { ok: false, lo: 0, end: s };
+    }
+    let p2: usize = p1 + 1 + b.len;
+    if p2 >= e || t[p2] != 46 {
+        return V4 { ok: false, lo: 0, end: s };
+    }
+    let c: Dec = decimal(&t, p2 + 1, e);
+    if !c.ok {
+        return V4 { ok: false, lo: 0, end: s };
+    }
+    let p3: usize = p2 + 1 + c.len;
+    if p3 >= e || t[p3] != 46 {
+        return V4 { ok: false, lo: 0, end: s };
+    }
+    let d: Dec = decimal(&t, p3 + 1, e);
+    if !d.ok {
+        return V4 { ok: false, lo: 0, end: s };
+    }
+    let end: usize = p3 + 1 + d.len;
+    let lo: u64 = a.value * 16777216 + b.value * 65536 + c.value * 256 + d.value;
+    proof { decimal_dec(t, s as int, a.len, a.value); }
+    proof { decimal_dec(t, p1 + 1, b.len, b.value); }
+    proof { decimal_dec(t, p2 + 1, c.len, c.value); }
+    proof { decimal_dec(t, p3 + 1, d.len, d.value); }
+    proof { octets_of(a.value, b.value, c.value, d.value); }
+    proof { v4_assemble(t, s, end, lo, a.value, b.value, c.value, d.value); }
+    V4 { ok: true, lo: lo, end: end }
+}
+
+/// The value of a hexadecimal digit of either case, 16 for any other byte.
+fn hex_digit(b: u8) -> u64
+    ensures result <= 16
+{
+    if b >= 48 && b <= 57 {
+        return (b - 48) as u64;
+    }
+    if b >= 97 && b <= 102 {
+        return (b - 87) as u64;
+    }
+    if b >= 65 && b <= 70 {
+        return (b - 55) as u64;
+    }
+    16
+}
+
+/// Rust's `read_radix_max_digits(16, 4, true)` at `t[p..e]`: one to four
+/// hexadecimal digits; a fifth digit fails.
+fn group(t: &[u8], p: usize, e: usize) -> Group
+    requires p <= e && e <= t.len()
+    ensures result.ok ==> result.len >= 1 && result.len <= 4 && p + result.len <= e && result.value <= 65535
+{
+    if p >= e {
+        return Group { ok: false, value: 0, len: 0 };
+    }
+    let d0: u64 = hex_digit(t[p]);
+    if d0 >= 16 {
+        return Group { ok: false, value: 0, len: 0 };
+    }
+    if p + 1 >= e {
+        return Group { ok: true, value: d0, len: 1 };
+    }
+    let d1: u64 = hex_digit(t[p + 1]);
+    if d1 >= 16 {
+        return Group { ok: true, value: d0, len: 1 };
+    }
+    if p + 2 >= e {
+        return Group { ok: true, value: d0 * 16 + d1, len: 2 };
+    }
+    let d2: u64 = hex_digit(t[p + 2]);
+    if d2 >= 16 {
+        return Group { ok: true, value: d0 * 16 + d1, len: 2 };
+    }
+    if p + 3 >= e {
+        return Group { ok: true, value: d0 * 256 + d1 * 16 + d2, len: 3 };
+    }
+    let d3: u64 = hex_digit(t[p + 3]);
+    if d3 >= 16 {
+        return Group { ok: true, value: d0 * 256 + d1 * 16 + d2, len: 3 };
+    }
+    if p + 4 < e && hex_digit(t[p + 4]) < 16 {
+        return Group { ok: false, value: 0, len: 0 };
+    }
+    Group { ok: true, value: d0 * 4096 + d1 * 256 + d2 * 16 + d3, len: 4 }
+}
+
+/// Position after the separator of group `k`: `i` itself for the first group,
+/// `i + 1` after a `:`, or `usize::MAX` when the separator is missing.
+fn after_sep(t: &[u8], i: usize, e: usize, k: usize) -> usize
+    requires i <= e && e <= t.len()
+    ensures result == usize::MAX || (result >= i && result <= e && result <= i + 1)
+{
+    if k == 0 {
+        return i;
+    }
+    if i < e && t[i] == 58 {
+        return i + 1;
+    }
+    usize::MAX
+}
+
+/// Rust's `read_groups` over `limit` slots of `out`, starting at `t[s..e]`.
+fn groups(t: &[u8], s: usize, e: usize, limit: usize, out: &mut [u64; 8]) -> Run
+    requires s <= e && e <= t.len() && limit <= 8
+    ensures result.n <= limit && s <= result.end && result.end <= e
+    ensures result.v4 ==> result.n >= 2
+{
+    let mut i: usize = s;
+    let mut k: usize = 0;
+    while k < limit
+        invariant k <= limit && limit <= 8 && s <= i && i <= e && e <= t.len()
+        decreases limit - k
+    {
+        if k + 1 < limit {
+            let q: usize = after_sep(&t, i, e, k);
+            if q <= e {
+                let a: V4 = v4_at(&t, q, e);
+                if a.ok {
+                    out[k] = a.lo / 65536;
+                    out[k + 1] = a.lo % 65536;
+                    return Run { n: k + 2, v4: true, end: a.end };
+                }
+            }
+        }
+        let q: usize = after_sep(&t, i, e, k);
+        if q > e {
+            return Run { n: k, v4: false, end: i };
+        }
+        let g: Group = group(&t, q, e);
+        if !g.ok {
+            return Run { n: k, v4: false, end: i };
+        }
+        out[k] = g.value;
+        i = q + g.len;
+        k += 1;
+    }
+    Run { n: limit, v4: false, end: i }
+}
+
+/// The low 16 bits: the group itself for a group value.
+fn low16(x: u64) -> u64
+    ensures result <= 65535
+    ensures x <= 65535 ==> result == x
+{
+    x % 65536
+}
+
+/// Group `k` of the address assembled from `hn` head groups and `tn` tail groups.
+fn seg(head: &[u64; 8], tail: &[u64; 8], hn: usize, tn: usize, k: usize) -> u64
+    requires hn + tn <= 8 && k < 8
+    ensures result <= 65535
+{
+    if k < hn {
+        return low16(head[k]);
+    }
+    if k + tn >= 8 {
+        return low16(tail[k + tn - 8]);
+    }
+    0
+}
+
+/// Rust's `read_ipv6_addr` at `t[s..e]`: the address and where the reading stopped.
+fn v6_at(t: &[u8], s: usize, e: usize) -> V6
+    requires s <= e && e <= t.len()
+    ensures result.ok ==> s <= result.end && result.end <= e
+{
+    let mut head: [u64; 8] = [0; 8];
+    let mut tail: [u64; 8] = [0; 8];
+    let h: Run = groups(&t, s, e, 8, &mut head);
+    let mut tn: usize = 0;
+    let mut end: usize = h.end;
+    if h.n < 8 {
+        // An embedded IPv4 address may only end the address.
+        if h.v4 {
+            return V6 { ok: false, hi: 0, lo: 0, end: s };
+        }
+        if e - h.end < 2 || t[h.end] != 58 || t[h.end + 1] != 58 {
+            return V6 { ok: false, hi: 0, lo: 0, end: s };
+        }
+        // `::` stands for at least one zero group.
+        let r: Run = groups(&t, h.end + 2, e, 7 - h.n, &mut tail);
+        tn = r.n;
+        end = r.end;
+    }
+    let s0: u64 = seg(&head, &tail, h.n, tn, 0);
+    let s1: u64 = seg(&head, &tail, h.n, tn, 1);
+    let s2: u64 = seg(&head, &tail, h.n, tn, 2);
+    let s3: u64 = seg(&head, &tail, h.n, tn, 3);
+    let s4: u64 = seg(&head, &tail, h.n, tn, 4);
+    let s5: u64 = seg(&head, &tail, h.n, tn, 5);
+    let s6: u64 = seg(&head, &tail, h.n, tn, 6);
+    let s7: u64 = seg(&head, &tail, h.n, tn, 7);
+    V6 {
+        ok: true,
+        hi: s0 * 281474976710656 + s1 * 4294967296 + s2 * 65536 + s3,
+        lo: s4 * 281474976710656 + s5 * 4294967296 + s6 * 65536 + s7,
+        end: end,
+    }
+}
+
+/// Every byte of `t[s..e]` is a `v6_char`.
+fn v6_chars(t: &[u8], s: usize, e: usize) -> bool
+    requires s <= e && e <= t.len()
+    ensures result ==> forall |i in s..e| v6_char(t[i])
+{
+    let mut i: usize = s;
+    while i < e
+        invariant s <= i && i <= e && e <= t.len()
+        invariant forall |j in s..i| v6_char(t[j])
+        decreases e - i
+    {
+        let b: u8 = t[i];
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102) || (b >= 65 && b <= 70) || b == 58 || b == 46) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Every byte of `t` is a `v6_lower`.
+fn v6_lowers(t: &[u8]) -> bool
+    ensures result ==> forall |i in 0..t.len()| v6_lower(t[i])
+{
+    let mut i: usize = 0;
+    while i < t.len()
+        invariant i <= t.len()
+        invariant forall |j in 0..i| v6_lower(t[j])
+        decreases t.len() - i
+    {
+        let b: u8 = t[i];
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102) || b == 58 || b == 46) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub fn parse_v4(text: &[u8]) -> Ip {
+    let a: V4 = v4_at(&text, 0, text.len());
+    if !a.ok || a.end != text.len() {
+        return NONE;
+    }
+    Ip { family: 4, hi: 0, lo: a.lo }
+}
+
+pub fn parse_v6(text: &[u8]) -> Ip {
+    let e: usize = text.len();
+    // Only these bytes and lengths can be read (the screen changes no answer).
+    if e < 2 || e > 45 || !v6_chars(&text, 0, e) {
+        return NONE;
+    }
+    let a: V6 = v6_at(&text, 0, e);
+    if !a.ok || a.end != e {
+        return NONE;
+    }
+    Ip { family: 6, hi: a.hi, lo: a.lo }
+}
+
+pub fn parse(text: &[u8]) -> Ip {
+    let a: Ip = parse_v4(&text);
+    if a.family == 4 {
+        return a;
+    }
+    parse_v6(&text)
+}
+
+/// The lowercase hexadecimal digit `d`.
+fn hex_char(d: u64) -> u8
+    requires d <= 15
+    ensures (result >= 48 && result <= 57) || (result >= 97 && result <= 102)
+{
+    if d < 10 { (d + 48) as u8 } else { (d + 87) as u8 }
+}
+
+/// Writes the lowercase hexadecimal digits of `g` (no leading zeros) at `out[n..]`.
+fn put_hex(out: &mut [u8; 48], n: usize, g: u64) -> usize
+    requires n + 4 <= 48 && g <= 65535
+    ensures result <= n + 4 && result >= n + 1
+{
+    let mut m: usize = n;
+    if g >= 4096 {
+        out[m] = hex_char(g / 4096);
+        m += 1;
+    }
+    if g >= 256 {
+        out[m] = hex_char((g / 256) % 16);
+        m += 1;
+    }
+    if g >= 16 {
+        out[m] = hex_char((g / 16) % 16);
+        m += 1;
+    }
+    out[m] = hex_char(g % 16);
+    m + 1
+}
+
+/// Writes the decimal digits of `v` (no leading zeros) at `out[n..]`.
+fn put_dec(out: &mut [u8; 48], n: usize, v: u64) -> usize
+    requires n + 3 <= 48 && v <= 255
+    ensures result <= n + 3 && result >= n + 1
+{
+    let mut m: usize = n;
+    if v >= 100 {
+        out[m] = (v / 100 + 48) as u8;
+        m += 1;
+    }
+    if v >= 10 {
+        out[m] = ((v / 10) % 10 + 48) as u8;
+        m += 1;
+    }
+    out[m] = (v % 10 + 48) as u8;
+    m + 1
+}
+
+/// The dotted decimal of the IPv4 address `a` at `out[n..]`.
+fn put_v4(out: &mut [u8; 48], n: usize, a: u64) -> usize
+    requires n + 15 <= 48 && a <= 4294967295
+    ensures result <= n + 15 && result >= n + 7
+{
+    let mut m: usize = put_dec(&mut out, n, a / 16777216);
+    out[m] = 46;
+    m = put_dec(&mut out, m + 1, (a / 65536) % 256);
+    out[m] = 46;
+    m = put_dec(&mut out, m + 1, (a / 256) % 256);
+    out[m] = 46;
+    put_dec(&mut out, m + 1, a % 256)
+}
+
+/// Group `k` of the IPv6 address `hi`, `lo`.
+fn group_of(hi: u64, lo: u64, k: usize) -> u64
+    requires k < 8
+    ensures result <= 65535
+{
+    let w: u64 = if k < 4 { hi } else { lo };
+    let j: usize = k % 4;
+    if j == 0 {
+        return w / 281474976710656;
+    }
+    if j == 1 {
+        return (w / 4294967296) % 65536;
+    }
+    if j == 2 {
+        return (w / 65536) % 65536;
+    }
+    w % 65536
+}
+
+/// The eight groups of an IPv6 address.
+fn groups_of(hi: u64, lo: u64, g: &mut [u64; 8])
+    ensures forall |k in 0..8| g[k] <= 65535
+{
+    let mut k: usize = 0;
+    while k < 8
+        invariant k <= 8
+        invariant forall |j in 0..k| g[j] <= 65535
+        decreases 8 - k
+    {
+        g[k] = group_of(hi, lo, k);
+        k += 1;
+    }
+}
+
+/// `impl Display for Ipv6Addr`: the IPv4-mapped form `::ffff:a.b.c.d`, otherwise the
+/// groups with the first longest run of at least two zero groups written as `::`.
+fn render6(hi: u64, lo: u64, out: &mut [u8; 48]) -> usize
+    ensures result >= 2 && result <= MAX_TEXT
+{
+    if hi == 0 && lo / 4294967296 == 65535 {
+        out[0] = 58;
+        out[1] = 58;
+        out[2] = 102;
+        out[3] = 102;
+        out[4] = 102;
+        out[5] = 102;
+        out[6] = 58;
+        return put_v4(&mut out, 7, lo % 4294967296);
+    }
+    let mut segs: [u64; 8] = [0; 8];
+    groups_of(hi, lo, &mut segs);
+    let mut zs: usize = 0;
+    let mut zl: usize = 0;
+    let mut cs: usize = 0;
+    let mut cl: usize = 0;
+    let mut k: usize = 0;
+    while k < 8
+        invariant k <= 8 && cl <= k && cs <= k && zl <= k && zs + zl <= k && cs + cl <= k
+        decreases 8 - k
+    {
+        if segs[k] == 0 {
+            if cl == 0 {
+                cs = k;
+            }
+            cl += 1;
+            if cl > zl {
+                zs = cs;
+                zl = cl;
+            }
+        } else {
+            cl = 0;
+        }
+        k += 1;
+    }
+    let mut n: usize = 0;
+    if zl > 1 {
+        let mut a: usize = 0;
+        while a < zs
+            invariant a <= zs && zs + zl <= 8 && zl > 1 && n <= 5 * a
+            invariant forall |j in 0..8| segs[j] <= 65535
+            decreases zs - a
+        {
+            if a > 0 {
+                out[n] = 58;
+                n += 1;
+            }
+            n = put_hex(&mut out, n, segs[a]);
+            a += 1;
+        }
+        out[n] = 58;
+        out[n + 1] = 58;
+        n += 2;
+        let mut b: usize = zs + zl;
+        while b < 8
+            invariant zs + zl <= b && b <= 8 && zl > 1 && n <= 5 * zs + 2 + 5 * (b - zs - zl)
+            invariant n >= 2
+            invariant forall |j in 0..8| segs[j] <= 65535
+            decreases 8 - b
+        {
+            if b > zs + zl {
+                out[n] = 58;
+                n += 1;
+            }
+            n = put_hex(&mut out, n, segs[b]);
+            b += 1;
+        }
+        return n;
+    }
+    let mut a: usize = 0;
+    while a < 8
+        invariant a <= 8 && n >= a
+        invariant (a == 0 && n == 0) || (a > 0 && n + 1 <= 5 * a)
+        invariant forall |j in 0..8| segs[j] <= 65535
+        decreases 8 - a
+    {
+        if a > 0 {
+            out[n] = 58;
+            n += 1;
+        }
+        n = put_hex(&mut out, n, segs[a]);
+        a += 1;
+    }
+    n
+}
+
+pub fn canonical(text: &[u8]) -> Ip {
+    let a: Ip = parse_v4(&text);
+    if a.family == 4 {
+        // Every text `Ipv4Addr::from_str` reads is its own rendering.
+        return a;
+    }
+    if text.len() < 2 || text.len() > MAX_TEXT || !v6_lowers(&text) {
+        return NONE;
+    }
+    let b: Ip = parse_v6(&text);
+    if b.family != 6 {
+        return NONE;
+    }
+    let mut buf: [u8; 48] = [0; 48];
+    let n: usize = render6(b.hi, b.lo, &mut buf);
+    if n != text.len() {
+        return NONE;
+    }
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n == text.len() && n <= MAX_TEXT
+        decreases n - i
+    {
+        if text[i] != buf[i] {
+            return NONE;
+        }
+        i += 1;
+    }
+    b
+}
+
+pub fn format(a: Ip, out: &mut [u8]) -> usize {
+    let mut buf: [u8; 48] = [0; 48];
+    let mut n: usize = 0;
+    if a.family == 4 {
+        if a.lo > 4294967295 {
+            return 0;
+        }
+        n = put_v4(&mut buf, 0, a.lo);
+    } else if a.family == 6 {
+        n = render6(a.hi, a.lo, &mut buf);
+    } else {
+        return 0;
+    }
+    if n > out.len() {
+        return 0;
+    }
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n <= out.len() && n <= MAX_TEXT
+        invariant forall |j in n..out.len()| out[j] == old(out)[j]
+        decreases n - i
+    {
+        out[i] = buf[i];
+        i += 1;
+    }
+    n
+}
+
+/// `::ffff:a.b.c.d`.
+fn is_mapped(a: Ip) -> bool
+    ensures result == (a.family == 6 && a.hi == 0 && a.lo / 4294967296 == 65535)
+{
+    a.family == 6 && a.hi == 0 && a.lo / 4294967296 == 65535
+}
+
+pub fn to_ipv4_mapped(a: Ip) -> Ip {
+    if is_mapped(a) {
+        return Ip { family: 4, hi: 0, lo: a.lo % 4294967296 };
+    }
+    NONE
+}
+
+pub fn to_canonical(a: Ip) -> Ip {
+    if is_mapped(a) {
+        return Ip { family: 4, hi: 0, lo: a.lo % 4294967296 };
+    }
+    a
+}
+
+pub fn is_loopback(a: Ip) -> bool {
+    (a.family == 4 && a.lo / 16777216 == 127) || (a.family == 6 && a.hi == 0 && a.lo == 1)
+}
+
+pub fn is_unspecified(a: Ip) -> bool {
+    (a.family == 4 && a.lo == 0) || (a.family == 6 && a.hi == 0 && a.lo == 0)
+}
+
+pub fn is_private(a: Ip) -> bool {
+    a.family == 4 && (a.lo / 16777216 == 10 || a.lo / 1048576 == 2753 || a.lo / 65536 == 49320)
+}
+
+pub fn is_link_local(a: Ip) -> bool {
+    (a.family == 4 && a.lo / 65536 == 43518) || (a.family == 6 && a.hi / 18014398509481984 == 1018)
+}
+
+pub fn is_unique_local(a: Ip) -> bool {
+    a.family == 6 && a.hi / 144115188075855872 == 126
+}
+
+/// Rust's `read_decimal` of a `u16` (`limit` 65535) or `u32` (`limit` 4294967295)
+/// after the separator `sep` at `t[p..e]`: one or more digits, leading zeros
+/// allowed, failing when the value passes `limit`.
+fn number_after(t: &[u8], p: usize, e: usize, sep: u8, limit: u64) -> Num
+    requires p <= e && e <= t.len() && limit >= 9 && limit <= 4294967295
+    ensures result.ok ==> result.value <= limit && p < result.end && result.end <= e
+{
+    if p >= e || t[p] != sep {
+        return Num { ok: false, value: 0, end: p };
+    }
+    let mut i: usize = p + 1;
+    let mut v: u64 = 0;
+    while i < e && is_dec(t[i])
+        invariant p + 1 <= i && i <= e && e <= t.len() && v <= limit
+        decreases e - i
+    {
+        let d: u64 = (t[i] - 48) as u64;
+        if v > (limit - d) / 10 {
+            return Num { ok: false, value: 0, end: p };
+        }
+        v = v * 10 + d;
+        i += 1;
+    }
+    if i == p + 1 {
+        return Num { ok: false, value: 0, end: p };
+    }
+    Num { ok: true, value: v, end: i }
+}
+
+pub fn parse_socket(text: &[u8]) -> Socket {
+    let e: usize = text.len();
+    let a: V4 = v4_at(&text, 0, e);
+    if a.ok {
+        let port: Num = number_after(&text, a.end, e, 58, 65535);
+        if !port.ok || port.end != e {
+            return NO_SOCKET;
+        }
+        return Socket { family: 4, hi: 0, lo: a.lo, port: port.value as u16, scope: 0 };
+    }
+    if e < 1 || text[0] != 91 {
+        return NO_SOCKET;
+    }
+    let b: V6 = v6_at(&text, 1, e);
+    if !b.ok {
+        return NO_SOCKET;
+    }
+    let mut at: usize = b.end;
+    let mut scope: u64 = 0;
+    let sc: Num = number_after(&text, at, e, 37, 4294967295);
+    if sc.ok {
+        scope = sc.value;
+        at = sc.end;
+    }
+    if at >= e || text[at] != 93 {
+        return NO_SOCKET;
+    }
+    let port: Num = number_after(&text, at + 1, e, 58, 65535);
+    if !port.ok || port.end != e {
+        return NO_SOCKET;
+    }
+    Socket { family: 6, hi: b.hi, lo: b.lo, port: port.value as u16, scope: scope as u32 }
+}

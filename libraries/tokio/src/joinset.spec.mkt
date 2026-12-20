@@ -1,0 +1,145 @@
+// A bounded spawner in the role of tokio's `JoinSet`: at most `limit`
+// workers run at once, and `join_all` waits until none runs.
+//
+// Task handles are linear and cannot be stored in a vector (kotowari 0.2:
+// a container of linear values can never be consumed), so the set counts
+// workers instead of holding their handles. `admit` waits (in arrival order)
+// for room and returns a linear `Slot`; move the slot into the spawned task
+// and end the task with `Slot::finish(value)`. The caller detaches the
+// task's handle at once (`task_detach`), so no handle is ever leaked; the
+// slot, which cannot be dropped, is what `join_all` waits for. If
+// `task::spawn` fails, the slot is lost inside the unspawned closure: call
+// `spawn_failed(id)` with the id read before spawning. Finishing and
+// `spawn_failed` act once per id, so neither can count a worker twice.
+//
+// The bound is a lock invariant: `Running` refines `running <= limit`.
+
+pub struct Running {
+    limit: u64,
+    running: u64,
+} invariant |r| r.running <= r.limit
+
+pub struct SetState {
+    run: Running,
+    closed: bool,
+    next_id: u64,
+    live: Vec<u64>,
+    results: Vec<u64>,
+    lost: u64,
+    queue: Waiters,
+    joiner: bool,
+    joiner_task: u64,
+}
+
+pub struct JoinSet {
+    cell: Option<Shared<Mutex<SetState>>>,
+}
+
+pub struct SlotInner {
+    cell: Option<Shared<Mutex<SetState>>>,
+    id: u64,
+}
+
+/// One admitted worker; `finish` it from the worker's task.
+#[linear]
+pub struct Slot {
+    inner: SlotInner,
+}
+
+/// A set running at most `limit` workers at once (at least one).
+pub fn join_set(limit: u64) -> Result<JoinSet, WaitError>
+    uses alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => ((e.kind == INVALID && limit == 0) || e.kind == NO_MEMORY) && e.status == 0,
+    };
+
+example join_set(0) admits Err(WaitError { kind: INVALID, status: 0 });
+example join_set(0) forbids Err(WaitError { kind: TIMEOUT, status: 0 });
+
+impl JoinSet {
+    /// Another handle to the same set; `None` for a detached handle.
+    pub fn clone(&self) -> Option<JoinSet>
+        ensures match self.cell { None => match result { Some(_) => false, None => true }, Some(_) => true };
+
+    /// Wait (in arrival order, until `deadline_ms`) until fewer than `limit`
+    /// workers run, and count one more.
+    pub fn admit(&self, deadline_ms: u64) -> Result<Slot, WaitError>
+        uses alloc, thread, time
+        ensures match result {
+            Ok(_) => true,
+            Err(e) => 1 <= e.kind && e.kind <= 5 && -4095 <= e.status && e.status <= 0,
+        }
+        ensures match self.cell {
+            None => match result { Ok(_) => false, Err(e) => e.kind == CLOSED },
+            Some(_) => true,
+        };
+
+    /// Uncount the slot `id` whose task never started. Returns whether `id`
+    /// was still counted.
+    pub fn spawn_failed(&self, id: u64) -> bool
+        uses alloc, thread
+        ensures match self.cell { None => !result, Some(_) => true };
+
+    /// Workers counted now.
+    pub fn running(&self) -> u64
+        uses thread
+        ensures match self.cell { None => result == 0, Some(_) => true };
+
+    /// Results that could not be recorded for lack of memory.
+    pub fn lost(&self) -> u64
+        uses thread
+        ensures match self.cell { None => result == 0, Some(_) => true };
+
+    /// Wait until no worker runs, then return the `(id, value)` pairs
+    /// recorded since the last `join_all`, in finishing order. One joiner at
+    /// a time: a second concurrent joiner gets `INVALID`.
+    pub fn join_all(&self, deadline_ms: u64) -> Result<Vec<u64>, WaitError>
+        uses alloc, thread, time
+        ensures match result {
+            Ok(_) => true,
+            Err(e) => 1 <= e.kind && e.kind <= 5 && -4095 <= e.status && e.status <= 0,
+        }
+        ensures match self.cell {
+            None => match result { Ok(_) => false, Err(e) => e.kind == CLOSED },
+            Some(_) => true,
+        };
+
+    /// Refuse new admissions; waiting admitters wake with `CLOSED`. Workers
+    /// already admitted run and finish as usual.
+    pub fn close(&self) -> bool
+        uses thread
+        ensures match self.cell { None => !result, Some(_) => true };
+}
+
+example JoinSet::clone(JoinSet { cell: None }) admits None;
+example JoinSet::clone(JoinSet { cell: None }) forbids Some(JoinSet { cell: None });
+example JoinSet::admit(JoinSet { cell: None }, 5) admits Err(WaitError { kind: CLOSED, status: 0 });
+example JoinSet::admit(JoinSet { cell: None }, 5) forbids Err(WaitError { kind: TIMEOUT, status: 0 });
+example JoinSet::spawn_failed(JoinSet { cell: None }, 3) admits false;
+example JoinSet::spawn_failed(JoinSet { cell: None }, 3) forbids true;
+example JoinSet::running(JoinSet { cell: None }) admits 0;
+example JoinSet::running(JoinSet { cell: None }) forbids 1;
+example JoinSet::lost(JoinSet { cell: None }) admits 0;
+example JoinSet::lost(JoinSet { cell: None }) forbids 1;
+example JoinSet::join_all(JoinSet { cell: None }, 5) admits Err(WaitError { kind: CLOSED, status: 0 });
+example JoinSet::join_all(JoinSet { cell: None }, 5) forbids Err(WaitError { kind: TIMEOUT, status: 0 });
+example JoinSet::close(JoinSet { cell: None }) admits false;
+example JoinSet::close(JoinSet { cell: None }) forbids true;
+
+impl Slot {
+    /// The slot's id (for `spawn_failed`).
+    pub fn id(&self) -> u64
+        ensures result == self.inner.id;
+
+    /// Record `value` and uncount the worker. Returns whether the slot was
+    /// still counted.
+    pub fn finish(self, value: u64) -> bool
+        uses alloc, thread
+        ensures match self.inner.cell { None => !result, Some(_) => true };
+}
+
+example Slot::id(Slot { inner: SlotInner { cell: None, id: 4 } }) admits 4;
+example Slot::id(Slot { inner: SlotInner { cell: None, id: 4 } }) forbids 5;
+example Slot::finish(Slot { inner: SlotInner { cell: None, id: 4 } }, 9) admits false;
+example Slot::finish(Slot { inner: SlotInner { cell: None, id: 4 } }, 9) forbids true;

@@ -70,6 +70,49 @@ changing a pin. The inspector leaves the source and pins unchanged.
 Use the [release procedure](../README.md#modular-contract-verification)
 to check actual source and evidence.
 
+## Symbolic callers
+
+The [symbolic caller check](symbolic.py) makes a disposable copy of an
+export and appends a private, ordinary function for each pinned model.
+Each function calls its model twice on arbitrary inputs satisfying the
+preconditions. Both calls may share immutable borrows. Owned values and
+mutable referents have separate parameters, equal at entry. One assertion
+compares the results and **all** final mutable referents together.
+
+From the repository root, use a fresh directory and an immutable compiler.
+The reports for these augmented programs are separate from release coverage.
+
+```sh
+set -eu
+work=$(mktemp -d)
+cp target/release/kamotsu "$work/kamotsu"
+for name in iroha_config iroha iroha_p2p
+do
+    python3 -B libraries/checkout.py --export-services "$name" "$work/$name"
+    python3 -B libraries/studies/host-callers/contracts/symbolic.py \
+        "$work/$name" "$name" --kamotsu "$work/kamotsu" \
+        --report "$work/$name.symbolic.json" --release "$work/$name.symbolic"
+done
+```
+
+Omit `--release` for coverage alone. With a new release directory, the
+runner also performs two independent verifications with the evidence
+cache disabled, checks the capability policy and proof bytes, and
+requires a byte-identical locked rebuild. The artifacts are unreviewed.
+
+The check compares both source trees, requires a distinct assertion for
+every imported model and verifies the original ordered IDs and classes
+after removing the new callers. It also checks the replay counts and
+the [exact set of symbolic assertions](inventory.json). The latter is
+SHA-256 of the sorted assertion IDs, each terminated by one line feed.
+Of 361 paired calls, 311 assertions used the symbolic selector and
+50 used ordinary proofs. Another 42 obligations checked preconditions.
+The [symbolic rule](../../../../kotowari/A3-native-linear.md#symbolic-callers)
+can prove equal outputs even for a body too large to expand. Some assertions
+already follow from ordinary contracts. The [compiler regressions](../../../../crates/kamotsu/tests/native_proofs.rs)
+also exercise the values computed by a branching model, repeated writes,
+false postconditions, changed evidence and incomplete expansion.
+
 ## Historical regression vectors
 
 These 4,095 equations exercise the same 182 functions independently of

@@ -1,0 +1,129 @@
+/// Day names from Sunday, three bytes each.
+const DAY_NAMES: [u8; 21] = [
+    83, 117, 110, 77, 111, 110, 84, 117, 101, 87, 101, 100, 84, 104, 117, 70, 114, 105,
+    83, 97, 116,
+];
+
+/// Month names from January, three bytes each.
+const MONTH_NAMES: [u8; 36] = [
+    74, 97, 110, 70, 101, 98, 77, 97, 114, 65, 112, 114, 77, 97, 121, 74, 117, 110, 74,
+    117, 108, 65, 117, 103, 83, 101, 112, 79, 99, 116, 78, 111, 118, 68, 101, 99,
+];
+
+/// Two decimal digits of `v` at `out[pos..pos+2)`.
+fn put2(out: &mut [u8], pos: usize, v: u64)
+    requires v < 100 && pos < out.len() && out.len() - pos >= 2
+    ensures out.len() == old(out).len()
+{
+    let hi: u64 = v / 10;
+    let lo: u64 = v % 10;
+    out[pos] = 48 + (hi as u8);
+    out[pos + 1] = 48 + (lo as u8);
+}
+
+/// Three name bytes `names[3k..3k+3)` at `out[pos..pos+3)`.
+fn put3(out: &mut [u8], pos: usize, names: &[u8], k: u64)
+    requires pos < out.len() && out.len() - pos >= 3 && names.len() >= 3
+    ensures out.len() == old(out).len()
+{
+    if k > 11 {
+        return;
+    }
+    let i: usize = (k as usize) * 3;
+    if i > names.len() || names.len() - i < 3 {
+        return;
+    }
+    out[pos] = names[i];
+    out[pos + 1] = names[i + 1];
+    out[pos + 2] = names[i + 2];
+}
+
+pub fn http_date(secs: i64, out: &mut [u8]) -> usize {
+    if secs < 0 || secs > MAX_SECS || out.len() < DATE_LEN {
+        return 0;
+    }
+    let s: u64 = secs as u64;
+    let days: u64 = s / 86400;
+    let rem: u64 = s % 86400;
+    let hh: u64 = rem / 3600;
+    let mm: u64 = (rem % 3600) / 60;
+    let ss: u64 = rem % 60;
+    let wd: u64 = (days + 4) % 7;
+    // Civil date from a day count (H. Hinnant, "chrono-Compatible Low-Level Date
+    // Algorithms"); every subtraction is guarded, so a wrong step returns 0 instead
+    // of wrapping.
+    let z: u64 = days + 719468;
+    let era: u64 = z / 146097;
+    let doe: u64 = z % 146097;
+    let a: u64 = doe - doe / 1460 + doe / 36524;
+    let q: u64 = doe / 146096;
+    if q > a {
+        return 0;
+    }
+    let yoe: u64 = (a - q) / 365;
+    if yoe > 399 {
+        return 0;
+    }
+    let base: u64 = 365 * yoe + yoe / 4 - yoe / 100;
+    if base > doe {
+        return 0;
+    }
+    let doy: u64 = doe - base;
+    if doy > 365 {
+        return 0;
+    }
+    let mp: u64 = (5 * doy + 2) / 153;
+    let first: u64 = (153 * mp + 2) / 5;
+    if first > doy {
+        return 0;
+    }
+    let d: u64 = doy - first + 1;
+    let m: u64 = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y0: u64 = yoe + era * 400;
+    let y: u64 = if m <= 2 { y0 + 1 } else { y0 };
+    if d < 1 || d > 31 || m < 1 || m > 12 || y > 9999 || hh > 23 || mm > 59 || ss > 59 || wd > 6 {
+        return 0;
+    }
+    let days_t: [u8; 21] = DAY_NAMES;
+    let months_t: [u8; 36] = MONTH_NAMES;
+    put3(&mut out, 0, &days_t, wd);
+    out[3] = 44;
+    out[4] = 32;
+    put2(&mut out, 5, d);
+    out[7] = 32;
+    put3(&mut out, 8, &months_t, m - 1);
+    out[11] = 32;
+    put2(&mut out, 12, y / 100);
+    put2(&mut out, 14, y % 100);
+    out[16] = 32;
+    put2(&mut out, 17, hh);
+    out[19] = 58;
+    put2(&mut out, 20, mm);
+    out[22] = 58;
+    put2(&mut out, 23, ss);
+    out[25] = 32;
+    out[26] = 71;
+    out[27] = 77;
+    out[28] = 84;
+    DATE_LEN
+}
+
+#[test]
+fn dates_print_for_the_native_comparison() uses io {
+    // Known answers are checked by the conformance driver against Python's
+    // email.utils.formatdate(usegmt=True); here the interpreter and the native
+    // build must agree byte for byte.
+    let mut out: [u8; 29] = [0u8; 29];
+    let a: usize = http_date(0, &mut out);
+    print_bytes(&out);
+    println();
+    let b: usize = http_date(784111777, &mut out);
+    print_bytes(&out);
+    println();
+    let c: usize = http_date(253402300799, &mut out);
+    print_bytes(&out);
+    println();
+    let d: usize = http_date(951782400, &mut out);
+    print_bytes(&out);
+    println();
+}

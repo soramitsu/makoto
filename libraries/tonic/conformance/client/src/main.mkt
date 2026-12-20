@@ -1,0 +1,729 @@
+// Conformance driver for the tonic library: unary gRPC calls through a `tn_pool` pool,
+// driven line by line from standard input by `conformance/run.py`.
+//
+//   tonic_conformance HOST PORT SERVER_NAME AUTHORITY CA CERT KEY PINS WORKERS QUEUE
+//
+// CA, CERT and KEY are PEM files (`-` for none); PINS is a file of raw 32-octet SHA-256
+// digests (`-` for none). Commands on standard input, one per line, tokens separated by
+// single spaces:
+//
+//   C ID PATH LEN FILL TIMEOUT_MS MAX_RECV TIMED TOKEN_LEN
+//       One call of PATH with a LEN-octet message (octet i is (i + FILL) mod 251), a
+//       deadline TIMEOUT_MS from now (0: none), a response limit MAX_RECV, grpc-timeout
+//       when TIMED is 1, and a bearer token of TOKEN_LEN octets `a`. Prints
+//       R ID ok kind code sent refused fresh h2 http net body_len adler msg_hex details_len ms
+//   P ID CALLS TASKS PATH LEN TIMEOUT_MS MAX_RECV EVERY
+//       CALLS echo calls spread over TASKS tasks; each response must equal its request.
+//       Prints `G ID done ok` about every EVERY completions, then
+//       S ID calls ok bad_body failed first_kind first_code ms refused
+//       (`refused`: failed calls whose outcome says the server did not process them).
+//   W MS     waits MS milliseconds and prints `W`.
+//   Q        closes the pool and prints `BYE`.
+//
+// A malformed command prints `E` and the driver goes on.
+
+use std::task;
+
+const NEVER: u64 = 18446744073709551615;
+const LINE_CAP: usize = 2048;
+const MAX_TOKENS: usize = 12;
+
+fn arg_bytes(i: usize) -> Vec<u8>
+    uses env, alloc
+{
+    let mut buf: [u8; 4096] = [0u8; 4096];
+    let n: i64 = os_arg(i, &mut buf);
+    let mut v: Vec<u8> = vec_new();
+    if n < 1 {
+        return v;
+    }
+    let len: usize = n as usize;
+    let ok: bool = vec_try_reserve(&mut v, len);
+    if !ok {
+        return v;
+    }
+    vec_extend_from_slice(&mut v, &buf[0..len]);
+    v
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let n: usize = a.len();
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n == a.len() && n == b.len()
+        decreases n - i
+    {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+/// The decimal number `s[a..e)` (at most 18 digits), or `None`.
+fn number(s: &[u8], a: usize, e: usize) -> Option<u64> {
+    if a >= e || e > s.len() || e - a > 18 {
+        return None;
+    }
+    let mut v: u64 = 0;
+    let mut i: usize = a;
+    while i < e
+        invariant a <= i && i <= e && e <= s.len() && e - a <= 18
+        invariant v < 1000000000000000000
+        decreases e - i
+    {
+        let c: u8 = s[i];
+        if c < 48 || c > 57 {
+            return None;
+        }
+        if v >= 100000000000000000 {
+            return None;
+        }
+        v = v * 10 + ((c - 48) as u64);
+        i = i + 1;
+    }
+    Some(v)
+}
+
+fn arg_number(i: usize) -> u64
+    uses env, alloc
+{
+    let a: Vec<u8> = arg_bytes(i);
+    match number(&a, 0, a.len()) {
+        Some(v) => v,
+        None => 0,
+    }
+}
+
+/// The whole file at `path`, or an empty vector for `-` or any failure.
+fn read_file(path: &[u8]) -> Vec<u8>
+    uses fs, alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    if path.len() == 0 || same(&path, b"-") {
+        return out;
+    }
+    let h: i64 = os_open(&path, path.len(), 0);
+    if h < 0 {
+        return out;
+    }
+    let mut chunk: [u8; 4096] = [0u8; 4096];
+    let mut rounds: u64 = 0;
+    while rounds < 4096
+        decreases 4096 - rounds
+    {
+        let n: i64 = os_read(h, &mut chunk, 0, 4096);
+        if n <= 0 {
+            break;
+        }
+        let len: usize = n as usize;
+        if len > 4096 {
+            break;
+        }
+        let ok: bool = vec_try_reserve(&mut out, len);
+        if !ok {
+            break;
+        }
+        vec_extend_from_slice(&mut out, &chunk[0..len]);
+        rounds = rounds + 1;
+    }
+    let c: i64 = os_close(h);
+    out
+}
+
+/// One line of standard input (without the newline) in `buf[0..len)`.
+#[derive(Copy)]
+struct Line {
+    len: usize,
+    eof: bool,
+}
+
+fn read_line(buf: &mut [u8]) -> Line
+    uses io
+    ensures result.len <= buf.len()
+{
+    let cap: usize = buf.len();
+    let mut n: usize = 0;
+    let mut rounds: u64 = 0;
+    while rounds < 1000000
+        invariant n <= cap && cap == buf.len()
+        decreases 1000000 - rounds
+    {
+        rounds = rounds + 1;
+        let b: Option<u8> = read_byte();
+        match b {
+            None => {
+                return Line { len: n, eof: n == 0 };
+            }
+            Some(x) => {
+                if x == 10 {
+                    return Line { len: n, eof: false };
+                }
+                if n < cap {
+                    buf[n] = x;
+                    n = n + 1;
+                }
+            }
+        }
+    }
+    Line { len: n, eof: false }
+}
+
+/// The start of token `k` (0-based) of `s[0..len)`, tokens separated by single spaces;
+/// `len` when there is none.
+fn token_start(s: &[u8], len: usize, k: usize) -> usize
+    requires len <= s.len()
+    ensures result <= len
+{
+    let mut i: usize = 0;
+    let mut seen: usize = 0;
+    while i < len
+        invariant i <= len && len <= s.len() && seen <= i
+        decreases len - i
+    {
+        if seen == k {
+            return i;
+        }
+        if s[i] == 32 {
+            seen = seen + 1;
+        }
+        i = i + 1;
+    }
+    len
+}
+
+/// The end of the token that starts at `a`.
+fn token_end(s: &[u8], len: usize, a: usize) -> usize
+    requires a <= len && len <= s.len()
+    ensures a <= result && result <= len
+{
+    let mut i: usize = a;
+    while i < len
+        invariant a <= i && i <= len && len <= s.len()
+        decreases len - i
+    {
+        if s[i] == 32 {
+            return i;
+        }
+        i = i + 1;
+    }
+    len
+}
+
+/// Token `k` as a number, or `None`.
+fn tok_number(s: &[u8], len: usize, k: usize) -> Option<u64>
+    requires len <= s.len()
+{
+    let a: usize = token_start(&s, len, k);
+    let e: usize = token_end(&s, len, a);
+    number(&s, a, e)
+}
+
+/// Token `k` as bytes (empty when absent).
+fn tok_bytes(s: &[u8], len: usize, k: usize) -> Vec<u8>
+    uses alloc
+    requires len <= s.len()
+{
+    let a: usize = token_start(&s, len, k);
+    let e: usize = token_end(&s, len, a);
+    let mut v: Vec<u8> = vec_new();
+    let ok: bool = vec_try_reserve(&mut v, e - a);
+    if ok {
+        vec_extend_from_slice(&mut v, &s[a..e]);
+    }
+    v
+}
+
+/// The test message: octet i is (i + fill) mod 251.
+fn message(len: usize, fill: u64) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut v: Vec<u8> = vec_new();
+    let ok: bool = vec_try_reserve(&mut v, len);
+    if !ok {
+        return None;
+    }
+    let mut x: u64 = fill % 251;
+    let mut i: usize = 0;
+    while i < len
+        invariant i <= len && x < 251
+        decreases len - i
+    {
+        if v.len() >= vec_capacity(&v) {
+            return None;
+        }
+        vec_push(&mut v, x as u8);
+        x = x + 1;
+        if x == 251 {
+            x = 0;
+        }
+        i = i + 1;
+    }
+    Some(v)
+}
+
+/// `n` octets `a`.
+fn token_of(n: usize) -> Vec<u8>
+    uses alloc
+{
+    let mut v: Vec<u8> = vec_new();
+    let ok: bool = vec_try_reserve(&mut v, n);
+    if !ok {
+        return v;
+    }
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n
+        decreases n - i
+    {
+        if v.len() >= vec_capacity(&v) {
+            return v;
+        }
+        vec_push(&mut v, 97);
+        i = i + 1;
+    }
+    v
+}
+
+/// Adler-32 of `b` (additions only).
+fn adler(b: &[u8]) -> u64 {
+    let mut a: u64 = 1;
+    let mut s: u64 = 0;
+    let n: usize = b.len();
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n == b.len() && a < 65521 && s < 65521
+        decreases n - i
+    {
+        a = a + (b[i] as u64);
+        if a >= 65521 {
+            a = a - 65521;
+        }
+        s = s + a;
+        if s >= 65521 {
+            s = s - 65521;
+        }
+        i = i + 1;
+    }
+    s * 65536 + a
+}
+
+const HEX: [u8; 16] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102];
+
+/// Prints at most 256 octets of `b` in hexadecimal (`-` when empty).
+fn print_hex(b: &[u8])
+    uses io
+{
+    let n: usize = if b.len() < 256 { b.len() } else { 256 };
+    if n == 0 {
+        print_str("-");
+        return;
+    }
+    let digits: [u8; 16] = HEX;
+    let mut line: [u8; 512] = [0u8; 512];
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n <= 256 && n <= b.len()
+        decreases n - i
+    {
+        let v: u8 = b[i];
+        line[2 * i] = digits[(v / 16) as usize];
+        line[2 * i + 1] = digits[(v % 16) as usize];
+        i = i + 1;
+    }
+    print_bytes(&line[0..2 * n]);
+}
+
+fn b2u(b: bool) -> u64 {
+    if b { 1 } else { 0 }
+}
+
+fn deadline_for(timeout_ms: u64) -> u64
+    uses time
+{
+    if timeout_ms == 0 {
+        return NEVER;
+    }
+    let mut clk: deadline::Clock = deadline::clock();
+    clk.after(timeout_ms)
+}
+
+/// The `C` command.
+fn one_call(p: &tn_pool::Pool, line: &[u8], len: usize)
+    uses io, alloc, time, thread
+    requires len <= line.len()
+{
+    let id: Option<u64> = tok_number(&line, len, 1);
+    let path: Vec<u8> = tok_bytes(&line, len, 2);
+    let mlen: Option<u64> = tok_number(&line, len, 3);
+    let fill: Option<u64> = tok_number(&line, len, 4);
+    let timeout: Option<u64> = tok_number(&line, len, 5);
+    let max_recv: Option<u64> = tok_number(&line, len, 6);
+    let timed: Option<u64> = tok_number(&line, len, 7);
+    let tlen: Option<u64> = tok_number(&line, len, 8);
+    let mut v: [u64; 7] = [0u64; 7];
+    match id { Some(x) => { v[0] = x; } None => { print_str("E"); println(); return; } }
+    match mlen { Some(x) => { v[1] = x; } None => { print_str("E"); println(); return; } }
+    match fill { Some(x) => { v[2] = x; } None => { print_str("E"); println(); return; } }
+    match timeout { Some(x) => { v[3] = x; } None => { print_str("E"); println(); return; } }
+    match max_recv { Some(x) => { v[4] = x; } None => { print_str("E"); println(); return; } }
+    match timed { Some(x) => { v[5] = x; } None => { print_str("E"); println(); return; } }
+    match tlen { Some(x) => { v[6] = x; } None => { print_str("E"); println(); return; } }
+    if v[1] > 100000000 || v[4] > 100000000 || v[6] > 100000 {
+        print_str("E");
+        println();
+        return;
+    }
+    let made: Option<Vec<u8>> = message(v[1] as usize, v[2]);
+    let msg: Vec<u8> = match made {
+        Some(m) => m,
+        None => {
+            print_str("E");
+            println();
+            return;
+        }
+    };
+    let token: Vec<u8> = token_of(v[6] as usize);
+    let mut clk: deadline::Clock = deadline::clock();
+    let t0: u64 = clk.now();
+    let d: u64 = deadline_for(v[3]);
+    let mut reply: tn_call::Reply = tn_call::Reply { body: vec_new(), message: vec_new(), details: vec_new() };
+    let o: tn_call::Outcome = tn_pool::call(&p, &path, &token, v[5] == 1, msg, v[4] as usize, d, &mut reply);
+    let t1: u64 = clk.now();
+    print_str("R ");
+    print_uint(v[0]);
+    print_str(" ");
+    print_uint(b2u(o.ok));
+    print_str(" ");
+    print_uint(o.kind as u64);
+    print_str(" ");
+    print_uint(o.code as u64);
+    print_str(" ");
+    print_uint(b2u(o.sent));
+    print_str(" ");
+    print_uint(b2u(o.refused));
+    print_str(" ");
+    print_uint(b2u(o.fresh));
+    print_str(" ");
+    print_uint(o.h2 as u64);
+    print_str(" ");
+    print_uint(o.http as u64);
+    print_str(" ");
+    print_int(o.net);
+    print_str(" ");
+    print_uint(reply.body.len() as u64);
+    print_str(" ");
+    print_uint(adler(&reply.body));
+    print_str(" ");
+    print_hex(&reply.message);
+    print_str(" ");
+    print_uint(reply.details.len() as u64);
+    print_str(" ");
+    print_uint(if t1 >= t0 { t1 - t0 } else { 0 });
+    println();
+}
+
+/// Counts of a `P` run, shared by its tasks.
+struct Tally {
+    done: u64,
+    ok: u64,
+    bad: u64,
+    failed: u64,
+    refused: u64,
+    first_kind: u64,
+    first_code: u64,
+    finished: u64,
+}
+
+#[derive(Copy)]
+struct Snap {
+    done: u64,
+    ok: u64,
+    bad: u64,
+    failed: u64,
+    refused: u64,
+    first_kind: u64,
+    first_code: u64,
+    finished: u64,
+}
+
+fn record(t: &mut Tally, ok: bool, bad: bool, refused: bool, kind: u64, code: u64) -> u64 {
+    if t.done < 18446744073709551615 {
+        t.done = t.done + 1;
+    }
+    if ok && !bad {
+        if t.ok < 18446744073709551615 {
+            t.ok = t.ok + 1;
+        }
+    } else if ok {
+        if t.bad < 18446744073709551615 {
+            t.bad = t.bad + 1;
+        }
+    } else {
+        if t.failed == 0 {
+            t.first_kind = kind;
+            t.first_code = code;
+        }
+        if t.failed < 18446744073709551615 {
+            t.failed = t.failed + 1;
+        }
+        if refused && t.refused < 18446744073709551615 {
+            t.refused = t.refused + 1;
+        }
+    }
+    t.done
+}
+
+fn finish_task(t: &mut Tally) -> u64 {
+    if t.finished < 18446744073709551615 {
+        t.finished = t.finished + 1;
+    }
+    t.finished
+}
+
+fn snap(t: &mut Tally) -> Snap {
+    Snap {
+        done: t.done, ok: t.ok, bad: t.bad, failed: t.failed, refused: t.refused, first_kind: t.first_kind,
+        first_code: t.first_code, finished: t.finished,
+    }
+}
+
+fn tally_record(cell: &Shared<Mutex<Tally>>, ok: bool, bad: bool, refused: bool, kind: u64, code: u64) -> u64
+    uses thread
+{
+    let n: u64 = cell.with_lock(move |t: &mut Tally| record(&mut t, ok, bad, refused, kind, code));
+    n
+}
+
+fn spawn_task(q: tn_pool::Pool, mine: Shared<Mutex<Tally>>, pv: Vec<u8>, count: u64, len: usize,
+              timeout: u64, max_recv: usize, seed: u64) -> bool
+    uses alloc, net, time, thread
+{
+    let h: Result<Task<()>, AllocError> = task::spawn(move || run_task(q, mine, pv, count, len, timeout, max_recv, seed));
+    match h {
+        Ok(t) => {
+            task_detach(t);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// One task of a `P` run: `count` echo calls.
+fn run_task(p: tn_pool::Pool, cell: Shared<Mutex<Tally>>, path: Vec<u8>, count: u64, len: usize,
+            timeout: u64, max_recv: usize, seed: u64)
+    uses alloc, time, thread
+{
+    let mut reply: tn_call::Reply = tn_call::Reply { body: vec_new(), message: vec_new(), details: vec_new() };
+    let empty: [u8; 0] = [];
+    let mut k: u64 = 0;
+    while k < count
+        decreases count - k
+    {
+        let fill: u64 = (seed % 1000003) + (k % 1000003);
+        let made: Option<Vec<u8>> = message(len, fill);
+        match made {
+            None => {
+                let n: u64 = tally_record(&cell, false, false, false, 5, 8);
+            }
+            Some(msg) => {
+                let want: u64 = adler(&msg);
+                let d: u64 = deadline_for(timeout);
+                let o: tn_call::Outcome = tn_pool::call(&p, &path, &empty, true, msg, max_recv, d, &mut reply);
+                let bad: bool = reply.body.len() != len || adler(&reply.body) != want;
+                let ok: bool = o.ok;
+                let kind: u64 = o.kind as u64;
+                let code: u64 = o.code as u64;
+                let refused: bool = o.refused;
+                let n: u64 = tally_record(&cell, ok, bad, refused, kind, code);
+            }
+        }
+        k = k + 1;
+    }
+    let f: u64 = cell.with_lock(|t: &mut Tally| finish_task(&mut t));
+}
+
+/// The `P` command.
+fn parallel(p: &tn_pool::Pool, line: &[u8], len: usize)
+    uses io, alloc, net, time, thread
+    requires len <= line.len()
+{
+    let id: u64 = match tok_number(&line, len, 1) { Some(x) => x, None => 0 };
+    let calls: u64 = match tok_number(&line, len, 2) { Some(x) => x, None => 0 };
+    let tasks: u64 = match tok_number(&line, len, 3) { Some(x) => x, None => 0 };
+    let path: Vec<u8> = tok_bytes(&line, len, 4);
+    let mlen: u64 = match tok_number(&line, len, 5) { Some(x) => x, None => 0 };
+    let timeout: u64 = match tok_number(&line, len, 6) { Some(x) => x, None => 0 };
+    let max_recv: u64 = match tok_number(&line, len, 7) { Some(x) => x, None => 0 };
+    let every: u64 = match tok_number(&line, len, 8) { Some(x) => x, None => 0 };
+    if tasks == 0 || tasks > 256 || calls == 0 || mlen > 16777216 || max_recv > 16777216 || every == 0 {
+        print_str("E");
+        println();
+        return;
+    }
+    let tally: Tally = Tally { done: 0, ok: 0, bad: 0, failed: 0, refused: 0, first_kind: 0, first_code: 0, finished: 0 };
+    let made: Option<Shared<Mutex<Tally>>> = shared_try_new(Mutex::new(tally));
+    let cell: Shared<Mutex<Tally>> = match made {
+        Some(c) => c,
+        None => {
+            print_str("E");
+            println();
+            return;
+        }
+    };
+    let mut clk: deadline::Clock = deadline::clock();
+    let t0: u64 = clk.now();
+    let per: u64 = calls / tasks;
+    let extra: u64 = calls % tasks;
+    let mut spawned: u64 = 0;
+    let mut k: u64 = 0;
+    while k < tasks
+        invariant k <= tasks && spawned <= k
+        decreases tasks - k
+    {
+        let count: u64 = if k < extra && per < 18446744073709551615 { per + 1 } else { per };
+        let shared: Option<tn_pool::Pool> = tn_pool::share(&p);
+        match shared {
+            None => {}
+            Some(q) => {
+                let mine: Shared<Mutex<Tally>> = shared_clone(&cell);
+                let pv: Vec<u8> = tok_bytes(&line, len, 4);
+                let seed: u64 = k * 7919;
+                let started: bool = spawn_task(q, mine, pv, count, mlen as usize, timeout, max_recv as usize, seed);
+                if started {
+                    spawned = spawned + 1;
+                }
+            }
+        }
+        k = k + 1;
+    }
+    let mut next: u64 = every;
+    let mut rounds: u64 = 0;
+    while rounds < 100000000
+        decreases 100000000 - rounds
+    {
+        rounds = rounds + 1;
+        let until: u64 = clk.after(100);
+        let parked: i64 = task_park(until);
+        let s: Snap = cell.with_lock(|t: &mut Tally| snap(&mut t));
+        if s.done >= next {
+            print_str("G ");
+            print_uint(id);
+            print_str(" ");
+            print_uint(s.done);
+            print_str(" ");
+            print_uint(s.ok);
+            println();
+            while next <= s.done && next < 18446744073709551615 - every
+                decreases 18446744073709551615 - next
+            {
+                next = next + every;
+            }
+        }
+        if s.finished >= spawned {
+            let t1: u64 = clk.now();
+            print_str("S ");
+            print_uint(id);
+            print_str(" ");
+            print_uint(s.done);
+            print_str(" ");
+            print_uint(s.ok);
+            print_str(" ");
+            print_uint(s.bad);
+            print_str(" ");
+            print_uint(s.failed);
+            print_str(" ");
+            print_uint(s.first_kind);
+            print_str(" ");
+            print_uint(s.first_code);
+            print_str(" ");
+            print_uint(if t1 >= t0 { t1 - t0 } else { 0 });
+            print_str(" ");
+            print_uint(s.refused);
+            println();
+            return;
+        }
+    }
+}
+
+partial fn main() -> u8
+    uses io, env, fs, alloc, net, time, thread
+{
+    let host: Vec<u8> = arg_bytes(1);
+    let port: u64 = arg_number(2);
+    let server_name: Vec<u8> = arg_bytes(3);
+    let authority: Vec<u8> = arg_bytes(4);
+    let ca_path: Vec<u8> = arg_bytes(5);
+    let cert_path: Vec<u8> = arg_bytes(6);
+    let key_path: Vec<u8> = arg_bytes(7);
+    let pins_path: Vec<u8> = arg_bytes(8);
+    let workers: u64 = arg_number(9);
+    let queue: u64 = arg_number(10);
+    if port == 0 || port > 65535 {
+        print_str("usage: tonic_conformance HOST PORT SERVER_NAME AUTHORITY CA CERT KEY PINS WORKERS QUEUE");
+        println();
+        return 2;
+    }
+    let t: tn_call::Target = tn_call::Target {
+        host: host,
+        port: port as u16,
+        server_name: server_name,
+        authority: authority,
+        roots: read_file(&ca_path),
+        cert_chain: read_file(&cert_path),
+        key: read_file(&key_path),
+        pins: read_file(&pins_path),
+        connect_ms: 5000,
+        max_send: 16777216,
+    };
+    let started: Option<tn_pool::Pool> = tn_pool::start(&t, workers, queue);
+    let p: tn_pool::Pool = match started {
+        Some(p) => p,
+        None => {
+            print_str("START FAILED");
+            println();
+            return 3;
+        }
+    };
+    print_str("READY");
+    println();
+    let mut buf: [u8; 2048] = [0u8; 2048];
+    let mut rounds: u64 = 0;
+    while rounds < 100000000
+        decreases 100000000 - rounds
+    {
+        rounds = rounds + 1;
+        let ln: Line = read_line(&mut buf);
+        if ln.eof {
+            break;
+        }
+        let len: usize = ln.len;
+        if len == 0 {
+            continue;
+        }
+        let c: u8 = buf[0];
+        if c == 67 {
+            one_call(&p, &buf, len);
+        } else if c == 80 {
+            parallel(&p, &buf, len);
+        } else if c == 87 {
+            let ms: u64 = match tok_number(&buf, len, 1) { Some(x) => x, None => 0 };
+            let s: Result<(), i64> = deadline::sleep_until(deadline_for(ms));
+            print_str("W");
+            println();
+        } else if c == 81 {
+            break;
+        } else {
+            print_str("E");
+            println();
+        }
+    }
+    let closed: bool = tn_pool::close(&p);
+    print_str("BYE");
+    println();
+    0
+}

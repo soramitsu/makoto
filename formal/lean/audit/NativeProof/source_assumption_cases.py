@@ -10,11 +10,11 @@ and `assert forall … by` blocks in proof and executable code, proof `if`,
 `else if`, `else` and `match` arms, `proof { }` blocks, block expressions, `if`,
 `else if`, `else` and `match` expressions, a loop condition block and body, both
 right short-circuit operands, and a value call argument (which the model
-flattens into pieces). For the complete program the sorted ledger locations must
-equal the sorted `assume` starts plus the Axiom item's, with exactly one Axiom
-entry; for each site alone the ledger must have exactly one `assume` entry, at
-that start. In each case `check` must fail with K0203 naming every entry and
-with K0208, and a native release build must fail without leaving release files.
+flattens into pieces). Each entry must have a unique ID and match its source
+keyword and location, both together and in isolation. The audit, check and
+native release commands must each report one K0203 per entry at its location,
+with the matching kind, ID and statement. Check must also report K0208 and
+the release must report K0302 without leaving release files.
 The same program with every `assume` replaced by `assert` and the Axiom item by
 a lemma must pass `audit` with an empty ledger, `check`, a native release build
 and independent verification. A false assertion justified only by
@@ -25,7 +25,8 @@ POSITIONS places `assume` in executable positions that have no dedicated
 constructor in the model: conditions, scrutinees, left short-circuit operands,
 operands, aggregates, struct fields, index bases and indices, assignment
 places, `.len()` receivers, repeat elements, return and tail expressions,
-several and intrinsic arguments, an uncalled function. For each program the
+several and intrinsic arguments, an uncalled function, an unrolled loop and
+a diverging final operand that still carries its own assumption. For each program the
 sorted ledger locations must equal the sorted `assume` starts, every entry must
 be an `assume`, and `check` must refuse every entry.
 
@@ -36,7 +37,8 @@ specification blocks and expressions (specification function bodies,
 assertion operands, loop invariants, requires, ensures and decreases clauses,
 ghost arguments, ghost and proof initializers, lemma call arguments, proof
 conditions and scrutinees, assumed propositions, refinements, example
-arguments). For the supplied assume-containing program `check` must exit 1 with
+arguments), plus uninstantiated generic items excluded by the 0.1 profile.
+For the supplied assume-containing program `check` must exit 1 with
 the named code and without K0203; other errors are permitted. The
 statement-free variants of OTHER and the assume-free CONTROLS must pass `check`,
 CONTROLS also with an empty ledger. A specification block may contain an
@@ -57,6 +59,7 @@ script exits 1 if any outcome differs from its expectation (acceptance, another
 diagnostic, another location or an abnormal exit).
 """
 import argparse
+from collections import Counter
 import json
 import os
 from pathlib import Path
@@ -175,6 +178,9 @@ POSITIONS = [
     ('several arguments', 'fn receive(v: u8, w: u8) {} fn main() { receive({ assume true; 1u8 }, { assume true; 2u8 }); }'),
     ('intrinsic argument', 'fn main() uses io { print_bool({ assume true; true }); }'),
     ('uncalled function', 'fn main() {} fn ignored() { assume true; }'),
+    ('unrolled loop', 'fn main() { #[unroll] while ({ assume true; false }) decreases 0 { assume true; } }'),
+    ('diverging index', 'fn main() { let a = [0u8; 2]; let z = a[{ assume true; return; }]; }'),
+    ('diverging repeat element', 'fn main() { let z = [{ assume true; return; }; 2]; }'),
 ]
 # Further restricted positions refused before the ledger: (label, program, code file, code name).
 REFUSED = [
@@ -198,6 +204,8 @@ REFUSED = [
     ('decreases clause', 'fn main() { while false decreases ({ assume true; 0 }) {} }', 'makoto-syntax', 'BAD_SPEC_BLOCK'),
     ('scratch capacity', 'fn f(b: &mut [u8]) {} fn main() uses io { f(&mut scratch_bytes({ assume true; 1usize })); }',
      'makoto-front', 'NOT_CONSTANT'),
+    ('generic function', 'fn hidden<T>(x: T) { assume true; } fn main() {}', 'makoto-syntax', 'Generics'),
+    ('generic lemma', 'lemma hidden<T>(x: T) ensures true { assume true; } fn main() {}', 'makoto-syntax', 'Generics'),
 ]
 # Assume-free controls for the review's probes; the second has a statement in a specification block.
 CONTROLS = [
@@ -232,7 +240,11 @@ REGRESSIONS = [
 
 
 def code(name, crate='kamotsu'):
-    found = re.findall(rf'pub const {name}: &str = "([KE]\d+)";', (CRATES/crate/'src/codes.rs').read_text())
+    # The parser assigns a code to each Unsupported variant in a match.
+    pattern = rf'pub const {name}: &str = "([KE]\d+)";'
+    if crate == 'makoto-syntax' and name == 'Generics':
+        pattern = rf'\b{name} => "(E\d+)",'
+    found = re.findall(pattern, (CRATES/crate/'src/codes.rs').read_text())
     if len(found) != 1:
         raise ValueError(f'no unique {crate} code {name}')
     return found[0]
@@ -241,6 +253,7 @@ def code(name, crate='kamotsu'):
 LEDGER_ENTRY = code('LEDGER_ENTRY')
 OPEN = code('OPEN_OBLIGATION')
 REFUSED_CODE = code('COMPILATION_REFUSED')
+RELEASE_LEDGER = code('RELEASE_LEDGER')
 
 
 def sites(text):
@@ -297,22 +310,24 @@ class Package:
     def ledger(self, status):
         _, messages = self.run('audit', status=status)
         audit, = [m for m in messages if m['kind'] == 'audit']
+        check_diagnostics('audit', messages, audit['ledger'])
         return audit['ledger']
 
-    def refused(self, ids):
+    def refused(self, ledger):
         _, messages = self.run('check', status=1)
-        errors = [m for m in messages if m['kind'] == 'diagnostic' and m.get('severity') == 'error']
-        named = {i for i in ids if any(m['code'] == LEDGER_ENTRY and f'`{i}`' in m['message'] for m in errors)}
-        if named != set(ids) or not any(m['code'] == REFUSED_CODE for m in errors):
-            raise ValueError(f'check did not refuse the ledger entries {ids}: {errors}')
-        return errors
+        check_diagnostics('check', messages, ledger)
+        if REFUSED_CODE not in error_codes(messages):
+            raise ValueError(f'check did not report {REFUSED_CODE} for the ledger {ledger}')
+        return messages
 
-    def no_release(self):
-        status, _ = self.run('build', '--release', '--native-proofs')
+    def no_release(self, ledger):
+        _, messages = self.run('build', '--release', '--native-proofs', status=1)
+        check_diagnostics('build', messages, ledger)
+        codes = error_codes(messages)
         release = self.root/'target/release'
         left = sorted(p.name for p in release.iterdir()) if release.exists() else []
-        if status == 0 or left:
-            raise ValueError(f'native release build was not refused (status {status}, artifacts {left})')
+        if RELEASE_LEDGER not in codes or left:
+            raise ValueError(f'expected release refusal for a nonempty ledger (codes {codes}, artifacts {left})')
 
 
 def error_codes(messages):
@@ -329,46 +344,106 @@ def refused_before_ledger(pkg, text, expected):
     return codes
 
 
-def located(entry):
-    path, line, column = entry['span'].rsplit(':', 2)
-    if path != 'src/main.mkt':
-        raise ValueError(f'unexpected ledger location {entry}')
-    return int(line), int(column)
+def check_ledger(ledger, assumptions, declared=None):
+    """Compare keyword and start as a pair, preserving multiplicity but ignoring order."""
+    expected = Counter(('assume', f'src/main.mkt:{line}:{column}') for line, column in assumptions)
+    if declared is not None:
+        line, column = declared
+        expected[KEYWORD, f'src/main.mkt:{line}:{column}'] += 1
+    found = Counter((e['kind'], e['span']) for e in ledger)
+    if found != expected:
+        raise ValueError(f'ledger sites missing {expected - found}, unexpected {found - expected}')
+    ids = [e.get('id') for e in ledger]
+    if any(not isinstance(i, str) or not i.strip() for i in ids) or len(set(ids)) != len(ids):
+        raise ValueError(f'expected distinct nonempty ledger IDs, found {ids}')
+
+
+def check_diagnostics(operation, messages, ledger):
+    """Require one matching error for each ledger entry, including unused entries."""
+    expected = Counter((e['span'], f"assumption ledger: {e['kind']} `{e['id']}`: {e['statement']}")
+                       for e in ledger)
+    found = Counter()
+    for m in messages:
+        if m['kind'] == 'diagnostic' and m['code'] == LEDGER_ENTRY:
+            loc = m.get('location')
+            if m.get('severity') != 'error' or not loc:
+                raise ValueError(f'{operation} expected a located {LEDGER_ENTRY} error, found {m}')
+            found[f"{loc['file']}:{loc['line']}:{loc['column']}", m['message']] += 1
+    if found != expected:
+        raise ValueError(f'{operation} {LEDGER_ENTRY} missing {expected - found}, unexpected {found - expected}')
+
+
+def rejection_controls(ledger, messages, assumptions, declared):
+    """Mutate real output while keeping unrelated fields intact."""
+    item, = [e for e in ledger if e['kind'] == KEYWORD]
+    first, second, *rest = [e for e in ledger if e['kind'] == 'assume']
+    tail = [second, *rest]
+    check_ledger([item, first, *tail], assumptions, declared)
+    changes = [
+        ('swapped kinds', [dict(item, kind='assume'), dict(first, kind=KEYWORD), *tail]),
+        ('unknown kind', [item, dict(first, kind='unknown'), *tail]),
+        ('empty ID', [item, dict(first, id=''), *tail]),
+        ('duplicate ID', [item, dict(first, id=second['id']), *tail]),
+        ('duplicate location', [item, dict(first, span=second['span']), *tail]),
+    ]
+    for label, changed in changes:
+        try:
+            check_ledger(changed, assumptions, declared)
+        except ValueError:
+            continue
+        raise ValueError(f'accepted ledger with {label}')
+    errors = [m for m in messages if m.get('code') == LEDGER_ENTRY]
+    check_diagnostics('control', errors, ledger)
+    altered = [
+        ('missing error', errors[1:]),
+        ('duplicate error', [*errors, errors[0]]),
+        ('wrong location', [dict(errors[0], location=errors[1]['location']), *errors[1:]]),
+        ('wrong message', [dict(errors[0], message=errors[1]['message']), *errors[1:]]),
+    ]
+    for label, changed in altered:
+        try:
+            check_diagnostics('control', changed, ledger)
+        except ValueError:
+            continue
+        raise ValueError(f'accepted {LEDGER_ENTRY} diagnostics with {label}')
+    print(f'Rejected {len(changes)} altered ledgers and {len(altered)} altered sets of {LEDGER_ENTRY} errors.')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--kamotsu', required=True, type=Path)
+    parser.add_argument('--kamotsu', type=Path, help='native release compiler (default: current Cargo build)')
     args = parser.parse_args()
-    compiler = args.kamotsu.resolve(strict=True)
+    if args.kamotsu is None:
+        from mixed_receipt import release_compiler
+        args.kamotsu = release_compiler()
     expected = sites(PROGRAM)
     declared = (PROGRAM.splitlines().index(AXIOM) + 1, 1)
     with tempfile.TemporaryDirectory(prefix='makoto-source-assumptions-') as temp:
+        # Keep a single build fingerprint even if another audit rebuilds Cargo's target.
+        compiler = shutil.copy2(args.kamotsu.resolve(strict=True), Path(temp)/'kamotsu')
+        compiler.chmod(0o555)
         pkg = Package(compiler, Path(temp)/'pkg')
 
         # Every position at once.
         pkg.write(PROGRAM)
         ledger = pkg.ledger(1)
-        found = sorted(located(e) for e in ledger)
-        if found != sorted([*expected, declared]) or [e['kind'] for e in ledger].count(KEYWORD) != 1:
-            raise ValueError(f'source sites {expected} and {declared} differ from the ledger {ledger}')
-        pkg.refused([e['id'] for e in ledger])
-        pkg.no_release()
+        check_ledger(ledger, expected, declared)
+        messages = pkg.refused(ledger)
+        pkg.no_release(ledger)
+        rejection_controls(ledger, messages, expected, declared)
 
         # Each position alone, and the Axiom item alone.
         for k, site in enumerate(expected):
             pkg.write(only(k))
-            entry, = pkg.ledger(1)
-            if entry['kind'] != 'assume' or located(entry) != site:
-                raise ValueError(f'site {site} produced the ledger entry {entry}')
-            pkg.refused([entry['id']])
-            pkg.no_release()
+            ledger = pkg.ledger(1)
+            check_ledger(ledger, [site])
+            pkg.refused(ledger)
+            pkg.no_release(ledger)
         pkg.write(re.sub(r'\bassume\b', 'assert', PROGRAM))
-        entry, = pkg.ledger(1)
-        if entry['kind'] != KEYWORD or located(entry) != declared:
-            raise ValueError(f'the Axiom item produced the ledger entry {entry}')
-        pkg.refused([entry['id']])
-        pkg.no_release()
+        ledger = pkg.ledger(1)
+        check_ledger(ledger, [], declared)
+        pkg.refused(ledger)
+        pkg.no_release(ledger)
 
         # The assertion-only control is accepted end to end.
         pkg.write(re.sub(r'\bassume\b', 'assert', PROGRAM).replace(AXIOM, LEMMA, 1))
@@ -381,11 +456,10 @@ def main():
 
         # A false assertion justified only by an assumption.
         pkg.write(FALSE_PROGRAM)
-        entry, = pkg.ledger(1)
-        if located(entry) != sites(FALSE_PROGRAM)[0]:
-            raise ValueError(f'unexpected ledger entry for the false assertion: {entry}')
-        pkg.refused([entry['id']])
-        pkg.no_release()
+        ledger = pkg.ledger(1)
+        check_ledger(ledger, sites(FALSE_PROGRAM))
+        pkg.refused(ledger)
+        pkg.no_release(ledger)
         pkg.write(FALSE_PROGRAM.replace('    assume false;\n', ''))
         if pkg.ledger(0):
             raise ValueError('the false assertion without assumption has a ledger entry')
@@ -406,9 +480,8 @@ def main():
         for label, text in POSITIONS:
             pkg.write(text)
             ledger = pkg.ledger(1)
-            if sorted(located(e) for e in ledger) != sites(text) or any(e['kind'] != 'assume' for e in ledger):
-                raise ValueError(f'{label}: source sites {sites(text)} differ from the ledger {ledger}')
-            pkg.refused([e['id'] for e in ledger])
+            check_ledger(ledger, sites(text))
+            pkg.refused(ledger)
             print(f'{label}: the ledger listed exactly the {len(ledger)} source site(s) and check refused them')
         for label, text, crate, name in REFUSED:
             codes = refused_before_ledger(pkg, text, code(name, crate))

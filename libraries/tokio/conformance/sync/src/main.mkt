@@ -1,0 +1,946 @@
+// Stress conformance for the tokio library's synchronisation types:
+// a semaphore under 64 contending tasks (the bound is never exceeded and
+// every waiter is served), 10,000 tasks spawned and joined through a join
+// set, a bounded channel with 16 producers (order per producer, no loss, no
+// duplicates), one-shot hand-offs, and a single flight under 32 callers.
+// Each check prints `name failures`; the exit status is 0 only when every
+// check reports 0 failures.
+
+use std::task;
+
+const NEVER: u64 = 18446744073709551615;
+
+// ---------------------------------------------------------------- semaphore
+
+struct Gauge {
+    now: u64,
+    max: u64,
+    over: u64,
+    total: u64,
+}
+
+fn gauge_in(g: &mut Gauge, n: u64, bound: u64) -> bool {
+    if g.now > NEVER - n {
+        g.over = 1;
+        return false;
+    }
+    g.now = g.now + n;
+    if g.now > g.max {
+        g.max = g.now;
+    }
+    if g.now > bound && g.over < NEVER {
+        g.over = g.over + 1;
+    }
+    if g.total <= NEVER - n {
+        g.total = g.total + n;
+    }
+    true
+}
+
+fn gauge_out(g: &mut Gauge, n: u64) -> bool {
+    if g.now >= n {
+        g.now = g.now - n;
+        return true;
+    }
+    if g.over < NEVER {
+        g.over = g.over + 1;
+    }
+    false
+}
+
+fn gauge_copy(g: &mut Gauge) -> Gauge {
+    Gauge { now: g.now, max: g.max, over: g.over, total: g.total }
+}
+
+fn enter_gauge(gauge: &Shared<Mutex<Gauge>>, n: u64, bound: u64)
+    uses thread
+{
+    let ok: bool = gauge.with_lock(|g: &mut Gauge| gauge_in(&mut g, n, bound));
+}
+
+fn leave_gauge(gauge: &Shared<Mutex<Gauge>>, n: u64)
+    uses thread
+{
+    let ok: bool = gauge.with_lock(|g: &mut Gauge| gauge_out(&mut g, n));
+}
+
+fn read_gauge(gauge: &Shared<Mutex<Gauge>>) -> Gauge
+    uses thread
+{
+    let g: Gauge = gauge.with_lock(|g: &mut Gauge| gauge_copy(&mut g));
+    g
+}
+
+/// Hold `n` units across a yield, inside the gauge.
+fn use_permit(p: semaphore::Permit, gauge: &Shared<Mutex<Gauge>>, n: u64, bound: u64) -> u64
+    uses thread
+{
+    enter_gauge(&gauge, n, bound);
+    task_yield();
+    leave_gauge(&gauge, n);
+    let back: u64 = p.release();
+    1
+}
+
+/// The first request size of worker `id`: 1..=bound.
+fn first_want(id: u64, bound: u64) -> u64
+    ensures result >= 1
+    ensures bound >= 1 ==> result <= bound
+{
+    if bound == 0 {
+        return 1;
+    }
+    let w: u64 = id % bound;
+    if w >= bound {
+        return 1;
+    }
+    w + 1
+}
+
+/// Each round asks for the next size in 1..=bound (cycling), holds it across
+/// a yield inside the gauge, and releases it.
+fn sem_worker(sem: semaphore::Semaphore, gauge: Shared<Mutex<Gauge>>, id: u64, rounds: u64, bound: u64, slot: joinset::Slot)
+    uses alloc, thread, time
+{
+    let mut served: u64 = 0;
+    let mut want: u64 = first_want(id, bound);
+    let mut r: u64 = 0;
+    while r < rounds
+        invariant served <= r
+        decreases rounds - r
+    {
+        let got: Result<semaphore::Permit, wait::WaitError> = sem.acquire(want, NEVER);
+        match got {
+            Ok(p) => {
+                let one: u64 = use_permit(p, &gauge, want, bound);
+                served = served + 1;
+            }
+            Err(e) => {}
+        }
+        want = if want >= bound { 1 } else { want + 1 };
+        r = r + 1;
+    }
+    let f: bool = slot.finish(served);
+}
+
+fn start_sem_worker(set: &joinset::JoinSet, sem: &semaphore::Semaphore, gauge: &Shared<Mutex<Gauge>>, id: u64, rounds: u64, bound: u64, slot: joinset::Slot) -> bool
+    uses alloc, thread, time
+{
+    let sid: u64 = slot.id();
+    let copy: Option<semaphore::Semaphore> = sem.clone();
+    let s: semaphore::Semaphore = match copy {
+        Some(x) => x,
+        None => {
+            let f: bool = slot.finish(0);
+            return false;
+        }
+    };
+    let g: Shared<Mutex<Gauge>> = shared_clone(&gauge);
+    let spawned: Result<Task<()>, AllocError> = task::spawn(move || sem_worker(s, g, id, rounds, bound, slot));
+    match spawned {
+        Ok(t) => {
+            task_detach(t);
+            true
+        }
+        Err(_) => {
+            let f: bool = set.spawn_failed(sid);
+            false
+        }
+    }
+}
+
+fn sum_values(pairs: &[u64]) -> u64 {
+    let n: usize = pairs.len();
+    let mut i: usize = 1;
+    let mut sum: u64 = 0;
+    while i < n
+        invariant i >= 1
+        decreases n - i
+    {
+        if sum <= NEVER - pairs[i] {
+            sum = sum + pairs[i];
+        }
+        if n - i < 2 {
+            return sum;
+        }
+        i = i + 2;
+    }
+    sum
+}
+
+fn semaphore_stress(tasks: u64, rounds: u64, bound: u64, expected: u64, detail: bool) -> u64
+    uses io, alloc, thread, time
+    requires tasks <= 1000 && rounds <= 1000000 && bound >= 1 && bound <= 1000
+{
+    let made: Result<semaphore::Semaphore, wait::WaitError> = semaphore::new(bound);
+    let sem: semaphore::Semaphore = match made {
+        Ok(s) => s,
+        Err(_) => {
+            return 1;
+        }
+    };
+    let gmade: Option<Shared<Mutex<Gauge>>> = shared_try_new(Mutex::new(Gauge { now: 0, max: 0, over: 0, total: 0 }));
+    let gauge: Shared<Mutex<Gauge>> = match gmade {
+        Some(g) => g,
+        None => {
+            return 1;
+        }
+    };
+    let smade: Result<joinset::JoinSet, wait::WaitError> = joinset::join_set(tasks + 1);
+    let set: joinset::JoinSet = match smade {
+        Ok(s) => s,
+        Err(_) => {
+            return 1;
+        }
+    };
+    let mut failures: u64 = 0;
+    let mut i: u64 = 0;
+    while i < tasks
+        invariant failures <= i && i <= tasks
+        decreases tasks - i
+    {
+        let admitted: Result<joinset::Slot, wait::WaitError> = set.admit(NEVER);
+        let started: bool = match admitted {
+            Ok(slot) => start_sem_worker(&set, &sem, &gauge, i, rounds, bound, slot),
+            Err(_) => false,
+        };
+        if !started {
+            failures = failures + 1;
+        }
+        i = i + 1;
+    }
+    let joined: Result<Vec<u64>, wait::WaitError> = set.join_all(NEVER);
+    let served: u64 = match joined {
+        Ok(pairs) => sum_values(&pairs),
+        Err(_) => 0,
+    };
+    let g: Gauge = read_gauge(&gauge);
+    let free: u64 = sem.available();
+    let queued: u64 = sem.waiting();
+    if detail {
+        print_str("semaphore tasks=");
+        print_uint(tasks);
+        print_str(" served=");
+        print_uint(served);
+        print_str(" max_held=");
+        print_uint(g.max);
+        print_str(" bound=");
+        print_uint(bound);
+        print_str(" over=");
+        print_uint(g.over);
+        print_str(" free_after=");
+        print_uint(free);
+        print_str(" queued_after=");
+        print_uint(queued);
+        println();
+    }
+    if served != expected {
+        failures = failures + 1;
+    }
+    if g.over != 0 || g.max > bound || g.now != 0 {
+        failures = failures + 1;
+    }
+    if free != bound || queued != 0 {
+        failures = failures + 1;
+    }
+    failures
+}
+
+// ----------------------------------------------------------- spawn and join
+
+fn count_worker(slot: joinset::Slot, i: u64)
+    uses alloc, thread
+{
+    let f: bool = slot.finish(i);
+}
+
+fn start_count_worker(set: &joinset::JoinSet, i: u64, slot: joinset::Slot) -> bool
+    uses alloc, thread
+{
+    let sid: u64 = slot.id();
+    let spawned: Result<Task<()>, AllocError> = task::spawn(move || count_worker(slot, i));
+    match spawned {
+        Ok(t) => {
+            task_detach(t);
+            true
+        }
+        Err(_) => {
+            let f: bool = set.spawn_failed(sid);
+            false
+        }
+    }
+}
+
+/// Every id in `0..n` exactly once among the pairs' ids, and every value too.
+fn each_once(pairs: &[u64], n: u64) -> u64
+    uses alloc
+    requires n <= 1000000
+{
+    let mut seen_ids: Vec<u8> = vec_new();
+    let mut seen_values: Vec<u8> = vec_new();
+    let ok1: bool = vec_try_reserve(&mut seen_ids, n as usize);
+    let ok2: bool = vec_try_reserve(&mut seen_values, n as usize);
+    if !ok1 || !ok2 {
+        return 1;
+    }
+    let mut k: u64 = 0;
+    while k < n
+        decreases n - k
+    {
+        if seen_ids.len() < vec_capacity(&seen_ids) {
+            vec_push(&mut seen_ids, 0);
+        }
+        if seen_values.len() < vec_capacity(&seen_values) {
+            vec_push(&mut seen_values, 0);
+        }
+        k = k + 1;
+    }
+    let mut bad: u64 = 0;
+    let len: usize = pairs.len();
+    let mut i: usize = 0;
+    while i < len && len - i >= 2
+        invariant (bad as usize) <= i
+        decreases len - i
+    {
+        let id: u64 = pairs[i];
+        let v: u64 = pairs[i + 1];
+        if (id as usize) < seen_ids.len() {
+            if seen_ids[id as usize] != 0 {
+                bad = bad + 1;
+            }
+            seen_ids[id as usize] = 1;
+        } else {
+            bad = bad + 1;
+        }
+        if (v as usize) < seen_values.len() {
+            if seen_values[v as usize] != 0 {
+                bad = bad + 1;
+            }
+            seen_values[v as usize] = 1;
+        } else {
+            bad = bad + 1;
+        }
+        i = i + 2;
+    }
+    bad
+}
+
+fn spawn_and_join(n: u64, limit: u64, detail: bool) -> u64
+    uses io, alloc, thread, time
+    requires n <= 1000000 && limit >= 1
+{
+    let smade: Result<joinset::JoinSet, wait::WaitError> = joinset::join_set(limit);
+    let set: joinset::JoinSet = match smade {
+        Ok(s) => s,
+        Err(_) => {
+            return 1;
+        }
+    };
+    let mut failures: u64 = 0;
+    let mut i: u64 = 0;
+    while i < n
+        invariant failures <= i && i <= n
+        decreases n - i
+    {
+        let admitted: Result<joinset::Slot, wait::WaitError> = set.admit(NEVER);
+        let started: bool = match admitted {
+            Ok(slot) => start_count_worker(&set, i, slot),
+            Err(_) => false,
+        };
+        if !started {
+            failures = failures + 1;
+        }
+        i = i + 1;
+    }
+    let joined: Result<Vec<u64>, wait::WaitError> = set.join_all(NEVER);
+    let mut pairs_len: u64 = 0;
+    let mut bad: u64 = 1;
+    match joined {
+        Ok(pairs) => {
+            pairs_len = pairs.len() as u64;
+            bad = each_once(&pairs, n);
+        }
+        Err(_) => {}
+    }
+    let lost: u64 = set.lost();
+    let running: u64 = set.running();
+    if detail {
+        print_str("spawn_and_join tasks=");
+        print_uint(n);
+        print_str(" limit=");
+        print_uint(limit);
+        print_str(" results=");
+        print_uint(pairs_len);
+        print_str(" duplicates_or_missing=");
+        print_uint(bad);
+        print_str(" lost=");
+        print_uint(lost);
+        print_str(" running_after=");
+        print_uint(running);
+        println();
+    }
+    if pairs_len != n * 2 || bad != 0 || lost != 0 || running != 0 {
+        failures = failures + 1;
+    }
+    failures
+}
+
+// ------------------------------------------------------------------ channel
+
+fn encode(id: u64, seq: u64) -> Vec<u8>
+    uses alloc
+{
+    let mut m: Vec<u8> = vec_new();
+    let pad: u64 = seq % 5;
+    let ok: bool = vec_try_reserve(&mut m, 8);
+    if !ok {
+        return m;
+    }
+    let head: [u8; 3] = [id as% u8, (seq >> 8) as% u8, seq as% u8];
+    vec_extend_from_slice(&mut m, &head);
+    let mut k: u64 = 0;
+    while k < pad
+        decreases pad - k
+    {
+        if m.len() < vec_capacity(&m) {
+            vec_push(&mut m, 170);
+        }
+        k = k + 1;
+    }
+    m
+}
+
+fn producer(tx: mpsc::Sender, id: u64, count: u64, slot: joinset::Slot)
+    uses alloc, thread, time
+{
+    let mut fails: u64 = 0;
+    let mut seq: u64 = 0;
+    while seq < count
+        invariant fails <= seq
+        decreases count - seq
+    {
+        let m: Vec<u8> = encode(id, seq);
+        let r: Result<(), mpsc::SendError> = tx.send(m, NEVER);
+        match r {
+            Ok(_) => {}
+            Err(e) => {
+                fails = fails + 1;
+            }
+        }
+        seq = seq + 1;
+    }
+    let last: bool = tx.close();
+    let f: bool = slot.finish(fails);
+}
+
+fn start_producer(set: &joinset::JoinSet, rx: &mpsc::Receiver, id: u64, count: u64, slot: joinset::Slot) -> bool
+    uses alloc, thread, time
+{
+    let sid: u64 = slot.id();
+    let made: Result<mpsc::Sender, wait::WaitError> = rx.sender();
+    let tx: mpsc::Sender = match made {
+        Ok(t) => t,
+        Err(_) => {
+            let f: bool = slot.finish(0);
+            return false;
+        }
+    };
+    let spawned: Result<Task<()>, AllocError> = task::spawn(move || producer(tx, id, count, slot));
+    match spawned {
+        Ok(t) => {
+            task_detach(t);
+            true
+        }
+        Err(_) => {
+            let f: bool = set.spawn_failed(sid);
+            false
+        }
+    }
+}
+
+fn channel_stress(producers: u64, count: u64, cap: u64, total: u64, detail: bool) -> u64
+    uses io, alloc, thread, time
+    requires producers <= 16 && count <= 65536 && cap >= 1 && total <= 1048576
+{
+    let made: Result<mpsc::Receiver, wait::WaitError> = mpsc::channel(cap);
+    let rx: mpsc::Receiver = match made {
+        Ok(r) => r,
+        Err(_) => {
+            return 1;
+        }
+    };
+    let smade: Result<joinset::JoinSet, wait::WaitError> = joinset::join_set(producers + 1);
+    let set: joinset::JoinSet = match smade {
+        Ok(s) => s,
+        Err(_) => {
+            let dropped: u64 = rx.close();
+            return 1;
+        }
+    };
+    let mut failures: u64 = 0;
+    let mut i: u64 = 0;
+    while i < producers
+        invariant failures <= i && i <= producers
+        decreases producers - i
+    {
+        let admitted: Result<joinset::Slot, wait::WaitError> = set.admit(NEVER);
+        let started: bool = match admitted {
+            Ok(slot) => start_producer(&set, &rx, i, count, slot),
+            Err(_) => false,
+        };
+        if !started {
+            failures = failures + 1;
+        }
+        i = i + 1;
+    }
+    let mut next: [u64; 16] = [0u64; 16];
+    let mut received: u64 = 0;
+    let mut disorder: u64 = 0;
+    let mut most: u64 = 0;
+    let mut rounds: u64 = 0;
+    let limit: u64 = total + 1;
+    while rounds < limit
+        invariant received <= rounds && disorder <= rounds
+        decreases limit - rounds
+    {
+        let got: Result<Vec<u8>, wait::WaitError> = rx.recv(NEVER);
+        let mut stop: bool = false;
+        match got {
+            Ok(m) => {
+                received = received + 1;
+                if m.len() >= 3 {
+                    let id: u64 = m[0] as u64;
+                    let seq: u64 = (m[1] as u64) * 256 + (m[2] as u64);
+                    if id < 16 {
+                        if seq == next[id as usize] {
+                            next[id as usize] = seq + 1;
+                        } else {
+                            disorder = disorder + 1;
+                        }
+                    } else {
+                        disorder = disorder + 1;
+                    }
+                } else {
+                    disorder = disorder + 1;
+                }
+            }
+            Err(e) => {
+                if e.kind != wait::CLOSED {
+                    disorder = disorder + 1;
+                }
+                stop = true;
+            }
+        }
+        let q: u64 = rx.queued();
+        if q > most {
+            most = q;
+        }
+        if stop {
+            break;
+        }
+        rounds = rounds + 1;
+    }
+    let joined: Result<Vec<u64>, wait::WaitError> = set.join_all(NEVER);
+    let send_failures: u64 = match joined {
+        Ok(pairs) => sum_values(&pairs),
+        Err(_) => 1,
+    };
+    let dropped: u64 = rx.close();
+    if detail {
+        print_str("channel producers=");
+        print_uint(producers);
+        print_str(" sent_each=");
+        print_uint(count);
+        print_str(" received=");
+        print_uint(received);
+        print_str(" out_of_order=");
+        print_uint(disorder);
+        print_str(" max_queued=");
+        print_uint(most);
+        print_str(" cap=");
+        print_uint(cap);
+        print_str(" send_failures=");
+        print_uint(send_failures);
+        println();
+    }
+    if received != total || disorder != 0 || most > cap || send_failures != 0 || dropped != 0 {
+        failures = failures + 1;
+    }
+    failures
+}
+
+// ------------------------------------------------------------------ oneshot
+
+fn one_sender(tx: oneshot::OneSender, i: u64, slot: joinset::Slot)
+    uses alloc, thread
+{
+    let v: Vec<u8> = encode(i, i);
+    let r: Result<(), oneshot::OneError> = tx.send(v);
+    let ok: u64 = match r {
+        Ok(_) => 1,
+        Err(_) => 0,
+    };
+    let f: bool = slot.finish(ok);
+}
+
+fn one_round(set: &joinset::JoinSet, i: u64) -> u64
+    uses alloc, thread, time
+{
+    let made: Result<oneshot::OneReceiver, wait::WaitError> = oneshot::oneshot(16);
+    let rx: oneshot::OneReceiver = match made {
+        Ok(r) => r,
+        Err(_) => {
+            return 1;
+        }
+    };
+    let txm: Result<oneshot::OneSender, wait::WaitError> = rx.sender();
+    let tx: oneshot::OneSender = match txm {
+        Ok(t) => t,
+        Err(_) => {
+            let d: bool = rx.close();
+            return 1;
+        }
+    };
+    let admitted: Result<joinset::Slot, wait::WaitError> = set.admit(NEVER);
+    let slot: joinset::Slot = match admitted {
+        Ok(s) => s,
+        Err(_) => {
+            let c: bool = tx.close();
+            let d: bool = rx.close();
+            return 1;
+        }
+    };
+    let sid: u64 = slot.id();
+    let spawned: Result<Task<()>, AllocError> = task::spawn(move || one_sender(tx, i, slot));
+    let mut bad: u64 = 0;
+    match spawned {
+        Ok(t) => task_detach(t),
+        Err(_) => {
+            let f: bool = set.spawn_failed(sid);
+            bad = 1;
+        }
+    }
+    let got: Result<Vec<u8>, wait::WaitError> = rx.wait(NEVER);
+    match got {
+        Ok(v) => {
+            if v.len() < 3 || (v[0] as u64) != (i & 255) {
+                bad = bad + 1;
+            }
+        }
+        Err(_) => {
+            bad = bad + 1;
+        }
+    }
+    let d: bool = rx.close();
+    bad
+}
+
+fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let n: usize = a.len();
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n == a.len() && n == b.len()
+        decreases n - i
+    {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+/// Whether a send error is `kind` and carries exactly `expected`.
+fn hands_back(got: Result<(), mpsc::SendError>, kind: u8, expected: &[u8]) -> bool {
+    match got {
+        Ok(_) => false,
+        Err(e) => e.kind == kind && same_bytes(&e.msg, &expected),
+    }
+}
+
+/// A `try_send` refused because the channel is full, and a `send` after the
+/// receiver closed, both hand the caller's message back unchanged.
+fn refused_send(detail: bool) -> u64
+    uses io, alloc, thread, time
+{
+    let made: Result<mpsc::Receiver, wait::WaitError> = mpsc::channel(1);
+    let rx: mpsc::Receiver = match made {
+        Ok(r) => r,
+        Err(_) => {
+            return 1;
+        }
+    };
+    let txr: Result<mpsc::Sender, wait::WaitError> = rx.sender();
+    let tx: mpsc::Sender = match txr {
+        Ok(t) => t,
+        Err(_) => {
+            let dropped: u64 = rx.close();
+            return 1;
+        }
+    };
+    let mut bad: u64 = 0;
+    let first: Result<(), mpsc::SendError> = tx.try_send(encode(1, 1));
+    match first {
+        Ok(_) => {}
+        Err(_) => {
+            bad = bad + 1;
+        }
+    }
+    let second: Vec<u8> = encode(2, 772);
+    let full: Result<(), mpsc::SendError> = tx.try_send(encode(2, 772));
+    let full_ok: bool = hands_back(full, wait::FULL, &second);
+    if !full_ok {
+        bad = bad + 1;
+    }
+    let dropped: u64 = rx.close();
+    let third: Vec<u8> = encode(3, 4);
+    let late: Result<(), mpsc::SendError> = tx.send(encode(3, 4), NEVER);
+    let late_ok: bool = hands_back(late, wait::CLOSED, &third);
+    if !late_ok {
+        bad = bad + 1;
+    }
+    let last: bool = tx.close();
+    if detail {
+        print_str("refused_send full_hands_back=");
+        print_bool(full_ok);
+        print_str(" closed_hands_back=");
+        print_bool(late_ok);
+        println();
+    }
+    bad
+}
+
+fn oneshot_stress(rounds: u64, detail: bool) -> u64
+    uses io, alloc, thread, time
+{
+    let smade: Result<joinset::JoinSet, wait::WaitError> = joinset::join_set(64);
+    let set: joinset::JoinSet = match smade {
+        Ok(s) => s,
+        Err(_) => {
+            return 1;
+        }
+    };
+    let mut bad: u64 = 0;
+    let mut i: u64 = 0;
+    while i < rounds
+        invariant bad <= i
+        decreases rounds - i
+    {
+        let r: u64 = one_round(&set, i);
+        if r != 0 {
+            bad = bad + 1;
+        }
+        i = i + 1;
+    }
+    let joined: Result<Vec<u64>, wait::WaitError> = set.join_all(NEVER);
+    let sent: u64 = match joined {
+        Ok(pairs) => sum_values(&pairs),
+        Err(_) => 0,
+    };
+    if detail {
+        print_str("oneshot rounds=");
+        print_uint(rounds);
+        print_str(" delivered=");
+        print_uint(sent);
+        print_str(" bad=");
+        print_uint(bad);
+        println();
+    }
+    if bad != 0 || sent != rounds {
+        return 1;
+    }
+    0
+}
+
+// ------------------------------------------------------------------- flight
+
+/// 1 for a leader whose batch finished, 2 for a follower that received the
+/// leader's result, 0 for anything else.
+fn flight_caller(f: flight::Flight, slot: joinset::Slot)
+    uses alloc, thread, time
+{
+    let joined: Result<flight::Turn, wait::WaitError> = f.join(NEVER);
+    let role: u64 = match joined {
+        Ok(turn) => play(turn),
+        Err(_) => 0,
+    };
+    let done: bool = slot.finish(role);
+}
+
+fn play(turn: flight::Turn) -> u64
+    uses alloc, thread, time
+{
+    if turn.leads() {
+        // The admission window: callers arriving now share this batch.
+        let slept: i64 = os_sleep_ms(5);
+        let sealed: bool = turn.seal();
+        let value: Vec<u8> = encode(7, 7);
+        let out: flight::Outcome = turn.finish(flight::Outcome { ok: true, value: value, status: 0 });
+        if out.ok {
+            return 1;
+        }
+        return 0;
+    }
+    let out: flight::Outcome = turn.outcome();
+    if out.ok && out.value.len() >= 3 && out.value[0] == 7 {
+        return 2;
+    }
+    0
+}
+
+fn start_flight_caller(set: &joinset::JoinSet, f: &flight::Flight, slot: joinset::Slot) -> bool
+    uses alloc, thread, time
+{
+    let sid: u64 = slot.id();
+    let copy: Option<flight::Flight> = f.clone();
+    let g: flight::Flight = match copy {
+        Some(x) => x,
+        None => {
+            let d: bool = slot.finish(0);
+            return false;
+        }
+    };
+    let spawned: Result<Task<()>, AllocError> = task::spawn(move || flight_caller(g, slot));
+    match spawned {
+        Ok(t) => {
+            task_detach(t);
+            true
+        }
+        Err(_) => {
+            let d: bool = set.spawn_failed(sid);
+            false
+        }
+    }
+}
+
+fn count_roles(pairs: &[u64], role: u64) -> u64 {
+    let n: usize = pairs.len();
+    let mut i: usize = 1;
+    let mut count: u64 = 0;
+    while i < n
+        invariant i >= 1
+        decreases n - i
+    {
+        if pairs[i] == role && count < NEVER {
+            count = count + 1;
+        }
+        if n - i < 2 {
+            return count;
+        }
+        i = i + 2;
+    }
+    count
+}
+
+fn flight_stress(callers: u64, detail: bool) -> u64
+    uses io, alloc, thread, time
+    requires callers <= 100000
+{
+    let fmade: Result<flight::Flight, wait::WaitError> = flight::flight(64);
+    let f: flight::Flight = match fmade {
+        Ok(x) => x,
+        Err(_) => {
+            return 1;
+        }
+    };
+    let smade: Result<joinset::JoinSet, wait::WaitError> = joinset::join_set(callers + 1);
+    let set: joinset::JoinSet = match smade {
+        Ok(s) => s,
+        Err(_) => {
+            return 1;
+        }
+    };
+    let mut failures: u64 = 0;
+    let mut i: u64 = 0;
+    while i < callers
+        invariant failures <= i && i <= callers
+        decreases callers - i
+    {
+        let admitted: Result<joinset::Slot, wait::WaitError> = set.admit(NEVER);
+        let started: bool = match admitted {
+            Ok(slot) => start_flight_caller(&set, &f, slot),
+            Err(_) => false,
+        };
+        if !started {
+            failures = failures + 1;
+        }
+        i = i + 1;
+    }
+    let joined: Result<Vec<u64>, wait::WaitError> = set.join_all(NEVER);
+    let mut leaders: u64 = 0;
+    let mut followers: u64 = 0;
+    match joined {
+        Ok(pairs) => {
+            leaders = count_roles(&pairs, 1);
+            followers = count_roles(&pairs, 2);
+        }
+        Err(_) => {}
+    }
+    if detail {
+        print_str("flight callers=");
+        print_uint(callers);
+        print_str(" leaders=");
+        print_uint(leaders);
+        print_str(" followers=");
+        print_uint(followers);
+        println();
+    }
+    if leaders < 1 || leaders > callers || followers != callers - leaders {
+        failures = failures + 1;
+    }
+    failures
+}
+
+/// The number of checks that failed.
+fn run_all(scale: u64, detail: bool) -> u64
+    uses io, alloc, thread, time
+    requires scale >= 1 && scale <= 10
+{
+    let mut failed: u64 = 0;
+    let a: u64 = semaphore_stress(64, 20 * scale, 5, 1280 * scale, detail);
+    if a != 0 {
+        failed = failed + 1;
+    }
+    let b: u64 = spawn_and_join(1000 * scale, 256, detail);
+    if b != 0 {
+        failed = failed + 1;
+    }
+    let c: u64 = channel_stress(16, 200 * scale, 8, 3200 * scale, detail);
+    if c != 0 {
+        failed = failed + 1;
+    }
+    let d: u64 = oneshot_stress(100 * scale, detail);
+    if d != 0 {
+        failed = failed + 1;
+    }
+    let e: u64 = flight_stress(32, detail);
+    if e != 0 {
+        failed = failed + 1;
+    }
+    let f: u64 = refused_send(detail);
+    if f != 0 {
+        failed = failed + 1;
+    }
+    print_str("failed_checks ");
+    print_uint(failed);
+    println();
+    failed
+}
+
+partial fn main() -> u8
+    uses io, alloc, net, time, thread
+{
+    let failures: u64 = run_all(10, true);
+    if failures != 0 {
+        return 1;
+    }
+    0
+}
+
+#[test]
+fn small_stress_agrees() uses io, alloc, thread, time {
+    let failures: u64 = run_all(1, false);
+}

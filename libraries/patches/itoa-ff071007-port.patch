@@ -1,0 +1,862 @@
+diff --git a/NOTES.md b/NOTES.md
+new file mode 100644
+index 0000000..d1a2e57
+--- /dev/null
++++ b/NOTES.md
+@@ -0,0 +1,45 @@
++# itoa: native-check port notes
++
++Pin `ff071007`. Branch `fix/native-check`. First commit applies
++`../patches/itoa-ff071007-proofs.patch`. Cumulative diff:
++`../patches/itoa-ff071007-port.patch`.
++
++## Status
++
++Toolchain: `K=/Users/takemiyamakoto/soramitsudev/makoto/target/head-d5d61bd/kamotsu`.
++
++| Check | Command (from `libraries/`) | Result |
++|---|---|---|
++| proofs | `$K --package itoa check` | passed: 420 obligations (makoto-linear/3), 8 examples |
++| native | `$K --package itoa test --native` | 10 agree with the interpreter, 0 disagree, exit 0 |
++| Python conformance | `/opt/homebrew/bin/python3.12 -B itoa/conformance/python_compare.py` | 244,043 calls agree with `str(int)`, 0 mismatches |
++| 0.2 consumer | `libraries/base64/target/probe` | links and calls `format_i64` |
++
++At the pin, `check` failed on the test asserts. The catalog patch fixes it.
++This lane added the Python conformance harness and these notes.
++
++## Public API (unchanged)
++
++`format_u64(out, at, value)`, `format_i64`, `format_u128(out, at, high,
++low)`, `format_i128(out, at, high: i64, low)`, each `-> Option<usize>`:
++`Some(end)` with the exact decimal digits (and `-` for negatives) in
++`out[at .. end]` and every other byte unchanged; `None` with `out`
++unchanged exactly when the digits do not fit.
++
++## Conformance
++
++`conformance/python_compare.py` builds a checked native 0.2 client
++(`conformance/python_client/`) in a temporary directory and compares the
++result and every byte of the destination window (plus a guard byte on each
++side) with Python 3.12 `str(int)`: 0 to 1,000, every power of two and of
++ten with two neighbours on each side, each type's minimum and maximum, and
++6,000 random values per width, at offsets and capacities including exact
++fit, one byte short, past the end and an empty slice. Counts: u64 24,893 ok
++/ 25,500 refused; i64 27,686 / 28,280; u128 28,658 / 31,931; i128 36,528 /
++40,567. `conformance/compare.py` (from the pin) compares with Rust itoa and
++needs an offline cargo build; not run here.
++
++## Missing compared with Rust itoa 1.0
++
++The `Buffer` type and the generic `Integer` trait; 8/16/32-bit types go
++through the 64-bit functions.
+diff --git a/README.md b/README.md
+index 94343d1..3e5153f 100644
+--- a/README.md
++++ b/README.md
+@@ -13,28 +13,34 @@ buffer. The representation omits a terminator. Reserve 20 bytes for either
+ 64-bit type, 39 for unsigned 128-bit values or 40 for signed 128-bit values.
+ 
+ The [specification](src/itoa.spec.mkt) describes the exact decimal digits,
+-sign and write boundaries. The implementation uses a fixed 40-byte scratch
+-buffer. To exercise the checked source package, run these commands from the
+-package directory.
++sign and write boundaries. The writer reserves the last digit's byte,
++then formats the quotient within the smaller limit. It starts writing
++only once every digit fits and writes the minus sign last. This takes
++at most 39 calls to the unsigned helper. The [proofs](src/itoa.proof.mkt)
++relate the two 64-bit limbs to the quotient and remainder at each step.
++
++Run these commands from the exported package directory.
+ 
+ ```sh
+ kamotsu test --native
+-python3 conformance/compare.py --kamotsu "$(command -v kamotsu)"
++(cd conformance && cargo fetch --locked)
++CARGO_TARGET_DIR="$(mktemp -d)" python3 -B conformance/compare.py --kamotsu "$(command -v kamotsu)"
+ ```
+ 
+-The second command uses an offline, pinned Rust reference. It compares the
+-interpreter and checked native consumer across 364 records, including decimal
+-digit transitions, limb carries and both signed extrema. Native ABI integration
+-and release certification remain open.
++The comparison uses an offline, locked Rust reference after the fetch.
++It checks the interpreter and native output across 364 records, including
++digit transitions, limb carries and both signed extrema.
+ 
+ ## Use with Kamotsu
+ 
+-This [Makoto](https://github.com/soramitsu/makoto) source library uses the package name `itoa`. With a matching Kamotsu toolchain on your path, run these commands from a directory for sibling checkouts.
++This compatibility export uses the package name `itoa`. From the
++Makoto workspace, export it alongside your application and check it
++with the matching Kamotsu toolchain.
+ 
+ ```sh
+-git clone https://github.com/soramitsu/makoto-itoa.git itoa
+-kamotsu --package itoa check
+-kamotsu --package itoa test
++work=$(mktemp -d)
++python3 -B libraries/checkout.py --export-release itoa "$work/export"
++kamotsu --package "$work/export/itoa" check
+ ```
+ 
+ A sibling application can import the package from its `Kamotsu.toml`.
+diff --git a/conformance/python_client/src/main.mkt b/conformance/python_client/src/main.mkt
+new file mode 100644
+index 0000000..f079ba9
+--- /dev/null
++++ b/conformance/python_client/src/main.mkt
+@@ -0,0 +1,97 @@
++// Reads requests on standard input and writes each result and the whole
++// destination window, so that the runner can compare every byte.
++
++fn byte() -> u8
++    uses io
++{
++    match read_byte() { Some(v) => v, None => 0 }
++}
++
++// Eight bytes, most significant first.
++fn big_endian() -> u64
++    uses io
++{
++    let mut v: u64 = byte() as u64;
++    v = v * 256 + (byte() as u64);
++    v = v * 256 + (byte() as u64);
++    v = v * 256 + (byte() as u64);
++    v = v * 256 + (byte() as u64);
++    v = v * 256 + (byte() as u64);
++    v = v * 256 + (byte() as u64);
++    v = v * 256 + (byte() as u64);
++    v
++}
++
++// A sign byte and a magnitude; magnitudes outside i64 read as zero.
++fn signed() -> i64
++    uses io
++{
++    let negative = byte();
++    let m = big_endian();
++    if negative == 0 {
++        if m <= 9223372036854775807 { m as i64 } else { 0 }
++    } else if m >= 1 && m <= 9223372036854775808 {
++        -((m - 1) as i64) - 1
++    } else {
++        0
++    }
++}
++
++fn emit(value: Option<usize>)
++    uses io
++{
++    match value {
++        Some(n) => { print_uint(n as u64); },
++        None => { print_str("-"); },
++    }
++    println();
++}
++
++// Request: operation (0 u64, 1 i64, 2 u128, 3 i128), offset, capacity,
++// then the value: u64 as eight bytes, i64 as sign and magnitude, 128-bit
++// values as the high limb (sign and magnitude when signed) then the low
++// limb. Response: the result line, then the output slice with one guard
++// byte on each side.
++fn probe()
++    uses io
++{
++    let kind = byte();
++    let at = byte() as usize;
++    let cap = byte() as usize;
++    if cap > 64 { return; }
++    let mut out = [181u8; 66];
++    if kind == 0 {
++        let value = big_endian();
++        let r = itoa::format_u64(&mut out[1..cap + 1], at, value);
++        emit(r);
++    } else if kind == 1 {
++        let value = signed();
++        let r = itoa::format_i64(&mut out[1..cap + 1], at, value);
++        emit(r);
++    } else if kind == 2 {
++        let high = big_endian();
++        let low = big_endian();
++        let r = itoa::format_u128(&mut out[1..cap + 1], at, high, low);
++        emit(r);
++    } else {
++        let high = signed();
++        let low = big_endian();
++        let r = itoa::format_i128(&mut out[1..cap + 1], at, high, low);
++        emit(r);
++    }
++    print_bytes(&out[0..cap + 2]);
++}
++
++fn main()
++    uses io
++{
++    let n = big_endian();
++    let mut i: u64 = 0;
++    while i < n
++        invariant i <= n
++        decreases n - i
++    {
++        probe();
++        i += 1;
++    }
++}
+diff --git a/conformance/python_compare.py b/conformance/python_compare.py
+new file mode 100644
+index 0000000..9fe455f
+--- /dev/null
++++ b/conformance/python_compare.py
+@@ -0,0 +1,134 @@
++"""Compare the Makoto itoa library with Python 3.12's str(int).
++
++Builds the checked native client under python_client/ in a temporary directory and
++formats boundary values (every power of two and of ten and their
++neighbours, each type's minimum and maximum, 0 through 1,000) and random
++values of all four widths, at several offsets and capacities, including
++one byte too few, an offset past the end and an empty slice.
++"""
++
++import argparse
++from collections import Counter
++from itertools import islice
++import os
++from pathlib import Path
++import random
++import shutil
++import struct
++import subprocess
++import sys
++import tempfile
++
++HERE = Path(__file__).resolve().parent
++LIBRARY = HERE.parent
++DEFAULT_KAMOTSU = LIBRARY.parents[1] / "target/head-d5d61bd/kamotsu"
++GUARD = 181
++RANGES = {0: (0, 2**64 - 1), 1: (-2**63, 2**63 - 1), 2: (0, 2**128 - 1), 3: (-2**127, 2**127 - 1)}
++
++
++def values(kind, rng):
++    lo, hi = RANGES[kind]
++    bits = 64 if kind < 2 else 128
++    seen = set(range(0, 1001))
++    for k in range(bits + 1):
++        for center in (2**k, -(2**k)):
++            seen.update(range(center - 2, center + 3))
++    for k in range(40):
++        for center in (10**k, -(10**k)):
++            seen.update(range(center - 2, center + 3))
++    seen.update((lo, lo + 1, hi - 1, hi))
++    seen.update(rng.randint(lo, hi) for _ in range(4000))
++    seen.update(rng.randint(-10**rng.randrange(1, 39), 10**rng.randrange(1, 39)) for _ in range(2000))
++    return sorted(v for v in seen if lo <= v <= hi)
++
++
++def signed_bytes(v):
++    return bytes([v < 0]) + abs(v).to_bytes(8, "big")
++
++
++def record(kind, at, cap, v):
++    head = struct.pack("BBB", kind, at, cap)
++    if kind == 0:
++        return head + v.to_bytes(8, "big")
++    if kind == 1:
++        return head + signed_bytes(v)
++    high, low = v >> 64, v & (2**64 - 1)
++    if kind == 2:
++        return head + high.to_bytes(8, "big") + low.to_bytes(8, "big")
++    return head + signed_bytes(high) + low.to_bytes(8, "big")
++
++
++def cases(rng):
++    for kind in range(4):
++        for v in values(kind, rng):
++            n = len(str(v))
++            for at, cap in sorted({(0, n), (0, n - 1), (3, n + 3), (3, n + 2), (0, 64), (64 - n, 64),
++                                   (65 - n, 64), (0, 0), (cap_at := rng.randrange(65), rng.randrange(cap_at, 65))}):
++                if 0 <= at <= 255 and 0 <= cap <= 64:
++                    yield kind, at, cap, v
++
++
++def expected_response(at, cap, v):
++    window = bytearray([GUARD]) * (cap + 2)
++    text = str(v).encode()
++    if at + len(text) > cap:
++        return "refused", b"-\n" + bytes(window)
++    window[1 + at:1 + at + len(text)] = text
++    return "ok", b"%d\n" % (at + len(text)) + bytes(window)
++
++
++def build(kamotsu, work):
++    package = work / "client"
++    shutil.copytree(HERE / "python_client" / "src", package / "src")
++    dependency = os.path.relpath(LIBRARY, package)
++    (package / "Kamotsu.toml").write_text(f'''[package]
++name = "itoa_conformance"
++version = "0.1.0"
++edition = "2027"
++
++[toolchain]
++makoto = "0.2.0"
++proof_profile = "makoto-linear/4"
++
++[dependencies]
++itoa = {{ path = "{dependency}" }}
++
++[capabilities]
++io = true
++''')
++    env = dict(os.environ, ELAN_HOME=str(work / "absent"))
++    subprocess.run([kamotsu, "--package", package, "build"], env=env, check=True)
++    return package / "target/debug/itoa_conformance"
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--kamotsu", type=Path, default=DEFAULT_KAMOTSU)
++    parser.add_argument("--binary", type=Path, help="reuse a client built earlier")
++    args = parser.parse_args()
++    rng = random.Random(0x170A)
++    counts = Counter()
++    with tempfile.TemporaryDirectory(prefix="makoto-itoa-") as temporary:
++        binary = args.binary or build(args.kamotsu.resolve(), Path(temporary).resolve())
++        everything = cases(rng)
++        while batch := list(islice(everything, 8192)):
++            request = len(batch).to_bytes(8, "big") + b"".join(record(*case) for case in batch)
++            output = subprocess.run([binary], input=request, stdout=subprocess.PIPE, check=True).stdout
++            offset = 0
++            for kind, at, cap, v in batch:
++                outcome, expected = expected_response(at, cap, v)
++                actual = output[offset:offset + len(expected)]
++                if actual != expected:
++                    raise SystemExit(f"MISMATCH kind={kind} at={at} cap={cap} value={v}\n"
++                                     f"expected {expected!r}\nactual   {actual!r}")
++                offset += len(expected)
++                counts[(("u64", "i64", "u128", "i128")[kind], outcome)] += 1
++            if offset != len(output):
++                raise SystemExit("unexpected trailing output from the client")
++    for key in sorted(counts):
++        print(" ".join(key), counts[key])
++    print(f"itoa: {sum(counts.values())} calls agreed with Python {sys.version.split()[0]}, 0 mismatches")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/src/itoa.mkt b/src/itoa.mkt
+index 511241b..f65d34c 100644
+--- a/src/itoa.mkt
++++ b/src/itoa.mkt
+@@ -1,57 +1,129 @@
+-// Decimal long division in base 2^32. Each partial dividend is at most
+-// 9 * 2^32 + (2^32 - 1), so the carried remainder fits in a u64.
+-fn format_magnitude(
+-    out: &mut [u8],
+-    at: usize,
+-    negative: bool,
++struct Division {
+     high: u64,
+     low: u64,
+-) -> Option<usize> {
+-    let mut hi = high;
+-    let mut lo = low;
+-    let mut reversed = [0u8; 40];
+-    let mut count: usize = 0;
+-    while count < 39 && (count == 0 || hi != 0 || lo != 0)
+-        invariant count <= 39
+-        decreases 39 - count
+-    {
+-        if hi == 0 {
+-            reversed[count] = 48 + ((lo % 10) as u8);
+-            lo = lo / 10;
+-        } else {
+-            let middle = ((hi % 10) << 32) | (lo >> 32);
+-            let last = ((middle % 10) << 32) | (lo & 0xffffffff);
+-            hi = hi / 10;
+-            lo = ((middle / 10) << 32) | (last / 10);
+-            reversed[count] = 48 + ((last % 10) as u8);
+-        }
+-        count += 1;
++    digit: u8,
++}
++
++// Two short divisions by 10 after the high limb. Every partial dividend
++// is bounded by 10 * 2^32 - 1.
++fn divide(hi: u64, lo: u64) -> Division
++    ensures wide(result.high as int, result.low as int) == wide(hi as int, lo as int) / 10
++    ensures result.digit == 48 + wide(hi as int, lo as int) % 10
++{
++    if hi == 0 {
++        return Division { high: 0, low: lo / 10, digit: 48 + (lo % 10) as u8 };
++    }
++    let middle = (hi % 10) * 4294967296 + lo / 4294967296;
++    let last = (middle % 10) * 4294967296 + lo % 4294967296;
++    proof { limbs(hi as int, lo as int, middle as int, last as int); }
++    Division {
++        high: hi / 10,
++        low: (middle / 10) * 4294967296 + last / 10,
++        digit: 48 + (last % 10) as u8,
++    }
++}
++
++// Reserve the least significant byte before formatting the quotient.
++// No write is possible until the entire number fits.
++fn unsigned(out: &mut [u8], at: usize, limit: usize, high: u64, low: u64) -> Option<usize>
++    requires limit <= out.len()
++    ensures match result {
++        Some(end) => at < end <= limit,
++        None => out == old(out),
++    }
++    ensures match result {
++        Some(end) => end as int == at as int + digits(wide(high as int, low as int)),
++        None => limit as int < at as int + digits(wide(high as int, low as int)),
+     }
+-    if negative {
+-        reversed[count] = 45;
+-        count += 1;
++    ensures match result {
++        Some(end) => forall |j in 0..out.len()| (j < at || end <= j) ==> out[j] == old(out)[j],
++        None => true,
+     }
+-    if at > out.len() || count > out.len() - at {
++    ensures match result {
++        Some(end) => decimal(out, at as int, end as int, wide(high as int, low as int)),
++        None => true,
++    }
++    decreases limit
++{
++    ghost let n = wide(high as int, low as int);
++    if at >= limit {
++        proof { positive(n); }
+         return None;
+     }
+-    let mut i: usize = 0;
+-    while i < count
+-        invariant i <= count <= 40 && at + count <= out.len()
+-        decreases count - i
+-    {
+-        out[at + i] = reversed[count - 1 - i];
+-        i += 1;
++    let qr = divide(high, low);
++    ghost let q = wide(qr.high as int, qr.low as int);
++    if high == 0 && low < 10 {
++        proof { advance(n, q); }
++        out[at] = qr.digit;
++        return Some(at + 1);
++    }
++    proof {
++        multiple(high as int, low as int);
++        step_width(n, q);
+     }
+-    Some(at + count)
++    let prefix = unsigned(&mut out, at, limit - 1, qr.high, qr.low);
++    let end = match prefix {
++        Some(v) => v,
++        None => {
++            proof { assert limit as int < at as int + digits(n); }
++            return None;
++        }
++    };
++    proof { assert 0 <= at < end < out.len() && n >= 10; }
++    ghost let before = out;
++    out[end] = qr.digit;
++    proof { append(before, out, at as int, end as int, n); }
++    Some(end + 1)
++}
++fn format_magnitude(out: &mut [u8], at: usize, negative: bool, high: u64, low: u64) -> Option<usize>
++    requires negative ==> (high > 0 || low > 0)
++    ensures match result {
++        Some(end) => at < end <= out.len() && end <= at + 40
++            && forall |j in 0..out.len()| (j < at || j >= end) ==> out[j] == old(out)[j],
++        None => out == old(out),
++    }
++    ensures match result {
++        Some(end) => formatted(old(out), out, at as int, end as int,
++            if negative { -wide(high as int, low as int) } else { wide(high as int, low as int) }),
++        None => out == old(out) && short(out.len(), at as int,
++            if negative { -wide(high as int, low as int) } else { wide(high as int, low as int) }),
++    }
++{
++    let limit = out.len();
++    ghost let n = wide(high as int, low as int);
++    proof { fits_wide(high as int, low as int); }
++    if !negative {
++        return unsigned(&mut out, at, limit, high, low);
++    }
++    if at >= limit {
++        proof { positive(n); }
++        return None;
++    }
++    proof { assert n > 0 && -(-n) == n; }
++    let prefix = unsigned(&mut out, at + 1, limit, high, low);
++    let end = match prefix {
++        Some(v) => v,
++        None => {
++            proof { assert short(limit as int, at as int, -n); }
++            return None;
++        }
++    };
++    ghost let before = out;
++    out[at] = 45;
++    proof { preserve_digits(before, out, at as int + 1, end as int, n); }
++    Some(end)
+ }
+-
+ pub fn format_u64(out: &mut [u8], at: usize, value: u64) -> Option<usize> {
+     format_magnitude(&mut out, at, false, 0, value)
+ }
+ 
+ pub fn format_i64(out: &mut [u8], at: usize, value: i64) -> Option<usize> {
+-    let high = if value < 0 { -1i64 } else { 0i64 };
+-    format_i128(&mut out, at, high, value as% u64)
++    if value >= 0 {
++        return format_u64(&mut out, at, value as u64);
++    }
++    // Reorder the subtraction so even i64::MIN is never negated as a signed word.
++    let magnitude = ((-(value + 1)) as u64) + 1;
++    format_magnitude(&mut out, at, true, 0, magnitude)
+ }
+ 
+ pub fn format_u128(out: &mut [u8], at: usize, high: u64, low: u64) -> Option<usize> {
+@@ -63,9 +135,10 @@ pub fn format_i128(out: &mut [u8], at: usize, high: i64, low: u64) -> Option<usi
+         return format_u128(&mut out, at, high as u64, low);
+     }
+     // Negate the two limbs together. This also represents |i128::MIN|.
+-    let magnitude_low = (!low) +% 1;
++    let magnitude_low = if low == 0 { 0u64 } else { u64::MAX - low + 1 };
+     let carry: u64 = if low == 0 { 1 } else { 0 };
+-    let magnitude_high = (!(high as% u64)) + carry;
++    // For high < 0, -(high + 1) is the bitwise complement of the high limb.
++    let magnitude_high = ((-(high + 1)) as u64) + carry;
+     format_magnitude(&mut out, at, true, magnitude_high, magnitude_low)
+ }
+ 
+@@ -77,21 +150,33 @@ fn ordinary_and_exact_capacity() {
+     let zero = format_u64(&mut bytes, 4, 0);
+     assert zero == Some(5usize) && bytes == b"#-100";
+     let mut max = [0u8; 20];
++    ghost let old_unsigned = max;
+     let unsigned = format_u64(&mut max, 0, u64::MAX);
++    proof { exact(old_unsigned, max, b"18446744073709551615", unsigned, 20, u64::MAX as int); }
+     assert unsigned == Some(20usize) && max == b"18446744073709551615";
++    ghost let old_signed = max;
+     let signed = format_i64(&mut max, 0, i64::MIN);
++    proof { exact(old_signed, max, b"-9223372036854775808", signed, 20, i64::MIN as int); }
+     assert signed == Some(20usize) && max == b"-9223372036854775808";
+ }
+ 
+ #[test]
+ fn limb_extremes_and_capacity_failure() {
+     let mut minimum = [0u8; 40];
++    ghost let old_min = minimum;
+     let min = format_i128(&mut minimum, 0, i64::MIN, 0);
++    proof { extended(b"-170141183460469231731687303715884105728", 40, 9223372036854775808, 0, true, 17014118346046923173168730371588410572, 8); }
++    proof { exact(old_min, minimum, b"-170141183460469231731687303715884105728", min, 40, wide(i64::MIN as int, 0)); }
+     assert min == Some(40usize) && minimum == b"-170141183460469231731687303715884105728";
+     let mut maximum = [0u8; 39];
++    ghost let old_max = maximum;
+     let max = format_u128(&mut maximum, 0, u64::MAX, u64::MAX);
++    proof { extended(b"340282366920938463463374607431768211455", 39, 18446744073709551615, 18446744073709551615, false, 34028236692093846346337460743176821145, 5); }
++    proof { exact(old_max, maximum, b"340282366920938463463374607431768211455", max, 39, wide(u64::MAX as int, u64::MAX as int)); }
+     assert max == Some(39usize) && maximum == b"340282366920938463463374607431768211455";
++    ghost let previous = maximum;
+     let short_write = format_i128(&mut maximum, 0, i64::MIN, 0);
++    proof { negative_too_long(previous, maximum, b"-170141183460469231731687303715884105728", short_write, wide(i64::MIN as int, 0)); }
+     let past = format_u64(&mut maximum, usize::MAX, 1);
+     assert short_write == None && past == None;
+     assert maximum == b"340282366920938463463374607431768211455";
+diff --git a/src/itoa.proof.mkt b/src/itoa.proof.mkt
+new file mode 100644
+index 0000000..b074e2e
+--- /dev/null
++++ b/src/itoa.proof.mkt
+@@ -0,0 +1,235 @@
++lemma limbs(hi: int, lo: int, middle: int, last: int)
++    requires 0 <= hi <= 18446744073709551615 && 0 <= lo <= 18446744073709551615
++    requires middle == hi % 10 * 4294967296 + lo / 4294967296
++    requires last == middle % 10 * 4294967296 + lo % 4294967296
++    ensures wide(hi, lo) == 10 * wide(hi / 10, middle / 10 * 4294967296 + last / 10) + last % 10
++    ensures wide(hi, lo) / 10 == wide(hi / 10, middle / 10 * 4294967296 + last / 10)
++    ensures wide(hi, lo) % 10 == last % 10
++{
++    assert hi == hi / 10 * 10 + hi % 10;
++    assert lo == lo / 4294967296 * 4294967296 + lo % 4294967296;
++    assert middle == middle / 10 * 10 + middle % 10;
++    assert last == last / 10 * 10 + last % 10;
++}
++lemma positive(n: int)
++    requires 0 <= n
++    ensures 0 < digits(n)
++    decreases n
++{
++    if n >= 10 {
++        positive(n / 10);
++        assert digits(n) == 1 + digits(n / 10);
++    }
++}
++
++lemma advance(n: int, q: int)
++    requires 0 <= n && q == n / 10
++    ensures digits(n) == 1 + (if q == 0 { 0 } else { digits(q) })
++{
++    if n >= 10 {
++        assert q > 0;
++        assert digits(n) == 1 + digits(n / 10);
++    } else {
++        assert q == 0;
++        assert digits(n) == 1;
++    }
++}
++
++lemma preserve_digits(before: Seq<u8>, after: Seq<u8>, at: int, end: int, n: int)
++    requires 0 <= at < end <= before.len() && before.len() == after.len() && n >= 0
++    requires decimal(before, at, end, n)
++    requires forall |j in at..end| before[j] == after[j]
++    ensures decimal(after, at, end, n)
++    decreases n
++{
++    assert before[end - 1] == 48 + n % 10;
++    assert after[end - 1] == before[end - 1];
++    if n >= 10 {
++        assert decimal(before, at, end - 1, n / 10);
++        assert at < end - 1;
++        preserve_digits(before, after, at, end - 1, n / 10);
++    } else {
++        assert end == at + 1;
++    }
++}
++
++lemma append(before: Seq<u8>, after: Seq<u8>, at: int, end: int, n: int)
++    requires n >= 10 && 0 <= at < end < before.len() && after.len() == before.len()
++    requires decimal(before, at, end, n / 10)
++    requires forall |j in at..end| before[j] == after[j]
++    requires after[end] == 48 + n % 10
++    ensures decimal(after, at, end + 1, n)
++{
++    preserve_digits(before, after, at, end, n / 10);
++}
++
++lemma monotone(n: int, max: int)
++    requires 0 <= n <= max
++    ensures digits(n) <= digits(max)
++    decreases n
++{
++    if n >= 10 {
++        monotone(n / 10, max / 10);
++        assert digits(n) == 1 + digits(n / 10);
++        assert digits(max) == 1 + digits(max / 10);
++    } else {
++        positive(max);
++        assert digits(n) == 1;
++    }
++}
++
++lemma fits_wide(hi: int, lo: int)
++    requires 0 <= hi <= 18446744073709551615 && 0 <= lo <= 18446744073709551615
++    ensures digits(wide(hi, lo)) <= 39
++{
++    let n = wide(hi, lo);
++    if n >= 10 {
++        assert n / 10 <= 99999999999999999999999999999999999999;
++        monotone(n / 10, 99999999999999999999999999999999999999);
++        assert digits(99999999999999999999999999999999999999) == 38;
++        assert digits(n) == 1 + digits(n / 10);
++    } else {
++        assert digits(n) == 1;
++    }
++}
++
++lemma step_width(n: int, q: int)
++    requires 10 <= n && q == n / 10
++    ensures digits(n) == 1 + digits(q)
++{
++    assert digits(n) == 1 + digits(n / 10);
++}
++
++lemma multiple(hi: int, lo: int)
++    requires 0 <= hi && 0 <= lo
++    requires hi != 0 || lo >= 10
++    ensures wide(hi, lo) >= 10
++{
++    if hi != 0 {
++        assert hi >= 1;
++    } else {
++        assert lo >= 10;
++    }
++}
++
++// Exact width and uniqueness follow by peeling one decimal digit at a time.
++lemma width(data: Seq<u8>, at: int, end: int, n: int)
++    requires n >= 0 && decimal(data, at, end, n)
++    ensures end == at + digits(n)
++    decreases n
++{
++    if n >= 10 {
++        assert decimal(data, at, end - 1, n / 10);
++        width(data, at, end - 1, n / 10);
++        assert digits(n) == 1 + digits(n / 10);
++    } else {
++        assert end == at + 1;
++        assert digits(n) == 1;
++    }
++}
++
++lemma unique(a: Seq<u8>, b: Seq<u8>, at: int, end: int, n: int)
++    requires n >= 0 && 0 <= at < end <= a.len() && end <= b.len()
++    requires decimal(a, at, end, n) && decimal(b, at, end, n)
++    ensures forall |i in at..end| a[i] == b[i]
++    decreases n
++{
++    assert a[end - 1] == 48 + n % 10;
++    assert b[end - 1] == 48 + n % 10;
++    if n >= 10 {
++        assert decimal(a, at, end - 1, n / 10);
++        assert decimal(b, at, end - 1, n / 10);
++        assert at < end - 1;
++        unique(a, b, at, end - 1, n / 10);
++    } else {
++        assert end == at + 1;
++    }
++}
++
++lemma exact(before: Seq<u8>, out: Seq<u8>, expected: Seq<u8>, end: Option<usize>, size: usize, n: int)
++    requires before.len() == out.len() && out.len() == size && expected.len() == size
++    requires match end {
++        Some(e) => formatted(before, out, 0, e as int, n),
++        None => out == before && short(out.len(), 0, n),
++    }
++    requires formatted(expected, expected, 0, size as int, n)
++    ensures end == Some(size) && out == expected
++{
++    if n < 0 {
++        assert decimal(expected, 1, size as int, -n);
++        width(expected, 1, size as int, -n);
++    } else {
++        assert decimal(expected, 0, size as int, n);
++        width(expected, 0, size as int, n);
++    }
++    match end {
++        Some(e) => {
++            if n < 0 {
++                assert decimal(out, 1, e as int, -n);
++                width(out, 1, e as int, -n);
++                assert e == size;
++                unique(out, expected, 1, e as int, -n);
++                assert out[0] == expected[0];
++            } else {
++                assert decimal(out, 0, e as int, n);
++                width(out, 0, e as int, n);
++                assert e == size;
++                unique(out, expected, 0, e as int, n);
++            }
++            assert forall |i in 0..out.len()| out[i] == expected[i];
++        },
++        None => { assert false; }
++    }
++}
++
++// For a value wider than the signed proof coefficients, check its last
++// decimal digit separately. Its quotient by ten fits in 38 digits.
++lemma extended(expected: Seq<u8>, size: int, hi: int, lo: int, negative: bool, quotient: int, unit: int)
++    requires 0 < hi <= 18446744073709551615 && 0 <= lo <= 18446744073709551615
++    requires 2 < size && size == expected.len() && quotient >= 0
++    requires quotient == wide(hi / 10, ((hi % 10 * 4294967296 + lo / 4294967296) / 10) * 4294967296
++        + ((hi % 10 * 4294967296 + lo / 4294967296) % 10 * 4294967296 + lo % 4294967296) / 10)
++    requires unit == ((hi % 10 * 4294967296 + lo / 4294967296) % 10 * 4294967296 + lo % 4294967296) % 10
++    requires expected[size - 1] == 48 + unit && (negative ==> expected[0] == 45)
++    requires decimal(expected, if negative { 1 } else { 0 }, size - 1, quotient)
++    ensures formatted(expected, expected, 0, size, if negative { -wide(hi, lo) } else { wide(hi, lo) })
++    ensures negative && lo == 0 ==> formatted(expected, expected, 0, size, wide(-hi, 0))
++{
++    let n = wide(hi, lo);
++    let mid = hi % 10 * 4294967296 + lo / 4294967296;
++    let last = mid % 10 * 4294967296 + lo % 4294967296;
++    limbs(hi, lo, mid, last);
++    assert n >= 10;
++    assert n / 10 == quotient;
++    assert n % 10 == unit;
++    if negative {
++        assert decimal(expected, 1, size, n);
++        if lo == 0 {
++            assert -n == wide(-hi, 0);
++        }
++    } else {
++        assert decimal(expected, 0, size, n);
++    }
++}
++
++lemma negative_too_long(before: Seq<u8>, out: Seq<u8>, expected: Seq<u8>, end: Option<usize>, n: int)
++    requires n < 0 && before.len() == out.len() && out.len() < expected.len()
++    requires formatted(expected, expected, 0, expected.len(), n)
++    requires match end {
++        Some(e) => formatted(before, out, 0, e as int, n),
++        None => out == before && short(out.len(), 0, n),
++    }
++    ensures end == None && out == before
++{
++    assert decimal(expected, 1, expected.len(), -n);
++    width(expected, 1, expected.len(), -n);
++    match end {
++        Some(e) => {
++            assert decimal(out, 1, e as int, -n);
++            width(out, 1, e as int, -n);
++            assert e == expected.len();
++            assert false;
++        },
++        None => {}
++    }
++}
+diff --git a/src/itoa.spec.mkt b/src/itoa.spec.mkt
+index cdf31b6..037020c 100644
+--- a/src/itoa.spec.mkt
++++ b/src/itoa.spec.mkt
+@@ -38,12 +38,20 @@ pub fn format_u64(out: &mut [u8], at: usize, value: u64) -> Option<usize>
+     ensures match result {
+         Some(end) => formatted(old(out), out, at as int, end as int, value as int),
+         None => out == old(out) && short(out.len(), at as int, value as int),
++    }
++    ensures match result {
++        Some(end) => at < end <= out.len() && end <= at + 40,
++        None => out == old(out),
+     };
+ 
+ pub fn format_i64(out: &mut [u8], at: usize, value: i64) -> Option<usize>
+     ensures match result {
+         Some(end) => formatted(old(out), out, at as int, end as int, value as int),
+         None => out == old(out) && short(out.len(), at as int, value as int),
++    }
++    ensures match result {
++        Some(end) => at < end <= out.len() && end <= at + 40,
++        None => out == old(out),
+     };
+ 
+ /// The first limb supplies bits 127..64 and the second supplies bits 63..0.
+@@ -51,6 +59,10 @@ pub fn format_u128(out: &mut [u8], at: usize, high: u64, low: u64) -> Option<usi
+     ensures match result {
+         Some(end) => formatted(old(out), out, at as int, end as int, wide(high as int, low as int)),
+         None => out == old(out) && short(out.len(), at as int, wide(high as int, low as int)),
++    }
++    ensures match result {
++        Some(end) => at < end <= out.len() && end <= at + 40,
++        None => out == old(out),
+     };
+ 
+ /// Interpret the high limb as signed two's complement.
+@@ -58,4 +70,17 @@ pub fn format_i128(out: &mut [u8], at: usize, high: i64, low: u64) -> Option<usi
+     ensures match result {
+         Some(end) => formatted(old(out), out, at as int, end as int, wide(high as int, low as int)),
+         None => out == old(out) && short(out.len(), at as int, wide(high as int, low as int)),
++    }
++    ensures match result {
++        Some(end) => at < end <= out.len() && end <= at + 40,
++        None => out == old(out),
+     };
++
++example format_u64(b"--" => b"-0", 1, 0) == Some(2usize);
++example format_u64(b"x" => b"x", 1, 42) != Some(2usize);
++example format_i64([0u8; 20] => b"-9223372036854775808", 0, i64::MIN) == Some(20usize);
++example format_i64(b"x" => b"x", 0, -1) != Some(2usize);
++example format_u128(b"---" => b"-42", 1, 0, 42) == Some(3usize);
++example format_u128([] => [], 0, 0, 0) != Some(1usize);
++example format_i128(b"---" => b"--1", 1, -1, u64::MAX) == Some(3usize);
++example format_i128(b"!" => b"!", 0, -1, u64::MAX) != Some(2usize);

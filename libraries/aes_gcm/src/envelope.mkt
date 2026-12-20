@@ -1,0 +1,282 @@
+pub fn push_part(v: &mut Vec<u8>, part: &[u8]) -> Result<(), Error> {
+    let n = part.len() as u64;
+    let header = [
+        ((n / 72057594037927936) % 256) as u8,
+        ((n / 281474976710656) % 256) as u8,
+        ((n / 1099511627776) % 256) as u8,
+        ((n / 4294967296) % 256) as u8,
+        ((n / 16777216) % 256) as u8,
+        ((n / 65536) % 256) as u8,
+        ((n / 256) % 256) as u8,
+        (n % 256) as u8,
+    ];
+    let room = vec_try_reserve(&mut v, 8);
+    if !room {
+        return Err(Error::Allocation);
+    }
+    vec_extend_from_slice(&mut v, &header);
+    let more = vec_try_reserve(&mut v, part.len());
+    if !more {
+        return Err(Error::Allocation);
+    }
+    vec_extend_from_slice(&mut v, &part);
+    Ok(())
+}
+
+/// Append raw bytes, reserving room first. A failed reservation changes nothing.
+fn push_bytes(v: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Error>
+    uses alloc
+    ensures is_ok(result) ==> v@ == old(v)@.concat(bytes@)
+    ensures is_err(result) ==> result == Err(Error::Allocation)
+{
+    let room = vec_try_reserve(&mut v, bytes.len());
+    if !room {
+        return Err(Error::Allocation);
+    }
+    vec_extend_from_slice(&mut v, &bytes);
+    Ok(())
+}
+
+pub fn chunk_nonce(base: &[u8; 12], index: u32) -> [u8; 12] {
+    [
+        base[0], base[1], base[2], base[3], base[4], base[5], base[6], base[7],
+        base[8] ^ ((index / 16777216) % 256) as u8,
+        base[9] ^ ((index / 65536) % 256) as u8,
+        base[10] ^ ((index / 256) % 256) as u8,
+        base[11] ^ (index % 256) as u8,
+    ]
+}
+
+pub fn chunk_count(len: usize, chunk_size: usize) -> Option<u32> {
+    if chunk_size == 0 || len == 0 {
+        return None;
+    }
+    let whole = len / chunk_size;
+    let extra: usize = if len % chunk_size == 0 { 0 } else { 1 };
+    if whole > 4294967295 - extra {
+        return None;
+    }
+    Some((whole + extra) as u32)
+}
+
+/// ASCII digit of `n` at decimal place `p`.
+fn digit(n: u32, p: u32) -> u8
+    requires p > 0
+    ensures result == digit_of(n, p)
+{
+    (48 + (n / p) % 10) as u8
+}
+
+/// Number of decimal digits of `n`.
+fn decimal_len_of(n: u32) -> u64
+    ensures result == decimal_len(n)
+    ensures 1 <= result && result <= 10
+{
+    if n < 10 { 1 } else if n < 100 { 2 } else if n < 1000 { 3 } else if n < 10000 { 4 } else if n < 100000 { 5 } else if n < 1000000 { 6 } else if n < 10000000 { 7 } else if n < 100000000 { 8 } else if n < 1000000000 { 9 } else { 10 }
+}
+
+/// Append the decimal chunk index as one length-prefixed part.
+fn push_index(v: &mut Vec<u8>, n: u32) -> Result<(), Error>
+    uses alloc
+    ensures is_err(result) ==> result == Err(Error::Allocation)
+{
+    let d: [u8; 10] = [
+        digit(n, 1000000000),
+        digit(n, 100000000),
+        digit(n, 10000000),
+        digit(n, 1000000),
+        digit(n, 100000),
+        digit(n, 10000),
+        digit(n, 1000),
+        digit(n, 100),
+        digit(n, 10),
+        digit(n, 1),
+    ];
+    let count = decimal_len_of(n) as usize;
+    push_part(&mut v, &d[10 - count..10])
+}
+
+/// The first eight parts of the kyc-vault v2 associated data.
+fn record_prefix(
+    v: &mut Vec<u8>,
+    scheme: &[u8],
+    record_kind: &[u8],
+    dataspace_id: &[u8],
+    record_id: &[u8],
+    field: &[u8],
+    item_id: &[u8],
+) -> Result<(), Error>
+    uses alloc
+    ensures is_ok(result) ==> v@ == old(v)@
+        .concat(be64(23)@).concat(RECORD_DOMAIN@)
+        .concat(be64(1)@).concat(RECORD_VERSION@)
+        .concat(be64(scheme.len() as u64)@).concat(scheme@)
+        .concat(be64(record_kind.len() as u64)@).concat(record_kind@)
+        .concat(be64(dataspace_id.len() as u64)@).concat(dataspace_id@)
+        .concat(be64(record_id.len() as u64)@).concat(record_id@)
+        .concat(be64(field.len() as u64)@).concat(field@)
+        .concat(be64(item_id.len() as u64)@).concat(item_id@)
+{
+    push_part(&mut v, &RECORD_DOMAIN)?;
+    push_part(&mut v, &RECORD_VERSION)?;
+    push_part(&mut v, &scheme)?;
+    push_part(&mut v, &record_kind)?;
+    push_part(&mut v, &dataspace_id)?;
+    push_part(&mut v, &record_id)?;
+    push_part(&mut v, &field)?;
+    push_part(&mut v, &item_id)?;
+    Ok(())
+}
+
+/// The kyc-vault v2 associated data of a whole payload: the eight parts and an
+/// empty index part. Only a failed reservation is refused.
+fn record_aad(
+    scheme: &[u8],
+    record_kind: &[u8],
+    dataspace_id: &[u8],
+    record_id: &[u8],
+    field: &[u8],
+    item_id: &[u8],
+) -> Result<Vec<u8>, Error>
+    uses alloc
+    ensures is_ok(result) ==> unwrap_spec(result)@ == Seq::empty()
+        .concat(be64(23)@).concat(RECORD_DOMAIN@)
+        .concat(be64(1)@).concat(RECORD_VERSION@)
+        .concat(be64(scheme.len() as u64)@).concat(scheme@)
+        .concat(be64(record_kind.len() as u64)@).concat(record_kind@)
+        .concat(be64(dataspace_id.len() as u64)@).concat(dataspace_id@)
+        .concat(be64(record_id.len() as u64)@).concat(record_id@)
+        .concat(be64(field.len() as u64)@).concat(field@)
+        .concat(be64(item_id.len() as u64)@).concat(item_id@)
+        .concat(be64(0)@).concat([0u8; 0]@)
+{
+    let mut v: Vec<u8> = vec_new();
+    record_prefix(&mut v, &scheme, &record_kind, &dataspace_id, &record_id, &field, &item_id)?;
+    let empty = [0u8; 0];
+    push_part(&mut v, &empty)?;
+    Ok(v)
+}
+
+/// The kyc-vault v2 associated data of chunk `index`: the eight parts and the index
+/// in decimal. The prefix is proved (record_prefix); the decimal part is checked by
+/// known answers, because the checker does not relate a subslice view to `subrange`.
+fn chunk_aad(
+    record_kind: &[u8],
+    dataspace_id: &[u8],
+    record_id: &[u8],
+    field: &[u8],
+    item_id: &[u8],
+    index: u32,
+) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut v: Vec<u8> = vec_new();
+    record_prefix(&mut v, &SCHEME_CHUNKED, &record_kind, &dataspace_id, &record_id, &field, &item_id)?;
+    push_index(&mut v, index)?;
+    Ok(v)
+}
+
+/// The TOTP-seed associated data. Only a failed reservation is refused.
+fn totp_aad(dataspace_id: &[u8], user_id: &[u8], key_id: &[u8]) -> Result<Vec<u8>, Error>
+    uses alloc
+    ensures is_ok(result) ==> unwrap_spec(result)@ == Seq::empty()
+        .concat(TOTP_SCHEMA@).concat(NUL@)
+        .concat(dataspace_id@).concat(NUL@)
+        .concat(user_id@).concat(NUL@)
+        .concat(key_id@)
+    ensures is_err(result) ==> result == Err(Error::Allocation)
+{
+    let mut v: Vec<u8> = vec_new();
+    push_bytes(&mut v, &TOTP_SCHEMA)?;
+    push_bytes(&mut v, &NUL)?;
+    push_bytes(&mut v, &dataspace_id)?;
+    push_bytes(&mut v, &NUL)?;
+    push_bytes(&mut v, &user_id)?;
+    push_bytes(&mut v, &NUL)?;
+    push_bytes(&mut v, &key_id)?;
+    Ok(v)
+}
+
+pub fn seal_record(
+    key: &[u8],
+    nonce: &[u8],
+    record_kind: &[u8],
+    dataspace_id: &[u8],
+    record_id: &[u8],
+    field: &[u8],
+    item_id: &[u8],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, Error> {
+    let aad = record_aad(&SCHEME_AESGCM, &record_kind, &dataspace_id, &record_id, &field, &item_id)?;
+    aes_gcm::seal(&key, &nonce, &aad, &plaintext)
+}
+
+pub fn open_record(
+    key: &[u8],
+    nonce: &[u8],
+    record_kind: &[u8],
+    dataspace_id: &[u8],
+    record_id: &[u8],
+    field: &[u8],
+    item_id: &[u8],
+    sealed: &[u8],
+) -> Result<Vec<u8>, Error> {
+    let aad = record_aad(&SCHEME_AESGCM, &record_kind, &dataspace_id, &record_id, &field, &item_id)?;
+    aes_gcm::open(&key, &nonce, &aad, &sealed)
+}
+
+pub fn seal_record_chunk(
+    key: &[u8],
+    base: &[u8; 12],
+    index: u32,
+    record_kind: &[u8],
+    dataspace_id: &[u8],
+    record_id: &[u8],
+    field: &[u8],
+    item_id: &[u8],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, Error> {
+    let nonce = chunk_nonce(&base, index);
+    let aad = chunk_aad(&record_kind, &dataspace_id, &record_id, &field, &item_id, index)?;
+    aes_gcm::seal(&key, &nonce, &aad, &plaintext)
+}
+
+pub fn open_record_chunk(
+    key: &[u8],
+    base: &[u8; 12],
+    index: u32,
+    record_kind: &[u8],
+    dataspace_id: &[u8],
+    record_id: &[u8],
+    field: &[u8],
+    item_id: &[u8],
+    sealed: &[u8],
+) -> Result<Vec<u8>, Error> {
+    let nonce = chunk_nonce(&base, index);
+    let aad = chunk_aad(&record_kind, &dataspace_id, &record_id, &field, &item_id, index)?;
+    aes_gcm::open(&key, &nonce, &aad, &sealed)
+}
+
+pub fn seal_totp(
+    key: &[u8],
+    nonce: &[u8],
+    dataspace_id: &[u8],
+    user_id: &[u8],
+    key_id: &[u8],
+    secret: &[u8],
+) -> Result<Vec<u8>, Error> {
+    let aad = totp_aad(&dataspace_id, &user_id, &key_id)?;
+    aes_gcm::seal(&key, &nonce, &aad, &secret)
+}
+
+pub fn open_totp(
+    key: &[u8],
+    nonce: &[u8],
+    dataspace_id: &[u8],
+    user_id: &[u8],
+    key_id: &[u8],
+    sealed: &[u8],
+) -> Result<Vec<u8>, Error> {
+    let aad = totp_aad(&dataspace_id, &user_id, &key_id)?;
+    aes_gcm::open(&key, &nonce, &aad, &sealed)
+}

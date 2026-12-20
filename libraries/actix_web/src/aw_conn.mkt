@@ -1,0 +1,1801 @@
+use h1_head::E_HEAD_TOO_LARGE;
+use h1_head::E_LINE_TOO_LONG;
+use h1_head::E_TOO_MANY_FIELDS;
+use h1_request::parse_request_head;
+use h1_framing::BODY_NONE;
+use h1_framing::BODY_LENGTH;
+use h1_framing::BODY_CHUNKED;
+use h1_framing::E_BODY_TOO_LARGE;
+use h1_framing::request_body;
+use h1_framing::keep_alive;
+use h1_framing::expects_continue;
+use h1_fields::request_host;
+use h1_target::FORM_ORIGIN;
+use h1_target::FORM_ASTERISK;
+use h1_target::target_form;
+use h1_target::path_end;
+use h1_chunked::chunked_start;
+use h1_chunked::chunked_decode;
+use h1_writer::write_status_line;
+use h1_writer::finish_response;
+use h1_writer::write_chunk;
+use h1_writer::write_last_chunk;
+use h1_cors::CORS_PREFLIGHT_OK;
+use h1_cors::E_CORS_MISSING_ORIGIN;
+use h1_cors::E_CORS_ORIGIN_NOT_ALLOWED;
+use h1_cors::E_CORS_METHOD_NOT_ALLOWED;
+use h1_cors::E_CORS_BAD_HEADERS;
+use h1_cors::cors_preflight;
+use h1_cors::cors_actual;
+use h1_cors::write_cors_preflight;
+use h1_cors::write_cors_actual;
+use h1_bytes::eq_ignore_case;
+use aw_response::Response;
+use aw_response::READ_OK;
+use aw_response::E_CONTENT_TYPE;
+use aw_response::E_LENGTH_OVER;
+use aw_response::E_STREAM_OVER;
+use aw_response::E_INCOMPLETE;
+use aw_response::E_MALFORMED;
+use aw_response::E_BODY_TIMEOUT;
+use aw_response::E_NO_MEMORY;
+use aw_response::E_CLOSED;
+use aw_request::RequestData;
+use aw_config::Settings;
+
+const NEVER: u64 = 18446744073709551615;
+const MAX_ROUNDS: u64 = 100000000;
+const BUF_START: usize = 8192;
+const READ_CHUNK: usize = 16384;
+const MAX_FIELDS: usize = 96;
+const SIZE_CAP: usize = 1099511627776;
+
+/// Outcomes of `read_head` other than a head length.
+const H_EOF: i64 = -1;
+const H_IDLE: i64 = -2;
+const H_TIMEOUT: i64 = -3;
+const H_LARGE: i64 = -4;
+const H_BAD: i64 = -5;
+const H_IO: i64 = -6;
+
+/// What `encode` writes around the service's response.
+const K_APP: u8 = 0;
+const K_PREFLIGHT: u8 = 1;
+const K_CORS_ERROR: u8 = 2;
+const K_DISPATCH: u8 = 3;
+const K_STREAM: u8 = 4;
+const K_UPGRADE: u8 = 5;
+
+/// Streaming modes of `Chunked`.
+const S_DEAD: u8 = 0;
+const S_CHUNKED: u8 = 1;
+const S_RAW: u8 = 2;
+const S_HEAD: u8 = 3;
+
+// ---------------------------------------------------------------------------
+// Transport.
+
+/// Receive into `out`: the count (0 at end of stream), -1 at the deadline, -2
+/// on any other failure.
+fn sock_read(io: &Option<Result<socket::TcpStream, socket::TlsStream>>, out: &mut [u8], d: u64) -> i64
+    uses net, time
+    ensures out.len() == old(out).len()
+    ensures result >= -2 && result <= out.len()
+{
+    if out.len() > SIZE_CAP {
+        return -2;
+    }
+    let r: i64 = match io {
+        Some(Ok(p)) => {
+            let x: Result<usize, socket::NetError> = p.read(&mut out, d);
+            match x {
+                Ok(n) => if n > out.len() { -2 } else { n as i64 },
+                Err(e) => if e.kind == socket::TIMEOUT { -1 } else { -2 },
+            }
+        }
+        Some(Err(t)) => {
+            let x: Result<usize, socket::NetError> = t.read(&mut out, d);
+            match x {
+                Ok(n) => if n > out.len() { -2 } else { n as i64 },
+                Err(e) => if e.kind == socket::TIMEOUT { -1 } else { -2 },
+            }
+        }
+        None => -2,
+    };
+    r
+}
+
+/// Send all of `bytes` by `d`.
+fn sock_write(io: &Option<Result<socket::TcpStream, socket::TlsStream>>, bytes: &[u8], d: u64) -> bool
+    uses net, time
+{
+    match io {
+        Some(Ok(p)) => {
+            let x: Result<usize, socket::NetError> = p.write_all(&bytes, d);
+            match x {
+                Ok(_) => true,
+                Err(_) => false,
+            }
+        }
+        Some(Err(t)) => {
+            let x: Result<usize, socket::NetError> = t.write_all(&bytes, d);
+            match x {
+                Ok(_) => true,
+                Err(_) => false,
+            }
+        }
+        None => false,
+    }
+}
+
+/// Half-close.
+fn sock_shutdown(io: &Option<Result<socket::TcpStream, socket::TlsStream>>) -> bool
+    uses net
+{
+    match io {
+        Some(Ok(p)) => {
+            let x: Result<(), socket::NetError> = p.shutdown_write();
+            match x {
+                Ok(_) => true,
+                Err(_) => false,
+            }
+        }
+        Some(Err(t)) => {
+            let x: Result<(), socket::NetError> = t.shutdown_write();
+            match x {
+                Ok(_) => true,
+                Err(_) => false,
+            }
+        }
+        None => false,
+    }
+}
+
+/// Release the transport; -9 when there is none.
+fn sock_close(io: Option<Result<socket::TcpStream, socket::TlsStream>>) -> i64
+    uses net
+    ensures match io { None => result == -9, Some(_) => true }
+{
+    match io {
+        Some(r) => match r {
+            Ok(p) => p.close(),
+            Err(t) => t.close(),
+        },
+        None => -9,
+    }
+}
+
+/// The monotone steady clock of the connection.
+fn clock_now(st: &mut State) -> u64
+    uses time
+{
+    let r: i64 = os_steady_ms();
+    if r >= 0 {
+        let v: u64 = r as u64;
+        if v > st.last {
+            st.last = v;
+        }
+    }
+    st.last
+}
+
+// ---------------------------------------------------------------------------
+// Buffers.
+
+/// Grow `v` with zero bytes to at least `n` bytes. False when memory runs out.
+fn fill(v: &mut Vec<u8>, n: usize) -> bool
+    uses alloc
+    ensures result ==> v.len() >= n
+    ensures old(v).len() >= n ==> result
+{
+    if v.len() >= n {
+        return true;
+    }
+    let need: usize = n - v.len();
+    let ok: bool = vec_try_reserve(&mut v, need);
+    if !ok {
+        return false;
+    }
+    let zeros: [u8; 4096] = [0u8; 4096];
+    let mut rounds: usize = 0;
+    while rounds < need
+        decreases need - rounds
+    {
+        let have: usize = v.len();
+        if have >= n {
+            return true;
+        }
+        let k0: usize = n - have;
+        let k: usize = if k0 > 4096 { 4096 } else { k0 };
+        let cap: usize = vec_capacity(&v);
+        if cap < have || cap - have < k {
+            return false;
+        }
+        vec_extend_from_slice(&mut v, &zeros[0..k]);
+        rounds = rounds + 1;
+    }
+    v.len() >= n
+}
+
+/// Append `bytes` to `v`. False when memory runs out.
+fn push_all(v: &mut Vec<u8>, bytes: &[u8]) -> bool
+    uses alloc
+{
+    let ok: bool = vec_try_reserve(&mut v, bytes.len());
+    if !ok {
+        return false;
+    }
+    let have: usize = v.len();
+    let cap: usize = vec_capacity(&v);
+    if cap < have || cap - have < bytes.len() {
+        return false;
+    }
+    vec_extend_from_slice(&mut v, &bytes);
+    true
+}
+
+/// Copy `src` to `dst[at..at+src.len())`; false when it does not fit.
+fn copy_into(dst: &mut [u8], at: usize, src: &[u8]) -> bool
+    ensures dst.len() == old(dst).len()
+{
+    if at > dst.len() || dst.len() - at < src.len() {
+        return false;
+    }
+    let n: usize = src.len();
+    for k in 0..n
+        invariant at + n <= dst.len() && dst.len() == old(dst).len() && n == src.len()
+    {
+        dst[at + k] = src[k];
+    }
+    true
+}
+
+/// Move the unconsumed bytes `buf[start..used)` to the front.
+fn compact(st: &mut State) {
+    if st.start > st.used || st.used > st.buf.len() {
+        st.start = 0;
+        st.used = 0;
+        return;
+    }
+    if st.start == 0 {
+        return;
+    }
+    let n: usize = st.used - st.start;
+    let from: usize = st.start;
+    let len: usize = st.buf.len();
+    if from > len || len - from < n {
+        st.start = 0;
+        st.used = 0;
+        return;
+    }
+    for k in 0..n
+        invariant from + n <= len && len == st.buf.len()
+    {
+        st.buf[k] = st.buf[from + k];
+    }
+    st.start = 0;
+    st.used = n;
+}
+
+/// Make room to receive more head bytes: compact, then grow up to the head
+/// limit. False when the buffer is full at the limit.
+fn make_room(st: &mut State, cfg: &Settings) -> bool
+    uses alloc
+{
+    if st.used < st.buf.len() && st.start <= st.used {
+        return true;
+    }
+    if st.start > 0 {
+        compact(&mut st);
+        if st.used < st.buf.len() {
+            return true;
+        }
+    }
+    let limit0: usize = cfg.max_head as usize;
+    let limit: usize = if limit0 < BUF_START { BUF_START } else { limit0 };
+    let len: usize = st.buf.len();
+    if len >= limit {
+        return false;
+    }
+    let doubled: usize = if len < BUF_START { BUF_START } else if len > limit / 2 { limit } else { 2 * len };
+    let want: usize = if doubled > limit { limit } else { doubled };
+    let grown: bool = fill(&mut st.buf, want);
+    grown && st.used < st.buf.len()
+}
+
+// ---------------------------------------------------------------------------
+// Reading a request head.
+
+/// The head outcome of a parser error: 431 for size limits, 400 otherwise.
+fn head_error_kind(r: i64) -> i64 {
+    if r == E_HEAD_TOO_LARGE || r == E_LINE_TOO_LONG || r == E_TOO_MANY_FIELDS {
+        H_LARGE
+    } else {
+        H_BAD
+    }
+}
+
+fn stopping(st: &State) -> bool
+    uses thread
+{
+    match st.srv {
+        Some(s) => s.stopped(),
+        None => false,
+    }
+}
+
+/// Read until a complete head is buffered at `buf[start..)`. Returns its
+/// length, or an `H_*` outcome.
+fn read_head(io: &Option<Result<socket::TcpStream, socket::TlsStream>>, st: &mut State, cfg: &Settings, head: &mut [usize], fields: &mut [usize]) -> i64
+    uses alloc, net, thread, time
+    ensures head.len() == old(head).len() && fields.len() == old(fields).len()
+{
+    let first: bool = st.served == 0;
+    let begin: u64 = clock_now(&mut st);
+    if first && st.opened == 0 {
+        st.opened = begin;
+    }
+    let mut head_dl: u64 = if first { deadline::after(st.opened, cfg.head_timeout_ms) } else { NEVER };
+    let idle_dl: u64 = if first { NEVER } else { deadline::after(begin, cfg.keep_alive_ms) };
+    let max_fields: u32 = if cfg.max_fields > 96 { 96 } else { cfg.max_fields };
+    let mut rounds: u64 = 0;
+    while rounds < MAX_ROUNDS
+        invariant head.len() == old(head).len() && fields.len() == old(fields).len()
+        decreases MAX_ROUNDS - rounds
+    {
+        rounds = rounds + 1;
+        if st.start > st.used || st.used > st.buf.len() {
+            return H_IO;
+        }
+        let have: bool = st.used > st.start;
+        if have {
+            let a: usize = st.start;
+            let b: usize = st.used;
+            let r: i64 = parse_request_head(&st.buf[a..b], cfg.max_head, cfg.max_line, max_fields, &mut head, &mut fields);
+            if r > 0 {
+                return r;
+            }
+            if r < 0 {
+                return head_error_kind(r);
+            }
+        }
+        let room: bool = make_room(&mut st, &cfg);
+        if !room {
+            return H_LARGE;
+        }
+        let now: u64 = clock_now(&mut st);
+        let have2: bool = st.used > st.start;
+        if have2 && head_dl == NEVER {
+            head_dl = deadline::after(now, cfg.head_timeout_ms);
+        }
+        if deadline::expired(head_dl, now) {
+            return H_TIMEOUT;
+        }
+        if !have2 {
+            if deadline::expired(idle_dl, now) {
+                return H_IDLE;
+            }
+            if stopping(&st) {
+                return H_IDLE;
+            }
+        }
+        let slice_dl: u64 = deadline::after(now, cfg.poll_ms);
+        let idle_part: u64 = if have2 { NEVER } else { idle_dl };
+        let wait_dl: u64 = deadline::earliest(deadline::earliest(head_dl, idle_part), slice_dl);
+        let a2: usize = st.used;
+        let b2: usize = st.buf.len();
+        if a2 >= b2 {
+            return H_IO;
+        }
+        let n: i64 = sock_read(&io, &mut st.buf[a2..b2], wait_dl);
+        if n > 0 {
+            let k: usize = n as usize;
+            if k > b2 - a2 {
+                return H_IO;
+            }
+            st.used = a2 + k;
+        } else if n == 0 {
+            st.eof = true;
+            return H_EOF;
+        } else if n != -1 {
+            return H_IO;
+        }
+    }
+    H_IO
+}
+
+// ---------------------------------------------------------------------------
+// Building the request value.
+
+/// A request with no head, for dispatcher-level error responses.
+fn blank_data() -> RequestData {
+    RequestData {
+        head: vec_new(),
+        fields: vec_new(),
+        count: 0,
+        method_s: 0,
+        method_e: 0,
+        target_s: 0,
+        target_e: 0,
+        path_e: 0,
+        minor: 1,
+        path: vec_new(),
+        route: 0,
+        caps: vec_new(),
+        body: vec_new(),
+        framing: BODY_NONE,
+        declared: 0,
+        body_read: true,
+        keep_alive: false,
+        origin: -1,
+    }
+}
+
+/// The requoted path of `head[ts..pe)` (`*` for asterisk-form).
+fn build_path(head: &[u8], ts: usize, pe: usize, asterisk: bool) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut path: Vec<u8> = vec_new();
+    if asterisk {
+        let ok: bool = push_all(&mut path, b"*");
+        return if ok { Some(path) } else { None };
+    }
+    if ts > pe || pe > head.len() {
+        return None;
+    }
+    let mut escaped: bool = false;
+    for k in ts..pe {
+        if head[k] == 37 {
+            escaped = true;
+        }
+    }
+    if !escaped {
+        let ok: bool = push_all(&mut path, &head[ts..pe]);
+        return if ok { Some(path) } else { None };
+    }
+    let mut tmp: Vec<u8> = vec_new();
+    let grown: bool = fill(&mut tmp, pe - ts);
+    if !grown {
+        return None;
+    }
+    let w: i64 = aw_route::requote(&head, ts, pe, &mut tmp);
+    if w < 0 {
+        return None;
+    }
+    let wu: usize = w as usize;
+    if wu > tmp.len() {
+        return None;
+    }
+    let ok: bool = push_all(&mut path, &tmp[0..wu]);
+    if ok { Some(path) } else { None }
+}
+
+/// Copy the parsed head out of the connection buffer into a request value.
+fn make_data(st: &State, h: usize, head: &[usize], fields: &[usize]) -> Option<RequestData>
+    uses alloc
+{
+    if st.start > st.used || st.used > st.buf.len() || h > st.used - st.start || head.len() < 6 {
+        return None;
+    }
+    let count: usize = head[5];
+    if count > MAX_FIELDS || fields.len() / 4 < count {
+        return None;
+    }
+    let ms: usize = head[0];
+    let me: usize = head[1];
+    let ts: usize = head[2];
+    let te: usize = head[3];
+    let minor: usize = head[4];
+    if ms > me || me > ts || ts > te || te > h {
+        return None;
+    }
+    let mut hv: Vec<u8> = vec_new();
+    let a: usize = st.start;
+    let ok1: bool = push_all(&mut hv, &st.buf[a..a + h]);
+    if !ok1 {
+        return None;
+    }
+    let mut fv: Vec<usize> = vec_new();
+    let nf: usize = 4 * count;
+    let r: bool = vec_try_reserve(&mut fv, nf);
+    let cap: usize = vec_capacity(&fv);
+    if !r || cap < nf {
+        return None;
+    }
+    vec_extend_from_slice(&mut fv, &fields[0..nf]);
+    if te > hv.len() {
+        return None;
+    }
+    let form: i64 = target_form(&hv, ts, te);
+    let pe0: usize = path_end(&hv, ts, te);
+    let pe: usize = if pe0 > te { te } else { pe0 };
+    let made: Option<Vec<u8>> = build_path(&hv, ts, pe, form == FORM_ASTERISK);
+    let path: Vec<u8> = match made {
+        Some(p) => p,
+        None => {
+            return None;
+        }
+    };
+    let ka: bool = keep_alive(&hv, &fv, count, minor);
+    Some(RequestData {
+        head: hv,
+        fields: fv,
+        count: count,
+        method_s: ms,
+        method_e: me,
+        target_s: ts,
+        target_e: te,
+        path_e: pe,
+        minor: minor,
+        path: path,
+        route: 0,
+        caps: vec_new(),
+        body: vec_new(),
+        framing: BODY_NONE,
+        declared: 0,
+        body_read: true,
+        keep_alive: ka,
+        origin: -1,
+    })
+}
+
+/// The request checks actix's dispatcher and http1 make before routing:
+/// target form, Host, framing. Returns 0 or the status to answer with.
+fn check_request(d: &mut RequestData, cfg: &Settings) -> u16 {
+    let form: i64 = target_form(&d.head, d.target_s, d.target_e);
+    if form != FORM_ORIGIN && form != FORM_ASTERISK {
+        return 400;
+    }
+    let host: i64 = request_host(&d.head, &d.fields, d.count, d.minor);
+    if host < -1 {
+        return 400;
+    }
+    let mut len: [u64; 1] = [0u64; 1];
+    let f: i64 = request_body(&d.head, &d.fields, d.count, d.minor, cfg.max_body, &mut len);
+    if f == E_BODY_TOO_LARGE {
+        return 413;
+    }
+    if f == BODY_LENGTH {
+        d.framing = BODY_LENGTH;
+        d.declared = len[0];
+        d.body_read = len[0] == 0;
+        return 0;
+    }
+    if f == BODY_CHUNKED {
+        d.framing = BODY_CHUNKED;
+        d.body_read = false;
+        return 0;
+    }
+    if f == BODY_NONE {
+        return 0;
+    }
+    400
+}
+
+// ---------------------------------------------------------------------------
+// Writing responses.
+
+/// Copy `bytes` to `out[pos..)`; the new end or -1.
+fn put(out: &mut [u8], pos: usize, bytes: &[u8]) -> i64
+    ensures out.len() == old(out).len()
+    ensures result == -1 || (result >= 0 && pos + bytes.len() == result && result <= out.len())
+{
+    if pos > out.len() || out.len() - pos < bytes.len() || out.len() > SIZE_CAP {
+        return -1;
+    }
+    let ok: bool = copy_into(&mut out, pos, &bytes);
+    if !ok {
+        return -1;
+    }
+    (pos + bytes.len()) as i64
+}
+
+/// Whether some `name: value\r\n` line of `lines` has the name `name`.
+fn has_line(lines: &[u8], name: &[u8]) -> bool {
+    let n: usize = lines.len();
+    let mut line: usize = 0;
+    let mut in_name: bool = true;
+    let mut i: usize = 0;
+    while i < n
+        invariant line <= i && i <= n && n == lines.len()
+        decreases n - i
+    {
+        let b: u8 = lines[i];
+        if in_name && b == 58 {
+            if eq_ignore_case(&lines, line, i, &name) {
+                return true;
+            }
+            in_name = false;
+        }
+        if b == 10 {
+            line = i + 1;
+            in_name = true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+/// Append the lines of `defaults` whose names `present` lacks.
+fn put_defaults(out: &mut [u8], pos: usize, defaults: &[u8], present: &[u8]) -> i64
+    ensures out.len() == old(out).len()
+    ensures result == -1 || (result >= 0 && pos <= result && result <= out.len())
+{
+    if pos > out.len() || out.len() > SIZE_CAP {
+        return -1;
+    }
+    let n: usize = defaults.len();
+    let mut p: usize = pos;
+    let mut ls: usize = 0;
+    let mut colon: usize = 0;
+    let mut i: usize = 0;
+    while i < n
+        invariant ls <= i && i <= n && n == defaults.len() && pos <= p && p <= out.len()
+            && out.len() == old(out).len() && out.len() <= SIZE_CAP
+        decreases n - i
+    {
+        let b: u8 = defaults[i];
+        if b == 58 && colon <= ls {
+            colon = i;
+        }
+        if b == 10 {
+            let named: bool = colon > ls && colon <= i && has_line(&present, &defaults[ls..colon]);
+            if !named {
+                let r: i64 = put(&mut out, p, &defaults[ls..i + 1]);
+                if r < 0 {
+                    return -1;
+                }
+                p = r as usize;
+            }
+            ls = i + 1;
+        }
+        i = i + 1;
+    }
+    p as i64
+}
+
+/// A size bound for the encoded response; 0 when a part is implausibly large.
+fn out_bound(d: &RequestData, resp: &Response, cfg: &Settings) -> usize {
+    let a: usize = d.head.len();
+    let b: usize = resp.headers.len();
+    let c: usize = resp.names.len();
+    let e: usize = cfg.default_headers.len();
+    let f: usize = cfg.cors_methods.len();
+    let g: usize = cfg.cors_headers.len();
+    let h: usize = cfg.cors_expose.len();
+    let i: usize = resp.body.len();
+    if a > SIZE_CAP || b > SIZE_CAP || c > SIZE_CAP || e > SIZE_CAP || f > SIZE_CAP || g > SIZE_CAP
+        || h > SIZE_CAP || i > SIZE_CAP {
+        return 0;
+    }
+    640 + 2 * a + b + c + e + f + g + h + i
+}
+
+/// Status line (with the request's HTTP version) and `connection` when needed.
+fn head_start(out: &mut [u8], d: &RequestData, resp: &Response, kind: u8, keep: bool) -> i64
+    ensures out.len() == old(out).len()
+    ensures result == -1 || (result >= 0 && result <= out.len())
+{
+    let s: i64 = write_status_line(&mut out, 0, resp.status);
+    if s < 15 {
+        return -1;
+    }
+    if d.minor == 0 {
+        out[7] = 48;
+    }
+    let p: usize = s as usize;
+    if p > out.len() || out.len() > SIZE_CAP {
+        return -1;
+    }
+    if kind == K_UPGRADE {
+        if has_line(&resp.headers, b"connection") {
+            return p as i64;
+        }
+        return put(&mut out, p, b"connection: upgrade\r\n");
+    }
+    if !keep && d.minor != 0 {
+        return put(&mut out, p, b"connection: close\r\n");
+    }
+    if keep && d.minor == 0 {
+        return put(&mut out, p, b"connection: keep-alive\r\n");
+    }
+    p as i64
+}
+
+/// The service's header lines, then the default headers it lacks.
+fn head_lines(out: &mut [u8], pos: usize, resp: &Response, cfg: &Settings, kind: u8) -> i64
+    ensures out.len() == old(out).len()
+    ensures result == -1 || (result >= 0 && result <= out.len())
+{
+    let h: i64 = put(&mut out, pos, &resp.headers);
+    if h < 0 {
+        return -1;
+    }
+    if kind == K_DISPATCH {
+        return h;
+    }
+    put_defaults(&mut out, h as usize, &cfg.default_headers, &resp.headers)
+}
+
+/// The CORS fields of an actual response or a preflight.
+fn head_cors(out: &mut [u8], pos: usize, d: &RequestData, resp: &Response, cfg: &Settings, kind: u8) -> i64
+    ensures out.len() == old(out).len()
+    ensures result == -1 || (result >= 0 && result <= out.len())
+{
+    if pos > out.len() || out.len() > SIZE_CAP {
+        return -1;
+    }
+    if !cfg.cors {
+        return pos as i64;
+    }
+    if kind == K_APP || kind == K_STREAM || kind == K_UPGRADE {
+        let r: i64 = if cfg.cors_expose_any {
+            write_cors_actual(&mut out, pos, &d.head, &d.fields, d.origin, &resp.names, cfg.cors_credentials)
+        } else {
+            write_cors_actual(&mut out, pos, &d.head, &d.fields, d.origin, &cfg.cors_expose, cfg.cors_credentials)
+        };
+        return if r < 0 { -1 } else { r };
+    }
+    if kind == K_PREFLIGHT {
+        let r: i64 = write_cors_preflight(&mut out, pos, &d.head, &d.fields, d.count, &cfg.cors_methods,
+            cfg.cors_any_header, &cfg.cors_headers, cfg.cors_max_age, cfg.cors_credentials);
+        return if r < 0 { -1 } else { r };
+    }
+    pos as i64
+}
+
+/// `date: <IMF-fixdate>\r\n`.
+fn head_date(out: &mut [u8], pos: usize, date: &[u8]) -> i64
+    ensures out.len() == old(out).len()
+    ensures result == -1 || (result >= 0 && result <= out.len())
+{
+    if date.len() != 29 {
+        return -1;
+    }
+    let a: i64 = put(&mut out, pos, b"date: ");
+    if a < 0 {
+        return -1;
+    }
+    let b: i64 = put(&mut out, a as usize, &date);
+    if b < 0 {
+        return -1;
+    }
+    put(&mut out, b as usize, b"\r\n")
+}
+
+/// The response head up to the framing fields.
+fn encode_head(out: &mut [u8], d: &RequestData, resp: &Response, cfg: &Settings, kind: u8, keep: bool, date: &[u8]) -> i64
+    ensures out.len() == old(out).len()
+    ensures result == -1 || (result >= 0 && result <= out.len())
+{
+    let a: i64 = head_start(&mut out, &d, &resp, kind, keep);
+    if a < 0 {
+        return -1;
+    }
+    let b: i64 = head_lines(&mut out, a as usize, &resp, &cfg, kind);
+    if b < 0 {
+        return -1;
+    }
+    let c: i64 = head_cors(&mut out, b as usize, &d, &resp, &cfg, kind);
+    if c < 0 {
+        return -1;
+    }
+    head_date(&mut out, c as usize, &date)
+}
+
+/// A whole fixed-length response: the head, then `content-length` and the
+/// body written by `finish_response`, which proves that the digits denote
+/// `body.len()` and that the bytes end with exactly the body.
+fn encode(out: &mut [u8], d: &RequestData, resp: &Response, cfg: &Settings, kind: u8, keep: bool, date: &[u8]) -> i64
+    ensures out.len() == old(out).len()
+    ensures result >= 0 ==> resp.body.len() + 2 <= result && result <= out.len()
+    ensures result >= 0 ==> forall |k in 0..resp.body.len()| out[result - resp.body.len() + k] == resp.body[k]
+{
+    let p: i64 = encode_head(&mut out, &d, &resp, &cfg, kind, keep, &date);
+    if p < 0 {
+        return -1;
+    }
+    let e: i64 = finish_response(&mut out, p as usize, resp.status, &resp.body);
+    if e < 0 {
+        return -1;
+    }
+    e
+}
+
+/// Whether the connection can stay open after answering `d` with `resp`.
+/// Skips a request body that is unread but already fully buffered.
+fn decide_keep(st: &mut State, d: &RequestData, resp: &Response, cfg: &Settings, kind: u8) -> bool
+    uses thread
+{
+    if kind == K_DISPATCH || kind == K_UPGRADE {
+        return false;
+    }
+    let mut body_done: bool = d.framing == BODY_NONE || d.body_read;
+    if !body_done && d.framing == BODY_LENGTH && st.start <= st.used {
+        let avail: u64 = (st.used - st.start) as u64;
+        if d.declared <= avail {
+            st.start = st.start + (d.declared as usize);
+            body_done = true;
+        }
+    }
+    if !body_done {
+        st.linger = true;
+        return false;
+    }
+    if !d.keep_alive || st.closing || resp.close || st.served >= cfg.max_requests {
+        return false;
+    }
+    !stopping(&st)
+}
+
+/// The current IMF-fixdate.
+fn now_date(date: &mut [u8]) -> usize
+    uses time
+    ensures date.len() == old(date).len()
+{
+    let secs: i64 = os_unix_seconds();
+    aw_date::http_date(secs, &mut date)
+}
+
+/// Write `out[0..len)` with the write deadline; marks the connection broken
+/// on failure.
+fn flush(io: &Option<Result<socket::TcpStream, socket::TlsStream>>, st: &mut State, len: usize, cfg: &Settings) -> bool
+    uses net, time
+{
+    let now: u64 = clock_now(&mut st);
+    let dl: u64 = deadline::after(now, cfg.write_timeout_ms);
+    if len > st.out.len() {
+        st.broken = true;
+        st.closing = true;
+        return false;
+    }
+    let ok: bool = sock_write(&io, &st.out[0..len], dl);
+    if !ok {
+        st.broken = true;
+        st.closing = true;
+    }
+    ok
+}
+
+/// Encode and write a fixed-length response.
+fn send(io: &Option<Result<socket::TcpStream, socket::TlsStream>>, st: &mut State, d: &RequestData, resp: &Response, cfg: &Settings, kind: u8) -> bool
+    uses alloc, net, thread, time
+{
+    if st.broken {
+        return false;
+    }
+    let keep: bool = decide_keep(&mut st, &d, &resp, &cfg, kind);
+    if !keep {
+        st.closing = true;
+    }
+    let mut date: [u8; 29] = [0u8; 29];
+    let dn: usize = now_date(&mut date);
+    let need: usize = out_bound(&d, &resp, &cfg);
+    if need == 0 {
+        st.closing = true;
+        return false;
+    }
+    let grown: bool = fill(&mut st.out, need);
+    if !grown {
+        st.closing = true;
+        return false;
+    }
+    let failed: bool = resp.failed;
+    let mut end: i64 = -1;
+    if !failed {
+        end = encode(&mut st.out, &d, &resp, &cfg, kind, keep, &date);
+    }
+    if end < 0 {
+        st.closing = true;
+        let fallback: Response = aw_response::empty(500);
+        end = encode(&mut st.out, &d, &fallback, &cfg, K_DISPATCH, false, &date);
+        if end < 0 {
+            return false;
+        }
+        let len0: usize = end as usize;
+        return flush(&io, &mut st, len0, &cfg);
+    }
+    let mut len: usize = end as usize;
+    let blen: usize = resp.body.len();
+    if d.is_head() && len >= blen {
+        len = len - blen;
+    }
+    flush(&io, &mut st, len, &cfg)
+}
+
+/// Answer with an empty dispatcher-level error (400, 408, 413, 431) and close.
+fn send_dispatch_error(io: &Option<Result<socket::TcpStream, socket::TlsStream>>, st: &mut State, d: &RequestData, status: u16, cfg: &Settings)
+    uses alloc, net, thread, time
+{
+    st.closing = true;
+    st.linger = true;
+    let r: Response = aw_response::empty(status);
+    let ok: bool = send(&io, &mut st, &d, &r, &cfg, K_DISPATCH);
+}
+
+/// The text actix-cors answers a refused preflight with (400, no content type).
+fn preflight_error(code: i64) -> Response
+    uses alloc
+{
+    let mut r: Response = aw_response::empty(400);
+    let ok: bool = if code == E_CORS_MISSING_ORIGIN {
+        r.append(b"Request header `Origin` is required but was not provided")
+    } else if code == E_CORS_ORIGIN_NOT_ALLOWED {
+        r.append(b"Origin is not allowed to make this request")
+    } else if code == E_CORS_METHOD_NOT_ALLOWED {
+        r.append(b"Requested method is not allowed")
+    } else if code == E_CORS_BAD_HEADERS {
+        r.append(b"Request header `Access-Control-Request-Headers` has an invalid value")
+    } else {
+        r.append(b"One or more request headers are not allowed")
+    };
+    r
+}
+
+// ---------------------------------------------------------------------------
+// The request loop.
+
+/// One step of `next_data`.
+enum Step {
+    Got(RequestData),
+    Again,
+    Stop,
+}
+
+/// Read one request: return it, or answer it here (preflight) and ask for
+/// another, or stop.
+fn next_step(io: &Option<Result<socket::TcpStream, socket::TlsStream>>, st: &mut State, cfg: &Settings) -> Step
+    uses alloc, net, thread, time
+{
+    {
+        if st.closing || st.broken || st.served >= cfg.max_requests {
+            return Step::Stop;
+        }
+        compact(&mut st);
+        let mut head: [usize; 6] = [0usize; 6];
+        let mut fields: [usize; 384] = [0usize; 384];
+        let h: i64 = read_head(&io, &mut st, &cfg, &mut head, &mut fields);
+        if h <= 0 {
+            let blank: RequestData = blank_data();
+            if h == H_TIMEOUT {
+                send_dispatch_error(&io, &mut st, &blank, 408, &cfg);
+            } else if h == H_LARGE {
+                send_dispatch_error(&io, &mut st, &blank, 431, &cfg);
+            } else if h == H_BAD {
+                send_dispatch_error(&io, &mut st, &blank, 400, &cfg);
+            } else if h == H_IO {
+                st.broken = true;
+            }
+            st.closing = true;
+            return Step::Stop;
+        }
+        let hu: usize = h as usize;
+        let made: Option<RequestData> = make_data(&st, hu, &head, &fields);
+        let mut d: RequestData = match made {
+            Some(x) => x,
+            None => {
+                st.closing = true;
+                return Step::Stop;
+            }
+        };
+        if st.start > st.used || st.used - st.start < hu {
+            st.closing = true;
+            return Step::Stop;
+        }
+        if st.served >= cfg.max_requests {
+            st.closing = true;
+            return Step::Stop;
+        }
+        st.start = st.start + hu;
+        st.served = st.served + 1;
+        let bad: u16 = check_request(&mut d, &cfg);
+        if bad != 0 {
+            send_dispatch_error(&io, &mut st, &d, bad, &cfg);
+            return Step::Stop;
+        }
+        if d.minor == 1 && expects_continue(&d.head, &d.fields, d.count) {
+            let now: u64 = clock_now(&mut st);
+            let dl: u64 = deadline::after(now, cfg.write_timeout_ms);
+            let ok: bool = sock_write(&io, b"HTTP/1.1 100 Continue\r\n\r\n", dl);
+            if !ok {
+                st.broken = true;
+                st.closing = true;
+                return Step::Stop;
+            }
+        }
+        if !cfg.cors {
+            return Step::Got(d);
+        }
+        let ms: usize = d.method_s;
+        let me: usize = d.method_e;
+        let pre: i64 = cors_preflight(&d.head, &d.fields, d.count, ms, me, &cfg.cors_origins,
+            cfg.cors_any_origin, &cfg.cors_methods, cfg.cors_any_header, &cfg.cors_headers);
+        if pre == CORS_PREFLIGHT_OK {
+            let r: Response = aw_response::empty(200);
+            let ok: bool = send(&io, &mut st, &d, &r, &cfg, K_PREFLIGHT);
+        } else if pre < 0 {
+            let r: Response = preflight_error(pre);
+            let ok: bool = send(&io, &mut st, &d, &r, &cfg, K_CORS_ERROR);
+        } else {
+            d.origin = cors_actual(&d.head, &d.fields, d.count, &cfg.cors_origins, cfg.cors_any_origin);
+            return Step::Got(d);
+        }
+    }
+    Step::Again
+}
+
+/// The next request for the service, answering preflights and errors here.
+fn next_data(io: &Option<Result<socket::TcpStream, socket::TlsStream>>, st: &mut State, cfg: &Settings) -> Option<RequestData>
+    uses alloc, net, thread, time
+{
+    let limit: u64 = cfg.max_requests;
+    let mut rounds: u64 = 0;
+    while rounds < limit
+        decreases limit - rounds
+    {
+        rounds = rounds + 1;
+        let step: Step = next_step(&io, &mut st, &cfg);
+        match step {
+            Step::Got(d) => {
+                return Some(d);
+            }
+            Step::Again => {}
+            Step::Stop => {
+                return None;
+            }
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Request bodies.
+
+/// Read a Content-Length body of at most `limit` bytes.
+fn body_length(io: &Option<Result<socket::TcpStream, socket::TlsStream>>, st: &mut State, d: &mut RequestData, limit: u64, cfg: &Settings) -> i64
+    uses alloc, net, time
+    ensures result <= 0 && result >= -8
+{
+    if d.declared > limit || d.declared > cfg.max_body || d.declared > (SIZE_CAP as u64) {
+        return E_LENGTH_OVER;
+    }
+    let n: usize = d.declared as usize;
+    if st.start > st.used || st.used > st.buf.len() {
+        st.closing = true;
+        return E_CLOSED;
+    }
+    let mut body: Vec<u8> = vec_new();
+    let reserved: bool = vec_try_reserve(&mut body, n);
+    if !reserved {
+        st.closing = true;
+        return E_NO_MEMORY;
+    }
+    let avail: usize = st.used - st.start;
+    let take: usize = if avail < n { avail } else { n };
+    let a: usize = st.start;
+    let ok0: bool = push_all(&mut body, &st.buf[a..a + take]);
+    if !ok0 {
+        st.closing = true;
+        return E_NO_MEMORY;
+    }
+    st.start = a + take;
+    let now: u64 = clock_now(&mut st);
+    let dl: u64 = deadline::after(now, cfg.body_timeout_ms);
+    let mut tmp: [u8; 16384] = [0u8; 16384];
+    let mut rounds: u64 = 0;
+    let max_rounds: u64 = d.declared + 2;
+    while rounds < max_rounds
+        decreases max_rounds - rounds
+    {
+        rounds = rounds + 1;
+        let have: usize = body.len();
+        if have >= n {
+            d.body = body;
+            d.body_read = true;
+            return READ_OK;
+        }
+        let want0: usize = n - have;
+        let want: usize = if want0 > READ_CHUNK { READ_CHUNK } else { want0 };
+        let r: i64 = sock_read(&io, &mut tmp[0..want], dl);
+        if r > 0 {
+            let k: usize = r as usize;
+            if k > want {
+                st.broken = true;
+                st.closing = true;
+                return E_CLOSED;
+            }
+            let ok: bool = push_all(&mut body, &tmp[0..k]);
+            if !ok {
+                st.closing = true;
+                return E_NO_MEMORY;
+            }
+        } else if r == 0 {
+            st.eof = true;
+            st.closing = true;
+            return E_INCOMPLETE;
+        } else if r == -1 {
+            st.closing = true;
+            st.linger = true;
+            return E_BODY_TIMEOUT;
+        } else {
+            st.broken = true;
+            st.closing = true;
+            return E_CLOSED;
+        }
+    }
+    st.closing = true;
+    E_CLOSED
+}
+
+/// Put the bytes after a chunked body back into the connection buffer.
+fn give_back(st: &mut State, bytes: &[u8]) -> bool
+    uses alloc
+{
+    st.start = 0;
+    st.used = 0;
+    let n: usize = bytes.len();
+    if n == 0 {
+        return true;
+    }
+    let grown: bool = fill(&mut st.buf, n);
+    if !grown {
+        return false;
+    }
+    let ok: bool = copy_into(&mut st.buf, 0, &bytes);
+    if ok {
+        st.used = n;
+    }
+    ok
+}
+
+/// Read a chunked body of at most `limit` decoded bytes. The encoded bytes are
+/// decoded in place in a work buffer; after each round the read position is
+/// moved back to the write position, so the buffer never holds more than the
+/// decoded body plus one read.
+fn body_chunked(io: &Option<Result<socket::TcpStream, socket::TlsStream>>, st: &mut State, d: &mut RequestData, limit: u64, cfg: &Settings) -> i64
+    uses alloc, net, time
+    ensures result <= 0 && result >= -8
+{
+    let lim64: u64 = if limit > cfg.max_body { cfg.max_body } else { limit };
+    if lim64 > (SIZE_CAP as u64) || st.start > st.used || st.used > st.buf.len() {
+        st.closing = true;
+        return E_CLOSED;
+    }
+    let lim: usize = lim64 as usize;
+    let avail: usize = st.used - st.start;
+    if avail > SIZE_CAP {
+        st.closing = true;
+        return E_CLOSED;
+    }
+    let mut work: Vec<u8> = vec_new();
+    let grown: bool = fill(&mut work, avail + READ_CHUNK);
+    if !grown {
+        st.closing = true;
+        return E_NO_MEMORY;
+    }
+    let a: usize = st.start;
+    let b: usize = st.used;
+    let copied: bool = copy_into(&mut work, 0, &st.buf[a..b]);
+    if !copied {
+        st.closing = true;
+        return E_CLOSED;
+    }
+    st.start = b;
+    let mut cs: [usize; 6] = [0usize; 6];
+    let started: bool = chunked_start(&mut cs);
+    let mut end: usize = avail;
+    let now: u64 = clock_now(&mut st);
+    let dl: u64 = deadline::after(now, cfg.body_timeout_ms);
+    let mut rounds: u64 = 0;
+    while rounds < MAX_ROUNDS
+        decreases MAX_ROUNDS - rounds
+    {
+        rounds = rounds + 1;
+        if end > work.len() {
+            st.closing = true;
+            return E_CLOSED;
+        }
+        let r: i64 = chunked_decode(&mut cs, &mut work, end, lim, cfg.max_chunk_line, cfg.max_trailer);
+        if r < 0 {
+            st.closing = true;
+            st.linger = true;
+            return if r == E_BODY_TOO_LARGE { E_STREAM_OVER } else { E_MALFORMED };
+        }
+        let w: usize = cs[2];
+        let rd: usize = cs[1];
+        if w > rd || rd > end || end > work.len() {
+            st.closing = true;
+            return E_CLOSED;
+        }
+        if r == 1 {
+            let back: bool = give_back(&mut st, &work[rd..end]);
+            if !back {
+                st.closing = true;
+                return E_NO_MEMORY;
+            }
+            let mut body: Vec<u8> = vec_new();
+            let ok: bool = push_all(&mut body, &work[0..w]);
+            if !ok {
+                st.closing = true;
+                return E_NO_MEMORY;
+            }
+            d.body = body;
+            d.body_read = true;
+            return READ_OK;
+        }
+        cs[1] = w;
+        end = w;
+        let more: bool = fill(&mut work, end + READ_CHUNK);
+        if !more {
+            st.closing = true;
+            return E_NO_MEMORY;
+        }
+        let top: usize = end + READ_CHUNK;
+        if top > work.len() {
+            st.closing = true;
+            return E_CLOSED;
+        }
+        let n: i64 = sock_read(&io, &mut work[end..top], dl);
+        if n > 0 {
+            let k: usize = n as usize;
+            if k > READ_CHUNK {
+                st.closing = true;
+                return E_CLOSED;
+            }
+            end = end + k;
+        } else if n == 0 {
+            st.eof = true;
+            st.closing = true;
+            return E_INCOMPLETE;
+        } else if n == -1 {
+            st.closing = true;
+            st.linger = true;
+            return E_BODY_TIMEOUT;
+        } else {
+            st.broken = true;
+            st.closing = true;
+            return E_CLOSED;
+        }
+    }
+    st.closing = true;
+    E_CLOSED
+}
+
+fn body_into(io: &Option<Result<socket::TcpStream, socket::TlsStream>>, st: &mut State, d: &mut RequestData, limit: u64, cfg: &Settings) -> i64
+    uses alloc, net, time
+    ensures result <= 0 && result >= -8
+{
+    if st.broken {
+        return E_CLOSED;
+    }
+    if d.framing == BODY_LENGTH {
+        return body_length(&io, &mut st, &mut d, limit, &cfg);
+    }
+    if d.framing == BODY_CHUNKED {
+        return body_chunked(&io, &mut st, &mut d, limit, &cfg);
+    }
+    READ_OK
+}
+
+// ---------------------------------------------------------------------------
+// Streaming and upgrade heads.
+
+/// Encode a head without a fixed length (`K_STREAM` or `K_UPGRADE`) and the
+/// final CRLF.
+fn encode_open_head(out: &mut [u8], d: &RequestData, resp: &Response, cfg: &Settings, kind: u8, keep: bool, chunked: bool, date: &[u8]) -> i64
+    ensures out.len() == old(out).len()
+    ensures result == -1 || (result >= 0 && result <= out.len())
+{
+    let p: i64 = encode_head(&mut out, &d, &resp, &cfg, kind, keep, &date);
+    if p < 0 {
+        return -1;
+    }
+    let mut q: usize = p as usize;
+    if chunked {
+        let r: i64 = put(&mut out, q, b"transfer-encoding: chunked\r\n");
+        if r < 0 {
+            return -1;
+        }
+        q = r as usize;
+    }
+    put(&mut out, q, b"\r\n")
+}
+
+/// Write the head of a streamed response and return the stream mode.
+fn stream_head(io: &Option<Result<socket::TcpStream, socket::TlsStream>>, st: &mut State, d: &RequestData, resp: &Response, cfg: &Settings) -> u8
+    uses alloc, net, thread, time
+{
+    if st.broken || resp.failed {
+        st.closing = true;
+        return S_DEAD;
+    }
+    let chunked: bool = d.minor == 1;
+    let keep0: bool = decide_keep(&mut st, &d, &resp, &cfg, K_STREAM);
+    let keep: bool = keep0 && chunked;
+    if !keep {
+        st.closing = true;
+    }
+    let mut date: [u8; 29] = [0u8; 29];
+    let dn: usize = now_date(&mut date);
+    let need: usize = out_bound(&d, &resp, &cfg);
+    if need == 0 {
+        st.closing = true;
+        return S_DEAD;
+    }
+    let grown: bool = fill(&mut st.out, need);
+    if !grown {
+        st.closing = true;
+        return S_DEAD;
+    }
+    let end: i64 = encode_open_head(&mut st.out, &d, &resp, &cfg, K_STREAM, keep, chunked, &date);
+    if end < 0 {
+        st.closing = true;
+        return S_DEAD;
+    }
+    let ok: bool = flush(&io, &mut st, end as usize, &cfg);
+    if !ok {
+        return S_DEAD;
+    }
+    if d.is_head() {
+        return S_HEAD;
+    }
+    if chunked { S_CHUNKED } else { S_RAW }
+}
+
+/// Write one piece of a streamed body in `mode`.
+fn stream_piece(io: &Option<Result<socket::TcpStream, socket::TlsStream>>, st: &mut State, mode: u8, data: &[u8], cfg: &Settings) -> bool
+    uses alloc, net, time
+{
+    if st.broken {
+        return false;
+    }
+    if mode == S_HEAD || data.len() == 0 {
+        return true;
+    }
+    if mode == S_RAW {
+        let now: u64 = clock_now(&mut st);
+        let dl: u64 = deadline::after(now, cfg.write_timeout_ms);
+        let ok: bool = sock_write(&io, &data, dl);
+        if !ok {
+            st.broken = true;
+            st.closing = true;
+        }
+        return ok;
+    }
+    if mode != S_CHUNKED || data.len() > SIZE_CAP {
+        return false;
+    }
+    let grown: bool = fill(&mut st.out, data.len() + 32);
+    if !grown {
+        st.closing = true;
+        return false;
+    }
+    let end: i64 = write_chunk(&mut st.out, 0, &data);
+    if end < 0 {
+        st.closing = true;
+        return false;
+    }
+    flush(&io, &mut st, end as usize, &cfg)
+}
+
+/// End a streamed body in `mode`.
+fn stream_end(io: &Option<Result<socket::TcpStream, socket::TlsStream>>, st: &mut State, mode: u8, cfg: &Settings) -> bool
+    uses alloc, net, time
+{
+    if st.broken || mode == S_DEAD {
+        st.closing = true;
+        return false;
+    }
+    if mode != S_CHUNKED {
+        st.closing = mode == S_RAW || st.closing;
+        return true;
+    }
+    let grown: bool = fill(&mut st.out, 8);
+    if !grown {
+        st.closing = true;
+        return false;
+    }
+    let end: i64 = write_last_chunk(&mut st.out, 0);
+    if end < 0 {
+        st.closing = true;
+        return false;
+    }
+    flush(&io, &mut st, end as usize, &cfg)
+}
+
+/// Write the 101 head of an upgrade.
+fn upgrade_head(io: &Option<Result<socket::TcpStream, socket::TlsStream>>, st: &mut State, d: &RequestData, resp: &Response, cfg: &Settings) -> bool
+    uses alloc, net, time
+{
+    if st.broken || resp.failed {
+        return false;
+    }
+    let mut date: [u8; 29] = [0u8; 29];
+    let dn: usize = now_date(&mut date);
+    let need: usize = out_bound(&d, &resp, &cfg);
+    if need == 0 {
+        return false;
+    }
+    let grown: bool = fill(&mut st.out, need);
+    if !grown {
+        return false;
+    }
+    let end: i64 = encode_open_head(&mut st.out, &d, &resp, &cfg, K_UPGRADE, false, false, &date);
+    if end < 0 {
+        return false;
+    }
+    flush(&io, &mut st, end as usize, &cfg)
+}
+
+/// The bytes received after the upgrade request head.
+fn leftover(st: &State) -> Vec<u8>
+    uses alloc
+{
+    let mut rest: Vec<u8> = vec_new();
+    if st.start <= st.used && st.used <= st.buf.len() {
+        let a: usize = st.start;
+        let b: usize = st.used;
+        let ok: bool = push_all(&mut rest, &st.buf[a..b]);
+    }
+    rest
+}
+
+/// Drain unread request bytes for up to `linger_ms` (bounded in bytes too).
+fn linger(io: &Option<Result<socket::TcpStream, socket::TlsStream>>, cfg: &Settings)
+    uses net, time
+{
+    let mut clock: deadline::Clock = deadline::clock();
+    let dl: u64 = clock.after(cfg.linger_ms);
+    let mut tmp: [u8; 4096] = [0u8; 4096];
+    let mut rounds: u32 = 0;
+    while rounds < 256
+        decreases 256 - rounds
+    {
+        rounds = rounds + 1;
+        let n: i64 = sock_read(&io, &mut tmp, dl);
+        if n <= 0 {
+            return;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public API.
+
+
+pub fn state(srv: &aw_server::Server) -> State {
+    srv.note_accepted();
+    State {
+        buf: vec_new(),
+        start: 0,
+        used: 0,
+        out: vec_new(),
+        served: 0,
+        last: 0,
+        opened: 0,
+        closing: false,
+        broken: false,
+        linger: false,
+        eof: false,
+        srv: srv.clone(),
+    }
+}
+
+impl State {
+    pub fn served(&self) -> u64 {
+        self.served
+    }
+
+    pub fn closing(&self) -> bool {
+        self.closing || self.broken
+    }
+
+    pub fn take_buffered(&mut self) -> Vec<u8> {
+        let rest: Vec<u8> = leftover(&self);
+        self.start = 0;
+        self.used = 0;
+        rest
+    }
+
+    pub fn buffered(&self) -> usize {
+        if self.start <= self.used && self.used <= self.buf.len() {
+            return self.used - self.start;
+        }
+        0
+    }
+
+    pub fn take_buffered_into(&mut self, out: &mut [u8]) -> usize {
+        if !(self.start <= self.used && self.used <= self.buf.len()) {
+            return 0;
+        }
+        let a: usize = self.start;
+        let n: usize = self.used - a;
+        if n > out.len() {
+            return 0;
+        }
+        let mut k: usize = 0;
+        while k < n
+            invariant k <= n && a + n <= self.buf.len() && n <= out.len()
+            invariant out.len() == old(out).len()
+            invariant self.start == a && self.used == a + n
+            invariant forall |j in 0..k| out[j] == self.buf[a + j]
+            decreases n - k
+        {
+            out[k] = self.buf[a + k];
+            k += 1;
+        }
+        self.start = 0;
+        self.used = 0;
+        n
+    }
+}
+
+pub fn open(s: Option<socket::TcpStream>) -> Option<Conn> {
+    match s {
+        Some(t) => Some(Conn { io: Some(Ok(t)) }),
+        None => None,
+    }
+}
+
+pub fn open_tls(
+    s: Option<socket::TcpStream>,
+    cert_chain: &[u8],
+    key: &[u8],
+    alpn: &[u8],
+    timeout_ms: u64,
+) -> Option<Conn> {
+    match s {
+        Some(t) => {
+            let mut clock: deadline::Clock = deadline::clock();
+            let dl: u64 = clock.after(timeout_ms);
+            let r: Result<socket::TlsStream, socket::NetError> = t.tls_server_no_client_auth(&cert_chain, &key, &alpn, dl);
+            match r {
+                Ok(tls) => Some(Conn { io: Some(Err(tls)) }),
+                Err(_) => None,
+            }
+        }
+        None => None,
+    }
+}
+
+pub fn open_mtls(
+    s: Option<socket::TcpStream>,
+    client_roots: &[u8],
+    cert_chain: &[u8],
+    key: &[u8],
+    alpn: &[u8],
+    timeout_ms: u64,
+) -> Option<Conn> {
+    match s {
+        Some(t) => {
+            let mut clock: deadline::Clock = deadline::clock();
+            let dl: u64 = clock.after(timeout_ms);
+            let r: Result<socket::TlsStream, socket::NetError> = t.tls_server(&client_roots, &cert_chain, &key, &alpn, dl);
+            match r {
+                Ok(tls) => Some(Conn { io: Some(Err(tls)) }),
+                Err(_) => None,
+            }
+        }
+        None => None,
+    }
+}
+
+fn note_served(st: &State)
+    uses thread
+{
+    match st.srv {
+        Some(v) => v.note_served(),
+        None => {}
+    }
+}
+
+impl Conn {
+    pub fn next(&self, st: &mut State, cfg: &Settings) -> Option<Request> {
+        match self.io {
+            Some(_) => {
+                let r: Option<RequestData> = next_data(&self.io, &mut st, &cfg);
+                match r {
+                    Some(d) => Some(Request { data: d }),
+                    None => None,
+                }
+            }
+            None => None,
+        }
+    }
+
+    pub fn read_body(&self, st: &mut State, req: &mut Request, limit: u64, cfg: &Settings) -> i64 {
+        if req.data.body_read {
+            return READ_OK;
+        }
+        match self.io {
+            Some(_) => {
+                let r: i64 = body_into(&self.io, &mut st, &mut req.data, limit, &cfg);
+                r
+            }
+            None => E_CLOSED,
+        }
+    }
+
+    pub fn read_json(&self, st: &mut State, req: &mut Request, limit: u64, cfg: &Settings) -> i64 {
+        if req.data.count == 0 {
+            return E_CONTENT_TYPE;
+        }
+        if !req.data.content_type_json() {
+            return E_CONTENT_TYPE;
+        }
+        if req.data.body_read {
+            return READ_OK;
+        }
+        match self.io {
+            Some(_) => {
+                let r: i64 = body_into(&self.io, &mut st, &mut req.data, limit, &cfg);
+                r
+            }
+            None => E_CLOSED,
+        }
+    }
+
+    pub fn respond(&self, st: &mut State, req: Request, resp: Response, cfg: &Settings) -> bool {
+        let Request { data } = req;
+        match self.io {
+            Some(_) => {
+                let ok: bool = send(&self.io, &mut st, &data, &resp, &cfg, K_APP);
+                if ok {
+                    note_served(&st);
+                }
+                ok
+            }
+            None => false,
+        }
+    }
+
+    pub fn start_stream(&self, st: &mut State, req: Request, resp: Response, cfg: &Settings) -> Chunked {
+        let Request { data } = req;
+        match self.io {
+            Some(_) => {
+                let mode: u8 = stream_head(&self.io, &mut st, &data, &resp, &cfg);
+                if mode != S_DEAD && resp.body.len() > 0 {
+                    let ok: bool = stream_piece(&self.io, &mut st, mode, &resp.body, &cfg);
+                }
+                note_served(&st);
+                Chunked { mode: mode }
+            }
+            None => Chunked { mode: S_DEAD },
+        }
+    }
+
+    pub fn send_chunk(&self, st: &mut State, ch: &mut Chunked, data: &[u8], cfg: &Settings) -> bool {
+        if ch.mode == S_DEAD {
+            return false;
+        }
+        let mode: u8 = ch.mode;
+        match self.io {
+            Some(_) => {
+                let ok: bool = stream_piece(&self.io, &mut st, mode, &data, &cfg);
+                ok
+            }
+            None => false,
+        }
+    }
+
+    pub fn end_stream(&self, st: &mut State, ch: Chunked, cfg: &Settings) -> bool {
+        let Chunked { mode } = ch;
+        if mode == S_DEAD {
+            st.closing = true;
+            return false;
+        }
+        match self.io {
+            Some(_) => {
+                let ok: bool = stream_end(&self.io, &mut st, mode, &cfg);
+                ok
+            }
+            None => false,
+        }
+    }
+
+    pub fn upgrade(self, st: &mut State, req: Request, resp: Response, cfg: &Settings) -> Option<Upgraded> {
+        let Request { data } = req;
+        let Conn { io } = self;
+        match io {
+            Some(t) => {
+                let held: Option<Result<socket::TcpStream, socket::TlsStream>> = Some(t);
+                let ok: bool = upgrade_head(&held, &mut st, &data, &resp, &cfg);
+                if !ok {
+                    let closed: i64 = sock_close(held);
+                    return None;
+                }
+                note_served(&st);
+                st.closing = true;
+                Some(Upgraded { io: held })
+            }
+            None => None,
+        }
+    }
+
+    pub fn close(self, st: &State, cfg: &Settings) -> i64 {
+        let Conn { io } = self;
+        match io {
+            Some(t) => {
+                let held: Option<Result<socket::TcpStream, socket::TlsStream>> = Some(t);
+                if !st.broken {
+                    let half: bool = sock_shutdown(&held);
+                    let unread: bool = st.used > st.start;
+                    if half && !st.eof && (st.linger || unread) {
+                        linger(&held, &cfg);
+                    }
+                }
+                sock_close(held)
+            }
+            None => -9,
+        }
+    }
+
+    pub fn is_open(&self) -> bool {
+        match self.io {
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    pub fn is_tls(&self) -> bool {
+        match self.io {
+            Some(Ok(_)) => false,
+            Some(Err(_)) => true,
+            None => false,
+        }
+    }
+}
+
+impl Upgraded {
+    pub fn read(&self, out: &mut [u8], deadline_ms: u64) -> i64 {
+        match self.io {
+            Some(_) => {
+                let n: i64 = sock_read(&self.io, &mut out, deadline_ms);
+                if n == -1 { UP_TIMEOUT } else if n < 0 { UP_ERROR } else { n }
+            }
+            None => UP_CLOSED,
+        }
+    }
+
+    pub fn write_all(&self, bytes: &[u8], deadline_ms: u64) -> bool {
+        match self.io {
+            Some(_) => sock_write(&self.io, &bytes, deadline_ms),
+            None => false,
+        }
+    }
+
+    pub fn shutdown_write(&self) -> bool {
+        match self.io {
+            Some(_) => sock_shutdown(&self.io),
+            None => false,
+        }
+    }
+
+    pub fn is_open(&self) -> bool {
+        match self.io {
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    pub fn is_tls(&self) -> bool {
+        match self.io {
+            Some(Ok(_)) => false,
+            Some(Err(_)) => true,
+            None => false,
+        }
+    }
+
+    pub fn close(self) -> i64 {
+        let Upgraded { io } = self;
+        sock_close(io)
+    }
+
+    pub fn into_stream(self) -> Result<Result<socket::TcpStream, socket::TlsStream>, i64> {
+        let Upgraded { io } = self;
+        match io {
+            Some(r) => Ok(r),
+            None => Err(UP_CLOSED),
+        }
+    }
+}

@@ -1,0 +1,221 @@
+// Bodies of the field encoders. Contracts are in `prost_encode.spec.mkt`.
+
+use prost::put_varint;
+use prost::put_key;
+use prost::put_fixed32;
+use prost::put_fixed64;
+use prost::key_len;
+use prost::encoded_len_varint;
+
+pub fn varint_field_len(number: u32, v: u64) -> usize {
+    key_len(number) + encoded_len_varint(v)
+}
+
+pub fn fixed32_field_len(number: u32) -> usize {
+    key_len(number) + 4
+}
+
+pub fn fixed64_field_len(number: u32) -> usize {
+    key_len(number) + 8
+}
+
+pub fn len_field_len(number: u32, n: usize) -> usize {
+    key_len(number) + encoded_len_varint(n as u64) + n
+}
+
+pub fn packed_varints_len(values: &[u64]) -> usize {
+    let mut total: usize = 0;
+    let mut i: usize = 0;
+    while i < values.len()
+        invariant i <= values.len()
+        invariant total == varints_size(values@, i as int)
+        invariant total <= i * 10
+        decreases values.len() - i
+    {
+        total = total + encoded_len_varint(values[i]);
+        i += 1;
+    }
+    total
+}
+
+pub fn put_varint_field(out: &mut [u8], at: usize, number: u32, v: u64) -> usize {
+    let k: usize = put_key(&mut out, at, number, 0);
+    ghost let mid = out@;
+    let e: usize = put_varint(&mut out, k, v);
+    proof {
+        prost::horner_frame(mid, out@, at as int, k as int, 0);
+        prost::wrote_trans(old(out)@, mid, out@, at as int, k as int, e as int);
+    }
+    e
+}
+
+pub fn put_fixed32_field(out: &mut [u8], at: usize, number: u32, v: u32) -> usize {
+    let k: usize = put_key(&mut out, at, number, 5);
+    ghost let mid = out@;
+    let e: usize = put_fixed32(&mut out, k, v);
+    proof {
+        prost::horner_frame(mid, out@, at as int, k as int, 0);
+        prost::wrote_trans(old(out)@, mid, out@, at as int, k as int, e as int);
+    }
+    e
+}
+
+pub fn put_fixed64_field(out: &mut [u8], at: usize, number: u32, v: u64) -> usize {
+    let k: usize = put_key(&mut out, at, number, 1);
+    ghost let mid = out@;
+    let e: usize = put_fixed64(&mut out, k, v);
+    proof {
+        prost::horner_frame(mid, out@, at as int, k as int, 0);
+        prost::wrote_trans(old(out)@, mid, out@, at as int, k as int, e as int);
+    }
+    e
+}
+
+pub fn put_len_header(out: &mut [u8], at: usize, number: u32, n: usize) -> usize {
+    proof {
+        prost::varint_len_range(n as u64);
+    }
+    let k: usize = put_key(&mut out, at, number, 2);
+    ghost let mid = out@;
+    let e: usize = put_varint(&mut out, k, n as u64);
+    proof {
+        prost::horner_frame(mid, out@, at as int, k as int, 0);
+        prost::wrote_trans(old(out)@, mid, out@, at as int, k as int, e as int);
+    }
+    e
+}
+
+pub fn put_len_field(out: &mut [u8], at: usize, number: u32, src: &[u8], start: usize, end: usize) -> usize {
+    let n: usize = end - start;
+    let h: usize = put_len_header(&mut out, at, number, n);
+    ghost let mid = out@;
+    let mut j: usize = 0;
+    while j < n
+        invariant j <= n && out.len() == mid.len()
+        invariant forall |i in 0..j| out[h + i] == src[start + i]
+        invariant forall |i in 0..out.len()| (i < h || i >= h + j) ==> out[i] == mid[i]
+        decreases n - j
+    {
+        out[h + j] = src[start + j];
+        j += 1;
+    }
+    proof {
+        assert wrote(mid, out@, h as int, (h + n) as int);
+        prost::horner_keep(mid, out@, at as int, at + key_len_of(number), h as int, (h + n) as int);
+        prost::wrote_trans(old(out)@, mid, out@, at as int, h as int, (h + n) as int);
+    }
+    h + n
+}
+
+pub fn put_packed_varints(out: &mut [u8], at: usize, number: u32, values: &[u64]) -> usize {
+    if values.len() == 0 {
+        return at;
+    }
+    let total: usize = packed_varints_len(&values);
+    let h: usize = put_len_header(&mut out, at, number, total);
+    let mut p: usize = h;
+    let mut i: usize = 0;
+    while i < values.len()
+        invariant i <= values.len()
+        invariant p == h + varints_size(values@, i as int)
+        invariant at < h && h <= p
+        invariant h + total <= out.len()
+        invariant wrote(old(out)@, out@, at as int, p as int)
+        decreases values.len() - i
+    {
+        proof {
+            varints_mono(values@, (i + 1) as int, values.len() as int);
+        }
+        ghost let before = out@;
+        let q: usize = put_varint(&mut out, p, values[i]);
+        proof {
+            prost::wrote_trans(old(out)@, before, out@, at as int, p as int, q as int);
+        }
+        p = q;
+        i += 1;
+    }
+    p
+}
+
+pub fn push_varint(v: &mut Vec<u8>, x: u64) -> Result<(), AllocError> {
+    let mut tmp = [0u8; 10];
+    let n: usize = put_varint(&mut tmp, 0, x);
+    append(&mut v, &tmp[0..n])
+}
+
+pub fn push_key(v: &mut Vec<u8>, number: u32, wire_type: u8) -> Result<(), AllocError> {
+    let mut tmp = [0u8; 5];
+    let n: usize = put_key(&mut tmp, 0, number, wire_type);
+    append(&mut v, &tmp[0..n])
+}
+
+pub fn push_varint_field(v: &mut Vec<u8>, number: u32, x: u64) -> Result<(), AllocError> {
+    let mut tmp = [0u8; 15];
+    let n: usize = put_varint_field(&mut tmp, 0, number, x);
+    append(&mut v, &tmp[0..n])
+}
+
+pub fn push_fixed32_field(v: &mut Vec<u8>, number: u32, x: u32) -> Result<(), AllocError> {
+    let mut tmp = [0u8; 9];
+    let n: usize = put_fixed32_field(&mut tmp, 0, number, x);
+    append(&mut v, &tmp[0..n])
+}
+
+pub fn push_fixed64_field(v: &mut Vec<u8>, number: u32, x: u64) -> Result<(), AllocError> {
+    let mut tmp = [0u8; 13];
+    let n: usize = put_fixed64_field(&mut tmp, 0, number, x);
+    append(&mut v, &tmp[0..n])
+}
+
+pub fn push_len_header(v: &mut Vec<u8>, number: u32, n: usize) -> Result<(), AllocError> {
+    let mut tmp = [0u8; 15];
+    let h: usize = put_len_header(&mut tmp, 0, number, n);
+    append(&mut v, &tmp[0..h])
+}
+
+pub fn push_len_field(v: &mut Vec<u8>, number: u32, src: &[u8]) -> Result<(), AllocError> {
+    let mut tmp = [0u8; 15];
+    let h: usize = put_len_header(&mut tmp, 0, number, src.len());
+    let mut w: Vec<u8> = vec_new();
+    let room: bool = vec_try_reserve(&mut w, h + src.len());
+    if !room {
+        return Err(AllocError);
+    }
+    vec_extend_from_slice(&mut w, &tmp[0..h]);
+    let more: Result<(), AllocError> = grow_for(&mut w, src.len());
+    more?;
+    vec_extend_from_slice(&mut w, &src);
+    append(&mut v, &w)
+}
+
+/// Appends `bytes` after one reservation; on failure `v` is unchanged.
+fn append(v: &mut Vec<u8>, bytes: &[u8]) -> Result<(), AllocError>
+    uses alloc
+    ensures is_err(result) ==> v@ == old(v)@
+{
+    let room: bool = vec_try_reserve(&mut v, bytes.len());
+    if !room {
+        return Err(AllocError);
+    }
+    vec_extend_from_slice(&mut v, &bytes);
+    Ok(())
+}
+
+/// Makes room for `n` more elements. The capacity a scratch vector already has is checked
+/// at run time, because the checker does not follow lengths through an earlier extend.
+fn grow_for(w: &mut Vec<u8>, n: usize) -> Result<(), AllocError>
+    uses alloc
+    ensures is_ok(result) ==> w@.len() + n <= capacity(w)
+    ensures w@ == old(w)@
+{
+    let cap: usize = vec_capacity(&w);
+    let len: usize = w.len();
+    if len <= cap && cap - len >= n {
+        return Ok(());
+    }
+    let room: bool = vec_try_reserve(&mut w, n);
+    if !room {
+        return Err(AllocError);
+    }
+    Ok(())
+}

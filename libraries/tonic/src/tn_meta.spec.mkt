@@ -1,0 +1,111 @@
+// Request and response metadata of one unary call, on the field lists of the `h2` engine
+// (`name_len:u16be value_len:u16be name value`, see `hpack::field_at`).
+//
+// Request fields, in this order: `:method POST`, `:scheme https`, `:path`, `:authority`,
+// `te: trailers`, `content-type: application/grpc`, then `grpc-timeout` when the call has
+// one and `authorization: Bearer <token>` when it carries a token. tonic 0.14.6 sends the
+// same fields (client/grpc.rs 395-420, request.rs 380-395) plus `user-agent`.
+//
+// Response metadata: the first `:status`, `grpc-status`, `grpc-message`,
+// `grpc-status-details-bin` and `grpc-encoding` of a field list, as `HeaderMap::get` finds
+// them (status.rs 466-482, codec/compression.rs `from_encoding_header`).
+
+use tn_status::Timeout;
+
+pub const NAME_METHOD: [u8; 7] = b":method";
+pub const NAME_SCHEME: [u8; 7] = b":scheme";
+pub const NAME_PATH: [u8; 5] = b":path";
+pub const NAME_AUTHORITY: [u8; 10] = b":authority";
+pub const NAME_STATUS: [u8; 7] = b":status";
+pub const NAME_TE: [u8; 2] = b"te";
+pub const NAME_CONTENT_TYPE: [u8; 12] = b"content-type";
+pub const NAME_TIMEOUT: [u8; 12] = b"grpc-timeout";
+pub const NAME_AUTHORIZATION: [u8; 13] = b"authorization";
+pub const NAME_GRPC_STATUS: [u8; 11] = b"grpc-status";
+pub const NAME_GRPC_MESSAGE: [u8; 12] = b"grpc-message";
+pub const NAME_GRPC_DETAILS: [u8; 23] = b"grpc-status-details-bin";
+pub const NAME_GRPC_ENCODING: [u8; 13] = b"grpc-encoding";
+pub const VALUE_POST: [u8; 4] = b"POST";
+pub const VALUE_HTTPS: [u8; 5] = b"https";
+pub const VALUE_TRAILERS: [u8; 8] = b"trailers";
+pub const VALUE_GRPC: [u8; 16] = b"application/grpc";
+pub const VALUE_BEARER: [u8; 7] = b"Bearer ";
+pub const VALUE_IDENTITY: [u8; 8] = b"identity";
+
+/// The metadata of one response field list. Spans index the list. `http` is the
+/// `:status` value (0 when absent or not three digits).
+#[derive(Copy)]
+pub struct Meta {
+    pub ok: bool,
+    pub http: u32,
+    pub has_status: bool,
+    pub status_start: usize,
+    pub status_end: usize,
+    pub has_message: bool,
+    pub message_start: usize,
+    pub message_end: usize,
+    pub has_details: bool,
+    pub details_start: usize,
+    pub details_end: usize,
+    pub has_encoding: bool,
+    pub identity: bool,
+}
+
+/// Whether `list[at..at + name.len())` equals `name`.
+pub fn same(list: &[u8], at: usize, n: usize, name: &[u8]) -> bool
+    requires at <= list.len() && n <= list.len() - at
+    ensures result ==> n == name.len();
+
+example same([97, 98], 0, 2, [97, 98]) == true;
+example same([97, 98], 0, 2, [97, 99]) == false;
+example same([97, 98], 0, 1, [97, 98]) != true;
+
+/// Appends the field `name: a b` (the value is `a` followed by `b`) to the field list at
+/// `list[at..]`. Returns the octets written, `4 + name.len() + a.len() + b.len()`, or zero
+/// when they do not fit or a length exceeds 65535.
+pub fn put_field2(list: &mut [u8], at: usize, name: &[u8], a: &[u8], b: &[u8]) -> usize
+    ensures list.len() == old(list).len()
+    ensures result == 0 || (at + result <= list.len() && result == 4 + name.len() + a.len() + b.len())
+    ensures result > 0 ==> name.len() <= 65535 && a.len() + b.len() <= 65535;
+
+example put_field2([0, 0, 0, 0, 0, 0, 0] => [0, 1, 0, 2, 120, 97, 98], 0, [120], [97], [98]) == 7;
+example put_field2([0, 0] => [0, 0], 0, [120], [97], [98]) == 0;
+example put_field2([0, 0, 0, 0, 0, 0, 0] => [0, 1, 0, 2, 120, 97, 98], 0, [120], [97], [98]) != 6;
+
+/// Writes the request field list of a unary call at `list[0..]` and returns its length,
+/// or zero when it does not fit. `token` is sent as `authorization: Bearer <token>` when
+/// it is not empty; `grpc-timeout` is sent when `timed` is set.
+pub fn request_fields(
+    list: &mut [u8],
+    authority: &[u8],
+    path: &[u8],
+    timed: bool,
+    t: Timeout,
+    token: &[u8],
+) -> usize
+    requires t.value <= 99999999
+    ensures list.len() == old(list).len()
+    ensures result <= list.len();
+
+example request_fields([0, 0, 0] => [0, 0, 0], [104], [47], false, Timeout { value: 1, unit: 83 }, []) == 0;
+example request_fields([0, 0, 0] => [0, 0, 0], [104], [47], false, Timeout { value: 1, unit: 83 }, []) != 4;
+
+/// Reads the response metadata of the field list `list[start..end)`. `ok` is false when
+/// the list is not well formed.
+pub fn read_meta(list: &[u8], start: usize, end: usize) -> Meta
+    requires start <= end && end <= list.len()
+    ensures result.has_status ==> result.status_start <= result.status_end && result.status_end <= end
+    ensures result.has_message ==> result.message_start <= result.message_end && result.message_end <= end
+    ensures result.has_details ==> result.details_start <= result.details_end && result.details_end <= end
+    ensures result.http <= 999;
+
+example read_meta([0, 7, 0, 3, 58, 115, 116, 97, 116, 117, 115, 50, 48, 48], 0, 14)
+    == Meta { ok: true, http: 200, has_status: false, status_start: 0, status_end: 0,
+              has_message: false, message_start: 0, message_end: 0,
+              has_details: false, details_start: 0, details_end: 0,
+              has_encoding: false, identity: false };
+example read_meta([0, 7, 0, 3, 58, 115, 116, 97, 116, 117, 115, 50, 48, 48], 0, 14)
+    != Meta { ok: true, http: 1000, has_status: false, status_start: 0, status_end: 0,
+              has_message: false, message_start: 0, message_end: 0,
+              has_details: false, details_start: 0, details_end: 0,
+              has_encoding: false, identity: false };

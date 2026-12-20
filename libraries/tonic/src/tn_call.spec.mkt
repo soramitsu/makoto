@@ -1,0 +1,178 @@
+// The values of one unary gRPC call: how it ended (`Outcome`), where it goes (`Target`),
+// the buffers of one HTTP/2 connection (`Link`) and the response (`Reply`). The call
+// itself runs in a pool worker (`tn_pool`), which owns the connection.
+//
+// A connection is three values owned by one task: the linear `socket::TlsStream` (kept in
+// an `Option`, `None` while disconnected), the `h2` engine `conn::Conn`, and the buffers and
+// flags in `Link`. The worker reconnects when there is no usable connection (none yet, a
+// GOAWAY was seen, the engine or the stream failed), and only then, before any octet of
+// the request is written. A request is never written twice: when a call fails after its
+// first octet was handed to the socket, `Outcome.sent` is set and the call is not repeated
+// here (Rust: kasumi-client lib.rs:4 "Low-level clients do not retry"; tonic's `Reconnect`
+// (transport/channel/service/reconnect.rs) reconnects before dispatching a request but
+// never re-dispatches one that failed).
+//
+// Every socket operation of a call gets a deadline no later than the call's deadline; the
+// call ends at its deadline with `KIND_TIMEOUT`.
+
+/// Octets of the receive buffer: two frames of the largest size this client accepts.
+pub const IN_CAP: usize = 32786;
+/// Octets of the send buffer: the request header block and DATA frames.
+pub const OUT_CAP: usize = 65536;
+/// Octets of a decoded header field list (the engine's `max_list`, hyper's default).
+pub const FIELDS_CAP: usize = 16384;
+/// Octets of the request field list (a 32768-octet bearer token and the other fields).
+pub const LIST_CAP: usize = 36864;
+/// Largest decoded `grpc-message` and `grpc-status-details-bin` kept.
+pub const TEXT_CAP: usize = 16384;
+/// Receive windows the engine advertises: hyper's client defaults (2 MiB per stream,
+/// 5 MiB per connection).
+pub const STREAM_WINDOW: u32 = 2097152;
+pub const CONN_WINDOW: u32 = 5242880;
+/// Bound on the loop iterations of one call (each one reads, writes or handles a frame).
+pub const MAX_ROUNDS: u64 = 100000000;
+/// Largest message in either direction (the length prefix is 32 bits).
+pub const MAX_MESSAGE: usize = 4294967295;
+
+/// The call succeeded.
+pub const KIND_OK: u8 = 0;
+/// The server answered with a `grpc-status` other than 0.
+pub const KIND_STATUS: u8 = 1;
+/// The response broke the gRPC or HTTP/2 rules (missing or malformed `grpc-status`,
+/// a bad message frame, a reset stream, a GOAWAY that refused the stream, ...).
+pub const KIND_PROTOCOL: u8 = 2;
+/// Connecting, TLS, or the socket failed.
+pub const KIND_TRANSPORT: u8 = 3;
+/// The call's deadline passed.
+pub const KIND_TIMEOUT: u8 = 4;
+/// Refused before anything was sent: a message above the limit, metadata that does not
+/// fit, a full queue, memory.
+pub const KIND_LOCAL: u8 = 5;
+
+/// How a call ended. `code` is the gRPC status code (0 exactly when `ok`). `sent` is set
+/// once any request octet was handed to the socket: a mutation that failed with `sent`
+/// set may have been applied. `refused` is set when the server stated that it did not
+/// process the stream (RST_STREAM REFUSED_STREAM, or a GOAWAY whose last stream is below
+/// it). `fresh` is set when the call opened a new connection. `h2` is the HTTP/2 error
+/// code of a reset or GOAWAY, `net` the host status of a transport failure, `http` the
+/// response's `:status`. `ended`, `status_zero` and `complete` record what the response
+/// showed: END_STREAM on the trailers, a `grpc-status` of `0`, and one complete message.
+#[derive(Copy)]
+pub struct Outcome {
+    pub ok: bool,
+    pub kind: u8,
+    pub code: u32,
+    pub sent: bool,
+    pub refused: bool,
+    pub fresh: bool,
+    pub h2: u32,
+    pub net: i64,
+    pub http: u32,
+    pub ended: bool,
+    pub status_zero: bool,
+    pub complete: bool,
+}
+
+/// Where to connect and with what identity. `host` is the TCP host (an IPv6 literal
+/// without brackets), `server_name` the TLS name the server certificate must carry,
+/// `authority` the `:authority` value. PEM: `roots` (trust anchors, never empty: an empty
+/// list would fall back to the system store), `cert_chain` and `key` (client identity,
+/// both or neither). `pins` is a sequence of 32-octet SHA-256 digests; when it is not
+/// empty the server's leaf certificate (DER) must hash to one of them. `connect_ms`
+/// bounds connecting and the TLS handshake. `max_send` bounds one request message.
+pub struct Target {
+    pub host: Vec<u8>,
+    pub port: u16,
+    pub server_name: Vec<u8>,
+    pub authority: Vec<u8>,
+    pub roots: Vec<u8>,
+    pub cert_chain: Vec<u8>,
+    pub key: Vec<u8>,
+    pub pins: Vec<u8>,
+    pub connect_ms: u64,
+    pub max_send: usize,
+}
+
+/// Buffers and state of one connection. `have` octets of received input are buffered at
+/// the start of `inbuf`. `draining` is set once the server sent GOAWAY, `broken` once the
+/// connection may not carry another call.
+pub struct Link {
+    pub inbuf: Vec<u8>,
+    pub have: usize,
+    pub out: Vec<u8>,
+    pub fields: Vec<u8>,
+    pub list: Vec<u8>,
+    pub text: Vec<u8>,
+    pub draining: bool,
+    pub broken: bool,
+    pub connects: u64,
+}
+
+/// The response of a call: the message (without its five-octet prefix), and the decoded
+/// `grpc-message` and `grpc-status-details-bin` of a failed call.
+pub struct Reply {
+    pub body: Vec<u8>,
+    pub message: Vec<u8>,
+    pub details: Vec<u8>,
+}
+
+/// An outcome is well formed: success exactly with code 0 and only after a complete
+/// response with `grpc-status` 0.
+pub spec fn outcome_ok(o: Outcome) -> bool {
+    (o.ok ==> o.kind == KIND_OK && o.code == 0 && o.ended && o.status_zero && o.complete)
+        && (!o.ok ==> o.kind != KIND_OK && 1 <= o.code && o.code <= 16)
+}
+
+/// A failed outcome.
+pub fn failure(kind: u8, code: u32, sent: bool) -> Outcome
+    requires 1 <= kind && kind <= 5 && 1 <= code && code <= 16
+    ensures outcome_ok(result) && !result.ok && result.kind == kind && result.code == code
+    ensures result.sent == sent && !result.fresh;
+
+example failure(4, 4, true) == Outcome { ok: false, kind: 4, code: 4, sent: true, refused: false,
+    fresh: false, h2: 0, net: 0, http: 0, ended: false, status_zero: false, complete: false };
+example failure(4, 4, true) != Outcome { ok: true, kind: 4, code: 4, sent: true, refused: false,
+    fresh: false, h2: 0, net: 0, http: 0, ended: false, status_zero: false, complete: false };
+
+/// Buffers for one connection, or `None` when memory runs out.
+pub fn new_link() -> Option<Link>
+    uses alloc
+    ensures match result {
+        Some(l) => l.have == 0 && !l.draining && !l.broken,
+        None => true,
+    };
+
+example new_link() admits None;
+example new_link() forbids Some(Link { inbuf: [], have: 1, out: [], fields: [], list: [], text: [],
+    draining: false, broken: false, connects: 0 });
+
+/// Whether `s` is a well-formed pin list: a whole number of 32-octet digests.
+pub fn pins_ok(s: &[u8]) -> bool
+    ensures result ==> s.len() % 32 == 0;
+
+example pins_ok([]) == true;
+example pins_ok([1]) == false;
+example pins_ok([1]) != true;
+
+/// Whether the 32-octet `digest` is one of the pins in `pins`.
+pub fn pinned(pins: &[u8], digest: &[u8; 32]) -> bool
+    ensures pins.len() == 0 ==> !result;
+
+example pinned([], [0; 32]) == false;
+example pinned([], [0; 32]) != true;
+
+/// Whether `t` can be used: a host, a TLS name and an authority, an explicit trust list,
+/// client certificate and key both present or both absent, a well-formed pin list, a
+/// connect bound, and a message bound the length prefix can carry.
+pub fn target_ok(t: &Target) -> bool
+    ensures result ==> t.roots.len() > 0 && t.host.len() > 0 && t.max_send <= MAX_MESSAGE
+    ensures result ==> t.server_name.len() > 0 && t.authority.len() > 0 && t.connect_ms > 0
+    ensures result ==> (t.cert_chain.len() == 0) == (t.key.len() == 0)
+    ensures result ==> t.pins.len() % 32 == 0;
+
+example target_ok(Target { host: [104], port: 1, server_name: [104], authority: [104], roots: [1],
+    cert_chain: [], key: [], pins: [], connect_ms: 1, max_send: 1 }) == true;
+example target_ok(Target { host: [104], port: 1, server_name: [104], authority: [104], roots: [],
+    cert_chain: [], key: [], pins: [], connect_ms: 1, max_send: 1 }) == false;
+example target_ok(Target { host: [104], port: 1, server_name: [104], authority: [104], roots: [1],
+    cert_chain: [1], key: [], pins: [], connect_ms: 1, max_send: 1 }) != true;

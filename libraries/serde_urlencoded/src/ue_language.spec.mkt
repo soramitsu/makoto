@@ -1,0 +1,88 @@
+// The language a request asks for in `Accept-Language`, as the Niue services choose it.
+//
+// Reference (paths relative to niue-payments/):
+//   niue-core/operator-gateway/src/i18n.rs:20   `language(req)` (the gateway)
+//   niue-fi-core/backend/src/locale.rs:31, 41    `Language::from_tag`, `Language::from_request`
+//                                                (FI backend; the KYC vault includes this file,
+//                                                kyc-vault/src/lib.rs:22)
+//   niue-makoto/actix_locale.rs                  `kind`, `thousandths` (shared by both)
+// Header parsing: actix-web 4.15 `AcceptLanguage::parse` (actix-http 3.18.12; the gateway
+// pins 3.13.6, whose `from_comma_delimited`, `QualityItem::from_str` and `Quality` are
+// byte-identical). The items come from `language_tags::next_item`, the decision from the
+// locale kernel (niue-makoto/locale `gw_observe`/`gw_finish`, `fi_observe`/`fi_finish`),
+// both unchanged. This module only composes them in the order the Rust loops do.
+//
+// Several `Accept-Language` header lines: pass them joined with `,` in header order.
+// `from_comma_delimited` splits each line at `,` and appends the items, so the joined value
+// yields the same items in the same order, and it contains a byte `to_str` refuses exactly
+// when one of the lines does. No header at all is the empty value (both give English).
+
+use locale::Language;
+use language_tags::Item;
+
+/// `Language::from_tag(selected)` as the locale kernel takes it: 0 for `None`, 1 English,
+/// 2 Niuean, 3 Japanese.
+pub const SELECTED_NONE: u8 = 0;
+
+/// A byte `http::HeaderValue::to_str` accepts: tab or 32..=126.
+pub spec fn visible(b: u8) -> bool {
+    b == 9 || (b >= 32 && b <= 126)
+}
+
+/// Every byte of the value is one `to_str` accepts (`AcceptLanguage::parse` succeeds).
+pub spec fn all_visible(v: Seq<u8>) -> bool {
+    forall |i in 0..v.len()| visible(v[i])
+}
+
+/// The locale kernel's item kind of a kept item (`actix_locale.rs` `kind`): 0 for `*`, then
+/// 1, 2, 3 when the primary language subtag is `en`, `niu`, `ja` ignoring ASCII case, else 4.
+pub fn item_kind(value: &[u8], it: Item) -> u8
+    ensures result <= 4
+    ensures it.any ==> result == 0
+    ensures !it.any ==> result >= 1;
+
+example item_kind([106, 97], Item { found: true, any: false, start: 0, end: 2, primary_end: 2, quality: 1000, next: 2 }) == 3;
+example item_kind([42], Item { found: true, any: true, start: 0, end: 1, primary_end: 1, quality: 500, next: 1 }) == 0;
+example item_kind([42], Item { found: true, any: true, start: 0, end: 1, primary_end: 1, quality: 500, next: 1 }) != 3;
+
+/// The gateway's `language(req)` (i18n.rs:20) on the joined `Accept-Language` value: the
+/// first item of strictly highest quality among `*`, `en`, `niu`, `ja` (with `*` meaning
+/// English); English when no such item has a positive quality or when the value is not
+/// visible ASCII.
+pub fn gateway_language(value: &[u8]) -> Language
+    ensures !all_visible(value@) ==> result == Language::English;
+
+example gateway_language(b"ja;q=0.9, niu;q=0.9") == Language::Japanese;
+example gateway_language(b"de, niu-NU;q=0.001, ja;q=0") == Language::Niuean;
+example gateway_language(b"en;q=0, *;q=0.9, ja;q=0.1") == Language::English;
+example gateway_language(b"niu;q=0.999, JA-jp") == Language::Japanese;
+example gateway_language([106, 97, 1]) == Language::English;
+example gateway_language([106, 97, 1]) != Language::Japanese;
+
+/// `Language::from_tag(tag)` (locale.rs:31): `tag.trim()` parsed as a language tag whose
+/// primary language subtag is `en`, `niu` or `ja` ignoring ASCII case (1, 2, 3), else 0.
+pub fn selected_tag(tag: &[u8]) -> u8
+    ensures result <= 3;
+
+example selected_tag(b"niu-NU") == 2;
+example selected_tag(b" JA-jp ") == 3;
+example selected_tag(b"niu-") == 0;
+example selected_tag(b"fr") == 0;
+example selected_tag(b"fr") != 4;
+
+/// `Language::from_request(selected, req)` (locale.rs:41) on the joined `Accept-Language`
+/// value, with `selected` from `selected_tag` (or `SELECTED_NONE`): a supported selection
+/// wins; otherwise the FI negotiation, where an explicit range (even `q=0`) overrides `*`;
+/// English when the value is not visible ASCII.
+pub fn fi_language(selected: u8, value: &[u8]) -> Language
+    ensures selected == 1 ==> result == Language::English
+    ensures selected == 2 ==> result == Language::Niuean
+    ensures selected == 3 ==> result == Language::Japanese
+    ensures (selected == 0 || selected > 3) && !all_visible(value@) ==> result == Language::English;
+
+example fi_language(0, b"ja;q=0.8, niu;q=0.8") == Language::Japanese;
+example fi_language(0, b"de, niu;q=0, ja;q=0.2") == Language::Japanese;
+example fi_language(0, b"en;q=0, *;q=0.9, ja;q=0.1") == Language::Niuean;
+example fi_language(0, b"zh, *;q=0.1") == Language::English;
+example fi_language(2, b"ja") == Language::Niuean;
+example fi_language(2, b"ja") != Language::Japanese;

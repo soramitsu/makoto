@@ -25,6 +25,11 @@ pub struct Func {
     /// Request inlining for this executable definition in release code.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub inline_always: bool,
+    /// [0.2] `#[clear_registers]`: the native code of this function is never inlined, and
+    /// every return clears the caller-saved registers that do not carry the result (D-212).
+    /// It changes no value the function computes. Omitted from canonical Core when `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clear_registers: bool,
     /// Exact input-guarded result and mutable post-state equations, or one
     /// `model:sha256:…` commitment covering the entire pure definition.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

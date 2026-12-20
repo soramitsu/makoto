@@ -1,0 +1,226 @@
+// Message writers: status line, header fields, Content-Length and body, chunked
+// encoding, and the client request line. The core writes into a caller buffer at
+// `pos` and returns the new position or a negative error; nothing is written past
+// `out.len()`. The `vec_*` functions append to a `Vec<u8>` and leave it unchanged when
+// they fail.
+//
+// Header injection is impossible through these functions: names must be tokens and
+// values field bytes (no CR, LF, NUL or other control byte) without surrounding
+// whitespace.
+
+use h1_bytes::TCHAR;
+use h1_bytes::FIELD_BYTE;
+use h1_bytes::TARGET_BYTE;
+use h1_bytes::digits;
+use h1_bytes::dec;
+use h1_framing::content_length;
+
+/// The buffer is too small for the output.
+pub const E_WRITE_SPACE: i64 = -50;
+/// The status is outside 100..=599.
+pub const E_WRITE_STATUS: i64 = -51;
+/// A field name that is not a token.
+pub const E_WRITE_NAME: i64 = -52;
+/// A field value with a refused byte or surrounding whitespace.
+pub const E_WRITE_VALUE: i64 = -53;
+/// A non-empty body for a status that cannot have one (1xx, 204, 304).
+pub const E_WRITE_BODY: i64 = -54;
+/// A method that is not a token.
+pub const E_WRITE_METHOD: i64 = -55;
+/// An empty request-target or one with a refused byte.
+pub const E_WRITE_TARGET: i64 = -56;
+
+/// The number of decimal digits of `n >= 0`.
+pub spec fn width(n: int) -> int
+    decreases n
+{
+    if n < 10 { 1 } else { width(n / 10) + 1 }
+}
+
+/// Statuses whose responses carry a body and a Content-Length.
+pub spec fn has_body(status: int) -> bool {
+    !((100 <= status && status < 200) || status == 204 || status == 304)
+}
+
+/// Write the decimal digits of `n` at `out[pos..)`, returning the end position, or
+/// `E_WRITE_SPACE`. The digits written denote `n`, and bytes outside them are unchanged.
+pub fn write_decimal(out: &mut [u8], pos: usize, n: u64) -> i64
+    ensures out.len() == old(out).len()
+    ensures result == E_WRITE_SPACE || (result == pos + width(n as int) && result <= out.len())
+    ensures result >= 0 ==> digits(out@, pos as int, result as int)
+        && dec(out@, pos as int, result as int) == n
+    ensures result >= 0 ==> forall |i in result..out.len()| out[i] == old(out)[i];
+
+example write_decimal([0, 0, 0] => [52, 50, 0], 0, 42) == 2;
+example write_decimal([0] => [0], 0, 42) == E_WRITE_SPACE;
+example write_decimal([0, 0, 0] => [52, 50, 0], 0, 42) != 3;
+
+/// Write `HTTP/1.1 <status> <reason>\r\n` with the canonical reason phrase of the `http`
+/// crate (empty for an unknown code).
+pub fn write_status_line(out: &mut [u8], pos: usize, status: u16) -> i64
+    ensures out.len() == old(out).len()
+    ensures result >= 0 ==> pos + 15 <= result && result <= out.len()
+    ensures result >= 0 || result == E_WRITE_SPACE || result == E_WRITE_STATUS
+    ensures (status < 100 || status > 599) ==> result == E_WRITE_STATUS;
+
+example write_status_line(
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        => [72, 84, 84, 80, 47, 49, 46, 49, 32, 50, 48, 48, 32, 79, 75, 13, 10],
+    0, 200,
+) == 17;
+example write_status_line([0, 0] => [0, 0], 0, 99) == E_WRITE_STATUS;
+example write_status_line([0, 0] => [0, 0], 0, 99) != 0;
+
+/// Write `name: value\r\n` after checking that `name` is a token and `value` has only
+/// field bytes and no leading or trailing SP or HTAB.
+pub fn write_field(out: &mut [u8], pos: usize, name: &[u8], value: &[u8]) -> i64
+    ensures out.len() == old(out).len()
+    ensures result >= 0 ==> result == pos + name.len() + value.len() + 4 && result <= out.len()
+    ensures result >= 0 || result == E_WRITE_SPACE || result == E_WRITE_NAME
+        || result == E_WRITE_VALUE;
+
+example write_field([0, 0, 0, 0, 0, 0] => [97, 58, 32, 98, 13, 10], 0, [97], [98]) == 6;
+example write_field([0, 0, 0, 0, 0, 0] => [0, 0, 0, 0, 0, 0], 0, [97], [13]) == E_WRITE_VALUE;
+example write_field([0, 0, 0, 0, 0, 0] => [97, 58, 32, 98, 13, 10], 0, [97], [98]) != 5;
+
+/// End a response head and append its body. For a status with a body this writes
+/// `content-length: <body.len()>\r\n\r\n` then the body, and the digits written are proved
+/// to denote `body.len()`, followed by the body bytes. For 1xx, 204 and 304 it writes the
+/// final CRLF only and refuses a non-empty body.
+pub fn finish_response(out: &mut [u8], pos: usize, status: u16, body: &[u8]) -> i64
+    ensures out.len() == old(out).len()
+    ensures result >= 0 || result == E_WRITE_SPACE || result == E_WRITE_BODY
+    ensures result >= 0 ==> pos + 2 + body.len() <= result && result <= out.len()
+    ensures result >= 0 && has_body(status as int) ==> pos + 21 + body.len() <= result
+        && digits(out@, pos + 16, result - body.len() - 4)
+        && dec(out@, pos + 16, result - body.len() - 4) == body.len()
+    ensures result >= 0 ==> forall |k in 0..body.len()| out[result - body.len() + k] == body[k];
+
+example finish_response(
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        => [99, 111, 110, 116, 101, 110, 116, 45, 108, 101, 110, 103, 116, 104, 58, 32, 49,
+            13, 10, 13, 10, 120],
+    0, 200, [120],
+) == 22;
+example finish_response([0, 0] => [0, 0], 0, 204, [120]) == E_WRITE_BODY;
+example finish_response([0, 0] => [13, 10], 0, 204, []) != 3;
+
+/// Write `<method> <target> HTTP/1.1\r\n` after checking that the method is a token and
+/// the target is non-empty with only request-target bytes.
+pub fn write_request_line(out: &mut [u8], pos: usize, method: &[u8], target: &[u8]) -> i64
+    ensures out.len() == old(out).len()
+    ensures result >= 0 ==> result == pos + method.len() + target.len() + 12
+        && result <= out.len()
+    ensures result >= 0 || result == E_WRITE_SPACE || result == E_WRITE_METHOD
+        || result == E_WRITE_TARGET;
+
+example write_request_line(
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        => [71, 69, 84, 32, 47, 32, 72, 84, 84, 80, 47, 49, 46, 49, 13, 10],
+    0, [71, 69, 84], [47],
+) == 16;
+example write_request_line([0] => [0], 0, [71, 32], [47]) == E_WRITE_METHOD;
+example write_request_line([0] => [0], 0, [71], [47]) != 1;
+
+/// End a request head and append its body: a Content-Length line when `body` is non-empty
+/// or `with_length` is set (as for POST and PUT), the final CRLF, then the body.
+pub fn finish_request(out: &mut [u8], pos: usize, body: &[u8], with_length: bool) -> i64
+    ensures out.len() == old(out).len()
+    ensures result >= 0 || result == E_WRITE_SPACE
+    ensures result >= 0 ==> pos + 2 + body.len() <= result && result <= out.len()
+    ensures result >= 0 && (with_length || body.len() > 0) ==> pos + 21 + body.len() <= result
+        && digits(out@, pos + 16, result - body.len() - 4)
+        && dec(out@, pos + 16, result - body.len() - 4) == body.len()
+    ensures result >= 0 ==> forall |k in 0..body.len()| out[result - body.len() + k] == body[k];
+
+example finish_request([0, 0] => [13, 10], 0, [], false) == 2;
+example finish_request([0] => [0], 0, [], false) == E_WRITE_SPACE;
+example finish_request([0, 0] => [13, 10], 0, [], false) != 3;
+
+/// Write one chunk: the size in lower-case hex, CRLF, the data and CRLF. Empty data
+/// writes nothing, since a zero-size chunk would end the body.
+pub fn write_chunk(out: &mut [u8], pos: usize, data: &[u8]) -> i64
+    ensures out.len() == old(out).len()
+    ensures result >= 0 || result == E_WRITE_SPACE
+    ensures result >= 0 ==> pos + data.len() <= result && result <= out.len()
+    ensures data.len() == 0 && pos <= out.len() && out.len() <= 4611686018427387903
+        ==> result == pos;
+
+example write_chunk([0, 0, 0, 0, 0, 0] => [49, 13, 10, 120, 13, 10], 0, [120]) == 6;
+example write_chunk([0] => [0], 0, [120]) == E_WRITE_SPACE;
+example write_chunk([0] => [0], 0, []) != 1;
+
+/// Write the last chunk with an empty trailer section: `0\r\n\r\n`.
+pub fn write_last_chunk(out: &mut [u8], pos: usize) -> i64
+    ensures out.len() == old(out).len()
+    ensures result == E_WRITE_SPACE || (result == pos + 5 && result <= out.len());
+
+example write_last_chunk([0, 0, 0, 0, 0] => [48, 13, 10, 13, 10], 0) == 5;
+example write_last_chunk([0] => [0], 0) == E_WRITE_SPACE;
+example write_last_chunk([0, 0, 0, 0, 0] => [48, 13, 10, 13, 10], 0) != 4;
+
+/// Append `bytes` to `out`. False, with `out` unchanged, when memory runs out.
+pub fn vec_put(out: &mut Vec<u8>, bytes: &[u8]) -> bool
+    uses alloc
+    ensures result ==> out@ == old(out)@.concat(bytes@)
+    ensures !result ==> out@ == old(out)@;
+
+example vec_put([1] => [1, 2], [2]) == true;
+example vec_put([1] => [1, 2], [2]) != false;
+
+/// Append the status line of `status` (see `write_status_line`). False, with `out`
+/// unchanged, for a status outside 100..=599 or when memory runs out.
+pub fn vec_status_line(out: &mut Vec<u8>, status: u16) -> bool
+    uses alloc
+    ensures result ==> 100 <= status && status <= 599
+    ensures !result ==> out@ == old(out)@;
+
+example vec_status_line([] => [], 99) == false;
+example vec_status_line([] => [], 99) != true;
+
+// The multi-part appenders below grow `out` one part at a time. When memory runs out
+// part way, `out` keeps the parts already appended: discard it (see NOTES.md, "Vec
+// writers"). Invalid input is refused before anything is appended.
+
+/// Append one header field (see `write_field`).
+pub fn vec_field(out: &mut Vec<u8>, name: &[u8], value: &[u8]) -> bool
+    uses alloc
+    ensures name.len() == 0 ==> !result && out@ == old(out)@;
+
+example vec_field([] => [97, 58, 32, 98, 13, 10], [97], [98]) == true;
+example vec_field([] => [], [97], [10]) == false;
+example vec_field([] => [], [], [98]) != true;
+
+/// Append the end of a response head and its body (see `finish_response`).
+pub fn vec_finish_response(out: &mut Vec<u8>, status: u16, body: &[u8]) -> bool
+    uses alloc
+    ensures ((100 <= status && status <= 199) || status == 204 || status == 304)
+        && body.len() > 0 ==> !result && out@ == old(out)@;
+
+example vec_finish_response([] => [13, 10], 204, []) == true;
+example vec_finish_response([] => [], 204, [120]) == false;
+example vec_finish_response([] => [], 204, [120]) != true;
+
+/// Append a request line (see `write_request_line`).
+pub fn vec_request_line(out: &mut Vec<u8>, method: &[u8], target: &[u8]) -> bool
+    uses alloc
+    ensures method.len() == 0 || target.len() == 0 ==> !result && out@ == old(out)@;
+
+example vec_request_line([] => [], [71, 32], [47]) == false;
+example vec_request_line([] => [], [], [47]) != true;
+
+/// Append the end of a request head and its body (see `finish_request`).
+pub fn vec_finish_request(out: &mut Vec<u8>, body: &[u8], with_length: bool) -> bool
+    uses alloc
+    ensures !with_length && body.len() == 0 && !result ==> out@ == old(out)@;
+
+example vec_finish_request([] => [13, 10], [], false) == true;
+example vec_finish_request([] => [1], [], false) != false;
+
+/// Append one chunk (see `write_chunk`); empty data appends nothing.
+pub fn vec_chunk(out: &mut Vec<u8>, data: &[u8]) -> bool
+    uses alloc
+    ensures data.len() == 0 ==> result && out@ == old(out)@;
+
+example vec_chunk([] => [49, 13, 10, 120, 13, 10], [120]) == true;
+example vec_chunk([] => [], []) != false;

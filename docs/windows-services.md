@@ -143,21 +143,25 @@ characterize every operation performed inside the CRT or Windows.
 
 Both roles use TLS 1.3. `os_tls_connect` negotiates a protocol without
 authenticating the peer. Use `os_tls_verified` or `os_tls_client` for peer
-verification. Provide an approved PEM trust store via `SSL_CERT_FILE` or
-`SSL_CERT_DIR`, or pass roots to `os_tls_client`. To opt into the Windows
+verification. `os_tls_verified` reads an approved PEM trust store from
+`SSL_CERT_FILE` or `SSL_CERT_DIR`. `os_tls_client` trusts exactly the roots passed to
+it and refuses an empty list with -22 (D-208). To opt into the Windows
 ROOT store set `$env:SSL_CERT_FILE = "org.openssl.winstore:"` for the process.
 This uses the [OpenSSL Windows store loader](https://docs.openssl.org/3.5/man7/OSSL_STORE-winstore/).
 OpenSSL performs chain validation. Additional constraints stored as Windows
 certificate properties can differ from the constraints in the certificates.
-Explicit PEM roots on a call override the environment. No trust roots are installed.
+`os_tls_client` never reads the environment's store. No trust roots are installed.
 
 On the socket returned by `os_accept`, call
 `os_tls_server(handle, ca_pem, cert_pem, key_pem, alpn, deadline_ms)` before
 using `os_recv` or `os_send`. Provide a leaf-first certificate chain and an
-unencrypted matching private key. Nonempty CA bytes require a verified
-client certificate chaining to those roots. Applications must decide which
-authenticated clients may access a resource. An empty CA requests no client
-certificate. A nonempty list of length-prefixed ALPN protocols requires a
+unencrypted matching private key. The client must present a verified
+certificate chaining to the CA bytes, which must be nonempty: an empty CA
+is -22 and closes the socket (D-210). Applications must decide which
+authenticated clients may access a resource. A server that requests no
+client certificate calls
+`os_tls_server_no_client_auth(handle, cert_pem, key_pem, alpn, deadline_ms)`
+instead. A nonempty list of length-prefixed ALPN protocols requires a
 match and prioritizes server order. Failure invalidates the stream. The
 listener stays open. The test driver uses temporary credentials on loopback.
 

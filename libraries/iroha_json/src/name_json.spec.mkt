@@ -1,0 +1,40 @@
+// Norito JSON forms of Name and DomainId (crates/iroha_model_base/src/name.rs
+// and domain.rs at Iroha db4e1e46). A Name is a plain JSON string that must
+// already satisfy Name::from_str; a DomainId is the string
+// `name.dataspace`, read leniently (`parse_fully_qualified`: labels are
+// canonicalised, so `Treasury.CentralBank` reads as `treasury.centralbank`)
+// and written in canonical form. This port takes ASCII only
+// (`ledger_literal::name` and `ledger_literal::domain`): Rust's NFC and
+// UTS-46 rules admit non-ASCII names and Punycode labels, which are refused
+// here.
+use json_scan::Span;
+use json_write::Writer;
+
+/// Decode the JSON string token into out[0..n] and require it to be a Name.
+pub fn read_name(data: &[u8], value: Span, out: &mut [u8]) -> Option<usize>
+    ensures match result {
+        Some(n) => 0 < n && n <= out.len() && n <= 255,
+        None => true,
+    };
+
+/// Write text[start..end] as a JSON string when it is a Name; otherwise
+/// return false and leave the writer and out unchanged.
+pub fn write_name(w: &mut Writer, out: &mut [u8], text: &[u8], start: usize, end: usize) -> bool
+    ensures out.len() == old(out).len()
+    ensures result ==> old(w).len < w.len && w.len <= out.len() && start < end && end <= text.len();
+
+/// Decode the JSON string token, parse it as a DomainId and write its
+/// canonical text at out[at..]; returns the end. Refusal leaves out
+/// unchanged.
+pub fn read_domain(data: &[u8], value: Span, out: &mut [u8], at: usize) -> Option<usize>
+    ensures match result {
+        Some(n) => at < n && n <= out.len(),
+        None => out == old(out),
+    };
+
+example read_name(b"\"nzd\"", Span { start: 0, end: 5 }, [0u8; 8] => [110, 122, 100, 0, 0, 0, 0, 0]) == Some(3);
+example read_name(b"\"nzd\"", Span { start: 0, end: 5 }, [0u8; 8] => [110, 122, 100, 0, 0, 0, 0, 0]) != Some(0);
+example write_name(json_write::fresh() => json_write::state(5, 0, 0, false, 2), [0u8; 5] => [34, 110, 122, 100, 34], b"nzd", 0, 3) == true;
+example write_name(json_write::fresh() => json_write::fresh(), [0u8; 5] => [0u8; 5], b"nzd", 0, 0) != true;
+example read_domain(b"\"niue\"", Span { start: 0, end: 6 }, [0u8; 8] => [0u8; 8], 0) == None;
+example read_domain(b"\"niue\"", Span { start: 0, end: 6 }, [0u8; 8] => [0u8; 8], 8) != Some(8);

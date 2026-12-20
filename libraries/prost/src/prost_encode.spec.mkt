@@ -1,0 +1,261 @@
+// Field encoders. Every message is written in one pass: compute its exact size with the
+// `*_len` functions, then either write it into a caller buffer of that size with the
+// `put_*` functions or append it to a `Vec<u8>` with the `push_*` functions, which
+// reserve the exact size once. The sizes are the `prost` sizes, so a message encoded
+// here has the same bytes as `prost::Message::encode` when fields are written in
+// field-number order and default values are left out.
+
+use prost::varint_len;
+use prost::key_len_of;
+use prost::key_value;
+use prost::wrote;
+use prost::horner;
+use prost::le;
+
+/// The largest payload length the encoders accept, 2^62 - 1.
+pub const MAX_LEN: usize = 4611686018427387903;
+
+/// The size of a field holding `n` payload bytes (`n` below 2^64).
+pub spec fn len_field_size(number: u32, n: int) -> int {
+    if 0 <= n && n <= 18446744073709551615 {
+        key_len_of(number) + varint_len(n as u64) + n
+    } else {
+        0
+    }
+}
+
+/// The size of the header (key and length) of a field holding `n` payload bytes.
+pub spec fn len_header_size(number: u32, n: int) -> int {
+    if 0 <= n && n <= 18446744073709551615 {
+        key_len_of(number) + varint_len(n as u64)
+    } else {
+        0
+    }
+}
+
+/// The total varint size of the first `n` values of `s`.
+pub spec fn varints_size(s: Seq<u64>, n: int) -> int
+    decreases n
+{
+    if n <= 0 {
+        0
+    } else if n > s.len() {
+        0
+    } else {
+        varints_size(s, n - 1) + varint_len(s[n - 1])
+    }
+}
+
+/// The prefix `[0, n)` of `after` is the whole of `before`.
+pub spec fn extends(before: Seq<u8>, after: Seq<u8>) -> bool {
+    after.len() >= before.len() && forall |j in 0..before.len()| after[j] == before[j]
+}
+
+// ---------------------------------------------------------------------------------------
+// Sizes
+
+/// The size of a varint field: key and value.
+pub fn varint_field_len(number: u32, v: u64) -> usize
+    requires 1 <= number && number <= 536870911
+    ensures result == key_len_of(number) + varint_len(v)
+    ensures result <= 15;
+
+example varint_field_len(1, 150) == 3;
+example varint_field_len(16, 1) == 3;
+example varint_field_len(1, 150) != 2;
+
+/// The size of a 32-bit field: key and four bytes.
+pub fn fixed32_field_len(number: u32) -> usize
+    requires 1 <= number && number <= 536870911
+    ensures result == key_len_of(number) + 4;
+
+example fixed32_field_len(2) == 5;
+example fixed32_field_len(2) != 4;
+
+/// The size of a 64-bit field: key and eight bytes.
+pub fn fixed64_field_len(number: u32) -> usize
+    requires 1 <= number && number <= 536870911
+    ensures result == key_len_of(number) + 8;
+
+example fixed64_field_len(16) == 10;
+example fixed64_field_len(16) != 9;
+
+/// The size of a length-delimited field holding `n` payload bytes.
+pub fn len_field_len(number: u32, n: usize) -> usize
+    requires 1 <= number && number <= 536870911 && n <= 4611686018427387903
+    ensures result == len_field_size(number, n as int);
+
+example len_field_len(1, 0) == 2;
+example len_field_len(1, 300) == 303;
+example len_field_len(1, 300) != 302;
+
+/// The payload size of a packed run of varints.
+pub fn packed_varints_len(values: &[u64]) -> usize
+    requires values.len() <= 461168601842738790
+    ensures result == varints_size(values@, values.len() as int)
+    ensures result <= values.len() * 10;
+
+example packed_varints_len([1, 300, 18446744073709551615]) == 13;
+example packed_varints_len([]) == 0;
+example packed_varints_len([1]) != 2;
+
+// ---------------------------------------------------------------------------------------
+// Writers into caller buffers
+
+/// Writes a varint field at `out[at..]`.
+pub fn put_varint_field(out: &mut [u8], at: usize, number: u32, v: u64) -> usize
+    requires 1 <= number && number <= 536870911
+    requires at + key_len_of(number) + varint_len(v) <= out.len()
+    ensures result == at + key_len_of(number) + varint_len(v)
+    ensures horner(out@, at as int, at + key_len_of(number), 0) == key_value(number, 0)
+    ensures horner(out@, at + key_len_of(number), result as int, 0) == v
+    ensures wrote(old(out)@, out@, at as int, result as int);
+
+example put_varint_field([0, 0, 0] => [8, 150, 1], 0, 1, 150) == 3;
+example put_varint_field([0, 0, 0] => [8, 150, 1], 0, 1, 150) != 2;
+
+/// Writes a 32-bit field at `out[at..]`.
+pub fn put_fixed32_field(out: &mut [u8], at: usize, number: u32, v: u32) -> usize
+    requires 1 <= number && number <= 536870911
+    requires at + key_len_of(number) + 4 <= out.len()
+    ensures result == at + key_len_of(number) + 4
+    ensures horner(out@, at as int, at + key_len_of(number), 0) == key_value(number, 5)
+    ensures le(out@, at + key_len_of(number), result as int, 0) == v
+    ensures wrote(old(out)@, out@, at as int, result as int);
+
+example put_fixed32_field([0, 0, 0, 0, 0] => [21, 0, 0, 128, 63], 0, 2, 1065353216) == 5;
+example put_fixed32_field([0, 0, 0, 0, 0] => [21, 0, 0, 128, 63], 0, 2, 1065353216) != 4;
+
+/// Writes a 64-bit field at `out[at..]`.
+pub fn put_fixed64_field(out: &mut [u8], at: usize, number: u32, v: u64) -> usize
+    requires 1 <= number && number <= 536870911
+    requires at + key_len_of(number) + 8 <= out.len()
+    ensures result == at + key_len_of(number) + 8
+    ensures horner(out@, at as int, at + key_len_of(number), 0) == key_value(number, 1)
+    ensures le(out@, at + key_len_of(number), result as int, 0) == v
+    ensures wrote(old(out)@, out@, at as int, result as int);
+
+example put_fixed64_field([0, 0, 0, 0, 0, 0, 0, 0, 0] => [9, 1, 0, 0, 0, 0, 0, 0, 0], 0, 1, 1) == 9;
+example put_fixed64_field([0, 0, 0, 0, 0, 0, 0, 0, 0] => [9, 1, 0, 0, 0, 0, 0, 0, 0], 0, 1, 1) != 8;
+
+/// Writes the key and length of a length-delimited field holding `n` bytes. The caller
+/// writes the payload at the returned position.
+pub fn put_len_header(out: &mut [u8], at: usize, number: u32, n: usize) -> usize
+    requires 1 <= number && number <= 536870911
+    requires at + len_header_size(number, n as int) <= out.len()
+    ensures result == at + len_header_size(number, n as int)
+    ensures at < result
+    ensures horner(out@, at as int, at + key_len_of(number), 0) == key_value(number, 2)
+    ensures horner(out@, at + key_len_of(number), result as int, 0) == n
+    ensures wrote(old(out)@, out@, at as int, result as int);
+
+example put_len_header([0, 0, 0] => [10, 172, 2], 0, 1, 300) == 3;
+example put_len_header([0, 0, 0] => [10, 172, 2], 0, 1, 300) != 2;
+
+/// Writes a length-delimited field whose payload is `src[start..end)`.
+pub fn put_len_field(out: &mut [u8], at: usize, number: u32, src: &[u8], start: usize, end: usize) -> usize
+    requires 1 <= number && number <= 536870911
+    requires start <= end && end <= src.len() && end - start <= 4611686018427387903
+    requires at + len_field_size(number, end - start) <= out.len()
+    ensures result == at + len_field_size(number, end - start)
+    ensures horner(out@, at as int, at + key_len_of(number), 0) == key_value(number, 2)
+    ensures forall |j in 0..end - start| out[at + len_header_size(number, end - start) + j] == src[start + j]
+    ensures wrote(old(out)@, out@, at as int, result as int);
+
+example put_len_field([0, 0, 0, 0] => [18, 2, 104, 105], 0, 2, [120, 104, 105], 1, 3) == 4;
+example put_len_field([0, 0] => [10, 0], 0, 1, [7], 0, 0) == 2;
+example put_len_field([0, 0, 0, 0] => [18, 2, 104, 105], 0, 2, [120, 104, 105], 1, 3) != 3;
+
+/// Writes a packed repeated varint field (`repeated uint64`, `int64`, `bool`, ... in
+/// proto3). An empty run writes nothing, as `prost` does.
+pub fn put_packed_varints(out: &mut [u8], at: usize, number: u32, values: &[u64]) -> usize
+    requires 1 <= number && number <= 536870911
+    requires values.len() <= 461168601842738790
+    requires values.len() == 0
+        || at + len_field_size(number, varints_size(values@, values.len() as int)) <= out.len()
+    ensures values.len() == 0 ==> result == at
+    ensures values.len() > 0
+        ==> result == at + len_field_size(number, varints_size(values@, values.len() as int))
+    ensures wrote(old(out)@, out@, at as int, result as int);
+
+example put_packed_varints([0, 0, 0, 0, 0] => [10, 3, 1, 172, 2], 0, 1, [1, 300]) == 5;
+example put_packed_varints([0] => [0], 0, 1, []) == 0;
+example put_packed_varints([0, 0, 0, 0, 0] => [10, 3, 1, 172, 2], 0, 1, [1, 300]) != 4;
+
+// ---------------------------------------------------------------------------------------
+// Appenders to a growable buffer. Each appends exactly the bytes the matching `put_*`
+// writes, after one reservation, and leaves the vector unchanged when that reservation
+// fails. The checker cannot follow a vector's length or contents through an extend
+// (NOTES.md, checker limits), so the appended bytes are not part of these contracts:
+// the conformance harness compares every appender with its `put_*` writer.
+
+/// Appends the shortest varint for `x`.
+#[err_only_on_alloc_failure]
+pub fn push_varint(v: &mut Vec<u8>, x: u64) -> Result<(), AllocError>
+    uses alloc
+    ensures is_err(result) ==> v@ == old(v)@;
+
+example push_varint([7] => [7, 172, 2], 300) == Ok(());
+example push_varint([7] => [7, 172, 2], 300) != Err(AllocError);
+
+/// Appends a field key.
+#[err_only_on_alloc_failure]
+pub fn push_key(v: &mut Vec<u8>, number: u32, wire_type: u8) -> Result<(), AllocError>
+    uses alloc
+    requires 1 <= number && number <= 536870911 && wire_type < 8
+    ensures is_err(result) ==> v@ == old(v)@;
+
+example push_key([] => [130, 1], 16, 2) == Ok(());
+example push_key([] => [130, 1], 16, 2) != Err(AllocError);
+
+/// Appends a varint field.
+#[err_only_on_alloc_failure]
+pub fn push_varint_field(v: &mut Vec<u8>, number: u32, x: u64) -> Result<(), AllocError>
+    uses alloc
+    requires 1 <= number && number <= 536870911
+    ensures is_err(result) ==> v@ == old(v)@;
+
+example push_varint_field([] => [8, 150, 1], 1, 150) == Ok(());
+example push_varint_field([] => [8, 150, 1], 1, 150) != Err(AllocError);
+
+/// Appends a 32-bit field.
+#[err_only_on_alloc_failure]
+pub fn push_fixed32_field(v: &mut Vec<u8>, number: u32, x: u32) -> Result<(), AllocError>
+    uses alloc
+    requires 1 <= number && number <= 536870911
+    ensures is_err(result) ==> v@ == old(v)@;
+
+example push_fixed32_field([] => [21, 1, 0, 0, 0], 2, 1) == Ok(());
+example push_fixed32_field([] => [21, 1, 0, 0, 0], 2, 1) != Err(AllocError);
+
+/// Appends a 64-bit field.
+#[err_only_on_alloc_failure]
+pub fn push_fixed64_field(v: &mut Vec<u8>, number: u32, x: u64) -> Result<(), AllocError>
+    uses alloc
+    requires 1 <= number && number <= 536870911
+    ensures is_err(result) ==> v@ == old(v)@;
+
+example push_fixed64_field([] => [9, 2, 0, 0, 0, 0, 0, 0, 0], 1, 2) == Ok(());
+example push_fixed64_field([] => [9, 2, 0, 0, 0, 0, 0, 0, 0], 1, 2) != Err(AllocError);
+
+/// Appends the key and length of a length-delimited field holding `n` bytes; the caller
+/// appends the payload next.
+#[err_only_on_alloc_failure]
+pub fn push_len_header(v: &mut Vec<u8>, number: u32, n: usize) -> Result<(), AllocError>
+    uses alloc
+    requires 1 <= number && number <= 536870911
+    ensures is_err(result) ==> v@ == old(v)@;
+
+example push_len_header([] => [10, 172, 2], 1, 300) == Ok(());
+example push_len_header([] => [10, 172, 2], 1, 300) != Err(AllocError);
+
+/// Appends a length-delimited field whose payload is `src`. The field is assembled in a
+/// scratch vector first, so that a failure leaves `v` unchanged.
+#[err_only_on_alloc_failure]
+pub fn push_len_field(v: &mut Vec<u8>, number: u32, src: &[u8]) -> Result<(), AllocError>
+    uses alloc
+    requires 1 <= number && number <= 536870911 && src.len() <= 4611686018427387903
+    ensures is_err(result) ==> v@ == old(v)@;
+
+example push_len_field([1] => [1, 18, 2, 104, 105], 2, [104, 105]) == Ok(());
+example push_len_field([1] => [1, 18, 2, 104, 105], 2, [104, 105]) != Err(AllocError);

@@ -1,0 +1,434 @@
+use wait::WaitError;
+use wait::Waiters;
+use wait::Wake;
+use wait::fail;
+use wait::gave_up;
+use wait::CLOSED;
+use wait::TIMEOUT;
+use wait::NO_MEMORY;
+use wait::INVALID;
+use wait::FULL;
+use wait::GRANTED;
+use wait::WOKEN;
+use wait::RELEASED;
+use wait::ABSENT;
+
+const ROUNDS: u64 = 18446744073709551615;
+
+// What a lock body reports back. `with_lock` returns the body's value
+// without its contract, so callers branch on these codes at run time.
+const GOT: u8 = 0;
+const QUEUED: u8 = 1;
+const SHUT: u8 = 2;
+const TOO_MANY: u8 = 3;
+const NO_ROOM: u8 = 4;
+const NO_MEM: u8 = 5;
+const PENDING: u8 = 6;
+
+struct Entry {
+    code: u8,
+    ticket: u64,
+}
+
+fn take(c: &mut Count, n: u64) -> bool {
+    if n <= c.bound - c.out {
+        c.out = c.out + n;
+        return true;
+    }
+    false
+}
+
+fn put_back(c: &mut Count, n: u64) {
+    // A permit's units were counted out when it was granted, so `n <= out`;
+    // the clamp keeps the arithmetic total without trusting that.
+    if n <= c.out {
+        c.out = c.out - n;
+    } else {
+        c.out = 0;
+    }
+}
+
+fn regrant(s: &mut SemState) -> u64 {
+    if s.closed {
+        return 0;
+    }
+    let room: u64 = s.count.bound - s.count.out;
+    let given: u64 = s.queue.grant(room);
+    let counted: bool = take(&mut s.count, given);
+    given
+}
+
+fn enter(s: &mut SemState, n: u64, me: u64) -> Entry
+    uses alloc
+{
+    if s.closed {
+        return Entry { code: SHUT, ticket: 0 };
+    }
+    if n > s.count.bound {
+        return Entry { code: TOO_MANY, ticket: 0 };
+    }
+    let busy: bool = s.queue.any_waiting();
+    if !busy {
+        let got: bool = take(&mut s.count, n);
+        if got {
+            return Entry { code: GOT, ticket: 0 };
+        }
+    }
+    let queued: Option<u64> = s.queue.enqueue(me, n);
+    match queued {
+        Some(t) => Entry { code: QUEUED, ticket: t },
+        None => Entry { code: NO_MEM, ticket: 0 },
+    }
+}
+
+fn try_enter(s: &mut SemState, n: u64) -> u8 {
+    if s.closed {
+        return SHUT;
+    }
+    if n > s.count.bound {
+        return TOO_MANY;
+    }
+    let busy: bool = s.queue.any_waiting();
+    if busy {
+        return NO_ROOM;
+    }
+    let got: bool = take(&mut s.count, n);
+    if got {
+        return GOT;
+    }
+    NO_ROOM
+}
+
+/// After a wake: granted, closed, or still waiting.
+fn settle(s: &mut SemState, ticket: u64) -> u8 {
+    let st: u64 = s.queue.state(ticket);
+    if st == GRANTED || st == WOKEN {
+        let gone: u64 = s.queue.leave(ticket);
+        return GOT;
+    }
+    if s.closed || st == RELEASED || st == ABSENT {
+        let gone: u64 = s.queue.leave(ticket);
+        return SHUT;
+    }
+    PENDING
+}
+
+/// The wait ended (deadline or cancellation): leave the queue, unless the
+/// grant arrived first, and let the waiters behind move up.
+fn withdraw(s: &mut SemState, ticket: u64) -> u8 {
+    let st: u64 = s.queue.leave(ticket);
+    if st == GRANTED || st == WOKEN {
+        return GOT;
+    }
+    let given: u64 = regrant(&mut s);
+    PENDING
+}
+
+fn give_back(s: &mut SemState, n: u64) -> u64 {
+    put_back(&mut s.count, n);
+    let given: u64 = regrant(&mut s);
+    given
+}
+
+fn next_wake(s: &mut SemState) -> Wake {
+    let w: Wake = s.queue.next_to_wake(s.closed);
+    w
+}
+
+fn shut(s: &mut SemState) -> bool {
+    let first: bool = !s.closed;
+    s.closed = true;
+    first
+}
+
+fn free_units(s: &mut SemState) -> u64 {
+    if s.closed {
+        return 0;
+    }
+    s.count.bound - s.count.out
+}
+
+fn queued_tasks(s: &mut SemState) -> u64 {
+    let n: u64 = s.queue.count();
+    n
+}
+
+fn steady_now() -> u64
+    uses time
+{
+    let now: i64 = os_steady_ms();
+    if now < 0 {
+        return 0;
+    }
+    now as u64
+}
+
+/// Wake the granted (and, once closed, the released) waiters one by one.
+fn wake_all(cell: &Shared<Mutex<SemState>>)
+    uses thread
+{
+    let mut rounds: u64 = 0;
+    while rounds < ROUNDS
+        decreases ROUNDS - rounds
+    {
+        let w: Wake = cell.with_lock(|s: &mut SemState| next_wake(&mut s));
+        if !w.ok {
+            return;
+        }
+        task_unpark(w.task);
+        rounds = rounds + 1;
+    }
+}
+
+/// The outcome of a wait that was granted: kind zero.
+fn granted() -> WaitError
+    ensures result.kind == 0 && result.status == 0
+{
+    WaitError { kind: 0, status: 0 }
+}
+
+fn acquire_cell(cell: &Shared<Mutex<SemState>>, n: u64, deadline_ms: u64) -> WaitError
+    uses alloc, thread, time
+    ensures result.kind <= 5 && -4095 <= result.status && result.status <= 0
+{
+    let me: u64 = task_current();
+    let first: Entry = cell.with_lock(|s: &mut SemState| enter(&mut s, n, me));
+    if first.code == GOT {
+        return granted();
+    }
+    if first.code == SHUT {
+        return fail(CLOSED);
+    }
+    if first.code == TOO_MANY {
+        return fail(INVALID);
+    }
+    if first.code != QUEUED {
+        return fail(NO_MEMORY);
+    }
+    let ticket: u64 = first.ticket;
+    let mut rounds: u64 = 0;
+    while rounds < ROUNDS
+        decreases ROUNDS - rounds
+    {
+        let parked: i64 = task_park(deadline_ms);
+        if parked < 0 {
+            let last: u8 = cell.with_lock(|s: &mut SemState| withdraw(&mut s, ticket));
+            wake_all(&cell);
+            if last == GOT {
+                return granted();
+            }
+            let now: u64 = steady_now();
+            return gave_up(parked, now, deadline_ms);
+        }
+        let seen: u8 = cell.with_lock(|s: &mut SemState| settle(&mut s, ticket));
+        if seen == GOT {
+            return granted();
+        }
+        if seen == SHUT {
+            return fail(CLOSED);
+        }
+        rounds = rounds + 1;
+    }
+    let last: u8 = cell.with_lock(|s: &mut SemState| withdraw(&mut s, ticket));
+    wake_all(&cell);
+    if last == GOT {
+        return granted();
+    }
+    fail(TIMEOUT)
+}
+
+fn try_cell(cell: &Shared<Mutex<SemState>>, n: u64) -> u8
+    uses thread
+{
+    let code: u8 = cell.with_lock(|s: &mut SemState| try_enter(&mut s, n));
+    code
+}
+
+fn release_cell(cell: &Shared<Mutex<SemState>>, n: u64)
+    uses thread
+{
+    let given: u64 = cell.with_lock(|s: &mut SemState| give_back(&mut s, n));
+    wake_all(&cell);
+}
+
+fn close_cell(cell: &Shared<Mutex<SemState>>)
+    uses thread
+{
+    let first: bool = cell.with_lock(|s: &mut SemState| shut(&mut s));
+    wake_all(&cell);
+}
+
+fn free_cell(cell: &Shared<Mutex<SemState>>) -> u64
+    uses thread
+{
+    let n: u64 = cell.with_lock(|s: &mut SemState| free_units(&mut s));
+    n
+}
+
+fn queued_cell(cell: &Shared<Mutex<SemState>>) -> u64
+    uses thread
+{
+    let n: u64 = cell.with_lock(|s: &mut SemState| queued_tasks(&mut s));
+    n
+}
+
+// A permit is built only in tail or `return` position of a function of its
+// own: a match arm whose value holds a `Shared` handle cannot take part in
+// the join the checker builds for the match (K0207, see NOTES.md).
+fn acquire_permit(cell: &Shared<Mutex<SemState>>, n: u64, deadline_ms: u64) -> Result<Permit, WaitError>
+    uses alloc, thread, time
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => 1 <= e.kind && e.kind <= 5 && -4095 <= e.status && e.status <= 0,
+    }
+{
+    if n == 0 {
+        return Ok(Permit { held: Held { cell: Some(shared_clone(&cell)), n: 0 } });
+    }
+    let got: WaitError = acquire_cell(&cell, n, deadline_ms);
+    if got.kind != 0 {
+        return Err(got);
+    }
+    Ok(Permit { held: Held { cell: Some(shared_clone(&cell)), n: n } })
+}
+
+pub fn new(bound: u64) -> Result<Semaphore, WaitError> {
+    if bound == 0 {
+        return Err(fail(INVALID));
+    }
+    let q: Waiters = Waiters::empty();
+    let made: Option<Shared<Mutex<SemState>>> = shared_try_new(Mutex::new(SemState { count: Count { bound: bound, out: 0 }, closed: false, queue: q }));
+    match made {
+        Some(cell) => Ok(Semaphore { cell: Some(cell) }),
+        None => Err(fail(NO_MEMORY)),
+    }
+}
+
+impl Semaphore {
+    pub fn clone(&self) -> Option<Semaphore> {
+        match self.cell {
+            None => None,
+            Some(cell) => Some(Semaphore { cell: Some(shared_clone(&cell)) }),
+        }
+    }
+
+    pub fn acquire(&self, n: u64, deadline_ms: u64) -> Result<Permit, WaitError> {
+        match self.cell {
+            None => {}
+            Some(cell) => {
+                return acquire_permit(&cell, n, deadline_ms);
+            }
+        }
+        Err(fail(CLOSED))
+    }
+
+    pub fn try_acquire(&self, n: u64) -> Result<Permit, WaitError> {
+        match self.cell {
+            None => Err(fail(CLOSED)),
+            Some(cell) => {
+                let code: u8 = try_cell(&cell, n);
+                if code == GOT {
+                    return Ok(Permit { held: Held { cell: Some(shared_clone(&cell)), n: n } });
+                }
+                if code == SHUT {
+                    return Err(fail(CLOSED));
+                }
+                if code == TOO_MANY {
+                    return Err(fail(INVALID));
+                }
+                Err(fail(FULL))
+            }
+        }
+    }
+
+    pub fn available(&self) -> u64 {
+        match self.cell {
+            None => 0,
+            Some(cell) => free_cell(&cell),
+        }
+    }
+
+    pub fn waiting(&self) -> u64 {
+        match self.cell {
+            None => 0,
+            Some(cell) => queued_cell(&cell),
+        }
+    }
+
+    pub fn close(&self) -> bool {
+        match self.cell {
+            None => false,
+            Some(cell) => {
+                close_cell(&cell);
+                true
+            }
+        }
+    }
+}
+
+impl Permit {
+    pub fn units(&self) -> u64 {
+        self.held.n
+    }
+
+    pub fn release(self) -> u64 {
+        let Permit { held } = self;
+        let Held { cell, n } = held;
+        match cell {
+            None => 0,
+            Some(c) => {
+                release_cell(&c, n);
+                n
+            }
+        }
+    }
+}
+
+#[test]
+fn permits_are_handed_out_up_to_the_bound() uses io, alloc, thread, time {
+    let made: Result<Semaphore, WaitError> = new(3);
+    match made {
+        Ok(sem) => {
+            let a: Result<Permit, WaitError> = sem.try_acquire(2);
+            let b: Result<Permit, WaitError> = sem.try_acquire(2);
+            let free: u64 = sem.available();
+            print_uint(free);
+            println();
+            match a {
+                Ok(p) => {
+                    let back: u64 = p.release();
+                    print_uint(back);
+                    println();
+                }
+                Err(e) => {
+                    print_uint(e.kind as u64);
+                    println();
+                }
+            }
+            match b {
+                Ok(p) => {
+                    let back: u64 = p.release();
+                }
+                Err(e) => {
+                    print_uint(e.kind as u64);
+                    println();
+                }
+            }
+            let free2: u64 = sem.available();
+            print_uint(free2);
+            println();
+            let closed: bool = sem.close();
+            let c: Result<Permit, WaitError> = sem.acquire(1, 18446744073709551615);
+            match c {
+                Ok(p) => {
+                    let back: u64 = p.release();
+                }
+                Err(e) => {
+                    print_uint(e.kind as u64);
+                    println();
+                }
+            }
+        }
+        Err(e) => {}
+    }
+}

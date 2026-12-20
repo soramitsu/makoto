@@ -134,9 +134,38 @@ host_calls! {
     /// [0.2] `os_tls_alpn(handle, out: &mut [u8])`: length of the selected ALPN protocol, 0
     /// for none (`net`).
     TlsAlpn => "os_tls_alpn"(Handle,Buffer);
-    /// [0.2] Upgrade a connected stream to a TLS 1.3 server. A nonempty CA
-    /// requires a verified client certificate. ALPN is a wire-format list.
+    /// [0.2] Upgrade a connected stream to a TLS 1.3 server that requires a client
+    /// certificate chaining to the CA, which must be nonempty (an empty CA is `-EINVAL`,
+    /// D-210). ALPN is a wire-format list.
     TlsServer => "os_tls_server"(Handle,Bytes,Bytes,Bytes,Bytes,U64);
+    /// [0.2] `os_harden_process() -> i64`: 0 after core dumps are disabled and the process is
+    /// made non-dumpable, both read back; `-ENOTSUP` without any change on a host other than
+    /// Linux (`env`, D-206).
+    HardenProcess => "os_harden_process"();
+    /// [0.2] `os_file_stat(h, out: &mut [u8]) -> i64`: 64 after writing the mode, owner,
+    /// group, the process's effective ids and the device, inode and link count of a file,
+    /// directory or lock handle as eight little-endian words (`fs`, D-206).
+    FileStat => "os_file_stat"(Handle,Buffer);
+    /// [0.2] `os_tls_server_no_client_auth(handle, cert_pem: &[u8], key_pem: &[u8],
+    /// alpn: &[u8], deadline_ms: u64) -> i64`: 0 after a TLS 1.3 server handshake that asks
+    /// for no client certificate (`net`, D-210).
+    TlsServerNoClientAuth => "os_tls_server_no_client_auth"(Handle,Bytes,Bytes,Bytes,U64);
+    /// [0.2] `os_tcp_nodelay(handle, on: u8) -> i64`: 0 after `TCP_NODELAY` is set (`on`
+    /// 1) or cleared (`on` 0) on a connected stream, plain or TLS; `on` above 1 is `-EINVAL`
+    /// (`net`, D-213).
+    TcpNodelay => "os_tcp_nodelay"(Handle,Byte);
+    /// [0.2] `os_unix_connect(path: &[u8], n: usize, timeout_ms: u32) -> i64`: a stream
+    /// handle connected to the Unix stream socket at a canonical absolute path with no link
+    /// in any component (`net`, D-214).
+    UnixConnect => "os_unix_connect"(Bytes,Word,U32);
+    /// [0.2] `os_path_stat(path: &[u8], n: usize, out: &mut [u8]) -> i64`: 64 after writing
+    /// the eight words of `os_file_stat` for the object a canonical absolute path names, no
+    /// link in any component, the last included (`fs`, D-214).
+    PathStat => "os_path_stat"(Bytes,Word,Buffer);
+    /// [0.2] `os_signal_wait(timeout_ms: u32) -> i64`: the number of the next stop signal
+    /// the process received (SIGINT 2, SIGQUIT 3, SIGTERM 15), waiting at most
+    /// `timeout_ms`; 0 does not wait. The first call installs the handler (`env`, D-215).
+    SignalWait => "os_signal_wait"(U32);
 }
 
 impl HostOp {
@@ -160,7 +189,7 @@ impl HostOp {
         )
     }
 
-    /// Whether the operation was added by the 0.2 profile (ch. 01 §8.11): the thirteen
+    /// Whether the operation was added by the 0.2 profile (ch. 01 §8.11): the twenty
     /// operations appended after `os_file_snapshot`.
     pub fn is_02(self) -> bool {
         self >= Self::EnvGet
@@ -178,13 +207,19 @@ impl HostOp {
     pub fn effect(self) -> Option<Effect> {
         use HostOp::*;
         match self {
-            Arg | EnvGet => Some(Effect::Env),
+            // Process hardening changes process attributes, as the environment describes the
+            // process: it is charged to `env` (D-206).
+            // So is waiting for a stop signal from the process's environment (D-215).
+            Arg | EnvGet | HardenProcess | SignalWait => Some(Effect::Env),
             Open | ReadAt | Read | Write | Sync | Close | Mkdir | Unlink | Link | FileSnapshot | DirNext
-            | Temporary => Some(Effect::Fs),
+            | Temporary | FileStat | PathStat => Some(Effect::Fs),
             SteadyMs | UnixSeconds | UnixMs | Sleep | SleepUntil => Some(Effect::Time),
             Random => Some(Effect::Rand),
             Connect | TlsConnect | TlsVerified | TlsPeerDer | Listen | LocalPort | Accept | Recv | Send
-            | Shutdown | NetClose | TlsClient | TlsAlpn | TlsServer => Some(Effect::Net),
+            | Shutdown | NetClose | TlsClient | TlsAlpn | TlsServer | TlsServerNoClientAuth | TcpNodelay
+            | UnixConnect => {
+                Some(Effect::Net)
+            }
             Wipe | X25519Public | X25519Shared | MlKem768Public | MlKem768Decap | MlDsa65Verify
             | ChachaSeal | ChachaOpen | Argon2id | BlsSign => None,
         }
@@ -209,10 +244,46 @@ mod tests {
                 assert!(op.effect().is_some(), "{op:?}");
             }
         }
-        // 04 §9.12: the 31 host operations of 0.1 and the 13 of 0.2.
-        assert_eq!(HostOp::ALL.len(), 44);
-        assert_eq!(HostOp::ALL.iter().filter(|op| op.is_02()).count(), 13);
+        // 04 §9.12: the 31 host operations of 0.1 and the 20 of 0.2.
+        assert_eq!(HostOp::ALL.len(), 51);
+        assert_eq!(HostOp::ALL.iter().filter(|op| op.is_02()).count(), 20);
         assert_eq!(HostOp::TlsServer.effect(), Some(Effect::Net));
+        // D-206: appended, so every earlier operation keeps its position and tag.
+        assert_eq!(HostOp::ALL[43], HostOp::TlsServer);
+        assert_eq!(HostOp::HardenProcess.effect(), Some(Effect::Env));
+        assert!(HostOp::HardenProcess.params().is_empty());
+        assert_eq!(HostOp::FileStat.effect(), Some(Effect::Fs));
+        assert_eq!(HostOp::FileStat.params().len(), 2);
+        assert_eq!(HostOp::named("os_file_stat"), None);
+        assert_eq!(HostOp::named_02("os_harden_process"), Some(HostOp::HardenProcess));
+        // D-210: appended after D-206's two.
+        assert_eq!(HostOp::ALL[46], HostOp::TlsServerNoClientAuth);
+        assert_eq!(HostOp::TlsServerNoClientAuth.effect(), Some(Effect::Net));
+        assert_eq!(HostOp::TlsServerNoClientAuth.params().len(), 5);
+        assert_eq!(HostOp::named_02("os_tls_server_no_client_auth"), Some(HostOp::TlsServerNoClientAuth));
+        // D-213: appended after D-210's.
+        assert_eq!(HostOp::ALL[47], HostOp::TcpNodelay);
+        assert_eq!(HostOp::TcpNodelay.effect(), Some(Effect::Net));
+        assert_eq!(HostOp::TcpNodelay.params().len(), 2);
+        assert_eq!(HostOp::TcpNodelay.params()[1].formal(), (ParamMode::Value, Ty::Int(IntTy::U8)));
+        assert_eq!(HostOp::named("os_tcp_nodelay"), None);
+        // D-214: appended after D-213's.
+        assert_eq!(HostOp::ALL[48], HostOp::UnixConnect);
+        assert_eq!(HostOp::ALL[49], HostOp::PathStat);
+        assert_eq!(HostOp::UnixConnect.effect(), Some(Effect::Net));
+        assert_eq!(HostOp::PathStat.effect(), Some(Effect::Fs));
+        assert_eq!(HostOp::UnixConnect.params().len(), 3);
+        assert_eq!(HostOp::UnixConnect.params()[2].formal(), (ParamMode::Value, Ty::Int(IntTy::U32)));
+        assert_eq!(HostOp::PathStat.params().len(), 3);
+        assert_eq!(HostOp::named("os_unix_connect"), None);
+        assert_eq!(HostOp::named_02("os_path_stat"), Some(HostOp::PathStat));
+        // D-215: appended after D-214's.
+        assert_eq!(HostOp::ALL[50], HostOp::SignalWait);
+        assert_eq!(HostOp::SignalWait.effect(), Some(Effect::Env));
+        assert_eq!(HostOp::SignalWait.params().len(), 1);
+        assert_eq!(HostOp::SignalWait.params()[0].formal(), (ParamMode::Value, Ty::Int(IntTy::U32)));
+        assert_eq!(HostOp::named("os_signal_wait"), None);
+        assert_eq!(HostOp::named_02("os_signal_wait"), Some(HostOp::SignalWait));
         assert_eq!(HostOp::Recv.params().len(), 5);
         assert_eq!(HostParam::U64.formal(), (ParamMode::Value, Ty::Int(IntTy::U64)));
         assert_eq!(HostOp::Recv.return_type(), Ty::Int(IntTy::I64));

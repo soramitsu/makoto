@@ -1,0 +1,76 @@
+// KagemushaWalletEnrollmentRefusalV1 (iroha_data_model
+// kagemusha/kagemusha_wallet_v1/enrollment_refusal.rs at Iroha db4e1e46): the closed
+// E1 refusal table. Every component relays the same u16 code; 0 and unknown codes
+// are protocol errors.
+//
+//   1 KeyNotInSecureHardware   Android  Phone
+//   2 AttestationWithoutAppIdentity Android Phone
+//   3 BootloaderUnlocked       Android  Phone
+//   4 BootNotVerified          Android  Phone
+//   5 UntrustedAttestationRoot Both     Phone
+//   6 AttestationRevoked       Android  Phone
+//   7 AppIdentityMismatch      Both     App
+//   8 AppVersionBelowMinimum   Android  App
+//   9 EvidenceInvalid          Both     Attempt
+//  10 ChallengeExpired         Both     Attempt
+//  11 AccountNotApproved       Both     Account (eligibility)
+//  12 AccountFrozen            Both     Account (eligibility)
+
+pub const CLASS_PHONE: u8 = 1;
+pub const CLASS_APP: u8 = 2;
+pub const CLASS_ATTEMPT: u8 = 3;
+pub const CLASS_ACCOUNT: u8 = 4;
+
+/// `from_code(code).is_some()`.
+pub fn known(code: u64) -> bool
+    ensures result == (1 <= code && code <= 12);
+
+example known(12) == true;
+example known(0) == false;
+example known(13) != true;
+
+/// `is_eligibility()`: AccountNotApproved or AccountFrozen.
+pub fn is_eligibility(code: u64) -> bool
+    ensures result == (code == 11 || code == 12);
+
+example is_eligibility(11) == true;
+example is_eligibility(9) == false;
+example is_eligibility(13) != true;
+
+/// `applies_to(android)`: Android refusals apply only to Android evidence.
+pub fn applies_to(code: u64, android: bool) -> bool
+    ensures !(1 <= code && code <= 12) ==> result == false
+    ensures (1 <= code && code <= 12) && android ==> result == true
+    ensures (1 <= code && code <= 12) && !android
+        ==> result == (code == 5 || code == 7 || code == 9 || code == 10 || code == 11 || code == 12);
+
+example applies_to(3, false) == false;
+example applies_to(5, false) == true;
+example applies_to(8, false) != true;
+
+/// `class()`, or 0 for an unknown code.
+pub fn class(code: u64) -> u8
+    ensures (1 <= code && code <= 6) ==> result == CLASS_PHONE
+    ensures (code == 7 || code == 8) ==> result == CLASS_APP
+    ensures (code == 9 || code == 10) ==> result == CLASS_ATTEMPT
+    ensures (code == 11 || code == 12) ==> result == CLASS_ACCOUNT
+    ensures !(1 <= code && code <= 12) ==> result == 0;
+
+example class(6) == 1;
+example class(10) == 3;
+example class(12) != 3;
+
+/// A header value that is exactly `code.to_string()` of a known refusal code
+/// (u16 parse, `from_code`, canonical decimal): the code, or 0.
+pub fn parse_code(text: &[u8]) -> u64
+    ensures result <= 12
+    ensures text.len() == 0 || text.len() > 2 ==> result == 0
+    ensures result != 0 ==> 49 <= text[0] && text[0] <= 57;
+
+example parse_code(b"3") == 3;
+example parse_code(b"12") == 12;
+example parse_code(b"03") == 0;
+example parse_code(b"13") == 0;
+example parse_code(b" 3") == 0;
+example parse_code(b"0") != 1;
+example parse_code(b"-1") != 1;

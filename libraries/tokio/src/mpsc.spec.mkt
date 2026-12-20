@@ -1,0 +1,171 @@
+// A bounded multi-producer, single-consumer channel of byte messages
+// (monomorphic over `Vec<u8>`: kotowari 0.2 has no generic closures, so a
+// lock body cannot move a `T` it does not know).
+//
+// `channel(cap)` returns the linear `Receiver`; `Receiver::sender` and
+// `Sender::clone` make linear senders, each closed exactly once. Messages
+// are delivered in the order their sends completed, each exactly once: a
+// send either enqueues its message or hands it back inside `SendError`.
+// When the queue is full, senders wait in arrival order and each freed slot
+// is reserved for the first of them before it wakes.
+//
+// The capacity bound is a lock invariant: `Meta` refines
+// `count + reserved <= cap`. The checker cannot follow the length of a
+// vector of vectors, so `count` mirrors the queue by construction (a message
+// is pushed exactly when `count` grows and removed exactly when it shrinks)
+// and every queue access is also checked at run time.
+
+pub struct Meta {
+    cap: u64,
+    count: u64,
+    reserved: u64,
+} invariant |m| m.count + m.reserved <= m.cap
+
+pub struct ChanState {
+    meta: Meta,
+    slots: Vec<Vec<u8>>,
+    senders: u64,
+    rx_open: bool,
+    rx_waiting: bool,
+    rx_task: u64,
+    queue: Waiters,
+}
+
+#[linear]
+pub struct Receiver {
+    cell: Option<Shared<Mutex<ChanState>>>,
+}
+
+#[linear]
+pub struct Sender {
+    cell: Option<Shared<Mutex<ChanState>>>,
+}
+
+/// A failed send, with the message handed back.
+pub struct SendError {
+    pub kind: u8,
+    pub status: i64,
+    pub msg: Vec<u8>,
+}
+
+/// A channel holding at most `cap` messages (at least one).
+pub fn channel(cap: u64) -> Result<Receiver, WaitError>
+    uses alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => ((e.kind == INVALID && cap == 0) || e.kind == NO_MEMORY) && e.status == 0,
+    };
+
+example channel(0) admits Err(WaitError { kind: INVALID, status: 0 });
+example channel(0) forbids Err(WaitError { kind: TIMEOUT, status: 0 });
+
+impl Receiver {
+    /// A new sender. `CLOSED` for a detached receiver.
+    pub fn sender(&self) -> Result<Sender, WaitError>
+        uses thread
+        ensures match result { Ok(_) => true, Err(e) => e.kind == CLOSED && e.status == 0 }
+        ensures match self.cell {
+            None => match result { Ok(_) => false, Err(_) => true },
+            Some(_) => true,
+        };
+
+    /// The next message, waiting until `deadline_ms`. `CLOSED` once the
+    /// queue is empty and every sender has closed.
+    pub fn recv(&self, deadline_ms: u64) -> Result<Vec<u8>, WaitError>
+        uses alloc, thread, time
+        ensures match result {
+            Ok(_) => true,
+            Err(e) => 1 <= e.kind && e.kind <= 5 && -4095 <= e.status && e.status <= 0,
+        }
+        ensures match self.cell {
+            None => match result { Ok(_) => false, Err(e) => e.kind == CLOSED },
+            Some(_) => true,
+        };
+
+    /// The next message if one is queued: `EMPTY` or `CLOSED` otherwise.
+    pub fn try_recv(&self) -> Result<Vec<u8>, WaitError>
+        uses thread
+        ensures match result {
+            Ok(_) => true,
+            Err(e) => (e.kind == CLOSED || e.kind == EMPTY) && e.status == 0,
+        }
+        ensures match self.cell {
+            None => match result { Ok(_) => false, Err(e) => e.kind == CLOSED },
+            Some(_) => true,
+        };
+
+    /// Messages queued now.
+    pub fn queued(&self) -> u64
+        uses thread
+        ensures match self.cell { None => result == 0, Some(_) => true };
+
+    /// Close the channel: later sends fail with `CLOSED` (handing their
+    /// messages back), waiting senders wake. Returns the undelivered
+    /// messages dropped.
+    pub fn close(self) -> u64
+        uses thread
+        ensures match self.cell { None => result == 0, Some(_) => true };
+}
+
+example Receiver::sender(Receiver { cell: None }) admits Err(WaitError { kind: CLOSED, status: 0 });
+example Receiver::sender(Receiver { cell: None }) forbids Err(WaitError { kind: FULL, status: 0 });
+example Receiver::recv(Receiver { cell: None }, 5) admits Err(WaitError { kind: CLOSED, status: 0 });
+example Receiver::recv(Receiver { cell: None }, 5) forbids Err(WaitError { kind: TIMEOUT, status: 0 });
+example Receiver::try_recv(Receiver { cell: None }) admits Err(WaitError { kind: CLOSED, status: 0 });
+example Receiver::try_recv(Receiver { cell: None }) forbids Err(WaitError { kind: EMPTY, status: 0 });
+example Receiver::queued(Receiver { cell: None }) admits 0;
+example Receiver::queued(Receiver { cell: None }) forbids 1;
+example Receiver::close(Receiver { cell: None }) admits 0;
+example Receiver::close(Receiver { cell: None }) forbids 1;
+
+impl Sender {
+    /// Another sender on the same channel. `CLOSED` for a detached sender.
+    pub fn clone(&self) -> Result<Sender, WaitError>
+        uses thread
+        ensures match result { Ok(_) => true, Err(e) => e.kind == CLOSED && e.status == 0 }
+        ensures match self.cell {
+            None => match result { Ok(_) => false, Err(_) => true },
+            Some(_) => true,
+        };
+
+    /// Enqueue `msg`, waiting for room until `deadline_ms`. On failure the
+    /// message comes back in the error.
+    pub fn send(&self, msg: Vec<u8>, deadline_ms: u64) -> Result<(), SendError>
+        uses alloc, thread, time
+        ensures match result {
+            Ok(_) => true,
+            Err(e) => 1 <= e.kind && e.kind <= 5 && -4095 <= e.status && e.status <= 0,
+        }
+        ensures match self.cell {
+            None => match result { Ok(_) => false, Err(e) => e.kind == CLOSED },
+            Some(_) => true,
+        };
+
+    /// Enqueue `msg` if there is room now and no sender is waiting: `FULL`
+    /// otherwise. On failure the message comes back in the error.
+    pub fn try_send(&self, msg: Vec<u8>) -> Result<(), SendError>
+        uses alloc, thread
+        ensures match result {
+            Ok(_) => true,
+            Err(e) => (e.kind == CLOSED || e.kind == FULL || e.kind == NO_MEMORY) && e.status == 0,
+        }
+        ensures match self.cell {
+            None => match result { Ok(_) => false, Err(e) => e.kind == CLOSED },
+            Some(_) => true,
+        };
+
+    /// Close this sender. Returns whether it was the last one; the receiver
+    /// then sees `CLOSED` after the queued messages.
+    pub fn close(self) -> bool
+        uses thread
+        ensures match self.cell { None => !result, Some(_) => true };
+}
+
+example Sender::clone(Sender { cell: None }) admits Err(WaitError { kind: CLOSED, status: 0 });
+example Sender::clone(Sender { cell: None }) forbids Err(WaitError { kind: FULL, status: 0 });
+example Sender::send(Sender { cell: None }, [1, 2], 5) admits Err(SendError { kind: CLOSED, status: 0, msg: [1, 2] });
+example Sender::send(Sender { cell: None }, [1, 2], 5) forbids Ok(());
+example Sender::try_send(Sender { cell: None }, [1, 2]) admits Err(SendError { kind: CLOSED, status: 0, msg: [1, 2] });
+example Sender::try_send(Sender { cell: None }, [1, 2]) forbids Ok(());
+example Sender::close(Sender { cell: None }) admits false;
+example Sender::close(Sender { cell: None }) forbids true;

@@ -1,0 +1,429 @@
+diff --git a/Kamotsu.toml b/Kamotsu.toml
+index 212c705..e1c08ab 100644
+--- a/Kamotsu.toml
++++ b/Kamotsu.toml
+@@ -4,10 +4,11 @@ version = "0.1.0"
+ edition = "2027"
+ 
+ [toolchain]
+-makoto = "0.1.0"
++makoto = "0.2.0"
++proof_profile = "makoto-linear/4"
+ 
+ [library]
+ modules = ["getrandom"]
+ 
+ [capabilities]
+-io = true
++rand = true
+diff --git a/NOTES.md b/NOTES.md
+new file mode 100644
+index 0000000..e814c30
+--- /dev/null
++++ b/NOTES.md
+@@ -0,0 +1,56 @@
++# getrandom: native-check port notes
++
++Pin `9ad28eac`. Branch `fix/native-check`. First commit applies
++`../patches/getrandom-9ad28eac-services.patch` (the services patch, which
++replaces the release patch). Cumulative diff:
++`../patches/getrandom-9ad28eac-port.patch`.
++
++## Status
++
++Toolchain: `K=/Users/takemiyamakoto/soramitsudev/makoto/target/head-d5d61bd/kamotsu`.
++
++| Check | Command (from `libraries/`) | Result |
++|---|---|---|
++| proofs | `$K --package getrandom check` | passed: 100 obligations (makoto-linear/4), 10 examples |
++| native | `$K --package getrandom test --native --world getrandom/conformance/world.json` | 12 agree with the interpreter, 0 disagree, exit 0 |
++| 0.2 consumer | `libraries/base64/target/probe` (`rand = true`, `uses io, rand`) | fills 16 bytes and draws a `u64` from the OS |
++
++At the pin, `check` failed with U0006 (`os_random` is not a 0.1 operation).
++The services patch makes it a 0.2 package with `rand = true`. This lane
++added only these notes.
++
++## Public API
++
++* `fill(out: &mut [u8]) -> i64 uses rand`: `-4095 <= result <= 0`; an
++  empty buffer returns 0 without asking the OS.
++* `random_u32() -> Result<u32, i64>` and `random_u64() -> Result<u64, i64>`
++  (`uses rand`): `Err(code)` carries the OS code, `-4095 <= code < 0`.
++
++The pinned 0.1 sources returned `Option<u32>`/`Option<u64>`; the change to
++`Result` comes from the catalog services patch, not from this lane.
++
++## Entropy failure is reported, never ignored
++
++* `fill` returns the status of `os_random(out, out.len())` unchanged. The
++  runtime (`crates/makoto-cgen/src/host_io.c`, `mk_os_random`) uses
++  `arc4random_buf` on macOS, which cannot fail, and `getrandom(2)` on Linux,
++  retrying on `EINTR` and returning `-errno` on any other error; `n > cap`
++  returns `-EINVAL`, which cannot happen here because `n == out.len()`.
++* `random_u32`/`random_u64` pass the status to private `decode_u32`/
++  `decode_u64`, whose proved contracts say `Ok` only when the status is 0
++  and `Err(code)` with `code == status < 0` otherwise. The examples
++  `random_u32() == Err(-1)` and `random_u64() == Err(-1)` are admitted by
++  the contracts, so a failure is representable at every call site.
++* Not tested at run time: the world file (`--world`) can supply random
++  bytes but cannot inject an OS error (an exhausted `random_hex` makes the
++  run inconclusive), and the macOS source never fails. The failure path is
++  covered by the proofs only.
++* Makoto has no `#[must_use]`. A caller can discard `fill`'s status; the
++  `Result` of `random_u32`/`random_u64` must be matched to reach the value.
++  Service code should prefer those two, or check `fill(..) == 0` before
++  using the buffer.
++
++## Missing compared with Rust getrandom 0.2/0.3
++
++`getrandom_uninit`, custom backends, `Error` with descriptions. Only the OS
++source is used.
+diff --git a/README.md b/README.md
+index ea6d5b7..caff497 100644
+--- a/README.md
++++ b/README.md
+@@ -1,10 +1,50 @@
+ # OS randomness for Makoto
+ 
+-The `getrandom` Kamotsu package supplies the initialized-buffer and integer operations used by native consumers of the Rust crate. Add the library as a path dependency, enable the `io` capability, and call `getrandom::fill(&mut bytes)`. Success returns zero. Empty buffers succeed immediately. A nonzero status invalidates the requested output. The integer functions return `None` on an OS error.
++## Migrate to the Makoto 0.2 services export
+ 
+-The compiled host supplies entropy through Makoto’s `os_random` primitive. On the tested macOS toolchain it calls `arc4random_buf`. The Iroha observer uses this operation to generate fresh challenges and signed query nonces.
++Add a path dependency on `getrandom`, grant `rand = true` under
++`[capabilities]` and declare `uses rand` on callers. Only callers
++that also perform I/O need `io`.
+ 
+-Run `kamotsu test --native` to check word conversion on the interpreter and checked-native backend. Run the following against a Rust getrandom 0.2, 0.3 or 0.4 build to check the host API. The comparison checks success and widths because independent OS entropy draws produce independent values.
++`getrandom::fill(&mut bytes)` still returns an `i64` status. Zero
++means success. Empty slices succeed without consuming entropy. On a
++negative status, discard the contents of the requested slice.
++
++`random_u32()` and `random_u64()` now return `Result<u32, i64>` and
++`Result<u64, i64>`. Replace `Some(word)` with `Ok(word)` and handle
++`Err(code)` where you handled `None`. The error preserves the host
++status in -4095 through -1. Successful words use little-endian byte order.
++
++The contracts check the status range, the empty case and the decoders'
++byte order and error propagation. The OS supplies the entropy. The proofs
++make no claims about its quality.
++
++## Check the library
++
++Run these commands from the exported package. The interpreter and
++checked native code each get the same eight fixed bytes per example.
++Examples describe admitted or forbidden outcomes, so the admitted
++error examples can observe a successful draw.
++
++```sh
++kamotsu check
++kamotsu test --native --world conformance/world.json
++kamotsu build --release --unreviewed
++kamotsu verify target/release/getrandom.ofuda target/release/getrandom --unreviewed --policy conformance/Kotowari.toml
++```
++
++The local verification policy permits only `rand`. The release commands
++are a rehearsal without specification approval.
++
++## Compare the native host with Rust
++
++Use a Rust getrandom 0.2, 0.3 or 0.4 build for the same host. The driver
++first compares every test and example in the package with the fixed
++world above. It then builds a separate executable that calls the real
++host without a test world. This probe checks both guard bytes around a
++32-byte buffer and compares success and buffer widths with Rust. For
++Rust 0.3 and 0.4 it also checks both word operations. Independent OS
++draws can produce different values.
+ 
+ ```sh
+ python3 conformance/compare.py --kamotsu /path/to/kamotsu --rust-api 0.4 --rust-rlib /path/to/libgetrandom-HASH.rlib
+diff --git a/conformance/Kotowari.toml b/conformance/Kotowari.toml
+new file mode 100644
+index 0000000..1093f75
+--- /dev/null
++++ b/conformance/Kotowari.toml
+@@ -0,0 +1,2 @@
++[capabilities]
++allow = ["rand"]
+diff --git a/conformance/compare.py b/conformance/compare.py
+index cc2bbc4..f70a4e7 100644
+--- a/conformance/compare.py
++++ b/conformance/compare.py
+@@ -1,5 +1,6 @@
+ """Compare OS API success and buffer widths on a checked-native Makoto and Rust host."""
+ import argparse
++import json
+ import os
+ from pathlib import Path
+ import shutil
+@@ -17,23 +18,31 @@ def main():
+     lib = args.rust_rlib.resolve(strict=True)
+     with tempfile.TemporaryDirectory(prefix="makoto-getrandom-") as temporary:
+         work = Path(temporary).resolve()
++        # Check the entire package without writing to the caller's lock or target.
++        package = work / "getrandom"
++        shutil.copytree(here.parent / "src", package / "src")
++        shutil.copyfile(here.parent / "Kamotsu.toml", package / "Kamotsu.toml")
++        subprocess.run([args.kamotsu.resolve(), "--package", package, "test", "--native",
++                        "--world", here / "world.json"], check=True)
+         rust = work / "rust-host"
+         cfg = ["--cfg", "api02"] if args.rust_api == "0.2" else []
+         subprocess.run(["rustc", "--edition=2021", *cfg, here / "host.rs", "--extern",
+                         f"getrandom={lib}", "-L", f"dependency={lib.parent}", "-o", rust], check=True)
+         (work / "src").mkdir()
+         shutil.copyfile(here / "host.mkt", work / "src/main.mkt")
+-        dep = os.path.relpath(here.parent, work)
++        dep = json.dumps(os.path.relpath(here.parent, work))
+         (work / "Kamotsu.toml").write_text(f'''[package]
+ name = "entropy_probe"
+ version = "0.1.0"
+ edition = "2027"
+ [toolchain]
+-makoto = "0.1.0"
++makoto = "0.2.0"
++proof_profile = "makoto-linear/4"
+ [dependencies]
+-getrandom = {{ path = "{dep}" }}
++getrandom = {{ path = {dep} }}
+ [capabilities]
+ io = true
++rand = true
+ ''')
+         subprocess.run([args.kamotsu.resolve(), "--package", work, "build"], check=True)
+         observed = subprocess.check_output([work / "target/debug/entropy_probe"])
+diff --git a/conformance/host.mkt b/conformance/host.mkt
+index 8917c1a..36ee3df 100644
+--- a/conformance/host.mkt
++++ b/conformance/host.mkt
+@@ -1,16 +1,30 @@
+-fn main() -> u8 uses io {
++struct Guarded {
++    before: u8,
++    data: [u8; 32],
++    after: u8,
++}
++
++fn main() -> u8 uses io, rand {
+     let mut empty = [0u8; 0];
+     let first = getrandom::fill(&mut empty);
+     if first != 0 { return 1; }
+-    let mut nonce = [0u8; 32];
+-    let second = getrandom::fill(&mut nonce);
+-    if second != 0 { return 2; }
++    let mut nonce = Guarded { before: 21, data: [0u8; 32], after: 34 };
++    let second = getrandom::fill(&mut nonce.data);
++    if second != 0 || nonce.before != 21 || nonce.after != 34 { return 2; }
+     let mut buffer = [0u8; 65535];
+     let third = getrandom::fill(&mut buffer);
+     if third != 0 { return 3; }
+-    let a = getrandom::random_u32();
+-    let b = getrandom::random_u64();
+-    if a == None || b == None { return 4; }
+-    print_str("0 32 65535 4 8"); println();
++    let a: Result<u32, i64> = getrandom::random_u32();
++    match a {
++        Ok(_) => {}
++        Err(_) => { return 4; }
++    }
++    let b: Result<u64, i64> = getrandom::random_u64();
++    match b {
++        Ok(_) => {}
++        Err(_) => { return 5; }
++    }
++    print_str("0 32 65535 4 8");
++    println();
+     0
+ }
+diff --git a/conformance/world.json b/conformance/world.json
+new file mode 100644
+index 0000000..8d769f5
+--- /dev/null
++++ b/conformance/world.json
+@@ -0,0 +1 @@
++{"env":{},"args":[],"steady_ms":[],"unix_ms":[],"random_hex":"ffffffffffffffff"}
+diff --git a/src/getrandom.mkt b/src/getrandom.mkt
+index 221c340..299b4c2 100644
+--- a/src/getrandom.mkt
++++ b/src/getrandom.mkt
+@@ -7,36 +7,112 @@ pub fn fill(out: &mut [u8]) -> i64 {
+     status
+ }
+ 
+-// Both supported host architectures use little-endian native words.
+-fn little_word(bytes: &[u8]) -> u64 {
+-    let mut value: u64 = 0;
+-    let mut i = bytes.len();
+-    while i > 0
+-        decreases i
+-    {
+-        i -= 1;
+-        value = (value << 8) | bytes[i] as u64;
+-    }
+-    value
+-}
+-
+-pub fn random_u32() -> Option<u32> {
++pub fn random_u32() -> Result<u32, i64> {
+     let mut bytes = [0u8; 4];
+     let status = fill(&mut bytes);
+-    if status == 0 { Some(little_word(&bytes) as u32) } else { None }
++    decode_u32(status, &bytes)
+ }
+ 
+-pub fn random_u64() -> Option<u64> {
++pub fn random_u64() -> Result<u64, i64> {
+     let mut bytes = [0u8; 8];
+     let status = fill(&mut bytes);
+-    if status == 0 { Some(little_word(&bytes)) } else { None }
++    decode_u64(status, &bytes)
++}
++
++fn decode_u32(status: i64, bytes: &[u8; 4]) -> Result<u32, i64>
++    requires -4095 <= status && status <= 0
++    ensures match result {
++        Ok(word) => status == 0
++            && word == bytes[0] + 256 * bytes[1] + 65536 * bytes[2] + 16777216 * bytes[3],
++        Err(code) => status < 0 && code == status,
++    }
++{
++    if status != 0 {
++        return Err(status);
++    }
++    Ok(
++        (bytes[0] as u32)
++            + 256 * (bytes[1] as u32)
++            + 65536 * (bytes[2] as u32)
++            + 16777216 * (bytes[3] as u32),
++    )
++}
++
++fn decode_u64(status: i64, bytes: &[u8; 8]) -> Result<u64, i64>
++    requires -4095 <= status && status <= 0
++    ensures match result {
++        Ok(word) => status == 0
++            && word
++                == bytes[0]
++                    + 256 * bytes[1]
++                    + 65536 * bytes[2]
++                    + 16777216 * bytes[3]
++                    + 4294967296 * bytes[4]
++                    + 1099511627776 * bytes[5]
++                    + 281474976710656 * bytes[6]
++                    + 72057594037927936 * bytes[7],
++        Err(code) => status < 0 && code == status,
++    }
++{
++    if status != 0 {
++        return Err(status);
++    }
++    Ok(
++        (bytes[0] as u64)
++            + 256 * (bytes[1] as u64)
++            + 65536 * (bytes[2] as u64)
++            + 16777216 * (bytes[3] as u64)
++            + 4294967296 * (bytes[4] as u64)
++            + 1099511627776 * (bytes[5] as u64)
++            + 281474976710656 * (bytes[6] as u64)
++            + 72057594037927936 * (bytes[7] as u64),
++    )
+ }
+ 
+ #[test]
+-fn words_preserve_high_bits_and_native_byte_order() {
++fn words_preserve_high_bits_and_little_endian_order() {
+     let short = [0u8, 0xad, 0xbc, 0x8a];
+     let long = [0xffu8, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99, 0xff];
+-    let a = little_word(&short);
+-    let b = little_word(&long);
+-    assert a == 0x8abcad00u64 && b == 0xff99aabbccddeeffu64;
++    let a = decode_u32(0, &short);
++    let b = decode_u64(0, &long);
++    match a {
++        Ok(word) => {
++            assert word == 0x8abcad00u32;
++        }
++        Err(_) => {
++            assert false;
++        }
++    }
++    match b {
++        Ok(word) => {
++            assert word == 0xff99aabbccddeeffu64;
++        }
++        Err(_) => {
++            assert false;
++        }
++    }
++}
++
++#[test]
++fn words_preserve_failure_codes() {
++    let short = [255u8; 4];
++    let long = [255u8; 8];
++    let a = decode_u32(-4095, &short);
++    let b = decode_u64(-1, &long);
++    match a {
++        Ok(_) => {
++            assert false;
++        }
++        Err(code) => {
++            assert code == -4095;
++        }
++    }
++    match b {
++        Ok(_) => {
++            assert false;
++        }
++        Err(code) => {
++            assert code == -1;
++        }
++    }
+ }
+diff --git a/src/getrandom.spec.mkt b/src/getrandom.spec.mkt
+index a726924..39d4199 100644
+--- a/src/getrandom.spec.mkt
++++ b/src/getrandom.spec.mkt
+@@ -1,11 +1,34 @@
+-/// Fill a complete caller-owned buffer from the host OS. Zero means success.
+-/// An empty buffer succeeds without requesting entropy. Treat output as unavailable on error.
++/// Fill the whole caller-owned buffer. Empty buffers succeed without
++/// requesting entropy. Ignore the contents if the OS reports an error.
+ pub fn fill(out: &mut [u8]) -> i64
+-    uses io;
+-
+-/// Return an OS-sampled unsigned 32-bit integer.
+-pub fn random_u32() -> Option<u32>
+-    uses io;
+-/// Return an OS-sampled unsigned 64-bit integer.
+-pub fn random_u64() -> Option<u64>
+-    uses io;
++    uses rand
++    ensures -4095 <= result && result <= 0
++    ensures out.len() == 0 ==> result == 0;
++
++/// Sample four bytes and return their little-endian value, or the OS error.
++pub fn random_u32() -> Result<u32, i64>
++    uses rand
++    ensures match result {
++        Ok(word) => true,
++        Err(code) => -4095 <= code && code < 0,
++    };
++
++/// Sample eight bytes and return their little-endian value, or the OS error.
++pub fn random_u64() -> Result<u64, i64>
++    uses rand
++    ensures match result {
++        Ok(word) => true,
++        Err(code) => -4095 <= code && code < 0,
++    };
++
++example fill([] => []) == 0;
++example fill([] => []) != -1;
++example fill([0] => [255]) == 0;
++example fill([0] => [1]) != 1;
++
++example random_u32() == Err(-1);
++example random_u32() == Ok(4294967295);
++example random_u64() == Err(-1);
++example random_u64() == Ok(18446744073709551615);
++example random_u32() != Err(0);
++example random_u64() != Err(0);

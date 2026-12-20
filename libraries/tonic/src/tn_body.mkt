@@ -1,0 +1,79 @@
+// Bodies of the message assembler. Contracts are in `tn_body.spec.mkt`.
+
+pub fn fresh() -> Asm {
+    Asm { head: [0u8; 5], have: 0, len: 0, got: 0, done: false }
+}
+
+/// Appends `data[s..e)` to `body` after reserving room; false when memory runs out.
+fn append(body: &mut Vec<u8>, data: &[u8], s: usize, e: usize) -> bool
+    uses alloc
+    requires s <= e && e <= data.len()
+{
+    let n: usize = e - s;
+    let ok: bool = vec_try_reserve(&mut body, n);
+    if !ok {
+        return false;
+    }
+    vec_extend_from_slice(&mut body, &data[s..e]);
+    true
+}
+
+pub fn feed(a: &mut Asm, data: &[u8], start: usize, end: usize, body: &mut Vec<u8>, max: usize) -> u8 {
+    let mut i: usize = start;
+    while i < end
+        invariant start <= i && i <= end && end <= data.len()
+        invariant tn_body::asm_ok(a, max)
+        decreases end - i
+    {
+        if a.done {
+            return FEED_EXTRA;
+        }
+        if a.have < 5 {
+            let k: usize = a.have;
+            a.head[k] = data[i];
+            a.have = k + 1;
+            i = i + 1;
+            if a.have == 5 {
+                let flag: u8 = a.head[0];
+                if flag == 1 {
+                    return FEED_COMPRESSED;
+                }
+                if flag > 1 {
+                    return FEED_BAD_FLAG;
+                }
+                let len: u64 = (a.head[1] as u64) * 16777216 + (a.head[2] as u64) * 65536
+                    + (a.head[3] as u64) * 256 + (a.head[4] as u64);
+                if len > max as u64 {
+                    return FEED_TOO_LARGE;
+                }
+                let n: usize = len as usize;
+                let ok: bool = vec_try_reserve(&mut body, n);
+                if !ok {
+                    return FEED_NOMEM;
+                }
+                a.len = n;
+                a.got = 0;
+                if n == 0 {
+                    a.done = true;
+                }
+            }
+        } else {
+            let want: usize = a.len - a.got;
+            if want == 0 {
+                return FEED_EXTRA;
+            }
+            let room: usize = end - i;
+            let take: usize = if want < room { want } else { room };
+            let ok: bool = append(&mut body, &data, i, i + take);
+            if !ok {
+                return FEED_NOMEM;
+            }
+            a.got = a.got + take;
+            i = i + take;
+            if a.got == a.len {
+                a.done = true;
+            }
+        }
+    }
+    FEED_OK
+}

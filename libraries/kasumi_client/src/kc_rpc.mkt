@@ -1,0 +1,600 @@
+// Bodies of the low-level Kasumi client; contracts in `kc_rpc.spec.mkt`.
+
+use prost::Span;
+use prost::Field;
+use prost::WireError;
+use kasumi_proto::BytesView;
+use kasumi_proto::GetResponseView;
+use kasumi_proto::QueryResponseView;
+use kasumi_proto::QueryRowView;
+use kc_check::fail;
+use kc_check::done;
+use kc_check::A_OK;
+use kc_check::A_RPC;
+use kc_check::A_INVALID;
+use kc_check::A_LOCAL;
+use kc_check::A_BUSY;
+
+const NEVER: u64 = 18446744073709551615;
+// Rust client limits (`lib.rs`): 16 MiB decoded, 8 MiB + 64 KiB encoded.
+const MAX_DECODED: usize = 16777216;
+const MAX_ENCODED: usize = 8454144;
+// Capacity admission replies are decoded with an 8192-octet limit.
+const MAX_ADMISSION: usize = 8192;
+// A snapshot envelope: the field key and at most ten length octets before the JSON.
+const ENVELOPE_HEAD: usize = 11;
+// Queue of each pool (the Rust channel's buffer of 64).
+const QUEUE: u64 = 64;
+const CONNECT_MS: u64 = 5000;
+
+fn no_pool() -> Answer
+    ensures kc_check::answer_ok(result) && !result.ok
+{
+    fail(A_LOCAL, kc_check::G_UNAVAILABLE, 0, false)
+}
+
+fn invalid() -> Answer
+    ensures kc_check::answer_ok(result) && !result.ok
+{
+    fail(A_INVALID, kc_check::G_INTERNAL, 0, true)
+}
+
+fn copy(s: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut v: Vec<u8> = vec_new();
+    let ok: bool = vec_try_reserve(&mut v, s.len());
+    if !ok {
+        return None;
+    }
+    vec_extend_from_slice(&mut v, &s);
+    Some(v)
+}
+
+fn eq_range(a: &[u8], s: usize, e: usize, b: &[u8]) -> bool {
+    if s > e || e > a.len() || e - s != b.len() {
+        return false;
+    }
+    let n: usize = b.len();
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n == b.len() && s + n <= a.len()
+        decreases n - i
+    {
+        if a[s + i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+pub fn connect(
+    host: &[u8],
+    port: u16,
+    server_name: &[u8],
+    authority: &[u8],
+    roots: &[u8],
+    cert_chain: &[u8],
+    key: &[u8],
+    pins: &[u8],
+    token: &[u8],
+    workers: u64,
+) -> Option<Client> {
+    if roots.len() == 0 {
+        return None;
+    }
+    if !kasumi_grpc::bearer_token_ok(&token) || workers == 0 || workers > tn_pool::MAX_WORKERS {
+        return None;
+    }
+    let h: Vec<u8> = copy(&host)?;
+    let t: tn_call::Target = tn_call::Target {
+        host: h,
+        port: port,
+        server_name: copy(&server_name)?,
+        authority: copy(&authority)?,
+        roots: copy(&roots)?,
+        cert_chain: copy(&cert_chain)?,
+        key: copy(&key)?,
+        pins: copy(&pins)?,
+        connect_ms: CONNECT_MS,
+        max_send: MAX_ENCODED,
+    };
+    let writes: Option<tn_pool::Pool> = tn_pool::start(&t, workers, QUEUE);
+    let w: tn_pool::Pool = writes?;
+    let reads: Option<tn_pool::Pool> = tn_pool::start(&t, workers, QUEUE);
+    match reads {
+        None => {
+            let closed: bool = tn_pool::close(&w);
+            None
+        }
+        Some(r) => Some(Client { writes: Some(w), reads: Some(r), token: copy(&token)? }),
+    }
+}
+
+pub fn close(c: &Client) -> bool {
+    let mut any: bool = false;
+    match c.writes {
+        Some(p) => {
+            let x: bool = tn_pool::close(&p);
+            any = true;
+        }
+        None => {}
+    }
+    match c.reads {
+        Some(p) => {
+            let y: bool = tn_pool::close(&p);
+            any = true;
+        }
+        None => {}
+    }
+    any
+}
+
+/// Whether `c` has the pool a call needs.
+fn has_pool(c: &Client, read: bool) -> bool {
+    if read {
+        match c.reads { Some(_) => true, None => false }
+    } else {
+        match c.writes { Some(_) => true, None => false }
+    }
+}
+
+/// The answer for a failed tonic outcome.
+fn from_outcome(o: tn_call::Outcome, details: &[u8]) -> Answer
+    uses alloc
+    ensures kc_check::answer_ok(result) && !result.ok
+{
+    if o.kind == tn_call::KIND_LOCAL && !o.sent && o.code == tn_status::RESOURCE_EXHAUSTED {
+        // The pool's queue is full: nothing was sent.
+        return fail(A_BUSY, kc_check::G_RESOURCE_EXHAUSTED, 0, false);
+    }
+    if o.kind == tn_call::KIND_TIMEOUT && !o.sent && !o.fresh {
+        // The deadline passed while the call waited for a connection.
+        return fail(A_BUSY, kc_check::G_DEADLINE_EXCEEDED, 0, false);
+    }
+    if o.kind == tn_call::KIND_LOCAL && o.code == tn_status::OUT_OF_RANGE {
+        // The request is over the encoding limit (`RequestTooLarge`).
+        return fail(A_LOCAL, kc_check::G_OUT_OF_RANGE, 0, false);
+    }
+    if o.kind == tn_call::KIND_PROTOCOL && o.code == tn_status::OUT_OF_RANGE {
+        // The reply announced more than the decoding limit (tonic's OutOfRange).
+        return fail(A_INVALID, kc_check::G_OUT_OF_RANGE, 0, o.sent);
+    }
+    let code: u32 = if 1 <= o.code && o.code <= 16 { o.code } else { kc_check::G_UNKNOWN };
+    let db: u8 = kc_check::database_code(&details);
+    let mut a: Answer = fail(A_RPC, code, db, o.sent);
+    a.refused = o.refused;
+    a
+}
+
+/// One call on pool `p`; the response message replaces `out`.
+fn call_on(p: &tn_pool::Pool, token: &[u8], path: &[u8], msg: Vec<u8>, max_recv: usize, timed: bool, deadline: u64, out: &mut Vec<u8>) -> Answer
+    uses alloc, thread, time
+    ensures kc_check::answer_ok(result)
+{
+    let mut reply: tn_call::Reply = tn_call::Reply { body: vec_new(), message: vec_new(), details: vec_new() };
+    let o: tn_call::Outcome = tn_pool::call(&p, &path, &token, timed, msg, max_recv, deadline, &mut reply);
+    if o.ok {
+        let body: Vec<u8> = mem_replace(&mut reply.body, vec_new());
+        let prev: Vec<u8> = mem_replace(&mut out, body);
+        let n: usize = out.len();
+        return done(0, 0, 0, n);
+    }
+    from_outcome(o, &reply.details)
+}
+
+/// One unary call on the read or the write pool.
+fn unary(c: &Client, read: bool, path: &[u8], msg: Vec<u8>, max_recv: usize, timed: bool, deadline: u64, out: &mut Vec<u8>) -> Answer
+    uses alloc, thread, time
+    ensures kc_check::answer_ok(result)
+{
+    let cleared: Vec<u8> = mem_replace(&mut out, vec_new());
+    if read {
+        match c.reads {
+            None => no_pool(),
+            Some(p) => call_on(&p, &c.token, &path, msg, max_recv, timed, deadline, &mut out),
+        }
+    } else {
+        match c.writes {
+            None => no_pool(),
+            Some(p) => call_on(&p, &c.token, &path, msg, max_recv, timed, deadline, &mut out),
+        }
+    }
+}
+
+/// A bounded read (`snapshot_decode::transport::receive`) refuses a reply over its byte
+/// limit as ResourceExhausted without a Kasumi code, which niue-core retries as capacity.
+fn bounded(a: Answer) -> Answer
+    requires kc_check::answer_ok(a)
+    ensures kc_check::answer_ok(result)
+{
+    if !a.ok && a.kind == A_INVALID && a.grpc == kc_check::G_OUT_OF_RANGE {
+        return fail(A_INVALID, kc_check::G_RESOURCE_EXHAUSTED, 0, a.sent);
+    }
+    a
+}
+
+/// The `{ bytes x = 1; }` request carrying `src`, or `None` when memory runs out.
+fn bytes_request(src: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    if src.len() > MAX_ENCODED {
+        return None;
+    }
+    let mut v: Vec<u8> = vec_new();
+    let r: Result<(), AllocError> = kasumi_proto::push_bytes_request(&mut v, &src);
+    match r {
+        Ok(_) => Some(v),
+        Err(_) => None,
+    }
+}
+
+fn no_memory() -> Answer
+    ensures kc_check::answer_ok(result) && !result.ok
+{
+    fail(A_LOCAL, kc_check::G_RESOURCE_EXHAUSTED, 0, false)
+}
+
+/// The reply limit of an envelope of at most `max_json` octets.
+fn envelope_limit(max_json: usize) -> usize {
+    if max_json > MAX_DECODED - ENVELOPE_HEAD {
+        return MAX_DECODED;
+    }
+    max_json + ENVELOPE_HEAD
+}
+
+/// The strict snapshot envelope of `out` (`snapshot_decode/transport.rs`): a missing or
+/// malformed length is DataLoss, a length over `max_json` or not matching the rest
+/// ResourceExhausted, as the Rust client reports them.
+fn envelope(out: &[u8], max_json: usize) -> Answer
+    ensures kc_check::answer_ok(result)
+{
+    let got: Result<Span, WireError> = kasumi_proto::decode_json_envelope(&out, 0, out.len(), max_json);
+    match got {
+        Ok(s) => {
+            if s.start > s.end {
+                return invalid();
+            }
+            done(0, 0, s.start, s.end)
+        }
+        Err(e) => match e {
+            WireError::Limit => fail(A_INVALID, kc_check::G_RESOURCE_EXHAUSTED, 0, true),
+            WireError::LengthOverrun => fail(A_INVALID, kc_check::G_RESOURCE_EXHAUSTED, 0, true),
+            _ => fail(A_INVALID, kc_check::G_DATA_LOSS, 0, true),
+        },
+    }
+}
+
+/// The payload span of a `{ bytes x = 1; }` reply of at most `max` octets.
+fn bytes_reply(out: &[u8], max: usize) -> Answer
+    ensures kc_check::answer_ok(result)
+{
+    let got: Result<BytesView, WireError> = kasumi_proto::decode_bytes_message(&out, 0, out.len(), false);
+    match got {
+        Ok(v) => {
+            let s: usize = v.value.start;
+            let e: usize = v.value.end;
+            if s > e || e - s > max {
+                return invalid();
+            }
+            done(0, 0, s, e)
+        }
+        Err(_) => invalid(),
+    }
+}
+
+pub fn read_snapshot(c: &Client, request_json: &[u8], max_json: usize, deadline: u64, out: &mut Vec<u8>) -> Answer {
+    if !has_pool(&c, true) {
+        return no_pool();
+    }
+    let made: Option<Vec<u8>> = bytes_request(&request_json);
+    let msg: Vec<u8> = match made { Some(m) => m, None => { return no_memory(); } };
+    let path: [u8; 34] = kasumi_grpc::PATH_READ_SNAPSHOT;
+    let a: Answer = unary(&c, true, &path, msg, envelope_limit(max_json), true, deadline, &mut out);
+    if !a.ok {
+        return bounded(a);
+    }
+    envelope(&out, max_json)
+}
+
+/// Whether the IEEE 754 single `bits` is finite.
+fn finite(bits: u32) -> bool {
+    (bits / 8388608) % 256 != 255
+}
+
+/// The checks of a strict `QueryResponse` in `buf`.
+fn check_query(buf: &[u8], limit: u64) -> Answer
+    ensures kc_check::answer_ok(result)
+{
+    let end: usize = buf.len();
+    let decoded: Result<QueryResponseView, WireError> = kasumi_proto::decode_query_response(&buf, 0, end, true);
+    let v: QueryResponseView = match decoded {
+        Ok(v) => v,
+        Err(_) => {
+            return invalid();
+        }
+    };
+    if v.rows > 0 && v.aggregates > 0 {
+        return invalid();
+    }
+    if v.aggregates > 0 && v.cursor.present {
+        return invalid();
+    }
+    if limit > 0 && (v.rows as u64) > limit {
+        return invalid();
+    }
+    let revision: u64 = if v.has_revision { v.revision } else { 0 };
+    let mut pos: usize = 0;
+    while pos < end
+        invariant pos <= end && end == buf.len()
+        decreases end - pos
+    {
+        let got: Result<Field, WireError> = prost::seek_field(&buf, end, &mut pos, kasumi_proto::QUERY_RESPONSE_ROWS, true);
+        let f: Field = match got {
+            Ok(f) => f,
+            Err(_) => {
+                break;
+            }
+        };
+        if f.start > f.end || f.end > end {
+            return invalid();
+        }
+        let rd: Result<QueryRowView, WireError> = kasumi_proto::decode_query_row(&buf, f.start, f.end, true);
+        let r: QueryRowView = match rd {
+            Ok(x) => x,
+            Err(_) => {
+                return invalid();
+            }
+        };
+        if !r.has_document || !r.document.id.present || r.document.id.value.end <= r.document.id.value.start {
+            return invalid();
+        }
+        if !r.document.has_version || r.document.version == 0 || r.document.version > revision {
+            return invalid();
+        }
+        if r.has_score && !finite(r.score_bits) {
+            return invalid();
+        }
+    }
+    let count: u64 = if v.rows > 0 { v.rows as u64 } else { v.aggregates as u64 };
+    done(revision, count, 0, end)
+}
+
+pub fn query(c: &Client, request_json: &[u8], limit: u64, max_wire: usize, deadline: u64, out: &mut Vec<u8>) -> Answer {
+    if !has_pool(&c, true) {
+        return no_pool();
+    }
+    let made: Option<Vec<u8>> = bytes_request(&request_json);
+    let msg: Vec<u8> = match made { Some(m) => m, None => { return no_memory(); } };
+    let path: [u8; 27] = kasumi_grpc::PATH_QUERY;
+    let max: usize = if max_wire > MAX_DECODED { MAX_DECODED } else { max_wire };
+    let a: Answer = unary(&c, true, &path, msg, max, true, deadline, &mut out);
+    if !a.ok {
+        return bounded(a);
+    }
+    check_query(&out, limit)
+}
+
+pub fn get(c: &Client, collection: &[u8], id: &[u8], deadline: u64, out: &mut Vec<u8>) -> Answer {
+    if !has_pool(&c, true) {
+        return no_pool();
+    }
+    if collection.len() > MAX_ENCODED || id.len() > MAX_ENCODED {
+        return fail(A_LOCAL, kc_check::G_OUT_OF_RANGE, 0, false);
+    }
+    let mut msg: Vec<u8> = vec_new();
+    let r: Result<(), AllocError> = kasumi_proto::push_string_pair(&mut msg, &collection, &id);
+    match r {
+        Ok(_) => {}
+        Err(_) => {
+            return no_memory();
+        }
+    }
+    let path: [u8; 25] = kasumi_grpc::PATH_GET;
+    let a: Answer = unary(&c, true, &path, msg, MAX_DECODED, true, deadline, &mut out);
+    if !a.ok {
+        return bounded(a);
+    }
+    let decoded: Result<GetResponseView, WireError> = kasumi_proto::decode_get_response(&out, 0, out.len(), true);
+    let v: GetResponseView = match decoded {
+        Ok(v) => v,
+        Err(_) => {
+            return invalid();
+        }
+    };
+    if !v.has_document {
+        return done(0, 0, 0, 0);
+    }
+    let d: kasumi_proto::DocumentView = v.document;
+    if !d.id.present || !eq_range(&out, d.id.value.start, d.id.value.end, &id) {
+        return invalid();
+    }
+    if !d.has_version || d.version == 0 || !d.body_json.present {
+        return invalid();
+    }
+    let bs: usize = d.body_json.value.start;
+    let be: usize = d.body_json.value.end;
+    if bs > be {
+        return invalid();
+    }
+    done(d.version, 1, bs, be)
+}
+
+pub fn mutate(c: &Client, batch_json: &[u8], targets: &[u8], deadline: u64, out: &mut Vec<u8>) -> Answer {
+    if !has_pool(&c, false) {
+        return no_pool();
+    }
+    if targets.len() == 0 || !kc_check::targets_ok(&targets) {
+        return fail(A_LOCAL, kc_check::G_INVALID_ARGUMENT, 0, false);
+    }
+    let made: Option<Vec<u8>> = bytes_request(&batch_json);
+    let msg: Vec<u8> = match made { Some(m) => m, None => { return no_memory(); } };
+    let path: [u8; 28] = kasumi_grpc::PATH_MUTATE;
+    let a: Answer = unary(&c, false, &path, msg, MAX_DECODED, false, deadline, &mut out);
+    if !a.ok {
+        return a;
+    }
+    kc_check::check_write_receipt(&out, 0, out.len(), &targets)
+}
+
+pub fn admit_capacity(c: &Client, request_json: &[u8], tenant: &[u8], digest: &[u8], deadline: u64, out: &mut Vec<u8>) -> Answer {
+    if !has_pool(&c, false) {
+        return no_pool();
+    }
+    let made: Option<Vec<u8>> = bytes_request(&request_json);
+    let msg: Vec<u8> = match made { Some(m) => m, None => { return no_memory(); } };
+    let path: [u8; 43] = kasumi_grpc::PATH_ADMIT_MUTATION_CAPACITY;
+    let a: Answer = unary(&c, false, &path, msg, MAX_ADMISSION, false, deadline, &mut out);
+    if !a.ok {
+        return a;
+    }
+    let b: Answer = bytes_reply(&out, MAX_ADMISSION);
+    if !b.ok {
+        return b;
+    }
+    let s: usize = b.start;
+    let e: usize = b.end;
+    if e > out.len() {
+        return invalid();
+    }
+    let mut r: Answer = kc_check::check_admission(&out[s..e], &request_json, &tenant, &digest);
+    if r.ok {
+        r.start = s;
+        r.end = e;
+    }
+    r
+}
+
+pub fn receipt(
+    c: &Client,
+    idempotency_key: &[u8],
+    tenant: &[u8],
+    incarnation: &[u8],
+    principal: &[u8],
+    digest: &[u8],
+    targets: &[u8],
+    deadline: u64,
+    out: &mut Vec<u8>,
+) -> Answer {
+    if !has_pool(&c, true) {
+        return no_pool();
+    }
+    if deadline == NEVER {
+        return fail(A_LOCAL, kc_check::G_INVALID_ARGUMENT, 0, false);
+    }
+    let mut clk: deadline::Clock = deadline::clock();
+    let now: u64 = clk.now();
+    if now >= deadline {
+        // "receipt resolution deadline elapsed"
+        return fail(A_RPC, kc_check::G_DEADLINE_EXCEEDED, 0, false);
+    }
+    let made: Option<Vec<u8>> = bytes_request(&idempotency_key);
+    let msg: Vec<u8> = match made { Some(m) => m, None => { return no_memory(); } };
+    let path: [u8; 29] = kasumi_grpc::PATH_RECEIPT;
+    let a: Answer = unary(&c, true, &path, msg, MAX_DECODED, true, deadline, &mut out);
+    let after: u64 = clk.now();
+    if after >= deadline {
+        return fail(A_RPC, kc_check::G_DEADLINE_EXCEEDED, 0, true);
+    }
+    if !a.ok {
+        return a;
+    }
+    kc_check::check_receipt(&out, 0, out.len(), &tenant, &incarnation, &principal, &digest, &targets)
+}
+
+/// The calls of `other` that go to the write pool.
+fn on_writes(rpc: u8) -> bool {
+    rpc == RPC_BEGIN_STAGED || rpc == RPC_APPEND_STAGED || rpc == RPC_FINALIZE_STAGED
+        || rpc == RPC_STOP_STAGED || rpc == RPC_STAGED_STATUS
+}
+
+pub fn other(c: &Client, rpc: u8, request: &[u8], max_json: usize, deadline: u64, out: &mut Vec<u8>) -> Answer {
+    if rpc == 0 || rpc > RPC_COLLECTIONS {
+        return fail(A_LOCAL, kc_check::G_INVALID_ARGUMENT, 0, false);
+    }
+    let write: bool = on_writes(rpc);
+    if !has_pool(&c, !write) {
+        return no_pool();
+    }
+    let mut msg: Vec<u8> = vec_new();
+    if rpc != RPC_COLLECTIONS {
+        let made: Option<Vec<u8>> = bytes_request(&request);
+        match made {
+            Some(m) => {
+                msg = m;
+            }
+            None => {
+                return no_memory();
+            }
+        }
+    }
+    let envelope_rpc: bool = rpc == RPC_READ_CHANGE_FEED || rpc == RPC_OPEN_SNAPSHOT_LEASE
+        || rpc == RPC_READ_SNAPSHOT_PAGE || rpc == RPC_SCAN_SNAPSHOT_PAGE;
+    let max: usize = if envelope_rpc { envelope_limit(max_json) } else { MAX_DECODED };
+    let a: Answer = if rpc == RPC_BEGIN_STAGED {
+        let p: [u8; 44] = kasumi_grpc::PATH_BEGIN_STAGED_TRANSACTION;
+        unary(&c, false, &p, msg, max, false, deadline, &mut out)
+    } else if rpc == RPC_APPEND_STAGED {
+        let p: [u8; 39] = kasumi_grpc::PATH_APPEND_STAGED_CHUNK;
+        unary(&c, false, &p, msg, max, false, deadline, &mut out)
+    } else if rpc == RPC_FINALIZE_STAGED {
+        let p: [u8; 47] = kasumi_grpc::PATH_FINALIZE_STAGED_TRANSACTION;
+        unary(&c, false, &p, msg, max, false, deadline, &mut out)
+    } else if rpc == RPC_STOP_STAGED {
+        let p: [u8; 43] = kasumi_grpc::PATH_STOP_STAGED_TRANSACTION;
+        unary(&c, false, &p, msg, max, false, deadline, &mut out)
+    } else if rpc == RPC_STAGED_STATUS {
+        let p: [u8; 45] = kasumi_grpc::PATH_STAGED_TRANSACTION_STATUS;
+        unary(&c, false, &p, msg, max, false, deadline, &mut out)
+    } else if rpc == RPC_READ_RESTORE_LINEAGE {
+        let p: [u8; 40] = kasumi_grpc::PATH_READ_RESTORE_LINEAGE;
+        unary(&c, true, &p, msg, max, true, deadline, &mut out)
+    } else if rpc == RPC_READ_CHANGE_FEED {
+        let p: [u8; 36] = kasumi_grpc::PATH_READ_CHANGE_FEED;
+        unary(&c, true, &p, msg, max, true, deadline, &mut out)
+    } else if rpc == RPC_OPEN_SNAPSHOT_LEASE {
+        let p: [u8; 39] = kasumi_grpc::PATH_OPEN_SNAPSHOT_LEASE;
+        unary(&c, true, &p, msg, max, true, deadline, &mut out)
+    } else if rpc == RPC_READ_SNAPSHOT_PAGE {
+        let p: [u8; 38] = kasumi_grpc::PATH_READ_SNAPSHOT_PAGE;
+        unary(&c, true, &p, msg, max, true, deadline, &mut out)
+    } else if rpc == RPC_SCAN_SNAPSHOT_PAGE {
+        let p: [u8; 38] = kasumi_grpc::PATH_SCAN_SNAPSHOT_PAGE;
+        unary(&c, true, &p, msg, max, true, deadline, &mut out)
+    } else if rpc == RPC_CLOSE_SNAPSHOT_LEASE {
+        let p: [u8; 40] = kasumi_grpc::PATH_CLOSE_SNAPSHOT_LEASE;
+        unary(&c, true, &p, msg, max, true, deadline, &mut out)
+    } else {
+        let p: [u8; 33] = kasumi_grpc::PATH_COLLECTIONS;
+        unary(&c, true, &p, msg, max, true, deadline, &mut out)
+    };
+    if !a.ok {
+        if envelope_rpc || rpc == RPC_COLLECTIONS {
+            return bounded(a);
+        }
+        return a;
+    }
+    if rpc == RPC_BEGIN_STAGED || rpc == RPC_APPEND_STAGED || rpc == RPC_FINALIZE_STAGED {
+        let empty: [u8; 0] = [];
+        return kc_check::check_write_receipt(&out, 0, out.len(), &empty);
+    }
+    if envelope_rpc {
+        return envelope(&out, max_json);
+    }
+    if rpc == RPC_CLOSE_SNAPSHOT_LEASE {
+        let e: Result<usize, WireError> = kasumi_proto::decode_empty(&out, 0, out.len(), false);
+        return match e {
+            Ok(_) => done(0, 0, 0, 0),
+            Err(_) => invalid(),
+        };
+    }
+    if rpc == RPC_COLLECTIONS {
+        let n: Result<usize, WireError> = kasumi_proto::decode_repeated_bytes(&out, 0, out.len(), true);
+        return match n {
+            Ok(k) => done(0, k as u64, 0, out.len()),
+            Err(_) => invalid(),
+        };
+    }
+    bytes_reply(&out, max_json)
+}

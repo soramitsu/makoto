@@ -1,0 +1,63 @@
+// A lower-case hex digit's value, or 16 for any other byte.
+fn lower_nibble(c: u8) -> u8
+    ensures result <= 16
+{
+    if c >= 48 && c <= 57 {
+        c - 48
+    } else if c >= 97 && c <= 102 {
+        c - 87
+    } else {
+        16
+    }
+}
+
+pub fn parse(text: &[u8], start: usize, end: usize) -> Option<[u8; 32]> {
+    if start > end || end > text.len() || end - start != 64 {
+        return None;
+    }
+    let mut id = [0u8; 32];
+    let mut i: usize = 0;
+    while i < 32
+        invariant i <= 32 && start <= end && end <= text.len() && end - start == 64
+        decreases 32 - i
+    {
+        let hi = lower_nibble(text[start + 2 * i]);
+        let lo = lower_nibble(text[start + 2 * i + 1]);
+        if hi > 15 || lo > 15 {
+            return None;
+        }
+        id[i] = hi * 16 + lo;
+        i += 1;
+    }
+    if id == [0u8; 32] {
+        return None;
+    }
+    Some(id)
+}
+
+pub fn read(data: &[u8], value: Span) -> Option<[u8; 32]> {
+    let mut text = [0u8; 80];
+    let decoded = json_read::string(&data, value, &mut text);
+    let n = match decoded {
+        Ok(v) => v,
+        Err(_) => {
+            return None;
+        }
+    };
+    parse(&text, 0, n)
+}
+
+pub fn write(w: &mut Writer, out: &mut [u8], id: [u8; 32]) -> bool {
+    if id == [0u8; 32] {
+        return false;
+    }
+    let mut text = [0u8; 64];
+    let rendered = hash_json::format_hex(id, &mut text, 0);
+    match rendered {
+        Some(_) => {},
+        None => {
+            return false;
+        }
+    }
+    json_write::string(&mut w, &mut out, &text[0..64])
+}

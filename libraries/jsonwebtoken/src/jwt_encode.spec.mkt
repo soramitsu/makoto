@@ -1,0 +1,57 @@
+// `encode(&header, &claims, &key)` of jsonwebtoken 10.4 for the services'
+// signers: EdDSA (workload, operator and access tokens) and ES256 (the Apple
+// client secret).
+//
+// The header is `Header::new(alg)` with an optional `kid` (jwt_header). The
+// claims are the caller's JSON bytes, which must be exactly what
+// `serde_json::to_vec(&claims)` produces: members in the Rust struct's field
+// order (or sorted, for a `serde_json::json!` map), compact, serde_json's
+// escaping. json_write produces that form; NOTES.md shows each service's
+// field order. The output is `b64(header) "." b64(claims) "." b64(signature)`.
+
+/// Writes `b64(header) "." b64(claims) "."` to `out` and returns its length
+/// (the signing input plus the second dot). `JSON` when `claims` is not one
+/// JSON document, `BUFFER` when `out` is too small. Both are decided before
+/// the first write: a refusal leaves `out` unchanged.
+pub fn signing_input(header: &[u8], claims: &[u8], out: &mut [u8]) -> Result<usize, u8>
+    ensures is_ok(result) ==> 2 <= unwrap_spec(result) && unwrap_spec(result) <= out.len()
+    ensures is_err(result) ==> forall |k in 0..out.len()| out[k] == old(out)[k]
+    ensures out.len() == old(out).len();
+
+example signing_input(b"{}", b"{}", [0u8; 8] => [101u8, 51, 48, 46, 101, 51, 48, 46]) == Ok(8);
+example signing_input(b"{}", b"{", [0u8; 8] => [0u8; 8]) == Err(jwt_alg::JSON);
+example signing_input(b"{}", b"{}", [5u8; 7] => [5u8; 7]) == Err(jwt_alg::BUFFER);
+example signing_input(b"{}", b"{}", [0u8; 8] => [101u8, 51, 48, 46, 101, 51, 48, 46]) != Ok(9);
+
+/// `encode(&Header::new(EdDSA) [+ kid], &claims, &EncodingKey::from_ed_pem(..))`
+/// with the Ed25519 seed `seed`: deterministic, so the bytes equal the crate's.
+/// Every refusal (`UNSUPPORTED`, `JSON`, `BUFFER`) is decided before the
+/// first write to `out` and leaves it unchanged; Ed25519 signing cannot fail.
+pub fn encode_eddsa(kid: &[u8], has_kid: bool, claims: &[u8], seed: &[u8; 32], out: &mut [u8]) -> Result<usize, u8>
+    ensures is_ok(result) ==> unwrap_spec(result) <= out.len()
+    ensures is_err(result) ==> forall |k in 0..out.len()| out[k] == old(out)[k]
+    ensures out.len() == old(out).len();
+
+example encode_eddsa(b"", false, b"{", [0u8; 32], [0u8; 4] => [0u8; 4]) == Err(jwt_alg::JSON);
+example encode_eddsa(b"", false, b"{}", [0u8; 32], [0u8; 4] => [0u8; 4]) == Err(jwt_alg::BUFFER);
+example encode_eddsa(b"", false, b"{", [0u8; 32], [0u8; 4] => [0u8; 4]) != Ok(5);
+example encode_eddsa(b"", false, b"{}", [0u8; 32], [9u8; 60] => [9u8; 60]) == Err(jwt_alg::BUFFER);
+
+/// `encode(&Header::new(ES256) [+ kid], &claims, &EncodingKey::from_ec_pem(..))`
+/// with the P-256 secret scalar `secret`. The crate's AWS-LC signer draws a
+/// random nonce; this one uses RFC 6979, so signatures differ while both
+/// verify everywhere (NOTES.md).
+/// `JSON`, `BUFFER` and `INVALID_KEY` for a scalar outside 1..n-1 are decided
+/// before the first write and leave `out` unchanged. Nothing is promised
+/// about `out` after the one later refusal: `INVALID_KEY` when p256 declines
+/// to sign a valid scalar (r or s zero, probability about 2^-256), which
+/// leaves the signing input in `out`.
+pub fn encode_es256(kid: &[u8], has_kid: bool, claims: &[u8], secret: &[u8; 32], out: &mut [u8]) -> Result<usize, u8>
+    ensures is_ok(result) ==> unwrap_spec(result) <= out.len()
+    ensures is_err(result) && result != Err(jwt_alg::INVALID_KEY) ==> forall |k in 0..out.len()| out[k] == old(out)[k]
+    ensures out.len() == old(out).len();
+
+example encode_es256(b"", false, b"{", [0u8; 32], [0u8; 4] => [0u8; 4]) == Err(jwt_alg::JSON);
+example encode_es256(b"", false, b"{}", [0u8; 32], [0u8; 4] => [0u8; 4]) == Err(jwt_alg::BUFFER);
+example encode_es256(b"", false, b"{", [0u8; 32], [0u8; 4] => [0u8; 4]) != Ok(5);
+example encode_es256(b"", false, b"{}", [0u8; 32], [9u8; 200] => [9u8; 200]) == Err(jwt_alg::INVALID_KEY);

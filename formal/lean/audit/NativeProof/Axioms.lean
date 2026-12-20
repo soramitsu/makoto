@@ -20,6 +20,8 @@ import audit.NativeProof.MapCancel
 import audit.NativeProof.MapUpdates
 import audit.NativeProof.AxiomCheck
 import audit.NativeProof.AssumptionLedger
+import audit.NativeProof.SourceAssumptions
+import audit.NativeProof.LoopCut
 import audit.NativeProof.GoalConnectives
 import audit.NativeProof.WellFormedDomain
 import audit.NativeProof.CarrierDeclarations
@@ -155,6 +157,11 @@ run_cmd
   checkNativeProofAxioms `NativeProof.AssumptionLedger.exec_exact
   checkNativeProofAxioms `NativeProof.AssumptionLedger.records_checked
   checkNativeProofAxioms `NativeProof.AssumptionLedger.compiler_admission
+  checkNativeProofAxioms `NativeProof.SourceAssumptions.admitted_source
+  checkNativeProofAxioms `NativeProof.LoopCut.block_frame
+  checkNativeProofAxioms `NativeProof.LoopCut.reach_frame
+  checkNativeProofAxioms `NativeProof.LoopCut.cut_simulates
+  checkNativeProofAxioms `NativeProof.LoopCut.cut_reaches
   checkNativeProofAxioms `NativeProof.GoalConnectives.conjunction
   checkNativeProofAxioms `NativeProof.GoalConnectives.disjunction
   checkNativeProofAxioms `NativeProof.GoalConnectives.erased_conjunction
@@ -528,6 +535,7 @@ run_cmd
       `NativeProof.PointwiseIds.store, `NativeProof.PointwiseIds.expanded, `NativeProof.PointwiseIds.prefix_expression,
       `NativeProof.PointwiseStore.extends_prefix, `NativeProof.LoopGoal.terminates, `NativeProof.BranchGoal.after_assert, `NativeProof.BranchGoal.taken,
       `NativeProof.BranchGoal.path_facts, `NativeProof.BranchGoal.path_local,
+      `NativeProof.BranchGoal.raises_exactly, `NativeProof.BranchGoal.observations_dominate, `NativeProof.BranchGoal.guard_erases,
       `NativeProof.RecordCall.congruence, `NativeProof.IntervalRead.literal_read, `NativeProof.IntervalArithmetic.verdict, `NativeProof.IntervalArithmetic.observation_sound, `NativeProof.IntervalArithmetic.bounded_read,
       `NativeProof.IntervalArithmetic.scalar_order, `NativeProof.IntervalArithmetic.infer_contains,
       `NativeProof.IntervalArithmetic.product_contains, `NativeProof.IntervalArithmetic.order_sound,

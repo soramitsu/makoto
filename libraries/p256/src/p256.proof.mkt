@@ -1,0 +1,186 @@
+// Lemmas for the DER contracts of p256.spec.mkt. Each states a few facts with few sequence
+// reads, so that every goal stays within the native proof limits (NOTES.md).
+
+/// The output of `raw_to_der`, cut to its length, is what `der_to_raw` accepts, and it
+/// decodes to the input: the two contracts compose into a round trip.
+pub lemma der_round_trip(e: Seq<u8>, n: int, raw: Seq<u8>)
+    requires raw.len() == 64 && 0 <= n && n <= e.len()
+    requires strict_der(e, n)
+    requires forall |j in 0..32| int_byte(e, 4, e[3] as int, j) == raw[j]
+    requires forall |j in 0..32| int_byte(e, 6 + e[3] as int, e[5 + e[3]] as int, j) == raw[32 + j]
+    ensures strict_der(e.subrange(0, n), n)
+    ensures forall |j in 0..32| int_byte(e.subrange(0, n), 4, e.subrange(0, n)[3] as int, j) == raw[j]
+    ensures forall |j in 0..32| int_byte(e.subrange(0, n), 6 + e.subrange(0, n)[3] as int,
+        e.subrange(0, n)[5 + e.subrange(0, n)[3]] as int, j) == raw[32 + j]
+{
+    let d = e.subrange(0, n);
+    assert forall |k in 0..n| e[k] == d[k];
+    der_int_frame(e, d, n, n, 2);
+    der_int_frame(e, d, n, n, 4 + e[3] as int);
+    der_eq_at(e, d, 0, n, 0);
+    der_eq_at(e, d, 0, n, 1);
+    der_eq_at(e, d, 0, n, 3);
+    der_eq_at(e, d, 0, n, 5 + e[3] as int);
+    der_sig_intro(d, n, 4 + e[3] as int);
+    assert forall |j in 0..32| int_byte(d, 4, d[3] as int, j) == raw[j] by {
+        int_byte_frame(e, d, 0, n, 4, e[3] as int, d[3] as int, j);
+    };
+    assert forall |j in 0..32| int_byte(d, 6 + d[3] as int, d[5 + d[3]] as int, j) == raw[32 + j] by {
+        int_byte_frame(e, d, 0, n, 6 + e[3] as int, e[5 + e[3]] as int, d[5 + d[3]] as int, j);
+    };
+}
+
+/// The conjuncts of `strict_der_int` for an INTEGER that ends exactly at `n`.
+lemma der_int_intro(d: Seq<u8>, n: int, p: int)
+    requires 0 <= p && n <= d.len() && p + 2 < d.len()
+    requires d[p] == 2 && 1 <= d[p + 1] && d[p + 1] <= 33 && p + 2 + d[p + 1] == n
+    requires d[p + 2] < 128
+    requires d[p + 1] > 1 ==> d[p + 2] != 0 || d[p + 3] >= 128
+    requires d[p + 1] == 33 ==> d[p + 2] == 0
+    ensures strict_der_int(d, n, p)
+{}
+
+/// The conjuncts of `strict_der`, with the second INTEGER at `m`.
+lemma der_sig_intro(d: Seq<u8>, n: int, m: int)
+    requires 8 <= n && n <= 72 && n <= d.len() && d[0] == 48 && d[1] + 2 == n
+    requires strict_der_int(d, n, 2) && m == 4 + d[3] && strict_der_int(d, n, m)
+    requires n == m + 2 + d[m + 1]
+    ensures strict_der(d, n)
+{}
+
+/// One element of two equal runs.
+lemma der_eq_at(a: Seq<u8>, b: Seq<u8>, lo: int, hi: int, k: int)
+    requires 0 <= lo && lo <= k && k < hi && hi <= a.len() && hi <= b.len()
+    requires forall |i in lo..hi| a[i] == b[i]
+    ensures a[k] == b[k]
+{}
+
+/// The first element of two equal runs.
+lemma der_seq_first(b: Seq<u8>, r: Seq<u8>, x: int, y: int, n: int)
+    requires 0 <= x && 0 <= y && 0 < n && x + n <= b.len() && y + n <= r.len()
+    requires forall |k in 0..n| b[x + k] == r[y + k]
+    ensures b[x] == r[y]
+{
+    assert b[x + 0] == r[y + 0];
+}
+
+/// One element of a run, shifted.
+lemma der_run_at(b: Seq<u8>, r: Seq<u8>, x: int, y: int, n: int, k: int)
+    requires 0 <= x && 0 <= y && 0 <= k && k < n && x + n <= b.len() && y + n <= r.len()
+    requires forall |i in 0..n| b[x + i] == r[y + i]
+    ensures b[x + k] == r[y + k]
+{}
+
+/// One element of a zero run.
+lemma der_zero_at(r: Seq<u8>, y: int, n: int, k: int)
+    requires 0 <= y && 0 <= k && k < n && y + n <= r.len()
+    requires forall |i in 0..n| r[y + i] == 0
+    ensures r[y + k] == 0
+{}
+
+/// `strict_der_int` reads only d[p..n], and a longer extent keeps it.
+lemma der_int_frame(a: Seq<u8>, b: Seq<u8>, n: int, m: int, p: int)
+    requires 0 <= p && n <= a.len() && n <= m && m <= b.len()
+    requires strict_der_int(a, n, p)
+    requires forall |k in p..n| a[k] == b[k]
+    ensures strict_der_int(b, m, p)
+{
+    der_eq_at(a, b, p, n, p);
+    der_eq_at(a, b, p, n, p + 1);
+    der_eq_at(a, b, p, n, p + 2);
+    if a[p + 1] > 1 {
+        der_eq_at(a, b, p, n, p + 3);
+    }
+}
+
+/// `int_byte` reads only d[at..at + len].
+lemma int_byte_frame(a: Seq<u8>, b: Seq<u8>, lo: int, hi: int, at: int, la: int, lb: int, j: int)
+    requires 0 <= lo && lo <= at && 0 <= la && la == lb && at + la <= hi && hi <= a.len() && hi <= b.len()
+    requires 0 <= j && j < 32
+    requires forall |k in lo..hi| a[k] == b[k]
+    ensures int_byte(a, at, la, j) == int_byte(b, at, lb, j)
+{
+    if j + la >= 32 {
+        der_eq_at(a, b, lo, hi, at + la - 32 + j);
+    }
+}
+
+/// What `der_put_int` writes is one INTEGER as `der_to_raw` accepts it.
+lemma der_put_ok(b: Seq<u8>, r: Seq<u8>, pos: int, off: int, first: int, pad: int)
+    requires 0 <= pos && 0 <= off && off + 32 <= r.len() && 0 <= first && first <= 31
+    requires pos + 2 + pad + 32 - first <= b.len()
+    requires first == 31 || r[off + first] != 0
+    requires (pad == 1 && r[off + first] >= 128) || (pad == 0 && r[off + first] < 128)
+    requires b[pos] == 2 && b[pos + 1] == 32 - first + pad
+    requires pad == 1 ==> b[pos + 2] == 0
+    requires b[pos + 2 + pad] == r[off + first]
+    ensures strict_der_int(b, pos + 2 + pad + 32 - first, pos)
+{
+    der_int_intro(b, pos + 2 + pad + 32 - first, pos);
+}
+
+/// `int_byte` of a value byte at or after the first nonzero byte.
+lemma der_put_byte_hi(b: Seq<u8>, r: Seq<u8>, at: int, off: int, first: int, pad: int, len: int, j: int)
+    requires 0 <= at && 0 <= off && off + 32 <= r.len() && 0 <= first && first <= j && j < 32
+    requires len == 32 - first + pad && 0 <= pad && at + len <= b.len()
+    requires b[at + pad + (j - first)] == r[off + j]
+    ensures int_byte(b, at, len, j) == r[off + j]
+{}
+
+/// `int_byte` at the position of the zero pad octet.
+lemma der_put_byte_pad(b: Seq<u8>, r: Seq<u8>, at: int, off: int, first: int, len: int, j: int)
+    requires 0 <= at && 0 <= off && off + 32 <= r.len() && 0 <= j && j + 1 == first && first <= 31
+    requires len == 33 - first && at + len <= b.len()
+    requires b[at] == 0 && r[off + j] == 0
+    ensures int_byte(b, at, len, j) == r[off + j]
+{}
+
+/// `int_byte` in front of the encoding.
+lemma der_put_byte_lo(b: Seq<u8>, r: Seq<u8>, at: int, off: int, first: int, pad: int, len: int, j: int)
+    requires 0 <= at && 0 <= off && off + 32 <= r.len() && 0 <= j && j + pad < first && first <= 31
+    requires len == 32 - first + pad && 0 <= pad && at + len <= b.len()
+    requires r[off + j] == 0
+    ensures int_byte(b, at, len, j) == r[off + j]
+{}
+
+/// The fixed-width value of what `der_put_int` writes is the input.
+lemma der_put_value(b: Seq<u8>, r: Seq<u8>, at: int, off: int, first: int, pad: int, len: int)
+    requires 0 <= at && 0 <= off && off + 32 <= r.len() && 0 <= first && first <= 31
+    requires pad == 0 || pad == 1
+    requires len == 32 - first + pad && at + len <= b.len()
+    requires forall |k in 0..first| r[off + k] == 0
+    requires pad == 1 ==> b[at] == 0
+    requires forall |k in 0..32 - first| b[at + pad + k] == r[off + first + k]
+    ensures forall |j in 0..32| int_byte(b, at, len, j) == r[off + j]
+{
+    assert forall |j in 0..32| int_byte(b, at, len, j) == r[off + j] by {
+        if j >= first {
+            der_run_at(b, r, at + pad, off + first, 32 - first, j - first);
+            der_put_byte_hi(b, r, at, off, first, pad, len, j);
+        } else if pad == 1 && j + 1 == first {
+            der_zero_at(r, off, first, j);
+            der_put_byte_pad(b, r, at, off, first, len, j);
+        } else {
+            der_zero_at(r, off, first, j);
+            der_put_byte_lo(b, r, at, off, first, pad, len, j);
+        }
+    };
+}
+
+/// The bytes after the second INTEGER keep the zeros `raw_to_der` started with.
+lemma der_tail_zero(b0: Seq<u8>, b1: Seq<u8>, b2: Seq<u8>, f: Seq<u8>, mid: int, end: int)
+    requires 2 <= mid && mid <= end && end <= 72
+    requires b0.len() == 72 && b1.len() == 72 && b2.len() == 72 && f.len() == 72
+    requires forall |k in 1..72| b0[k] == 0
+    requires forall |k in mid..72| b1[k] == b0[k]
+    requires forall |k in end..72| b2[k] == b1[k]
+    requires forall |k in 2..72| f[k] == b2[k]
+    ensures forall |k in end..72| f[k] == 0
+{
+    assert forall |k in end..72| f[k] == 0 by {
+        assert f[k] == b2[k];
+        assert b2[k] == b1[k];
+        assert b1[k] == b0[k];
+        assert b0[k] == 0;
+    };
+}

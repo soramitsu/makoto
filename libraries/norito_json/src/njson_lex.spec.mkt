@@ -1,0 +1,87 @@
+// Lexical pieces of Norito's strict JSON grammar (Iroha
+// db4e1e461d8eb75c1c3254fb69379a3214be5a95, crates/norito/src/json/preflight.rs
+// `Scanner` and crates/norito/src/lib.rs `Parser`), over byte slices.
+//
+// Every function is total. The scanners return the offset just past the
+// token they recognised, or 0 when the token is malformed (a token never ends
+// at offset 0, so 0 is free as the failure mark).
+
+/// Norito's JSON nesting limit: `MAX_JSON_VALUE_NESTING_DEPTH` =
+/// `core::MAX_VALUE_NESTING_DEPTH` (32) + 1 (lib.rs:657, core.rs:145). The
+/// root of a document is at depth 1.
+pub const MAX_DEPTH: usize = 33;
+
+/// JSON whitespace as Norito reads it: space, tab, line feed, carriage
+/// return (preflight.rs:488, lib.rs:3956). No byte-order mark, no other
+/// Unicode space.
+pub spec fn is_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+/// A byte that can begin a JSON value.
+pub spec fn value_lead(b: u8) -> bool {
+    b == 123 || b == 91 || b == 34 || b == 116 || b == 102 || b == 110 || b == 45
+        || (48 <= b && b <= 57)
+}
+
+/// The first offset at or after `pos` that is not JSON whitespace, or
+/// `text.len()`.
+pub fn skip_ws(text: &[u8], pos: usize) -> usize
+    requires pos <= text.len()
+    ensures pos <= result && result <= text.len()
+    ensures forall |j in pos..result| is_ws(text[j])
+    ensures result < text.len() ==> !is_ws(text[result]);
+
+/// The end of the string token whose opening quote is at `pos`, or 0.
+/// Refused: a missing closing quote, a raw byte below 0x20, an escape other
+/// than `\" \\ \/ \b \f \n \r \t \uXXXX`, a `\u` escape without four hex
+/// digits, a low surrogate escape not preceded by a high one, a high
+/// surrogate escape not followed by `\u` and a low surrogate, and bytes that
+/// are not well-formed UTF-8 (the Rust receives `&str`, so it never sees
+/// them; see NOTES.md).
+pub fn string_end(text: &[u8], pos: usize) -> usize
+    requires pos <= text.len()
+    ensures result == 0 || (pos < result && result <= text.len())
+    ensures result != 0 ==> text[pos] == 34 && text[result - 1] == 34;
+
+/// The end of the number token starting at `pos`, or 0. The grammar is
+/// `-? (0 | [1-9][0-9]*) (. [0-9]+)? ([eE] [+-]? [0-9]+)?`, read greedily:
+/// the token ends at the first byte that cannot continue it.
+pub fn number_end(text: &[u8], pos: usize) -> usize
+    requires pos <= text.len()
+    ensures result == 0 || (pos < result && result <= text.len());
+
+/// Whether the number token `text[start..end]` (as `number_end` delimits
+/// it) is inside the range Norito's walk accepts (lib.rs
+/// `parse_number_value`): an integer without fraction or exponent must be at
+/// most 2^128 - 1 when non-negative and at least -2^63 when negative (`-0` is
+/// accepted); any other number must not round to an infinite `f64` under
+/// Rust's `str::parse::<f64>`, whose explicit exponent saturates (NOTES.md).
+pub fn number_in_range(text: &[u8], start: usize, end: usize) -> bool
+    requires start < end && end <= text.len()
+    ensures end - start == 1 ==> result;
+
+/// The end of the literal `true`, `false` or `null` that starts at `pos`,
+/// or 0.
+pub fn literal_end(text: &[u8], pos: usize) -> usize
+    requires pos <= text.len()
+    ensures result == 0 || (pos < result && result <= text.len());
+
+/// Whether `text` is well-formed UTF-8 (Rust `std::str::from_utf8`:
+/// shortest forms, no surrogates, at most U+10FFFF).
+pub fn utf8_valid(text: &[u8]) -> bool
+    ensures text.len() == 0 ==> result;
+
+example skip_ws(b" \t\r\n1", 0) == 4;
+example skip_ws(b" \t\r\n1", 0) != 5;
+example string_end(b"\"a\\u00e9\"", 0) == 9;
+example string_end(b"\"a\\u00e9\"", 0) != 10;
+example number_end(b"-1.5e+3,", 0) == 7;
+example number_end(b"-1.5e+3,", 0) != 9;
+example number_in_range(b"1e308", 0, 5) == true;
+example number_in_range(b"1e309", 0, 5) == false;
+example number_in_range(b"7", 0, 1) != false;
+example literal_end(b"null", 0) == 4;
+example literal_end(b"null", 0) != 5;
+example utf8_valid(b"\xc3\xa9") == true;
+example utf8_valid(b"") != false;

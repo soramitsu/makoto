@@ -520,7 +520,9 @@ reports separately the declared grant, the effects that occur statically, and th
 reachable from the entry point. The predefined console intrinsics do not by their existence
 use a capability: their effect is charged at call sites. With local source dependencies, a function's effect set must fit the ceiling of
 *every* package above it in the dependency graph: a dependency cannot obtain an effect
-through an intermediary whose own consumer denied it.
+through an intermediary whose own consumer denied it. [0.2] A function of the `std` the
+toolchain carries is checked against a package's ceiling only when a function outside `std`
+in that package's closure reaches it by calls (ch. 05 §11.4, D-207).
 
 ### 5.3 Totality
 
@@ -639,7 +641,12 @@ There are no implicit spaces or newlines and no locale dependence.
 from the input stream: `Some(byte)` for a byte or `None` for clean EOF. Proofs cover
 every sequence of such responses. At runtime the call waits for input, and a host
 read failure terminates execution with a diagnostic. Native correspondence relies
-on `E-INPUT` for packages that call `read_byte` (ch. 00 §4.2).
+on `E-INPUT` for packages that call `read_byte` (ch. 00 §4.2). [0.2] Unlike the host
+operations, `read_byte` waits in the C library, not in the task runtime: in a program
+with `thread`, a task waiting for input holds its worker thread, so the worker's other
+tasks, and the connections a listener accepted on that worker, wait with it. A service
+should not keep a task waiting in `read_byte`; a stop request can come from a control
+socket or `os_signal_wait` (§6.4).
 
 #### Native host I/O implementation
 
@@ -662,18 +669,22 @@ error codes. Inputs denoted `bytes` are shared `&[u8]` borrows and outputs are
 | Operation | Result on success |
 | --- | --- |
 | `os_arg(i, out)` | Byte length of argument `i`, including the executable at index zero. |
-| `os_open(path, length, mode: u8)` | Positive handle. Mode 0 opens a regular file for reading, 1 creates a new 0600 file exclusively, 2 opens a directory, 3 creates or opens a 0600 regular file with an exclusive nonblocking writer lock, 4 opens an existing owner-only regular file for reading, and 5 exclusively creates a 0600 regular file for reading and writing. The final path component must be free of symlinks. |
+| `os_open(path, length, mode: u8)` | Positive handle. Mode 0 opens a regular file for reading, 1 creates a new 0600 file exclusively, 2 opens a directory, 3 creates or opens a 0600 regular file with an exclusive nonblocking writer lock, 4 opens an existing owner-only regular file for reading, and 5 exclusively creates a 0600 regular file for reading and writing. For modes 0 to 5 the final path component must be free of symlinks. [0.2] Mode 6 opens an existing regular file for reading and mode 7 an existing directory, with no symlink in any component: the path must be absolute and canonical (`/` or `/c1/…/ck` with no empty, `.` or `..` component and no trailing slash, else `-EINVAL`), and a symlink anywhere is `-ELOOP` (D-206). Mode 6 refuses any other file type, a FIFO included, with `-EINVAL`, without blocking. |
 | `os_read_at(handle, out, start, n, position)` | Read from a regular file at an explicit byte offset without changing its sequential position. All offsets and counts are checked. |
 | `os_read(handle, out, start, n)`, `os_write(handle, bytes, start, n)` | Transferred count. Reads can return zero for EOF. The caller handles short transfers. |
 | `os_sync(handle)`, `os_close(handle)` | Zero after syncing a file/directory or closing a handle. Closing releases locks. |
 | `os_mkdir(path, length)`, `os_unlink(path, length)`, `os_link(src, nsrc, dst, ndst)` | Zero. Directories are created with mode 0700. A hard link fails if its destination exists. |
 | `os_file_snapshot(file, out)` | Writes 64 bytes packing device, inode, link count, size, mtime seconds/nanoseconds and ctime seconds/nanoseconds as eight little-endian 64-bit words. Seconds use signed two’s-complement bits. Returns 64 on success. Failure preserves the buffer. |
 | `os_dir_next(dir, out)` | Name length, excluding dot and dot-dot. Zero at end of directory. |
+| [0.2] `os_file_stat(handle, out)` | Writes 64 bytes for a file, directory or lock handle: `st_mode` (file type and the twelve permission bits), owner uid, owner gid, the process's effective uid and gid at the call, device, inode and link count, as eight little-endian 64-bit words. Device, inode and link count are encoded as in `os_file_snapshot`, so the two compare. Returns 64. A buffer shorter than 64 bytes is `-ENOBUFS`, a socket handle `-EBADF`, and failure writes nothing (D-206). |
+| [0.2] `os_path_stat(path, n, out)` | The same 64 bytes for the object `path[0..n]` names, without opening it: the path must be canonical and absolute (as for `os_open` modes 6 and 7) and no component may be a symbolic link, the last included (`-ELOOP`). A socket, a FIFO or a directory is described like a file. Returns 64. A buffer shorter than 64 bytes is `-ENOBUFS`, any other path `-EINVAL`, and failure writes nothing (D-214). |
+| [0.2] `os_harden_process()` | Zero after the process's core-dump limit (`RLIMIT_CORE`, soft and hard) is 0 and the process is not dumpable (`PR_SET_DUMPABLE` 0), both read back from the kernel. Linux only: on other hosts it changes nothing and returns `-ENOTSUP`. A negative result means the process may not be protected; the caller decides whether to continue (D-206). |
+| [0.2] `os_signal_wait(timeout_ms)` | The number of the next stop signal the process received: 2 (SIGINT), 3 (SIGQUIT) or 15 (SIGTERM), each signal reported once, to one waiter, in arrival order. Waits at most `timeout_ms` (at most 2,147,483,647; larger is `-EINVAL`) and returns `-ETIMEDOUT` when it passes; 0 does not wait. In a task it suspends only the task, and cancellation ends it (`-ECANCELED`). The first call installs a handler for the three signals, which stays for the life of the process: before it these signals keep their action, after it they no longer end the process. A program that relies on them to stop therefore makes this call early, before it reports that it is ready, and keeps a task waiting. Windows: `-ENOTSUP` (D-215). |
 | `os_random(out, n)`, `os_sleep_ms(ms: u32)` | Zero after filling the requested prefix from the OS random source or sleeping. |
 | `os_steady_ms()`, `os_unix_seconds()` | Monotonic milliseconds or wall-clock Unix seconds. |
 | `os_connect(host, n, port: u16, timeout_ms: u32)` | Connected TCP handle. The timeout bounds address connection attempts after resolution, and individual socket read/write waits. |
 | `os_tls_connect(handle, host, n, alpn, alpn_len)` | Zero after upgrading the existing socket to TLS 1.3 and confirming the exact ALPN. The connection timeout bounds the whole TLS handshake. A failed upgrade closes the socket. |
-| `os_tls_verified(handle, host, n, alpn, alpn_len)` | TLS 1.3 with the OpenSSL trust store (below) and DNS name or IP address verification. When the server selects ALPN it must match the requested protocol. Failure closes the socket. |
+| `os_tls_verified(handle, host, n, alpn, alpn_len)` | TLS 1.3 with the OpenSSL trust store (below) and DNS name or IP address verification. A DNS name matches only a `dNSName` of the leaf's subjectAltName, never its subject CN, and a wildcard only as the whole left-most label (D-209). When the server selects ALPN it must match the requested protocol. Failure closes the socket. |
 | `os_tls_peer_der(handle, out)` | Encoded byte length of the TLS peer's X.509 leaf. This TLS mode uses application-layer identity authentication. Callers must bind the DER leaf to a trusted application peer before accepting application messages. |
 
 Native crypto provides X25519, ML-KEM-768 seed expansion and decapsulation,
@@ -710,21 +721,22 @@ names, so no provider module or engine is loaded and no configured TLS policy ap
 the algorithms are those of the default provider built into the linked archive, and
 the TLS settings are those of the runtime (D-159).
 
-**The trust store of `os_tls_verified`** is OpenSSL's default certificate store, read
-when the operation runs: the certificates in the file the `SSL_CERT_FILE` environment
-variable names, else in `cert.pem` in the directory compiled into the linked
-`libcrypto` (`/opt/homebrew/etc/openssl@3` for Homebrew's OpenSSL), together with the
-hashed certificate directories `SSL_CERT_DIR` names (separated by colons), else `certs`
-in that directory. A set-user-ID or set-group-ID process ignores the two variables and
-reads the compiled-in locations. The operation trusts no other source: not the macOS
-keychain, and no certificate bundled with the toolchain or the program. The store is an input of the
-running program, as its peer and the clock are. It is not part of a build or of a plan
-digest, and whoever runs the program chooses it (ch. 05 §2.3, D-160).
+**The trust store of `os_tls_verified`** is one fixed file, read when the operation runs:
+`cert.pem` in the directory compiled into the linked `libcrypto`
+(`/opt/homebrew/etc/openssl@3` for Homebrew's OpenSSL). The `SSL_CERT_FILE` and
+`SSL_CERT_DIR` environment variables are not consulted, so the environment cannot change
+what the operation trusts; a missing or unreadable file trusts nothing (D-211, which
+replaces the environment-chosen store of D-160 on these hosts). The operation trusts no
+other source: not the macOS keychain, and no certificate bundled with the toolchain or the
+program. The file's contents are an input of the running program, as its peer and the
+clock are, and not part of a build or of a plan digest (ch. 05 §2.3). A program that
+trusts a private authority names it to `os_tls_client`.
 
-On Windows, an explicit `SSL_CERT_FILE` or `SSL_CERT_DIR` selects only
+On Windows (not yet changed by D-211), an explicit `SSL_CERT_FILE` or `SSL_CERT_DIR` selects only
 the supplied PEM locations. The special `SSL_CERT_FILE` value
 `org.openssl.winstore:` selects Windows ROOT through OpenSSL instead.
-An explicit nonempty `ca_pem` always takes precedence.
+[0.2] `os_tls_client` never reads this store: it trusts exactly its `ca_pem`, which must
+be non-empty (§8.11, D-208).
 
 A caller can give an ordinary function a fresh
 zeroed mutable byte slice with `&mut scratch_bytes(CAPACITY)`. The caller
@@ -769,7 +781,16 @@ that byte as status. Its effect set MUST be within the manifest's capabilities.
   An executable `while` loop accepts one argument-free `#[unroll]` immediately before
   `while`. The hint requests unrolling during release code generation and can be useful
   when the trip count is fixed after inlining. The loop retains its ordinary evaluation
-  order, invariants and termination obligations. Every other attribute is an error.
+  order, invariants and termination obligations. [0.2] An exec function definition accepts
+  `#[clear_registers]` (no arguments, not together with `#[inline(always)]`, recursive
+  functions included): its native code is never inlined and makes no tail calls, and each return clears the
+  caller-saved general and vector registers that do not carry the result, so a value it or
+  its callees computed does not stay in a register for the caller to spill (D-212). Like
+  `#[inline(always)]` it belongs on the implementation. Values, proof obligations and the
+  public signature are unchanged; the attribute is recorded in Core, and so in the Core
+  digest, and a native build for a target or C compiler that cannot honour it stops with
+  an error instead of dropping it (ch. 05 §11.6). It does not clear memory or the stack,
+  and a 0.1 package refuses it. Every other attribute is an error.
 - An exec function has ordered `requires` and `ensures` clauses, at most one `uses` and at
   most one `decreases`. `result` is an error where the function returns `()`.
 - The toolchain links local path source libraries as flat modules. A certified release
@@ -1168,19 +1189,19 @@ The effects of §5.1 marked future become available, except `ffi` and `hw`:
 | `net` | TCP and TLS |
 | `time` | clocks, sleeps and deadlines |
 | `rand` | the OS entropy source |
-| `env` | process arguments and environment variables |
+| `env` | process arguments and environment variables; [0.2] process attributes and stop signals |
 | `thread` | tasks, locks, atomics |
 
 `print_bytes(b: &[u8])` and `eprint_bytes(b: &[u8])` append `b` to standard output and
 standard error, respectively. The host operations of §6.4 keep their signatures and
 meanings, are charged to these effects, and gain the contracts of `std::intrinsics`
-(D-181). The interpreter refuses `fs` and `net` (D-197). The table below assigns each
+(D-181). The interpreter refuses `fs` and `net` (D-197), `os_harden_process` (D-206) and `os_signal_wait` (D-215). The table below assigns each
 operation, existing and new, to its effect:
 
 | Effect | Operations |
 | --- | --- |
-| `env` | `os_arg`, `os_env_get(name: &[u8], out: &mut [u8]) -> i64` (the value's full length, with `min(result, out.len())` bytes written; `-ENOENT` when unset) |
-| `fs` | `os_open`, `os_read_at`, `os_read`, `os_write`, `os_sync`, `os_close`, `os_mkdir`, `os_unlink`, `os_link`, `os_file_snapshot`, `os_dir_next`, `os_tempfile` |
+| `env` | `os_arg`, `os_env_get(name: &[u8], out: &mut [u8]) -> i64` (the value's full length, with `min(result, out.len())` bytes written; `-ENOENT` when unset), `os_harden_process() -> i64` (§6.4, D-206), `os_signal_wait(timeout_ms: u32) -> i64` (§6.4, D-215) |
+| `fs` | `os_open`, `os_read_at`, `os_read`, `os_write`, `os_sync`, `os_close`, `os_mkdir`, `os_unlink`, `os_link`, `os_file_snapshot`, `os_dir_next`, `os_tempfile`, `os_file_stat(h: i64, out: &mut [u8]) -> i64` (§6.4, D-206), `os_path_stat(path: &[u8], n: usize, out: &mut [u8]) -> i64` (§6.4, D-214) |
 | `time` | `os_steady_ms`, `os_unix_seconds`, `os_unix_ms() -> i64`, `os_sleep_ms`, `os_sleep_until(deadline_ms: u64) -> i64` |
 | `rand` | `os_random` |
 | `net` | `os_connect`, `os_tls_connect`, `os_tls_verified`, `os_tls_peer_der`, and the operations below |
@@ -1212,9 +1233,12 @@ suspends only the calling task.
 | `os_send(handle, bytes: &[u8], start: usize, n: usize, deadline_ms: u64)` | Bytes sent from `bytes[start..start+n]`, ≥ 1 |
 | `os_shutdown(handle, how: u8)` | 0; `how` 0 read, 1 write, 2 both |
 | `os_net_close(handle)` | 0. The handle is invalid afterwards |
-| `os_tls_client(handle, host: &[u8], n: usize, ca_pem: &[u8], cert_pem: &[u8], key_pem: &[u8], alpn: &[u8], deadline_ms: u64)` | 0 after a TLS 1.3 handshake that verifies the peer's chain against `ca_pem` (the default store of §6.4 when empty) and its DNS name or IP address, presenting the client certificate chain and key when `cert_pem` is non-empty, and offering the ALPN wire-format list `alpn`. Failure closes the socket |
+| `os_tcp_nodelay(handle, on: u8)` | 0 after `TCP_NODELAY` is set (`on` 1) or cleared (`on` 0) on a connected stream, plain or TLS. Streams start with it cleared. `on` above 1 is `-EINVAL`; a listener or file handle is `-EBADF` (D-213) |
+| `os_unix_connect(path: &[u8], n: usize, timeout_ms: u32)` | Stream handle connected to the Unix stream socket at `path[0..n]`, a canonical absolute path with no symbolic link in any component, the last included (`-ELOOP`), that fits `sun_path` (`-ENAMETOOLONG`). The last component must be a socket (`-ENOTSOCK`). The path is checked again after connecting, and a different object there closes the connection (`-ESTALE`). The handle takes `os_send`, `os_recv`, `os_shutdown`, the TLS upgrades and `os_net_close`; it has no port and no TCP options. Windows: `-ENOTSUP` (D-214) |
+| `os_tls_client(handle, host: &[u8], n: usize, ca_pem: &[u8], cert_pem: &[u8], key_pem: &[u8], alpn: &[u8], deadline_ms: u64)` | 0 after a TLS 1.3 handshake that verifies the peer's chain against exactly the certificates of `ca_pem` and its DNS name or IP address (by the name rule of `os_tls_verified`, D-209), presenting the client certificate chain and key when `cert_pem` is non-empty, and offering the ALPN wire-format list `alpn`. An empty `ca_pem` is `-EINVAL`: it never selects the default store of §6.4 (D-208). Failure closes the socket |
 | `os_tls_alpn(handle, out: &mut [u8])` | Length of the selected ALPN protocol, 0 for none |
-| `os_tls_server(handle, ca_pem: &[u8], cert_pem: &[u8], key_pem: &[u8], alpn: &[u8], deadline_ms: u64)` | 0 after a TLS 1.3 server handshake on a connected stream. A leaf-first PEM chain and matching unencrypted key are required. Nonempty roots require a client certificate that chains to those roots. A nonempty ALPN list requires a match in server preference order. A failed upgrade closes the stream |
+| `os_tls_server(handle, ca_pem: &[u8], cert_pem: &[u8], key_pem: &[u8], alpn: &[u8], deadline_ms: u64)` | 0 after a TLS 1.3 server handshake on a connected stream. A leaf-first PEM chain and matching unencrypted key are required. The client must present a certificate that chains to `ca_pem`, which must be non-empty: an empty `ca_pem` is `-EINVAL`, so an empty CA file cannot turn client authentication off (D-210). A nonempty ALPN list requires a match in server preference order. A failed upgrade closes the stream |
+| `os_tls_server_no_client_auth(handle, cert_pem: &[u8], key_pem: &[u8], alpn: &[u8], deadline_ms: u64)` | As `os_tls_server`, but no client certificate is requested (server authentication only, D-210) |
 
 The `std::net` module provides a linear `TcpStream` with a private descriptor.
 `connect(host: &[u8], port: u16, timeout_ms: u32)` returns `Result<TcpStream, i64>`.

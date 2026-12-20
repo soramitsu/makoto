@@ -1,0 +1,1673 @@
+use url::Url;
+use deadline::NEVER;
+use deadline::after;
+use deadline::connect_timeout;
+use deadline::earliest;
+use h1_response::parse_response_head;
+use h1_framing::response_body;
+use h1_framing::keep_alive;
+use h1_framing::BODY_NONE;
+use h1_framing::BODY_LENGTH;
+use h1_framing::BODY_CHUNKED;
+use h1_framing::E_BODY_TOO_LARGE;
+use h1_chunked::chunked_decode;
+use h1_chunked::chunked_start;
+use h1_head::E_HEAD_TOO_LARGE;
+use h1_head::E_LINE_TOO_LONG;
+use h1_head::E_TOO_MANY_FIELDS;
+use h1_fields::find_field;
+use rq_error::P_NONE;
+use rq_error::P_CONNECT;
+use rq_error::P_TLS;
+use rq_error::P_WRITE;
+use rq_error::P_HEAD;
+use rq_error::P_BODY;
+use rq_error::E_CLOSED;
+use rq_error::E_INTERIM;
+use rq_error::E_TOO_MANY_REDIRECTS;
+use rq_error::E_LOCATION;
+use rq_error::E_SCHEME;
+use rq_error::E_CONFIG;
+use rq_error::host_failure;
+use rq_error::codec_failure;
+use rq_bytes::copy_of;
+use rq_bytes::put;
+use rq_bytes::zeroed;
+use rq_tls::usable;
+use rq_tls::E_NAME_MISMATCH;
+use rq_tls::E_BAD_NAME;
+use tls_names::host_kind;
+use tls_names::HOST_INVALID;
+use socket::NetError;
+use socket::tls_client_handle;
+use rq_request::write_head;
+use rq_request::method_ok;
+use rq_request::field;
+use rq_redirect::action;
+use rq_redirect::cross_host;
+use rq_redirect::filter;
+use rq_redirect::resolve;
+use rq_redirect::TO_GET;
+use rq_redirect::NO_BODY;
+use rq_response::header_value;
+
+const ROUNDS: u64 = 18446744073709551615;
+/// Bodies up to this size go out in the same write as the head.
+const INLINE_BODY: usize = 65536;
+/// Larger bodies are written in pieces of this size, with a check for an
+/// early response before each piece.
+const PIECE: usize = 65536;
+/// The first size of the receive buffer; it doubles up to `max_head`.
+const RX_INITIAL: usize = 16384;
+/// The window in which chunked bodies are decoded.
+const CHUNK_BUF: usize = 16384;
+/// Limits of the chunked coding: a size line with extensions, and trailers
+/// (hyper: 16 KiB of extensions, 16 KiB of trailers, decode.rs).
+const CHUNK_LINE: u32 = 16448;
+const CHUNK_TRAILER: u32 = 16384;
+/// Interim (1xx) responses read before the final one.
+const MAX_INTERIM: u32 = 8;
+/// `-ETIMEDOUT` on Darwin and on Linux: a read that may not wait found
+/// nothing pending.
+const ETIMEDOUT_DARWIN: i64 = -60;
+const ETIMEDOUT_LINUX: i64 = -110;
+const EPIPE: i64 = -32;
+const EBADF: i64 = -9;
+const EINVAL: i64 = -22;
+/// ALPN wire list offering `http/1.1`.
+const ALPN_HTTP11: [u8; 9] = [8, 104, 116, 116, 112, 47, 49, 46, 49];
+/// The largest peer certificate read for the name check (DER bytes).
+
+/// Pool counters (see `count_locked`).
+const C_OPENED: u8 = 1;
+const C_REUSED: u8 = 2;
+const C_STALE: u8 = 3;
+const C_RETRIED: u8 = 4;
+const C_RETURNED: u8 = 5;
+const C_CLOSED: u8 = 6;
+
+// ---------------------------------------------------------------------------
+// Time
+
+fn steady_now() -> u64
+    uses time
+{
+    let now: i64 = os_steady_ms();
+    if now < 0 {
+        return 0;
+    }
+    now as u64
+}
+
+/// Whether `deadline` has passed. `NEVER` never passes.
+fn passed(deadline: u64) -> bool
+    uses time
+{
+    if deadline == NEVER {
+        return false;
+    }
+    steady_now() >= deadline
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+
+fn invalid(status: i64) -> RqError
+    ensures result.kind == Kind::Invalid && result.status == status && result.phase == P_NONE
+{
+    RqError { kind: Kind::Invalid, phase: P_NONE, status: status, sent: false }
+}
+
+fn no_memory(phase: u8, sent: bool) -> RqError
+    ensures result.kind == Kind::NoMemory
+{
+    RqError { kind: Kind::NoMemory, phase: phase, status: -12, sent: sent }
+}
+
+/// A refusal by the http1 codec: a limit or a protocol violation.
+fn codec(phase: u8, status: i64, sent: bool) -> RqError {
+    if status == E_BODY_TOO_LARGE || status == E_HEAD_TOO_LARGE || status == E_TOO_MANY_FIELDS
+        || status == E_LINE_TOO_LONG {
+        return codec_failure(Kind::Limit, phase, status, sent);
+    }
+    codec_failure(Kind::Protocol, phase, status, sent)
+}
+
+// ---------------------------------------------------------------------------
+// Connections
+
+#[derive(Copy)]
+struct ConnInfo {
+    handle: i64,
+    tls: bool,
+    reused: bool,
+}
+
+/// An open connection owned by one exchange. Linear: it is closed or handed
+/// back to the pool on every path.
+#[linear]
+struct Conn {
+    info: ConnInfo,
+}
+
+fn conn_info(c: &Conn) -> ConnInfo {
+    c.info
+}
+
+fn conn_close(c: Conn) -> i64
+    uses net
+{
+    let Conn { info } = c;
+    if info.handle <= 0 {
+        return EBADF;
+    }
+    os_net_close(info.handle)
+}
+
+/// Give up the linear wrapper; the caller owns the raw handle (the pool).
+fn conn_release(c: Conn) -> ConnInfo {
+    let Conn { info } = c;
+    info
+}
+
+/// Receive into `out[start..start + n)`, waiting at most until `deadline`,
+/// which is never later than the exchange deadline `limit`.
+fn io_recv(c: &Conn, out: &mut [u8], start: usize, n: usize, limit: u64, deadline: u64) -> i64
+    uses net
+    requires deadline <= limit
+    ensures out.len() == old(out).len()
+    ensures (-4095 <= result && result <= -1) || (0 <= result && result <= n)
+{
+    let h: i64 = c.info.handle;
+    if h <= 0 {
+        return EBADF;
+    }
+    if n == 0 || start > out.len() || n > out.len() - start {
+        return EINVAL;
+    }
+    os_recv(h, &mut out, start, n, deadline)
+}
+
+/// Send from `bytes[start..start + n)`, waiting at most until `deadline`,
+/// which is never later than the exchange deadline `limit`.
+fn io_send(c: &Conn, bytes: &[u8], start: usize, n: usize, limit: u64, deadline: u64) -> i64
+    uses net
+    requires deadline <= limit
+    ensures (-4095 <= result && result <= -1) || (0 <= result && result <= n)
+{
+    let h: i64 = c.info.handle;
+    if h <= 0 {
+        return EBADF;
+    }
+    if n == 0 || start > bytes.len() || n > bytes.len() - start {
+        return EINVAL;
+    }
+    os_send(h, &bytes, start, n, deadline)
+}
+
+/// A probe read found nothing pending (the read may not wait).
+fn idle_status(r: i64) -> bool {
+    r == ETIMEDOUT_DARWIN || r == ETIMEDOUT_LINUX
+}
+
+/// Give up the wrapper of a handle that tokio's `tls_client_handle` refused:
+/// that call owns the handle and has already closed it on every `Err`
+/// (tokio NOTES "tls_client_handle", ownership), so it must be neither closed
+/// again nor pooled. Consuming the linear `Conn` here, and nowhere else on
+/// that path, is what makes the checker refuse any later `conn_close` or
+/// `finish` of it.
+fn conn_closed_by_upgrade(c: Conn) {
+    let Conn { info } = c;
+}
+
+/// A refusal of `tls_client_handle` as this library's error. `HOST` with
+/// status 0 is tokio's name check after the handshake (no `dNSName` matches
+/// under webpki's rules: CN-only, partial wildcard, malformed or duplicate
+/// SAN); `INVALID` is an argument tokio refused before any TLS host call
+/// (`exchange` and `client` refuse those first, so it is not expected).
+fn upgrade_error(e: NetError) -> RqError
+    ensures result.phase == P_TLS && !result.sent
+    ensures e.kind == socket::TIMEOUT ==> result.kind == Kind::Timeout
+    ensures e.kind == socket::HOST && e.status == 0 ==> result.kind == Kind::Tls && result.status == E_NAME_MISMATCH
+    ensures e.kind == socket::INVALID ==> result.kind == Kind::Invalid
+{
+    if e.kind == socket::INVALID {
+        return codec_failure(Kind::Invalid, P_TLS, e.status, false);
+    }
+    if e.kind == socket::HOST && e.status == 0 {
+        return codec_failure(Kind::Tls, P_TLS, E_NAME_MISMATCH, false);
+    }
+    host_failure(P_TLS, e.status, e.kind == socket::TIMEOUT, true, false)
+}
+
+/// Open a TCP connection to `host:port`, upgraded to TLS 1.3 when `is_tls`,
+/// both bounded by `deadline` (never later than `limit`). The upgrade is
+/// tokio's `tls_client_handle`, the body of tokio's own TLS client: it
+/// refuses empty roots before any TLS host call (so the host never falls
+/// back to its default store), refuses a host that is not an IP literal or a
+/// webpki DNS name, and after the handshake to a DNS name requires a matching
+/// `dNSName` (`tls_names::leaf_dns_verdict`). ALPN offers `http/1.1` and is
+/// not required, as with hyper.
+fn connect(host: &[u8], port: u16, is_tls: bool, tls: &TlsConfig, limit: u64, deadline: u64) -> Result<Conn, RqError>
+    uses net, time
+    requires deadline <= limit
+    ensures match result { Ok(c) => c.info.tls == is_tls && !c.info.reused, Err(_) => true }
+    ensures is_tls && is_ok(result) ==> tls.roots.len() > 0
+    ensures is_tls && is_ok(result) ==> 1 <= host.len() && host.len() <= 253
+{
+    if host.len() == 0 || port == 0 {
+        return Err(invalid(rq_error::E_URL));
+    }
+    let now: u64 = steady_now();
+    let timeout: u32 = connect_timeout(deadline, now);
+    if timeout == 0 {
+        return Err(codec_failure(Kind::Timeout, P_CONNECT, 0, false));
+    }
+    let h: i64 = os_connect(&host, host.len(), port, timeout);
+    if h < 0 {
+        let late: bool = passed(deadline);
+        return Err(host_failure(P_CONNECT, h, late, false, false));
+    }
+    if !is_tls {
+        return Ok(Conn { info: ConnInfo { handle: h, tls: false, reused: false } });
+    }
+    // Owned until the upgrade answers: turned into the TLS connection on
+    // `Ok`, given up without a close on `Err` (tokio closed the handle).
+    let c: Conn = Conn { info: ConnInfo { handle: h, tls: false, reused: false } };
+    let alpn: [u8; 9] = ALPN_HTTP11;
+    let up: Result<i64, NetError> = tls_client_handle(h, &host, &tls.roots, &tls.cert_chain, &tls.key, &alpn, false, deadline);
+    let t: i64 = match up {
+        Ok(t) => t,
+        Err(e) => {
+            conn_closed_by_upgrade(c);
+            return Err(upgrade_error(e));
+        }
+    };
+    let old_info: ConnInfo = conn_release(c);
+    Ok(Conn { info: ConnInfo { handle: t, tls: true, reused: false } })
+}
+
+// ---------------------------------------------------------------------------
+// The pool
+
+#[derive(Copy)]
+struct Taken {
+    handle: i64,
+    since: u64,
+}
+
+#[derive(Copy)]
+struct Placed {
+    stored: bool,
+    evict: i64,
+}
+
+fn inc(x: u64) -> u64 {
+    if x == 18446744073709551615 {
+        return x;
+    }
+    x + 1
+}
+
+/// Slot `slot`'s origin equals `key`.
+fn key_matches(keys: &[u8], slot: usize, len: usize, key: &[u8]) -> bool {
+    if len != key.len() || len > KEY_WIDTH || slot > 4096 {
+        return false;
+    }
+    let at: usize = slot * KEY_WIDTH;
+    if at > keys.len() || len > keys.len() - at {
+        return false;
+    }
+    let mut k: usize = 0;
+    while k < len
+        invariant k <= len && len == key.len() && at <= keys.len() && len <= keys.len() - at
+        decreases len - k
+    {
+        if keys[at + k] != key[k] {
+            return false;
+        }
+        k = k + 1;
+    }
+    true
+}
+
+/// Write `key` as slot `slot`'s origin.
+fn write_key(keys: &mut [u8], slot: usize, key: &[u8]) -> bool {
+    if key.len() > KEY_WIDTH || slot > 4096 {
+        return false;
+    }
+    let at: usize = slot * KEY_WIDTH;
+    let len: usize = key.len();
+    if at > keys.len() || len > keys.len() - at {
+        return false;
+    }
+    let mut k: usize = 0;
+    while k < len
+        invariant k <= len && len == key.len() && at <= keys.len() && len <= keys.len() - at
+        invariant keys.len() == old(keys).len()
+        decreases len - k
+    {
+        keys[at + k] = key[k];
+        k = k + 1;
+    }
+    true
+}
+
+/// Take the most recently returned idle connection of `key`'s origin.
+fn take_locked(s: &mut PoolState, key: Vec<u8>) -> Taken {
+    let n: usize = s.handles.len();
+    let mut best: usize = n;
+    let mut best_since: u64 = 0;
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n
+        decreases n - i
+    {
+        if i < s.handles.len() && i < s.since.len() && i < s.key_lens.len() {
+            let h: i64 = s.handles[i];
+            let at: u64 = s.since[i];
+            if h > 0 && key_matches(&s.keys, i, s.key_lens[i], &key) {
+                if best == n || at >= best_since {
+                    best = i;
+                    best_since = at;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    if best < n && best < s.handles.len() {
+        let h: i64 = s.handles[best];
+        s.handles[best] = 0;
+        return Taken { handle: h, since: best_since };
+    }
+    Taken { handle: 0, since: 0 }
+}
+
+/// Keep `handle` as an idle connection of `key`'s origin, unless the origin
+/// already has `per_origin` idle connections. When every slot is taken the
+/// oldest idle connection is evicted (its handle is returned for closing).
+fn put_locked(s: &mut PoolState, key: Vec<u8>, handle: i64, now: u64, per_origin: u32) -> Placed {
+    if s.shut || handle <= 0 || key.len() == 0 || key.len() > KEY_WIDTH {
+        return Placed { stored: false, evict: 0 };
+    }
+    let n: usize = s.handles.len();
+    let mut same: u64 = 0;
+    let mut empty: usize = n;
+    let mut oldest: usize = n;
+    let mut oldest_since: u64 = 0;
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && same <= i as u64
+        decreases n - i
+    {
+        if i < s.handles.len() && i < s.since.len() && i < s.key_lens.len() {
+            let h: i64 = s.handles[i];
+            if h <= 0 {
+                if empty == n {
+                    empty = i;
+                }
+            } else {
+                if key_matches(&s.keys, i, s.key_lens[i], &key) {
+                    same = same + 1;
+                }
+                let at: u64 = s.since[i];
+                if oldest == n || at < oldest_since {
+                    oldest = i;
+                    oldest_since = at;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    if same >= per_origin as u64 {
+        return Placed { stored: false, evict: 0 };
+    }
+    let slot: usize = if empty < n { empty } else { oldest };
+    if slot >= s.handles.len() || slot >= s.since.len() || slot >= s.key_lens.len() {
+        return Placed { stored: false, evict: 0 };
+    }
+    let written: bool = write_key(&mut s.keys, slot, &key);
+    if !written {
+        return Placed { stored: false, evict: 0 };
+    }
+    let evict: i64 = if empty < n { 0 } else { s.handles[slot] };
+    s.handles[slot] = handle;
+    s.since[slot] = now;
+    s.key_lens[slot] = key.len();
+    Placed { stored: true, evict: evict }
+}
+
+/// Take any idle connection (for `close_idle`).
+fn drain_locked(s: &mut PoolState) -> i64 {
+    let n: usize = s.handles.len();
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n
+        decreases n - i
+    {
+        if i < s.handles.len() {
+            let h: i64 = s.handles[i];
+            if h > 0 {
+                s.handles[i] = 0;
+                return h;
+            }
+        }
+        i = i + 1;
+    }
+    0
+}
+
+fn count_locked(s: &mut PoolState, which: u8) -> u64 {
+    if which == C_OPENED {
+        s.stats.opened = inc(s.stats.opened);
+        return s.stats.opened;
+    }
+    if which == C_REUSED {
+        s.stats.reused = inc(s.stats.reused);
+        return s.stats.reused;
+    }
+    if which == C_STALE {
+        s.stats.stale = inc(s.stats.stale);
+        return s.stats.stale;
+    }
+    if which == C_RETRIED {
+        s.stats.retried = inc(s.stats.retried);
+        return s.stats.retried;
+    }
+    if which == C_RETURNED {
+        s.stats.returned = inc(s.stats.returned);
+        return s.stats.returned;
+    }
+    s.stats.closed = inc(s.stats.closed);
+    s.stats.closed
+}
+
+fn stats_locked(s: &mut PoolState) -> PoolStats {
+    let n: usize = s.handles.len();
+    let mut idle: u64 = 0;
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && idle <= i as u64
+        decreases n - i
+    {
+        if i < s.handles.len() {
+            if s.handles[i] > 0 {
+                idle = idle + 1;
+            }
+        }
+        i = i + 1;
+    }
+    PoolStats {
+        idle: idle,
+        opened: s.stats.opened,
+        reused: s.stats.reused,
+        stale: s.stats.stale,
+        retried: s.stats.retried,
+        returned: s.stats.returned,
+        closed: s.stats.closed,
+    }
+}
+
+fn take_cell(pool: &Shared<Mutex<PoolState>>, key: Vec<u8>) -> Taken
+    uses thread
+{
+    let t: Taken = pool.with_lock(move |s: &mut PoolState| take_locked(&mut s, key));
+    t
+}
+
+fn put_cell(pool: &Shared<Mutex<PoolState>>, key: Vec<u8>, handle: i64, now: u64, per_origin: u32) -> Placed
+    uses thread
+{
+    let p: Placed = pool.with_lock(move |s: &mut PoolState| put_locked(&mut s, key, handle, now, per_origin));
+    p
+}
+
+fn count_cell(pool: &Shared<Mutex<PoolState>>, which: u8)
+    uses thread
+{
+    let n: u64 = pool.with_lock(move |s: &mut PoolState| count_locked(&mut s, which));
+}
+
+fn stats_cell(pool: &Shared<Mutex<PoolState>>) -> PoolStats
+    uses thread
+{
+    let st: PoolStats = pool.with_lock(|s: &mut PoolState| stats_locked(&mut s));
+    st
+}
+
+fn drain_cell(pool: &Shared<Mutex<PoolState>>) -> u64
+    uses net, thread
+{
+    let mut closed: u64 = 0;
+    let mut rounds: u32 = 0;
+    while rounds <= MAX_POOL_SLOTS
+        invariant closed <= rounds as u64
+        decreases MAX_POOL_SLOTS + 1 - rounds
+    {
+        let h: i64 = pool.with_lock(|s: &mut PoolState| drain_locked(&mut s));
+        if h <= 0 {
+            return closed;
+        }
+        let r: i64 = os_net_close(h);
+        closed = closed + 1;
+        rounds = rounds + 1;
+    }
+    closed
+}
+
+/// After an exchange: keep the connection for `origin` when `reusable`,
+/// otherwise close it.
+fn finish(c: Conn, pool: &Shared<Mutex<PoolState>>, origin: &[u8], cfg: ClientConfig, reusable: bool)
+    uses alloc, net, time, thread
+{
+    if !reusable || cfg.max_idle_per_origin == 0 {
+        let x: i64 = conn_close(c);
+        count_cell(&pool, C_CLOSED);
+        return;
+    }
+    let key: Vec<u8> = copy_of(&origin);
+    if key.len() != origin.len() {
+        let x: i64 = conn_close(c);
+        count_cell(&pool, C_CLOSED);
+        return;
+    }
+    let info: ConnInfo = conn_release(c);
+    let now: u64 = steady_now();
+    let placed: Placed = put_cell(&pool, key, info.handle, now, cfg.max_idle_per_origin);
+    if !placed.stored {
+        if info.handle > 0 {
+            let x: i64 = os_net_close(info.handle);
+        }
+        count_cell(&pool, C_CLOSED);
+        return;
+    }
+    if placed.evict > 0 {
+        let y: i64 = os_net_close(placed.evict);
+    }
+    count_cell(&pool, C_RETURNED);
+}
+
+/// An idle connection of `origin` that passes the probe, or a new one.
+fn obtain(cfg: ClientConfig, tls: &TlsConfig, pool: &Shared<Mutex<PoolState>>, origin: &[u8], host: &[u8], port: u16, is_tls: bool, limit: u64, fresh: bool) -> Result<Conn, RqError>
+    uses alloc, net, time, thread
+{
+    if !fresh {
+        let mut tries: u32 = 0;
+        while tries <= MAX_POOL_SLOTS
+            invariant tries <= MAX_POOL_SLOTS + 1
+            decreases MAX_POOL_SLOTS + 1 - tries
+        {
+            let key: Vec<u8> = copy_of(&origin);
+            if key.len() != origin.len() {
+                break;
+            }
+            let t: Taken = take_cell(&pool, key);
+            if t.handle <= 0 {
+                break;
+            }
+            let c: Conn = Conn { info: ConnInfo { handle: t.handle, tls: is_tls, reused: true } };
+            let now: u64 = steady_now();
+            let expired: bool = cfg.idle_timeout_ms > 0 && now >= t.since && now - t.since >= cfg.idle_timeout_ms;
+            if expired {
+                let x: i64 = conn_close(c);
+                count_cell(&pool, C_STALE);
+                tries = tries + 1;
+                continue;
+            }
+            let mut one: [u8; 1] = [0u8; 1];
+            let p: i64 = io_recv(&c, &mut one, 0, 1, limit, 0);
+            if idle_status(p) {
+                count_cell(&pool, C_REUSED);
+                return Ok(c);
+            }
+            let x: i64 = conn_close(c);
+            count_cell(&pool, C_STALE);
+            tries = tries + 1;
+        }
+    }
+    let now: u64 = steady_now();
+    let cd: u64 = if cfg.connect_timeout_ms == 0 { limit } else { earliest(limit, after(now, cfg.connect_timeout_ms)) };
+    let r: Result<Conn, RqError> = connect(&host, port, is_tls, &tls, limit, cd);
+    let c: Conn = match r {
+        Ok(c) => c,
+        Err(e) => {
+            return Err(e);
+        }
+    };
+    count_cell(&pool, C_OPENED);
+    Ok(c)
+}
+
+// ---------------------------------------------------------------------------
+// Writing
+
+#[derive(Copy)]
+struct Sent {
+    status: i64,
+    accepted: usize,
+}
+
+#[derive(Copy)]
+struct BodySent {
+    status: i64,
+    accepted: usize,
+    early: usize,
+    stopped: bool,
+}
+
+/// Send all of `bytes`; on failure, how many the host had accepted.
+fn send_bytes(c: &Conn, bytes: &[u8], limit: u64) -> Sent
+    uses net
+    ensures result.accepted <= bytes.len()
+    ensures result.status <= 0
+{
+    let n: usize = bytes.len();
+    let mut sent: usize = 0;
+    while sent < n
+        invariant sent <= n && n == bytes.len()
+        decreases n - sent
+    {
+        let r: i64 = io_send(&c, &bytes, sent, n - sent, limit, limit);
+        if r < 0 {
+            return Sent { status: r, accepted: sent };
+        }
+        if r == 0 {
+            return Sent { status: EPIPE, accepted: sent };
+        }
+        sent = sent + (r as usize);
+    }
+    Sent { status: 0, accepted: n }
+}
+
+/// Send a large body in pieces. Before each piece, look for an early
+/// response (a read that may not wait, into `rx`): if the server answered
+/// or closed, stop sending and report what arrived (`early` bytes).
+fn send_body(c: &Conn, body: &[u8], limit: u64, rx: &mut [u8]) -> BodySent
+    uses net
+    ensures rx.len() == old(rx).len()
+    ensures result.accepted <= body.len() && result.early <= rx.len()
+    ensures result.status <= 0
+{
+    let n: usize = body.len();
+    let mut pos: usize = 0;
+    while pos < n
+        invariant pos <= n && n == body.len() && rx.len() == old(rx).len()
+        decreases n - pos
+    {
+        let room: usize = rx.len();
+        if room > 0 {
+            let p: i64 = io_recv(&c, &mut rx, 0, room, limit, 0);
+            if p > 0 {
+                return BodySent { status: 0, accepted: pos, early: p as usize, stopped: true };
+            }
+            if p == 0 {
+                return BodySent { status: 0, accepted: pos, early: 0, stopped: true };
+            }
+            if !idle_status(p) {
+                return BodySent { status: p, accepted: pos, early: 0, stopped: true };
+            }
+        }
+        let k: usize = if n - pos < PIECE { n - pos } else { PIECE };
+        let s: Sent = send_bytes(&c, &body[pos..pos + k], limit);
+        if s.status < 0 {
+            return BodySent { status: s.status, accepted: pos + s.accepted, early: 0, stopped: true };
+        }
+        pos = pos + k;
+    }
+    BodySent { status: 0, accepted: n, early: 0, stopped: false }
+}
+
+// ---------------------------------------------------------------------------
+// Reading
+
+#[derive(Copy)]
+struct HeadRead {
+    n: usize,
+    filled: usize,
+}
+
+#[derive(Copy)]
+struct BodyRead {
+    n: usize,
+    clean: bool,
+}
+
+/// Grow `rx` with zero bytes to `target` bytes.
+fn grow(rx: &mut Vec<u8>, target: usize) -> bool
+    uses alloc
+{
+    if target <= rx.len() {
+        return true;
+    }
+    let add: usize = target - rx.len();
+    let ok: bool = vec_try_reserve(&mut rx, add);
+    if !ok {
+        return false;
+    }
+    let zeros: [u8; 4096] = [0u8; 4096];
+    let mut rounds: u64 = 0;
+    while rx.len() < target && rounds < ROUNDS
+        decreases ROUNDS - rounds
+    {
+        let left: usize = target - rx.len();
+        let k: usize = if left < 4096 { left } else { 4096 };
+        if k > vec_capacity(&rx) || rx.len() > vec_capacity(&rx) - k {
+            return false;
+        }
+        vec_extend_from_slice(&mut rx, &zeros[0..k]);
+        rounds = rounds + 1;
+    }
+    rx.len() >= target
+}
+
+/// Move `rx[from..to)` to the front.
+fn shift(rx: &mut [u8], from: usize, to: usize)
+    requires from <= to && to <= rx.len()
+    ensures rx.len() == old(rx).len()
+{
+    let n: usize = to - from;
+    let mut k: usize = 0;
+    while k < n
+        invariant k <= n && n == to - from && from <= to && to <= rx.len()
+        invariant rx.len() == old(rx).len()
+        decreases n - k
+    {
+        rx[k] = rx[from + k];
+        k = k + 1;
+    }
+}
+
+/// Copy `src[s..e)` to `dst[at..)`; returns the end.
+fn copy_span(dst: &mut [u8], at: usize, src: &[u8], s: usize, e: usize) -> usize
+    requires s <= e && e <= src.len() && at <= dst.len() && e - s <= dst.len() - at
+    ensures result == at + (e - s) && result <= dst.len()
+    ensures dst.len() == old(dst).len()
+{
+    let n: usize = e - s;
+    let mut k: usize = 0;
+    while k < n
+        invariant k <= n && n == e - s && s <= e && e <= src.len() && at <= dst.len() && n <= dst.len() - at
+        invariant dst.len() == old(dst).len()
+        decreases n - k
+    {
+        dst[at + k] = src[s + k];
+        k = k + 1;
+    }
+    at + n
+}
+
+/// Read until a final response head is in `rx` (which grows up to
+/// `max_head`), skipping interim 1xx responses.
+fn read_head(c: &Conn, rx: &mut Vec<u8>, filled0: usize, max_head: u32, max_fields: u32, head6: &mut [usize], fields: &mut [usize], limit: u64, tls: bool, sent: bool) -> Result<HeadRead, RqError>
+    uses alloc, net, time
+    ensures head6.len() == old(head6).len() && fields.len() == old(fields).len()
+{
+    let mut filled: usize = filled0;
+    if filled > rx.len() {
+        return Err(codec_failure(Kind::Protocol, P_HEAD, -15, sent));
+    }
+    let mut interim: u32 = 0;
+    let mut rounds: u64 = 0;
+    while rounds < ROUNDS
+        invariant head6.len() == old(head6).len() && fields.len() == old(fields).len()
+        decreases ROUNDS - rounds
+    {
+        rounds = rounds + 1;
+        if filled > 0 && filled <= rx.len() {
+            let n: i64 = parse_response_head(&rx[0..filled], max_head, max_head, max_fields, &mut head6, &mut fields);
+            if n < 0 {
+                return Err(codec(P_HEAD, n, sent));
+            }
+            if n > 0 && head6.len() >= 6 {
+                let k: usize = n as usize;
+                let status: usize = head6[0];
+                if status >= 100 && status <= 199 {
+                    if status == 101 || interim >= MAX_INTERIM {
+                        return Err(codec_failure(Kind::Protocol, P_HEAD, E_INTERIM, sent));
+                    }
+                    interim = interim + 1;
+                    if k > filled || filled > rx.len() {
+                        return Err(codec_failure(Kind::Protocol, P_HEAD, -15, sent));
+                    }
+                    shift(&mut rx, k, filled);
+                    filled = filled - k;
+                    continue;
+                }
+                return Ok(HeadRead { n: k, filled: filled });
+            }
+        }
+        if filled >= rx.len() {
+            let cap: usize = max_head as usize;
+            if rx.len() >= cap {
+                return Err(codec_failure(Kind::Limit, P_HEAD, E_HEAD_TOO_LARGE, sent));
+            }
+            let doubled: usize = if rx.len() > cap / 2 { cap } else { 2 * rx.len() };
+            let target: usize = if doubled < 4096 { 4096 } else { doubled };
+            let grown: bool = grow(&mut rx, target);
+            if !grown || filled >= rx.len() {
+                return Err(no_memory(P_HEAD, sent));
+            }
+        }
+        let room: usize = rx.len() - filled;
+        let r: i64 = io_recv(&c, &mut rx, filled, room, limit, limit);
+        if r < 0 {
+            let late: bool = passed(limit);
+            return Err(host_failure(P_HEAD, r, late, tls, sent));
+        }
+        if r == 0 {
+            return Err(codec_failure(Kind::Protocol, P_HEAD, E_CLOSED, sent));
+        }
+        filled = filled + (r as usize);
+    }
+    Err(codec_failure(Kind::Timeout, P_HEAD, 0, sent))
+}
+
+/// A body of exactly `length` bytes.
+fn read_length(c: &Conn, rx: &[u8], head_len: usize, filled: usize, length: u64, out: &mut [u8], limit: u64, tls: bool, sent: bool) -> Result<BodyRead, RqError>
+    uses net, time
+    ensures out.len() == old(out).len()
+{
+    if head_len > filled || filled > rx.len() {
+        return Err(codec_failure(Kind::Protocol, P_BODY, -15, sent));
+    }
+    if length > out.len() as u64 {
+        return Err(codec_failure(Kind::Limit, P_BODY, E_BODY_TOO_LARGE, sent));
+    }
+    let len: usize = length as usize;
+    let leftover: usize = filled - head_len;
+    let k: usize = if leftover < len { leftover } else { len };
+    let mut have: usize = copy_span(&mut out, 0, &rx, head_len, head_len + k);
+    while have < len
+        invariant have <= len && len <= out.len() && out.len() == old(out).len()
+        decreases len - have
+    {
+        let r: i64 = io_recv(&c, &mut out, have, len - have, limit, limit);
+        if r < 0 {
+            let late: bool = passed(limit);
+            return Err(host_failure(P_BODY, r, late, tls, sent));
+        }
+        if r == 0 {
+            return Err(codec_failure(Kind::Protocol, P_BODY, E_CLOSED, sent));
+        }
+        have = have + (r as usize);
+    }
+    Ok(BodyRead { n: len, clean: leftover <= len })
+}
+
+/// A chunked body, decoded in a window of `CHUNK_BUF` bytes and copied out.
+fn read_chunked(c: &Conn, rx: &[u8], head_len: usize, filled: usize, out: &mut [u8], limit: u64, tls: bool, sent: bool) -> Result<BodyRead, RqError>
+    uses alloc, net, time
+    ensures out.len() == old(out).len()
+{
+    if head_len > filled || filled > rx.len() {
+        return Err(codec_failure(Kind::Protocol, P_BODY, -15, sent));
+    }
+    let mut cb: Vec<u8> = zeroed(CHUNK_BUF);
+    if cb.len() != CHUNK_BUF {
+        return Err(no_memory(P_BODY, sent));
+    }
+    let mut st: [usize; 6] = [0usize; 6];
+    let started: bool = chunked_start(&mut st);
+    if !started {
+        return Err(codec_failure(Kind::Protocol, P_BODY, -15, sent));
+    }
+    let mut src: usize = head_len;
+    let mut end: usize = 0;
+    let mut body_len: usize = 0;
+    let mut rounds: u64 = 0;
+    while rounds < ROUNDS
+        invariant body_len <= out.len() && out.len() == old(out).len()
+        invariant src <= filled && filled <= rx.len() && end <= cb.len() && cb.len() == CHUNK_BUF
+        decreases ROUNDS - rounds
+    {
+        rounds = rounds + 1;
+        if end >= cb.len() {
+            return Err(codec_failure(Kind::Protocol, P_BODY, -15, sent));
+        }
+        if src < filled {
+            let room: usize = cb.len() - end;
+            let avail: usize = filled - src;
+            let k: usize = if room < avail { room } else { avail };
+            end = copy_span(&mut cb, end, &rx, src, src + k);
+            src = src + k;
+        } else {
+            let room: usize = cb.len() - end;
+            let r: i64 = io_recv(&c, &mut cb, end, room, limit, limit);
+            if r < 0 {
+                let late: bool = passed(limit);
+                return Err(host_failure(P_BODY, r, late, tls, sent));
+            }
+            if r == 0 {
+                return Err(codec_failure(Kind::Protocol, P_BODY, E_CLOSED, sent));
+            }
+            end = end + (r as usize);
+        }
+        let budget: usize = out.len() - body_len;
+        let d: i64 = chunked_decode(&mut st, &mut cb, end, budget, CHUNK_LINE, CHUNK_TRAILER);
+        if d < 0 {
+            return Err(codec(P_BODY, d, sent));
+        }
+        let w: usize = st[2];
+        let rd: usize = st[1];
+        if w > budget || w > cb.len() || rd > end || w > rd {
+            return Err(codec_failure(Kind::Protocol, P_BODY, -15, sent));
+        }
+        body_len = copy_span(&mut out, body_len, &cb, 0, w);
+        if d == 1 {
+            let clean: bool = end == rd && filled == src;
+            return Ok(BodyRead { n: body_len, clean: clean });
+        }
+        // Every byte up to `end` was consumed: restart the window.
+        st[1] = 0;
+        st[2] = 0;
+        end = 0;
+    }
+    Err(codec_failure(Kind::Timeout, P_BODY, 0, sent))
+}
+
+/// A body delimited by the end of the connection.
+fn read_close(c: &Conn, rx: &[u8], head_len: usize, filled: usize, out: &mut [u8], limit: u64, tls: bool, sent: bool) -> Result<BodyRead, RqError>
+    uses net, time
+    ensures out.len() == old(out).len()
+{
+    if head_len > filled || filled > rx.len() {
+        return Err(codec_failure(Kind::Protocol, P_BODY, -15, sent));
+    }
+    let leftover: usize = filled - head_len;
+    if leftover > out.len() {
+        return Err(codec_failure(Kind::Limit, P_BODY, E_BODY_TOO_LARGE, sent));
+    }
+    let mut have: usize = copy_span(&mut out, 0, &rx, head_len, filled);
+    let mut rounds: u64 = 0;
+    while rounds < ROUNDS
+        invariant have <= out.len() && out.len() == old(out).len()
+        decreases ROUNDS - rounds
+    {
+        rounds = rounds + 1;
+        if have == out.len() {
+            // Full: one more byte means the body is over the limit.
+            let mut one: [u8; 1] = [0u8; 1];
+            let r: i64 = io_recv(&c, &mut one, 0, 1, limit, limit);
+            if r < 0 {
+                let late: bool = passed(limit);
+                return Err(host_failure(P_BODY, r, late, tls, sent));
+            }
+            if r > 0 {
+                return Err(codec_failure(Kind::Limit, P_BODY, E_BODY_TOO_LARGE, sent));
+            }
+            return Ok(BodyRead { n: have, clean: false });
+        }
+        let room: usize = out.len() - have;
+        let r: i64 = io_recv(&c, &mut out, have, room, limit, limit);
+        if r < 0 {
+            let late: bool = passed(limit);
+            return Err(host_failure(P_BODY, r, late, tls, sent));
+        }
+        if r == 0 {
+            return Ok(BodyRead { n: have, clean: false });
+        }
+        have = have + (r as usize);
+    }
+    Err(codec_failure(Kind::Timeout, P_BODY, 0, sent))
+}
+
+fn read_body(c: &Conn, rx: &[u8], head_len: usize, filled: usize, framing: i64, length: u64, out: &mut [u8], limit: u64, tls: bool, sent: bool) -> Result<BodyRead, RqError>
+    uses alloc, net, time
+    ensures out.len() == old(out).len()
+{
+    if head_len > filled || filled > rx.len() {
+        return Err(codec_failure(Kind::Protocol, P_BODY, -15, sent));
+    }
+    if framing == BODY_NONE {
+        return Ok(BodyRead { n: 0, clean: filled == head_len });
+    }
+    if framing == BODY_LENGTH {
+        let r: Result<BodyRead, RqError> = read_length(&c, &rx, head_len, filled, length, &mut out, limit, tls, sent);
+        return r;
+    }
+    if framing == BODY_CHUNKED {
+        let r: Result<BodyRead, RqError> = read_chunked(&c, &rx, head_len, filled, &mut out, limit, tls, sent);
+        return r;
+    }
+    let r: Result<BodyRead, RqError> = read_close(&c, &rx, head_len, filled, &mut out, limit, tls, sent);
+    r
+}
+
+fn zeros_usize(n: usize) -> Option<Vec<usize>>
+    uses alloc
+{
+    let mut v: Vec<usize> = vec_new();
+    let ok: bool = vec_try_reserve(&mut v, n);
+    if !ok {
+        return None;
+    }
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n
+        decreases n - i
+    {
+        if v.len() >= vec_capacity(&v) {
+            return None;
+        }
+        vec_push(&mut v, 0);
+        i = i + 1;
+    }
+    Some(v)
+}
+
+fn zeros_i64(n: usize) -> Option<Vec<i64>>
+    uses alloc
+{
+    let mut v: Vec<i64> = vec_new();
+    let ok: bool = vec_try_reserve(&mut v, n);
+    if !ok {
+        return None;
+    }
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n
+        decreases n - i
+    {
+        if v.len() >= vec_capacity(&v) {
+            return None;
+        }
+        vec_push(&mut v, 0);
+        i = i + 1;
+    }
+    Some(v)
+}
+
+fn zeros_u64(n: usize) -> Option<Vec<u64>>
+    uses alloc
+{
+    let mut v: Vec<u64> = vec_new();
+    let ok: bool = vec_try_reserve(&mut v, n);
+    if !ok {
+        return None;
+    }
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n
+        decreases n - i
+    {
+        if v.len() >= vec_capacity(&v) {
+            return None;
+        }
+        vec_push(&mut v, 0);
+        i = i + 1;
+    }
+    Some(v)
+}
+
+fn same_bytes(m: &[u8], lit: &[u8]) -> bool {
+    if m.len() != lit.len() {
+        return false;
+    }
+    let n: usize = m.len();
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n == m.len() && n == lit.len()
+        decreases n - i
+    {
+        if m[i] != lit[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn is_redirect(status: usize) -> bool {
+    status == 301 || status == 302 || status == 303 || status == 307 || status == 308
+}
+
+/// One request and its response on connection `c`, which this function
+/// consumes. When `follow_ok` and the response is a redirect with a
+/// Location field, the body is not read and `pending` is set.
+fn exchange_on(c: Conn, cfg: ClientConfig, pool: &Shared<Mutex<PoolState>>, origin: &[u8], head: &[u8], body: &[u8], is_head: bool, out: &mut [u8], limit: u64, follow_ok: bool, pending: &mut bool) -> Result<Response, RqError>
+    uses alloc, net, time, thread
+    ensures out.len() == old(out).len()
+{
+    let info: ConnInfo = conn_info(&c);
+    let first: usize = if (cfg.max_head as usize) < RX_INITIAL { cfg.max_head as usize } else { RX_INITIAL };
+    let mut rx: Vec<u8> = zeroed(first);
+    if rx.len() != first {
+        let x: i64 = conn_close(c);
+        return Err(no_memory(P_WRITE, false));
+    }
+    let fm: Option<Vec<usize>> = zeros_usize(4 * (cfg.max_fields as usize));
+    let mut fields: Vec<usize> = match fm {
+        Some(v) => v,
+        None => {
+            let x: i64 = conn_close(c);
+            return Err(no_memory(P_WRITE, false));
+        }
+    };
+    let mut filled: usize = 0;
+    let mut must_close: bool = false;
+
+    // Write the head (and an inline body), then a large body in pieces.
+    let s1: Sent = send_bytes(&c, &head, limit);
+    let mut status: i64 = s1.status;
+    let mut sent: bool = s1.accepted > 0;
+    if status == 0 && body.len() > 0 {
+        let s2: BodySent = send_body(&c, &body, limit, &mut rx);
+        status = s2.status;
+        if s2.accepted > 0 {
+            sent = true;
+        }
+        filled = s2.early;
+        if s2.stopped {
+            must_close = true;
+        }
+    }
+    let write_failed: bool = status < 0;
+    let late_write: bool = write_failed && passed(limit);
+    let werr: RqError = if write_failed {
+        host_failure(P_WRITE, status, late_write, info.tls, sent)
+    } else {
+        codec_failure(Kind::Io, P_WRITE, 0, sent)
+    };
+    if write_failed && (!sent || late_write) {
+        let x: i64 = conn_close(c);
+        return Err(werr);
+    }
+    if write_failed {
+        // The server may have answered before it closed; read what it sent.
+        must_close = true;
+    }
+
+    // The response head.
+    let mut head6: [usize; 6] = [0usize; 6];
+    let hr: Result<HeadRead, RqError> = read_head(&c, &mut rx, filled, cfg.max_head, cfg.max_fields, &mut head6, &mut fields, limit, info.tls, sent);
+    let h: HeadRead = match hr {
+        Ok(v) => v,
+        Err(e) => {
+            let x: i64 = conn_close(c);
+            if write_failed {
+                return Err(werr);
+            }
+            return Err(e);
+        }
+    };
+    let st: usize = head6[0];
+    let minor: usize = head6[4];
+    let count: usize = head6[5];
+    if st < 100 || st > 599 || minor > 1 || count > fields.len() / 4 || h.n > h.filled || h.filled > rx.len() {
+        let x: i64 = conn_close(c);
+        return Err(codec_failure(Kind::Protocol, P_HEAD, -15, sent));
+    }
+    let code: u16 = st as u16;
+    let follow: bool = follow_ok && is_redirect(st) && find_field(&rx, &fields, count, 0, b"location") >= 0;
+    let max_body: u64 = if follow { 18446744073709551615 } else { out.len() as u64 };
+    let mut length: [u64; 1] = [0u64; 1];
+    let framing: i64 = response_body(&rx, &fields, count, minor, code, is_head, max_body, &mut length);
+    if framing < 0 {
+        let x: i64 = conn_close(c);
+        let ph: u8 = if framing == E_BODY_TOO_LARGE { P_BODY } else { P_HEAD };
+        return Err(codec(ph, framing, sent));
+    }
+    let alive: bool = keep_alive(&rx, &fields, count, minor);
+    if follow {
+        // The redirect's body is not read: keep the connection only when
+        // there is none.
+        let empty: bool = framing == BODY_NONE || (framing == BODY_LENGTH && length[0] == 0);
+        let clean: bool = empty && h.filled == h.n && !must_close && alive;
+        finish(c, &pool, &origin, cfg, clean);
+        pending = true;
+        let u0: Vec<u8> = vec_new();
+        return Ok(Response {
+            status: code, minor: minor as u8, head: rx, head_len: h.n, fields: fields, field_count: count,
+            body_len: 0, redirects: 0, reused: info.reused, url: u0,
+        });
+    }
+
+    // The body.
+    let br: Result<BodyRead, RqError> = read_body(&c, &rx, h.n, h.filled, framing, length[0], &mut out, limit, info.tls, sent);
+    let b: BodyRead = match br {
+        Ok(v) => v,
+        Err(e) => {
+            let x: i64 = conn_close(c);
+            return Err(e);
+        }
+    };
+    if b.n > out.len() {
+        let x: i64 = conn_close(c);
+        return Err(codec_failure(Kind::Limit, P_BODY, E_BODY_TOO_LARGE, sent));
+    }
+    let reusable: bool = !must_close && b.clean && framing != h1_framing::BODY_CLOSE && alive;
+    finish(c, &pool, &origin, cfg, reusable);
+    pending = false;
+    let u1: Vec<u8> = vec_new();
+    Ok(Response {
+        status: code, minor: minor as u8, head: rx, head_len: h.n, fields: fields, field_count: count,
+        body_len: b.n, redirects: 0, reused: info.reused, url: u1,
+    })
+}
+
+/// One request on a pooled or new connection. A request that failed on a
+/// reused connection before the host accepted any of its bytes is sent once
+/// more on a new connection.
+fn exchange(cfg: ClientConfig, tls: &TlsConfig, pool: &Shared<Mutex<PoolState>>, method: &[u8], link: &[u8], u: Url, fields: &[u8], body: &[u8], out: &mut [u8], limit: u64, follow_ok: bool, pending: &mut bool) -> Result<Response, RqError>
+    uses alloc, net, time, thread
+    ensures out.len() == old(out).len()
+{
+    if !url::valid(u, link.len()) {
+        return Err(invalid(rq_error::E_URL));
+    }
+    let mut head: Vec<u8> = vec_new();
+    let w: i64 = write_head(&method, &link, u, &fields, body.len(), cfg.accept_any, &mut head);
+    if w == rq_request::E_NO_MEMORY {
+        return Err(no_memory(P_NONE, false));
+    }
+    if w != 0 {
+        return Err(invalid(w));
+    }
+    let inline: bool = body.len() <= INLINE_BODY;
+    if inline && body.len() > 0 {
+        let ok: bool = put(&mut head, &body);
+        if !ok {
+            return Err(no_memory(P_NONE, false));
+        }
+    }
+    let rest: usize = if inline { 0 } else { body.len() };
+    let ipv6: bool = u.host_kind == url::IPV6;
+    let hs: usize = if ipv6 { u.host_start + 1 } else { u.host_start };
+    let he: usize = if ipv6 { u.host_end - 1 } else { u.host_end };
+    if hs >= he || he > link.len() || u.path_start > link.len() {
+        return Err(invalid(rq_error::E_URL));
+    }
+    let port: u16 = url::port_or_default(u);
+    let is_tls: bool = u.scheme == url::HTTPS;
+    // Refusals that `tls_client_handle` would also make, made here before
+    // any connection: a configuration without trust roots (a plain client)
+    // and a host that is not an IP literal or a webpki DNS name (tokio's own
+    // `host_kind`). The upgrade still applies tokio's rules itself.
+    if is_tls && !usable(&tls) {
+        return Err(invalid(E_CONFIG));
+    }
+    if is_tls && host_kind(&link[hs..he]) == HOST_INVALID {
+        return Err(invalid(E_BAD_NAME));
+    }
+    let is_head: bool = same_bytes(&method, b"HEAD");
+
+    let c1r: Result<Conn, RqError> = obtain(cfg, &tls, &pool, &link[0..u.path_start], &link[hs..he], port, is_tls, limit, false);
+    let c1: Conn = match c1r {
+        Ok(c) => c,
+        Err(e) => {
+            return Err(e);
+        }
+    };
+    let reused: bool = conn_info(&c1).reused;
+    let r1: Result<Response, RqError> = exchange_on(c1, cfg, &pool, &link[0..u.path_start], &head, &body[0..rest], is_head, &mut out, limit, follow_ok, &mut pending);
+    let retry: bool = match r1 {
+        Ok(_) => false,
+        Err(e) => reused && e.phase == P_WRITE && !e.sent && !passed(limit),
+    };
+    if !retry {
+        return r1;
+    }
+    count_cell(&pool, C_RETRIED);
+    let c2r: Result<Conn, RqError> = obtain(cfg, &tls, &pool, &link[0..u.path_start], &link[hs..he], port, is_tls, limit, true);
+    let c2: Conn = match c2r {
+        Ok(c) => c,
+        Err(e) => {
+            return Err(e);
+        }
+    };
+    let r2: Result<Response, RqError> = exchange_on(c2, cfg, &pool, &link[0..u.path_start], &head, &body[0..rest], is_head, &mut out, limit, follow_ok, &mut pending);
+    r2
+}
+
+/// Replace `link`, `u` and `fields` by the next request of a redirect
+/// chain: the Location of redirect `resp` resolved against `link`, and the
+/// fields filtered as the policy says (sensitive fields after a cross-host
+/// hop, payload fields when the body is dropped, a new referer). Returns the
+/// policy's action; nothing is replaced on error.
+fn next_hop(cfg: ClientConfig, resp: &Response, method: &[u8], link: &mut Vec<u8>, u: &mut Url, fields: &mut Vec<u8>) -> Result<u8, RqError>
+    uses alloc
+{
+    let cur: Url = u;
+    if !url::valid(cur, link.len()) || link.len() > 65536 {
+        return Err(codec_failure(Kind::Redirect, P_HEAD, E_LOCATION, true));
+    }
+    let mut lb: Vec<u8> = zeroed(url::MAX_INPUT);
+    if lb.len() != url::MAX_INPUT {
+        return Err(no_memory(P_HEAD, true));
+    }
+    let ln: i64 = header_value(&resp.head, &resp.fields, resp.field_count, b"location", &mut lb);
+    if ln < 1 || ln > 4096 || ln as usize > lb.len() {
+        return Err(codec_failure(Kind::Redirect, P_HEAD, E_LOCATION, true));
+    }
+    let loc_len: usize = ln as usize;
+    let tlen: usize = link.len() + loc_len + 8;
+    let mut tmp: Vec<u8> = zeroed(tlen);
+    if tmp.len() != tlen {
+        return Err(no_memory(P_HEAD, true));
+    }
+    let nlen: usize = 3 * tlen;
+    let mut nb: Vec<u8> = zeroed(nlen);
+    if nb.len() != nlen {
+        return Err(no_memory(P_HEAD, true));
+    }
+    let nu: Url = resolve(&link, cur, &lb[0..loc_len], &mut tmp, &mut nb);
+    if !nu.ok || nu.len > nb.len() {
+        return Err(codec_failure(Kind::Redirect, P_HEAD, E_LOCATION, true));
+    }
+    if cfg.https_only && nu.scheme != url::HTTPS {
+        return Err(codec_failure(Kind::Redirect, P_HEAD, E_SCHEME, true));
+    }
+    let act: u8 = action(resp.status, &method);
+    let drop_payload: bool = act == TO_GET || act == NO_BODY;
+    let cross: bool = cross_host(cur, &link, nu, &nb);
+    let mut nf: Vec<u8> = vec_new();
+    let kept: bool = filter(&fields, cross, drop_payload, cfg.referer, &mut nf);
+    if !kept {
+        return Err(no_memory(P_HEAD, true));
+    }
+    let add_referer: bool = cfg.referer && !(nu.scheme == url::HTTP && cur.scheme == url::HTTPS);
+    if add_referer && cur.query_end <= link.len() {
+        let fr: i64 = field(&mut nf, b"referer", &link[0..cur.query_end]);
+        if fr != 0 {
+            return Err(no_memory(P_HEAD, true));
+        }
+    }
+    let nl: Vec<u8> = copy_of(&nb[0..nu.len]);
+    if nl.len() != nu.len {
+        return Err(no_memory(P_HEAD, true));
+    }
+    let old_link: Vec<u8> = mem_replace(&mut link, nl);
+    let old_fields: Vec<u8> = mem_replace(&mut fields, nf);
+    u = nu;
+    Ok(act)
+}
+
+/// Parse `uri` (a request URL) into `link` and `u`: 0, -12 (no memory) or
+/// `rq_error::E_URL`.
+fn parse_link(uri: &[u8], link: &mut Vec<u8>, u: &mut Url) -> i64
+    uses alloc
+{
+    if uri.len() < 8 || uri.len() > url::MAX_INPUT {
+        return rq_error::E_URL;
+    }
+    let cap: usize = 3 * uri.len() + 8;
+    let mut buf: Vec<u8> = zeroed(cap);
+    if buf.len() != cap {
+        return -12;
+    }
+    let parsed: Url = url::parse(&uri, &mut buf);
+    if !parsed.ok || parsed.len > buf.len() {
+        return rq_error::E_URL;
+    }
+    let exact: Vec<u8> = copy_of(&buf[0..parsed.len]);
+    if exact.len() != parsed.len {
+        return -12;
+    }
+    let prior: Vec<u8> = mem_replace(&mut link, exact);
+    u = parsed;
+    0
+}
+
+/// The redirect loop of `send`.
+fn send_with(cfg: ClientConfig, tls: &TlsConfig, pool: &Shared<Mutex<PoolState>>, req: &Request, out: &mut [u8], deadline_ms: u64) -> Result<Response, RqError>
+    uses alloc, net, time, thread
+    ensures out.len() == old(out).len()
+{
+    if !config_ok(cfg) {
+        return Err(invalid(E_CONFIG));
+    }
+    if !method_ok(&req.method) {
+        return Err(invalid(rq_error::E_METHOD));
+    }
+    let now: u64 = steady_now();
+    let timeout: u64 = if req.timeout_ms > 0 { req.timeout_ms } else { cfg.timeout_ms };
+    let limit: u64 = if timeout == 0 { deadline_ms } else { earliest(deadline_ms, after(now, timeout)) };
+    let mut method: Vec<u8> = copy_of(&req.method);
+    if method.len() != req.method.len() {
+        return Err(no_memory(P_NONE, false));
+    }
+    let mut link: Vec<u8> = vec_new();
+    let mut u: Url = url::FAILED;
+    let pr: i64 = parse_link(&req.url, &mut link, &mut u);
+    if pr == -12 {
+        return Err(no_memory(P_NONE, false));
+    }
+    if pr != 0 {
+        return Err(invalid(rq_error::E_URL));
+    }
+    let mut fields: Vec<u8> = copy_of(&req.fields);
+    if fields.len() != req.fields.len() {
+        return Err(no_memory(P_NONE, false));
+    }
+    let mut keep_body: bool = true;
+    let mut redirects: u32 = 0;
+    let follow_ok: bool = cfg.redirect_limit > 0;
+    while redirects <= cfg.redirect_limit
+        invariant out.len() == old(out).len()
+        decreases cfg.redirect_limit + 1 - redirects
+    {
+        let blen: usize = if keep_body { req.body.len() } else { 0 };
+        let mut pending: bool = false;
+        let r: Result<Response, RqError> = exchange(cfg, &tls, &pool, &method, &link, u, &fields, &req.body[0..blen], &mut out, limit, follow_ok, &mut pending);
+        let mut resp: Response = match r {
+            Ok(v) => v,
+            Err(e) => {
+                return Err(e);
+            }
+        };
+        if !pending {
+            resp.redirects = redirects;
+            resp.url = link;
+            return Ok(resp);
+        }
+        // A redirect to follow; its body was not read.
+        if redirects >= cfg.redirect_limit {
+            return Err(codec_failure(Kind::Redirect, P_HEAD, E_TOO_MANY_REDIRECTS, true));
+        }
+        let hop: Result<u8, RqError> = next_hop(cfg, &resp, &method, &mut link, &mut u, &mut fields);
+        let act: u8 = match hop {
+            Ok(a) => a,
+            Err(e) => {
+                return Err(e);
+            }
+        };
+        if act == TO_GET {
+            let g: Vec<u8> = copy_of(b"GET");
+            if g.len() != 3 {
+                return Err(no_memory(P_HEAD, true));
+            }
+            method = g;
+        }
+        if act == TO_GET || act == NO_BODY {
+            keep_body = false;
+        }
+        redirects = redirects + 1;
+    }
+    Err(codec_failure(Kind::Redirect, P_HEAD, E_TOO_MANY_REDIRECTS, true))
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+
+pub fn default_config() -> ClientConfig {
+    ClientConfig {
+        timeout_ms: 0,
+        connect_timeout_ms: 0,
+        redirect_limit: 0,
+        https_only: false,
+        referer: true,
+        accept_any: true,
+        max_head: DEFAULT_MAX_HEAD,
+        max_fields: DEFAULT_MAX_FIELDS,
+        max_idle_per_origin: DEFAULT_MAX_IDLE_PER_ORIGIN,
+        pool_slots: DEFAULT_POOL_SLOTS,
+        idle_timeout_ms: DEFAULT_IDLE_TIMEOUT_MS,
+    }
+}
+
+pub fn config_ok(cfg: ClientConfig) -> bool {
+    cfg.max_head >= MIN_HEAD && cfg.max_fields >= 1 && cfg.max_fields <= MAX_FIELDS_LIMIT
+        && cfg.pool_slots <= MAX_POOL_SLOTS
+}
+
+fn zero_stats() -> PoolStats
+    ensures result.idle == 0 && result.opened == 0
+{
+    PoolStats { idle: 0, opened: 0, reused: 0, stale: 0, retried: 0, returned: 0, closed: 0 }
+}
+
+/// A client over `tls` without checking that it can make a handshake.
+fn make_client(cfg: ClientConfig, tls: TlsConfig) -> Result<Client, RqError>
+    uses alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => e.kind == Kind::Invalid || e.kind == Kind::NoMemory,
+    }
+{
+    if !config_ok(cfg) {
+        return Err(invalid(E_CONFIG));
+    }
+    let slots: usize = cfg.pool_slots as usize;
+    let hm: Option<Vec<i64>> = zeros_i64(slots);
+    let handles: Vec<i64> = match hm {
+        Some(v) => v,
+        None => {
+            return Err(no_memory(P_NONE, false));
+        }
+    };
+    let sm: Option<Vec<u64>> = zeros_u64(slots);
+    let since: Vec<u64> = match sm {
+        Some(v) => v,
+        None => {
+            return Err(no_memory(P_NONE, false));
+        }
+    };
+    let lm: Option<Vec<usize>> = zeros_usize(slots);
+    let key_lens: Vec<usize> = match lm {
+        Some(v) => v,
+        None => {
+            return Err(no_memory(P_NONE, false));
+        }
+    };
+    let key_bytes: usize = slots * KEY_WIDTH;
+    let keys: Vec<u8> = zeroed(key_bytes);
+    if keys.len() != key_bytes {
+        return Err(no_memory(P_NONE, false));
+    }
+    let state: PoolState = PoolState { handles: handles, since: since, key_lens: key_lens, keys: keys, stats: zero_stats(), shut: false };
+    let cell: Option<Shared<Mutex<PoolState>>> = shared_try_new(Mutex::new(state));
+    let p: Shared<Mutex<PoolState>> = match cell {
+        Some(v) => v,
+        None => {
+            return Err(no_memory(P_NONE, false));
+        }
+    };
+    let shared_tls: Option<Shared<TlsConfig>> = shared_try_new(tls);
+    let t: Shared<TlsConfig> = match shared_tls {
+        Some(v) => v,
+        None => {
+            return Err(no_memory(P_NONE, false));
+        }
+    };
+    Ok(Client { cfg: cfg, tls: Some(t), pool: Some(p) })
+}
+
+pub fn client(cfg: ClientConfig, tls: TlsConfig) -> Result<Client, RqError> {
+    if !config_ok(cfg) {
+        return Err(invalid(E_CONFIG));
+    }
+    if !usable(&tls) {
+        return Err(invalid(E_CONFIG));
+    }
+    let r: Result<Client, RqError> = make_client(cfg, tls);
+    match r {
+        Ok(c) => {
+            return Ok(c);
+        }
+        Err(e) => {
+            return Err(e);
+        }
+    }
+}
+
+pub fn plain_client(cfg: ClientConfig) -> Result<Client, RqError> {
+    if !config_ok(cfg) {
+        return Err(invalid(E_CONFIG));
+    }
+    let r0: Vec<u8> = vec_new();
+    let c0: Vec<u8> = vec_new();
+    let k0: Vec<u8> = vec_new();
+    let none: TlsConfig = TlsConfig { roots: r0, cert_chain: c0, key: k0 };
+    let r: Result<Client, RqError> = make_client(cfg, none);
+    match r {
+        Ok(c) => {
+            return Ok(c);
+        }
+        Err(e) => {
+            return Err(e);
+        }
+    }
+}
+
+impl Client {
+    pub fn clone(&self) -> Option<Client> {
+        match self.pool {
+            None => {}
+            Some(cell) => {
+                match self.tls {
+                    None => {}
+                    Some(t) => {
+                        return Some(Client { cfg: self.cfg, tls: Some(shared_clone(&t)), pool: Some(shared_clone(&cell)) });
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub fn stats(&self) -> PoolStats {
+        match self.pool {
+            None => {}
+            Some(cell) => {
+                return stats_cell(&cell);
+            }
+        }
+        zero_stats()
+    }
+
+    pub fn close_idle(&self) -> u64 {
+        match self.pool {
+            None => {}
+            Some(cell) => {
+                return drain_cell(&cell);
+            }
+        }
+        0
+    }
+}
+
+pub fn send(c: &Client, req: &Request, out: &mut [u8], deadline_ms: u64) -> Result<Response, RqError> {
+    match c.pool {
+        None => {}
+        Some(cell) => {
+            match c.tls {
+                None => {}
+                Some(t) => {
+                    let r: Result<Response, RqError> = send_with(c.cfg, &*t, &cell, &req, &mut out, deadline_ms);
+                    match r {
+                        Ok(resp) => {
+                            if resp.body_len > out.len() {
+                                return Err(codec_failure(Kind::Limit, P_BODY, E_BODY_TOO_LARGE, true));
+                            }
+                            return Ok(resp);
+                        }
+                        Err(e) => {
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Err(invalid(E_CONFIG))
+}

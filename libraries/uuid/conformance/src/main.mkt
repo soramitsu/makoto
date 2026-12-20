@@ -1,0 +1,212 @@
+// Differential harness for uuid. Reads records `[mode: u8][length: u8][bytes]`
+// from standard input and prints one line per record: mode 0 parses the bytes
+// as text, mode 1 takes 16 bytes as a UUID (see compare.py).
+
+use uuid::as_u64_pair;
+use uuid::format_hyphenated;
+use uuid::format_simple;
+use uuid::from_random_bytes;
+use uuid::from_u64_pair;
+use uuid::get_variant;
+use uuid::get_version_num;
+use uuid::is_canonical_v4;
+use uuid::is_nil;
+use uuid::parse_canonical;
+use uuid::parse_canonical_into;
+use uuid::parse_into;
+use uuid::parse_into_v1_26;
+use uuid::parse_str;
+use uuid::ParseError;
+use uuid::U64Pair;
+use uuid::Uuid;
+use uuid::Variant;
+
+fn read_into(target: &mut [u8], length: usize) -> bool
+    uses io
+{
+    if length > target.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < length
+        invariant i <= length && length <= target.len()
+        decreases length - i
+    {
+        match read_byte() {
+            Some(value) => {
+                target[i] = value;
+            },
+            None => {
+                return false;
+            },
+        }
+        i += 1;
+    }
+    true
+}
+
+fn flag(b: bool)
+    uses io
+{
+    if b {
+        print_str("1");
+    } else {
+        print_str("0");
+    }
+}
+
+/// The 32 simple digits of 16 bytes.
+fn print_simple(bytes: &[u8])
+    uses io
+{
+    let mut text: [u8; 32] = [0; 32];
+    let ok: bool = format_simple(&bytes, &mut text);
+    if ok {
+        print_bytes(&text);
+    } else {
+        print_str("?");
+    }
+}
+
+fn print_hyphenated(bytes: &[u8])
+    uses io
+{
+    let mut text: [u8; 36] = [0; 36];
+    let ok: bool = format_hyphenated(&bytes, &mut text);
+    if ok {
+        print_bytes(&text);
+    } else {
+        print_str("?");
+    }
+}
+
+fn print_parsed(ok: bool, out: &[u8])
+    uses io
+{
+    if ok {
+        print_str("1:");
+        print_simple(&out);
+    } else {
+        print_str("0");
+    }
+}
+
+fn print_uuid_result(r: Result<Uuid, ParseError>)
+    uses io
+{
+    match r {
+        Ok(u) => {
+            print_str("1:");
+            print_simple(&u.bytes);
+        },
+        Err(_) => {
+            print_str("0");
+        },
+    }
+}
+
+fn text_record(t: &[u8])
+    uses io
+{
+    print_str("T ");
+    let mut a: [u8; 16] = [0; 16];
+    let pa: bool = parse_into(&t, &mut a);
+    print_parsed(pa, &a);
+    print_str(" ");
+    let mut b: [u8; 16] = [0; 16];
+    let pb: bool = parse_into_v1_26(&t, &mut b);
+    print_parsed(pb, &b);
+    print_str(" ");
+    let mut c: [u8; 16] = [0; 16];
+    let pc: bool = parse_canonical_into(&t, &mut c);
+    print_parsed(pc, &c);
+    print_str(" ");
+    flag(is_canonical_v4(&t));
+    print_str(" ");
+    print_uuid_result(parse_str(&t));
+    print_str(" ");
+    print_uuid_result(parse_canonical(&t));
+}
+
+fn variant_code(v: Variant) -> u64 {
+    match v {
+        Variant::NCS => 0,
+        Variant::RFC4122 => 1,
+        Variant::Microsoft => 2,
+        Variant::Future => 3,
+    }
+}
+
+fn bytes_record(r: [u8; 16])
+    uses io
+{
+    let u = Uuid { bytes: r };
+    print_str("R ");
+    print_hyphenated(&u.bytes);
+    print_str(" ");
+    print_simple(&u.bytes);
+    print_str(" ");
+    print_uint(get_version_num(&u) as u64);
+    print_str(" ");
+    print_uint(variant_code(get_variant(&u)));
+    print_str(" ");
+    flag(is_nil(&u));
+    let p: U64Pair = as_u64_pair(&u);
+    print_str(" ");
+    print_uint(p.hi);
+    print_str(" ");
+    print_uint(p.lo);
+    let back: Uuid = from_u64_pair(p.hi, p.lo);
+    print_str(" ");
+    print_simple(&back.bytes);
+    let v4: Uuid = from_random_bytes(r);
+    print_str(" ");
+    print_hyphenated(&v4.bytes);
+}
+
+fn main() -> u8
+    uses io
+{
+    let mut remaining: u64 = 100000000;
+    while remaining > 0
+        decreases remaining
+    {
+        let mode: u8 = match read_byte() {
+            Some(value) => value,
+            None => {
+                return 0;
+            },
+        };
+        let length: usize = match read_byte() {
+            Some(value) => value as usize,
+            None => {
+                return 1;
+            },
+        };
+        let mut text: [u8; 255] = [0; 255];
+        let ok: bool = read_into(&mut text, length);
+        if !ok {
+            return 1;
+        }
+        if mode == 0 {
+            text_record(&text[0..length]);
+        } else {
+            if length != 16 {
+                return 1;
+            }
+            let mut r: [u8; 16] = [0; 16];
+            let mut i: usize = 0;
+            while i < 16
+                invariant i <= 16
+                decreases 16 - i
+            {
+                r[i] = text[i];
+                i += 1;
+            }
+            bytes_record(r);
+        }
+        println();
+        remaining -= 1;
+    }
+    1
+}

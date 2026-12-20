@@ -1,0 +1,582 @@
+fn trim_byte(b: u8) -> bool
+    ensures result == is_trim_byte(b)
+{
+    b == 32 || (b >= 9 && b <= 13)
+}
+
+/// `a[i..j)` and `data[s..e)` hold the same bytes.
+fn same(a: &[u8], i: usize, j: usize, data: &[u8], s: usize, e: usize) -> bool
+    requires i <= j && j <= a.len() && s <= e && e <= data.len()
+    ensures result ==> j - i == e - s && bytes_agree(a@, i as int, data@, s as int, (e - s) as int)
+{
+    if j - i != e - s {
+        return false;
+    }
+    let mut k: usize = 0;
+    proof {
+        bytes_agree_zero(a@, i as int, data@, s as int);
+    }
+    while k < j - i
+        invariant k <= j - i && j - i == e - s && j <= a.len() && e <= data.len()
+        invariant bytes_agree(a@, i as int, data@, s as int, k as int)
+        decreases j - i - k
+    {
+        if a[i + k] != data[s + k] {
+            return false;
+        }
+        proof {
+            bytes_agree_step(a@, i as int, data@, s as int, k as int);
+        }
+        k += 1;
+    }
+    true
+}
+
+/// No byte of `data[s..e)` is a comma (no list element contains one).
+fn comma_free(data: &[u8], s: usize, e: usize) -> bool
+    requires s <= e && e <= data.len()
+    ensures result ==> forall |k in s..e| data[k] != 44
+{
+    for k in s..e
+        invariant forall |m in s..k| data[m] != 44
+    {
+        if data[k] == 44 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether the comma-separated `list`, with elements trimmed of ASCII whitespace and
+/// empty ones dropped, has an element equal to `data[s..e)` byte for byte.
+fn list_contains(list: &[u8], data: &[u8], s: usize, e: usize) -> bool
+    requires s <= e && e <= data.len()
+    ensures result ==> in_list(list@, data@, s as int, e as int)
+{
+    let clean: bool = comma_free(&data, s, e);
+    if !clean {
+        return false;
+    }
+    let n: usize = list.len();
+    let mut p: usize = 0;
+    let mut done: bool = false;
+    while !done
+        invariant p <= n && n == list.len()
+        invariant p == 0 || list[p - 1] == 44
+        decreases n - p + (if done { 0 } else { 1 })
+    {
+        let mut q: usize = p;
+        while q < n && list[q] != 44
+            invariant p <= q && q <= n
+            decreases n - q
+        {
+            q += 1;
+        }
+        let mut a: usize = p;
+        proof {
+            clear_ends(list@);
+            if p > 0 {
+                clear_before_step(list@, p as int);
+            }
+        }
+        while a < q && trim_byte(list[a])
+            invariant p <= a && a <= q
+            invariant clear_before(list@, a as int)
+            decreases q - a
+        {
+            proof {
+                clear_before_step(list@, (a + 1) as int);
+            }
+            a += 1;
+        }
+        let mut b: usize = q;
+        proof {
+            if q < n {
+                clear_after_step(list@, q as int);
+            }
+        }
+        while b > a && trim_byte(list[b - 1])
+            invariant a <= b && b <= q
+            invariant clear_after(list@, b as int, list.len() as int)
+            decreases b - a
+        {
+            proof {
+                clear_after_step(list@, (b - 1) as int);
+            }
+            b -= 1;
+        }
+        if b > a && same(&list, a, b, &data, s, e) {
+            assert element_at(list@, a as int, data@, s as int, e as int);
+            proof {
+                element_below_intro(list@, data@, s as int, e as int, a as int, list.len() as int);
+            }
+            return true;
+        }
+        if q == n {
+            done = true;
+        } else {
+            p = q + 1;
+        }
+    }
+    false
+}
+
+/// Whether the comma-separated lower-case `list` has an element equal to `data[s..e)`
+/// ignoring ASCII case.
+fn list_contains_ci(list: &[u8], data: &[u8], s: usize, e: usize) -> bool
+    requires s <= e && e <= data.len()
+{
+    let n: usize = list.len();
+    let mut p: usize = 0;
+    let mut done: bool = false;
+    while !done
+        invariant p <= n && n == list.len()
+        decreases n - p + (if done { 0 } else { 1 })
+    {
+        let mut q: usize = p;
+        while q < n && list[q] != 44
+            invariant p <= q && q <= n
+            decreases n - q
+        {
+            q += 1;
+        }
+        let mut a: usize = p;
+        while a < q && trim_byte(list[a])
+            invariant p <= a && a <= q
+            decreases q - a
+        {
+            a += 1;
+        }
+        let mut b: usize = q;
+        while b > a && trim_byte(list[b - 1])
+            invariant a <= b && b <= q
+            decreases b - a
+        {
+            b -= 1;
+        }
+        if b > a && eq_ignore_case(&data, s, e, &list[a..b]) {
+            return true;
+        }
+        if q == n {
+            done = true;
+        } else {
+            p = q + 1;
+        }
+    }
+    false
+}
+
+pub fn cors_origin_allowed(origins: &[u8], any_origin: bool, data: &[u8], s: usize, e: usize)
+    -> bool
+{
+    if any_origin {
+        return true;
+    }
+    if s > e || e > data.len() {
+        return false;
+    }
+    list_contains(&origins, &data, s, e)
+}
+
+/// The value span of field `k`, or false when it is out of range.
+fn value_span(data: &[u8], fields: &[usize], k: i64, out: &mut [usize]) -> bool
+    requires out.len() == 2
+    ensures out.len() == 2
+    ensures result ==> out[0] <= out[1] && out[1] <= data.len()
+    ensures result ==> 0 <= k && 4 * k + 4 <= fields.len() && out[0] == fields[4 * k + 2]
+        && out[1] == fields[4 * k + 3]
+{
+    if k < 0 {
+        return false;
+    }
+    let i: u64 = k as u64;
+    if i > 1000000000 {
+        return false;
+    }
+    let at: usize = 4 * (i as usize);
+    if fields.len() < 4 || at > fields.len() - 4 {
+        return false;
+    }
+    let s: usize = fields[at + 2];
+    let e: usize = fields[at + 3];
+    if s > e || e > data.len() {
+        return false;
+    }
+    out[0] = s;
+    out[1] = e;
+    true
+}
+
+fn is_letter_ci(b: u8, lo: u8) -> bool
+    requires lo >= 97
+    ensures result == letter_ci(b, lo as int)
+{
+    b == lo || b == lo - 32
+}
+
+/// Whether `data[s..e)` is `origin` ignoring ASCII case (as `eq_ignore_case` with the
+/// literal `origin`).
+fn is_origin_name(data: &[u8], s: usize, e: usize) -> bool
+    ensures result == origin_name(data@, s as int, e as int)
+{
+    if s > e || e > data.len() || e - s != 6 {
+        return false;
+    }
+    let c0: bool = is_letter_ci(data[s], 111);
+    let c1: bool = is_letter_ci(data[s + 1], 114);
+    let c2: bool = is_letter_ci(data[s + 2], 105);
+    let c3: bool = is_letter_ci(data[s + 3], 103);
+    let c4: bool = is_letter_ci(data[s + 4], 105);
+    let c5: bool = is_letter_ci(data[s + 5], 110);
+    c0 && c1 && c2 && c3 && c4 && c5
+}
+
+/// Index of the first Origin field: `find_field(data, fields, count, 0, b"origin")`.
+fn find_origin(data: &[u8], fields: &[usize], count: usize) -> i64
+    ensures result >= -1
+    ensures result >= 0 ==> result < count && 4 * result + 4 <= fields.len()
+    ensures result >= 0 ==> origin_name(data@, fields[4 * result] as int, fields[4 * result + 1] as int)
+    ensures result >= 0 ==> no_origin_between(data@, fields@, 0, result as int)
+{
+    let mut k: usize = 0;
+    let mut at: usize = 0;
+    proof {
+        no_origin_empty(data@, fields@, 0);
+    }
+    while k < count && fields.len() - at >= 4
+        invariant at == 4 * k && at <= fields.len()
+        invariant no_origin_between(data@, fields@, 0, k as int)
+        decreases count - k
+    {
+        if is_origin_name(&data, fields[at], fields[at + 1]) {
+            return k as i64;
+        }
+        proof {
+            no_origin_extend(data@, fields@, 0, k as int);
+        }
+        k += 1;
+        at += 4;
+    }
+    -1
+}
+
+/// Without `any_origin`: 0 when the first Origin field's value is on `origins`, else
+/// the preflight error.
+fn origin_gate(data: &[u8], fields: &[usize], count: usize, origins: &[u8]) -> i64
+    ensures result == 0 || result == E_CORS_MISSING_ORIGIN || result == E_CORS_ORIGIN_NOT_ALLOWED
+    ensures result == 0 ==> first_origin_listed(origins@, data@, fields@, count as int, 0)
+{
+    let o: i64 = find_origin(&data, &fields, count);
+    let mut ospan = [0usize; 2];
+    let have_origin: bool = value_span(&data, &fields, o, &mut ospan);
+    if !have_origin {
+        return E_CORS_MISSING_ORIGIN;
+    }
+    if !list_contains(&origins, &data, ospan[0], ospan[1]) {
+        return E_CORS_ORIGIN_NOT_ALLOWED;
+    }
+    proof {
+        first_origin_intro(origins@, data@, fields@, count as int, 0, o as int);
+    }
+    0
+}
+
+fn token_span(data: &[u8], s: usize, e: usize) -> bool
+    requires s <= e && e <= data.len()
+{
+    if s == e {
+        return false;
+    }
+    for k in s..e {
+        if TCHAR[data[k] as usize] != 1 {
+            return false;
+        }
+    }
+    true
+}
+
+/// actix-cors `validate_allowed_headers` for the value `data[s..e)`: 0, or a CORS error.
+fn requested_headers(data: &[u8], s: usize, e: usize, headers: &[u8]) -> i64
+    requires s <= e && e <= data.len()
+    ensures result == 0 || result == E_CORS_BAD_HEADERS || result == E_CORS_HEADERS_NOT_ALLOWED
+{
+    for k in s..e {
+        let b: u8 = data[k];
+        if (b < 32 || b > 126) && b != 9 {
+            return E_CORS_BAD_HEADERS;
+        }
+    }
+    let mut round: usize = 0;
+    while round < 2
+        invariant round <= 2
+        decreases 2 - round
+    {
+        let mut p: usize = s;
+        let mut done: bool = false;
+        while !done
+            invariant s <= p && p <= e && e <= data.len()
+            decreases e - p + (if done { 0 } else { 1 })
+        {
+            let mut q: usize = p;
+            while q < e && data[q] != 44
+                invariant p <= q && q <= e
+                decreases e - q
+            {
+                q += 1;
+            }
+            let mut a: usize = p;
+            while a < q && (data[a] == 32 || data[a] == 9)
+                invariant p <= a && a <= q
+                decreases q - a
+            {
+                a += 1;
+            }
+            let mut b: usize = q;
+            while b > a && (data[b - 1] == 32 || data[b - 1] == 9)
+                invariant a <= b && b <= q
+                decreases b - a
+            {
+                b -= 1;
+            }
+            if round == 0 {
+                if !token_span(&data, a, b) {
+                    return E_CORS_BAD_HEADERS;
+                }
+            } else {
+                if !list_contains_ci(&headers, &data, a, b) {
+                    return E_CORS_HEADERS_NOT_ALLOWED;
+                }
+            }
+            if q == e {
+                done = true;
+            } else {
+                p = q + 1;
+            }
+        }
+        round += 1;
+    }
+    0
+}
+
+pub fn cors_preflight(
+    data: &[u8],
+    fields: &[usize],
+    count: usize,
+    ms: usize,
+    me: usize,
+    origins: &[u8],
+    any_origin: bool,
+    methods: &[u8],
+    any_header: bool,
+    headers: &[u8],
+) -> i64 {
+    if count == 0 || ms > me || me > data.len() || me - ms != 7 {
+        return CORS_NOT_PREFLIGHT;
+    }
+    if data[ms] != 79 || data[ms + 1] != 80 || data[ms + 2] != 84 || data[ms + 3] != 73
+        || data[ms + 4] != 79 || data[ms + 5] != 78 || data[ms + 6] != 83
+    {
+        return CORS_NOT_PREFLIGHT;
+    }
+    let mut span = [0usize; 2];
+    let m: i64 = find_field(&data, &fields, count, 0, b"access-control-request-method");
+    let have_method: bool = value_span(&data, &fields, m, &mut span);
+    if !have_method || !token_span(&data, span[0], span[1]) {
+        return CORS_NOT_PREFLIGHT;
+    }
+    let vs: usize = span[0];
+    let ve: usize = span[1];
+    if !any_origin {
+        let g: i64 = origin_gate(&data, &fields, count, &origins);
+        if g != 0 {
+            return g;
+        }
+    }
+    if !list_contains(&methods, &data, vs, ve) {
+        return E_CORS_METHOD_NOT_ALLOWED;
+    }
+    if !any_header {
+        let h: i64 = find_field(&data, &fields, count, 0, b"access-control-request-headers");
+        let mut hspan = [0usize; 2];
+        let have_headers: bool = value_span(&data, &fields, h, &mut hspan);
+        if have_headers {
+            let r: i64 = requested_headers(&data, hspan[0], hspan[1], &headers);
+            if r != 0 {
+                return r;
+            }
+        }
+    }
+    CORS_PREFLIGHT_OK
+}
+
+pub fn cors_actual(data: &[u8], fields: &[usize], count: usize, origins: &[u8], any_origin: bool)
+    -> i64
+{
+    let o: i64 = find_origin(&data, &fields, count);
+    if o < 0 {
+        return -1;
+    }
+    let mut span = [0usize; 2];
+    let have: bool = value_span(&data, &fields, o, &mut span);
+    if !have {
+        return -1;
+    }
+    if any_origin {
+        return o;
+    }
+    if list_contains(&origins, &data, span[0], span[1]) {
+        proof {
+            first_origin_intro(origins@, data@, fields@, count as int, 0, o as int);
+        }
+        return o;
+    }
+    let none: i64 = -1;
+    none
+}
+
+/// Map a `write_field` result: errors other than a bad value become `E_WRITE_SPACE`.
+fn field_result(r: i64, pos: usize) -> i64
+    ensures result == E_WRITE_SPACE || result == E_WRITE_VALUE || (pos <= result && result == r)
+{
+    if r == E_WRITE_VALUE {
+        return E_WRITE_VALUE;
+    }
+    if r < 0 || (r as u64) < (pos as u64) {
+        return E_WRITE_SPACE;
+    }
+    r
+}
+
+/// Write `name: <value of field k>` when field `k` exists; otherwise nothing.
+fn echo_field(out: &mut [u8], pos: usize, name: &[u8], data: &[u8], fields: &[usize], k: i64) -> i64
+    ensures out.len() == old(out).len()
+    ensures result == E_WRITE_SPACE || result == E_WRITE_VALUE || (pos <= result && result <= out.len())
+{
+    if pos > out.len() || pos > 4611686018427387903 {
+        return E_WRITE_SPACE;
+    }
+    let mut span = [0usize; 2];
+    let have: bool = value_span(&data, &fields, k, &mut span);
+    if !have {
+        return pos as i64;
+    }
+    let s: usize = span[0];
+    let e: usize = span[1];
+    let r: i64 = write_field(&mut out, pos, &name, &data[s..e]);
+    let m: i64 = field_result(r, pos);
+    if m >= 0 && (m as u64) > (out.len() as u64) {
+        return E_WRITE_SPACE;
+    }
+    m
+}
+
+/// Write `name: value` when `value` is not empty; otherwise nothing.
+fn list_field(out: &mut [u8], pos: usize, name: &[u8], value: &[u8]) -> i64
+    ensures out.len() == old(out).len()
+    ensures result == E_WRITE_SPACE || result == E_WRITE_VALUE || (pos <= result && result <= out.len())
+{
+    if pos > out.len() || pos > 4611686018427387903 {
+        return E_WRITE_SPACE;
+    }
+    if value.len() == 0 {
+        return pos as i64;
+    }
+    let r: i64 = write_field(&mut out, pos, &name, &value);
+    let m: i64 = field_result(r, pos);
+    if m >= 0 && (m as u64) > (out.len() as u64) {
+        return E_WRITE_SPACE;
+    }
+    m
+}
+
+fn vary(out: &mut [u8], pos: usize) -> i64
+    ensures out.len() == old(out).len()
+    ensures result == E_WRITE_SPACE || (pos + 77 <= result && result <= out.len())
+{
+    let r: i64 = write_field(&mut out, pos, b"vary",
+        b"Origin, Access-Control-Request-Method, Access-Control-Request-Headers");
+    if r < 0 {
+        return E_WRITE_SPACE;
+    }
+    r
+}
+
+pub fn write_cors_preflight(
+    out: &mut [u8],
+    pos: usize,
+    data: &[u8],
+    fields: &[usize],
+    count: usize,
+    methods: &[u8],
+    any_header: bool,
+    headers: &[u8],
+    max_age: u32,
+    credentials: bool,
+) -> i64 {
+    let o: i64 = find_field(&data, &fields, count, 0, b"origin");
+    let a: i64 = echo_field(&mut out, pos, b"access-control-allow-origin", &data, &fields, o);
+    if a < 0 {
+        return a;
+    }
+    let b: i64 = list_field(&mut out, a as usize, b"access-control-allow-methods", &methods);
+    if b < 0 {
+        return b;
+    }
+    let mut c: i64 = 0;
+    if any_header {
+        let h: i64 = find_field(&data, &fields, count, 0, b"access-control-request-headers");
+        c = echo_field(&mut out, b as usize, b"access-control-allow-headers", &data, &fields, h);
+    } else {
+        c = list_field(&mut out, b as usize, b"access-control-allow-headers", &headers);
+    }
+    if c < 0 {
+        return c;
+    }
+    let mut d: i64 = c;
+    if credentials {
+        d = list_field(&mut out, c as usize, b"access-control-allow-credentials", b"true");
+        if d < 0 {
+            return d;
+        }
+    }
+    let mut f: i64 = d;
+    if max_age > 0 {
+        let mut digits = [0u8; 20];
+        let n: i64 = write_decimal(&mut digits, 0, max_age as u64);
+        if n > 0 && n <= 20 {
+            let k: usize = n as usize;
+            f = list_field(&mut out, d as usize, b"access-control-max-age", &digits[0..k]);
+            if f < 0 {
+                return f;
+            }
+        }
+    }
+    vary(&mut out, f as usize)
+}
+
+pub fn write_cors_actual(
+    out: &mut [u8],
+    pos: usize,
+    data: &[u8],
+    fields: &[usize],
+    origin_index: i64,
+    expose: &[u8],
+    credentials: bool,
+) -> i64 {
+    let a: i64 = echo_field(&mut out, pos, b"access-control-allow-origin", &data, &fields, origin_index);
+    if a < 0 {
+        return a;
+    }
+    let b: i64 = list_field(&mut out, a as usize, b"access-control-expose-headers", &expose);
+    if b < 0 {
+        return b;
+    }
+    let mut c: i64 = b;
+    if credentials {
+        c = list_field(&mut out, b as usize, b"access-control-allow-credentials", b"true");
+        if c < 0 {
+            return c;
+        }
+    }
+    vary(&mut out, c as usize)
+}

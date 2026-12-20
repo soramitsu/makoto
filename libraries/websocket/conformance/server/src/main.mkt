@@ -1,0 +1,512 @@
+// WebSocket echo server for the conformance drivers (loopback only).
+//
+// usage: websocket_server_conformance COUNT PORT MODE [CERT_PEM KEY_PEM]
+//
+// With CERT_PEM and KEY_PEM every connection is TLS first (wss, ALPN http/1.1).
+//
+// Listens on 127.0.0.1:PORT (0 picks a port), prints `port N`, then serves COUNT
+// connections one after the other: the opening handshake (actix-http rules; MODE 2:
+// the strict RFC 6455 rules), then every text or binary message is echoed with the
+// same type (MODE 1: in frames of at most 7 bytes), pings are answered, the peer's
+// close is echoed. MODE 3: a text `tick` is sent whenever 300 ms pass without a
+// complete message, and reading resumes where it stopped. MODE 4: the actix_web
+// library reads the request and writes the 101 (`aw_conn::Conn::upgrade`), then the
+// bytes it holds move to the WebSocket window (`State::take_buffered_into`) and the
+// stream to `ws_io::Io` (`Upgraded::into_stream`), as the vault will do it; a failed
+// handshake is answered with the vault's JSON 400 through actix_web. A protocol
+// error is answered with a close carrying `ws_proto::error_code`. For each
+// connection it prints one line:
+//
+//   conn I handshake EVENT                    the handshake failed (refusal code or error)
+//   conn I close CODE LEN msgs M              the peer closed; CODE 0 means no status code
+//   conn I error EVENT sent CODE msgs M len L a protocol error; a close CODE was sent
+//   conn I io EVENT msgs M len L              the transport ended or failed
+//   conn I send EVENT msgs M                  an echo could not be sent
+//
+// `len L` is the `len` field of `read_event`'s answer, which is 0 for every error.
+// Limits: frames up to 65536 bytes (actix-http's default), messages up to 1 MiB.
+
+use ws_conn::Conn;
+use ws_conn::EV_TEXT;
+use ws_conn::EV_BINARY;
+use ws_conn::EV_CLOSE;
+use ws_conn::EV_PING;
+use ws_conn::EV_PONG;
+use ws_io::Io;
+use ws_io::E_TIMEOUT;
+use ws_io::io_close;
+use ws_io::read_event;
+use ws_io::send_frame;
+use ws_io::send_close;
+use ws_io::server_handshake;
+use ws_proto::error_code;
+use ws_handshake::check_request;
+use ws_handshake::accept_key;
+use ws_handshake::HS_OK;
+
+const NEVER: u64 = 18446744073709551615;
+const MAX_FRAME: u64 = 65536;
+const MAX_MESSAGE: u64 = 1048576;
+const INB: usize = 70000;
+const MSG: usize = 1048576;
+const WBUF: usize = 1048600;
+const IDLE_MS: u64 = 10000;
+const PIECE: usize = 7;
+/// MODE 3: read deadline after which a text `tick` is sent and reading resumes (as the
+/// vault's loop sends heartbeats between reads).
+const TICK_MS: u64 = 300;
+
+fn arg_number(i: usize) -> u64
+    uses env
+{
+    let mut digits: [u8; 12] = [0u8; 12];
+    let n: i64 = os_arg(i, &mut digits);
+    if n < 1 || n > 9 {
+        return 0;
+    }
+    let len: usize = n as usize;
+    let mut v: u64 = 0;
+    let mut k: usize = 0;
+    while k < len
+        invariant k <= len && len <= 9 && v < 1000000000
+        decreases len - k
+    {
+        let c: u8 = digits[k];
+        if c < 48 || c > 57 {
+            return 0;
+        }
+        if v >= 100000000 {
+            return 0;
+        }
+        v = v * 10 + ((c - 48) as u64);
+        k = k + 1;
+    }
+    v
+}
+
+fn arg_bytes(i: usize) -> Vec<u8>
+    uses env, alloc
+{
+    let mut buf: [u8; 4096] = [0u8; 4096];
+    let n: i64 = os_arg(i, &mut buf);
+    let mut v: Vec<u8> = vec_new();
+    if n < 1 || n > 4096 {
+        return v;
+    }
+    let len: usize = n as usize;
+    let ok: bool = vec_try_reserve(&mut v, len);
+    if !ok {
+        return v;
+    }
+    vec_extend_from_slice(&mut v, &buf[0..len]);
+    v
+}
+
+/// The whole file at `path` (at most 16 MiB), or an empty vector on any failure.
+fn read_file(path: &[u8]) -> Vec<u8>
+    uses fs, alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    if path.len() == 0 {
+        return out;
+    }
+    let h: i64 = os_open(&path, path.len(), 0);
+    if h < 0 {
+        return out;
+    }
+    let mut chunk: [u8; 4096] = [0u8; 4096];
+    let mut rounds: u64 = 0;
+    while rounds < 4096
+        decreases 4096 - rounds
+    {
+        let n: i64 = os_read(h, &mut chunk, 0, 4096);
+        if n <= 0 {
+            break;
+        }
+        let len: usize = n as usize;
+        let ok: bool = vec_try_reserve(&mut out, len);
+        if !ok {
+            break;
+        }
+        vec_extend_from_slice(&mut out, &chunk[0..len]);
+        rounds = rounds + 1;
+    }
+    let c: i64 = os_close(h);
+    out
+}
+
+/// `n` zero bytes, or fewer when allocation fails.
+fn zeros(n: usize) -> Vec<u8>
+    uses alloc
+{
+    let mut v: Vec<u8> = vec_new();
+    let ok: bool = vec_try_reserve(&mut v, n);
+    if !ok {
+        return v;
+    }
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n
+        decreases n - i
+    {
+        if v.len() >= vec_capacity(&v) {
+            return v;
+        }
+        vec_push(&mut v, 0);
+        i = i + 1;
+    }
+    v
+}
+
+const L_HANDSHAKE: u8 = 1;
+const L_CLOSE: u8 = 2;
+const L_ERROR: u8 = 3;
+const L_IO: u8 = 4;
+const L_SEND: u8 = 5;
+
+fn line(idx: u64, what: u8, event: i64)
+    uses io
+{
+    print_str("conn ");
+    print_uint(idx);
+    if what == L_HANDSHAKE {
+        print_str(" handshake ");
+    } else if what == L_CLOSE {
+        print_str(" close ");
+    } else if what == L_ERROR {
+        print_str(" error ");
+    } else if what == L_IO {
+        print_str(" io ");
+    } else {
+        print_str(" send ");
+    }
+    print_int(event);
+}
+
+/// Echo `msg[0..len)` as a message of type `op`, whole or in pieces of `PIECE` bytes.
+fn echo(io: &Io, c: Conn, op: u8, msg: &[u8], len: usize, pieces: bool, wbuf: &mut [u8], d: u64) -> Conn
+    uses net, time, rand
+    requires ws_proto::proto_ok(c.p) && len <= msg.len()
+    ensures ws_proto::proto_ok(result.p) && result.start == c.start && result.end == c.end
+{
+    if !pieces || len <= PIECE {
+        return send_frame(&io, c, op, true, &msg, 0, len, &mut wbuf, d);
+    }
+    let first: Conn = send_frame(&io, c, op, false, &msg, 0, PIECE, &mut wbuf, d);
+    if first.event != 0 {
+        return first;
+    }
+    let mut cur: Conn = first;
+    let mut at: usize = PIECE;
+    while len - at > PIECE
+        invariant at <= len && len <= msg.len() && ws_proto::proto_ok(cur.p)
+        invariant cur.start == c.start && cur.end == c.end
+        decreases len - at
+    {
+        let k: Conn = send_frame(&io, cur, 0, false, &msg, at, at + PIECE, &mut wbuf, d);
+        if k.event != 0 {
+            return k;
+        }
+        cur = k;
+        at = at + PIECE;
+    }
+    send_frame(&io, cur, 0, true, &msg, at, len, &mut wbuf, d)
+}
+
+partial fn serve(io: &Io, inb: &mut [u8], msg: &mut [u8], ctl: &mut [u8], wbuf: &mut [u8], mode: u64, idx: u64) -> u64
+    uses io, net, time, rand
+{
+    let mut clock: deadline::Clock = deadline::clock();
+    let d0: u64 = clock.after(IDLE_MS);
+    let c0: Conn = server_handshake(&io, &mut inb, &mut wbuf, mode == 2, MAX_MESSAGE, MAX_FRAME, d0);
+    if c0.event != 0 {
+        line(idx, L_HANDSHAKE, c0.event);
+        println();
+        return 0;
+    }
+    echo_loop(&io, c0, &mut inb, &mut msg, &mut ctl, &mut wbuf, mode, idx)
+}
+
+/// Echo until the peer closes or something fails; prints the connection's line.
+partial fn echo_loop(io: &Io, c0: Conn, inb: &mut [u8], msg: &mut [u8], ctl: &mut [u8], wbuf: &mut [u8], mode: u64, idx: u64) -> u64
+    uses io, net, time, rand
+    requires ws_conn::conn_ok(c0, inb.len() as int)
+{
+    let mut clock: deadline::Clock = deadline::clock();
+    let mut c: Conn = c0;
+    let mut msgs: u64 = 0;
+    while msgs < NEVER
+        invariant ws_conn::conn_ok(c, inb.len() as int)
+        invariant inb.len() == old(inb).len() && msg.len() == old(msg).len()
+        invariant ctl.len() == old(ctl).len() && wbuf.len() == old(wbuf).len()
+    {
+        let wait: u64 = if mode == 3 { TICK_MS } else { IDLE_MS };
+        let d: u64 = clock.after(wait);
+        let e: Conn = read_event(&io, c, &mut inb, &mut msg, &mut ctl, &mut wbuf, d);
+        if e.event == E_TIMEOUT && mode == 3 {
+            let dt: u64 = clock.after(IDLE_MS);
+            let t: Conn = send_frame(&io, e, 1, true, b"tick", 0, 4, &mut wbuf, dt);
+            if t.event != 0 {
+                line(idx, L_SEND, t.event);
+                print_str(" msgs ");
+                print_uint(msgs);
+                println();
+                return msgs;
+            }
+            c = Conn { p: t.p, start: e.start, end: e.end, event: 0, len: 0, code: 0 };
+        } else if e.event == EV_TEXT || e.event == EV_BINARY {
+            let op: u8 = if e.event == EV_TEXT { 1 } else { 2 };
+            let k: Conn = echo(&io, e, op, &msg, e.len, mode == 1, &mut wbuf, d);
+            if k.event != 0 {
+                line(idx, L_SEND, k.event);
+                print_str(" msgs ");
+                print_uint(msgs);
+                println();
+                return msgs;
+            }
+            if msgs < NEVER {
+                msgs = msgs + 1;
+            }
+            c = Conn { p: k.p, start: e.start, end: e.end, event: 0, len: 0, code: 0 };
+        } else if e.event == EV_PING || e.event == EV_PONG {
+            c = e;
+        } else if e.event == EV_CLOSE {
+            line(idx, L_CLOSE, e.code as i64);
+            print_str(" ");
+            print_uint(e.len as u64);
+            print_str(" msgs ");
+            print_uint(msgs);
+            println();
+            return msgs;
+        } else if e.event < 0 && e.event >= -34 {
+            let code: u16 = error_code(e.event);
+            let k: Conn = send_close(&io, e, code, b"", &mut wbuf, d);
+            line(idx, L_ERROR, e.event);
+            print_str(" sent ");
+            print_uint(code as u64);
+            print_str(" msgs ");
+            print_uint(msgs);
+            print_str(" len ");
+            print_uint(e.len as u64);
+            println();
+            return msgs;
+        } else {
+            line(idx, L_IO, e.event);
+            print_str(" msgs ");
+            print_uint(msgs);
+            print_str(" len ");
+            print_uint(e.len as u64);
+            println();
+            return msgs;
+        }
+    }
+    msgs
+}
+
+/// The stream `Upgraded::into_stream` handed over, as a `ws_io::Io`.
+fn to_io(r: Result<Result<socket::TcpStream, socket::TlsStream>, i64>) -> Io {
+    match r {
+        Ok(inner) => {
+            match inner {
+                Ok(t) => {
+                    return Io::Tcp(t);
+                }
+                Err(t) => {
+                    return Io::Tls(t);
+                }
+            }
+        }
+        Err(_) => {
+            return Io::Gone;
+        }
+    }
+}
+
+/// MODE 4: actix_web reads the request head; the WebSocket library judges it and
+/// computes the accept value; actix_web writes the 101 and hands over the bytes and
+/// the stream.
+partial fn actix_session(conn: aw_conn::Conn, srv: &aw_server::Server, cfg: &aw_config::Settings, inb: &mut [u8], msg: &mut [u8], ctl: &mut [u8], wbuf: &mut [u8], idx: u64) -> u64
+    uses io, alloc, net, thread, time, rand
+{
+    let mut st: aw_conn::State = aw_conn::state(&srv);
+    let got: Option<aw_conn::Request> = conn.next(&mut st, &cfg);
+    match got {
+        None => {
+            let c: i64 = conn.close(&st, &cfg);
+            line(idx, L_HANDSHAKE, -71);
+            print_str(" http");
+            println();
+            return 0;
+        }
+        Some(req) => {
+            let head: [usize; 6] = [req.data.method_s, req.data.method_e, req.data.target_s, req.data.target_e, req.data.minor, req.data.count];
+            let mut key: [usize; 2] = [0usize; 2];
+            let v: i64 = check_request(&req.data.head, &head, &req.data.fields, req.data.count, false, &mut key);
+            let mut acc: [u8; 28] = [0u8; 28];
+            let mut an: usize = 0;
+            if v == HS_OK {
+                an = accept_key(&req.data.head, key[0], key[1], &mut acc);
+            }
+            if v != HS_OK || an != 28 {
+                let body: [u8; 76] = [
+                    123, 34, 99, 111, 100, 101, 34, 58, 34, 87, 69, 66, 83, 79, 67, 75, 69, 84, 95, 85,
+                    80, 71, 82, 65, 68, 69, 95, 82, 69, 81, 85, 73, 82, 69, 68, 34, 44, 34, 109, 101,
+                    115, 115, 97, 103, 101, 34, 58, 34, 119, 101, 98, 115, 111, 99, 107, 101, 116, 32,
+                    117, 112, 103, 114, 97, 100, 101, 32, 114, 101, 113, 117, 105, 114, 101, 100, 34, 125,
+                ];
+                let resp: aw_response::Response = aw_response::json(400, &body);
+                let ok: bool = conn.respond(&mut st, req, resp, &cfg);
+                let c: i64 = conn.close(&st, &cfg);
+                line(idx, L_HANDSHAKE, v);
+                println();
+                return 0;
+            }
+            let mut resp: aw_response::Response = aw_response::new(101);
+            let a: bool = resp.header(b"upgrade", b"websocket");
+            let b: bool = resp.header(b"sec-websocket-accept", &acc);
+            let up: Option<aw_conn::Upgraded> = conn.upgrade(&mut st, req, resp, &cfg);
+            match up {
+                None => {
+                    line(idx, L_HANDSHAKE, -72);
+                    println();
+                    return 0;
+                }
+                Some(u) => {
+                    let held: usize = st.buffered();
+                    let n: usize = st.take_buffered_into(&mut inb);
+                    let io: Io = to_io(u.into_stream());
+                    if n != held {
+                        line(idx, L_HANDSHAKE, -73);
+                        println();
+                        let c1: i64 = io_close(io);
+                        return 0;
+                    }
+                    let c0: Conn = ws_conn::open(true, MAX_MESSAGE, MAX_FRAME, n);
+                    let m: u64 = echo_loop(&io, c0, &mut inb, &mut msg, &mut ctl, &mut wbuf, 0, idx);
+                    let c2: i64 = io_close(io);
+                    return m;
+                }
+            }
+        }
+    }
+}
+
+partial fn main() -> u8
+    uses io, env, fs, alloc, net, time, thread, rand
+{
+    let count: u64 = arg_number(1);
+    let port_arg: u64 = arg_number(2);
+    let mode: u64 = arg_number(3);
+    let cert_path: Vec<u8> = arg_bytes(4);
+    let key_path: Vec<u8> = arg_bytes(5);
+    let cert: Vec<u8> = read_file(&cert_path);
+    let key: Vec<u8> = read_file(&key_path);
+    let tls: bool = cert.len() > 0 && key.len() > 0;
+    if (cert_path.len() > 0 || key_path.len() > 0) && !tls {
+        print_str("cannot read the certificate or key file");
+        println();
+        return 1;
+    }
+    let alpn: [u8; 9] = [8, 104, 116, 116, 112, 47, 49, 46, 49];
+    let port: u16 = if port_arg <= 65535 { port_arg as u16 } else { 0 };
+    let opened: Result<socket::TcpListener, socket::NetError> = socket::listen(b"127.0.0.1", port, 128);
+    let listener: socket::TcpListener = match opened {
+        Ok(l) => l,
+        Err(e) => {
+            print_str("listen failed ");
+            print_int(e.status);
+            println();
+            return 1;
+        }
+    };
+    let bound: Result<u16, socket::NetError> = listener.local_port();
+    match bound {
+        Ok(p) => {
+            print_str("port ");
+            print_uint(p as u64);
+            println();
+        }
+        Err(_) => {
+            let c: i64 = listener.close();
+            return 1;
+        }
+    }
+    let mut inb: Vec<u8> = zeros(INB);
+    let mut msg: Vec<u8> = zeros(MSG);
+    let mut wbuf: Vec<u8> = zeros(WBUF);
+    let mut ctl: [u8; 125] = [0u8; 125];
+    if inb.len() != INB || msg.len() != MSG || wbuf.len() != WBUF {
+        print_str("out of memory");
+        println();
+        let c: i64 = listener.close();
+        return 1;
+    }
+    let cfg: aw_config::Settings = aw_config::defaults();
+    let made: Option<aw_server::Server> = aw_server::new(16);
+    let srv: aw_server::Server = match made {
+        Some(v) => v,
+        None => {
+            let c: i64 = listener.close();
+            return 1;
+        }
+    };
+    let mut clock: deadline::Clock = deadline::clock();
+    let mut served: u64 = 0;
+    while served < count {
+        let d: u64 = clock.after(60000);
+        let conn: Result<socket::TcpStream, socket::NetError> = listener.accept(d);
+        match conn {
+            Ok(s) => {
+                if mode == 4 {
+                    let opened: Option<aw_conn::Conn> = if tls {
+                        aw_conn::open_tls(Some(s), &cert, &key, &alpn, IDLE_MS)
+                    } else {
+                        aw_conn::open(Some(s))
+                    };
+                    match opened {
+                        Some(conn) => {
+                            let n: u64 = actix_session(conn, &srv, &cfg, &mut inb, &mut msg, &mut ctl, &mut wbuf, served);
+                        }
+                        None => {
+                            line(served, L_HANDSHAKE, -70);
+                            print_str(" tls");
+                            println();
+                        }
+                    }
+                } else if tls {
+                    let d2: u64 = clock.after(IDLE_MS);
+                    let up: Result<socket::TlsStream, socket::NetError> = s.tls_server_no_client_auth(&cert, &key, &alpn, d2);
+                    match up {
+                        Ok(t) => {
+                            let io: Io = Io::Tls(t);
+                            let n: u64 = serve(&io, &mut inb, &mut msg, &mut ctl, &mut wbuf, mode, served);
+                            let closed: i64 = io_close(io);
+                        }
+                        Err(e) => {
+                            line(served, L_HANDSHAKE, e.status);
+                            print_str(" tls");
+                            println();
+                        }
+                    }
+                } else {
+                    let io: Io = Io::Tcp(s);
+                    let n: u64 = serve(&io, &mut inb, &mut msg, &mut ctl, &mut wbuf, mode, served);
+                    let closed: i64 = io_close(io);
+                }
+                served = served + 1;
+            }
+            Err(e) => {
+                print_str("accept failed ");
+                print_int(e.status);
+                println();
+                let c: i64 = listener.close();
+                return 1;
+            }
+        }
+    }
+    let c: i64 = listener.close();
+    print_str("done ");
+    print_uint(served);
+    println();
+    0
+}

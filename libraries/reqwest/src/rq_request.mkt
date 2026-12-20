@@ -1,0 +1,530 @@
+use h1_bytes::TCHAR;
+use h1_bytes::FIELD_BYTE;
+use h1_writer::vec_request_line;
+use h1_writer::vec_field;
+use h1_writer::write_decimal;
+use rq_bytes::eq_ci;
+use rq_bytes::lower;
+use rq_bytes::put;
+use rq_bytes::zeroed;
+use rq_error::P_NONE;
+
+const B64: [u8; 64] = [
+    65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90,
+    97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122,
+    48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 43, 47,
+];
+
+fn refused(status: i64) -> RqError
+    ensures result.kind == Kind::Invalid && result.status == status
+{
+    RqError { kind: Kind::Invalid, phase: P_NONE, status: status, sent: false }
+}
+
+fn no_memory() -> RqError
+    ensures result.kind == Kind::NoMemory
+{
+    RqError { kind: Kind::NoMemory, phase: P_NONE, status: -12, sent: false }
+}
+
+fn is_tchar(b: u8) -> bool {
+    TCHAR[b as usize] == 1
+}
+
+pub fn method_ok(m: &[u8]) -> bool {
+    let n: usize = m.len();
+    if n == 0 || n > 64 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n == m.len()
+        decreases n - i
+    {
+        if !is_tchar(m[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+/// `name` equals the lower-case literal `lit` ignoring case.
+fn named(name: &[u8], lit: &[u8]) -> bool {
+    if name.len() != lit.len() {
+        return false;
+    }
+    eq_ci(&name, 0, &lit, 0, lit.len())
+}
+
+pub fn reserved_name(name: &[u8]) -> bool {
+    if name.len() == 0 {
+        return false;
+    }
+    named(&name, b"host") || named(&name, b"content-length") || named(&name, b"transfer-encoding")
+        || named(&name, b"connection") || named(&name, b"keep-alive") || named(&name, b"proxy-connection")
+        || named(&name, b"te") || named(&name, b"trailer") || named(&name, b"upgrade")
+}
+
+/// Parse `uri` and put its exact serialization in `out` and its spans in
+/// `u`. 0, `rq_error::E_URL` or `E_NO_MEMORY`.
+fn parse_into(uri: &[u8], out: &mut Vec<u8>, u: &mut Url) -> i64
+    uses alloc
+    ensures result == 0 || result == rq_error::E_URL || result == E_NO_MEMORY
+{
+    if uri.len() < 8 || uri.len() > url::MAX_INPUT {
+        return rq_error::E_URL;
+    }
+    // The serialization is at most three times the input plus one byte
+    // (`'` becomes `%27`, an empty path becomes `/`).
+    let cap: usize = 3 * uri.len() + 8;
+    let mut buf: Vec<u8> = zeroed(cap);
+    if buf.len() != cap {
+        return E_NO_MEMORY;
+    }
+    let parsed: Url = url::parse(&uri, &mut buf);
+    if !parsed.ok || parsed.len > buf.len() {
+        return rq_error::E_URL;
+    }
+    let exact: Vec<u8> = rq_bytes::copy_of(&buf[0..parsed.len]);
+    if exact.len() != parsed.len {
+        return E_NO_MEMORY;
+    }
+    let prior: Vec<u8> = mem_replace(&mut out, exact);
+    u = parsed;
+    0
+}
+
+pub fn request(method: &[u8], uri: &[u8]) -> Result<Request, RqError> {
+    if !method_ok(&method) {
+        return Err(refused(rq_error::E_METHOD));
+    }
+    let mut exact: Vec<u8> = vec_new();
+    let mut u: Url = url::FAILED;
+    let pr: i64 = parse_into(&uri, &mut exact, &mut u);
+    if pr == E_NO_MEMORY {
+        return Err(no_memory());
+    }
+    if pr != 0 {
+        return Err(refused(rq_error::E_URL));
+    }
+    let mv: Vec<u8> = rq_bytes::copy_of(&method);
+    if mv.len() != method.len() {
+        return Err(no_memory());
+    }
+    let f: Vec<u8> = vec_new();
+    let b: Vec<u8> = vec_new();
+    Ok(Request { method: mv, url: exact, fields: f, body: b, timeout_ms: 0 })
+}
+
+/// 0 when `name: value` may be appended, else the refusal.
+fn check_field(name: &[u8], value: &[u8]) -> i64
+    ensures result == 0 || result == E_NAME || result == E_VALUE || result == E_RESERVED
+    ensures name.len() == 0 ==> result == E_NAME
+    ensures result == 0 ==> name.len() >= 1 && name.len() <= MAX_NAME && value.len() <= MAX_VALUE
+{
+    let n: usize = name.len();
+    if n == 0 || n > MAX_NAME {
+        return E_NAME;
+    }
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n == name.len()
+        decreases n - i
+    {
+        if !is_tchar(name[i]) {
+            return E_NAME;
+        }
+        i = i + 1;
+    }
+    if reserved_name(&name) {
+        return E_RESERVED;
+    }
+    let v: usize = value.len();
+    if v > MAX_VALUE {
+        return E_VALUE;
+    }
+    if v > 0 {
+        let a: u8 = value[0];
+        let z: u8 = value[v - 1];
+        if a == 32 || a == 9 || z == 32 || z == 9 {
+            return E_VALUE;
+        }
+    }
+    let mut k: usize = 0;
+    while k < v
+        invariant k <= v && v == value.len()
+        decreases v - k
+    {
+        if FIELD_BYTE[value[k] as usize] != 1 {
+            return E_VALUE;
+        }
+        k = k + 1;
+    }
+    0
+}
+
+/// Push one byte when the vector has room reserved for it.
+fn push_reserved(v: &mut Vec<u8>, b: u8) -> bool {
+    if v.len() >= vec_capacity(&v) {
+        return false;
+    }
+    vec_push(&mut v, b);
+    true
+}
+
+/// Extend by `s` when the vector has room reserved for it.
+fn extend_reserved(v: &mut Vec<u8>, s: &[u8]) -> bool {
+    if s.len() > vec_capacity(&v) || v.len() > vec_capacity(&v) - s.len() {
+        return false;
+    }
+    vec_extend_from_slice(&mut v, &s);
+    true
+}
+
+/// The line `lower(name): value\r\n` as a new vector.
+fn field_line(name: &[u8], value: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    requires name.len() <= MAX_NAME && value.len() <= MAX_VALUE
+{
+    let mut line: Vec<u8> = vec_new();
+    let total: usize = name.len() + value.len() + 4;
+    let ok: bool = vec_try_reserve(&mut line, total);
+    if !ok {
+        return None;
+    }
+    let n: usize = name.len();
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n == name.len()
+        decreases n - i
+    {
+        let pushed: bool = push_reserved(&mut line, lower(name[i]));
+        if !pushed {
+            return None;
+        }
+        i = i + 1;
+    }
+    let c: bool = push_reserved(&mut line, 58);
+    let s: bool = push_reserved(&mut line, 32);
+    let e: bool = extend_reserved(&mut line, &value);
+    let r: bool = push_reserved(&mut line, 13);
+    let l: bool = push_reserved(&mut line, 10);
+    if !c || !s || !e || !r || !l {
+        return None;
+    }
+    Some(line)
+}
+
+pub fn field(fields: &mut Vec<u8>, name: &[u8], value: &[u8]) -> i64 {
+    let checked: i64 = check_field(&name, &value);
+    if checked != 0 {
+        return checked;
+    }
+    let made: Option<Vec<u8>> = field_line(&name, &value);
+    let line: Vec<u8> = match made {
+        Some(v) => v,
+        None => {
+            return E_NO_MEMORY;
+        }
+    };
+    let appended: bool = put(&mut fields, &line);
+    if !appended {
+        return E_NO_MEMORY;
+    }
+    0
+}
+
+/// The index just past the next LF at or after `pos`, or the end.
+fn line_after(f: &[u8], pos: usize) -> usize
+    requires pos < f.len()
+    ensures result > pos && result <= f.len()
+{
+    let n: usize = f.len();
+    let mut i: usize = pos;
+    while i < n
+        invariant pos <= i && i <= n && n == f.len()
+        decreases n - i
+    {
+        if f[i] == 10 {
+            return i + 1;
+        }
+        i = i + 1;
+    }
+    n
+}
+
+pub fn has_field(fields: &[u8], name: &[u8]) -> bool {
+    let n: usize = fields.len();
+    let nl: usize = name.len();
+    if nl == 0 {
+        return false;
+    }
+    let mut pos: usize = 0;
+    while pos < n
+        invariant pos <= n && n == fields.len() && nl == name.len() && nl >= 1
+        decreases n - pos
+    {
+        if nl < n - pos && eq_ci(&fields, pos, &name, 0, nl) {
+            if fields[pos + nl] == 58 {
+                return true;
+            }
+        }
+        pos = line_after(&fields, pos);
+    }
+    false
+}
+
+/// `prefix` followed by `rest` as a new vector.
+fn joined(prefix: &[u8], rest: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    requires prefix.len() <= 64 && rest.len() <= MAX_VALUE
+{
+    let mut v: Vec<u8> = vec_new();
+    let ok: bool = vec_try_reserve(&mut v, prefix.len() + rest.len());
+    if !ok {
+        return None;
+    }
+    let a: bool = extend_reserved(&mut v, &prefix);
+    let b: bool = extend_reserved(&mut v, &rest);
+    if !a || !b {
+        return None;
+    }
+    Some(v)
+}
+
+pub fn bearer_auth(fields: &mut Vec<u8>, token: &[u8]) -> i64 {
+    if token.len() > MAX_VALUE - 7 {
+        return E_VALUE;
+    }
+    // Refuse a token the field check would refuse before allocating.
+    let checked: i64 = check_field(b"authorization", &token);
+    if checked != 0 {
+        return checked;
+    }
+    let made: Option<Vec<u8>> = joined(b"Bearer ", &token);
+    let value: Vec<u8> = match made {
+        Some(v) => v,
+        None => {
+            return E_NO_MEMORY;
+        }
+    };
+    let r: i64 = field(&mut fields, b"authorization", &value);
+    if r > 0 {
+        return E_NO_MEMORY;
+    }
+    r
+}
+
+pub fn base64_append(out: &mut Vec<u8>, input: &[u8]) -> bool {
+    let n: usize = input.len();
+    if n > MAX_VALUE {
+        return false;
+    }
+    let mut enc: Vec<u8> = vec_new();
+    let ok: bool = vec_try_reserve(&mut enc, n / 3 * 4 + 4);
+    if !ok {
+        return false;
+    }
+    let mut i: usize = 0;
+    while n - i >= 3
+        invariant i <= n && n == input.len()
+        decreases n - i
+    {
+        let a: usize = input[i] as usize;
+        let b: usize = input[i + 1] as usize;
+        let c: usize = input[i + 2] as usize;
+        let p0: bool = push_reserved(&mut enc, B64[a / 4]);
+        let p1: bool = push_reserved(&mut enc, B64[(a % 4) * 16 + b / 16]);
+        let p2: bool = push_reserved(&mut enc, B64[(b % 16) * 4 + c / 64]);
+        let p3: bool = push_reserved(&mut enc, B64[c % 64]);
+        if !p0 || !p1 || !p2 || !p3 {
+            return false;
+        }
+        i = i + 3;
+    }
+    let left: usize = n - i;
+    if left == 1 {
+        let a: usize = input[i] as usize;
+        let p0: bool = push_reserved(&mut enc, B64[a / 4]);
+        let p1: bool = push_reserved(&mut enc, B64[(a % 4) * 16]);
+        let p2: bool = push_reserved(&mut enc, 61);
+        let p3: bool = push_reserved(&mut enc, 61);
+        if !p0 || !p1 || !p2 || !p3 {
+            return false;
+        }
+    }
+    if left == 2 {
+        let a: usize = input[i] as usize;
+        let b: usize = input[i + 1] as usize;
+        let p0: bool = push_reserved(&mut enc, B64[a / 4]);
+        let p1: bool = push_reserved(&mut enc, B64[(a % 4) * 16 + b / 16]);
+        let p2: bool = push_reserved(&mut enc, B64[(b % 16) * 4]);
+        let p3: bool = push_reserved(&mut enc, 61);
+        if !p0 || !p1 || !p2 || !p3 {
+            return false;
+        }
+    }
+    put(&mut out, &enc)
+}
+
+pub fn basic_auth(fields: &mut Vec<u8>, user: &[u8], password: &[u8]) -> i64 {
+    if user.len() > 65536 || password.len() > 65536 {
+        return E_VALUE;
+    }
+    let mut raw: Vec<u8> = vec_new();
+    let ok: bool = vec_try_reserve(&mut raw, user.len() + password.len() + 1);
+    if !ok {
+        return E_NO_MEMORY;
+    }
+    let a: bool = extend_reserved(&mut raw, &user);
+    let c: bool = push_reserved(&mut raw, 58);
+    let b: bool = extend_reserved(&mut raw, &password);
+    if !a || !b || !c {
+        return E_NO_MEMORY;
+    }
+    let mut value: Vec<u8> = vec_new();
+    let p: bool = put(&mut value, b"Basic ");
+    if !p {
+        return E_NO_MEMORY;
+    }
+    let e: bool = base64_append(&mut value, &raw);
+    if !e {
+        return E_NO_MEMORY;
+    }
+    let r: i64 = field(&mut fields, b"authorization", &value);
+    if r > 0 {
+        return E_NO_MEMORY;
+    }
+    r
+}
+
+pub fn set_body(body: &mut Vec<u8>, bytes: &[u8]) -> i64 {
+    let v: Vec<u8> = rq_bytes::copy_of(&bytes);
+    if v.len() != bytes.len() {
+        return E_NO_MEMORY;
+    }
+    let prior: Vec<u8> = mem_replace(&mut body, v);
+    0
+}
+
+/// Set the body and, unless one is present, the content type.
+fn typed_body(fields: &mut Vec<u8>, body: &mut Vec<u8>, bytes: &[u8], media: &[u8]) -> i64
+    uses alloc
+    ensures result == 0 || result == E_NO_MEMORY
+{
+    let v: Vec<u8> = rq_bytes::copy_of(&bytes);
+    if v.len() != bytes.len() {
+        return E_NO_MEMORY;
+    }
+    if !has_field(&fields, b"content-type") {
+        let r: i64 = field(&mut fields, b"content-type", &media);
+        if r != 0 {
+            return E_NO_MEMORY;
+        }
+    }
+    let prior: Vec<u8> = mem_replace(&mut body, v);
+    0
+}
+
+pub fn json(fields: &mut Vec<u8>, body: &mut Vec<u8>, bytes: &[u8]) -> i64 {
+    typed_body(&mut fields, &mut body, &bytes, b"application/json")
+}
+
+pub fn form(fields: &mut Vec<u8>, body: &mut Vec<u8>, encoded: &[u8]) -> i64 {
+    typed_body(&mut fields, &mut body, &encoded, b"application/x-www-form-urlencoded")
+}
+
+/// `form_urlencoded::byte_serialize(part)` appended to `v`.
+fn encode_into(v: &mut Vec<u8>, part: &[u8]) -> bool
+    uses alloc
+    requires part.len() <= url::MAX_PART
+{
+    if part.len() == 0 {
+        return true;
+    }
+    let want: usize = 3 * part.len();
+    let mut tmp: Vec<u8> = zeroed(want);
+    if tmp.len() != want {
+        return false;
+    }
+    let w: url::Written = url::form_serialize(&part, &mut tmp);
+    if !w.ok || w.n > tmp.len() {
+        return false;
+    }
+    put(&mut v, &tmp[0..w.n])
+}
+
+pub fn form_append(body: &mut Vec<u8>, name: &[u8], value: &[u8]) -> i64 {
+    if name.len() > url::MAX_PART || value.len() > url::MAX_PART {
+        return E_TOO_LONG;
+    }
+    let mut pair: Vec<u8> = vec_new();
+    if body.len() > 0 {
+        let amp: bool = put(&mut pair, b"&");
+        if !amp {
+            return E_NO_MEMORY;
+        }
+    }
+    let a: bool = encode_into(&mut pair, &name);
+    if !a {
+        return E_NO_MEMORY;
+    }
+    let eq: bool = put(&mut pair, b"=");
+    if !eq {
+        return E_NO_MEMORY;
+    }
+    let b: bool = encode_into(&mut pair, &value);
+    if !b {
+        return E_NO_MEMORY;
+    }
+    let appended: bool = put(&mut body, &pair);
+    if !appended {
+        return E_NO_MEMORY;
+    }
+    0
+}
+
+pub fn write_head(method: &[u8], uri: &[u8], u: Url, fields: &[u8], body_len: usize, accept_any: bool, out: &mut Vec<u8>) -> i64 {
+    if !url::valid(u, uri.len()) {
+        return E_TARGET;
+    }
+    if !method_ok(&method) {
+        return E_METHOD;
+    }
+    let line: bool = vec_request_line(&mut out, &method, &uri[u.path_start..u.query_end]);
+    if !line {
+        return E_TARGET;
+    }
+    let f: bool = put(&mut out, &fields);
+    if !f {
+        return E_NO_MEMORY;
+    }
+    if accept_any && !has_field(&fields, b"accept") {
+        let a: bool = put(&mut out, b"accept: */*\r\n");
+        if !a {
+            return E_NO_MEMORY;
+        }
+    }
+    let h: bool = vec_field(&mut out, b"host", &uri[u.host_start..u.path_start]);
+    if !h {
+        return E_TARGET;
+    }
+    if body_len > 0 {
+        let mut digits: [u8; 24] = [0u8; 24];
+        let n: i64 = write_decimal(&mut digits, 0, body_len as u64);
+        if n < 1 || n > 24 {
+            return E_NO_MEMORY;
+        }
+        let k: usize = n as usize;
+        let c: bool = vec_field(&mut out, b"content-length", &digits[0..k]);
+        if !c {
+            return E_NO_MEMORY;
+        }
+    }
+    let end: bool = put(&mut out, b"\r\n");
+    if !end {
+        return E_NO_MEMORY;
+    }
+    0
+}

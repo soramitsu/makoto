@@ -1,0 +1,691 @@
+// web::Query / web::Form decoding: bodies. Contracts are in serde_urlencoded.spec.mkt.
+
+use url::Pair;
+
+const FAIL: Written = Written { ok: false, n: 0 };
+const START: Written = Written { ok: true, n: 0 };
+
+/// A name of a names string: `names[s..e]` when `ok`.
+#[derive(Copy)]
+struct Span {
+    ok: bool,
+    s: usize,
+    e: usize,
+}
+
+const NO_SPAN: Span = Span { ok: false, s: 0, e: 0 };
+
+/// The value of a hexadecimal digit (either case), or 16.
+fn hex_val(b: u8) -> u8
+    ensures result <= 16
+{
+    if b >= 48 && b <= 57 {
+        return b - 48;
+    }
+    if b >= 65 && b <= 70 {
+        return b - 55;
+    }
+    if b >= 97 && b <= 102 {
+        return b - 87;
+    }
+    16
+}
+
+/// How many input bytes the decoded byte at `p` takes: 3 for a complete `%XX` inside
+/// `[p, e)`, else 1 (form_urlencoded `replace_plus`, then `percent_decode` on the slice).
+fn dec_width(input: &[u8], p: usize, e: usize) -> usize
+    requires p < e && e <= input.len()
+    ensures result == 1 || result == 3
+    ensures result <= e - p
+{
+    if input[p] == 37 && e - p >= 3 {
+        if hex_val(input[p + 1]) < 16 && hex_val(input[p + 2]) < 16 {
+            return 3;
+        }
+    }
+    1
+}
+
+/// The decoded byte at `p`: `+` is a space, a complete `%XX` its byte, anything else itself.
+fn dec_byte(input: &[u8], p: usize, e: usize) -> u8
+    requires p < e && e <= input.len()
+{
+    let b: u8 = input[p];
+    if b == 43 {
+        return 32;
+    }
+    if b == 37 && e - p >= 3 {
+        let h: u8 = hex_val(input[p + 1]);
+        let l: u8 = hex_val(input[p + 2]);
+        if h < 16 && l < 16 {
+            return h * 16 + l;
+        }
+    }
+    b
+}
+
+/// The decoded bytes of `input[s..e]` equal `lit[ls..le]`.
+fn dec_equals(input: &[u8], s: usize, e: usize, lit: &[u8], ls: usize, le: usize) -> bool
+    requires s <= e && e <= input.len() && ls <= le && le <= lit.len()
+{
+    let mut p: usize = s;
+    let mut q: usize = ls;
+    while p < e
+        invariant s <= p && p <= e && e <= input.len()
+        invariant ls <= q && q <= le && le <= lit.len()
+        decreases e - p
+    {
+        if q >= le {
+            return false;
+        }
+        if dec_byte(&input, p, e) != lit[q] {
+            return false;
+        }
+        p += dec_width(&input, p, e);
+        q += 1;
+    }
+    q == le
+}
+
+pub fn next_pair(input: &[u8], at: usize) -> Entry {
+    if input.len() > MAX_INPUT {
+        return LONG_ENTRY;
+    }
+    let p: Pair = url::form_next(&input, at);
+    if !p.found {
+        return NO_ENTRY;
+    }
+    Entry {
+        kind: PAIR,
+        key_start: p.name_start,
+        key_end: p.name_end,
+        value_start: p.value_start,
+        value_end: p.value_end,
+        next: p.next,
+    }
+}
+
+/// One unit of `String::from_utf8_lossy` over the decoded bytes of `input[p..e]`: `raw`
+/// input bytes holding `count` decoded bytes, which form one UTF-8 character when `valid`
+/// and one replaced chunk otherwise (Rust 1.99.1 `Utf8Chunks::next`).
+#[derive(Copy)]
+struct Unit {
+    raw: usize,
+    count: usize,
+    valid: bool,
+}
+
+/// `utf8_char_width`: 2, 3 or 4 for a lead byte, 0 for a byte that cannot start a character.
+fn lead_width(b: u8) -> usize
+    ensures result == 0 || result == 2 || result == 3 || result == 4
+{
+    if b >= 194 && b <= 223 {
+        return 2;
+    }
+    if b >= 224 && b <= 239 {
+        return 3;
+    }
+    if b >= 240 && b <= 244 {
+        return 4;
+    }
+    0
+}
+
+/// The second byte allowed after lead `b0` (`Utf8Chunks::next`'s match on `(byte, next)`).
+fn second_ok(b0: u8, b1: u8) -> bool {
+    if b0 == 224 {
+        return b1 >= 160 && b1 <= 191;
+    }
+    if b0 == 237 {
+        return b1 >= 128 && b1 <= 159;
+    }
+    if b0 == 240 {
+        return b1 >= 144 && b1 <= 191;
+    }
+    if b0 == 244 {
+        return b1 >= 128 && b1 <= 143;
+    }
+    b1 >= 128 && b1 <= 191
+}
+
+fn is_cont(b: u8) -> bool {
+    b >= 128 && b <= 191
+}
+
+fn unit_at(input: &[u8], p: usize, e: usize) -> Unit
+    requires p < e && e <= input.len()
+    ensures 1 <= result.count && result.count <= result.raw && result.raw <= e - p
+{
+    let b0: u8 = dec_byte(&input, p, e);
+    let w0: usize = dec_width(&input, p, e);
+    if b0 < 128 {
+        return Unit { raw: w0, count: 1, valid: true };
+    }
+    let need: usize = lead_width(b0);
+    if need == 0 || e - p == w0 {
+        return Unit { raw: w0, count: 1, valid: false };
+    }
+    let p1: usize = p + w0;
+    let b1: u8 = dec_byte(&input, p1, e);
+    let w1: usize = dec_width(&input, p1, e);
+    if !second_ok(b0, b1) {
+        return Unit { raw: w0, count: 1, valid: false };
+    }
+    if need == 2 {
+        return Unit { raw: w0 + w1, count: 2, valid: true };
+    }
+    if e - p1 == w1 {
+        return Unit { raw: w0 + w1, count: 2, valid: false };
+    }
+    let p2: usize = p1 + w1;
+    let b2: u8 = dec_byte(&input, p2, e);
+    let w2: usize = dec_width(&input, p2, e);
+    if !is_cont(b2) {
+        return Unit { raw: w0 + w1, count: 2, valid: false };
+    }
+    if need == 3 {
+        return Unit { raw: w0 + w1 + w2, count: 3, valid: true };
+    }
+    if e - p2 == w2 {
+        return Unit { raw: w0 + w1 + w2, count: 3, valid: false };
+    }
+    let p3: usize = p2 + w2;
+    let b3: u8 = dec_byte(&input, p3, e);
+    let w3: usize = dec_width(&input, p3, e);
+    if !is_cont(b3) {
+        return Unit { raw: w0 + w1 + w2, count: 3, valid: false };
+    }
+    Unit { raw: w0 + w1 + w2 + w3, count: 4, valid: true }
+}
+
+/// The length of the decoded text of `input[s..e]`.
+fn decoded_size(input: &[u8], s: usize, e: usize) -> usize
+    requires s <= e && e <= input.len() && e - s <= MAX_INPUT
+    ensures result <= 3 * (e - s)
+{
+    let mut need: usize = 0;
+    let mut p: usize = s;
+    while p < e
+        invariant s <= p && p <= e && e <= input.len() && e - s <= MAX_INPUT && need <= 3 * (p - s)
+        decreases e - p
+    {
+        let u: Unit = unit_at(&input, p, e);
+        if u.valid {
+            need += u.count;
+        } else {
+            need += 3;
+        }
+        p += u.raw;
+    }
+    need
+}
+
+pub fn decode(input: &[u8], start: usize, end: usize, out: &mut [u8]) -> Written {
+    if start > end || end > input.len() || end - start > MAX_INPUT {
+        return FAIL;
+    }
+    let need: usize = decoded_size(&input, start, end);
+    if need > out.len() {
+        return FAIL;
+    }
+    let mut q: usize = 0;
+    let mut p: usize = start;
+    while p < end
+        invariant start <= p && p <= end && end <= input.len() && end - start <= MAX_INPUT
+        invariant q <= 3 * (p - start) && q <= out.len()
+        decreases end - p
+    {
+        let u: Unit = unit_at(&input, p, end);
+        let add: usize = if u.valid { u.count } else { 3 };
+        if out.len() - q < add {
+            return FAIL;
+        }
+        if u.valid {
+            // Copy the character's decoded bytes.
+            let mut r: usize = p;
+            let mut k: usize = 0;
+            while k < u.count
+                invariant k <= u.count && q + u.count <= out.len()
+                invariant p <= r && r <= end && end <= input.len()
+                decreases u.count - k
+            {
+                if r < end {
+                    out[q + k] = dec_byte(&input, r, end);
+                    r += dec_width(&input, r, end);
+                }
+                k += 1;
+            }
+        } else {
+            out[q] = 239;
+            out[q + 1] = 191;
+            out[q + 2] = 189;
+        }
+        q += add;
+        p += u.raw;
+    }
+    Written { ok: true, n: q }
+}
+
+pub fn name_count(names: &[u8]) -> usize {
+    if names.len() == 0 {
+        return 0;
+    }
+    let mut count: usize = 1;
+    let mut p: usize = 0;
+    while p < names.len()
+        invariant p <= names.len() && count <= p + 1 && count >= 1
+        decreases names.len() - p
+    {
+        if names[p] == 32 && count <= p {
+            count += 1;
+        }
+        p += 1;
+    }
+    if count > names.len() {
+        return names.len();
+    }
+    count
+}
+
+pub fn name_index(names: &[u8], input: &[u8], start: usize, end: usize) -> usize {
+    let count: usize = name_count(&names);
+    if names.len() == 0 || start > end || end > input.len() {
+        return count;
+    }
+    let mut idx: usize = 0;
+    let mut ns: usize = 0;
+    let mut p: usize = 0;
+    while p < names.len()
+        invariant ns <= p && p <= names.len() && idx <= ns
+        invariant start <= end && end <= input.len()
+        decreases names.len() - p
+    {
+        if names[p] == 32 {
+            if dec_equals(&input, start, end, &names, ns, p) {
+                return idx;
+            }
+            idx += 1;
+            ns = p + 1;
+        }
+        p += 1;
+    }
+    if dec_equals(&input, start, end, &names, ns, names.len()) {
+        return idx;
+    }
+    count
+}
+
+/// Name `index` of a names string.
+fn name_bounds(names: &[u8], index: usize) -> Span
+    ensures result.ok ==> result.s <= result.e && result.e <= names.len()
+{
+    if names.len() == 0 {
+        return NO_SPAN;
+    }
+    let mut idx: usize = 0;
+    let mut ns: usize = 0;
+    let mut p: usize = 0;
+    while p < names.len()
+        invariant ns <= p && p <= names.len()
+        decreases names.len() - p
+    {
+        if names[p] == 32 {
+            if idx == index {
+                return Span { ok: true, s: ns, e: p };
+            }
+            if idx < index {
+                idx += 1;
+            }
+            ns = p + 1;
+        }
+        p += 1;
+    }
+    if idx == index {
+        return Span { ok: true, s: ns, e: names.len() };
+    }
+    NO_SPAN
+}
+
+pub fn parse_unsigned(input: &[u8], start: usize, end: usize, max: u64) -> Unsigned {
+    if start >= end {
+        return Unsigned { error: ERR_EMPTY, value: 0 };
+    }
+    if end > input.len() {
+        return Unsigned { error: ERR_INVALID_DIGIT, value: 0 };
+    }
+    let mut p: usize = start;
+    let first: u8 = dec_byte(&input, p, end);
+    let w0: usize = dec_width(&input, p, end);
+    // `[b'+' | b'-'] => InvalidDigit`: the decoded text is exactly one sign byte.
+    if (first == 43 || first == 45) && w0 == end - p {
+        return Unsigned { error: ERR_INVALID_DIGIT, value: 0 };
+    }
+    if first == 43 {
+        p += w0;
+    }
+    let limit: u64 = max / 10;
+    let last: u64 = max % 10;
+    let mut acc: u64 = 0;
+    while p < end
+        invariant start <= p && p <= end && end <= input.len()
+        invariant acc <= max
+        decreases end - p
+    {
+        let b: u8 = dec_byte(&input, p, end);
+        if b < 48 || b > 57 {
+            return Unsigned { error: ERR_INVALID_DIGIT, value: 0 };
+        }
+        let d: u64 = (b - 48) as u64;
+        if acc > limit || (acc == limit && d > last) {
+            return Unsigned { error: ERR_TOO_LARGE, value: 0 };
+        }
+        acc = acc * 10 + d;
+        p += dec_width(&input, p, end);
+    }
+    Unsigned { error: ERR_NONE, value: acc }
+}
+
+pub fn parse_signed(input: &[u8], start: usize, end: usize, min: i64, max: i64) -> Signed {
+    if start >= end {
+        return Signed { error: ERR_EMPTY, value: 0 };
+    }
+    if end > input.len() {
+        return Signed { error: ERR_INVALID_DIGIT, value: 0 };
+    }
+    let mut p: usize = start;
+    let first: u8 = dec_byte(&input, p, end);
+    let w0: usize = dec_width(&input, p, end);
+    if (first == 43 || first == 45) && w0 == end - p {
+        return Signed { error: ERR_INVALID_DIGIT, value: 0 };
+    }
+    let negative: bool = first == 45;
+    if first == 43 || first == 45 {
+        p += w0;
+    }
+    // The magnitude bound: `max`, or `-min` for a negative number.
+    let bound: u64 = if negative { ((0 - (min + 1)) as u64) + 1 } else { max as u64 };
+    let limit: u64 = bound / 10;
+    let last: u64 = bound % 10;
+    let mut acc: u64 = 0;
+    while p < end
+        invariant start <= p && p <= end && end <= input.len()
+        invariant acc <= bound
+        decreases end - p
+    {
+        let b: u8 = dec_byte(&input, p, end);
+        if b < 48 || b > 57 {
+            return Signed { error: ERR_INVALID_DIGIT, value: 0 };
+        }
+        let d: u64 = (b - 48) as u64;
+        if acc > limit || (acc == limit && d > last) {
+            if negative {
+                return Signed { error: ERR_TOO_SMALL, value: 0 };
+            }
+            return Signed { error: ERR_TOO_LARGE, value: 0 };
+        }
+        acc = acc * 10 + d;
+        p += dec_width(&input, p, end);
+    }
+    if !negative {
+        return Signed { error: ERR_NONE, value: acc as i64 };
+    }
+    if acc == 0 {
+        return Signed { error: ERR_NONE, value: 0 };
+    }
+    Signed { error: ERR_NONE, value: 0 - ((acc - 1) as i64) - 1 }
+}
+
+pub fn parse_bool(input: &[u8], start: usize, end: usize) -> u8 {
+    if start > end || end > input.len() {
+        return BOOL_ERROR;
+    }
+    if dec_equals(&input, start, end, b"true", 0, 4) {
+        return BOOL_TRUE;
+    }
+    if dec_equals(&input, start, end, b"false", 0, 5) {
+        return BOOL_FALSE;
+    }
+    BOOL_ERROR
+}
+
+pub fn first_missing(seen: u64, required: u64) -> usize {
+    let mut i: u32 = 0;
+    while i < 64
+        invariant i <= 64
+        decreases 64 - i
+    {
+        let r: u64 = (required >> i) & 1;
+        let s: u64 = (seen >> i) & 1;
+        if r == 1 && s == 0 {
+            return i as usize;
+        }
+        i += 1;
+    }
+    NONE_MISSING
+}
+
+// ---------------------------------------------------------------------------------------
+// Messages
+// ---------------------------------------------------------------------------------------
+
+/// `lit` appended at `w.n`.
+fn put(out: &mut [u8], w: Written, lit: &[u8]) -> Written
+    ensures result.ok ==> result.n <= out.len()
+    ensures !result.ok ==> result.n == 0
+{
+    if !w.ok || w.n > out.len() || out.len() - w.n < lit.len() {
+        return FAIL;
+    }
+    let base: usize = w.n;
+    let mut k: usize = 0;
+    while k < lit.len()
+        invariant k <= lit.len() && base + lit.len() <= out.len()
+        decreases lit.len() - k
+    {
+        out[base + k] = lit[k];
+        k += 1;
+    }
+    Written { ok: true, n: base + lit.len() }
+}
+
+/// "`" ++ `src[s..e]` ++ "`" appended at `w.n`.
+fn put_quoted(out: &mut [u8], w: Written, src: &[u8], s: usize, e: usize) -> Written
+    ensures result.ok ==> result.n <= out.len()
+    ensures !result.ok ==> result.n == 0
+{
+    if s > e || e > src.len() {
+        return FAIL;
+    }
+    let mut r: Written = put(&mut out, w, b"`");
+    if !r.ok || r.n > out.len() || out.len() - r.n < e - s {
+        return FAIL;
+    }
+    let base: usize = r.n;
+    let mut k: usize = 0;
+    while k < e - s
+        invariant k <= e - s && s <= e && e <= src.len() && base + (e - s) <= out.len()
+        decreases (e - s) - k
+    {
+        out[base + k] = src[s + k];
+        k += 1;
+    }
+    r = Written { ok: true, n: base + (e - s) };
+    r = put(&mut out, r, b"`");
+    r
+}
+
+/// "`" ++ decoded `input[s..e]` ++ "`" appended at `w.n`.
+fn put_decoded(out: &mut [u8], w: Written, input: &[u8], s: usize, e: usize) -> Written
+    ensures result.ok ==> result.n <= out.len()
+    ensures !result.ok ==> result.n == 0
+{
+    let r: Written = put(&mut out, w, b"`");
+    if !r.ok || r.n > out.len() {
+        return FAIL;
+    }
+    let base: usize = r.n;
+    let d: Written = decode(&input, s, e, &mut out[base..out.len()]);
+    if !d.ok {
+        return FAIL;
+    }
+    let r2: Written = Written { ok: true, n: base + d.n };
+    let r3: Written = put(&mut out, r2, b"`");
+    r3
+}
+
+/// The frame's prefix.
+fn put_prefix(out: &mut [u8], frame: u8) -> Written
+    ensures result.ok ==> result.n <= out.len()
+    ensures !result.ok ==> result.n == 0
+{
+    if frame == FRAME_SERDE {
+        return START;
+    }
+    if frame == FRAME_QUERY {
+        let w: Written = put(&mut out, START, b"Query deserialize error: ");
+        return w;
+    }
+    if frame == FRAME_FORM {
+        let w: Written = put(&mut out, START, b"Parse error: ");
+        return w;
+    }
+    FAIL
+}
+
+/// The frame's suffix.
+fn put_suffix(out: &mut [u8], w: Written, frame: u8) -> Written
+    ensures result.ok ==> result.n <= out.len()
+    ensures !result.ok ==> result.n == 0
+{
+    if frame == FRAME_FORM {
+        let r: Written = put(&mut out, w, b".");
+        return r;
+    }
+    let r: Written = put(&mut out, w, b"");
+    r
+}
+
+/// serde's `OneOf` over a non-empty names string: "`a`", "`a` or `b`", or
+/// "one of `a`, `b`, `c`".
+fn put_one_of(out: &mut [u8], w: Written, names: &[u8]) -> Written
+    ensures result.ok ==> result.n <= out.len()
+    ensures !result.ok ==> result.n == 0
+{
+    if !w.ok || w.n > out.len() {
+        return FAIL;
+    }
+    let count: usize = name_count(&names);
+    let mut r: Written = Written { ok: true, n: w.n };
+    if count >= 3 {
+        r = put(&mut out, r, b"one of ");
+    }
+    let mut ns: usize = 0;
+    let mut p: usize = 0;
+    while p < names.len()
+        invariant ns <= p && p <= names.len()
+        invariant r.ok ==> r.n <= out.len()
+        invariant !r.ok ==> r.n == 0
+        decreases names.len() - p
+    {
+        if names[p] == 32 {
+            r = put_quoted(&mut out, r, &names, ns, p);
+            if count == 2 {
+                r = put(&mut out, r, b" or ");
+            } else {
+                r = put(&mut out, r, b", ");
+            }
+            ns = p + 1;
+        }
+        p += 1;
+    }
+    r = put_quoted(&mut out, r, &names, ns, names.len());
+    r
+}
+
+pub fn scalar_message(frame: u8, error: u8, out: &mut [u8]) -> Written {
+    let mut w: Written = put_prefix(&mut out, frame);
+    if error == ERR_EMPTY {
+        w = put(&mut out, w, b"cannot parse integer from empty string");
+    } else if error == ERR_INVALID_DIGIT {
+        w = put(&mut out, w, b"invalid digit found in string");
+    } else if error == ERR_TOO_LARGE {
+        w = put(&mut out, w, b"number too large to fit in target type");
+    } else if error == ERR_TOO_SMALL {
+        w = put(&mut out, w, b"number too small to fit in target type");
+    } else if error == ERR_BOOL {
+        w = put(&mut out, w, b"provided string was not `true` or `false`");
+    } else {
+        return FAIL;
+    }
+    w = put_suffix(&mut out, w, frame);
+    w
+}
+
+/// "unknown {what} `{decoded}`, expected {one of}" or "..., there are no {what}s".
+fn unknown_message(frame: u8, variant: bool, input: &[u8], start: usize, end: usize, names: &[u8], out: &mut [u8]) -> Written
+    ensures result.ok ==> result.n <= out.len()
+    ensures !result.ok ==> result.n == 0
+{
+    let mut w: Written = put_prefix(&mut out, frame);
+    if variant {
+        w = put(&mut out, w, b"unknown variant ");
+    } else {
+        w = put(&mut out, w, b"unknown field ");
+    }
+    w = put_decoded(&mut out, w, &input, start, end);
+    if names.len() == 0 {
+        if variant {
+            w = put(&mut out, w, b", there are no variants");
+        } else {
+            w = put(&mut out, w, b", there are no fields");
+        }
+    } else {
+        w = put(&mut out, w, b", expected ");
+        w = put_one_of(&mut out, w, &names);
+    }
+    w = put_suffix(&mut out, w, frame);
+    w
+}
+
+pub fn unknown_field_message(frame: u8, input: &[u8], start: usize, end: usize, names: &[u8], out: &mut [u8]) -> Written {
+    let w: Written = unknown_message(frame, false, &input, start, end, &names, &mut out);
+    w
+}
+
+pub fn unknown_variant_message(frame: u8, input: &[u8], start: usize, end: usize, names: &[u8], out: &mut [u8]) -> Written {
+    let w: Written = unknown_message(frame, true, &input, start, end, &names, &mut out);
+    w
+}
+
+/// "{lead}`{name}`" for name `index`.
+fn named_message(frame: u8, lead: &[u8], names: &[u8], index: usize, out: &mut [u8]) -> Written
+    ensures result.ok ==> result.n <= out.len()
+    ensures !result.ok ==> result.n == 0
+{
+    let span: Span = name_bounds(&names, index);
+    if !span.ok {
+        return FAIL;
+    }
+    let mut w: Written = put_prefix(&mut out, frame);
+    w = put(&mut out, w, &lead);
+    w = put_quoted(&mut out, w, &names, span.s, span.e);
+    w = put_suffix(&mut out, w, frame);
+    w
+}
+
+pub fn duplicate_field_message(frame: u8, names: &[u8], index: usize, out: &mut [u8]) -> Written {
+    let w: Written = named_message(frame, b"duplicate field ", &names, index, &mut out);
+    w
+}
+
+pub fn missing_field_message(frame: u8, names: &[u8], index: usize, out: &mut [u8]) -> Written {
+    let w: Written = named_message(frame, b"missing field ", &names, index, &mut out);
+    w
+}
+
+pub fn custom_message(frame: u8, text: &[u8], out: &mut [u8]) -> Written {
+    let mut w: Written = put_prefix(&mut out, frame);
+    w = put(&mut out, w, &text);
+    w = put_suffix(&mut out, w, frame);
+    w
+}

@@ -1,0 +1,312 @@
+// The client: configuration, a bounded keep-alive pool per origin, and
+// `send`, which performs one request (and the redirects the configuration
+// follows) under one absolute deadline.
+//
+// Call shape. `send` blocks the calling task (green thread) until the
+// response body is in the caller's buffer or the exchange failed; there is
+// no async. Clone the client for each task (`Client::clone` shares the pool
+// and the TLS configuration). Bound concurrency with `tokio`'s semaphore.
+//
+// One deadline. `deadline_ms` (absolute `os_steady_ms`, `NEVER` for none)
+// combined with the request's or the client's timeout bounds everything:
+// connecting, the TLS handshake, writing, the response head and the whole
+// body, across redirects, as reqwest's `timeout` does. A connect timeout
+// bounds TCP connect plus handshake (`connect_timeout`). Every socket call
+// receives a deadline no later than the exchange deadline (a checked
+// precondition of the private I/O functions). Name resolution is not bounded
+// by any deadline (host runtime).
+//
+// Connections. HTTP/1.1 only (ALPN offers `http/1.1`), over TCP or TLS 1.3.
+// A connection is a linear value: every path of an exchange either returns it
+// to the pool or closes it. The pool holds idle connections by origin
+// (scheme, host, port); taking one removes it from the pool, so a connection
+// is owned by one exchange at a time (the host allows one blocking call per
+// handle). An idle connection is probed before reuse (a read that may not
+// wait): end of stream, an error or unsolicited bytes close it and the next
+// idle connection or a new one is used; idle connections older than
+// `idle_timeout_ms` are closed. A request is sent again, once and on a new
+// connection, only when it failed on a reused connection before the host had
+// accepted any of its bytes, so the server cannot have seen it: the rule of
+// hyper-util's `retry_canceled_requests` (legacy/client.rs:241-345). A request
+// whose bytes may have reached the server is never repeated.
+//
+// Responses. The head is parsed by `h1_response` (strict RFC 9112) within
+// `max_head` bytes and `max_fields` fields; interim 1xx responses are skipped
+// (at most 8; a 101 is an error); the body is framed by `h1_framing`
+// (Content-Length, chunked, close-delimited, none for HEAD, 1xx, 204, 304)
+// and read into the caller's buffer `out`: a body longer than `out` is a
+// `Limit` error, never a truncation. A connection is kept only when the
+// response allows it (`h1_framing::keep_alive`), the body ended exactly at
+// its framing, and nothing else arrived.
+
+use rq_error::Kind;
+use rq_error::RqError;
+use rq_tls::TlsConfig;
+use rq_request::Request;
+use rq_response::Response;
+
+/// hyper's read buffer limit, which bounds a response head (h1/io.rs:23).
+pub const DEFAULT_MAX_HEAD: u32 = 417792;
+/// hyper's field count limit (h1/role.rs:31).
+pub const DEFAULT_MAX_FIELDS: u32 = 100;
+/// reqwest's `pool_idle_timeout` (90 s).
+pub const DEFAULT_IDLE_TIMEOUT_MS: u64 = 90000;
+/// Idle connections kept per origin (reqwest: unbounded).
+pub const DEFAULT_MAX_IDLE_PER_ORIGIN: u32 = 32;
+/// Idle connections kept in all (reqwest: unbounded).
+pub const DEFAULT_POOL_SLOTS: u32 = 64;
+/// reqwest's default redirect limit (`Policy::default()`, limited to 10),
+/// which the profiles of the clients that follow redirects set. The library's
+/// own default follows none.
+pub const DEFAULT_REDIRECTS: u32 = 10;
+/// The most fields and pool slots a configuration may ask for.
+pub const MAX_FIELDS_LIMIT: u32 = 4096;
+pub const MAX_POOL_SLOTS: u32 = 4096;
+/// The smallest head limit (a status line and a few fields).
+pub const MIN_HEAD: u32 = 64;
+
+/// Client settings. `timeout_ms` and `connect_timeout_ms` of 0 mean none;
+/// `redirect_limit` 0 is `Policy::none()` (3xx responses are returned), n > 0
+/// is `Policy::limited(n)`.
+#[derive(Copy)]
+pub struct ClientConfig {
+    pub timeout_ms: u64,
+    pub connect_timeout_ms: u64,
+    pub redirect_limit: u32,
+    /// Refuse to follow a redirect to plain http (`https_only` for redirects).
+    pub https_only: bool,
+    /// Send `referer` on followed redirects (reqwest's default: on).
+    pub referer: bool,
+    /// Send `accept: */*` when the request has no accept field (reqwest's
+    /// default header).
+    pub accept_any: bool,
+    pub max_head: u32,
+    pub max_fields: u32,
+    pub max_idle_per_origin: u32,
+    pub pool_slots: u32,
+    pub idle_timeout_ms: u64,
+}
+
+/// Counters of a client's pool, shared by all its clones.
+#[derive(Copy)]
+pub struct PoolStats {
+    /// Idle connections in the pool now.
+    pub idle: u64,
+    /// Connections opened.
+    pub opened: u64,
+    /// Idle connections taken for an exchange after a successful probe.
+    pub reused: u64,
+    /// Idle connections closed at checkout (expired, ended, or unsolicited bytes).
+    pub stale: u64,
+    /// Requests sent again on a new connection under the rule above.
+    pub retried: u64,
+    /// Connections returned to the pool.
+    pub returned: u64,
+    /// Connections closed after an exchange (not reusable, or the pool full).
+    pub closed: u64,
+}
+
+/// The pool's state behind its lock: parallel vectors of slots. A slot with
+/// handle 0 is empty; `keys[i * KEY_WIDTH ..][..key_lens[i]]` is its origin.
+pub struct PoolState {
+    handles: Vec<i64>,
+    since: Vec<u64>,
+    key_lens: Vec<usize>,
+    keys: Vec<u8>,
+    stats: PoolStats,
+    shut: bool,
+}
+
+/// Bytes kept per slot for the origin (`https://` + 253-byte host + `:65535`).
+pub const KEY_WIDTH: usize = 272;
+
+pub struct Client {
+    cfg: ClientConfig,
+    tls: Option<Shared<TlsConfig>>,
+    pool: Option<Shared<Mutex<PoolState>>>,
+}
+
+/// reqwest 0.12.28's defaults (client.rs:285-315) except redirects: no
+/// timeouts, referer on, `accept: */*`, a 90 s idle timeout; hyper's head
+/// limits; a bounded pool (32 per origin, 64 in all). Redirects are not
+/// followed (`redirect_limit` 0, `Policy::none()`) unless a service sets a
+/// limit; reqwest's default is `Policy::limited(10)` (see `rq_profiles`).
+pub fn default_config() -> ClientConfig
+    ensures result.timeout_ms == 0 && result.connect_timeout_ms == 0
+    ensures result.redirect_limit == 0 && !result.https_only && result.referer
+    ensures result.accept_any && result.max_head == DEFAULT_MAX_HEAD
+    ensures result.max_fields == DEFAULT_MAX_FIELDS
+    ensures result.max_idle_per_origin == DEFAULT_MAX_IDLE_PER_ORIGIN
+    ensures result.pool_slots == DEFAULT_POOL_SLOTS
+    ensures result.idle_timeout_ms == DEFAULT_IDLE_TIMEOUT_MS;
+
+example default_config() admits ClientConfig {
+    timeout_ms: 0, connect_timeout_ms: 0, redirect_limit: 0, https_only: false, referer: true,
+    accept_any: true, max_head: 417792, max_fields: 100, max_idle_per_origin: 32, pool_slots: 64,
+    idle_timeout_ms: 90000,
+};
+example default_config() forbids ClientConfig {
+    timeout_ms: 0, connect_timeout_ms: 0, redirect_limit: 10, https_only: false, referer: true,
+    accept_any: true, max_head: 417792, max_fields: 100, max_idle_per_origin: 32, pool_slots: 64,
+    idle_timeout_ms: 90000,
+};
+
+/// Whether a configuration is usable: head limit at least `MIN_HEAD`, field
+/// count 1 to `MAX_FIELDS_LIMIT`, pool slots at most `MAX_POOL_SLOTS`.
+pub fn config_ok(cfg: ClientConfig) -> bool
+    ensures result == (cfg.max_head >= MIN_HEAD && cfg.max_fields >= 1
+        && cfg.max_fields <= MAX_FIELDS_LIMIT && cfg.pool_slots <= MAX_POOL_SLOTS);
+
+example config_ok(ClientConfig {
+    timeout_ms: 0, connect_timeout_ms: 0, redirect_limit: 10, https_only: false, referer: true,
+    accept_any: true, max_head: 417792, max_fields: 100, max_idle_per_origin: 32, pool_slots: 64,
+    idle_timeout_ms: 90000,
+}) admits true;
+example config_ok(ClientConfig {
+    timeout_ms: 0, connect_timeout_ms: 0, redirect_limit: 10, https_only: false, referer: true,
+    accept_any: true, max_head: 417792, max_fields: 0, max_idle_per_origin: 32, pool_slots: 64,
+    idle_timeout_ms: 90000,
+}) forbids true;
+
+/// A client with configuration `cfg` and TLS configuration `tls` (used for
+/// every https origin, redirects included). `tls` must be usable
+/// (`rq_tls::usable`: trust roots present), else `Kind::Invalid`.
+pub fn client(cfg: ClientConfig, tls: TlsConfig) -> Result<Client, RqError>
+    uses alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => e.kind == Kind::Invalid || e.kind == Kind::NoMemory,
+    }
+    ensures !(cfg.max_head >= MIN_HEAD && cfg.max_fields >= 1
+        && cfg.max_fields <= MAX_FIELDS_LIMIT && cfg.pool_slots <= MAX_POOL_SLOTS) ==> match result {
+        Ok(_) => false,
+        Err(e) => e.kind == Kind::Invalid,
+    };
+
+example client(ClientConfig {
+    timeout_ms: 0, connect_timeout_ms: 0, redirect_limit: 10, https_only: false, referer: true,
+    accept_any: true, max_head: 0, max_fields: 100, max_idle_per_origin: 32, pool_slots: 64,
+    idle_timeout_ms: 90000,
+}, TlsConfig { roots: [], cert_chain: [], key: [] }) admits Err(RqError { kind: Kind::Invalid, phase: 0, status: rq_error::E_CONFIG, sent: false });
+example client(ClientConfig {
+    timeout_ms: 0, connect_timeout_ms: 0, redirect_limit: 10, https_only: false, referer: true,
+    accept_any: true, max_head: 0, max_fields: 100, max_idle_per_origin: 32, pool_slots: 64,
+    idle_timeout_ms: 90000,
+}, TlsConfig { roots: [], cert_chain: [], key: [] }) forbids Err(RqError { kind: Kind::NoMemory, phase: 0, status: -12, sent: false });
+
+/// A client for plain `http` URLs only (the Taira loopback endpoints, the
+/// vault's audit sink with `ALLOW_INSECURE_AUDIT_URL`). Every `https` request,
+/// a redirect to one included, is refused with `Kind::Invalid` and
+/// `E_CONFIG` before any connection: there are no trust roots to verify with.
+pub fn plain_client(cfg: ClientConfig) -> Result<Client, RqError>
+    uses alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => e.kind == Kind::Invalid || e.kind == Kind::NoMemory,
+    }
+    ensures !(cfg.max_head >= MIN_HEAD && cfg.max_fields >= 1
+        && cfg.max_fields <= MAX_FIELDS_LIMIT && cfg.pool_slots <= MAX_POOL_SLOTS) ==> match result {
+        Ok(_) => false,
+        Err(e) => e.kind == Kind::Invalid,
+    };
+
+example plain_client(ClientConfig {
+    timeout_ms: 0, connect_timeout_ms: 0, redirect_limit: 0, https_only: false, referer: true,
+    accept_any: true, max_head: 0, max_fields: 100, max_idle_per_origin: 32, pool_slots: 64,
+    idle_timeout_ms: 90000,
+}) admits Err(RqError { kind: Kind::Invalid, phase: 0, status: rq_error::E_CONFIG, sent: false });
+example plain_client(ClientConfig {
+    timeout_ms: 0, connect_timeout_ms: 0, redirect_limit: 0, https_only: false, referer: true,
+    accept_any: true, max_head: 0, max_fields: 100, max_idle_per_origin: 32, pool_slots: 64,
+    idle_timeout_ms: 90000,
+}) forbids Err(RqError { kind: Kind::NoMemory, phase: 0, status: -12, sent: false });
+
+impl Client {
+    /// Another handle to the same pool and configuration; `None` for a
+    /// detached client.
+    pub fn clone(&self) -> Option<Client>
+        ensures match self.pool {
+            None => match result { Some(_) => false, None => true },
+            Some(_) => true,
+        };
+
+    /// The pool's counters (all zero for a detached client).
+    pub fn stats(&self) -> PoolStats
+        uses thread
+        ensures match self.pool {
+            None => result.idle == 0 && result.opened == 0,
+            Some(_) => true,
+        };
+
+    /// Close every idle connection; returns how many were closed.
+    pub fn close_idle(&self) -> u64
+        uses net, thread
+        ensures match self.pool {
+            None => result == 0,
+            Some(_) => true,
+        };
+}
+
+example Client::clone(Client { cfg: ClientConfig {
+    timeout_ms: 0, connect_timeout_ms: 0, redirect_limit: 10, https_only: false, referer: true,
+    accept_any: true, max_head: 417792, max_fields: 100, max_idle_per_origin: 32, pool_slots: 64,
+    idle_timeout_ms: 90000,
+}, tls: None, pool: None }) admits None;
+example Client::clone(Client { cfg: ClientConfig {
+    timeout_ms: 0, connect_timeout_ms: 0, redirect_limit: 10, https_only: false, referer: true,
+    accept_any: true, max_head: 417792, max_fields: 100, max_idle_per_origin: 32, pool_slots: 64,
+    idle_timeout_ms: 90000,
+}, tls: None, pool: None }) forbids Some(Client { cfg: ClientConfig {
+    timeout_ms: 0, connect_timeout_ms: 0, redirect_limit: 10, https_only: false, referer: true,
+    accept_any: true, max_head: 417792, max_fields: 100, max_idle_per_origin: 32, pool_slots: 64,
+    idle_timeout_ms: 90000,
+}, tls: None, pool: None });
+example Client::stats(Client { cfg: ClientConfig {
+    timeout_ms: 0, connect_timeout_ms: 0, redirect_limit: 10, https_only: false, referer: true,
+    accept_any: true, max_head: 417792, max_fields: 100, max_idle_per_origin: 32, pool_slots: 64,
+    idle_timeout_ms: 90000,
+}, tls: None, pool: None }) admits PoolStats { idle: 0, opened: 0, reused: 0, stale: 0, retried: 0, returned: 0, closed: 0 };
+example Client::stats(Client { cfg: ClientConfig {
+    timeout_ms: 0, connect_timeout_ms: 0, redirect_limit: 10, https_only: false, referer: true,
+    accept_any: true, max_head: 417792, max_fields: 100, max_idle_per_origin: 32, pool_slots: 64,
+    idle_timeout_ms: 90000,
+}, tls: None, pool: None }) forbids PoolStats { idle: 1, opened: 0, reused: 0, stale: 0, retried: 0, returned: 0, closed: 0 };
+example Client::close_idle(Client { cfg: ClientConfig {
+    timeout_ms: 0, connect_timeout_ms: 0, redirect_limit: 10, https_only: false, referer: true,
+    accept_any: true, max_head: 417792, max_fields: 100, max_idle_per_origin: 32, pool_slots: 64,
+    idle_timeout_ms: 90000,
+}, tls: None, pool: None }) admits 0;
+example Client::close_idle(Client { cfg: ClientConfig {
+    timeout_ms: 0, connect_timeout_ms: 0, redirect_limit: 10, https_only: false, referer: true,
+    accept_any: true, max_head: 417792, max_fields: 100, max_idle_per_origin: 32, pool_slots: 64,
+    idle_timeout_ms: 90000,
+}, tls: None, pool: None }) forbids 1;
+
+/// Send `req` and read the response body into `out` (its length is the body
+/// limit), giving up at the earlier of `deadline_ms` and the request's (else
+/// the client's) timeout. Redirects are followed as `rq_redirect` describes
+/// when `redirect_limit > 0`.
+pub fn send(c: &Client, req: &Request, out: &mut [u8], deadline_ms: u64) -> Result<Response, RqError>
+    uses alloc, net, time, thread
+    ensures out.len() == old(out).len()
+    ensures match result {
+        Ok(r) => r.body_len <= out.len(),
+        Err(_) => true,
+    }
+    ensures match c.pool {
+        None => match result { Ok(_) => false, Err(e) => e.kind == Kind::Invalid },
+        Some(_) => true,
+    };
+
+example send(Client { cfg: ClientConfig {
+    timeout_ms: 0, connect_timeout_ms: 0, redirect_limit: 10, https_only: false, referer: true,
+    accept_any: true, max_head: 417792, max_fields: 100, max_idle_per_origin: 32, pool_slots: 64,
+    idle_timeout_ms: 90000,
+}, tls: None, pool: None }, Request { method: [71], url: [], fields: [], body: [], timeout_ms: 0 },
+    [] => [], 0) admits Err(RqError { kind: Kind::Invalid, phase: 0, status: rq_error::E_CONFIG, sent: false });
+example send(Client { cfg: ClientConfig {
+    timeout_ms: 0, connect_timeout_ms: 0, redirect_limit: 10, https_only: false, referer: true,
+    accept_any: true, max_head: 417792, max_fields: 100, max_idle_per_origin: 32, pool_slots: 64,
+    idle_timeout_ms: 90000,
+}, tls: None, pool: None }, Request { method: [71], url: [], fields: [], body: [], timeout_ms: 0 },
+    [] => [], 0) forbids Err(RqError { kind: Kind::Timeout, phase: 0, status: rq_error::E_CONFIG, sent: false });

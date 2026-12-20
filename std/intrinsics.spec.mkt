@@ -124,6 +124,19 @@ pub fn os_env_get(name: &[u8], out: &mut [u8]) -> i64
     ensures (-4095 <= result && result <= -1) || (0 <= result)
     writes out[0 .. out.len()];
 
+// Process attributes (D-206). Zero only after both settings were read back; on a host
+// other than Linux nothing changes and the result is negative.
+pub fn os_harden_process() -> i64
+    uses env
+    ensures (-4095 <= result && result <= -1) || (result == 0);
+
+// The next stop signal the process received: SIGINT 2, SIGQUIT 3 or SIGTERM 15, each
+// reported once, in arrival order (D-215). Waits at most timeout_ms; 0 does not wait.
+// The first call installs the handler; before it these signals end the process.
+pub fn os_signal_wait(timeout_ms: u32) -> i64
+    uses env
+    ensures (-4095 <= result && result <= -1) || (result == 2 || result == 3 || result == 15);
+
 // rand. The bytes are arbitrary (H5): no clause about their content.
 pub fn os_random(out: &mut [u8], n: usize) -> i64
     uses rand
@@ -182,6 +195,13 @@ pub fn os_file_snapshot(h: i64, out: &mut [u8]) -> i64
     uses fs
     ensures (-4095 <= result && result <= -1) || (result == 64)
     writes out[0 .. out.len()];
+
+// Mode, owner and identity of a file, directory or lock handle (D-206). The words are
+// observations of the outside world: no clause about their values.
+pub fn os_file_stat(h: i64, out: &mut [u8]) -> i64
+    uses fs
+    ensures (-4095 <= result && result <= -1) || (result == 64)
+    writes out[0 .. 64];
 
 // net
 pub fn os_connect(host: &[u8], n: usize, port: u16, timeout_ms: u32) -> i64
@@ -306,7 +326,32 @@ pub fn vec_env_copy(data: &mut Vec<u8>) -> i64 uses env ensures true;
 pub fn env_lookup(data: &[u8], name: &[u8], out: &mut [u8]) -> i64
     ensures result >= -22;
 
-// TLS 1.3 server upgrade on a connected stream. The result is a status.
+// TLS 1.3 server upgrade on a connected stream. The result is a status. An empty
+// ca_pem is refused (D-210): a server without client authentication uses the next one.
 pub fn os_tls_server(h: i64, ca_pem: &[u8], cert_pem: &[u8], key_pem: &[u8], alpn: &[u8], deadline_ms: u64) -> i64
     uses net
     ensures (-4095 <= result && result <= -1) || (result == 0);
+
+// TLS 1.3 server upgrade that asks for no client certificate (D-210). A status.
+pub fn os_tls_server_no_client_auth(h: i64, cert_pem: &[u8], key_pem: &[u8], alpn: &[u8], deadline_ms: u64) -> i64
+    uses net
+    ensures (-4095 <= result && result <= -1) || (result == 0);
+
+// TCP_NODELAY on a connected stream, plain or TLS: on 1 sets it, 0 clears it (D-213).
+// A status; on above 1 is -EINVAL.
+pub fn os_tcp_nodelay(h: i64, on: u8) -> i64
+    uses net
+    ensures (-4095 <= result && result <= -1) || (result == 0);
+
+// A stream handle connected to the Unix stream socket at a canonical absolute path with
+// no link in any component (D-214); it takes os_send, os_recv, os_shutdown, os_net_close.
+pub fn os_unix_connect(path: &[u8], n: usize, timeout_ms: u32) -> i64
+    uses net
+    ensures (-4095 <= result && result <= -1) || (result >= 1);
+
+// The eight words of os_file_stat for the object such a path names, the last component
+// not a link either (D-214). 64.
+pub fn os_path_stat(path: &[u8], n: usize, out: &mut [u8]) -> i64
+    uses fs
+    ensures (-4095 <= result && result <= -1) || (result == 64)
+    writes out[0 .. 64];

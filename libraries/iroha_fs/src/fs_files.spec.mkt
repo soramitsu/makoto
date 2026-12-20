@@ -1,0 +1,387 @@
+// Owner-private directories and files over the host `fs` operations (kotowari 01 §6.4 and
+// §8.11). Every handle is linear and every path consumes it. Each operation validates its
+// inputs before the first host call and returns a negative code on failure: a host code in
+// [-4095, -1] or one of the `fs_custody::E_*` refusals. NOTES.md lists, for each guarantee of
+// Rust `iroha_fs`, the host operation that provides it and the guarantees the host runtime
+// cannot give today.
+
+use fs_custody::fs_error;
+use fs_custody::JournalHeader;
+
+/// Host metadata of an open regular file: the eight little-endian words of
+/// `os_file_snapshot` (device, inode, link count, size, modification and change times).
+#[derive(Copy)]
+pub struct Snapshot {
+    pub device: u64,
+    pub inode: u64,
+    pub links: u64,
+    pub size: u64,
+    pub modified_s: u64,
+    pub modified_ns: u64,
+    pub changed_s: u64,
+    pub changed_ns: u64,
+}
+
+/// An absolute path of at most `fs_custody::MAX_PATH` bytes.
+#[derive(Copy)]
+pub struct PathBytes {
+    len: usize,
+    bytes: [u8; 1024],
+}
+
+pub struct DirState {
+    h: i64,
+    path: PathBytes,
+}
+
+/// An open directory with an exact absolute spelling, opened without following a link in
+/// its final component.
+#[linear]
+pub struct PrivateDir {
+    st: DirState,
+}
+
+pub struct FileState {
+    h: i64,
+    dir_h: i64,
+    snap: Snapshot,
+    path: PathBytes,
+    maximum: u64,
+    written: u64,
+    created: bool,
+}
+
+/// A retained owner-private regular file with one link. `snap` is the metadata observed at
+/// admission or sealing; every check compares the held handle and a fresh named open with it.
+/// Files remember the handle of the directory they were opened through (`dir_h`) for the
+/// directory syncs of `seal` and `publish`: keep that `PrivateDir` open until they return
+/// (a closed directory handle is refused by the host, never confused with another).
+#[linear]
+pub struct Retained {
+    st: FileState,
+}
+
+/// An exclusively created owner-private file that is still being written, with a byte
+/// ceiling.
+#[linear]
+pub struct Pending {
+    st: FileState,
+}
+
+/// An exclusive nonblocking writer lock (`flock`), released by `unlock` or process exit.
+#[linear]
+pub struct WriterLock {
+    h: i64,
+}
+
+pub struct JournalState {
+    h: i64,
+    end: u64,
+    records: u64,
+    maximum: u64,
+    sequence: u32,
+    failed: bool,
+}
+
+/// An open journal segment that this process created and appends to.
+#[linear]
+pub struct Journal {
+    st: JournalState,
+}
+
+/// What `journal_recover` found: the segment header, the complete records of the valid
+/// prefix, its end and CRC-32, and the file size (bytes after `valid_end` are a torn tail).
+#[derive(Copy)]
+pub struct JournalRecovery {
+    pub header: JournalHeader,
+    pub records: u64,
+    pub valid_end: u64,
+    pub crc: u32,
+    pub size: u64,
+}
+
+// --- Directories ---------------------------------------------------------------------
+
+/// Open an existing directory by its exact absolute spelling (`fs_custody::valid_exact_path`),
+/// refusing a link in the final component. The host cannot observe the directory's owner,
+/// mode or ancestors (NOTES.md, gaps G1 to G3).
+pub fn open_dir(path: &[u8]) -> Result<PrivateDir, i64>
+    uses fs
+    ensures is_err(result) ==> fs_error(err_spec(result));
+
+/// Create a new 0700 child directory (refusing an existing name), sync the parent, open the
+/// child and sync it.
+pub fn create_dir(parent: &PrivateDir, name: &[u8]) -> Result<PrivateDir, i64>
+    uses fs
+    ensures is_err(result) ==> fs_error(err_spec(result));
+
+/// Sync the directory, making completed creations, links and removals in it durable.
+pub fn sync_dir(d: &PrivateDir) -> Result<(), i64>
+    uses fs
+    ensures is_err(result) ==> fs_error(err_spec(result));
+
+/// Check that the directory's path still opens as a directory without a final link.
+pub fn revalidate_dir(d: &PrivateDir) -> Result<(), i64>
+    uses fs
+    ensures is_err(result) ==> fs_error(err_spec(result));
+
+/// Copy the next entry name (never `.` or `..`) into `out` and return its length, or zero
+/// at the end. A name that is not portable is refused with `E_UNSAFE`; a name longer than
+/// `out` is consumed and refused by the host.
+pub fn next_entry(d: &PrivateDir, out: &mut [u8]) -> Result<usize, i64>
+    uses fs
+    ensures is_err(result) ==> fs_error(err_spec(result))
+    ensures is_ok(result) ==> unwrap_spec(result) <= out.len();
+
+/// Close the directory. The handle is released even when the result is negative.
+pub fn close_dir(d: PrivateDir) -> i64
+    uses fs
+    ensures result == 0 || fs_error(result);
+
+// --- Retained files ------------------------------------------------------------------
+
+/// Admit the child `name` as a retained file: an existing regular file owned by the
+/// effective user with no group or other permission bits (host mode 4), one link, at most
+/// `maximum` bytes, and the same object and metadata under a second named open.
+pub fn open_retained(dir: &PrivateDir, name: &[u8], maximum: u64) -> Result<Retained, i64>
+    uses fs
+    ensures is_err(result) ==> fs_error(err_spec(result));
+
+/// Check that the held file and a fresh named open both still have exactly the retained
+/// metadata: same device, inode, link count, size and modification and change times.
+pub fn revalidate(f: &Retained) -> Result<(), i64>
+    uses fs
+    ensures is_err(result) ==> fs_error(err_spec(result));
+
+/// The retained size.
+pub fn retained_size(f: &Retained) -> u64
+    ensures result == f.st.snap.size;
+
+/// The retained metadata.
+pub fn retained_snapshot(f: &Retained) -> Snapshot
+    ensures result.device == f.st.snap.device && result.inode == f.st.snap.inode
+    ensures result.links == f.st.snap.links && result.size == f.st.snap.size;
+
+/// One read of up to `out.len()` bytes at byte offset `pos` (no cursor change).
+pub fn read_at(f: &Retained, out: &mut [u8], pos: u64) -> Result<usize, i64>
+    uses fs
+    ensures is_err(result) ==> fs_error(err_spec(result))
+    ensures is_ok(result) ==> unwrap_spec(result) <= out.len();
+
+/// Fill `out` from byte offset `pos`, refusing an early end of file with `E_SHORT`.
+pub fn read_exact_at(f: &Retained, out: &mut [u8], pos: u64) -> Result<(), i64>
+    uses fs
+    ensures is_err(result) ==> fs_error(err_spec(result));
+
+/// Read the whole retained file into the front of `out` and return its size. The custody
+/// check runs before and after, the read must fill exactly the retained size, and a read
+/// past that size must find the end of the file.
+pub fn read_whole(f: &Retained, out: &mut [u8]) -> Result<usize, i64>
+    uses fs
+    ensures is_err(result) ==> fs_error(err_spec(result))
+    ensures is_ok(result) ==> unwrap_spec(result) <= out.len();
+
+/// Close a retained file.
+pub fn close_retained(f: Retained) -> i64
+    uses fs
+    ensures result == 0 || fs_error(result);
+
+/// `open_retained`, `read_whole` and close: one bounded stable read of a private child.
+pub fn read_private(dir: &PrivateDir, name: &[u8], out: &mut [u8], maximum: u64) -> Result<usize, i64>
+    uses fs
+    ensures is_err(result) ==> fs_error(err_spec(result))
+    ensures is_ok(result) ==> unwrap_spec(result) <= out.len();
+
+/// `read_private` of an exact absolute file path, through its parent directory.
+pub fn read_private_path(path: &[u8], out: &mut [u8], maximum: u64) -> Result<usize, i64>
+    uses fs
+    ensures is_err(result) ==> fs_error(err_spec(result))
+    ensures is_ok(result) ==> unwrap_spec(result) <= out.len();
+
+// --- Exclusive creation and publication ----------------------------------------------
+
+/// Exclusively create the child `name` as an empty 0600 file for reading and writing
+/// (never opening an existing name or a link), check its custody under a named open, and
+/// sync it and the directory. A failure after creation leaves the name for reconciliation.
+pub fn create_pending(dir: &PrivateDir, name: &[u8], maximum: u64) -> Result<Pending, i64>
+    uses fs
+    ensures is_err(result) ==> fs_error(err_spec(result));
+
+/// Append all of `bytes` and return the writer, refusing (before writing) a total above the
+/// byte ceiling. On any failure the writer is closed and consumed, so a partly written file
+/// can never be sealed or published; its name stays for `remove_private` or review.
+pub fn write_all(p: Pending, bytes: &[u8]) -> Result<Pending, i64>
+    uses fs
+    ensures is_err(result) ==> fs_error(err_spec(result));
+
+/// Close an unfinished writer without sealing it. The name stays on disk for
+/// `remove_private` or review.
+pub fn abandon(p: Pending) -> i64
+    uses fs
+    ensures result == 0 || fs_error(result);
+
+/// Sync the completed writer, check its size, links and named custody, sync the directory
+/// and freeze its metadata. The result keeps the one-time publication authority of the
+/// exclusive creator. The file mode stays 0600: the host cannot change it (gap G6).
+pub fn seal(p: Pending) -> Result<Retained, i64>
+    uses fs
+    ensures is_err(result) ==> fs_error(err_spec(result));
+
+/// Publish a freshly sealed file under the absent sibling `name` (in the same directory): hard link (never
+/// replacing an existing name), remove the staging name, sync the directory, and check that
+/// the held object, now with one link, is what `name` opens. When the link is refused (for
+/// example because `name` exists) nothing is visible and the staging name is removed if it
+/// still names this file. A failure after the link returns `E_VISIBLE`: the destination
+/// may be visible, so reconcile before any retry.
+pub fn publish(f: Retained, name: &[u8]) -> Result<Retained, i64>
+    uses fs
+    ensures is_err(result) ==> fs_error(err_spec(result));
+
+/// Recover an interrupted publication of `stage` as `name`: 0 when no staging name exists,
+/// 1 when only the staging name exists (unpublished), 2 when both names were the same
+/// object and the staging name has now been removed and the directory synced. Two
+/// different objects are refused with `E_UNSAFE` and left for review.
+pub fn reconcile_publication(dir: &PrivateDir, stage: &[u8], name: &[u8]) -> Result<u8, i64>
+    uses fs
+    ensures is_err(result) ==> fs_error(err_spec(result))
+    ensures is_ok(result) ==> unwrap_spec(result) <= 2;
+
+/// Remove a private single-link child and sync the directory.
+pub fn remove_private(dir: &PrivateDir, name: &[u8]) -> Result<(), i64>
+    uses fs
+    ensures is_err(result) ==> fs_error(err_spec(result));
+
+/// Create `stage`, write `bytes`, seal, publish as `name` and close: the complete
+/// exclusive create-then-sync-then-publish of one file. Both names are checked before
+/// anything is created; after a failure between creation and publication the staging file
+/// is removed again (as Rust `write_atomic` removes its temporary file), except after
+/// `E_VISIBLE`.
+pub fn write_new(dir: &PrivateDir, stage: &[u8], name: &[u8], bytes: &[u8]) -> Result<(), i64>
+    uses fs
+    ensures is_err(result) ==> fs_error(err_spec(result));
+
+// --- Writer locks --------------------------------------------------------------------
+
+/// Open or create the 0600 lock file `name` and take an exclusive nonblocking `flock` on it
+/// (busy: a negative host code), sync the directory and check the lock file's custody under
+/// a named open.
+pub fn lock(dir: &PrivateDir, name: &[u8]) -> Result<WriterLock, i64>
+    uses fs
+    ensures is_err(result) ==> fs_error(err_spec(result));
+
+/// Release the lock.
+pub fn unlock(l: WriterLock) -> i64
+    uses fs
+    ensures result == 0 || fs_error(result);
+
+// --- Append-only journal -------------------------------------------------------------
+
+/// Exclusively create a journal segment with its header (`fs_custody::put_journal_header`) and
+/// sync it and the directory. The first segment has sequence 1 and a zero predecessor.
+pub fn journal_create(dir: &PrivateDir, name: &[u8], sequence: u32, previous_end: u64, previous_crc: u32, maximum: u64) -> Result<Journal, i64>
+    uses fs
+    ensures is_err(result) ==> fs_error(err_spec(result));
+
+/// Append one record (length, CRC-32, payload) and sync it. After any failure the segment
+/// refuses further appends with `E_TORN`; recovery ignores its torn tail.
+pub fn journal_append(j: &mut Journal, payload: &[u8]) -> Result<(), i64>
+    uses fs
+    ensures is_err(result) ==> fs_error(err_spec(result));
+
+/// Records appended to this segment through this handle.
+pub fn journal_records(j: &Journal) -> u64
+    ensures result == j.st.records;
+
+/// Close the segment.
+pub fn journal_close(j: Journal) -> i64
+    uses fs
+    ensures result == 0 || fs_error(result);
+
+/// Read a retained segment into `buf`, sync it, decode its header and count the complete
+/// records of its valid prefix, stopping at the first torn record. A missing or torn header
+/// means creation never completed: no records.
+pub fn journal_recover(dir: &PrivateDir, name: &[u8], buf: &mut [u8], maximum: u64) -> Result<JournalRecovery, i64>
+    uses fs
+    ensures is_err(result) ==> fs_error(err_spec(result));
+
+/// Whether `next` is the header of the segment that continues the recovered `previous`.
+pub fn segment_follows(previous: &JournalRecovery, next: &JournalHeader) -> bool
+    ensures result ==> previous.header.valid && next.valid
+    ensures result ==> next.previous_end == previous.valid_end && next.previous_crc == previous.crc
+    ensures result ==> next.sequence == previous.header.sequence + 1;
+
+/// Start the successor of a recovered segment: a new segment whose header binds the
+/// predecessor's sequence, valid length and CRC-32. The torn tail of the predecessor stays
+/// on disk and is never interpreted.
+pub fn journal_continue(dir: &PrivateDir, previous: &JournalRecovery, name: &[u8], maximum: u64) -> Result<Journal, i64>
+    uses fs
+    ensures is_err(result) ==> fs_error(err_spec(result));
+
+// Every example below is refused by the pure checks before any host call: the interpreter
+// refuses `fs`, so behaviour is tested natively under conformance/.
+example open_dir([116]) admits Err(-5001);
+example open_dir([116]) forbids Err(0);
+example create_dir(PrivateDir { st: DirState { h: 0, path: PathBytes { len: 0, bytes: [0u8; 1024] } } }, [97]) admits Err(-5001);
+example create_dir(PrivateDir { st: DirState { h: 0, path: PathBytes { len: 0, bytes: [0u8; 1024] } } }, [97]) forbids Err(1);
+example sync_dir(PrivateDir { st: DirState { h: 0, path: PathBytes { len: 0, bytes: [0u8; 1024] } } }) admits Err(-5001);
+example sync_dir(PrivateDir { st: DirState { h: 0, path: PathBytes { len: 0, bytes: [0u8; 1024] } } }) forbids Err(0);
+example revalidate_dir(PrivateDir { st: DirState { h: 0, path: PathBytes { len: 0, bytes: [0u8; 1024] } } }) admits Err(-5001);
+example revalidate_dir(PrivateDir { st: DirState { h: 0, path: PathBytes { len: 0, bytes: [0u8; 1024] } } }) forbids Err(0);
+example next_entry(PrivateDir { st: DirState { h: 0, path: PathBytes { len: 0, bytes: [0u8; 1024] } } }, [0, 0] => [0, 0]) admits Err(-5001);
+example next_entry(PrivateDir { st: DirState { h: 0, path: PathBytes { len: 0, bytes: [0u8; 1024] } } }, [0, 0] => [0, 0]) forbids Ok(3);
+example close_dir(PrivateDir { st: DirState { h: 0, path: PathBytes { len: 0, bytes: [0u8; 1024] } } }) admits -5001;
+example close_dir(PrivateDir { st: DirState { h: 0, path: PathBytes { len: 0, bytes: [0u8; 1024] } } }) forbids 1;
+example open_retained(PrivateDir { st: DirState { h: 0, path: PathBytes { len: 0, bytes: [0u8; 1024] } } }, [97], 8) admits Err(-5001);
+example open_retained(PrivateDir { st: DirState { h: 0, path: PathBytes { len: 0, bytes: [0u8; 1024] } } }, [97], 8) forbids Err(0);
+example revalidate(Retained { st: FileState { h: 0, dir_h: 0, snap: Snapshot { device: 0, inode: 0, links: 0, size: 0, modified_s: 0, modified_ns: 0, changed_s: 0, changed_ns: 0 }, path: PathBytes { len: 0, bytes: [0u8; 1024] }, maximum: 0, written: 0, created: false } }) admits Err(-5001);
+example revalidate(Retained { st: FileState { h: 0, dir_h: 0, snap: Snapshot { device: 0, inode: 0, links: 0, size: 0, modified_s: 0, modified_ns: 0, changed_s: 0, changed_ns: 0 }, path: PathBytes { len: 0, bytes: [0u8; 1024] }, maximum: 0, written: 0, created: false } }) forbids Err(0);
+example retained_size(Retained { st: FileState { h: 0, dir_h: 0, snap: Snapshot { device: 0, inode: 0, links: 1, size: 5, modified_s: 0, modified_ns: 0, changed_s: 0, changed_ns: 0 }, path: PathBytes { len: 0, bytes: [0u8; 1024] }, maximum: 8, written: 0, created: false } }) admits 5;
+example retained_size(Retained { st: FileState { h: 0, dir_h: 0, snap: Snapshot { device: 0, inode: 0, links: 1, size: 5, modified_s: 0, modified_ns: 0, changed_s: 0, changed_ns: 0 }, path: PathBytes { len: 0, bytes: [0u8; 1024] }, maximum: 8, written: 0, created: false } }) forbids 6;
+example retained_snapshot(Retained { st: FileState { h: 0, dir_h: 0, snap: Snapshot { device: 0, inode: 0, links: 1, size: 5, modified_s: 0, modified_ns: 0, changed_s: 0, changed_ns: 0 }, path: PathBytes { len: 0, bytes: [0u8; 1024] }, maximum: 8, written: 0, created: false } }) admits Snapshot { device: 0, inode: 0, links: 1, size: 5, modified_s: 0, modified_ns: 0, changed_s: 0, changed_ns: 0 };
+example retained_snapshot(Retained { st: FileState { h: 0, dir_h: 0, snap: Snapshot { device: 0, inode: 0, links: 1, size: 5, modified_s: 0, modified_ns: 0, changed_s: 0, changed_ns: 0 }, path: PathBytes { len: 0, bytes: [0u8; 1024] }, maximum: 8, written: 0, created: false } }) forbids Snapshot { device: 0, inode: 0, links: 2, size: 5, modified_s: 0, modified_ns: 0, changed_s: 0, changed_ns: 0 };
+example read_at(Retained { st: FileState { h: 0, dir_h: 0, snap: Snapshot { device: 0, inode: 0, links: 0, size: 0, modified_s: 0, modified_ns: 0, changed_s: 0, changed_ns: 0 }, path: PathBytes { len: 0, bytes: [0u8; 1024] }, maximum: 0, written: 0, created: false } }, [0] => [0], 0) admits Err(-5001);
+example read_at(Retained { st: FileState { h: 0, dir_h: 0, snap: Snapshot { device: 0, inode: 0, links: 0, size: 0, modified_s: 0, modified_ns: 0, changed_s: 0, changed_ns: 0 }, path: PathBytes { len: 0, bytes: [0u8; 1024] }, maximum: 0, written: 0, created: false } }, [0] => [0], 0) forbids Ok(2);
+example read_exact_at(Retained { st: FileState { h: 0, dir_h: 0, snap: Snapshot { device: 0, inode: 0, links: 0, size: 0, modified_s: 0, modified_ns: 0, changed_s: 0, changed_ns: 0 }, path: PathBytes { len: 0, bytes: [0u8; 1024] }, maximum: 0, written: 0, created: false } }, [0] => [0], 0) admits Err(-5001);
+example read_exact_at(Retained { st: FileState { h: 0, dir_h: 0, snap: Snapshot { device: 0, inode: 0, links: 0, size: 0, modified_s: 0, modified_ns: 0, changed_s: 0, changed_ns: 0 }, path: PathBytes { len: 0, bytes: [0u8; 1024] }, maximum: 0, written: 0, created: false } }, [0] => [0], 0) forbids Err(0);
+example read_whole(Retained { st: FileState { h: 0, dir_h: 0, snap: Snapshot { device: 0, inode: 0, links: 0, size: 0, modified_s: 0, modified_ns: 0, changed_s: 0, changed_ns: 0 }, path: PathBytes { len: 0, bytes: [0u8; 1024] }, maximum: 0, written: 0, created: false } }, [0] => [0]) admits Err(-5001);
+example read_whole(Retained { st: FileState { h: 0, dir_h: 0, snap: Snapshot { device: 0, inode: 0, links: 0, size: 0, modified_s: 0, modified_ns: 0, changed_s: 0, changed_ns: 0 }, path: PathBytes { len: 0, bytes: [0u8; 1024] }, maximum: 0, written: 0, created: false } }, [0] => [0]) forbids Ok(2);
+example close_retained(Retained { st: FileState { h: 0, dir_h: 0, snap: Snapshot { device: 0, inode: 0, links: 0, size: 0, modified_s: 0, modified_ns: 0, changed_s: 0, changed_ns: 0 }, path: PathBytes { len: 0, bytes: [0u8; 1024] }, maximum: 0, written: 0, created: false } }) admits -5001;
+example close_retained(Retained { st: FileState { h: 0, dir_h: 0, snap: Snapshot { device: 0, inode: 0, links: 0, size: 0, modified_s: 0, modified_ns: 0, changed_s: 0, changed_ns: 0 }, path: PathBytes { len: 0, bytes: [0u8; 1024] }, maximum: 0, written: 0, created: false } }) forbids 1;
+example read_private(PrivateDir { st: DirState { h: 0, path: PathBytes { len: 0, bytes: [0u8; 1024] } } }, [97], [0] => [0], 8) admits Err(-5001);
+example read_private(PrivateDir { st: DirState { h: 0, path: PathBytes { len: 0, bytes: [0u8; 1024] } } }, [97], [0] => [0], 8) forbids Ok(2);
+example read_private_path([97], [0] => [0], 8) admits Err(-5001);
+example read_private_path([97], [0] => [0], 8) forbids Ok(2);
+example create_pending(PrivateDir { st: DirState { h: 0, path: PathBytes { len: 0, bytes: [0u8; 1024] } } }, [97], 8) admits Err(-5001);
+example create_pending(PrivateDir { st: DirState { h: 0, path: PathBytes { len: 0, bytes: [0u8; 1024] } } }, [97], 8) forbids Err(0);
+example write_all(Pending { st: FileState { h: 0, dir_h: 0, snap: Snapshot { device: 0, inode: 0, links: 0, size: 0, modified_s: 0, modified_ns: 0, changed_s: 0, changed_ns: 0 }, path: PathBytes { len: 0, bytes: [0u8; 1024] }, maximum: 0, written: 0, created: true } }, [1]) admits Err(-5001);
+example write_all(Pending { st: FileState { h: 0, dir_h: 0, snap: Snapshot { device: 0, inode: 0, links: 0, size: 0, modified_s: 0, modified_ns: 0, changed_s: 0, changed_ns: 0 }, path: PathBytes { len: 0, bytes: [0u8; 1024] }, maximum: 0, written: 0, created: true } }, [1]) forbids Err(0);
+example abandon(Pending { st: FileState { h: 0, dir_h: 0, snap: Snapshot { device: 0, inode: 0, links: 0, size: 0, modified_s: 0, modified_ns: 0, changed_s: 0, changed_ns: 0 }, path: PathBytes { len: 0, bytes: [0u8; 1024] }, maximum: 0, written: 0, created: true } }) admits -5001;
+example abandon(Pending { st: FileState { h: 0, dir_h: 0, snap: Snapshot { device: 0, inode: 0, links: 0, size: 0, modified_s: 0, modified_ns: 0, changed_s: 0, changed_ns: 0 }, path: PathBytes { len: 0, bytes: [0u8; 1024] }, maximum: 0, written: 0, created: true } }) forbids 1;
+example seal(Pending { st: FileState { h: 0, dir_h: 0, snap: Snapshot { device: 0, inode: 0, links: 0, size: 0, modified_s: 0, modified_ns: 0, changed_s: 0, changed_ns: 0 }, path: PathBytes { len: 0, bytes: [0u8; 1024] }, maximum: 0, written: 0, created: true } }) admits Err(-5001);
+example seal(Pending { st: FileState { h: 0, dir_h: 0, snap: Snapshot { device: 0, inode: 0, links: 0, size: 0, modified_s: 0, modified_ns: 0, changed_s: 0, changed_ns: 0 }, path: PathBytes { len: 0, bytes: [0u8; 1024] }, maximum: 0, written: 0, created: true } }) forbids Err(0);
+example publish(Retained { st: FileState { h: 0, dir_h: 0, snap: Snapshot { device: 0, inode: 0, links: 0, size: 0, modified_s: 0, modified_ns: 0, changed_s: 0, changed_ns: 0 }, path: PathBytes { len: 0, bytes: [0u8; 1024] }, maximum: 0, written: 0, created: true } }, [97]) admits Err(-5001);
+example publish(Retained { st: FileState { h: 0, dir_h: 0, snap: Snapshot { device: 0, inode: 0, links: 0, size: 0, modified_s: 0, modified_ns: 0, changed_s: 0, changed_ns: 0 }, path: PathBytes { len: 0, bytes: [0u8; 1024] }, maximum: 0, written: 0, created: true } }, [97]) forbids Err(0);
+example reconcile_publication(PrivateDir { st: DirState { h: 0, path: PathBytes { len: 0, bytes: [0u8; 1024] } } }, [97], [98]) admits Err(-5001);
+example reconcile_publication(PrivateDir { st: DirState { h: 0, path: PathBytes { len: 0, bytes: [0u8; 1024] } } }, [97], [98]) forbids Ok(3);
+example remove_private(PrivateDir { st: DirState { h: 0, path: PathBytes { len: 0, bytes: [0u8; 1024] } } }, [97]) admits Err(-5001);
+example remove_private(PrivateDir { st: DirState { h: 0, path: PathBytes { len: 0, bytes: [0u8; 1024] } } }, [97]) forbids Err(0);
+example write_new(PrivateDir { st: DirState { h: 0, path: PathBytes { len: 0, bytes: [0u8; 1024] } } }, [97], [98], [1]) admits Err(-5001);
+example write_new(PrivateDir { st: DirState { h: 0, path: PathBytes { len: 0, bytes: [0u8; 1024] } } }, [97], [98], [1]) forbids Err(0);
+example lock(PrivateDir { st: DirState { h: 0, path: PathBytes { len: 0, bytes: [0u8; 1024] } } }, [97]) admits Err(-5001);
+example lock(PrivateDir { st: DirState { h: 0, path: PathBytes { len: 0, bytes: [0u8; 1024] } } }, [97]) forbids Err(0);
+example unlock(WriterLock { h: 0 }) admits -5001;
+example unlock(WriterLock { h: 0 }) forbids 1;
+example journal_create(PrivateDir { st: DirState { h: 0, path: PathBytes { len: 0, bytes: [0u8; 1024] } } }, [97], 1, 0, 0, 64) admits Err(-5001);
+example journal_create(PrivateDir { st: DirState { h: 0, path: PathBytes { len: 0, bytes: [0u8; 1024] } } }, [97], 1, 0, 0, 64) forbids Err(0);
+example journal_append(Journal { st: JournalState { h: 0, end: 32, records: 0, maximum: 64, sequence: 1, failed: false } } => Journal { st: JournalState { h: 0, end: 32, records: 0, maximum: 64, sequence: 1, failed: false } }, [1]) admits Err(-5001);
+example journal_append(Journal { st: JournalState { h: 0, end: 32, records: 0, maximum: 64, sequence: 1, failed: false } } => Journal { st: JournalState { h: 0, end: 32, records: 0, maximum: 64, sequence: 1, failed: false } }, [1]) forbids Err(0);
+example journal_records(Journal { st: JournalState { h: 0, end: 41, records: 1, maximum: 64, sequence: 1, failed: false } }) admits 1;
+example journal_records(Journal { st: JournalState { h: 0, end: 41, records: 1, maximum: 64, sequence: 1, failed: false } }) forbids 2;
+example journal_close(Journal { st: JournalState { h: 0, end: 32, records: 0, maximum: 64, sequence: 1, failed: false } }) admits -5001;
+example journal_close(Journal { st: JournalState { h: 0, end: 32, records: 0, maximum: 64, sequence: 1, failed: false } }) forbids 1;
+example journal_recover(PrivateDir { st: DirState { h: 0, path: PathBytes { len: 0, bytes: [0u8; 1024] } } }, [97], [0] => [0], 64) admits Err(-5001);
+example journal_recover(PrivateDir { st: DirState { h: 0, path: PathBytes { len: 0, bytes: [0u8; 1024] } } }, [97], [0] => [0], 64) forbids Err(0);
+example segment_follows(JournalRecovery { header: JournalHeader { valid: true, sequence: 1, previous_end: 0, previous_crc: 0 }, records: 1, valid_end: 41, crc: 9, size: 41 }, JournalHeader { valid: true, sequence: 2, previous_end: 41, previous_crc: 9 }) admits true;
+example segment_follows(JournalRecovery { header: JournalHeader { valid: true, sequence: 1, previous_end: 0, previous_crc: 0 }, records: 1, valid_end: 41, crc: 9, size: 41 }, JournalHeader { valid: true, sequence: 3, previous_end: 41, previous_crc: 9 }) forbids true;
+example journal_continue(PrivateDir { st: DirState { h: 0, path: PathBytes { len: 0, bytes: [0u8; 1024] } } }, JournalRecovery { header: JournalHeader { valid: true, sequence: 1, previous_end: 0, previous_crc: 0 }, records: 0, valid_end: 32, crc: 0, size: 32 }, [97], 64) admits Err(-5001);
+example journal_continue(PrivateDir { st: DirState { h: 0, path: PathBytes { len: 0, bytes: [0u8; 1024] } } }, JournalRecovery { header: JournalHeader { valid: true, sequence: 1, previous_end: 0, previous_crc: 0 }, records: 0, valid_end: 32, crc: 0, size: 32 }, [97], 64) forbids Err(0);

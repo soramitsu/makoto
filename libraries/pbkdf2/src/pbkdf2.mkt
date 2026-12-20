@@ -1,0 +1,88 @@
+use sha512::Algorithm;
+
+const MAX_ITERATIONS: u32 = 10000000;
+
+// T_i = U_1 xor ... xor U_c with U_1 = HMAC(key, salt || INT(i)) and
+// U_j = HMAC(key, U_(j-1)).
+fn block_of(key: &[u8], salt: &[u8], index: &[u8; 4], iterations: u32) -> [u8; 64]
+    requires 1 <= iterations
+{
+    let mut ctx = hmac_sha512::new(&key);
+    hmac_sha512::update(&mut ctx, &salt);
+    hmac_sha512::update(&mut ctx, &index);
+    let mut u = hmac_sha512::finalize(&ctx);
+    let mut t = u;
+    let mut round: u32 = 1;
+    while round < iterations
+        invariant 1 <= round && round <= iterations
+        decreases iterations - round
+    {
+        let next = hmac_sha512::authenticate(&key, &u);
+        u = next;
+        let mut i: usize = 0;
+        while i < 64
+            invariant i <= 64
+            decreases 64 - i
+        {
+            t[i] = t[i] ^ u[i];
+            i += 1;
+        }
+        round += 1;
+    }
+    t
+}
+
+fn fill(key: &[u8], salt: &[u8], iterations: u32, output: &mut [u8])
+    requires 1 <= iterations && output.len() <= 16320
+{
+    let mut written: usize = 0;
+    while written < output.len()
+        invariant written <= output.len() && output.len() <= 16320
+        decreases output.len() - written
+    {
+        let index = [0u8, 0, 0, ((written / 64) + 1) as u8];
+        let block = block_of(&key, &salt, &index, iterations);
+        let remaining = output.len() - written;
+        let take = if remaining < 64 { remaining } else { 64 };
+        let mut i: usize = 0;
+        while i < take
+            invariant i <= take && take <= 64 && written + take <= output.len()
+            decreases take - i
+        {
+            output[written + i] = block[i];
+            i += 1;
+        }
+        written += take;
+    }
+}
+
+pub fn derive_sha512(password: &[u8], salt: &[u8], iterations: u32, output: &mut [u8]) -> bool {
+    if iterations == 0 || iterations > MAX_ITERATIONS || output.len() > 255 * 64 {
+        return false;
+    }
+    if password.len() > 128 {
+        // HMAC replaces a key longer than its block by the key's digest, so
+        // hashing it once here gives the same tags as hashing it per call.
+        let mut long = sha512::new(Algorithm::Sha512);
+        sha512::update(&mut long, &password);
+        let digest = sha512::finalize_full(&long);
+        fill(&digest, &salt, iterations, &mut output);
+    } else {
+        fill(&password, &salt, iterations, &mut output);
+    }
+    true
+}
+
+#[test]
+fn seed_lengths_succeed_and_refusals_are_atomic() {
+    let words = b"abandon abandon about";
+    let salt = b"mnemonic";
+    let mut seed = [0u8; 64];
+    let ok = derive_sha512(&words, &salt, 2, &mut seed);
+    let long_password = [0x61u8; 200];
+    let mut long_seed = [0u8; 100];
+    let long_ok = derive_sha512(&long_password, &salt, 1, &mut long_seed);
+    let mut kept = [5u8; 3];
+    let zero = derive_sha512(&words, &salt, 0, &mut kept);
+    assert ok && long_ok && !zero && kept == [5u8; 3];
+}

@@ -1,0 +1,133 @@
+// clientDataJSON member checks. The JSON itself is parsed elsewhere: the caller passes the
+// spans of the already-unescaped member values (`ClientFields`) inside a buffer `cd`.
+//
+// Gateway (verify_client_data): `type` equals the ceremony's; `challenge` is the canonical
+// unpadded base64url form of the expected challenge bytes; `origin` equals the relying
+// party's origin byte for byte; `crossOrigin` is absent or `false`; `topOrigin` is absent.
+//
+// Backend (parse_webauthn_client_data and its callers): `type` equals the ceremony's;
+// `challenge` is a string, looked up verbatim in the challenge store (so it must equal the
+// issued challenge string byte for byte); `origin` is a string whose URL origin must be one
+// of the configured origins. That URL-origin comparison is NOT done here: with
+// `origin_exact` false this module only requires the member to be present, and the caller
+// must apply the origin rule. `crossOrigin` and `topOrigin` are ignored.
+
+use cbor::Span;
+
+/// Why clientDataJSON was refused.
+#[derive(Copy)]
+pub enum ClientError {
+    /// `type` is missing, not a string, or not the ceremony's.
+    Type,
+    /// `challenge` is missing, not a string, or not the expected challenge.
+    Challenge,
+    /// `origin` is missing, not a string, or (exact policy) not the expected origin.
+    Origin,
+    /// `crossOrigin` is present and not `false`.
+    CrossOrigin,
+    /// `topOrigin` is present.
+    TopOrigin,
+}
+
+/// The rules on which the two verifiers differ.
+#[derive(Copy)]
+pub struct ClientPolicy {
+    /// The challenge member holds base64url of the expected bytes (gateway), or the expected
+    /// string itself (backend).
+    pub challenge_b64: bool,
+    /// The origin member must equal the expected origin (gateway). When false (backend) it
+    /// must only be present; the caller compares URL origins.
+    pub origin_exact: bool,
+    /// `crossOrigin` must be absent or `false` (gateway).
+    pub check_cross_origin: bool,
+    /// `topOrigin` must be absent (gateway).
+    pub check_top_origin: bool,
+}
+
+/// Member values, as the JSON layer found them. `None` means absent or not a JSON string.
+/// `cross_origin` is `CROSS_ABSENT`, `CROSS_FALSE`, `CROSS_TRUE` or `CROSS_OTHER` (present
+/// but not a Boolean).
+#[derive(Copy)]
+pub struct ClientFields {
+    pub kind: Option<Span>,
+    pub challenge: Option<Span>,
+    pub origin: Option<Span>,
+    pub cross_origin: u8,
+    pub top_origin: bool,
+}
+
+pub const CROSS_ABSENT: u8 = 0;
+pub const CROSS_FALSE: u8 = 1;
+pub const CROSS_TRUE: u8 = 2;
+pub const CROSS_OTHER: u8 = 3;
+
+/// `webauthn.create` and `webauthn.get`.
+pub const TYPE_CREATE: [u8; 15] = b"webauthn.create";
+pub const TYPE_GET: [u8; 12] = b"webauthn.get";
+
+/// The length of the unpadded base64 form of `n` bytes.
+pub spec fn b64_len(n: int) -> int {
+    (n / 3) * 4 + (if n % 3 == 0 { 0 } else { n % 3 + 1 })
+}
+
+pub fn gateway_client_policy() -> ClientPolicy
+    ensures result.challenge_b64 && result.origin_exact && result.check_cross_origin
+        && result.check_top_origin;
+
+pub fn backend_client_policy() -> ClientPolicy
+    ensures !result.challenge_b64 && !result.origin_exact && !result.check_cross_origin
+        && !result.check_top_origin;
+
+/// `cd[s.start..s.end)` equals `expected`.
+pub fn span_is(cd: &[u8], s: Span, expected: &[u8]) -> bool
+    ensures result ==> s.start <= s.end && s.end <= cd.len() && s.end - s.start == expected.len()
+        && forall |i in 0..expected.len()| cd[s.start + i] == expected[i]
+    ensures s.start > s.end || s.end > cd.len() || s.end - s.start != expected.len() ==> !result;
+
+/// `cd[s.start..s.end)` is the unpadded base64url (RFC 4648 §5) form of `raw`. Because that
+/// form is unique, this holds exactly when a canonical decoder (the gateway's
+/// `decode_b64url`) decodes the span to `raw`.
+pub fn b64url_is(cd: &[u8], s: Span, raw: &[u8]) -> bool
+    ensures result ==> s.start <= s.end && s.end <= cd.len() && s.end - s.start == b64_len(raw.len() as int);
+
+/// The member checks, in the gateway's order.
+pub fn check_client_data(cd: &[u8], f: ClientFields, registration: bool, challenge: &[u8], origin: &[u8], p: ClientPolicy) -> Result<(), ClientError>
+    ensures is_ok(result) ==> f.kind != None && f.challenge != None && f.origin != None
+    ensures is_ok(result) && p.check_cross_origin ==> f.cross_origin == 0 || f.cross_origin == 1
+    ensures is_ok(result) && p.check_top_origin ==> !f.top_origin
+    ensures f.kind == None ==> is_err(result);
+
+/// A gateway security-key transport: `usb`, `nfc`, `ble`, `smart-card` or `hybrid`.
+pub fn transport_ok(t: &[u8]) -> bool
+    ensures result ==> t.len() == 3 || t.len() == 6 || t.len() == 10
+    ensures t.len() == 0 ==> !result;
+
+/// The gateway's `authenticatorAttachment` rule: absent, or `cross-platform`.
+pub fn attachment_ok(present: bool, value: &[u8]) -> bool
+    ensures !present ==> result
+    ensures present ==> (result ==> value.len() == 14);
+
+// ---------------------------------------------------------------------------------------
+// Examples. The buffer holds `webauthn.get`, `YQ` (base64url of `a`) and the origin `o`.
+
+example gateway_client_policy() == ClientPolicy { challenge_b64: true, origin_exact: true, check_cross_origin: true, check_top_origin: true };
+example gateway_client_policy() != ClientPolicy { challenge_b64: false, origin_exact: false, check_cross_origin: false, check_top_origin: false };
+
+example backend_client_policy() == ClientPolicy { challenge_b64: false, origin_exact: false, check_cross_origin: false, check_top_origin: false };
+example backend_client_policy() != ClientPolicy { challenge_b64: true, origin_exact: true, check_cross_origin: true, check_top_origin: true };
+
+example span_is([97u8, 98], Span { start: 0, end: 2 }, [97u8, 98]) == true;
+example span_is([97u8, 98], Span { start: 0, end: 2 }, [97u8]) != true;
+
+example b64url_is([89u8, 81], Span { start: 0, end: 2 }, [97u8]) == true;
+example b64url_is([89u8, 81, 61], Span { start: 0, end: 3 }, [97u8]) != true;
+
+example check_client_data([119, 101, 98, 97, 117, 116, 104, 110, 46, 103, 101, 116, 89, 81, 111], ClientFields { kind: Some(Span { start: 0, end: 12 }), challenge: Some(Span { start: 12, end: 14 }), origin: Some(Span { start: 14, end: 15 }), cross_origin: 1, top_origin: false }, false, [97u8], [111u8], ClientPolicy { challenge_b64: true, origin_exact: true, check_cross_origin: true, check_top_origin: true }) == Ok(());
+example check_client_data([119, 101, 98, 97, 117, 116, 104, 110, 46, 103, 101, 116, 89, 81, 111], ClientFields { kind: Some(Span { start: 0, end: 12 }), challenge: Some(Span { start: 12, end: 14 }), origin: Some(Span { start: 14, end: 15 }), cross_origin: 1, top_origin: false }, true, [97u8], [111u8], ClientPolicy { challenge_b64: true, origin_exact: true, check_cross_origin: true, check_top_origin: true }) == Err(ClientError::Type);
+example check_client_data([119, 101, 98, 97, 117, 116, 104, 110, 46, 103, 101, 116, 89, 81, 111], ClientFields { kind: None, challenge: Some(Span { start: 12, end: 14 }), origin: Some(Span { start: 14, end: 15 }), cross_origin: 1, top_origin: false }, false, [97u8], [111u8], ClientPolicy { challenge_b64: true, origin_exact: true, check_cross_origin: true, check_top_origin: true }) != Ok(());
+
+example transport_ok([117u8, 115, 98]) == true;
+example transport_ok([0u8; 0]) != true;
+
+example attachment_ok(false, [0u8; 0]) == true;
+example attachment_ok(true, [112u8]) != true;

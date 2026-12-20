@@ -1,0 +1,126 @@
+// Differential harness for ipaddr. Reads records `[length: u8][text bytes]` from
+// standard input and prints one line per record (see compare.py for the fields).
+
+use ipaddr::Ip;
+use ipaddr::Socket;
+
+fn read_into(target: &mut [u8], length: usize) -> bool
+    uses io
+{
+    if length > target.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < length
+        invariant i <= length && length <= target.len()
+        decreases length - i
+    {
+        match read_byte() {
+            Some(value) => {
+                target[i] = value;
+            },
+            None => {
+                return false;
+            },
+        }
+        i += 1;
+    }
+    true
+}
+
+fn print_ip(a: Ip)
+    uses io
+{
+    print_uint(a.family as u64);
+    print_str(" ");
+    print_uint(a.hi);
+    print_str(" ");
+    print_uint(a.lo);
+}
+
+fn flag(b: bool)
+    uses io
+{
+    if b {
+        print_str("1");
+    } else {
+        print_str("0");
+    }
+}
+
+fn report(t: &[u8])
+    uses io
+{
+    let a: Ip = ipaddr::parse(&t);
+    print_str("P ");
+    print_ip(a);
+    let v4: Ip = ipaddr::parse_v4(&t);
+    print_str(" V4 ");
+    print_uint(v4.family as u64);
+    let v6: Ip = ipaddr::parse_v6(&t);
+    print_str(" V6 ");
+    print_uint(v6.family as u64);
+    let c: Ip = ipaddr::canonical(&t);
+    print_str(" C ");
+    print_ip(c);
+    print_str(" F ");
+    let mut buf: [u8; 64] = [0; 64];
+    let n: usize = ipaddr::format(a, &mut buf);
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n <= 64
+        decreases n - i
+    {
+        print_uint(buf[i] as u64);
+        print_str(",");
+        i += 1;
+    }
+    print_str(" L ");
+    flag(ipaddr::is_loopback(a));
+    flag(ipaddr::is_unspecified(a));
+    flag(ipaddr::is_private(a));
+    flag(ipaddr::is_link_local(a));
+    flag(ipaddr::is_unique_local(a));
+    let m: Ip = ipaddr::to_ipv4_mapped(a);
+    print_str(" M ");
+    print_ip(m);
+    let k: Ip = ipaddr::to_canonical(a);
+    print_str(" K ");
+    print_ip(k);
+    let s: Socket = ipaddr::parse_socket(&t);
+    print_str(" S ");
+    print_uint(s.family as u64);
+    print_str(" ");
+    print_uint(s.hi);
+    print_str(" ");
+    print_uint(s.lo);
+    print_str(" ");
+    print_uint(s.port as u64);
+    print_str(" ");
+    print_uint(s.scope as u64);
+    print_str("\n");
+}
+
+fn main() -> u8
+    uses io
+{
+    let mut remaining: u64 = 100000000;
+    while remaining > 0
+        decreases remaining
+    {
+        let length: usize = match read_byte() {
+            Some(value) => value as usize,
+            None => {
+                return 0;
+            },
+        };
+        let mut text: [u8; 255] = [0; 255];
+        let ok: bool = read_into(&mut text, length);
+        if !ok {
+            return 1;
+        }
+        report(&text[0..length]);
+        remaining -= 1;
+    }
+    1
+}

@@ -1,0 +1,532 @@
+// Executable instants and durations. Every division and remainder is done
+// on unsigned numbers (signed `/` and `%` round toward zero in Rust and are
+// not what the contracts use), as in the civil module.
+
+use chrono_civil::civil_from_days;
+use chrono_civil::days_from_civil;
+
+/// Euclidean quotient and residue.
+#[derive(Copy)]
+struct QR {
+    q: i64,
+    r: i64,
+}
+
+/// x divided by 86400, Euclidean.
+fn div_day(x: i64) -> QR
+    ensures x as int == 86400 * result.q as int + result.r as int
+    ensures 0 <= result.r && result.r < 86400
+{
+    if x >= 0 {
+        let u = x as u64;
+        let q = u / 86400;
+        let r = u % 86400;
+        return QR { q: q as i64, r: r as i64 };
+    }
+    let k = (-(x + 1)) as u64;
+    let q = k / 86400;
+    let r = k % 86400;
+    QR { q: -(q as i64) - 1, r: 86399 - (r as i64) }
+}
+
+/// x divided by 1000, Euclidean.
+fn div_milli(x: i64) -> QR
+    ensures x as int == 1000 * result.q as int + result.r as int
+    ensures 0 <= result.r && result.r < 1000
+{
+    if x >= 0 {
+        let u = x as u64;
+        let q = u / 1000;
+        let r = u % 1000;
+        return QR { q: q as i64, r: r as i64 };
+    }
+    let k = (-(x + 1)) as u64;
+    let q = k / 1000;
+    let r = k % 1000;
+    QR { q: -(q as i64) - 1, r: 999 - (r as i64) }
+}
+
+/// x modulo 60, Euclidean.
+fn mod_minute(x: i64) -> u64
+    ensures result as int == x as int % 60
+    ensures result < 60
+{
+    if x >= 0 {
+        return (x as u64) % 60;
+    }
+    let k = (-(x + 1)) as u64;
+    let r = k % 60;
+    59 - r
+}
+
+pub fn is_valid(d: DateTime) -> bool {
+    if d.secs < SECS_MIN || d.secs > SECS_MAX || d.nanos >= 2000000000 {
+        return false;
+    }
+    if d.nanos >= 1000000000 {
+        let m = mod_minute(d.secs);
+        return m == 59;
+    }
+    true
+}
+
+pub fn from_timestamp(secs: i64, nanos: u32) -> Option<DateTime> {
+    let d = DateTime { secs: secs, nanos: nanos };
+    if is_valid(d) {
+        return Some(d);
+    }
+    None
+}
+
+pub fn from_timestamp_millis(ms: i64) -> Option<DateTime> {
+    let qr = div_milli(ms);
+    if qr.q < SECS_MIN || qr.q > SECS_MAX {
+        return None;
+    }
+    let nanos = (qr.r as u32) * 1000000;
+    Some(DateTime { secs: qr.q, nanos: nanos })
+}
+
+pub fn timestamp_millis(d: DateTime) -> Option<i64> {
+    if !is_valid(d) {
+        return None;
+    }
+    let extra = d.nanos / 1000000;
+    Some(d.secs * 1000 + extra as i64)
+}
+
+pub fn timestamp_micros(d: DateTime) -> Option<i64> {
+    if !is_valid(d) {
+        return None;
+    }
+    let extra = d.nanos / 1000;
+    Some(d.secs * 1000000 + extra as i64)
+}
+
+/// Offset in range.
+fn offset_ok(o: i32) -> bool
+    ensures result == valid_offset(o as int)
+{
+    -1439 <= o && o <= 1439
+}
+
+/// Hours, minutes and seconds of a second of the day.
+#[derive(Copy)]
+struct Hms {
+    h: u8,
+    m: u8,
+    s: u8,
+}
+
+fn split_sod(sod: u64) -> Hms
+    requires sod < 86400
+    ensures result.h as int == sod as int / 3600
+    ensures result.m as int == sod as int % 3600 / 60
+    ensures result.s as int == sod as int % 60
+{
+    let h = sod / 3600;
+    let rest = sod % 3600;
+    let m = rest / 60;
+    let s = sod % 60;
+    Hms { h: h as u8, m: m as u8, s: s as u8 }
+}
+
+pub fn to_local(d: DateTime, offset_minutes: i32) -> Option<Fields> {
+    if !is_valid(d) || !offset_ok(offset_minutes) {
+        return None;
+    }
+    let local = d.secs + 60 * (offset_minutes as i64);
+    let qr = div_day(local);
+    proof {
+        div_day_unique(local as int, qr.q as int, qr.r as int);
+    }
+    let c = match civil_from_days(qr.q) {
+        Some(c) => c,
+        None => {
+            return None;
+        }
+    };
+    let t = split_sod(qr.r as u64);
+    Some(Fields {
+        year: c.year,
+        month: c.month,
+        day: c.day,
+        hour: t.h,
+        minute: t.m,
+        second: t.s,
+        nanos: d.nanos,
+    })
+}
+
+/// Wall-clock time is valid.
+fn hms_ok(h: u8, mi: u8, sec: u8, n: u32) -> bool
+    ensures result == valid_hms(h as int, mi as int, sec as int, n as int)
+{
+    if h >= 24 || mi >= 60 || sec >= 60 || n >= 2000000000 {
+        return false;
+    }
+    if n >= 1000000000 && sec != 59 {
+        return false;
+    }
+    true
+}
+
+pub fn from_local(f: Fields, offset_minutes: i32) -> Option<DateTime> {
+    if f.year < DATE_YEAR_MIN || f.year > DATE_YEAR_MAX {
+        return None;
+    }
+    if !hms_ok(f.hour, f.minute, f.second, f.nanos) || !offset_ok(offset_minutes) {
+        return None;
+    }
+    let day = match days_from_civil(f.year, f.month, f.day) {
+        Some(n) => n,
+        None => {
+            return None;
+        }
+    };
+    let secs = day * 86400 + (f.hour as i64) * 3600 + (f.minute as i64) * 60 + (f.second as i64)
+        - 60 * (offset_minutes as i64);
+    if secs < SECS_MIN || secs > SECS_MAX {
+        return None;
+    }
+    if f.nanos >= 1000000000 {
+        proof {
+            leap_minute(day as int, f.hour as int, f.minute as int, offset_minutes as int, secs as int);
+        }
+    }
+    Some(DateTime { secs: secs, nanos: f.nanos })
+}
+
+pub fn local_date_days(d: DateTime, offset_minutes: i32) -> Option<i64> {
+    if !is_valid(d) || !offset_ok(offset_minutes) {
+        return None;
+    }
+    let local = d.secs + 60 * (offset_minutes as i64);
+    let qr = div_day(local);
+    proof {
+        div_day_unique(local as int, qr.q as int, qr.r as int);
+    }
+    Some(qr.q)
+}
+
+pub fn date_from_epoch_days(days: i64) -> Option<CivilDate> {
+    if days < DATE_DAY_MIN || days > DATE_DAY_MAX {
+        return None;
+    }
+    let c = civil_from_days(days);
+    c
+}
+
+/// The duration bounds: TimeDelta::MAX and TimeDelta::MIN.
+fn delta_ok(secs: i64, nanos: u32) -> bool
+    ensures result == valid_delta(secs as int, nanos as int)
+{
+    if nanos >= 1000000000 {
+        return false;
+    }
+    if secs < -9223372036854776 || secs > 9223372036854775 {
+        return false;
+    }
+    if secs == 9223372036854775 && nanos > 807000000 {
+        return false;
+    }
+    if secs == -9223372036854776 && nanos < 193000000 {
+        return false;
+    }
+    true
+}
+
+pub fn delta_new(secs: i64, nanos: u32) -> Option<TimeDelta> {
+    if delta_ok(secs, nanos) {
+        return Some(TimeDelta { secs: secs, nanos: nanos });
+    }
+    None
+}
+
+pub fn seconds(n: i64) -> Option<TimeDelta> {
+    if delta_ok(n, 0) {
+        return Some(TimeDelta { secs: n, nanos: 0 });
+    }
+    None
+}
+
+pub fn minutes(n: i64) -> Option<TimeDelta> {
+    if n < -153722867280912 || n > 153722867280912 {
+        return None;
+    }
+    if delta_ok(n * 60, 0) {
+        return Some(TimeDelta { secs: n * 60, nanos: 0 });
+    }
+    None
+}
+
+pub fn hours(n: i64) -> Option<TimeDelta> {
+    if n < -2562047788015 || n > 2562047788015 {
+        return None;
+    }
+    if delta_ok(n * 3600, 0) {
+        return Some(TimeDelta { secs: n * 3600, nanos: 0 });
+    }
+    None
+}
+
+pub fn days(n: i64) -> Option<TimeDelta> {
+    if n < -106751991167 || n > 106751991167 {
+        return None;
+    }
+    if delta_ok(n * 86400, 0) {
+        return Some(TimeDelta { secs: n * 86400, nanos: 0 });
+    }
+    None
+}
+
+pub fn milliseconds(n: i64) -> Option<TimeDelta> {
+    if n == -9223372036854775807 - 1 {
+        return None;
+    }
+    let qr = div_milli(n);
+    Some(TimeDelta { secs: qr.q, nanos: (qr.r as u32) * 1000000 })
+}
+
+/// chrono's num_seconds of a valid duration.
+fn whole_secs(t: TimeDelta) -> i64
+    requires valid_delta(t.secs as int, t.nanos as int)
+    ensures result as int == tdiv_sec(total(t.secs as int, t.nanos as int))
+    ensures t.secs < 0 && t.nanos > 0 ==> result as int == t.secs as int + 1
+    ensures !(t.secs < 0 && t.nanos > 0) ==> result == t.secs
+    ensures -9223372036854775 <= result && result <= 9223372036854775
+{
+    if t.secs < 0 && t.nanos > 0 {
+        proof {
+            tdiv_negative(t.secs as int, t.nanos as int);
+        }
+        return t.secs + 1;
+    }
+    if t.secs < 0 {
+        proof {
+            tdiv_negative_whole(t.secs as int);
+        }
+        return t.secs;
+    }
+    proof {
+        tdiv_nonneg(t.secs as int, t.nanos as int);
+    }
+    t.secs
+}
+
+/// The signed nanosecond part (`subsec_nanos`), in -1e9 < x < 1e9.
+fn subsec(t: TimeDelta) -> i64
+    requires valid_delta(t.secs as int, t.nanos as int)
+    ensures result > -1000000000 && result < 1000000000
+    ensures t.secs < 0 && t.nanos > 0 ==> result as int == t.nanos as int - 1000000000
+    ensures !(t.secs < 0 && t.nanos > 0) ==> result as int == t.nanos as int
+{
+    if t.secs < 0 && t.nanos > 0 {
+        return t.nanos as i64 - 1000000000;
+    }
+    t.nanos as i64
+}
+
+pub fn num_seconds(t: TimeDelta) -> Option<i64> {
+    if !delta_ok(t.secs, t.nanos) {
+        return None;
+    }
+    Some(whole_secs(t))
+}
+
+/// Rounding toward zero of a day count.
+fn trunc_days(s: i64) -> i64
+    requires -9223372036854775 <= s && s <= 9223372036854775
+    ensures result as int == tdiv_day(s as int)
+{
+    if s >= 0 {
+        let u = s as u64;
+        return (u / 86400) as i64;
+    }
+    let u = (-s) as u64;
+    -((u / 86400) as i64)
+}
+
+pub fn num_days(t: TimeDelta) -> Option<i64> {
+    if !delta_ok(t.secs, t.nanos) {
+        return None;
+    }
+    let s = whole_secs(t);
+    Some(trunc_days(s))
+}
+
+pub fn num_nanoseconds(t: TimeDelta) -> Option<i64> {
+    if !delta_ok(t.secs, t.nanos) {
+        return None;
+    }
+    let s = whole_secs(t);
+    let f = subsec(t);
+    proof {
+        sec_parts(t.secs as int, t.nanos as int, s as int, f as int);
+    }
+    if s < -9223372036 || s > 9223372036 {
+        return None;
+    }
+    let base = s * 1000000000;
+    if f > 0 && base > 9223372036854775807 - f {
+        return None;
+    }
+    if f < 0 && base < -9223372036854775807 - 1 - f {
+        return None;
+    }
+    Some(base + f)
+}
+
+/// Normalise (s, f + fs) plus ts whole seconds to a nanosecond part in 0..1e9.
+fn norm(s: i64, f: i64, ts: i64, fs: i64) -> DateTime
+    requires -8334601228800 <= s && s <= 8210266876800
+    requires 0 <= f && f < 1000000000
+    requires -9223372036854775 <= ts && ts <= 9223372036854775
+    requires -1000000000 < fs && fs < 1000000000
+    ensures result.nanos < 1000000000
+    ensures total(result.secs as int, result.nanos as int) == total(s as int, f as int) + total(ts as int, fs as int)
+{
+    let s2 = s + ts;
+    let f2 = f + fs;
+    if f2 < 0 {
+        return DateTime { secs: s2 - 1, nanos: (f2 + 1000000000) as u32 };
+    }
+    if f2 >= 1000000000 {
+        return DateTime { secs: s2 + 1, nanos: (f2 - 1000000000) as u32 };
+    }
+    DateTime { secs: s2, nanos: f2 as u32 }
+}
+
+/// The instant is within chrono's range (its nanosecond part is below 1e9).
+fn in_range(r: DateTime) -> bool
+    ensures result == (SECS_MIN <= r.secs && r.secs <= SECS_MAX)
+{
+    SECS_MIN <= r.secs && r.secs <= SECS_MAX
+}
+
+/// The sum stays inside the leap second.
+fn stays_flag(d: DateTime, t: TimeDelta) -> bool
+    ensures result == stays(d.nanos as int, t.secs as int, t.nanos as int)
+{
+    d.nanos >= 1000000000
+        && ((t.secs == 0 && (d.nanos as u64) + (t.nanos as u64) < 2000000000)
+            || (t.secs == -1 && t.nanos > 0))
+}
+
+/// chrono's `NaiveTime::overflowing_add_signed` on the flat instant, before
+/// the range check.
+fn add_raw(d: DateTime, t: TimeDelta) -> DateTime
+    requires valid_instant(d.secs as int, d.nanos as int)
+    requires valid_delta(t.secs as int, t.nanos as int)
+    ensures escapes(d.nanos as int, t.secs as int, t.nanos as int) ==>
+        total(result.secs as int, result.nanos as int)
+            == sum_total(d.secs as int, d.nanos as int, t.secs as int, t.nanos as int) - 1000000000
+    ensures !escapes(d.nanos as int, t.secs as int, t.nanos as int) ==>
+        total(result.secs as int, result.nanos as int)
+            == sum_total(d.secs as int, d.nanos as int, t.secs as int, t.nanos as int)
+    ensures stays(d.nanos as int, t.secs as int, t.nanos as int) ==>
+        result.secs == d.secs && valid_instant(result.secs as int, result.nanos as int)
+    ensures !stays(d.nanos as int, t.secs as int, t.nanos as int) ==> result.nanos < 1000000000
+{
+    let ts = whole_secs(t);
+    let fs = subsec(t);
+    let n = d.nanos as i64;
+    proof {
+        sec_parts(t.secs as int, t.nanos as int, ts as int, fs as int);
+        add_cases(d.nanos as int, t.secs as int, t.nanos as int, ts as int, fs as int);
+    }
+    if n >= 1000000000 {
+        if ts > 0 || (fs > 0 && n >= 2000000000 - fs) {
+            // Leaving the leap second: its extra second is dropped.
+            let r = norm(d.secs, n - 1000000000, ts, fs);
+            return r;
+        }
+        if ts < 0 {
+            // Going back from the leap second counts it as the next second.
+            let r = norm(d.secs + 1, n - 1000000000, ts, fs);
+            return r;
+        }
+        // The sum stays inside the leap second.
+        return DateTime { secs: d.secs, nanos: (n + fs) as u32 };
+    }
+    let r = norm(d.secs, n, ts, fs);
+    r
+}
+
+pub fn checked_add_signed(d: DateTime, t: TimeDelta) -> Option<DateTime> {
+    if !is_valid(d) || !delta_ok(t.secs, t.nanos) {
+        return None;
+    }
+    let r = add_raw(d, t);
+    if stays_flag(d, t) {
+        return Some(r);
+    }
+    if !in_range(r) {
+        return None;
+    }
+    Some(r)
+}
+
+/// The negated duration; the bounds are symmetric, so it is always valid.
+fn neg(t: TimeDelta) -> TimeDelta
+    requires valid_delta(t.secs as int, t.nanos as int)
+    ensures valid_delta(result.secs as int, result.nanos as int)
+    ensures total(result.secs as int, result.nanos as int) == 0 - total(t.secs as int, t.nanos as int)
+{
+    if t.nanos == 0 {
+        return TimeDelta { secs: -t.secs, nanos: 0 };
+    }
+    TimeDelta { secs: -t.secs - 1, nanos: 1000000000 - t.nanos }
+}
+
+pub fn checked_sub_signed(d: DateTime, t: TimeDelta) -> Option<DateTime> {
+    if !is_valid(d) || !delta_ok(t.secs, t.nanos) {
+        return None;
+    }
+    let m = neg(t);
+    let r = add_raw(d, m);
+    if stays_flag(d, m) {
+        return Some(r);
+    }
+    if !in_range(r) {
+        return None;
+    }
+    Some(r)
+}
+
+pub fn signed_duration_since(a: DateTime, b: DateTime) -> Option<TimeDelta> {
+    if !is_valid(a) || !is_valid(b) {
+        return None;
+    }
+    assert SECS_MIN <= a.secs && a.secs <= SECS_MAX && a.nanos < 2000000000;
+    assert SECS_MIN <= b.secs && b.secs <= SECS_MAX && b.nanos < 2000000000;
+    let qa = div_day(a.secs);
+    let qb = div_day(b.secs);
+    proof {
+        div_day_unique(a.secs as int, qa.q as int, qa.r as int);
+        div_day_unique(b.secs as int, qb.q as int, qb.r as int);
+    }
+    let sa = qa.r;
+    let sb = qb.r;
+    let mut secs = a.secs - b.secs;
+    let frac = a.nanos as i64 - b.nanos as i64;
+    if sa > sb && b.nanos >= 1000000000 {
+        secs = secs + 1;
+    } else if sa < sb && a.nanos >= 1000000000 {
+        secs = secs - 1;
+    }
+    // -2e9 < frac < 2e9: carry whole seconds Euclidean-wise.
+    let mut carry: i64 = 0;
+    let mut rest: i64 = frac;
+    if rest < -1000000000 {
+        carry = -2;
+        rest = rest + 2000000000;
+    } else if rest < 0 {
+        carry = -1;
+        rest = rest + 1000000000;
+    } else if rest >= 1000000000 {
+        carry = 1;
+        rest = rest - 1000000000;
+    }
+    Some(TimeDelta { secs: secs + carry, nanos: rest as u32 })
+}

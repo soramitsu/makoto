@@ -1,0 +1,81 @@
+fn digit(b: u8) -> bool
+    ensures result == (48 <= b && b <= 57)
+{
+    b >= 48 && b <= 57
+}
+
+/// Validate the status line `data[s..c)` and record status, reason and version.
+fn status_line(data: &[u8], s: usize, c: usize, head: &mut [usize]) -> i64
+    requires s <= c && c <= data.len() && head.len() >= 6
+    ensures head.len() == old(head).len()
+    ensures result == 0 || result == E_VERSION || result == E_VERSION_UNSUPPORTED
+        || result == E_STATUS
+    ensures result == 0 ==> 100 <= head[0] && head[0] <= 599 && s + 13 == head[2]
+        && head[2] <= head[3] && head[3] == c && head[4] <= 1
+{
+    if c - s < 8 {
+        return E_VERSION;
+    }
+    if data[s] != 72 || data[s + 1] != 84 || data[s + 2] != 84 || data[s + 3] != 80
+        || data[s + 4] != 47 || !digit(data[s + 5]) || data[s + 6] != 46
+        || !digit(data[s + 7])
+    {
+        return E_VERSION;
+    }
+    if c - s == 8 || data[s + 8] != 32 {
+        return E_VERSION;
+    }
+    if data[s + 5] != 49 || (data[s + 7] != 48 && data[s + 7] != 49) {
+        return E_VERSION_UNSUPPORTED;
+    }
+    if c - s < 12 || !digit(data[s + 9]) || !digit(data[s + 10]) || !digit(data[s + 11]) {
+        return E_STATUS;
+    }
+    let code: usize = ((data[s + 9] - 48) as usize) * 100 + ((data[s + 10] - 48) as usize) * 10
+        + ((data[s + 11] - 48) as usize);
+    if code < 100 || code > 599 {
+        return E_STATUS;
+    }
+    if c - s == 12 || data[s + 12] != 32 {
+        return E_STATUS;
+    }
+    head[0] = code;
+    head[1] = 0;
+    head[2] = s + 13;
+    head[3] = c;
+    head[4] = if data[s + 7] == 49 { 1 } else { 0 };
+    0
+}
+
+pub fn parse_response_head(
+    data: &[u8],
+    max_head: u32,
+    max_line: u32,
+    max_fields: u32,
+    head: &mut [usize],
+    fields: &mut [usize],
+) -> i64 {
+    if head.len() < HEAD_SLOTS {
+        return E_ARGS;
+    }
+    let lim: usize = max_head as usize;
+    let end: usize = if data.len() < lim { data.len() } else { lim };
+    let more: i64 = if data.len() < lim { 0 } else { E_HEAD_TOO_LARGE };
+    let r: i64 = line_end(&data, 0, end, max_line);
+    if r == SCAN_MORE {
+        return more;
+    }
+    if r < 0 {
+        return r;
+    }
+    let c: usize = r as usize;
+    let l: i64 = status_line(&data, 0, c, &mut head);
+    if l != 0 {
+        return l;
+    }
+    let f: i64 = parse_fields(&data, c + 2, end, max_line, max_fields, &mut fields, &mut head[5..6]);
+    if f == SCAN_MORE {
+        return more;
+    }
+    f
+}

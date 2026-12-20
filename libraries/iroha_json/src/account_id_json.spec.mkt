@@ -1,0 +1,34 @@
+// Norito JSON form of AccountId (crates/iroha_data_model/src/account.rs at
+// Iroha db4e1e46, `FastJsonWrite` and `JsonDeserialize for AccountId`): a
+// JSON string holding the canonical I105 literal under the chain
+// discriminant. Escapes in the string are decoded first, as Rust's
+// `parse_string` does.
+use json_scan::Span;
+use json_write::Writer;
+
+/// The longest I105 literal (decoded string) accepted.
+pub const LITERAL_MAX: usize = 14670;
+
+/// Decode the JSON string token data[value.start..value.end] as an I105
+/// literal for `discriminant` (`account_address::decode`) and write the
+/// account's canonical bytes at out[at..]. A non-string token, a malformed
+/// string, a literal over LITERAL_MAX bytes or a literal `decode` refuses
+/// gives None; refusal leaves out unchanged.
+pub fn read(data: &[u8], value: Span, discriminant: u16, out: &mut [u8], at: usize) -> Option<usize>
+    ensures match result {
+        Some(n) => at + 36 <= n && n <= out.len() && n - at <= 4096,
+        None => out == old(out),
+    };
+
+/// Write the JSON string of the canonical I105 literal of the canonical
+/// account address account[start..end] (`account_address::literal`) with the
+/// writer. An address that has no literal returns false and leaves the writer
+/// and out unchanged; a writer refusal is recorded in `w` as json_write does.
+pub fn write(w: &mut Writer, out: &mut [u8], account: &[u8], start: usize, end: usize, discriminant: u16) -> bool
+    ensures out.len() == old(out).len()
+    ensures result ==> old(w).len < w.len && w.len <= out.len();
+
+example read(b"\"sora\"", Span { start: 0, end: 6 }, 753, [0u8; 4] => [0u8; 4], 0) == None;
+example read(b"\"sora\"", Span { start: 0, end: 6 }, 753, [0u8; 4] => [0u8; 4], 0) != Some(4);
+example write(json_write::fresh() => json_write::fresh(), [0u8; 4] => [0u8; 4], [2u8, 0], 0, 2, 753) == false;
+example write(json_write::fresh() => json_write::fresh(), [0u8; 4] => [0u8; 4], [2u8, 0], 0, 2, 753) != true;

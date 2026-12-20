@@ -1,0 +1,432 @@
+// WebAuthn parsing and policy over caller buffers: authenticator data, COSE credential keys,
+// attestation objects, ceremony flags, the signature counter and the signed message.
+//
+// Two Rust verifiers are replaced, and they differ. `Policy` carries every point where they
+// differ as an explicit field; `gateway_policy()` and `backend_policy(..)` build the two
+// exact configurations (NOTES.md lists each rule). Signature verification is not done here:
+// the caller computes `verify_es256(public key, signed message, signature)` or
+// `verify_ed25519(..)` and passes the Boolean result to `verify_assertion`.
+//
+// Every position is an index into the caller's buffer; no function copies authenticator
+// data except `signed_message` and `public_key`, which write into caller output.
+
+use cbor::Limits;
+
+/// Why a ceremony was refused.
+#[derive(Copy)]
+pub enum Error {
+    /// The CBOR decoder refused an item (see `cbor::Error` for the reasons).
+    Cbor,
+    /// The attestation object is not a map, or a member is missing or of the wrong type, or
+    /// (gateway) it does not hold exactly `fmt`, `attStmt` and `authData`, or a `none`
+    /// attestation carries a statement.
+    Attestation,
+    /// The authenticator data is shorter than 37 bytes, or its attested credential data is
+    /// truncated.
+    TooShort,
+    /// The attested-credential flag (AT) differs from what the ceremony requires.
+    AttestedFlag,
+    /// The credential id length is outside the policy bounds, runs past the data, or the id
+    /// differs from the expected one.
+    CredentialId,
+    /// The credential public key is not an accepted COSE key.
+    CoseKey,
+    /// The COSE algorithm is not allowed by the policy.
+    Algorithm,
+    /// The extensions flag (ED) is set but no CBOR map follows.
+    Extensions,
+    /// Bytes follow the parsed authenticator data where the policy requires none.
+    Trailing,
+    /// The rpIdHash differs from the relying party's.
+    RpIdHash,
+    /// The user-present flag (UP) is clear.
+    UserPresence,
+    /// The user-verified flag (UV) is clear and the policy requires it.
+    UserVerification,
+    /// The backup-eligible (BE) or backed-up (BS) flag is set and the policy refuses both.
+    Backup,
+    /// The caller's signature verification failed.
+    Signature,
+    /// The signature counter did not advance.
+    Counter,
+    /// The output buffer is too small or an allocation failed.
+    Space,
+}
+
+/// Every rule on which the operator gateway and the FI backend differ.
+#[derive(Copy)]
+pub struct Policy {
+    /// UV must be set. Gateway: true. Backend: its `webauthn_require_uv` setting.
+    pub require_uv: bool,
+    /// BE and BS must both be clear. Gateway: true. Backend: false.
+    pub refuse_backup: bool,
+    /// An assertion must have AT clear. Gateway: true. Backend: false (AT ignored).
+    /// Registration always requires AT.
+    pub check_attested_flag: bool,
+    /// Bounds on the credential id length. Gateway: 1 and 1023. Backend: 0 and 65535.
+    pub min_credential_id: usize,
+    pub max_credential_id: usize,
+    /// After the attested credential data (registration) or the 37-byte header (assertion):
+    /// when ED is set a CBOR map must follow, and nothing may follow that. Gateway: true.
+    /// Backend: false (everything after the COSE key, or after byte 37, is ignored).
+    pub strict_tail: bool,
+    /// The COSE key must hold exactly the members of its algorithm (5 for ES256, 4 for
+    /// EdDSA) with 32-byte coordinates. Gateway: true. Backend: false (extra members
+    /// allowed, coordinates of any length, the x coordinate required before the
+    /// algorithm is matched).
+    pub cose_exact: bool,
+    /// Accepted algorithms. Gateway: both. Backend: its `webauthn_allowed_algorithms`.
+    pub allow_es256: bool,
+    pub allow_ed25519: bool,
+    /// The attestation object must be consumed exactly and hold exactly `fmt` (text),
+    /// `attStmt` (map) and `authData` (bytes), with an empty statement for `none`.
+    /// Gateway: true. Backend: false (only `authData` is read; trailing bytes ignored).
+    pub attestation_exact: bool,
+    /// A zero counter is accepted whatever was stored. Gateway: false (zero only while the
+    /// stored counter is zero). Backend: true.
+    pub counter_zero_exempt: bool,
+    /// Registration order. Backend: true, so that the authenticator data is first required
+    /// to be at least 55 bytes and the rpIdHash and the ceremony flags are checked before the
+    /// attested credential data is parsed (`parse_webauthn_auth_data_registration`).
+    /// Gateway: false, so that the rpIdHash and the flags are checked after the whole
+    /// authenticator data, COSE key included, is parsed (`check_ceremony_flags`).
+    pub flags_first: bool,
+    /// Decoder bounds for every CBOR item. Gateway: depth 8, 64 entries, non-canonical
+    /// lengths accepted. Backend: see `backend_policy`.
+    pub cbor: Limits,
+}
+
+/// Parsed authenticator data `data[start..end)`. The parts follow one another: the
+/// AAGUID at `aaguid` (`start + 37`), the credential id `[id_start, key_start)`, the COSE
+/// credential public key `[key_start, key_end)`, the extensions map `[key_end, end)`, and
+/// `end`, the index after the last byte the policy examined. Without attested credential
+/// data the id and key are empty at `start + 37`.
+#[derive(Copy)]
+pub struct AuthData {
+    pub flags: u8,
+    pub sign_count: u32,
+    pub attested: bool,
+    pub aaguid: usize,
+    pub id_start: usize,
+    pub key_start: usize,
+    pub key_end: usize,
+    pub end: usize,
+}
+
+/// A credential public key: `alg` is -7 (ES256, P-256 `x` and `y`) or -8 (EdDSA, Ed25519
+/// `x`; `y` empty). The positions index the buffer that holds the COSE key.
+#[derive(Copy)]
+pub struct CoseKey {
+    pub alg: i64,
+    pub x_start: usize,
+    pub x_end: usize,
+    pub y_start: usize,
+    pub y_end: usize,
+}
+
+/// The members of an attestation object: the payloads of `fmt` and `authData` and the
+/// whole `attStmt` item. Under a non-exact policy `fmt` and the statement are empty at the
+/// start of the object.
+#[derive(Copy)]
+pub struct Attestation {
+    pub fmt_start: usize,
+    pub fmt_end: usize,
+    pub statement_start: usize,
+    pub statement_end: usize,
+    pub auth_start: usize,
+    pub auth_end: usize,
+}
+
+/// A verified registration: the flags and counter of the authenticator data, the credential
+/// id `[id_start, id_end)` and the credential key (positions in the attestation object
+/// buffer).
+#[derive(Copy)]
+pub struct Registration {
+    pub flags: u8,
+    pub sign_count: u32,
+    pub id_start: usize,
+    pub id_end: usize,
+    pub alg: i64,
+    pub x_start: usize,
+    pub x_end: usize,
+    pub y_start: usize,
+    pub y_end: usize,
+}
+
+pub const FLAG_UP: u8 = 1;
+pub const FLAG_UV: u8 = 4;
+pub const FLAG_BE: u8 = 8;
+pub const FLAG_BS: u8 = 16;
+pub const FLAG_AT: u8 = 64;
+pub const FLAG_ED: u8 = 128;
+pub const ALG_ES256: i64 = -7;
+pub const ALG_EDDSA: i64 = -8;
+
+/// The ceremony flags a policy accepts: UP, UV when required, and neither BE nor BS when
+/// backups are refused.
+pub spec fn flags_accepted(flags: int, p: Policy) -> bool {
+    flags % 2 == 1
+        && (!p.require_uv || (flags / 4) % 2 == 1)
+        && (!p.refuse_backup || ((flags / 8) % 2 == 0 && (flags / 16) % 2 == 0))
+}
+
+/// The attested-credential-data flag (AT).
+pub spec fn attested_flag(flags: int) -> bool {
+    (flags / 64) % 2 == 1
+}
+
+/// The counter rule. Gateway: advance, or zero while the stored counter is zero. Backend:
+/// advance, or either counter zero.
+pub spec fn counter_accepted(stored: int, count: int, zero_exempt: bool) -> bool {
+    if zero_exempt {
+        stored == 0 || count == 0 || count > stored
+    } else {
+        (stored == 0 && count == 0) || count > stored
+    }
+}
+
+/// Four bytes in network byte order.
+pub spec fn be32(s: Seq<u8>, i: int) -> int {
+    if i < 0 || i + 4 > s.len() {
+        0
+    } else {
+        s[i] as int * 16777216 + s[i + 1] as int * 65536 + s[i + 2] as int * 256 + s[i + 3] as int
+    }
+}
+
+/// The operator gateway's policy (niue-core/operator-gateway/src/webauthn.rs).
+pub fn gateway_policy() -> Policy
+    ensures result.require_uv && result.refuse_backup && result.check_attested_flag
+    ensures result.min_credential_id == 1 && result.max_credential_id == 1023
+    ensures result.strict_tail && result.cose_exact && result.allow_es256 && result.allow_ed25519
+    ensures result.attestation_exact && !result.counter_zero_exempt && !result.flags_first
+    ensures result.cbor.max_depth == 8 && result.cbor.max_items == 64 && !result.cbor.canonical;
+
+/// The FI backend's policy (niue-fi-core/backend/src/auth.rs) for its configured UV
+/// requirement and allowed algorithms. CBOR bounds: depth 16 and 256 entries per container
+/// (the Rust code relies on ciborium, which has a 256-level recursion limit and no entry
+/// bound).
+pub fn backend_policy(require_uv: bool, allow_es256: bool, allow_ed25519: bool) -> Policy
+    ensures result.require_uv == require_uv && !result.refuse_backup && !result.check_attested_flag
+    ensures result.min_credential_id == 0 && result.max_credential_id == 65535
+    ensures !result.strict_tail && !result.cose_exact
+    ensures result.allow_es256 == allow_es256 && result.allow_ed25519 == allow_ed25519
+    ensures !result.attestation_exact && result.counter_zero_exempt && result.flags_first
+    ensures result.cbor.max_depth == 16 && result.cbor.max_items == 256 && !result.cbor.canonical;
+
+/// The ceremony flags are accepted by `p`, exactly.
+pub fn flags_ok(flags: u8, p: Policy) -> bool
+    ensures result == flags_accepted(flags as int, p);
+
+/// `flags_ok` with the reason (`UserPresence`, `UserVerification` or `Backup`, checked in
+/// that order); returns `flags` when accepted.
+pub fn check_flags(flags: u8, p: Policy) -> Result<u8, Error>
+    ensures match result {
+        Ok(f) => f == flags && flags_accepted(flags as int, p),
+        Err(_) => !flags_accepted(flags as int, p),
+    };
+
+/// The signature counter rule, exactly.
+pub fn counter_ok(stored: u64, count: u32, zero_exempt: bool) -> bool
+    ensures result == counter_accepted(stored as int, count as int, zero_exempt);
+
+/// The 32 bytes at `data[start..]` equal `expected` (which must be 32 bytes long).
+pub fn rp_id_hash_ok(data: &[u8], start: usize, end: usize, expected: &[u8]) -> bool
+    ensures result ==> expected.len() == 32 && end <= data.len() && start < end && end - start >= 32
+        && forall |i in 0..32| data[start + i] == expected[i]
+    ensures expected.len() != 32 ==> !result;
+
+/// Parses the authenticator data `data[start..end)` for a registration (attested
+/// credential data required, and its COSE key decoded with `cose_key`, as both verifiers
+/// do inside their parse) or an assertion. The rpIdHash and the ceremony flags are checked
+/// separately (`rp_id_hash_ok`, `check_flags`).
+pub fn auth_data(data: &[u8], start: usize, end: usize, registration: bool, p: Policy) -> Result<AuthData, Error>
+    ensures match result {
+        Ok(a) => end <= data.len() && start < end && end - start >= 37
+            && start + 37 <= a.end && a.end <= end,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(a) => p.strict_tail ==> a.end == end,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(a) => end <= data.len() && start < end && end - start >= 37
+            && a.flags == data[start + 32] && a.sign_count == be32(data@, start as int + 33)
+            && a.attested == registration
+            && (registration ==> attested_flag(a.flags as int))
+            && (!registration && p.check_attested_flag ==> !attested_flag(a.flags as int)),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(a) => a.aaguid == start + 37 && a.aaguid <= a.id_start && a.id_start <= a.key_start
+            && a.key_start <= a.key_end && a.key_end <= a.end,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(a) => (a.attested ==> a.id_start == start + 55 && a.key_start < a.key_end
+                && a.key_start - a.id_start >= p.min_credential_id
+                && a.key_start - a.id_start <= p.max_credential_id)
+            && (!a.attested ==> a.id_start == start + 37 && a.key_end == start + 37),
+        Err(_) => true,
+    }
+    ensures end <= data.len() && start <= end && end - start < 37 ==> is_err(result);
+
+/// The credential key held in the COSE map `data[start..end)` (decoded exactly with the
+/// policy's limits), under `p`.
+pub fn cose_key(data: &[u8], start: usize, end: usize, p: Policy) -> Result<CoseKey, Error>
+    ensures match result {
+        Ok(k) => (k.alg == -7 || k.alg == -8)
+            && (k.alg == -7 ==> p.allow_es256)
+            && (k.alg == -8 ==> p.allow_ed25519),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(k) => end <= data.len()
+            && start < k.x_start && k.x_start <= k.x_end && k.x_end <= end
+            && start < k.y_start && k.y_start <= k.y_end && k.y_end <= end
+            && (k.alg == -8 ==> k.y_start == k.y_end),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(k) => (p.cose_exact ==> k.x_end - k.x_start == 32)
+            && (p.cose_exact && k.alg == -7 ==> k.y_end - k.y_start == 32),
+        Err(_) => true,
+    };
+
+/// The public key bytes a verifier takes, written at the front of `out`: `0x04 ‖ x ‖ y`
+/// for ES256, `x` for EdDSA.
+pub fn public_key(data: &[u8], k: CoseKey, out: &mut [u8]) -> Result<usize, Error>
+    ensures out.len() == old(out).len()
+    ensures match result {
+        Ok(n) => n <= out.len(),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(n) => k.alg == -8 ==> k.x_start <= k.x_end && n == k.x_end - k.x_start,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(n) => k.alg == -7 ==> k.x_start <= k.x_end && k.y_start <= k.y_end
+            && n == 1 + (k.x_end - k.x_start) + (k.y_end - k.y_start),
+        Err(_) => true,
+    }
+    ensures k.alg != -7 && k.alg != -8 ==> is_err(result);
+
+/// A stored key has the exact shape of its algorithm (gateway `CredentialKey::from_stored`):
+/// 65 bytes starting with 0x04 for ES256, 32 bytes for EdDSA.
+pub fn stored_key_ok(alg: i64, key: &[u8]) -> bool
+    ensures result == ((alg == -7 && key.len() == 65 && key[0] == 4) || (alg == -8 && key.len() == 32));
+
+/// Decodes the attestation object `data[start..end)` under `p`.
+pub fn attestation(data: &[u8], start: usize, end: usize, p: Policy) -> Result<Attestation, Error>
+    ensures match result {
+        Ok(a) => end <= data.len() && start < a.auth_start
+            && a.auth_start <= a.auth_end && a.auth_end <= end,
+        Err(_) => true,
+    };
+
+/// Writes the signed message `data[start..end) ‖ client_hash` (the authenticator data
+/// followed by SHA-256 of clientDataJSON, which the caller computes) at the front of `out`.
+pub fn signed_message(data: &[u8], start: usize, end: usize, client_hash: &[u8], out: &mut [u8]) -> Result<usize, Error>
+    ensures out.len() == old(out).len()
+    ensures match result {
+        Ok(n) => start <= end && end <= data.len() && client_hash.len() == 32
+            && n == end - start + 32 && n <= out.len()
+            && (forall |i in 0..end - start| out[i] == data[start + i])
+            && (forall |i in 0..32| out[end - start + i] == client_hash[i]),
+        Err(_) => true,
+    }
+    ensures client_hash.len() != 32 ==> is_err(result);
+
+/// The registration steps after clientDataJSON: decode the attestation object, parse its
+/// authenticator data and credential key, check the rpIdHash and the ceremony flags (before
+/// the parse when `p.flags_first`), and compare the credential id with `credential_id`.
+pub fn verify_registration(data: &[u8], start: usize, end: usize, rp_id_hash: &[u8], credential_id: &[u8], p: Policy) -> Result<Registration, Error>
+    ensures match result {
+        Ok(r) => flags_accepted(r.flags as int, p),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(r) => attested_flag(r.flags as int),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(r) => r.id_start <= r.id_end && r.id_end <= data.len()
+            && r.id_end - r.id_start == credential_id.len(),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(r) => r.alg == -7 || r.alg == -8,
+        Err(_) => true,
+    }
+    ensures rp_id_hash.len() != 32 ==> is_err(result);
+
+/// The assertion steps after clientDataJSON: parse the authenticator data, check the
+/// rpIdHash and the ceremony flags, take the caller's signature verdict, and apply the
+/// counter rule. Returns the new signature counter.
+pub fn verify_assertion(data: &[u8], start: usize, end: usize, rp_id_hash: &[u8], signature_valid: bool, stored_count: u64, p: Policy) -> Result<u32, Error>
+    ensures match result {
+        Ok(c) => signature_valid
+            && end <= data.len() && start < end && end - start >= 37
+            && flags_accepted(data[start + 32] as int, p)
+            && c == be32(data@, start as int + 33)
+            && counter_accepted(stored_count as int, c as int, p.counter_zero_exempt),
+        Err(_) => true,
+    }
+    ensures !signature_valid ==> is_err(result)
+    ensures rp_id_hash.len() != 32 ==> is_err(result);
+
+// ---------------------------------------------------------------------------------------
+// Examples. The policies are written out: `gateway_policy()` and `backend_policy(true, true, true)`.
+
+example gateway_policy() == Policy { require_uv: true, refuse_backup: true, check_attested_flag: true, min_credential_id: 1, max_credential_id: 1023, strict_tail: true, cose_exact: true, allow_es256: true, allow_ed25519: true, attestation_exact: true, counter_zero_exempt: false, flags_first: false, cbor: Limits { max_depth: 8, max_items: 64, canonical: false } };
+example gateway_policy() != Policy { require_uv: false, refuse_backup: true, check_attested_flag: true, min_credential_id: 1, max_credential_id: 1023, strict_tail: true, cose_exact: true, allow_es256: true, allow_ed25519: true, attestation_exact: true, counter_zero_exempt: false, flags_first: false, cbor: Limits { max_depth: 8, max_items: 64, canonical: false } };
+
+example backend_policy(true, true, true) == Policy { require_uv: true, refuse_backup: false, check_attested_flag: false, min_credential_id: 0, max_credential_id: 65535, strict_tail: false, cose_exact: false, allow_es256: true, allow_ed25519: true, attestation_exact: false, counter_zero_exempt: true, flags_first: true, cbor: Limits { max_depth: 16, max_items: 256, canonical: false } };
+example backend_policy(true, true, true) != Policy { require_uv: true, refuse_backup: true, check_attested_flag: false, min_credential_id: 0, max_credential_id: 65535, strict_tail: false, cose_exact: false, allow_es256: true, allow_ed25519: true, attestation_exact: false, counter_zero_exempt: true, flags_first: true, cbor: Limits { max_depth: 16, max_items: 256, canonical: false } };
+
+example flags_ok(5, Policy { require_uv: true, refuse_backup: true, check_attested_flag: true, min_credential_id: 1, max_credential_id: 1023, strict_tail: true, cose_exact: true, allow_es256: true, allow_ed25519: true, attestation_exact: true, counter_zero_exempt: false, flags_first: false, cbor: Limits { max_depth: 8, max_items: 64, canonical: false } }) == true;
+example flags_ok(1, Policy { require_uv: true, refuse_backup: true, check_attested_flag: true, min_credential_id: 1, max_credential_id: 1023, strict_tail: true, cose_exact: true, allow_es256: true, allow_ed25519: true, attestation_exact: true, counter_zero_exempt: false, flags_first: false, cbor: Limits { max_depth: 8, max_items: 64, canonical: false } }) != true;
+
+example check_flags(5, Policy { require_uv: true, refuse_backup: true, check_attested_flag: true, min_credential_id: 1, max_credential_id: 1023, strict_tail: true, cose_exact: true, allow_es256: true, allow_ed25519: true, attestation_exact: true, counter_zero_exempt: false, flags_first: false, cbor: Limits { max_depth: 8, max_items: 64, canonical: false } }) == Ok(5);
+example check_flags(13, Policy { require_uv: true, refuse_backup: true, check_attested_flag: true, min_credential_id: 1, max_credential_id: 1023, strict_tail: true, cose_exact: true, allow_es256: true, allow_ed25519: true, attestation_exact: true, counter_zero_exempt: false, flags_first: false, cbor: Limits { max_depth: 8, max_items: 64, canonical: false } }) == Err(Error::Backup);
+example check_flags(1, Policy { require_uv: true, refuse_backup: true, check_attested_flag: true, min_credential_id: 1, max_credential_id: 1023, strict_tail: true, cose_exact: true, allow_es256: true, allow_ed25519: true, attestation_exact: true, counter_zero_exempt: false, flags_first: false, cbor: Limits { max_depth: 8, max_items: 64, canonical: false } }) != Ok(1);
+
+example counter_ok(9, 10, false) == true;
+example counter_ok(10, 10, false) != true;
+
+example rp_id_hash_ok([0u8; 32], 0, 32, [0u8; 32]) == true;
+example rp_id_hash_ok([0u8], 0, 1, [0u8]) != true;
+
+example auth_data([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 9], 0, 37, false, Policy { require_uv: true, refuse_backup: true, check_attested_flag: true, min_credential_id: 1, max_credential_id: 1023, strict_tail: true, cose_exact: true, allow_es256: true, allow_ed25519: true, attestation_exact: true, counter_zero_exempt: false, flags_first: false, cbor: Limits { max_depth: 8, max_items: 64, canonical: false } })
+    == Ok(AuthData { flags: 5, sign_count: 9, attested: false, aaguid: 37, id_start: 37, key_start: 37, key_end: 37, end: 37 });
+example auth_data([0u8], 0, 1, false, Policy { require_uv: true, refuse_backup: true, check_attested_flag: true, min_credential_id: 1, max_credential_id: 1023, strict_tail: true, cose_exact: true, allow_es256: true, allow_ed25519: true, attestation_exact: true, counter_zero_exempt: false, flags_first: false, cbor: Limits { max_depth: 8, max_items: 64, canonical: false } })
+    != Ok(AuthData { flags: 0, sign_count: 0, attested: false, aaguid: 37, id_start: 37, key_start: 37, key_end: 37, end: 37 });
+
+example cose_key([164, 1, 1, 3, 39, 32, 6, 33, 88, 32, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7], 0, 42, Policy { require_uv: true, refuse_backup: true, check_attested_flag: true, min_credential_id: 1, max_credential_id: 1023, strict_tail: true, cose_exact: true, allow_es256: true, allow_ed25519: true, attestation_exact: true, counter_zero_exempt: false, flags_first: false, cbor: Limits { max_depth: 8, max_items: 64, canonical: false } })
+    == Ok(CoseKey { alg: -8, x_start: 10, x_end: 42, y_start: 42, y_end: 42 });
+example cose_key([160u8], 0, 1, Policy { require_uv: true, refuse_backup: true, check_attested_flag: true, min_credential_id: 1, max_credential_id: 1023, strict_tail: true, cose_exact: true, allow_es256: true, allow_ed25519: true, attestation_exact: true, counter_zero_exempt: false, flags_first: false, cbor: Limits { max_depth: 8, max_items: 64, canonical: false } })
+    != Ok(CoseKey { alg: -7, x_start: 0, x_end: 0, y_start: 0, y_end: 0 });
+
+example public_key([1u8, 2], CoseKey { alg: -8, x_start: 0, x_end: 2, y_start: 2, y_end: 2 }, [0u8, 0] => [1u8, 2]) == Ok(2);
+example public_key([1u8, 2], CoseKey { alg: 5, x_start: 0, x_end: 2, y_start: 2, y_end: 2 }, [0u8, 0] => [0u8, 0]) != Ok(0);
+
+example stored_key_ok(-8, [0u8; 32]) == true;
+example stored_key_ok(-8, [0u8]) != true;
+
+example attestation([161, 104, 97, 117, 116, 104, 68, 97, 116, 97, 64], 0, 11, Policy { require_uv: true, refuse_backup: false, check_attested_flag: false, min_credential_id: 0, max_credential_id: 65535, strict_tail: false, cose_exact: false, allow_es256: true, allow_ed25519: true, attestation_exact: false, counter_zero_exempt: true, flags_first: true, cbor: Limits { max_depth: 16, max_items: 256, canonical: false } })
+    == Ok(Attestation { fmt_start: 0, fmt_end: 0, statement_start: 0, statement_end: 0, auth_start: 11, auth_end: 11 });
+example attestation([1u8], 0, 1, Policy { require_uv: true, refuse_backup: false, check_attested_flag: false, min_credential_id: 0, max_credential_id: 65535, strict_tail: false, cose_exact: false, allow_es256: true, allow_ed25519: true, attestation_exact: false, counter_zero_exempt: true, flags_first: true, cbor: Limits { max_depth: 16, max_items: 256, canonical: false } })
+    != Ok(Attestation { fmt_start: 0, fmt_end: 0, statement_start: 0, statement_end: 0, auth_start: 0, auth_end: 0 });
+
+example signed_message([7u8], 0, 1, [0u8; 32], [0u8; 33] => [7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) == Ok(33);
+example signed_message([7u8], 0, 1, [0u8; 32], [0u8; 33] => [7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) != Ok(32);
+
+example verify_registration([161, 104, 97, 117, 116, 104, 68, 97, 116, 97, 88, 98, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 69, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 164, 1, 1, 3, 39, 32, 6, 33, 88, 32, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7], 0, 110, [0u8; 32], [1u8], Policy { require_uv: true, refuse_backup: false, check_attested_flag: false, min_credential_id: 0, max_credential_id: 65535, strict_tail: false, cose_exact: false, allow_es256: true, allow_ed25519: true, attestation_exact: false, counter_zero_exempt: true, flags_first: true, cbor: Limits { max_depth: 16, max_items: 256, canonical: false } })
+    == Ok(Registration { flags: 69, sign_count: 0, id_start: 67, id_end: 68, alg: -8, x_start: 78, x_end: 110, y_start: 110, y_end: 110 });
+example verify_registration([0u8], 0, 1, [0u8; 31], [0u8], Policy { require_uv: true, refuse_backup: true, check_attested_flag: true, min_credential_id: 1, max_credential_id: 1023, strict_tail: true, cose_exact: true, allow_es256: true, allow_ed25519: true, attestation_exact: true, counter_zero_exempt: false, flags_first: false, cbor: Limits { max_depth: 8, max_items: 64, canonical: false } })
+    != Ok(Registration { flags: 0, sign_count: 0, id_start: 0, id_end: 0, alg: -8, x_start: 0, x_end: 0, y_start: 0, y_end: 0 });
+
+example verify_assertion([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 9], 0, 37, [0u8; 32], true, 8, Policy { require_uv: true, refuse_backup: true, check_attested_flag: true, min_credential_id: 1, max_credential_id: 1023, strict_tail: true, cose_exact: true, allow_es256: true, allow_ed25519: true, attestation_exact: true, counter_zero_exempt: false, flags_first: false, cbor: Limits { max_depth: 8, max_items: 64, canonical: false } }) == Ok(9);
+example verify_assertion([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 9], 0, 37, [0u8; 32], false, 8, Policy { require_uv: true, refuse_backup: true, check_attested_flag: true, min_credential_id: 1, max_credential_id: 1023, strict_tail: true, cose_exact: true, allow_es256: true, allow_ed25519: true, attestation_exact: true, counter_zero_exempt: false, flags_first: false, cbor: Limits { max_depth: 8, max_items: 64, canonical: false } }) != Ok(9);

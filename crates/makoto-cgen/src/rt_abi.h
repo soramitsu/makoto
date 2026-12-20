@@ -67,6 +67,11 @@ int64_t mk_eprint_bytes(const uint8_t *b, uint64_t len);
 int64_t mk_os_arg(uint64_t i, uint8_t *out, uint64_t cap);
 int64_t mk_vec_env_copy(uint8_t *data, uint64_t cap, uint64_t *len);
 int64_t mk_os_env_get(const uint8_t *name, uint64_t name_len, uint8_t *out, uint64_t cap);
+/* 0 after RLIMIT_CORE is 0/0 and the process is not dumpable, both read back (Linux);
+ * -ENOTSUP with no change elsewhere (D-206). */
+int64_t mk_os_harden_process(void);
+/* The next stop signal received (2, 3 or 15), at most `ms` later; 0 polls (D-215). */
+int64_t mk_os_signal_wait(uint32_t ms);
 
 /* --- fs */
 int64_t mk_os_open(const uint8_t *path, uint64_t cap, uint64_t n, uint8_t mode);
@@ -83,6 +88,10 @@ int64_t mk_os_link(const uint8_t *src, uint64_t sc, uint64_t sn, const uint8_t *
 int64_t mk_os_unlink(const uint8_t *path, uint64_t cap, uint64_t n);
 int64_t mk_os_dir_next(int64_t h, uint8_t *out, uint64_t cap);
 int64_t mk_os_file_snapshot(int64_t h, uint8_t *out, uint64_t cap);
+/* 64 after writing out[0, 64) for a file, directory or lock handle (D-206). */
+int64_t mk_os_file_stat(int64_t h, uint8_t *out, uint64_t cap);
+/* The same 64 bytes for a canonical absolute path with no link in any component (D-214). */
+int64_t mk_os_path_stat(const uint8_t *path, uint64_t cap, uint64_t n, uint8_t *out, uint64_t out_cap);
 
 /* --- time */
 int64_t mk_os_steady_ms(void);
@@ -106,6 +115,9 @@ int64_t mk_os_send(int64_t h, const uint8_t *in, uint64_t cap, uint64_t start, u
                    uint64_t deadline_ms);
 int64_t mk_os_shutdown(int64_t h, uint8_t how);
 int64_t mk_os_net_close(int64_t h);
+int64_t mk_os_tcp_nodelay(int64_t h, uint8_t on);
+/* A stream connected to the Unix socket at such a path (D-214). */
+int64_t mk_os_unix_connect(const uint8_t *path, uint64_t cap, uint64_t n, uint32_t ms);
 int64_t mk_os_tls_connect(int64_t h, const uint8_t *host, uint64_t cap, uint64_t n,
                           const uint8_t *alpn, uint64_t ac, uint64_t an);
 int64_t mk_os_tls_verified(int64_t h, const uint8_t *host, uint64_t cap, uint64_t n,
@@ -117,6 +129,9 @@ int64_t mk_os_tls_client(int64_t h, const uint8_t *host, uint64_t cap, uint64_t 
 int64_t mk_os_tls_server(int64_t h, const uint8_t *ca, uint64_t ca_len,
                          const uint8_t *cert, uint64_t cert_len, const uint8_t *key, uint64_t key_len,
                          const uint8_t *alpn, uint64_t alpn_len, uint64_t deadline);
+int64_t mk_os_tls_server_no_client_auth(int64_t h, const uint8_t *cert, uint64_t cert_len,
+                                        const uint8_t *key, uint64_t key_len,
+                                        const uint8_t *alpn, uint64_t alpn_len, uint64_t deadline);
 int64_t mk_os_tls_peer_der(int64_t h, uint8_t *out, uint64_t cap);
 int64_t mk_os_tls_alpn(int64_t h, uint8_t *out, uint64_t cap);
 

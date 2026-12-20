@@ -1,0 +1,558 @@
+// The HTTP/2 client connection engine (RFC 9113), sans I/O. All state lives in a `Conn`
+// that the caller owns. The caller moves bytes:
+//
+//   - `flush(c, out, at)` writes pending frames (the preface and SETTINGS first, then
+//     acknowledgements, PING replies, WINDOW_UPDATEs, RST_STREAMs and GOAWAY);
+//   - `request(c, list, …)` opens a stream and writes its HEADERS (and CONTINUATION)
+//     frames; `send_data(c, stream, …)` writes one DATA frame within flow control;
+//   - `step(c, input, start, end, fields)` handles the next complete frame of
+//     `input[start..end)` and returns one `Event`. `consumed` octets were used; the caller
+//     calls again from `start + consumed` until it gets `EV_NEED_MORE`. `EV_FLUSH` means
+//     replies are queued up to their bound: call `flush`, send its output, then call
+//     `step` again with the same input (this is how PING and SETTINGS floods meet
+//     backpressure instead of unbounded memory).
+//
+// Up to MAX_STREAMS request/response exchanges run at once. Responses may end with
+// trailers (gRPC's `grpc-status`). Received DATA is released at once: WINDOW_UPDATEs are
+// queued when half of a window has been consumed.
+
+/// Concurrent streams per connection.
+pub const MAX_STREAMS: usize = 32;
+
+/// Octets of one header block (all its HEADERS and CONTINUATION fragments) that the
+/// engine accepts.
+pub const BLOCK_CAP: usize = 16384;
+
+/// CONTINUATION frames accepted in one header block.
+pub const MAX_CONTINUATIONS: u32 = 64;
+
+/// Frames that report nothing to the caller (PING, SETTINGS, PRIORITY, unknown types,
+/// empty DATA, frames for closed streams) accepted between two that do.
+pub const MAX_IDLE_FRAMES: u32 = 10000;
+
+/// Unsent SETTINGS acknowledgements, PING replies and RST_STREAMs that may queue up.
+pub const MAX_PENDING_ACKS: u32 = 16;
+pub const MAX_PENDING_PINGS: usize = 4;
+pub const MAX_PENDING_RESETS: usize = 8;
+
+/// The frame size this client accepts (its SETTINGS_MAX_FRAME_SIZE, the default).
+pub const LOCAL_MAX_FRAME: u32 = 16384;
+
+/// Event kinds.
+pub const EV_NEED_MORE: u8 = 0;
+pub const EV_NONE: u8 = 1;
+pub const EV_HEADERS: u8 = 2;
+pub const EV_TRAILERS: u8 = 3;
+pub const EV_DATA: u8 = 4;
+pub const EV_RESET: u8 = 5;
+pub const EV_GOAWAY: u8 = 6;
+pub const EV_SETTINGS: u8 = 7;
+pub const EV_WINDOW: u8 = 8;
+pub const EV_PONG: u8 = 9;
+pub const EV_STREAM_ERROR: u8 = 10;
+pub const EV_CONN_ERROR: u8 = 11;
+pub const EV_CLOSED: u8 = 12;
+pub const EV_FLUSH: u8 = 13;
+
+/// Why a send did nothing.
+pub const SENT: u32 = 0;
+pub const SEND_CLOSED: u32 = 1;
+pub const SEND_BLOCKED: u32 = 2;
+pub const SEND_INVALID: u32 = 3;
+pub const SEND_LIMIT: u32 = 4;
+
+/// What one call of `step` found.
+///
+/// - `EV_HEADERS`, `EV_TRAILERS`: the field list is `fields[start..end)` (see
+///   `hpack::field_at`); `end_stream` is set when the response is complete. Response
+///   headers start with `:status`; trailers have no pseudo-header fields. Interim (1xx)
+///   responses are skipped.
+/// - `EV_DATA`: the payload is `input[start..end)`, padding removed.
+/// - `EV_RESET`, `EV_STREAM_ERROR`: `stream` was reset with `code`, by the peer or by this
+///   engine (an RST_STREAM is queued).
+/// - `EV_GOAWAY`: `stream` is the peer's last stream identifier, `code` its error code and
+///   `input[start..end)` its debug data. Streams above `stream` were not processed.
+/// - `EV_WINDOW`: a send window grew (`stream` 0 for the connection).
+/// - `EV_CONN_ERROR`: `code` is queued in a GOAWAY and the connection is closed.
+#[derive(Copy)]
+pub struct Event {
+    pub kind: u8,
+    pub stream: u32,
+    pub code: u32,
+    pub start: usize,
+    pub end: usize,
+    pub end_stream: bool,
+    pub consumed: usize,
+}
+
+/// What a send wrote: `written` octets of frames at `out[at..]`, carrying `sent` octets of
+/// the caller's data, on `stream`. `code` says why nothing was written.
+#[derive(Copy)]
+pub struct Sent {
+    pub code: u32,
+    pub stream: u32,
+    pub written: usize,
+    pub sent: usize,
+}
+
+/// A client connection.
+pub struct Conn {
+    closed: bool,
+    closing: bool,
+    preface_pending: bool,
+    peer_settings_seen: bool,
+    settings_acked: bool,
+    goaway_received: bool,
+    goaway_last: u32,
+    local_window: u32,
+    conn_target: u32,
+    max_list: u32,
+    peer_initial_window: u32,
+    peer_max_frame: u32,
+    peer_max_streams: u32,
+    peer_table_size: u32,
+    peer_max_list: u32,
+    send_window: i64,
+    recv_window: i64,
+    conn_pending: u32,
+    next_id: u32,
+    active: usize,
+    used: [bool; 32],
+    sid: [u32; 32],
+    lclosed: [bool; 32],
+    rclosed: [bool; 32],
+    headers_seen: [bool; 32],
+    swin: [i64; 32],
+    rwin: [i64; 32],
+    spending: [u32; 32],
+    block: [u8; 16384],
+    block_len: usize,
+    block_open: bool,
+    block_stream: u32,
+    block_end_stream: bool,
+    block_error: u32,
+    continuations: u32,
+    table: hpack::Table,
+    encoder_zeroed: bool,
+    acks: u32,
+    pings: [u8; 32],
+    ping_count: usize,
+    my_ping: [u8; 8],
+    my_ping_queued: bool,
+    my_ping_outstanding: bool,
+    rst_sid: [u32; 8],
+    rst_code: [u32; 8],
+    rst_count: usize,
+    goaway_pending: bool,
+    goaway_code: u32,
+    idle_frames: u32,
+}
+
+/// The engine's own bookkeeping is in range: windows within RFC 9113 §6.9.1, the
+/// dynamic table within its negotiated size, the header block and the queues within
+/// capacity. Everything else is checked where it is used.
+pub spec fn conn_ok(c: Conn) -> bool {
+    hpack::table_ok(c.table)
+        && 0 <= c.recv_window && c.recv_window <= 2147483647
+        && -2147483647 <= c.send_window && c.send_window <= 2147483647
+        && c.recv_window + c.conn_pending <= c.conn_target && c.conn_target <= 2147483647
+        && 16384 <= c.peer_max_frame && c.peer_max_frame <= 16777215
+        && c.peer_initial_window <= 2147483647
+        && c.block_len <= 16384 && c.ping_count <= 4 && c.rst_count <= 8
+}
+
+/// The state `client(65535, 65535, 16384)` returns.
+pub spec fn fresh() -> Conn {
+    Conn {
+        closed: false,
+        closing: false,
+        preface_pending: true,
+        peer_settings_seen: false,
+        settings_acked: false,
+        goaway_received: false,
+        goaway_last: 2147483647,
+        local_window: 65535,
+        conn_target: 65535,
+        max_list: 16384,
+        peer_initial_window: 65535,
+        peer_max_frame: 16384,
+        peer_max_streams: 4294967295,
+        peer_table_size: 4096,
+        peer_max_list: 4294967295,
+        send_window: 65535,
+        recv_window: 65535,
+        conn_pending: 0,
+        next_id: 1,
+        active: 0,
+        used: [false; 32],
+        sid: [0; 32],
+        lclosed: [false; 32],
+        rclosed: [false; 32],
+        headers_seen: [false; 32],
+        swin: [0; 32],
+        rwin: [0; 32],
+        spending: [0; 32],
+        block: [0; 16384],
+        block_len: 0,
+        block_open: false,
+        block_stream: 0,
+        block_end_stream: false,
+        block_error: 0,
+        continuations: 0,
+        table: hpack::Table {
+            data: [0; 4096],
+            start: [0; 128],
+            name_len: [0; 128],
+            value_len: [0; 128],
+            first: 0,
+            count: 0,
+            tail: 0,
+            used: 0,
+            size: 0,
+            max: 4096,
+            limit: 4096,
+        },
+        encoder_zeroed: false,
+        acks: 0,
+        pings: [0; 32],
+        ping_count: 0,
+        my_ping: [0; 8],
+        my_ping_queued: false,
+        my_ping_outstanding: false,
+        rst_sid: [0; 8],
+        rst_code: [0; 8],
+        rst_count: 0,
+        goaway_pending: false,
+        goaway_code: 0,
+        idle_frames: 0,
+    }
+}
+
+/// `fresh()` after `goaway(c, 0)`.
+pub spec fn fresh_closing() -> Conn {
+    Conn {
+        closed: false,
+        closing: true,
+        preface_pending: true,
+        peer_settings_seen: false,
+        settings_acked: false,
+        goaway_received: false,
+        goaway_last: 2147483647,
+        local_window: 65535,
+        conn_target: 65535,
+        max_list: 16384,
+        peer_initial_window: 65535,
+        peer_max_frame: 16384,
+        peer_max_streams: 4294967295,
+        peer_table_size: 4096,
+        peer_max_list: 4294967295,
+        send_window: 65535,
+        recv_window: 65535,
+        conn_pending: 0,
+        next_id: 1,
+        active: 0,
+        used: [false; 32],
+        sid: [0; 32],
+        lclosed: [false; 32],
+        rclosed: [false; 32],
+        headers_seen: [false; 32],
+        swin: [0; 32],
+        rwin: [0; 32],
+        spending: [0; 32],
+        block: [0; 16384],
+        block_len: 0,
+        block_open: false,
+        block_stream: 0,
+        block_end_stream: false,
+        block_error: 0,
+        continuations: 0,
+        table: hpack::Table {
+            data: [0; 4096],
+            start: [0; 128],
+            name_len: [0; 128],
+            value_len: [0; 128],
+            first: 0,
+            count: 0,
+            tail: 0,
+            used: 0,
+            size: 0,
+            max: 4096,
+            limit: 4096,
+        },
+        encoder_zeroed: false,
+        acks: 0,
+        pings: [0; 32],
+        ping_count: 0,
+        my_ping: [0; 8],
+        my_ping_queued: false,
+        my_ping_outstanding: false,
+        rst_sid: [0; 8],
+        rst_code: [0; 8],
+        rst_count: 0,
+        goaway_pending: true,
+        goaway_code: 0,
+        idle_frames: 0,
+    }
+}
+
+/// `fresh()` after `ping(c, [1, 2, 3, 4, 5, 6, 7, 8])`.
+pub spec fn fresh_pinged() -> Conn {
+    Conn {
+        closed: false,
+        closing: false,
+        preface_pending: true,
+        peer_settings_seen: false,
+        settings_acked: false,
+        goaway_received: false,
+        goaway_last: 2147483647,
+        local_window: 65535,
+        conn_target: 65535,
+        max_list: 16384,
+        peer_initial_window: 65535,
+        peer_max_frame: 16384,
+        peer_max_streams: 4294967295,
+        peer_table_size: 4096,
+        peer_max_list: 4294967295,
+        send_window: 65535,
+        recv_window: 65535,
+        conn_pending: 0,
+        next_id: 1,
+        active: 0,
+        used: [false; 32],
+        sid: [0; 32],
+        lclosed: [false; 32],
+        rclosed: [false; 32],
+        headers_seen: [false; 32],
+        swin: [0; 32],
+        rwin: [0; 32],
+        spending: [0; 32],
+        block: [0; 16384],
+        block_len: 0,
+        block_open: false,
+        block_stream: 0,
+        block_end_stream: false,
+        block_error: 0,
+        continuations: 0,
+        table: hpack::Table {
+            data: [0; 4096],
+            start: [0; 128],
+            name_len: [0; 128],
+            value_len: [0; 128],
+            first: 0,
+            count: 0,
+            tail: 0,
+            used: 0,
+            size: 0,
+            max: 4096,
+            limit: 4096,
+        },
+        encoder_zeroed: false,
+        acks: 0,
+        pings: [0; 32],
+        ping_count: 0,
+        my_ping: [1, 2, 3, 4, 5, 6, 7, 8],
+        my_ping_queued: true,
+        my_ping_outstanding: false,
+        rst_sid: [0; 8],
+        rst_code: [0; 8],
+        rst_count: 0,
+        goaway_pending: false,
+        goaway_code: 0,
+        idle_frames: 0,
+    }
+}
+
+/// A new client connection. `stream_window` is the receive window advertised for each
+/// stream (SETTINGS_INITIAL_WINDOW_SIZE), `conn_window` the connection receive window, and
+/// `max_list` the SETTINGS_MAX_HEADER_LIST_SIZE; each is clamped to what the engine
+/// supports (65535..=2^31-1 for windows, 16384 at most for the list). Push is disabled.
+pub fn client(stream_window: u32, conn_window: u32, max_list: u32) -> Conn
+    ensures conn_ok(result)
+    ensures !result.closed && result.preface_pending && result.next_id == 1 && result.active == 0
+    ensures result.max_list <= 16384;
+
+/// Whether the connection is closed: a connection error happened or this side sent a
+/// GOAWAY. Nothing more will be read.
+pub fn is_closed(c: &Conn) -> bool
+    ensures result == c.closed;
+
+/// The octets of DATA that `stream` may send now: the smaller of the connection and stream
+/// send windows, or zero for a stream that is not open for sending.
+pub fn send_capacity(c: &Conn, stream: u32) -> i64
+    requires conn_ok(c)
+    ensures 0 <= result && result <= 2147483647
+    ensures result > 0 ==> result <= c.send_window;
+
+/// Handles the next frame of `input[start..end)`; see `Event`. Decoded header fields are
+/// written as a field list at the start of `fields`, which should hold `max_list` octets.
+pub fn step(c: &mut Conn, input: &[u8], start: usize, end: usize, fields: &mut [u8]) -> Event
+    requires conn_ok(c) && start <= end && end <= input.len()
+    ensures conn_ok(c)
+    ensures fields.len() == old(fields).len()
+    ensures result.consumed <= end - start
+    ensures result.kind == EV_NEED_MORE || result.kind == EV_CLOSED || result.kind == EV_FLUSH
+        <==> result.consumed == 0
+    ensures result.consumed > 0 ==> result.consumed >= 9
+    ensures result.kind == EV_DATA || result.kind == EV_GOAWAY
+        ==> start <= result.start && result.start <= result.end && result.end <= end
+    ensures result.kind == EV_HEADERS || result.kind == EV_TRAILERS
+        ==> result.start <= result.end && result.end <= fields.len();
+
+/// Writes pending frames at `out[at..]` and returns the octets written. Frames that do not
+/// fit stay queued.
+pub fn flush(c: &mut Conn, out: &mut [u8], at: usize) -> usize
+    requires conn_ok(c)
+    ensures conn_ok(c)
+    ensures out.len() == old(out).len()
+    ensures at + result <= out.len() || result == 0;
+
+/// Opens the next stream and writes its request header block from the field list
+/// `list[start..end)` as HEADERS and CONTINUATION frames, each within the peer's maximum
+/// frame size. The fields must be valid request fields: lowercase names, pseudo-header
+/// fields (`:method`, `:scheme`, `:authority`, `:path`) first, no connection-specific
+/// fields. `end_stream` ends the request with the headers.
+pub fn request(
+    c: &mut Conn,
+    list: &[u8],
+    start: usize,
+    end: usize,
+    end_stream: bool,
+    out: &mut [u8],
+    at: usize,
+) -> Sent
+    requires conn_ok(c) && start <= end && end <= list.len()
+    ensures conn_ok(c)
+    ensures out.len() == old(out).len()
+    ensures result.code == SENT ==> result.stream % 2 == 1 && at + result.written <= out.len()
+    ensures result.code != SENT ==> result.written == 0 && result.stream == 0;
+
+/// Writes one DATA frame on `stream` with as much of `data[start..end)` as flow control,
+/// the peer's maximum frame size and the room in `out` allow. `end_stream` is set on the
+/// frame only when it carries the rest of the data.
+pub fn send_data(
+    c: &mut Conn,
+    stream: u32,
+    data: &[u8],
+    start: usize,
+    end: usize,
+    end_stream: bool,
+    out: &mut [u8],
+    at: usize,
+) -> Sent
+    requires conn_ok(c) && start <= end && end <= data.len()
+    ensures conn_ok(c)
+    ensures out.len() == old(out).len()
+    ensures result.sent <= end - start && result.sent <= c.peer_max_frame
+    ensures result.code == SENT ==> result.written == result.sent + 9 && at + result.written <= out.len()
+    ensures result.code != SENT ==> result.written == 0 && result.sent == 0;
+
+/// Cancels `stream`: queues RST_STREAM with `code` and forgets the stream.
+pub fn reset_stream(c: &mut Conn, stream: u32, code: u32) -> bool
+    requires conn_ok(c)
+    ensures conn_ok(c)
+    ensures result ==> c.rst_count == old(c).rst_count + 1;
+
+/// Queues a GOAWAY with `code`. No new streams are opened afterwards. With NO_ERROR the
+/// streams already open run to completion; with any other code the connection is closed.
+pub fn goaway(c: &mut Conn, code: u32)
+    requires conn_ok(c)
+    ensures conn_ok(c)
+    ensures c.closing && c.goaway_pending
+    ensures code != 0 ==> c.closed;
+
+/// Queues a PING with `payload`. One may be outstanding at a time; its acknowledgement is
+/// reported as `EV_PONG`.
+pub fn ping(c: &mut Conn, payload: [u8; 8]) -> bool
+    requires conn_ok(c)
+    ensures conn_ok(c)
+    ensures result ==> c.my_ping_queued
+    ensures !result ==> c.my_ping_queued == old(c).my_ping_queued;
+
+example client(65535, 65535, 16384) == fresh();
+example client(65535, 65535, 16384) != Conn {
+    closed: true,
+    closing: false,
+    preface_pending: true,
+    peer_settings_seen: false,
+    settings_acked: false,
+    goaway_received: false,
+    goaway_last: 2147483647,
+    local_window: 65535,
+    conn_target: 65535,
+    max_list: 16384,
+    peer_initial_window: 65535,
+    peer_max_frame: 16384,
+    peer_max_streams: 4294967295,
+    peer_table_size: 4096,
+    peer_max_list: 4294967295,
+    send_window: 65535,
+    recv_window: 65535,
+    conn_pending: 0,
+    next_id: 1,
+    active: 0,
+    used: [false; 32],
+    sid: [0; 32],
+    lclosed: [false; 32],
+    rclosed: [false; 32],
+    headers_seen: [false; 32],
+    swin: [0; 32],
+    rwin: [0; 32],
+    spending: [0; 32],
+    block: [0; 16384],
+    block_len: 0,
+    block_open: false,
+    block_stream: 0,
+    block_end_stream: false,
+    block_error: 0,
+    continuations: 0,
+    table: hpack::Table {
+        data: [0; 4096],
+        start: [0; 128],
+        name_len: [0; 128],
+        value_len: [0; 128],
+        first: 0,
+        count: 0,
+        tail: 0,
+        used: 0,
+        size: 0,
+        max: 4096,
+        limit: 4096,
+    },
+    encoder_zeroed: false,
+    acks: 0,
+    pings: [0; 32],
+    ping_count: 0,
+    my_ping: [0; 8],
+    my_ping_queued: false,
+    my_ping_outstanding: false,
+    rst_sid: [0; 8],
+    rst_code: [0; 8],
+    rst_count: 0,
+    goaway_pending: false,
+    goaway_code: 0,
+    idle_frames: 0,
+};
+example is_closed(fresh()) == false;
+example is_closed(fresh()) != true;
+example send_capacity(fresh(), 1) == 0;
+example send_capacity(fresh(), 1) != 65536;
+example step(fresh() => fresh(), [0, 0, 0], 0, 3, [0, 0] => [0, 0])
+    == Event { kind: 0, stream: 0, code: 0, start: 0, end: 0, end_stream: false, consumed: 0 };
+example step(fresh() => fresh(), [0, 0, 0], 0, 3, [0, 0] => [0, 0])
+    != Event { kind: 0, stream: 0, code: 0, start: 0, end: 0, end_stream: false, consumed: 4 };
+example flush(fresh() => fresh(), [0, 0] => [0, 0], 0) == 0;
+example flush(fresh() => fresh(), [0, 0] => [0, 0], 0) != 5;
+example request(fresh() => fresh(), [], 0, 0, true, [0] => [0], 0)
+    == Sent { code: 3, stream: 0, written: 0, sent: 0 };
+example request(fresh() => fresh(), [], 0, 0, true, [0] => [0], 0)
+    != Sent { code: 3, stream: 2, written: 0, sent: 0 };
+example send_data(fresh() => fresh(), 1, [1, 2], 0, 2, true, [0] => [0], 0)
+    == Sent { code: 3, stream: 0, written: 0, sent: 0 };
+example send_data(fresh() => fresh(), 1, [1, 2], 0, 2, true, [0] => [0], 0)
+    != Sent { code: 0, stream: 1, written: 11, sent: 3 };
+example reset_stream(fresh() => fresh(), 1, 8) == false;
+example reset_stream(fresh() => fresh(), 1, 8) != true;
+example goaway(fresh() => fresh_closing(), 0);
+example goaway(fresh() => fresh(), 0) forbids ();
+example ping(fresh() => fresh_pinged(), [1, 2, 3, 4, 5, 6, 7, 8]) == true;
+example ping(fresh() => fresh(), [1, 2, 3, 4, 5, 6, 7, 8]) != true;

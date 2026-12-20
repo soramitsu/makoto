@@ -303,6 +303,52 @@ fn main() { let c = count(10); }";
     err02("fn main() { loop { break; } }", codes::LOOP_KEYWORD_WITHOUT_DECREASES);
 }
 
+/// Regression (E0907 surfaced as E0890): a `loop` that no `break` leaves ends its path. The
+/// front end follows it with `Unreachable`, so the unused false edge of the Core `While` does
+/// not reach the end of the body. A `loop` with a `break` gets none.
+#[test]
+fn loop_without_break_ends_the_path() {
+    for src in [
+        "partial fn main() -> u8 uses io { loop { print_str(\"x\"); } }",
+        "partial fn main() { let mut i: u8 = 0; loop { i = 0; } }",
+        "partial fn f(c: bool) -> u8 { if c { loop {} } return 1; }\npartial fn main() -> u8 { f(false) }",
+        "partial fn spin() -> u8 { loop { continue; } }\npartial fn main() -> u8 { spin() }",
+        "partial fn first(n: u8) -> u8 { let mut i: u8 = 0; loop { if i == n { return i; } i = i + 1; } }\npartial fn main() -> u8 { first(3) }",
+        "partial fn f(c: bool) -> u8 { if c { loop {} } else { return 1; } }\npartial fn main() -> u8 { f(false) }",
+        "fn g(n: u8) -> u8 { let mut k: u8 = n; loop decreases k { if k == 0 { return 7; } k = k - 1; } }\nfn main() -> u8 { g(2) }",
+        // The websocket lane's report: a unit helper left only by `return;`.
+        "partial fn spin(x: u64) { let mut n: u64 = x; loop { if n == 0 { return; } n = n - 1; } }\npartial fn main() { spin(5); }",
+    ] {
+        let (p, _) = ok02(src);
+        let all = stmts(&p);
+        let w = all.iter().position(|s| matches!(s, StmtKind::While { .. })).unwrap();
+        let after = all[w + 1..].iter().position(|s| matches!(s, StmtKind::Unreachable));
+        assert!(after.is_some(), "{src}\nno `Unreachable` after the loop");
+    }
+    // A loop left by `break` continues normally and gets no `Unreachable`.
+    let (p, _) = ok02("partial fn main() -> u8 { let mut i: u8 = 0; loop { if i == 3 { break; } i = i + 1; } i }");
+    assert!(!stmts(&p).iter().any(|s| matches!(s, StmtKind::Unreachable)));
+    // Code after a loop without `break` stays an error (E0735), as before.
+    err02("partial fn main() -> u8 { loop {} 0 }", codes::UNREACHABLE_CODE);
+}
+
+/// D-212: `#[clear_registers]` is recorded on the function in Core (and so in the Core
+/// digest), omitted when absent, and allowed on a recursive function. 0.1 refuses it.
+#[test]
+fn clear_registers_is_recorded_in_core() {
+    let src = "#[clear_registers] fn secret(x: u64, depth: u8) -> u64 decreases depth { if depth > 0 { return secret(x, depth - 1); } x ^ 7 }\nfn main() -> u8 { let y: u64 = secret(3, 1); if y == 4 { 0 } else { 1 } }";
+    let (p, json) = ok02(src);
+    let marked: Vec<_> = p.fns.iter().filter(|f| f.clear_registers).map(|f| f.name.to_string()).collect();
+    assert_eq!(marked, ["main::secret"]);
+    assert_eq!(json.matches("\"clear_registers\":true").count(), 1);
+    let (_, plain) = ok02(&src.replace("#[clear_registers] ", ""));
+    assert!(!plain.contains("clear_registers"));
+    assert_ne!(json, plain);
+    err02("#[clear_registers] #[inline(always)] fn f() {}\nfn main() { f(); }", makoto_syntax::codes::BAD_ATTRIBUTE);
+    let refused = crate::check_package(&[("src/main.mkt", src.as_bytes())], &crate::Options { package: "t".into(), granted: None });
+    assert!(refused.is_err_and(|d| d.iter().any(|x| x.code == makoto_syntax::codes::BAD_ATTRIBUTE)));
+}
+
 #[test]
 fn if_let_while_let_and_let_else() {
     let src = "
@@ -928,6 +974,68 @@ fn scratch_charges_allocation_to_the_caller() {
     err02(&src.replace("work();", "work(); println();"), codes::EFFECT_NOT_DECLARED);
     err02(&src.replace("scratch_bytes(4)", "scratch_bytes(0)"), codes::BAD_ARGUMENTS);
     err02("fn main() uses alloc, fs { let n = os_read(1, &mut scratch_bytes(8), 0, 8); }", codes::BAD_ARGUMENTS);
+}
+
+/// D-207: the driver links one `std` for the whole source graph, so a package can link a `std`
+/// module that only a sibling dependency imports. Its functions are charged to the package
+/// only when the package's own functions reach them; an ordinary dependency is charged in full.
+#[test]
+fn only_reached_functions_of_the_carried_std_are_charged() {
+    const TEXT: &str = "pub fn quiet(n: u8) -> u8 { n }
+        pub fn wide(n: u8) -> u8 uses alloc { n }
+        pub fn relay(n: u8) -> u8 uses alloc { wide(n) }";
+    const HEAVY: &str = "pub fn heavy(n: u8) -> u8 uses alloc { n }";
+    let check = |main: &str, granted: &[Effect], carried: &[&str], dep: bool| {
+        let mut files = vec![("src/main.mkt", main.as_bytes()), ("src/text.mkt", TEXT.as_bytes())];
+        let mut linked = vec!["text".to_owned()];
+        if dep {
+            files.push(("src/heavy.mkt", HEAVY.as_bytes()));
+            linked.push("heavy".to_owned());
+        }
+        let options = Options { package: "app".into(), granted: Some(granted.iter().copied().collect()) };
+        let std_modules = BTreeSet::from(["text".to_owned()]);
+        let carried = carried.iter().map(|m| m.to_string()).collect();
+        check_linked_package_with_carried_std(LanguageProfile::V0_2, &files, &options, &linked, &std_modules, &BTreeSet::new(), &carried)
+    };
+    let names = |out: &FrontOutput| {
+        let mut v: Vec<String> = out.effects.per_fn.iter().map(|f| f.name.to_string()).collect();
+        v.sort();
+        v
+    };
+    let denied = |d: &Diagnostics| {
+        let mut v: Vec<String> = d.iter().filter(|d| d.code == codes::CAPABILITY_DENIED).map(|d| d.message.clone()).collect();
+        v.sort();
+        v
+    };
+
+    // Unreached: nothing of `text` is charged beyond `quiet`.
+    let quiet = "use std::text; fn main() -> u8 { text::quiet(0) }";
+    let out = check(quiet, &[], &["text"], false).unwrap_or_else(|d| panic!("{d:?}"));
+    assert_eq!(names(&out), ["main::main", "text::quiet"]);
+    assert!(out.effects.used.is_empty() && out.effects.reachable.is_empty());
+    // Before D-207, and still for `std` itself (an empty carried set), every function counts.
+    let all = check(quiet, &[], &[], false).unwrap_err();
+    let refused = denied(&all);
+    assert_eq!(refused.len(), 2, "{refused:?}");
+    assert!(refused[0].contains("`text::relay` uses `alloc`") && refused[1].contains("`text::wide` uses `alloc`"), "{refused:?}");
+    let out = check(quiet, &[Effect::Alloc], &[], false).unwrap_or_else(|d| panic!("{d:?}"));
+    assert_eq!(out.effects.used, [Effect::Alloc]);
+    assert_eq!(names(&out).len(), 4);
+
+    // Reached through another carried function: charged, and the caller must declare it.
+    let relay = "use std::text; fn main() -> u8 uses alloc { text::relay(0) }";
+    let refused = denied(&check(relay, &[], &["text"], false).unwrap_err());
+    assert_eq!(refused.len(), 3, "{refused:?}");
+    assert!(refused.iter().any(|m| m.contains("`main::main`")) && refused.iter().any(|m| m.contains("`text::wide`")));
+    let out = check(relay, &[Effect::Alloc], &["text"], false).unwrap_or_else(|d| panic!("{d:?}"));
+    assert_eq!(names(&out), ["main::main", "text::relay", "text::wide"]);
+    assert_eq!(out.effects.used, [Effect::Alloc]);
+    assert_eq!(out.effects.reachable, [Effect::Alloc]);
+
+    // An ordinary dependency is charged in full (ch. 01 §5.2), reached or not.
+    let refused = denied(&check(quiet, &[], &["text"], true).unwrap_err());
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert!(refused[0].contains("`heavy::heavy` uses `alloc`"), "{refused:?}");
 }
 
 #[test]

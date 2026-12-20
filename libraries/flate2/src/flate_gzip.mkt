@@ -1,0 +1,203 @@
+// Bodies of the gzip decoder and the content-coding decision.
+
+use flate_crc::crc32_update;
+use flate_inflate::inflate;
+use flate_inflate::Inflated;
+
+fn le32(buf: &[u8], at: usize) -> u32
+    requires at + 4 <= buf.len()
+{
+    (buf[at] as u32) | ((buf[at + 1] as u32) <<% 8) | ((buf[at + 2] as u32) <<% 16) | ((buf[at + 3] as u32) <<% 24)
+}
+
+// An `inflate` failure code passed through (anything else becomes `E_FORMAT`); routing the
+// bound payload through this function keeps the error-set postcondition provable.
+fn inflate_error(e: i64) -> i64
+    ensures result == E_FORMAT || result == E_LIMIT || result == E_TRUNCATED
+    ensures (e == E_FORMAT || e == E_LIMIT || e == E_TRUNCATED) ==> result == e
+{
+    if e == E_LIMIT {
+        return E_LIMIT;
+    }
+    if e == E_TRUNCATED {
+        return E_TRUNCATED;
+    }
+    E_FORMAT
+}
+
+// Skip a zero-terminated header field starting at `p`; returns the index after the zero, or
+// 0 when there is none.
+fn skip_zero(input: &[u8], p: usize) -> usize
+    requires p <= input.len()
+    ensures result == 0 || (p < result && result <= input.len())
+{
+    let mut i: usize = p;
+    while i < input.len()
+        invariant p <= i && i <= input.len()
+        decreases input.len() - i
+    {
+        if input[i] == 0 {
+            return i + 1;
+        }
+        i += 1;
+    }
+    0
+}
+
+// `header_end` results other than an offset.
+const BAD_HEADER: usize = 0;
+const SHORT_HEADER: usize = 1;
+
+// The offset of the DEFLATE data after the member header and its optional fields, or
+// `BAD_HEADER` (magic, method, reserved flags, header CRC) or `SHORT_HEADER` (truncated).
+fn header_end(input: &[u8]) -> usize
+    ensures result == BAD_HEADER || result == SHORT_HEADER || (10 <= result && result <= input.len())
+{
+    let len: usize = input.len();
+    if len < 10 {
+        return SHORT_HEADER;
+    }
+    if input[0] != 31 {
+        return BAD_HEADER;
+    }
+    if input[1] != 139 {
+        return BAD_HEADER;
+    }
+    if input[2] != 8 {
+        return BAD_HEADER;
+    }
+    let flags: u8 = input[3];
+    if (flags & 224) != 0 {
+        return BAD_HEADER;
+    }
+    let mut p: usize = 10;
+    if (flags & 4) != 0 {
+        if len - p < 2 {
+            return SHORT_HEADER;
+        }
+        let xlen: usize = (input[p] as usize) | ((input[p + 1] as usize) <<% 8);
+        p += 2;
+        if len - p < xlen {
+            return SHORT_HEADER;
+        }
+        p += xlen;
+    }
+    if (flags & 8) != 0 {
+        let q: usize = skip_zero(&input, p);
+        if q == 0 {
+            return SHORT_HEADER;
+        }
+        p = q;
+    }
+    if (flags & 16) != 0 {
+        let q: usize = skip_zero(&input, p);
+        if q == 0 {
+            return SHORT_HEADER;
+        }
+        p = q;
+    }
+    if (flags & 2) != 0 {
+        if len - p < 2 {
+            return SHORT_HEADER;
+        }
+        let stored: u32 = (input[p] as u32) | ((input[p + 1] as u32) <<% 8);
+        let actual: u32 = crc32_update(0, &input, 0, p) & 65535;
+        if stored != actual {
+            return BAD_HEADER;
+        }
+        p += 2;
+    }
+    p
+}
+
+// 0 when exactly the 8 trailer bytes follow `input[..c]` and carry the CRC-32 and the length
+// (mod 2^32) of `out[0..produced]`; otherwise the failure code.
+fn trailer_status(input: &[u8], c: usize, out: &[u8], produced: usize) -> i64
+    ensures result == 0 || result == E_FORMAT || result == E_TRUNCATED || result == E_CHECKSUM
+{
+    if c > input.len() {
+        return E_FORMAT;
+    }
+    let rest: usize = input.len() - c;
+    if rest < 8 {
+        return E_TRUNCATED;
+    }
+    if rest > 8 {
+        return E_FORMAT;
+    }
+    if produced > out.len() {
+        return E_FORMAT;
+    }
+    let crc: u32 = crc32_update(0, &out, 0, produced);
+    if crc != le32(&input, c) {
+        return E_CHECKSUM;
+    }
+    let size: u32 = (produced & 4294967295) as u32;
+    if size != le32(&input, c + 4) {
+        return E_CHECKSUM;
+    }
+    0
+}
+
+pub fn gunzip(input: &[u8], out: &mut [u8]) -> Result<usize, i64> {
+    let h: usize = header_end(&input);
+    if h == BAD_HEADER {
+        return Err(E_HEADER);
+    }
+    if h == SHORT_HEADER {
+        return Err(E_TRUNCATED);
+    }
+    let mut done: Inflated = Inflated { consumed: 0, produced: 0 };
+    let r: Result<usize, i64> = inflate(&input, h, &mut out, &mut done);
+    match r {
+        Ok(_) => {}
+        Err(e) => {
+            return Err(inflate_error(e));
+        }
+    }
+    let t: i64 = trailer_status(&input, done.consumed, &out, done.produced);
+    if t < 0 {
+        return Err(t);
+    }
+    let n: usize = done.produced;
+    if n > out.len() {
+        return Err(E_FORMAT);
+    }
+    Ok(n)
+}
+
+pub fn choose_encoding(gzip_q: i32, identity_q: i32, any_q: i32) -> u8 {
+    let mut gzip: i32 = 0;
+    if gzip_q >= 0 {
+        gzip = gzip_q;
+    } else if any_q >= 0 {
+        gzip = any_q;
+    }
+    if gzip > 0 && (identity_q < 0 || gzip >= identity_q) {
+        return ENCODE_GZIP;
+    }
+    let mut identity: i32 = any_q;
+    if identity_q >= 0 {
+        identity = identity_q;
+    }
+    if identity != 0 {
+        return ENCODE_IDENTITY;
+    }
+    NOT_ACCEPTABLE
+}
+
+#[test]
+fn fee_status_route_vectors() {
+    let none = choose_encoding(-1, -1, -1);
+    let gzip_zero_any_one = choose_encoding(0, -1, 1000);
+    let identity_preferred = choose_encoding(500, 800, -1);
+    let gzip_plain = choose_encoding(1000, -1, -1);
+    let gzip_low = choose_encoding(100, -1, -1);
+    let identity_excluded = choose_encoding(-1, 0, 500);
+    let gzip_any_zero = choose_encoding(100, -1, 0);
+    let both_excluded = choose_encoding(0, 0, -1);
+    let only_any_zero = choose_encoding(-1, -1, 0);
+    assert none == 0 && gzip_zero_any_one == 0 && identity_preferred == 0 && gzip_plain == 1;
+    assert gzip_low == 1 && identity_excluded == 1 && gzip_any_zero == 1 && both_excluded == 2;
+    assert only_any_zero == 2;
+}

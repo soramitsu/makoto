@@ -1363,8 +1363,13 @@ mutable post-state for every admissible input by committing to the
 [executable model](A3-native-linear.md#pure-contract-models). Under
 rules 2 the compiler checks a transitive definition identity even for
 an unused declaration. Eligible tests may specialize that relation at
-concrete calls. The normal obligations remain. The checked algorithm
-cannot change outside the inputs exercised by those tests.
+concrete calls. A non-test function can [specialize it symbolically](A3-native-linear.md#symbolic-callers)
+using the actual argument terms, the fresh call result and the ordered
+mutable outputs. Two completed calls of the same model on equal input
+tuples also give equal output tuples. A join guards facts established
+inside an arm by the condition of that arm. Precondition, disjointness
+and descent obligations precede these facts. Every function body retains
+its ordinary obligations.
 
 ## 10. Closed test assertions under rules 3 [0.2, opt-in]
 

@@ -1604,6 +1604,185 @@ fn sample() {
     assert_eq!(without_lean(p, &["verify", "--unreviewed", &cert, &artifact]).code, 1);
 }
 
+const SYMBOLIC_MODELS: &str = "makoto-linear/4-symbolic-models/1";
+
+fn symbolic_model_package(p: &Path, reference: &str, function: &str) -> (PathBuf, String) {
+    use makoto_core::{contract_model_digest, FnId};
+    fs::create_dir(p.join("src")).unwrap();
+    fs::write(
+        p.join("Kamotsu.toml"),
+        "[package]\nname='symbolic'\nversion='0.1.0'\nedition='2027'\n\
+         [toolchain]\nmakoto='0.2.0'\nproof_profile='makoto-linear/4'\n\
+         [library]\nmodules=['window']\n",
+    ).unwrap();
+    let src = p.join("src/window.mkt");
+    fs::write(&src, reference).unwrap();
+    let pkg = kamotsu::load(p).unwrap();
+    let program = pkg.program();
+    let name = format!("window::{function}");
+    let i = program.fns.iter().position(|f| f.name.to_string() == name).unwrap();
+    let pin = contract_model_digest(program, FnId(i as u32)).unwrap();
+    (src, format!("#[contract_model(\"sha256:{pin}\")]\n"))
+}
+
+#[test]
+fn symbolic_models_replay_open_calls_with_guards_and_mutable_results() {
+    let dir = Dir::new("symbolic-models");
+    let p = dir.path();
+    // Only the outer definition is pinned. Neither it nor its helper
+    // provides any explicit postcondition to the callers.
+    let reference = r#"
+fn inc(x: u32) -> u32 requires x < 1000 { x + 1 }
+fn advance(x: &mut u32) -> u32 requires x < 1000 {
+    if x == 0 { x = 17; return 9; }
+    let before = x;
+    x = inc(x);
+    before
+}
+"#;
+    let (src, declaration) = symbolic_model_package(p, reference, "advance");
+    let callers = r#"
+fn wrapper(x: &mut u32) -> u32
+    requires x < 1000
+    ensures old(x) == 0 ==> result == 9 && x == 17
+    ensures old(x) != 0 ==> result == old(x) && x == old(x) + 1
+{
+    advance(&mut x)
+}
+fn inspect(x: u32) requires x < 1000 {
+    let mut v = x;
+    let y = advance(&mut v);
+    if x > 0 {
+        assert y == x;
+        assert v == x + 1;
+    }
+}
+fn chain(x: u32) requires x > 0 && x < 999 {
+    let mut v = x;
+    advance(&mut v);
+    let again = advance(&mut v);
+    assert again == x + 1 && v == x + 2;
+}
+fn guarded(x: u32, active: bool) requires active ==> (x > 0 && x < 1000) {
+    let mut v = x;
+    if active { advance(&mut v); }
+    assert (active ==> v == x + 1) && (!active ==> v == x);
+}
+"#;
+    let source = reference.replace("fn advance", &format!("{declaration}fn advance")) + callers;
+    let coverage = |text: &str| {
+        fs::write(&src, text).unwrap();
+        success(without_lean(p, &["proof-coverage"])).record("proof-coverage").unwrap().clone()
+    };
+    let plain = coverage(&source.replace(&declaration, ""));
+    assert_eq!(plain["open"], 7);
+    let report = coverage(&source);
+    assert_eq!(report["open"], 0, "{report}");
+    assert_eq!(report["total"], plain["total"]);
+    let rows = report["obligations"].as_array().unwrap();
+    for (i, row) in rows.iter().enumerate() {
+        let before = &plain["obligations"][i];
+        assert_eq!(row["id"], before["id"]);
+        let modeled = row["evidence_profile"] == SYMBOLIC_MODELS;
+        assert_eq!(modeled, before["replayed"] == false, "{row}");
+        assert_eq!(row["goal_digest"] != before["goal_digest"], modeled, "{row}");
+    }
+
+    // Require both exits, both sides of the caller join, the previous
+    // referent at each call and the entry obligation of the call itself.
+    for (from, to, id) in [
+        ("result == 9", "result == 8", "window::wrapper#s1.postcondition.1"),
+        ("x == old(x) + 1", "x == old(x)", "window::wrapper#s1.postcondition.2"),
+        ("assert y == x;", "assert y == v;", "window::inspect#s5.assert.1"),
+        ("again == x + 1", "again == x", "window::chain#s4.assert.1"),
+        ("x < 999", "x < 1000", "window::chain#s2.precondition.1"),
+        // The inactive arm may see u32::MAX, for which inc would overflow.
+        ("!active ==> v == x", "!active ==> v < 4294967295", "window::guarded#s3.assert.1"),
+        ("requires x < 1000\n    ensures", "requires x <= 1000\n    ensures", "window::wrapper#s0.precondition.1"),
+    ] {
+        let changed = coverage(&source.replace(from, to));
+        let open: Vec<_> = changed["obligations"].as_array().unwrap().iter()
+            .filter(|o| o["replayed"] == false).map(|o| o["id"].as_str().unwrap()).collect();
+        assert_eq!(open, [id], "{from} -> {to}");
+    }
+    fs::write(&src, &source).unwrap();
+    let (ofuda, cert, artifact) = Artifact::Library(&["window"]).release(p, "symbolic");
+    assert_eq!(ofuda["assumptions"], json!([]));
+    success(without_lean(p, &["verify", "--unreviewed", &cert, &artifact]));
+    assert_locked_rebuild(p, &cert, &artifact);
+    let index = rows.iter().position(|o| o["id"] == "window::inspect#s6.assert.1").unwrap();
+    let changed = verify_changed_evidence_at(p, &cert, &artifact, index, |ev| {
+        assert_eq!(ev["profile"], SYMBOLIC_MODELS);
+        assert_eq!(ev.as_object_mut().unwrap().remove("prepared"), Some(json!(true)));
+    });
+    assert_evidence_refused(&changed, "does not match the regenerated profile");
+    for profile in ["makoto-linear/4", "makoto-linear/4-contract-models/1"] {
+        let changed = verify_changed_evidence_at(p, &cert, &artifact, index, |ev| ev["profile"] = json!(profile));
+        assert_eq!(changed.code, 1, "{}", changed.summary());
+        assert!(changed.has_error("K0402"), "{}", changed.summary());
+    }
+    let entry = rows.iter().position(|o| o["id"] == "window::wrapper#s0.precondition.1").unwrap();
+    let changed = verify_changed_evidence_at(p, &cert, &artifact, entry, |ev| {
+        ev["profile"] = json!(SYMBOLIC_MODELS);
+        ev["prepared"] = json!(true);
+    });
+    assert_evidence_refused(&changed, "no symbolic contract application");
+    let changed = verify_changed_evidence_at(p, &cert, &artifact, index, |ev| {
+        let weights = ev["weights"][0].as_array_mut().unwrap();
+        assert!(weights.iter().any(|weight| weight.as_u64().unwrap() > 0));
+        weights.fill(json!(0));
+    });
+    assert_evidence_refused(&changed, "rejected the arithmetic witness");
+    edit(&src, "{ x + 1 }", "{ x + 2 }");
+    let changed = without_lean(p, &["proof-coverage"]);
+    assert!(changed.has_error("U0009"), "{}", changed.summary());
+    assert_eq!(without_lean(p, &["verify", "--unreviewed", &cert, &artifact]).code, 1);
+}
+
+#[test]
+fn symbolic_models_discard_partial_returns_but_preserve_congruence() {
+    let dir = Dir::new("symbolic-limits");
+    let p = dir.path();
+    let mut body = String::from("fn many(x: u8, dst: &mut u8) -> u8 {\n");
+    for n in 0..16 {
+        body.push_str(&format!("    if x == {n} {{ dst = 2; return 1; }}\n"));
+    }
+    body.push_str("    dst\n}\n");
+    let (src, declaration) = symbolic_model_package(p, &body, "many");
+    let source = declaration + &body + r#"
+fn incomplete(x: u8, slot: &mut u8) -> u8
+    ensures result == 1 || result == old(slot)
+{
+    many(x, &mut slot)
+}
+fn compare(x: u8, y: u8, a: &mut u8, b: &mut u8)
+    requires x == y && a == b
+{
+    let u = many(x, &mut a);
+    let v = many(y, &mut b);
+    assert u == v && a == b;
+}
+"#;
+    let coverage = |text: &str| {
+        fs::write(&src, text).unwrap();
+        success(without_lean(p, &["proof-coverage"])).record("proof-coverage").unwrap().clone()
+    };
+    // Exit 17 exceeds the expansion bound. Neither the correct disjunction
+    // nor a claim that would follow from the first 16 exits is established.
+    for text in [source.clone(), source.replace(" || result == old(slot)", "")] {
+        let report = coverage(&text);
+        assert_eq!(report["total"], 2);
+        assert_eq!(report["open"], 1, "{report}");
+        assert_eq!(report["obligations"][0]["replayed"], false);
+        assert_eq!(report["obligations"][1]["evidence_profile"], SYMBOLIC_MODELS);
+    }
+    // Both the value argument and the initial mutable argument must agree.
+    for weaker in ["x == y", "a == b"] {
+        let report = coverage(&source.replace("x == y && a == b", weaker));
+        assert_eq!(report["open"], 2, "{weaker}: {report}");
+    }
+}
+
 #[test]
 fn contract_models_follow_the_linked_root_rules_for_a_legacy_dependency() {
     use makoto_core::{contract_model_digest, FnId};

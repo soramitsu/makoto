@@ -1,0 +1,473 @@
+// Differential harness for url. Reads records `[mode: u8][length: u16 BE][payload]` from
+// standard input and prints one line per record (see compare.py). A field is
+// `[length: u16 BE][bytes]`.
+//   mode 1  payload is the input of `parse`:
+//           `U 1 <scheme> <kind> <host_start> <host_end> <port> <has_port> <path_start>
+//            <path_end> <has_query> <query_end> <has_fragment> <len> <v4> <v6_hi> <v6_lo>
+//            <port_or_default> <is_loopback> <serialization>` or `U 0 <error>`;
+//   mode 2  `field(url) [capacity: u16] [count: u8] { [op: u8] field(a) field(b) }`: parses
+//           the URL into a buffer of `capacity` bytes and applies the operations in turn
+//           (1 pop_if_empty, 2 push_segment(a), 3 append_pair(a, b), 4 set_query(Some(a)),
+//           5 set_query(None), 6 set_path(a)); prints `U ...` for the parse, then per
+//           operation ` <ok> <error> <path_start> <path_end> <has_query> <query_end>
+//           <has_fragment> <len> <serialization or -> <untouched>` where `untouched` says
+//           whether the bytes after the longer of the old and new serializations (all bytes
+//           after a refusal) are unchanged;
+//   mode 3  `field(a) field(b)`: `S <a ok> <b ok> <same_origin>`;
+//   mode 4  `field(input) [capacity: u16]`: `F <ok> <n> <hex> <untouched>`;
+//   mode 5  payload is a form body: `P` then ` <name_start>,<name_end>,<value_start>,
+//           <value_end>,<decoded name hex>,<decoded value hex>` per pair.
+
+use url::Url;
+use url::Pair;
+use url::Written;
+use url::Error;
+
+#[derive(Copy)]
+struct Field {
+    ok: bool,
+    s: usize,
+    e: usize,
+}
+
+const NO_FIELD: Field = Field { ok: false, s: 0, e: 0 };
+
+const CAP: usize = 16384;
+
+fn read_into(target: &mut [u8], length: usize) -> bool
+    uses io
+{
+    if length > target.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < length
+        invariant i <= length && length <= target.len()
+        decreases length - i
+    {
+        match read_byte() {
+            Some(value) => {
+                target[i] = value;
+            },
+            None => {
+                return false;
+            },
+        }
+        i += 1;
+    }
+    true
+}
+
+fn read_u8() -> usize
+    uses io
+    ensures result <= 256
+{
+    match read_byte() {
+        Some(value) => value as usize,
+        None => 256,
+    }
+}
+
+fn field(d: &[u8], at: usize) -> Field
+    ensures result.ok ==> at + 2 <= result.s && result.s <= result.e && result.e <= d.len()
+{
+    if at > d.len() || d.len() - at < 2 {
+        return NO_FIELD;
+    }
+    let n: usize = (d[at] as usize) * 256 + d[at + 1] as usize;
+    if n > d.len() - at - 2 {
+        return NO_FIELD;
+    }
+    Field { ok: true, s: at + 2, e: at + 2 + n }
+}
+
+fn flag(b: bool)
+    uses io
+{
+    if b {
+        print_str("1");
+    } else {
+        print_str("0");
+    }
+}
+
+fn num(v: u64)
+    uses io
+{
+    print_str(" ");
+    print_uint(v);
+}
+
+fn code(e: Error) -> u64 {
+    match e {
+        Error::NoError => 0,
+        Error::Character => 1,
+        Error::Scheme => 2,
+        Error::Credentials => 3,
+        Error::Host => 4,
+        Error::Ipv4 => 5,
+        Error::Ipv6 => 6,
+        Error::Port => 7,
+        Error::Path => 8,
+        Error::Query => 9,
+        Error::Fragment => 10,
+        Error::TooLong => 11,
+        Error::Buffer => 12,
+        Error::Segment => 13,
+    }
+}
+
+fn hex_digit(d: u8) -> u8 {
+    if d < 10 {
+        return d + 48;
+    }
+    if d < 16 {
+        return d + 87;
+    }
+    63
+}
+
+/// Prints `b` as lowercase hex, or `-` when empty.
+fn print_hex(b: &[u8])
+    uses io
+{
+    if b.len() == 0 {
+        print_str("-");
+        return;
+    }
+    let mut line: [u8; 64] = [0; 64];
+    let mut i: usize = 0;
+    let mut k: usize = 0;
+    while i < b.len()
+        invariant i <= b.len() && k < 32
+        decreases b.len() - i
+    {
+        line[2 * k] = hex_digit(b[i] / 16);
+        line[2 * k + 1] = hex_digit(b[i] % 16);
+        k += 1;
+        i += 1;
+        if k == 32 {
+            print_bytes(&line[0..64]);
+            k = 0;
+        }
+    }
+    if k > 0 {
+        print_bytes(&line[0..2 * k]);
+    }
+}
+
+/// Prints `s[0..n]` as text, or `-` when empty.
+fn print_text(s: &[u8], n: usize)
+    uses io
+{
+    if n == 0 || n > s.len() {
+        print_str("-");
+        return;
+    }
+    print_bytes(&s[0..n]);
+}
+
+fn print_url(u: Url, s: &[u8])
+    uses io
+{
+    print_str("U ");
+    if !u.ok {
+        print_str("0");
+        num(code(u.error));
+        return;
+    }
+    print_str("1");
+    num(u.scheme as u64);
+    num(u.host_kind as u64);
+    num(u.host_start as u64);
+    num(u.host_end as u64);
+    num(u.port as u64);
+    print_str(" ");
+    flag(u.has_port);
+    num(u.path_start as u64);
+    num(u.path_end as u64);
+    print_str(" ");
+    flag(u.has_query);
+    num(u.query_end as u64);
+    print_str(" ");
+    flag(u.has_fragment);
+    num(u.len as u64);
+    num(u.v4 as u64);
+    num(u.v6_hi);
+    num(u.v6_lo);
+    num(url::port_or_default(u) as u64);
+    print_str(" ");
+    flag(url::is_loopback(u));
+    print_str(" ");
+    print_text(&s, u.len);
+}
+
+/// `a[from..n]` equals `b[from..n]`.
+fn same_from(a: &[u8], b: &[u8], from: usize, n: usize) -> bool {
+    if n > a.len() || n > b.len() {
+        return false;
+    }
+    let mut i: usize = from;
+    while i < n
+        invariant n <= a.len() && n <= b.len()
+        decreases n - i
+    {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn copy_all(src: &[u8], dst: &mut [u8]) {
+    let mut i: usize = 0;
+    while i < src.len() && i < dst.len()
+        decreases src.len() - i
+    {
+        dst[i] = src[i];
+        i += 1;
+    }
+}
+
+fn mutate(d: &[u8])
+    uses io
+{
+    let f: Field = field(&d, 0);
+    if !f.ok || d.len() - f.e < 3 {
+        print_str("?\n");
+        return;
+    }
+    let cap: usize = (d[f.e] as usize) * 256 + d[f.e + 1] as usize;
+    let count: usize = d[f.e + 2] as usize;
+    if cap > CAP {
+        print_str("?\n");
+        return;
+    }
+    let mut buf: [u8; CAP] = [170; CAP];
+    let mut before: [u8; CAP] = [170; CAP];
+    let mut cur: Url = url::parse(&d[f.s..f.e], &mut buf[0..cap]);
+    print_url(cur, &buf);
+    let mut at: usize = f.e + 3;
+    let mut k: usize = 0;
+    while k < count
+        decreases count - k
+    {
+        if at >= d.len() {
+            print_str(" ?\n");
+            return;
+        }
+        let op: u8 = d[at];
+        let fa: Field = field(&d, at + 1);
+        if !fa.ok {
+            print_str(" ?\n");
+            return;
+        }
+        let fb: Field = field(&d, fa.e);
+        if !fb.ok {
+            print_str(" ?\n");
+            return;
+        }
+        at = fb.e;
+        if !url::valid(cur, cap) {
+            print_str(" !\n");
+            return;
+        }
+        copy_all(&buf, &mut before);
+        let old_len: usize = cur.len;
+        let mut next: Url = cur;
+        if op == 1 {
+            next = url::pop_if_empty(cur, &mut buf[0..cap]);
+        } else if op == 2 {
+            next = url::push_segment(cur, &mut buf[0..cap], &d[fa.s..fa.e]);
+        } else if op == 3 {
+            next = url::append_pair(cur, &mut buf[0..cap], &d[fa.s..fa.e], &d[fb.s..fb.e]);
+        } else if op == 4 {
+            next = url::set_query(cur, &mut buf[0..cap], &d[fa.s..fa.e], true);
+        } else if op == 5 {
+            next = url::set_query(cur, &mut buf[0..cap], &d[fa.s..fa.e], false);
+        } else if op == 6 {
+            next = url::set_path(cur, &mut buf[0..cap], &d[fa.s..fa.e]);
+        } else {
+            print_str(" ?\n");
+            return;
+        }
+        print_str(" ");
+        flag(next.ok);
+        num(code(next.error));
+        num(next.path_start as u64);
+        num(next.path_end as u64);
+        print_str(" ");
+        flag(next.has_query);
+        num(next.query_end as u64);
+        print_str(" ");
+        flag(next.has_fragment);
+        num(next.len as u64);
+        print_str(" ");
+        if next.ok {
+            print_text(&buf, next.len);
+            let mut from: usize = old_len;
+            if next.len > from {
+                from = next.len;
+            }
+            print_str(" ");
+            flag(same_from(&buf, &before, from, cap));
+            cur = next;
+        } else {
+            print_str("-");
+            print_str(" ");
+            flag(same_from(&buf, &before, 0, cap));
+        }
+        k += 1;
+    }
+    print_str("\n");
+}
+
+fn origins(d: &[u8])
+    uses io
+{
+    let fa: Field = field(&d, 0);
+    if !fa.ok {
+        print_str("?\n");
+        return;
+    }
+    let fb: Field = field(&d, fa.e);
+    if !fb.ok {
+        print_str("?\n");
+        return;
+    }
+    let mut sa: [u8; CAP] = [0; CAP];
+    let mut sb: [u8; CAP] = [0; CAP];
+    let ua: Url = url::parse(&d[fa.s..fa.e], &mut sa);
+    let ub: Url = url::parse(&d[fb.s..fb.e], &mut sb);
+    print_str("S ");
+    flag(ua.ok);
+    print_str(" ");
+    flag(ub.ok);
+    print_str(" ");
+    flag(ua.ok && ub.ok && url::same_origin(ua, &sa, ub, &sb));
+    print_str("\n");
+}
+
+fn serialize(d: &[u8])
+    uses io
+{
+    let f: Field = field(&d, 0);
+    if !f.ok || d.len() - f.e < 2 {
+        print_str("?\n");
+        return;
+    }
+    let cap: usize = (d[f.e] as usize) * 256 + d[f.e + 1] as usize;
+    if cap > CAP {
+        print_str("?\n");
+        return;
+    }
+    let mut out: [u8; CAP] = [170; CAP];
+    let w: Written = url::form_serialize(&d[f.s..f.e], &mut out[0..cap]);
+    print_str("F ");
+    flag(w.ok);
+    num(w.n as u64);
+    print_str(" ");
+    if w.ok {
+        print_hex(&out[0..w.n]);
+    } else {
+        print_str("-");
+    }
+    let mut same: bool = true;
+    let mut i: usize = w.n;
+    while i < CAP
+        decreases CAP - i
+    {
+        if out[i] != 170 {
+            same = false;
+        }
+        i += 1;
+    }
+    print_str(" ");
+    flag(same);
+    print_str("\n");
+}
+
+fn decoded(d: &[u8], s: usize, e: usize)
+    uses io
+{
+    let mut out: [u8; 12288] = [0; 12288];
+    let w: Written = url::form_decode(&d, s, e, &mut out);
+    if !w.ok {
+        print_str("!");
+        return;
+    }
+    print_hex(&out[0..w.n]);
+}
+
+fn pairs(d: &[u8])
+    uses io
+{
+    print_str("P");
+    let mut at: usize = 0;
+    while at < d.len()
+        decreases d.len() - at
+    {
+        let p: Pair = url::form_next(&d, at);
+        if !p.found {
+            print_str("\n");
+            return;
+        }
+        num(p.name_start as u64);
+        print_str(",");
+        print_uint(p.name_end as u64);
+        print_str(",");
+        print_uint(p.value_start as u64);
+        print_str(",");
+        print_uint(p.value_end as u64);
+        print_str(",");
+        decoded(&d, p.name_start, p.name_end);
+        print_str(",");
+        decoded(&d, p.value_start, p.value_end);
+        at = p.next;
+    }
+    print_str("\n");
+}
+
+fn main() -> u8
+    uses io
+{
+    let mut remaining: u64 = 100000000;
+    while remaining > 0
+        decreases remaining
+    {
+        let mode: usize = read_u8();
+        if mode == 256 {
+            return 0;
+        }
+        let l0: usize = read_u8();
+        let l1: usize = read_u8();
+        if l0 > 255 || l1 > 255 {
+            return 1;
+        }
+        let len: usize = l0 * 256 + l1;
+        let mut data: [u8; 65535] = [0; 65535];
+        let got_data: bool = read_into(&mut data, len);
+        if !got_data {
+            return 1;
+        }
+        if mode == 1 {
+            let mut s: [u8; CAP] = [0; CAP];
+            let u: Url = url::parse(&data[0..len], &mut s);
+            print_url(u, &s);
+            print_str("\n");
+        } else if mode == 2 {
+            mutate(&data[0..len]);
+        } else if mode == 3 {
+            origins(&data[0..len]);
+        } else if mode == 4 {
+            serialize(&data[0..len]);
+        } else if mode == 5 {
+            pairs(&data[0..len]);
+        } else {
+            print_str("?\n");
+        }
+        remaining -= 1;
+    }
+    1
+}

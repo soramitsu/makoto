@@ -1,0 +1,62 @@
+// A response: status, head and fields as the http1 parser returned them, and
+// the body length written into the caller's buffer.
+//
+// Header lookup uses the http1 field utilities on the parts:
+// `h1_fields::find_field(&r.head, &r.fields, r.field_count, 0, b"content-type")`
+// finds the first field of a name (given in lower case),
+// `h1_fields::single_field` refuses a repeated field (-2), `header_value`
+// below copies the first value out and `single_header_value` copies the value
+// of a field that must occur once. Field values are spans into
+// `head[0..head_len]`, trimmed of surrounding whitespace.
+
+pub struct Response {
+    pub status: u16,
+    /// The HTTP minor version of the response (0 or 1).
+    pub minor: u8,
+    /// `head[0..head_len]` is the response head (status line, fields, CRLF).
+    pub head: Vec<u8>,
+    pub head_len: usize,
+    /// Four slots per field: name start, name end, value start, value end.
+    pub fields: Vec<usize>,
+    pub field_count: usize,
+    /// The body is `out[0..body_len]` of the buffer passed to `send`.
+    pub body_len: usize,
+    /// Redirects followed before this response.
+    pub redirects: u32,
+    /// The response arrived on a connection taken from the pool.
+    pub reused: bool,
+    /// The URL of the request that produced this response (`Response::url`).
+    pub url: Vec<u8>,
+}
+
+/// `StatusCode::is_success`: 200 to 299.
+pub fn is_success(status: u16) -> bool
+    ensures result == (status >= 200 && status <= 299);
+
+example is_success(204) admits true;
+example is_success(304) forbids true;
+
+/// Copy the value of the first field named `name` (lower case) into `out`.
+/// Returns its length, -1 when there is no such field, -2 when `out` is too
+/// small (then `out` is unchanged).
+pub fn header_value(head: &[u8], fields: &[usize], count: usize, name: &[u8], out: &mut [u8]) -> i64
+    ensures out.len() == old(out).len()
+    ensures result >= -2
+    ensures result >= 0 ==> result <= out.len()
+    ensures result < 0 ==> forall |i in 0..out.len()| out[i] == old(out)[i];
+
+example header_value([97, 58, 98], [0, 1, 2, 3], 1, [97], [0] => [98]) admits 1;
+example header_value([97, 58, 98], [0, 1, 2, 3], 1, [99], [0] => [0]) forbids 2;
+
+/// Copy the value of the only field named `name` (lower case) into `out`.
+/// Returns its length, -1 when there is no such field, -2 when `out` is too
+/// small, -3 when the field occurs more than once (then `out` is unchanged).
+/// The FI time-anchor relay requires exactly one `content-type`.
+pub fn single_header_value(head: &[u8], fields: &[usize], count: usize, name: &[u8], out: &mut [u8]) -> i64
+    ensures out.len() == old(out).len()
+    ensures result >= -3
+    ensures result >= 0 ==> result <= out.len()
+    ensures result < 0 ==> forall |i in 0..out.len()| out[i] == old(out)[i];
+
+example single_header_value([97, 58, 98], [0, 1, 2, 3], 1, [97], [0] => [98]) admits 1;
+example single_header_value([97, 58, 98, 97, 58, 99], [0, 1, 2, 3, 3, 4, 5, 6], 2, [97], [0] => [0]) forbids 2;

@@ -1,0 +1,80 @@
+// Flow-control window arithmetic (RFC 9113 §5.2 and §6.9). A window is an i64 so that a
+// send window can go negative after SETTINGS_INITIAL_WINDOW_SIZE shrinks (§6.9.2). Every
+// change to a window in the connection engine goes through these functions, so no window
+// arithmetic overflows, no window exceeds 2^31-1, and no receive window goes below zero
+// without the caller being told to report FLOW_CONTROL_ERROR.
+
+/// The largest flow-control window (RFC 9113 §6.9.1).
+pub const MAX_WINDOW: i64 = 2147483647;
+
+/// The lowest value a send window can reach after a settings change: -(2^31-1).
+pub const MIN_WINDOW: i64 = -2147483647;
+
+/// The initial window of every stream and of the connection (RFC 9113 §6.9.2).
+pub const DEFAULT_WINDOW: i64 = 65535;
+
+/// The outcome of a window change. When `ok` is false the change is a FLOW_CONTROL_ERROR
+/// and `value` is the window unchanged.
+#[derive(Copy)]
+pub struct Window {
+    pub ok: bool,
+    pub value: i64,
+}
+
+/// Credits a window with a WINDOW_UPDATE increment. A result above 2^31-1 is refused.
+pub fn credit(w: i64, inc: u32) -> Window
+    requires MIN_WINDOW <= w && w <= MAX_WINDOW
+    ensures result.ok == (w + inc <= MAX_WINDOW)
+    ensures result.ok ==> result.value == w + inc
+    ensures !result.ok ==> result.value == w
+    ensures MIN_WINDOW <= result.value && result.value <= MAX_WINDOW;
+
+/// Debits a receive window by a DATA payload of `n` octets, padding included. More than
+/// the window is refused, so a receive window never goes below zero.
+pub fn debit(w: i64, n: u32) -> Window
+    requires 0 <= w && w <= MAX_WINDOW
+    ensures result.ok == (n <= w)
+    ensures result.ok ==> result.value == w - n
+    ensures !result.ok ==> result.value == w
+    ensures 0 <= result.value && result.value <= MAX_WINDOW;
+
+/// Moves a stream send window by the change from `before` to `after` of the peer's
+/// SETTINGS_INITIAL_WINDOW_SIZE. The result may be negative; leaving
+/// `MIN_WINDOW..=MAX_WINDOW` is refused.
+pub fn shift(w: i64, before: u32, after: u32) -> Window
+    requires MIN_WINDOW <= w && w <= MAX_WINDOW
+    requires before <= 2147483647 && after <= 2147483647
+    ensures result.ok == (MIN_WINDOW <= w + after - before && w + after - before <= MAX_WINDOW)
+    ensures result.ok ==> result.value == w + after - before
+    ensures !result.ok ==> result.value == w
+    ensures MIN_WINDOW <= result.value && result.value <= MAX_WINDOW;
+
+/// How many of `want` octets one DATA frame may carry: no more than either send window
+/// and the peer's maximum frame size, and nothing while a window is not positive.
+pub fn sendable(conn: i64, stream: i64, want: usize, max_frame: u32) -> usize
+    ensures result <= want && result <= max_frame
+    ensures result > 0 ==> result <= conn && result <= stream
+    ensures (want > 0 && conn > 0 && stream > 0 && max_frame > 0) ==> result > 0;
+
+/// The WINDOW_UPDATE increment that restores a receive window `w` to `target`, or zero
+/// while less than half of the target has been consumed.
+pub fn refill(w: i64, target: i64) -> u32
+    requires 0 <= w && w <= target && target <= MAX_WINDOW
+    ensures result == 0 || w + result == target
+    ensures result > 0 <==> (target - w > 0 && 2 * (target - w) >= target);
+
+example credit(65535, 1) == Window { ok: true, value: 65536 };
+example credit(2147483647, 1) == Window { ok: false, value: 2147483647 };
+example credit(-5, 10) != Window { ok: true, value: 6 };
+example debit(10, 4) == Window { ok: true, value: 6 };
+example debit(10, 11) == Window { ok: false, value: 10 };
+example debit(10, 11) != Window { ok: true, value: 0 };
+example shift(100, 65535, 0) == Window { ok: true, value: -65435 };
+example shift(2147483647, 0, 1) == Window { ok: false, value: 2147483647 };
+example shift(100, 65535, 0) != Window { ok: true, value: 100 };
+example sendable(10, 20, 100, 16384) == 10;
+example sendable(-1, 20, 100, 16384) == 0;
+example sendable(10, 20, 100, 16384) != 11;
+example refill(30000, 65535) == 35535;
+example refill(40000, 65535) == 0;
+example refill(30000, 65535) != 0;

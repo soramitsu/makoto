@@ -1,0 +1,749 @@
+// Registered-claim validation of jsonwebtoken 10.4 (validation.rs).
+//
+// `claims_view` reads the decoded claims the way the crate deserializes its
+// private `ClaimsForValidation` with the services' serde_json (1.0 with
+// `arbitrary_precision`, see NOTES.md "Claims"); `validate` is the crate's
+// `validate` as a pure function of that view, the settings and the clock.
+// The two together decide every outcome `decode` derives from the claims; the
+// caller's own claims type `T` is checked separately (NOTES.md).
+//
+// Every record here holds scalars only (the checker does not follow records
+// nested in records through `Result`).
+
+use json_scan::Span;
+
+/// `TryParse` states.
+pub const NOT_PRESENT: u8 = 0;
+pub const FAILED: u8 = 1;
+pub const PARSED: u8 = 2;
+
+/// A `TryParse<u64>` (`exp`, `nbf`): `value` is meaningful when `PARSED`.
+#[derive(Copy)]
+pub struct NumClaim {
+    pub state: u8,
+    pub value: u64,
+}
+
+/// A `TryParse` of a string (`sub`) or of `Issuer`/`Audience` (`iss`,
+/// `aud`): when `PARSED`, `start..end` is the string token (`multiple` false)
+/// or the array of strings (`multiple` true); otherwise `0..0`.
+#[derive(Copy)]
+pub struct TextClaim {
+    pub state: u8,
+    pub multiple: bool,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// `ClaimsForValidation`, flattened: the states and values of `exp`, `nbf`,
+/// `sub`, `iss` and `aud` as in `NumClaim` and `TextClaim`.
+#[derive(Copy)]
+pub struct ClaimsView {
+    pub exp_state: u8,
+    pub exp: u64,
+    pub nbf_state: u8,
+    pub nbf: u64,
+    pub sub_state: u8,
+    pub sub_start: usize,
+    pub sub_end: usize,
+    pub iss_state: u8,
+    pub iss_multiple: bool,
+    pub iss_start: usize,
+    pub iss_end: usize,
+    pub aud_state: u8,
+    pub aud_multiple: bool,
+    pub aud_start: usize,
+    pub aud_end: usize,
+}
+
+/// The `Validation` settings the claims checks read. `require_*` are the
+/// registered names in `required_spec_claims` (the crate ignores any other
+/// name there). `has_iss`, `has_aud` and `has_sub` say whether `iss`, `aud`
+/// and `sub` are `Some`; the sets themselves are passed to `validate`.
+#[derive(Copy)]
+pub struct Validation {
+    pub require_exp: bool,
+    pub require_nbf: bool,
+    pub require_sub: bool,
+    pub require_iss: bool,
+    pub require_aud: bool,
+    pub leeway: u64,
+    pub reject_tokens_expiring_in_less_than: u64,
+    pub validate_exp: bool,
+    pub validate_nbf: bool,
+    pub validate_aud: bool,
+    pub has_iss: bool,
+    pub has_aud: bool,
+    pub has_sub: bool,
+}
+
+/// `Validation::new(alg)` without the algorithm list: `required_spec_claims`
+/// = {"exp"}, leeway 60, no early rejection, `validate_exp`, no
+/// `validate_nbf`, `validate_aud`, and no expected `iss`, `aud` or `sub`.
+pub fn new_validation() -> Validation
+    ensures result.require_exp && !result.require_nbf && !result.require_sub
+        && !result.require_iss && !result.require_aud
+    ensures result.leeway == 60 && result.reject_tokens_expiring_in_less_than == 0
+    ensures result.validate_exp && !result.validate_nbf && result.validate_aud
+    ensures !result.has_iss && !result.has_aud && !result.has_sub;
+
+example new_validation() == Validation {
+    require_exp: true, require_nbf: false, require_sub: false, require_iss: false, require_aud: false,
+    leeway: 60, reject_tokens_expiring_in_less_than: 0, validate_exp: true, validate_nbf: false,
+    validate_aud: true, has_iss: false, has_aud: false, has_sub: false,
+};
+example new_validation() != Validation {
+    require_exp: false, require_nbf: false, require_sub: false, require_iss: false, require_aud: false,
+    leeway: 60, reject_tokens_expiring_in_less_than: 0, validate_exp: true, validate_nbf: false,
+    validate_aud: true, has_iss: false, has_aud: false, has_sub: false,
+};
+
+/// `numeric_type` on one value. Under `arbitrary_precision` serde_json hands
+/// `deserialize_any` a `u64` for a non-negative integer that fits, an `i64`
+/// for a negative one (`-0` included), and the text of anything else, so
+/// only the first is `PARSED`; null, booleans, strings, fractions, exponents,
+/// negative and oversized integers and empty containers are `FAILED`. A
+/// non-empty array or object is left unconsumed by the crate's visitor, which
+/// makes the whole deserialization fail: `Err(JSON)`.
+pub fn numeric(data: &[u8], s: Span) -> Result<NumClaim, u8>
+    ensures is_ok(result) ==> unwrap_spec(result).state == FAILED || unwrap_spec(result).state == PARSED
+    ensures is_err(result) ==> result == Err(jwt_alg::JSON);
+
+example numeric(b"1700000000", Span { start: 0, end: 10 }) == Ok(NumClaim { state: 2, value: 1700000000 });
+example numeric(b"18446744073709551615", Span { start: 0, end: 20 }) == Ok(NumClaim { state: 2, value: 18446744073709551615 });
+example numeric(b"18446744073709551616", Span { start: 0, end: 20 }) == Ok(NumClaim { state: 1, value: 0 });
+example numeric(b"-0", Span { start: 0, end: 2 }) == Ok(NumClaim { state: 1, value: 0 });
+example numeric(b"1.5", Span { start: 0, end: 3 }) == Ok(NumClaim { state: 1, value: 0 });
+example numeric(b"1e3", Span { start: 0, end: 3 }) == Ok(NumClaim { state: 1, value: 0 });
+example numeric(b"\"1\"", Span { start: 0, end: 3 }) == Ok(NumClaim { state: 1, value: 0 });
+example numeric(b"[]", Span { start: 0, end: 2 }) == Ok(NumClaim { state: 1, value: 0 });
+example numeric(b"[1]", Span { start: 0, end: 3 }) == Err(jwt_alg::JSON);
+example numeric(b"{\"a\":1}", Span { start: 0, end: 7 }) == Err(jwt_alg::JSON);
+example numeric(b"7", Span { start: 0, end: 1 }) != Ok(NumClaim { state: 0, value: 0 });
+
+/// `TryParse<Cow<str>>` (`sub`) on a present value: null is `NOT_PRESENT`, a
+/// string `PARSED`, a number or boolean `FAILED`; an array or object, even
+/// empty, is left unconsumed (`peek_invalid_type` does not skip containers):
+/// `Err(JSON)`.
+pub fn text(data: &[u8], s: Span) -> Result<TextClaim, u8>
+    ensures is_ok(result) ==> !unwrap_spec(result).multiple && unwrap_spec(result).state <= 2
+    ensures is_err(result) ==> result == Err(jwt_alg::JSON);
+
+example text(b"\"a\"", Span { start: 0, end: 3 }) == Ok(TextClaim { state: 2, multiple: false, start: 0, end: 3 });
+example text(b"null", Span { start: 0, end: 4 }) == Ok(TextClaim { state: 0, multiple: false, start: 0, end: 0 });
+example text(b"5", Span { start: 0, end: 1 }) == Ok(TextClaim { state: 1, multiple: false, start: 0, end: 0 });
+example text(b"[]", Span { start: 0, end: 2 }) == Err(jwt_alg::JSON);
+example text(b"\"a\"", Span { start: 0, end: 3 }) != Ok(TextClaim { state: 2, multiple: true, start: 0, end: 3 });
+
+/// `TryParse<Issuer>` / `TryParse<Audience>` on a present value: the
+/// untagged enum buffers the whole value, so nothing is left unconsumed. null
+/// is `NOT_PRESENT`, a string `PARSED` single, an array whose elements are all
+/// strings (possibly none) `PARSED` multiple, anything else `FAILED`.
+pub fn text_or_set(data: &[u8], s: Span) -> TextClaim
+    ensures result.state <= 2;
+
+example text_or_set(b"\"a\"", Span { start: 0, end: 3 }) == TextClaim { state: 2, multiple: false, start: 0, end: 3 };
+example text_or_set(b"[\"a\",\"b\"]", Span { start: 0, end: 9 }) == TextClaim { state: 2, multiple: true, start: 0, end: 9 };
+example text_or_set(b"[\"a\",1]", Span { start: 0, end: 7 }) == TextClaim { state: 1, multiple: false, start: 0, end: 0 };
+example text_or_set(b"7", Span { start: 0, end: 1 }) == TextClaim { state: 1, multiple: false, start: 0, end: 0 };
+example text_or_set(b"null", Span { start: 0, end: 4 }) == TextClaim { state: 0, multiple: false, start: 0, end: 0 };
+example text_or_set(b"\"a\"", Span { start: 0, end: 3 }) != TextClaim { state: 3, multiple: false, start: 0, end: 3 };
+
+/// Deserializes `ClaimsForValidation` from the root value `root` of `data`.
+/// An object: `exp`, `nbf`, `sub`, `iss`, `aud` looked up after unescaping
+/// keys, absent members `NOT_PRESENT`, a repeated one `Err(JSON)`. An array
+/// (serde's sequence form of structs): exactly five elements, taken in field
+/// order. Anything else is `Err(JSON)`.
+pub fn claims_view(data: &[u8], root: Span) -> Result<ClaimsView, u8>
+    ensures is_ok(result) ==> unwrap_spec(result).exp_state <= 2 && unwrap_spec(result).nbf_state <= 2
+        && unwrap_spec(result).sub_state <= 2 && unwrap_spec(result).iss_state <= 2
+        && unwrap_spec(result).aud_state <= 2
+    ensures is_err(result) ==> result == Err(jwt_alg::JSON);
+
+example claims_view(b"{\"exp\":10,\"sub\":\"a\"}", Span { start: 0, end: 20 }) == Ok(ClaimsView {
+    exp_state: 2, exp: 10, nbf_state: 0, nbf: 0,
+    sub_state: 2, sub_start: 16, sub_end: 19,
+    iss_state: 0, iss_multiple: false, iss_start: 0, iss_end: 0,
+    aud_state: 0, aud_multiple: false, aud_start: 0, aud_end: 0,
+});
+example claims_view(b"{\"exp\":1,\"exp\":2}", Span { start: 0, end: 17 }) == Err(jwt_alg::JSON);
+example claims_view(b"[1,2,\"s\",\"i\",\"a\",6]", Span { start: 0, end: 19 }) == Err(jwt_alg::JSON);
+example claims_view(b"\"x\"", Span { start: 0, end: 3 }) == Err(jwt_alg::JSON);
+example claims_view(b"{}", Span { start: 0, end: 2 }) != Ok(ClaimsView {
+    exp_state: 3, exp: 0, nbf_state: 0, nbf: 0,
+    sub_state: 0, sub_start: 0, sub_end: 0,
+    iss_state: 0, iss_multiple: false, iss_start: 0, iss_end: 0,
+    aud_state: 0, aud_multiple: false, aud_start: 0, aud_end: 0,
+});
+
+/// The time checks of `validate` (after the required claims), as a pure
+/// function: `OK` or the first failing kind, in the crate's order.
+pub spec fn time_result(c: ClaimsView, v: Validation, now: u64) -> u8 {
+    if !(v.validate_exp || v.validate_nbf) {
+        0u8
+    } else if v.validate_exp && c.exp_state == FAILED {
+        12u8
+    } else if v.validate_nbf && c.nbf_state == FAILED {
+        13u8
+    } else if c.exp_state == PARSED && c.exp < v.reject_tokens_expiring_in_less_than {
+        1u8
+    } else if c.exp_state == PARSED && v.validate_exp
+        && c.exp - v.reject_tokens_expiring_in_less_than < now -% v.leeway
+    {
+        5u8
+    } else if c.nbf_state == PARSED && v.validate_nbf && c.nbf > now +% v.leeway {
+        9u8
+    } else {
+        0u8
+    }
+}
+
+/// The required-claims check of `validate`: every required registered claim
+/// is `PARSED`.
+pub spec fn required_ok(c: ClaimsView, v: Validation) -> bool {
+    (!v.require_exp || c.exp_state == PARSED) && (!v.require_nbf || c.nbf_state == PARSED)
+        && (!v.require_sub || c.sub_state == PARSED) && (!v.require_iss || c.iss_state == PARSED)
+        && (!v.require_aud || c.aud_state == PARSED)
+}
+
+/// The required-claims and time checks as one function.
+pub fn check_times(c: ClaimsView, v: Validation, now: u64) -> u8
+    ensures !required_ok(c, v) ==> result == jwt_alg::MISSING_REQUIRED_CLAIM
+    ensures required_ok(c, v) ==> result == time_result(c, v, now)
+    ensures v.require_exp && c.exp_state != PARSED ==> result == jwt_alg::MISSING_REQUIRED_CLAIM;
+
+example check_times(
+    ClaimsView {
+        exp_state: 2, exp: 100, nbf_state: 0, nbf: 0,
+        sub_state: 0, sub_start: 0, sub_end: 0,
+        iss_state: 0, iss_multiple: false, iss_start: 0, iss_end: 0,
+        aud_state: 0, aud_multiple: false, aud_start: 0, aud_end: 0,
+    },
+    Validation {
+        require_exp: true, require_nbf: false, require_sub: false, require_iss: false, require_aud: false,
+        leeway: 0, reject_tokens_expiring_in_less_than: 0, validate_exp: true, validate_nbf: false,
+        validate_aud: true, has_iss: false, has_aud: false, has_sub: false,
+    },
+    100,
+) == 0;
+example check_times(
+    ClaimsView {
+        exp_state: 2, exp: 100, nbf_state: 0, nbf: 0,
+        sub_state: 0, sub_start: 0, sub_end: 0,
+        iss_state: 0, iss_multiple: false, iss_start: 0, iss_end: 0,
+        aud_state: 0, aud_multiple: false, aud_start: 0, aud_end: 0,
+    },
+    Validation {
+        require_exp: true, require_nbf: false, require_sub: false, require_iss: false, require_aud: false,
+        leeway: 0, reject_tokens_expiring_in_less_than: 0, validate_exp: true, validate_nbf: false,
+        validate_aud: true, has_iss: false, has_aud: false, has_sub: false,
+    },
+    101,
+) == 5;
+example check_times(
+    ClaimsView {
+        exp_state: 2, exp: 100, nbf_state: 0, nbf: 0,
+        sub_state: 0, sub_start: 0, sub_end: 0,
+        iss_state: 0, iss_multiple: false, iss_start: 0, iss_end: 0,
+        aud_state: 0, aud_multiple: false, aud_start: 0, aud_end: 0,
+    },
+    Validation {
+        require_exp: true, require_nbf: true, require_sub: false, require_iss: false, require_aud: false,
+        leeway: 0, reject_tokens_expiring_in_less_than: 0, validate_exp: true, validate_nbf: false,
+        validate_aud: true, has_iss: false, has_aud: false, has_sub: false,
+    },
+    50,
+) == 4;
+example check_times(
+    ClaimsView {
+        exp_state: 1, exp: 0, nbf_state: 0, nbf: 0,
+        sub_state: 0, sub_start: 0, sub_end: 0,
+        iss_state: 0, iss_multiple: false, iss_start: 0, iss_end: 0,
+        aud_state: 0, aud_multiple: false, aud_start: 0, aud_end: 0,
+    },
+    Validation {
+        require_exp: false, require_nbf: false, require_sub: false, require_iss: false, require_aud: false,
+        leeway: 0, reject_tokens_expiring_in_less_than: 0, validate_exp: true, validate_nbf: false,
+        validate_aud: true, has_iss: false, has_aud: false, has_sub: false,
+    },
+    50,
+) == 12;
+example check_times(
+    ClaimsView {
+        exp_state: 0, exp: 0, nbf_state: 0, nbf: 0,
+        sub_state: 0, sub_start: 0, sub_end: 0,
+        iss_state: 0, iss_multiple: false, iss_start: 0, iss_end: 0,
+        aud_state: 0, aud_multiple: false, aud_start: 0, aud_end: 0,
+    },
+    Validation {
+        require_exp: true, require_nbf: false, require_sub: false, require_iss: false, require_aud: false,
+        leeway: 0, reject_tokens_expiring_in_less_than: 0, validate_exp: true, validate_nbf: false,
+        validate_aud: true, has_iss: false, has_aud: false, has_sub: false,
+    },
+    50,
+) != 0;
+
+/// Whether the string token `s` of `data` equals one of the names in `set`
+/// (raw UTF-8 names separated by NUL bytes; an empty `set` holds no name).
+pub fn in_set(data: &[u8], s: Span, set: &[u8]) -> bool
+    ensures result ==> set.len() > 0;
+
+example in_set(b"\"b\"", Span { start: 0, end: 3 }, [97u8, 0, 98]) == true;
+example in_set(b"\"c\"", Span { start: 0, end: 3 }, [97u8, 0, 98]) == false;
+example in_set(b"\"\"", Span { start: 0, end: 2 }, b"") == false;
+example in_set(b"\"\"", Span { start: 0, end: 2 }, b"") != true;
+
+/// `is_subset` as the crate uses it: the claim's set (the array `s` of
+/// strings) and `set` share a name. An empty array shares nothing.
+pub fn intersects(data: &[u8], s: Span, set: &[u8]) -> bool
+    ensures result ==> set.len() > 0;
+
+example intersects(b"[\"x\",\"b\"]", Span { start: 0, end: 9 }, [97u8, 0, 98]) == true;
+example intersects(b"[]", Span { start: 0, end: 2 }, [97u8]) == false;
+example intersects(b"[\"x\"]", Span { start: 0, end: 5 }, [97u8, 0, 98]) == false;
+example intersects(b"[]", Span { start: 0, end: 2 }, b"") != true;
+
+/// Whether an `Issuer`/`Audience` claim (state, single or multiple, span)
+/// passes against `set`: a claim that is not `PARSED` passes, a single name
+/// must be in the set, an array must share a name with it.
+pub fn claim_matches(data: &[u8], state: u8, multiple: bool, s: Span, set: &[u8]) -> bool
+    ensures state != PARSED ==> result
+    ensures state == PARSED && set.len() == 0 ==> !result;
+
+example claim_matches(b"\"b\"", 2, false, Span { start: 0, end: 3 }, [97u8, 0, 98]) == true;
+example claim_matches(b"\"c\"", 2, false, Span { start: 0, end: 3 }, [97u8, 0, 98]) == false;
+example claim_matches(b"7", 1, false, Span { start: 0, end: 0 }, [97u8]) == true;
+example claim_matches(b"7", 1, false, Span { start: 0, end: 0 }, [97u8]) != false;
+
+/// The claim checks after the time checks, as a pure function of the match
+/// results: `sub_differs` is "`sub` is `PARSED` and differs from the expected
+/// subject", `iss_ok` and `aud_ok` are `claim_matches` against the expected sets.
+pub spec fn rest_result(c: ClaimsView, v: Validation, sub_differs: bool, iss_ok: bool, aud_ok: bool) -> u8 {
+    if v.has_sub && c.sub_state == PARSED && sub_differs {
+        8u8
+    } else if v.has_iss && c.iss_state == PARSED && !iss_ok {
+        6u8
+    } else if !v.validate_aud {
+        0u8
+    } else if !v.has_aud && c.aud_state == PARSED {
+        7u8
+    } else if v.has_aud && c.aud_state == PARSED && !aud_ok {
+        7u8
+    } else {
+        0u8
+    }
+}
+
+/// The whole of `validate` as a pure function of the claim states, the
+/// settings, the clock and the three match results.
+pub spec fn validate_result(c: ClaimsView, v: Validation, now: u64, sub_differs: bool, iss_ok: bool, aud_ok: bool) -> u8 {
+    if !required_ok(c, v) {
+        4u8
+    } else if time_result(c, v, now) != 0 {
+        time_result(c, v, now)
+    } else {
+        rest_result(c, v, sub_differs, iss_ok, aud_ok)
+    }
+}
+
+/// The decision of the crate's `validate(claims, options)` given the match
+/// results: `sub_differs` (the `sub` claim differs from the expected subject),
+/// `iss_ok` and `aud_ok` (`claim_matches` of `iss` and `aud` against the
+/// expected sets). `OK` exactly when the token passes, else the first failing
+/// kind in the crate's order.
+///
+/// Accepted (`OK`) exactly when all of these hold:
+/// - every required registered claim is `PARSED`;
+/// - if `validate_exp || validate_nbf`: (`validate_exp` ⇒ `exp` is not
+///   `FAILED`), (`validate_nbf` ⇒ `nbf` is not `FAILED`), (`exp` `PARSED` ⇒
+///   `exp >= reject_tokens_expiring_in_less_than`, checked even when only
+///   `nbf` is validated), (`validate_exp` ∧ `exp` `PARSED` ⇒ `exp - reject >=
+///   now - leeway`, the subtraction wrapping as in release builds),
+///   (`validate_nbf` ∧ `nbf` `PARSED` ⇒ `nbf <= now + leeway`, wrapping);
+/// - `has_sub` ∧ `sub` `PARSED` ⇒ ¬`sub_differs`;
+/// - `has_iss` ∧ `iss` `PARSED` ⇒ `iss_ok`;
+/// - `validate_aud` ∧ `aud` `PARSED` ⇒ `has_aud` ∧ `aud_ok`.
+/// A `FAILED` or absent `sub`, `iss` or `aud` passes those checks.
+pub fn decide(c: ClaimsView, v: Validation, now: u64, sub_differs: bool, iss_ok: bool, aud_ok: bool) -> u8
+    ensures result == validate_result(c, v, now, sub_differs, iss_ok, aud_ok)
+    ensures result <= jwt_alg::INVALID_NBF_FORMAT
+    ensures (result == 0) == (required_ok(c, v) && time_result(c, v, now) == 0
+        && !(v.has_sub && c.sub_state == PARSED && sub_differs)
+        && !(v.has_iss && c.iss_state == PARSED && !iss_ok)
+        && !(v.validate_aud && c.aud_state == PARSED && !(v.has_aud && aud_ok)))
+    ensures result == 0 && v.validate_exp ==> c.exp_state != FAILED
+    ensures result == 0 && v.validate_nbf ==> c.nbf_state != FAILED
+    ensures result == 0 && v.validate_exp && c.exp_state == PARSED
+        ==> c.exp >= v.reject_tokens_expiring_in_less_than
+            && c.exp - v.reject_tokens_expiring_in_less_than >= now -% v.leeway
+    ensures result == 0 && v.validate_nbf && c.nbf_state == PARSED ==> c.nbf <= now +% v.leeway
+    ensures required_ok(c, v) && time_result(c, v, now) == 0 ==> result == 0 || result == jwt_alg::INVALID_ISSUER
+        || result == jwt_alg::INVALID_AUDIENCE || result == jwt_alg::INVALID_SUBJECT
+    ensures result == jwt_alg::INVALID_SUBJECT ==> v.has_sub && c.sub_state == PARSED && sub_differs
+    ensures result == jwt_alg::INVALID_ISSUER ==> v.has_iss && c.iss_state == PARSED && !iss_ok
+    ensures result == jwt_alg::INVALID_AUDIENCE ==> v.validate_aud && c.aud_state == PARSED && (!v.has_aud || !aud_ok);
+
+example decide(
+    ClaimsView {
+        exp_state: 2, exp: 100, nbf_state: 0, nbf: 0,
+        sub_state: 0, sub_start: 0, sub_end: 0,
+        iss_state: 2, iss_multiple: false, iss_start: 0, iss_end: 3,
+        aud_state: 0, aud_multiple: false, aud_start: 0, aud_end: 0,
+    },
+    Validation {
+        require_exp: true, require_nbf: false, require_sub: false, require_iss: true, require_aud: false,
+        leeway: 60, reject_tokens_expiring_in_less_than: 0, validate_exp: true, validate_nbf: false,
+        validate_aud: true, has_iss: true, has_aud: true, has_sub: false,
+    },
+    150,
+    false, false, true,
+) == 6;
+example decide(
+    ClaimsView {
+        exp_state: 2, exp: 100, nbf_state: 0, nbf: 0,
+        sub_state: 0, sub_start: 0, sub_end: 0,
+        iss_state: 2, iss_multiple: false, iss_start: 0, iss_end: 3,
+        aud_state: 0, aud_multiple: false, aud_start: 0, aud_end: 0,
+    },
+    Validation {
+        require_exp: true, require_nbf: false, require_sub: false, require_iss: true, require_aud: false,
+        leeway: 60, reject_tokens_expiring_in_less_than: 0, validate_exp: true, validate_nbf: false,
+        validate_aud: true, has_iss: true, has_aud: true, has_sub: false,
+    },
+    150,
+    false, true, true,
+) == 0;
+example decide(
+    ClaimsView {
+        exp_state: 2, exp: 100, nbf_state: 0, nbf: 0,
+        sub_state: 0, sub_start: 0, sub_end: 0,
+        iss_state: 0, iss_multiple: false, iss_start: 0, iss_end: 0,
+        aud_state: 2, aud_multiple: true, aud_start: 0, aud_end: 2,
+    },
+    Validation {
+        require_exp: true, require_nbf: false, require_sub: false, require_iss: false, require_aud: false,
+        leeway: 60, reject_tokens_expiring_in_less_than: 0, validate_exp: true, validate_nbf: false,
+        validate_aud: true, has_iss: false, has_aud: false, has_sub: false,
+    },
+    150,
+    false, true, true,
+) == 7;
+example decide(
+    ClaimsView {
+        exp_state: 2, exp: 100, nbf_state: 0, nbf: 0,
+        sub_state: 0, sub_start: 0, sub_end: 0,
+        iss_state: 2, iss_multiple: false, iss_start: 0, iss_end: 3,
+        aud_state: 0, aud_multiple: false, aud_start: 0, aud_end: 0,
+    },
+    Validation {
+        require_exp: true, require_nbf: false, require_sub: false, require_iss: true, require_aud: false,
+        leeway: 60, reject_tokens_expiring_in_less_than: 0, validate_exp: true, validate_nbf: false,
+        validate_aud: true, has_iss: true, has_aud: true, has_sub: false,
+    },
+    150,
+    false, false, true,
+) != 0;
+
+/// The crate's `validate(claims, options)` with the clock reading `now`:
+/// `decide` with `sub_differs` = the `sub` string token differs from `sub`
+/// (after unescaping), `iss_ok` = `claim_matches` of the `iss` claim against
+/// `iss` and `aud_ok` = `claim_matches` of the `aud` claim against `aud`.
+/// `iss`, `aud` are the expected sets (NUL-separated), `sub` the expected
+/// subject; each is read only when its `has_*` flag is set.
+///
+/// The required set (`require_*`) is separate from the expected values
+/// (`has_iss`/`iss`, `has_aud`/`aud`, `has_sub`/`sub`). For `sub`, `iss` and
+/// `aud` the contract gives, once the required and time checks pass:
+/// - absent (`NOT_PRESENT`) or another JSON type (`FAILED`): never fails its
+///   own check; it fails only through the required set
+///   (`MISSING_REQUIRED_CLAIM`). This is the crate's behaviour, including the
+///   vault finding (an `iss`/`aud` number or object goes unchecked);
+/// - present (`PARSED`) with no expected value: passes, except `aud` while
+///   `validate_aud` (`INVALID_AUDIENCE`);
+/// - present with an expected value: compared; a mismatch is
+///   `INVALID_SUBJECT` / `INVALID_ISSUER` / `INVALID_AUDIENCE`, in that
+///   order, and an empty expected set matches nothing. Which present values
+///   match (string equality after unescaping, set intersection) is the job of
+///   `in_set`, `intersects` and serde_json's `string_equals`, whose contracts
+///   do not state it; examples and the conformance corpus show it.
+/// For `exp` and `nbf` the outcome is `time_result` (see there).
+pub fn validate(data: &[u8], c: ClaimsView, v: Validation, iss: &[u8], aud: &[u8], sub: &[u8], now: u64) -> u8
+    ensures !required_ok(c, v) ==> result == jwt_alg::MISSING_REQUIRED_CLAIM
+    ensures required_ok(c, v) && time_result(c, v, now) != 0 ==> result == time_result(c, v, now)
+    ensures result == 0 ==> required_ok(c, v) && time_result(c, v, now) == 0
+    ensures result == 0 && v.validate_aud && c.aud_state == PARSED ==> v.has_aud
+    ensures result == 0 ==> (!v.require_exp || c.exp_state == PARSED) && (!v.require_nbf || c.nbf_state == PARSED)
+        && (!v.require_sub || c.sub_state == PARSED) && (!v.require_iss || c.iss_state == PARSED)
+        && (!v.require_aud || c.aud_state == PARSED)
+    ensures result == 0 && v.validate_exp ==> c.exp_state != FAILED
+    ensures result == 0 && v.validate_nbf ==> c.nbf_state != FAILED
+    ensures result == 0 && v.validate_exp && c.exp_state == PARSED
+        ==> c.exp >= v.reject_tokens_expiring_in_less_than
+            && c.exp - v.reject_tokens_expiring_in_less_than >= now -% v.leeway
+    ensures result == 0 && v.validate_nbf && c.nbf_state == PARSED ==> c.nbf <= now +% v.leeway
+    ensures result <= jwt_alg::INVALID_NBF_FORMAT
+    ensures required_ok(c, v) && time_result(c, v, now) == 0 ==> result == 0 || result == jwt_alg::INVALID_ISSUER
+        || result == jwt_alg::INVALID_AUDIENCE || result == jwt_alg::INVALID_SUBJECT
+    ensures result == jwt_alg::INVALID_SUBJECT ==> v.has_sub && c.sub_state == PARSED
+    ensures result == jwt_alg::INVALID_ISSUER ==> v.has_iss && c.iss_state == PARSED
+    ensures result == jwt_alg::INVALID_AUDIENCE ==> v.validate_aud && c.aud_state == PARSED
+    ensures required_ok(c, v) && time_result(c, v, now) == 0 && !(v.has_sub && c.sub_state == PARSED)
+        && !(v.has_iss && c.iss_state == PARSED) && !(v.validate_aud && c.aud_state == PARSED) ==> result == 0
+    ensures required_ok(c, v) && time_result(c, v, now) == 0 && !(v.has_sub && c.sub_state == PARSED)
+        && !(v.has_iss && c.iss_state == PARSED) && v.validate_aud && c.aud_state == PARSED && !v.has_aud
+        ==> result == jwt_alg::INVALID_AUDIENCE
+    ensures required_ok(c, v) && time_result(c, v, now) == 0 && !(v.has_sub && c.sub_state == PARSED)
+        && v.has_iss && c.iss_state == PARSED && iss.len() == 0 ==> result == jwt_alg::INVALID_ISSUER;
+
+example validate(
+    b"\"a\"",
+    ClaimsView {
+        exp_state: 2, exp: 100, nbf_state: 0, nbf: 0,
+        sub_state: 0, sub_start: 0, sub_end: 0,
+        iss_state: 2, iss_multiple: false, iss_start: 0, iss_end: 3,
+        aud_state: 0, aud_multiple: false, aud_start: 0, aud_end: 0,
+    },
+    Validation {
+        require_exp: true, require_nbf: false, require_sub: false, require_iss: true, require_aud: false,
+        leeway: 60, reject_tokens_expiring_in_less_than: 0, validate_exp: true, validate_nbf: false,
+        validate_aud: true, has_iss: true, has_aud: true, has_sub: false,
+    },
+    [97u8],
+    [120u8],
+    [],
+    150,
+) == 0;
+example validate(
+    b"\"b\"",
+    ClaimsView {
+        exp_state: 2, exp: 100, nbf_state: 0, nbf: 0,
+        sub_state: 0, sub_start: 0, sub_end: 0,
+        iss_state: 2, iss_multiple: false, iss_start: 0, iss_end: 3,
+        aud_state: 0, aud_multiple: false, aud_start: 0, aud_end: 0,
+    },
+    Validation {
+        require_exp: true, require_nbf: false, require_sub: false, require_iss: true, require_aud: false,
+        leeway: 60, reject_tokens_expiring_in_less_than: 0, validate_exp: true, validate_nbf: false,
+        validate_aud: true, has_iss: true, has_aud: true, has_sub: false,
+    },
+    [97u8],
+    [120u8],
+    [],
+    150,
+) == 6;
+example validate(
+    b"\"a\"",
+    ClaimsView {
+        exp_state: 2, exp: 100, nbf_state: 0, nbf: 0,
+        sub_state: 0, sub_start: 0, sub_end: 0,
+        iss_state: 2, iss_multiple: false, iss_start: 0, iss_end: 3,
+        aud_state: 0, aud_multiple: false, aud_start: 0, aud_end: 0,
+    },
+    Validation {
+        require_exp: true, require_nbf: false, require_sub: false, require_iss: true, require_aud: false,
+        leeway: 60, reject_tokens_expiring_in_less_than: 0, validate_exp: true, validate_nbf: false,
+        validate_aud: true, has_iss: true, has_aud: true, has_sub: false,
+    },
+    [97u8],
+    [120u8],
+    [],
+    1000,
+) != 0;
+
+// iss absent, an issuer expected, iss not required: passes.
+example validate(
+    b"",
+    ClaimsView {
+        exp_state: 2, exp: 1000, nbf_state: 0, nbf: 0,
+        sub_state: 0, sub_start: 0, sub_end: 0,
+        iss_state: 0, iss_multiple: false, iss_start: 0, iss_end: 0,
+        aud_state: 0, aud_multiple: false, aud_start: 0, aud_end: 0,
+    },
+    Validation {
+        require_exp: true, require_nbf: false, require_sub: false, require_iss: false, require_aud: false,
+        leeway: 60, reject_tokens_expiring_in_less_than: 0, validate_exp: true, validate_nbf: false,
+        validate_aud: false, has_iss: true, has_aud: false, has_sub: false,
+    },
+    [97u8],
+    [],
+    [],
+    150,
+) == 0;
+// iss a number (FAILED), an issuer expected, not required: passes (the vault finding).
+example validate(
+    b"7",
+    ClaimsView {
+        exp_state: 2, exp: 1000, nbf_state: 0, nbf: 0,
+        sub_state: 0, sub_start: 0, sub_end: 0,
+        iss_state: 1, iss_multiple: false, iss_start: 0, iss_end: 1,
+        aud_state: 0, aud_multiple: false, aud_start: 0, aud_end: 0,
+    },
+    Validation {
+        require_exp: true, require_nbf: false, require_sub: false, require_iss: false, require_aud: false,
+        leeway: 60, reject_tokens_expiring_in_less_than: 0, validate_exp: true, validate_nbf: false,
+        validate_aud: false, has_iss: true, has_aud: false, has_sub: false,
+    },
+    [97u8],
+    [],
+    [],
+    150,
+) == 0;
+// iss a number, iss required: MISSING_REQUIRED_CLAIM.
+example validate(
+    b"7",
+    ClaimsView {
+        exp_state: 2, exp: 1000, nbf_state: 0, nbf: 0,
+        sub_state: 0, sub_start: 0, sub_end: 0,
+        iss_state: 1, iss_multiple: false, iss_start: 0, iss_end: 1,
+        aud_state: 0, aud_multiple: false, aud_start: 0, aud_end: 0,
+    },
+    Validation {
+        require_exp: true, require_nbf: false, require_sub: false, require_iss: true, require_aud: false,
+        leeway: 60, reject_tokens_expiring_in_less_than: 0, validate_exp: true, validate_nbf: false,
+        validate_aud: false, has_iss: true, has_aud: false, has_sub: false,
+    },
+    [97u8],
+    [],
+    [],
+    150,
+) == 4;
+// aud present, no audience expected, validate_aud: INVALID_AUDIENCE.
+example validate(
+    b"\"a\"",
+    ClaimsView {
+        exp_state: 2, exp: 1000, nbf_state: 0, nbf: 0,
+        sub_state: 0, sub_start: 0, sub_end: 0,
+        iss_state: 0, iss_multiple: false, iss_start: 0, iss_end: 0,
+        aud_state: 2, aud_multiple: false, aud_start: 0, aud_end: 3,
+    },
+    Validation {
+        require_exp: true, require_nbf: false, require_sub: false, require_iss: false, require_aud: false,
+        leeway: 60, reject_tokens_expiring_in_less_than: 0, validate_exp: true, validate_nbf: false,
+        validate_aud: true, has_iss: false, has_aud: false, has_sub: false,
+    },
+    [],
+    [],
+    [],
+    150,
+) == 7;
+// aud an array sharing a name with the expected set: passes.
+example validate(
+    b"[\"x\",\"a\"]",
+    ClaimsView {
+        exp_state: 2, exp: 1000, nbf_state: 0, nbf: 0,
+        sub_state: 0, sub_start: 0, sub_end: 0,
+        iss_state: 0, iss_multiple: false, iss_start: 0, iss_end: 0,
+        aud_state: 2, aud_multiple: true, aud_start: 0, aud_end: 9,
+    },
+    Validation {
+        require_exp: true, require_nbf: false, require_sub: false, require_iss: false, require_aud: false,
+        leeway: 60, reject_tokens_expiring_in_less_than: 0, validate_exp: true, validate_nbf: false,
+        validate_aud: true, has_iss: false, has_aud: true, has_sub: false,
+    },
+    [],
+    [97u8],
+    [],
+    150,
+) == 0;
+// aud absent, an audience expected, aud not required: passes.
+example validate(
+    b"",
+    ClaimsView {
+        exp_state: 2, exp: 1000, nbf_state: 0, nbf: 0,
+        sub_state: 0, sub_start: 0, sub_end: 0,
+        iss_state: 0, iss_multiple: false, iss_start: 0, iss_end: 0,
+        aud_state: 0, aud_multiple: false, aud_start: 0, aud_end: 0,
+    },
+    Validation {
+        require_exp: true, require_nbf: false, require_sub: false, require_iss: false, require_aud: false,
+        leeway: 60, reject_tokens_expiring_in_less_than: 0, validate_exp: true, validate_nbf: false,
+        validate_aud: true, has_iss: false, has_aud: true, has_sub: false,
+    },
+    [],
+    [97u8],
+    [],
+    150,
+) == 0;
+// sub present and different from the expected subject: INVALID_SUBJECT.
+example validate(
+    b"\"a\"",
+    ClaimsView {
+        exp_state: 2, exp: 1000, nbf_state: 0, nbf: 0,
+        sub_state: 2, sub_start: 0, sub_end: 3,
+        iss_state: 0, iss_multiple: false, iss_start: 0, iss_end: 0,
+        aud_state: 0, aud_multiple: false, aud_start: 0, aud_end: 0,
+    },
+    Validation {
+        require_exp: true, require_nbf: false, require_sub: false, require_iss: false, require_aud: false,
+        leeway: 60, reject_tokens_expiring_in_less_than: 0, validate_exp: true, validate_nbf: false,
+        validate_aud: false, has_iss: false, has_aud: false, has_sub: true,
+    },
+    [],
+    [],
+    [98u8],
+    150,
+) == 8;
+// sub present and equal to the expected subject: passes.
+example validate(
+    b"\"a\"",
+    ClaimsView {
+        exp_state: 2, exp: 1000, nbf_state: 0, nbf: 0,
+        sub_state: 2, sub_start: 0, sub_end: 3,
+        iss_state: 0, iss_multiple: false, iss_start: 0, iss_end: 0,
+        aud_state: 0, aud_multiple: false, aud_start: 0, aud_end: 0,
+    },
+    Validation {
+        require_exp: true, require_nbf: false, require_sub: false, require_iss: false, require_aud: false,
+        leeway: 60, reject_tokens_expiring_in_less_than: 0, validate_exp: true, validate_nbf: false,
+        validate_aud: false, has_iss: false, has_aud: false, has_sub: true,
+    },
+    [],
+    [],
+    [97u8],
+    150,
+) == 0;
+example validate(
+    b"7",
+    ClaimsView {
+        exp_state: 2, exp: 1000, nbf_state: 0, nbf: 0,
+        sub_state: 0, sub_start: 0, sub_end: 0,
+        iss_state: 1, iss_multiple: false, iss_start: 0, iss_end: 1,
+        aud_state: 0, aud_multiple: false, aud_start: 0, aud_end: 0,
+    },
+    Validation {
+        require_exp: true, require_nbf: false, require_sub: false, require_iss: false, require_aud: false,
+        leeway: 60, reject_tokens_expiring_in_less_than: 0, validate_exp: true, validate_nbf: false,
+        validate_aud: false, has_iss: true, has_aud: false, has_sub: false,
+    },
+    [97u8],
+    [],
+    [],
+    150,
+) != 6;
+
+/// `claims_view` of the decoded claims `data` (the whole slice, parsed with
+/// serde_json's depth limit) followed by `validate`: `OK`, `JSON` when the
+/// claims do not deserialize as `ClaimsForValidation`, or the failing kind.
+pub fn check_claims(data: &[u8], v: Validation, iss: &[u8], aud: &[u8], sub: &[u8], now: u64) -> u8
+    ensures result != jwt_alg::OK ==> result <= jwt_alg::JSON;
+
+example check_claims(b"{\"exp\":100}", Validation {
+    require_exp: true, require_nbf: false, require_sub: false, require_iss: false, require_aud: false,
+    leeway: 60, reject_tokens_expiring_in_less_than: 0, validate_exp: true, validate_nbf: false,
+    validate_aud: true, has_iss: false, has_aud: false, has_sub: false,
+}, [], [], [], 100) == 0;
+example check_claims(b"{\"exp\":100}", Validation {
+    require_exp: true, require_nbf: false, require_sub: false, require_iss: false, require_aud: false,
+    leeway: 60, reject_tokens_expiring_in_less_than: 0, validate_exp: true, validate_nbf: false,
+    validate_aud: true, has_iss: false, has_aud: false, has_sub: false,
+}, [], [], [], 161) == 5;
+example check_claims(b"{\"exp\":[1]}", Validation {
+    require_exp: true, require_nbf: false, require_sub: false, require_iss: false, require_aud: false,
+    leeway: 60, reject_tokens_expiring_in_less_than: 0, validate_exp: true, validate_nbf: false,
+    validate_aud: true, has_iss: false, has_aud: false, has_sub: false,
+}, [], [], [], 100) == 15;
+example check_claims(b"{\"exp\":100}", Validation {
+    require_exp: true, require_nbf: false, require_sub: false, require_iss: false, require_aud: false,
+    leeway: 60, reject_tokens_expiring_in_less_than: 0, validate_exp: true, validate_nbf: false,
+    validate_aud: true, has_iss: false, has_aud: false, has_sub: false,
+}, [], [], [], 100) != 16;

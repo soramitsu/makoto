@@ -1,0 +1,124 @@
+// Single flight with fresh results: many callers await one computation's
+// byte result, and every caller's result comes from a computation that
+// started after the caller arrived (the `FreshFlight` rule of
+// niue-core's staging fee cache).
+//
+// `join` makes the caller either the leader of a new batch or a follower.
+// The leader runs the computation, may `seal` the batch once its admission
+// window is over, and must `finish` (or give up with `outcome`): `Turn` is
+// linear, so no path leaves followers waiting on a vanished leader. A
+// follower that arrives while a batch is admitting shares that batch; one
+// that arrives after the batch was sealed waits for the next batch, which it
+// may lead itself. Shared results are copies, at most `max_len` bytes.
+
+pub struct FlightState {
+    max_len: u64,
+    running: bool,
+    admitting: bool,
+    started: u64,
+    finished: u64,
+    ok: bool,
+    value: Vec<u8>,
+    status: i64,
+    sleepers: Vec<u64>,
+}
+
+pub struct Flight {
+    cell: Option<Shared<Mutex<FlightState>>>,
+}
+
+/// A computation's result: `ok` with `value`, or a failure `status`.
+pub struct Outcome {
+    pub ok: bool,
+    pub value: Vec<u8>,
+    pub status: i64,
+}
+
+pub struct TurnInner {
+    cell: Option<Shared<Mutex<FlightState>>>,
+    lead: bool,
+    got: Outcome,
+}
+
+/// A caller's part in a batch: the leader's duty, or a follower's result.
+#[linear]
+pub struct Turn {
+    inner: TurnInner,
+}
+
+/// The status followers receive when their leader gave up (`outcome`).
+pub const ABANDONED: i64 = -125;
+/// The status followers receive when the result was longer than `max_len`.
+pub const TOO_LARGE: i64 = -7;
+/// The status followers receive when the result could not be copied.
+pub const NO_COPY: i64 = -12;
+
+/// A flight sharing results of at most `max_len` bytes (at least one).
+pub fn flight(max_len: u64) -> Result<Flight, WaitError>
+    uses alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => ((e.kind == INVALID && max_len == 0) || e.kind == NO_MEMORY) && e.status == 0,
+    };
+
+example flight(0) admits Err(WaitError { kind: INVALID, status: 0 });
+example flight(0) forbids Err(WaitError { kind: TIMEOUT, status: 0 });
+
+impl Flight {
+    /// Another handle to the same flight; `None` for a detached handle.
+    pub fn clone(&self) -> Option<Flight>
+        ensures match self.cell { None => match result { Some(_) => false, None => true }, Some(_) => true };
+
+    /// Lead a new batch, or follow one and wait (until `deadline_ms`) for a
+    /// result fresh for this caller.
+    pub fn join(&self, deadline_ms: u64) -> Result<Turn, WaitError>
+        uses alloc, thread, time
+        ensures match result {
+            Ok(_) => true,
+            Err(e) => 1 <= e.kind && e.kind <= 5 && -4095 <= e.status && e.status <= 0,
+        }
+        ensures match self.cell {
+            None => match result { Ok(_) => false, Err(e) => e.kind == CLOSED },
+            Some(_) => true,
+        };
+}
+
+example Flight::clone(Flight { cell: None }) admits None;
+example Flight::clone(Flight { cell: None }) forbids Some(Flight { cell: None });
+example Flight::join(Flight { cell: None }, 5) admits Err(WaitError { kind: CLOSED, status: 0 });
+example Flight::join(Flight { cell: None }, 5) forbids Err(WaitError { kind: TIMEOUT, status: 0 });
+
+impl Turn {
+    /// Whether this caller leads the batch.
+    pub fn leads(&self) -> bool
+        ensures result == self.inner.lead;
+
+    /// Leader: close the batch's admission now (callers arriving later wait
+    /// for the next batch). Returns whether this call closed it.
+    pub fn seal(&self) -> bool
+        uses thread
+        ensures result ==> self.inner.lead;
+
+    /// Leader: publish `done` to the followers and return it. Follower:
+    /// return the batch's result (`done` is dropped).
+    pub fn finish(self, done: Outcome) -> Outcome
+        uses alloc, thread
+        ensures self.inner.lead ==> result.ok == done.ok && result.status == done.status
+        ensures !self.inner.lead ==> result.ok == self.inner.got.ok && result.status == self.inner.got.status;
+
+    /// Follower: the batch's result. Leader: give up, so the followers
+    /// receive `ABANDONED`, which is also returned.
+    pub fn outcome(self) -> Outcome
+        uses alloc, thread
+        ensures self.inner.lead ==> !result.ok && result.status == ABANDONED
+        ensures !self.inner.lead ==> result.ok == self.inner.got.ok && result.status == self.inner.got.status;
+}
+
+example Turn::leads(Turn { inner: TurnInner { cell: None, lead: false, got: Outcome { ok: true, value: [1], status: 0 } } }) admits false;
+example Turn::leads(Turn { inner: TurnInner { cell: None, lead: false, got: Outcome { ok: true, value: [1], status: 0 } } }) forbids true;
+example Turn::seal(Turn { inner: TurnInner { cell: None, lead: false, got: Outcome { ok: true, value: [1], status: 0 } } }) admits false;
+example Turn::seal(Turn { inner: TurnInner { cell: None, lead: false, got: Outcome { ok: true, value: [1], status: 0 } } }) forbids true;
+example Turn::finish(Turn { inner: TurnInner { cell: None, lead: false, got: Outcome { ok: true, value: [1], status: 0 } } }, Outcome { ok: false, value: [], status: -5 }) admits Outcome { ok: true, value: [1], status: 0 };
+example Turn::finish(Turn { inner: TurnInner { cell: None, lead: false, got: Outcome { ok: true, value: [1], status: 0 } } }, Outcome { ok: false, value: [], status: -5 }) forbids Outcome { ok: false, value: [], status: -5 };
+example Turn::outcome(Turn { inner: TurnInner { cell: None, lead: true, got: Outcome { ok: false, value: [], status: 0 } } }) admits Outcome { ok: false, value: [], status: ABANDONED };
+example Turn::outcome(Turn { inner: TurnInner { cell: None, lead: true, got: Outcome { ok: false, value: [], status: 0 } } }) forbids Outcome { ok: true, value: [], status: 0 };

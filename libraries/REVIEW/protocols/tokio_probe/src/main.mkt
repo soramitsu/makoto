@@ -1,0 +1,333 @@
+// Review probe for libraries/tokio (socket over host_net.c): descriptor
+// accounting on failure paths and deadline adherence.
+//
+//   probe connects N PORT     N failed connects to 127.0.0.1:PORT (closed port)
+//   probe accepts N           N accepts on a listener with an expired deadline
+//   probe tlsfail N PORT      N connects to PORT + tls_client that fails
+//   probe timing KIND PORT MS one call with a deadline MS ahead; prints elapsed
+//                             KIND: connect read readexact write tls
+//
+// Loop modes print "ready", sleep 3 s, run the loop, print "done ...", sleep
+// 5 s and exit, so a driver can count the process's descriptors (lsof) at
+// "ready" and at "done".
+
+const NEVER: u64 = 18446744073709551615;
+
+fn arg_bytes(i: usize) -> Vec<u8>
+    uses env, alloc
+{
+    let mut buf: [u8; 256] = [0u8; 256];
+    let n: i64 = os_arg(i, &mut buf);
+    let mut v: Vec<u8> = vec_new();
+    if n < 1 || n > 256 {
+        return v;
+    }
+    let len: usize = n as usize;
+    let ok: bool = vec_try_reserve(&mut v, len);
+    if !ok {
+        return v;
+    }
+    vec_extend_from_slice(&mut v, &buf[0..len]);
+    v
+}
+
+fn arg_number(i: usize) -> u64
+    uses env
+{
+    let mut digits: [u8; 12] = [0u8; 12];
+    let n: i64 = os_arg(i, &mut digits);
+    if n < 1 || n > 9 {
+        return 0;
+    }
+    let len: usize = n as usize;
+    let mut v: u64 = 0;
+    let mut k: usize = 0;
+    while k < len
+        invariant k <= len && len <= 9 && v < 1000000000
+        decreases len - k
+    {
+        let c: u8 = digits[k];
+        if c < 48 || c > 57 {
+            return 0;
+        }
+        if v >= 100000000 {
+            return 0;
+        }
+        v = v * 10 + ((c - 48) as u64);
+        k = k + 1;
+    }
+    v
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let n: usize = a.len();
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n == a.len() && n == b.len()
+        decreases n - i
+    {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn pause(ms: u64)
+    uses io, time
+{
+    let mut clock: deadline::Clock = deadline::clock();
+    let d: u64 = clock.after(ms);
+    let r: Result<(), i64> = deadline::sleep_until(d);
+}
+
+fn port_arg(i: usize) -> u16
+    uses env
+{
+    let p: u64 = arg_number(i);
+    if p <= 65535 { p as u16 } else { 0 }
+}
+
+fn connects(n: u64, port: u16) -> u8
+    uses io, net, time
+{
+    let mut clock: deadline::Clock = deadline::clock();
+    let mut failed: u64 = 0;
+    let mut opened: u64 = 0;
+    let mut i: u64 = 0;
+    while i < n
+        invariant i <= n && failed <= i && opened <= i
+        decreases n - i
+    {
+        let d: u64 = clock.after(2000);
+        let r: Result<socket::TcpStream, socket::NetError> = socket::connect(b"127.0.0.1", port, d);
+        match r {
+            Ok(s) => {
+                let c: i64 = s.close();
+                opened = opened + 1;
+            }
+            Err(e) => {
+                failed = failed + 1;
+            }
+        }
+        i = i + 1;
+    }
+    print_str("done connects failed ");
+    print_uint(failed);
+    print_str(" opened ");
+    print_uint(opened);
+    println();
+    0
+}
+
+fn accepts(n: u64) -> u8
+    uses io, net, time
+{
+    let opened: Result<socket::TcpListener, socket::NetError> = socket::listen(b"127.0.0.1", 0, 16);
+    let l: socket::TcpListener = match opened {
+        Ok(l) => l,
+        Err(e) => {
+            print_str("listen failed");
+            println();
+            return 1;
+        }
+    };
+    let mut clock: deadline::Clock = deadline::clock();
+    let mut timeouts: u64 = 0;
+    let mut other: u64 = 0;
+    let mut i: u64 = 0;
+    while i < n
+        invariant i <= n && timeouts <= i && other <= i
+        decreases n - i
+    {
+        let d: u64 = clock.now();
+        let r: Result<socket::TcpStream, socket::NetError> = l.accept(d);
+        match r {
+            Ok(s) => {
+                let c: i64 = s.close();
+                other = other + 1;
+            }
+            Err(e) => {
+                if e.kind == socket::TIMEOUT {
+                    timeouts = timeouts + 1;
+                } else {
+                    other = other + 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    print_str("done accepts timeouts ");
+    print_uint(timeouts);
+    print_str(" other ");
+    print_uint(other);
+    println();
+    let c: i64 = l.close();
+    0
+}
+
+fn tlsfail(n: u64, port: u16) -> u8
+    uses io, net, time, alloc
+{
+    let mut clock: deadline::Clock = deadline::clock();
+    let none: Vec<u8> = vec_new();
+    let mut failed: u64 = 0;
+    let mut ok: u64 = 0;
+    let mut i: u64 = 0;
+    while i < n
+        invariant i <= n && failed <= i && ok <= i
+        decreases n - i
+    {
+        let d: u64 = clock.after(5000);
+        let r: Result<socket::TcpStream, socket::NetError> = socket::connect(b"127.0.0.1", port, d);
+        match r {
+            Ok(s) => {
+                let up: Result<socket::TlsStream, socket::NetError> = s.tls_client(b"localhost", &none, &none, &none, &none, false, d);
+                match up {
+                    Ok(t) => {
+                        let c: i64 = t.close();
+                        ok = ok + 1;
+                    }
+                    Err(e) => {
+                        failed = failed + 1;
+                    }
+                }
+            }
+            Err(e) => {
+                failed = failed + 1;
+            }
+        }
+        i = i + 1;
+    }
+    print_str("done tlsfail failed ");
+    print_uint(failed);
+    print_str(" ok ");
+    print_uint(ok);
+    println();
+    0
+}
+
+fn report(what: &[u8], start: u64, end: u64, kind: u64)
+    uses io
+{
+    print_bytes(&what);
+    print_str(" elapsed_ms ");
+    if end >= start {
+        print_uint(end - start);
+    } else {
+        print_uint(0);
+    }
+    print_str(" kind ");
+    print_uint(kind);
+    println();
+}
+
+fn timing(kind: &[u8], port: u16, ms: u64) -> u8
+    uses io, net, time, alloc
+{
+    let mut clock: deadline::Clock = deadline::clock();
+    let start: u64 = clock.now();
+    let d: u64 = clock.after(ms);
+    let r: Result<socket::TcpStream, socket::NetError> = socket::connect(b"127.0.0.1", port, d);
+    let s: socket::TcpStream = match r {
+        Ok(s) => s,
+        Err(e) => {
+            let end: u64 = clock.now();
+            report(b"connect", start, end, e.kind as u64);
+            return 0;
+        }
+    };
+    if same(&kind, b"connect") {
+        let end: u64 = clock.now();
+        report(b"connect-ok", start, end, 0);
+        let c: i64 = s.close();
+        return 0;
+    }
+    if same(&kind, b"tls") {
+        let none: Vec<u8> = vec_new();
+        let up: Result<socket::TlsStream, socket::NetError> = s.tls_client(b"localhost", &none, &none, &none, &none, false, d);
+        let end: u64 = clock.now();
+        match up {
+            Ok(t) => {
+                report(b"tls-ok", start, end, 0);
+                let c: i64 = t.close();
+            }
+            Err(e) => {
+                report(b"tls", start, end, e.kind as u64);
+            }
+        }
+        return 0;
+    }
+    let mut buf: [u8; 4096] = [0u8; 4096];
+    if same(&kind, b"read") {
+        let got: Result<usize, socket::NetError> = s.read(&mut buf, d);
+        let end: u64 = clock.now();
+        match got {
+            Ok(n) => report(b"read-ok", start, end, 0),
+            Err(e) => report(b"read", start, end, e.kind as u64),
+        }
+        let c: i64 = s.close();
+        return 0;
+    }
+    if same(&kind, b"readexact") {
+        let got: Result<usize, socket::NetError> = s.read_exact(&mut buf, d);
+        let end: u64 = clock.now();
+        match got {
+            Ok(n) => report(b"readexact-ok", start, end, 0),
+            Err(e) => report(b"readexact", start, end, e.kind as u64),
+        }
+        let c: i64 = s.close();
+        return 0;
+    }
+    // write: 16 MiB to a peer that never reads.
+    let mut big: Vec<u8> = vec_new();
+    let room: bool = vec_try_reserve(&mut big, 16777216);
+    if room {
+        let mut k: u64 = 0;
+        while k < 4096
+            invariant k <= 4096
+            decreases 4096 - k
+        {
+            if big.len() <= 16777216 - 4096 && big.len() + 4096 <= vec_capacity(&big) {
+                vec_extend_from_slice(&mut big, &buf);
+            }
+            k = k + 1;
+        }
+    }
+    let wrote: Result<usize, socket::NetError> = s.write_all(&big, d);
+    let end: u64 = clock.now();
+    match wrote {
+        Ok(n) => report(b"write-ok", start, end, 0),
+        Err(e) => report(b"write", start, end, e.kind as u64),
+    }
+    let c: i64 = s.close();
+    0
+}
+
+partial fn main() -> u8
+    uses io, env, alloc, net, time, thread
+{
+    let mode: Vec<u8> = arg_bytes(1);
+    if same(&mode, b"timing") {
+        let kind: Vec<u8> = arg_bytes(2);
+        return timing(&kind, port_arg(3), arg_number(4));
+    }
+    let n: u64 = arg_number(2);
+    print_str("ready");
+    println();
+    pause(3000);
+    let mut code: u8 = 2;
+    if same(&mode, b"connects") {
+        code = connects(n, port_arg(3));
+    } else if same(&mode, b"accepts") {
+        code = accepts(n);
+    } else if same(&mode, b"tlsfail") {
+        code = tlsfail(n, port_arg(3));
+    }
+    pause(5000);
+    code
+}

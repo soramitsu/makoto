@@ -48,6 +48,7 @@ fn record(i: Intrinsic, name: &str, sig: IntrinsicSig) -> Func {
         public: true,
         test: false,
         inline_always: false,
+        clear_registers: false,
         contract_cases: Vec::new(),
         params,
         ret: sig.ret,

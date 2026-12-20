@@ -1,0 +1,97 @@
+// Request-target utilities: path and query split, percent-decoding, query parameter
+// lookup and path matching with `{param}` captures for a router. All work on the raw
+// bytes of the target span; nothing is decoded implicitly.
+
+use h1_bytes::HEX;
+use h1_bytes::TARGET_BYTE;
+
+/// A `%` not followed by two hex digits (400).
+pub const E_PCT: i64 = -40;
+/// `%2F` in a context that refuses an encoded slash (400).
+pub const E_PCT_SLASH: i64 = -41;
+/// A decoded NUL or other control byte in a context that refuses it (400).
+pub const E_PCT_CTL: i64 = -42;
+/// The output buffer is too small.
+pub const E_OUT: i64 = -43;
+
+/// Target forms of RFC 9112 §3.2.
+pub const FORM_ORIGIN: i64 = 1;
+pub const FORM_ABSOLUTE: i64 = 2;
+pub const FORM_AUTHORITY: i64 = 3;
+pub const FORM_ASTERISK: i64 = 4;
+
+/// The offset of the first `?` in `data[s..e)`, or `e`: the path is `data[s..result)` and
+/// the query, when `result < e`, is `data[result+1..e)`. Out-of-range spans give `s`.
+pub fn path_end(data: &[u8], s: usize, e: usize) -> usize
+    ensures s <= result
+    ensures s <= e && e <= data.len() ==> result <= e && (result == e || data[result] == 63);
+
+example path_end([47, 63, 97], 0, 3) == 1;
+example path_end([47, 97], 0, 2) == 2;
+example path_end([47, 63, 97], 0, 3) != 2;
+
+/// The form of the request-target `data[s..e)`: `*` alone is asterisk-form, a leading
+/// `/` origin-form, `scheme "://"` absolute-form, and anything else of target bytes
+/// without `/`, `?` or `@` authority-form. -1 for an empty target.
+pub fn target_form(data: &[u8], s: usize, e: usize) -> i64
+    ensures result == -1 || (FORM_ORIGIN <= result && result <= FORM_ASTERISK)
+    ensures result == FORM_ORIGIN ==> s < e && e <= data.len() && data[s] == 47;
+
+example target_form([47, 97], 0, 2) == FORM_ORIGIN;
+example target_form([42], 0, 1) == FORM_ASTERISK;
+example target_form([97, 47], 0, 2) != FORM_ORIGIN;
+
+/// Percent-decode `data[s..e)` into `out`, returning the decoded length. `plus_space`
+/// turns `+` into SP (form encoding); `allow_slash` admits `%2F`; `allow_ctl` admits
+/// decoded bytes below 0x20 and 0x7F. Errors: `E_PCT`, `E_PCT_SLASH`, `E_PCT_CTL`,
+/// `E_OUT` (`out` shorter than the decoded bytes), -15 for an out-of-range span.
+/// Bytes of `out` past the result are unchanged.
+pub fn pct_decode(
+    data: &[u8],
+    s: usize,
+    e: usize,
+    out: &mut [u8],
+    plus_space: bool,
+    allow_slash: bool,
+    allow_ctl: bool,
+) -> i64
+    ensures out.len() == old(out).len()
+    ensures result >= -43
+    ensures result >= 0 ==> result <= out.len() && s <= e && result <= e - s
+    ensures result >= 0 ==> forall |k in result..out.len()| out[k] == old(out)[k];
+
+example pct_decode([37, 52, 49, 43], 0, 4, [0, 0, 0] => [65, 32, 0], true, false, false) == 2;
+example pct_decode([37, 52], 0, 2, [0, 0, 0] => [0, 0, 0], true, false, false) == E_PCT;
+example pct_decode([37, 52, 49, 43], 0, 4, [0, 0, 0] => [65, 32, 0], true, false, false) != 4;
+
+/// Look up the query parameter whose name, form-decoded, is exactly `name` in the query
+/// `data[s..e)` (pairs separated by `&`, name and value by the first `=`; empty pairs are
+/// skipped). Returns the number of pairs with that name (saturating at 2^32 - 1), writing the raw (still encoded)
+/// value span of the first one to `out[0..2)`; a pair without `=` has an empty value.
+/// `E_PCT` for a malformed escape in a name, -15 for bad arguments.
+pub fn query_param(data: &[u8], s: usize, e: usize, name: &[u8], out: &mut [usize]) -> i64
+    ensures out.len() == old(out).len()
+    ensures result >= -43
+    ensures result >= 1 ==> out.len() >= 2 && s <= out[0] && out[0] <= out[1] && out[1] <= e
+        && e <= data.len();
+
+example query_param([97, 61, 49], 0, 3, [97], [0, 0] => [2, 3]) == 1;
+example query_param([97, 61, 49], 0, 3, [98], [0, 0] => [0, 0]) == 0;
+example query_param([97, 61, 49], 0, 3, [97], [0, 0] => [3, 2]) != 1;
+
+/// Match the raw path `data[s..e)` against `pattern`, whose `{name}` parts each match
+/// one non-empty run of bytes up to the next `/`; every other pattern byte matches
+/// itself. A name is the bytes up to the next `}` and must not be empty; a `{name}` must
+/// be followed by `/` or the end of the pattern. Returns the number of captures, writing
+/// `[start, end)` of capture `k` to `caps[2k..2k+2)`; -1 when the path does not match,
+/// -2 when a capture does not fit in `caps`, -15 for a span outside `data` or a
+/// malformed `{` part. The pattern is checked as far as matching gets: a malformed part
+/// after the first mismatch is not reported (patterns are constants; test them once).
+pub fn route_match(pattern: &[u8], data: &[u8], s: usize, e: usize, caps: &mut [usize]) -> i64
+    ensures caps.len() == old(caps).len()
+    ensures result >= -15
+    ensures result >= 0 ==> 2 * result <= caps.len() && s <= e && e <= data.len();
+
+example route_match([47, 123, 120, 125], [47, 97], 0, 2, [0, 0] => [1, 2]) == 1;
+example route_match([47, 98], [47, 97], 0, 2, [0, 0] => [0, 0]) == -1;
+example route_match([47, 123, 120, 125], [47, 97], 0, 2, [0, 0] => [1, 2]) != 2;
