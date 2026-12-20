@@ -47,6 +47,7 @@ cargo build --release --locked --offline -p kamotsu
 python3 -B formal/lean/tests/check_tokens.py
 python3 -B formal/lean/audit/S1/check.py --release --kamotsu target/release/kamotsu
 python3 -B formal/lean/audit/S1/check.py --release --controls --kamotsu target/release/kamotsu
+cargo test --release --locked --offline -p kamotsu --lib joined_lengths_after_repeated_slice_and_box_calls
 cargo test --release --locked --offline -p ukehi
 cargo test --release --locked --offline -p kamotsu --test native_proofs
 cargo test --release --locked --offline -p kamotsu --test native_proofs -- --ignored
@@ -234,6 +235,16 @@ proves the three results and empty box and option slots for every
 allocation schedule, including failures between successes. An independent
 [schedule](../formal/lean/audit/S1/ChainSchedule.lean) consumes one
 oracle entry per attempt in execution order.
+
+A separate [four-call regression](../crates/kamotsu/src/native_proof/replay_tests/linear4.rs)
+exercises native proof search on the first and third output lengths.
+The earlier search exhausted its branch budget on both. The
+[producer](../crates/kamotsu/src/native_proof/derivation/length_joins.rs)
+selects the disjunction for the returned array, then tries option
+constructors in a fixed order. Both certificates replay with the existing
+tree and bounds rules. Removing a leaf or rebinding a certificate to a
+false length fails verification. This test is separate from the Lean
+fixture counts.
 
 The [boxed word cases](../formal/lean/audit/S1/linear_cases.py) cover
 7/7 obligations across an early return, a loop that swaps two boxes

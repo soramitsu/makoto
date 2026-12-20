@@ -164,6 +164,10 @@ The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
    establishes the three output arrays and emptiness of the option and
    box slots. It assumes the modeled heap operation and leaves physical
    allocation and reclamation open.
+   The [length search](../crates/kamotsu/src/native_proof/derivation/length_joins.rs)
+   proposes an existing premise split followed by option constructor
+   splits. The native tree checker regenerates both children at each
+   split and checks all leaves. The search has no role in verification.
    [LinearRelease](../formal/lean/audit/S1/LinearRelease.lean) derives
    payload correctness and ownership safety from two projections of
    each private by-value procedure. The ownership proof permits arbitrary
