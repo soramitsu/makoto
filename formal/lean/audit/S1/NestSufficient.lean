@@ -10,9 +10,9 @@ open Forest (Lengths array_size_bound)
 variable {q : Shape} {s : Scope} {ρ : Env} {a : Load} {ds : List Layer}
   {u site t : Nat} {vs : Cross.Vars} {hs : Cross.Facts} {b : Bool}
 
-theorem Load.valid_rows (small : ∀ n ∈ q.sizes, n ≤ 65535) (root : a.root < q.sizes.length)
-    (pre : ∀ τ, Holds τ hs → Lengths τ q.sizes s.root ∧
-      ∃ k v, Grid.Point τ s.last s.sum k v ∧ a.Fits q.sizes k v) :
+theorem Load.valid_rows {ns : List Nat} (small : ∀ n ∈ ns, n ≤ 65535) (root : a.root < ns.length)
+    (pre : ∀ τ, Holds τ hs → Lengths τ ns s.root ∧
+      ∃ k v, Grid.Point τ s.last s.sum k v ∧ a.Fits ns k v) :
     Valid (a.rows s u site t vs hs) := by
   simp only [rows,valid_cons,valid_nil,and_true]
   constructor
@@ -46,7 +46,7 @@ theorem Prepared.more (bound : q.Bounded) (pre : Prepared q s []) : Valid (s.mor
   | some e =>
     rw [Shape.ExtraOK,h] at ok
     refine ArrayCall.valid_append.mpr
-      ⟨Load.valid_rows (q := q) tiny ok.1.1 ?_,Load.valid_rows (q := q) tiny ok.2.1.1 ?_⟩
+      ⟨Load.valid_rows tiny ok.1.1 ?_,Load.valid_rows tiny ok.2.1.1 ?_⟩
     · intro τ hyps
       obtain ⟨_,len,k,v,pt,fit⟩ := pre τ (first_prefix (holds_append.mp hyps).1)
       rw [Shape.Accept] at fit
@@ -64,8 +64,8 @@ theorem Prepared.leaf (bound : q.Bounded) (pre : Prepared q s []) : Valid (s.lea
   have extra := pre.more bound
   obtain ⟨tiny,_,_,_,_,left,right,_,yes,no,_⟩ := bound
   refine ArrayCall.valid_append.mpr ⟨ArrayCall.valid_append.mpr
-    ⟨ArrayCall.valid_append.mpr ⟨Load.valid_rows (q := q) tiny left.1 ?_,
-      Load.valid_rows (q := q) tiny right.1 ?_⟩,extra⟩,
+    ⟨ArrayCall.valid_append.mpr ⟨Load.valid_rows tiny left.1 ?_,
+      Load.valid_rows tiny right.1 ?_⟩,extra⟩,
     ArrayCall.valid_append.mpr
     ⟨Grid.Call.rows_valid tiny yes ?_,Grid.Call.rows_valid tiny no ?_⟩⟩
   · intro τ h

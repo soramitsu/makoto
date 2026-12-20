@@ -38,7 +38,8 @@ and [acceptance checklist](../examples/0.2/DEFINITION-OF-DONE.md) describe the s
 [repeated mixed call theorem](../formal/lean/audit/S1/ChainRelease.lean),
 [nested mixed call theorem](../formal/lean/audit/S1/ForestRelease.lean),
 [nested countdown theorem](../formal/lean/audit/S1/GridRelease.lean),
-[running sum and short-circuit theorem](../formal/lean/audit/S1/NestRelease.lean) and
+[running sum and short-circuit theorem](../formal/lean/audit/S1/NestRelease.lean),
+[weighted countdown and Boolean tree theorem](../formal/lean/audit/S1/WeightedRelease.lean) and
 [boxed ownership theorem](../formal/lean/audit/S1/LinearRelease.lean).
 Use the pinned Lean toolchain and Linux release tools in a frozen checkout
 with a separate Cargo target directory.
@@ -58,9 +59,9 @@ target/release/kamotsu --package libraries/norito proof-coverage
 ```
 
 Kernel replay passed with and without controls. The audit checked the
-transitive assumptions of 1,934 distinct conclusions normally and 2,265 with
-controls. Across 87 fixtures, 89 source variants passed independent release
-verification and identical locked rebuilds. The release build refused 163 invalid variants
+transitive assumptions of 2,066 distinct conclusions normally and 2,415 with
+controls. Across 92 fixtures, 94 source variants passed independent release
+verification and identical locked rebuilds. The release build refused 172 invalid variants
 at the expected obligations. The original fixture has 5,049 canonical
 Core bytes with identity
 `sha256:4d6ebcd353fb0f3bfb7a80681ac671fe9f5d79df6ae41d642330f8ae9404ecbc`.
@@ -293,6 +294,25 @@ proves completion, byte provenance and cleanup for every allocation
 schedule. The number of attempts equals the product of the selected
 seed values.
 
+The [weighted cases](../formal/lean/audit/S1/weighted_inputs.py) cover
+274/274 obligations across five programs with 56, 60, 58, 48 and 52 goals.
+Nine source edits each reopen one obligation. Three isolate multiplication,
+bias and final addition overflow before an empty inner loop. Two make
+an invalid read reachable by changing one operand in a repeated comparison.
+
+[WeightedRelease](../formal/lean/audit/S1/WeightedRelease.lean) relates
+the decoded countdowns and ordered rows to the sum of biased, weighted
+counters and the selected call. The guards support any tree of `!`,
+`&&` and `||` over strict byte comparisons within the Core reader limits.
+[WeightedProbe](../formal/lean/audit/S1/WeightedProbe.lean) uses the same
+current byte for every occurrence of a cell in one guard.
+[WeightedRun](../formal/lean/audit/S1/WeightedRun.lean) follows changes
+between iterations and proves provenance and cleanup for each allocation
+schedule. The [finite check](../formal/lean/audit/S1/WeightedInterval.lean)
+preserves the dependence between a counter and its weighted contribution.
+It can leave safe programs open when deciding that a path is impossible
+requires more than the [recorded comparisons](../formal/lean/audit/S1/WeightedPaths.lean).
+
 A separate [four-call regression](../crates/kamotsu/src/native_proof/replay_tests/linear4.rs)
 exercises native proof search on the first and third output lengths.
 The earlier search exhausted its branch budget on both. The
@@ -326,8 +346,8 @@ library replayed 2,804/2,804. The ignored tests require the historical
 Git objects in the three library repositories.
 
 **First open proof families.** Extend mixed calls beyond three distinct
-roots per site. Cover sums with other coefficients, repeated guard roots,
-general Boolean trees and calls interleaved with loops at different
+roots per site. Cover runtime and signed coefficients, predicates beyond
+strict byte comparisons and calls interleaved with loops at different
 depths. Cover same-root disjoint loans with other roots, nested places,
 additional helper bodies, arbitrary argument orders and multiple moved
 owners per call.

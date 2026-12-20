@@ -13,7 +13,7 @@ import projection_terms
 
 
 OPS = {"le": " ≤ ", "lt": " < ", "gt": " > ", "eq": " = ",
-       "and": " ∧ ", "imp": " → ", "or": " ∨ ", "sub": " - ", "add": " + "}
+       "and": " ∧ ", "imp": " → ", "or": " ∨ ", "sub": " - ", "add": " + ", "mul": " * "}
 
 
 def cat(*parts):
@@ -42,6 +42,8 @@ def fragment(t, names, atom=False):
             result = cat(name + " ", child(args[0]), *rest)
         case ["decide", [op, a, b]]:
             result = cat("decide (", child(a), OPS[op], child(b), ")")
+        case ["bnot", a]:
+            result = cat("!", child(a))
         case [op, a, b] if op in OPS:
             result = cat(child(a), OPS[op], child(b))
         case _:

@@ -31,6 +31,8 @@ inductive E : Kind → Type where
   | flag (b : Bool) : E .flag
   | flagLt (x y : E .int) : E .flag
   | flagGt (x y : E .int) : E .flag
+  | bnot (x : E .flag) : E .flag
+  | mul (x y : E .int) : E .int
   | bound : E .int
   | add (x y : E .int) : E .int
   | sub (x y : E .int) : E .int
@@ -79,6 +81,8 @@ def E.eval (ρ : Env) (w : Int) : {k : Kind} → E k → k.denote
   | _,.flag b => b
   | _,.flagLt a b => decide ((a.eval ρ w : Int) < b.eval ρ w)
   | _,.flagGt a b => decide ((a.eval ρ w : Int) > b.eval ρ w)
+  | _,.bnot x => !(x.eval ρ w : Bool)
+  | _,.mul a b => (a.eval ρ w : Int) * b.eval ρ w
   | _,.bound => w
   | _,.add a b => (a.eval ρ w : Int) + b.eval ρ w
   | _,.sub a b => (a.eval ρ w : Int) - b.eval ρ w
@@ -116,9 +120,9 @@ def E.scoped (bs : List Decl) (inner : Bool) : {k : Kind} → E k → Bool
   | _,.bv n => bs[n]?.map Prod.snd == some .bytes
   | _,.pv n => bs[n]?.map Prod.snd == some .pair
   | _,.bound => inner
-  | _,.field a _ | _,.len a | _,.isSome a | _,.present a => a.scoped bs inner
+  | _,.bnot a | _,.field a _ | _,.len a | _,.isSome a | _,.present a => a.scoped bs inner
   | _,.optEq a b | _,.payload a b
-  | _,.add a b | _,.ne a b | _,.sub a b | _,.put a _ b | _,.get a b | _,.eq a b
+  | _,.mul a b | _,.add a b | _,.ne a b | _,.sub a b | _,.put a _ b | _,.get a b | _,.eq a b
   | _,.bytesEq a b | _,.pairEq a b
   | _,.flagEq a b | _,.flagLt a b | _,.flagGt a b
   | _,.lt a b | _,.le a b | _,.gt a b | _,.and a b | _,.or a b | _,.imp a b =>

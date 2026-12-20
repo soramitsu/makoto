@@ -29,6 +29,8 @@ computed endpoints and repeated calls through nested conditionals.
 two nested loops and a branch on a byte of the current array.
 [NestRelease.lean](NestRelease.lean) covers a running sum over a list
 of nested countdowns and short-circuit comparisons of current bytes.
+[WeightedRelease.lean](WeightedRelease.lean) covers weighted updates
+and Boolean trees that can read the same array or cell repeatedly.
 [LinearRelease.lean](LinearRelease.lean)
 checks by-value transfers and cleanup of boxed words.
 This maintainer audit does not raise the assurance stage of a release.
@@ -50,7 +52,7 @@ python3 -B formal/lean/audit/S1/check.py --release --controls --kamotsu target/r
 
 `--release` selects the Rust build for the observer. Without `--kamotsu`,
 the command still observes the compiler and runs the Lean checks, but skips
-native releases. Without `--controls`, it observes the 87 original programs
+native releases. Without `--controls`, it observes the 92 original programs
 and skips their source mutations.
 The script builds all Lean modules in a new temporary directory, replays each
 with `leanchecker` and audits the transitive dependencies of the named
@@ -861,6 +863,51 @@ short-circuit operators. Thirteen source edits produce fourteen false
 rows. [Execution controls](NestRunExamples.lean) also change a later
 decision by changing which earlier allocation succeeds.
 
+## Weighted countdowns and Boolean trees
+
+[WeightedDecode](WeightedDecode.lean) reads a nonempty stack of loops.
+Each level copies its decremented counter into `k`, multiplies it by a
+literal weight, adds a literal bias to the enclosing sum and adds the
+product to that intermediate value. The sum starts at zero. Both
+constants are unsigned machine words and may be zero. The final `k`
+and weighted sum are available as bases for each load and slice bound.
+[WeightedDecodeOrder](WeightedDecodeOrder.lean) relates the row IDs to
+separate traversals of the loop and guard sites and of the call plans.
+
+[WeightedGoals](WeightedGoals.lean) emits seven obligations per loop
+and four per byte comparison. A predicate is a tree of `!`, `&&` and
+`||` over pairs of byte loads compared with `<` or `>`. The left and
+right subtrees may both contain joins. Only the path reaching a read
+must justify its index. Merged facts use the declaration order of both
+arms. [WeightedGuard](WeightedGuard.lean) recovers the resulting flag
+from those facts. [WeightedProbe](WeightedProbe.lean) constructs such
+valuations with the actual contents of every byte array. In particular,
+two reads of the same cell always agree within a guard.
+
+[WeightedRelease](WeightedRelease.lean) proves an equivalence between
+validity of the matched rows and safety at the admitted loop cuts
+together with the length postconditions. This tests the actual branch
+selected for each array valuation. [WeightedInterval](WeightedInterval.lean)
+provides a sufficient check for the compiled examples. It checks the
+maximum weighted sum at every reached depth and the four corners of
+the rectangle of prefix sums and last counters. This preserves the
+dependence between the final counter and its contribution to the sum,
+including a zero weight. [WeightedPaths](WeightedPaths.lean) follows
+the lazy operators and records strict byte comparisons on each path,
+normalizing `a > b` to `b < a`. It excludes self-comparisons and
+contradictory results for the same operands. Other infeasible paths
+can leave this sufficient check inconclusive.
+
+[WeightedRun](WeightedRun.lean) proves completion for every allocation
+schedule. It tracks changed bytes between visits, their origins and
+the cleared owning slots. [Execution controls](WeightedRunExamples.lean)
+exercise a change in a later branch after an earlier write. The
+[five compiled cases](weighted_inputs.py) cover 274 obligations. Nine
+edits each reopen one row, including multiplication, bias and final
+addition overflow before an empty inner loop. Two cases hide an invalid
+read and call behind an impossible test. Changing one operand makes
+the read reachable and blocks the release.
+
 ## Remaining boundary
 
 [Inventory](inventory.py) checks the host operations against both the
@@ -879,8 +926,8 @@ helper body, three distinct arrays per call, the formal modes and one
 moved box per success. The variable-depth proof fixes a chain of
 countdowns with one allocation attempt per innermost iteration. Open
 cases include branching or repeated calls at intermediate levels,
-other arithmetic combinations, general Boolean expressions, repeated
-guard roots, nested places and several disjoint loans on one root
+signed or runtime coefficients, predicates beyond strict byte
+comparisons, nested places and several disjoint loans on one root
 alongside other roots. Multiple moved owners per call remain open.
 Partial moves, other noncopy aggregates, allocator and destructor
 behavior, indirect calls, mutual recursion, public contract cases and

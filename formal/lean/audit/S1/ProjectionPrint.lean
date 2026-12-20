@@ -18,6 +18,8 @@ def E.render (bs : List Decl) (atom : Bool) : {k : Kind} → E k → String
   | _,.flag b => toString b
   | _,.flagLt a b => wrap atom ("decide (" ++ a.render bs true ++ " < " ++ b.render bs true ++ ")")
   | _,.flagGt a b => wrap atom ("decide (" ++ a.render bs true ++ " > " ++ b.render bs true ++ ")")
+  | _,.bnot a => wrap atom ("!" ++ a.render bs true)
+  | _,.mul a b => wrap atom (a.render bs true ++ " * " ++ b.render bs true)
   | _,.bound => "w0"
   | _,.field a r => a.render bs true ++ "." ++ label r
   | _,.put a r v => "({ " ++ a.render bs true ++ " with " ++ label r ++ " := " ++ v.render bs false ++ " })"

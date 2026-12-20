@@ -60,6 +60,8 @@ def term(t, kinds, inner=False):
             return "int", ".bound"
         case ["bool", b] if type(b) is bool:
             return "flag", f"(.flag {str(b).lower()})"
+        case ["bnot", a]:
+            return "flag", f"(.bnot {operand(a, 'flag')})"
         case ["decide", [op, a, b]] if op in ("lt", "gt"):
             return "flag", f"(.flag{op.title()} {operand(a, 'int')} {operand(b, 'int')})"
         case ["int", n] if isinstance(n, str) and re.fullmatch(r"0|[1-9][0-9]*", n):
@@ -85,8 +87,8 @@ def term(t, kinds, inner=False):
             if kind not in EQUALITIES:
                 raise ValueError("unsupported projection equality")
             return "prop", f"(.{EQUALITIES[kind]} {left} {operand(b, kind)})"
-        case [op, a, b] if op in ("lt", "le", "gt", "ne", "sub", "add"):
-            result = "int" if op in ("add", "sub") else "prop"
+        case [op, a, b] if op in ("lt", "le", "gt", "ne", "sub", "add", "mul"):
+            result = "int" if op in ("add", "sub", "mul") else "prop"
             return result, f"(.{op} {operand(a, 'int')} {operand(b, 'int')})"
         case [op, a, b] if op in ("and", "or", "imp"):
             return "prop", f"(.{op} {operand(a, 'prop')} {operand(b, 'prop')})"

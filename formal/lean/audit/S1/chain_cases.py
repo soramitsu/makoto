@@ -100,9 +100,11 @@ def accept(family):
     proof = "(by decide +kernel)"
     if family in ("Forest", "Grid", "Nest"):
         proof = f"(({family}.Shape.interval_iff program).mpr {proof})"
+    validity = (f"{family}.sufficient_release source matched" if family == "Weighted"
+                else f"({family}.matches_iff source matched).mpr")
     return f"""
 theorem valid : Valid observed.rows :=
-  ({family}.matches_iff source matched).mpr {proof}
+  {validity} {proof}
 
 theorem correct : ∀ t, CoreBytes.Projected bytes {family}.decode t → t.Correct :=
   {family}.released source matched valid

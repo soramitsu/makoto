@@ -24,6 +24,7 @@ import loan_matrix
 import multi_cases
 import mutable_cases
 import nest_cases
+import weighted_cases
 import production
 import projection_cases
 import tuple_cases
@@ -82,7 +83,13 @@ GridRunBranch GridRunCountdown GridRun GridRunExamples GridRelease
 NestSyntax NestDecodePlans NestDecode NestInterval NestGoals NestDecodeOrder
 NestCuts NestSufficient NestModels NestReach NestProbe NestLogic NestNecessary
 NestRunCode NestDecodeReplay NestRunSchedule NestRunGuard NestRunShort NestRunBranch NestRunLevels
-NestRun NestRunExamples NestRelease""".split()
+NestRun NestRunExamples NestRelease
+WeightedSyntax WeightedDecodePlans WeightedDecode WeightedPaths WeightedInterval WeightedGoals
+WeightedDecodeOrder
+WeightedBytes WeightedCuts WeightedGuard WeightedSufficient WeightedModels WeightedReach
+WeightedProbe WeightedNecessary WeightedRunCode WeightedDecodeReplay WeightedRunGuard
+WeightedRunBranch WeightedRunSchedule WeightedRunArithmetic WeightedRunLevels
+WeightedRun WeightedRunExamples WeightedRelease""".split()
 CHECKED = """run_safe terminates Terminates.completes sound Forward.exact_wp Forward.exact
 Forward.sound Join.join Join.distinct Join.continuation
 Cuts.intersection Cuts.history Cuts.allocated Cuts.increasing Cuts.distinct Cuts.entry
@@ -188,7 +195,7 @@ Bridge.Inventory.unique Bridge.Extended.selected Bridge.Controls.tuple_ranks""".
 CHECKED += accumulator.NAMES + extended.NAMES + tuple_cases.NAMES + mutable_cases.NAMES + control_cases.NAMES
 CHECKED += projection_cases.NAMES + linear_cases.NAMES + dynamic_cases.NAMES
 CHECKED += array_cases.NAMES + cross_cases.NAMES + multi_cases.NAMES + chain_cases.NAMES
-CHECKED += forest_cases.NAMES + grid_cases.NAMES + nest_cases.NAMES
+CHECKED += forest_cases.NAMES + grid_cases.NAMES + nest_cases.NAMES + weighted_cases.NAMES
 CHECKED += ["Loans." + name for name in """
 snapshot_bindings Window.Independent.symm Window.apart_iff Window.pairs_iff
 Window.Valid.root_eq Window.indices_stable Window.read_atIndex Window.read_slice
@@ -333,6 +340,25 @@ Shape.levels_ok Shape.complete Controls.short_circuit Controls.joined_results
 Shape.correct Shape.Correct.initial Controls.reread Controls.mixed_results Controls.checks
 matches_iff matches_interval decoded_execution Execution.postconditions Execution.untouched
 Execution.initial released refused""".split()]
+CHECKED += ["Weighted." + name for name in """
+Shape.mem_cuts Shape.cuts_nodup Shape.post_roots source_slots Connected.site Connected.helper
+load_source bounded put_body projected connected Controls.coefficients Controls.nested
+Controls.traversal Controls.temporaries History.extend pair_ok Guard.checked arg_inside call_inside
+Shape.checkedLeaf Shape.scan_sound Shape.interval_sound Guard.rows_order Scope.steps_order
+Shape.core_order Shape.exit_order Shape.order Connected.order Connected.control_order
+Connected.cuts_eq Arrays.array Arrays.zero live_ok live_reflects Reflects.lengths Reflects.get
+initial_iff first_prepared init_prefix cut_lengths after_prefix descend cut_arrays Prepared.key
+Prepared.plus shift_prefix Prepared.push Prepared.control load_value Guard.skipped Guard.taken
+Guard.out_neg Guard.out_join Guard.facts_eval Guard.valid_rows Prepared.arm Prepared.leaf
+Prepared.steps Shape.sufficient Reflects.arrays painted first_reach Fixed.seed cut_width
+Fixed.cut control_ok Reach.entry next_width Fixed.next Reach.advance Shape.exit_iff sample_fit
+sample_facts Guard.width Guard.realize Guard.necessary probe_arm Reach.leaf Reach.steps
+Shape.necessary Shape.iff_safe run_put run_site_of replay_fn Guard.run_ok Shape.test_ok
+Shape.branch_ok Layer.seed_le Shape.schedule_length Shape.within Shape.untouched multiply
+accumulate_ok budget_le Shape.levels_ok Shape.complete Shape.correct Shape.Correct.initial
+Controls.reread Controls.mixed_results Controls.impossible_arm Controls.skipped_reads
+Controls.overflow matches_iff sufficient_release decoded_execution Execution.postconditions
+Execution.untouched Execution.initial released refused""".split()]
 CHECKED += ["Loans." + name for name in """
 Focus.here Focus.field Focus.deref Focus.element Focus.view_at Focus.read_at Focus.write_at
 Focus.fork Focus.elements Fork.symm Fork.field Fork.element Fork.deref Fork.read_pair
@@ -406,11 +432,11 @@ Straight.changed_refused Straight.changed_false""".split() + flow_controls.NAMES
 CONTROLS += extended.CONTROLS + tuple_cases.CONTROLS + mutable_cases.CONTROLS + control_cases.CONTROLS
 CONTROLS += projection_cases.CONTROLS + linear_cases.CONTROLS + dynamic_cases.CONTROLS
 CONTROLS += array_cases.CONTROLS + cross_cases.CONTROLS + multi_cases.CONTROLS + chain_cases.CONTROLS
-CONTROLS += forest_cases.CONTROLS + grid_cases.CONTROLS + nest_cases.CONTROLS
+CONTROLS += forest_cases.CONTROLS + grid_cases.CONTROLS + nest_cases.CONTROLS + weighted_cases.CONTROLS
 GENERATED = [*extended.MODULES, *tuple_cases.MODULES, *mutable_cases.MODULES, *control_cases.MODULES]
 GENERATED += projection_cases.MODULES + linear_cases.MODULES + dynamic_cases.MODULES
 GENERATED += array_cases.MODULES + cross_cases.MODULES + multi_cases.MODULES + chain_cases.MODULES
-GENERATED += forest_cases.MODULES + grid_cases.MODULES + nest_cases.MODULES
+GENERATED += forest_cases.MODULES + grid_cases.MODULES + nest_cases.MODULES + weighted_cases.MODULES
 
 
 def replay(directory, name):
