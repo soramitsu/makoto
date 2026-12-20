@@ -243,8 +243,11 @@ The earlier search exhausted its branch budget on both. The
 selects the disjunction for the returned array, then tries option
 constructors in a fixed order. Both certificates replay with the existing
 tree and bounds rules. Removing a leaf or rebinding a certificate to a
-false length fails verification. This test is separate from the Lean
-fixture counts.
+false length fails verification. A separate native release check of this
+call sequence went from 40/42 to 42/42 receipts and reproduced the locked
+release without Lean. Changing the third length from six to seven left
+only `main::fill#s26.postcondition.3` open. These measurements are
+separate from the Lean fixture counts.
 
 The [boxed word cases](../formal/lean/audit/S1/linear_cases.py) cover
 7/7 obligations across an early return, a loop that swaps two boxes
