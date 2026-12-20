@@ -8,6 +8,7 @@ pub(super) fn inverted_goals(g: &Goal, defs: &DefinitionBodies) -> R<Vec<Goal>> 
 pub(super) fn contract_goals(g: &Goal, defs: &DefinitionBodies) -> R<Vec<Goal>> {
     invert::contract_goals(g, defs)
 }
+mod length_joins;
 mod logic;
 pub(super) use logic::refutation;
 mod observed;
@@ -518,9 +519,11 @@ pub(super) fn produce(g: &Goal, defs: &DefinitionBodies) -> Option<(Vec<Step>, V
         steps: vec![],
         weights: vec![],
     };
-    search
-        .solve(&normalize(g.clone()).ok()?, defs, 0, &BTreeSet::new(), 0)
-        .then_some((search.steps, search.weights))
+    let start = normalize(g.clone()).ok()?;
+    if search.solve(&start, defs, 0, &BTreeSet::new(), 0) {
+        return Some((search.steps, search.weights));
+    }
+    length_joins::produce(&start, defs)
 }
 
 #[cfg(test)]
