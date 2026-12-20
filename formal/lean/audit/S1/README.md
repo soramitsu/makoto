@@ -94,11 +94,13 @@ conclusions. The allowed foundations are `propext`, `Classical.choice` and
   primitive transitions, loan boundaries and grants. [Host](Host.lean)
   proves that the guarded write and result facts characterize the permitted
   replies. The caller owes no host precondition. The adapter supplies the
-  H4 argument tuple. The [host table check](host_table.py) compares all 44
-  Rust signatures, return types and effects with the 43 standard declarations
+  H4 argument tuple. The [host table check](host_table.py) compares all 51
+  Rust signatures, return types and effects with the 50 standard declarations
   and the built-in wipe rule. Lean compares the extracted status and window
-  shapes to its table for every record. Six mutations change a window,
-  argument order, range, used prefix, effect or error bound.
+  shapes to its table for every record. Stat calls may return fresh data
+  within a 64-byte prefix. A successful signal wait returns 2, 3 or 15.
+  Nine mutations exercise write windows, argument order, status ranges,
+  used prefixes, effects and error bounds.
 * [Tasks](Tasks.lean) defines the task and cell tables and scheduling relation.
   [Stacks](Stacks.lean) proves safety for arbitrary interleavings of
   resumable calls, branches and loops under a compatible primitive driver.
@@ -691,8 +693,12 @@ an access in the innermost guard and an access after both joins.
 
 ## Remaining boundary
 
-[Inventory](inventory.py) detects changes to constructor names and contract
-availability. Its counts measure vocabulary. Semantic correspondence still
+[Inventory](inventory.py) checks the host operations against both the
+typed syntax and the effect model. It detects changes to constructor names
+and contract availability. The syntax reader preserves `clear_registers`
+and omits its false default on the wire. The private procedure proofs
+exclude that attribute. Register clearing needs a machine-code proof.
+Semantic correspondence still
 requires the validator's typing, ownership and effect checks, an interpretation
 of the remaining decoded programs and contracts, a proof relating the Rust
 version allocator, joins, loop masks and rule order to the model, and checks

@@ -113,6 +113,7 @@ private def keep (ops : List Schema.StmtKind) : Schema.Func :=
   let box := Schema.Ty.Box (.Int .U32)
   {
     name := ⟨"test","keep"⟩, isPublic := false, test := false, inlineAlways := false
+    clearRegisters := false
     contractCases := [], params := [⟨0,.Value⟩,⟨1,.Value⟩], ret := box
     locals := [⟨.Source "x" 0,box,false,false,span⟩,⟨.Source "y" 0,box,false,false,span⟩,
                ⟨.Source "z" 0,box,false,true,span⟩]

@@ -65,7 +65,11 @@ The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
    proof for Ukehi's symbolic execution and declarations, coverage of host and
    synchronization adapters, and a verified connection to each evidence
    format. The [host proof](../formal/lean/audit/S1/Host.lean) establishes
-   write confinement under the declared reply restrictions. Those restrictions
+   write confinement under the declared reply restrictions. The 51 operations
+   include file and path metadata reads with a 64-byte write window and
+   no assumption of repeatable contents. The Core reader retains
+   `clear_registers`. Register clearing itself is outside this source model.
+   The reply restrictions
    and the [extraction of host clauses](../formal/lean/audit/S1/host_table.py)
    remain trusted. The [effect proof](../formal/lean/audit/S1/Effects.lean)
    assumes checked primitive and call boundaries. The [binder proof](../formal/lean/audit/S1/Binders.lean)

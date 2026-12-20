@@ -54,7 +54,8 @@ ENUMS = {
 HOST = """Arg Open Read ReadAt Write Sync Close Temporary Mkdir Link Unlink DirNext Sleep SteadyMs
 UnixSeconds Wipe Random Connect TlsVerified TlsConnect TlsPeerDer X25519Public X25519Shared
 MlKem768Public MlKem768Decap MlDsa65Verify ChachaSeal ChachaOpen Argon2id BlsSign FileSnapshot
-EnvGet UnixMs SleepUntil Listen LocalPort Accept Recv Send Shutdown NetClose TlsClient TlsAlpn TlsServer"""
+EnvGet UnixMs SleepUntil Listen LocalPort Accept Recv Send Shutdown NetClose TlsClient TlsAlpn TlsServer
+HardenProcess FileStat TlsServerNoClientAuth TcpNodelay UnixConnect PathStat SignalWait"""
 HEAP = """VecNew VecTryReserve VecPush VecPop VecInsert VecRemove VecSwapRemove VecTruncate
 VecExtendFromSlice VecReverse VecCapacity SliceSwap BoxTryNew SharedTryNew SharedClone MemReplace MemSwap"""
 ENV = "VecEnvCopy EnvLookup"
@@ -117,6 +118,7 @@ def model_name(name):
 
 
 def models(files, declared):
+    same("SchemaSyntax.HostOp", constructors(files["SchemaSyntax"], "HostOp"), HOST.split())
     for file, family, names in (
         ("Instructions", "Rvalue", ENUMS["Rvalue"]), ("Instructions", "Unary", ENUMS["UnOp"]),
         ("Words", "Ty", ENUMS["IntTy"]), ("Words", "Binary", ENUMS["BinOp"]),
@@ -151,7 +153,7 @@ def verify(files):
 def check(controls: bool = False):
     paths = {f: CORE / (f + ".rs") for f in ("exec", "ty", "spec", "host", "intrinsics")}
     models_used = ("Instructions", "Control", "Values", "Words", "Heap", "Tasks", "Switch",
-                   "Effects", "Host", "Sync", "Environment")
+                   "Effects", "Host", "Sync", "Environment", "SchemaSyntax")
     paths.update({f: HERE / (f + ".lean") for f in models_used})
     paths["contracts"] = ROOT / "std/intrinsics.spec.mkt"
     files = {k: p.read_text(encoding="utf-8") for k, p in paths.items()}
@@ -164,6 +166,8 @@ def check(controls: bool = False):
         ("Instructions", "| repeatVal", "| repeatOther", "Instructions.Rvalue"),
         ("Switch", "| wildcard", "| catchAll", "Switch.Pattern"),
         ("Control", "def Code.switch ", "def Code.switchOther ", "missing statement primitives"),
+        ("SchemaSyntax", "| PathStat", "| PathSize", "SchemaSyntax.HostOp"),
+        ("Host", "| signalWait", "| signalSend", "Host.Record"),
         ("Heap", "| .sharedClone _ => true", "| .sharedClone _ => false", "Heap.declared"),
     ]
     if controls:

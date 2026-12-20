@@ -23,6 +23,8 @@ POSITIONS = {
     "os_read": "h out start n", "os_read_at": "h out start n pos",
     "os_recv": "h out start n deadline_ms", "os_random": "out n",
     "os_write": "h bytes start n", "os_send": "h bytes start n deadline_ms",
+    "os_tls_server": "h ca_pem cert_pem key_pem alpn deadline_ms",
+    "os_tls_server_no_client_auth": "h cert_pem key_pem alpn deadline_ms",
     "os_x25519_public": "sk out", "os_x25519_shared": "sk pk out",
     "os_mlkem768_public": "seed out", "os_mlkem768_decap": "seed ct out",
     "os_argon2id": "password n salt memory time_cost lanes out",
@@ -42,13 +44,14 @@ RANGE = {
     "(0<=result)": ".nonnegative", "(result>=0)": ".nonnegative",
     "(result==0)": ".zero", "(result>=1)": ".positive",
     "(result==0||result==1)": ".verify",
+    "(result==2||result==3||result==15)": ".signal",
     "(result==64)": ".fixed 64", "result==32": ".fixed 32",
     "result==96": ".fixed 96", "result==1184": ".fixed 1184",
     "resultasint==nasint+16": ".seal", "resultasint==nasint-16": ".decrypt",
 }
 WINDOW = {"": ".absent", "0..out.len()": ".all", "start..start+n": ".offset",
           "0..n": ".count", "0..n+16": ".seal", "0..n-16": ".decrypt",
-          "0..32": ".fixed 32", "0..96": ".fixed 96", "0..1184": ".fixed 1184"}
+          "0..32": ".fixed 32", "0..64": ".stat", "0..96": ".fixed 96", "0..1184": ".fixed 1184"}
 
 
 def clean(text):
@@ -115,6 +118,9 @@ def generate(directory: Path, raw, controls=False):
                          ("start: usize, n: usize", "n: usize, start: usize"),
                          ("result <= 255", "result <= 256"),
                          ("prefix(msg@, n)", "msg@"),
+                         ("result == 3 || result == 15", "result == 3 || result == 9"),
+                         ("writes out[0 .. 64]", "writes out[0 .. out.len()]"),
+                         ("cert_pem: &[u8], key_pem: &[u8]", "key_pem: &[u8], cert_pem: &[u8]"),
                          ("uses env", "uses net"),
                          ("-4095 <= result", "-4096 <= result")]:
             try:

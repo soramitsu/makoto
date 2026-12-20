@@ -14,7 +14,7 @@ set_option maxHeartbeats 2400000
 
 private def ordinary (name : String) (f : Schema.Func) : Bool :=
   f.name.modName == "main" && f.name.name == name && !f.isPublic && !f.test &&
-  !f.inlineAlways && !f.mayDiverge && f.contractCases.isEmpty && f.traitContract.isNone &&
+  !f.inlineAlways && !f.clearRegisters && !f.mayDiverge && f.contractCases.isEmpty && f.traitContract.isNone &&
   f.intrinsic.isNone && f.effects.isEmpty && match f.ret with | .Unit => true | _ => false
 
 private def putBody : Option (List Schema.Stmt) → Bool
@@ -253,7 +253,7 @@ namespace Controls
 private def sp : Schema.Span := ⟨0,0,1⟩
 
 private def put (mode : Schema.ParamMode) (a b : Nat) : Schema.Func :=
-  ⟨⟨"main","put"⟩,false,false,false,[],[⟨0,.RefMut⟩,⟨1,mode⟩,⟨2,.Value⟩],.Unit,
+  ⟨⟨"main","put"⟩,false,false,false,false,[],[⟨0,.RefMut⟩,⟨1,mode⟩,⟨2,.Value⟩],.Unit,
    [⟨.Source "a" 0,.Int .U8,false,false,sp⟩,⟨.Source "b" 0,.Int .U8,false,false,sp⟩,
     ⟨.Source "x" 0,.Int .U8,false,false,sp⟩],[],[],none,[],[],
    some [⟨.Assign ⟨0,[]⟩ (.Copy a),0,sp⟩,⟨.Assign ⟨1,[]⟩ (.Copy b),1,sp⟩,

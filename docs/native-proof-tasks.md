@@ -53,7 +53,7 @@ target/release/kamotsu --package libraries/norito proof-coverage
 ```
 
 Kernel replay passed with and without controls. The audit checked the
-transitive assumptions of 1,351 distinct conclusions normally and 1,604 with
+transitive assumptions of 1,354 distinct conclusions normally and 1,607 with
 controls. Across 71 fixtures, 73 source variants passed independent release
 verification and identical locked rebuilds. The release build refused 126 invalid variants
 at the expected obligations. The original fixture has 5,049 canonical
@@ -63,11 +63,15 @@ Both operand orders passed 8/8 obligations and independent verification of
 ordinary and locked releases. Doubling the first operand left
 `main::add#s0.overflow.1` and `main::add#s1.postcondition.1` open. Raising
 the limit by one left only the overflow goal open. Neither produced a release.
-The inventory rejected eight constructor and declaration changes. It tracks
+The inventory rejected ten constructor and declaration changes. It tracks
 17 statement and 16 rvalue forms. The allocation model covers 17 heap
 operations of which 11 have declared contracts. Both environment operations
-have separate capture and lookup proofs. The host audit compares all 44
-record shapes, including built-in wipe, and distinguishes six contract edits.
+have separate capture and lookup proofs. The host audit compares all 51
+record shapes, including built-in wipe, and distinguishes nine contract edits.
+All 51 host tags round-trip. The status proof limits successful signal waits
+to 2, 3 or 15. Both stat calls can write fresh bytes in the first 64 positions.
+The typed reader preserves `clear_registers` when present and omits the
+false default. Clearing registers on return needs a machine-code proof.
 The scheduler simulation checks returning operations and keeps the draft
 `runtime_workers` declaration closed to verification.
 
@@ -862,8 +866,9 @@ reported were `propext`, `Classical.choice` and `Quot.sound`.
 
 The [compiler audit](../formal/lean/audit/NativeProof/wide_division.py)
 compares 16 complete emitted units in checked and release modes, rejects
-48 altered units and checks 20 definitional equalities and six theorem
-applications against the model. The first open proof is that executing
+50 altered units and checks 20 definitional equalities and six theorem
+applications against the model. It checks the signed width directly and
+rejects a colliding `mk_s128` alias. The first open proof is that executing
 the C statements implements the Lean definitions. Statement correspondence
 is checked structurally. The C compiler and linked instructions remain
 outside this proof. No source proof rule or certificate profile changed.
@@ -3588,8 +3593,8 @@ complete compiler runs and the Linux library comparisons remain open.
 
 #### Deterministic host results
 
-The [embedded declarations](../std/intrinsics.spec.mkt) cover 43 of the
-44 host operations including the TLS server. The built-in wipe rule
+The [embedded declarations](../std/intrinsics.spec.mkt) cover 50 of the
+51 host operations including both TLS server modes. The built-in wipe rule
 covers the last operation.
 The seven new H4 records specify successful output sizes and the precise
 input tuple for X25519 shared secrets, both ML-KEM operations, both ChaCha
@@ -9781,6 +9786,14 @@ The external delegated review pin binds the two contributor signing keys,
 all review digests and signatures, and six verifier policies.
 Independent production review requires operator-controlled keys and signatures.
 Use the linked archive command to recheck both targets and the final attestation.
+
+The separate TLS server path without client authentication adds four
+bounds and two overflow obligations in `main::serve`. The current Windows
+gate requires 119 TLS goals and 847 total. The reviewed specification
+subject is unchanged. The linked probe includes `SSL_set_hostflags`.
+Both verified client modes reject a common name without a matching DNS
+subject alternative name and reject partial wildcards. A matching
+full-label wildcard succeeds.
 
 The revised SDK comparison matched 70 imports and 259 observations across
 eleven record layouts on both targets. The x86-64 [file audit](../formal/native/windows/FileIO.md)

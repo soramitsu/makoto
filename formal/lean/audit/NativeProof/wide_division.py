@@ -320,9 +320,10 @@ def check_unit(name, unit):
     if not (typedef and main and sha256(prefix.encode()).hexdigest() == HEADER
             and sha256(tail.encode()).hexdigest() == MAIN):
         raise ValueError("different C entry or header")
+    # mk_s128 belongs to the generated struct namespace. The prelude
+    # checks the signed width directly without declaring that alias.
     declarations = f"""typedef unsigned __int128 {U};
-typedef __int128 mk_s{BITS};
-_Static_assert(sizeof({U}) == {BITS//8} && sizeof(mk_s{BITS}) == {BITS//8}, "{BITS}-bit integer widths");
+_Static_assert(sizeof({U}) == {BITS//8} && sizeof(__int128) == {BITS//8}, "{BITS}-bit integer widths");
 {PROBE};
 static uint8_t mk_fn6(void);
 """
@@ -337,6 +338,8 @@ static uint8_t mk_fn6(void);
 # at the intended comparison, even if no test operand reached that branch.
 EDITS = (
     ("integer carrier", "unsigned __int128 mk_u128", "unsigned __int128 mk_u127"),
+    ("struct name collision", "mk_u128;", "mk_u128; typedef __int128 mk_s128;"),
+    ("signed width", "sizeof(__int128) == 16", "sizeof(__int128) == 8"),
     ("unit quotient", "d > (n >> 1)", "d >= (n >> 1)"),
     ("small threshold", "d <= UINT32_MAX", "d < UINT32_MAX"),
     ("high half", "(uint64_t)(n >> 64), divisor", "(uint32_t)(n >> 64), divisor"),

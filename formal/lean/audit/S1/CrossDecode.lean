@@ -15,7 +15,7 @@ set_option maxHeartbeats 1800000
 
 private def ordinary (name : String) (f : Schema.Func) : Bool :=
   f.name.modName == "main" && f.name.name == name && !f.isPublic && !f.test &&
-  !f.inlineAlways && !f.mayDiverge && f.contractCases.isEmpty && f.traitContract.isNone &&
+  !f.inlineAlways && !f.clearRegisters && !f.mayDiverge && f.contractCases.isEmpty && f.traitContract.isNone &&
   f.intrinsic.isNone && match f.ret with | .Unit => true | _ => false
 
 private def synthetic : Schema.Span → Bool
@@ -33,7 +33,7 @@ private def allocPost : Schema.Clause → Bool
   | _ => false
 
 private def allocator : Schema.Func → Bool
-  | ⟨⟨"@builtin","box_try_new<u8>"⟩,true,false,false,[],[⟨0,.Value⟩],
+  | ⟨⟨"@builtin","box_try_new<u8>"⟩,true,false,false,false,[],[⟨0,.Value⟩],
       .Option (.Box (.Int .U8)),[⟨.Source "x" 0,.Int .U8,false,false,a⟩],
       [],[post],none,[],[.Alloc],none,some (.Heap .BoxTryNew),false,b⟩ =>
     synthetic a && synthetic b && allocPost post
@@ -296,7 +296,7 @@ private def signature (id bound arg : Nat) (fallback : Bool) : Schema.Clause :=
        ⟨.None,⟨.Bool fallback,.Bool,built⟩⟩],.Bool,built⟩,.Intrinsic,built⟩
 
 private def boxFn : Schema.Func :=
-  ⟨⟨"@builtin","box_try_new<u8>"⟩,true,false,false,[],[⟨0,.Value⟩],
+  ⟨⟨"@builtin","box_try_new<u8>"⟩,true,false,false,false,[],[⟨0,.Value⟩],
     .Option (.Box (.Int .U8)),[⟨.Source "x" 0,.Int .U8,false,false,built⟩],
     [],[signature 0 0 0 true],none,[],[.Alloc],none,some (.Heap .BoxTryNew),false,built⟩
 

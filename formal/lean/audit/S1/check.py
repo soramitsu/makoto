@@ -84,7 +84,7 @@ Effects.exhausted Effects.Console.checked Effects.Console.functional Effects.Con
 Effects.Console.hidden_read Effects.Console.missing_call Effects.Console.missing_grant
 Effects.Console.widened_loan Effects.Console.forged_resume
 Host.permitted Host.frame Host.generates Host.exact_window Host.wp_host Host.same_inputs
-Host.effect_check Host.agreement
+Host.effect_check Host.agreement Host.stat_replies Host.signal_status Schema.host_roundtrip
 Loans.snapshot_reads Loans.restore_frame Loans.call_sound Loans.disjoint Loans.two_ranges
 Tasks.sound Tasks.no_fault Tasks.progress Tasks.stalled Tasks.Atomic.fetchAddWrap_step
 Sync.detached_reaped Sync.wake_spec Sync.returns_spec Sync.frame Sync.consumes Sync.allowed

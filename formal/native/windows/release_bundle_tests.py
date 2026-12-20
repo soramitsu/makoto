@@ -148,6 +148,15 @@ class ReleaseBundleTests(unittest.TestCase):
                 changed = {**json.loads(files["verify.json"]), **change}
                 self.check({**files, "verify.json": encode(changed)})
 
+    def test_tls_requires_both_server_paths(self):
+        # An internally consistent archive from before the separate
+        # no-client-auth call lacks the six obligations for that branch.
+        with patch.dict(bundle.COUNTS, tls=113):
+            old = self.fixture("tls")
+        with self.assertRaisesRegex(ValueError, "proof coverage"):
+            self.check(old, name="tls")
+        self.assertEqual(self.check(self.fixture("tls"), name="tls"), 119)
+
     def test_lock_pins_toolchain_and_each_obligation_and_portfolio(self):
         files = self.fixture()
         for old, new in ((b"lock = 1", b"lock = true"), (b"0.1.0", b"0.2.0"), (b"build-id", b"other"),
