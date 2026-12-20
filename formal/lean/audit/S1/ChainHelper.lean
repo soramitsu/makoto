@@ -6,7 +6,7 @@ The helper's loan paths provide the root and endpoint slots used at each
 range check. Upper constants come from the enclosing decoded ranges. -/
 namespace Makoto.S1.Chain
 
-private def runBody (id : Nat) : List Schema.Stmt → Frame → Option Frame
+def runBody (id : Nat) : List Schema.Stmt → Frame → Option Frame
   | [⟨.Return none,_,_⟩],s => some s
   | ⟨.BoundsCheck dst (.Const (.Int "0" .Usize)) root,site,_⟩ :: rest,s => do
     let t ← (execute ⟨id,site⟩ s (.bounds dst (.const (.num .usize 0))

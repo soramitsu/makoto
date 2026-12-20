@@ -15,12 +15,36 @@ NAMES = [f"Chain.Cases.{case}.{name}" for case, *_ in CASES
 CONTROLS = [f"Chain.Cases.{case}.{edit}.{name}" for case, _, _, _, edits in CASES
             for edit, *_ in edits for name in ("false_row", "rejected")]
 
-HEADER = """import ChainRelease
 
-namespace Makoto.S1.Chain.Cases
+def header(family):
+    return f"""import {family}Release
+
+namespace Makoto.S1.{family}.Cases
 open Windows NativeProof.CoreJson Projection
 set_option maxRecDepth 50000
 set_option maxHeartbeats 100000000
+
+private def namesOK (vs : List Decl) :=
+  let ns := vs.map Prod.fst
+  decide ns.Nodup && !ns.contains "w0" && !ns.contains "b0_b"
+
+private def title (vs : List Decl) :=
+  let args := vs.map fun (n,k) => " (" ++ n ++ " : " ++ k.render ++ ")"
+  "∀" ++ String.join args ++ ",\\n"
+
+private structure Binders where
+  vars : List Decl
+  line : String
+  ok : namesOK vars = true
+  printed : line = title vars
+
+private structure Premises where
+  bs : Binders
+  hyps : List (E .prop)
+  lines : List String
+  ok : hyps.all (fun t => t.scoped bs.vars false) = true
+  printed : lines = hyps.zipIdx.map fun (t,j) =>
+    "  (h" ++ toString (j+1) ++ " : " ++ t.render bs.vars false ++ ") →\\n"
 
 private structure Evidence where
   row : Row
@@ -28,15 +52,20 @@ private structure Evidence where
   ok : row.checked = true
   printed : lines = row.lines
 
-private def proveRow (r : Row) (s : List String) (ok : r.checked = true) (printed : s = r.lines) : Evidence :=
-   ⟨r,s,ok,printed⟩
+private def proveRow (id kind : String) (p : Premises) (c : E .prop) (s : String)
+    (ok : c.scoped p.bs.vars false = true) (printed : s = "  " ++ c.render p.bs.vars false) :
+    Evidence := by
+  refine ⟨⟨id,kind,p.bs.vars,p.hyps,c⟩,p.bs.line :: p.lines ++ [s],?_,?_⟩
+  · exact Bool.and_eq_true_iff.mpr ⟨Bool.and_eq_true_iff.mpr ⟨p.bs.ok,p.ok⟩,ok⟩
+  · rw [p.bs.printed,p.printed,printed]
+    rfl
 
 private def inventory (es : List Evidence) : Inventory :=
   ⟨2,es.map Evidence.row,es.map Evidence.lines⟩
 
-private theorem inventory_ok (es : List Evidence) (q : Chain.Shape) (h : q.goals = (inventory es).rows)
+private theorem inventory_ok (es : List Evidence) (q : {family}.Shape) (h : q.goals = (inventory es).rows)
     (unique : decide ((inventory es).rows.map Row.id).Nodup = true) :
-    Chain.Matches q (inventory es) := by
+    {family}.Matches q (inventory es) := by
   refine ⟨h,?_⟩
   simp only [Inventory.checked,Bool.and_eq_true,beq_iff_eq]
   refine ⟨⟨⟨rfl,unique⟩,?_⟩,?_⟩
@@ -49,48 +78,58 @@ private theorem inventory_ok (es : List Evidence) (q : Chain.Shape) (h : q.goals
 """
 
 
-def evidence(raw, info, shape, quoter):
+def evidence(raw, info, shape, quoter, family):
     from production import tree
 
     return f"""
 private def witness : J := {tree(json.loads(raw))}
 def bytes : CoreBytes.Bytes := ({len(raw)}, 0x{raw[::-1].hex()})
-def program : Chain.Shape := {shape}
+def program : {family}.Shape := {shape}
 private def evidence : List Evidence := {quoter.rows(info)}
 def observed : Inventory := inventory evidence
 
 private theorem encoded : CoreBytes.encode 64 witness = some bytes := by decide +kernel
-private theorem parsed : Chain.decode witness = some program := by core_refl
-theorem source : CoreBytes.Projected bytes Chain.decode program := ⟨64,witness,encoded,parsed⟩
-theorem matched : Chain.Matches program observed :=
+private theorem parsed : {family}.decode witness = some program := by core_refl
+theorem source : CoreBytes.Projected bytes {family}.decode program := ⟨64,witness,encoded,parsed⟩
+theorem matched : {family}.Matches program observed :=
   inventory_ok evidence program (by core_refl) (by decide +kernel)
 """
 
 
-ACCEPT = """
-theorem valid : Valid observed.rows := (Chain.matches_iff source matched).mpr (by decide +kernel)
+def accept(family):
+    proof = "(by decide +kernel)"
+    if family == "Forest":
+        proof = f"((Forest.Shape.interval_iff program).mpr {proof})"
+    return f"""
+theorem valid : Valid observed.rows :=
+  ({family}.matches_iff source matched).mpr {proof}
 
-theorem correct : ∀ t, CoreBytes.Projected bytes Chain.decode t → t.Correct :=
-  Chain.released source matched valid
+theorem correct : ∀ t, CoreBytes.Projected bytes {family}.decode t → t.Correct :=
+  {family}.released source matched valid
 """
 
 
-def rejection(case, info, failed, values, sizes, grants, flag):
+def rejection(case, info, failed, values, sizes, grants, flag, *, family, roots, zero_proofs):
     i = [g["id"] for g in info["goals"]].index(failed)
     goal = info["goals"][i]
     names = goal["binders"]
-    if not (values.keys() | sizes.keys() | set(grants)) <= set(names):
+    flags = set() if isinstance(flag, bool) else set(flag)
+    if not (values.keys() | sizes.keys() | set(grants) | flags) <= set(names):
         raise ValueError(f"counterexample does not match {failed}")
     ints = [values.get(n, 0) for n in names]
-    roots = {"_p": 4, "_q": 5, "_r": 6}
-    lengths = [sizes.get(n, roots.get(n[-2:], 0)) for n in names]
+    lengths = [sizes.get(n, roots.get(n.partition("_")[2], 0)) for n in names]
+    if isinstance(flag, bool):
+        flag_expr = f"fun _ => {str(flag).lower()}"
+    else:
+        bits = str([n in flags for n in names]).lower()
+        flag_expr = f"fun i => ({bits} : List Bool)[i]?.getD false"
     opts = "[" + ", ".join("some 0" if n in grants else "none" for n in names) + "]"
     return f"""
 private def probe : Row := {projection_terms.row(goal)}
 private def sample : Env := {{
   ints := fun i => ({ints} : List Int)[i]?.getD 0
   lists := fun i => List.replicate (({lengths} : List Nat)[i]?.getD 0) 0
-  flags := fun _ => {str(flag).lower()}
+  flags := {flag_expr}
   options := fun i => ({opts} : List (Option Int))[i]?.getD none }}
 
 theorem false_row :
@@ -104,10 +143,7 @@ theorem false_row :
     repeat' first
       | apply And.intro
       | exact True.intro
-      | exact zero_bytes 2
-      | exact zero_bytes 4
-      | exact zero_bytes 5
-      | exact zero_bytes 6
+{zero_proofs}
       | exact okByte
       | exact fun _ h => False.elim (Option.noConfusion h)
       | decide +kernel
@@ -118,17 +154,26 @@ theorem false_row :
 
 theorem rejected :
     ¬ Valid observed.rows ∧ bytes ≠ {case}.bytes ∧ observed.rows ≠ {case}.observed.rows ∧
-    ¬ Chain.Matches program {case}.observed :=
-  Chain.refused {case}.source {case}.valid {case}.matched source matched
+    ¬ {family}.Matches program {case}.observed :=
+  {family}.refused {case}.source {case}.valid {case}.matched source matched
     (fun h => false_row.2.2 (h _ (List.mem_of_getElem? false_row.1)))
 """
 
 
 def generate(directory, exe, work, controls, kamotsu):
+    generate_cases(directory, exe, work, controls, kamotsu, "Chain", CASES, {"p": 4, "q": 5, "r": 6})
+
+
+def generate_cases(directory, exe, work, controls, kamotsu, family, cases, roots):
     from production import HERE, observe, verify_release
 
     spec = (HERE / "flow/main.spec.mkt").read_bytes()
-    for case, (src, shape), count, digest, edits in CASES:
+    lengths = set(roots.values())
+    for *_, edits in cases:
+        for *_, sizes, _grants, _flags in edits:
+            lengths.update(sizes.values())
+    zero_proofs = "\n".join(f"      | exact zero_bytes {n}" for n in sorted(lengths))
+    for case, (src, shape), count, digest, edits in cases:
         raw, info = observe(exe, work, src, spec, aggregate=True, flow_count=count)
         if info["core"] != "sha256:" + digest:
             raise ValueError(f"unexpected {case} Core identity")
@@ -136,7 +181,7 @@ def generate(directory, exe, work, controls, kamotsu):
             verify_release(kamotsu, raw, info, sources=(src, spec), alloc=True)
         print(f"Observed {info['core']} with {len(raw)} bytes and {count} {case} goals", flush=True)
         quoter = Quoter()
-        text = evidence(raw, info, shape, quoter) + ACCEPT
+        text = evidence(raw, info, shape, quoter, family) + accept(family)
         if controls:
             text += OPTION_BYTE
             for edit, candidate, changed, changes, failed, *sample in edits:
@@ -145,9 +190,10 @@ def generate(directory, exe, work, controls, kamotsu):
                 if kamotsu is not None:
                     verify_release(kamotsu, altered, goals, sources=(candidate, spec),
                                    open_ids=(failed,), alloc=True)
-                text += f"\nnamespace {edit}\n" + evidence(altered, goals, changed, quoter)
-                text += rejection(case, goals, failed, *sample)
+                text += f"\nnamespace {edit}\n" + evidence(altered, goals, changed, quoter, family)
+                text += rejection(case, goals, failed, *sample, family=family, roots=roots,
+                                  zero_proofs=zero_proofs)
                 text += f"\nend {edit}\n"
-        text = HEADER + f"\nnamespace {case}\n" + quoter.declarations() + "\n" + text
-        text += f"\nend {case}\n\nend Makoto.S1.Chain.Cases\n"
-        (directory / f"ObservedChain{case}.lean").write_bytes(text.encode("utf-8"))
+        text = header(family) + f"\nnamespace {case}\n" + quoter.declarations() + "\n" + text
+        text += f"\nend {case}\n\nend Makoto.S1.{family}.Cases\n"
+        (directory / f"Observed{family}{case}.lean").write_bytes(text.encode("utf-8"))

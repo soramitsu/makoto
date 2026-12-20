@@ -55,9 +55,10 @@ The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
    add 197 goals and nineteen failures. The [mixed control cases](../formal/lean/audit/S1/cross_cases.py)
    add 163 goals and fifteen failures. The [two-array cases](../formal/lean/audit/S1/multi_cases.py)
    add 52 goals and eleven failures. The [three-array cases](../formal/lean/audit/S1/chain_cases.py)
-   add 79 goals and six failures. Across all 74 fixtures, 76 source
+   add 79 goals and six failures. The [nested mixed cases](../formal/lean/audit/S1/forest_cases.py)
+   add 193 goals and nine failures. Across all 78 fixtures, 80 source
    variants pass independent verification and locked rebuilds.
-   The release gate refuses 132 other variants. Source diagnostics
+   The release gate refuses 141 other variants. Source diagnostics
    for invalid loans and moves are counted separately.
 3. The [observer](../formal/lean/audit/S1/production.rs) and
    [release comparisons](../formal/lean/audit/S1/production.py) still mediate
@@ -164,6 +165,21 @@ The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
    establishes the three output arrays and emptiness of the option and
    box slots. It assumes the modeled heap operation and leaves physical
    allocation and reclamation open.
+   [ForestRelease](../formal/lean/audit/S1/ForestRelease.lean) generalizes
+   the caller to any finite list of arrays. Both endpoints of each slice
+   are checked additions to the current counter. Calls may repeat inside
+   nested conditionals, in either arm and after a join. The outer body
+   runs once, in a countdown loop, or under direct recursion.
+   [ForestOrder](../formal/lean/audit/S1/ForestOrder.lean) relates the loop
+   cut to exclusive loans in the decoded plans. The proof retains the
+   incoming version of a shared-only root. Validity of the matched rows
+   is equivalent to the counter interval check and the declared output
+   lengths. [ForestReplay](../formal/lean/audit/S1/ForestReplay.lean)
+   executes decoded call plans and the helper statements. Control and
+   range expressions use the checked projection. The proof assumes the
+   same modeled heap and a fixed helper with three distinct slice roots
+   and a single moved box. It does not yet cover nested loops, arbitrary
+   place expressions or the Rust generator for all programs.
    The [length search](../crates/kamotsu/src/native_proof/derivation/length_joins.rs)
    proposes an existing premise split followed by option constructor
    splits. The native tree checker regenerates both children at each

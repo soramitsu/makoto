@@ -11,7 +11,7 @@ open Windows
 set_option maxRecDepth 8192
 set_option maxHeartbeats 2400000
 
-private def putBody : Option (List Schema.Stmt) → Bool
+def putBody : Option (List Schema.Stmt) → Bool
   | some [⟨.BoundsCheck 4 (.Const (.Int "0" .Usize)) ⟨0,[]⟩,0,_⟩,
           ⟨.BoundsCheck 5 (.Const (.Int "0" .Usize)) ⟨1,[]⟩,1,_⟩,
           ⟨.Let 6 (.Load ⟨1,[.Index 5]⟩),2,_⟩,⟨.Assign ⟨0,[.Index 4]⟩ (.Copy 6),3,_⟩,
@@ -20,7 +20,7 @@ private def putBody : Option (List Schema.Stmt) → Bool
           ⟨.Return none,7,_⟩] => true
   | _ => false
 
-private def signature (f : Schema.Func) : Bool :=
+def signature (f : Schema.Func) : Bool :=
   Cross.ordinary "put" f && f.ensures.isEmpty && f.effects.isEmpty && f.decreases.isEmpty &&
   match f.requires,f.params,f.locals with
   | [a,b,c],[⟨0,.RefMut⟩,⟨1,.Ref⟩,⟨2,.RefMut⟩,⟨3,.Value⟩],

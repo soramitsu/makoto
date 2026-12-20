@@ -13,7 +13,7 @@ import projection_terms
 
 
 OPS = {"le": " ≤ ", "lt": " < ", "gt": " > ", "eq": " = ",
-       "and": " ∧ ", "imp": " → ", "or": " ∨ ", "sub": " - "}
+       "and": " ∧ ", "imp": " → ", "or": " ∨ ", "sub": " - ", "add": " + "}
 
 
 def cat(*parts):
@@ -86,8 +86,13 @@ class Quoter:
             raise ValueError("duplicate chain obligation identity")
         result = []
         for g in goals:
-            row = projection_terms.row(g, share=self.share)
-            lines = items(self.share("String", s) for s in statement(g))
-            proof = f"proveRow {row} {lines} (by decide +kernel) (by core_refl)"
+            name, kind, vs, hs, claim = projection_terms.row_parts(g, share=self.share)
+            title, *lines, last = [self.share("String", s) for s in statement(g)]
+            # Adjacent checks and edited programs often have identical scopes.
+            # Reuse proofs only when the typed inputs and printed lines agree.
+            checks = "(by decide +kernel), (by core_refl)"
+            bs = self.share("Binders", f"⟨{vs}, {title}, {checks}⟩")
+            p = self.share("Premises", f"⟨{bs}, {hs}, {items(lines)}, {checks}⟩")
+            proof = f"proveRow {name} {kind} {p} {claim} {last} (by decide +kernel) (by core_refl)"
             result.append(self.share("Evidence", proof))
         return items(result)

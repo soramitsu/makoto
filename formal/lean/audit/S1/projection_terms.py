@@ -94,7 +94,7 @@ def term(t, kinds, inner=False):
             raise ValueError(f"unknown projection term or unbound occurrence {t!r}")
 
 
-def row(g, *, share=None):
+def row_parts(g, *, share=None):
     names = g["binders"]
     kinds = list(map(carrier, g["carriers"]))
     if (any(not isinstance(n, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", n) for n in names)
@@ -112,8 +112,11 @@ def row(g, *, share=None):
     if share is not None:
         binders = share("List Decl", binders)
         hyps = [share("E .prop", t) for t in hyps]
-    fields = [quote(g["id"]), quote(g["class"]), binders, items(hyps), prop(g["claim"])]
-    return "⟨" + ", ".join(fields) + "⟩"
+    return quote(g["id"]), quote(g["class"]), binders, items(hyps), prop(g["claim"])
+
+
+def row(g, *, share=None):
+    return "⟨" + ", ".join(row_parts(g, share=share)) + "⟩"
 
 
 def inventory(info):

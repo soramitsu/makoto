@@ -18,6 +18,7 @@ import dynamic_cases
 import extended
 import flow_controls
 import flow_terms
+import forest_cases
 import host_table
 import linear_cases
 import multi_cases
@@ -491,4 +492,5 @@ end {label}
         cross_cases.generate(directory, exe, work, controls, kamotsu)
         multi_cases.generate(directory, exe, work, controls, kamotsu)
         chain_cases.generate(directory, exe, work, controls, kamotsu)
+        forest_cases.generate(directory, exe, work, controls, kamotsu)
     print(f"Observed {info['core']} and {len(info['goals'])} ordered rules-2 statements", flush=True)

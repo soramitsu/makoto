@@ -35,7 +35,8 @@ and [acceptance checklist](../examples/0.2/DEFINITION-OF-DONE.md) describe the s
 [mixed call theorem](../formal/lean/audit/S1/ArrayRelease.lean),
 [mixed control theorem](../formal/lean/audit/S1/CrossRelease.lean),
 [two-array call theorem](../formal/lean/audit/S1/MultiRelease.lean),
-[repeated mixed call theorem](../formal/lean/audit/S1/ChainRelease.lean) and
+[repeated mixed call theorem](../formal/lean/audit/S1/ChainRelease.lean),
+[nested mixed call theorem](../formal/lean/audit/S1/ForestRelease.lean) and
 [boxed ownership theorem](../formal/lean/audit/S1/LinearRelease.lean).
 Use the pinned Lean toolchain and Linux release tools in a frozen checkout
 with a separate Cargo target directory.
@@ -55,9 +56,9 @@ target/release/kamotsu --package libraries/norito proof-coverage
 ```
 
 Kernel replay passed with and without controls. The audit checked the
-transitive assumptions of 1,503 distinct conclusions normally and 1,768 with
-controls. Across 74 fixtures, 76 source variants passed independent release
-verification and identical locked rebuilds. The release build refused 132 invalid variants
+transitive assumptions of 1,675 distinct conclusions normally and 1,958 with
+controls. Across 78 fixtures, 80 source variants passed independent release
+verification and identical locked rebuilds. The release build refused 141 invalid variants
 at the expected obligations. The original fixture has 5,049 canonical
 Core bytes with identity
 `sha256:4d6ebcd353fb0f3bfb7a80681ac671fe9f5d79df6ae41d642330f8ae9404ecbc`.
@@ -236,6 +237,24 @@ allocation schedule, including failures between successes. An independent
 [schedule](../formal/lean/audit/S1/ChainSchedule.lean) consumes one
 oracle entry per attempt in execution order.
 
+The [nested mixed cases](../formal/lean/audit/S1/forest_inputs.py) cover
+193/193 obligations. The four-, five-, six- and seven-array programs
+contribute 64, 53, 52 and 24 respectively. Nine edits each reopen one
+obligation, including arithmetic overflow, a bad slice on a shared-only
+root and a false second output length. The seven-array loop replaces
+only roots 2 and 6 at its cut. An additional twelve-array run without
+output clauses passed 63/63 and rejected an oversized slice on root 11.
+That run is separate from the four pinned fixtures.
+
+[ForestOrder](../formal/lean/audit/S1/ForestOrder.lean) recovers every
+obligation ID from the decoded calls, control and exit clauses. It also
+recovers the cut roots from exclusive loans. [ForestInterval](../formal/lean/audit/S1/ForestInterval.lean)
+splits counter intervals at each guard, then checks the continuation
+over the entire incoming interval. [ForestRelease](../formal/lean/audit/S1/ForestRelease.lean)
+equates that decision and the declared output lengths with validity of
+the complete matching inventory. The execution proof tracks copies across
+different offsets back to their original cells or successful box allocations.
+
 A separate [four-call regression](../crates/kamotsu/src/native_proof/replay_tests/linear4.rs)
 exercises native proof search on the first and third output lengths.
 The earlier search exhausted its branch budget on both. The
@@ -268,11 +287,11 @@ acceptance fixtures and both signed Norito revisions. The separate pinned
 library replayed 2,804/2,804. The ignored tests require the historical
 Git objects in the three library repositories.
 
-**First open proof families.** Generalize repeated mixed calls beyond
-three roots, a common lower index and literal upper bounds. Combine them
-with nested guards, nonempty alternatives, nested loops and nested places.
-Cover additional helper bodies, arbitrary argument orders and multiple
-moved owners per call.
+**First open proof families.** Extend mixed calls beyond three distinct
+roots per site and a single counter plus constant offsets. Cover unrelated
+index expressions, same-root disjoint loans with other roots, nested loops,
+nested places and guards on data. Cover additional helper bodies, arbitrary
+argument orders and multiple moved owners per call.
 Cover partial moves, aggregate drops, allocator behavior and public
 contract cases.
 Interpret the remaining decoded Core and specification forms. Prove how

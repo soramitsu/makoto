@@ -16,6 +16,7 @@ import cross_cases
 import dynamic_cases
 import extended
 import flow_controls
+import forest_cases
 import inventory
 import linear_cases
 import loan_matrix
@@ -65,7 +66,13 @@ ChainSyntax ChainDecode ChainGoals ChainOuter ChainFacts ChainChecks ChainGuards
 ChainSufficient ChainProbe ChainReach ChainModels ChainNecessary ChainOrder
 ChainLocal ChainBody ChainRanges ChainBorrow ChainRestore ChainInvoke ChainStep
 ChainAllocator ChainHelper ChainAlignment ChainRec ChainRun ChainReplay ChainSchedule
-ChainEffects ChainExamples ChainSites ChainControl ChainTotal ChainRelease""".split()
+ChainEffects ChainExamples ChainSites ChainControl ChainTotal ChainRelease
+ForestSyntax ForestDecodePlans ForestDecode ForestInterval ForestGoals ForestFlow
+ForestLengths ForestChecks ForestProbe ForestSkip ForestReach ForestOuter
+ForestSufficient ForestModels ForestNecessary ForestPostModels ForestPosts ForestOrder
+ForestRunFrame ForestRunRanges ForestRunBorrow ForestRunPut ForestRunStep
+ForestRunCode ForestRunSchedule ForestRunBlock ForestRunRec ForestRunCountdown
+ForestRunOrigin ForestRun ForestReplay ForestRunExamples ForestRelease""".split()
 CHECKED = """run_safe terminates Terminates.completes sound Forward.exact_wp Forward.exact
 Forward.sound Join.join Join.distinct Join.continuation
 Cuts.intersection Cuts.history Cuts.allocated Cuts.increasing Cuts.distinct Cuts.entry
@@ -171,6 +178,7 @@ Bridge.Inventory.unique Bridge.Extended.selected Bridge.Controls.tuple_ranks""".
 CHECKED += accumulator.NAMES + extended.NAMES + tuple_cases.NAMES + mutable_cases.NAMES + control_cases.NAMES
 CHECKED += projection_cases.NAMES + linear_cases.NAMES + dynamic_cases.NAMES
 CHECKED += array_cases.NAMES + cross_cases.NAMES + multi_cases.NAMES + chain_cases.NAMES
+CHECKED += forest_cases.NAMES
 CHECKED += ["Loans." + name for name in """
 snapshot_bindings Window.Independent.symm Window.apart_iff Window.pairs_iff
 Window.Valid.root_eq Window.indices_stable Window.read_atIndex Window.read_slice
@@ -247,6 +255,32 @@ Shape.sizes_small Shape.limit_small sequence_ok Shape.atIndex_ok Shape.guarded_o
 Shape.descent_ok Shape.complete Shape.correct Shape.Correct.byte_result
 Shape.schedule_length Shape.schedule_eq Controls.schedule Execution.scheduled
 matches_iff decoded_execution Execution.completed released refused""".split()]
+CHECKED += ["Forest." + name for name in """
+mem_cuts cuts_nodup Connected.site ordinary_binding Connected.recursive
+bounded posts_bound put_body projected connected Controls.endpoints Controls.paths Controls.branches
+Controls.temporaries Controls.sparse Controls.countdown
+Controls.postconditions Arg.fits_mono Call.fits_mono Code.interval_iff Shape.safe_iff Shape.interval_iff
+Controls.intervals Controls.cut_limits
+after_iff restore_lengths after_lengths choices_iff guarded_iff join_iff join_lengths Code.lengths
+array_size_bound arg_iff arg_rows required_ok Ready.arg rows_valid Code.sufficient
+Zero.lengths Arg.realize Arg.necessary granted rows_necessary
+blanks_at CanSkip.seq single_skip join_skip Code.skip Reach.after Reach.arm Code.necessary
+arrays_iff entry_iff init_iff cut_arrays_iff cut_iff loop_iff rec_iff recur_iff Entry.lengths Cut.lengths
+roots_length roots_at Zero.arrays roots_zero model input_ok straight_reach before_length before_facts
+loop_reach rec_reach Shape.sufficient Shape.necessary Shape.iff_safe
+straight_exit loop_exit rec_join_iff rec_exit posts_iff loop_exit_lengths reply_lengths
+rec_exit_lengths Shape.exit_iff
+Cursor.order Code.next_site Code.order Shape.core_order Shape.exit_order Shape.order Connected.order
+Code.writes_eq Connected.cuts_eq
+Bytes.live Bytes.set State.agree State.slot Delta.refl Delta.trans Delta.widen Delta.slot size_small
+Arg.check_ok Call.ranges_ok saved State.saved Checked.saved Arg.view_live Arg.view_size prepare_ok
+finish_ok invoke_ok Call.step_ok effect_append Vacant.of_empty Vacant.keep Vacant.slot
+read_flag Code.run_ok initial_free initial_count initial_arg State.initial State.resumed
+prepare_rec finish_rec Code.loop_ok Code.recur_ok Code.within Code.countdown_within Shape.within
+trace_off previous_get trace_get trace_box trace_cell Shape.untouched
+Shape.complete Shape.correct Shape.Correct.initial Controls.traces Controls.paths_run Controls.fail_closed
+run_put run_site_of replay_eq replay_fn matches_iff matches_interval decoded_execution
+Execution.initial Execution.postconditions Execution.untouched released refused""".split()]
 CHECKED += ["Loans." + name for name in """
 Focus.here Focus.field Focus.deref Focus.element Focus.view_at Focus.read_at Focus.write_at
 Focus.fork Focus.elements Fork.symm Fork.field Fork.element Fork.deref Fork.read_pair
@@ -320,9 +354,11 @@ Straight.changed_refused Straight.changed_false""".split() + flow_controls.NAMES
 CONTROLS += extended.CONTROLS + tuple_cases.CONTROLS + mutable_cases.CONTROLS + control_cases.CONTROLS
 CONTROLS += projection_cases.CONTROLS + linear_cases.CONTROLS + dynamic_cases.CONTROLS
 CONTROLS += array_cases.CONTROLS + cross_cases.CONTROLS + multi_cases.CONTROLS + chain_cases.CONTROLS
+CONTROLS += forest_cases.CONTROLS
 GENERATED = [*extended.MODULES, *tuple_cases.MODULES, *mutable_cases.MODULES, *control_cases.MODULES]
 GENERATED += projection_cases.MODULES + linear_cases.MODULES + dynamic_cases.MODULES
 GENERATED += array_cases.MODULES + cross_cases.MODULES + multi_cases.MODULES + chain_cases.MODULES
+GENERATED += forest_cases.MODULES
 
 
 def replay(directory, name):

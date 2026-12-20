@@ -44,7 +44,7 @@ python3 -B formal/lean/audit/S1/check.py --release --controls --kamotsu target/r
 
 `--release` selects the Rust build for the observer. Without `--kamotsu`,
 the command still observes the compiler and runs the Lean checks, but skips
-native releases. Without `--controls`, it observes the 74 original programs
+native releases. Without `--controls`, it observes the 78 original programs
 and skips their source mutations.
 The script builds all Lean modules in a new temporary directory, replays each
 with `leanchecker` and audits the transitive dependencies of the named
@@ -734,6 +734,45 @@ an oversized slice, an empty shared slice after two grants, a cut above
 the entry limit, subtraction underflow, stalled recursion and an incorrect
 third length.
 
+## Computed slices across a variable number of arrays
+
+[ForestDecode](ForestDecode.lean) accepts a list of independently sized
+mutable byte arrays, an index and a byte. A caller can sequence calls,
+nest tests of `k < limit`, execute either arm and continue after the join.
+The counter `k` is the input, a decremented loop variable or the argument
+of the next recursive invocation. Each allocation success passes three
+distinct roots and the moved box to the same `put` helper. Each slice is
+`k + lo .. k + hi` with its own two constants. The caller can specify
+output lengths in any order, including for roots that it only reads.
+
+[ForestGoals](ForestGoals.lean) generates the six checked additions,
+six range comparisons and three nonemptiness obligations at each site.
+[ForestFlow](ForestFlow.lean) keeps the two arms' local binders separate
+when generating their obligations. The continuation sees both sets of
+variables and the facts guarded by their respective conditions.
+[ForestOrder](ForestOrder.lean) connects every ordered ID to the decoded
+sites, outer control and contracts. The loop cut selects exactly the
+roots appearing in exclusive loans and preserves each other input.
+
+[ForestReach](ForestReach.lean) constructs a valuation for each selected
+site after earlier allocations fail. [ForestPosts](ForestPosts.lean)
+checks that return premises are satisfiable independently of the claimed
+lengths. [ForestInterval](ForestInterval.lean) proves the decision over
+each counter interval, including empty intervals and an example spanning
+all 64-bit inputs. [ForestRelease](ForestRelease.lean) relates the
+decision to the complete inventory, including counter descent and exit
+clauses. Its execution theorem uses the [decoded plans](ForestReplay.lean)
+and counts every attempted allocation. The [byte trace](ForestRunOrigin.lean)
+follows copies across roots and offsets back to an input byte or a
+specific successful allocation. Option and box slots are empty on return.
+
+The [four compiled fixtures](forest_inputs.py) cover 193 obligations.
+Nine edits exercise an empty shared slice, a late out-of-bounds write,
+an oversized slice, reversed endpoints, addition overflow, the last
+recursive root, a shared root above the entry limit at a loop cut,
+invariant entry and a false length. Each failure has a Lean counterexample
+to the exact row refused by the native release.
+
 ## Remaining boundary
 
 [Inventory](inventory.py) checks the host operations against both the
@@ -747,11 +786,11 @@ of the remaining decoded programs and contracts, a proof relating the Rust
 version allocator, joins, loop masks and rule order to the model, and checks
 for the production intrinsic and host adapters. Host reply restrictions are
 runtime assumptions. Task handle discipline and the full runtime scheduler
-trace also need a production bridge. The three-array proof fixes the
-helper body, the number of roots, the order of formal modes and one
-moved box per successful site. Arbitrary root sets, mixed calls inside
-nested guards, nonempty alternatives, nested loops, nested places,
-multiple moved owners in a call and other helper bodies remain open.
+trace also need a production bridge. The nested mixed proof fixes the
+helper body, three distinct arrays per call, the formal modes and one
+moved box per success. Independent index expressions, data-dependent
+guards, nested loops, nested places, several disjoint loans on one root
+alongside other roots and multiple moved owners per call remain open.
 Partial moves, other noncopy aggregates, allocator and destructor
 behavior, indirect calls, mutual recursion, public contract cases and
 procedures allowed to diverge remain open. The per-call
