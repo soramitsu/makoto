@@ -7,8 +7,20 @@ right subtree runs only on the edge where its value is needed. -/
 namespace Makoto.S1.Weighted
 open Forest (Action)
 
+def Cmp.binary : Cmp → Binary
+  | .lt => .lt
+  | .gt => .gt
+  | .le => .le
+  | .ge => .ge
+  | .eq => .eq
+  | .ne => .ne
+
 def Guard.run : Guard → Nat → Nat → Nat → Frame → Option Frame
-  | .cmp l r gt,site,src,dst,s => Nest.pairCode l r gt site src dst s
+  | .cmp l r op,site,src,dst,s => do
+    let t ← l.read site src dst s
+    let u ← r.read (site+3) src (dst+3) t
+    (execute ⟨6,site+6⟩ u (.bind (dst+6) (.binary op.binary
+      (.copy (dst+2)) (.copy (dst+5))))).toOption
   | .neg p,site,src,dst,s => do
     let t ← p.run site src dst s
     (execute ⟨6,site+p.sites⟩ t (.bind (dst+p.slots) (.unary .not (.copy (dst+p.result))))).toOption

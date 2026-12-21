@@ -21,13 +21,15 @@ import flow_terms
 import forest_cases
 import grid_cases
 import host_table
+import interleave_cases
 import linear_cases
 import multi_cases
 import mutable_cases
 import nest_cases
-import weighted_cases
 import projection_cases
+import signed_scale
 import tuple_cases
+import weighted_cases
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
@@ -499,4 +501,6 @@ end {label}
         grid_cases.generate(directory, exe, work, controls, kamotsu)
         nest_cases.generate(directory, exe, work, controls, kamotsu)
         weighted_cases.generate(directory, exe, work, controls, kamotsu)
+        signed_scale.generate(directory, exe, work, controls, kamotsu)
+        interleave_cases.generate(directory, exe, work, controls, kamotsu)
     print(f"Observed {info['core']} and {len(info['goals'])} ordered rules-2 statements", flush=True)

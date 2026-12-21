@@ -2,7 +2,9 @@ import WeightedSyntax
 
 /-! Remember strict comparisons along the path to each read. The
 key includes the complete index expression. Comparisons such as a < b
-and b > a share a key. Equal values cannot satisfy a strict test. -/
+and b > a share a key. Non-strict tests negate a strict comparison.
+Equality rules out both strict orders, so a later comparison with the
+same operands can reuse either fact, even in reverse order. -/
 namespace Makoto.S1.Weighted
 open Nest (Load)
 open Forest (Roots)
@@ -58,10 +60,49 @@ theorem pair_ok (prev : h.TrueAt k u a) (pass : pair h l r next = true) :
   · simpa [ok] using pass.2
   simpa [ok] using pass.1
 
+private def equalPair (h : History) (l r : Load) (f : Bool → History → Bool) :=
+  pair h l r fun lt t => if lt then f false t else pair t r l fun gt => f (!gt)
+
+private theorem equalPair_ok (prev : h.TrueAt k u a) (pass : equalPair h l r next = true) :
+    ∃ t : History, t.TrueAt k u a ∧ next (decide (l.value k u a = r.value k u a)) t = true := by
+  obtain ⟨t,ok,step⟩ := pair_ok prev pass
+  split at step
+  · rename_i lt
+    have := of_decide_eq_true lt
+    exact ⟨t,ok,by rwa [decide_eq_false (by omega)]⟩
+  rename_i ge
+  obtain ⟨v,good,done⟩ := pair_ok ok step
+  refine ⟨v,good,?_⟩
+  have : ¬ l.value k u a < r.value k u a := fun h => ge (decide_eq_true h)
+  rw [← decide_not] at done
+  rw [← show decide (l.value k u a = r.value k u a) =
+    decide (¬r.value k u a < l.value k u a) by rw [decide_eq_decide]; omega] at done
+  exact done
+
+def Cmp.check (op : Cmp) (h : History) (l r : Load) (f : Bool → History → Bool) :=
+  match op with
+  | .lt => pair h l r f
+  | .gt => pair h r l f
+  | .le => pair h r l fun b => f (!b)
+  | .ge => pair h l r fun b => f (!b)
+  | .eq => equalPair h l r f
+  | .ne => equalPair h l r fun b => f (!b)
+
+theorem Cmp.checked {op : Cmp} (prev : h.TrueAt k u a) (pass : op.check h l r next = true) :
+    ∃ t : History, t.TrueAt k u a ∧ next (op.value l r k u a) t = true := by
+  cases op with
+  | lt | gt => exact pair_ok prev pass
+  | eq => exact equalPair_ok prev pass
+  | le | ge =>
+    rw [check] at pass
+    simpa only [value,test,ge_iff_le,← decide_not,Int.not_lt] using pair_ok prev pass
+  | ne =>
+    rw [check] at pass
+    simpa only [value,test,ne_eq,decide_not] using equalPair_ok prev pass
+
 def Guard.check (ns : List Nat) (m hi : Nat) :
     Guard → History → (Bool → History → Bool) → Bool
-  | .cmp l r gt, h, f => decide (l.Fits ns m hi ∧ r.Fits ns m hi) &&
-    (if gt then pair h r l f else pair h l r f)
+  | .cmp l r op, h, f => decide (l.Fits ns m hi ∧ r.Fits ns m hi) && op.check h l r f
   | .neg p, h, f => p.check ns m hi h (fun v t => f (!v) t)
   | .join e p q, h, f =>
     p.check ns m hi h (fun v t => if v = e then f e t else q.check ns m hi t f)
@@ -70,13 +111,13 @@ theorem Guard.checked (prev : h.TrueAt k u a) (bound : k ≤ m) (le : u ≤ hi)
     (pass : g.check ns m hi h next = true) :
     g.Safe ns k u a ∧ ∃ t : History, t.TrueAt k u a ∧ next (g.eval k u a) t = true := by
   induction g generalizing h next with
-  | cmp l r gt =>
+  | cmp l r op =>
     rw [check,Bool.and_eq_true,decide_eq_true_eq] at pass
     have inside (x : Load) (v : x.Fits ns m hi) : x.Fits ns k u := by
       cases i : x.index.inner <;>
         simp [Load.Fits,Grid.Index.atPoint,Grid.Index.base,i] at v ⊢ <;> omega
     refine ⟨⟨inside l pass.1.1,inside r pass.1.2⟩,?_⟩
-    cases gt <;> exact pair_ok prev pass.2
+    exact Cmp.checked prev pass.2
   | neg p ih =>
     rw [check] at pass
     exact ih prev pass

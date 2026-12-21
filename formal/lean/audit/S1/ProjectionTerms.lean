@@ -31,6 +31,10 @@ inductive E : Kind → Type where
   | flag (b : Bool) : E .flag
   | flagLt (x y : E .int) : E .flag
   | flagGt (x y : E .int) : E .flag
+  | flagLe (x y : E .int) : E .flag
+  | flagGe (x y : E .int) : E .flag
+  | flagIntEq (x y : E .int) : E .flag
+  | flagIntNe (x y : E .int) : E .flag
   | bnot (x : E .flag) : E .flag
   | mul (x y : E .int) : E .int
   | bound : E .int
@@ -81,6 +85,10 @@ def E.eval (ρ : Env) (w : Int) : {k : Kind} → E k → k.denote
   | _,.flag b => b
   | _,.flagLt a b => decide ((a.eval ρ w : Int) < b.eval ρ w)
   | _,.flagGt a b => decide ((a.eval ρ w : Int) > b.eval ρ w)
+  | _,.flagLe a b => decide ((a.eval ρ w : Int) ≤ b.eval ρ w)
+  | _,.flagGe a b => decide ((a.eval ρ w : Int) ≥ b.eval ρ w)
+  | _,.flagIntEq a b => decide ((a.eval ρ w : Int) = b.eval ρ w)
+  | _,.flagIntNe a b => decide ((a.eval ρ w : Int) ≠ b.eval ρ w)
   | _,.bnot x => !(x.eval ρ w : Bool)
   | _,.mul a b => (a.eval ρ w : Int) * b.eval ρ w
   | _,.bound => w
@@ -125,6 +133,7 @@ def E.scoped (bs : List Decl) (inner : Bool) : {k : Kind} → E k → Bool
   | _,.mul a b | _,.add a b | _,.ne a b | _,.sub a b | _,.put a _ b | _,.get a b | _,.eq a b
   | _,.bytesEq a b | _,.pairEq a b
   | _,.flagEq a b | _,.flagLt a b | _,.flagGt a b
+  | _,.flagLe a b | _,.flagGe a b | _,.flagIntEq a b | _,.flagIntNe a b
   | _,.lt a b | _,.le a b | _,.gt a b | _,.and a b | _,.or a b | _,.imp a b =>
     a.scoped bs inner && b.scoped bs inner
   | _,.update a b c | _,.listSet a b c | _,.slice a b c =>

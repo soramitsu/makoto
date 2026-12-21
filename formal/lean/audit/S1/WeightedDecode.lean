@@ -53,9 +53,16 @@ private def readPair (r d dst site : Nat) : List Schema.Stmt → Option Guard
   | [a,b,c,x,y,z,⟨.Let flag (.Binary op (.Copy i) (.Copy j)),s,_⟩] => do
     let left ← readLoad r d dst site a b c
     let right ← readLoad r d (dst+3) (site+3) x y z
-    let gt ← match op with | .Lt => some false | .Gt => some true | _ => none
+    let cmp ← match op with
+      | .Lt => some Cmp.lt
+      | .Gt => some Cmp.gt
+      | .Le => some Cmp.le
+      | .Ge => some Cmp.ge
+      | .Eq => some Cmp.eq
+      | .Ne => some Cmp.ne
+      | _ => none
     guard (s == site+6 && i == dst+2 && j == dst+5 && flag == dst+6)
-    return .cmp left right gt
+    return .cmp left right cmp
   | _ => none
 
 -- Each suffix operator consumes at least one declared temporary.
@@ -232,12 +239,12 @@ theorem coefficients :
 private def add (dst site src : Nat) : Schema.Stmt :=
   ⟨.Let dst (.Binary .Add (.Copy src) (.Const (.Int "1" .Usize))),site,sp⟩
 
-private def pair (dst site src : Nat) : List Schema.Stmt :=
+private def pair (dst site src : Nat) (op : Schema.BinOp := .Lt) : List Schema.Stmt :=
   [add dst site src,⟨.BoundsCheck (dst+1) (.Copy dst) ⟨0,[]⟩,site+1,sp⟩,
    ⟨.Let (dst+2) (.Load ⟨0,[.Index (dst+1)]⟩),site+2,sp⟩,
    add (dst+3) (site+3) 10,⟨.BoundsCheck (dst+4) (.Copy (dst+3)) ⟨0,[]⟩,site+4,sp⟩,
    ⟨.Let (dst+5) (.Load ⟨0,[.Index (dst+4)]⟩),site+5,sp⟩,
-   ⟨.Let (dst+6) (.Binary .Lt (.Copy (dst+2)) (.Copy (dst+5))),site+6,sp⟩]
+   ⟨.Let (dst+6) (.Binary op (.Copy (dst+2)) (.Copy (dst+5))),site+6,sp⟩]
 
 private def tree (neg branch rhs src inner out : Nat) (skip : Bool) : List Schema.Stmt :=
   let body := pair 23 20 13 ++
@@ -248,9 +255,17 @@ private def tree (neg branch rhs src inner out : Nat) (skip : Bool) : List Schem
     [⟨.Let 21 (.Unary .Not (.Copy neg)),17,sp⟩,
      ⟨.If (.Copy branch) [⟨.Let 22 (.Use (.Const (.Bool true))),19,sp⟩] body,18,sp⟩]
 
-private def cmp : Guard := .cmp ⟨0,⟨true,1⟩⟩ ⟨0,⟨false,1⟩⟩ false
+private def cmp : Guard := .cmp ⟨0,⟨true,1⟩⟩ ⟨0,⟨false,1⟩⟩ .lt
 private def expr : Guard := .join true (.neg cmp) (.join false cmp cmp)
 private def parse := readTree 3 1 14 10 24
+
+theorem comparisons :
+    parse (pair 14 10 13 .Le) = some (.cmp ⟨0,⟨true,1⟩⟩ ⟨0,⟨false,1⟩⟩ .le) ∧
+    parse (pair 14 10 13 .Ge) = some (.cmp ⟨0,⟨true,1⟩⟩ ⟨0,⟨false,1⟩⟩ .ge) ∧
+    parse (pair 14 10 13 .Eq) = some (.cmp ⟨0,⟨true,1⟩⟩ ⟨0,⟨false,1⟩⟩ .eq) ∧
+    parse (pair 14 10 13 .Ne) = some (.cmp ⟨0,⟨true,1⟩⟩ ⟨0,⟨false,1⟩⟩ .ne) ∧
+    parse (pair 14 10 13 .Add) = none := by
+  decide +kernel
 
 theorem nested :
     parse (tree 20 21 28 13 37 30 false) = some expr ∧

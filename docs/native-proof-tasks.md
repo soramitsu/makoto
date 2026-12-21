@@ -39,7 +39,9 @@ and [acceptance checklist](../examples/0.2/DEFINITION-OF-DONE.md) describe the s
 [nested mixed call theorem](../formal/lean/audit/S1/ForestRelease.lean),
 [nested countdown theorem](../formal/lean/audit/S1/GridRelease.lean),
 [running sum and short-circuit theorem](../formal/lean/audit/S1/NestRelease.lean),
-[weighted countdown and Boolean tree theorem](../formal/lean/audit/S1/WeightedRelease.lean) and
+[weighted countdown and Boolean tree theorem](../formal/lean/audit/S1/WeightedRelease.lean),
+[signed scale theorem](../formal/lean/audit/S1/SignedScaleRelease.lean),
+[interleaved call theorem](../formal/lean/audit/S1/InterleaveRelease.lean) and
 [boxed ownership theorem](../formal/lean/audit/S1/LinearRelease.lean).
 Use the pinned Lean toolchain and Linux release tools in a frozen checkout
 with a separate Cargo target directory.
@@ -63,9 +65,9 @@ either S1 command to run one at a time. The release builds, locked
 rebuilds and combined assumption audit remain sequential.
 
 Kernel replay passed with and without controls. The audit checked the
-transitive assumptions of 2,066 distinct conclusions normally and 2,415 with
-controls. Across 92 fixtures, 94 source variants passed independent release
-verification and identical locked rebuilds. The release build refused 172 invalid variants
+transitive assumptions of 2,206 distinct conclusions normally and 2,584 with
+controls. Across 99 fixtures, 101 source variants passed independent release
+verification and identical locked rebuilds. The release build refused 185 invalid variants
 at the expected obligations. The original fixture has 5,049 canonical
 Core bytes with identity
 `sha256:4d6ebcd353fb0f3bfb7a80681ac671fe9f5d79df6ae41d642330f8ae9404ecbc`.
@@ -299,15 +301,16 @@ schedule. The number of attempts equals the product of the selected
 seed values.
 
 The [weighted cases](../formal/lean/audit/S1/weighted_inputs.py) cover
-274/274 obligations across five programs with 56, 60, 58, 48 and 52 goals.
-Nine source edits each reopen one obligation. Three isolate multiplication,
+330/330 obligations across six programs with 56, 60, 58, 48, 52 and 56 goals.
+Ten source edits each reopen one obligation. Three isolate multiplication,
 bias and final addition overflow before an empty inner loop. Two make
 an invalid read reachable by changing one operand in a repeated comparison.
+Another changes `>=` to `<=` and breaks the equality that guarded a load.
 
 [WeightedRelease](../formal/lean/audit/S1/WeightedRelease.lean) relates
 the decoded countdowns and ordered rows to the sum of biased, weighted
 counters and the selected call. The guards support any tree of `!`,
-`&&` and `||` over strict byte comparisons within the Core reader limits.
+`&&` and `||` over all six byte comparisons within the Core reader limits.
 [WeightedProbe](../formal/lean/audit/S1/WeightedProbe.lean) uses the same
 current byte for every occurrence of a cell in one guard.
 [WeightedRun](../formal/lean/audit/S1/WeightedRun.lean) follows changes
@@ -316,6 +319,28 @@ schedule. The [finite check](../formal/lean/audit/S1/WeightedInterval.lean)
 preserves the dependence between a counter and its weighted contribution.
 It can leave safe programs open when deciding that a path is impossible
 requires more than the [recorded comparisons](../formal/lean/audit/S1/WeightedPaths.lean).
+
+The [signed countdown cases](../formal/lean/audit/S1/signed_scale.py)
+cover 42/42 obligations across three programs. Seven edits reopen nine
+rows for product or addition overflow, invariant preservation and exit.
+[SignedScaleRelease](../formal/lean/audit/S1/SignedScaleRelease.lean)
+connects the ordered rows to checked `i64` execution. It proves the final
+value equals the initial bias plus the runtime factor times the triangular
+number of the initial counter. The cases cover a factor interval crossing
+zero and both signed extrema.
+
+The [interleaved cases](../formal/lean/audit/S1/interleave_inputs.py)
+cover 162/162 obligations across three programs with 59, 75 and 28 goals.
+Five edits each reopen one row for an inner or outer endpoint, invariant
+entry, a length contract or a runtime product. The
+[interleaved call proof](../formal/lean/audit/S1/InterleaveRelease.lean)
+permits arbitrary sequences of calls and nested countdowns within the
+reader limits. Each loop multiplies its decremented counter by a shared
+runtime `usize` scale. The continuation uses the enclosing index.
+[InterleaveNecessary](../formal/lean/audit/S1/InterleaveNecessary.lean)
+realizes the maximal product at a positive cut and reaches each call
+by declining earlier allocations. [InterleaveRun](../formal/lean/audit/S1/InterleaveRun.lean)
+tracks the exact allocation attempts, byte origins and owning slots.
 
 A separate [four-call regression](../crates/kamotsu/src/native_proof/replay_tests/linear4.rs)
 exercises native proof search on the first and third output lengths.
@@ -350,9 +375,10 @@ library replayed 2,804/2,804. The ignored tests require the historical
 Git objects in the three library repositories.
 
 **First open proof families.** Extend mixed calls beyond three distinct
-roots per site. Cover runtime and signed coefficients, predicates beyond
-strict byte comparisons and calls interleaved with loops at different
-depths. Cover same-root disjoint loans with other roots, nested places,
+roots per site. Combine data-dependent branches with interleaved calls.
+Cover signed expressions in slice bounds, runtime weights accumulated
+across levels, comparisons of computed values and predicates on other
+types. Cover same-root disjoint loans with other roots, nested places,
 additional helper bodies, arbitrary argument orders and multiple moved
 owners per call.
 Cover partial moves, aggregate drops, allocator behavior and public

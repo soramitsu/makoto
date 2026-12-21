@@ -20,7 +20,7 @@ theorem Guard.necessary (tiny : ∀ n ∈ q.sizes, n ≤ 65535)
     (pre : ∀ ρ, Fills ρ 0 xs → Fixed q s k u a ρ ∧ Holds ρ hs) :
     p.Safe q.sizes k u a := by
   induction p generalizing r site t vs hs xs with
-  | cmp l x gt =>
+  | cmp l x _ =>
     obtain ⟨first,second⟩ := ArrayCall.valid_append.mp valid
     have h := full (xs ++ (sample l k u a ++ sample x k u a))
     rw [fills_append,Nat.zero_add,width,fills_append] at h

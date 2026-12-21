@@ -19,6 +19,7 @@ import extended
 import flow_controls
 import forest_cases
 import grid_cases
+import interleave_cases
 import inventory
 import linear_cases
 import loan_matrix
@@ -27,6 +28,7 @@ import mutable_cases
 import nest_cases
 import production
 import projection_cases
+import signed_scale
 import tuple_cases
 import weighted_cases
 
@@ -90,7 +92,13 @@ WeightedDecodeOrder
 WeightedBytes WeightedCuts WeightedGuard WeightedSufficient WeightedModels WeightedReach
 WeightedProbe WeightedNecessary WeightedRunCode WeightedDecodeReplay WeightedRunGuard
 WeightedRunBranch WeightedRunSchedule WeightedRunArithmetic WeightedRunLevels
-WeightedRun WeightedRunExamples WeightedRelease""".split()
+WeightedRun WeightedRunExamples WeightedRelease
+SignedScaleSyntax SignedScaleDecode SignedScaleGoals SignedScaleRows SignedScaleValid
+SignedScaleRun SignedScaleRelease
+InterleaveSyntax InterleaveDecodePlans InterleaveDecode InterleaveGoals InterleaveDecodeOrder
+InterleaveSufficient InterleaveReach InterleaveNecessary InterleaveRunCode InterleaveDecodeReplay
+InterleaveRunSchedule InterleaveRunCountdown InterleaveRunBlock InterleaveRun
+InterleaveRunExamples InterleaveRelease""".split()
 CHECKED = """run_safe terminates Terminates.completes sound Forward.exact_wp Forward.exact
 Forward.sound Join.join Join.distinct Join.continuation
 Cuts.intersection Cuts.history Cuts.allocated Cuts.increasing Cuts.distinct Cuts.entry
@@ -197,6 +205,7 @@ CHECKED += accumulator.NAMES + extended.NAMES + tuple_cases.NAMES + mutable_case
 CHECKED += projection_cases.NAMES + linear_cases.NAMES + dynamic_cases.NAMES
 CHECKED += array_cases.NAMES + cross_cases.NAMES + multi_cases.NAMES + chain_cases.NAMES
 CHECKED += forest_cases.NAMES + grid_cases.NAMES + nest_cases.NAMES + weighted_cases.NAMES
+CHECKED += signed_scale.NAMES + interleave_cases.NAMES
 CHECKED += ["Loans." + name for name in """
 snapshot_bindings Window.Independent.symm Window.apart_iff Window.pairs_iff
 Window.Valid.root_eq Window.indices_stable Window.read_atIndex Window.read_slice
@@ -301,6 +310,7 @@ Shape.complete Shape.correct Shape.Correct.initial Controls.traces Controls.path
 run_put run_site_of replay_eq replay_fn matches_iff matches_interval decoded_execution
 Execution.initial Execution.postconditions Execution.untouched released refused""".split()]
 CHECKED += ["Grid." + name for name in """
+decrement
 Shape.post_roots Shape.mem_cuts Shape.cuts_nodup Connected.site Connected.helper index_source
 bounded put_body
 projected connected Controls.endpoints Controls.ownership Controls.guard_paths Controls.countdowns
@@ -342,6 +352,7 @@ Shape.correct Shape.Correct.initial Controls.reread Controls.mixed_results Contr
 matches_iff matches_interval decoded_execution Execution.postconditions Execution.untouched
 Execution.initial released refused""".split()]
 CHECKED += ["Weighted." + name for name in """
+Cmp.fact_iff Cmp.checked Controls.comparisons Controls.compare_reads
 Shape.mem_cuts Shape.cuts_nodup Shape.post_roots source_slots Connected.site Connected.helper
 load_source bounded put_body projected connected Controls.coefficients Controls.nested
 Controls.traversal Controls.temporaries History.extend pair_ok Guard.checked arg_inside call_inside
@@ -360,6 +371,25 @@ accumulate_ok budget_le Shape.levels_ok Shape.complete Shape.correct Shape.Corre
 Controls.reread Controls.mixed_results Controls.impossible_arm Controls.skipped_reads
 Controls.overflow matches_iff sufficient_release decoded_execution Execution.postconditions
 Execution.untouched Execution.initial released refused""".split()]
+CHECKED += ["Interleave." + name for name in """
+mem_cuts cuts_nodup Shape.post_roots fits_mono Connected.site Connected.helper bounded put_body
+projected connected Controls.indices Controls.traversal Controls.shadows Code.next_site
+Code.order Shape.exit_order Shape.order Connected.order Code.writes_eq Connected.cuts_eq
+entry_iff Cut.lengths Code.lengths Cut.sub_ok Cut.product_ok Code.sufficient first_ready
+first_reach Reach.after Inputs.seed_eq seed_small Cut.init_ok Reach.cut Reach.sub product_eq
+Reach.body entry_bound product_bound Code.necessary Code.exit_reach Shape.exit_iff
+Shape.iff_safe run_put run_site_of replay_fn Code.Free.of_empty Code.Free.keep mem_rounds
+rounds_length Code.attempts_length Shape.schedule_length seed_mono Code.within Shape.within
+Code.attempted Shape.untouched countdown_ok start_ok Params.keep scale_ok Code.run_ok
+Shape.correct Shape.Correct.initial Controls.indices_and_draws Controls.nested_run
+Controls.checked_scale matches_iff decoded_execution Execution.postconditions
+Execution.untouched Execution.initial released refused""".split()]
+CHECKED += ["SignedScale." + name for name in """
+Shape.input_bounds Shape.corners_safe projected signed_literals matches_unique append cons one
+checks_iff valid_append conditions word_iff bind_iff inv_iff exit_iff entry_iff cut_iff
+scaled_iff added_iff body_iff Shape.at_cut Shape.sufficient probe_cut Shape.necessary
+Shape.valid_iff body_ok countdown_ok Shape.correct matches_iff checked released refused
+Controls.results Controls.overflow""".split()]
 CHECKED += ["Loans." + name for name in """
 Focus.here Focus.field Focus.deref Focus.element Focus.view_at Focus.read_at Focus.write_at
 Focus.fork Focus.elements Fork.symm Fork.field Fork.element Fork.deref Fork.read_pair
@@ -434,10 +464,12 @@ CONTROLS += extended.CONTROLS + tuple_cases.CONTROLS + mutable_cases.CONTROLS + 
 CONTROLS += projection_cases.CONTROLS + linear_cases.CONTROLS + dynamic_cases.CONTROLS
 CONTROLS += array_cases.CONTROLS + cross_cases.CONTROLS + multi_cases.CONTROLS + chain_cases.CONTROLS
 CONTROLS += forest_cases.CONTROLS + grid_cases.CONTROLS + nest_cases.CONTROLS + weighted_cases.CONTROLS
+CONTROLS += signed_scale.CONTROLS + interleave_cases.CONTROLS
 GENERATED = [*extended.MODULES, *tuple_cases.MODULES, *mutable_cases.MODULES, *control_cases.MODULES]
 GENERATED += projection_cases.MODULES + linear_cases.MODULES + dynamic_cases.MODULES
 GENERATED += array_cases.MODULES + cross_cases.MODULES + multi_cases.MODULES + chain_cases.MODULES
 GENERATED += forest_cases.MODULES + grid_cases.MODULES + nest_cases.MODULES + weighted_cases.MODULES
+GENERATED += signed_scale.MODULES + interleave_cases.MODULES
 
 
 def replay(directory, name):

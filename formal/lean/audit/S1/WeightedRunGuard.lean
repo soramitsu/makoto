@@ -21,6 +21,17 @@ private theorem negate (site dst : Nat) {b : Bool} (slot : s src = some (.scalar
   simp [execute,eval,operand,readSlot,slot,Value.allowed,guard,need,Bind.bind,Except.bind]
   rfl
 
+private theorem compare (site : Nat) (op : Cmp) {y z : Int}
+    (left : s (dst+2) = some (.num .u8 y)) (right : s (dst+5) = some (.num .u8 z)) :
+    execute ⟨6,site⟩ s (.bind (dst+6) (.binary op.binary (.copy (dst+2)) (.copy (dst+5)))) =
+      .ok (setSlot s (dst+6) (some (.scalar (.flag (op.test y z))))) := by
+  have l : operand s (.copy (dst+2)) = some (.num .u8 y,s) := by
+    simp [operand,readSlot,left,Value.num,Value.allowed,guard]
+  have r : operand s (.copy (dst+5)) = some (.num .u8 z,s) := by
+    simp [operand,readSlot,right,Value.num,Value.allowed,guard]
+  simp only [execute,eval,l,r,need,Bind.bind,Except.bind]
+  cases op <;> rfl
+
 theorem Guard.run_ok (g : Guard) (site : Nat)
     (base : State ns s a) (idx : Counters s src last sum)
     (far : ns.length ≤ src) (early : src+6 < dst) (tiny : ∀ z ∈ ns, z ≤ 65535)
@@ -29,10 +40,21 @@ theorem Guard.run_ok (g : Guard) (site : Nat)
       t (dst+g.result) = some (.scalar (.flag (g.eval last sum a))) ∧
       Delta ns.length dst (dst+g.slots) s t := by
   induction g generalizing site dst s with
-  | cmp l r gt =>
+  | cmp l r op =>
     rw [Bounded] at ord
     rw [Safe] at safe
-    exact Nest.pairCode_ok site gt base idx far early tiny ord.1 ord.2 safe.1 safe.2
+    obtain ⟨t,readL,stored,x,d⟩ := Nest.Load.read_ok (dst := dst) site base idx far early
+      tiny ord.1 safe.1
+    obtain ⟨u,readR,fixed,y,e⟩ := Nest.Load.read_ok (dst := dst+3) (site+3) stored
+      (idx.keep d far early) far (by omega) tiny ord.2 safe.2
+    have test := compare (dst := dst) (site+6) op ((e.off _ (by omega) (by omega)).trans x) y
+    let v := setSlot u (dst+6) (some (.scalar (.flag (op.value l r last sum a))))
+    simp only [slots,result,eval]
+    refine ⟨v,?_,fixed.slot _ (by omega),if_pos rfl,?_⟩
+    · simp only [run,readL,readR,test,Except.toOption,Bind.bind,Option.bind]
+      rfl
+    exact (d.widen (by omega) (by omega)).trans ((e.widen (by omega) (by omega)).trans
+      (Delta.slot u _ (by omega) (by omega)))
   | neg p ih =>
     obtain ⟨t,done,state,flag,d⟩ := ih site base idx early ord safe
     let v := setSlot t (dst+p.slots) (some (.scalar (.flag (!p.eval last sum a))))

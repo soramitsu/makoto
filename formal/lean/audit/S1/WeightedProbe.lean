@@ -57,7 +57,7 @@ theorem sample_facts (tiny : ∀ n ∈ q.sizes, n ≤ 65535) (bound : l.Bounded 
 namespace Guard
 
 def cells (k u : Nat) (a : Roots) : Guard → List Cell
-  | .cmp l h gt => sample l k u a ++ sample h k u a ++ [bit (Nest.pairValue l h gt k u a)]
+  | .cmp l h op => sample l k u a ++ sample h k u a ++ [bit (op.value l h k u a)]
   | .neg p => p.cells k u a ++ [bit (!p.eval k u a)]
   | .join e p b =>
     let y := b.eval k u a
@@ -78,17 +78,18 @@ theorem realize (tiny : ∀ n ∈ q.sizes, n ≤ 65535) (bound : g.Bounded q.siz
     (h : Fills ρ r (g.cells k u a)) :
     Holds ρ (g.facts s r) ∧ ρ.flags (g.out r) = g.eval k u a := by
   induction g generalizing r with
-  | cmp l x gt =>
+  | cmp l x op =>
     rw [cells,fills_append,fills_append] at h
     obtain ⟨⟨left,right⟩,last⟩ := h
     have first := sample_facts tiny bound.1 ok fixed safe.1 left
     have second := sample_facts tiny bound.2 ok fixed safe.2 right
-    have tag : ρ.flags (r+6) = Nest.pairValue l x gt k u a := (fills_cons.mp last).1.2.1
+    have tag : ρ.flags (r+6) = op.value l x k u a := (fills_cons.mp last).1.2.1
     refine ⟨holds_append.mpr ⟨holds_append.mpr ⟨first,second⟩,Cross.holds_one.mpr ?_⟩,tag⟩
     have one := load_value bound.1 ok fixed.current fixed.pt safe.1 first
     have two := load_value bound.2 ok fixed.current fixed.pt safe.2 second
     change ρ.ints (r+5) = x.value k u a at two
-    cases gt <;> simp [Nest.compareFact,E.eval,tag,Nest.pairValue,one,two]
+    rw [Cmp.fact_iff,one,two]
+    exact tag
   | neg p ih =>
     rw [cells,fills_append,width] at h
     obtain ⟨body,flag⟩ := ih bound safe h.1

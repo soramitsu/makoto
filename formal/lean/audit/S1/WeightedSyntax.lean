@@ -17,8 +17,24 @@ def Layer.seed (d : Layer) (i j : Nat) := if d.second then j else i
 def Layer.next (d : Layer) (u n : Nat) := u + d.bias + n * d.weight
 def Layer.Bounded (d : Layer) := d.cap < 2^64 ∧ d.weight < 2^64 ∧ d.bias < 2^64
 
+inductive Cmp where
+  | lt | gt | le | ge | eq | ne
+  deriving DecidableEq
+
+def Cmp.test (op : Cmp) (x y : Int) : Bool :=
+  match op with
+  | .lt => decide (x < y)
+  | .gt => decide (x > y)
+  | .le => decide (x ≤ y)
+  | .ge => decide (x ≥ y)
+  | .eq => decide (x = y)
+  | .ne => decide (x ≠ y)
+
+def Cmp.value (op : Cmp) (l r : Nest.Load) (k u : Nat) (a : Roots) :=
+  op.test (l.value k u a) (r.value k u a)
+
 inductive Guard where
-  | cmp (left right : Nest.Load) (gt : Bool)
+  | cmp (left right : Nest.Load) (op : Cmp)
   | neg (a : Guard)
   | join (either : Bool) (a b : Guard)
   deriving DecidableEq
@@ -57,7 +73,7 @@ instance instDecidableBounded : (g : Guard) → (n : Nat) → Decidable (g.Bound
     exact @instDecidableAnd _ _ (instDecidableBounded a n) (instDecidableBounded b n)
 
 def eval : Guard → Nat → Nat → Roots → Bool
-  | .cmp l r gt, k, u, a => Nest.pairValue l r gt k u a
+  | .cmp l r op, k, u, a => op.value l r k u a
   | .neg p, k, u, a => !(p.eval k u a)
   | .join either p q, k, u, a =>
     if p.eval k u a = either then either else q.eval k u a

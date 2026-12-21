@@ -29,6 +29,21 @@ def Shape.initialScope (q : Shape) : Scope :=
 
 def Scope.view (s : Scope) : Nest.Scope := ⟨s.depth,s.base,s.last,s.sum,s.root,s.vs,s.hs⟩
 
+def Cmp.fact (op : Cmp) (r : Nat) : E .prop :=
+  let x := E.iv (r+2)
+  let y := E.iv (r+5)
+  .flagEq (.fv (r+6)) (match op with
+    | .lt => .flagLt x y
+    | .gt => .flagGt x y
+    | .le => .flagLe x y
+    | .ge => .flagGe x y
+    | .eq => .flagIntEq x y
+    | .ne => .flagIntNe x y)
+
+theorem Cmp.fact_iff (op : Cmp) (ρ : Env) (r : Nat) :
+    (op.fact r).eval ρ 0 ↔ ρ.flags (r+6) = op.test (ρ.ints (r+2)) (ρ.ints (r+5)) := by
+  cases op <;> rfl
+
 namespace Guard
 
 def flag (t v : Nat) : Decl := ("t" ++ toString t ++ "_" ++ toString v,.flag)
@@ -54,7 +69,7 @@ def merge (e : Bool) (f v n : Nat) (rhs : Facts) : Facts :=
     [.imp y (copy (v+n+2) (if e then v else v+n)),.imp z (copy (v+n+2) (v+n+1))]
 
 def facts (s : Scope) : Guard → Nat → Facts
-  | .cmp l h gt, r => l.facts s.view r ++ h.facts s.view (r+3) ++ [Nest.compareFact gt r]
+  | .cmp l h op, r => l.facts s.view r ++ h.facts s.view (r+3) ++ [op.fact r]
   | .neg a, r =>
     a.facts s r ++ [.flagEq (.fv (r+a.binders)) (.bnot (.fv (a.out r)))]
   | .join e a b, r =>

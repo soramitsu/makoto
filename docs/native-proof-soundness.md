@@ -59,9 +59,11 @@ The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
    add 193 goals and nine failures. The [two-loop cases](../formal/lean/audit/S1/grid_cases.py)
    add 133 goals and ten false rows in nine edits. The [nested sum cases](../formal/lean/audit/S1/nest_cases.py)
    add 304 goals and fourteen false rows in thirteen edits. The [weighted cases](../formal/lean/audit/S1/weighted_cases.py)
-   add 274 goals and nine failures. Across all 92 fixtures, 94 source
+   add 330 goals and ten failures. The [signed factor cases](../formal/lean/audit/S1/signed_scale.py)
+   add 42 goals and nine false rows in seven edits. The [interleaved cases](../formal/lean/audit/S1/interleave_cases.py)
+   add 162 goals and five failures. Across all 99 fixtures, 101 source
    variants pass independent verification and locked rebuilds.
-   The release gate refuses 172 other variants. Source diagnostics
+   The release gate refuses 185 other variants. Source diagnostics
    for invalid loans and moves are counted separately.
 3. The [observer](../formal/lean/audit/S1/production.rs) and
    [release comparisons](../formal/lean/audit/S1/production.py) still mediate
@@ -204,7 +206,7 @@ The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
    of depth within the existing Core reader's limits.
    [WeightedRelease](../formal/lean/audit/S1/WeightedRelease.lean) allows
    a literal unsigned weight and bias at each level. It covers arbitrary
-   trees of negation, conjunction and disjunction over strict byte
+   trees of negation, conjunction and disjunction over all six byte
    comparisons. The [valuation proof](../formal/lean/audit/S1/WeightedNecessary.lean)
    preserves equality of repeated reads from the same cell and requires
    safety only for the reached reads and selected call. Validity of
@@ -214,8 +216,20 @@ The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
    used by the examples is sufficient and can be conservative.
    [Execution](../formal/lean/audit/S1/WeightedRun.lean) re-evaluates
    each guard on the current arrays. The same helper and heap assumptions
-   apply. Mixed call sequences inside these loops, runtime coefficients,
-   other predicate forms and the Rust generator for all programs remain open.
+   apply. [SignedScaleRelease](../formal/lean/audit/S1/SignedScaleRelease.lean)
+   proves a separate signed countdown with a runtime factor and bias.
+   The product and sum each require an `i64` range check. Only this
+   scalar inventory accepts signed integer literals.
+   [InterleaveRelease](../formal/lean/audit/S1/InterleaveRelease.lean)
+   permits mixed calls before, inside and after nested countdowns. It
+   checks a shared runtime unsigned multiplier at each positive cut.
+   The [converse](../formal/lean/audit/S1/InterleaveNecessary.lean)
+   uses independently chosen cuts and allocation outcomes. These are
+   models of the generated hypotheses and need not be concrete runs.
+   The [execution proof](../formal/lean/audit/S1/InterleaveRun.lean)
+   checks the actual iteration counts and allocation order separately.
+   Interleaving guarded calls, signed slice arithmetic, more general
+   predicates and the Rust generator for all programs remain open.
    The [length search](../crates/kamotsu/src/native_proof/derivation/length_joins.rs)
    proposes an existing premise split followed by option constructor
    splits. The native tree checker regenerates both children at each

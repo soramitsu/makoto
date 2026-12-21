@@ -12,7 +12,7 @@ from flow_terms import items, quote
 import projection_terms
 
 
-OPS = {"le": " ≤ ", "lt": " < ", "gt": " > ", "eq": " = ",
+OPS = {"le": " ≤ ", "lt": " < ", "gt": " > ", "ge": " ≥ ", "eq": " = ", "ne": " ≠ ",
        "and": " ∧ ", "imp": " → ", "or": " ∨ ", "sub": " - ", "add": " + ", "mul": " * "}
 
 

@@ -31,6 +31,10 @@ two nested loops and a branch on a byte of the current array.
 of nested countdowns and short-circuit comparisons of current bytes.
 [WeightedRelease.lean](WeightedRelease.lean) covers weighted updates
 and Boolean trees that can read the same array or cell repeatedly.
+[SignedScaleRelease.lean](SignedScaleRelease.lean) covers a signed
+countdown with a runtime factor and initial bias.
+[InterleaveRelease.lean](InterleaveRelease.lean) covers calls before,
+inside and after nested loops with a runtime slice index multiplier.
 [LinearRelease.lean](LinearRelease.lean)
 checks by-value transfers and cleanup of boxed words.
 This maintainer audit does not raise the assurance stage of a release.
@@ -52,7 +56,7 @@ python3 -B formal/lean/audit/S1/check.py --release --controls --kamotsu target/r
 
 `--release` selects the Rust build for the observer. Without `--kamotsu`,
 the command still observes the compiler and runs the Lean checks, but skips
-native releases. Without `--controls`, it observes the 92 original programs
+native releases. Without `--controls`, it observes the 99 original programs
 and skips their source mutations.
 The script builds all Lean modules in a new temporary directory, replays each
 with `leanchecker` and audits the transitive dependencies of the named
@@ -880,7 +884,7 @@ separate traversals of the loop and guard sites and of the call plans.
 
 [WeightedGoals](WeightedGoals.lean) emits seven obligations per loop
 and four per byte comparison. A predicate is a tree of `!`, `&&` and
-`||` over pairs of byte loads compared with `<` or `>`. The left and
+`||` over byte loads compared with `<`, `>`, `<=`, `>=`, `==` or `!=`. The left and
 right subtrees may both contain joins. Only the path reaching a read
 must justify its index. Merged facts use the declaration order of both
 arms. [WeightedGuard](WeightedGuard.lean) recovers the resulting flag
@@ -898,19 +902,67 @@ the rectangle of prefix sums and last counters. This preserves the
 dependence between the final counter and its contribution to the sum,
 including a zero weight. [WeightedPaths](WeightedPaths.lean) follows
 the lazy operators and records strict byte comparisons on each path,
-normalizing `a > b` to `b < a`. It excludes self-comparisons and
-contradictory results for the same operands. Other infeasible paths
+normalizing `a > b` to `b < a` and `a <= b` to the negation of `b < a`.
+Equality excludes both strict orders. The path check rules out strict
+self-comparisons and contradictory results for the same operands. Other infeasible paths
 can leave this sufficient check inconclusive.
 
 [WeightedRun](WeightedRun.lean) proves completion for every allocation
 schedule. It tracks changed bytes between visits, their origins and
 the cleared owning slots. [Execution controls](WeightedRunExamples.lean)
 exercise a change in a later branch after an earlier write. The
-[five compiled cases](weighted_inputs.py) cover 274 obligations. Nine
+[six compiled cases](weighted_inputs.py) cover 330 obligations. Ten
 edits each reopen one row, including multiplication, bias and final
 addition overflow before an empty inner loop. Two cases hide an invalid
 read and call behind an impossible test. Changing one operand makes
-the read reachable and blocks the release.
+the read reachable and blocks the release. In the sixth case, two
+non-strict comparisons force the bytes to agree. Changing `>=` to `<=`
+makes a later disequality possible and exposes an invalid load.
+
+## Signed runtime factors
+
+[SignedScaleDecode](SignedScaleDecode.lean) reads an `i64` countdown,
+factor and initial bias. Each iteration computes `n * factor + out`
+and then decrements `n`. The signed inventory accepts negative integer
+literals and checks their exact printed form. The other scalar inventories
+retain their existing literal restrictions.
+
+[SignedScaleValid](SignedScaleValid.lean) proves that validity of the
+14 ordered obligations is equivalent to preserving the invariant and
+meeting the exit contract at every admitted cut. This includes separate
+checks for the product and sum even when a bias would cancel an overflow.
+[SignedScaleRun](SignedScaleRun.lean) proves the returned value is the
+initial bias plus the runtime factor times the triangular number of the
+initial counter. The [three cases](signed_scale.py) cover a factor
+interval crossing zero and both signed extrema. Seven edits leave nine
+false obligations for arithmetic, preservation and exit.
+
+## Calls interleaved with scaled countdowns
+
+[InterleaveDecode](InterleaveDecode.lean) reads a tree of countdowns
+and fallible slice and box calls. Each loop starts from either input
+counter. After decrementing it, the body uses the product of the new
+counter and the shared runtime `usize` scale as its index. Calls outside
+loops use the first input. A continuation resumes the enclosing index,
+keeping the effects of completed calls. Each call can choose a fresh
+triple of distinct roots and its own six endpoint offsets.
+
+[InterleaveGoals](InterleaveGoals.lean) gives each loop a cut over just
+the roots written by its body. A loop exit drops the body's binders but
+advances the version, temporary, shadow and site numbers. A call adds
+15 rows. A loop adds five rows, including a product check even for an
+empty body. [Sufficiency](InterleaveSufficient.lean) uses monotonicity
+of unsigned products and constant offsets. [Necessity](InterleaveNecessary.lean)
+sets inputs to their upper limits, takes a positive cut at its cap and
+declines earlier allocations to reach a selected call. A zero cap still
+requires entry and leaves the body unreachable.
+
+[InterleaveRun](InterleaveRun.lean) follows the actual allocation cursor
+across loop boundaries, tracks byte origins and proves that owning slots
+are vacant on return. The [three cases](interleave_inputs.py) cover
+162 obligations with nested and sibling loops, five roots, a zero scale
+and a zero-trip loop. Five edits each reopen one row for the outer or
+inner slice, invariant entry, returned length or product overflow.
 
 ## Remaining boundary
 
@@ -927,11 +979,11 @@ for the production intrinsic and host adapters. Host reply restrictions are
 runtime assumptions. Task handle discipline and the full runtime scheduler
 trace also need a production bridge. The nested mixed proof fixes the
 helper body, three distinct arrays per call, the formal modes and one
-moved box per success. The variable-depth proof fixes a chain of
-countdowns with one allocation attempt per innermost iteration. Open
-cases include branching or repeated calls at intermediate levels,
-signed or runtime coefficients, predicates beyond strict byte
-comparisons, nested places and several disjoint loans on one root
+moved box per success. The weighted guard proof fixes one allocation
+attempt per innermost iteration. The interleaved proof allows many
+attempts at each depth and has no data-dependent branch between calls.
+Open cases include combining those two forms, signed slice index
+arithmetic, comparisons of computed values, nested places and several disjoint loans on one root
 alongside other roots. Multiple moved owners per call remain open.
 Partial moves, other noncopy aggregates, allocator and destructor
 behavior, indirect calls, mutual recursion, public contract cases and

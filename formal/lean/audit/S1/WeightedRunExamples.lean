@@ -14,10 +14,10 @@ private def h (n : Nat) : Grid.Index := ⟨true,n⟩
 
 private def first : Grid.Call := ⟨⟨2,h 0,h 1⟩,⟨1,h 0,h 1⟩,⟨0,k 0,k 1⟩⟩
 private def other : Grid.Call := ⟨⟨1,k 0,k 1⟩,⟨0,h 0,h 1⟩,⟨2,h 0,h 1⟩⟩
-private def same : Guard := .cmp ⟨0,k 1⟩ ⟨0,k 1⟩ false
+private def same : Guard := .cmp ⟨0,k 1⟩ ⟨0,k 1⟩ .lt
 private def condition : Guard :=
   .join false (.neg same)
-    (.join true (.cmp ⟨0,k 1⟩ ⟨0,h 1⟩ false) (.neg (.cmp ⟨1,h 0⟩ ⟨1,k 0⟩ true)))
+    (.join true (.cmp ⟨0,k 1⟩ ⟨0,h 1⟩ .lt) (.neg (.cmp ⟨1,h 0⟩ ⟨1,k 0⟩ .gt)))
 
 private def program : Shape :=
   ⟨[8,8,8],2,2,[⟨false,2,2,1⟩,⟨true,2,3,0⟩],condition,first,other,[]⟩
@@ -59,7 +59,7 @@ theorem mixed_results :
     (observe program all 2 0 3).map Prod.snd = some 10 := by
   exact ⟨rfl,rfl,rfl,rfl⟩
 
-private def out : Guard := .cmp ⟨0,k 8⟩ ⟨1,h 0⟩ true
+private def out : Guard := .cmp ⟨0,k 8⟩ ⟨1,h 0⟩ .gt
 private def bad : Grid.Call := { first with a := ⟨2,h 0,h 8⟩ }
 private def branch (either : Bool) (g : Guard) : Shape :=
   { program with guard := .join either g out, yes := bad }
@@ -68,7 +68,7 @@ private def branch (either : Bool) (g : Guard) : Shape :=
 -- The comparison uses the same byte, irrespective of the current state.
 theorem impossible_arm : (branch false same).Fits 0 1 := by
   intro a _ _
-  have never : same.eval 0 1 a = false := by simp [same,Guard.eval,Nest.pairValue]
+  have never : same.eval 0 1 a = false := by simp [same,Guard.eval,Cmp.value,Cmp.test]
   refine ⟨?_,?_⟩
   · simp only [branch,Guard.Safe,never,ne_eq,not_true_eq_false,false_implies,and_true]
     rw [same,Guard.Safe]
@@ -83,6 +83,19 @@ theorem skipped_reads :
     (observe (branch true (.neg same)) skip 1 1 2).map Prod.snd = some 11 ∧
     observe (branch true (.neg same)) all 1 1 2 = none := by
   exact ⟨rfl,rfl,rfl,rfl,rfl⟩
+
+-- With one iteration, k = 0 and h = 1. Two different index expressions
+-- may name the same byte. The right-hand read fails exactly when the
+-- comparison is true, before allocation can affect the outcome.
+private def trial (op : Cmp) (offset : Nat) :=
+  (observe (branch false (.cmp ⟨0,k offset⟩ ⟨0,h 0⟩ op)) skip 1 1 2).map Prod.snd
+
+theorem compare_reads :
+    trial .eq 1 = none ∧ trial .eq 0 = some 11 ∧
+    trial .ne 1 = some 11 ∧ trial .ne 0 = none ∧
+    trial .le 1 = none ∧ trial .le 2 = some 11 ∧
+    trial .ge 1 = none ∧ trial .ge 0 = some 11 := by
+  exact ⟨rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl⟩
 
 private def weighted (limit x b : Nat) : Shape :=
   { program with l := limit, m := 0, layers := [⟨false,limit,x,b⟩,⟨true,0,0,0⟩] }

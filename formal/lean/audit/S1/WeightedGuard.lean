@@ -57,12 +57,12 @@ theorem facts_eval (bound : g.Bounded ns.length) (ok : Arrays ns a)
     (safe : g.Safe ns k u a) (h : Holds ρ (g.facts s r)) :
     ρ.flags (g.out r) = g.eval k u a := by
   induction g generalizing r with
-  | cmp l x gt =>
+  | cmp l x op =>
     rw [facts,holds_append,holds_append,Cross.holds_one] at h
     have left := load_value bound.1 ok link pt safe.1 h.1.1
     have right := load_value bound.2 ok link pt safe.2 h.1.2
     change ρ.flags (r+6) = _
-    cases gt <;> simpa [Nest.compareFact,E.eval,eval,Nest.pairValue,left,right] using h.2
+    simpa [eval,Cmp.value,left,right] using (op.fact_iff ρ r).mp h.2
   | neg p ih =>
     rw [facts,holds_append,Cross.holds_one] at h
     have eq := ih bound safe h.1
@@ -86,7 +86,7 @@ theorem valid_rows (tiny : ∀ n ∈ ns, n ≤ 65535) (bound : g.Bounded ns.leng
       Grid.Point τ s.last s.sum k u ∧ g.Safe ns k u a) :
     Valid (g.rows s r site t vs hs) := by
   induction g generalizing r site t vs hs with
-  | cmp l x gt =>
+  | cmp l x _ =>
     rw [rows,ArrayCall.valid_append]
     refine ⟨Nest.Load.valid_rows tiny bound.1.1 ?_,
       Nest.Load.valid_rows tiny bound.2.1 ?_⟩

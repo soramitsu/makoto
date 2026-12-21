@@ -5,6 +5,7 @@ from forest_inputs import temps
 
 SIZES = (8, 9, 10, 11)
 MAX = 2**64 - 1
+COMPARISONS = {"<": "lt", ">": "gt", "<=": "le", ">=": "ge", "==": "eq", "!=": "ne"}
 
 
 def fixture(count, limits, layers, guard, yes, no, posts):
@@ -53,10 +54,10 @@ def fixture(count, limits, layers, guard, yes, no, posts):
                 a, l = predicate(left)
                 b, r = predicate(right)
                 return f"({a}) {op} ({b})", f"(.join {str(op == '||').lower()} {l} {r})"
-            case ("<" | ">" as op, left, right):
+            case (str(op), left, right) if op in COMPARISONS:
                 a, l = load(*left)
                 b, r = load(*right)
-                return f"{a} {op} {b}", f"(.cmp {l} {r} {str(op == '>').lower()})"
+                return f"{a} {op} {b}", f"(.cmp {l} {r} .{COMPARISONS[op]})"
             case _:
                 raise ValueError(f"unexpected guard {tree!r}")
 
@@ -119,6 +120,15 @@ def repeated(root=0, mirror=None):
     yes = ((0, ("k", 0), ("k", 1)), (1, ("h", 1), ("h", 9)), (2, ("h", 0), ("h", 1)))
     no = ((2, ("k", 0), ("k", 1)), (0, ("k", 0), ("h", 2)), (1, ("h", 1), ("h", 2)))
     return fixture(3, (2, 0), [("i", 2, 2, 0)], ("&&", same, rhs), yes, no, [])
+
+
+def relations(order=">="):
+    left, right = (0, ("h", 1)), (2, ("k", 1))
+    both = ("&&", ("<=", left, right), (order, left, right))
+    rhs = ("&&", ("!=", right, left), ("==", right, (0, ("h", 8))))
+    yes = ((0, ("k", 0), ("k", 1)), (1, ("h", 1), ("h", 2)), (2, ("h", 0), ("h", 1)))
+    no = ((2, ("k", 0), ("k", 1)), (0, ("k", 0), ("h", 2)), (1, ("h", 1), ("h", 2)))
+    return fixture(3, (2, 0), [("i", 2, 2, 0)], ("&&", both, rhs), yes, no, [])
 
 
 # Use the first iteration for loop controls and a zero-trip outer
@@ -195,6 +205,17 @@ MIRROR_EDITS = (
       **temps(19, 2, 2, BYTE, 10)}, {}, (), ("t0_0", "t8_0", "t17_0", "t9_0", "t9_2")),
 )
 
+# The two non-strict comparisons force equality. The reversed
+# disequality therefore skips the final load. Replacing >= by <=
+# reaches p0[10] when the two observed bytes are 0 and 128.
+RELATION_EDITS = (
+    ("Order", *relations("<="), [5, 6] + list(range(19, 57)), "main::fill#s40.bounds.1",
+     {"x0_i": 2, **cut(0, 2), "x0_w0": 2, "x0_h1": 2,
+      **temps(2, 3, 3, 0, 2, 2, BYTE), **temps(10, 3, 3, 0, 2, 2, BYTE),
+      **temps(18, 2, 2, BYTE, 3, 3, 0), **temps(26, 2, 2, BYTE, 10)},
+     {}, (), ("t0_0", "t8_0", "t16_0", "t9_0", "t9_2", "t24_0")),
+)
+
 CASES = (
     ("Balanced", balanced(), 56, "b6755d962d70af926728e015dcc14710e7fabd3323505edbe91558a808eaa4f4",
      BALANCED_EDITS),
@@ -206,4 +227,6 @@ CASES = (
      REPEATED_EDITS),
     ("Mirror", repeated(2, 0), 52, "ba43cf528f5a36cfd6376d8f9b2955e8eba40ec4b1eb297ca74b769718b221f8",
      MIRROR_EDITS),
+    ("Relations", relations(), 56, "9f6f33b19d7d2326380332223ce4ab789317cd990caabbe31e10ae85006c8f8c",
+     RELATION_EDITS),
 )

@@ -10,12 +10,12 @@ variable {ns : List Nat} {s : Frame} {a : Roots} {x : Int}
   {site src dst i k bound cursor gap : Nat} {oracle : Heap.Oracle}
   {body : Nat → Action} {visit : Visit}
 
-private def lowered (s : Frame) (dst k : Nat) : Frame :=
+def lowered (s : Frame) (dst k : Nat) : Frame :=
   let t := setSlot s (dst+1) (some (.scalar (.flag true)))
   let u := setSlot t (dst+2) (some (.num .usize k))
   setSlot u dst (some (.num .usize k))
 
-private theorem decrement (site : Nat) (act : Action) (fuel cursor : Nat)
+theorem decrement (site : Nat) (act : Action) (fuel cursor : Nat)
     (idx : s dst = some (.num .usize (k+1 : Nat))) (low : k < 2^64) :
     countdown site dst act (fuel+1) s cursor =
       (do

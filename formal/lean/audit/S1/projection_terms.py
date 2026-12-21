@@ -7,6 +7,8 @@ from flow_terms import items, quote
 
 VARIABLES = {"int": "iv", "bytes": "bv", "pair": "pv", "flag": "fv", "opt": "ov"}
 EQUALITIES = {"int": "eq", "bytes": "bytesEq", "pair": "pairEq", "flag": "flagEq", "opt": "optEq"}
+COMPARISONS = {"lt": "flagLt", "gt": "flagGt", "le": "flagLe", "ge": "flagGe",
+               "eq": "flagIntEq", "ne": "flagIntNe"}
 APPLICATIONS = {
     "some": ("present", "opt", ("int",)),
     "Option.isSome": ("isSome", "flag", ("opt",)),
@@ -62,8 +64,8 @@ def term(t, kinds, inner=False):
             return "flag", f"(.flag {str(b).lower()})"
         case ["bnot", a]:
             return "flag", f"(.bnot {operand(a, 'flag')})"
-        case ["decide", [op, a, b]] if op in ("lt", "gt"):
-            return "flag", f"(.flag{op.title()} {operand(a, 'int')} {operand(b, 'int')})"
+        case ["decide", [str(op), a, b]] if op in COMPARISONS:
+            return "flag", f"(.{COMPARISONS[op]} {operand(a, 'int')} {operand(b, 'int')})"
         case ["int", n] if isinstance(n, str) and re.fullmatch(r"0|[1-9][0-9]*", n):
             return "int", f"(.num {n})"
         case ["proj", a, field]:

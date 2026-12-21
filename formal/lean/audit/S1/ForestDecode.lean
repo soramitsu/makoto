@@ -19,7 +19,7 @@ private def readArg (index dst site : Nat) : Schema.Stmt → Schema.Stmt → Sch
     return ⟨p,← Owned.decimal false lo,← Owned.decimal false hi⟩
   | _,_,_ => none
 
-private def readSite (n index dst site : Nat) : List Schema.Stmt → Option Call
+def readSite (n index dst site : Nat) : List Schema.Stmt → Option Call
   | [a,b,c,d,e,f,g,h,i,⟨.Call none (.Fn 5)
         [.Mut ⟨p,[.Range l u]⟩,.Shared ⟨q,[.Range m v]⟩,
          .Mut ⟨r,[.Range k w]⟩,.Value (.Move z)] [],s,_⟩] => do
