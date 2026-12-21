@@ -281,15 +281,15 @@ pub fn minimize(
         if n > 0 && fixed {
             return Ok(None);
         }
-        let candidate = match n {
-            0 if let Some((mid, key, _)) = initial => Some((vec![mid; maxes.len()], key)),
-            0 => Some(Visited::point(
+        let candidate = match (n, initial, blocks.as_mut()) {
+            (0, Some((mid, key, _)), _) => Some((vec![mid; maxes.len()], key)),
+            (0, None, _) => Some(Visited::point(
                 maxes.iter().map(|x| x.div_ceil(2)).collect(),
             )),
-            1 => Some((vec![0; maxes.len()], 0)),
-            2 if let Some((_, _, key)) = initial => Some((maxes.to_vec(), key)),
-            2 => Some(Visited::point(maxes.to_vec())),
-            _ if let Some(block) = &mut blocks => block.next(model, best, &mut rng, &seen),
+            (1, _, _) => Some((vec![0; maxes.len()], 0)),
+            (2, Some((_, _, key)), _) => Some((maxes.to_vec(), key)),
+            (2, None, _) => Some(Visited::point(maxes.to_vec())),
+            (_, _, Some(block)) => block.next(model, best, &mut rng, &seen),
             _ if n.is_multiple_of(8) => None,
             _ => local
                 .next()

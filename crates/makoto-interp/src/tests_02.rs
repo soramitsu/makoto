@@ -5,7 +5,7 @@
 
 use crate::*;
 use makoto_base::Span;
-use makoto_validate::build::*;
+use makoto_validate::build::{cast, *};
 use num_bigint::BigInt;
 
 const U8: IntTy = IntTy::U8;
