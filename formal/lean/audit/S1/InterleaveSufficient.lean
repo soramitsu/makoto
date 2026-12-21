@@ -39,7 +39,7 @@ theorem Code.lengths (pre : Lengths ρ ns s.root)
   | call g more ih =>
     obtain ⟨here,rest⟩ := holds_append.mp h
     exact ih (Forest.after_lengths pre here) rest
-  | loop b v body more _ ih =>
+  | loop b v _ body more _ ih =>
     obtain ⟨here,rest⟩ := holds_append.mp h
     exact ih (Cut.lengths pre here) rest
 
@@ -57,6 +57,29 @@ theorem Cut.product_ok (a : Cut) (eq : a.ns = q.sizes) (entry : Holds ρ q.entry
   refine ⟨by omega,n*f.toNat,?_,Nat.mul_le_mul (by omega) (by unfold f; omega)⟩
   change ρ.ints (a.r+3) * ρ.ints (a.ns.length+3) = _
   rw [idx,eq,Int.natCast_mul,Int.toNat_of_nonneg lo]
+
+theorem Cut.extra_iff {a : Cut} : Valid (a.extra vs hs) ↔
+    (a.acc = true → ∀ τ, Holds τ (hs ++ a.scaled) → (word 64 a.sum).eval τ 0) := by
+  cases h : a.acc <;> simp [extra,h,valid_cons,valid_nil,Row.valid,row]
+
+theorem Cut.body_scaled {a : Cut} (h : Holds ρ a.body) : Holds ρ a.scaled := by
+  unfold body at h
+  split at h
+  · exact (holds_append.mp h).1
+  exact h
+
+theorem Cut.key_eq {a : Cut} (h : Holds ρ a.body) {k x : Nat}
+    (parent : ρ.ints a.parent = ↑k) (product : ρ.ints (a.r+4) = ↑x) :
+    ρ.ints a.key = ↑(indexOf a.acc k x) := by
+  unfold body at h
+  cases eq : a.acc
+  · rw [key,eq]; exact product
+  rw [eq,if_pos rfl] at h
+  have sum := (Cross.asNum_iff.mp (holds_append.mp h).2).1
+  change ρ.ints (a.r+5) = ρ.ints a.parent + ρ.ints (a.r+4) at sum
+  rw [parent,product,← Int.natCast_add] at sum
+  rw [key,eq]
+  exact sum
 
 def Ready (q : Shape) (s : Cursor) (i m : Nat) (c : Code) (hs : Facts) :=
   ∀ ρ, Holds ρ hs → Holds ρ q.entry ∧ Lengths ρ q.sizes s.root ∧
@@ -76,13 +99,14 @@ theorem Code.sufficient (small : ∀ n ∈ q.sizes, n ≤ 65535)
       obtain ⟨l,r⟩ := holds_append.mp h
       obtain ⟨e,lens,idx,_,ok⟩ := pre τ l
       exact ⟨e,Forest.after_lengths lens r,idx,ok⟩
-  | loop flag v body more left right =>
-    let a : Cut := ⟨q.sizes,cuts q.sizes.length body,s,flag,v,d⟩
-    let part := body.gen q.sizes (a.r+4) (d+1) a.inside
+  | loop flag v acc body more left right =>
+    let a : Cut := ⟨q.sizes,cuts q.sizes.length body,s,flag,v,d,i,acc⟩
+    let part := body.gen q.sizes a.key (d+1) a.inside
     refine ArrayCall.valid_append.mpr ⟨?_,right ord.2.2 (m := m) ?_⟩
     · change Valid ((a.block part).emit vs hs)
       simp only [Cut.block,ArrayCall.valid_append,valid_cons,valid_nil,and_true]
-      refine ⟨⟨?_,?_,?_,?_,?_⟩,left ord.2.1 (m := (v-1)*q.maxScale) ?_⟩
+      refine ⟨⟨⟨?_,?_,?_,?_,?_⟩,Cut.extra_iff.mpr ?_⟩,
+        left ord.2.1 (m := indexOf acc m ((v-1)*q.maxScale)) ?_⟩
       · intro τ h
         obtain ⟨prefixH,init⟩ := holds_append.mp h
         obtain ⟨entry,_,_,le,_⟩ := pre τ prefixH
@@ -93,10 +117,10 @@ theorem Code.sufficient (small : ∀ n ∈ q.sizes, n ≤ 65535)
         cases flag <;> simp only [seed,Bool.false_eq_true,↓reduceIte] at eq le <;> omega
       · intro τ h
         exact (Cut.sub_ok (a := a)
-          (holds_append.mp (holds_append.mp (holds_append.mp h).1).2).1).1
+          (holds_append.mp (Cut.body_scaled (a := a) (holds_append.mp (holds_append.mp h).1).2)).1).1
       · intro τ h
         exact (Cut.sub_ok (a := a)
-          (holds_append.mp (holds_append.mp (holds_append.mp (holds_append.mp h).1).1).2).1).2.1
+          (holds_append.mp (Cut.body_scaled (a := a) (holds_append.mp (holds_append.mp (holds_append.mp h).1).1).2)).1).2.1
       · intro τ h
         exact Grid.dec_word (holds_append.mp (holds_append.mp h).2).2
       · intro τ h
@@ -105,14 +129,28 @@ theorem Code.sufficient (small : ∀ n ∈ q.sizes, n ≤ 65535)
         obtain ⟨pos,k,val,le⟩ := a.product_ok rfl entry step
         change (word 64 a.product).eval τ 0
         rw [word_iff,val]
-        exact Multi.fit (Nat.lt_of_le_of_lt le (ok pos).1)
+        exact Multi.fit (Nat.lt_of_le_of_lt (Nat.le_trans le (product_le acc m _)) (ok pos).1)
+      · intro add τ h
+        obtain ⟨prior,scaled⟩ := holds_append.mp h
+        obtain ⟨entry,_,⟨k,parent,le⟩,_,ok,_⟩ := pre τ prior
+        obtain ⟨step,scale⟩ := holds_append.mp scaled
+        obtain ⟨pos,x,val,hx⟩ := a.product_ok rfl entry step
+        have idx := (Cross.asNum_iff.mp scale).1.trans val
+        rw [word_iff]
+        change Word 64 (τ.ints i + τ.ints (a.r+4))
+        rw [parent,idx,← Int.natCast_add]
+        have fit := (ok pos).1
+        change acc = true at add
+        rw [indexOf,if_pos add] at fit
+        exact Multi.fit (Nat.lt_of_le_of_lt (Nat.add_le_add le hx) fit)
       · intro τ h
         obtain ⟨prior,inside⟩ := holds_append.mp h
-        obtain ⟨entry,len,_,_,ok,_⟩ := pre τ prior
-        obtain ⟨step,scale⟩ := holds_append.mp inside
-        obtain ⟨pos,k,val,le⟩ := a.product_ok rfl entry step
-        exact ⟨entry,Cut.lengths (a := a) len (holds_append.mp step).1,⟨k,(Cross.asNum_iff.mp scale).1.trans val,le⟩,
-          (ok pos).2⟩
+        obtain ⟨entry,len,⟨k,parent,le⟩,_,ok,_⟩ := pre τ prior
+        obtain ⟨step,scale⟩ := holds_append.mp (Cut.body_scaled (a := a) inside)
+        obtain ⟨pos,x,val,hx⟩ := a.product_ok rfl entry step
+        exact ⟨entry,Cut.lengths (a := a) len (holds_append.mp step).1,
+          ⟨_,Cut.key_eq (a := a) inside parent ((Cross.asNum_iff.mp scale).1.trans val),
+            index_mono acc le hx⟩,(ok pos).2⟩
     · intro τ h
       obtain ⟨prior,cut⟩ := holds_append.mp h
       obtain ⟨entry,len,idx,_,_,ok⟩ := pre τ prior

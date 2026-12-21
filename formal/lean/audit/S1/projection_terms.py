@@ -47,9 +47,9 @@ def right(field):
             raise ValueError(f"unknown Pair field {field!r}")
 
 
-def term(t, kinds, inner=False):
+def term(t, kinds, inner=False, *, signed=False):
     def operand(raw, expected):
-        kind, value = term(raw, kinds, inner)
+        kind, value = term(raw, kinds, inner, signed=signed)
         if kind != expected:
             raise ValueError(f"expected {expected}, got {kind} in {raw!r}")
         return value
@@ -68,6 +68,8 @@ def term(t, kinds, inner=False):
             return "flag", f"(.{COMPARISONS[op]} {operand(a, 'int')} {operand(b, 'int')})"
         case ["int", n] if isinstance(n, str) and re.fullmatch(r"0|[1-9][0-9]*", n):
             return "int", f"(.num {n})"
+        case ["int", n] if signed and isinstance(n, str) and re.fullmatch(r"-[1-9][0-9]*", n):
+            return "int", f"(.negSucc ({n[1:]} - 1))"
         case ["proj", a, field]:
             return "int", f"(.field {operand(a, 'pair')} {right(field)})"
         case ["update", a, field, v]:
@@ -80,12 +82,12 @@ def term(t, kinds, inner=False):
                 not inner and type(i) is int and i == len(kinds)):
             return "prop", f"(.payload {operand(a, 'opt')} {operand(b, 'int')})"
         case ["forall", "w0", "Int", body] if not inner:
-            kind, value = term(body, kinds, True)
+            kind, value = term(body, kinds, True, signed=signed)
             if kind != "prop":
                 raise ValueError("non-propositional body of the element bound")
             return "prop", f"(.every {value})"
         case ["eq", a, b]:
-            kind, left = term(a, kinds, inner)
+            kind, left = term(a, kinds, inner, signed=signed)
             if kind not in EQUALITIES:
                 raise ValueError("unsupported projection equality")
             return "prop", f"(.{EQUALITIES[kind]} {left} {operand(b, kind)})"
@@ -98,7 +100,7 @@ def term(t, kinds, inner=False):
             raise ValueError(f"unknown projection term or unbound occurrence {t!r}")
 
 
-def row_parts(g, *, share=None):
+def row_parts(g, *, share=None, signed=False):
     names = g["binders"]
     kinds = list(map(carrier, g["carriers"]))
     if (any(not isinstance(n, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", n) for n in names)
@@ -107,7 +109,7 @@ def row_parts(g, *, share=None):
     binders = items(f"({quote(n)}, .{k})" for n, k in zip(names, kinds, strict=True))
 
     def prop(raw):
-        kind, text = term(raw, kinds)
+        kind, text = term(raw, kinds, signed=signed)
         if kind != "prop":
             raise ValueError("non-proposition in a rules-2 obligation")
         return text
@@ -119,15 +121,16 @@ def row_parts(g, *, share=None):
     return quote(g["id"]), quote(g["class"]), binders, items(hyps), prop(g["claim"])
 
 
-def row(g, *, share=None):
-    return "⟨" + ", ".join(row_parts(g, share=share)) + "⟩"
+def row(g, *, share=None, signed=False):
+    return "⟨" + ", ".join(row_parts(g, share=share, signed=signed)) + "⟩"
 
 
-def inventory(info):
+def inventory(info, *, signed=False):
     if type(info["rules"]) is not int or info["rules"] != 2:
         raise ValueError("expected rules version 2")
     rows = info["goals"]
     if len({g["id"] for g in rows}) != len(rows):
         raise ValueError("duplicate projection obligation identity")
     statements = items(items(map(quote, g["statement"].splitlines(keepends=True))) for g in rows)
-    return f"⟨2, {items(map(row, rows))}, {statements}⟩"
+    terms = items(row(g, signed=signed) for g in rows)
+    return f"⟨2, {terms}, {statements}⟩"

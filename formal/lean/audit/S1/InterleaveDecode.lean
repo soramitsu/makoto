@@ -23,29 +23,40 @@ private def readCode (n : Nat) :
     let (cap,inner) ← Grid.readLoop seed dst site [init,loop]
     let ⟨.Let key (.Binary .Mul (.Copy counter) (.Copy scale)),s,_⟩ :: nested := inner | none
     guard (s == site+5 && key == dst+3 && counter == dst && scale == n+3)
-    let body ← readCode n fuel key (dst+4) (site+6) nested
-    let more ← readCode n fuel index (dst+4+body.slots) (site+6+body.sites) rest
-    return .loop (seed == n+2) cap body more
+    let (acc,nested) ← match nested with
+      | ⟨.Let sum (.Binary .Add (.Copy parent) (.Copy w)),t,_⟩ :: tail => do
+        guard (sum == dst+4 && t == site+6 && parent == index && w == key)
+        pure (true,tail)
+      | _ => pure (false,nested)
+    let body ← readCode n fuel (key+acc.toNat) (dst+4+acc.toNat) (site+6+acc.toNat) nested
+    let more ← readCode n fuel index (dst+4+acc.toNat+body.slots) (site+6+acc.toNat+body.sites) rest
+    return .loop (seed == n+2) cap acc body more
   | _,_,_,_,_ => none
 
 private inductive Chunk where
-  | call | loop
+  | call | loop (acc : Bool)
 
 private def layout : Code → List Chunk
   | .done => []
   | .call _ more => .call :: layout more
-  | .loop _ _ body more => .loop :: (layout body ++ layout more)
+  | .loop _ _ acc body more => .loop acc :: (layout body ++ layout more)
 
 -- Temporary numbers, z shadows and loop ordinals advance independently.
 private def localsOK : List Chunk → Nat → Nat → Nat → List Schema.LocalDecl → Bool
   | [],_,_,_,[] => true
   | .call::ms,t,z,d,xs =>
     Grid.armLocals t z (xs.take 14) && localsOK ms (t+13) (z+1) d (xs.drop 14)
-  | .loop::ms,t,z,d,⟨.Source n 0,.Int .Usize,false,true,_⟩ ::
+  | .loop acc::ms,t,z,d,⟨.Source n 0,.Int .Usize,false,true,_⟩ ::
       ⟨.Temp a,.Bool,false,false,_⟩ :: ⟨.Temp b,.Int .Usize,false,false,_⟩ ::
-      ⟨.Source k 0,.Int .Usize,false,false,_⟩ :: xs =>
-    n == "n" ++ toString d && k == "k" ++ toString d && a == t && b == t+1 &&
-      localsOK ms (t+2) z (d+1) xs
+      ⟨.Source key 0,.Int .Usize,false,false,_⟩ :: xs =>
+    let suffix := toString d
+    n == "n" ++ suffix && a == t && b == t+1 &&
+      (if acc then
+        match xs with
+        | ⟨.Source k 0,.Int .Usize,false,false,_⟩ :: tail =>
+          key == "w" ++ suffix && k == "k" ++ suffix && localsOK ms (t+2) z (d+1) tail
+        | _ => false
+      else key == "k" ++ suffix && localsOK ms (t+2) z (d+1) xs)
   | _,_,_,_,_ => false
 
 private def caller (fill : Schema.Func) : Option Shape := do
@@ -155,7 +166,7 @@ private def attempt (dst site i z : Nat) : List Schema.Stmt :=
 private def g : Forest.Call := ⟨⟨0,0,1⟩,⟨1,0,1⟩,⟨2,0,1⟩⟩
 
 private def code : Code :=
-  .loop false 3 (.loop true 3 (.call g .done) (.call g .done)) (.call g .done)
+  .loop false 3 false (.loop true 3 false (.call g .done) (.call g .done)) (.call g .done)
 
 -- At the three successive calls the index must be k1, k0, then i.
 private def sample (seed scale inner outer top z site : Nat) :=
@@ -163,6 +174,17 @@ private def sample (seed scale inner outer top z site : Nat) :=
     attempt 29 24 outer z) ++ attempt 43 site top 44
 
 private def parse := readCode 3 50 3 7 0
+
+private def carried (op : Schema.BinOp) (parent product site : Nat) :=
+  loop 7 0 3 6 .Mul (loop 11 6 5 6 .Mul
+    (⟨.Let 15 (.Binary op (.Copy parent) (.Copy product)),site,sp⟩ :: attempt 16 13 15 17))
+
+theorem sum_source :
+    parse (carried .Add 10 14 12) = some
+      (.loop false 3 false (.loop true 3 true (.call g .done) .done) .done) ∧
+    parse (carried .Add 3 14 12) = none ∧ parse (carried .Add 10 11 12) = none ∧
+    parse (carried .Add 10 14 11) = none ∧ parse (carried .AddWrap 10 14 12) = none := by
+  decide +kernel
 
 theorem indices :
     parse (sample 5 6 14 10 3 30 36) = some code ∧

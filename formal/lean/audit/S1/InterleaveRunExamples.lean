@@ -14,8 +14,8 @@ private def inner : Call := ⟨⟨2,0,1⟩,⟨0,0,1⟩,⟨1,0,1⟩⟩
 private def last : Call := ⟨⟨1,0,1⟩,⟨2,0,1⟩,⟨0,0,1⟩⟩
 
 private def q : Shape :=
-  ⟨[4,4,4],2,2,2,.loop false 2
-    (.call first (.loop true 2 (.call inner .done) (.call last .done))) (.call first .done),[]⟩
+  ⟨[4,4,4],2,2,2,.loop false 2 false
+    (.call first (.loop true 2 false (.call inner .done) (.call last .done))) (.call first .done),[]⟩
 
 private def grant : Heap.Oracle := fun n => [10,12,15,17,18].contains n
 private def xs := q.schedule 2 2 2
@@ -50,5 +50,32 @@ private def overflow (i : Nat) :=
   (q.run (fun _ => false) 4 (initial 3 input i 99 0 (2^64-1)) 10).map Prod.snd
 
 theorem checked_scale : overflow 3 = none ∧ overflow 0 = some 11 := by decide +kernel
+
+private def carried : Shape :=
+  ⟨[8,8,8],2,2,2,.loop false 2 true
+    (.loop true 2 true (.call inner .done) (.call last .done)) (.call first .done),[]⟩
+
+private def wide : Roots
+  | 0 => row [11,12,13,14,15,16,17,18]
+  | 1 => row [21,22,23,24,25,26,27,28]
+  | _ => row [31,32,33,34,35,36,37,38]
+
+private def granted : Option (List Value × Nat) := do
+  let (t,next) ← carried.run (fun _ => true) 3 (initial 3 wide 2 99 2 2) 10
+  guard ([17,31,45].all fun j => (t j).isNone && (t (j+1)).isNone)
+  return ([← t 0,← t 1,← t 2],next)
+
+theorem sum_run : granted = some (([
+    [11,12,13,14,99,16,17,18], [21,22,13,24,99,26,99,28],
+    [31,32,99,34,99,36,17,38]].map (Value.array ∘ row)),17) := by rfl
+
+-- Each inner iteration starts with the same outer sum. A denied
+-- allocation does not suppress either checked operation.
+private def checked (scale : Nat) :=
+  (carried.run (fun _ => false) 3 (initial 3 wide 2 99 0 scale) 10).map Prod.snd
+
+theorem checked_sum :
+    carried.Safe ∧ (carried.schedule 2 2 2).map Prod.fst = [6,4,4,4,2,2,2] ∧
+    checked (2^64-3) = some 13 ∧ checked (2^64-2) = none := by decide +kernel
 
 end Makoto.S1.Interleave.Controls

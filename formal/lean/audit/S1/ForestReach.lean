@@ -49,7 +49,7 @@ theorem Code.necessary (ord : c.Bounded ns.length)
     obtain ⟨ok,b⟩ := ord
     obtain ⟨check,rest⟩ := ArrayCall.valid_append.mp good
     obtain ⟨ρ,lay,idx,x,zero,ready⟩ := pre (g.probe k)
-    exact ⟨rows_necessary ok check (ready _ (Nat.le_refl _)) idx x zero lay,
+    exact ⟨rows_necessary ok check (ready _ (Nat.le_refl _)) idx x zero.lengths lay,
       ih b rest (pre.after (single_skip ok))⟩
   | branch cap y z more left right cont =>
     obtain ⟨_,byes,bno,bmore⟩ := ord

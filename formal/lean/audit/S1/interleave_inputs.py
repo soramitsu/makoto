@@ -6,7 +6,7 @@ from forest_inputs import temps
 SIZES = (8, 9, 10, 11, 12, 13)
 
 
-def fixture(count, limits, code, posts):
+def fixture(count, limits, code, posts, *, accumulate=()):
     sizes = SIZES[:count]
     args = ", ".join(f"p{r}: &mut [u8; {n}]" for r, n in enumerate(sizes))
     lines = ["fn put(a: &mut [u8], b: &[u8], c: &mut [u8], z: Box<u8>)",
@@ -29,10 +29,16 @@ def fixture(count, limits, code, posts):
                 lines.extend(indent + s for s in [
                     f"let mut n{d} = {first};", f"while n{d} > 0",
                     f"    invariant n{d} <= {second}", f"    decreases n{d} as int", "{",
-                    f"    n{d} = n{d} - 1;", f"    let k{d} = n{d} * scale;"])
+                    f"    n{d} = n{d} - 1;"])
+                if d in accumulate:
+                    lines.append(indent + f"    let w{d} = n{d} * scale;")
+                    lines.append(indent + f"    let k{d} = {index} + w{d};")
+                else:
+                    lines.append(indent + f"    let k{d} = n{d} * scale;")
                 tree = emit(third, f"k{d}", indent + "    ")
                 lines.append(indent + "}")
-                steps.append(f".loop {str(first == 'j').lower()} {second} {tree}")
+                mode = str(d in accumulate).lower()
+                steps.append(f".loop {str(first == 'j').lower()} {second} {mode} {tree}")
             else:
                 args = (first, second, third)
                 a, b, c = [f"p{r}[{index} + {lo}..{index} + {hi}]" for r, lo, hi in args]
@@ -75,6 +81,17 @@ def empty(max_scale=2**63 - 1):
     return fixture(3, (3, 0, max_scale), code, [])
 
 
+def carried(end=3):
+    middle = (2, 1, end), B[1], B[2]
+    code = (("i", 2, (A, ("j", 2, (middle,)), C)),)
+    return fixture(3, (2, 2, 2), code, [(0, 8)], accumulate=(0, 1))
+
+
+def boundary(max_scale=2**64 - 3):
+    code = (("i", 2, ()), ("j", 1, (C,)))
+    return fixture(3, (2, 1, max_scale), code, [], accumulate=(0,))
+
+
 # Deny the first allocation. Granting the call after a zero-trip inner
 # loop uses k0 = 4. Granting the nested call instead uses k1 = 2.
 FIRST = {"x0_i": 3, "x0_n0": 3, "x1_n0": 3, "t1_0": 2, "x2_n0": 2}
@@ -103,6 +120,23 @@ EMPTY_EDITS = (
      {**FIRST, "x0_scale": 2**63}, {}, (), ("t0_0",)),
 )
 
+# Both counters have just fallen from 2 to 1. The two contributions
+# are each 2, so adding them to i = 2 reaches the inner call at 6.
+CARRIED_EDITS = (
+    ("PastEnd", *carried(5), [26, 27] + list(range(32, 46)), "main::fill#s30.bounds.2",
+     {"x0_i": 2, "x0_j": 2, "x0_scale": 2,
+      "x0_n0": 2, "x1_n0": 2, "t1_0": 1, "x2_n0": 1, "x0_w0": 2, "x0_k0": 4,
+      "x0_n1": 2, "x1_n1": 2, "t16_0": 1, "x2_n1": 1, "x0_w1": 2, "x0_k1": 6,
+      **temps(18, 7, 11)}, {}, ("cr26", "t17_0"), ("t0_0", "t15_0")),
+)
+
+# The first product still fits. Adding i = 2 would give 2^64.
+BOUNDARY_EDITS = (
+    ("Add", *boundary(2**64 - 2), list(range(4, 30)), "main::fill#s6.overflow.1",
+     {"x0_i": 2, "x0_scale": 2**64 - 2, "x0_n0": 2, "x1_n0": 2,
+      "t1_0": 1, "x2_n0": 1, "x0_w0": 2**64 - 2}, {}, (), ("t0_0",)),
+)
+
 CASES = (
     ("Nested", nested(), 59, "a7f83a01e790256e0e0b087d700c6e92c84d7f7ec2b406704728455277a3eaf6",
      NESTED_EDITS),
@@ -110,4 +144,8 @@ CASES = (
      SIBLING_EDITS),
     ("Empty", empty(), 28, "d52cac7683952f156b2db273ccd55bb926ccd88811548889e8f564beee116f34",
      EMPTY_EDITS),
+    ("Carried", carried(), 61, "0e5076c954068369550e9301968eecde9f6013627f1070c2ea4949fa712da12d",
+     CARRIED_EDITS),
+    ("Boundary", boundary(), 29, "cd862fa2aed00897a5a8776a0d2396ea604a2edf5410009022f72e334fc2b37b",
+     BOUNDARY_EDITS),
 )

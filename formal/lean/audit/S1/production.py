@@ -14,6 +14,7 @@ import array_cases
 import chain_cases
 import control_cases
 import cross_cases
+import dispatch_cases
 import dynamic_cases
 import extended
 import flow_controls
@@ -28,6 +29,7 @@ import mutable_cases
 import nest_cases
 import projection_cases
 import signed_scale
+import signed_slice
 import tuple_cases
 import weighted_cases
 
@@ -503,4 +505,6 @@ end {label}
         weighted_cases.generate(directory, exe, work, controls, kamotsu)
         signed_scale.generate(directory, exe, work, controls, kamotsu)
         interleave_cases.generate(directory, exe, work, controls, kamotsu)
+        signed_slice.generate(directory, exe, work, controls, kamotsu)
+        dispatch_cases.generate(directory, exe, work, controls, kamotsu)
     print(f"Observed {info['core']} and {len(info['goals'])} ordered rules-2 statements", flush=True)

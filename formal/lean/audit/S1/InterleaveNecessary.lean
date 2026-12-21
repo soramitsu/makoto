@@ -25,14 +25,27 @@ theorem entry_bound (eq : a.ns = q.sizes) (bound : q.Bounded)
   rwa [val,Int.ofNat_le] at proof
 
 theorem product_bound (eq : a.ns = q.sizes)
-    (pre : Reach q a.afterSub (a.r+3) n (hs ++ a.sub))
+    (pre : PairReach q a.afterSub i k (a.r+3) n (hs ++ a.sub))
     (good : ∀ τ, Holds τ (hs ++ a.sub) → (word 64 a.product).eval τ 0) :
     n*q.maxScale < 2^64 := by
-  obtain ⟨τ,_,inputs,idx,_,ready⟩ := pre []
+  obtain ⟨τ,_,inputs,_,idx,_,ready⟩ := pre []
   have proof := (word_iff _ _ _).mp (good _ (ready _ (Nat.le_refl _)))
   rw [product_eq eq inputs idx] at proof
   have h := Int.ofNat_le.mp proof.2
   exact Nat.lt_succ_of_le h
+
+theorem index_bound (pre : PairReach q a.afterMul a.parent k (a.r+4) n (hs ++ a.scaled))
+    (small : n < 2^64) (good : Valid (a.extra vs hs)) :
+    indexOf a.acc k n < 2^64 := by
+  unfold indexOf
+  split
+  · rename_i acc
+    obtain ⟨τ,_,_,parent,idx,_,ready⟩ := pre []
+    have proof := (word_iff _ _ _).mp ((Cut.extra_iff.mp good) acc _ (ready _ (Nat.le_refl _)))
+    change Word 64 (τ.ints a.parent + τ.ints (a.r+4)) at proof
+    rw [parent,idx,← Int.natCast_add] at proof
+    exact Nat.lt_succ_of_le (Int.ofNat_le.mp proof.2)
+  exact small
 
 theorem Code.necessary (bound : q.Bounded) (ord : c.Bounded q.sizes.length)
     (good : Valid ((c.gen q.sizes i d s).emit vs hs)) (pre : Reach q s i k hs) :
@@ -42,21 +55,23 @@ theorem Code.necessary (bound : q.Bounded) (ord : c.Bounded q.sizes.length)
   | call g more ih =>
     obtain ⟨check,rest⟩ := ArrayCall.valid_append.mp good
     obtain ⟨τ,lay,inputs,idx,zero,ready⟩ := pre (g.probe k)
-    exact ⟨Forest.rows_necessary ord.1 check (ready _ (Nat.le_refl _)) idx inputs.x zero lay,
+    exact ⟨Forest.rows_necessary ord.1 check (ready _ (Nat.le_refl _)) idx inputs.x zero.lengths lay,
       ih ord.2 rest (pre.after (Forest.single_skip ord.1))⟩
-  | loop flag v body more left right =>
-    let a : Cut := ⟨q.sizes,cuts q.sizes.length body,s,flag,v,d⟩
-    let part := body.gen q.sizes (a.r+4) (d+1) a.inside
+  | loop flag v acc body more left right =>
+    let a : Cut := ⟨q.sizes,cuts q.sizes.length body,s,flag,v,d,i,acc⟩
+    let part := body.gen q.sizes a.key (d+1) a.inside
     obtain ⟨block,rest⟩ := ArrayCall.valid_append.mp good
     change Valid ((a.block part).emit vs hs) at block
     simp only [Cut.block,ArrayCall.valid_append,valid_cons,valid_nil,and_true] at block
-    obtain ⟨⟨enter,_,_,_,mul⟩,inside⟩ := block
+    obtain ⟨⟨⟨enter,_,_,_,mul⟩,add⟩,inside⟩ := block
     refine ⟨entry_bound (a := a) rfl bound pre enter,?_,?_⟩
     · intro pos
       have sub := pre.sub (a := a) rfl bound (n := v-1) (by change v-1 < v; omega) ord.1
       have fit := product_bound rfl sub mul
-      exact ⟨fit,left ord.2.1 inside (sub.body rfl fit)⟩
-    · exact right ord.2.2 rest (pre.cut (a := a) true rfl bound (Nat.zero_le _) ord.1)
+      have scale := sub.scale rfl fit
+      have valid := index_bound (a := a) scale fit add
+      exact ⟨valid,left ord.2.1 inside (Reach.body (a := a) scale valid)⟩
+    · exact right ord.2.2 rest (pre.cut (a := a) rfl bound (Nat.zero_le _) ord.1).left
 
 theorem Code.exit_reach (bound : q.Bounded) (ord : c.Bounded q.sizes.length)
     (pre : Reach q s i k hs) :
@@ -66,10 +81,10 @@ theorem Code.exit_reach (bound : q.Bounded) (ord : c.Bounded q.sizes.length)
   | call g more ih =>
     rw [gen,Piece.seq,← List.append_assoc]
     exact ih ord.2 (pre.after (Forest.single_skip ord.1))
-  | loop flag v body more _ ih =>
-    let a : Cut := ⟨q.sizes,cuts q.sizes.length body,s,flag,v,d⟩
+  | loop flag v acc body more _ ih =>
+    let a : Cut := ⟨q.sizes,cuts q.sizes.length body,s,flag,v,d,i,acc⟩
     rw [gen,Piece.seq,← List.append_assoc]
-    exact ih ord.2.2 (pre.cut (a := a) true rfl bound (Nat.zero_le _) ord.1)
+    exact ih ord.2.2 (pre.cut (a := a) rfl bound (Nat.zero_le _) ord.1).left
 
 theorem Shape.exit_iff (bound : q.Bounded) : Valid q.exit ↔ q.PostsOK := by
   let f : Forest.Shape := ⟨q.sizes,.straight q.l,.done,q.posts⟩

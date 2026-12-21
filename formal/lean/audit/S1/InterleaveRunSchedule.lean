@@ -14,21 +14,21 @@ def rounds (visit : Nat → Attempts) : Nat → Attempts
 def Code.attempts (i j scale : Nat) : Code → Nat → Attempts
   | .done,_ => []
   | .call g rest,k => (k,g) :: rest.attempts i j scale k
-  | .loop b _ body rest,k =>
-    rounds (fun u => body.attempts i j scale (u*scale)) (seed b i j) ++
+  | .loop b _ acc body rest,k =>
+    rounds (fun u => body.attempts i j scale (indexOf acc k (u*scale))) (seed b i j) ++
       rest.attempts i j scale k
 
 def Code.draws (i j : Nat) : Code → Nat
   | .done => 0
   | .call _ rest => rest.draws i j + 1
-  | .loop b _ body rest => seed b i j * body.draws i j + rest.draws i j
+  | .loop b _ _ body rest => seed b i j * body.draws i j + rest.draws i j
 
 def Shape.schedule (q : Shape) (i j scale : Nat) := q.code.attempts i j scale i
 
 def Code.Free (s : Frame) : Nat → Code → Prop
   | _,.done => True
   | dst,.call _ more => (s dst = none ∧ s (dst+1) = none) ∧ Free s (dst+14) more
-  | dst,.loop _ _ body more => Free s (dst+4) body ∧ Free s (dst+4+body.slots) more
+  | dst,.loop _ _ acc body more => Free s (dst+4+acc.toNat) body ∧ Free s (dst+4+acc.toNat+body.slots) more
 
 variable {s t : Frame} {dst i j scale k limit r cursor : Nat} {x : Int} {c : Code}
   {q : Shape} {a : Roots} {oracle : Heap.Oracle} {f : Nat → Attempts} {u : Nat × Call}
@@ -37,7 +37,7 @@ theorem Code.Free.of_empty (free : ∀ d, dst ≤ d → s d = none) : Free s dst
   induction c generalizing dst with
   | done => trivial
   | call g more ih => exact ⟨⟨free _ (by omega),free _ (by omega)⟩,ih fun _ _ => free _ (by omega)⟩
-  | loop _ _ _ _ a b => exact ⟨a fun _ _ => free _ (by omega),b fun _ _ => free _ (by omega)⟩
+  | loop _ _ _ _ _ a b => exact ⟨a fun _ _ => free _ (by omega),b fun _ _ => free _ (by omega)⟩
 
 theorem Code.Free.keep (ok : Free s dst c)
     (stable : ∀ d, dst ≤ d → d < dst+c.slots → t d = s d) : Free t dst c := by
@@ -49,7 +49,7 @@ theorem Code.Free.keep (ok : Free s dst c)
     exact ⟨⟨(stable _ (by omega) (by omega)).trans ok.1.1,
       (stable _ (by omega) (by omega)).trans ok.1.2⟩,
       ih ok.2 (fun _ _ _ => stable _ (by omega) (by omega))⟩
-  | loop _ _ _ _ a b =>
+  | loop _ _ _ _ _ a b =>
     rw [Code.slots] at stable
     rw [Free] at ok ⊢
     exact ⟨a ok.1 (fun _ _ _ => stable _ (by omega) (by omega)),
@@ -76,7 +76,7 @@ theorem Code.attempts_length (c : Code) :
   induction c generalizing k with
   | done => rfl
   | call _ _ ih => rw [attempts,draws,List.length_cons,ih]
-  | loop _ _ body _ a b => rw [attempts,draws,List.length_append,
+  | loop _ _ _ body _ a b => rw [attempts,draws,List.length_append,
       rounds_length (body.draws i j) (fun _ => a),b]
 
 theorem Shape.schedule_length : (q.schedule i j scale).length = q.code.draws i j :=
@@ -98,7 +98,7 @@ theorem Code.within (pre : i ≤ q.l) (pre' : j ≤ q.m) (mult : scale ≤ q.max
     rcases List.mem_cons.mp mem with rfl | tail
     · exact ⟨bounded.1,fits_mono fit.1 le⟩
     exact ih bounded.2 fit.2 le u tail
-  | loop b cap body rest a h =>
+  | loop b cap acc body rest a h =>
     rw [Bounded] at bounded
     rw [Accept] at fit
     intro u mem
@@ -106,7 +106,7 @@ theorem Code.within (pre : i ≤ q.l) (pre' : j ≤ q.m) (mult : scale ≤ q.max
     rcases mem with hit | later
     · obtain ⟨n,lt,atN⟩ := mem_rounds hit
       have high := Nat.le_trans (seed_mono b pre pre') fit.1
-      exact a bounded.2.1 (fit.2.1 (by omega)).2 (Nat.mul_le_mul (by omega) mult) u atN
+      exact a bounded.2.1 (fit.2.1 (by omega)).2 (index_mono acc le (Nat.mul_le_mul (by omega) mult)) u atN
     exact h bounded.2.2 fit.2.2 le u later
 
 theorem Shape.within (bounded : q.Bounded) (safe : q.Safe)
@@ -124,7 +124,7 @@ theorem Code.attempted (off : c.writes r = false) (mem : u ∈ c.attempts i j sc
     rcases List.mem_cons.mp mem with rfl | tail
     · exact ⟨Ne.symm off.1.1,Ne.symm off.1.2⟩
     exact ih off.2 tail
-  | loop _ _ _ _ left right =>
+  | loop _ _ _ _ _ left right =>
     rw [writes,Bool.or_eq_false_iff] at off
     rw [attempts,List.mem_append] at mem
     rcases mem with hit | later

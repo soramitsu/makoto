@@ -60,6 +60,7 @@ inductive E : Kind → Type where
   | or (x y : E .prop) : E .prop
   | imp (x y : E .prop) : E .prop
   | every (body : E .prop) : E .prop
+  | negSucc (n : Nat) : E .int
   deriving DecidableEq
 
 structure Env where
@@ -71,6 +72,7 @@ structure Env where
 
 def E.eval (ρ : Env) (w : Int) : {k : Kind} → E k → k.denote
   | _,.num n => (↑n : Int)
+  | _,.negSucc n => Int.negSucc n
   | _,.iv n => ρ.ints n
   | _,.bv n => ρ.lists n
   | _,.pv n => ρ.pairs n
@@ -120,27 +122,28 @@ def E.eval (ρ : Env) (w : Int) : {k : Kind} → E k → k.denote
 
 abbrev Decl := String × Kind
 
-def E.scoped (bs : List Decl) (inner : Bool) : {k : Kind} → E k → Bool
+def E.scoped (bs : List Decl) (inner : Bool) (signed : Bool := false) : {k : Kind} → E k → Bool
   | _,.num _ | _,.flag _ => true
+  | _,.negSucc _ => signed
   | _,.fv n => bs[n]?.map Prod.snd == some .flag
   | _,.ov n => bs[n]?.map Prod.snd == some .opt
   | _,.iv n => bs[n]?.map Prod.snd == some .int
   | _,.bv n => bs[n]?.map Prod.snd == some .bytes
   | _,.pv n => bs[n]?.map Prod.snd == some .pair
   | _,.bound => inner
-  | _,.bnot a | _,.field a _ | _,.len a | _,.isSome a | _,.present a => a.scoped bs inner
+  | _,.bnot a | _,.field a _ | _,.len a | _,.isSome a | _,.present a => a.scoped bs inner signed
   | _,.optEq a b | _,.payload a b
   | _,.mul a b | _,.add a b | _,.ne a b | _,.sub a b | _,.put a _ b | _,.get a b | _,.eq a b
   | _,.bytesEq a b | _,.pairEq a b
   | _,.flagEq a b | _,.flagLt a b | _,.flagGt a b
   | _,.flagLe a b | _,.flagGe a b | _,.flagIntEq a b | _,.flagIntNe a b
   | _,.lt a b | _,.le a b | _,.gt a b | _,.and a b | _,.or a b | _,.imp a b =>
-    a.scoped bs inner && b.scoped bs inner
+    a.scoped bs inner signed && b.scoped bs inner signed
   | _,.update a b c | _,.listSet a b c | _,.slice a b c =>
-    a.scoped bs inner && b.scoped bs inner && c.scoped bs inner
+    a.scoped bs inner signed && b.scoped bs inner signed && c.scoped bs inner signed
   | _,.splice a b c d =>
-    a.scoped bs inner && b.scoped bs inner && c.scoped bs inner && d.scoped bs inner
-  | _,.every a => !inner && a.scoped bs true
+    a.scoped bs inner signed && b.scoped bs inner signed && c.scoped bs inner signed && d.scoped bs inner signed
+  | _,.every a => !inner && a.scoped bs true signed
 
 structure Row where
   id : String

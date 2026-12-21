@@ -34,7 +34,11 @@ and Boolean trees that can read the same array or cell repeatedly.
 [SignedScaleRelease.lean](SignedScaleRelease.lean) covers a signed
 countdown with a runtime factor and initial bias.
 [InterleaveRelease.lean](InterleaveRelease.lean) covers calls before,
-inside and after nested loops with a runtime slice index multiplier.
+inside and after nested loops with accumulated runtime products.
+[DispatchRelease.lean](DispatchRelease.lean) follows branches on current
+array bytes between calls and loops.
+[SignedSliceRelease.lean](SignedSliceRelease.lean) checks signed runtime
+slice endpoints and the resulting byte store.
 [LinearRelease.lean](LinearRelease.lean)
 checks by-value transfers and cleanup of boxed words.
 This maintainer audit does not raise the assurance stage of a release.
@@ -56,7 +60,7 @@ python3 -B formal/lean/audit/S1/check.py --release --controls --kamotsu target/r
 
 `--release` selects the Rust build for the observer. Without `--kamotsu`,
 the command still observes the compiler and runs the Lean checks, but skips
-native releases. Without `--controls`, it observes the 99 original programs
+native releases. Without `--controls`, it observes the 109 original programs
 and skips their source mutations.
 The script builds all Lean modules in a new temporary directory, replays each
 with `leanchecker` and audits the transitive dependencies of the named
@@ -942,8 +946,9 @@ false obligations for arithmetic, preservation and exit.
 [InterleaveDecode](InterleaveDecode.lean) reads a tree of countdowns
 and fallible slice and box calls. Each loop starts from either input
 counter. After decrementing it, the body uses the product of the new
-counter and the shared runtime `usize` scale as its index. Calls outside
-loops use the first input. A continuation resumes the enclosing index,
+counter and the shared runtime `usize` scale. Each loop can use this
+product directly or add it to the enclosing index. Calls outside loops
+use the first input. A continuation resumes the enclosing index,
 keeping the effects of completed calls. Each call can choose a fresh
 triple of distinct roots and its own six endpoint offsets.
 
@@ -951,18 +956,56 @@ triple of distinct roots and its own six endpoint offsets.
 the roots written by its body. A loop exit drops the body's binders but
 advances the version, temporary, shadow and site numbers. A call adds
 15 rows. A loop adds five rows, including a product check even for an
-empty body. [Sufficiency](InterleaveSufficient.lean) uses monotonicity
-of unsigned products and constant offsets. [Necessity](InterleaveNecessary.lean)
+empty body. Accumulation adds a sixth row for overflow of the sum.
+[Sufficiency](InterleaveSufficient.lean) uses monotonicity of unsigned
+products, sums and constant offsets. [Necessity](InterleaveNecessary.lean)
 sets inputs to their upper limits, takes a positive cut at its cap and
-declines earlier allocations to reach a selected call. A zero cap still
+declines earlier allocations to reach a selected call. The
+[valuation](InterleaveReach.lean) realizes the maximum parent index
+and product together. A zero cap still
 requires entry and leaves the body unreachable.
 
 [InterleaveRun](InterleaveRun.lean) follows the actual allocation cursor
 across loop boundaries, tracks byte origins and proves that owning slots
-are vacant on return. The [three cases](interleave_inputs.py) cover
-162 obligations with nested and sibling loops, five roots, a zero scale
-and a zero-trip loop. Five edits each reopen one row for the outer or
-inner slice, invariant entry, returned length or product overflow.
+are vacant on return. The [five cases](interleave_inputs.py) cover
+252 obligations with nested and sibling loops, five roots, a zero scale,
+a zero-trip loop and accumulated indices. Seven edits each reopen one
+row for an endpoint, invariant entry, returned length or overflow of
+the product or sum.
+
+## Branches on current bytes between calls
+
+[DispatchDecode](DispatchDecode.lean) reads calls, countdowns and
+branches in either arm and in the continuation. A guard compares
+`p[root][index + offset]` with a constant threshold from 1 through 255.
+[DispatchGoals](DispatchGoals.lean) checks the addition and array
+access before the branch. Each arm starts with the incoming versions
+of the roots. The join conditions the arm facts on the test and merges
+only the roots that can change.
+
+[DispatchReach](DispatchReach.lean) constructs valuations for both
+outcomes using independent arrays filled with zeroes or 255s and
+declining earlier allocations. A guard releases its root at the join.
+A nested guard may also reuse it after a loop cut gives a fresh value
+to that root. Roots outside the loop's write set keep their values.
+[DispatchRun](DispatchRun.lean) evaluates the test on the actual array
+after preceding calls. The [execution examples](DispatchRunExamples.lean)
+show how a successful write changes a later branch and takes the number
+of allocation attempts from three to four. The [five cases](dispatch_inputs.py)
+cover 284 obligations. Six edits each reopen one guard, endpoint,
+invariant or postcondition row.
+
+## Signed slice arithmetic
+
+[SignedSliceDecode](SignedSliceDecode.lean) reads four runtime `i64`
+inputs, the computations `lo = start + step * delta` and
+`hi = lo + width`, the conversions to `usize` and a mutable slice
+call. [SignedSliceValid](SignedSliceValid.lean) uses all four endpoint
+products to bound the signed multiplication. The 14 rows check each
+intermediate operation, both casts, the nonempty range and the contracts.
+[SignedSliceRun](SignedSliceRun.lean) proves the write at `lo`, the
+length and preservation of every other byte. The [three cases](signed_slice.py)
+cover 42 obligations. Eight edits leave thirteen false rows.
 
 ## Remaining boundary
 
@@ -980,10 +1023,11 @@ runtime assumptions. Task handle discipline and the full runtime scheduler
 trace also need a production bridge. The nested mixed proof fixes the
 helper body, three distinct arrays per call, the formal modes and one
 moved box per success. The weighted guard proof fixes one allocation
-attempt per innermost iteration. The interleaved proof allows many
-attempts at each depth and has no data-dependent branch between calls.
-Open cases include combining those two forms, signed slice index
-arithmetic, comparisons of computed values, nested places and several disjoint loans on one root
+attempt per innermost iteration. The interleaved and live branch proofs
+allow many attempts at each depth. Open cases include combining live
+branches with accumulated or signed indexing, independent factors at
+each level, correlated tests of an active root without a fresh loop cut,
+comparisons of computed values, nested places and several disjoint loans on one root
 alongside other roots. Multiple moved owners per call remain open.
 Partial moves, other noncopy aggregates, allocator and destructor
 behavior, indirect calls, mutual recursion, public contract cases and

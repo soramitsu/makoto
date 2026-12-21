@@ -70,7 +70,7 @@ theorem granted (x : ρ.ints (n+1) = 0) (z : ρ.ints (s.base+2) = 0) :
 theorem rows_necessary (ord : g.Bounded ns.length)
     (good : Valid (s.rows ns.length i g vs hs))
     (pre : Holds (pick ρ s.base) hs) (idx : ρ.ints i = ↑k) (x : ρ.ints (ns.length+1) = 0)
-    (zero : Zero ρ ns s.root) (lay : Fills ρ s.base (g.probe k)) : g.Fits ns k := by
+    (lens : Lengths ρ ns s.root) (lay : Fills ρ s.base (g.probe k)) : g.Fits ns k := by
   simp only [Cursor.rows,ArrayCall.valid_append,valid_cons,valid_nil,and_true] at good
   obtain ⟨⟨⟨first,second⟩,third⟩,na,nb,nc⟩ := good
   simp only [Call.probe,fills_append] at lay
@@ -83,7 +83,6 @@ theorem rows_necessary (ord : g.Bounded ns.length)
   have q := Arg.realize second p' idx b
   have r := Arg.realize third (holds_append.mpr ⟨p',q⟩) idx c
   have all := holds_append.mpr ⟨start,holds_append.mpr ⟨holds_append.mpr ⟨p,q⟩,r⟩⟩
-  have lens := zero.lengths
   exact ⟨Arg.necessary p idx (lens _ ord.1.1) (na τ all),
     Arg.necessary q idx (lens _ ord.2.1.1) (nb τ all),
     Arg.necessary r idx (lens _ ord.2.2.1.1) (nc τ all)⟩

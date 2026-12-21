@@ -58,12 +58,12 @@ private def Code.replay (p : Schema.Program) (oracle : Heap.Oracle) (n fuel : Na
     guard (alloc.site == site && helper.site == site+11)
     let (t,next) ← runSite p alloc helper g oracle src s cursor
     more.replay p oracle n fuel src (dst+14) (site+12) rest t next
-  | .loop second _ body more,src,dst,site,ss,s,cursor => do
-    let count := (body.plans n (dst+4) (site+6)).length
-    let nested := body.replay p oracle n fuel (dst+3) (dst+4) (site+6) (ss.take count)
+  | .loop second _ acc body more,src,dst,site,ss,s,cursor => do
+    let count := (body.plans n (dst+4+acc.toNat) (site+6+acc.toNat)).length
+    let nested := body.replay p oracle n fuel (dst+3+acc.toNat) (dst+4+acc.toNat) (site+6+acc.toNat) (ss.take count)
     let (t,next) ← Grid.start site (if second then n+2 else n) dst
-      (scaleIndex n dst site nested) fuel s cursor
-    more.replay p oracle n fuel src (dst+4+body.slots) (site+6+body.sites) (ss.drop count) t next
+      (scaleIndex n dst site (addIndex acc src dst site nested)) fuel s cursor
+    more.replay p oracle n fuel src (dst+4+acc.toNat+body.slots) (site+6+acc.toNat+body.sites) (ss.drop count) t next
   | _,_,_,_,_,_,_ => none
 
 private theorem Code.replay_eq (h : interpret p = some q)
@@ -83,11 +83,11 @@ private theorem Code.replay_eq (h : interpret p = some q)
     have next := ih (dst := dst+14) (site := site+12) left src
     funext s cursor
     simp [replay,run,here,there,run_site_of h grant put,next,guard]
-  | loop second cap body more a b =>
+  | loop second cap acc body more a b =>
     rw [plans] at link
     obtain ⟨inner,rest⟩ := link.split
     funext s cursor
-    simp only [replay,run,a inner (dst+3),b rest src]
+    simp only [replay,run,a inner (dst+3+acc.toNat),b rest src]
 
 def Shape.replay (q : Shape) (p : Schema.Program) (oracle : Heap.Oracle) (fuel : Nat) : Action :=
   let n := q.sizes.length

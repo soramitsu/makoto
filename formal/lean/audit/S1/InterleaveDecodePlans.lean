@@ -11,8 +11,8 @@ def Code.plans : Code → Nat → Nat → Nat → List (Nat × Mixed.Plan)
   | .done,_,_,_ => []
   | .call g more,n,dst,site =>
     (site,allocPlan n dst) :: (site+11,g.plan dst) :: more.plans n (dst+14) (site+12)
-  | .loop _ _ body more,n,dst,site =>
-    body.plans n (dst+4) (site+6) ++ more.plans n (dst+4+body.slots) (site+6+body.sites)
+  | .loop _ _ acc body more,n,dst,site =>
+    body.plans n (dst+4+acc.toNat) (site+6+acc.toNat) ++ more.plans n (dst+4+acc.toNat+body.slots) (site+6+acc.toNat+body.sites)
 
 def Shape.plans (q : Shape) :=
   q.code.plans q.sizes.length (q.sizes.length+4) 0
@@ -60,9 +60,10 @@ def Code.checksAt : Code → Nat → List Check
   | .call _ more,i =>
     argChecks (i+2) ++ argChecks (i+5) ++ argChecks (i+8) ++ [.helper (i+11)] ++
       more.checksAt (i+12)
-  | .loop _ _ body more,i =>
-    [.loop (i+1),.overflow (i+3),.overflow (i+5)] ++ body.checksAt (i+6) ++
-      more.checksAt (i+6+body.sites)
+  | .loop _ _ acc body more,i =>
+    [.loop (i+1),.overflow (i+3),.overflow (i+5)] ++ (if acc then [.overflow (i+6)] else []) ++
+      body.checksAt (i+6+acc.toNat) ++
+      more.checksAt (i+6+acc.toNat+body.sites)
 
 def Connected (p : Schema.Program) (q : Shape) :=
   (callSites p).map (fun s => (s.site,binding p s)) =

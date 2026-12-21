@@ -41,7 +41,9 @@ and [acceptance checklist](../examples/0.2/DEFINITION-OF-DONE.md) describe the s
 [running sum and short-circuit theorem](../formal/lean/audit/S1/NestRelease.lean),
 [weighted countdown and Boolean tree theorem](../formal/lean/audit/S1/WeightedRelease.lean),
 [signed scale theorem](../formal/lean/audit/S1/SignedScaleRelease.lean),
-[interleaved call theorem](../formal/lean/audit/S1/InterleaveRelease.lean) and
+[interleaved call theorem](../formal/lean/audit/S1/InterleaveRelease.lean),
+[live byte branch theorem](../formal/lean/audit/S1/DispatchRelease.lean),
+[signed slice theorem](../formal/lean/audit/S1/SignedSliceRelease.lean) and
 [boxed ownership theorem](../formal/lean/audit/S1/LinearRelease.lean).
 Use the pinned Lean toolchain and Linux release tools in a frozen checkout
 with a separate Cargo target directory.
@@ -65,9 +67,9 @@ either S1 command to run one at a time. The release builds, locked
 rebuilds and combined assumption audit remain sequential.
 
 Kernel replay passed with and without controls. The audit checked the
-transitive assumptions of 2,206 distinct conclusions normally and 2,584 with
-controls. Across 99 fixtures, 101 source variants passed independent release
-verification and identical locked rebuilds. The release build refused 185 invalid variants
+transitive assumptions of 2,373 distinct conclusions normally and 2,789 with
+controls. Across 109 fixtures, 111 source variants passed independent release
+verification and identical locked rebuilds. The release build refused 201 invalid variants
 at the expected obligations. The original fixture has 5,049 canonical
 Core bytes with identity
 `sha256:4d6ebcd353fb0f3bfb7a80681ac671fe9f5d79df6ae41d642330f8ae9404ecbc`.
@@ -330,17 +332,42 @@ number of the initial counter. The cases cover a factor interval crossing
 zero and both signed extrema.
 
 The [interleaved cases](../formal/lean/audit/S1/interleave_inputs.py)
-cover 162/162 obligations across three programs with 59, 75 and 28 goals.
-Five edits each reopen one row for an inner or outer endpoint, invariant
-entry, a length contract or a runtime product. The
+cover 252/252 obligations across five programs with 59, 75, 28, 61 and 29 goals.
+Seven edits each reopen one row for an endpoint, invariant entry, a length
+contract, a runtime product or the addition of that product to the enclosing
+index. The
 [interleaved call proof](../formal/lean/audit/S1/InterleaveRelease.lean)
 permits arbitrary sequences of calls and nested countdowns within the
 reader limits. Each loop multiplies its decremented counter by a shared
-runtime `usize` scale. The continuation uses the enclosing index.
+runtime `usize` scale. Each level can use this product alone or add it to
+the enclosing index. A continuation resumes at the enclosing index.
 [InterleaveNecessary](../formal/lean/audit/S1/InterleaveNecessary.lean)
 realizes the maximal product at a positive cut and reaches each call
 by declining earlier allocations. [InterleaveRun](../formal/lean/audit/S1/InterleaveRun.lean)
 tracks the exact allocation attempts, byte origins and owning slots.
+
+The [branch cases](../formal/lean/audit/S1/dispatch_inputs.py) cover
+284/284 obligations across five programs with 55, 59, 57, 38 and 75 goals.
+Six edits each reopen one row for a guard read, slice, invariant or
+postcondition. [DispatchRelease](../formal/lean/audit/S1/DispatchRelease.lean)
+checks calls and countdowns in either arm and after the join. A guard
+loads a byte at the current index plus a constant and compares it with
+a threshold. [DispatchReach](../formal/lean/audit/S1/DispatchReach.lean)
+constructs both outcomes on independent roots. A join releases the guard
+root and a loop gives each written root a fresh value at the cut.
+[DispatchRun](../formal/lean/audit/S1/DispatchRun.lean) reads the actual
+bytes after earlier writes and proves the selected allocation schedule,
+including calls skipped when the first allocation fails.
+
+The [signed slice cases](../formal/lean/audit/S1/signed_slice.py) cover
+42/42 obligations across three programs. Eight edits leave thirteen false
+rows for overflow, invalid casts, bounds, slice order, helper behavior
+and specification reads. [SignedSliceRelease](../formal/lean/audit/S1/SignedSliceRelease.lean)
+connects `lo = start + step * delta` and `hi = lo + width` to checked
+`i64` arithmetic, both conversions to `usize` and a mutable slice call.
+The [execution proof](../formal/lean/audit/S1/SignedSliceRun.lean)
+establishes the byte stored at `lo`, the unchanged length and preservation
+of every other byte.
 
 A separate [four-call regression](../crates/kamotsu/src/native_proof/replay_tests/linear4.rs)
 exercises native proof search on the first and third output lengths.
@@ -375,10 +402,11 @@ library replayed 2,804/2,804. The ignored tests require the historical
 Git objects in the three library repositories.
 
 **First open proof families.** Extend mixed calls beyond three distinct
-roots per site. Combine data-dependent branches with interleaved calls.
-Cover signed expressions in slice bounds, runtime weights accumulated
-across levels, comparisons of computed values and predicates on other
-types. Cover same-root disjoint loans with other roots, nested places,
+roots per site. Combine live guards with accumulated indices and signed
+slice arguments in the same call tree. Cover correlated tests on an
+active guard root without a fresh cut, separate runtime factors per
+level, comparisons of computed values and predicates on other types.
+Cover same-root disjoint loans with other roots, nested places,
 additional helper bodies, arbitrary argument orders and multiple moved
 owners per call.
 Cover partial moves, aggregate drops, allocator behavior and public

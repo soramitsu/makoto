@@ -75,9 +75,20 @@ theorem Cut.init_ok (eq : a.ns = q.sizes) (bound : q.Bounded)
 
 def Cut.afterCut (a : Cut) : Cursor := {a.inside with base := a.r+2}
 
-theorem Reach.cut (keep : Bool) (eq : a.ns = q.sizes) (bound : q.Bounded)
+-- Keep the parent index in the same valuation as the arbitrary loop
+-- counter. The maximal sum must be witnessed at one simultaneous cut.
+def PairReach (q : Shape) (s : Cursor) (i k j n : Nat) (hs : Cross.Facts) :=
+  ∀ xs : List Cell, ∃ ρ, Fills ρ s.base xs ∧ Inputs q ρ ∧ ρ.ints i = ↑k ∧
+    ρ.ints j = ↑n ∧ Zero ρ q.sizes s.root ∧ ∀ u ≥ s.base, Holds (pick ρ u) hs
+
+theorem PairReach.left {j : Nat} (r : PairReach q s i k j n hs) : Reach q s i k hs := by
+  intro ys
+  obtain ⟨τ,lay,inputs,idx,_,zero,ready⟩ := r ys
+  exact ⟨τ,lay,inputs,idx,zero,ready⟩
+
+theorem Reach.cut (eq : a.ns = q.sizes) (bound : q.Bounded)
     (pre : Reach q a.s i k hs) (le : n ≤ a.cap) (lim : a.cap < 2^64) :
-    Reach q a.afterCut (if keep then i else a.r) (if keep then k else n) (hs ++ a.cut (decide (n > 0))) := by
+    PairReach q a.afterCut i k a.r n (hs ++ a.cut (decide (n > 0))) := by
   intro ys
   let xs := Grid.cutCells a.ns a.js 0 n
   obtain ⟨τ,lay,inputs,idx,zero,ready⟩ :=
@@ -87,7 +98,7 @@ theorem Reach.cut (keep : Bool) (eq : a.ns = q.sizes) (bound : q.Bounded)
   rw [show xs.length = a.js.length + 2 by simp [xs,Grid.cutCells,Grid.palette],
     ← Nat.add_assoc] at out
   obtain ⟨arr,ct,nval⟩ := Grid.counter_model (by decide : 0 < 256) le lim cells
-  refine ⟨τ,out,inputs,by cases keep; exact nval; exact idx,?_,?_⟩
+  refine ⟨τ,out,inputs,idx,nval,?_,?_⟩
   · intro j hj
     change τ.lists (a.root j) = _
     unfold Cut.root
@@ -107,14 +118,14 @@ def Cut.afterSub (a : Cut) : Cursor := {a.inside with base := a.r+4}
 
 theorem Reach.sub (eq : a.ns = q.sizes) (bound : q.Bounded)
     (pre : Reach q a.s i k hs) (lt : n < a.cap) (lim : a.cap < 2^64) :
-    Reach q a.afterSub (a.r+3) n (hs ++ a.sub) := by
-  have cut := pre.cut false eq bound (n := n+1) lt lim
+    PairReach q a.afterSub i k (a.r+3) n (hs ++ a.sub) := by
+  have cut := pre.cut eq bound (n := n+1) lt lim
   intro ys
-  obtain ⟨τ,lay,inputs,idx,zero,ready⟩ := cut (scalar n :: scalar n :: ys)
+  obtain ⟨τ,lay,inputs,parent,idx,zero,ready⟩ := cut (scalar n :: scalar n :: ys)
   obtain ⟨first,next⟩ := fills_cons.mp lay
   obtain ⟨last,out⟩ := fills_cons.mp next
   have step := Grid.down_model (ρ := τ) (u := a.r) lt lim idx first.1 last.1
-  refine ⟨τ,out,inputs,last.1,zero,?_⟩
+  refine ⟨τ,out,inputs,parent,last.1,zero,?_⟩
   intro u later
   change a.r+4 ≤ u at later
   obtain ⟨h,facts⟩ := holds_append.mp (ready u (show a.r+2 ≤ u by omega))
@@ -127,20 +138,51 @@ theorem product_eq (eq : a.ns = q.sizes) (inputs : Inputs q ρ)
   change ρ.ints (a.r+3) * ρ.ints (a.ns.length+3) = _
   rw [eq,idx,inputs.scale,Int.natCast_mul]
 
-theorem Reach.body (eq : a.ns = q.sizes)
-    (pre : Reach q a.afterSub (a.r+3) n (hs ++ a.sub))
+def Cut.afterMul (a : Cut) : Cursor := {a.inside with base := a.r+5}
+
+theorem PairReach.scale (eq : a.ns = q.sizes)
+    (pre : PairReach q a.afterSub i k (a.r+3) n (hs ++ a.sub))
     (small : n*q.maxScale < 2^64) :
-    Reach q a.inside (a.r+4) (n*q.maxScale) (hs ++ a.body) := by
+    PairReach q a.afterMul i k (a.r+4) (n*q.maxScale) (hs ++ a.scaled) := by
   intro ys
-  obtain ⟨τ,lay,inputs,idx,zero,ready⟩ := pre (scalar (n*q.maxScale) :: ys)
+  obtain ⟨τ,lay,inputs,parent,idx,zero,ready⟩ := pre (scalar (n*q.maxScale) :: ys)
   obtain ⟨val,out⟩ := fills_cons.mp lay
   have scaled : τ.ints (a.r+4) = ↑(n*q.maxScale) := val.1
-  refine ⟨τ,out,inputs,scaled,zero,?_⟩
+  refine ⟨τ,out,inputs,parent,scaled,zero,?_⟩
   intro u later
   change a.r+5 ≤ u at later
   obtain ⟨h,facts⟩ := holds_append.mp (ready u (show a.r+4 ≤ u by omega))
   refine holds_append.mpr ⟨h,holds_append.mpr ⟨facts,Cross.asNum_iff.mpr ?_⟩⟩
   rw [product_eq eq inputs idx]
   exact ⟨scaled,show Word 64 (τ.ints (a.r+4)) by rw [scaled]; exact fit small⟩
+
+theorem Reach.body (pre : PairReach q a.afterMul a.parent k (a.r+4) n (hs ++ a.scaled))
+    (small : indexOf a.acc k n < 2^64) :
+    Reach q a.inside a.key (indexOf a.acc k n) (hs ++ a.body) := by
+  intro ys
+  cases acc : a.acc with
+  | false =>
+    obtain ⟨τ,lay,inputs,_,idx,zero,ready⟩ := pre ys
+    rw [Cut.body,acc,if_neg Bool.false_ne_true,Cut.key,acc]
+    have base : a.inside.base = a.r+5 := by simp [Cut.inside,acc]
+    refine ⟨τ,?_,inputs,idx,zero,?_⟩
+    · rw [base]; exact lay
+    rw [base]; exact ready
+  | true =>
+    obtain ⟨τ,lay,inputs,parent,idx,zero,ready⟩ := pre (scalar (k+n) :: ys)
+    obtain ⟨h,out⟩ := fills_cons.mp lay
+    have val : τ.ints (a.r+5) = ↑(k+n) := h.1
+    have base : a.inside.base = a.r+6 := by simp [Cut.inside,acc,Nat.add_assoc]
+    rw [Cut.body,acc,if_pos rfl,Cut.key,acc]
+    rw [acc] at small
+    refine ⟨τ,?_,inputs,val,zero,?_⟩
+    · rw [base]; exact out
+    intro u later
+    rw [base] at later
+    obtain ⟨prior,facts⟩ := holds_append.mp (ready u (show a.r+5 ≤ u by omega))
+    refine holds_append.mpr ⟨prior,holds_append.mpr ⟨facts,Cross.asNum_iff.mpr ?_⟩⟩
+    change τ.ints (a.r+5) = τ.ints a.parent + τ.ints (a.r+4) ∧ Word 64 (τ.ints (a.r+5))
+    rw [val,parent,idx,← Int.natCast_add]
+    exact ⟨rfl,fit small⟩
 
 end Makoto.S1.Interleave

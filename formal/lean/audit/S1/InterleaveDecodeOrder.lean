@@ -24,7 +24,7 @@ theorem Code.next_site (c : Code) (ns : List Nat) (i d : Nat) (s : Cursor) :
   induction c generalizing i d s with
   | done => rfl
   | call _ _ ih => simp only [gen,Piece.seq,ih,Cursor.step,sites,Nat.add_assoc]
-  | loop _ _ _ _ a b =>
+  | loop _ _ acc _ _ a b =>
     simp only [gen,Piece.seq,b,Cut.outside,a,Cut.inside,sites,Nat.add_assoc]
 
 theorem Code.order (c : Code) (ns : List Nat) (i d : Nat) (s : Cursor)
@@ -35,10 +35,9 @@ theorem Code.order (c : Code) (ns : List Nat) (i d : Nat) (s : Cursor)
   | call g more ih =>
     simp only [gen,Piece.seq,Cursor.single,List.map_append,ih,checksAt,List.flatMap_append]
     rfl
-  | loop _ _ _ _ a b =>
-    simp only [gen,Piece.seq,Cut.block,List.map_append,a,b,Cut.outside,next_site,
-      Cut.inside,checksAt,List.flatMap_append,List.append_assoc]
-    rfl
+  | loop _ _ acc _ _ a b =>
+    cases acc <;> simp only [gen,Piece.seq,Cut.block,Cut.extra,List.map_append,a,b,Cut.outside,next_site,
+      Cut.inside,checksAt,List.flatMap_append,List.append_assoc] <;> rfl
 
 def Shape.postIds (q : Shape) :=
   (List.range q.posts.length).map fun j => atSite q.code.sites "postcondition" (j+1)
@@ -67,7 +66,7 @@ theorem Code.writes_eq (c : Code) (n dst site i : Nat) :
   | call g more ih =>
     rw [writes,ih (dst+14) (site+12)]
     simp [plans,exclusiveAt,Forest.allocPlan,Forest.Call.plan,Bool.or_assoc]
-  | loop _ _ _ _ a b =>
+  | loop _ _ acc _ _ a b =>
     simp only [writes,plans,List.any_append,← a,← b]
 
 theorem Connected.cuts_eq (link : Connected p q) :
