@@ -16,7 +16,8 @@ CONTROLS = [f"Chain.Cases.{case}.{edit}.{name}" for case, _, _, _, edits in CASE
             for edit, *_ in edits for name in ("false_row", "rejected")]
 
 
-def header(family):
+def header(family, *, signed=False):
+    mode = " true" if signed else ""
     return f"""import {family}Release
 
 namespace Makoto.S1.{family}.Cases
@@ -42,18 +43,18 @@ private structure Premises where
   bs : Binders
   hyps : List (E .prop)
   lines : List String
-  ok : hyps.all (fun t => t.scoped bs.vars false) = true
+  ok : hyps.all (fun t => t.scoped bs.vars false{mode}) = true
   printed : lines = hyps.zipIdx.map fun (t,j) =>
     "  (h" ++ toString (j+1) ++ " : " ++ t.render bs.vars false ++ ") →\\n"
 
 private structure Evidence where
   row : Row
   lines : List String
-  ok : row.checked = true
+  ok : row.checked{mode} = true
   printed : lines = row.lines
 
 private def proveRow (id kind : String) (p : Premises) (c : E .prop) (s : String)
-    (ok : c.scoped p.bs.vars false = true) (printed : s = "  " ++ c.render p.bs.vars false) :
+    (ok : c.scoped p.bs.vars false{mode} = true) (printed : s = "  " ++ c.render p.bs.vars false) :
     Evidence := by
   refine ⟨⟨id,kind,p.bs.vars,p.hyps,c⟩,p.bs.line :: p.lines ++ [s],?_,?_⟩
   · exact Bool.and_eq_true_iff.mpr ⟨Bool.and_eq_true_iff.mpr ⟨p.bs.ok,p.ok⟩,ok⟩
@@ -97,6 +98,16 @@ theorem matched : {family}.Matches program observed :=
 
 
 def accept(family):
+    if family == "Blend":
+        return """
+private theorem safe : program.Safe := by decide +kernel
+private theorem posts : program.PostsOK := by decide +kernel
+
+theorem valid : Valid observed.rows := Blend.checked source matched safe posts
+
+theorem correct : ∀ t, CoreBytes.Projected bytes Blend.decode t → t.Correct :=
+  Blend.released source matched safe posts
+"""
     proof = "(by decide +kernel)"
     if family in ("Forest", "Grid", "Nest"):
         proof = f"(({family}.Shape.interval_iff program).mpr {proof})"
@@ -112,7 +123,7 @@ theorem correct : ∀ t, CoreBytes.Projected bytes {family}.decode t → t.Corre
 
 
 def rejection(case, info, failed, values, sizes, grants, flag, *, family, roots,
-              byte, byte_roots, byte_proofs):
+              byte, byte_roots, byte_proofs, signed=False):
     i = [g["id"] for g in info["goals"]].index(failed)
     goal = info["goals"][i]
     names = goal["binders"]
@@ -131,7 +142,7 @@ def rejection(case, info, failed, values, sizes, grants, flag, *, family, roots,
         flag_expr = f"fun i => ({bits} : List Bool)[i]?.getD false"
     opts = "[" + ", ".join("some 0" if n in grants else "none" for n in names) + "]"
     return f"""
-private def probe : Row := {projection_terms.row(goal)}
+private def probe : Row := {projection_terms.row(goal, signed=signed)}
 private def sample : Env := {{
   ints := fun i => ({ints} : List Int)[i]?.getD 0
   lists := fun i => List.replicate (({lengths} : List Nat)[i]?.getD 0) {byte}
@@ -181,7 +192,7 @@ def probes(failed, values):
 
 
 def generate_cases(directory, exe, work, controls, kamotsu, family, cases, roots, *,
-                   byte=0, byte_roots=None):
+                   byte=0, byte_roots=None, signed=False):
     from production import HERE, observe, verify_release
 
     spec = (HERE / "flow/main.spec.mkt").read_bytes()
@@ -202,7 +213,7 @@ def generate_cases(directory, exe, work, controls, kamotsu, family, cases, roots
         if kamotsu is not None:
             verify_release(kamotsu, raw, info, sources=(src, spec), alloc=True)
         print(f"Observed {info['core']} with {len(raw)} bytes and {count} {case} goals", flush=True)
-        quoter = Quoter()
+        quoter = Quoter(signed=signed)
         text = evidence(raw, info, shape, quoter, family) + accept(family)
         if controls:
             text += OPTION_BYTE
@@ -224,9 +235,11 @@ private theorem probeBytes (n : Nat) : BytesOK (List.replicate n {byte}) := by
                 text += f"\nnamespace {edit}\n" + evidence(altered, goals, changed, quoter, family)
                 for scope, goal, ints in examples:
                     proof = rejection(case, goals, goal, ints, *sample, family=family, roots=roots,
-                                      byte=byte, byte_roots=byte_roots, byte_proofs=byte_proofs)
+                                      byte=byte, byte_roots=byte_roots, byte_proofs=byte_proofs,
+                                      signed=signed)
                     text += f"\nnamespace {scope}\n{proof}\nend {scope}\n" if scope else proof
                 text += f"\nend {edit}\n"
-        text = header(family) + f"\nnamespace {case}\n" + quoter.declarations() + "\n" + text
+        text = (header(family, signed=signed) + f"\nnamespace {case}\n"
+                + quoter.declarations() + "\n" + text)
         text += f"\nend {case}\n\nend Makoto.S1.{family}.Cases\n"
         (directory / f"Observed{family}{case}.lean").write_bytes(text.encode("utf-8"))

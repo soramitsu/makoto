@@ -43,6 +43,7 @@ and [acceptance checklist](../examples/0.2/DEFINITION-OF-DONE.md) describe the s
 [signed scale theorem](../formal/lean/audit/S1/SignedScaleRelease.lean),
 [interleaved call theorem](../formal/lean/audit/S1/InterleaveRelease.lean),
 [live byte branch theorem](../formal/lean/audit/S1/DispatchRelease.lean),
+[signed call tree theorem](../formal/lean/audit/S1/BlendRelease.lean),
 [signed slice theorem](../formal/lean/audit/S1/SignedSliceRelease.lean) and
 [boxed ownership theorem](../formal/lean/audit/S1/LinearRelease.lean).
 Use the pinned Lean toolchain and Linux release tools in a frozen checkout
@@ -67,9 +68,9 @@ either S1 command to run one at a time. The release builds, locked
 rebuilds and combined assumption audit remain sequential.
 
 Kernel replay passed with and without controls. The audit checked the
-transitive assumptions of 2,373 distinct conclusions normally and 2,789 with
-controls. Across 109 fixtures, 111 source variants passed independent release
-verification and identical locked rebuilds. The release build refused 201 invalid variants
+transitive assumptions of 2,473 distinct conclusions normally and 2,905 with
+controls. Across 112 fixtures, 114 source variants passed independent release
+verification and identical locked rebuilds. The release build refused 208 invalid variants
 at the expected obligations. The original fixture has 5,049 canonical
 Core bytes with identity
 `sha256:4d6ebcd353fb0f3bfb7a80681ac671fe9f5d79df6ae41d642330f8ae9404ecbc`.
@@ -369,6 +370,23 @@ The [execution proof](../formal/lean/audit/S1/SignedSliceRun.lean)
 establishes the byte stored at `lo`, the unchanged length and preservation
 of every other byte.
 
+The [signed call trees](../formal/lean/audit/S1/blend_inputs.py) cover
+144/144 obligations across three programs. Twin (56) uses two independent
+`i64` coefficients. It calls the helper, reads the resulting array twice
+and enters a second countdown when the byte is in `[17,20)`. Repeated (61)
+reads one cell on either side of a call that writes two other roots.
+Edge (27) checks arithmetic even when the loop body makes no call.
+Seven edits leave eight false rows covering a changed coefficient bound,
+a slice endpoint, a reachable bad arm, conversions and signed overflow.
+The [decoder](../formal/lean/audit/S1/BlendDecode.lean) checks each factor
+slot, cast and data dependency. The [guard proof](../formal/lean/audit/S1/BlendFeasible.lean)
+characterizes the possible outcomes of another comparison of the same
+cell. A possible write invalidates the facts about its root.
+[BlendRelease](../formal/lean/audit/S1/BlendRelease.lean) proves the
+ordered obligations and call effects from the checked intervals, paths
+and length contracts. For a leading loop, [endpoint valuations](../formal/lean/audit/S1/BlendEndpoints.lean)
+also recover the arithmetic bounds directly from valid rows.
+
 A separate [four-call regression](../crates/kamotsu/src/native_proof/replay_tests/linear4.rs)
 exercises native proof search on the first and third output lengths.
 The earlier search exhausted its branch budget on both. The
@@ -401,11 +419,12 @@ acceptance fixtures and both signed Norito revisions. The separate pinned
 library replayed 2,804/2,804. The ignored tests require the historical
 Git objects in the three library repositories.
 
-**First open proof families.** Extend mixed calls beyond three distinct
-roots per site. Combine live guards with accumulated indices and signed
-slice arguments in the same call tree. Cover correlated tests on an
-active guard root without a fresh cut, separate runtime factors per
-level, comparisons of computed values and predicates on other types.
+**First open proof families.** Extend the converse from leading loops to
+the entire signed call tree. Account for guard facts across writes to
+disjoint cells of one root and across changes of the index expression.
+Cover independently computed signed upper endpoints in mixed calls,
+comparisons of computed values and predicates on other types.
+Extend mixed calls beyond three distinct roots per site.
 Cover same-root disjoint loans with other roots, nested places,
 additional helper bodies, arbitrary argument orders and multiple moved
 owners per call.

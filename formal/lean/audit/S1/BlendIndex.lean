@@ -1,0 +1,84 @@
+import BlendFacts
+
+/-! Recover the operand of each overflow goal from its own prefix.
+No proof uses the range assumption introduced after the goal it proves. -/
+namespace Makoto.S1.Blend
+open Projection
+open Forest (Lengths Cursor)
+open Cross (Facts)
+
+def Ready (q : Shape) (s : Cursor) (i : Nat) (u : Band) (hist : List Test)
+    (c : Code) (hs : Facts) :=
+  ∀ ρ, Holds ρ hs → Holds ρ q.entry ∧ Lengths ρ q.sizes s.root ∧
+    (∃ k : Nat, ρ.ints i = ↑k ∧ u.Has k) ∧ Known ρ s.root i hist ∧ c.Accept q u hist
+
+namespace Cut
+variable {a : Cut} {ρ : Env} {q : Shape} {u : Band} {hs : Facts} {hist : List Test}
+    {body more : Code}
+
+def term (a : Cut) (ρ : Env) := ρ.ints (a.r+3) * ρ.ints (a.ns.length+3+a.f)
+def value (a : Cut) (ρ : Env) := ρ.ints a.parent + a.term ρ
+
+theorem limits (eq : a.ns = q.sizes) (slot : a.f < q.factors.length)
+    (pre : Ready q a.s a.parent u hist (.loop a.second a.cap a.f body more) hs)
+    (ctx : Holds ρ hs) (down : Holds ρ a.toCut.body) :
+    SignedScale.Word (ρ.ints a.parent) ∧ SignedScale.Word (ρ.ints (a.r+3)) ∧
+    SignedScale.Word (a.term ρ) ∧ SignedScale.Word (a.value ρ) ∧ Word 64 (a.value ρ) ∧
+    (u.next a.cap (q.factor a.f)).Has (a.value ρ).toNat ∧
+    body.Accept q (u.next a.cap (q.factor a.f)) [] := by
+  obtain ⟨entry,_,⟨k,idx,range⟩,_,_,can,_⟩ := pre ρ ctx
+  obtain ⟨_,_,n,val,lt⟩ := Dispatch.Cut.sub_ok down
+  obtain ⟨ok,allowed⟩ := can (by omega)
+  have input := (entry_info entry).2.2.2.2 _ slot
+  obtain ⟨small,tiny,prod,sum,pos,inside⟩ := Band.eval ok range lt input
+  simp only [value,term,idx,val,eq]
+  refine ⟨small,tiny,prod,sum,?_,inside,allowed⟩
+  dsimp only at sum pos
+  unfold SignedScale.Word at sum
+  unfold Word
+  omega
+
+theorem product_eq (h : Holds ρ a.fromCount) :
+    a.product.eval ρ 0 = a.term ρ := by
+  have d := (SignedSlice.bind_iff.mp (holds_append.mp h).2).1
+  simp only [product,term,E.eval,d]
+
+theorem sum_eq (h : Holds ρ a.weighted) :
+    a.sum.eval ρ 0 = a.value ρ := by
+  obtain ⟨count,w⟩ := holds_append.mp h
+  have x := (SignedSlice.bind_iff.mp (holds_append.mp (holds_append.mp count).1).2).1
+  have mul := (SignedSlice.bind_iff.mp w).1.trans (product_eq count)
+  simp only [sum,value,E.eval,x,mul]
+
+theorem total_eq (h : Holds ρ a.total) :
+    ρ.ints (a.r+7) = a.value ρ :=
+  (SignedSlice.bind_iff.mp (holds_append.mp h).2).1.trans (sum_eq (holds_append.mp h).1)
+
+theorem descend (eq : a.ns = q.sizes) (slot : a.f < q.factors.length)
+    (pre : Ready q a.s a.parent u hist (.loop a.second a.cap a.f body more) hs) :
+    Ready q a.inside (a.r+8) (u.next a.cap (q.factor a.f)) [] body (hs ++ a.facts) := by
+  intro τ h
+  obtain ⟨ctx,block⟩ := holds_append.mp h
+  obtain ⟨total,cast⟩ := holds_append.mp block
+  have down := (holds_append.mp (holds_append.mp
+    (holds_append.mp (holds_append.mp total).1).1).1).1
+  obtain ⟨entry,lengths,_⟩ := pre τ ctx
+  obtain ⟨_,_,_,_,_,inside,accept⟩ := limits eq slot pre ctx down
+  obtain ⟨num,lo,_⟩ := SignedSlice.cast_iff.mp cast
+  have val := num.trans (total_eq total)
+  refine ⟨entry,?_,⟨(a.value τ).toNat,by omega,inside⟩,known_nil,accept⟩
+  rw [← eq] at lengths ⊢
+  exact Dispatch.Cut.lengths (a := a.toCut) lengths (holds_append.mp down).1
+
+end Cut
+
+theorem first_ready {q : Shape} (safe : q.Safe) :
+    Ready q (startCursor q.sizes.length q.factors.length) q.sizes.length
+      ⟨q.low,q.l⟩ [] q.code q.entry := by
+  intro τ h
+  obtain ⟨len,lo,hi,_⟩ := entry_info h
+  refine ⟨h,len,⟨(τ.ints q.sizes.length).toNat,by omega,?_⟩,known_nil,safe⟩
+  change q.low ≤ _ ∧ _ ≤ q.l
+  omega
+
+end Makoto.S1.Blend

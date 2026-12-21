@@ -69,8 +69,9 @@ def statement(g):
 class Quoter:
     """Intern definitions within one case, including its source edits."""
 
-    def __init__(self):
+    def __init__(self, *, signed=False):
         self.names = {}
+        self.signed = signed
 
     def share(self, ty, body):
         key = ty, body
@@ -88,7 +89,8 @@ class Quoter:
             raise ValueError("duplicate chain obligation identity")
         result = []
         for g in goals:
-            name, kind, vs, hs, claim = projection_terms.row_parts(g, share=self.share)
+            name, kind, vs, hs, claim = projection_terms.row_parts(
+                g, share=self.share, signed=self.signed)
             title, *lines, last = [self.share("String", s) for s in statement(g)]
             # Adjacent checks and edited programs often have identical scopes.
             # Reuse proofs only when the typed inputs and printed lines agree.

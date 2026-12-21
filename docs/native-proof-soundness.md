@@ -63,9 +63,10 @@ The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
    add 42 goals and nine false rows in seven edits. The [interleaved cases](../formal/lean/audit/S1/interleave_cases.py)
    add 252 goals and seven failures. The [live guard cases](../formal/lean/audit/S1/dispatch_cases.py)
    add 284 goals and six failures. The [signed slices](../formal/lean/audit/S1/signed_slice.py)
-   add 42 goals and thirteen false rows in eight edits. Across all 109 fixtures, 111 source
+   add 42 goals and thirteen false rows in eight edits. The [signed call trees](../formal/lean/audit/S1/blend_cases.py)
+   add 144 goals and eight false rows in seven edits. Across all 112 fixtures, 114 source
    variants pass independent verification and locked rebuilds.
-   The release gate refuses 201 other variants. Source diagnostics
+   The release gate refuses 208 other variants. Source diagnostics
    for invalid loans and moves are counted separately.
 3. The [observer](../formal/lean/audit/S1/production.rs) and
    [release comparisons](../formal/lean/audit/S1/production.py) still mediate
@@ -247,8 +248,20 @@ The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
    exercise either arm. At a loop cut only written roots can receive
    new colors. [Execution](../formal/lean/audit/S1/DispatchRun.lean)
    instead computes the schedule from current bytes and actual draws.
-   Combining these live branches with weighted or signed indexing,
-   correlated active tests and the general Rust generator remains open.
+   [BlendRelease](../formal/lean/audit/S1/BlendRelease.lean) checks
+   signed runtime weights and live byte guards in one call tree. Each
+   level selects a coefficient by the decoded multiplier operand.
+   [Guard feasibility](../formal/lean/audit/S1/BlendFeasible.lean) is
+   exact for retained tests of the same cell with a prior byte witness.
+   Facts survive calls, loops and joins only for roots outside the write
+   set. The [row proof](../formal/lean/audit/S1/BlendSufficient.lean) and
+   [execution proof](../formal/lean/audit/S1/BlendRun.lean) share a
+   sufficient interval and path check. [The converse](../formal/lean/audit/S1/BlendEndpoints.lean)
+   derives a leading loop's arithmetic bounds from valid rows by
+   constructing both endpoint valuations. At deeper cuts the
+   [corresponding implication](../formal/lean/audit/S1/BlendBounds.lean)
+   requires endpoint witnesses. Deriving the whole nested check from row
+   validity alone and proving the general Rust generator remain open.
    The [length search](../crates/kamotsu/src/native_proof/derivation/length_joins.rs)
    proposes an existing premise split followed by option constructor
    splits. The native tree checker regenerates both children at each

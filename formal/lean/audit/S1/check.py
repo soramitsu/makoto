@@ -11,6 +11,7 @@ import tempfile
 
 import accumulator
 import array_cases
+import blend_cases
 import chain_cases
 import control_cases
 import cross_cases
@@ -106,7 +107,11 @@ SignedSliceRun SignedSliceRelease
 DispatchSyntax DispatchDecodePlans DispatchDecode DispatchGoals DispatchDecodeOrder
 DispatchSufficient DispatchPaint DispatchSkip DispatchReach DispatchNecessary DispatchRunCode
 DispatchDecodeReplay DispatchRunSchedule DispatchRunCountdown DispatchRunGuard DispatchRunBlock
-DispatchRun DispatchRunExamples DispatchRelease""".split()
+DispatchRun DispatchRunExamples DispatchRelease
+BlendSyntax BlendFeasible BlendDecodePlans BlendDecode BlendGoals BlendDecodeOrder
+BlendFacts BlendIndex BlendSufficient BlendBounds BlendEndpoints BlendRunCode
+BlendDecodeReplay BlendRunIndex BlendRunSchedule BlendRunCountdown BlendRunBlock BlendRun
+BlendRunExamples BlendRelease""".split()
 CHECKED = """run_safe terminates Terminates.completes sound Forward.exact_wp Forward.exact
 Forward.sound Join.join Join.distinct Join.continuation
 Cuts.intersection Cuts.history Cuts.allocated Cuts.increasing Cuts.distinct Cuts.entry
@@ -214,7 +219,7 @@ CHECKED += projection_cases.NAMES + linear_cases.NAMES + dynamic_cases.NAMES
 CHECKED += array_cases.NAMES + cross_cases.NAMES + multi_cases.NAMES + chain_cases.NAMES
 CHECKED += forest_cases.NAMES + grid_cases.NAMES + nest_cases.NAMES + weighted_cases.NAMES
 CHECKED += signed_scale.NAMES + interleave_cases.NAMES
-CHECKED += signed_slice.NAMES + dispatch_cases.NAMES
+CHECKED += signed_slice.NAMES + dispatch_cases.NAMES + blend_cases.NAMES
 CHECKED += ["Loans." + name for name in """
 snapshot_bindings Window.Independent.symm Window.apart_iff Window.pairs_iff
 Window.Valid.root_eq Window.indices_stable Window.read_atIndex Window.read_slice
@@ -420,6 +425,21 @@ bind_iff cast_iff scaled_iff low_iff high_iff first_iff both_iff ready_iff write
 helper_iff Shape.necessary splice_first Shape.checked_ends Shape.writeback Shape.sufficient
 Shape.valid_iff cast_ok prepare_ok call_ok Shape.correct matches_iff checked released refused
 Controls.contents Controls.faults""".split()]
+CHECKED += ["Blend." + name for name in """
+mem_cuts cuts_nodup Shape.post_roots fits_mono Band.eval allows_of Seen.after allows_ok
+allows_iff Controls.thresholds Connected.site Connected.helper step_iff bounded put_body
+projected connected Controls.checked_index Controls.correlated_load Code.next_site Code.order
+Shape.exit_order Shape.order Connected.order Code.writes_eq Connected.cuts_eq entry_info
+Code.lengths known_nil Known.after step_root Code.stable observe Cut.limits Cut.product_eq
+Cut.sum_eq Cut.total_eq Cut.descend first_ready Cut.decrement Cut.valid Code.sufficient
+Shape.sufficient Band.of_limits Band.fits_iff Cut.checked_probe Cut.fits_of_rows
+Shape.first_probe Shape.factor_ordered Shape.leading_fits run_put run_site_of replay_fn
+toSigned multiply add prepare_ok Code.Free.of_empty Code.Free.keep seed_mono Seen.empty
+Seen.extend Code.attempted Seen.after_call Seen.after_loop Seen.after_branch Code.within
+Shape.within Shape.untouched countdown_ok start_ok Params.keep Code.run_ok Shape.correct
+Shape.Correct.initial Controls.correlated Controls.signed_paths Controls.signed_run
+Controls.cast_faults checked leading_step decoded_execution Execution.postconditions
+Execution.untouched Execution.initial released invalid refused""".split()]
 CHECKED += ["Loans." + name for name in """
 Focus.here Focus.field Focus.deref Focus.element Focus.view_at Focus.read_at Focus.write_at
 Focus.fork Focus.elements Fork.symm Fork.field Fork.element Fork.deref Fork.read_pair
@@ -495,13 +515,13 @@ CONTROLS += projection_cases.CONTROLS + linear_cases.CONTROLS + dynamic_cases.CO
 CONTROLS += array_cases.CONTROLS + cross_cases.CONTROLS + multi_cases.CONTROLS + chain_cases.CONTROLS
 CONTROLS += forest_cases.CONTROLS + grid_cases.CONTROLS + nest_cases.CONTROLS + weighted_cases.CONTROLS
 CONTROLS += signed_scale.CONTROLS + interleave_cases.CONTROLS
-CONTROLS += signed_slice.CONTROLS + dispatch_cases.CONTROLS
+CONTROLS += signed_slice.CONTROLS + dispatch_cases.CONTROLS + blend_cases.CONTROLS
 GENERATED = [*extended.MODULES, *tuple_cases.MODULES, *mutable_cases.MODULES, *control_cases.MODULES]
 GENERATED += projection_cases.MODULES + linear_cases.MODULES + dynamic_cases.MODULES
 GENERATED += array_cases.MODULES + cross_cases.MODULES + multi_cases.MODULES + chain_cases.MODULES
 GENERATED += forest_cases.MODULES + grid_cases.MODULES + nest_cases.MODULES + weighted_cases.MODULES
 GENERATED += signed_scale.MODULES + interleave_cases.MODULES
-GENERATED += signed_slice.MODULES + dispatch_cases.MODULES
+GENERATED += signed_slice.MODULES + dispatch_cases.MODULES + blend_cases.MODULES
 
 
 def replay(directory, name):

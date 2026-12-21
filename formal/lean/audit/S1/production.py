@@ -11,6 +11,7 @@ import tempfile
 
 import accumulator
 import array_cases
+import blend_cases
 import chain_cases
 import control_cases
 import cross_cases
@@ -507,4 +508,5 @@ end {label}
         interleave_cases.generate(directory, exe, work, controls, kamotsu)
         signed_slice.generate(directory, exe, work, controls, kamotsu)
         dispatch_cases.generate(directory, exe, work, controls, kamotsu)
+        blend_cases.generate(directory, exe, work, controls, kamotsu)
     print(f"Observed {info['core']} and {len(info['goals'])} ordered rules-2 statements", flush=True)
