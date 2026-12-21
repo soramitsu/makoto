@@ -1,0 +1,234 @@
+// Active learning with deterministic replay. All labels are whole words.
+const WORK: usize = 300000;
+const CHECKS: usize = 12;
+
+struct Evidence {
+    initial: usize,
+    screening: usize,
+    changes: usize,
+    errors: usize,
+    splits: usize,
+    columns: usize,
+}
+
+fn evidence() -> Evidence {
+    Evidence { initial: 0, screening: 0, changes: 0, errors: 0, splits: 0, columns: 0 }
+}
+
+fn query(model: &Frozen, stats: &mut Evidence, row: &[u64; FIELDS],
+         layout: u8, task: u8, replay: bool) -> u32 {
+    let answer = label(&row, layout, task);
+    if replay && predict(&model, &row) != (answer as u64) {
+        stats.errors = stats.errors +% 1;
+    }
+    answer
+}
+
+// Locate one differing column by swapping groups of fields. Every
+// substitution is presented to the provider as a complete record.
+fn screen(model: &Frozen, stats: &mut Evidence, moves: &mut Moves,
+          layout: u8, task: u8, replay: bool) -> bool {
+    let mut selected = [false; FIELDS];
+    for index in 0usize..TRAIN_ROWS {
+        let row = training_row(index, layout);
+        let answer = query(&model, &mut stats, &row, layout, task, replay);
+        stats.initial = stats.initial +% 1;
+        let mut kept = [0u64; FIELDS];
+        for j in 0usize..FIELDS {
+            if selected[j] { kept[j] = row[j]; }
+        }
+        let base = query(&model, &mut stats, &kept, layout, task, replay);
+        stats.screening = stats.screening +% 1;
+        if base != answer {
+            let mut lo = 0usize;
+            let mut hi = FIELDS;
+            for step in 0usize..FIELDS {
+                if hi <= lo +% 1 { break; }
+                let mid = (lo +% hi) / 2;
+                let mut trial = kept;
+                for j in 0usize..FIELDS {
+                    if j < mid { trial[j] = row[j]; }
+                }
+                let y = query(&model, &mut stats, &trial, layout, task, replay);
+                stats.screening = stats.screening +% 1;
+                if y == base { lo = mid; } else { hi = mid; }
+            }
+            let col = lo;
+            let used = moves.count;
+            if col >= FIELDS || used >= LIMIT { return false; }
+            if selected[col] { return false; }
+            selected[col] = true;
+            moves.columns[used] = col;
+            moves.count = used +% 1;
+        }
+    }
+    stats.columns = moves.count;
+    for index in 0usize..TRAIN_ROWS {
+        let row = training_row(index, layout);
+        let ok = refine(&mut moves, &row);
+        if !ok { return false; }
+    }
+    arrange(&mut moves);
+    true
+}
+
+// One edit brings in the next part of the input. Its effect is measured
+// twice in the same context, with that part absent and present.
+fn effect(model: &Frozen, stats: &mut Evidence, context: u128, part: u128,
+          layout: u8, task: u8, replay: bool) -> u32 {
+    let first = reconstruct(&model.moves, context);
+    let second = reconstruct(&model.moves, context | part);
+    let a = query(&model, &mut stats, &first, layout, task, replay);
+    let b = query(&model, &mut stats, &second, layout, task, replay);
+    stats.changes = stats.changes +% 2;
+    a ^ b
+}
+
+#[derive(Copy)]
+struct Context {
+    yes: u128,
+    no: u128,
+}
+
+fn append_edit(model: &mut Frozen, yes: u128, no: u128, change: u32) -> bool {
+    if change == 0 { return true; }
+    let slot = model.used;
+    if slot >= RULES { return false; }
+    model.rules[slot] = Rule { yes: yes, no: no, change: change };
+    model.used = slot +% 1;
+    true
+}
+
+// Compare how one further substitution changes the measured effect
+// at opposite ends of the free context. Prefer earlier fields for
+// inter-field conflicts and the largest mask for within-field ties.
+fn learn_change(model: &mut Frozen, stats: &mut Evidence, stage: usize,
+                probes: &[u128; CHECKS], layout: u8, task: u8, replay: bool) -> bool {
+    if stage >= LIMIT { return false; }
+    let part = 1u128 <<% (stage as% u32);
+    let previous = part -% 1;
+    let root = Context { yes: 0, no: 0 };
+    let mut stack = [root; LIMIT];
+    let mut pending = 1usize;
+    for visit in 0usize..WORK {
+        if pending == 0 { return true; }
+        if pending > LIMIT || stats.changes >= WORK { return false; }
+        let slot = pending -% 1;
+        if slot >= LIMIT { return false; }
+        let here = stack[slot];
+        pending = slot;
+        let free = previous & (!(here.yes | here.no));
+        let low = here.yes;
+        let high = low | free;
+        let base = effect(&model, &mut stats, low, part, layout, task, replay);
+        let top = effect(&model, &mut stats, high, part, layout, task, replay);
+        let mut changes = [0u32; LIMIT];
+        let mut split = 0u128;
+        let mut fallback = 0u128;
+        let mut expected = base;
+        for i in 0usize..stage {
+            let bit = 1u128 <<% (i as% u32);
+            if (free & bit) != 0 {
+                if fallback == 0 { fallback = bit; }
+                let first = effect(&model, &mut stats, low | bit, part, layout, task, replay);
+                let last = effect(&model, &mut stats, high ^ bit, part, layout, task, replay);
+                let change = first ^ base;
+                changes[i] = change;
+                expected = expected ^ change;
+                if change != (top ^ last) {
+                    split = bit;
+                    if model.moves.columns[i] != model.moves.columns[stage] { break; }
+                }
+            }
+        }
+        if split == 0 && expected != top { split = fallback; }
+        // A corner comparison can miss a conflict. Challenge the tentative
+        // edits in actual training contexts with the fixed conditions set.
+        if split == 0 && free != 0 {
+            for j in 0usize..CHECKS {
+                let active = free & probes[j];
+                let mut guess = base;
+                for i in 0usize..stage {
+                    let bit = 1u128 <<% (i as% u32);
+                    if (active & bit) != 0 { guess = guess ^ changes[i]; }
+                }
+                let y = effect(&model, &mut stats, low | active, part, layout, task, replay);
+                if guess != y {
+                    split = fallback;
+                    break;
+                }
+            }
+        }
+        if stats.changes > WORK { return false; }
+        if split != 0 {
+            let left = pending;
+            let right = left +% 1;
+            if left >= LIMIT || right >= LIMIT { return false; }
+            stack[left] = Context { yes: here.yes | split, no: here.no };
+            stack[right] = Context { yes: here.yes, no: here.no | split };
+            pending = right +% 1;
+            stats.splits = stats.splits +% 1;
+        } else if !replay {
+            let ok = append_edit(&mut model, part | low, here.no, base);
+            if !ok { return false; }
+            for i in 0usize..stage {
+                if changes[i] != 0 {
+                    let bit = 1u128 <<% (i as% u32);
+                    let saved = append_edit(&mut model, part | low | bit, here.no, changes[i]);
+                    if !saved { return false; }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn learn_pass(model: &mut Frozen, stats: &mut Evidence, layout: u8, task: u8, replay: bool) -> bool {
+    let mut moves = empty_moves();
+    let ok = screen(&model, &mut stats, &mut moves, layout, task, replay);
+    if !ok { return false; }
+    if replay {
+        if model.moves.count != moves.count { return false; }
+        for i in 0usize..LIMIT {
+            if i < moves.count && (model.moves.columns[i] != moves.columns[i]
+                || model.moves.parts[i] != moves.parts[i]) { return false; }
+        }
+    } else {
+        model.moves = moves;
+        model.used = 0;
+    }
+    let mut probes = [0u128; CHECKS];
+    for i in 0usize..CHECKS {
+        if i >= TRAIN_ROWS { break; }
+        let row = training_row(i, layout);
+        match selectors(&moves, &row) {
+            Some(active) => { probes[i] = active; }
+            None => { return false; }
+        }
+    }
+    let zero = [0u64; FIELDS];
+    let value = query(&model, &mut stats, &zero, layout, task, replay);
+    stats.changes = stats.changes +% 1;
+    if !replay { model.base = value; }
+    for stage in 0usize..moves.count {
+        let done = learn_change(&mut model, &mut stats, stage, &probes, layout, task, replay);
+        if !done { return false; }
+    }
+    true
+}
+
+// A fit is usable only after reproducing the probe sequence and matching
+// every answer, including the screening interventions. Keep the count of
+// fitting calls separate from the second pass.
+fn fit(model: &mut Frozen, stats: &mut Evidence, layout: u8, task: u8) -> bool {
+    stats = evidence();
+    if TRAIN_ROWS == 0 { return false; }
+    let ok = learn_pass(&mut model, &mut stats, layout, task, false);
+    if !ok { return false; }
+    let mut audit = evidence();
+    let done = learn_pass(&mut model, &mut audit, layout, task, true);
+    stats.errors = audit.errors;
+    done && audit.errors == 0 && stats.initial == audit.initial
+        && stats.screening == audit.screening && stats.changes == audit.changes
+        && stats.splits == audit.splits && stats.columns == audit.columns
+}

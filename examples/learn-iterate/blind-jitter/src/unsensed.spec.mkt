@@ -1,0 +1,296 @@
+use latent::Fit;
+use latent::Reading;
+use latent::Query;
+use latent::Hop;
+use latent::Witness;
+
+spec fn q(x: int, d: int) -> int {
+    if d == 1 {
+        x
+    } else if d == 2 {
+        x / 2
+    } else if d == 3 {
+        x / 3
+    } else if d == 4 {
+        x / 4
+    } else if d == 5 {
+        x / 5
+    } else if d == 6 {
+        x / 6
+    } else if d == 7 {
+        x / 7
+    } else {
+        x / 8
+    }
+}
+spec fn r(x: int, d: int) -> int {
+    if d == 1 {
+        0
+    } else if d == 2 {
+        x % 2
+    } else if d == 3 {
+        x % 3
+    } else if d == 4 {
+        x % 4
+    } else if d == 5 {
+        x % 5
+    } else if d == 6 {
+        x % 6
+    } else if d == 7 {
+        x % 7
+    } else {
+        x % 8
+    }
+}
+
+pub spec fn digit(x: int, d: int, i: int) -> int
+    decreases i
+{
+    if i <= 0 { r(x, d) } else { digit(q(x, d), d, i - 1) }
+}
+
+spec fn at(alpha: Seq<i64>, x: int, i: int) -> i64 {
+    let j = digit(x, alpha.len(), i);
+    if j < 0 || j >= alpha.len() { 0 } else { alpha[j] }
+}
+
+pub spec fn coded(alpha: Seq<i64>, x: int, emit: Seq<i64>) -> bool {
+    forall |j in 0..emit.len()| emit[j] == at(alpha, x, j as int)
+}
+pub fn decode(alpha: &[i64], x: usize, emit: &mut [i64])
+    requires 1 <= alpha.len() && alpha.len() <= 8 && 1 <= emit.len() && emit.len() <= 8
+    ensures coded(alpha, x as int, emit);
+
+example decode([11, -7], 5, [9, 9, 9] => [-7, 11, -7]);
+example decode([4], 0, [0] => [2]) forbids ();
+
+spec fn cap(i: int) -> int {
+    if i == 0 {
+        1
+    } else if i == 1 {
+        8
+    } else if i == 2 {
+        64
+    } else if i == 3 {
+        512
+    } else if i == 4 {
+        4096
+    } else if i == 5 {
+        32768
+    } else if i == 6 {
+        262144
+    } else if i == 7 {
+        2097152
+    } else {
+        16777216
+    }
+}
+spec fn filled(p: Seq<i64>, alpha: Seq<i64>, n: int) -> bool {
+    0 <= n && n <= p.len() && (forall |i in 0..n| p[i] == at(alpha, i / 8, i % 8))
+}
+
+#[derive(Copy)]
+pub struct Explanation {
+    pub sensor: usize,
+    pub law: Witness,
+}
+#[derive(Copy)]
+pub struct Joint {
+    pub status: u8,
+    pub first: Explanation,
+    pub second: Explanation,
+}
+
+pub spec fn witness(
+    log: Seq<Reading>,
+    p: Seq<i64>,
+    m: int,
+    d: int,
+    b: int,
+    qry: Query,
+    e: Explanation,
+) -> bool {
+    e.sensor < gap::power(m, d)
+        && 0 <= d
+        && 8 * e.sensor + d <= p.len()
+        && latent::witness(log, p.subrange(8 * e.sensor, 8 * e.sensor + d), b, qry, e.law)
+}
+pub spec fn agrees(
+    log: Seq<Reading>,
+    p: Seq<i64>,
+    d: int,
+    b: int,
+    qry: Query,
+    x: int,
+    v: Fit,
+    seen: bool,
+    y: int,
+) -> bool {
+    0 <= x
+        && 0 <= d
+        && 8 * x + d <= p.len()
+        && latent::certified(log, p.subrange(8 * x, 8 * x + d), b, qry, v)
+        && (v.status == 1 || (v.status == 2 && seen && v.first.prediction == y))
+}
+pub spec fn verified(
+    log: Seq<Reading>,
+    p: Seq<i64>,
+    d: int,
+    b: int,
+    qry: Query,
+    fits: Seq<Fit>,
+    n: int,
+    seen: bool,
+    y: int,
+) -> bool
+    decreases n
+{
+    if n <= 0 {
+        true
+    } else if n > fits.len() {
+        false
+    } else {
+        agrees(log, p, d, b, qry, n - 1, fits[n - 1], seen, y)
+            && verified(log, p, d, b, qry, fits, n - 1, seen, y)
+    }
+}
+pub spec fn certified(
+    log: Seq<Reading>,
+    alpha: Seq<i64>,
+    d: int,
+    b: int,
+    qry: Query,
+    p: Seq<i64>,
+    fits: Seq<Fit>,
+    f: Joint,
+) -> bool {
+    let m = alpha.len();
+    1 <= f.status
+        && f.status <= 3
+        && gap::power(m, d) <= fits.len()
+        && filled(p, alpha, 8 * gap::power(m, d))
+        && (f.status >= 2 ==> witness(log, p, m, d, b, qry, f.first))
+        && (f.status == 3
+            ==> witness(log, p, m, d, b, qry, f.second)
+                && f.first.law.prediction != f.second.law.prediction)
+        && (f.status != 3
+            ==> verified(
+                log,
+                p,
+                d,
+                b,
+                qry,
+                fits,
+                gap::power(m, d),
+                f.status == 2,
+                f.first.law.prediction as int,
+            ))
+}
+
+pub fn learn(
+    log: &[Reading],
+    alpha: &[i64],
+    budget: usize,
+    qry: Query,
+    fast: bool,
+    emit: &mut [i64],
+    a: &mut [usize],
+    grid: &mut [usize],
+    pool: &mut [i64],
+    fits: &mut [Fit],
+) -> Joint
+    ensures (result.status != 0)
+        == (1 <= alpha.len()
+            && alpha.len() <= 8
+            && latent::ready(log, emit, a.len(), grid.len())
+            && 8 * gap::power(alpha.len(), a.len()) <= pool.len()
+            && gap::power(alpha.len(), a.len()) <= fits.len())
+    ensures result.status != 0
+        ==> certified(log, alpha, a.len(), budget as int, qry, pool, fits, result);
+
+pub fn trace(
+    log: &[Reading],
+    alpha: &[i64],
+    budget: usize,
+    qry: Query,
+    e: Explanation,
+    fast: bool,
+    emit: &mut [i64],
+    a: &mut [usize],
+    grid: &mut [usize],
+    path: &mut [Hop],
+) -> bool
+    ensures result
+        == (1 <= alpha.len()
+            && alpha.len() <= 8
+            && latent::ready(log, emit, a.len(), grid.len())
+            && e.sensor < gap::power(alpha.len(), a.len())
+            && path.len() == log.len()
+            && coded(alpha, e.sensor as int, emit)
+            && latent::witness(log, emit, budget as int, qry, e.law))
+    ensures result
+        ==> gap::decoded(a, e.law.model as int)
+            && latent::aligned(log, emit, e.law.model as int, e.law.state as int, path);
+
+pub spec fn pack(a: Seq<usize>, m: int, k: int) -> int
+    decreases k
+{
+    if k <= 0 { 0 } else if k > a.len() { 0 } else { m * pack(a, m, k - 1) + a[a.len() - k] }
+}
+
+example learn(
+    [],
+    [],
+    0,
+    Query { tick: 0, hidden: false },
+    true,
+    [] => [],
+    [] => [],
+    [] => [],
+    [] => [],
+    [] => [],
+) admits Joint {
+    status: 0,
+    first: Explanation { sensor: 0, law: Witness { model: 0, state: 0, prediction: 0 } },
+    second: Explanation { sensor: 0, law: Witness { model: 0, state: 0, prediction: 0 } },
+};
+example learn(
+    [],
+    [],
+    0,
+    Query { tick: 0, hidden: false },
+    true,
+    [] => [],
+    [] => [],
+    [] => [],
+    [] => [],
+    [] => [],
+) forbids Joint {
+    status: 1,
+    first: Explanation { sensor: 0, law: Witness { model: 0, state: 0, prediction: 0 } },
+    second: Explanation { sensor: 0, law: Witness { model: 0, state: 0, prediction: 0 } },
+};
+example trace(
+    [],
+    [0],
+    0,
+    Query { tick: 0, hidden: false },
+    Explanation { sensor: 0, law: Witness { model: 0, state: 0, prediction: 0 } },
+    true,
+    [0] => [0],
+    [0] => [0],
+    [0, 0, 0, 0, 0, 0, 0, 0] => [0, 0, 0, 0, 0, 0, 0, 0],
+    [] => [],
+) admits true;
+example trace(
+    [],
+    [],
+    0,
+    Query { tick: 0, hidden: false },
+    Explanation { sensor: 0, law: Witness { model: 0, state: 0, prediction: 0 } },
+    true,
+    [] => [],
+    [] => [],
+    [] => [],
+    [] => [],
+) forbids true;

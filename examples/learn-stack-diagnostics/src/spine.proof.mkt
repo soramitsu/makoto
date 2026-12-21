@@ -1,0 +1,303 @@
+// Each transition preserves the level envelope, except a retained
+// recursive call. That edge is charged for one more live frame pair.
+lemma hop(p: Seq<Row>, j: int, k: int)
+    requires 0 <= j && j < p.len() && 0 <= k && k < p.len()
+    requires edge(p, j, k) && linear(p, j) && cross(p, j)
+    ensures compatible(p[j], p[k])
+{
+    let x = p[j];
+    if resumes(x) && k == j + 1 {
+        assert p[k].depth == x.depth + delta(x);
+        assert p[k].base == x.base;
+    } else {
+        assert jumps(x) && k == x.arg;
+        assert delta(x) == 0;
+        assert p[k].depth <= x.depth;
+    }
+}
+
+pub lemma bound(p: Seq<Row>, h: Seq<usize>, n: int)
+    requires p.len() > 0 && p[0].depth == 0 && p[0].base == 0
+    requires forall |i in 0..p.len()| sites(p, i as int)
+    requires forall |i in 0..p.len()| linear(p, i as int)
+    requires forall |i in 0..p.len()| cross(p, i as int)
+    requires 1 <= n && n <= h.len() && h[0] == 0
+    requires forall |i in 0..n| h[i] < p.len()
+    requires forall |i in 1..n| follows_at(p, h, i as int)
+    ensures p[h[n - 1]].depth <= used(p, h, n - 1)
+    ensures 0 <= used(p, h, n - 1)
+    ensures used(p, h, n - 1) <= credit(p[h[n - 1]]) + 496 * rounds(p, h, n - 1)
+    ensures used(p, h, n - 1) <= 736 + 496 * rounds(p, h, n - 1)
+    decreases n
+{
+    assert h[n - 1] < p.len();
+    let k = h[n - 1] as int;
+    lookup(p, k);
+    assert credit(p[h[n - 1]]) <= 736;
+    if n > 1 {
+        bound(p, h, n - 1);
+        assert h[n - 2] < p.len();
+        assert follows_at(p, h, n - 1);
+        let j = h[n - 2] as int;
+        lookup(p, j);
+        assert edge(p, j, k);
+        hop(p, j, k);
+        assert credit(p[h[n - 2]]) + delta(p[h[n - 2]])
+            <= credit(p[h[n - 1]]) + 496 * increment(p[h[n - 2]]);
+        assert used(p, h, n - 1) == used(p, h, n - 2) + delta(p[h[n - 2]]);
+        assert rounds(p, h, n - 1) == rounds(p, h, n - 2) + increment(p[h[n - 2]]);
+        assert used(p, h, n - 2) <= credit(p[j]) + 496 * rounds(p, h, n - 2);
+        assert used(p, h, n - 1) <= credit(p[k]) + 496 * rounds(p, h, n - 1);
+    } else {
+        assert used(p, h, n - 1) == 0;
+        assert rounds(p, h, n - 1) == 0;
+        assert k == 0;
+    }
+}
+
+pub lemma within(
+    p: Seq<Row>,
+    h: Seq<usize>,
+    n: int,
+    live: int,
+    limit: int,
+    open_use: int,
+    external: int,
+    cap: int,
+)
+    requires p.len() > 0 && p[0].depth == 0 && p[0].base == 0
+    requires forall |i in 0..p.len()| sites(p, i as int)
+    requires forall |i in 0..p.len()| linear(p, i as int)
+    requires forall |i in 0..p.len()| cross(p, i as int)
+    requires 1 <= n && n <= h.len() && h[0] == 0
+    requires forall |i in 0..n| h[i] < p.len()
+    requires forall |i in 1..n| follows_at(p, h, i as int)
+    requires 0 <= live && rounds(p, h, n - 1) <= limit && 0 <= open_use && open_use <= external
+    requires live + 736 + 496 * limit + external <= cap
+    ensures live <= live + used(p, h, n - 1) + open_use
+        && live + used(p, h, n - 1) + open_use <= cap
+{
+    bound(p, h, n);
+}
+
+lemma copies(p: Seq<Row>, c: Seq<usize>, n: int)
+    requires n >= 0 && used(p, c, c.len() - 1) == 496
+    ensures repeat(p, c, n) == 496 * n
+    decreases n
+{
+    if n > 0 {
+        copies(p, c, n - 1);
+    }
+}
+
+// This is a projected walk, with nondeterministic condition codes and
+// returning opaque calls. It makes no claim about actual CPU state.
+pub lemma exceeds(p: Seq<Row>, entry: Seq<usize>, c: Seq<usize>, cap: int)
+    requires entry.len() >= 2 && c.len() >= 2 && cap >= 0
+    requires entry[0] == 0 && entry[entry.len() - 1] == c[0] && c[c.len() - 1] == c[0]
+    requires forall |i in 0..entry.len()| entry[i] < p.len()
+    requires forall |i in 1..entry.len()| follows_at(p, entry, i as int)
+    requires forall |i in 0..c.len()| c[i] < p.len()
+    requires forall |i in 1..c.len()| follows_at(p, c, i as int)
+    requires used(p, entry, entry.len() - 1) == 112 && used(p, c, c.len() - 1) == 496
+    ensures used(p, entry, entry.len() - 1) + repeat(p, c, cap + 1) > cap
+    ensures edge(p, entry[entry.len() - 1] as int, c[1] as int)
+    ensures edge(p, c[c.len() - 1] as int, c[1] as int)
+{
+    assert follows_at(p, c, 1);
+    copies(p, c, cap + 1);
+}
+
+lemma lookup(p: Seq<Row>, i: int)
+    requires 0 <= i && i < p.len()
+    requires forall |k in 0..p.len()| sites(p, k as int)
+    requires forall |k in 0..p.len()| linear(p, k as int)
+    requires forall |k in 0..p.len()| cross(p, k as int)
+    ensures sites(p, i) && linear(p, i) && cross(p, i)
+    ensures credit(p[i]) <= 736 && 0 <= p[i].depth
+{}
+
+lemma resume(p: Seq<Row>, h: Seq<usize>, link: Seq<usize>, k: int, r: int)
+    requires 1 <= k && k < h.len() && h.len() == link.len()
+    requires h[k - 1] < p.len() && h[k] < p.len()
+    requires p[h[k - 1]].kind == 6 && link[k - 1] == r && dynamic(p, h, link, k)
+    ensures 1 <= r && r < k && h[r - 1] < p.len()
+    ensures p[h[r - 1]].kind == 3 && h[k] == h[r - 1] + 1 && link[k] == link[r - 1]
+{}
+
+lemma local(p: Seq<Row>, j: int, k: int)
+    requires 0 <= j && j < p.len() && 0 <= k && k < p.len()
+    requires edge(p, j, k) && linear(p, j) && cross(p, j)
+    requires p[j].kind != 3 && p[j].kind != 6 && p[j].kind != 7 && p[j].kind != 9
+    ensures p[k].depth == p[j].depth + delta(p[j]) && increment(p[j]) == 0
+    ensures credit(p[j]) + delta(p[j]) <= credit(p[k])
+{
+    hop(p, j, k);
+    if k == j + 1 && resumes(p[j]) {} else {
+        assert jumps(p[j]) && k == p[j].arg;
+        assert p[j].kind <= 2;
+    }
+}
+
+lemma advance(p: Seq<Row>, h: Seq<usize>, n: int)
+    requires 1 <= n && n <= h.len() && h[n - 1] < p.len()
+    ensures used(p, h, n) == used(p, h, n - 1) + delta(p[h[n - 1]])
+    ensures rounds(p, h, n) == rounds(p, h, n - 1) + increment(p[h[n - 1]])
+{}
+
+// The call/return history proof does not summarize any included linkage.
+// A matching return restores the frame entry SP by induction.
+pub lemma matched(p: Seq<Row>, h: Seq<usize>, link: Seq<usize>, n: int)
+    requires p.len() > 0 && p[0].depth == 0 && p[0].base == 0
+    requires forall |i in 0..p.len()| sites(p, i as int)
+    requires forall |i in 0..p.len()| linear(p, i as int)
+    requires forall |i in 0..p.len()| cross(p, i as int)
+    requires 1 <= n && n <= h.len() && h[0] == 0 && h.len() == link.len() && link[0] == 0
+    requires forall |i in 0..n| h[i] < p.len()
+    requires forall |i in 1..n| dynamic(p, h, link, i as int)
+    ensures 0 <= used(p, h, link[n - 1] as int)
+    ensures used(p, h, n - 1) == used(p, h, link[n - 1] as int) + p[h[n - 1]].depth
+    ensures rounds(p, h, n - 1) == rounds(p, h, link[n - 1] as int)
+    ensures used(p, h, n - 1) <= credit(p[h[n - 1]]) + 496 * rounds(p, h, n - 1)
+    ensures 0 <= used(p, h, n - 1) && used(p, h, n - 1) <= 736 + 496 * rounds(p, h, n - 1)
+    ensures p[h[n - 1]].kind == 6 && link[n - 1] == 0 ==> used(p, h, n - 1) == 0
+    decreases n
+{
+    let k = h[n - 1] as int;
+    let base = link[n - 1] as int;
+    assert 0 <= k && k < p.len();
+    lookup(p, k);
+    if n == 1 {
+        assert k == 0 && base == 0;
+        assert used(p, h, n - 1) == 0 && credit(p[k]) == 0 && rounds(p, h, n - 1) == 0;
+    } else {
+        matched(p, h, link, n - 1);
+        let j = h[n - 2] as int;
+        let save = link[n - 2] as int;
+        assert 0 <= j && j < p.len();
+        lookup(p, j);
+        advance(p, h, n - 1);
+        history(p, h, link, n, n - 1);
+        if p[j].kind == 3 || p[j].kind == 7 || p[j].kind == 9 {
+            assert base == n - 1 && k == p[j].arg;
+            assert p[k].depth == 0;
+            assert credit(p[j]) <= credit(p[k]) + 496 * increment(p[j]);
+            assert delta(p[j]) == 0;
+            assert used(p, h, n - 1) <= credit(p[k]) + 496 * rounds(p, h, n - 1);
+        } else if p[j].kind == 6 {
+            resume(p, h, link, n - 1, save);
+            history(p, h, link, n, save);
+            matched(p, h, link, save);
+            let caller = h[save - 1] as int;
+            assert 0 <= caller && caller < p.len();
+            lookup(p, caller);
+            advance(p, h, save);
+            assert p[caller].kind == 3 && k == caller + 1;
+            assert base == link[save - 1];
+            assert p[caller].depth == p[k].depth && p[caller].base == p[k].base;
+            assert used(p, h, n - 1) == used(p, h, save - 1);
+            assert rounds(p, h, n - 1) == rounds(p, h, save - 1);
+            assert credit(p[caller]) == credit(p[k]);
+            assert used(p, h, n - 1) <= credit(p[k]) + 496 * rounds(p, h, n - 1);
+        } else {
+            ordinary(p, h, link, n - 1);
+            assert base == save && edge(p, j, k);
+            local(p, j, k);
+            assert used(p, h, n - 1) <= credit(p[k]) + 496 * rounds(p, h, n - 1);
+        }
+    }
+    assert used(p, h, n - 1) == used(p, h, base) + p[k].depth;
+}
+
+lemma history(p: Seq<Row>, h: Seq<usize>, link: Seq<usize>, n: int, m: int)
+    requires 1 <= m && m < n && n <= h.len() && h.len() == link.len()
+    requires forall |k in 1..n| dynamic(p, h, link, k as int)
+    ensures dynamic(p, h, link, m)
+    ensures forall |k in 1..m| dynamic(p, h, link, k as int)
+{}
+
+lemma ordinary(p: Seq<Row>, h: Seq<usize>, link: Seq<usize>, k: int)
+    requires 1 <= k && k < h.len() && h.len() == link.len()
+    requires h[k - 1] < p.len() && h[k] < p.len()
+    requires p[h[k - 1]].kind != 3
+        && p[h[k - 1]].kind != 6
+        && p[h[k - 1]].kind != 7
+        && p[h[k - 1]].kind != 9
+    requires dynamic(p, h, link, k)
+    ensures link[k] == link[k - 1]
+    ensures edge(p, h[k - 1] as int, h[k] as int)
+{
+    let x = p[h[k - 1]];
+    assert x.kind != 3 && x.kind != 6 && x.kind != 7 && x.kind != 9;
+    assert link[k] == link[k - 1];
+    if x.kind == 1 {
+        assert h[k] == x.arg;
+    } else if x.kind == 2 {
+        assert h[k] == x.arg || h[k] == h[k - 1] + 1;
+    } else {
+        assert h[k] == h[k - 1] + 1;
+    }
+}
+
+pub lemma recursive(p: Seq<Row>, strict: bool, n: int)
+    requires 0 <= n && n < p.len() && p[n].kind == 9
+    requires forall |i in 0..p.len()| strictly(p, i as int, strict)
+    ensures !strict
+{
+    assert strictly(p, n, strict);
+}
+
+// Account for an active opaque call including any nested work. We only
+// expose an opaque charge when the current row is a recorded open site.
+pub lemma allowance(
+    p: Seq<Row>,
+    h: Seq<usize>,
+    link: Seq<usize>,
+    n: int,
+    live: int,
+    limit: int,
+    external: int,
+    active: int,
+    cap: int,
+)
+    requires p.len() > 0 && p[0].depth == 0 && p[0].base == 0
+    requires forall |i in 0..p.len()| sites(p, i as int)
+    requires forall |i in 0..p.len()| linear(p, i as int)
+    requires forall |i in 0..p.len()| cross(p, i as int)
+    requires 1 <= n && n <= h.len() && h[0] == 0 && h.len() == link.len() && link[0] == 0
+    requires forall |i in 0..n| h[i] < p.len()
+    requires forall |i in 1..n| dynamic(p, h, link, i as int)
+    requires 0 <= live && rounds(p, h, n - 1) <= limit && 0 <= active && active <= external
+    requires active == 0 || p[h[n - 1]].kind == 8
+    requires live + 736 + 496 * limit + external <= cap
+    ensures live <= live + used(p, h, n - 1) + active && live + used(p, h, n - 1) + active <= cap
+    ensures p[h[n - 1]].kind == 6 && link[n - 1] == 0 ==> live + used(p, h, n - 1) + active == live
+{
+    matched(p, h, link, n);
+}
+
+lemma along(p: Seq<Row>, h: Seq<usize>, level: Seq<int>, n: int)
+    requires 1 <= n && n <= h.len() && p.len() == level.len()
+    requires forall |i in 0..n| h[i] < p.len()
+    requires forall |i in 1..n| respects(p, h, level, i as int)
+    ensures level[h[0]] + used(p, h, n - 1) <= level[h[n - 1]]
+    decreases n
+{
+    if n > 1 {
+        along(p, h, level, n - 1);
+        assert respects(p, h, level, n - 1);
+        assert h[n - 2] < p.len();
+        advance(p, h, n - 1);
+    }
+}
+
+// A finite row potential would imply L + 496 <= L on this cycle.
+pub lemma impossible(p: Seq<Row>, c: Seq<usize>, level: Seq<int>)
+    requires c.len() >= 2 && p.len() == level.len() && c[0] == c[c.len() - 1]
+    requires forall |i in 0..c.len()| c[i] < p.len()
+    requires forall |i in 1..c.len()| respects(p, c, level, i as int)
+    requires used(p, c, c.len() - 1) == 496
+    ensures false
+{
+    along(p, c, level, c.len());
+}

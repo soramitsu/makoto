@@ -1,0 +1,186 @@
+// Offset of row q in a table with contiguous rows of width w.
+pub spec fn start(w: int, q: int) -> int
+    decreases q
+{
+    if q <= 0 { 0 } else { start(w, q - 1) + w }
+}
+
+pub spec fn coordinate(p: Seq<usize>, a: int) -> int {
+    if a < 0 || a >= p.len() { 0 } else { p[a] as int }
+}
+
+// Entry j of the difference row q for axis a after n steps. At n = 0,
+// the coefficient is a scalar result of contracting all earlier axes.
+spec fn expand(c: Seq<i128>, s: Seq<usize>, p: Seq<usize>,
+                  a: int, q: int, j: int, n: int, fuel: int) -> int
+    decreases fuel
+{
+    if fuel <= 0 { 0 } else if a < 0 {
+        if q < 0 || q >= c.len() { 0 } else { c[q] as int }
+    } else if a >= s.len() || j < 0 || j >= s[a] { 0 }
+    else if n <= 0 {
+        expand(c, s, p, a - 1, start(s[a] as int, q) + j, 0, coordinate(p, a - 1), fuel - 1)
+    } else {
+        expand(c, s, p, a, q, j, n - 1, fuel - 1) + expand(c, s, p, a, q, j + 1, n - 1, fuel - 1)
+    }
+}
+
+pub spec fn layer(c: Seq<i128>, s: Seq<usize>, p: Seq<usize>, axes: int, q: int) -> int {
+    value(c, s, p, axes - 1, q, 0, coordinate(p, axes - 1))
+}
+
+// The previous axes each consume one descent plus their coordinate.
+spec fn budget(p: Seq<usize>, a: int) -> int
+    decreases a
+{
+    if a < 0 { 1 } else { 1 + budget(p, a - 1) + coordinate(p, a - 1) }
+}
+
+pub spec fn value(c: Seq<i128>, s: Seq<usize>, p: Seq<usize>,
+                  a: int, q: int, j: int, n: int) -> int {
+    expand(c, s, p, a, q, j, n, budget(p, a) + n)
+}
+
+pub fn predict(shape: &[usize], coeff: &[i128], point: &[usize],
+               work: &mut [i128]) -> Option<i128>
+    ensures match result {
+        Some(v) => shape.len() > 0 && point.len() == shape.len()
+            && v == layer(coeff, shape, point, shape.len() as int, 0),
+        None => true,
+    };
+
+// Consecutive samples including zero, with the first axis varying fastest.
+// This is the fitter alone. Use infer for replay and an independent holdout.
+pub fn fit(shape: &[usize], train: &[i128], coeff: &mut [i128]) -> bool
+    ensures result ==> shape.len() > 0 && train.len() == coeff.len() && train.len() > 0
+    ensures result ==> forall |a in 0..shape.len()| shape[a] > 0
+    ensures result ==> coeff[0] == train[0];
+
+// The last axis is the loop clock. The first parameter slab is the initial
+// value surface. Subsequent slabs encode the Newton coefficients of the
+// increment surface, including any interactions with the other axes.
+pub spec fn accumulated(rule: Seq<i128>, s: Seq<usize>, p: Seq<usize>, a: int, n: int) -> int
+    decreases n
+{
+    if n <= 0 { layer(rule, s, p, a, 0) }
+    else { accumulated(rule, s, p, a, n - 1) + value(rule, s, p, a, 0, 1, n - 1) }
+}
+
+pub fn agrees(rule: &[i128], coeff: &[i128]) -> bool
+    ensures result ==> rule.len() > 0 && rule.len() == coeff.len()
+    ensures result ==> forall |k in 0..rule.len()| rule[k] == coeff[k];
+
+pub fn certified(shape: &[usize], rule: &[i128], coeff: &[i128],
+                 point: &[usize], work: &mut [i128]) -> Option<i128>
+    ensures match result {
+        Some(v) => shape.len() == point.len() && shape.len() > 0
+            && v == accumulated(rule, shape, point, shape.len() - 1, point[shape.len() - 1] as int),
+        None => true,
+    };
+
+// Reject in-grid test points. The fitter receives only the training slice.
+// Use check for more held-out points after a successful inference.
+pub fn check(shape: &[usize], coeff: &[i128], point: &[usize],
+             expected: i128, work: &mut [i128]) -> bool
+    ensures result ==> shape.len() > 0 && point.len() == shape.len()
+    ensures result ==> !(forall |a in 0..shape.len()| point[a] < shape[a])
+    ensures result ==> expected == layer(coeff, shape, point, shape.len() as int, 0);
+
+pub fn infer(shape: &[usize], train: &[i128], point: &[usize], expected: i128,
+             coeff: &mut [i128], work: &mut [i128], cursor: &mut [usize]) -> bool
+    ensures result ==> shape.len() > 0 && point.len() == shape.len()
+    ensures result ==> train.len() > 0 && train.len() == coeff.len() && coeff[0] == train[0]
+    ensures result ==> !(forall |a in 0..shape.len()| point[a] < shape[a])
+    ensures result ==> expected == layer(coeff, shape, point, shape.len() as int, 0);
+
+// Mathematical repeated addition is total even when a machine product
+// would overflow. The implementation groups equal, adjacent increments.
+spec fn repeat(d: int, n: int) -> int
+    decreases n
+{
+    if n <= 0 { 0 } else { d + repeat(d, n - 1) }
+}
+
+pub fn iterative(shape: &[usize], coeff: &[i128], point: &[usize],
+                 work: &mut [i128]) -> Option<i128>
+    ensures match result {
+        Some(v) => shape.len() > 0 && point.len() == shape.len()
+            && v == layer(coeff, shape, point, shape.len() as int, 0),
+        None => true,
+    };
+
+// 1 + 2x - 3y + 4xy. Fastest coordinate x, final coordinate y.
+example fit([2, 2], [1, 3, -2, 4], [0, 0, 0, 0] => [1, 2, -3, 4]) admits true;
+example fit([2, 2], [1, 3, -2, 4], [0, 0, 0, 0] => [0, 2, -3, 4]) forbids true;
+example fit([2, 0], [1, 3], [0, 0] => [1, 2]) admits false;
+example fit([3], [1, 3], [0, 0] => [1, 3]) admits false;
+example fit([2], [-170141183460469231731687303715884105728, 0],
+            [0, 0] => [-170141183460469231731687303715884105728, 0]) admits false;
+example infer([2, 2], [1, 3, -2, 4], [3, 5], 52,
+              [0, 0, 0, 0] => [1, 2, -3, 4],
+              [0, 0, 0, 0] => [52, 9, -3, 4], [7, 7] => [0, 0]) admits true;
+example infer([2, 2], [1, 3, -2, 4], [3, 5], 53,
+              [0, 0, 0, 0] => [1, 2, -3, 4],
+              [0, 0, 0, 0] => [52, 9, -3, 4], [7, 7] => [0, 0]) admits false;
+example check([2, 2], [1, 2, -3, 4], [1, 1], 4, [0, 0, 0, 0] => [0, 0, 0, 0]) admits false;
+example check([2, 2], [1, 2, -3, 4], [1, 1], 4, [0, 0, 0, 0] => [0, 0, 0, 0]) forbids true;
+example check([2, 2], [1, 2, -3, 4], [3, 5], 52,
+              [0, 0, 0, 0] => [52, 9, -3, 4]) admits true;
+example predict([2, 2], [1, 2, -3, 4], [3, 5],
+                [0, 0, 0, 0] => [52, 9, -3, 4]) admits Some(52);
+example iterative([2, 2], [1, 2, -3, 4], [3, 5],
+                  [0, 0, 0, 0] => [52, 9, 9, 4]) admits Some(52);
+example agrees([1, 2, -3, 4], [1, 2, -3, 4]) admits true;
+example agrees([1, 2, -3, 4], [1, 2, -3, 5]) forbids true;
+example certified([2, 2], [1, 2, -3, 4], [1, 2, -3, 4], [3, 5],
+                  [0, 0, 0, 0] => [52, 9, -3, 4]) admits Some(52);
+example certified([2, 2], [1, 2, -3, 4], [1, 2, -3, 5], [3, 5],
+                  [0, 0, 0, 0] => [0, 0, 0, 0]) admits None;
+
+// x² + (2 + x²)y. Mixed differences include a nonzero x²y term.
+example infer([3, 2], [0, 1, 4, 2, 4, 10], [3, 2], 31,
+              [0, 0, 0, 0, 0, 0] => [0, 1, 2, 2, 1, 2],
+              [0, 0, 0, 0, 0, 0] => [31, 11, 2, 11, 5, 2], [0, 0] => [0, 0]) admits true;
+// x*y*t. All eight corners are zero except (1,1,1).
+example infer([2, 2, 2], [0, 0, 0, 0, 0, 0, 0, 1], [3, 5, 7], 105,
+              [0, 0, 0, 0, 0, 0, 0, 0] => [0, 0, 0, 0, 0, 0, 0, 1],
+              [0, 0, 0, 0, 0, 0, 0, 0] => [105, 15, 0, 3, 0, 0, 0, 1],
+              [0, 0, 0] => [0, 0, 0]) admits true;
+example predict([1, 2], [3, 2], [6, 4], [0, 0] => [11, 2]) admits Some(11);
+example predict([2], [3, 2], [4], [1] => [1]) admits None;
+example predict([2], [3, 2], [4, 5], [0, 0] => [0, 0]) admits None;
+example predict([2], [170141183460469231731687303715884105727, 1], [1],
+                [0, 0] => [170141183460469231731687303715884105727, 1]) admits None;
+// Doubling the slope overflows here, but the requested signed sum fits.
+example predict([2], [-170141183460469231731687303715884105728, 170141183460469231731687303715884105727], [2],
+                [0, 0] => [170141183460469231731687303715884105726, 170141183460469231731687303715884105727]) admits Some(170141183460469231731687303715884105726);
+
+// A wrong constant forecast and an in-grid holdout violate the contracts.
+example iterative([1], [7], [0], [0] => [7]) forbids Some(8);
+example predict([1], [7], [0], [0] => [7]) forbids Some(8);
+example certified([1], [7], [7], [0], [0] => [7]) forbids Some(8);
+example infer([1], [7], [0], 7, [0] => [7], [0] => [7], [0] => [0]) forbids true;
+
+// Quadratic sums use opposite pairs on an even count and the single
+// middle slope on an odd count. Scratch holds no promised final state.
+example predict([3], [1, -2, 2], [4], [0, 0, 0] => [5, -2, 2]) admits Some(5);
+example predict([3], [1, -2, 2], [5], [0, 0, 0] => [11, -2, 2]) admits Some(11);
+example predict([3], [1, 2, -2], [6], [0, 0, 0] => [-17, 2, -2]) admits Some(-17);
+example predict([3], [1, 2, -2], [5], [0, 0, 0] => [-9, 2, -2]) forbids Some(-8);
+example predict([3], [0, 0, 2], [18446744073709551615],
+                [0, 0, 0] => [0, 0, 2]) admits None;
+example predict([3], [-170141183460469231731687303715884105728, 85070591730234615865843651857942052863, 0], [4],
+                [0, 0, 0] => [170141183460469231731687303715884105724, 85070591730234615865843651857942052863, 0]) admits Some(170141183460469231731687303715884105724);
+
+// x²*(y²-y+1) - y². Both axes have nonzero second differences.
+example infer([3, 3], [0, 1, 4, -1, 0, 3, -4, -1, 8], [4, 5], 311,
+              [0, 0, 0, 0, 0, 0, 0, 0, 0] => [0, 1, 2, -1, 0, 0, -2, 2, 4],
+              [0, 0, 0, 0, 0, 0, 0, 0, 0] => [311, -1, 30, -1, 0, 0, -2, 2, 4],
+              [0, 0] => [0, 0]) admits true;
+example certified([3, 3], [0, 1, 2, -1, 0, 0, -2, 2, 4], [0, 1, 2, -1, 0, 0, -2, 2, 4], [4, 5],
+                  [0, 0, 0, 0, 0, 0, 0, 0, 0] => [311, -1, 30, -1, 0, 0, -2, 2, 4]) admits Some(311);
+
+// Exercise the real evaluator without expanding a billion recursive
+// specification steps into a single example obligation.
+fn distant_quadratic() -> bool;
+example distant_quadratic() admits true;

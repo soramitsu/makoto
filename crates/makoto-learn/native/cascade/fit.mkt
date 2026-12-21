@@ -1,0 +1,439 @@
+// Every scalar supplies at least one categorical probe, including
+// constant scalars. Each probe records one nibble for every example.
+#[derive(Copy)]
+struct Trace {
+    col: usize,
+    scale: u64,
+    code: [u8; TRAIN_ROWS],
+}
+
+struct Bank {
+    used: usize,
+    traces: [Trace; PROBES],
+}
+
+fn record(t: &mut Trace, i: usize, value: u8) {
+    if i < TRAIN_ROWS { t.code[i] = value; }
+}
+
+fn collect(bank: &mut Bank, n: usize, layout: u8) -> bool {
+    if n == 0 || n > TRAIN_ROWS { return false; }
+    let mut maxima = [0u64; FIELDS];
+    for i in 0usize..n {
+        let row = training_row(i, layout);
+        for j in 0usize..FIELDS {
+            if row[j] > maxima[j] { maxima[j] = row[j]; }
+        }
+    }
+    let mut starts = [0usize; FIELDS];
+    let mut used = 0usize;
+    for col in 0usize..FIELDS {
+        starts[col] = used;
+        let mut top = maxima[col];
+        let mut scale = 1u64;
+        for k in 0usize..16 {
+            if used >= PROBES { return false; }
+            bank.traces[used].col = col;
+            bank.traces[used].scale = scale;
+            used = used +% 1;
+            top = top / 16;
+            if top == 0 { break; }
+            scale = scale *% 16;
+        }
+    }
+    for i in 0usize..n {
+        let row = training_row(i, layout);
+        for col in 0usize..FIELDS {
+            let mut x = row[col];
+            for j in 0usize..16 {
+                let k = starts[col] +% j;
+                if k >= PROBES { return false; }
+                record(&mut bank.traces[k], i, (x % 16) as% u8);
+                x = x / 16;
+                if x == 0 { break; }
+            }
+        }
+    }
+    bank.used = used;
+    true
+}
+
+const UNIT: u64 = 4294967296;
+const PRECISION: u64 = 4096;
+const FULL: u64 = 256;
+
+struct Cases {
+    n: usize,
+    adjust: bool,
+    index: [usize; TRAIN_ROWS],
+    path: [usize; TRAIN_ROWS],
+    weight: [u64; TRAIN_ROWS],
+    target: [u8; TRAIN_ROWS],
+    mistakes: [usize; TRAIN_ROWS],
+}
+
+// The quotient is total weight and the remainder is positive weight.
+fn histogram(t: &Trace, cases: &Cases) -> [u64; 16] {
+    let n = cases.n;
+    let mut hist = [0u64; 16];
+    if n > TRAIN_ROWS { return hist; }
+    for j in 0usize..n {
+        let i = cases.index[j];
+        if i >= TRAIN_ROWS { return hist; }
+        let code = t.code[i] as usize;
+        if code >= 16 { return hist; }
+        hist[code] = hist[code] +% cases.weight[i];
+    }
+    hist
+}
+
+fn impurity(pair: u64) -> u64 {
+    let n = pair / UNIT;
+    let y = pair % UNIT;
+    if n == 0 { return 0; }
+    y *% (n -% y) *% PRECISION / n
+}
+
+fn minority(pair: u64) -> u64 {
+    let y = pair % UNIT;
+    let z = pair / UNIT -% y;
+    if y < z { y } else { z }
+}
+
+fn outcome(pair: u64) -> u8 {
+    let n = pair / UNIT;
+    let y = pair % UNIT;
+    if n == 0 || y +% y == n { return 3; }
+    if y +% y > n { 1u8 } else { 0u8 }
+}
+
+fn lower(a: u64, b: u64) -> bool {
+    (a % UNIT) *% (b / UNIT) < (b % UNIT) *% (a / UNIT)
+}
+
+// Order the observed categories by conditional frequency. Evaluate
+// every cut and commit only the side with the smaller error rate.
+// All other known categories reach the next rule in the list.
+fn partition(rule: &mut Rule, hist: &[u64; 16], total: u64) -> bool {
+    let mut order = [0usize; 16];
+    let mut count = 0usize;
+    for code in 0usize..16 {
+        if hist[code] == 0 { continue; }
+        if count >= 16 { return false; }
+        let mut at = count;
+        for j in 0usize..count {
+            let key = order[j];
+            if key >= 16 { return false; }
+            if lower(hist[code], hist[key]) { at = j; break; }
+        }
+        for j in 0usize..count {
+            let k = count -% j;
+            if k <= at { break; }
+            let prev = k -% 1;
+            if k >= 16 || prev >= 16 { return false; }
+            order[k] = order[prev];
+        }
+        if at >= 16 { return false; }
+        order[at] = code;
+        count = count +% 1;
+    }
+    if count < 2 || count > 16 { return false; }
+    let mut left = 0u64;
+    let mut best = impurity(total);
+    let mut split = 0usize;
+    let mut keep = 0u64;
+    for j in 0usize..count {
+        let key = order[j];
+        if key >= 16 { return false; }
+        left = left +% hist[key];
+        if left == total { break; }
+        let cost = impurity(left) +% impurity(total -% left);
+        if cost < best { best = cost; split = j +% 1; keep = left; }
+    }
+    if split == 0 { return false; }
+    let other = total -% keep;
+    let low = minority(keep) *% (other / UNIT) <= minority(other) *% (keep / UNIT);
+    let verdict = if low { outcome(keep) } else { outcome(other) };
+    if verdict > 1 { return false; }
+    for j in 0usize..count {
+        let key = order[j];
+        if key >= 16 { return false; }
+        rule.action[key] = if (j < split) == low { verdict } else { 2u8 };
+    }
+    true
+}
+
+// Penalty heuristic in units of a full-weight record. The adjusted
+// version also charges for each free category after the first.
+fn penalty(probes: usize, adjust: bool) -> u64 {
+    let mut width = 1usize;
+    let mut cost = 0u64;
+    for i in 0usize..64 {
+        if width >= probes { break; }
+        width = width *% 2;
+        cost = cost +% 1;
+    }
+    if adjust { return cost *% PRECISION *% FULL / 2; }
+    cost *% PRECISION *% FULL *% 7 / 8
+}
+
+fn choose(bank: &Bank, cases: &Cases, total: u64) -> usize {
+    let used = bank.used;
+    let floor = penalty(used, cases.adjust);
+    let parent = impurity(total);
+    if used > PROBES || parent <= floor { return PROBES; }
+    let mut best = parent -% floor;
+    let mut winner = PROBES;
+    for k in 0usize..used {
+        let hist = histogram(&bank.traces[k], &cases);
+        let mut cost = 0u64;
+        let mut seen = false;
+        for j in 0usize..16 {
+            if cases.adjust && hist[j] > 0 {
+                if seen { cost = cost +% PRECISION *% FULL / 2; }
+                seen = true;
+            }
+            cost = cost +% impurity(hist[j]);
+            if cost >= best { break; }
+        }
+        if cost < best { winner = k; best = cost; }
+    }
+    winner
+}
+
+fn append_rule(model: &mut Cascade, rule: Rule) -> bool {
+    let k = model.used;
+    if k >= RULES { return false; }
+    model.rules[k] = rule;
+    model.used = k +% 1;
+    true
+}
+
+fn grow(model: &mut Cascade, bank: &Bank, cases: &mut Cases, count: usize) -> bool {
+    if count == 0 || count > TRAIN_ROWS { return false; }
+    let mut total = 0u64;
+    for i in 0usize..count { total = total +% cases.weight[i]; }
+    // Each nonterminal rule handles at least one record.
+    for step in 0usize..count {
+        let n = cases.n;
+        if n == 0 || n > TRAIN_ROWS { return false; }
+        let k = choose(&bank, &cases, total);
+        if k >= PROBES {
+            let verdict = outcome(total);
+            let ok = append_rule(&mut model, fallback(verdict));
+            if !ok { return false; }
+            return true;
+        }
+        let hist = histogram(&bank.traces[k], &cases);
+        let mut rule = fallback(3);
+        rule.col = bank.traces[k].col;
+        rule.scale = bank.traces[k].scale;
+        let split = partition(&mut rule, &hist, total);
+        if !split { return false; }
+        let saved = append_rule(&mut model, rule);
+        if !saved { return false; }
+        cases.path[step] = k;
+        let mut pending = 0usize;
+        total = 0;
+        for j in 0usize..n {
+            let i = cases.index[j];
+            if i >= TRAIN_ROWS || pending >= TRAIN_ROWS { return false; }
+            let code = observed(&bank.traces[k], i);
+            if code >= 16 { return false; }
+            let verdict = rule.action[code];
+            if verdict == 2 {
+                cases.index[pending] = i;
+                pending = pending +% 1;
+                total = total +% cases.weight[i];
+            }
+        }
+        if pending == 0 || pending >= n { return false; }
+        cases.n = pending;
+    }
+    false
+}
+
+fn observed(t: &Trace, i: usize) -> usize {
+    if i < TRAIN_ROWS { t.code[i] as usize } else { 16usize }
+}
+
+// Compare an early decision against the rest of the learned list.
+// Process in reverse order so the downstream prediction is final.
+// Only rows reaching the rule contribute to its decision.
+fn review(model: &mut Cascade, bank: &Bank, cases: &mut Cases,
+          start: usize, count: usize, revise: bool) -> bool {
+    let last = model.used -% 1;
+    if count > TRAIN_ROWS || last >= RULES || last < start { return false; }
+    let length = last -% start;
+    if length > TRAIN_ROWS { return false; }
+    let mut stop = [length; TRAIN_ROWS];
+    let mut suffix = [model.rules[last].action[0]; TRAIN_ROWS];
+    for j in 0usize..length {
+        let at = start +% j;
+        let k = cases.path[j];
+        if at >= RULES || k >= PROBES { return false; }
+        let rule = model.rules[at];
+        for i in 0usize..count {
+            let code = observed(&bank.traces[k], i);
+            if code >= 16 { return false; }
+            if stop[i] == length && rule.action[code] != 2 { stop[i] = j; }
+        }
+    }
+    for step in 0usize..length {
+        let j = length -% 1 -% step;
+        if j >= TRAIN_ROWS { return false; }
+        let at = start +% j;
+        let k = cases.path[j];
+        if at >= RULES || k >= PROBES { return false; }
+        let mut rule = model.rules[at];
+        if revise {
+            let mut now = [0u64; 16];
+            let mut later = [0u64; 16];
+            let mut missing = [false; 16];
+            for i in 0usize..count {
+                if stop[i] != j { continue; }
+                let code = observed(&bank.traces[k], i);
+                if code >= 16 { return false; }
+                let w = cases.weight[i] / UNIT;
+                if rule.action[code] != cases.target[i] { now[code] = now[code] +% w; }
+                if suffix[i] > 1 { missing[code] = true; }
+                if suffix[i] != cases.target[i] { later[code] = later[code] +% w; }
+            }
+            for c in 0usize..16 {
+                if !missing[c] && later[c] < now[c] { rule.action[c] = 2; }
+            }
+            model.rules[at] = rule;
+        }
+        for i in 0usize..count {
+            let code = observed(&bank.traces[k], i);
+            if code >= 16 { return false; }
+            let action = rule.action[code];
+            if action != 2 { suffix[i] = action; }
+        }
+    }
+    for i in 0usize..count {
+        if suffix[i] != cases.target[i] { cases.mistakes[i] = cases.mistakes[i] +% 1; }
+    }
+    true
+}
+
+struct Report {
+    fields: usize,
+    probes: usize,
+    rounds: usize,
+    max_depth: usize,
+    errors: usize,
+}
+
+fn build(model: &mut Cascade, bank: &Bank, cases: &mut Cases, labels: &[u32; TRAIN_ROWS],
+         count: usize, weights: &[u64; TRAIN_ROWS], revise: bool) -> bool {
+    if count == 0 || count > TRAIN_ROWS { return false; }
+    model.used = 0;
+    let mut words = [0u32; TRAIN_ROWS];
+    for i in 0usize..count { words[i] = labels[i]; cases.mistakes[i] = 0; }
+    for j in 0usize..32 {
+        cases.n = count;
+        for i in 0usize..count {
+            let bit = if words[i] >= 2147483648 { 1u8 } else { 0u8 };
+            words[i] = words[i] +% words[i];
+            cases.index[i] = i;
+            cases.target[i] = bit;
+            cases.weight[i] = weights[i] *% (UNIT +% (bit as u64));
+        }
+        let start = model.used;
+        let ok = grow(&mut model, &bank, &mut cases, count);
+        if !ok { return false; }
+        let checked = review(&mut model, &bank, &mut cases, start, count, revise);
+        if !checked { return false; }
+        model.ends[j] = model.used;
+    }
+    true
+}
+
+struct Policy {
+    reweight: bool,
+    revise: bool,
+    adjust: bool,
+    gentle: bool,
+}
+
+// Discrete biweight with a positive floor. Sixteen errors is half
+// a word. A single bad position should retain almost all its weight.
+fn influence(m: usize) -> usize {
+    if m >= 16 { return 1; }
+    let distance = 256usize -% m *% m;
+    1usize +% 255usize *% distance *% distance / 65536
+}
+
+// A record with errors across many responses has less influence
+// on the next fit. Every record still has strictly positive weight.
+// A strict integer loss decrease bounds the number of improvements.
+fn fit_options(model: &mut Cascade, labels: &[u32; TRAIN_ROWS], count: usize,
+               layout: u8, policy: Policy) -> Report {
+    model.ready = false;
+    model.used = 0;
+    let mut report = Report { fields: 0, probes: 0, rounds: 0, max_depth: 0, errors: 0 };
+    if count == 0 || count > TRAIN_ROWS || count > 65535 { return report; }
+    let empty = Trace { col: 0, scale: 1, code: [0; TRAIN_ROWS] };
+    let mut bank = Bank { used: 0, traces: [empty; PROBES] };
+    let ok = collect(&mut bank, count, layout);
+    if !ok { return report; }
+    report.fields = FIELDS;
+    report.probes = bank.used;
+    let mut weights = [FULL; TRAIN_ROWS];
+    let mut cases = Cases { n: count, adjust: policy.adjust, index: [0; TRAIN_ROWS],
+                            path: [0; TRAIN_ROWS], target: [0; TRAIN_ROWS],
+                            weight: [0; TRAIN_ROWS], mistakes: [0; TRAIN_ROWS] };
+    // At most 32 errors per example and loss at most 256 per error.
+    let mut best = count *% 8192 +% 1;
+    let mut trial = empty_model();
+    for pass in 0usize..(count *% 8192 +% 2) {
+        let done = build(&mut trial, &bank, &mut cases, &labels, count, &weights, policy.revise);
+        if !done { model.ready = false; return report; }
+        let mut loss = 0usize;
+        let mut errors = 0usize;
+        for i in 0usize..count {
+            let m = cases.mistakes[i];
+            if m > 32 { return report; }
+            if m > 0 { errors = errors +% 1; }
+            if policy.gentle {
+                for j in 0usize..m { loss = loss +% influence(j); }
+                weights[i] = influence(m) as u64;
+            } else {
+                let d = m +% 2;
+                if d == 0 { return report; }
+                loss = loss +% 4096usize *% m / d;
+                let divisor = d *% d;
+                if divisor == 0 { return report; }
+                weights[i] = 1 +% (1020usize / divisor) as u64;
+            }
+        }
+        if loss >= best { return report; }
+        best = loss;
+        model.used = trial.used;
+        model.ends = trial.ends;
+        model.rules = trial.rules;
+        model.ready = true;
+        report.rounds = report.rounds +% 1;
+        report.errors = errors;
+        report.max_depth = 0;
+        let mut start = 0usize;
+        for j in 0usize..32 {
+            let depth = model.ends[j] -% start;
+            if depth > report.max_depth { report.max_depth = depth; }
+            start = model.ends[j];
+        }
+        if errors == 0 || !policy.reweight { return report; }
+    }
+    report
+}
+
+fn fit_report(model: &mut Cascade, labels: &[u32; TRAIN_ROWS], count: usize, layout: u8) -> Report {
+    let policy = Policy { reweight: true, revise: true, adjust: true, gentle: true };
+    fit_options(&mut model, &labels, count, layout, policy)
+}
+
+fn fit(model: &mut Cascade, labels: &[u32; TRAIN_ROWS], count: usize, layout: u8) -> bool {
+    let _ = fit_report(&mut model, &labels, count, layout);
+    model.ready
+}

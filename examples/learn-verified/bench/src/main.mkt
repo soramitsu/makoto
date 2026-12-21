@@ -1,0 +1,111 @@
+// Measure the exact graph and tree sequences in compressed form.
+// Each batch times the same changing inputs on both sides.
+use model::Run;
+
+fn digest(hash: u64, r: Run) -> u64 {
+    let values = (r.a as u64) + (r.b as u64) * 256u64;
+    (hash *% 16777619u64) +% values +% ((r.rows as u64) *% 65536u64)
+}
+
+// Return elapsed milliseconds and a checksum of every prediction.
+// A zero duration signals a failed or insufficiently precise clock.
+fn batch(graph: bool, dense: bool, fast: bool, rounds: usize, seed: u8) -> [u64; 2]
+    uses time
+{
+    let mut x = [0u8; 1024];
+    let mut y = [0u8; 1024];
+    let mut send = [0u32; 1024];
+    let mut recv = [0u32; 1024];
+    let mut i: usize = 0;
+    while i < 1024
+        invariant i <= 1024
+        decreases 1024 - i
+    {
+        if dense || i % 128 == 0 {
+            x[i] = 3u8;
+            y[i] = 2u8;
+        }
+        send[i] = i as u32;
+        recv[i] = (i / 2) as u32;
+        i = i + 1;
+    }
+    let mut t = seed;
+    let mut hash = 0u64;
+    let mut k: usize = 0;
+    let start = os_steady_ms();
+    while k < rounds
+        invariant k <= rounds
+        decreases rounds - k
+    {
+        t = t +% 73u8;
+        let n = 1024usize - (t as usize);
+        let steps = (t as usize) * 7usize;
+        x[0] = t % 127u8;
+        y[0] = t % 89u8;
+        let r = if graph {
+            if fast {
+                model::graph_fast(&x[0..n], &send[0..n], &recv[0..n], steps)
+            } else {
+                model::graph_full(&x[0..n], &send[0..n], &recv[0..n], steps)
+            }
+        } else if fast {
+            model::tree_fast(&x[0..n], &y[0..n], steps)
+        } else {
+            model::tree_full(&x[0..n], &y[0..n], steps)
+        };
+        hash = digest(hash, r);
+        k = k + 1;
+    }
+    let stop = os_steady_ms();
+    let elapsed = if start >= 0 && stop > start { (stop - start) as u64 } else { 0u64 };
+    [elapsed, hash]
+}
+
+fn measure(graph: bool, dense: bool, rounds: usize) -> bool
+    uses io, time
+{
+    let mut i: usize = 0;
+    while i < 16
+        invariant i <= 16
+        decreases 16 - i
+    {
+        let seed = (i * 13usize) as u8;
+        let fast_first = i % 2 == 1;
+        let first = batch(graph, dense, fast_first, rounds, seed);
+        let last = batch(graph, dense, !fast_first, rounds, seed);
+        if first[1] != last[1] {
+            print_str("Prediction checksum mismatch");
+            println();
+            return false;
+        }
+        if first[0] == 0 || last[0] == 0 {
+            print_str("Clock failure or too few rounds");
+            println();
+            return false;
+        }
+        if graph { print_str("graph,"); } else { print_str("tree,"); }
+        if dense { print_str("dense,"); } else { print_str("sparse,"); }
+        print_uint(i as u64);
+        if fast_first { print_str(",fast,"); } else { print_str(",full,"); }
+        print_uint(rounds as u64);
+        print_str(",");
+        print_uint(if fast_first { last[0] } else { first[0] });
+        print_str(",");
+        print_uint(if fast_first { first[0] } else { last[0] });
+        print_str(",");
+        print_uint(first[1]);
+        println();
+        i = i + 1;
+    }
+    true
+}
+
+fn main() -> u8 uses io, time {
+    print_str("model,pattern,pair,first,calls,full_ms,fast_ms,checksum");
+    println();
+    if !measure(true, false, 32768) { return 1; }
+    if !measure(true, true, 32768) { return 1; }
+    if !measure(false, false, 32768) { return 1; }
+    if !measure(false, true, 131072) { return 1; }
+    0
+}

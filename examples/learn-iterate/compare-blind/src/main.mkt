@@ -1,0 +1,184 @@
+pub fn frequent(log: &[Reading], v: i64, budget: usize) -> bool {
+    let mut n = 0usize;
+    let mut c = 0usize;
+    while n < log.len()
+        invariant n <= log.len() && c <= n && c == hits(log, v, n as int)
+        decreases log.len() - n
+    {
+        if log[n].value == v {
+            c = c + 1;
+        }
+        n = n + 1;
+    }
+    c > budget
+}
+// All observations have unknown sensor assignments. Only the order,
+// one-error budget and range of each elapsed time are supplied here.
+fn alphabet_of_log(fast: bool, alpha: &mut [i64]) -> bool {
+    if alpha.len() != 2 {
+        return false;
+    }
+    let log = [4u64, 9, 4, 99, 4, 9];
+    let mut profile = [0usize; 6];
+    let mut emit = [0u64; 6];
+    let mut state = [0usize; 6];
+    let ready = blind::prepare(&log, &mut profile);
+    if !ready {
+        return false;
+    }
+    let f = blind::learn(&log, 1, &profile, &mut emit, &mut state, fast);
+    if f.states != 2 || f.misses != 1 || emit[0] == emit[1] || emit[0] > 99 || emit[1] > 99 {
+        return false;
+    }
+    alpha[0] = emit[0] as i64;
+    alpha[1] = emit[1] as i64;
+    true
+}
+fn read(v: i64) -> Reading {
+    Reading { lo: 3, hi: 5, value: v }
+}
+
+fn start(fast: bool) -> bool {
+    let mut alpha = [0i64; 2];
+    let ok = alphabet_of_log(fast, &mut alpha);
+    let log = [read(4), read(9), read(4), read(99), read(4), read(9)];
+    ok
+        && alpha[0] != alpha[1]
+        && frequent(&log, alpha[0], 1)
+        && frequent(&log, alpha[1], 1)
+        && !frequent(&log, 99, 1)
+}
+example start(true) admits true;
+example start(false) admits true;
+
+// Compare a minimum-size model with a larger one on the same two
+// inferred labels. With three states an emitted value may repeat
+// before the machine switches to the other value.
+fn irregular(fast: bool, d: usize, hidden: bool) -> bool {
+    if d != 2 && d != 3 {
+        return false;
+    }
+    let mut alpha = [0i64; 2];
+    let found = alphabet_of_log(fast, &mut alpha);
+    let log = [Reading { lo: 0, hi: 0, value: 4 }, read(9), read(4), read(99), read(4), read(9)];
+    if !found
+        || alpha[0] == alpha[1]
+        || !frequent(&log, alpha[0], 1)
+        || !frequent(&log, alpha[1], 1) {
+        return false;
+    }
+    let mut emit = [0i64; 3];
+    let mut table = [0usize; 3];
+    let mut grid = [0usize; 56];
+    let mut path = [Hop { source: 0, delay: 0 }; 6];
+    let mut pool = [0i64; 64];
+    let none = Witness { model: 0, state: 0, prediction: 0 };
+    let mut fits = [Fit { status: 0, first: none, second: none }; 8];
+    let q = Query { tick: 1, hidden: hidden };
+    let f = unsensed::learn(
+        &log,
+        &alpha,
+        1,
+        q,
+        fast,
+        &mut emit[0..d],
+        &mut table[0..d],
+        &mut grid,
+        &mut pool,
+        &mut fits,
+    );
+    if f.status < 2 {
+        return false;
+    }
+    let a = unsensed::trace(
+        &log,
+        &alpha,
+        1,
+        q,
+        f.first,
+        fast,
+        &mut emit[0..d],
+        &mut table[0..d],
+        &mut grid,
+        &mut path,
+    );
+    if !a {
+        return false;
+    }
+    if d == 2 && !hidden {
+        return f.status == 2 && f.first.law.prediction == 4 && table[0] == 1 && table[1] == 0;
+    }
+    if f.status != 3 || f.first.law.prediction == f.second.law.prediction {
+        return false;
+    }
+    let b = unsensed::trace(
+        &log,
+        &alpha,
+        1,
+        q,
+        f.second,
+        fast,
+        &mut emit[0..d],
+        &mut table[0..d],
+        &mut grid,
+        &mut path,
+    );
+    b
+}
+
+// State transitions come from independent unsymbolized calibration.
+// All three starts fit. Only odd sampling delays are possible.
+fn shared(fast: bool) -> bool {
+    let rows = [
+        shutter::Tick { source: 1, target: 2 },
+        shutter::Tick { source: 2, target: 1 },
+        shutter::Tick { source: 0, target: 2 },
+    ];
+    let mut m = [shutter::State { next: 0, row: 0 }; 3];
+    let ok = shutter::train(&rows, &mut m);
+    if !ok {
+        return false;
+    }
+    let a = shutter::Reading { lo: 4, hi: 4 };
+    let b = shutter::Reading { lo: 9, hi: 9 };
+    let log = [a, b, a, shutter::Reading { lo: 4, hi: 9 }, a, b];
+    let mut p = [0usize; 3];
+    let mut v = [shutter::Choice { gap: 0, next: 0, alternate: 0, different: 0 }; 3];
+    let mut band = [shutter::Band { tag: 0, lo: 0, hi: 0 }; 3];
+    shutter::infer(&m, &log, fast, &mut p, &mut v, &mut band);
+    let summary = shutter::summarize(&v);
+    if summary.starts != 3 || summary.conflict != 3 || v[0].next != 4 {
+        return false;
+    }
+    let mut sensor = [0i64; 3];
+    let origin = 0usize;
+    let gap = shutter::recover(&m, &log, origin, 3, &mut band);
+    match gap {
+        Some(y) => {
+            // Reuse the same origin tag to read this recovered profile.
+            shutter::assign(&band, origin, 4, &mut sensor);
+            y.lo == 4 && y.hi == 4 && sensor[0] == 4 && sensor[1] == 4 && sensor[2] == 9
+        },
+        None => false,
+    }
+}
+example shared(true) admits true;
+example shared(false) admits true;
+fn main() -> u8 {
+    if !start(true) || !start(false) {
+        return 1;
+    }
+    if !irregular(false, 2, false) || !irregular(true, 2, false) {
+        return 2;
+    }
+    if !irregular(false, 2, true) || !irregular(true, 2, true) {
+        return 3;
+    }
+    if !irregular(false, 3, false) || !irregular(true, 3, false) {
+        return 4;
+    }
+    if !shared(false) || !shared(true) {
+        return 5;
+    }
+    0
+}

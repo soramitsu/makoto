@@ -1,0 +1,243 @@
+#[derive(Copy)]
+pub struct Op {
+    pub tag: u8,
+    pub coefficient: i128,
+}
+
+spec fn magnitude(n: int) -> int {
+    if n < 0 { -n } else { n }
+}
+
+// Tag zero starts a new term. Tags 1, 2 and 3 multiply it by x, y and n.
+pub spec fn factor(tag: int, x: int, y: int, n: int) -> int {
+    if tag == 1 { x } else if tag == 2 { y } else { n }
+}
+
+pub spec fn part(code: Seq<Op>, i: int, x: int, y: int, n: int, term: bool) -> int
+    decreases i
+{
+    if i <= 0 { 0 } else if i > code.len() { 0 }
+    else {
+        let op = code[i - 1];
+        if op.tag == 0 {
+            if term { op.coefficient as int }
+            else { part(code, i - 1, x, y, n, false) + part(code, i - 1, x, y, n, true) }
+        } else {
+            if term { part(code, i - 1, x, y, n, true) * factor(op.tag as int, x, y, n) }
+            else { part(code, i - 1, x, y, n, false) }
+        }
+    }
+}
+
+pub spec fn apply(code: Seq<Op>, x: int, y: int, n: int) -> int {
+    part(code, code.len(), x, y, n, false) + part(code, code.len(), x, y, n, true)
+}
+
+spec fn diff(code: Seq<Op>, i: int, x: Seq<i128>, y: Seq<i128>, term: bool, k: int, n: int) -> int
+    decreases k
+{
+    if k <= 0 {
+        part(code, i, basis::value(x, 0, n), basis::value(y, 0, n), n, term)
+    } else {
+        diff(code, i, x, y, term, k - 1, n + 1) - diff(code, i, x, y, term, k - 1, n)
+    }
+}
+
+spec fn input(tag: int, x: Seq<i128>, y: Seq<i128>, k: int, n: int) -> int {
+    if tag == 1 { basis::value(x, k, n) }
+    else if tag == 2 { basis::value(y, k, n) }
+    else if k == 0 { n } else if k == 1 { 1 } else { 0 }
+}
+
+// r further differences of (the order-a difference of the partial
+// monomial) times (the order-b difference of its next factor).
+spec fn product(code: Seq<Op>, i: int, x: Seq<i128>, y: Seq<i128>, tag: int,
+                a: int, b: int, r: int, n: int) -> int
+    decreases r
+{
+    if r <= 0 { diff(code, i, x, y, true, a, n) * input(tag, x, y, b, n) }
+    else {
+        product(code, i, x, y, tag, a, b, r - 1, n + 1)
+            - product(code, i, x, y, tag, a, b, r - 1, n)
+    }
+}
+
+spec fn weight(tag: int, w: int) -> int {
+    if tag == 0 { 0 } else if tag == 1 || tag == 2 { w - 1 } else { 1 }
+}
+
+// One plus the current monomial degree. A coefficient starts a fresh term.
+spec fn span(code: Seq<Op>, w: int, i: int) -> int
+    decreases i
+{
+    if i <= 0 { 1 } else if i > code.len() { 1 }
+    else if code[i - 1].tag == 0 { 1 }
+    else { span(code, w, i - 1) + weight(code[i - 1].tag as int, w) }
+}
+
+// A strict upper bound on the degrees of all prefixes and both carries.
+pub spec fn limit(code: Seq<Op>, w: int, i: int) -> int
+    decreases i
+{
+    if i <= 0 { w } else if i > code.len() { w }
+    else {
+        let previous = limit(code, w, i - 1);
+        let current = span(code, w, i);
+        if previous >= current { previous } else { current }
+    }
+}
+
+// The row law is the next state itself. Its residual is candidate(n + 1)
+// minus the polynomial evaluated on both candidate values at count n.
+pub spec fn residual(code: Seq<Op>, x: Seq<i128>, y: Seq<i128>, first: bool, k: int, n: int) -> int {
+    let target = if first { basis::value(x, k, n + 1) } else { basis::value(y, k, n + 1) };
+    target - diff(code, code.len(), x, y, false, k, n) - diff(code, code.len(), x, y, true, k, n)
+}
+
+pub spec fn teacher(initial: system::State, left: Seq<Op>, right: Seq<Op>, n: int, first: bool) -> int
+    decreases n
+{
+    if n <= 0 {
+        if first { initial.x as int } else { initial.y as int }
+    } else {
+        let u = teacher(initial, left, right, n - 1, true);
+        let v = teacher(initial, left, right, n - 1, false);
+        if first { apply(left, u, v, n - 1) } else { apply(right, u, v, n - 1) }
+    }
+}
+
+/// Return the number of consecutive transition checks required for this
+/// row. Reject malformed programs, zero width and count overflow.
+pub fn bound(code: &[Op], width: usize) -> Option<usize>
+    ensures match result {
+        Some(b) => width > 0 && code.len() > 0 && b >= width
+            && b == limit(code, width as int, code.len() as int),
+        None => true,
+    };
+
+pub fn run(initial: system::State, left: &[Op], right: &[Op], count: usize) -> Option<system::State>
+    ensures match result {
+        Some(v) => v.x == teacher(initial, left, right, count as int, true)
+            && v.y == teacher(initial, left, right, count as int, false),
+        None => true,
+    };
+
+/// Certify a pair of proposed Newton rows independently of how they were
+/// discovered. Each workspace must have the same width as the rows.
+pub fn proves(initial: system::State, left: &[Op], right: &[Op],
+              x: &[i128], y: &[i128], wx: &mut [i128], wy: &mut [i128]) -> bool
+    ensures result ==> x.len() == y.len() && x.len() > 0 && x[0] == initial.x && y[0] == initial.y
+    ensures result ==> forall |j in 0..limit(left, x.len() as int, left.len() as int)|
+        residual(left, x, y, true, 0, j) == 0
+    ensures result ==> forall |j in 0..limit(right, x.len() as int, right.len() as int)|
+        residual(right, x, y, false, 0, j) == 0;
+
+/// Fit from both traces, require at least one held-out pair and recheck
+/// the independent polynomial laws before accepting either row.
+pub fn discover(initial: system::State, left: &[Op], right: &[Op],
+                xs: &[i128], ys: &[i128], holdout: usize, x: &mut [i128], y: &mut [i128],
+                wx: &mut [i128], wy: &mut [i128]) -> bool
+    ensures result ==> x.len() == y.len() && x.len() > 0 && x[0] == initial.x && y[0] == initial.y
+    ensures result ==> holdout > 0 && x.len() + holdout == xs.len() && xs.len() == ys.len()
+    ensures result ==> basis::explains(x, xs, xs.len() as int) && basis::explains(y, ys, ys.len() as int)
+    ensures result ==> forall |j in 0..limit(left, x.len() as int, left.len() as int)|
+        residual(left, x, y, true, 0, j) == 0
+    ensures result ==> forall |j in 0..limit(right, x.len() as int, right.len() as int)|
+        residual(right, x, y, false, 0, j) == 0;
+
+/// After successful discovery or proof, reuse the checked tables without
+/// rerunning the certificate. The preconditions link the exact laws and rows.
+pub fn forecast(initial: system::State, left: &[Op], right: &[Op],
+                x: &[i128], y: &[i128], count: usize, work: &mut [i128]) -> Option<system::State>
+    requires x.len() == y.len() && x.len() > 0 && x[0] == initial.x && y[0] == initial.y
+    requires forall |j in 0..limit(left, x.len() as int, left.len() as int)|
+        residual(left, x, y, true, 0, j) == 0
+    requires forall |j in 0..limit(right, x.len() as int, right.len() as int)|
+        residual(right, x, y, false, 0, j) == 0
+    ensures match result {
+        Some(v) => v.x == teacher(initial, left, right, count as int, true)
+            && v.y == teacher(initial, left, right, count as int, false),
+        None => true,
+    };
+
+// With width three, x²y has degree at most six. The separate n term
+// only has degree one, so seven checked transitions suffice.
+example bound([Op { tag: 0, coefficient: 2 }, Op { tag: 1, coefficient: 0 },
+               Op { tag: 1, coefficient: 0 }, Op { tag: 2, coefficient: 0 },
+               Op { tag: 0, coefficient: -1 }, Op { tag: 3, coefficient: 0 }], 3) admits Some(7);
+example bound([Op { tag: 0, coefficient: 1 }], 2) forbids Some(1);
+example bound([Op { tag: 0, coefficient: 1 }, Op { tag: 4, coefficient: 0 }], 2) admits None;
+example bound([Op { tag: 1, coefficient: 0 }], 1) admits None;
+example bound([Op { tag: 0, coefficient: 1 }, Op { tag: 2, coefficient: 1 }], 2) admits None;
+example bound([Op { tag: 0, coefficient: 1 }, Op { tag: 1, coefficient: 0 },
+               Op { tag: 2, coefficient: 0 }], 18446744073709551615) admits None;
+
+// Both rows multiply the *old* x and y. The second also subtracts x².
+example run(system::State { x: 2, y: 3 },
+            [Op { tag: 0, coefficient: 1 }, Op { tag: 1, coefficient: 0 }, Op { tag: 2, coefficient: 0 }],
+            [Op { tag: 0, coefficient: 1 }, Op { tag: 1, coefficient: 0 }, Op { tag: 2, coefficient: 0 },
+             Op { tag: 0, coefficient: -1 }, Op { tag: 1, coefficient: 0 }, Op { tag: 1, coefficient: 0 }], 1)
+    admits Some(system::State { x: 6, y: 2 });
+example run(system::State { x: 2, y: 3 },
+            [Op { tag: 0, coefficient: 1 }, Op { tag: 1, coefficient: 0 }, Op { tag: 2, coefficient: 0 }],
+            [Op { tag: 0, coefficient: 1 }, Op { tag: 1, coefficient: 0 }], 1)
+    forbids Some(system::State { x: 6, y: 6 });
+example run(system::State { x: 1, y: -3 },
+            [Op { tag: 0, coefficient: 2 }, Op { tag: 2, coefficient: 0 }],
+            [Op { tag: 0, coefficient: -1 }, Op { tag: 2, coefficient: 0 },
+             Op { tag: 3, coefficient: 0 }], 1) admits Some(system::State { x: -6, y: 0 });
+example run(system::State { x: 170141183460469231731687303715884105727, y: 1 },
+            [Op { tag: 0, coefficient: 2 }, Op { tag: 1, coefficient: 0 }],
+            [Op { tag: 0, coefficient: 0 }], 1) admits None;
+example run(system::State { x: -170141183460469231731687303715884105728, y: 0 },
+            [Op { tag: 0, coefficient: 1 }, Op { tag: 1, coefficient: 0 }],
+            [Op { tag: 0, coefficient: 0 }], 1)
+    admits Some(system::State { x: -170141183460469231731687303715884105728, y: 0 });
+
+example proves(system::State { x: 1, y: 1 },
+               [Op { tag: 0, coefficient: 1 }, Op { tag: 1, coefficient: 0 }, Op { tag: 2, coefficient: 0 }],
+               [Op { tag: 0, coefficient: 1 }, Op { tag: 2, coefficient: 0 }, Op { tag: 1, coefficient: 0 }],
+               [1], [1], [0] => [1], [0] => [1]) admits true;
+example proves(system::State { x: 1, y: 1 }, [Op { tag: 0, coefficient: 1 }],
+               [Op { tag: 0, coefficient: 1 }], [0], [1], [0] => [0], [0] => [0]) forbids true;
+// An unchecked n(n-1) perturbation agrees at counts zero and one.
+example proves(system::State { x: 1, y: 1 },
+               [Op { tag: 0, coefficient: 1 },
+                Op { tag: 0, coefficient: 1 }, Op { tag: 3, coefficient: 0 }, Op { tag: 3, coefficient: 0 },
+                Op { tag: 0, coefficient: -1 }, Op { tag: 3, coefficient: 0 }],
+               [Op { tag: 0, coefficient: 1 }], [1], [1], [0] => [1], [0] => [1]) admits false;
+
+example discover(system::State { x: 1, y: 1 }, [Op { tag: 0, coefficient: 1 }],
+                 [Op { tag: 0, coefficient: 1 }], [1, 1], [1, 1], 1,
+                 [0] => [1], [0] => [1], [0] => [1], [0] => [1]) admits true;
+example discover(system::State { x: 1, y: 1 }, [Op { tag: 0, coefficient: 1 }],
+                 [Op { tag: 0, coefficient: 1 }], [1, 1], [1, 2], 1,
+                 [0] => [1], [0] => [1], [0] => [1], [0] => [0]) admits false;
+example discover(system::State { x: 1, y: 1 }, [Op { tag: 0, coefficient: 1 }],
+                 [Op { tag: 0, coefficient: 1 }], [1, 1], [1, 1], 0,
+                 [0] => [1], [0] => [1], [0] => [1], [0] => [1]) forbids true;
+example forecast(system::State { x: 1, y: 1 }, [Op { tag: 0, coefficient: 1 }],
+                 [Op { tag: 0, coefficient: 1 }], [1], [1], 2, [0] => [0])
+    admits Some(system::State { x: 1, y: 1 });
+example forecast(system::State { x: 1, y: 1 }, [Op { tag: 0, coefficient: 1 }],
+                 [Op { tag: 0, coefficient: 1 }], [1], [1], 2, [0] => [0])
+    forbids Some(system::State { x: 1, y: 2 });
+
+// A changing nonlinear trajectory. Both laws read both prior values.
+// Let d = y - x. Then x' = d² and y' = d² + d + 1.
+example discover(system::State { x: 0, y: 1 },
+    [Op { tag: 0, coefficient: 1 }, Op { tag: 2, coefficient: 0 }, Op { tag: 2, coefficient: 0 },
+     Op { tag: 0, coefficient: -2 }, Op { tag: 1, coefficient: 0 }, Op { tag: 2, coefficient: 0 },
+     Op { tag: 0, coefficient: 1 }, Op { tag: 1, coefficient: 0 }, Op { tag: 1, coefficient: 0 }],
+    [Op { tag: 0, coefficient: 1 }, Op { tag: 2, coefficient: 0 }, Op { tag: 2, coefficient: 0 },
+     Op { tag: 0, coefficient: -2 }, Op { tag: 1, coefficient: 0 }, Op { tag: 2, coefficient: 0 },
+     Op { tag: 0, coefficient: 1 }, Op { tag: 1, coefficient: 0 }, Op { tag: 1, coefficient: 0 },
+     Op { tag: 0, coefficient: 1 }, Op { tag: 2, coefficient: 0 },
+     Op { tag: 0, coefficient: -1 }, Op { tag: 1, coefficient: 0 },
+     Op { tag: 0, coefficient: 1 }],
+    [0, 1, 4, 9, 16], [1, 3, 7, 13, 21], 2,
+    [0, 0, 0] => [0, 1, 2], [0, 0, 0] => [1, 2, 2],
+    [0, 0, 0] => [25, 11, 2], [0, 0, 0] => [31, 12, 2]) admits true;
+example run(system::State { x: -170141183460469231731687303715884105728, y: 0 },
+            [Op { tag: 0, coefficient: -1 }, Op { tag: 1, coefficient: 0 }],
+            [Op { tag: 0, coefficient: 0 }], 1) admits None;

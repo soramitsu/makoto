@@ -1,0 +1,137 @@
+use span::Limit;
+use chain::Hop;
+use frontier::Port;
+
+// A key names a whole body in the same immutable projection.
+// Layer affects availability of other jobs, never the entry key.
+#[derive(Copy)]
+pub struct Job {
+    pub start: usize,
+    pub parent: usize,
+    pub layer: usize,
+}
+
+pub spec fn covers_body(t: Limit, s: Limit) -> bool {
+    t.peak < usize::MAX && s.peak <= t.peak
+}
+
+// MAX means to keep charging this port as unresolved. A successful
+// replacement must be closed in the ORIGINAL graph. New replacements
+// cannot rely on one another to justify circular summaries.
+pub spec fn paid(jobs: Seq<Job>, r: Seq<Limit>, x: Port, key: int, j: int, t: Limit) -> bool {
+    if j == usize::MAX {
+        t.held < usize::MAX && x.depth <= t.held
+    } else {
+        0 <= j
+            && j < jobs.len()
+            && j < r.len()
+            && 0 <= key
+            && key < usize::MAX
+            && x.kind != 9
+            && frontier::may_return(x)
+            && jobs[j].start == key
+            && jobs[j].parent <= x.depth
+            && r[j].held == usize::MAX
+            && r[j].peak < usize::MAX
+            && x.depth as int + r[j].peak <= t.peak
+    }
+}
+
+pub spec fn accounted(
+    jobs: Seq<Job>,
+    local: Seq<Limit>,
+    r: Seq<Limit>,
+    x: Port,
+    key: int,
+    j: int,
+    t: Seq<Limit>,
+) -> bool {
+    seal::attached(local, x) && x.owner < t.len() && paid(jobs, r, x, key, j, t[x.owner])
+}
+
+pub fn check(
+    jobs: &[Job],
+    local: &[Limit],
+    e: &[Hop],
+    p: &[Port],
+    keys: &[usize],
+    r: &[Limit],
+    pick: &[usize],
+    t: &[Limit],
+) -> bool
+    ensures result
+        ==> jobs.len() > 0
+            && local.len() == jobs.len()
+            && r.len() == jobs.len()
+            && t.len() == jobs.len()
+    ensures result ==> keys.len() == p.len() && pick.len() == p.len()
+    ensures result ==> forall |i in 0..local.len()| chain::includes(r[i], 0, local[i])
+    ensures result ==> forall |i in 0..e.len()| chain::weighted(r, e[i])
+    ensures result ==> forall |i in 0..local.len()| covers_body(t[i], local[i])
+    ensures result ==> forall |i in 0..e.len()| chain::weighted(t, e[i])
+    ensures result
+        ==> forall |i in 0..p.len()|
+            accounted(jobs, local, r, p[i], keys[i] as int, pick[i] as int, t);
+example check([], [], [], [], [], [], [], []) admits false;
+example check([], [], [], [], [], [], [], []) forbids true;
+
+pub fn solve(
+    jobs: &[Job],
+    local: &[Limit],
+    e: &[Hop],
+    p: &[Port],
+    keys: &[usize],
+    r: &[Limit],
+    pick: &mut [usize],
+    t: &mut [Limit],
+    work: &mut [Limit],
+    index: &mut [usize],
+    fast: bool,
+) -> bool
+    ensures t.len() == old(t).len()
+        && pick.len() == old(pick).len()
+        && work.len() == old(work).len()
+        && index.len() == old(index).len()
+    ensures result
+        ==> jobs.len() > 0
+            && local.len() == jobs.len()
+            && r.len() == jobs.len()
+            && t.len() == jobs.len()
+    ensures result ==> keys.len() == p.len() && pick.len() == p.len()
+    ensures result ==> forall |i in 0..local.len()| chain::includes(r[i], 0, local[i])
+    ensures result ==> forall |i in 0..e.len()| chain::weighted(r, e[i])
+    ensures result ==> forall |i in 0..local.len()| covers_body(t[i], local[i])
+    ensures result ==> forall |i in 0..e.len()| chain::weighted(t, e[i])
+    ensures result
+        ==> forall |i in 0..p.len()|
+            accounted(jobs, local, r, p[i], keys[i] as int, pick[i] as int, t);
+example solve([], [], [], [], [], [], [] => [], [] => [], [] => [], [] => [], true) admits false;
+example solve([], [], [], [], [], [], [] => [], [] => [], [] => [], [] => [], false) forbids true;
+pub spec fn next(b: Seq<Limit>, t: Seq<Limit>, h: Hop) -> bool {
+    h.src >= b.len() || (h.dst < t.len() && chain::includes(b[h.src], 0, t[h.dst]))
+}
+pub spec fn end(b: Seq<Limit>, r: Seq<Limit>, x: Port, j: int) -> bool {
+    x.owner >= b.len()
+        || (if j == usize::MAX {
+            b[x.owner].held < usize::MAX
+        } else {
+            0 <= j && j < r.len() && r[j].held == usize::MAX && chain::includes(b[x.owner], 0, r[j])
+        })
+}
+// Additional work below each root, excluding its suspended frame.
+// Run only after successful solve with the same immutable inventory.
+pub fn below(
+    e: &[Hop],
+    p: &[Port],
+    r: &[Limit],
+    pick: &[usize],
+    t: &[Limit],
+    b: &mut [Limit],
+) -> bool
+    ensures b.len() == old(b).len()
+    ensures result
+        ==> pick.len() == p.len() && b.len() > 0 && b.len() <= t.len() && t.len() == r.len()
+    ensures result ==> forall |i in 0..e.len()| next(b, t, e[i])
+    ensures result ==> forall |i in 0..p.len()| end(b, r, p[i], pick[i] as int);
+example below([], [], [], [], [], [] => []) admits false;
+example below([], [], [], [], [], [] => []) forbids true;

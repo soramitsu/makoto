@@ -1,0 +1,434 @@
+use tape::Sample;
+use tape::Rule;
+use tape::Cursor;
+use tape::Report;
+
+const VOTE: u8 = 0;
+const SCAN: u8 = 1;
+const INDEX: u8 = 2;
+const FIT: u8 = 3;
+const AUDIT: u8 = 4;
+const PAIRS: usize = 16;
+
+// Two cells, an alternating head and a cyclic controller. Each bit
+// just written will be read again after two actions. Symbols 2 and
+// 3 are legal but have no training examples.
+fn teacher(i: usize, states: usize) -> Rule
+    requires 0 < states && states <= 32 && i < states * 4
+{
+    let q = i / 4;
+    let s = (i % 4) as u8;
+    if s > 1 {
+        return Rule { next: usize::MAX, write: s, direction: 0, emit: 255 };
+    }
+    let bit = if q % 3 == 1 { s } else { 1u8 - s };
+    let dir = if q % 2 == 0 { 2u8 } else { 1u8 };
+    Rule { next: (q + 1) % states, write: bit, direction: dir, emit: (2 * q + (s as usize)) as u8 }
+}
+
+// Each key gets three correct votes, one wrong byte and one wrong
+// movement. If its fifth vote is withheld it has no strict majority.
+fn observation(i: usize, states: usize) -> Sample
+    requires states > 0 && states <= 32 && i < states * 10
+{
+    let key = i % (states * 2);
+    let round = i / (states * 2);
+    let q = key / 2;
+    let s = (key % 2) as u8;
+    let target = if q + 1 == states { 0usize } else { q + 1 };
+    let v = if key % 6 == 2 || key % 6 == 3 { s } else if s == 1 { 0u8 } else { 1u8 };
+    let d = if key % 4 < 2 { 2u8 } else { 1u8 };
+    let r = Rule {
+        next: target,
+        write: v,
+        direction: if round == 3 { 0u8 } else { d },
+        emit: if round == 0 { 254u8 } else { key as u8 },
+    };
+    Sample { state: q, read: s, rule: r }
+}
+
+fn make(t: &mut [Rule], log: &mut [Sample], states: usize)
+    requires 0 < states && states <= 32 && t.len() == states * 4 && log.len() <= states * 10
+{
+    let mut i = 0usize;
+    while i < t.len()
+        invariant i <= t.len() && t.len() == states * 4
+        decreases t.len() - i
+    {
+        t[i] = teacher(i, states);
+        i = i + 1;
+    }
+    let mut j = 0usize;
+    while j < log.len()
+        invariant j <= log.len() && log.len() <= states * 10
+        decreases log.len() - j
+    {
+        log[j] = observation(j, states);
+        j = j + 1;
+    }
+}
+
+// Evaluate the same local vote at every step, without retaining a model.
+// The measured workloads have only nonhalting legal winners.
+fn direct(log: &[Sample], start: usize, work: &mut [u8], n: usize, out: &mut [u8]) -> Report
+    requires work.len() == 2 && n <= out.len()
+{
+    let mut z = Cursor { control: start, pos: 0, last: 0, steps: 0 };
+    while z.steps < n
+        invariant z.pos < work.len() && work.len() == 2 && z.steps <= n && n <= out.len()
+        decreases n - z.steps
+    {
+        let b = votes::decide(&log, 4, 3, z.control, work[z.pos]);
+        if b.code != 0 {
+            return Report { cursor: z, code: 5 };
+        }
+        let r = b.action;
+        let mut p = z.pos;
+        if r.direction == 1 {
+            if p == 0 {
+                return Report { cursor: z, code: 2 };
+            }
+            p = p - 1;
+        } else if r.direction == 2 {
+            if p == 1 {
+                return Report { cursor: z, code: 3 };
+            }
+            p = p + 1;
+        }
+        work[z.pos] = r.write;
+        out[z.steps] = r.emit;
+        z = Cursor { control: r.next, pos: p, last: r.emit, steps: z.steps + 1 };
+    }
+    Report { cursor: z, code: 0 }
+}
+
+fn same(a: Report, b: Report) -> bool {
+    a.code == b.code
+        && a.cursor.steps == b.cursor.steps
+        && a.cursor.pos == b.cursor.pos
+        && a.cursor.control == b.cursor.control
+        && a.cursor.last == b.cursor.last
+}
+
+fn check(
+    t: &[Rule],
+    log: &[Sample],
+    m: &[Sample],
+    d: &[usize],
+    states: usize,
+    gap: bool,
+    seed: usize,
+    n: usize,
+) -> bool
+    requires states >= 2 && states <= 32 && states % 2 == 0 && n > states && n < 128
+{
+    let mut a = [(seed % 2) as u8, ((seed / 2) % 2) as u8];
+    let mut b = a;
+    let mut c = a;
+    let mut x = [253u8; 128];
+    let mut y = [253u8; 128];
+    let mut z = [253u8; 128];
+    let q = ((seed / 4) % 8) * 2;
+    if q >= states {
+        return false;
+    }
+    let u = direct(&log, q, &mut a, n, &mut x);
+    let v = votes::certified(&t, &log, 4, 3, &m, &d, q, 0, &mut b, n, &mut y);
+    let w = patch::run(&m, &d[0..0], 4, q, 0, &mut c, n, &mut z);
+    if !same(u, v) || !same(u, w) || a[0] != b[0] || a[1] != b[1] || a[0] != c[0] || a[1] != c[1] {
+        return false;
+    }
+    if gap {
+        if u.code != 5 || u.cursor.control != states - 1 || u.cursor.steps != states - 1 - q {
+            return false;
+        }
+    } else if u.code != 0 || u.cursor.steps != n {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < 128
+        invariant i <= 128 && x.len() == 128 && y.len() == 128 && z.len() == 128
+        decreases 128 - i
+    {
+        if x[i] != y[i] || x[i] != z[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn prepare(log: &[Sample], m: &mut [Sample], d: &mut [usize]) -> bool {
+    let n = votes::learn(&log, 4, 3, &mut m);
+    if n != m.len() {
+        return false;
+    }
+    let tested = votes::compile(&log, 4, 3, &m, &mut d);
+    tested
+}
+
+// These tests use neither clocks nor host-specific inputs.
+fn portable(gap: bool) -> bool {
+    let mut t = [Rule { next: 0, write: 0, direction: 0, emit: 0 }; 8];
+    let mut log = [observation(0, 2); 20];
+    let mut m = [observation(0, 2); 4];
+    let mut d = [0usize; 13];
+    let k = if gap { 18usize } else { 20usize };
+    let count = if gap { 2usize } else { 4usize };
+    make(&mut t, &mut log[0..k], 2);
+    let ready = prepare(&log[0..k], &mut m[0..count], &mut d);
+    ready && check(&t, &log[0..k], &m[0..count], &d, 2, gap, 3, 4)
+}
+example portable(false) admits true;
+example portable(true) admits true;
+
+fn evaluate(
+    t: &[Rule],
+    log: &[Sample],
+    m: &[Sample],
+    d: &[usize],
+    mode: u8,
+    q: usize,
+    n: usize,
+    work: &mut [u8],
+    out: &mut [u8],
+    tmp: &mut [Sample],
+    index: &mut [usize],
+) -> Report
+    requires work.len() == 2 && n <= out.len()
+{
+    if mode == VOTE {
+        let run = direct(&log, q, &mut work, n, &mut out);
+        return run;
+    }
+    if mode == SCAN {
+        let run = patch::run(&m, &d[0..0], 4, q, 0, &mut work, n, &mut out);
+        return run;
+    }
+    if mode == FIT {
+        let ready = prepare(&log, &mut tmp, &mut index);
+        if !ready {
+            return Report { cursor: Cursor { control: q, pos: 0, last: 0, steps: 0 }, code: 7 };
+        }
+        let run = patch::run(&tmp, &index, 4, q, 0, &mut work, n, &mut out);
+        return run;
+    }
+    if mode == AUDIT {
+        let run = votes::certified(&t, &log, 4, 3, &m, &d, q, 0, &mut work, n, &mut out);
+        return run;
+    }
+    let tested = patch::run(&m, &d, 4, q, 0, &mut work, n, &mut out);
+    tested
+}
+
+fn batch(
+    t: &[Rule],
+    log: &[Sample],
+    m: &[Sample],
+    d: &[usize],
+    mode: u8,
+    calls: usize,
+    seed: usize,
+    digest: &mut u64,
+) -> i64
+    uses time
+{
+    let mut tmp = [observation(0, 4); 64];
+    let mut index = [0usize; 101];
+    let mut work = [0u8; 2];
+    let mut out = [253u8; 128];
+    let mut sum = 0u64;
+    let mut i = 0usize;
+    let start = os_steady_ms();
+    while i < calls
+        invariant i <= calls && work.len() == 2 && out.len() == 128
+        decreases calls - i
+    {
+        let s = (i +% seed) % 32;
+        let n = 96 + s;
+        let q = (s / 4) * 2;
+        work[0] = (s % 2) as u8;
+        work[1] = ((s / 2) % 2) as u8;
+        let r = evaluate(&t, &log, &m, &d, mode, q, n, &mut work, &mut out, &mut tmp, &mut index);
+        if log.len() == 318 {
+            if r.code != 5 || r.cursor.control != 31 || r.cursor.steps != 31 - q {
+                return -1;
+            }
+        } else if r.code != 0 || r.cursor.steps != n {
+            return -1;
+        }
+        if r.cursor.steps == 0 || r.cursor.steps > 128 {
+            return -1;
+        }
+        let mut h = (r.code as u64) *% 131u64 +% (r.cursor.steps as u64);
+        h = h *% 131u64 +% (r.cursor.control as u64);
+        h = h *% 131u64 +% (r.cursor.pos as u64);
+        h = h *% 131u64 +% (r.cursor.last as u64);
+        h = h *% 131u64 +% (work[0] as u64);
+        h = h *% 131u64 +% (work[1] as u64);
+        let mut j = 0usize;
+        while j < r.cursor.steps
+            invariant j <= r.cursor.steps && r.cursor.steps <= 128 && out.len() == 128
+            decreases r.cursor.steps - j
+        {
+            h = h *% 131u64 +% (out[j] as u64);
+            j = j + 1;
+        }
+        sum = sum +% (h *% ((s as u64) + 1u64));
+        i = i + 1;
+    }
+    digest = sum;
+    let end = os_steady_ms();
+    if start < 0 || end <= start {
+        return -1;
+    }
+    end - start
+}
+fn compare(
+    t: &[Rule],
+    d: &[usize],
+    log: &[Sample],
+    m: &[Sample],
+    mode: u8,
+    calls: usize,
+    repeats: usize,
+) -> bool
+    uses io, time
+{
+    let mut i = 0usize;
+    while i < PAIRS
+        invariant i <= PAIRS
+        decreases PAIRS - i
+    {
+        let swap = i % 2 == 1;
+        let left = if swap { INDEX } else { mode };
+        let right = if swap { mode } else { INDEX };
+        let ca = if swap { repeats } else { calls };
+        let cb = if swap { calls } else { repeats };
+        let mut sa = 0u64;
+        let mut sb = 0u64;
+        let a = batch(&t, &log, &m, &d, left, ca, i, &mut sa);
+        let b = batch(&t, &log, &m, &d, right, cb, i, &mut sb);
+        if a <= 0 || b <= 0 || sa *% (cb as u64) != sb *% (ca as u64) {
+            return false;
+        }
+        if mode == SCAN {
+            print_str("scan ");
+        } else if mode == AUDIT {
+            print_str("audit ");
+        } else {
+            if mode == VOTE {
+                print_str("vote ");
+            } else {
+                print_str("refit ");
+            }
+        }
+        print_uint(log.len() as u64);
+        print_str(" ");
+        print_uint(m.len() as u64);
+        print_str(" ");
+        print_uint(calls as u64);
+        print_str(" ");
+        print_uint(repeats as u64);
+        print_str(" ");
+        print_uint(i as u64);
+        print_str(" ");
+        if swap {
+            print_str("run ");
+        } else {
+            print_str("baseline ");
+        }
+        print_int(if swap { b } else { a });
+        print_str(" ");
+        print_int(if swap { a } else { b });
+        print_str(" ");
+        print_uint(if swap { sa } else { sb });
+        println();
+        i = i + 1;
+    }
+    true
+}
+
+fn execute(t: &mut [Rule], log: &mut [Sample], m: &mut [Sample], d: &mut [usize], gap: bool) -> bool
+    uses io, time
+{
+    if t.len() != 128 || log.len() > 320 {
+        return false;
+    }
+    make(&mut t, &mut log, 32);
+    let ok = prepare(&log, &mut m, &mut d);
+    if !ok {
+        return false;
+    }
+    let mut s = 0usize;
+    while s < 32
+        invariant s <= 32
+        decreases 32 - s
+    {
+        if !check(&t, &log, &m, &d, 32, gap, s, 96 + s) {
+            return false;
+        }
+        s = s + 1;
+    }
+    if gap {
+        return compare(&t, &d, &log, &m, VOTE, 4096, 65536);
+    }
+    compare(&t, &d, &log, &m, VOTE, 768, 16384)
+        && compare(&t, &d, &log, &m, SCAN, 4096, 16384)
+        && compare(&t, &d, &log, &m, FIT, 512, 16384)
+        && compare(&t, &d, &log, &m, AUDIT, 1024, 16384)
+}
+
+fn main() -> u8
+    uses io, time
+{
+    let mut t = [Rule { next: 0, write: 0, direction: 0, emit: 0 }; 128];
+    let mut log = [observation(0, 4); 320];
+    let mut m = [observation(0, 4); 64];
+    let mut d = [0usize; 101];
+    print_str(
+        "baseline raw selected baseline_calls index_calls pair first baseline_ms index_ms checksum",
+    );
+    println();
+    let normal = execute(&mut t, &mut log, &mut m, &mut d, false);
+    if !normal {
+        return 1;
+    }
+    let gap = execute(&mut t, &mut log[0..318], &mut m[0..62], &mut d, true);
+    if !gap {
+        return 2;
+    }
+    0
+}
+
+// Exercise the timed dispatch routines without a clock. The
+// first two writes are checked against manually computed results.
+fn dispatch(mode: u8) -> bool {
+    let mut t = [Rule { next: 0, write: 0, direction: 0, emit: 0 }; 8];
+    let mut log = [observation(0, 2); 20];
+    let mut m = [observation(0, 2); 4];
+    let mut d = [0usize; 13];
+    let mut tmp = m;
+    let mut index = d;
+    make(&mut t, &mut log, 2);
+    let ok = prepare(&log, &mut m, &mut d);
+    let mut work = [1u8, 0];
+    let mut out = [99u8; 3];
+    let r = evaluate(&t, &log, &m, &d, mode, 0, 2, &mut work, &mut out, &mut tmp, &mut index);
+    ok
+        && r.code == 0
+        && r.cursor.steps == 2
+        && r.cursor.control == 0
+        && r.cursor.pos == 0
+        && r.cursor.last == 2
+        && work[0] == 0
+        && work[1] == 0
+        && out[0] == 1
+        && out[1] == 2
+        && out[2] == 99
+}
+example dispatch(0) admits true;
+example dispatch(1) admits true;
+example dispatch(2) admits true;
+example dispatch(3) admits true;
+example dispatch(4) admits true;

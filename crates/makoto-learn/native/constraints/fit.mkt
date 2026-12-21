@@ -1,0 +1,336 @@
+// Every field can participate in the local pass. The extra index for
+// distant triples uses only the inputs, never the labels.
+const CHANNELS: usize = 768;
+const SLOTS: usize = TRAIN_ROWS * 2 + 1;
+
+#[derive(Copy)]
+struct Column { data: [u64; TRAIN_ROWS] }
+
+#[derive(Copy)]
+struct Codes { data: [u8; TRAIN_ROWS] }
+
+struct Bank {
+    size: usize,
+    axes: [Axis; CHANNELS],
+    codes: [Codes; CHANNELS],
+}
+
+struct Report {
+    fields: usize,
+    local: u64,
+    retained: usize,
+    channels: usize,
+    tried: u64,
+    errors: usize,
+}
+
+fn cardinality(col: &Column, n: usize) -> usize {
+    if n > TRAIN_ROWS || SLOTS == 0 { return 0; }
+    let mut first = [TRAIN_ROWS; SLOTS];
+    let mut count = 0usize;
+    for i in 0usize..n {
+        let x = col.data[i];
+        let mut index = (x as% usize) % SLOTS;
+        for step in 0usize..SLOTS {
+            if index >= SLOTS { return 0; }
+            let prev = first[index];
+            if prev >= TRAIN_ROWS {
+                first[index] = i;
+                count = count +% 1;
+                break;
+            }
+            if col.data[prev] == x { break; }
+            index = (index +% 1) % SLOTS;
+        }
+    }
+    count
+}
+
+fn add_column(bank: &mut Bank, col: &Column, field: usize, n: usize) -> bool {
+    if n == 0 || n > TRAIN_ROWS || TRAIN_ROWS == 0 { return false; }
+    let mut scale = 1u64;
+    for k in 0usize..32 {
+        if scale == 0 { return false; }
+        let mut codes = Codes { data: [0; TRAIN_ROWS] };
+        let mut varies = false;
+        let start = ((col.data[0] / scale) % 4) as% u8;
+        for i in 0usize..n {
+            let v = ((col.data[i] / scale) % 4) as% u8;
+            codes.data[i] = v;
+            if v != start { varies = true; }
+        }
+        if varies {
+            let next = bank.size;
+            if next >= CHANNELS { return false; }
+            bank.axes[next] = Axis { field: field, scale: scale };
+            bank.codes[next] = codes;
+            bank.size = next +% 1;
+        }
+        scale = scale *% 4;
+    }
+    true
+}
+
+// Every comparison is between two rows with the same complete triple.
+// Pack 16 independent conflict indicators into the even bits. Accumulate
+// five bit planes of disjoint conflicting-pair counts in parallel.
+// A place survives if it has fewer than 24 conflicts in the first 64
+// pairs. For short samples, use all available pairs.
+fn candidates(x: &Codes, y: &Codes, z: &Codes, labels: &[u32; TRAIN_ROWS],
+              n: usize, pending: u32) -> u32 {
+    if n > TRAIN_ROWS { return 0; }
+    let mut open = [false; 64];
+    let mut first = [0u32; 64];
+    let mut pairs = 0usize;
+    let mut alive = pending;
+    let mut one = 0u32;
+    let mut two = 0u32;
+    let mut four = 0u32;
+    let mut eight = 0u32;
+    let mut sixteen = 0u32;
+    for i in 0usize..n {
+        let key = ((x.data[i] as usize) +% 4 *% (y.data[i] as usize) +% 16 *% (z.data[i] as usize)) % 64;
+        if open[key] {
+            open[key] = false;
+            let d = labels[i] ^ first[key];
+            let hit = (d | (d >> 1)) & alive;
+            let c1 = hit & one;
+            one = one ^ hit;
+            let c2 = c1 & two;
+            two = two ^ c1;
+            let c3 = c2 & four;
+            four = four ^ c2;
+            let c4 = c3 & eight;
+            eight = eight ^ c3;
+            sixteen = sixteen ^ c4;
+            alive = alive & (!(eight & sixteen));
+            pairs = pairs +% 1;
+            if pairs == 64 || alive == 0 { return alive; }
+        } else {
+            first[key] = labels[i];
+            open[key] = true;
+        }
+    }
+    alive
+}
+
+// Three independent forward-difference transforms on the 4 x 4 x 4 grid.
+// Over the four possible inputs these 64 coefficients reproduce every
+// cell, including the distinct undetermined value.
+fn interpolate(values: &mut [u8; 64]) {
+    let mut stride = 1usize;
+    for axis in 0usize..3 {
+        if stride == 0 { return; }
+        for order in 1usize..4 {
+            for rev in 0usize..64 {
+                let k = 63 -% rev;
+                if k >= 64 || k < stride { continue; }
+                if k / stride % 4 >= order {
+                    let prev = k -% stride;
+                    if prev >= 64 { return; }
+                    values[k] = (values[k] +% 5 -% values[prev]) % 5;
+                }
+            }
+        }
+        stride = stride *% 4;
+    }
+}
+
+struct Search {
+    pending: u32,
+    best: [usize; 16],
+    wrong: [[bool; TRAIN_ROWS]; 16],
+    tried: u64,
+}
+
+fn joint_key(x: &Codes, y: &Codes, z: &Codes, i: usize) -> usize {
+    if i >= TRAIN_ROWS { return 0; }
+    ((x.data[i] as usize) +% 4 *% (y.data[i] as usize) +% 16 *% (z.data[i] as usize)) % 64
+}
+
+// Unmatched observations cancel in pairs of unequal responses. Verify
+// each resulting proposal over the full fitting prefix. Only a strict
+// majority determines a cell. Missing or unresolved cells map to four.
+fn solve(model: &mut Constraints, search: &mut Search, axes: [Axis; 3],
+         x: &Codes, y: &Codes, z: &Codes, labels: &[u32; TRAIN_ROWS],
+         n: usize, position: usize, shift: u32) {
+    if n > TRAIN_ROWS || position >= 16 || shift >= 32 { return; }
+    let limit = search.best[position];
+    let mut balance = [0usize; 64];
+    let mut values = [4u8; 64];
+    let mut conflicts = 0usize;
+    for i in 0usize..n {
+        let k = joint_key(&x, &y, &z, i);
+        if k >= 64 { return; }
+        let value = ((labels[i] >> shift) % 4) as% u8;
+        if balance[k] == 0 { values[k] = value; }
+        if values[k] == value {
+            balance[k] = balance[k] +% 1;
+        } else {
+            balance[k] = balance[k] -% 1;
+            conflicts = conflicts +% 1;
+            if conflicts >= limit { return; }
+        }
+    }
+    let mut matches = [0usize; 64];
+    let mut misses = [0usize; 64];
+    let mut errors = 0usize;
+    for i in 0usize..n {
+        let k = joint_key(&x, &y, &z, i);
+        if k >= 64 { return; }
+        if ((labels[i] >> shift) % 4) as% u8 == values[k] {
+            matches[k] = matches[k] +% 1;
+        } else {
+            misses[k] = misses[k] +% 1;
+            errors = errors +% 1;
+        }
+    }
+    for k in 0usize..64 {
+        if matches[k] <= misses[k] {
+            values[k] = 4;
+            errors = errors +% matches[k];
+        }
+    }
+    if errors >= limit { return; }
+    search.best[position] = errors;
+    if errors == 0 { search.pending = search.pending & (!(1u32 <<% shift)); }
+    let mut wrong = [false; TRAIN_ROWS];
+    for i in 0usize..n {
+        let k = joint_key(&x, &y, &z, i);
+        if k >= 64 { return; }
+        wrong[i] = ((labels[i] >> shift) % 4) as% u8 != values[k];
+    }
+    search.wrong[position] = wrong;
+    interpolate(&mut values);
+    model.parts[position] = Projection { axes: axes, coefficients: values, constant: false };
+}
+
+fn search_all(model: &mut Constraints, search: &mut Search, bank: &Bank,
+              labels: &[u32; TRAIN_ROWS], n: usize, local: bool) {
+    let m = bank.size;
+    if m > CHANNELS { return; }
+    for a in 0usize..m {
+        for b in (a +% 1)..m {
+            for c in (b +% 1)..m {
+                if search.pending == 0 { return; }
+                if local && (bank.axes[a].field == bank.axes[b].field ||
+                             bank.axes[b].field == bank.axes[c].field) { continue; }
+                search.tried = search.tried +% 1;
+                let alive = candidates(&bank.codes[a], &bank.codes[b], &bank.codes[c],
+                                       &labels, n, search.pending);
+                if alive == 0 { continue; }
+                let axes = [bank.axes[a], bank.axes[b], bank.axes[c]];
+                for j in 0usize..16 {
+                    let shift = (2 *% j) as% u32;
+                    if shift >= 32 { return; }
+                    if (alive & (1u32 <<% shift)) != 0 {
+                        solve(&mut model, &mut search, axes, &bank.codes[a], &bank.codes[b],
+                              &bank.codes[c], &labels, n, j, shift);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Check triples on adjacent columns without computing any statistic
+// for a field. Positions need not coincide and can be in either half.
+// Exact answers have zero loss and need no further search.
+fn discover(model: &mut Constraints, search: &mut Search, bank: &mut Bank,
+            labels: &[u32; TRAIN_ROWS], n: usize, layout: u8, report: &mut Report) -> bool {
+    if n > TRAIN_ROWS { return false; }
+    let mut cols = [Column { data: [0; TRAIN_ROWS] }; FIELDS];
+    for i in 0usize..n {
+        let row = training_row(i, layout);
+        for j in 0usize..FIELDS { cols[j].data[i] = row[j]; }
+    }
+    report.fields = FIELDS;
+    for j in 0usize..FIELDS {
+        if search.pending == 0 || j +% 2 >= FIELDS { break; }
+        bank.size = 0;
+        for k in 0usize..3 {
+            let field = j +% k;
+            if field >= FIELDS { return false; }
+            let ok = add_column(&mut bank, &cols[field], field, n);
+            if !ok { return false; }
+        }
+        search_all(&mut model, &mut search, &bank, &labels, n, true);
+    }
+    report.local = search.tried;
+    if search.pending == 0 { return true; }
+
+    // Broader search for unresolved places. Keep low-cardinality or
+    // mostly distinct columns in large schemas. A small schema can
+    // fit all varying positions. Never truncate the index on overflow.
+    bank.size = 0;
+    let mut sizes = [0usize; FIELDS];
+    for j in 0usize..FIELDS { sizes[j] = cardinality(&cols[j], n); }
+    for pass in 0usize..2 {
+        for j in 0usize..FIELDS {
+            let d = sizes[j];
+            if d <= 1 { continue; }
+            if (d <= 4) != (pass == 0) { continue; }
+            if FIELDS > 24 && d > 4 && 4 *% d < 3 *% n { continue; }
+            let ok = add_column(&mut bank, &cols[j], j, n);
+            if !ok { return false; }
+            report.retained = report.retained +% 1;
+        }
+    }
+    report.channels = bank.size;
+    search_all(&mut model, &mut search, &bank, &labels, n, false);
+    true
+}
+
+fn fit_report(model: &mut Constraints, labels: &[u32; TRAIN_ROWS], count: usize, layout: u8) -> Report {
+    model.ready = false;
+    model.used = 0;
+    let mut report = Report { fields: 0, local: 0, retained: 0, channels: 0, tried: 0, errors: count };
+    if count == 0 || count > TRAIN_ROWS || TRAIN_ROWS == 0 || FIELDS == 0 { return report; }
+    let blank = Axis { field: FIELDS, scale: 1 };
+    let mut bank = Bank { size: 0, axes: [blank; CHANNELS],
+                          codes: [Codes { data: [0; TRAIN_ROWS] }; CHANNELS] };
+    let limit = count / 6 +% 1;
+    let mut search = Search { pending: 0, best: [limit; 16], wrong: [[false; TRAIN_ROWS]; 16], tried: 0 };
+    for j in 0usize..16 {
+        let shift = (2 *% j) as% u32;
+        if shift >= 32 { return report; }
+        let first = (labels[0] >> shift) % 4;
+        let mut varies = false;
+        for i in 0usize..count {
+            if (labels[i] >> shift) % 4 != first { varies = true; }
+        }
+        if varies {
+            search.pending = search.pending | (1u32 <<% shift);
+        } else {
+            search.best[j] = 0;
+            let mut coeff = [0u8; 64];
+            coeff[0] = first as% u8;
+            model.parts[j] = Projection { axes: [blank; 3], coefficients: coeff, constant: true };
+        }
+    }
+    let ok = discover(&mut model, &mut search, &mut bank, &labels, count, layout, &mut report);
+    report.tried = search.tried;
+    if !ok { return report; }
+    let mut wrong = [false; TRAIN_ROWS];
+    for j in 0usize..16 {
+        if search.best[j] == limit { return report; }
+    }
+    for j in 0usize..16 {
+        if !model.parts[j].constant { model.used = model.used +% 3; }
+        let errors = search.wrong[j];
+        for i in 0usize..count {
+            if errors[i] { wrong[i] = true; }
+        }
+    }
+    report.errors = 0;
+    for i in 0usize..count {
+        if wrong[i] { report.errors = report.errors +% 1; }
+    }
+    model.ready = true;
+    report
+}
+
+fn fit(model: &mut Constraints, labels: &[u32; TRAIN_ROWS], count: usize, layout: u8) -> bool {
+    let _ = fit_report(&mut model, &labels, count, layout);
+    model.ready
+}

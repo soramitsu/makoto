@@ -36,6 +36,7 @@ impl Numeric {
             objective,
             sampling,
             probes,
+            band_prior,
             ..
         } = task
         else {
@@ -102,6 +103,12 @@ impl Numeric {
             return Err("scale expects fn(u16) -> u8".into());
         }
         let inputs = shape.inputs();
+        if config.architecture == Architecture::Radial {
+            if shape.outputs().len() != 1 {
+                return Err("radial requires a single output".into());
+            }
+            makoto_learn::radial::domain(&inputs)?;
+        }
         if config.architecture == Architecture::Conic {
             if shape.outputs().len() != 1 {
                 return Err("conic requires a single output".into());
@@ -112,7 +119,14 @@ impl Numeric {
             labels,
             steps,
             probes,
-        } = data.acquire(p, teacher, &shape, *probes, config.architecture)?;
+        } = data.acquire(
+            p,
+            teacher,
+            &shape,
+            *probes,
+            config.architecture,
+            *band_prior,
+        )?;
         let mut searches = Vec::new();
         for (i, output) in shape.outputs().into_iter().enumerate() {
             let rows: Vec<_> = data
@@ -421,6 +435,9 @@ pub(super) fn parameters(m: &Model) -> Json {
             "readout":coefficients(readout), "divisor":divisor
         }),
         Model::Tree(tree) => json!({"tree":branch(tree)}),
+        Model::Radial(cut) => json!({
+            "center":cut.center,"degree":cut.degree,"thresholds":cut.thresholds,"values":cut.values
+        }),
         Model::Conic(cut) => json!({
             "center":cut.center,"weights":cut.weights,"threshold":cut.threshold,
             "below":cut.below,"above":cut.above
@@ -464,6 +481,7 @@ pub(super) fn mark_columns(model: &Model, used: &mut [bool]) {
     match model {
         Model::Constant(_) => {}
         Model::Tree(tree) => visit(tree, used),
+        Model::Radial(_) => used.fill(true),
         Model::Conic(cut) => {
             let [a, b, c] = cut.weights;
             used[0] |= a != 0 || b != 0;

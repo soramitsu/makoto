@@ -1,0 +1,53 @@
+lemma charge(tag: int, used: int, cap: int, extra: int, external: int, callback: int)
+    requires 0 <= tag && tag != 4 && tag != 5
+    requires used <= cap && 0 <= extra
+    requires tag == 0 ==> extra == 0
+    requires 1 <= tag && tag <= 3 ==> extra <= external && used + external <= cap
+    requires 6 <= tag ==> extra <= callback && used + callback <= cap
+    ensures used + extra <= cap
+{
+    if tag == 0 {} else if tag <= 3 {} else {
+        assert 6 <= tag;
+    }
+}
+
+// The caller already occupies live bytes at the sysent call. An open
+// endpoint has to cover ALL descendants, including possible re-entry.
+pub lemma inside(
+    p: Seq<Op>,
+    b: Seq<usize>,
+    g: Seq<u8>,
+    h: Seq<usize>,
+    link: Seq<usize>,
+    n: int,
+    external: int,
+    callback: int,
+    strict: bool,
+    live: int,
+    capacity_bytes: int,
+    extra: int,
+)
+    requires p.len() == b.len() && p.len() == g.len() && p.len() > 0 && p[0].depth == 0
+    requires forall |j in 0..p.len()| flow::local(p, b, j as int)
+    requires forall |j in 0..p.len()| flow::jump(p, b, j as int)
+    requires forall |j in 0..p.len()| ports::shape(p, g, j as int)
+    requires forall |j in 0..p.len()| ports::site(p, b, g, j as int, external, callback, strict)
+    requires forall |j in 0..p.len()| g[j] != 4 && g[j] != 5 && (!strict || g[j] == 0)
+    requires 1 <= n && n <= h.len() && h.len() == link.len() && h[0] == 0 && link[0] == 0
+    requires forall |k in 0..n| h[k] < p.len()
+    requires forall |k in 1..n| flow::follows(p, h, link, k as int)
+    requires h[n - 1] < p.len()
+    requires 0 <= live && b[0] + live <= capacity_bytes && 0 <= extra
+    requires g[h[n - 1]] == 0 ==> extra == 0
+    requires 1 <= g[h[n - 1]] && g[h[n - 1]] <= 3 ==> extra <= external
+    requires g[h[n - 1]] >= 6 ==> extra <= callback
+    ensures live <= live + frames::used(p, h, n) + extra
+        && live + frames::used(p, h, n) + extra <= capacity_bytes
+    ensures strict ==> extra == 0
+    ensures p[h[n - 1]].kind == 6 && link[n - 1] == 0 ==> live + frames::used(p, h, n) == live
+{
+    ports::endpoint(p, b, g, h, link, n, external, callback, strict);
+    let i = h[n - 1] as int;
+    assert g[i] != 4 && g[i] != 5 && (!strict || g[i] == 0);
+    charge(g[i] as int, frames::used(p, h, n), b[0] as int, extra, external, callback);
+}

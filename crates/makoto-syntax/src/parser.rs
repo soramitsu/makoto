@@ -586,6 +586,18 @@ impl<'s> Parser<'s> {
             T::Kw(K::Struct) => ItemKind::Struct(self.struct_item()?),
             T::Kw(K::Enum) => ItemKind::Enum(self.enum_item()?),
             T::Kw(K::Type) => ItemKind::TypeAlias(self.type_alias_item()?),
+            T::Kw(K::Const) if self.is_kw_at(1, K::Fn) => {
+                let token = self.bump();
+                let mut f = self.fn_item(None)?;
+                if !attrs.is_empty() || f.body.is_none() || !f.clauses.is_empty() || f.self_param.is_some()
+                    || f.generics.is_some() || f.params.iter().any(|p| p.ghost.is_some())
+                {
+                    self.report(codes::MODIFIER_NOT_ALLOWED, token,
+                        "a const fn needs a body and plain parameters without attributes, generics, effects or contracts");
+                }
+                f.constant = Some(token);
+                ItemKind::Fn(f)
+            }
             T::Kw(K::Const) => ItemKind::Const(self.const_item()?),
             T::Kw(k @ (K::Example | K::Use | K::Mod)) => {
                 if let Some(a) = attrs.first() {
@@ -814,7 +826,7 @@ impl<'s> Parser<'s> {
                 "a function without a body is a contract declaration, which belongs in the \
                  module's .spec.mkt file",
             ),
-            (ItemKind::Fn(f), FileRole::Spec) if f.body.is_some() => self.report(
+            (ItemKind::Fn(f), FileRole::Spec) if f.body.is_some() && f.constant.is_none() => self.report(
                 codes::FN_BODY_ROLE,
                 head,
                 "a .spec.mkt file declares contracts only; the function body belongs in the \
@@ -1120,7 +1132,7 @@ impl<'s> Parser<'s> {
         let rest = self.fn_rest();
         self.receiver = saved;
         let (ret, clauses, body) = rest?;
-        Ok(FnItem { partial, name, generics, self_param, params, ret, clauses, body })
+        Ok(FnItem { constant: None, partial, name, generics, self_param, params, ret, clauses, body })
     }
 
     /// `( '->' Type )? FnClause* ( Block | ';' )`.
@@ -1713,24 +1725,31 @@ impl<'s> Parser<'s> {
         Ok(ExampleItem { callee, args, outcome })
     }
 
-    /// `Use ::= 'use' ( 'std' '::' )? Ident '::' Ident ';'`.
+    /// `Use ::= 'use' ( 'std' '::' )? Ident '::' UseNames ';'`.
     fn use_item(&mut self) -> PResult<UseItem> {
         self.expect_kw(K::Use)?;
-        let module = self.ident("a module name")?;
-        if !self.is_punct(P::ColonColon) {
-            return Err(self.unexpected("`::`; `use` imports one item: `use module::item;`"));
+        let mut module = self.ident("a module name")?;
+        self.expect_punct(P::ColonColon)?;
+        if module.name == "std" && matches!(self.kind(), T::Ident(_)) && self.is_punct_at(1, P::ColonColon) {
+            let sub = self.ident("a standard library module name")?;
+            module = Ident { name: format!("std::{}", sub.name), span: module.span.to(sub.span) };
+            self.bump();
         }
-        self.bump();
-        if !matches!(self.kind(), T::Ident(_)) {
-            return Err(self.unexpected("an item name; `use` imports one item: `use module::item;`"));
-        }
-        let name = self.ident("an item name")?;
-        let (module, name) = self.qualified_item(module, name)?;
+        let names = if let Some(open) = self.eat_punct(P::LBrace) {
+            let mut names = vec![self.ident("an item name in the import group")?];
+            while self.eat_punct(P::Comma).is_some() && !self.is_punct(P::RBrace) {
+                names.push(self.ident("an item name in the import group")?);
+            }
+            let span = open.to(self.expect_punct(P::RBrace)?);
+            UseNames::Group { names, span }
+        } else {
+            UseNames::One(self.ident("an item name or `{...}`")?)
+        };
         if self.is_punct(P::ColonColon) {
             return Err(self.unsupported(Unsupported::NestedModules, self.span()));
         }
         self.expect_punct(P::Semi)?;
-        Ok(UseItem { module, name })
+        Ok(UseItem { module, names })
     }
 
     /// The only three-part spelling in 0.2 qualifies a module of the toolchain

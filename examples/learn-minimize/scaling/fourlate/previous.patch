@@ -1,0 +1,139 @@
+--- a/minimize.rs
++++ b/minimize.rs
+@@ -477,9 +477,7 @@
+         let capacity = budget.min(INITIAL_CAPACITY);
+         Self {
+             keys: Vec::with_capacity(capacity),
+-            // A quarter-full initial table shortens collision chains on
+-            // small budgets. Growth still starts at half load.
+-            heads: vec![Self::END; (capacity * 4).max(2).next_power_of_two()],
++            heads: vec![Self::END; (capacity * 2).max(2).next_power_of_two()],
+             previous: Vec::with_capacity(capacity),
+         }
+     }
+--- a/minimize/block.rs
++++ b/minimize/block.rs
+@@ -744,11 +744,6 @@
+         radius: 0.035,
+         stride: 0.12,
+         period: Self::PROBES,
+-    };
+-    const HALF_CYCLE: Directions = Directions::Balanced {
+-        radius: 0.035,
+-        stride: 0.125,
+-        period: Self::WINDOW / 2,
+     };
+     const LONG_CYCLE: Directions = Directions::Balanced {
+         radius: 0.035,
+@@ -1371,7 +1366,8 @@
+     }
+ 
+     // Revisit a sparse start after four batches, once any preview
+-    // has been spent. The third fit lost to its own probes.
++    // has been spent. The second probe winner must have deteriorated
++    // and the third fit must have lost to its own probes.
+     fn regroup_sparse(&mut self, log: &[Observation], best: usize) -> Option<Directions> {
+         let n = Self::PROBES;
+         let low = |rows: &[Observation]| rows.iter().map(|p| p.value).min().unwrap();
+@@ -1387,24 +1383,7 @@
+         let third = second + n + usize::from(self.blend_after.is_none());
+         let b = low(&log[second - n..second]);
+         let c = low(&log[third - n..third]);
+-        let fit = log[third].value;
+-        if fit <= c {
+-            return None;
+-        }
+-        if b <= a {
+-            // After two deferred centers the probe winners can keep
+-            // improving while the measured fits slip backwards. Split
+-            // the distance to the still-unbeaten local winner.
+-            if self.blend_after.is_some()
+-                && provisional
+-                && best < self.start
+-                && b < a
+-                && fit < b
+-                && log.last()?.value > fit
+-            {
+-                self.center = Self::between(log.last()?, &log[best]);
+-                return Some(Self::REGROUP);
+-            }
++        if b <= a || log[third].value <= c {
+             return None;
+         }
+         if self.blend_after.is_some() {
+@@ -1434,12 +1413,7 @@
+     // Review a provisional first center only when the second and third
+     // centers were measured. Later reviews also check recent fits.
+     fn regroup_preview(&self, log: &[Observation], best: usize, half: usize) -> Option<Directions> {
+-        let eighth = self.batch == Self::PROBES / 2;
+-        if !eighth
+-            && self.batch != 2 * Self::PREVIEW_BATCH
+-            && self.batch != half
+-            && self.batch != half + 4
+-        {
++        if self.batch != 2 * Self::PREVIEW_BATCH && self.batch != half && self.batch != half + 4 {
+             return None;
+         }
+         let best_cost = |rows: &[Observation]| rows.iter().map(|p| p.value).min().unwrap();
+@@ -1470,21 +1444,6 @@
+ 
+         let below = |batch: &[Observation]| batch.iter().filter(|p| p.value < midpoint).count();
+         let wins = below(first);
+-        if eighth {
+-            // The second fit beat its probes but fell short of the
+-            // incumbent. The third set a record despite fewer useful
+-            // probes and a weaker probe winner. Wait for a new record
+-            // on a full fit before keeping it and changing directions.
+-            return (log.len() == self.start + self.batch * (Self::PROBES + 1)
+-                && best + 1 == log.len()
+-                && wins < Self::PROBES / 4
+-                && below(third) < below(second)
+-                && b < a.min(c)
+-                && u < b
+-                && u > prior
+-                && v < prior)
+-                .then_some(Self::HALF_CYCLE);
+-        }
+         if u >= midpoint || v >= midpoint || wins >= Self::PROBES / 2 {
+             return None;
+         }
+@@ -1772,36 +1731,10 @@
+                     .map(|b| b[Self::PROBES].value)
+                     .is_sorted_by(|x, y| x > y)
+             {
+-                return Some(Self::HALF_CYCLE);
+-            }
+-        }
+-        // A large gain before the switch can hide progress in the
+-        // probes. Look for three improving probe winners, crossing
+-        // halfway back to the incumbent on the third. If all three
+-        // fits lost to their probes but both latest fits won, keep
+-        // the latest center and start a fresh cycle of directions.
+-        if self.batch == 2 * WINDOW
+-            && best < self.start
+-            && log.len() == self.start + self.batch * ROWS
+-        {
+-            let batches = &log[self.start..];
+-            let n = Self::PROBES;
+-            let low = |batch: &[Observation]| batch[..n].iter().map(|p| p.value).min().unwrap();
+-            let halfway = log[0].value.midpoint(log[best].value);
+-            let mut groups = batches.chunks_exact(ROWS);
+-            let a = groups.next()?;
+-            let b = groups.next()?;
+-            let c = groups.next()?;
+-            if low(c) < halfway
+-                && low(b) > halfway
+-                && low(a) > low(b)
+-                && [a, b, c].iter().all(|rows| low(rows) < rows[n].value)
+-                && groups.rev().take(2).all(|rows| rows[n].value < low(rows))
+-            {
+                 return Some(Directions::Balanced {
+-                    radius: 0.04,
+-                    stride: 0.14,
+-                    period: Self::WINDOW,
++                    radius: 0.035,
++                    stride: 0.125,
++                    period: Self::WINDOW / 2,
+                 });
+             }
+         }

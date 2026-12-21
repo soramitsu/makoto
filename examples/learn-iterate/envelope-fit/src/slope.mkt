@@ -1,0 +1,314 @@
+fn difference(a: i32, b: i32) -> i64
+    ensures result == dist(a as int, b as int) && 0 <= result && result <= 4294967295
+{
+    if a < b { b as i64 - a as i64 } else { a as i64 - b as i64 }
+}
+fn adjacent(a: Sample, b: Sample, i: usize) -> Rate
+    requires a.x < b.x
+    ensures safe(result) && ratio(a, b, result) && result.at == i
+    ensures link(a, b, result.rise as int, result.run as int)
+{
+    let rise = difference(b.y, a.y);
+    proof {
+        symmetric(a.y as int, b.y as int);
+    }
+    Rate { rise: rise, run: b.x as i64 - a.x as i64, at: i }
+}
+fn larger(s: Rate, t: Rate) -> bool
+    requires safe(s) && safe(t)
+    ensures result == (s.rise * t.run > t.rise * s.run)
+{
+    proof {
+        product(s.rise as int, t.run as int);
+        product(t.rise as int, s.run as int);
+    }
+    s.rise as i128 * (t.run as i128) > t.rise as i128 * (s.run as i128)
+}
+pub fn infer(r: &[Sample]) -> Option<Rate> {
+    if r.len() < 2 {
+        return None;
+    }
+    if r[0].x >= r[1].x {
+        proof {
+            bad(r@, 1);
+        }
+        return None;
+    }
+    let mut s = adjacent(r[0], r[1], 1);
+    let mut i = 2usize;
+    while i < r.len()
+        invariant 2 <= i && i <= r.len()
+        invariant safe(s) && s.at > 0 && s.at < i
+        invariant ratio(r[s.at - 1], r[s.at], s)
+        invariant forall |j in 1..i| link(r[j - 1], r[j], s.rise as int, s.run as int)
+        decreases r.len() - i
+    {
+        let a = r[i - 1];
+        let b = r[i];
+        if a.x >= b.x {
+            proof {
+                bad(r@, i as int);
+            }
+            return None;
+        }
+        let t = adjacent(a, b, i);
+        if larger(t, s) {
+            proof {
+                upgrade(r@, s, t, i as int);
+            }
+            s = t;
+        } else {
+            proof {
+                symmetric(a.y as int, b.y as int);
+                assert link(a, b, s.rise as int, s.run as int);
+            }
+        }
+        proof {
+            assert forall |j in 1..i + 1| link(r[j - 1], r[j], s.rise as int, s.run as int) by {
+                if j < i {
+                    assert link(r[j - 1], r[j], s.rise as int, s.run as int);
+                } else {
+                    assert j == i;
+                }
+            };
+        }
+        i = i + 1;
+    }
+    Some(s)
+}
+
+fn cone(a: Sample, s: Rate, x: i32) -> Cone
+    requires safe(s)
+    ensures valid(result, a, s, x as int)
+{
+    let d = difference(a.x, x);
+    proof {
+        product(a.y as int, s.run as int);
+        product(s.rise as int, d as int);
+        nonnegative(s.rise as int, d as int);
+        replace(d as int, dist(a.x as int, x as int), s.rise as int);
+    }
+    let base = a.y as i128 * (s.run as i128);
+    let span = s.rise as i128 * (d as i128);
+    let answer = Cone { lo: base - span, hi: base + span };
+    proof {
+        assert -18446744073709551616 <= base && base <= 18446744073709551616;
+        assert 0 <= span && span <= 18446744073709551616;
+        assert limits(answer);
+        assert base == a.y * s.run;
+        assert span == s.rise * dist(a.x as int, x as int);
+        assert 2 * answer.lo == lower(a, s, x as int);
+        assert 2 * answer.hi == upper(a, s, x as int);
+    }
+    answer
+}
+fn intersect(r: &[Sample], s: Rate, x: i32, a: usize, b: usize) -> Window
+    requires inferred(r, s) && around(r, a as int, b as int, x as int)
+    ensures tight(r, s, x as int, result)
+{
+    let h = cone(r[a], s, x);
+    let k = cone(r[b], s, x);
+    proof {
+        common(r@, s, a as int, b as int, x as int);
+        assert h.lo <= k.hi && k.lo <= h.hi;
+    }
+    let lo = if h.lo >= k.lo { h.lo } else { k.lo };
+    let hi = if h.hi <= k.hi { h.hi } else { k.hi };
+    let i = if h.lo >= k.lo { a } else { b };
+    let j = if h.hi <= k.hi { a } else { b };
+    let w = Window {
+        lo: lo * 2,
+        hi: hi * 2,
+        center: lo + hi,
+        radius: hi - lo,
+        den: 2 * s.run,
+        lo_at: i,
+        hi_at: j,
+    };
+    proof {
+        assert lower(r[i], s, x as int) == w.lo;
+        assert upper(r[j], s, x as int) == w.hi;
+        neighbors(r@, s, a as int, b as int, x as int, w);
+    }
+    w
+}
+
+fn locate(r: &[Sample], x: i32, fast: bool) -> usize
+    ensures result <= r.len()
+    ensures result > 0 ==> r[result - 1].x < x
+    ensures result < r.len() ==> x <= r[result].x
+{
+    let mut lo = 0usize;
+    let mut hi = r.len();
+    while lo < hi
+        invariant lo <= hi && hi <= r.len()
+        invariant lo > 0 ==> r[lo - 1].x < x
+        invariant hi < r.len() ==> x <= r[hi].x
+        decreases hi - lo
+    {
+        let m = if fast { lo + (hi - lo) / 2 } else { lo };
+        if r[m].x < x {
+            lo = m + 1;
+        } else {
+            hi = m;
+        }
+    }
+    lo
+}
+pub fn predict(r: &[Sample], s: Rate, x: i32, fast: bool) -> Window {
+    let i = locate(&r, x, fast);
+    if i == 0 {
+        return intersect(&r, s, x, 0, 0);
+    }
+    if i == r.len() {
+        return intersect(&r, s, x, i - 1, i - 1);
+    }
+    intersect(&r, s, x, i - 1, i)
+}
+
+#[test]
+fn too_short() {
+    let r = [Sample { x: 0, y: 0 }];
+    let v = match infer(&r) {
+        Some(s) => false,
+        None => true,
+    };
+    assert v;
+}
+
+#[test]
+fn at_observation() {
+    let r = [Sample { x: -2, y: 1 }, Sample { x: 0, y: -2 }];
+    proof {
+        assert forall |j in 1..r.len()| r[j - 1].x < r[j].x by {
+            assert j == 1;
+        };
+        assert ordered(r);
+    }
+    let s = match infer(&r) {
+        Some(t) => t,
+        None => {
+            assert false;
+            return;
+        },
+    };
+    assert s.at == 1;
+    proof {
+        assert ratio(r[0], r[1], s);
+    }
+    assert s.rise == 3;
+    assert s.run == 2;
+    let w = predict(&r, s, -2, true);
+    proof {
+        interpolates(r@, s, 0, w);
+    }
+    assert w.radius == 0 && w.den == 4 && w.center == 4;
+}
+
+fn equals(w: Window, lo: i128, hi: i128, center: i128, radius: i128, den: i64) -> bool {
+    w.lo == lo && w.hi == hi && w.center == center && w.radius == radius && w.den == den
+}
+
+fn irregular(fast: bool) -> bool {
+    let r = [
+        Sample { x: -4, y: 3 },
+        Sample { x: -2, y: 0 },
+        Sample { x: 1, y: 1 },
+        Sample { x: 5, y: -1 },
+        Sample { x: 9, y: 2 },
+    ];
+    let s = match infer(&r) {
+        Some(v) => v,
+        None => {
+            return false;
+        },
+    };
+    let w = predict(&r, s, 3, fast);
+    s.rise == 3
+        && s.run == 2
+        && s.at == 1
+        && w.lo_at == 2
+        && w.hi_at == 3
+        && equals(w, -8, 8, 0, 8, 4)
+        && equals(predict(&r, s, -3, fast), 6, 6, 6, 0, 4)
+        && equals(predict(&r, s, 0, fast), -2, 10, 4, 6, 4)
+        && equals(predict(&r, s, -5, fast), 6, 18, 12, 6, 4)
+        && equals(predict(&r, s, 11, fast), -4, 20, 8, 12, 4)
+}
+example irregular(true) admits true;
+example irregular(false) admits true;
+
+// The steepest sample interval is in the interior.
+fn thirds(fast: bool) -> bool {
+    let r = [
+        Sample { x: -5, y: 0 },
+        Sample { x: -4, y: 1 },
+        Sample { x: -1, y: 6 },
+        Sample { x: 5, y: 3 },
+    ];
+    let s = match infer(&r) {
+        Some(v) => v,
+        None => {
+            return false;
+        },
+    };
+    s.rise == 5
+        && s.run == 3
+        && s.at == 2
+        && equals(predict(&r, s, 1, fast), 16, 56, 36, 20, 6)
+        && equals(predict(&r, s, 2, fast), 6, 48, 27, 21, 6)
+        && equals(predict(&r, s, 3, fast), -2, 38, 18, 20, 6)
+}
+example thirds(true) admits true;
+example thirds(false) admits true;
+fn flat(fast: bool) -> bool {
+    let r = [Sample { x: -6, y: -3 }, Sample { x: 0, y: -3 }, Sample { x: 2, y: -3 }];
+    let s = match infer(&r) {
+        Some(v) => v,
+        None => {
+            return false;
+        },
+    };
+    s.rise == 0
+        && s.run == 6
+        && s.at == 1
+        && equals(predict(&r, s, 2147483647, fast), -36, -36, -36, 0, 12)
+}
+example flat(true) admits true;
+example flat(false) admits true;
+fn limits_test(fast: bool) -> bool {
+    let r = [Sample { x: -2147483648, y: 2147483647 }, Sample { x: 2147483647, y: -2147483648 }];
+    let s = match infer(&r) {
+        Some(v) => v,
+        None => {
+            return false;
+        },
+    };
+    let a = [Sample { x: -2147483648, y: -2147483648 }, Sample { x: -2147483647, y: 2147483647 }];
+    let t = match infer(&a) {
+        Some(v) => v,
+        None => {
+            return false;
+        },
+    };
+    let w = predict(&a, t, 2147483647, fast);
+    s.rise == 4294967295
+        && s.run == 4294967295
+        && equals(predict(&r, s, 0, fast), -8589934590, -8589934590, -8589934590, 0, 8589934590)
+        && w.center == 4294967294
+        && w.radius == 36893488121649299460
+        && w.den == 2
+}
+example limits_test(false) admits true;
+example limits_test(true) admits true;
+
+fn rejected(r: &[Sample]) -> bool {
+    match infer(&r) {
+        Some(_) => false,
+        None => true,
+    }
+}
+example rejected([]) admits true;
+example rejected([Sample { x: 1, y: 2 }, Sample { x: 1, y: 2 }]) admits true;
+example rejected([Sample { x: 1, y: 2 }, Sample { x: 1, y: 4 }]) admits true;
+example rejected([Sample { x: 1, y: 2 }, Sample { x: 3, y: 2 }, Sample { x: 2, y: 1 }]) admits true;

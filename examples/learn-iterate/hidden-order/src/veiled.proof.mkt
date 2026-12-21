@@ -1,0 +1,440 @@
+lemma get(first: Seq<usize>, z: Seq<usize>, k: int)
+    requires 0 <= k && k < first.len() && 0 <= first[k] && first[k] < z.len()
+    ensures rep(first, z, k) == z[first[k]]
+{}
+
+lemma seen(log: Seq<u64>, other: Seq<u64>, z: Seq<usize>, m: int, i: int)
+    requires explains(log, other, z, m) && 0 <= i && i < log.len()
+    ensures recorded(log, other, z, m, i)
+{
+    assert recorded(log, other, z, m, i);
+}
+
+lemma build(
+    log: Seq<u64>,
+    emit: Seq<u64>,
+    first: Seq<usize>,
+    state: Seq<usize>,
+    d: int,
+    other: Seq<u64>,
+    z: Seq<usize>,
+    m: int,
+    a: int,
+)
+    requires learned(log, emit, first, state, d) && explains(log, other, z, m)
+    requires 0 <= a && a <= d
+    ensures injection(emit, first, other, z, a, m)
+    decreases a
+{
+    if a > 0 {
+        build(log, emit, first, state, d, other, z, m, a - 1);
+        let j = a - 1;
+        assert named(log, emit, first, j);
+        let i = first[j] as int;
+        assert 0 <= i && i < log.len();
+        seen(log, other, z, m, i);
+        assert z[i] < m && 0 <= z[i] && other[z[i]] == log[i];
+        assert assigned(emit, first, other, z, m, j);
+    }
+}
+
+lemma apart(
+    emit: Seq<u64>,
+    first: Seq<usize>,
+    other: Seq<u64>,
+    z: Seq<usize>,
+    d: int,
+    m: int,
+    i: int,
+    j: int,
+)
+    requires injection(emit, first, other, z, d, m) && 0 <= i && i < j && j < d
+    ensures emit[i] < emit[j] && rep(first, z, i) != rep(first, z, j)
+    decreases j - i
+{
+    assert assigned(emit, first, other, z, m, i);
+    assert assigned(emit, first, other, z, m, j);
+    if i + 1 < j {
+        apart(emit, first, other, z, d, m, i, j - 1);
+    }
+    assert emit[i] < emit[j];
+    get(first, z, i);
+    get(first, z, j);
+    assert other[z[first[i]]] != other[z[first[j]]];
+}
+
+lemma same_count(first: Seq<usize>, z: Seq<usize>, a: int, b: int)
+    requires a > 0 && rep(first, z, a - 1) != b
+    requires count(first, z, a - 1, b + 1) == count(first, z, a - 1, b)
+    ensures count(first, z, a, b + 1) == count(first, z, a, b)
+{
+    if rep(first, z, a - 1) < b {
+        assert rep(first, z, a - 1) < b + 1;
+    } else {
+        assert rep(first, z, a - 1) >= b + 1;
+    }
+}
+
+// If rank j owns state b, earlier ranks cannot use that state.
+lemma alone(
+    emit: Seq<u64>,
+    first: Seq<usize>,
+    other: Seq<u64>,
+    z: Seq<usize>,
+    d: int,
+    m: int,
+    j: int,
+    b: int,
+    a: int,
+)
+    requires injection(emit, first, other, z, d, m)
+    requires 0 <= a && a <= j && j < d && rep(first, z, j) == b
+    ensures count(first, z, a, b + 1) == count(first, z, a, b)
+    decreases a
+{
+    if a > 0 {
+        alone(emit, first, other, z, d, m, j, b, a - 1);
+        apart(emit, first, other, z, d, m, a - 1, j);
+        same_count(first, z, a, b);
+    }
+}
+
+// As b advances one state at a time the count increases by at most one.
+lemma one(
+    emit: Seq<u64>,
+    first: Seq<usize>,
+    other: Seq<u64>,
+    z: Seq<usize>,
+    d: int,
+    m: int,
+    a: int,
+    b: int,
+)
+    requires injection(emit, first, other, z, d, m) && 0 <= a && a <= d
+    ensures count(first, z, a, b + 1) <= count(first, z, a, b) + 1
+    decreases a
+{
+    if a > 0 {
+        if rep(first, z, a - 1) == b {
+            alone(emit, first, other, z, d, m, a - 1, b, a - 1);
+        } else {
+            one(emit, first, other, z, d, m, a - 1, b);
+        }
+    }
+}
+
+lemma bound(
+    emit: Seq<u64>,
+    first: Seq<usize>,
+    other: Seq<u64>,
+    z: Seq<usize>,
+    d: int,
+    m: int,
+    l: int,
+    h: int,
+)
+    requires injection(emit, first, other, z, d, m) && 0 <= l && l <= h
+    ensures count(first, z, d, h) <= count(first, z, d, l) + h - l
+    decreases h - l
+{
+    if l < h {
+        bound(emit, first, other, z, d, m, l, h - 1);
+        one(emit, first, other, z, d, m, d, h - 1);
+    }
+}
+
+lemma endpoints(
+    emit: Seq<u64>,
+    first: Seq<usize>,
+    other: Seq<u64>,
+    z: Seq<usize>,
+    d: int,
+    m: int,
+    a: int,
+)
+    requires injection(emit, first, other, z, d, m) && 0 <= a && a <= d
+    ensures count(first, z, a, 0) == 0 && count(first, z, a, m) == a
+    decreases a
+{
+    if a > 0 {
+        endpoints(emit, first, other, z, d, m, a - 1);
+        assert assigned(emit, first, other, z, m, a - 1);
+        get(first, z, a - 1);
+    }
+}
+
+// A competing machine may have arbitrary hidden states, transitions,
+// emissions and positive gaps. Only its emissions are needed here.
+pub lemma minimum(
+    log: Seq<u64>,
+    emit: Seq<u64>,
+    first: Seq<usize>,
+    state: Seq<usize>,
+    d: int,
+    other: Seq<u64>,
+    z: Seq<usize>,
+    m: int,
+)
+    requires learned(log, emit, first, state, d) && explains(log, other, z, m)
+    ensures d <= m
+{
+    build(log, emit, first, state, d, other, z, m, d);
+    endpoints(emit, first, other, z, d, m, d);
+    bound(emit, first, other, z, d, m, 0, m);
+}
+// A second state carrying rank r's label is absent from every prefix
+// of the representative injection.
+lemma spare(
+    emit: Seq<u64>,
+    first: Seq<usize>,
+    other: Seq<u64>,
+    z: Seq<usize>,
+    d: int,
+    m: int,
+    r: int,
+    b: int,
+    a: int,
+)
+    requires injection(emit, first, other, z, d, m)
+    requires 0 <= a && a <= d && 0 <= r && r < d && r < emit.len()
+    requires 0 <= b && b < m && m <= other.len() && other[b] == emit[r] && b != rep(first, z, r)
+    ensures count(first, z, a, b + 1) == count(first, z, a, b)
+    decreases a
+{
+    if a > 0 {
+        spare(emit, first, other, z, d, m, r, b, a - 1);
+        let j = a - 1;
+        if j < r {
+            apart(emit, first, other, z, d, m, j, r);
+        }
+        if r < j {
+            apart(emit, first, other, z, d, m, r, j);
+        }
+        assert assigned(emit, first, other, z, m, j);
+        get(first, z, j);
+        assert rep(first, z, j) != b;
+        same_count(first, z, a, b);
+    }
+}
+
+lemma filled(emit: Seq<u64>, first: Seq<usize>, other: Seq<u64>, z: Seq<usize>, d: int, b: int)
+    requires injection(emit, first, other, z, d, d) && 0 <= b && b < d
+    ensures count(first, z, d, b + 1) > count(first, z, d, b)
+{
+    endpoints(emit, first, other, z, d, d, d);
+    bound(emit, first, other, z, d, d, 0, b);
+    bound(emit, first, other, z, d, d, b + 1, d);
+}
+
+lemma canonical(
+    log: Seq<u64>,
+    emit: Seq<u64>,
+    first: Seq<usize>,
+    state: Seq<usize>,
+    d: int,
+    other: Seq<u64>,
+    z: Seq<usize>,
+    i: int,
+)
+    requires learned(log, emit, first, state, d) && explains(log, other, z, d)
+    requires 0 <= i && i < log.len()
+    ensures z[i] == rep(first, z, state[i] as int)
+{
+    build(log, emit, first, state, d, other, z, d, d);
+    seen(log, emit, state, d, i);
+    seen(log, other, z, d, i);
+    let r = state[i] as int;
+    let b = z[i] as int;
+    if b != rep(first, z, r) {
+        filled(emit, first, other, z, d, b);
+        spare(emit, first, other, z, d, d, r, b, d);
+    }
+}
+
+// Equality of readings characterizes equality of hidden states in
+// every minimum-size realization, even with a different state numbering.
+pub lemma identity(
+    log: Seq<u64>,
+    emit: Seq<u64>,
+    first: Seq<usize>,
+    state: Seq<usize>,
+    d: int,
+    other: Seq<u64>,
+    z: Seq<usize>,
+    i: int,
+    j: int,
+)
+    requires learned(log, emit, first, state, d) && explains(log, other, z, d)
+    requires 0 <= i && i < log.len() && 0 <= j && j < log.len()
+    ensures (log[i] == log[j]) == (z[i] == z[j])
+{
+    seen(log, other, z, d, i);
+    seen(log, other, z, d, j);
+    if log[i] == log[j] {
+        canonical(log, emit, first, state, d, other, z, i);
+        canonical(log, emit, first, state, d, other, z, j);
+        build(log, emit, first, state, d, other, z, d, d);
+        seen(log, emit, state, d, i);
+        seen(log, emit, state, d, j);
+        let r = state[i] as int;
+        let s = state[j] as int;
+        if r < s {
+            apart(emit, first, other, z, d, d, r, s);
+        }
+        if s < r {
+            apart(emit, first, other, z, d, d, s, r);
+        }
+        assert r == s;
+    }
+}
+lemma straight(d: int, x: int, t: int)
+    requires 0 <= x && t >= 0 && x + t < d
+    ensures walk(d, x, t) == x + t
+    decreases t
+{
+    if t > 0 {
+        straight(d, x, t - 1);
+        assert walk(d, x, t) == step(d, x + t - 1);
+    }
+}
+
+lemma around(d: int, x: int, y: int)
+    requires 0 <= x && x < d && 0 <= y && y < d
+    ensures walk(d, x, d - x + y) == y
+    decreases y
+{
+    if y == 0 {
+        straight(d, x, d - x - 1);
+        assert walk(d, x, d - x) == step(d, d - 1);
+    } else {
+        around(d, x, y - 1);
+        assert walk(d, x, d - x + y) == step(d, y - 1);
+    }
+}
+
+// Any emission-covering assignment can be replayed on this ring.
+// Choose these positive gaps between consecutive assigned states.
+pub lemma ring(d: int, x: int, y: int)
+    requires 0 <= x && x < d && 0 <= y && y < d
+    ensures 0 < delay(d, x, y) && delay(d, x, y) <= d
+    ensures walk(d, x, delay(d, x, y)) == y
+{
+    if x < y {
+        straight(d, x, y - x);
+    } else {
+        around(d, x, y);
+    }
+}
+
+pub lemma replay(log: Seq<u64>, emit: Seq<u64>, state: Seq<usize>, d: int, i: int, j: int)
+    requires explains(log, emit, state, d) && 0 <= i && i < j && j < log.len()
+    ensures emit[state[i]] == log[i] && emit[state[j]] == log[j]
+    ensures 0 < delay(d, state[i] as int, state[j] as int)
+    ensures walk(d, state[i] as int, delay(d, state[i] as int, state[j] as int)) == state[j]
+{
+    seen(log, emit, state, d, i);
+    seen(log, emit, state, d, j);
+    ring(d, state[i] as int, state[j] as int);
+}
+
+pub lemma cost(
+    log: Seq<u64>,
+    emit: Seq<u64>,
+    first: Seq<usize>,
+    state: Seq<usize>,
+    d: int,
+    other: Seq<u64>,
+    z: Seq<usize>,
+    m: int,
+    i: int,
+    j: int,
+)
+    requires learned(log, emit, first, state, d) && explains(log, other, z, m)
+    requires 0 <= i && i < log.len() && 0 <= j && j < log.len() && z[i] != z[j]
+    ensures m >= d && (log[i] == log[j] ==> m >= d + 1)
+{
+    minimum(log, emit, first, state, d, other, z, m);
+    if m == d {
+        identity(log, emit, first, state, d, other, z, i, j);
+    }
+}
+
+pub lemma split(log: Seq<u64>, emit: Seq<u64>, state: Seq<usize>, d: int, p: int, i: int)
+    requires explains(log, emit, state, d) && 0 <= p && p < log.len() && 0 <= i && i < log.len()
+    ensures 0 <= clone_at(state, d, p, i) && clone_at(state, d, p, i) < d + 1
+    ensures copied(emit, d, log[p] as int, clone_at(state, d, p, i)) == log[i]
+    ensures (clone_at(state, d, p, i) == d) == (p == i)
+{
+    seen(log, emit, state, d, i);
+    if i != p {
+        assert clone_at(state, d, p, i) == state[i];
+    }
+}
+
+// This is a single deterministic ring with d+1 states. It preserves
+// every reading and separates p from every other occurrence.
+pub lemma split_replay(
+    log: Seq<u64>,
+    emit: Seq<u64>,
+    state: Seq<usize>,
+    d: int,
+    p: int,
+    i: int,
+    j: int,
+)
+    requires explains(log, emit, state, d)
+        && 0 <= p
+        && p < log.len()
+        && 0 <= i
+        && i < j
+        && j < log.len()
+    ensures delay(d + 1, clone_at(state, d, p, i), clone_at(state, d, p, j)) > 0
+    ensures walk(
+        d + 1,
+        clone_at(state, d, p, i),
+        delay(d + 1, clone_at(state, d, p, i), clone_at(state, d, p, j)),
+    )
+        == clone_at(state, d, p, j)
+{
+    split(log, emit, state, d, p, i);
+    split(log, emit, state, d, p, j);
+    ring(d + 1, clone_at(state, d, p, i), clone_at(state, d, p, j));
+}
+// The virtual machine advances along a finite chain and then stays
+// at its last state. All horizons in these proofs are mathematical.
+pub lemma deterministic(n: int, t: int)
+    requires n >= 0 && t >= 0
+    ensures chain(n, 0) == 0
+    ensures chain(n, t + 1) == (if chain(n, t) < n { chain(n, t) + 1 } else { chain(n, t) })
+{}
+
+pub lemma retained(log: Seq<u64>, p: int, h: int, label: int, i: int)
+    requires 0 <= p && p < log.len() && 0 <= i && i < log.len() && h >= 0
+    ensures 0 <= position(p, h, i) && position(p, h, i) < log.len() + h
+    ensures chain(log.len() + h, position(p, h, i)) == position(p, h, i)
+    ensures signal(log, p, h, label, position(p, h, i)) == log[i]
+{
+    if i <= p {
+        assert position(p, h, i) == i;
+        assert signal(log, p, h, label, i) == log[i];
+    } else {
+        assert position(p, h, i) == i + h;
+        assert signal(log, p, h, label, i + h) == log[i];
+    }
+}
+
+// Even identical observations can all be distinct hidden states.
+// The gap immediately following p is h+1, with no upper bound.
+pub lemma ordered(p: int, h: int, i: int, j: int)
+    requires 0 <= p && 0 <= i && i < j && h >= 0
+    ensures position(p, h, i) < position(p, h, j)
+    ensures position(p, h, p + 1) == position(p, h, p) + h + 1
+{}
+
+pub lemma arbitrary(log: Seq<u64>, p: int, h: int, label: int)
+    requires 0 <= p && p < log.len() && h > 0
+    ensures signal(log, p, h, label, chain(log.len() + h, position(p, h, p) + h)) == label
+{
+    assert position(p, h, p) == p;
+    assert chain(log.len() + h, p + h) == p + h;
+}

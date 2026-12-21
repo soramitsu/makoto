@@ -1,0 +1,206 @@
+// The certificate stores the local depth and an upper bound on the
+// stack already live at frame entry, before charging repeated cycles.
+#[derive(Copy)]
+pub struct Row {
+    pub kind: u8,
+    pub arg: usize,
+    pub depth: usize,
+    pub base: usize,
+}
+
+// 0 straight, 1 jump, 2 branch, 3 returning call, 4 push, 5 pop,
+// 6 return, 7 terminal call, 8 external, 9 retained recursive edge.
+pub spec fn delta(x: Row) -> int {
+    if x.kind == 4 { x.arg as int } else if x.kind == 5 { 0 - x.arg as int } else { 0 }
+}
+
+pub spec fn resumes(x: Row) -> bool {
+    x.kind != 1 && x.kind != 6 && x.kind != 7 && x.kind != 9
+}
+
+pub spec fn jumps(x: Row) -> bool {
+    x.kind == 1 || x.kind == 2 || x.kind == 3 || x.kind == 7 || x.kind == 9
+}
+
+pub spec fn credit(x: Row) -> int {
+    x.base + x.depth
+}
+pub spec fn increment(x: Row) -> int {
+    if x.kind == 9 { 1 } else { 0 }
+}
+
+pub spec fn compatible(x: Row, y: Row) -> bool {
+    y.depth <= x.depth + delta(x) && credit(x) + delta(x) <= credit(y) + 496 * increment(x)
+}
+
+// At a completed call's continuation the SP is restored. The other
+// edge enters the callee and accounts for all of its active prefixes.
+pub spec fn edge(p: Seq<Row>, i: int, k: int) -> bool {
+    if i < 0 || i >= p.len() || k < 0 || k >= p.len() {
+        false
+    } else {
+        (resumes(p[i]) && k == i + 1) || (jumps(p[i]) && k == p[i].arg)
+    }
+}
+
+pub spec fn sites(p: Seq<Row>, i: int) -> bool
+    requires 0 <= i && i < p.len()
+{
+    let x = p[i];
+    x.kind <= 9
+        && credit(x) <= 736
+        && 0 <= x.depth + delta(x)
+        && (x.kind != 0 || x.arg <= x.depth)
+        && (x.kind != 6 || x.depth == 0)
+}
+pub spec fn linear(p: Seq<Row>, i: int) -> bool
+    requires 0 <= i && i < p.len()
+{
+    let x = p[i];
+    !resumes(x)
+        || (i + 1 < p.len() && p[i + 1].base == x.base && p[i + 1].depth == x.depth + delta(x))
+}
+pub spec fn cross(p: Seq<Row>, i: int) -> bool
+    requires 0 <= i && i < p.len()
+{
+    let x = p[i];
+    !jumps(x)
+        || (x.arg < p.len()
+            && credit(x) <= credit(p[x.arg]) + 496 * increment(x)
+            && (if x.kind <= 2 { p[x.arg].depth == x.depth } else { p[x.arg].depth == 0 }))
+}
+pub spec fn strictly(p: Seq<Row>, i: int, strict: bool) -> bool
+    requires 0 <= i && i < p.len()
+{
+    !strict || p[i].kind < 8
+}
+pub spec fn follows_at(p: Seq<Row>, h: Seq<usize>, i: int) -> bool
+    requires 1 <= i && i < h.len()
+{
+    edge(p, h[i - 1] as int, h[i] as int)
+}
+pub spec fn sound(p: Seq<Row>, i: int) -> bool
+    requires 0 <= i && i < p.len()
+{
+    sites(p, i) && linear(p, i) && cross(p, i)
+}
+pub fn certify(p: &[Row], strict: bool) -> bool
+    ensures result ==> p.len() > 0 && p[0].base == 0 && p[0].depth == 0
+    ensures result ==> forall |i in 0..p.len()| sites(p, i as int)
+    ensures result ==> forall |i in 0..p.len()| linear(p, i as int)
+    ensures result ==> forall |i in 0..p.len()| cross(p, i as int)
+    ensures result ==> forall |i in 0..p.len()| strictly(p, i as int, strict);
+
+pub spec fn used(p: Seq<Row>, h: Seq<usize>, n: int) -> int
+    decreases n
+{
+    if n <= 0 {
+        0
+    } else if n > h.len() {
+        0
+    } else if h[n - 1] >= p.len() {
+        0
+    } else {
+        used(p, h, n - 1) + delta(p[h[n - 1]])
+    }
+}
+pub spec fn rounds(p: Seq<Row>, h: Seq<usize>, n: int) -> int
+    decreases n
+{
+    if n <= 0 {
+        0
+    } else if n > h.len() {
+        0
+    } else if h[n - 1] >= p.len() {
+        0
+    } else {
+        rounds(p, h, n - 1) + increment(p[h[n - 1]])
+    }
+}
+
+pub fn fits(live: usize, capacity_bytes: usize, limit: usize, external: usize) -> bool
+    ensures result == (live + 736 + 496 * limit + external <= capacity_bytes);
+
+pub fn trace(p: &[Row], h: &[usize], first: usize, last: usize, gain: usize) -> bool
+    ensures result ==> h.len() >= 2 && h[0] == first && h[h.len() - 1] == last
+    ensures result ==> forall |i in 0..h.len()| h[i] < p.len()
+    ensures result ==> forall |i in 1..h.len()| follows_at(p, h, i as int)
+    ensures result ==> used(p, h, h.len() - 1) == gain;
+
+example fits(0, 736, 0, 0) == true;
+example fits(16, 1504, 1, 256) == true;
+example fits(16, 1503, 1, 256) != true;
+example certify([Row { kind: 6, arg: 0, depth: 0, base: 0 }], true) admits true;
+example certify(
+    [Row { kind: 8, arg: 0, depth: 0, base: 0 }, Row { kind: 6, arg: 0, depth: 0, base: 0 }],
+    true,
+) forbids true;
+example trace([Row { kind: 1, arg: 0, depth: 0, base: 0 }], [0, 0], 0, 0, 0) admits true;
+example trace([Row { kind: 6, arg: 0, depth: 0, base: 0 }], [0, 0], 0, 0, 0) forbids true;
+
+// A path, followed by count repetitions of a closed walk. The last
+// row of one segment is the first of the next and is charged just once.
+pub spec fn repeat(p: Seq<Row>, c: Seq<usize>, count: int) -> int
+    decreases count
+{
+    if count <= 0 { 0 } else { repeat(p, c, count - 1) + used(p, c, c.len() - 1) }
+}
+
+// The dynamic trace enters every included callee. The index stored in
+// link points just past the active call. Terminal edges have no resumes.
+pub spec fn dynamic(p: Seq<Row>, h: Seq<usize>, link: Seq<usize>, k: int) -> bool
+    requires 1 <= k && k < h.len() && h.len() == link.len()
+{
+    if h[k - 1] >= p.len() || h[k] >= p.len() {
+        false
+    } else {
+        let x = p[h[k - 1]];
+        let save = link[k - 1] as int;
+        if x.kind == 3 || x.kind == 7 || x.kind == 9 {
+            link[k] == k && h[k] == x.arg
+        } else if x.kind == 6 {
+            1 <= save
+                && save < k
+                && h[save - 1] < p.len()
+                && p[h[save - 1]].kind == 3
+                && h[k] == h[save - 1] + 1
+                && link[k] == link[save - 1]
+        } else {
+            link[k] == save
+                && (((x.kind == 1 || x.kind == 2) && h[k] == x.arg)
+                    || (x.kind != 1 && h[k] == h[k - 1] + 1))
+        }
+    }
+}
+
+example certify(
+    [Row { kind: 4, arg: 496, depth: 0, base: 0 }, Row { kind: 9, arg: 0, depth: 496, base: 0 }],
+    false,
+) admits true;
+example certify(
+    [Row { kind: 4, arg: 496, depth: 0, base: 0 }, Row { kind: 9, arg: 0, depth: 496, base: 0 }],
+    true,
+) forbids true;
+example certify(
+    [Row { kind: 4, arg: 512, depth: 0, base: 0 }, Row { kind: 9, arg: 0, depth: 512, base: 0 }],
+    false,
+) forbids true;
+example trace(
+    [Row { kind: 4, arg: 496, depth: 0, base: 0 }, Row { kind: 9, arg: 0, depth: 496, base: 0 }],
+    [0, 1, 0, 1, 0],
+    0,
+    0,
+    992,
+) admits true;
+
+// Candidate finite row bounds measured from the same entry stack.
+// Every edge of a witness must preserve the claimed upper bound.
+pub spec fn respects(p: Seq<Row>, h: Seq<usize>, level: Seq<int>, k: int) -> bool
+    requires 1 <= k && k < h.len()
+{
+    if h[k - 1] >= p.len() || h[k] >= p.len() || p.len() != level.len() {
+        false
+    } else {
+        edge(p, h[k - 1] as int, h[k] as int) && level[h[k - 1]] + delta(p[h[k - 1]]) <= level[h[k]]
+    }
+}

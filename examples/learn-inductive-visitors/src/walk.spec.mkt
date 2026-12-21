@@ -1,0 +1,63 @@
+/// Children are indices into the arena. An out-of-range index is empty.
+#[derive(Copy)]
+pub struct Node {
+    pub supply: u8,
+    pub demand: u8,
+    pub left: usize,
+    pub right: usize,
+}
+
+pub spec fn add(a: int, b: int) -> int {
+    if a >= 255 { 255 } else if a + b > 255 { 255 } else { a + b }
+}
+
+/// The specification always includes both descendants. Each edge consumes
+/// one level, so no acyclicity precondition or fixed unrolling is needed.
+pub spec fn value(nodes: Seq<Node>, i: int, d: int, supply: bool) -> int
+    decreases d
+{
+    if d <= 0 { 0 } else if i < 0 || i >= nodes.len() { 0 } else {
+        let v = if supply { nodes[i].supply as int } else { nodes[i].demand as int };
+        add(add(v, value(nodes, nodes[i].left as int, d - 1, supply)),
+            value(nodes, nodes[i].right as int, d - 1, supply))
+    }
+}
+
+pub fn full(nodes: &[Node], root: usize, depth: u64) -> [u8; 2]
+    ensures result[0] == value(nodes, root as int, depth as int, true)
+    ensures result[1] == value(nodes, root as int, depth as int, false)
+    decreases depth;
+
+pub fn fast(nodes: &[Node], root: usize, depth: u64) -> [u8; 2]
+    ensures result[0] == value(nodes, root as int, depth as int, true)
+    ensures result[1] == value(nodes, root as int, depth as int, false)
+    decreases depth;
+
+pub fn equivalent(nodes: &[Node], root: usize, depth: u64) -> bool
+    ensures result;
+
+example equivalent([], 0, 0) admits true;
+example equivalent([], 0, 1) forbids false;
+
+// A repeated edge counts twice. Closing only one channel still requires
+// the right child. Out-of-range children, including usize::MAX, are empty.
+example full([], 0, 1) admits [0, 0];
+example fast([], 0, 1) forbids [1, 0];
+example full([Node { supply: 1, demand: 2, left: 0, right: 0 }], 0, 0) admits [0, 0];
+example fast([Node { supply: 1, demand: 2, left: 0, right: 0 }], 1, u64::MAX) admits [0, 0];
+example full([Node { supply: 1, demand: 2, left: 0, right: 0 }], 0, 7) admits [127, 254];
+example fast([Node { supply: 1, demand: 2, left: 0, right: 0 }], 0, 7) admits [127, 254];
+example full([Node { supply: 0, demand: 11, left: 1, right: 1 },
+              Node { supply: 200, demand: 10, left: 2, right: 2 }], 0, 2) admits [255, 31];
+example fast([Node { supply: 0, demand: 11, left: 1, right: 1 },
+              Node { supply: 200, demand: 10, left: 2, right: 2 }], 0, 2) forbids [255, 21];
+example fast([Node { supply: 255, demand: 255, left: 0, right: 0 }], 0, 8) admits [255, 255];
+example fast([Node { supply: 255, demand: 1, left: 9, right: 1 },
+              Node { supply: 4, demand: 50, left: 2, right: 2 }], 0, u64::MAX) admits [255, 51];
+example fast([Node { supply: 40, demand: 255, left: 0, right: 1 },
+              Node { supply: 215, demand: 0, left: 0, right: 2 }], 1, 3) admits [255, 255];
+example equivalent([Node { supply: 10, demand: 15, left: 1, right: 2 },
+                    Node { supply: 245, demand: 240, left: 9, right: 9 },
+                    Node { supply: 6, demand: 7, left: 9, right: 9 }], 0, u64::MAX) admits true;
+example equivalent([Node { supply: 1, demand: 0, left: 0, right: usize::MAX }], 0, 12) admits true;
+example full([Node { supply: 2, demand: 8, left: 0, right: 1 }], 0, 5) forbids [8, 32];

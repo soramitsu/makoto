@@ -1,0 +1,87 @@
+use frames::Op;
+
+// 1..3 = external call, tail and diagnostic. 4 = returning supervisor
+// transfer. 5 = terminal breakpoint. 6..7 = unbound hook call and tail.
+// A closed user graph admits only linked user code and 4 or 5.
+pub spec fn site(p: Seq<Op>, b: Seq<usize>, g: Seq<u8>, i: int,
+                 external: int, hook: int, closed: bool) -> bool
+    requires 0 <= i && i < p.len() && p.len() == b.len() && p.len() == g.len()
+{
+    g[i] == 0 || ((!closed || g[i] == 4 || g[i] == 5)
+        && (g[i] > 3 || p[i].depth + external <= b[i])
+        && (g[i] < 6 || p[i].depth + hook <= b[i]))
+}
+
+pub spec fn shape(p: Seq<Op>, g: Seq<u8>, i: int) -> bool
+    requires 0 <= i && i < p.len() && p.len() == g.len()
+{
+    g[i] == 0 || (g[i] <= 7 &&
+        (if g[i] == 1 || g[i] == 4 || g[i] == 6 { p[i].kind == 0 && p[i].arg == 0 }
+         else { p[i].kind == 1 && p[i].arg == i &&
+                ((g[i] != 2 && g[i] != 7) || p[i].depth == 0) }))
+}
+
+pub fn certify(p: &[Op], b: &[usize], g: &[u8], external: usize, hook: usize, closed: bool) -> bool
+    ensures result ==> p.len() == b.len() && p.len() == g.len() && p.len() > 0 && p[0].depth == 0
+    ensures result ==> forall |j in 0..p.len()| flow::local(p,b,j as int)
+    ensures result ==> forall |j in 0..p.len()| flow::jump(p,b,j as int)
+    ensures result ==> forall |j in 0..p.len()| shape(p,g,j as int)
+    ensures result ==> forall |j in 0..p.len()| site(p,b,g,j as int,external as int,hook as int,closed);
+
+example certify([],[],[],0,0,true) admits false;
+example certify([Op {kind:0,arg:0,depth:0},Op {kind:6,arg:0,depth:0}],[0,0],[4,0],64,96,true) admits true;
+example certify([Op {kind:1,arg:0,depth:0}],[0],[5],64,96,true) admits true;
+example certify([Op {kind:1,arg:0,depth:0}],[0],[4],0,0,true) forbids true;
+example certify([Op {kind:6,arg:0,depth:0}],[0],[5],0,0,true) forbids true;
+example certify([Op {kind:1,arg:0,depth:0}],[0],[8],0,0,false) forbids true;
+example certify([Op {kind:1,arg:0,depth:0}],[0],[3],0,0,true) forbids true;
+example certify([Op {kind:1,arg:0,depth:0}],[16],[7],0,16,true) forbids true;
+example certify([Op {kind:1,arg:0,depth:0}],[15],[7],0,16,false) forbids true;
+example certify([Op {kind:1,arg:0,depth:0}],[16],[7],800,16,false) admits true;
+example certify([Op {kind:1,arg:0,depth:0}],[16],[3],17,0,false) forbids true;
+example certify([Op {kind:4,arg:16,depth:0},Op {kind:1,arg:1,depth:16}],[32,32],[0,7],0,16,false) forbids true;
+example certify([Op {kind:4,arg:16,depth:0},Op {kind:1,arg:1,depth:16}],[32,32],[0,3],16,400,false) admits true;
+
+// Exact upper envelope of three independently checked endpoint budgets.
+// At most one type of open site is active at a given trace position.
+pub fn peak(base: usize, other: usize, callbacks: usize, limit: usize, external: usize, hook: usize) -> usize
+    ensures external <= limit && hook <= limit ==> result >= base
+    ensures external <= limit && hook <= limit ==> result as int >= other as int - (limit as int - external as int)
+    ensures external <= limit && hook <= limit ==> result as int >= callbacks as int - (limit as int - hook as int)
+    ensures external <= limit && hook <= limit ==> result == base || result as int == other as int - (limit as int - external as int) || result as int == callbacks as int - (limit as int - hook as int)
+    ensures external > limit || hook > limit ==> result == usize::MAX;
+
+example peak(64,80,112,64,0,0) admits 64;
+example peak(64,80,112,64,64,0) admits 80;
+example peak(64,80,112,64,32,40) admits 88;
+example peak(64,80,112,64,65,0) admits usize::MAX;
+example peak(0,0,0,usize::MAX,0,0) admits 0;
+
+pub fn pair(p: &[Op], b: &[usize], g: &[u8], pc: usize, user_cap: usize,
+            handler: &[Op], d: &[usize], handler_cap: usize) -> bool
+    ensures result ==> p.len() == b.len() && p.len() == g.len() && p.len() > 0 && p[0].depth == 0
+    ensures result ==> pc < g.len() && (g[pc] == 4 || g[pc] == 5) && b[0] <= user_cap
+    ensures result ==> forall |j in 0..p.len()| flow::local(p,b,j as int)
+    ensures result ==> forall |j in 0..p.len()| flow::jump(p,b,j as int)
+    ensures result ==> forall |j in 0..p.len()| shape(p,g,j as int)
+    ensures result ==> forall |j in 0..p.len()| site(p,b,g,j as int,0,0,true)
+    ensures result ==> handler.len() == d.len() && d.len() > 0 && handler[0].depth == 0 && d[0] <= handler_cap
+    ensures result ==> forall |j in 0..handler.len()| flow::local(handler,d,j as int)
+    ensures result ==> forall |j in 0..handler.len()| flow::jump(handler,d,j as int);
+
+example pair([Op {kind:4,arg:16,depth:0}, Op {kind:0,arg:0,depth:16}, Op {kind:5,arg:16,depth:16}, Op {kind:6,arg:0,depth:0}],
+             [16,16,16,16],[0,4,0,0],1,16,
+             [Op {kind:4,arg:48,depth:0}, Op {kind:5,arg:48,depth:48}, Op {kind:6,arg:0,depth:0}],
+             [48,48,48],48) admits true;
+example pair([Op {kind:1,arg:0,depth:0}],[0],[5],0,0,
+             [Op {kind:4,arg:48,depth:0}, Op {kind:5,arg:48,depth:48}, Op {kind:6,arg:0,depth:0}],
+             [48,48,48],47) forbids true;
+example pair([Op {kind:1,arg:0,depth:0}],[0],[5],0,0,
+             [Op {kind:3,arg:0,depth:0}, Op {kind:6,arg:0,depth:0}],[48,48],48) forbids true;
+example pair([Op {kind:1,arg:0,depth:0}],[0],[5],0,0,[Op {kind:6,arg:0,depth:0}],[0],0) admits true;
+example pair([Op {kind:1,arg:0,depth:0}],[0],[0],0,0,[Op {kind:6,arg:0,depth:0}],[0],0) forbids true;
+example pair([Op {kind:1,arg:0,depth:0}],[0],[5],1,0,[Op {kind:6,arg:0,depth:0}],[0],0) forbids true;
+example pair([Op {kind:1,arg:0,depth:0}],[0],[5],0,0,[],[],0) forbids true;
+example pair([Op {kind:1,arg:0,depth:0}],[0],[7],0,0,[Op {kind:6,arg:0,depth:0}],[0],0) forbids true;
+
+example peak(64,80,112,64,32,40) forbids 64;

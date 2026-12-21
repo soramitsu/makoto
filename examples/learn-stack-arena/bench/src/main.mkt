@@ -1,0 +1,274 @@
+use walk::Node;
+use arena::Record;
+
+const N: usize = 131073;
+const PAIRS: usize = 16;
+const PATH: u8 = 0;
+const BRUSH: u8 = 1;
+const COMB: u8 = 2;
+const SATURATED: u8 = 3;
+const HEAP: u8 = 4;
+const CYCLE: u8 = 5;
+const SUPPLY: u8 = 6;
+const CUT: u8 = 7;
+
+fn guard() -> Node {
+    Node { supply: 79, demand: 97, left: 13, right: 29 }
+}
+
+fn cell(shape: u8, i: usize) -> Record
+    requires i < N
+{
+    let absent = u32::MAX;
+    if shape == CYCLE {
+        return Record { supply: 1, demand: 0, left: 0, right: absent };
+    }
+    if shape == HEAP || shape == SUPPLY {
+        let a = if shape == SUPPLY && i == 0 { 255u8 } else { 1u8 };
+        return Record { supply: a, demand: 2, left: (2 * i + 1) as u32,
+                        right: (2 * i + 2) as u32 };
+    }
+    if shape == COMB || shape == BRUSH {
+        if i + 1 == N {
+            return Record { supply: 0, demand: 0, left: absent, right: absent };
+        }
+        if i + 2 == N {
+            return Record { supply: 17, demand: 29, left: absent, right: absent };
+        }
+        let right = if shape == COMB || i % 1024 == 0 { (N - 1) as u32 } else { absent };
+        return Record { supply: 0, demand: 0, left: (i + 1) as u32, right: right };
+    }
+    if i + 1 == N {
+        return Record { supply: 7, demand: 9, left: absent, right: absent };
+    }
+    if shape == SATURATED && i == 0 {
+        return Record { supply: 255, demand: 255, left: 1, right: absent };
+    }
+    let a = if i % 4096 == 0 { 1u8 } else { 0u8 };
+    let b = if i % 2048 == 0 { 1u8 } else { 0u8 };
+    let l = if i % 2 == 0 { (i + 1) as u32 } else { absent };
+    let r = if i % 2 == 0 { absent } else { (i + 1) as u32 };
+    Record { supply: a, demand: b, left: l, right: r }
+}
+
+fn zeros(n: usize) -> Vec<usize>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    let ok = vec_try_reserve(&mut out, n);
+    if !ok { return out; }
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && capacity(out) >= n
+        decreases n - i
+    {
+        if out.len() >= n { return vec_new(); }
+        vec_push(&mut out, 0usize);
+        i = i + 1;
+    }
+    out
+}
+
+fn graph(shape: u8, n: usize) -> Vec<Record>
+    uses alloc
+    requires n <= N
+{
+    let mut out: Vec<Record> = vec_new();
+    let ok = vec_try_reserve(&mut out, n);
+    if !ok { return out; }
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && capacity(out) >= n
+        decreases n - i
+    {
+        if out.len() >= n { return vec_new(); }
+        vec_push(&mut out, cell(shape, i));
+        i = i + 1;
+    }
+    out
+}
+
+fn pool(n: usize) -> Vec<Node>
+    uses alloc
+{
+    let mut out: Vec<Node> = vec_new();
+    let ok = vec_try_reserve(&mut out, n);
+    if !ok { return out; }
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && capacity(out) >= n
+        decreases n - i
+    {
+        if out.len() >= n { return vec_new(); }
+        vec_push(&mut out, guard());
+        i = i + 1;
+    }
+    out
+}
+
+fn intact(n: Node) -> bool {
+    n.supply == 79 && n.demand == 97 && n.left == 13 && n.right == 29
+}
+
+fn restored(p: &[Node], r: &[usize], s: &[usize]) -> bool {
+    if p.len() < 2 || s.len() != r.len() { return false; }
+    if !intact(p[0]) || !intact(p[p.len() - 1]) { return false; }
+    let mut i = 1usize;
+    while i < p.len() - 1
+        invariant 1 <= i && i < p.len()
+        decreases p.len() - i
+    {
+        let n = p[i];
+        if n.supply != 0 || n.demand != 0 || n.left != usize::MAX || n.right != usize::MAX {
+            return false;
+        }
+        i = i + 1;
+    }
+    let mut j = 0usize;
+    while j < s.len()
+        invariant j <= s.len() && s.len() == r.len()
+        decreases s.len() - j
+    {
+        if r[j] != 0 || s[j] != 0 { return false; }
+        j = j + 1;
+    }
+    true
+}
+
+fn batch(x: &[Record], p: &mut [Node], r: &mut [usize], s: &mut [usize],
+         calls: usize, fast: bool, seed: u64, digest: &mut u64) -> i64
+    uses time
+    requires p.len() > 0 && r.len() == s.len()
+    requires forall |j in 0..s.len()| r[j] == 0 && s[j] == 0
+    ensures forall |j in 0..s.len()| r[j] == 0 && s[j] == 0
+{
+    let mut top = 1usize;
+    let depth = r.len();
+    let mut i = 0usize;
+    let mut sum = seed;
+    let start = os_steady_ms();
+    while i < calls
+        invariant i <= calls && top == 1 && p.len() > 0 && r.len() == s.len()
+        invariant forall |j in 0..s.len()| r[j] == 0 && s[j] == 0
+        decreases calls - i
+    {
+        let out = arena::run(&x, 0, depth, fast, &mut p, &mut top, &mut r, &mut s);
+        if out[0] != 1 || top != 1 { return -1; }
+        let code = (out[0] as u64) + 256u64 * (out[1] as u64) + 65536u64 * (out[2] as u64);
+        sum = sum *% 31u64 +% code;
+        i = i + 1;
+    }
+    let end = os_steady_ms();
+    digest = sum;
+    if start < 0 || end <= start { return -1; }
+    end - start
+}
+
+fn label(shape: u8)
+    uses io
+{
+    if shape == PATH { print_str("path "); }
+    else if shape == COMB { print_str("comb "); }
+    else if shape == BRUSH { print_str("sparse "); }
+    else if shape == SATURATED { print_str("saturated "); }
+    else if shape == HEAP { print_str("heap "); }
+    else if shape == SUPPLY { print_str("supply "); }
+    else if shape == CYCLE { print_str("cycle "); }
+    else { print_str("cut "); }
+}
+
+fn measure(x: &[Record], p: &mut [Node], r: &mut [usize], s: &mut [usize],
+           shape: u8, calls: usize, a: u8, b: u8) -> bool
+    uses io, time
+{
+    if p.len() < 2 || r.len() != s.len() { return false; }
+    let mut j = 0usize;
+    while j < s.len()
+        invariant j <= s.len() && s.len() == r.len()
+        invariant forall |k in 0..j| r[k] == 0 && s[k] == 0
+        decreases s.len() - j
+    {
+        r[j] = 0;
+        s[j] = 0;
+        j = j + 1;
+    }
+    let mut top = 1usize;
+    let depth = r.len();
+    // Exercise nonzero and out-of-range roots outside the timing window.
+    let absent = arena::run(&x, x.len(), depth, true, &mut p, &mut top, &mut r, &mut s);
+    if absent[0] != 1 || absent[1] != 0 || absent[2] != 0 || top != 1 { return false; }
+    let u = arena::run(&x, 1, depth, false, &mut p, &mut top, &mut r, &mut s);
+    let v = arena::run(&x, 1, depth, true, &mut p, &mut top, &mut r, &mut s);
+    if u[0] != 1 || v[0] != 1 || u[1] != v[1] || u[2] != v[2] || top != 1 { return false; }
+    let base = arena::run(&x, 0, depth, false, &mut p, &mut top, &mut r, &mut s);
+    if top != 1 || base[0] != 1 || base[1] != a || base[2] != b || !restored(&p, &r, &s) {
+        return false;
+    }
+    let fast = arena::run(&x, 0, depth, true, &mut p, &mut top, &mut r, &mut s);
+    if top != 1 || fast[0] != 1 || fast[1] != a || fast[2] != b || !restored(&p, &r, &s) {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < PAIRS
+        invariant i <= PAIRS && p.len() >= 2 && r.len() == s.len()
+        invariant forall |k in 0..s.len()| r[k] == 0 && s[k] == 0
+        decreases PAIRS - i
+    {
+        let swap = i % 2 == 1;
+        let mut sa = 0u64;
+        let mut sb = 0u64;
+        let ta = batch(&x, &mut p, &mut r, &mut s, calls, swap, i as u64, &mut sa);
+        if !restored(&p, &r, &s) { return false; }
+        let tb = batch(&x, &mut p, &mut r, &mut s, calls, !swap, i as u64, &mut sb);
+        if !restored(&p, &r, &s) || sa != sb || ta <= 1 || tb <= 1 { return false; }
+        label(shape);
+        print_uint(x.len() as u64);
+        print_str(" ");
+        print_uint(s.len() as u64);
+        print_str(" ");
+        print_uint(calls as u64);
+        print_str(" ");
+        print_uint(i as u64);
+        print_str(" ");
+        if swap { print_str("adaptive "); } else { print_str("full "); }
+        print_int(if swap { tb } else { ta });
+        print_str(" ");
+        print_int(if swap { ta } else { tb });
+        print_str(" ");
+        print_uint(sa);
+        println();
+        i = i + 1;
+    }
+    true
+}
+
+fn workload(shape: u8, nodes: usize, depth: usize, calls: usize, a: u8, b: u8) -> bool
+    uses alloc, io, time
+    requires nodes <= N
+{
+    let x = graph(shape, nodes);
+    let mut p = pool(nodes + 2);
+    let mut r = zeros(depth);
+    let mut s = zeros(depth);
+    if x.len() != nodes || p.len() != nodes + 2 || r.len() != depth || s.len() != depth {
+        return false;
+    }
+    measure(&x[0..nodes], &mut p[0..nodes + 2], &mut r[0..depth], &mut s[0..depth],
+            shape, calls, a, b)
+}
+
+fn main() -> u8
+    uses alloc, io, time
+{
+    print_str("shape nodes depth calls pair first full_ms adaptive_ms checksum");
+    println();
+    if !workload(PATH, N, N, 24, 39, 73) { return 1; }
+    if !workload(BRUSH, N, N, 24, 17, 29) { return 2; }
+    if !workload(COMB, N, N, 16, 17, 29) { return 3; }
+    if !workload(SATURATED, N, N, 24, 255, 255) { return 4; }
+    if !workload(HEAP, 63, 6, 65536, 63, 126) { return 5; }
+    if !workload(SUPPLY, 63, 6, 65536, 255, 126) { return 6; }
+    if !workload(CYCLE, 1, 1000000, 4, 255, 0) { return 7; }
+    if !workload(CUT, N, 3, 32, 1, 1) { return 8; }
+    0
+}

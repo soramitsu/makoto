@@ -1,0 +1,378 @@
+// Raw scalar statistics are independent of all answers. Small observed
+// alphabets are retained intact. A broad numerical range permits a
+// search over quotient scales even when the full alphabet is too big.
+struct Source {
+    used: usize,
+    axes: [Axis; SOURCES],
+    maxima: [u64; SOURCES],
+    raw: [[u64; TRAIN_ROWS]; SOURCES],
+}
+
+fn observe(a: &mut Axis, x: u64) {
+    let n = a.size;
+    if n <= LEVELS && category(&a, x) == n {
+        if n < LEVELS { a.values[n] = x; }
+        a.size = n +% 1;
+    }
+}
+
+fn collect(src: &mut Source, count: usize, layout: u8) -> bool {
+    let mut domains = [blank_axis(); FIELDS];
+    let mut maxima = [0u64; FIELDS];
+    let mut minima = [0xffffffffffffffffu64; FIELDS];
+    if count > TRAIN_ROWS { return false; }
+    for i in 0usize..count {
+        let row = training_row(i, layout);
+        for j in 0usize..FIELDS {
+            let x = row[j];
+            if x < minima[j] { minima[j] = x; }
+            if x > maxima[j] { maxima[j] = x; }
+            if domains[j].size <= LEVELS { observe(&mut domains[j], x); }
+        }
+    }
+    let mut used = 0usize;
+    for j in 0usize..FIELDS {
+        let mut a = domains[j];
+        let span = maxima[j] -% minima[j];
+        if a.size >= 2 && (a.size <= LEVELS || span >= (count as u64)) {
+            if used >= SOURCES { return false; }
+            a.col = j;
+            if a.size > LEVELS { a.size = 0; }
+            src.axes[used] = a;
+            src.maxima[used] = maxima[j];
+            used = used +% 1;
+        }
+    }
+    src.used = used;
+    if used > SOURCES { return false; }
+    for i in 0usize..count {
+        let row = training_row(i, layout);
+        for k in 0usize..used {
+            let j = src.axes[k].col;
+            if j >= FIELDS || i >= TRAIN_ROWS { return false; }
+            src.raw[k][i] = row[j];
+        }
+    }
+    true
+}
+
+#[derive(Copy)]
+struct Codes {
+    items: [u8; TRAIN_ROWS],
+}
+
+struct Bank {
+    count: usize,
+    used: usize,
+    fixed: usize,
+    base: usize,
+    axes: [Axis; CHANNELS],
+    codes: [Codes; CHANNELS],
+}
+
+fn encode(bank: &mut Bank, a: Axis, column: &[u64; TRAIN_ROWS]) -> bool {
+    let n = bank.count;
+    let m = a.size;
+    if m < 2 || m > LEVELS || n > TRAIN_ROWS { return false; }
+    let mut values = Codes { items: [0; TRAIN_ROWS] };
+    let mut present = [false; LEVELS];
+    let mut distinct = 0usize;
+    for i in 0usize..n {
+        let x = category(&a, column[i]);
+        if x >= m || x >= LEVELS { return false; }
+        if !present[x] { present[x] = true; distinct = distinct +% 1; }
+        values.items[i] = x as% u8;
+    }
+    // Missing levels make complete Cartesian coverage impossible.
+    if distinct != m { return true; }
+    let k = bank.used;
+    if k >= CHANNELS { return false; }
+    bank.codes[k] = values;
+    bank.axes[k] = a;
+    bank.used = k +% 1;
+    true
+}
+
+fn expand(bank: &mut Bank, src: &Source, base: usize) -> bool {
+    let n = src.used;
+    if n > SOURCES || base < 2 || base > LEVELS { return false; }
+    bank.used = 0;
+    bank.base = base;
+    for k in 0usize..n {
+        let a = src.axes[k];
+        if a.size >= 2 {
+            let ok = encode(&mut bank, a, &src.raw[k]);
+            if !ok { return false; }
+        }
+    }
+    bank.fixed = bank.used;
+    let mut scale = 1u64;
+    let b = base as u64;
+    for place in 0usize..64 {
+        let mut more = false;
+        for k in 0usize..n {
+            if src.axes[k].size == 0 && src.maxima[k] >= scale {
+                let mut a = blank_axis();
+                a.col = src.axes[k].col;
+                a.scale = scale;
+                a.size = base;
+                let ok = encode(&mut bank, a, &src.raw[k]);
+                if !ok { return false; }
+                if src.maxima[k] / b >= scale { more = true; }
+            }
+        }
+        if !more { break; }
+        scale = scale *% b;
+    }
+    true
+}
+
+fn code_at(codes: &Codes, i: usize) -> usize {
+    if i < TRAIN_ROWS { codes.items[i] as usize } else { LEVELS }
+}
+
+fn gcd(a: u64, b: u64) -> u64 {
+    let mut x = a;
+    let mut y = b;
+    // Both operands are differences of u32 labels.
+    for j in 0usize..64 {
+        if y == 0 { break; }
+        let next = x % y;
+        x = y;
+        y = next;
+    }
+    x
+}
+
+// Differences inside a tuple must be multiples of any predictable
+// output modulus. The greatest common divisor gives the largest such
+// modulus. Zero means the tuple already predicts the whole quotient.
+fn relation(part: &mut Factor, bank: &Bank, q: &[u32; TRAIN_ROWS],
+            ids: &[usize; CELLS], width: usize, cells: usize) -> bool {
+    let n = bank.count;
+    if n > TRAIN_ROWS || cells > CELLS || width > CELLS { return false; }
+    let mut known = [false; CELLS];
+    let mut entries = [0u32; CELLS];
+    let mut seen = 0usize;
+    let mut d = 0u64;
+    for i in 0usize..n {
+        let mut key = 0usize;
+        for j in 0usize..width {
+            let k = ids[j];
+            if k >= CHANNELS { return false; }
+            key = key *% bank.axes[k].size +% code_at(&bank.codes[k], i);
+        }
+        if key >= cells || key >= CELLS { return false; }
+        let value = q[i];
+        if known[key] {
+            let first = entries[key];
+            if value != first {
+                let diff = if first > value { first -% value } else { value -% first };
+                d = gcd(d, diff as u64);
+                if d == 1 { return false; }
+            }
+        } else {
+            entries[key] = value;
+            known[key] = true;
+            seen = seen +% 1;
+        }
+    }
+    if seen != cells { return false; }
+    if d > 1 {
+        let mut varies = false;
+        for i in 0usize..cells {
+            entries[i] = ((entries[i] as u64) % d) as% u32;
+            if entries[i] != entries[0] { varies = true; }
+        }
+        if !varies { return false; }
+    }
+    for j in 0usize..width {
+        let k = ids[j];
+        if k >= CHANNELS { return false; }
+        part.axes[j] = bank.axes[k];
+    }
+    part.entries = entries;
+    part.width = width;
+    part.cells = cells;
+    part.divisor = d;
+    true
+}
+
+// Enumerate complete subsets in increasing order of cardinality, with
+// no individual usefulness test. Each frame can resume after a failure
+// to explain the remaining quotient.
+#[derive(Copy)]
+struct Cursor {
+    width: usize,
+    depth: usize,
+    next: usize,
+    ids: [usize; CELLS],
+    products: [usize; CELLS],
+}
+
+fn start_search() -> Cursor {
+    Cursor { width: 1, depth: 0, next: 0, ids: [0; CELLS], products: [1; CELLS] }
+}
+
+// Advance one step. 0 continues, 1 yields a relation and 2 ends the scan.
+fn advance(c: &mut Cursor, part: &mut Factor, bank: &Bank,
+           q: &[u32; TRAIN_ROWS], budget: usize, max_width: usize) -> u8 {
+    let target = c.width;
+    let depth = c.depth;
+    let k = c.next;
+    let n = bank.used;
+    if target > n || target > max_width || depth >= target || depth >= CELLS { return 2; }
+    let remaining = target -% depth -% 1;
+    if k +% remaining >= n {
+        if depth == 0 {
+            c.width = target +% 1;
+            c.next = 0;
+        } else {
+            let prev = depth -% 1;
+            if prev >= CELLS { return 2; }
+            c.depth = prev;
+            c.next = c.ids[prev] +% 1;
+        }
+        return 0;
+    }
+    if k >= CHANNELS { return 2; }
+    c.next = k +% 1;
+    let cells = c.products[depth] *% bank.axes[k].size;
+    // All remaining numerical channels have the same size. Earlier
+    // whole-value channels have at least two distinct levels each.
+    let least = if k >= bank.fixed { bank.base } else { 2usize };
+    let mut floor = cells;
+    for i in 0usize..remaining {
+        if floor > budget { break; }
+        floor = floor *% least;
+    }
+    if floor > budget {
+        if k >= bank.fixed { c.next = n; }
+        return 0;
+    }
+    c.ids[depth] = k;
+    if remaining == 0 {
+        let ok = relation(&mut part, &bank, &q, &c.ids, target, cells);
+        if ok { return 1; }
+    } else {
+        let next = depth +% 1;
+        if next >= CELLS { return 2; }
+        c.depth = next;
+        c.products[next] = cells;
+    }
+    0
+}
+
+struct Report {
+    status: u8,
+    columns: usize,
+    channels: usize,
+    limited: usize,
+    backtracks: usize,
+}
+
+fn attempt(model: &mut Factors, bank: &Bank, labels: &[u32; TRAIN_ROWS],
+           report: &mut Report) -> u8 {
+    let count = bank.count;
+    if count == 0 || count > TRAIN_ROWS { return 2; }
+    let mut budget = 1usize;
+    for i in 1usize..CELLS {
+        let k = i +% 1;
+        if k *% k > 4 *% count || k > count { break; }
+        budget = k;
+    }
+    let mut max_width = 0usize;
+    let mut size = 1usize;
+    for i in 0usize..CELLS {
+        size = size *% 2;
+        if size > budget { break; }
+        max_width = max_width +% 1;
+    }
+    let mut frames = [start_search(); FACTORS];
+    let mut depth = 0usize;
+    let mut scale = 1u64;
+    let mut q = [0u32; TRAIN_ROWS];
+    for i in 0usize..count { q[i] = labels[i]; }
+    for step in 0usize..WORK {
+        if depth >= FACTORS { return 2; }
+        let state = advance(&mut frames[depth], &mut model.parts[depth],
+                            &bank, &q, budget, max_width);
+        if state == 1 {
+            let d = model.parts[depth].divisor;
+            if d == 0 {
+                model.length = depth +% 1;
+                model.base = bank.base;
+                return 0;
+            }
+            depth = depth +% 1;
+            if depth >= FACTORS { return 2; }
+            frames[depth] = start_search();
+            scale = scale *% d;
+        } else if state == 2 {
+            if depth == 0 { return 1; }
+            depth = depth -% 1;
+            if depth >= FACTORS { return 2; }
+            let d = model.parts[depth].divisor;
+            if d < 2 { return 2; }
+            scale = scale / d;
+            report.backtracks = report.backtracks +% 1;
+        }
+        if state != 0 {
+            if scale == 0 { return 2; }
+            for i in 0usize..count { q[i] = ((labels[i] as u64) / scale) as% u32; }
+        }
+    }
+    2
+}
+
+// Status 0 is a fit, 1 exhausts the search and 2 marks an invalid
+// request or a resource limit. A failed fit cannot answer queries.
+fn fit_report(model: &mut Factors, labels: &[u32; TRAIN_ROWS], count: usize, layout: u8) -> Report {
+    let mut report = Report { status: 2, columns: 0, channels: 0, limited: 0, backtracks: 0 };
+    model.length = 0;
+    model.base = 0;
+    if count == 0 || count > TRAIN_ROWS || LEVELS < 2 || LEVELS > 255 { return report; }
+    let mut constant = true;
+    for i in 0usize..count {
+        if labels[i] != labels[0] { constant = false; }
+    }
+    if constant {
+        let mut part = blank_factor();
+        part.cells = 1;
+        part.entries[0] = labels[0];
+        model.parts[0] = part;
+        model.length = 1;
+        report.status = 0;
+        return report;
+    }
+    let mut src = Source { used: 0, axes: [blank_axis(); SOURCES],
+        maxima: [0; SOURCES], raw: [[0; TRAIN_ROWS]; SOURCES] };
+    let collected = collect(&mut src, count, layout);
+    if !collected { return report; }
+    report.columns = src.used;
+    let empty = Codes { items: [0; TRAIN_ROWS] };
+    let mut bank = Bank { count: count, used: 0, fixed: 0, base: 0,
+        axes: [blank_axis(); CHANNELS], codes: [empty; CHANNELS] };
+    for j in 0usize..LEVELS {
+        let base = LEVELS -% j;
+        if base < 2 { break; }
+        let ok = expand(&mut bank, &src, base);
+        if ok {
+            report.channels = bank.used;
+            let status = attempt(&mut model, &bank, &labels, &mut report);
+            if status == 0 {
+                report.status = 0;
+                return report;
+            }
+            if status == 2 { report.limited = report.limited +% 1; }
+            if bank.fixed == src.used { break; }
+        } else { report.limited = report.limited +% 1; }
+    }
+    if report.limited == 0 { report.status = 1; }
+    report
+}
+
+fn fit(model: &mut Factors, labels: &[u32; TRAIN_ROWS], count: usize, layout: u8) -> bool {
+    let report = fit_report(&mut model, &labels, count, layout);
+    report.status == 0
+}

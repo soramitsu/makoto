@@ -105,6 +105,182 @@ print(report["groups"], report["pair_wins"], report["winner"])
 
 The pass is opt-in and builds every variant. It saves timing work when compilers emit duplicate programs. It requires a single native Apple GPU slice and a recognizable compute entry. An unsupported archive or changed library stops the pass. Use `launch.train` for other targets or to measure the full list. To reuse trusted records from the same system and toolchain, pass `inspect(library, entry, pipeline)` returning the complete `native.inspect` record. Refresh after changing hardware, OS, compiler, library, launch or workload.
 
+### Screening for register spills at a fixed ceiling
+
+[residency.py](../tools/metal/residency.py) is an opt-in pass for checked Makoto device modules whose kernel has no explicit threadgroup or stack storage. The caller provides the same complete translation unit, input grid and output verification as for `launch.train`. Supply an unannotated reference first. Add alternatives from one or more equivalent Makoto lowerings of the same checked function.
+
+```python
+from tools.metal import native, residency
+
+sources = {"default": metal_source}
+sources.update(residency.variants(
+    metal_source, "my_kernel", device, 128, items,
+    chunks=(4, 8), carries=("left", "right"),
+))
+libraries, records = {}, {}
+for name, source in sources.items():
+    lib, pipeline = compile_kernel(name, source)
+    libraries[name] = lib
+    records[name] = native.inspect(
+        archive_tool, lib, "my_kernel", pipeline, analyze=decode_body,
+    )
+library, report = residency.train(
+    records, libraries, "my_kernel", device, 128, measure_sweeps,
+    controls=("plain",),
+)
+print(report["winner"], report["best_capped"], report["excluded"])
+```
+
+Build `archive_tool` with `native.runner(output_directory)`. The target-specific `decode_body(body, arch)` callback must validate the full body through its final stop. Return an opcode count mapping in `ops`, the instruction count in `instructions`, a list of scratch accesses in `sites` and an access byte summary in `traffic_bytes`. Return `{"unsupported": reason}` on unfamiliar formats. A complete decode with no such accesses returns an empty list and empty byte mapping. The caller owns the accuracy of that classification. Without a decoder use `pressure.train`.
+
+* [Batch scheduling](../tools/metal/stagger.py) changes how many consecutive statements execute per independent lane before the source switches lanes. Use only with the compiler's already alias-checked batches. It preserves each lane's statement order and skips unfamiliar helper bodies.
+* [Word pairs](../tools/metal/word_pairs.py) expresses unsigned 64-bit addition using two 32-bit words and a carry on little-endian Apple GPUs. The alternatives compare the wrapped low sum with either input, check spare capacity before addition, use a vector sum or select the adjusted high word. Unsupported expressions keep their original lowering.
+* [Exact grid specialization](../tools/metal/exact_grid.py) is off by default. `exact=True` removes a recognized tail check. Use it only when every call to that entry guarantees the specified grid, a zero origin and no extra threads. This promise concerns the entire dispatch and is independent of a fixed threadgroup size.
+
+The pass excludes unknown, stack-using and threadgroup-using bodies. It times one representative per remaining native program, plus any requested diagnostic controls. A rejected control can be timed but cannot win. The baseline must pass inspection. The usual paired timing rule applies to the eligible builds. Only `winner` identifies the selected library. `best_capped` names a diagnostic alternative and can be slower. A compiler ceiling cannot establish physical register usage or GPU occupancy. Measure both throughput and active occupancy on the device.
+
+### Scheduling live values across helper calls
+
+[schedule_pgo.py](../tools/metal/schedule_pgo.py) adds an opt-in training pass for generated Metal on little-endian Apple GPUs. It starts from the checked, unannotated source. [Value scheduling](../tools/metal/value_schedule.py) recognizes repeated straight-line operations on fixed private arrays, validates each lane's index and follows reads and writes through the actual array arguments. It assigns new names to scalar results across calls, schedules backwards from the final outputs and emits each lane with literal indices. It skips unsupported call sequences.
+
+The pass tries different dependencies for the carry of an unsigned sum. For complementary constant shifts it can express a pair of words as one wide input to a shift. This can turn several arithmetic instructions into a single native extract. The Metal compiler still determines instruction order, register allocation and any spills.
+
+```python
+from tools.metal import schedule_pgo
+
+library, profile = schedule_pgo.tune(
+    metal_source, "my_kernel", device, 128, build_and_inspect, measure_sweeps,
+    limit=12,
+)
+selected_source = schedule_pgo.apply(
+    metal_source, profile, "my_kernel", device, 128,
+)
+```
+
+Use the same checked sweeps and native inspection as for the spill screen above. The build callback takes a tag and Metal text and returns the linked library path and its inspection record. Include the SHA-256 digest of the UTF-8 input in `source`. For each challenger supply `live.main` equal to the decoded main body digest. In `live.native`, provide the number of instruction boundaries in `boundaries`, the peak number of live general-register halves in `peak_halfwords` and the number of boundaries above 80 halves in `above_80`. Account for later consumers across branches, stores and atomics. Omit `live` on incomplete analyses. Use the baseline only when it passes scratch inspection.
+
+The pass prioritizes lower peak pressure, then fewer instructions, then fewer boundaries above 80. It times up to `limit` distinct challengers plus the reference. Paired timings select the winner. Recompilation checks the original and emitted source digests, device, entry and launch width. Check the linked library against `profile["library"]` and the native program against `profile["native_text"]` before reuse. Refresh the profile after a toolchain or workload change. A static peak alone cannot establish occupancy.
+
+### Reducing pressure around paired extracts
+
+[extract_pgo.py](../tools/metal/extract_pgo.py) builds on the live-value scheduler. It can shorten the lifetime of a scalar used in the upper word of an unsigned sum. A value shifted left by 32 contributes zero to the low word, so the low word is unchanged and the high words can be added modulo 2³². The pass recognizes adjacent statements in the straight-line prefix of a generated `mk_entry`. It keeps the shift for any other consumers. The Apple compiler can then eliminate unused intermediates and read a grid coordinate close to its uses.
+
+Use `exact=True` only when the host guarantees a zero-offset, one-dimensional `dispatchThreads` with exactly the guard's count on every launch of this entry. The API also requires the caller to pass `exact_dispatch=True` at generation, binding and replay. Omit exact specialization for a padded or variable grid. The grid size and the maximum threads per threadgroup are independent.
+
+```python
+from tools.metal import extract_pgo
+
+plans = {
+    "default": {"schedule": "right"},
+    "exact": {"schedule": "right", "exact": True},
+    "scalar": {"schedule": "right", "exact": True, "vector": False},
+    "vector": {"schedule": "right", "exact": True, "vector": True},
+}
+target = entry, device, width
+programs = extract_pgo.variants(
+    metal_source, *target, grid, plans, exact_dispatch=True,
+)
+paths, rows = {}, {}
+for key, program in programs:
+    paths[key], rows[key] = build_and_inspect(key, program)
+names, reasons = extract_pgo.shortlist(rows, *target, register_words=40)
+library, timing = extract_pgo.residency.train(
+    {key: rows[key] for key in names}, paths, *target, measure_sweeps,
+)
+key = timing["winner"]
+binding = extract_pgo.bind(
+    metal_source, *target, grid, plans[key], rows[key], exact_dispatch=True,
+)
+selected_source = extract_pgo.apply(
+    metal_source, binding, *target, grid, exact_dispatch=True,
+)
+```
+
+The example assumes the source matches the selected schedules. A missing pattern raises an error. The optional `edits` list uses tuples of shift distance, policy, period and zero-based phase within that distance. For example, `[(16, "low", 4, 2)]` expresses the first member of every fourth selected pair as two complementary unsigned shifts, starting with the third pair. Each element restarts the count. Independent edits use the original pairs and reject overlapping replacements. The optional `ceiling` uses a name from [launch.py](../tools/metal/launch.py).
+
+Provide the same measurements and inspection records as above, including the highest zero-based register index in `analysis.highest_general_register`. Include the full tail and live execution mask when measuring pressure. The word budget prioritizes the shortlist. It cannot force register allocation. `finalist` identifies a low-pressure diagnostic build even when the paired timing decision keeps the reference. Check the regenerated library and native code against the binding before reuse. Measure occupancy separately on the target GPU.
+
+### Placing unsigned carries with native feedback
+
+[carry_sites.py](../tools/metal/carry_sites.py) identifies unsigned overflow tests in generated straight-line Metal. A site is the zero-based element index and the name of the scalar that holds the carry. The matcher checks that the wrapped sum and its two operands are defined in the same block. A comparison with the other addend tests the same overflow. Comparing an input with the complement of the other input removes the direct dependency on the sum. A zero-extended 64-bit addition can also supply the carry in its high word.
+
+[carry_placement.py](../tools/metal/carry_placement.py) rewrites sites before device compilation. Some forms fuse a carry into the next addition and require a single use. [carry_pgo.py](../tools/metal/carry_pgo.py) can try the short carries, their competitors and both sets. The caller supplies two disjoint lists of sites mapped from a device listing of this exact source. Inspect the compiled result of each change. The Metal compiler chooses the physical locations and can reuse a vacated half for a different carry.
+
+```python
+from tools.metal import carry_pgo
+
+target = entry, device, width
+paths, rows, edits = {}, {}, {}
+for key, changes, text in carry_pgo.variants(scheduled, short, competing):
+    paths[key], rows[key] = build_and_inspect(key, text)
+    edits[key] = changes
+goal = dict(words=40, count=len(short))
+names, reasons = carry_pgo.shortlist(rows, *target, **goal)
+library, timing = carry_pgo.residency.train(
+    {k: rows[k] for k in names}, paths, *target, measure_sweeps,
+)
+winner = timing["winner"]
+binding = carry_pgo.bind(
+    scheduled, *target, grid, edits[winner], rows[winner],
+)
+program = carry_pgo.apply(scheduled, binding, *target, grid)
+```
+
+Supply the same inspected records as for extract tuning. For each fully classified challenger, include the following additional data.
+
+- `origin.located` counts uniquely traced short carries. `origin.changed` counts those assigned a different register half.
+- `placement.main`, `placement.native` and `placement.highest` repeat the body digest, live summary and highest zero-based register index from that same build.
+- `placement.slot_conflicts` counts carries in the original slot overlapping any value above the word budget. Include replacements. `placement.blocked` counts high values without a continuously free lower word. `placement.boundaries` counts instruction boundaries with any high value live.
+
+The shortlist prioritizes the word budget, complete relocation, fewer conflicts than the starting count, and a lower register extent. The optional `finalist` function picks a diagnostic build by median time within that class. Use the paired training decision in `timing["winner"]` to choose the library. Repeat the upstream transformations and dispatch checks before replay. Check the linked library and native code against `binding["library"]` and `binding["native_text"]`. Measure occupancy using device counters.
+
+### Keeping whole registers available
+
+[whole_words.py](../tools/metal/whole_words.py) tests whether a compiled program's high values could share lower words without moving any existing lower assignments. Each interval begins at the definition and ends just before the final read completes. A new result can reuse a word read for the last time by that instruction. Only include a word in `continuous` if **both halves** are free for the entire interval. Account for every read, alias and intervening write, even an unused result.
+
+```python
+from tools.metal import whole_words
+
+ranges = [
+    dict(definition=5, last_read=11, word=40, halves=2, continuous=[4, 7]),
+    dict(definition=9, last_read=14, word=41, halves=2, continuous=[4]),
+]
+solution = whole_words.assign(ranges, words=40)
+assert solution == {"5": 7, "9": 4}
+```
+
+`assign` returns a simultaneous placement or `None`. It reserves an entire word for a half-width result as well. `diagnose` separates individually blocked values from a set of overlapping values whose choices conflict. A possible assignment describes the decoded live intervals. Only the device compiler chooses the actual register names.
+
+[whole_schedule.py](../tools/metal/whole_schedule.py) uses traced carry lifetimes to propose rewrites near blocked ranges. Supply the exact incoming schedule and a map of unique carry sites to their definition and final read. Recompute liveness after each compile. [whole_pgo.py](../tools/metal/whole_pgo.py) screens distinct scratch-free variants, checks their joint assignments and prefers an actual fit within the word budget. Its `finalist` is a diagnostic choice. Use the paired timing winner and a workload benchmark for production decisions.
+
+Include the same complete inspection and `live` records used for carry placement. The `placement` record contains `main`, `native`, `highest`, `boundaries`, `blocked`, the full `ranges` and `unused` lower word numbers. Store `assign` and `diagnose` results as `assignment` and `diagnosis`. For `avoid_mask`, repeat the assignment after removing word zero from every choice list. The screen recomputes the assignments. An empty set of high intervals has an empty assignment.
+
+[whole_repair.py](../tools/metal/whole_repair.py) handles one remaining four-byte threadgroup store and reload at offset zero in a program with no explicit threadgroup storage. It verifies the listing against the native body, then uses the first complete extract pair inside the spill as a hint for a source ordinal. Device compilation can reorder instructions. Inspect all three alternatives and compare their outputs before selecting one. The example assumes `default` is an already verified spill-free reference. Keep the spilling program separate.
+
+```python
+from tools.metal import whole_repair, whole_pgo
+
+target = entry, device, width
+plans = {}
+for key, plan, unit in whole_repair.variants(
+    scheduled, *target, grid, spilling_plan, spilling_row, listing,
+):
+    plans[key] = plan
+    paths[key], rows[key] = build_and_inspect(key, unit)
+names, excluded = whole_pgo.shortlist(rows, *target, words=40)
+library, timing = whole_pgo.residency.train(
+    {k: rows[k] for k in names}, paths, *target, measure_sweeps,
+)
+winner = timing["winner"]
+if winner in plans:
+    binding = whole_pgo.bind(
+        scheduled, *target, grid, plans[winner], rows[winner], words=40,
+    )
+    selected_source = whole_pgo.apply(scheduled, binding, *target, grid)
+```
+
+A plan contains a list of `[element, SSA name, policy]` entries in `changes`, an optional `extracts` list using the paired extract format and a `ceiling` from the launch tuner. Apply all upstream checks before reuse, particularly the exact dispatch guarantee. Compare the linked library and native text digests with `binding["carry"]` after recompilation. A ceiling is a compiler constraint. The host still supplies the launch width. Measure occupancy separately.
+
 ## Scheduling independent arithmetic
 
 Add `--schedule-arithmetic` to both profiling passes or to the Python profile driver. Device-function callers pass `schedule_arithmetic=True` to `pgo.emit` and `pgo.apply`. This mode keeps the ordinary baseline and the default rotation lowering. It explores two scheduling choices at widths two and four. The width here counts independent sequences in a single thread. It does not change the launch dimensions.

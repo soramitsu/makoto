@@ -119,4 +119,6 @@ to recover structured data by index.
 The compiler checks the declared contracts. The model makes heuristic
 predictions. A budget miss leaves unmeasured inputs unresolved. See the
 [review and benchmarks](../../docs/learn-minimize.md) for the algorithm,
-Rust API and limits on what can be inferred from a few calls.
+Rust API and limits on what can be inferred from a few calls. The
+[large-scale benchmark](scaling/README.md) compares Learn with five other
+solvers and measures how quickly they meet a target as dimension grows.

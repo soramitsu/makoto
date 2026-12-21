@@ -1,0 +1,79 @@
+// Each edge both emits a partial answer and selects one continuation.
+// STATES is the stop marker. Emit masks are disjoint along a fitted run.
+const STATES: usize = 8192;
+const OUTSIDE: u64 = 4294967296;
+
+#[derive(Copy)]
+struct Node {
+    part: usize,
+    low: usize,
+    high: usize,
+    emit: u32,
+    off: u32,
+    on: u32,
+}
+
+struct Frozen {
+    moves: Moves,
+    base: u32,
+    count: usize,
+    roots: [usize; 32],
+    used: usize,
+    nodes: [Node; STATES],
+}
+
+fn empty_model() -> Frozen {
+    let blank = Node { part: 0, low: STATES, high: STATES, emit: 0, off: 0, on: 0 };
+    Frozen { moves: empty_moves(), base: 0, count: 0, roots: [STATES; 32],
+             used: 0, nodes: [blank; STATES] }
+}
+
+fn respond(model: &Frozen, active: u128) -> u64 {
+    let mut word = model.base;
+    let count = model.count;
+    let size = model.used;
+    if count > 32 || size > STATES { return OUTSIDE; }
+    for i in 0usize..count {
+        let mut slot = model.roots[i];
+        for step in 0usize..LIMIT {
+            let j = slot;
+            if j >= size || j >= STATES { return OUTSIDE; }
+            let node = model.nodes[j];
+            if node.part >= model.moves.count || node.part >= LIMIT { return OUTSIDE; }
+            if (active & (1u128 <<% (node.part as% u32))) == 0 {
+                word = word | (node.off & node.emit);
+                slot = node.low;
+            } else {
+                word = word | (node.on & node.emit);
+                slot = node.high;
+            }
+            if slot == STATES { break; }
+            if slot <= j { return OUTSIDE; }
+        }
+        if slot != STATES { return OUTSIDE; }
+    }
+    word as u64
+}
+
+fn predict(model: &Frozen, row: &[u64; FIELDS]) -> u64 {
+    match selectors(&model.moves, &row) {
+        Some(active) => respond(&model, active),
+        None => OUTSIDE,
+    }
+}
+
+#[test]
+fn follow_shared_successor() {
+    let mut model = empty_model();
+    model.moves.count = 2;
+    model.count = 1;
+    model.roots[0] = 0;
+    model.used = 2;
+    model.nodes[0] = Node { part: 1, low: 1, high: 1, emit: 12, off: 8, on: 4 };
+    model.nodes[1] = Node { part: 0, low: STATES, high: STATES, emit: 3, off: 3, on: 0 };
+    let a = respond(&model, 0);
+    let b = respond(&model, 3);
+    model.nodes[1].high = 0;
+    let cycle = respond(&model, 3);
+    assert a == 11 && b == 4 && cycle == OUTSIDE;
+}

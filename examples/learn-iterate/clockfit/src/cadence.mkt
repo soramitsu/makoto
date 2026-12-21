@@ -1,0 +1,418 @@
+fn certify(r: &[Row], m: &[usize], w: &[usize]) -> bool
+    requires 0 < m.len() && m.len() < usize::MAX && w.len() == m.len()
+    ensures result ==> fit(r, m) && backed(r, m, w)
+{
+    let mut i = 0usize;
+    while i < m.len()
+        invariant i <= m.len()
+        invariant forall |j in 0..i| m[j] < m.len()
+        invariant forall |j in 0..i| w[j] < r.len() && r[w[j]].before == j && r[w[j]].after == m[j]
+        decreases m.len() - i
+    {
+        if m[i] >= m.len() || w[i] >= r.len() || r[w[i]].before != i || r[w[i]].after != m[i] {
+            return false;
+        }
+        proof {
+            assert forall |j in 0..i + 1| m[j] < m.len() by {
+                if j < i {
+                    assert m[j] < m.len();
+                } else {
+                    assert i == j;
+                }
+            };
+            assert forall |j in 0..i + 1|
+                w[j] < r.len() && r[w[j]].before == j && r[w[j]].after == m[j] by {
+                if j < i {
+                    assert w[j] < r.len() && r[w[j]].before == j && r[w[j]].after == m[j];
+                } else {
+                    assert i == j;
+                }
+            };
+        }
+        i = i + 1;
+    }
+    let mut k = 0usize;
+    while k < r.len()
+        invariant k <= r.len()
+        invariant forall |j in 0..k| explains(m, r[j])
+        decreases r.len() - k
+    {
+        if r[k].before >= m.len() || m[r[k].before] != r[k].after {
+            return false;
+        }
+        proof {
+            assert forall |j in 0..k + 1| explains(m, r[j]) by {
+                if j < k {
+                    assert explains(m, r[j]);
+                } else {
+                    assert j == k;
+                }
+            };
+        }
+        k = k + 1;
+    }
+    true
+}
+pub fn learn(r: &[Row], m: &mut [usize], w: &mut [usize]) -> bool {
+    if m.len() == 0 || m.len() == usize::MAX || w.len() != m.len() {
+        return false;
+    }
+    let mut j = 0usize;
+    while j < m.len()
+        invariant j <= m.len()
+        decreases m.len() - j
+    {
+        m[j] = usize::MAX;
+        j = j + 1;
+    }
+    let mut i = 0usize;
+    while i < r.len()
+        invariant i <= r.len()
+        decreases r.len() - i
+    {
+        let x = r[i].before;
+        if x >= m.len() {
+            return false;
+        }
+        m[x] = r[i].after;
+        w[x] = i;
+        i = i + 1;
+    }
+    certify(&r, &m, &w)
+}
+
+fn advance(m: &[usize], x: usize, n: usize) -> usize
+    requires valid(m) && x < m.len()
+    ensures result < m.len() && result == run(m, x as int, n as int)
+{
+    let mut z = x;
+    let mut i = 0usize;
+    while i < n
+        invariant i <= n && z < m.len() && z == run(m, x as int, i as int)
+        decreases n - i
+    {
+        proof {
+            target(m@, z as int);
+            assert run(m, x as int, i + 1) == step(m, z as int);
+        }
+        z = m[z];
+        i = i + 1;
+    }
+    z
+}
+fn clear(v: &mut [usize])
+    ensures v.len() == old(v).len() && occupied(v, v.len()) == 0
+    ensures forall |j in 0..v.len()| v[j] == 0
+{
+    let mut i = 0usize;
+    while i < v.len()
+        invariant i <= v.len()
+        invariant forall |j in 0..i| v[j] == 0
+        decreases v.len() - i
+    {
+        v[i] = 0;
+        proof {
+            assert forall |j in 0..i + 1| v[j] == 0 by {
+                if j < i {
+                    assert j != i;
+                } else {
+                    assert j == i;
+                }
+            };
+        }
+        i = i + 1;
+    }
+    proof {
+        empty(v@, v.len());
+    }
+}
+fn seek(m: &[usize], a: usize, b: usize, fast: bool, v: &mut [usize]) -> Visit
+    requires valid(m) && a < m.len() && b < m.len() && v.len() == m.len()
+    ensures v.len() == old(v).len() && found(m, a as int, b as int, result)
+{
+    clear(&mut v);
+    proof {
+        assert forall |j in 0..v.len()| stamped(m, a as int, j, v[j] as int, 0) by {
+            assert v[j] == 0;
+        };
+    }
+    let mut z = a;
+    let mut t = 0usize;
+    while t <= m.len()
+        invariant v.len() == m.len() && t <= m.len() && t == occupied(v, v.len())
+        invariant z < m.len() && z == run(m, a as int, t as int)
+        invariant forall |j in 1..t + 1| run(m, a as int, j) != b
+        invariant forall |j in 0..v.len()| stamped(m, a as int, j, v[j] as int, t as int)
+        decreases m.len() + 1 - t
+    {
+        let now = t + 1;
+        if fast {
+            proof {
+                target(m@, z as int);
+                assert run(m, a as int, now as int) == step(m, z as int);
+            }
+            z = m[z];
+        } else {
+            z = advance(&m, a, now);
+        }
+        if z == b {
+            return Visit { hit: now, prior: 0, stop: 0 };
+        }
+        if v[z] != 0 {
+            proof {
+                assert stamped(m, a as int, z as int, v[z] as int, t as int);
+            }
+            return Visit { hit: 0, prior: v[z], stop: now };
+        }
+        proof {
+            assert forall |j in 1..now + 1| run(m, a as int, j) != b by {
+                if j < now {
+                    assert run(m, a as int, j) != b;
+                } else {
+                    assert j == now;
+                }
+            };
+            mark(m@, a as int, v@, z as int, now);
+        }
+        v[z] = now;
+        t = now;
+    }
+    assert false;
+    Visit { hit: 0, prior: 0, stop: 0 }
+}
+pub fn calibrate(m: &[usize], a: usize, b: usize, fast: bool, v: &mut [usize]) -> Clock {
+    let first = seek(&m, a, b, fast, &mut v);
+    if first.hit == 0 {
+        return Clock { first: 0, period: 0, prior: first.prior, stop: first.stop };
+    }
+    let next = seek(&m, b, b, fast, &mut v);
+    Clock { first: first.hit, period: next.hit, prior: next.prior, stop: next.stop }
+}
+
+pub fn forecast(m: &[usize], c: Clock, x: usize) -> Option<Forecast> {
+    if c.first == 0 {
+        return None;
+    }
+    let a = advance(&m, x, c.first);
+    let b = advance(&m, a, c.period);
+    proof {
+        combine(m@, x as int, c.first as int, c.period as int);
+    }
+    Some(Forecast { a: a, b: b })
+}
+
+fn encode(i: usize, n: usize, j: usize) -> u128
+    ensures result == i * n + j
+{
+    proof {
+        wide(i as int, n as int, j as int);
+    }
+    i as u128 * (n as u128) + j as u128
+}
+fn verified(a: &[usize], b: &[usize], m: &[usize], v: &[Pair]) -> bool
+    requires valid(a) && valid(b) && 0 < m.len() && m.len() < usize::MAX
+    requires v.len() == m.len() && m.len() == a.len() * b.len()
+    ensures result ==> joint(a, b, m, v)
+{
+    let mut i = 0usize;
+    while i < m.len()
+        invariant i <= m.len()
+        invariant forall |k in 0..i| m[k] < m.len()
+        invariant forall |k in 0..i| linked(a, b, m, v, k)
+        decreases m.len() - i
+    {
+        let p = v[i];
+        if p.left >= a.len()
+            || p.right >= b.len()
+            || encode(p.left, b.len(), p.right) != i as u128 {
+            return false;
+        }
+        if m[i] >= m.len() || v[m[i]].left != a[p.left] || v[m[i]].right != b[p.right] {
+            return false;
+        }
+        proof {
+            assert linked(a, b, m, v, i as int);
+            assert forall |k in 0..i + 1| m[k] < m.len() by {
+                if k < i {
+                    assert m[k] < m.len();
+                } else {
+                    assert k == i;
+                }
+            };
+            assert forall |k in 0..i + 1| linked(a, b, m, v, k) by {
+                if k < i {
+                    assert linked(a, b, m, v, k);
+                } else {
+                    assert k == i;
+                }
+            };
+        }
+        i = i + 1;
+    }
+    true
+}
+pub fn synchronize(a: &[usize], b: &[usize], m: &mut [usize], v: &mut [Pair]) -> bool {
+    if m.len() == 0
+        || m.len() == usize::MAX
+        || v.len() != m.len()
+        || encode(a.len(), b.len(), 0) != m.len() as u128 {
+        return false;
+    }
+    let mut k = 0usize;
+    while k < m.len()
+        invariant k <= m.len()
+        decreases m.len() - k
+    {
+        let i = k / b.len();
+        let j = k % b.len();
+        if i >= a.len() || j >= b.len() {
+            return false;
+        }
+        let q = encode(a[i], b.len(), b[j]);
+        if q >= m.len() as u128 {
+            return false;
+        }
+        m[k] = q as usize;
+        v[k] = Pair { left: i, right: j };
+        k = k + 1;
+    }
+    verified(&a, &b, &m, &v)
+}
+
+// The shuffled log includes a repeated reading. No recurrence family
+// is assumed. The fitted graph has a transient and three disjoint cycles.
+fn demo(m: &mut [usize], v: &mut [usize]) -> bool
+    ensures m.len() == old(m).len() && v.len() == old(v).len()
+    ensures result ==> valid(m)
+{
+    let log = [
+        Row { before: 6, after: 5 },
+        Row { before: 0, after: 4 },
+        Row { before: 4, after: 1 },
+        Row { before: 1, after: 7 },
+        Row { before: 7, after: 3 },
+        Row { before: 2, after: 6 },
+        Row { before: 8, after: 8 },
+        Row { before: 4, after: 1 },
+        Row { before: 3, after: 7 },
+        Row { before: 5, after: 2 },
+    ];
+    learn(&log, &mut m, &mut v)
+}
+fn check_answer(p: Option<Forecast>, a: usize, b: usize) -> bool {
+    match p {
+        Some(w) => w.a == a && w.b == b,
+        None => false,
+    }
+}
+fn recover(fast: bool) -> bool {
+    let mut m = [0usize; 9];
+    let mut v = [99usize; 9];
+    let ok = demo(&mut m, &mut v);
+    if !ok {
+        return false;
+    }
+    let one = calibrate(&m, 0, 1, fast, &mut v);
+    let cyclic = calibrate(&m, 0, 7, fast, &mut v);
+    let self_gap = calibrate(&m, 2, 2, fast, &mut v);
+    let fixed = calibrate(&m, 8, 8, fast, &mut v);
+    let none = calibrate(&m, 2, 8, fast, &mut v);
+    let missing = match forecast(&m, none, 1) {
+        Some(_) => false,
+        None => true,
+    };
+    one.first == 2
+        && one.period == 0
+        && one.prior == 1
+        && one.stop == 3
+        && cyclic.first == 3
+        && cyclic.period == 2
+        && self_gap.first == 3
+        && self_gap.period == 3
+        && fixed.first == 1
+        && fixed.period == 1
+        && none.first == 0
+        && none.prior == 1
+        && none.stop == 4
+        && missing
+        && check_answer(forecast(&m, one, 2), 5, 5)
+        && check_answer(forecast(&m, cyclic, 1), 7, 7)
+        && check_answer(forecast(&m, cyclic, 2), 2, 5)
+}
+example recover(true) admits true;
+example recover(false) admits true;
+
+// Shared measurements 0->7 and 2->5 narrow 3+2k to 5+6k.
+// Replacing the second by 7->7 asks for both odd and even times.
+fn shared(fast: bool) -> bool {
+    let mut m = [0usize; 9];
+    let mut v = [0usize; 9];
+    let ok = demo(&mut m, &mut v);
+    if !ok {
+        return false;
+    }
+    let mut joined = [0usize; 81];
+    let mut coords = [Pair { left: 0, right: 0 }; 81];
+    let good = synchronize(&m, &m, &mut joined, &mut coords);
+    if !good {
+        return false;
+    }
+    let mut stamps = [0usize; 81];
+    let c = calibrate(&joined, 2, 68, fast, &mut stamps);
+    let impossible = calibrate(&joined, 7, 70, fast, &mut stamps);
+    c.first == 5 && c.period == 6 && impossible.first == 0 && check_answer(forecast(&m, c, 2), 5, 5)
+}
+example shared(true) admits true;
+example shared(false) admits true;
+
+fn invalid() -> bool {
+    let mut m = [0usize; 2];
+    let mut w = [0usize; 2];
+    let mut short = [0usize; 1];
+    let mut empty = [0usize; 0];
+    let log = [
+        Row { before: 0, after: 1 },
+        Row { before: 1, after: 0 },
+        Row { before: 1, after: 1 },
+    ];
+    let outside = [Row { before: 0, after: 2 }, Row { before: 1, after: 0 }];
+    let unknown = [Row { before: 0, after: 0 }, Row { before: 2, after: 0 }];
+    let a = learn(&log, &mut m, &mut w);
+    let b = learn(&log[0..1], &mut m, &mut w);
+    let c = learn(&log[0..2], &mut m, &mut short);
+    let d = learn(&outside, &mut m, &mut w);
+    let e = learn(&unknown, &mut m, &mut w);
+    let f = learn(&log, &mut empty, &mut w);
+    !a && !b && !c && !d && !e && !f
+}
+example invalid() admits true;
+
+#[test]
+fn rejects_missing_state() {
+    let row = [Row { before: 0, after: 0 }];
+    let mut m = [0usize; 2];
+    let mut w = [0usize; 2];
+    let ok = learn(&row, &mut m, &mut w);
+    if ok {
+        proof {
+            missing(row@, m@, w@);
+        }
+        assert false;
+    }
+}
+#[test]
+fn singleton_clock() {
+    let m = [0usize; 1];
+    let mut v = [9usize; 1];
+    proof {
+        assert forall |i in 0..m.len()| m[i] < m.len() by {
+            assert i == 0;
+        };
+    }
+    let c = calibrate(&m, 0, 0, true, &mut v);
+    proof {
+        complete(m@, 0, 0, c, 1);
+        assert run(m, 0, 1) == 0;
+    }
+    assert c.first == 1;
+}

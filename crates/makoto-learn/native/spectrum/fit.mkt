@@ -1,0 +1,373 @@
+// Transpose the fitting prefix in place. One bit per record in each
+// plane lets the moment scan evaluate 64 signs at once.
+const BLOCKS: usize = (TRAIN_ROWS + 63) / 64;
+
+#[derive(Copy)]
+struct Plane { data: [u64; BLOCKS] }
+
+#[derive(Copy)]
+struct Column {
+    bits: [Plane; 64],
+    change: u64,
+}
+
+fn put(p: &mut Plane, block: usize, x: u64) {
+    if block < BLOCKS { p.data[block] = x; }
+}
+
+fn transpose(c: &mut Column, n: usize) -> bool {
+    let mut yes = 0u64;
+    let mut no = 0u64;
+    let blocks = (n +% 63) / 64;
+    if blocks > BLOCKS || n > TRAIN_ROWS { return false; }
+    for b in 0usize..blocks {
+        let mut planes = [0u64; 64];
+        for r in 0usize..64 {
+            let i = b *% 64 +% r;
+            if i >= n { break; }
+            if i >= TRAIN_ROWS { return false; }
+            let x = c.bits[r].data[b];
+            yes = yes | x;
+            no = no | (!x);
+            let flag = 1u64 <<% (r as% u32);
+            let mut rest = x;
+            for j in 0usize..64 {
+                if rest == 0 { break; }
+                if rest % 2 == 1 { planes[j] = planes[j] | flag; }
+                rest = rest / 2;
+            }
+        }
+        for j in 0usize..64 {
+            put(&mut c.bits[j], b, planes[j]);
+        }
+    }
+    c.change = yes & no;
+    true
+}
+
+fn read_table(cols: &mut [Column; FIELDS], count: usize, layout: u8) -> bool {
+    for i in 0usize..count {
+        let row = training_row(i, layout);
+        for j in 0usize..FIELDS {
+            put(&mut cols[j].bits[i % 64], i / 64, row[j]);
+        }
+    }
+    for j in 0usize..FIELDS {
+        let ok = transpose(&mut cols[j], count);
+        if !ok { return false; }
+    }
+    true
+}
+
+fn population(x: u64) -> u64 {
+    let a = x -% ((x >> 1) & 0x5555555555555555u64);
+    let b = (a & 0x3333333333333333u64) +% ((a >> 2) & 0x3333333333333333u64);
+    let c = (b +% (b >> 4)) & 0x0f0f0f0f0f0f0f0fu64;
+    (c *% 0x0101010101010101u64) >> 56
+}
+
+// Signs are +1 for even parity, -1 for odd parity. Keep the most
+// strongly associated directions in one pass, before fitting any weight.
+#[derive(Copy)]
+struct Direction {
+    field: usize,
+    mask: u64,
+    strength: u64,
+    signs: Plane,
+}
+
+struct Basis {
+    size: usize,
+    capacity: usize,
+    entries: [Direction; TRAIN_ROWS],
+}
+
+struct Target {
+    count: usize,
+    ones: u64,
+    positive: Plane,
+}
+
+fn consider(basis: &mut Basis, col: &Column, field: usize, a: usize, b: usize,
+            y: &Target, blocks: usize, gain: u64) {
+    if blocks > BLOCKS || a >= 64 || b >= 64 { return; }
+    let primary = col.bits[a];
+    let other = col.bits[b];
+    let mut odd = 0u64;
+    let mut joint = 0u64;
+    for k in 0usize..blocks {
+        let mut x = primary.data[k];
+        if a != b { x = x ^ other.data[k]; }
+        odd = odd +% population(x);
+        joint = joint +% population(x & y.positive.data[k]);
+    }
+    // Absolute centered cross moment, in common units of 4 / n^2.
+    let xy = joint *% (y.count as u64);
+    let product = odd *% y.ones;
+    let magnitude = if xy > product { xy -% product } else { product -% xy };
+    let score = magnitude *% gain;
+    if score == 0 { return; }
+    let limit = basis.capacity;
+    if limit == 0 || limit > TRAIN_ROWS { return; }
+    let mut pos = basis.size;
+    if pos >= limit {
+        pos = limit - 1;
+        if score <= basis.entries[pos].strength { return; }
+    } else {
+        basis.size = pos +% 1;
+    }
+    for step in 0usize..limit {
+        if pos == 0 || pos >= TRAIN_ROWS { break; }
+        if basis.entries[pos - 1].strength >= score { break; }
+        basis.entries[pos] = basis.entries[pos - 1];
+        pos = pos - 1;
+    }
+    if pos >= TRAIN_ROWS { return; }
+    let mut signs = primary;
+    if a != b {
+        for k in 0usize..blocks {
+            signs.data[k] = signs.data[k] ^ other.data[k];
+        }
+    }
+    let mask = (1u64 <<% (a as% u32)) | (1u64 <<% (b as% u32));
+    basis.entries[pos] = Direction { field: field, mask: mask, strength: score, signs: signs };
+}
+
+fn screen(basis: &mut Basis, cols: &[Column; FIELDS], y: &Target,
+          gains: &[u64; FIELDS]) -> usize {
+    basis.size = 0;
+    let mut tried = 0usize;
+    if y.ones == 0 || y.ones == (y.count as u64) { return 0; }
+    let blocks = (y.count +% 63) / 64;
+    for field in 0usize..FIELDS {
+        let mut first = cols[field].change;
+        for a in 0usize..64 {
+            if first == 0 { break; }
+            if first % 2 == 1 {
+                let mut second = first;
+                for b in a..64 {
+                    if second == 0 { break; }
+                    if second % 2 == 1 {
+                        consider(&mut basis, &cols[field], field, a, b, &y, blocks, gains[field]);
+                        tried = tried +% 1;
+                    }
+                    second = second / 2;
+                }
+            }
+            first = first / 2;
+        }
+    }
+    tried
+}
+
+const UNIT: i64 = 65536;
+
+struct Weights {
+    intercept: i64,
+    values: [i64; TRAIN_ROWS],
+}
+
+fn dot(w: &Weights, basis: &Basis, block: usize, flag: u64) -> i64 {
+    let n = basis.size;
+    if block >= BLOCKS || n > TRAIN_ROWS { return 0; }
+    let mut score = w.intercept;
+    for k in 0usize..n {
+        let odd = (basis.entries[k].signs.data[block] & flag) != 0;
+        if odd { score = score -% w.values[k]; }
+        else { score = score +% w.values[k]; }
+    }
+    score
+}
+
+fn rounded(x: i64, d: u64) -> i64 {
+    if d == 0 { return 0; }
+    let mag = if x < 0 { 0i64 -% x } else { x };
+    let q = (((mag as% u64) +% d / 2) / d) as% i64;
+    if x < 0 { 0i64 -% q } else { q }
+}
+
+// Coordinate ascent in the box-constrained soft-margin dual. The
+// constant coordinate is regularized like all other directions.
+fn solve(y: &Target, basis: &Basis, limits: &[i64; TRAIN_ROWS], w: &mut Weights) -> bool {
+    let count = y.count;
+    let width = basis.size;
+    if width > TRAIN_ROWS || count > TRAIN_ROWS { return false; }
+    if y.ones == 0 || y.ones == (count as u64) {
+        w.intercept = if y.ones == 0 { -65536i64 } else { UNIT };
+        return true;
+    }
+    let norm = (width as u64) +% 1;
+    let mut alpha = [0i64; TRAIN_ROWS];
+    for sweep in 0usize..128 {
+        let mut changed = false;
+        for i in 0usize..count {
+            let block = i / 64;
+            if block >= BLOCKS { return false; }
+            let flag = 1u64 <<% ((i % 64) as% u32);
+            let sign = if (y.positive.data[block] & flag) != 0 { 1i64 } else { -1i64 };
+            let margin = sign *% dot(&w, &basis, block, flag);
+            let proposal = alpha[i] +% rounded(UNIT -% margin, norm);
+            let mut next = proposal;
+            if next < 0 { next = 0; }
+            if next > limits[i] { next = limits[i]; }
+            if next != alpha[i] {
+                changed = true;
+                let step = sign *% (next -% alpha[i]);
+                alpha[i] = next;
+                w.intercept = w.intercept +% step;
+                for k in 0usize..width {
+                    let odd = (basis.entries[k].signs.data[block] & flag) != 0;
+                    if odd { w.values[k] = w.values[k] -% step; }
+                    else { w.values[k] = w.values[k] +% step; }
+                }
+            }
+        }
+        if !changed { break; }
+    }
+    true
+}
+
+struct Report {
+    fields: usize,
+    tried: usize,
+    width: usize,
+    errors: usize,
+}
+
+struct Design {
+    capacity: usize,
+    gains: [u64; FIELDS],
+    limits: [i64; TRAIN_ROWS],
+    errors: [usize; TRAIN_ROWS],
+}
+
+fn train(model: &mut Spectrum, cols: &[Column; FIELDS], design: &mut Design,
+         labels: &[u32; TRAIN_ROWS], count: usize, report: &mut Report) -> bool {
+    if count == 0 || count > TRAIN_ROWS { return false; }
+    let empty = Direction { field: 0, mask: 0, strength: 0, signs: Plane { data: [0; BLOCKS] } };
+    let mut basis = Basis { size: 0, capacity: design.capacity, entries: [empty; TRAIN_ROWS] };
+    design.errors = [0; TRAIN_ROWS];
+    model.used = 0;
+    let mut mask = 2147483648u32;
+    for j in 0usize..32 {
+        let mut y = Target { count: count, ones: 0, positive: Plane { data: [0; BLOCKS] } };
+        for i in 0usize..count {
+            if (labels[i] & mask) != 0 {
+                let block = i / 64;
+                if block >= BLOCKS { return false; }
+                let flag = 1u64 <<% ((i % 64) as% u32);
+                y.positive.data[block] = y.positive.data[block] | flag;
+                y.ones = y.ones +% 1;
+            }
+        }
+        let tried = screen(&mut basis, &cols, &y, &design.gains);
+        report.tried = report.tried +% tried;
+        let n = basis.size;
+        if n > TRAIN_ROWS { return false; }
+        if n > report.width { report.width = n; }
+        let mut w = Weights { intercept: 0, values: [0; TRAIN_ROWS] };
+        let solved = solve(&y, &basis, &design.limits, &mut w);
+        if !solved { return false; }
+        // Retain eight fractional bits, then evaluate the deployed scores.
+        w.intercept = rounded(w.intercept, 256);
+        for k in 0usize..n {
+            let coeff = rounded(w.values[k], 256);
+            w.values[k] = coeff;
+            if coeff != 0 {
+                let at = model.used;
+                if at >= TERMS { return false; }
+                let d = basis.entries[k];
+                model.terms[at] = Term { field: d.field, mask: d.mask, weight: coeff };
+                model.used = at +% 1;
+            }
+        }
+        model.margins[j] = Margin { end: model.used, bias: w.intercept };
+        for i in 0usize..count {
+            let flag = 1u64 <<% ((i % 64) as% u32);
+            let score = dot(&w, &basis, i / 64, flag);
+            if (score > 0) != ((labels[i] & mask) != 0) { design.errors[i] = design.errors[i] +% 1; }
+        }
+        mask = mask / 2;
+    }
+    report.errors = 0;
+    for i in 0usize..count {
+        if design.errors[i] != 0 { report.errors = report.errors +% 1; }
+    }
+    true
+}
+
+// Pool coefficient energy over the entire response. One unit of
+// energy is a unit-margin weight squared. A bounded gain lets weak
+// directions compete again without making any field mandatory.
+fn rescale(model: &Spectrum, gains: &mut [u64; FIELDS]) -> bool {
+    let mut energy = [0u64; FIELDS];
+    let used = model.used;
+    if used > TERMS { return false; }
+    for i in 0usize..used {
+        let term = model.terms[i];
+        let j = term.field;
+        if j >= FIELDS { return false; }
+        energy[j] = energy[j] +% ((term.weight *% term.weight) as% u64);
+    }
+    for j in 0usize..FIELDS {
+        let denom = 65536u64 +% energy[j];
+        if denom == 0 { return false; }
+        gains[j] = 512 -% (16777216 / denom);
+    }
+    true
+}
+
+fn fit_options(model: &mut Spectrum, labels: &[u32; TRAIN_ROWS], count: usize,
+               layout: u8, refine: bool, share: bool) -> Report {
+    model.ready = false;
+    model.used = 0;
+    let mut report = Report { fields: 0, tried: 0, width: 0, errors: 0 };
+    if count == 0 || count > TRAIN_ROWS || count > 65536 { return report; }
+    let blank = Plane { data: [0; BLOCKS] };
+    let mut cols = [Column { bits: [blank; 64], change: 0 }; FIELDS];
+    let ok = read_table(&mut cols, count, layout);
+    if !ok { return report; }
+    report.fields = FIELDS;
+    let mut width = 1usize;
+    for j in 1usize..count {
+        if width *% width >= count { break; }
+        width = width +% 1;
+    }
+    let mut design = Design { capacity: width, gains: [256; FIELDS], limits: [UNIT; TRAIN_ROWS],
+                              errors: [0; TRAIN_ROWS] };
+    let pass = train(&mut model, &cols, &mut design, &labels, count, &mut report);
+    if !pass { return report; }
+    if refine && report.errors > 0 {
+        // Shared across the entire response. The slope of m/(1+m)
+        // discounts badly mismatched words while keeping every row.
+        for i in 0usize..count {
+            let d = (design.errors[i] as u64) +% 1;
+            design.limits[i] = rounded(UNIT, d *% d);
+        }
+        if share {
+            let scaled = rescale(&model, &mut design.gains);
+            if !scaled { return report; }
+        }
+        let mut trial = empty_model();
+        let mut second = Report { fields: FIELDS, tried: report.tried, width: 0, errors: 0 };
+        let done = train(&mut trial, &cols, &mut design, &labels, count, &mut second);
+        if !done { return report; }
+        if second.errors < report.errors {
+            model.used = trial.used;
+            model.margins = trial.margins;
+            model.terms = trial.terms;
+            report = second;
+        } else { report.tried = second.tried; }
+    }
+    model.ready = true;
+    report
+}
+
+fn fit_report(model: &mut Spectrum, labels: &[u32; TRAIN_ROWS], count: usize, layout: u8) -> Report {
+    fit_options(&mut model, &labels, count, layout, true, true)
+}
+
+fn fit(model: &mut Spectrum, labels: &[u32; TRAIN_ROWS], count: usize, layout: u8) -> bool {
+    let _ = fit_report(&mut model, &labels, count, layout);
+    model.ready
+}

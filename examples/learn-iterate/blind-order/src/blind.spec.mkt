@@ -1,0 +1,228 @@
+#[derive(Copy)]
+pub struct Fit {
+    pub states: usize,
+    pub misses: usize,
+    pub cutoff: usize,
+}
+
+// Occurrence number of symbol x in the prefix of length n.
+pub spec fn occurrences(log: Seq<u64>, x: int, n: int) -> int
+    decreases n
+{
+    if n <= 0 {
+        0
+    } else if n > log.len() {
+        0
+    } else {
+        occurrences(log, x, n - 1) + (if log[n - 1] == x { 1 } else { 0 })
+    }
+}
+
+pub spec fn prepared(log: Seq<u64>, profile: Seq<usize>) -> bool {
+    log.len() == profile.len()
+        && (forall |i in 0..log.len()| profile[i] == occurrences(log, log[i] as int, i + 1))
+}
+
+pub fn prepare(log: &[u64], profile: &mut [usize]) -> bool
+    ensures result == (log.len() == profile.len())
+    ensures result ==> prepared(log, profile);
+
+example prepare([8, 3, 8], [0, 0, 0] => [1, 1, 2]) admits true;
+example prepare([8, 3, 8], [0, 0, 0] => [1, 1, 1]) forbids true;
+
+// For any cutoff c, separate the first c occurrences of each symbol
+// from the excess observations. The excess can all be credited for free.
+spec fn early(log: Seq<u64>, c: int, i: int) -> bool {
+    if i < 0 || i >= log.len() { false } else { occurrences(log, log[i] as int, i + 1) <= c }
+}
+pub spec fn excess(log: Seq<u64>, c: int, n: int) -> int
+    decreases n
+{
+    if n <= 0 { 0 } else { excess(log, c, n - 1) + (if early(log, c, n - 1) { 0 } else { 1 }) }
+}
+
+spec fn share(log: Seq<u64>, c: int, x: int, n: int) -> int
+    decreases n
+{
+    if n <= 0 {
+        0
+    } else if n > log.len() {
+        0
+    } else {
+        let add = if log[n - 1] == x && early(log, c, n - 1) { 1 } else { 0 };
+        share(log, c, x, n - 1) + add
+    }
+}
+
+spec fn agrees(log: Seq<u64>, emit: Seq<u64>, state: Seq<usize>, m: int, i: int) -> bool {
+    0 <= i
+        && i < log.len()
+        && i < state.len()
+        && 0 <= state[i]
+        && state[i] < m
+        && state[i] < emit.len()
+        && emit[state[i]] == log[i]
+}
+
+pub spec fn hits(log: Seq<u64>, emit: Seq<u64>, state: Seq<usize>, m: int, n: int) -> int
+    decreases n
+{
+    if n <= 0 {
+        0
+    } else {
+        hits(log, emit, state, m, n - 1) + (if agrees(log, emit, state, m, n - 1) { 1 } else { 0 })
+    }
+}
+
+spec fn charged(log: Seq<u64>, emit: Seq<u64>, state: Seq<usize>, m: int, c: int, n: int) -> int
+    decreases n
+{
+    if n <= 0 {
+        0
+    } else if m <= 0 {
+        0
+    } else {
+        let add = if early(log, c, n - 1) {
+            if agrees(log, emit, state, m, n - 1) { 1 } else { 0 }
+        } else {
+            0
+        };
+        charged(log, emit, state, m, c, n - 1) + add
+    }
+}
+
+pub spec fn mass(c: int, m: int) -> int
+    decreases m
+{
+    if m <= 0 { 0 } else { mass(c, m - 1) + c }
+}
+
+pub spec fn realizes(log: Seq<u64>, emit: Seq<u64>, state: Seq<usize>, m: int) -> bool {
+    0 < m
+        && m <= emit.len()
+        && log.len() == state.len()
+        && (forall |i in 0..log.len()| 0 <= state[i] && state[i] < m)
+}
+
+pub spec fn optimal(log: Seq<u64>, emit: Seq<u64>, state: Seq<usize>, budget: int, f: Fit) -> bool {
+    let d = f.states as int;
+    let c = f.cutoff as int;
+    let best = hits(log, emit, state, d, log.len());
+    realizes(log, emit, state, d)
+        && c > 0
+        && f.misses <= budget
+        && best + f.misses == log.len()
+        && best == excess(log, c, log.len()) + mass(c, d)
+        && (d == 1 || best - c + budget < log.len())
+}
+pub fn audit(
+    log: &[u64],
+    budget: usize,
+    profile: &[usize],
+    emit: &[u64],
+    state: &[usize],
+    f: Fit,
+    fast: bool,
+) -> bool
+    requires fast ==> prepared(log, profile)
+    ensures result ==> optimal(log, emit, state, budget as int, f);
+
+example audit(
+    [8, 3, 8],
+    1,
+    [],
+    [8],
+    [0, 0, 0],
+    Fit { states: 1, misses: 1, cutoff: 2 },
+    false,
+) admits true;
+example audit(
+    [8, 3, 8],
+    1,
+    [],
+    [8],
+    [0, 0, 0],
+    Fit { states: 1, misses: 0, cutoff: 2 },
+    false,
+) forbids true;
+
+pub fn learn(
+    log: &[u64],
+    budget: usize,
+    profile: &[usize],
+    emit: &mut [u64],
+    state: &mut [usize],
+    fast: bool,
+) -> Fit
+    requires fast ==> prepared(log, profile)
+    ensures result.states > 0 ==> optimal(log, emit, state, budget as int, result)
+    ensures log.len() == 0 || state.len() != log.len() || emit.len() == 0 ==> result.states == 0;
+
+example learn([8, 3, 8], 1, [], [0] => [8], [9, 9, 9] => [0, 0, 0], false) admits Fit {
+    states: 1,
+    misses: 1,
+    cutoff: 2,
+};
+example learn([8, 3, 8], 1, [], [0] => [8], [9, 9, 9] => [0, 0, 0], false) forbids Fit {
+    states: 1,
+    misses: 2,
+    cutoff: 2,
+};
+// Realize each assigned sequence by a deterministic cycle. A state
+// may return to itself after a full circuit.
+pub spec fn step(d: int, s: int) -> int {
+    if s + 1 == d { 0 } else { s + 1 }
+}
+pub spec fn walk(d: int, s: int, t: int) -> int
+    decreases t
+{
+    if t <= 0 { s } else { step(d, walk(d, s, t - 1)) }
+}
+
+pub fn advance(d: usize, s: usize) -> usize
+    requires s < d
+    ensures result < d && result == step(d as int, s as int);
+pub fn gap(d: usize, s: usize, y: usize) -> usize
+    requires s < d && y < d
+    ensures 1 <= result && result <= d
+    ensures walk(d as int, s as int, result as int) == y;
+example advance(4, 3) == 0;
+example advance(4, 2) != 0;
+example gap(4, 3, 1) admits 2;
+example gap(4, 3, 1) forbids 0;
+
+// A different hidden machine uses one fresh state per observation,
+// an optional inserted block after sample p and a self-loop at the end.
+pub spec fn at(p: int, h: int, i: int) -> int {
+    if i <= p { i } else { i + h }
+}
+pub spec fn chain(n: int, t: int) -> int {
+    if t < n { t } else { n }
+}
+pub spec fn signal(log: Seq<u64>, p: int, h: int, allow: bool, v: int, x: int) -> int {
+    if x < 0 || x >= log.len() + h {
+        v
+    } else if allow && h == 0 && x == p {
+        v
+    } else if x <= p && x < log.len() {
+        log[x] as int
+    } else if x > p + h && 0 <= x - h && x - h < log.len() {
+        log[x - h] as int
+    } else {
+        v
+    }
+}
+
+pub fn instant(p: usize, h: u64, i: usize) -> u128
+    ensures result == at(p as int, h as int, i as int);
+pub fn alternative(log: &[u64], budget: usize, p: usize, h: u64, v: u64, t: u128) -> u64
+    requires p < log.len()
+    ensures result
+        == signal(log, p as int, h as int, budget > 0, v as int, chain(log.len() + h, t as int))
+    ensures t == p + h && (h > 0 || budget > 0) ==> result == v
+    ensures t == p && budget == 0 ==> result == log[p];
+
+example instant(3, 5, 4) == 9;
+example instant(3, 5, 3) != 8;
+example alternative([5, 1, 1], 1, 1, 0, 9, 1) == 9;
+example alternative([5, 1, 1], 0, 1, 0, 9, 1) != 9;

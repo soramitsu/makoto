@@ -1,6 +1,10 @@
 mod accumulators;
 mod bit_width;
 mod boolean;
+mod bounded_ceil;
+mod bounded_counter;
+mod bounded_product;
+mod byte_match;
 mod checked_add;
 mod checked_scale;
 mod core02;
@@ -10,6 +14,7 @@ mod lexicographic;
 mod loops;
 mod lowering;
 mod optimizations;
+mod predicate;
 mod reductions;
 mod rust_inline;
 mod saturating;

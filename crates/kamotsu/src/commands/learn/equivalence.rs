@@ -1,8 +1,10 @@
 //! A finite-domain proof compares the *checked programs* with contract
 //! checking enabled, independently of the learner and its training data.
 //! The conclusion concerns returned rows under ordinary interpreter
-//! allocation. It does not cover capacity, allocation failure or other inputs.
+//! allocation by default. An explicit all-outcomes domain also explores
+//! every reachable allocation failure prefix, including failure retries.
 mod domain;
+mod failures;
 #[cfg(test)]
 mod tests;
 
@@ -23,7 +25,7 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Json, String> {
     serde_json::to_value(domain).map_err(|e| e.to_string())
 }
 
-fn result(run: &Run, layout: Rows) -> Result<&[Value], String> {
+pub(super) fn returned(run: &Run) -> Result<&Value, String> {
     if !fit::clean_run(run)
         || run.stats.unknown != 0
         || run.stats.unexplored_ghost_branches != 0
@@ -36,7 +38,11 @@ fn result(run: &Run, layout: Rows) -> Result<&[Value], String> {
     let Outcome::Returned(value) = &run.outcome else {
         return Err(format!("did not return normally ({:?})", run.outcome));
     };
-    layout.unpack(value)
+    Ok(value)
+}
+
+fn result(run: &Run, layout: Rows) -> Result<&[Value], String> {
+    layout.unpack(returned(run)?)
 }
 
 pub(super) fn prove(
@@ -66,6 +72,13 @@ pub(super) fn prove(
     let constants = interpreter.check_constants().map_err(|e| e.to_string())?;
     if !constants.ok() || !constants.undecided.is_empty() {
         return Err("constant checking failed or was inconclusive".into());
+    }
+    if spec.failures() {
+        let mut proof = failures::prove(&interpreter, &plan, rows, teacher, target)?;
+        proof["domain"] = domain.clone();
+        proof["teacher_digest"] = json!(teacher_digest);
+        proof["candidate_digest"] = json!(candidate_digest);
+        return Ok(proof);
     }
     let mut inputs = 0;
     let (mut teacher_steps, mut candidate_steps, mut output_rows) = (0u64, 0u64, 0usize);

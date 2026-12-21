@@ -237,7 +237,7 @@ Core and its evidence. A binary release also records the reproducible native exe
 | `formal/lean/` | The trusted logic prelude and the untrusted proof library and automation (Lean 4.30, core only) |
 | `formal/saniwa/` | The evidence exporter and the kernel replay driver |
 | [`examples/`](examples/) | The seven acceptance packages, a verified parallel map and a Norito binary that decodes a frame. |
-| [Learning functions](docs/learn.md) | Use `kamotsu learn` to benchmark and verify [integer models](examples/learn-general/README.md), [eight-hop graph networks](examples/learn-deep-graph/README.md), [node and edge features](examples/learn-features/README.md), [vector hidden states](examples/learn-hidden/README.md), [per-node outputs](examples/learn-outputs/README.md), [variable-length graph results](examples/learn-variable-graph/README.md), [stack-safe tree folds](examples/learn-fold/README.md), [vector tree folds](examples/learn-hidden-fold/README.md), [tree outputs](examples/learn-tree-outputs/README.md), [learned output lengths](docs/learn.md#learn-how-many-rows-to-return), [equivalence proofs](docs/learn.md#prove-equivalence-to-a-teacher), [sequence models](examples/learn-shapes/README.md) and [scalar and lookup functions](examples/learn/README.md). |
+| [Learning functions](docs/learn.md) | Use `kamotsu learn` to benchmark and verify [integer models](examples/learn-general/README.md), [eight-hop graph networks](examples/learn-deep-graph/README.md), [node and edge features](examples/learn-features/README.md), [vector hidden states](examples/learn-hidden/README.md), [per-node outputs](examples/learn-outputs/README.md), [variable-length graph results](examples/learn-variable-graph/README.md), [stack-safe tree folds](examples/learn-fold/README.md), [vector tree folds](examples/learn-hidden-fold/README.md), [tree outputs](examples/learn-tree-outputs/README.md), [learned output lengths](docs/learn.md#learn-how-many-rows-to-return), [sequence generation](docs/learn.md#generate-a-sequence), [long graph and tree sequences](docs/learn.md#generate-longer-sequences), [learned stopping conditions](docs/learn.md#learn-when-to-stop), [custom predicates](docs/learn.md#learn-or-supply-a-stopping-predicate), [learned stopping functions](docs/learn.md#learn-a-stopping-function), [unseen states](docs/learn.md#learn-a-stop-rule-for-unseen-states), [loop fusion](examples/learn-fusion/README.md), [nested fusion](examples/learn-nested-fusion/README.md), [dependent fusion](examples/learn-dependent-fusion/README.md), [loop-carried dependencies](examples/learn-prefix-fusion/README.md), [verified graph and tree optimizations](docs/learn.md#verify-optimized-models-in-makoto), [loop invariant discovery](docs/learn.md#discover-a-loop-invariant), [multivariate polynomials](docs/learn.md#learn-multivariate-polynomial-invariants), [coupled polynomial invariants](docs/learn.md#learn-two-coupled-loop-states), [boxed-tree allocation](examples/learn-stack-reuse/README.md), [stack-safe traversal, allocation and cleanup](docs/learn.md#choose-a-stack-safe-traversal), [independent tree pruning schedules](docs/learn.md#compare-separate-boxed-tree-visitors), [allocation retries](examples/learn-allocations/README.md), [equivalence proofs](docs/learn.md#prove-equivalence-to-a-teacher), [sequence models](examples/learn-shapes/README.md) and [scalar and lookup functions](examples/learn/README.md). |
 | [Minimizing a function](examples/learn-minimize/README.md) | Find a low-cost input with `kamotsu learn --minimize`. See the [literature review and benchmarks](docs/learn-minimize.md) for full-width integer search and stopping criteria. |
 | [Metal backend and tuner](docs/metal.md) | Emit a checked function as Metal, rank launch settings on a Mac and test the fastest candidate against reference output. |
 | `docs/` | The founding outline and the design-review rounds that shaped the specification |
@@ -372,6 +372,18 @@ toolchain. To build its formal libraries, run `(cd formal/lean && lake build)`.
 `kamotsu prove --lean-proofs` selects that profile for a separate proof-production run.
 The Lean producer's default timeout is 120 seconds per step and can be set with
 `SANIWA_PRODUCER_SECONDS` from 1 through 1800.
+
+## A first lesson in Makoto 0.2
+
+Use `use pantry::{paw, MILK};` to bring two names into a lesson together.
+A [constant function](kotowari/01-language.md#821-constant-functions) can read
+a byte string or fill an array while the compiler builds the program.
+
+Run `kamotsu test --classroom` for [Pip's hints](docs/classroom.md) beside
+the original errors. If an eligible test assertion stays open under
+`makoto-linear/4`, Kamotsu explains how to opt in to replay under
+`makoto-linear/5`. Run `kamotsu build --explain-performance` to
+[see the compiler's decisions](docs/performance.md) for each function.
 
 ## Unit tests and line coverage
 

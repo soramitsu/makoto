@@ -1,0 +1,79 @@
+// A single truth code, shared by every position of the word. Bit
+// x + 2*y + 4*z of the code is the answer for that input triple.
+#[derive(Copy)]
+struct Operand {
+    field: usize,
+    broadcast: bool,
+    rotation: u32,
+    mix: u32,
+    flip: u32,
+}
+
+#[derive(Copy)]
+struct Operation {
+    ready: bool,
+    relaxed: bool,
+    arity: usize,
+    code: u32,
+    left: Operand,
+    right: Operand,
+    third: Operand,
+}
+
+fn plain(field: usize, flag: bool) -> Operand {
+    Operand { field: field, broadcast: flag, rotation: 0, mix: 0, flip: 0 }
+}
+
+fn empty_model() -> Operation {
+    let zero = plain(FIELDS, false);
+    Operation { ready: false, relaxed: false, arity: 0, code: 0,
+                left: zero, right: zero, third: zero }
+}
+
+fn rotate(x: u32, r: u32) -> u32 {
+    let amount = r % 32;
+    if amount == 0 { return x; }
+    (x >> amount) | (x <<% ((32u32 -% amount) % 32))
+}
+
+fn previous(x: u32) -> u32 {
+    (x <<% 1) | (x >> 31)
+}
+
+fn operation(code: u32, x: u32, y: u32, z: u32) -> u32 {
+    let mut out = 0u32;
+    if (code & 1) != 0 { out = out | ((!x) & (!y) & (!z)); }
+    if (code & 2) != 0 { out = out | (x & (!y) & (!z)); }
+    if (code & 4) != 0 { out = out | ((!x) & y & (!z)); }
+    if (code & 8) != 0 { out = out | (x & y & (!z)); }
+    if (code & 16) != 0 { out = out | ((!x) & (!y) & z); }
+    if (code & 32) != 0 { out = out | (x & (!y) & z); }
+    if (code & 64) != 0 { out = out | ((!x) & y & z); }
+    if (code & 128) != 0 { out = out | (x & y & z); }
+    out
+}
+
+fn read_operand(op: Operand, row: &[u64; FIELDS]) -> u32 {
+    let j = op.field;
+    if j >= FIELDS { return 0; }
+    let mut x = row[j] as% u32;
+    if op.broadcast { x = 0u32 -% (x % 2); }
+    transform(op, x)
+}
+
+fn transform(op: Operand, x: u32) -> u32 {
+    let v = rotate(x, op.rotation);
+    v ^ (previous(v) & op.mix) ^ op.flip
+}
+
+fn predict(model: &Operation, row: &[u64; FIELDS]) -> Option<u32> {
+    if !model.ready || model.arity > 3 { return None; }
+    if model.arity == 0 { return Some(model.code); }
+    if model.code >= 256 || model.left.field >= FIELDS { return None; }
+    if model.arity >= 2 && model.right.field >= FIELDS { return None; }
+    if model.arity == 3 && model.third.field >= FIELDS { return None; }
+    let x = read_operand(model.left, &row);
+    let y = read_operand(model.right, &row);
+    let z = read_operand(model.third, &row);
+    Some(operation(model.code, x, y, z))
+}

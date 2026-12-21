@@ -167,26 +167,25 @@ impl Shape {
     }
 
     pub(super) fn check_signature(p: &Program, teacher: FnId, target: FnId) -> Result<(), String> {
-        let (a, b) = (p.func(teacher), p.func(target));
-        if !a.requires.is_empty() || !b.requires.is_empty() {
-            return Err("general learning needs functions without preconditions".into());
-        }
-        if a.ret != b.ret || a.params.len() != b.params.len() {
-            return Err("learning needs matching parameter and result types".into());
-        }
-        if a.params.is_empty() {
-            return Err("learning needs at least one input".into());
-        }
-        for (u, v) in a.params.iter().zip(&b.params) {
-            let ty = &b.locals[v.local.index()].ty;
-            if u.mode != v.mode || &a.locals[u.local.index()].ty != ty {
-                return Err("learning needs matching parameter types and modes".into());
-            }
-            if !matches!(v.mode, ParamMode::Value | ParamMode::Ref) {
-                return Err("learning accepts only values and shared references".into());
-            }
+        Self::matching_signature(p, teacher, target)?;
+        if p.func(target)
+            .params
+            .iter()
+            .any(|v| !matches!(v.mode, ParamMode::Value | ParamMode::Ref))
+        {
+            return Err("learning accepts only values and shared references in this mode. For mutable transitions use learn --synthesize with --equivalence full-state or --equivalence lean-full-state".into());
         }
         Ok(())
+    }
+
+    // The strict state comparison also supports mutable parameters. Fitting
+    // and finite-domain checks still require check_signature above.
+    pub(super) fn matching_signature(
+        p: &Program,
+        teacher: FnId,
+        target: FnId,
+    ) -> Result<(), String> {
+        makoto_core::equivalence::matching_signature(p, teacher, target)
     }
 
     pub(super) fn inputs(&self) -> Vec<Bounds> {

@@ -1,0 +1,62 @@
+// Sparse affine response in signed coordinates. A mask selects a
+// Walsh character. The bias is the coefficient of the empty mask.
+const TERMS: usize = TRAIN_ROWS * 32;
+
+#[derive(Copy)]
+struct Term {
+    field: usize,
+    mask: u64,
+    weight: i64,
+}
+
+#[derive(Copy)]
+struct Margin {
+    end: usize,
+    bias: i64,
+}
+
+struct Spectrum {
+    ready: bool,
+    used: usize,
+    margins: [Margin; 32],
+    terms: [Term; TERMS],
+}
+
+fn empty_model() -> Spectrum {
+    let zero = Term { field: 0, mask: 0, weight: 0 };
+    Spectrum { ready: false, used: 0, margins: [Margin { end: 0, bias: 0 }; 32],
+               terms: [zero; TERMS] }
+}
+
+fn character(value: u64, mask: u64) -> i64 {
+    let x = value & mask;
+    let a = x ^ (x >> 32);
+    let b = a ^ (a >> 16);
+    let c = b ^ (b >> 8);
+    let d = c ^ (c >> 4);
+    let e = d ^ (d >> 2);
+    if (e ^ (e >> 1)) % 2 == 0 { 1i64 } else { -1i64 }
+}
+
+fn predict(model: &Spectrum, row: &[u64; FIELDS]) -> Option<u32> {
+    if !model.ready || model.used > TERMS { return None; }
+    let mut word = 0u32;
+    let mut start = 0usize;
+    for j in 0usize..32 {
+        let m = model.margins[j];
+        let end = m.end;
+        if end < start || end > model.used || end > TERMS { return None; }
+        let mut score = m.bias;
+        for k in start..end {
+            let term = model.terms[k];
+            let field = term.field;
+            if field >= FIELDS { return None; }
+            score = score +% term.weight *% character(row[field], term.mask);
+        }
+        word = word +% word;
+        if score > 0 { word = word +% 1; }
+        start = end;
+    }
+    if start != model.used { return None; }
+    Some(word)
+}

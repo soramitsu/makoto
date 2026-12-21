@@ -1,0 +1,72 @@
+// Each successful split gives two nonempty children. A tree trained
+// on n rows therefore uses at most 2*n-1 nodes, regardless of arity.
+const NODES: usize = 2 * TRAIN_ROWS - 1;
+const PERIOD: usize = 12;
+
+#[derive(Copy)]
+struct Node {
+    field: usize,
+    scale: u64,
+    child: usize,
+    answer: u32,
+    branch: [u8; PERIOD],
+}
+
+fn leaf(answer: u32) -> Node {
+    Node { field: 0, scale: 0, child: 0, answer: answer, branch: [2; PERIOD] }
+}
+
+#[derive(Copy)]
+struct Tree {
+    size: usize,
+    nodes: [Node; NODES],
+}
+
+struct Periodic {
+    ready: bool,
+    used: usize,
+    trees: [Tree; 32],
+}
+
+fn empty_model() -> Periodic {
+    let blank = Tree { size: 0, nodes: [leaf(0); NODES] };
+    Periodic { ready: false, used: 0, trees: [blank; 32] }
+}
+
+// Arithmetic on the entire scalar, including positions above the
+// width of the answer. A scale of zero is reserved for a leaf.
+fn residue(x: u64, scale: u64) -> usize {
+    if scale == 0 { return PERIOD; }
+    ((x / scale) % 12) as% usize
+}
+
+fn response(tree: &Tree, row: &[u64; FIELDS]) -> u32 {
+    let n = tree.size;
+    if n > NODES { return 2; }
+    let mut at = 0usize;
+    for step in 0usize..n {
+        if at >= n || at >= NODES { return 2; }
+        let node = tree.nodes[at];
+        if node.scale == 0 { return node.answer; }
+        let j = node.field;
+        if j >= FIELDS || node.child <= at || node.child >= n { return 2; }
+        let key = residue(row[j], node.scale);
+        if key >= PERIOD { return 2; }
+        let side = node.branch[key];
+        if side == 2 { return node.answer; }
+        if side > 1 { return 2; }
+        at = node.child +% (side as usize);
+    }
+    2
+}
+
+fn predict(model: &Periodic, row: &[u64; FIELDS]) -> Option<u32> {
+    if !model.ready { return None; }
+    let mut word = 0u32;
+    for j in 0usize..32 {
+        let y = response(&model.trees[j], &row);
+        if y > 1 { return None; }
+        word = word +% word +% y;
+    }
+    Some(word)
+}

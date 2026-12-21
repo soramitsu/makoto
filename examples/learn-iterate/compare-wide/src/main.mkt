@@ -1,0 +1,160 @@
+mod clockjoin;
+use spacedstate::Node;
+use spacedstate::Reading;
+use spacedstate::Query;
+use spacedstate::Hop;
+use spacedstate::Witness;
+
+// Recheck the actual state visits, delays and emission after the last
+// report. Both explanations of the relaxed stream must replay.
+fn replay(r: &[Reading], nodes: &[Node], w: Witness, fast: bool) -> bool
+    requires r.len() <= 130 && 1 <= nodes.len() && nodes.len() <= 65
+{
+    let d = nodes.len();
+    let mut score = [0usize; 65];
+    let mut work = [0usize; 65];
+    let mut path = [Hop { source: 999, delay: 0 }; 130];
+    let q = Query { tick: 1, hidden: false };
+    let ok = spacedstate::trace(
+        &r,
+        &nodes,
+        0,
+        q,
+        w,
+        fast,
+        &mut score[0..d],
+        &mut work[0..d],
+        &mut path[0..r.len()],
+    );
+    if !ok {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < r.len()
+        invariant i <= r.len()
+        decreases r.len() - i
+    {
+        let h = path[i];
+        if h.delay < r[i].lo || h.delay > r[i].hi {
+            return false;
+        }
+        let mut s = h.source;
+        let mut k = 0usize;
+        while k < h.delay
+            invariant k <= h.delay
+            decreases h.delay - k
+        {
+            if s >= d {
+                return false;
+            }
+            s = nodes[s].next;
+            k = k + 1;
+        }
+        let expected = if i + 1 < r.len() { path[i + 1].source } else { w.state };
+        if s >= d || s != expected || nodes[s].value != r[i].value {
+            return false;
+        }
+        i = i + 1;
+    }
+    if w.state >= d {
+        return false;
+    }
+    let t = nodes[w.state].next;
+    t < d && w.prediction == nodes[t].value as i128
+}
+
+fn compare(n: usize, fast: bool, relaxed: bool) -> bool {
+    if n < 2 || n > 65 {
+        return false;
+    }
+    let count = 2 * n;
+    let mut raw = [0u64; 130];
+    raw[0] = 1;
+    raw[n] = 1;
+    let mut z = [0usize; 130];
+    let f = wide::learn(&raw[0..count], &mut z[0..count], fast);
+    if f.states != n || f.entry != 0 {
+        return false;
+    }
+    let y = wide::forecast(&raw[0..count], f.states, f.entry);
+    if y != 1 {
+        return false;
+    }
+
+    // Sensor assignments come from the clock fit, including the
+    // withheld zero. The one-step graph comes from the order fit.
+    let mut labels = [-1i64; 65];
+    let ok = clockjoin::resolve(&raw[0..count], y, fast, &mut labels[0..n]);
+    if !ok {
+        return false;
+    }
+    let mut nodes = [Node { next: 0, rank: 0, open: false, value: 0 }; 65];
+    let mut j = 0usize;
+    while j < n
+        invariant j <= n
+        decreases n - j
+    {
+        let s = wide::advance(f.states, f.entry, j);
+        nodes[j] = Node { next: s, rank: 0, open: false, value: labels[j] };
+        j = j + 1;
+    }
+
+    // On the first lap either one or two ticks can elapse between
+    // reports. The second lap either pins unit delays or relaxes them.
+    let mut log = [Reading { lo: 1, hi: 1, value: 0 }; 130];
+    let mut i = 0usize;
+    while i < count
+        invariant i <= count
+        decreases count - i
+    {
+        if raw[i] > 1 {
+            return false;
+        }
+        let hi = if relaxed || i <= n { 2usize } else { 1usize };
+        log[i] = Reading { lo: 1, hi: hi, value: raw[i] as i64 };
+        i = i + 1;
+    }
+    let mut score = [0usize; 65];
+    let mut work = [0usize; 65];
+    let q = Query { tick: 1, hidden: false };
+    let g = spacedstate::learn(
+        &log[0..count],
+        &nodes[0..n],
+        0,
+        q,
+        fast,
+        &mut score[0..n],
+        &mut work[0..n],
+    );
+    if g.status < 2 || !replay(&log[0..count], &nodes[0..n], g.first, fast) {
+        return false;
+    }
+    if !relaxed || n == 2 {
+        return g.status == 2 && g.first.prediction == y as i128 && g.first.state == n - 1;
+    }
+    g.status == 3
+        && g.first.prediction != g.second.prediction
+        && ((g.first.prediction == 1 && g.second.prediction == 0)
+            || (g.first.prediction == 0 && g.second.prediction == 1))
+        && replay(&log[0..count], &nodes[0..n], g.second, fast)
+}
+example compare(2, false, false) admits true;
+example compare(2, true, false) admits true;
+example compare(1, true, false) admits false;
+example compare(66, false, false) admits false;
+
+fn main() -> u8 {
+    if !compare(2, false, false) || !compare(2, true, false) {
+        return 1;
+    }
+    if !compare(3, false, true) || !compare(3, true, true) {
+        return 2;
+    }
+    if !compare(65, false, false) || !compare(65, true, false) {
+        return 3;
+    }
+    if !compare(65, false, true) || !compare(65, true, true) {
+        return 4;
+    }
+    0
+}

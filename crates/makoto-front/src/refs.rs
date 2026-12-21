@@ -146,6 +146,10 @@ pub(crate) fn collect(env: &Env, loaded: &Loaded) -> References {
         push(Def::Const(i), ItemKind::Constant, &[c.src.item.span], &mut items);
     }
 
+    let first_const_fn = items.len();
+    for (i, (src, _)) in env.const_fns.iter().enumerate() {
+        push(Def::ConstFn(i), ItemKind::Function, &[src.item.span], &mut items);
+    }
     let first_trait = items.len();
     for (i, (src, _)) in env.traits.decls.iter().enumerate() {
         push(Def::Trait(i), ItemKind::Trait, &[src.item.span], &mut items);
@@ -158,6 +162,7 @@ pub(crate) fn collect(env: &Env, loaded: &Loaded) -> References {
         Def::Lemma(i) => env.mono.source_count + env.mono.spec_count + i,
         Def::Type(i) => types[i],
         Def::Const(i) => first_const + i,
+        Def::ConstFn(i) => first_const_fn + i,
     };
     let mut references = Vec::new();
     for (&(span, def), cx) in &env.observed {
@@ -199,6 +204,7 @@ fn def_name(env: &Env, def: Def) -> String {
         Def::Lemma(i) => env.member_name(env.lemmas[i].src.imp, &env.lemmas[i].name),
         Def::Type(i) => env.types[i].name.clone(),
         Def::Const(i) => env.consts[i].name.clone(),
+        Def::ConstFn(i) => env.const_fns[i].1.name.name.clone(),
     }
 }
 

@@ -62,9 +62,9 @@ noisy or expensive experiments to a compiler tool.
   [Tang, Kudva and Paulson, AISTATS 2026](https://proceedings.mlr.press/v300/tang26c.html)
   learn curvature in low-dimensional subspaces. Together these results
   argue for testing simple local models before fitting all interactions.
-  For inexpensive calls, Learn tries a single coordinate at a time and
-  occasionally changes several. A rotated cost surface tests a weakness of
-  this choice. Joint models are worth comparing when each call is expensive.
+  Learn uses one-dimensional models for small boxes and joint steps in
+  shuffled groups of coordinates for larger boxes. A rotated cost surface
+  tests whether these groups capture enough of the interactions.
 * [Malherbe and Vayatis, ICML 2017](https://proceedings.mlr.press/v70/malherbe17a.html)
   analyze sequential optimization under a Lipschitz condition, a bound on
   how quickly the objective changes with distance. [Almasi, Anahideh and
@@ -96,24 +96,618 @@ test the particular heuristic implemented in Makoto.
    midpoint and the all-low and all-high corners. It never forms the product
    of the widths. Each call adds one input and its measured score to the
    model. The best input changes only on a strict improvement.
-3. On a line through the best input, collect only points whose other
-   coordinates match. Test missing endpoints. For a gap of width `w`
+3. For fewer than eight movable coordinates, search along a line through
+   the best input. Use the last 64 observations and the incumbent, keeping
+   only points whose other coordinates match. Test missing endpoints. For a gap of width `w`
    between measured costs `a` and `b`, imagine descending from both ends
    at the same estimated rate `k`. Their lines cross at a distance
    `(w - |a - b| / k) / 2` from the cheaper end. The optimizer scores the
    predicted improvement across gaps. It rounds the slope using integers
    or their reciprocals and can bisect a gap when the crossing gives no
    progress. A local parabola through three neighboring observations can
-   also propose a step on smooth objectives.
-4. Periodically, or if a local proposal runs out, generate eight candidates
-   across the box or by changing subsets of the current best input.
-   A nearest-neighbor model predicts each candidate's cost. Selection
-   favors low predicted costs and distance from measured points, with
-   periodic pure exploration. Already queried inputs are skipped. A
-   mixed-radix cursor can always produce an unseen point or detect
-   exhaustion. On a supplied pool, start with row zero and update the
-   nearest measured neighbor of every unused row after each call.
-5. The interpreter evaluates every selected point. A failed call aborts.
+   also propose a step on smooth objectives. Periodically, or if the line
+   runs out of proposals, rank eight candidates by predicted cost and
+   distance from the same recent observations.
+4. With eight or more movable coordinates, [shuffle them into groups](../crates/makoto-learn/src/minimize/block.rs)
+   of up to eight on the first pass and four thereafter. Probe each
+   coordinate once from the same measured point, even if a probe wins.
+   Estimate a slope along each axis relative to its span. Try moving
+   the entire group downhill, then use the measured cost and the initial
+   slope to fit a quadratic along that direction. A nearly linear response
+   suggests trying the corresponding bounds. A flat or repeated proposal
+   ends the group and triggers a broad sample. Pinned axes stay fixed.
+
+   Each thread can reuse initial shuffles for fully movable boxes with
+   the original generator seed and exactly three observations. Up to
+   1,024 coordinates, keep the twelve most recently used sizes. Move a
+   hit to the front and replace the least recently used size on a miss. Sizes
+   1,025 through 2,048 share a separate slot. The stored permutations use
+   at most 28 KiB of 16-bit axis indices per thread. Check the full
+   length before reuse and advance the generator by the same D − 1
+   draws. On a cache miss, rebuild from a shared 16 KiB table of initial
+   draws, reducing each draw modulo its current shuffle size. For other
+   boxes and later passes, shuffle directly.
+
+   Probes normally start at 1/20 of each span. If the first group's
+   largest change times the number of movable coordinates is at most
+   half the largest cost difference to a corner, a longer move may help.
+   During the first two passes, use 1/3 of the span as the base distance
+   when neither of the last two trials improved the incumbent. Disable
+   widening once a group improves the cost by more than three times its
+   largest single-coordinate change. An exact tie between a probe and
+   its starting point takes precedence. From the next group on, use 1/8
+   of the span and spend two passes at each scale. Both probe distances
+   and joint step sizes halve each scale and reset after eight scales.
+   These choices reuse the same measurements and have no separate budget.
+
+   With at least 32 movable coordinates, the search can use other
+   strategies. It compares the largest initial probe response times
+   the number of movable axes to the largest corner response. Both
+   responses are absolute differences from the first group's starting
+   cost. The denominator is at least one. The following thresholds are
+   empirical. The solver uses no function names, optima or future
+   budgets.
+
+   * When the midpoint wins and all eight probe costs rise by similar
+     amounts, a coarse step may have overshot a useful slope. Require
+     the smallest rise to be at least half the largest, with some
+     variation. If a joint step fails within the first 63 calls, the
+     midpoint is still best and there are no ties with the anchor,
+     estimate the full direction there. Each movable axis gets one
+     downward probe of its span divided by 2²⁷, rounded down to at
+     least one unit. Normalize the slopes by the largest magnitude.
+     Search up to a quarter span along the downhill direction, trying
+     fractions 1/2, 1/4, 3/4, 1/8 and so on. A repeated point, zero
+     slope vector or 256 line trials ends this search.
+   * If both corners cost nearly the same, changing the other axes
+     can reveal a useful direction. This requires at least 128 movable
+     axes, a winning midpoint among the three initial points, a response
+     ratio at most 16 and some improvement on an initial probe. The
+     corner difference must be at most 1/16 of the larger corner
+     response. The mean absolute probe response times the movable axis
+     count must be at least 3/8 of that larger response. Keep a first
+     group that improves by more than four times its largest probe
+     response. Otherwise make one balanced pass in groups of up to
+     127 axes. Probe at ±45% of the span around the midpoint, holding
+     unvisited groups at the better corner. Apply the fitted step at
+     the group's original incumbent. Use a nominal eighth of a span,
+     blending 80% of the contrast sign with 20% of its normalized
+     magnitude. Refine in groups of eight with probes of 1/10,000
+     span and a joint root mean square step starting at 0.006 span.
+
+   The remaining alternatives require a failed downhill trial within
+   the first 63 evaluations and no exact ties with the anchor.
+
+   * For a response ratio from 1/16 through 1.5, if both joint trials
+     fail, try a group of up to 63 axes together. This requires at least
+     six of the first eight slope magnitudes to be at least 1/32 of the
+     largest. A Walsh–Hadamard matrix supplies balanced directions, with
+     one column per axis and the constant column omitted. Each row costs
+     one evaluation. The number of rows is the smallest power of two
+     greater than the group size. Use the measured cost contrasts to try
+     one joint move toward lower cost. The initial probe distance is a
+     quarter span and the joint move has a nominal root mean square of
+     one eighth of the normalized span. Both shrink by a factor of four
+     each pass and reset after eight passes. If the first group makes no
+     improvement, resume the local search.
+   * Above a ratio of 16, if the group's gain is no larger than the
+     biggest probe response, take single-coordinate steps from the latest
+     winner. Start at half a span. The interval between halvings is
+     one third of the movable axis count rounded down, clamped to
+     16–96 evaluations and counted from the start of the run.
+     For intervals shorter than 96 calls, halve up to twelve times.
+     At sixteen intervals, resume the interrupted block fit with its
+     own best point, axis order and random stream. Both searches
+     share the observation log and duplicate checks. The result is the
+     best point measured on either path.
+   * At the 96-call limit, keep the coordinate search and normally
+     halve up to ten times. Compare the cost range on calls 14–48
+     with the largest initial probe response. If the range exceeds
+     four times that response and at least one of those calls costs
+     more than the midpoint, shrink continuously between successive
+     halvings. Use two thirds of the movable axis count rounded down,
+     capped at 512 calls per halving, ending at 1/4,096 of a span.
+
+   With at least 288 movable axes, Learn also checks the local fit or
+   coordinate search after 64 calls. Let D be the movable axis count
+   and P the largest absolute change on calls 4–11 from the best of
+   the first three costs. Consider a joint search if D × P exceeds
+   eight times the range of those first three costs, neither joint
+   trial on calls 12–13 improved that starting cost by more than 8P,
+   and the range on calls 14–64 exceeds 4P. Start after 64 calls.
+   If even the worst cost on calls 14–64 beats the midpoint by more
+   than a third of that window's range, allow the existing search
+   through call 384. Shorten that wait to 256 when D exceeds 384 and
+   the initial joint trials gained at most 2P. When no switch is
+   pending or active at call 256, reconsider the local or coordinate
+   search with the same thresholds on the wider window of calls
+   14–256. Require strict improvements to the running minimum on at
+   least 4% of those calls before switching, with one exception.
+
+   Above 512 movable axes, a weak joint fit can precede a stall.
+   When the record count falls short, require the midpoint to be a
+   best initial point and the joint gain to be at most P/2. Relative
+   to that midpoint, calls 14–256 must include both an improvement
+   above 2P and a setback above 4P. If calls 193–256 set no record,
+   start halfway to the winner. Use a 32-batch cycle with radius
+   and step coefficients 0.04 and 0.14.
+
+   For 288–384 movable axes, check for infrequent progress at call 128
+   if no switch is active or pending. Retain the D × P and 8P joint-gain
+   tests. On calls 14–64 and again on 65–128 require two new lows
+   at least eight calls apart and a cost more than P above the best of
+   the first three. Count records over the entire search. Allow at
+   most five new lows across the two windows. If the best cost has
+   fallen by more than P from that initial reference, start the next
+   batch around the best measured input. This rule does not require
+   a range above 4P.
+
+   At that same review, a joint gain above 2P and at most 8P can
+   justify a switch even when the two windows lacked repeated
+   improvements. Require the D × P test, a range at most 4P on
+   calls 14–64, a range above 4P on calls 14–128 and a setback
+   above P from the best of the first three
+   costs on calls 65–128. At most one of the latter 64 measurements
+   may beat the best through call 64. If the previous rule did not
+   apply, probe around the best measured input with a 16-batch cycle
+   and coefficients 0.035 and 0.12.
+
+   On those same dimensions, check again at 192 if no switch is
+   active or pending. Let S be the range of the first three costs.
+   If the initial joint trials gained more than zero but at most P,
+   look for an improvement above 2P but below S by call 128, measured
+   from the best of the first three. Require fewer than 4% new lows
+   on calls 129–192 and a range above 4P on calls 14–192. Keep the
+   D × P test. Start halfway between the midpoint and the best input
+   at call 192, with a 16-batch sign cycle, radius coefficient 0.035
+   and step coefficient 0.12.
+
+   For D above 512, an initial gain above 8P can still lead to a
+   switch at call 65. Keep the spread and range checks. Require that
+   no point on calls 33–64 beats the best on calls 1–32 and at least
+   one costs as much as the best of the first three or more. This
+   catches a large early gain followed by a stall.
+
+   If this stall check fails above 512 dimensions and the joint
+   gain exceeds 8P but is at most S/2, check calls 14–64 for both
+   a gain above S/2 and a setback of more than P relative to the
+   best of the first three. Keep the same spread and range tests.
+   Wait eight more calls, then start halfway from the midpoint to
+   the best input measured through call 72. Use the same directions,
+   step and decay as the 192-call switch.
+
+   Two other patterns favor starting from the **best measured input**.
+   Keep the D × P test and require the cost range from call 14 through
+   the review to exceed 4P in both cases.
+
+   * At 64 calls, if the joint gain exceeds both 8P and half the initial
+     three-point spread, look for a point after call 13 beating both
+     joint trials. Give the stall rule above priority.
+   * With D above 512 and no pending switch, recheck a joint gain in
+     (P/2, P] after 96 calls, or one in (P, 8P] after 128. The midpoint
+     must be at least as good as either corner. Require a cost exceeding
+     the midpoint cost by more than P/2 both on calls 14–64 and on
+     calls 65 through the review.
+
+   With D above 512, a better corner can also justify a switch at
+   call 128 if none is pending or active. Keep the D × P test and
+   require a range above 4P on calls 14–128. A corner must beat the
+   midpoint. The best probe on calls 4–11 must beat both corners
+   and both joint trials. It must gain P from the better corner,
+   so no other probe moves the cost more in the opposite direction.
+   On calls 14–64, require that no cost beats that probe and at least
+   one exceeds the midpoint cost. Require a new low on calls 65–128.
+   Start halfway between the box midpoint and the best measured input.
+   Use a 64-batch sign cycle, radius coefficient 0.035 and step
+   coefficient 0.14.
+
+   One exceptionally good axis can make 4P too large. At call 64
+   only, if the range on calls 14–64 is at most 4P, keep the D × P
+   test but also check the second-largest absolute response Q on
+   calls 4–11. Require P > 2Q, Q > 0 and a range exceeding 4Q. The
+   midpoint must be at least as good as either corner. The probe
+   gaining P must still beat every measurement on calls 12–64,
+   and some cost on calls 14–64 must exceed the midpoint cost.
+   Start the balanced search at the winning probe.
+
+   Above 512 movable axes, review a pending 384-call switch at call
+   256. Look for at least four new lows on calls 65–128 and at least
+   two more on calls 129–192 with a total gain below P in this latter
+   window. If calls 193–256 then set no record, start the joint search
+   immediately halfway to the best input from the box midpoint. Use
+   a 64-batch cycle with radius and step coefficients 0.04 and 0.12.
+
+   Normally start the joint search at the midpoint. After 256 calls
+   with at most 384 movable axes, start halfway from the midpoint
+   to the best point measured so far. Also use this halfway start
+   after 384 calls when D exceeds 512 and a productive sweep has
+   slowed, subject to the following priority rule. If calls 193–256
+   and 257–320 each decreased the running minimum by more than P
+   and calls 321–384 set no record, move three quarters of the way
+   to the winner with a 32-batch sign cycle and coefficients 0.035
+   and 0.12. This takes precedence over the halfway start.
+
+   For the halfway start after 384 calls, require at least four
+   strict improvements to the running
+   minimum on calls 129–192. The gain over calls 129–256 must exceed
+   both 2P and the gain over calls 257–384. If calls 257–320 and
+   321–384 each set exactly one record and the latter gained more,
+   retain three quarters of the displacement instead of half. Keep
+   the same probe radius, step and cycle.
+
+   If that slowdown test fails with D above 512, compare consecutive
+   64-call windows. Count only new lows over the whole search. Measure
+   each window's gain by the decrease in the running minimum.
+
+   * Start halfway if the gain on calls 193–256 was smaller than on
+     calls 129–192, calls 257–320 set at least two records, and calls
+     321–384 set fewer records than calls 257–320.
+   * Otherwise, if calls 65–128 set fewer than four records and calls
+     257–320 gained at least 2P, start three quarters of the way to the
+     winner. Compute this with two successive integer midpoints.
+     If calls 257–320 set at least eight records and calls 321–384
+     set even more, retain only half of the displacement.
+   * Otherwise, check for a gain above 4P on calls 65–128 followed
+     by gains below 2P on both 129–256 and 257–384. If each of
+     the final two 64-call windows set at least four records,
+     retain three quarters of the displacement and use coefficients
+     0.04 and 0.14 over a 32-batch cycle.
+   * If each of the final two windows set just one record, check that
+     gains fell from calls 129–192 to 193–256. When the gain over
+     129–256 exceeds both 2P and the gain over 257–384, start three
+     quarters of the way to the winner with a 64-batch sign cycle and
+     coefficients 0.04 and 0.12.
+   * If none of those checks matched, also consider a later slowdown.
+     Require at least four records on calls 193–256, none on calls
+     321–384 and a gain on calls 129–256 exceeding both 2P and the
+     gain on calls 257–384. Start three quarters of the way to the
+     winner with a smaller probe radius.
+   * Use that same smaller radius and three-quarter start after two
+     bursts of progress. Require no record on calls 129–192, at least
+     four on 193–256, fewer than four on 257–320 and at least four on
+     321–384.
+   * Next, look for at least four records in each of
+     calls 65–128 and 193–256. Require a gain above P in 193–256,
+     but at most 2P in each of 129–256 and 257–384. Start three
+     quarters of the way to the winner with a 64-batch sign cycle
+     and radius coefficient 0.04. Use step coefficient 0.125 if
+     calls 257–320 gained more than P, 0.15 if the last window
+     gained more than the preceding one, and 0.14 otherwise.
+   * If none matched, consider a slowdown after a gain above 2P
+     with at least four new records on 193–256. Require the gain
+     over 257–384 to exceed P/2 but fall below that over 129–256,
+     and the last 64 calls to gain less than P. Move three quarters
+     of the way to the winner. Use coefficients 0.035 and 0.12 over
+     32 batches, except after one record in the final 64 calls,
+     when the coefficients are 0.04 and 0.14 over 64 batches.
+   * Finally, if calls 129–192 and 321–384 each saw at least two
+     records but gains on 129–256 and 257–384 were below 2P and P
+     respectively, use the same three-quarter start with the
+     32-batch settings.
+
+   If the 384-call review above 512 axes leaves the starting point
+   at the midpoint, two patterns still favor balanced signs. After
+   no record on calls 129–192, require gains at most P/2 on 129–256 and
+   below 2P on 257–384, with at least four records in the last 128
+   calls. Use a 32-batch cycle with coefficients 0.04 and 0.14.
+   If every 64-call window after the first set at least four records,
+   use a 64-batch cycle with coefficients 0.05 and 0.125.
+
+   Assign each movable axis to one of 15 nonconstant Walsh columns and a sign.
+   Measure 16 points, moving each axis eight times in each direction
+   before rounding and clipping. Cache both offsets and the sign
+   pattern for each axis. Sum the two possible contributions to the
+   visited index by column. A butterfly calculation forms the 16 keys
+   from the all-positive sum and the difference for each sign change,
+   using wrapping integer arithmetic. Axes with the same
+   span and column can also share the rounded step magnitude.
+   When every span is equal and fits in a `u64`, the probe offsets
+   use saturating word arithmetic before clipping to the span.
+   For spans below 2⁴⁸ and D ≤ 2¹⁵, check that twice the rounded
+   step times D² fits in a word. The odd weights in the visited key
+   sum to D², so this bounds the total decrease from the key with all
+   axes high. Accumulate that key at full width and the decreases per
+   signed column in single words. Store the 16 sign bits below the
+   upper offset in one word and keep the lower offset in another.
+   For other word spans store the upper offset and the bitwise XOR
+   of the offsets, reading the signs separately. Select offsets
+   eight axes at a time, then process remaining axes individually.
+   A 16 KiB table generated at compile time holds the initial random
+   column choices. When the requested group fits, advance the stream
+   by the corresponding draw count. Otherwise generate the whole
+   group directly. Both paths give the same coordinates and state.
+   Use signed word offsets for the fitted center only when every rounded
+   magnitude is strictly less than 2⁶³. Compute both signs once per
+   column so each axis can look up its signed step directly. Flip bit 63
+   to map the unsigned coordinate and span into signed order, add with
+   saturation, clip to the translated span and flip back. For larger
+   steps or unequal spans, shift each coordinate separately. Where
+   its span fits in a nonnegative signed 64-bit integer, saturating a
+   rounded step to the signed range already reaches the same clipped
+   endpoint. Use full-width arithmetic for larger spans. The inputs,
+   costs and visited keys remain `u128`.
+   Use the cost contrasts to propose a new center. Continue from it
+   even when it loses. Keep the best measurement over all searches.
+   With b completed batches, set `t = 17b/D`.
+
+   * For ordinary starts after 64 or 384 calls, draw new signed columns each
+     batch. Divide the probe radius of 0.035 span and root mean square
+     step of `0.09 × sqrt(16/D)` span by `1 + 2t`.
+   * For a start after 256 calls, distribute the shuffled axes evenly
+     across the columns. Within each column, vary the relative signs
+     using a second Walsh pattern over 16 batches. Draw new random
+     signs for each cycle. Divide the radius of 0.045 span and step
+     of `0.14 × sqrt(16/D)` span by `1 + 4t + 4 × max(0, t − 1)`.
+     When a flat fourth window advances a scheduled 384-call switch,
+     use the same decay with coefficients 0.04 and 0.12 and a 64-batch
+     cycle. Use the ordinary 16-batch settings after the strong initial
+     gain and stall.
+     For a slowing sweep at 384, extend the sign cycle to 64 batches
+     to distinguish up to 64 axes within each column.
+   * For falling record counts or renewed gains after 384 calls, use the
+     balanced schedule and decay above with radius numerator 0.05
+     and step numerator `0.125 × sqrt(16/D)`. Use 32 batches per cycle
+     for falling record counts and 64 for renewed gains.
+     For the later slowdown or the two bursts after a flat window,
+     use 32 batches per cycle with radius numerator 0.035 and step
+     numerator `0.12 × sqrt(16/D)`.
+   * When starting at the best measured input, use balanced signs over
+     16 batches with the same decay. The radius and step coefficients
+     are 0.015 and 0.09 through 512 axes and 0.05 and 0.14 above that.
+     For the infrequent progress rule at 128 calls, use 0.05 and 0.12.
+     For the isolated axis gain with range at most 4P, use 0.035
+     and 0.12 at either size.
+     The step coefficient multiplies `sqrt(16/D)`.
+
+   Normally measure each center. For a start after 64 calls, if the
+   best first-batch probe beats the midpoint but loses to the prior
+   winner, use the first center only to generate probes. Spend the
+   saved call on a provisional step by call 128. Subtract the mean
+   of the first 13 costs in the fourth batch and give the three unseen
+   rows zero weight. The provisional step can win. Its cost stays out
+   of the full 16-row fit that sets the next center.
+
+   For an ordinary start after 64 calls above 512 dimensions, keep
+   a winning fourth-batch preview at call 128 if both the second
+   and third measured centers improved on the pre-switch winner,
+   the third beat the second, and both lost to the best probe of
+   batch two. All third-batch probes must lose to the second center.
+   Require the full fourth center to beat the second probe winner.
+   At call 133, start from the preview with balanced signs and
+   coefficients 0.04 and 0.12 over 16 batches. Retain the batch
+   count. If the partial fit was flat and skipped the preview, an
+   ordinary probe at call 128 cannot trigger this change.
+
+   For an ordinary start at call 65 above 512 movable axes, check
+   whether the best cost through call 64 was first reached on calls
+   57–64. The first two batches must both lose to this winner, with
+   the same number of probes beating the midpoint in each batch,
+   either zero or one. Require the second fitted center to beat the
+   midpoint and all 32 probes. The third center must beat the second
+   and its own probes. Wait until three full fitted centers have
+   been measured. If the first was provisional, require a measured
+   preview and a fourth full center that beat the third. Skip this
+   check when the second center was deferred. Start the next batch
+   around the best measurement so far, retaining the batch count.
+   Use balanced signs over 64 batches, coefficients 0.035 and 0.14,
+   and the decay of the 256-call switch.
+
+   For starts other than the 256-call switch, check the first two batches of
+   probes. If all 32 cost more than the best point before the switch
+   and fewer probes beat the midpoint in the second batch, use the
+   second center without measuring it. This advances later trials by
+   one call, including the provisional step when present. Spend the
+   saved call after the last complete batch that fits within the
+   smallest power of two at least D, counting from the start of the
+   entire search. Try the coordinate-wise midpoint of the latest center
+   and the one four batches earlier. Skip it if already measured.
+   Resume the same sequence from the latest center. The extra trial
+   can win or stop the run, and stays out of every batch fit.
+
+   After an ordinary delayed start at call 385 with more than 384 movable axes,
+   check the first three centers if all three were measured and the
+   best point still predates the switch. If the second center costs
+   strictly less than both neighbors, start the fourth batch there.
+   Use the balanced columns, step and decay of the 256-call switch
+   with the original radius numerator of 0.035. Keep the batch count
+   and draw fresh signs for the remainder of the cycle. Returning to
+   a measured center costs no extra call.
+
+   Above 512 axes, check any delayed start after four measured batches
+   if the pre-switch winner still leads. Require one to three probes
+   in the first batch to beat the initial midpoint and a strictly
+   better probe winner in each of the next two batches. If the fourth
+   center improved on the third while the best probe got worse, keep
+   the fourth center only if it beat all its probes. Otherwise return
+   to the measured winner. For this change use balanced columns, a
+   64-batch cycle, the 256-call decay and coefficients 0.05 and 0.14.
+
+   Also check for broader support when the directions are still random
+   and the same pre-switch winner leads. At least eight first probes must
+   beat the midpoint. Require both the count and the best probe to
+   improve strictly in batches two and three. If the best probe or the
+   fit then gets worse in batch four, apply the same center choice and
+   64-batch cycle with coefficients 0.04 and 0.12.
+
+   For a 32-batch sign cycle, check a delayed search after six measured
+   batches if the pre-switch winner still leads. Require six strictly
+   improving centers. If the fifth fit lost to its probes, the sixth
+   won and the best probe got worse, keep the sixth center. Draw fresh
+   signs and narrow the probe radius to coefficient 0.035 with step
+   coefficient 0.125 and a 32-batch cycle.
+
+   Above 512 axes, check again after eight full batches when the
+   local winner still leads and no fit was deferred. Require three
+   strictly improving probe winners, each beating its fitted center.
+   The second must fall short of recovering half the local gain from
+   the box midpoint. The third must exceed that halfway mark. If both
+   the seventh and eighth fits beat their own probes, keep the eighth
+   center and draw new balanced signs. Use a 64-batch cycle with
+   coefficients 0.04 and 0.14.
+
+   Above 512 axes, review delayed starts after `ceil(D/64)` complete
+   batches, about a quarter probe per axis. Include random directions
+   and 16-batch cycles only, with no deferred center. If calls 129–192
+   set no records and each of the latest two fitted centers set a
+   record, keep the latest center. Use balanced signs over 64 batches,
+   the 256-call decay and coefficients 0.035 and 0.09.
+
+   Above 512 axes, review these delayed starts again after
+   `ceil(D/32)` batches, about half a probe per axis. Include a search
+   that returned to the second center. Exclude starts with long sign
+   cycles or a deferred center. Require the current winner to come
+   from the joint search. Check for a burst of progress followed by a
+   reversal in its first eight batches. None of the first six may
+   beat the local winner. Batch seven must improve on the best of
+   those six by more than one eighth of the local gain from the
+   midpoint. Batch eight must lose to batch seven.
+
+   If the running minimum fell by less than half as much over the last
+   four batches as over the preceding four, regroup now. Keep the
+   latest center, use balanced signs over 16 batches and the 256-call
+   decay with coefficients 0.04 and 0.12. Otherwise allow four more
+   batches before regrouping with a 64-batch cycle. Use coefficients
+   0.06 and 0.15 if the latest center won, or 0.04 and 0.10 otherwise.
+
+   With more than 512 movable axes and an ordinary start at call 65,
+   check whether the measured second center lost to its best probe.
+   Two patterns warrant a switch to balanced columns at this point.
+   Both use the 256-call decay and radius numerator 0.035.
+
+   * If every trial since the switch lost to the initial midpoint,
+     return to the measured winner. Use a 64-batch sign cycle and
+     step coefficient 0.14.
+   * If exactly two of the 32 probes beat the midpoint, require a new
+     record in the second batch and a second center better than the
+     midpoint. When both centers were measured, move halfway from the
+     second center to the winner. If the first was provisional, keep
+     the second. Use a 32-batch cycle and step coefficient 0.125.
+
+   If directions are still random after three batches, check for
+   disagreement between the probes and the fit. Require a strictly
+   lower best probe cost in each of the first three batches. The
+   second and third centers must have been measured. The third center
+   must lose to the best probe in its own batch.
+
+   If the second center fails to beat the pre-switch winner, check
+   whether each of the first three batches improved on the midpoint
+   with at most four such probes in the second batch. Require the
+   third batch's best probe to beat the pre-switch winner while
+   gaining less than half the range on calls 14–64 from the midpoint.
+   Finish any pending provisional step and its batch. Regroup halfway
+   between the latest measured center and the incumbent. Use balanced
+   columns, a 16-batch sign cycle, the 256-call decay, radius numerator
+   0.035 and step numerator `0.12 × sqrt(16/D)`.
+
+   If the second center beats the pre-switch winner, apply a different
+   check for reversal. The third must lose to the
+   second center, the best measurement before that center and the
+   best probe in its own batch. Also require the third center to
+   retain less than half the cost reduction from the initial midpoint
+   to the better of the second center and the best third-batch probe.
+   If all conditions hold, finish the batch containing call 256.
+   Start batch 13 at the latest center with balanced columns and
+   fresh signs. Use the 256-call decay,
+   radius numerator 0.035 and step numerator `0.12 × sqrt(16/D)`.
+   Batch 13 starts at call 269 when all centers are measured or
+   the provisional evaluation uses the saved call. A zero provisional
+   direction can bring it forward by one call.
+
+   At the end of batch four, if directions are still random, check
+   for a weak start. Require one to three probes in the first batch
+   beating the midpoint and a third center that lost to its own
+   best probe. If both initial centers were skipped and the pre-switch
+   winner still leads, check for an improving best probe in batch two.
+   If the third center beat the second probe winner and the fourth
+   center lost to the third, start halfway between the fourth center
+   and the incumbent. Keep the scheduled blend and use the balanced
+   settings of batch 13.
+
+   If the best probe got worse in batch two, check the following.
+
+   * If both initial centers were skipped, every second-batch probe
+     must cost more than the midpoint and the pre-switch winner must
+     still stand. Keep the latest center and pending blend. Use the
+     balanced 256-call settings with coefficients 0.045 and 0.14.
+   * With a measured second center, it must lose to its own best
+     probe and to the third center. If the first center was skipped,
+     require a still worse third probe winner and no new incumbent.
+     Start halfway between the fourth center and the incumbent.
+     If the first center was measured, require the second center
+     to lose to the first and the fourth to set a record. Keep that
+     fourth center. Both paths use the balanced settings of batch 13.
+
+   For a random start after 64 calls above 512 axes, check after
+   `ceil(D/64)` batches if all fitted centers were measured. Exactly
+   one first-batch probe must have beaten the midpoint. It must also
+   have beaten the pre-switch winner and every second-batch probe.
+   If both latest fits set records, keep the latest center and use
+   balanced signs with coefficients 0.04 and 0.12 over 64 batches.
+
+   If the first center was provisional and the next two were measured,
+   also check for these patterns while directions are still random.
+   Keep the latest center and use the same balanced settings as batch 13
+   unless a different cycle is given.
+
+   * After six batches, the pre-switch winner still stands. The second
+     center beat all three initial probe winners, then the third center
+     lost to all three.
+   * After eight full batches including the extra preview, require
+     a new record at the eighth center. One to three first probes beat
+     the midpoint. The best probe improved in batch two, then got worse
+     in batch three as fewer probes beat the midpoint. The second fit
+     beat its own probes but lost to the local winner. The third fit
+     beat that winner. Use 32 batches with coefficients 0.035 and 0.125.
+   * After `ceil(D/32)` batches, require fewer than four first-batch
+     probes to have beaten the midpoint. The second center must have
+     beaten the midpoint and the third must have beaten the second.
+     If the gain on the initial joint trials was at most P, regroup
+     only if the four latest measured centers show three consecutive
+     strict cost increases. A tie breaks that sequence.
+   * At the same review, with the same early probe and center checks
+     and an initial joint gain above P, look for either of two patterns.
+     In the first, the second probe winner lost to the first, fewer
+     than eight third-batch probes beat the midpoint and the third
+     center lost to the pre-switch winner. In the second, the third
+     probe winner lost to the second after more than eight second-batch
+     probes beat the midpoint.
+
+   Four batches after the half-probe review, reconsider a provisional
+   start with random directions and an initial joint gain above P.
+   Require a record at the latest center, fewer than eight first probes
+   beating the midpoint and at least as many such probes in the third
+   batch as in the second. Both the second and third centers must beat
+   the midpoint. Keep the new record and use the balanced decay if
+   either condition holds.
+
+   * Just one first probe beat the midpoint and the third fit set a
+     record. Use coefficients 0.03 and 0.12 over 16 batches.
+   * The second fit retained less than half the gain of its best
+     probe. The third batch had a worse best probe and its center
+     lost to the first probe winner. Use coefficients 0.04 and 0.125
+     over 64 batches.
+
+   A repeated regular proposal or zero direction in a completed batch ends
+   the joint search and restores local fitting. The search can stop
+   anywhere in a group. Only measured candidates can win.
+5. A hash table maps each weighted sum of offsets modulo 2¹²⁸ to
+   a bucket of observation indices. The weights are successive odd
+   integers starting at one. For N equal spans, the initial midpoint
+   and corner keys use the sum of the weights, N². For a changed group,
+   weight each changed coordinate's wrapping difference once. Reserve
+   four buckets per planned call up
+   to 256 calls, rounded up to a power of two with a minimum of two
+   buckets. The links count from one, leaving zero for an empty chain.
+   Reuse the bucket from the duplicate check unless the table grows.
+   The table doubles when half full and rebuilds its chains
+   from saved sums. Check sums first and compare
+   full inputs on a match to decide equality.
+   Proposal order is independent of the hash table's iteration order.
+   Allocate the mixed-radix cursor only on fallback. It can always
+   produce an unseen point or detect exhaustion. On a supplied
+   pool, start with row zero and update the nearest measured neighbor
+   of every unused row after each call.
+6. The interpreter evaluates every selected point. A failed call aborts.
    Only a measured hit, the output type minimum, exhaustion or the budget
    ends a successful search for a low value. With a requested ceiling,
    missing it produces a report and status 1.
@@ -124,9 +718,11 @@ The domain, arguments, output ordering, threshold checks and final result
 stay exact. Adjacent large integers remain distinct. A poor proposal can
 waste a call but cannot manufacture a low result.
 
-For B evaluations and D coordinates, box storage grows as O(BD). Scanning
-the history and sorting the line samples gives a worst-case search cost
-of O(B²(D + log B)) excluding objective calls. On P supplied rows, the
+For B evaluations and D coordinates, the full observation log still takes
+O(BD) storage. The duplicate index adds O(B) entries. With bounded groups,
+bounded history for line proposals and few key collisions, the box search
+takes O(BD) expected work excluding objective calls. Adversarial collisions
+can still force O(B²D) exact comparison work. On P supplied rows, the
 nearest-neighbor updates take O(BPD) work and the feature table takes
 O(PD) space in addition to the actual data. A large pool with a cheap
 objective can be faster to scan directly.
@@ -186,12 +782,18 @@ uses `(dx + dy)² + 4(dx − dy)²`. The four wells are equally spaced but
 only the deepest can meet the target. The absolute-distance family is a
 particularly favorable match to the line model. Varying shifts within five
 families gives a regression benchmark, with limited evidence about other
-objectives. The comparison covers one baseline and no learned baseline.
+objectives. For a comparison with five other solvers on 24 function
+families, see the [20 to 640 dimension scaling study](../examples/learn-minimize/scaling/README.md).
+It measures first hits at three thresholds under both fixed and
+dimension-dependent budgets. A modest increase in dimension can make the
+same evaluation cap too small to visit every coordinate.
 
-### Time per search
+### Time per search before block proposals
 
-On an Apple M2 Ultra with rustc 1.95.0 in release mode, the median of
-seven runs of the benchmark's reported medians gave the following times.
+For the original search on an Apple M2 Ultra with rustc 1.95.0 in release
+mode, the median of seven runs of the benchmark's reported medians gave
+the following times. The [updated comparison](../examples/learn-minimize/scaling/README.md)
+reports wall time to a satisfactory input for the current implementation.
 The machine was shared, so use these measurements as an indication of
 scale. Rerun on the intended hardware and objective.
 

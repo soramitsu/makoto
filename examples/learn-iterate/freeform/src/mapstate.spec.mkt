@@ -1,0 +1,218 @@
+// States are byte strings. Offsets into a single arena permit overlapping
+// slices, repeated values at unrelated offsets and the empty state.
+#[derive(Copy)]
+pub struct Span {
+    pub at: usize,
+    pub len: usize,
+}
+
+#[derive(Copy)]
+pub struct Edge {
+    pub source: usize,
+    pub target: usize,
+}
+
+pub spec fn valid(bytes: Seq<u8>, s: Span) -> bool {
+    s.at + s.len <= bytes.len()
+}
+
+pub spec fn equal(bytes: Seq<u8>, a: Span, b: Span) -> bool {
+    valid(bytes, a)
+        && valid(bytes, b)
+        && a.len == b.len
+        && (forall |k in 0..a.len| bytes[a.at + k] == bytes[b.at + k])
+}
+
+pub fn same(bytes: &[u8], a: Span, b: Span) -> bool
+    ensures result == equal(bytes, a, b);
+
+example same([65, 0, 65, 0], Span { at: 0, len: 2 }, Span { at: 2, len: 2 }) == true;
+example same([65, 65], Span { at: 1, len: 2 }, Span { at: 1, len: 2 }) != true;
+
+pub fn locate(bytes: &[u8], pool: &[Span], q: Span) -> usize
+    ensures result <= pool.len()
+    ensures result < pool.len() ==> equal(bytes, pool[result], q)
+    ensures forall |i in 0..result| !equal(bytes, pool[i], q);
+
+example locate([1, 9, 1], [Span { at: 0, len: 1 }], Span { at: 2, len: 1 }) admits 0;
+example locate([1, 9, 1], [Span { at: 0, len: 1 }], Span { at: 1, len: 1 }) forbids 0;
+
+pub spec fn unique(bytes: Seq<u8>, pool: Seq<Span>, j: int) -> bool {
+    0 <= j
+        && j < pool.len()
+        && valid(bytes, pool[j])
+        && (forall |i in 0..j| !equal(bytes, pool[i], pool[j]))
+}
+pub spec fn catalog(bytes: Seq<u8>, pool: Seq<Span>) -> bool {
+    forall |j in 0..pool.len()| unique(bytes, pool, j)
+}
+
+pub fn distinct(bytes: &[u8], pool: &[Span]) -> bool
+    ensures result ==> catalog(bytes, pool);
+
+example distinct([1, 2], [Span { at: 0, len: 2 }, Span { at: 0, len: 1 }]) admits true;
+example distinct([1], [Span { at: 0, len: 2 }]) forbids true;
+// Intern into the used prefix. pool.len() denotes failure.
+// On success the caller increases used iff the result equals used.
+pub fn intern(bytes: &[u8], pool: &mut [Span], used: usize, q: Span) -> usize
+    ensures result <= pool.len()
+    ensures result < pool.len() ==> result <= used && equal(bytes, pool[result], q);
+
+example intern(
+    [1, 2],
+    [Span { at: 0, len: 0 }] => [Span { at: 1, len: 1 }],
+    0,
+    Span { at: 1, len: 1 },
+) admits 0;
+example intern(
+    [1, 2],
+    [Span { at: 0, len: 1 }] => [Span { at: 0, len: 1 }],
+    1,
+    Span { at: 1, len: 1 },
+) forbids 0;
+
+#[derive(Copy)]
+pub struct Fit {
+    pub status: u8,
+    pub a: usize,
+    pub b: usize,
+}
+
+// Each slot points to a witnessing edge or rows.len() for no observation.
+pub spec fn backed(rows: Seq<Edge>, next: Seq<usize>, x: int) -> bool {
+    0 <= x
+        && x < next.len()
+        && (next[x] == rows.len()
+            || (next[x] < rows.len()
+                && rows[next[x]].source == x
+                && 0 <= rows[next[x]].target
+                && rows[next[x]].target < next.len()))
+}
+
+pub spec fn marked(rows: Seq<Edge>, next: Seq<usize>, e: Edge) -> bool {
+    e.source < next.len()
+        && e.target < next.len()
+        && next[e.source] < rows.len()
+        && rows[next[e.source]].target == e.target
+}
+pub spec fn indexed(rows: Seq<Edge>, next: Seq<usize>) -> bool {
+    (forall |i in 0..rows.len()| marked(rows, next, rows[i]))
+        && (forall |x in 0..next.len()| backed(rows, next, x))
+}
+
+pub fn audit(rows: &[Edge], next: &[usize]) -> bool
+    ensures result ==> indexed(rows, next);
+example audit([Edge { source: 0, target: 1 }], [0, 1]) admits true;
+example audit([Edge { source: 0, target: 1 }], [1, 0]) forbids true;
+
+pub spec fn conflict(rows: Seq<Edge>, a: int, b: int) -> bool {
+    0 <= a
+        && a < b
+        && b < rows.len()
+        && rows[a].source == rows[b].source
+        && rows[a].target != rows[b].target
+}
+
+pub fn learn(bytes: &[u8], pool: &[Span], rows: &[Edge], next: &mut [usize]) -> Fit
+    ensures result.status <= 2
+    ensures result.status == 2
+        ==> catalog(bytes, pool) && pool.len() == next.len() && indexed(rows, next)
+    ensures result.status == 1 ==> conflict(rows, result.a as int, result.b as int)
+    ensures pool.len() != next.len() ==> result.status == 0;
+
+example learn(
+    [0],
+    [Span { at: 0, len: 1 }],
+    [Edge { source: 0, target: 0 }],
+    [1] => [0],
+) admits Fit { status: 2, a: 0, b: 0 };
+example learn(
+    [0],
+    [Span { at: 0, len: 1 }],
+    [Edge { source: 0, target: 0 }],
+    [1] => [1],
+) forbids Fit { status: 2, a: 0, b: 0 };
+// Complete every unobserved input by the same fresh state. The fresh
+// state is outside the catalog and therefore also maps to itself.
+pub spec fn apply(rows: Seq<Edge>, next: Seq<usize>, x: int, other: int) -> int {
+    if x < 0 || x >= next.len() {
+        other
+    } else if next[x] >= rows.len() {
+        other
+    } else {
+        rows[next[x]].target as int
+    }
+}
+
+pub spec fn walk(rows: Seq<Edge>, next: Seq<usize>, start: int, h: int, other: int) -> int
+    decreases h
+{
+    if h <= 0 { start } else { apply(rows, next, walk(rows, next, start, h - 1, other), other) }
+}
+
+pub spec fn answer(rows: Seq<Edge>, next: Seq<usize>, start: int, h: int) -> int {
+    walk(rows, next, start, h, next.len())
+}
+
+// Arbitrary trajectories need only honor the observations. They can
+// leave the catalog and can even be nondeterministic at unobserved keys.
+spec fn agrees(e: Edge, x: int, y: int) -> bool {
+    e.source != x || e.target == y
+}
+pub spec fn obeys(rows: Seq<Edge>, x: int, y: int) -> bool {
+    forall |i in 0..rows.len()| agrees(rows[i], x, y)
+}
+pub spec fn trajectory(rows: Seq<Edge>, path: Seq<usize>, h: int) -> bool
+    decreases h
+{
+    if h <= 0 {
+        true
+    } else if h >= path.len() {
+        false
+    } else {
+        obeys(rows, path[h - 1] as int, path[h] as int) && trajectory(rows, path, h - 1)
+    }
+}
+
+pub fn predict(rows: &[Edge], next: &[usize], start: usize, h: u64, fast: bool) -> usize
+    requires indexed(rows, next) && start < next.len()
+    ensures result <= next.len()
+    ensures result == answer(rows, next, start as int, h as int);
+
+example predict([Edge { source: 0, target: 1 }], [0, 1], 0, 1, true) admits 1;
+example predict([Edge { source: 0, target: 1 }], [0, 1], 1, 1, false) forbids 0;
+#[derive(Copy)]
+pub struct Observation {
+    pub before: Span,
+    pub after: Span,
+}
+
+pub spec fn represents(bytes: Seq<u8>, pool: Seq<Span>, n: int, o: Observation, e: Edge) -> bool {
+    n <= pool.len()
+        && e.source < n
+        && e.target < n
+        && equal(bytes, pool[e.source], o.before)
+        && equal(bytes, pool[e.target], o.after)
+}
+
+// Translate raw pairs into the exact catalog and edge identifiers that
+// learn consumes. A positive return is the used catalog prefix length.
+pub fn encode(bytes: &[u8], samples: &[Observation], pool: &mut [Span], rows: &mut [Edge]) -> usize
+    ensures result <= pool.len()
+    ensures result > 0 ==> samples.len() == rows.len()
+    ensures result > 0
+        ==> (forall |i in 0..samples.len()|
+            represents(bytes, pool, result as int, samples[i], rows[i]));
+
+example encode(
+    [0],
+    [Observation { before: Span { at: 0, len: 1 }, after: Span { at: 0, len: 1 } }],
+    [Span { at: 0, len: 0 }] => [Span { at: 0, len: 1 }],
+    [Edge { source: 0, target: 0 }] => [Edge { source: 0, target: 0 }],
+) admits 1;
+example encode(
+    [0],
+    [Observation { before: Span { at: 0, len: 1 }, after: Span { at: 0, len: 1 } }],
+    [Span { at: 0, len: 0 }] => [Span { at: 0, len: 1 }],
+    [Edge { source: 0, target: 0 }] => [Edge { source: 0, target: 1 }],
+) forbids 1;

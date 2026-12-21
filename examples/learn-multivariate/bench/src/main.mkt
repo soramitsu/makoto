@@ -1,0 +1,191 @@
+// These fixed buffers size only this timing harness.
+const CELLS: usize = 16;
+const PAIRS: usize = 16;
+
+fn coordinates(case_id: u8, n: usize) -> [usize; 4]
+    requires n <= 512
+{
+    let x = if case_id == 1 { 3usize } else { n };
+    [x, n + 1, n + 2, n + 3]
+}
+
+fn oracle(case_id: u8, n: usize) -> i128
+    requires n <= 512
+{
+    let x = n as i128;
+    let y = x + 1;
+    let z = x + 2;
+    if case_id == 0 { return 1 + 2*x - 3*y + 4*x*y + (x + 2*y - x*y)*z; }
+    if case_id == 1 {
+        // Here x is fixed at three.
+        return 9 + 11*y + (3*y - 3)*z;
+    }
+    if case_id == 3 {
+        return x*x*(y*y-y+1) - y*y;
+    }
+    3 + x*y*z*(x + 3)
+}
+
+fn validate(case_id: u8, shape: &[usize], train: &[i128], rule: &[i128],
+            coeff: &mut [i128], work: &mut [i128], lo: usize) -> bool
+    requires shape.len() <= 4 && lo <= 500
+{
+    let dims = shape.len();
+    let mut cursor = [0usize; 4];
+    let q = coordinates(case_id, 10);
+    let y = oracle(case_id, 10);
+    let bad = grid::infer(&shape, &train, &q[0..dims], y +% 1,
+                          &mut coeff, &mut work, &mut cursor[0..dims]);
+    if bad { return false; }
+    let valid = grid::infer(&shape, &train, &q[0..dims], y,
+                            &mut coeff, &mut work, &mut cursor[0..dims]);
+    if !valid || !grid::agrees(&rule, &coeff) { return false; }
+    let mut n = lo;
+    while n < lo + 8
+        invariant lo <= n <= lo + 8
+        decreases lo + 8 - n
+    {
+        let p = coordinates(case_id, n);
+        let truth = oracle(case_id, n);
+        let slow = grid::iterative(&shape, &coeff, &p[0..dims], &mut work);
+        let fast = grid::predict(&shape, &coeff, &p[0..dims], &mut work);
+        let proved = grid::certified(&shape, &rule, &coeff, &p[0..dims], &mut work);
+        if slow != Some(truth) || fast != Some(truth) || proved != Some(truth) { return false; }
+        n = n + 1;
+    }
+    true
+}
+
+fn batch(case_id: u8, mode: u8, shape: &[usize], train: &[i128], rule: &[i128],
+         coeff: &mut [i128], work: &mut [i128],
+         lo: usize, calls: usize, seed: u32, optimized: bool, digest: &mut u64) -> i64
+    uses time
+    requires shape.len() <= 4 && lo <= 500
+{
+    let mut cursor = [0usize; 4];
+    let holdout = coordinates(case_id, 10);
+    let truth = oracle(case_id, 10);
+    let mut state = seed;
+    let mut sum = 0u64;
+    let mut i: usize = 0;
+    let start = os_steady_ms();
+    while i < calls
+        invariant i <= calls
+        decreases calls - i
+    {
+        state = state *% 1664525u32 +% 1013904223u32;
+        let n = lo + (((state / 65536u32) % 8u32) as usize);
+        let p = coordinates(case_id, n);
+        if !optimized && mode == 1 {
+            let fitted = grid::infer(&shape, &train, &holdout[0..shape.len()], truth,
+                                     &mut coeff, &mut work, &mut cursor[0..shape.len()]);
+            if !fitted { return -1; }
+        }
+        let out = if !optimized && mode == 2 {
+            let v = grid::certified(&shape, &rule, &coeff, &p[0..shape.len()], &mut work);
+            v
+        } else if optimized || mode == 1 {
+            let v = grid::predict(&shape, &coeff, &p[0..shape.len()], &mut work);
+            v
+        } else {
+            let v = grid::iterative(&shape, &coeff, &p[0..shape.len()], &mut work);
+            v
+        };
+        let y = match out {
+            Some(v) => v,
+            None => { return -1; },
+        };
+        sum = sum *% 31u64 +% (y as% u64);
+        i = i + 1;
+    }
+    let end = os_steady_ms();
+    digest = sum;
+    if start < 0 || end <= start { return -1; }
+    end - start
+}
+
+fn workload(case_id: u8, mode: u8, shape: &[usize], train: &[i128], rule: &[i128],
+            lo: usize, calls: usize) -> bool
+    uses io, time
+    requires shape.len() <= 4 && train.len() <= CELLS && lo <= 500
+{
+    let mut coeff = [0i128; CELLS];
+    let mut work = [0i128; CELLS];
+    let count = train.len();
+    let ok = validate(case_id, &shape, &train, &rule, &mut coeff[0..count], &mut work[0..count], lo);
+    if !ok { return false; }
+    let mut i: usize = 0;
+    while i < PAIRS
+        invariant i <= PAIRS
+        decreases PAIRS - i
+    {
+        let seed = (i as u32) *% 1013904223u32 +% 7u32;
+        let first = i % 2 == 1;
+        let mut sa = 0u64;
+        let mut sb = 0u64;
+        let a = batch(case_id, mode, &shape, &train, &rule, &mut coeff[0..count], &mut work[0..count],
+                      lo, calls, seed, first, &mut sa);
+        let b = batch(case_id, mode, &shape, &train, &rule, &mut coeff[0..count], &mut work[0..count],
+                      lo, calls, seed, !first, &mut sb);
+        if a <= 1 || b <= 1 || sa != sb { return false; }
+        print_uint(case_id as u64);
+        if mode == 1 { print_str(" refit"); }
+        else if mode == 2 { print_str(" certify"); }
+        else { print_str(" iterative"); }
+        print_str(" ");
+        print_uint(count as u64);
+        print_str(" ");
+        print_uint(lo as u64);
+        print_str(" ");
+        print_uint(calls as u64);
+        print_str(" ");
+        print_uint(i as u64);
+        if first { print_str(" fast "); } else { print_str(" baseline "); }
+        print_int(if first { b } else { a });
+        print_str(" ");
+        print_int(if first { a } else { b });
+        print_str(" ");
+        print_uint(sa);
+        println();
+        i = i + 1;
+    }
+    true
+}
+
+fn main() -> u8
+    uses io, time
+{
+    // Width-one axes ignore the coordinate. Width two must be logarithmic.
+    let mut scratch = [0i128; 2];
+    let narrow_shape = [1usize, 2];
+    let narrow_rule = [3i128, 2];
+    let far = [usize::MAX, 1000000000];
+    let large = grid::predict(&narrow_shape, &narrow_rule, &far, &mut scratch);
+    if large != Some(2000000003) { return 5; }
+    print_str("case baseline cells lo calls pair first baseline_ms fast_ms checksum");
+    println();
+    let shape = [2usize, 2, 2];
+    let train = [1i128, 3, -2, 4, 1, 4, 0, 6];
+    let rule = [1i128, 2, -3, 4, 0, 1, 2, -1];
+    if !workload(0, 0, &shape, &train, &rule, 0, 262144) { return 1; }
+    if !workload(0, 0, &shape, &train, &rule, 256, 131072) { return 2; }
+    let rect = [3usize, 2, 2];
+    let samples = [0i128, 1, 4, 2, 4, 10, -3, -2, 1, -1, 2, 9];
+    let updates = [0i128, 1, 2, 2, 1, 2, -3, 0, 0, 0, 1, 0];
+    if !workload(1, 0, &rect, &samples, &updates, 64, 131072) { return 3; }
+    let cube = [2usize, 2, 2, 2];
+    let corners = [3i128, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 4];
+    let product = [3i128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    if !workload(2, 0, &cube, &corners, &product, 32, 65536) { return 4; }
+    // Every row has width three, so the baseline here is exactly the
+    // earlier evaluator, including the shrinking active prefix.
+    let square = [3usize, 3];
+    let values = [0i128, 1, 4, -1, 0, 3, -4, -1, 8];
+    let terms = [0i128, 1, 2, -1, 0, 0, -2, 2, 4];
+    if !workload(3, 0, &square, &values, &terms, 0, 131072) { return 8; }
+    if !workload(3, 0, &square, &values, &terms, 64, 65536) { return 9; }
+    if !workload(3, 0, &square, &values, &terms, 256, 65536) { return 10; }
+    if !workload(0, 1, &shape, &train, &rule, 2, 262144) { return 6; }
+    if !workload(1, 2, &rect, &samples, &updates, 2, 131072) { return 7; }
+    0
+}

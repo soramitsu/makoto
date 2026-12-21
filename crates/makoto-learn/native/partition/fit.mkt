@@ -1,0 +1,412 @@
+// The cost of an expression is the number of wrong whole answers
+// plus one extra operand word for a binary operation. Structural
+// costs for each context are charged separately.
+struct Report {
+    cost: usize,
+    errors: usize,
+    partitions: usize,
+    keys: usize,
+}
+
+#[derive(Copy)]
+struct Column {
+    data: [u16; TRAIN_ROWS],
+    envelope: u32,
+}
+
+struct Table {
+    pool: Pool,
+    cols: [Column; FIELDS],
+    count: usize,
+    buckets: usize,
+    masks: [u32; FIELDS],
+    first: [usize; FIELDS],
+    next: [usize; FIELDS],
+}
+
+// Lossless storage only. Distinct values occupy different slots even
+// if their hashes or their low words agree. A full pool fails the fit.
+struct Pool {
+    occupied: [bool; SLOTS],
+    raw: [u64; SLOTS],
+}
+
+fn intern(pool: &mut Pool, x: u64) -> usize {
+    if SLOTS == 0 { return SLOTS; }
+    let mut k = (x as% usize) % SLOTS;
+    for probe in 0usize..SLOTS {
+        if k >= SLOTS { return SLOTS; }
+        if !pool.occupied[k] {
+            pool.occupied[k] = true;
+            pool.raw[k] = x;
+            return k;
+        }
+        if pool.raw[k] == x { return k; }
+        k = (k +% 1) % SLOTS;
+    }
+    SLOTS
+}
+
+fn read_value(pool: &Pool, col: &Column, i: usize) -> u64 {
+    if i >= TRAIN_ROWS { return 0; }
+    let k = col.data[i] as usize;
+    if k < SLOTS { pool.raw[k] } else { 0 }
+}
+
+fn record(col: &mut Column, i: usize, slot: u16, x: u64) {
+    if i < TRAIN_ROWS {
+        col.data[i] = slot;
+        col.envelope = col.envelope | (x as% u32);
+    }
+}
+
+// Store complete scalar values. Group operands by the union of all
+// observed low words for lossless upper bounds on possible matches.
+fn load_table(t: &mut Table, layout: u8) -> bool {
+    let n = t.count;
+    if n == 0 || n > TRAIN_ROWS { return false; }
+    for i in 0usize..n {
+        let row = training_row(i, layout);
+        for j in 0usize..FIELDS {
+            let slot = intern(&mut t.pool, row[j]);
+            if slot >= SLOTS || slot > 65535 { return false; }
+            record(&mut t.cols[j], i, slot as% u16, row[j]);
+        }
+    }
+    for j in 0usize..FIELDS {
+        let mask = t.cols[j].envelope;
+        let mut k = t.buckets;
+        for g in 0usize..FIELDS {
+            if g >= t.buckets { break; }
+            if t.masks[g] == mask { k = g; break; }
+        }
+        if k >= FIELDS { return false; }
+        if k == t.buckets {
+            t.buckets = k +% 1;
+            t.masks[k] = mask;
+            t.first[k] = FIELDS;
+        }
+        t.next[j] = t.first[k];
+        t.first[k] = j;
+    }
+    true
+}
+
+struct Cases {
+    n: usize,
+    ids: [usize; TRAIN_ROWS],
+    words: [u32; TRAIN_ROWS],
+}
+
+struct Choice {
+    rule: Formula,
+    cost: usize,
+    wrong: usize,
+}
+
+fn consider_literal(cases: &Cases, choice: &mut Choice) {
+    let n = cases.n;
+    if n > TRAIN_ROWS { return; }
+    for i in 0usize..n {
+        if choice.cost == 0 { break; }
+        let y = cases.words[i];
+        let mut wrong = 0usize;
+        for j in 0usize..n {
+            if cases.words[j] != y {
+                wrong = wrong +% 1;
+                if wrong >= choice.cost { break; }
+            }
+        }
+        if wrong < choice.cost {
+            choice.rule = constant_word(y);
+            choice.wrong = wrong;
+            choice.cost = wrong;
+        }
+    }
+}
+
+fn consider_copy(t: &Table, cases: &Cases, choice: &mut Choice) {
+    let n = cases.n;
+    if n > TRAIN_ROWS { return; }
+    for k in 0usize..FIELDS {
+        if choice.cost == 0 { break; }
+        let mut wrong = 0usize;
+        for i in 0usize..n {
+            let x = read_value(&t.pool, &t.cols[k], cases.ids[i]) as% u32;
+            if x != cases.words[i] {
+                wrong = wrong +% 1;
+                if wrong >= choice.cost { break; }
+            }
+        }
+        if wrong < choice.cost {
+            choice.rule = Formula { op: 1, left: k, right: 0, literal: 0 };
+            choice.wrong = wrong;
+            choice.cost = wrong;
+        }
+    }
+}
+
+// Count hits for all operations on one pair at once. If even the
+// current leader cannot improve the incumbent, the suffix is immaterial.
+fn consider_pair(t: &Table, cases: &Cases, choice: &mut Choice, a: usize, b: usize) {
+    let n = cases.n;
+    if a >= FIELDS || b >= FIELDS || n > TRAIN_ROWS || choice.cost <= 1 { return; }
+    let mut hits = [0usize; 8];
+    let mut most = 0usize;
+    let mut best = 2u8;
+    for i in 0usize..n {
+        let x = read_value(&t.pool, &t.cols[a], cases.ids[i]) as% u32;
+        let y = read_value(&t.pool, &t.cols[b], cases.ids[i]) as% u32;
+        let target = cases.words[i];
+        for op in 2u8..8 {
+            let k = op as usize;
+            if k >= 8 { return; }
+            if combine(op, x, y) == target {
+                hits[k] = hits[k] +% 1;
+                if hits[k] > most { most = hits[k]; best = op; }
+            }
+        }
+        if (i +% 1 -% most) +% 1 >= choice.cost { return; }
+    }
+    choice.rule = Formula { op: best, left: a, right: b, literal: 0 };
+    choice.wrong = n -% most;
+    choice.cost = choice.wrong +% 1;
+}
+
+// Outside the union of possible right operands, the logical results
+// are either zero or the left operand. Addition can only match if the
+// required wrapping difference is contained in that union.
+fn possible(pool: &Pool, left: &Column, mask: u32, cases: &Cases, cost: usize) -> bool {
+    let n = cases.n;
+    if n > TRAIN_ROWS { return false; }
+    let mut misses = 0usize;
+    for i in 0usize..n {
+        let x = read_value(&pool, &left, cases.ids[i]) as% u32;
+        let y = cases.words[i];
+        if (y & (!mask)) != 0 && ((x ^ y) & (!mask)) != 0 &&
+           ((y -% x) & (!mask)) != 0 {
+            misses = misses +% 1;
+            if misses +% 1 >= cost { return false; }
+        }
+    }
+    true
+}
+
+fn pairs(t: &Table, cases: &Cases, choice: &mut Choice) {
+    let groups = t.buckets;
+    let n = cases.n;
+    if groups > FIELDS || n > TRAIN_ROWS { return; }
+    for i in 0usize..groups {
+        for j in i..groups {
+            if choice.cost <= 1 { return; }
+            let swap = t.masks[i] < t.masks[j];
+            let first = if swap { j } else { i };
+            let second = if swap { i } else { j };
+            if first >= FIELDS || second >= FIELDS { return; }
+            // A logical result or a wrapping sum is at most this
+            // ordinary widened sum. Rule out entire pairs of buckets.
+            let upper = (t.masks[i] as u64) +% (t.masks[j] as u64);
+            let mut misses = 0usize;
+            for k in 0usize..n {
+                if (cases.words[k] as u64) > upper { misses = misses +% 1; }
+                if misses +% 1 >= choice.cost { break; }
+            }
+            if misses +% 1 >= choice.cost { continue; }
+            let mask = t.masks[second];
+            let mut a = t.first[first];
+            for step in 0usize..FIELDS {
+                if a >= FIELDS || choice.cost <= 1 { break; }
+                if possible(&t.pool, &t.cols[a], mask, &cases, choice.cost) {
+                    let mut b = if i == j { a } else { t.first[second] };
+                    for other in 0usize..FIELDS {
+                        if b >= FIELDS || choice.cost <= 1 { break; }
+                        consider_pair(&t, &cases, &mut choice, a, b);
+                        b = t.next[b];
+                    }
+                }
+                a = t.next[a];
+            }
+        }
+    }
+}
+
+fn choose(t: &Table, cases: &Cases) -> Choice {
+    let mut best = Choice { rule: constant_word(0), cost: cases.n, wrong: cases.n };
+    consider_literal(&cases, &mut best);
+    consider_copy(&t, &cases, &mut best);
+    if best.cost > 1 { pairs(&t, &cases, &mut best); }
+    best
+}
+
+// Description length in words. Pay for the shared key indices, a
+// record header, opcode, first operand or literal, and two words per
+// u64 component of each observed context. A binary rule adds a word.
+fn overhead(width: usize, groups: usize) -> usize {
+    width +% groups *% (3usize +% 2usize *% width)
+}
+
+// The number of distinct complete values in any one key column is a
+// lower bound on the size of every partition containing that column.
+// An open-addressed set compares the unique slots of full scalar values.
+fn useful(col: &Column, n: usize, cost: usize) -> bool {
+    if n == 0 || n > TRAIN_ROWS || TRAIN_ROWS == 0 { return false; }
+    let mut slots = [0usize; TRAIN_ROWS];
+    let mut count = 0usize;
+    for i in 0usize..n {
+        let x = col.data[i];
+        let mut k = (x as% usize) % TRAIN_ROWS;
+        for j in 0usize..TRAIN_ROWS {
+            if k >= TRAIN_ROWS { return false; }
+            let entry = slots[k];
+            if entry == 0 {
+                slots[k] = i +% 1;
+                count = count +% 1;
+                if overhead(1, count) >= cost { return false; }
+                break;
+            }
+            let index = entry -% 1;
+            if index >= TRAIN_ROWS { return false; }
+            if col.data[index] == x { break; }
+            k = (k +% 1) % TRAIN_ROWS;
+        }
+    }
+    count > 1
+}
+
+fn same_key(t: &Table, plan: &Partition, a: usize, b: usize) -> bool {
+    let width = plan.width;
+    if width > TRAIN_ROWS { return false; }
+    for j in 0usize..width {
+        let k = plan.keys[j];
+        if k >= FIELDS { return false; }
+        if read_value(&t.pool, &t.cols[k], a) != read_value(&t.pool, &t.cols[k], b) { return false; }
+    }
+    true
+}
+
+fn save(model: &mut Partition, plan: &Partition) {
+    let groups = plan.groups;
+    let width = plan.width;
+    let cells = groups *% width;
+    if width > TRAIN_ROWS || groups > TRAIN_ROWS || cells > TRAIN_ROWS { return; }
+    model.groups = groups;
+    model.width = width;
+    for j in 0usize..width { model.keys[j] = plan.keys[j]; }
+    for g in 0usize..groups { model.rules[g] = plan.rules[g]; }
+    for j in 0usize..cells { model.values[j] = plan.values[j]; }
+    model.ready = true;
+}
+
+// Return whether an extension could still beat the incumbent. A poor
+// fit here does not exclude any refinement. Only structural cost does.
+fn assess(t: &Table, labels: &[u32; TRAIN_ROWS], plan: &mut Partition,
+          model: &mut Partition, report: &mut Report) -> bool {
+    let n = t.count;
+    let width = plan.width;
+    if n > TRAIN_ROWS || width > TRAIN_ROWS { return false; }
+    let mut owner = [0usize; TRAIN_ROWS];
+    let mut rep = [0usize; TRAIN_ROWS];
+    let mut groups = 0usize;
+    for i in 0usize..n {
+        let mut g = groups;
+        if groups > TRAIN_ROWS { return false; }
+        for p in 0usize..groups {
+            if same_key(&t, &plan, i, rep[p]) { g = p; break; }
+        }
+        if g == groups {
+            if g >= TRAIN_ROWS { return false; }
+            groups = groups +% 1;
+            if overhead(width, groups) >= report.cost { return false; }
+            rep[g] = i;
+        }
+        owner[i] = g;
+    }
+    plan.groups = groups;
+    let mut cost = overhead(width, groups);
+    let mut errors = 0usize;
+    report.partitions = report.partitions +% 1;
+    if groups > TRAIN_ROWS { return false; }
+    for g in 0usize..groups {
+        let mut cases = Cases { n: 0, ids: [0; TRAIN_ROWS], words: [0; TRAIN_ROWS] };
+        for i in 0usize..n {
+            if owner[i] == g {
+                let j = cases.n;
+                if j >= TRAIN_ROWS { return false; }
+                cases.ids[j] = i;
+                cases.words[j] = labels[i];
+                cases.n = j +% 1;
+            }
+        }
+        let best = choose(&t, &cases);
+        cost = cost +% best.cost;
+        errors = errors +% best.wrong;
+        if cost >= report.cost { break; }
+        plan.rules[g] = best.rule;
+        for j in 0usize..width {
+            let col = plan.keys[j];
+            let at = g *% width +% j;
+            if col >= FIELDS || at >= TRAIN_ROWS { return false; }
+            plan.values[at] = read_value(&t.pool, &t.cols[col], rep[g]);
+        }
+    }
+    if cost < report.cost {
+        save(&mut model, &plan);
+        report.errors = errors;
+        report.cost = cost;
+    }
+    overhead(width +% 1, groups) < report.cost
+}
+
+fn fit_report(model: &mut Partition, labels: &[u32; TRAIN_ROWS],
+              count: usize, layout: u8) -> Report {
+    model.ready = false;
+    let mut report = Report { cost: count +% 3, errors: count, partitions: 0, keys: 0 };
+    if count == 0 || count > TRAIN_ROWS { return report; }
+    let empty = Column { data: [0; TRAIN_ROWS], envelope: 0 };
+    let mut table = Table { pool: Pool { occupied: [false; SLOTS], raw: [0; SLOTS] },
+                            cols: [empty; FIELDS], count: count, buckets: 0,
+                            masks: [0; FIELDS], first: [0; FIELDS], next: [0; FIELDS] };
+    let ok = load_table(&mut table, layout);
+    if !ok { return report; }
+    let mut plan = empty_model();
+    let more = assess(&table, &labels, &mut plan, &mut model, &mut report);
+    if !more { return report; }
+    let mut eligible = [0usize; FIELDS];
+    for j in 0usize..FIELDS {
+        if useful(&table.cols[j], count, report.cost) {
+            let k = report.keys;
+            if k >= FIELDS { model.ready = false; return report; }
+            eligible[k] = j;
+            report.keys = k +% 1;
+        }
+    }
+
+    // Enumerate all increasing subsets with an explicit backtracking
+    // stack. Exhausting the platform counter invalidates the search.
+    let mut path = [0usize; TRAIN_ROWS];
+    let mut depth = 0usize;
+    let mut next = 0usize;
+    for step in 0usize..0xffffffffffffffffusize {
+        if next >= report.keys || depth >= TRAIN_ROWS {
+            if depth == 0 { return report; }
+            depth = depth -% 1;
+            if depth >= TRAIN_ROWS { break; }
+            next = path[depth] +% 1;
+        } else {
+            if next >= FIELDS || depth >= TRAIN_ROWS { break; }
+            path[depth] = next;
+            plan.keys[depth] = eligible[next];
+            plan.width = depth +% 1;
+            let extend = assess(&table, &labels, &mut plan, &mut model, &mut report);
+            if extend { depth = depth +% 1; }
+            next = next +% 1;
+        }
+    }
+    model.ready = false;
+    report
+}
+
+fn fit(model: &mut Partition, labels: &[u32; TRAIN_ROWS], count: usize, layout: u8) -> bool {
+    let _ = fit_report(&mut model, &labels, count, layout);
+    model.ready
+}

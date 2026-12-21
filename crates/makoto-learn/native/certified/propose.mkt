@@ -1,0 +1,111 @@
+// Point labels only. This function proposes a cover for independent
+// certification. Agreement here has no force outside the given examples.
+fn sample_matches(model: &Frozen, index: usize, row: &[u64; FIELDS]) -> bool {
+    let mut cursor = index;
+    for depth in 0usize..CAP {
+        let i = cursor;
+        if i == 0 { return true; }
+        if i >= CAP { return false; }
+        let node = model.nodes[i];
+        let j = node.col;
+        if j >= FIELDS || node.parent >= i { return false; }
+        if ((row[j] & node.bit) != 0) != (i % 2 == 0) { return false; }
+        cursor = node.parent;
+    }
+    false
+}
+
+// At a disputed position, intersect and union the input masks among
+// examples of each answer class. A varying input that stays constant in
+// one class has at least one nonempty branch containing only one class.
+fn separator(member: &[bool; TRAIN_ROWS], answers: &[u32; TRAIN_ROWS],
+             layout: u8, position: u32) -> Node {
+    let mut a = [0xffffffffffffffffu64; FIELDS];
+    let mut b = [0xffffffffffffffffu64; FIELDS];
+    let mut x = [0u64; FIELDS];
+    let mut y = [0u64; FIELDS];
+    for k in 0usize..TRAIN_ROWS {
+        if member[k] {
+            let row = training_row(k, layout);
+            if (answers[k] & position) == 0 {
+                for j in 0usize..FIELDS {
+                    a[j] = a[j] & row[j];
+                    x[j] = x[j] | row[j];
+                }
+            } else {
+                for j in 0usize..FIELDS {
+                    b[j] = b[j] & row[j];
+                    y[j] = y[j] | row[j];
+                }
+            }
+        }
+    }
+    let mut test = blank_node();
+    for j in 0usize..FIELDS {
+        let varying = (x[j] | y[j]) & (!(a[j] & b[j]));
+        let constant = a[j] | (!x[j]) | b[j] | (!y[j]);
+        let eligible = varying & constant;
+        if eligible != 0 {
+            test.bit = eligible & (0u64 -% eligible);
+            test.col = j;
+            test.wanted = position;
+            break;
+        }
+    }
+    test
+}
+
+fn propose(model: &mut Frozen, layout: u8, answers: &[u32; TRAIN_ROWS]) -> bool {
+    model.used = 1;
+    model.nodes[0] = blank_node();
+    model.nodes[0].wanted = ALL;
+    for i in 0usize..CAP {
+        if i >= model.used { return true; }
+        let mut member = [false; TRAIN_ROWS];
+        let mut common = ALL;
+        let mut seen = 0u32;
+        let mut any = false;
+        for k in 0usize..TRAIN_ROWS {
+            let row = training_row(k, layout);
+            if sample_matches(&model, i, &row) {
+                member[k] = true;
+                any = true;
+                common = common & answers[k];
+                seen = seen | answers[k];
+            }
+        }
+        if !any { return false; }
+        let wanted = model.nodes[i].wanted;
+        let care = wanted & (common | (!seen));
+        model.nodes[i].care = care;
+        model.nodes[i].value = common & care;
+        let first = model.used;
+        for shift in 0u32..32 {
+            let position = 1u32 <<% shift;
+            if (wanted & (!care) & position) != 0 {
+                let mut test = separator(&member, &answers, layout, position);
+                if test.bit == 0 { return false; }
+                test.parent = i;
+                // Coalesce requested positions choosing the same test.
+                let mut slot = model.used;
+                for pair in 0usize..32 {
+                    let j = first +% (pair *% 2);
+                    if j >= model.used || j >= CAP { break; }
+                    let prior = model.nodes[j];
+                    if prior.col == test.col && prior.bit == test.bit {
+                        test.wanted = test.wanted | prior.wanted;
+                        slot = j;
+                        break;
+                    }
+                }
+                let low = slot;
+                let high = low +% 1;
+                if low >= CAP || high >= CAP { return false; }
+                model.nodes[low] = test;
+                model.nodes[high] = test;
+                if low == model.used { model.used = high +% 1; }
+            }
+        }
+    }
+    true
+}

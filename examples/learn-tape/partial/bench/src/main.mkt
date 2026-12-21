@@ -1,0 +1,392 @@
+use tape::Rule;
+use tape::Sample;
+use tape::Report;
+
+const SCAN: u8 = 0;
+const INDEX: u8 = 1;
+const REFIT: u8 = 2;
+const AUDIT: u8 = 3;
+const EXTEND: u8 = 4;
+const PAIRS: usize = 16;
+
+// Carry and return alternate within each phase. A successful rewind
+// selects the next phase. Unused symbols halt the complete teacher.
+fn teacher(q: usize, s: u8, states: usize) -> Rule
+    requires q < states && states <= 64 && states % 2 == 0 && s < 16
+{
+    if s > 2 {
+        return Rule { next: usize::MAX, write: s, direction: 0, emit: 255 };
+    }
+    let base = q - q % 2;
+    let moving = q % 2 == 0;
+    let target = if s == 2 {
+        (base + 2) % states
+    } else if moving && s == 1 {
+        base
+    } else {
+        base + 1
+    };
+    let write = if moving && s < 2 { 1u8 - s } else { s };
+    let dir = if s == 2 || (moving && s == 1) { 2u8 } else { 1u8 };
+    Rule { next: target, write: write, direction: dir, emit: (3 * q + (s as usize)) as u8 }
+}
+
+// Independently enumerate just the five local observations per phase.
+fn observation(i: usize, states: usize) -> Sample
+    requires i < 160 && states <= 64
+{
+    let phase = i / 5;
+    let m = i % 5;
+    let q = phase * 2 + (if m >= 2 { 1usize } else { 0usize });
+    let s = (if m >= 2 { m - 2 } else { m }) as u8;
+    let id = (phase * 6 + m + (if m >= 2 { 1usize } else { 0usize })) as u8;
+    let r = if m == 4 {
+        let n = if q + 1 == states { 0usize } else { q + 1 };
+        Rule { next: n, write: 2, direction: 2, emit: id }
+    } else if m == 0 {
+        Rule { next: q + 1, write: 1, direction: 1, emit: id }
+    } else if m == 1 {
+        Rule { next: q, write: 0, direction: 2, emit: id }
+    } else {
+        Rule { next: q, write: s, direction: 1, emit: id }
+    };
+    Sample { state: q, read: s, rule: r }
+}
+
+fn generate(t: &mut [Rule], log: &mut [Sample], states: usize)
+    requires states > 0 && states <= 64 && states % 2 == 0 && t.len() == states * 16
+    requires log.len() <= 160
+{
+    let mut i = 0usize;
+    while i < t.len()
+        invariant i <= t.len() && t.len() == states * 16
+        decreases t.len() - i
+    {
+        t[i] = teacher(i / 16, (i % 16) as u8, states);
+        i = i + 1;
+    }
+    let mut j = 0usize;
+    while j < log.len()
+        invariant j <= log.len() && log.len() <= 160
+        decreases log.len() - j
+    {
+        log[log.len() - 1 - j] = observation(j, states);
+        j = j + 1;
+    }
+}
+fn reset(work: &mut [u8], seed: usize)
+    requires work.len() == 32
+{
+    work[0] = 2;
+    let mut j = 1usize;
+    let mut x = seed;
+    while j < 32
+        invariant j <= 32 && work.len() == 32
+        decreases 32 - j
+    {
+        work[j] = (x % 2) as u8;
+        x = x / 2;
+        j = j + 1;
+    }
+}
+
+fn same(a: Report, b: Report) -> bool {
+    a.code == b.code
+        && a.cursor.control == b.cursor.control
+        && a.cursor.pos == b.cursor.pos
+        && a.cursor.last == b.cursor.last
+        && a.cursor.steps == b.cursor.steps
+}
+
+// Compare status, cursor, every cell and every buffer byte, including
+// the uncommitted suffix. The auditor checks exactly the observed rows.
+fn validate(t: &[Rule], log: &[Sample], d: &[usize], gap: bool) -> bool {
+    let mut a = [0u8; 32];
+    let mut b = [0u8; 32];
+    let mut left = [127u8; 2080];
+    let mut right = [127u8; 2080];
+    let mut seed = 0usize;
+    while seed < 32
+        invariant seed <= 32 && a.len() == 32 && b.len() == 32
+        invariant left.len() == 2080 && right.len() == 2080
+        decreases 32 - seed
+    {
+        reset(&mut a, seed);
+        reset(&mut b, seed);
+        let n = 2048 + seed;
+        let x = patch::run(&log, &d[0..0], 16, 0, 1, &mut a, n, &mut left);
+        let y = patch::certified(&t, &log, &d, 16, 0, 1, &mut b, n, &mut right);
+        if !same(x, y)
+            || (gap
+                && (x.code != 5
+                    || x.cursor.control != 63
+                    || x.cursor.pos != 0
+                    || x.cursor.steps == 0
+                    || x.cursor.steps >= n))
+            || (!gap && (x.code != 0 || x.cursor.steps != n)) {
+            return false;
+        }
+        let mut i = 0usize;
+        while i < 2080
+            invariant i <= 2080 && a.len() == 32 && b.len() == 32
+            invariant left.len() == 2080 && right.len() == 2080
+            decreases 2080 - i
+        {
+            if left[i] != right[i] || (i < 32 && a[i] != b[i]) {
+                return false;
+            }
+            i = i + 1;
+        }
+        seed = seed + 1;
+    }
+    true
+}
+
+fn batch(
+    t: &[Rule],
+    d: &[usize],
+    log: &[Sample],
+    mode: u8,
+    low: usize,
+    calls: usize,
+    seed: usize,
+    digest: &mut u64,
+) -> i64
+    uses time
+    requires low > 0 && low <= 2048 && log.len() > 0
+{
+    let mut work = [0u8; 32];
+    let mut out = [0u8; 2080];
+    let mut tmp = [0usize; 251];
+    let mut sum = 0u64;
+    let mut i = 0usize;
+    let start = os_steady_ms();
+    while i < calls
+        invariant i <= calls && work.len() == 32 && out.len() == 2080
+        invariant tmp.len() == 251
+        decreases calls - i
+    {
+        let k = (i +% seed) % 32;
+        let n = low + k;
+        reset(&mut work, k);
+        let r = if mode == SCAN {
+            patch::run(&log, &d[0..0], 16, 0, 1, &mut work, n, &mut out)
+        } else if mode == AUDIT {
+            patch::certified(&t, &log, &d, 16, 0, 1, &mut work, n, &mut out)
+        } else if mode == REFIT {
+            let ok = patch::learn(&log, 16, &mut tmp);
+            if !ok {
+                return -1;
+            }
+            patch::run(&log, &tmp, 16, 0, 1, &mut work, n, &mut out)
+        } else {
+            if mode == EXTEND && !patch::retains(&log[1..log.len()], &log, &d) {
+                return -1;
+            }
+            patch::run(&log, &d, 16, 0, 1, &mut work, n, &mut out)
+        };
+        if log.len() == 159 {
+            if r.code != 5 || r.cursor.steps >= n || r.cursor.control != 63 || r.cursor.pos != 0 {
+                return -1;
+            }
+        } else if r.code != 0 || r.cursor.steps != n {
+            return -1;
+        }
+        if r.cursor.steps <= k || r.cursor.steps > out.len() {
+            return -1;
+        }
+        let mut hash = (r.cursor.control as u64) *% 1009u64 +% (r.cursor.pos as u64);
+        hash = hash *% 257u64 +% (r.cursor.last as u64);
+        hash = hash *% 257u64 +% (out[k] as u64);
+        hash = hash *% 257u64 +% (out[r.cursor.steps - 1] as u64);
+        hash = hash *% 4099u64 +% (r.cursor.steps as u64);
+        let mut j = 0usize;
+        while j < 32
+            invariant j <= 32 && work.len() == 32
+            decreases 32 - j
+        {
+            hash = hash *% 3u64 +% (work[j] as u64);
+            j = j + 1;
+        }
+        sum = sum +% (hash *% ((k as u64) + 1u64));
+        i = i + 1;
+    }
+    let end = os_steady_ms();
+    digest = sum;
+    if start < 0 || end <= start {
+        return -1;
+    }
+    end - start
+}
+fn compare(
+    t: &[Rule],
+    d: &[usize],
+    log: &[Sample],
+    mode: u8,
+    low: usize,
+    calls: usize,
+    repeats: usize,
+) -> bool
+    uses io, time
+    requires log.len() > 0 && 0 < low && low <= 2048
+{
+    let mut i = 0usize;
+    while i < PAIRS
+        invariant i <= PAIRS
+        decreases PAIRS - i
+    {
+        let swap = i % 2 == 1;
+        let left = if swap { INDEX } else { mode };
+        let right = if swap { mode } else { INDEX };
+        let ca = if swap { repeats } else { calls };
+        let cb = if swap { calls } else { repeats };
+        let mut sa = 0u64;
+        let mut sb = 0u64;
+        let a = batch(&t, &d, &log, left, low, ca, i, &mut sa);
+        let b = batch(&t, &d, &log, right, low, cb, i, &mut sb);
+        if a <= 0 || b <= 0 || sa *% (cb as u64) != sb *% (ca as u64) {
+            return false;
+        }
+        if mode == SCAN {
+            print_str("scan ");
+        } else if mode == AUDIT {
+            print_str("audit ");
+        } else {
+            if mode == EXTEND {
+                print_str("retain ");
+            } else {
+                print_str("refit ");
+            }
+        }
+        print_uint(log.len() as u64);
+        print_str(" ");
+        print_uint(low as u64);
+        print_str(" ");
+        print_uint(calls as u64);
+        print_str(" ");
+        print_uint(repeats as u64);
+        print_str(" ");
+        print_uint(i as u64);
+        print_str(" ");
+        if swap {
+            print_str("run ");
+        } else {
+            print_str("baseline ");
+        }
+        print_int(if swap { b } else { a });
+        print_str(" ");
+        print_int(if swap { a } else { b });
+        print_str(" ");
+        print_uint(if swap { sa } else { sb });
+        println();
+        i = i + 1;
+    }
+    true
+}
+
+fn execute(t: &mut [Rule], log: &mut [Sample], d: &mut [usize], states: usize, gap: bool) -> bool
+    uses io, time
+    requires states > 0 && states <= 64 && states % 2 == 0
+{
+    if t.len() != 16 * states || log.len() == 0 || log.len() > 160 {
+        return false;
+    }
+    generate(&mut t, &mut log, states);
+    let scan = patch::learn(&log, 16, &mut d[0..0]);
+    let fit = patch::learn(&log, 16, &mut d);
+    if !scan
+        || !fit
+        || !patch::retains(&log, &log, &d)
+        || !patch::retains(&log, &log, &d[0..0])
+        || !validate(&t, &log, &d, gap) {
+        return false;
+    }
+    if gap {
+        return compare(&t, &d, &log, SCAN, 2048, 1024, 8192);
+    }
+    let calls = if states == 2 { 1024usize } else if states == 16 { 256usize } else { 96usize };
+    if !compare(&t, &d, &log, SCAN, 2048, calls, 1024) {
+        return false;
+    }
+    if states == 64 {
+        if !compare(&t, &d, &log, REFIT, 16, 8192, 32768) {
+            return false;
+        }
+        if !compare(&t, &d, &log, AUDIT, 16, 8192, 32768) {
+            return false;
+        }
+        if !compare(&t, &d, &log, EXTEND, 16, 16384, 32768) {
+            return false;
+        }
+    }
+    true
+}
+
+fn workload(states: usize, rows: usize, slots: usize, gap: bool) -> bool
+    uses io, time
+    requires 0 < states && states <= 64 && states % 2 == 0 && rows <= 160 && slots <= 251
+{
+    let z = Rule { next: 0, write: 0, direction: 0, emit: 0 };
+    let mut t = [z; 1024];
+    let mut log = [Sample { state: 0, read: 0, rule: z }; 160];
+    let mut d = [0usize; 251];
+    execute(&mut t[0..states * 16], &mut log[0..rows], &mut d[0..slots], states, gap)
+}
+
+fn main() -> u8
+    uses io, time
+{
+    print_str(
+        "baseline observations low baseline_calls run_calls pair first baseline_ms run_ms checksum",
+    );
+    println();
+    if !workload(2, 5, 7, false) {
+        return 1;
+    }
+    if !workload(16, 40, 61, false) {
+        return 2;
+    }
+    if !workload(64, 160, 251, false) {
+        return 3;
+    }
+    if !workload(64, 159, 251, true) {
+        return 4;
+    }
+    0
+}
+
+// A short run with an independent complete teacher. Exercise both
+// lookup paths on the same carry and rewind, then withhold the rewind.
+fn short_counter(gap: bool) -> bool {
+    let z = Rule { next: 0, write: 0, direction: 0, emit: 0 };
+    let mut t = [z; 32];
+    let mut log = [Sample { state: 0, read: 0, rule: z }; 5];
+    let mut d = [0usize; 7];
+    generate(&mut t, &mut log, 2);
+    let low = if gap { 1usize } else { 0usize };
+    let ok = patch::learn(&log[low..5], 16, &mut d);
+    if !ok {
+        return false;
+    }
+    let mut a = [0u8; 32];
+    let mut b = [0u8; 32];
+    reset(&mut a, 1);
+    reset(&mut b, 1);
+    let mut left = [127u8; 5];
+    let mut right = [127u8; 5];
+    let x = patch::run(&log[low..5], &d[0..0], 16, 0, 1, &mut a, 4, &mut left);
+    let y = patch::certified(&t, &log[low..5], &d, 16, 0, 1, &mut b, 4, &mut right);
+    if !same(x, y) || left[0] != 1 || left[1] != 0 || left[2] != 3 || right[4] != 127 {
+        return false;
+    }
+    if gap {
+        return x.code == 5
+            && x.cursor.pos == 0
+            && x.cursor.steps == 3
+            && left[3] == 127
+            && right[3] == 127;
+    }
+    x.code == 0 && x.cursor.steps == 4 && x.cursor.pos == 1 && left[3] == 5 && right[3] == 5
+}
+example short_counter(true) admits true;
+example short_counter(false) admits true;

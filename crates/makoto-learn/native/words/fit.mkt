@@ -1,0 +1,266 @@
+// The input is a fixed, repeatedly readable table. Row indices are
+// used only during fitting. Four examples filter candidates cheaply.
+struct Cases {
+    n: usize,
+    ids: [usize; TRAIN_ROWS],
+}
+
+struct Probe {
+    n: usize,
+    rows: [[u64; FIELDS]; 4],
+    words: [u32; 4],
+}
+
+struct Candidates {
+    n: usize,
+    rules: [Rule; CANDIDATE_LIMIT],
+}
+
+fn consider(pool: &mut Candidates, rule: Rule, probe: &Probe) -> bool {
+    for i in 0usize..4 {
+        if i >= probe.n { break; }
+        if evaluate(rule, &probe.rows[i]) != (probe.words[i] as u64) { return true; }
+    }
+    let k = pool.n;
+    if k >= CANDIDATE_LIMIT { return false; }
+    pool.rules[k] = rule;
+    pool.n = k +% 1;
+    true
+}
+
+// Equal values on one row imply identical results for a probe on that
+// row alone. Keep every column in each bucket for subsequent checks.
+struct Classes {
+    n: usize,
+    values: [u32; FIELDS],
+    heads: [usize; FIELDS],
+    links: [usize; FIELDS],
+}
+
+fn group_values(row: &[u64; FIELDS]) -> Classes {
+    let mut c = Classes { n: 0, values: [0; FIELDS], heads: [FIELDS; FIELDS], links: [FIELDS; FIELDS] };
+    for i in 0usize..FIELDS {
+        let value = row[i] as% u32;
+        let mut k = c.n;
+        for j in 0usize..FIELDS {
+            if j >= c.n { break; }
+            if c.values[j] == value { k = j; break; }
+        }
+        if k < FIELDS {
+            if k == c.n {
+                c.n = c.n +% 1;
+                c.values[k] = value;
+            }
+            c.links[i] = c.heads[k];
+            c.heads[k] = i;
+        }
+    }
+    c
+}
+
+fn pairs(pool: &mut Candidates, probe: &Probe, template: Rule) -> bool {
+    let c = group_values(&probe.rows[0]);
+    let n = c.n;
+    if n > FIELDS { return false; }
+    let goal = probe.words[0] as u64;
+    for a in 0usize..n {
+        for b in 0usize..n {
+            for code in 4u8..END_CODE {
+                if calculate(code, c.values[a], c.values[b]) == goal {
+                    let mut left = c.heads[a];
+                    for i in 0usize..FIELDS {
+                        if left >= FIELDS { break; }
+                        let mut right = c.heads[b];
+                        for j in 0usize..FIELDS {
+                            if right >= FIELDS { break; }
+                            let mut rule = template;
+                            rule.code = code;
+                            rule.left = left;
+                            rule.right = right;
+                            let ok = consider(&mut pool, rule, &probe);
+                            if !ok { return false; }
+                            right = c.links[right];
+                        }
+                        left = c.links[left];
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+// A single contrary observation removes a candidate. No error scores
+// or examples from another group enter this operation.
+fn filter_cases(pool: &mut Candidates, cases: &Cases, labels: &[u32; TRAIN_ROWS],
+                layout: u8) -> bool {
+    let count = cases.n;
+    if count > TRAIN_ROWS { return false; }
+    for i in 0usize..count {
+        let n = pool.n;
+        if n == 0 { break; }
+        let k = cases.ids[i];
+        if k >= TRAIN_ROWS || n > CANDIDATE_LIMIT { return false; }
+        let row = training_row(k, layout);
+        let mut kept = 0usize;
+        for j in 0usize..n {
+            let rule = pool.rules[j];
+            if evaluate(rule, &row) == (labels[k] as u64) {
+                if kept >= CANDIDATE_LIMIT { return false; }
+                pool.rules[kept] = rule;
+                kept = kept +% 1;
+            }
+        }
+        pool.n = kept;
+    }
+    true
+}
+
+// Fit one group. A successful search with pool.n == 0 means that
+// no expression in the language fits. False means resource failure.
+fn solve(pool: &mut Candidates, cases: &Cases, labels: &[u32; TRAIN_ROWS],
+         layout: u8, template: Rule) -> bool {
+    pool.n = 0;
+    let count = cases.n;
+    if count == 0 || count > TRAIN_ROWS { return false; }
+    let first = cases.ids[0];
+    if first >= TRAIN_ROWS { return false; }
+    let mut same = true;
+    let mut probe = Probe { n: 0, rows: [[0; FIELDS]; 4], words: [0; 4] };
+    for j in 0usize..count {
+        let k = cases.ids[j];
+        if k >= TRAIN_ROWS { return false; }
+        if labels[k] != labels[first] { same = false; }
+        if j < 4 {
+            probe.rows[j] = training_row(k, layout);
+            probe.words[j] = labels[k];
+            probe.n = probe.n +% 1;
+        }
+    }
+    if same {
+        let mut rule = template;
+        rule.literal = labels[first];
+        pool.rules[0] = rule;
+        pool.n = 1;
+        return true;
+    }
+    for i in 0usize..FIELDS {
+        for code in 1u8..4 {
+            let mut rule = template;
+            rule.code = code;
+            rule.left = i;
+            let ok = consider(&mut pool, rule, &probe);
+            if !ok { return false; }
+        }
+    }
+    let checked = filter_cases(&mut pool, &cases, &labels, layout);
+    if !checked { return false; }
+    if pool.n != 0 { return true; }
+    let built = pairs(&mut pool, &probe, template);
+    if !built { return false; }
+    filter_cases(&mut pool, &cases, &labels, layout)
+}
+
+fn append_rules(model: &mut Words, pool: &Candidates) -> bool {
+    let n = pool.n;
+    if n > CANDIDATE_LIMIT { return false; }
+    for i in 0usize..n {
+        let k = model.used;
+        if k >= RULE_LIMIT { return false; }
+        model.rules[k] = pool.rules[i];
+        model.used = k +% 1;
+    }
+    true
+}
+
+// A context column has at least two observed values and at least two
+// examples of every value. Grouping uses the original, full u64 scalar.
+fn repeated(values: &[u64; TRAIN_ROWS], n: usize) -> bool {
+    if n < 4 || n > TRAIN_ROWS { return false; }
+    let mut varies = false;
+    for i in 0usize..n {
+        if values[i] != values[0] { varies = true; }
+        let mut found = false;
+        for j in 0usize..n {
+            if i != j && values[i] == values[j] { found = true; break; }
+        }
+        if !found { return false; }
+    }
+    varies
+}
+
+// Keep a key column only if there is a solution for every value.
+fn keyed(model: &mut Words, pool: &mut Candidates, values: &[u64; TRAIN_ROWS],
+         labels: &[u32; TRAIN_ROWS], start: usize, n: usize, col: usize, layout: u8) -> bool {
+    if n > TRAIN_ROWS { return false; }
+    let before = model.used;
+    let mut taken = [false; TRAIN_ROWS];
+    for i in 0usize..n {
+        if !taken[i] {
+            let mut cases = Cases { n: 0, ids: [0; TRAIN_ROWS] };
+            for j in 0usize..n {
+                if values[i] == values[j] {
+                    let k = cases.n;
+                    if k >= TRAIN_ROWS { return false; }
+                    cases.ids[k] = start +% j;
+                    cases.n = k +% 1;
+                    taken[j] = true;
+                }
+            }
+            let mut rule = blank_rule();
+            rule.key = col;
+            rule.value = values[i];
+            let ok = solve(&mut pool, &cases, &labels, layout, rule);
+            if !ok { return false; }
+            if pool.n == 0 { model.used = before; return true; }
+            let saved = append_rules(&mut model, &pool);
+            if !saved { return false; }
+        }
+    }
+    true
+}
+
+// Read the table in column blocks to bound temporary storage.
+const TILE: usize = 128;
+
+fn fit(model: &mut Words, labels: &[u32; TRAIN_ROWS], count: usize, layout: u8) -> bool {
+    fit_range(&mut model, &labels, 0, count, layout)
+}
+
+fn fit_range(model: &mut Words, labels: &[u32; TRAIN_ROWS], start: usize, count: usize, layout: u8) -> bool {
+    model.used = 0;
+    if count == 0 || count > TRAIN_ROWS || start > TRAIN_ROWS -% count { return false; }
+    let mut pool = Candidates { n: 0, rules: [blank_rule(); CANDIDATE_LIMIT] };
+    let mut all = Cases { n: count, ids: [0; TRAIN_ROWS] };
+    for i in 0usize..count { all.ids[i] = start +% i; }
+    let ok = solve(&mut pool, &all, &labels, layout, blank_rule());
+    if !ok { return false; }
+    if pool.n != 0 {
+        let saved = append_rules(&mut model, &pool);
+        if !saved { model.used = 0; }
+        return saved;
+    }
+    let mut block = [[0u64; TRAIN_ROWS]; TILE];
+    for base in 0usize..FIELDS {
+        if base % TILE == 0 {
+            for i in 0usize..count {
+                let row = training_row(start +% i, layout);
+                for k in 0usize..TILE {
+                    let j = base +% k;
+                    if j >= FIELDS { break; }
+                    if i >= TRAIN_ROWS { model.used = 0; return false; }
+                    block[k][i] = row[j];
+                }
+            }
+            for k in 0usize..TILE {
+                let j = base +% k;
+                if j >= FIELDS { break; }
+                if repeated(&block[k], count) {
+                    let complete = keyed(&mut model, &mut pool, &block[k], &labels, start, count, j, layout);
+                    if !complete { model.used = 0; return false; }
+                }
+            }
+        }
+    }
+    model.used != 0
+}

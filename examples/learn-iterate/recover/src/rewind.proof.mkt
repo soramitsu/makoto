@@ -1,0 +1,401 @@
+lemma doubled(x: int, twice: int, y: int, h: int)
+    requires twice == x + x && y == h + h
+    ensures x * y == twice * h
+{}
+lemma single(x: int, y: int, n: int)
+    requires y == n + 1
+    ensures x * y == x + x * n
+{}
+lemma orient(a: int, x: int, b: int)
+    requires b < 0 ==> x == -a
+    requires b >= 0 ==> x == a
+    ensures x * magnitude(b) == a * b
+{
+    if b < 0 {
+        assert magnitude(b) == -b;
+        assert x == -a;
+        signs(a, b, x, magnitude(b));
+        assert x * magnitude(b) == a * b;
+    } else {
+        assert magnitude(b) == b;
+        assert x == a;
+        assert x * magnitude(b) == a * b;
+    }
+}
+lemma nothing(x: int, y: int)
+    requires y == 0
+    ensures x * y == 0
+{}
+lemma signs(a: int, b: int, x: int, y: int)
+    requires x == -a && y == -b
+    ensures x * y == a * b
+{}
+
+lemma shift(code: Seq<Op>, r: int, x: int, y: int, n: int)
+    requires n >= 0
+    ensures sample(code, r, x, y, n + 1) == sample(code, r, y, expr(code, r, y) - x, n)
+    decreases n
+{
+    let z = expr(code, r, y) - x;
+    if n > 1 {
+        shift(code, r, x, y, n - 1);
+        shift(code, r, x, y, n - 2);
+        assert sample(code, r, x, y, n + 1)
+            == expr(code, r, sample(code, r, x, y, n)) - sample(code, r, x, y, n - 1);
+        assert sample(code, r, y, z, n)
+            == expr(code, r, sample(code, r, y, z, n - 1)) - sample(code, r, y, z, n - 2);
+    }
+}
+
+// Reversal is a conjugacy: swap adjacent values and run the same rule.
+pub lemma reverse(code: Seq<Op>, r: int, x: int, y: int, n: int)
+    requires n >= 0
+    ensures sample(code, r, sample(code, r, x, y, n + 1), sample(code, r, x, y, n), n) == y
+    ensures sample(code, r, sample(code, r, x, y, n + 1), sample(code, r, x, y, n), n + 1) == x
+    decreases n
+{
+    let a = sample(code, r, x, y, n);
+    let b = sample(code, r, x, y, n + 1);
+    if n > 0 {
+        let c = sample(code, r, x, y, n - 1);
+        assert b == expr(code, r, a) - c;
+        assert c == expr(code, r, a) - b;
+        shift(code, r, b, a, n - 1);
+        shift(code, r, b, a, n);
+        reverse(code, r, x, y, n - 1);
+        assert sample(code, r, b, a, n) == sample(code, r, a, c, n - 1);
+        assert sample(code, r, b, a, n + 1) == sample(code, r, a, c, n);
+    }
+}
+
+pub lemma unique(code: Seq<Op>, r: int, h: Anchor, x: int, y: int)
+    requires sample(code, r, x, y, h.tick as int) == h.a
+    requires sample(code, r, x, y, h.tick + 1) == h.b
+    ensures left(code, r, h) == x && right(code, r, h) == y
+{
+    reverse(code, r, x, y, h.tick as int);
+}
+
+lemma stable(code: Seq<Op>, r: int, x: int, f: int, g: int)
+    requires 0 <= r < code.len() && f > r && g > r
+    requires forall |j in 0..code.len()| valid(code[j], j, 1)
+    ensures expand(code, r, x, f) == expand(code, r, x, g)
+    decreases f
+{
+    let q = code[r];
+    assert valid(q, r, 1);
+    if q.tag == 0 {
+        assert expand(code, r, x, f) == x;
+        assert expand(code, r, x, g) == x;
+    } else if q.tag == 1 {
+        assert expand(code, r, x, f) == q.literal;
+        assert expand(code, r, x, g) == q.literal;
+    } else {
+        stable(code, q.a as int, x, f - 1, g - 1);
+        stable(code, q.b as int, x, f - 1, g - 1);
+        stable(code, q.c as int, x, f - 1, g - 1);
+        assert expand(code, r, x, f)
+            == apply(
+                q.tag as int,
+                expand(code, q.a as int, x, f - 1),
+                expand(code, q.b as int, x, f - 1),
+                expand(code, q.c as int, x, f - 1),
+            );
+        assert expand(code, r, x, g)
+            == apply(
+                q.tag as int,
+                expand(code, q.a as int, x, g - 1),
+                expand(code, q.b as int, x, g - 1),
+                expand(code, q.c as int, x, g - 1),
+            );
+    }
+}
+
+lemma node(code: Seq<Op>, i: int, x: int, row: Seq<i128>)
+    requires 0 <= i < code.len() && i < row.len()
+    requires valid(code[i], i, 1) && code[i].tag >= 2
+    requires forall |j in 0..code.len()| valid(code[j], j, 1)
+    requires forall |k in 0..i| row[k] == expr(code, k, x)
+    ensures expr(code, i, x)
+        == apply(
+            code[i].tag as int,
+            row[code[i].a] as int,
+            row[code[i].b] as int,
+            row[code[i].c] as int,
+        )
+{
+    let q = code[i];
+    assert q.a < i && q.b < i && q.c < i;
+    stable(code, q.a as int, x, i, q.a + 1);
+    stable(code, q.b as int, x, i, q.b + 1);
+    stable(code, q.c as int, x, i, q.c + 1);
+    known(code, i, x, row, q.a as int);
+    known(code, i, x, row, q.b as int);
+    known(code, i, x, row, q.c as int);
+    assert expand(code, i, x, i + 1)
+        == apply(
+            q.tag as int,
+            expand(code, q.a as int, x, i),
+            expand(code, q.b as int, x, i),
+            expand(code, q.c as int, x, i),
+        );
+}
+lemma known(code: Seq<Op>, i: int, x: int, row: Seq<i128>, k: int)
+    requires 0 <= k < i < row.len()
+    requires forall |j in 0..i| row[j] == expr(code, j, x)
+    ensures row[k] == expr(code, k, x)
+{}
+
+lemma found(code: Seq<Op>, r: int, anchors: Seq<Anchor>, seeds: Seq<State>, i: int)
+    requires 0 <= i < anchors.len() && anchors.len() == seeds.len()
+    requires forall |j in 0..anchors.len()| recovered(code, r, anchors[j], seeds[j])
+    ensures recovered(code, r, anchors[i], seeds[i])
+{}
+lemma written(code: Seq<Op>, r: int, anchors: Seq<Anchor>, seeds: Seq<State>, n: int, s: State)
+    requires 0 <= n < anchors.len() && anchors.len() == seeds.len()
+    requires forall |i in 0..n| recovered(code, r, anchors[i], seeds[i])
+    requires recovered(code, r, anchors[n], s)
+    ensures forall |i in 0..n + 1| recovered(code, r, anchors[i], seeds.update(n, s)[i])
+{
+    assert forall |k in 0..n + 1| recovered(code, r, anchors[k], seeds.update(n, s)[k]) by {
+        if k == n {
+            assert seeds.update(n, s)[k] == s;
+        } else {
+            assert k < n;
+            assert recovered(code, r, anchors[k], seeds[k]);
+            assert seeds.update(n, s)[k] == seeds[k];
+        }
+    };
+}
+lemma bridge(code: Seq<Op>, r: int, h: Anchor, s: State, t: int)
+    requires recovered(code, r, h, s)
+    ensures sample(code, r, s.a as int, s.b as int, t) == predicted(code, r, h, t)
+{}
+lemma prior(
+    code: Seq<Op>,
+    bank: Seq<usize>,
+    anchors: Seq<Anchor>,
+    log: Seq<Reading>,
+    n: int,
+    b: int,
+    f: int,
+    g: int,
+    i: int,
+)
+    requires 0 <= i < n
+    requires forall |k in 0..n| bound(code, bank, anchors, log, k, b, f, g)
+    ensures bound(code, bank, anchors, log, i, b, f, g)
+    ensures loss(code, bank, anchors, log, i) >= b
+    ensures i != f && g == bank.len() ==> loss(code, bank, anchors, log, i) > b
+{
+    assert bound(code, bank, anchors, log, i, b, f, g);
+}
+
+lemma better(
+    code: Seq<Op>,
+    bank: Seq<usize>,
+    anchors: Seq<Anchor>,
+    log: Seq<Reading>,
+    n: int,
+    b: int,
+    f: int,
+    g: int,
+    x: int,
+)
+    requires 0 <= n < bank.len()
+    requires forall |k in 0..n| bound(code, bank, anchors, log, k, b, f, g)
+    requires x < b || (x == b && f == bank.len() && g == bank.len())
+    ensures forall |k in 0..n| bound(code, bank, anchors, log, k, x, n, bank.len())
+{
+    assert forall |k in 0..n| bound(code, bank, anchors, log, k, x, n, bank.len()) by {
+        prior(code, bank, anchors, log, n, b, f, g, k);
+        assert loss(code, bank, anchors, log, k) > x;
+    };
+}
+
+lemma tie(
+    code: Seq<Op>,
+    bank: Seq<usize>,
+    anchors: Seq<Anchor>,
+    log: Seq<Reading>,
+    n: int,
+    b: int,
+    f: int,
+    g: int,
+)
+    requires 0 <= n < bank.len()
+    requires forall |k in 0..n| bound(code, bank, anchors, log, k, b, f, g)
+    ensures forall |k in 0..n| bound(code, bank, anchors, log, k, b, f, n)
+{
+    assert forall |k in 0..n| bound(code, bank, anchors, log, k, b, f, n) by {
+        prior(code, bank, anchors, log, n, b, f, g, k);
+    };
+}
+
+lemma cancel(seeds: Seq<State>, i: int, k: int, j: int, m: int, q: int, t: int)
+    requires 0 <= i < seeds.len() && 0 <= k < seeds.len()
+    requires 0 <= j < seeds.len() && 0 <= q < seeds.len()
+    requires 0 <= m <= i
+    requires m == 0 ==> q == i && t == 1
+    requires m > 0 ==> q == j
+    requires m > 0 && different(seeds[j], seeds[i]) ==> t == m - 1
+    requires m > 0 && !different(seeds[j], seeds[i]) ==> t == m + 1
+    requires vote_bound(seeds, i, k, j, m)
+    ensures vote_bound(seeds, i + 1, k, q, t)
+{
+    let v = misses(seeds, k, i);
+    let w = misses(seeds, k, i + 1);
+    if different(seeds[k], seeds[i]) {
+        assert w == v + 1;
+    } else {
+        assert w == v;
+        assert different(seeds[k], seeds[j]) == different(seeds[j], seeds[i]);
+    }
+}
+lemma next_vote(seeds: Seq<State>, i: int, j: int, m: int, q: int, t: int)
+    requires 0 <= i < seeds.len() && 0 <= j < seeds.len() && 0 <= q < seeds.len()
+    requires 0 <= m <= i
+    requires m == 0 ==> q == i && t == 1
+    requires m > 0 ==> q == j
+    requires m > 0 && different(seeds[j], seeds[i]) ==> t == m - 1
+    requires m > 0 && !different(seeds[j], seeds[i]) ==> t == m + 1
+    requires forall |k in 0..seeds.len()| vote_bound(seeds, i, k, j, m)
+    ensures forall |k in 0..seeds.len()| vote_bound(seeds, i + 1, k, q, t)
+{
+    assert forall |k in 0..seeds.len()| vote_bound(seeds, i + 1, k, q, t) by {
+        assert vote_bound(seeds, i, k, j, m);
+        cancel(seeds, i, k, j, m, q, t);
+    };
+}
+
+pub lemma agreement(code: Seq<Op>, r: int, h: Anchor, x: int, y: int)
+    ensures agrees(code, r, h, x, y)
+        == (sample(code, r, x, y, h.tick as int) == h.a && sample(code, r, x, y, h.tick + 1) == h.b)
+{
+    if agrees(code, r, h, x, y) {
+        reverse(code, r, h.b as int, h.a as int, h.tick as int);
+    } else if sample(code, r, x, y, h.tick as int) == h.a
+        && sample(code, r, x, y, h.tick + 1) == h.b {
+        unique(code, r, h, x, y);
+    }
+}
+
+lemma disjoint(code: Seq<Op>, r: int, obs: Seq<Anchor>, x: int, y: int, u: int, v: int, n: int)
+    requires 0 <= n <= obs.len()
+    requires x != u || y != v
+    ensures violations(code, r, obs, x, y, n) + violations(code, r, obs, u, v, n) >= n
+    decreases n
+{
+    if n > 0 {
+        disjoint(code, r, obs, x, y, u, v, n - 1);
+        let h = obs[n - 1];
+        assert !agrees(code, r, h, x, y) || !agrees(code, r, h, u, v);
+        assert violations(code, r, obs, x, y, n)
+            == violations(code, r, obs, x, y, n - 1)
+                + (if agrees(code, r, h, x, y) { 0 } else { 1 });
+        assert violations(code, r, obs, u, v, n)
+            == violations(code, r, obs, u, v, n - 1)
+                + (if agrees(code, r, h, u, v) { 0 } else { 1 });
+    }
+}
+pub lemma sole(code: Seq<Op>, r: int, obs: Seq<Anchor>, x: int, y: int, u: int, v: int, budget: int)
+    requires 2 * budget < obs.len()
+    requires violations(code, r, obs, x, y, obs.len()) <= budget
+    requires violations(code, r, obs, u, v, obs.len()) <= budget
+    ensures x == u && y == v
+{
+    if x != u || y != v {
+        disjoint(code, r, obs, x, y, u, v, obs.len());
+    }
+}
+
+lemma uncovered(code: Seq<Op>, r: int, obs: Seq<Anchor>, x: int, y: int, b: int, n: int)
+    requires 0 <= n <= obs.len()
+    requires absent(code, r, obs, b)
+    requires violations(code, r, obs, x, y, obs.len()) <= b
+    ensures violations(code, r, obs, x, y, n) == n
+    decreases n
+{
+    if n > 0 {
+        assert cost(code, r, obs, n - 1) > b;
+        if agrees(code, r, obs[n - 1], x, y) {
+            assert left(code, r, obs[n - 1]) == x && right(code, r, obs[n - 1]) == y;
+            assert cost(code, r, obs, n - 1) == violations(code, r, obs, x, y, obs.len());
+        }
+        uncovered(code, r, obs, x, y, b, n - 1);
+    }
+}
+pub lemma excluded(code: Seq<Op>, r: int, obs: Seq<Anchor>, x: int, y: int, budget: int)
+    requires budget < obs.len()
+    requires absent(code, r, obs, budget)
+    ensures violations(code, r, obs, x, y, obs.len()) > budget
+{
+    if violations(code, r, obs, x, y, obs.len()) <= budget {
+        uncovered(code, r, obs, x, y, budget, obs.len());
+    }
+}
+
+lemma counts(code: Seq<Op>, r: int, obs: Seq<Anchor>, seeds: Seq<State>, k: int, n: int)
+    requires 0 <= n <= obs.len() && seeds.len() == obs.len() && 0 <= k < seeds.len()
+    requires forall |i in 0..obs.len()| recovered(code, r, obs[i], seeds[i])
+    ensures misses(seeds, k, n) == violations(code, r, obs, seeds[k].a as int, seeds[k].b as int, n)
+    ensures n == obs.len() ==> misses(seeds, k, n) == cost(code, r, obs, k)
+    decreases n
+{
+    found(code, r, obs, seeds, k);
+    if n > 0 {
+        counts(code, r, obs, seeds, k, n - 1);
+        found(code, r, obs, seeds, n - 1);
+        let s = seeds[k];
+        let h = obs[n - 1];
+        assert agrees(code, r, h, s.a as int, s.b as int) == !different(s, seeds[n - 1]);
+        assert misses(seeds, k, n)
+            == misses(seeds, k, n - 1) + (if different(s, seeds[n - 1]) { 1 } else { 0 });
+        assert violations(code, r, obs, s.a as int, s.b as int, n)
+            == violations(code, r, obs, s.a as int, s.b as int, n - 1)
+                + (if agrees(code, r, h, s.a as int, s.b as int) { 0 } else { 1 });
+    }
+}
+lemma equal_count(seeds: Seq<State>, i: int, j: int, n: int)
+    requires 0 <= i < seeds.len() && 0 <= j < seeds.len() && 0 <= n <= seeds.len()
+    requires !different(seeds[i], seeds[j])
+    ensures misses(seeds, i, n) == misses(seeds, j, n)
+    decreases n
+{
+    if n > 0 {
+        equal_count(seeds, i, j, n - 1);
+        assert different(seeds[i], seeds[n - 1]) == different(seeds[j], seeds[n - 1]);
+    }
+}
+lemma failed_vote(seeds: Seq<State>, j: int, b: int)
+    requires 0 <= j < seeds.len() && 2 * b < seeds.len()
+    requires forall |k in 0..seeds.len()|
+        different(seeds[k], seeds[j]) ==> 2 * misses(seeds, k, seeds.len()) >= seeds.len()
+    requires misses(seeds, j, seeds.len()) > b
+    ensures forall |k in 0..seeds.len()| misses(seeds, k, seeds.len()) > b
+{
+    assert forall |k in 0..seeds.len()| misses(seeds, k, seeds.len()) > b by {
+        if different(seeds[k], seeds[j]) {
+            assert 2 * misses(seeds, k, seeds.len()) >= seeds.len();
+        } else {
+            equal_count(seeds, k, j, seeds.len());
+        }
+    };
+}
+lemma no_candidate(code: Seq<Op>, r: int, obs: Seq<Anchor>, seeds: Seq<State>, b: int)
+    requires obs.len() == seeds.len()
+    requires forall |k in 0..obs.len()| recovered(code, r, obs[k], seeds[k])
+    requires forall |k in 0..seeds.len()| misses(seeds, k, seeds.len()) > b
+    ensures absent(code, r, obs, b)
+{
+    assert forall |k in 0..obs.len()| cost(code, r, obs, k) > b by {
+        counts(code, r, obs, seeds, k, seeds.len());
+        assert misses(seeds, k, seeds.len()) > b;
+    };
+}
+
+lemma previous(code: Seq<Op>, bank: Seq<usize>, obs: Seq<Anchor>, b: int, n: int, f: int, p: int)
+    requires 0 <= p < n <= bank.len() && p != f
+    requires forall |k in 0..n| k != f ==> absent(code, bank[k] as int, obs, b)
+    ensures absent(code, bank[p] as int, obs, b)
+{}

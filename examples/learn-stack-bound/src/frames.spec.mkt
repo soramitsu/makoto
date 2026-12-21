@@ -1,0 +1,83 @@
+// One row per instruction. An ordinary instruction, jump, conditional
+// jump, call, reserve, release or return. Branches use instruction indices.
+// Calls carry the already checked upper bound of the named callee.
+#[derive(Copy)]
+pub struct Op {
+    pub kind: u8,
+    pub arg: usize,
+    pub depth: usize,
+}
+
+// Stack displacement relative to this routine's entry SP. This annotation
+// must be inductive on BOTH successors of every conditional branch.
+pub spec fn after(x: Op) -> int {
+    if x.kind == 4 { x.depth + x.arg }
+    else if x.kind == 5 { x.depth - x.arg }
+    else { x.depth as int }
+}
+
+pub spec fn safe(p: Seq<Op>, i: int, budget: int) -> bool
+    requires 0 <= i && i < p.len()
+{
+    let x = p[i];
+    x.kind <= 6 && x.depth <= budget && 0 <= after(x) && after(x) <= budget
+        && (x.kind != 6 || x.depth == 0)
+        && (x.kind != 3 || (x.arg < budget && x.depth + x.arg <= budget))
+}
+
+pub spec fn linked(p: Seq<Op>, i: int) -> bool
+    requires 0 <= i && i < p.len()
+{
+    let x = p[i];
+    (x.kind == 6 || x.kind == 1 || (i + 1 < p.len() && after(x) == p[i + 1].depth))
+        && ((x.kind != 1 && x.kind != 2) ||
+            (x.arg < p.len() && after(x) == p[x.arg].depth))
+}
+
+/// Check a fixed frame with balanced returns, local branches and bounded
+/// calls. Allow branches around a prologue. Reject unknown instructions.
+pub fn certify(p: &[Op], frame: usize, budget: usize) -> bool
+    ensures result ==> p.len() > 0 && 0 < frame && frame <= budget
+    ensures result ==> p[0].depth == 0
+    ensures result ==> (forall |i in 0..p.len()| safe(p, i as int, budget as int))
+    ensures result ==> (forall |i in 0..p.len()| linked(p, i as int));
+
+example certify([], 16, 32) admits false;
+example certify([Op {kind: 4, arg: 16, depth: 0}, Op {kind: 2, arg: 1, depth: 16}, Op {kind: 5, arg: 16, depth: 16}, Op {kind: 6, arg: 0, depth: 0}], 16, 16) admits true;
+example certify([Op {kind: 4, arg: 16, depth: 0}, Op {kind: 1, arg: 0, depth: 16}, Op {kind: 5, arg: 16, depth: 16}, Op {kind: 6, arg: 0, depth: 0}], 16, 16) forbids true;
+example certify([Op {kind: 4, arg: 16, depth: 0}, Op {kind: 2, arg: 3, depth: 16}, Op {kind: 5, arg: 16, depth: 16}, Op {kind: 6, arg: 0, depth: 0}], 16, 16) admits false;
+example certify([Op {kind: 4, arg: 16, depth: 0}, Op {kind: 3, arg: 32, depth: 16}, Op {kind: 5, arg: 16, depth: 16}, Op {kind: 6, arg: 0, depth: 0}], 16, 48) admits true;
+example certify([Op {kind: 4, arg: 16, depth: 0}, Op {kind: 3, arg: 32, depth: 16}, Op {kind: 5, arg: 16, depth: 16}, Op {kind: 6, arg: 0, depth: 0}], 16, 47) forbids true;
+example certify([Op {kind: 4, arg: 16, depth: 0}, Op {kind: 5, arg: 8, depth: 16}, Op {kind: 6, arg: 0, depth: 0}], 16, 16) admits false;
+example certify([Op {kind: 4, arg: 16, depth: 0}, Op {kind: 1, arg: 4, depth: 16}], 16, 16) admits false;
+example certify([Op {kind: 4, arg: 16, depth: 0}, Op {kind: 5, arg: 16, depth: 16}, Op {kind: 0, arg: 0, depth: 0}, Op {kind: 6, arg: 0, depth: 0}], 16, 16) admits true;
+
+// Reconstruct the actual displacement by adding reservations and
+// subtracting releases, independently of the proposed depth annotations.
+pub spec fn used(p: Seq<Op>, trace: Seq<usize>, n: int) -> int
+    decreases n
+{
+    if n <= 0 { 0 } else if n > trace.len() { 0 }
+    else if trace[n-1] >= p.len() { 0 }
+    else {
+        let x = p[trace[n-1]];
+        let delta = if x.kind == 4 { x.arg as int } else if x.kind == 5 { 0 - x.arg as int } else { 0 };
+        used(p, trace, n-1) + delta
+    }
+}
+
+pub spec fn edge(p: Seq<Op>, i: int, j: int) -> bool {
+    if i < 0 || i >= p.len() || j < 0 || j >= p.len() { false } else {
+        let x = p[i];
+        ((x.kind == 1 || x.kind == 2) && j == x.arg)
+            || (x.kind != 1 && x.kind != 6 && j == i + 1)
+    }
+}
+
+// A delayed prologue can be skipped, but its release cannot be bypassed.
+example certify([Op {kind: 2, arg: 3, depth: 0}, Op {kind: 4, arg: 32, depth: 0},
+                 Op {kind: 5, arg: 32, depth: 32}, Op {kind: 6, arg: 0, depth: 0}], 32, 32) admits true;
+example certify([Op {kind: 4, arg: 32, depth: 0}, Op {kind: 2, arg: 3, depth: 32},
+                 Op {kind: 5, arg: 32, depth: 32}, Op {kind: 6, arg: 0, depth: 0}], 32, 32) forbids true;
+example certify([Op {kind: 7, arg: 0, depth: 0}], 32, 32) forbids true;
+example certify([Op {kind: 4, arg: 16, depth: 0}, Op {kind: 6, arg: 0, depth: 16}], 16, 16) forbids true;

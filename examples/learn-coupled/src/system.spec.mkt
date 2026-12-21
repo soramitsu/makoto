@@ -1,0 +1,190 @@
+/// Both increments read the same prior pair. The diagonal rates multiply
+/// the old values in the increments, before adding back the old values.
+#[derive(Copy)]
+pub struct Loop {
+    pub x0: i128,
+    pub y0: i128,
+    pub xx: i8,
+    pub xy: i8,
+    pub yx: i8,
+    pub yy: i8,
+}
+
+#[derive(Copy)]
+pub struct State {
+    pub x: i128,
+    pub y: i128,
+}
+
+spec fn copies(v: int, n: int) -> int
+    decreases n
+{
+    if n <= 0 { 0 } else { copies(v, n - 1) + v }
+}
+
+pub spec fn scale(a: int, v: int) -> int {
+    if a < 0 { -copies(v, -a) } else { copies(v, a) }
+}
+
+pub spec fn change(a: int, b: int, x: int, y: int, forcing: int) -> int {
+    scale(a, x) + scale(b, y) + forcing
+}
+
+/// Mathematical teacher. Each polynomial input uses the Newton basis.
+pub spec fn teacher(t: Loop, p: Seq<i128>, q: Seq<i128>, n: int, first: bool) -> int
+    decreases n
+{
+    if n <= 0 {
+        if first { t.x0 as int } else { t.y0 as int }
+    } else {
+        let x = teacher(t, p, q, n - 1, true);
+        let y = teacher(t, p, q, n - 1, false);
+        if first {
+            x + change(t.xx as int, t.xy as int, x, y, basis::value(p, 0, n - 1))
+        } else {
+            y + change(t.yx as int, t.yy as int, x, y, basis::value(q, 0, n - 1))
+        }
+    }
+}
+
+/// Compare the initial pair and both forward-difference polynomials.
+/// Pad all four coefficient tables to the same width with zeros.
+pub fn proves(t: Loop, p: &[i128], q: &[i128], x: &[i128], y: &[i128]) -> bool
+    ensures result ==> x.len() > 0 && x.len() == y.len() && p.len() == x.len() && q.len() == x.len()
+    ensures result ==> x[0] == t.x0 && y[0] == t.y0
+    ensures result ==> forall |k in 0..x.len()| basis::value(x, k + 1, 0)
+        == change(t.xx as int, t.xy as int, x[k] as int, y[k] as int, p[k] as int)
+    ensures result ==> forall |k in 0..y.len()| basis::value(y, k + 1, 0)
+        == change(t.yx as int, t.yy as int, x[k] as int, y[k] as int, q[k] as int);
+
+/// Learn from the two trajectories alone. One or more held-out states
+/// must match both channels. The unused high coefficients are zero.
+pub fn discover(xs: &[i128], ys: &[i128], holdout: usize, x: &mut [i128],
+                y: &mut [i128], work: &mut [i128]) -> bool
+    ensures result ==> holdout > 0 && x.len() > 0 && x.len() == y.len()
+        && xs.len() == ys.len() && x.len() + holdout == xs.len()
+    ensures result ==> basis::explains(x, xs, xs.len() as int)
+    ensures result ==> basis::explains(y, ys, ys.len() as int);
+
+/// Execute the actual simultaneous recurrence. Each forcing row evolves
+/// in its own workspace. This entry point takes no learned coefficients.
+pub fn run(t: Loop, p: &[i128], q: &[i128], count: usize,
+           pw: &mut [i128], qw: &mut [i128]) -> Option<State>
+    ensures match result {
+        Some(v) => v.x == teacher(t, p, q, count as int, true)
+            && v.y == teacher(t, p, q, count as int, false),
+        None => true,
+    };
+
+// At any count, the active row of a quadratic is the current value,
+// the first difference and the constant second difference.
+spec fn tangent(d: int, q: int, n: int) -> int
+    decreases n
+{
+    if n <= 0 { d } else { tangent(d + q, q, n - 1) }
+}
+
+spec fn curve(v: int, d: int, q: int, n: int) -> int
+    decreases n
+{
+    if n <= 0 { v } else { curve(v + d, d + q, q, n - 1) }
+}
+
+/// Evaluate both fitted polynomials. Rows of effective degree at most
+/// two use binary stepping. Larger rows use the general Newton evaluator.
+pub fn forecast(x: &[i128], y: &[i128], count: usize, work: &mut [i128]) -> Option<State>
+    ensures match result {
+        Some(v) => x.len() > 0 && x.len() == y.len()
+            && v.x == basis::value(x, 0, count as int) && v.y == basis::value(y, 0, count as int),
+        None => true,
+    };
+
+/// Check the rule independently before making a forecast.
+pub fn certified(t: Loop, p: &[i128], q: &[i128], x: &[i128], y: &[i128],
+                 count: usize, work: &mut [i128]) -> Option<State>
+    ensures match result {
+        Some(v) => v.x == teacher(t, p, q, count as int, true)
+            && v.y == teacher(t, p, q, count as int, false),
+        None => true,
+    };
+
+// Both updates depend on both old values. x+y increases by one each
+// step, making the two individual trajectories quadratic.
+example discover([1, 8, 17, 28, 41], [2, -4, -12, -22, -34], 2,
+                 [0, 0, 0] => [1, 7, 2], [0, 0, 0] => [2, -6, -2],
+                 [0, 0, 0] => [-34, -14, -2]) admits true;
+example discover([1, 8, 17, 28, 41], [2, -4, -12, -22, -33], 2,
+                 [0, 0, 0] => [1, 7, 2], [0, 0, 0] => [2, -6, -2],
+                 [0, 0, 0] => [-34, -14, -2]) admits false;
+example discover([1, 8], [2, -4], 0, [0] => [0], [0] => [0], [0] => [0]) forbids true;
+example discover([1, 8], [2], 1, [0] => [0], [0] => [0], [0] => [0]) admits false;
+example discover([1, 8, 17], [2, -4, -12], 1,
+                 [0, 0] => [0, 0], [0, 0] => [0, 0], [0] => [0]) admits false;
+example proves(Loop { x0: 1, y0: 2, xx: 2, xy: 2, yx: -2, yy: -2 },
+               [1, 0, 0], [0, 0, 0], [1, 7, 2], [2, -6, -2]) admits true;
+// Only the last increment coefficient disagrees.
+example proves(Loop { x0: 1, y0: 2, xx: 2, xy: 2, yx: -2, yy: -2 },
+               [1, 0, 1], [0, 0, 0], [1, 7, 2], [2, -6, -2]) forbids true;
+example proves(Loop { x0: 1, y0: 2, xx: 2, xy: 2, yx: -1, yy: -2 },
+               [1, 0, 0], [0, 0, 0], [1, 7, 2], [2, -6, -2]) admits false;
+example run(Loop { x0: 1, y0: 2, xx: 2, xy: 2, yx: -2, yy: -2 },
+            [1], [0], 5, [0] => [1], [0] => [0]) admits Some(State { x: 56, y: -48 });
+// Sequentially reading the new x would incorrectly update y to -18.
+example run(Loop { x0: 1, y0: 2, xx: 2, xy: 2, yx: -2, yy: -2 },
+            [1], [0], 1, [0] => [1], [0] => [0]) forbids Some(State { x: 8, y: -18 });
+example forecast([1, 7, 2], [2, -6, -2], 6, [0] => [0]) admits Some(State { x: 73, y: -64 });
+example forecast([1, 7, 2], [2, -6, -2], 0, [0] => [0]) forbids Some(State { x: 1, y: 3 });
+example forecast([1, 7, 2, 0, 0], [2, -6, -2, 0, 0], 5, [9] => [9]) admits Some(State { x: 56, y: -48 });
+example certified(Loop { x0: 1, y0: 2, xx: 2, xy: 2, yx: -2, yy: -2 },
+                  [1, 0, 0], [0, 0, 0], [1, 7, 2], [2, -6, -2], 5,
+                  [0] => [0]) admits Some(State { x: 56, y: -48 });
+example certified(Loop { x0: 1, y0: 2, xx: 2, xy: 2, yx: -2, yy: -2 },
+                  [1, 0, 0], [0, 0, 0], [1, 7, 2], [2, -6, -2], 1,
+                  [0] => [0]) forbids Some(State { x: 8, y: -18 });
+example certified(Loop { x0: 1, y0: 2, xx: 2, xy: 2, yx: -2, yy: -2 },
+                  [1, 0, 0], [0, 0, 0], [1, 7, 2], [2, -6, -3], 0,
+                  [0] => [0]) admits None;
+
+// A quadratic forcing yields two degree-four trajectories.
+example discover([1, 7, 13, 20, 31, 51, 87], [2, -4, -10, -16, -24, -38, -64], 2,
+                 [0, 0, 0, 0, 0] => [1, 6, 0, 1, 2],
+                 [0, 0, 0, 0, 0] => [2, -6, 0, 0, -2],
+                 [0, 0, 0, 0, 0] => [-64, -46, -30, -12, -2]) admits true;
+example certified(Loop { x0: 1, y0: 2, xx: 2, xy: 2, yx: -2, yy: -2 },
+                  [0, 0, 1, 0, 0], [0, 0, 0, 0, 0],
+                  [1, 6, 0, 1, 2], [2, -6, 0, 0, -2], 7,
+                  [0, 0, 0, 0, 0] => [-110, -46, -20, -8, -2]) admits Some(State { x: 148, y: -110 });
+example forecast([1, 6, 0, 1, 2], [2, -6, 0, 0, -2], 7, [0] => [0]) admits None;
+
+// Arithmetic failure in either trajectory invalidates the whole result.
+example forecast([1, 1], [170141183460469231731687303715884105727, 1], 1, [0] => [0]) admits None;
+example forecast([1, 1], [-170141183460469231731687303715884105728, 170141183460469231731687303715884105727],
+                 2, [0] => [0]) admits Some(State { x: 3, y: 170141183460469231731687303715884105726 });
+example run(Loop { x0: -170141183460469231731687303715884105728, y0: 1, xx: -1, xy: 1, yx: 1, yy: 0 },
+            [0], [0], 1, [0] => [0], [0] => [0]) admits None;
+example run(Loop { x0: 1, y0: 0, xx: -128, xy: 0, yx: 1, yy: 0 },
+            [0], [0], 1, [0] => [0], [0] => [0]) admits Some(State { x: -127, y: 1 });
+
+/// A contiguous window reuses both evolving rows. On success every
+/// returned pair agrees with the corresponding independent scalar query.
+pub fn window(x: &[i128], y: &[i128], start: usize, xs: &mut [i128], ys: &mut [i128],
+              xw: &mut [i128], yw: &mut [i128]) -> bool
+    ensures result ==> x.len() > 0 && x.len() == y.len() && xs.len() == ys.len()
+    ensures result ==> forall |i in 0..xs.len()| xs[i] == basis::value(x, 0, start + i)
+    ensures result ==> forall |i in 0..ys.len()| ys[i] == basis::value(y, 0, start + i);
+
+example window([1, 7, 2], [2, -6, -2], 3, [0, 0, 0] => [28, 41, 56],
+               [0, 0, 0] => [-22, -34, -48],
+               [0, 0, 0] => [56, 17, 2], [0, 0, 0] => [-48, -16, -2]) admits true;
+example window([1, 7, 2], [2, -6, -2], 0, [0] => [2], [0] => [2],
+               [0, 0, 0] => [1, 7, 2], [0, 0, 0] => [2, -6, -2]) forbids true;
+example window([1], [2], 18446744073709551615, [0, 0] => [0, 0], [0, 0] => [0, 0],
+               [0] => [0], [0] => [0]) admits false;
+example window([1, 6, 0, 1, 2], [2, -6, 0, 0, -2], 0, [0] => [0], [0] => [0],
+               [0] => [0], [0] => [0]) admits false;
+example proves(Loop { x0: 1, y0: 2, xx: 2, xy: 2, yx: -2, yy: -2 },
+               [1, 0], [0], [1], [2]) admits false;
+example proves(Loop { x0: -170141183460469231731687303715884105728, y0: 1, xx: -1, xy: 1, yx: 1, yy: 0 },
+               [0], [0], [-170141183460469231731687303715884105728], [1]) admits false;
+example run(Loop { x0: 1, y0: 2, xx: 2, xy: 2, yx: -2, yy: -2 },
+            [1], [0], 0, [0] => [1], [0] => [0]) admits Some(State { x: 1, y: 2 });

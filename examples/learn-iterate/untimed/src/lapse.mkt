@@ -1,0 +1,287 @@
+pub fn lag(f: Fit, r: usize, s: usize) -> usize {
+    proof {
+        travel(f.count as int, f.cut as int, r as int, s as int);
+    }
+    if r < s { s - r } else if s < f.cut { 0 } else { (f.count - r) + (s - f.cut) }
+}
+fn anchor(log: &[usize], f: Fit) -> bool
+    ensures result ==> anchored(log, f)
+{
+    if f.count == 0 || f.count > log.len() || f.cut > f.count {
+        return false;
+    }
+    if f.cut == f.count {
+        return f.count == log.len() && f.again == log.len();
+    }
+    f.cut < f.again && f.again < log.len() && log[f.cut] == log[f.again]
+}
+
+fn check_at(log: &[usize], order: &[usize], rank: &[usize], f: Fit, i: usize) -> bool
+    requires i < log.len() && f.count <= order.len()
+    ensures result ==> placed(log, order, rank, f, i as int)
+{
+    let x = log[i];
+    if x >= rank.len() {
+        return false;
+    }
+    let r = rank[x];
+    if r >= f.count || order[r] != x {
+        return false;
+    }
+    if i < f.cut { r == i } else { r >= f.cut }
+}
+
+pub fn audit(log: &[usize], order: &[usize], rank: &[usize], f: Fit) -> bool {
+    if !anchor(&log, f) || f.count > order.len() || f.count > rank.len() {
+        return false;
+    }
+    let mut j = 0usize;
+    while j < f.count
+        invariant j <= f.count
+        invariant forall |k in 0..j| inverse(order, rank, k)
+        decreases f.count - j
+    {
+        if order[j] >= rank.len() || rank[order[j]] != j {
+            return false;
+        }
+        assert inverse(order, rank, j as int);
+        j = j + 1;
+    }
+    let mut i = 0usize;
+    while i < log.len()
+        invariant i <= log.len()
+        invariant forall |k in 0..i| placed(log, order, rank, f, k)
+        decreases log.len() - i
+    {
+        if !check_at(&log, &order, &rank, f, i) {
+            return false;
+        }
+        assert placed(log, order, rank, f, i as int);
+        i = i + 1;
+    }
+    true
+}
+
+fn search(order: &[usize], n: usize, x: usize) -> usize
+    requires n <= order.len()
+    ensures result <= n && (result < n ==> order[result] == x)
+{
+    let mut i = 0usize;
+    while i < n
+        invariant i <= n
+        decreases n - i
+    {
+        if order[i] == x {
+            return i;
+        }
+        i = i + 1;
+    }
+    n
+}
+
+// Assign first-visit ranks. The smallest rank encountered twice marks
+// the earliest recurring state, even if a later rank repeats sooner.
+pub fn learn(log: &[usize], order: &mut [usize], rank: &mut [usize], fast: bool) -> Fit {
+    let none = Fit { count: 0, cut: 0, again: 0 };
+    if log.len() == 0 || order.len() == 0 || rank.len() == 0 {
+        return none;
+    }
+    // An entry from an earlier fit is safe only if the new order
+    // already contains its inverse. No clearing pass over rank is needed.
+    let mut n = 0usize;
+    let mut cut = log.len();
+    let mut again = log.len();
+    let mut i = 0usize;
+    while i < log.len()
+        invariant i <= log.len() && n <= i && n <= order.len() && n <= rank.len()
+        decreases log.len() - i
+    {
+        let x = log[i];
+        if x >= rank.len() {
+            return none;
+        }
+        let r = if fast { rank[x] } else { search(&order, n, x) };
+        if r >= n || order[r] != x {
+            if n == order.len() || n == rank.len() {
+                return none;
+            }
+            order[n] = x;
+            rank[x] = n;
+            n = n + 1;
+        } else if r < cut {
+            cut = r;
+            again = i;
+        }
+        i = i + 1;
+    }
+    let f = Fit { count: n, cut: cut, again: again };
+    if !audit(&log, &order, &rank, f) {
+        return none;
+    }
+    f
+}
+
+pub fn reach(log: &[usize], order: &[usize], rank: &[usize], f: Fit, i: usize, j: usize) -> usize {
+    assert placed(log, order, rank, f, i as int);
+    assert placed(log, order, rank, f, j as int);
+    let r = rank[log[i]];
+    let s = rank[log[j]];
+    assert (r < s || s >= f.cut) == (i < j || j >= f.cut);
+    lag(f, r, s)
+}
+fn lookup(order: &[usize], rank: &[usize], f: Fit, x: usize) -> usize
+    requires f.count <= order.len()
+    ensures result <= f.count && result == encode(order, rank, f, x as int)
+{
+    if x >= rank.len() {
+        return f.count;
+    }
+    let r = rank[x];
+    if r >= f.count || order[r] != x {
+        return f.count;
+    }
+    r
+}
+
+fn forward(f: Fit, r: usize) -> usize
+    requires r <= f.count && f.cut <= f.count
+    ensures result <= f.count && result == step(f.count as int, f.cut as int, r as int)
+{
+    if r == f.count {
+        return r;
+    }
+    if r + 1 < f.count { r + 1 } else { f.cut }
+}
+
+pub fn successor(order: &[usize], rank: &[usize], f: Fit, x: usize) -> usize {
+    let r = lookup(&order, &rank, f, x);
+    let s = forward(f, r);
+    if s < f.count {
+        return order[s];
+    }
+    rank.len()
+}
+
+pub fn tick(f: Fit, p: usize, h: u64) -> Alternatives {
+    proof {
+        straight(f.count + h, 0, p as int, h as int);
+    }
+    if h == 0 {
+        return Alternatives { left: p as u128, right: p as u128 };
+    }
+    let a = (f.count as u128) + (h as u128) - 1;
+    Alternatives { left: a, right: a + (h as u128) }
+}
+// State 0 repeats first in time. Later evidence that 2 repeats
+// forces recurrence of the entire suffix starting one position earlier.
+fn late_return(fast: bool) -> bool {
+    let log = [4usize, 2, 0, 0, 3, 2, 1];
+    let mut order = [7usize; 5];
+    let mut rank = [0usize; 5];
+    let f = learn(&log, &mut order, &mut rank, fast);
+    if f.count != 5 || f.cut != 1 || f.again != 5 {
+        return false;
+    }
+    reach(&log, &order, &rank, f, 2, 3) == 4
+        && reach(&log, &order, &rank, f, 4, 5) == 2
+        && reach(&log, &order, &rank, f, 6, 6) == 4
+        && reach(&log, &order, &rank, f, 6, 1) == 1
+        && reach(&log, &order, &rank, f, 6, 0) == 0
+        && successor(&order, &rank, f, 1) == 2
+}
+
+fn no_repeats() -> bool {
+    let log = [2usize, 0, 1];
+    let mut order = [2usize; 3];
+    let mut rank = [3usize; 4];
+    let f = learn(&log, &mut order, &mut rank, true);
+    if f.count != 3 || f.cut != 3 || f.again != 3 {
+        return false;
+    }
+    reach(&log, &order, &rank, f, 1, 1) == 0
+        && reach(&log, &order, &rank, f, 0, 2) == 2
+        && successor(&order, &rank, f, 1) == 4
+        && successor(&order, &rank, f, 4) == 4
+        && successor(&order, &rank, f, 3) == 4
+}
+
+fn reuse() -> bool {
+    let first = [1usize, 2, 3, 4, 4];
+    let second = [4usize, 1, 4, 3];
+    let mut order = [0usize; 5];
+    let mut rank = [0usize; 5];
+    let a = learn(&first, &mut order, &mut rank, false);
+    let b = learn(&second, &mut order, &mut rank, true);
+    if a.count != 4 || a.cut != 3 || b.count != 3 || b.cut != 0 {
+        return false;
+    }
+    rank[2] = 1;
+    let answer = successor(&order, &rank, b, 2);
+    answer == 5 && audit(&second, &order, &rank, b)
+}
+
+fn singleton() -> bool {
+    let log = [0usize, 0, 0];
+    let mut order = [0usize; 1];
+    let mut rank = [0usize; 1];
+    let f = learn(&log, &mut order, &mut rank, true);
+    if f.count != 1 || f.cut != 0 || f.again != 1 {
+        return false;
+    }
+    let zero = tick(f, 0, 0);
+    let long = tick(f, 0, u64::MAX);
+    zero.left == 0
+        && zero.right == 0
+        && long.left == 18446744073709551615u128
+        && long.right == 36893488147419103230u128
+        && reach(&log, &order, &rank, f, 2, 1) == 1
+}
+
+fn bad_size() -> bool {
+    let log = [0usize, 1, 1];
+    let mut small = [0usize; 1];
+    let mut large = [0usize; 2];
+    let a = learn(&log, &mut small, &mut large, true);
+    let b = learn(&log, &mut large, &mut small, false);
+    a.count == 0 && b.count == 0
+}
+
+fn corrupted() -> bool {
+    let log = [0usize, 1, 1, 2];
+    let rank = [0usize, 1, 2];
+    let order = [0usize, 1, 2];
+    let wrong = [0usize, 1, 1];
+    let bad = [0usize, 1, 1, 3];
+    let forged = [0usize, 1, 1, 0];
+    let f = Fit { count: 3, cut: 1, again: 2 };
+    !audit(&log, &wrong, &rank, f)
+        && !audit(&log, &order, &wrong, f)
+        && !audit(&bad, &order, &rank, f)
+        && !audit(&forged, &order, &rank, f)
+        && !audit(&log, &order, &rank, Fit { count: 3, cut: 3, again: 4 })
+        && !audit(&log, &order, &rank, Fit { count: 3, cut: 1, again: 4 })
+}
+
+example late_return(true) admits true;
+example late_return(false) admits true;
+example no_repeats() admits true;
+example reuse() admits true;
+example singleton() admits true;
+example bad_size() admits true;
+example corrupted() admits true;
+
+#[test]
+fn empty_and_wrap() {
+    let empty: [usize; 0] = [];
+    let mut order = [1usize; 2];
+    let mut rank = [1usize; 2];
+    let f = learn(&empty, &mut order, &mut rank, true);
+    assert f.count == 0;
+    let g = Fit { count: 3, cut: 1, again: 3 };
+    let p = lag(g, 2, 1);
+    let q = lag(g, 1, 1);
+    let r = lag(g, 1, 0);
+    let z = tick(g, 1, 1);
+    assert p == 1 && q == 2 && r == 0;
+    assert z.left < z.right;
+}

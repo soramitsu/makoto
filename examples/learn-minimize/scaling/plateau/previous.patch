@@ -1,0 +1,240 @@
+--- a/minimize/block.rs
++++ b/minimize/block.rs
+@@ -617,9 +617,6 @@
+     keys: [u128; Self::PROBES],
+     columns: Vec<u8>,
+     signs: Vec<u16>,
+-    // Allocate only one table. Uniform word-sized boxes can read each
+-    // pair in half the space, then widen just the selected coordinate.
+-    narrow: Vec<[u64; 2]>,
+     choices: Vec<[u128; 2]>,
+     cycle_seed: u64,
+     batch: usize,
+@@ -654,11 +651,6 @@
+     const RECOVERY_DIRECTIONS: Directions = Directions::Balanced {
+         radius: 0.045,
+         stride: 0.14,
+-        period: Self::PROBES,
+-    };
+-    const REGROUP: Directions = Directions::Balanced {
+-        radius: 0.035,
+-        stride: 0.12,
+         period: Self::PROBES,
+     };
+     const RECHECK: usize = Self::WINDOW * 2;
+@@ -689,7 +681,7 @@
+         let gain = initial.saturating_sub(joint);
+         let strong_fit = gain > peak.saturating_mul(BLOCK as u128);
+         let wide = dimension > 2 * Self::RECOVERY;
+-        let mut follow_winner = if matches!(log.len(), Self::RECHECK | Self::EARLY_CHECK) {
++        let follow_winner = if matches!(log.len(), Self::RECHECK | Self::EARLY_CHECK) {
+             // An inconclusive first window may hide a rough surface. Require
+             // setbacks in both windows despite a useful first joint step.
+             // Give a joint gain above the best probe response a full extra
+@@ -734,32 +726,8 @@
+         let low = window.iter().map(|p| p.value).min()?;
+         let high = window.iter().map(|p| p.value).max()?;
+         let range = high - low;
+-        let isolated = range <= peak.saturating_mul(4);
+-        if isolated {
+-            // One unusually good axis can mask a rough window. Only
+-            // discount it if it still beats both joint trials and every
+-            // later measurement, despite setbacks above the midpoint.
+-            if log.len() != Self::WINDOW || initial != log[0].value || high <= initial {
+-                return None;
+-            }
+-            let probes = &log[3..3 + BLOCK];
+-            let (axis, winner) = probes.iter().enumerate().min_by_key(|(_, p)| p.value)?;
+-            if winner.value >= joint.min(low) || initial.saturating_sub(winner.value) != peak {
+-                return None;
+-            }
+-            // The usual fourfold range test must hold against all
+-            // remaining responses. Reject ties and sparse signals.
+-            let second = probes
+-                .iter()
+-                .enumerate()
+-                .filter(|&(i, _)| i != axis)
+-                .map(|(_, p)| p.value.abs_diff(initial))
+-                .max()?;
+-            if second == 0 || peak <= second.saturating_mul(2) || range <= second.saturating_mul(4)
+-            {
+-                return None;
+-            }
+-            follow_winner = true;
++        if range <= peak.saturating_mul(4) {
++            return None;
+         }
+         let start = if follow_winner {
+             log.len()
+@@ -797,7 +765,6 @@
+             keys: [0; Self::PROBES],
+             columns: Vec::new(),
+             signs: Vec::new(),
+-            narrow: Vec::new(),
+             choices: Vec::new(),
+             cycle_seed: 0,
+             batch: 0,
+@@ -817,9 +784,7 @@
+             preview: false,
+             extend_review: false,
+             blend_after: None,
+-            directions: if isolated {
+-                Self::REGROUP
+-            } else if follow_winner {
++            directions: if follow_winner {
+                 let (radius, stride) = if wide { (0.05, 0.14) } else { (0.015, 0.09) };
+                 Directions::Balanced {
+                     radius,
+@@ -853,7 +818,7 @@
+         let mut seed = self.cycle_seed;
+         self.columns.resize(spans.len(), 0);
+         self.signs.resize(spans.len(), 0);
+-
++        self.choices.resize(spans.len(), [0; 2]);
+         let mut contributions = [[0u128; 2]; Self::PROBES];
+         let first = spans[axes[0]];
+         // Spans are fixed for the duration of the fit. Fixed axes have
+@@ -885,26 +850,23 @@
+             // Saturating at the word limit before clipping to the span
+             // gives the same two offsets as full-width arithmetic.
+             let inputs = origin.iter().zip(&self.columns);
+-            self.narrow.resize(spans.len(), [0; 2]);
+-            let outputs = self.signs.iter_mut().zip(&mut self.narrow);
++            let outputs = self.signs.iter_mut().zip(&mut self.choices);
+             let span = first as u64;
+             let step = common_step.min(first) as u64;
+             for (j, ((&v, &column), (signs, choices))) in inputs.zip(outputs).enumerate() {
+                 let column = column as usize;
+                 *signs = Self::SIGNS[column];
+                 let x = v as u64;
+-                let hi = x.saturating_add(step).min(span);
+-                let lo = x.saturating_sub(step);
+-                // Store the change mask once for all 16 rows.
+-                *choices = [hi, hi ^ lo];
++                let hi = x.saturating_add(step).min(span) as u128;
++                let lo = x.saturating_sub(step) as u128;
++                *choices = [hi, lo];
+                 let pair = &mut contributions[column >> 1];
+                 let sign = column & 1;
+-                pair[sign] = pair[sign].wrapping_add(Visited::term(j, hi as u128));
+-                pair[sign ^ 1] = pair[sign ^ 1].wrapping_add(Visited::term(j, lo as u128));
++                pair[sign] = pair[sign].wrapping_add(Visited::term(j, hi));
++                pair[sign ^ 1] = pair[sign ^ 1].wrapping_add(Visited::term(j, lo));
+             }
+         } else {
+             let inputs = spans.iter().zip(origin).zip(&self.columns);
+-            self.choices.resize(spans.len(), [0; 2]);
+             let outputs = self.signs.iter_mut().zip(&mut self.choices);
+             for (j, (input, output)) in inputs.zip(outputs).enumerate() {
+                 let ((&span, &x), &column) = input;
+@@ -1003,51 +965,6 @@
+         )
+     }
+ 
+-    // Revisit a sparse start after four batches, once any preview
+-    // has been spent. The second probe winner must have deteriorated
+-    // and the third fit must have lost to its own probes.
+-    fn regroup_sparse(&mut self, log: &[Observation], best: usize) -> Option<Directions> {
+-        let n = Self::PROBES;
+-        let low = |rows: &[Observation]| rows.iter().map(|p| p.value).min().unwrap();
+-        let first = &log[self.start..self.start + n];
+-        let midpoint = log[0].value;
+-        let wins = first.iter().filter(|p| p.value < midpoint).count();
+-        if wins == 0 || wins >= n / 4 {
+-            return None;
+-        }
+-        let a = low(first);
+-        let provisional = a > low(&log[..self.start]);
+-        let second = self.start + 2 * n + usize::from(!provisional);
+-        let third = second + n + usize::from(self.blend_after.is_none());
+-        let b = low(&log[second - n..second]);
+-        let c = low(&log[third - n..third]);
+-        if b <= a || log[third].value <= c {
+-            return None;
+-        }
+-        if self.blend_after.is_some() {
+-            // Both centers were deferred and the entire second batch
+-            // lost to the midpoint. Keep the scheduled blend.
+-            return (provisional && b > midpoint && best < self.start)
+-                .then_some(Self::RECOVERY_DIRECTIONS);
+-        }
+-        let u = log[second].value;
+-        if u <= b || u <= log[third].value {
+-            return None;
+-        }
+-        if provisional {
+-            // With three worsening winners and no new record, move
+-            // halfway back to the incumbent.
+-            if c <= b || best >= self.start {
+-                return None;
+-            }
+-            self.center = Self::between(&log[log.len() - 1], &log[best]);
+-        } else if u <= log[self.start + n].value || best + 1 != log.len() {
+-            // After a measured reversal, keep a winning fourth fit.
+-            return None;
+-        }
+-        Some(Self::REGROUP)
+-    }
+-
+     // Review a provisional first center only when the second and third
+     // centers were measured. The later review also checks recent fits.
+     fn regroup_preview(&self, log: &[Observation], best: usize) -> bool {
+@@ -1353,14 +1270,6 @@
+             }
+         }
+         if self.start == Self::WINDOW && wide && self.rows == 0 {
+-            if self.batch == Self::PREVIEW_BATCH + 1
+-                && matches!(self.directions, Directions::Random)
+-            {
+-                if let Some(directions) = self.regroup_sparse(log, best) {
+-                    self.directions = directions;
+-                    self.cycle_seed = word(rng) as u64;
+-                }
+-            }
+             if self.batch == Self::PREVIEW_BATCH
+                 && self.blend_after.is_none()
+                 && matches!(self.directions, Directions::Random)
+@@ -1383,7 +1292,11 @@
+                 _ => false,
+             };
+             if regroup || review {
+-                self.directions = Self::REGROUP;
++                self.directions = Directions::Balanced {
++                    radius: 0.035,
++                    stride: 0.12,
++                    period: Self::PROBES,
++                };
+                 self.cycle_seed = word(rng) as u64;
+             }
+         }
+@@ -1440,24 +1353,12 @@
+             // an extra row of the transform.
+             self.probes[self.rows] = log.len();
+             self.rows += 1;
+-            let x = if self.uniform_word {
+-                self.narrow
+-                    .iter()
+-                    .zip(&self.signs)
+-                    .map(|(pair, &signs)| {
+-                        // Broadcast the row bit to select a whole word without
+-                        // an indexed load. Zero selects high, all ones low.
+-                        let mask = ((signs >> row) as u64 & 1).wrapping_neg();
+-                        (pair[0] ^ (mask & pair[1])) as u128
+-                    })
+-                    .collect()
+-            } else {
+-                self.choices
+-                    .iter()
+-                    .zip(&self.signs)
+-                    .map(|(pair, &signs)| pair[((signs >> row) & 1) as usize])
+-                    .collect()
+-            };
++            let x = self
++                .choices
++                .iter()
++                .zip(&self.signs)
++                .map(|(pair, &signs)| pair[((signs >> row) & 1) as usize])
++                .collect();
+             return Some((x, self.keys[row]));
+         }
+     }

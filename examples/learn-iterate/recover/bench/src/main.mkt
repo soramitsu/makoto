@@ -1,0 +1,308 @@
+use rewind::Op;
+use rewind::Anchor;
+use rewind::State;
+use rewind::Reading;
+
+const MAX: usize = 257;
+
+fn op(tag: u8, a: usize, b: usize, c: usize, literal: i128) -> Op {
+    Op { tag: tag, a: a, b: b, c: c, literal: literal }
+}
+fn pair(t: usize, a: i128, b: i128) -> Anchor {
+    Anchor { tick: t, a: a, b: b }
+}
+fn cell(e: usize, t: usize, x: i128) -> Reading {
+    Reading { episode: e, tick: t, lo: x, hi: x }
+}
+
+// abs(u) gives a period-nine orbit from (-1,1). Positive scaling
+// supplies a second episode. The alternative program always emits zero.
+fn data(log: &mut [Reading], obs: &mut [Anchor], kind: usize, phase: usize)
+    requires 1 <= kind <= 5 && phase < 2
+    requires obs.len() <= MAX && log.len() >= 25
+{
+    let values = [-1i128, 1, 2, 1, -1, 0, 1, 1, 0];
+    let double = [-2i128, 2, 4, 2, -2, 0, 2, 2, 0];
+    let mut i: usize = 0;
+    while i < 12
+        invariant i <= 12
+        decreases 12 - i
+    {
+        let offset = if kind == 3 { 11 - i } else { i };
+        let t = 13 + offset + phase * 9;
+        log[i] = cell(0, t, values[t % 9]);
+        log[12 + i] = cell(1, t, double[t % 9]);
+        i = i + 1;
+    }
+    log[24] = cell(1, 33, 999);
+    if kind == 1 {
+        log[0] = cell(0, 4, -1);
+        log[1] = cell(1, 4, 999);
+    }
+    // In the second protocol the first floor(N/2) pairs are corrupt;
+    // the majority comes from one orbit of z^2, not from z^2+1.
+    let good = [pair(1, 1, 2), pair(2, 2, 3), pair(3, 3, 7), pair(4, 7, 46)];
+    let mut j: usize = 0;
+    while j < obs.len()
+        invariant j <= obs.len()
+        decreases obs.len() - j
+    {
+        obs[j] = if j < obs.len() / 2 { pair(1, -2, 1) } else { good[(j + phase) % 4] };
+        j = j + 1;
+    }
+}
+
+fn fit(code: &[Op], log: &[Reading], fast: bool, rotate: bool) -> u64
+    requires code.len() == 5
+{
+    let mut work = [0i128; 5];
+    let mut states = [State { a: 0, b: 0 }; 2];
+    let bank = if rotate { [4usize, 1] } else { [1usize, 4] };
+    let input = [pair(2, 2, 1), pair(2, 4, 2)];
+    let f = rewind::learn(&code, &bank, &input, &log, 1, fast, &mut states, &mut work);
+    if f.status != 2
+        || f.first >= 2
+        || bank[f.first] != 4
+        || f.misses != 1
+        || states[0].a != -1
+        || states[0].b != 1
+        || states[1].a != -2
+        || states[1].b != 2 {
+        return 0;
+    }
+    (bank[f.first] as u64)
+        +% (f.misses as u64) *% 7u64
+        +% (states[0].b as u64) *% 31u64
+        +% (states[1].b as u64) *% 43u64
+        +% (f.first as u64)
+}
+fn robust(code: &[Op], obs: &[Anchor], fast: bool, rotate: bool, seeds: &mut [State]) -> u64
+    requires code.len() == 4
+{
+    let mut work = [0i128; 4];
+    let bank = if rotate { [1usize, 3] } else { [3usize, 1] };
+    let f = rewind::consensus(&code, &bank, &obs, obs.len() / 2, fast, &mut seeds, &mut work);
+    if f.status != 2 || f.first >= 2 || bank[f.first] != 1 || f.seed.a != -1 || f.seed.b != 1 {
+        return 0;
+    }
+    (bank[f.first] as u64) *% 61u64 +% (f.seed.b as u64) *% 17u64 +% (f.first as u64)
+}
+
+fn validate(kind: usize, abs: &[Op], square: &[Op], log: &[Reading], obs: &[Anchor]) -> bool
+    requires abs.len() == 5 && square.len() == 4 && obs.len() <= MAX
+{
+    let mut scratch = [State { a: 0, b: 0 }; MAX];
+    let n = obs.len();
+    let mut work = [0i128; 5];
+    if kind <= 3 {
+        if fit(&abs, &log, true, false) != 129 || fit(&abs, &log, false, true) != 128 {
+            return false;
+        }
+        let bank = [1usize, 4];
+        let anchors = [pair(2, 2, 1), pair(2, 4, 2)];
+        let f = rewind::forecast(
+            &abs,
+            &bank,
+            &anchors,
+            &log,
+            1,
+            1,
+            29,
+            &mut scratch[0..2],
+            &mut work,
+        );
+        return f.known && f.index == 1 && f.value == 4;
+    }
+    let a = robust(&square, &obs, true, false, &mut scratch[0..n]);
+    let b = robust(&square, &obs, false, true, &mut scratch[0..n]);
+    if a != 79 || b != 78 {
+        return false;
+    }
+    let bank = [1usize, 3];
+    let c = rewind::consensus(
+        &square,
+        &bank,
+        &obs,
+        obs.len() / 2,
+        true,
+        &mut scratch[0..n],
+        &mut work,
+    );
+    if c.status != 2 || c.first != 0 {
+        return false;
+    }
+    let maybe = rewind::project(&square, 1, c.seed, 6, &mut work);
+    match maybe {
+        Some(v) => v == 2109,
+        None => false,
+    }
+}
+
+fn example_run(kind: usize, phase: usize) -> bool
+    requires 1 <= kind <= 5 && phase <= 1
+{
+    let abs = [
+        op(0, 0, 0, 0, 0),
+        op(1, 0, 0, 0, 0),
+        op(5, 0, 1, 0, 0),
+        op(3, 1, 0, 0, 0),
+        op(7, 2, 3, 0, 0),
+    ];
+    let square = [op(0, 0, 0, 0, 0), op(4, 0, 0, 0, 0), op(1, 0, 0, 0, 1), op(2, 1, 2, 0, 0)];
+    let mut log = [cell(0, 0, 0); 25];
+    let mut obs = [pair(0, 0, 0); 5];
+    data(&mut log, &mut obs, kind, phase);
+    let n = if kind == 1 { 2usize } else { 25usize };
+    // Checked interpretation expands the recursive mathematical
+    // recurrence. Keep these portable probes short. The native timing
+    // loop validates the complete workloads before every pair.
+    if kind <= 3 {
+        log[0] = cell(0, 4, -1);
+        log[1] = cell(1, 4, 999);
+        let mut size: usize = 2;
+        if kind != 1 {
+            log[2] = cell(
+                1,
+                if kind == 2 { 5usize } else { 1usize },
+                if kind == 2 { 0i128 } else { 2i128 },
+            );
+            size = 3;
+        }
+        return fit(&abs, &log[0..size], true, false) == 129
+            && fit(&abs, &log[0..size], false, true) == 128;
+    }
+    validate(kind, &abs, &square, &log[0..n], &obs)
+}
+example example_run(1, 0) admits true;
+example example_run(2, 1) admits true;
+example example_run(3, 0) admits true;
+example example_run(4, 0) admits true;
+example example_run(4, 1) admits true;
+fn batch(
+    kind: usize,
+    abs: &[Op],
+    square: &[Op],
+    log: &[Reading],
+    obs: &[Anchor],
+    calls: usize,
+    fast: bool,
+    hash: &mut u64,
+) -> i64
+    uses time
+    requires abs.len() == 5 && square.len() == 4 && obs.len() <= MAX
+{
+    let mut scratch = [State { a: 0, b: 0 }; MAX];
+    let n = obs.len();
+    let mut i: usize = 0;
+    let mut sum = 1u64;
+    let start = os_steady_ms();
+    while i < calls
+        invariant i <= calls
+        decreases calls - i
+    {
+        let flip = i % 2 == 1;
+        let mut v = 0u64;
+        if kind <= 3 {
+            v = fit(&abs, &log, fast, flip);
+        } else {
+            v = robust(&square, &obs, fast, flip, &mut scratch[0..n]);
+        }
+        if v == 0 {
+            return -1;
+        }
+        sum = sum *% 37u64 +% v;
+        i = i + 1;
+    }
+    let end = os_steady_ms();
+    hash = sum;
+    if start < 0 || end <= start {
+        return -1;
+    }
+    end - start
+}
+
+fn scenario(kind: usize, calls: usize) -> bool
+    uses io, time
+    requires 1 <= kind <= 5
+{
+    let abs = [
+        op(0, 0, 0, 0, 0),
+        op(1, 0, 0, 0, 0),
+        op(5, 0, 1, 0, 0),
+        op(3, 1, 0, 0, 0),
+        op(7, 2, 3, 0, 0),
+    ];
+    let square = [op(0, 0, 0, 0, 0), op(4, 0, 0, 0, 0), op(1, 0, 0, 0, 1), op(2, 1, 2, 0, 0)];
+    let mut log = [cell(0, 0, 0); 25];
+    let mut obs = [pair(0, 0, 0); MAX];
+    let n = if kind == 1 { 2usize } else { 25usize };
+    let size = if kind == 5 { MAX } else { 5usize };
+    let mut p: usize = 0;
+    while p < 16
+        invariant p <= 16
+        decreases 16 - p
+    {
+        let phase = (p / 2) % 2;
+        data(&mut log, &mut obs[0..size], kind, phase);
+        if !validate(kind, &abs, &square, &log[0..n], &obs[0..size]) {
+            return false;
+        }
+        let first = p % 2 == 1;
+        let mut a = 0u64;
+        let mut b = 0u64;
+        let x = batch(kind, &abs, &square, &log[0..n], &obs[0..size], calls, first, &mut a);
+        let y = batch(kind, &abs, &square, &log[0..n], &obs[0..size], calls, !first, &mut b);
+        if x <= 0 || y <= 0 || a != b {
+            return false;
+        }
+        if kind == 1 {
+            print_str("short ");
+        } else if kind == 2 {
+            print_str("forward ");
+        } else if kind == 3 {
+            print_str("rewind ");
+        } else if kind == 4 {
+            print_str("vote5 ");
+        } else {
+            print_str("vote257 ");
+        }
+        print_uint(calls as u64);
+        print_str(" ");
+        print_uint(p as u64);
+        if first {
+            print_str(" fast ");
+        } else {
+            print_str(" baseline ");
+        }
+        print_int(if first { y } else { x });
+        print_str(" ");
+        print_int(if first { x } else { y });
+        print_str(" ");
+        print_uint(a);
+        println();
+        p = p + 1;
+    }
+    true
+}
+fn main() -> u8
+    uses io, time
+{
+    print_str("case calls pair first baseline_ms fast_ms checksum");
+    println();
+    if !scenario(1, 32768) {
+        return 1;
+    }
+    if !scenario(2, 4096) {
+        return 2;
+    }
+    if !scenario(3, 1536) {
+        return 3;
+    }
+    if !scenario(4, 16384) {
+        return 4;
+    }
+    if !scenario(5, 384) {
+        return 5;
+    }
+    0
+}

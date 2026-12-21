@@ -1,0 +1,370 @@
+fn narrow(v: i128) -> Option<i64>
+    ensures match result {
+        Some(a) => a == v,
+        None => true,
+    }
+{
+    if v < -9223372036854775808 || v > 9223372036854775807 {
+        return None;
+    }
+    Some(v as i64)
+}
+
+fn apply(r: &[Transition], c: &[i64], n: usize, x: i32) -> Option<i64>
+    requires n <= r.len() && n <= c.len()
+    ensures match result {
+        Some(v) => v == value(r, c, n as int, 0, x as int),
+        None => true,
+    }
+{
+    let mut j = n;
+    let mut acc = 0i64;
+    while j > 0
+        invariant j <= n
+        invariant acc == value(r, c, n as int, j as int, x as int)
+        decreases j
+    {
+        let k = j - 1;
+        let dx = x as i128 - r[k].x as i128;
+        proof {
+            room(dx as int, acc as int);
+            assert value(r, c, n as int, k as int, x as int) == c[k] + dx * acc;
+        }
+        let tmp = c[k] as i128 + dx * (acc as i128);
+        acc = match narrow(tmp) {
+            Some(v) => v,
+            None => {
+                return None;
+            },
+        };
+        j = k;
+    }
+    Some(acc)
+}
+
+pub fn rollout(r: &[Transition], c: &[i64], n: usize, x: i32, steps: usize) -> Option<i64> {
+    if n == 0 || n > r.len() || n > c.len() {
+        return None;
+    }
+    let mut state = x as i64;
+    let mut i = 0usize;
+    while i < steps
+        invariant i <= steps
+        invariant state == trajectory(r, c, n as int, x as int, i as int)
+        decreases steps - i
+    {
+        if state < -2147483648 || state > 2147483647 {
+            return None;
+        }
+        state = match apply(&r, &c, n, state as i32) {
+            Some(v) => v,
+            None => {
+                return None;
+            },
+        };
+        i = i + 1;
+    }
+    Some(state)
+}
+
+pub fn certify(r: &[Transition], c: &[i64], n: usize) -> bool {
+    if n == 0 || n >= r.len() || n > c.len() {
+        return false;
+    }
+    if n > 1 && c[n - 1] == 0 {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < r.len()
+        invariant i <= r.len()
+        invariant forall |k in 1..i| r[k - 1].x < r[k].x
+        invariant forall |k in 0..i| value(r, c, n as int, 0, r[k].x as int) == r[k].y
+        decreases r.len() - i
+    {
+        if i > 0 && r[i - 1].x >= r[i].x {
+            return false;
+        }
+        let y = match apply(&r, &c, n, r[i].x) {
+            Some(v) => v,
+            None => {
+                return false;
+            },
+        };
+        if y != r[i].y {
+            return false;
+        }
+        proof {
+            assert forall |k in 1..i + 1| r[k - 1].x < r[k].x by {
+                if k < i {
+                    assert r[k - 1].x < r[k].x;
+                } else {
+                    assert k == i;
+                }
+            };
+            assert forall |k in 0..i + 1| value(r, c, n as int, 0, r[k].x as int) == r[k].y by {
+                if k < i {
+                    assert value(r, c, n as int, 0, r[k].x as int) == r[k].y;
+                } else {
+                    assert k == i;
+                }
+            };
+        }
+        i = i + 1;
+    }
+    true
+}
+
+// Compute residual / product of gaps, without materializing the product.
+fn coefficient(r: &[Transition], i: usize, pred: i64) -> Option<i64>
+    requires i < r.len()
+{
+    let mut q = r[i].y as i128 - pred as i128;
+    if q == 0 {
+        return Some(0);
+    }
+    let mut j = 0usize;
+    while j < i
+        invariant j <= i
+        decreases i - j
+    {
+        let gap = r[i].x as i128 - r[j].x as i128;
+        if gap <= 0 {
+            return None;
+        }
+        if q % gap != 0 {
+            return None;
+        }
+        q = q / gap;
+        j = j + 1;
+    }
+    narrow(q)
+}
+
+pub fn learn(r: &[Transition], fast: bool, c: &mut [i64]) -> Fit {
+    let bad = Fit { status: 0, width: 0 };
+    let unsupported = Fit { status: 1, width: 0 };
+    if r.len() > c.len() {
+        return bad;
+    }
+    if r.len() < 2 {
+        return unsupported;
+    }
+    let mut n = 1usize;
+    c[0] = r[0].y;
+    let mut i = 1usize;
+    while i < r.len()
+        invariant 1 <= n && n <= i && i <= r.len()
+        decreases r.len() - i
+    {
+        if r[i - 1].x >= r[i].x {
+            return bad;
+        }
+        let width = if fast { n } else { i };
+        let pred = match apply(&r, &c, width, r[i].x) {
+            Some(v) => v,
+            None => {
+                return bad;
+            },
+        };
+        let a = match coefficient(&r, i, pred) {
+            Some(v) => v,
+            None => {
+                return bad;
+            },
+        };
+        c[i] = a;
+        if a != 0 {
+            n = i + 1;
+        }
+        i = i + 1;
+    }
+    if n == r.len() {
+        return unsupported;
+    }
+    if !certify(&r, &c, n) {
+        return bad;
+    }
+    Fit { status: 2, width: n }
+}
+
+fn is(v: Option<i64>, y: i64) -> bool {
+    match v {
+        Some(t) => t == y,
+        None => false,
+    }
+}
+fn absent(v: Option<i64>) -> bool {
+    match v {
+        Some(_) => false,
+        None => true,
+    }
+}
+
+// x^2-2. Hold out x=2 and feed 4 -> 14 -> 194 -> 37634.
+fn irregular(fast: bool) -> bool {
+    let r = [
+        Transition { x: -4, y: 14 },
+        Transition { x: -1, y: -1 },
+        Transition { x: 0, y: -2 },
+        Transition { x: 1, y: -1 },
+        Transition { x: 3, y: 7 },
+        Transition { x: 7, y: 47 },
+    ];
+    let mut c = [99i64; 6];
+    let m = learn(&r, fast, &mut c);
+    if m.status != 2 || m.width != 3 || c[0] != 14 || c[1] != -5 || c[2] != 1 || c[5] != 0 {
+        return false;
+    }
+    is(rollout(&r, &c, m.width, 2, 1), 2)
+        && is(rollout(&r, &c, m.width, 4, 0), 4)
+        && is(rollout(&r, &c, m.width, 4, 3), 37634)
+        && absent(rollout(&r, &c, m.width, 4, 6))
+}
+example irregular(true) admits true;
+example irregular(false) admits true;
+
+// x^6-x^3. No order is passed to the learner.
+fn sixth(fast: bool) -> bool {
+    let r = [
+        Transition { x: -4, y: 4160 },
+        Transition { x: -2, y: 72 },
+        Transition { x: -1, y: 2 },
+        Transition { x: 0, y: 0 },
+        Transition { x: 1, y: 0 },
+        Transition { x: 2, y: 56 },
+        Transition { x: 4, y: 4032 },
+        Transition { x: 5, y: 15500 },
+    ];
+    let mut c = [0i64; 8];
+    let m = learn(&r, fast, &mut c);
+    m.status == 2
+        && m.width == 7
+        && c[6] == 1
+        && is(rollout(&r, &c, m.width, 3, 1), 702)
+        && is(rollout(&r, &c, m.width, -3, 1), 756)
+        && absent(rollout(&r, &c, m.width, 2147483647, 1))
+}
+example sixth(true) admits true;
+example sixth(false) admits true;
+
+fn signed(fast: bool) -> bool {
+    let r = [
+        Transition { x: -3, y: 32 },
+        Transition { x: -1, y: 6 },
+        Transition { x: 0, y: 5 },
+        Transition { x: 2, y: -3 },
+        Transition { x: 4, y: -59 },
+        Transition { x: 6, y: -211 },
+    ];
+    let mut c = [0i64; 6];
+    let m = learn(&r, fast, &mut c);
+    m.status == 2 && m.width == 4 && c[3] == -1 && is(rollout(&r, &c, m.width, 3, 2), 10653)
+}
+example signed(true) admits true;
+example signed(false) admits true;
+
+// An exact early fit must not stop degree growth at a later knot.
+fn late(fast: bool) -> bool {
+    let r = [
+        Transition { x: 0, y: 0 },
+        Transition { x: 1, y: 0 },
+        Transition { x: 3, y: 6 },
+        Transition { x: 6, y: 30 },
+    ];
+    let mut c = [99i64; 4];
+    let z = learn(&r[0..2], fast, &mut c);
+    if z.status != 2 || z.width != 1 || !is(rollout(&r, &c, z.width, 123, 2), 0) {
+        return false;
+    }
+    let m = learn(&r, fast, &mut c);
+    m.status == 2 && m.width == 3 && c[1] == 0 && is(rollout(&r, &c, m.width, 7, 1), 42)
+}
+example late(true) admits true;
+example late(false) admits true;
+
+fn extremes(fast: bool) -> bool {
+    let r = [
+        Transition { x: -2147483648, y: -9223372036854775808 },
+        Transition { x: 2147483646, y: 9223372032559808510 },
+        Transition { x: 2147483647, y: 9223372036854775807 },
+    ];
+    let mut c = [0i64; 3];
+    let m = learn(&r, fast, &mut c);
+    m.status == 2
+        && m.width == 2
+        && c[1] == 4294967297
+        && is(rollout(&r, &c, m.width, 0, 1), 2147483648)
+        && absent(rollout(&r, &c, m.width, 0, 2))
+}
+example extremes(true) admits true;
+example extremes(false) admits true;
+
+fn insufficient() -> bool {
+    let r = [Transition { x: 0, y: 0 }, Transition { x: 1, y: 1 }, Transition { x: 2, y: 4 }];
+    let mut c = [0i64; 3];
+    let empty = learn(&r[0..0], true, &mut c);
+    let single = learn(&r[0..1], true, &mut c);
+    let exact = learn(&r, true, &mut c);
+    let mut short = [0i64; 2];
+    let small = learn(&r, true, &mut short);
+    empty.status == 1
+        && single.status == 1
+        && exact.status == 1
+        && exact.width == 0
+        && small.status == 0
+        && absent(rollout(&r, &c, exact.width, 2, 1))
+        && absent(rollout(&r, &short, 3, 2, 1))
+}
+example insufficient() admits true;
+
+fn reject(fast: bool) -> bool {
+    let mut c = [0i64; 3];
+    let a = [Transition { x: 0, y: 0 }, Transition { x: 2, y: 1 }, Transition { x: 4, y: 2 }];
+    let b = [Transition { x: 0, y: 0 }, Transition { x: 0, y: 0 }, Transition { x: 1, y: 1 }];
+    let d = [Transition { x: 2, y: 0 }, Transition { x: -1, y: 0 }, Transition { x: 1, y: 0 }];
+    let e = [
+        Transition { x: 0, y: -9223372036854775808 },
+        Transition { x: 1, y: 9223372036854775807 },
+        Transition { x: 2, y: 0 },
+    ];
+    let f = [
+        Transition { x: 0, y: 0 },
+        Transition { x: 1, y: 9223372036854775807 },
+        Transition { x: 2, y: 0 },
+    ];
+    let half = learn(&a, fast, &mut c);
+    let repeated = learn(&b, fast, &mut c);
+    let descending = learn(&d, fast, &mut c);
+    let coefficient_overflow = learn(&e, fast, &mut c);
+    let prediction_overflow = learn(&f, fast, &mut c);
+    half.status == 0
+        && repeated.status == 0
+        && descending.status == 0
+        && coefficient_overflow.status == 0
+        && prediction_overflow.status == 0
+}
+example reject(true) admits true;
+example reject(false) admits true;
+
+fn independently_checked() -> bool {
+    let r = [
+        Transition { x: 0, y: 0 },
+        Transition { x: 1, y: 1 },
+        Transition { x: 2, y: 4 },
+        Transition { x: 4, y: 16 },
+    ];
+    let broken = [Transition { x: 0, y: 0 }, Transition { x: 0, y: 0 }, Transition { x: 1, y: 1 }];
+    let huge = [Transition { x: 0, y: 0 }, Transition { x: 2, y: 1 }, Transition { x: 3, y: 0 }];
+    let c = [0i64, 1, 1, 0];
+    let overflow = [0i64, 9223372036854775807];
+    certify(&r, &c, 3)
+        && !certify(&r, &c, 2)
+        && !certify(&r, &c, 0)
+        && !certify(&r, &c[0..2], 3)
+        && !certify(&r, &c, 4)
+        && !certify(&r, &c[2..4], 2)
+        && !certify(&broken, &c, 2)
+        && !certify(&huge, &overflow, 2)
+        && absent(coefficient(&broken, 1, 1))
+}
+example independently_checked() admits true;

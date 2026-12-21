@@ -1,0 +1,100 @@
+--- a/minimize/block.rs
++++ b/minimize/block.rs
+@@ -1,6 +1,6 @@
+ //! A local model for boxes with many movable coordinates. One block costs
+ //! one probe per axis plus at most two joint trials. Only measurements from
+-//! that block enter its fit. Earlier responses guide the probe distance.
++//! that block enter its model. A failed proposal invalidates the block.
+ use super::{word, Surrogate, Visited};
+ use std::ops::Range;
+ 
+@@ -10,9 +10,6 @@
+     axes: Vec<usize>,
+     group: Range<usize>,
+     pass: usize,
+-    plateau: bool,
+-    allow_wide: bool,
+-    probe_peak: f64,
+     // The best point is allowed to change during a block. Keep the original
+     // anchor for the one-sided differences and both trials on the fitted line.
+     anchor: usize,
+@@ -26,9 +23,6 @@
+             axes: axes.to_vec(),
+             group: 0..axes.len(),
+             pass: 0,
+-            plateau: false,
+-            allow_wide: false,
+-            probe_peak: 0.,
+             anchor: 0,
+             start: None,
+             slope: 0.,
+@@ -63,39 +57,18 @@
+         seen: &Visited,
+     ) -> Option<(Vec<u128>, u128)> {
+         if self.start.is_none() {
+-            // A joint move much better than the best single-axis change
+-            // is evidence for keeping the local fit, even after a later miss.
+-            if self.allow_wide
+-                && delta(
+-                    model.observations[self.anchor].value,
+-                    model.observations[best].value,
+-                ) > 3. * self.probe_peak
+-            {
+-                self.allow_wide = false;
+-            }
+             self.begin(best, model.observations.len(), rng);
+         }
+         let axes = &self.axes[self.group.clone()];
+         let origin = &model.observations[self.anchor];
+-        let start = self.start?;
+-        let probes = &model.observations[start..];
++        let probes = &model.observations[self.start?..];
+         let mut x = origin.input.clone();
+-        // Exact ties suggest steps too small to cross a plateau. Give each
+-        // scale two sweeps in that case. Reopen after eight scales.
+-        let cadence = if self.plateau { 2 } else { 1 };
+-        let level = ((self.pass - 1) / cadence) % 8;
++        // Halve both scales between sweeps. Periodically reopen the search
++        // so a run of unsuccessful short steps need not trap the model.
++        let level = (self.pass - 1) % 8;
+         if let Some(&j) = axes.get(probes.len()) {
+             let max = model.spans[j];
+-            // Try a wider slice early if neither of the last two trials
+-            // became the incumbent. This replaces a probe and costs no calls.
+-            let divisor = if self.plateau {
+-                8
+-            } else if self.allow_wide && self.pass <= 2 && start - self.anchor > 2 {
+-                3
+-            } else {
+-                20
+-            };
+-            let step = ((max / divisor) >> level).max(1);
++            let step = ((max / 20) >> level).max(1);
+             if (word(rng) & 1 == 0 && max - x[j] >= step) || x[j] < step {
+                 x[j] += step;
+             } else {
+@@ -106,23 +79,10 @@
+             // Keep deltas exact until after subtraction, even near u128::MAX.
+             let mut gradient = [0.; BLOCK];
+             let mut norm = 0f64;
+-            self.probe_peak = 0.;
+             for ((g, &j), p) in gradient.iter_mut().zip(axes).zip(probes) {
+-                self.plateau |= p.value == origin.value;
+-                let change = delta(p.value, origin.value);
+-                self.probe_peak = self.probe_peak.max(change.abs());
+-                *g = change * model.spans[j] as f64 / delta(p.input[j], x[j]);
++                *g = delta(p.value, origin.value) * model.spans[j] as f64 / delta(p.input[j], x[j]);
+                 norm = norm.max(g.abs());
+             }
+-            if start == 3 {
+-                // Compare the first block's response per coordinate with
+-                // the scale already measured at the two opposite corners.
+-                let corner = model.observations[1..3]
+-                    .iter()
+-                    .map(|p| p.value.abs_diff(origin.value))
+-                    .max()?;
+-                self.allow_wide = self.probe_peak * self.axes.len() as f64 <= 0.5 * corner as f64;
+-            }
+             if norm == 0. {
+                 return None;
+             }

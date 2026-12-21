@@ -1,0 +1,203 @@
+lemma find(p: Seq<Op>, b: Seq<usize>, g: Seq<Link>, t: Seq<Site>, count: int, i: int, j: int)
+    requires p.len() == b.len()
+        && p.len() == g.len()
+        && 0 <= i
+        && i < p.len()
+        && 0 <= count
+        && count <= t.len()
+    requires forall |k in 0..p.len()| indexed(p, b, g, t, count, k as int)
+    requires j == g[i].rank
+    ensures g[i].target != 0 ==> 0 <= j && j < count && t[j].pc == i && t[j].target == g[i].target
+    ensures g[i].target != 0
+        ==> 0 <= j && j < count && t[j].held as int == b[0] as int - b[i] as int + p[i].depth as int
+    ensures g[i].target != 0 ==> p[i].kind <= 1
+    ensures count == 0 ==> g[i].target == 0
+{
+    assert indexed(p, b, g, t, count, i);
+}
+
+lemma charge(t: Seq<Site>, c: Seq<Claim>, count: int, j: int, live: int, room: int)
+    requires 0 <= j && j < count && count == c.len() && count <= t.len()
+    requires forall |k in 0..count| covered(t, c, k as int, live, room)
+    ensures t[j].held as int + live + c[j].bytes as int <= room
+{
+    assert covered(t, c, j, live, room);
+}
+
+// A transfer can occur after an arbitrary number of calls, returns,
+// conditional branches and back edges. Its bound includes the caller
+// chain represented by link. Unlinked sites are never silently free.
+pub lemma prefix(
+    p: Seq<Op>,
+    b: Seq<usize>,
+    g: Seq<Link>,
+    t: Seq<Site>,
+    count: int,
+    h: Seq<usize>,
+    link: Seq<usize>,
+    n: int,
+    i: int,
+    j: int,
+)
+    requires p.len() == b.len() && p.len() == g.len() && p.len() > 0 && p[0].depth == 0
+    requires forall |i in 0..p.len()| flow::local(p, b, i as int)
+    requires forall |i in 0..p.len()| flow::jump(p, b, i as int)
+    requires 0 <= count && count <= t.len()
+    requires forall |i in 0..p.len()| indexed(p, b, g, t, count, i as int)
+    requires 1 <= n && n <= h.len() && h.len() == link.len() && h[0] == 0 && link[0] == 0
+    requires forall |k in 0..n| h[k] < p.len()
+    requires forall |k in 1..n| flow::follows(p, h, link, k as int)
+    requires h[n - 1] < p.len()
+    requires 0 <= i && i < p.len() && i == h[n - 1] && j == g[i].rank
+    ensures 0 <= frames::used(p, h, n) && frames::used(p, h, n) <= b[0]
+    ensures p[h[n - 1]].kind == 6 && link[n - 1] == 0 ==> frames::used(p, h, n) == 0
+    ensures g[i].target != 0
+        ==> 0 <= j
+            && j < count
+            && t[j].target == g[i].target
+            && t[j].pc == i
+            && frames::used(p, h, n) <= t[j].held
+    ensures count == 0 ==> g[i].target == 0
+{
+    flow::bound(p, b, h, link, n);
+
+    find(p, b, g, t, count, i, j);
+    if g[i].target != 0 {
+        assert j < count;
+        assert frames::after(p[i]) == p[i].depth;
+        assert t[j].held as int == b[0] as int - b[i] as int + p[i].depth as int;
+    }
+}
+
+pub lemma all_paths(
+    p: Seq<Op>,
+    b: Seq<usize>,
+    g: Seq<Link>,
+    t: Seq<Site>,
+    count: int,
+    h: Seq<usize>,
+    link: Seq<usize>,
+    n: int,
+    i: int,
+    j: int,
+    c: Seq<Claim>,
+    live: int,
+    room: int,
+    extra: int,
+)
+    requires p.len() == b.len() && p.len() == g.len() && p.len() > 0 && p[0].depth == 0
+    requires forall |i in 0..p.len()| flow::local(p, b, i as int)
+    requires forall |i in 0..p.len()| flow::jump(p, b, i as int)
+    requires 0 <= count && count <= t.len()
+    requires forall |i in 0..p.len()| indexed(p, b, g, t, count, i as int)
+    requires 1 <= n && n <= h.len() && h.len() == link.len() && h[0] == 0 && link[0] == 0
+    requires forall |k in 0..n| h[k] < p.len()
+    requires forall |k in 1..n| flow::follows(p, h, link, k as int)
+    requires h[n - 1] < p.len()
+    requires 0 <= i && i < p.len() && i == h[n - 1] && j == g[i].rank
+    requires count == c.len() && 0 <= live && b[0] + live <= room && 0 <= extra
+    requires forall |j in 0..count| covered(t, c, j as int, live, room)
+    requires g[i].target == 0 ==> extra == 0
+    requires g[i].target != 0 ==> 0 <= j && j < count && extra <= c[j].bytes
+    ensures live <= live + frames::used(p, h, n) + extra
+        && live + frames::used(p, h, n) + extra <= room
+    ensures count == 0 ==> extra == 0
+    ensures p[h[n - 1]].kind == 6 && link[n - 1] == 0
+        ==> live + frames::used(p, h, n) + extra == live
+{
+    prefix(p, b, g, t, count, h, link, n, i, j);
+
+    if g[i].target != 0 {
+        assert j < count;
+        find(p, b, g, t, count, i, j);
+        assert p[i].kind != 6;
+        charge(t, c, count, j, live, room);
+    }
+}
+
+// The callee's *own* trace supplies the displacement and restoration.
+// A caller need not assume how much stack the callee has used so far.
+pub lemma nested(
+    p: Seq<Op>,
+    b: Seq<usize>,
+    g: Seq<Link>,
+    t: Seq<Site>,
+    count: int,
+    h: Seq<usize>,
+    link: Seq<usize>,
+    n: int,
+    i: int,
+    j: int,
+    live: int,
+    room: int,
+    entry: int,
+    child: Seq<Op>,
+    grant: Seq<usize>,
+    visited: Seq<usize>,
+    saved: Seq<usize>,
+    m: int,
+)
+    requires p.len() == b.len() && p.len() == g.len() && p.len() > 0 && p[0].depth == 0
+    requires forall |i in 0..p.len()| flow::local(p, b, i as int)
+    requires forall |i in 0..p.len()| flow::jump(p, b, i as int)
+    requires 0 <= count && count <= t.len()
+    requires forall |i in 0..p.len()| indexed(p, b, g, t, count, i as int)
+    requires 1 <= n && n <= h.len() && h.len() == link.len() && h[0] == 0 && link[0] == 0
+    requires forall |k in 0..n| h[k] < p.len()
+    requires forall |k in 1..n| flow::follows(p, h, link, k as int)
+    requires h[n - 1] < p.len()
+    requires 0 <= i && i < p.len() && i == h[n - 1] && j == g[i].rank
+    requires child.len() > 0 && child.len() == grant.len() && child[0].depth == 0
+    requires forall |i in 0..child.len()| flow::local(child, grant, i as int)
+    requires forall |i in 0..child.len()| flow::jump(child, grant, i as int)
+    requires 1 <= m
+        && m <= visited.len()
+        && visited.len() == saved.len()
+        && visited[0] == 0
+        && saved[0] == 0
+    requires forall |k in 0..m| visited[k] < child.len()
+    requires forall |k in 1..m| flow::follows(child, visited, saved, k as int)
+    requires visited[m - 1] < child.len() && live >= 0
+    requires g[i].target == entry && entry >= 4096 && 0 <= j && j < count
+    requires live + t[j].held + grant[0] <= room
+    ensures live <= live + frames::used(p, h, n) + frames::used(child, visited, m)
+    ensures live + frames::used(p, h, n) + frames::used(child, visited, m) <= room
+    ensures child[visited[m - 1]].kind == 6 && saved[m - 1] == 0
+        ==> frames::used(p, h, n) + frames::used(child, visited, m) == frames::used(p, h, n)
+{
+    prefix(p, b, g, t, count, h, link, n, i, j);
+    flow::bound(child, grant, visited, saved, m);
+}
+
+// Pointwise lifting discharges every site condition for a new caller.
+pub lemma reuse(t: Seq<Site>, c: Seq<Claim>, count: int, peak: int, j: int, live: int, room: int)
+    requires 0 <= j && j < count && count <= t.len() && count == c.len()
+    requires forall |k in 0..count| covered(t, c, k as int, 0, peak)
+    requires 0 <= live && live + peak <= room
+    ensures covered(t, c, j, live, room)
+{
+    assert covered(t, c, j, 0, peak);
+}
+
+// Conversely any feasible allocation has to cover the witness.
+pub lemma least(
+    t: Seq<Site>,
+    c: Seq<Claim>,
+    count: int,
+    cap: int,
+    peak: int,
+    witness: int,
+    live: int,
+    room: int,
+)
+    requires count >= 0 && count <= t.len() && count == c.len() && 0 <= witness && witness <= count
+    requires witness == count ==> peak == cap
+    requires witness < count ==> t[witness].held as int + c[witness].bytes as int == peak
+    requires 0 <= live && live + cap <= room
+    requires forall |j in 0..count| covered(t, c, j as int, live, room)
+    ensures live + peak <= room
+{
+    if witness < count {
+        charge(t, c, count, witness, live, room);
+    }
+}

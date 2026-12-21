@@ -1,0 +1,115 @@
+// The derivative table is the tail of the original table at every count.
+pub lemma shifted(delta: Seq<i128>, coeff: Seq<i128>, k: int, n: int)
+    requires k >= 0 && n >= 0
+    requires coeff.len() == delta.len() + 1
+    requires forall |j in 0..delta.len()| coeff[j + 1] == delta[j]
+    ensures value(coeff, k + 1, n) == value(delta, k, n)
+    decreases n
+{
+    if k < delta.len() {
+        if n == 0 {
+            assert coeff[k + 1] == delta[k];
+        } else {
+            shifted(delta, coeff, k, n - 1);
+            shifted(delta, coeff, k + 1, n - 1);
+        }
+    }
+}
+
+/// Equal initial state and forward differences imply equal values for all
+/// natural counts. This proof concerns mathematical integers.
+pub lemma integral(base: int, delta: Seq<i128>, coeff: Seq<i128>, n: int)
+    requires n >= 0
+    requires coeff.len() == delta.len() + 1
+    requires coeff[0] == base
+    requires forall |j in 0..delta.len()| coeff[j + 1] == delta[j]
+    ensures value(coeff, 0, n) == accumulated(base, delta, n)
+    decreases n
+{
+    if n > 0 {
+        integral(base, delta, coeff, n - 1);
+        shifted(delta, coeff, 0, n - 1);
+        assert value(coeff, 0, n) == value(coeff, 0, n - 1) + value(coeff, 1, n - 1);
+        assert accumulated(base, delta, n) == accumulated(base, delta, n - 1) + value(delta, 0, n - 1);
+        assert value(coeff, 0, n) == accumulated(base, delta, n);
+    } else {
+        assert value(coeff, 0, n) == base;
+        assert accumulated(base, delta, n) == base;
+    }
+}
+
+pub lemma observation(c: Seq<i128>, samples: Seq<i128>, n: int, j: int)
+    requires 0 <= j && j < n && n <= samples.len()
+    requires explains(c, samples, n)
+    ensures samples[j] == value(c, 0, j)
+    decreases n
+{
+    assert explains(c, samples, n) == (explains(c, samples, n - 1) && samples[n - 1] == value(c, 0, n - 1));
+    assert samples[n - 1] == value(c, 0, n - 1);
+    if j < n - 1 {
+        observation(c, samples, n - 1, j);
+    } else {
+        assert j == n - 1;
+        assert samples[j] == value(c, 0, j);
+    }
+}
+
+// Computing entry k at count n inspects only initial entries k through k+n.
+// Terms past the requested count or in a trailing zero run can be discarded.
+lemma trim(c: Seq<i128>, width: int, count: int, k: int, n: int)
+    requires 1 <= width && width <= c.len()
+    requires 0 <= k && 0 <= n && k + n <= count
+    requires forall |j in width..c.len()| j > count || c[j] == 0
+    ensures value(c, k, n) == value(c.subrange(0, width), k, n)
+    decreases n
+{
+    let prefix = c.subrange(0, width);
+    assert prefix.len() == width;
+    if k < c.len() {
+        if n == 0 {
+            if k < width {
+                assert prefix[k] == c[k];
+            } else {
+                assert c[k] == 0;
+            }
+        } else {
+            trim(c, width, count, k, n - 1);
+            trim(c, width, count, k + 1, n - 1);
+            assert value(c, k, n) == value(c, k, n - 1) + value(c, k + 1, n - 1);
+            if k < width {
+                assert value(prefix, k, n) == value(prefix, k, n - 1) + value(prefix, k + 1, n - 1);
+            } else {
+                assert value(prefix, k, n - 1) == 0;
+                assert value(prefix, k + 1, n - 1) == 0;
+            }
+        }
+    }
+}
+
+lemma constant(c: Seq<i128>, n: int)
+    requires c.len() == 1 && n >= 0
+    ensures value(c, 0, n) == c[0]
+    decreases n
+{
+    if n > 0 {
+        constant(c, n - 1);
+        assert value(c, 1, n - 1) == 0;
+    }
+}
+
+lemma zero_column(c: Seq<i128>, width: int, count: int, n: int)
+    requires 1 <= width && width <= c.len()
+    requires 0 <= n && width + n <= count
+    requires forall |j in width..c.len()| j > count || c[j] == 0
+    ensures value(c, width, n) == 0
+{
+    trim(c, width, count, width, n);
+    assert c.subrange(0, width).len() == width;
+    assert value(c.subrange(0, width), width, n) == 0;
+}
+
+pub lemma head(coeff: Seq<i128>, work: Seq<i128>, n: int)
+    requires work.len() > 0
+    requires forall |k in 0..work.len()| work[k] == value(coeff, k, n)
+    ensures work[0] == value(coeff, 0, n)
+{}

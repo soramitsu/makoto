@@ -1,0 +1,263 @@
+--- a/minimize/block.rs
++++ b/minimize/block.rs
+@@ -51,36 +51,6 @@
+     projection: Option<Box<Projection>>,
+ }
+ 
+-fn shuffle(axes: &mut [usize], rng: &mut u64) {
+-    for i in (1..axes.len()).rev() {
+-        axes.swap(i, word(rng) as usize % (i + 1));
+-    }
+-}
+-
+-// Keep one permutation per thread for repeated searches at a common
+-// dimension. Cache at most 16 KiB of indices on 64-bit machines. No
+-// input spans, costs or observations survive a search.
+-fn first_order(axes: &mut [usize], rng: &mut u64) -> bool {
+-    thread_local! {
+-        static ORDER: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+-    }
+-    axes.len() <= 2048
+-        && ORDER
+-            .try_with(|slot| {
+-                let mut saved = slot.borrow_mut();
+-                if saved.len() == axes.len() {
+-                    axes.copy_from_slice(&saved);
+-                    *rng = rng.wrapping_add(super::STRIDE.wrapping_mul(axes.len() as u64 - 1));
+-                } else {
+-                    shuffle(axes, rng);
+-                    saved.clear();
+-                    saved.reserve_exact(axes.len());
+-                    saved.extend_from_slice(axes);
+-                }
+-            })
+-            .is_ok()
+-}
+-
+ impl Blocks {
+     pub(super) fn new(axes: &mut Vec<usize>) -> Option<Self> {
+         let count = axes.len();
+@@ -186,18 +156,11 @@
+         self.failed_descent = false;
+     }
+ 
+-    fn begin(&mut self, best: usize, count: usize, rng: &mut u64, dimension: usize) {
++    fn begin(&mut self, best: usize, count: usize, rng: &mut u64) {
+         let mut first = self.group.end;
+         if first == self.axes.len() {
+-            // Only the initial permutation of a fully movable box depends
+-            // solely on dimension. A duplicate corner can already have
+-            // consumed draws, so check the stream as well as the count.
+-            if count != 3
+-                || self.axes.len() != dimension
+-                || *rng != super::SEED
+-                || !first_order(&mut self.axes, rng)
+-            {
+-                shuffle(&mut self.axes, rng);
++            for i in (1..self.axes.len()).rev() {
++                self.axes.swap(i, word(rng) as usize % (i + 1));
+             }
+             first = 0;
+             self.pass += 1;
+@@ -304,7 +267,7 @@
+         let best = self.incumbent(&model.observations, best, rng);
+         if self.start.is_none() {
+             self.review(model, best, *rng);
+-            self.begin(best, count, rng, model.spans.len());
++            self.begin(best, model.observations.len(), rng);
+         }
+         let axes = &self.axes[self.group.clone()];
+         let start = self.start?;
+@@ -959,14 +922,8 @@
+                 let x = v as u64;
+                 let hi = x.saturating_add(step).min(span);
+                 let lo = x.saturating_sub(step);
+-                // If all signs fit below the high endpoint, a probe
+-                // needs just one pair per axis. Otherwise keep the mask
+-                // for the full-width word and read signs separately.
+-                *choices = if span <= u64::MAX >> Self::PROBES {
+-                    [(hi << Self::PROBES) | u64::from(*signs), lo]
+-                } else {
+-                    [hi, hi ^ lo]
+-                };
++                // Store the change mask once for all 16 rows.
++                *choices = [hi, hi ^ lo];
+                 let pair = &mut contributions[column >> 1];
+                 let sign = column & 1;
+                 pair[sign] = pair[sign].wrapping_add(Visited::term(j, hi as u128));
+@@ -1293,10 +1250,6 @@
+         let slowed = middle > strong && gains[4] + gains[5] < middle;
+         let sustained = slowed && wins[2] >= few;
+         let stalled = slowed && wins[3] >= few && wins[5] == 0;
+-        let isolated = wins[4] == 1 && wins[5] == 1;
+-        // After a flat window, look for two bursts of records with
+-        // a quieter window between them. One late win is insufficient.
+-        let rebound = wins[2] == 0 && wins[3] >= few && wins[4] < few && wins[5] >= few;
+         self.directions = if sustained {
+             // Sustained mid-sweep progress followed by smaller gains.
+             Directions::Balanced {
+@@ -1317,12 +1270,13 @@
+                     Self::WINDOW
+                 },
+             }
+-        } else if slowed && gains[3] < gains[2] && isolated {
++        } else if slowed && gains[3] < gains[2] && wins[4] == 1 && wins[5] == 1 {
+             // Only isolated records in both final windows. Retain most
+             // of the incumbent displacement and regroup immediately.
+             Self::DELAYED_REGROUP
+-        } else if stalled || rebound {
+-            // Keep more of a late improvement with a smaller radius.
++        } else if stalled {
++            // Progress came later in the sweep, then stopped for an
++            // entire window. Probe nearer the measured winner.
+             Directions::Balanced {
+                 radius: 0.035,
+                 stride: 0.12,
+@@ -1332,14 +1286,9 @@
+             return;
+         };
+         self.center = Self::between(&log[0], &log[best]);
+-        // Even after sustained progress, favor the winner when the
+-        // last two gains are isolated and the second one is larger.
+-        let retain_more = if sustained {
+-            isolated && gains[5] > gains[4]
+-        } else {
+-            !fading
+-        };
+-        if retain_more {
++        // Renewed or slowing sweeps retain three quarters of
++        // the displacement, using two overflow-safe midpoints.
++        if !sustained && !fading {
+             if let Center::Proposed(x) = &mut self.center {
+                 for (v, &b) in x.iter_mut().zip(&log[best].input) {
+                     *v = v.midpoint(b);
+@@ -1450,25 +1399,6 @@
+                 }
+         ) {
+             return None;
+-        }
+-        // After a flat third window, wait for two successive measured
+-        // centers to set records. At a quarter probe per axis we can
+-        // keep the winning center and change signs without a restart.
+-        let low = |rows: &[Observation]| rows.iter().map(|p| p.value).min().unwrap();
+-        if self.batch == axes.div_ceil(4 * Self::PROBES)
+-            && best + 1 == log.len()
+-            && log.len() == self.start + self.batch * ROWS
+-        {
+-            let previous = best - ROWS;
+-            if log[previous].value < low(&log[..previous])
+-                && low(&log[Self::RECHECK..3 * Self::WINDOW]) >= low(&log[..Self::RECHECK])
+-            {
+-                return Some(Directions::Balanced {
+-                    radius: 0.035,
+-                    stride: 0.09,
+-                    period: Self::WINDOW,
+-                });
+-            }
+         }
+         let half = axes.div_ceil(2 * Self::PROBES);
+         if self.extend_review && self.batch == half + WINDOW {
+@@ -1492,6 +1422,7 @@
+         if log.len() != self.start + self.batch * ROWS || best < self.start {
+             return None;
+         }
++        let low = |rows: &[Observation]| rows.iter().map(|p| p.value).min().unwrap();
+         let prior = low(&log[..self.start]);
+         // Allow two windows of four batches to recover the local
+         // winner. This requires an eighth of its gain per batch.
+@@ -1711,21 +1642,7 @@
+             // an extra row of the transform.
+             self.probes[self.rows] = log.len();
+             self.rows += 1;
+-            let x = if self.uniform_word && model.spans[0] <= (u64::MAX >> Self::PROBES) as u128 {
+-                let bit = 1u64 << row;
+-                let pick = |[tagged, lo]: [u64; 2]| {
+-                    if tagged & bit == 0 {
+-                        (tagged >> Self::PROBES) as u128
+-                    } else {
+-                        lo as u128
+-                    }
+-                };
+-                let (groups, tail) = self.narrow.as_chunks::<8>();
+-                let mut x = Vec::with_capacity(self.narrow.len());
+-                x.extend(groups.iter().flat_map(|g| g.map(pick)));
+-                x.extend(tail.iter().copied().map(pick));
+-                x
+-            } else if self.uniform_word {
++            let x = if self.uniform_word {
+                 // Select eight independent coordinates per group, then handle
+                 // any tail with the same word selection rule.
+                 let bit = 1 << row;
+@@ -1988,72 +1905,7 @@
+             for (j, &column) in columns.iter().enumerate() {
+                 let low = ((2 * row + 1) & column).count_ones() & 1 != 0;
+                 assert_eq!(x[j], if low { 465 } else { 535 });
+-            }
+-            assert_eq!(key, Visited::key(&x));
+-        }
+-    }
+-}
+-
+-#[test]
+-fn first_shuffle_matches_direct_draws_and_preserves_stream() {
+-    // Warm the same size, change dimension, and cross the cache boundary.
+-    for n in [BLOCK, 323, 2048, 2049] {
+-        for (fixed, advanced) in [
+-            (false, false),
+-            (false, false),
+-            (false, false),
+-            (true, false),
+-            (false, true),
+-        ] {
+-            let mut axes: Vec<_> = (0..n).map(|i| i + usize::from(fixed)).collect();
+-            let mut expected = axes.clone();
+-            let mut rng = super::SEED;
+-            if advanced {
+-                word(&mut rng);
+             }
+-            let mut direct = rng;
+-            for i in (1..n).rev() {
+-                expected.swap(i, word(&mut direct) as usize % (i + 1));
+-            }
+-            let mut blocks = Blocks::new(&mut axes).unwrap();
+-            blocks.begin(0, 3, &mut rng, n + usize::from(fixed));
+-            assert_eq!(blocks.axes, expected);
+-            assert_eq!(rng, direct);
+-        }
+-    }
+-}
+-
+-#[test]
+-fn signed_masks_do_not_displace_endpoint_bits() {
+-    let d = 323;
+-    let axes: Vec<_> = (0..d).rev().collect();
+-    let packed_max = u128::from(u64::MAX >> Projection::PROBES);
+-    for max in [packed_max, packed_max + 1, u128::from(u64::MAX)] {
+-        let mut call = 0;
+-        let model = super::minimize(&vec![max; d], Projection::WINDOW, None, |_| {
+-            call += 1;
+-            Ok(match call {
+-                4 => 101,
+-                Projection::WINDOW => 110,
+-                _ => 100,
+-            })
+-        })
+-        .unwrap()
+-        .model;
+-        let mut fit = Projection::consider(&model.observations, d).unwrap();
+-        // Force clipping at the upper endpoint so its top bit matters
+-        // even when the span just exceeds the packed range.
+-        fit.center = Center::Measured(2);
+-        let seen = Visited::new(Projection::WINDOW);
+-        let mut rng = super::SEED;
+-        let step = (max as f64 * 0.035).round() as u128;
+-        for row in 0..Projection::PROBES {
+-            let (x, key) = fit.next(&model, 0, &axes, &mut rng, &seen).unwrap();
+-            assert_eq!(x.len(), d);
+-            for (&v, &column) in x.iter().zip(&fit.columns) {
+-                let low = ((2 * row + 1) & usize::from(column)).count_ones() & 1 != 0;
+-                assert_eq!(v, if low { max - step } else { max });
+-            }
+             assert_eq!(key, Visited::key(&x));
+         }
+     }

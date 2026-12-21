@@ -337,6 +337,10 @@ pub(crate) fn resolve_value(env: &mut Env, cx: Ctx, p: &ast::Path) -> R<ValueDef
         Def::SpecFn(i) => ValueDef::SpecFn(i),
         Def::Lemma(i) => ValueDef::Lemma(i),
         Def::Const(i) => ValueDef::Const(i),
+        Def::ConstFn(_) => {
+            env.err(codes::WRONG_KIND, p.span, "a const fn can only be called in a constant expression");
+            return Err(());
+        }
         Def::Type(i) => ValueDef::Type(i),
     })
 }

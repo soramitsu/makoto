@@ -1,0 +1,139 @@
+pub fn reset(a: Effect, b: usize) -> Step {
+    let bad = Step { kind: 9, arg: 0, bytes: 0 };
+    if b == usize::MAX {
+        return bad;
+    }
+    let k = a.offset as usize;
+    if a.kind == 3 {
+        if b > usize::MAX - k {
+            return bad;
+        }
+        return Step { kind: 5, arg: b + k, bytes: 0 };
+    }
+    if a.kind == 4 {
+        if k > b {
+            return Step { kind: 4, arg: k - b, bytes: 0 };
+        }
+        return Step { kind: 5, arg: b - k, bytes: 0 };
+    }
+    bad
+}
+fn check_effect(x: Step, a: Effect, b: usize) -> bool
+    ensures result ==> compatible(x, a, b as int)
+{
+    if a.kind == 2 {
+        return x.kind == 0 && x.bytes == 0;
+    }
+    if a.kind < 3 {
+        return true;
+    }
+    let y = reset(a, b);
+    y.kind != 9 && x.kind == y.kind && x.arg == y.arg && x.bytes == 0
+}
+fn pass(x: Step, a: Effect, b: usize, next: usize) -> bool
+    ensures result ==> carries(x, a, b as int, next as int)
+{
+    if next == usize::MAX {
+        return true;
+    }
+    if a.kind == 2 {
+        return next == a.offset as usize;
+    }
+    if a.kind == 1 || b == usize::MAX {
+        return false;
+    }
+    if x.kind == 4 {
+        return next >= b && next - b == x.arg;
+    }
+    if x.kind == 5 {
+        return b >= next && b - next == x.arg;
+    }
+    b == next
+}
+fn row(p: &[Step], d: &[usize], a: &[Effect], b: &[usize], i: usize) -> bool
+    requires i < p.len() && p.len() == d.len() && p.len() == a.len() && p.len() == b.len()
+    ensures result ==> valid(p, d, a, b, i as int)
+{
+    if d[i] == usize::MAX {
+        return true;
+    }
+    let x = p[i];
+    if !check_effect(x, a[i], b[i]) {
+        return false;
+    }
+    if x.kind != 1 && x.kind != 6 && x.kind != 7 {
+        if i + 1 >= p.len() || !pass(x, a[i], b[i], b[i + 1]) {
+            return false;
+        }
+    }
+    if x.kind == 1 || x.kind == 2 {
+        if x.arg >= p.len() || !pass(x, a[i], b[i], b[x.arg]) {
+            return false;
+        }
+    }
+    true
+}
+pub fn certify(p: &[Step], d: &[usize], a: &[Effect], b: &[usize], t: Limit) -> bool {
+    if p.len() != a.len()
+        || p.len() != b.len()
+        || b.len() == 0
+        || b[0] != usize::MAX
+        || !span::certify(&p, &d, t) {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < p.len()
+        invariant i <= p.len()
+        invariant forall |j in 0..i| valid(p, d, a, b, j as int)
+        decreases p.len() - i
+    {
+        if !row(&p, &d, &a, &b, i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+// Establish FP after reserving 32 bytes, grow by 32 more, then
+// restore SP from FP and release the last 16 bytes.
+fn restores() -> bool {
+    let keep = Effect { kind: 0, offset: 0 };
+    let set = Effect { kind: 2, offset: 16 };
+    let restore = Effect { kind: 3, offset: 0 };
+    let grow = Step { kind: 4, arg: 32, bytes: 0 };
+    let mark = Step { kind: 0, arg: 0, bytes: 0 };
+    let pop = Step { kind: 5, arg: 16, bytes: 0 };
+    let end = Step { kind: 6, arg: 0, bytes: 0 };
+    let p = [grow, mark, grow, reset(restore, 48), pop, end];
+    let d = [0usize, 32, 32, 64, 16, 0];
+    let u = usize::MAX;
+    let b = [u, u, 16, 48, 0, u];
+    let a = [keep, set, keep, restore, keep, keep];
+    let t = Limit { peak: 64, held: u };
+    let lost = Effect { kind: 1, offset: 0 };
+    let join = Step { kind: 2, arg: 2, bytes: 0 };
+    let flat = Limit { peak: 0, held: u };
+    // A branch bypassing the FP assignment makes the restore invalid,
+    // even if both arms agree on the stack depth.
+    let fork = [join, mark, reset(restore, 0), end];
+    let zero = Effect { kind: 2, offset: 0 };
+    let clobbered = [keep, set, lost, restore, keep, keep];
+    let disagree = [u, u, 16, 47, 0, u];
+    let forged = [0usize, u, 16, 48, 0, u];
+    let missing = [u, u, 16, u, 0, u];
+    let depths = [0usize; 4];
+    let effects = [keep, zero, restore, keep];
+    let offsets = [u, u, 0, 0];
+    certify(&p, &d, &a, &b, t)
+        && !certify(&p, &d, &clobbered, &b, t)
+        && !certify(&p, &d, &a, &disagree, t)
+        && !certify(&p, &d, &a, &forged, t)
+        && !certify(&p, &d, &a, &missing, t)
+        && !certify(&fork, &depths, &effects, &offsets, flat)
+        && reset(restore, u).kind == 9
+        && reset(Effect { kind: 3, offset: 16 }, u - 1).kind == 9
+        && reset(Effect { kind: 4, offset: 8 }, 0).kind == 4
+        && reset(Effect { kind: 4, offset: 8 }, 8).arg == 0
+        && reset(keep, 0).kind == 9
+}
+example restores() admits true;

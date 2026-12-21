@@ -1,0 +1,319 @@
+lemma next_valid(m: Seq<State>, x: int)
+    requires valid(m) && 0 <= x && x < m.len()
+    ensures m[x].next < m.len()
+    ensures 0 <= step(m, x) && step(m, x) < m.len()
+{}
+lemma stays(m: Seq<State>, x: int, n: int)
+    requires valid(m) && 0 <= x && x < m.len() && n >= 0
+    ensures 0 <= run(m, x, n) && run(m, x, n) < m.len()
+    decreases n
+{
+    if n > 0 {
+        stays(m, x, n - 1);
+        next_valid(m, run(m, x, n - 1));
+        assert run(m, x, n) == step(m, run(m, x, n - 1));
+        assert run(m, x, n) == m[run(m, x, n - 1)].next;
+    } else {
+        assert run(m, x, n) == x;
+    }
+}
+lemma edges(m: Seq<State>, x: int, n: int)
+    requires valid(m) && 0 <= x && x < m.len() && n >= 0
+    ensures below(m, x, n, 0) == 0 && below(m, x, n, m.len()) == n
+    decreases n
+{
+    if n > 0 {
+        edges(m, x, n - 1);
+        stays(m, x, n);
+    }
+}
+lemma unused(m: Seq<State>, x: int, n: int, k: int)
+    requires n >= 0
+    requires forall |i in 1..n + 1| run(m, x, i) != k
+    ensures below(m, x, n, k + 1) == below(m, x, n, k)
+    decreases n
+{
+    if n > 0 {
+        unused(m, x, n - 1, k);
+        assert run(m, x, n) != k;
+        if run(m, x, n) < k {} else {
+            assert k < run(m, x, n);
+        }
+    }
+}
+lemma once(m: Seq<State>, x: int, n: int, k: int)
+    requires distinct(m, x, n) && n >= 0
+    ensures below(m, x, n, k + 1) <= below(m, x, n, k) + 1
+    decreases n
+{
+    if n > 0 {
+        if run(m, x, n) == k {
+            unused(m, x, n - 1, k);
+        } else {
+            once(m, x, n - 1, k);
+            if run(m, x, n) < k {} else {
+                assert k < run(m, x, n);
+            }
+        }
+    }
+}
+lemma bound(m: Seq<State>, x: int, n: int, k: int)
+    requires distinct(m, x, n) && n >= 0 && k >= 0
+    ensures below(m, x, n, k) <= below(m, x, n, 0) + k
+    decreases k
+{
+    if k > 0 {
+        bound(m, x, n, k - 1);
+        once(m, x, n, k - 1);
+    }
+}
+lemma combine(m: Seq<State>, x: int, t: int, u: int)
+    requires 0 <= t && 0 <= u
+    ensures run(m, x, t + u) == run(m, run(m, x, t), u)
+    decreases u
+{
+    if u > 0 {
+        combine(m, x, t, u - 1);
+        assert run(m, x, t + u) == step(m, run(m, x, t + u - 1));
+        assert run(m, run(m, x, t), u) == step(m, run(m, run(m, x, t), u - 1));
+    }
+}
+lemma shift(m: Seq<State>, x: int, d: int, e: int, u: int)
+    requires d >= 0 && e >= 0 && u >= 0 && run(m, x, d) == run(m, x, e)
+    ensures run(m, x, d + u) == run(m, x, e + u)
+{
+    combine(m, x, d, u);
+    combine(m, x, e, u);
+    assert run(m, run(m, x, d), u) == run(m, run(m, x, e), u);
+}
+lemma stride(i: int, d: int)
+    requires i > 0 && d > 0
+    ensures (i - 1) * d >= 0 && (i - 1) * d + d == i * d
+{
+    assert (i - 1) * d == i * d - d;
+}
+pub lemma same_trajectory(m: Seq<State>, x: int, d: int, e: int, i: int)
+    requires d > 0 && e > 0 && i >= 0 && run(m, x, d) == run(m, x, e)
+    ensures run(m, x, i * d) == run(m, x, i * e)
+    ensures observation(m, x, d, i) == observation(m, x, e, i)
+    decreases i
+{
+    if i > 0 {
+        same_trajectory(m, x, d, e, i - 1);
+        stride(i, d);
+        stride(i, e);
+        shift(m, x, (i - 1) * d, (i - 1) * e, d);
+        shift(m, x, d, e, (i - 1) * e);
+        assert run(m, x, i * d) == run(m, x, d + (i - 1) * e);
+    }
+}
+lemma equivalent(m: Seq<State>, r: Seq<Reading>, x: int, d: int, e: int, i: int)
+    requires d > 0 && e > 0 && i >= 0 && i <= r.len() && run(m, x, d) == run(m, x, e)
+    ensures fits(m, r, x, d, i) == fits(m, r, x, e, i)
+    decreases i
+{
+    if i > 0 {
+        equivalent(m, r, x, d, e, i - 1);
+        same_trajectory(m, x, d, e, i - 1);
+        assert accepts(r[i - 1], observation(m, x, d, i - 1))
+            == accepts(r[i - 1], observation(m, x, e, i - 1));
+        assert fits(m, r, x, d, i)
+            == (fits(m, r, x, d, i - 1) && accepts(r[i - 1], observation(m, x, d, i - 1)));
+        assert fits(m, r, x, e, i)
+            == (fits(m, r, x, e, i - 1) && accepts(r[i - 1], observation(m, x, e, i - 1)));
+    }
+}
+lemma extract(m: Seq<State>, r: Seq<Reading>, x: int, n: int, i: int, c: Choice)
+    requires 0 < i && i <= n && covered(m, r, x, n, c)
+    ensures includes(m, r, x, i, c)
+    decreases n
+{
+    if i < n {
+        extract(m, r, x, n - 1, i, c);
+    }
+}
+lemma new_orbit(m: Seq<State>, r: Seq<Reading>, x: int, t: int, c: Choice, n: int)
+    requires covered(m, r, x, t - 1, c) && !includes(m, r, x, t, c) && t > 0
+    requires 0 <= n && n <= t
+    ensures distinct(m, x, n)
+    decreases n
+{
+    if n > 0 {
+        new_orbit(m, r, x, t, c, n - 1);
+        assert forall |i in 1..n| run(m, x, i) != run(m, x, n) by {
+            if run(m, x, i) == run(m, x, n) {
+                shift(m, x, i, n, t - n);
+                let e = i + t - n;
+                assert run(m, x, e) == run(m, x, t);
+                extract(m, r, x, t - 1, e, c);
+                equivalent(m, r, x, e, t, r.len());
+                same_trajectory(m, x, e, t, r.len());
+                assert false;
+            }
+        };
+    }
+}
+pub lemma all_gaps(m: Seq<State>, r: Seq<Reading>, x: int, c: Choice, t: int)
+    requires valid(m) && 0 <= x && x < m.len() && t >= 0 && solved(m, r, x, m.len(), c)
+    ensures covered(m, r, x, t, c)
+    ensures t > 0 ==> includes(m, r, x, t, c)
+    decreases t
+{
+    if t > 0 {
+        all_gaps(m, r, x, c, t - 1);
+        if t <= m.len() {
+            extract(m, r, x, m.len(), t, c);
+        } else if !includes(m, r, x, t, c) {
+            new_orbit(m, r, x, t, c, t);
+            edges(m, x, t);
+            bound(m, x, t, m.len());
+            assert false;
+        }
+    }
+}
+lemma later(m: Seq<State>, r: Seq<Reading>, x: int, d: int, i: int, n: int)
+    requires 0 <= i && i <= n && n <= r.len() && !fits(m, r, x, d, i)
+    ensures !fits(m, r, x, d, n)
+    decreases n - i
+{
+    if i < n {
+        later(m, r, x, d, i, n - 1);
+    }
+}
+lemma lookup(m: Seq<State>, p: Seq<usize>, x: int, d: int)
+    requires 0 <= x && x < m.len() && m.len() == p.len()
+    requires forall |j in 0..m.len()| mapped(m, j, d, p[j] as int)
+    ensures mapped(m, x, d, p[x] as int)
+{}
+lemma march(m: Seq<State>, x: int, d: int, i: int)
+    requires i >= 0 && d > 0
+    ensures run(m, x, (i + 1) * d) == run(m, run(m, x, i * d), d)
+{
+    stride(i + 1, d);
+    combine(m, x, i * d, d);
+}
+
+lemma promote(m: Seq<State>, r: Seq<Reading>, x: int, n: int, c: Choice, z: Choice)
+    requires n >= 0 && covered(m, r, x, n, c)
+    requires c.gap == 0 || (z.gap > 0 && z.alternate > 0)
+    ensures covered(m, r, x, n, z)
+    decreases n
+{
+    if n > 0 {
+        promote(m, r, x, n - 1, c, z);
+        assert includes(m, r, x, n, c);
+        assert includes(m, r, x, n, z);
+    }
+}
+lemma power_store(m: Seq<State>, p: Seq<usize>, d: int, i: int, x: usize)
+    requires 0 <= i && i < m.len() && m.len() == p.len()
+    requires forall |j in 0..i| mapped(m, j, d + 1, p[j] as int)
+    requires forall |j in i..m.len()| mapped(m, j, d, p[j] as int)
+    requires mapped(m, i, d + 1, x as int)
+    ensures forall |j in 0..i + 1| mapped(m, j, d + 1, p.update(i, x)[j] as int)
+    ensures forall |j in i + 1..m.len()| mapped(m, j, d, p.update(i, x)[j] as int)
+{
+    assert forall |j in 0..i + 1| mapped(m, j, d + 1, p.update(i, x)[j] as int) by {
+        if j < i {
+            assert p.update(i, x)[j] == p[j];
+            assert mapped(m, j, d + 1, p[j] as int);
+        } else {
+            assert j == i;
+        }
+    };
+    assert forall |j in i + 1..m.len()| mapped(m, j, d, p.update(i, x)[j] as int) by {
+        assert p.update(i, x)[j] == p[j];
+        assert mapped(m, j, d, p[j] as int);
+    };
+}
+lemma choice_store(m: Seq<State>, r: Seq<Reading>, v: Seq<Choice>, d: int, i: int, c: Choice)
+    requires 0 <= i && i < m.len() && m.len() == v.len()
+    requires forall |j in 0..i| solved(m, r, j, d + 1, v[j])
+    requires forall |j in i..m.len()| solved(m, r, j, d, v[j])
+    requires solved(m, r, i, d + 1, c)
+    ensures forall |j in 0..i + 1| solved(m, r, j, d + 1, v.update(i, c)[j])
+    ensures forall |j in i + 1..m.len()| solved(m, r, j, d, v.update(i, c)[j])
+{
+    assert forall |j in 0..i + 1| solved(m, r, j, d + 1, v.update(i, c)[j]) by {
+        if j < i {
+            assert v.update(i, c)[j] == v[j];
+            assert solved(m, r, j, d + 1, v[j]);
+        } else {
+            assert j == i;
+            assert v.update(i, c)[j] == c;
+        }
+    };
+    assert forall |j in i + 1..m.len()| solved(m, r, j, d, v.update(i, c)[j]) by {
+        assert v.update(i, c)[j] == v[j];
+        assert solved(m, r, j, d, v[j]);
+    };
+}
+lemma seed(m: Seq<State>, r: Seq<Reading>, v: Seq<Choice>, i: int, c: Choice)
+    requires 0 <= i && i < v.len() && c.gap == 0 && c.alternate == 0
+    requires forall |j in 0..i| solved(m, r, j, 0, v[j])
+    ensures forall |j in 0..i + 1| solved(m, r, j, 0, v.update(i, c)[j])
+{
+    assert forall |j in 0..i + 1| solved(m, r, j, 0, v.update(i, c)[j]) by {
+        if j < i {
+            assert v.update(i, c)[j] == v[j];
+            assert solved(m, r, j, 0, v[j]);
+        } else {
+            assert j == i;
+            assert v.update(i, c)[j] == c;
+        }
+    };
+}
+
+lemma solved_at(m: Seq<State>, r: Seq<Reading>, v: Seq<Choice>, x: int)
+    requires v.len() == m.len() && 0 <= x && x < v.len()
+    requires forall |j in 0..m.len()| solved(m, r, j, m.len(), v[j])
+    ensures solved(m, r, x, m.len(), v[x])
+{}
+// A consensus symbol holds for every compatible hidden
+// state and every positive mathematical sampling interval.
+pub lemma consensus(m: Seq<State>, r: Seq<Reading>, v: Seq<Choice>, s: Report, x: int, d: int)
+    requires valid(m) && v.len() == m.len() && reported(v, s)
+    requires forall |j in 0..v.len()| accounts(v, s, j)
+    requires forall |j in 0..m.len()| solved(m, r, j, m.len(), v[j])
+    requires 0 <= x && x < m.len() && d > 0 && fits(m, r, x, d, r.len())
+    ensures s.starts > 0 && v[x].gap > 0 && s.first < v.len()
+    ensures s.conflict == v.len() ==> observation(m, x, d, r.len()) == v[s.first].next
+{
+    solved_at(m, r, v, x);
+    all_gaps(m, r, x, v[x], d);
+    assert v[x].gap > 0;
+    assert accounts(v, s, x);
+}
+pub lemma ambiguity(m: Seq<State>, r: Seq<Reading>, v: Seq<Choice>, s: Report)
+    requires valid(m) && v.len() == m.len() && reported(v, s) && s.conflict < v.len()
+    requires forall |j in 0..m.len()| solved(m, r, j, m.len(), v[j])
+    ensures s.first < v.len() && s.starts > 0
+    ensures witness(m, r, s.first as int, v[s.first].gap as int, v[s.first].next as int)
+    ensures v[s.first].next != v[s.conflict].next
+        ==> witness(m, r, s.conflict as int, v[s.conflict].gap as int, v[s.conflict].next as int)
+    ensures v[s.first].next == v[s.conflict].next
+        ==> v[s.conflict].different != v[s.first].next
+            && witness(
+                m,
+                r,
+                s.conflict as int,
+                v[s.conflict].alternate as int,
+                v[s.conflict].different as int,
+            )
+{
+    solved_at(m, r, v, s.first as int);
+    solved_at(m, r, v, s.conflict as int);
+}
+
+pub lemma identified(r: Seq<Tick>, m: Seq<State>, q: Seq<State>, i: int)
+    requires learned(r, m) && learned(r, q) && m.len() == q.len() && 0 <= i && i < m.len()
+    ensures m[i].symbol == q[i].symbol && m[i].next == q[i].next
+{
+    assert backed(r, m[i], i);
+    let k = m[i].row as int;
+    trained(q, r, k);
+}
+lemma trained(q: Seq<State>, r: Seq<Tick>, k: int)
+    requires 0 <= k && k < r.len() && (forall |j in 0..r.len()| explains(q, r[j]))
+    ensures explains(q, r[k])
+{}

@@ -1,0 +1,176 @@
+use spine::Row;
+
+// State of a dispatch at entry to a normalized row.
+// 0 before increment, 1 after increment, 2 admitted, 3 terminal.
+// Event 0 leaves the depth unchanged. Event 1 records the increment,
+// event 2 checks the fresh depth on a returning call.
+#[derive(Copy)]
+pub struct Mark {
+    pub phase: u8,
+    pub event: u8,
+}
+
+pub spec fn successor(d: int) -> int {
+    if d == 4294967295 { 0 } else { d + 1 }
+}
+
+pub spec fn passes(d: int, limit: int) -> bool {
+    d < limit && limit < 4294967295
+}
+
+pub spec fn comparison(d: int, limit: int) -> bool {
+    d != limit && d != successor(limit) && d <= successor(limit)
+}
+
+pub spec fn bound(seed: int, limit: int) -> int {
+    if limit == 4294967295 || limit <= successor(seed) { 0 } else { limit - successor(seed) }
+}
+
+spec fn ranked(a: int, d: int, r: int, seed: int, limit: int) -> bool {
+    0 <= r
+        && r <= bound(seed, limit)
+        && (a != 0 || successor(d) == successor(seed) + r)
+        && (a != 1 || d == successor(seed) + r)
+        && (a != 2 || (d == successor(seed) + r && d < limit && limit < 4294967295))
+}
+
+pub spec fn allowed(from: Mark, k: int, to: Mark) -> bool {
+    if k == 9 {
+        from.phase == 2 && to.phase == 0 && from.event == 0
+    } else if from.event == 1 {
+        from.phase == 0 && to.phase == 1 && k == 0
+    } else if from.event == 2 {
+        from.phase == 1 && to.phase == 2 && k == 8
+    } else {
+        from.event == 0 && (to.phase == from.phase || to.phase == 3)
+    }
+}
+
+pub spec fn shape(p: Seq<Row>, a: Seq<Mark>, i: int) -> bool
+    requires 0 <= i && i < p.len() && a.len() == p.len()
+{
+    a[i].phase <= 3
+        && a[i].event <= 2
+        && (a[i].event != 1 || p[i].kind == 0)
+        && (a[i].event != 2 || p[i].kind == 8)
+        && (!spine::jumps(p[i])
+            || (p[i].arg < p.len() && allowed(a[i], p[i].kind as int, a[p[i].arg])))
+        && (!spine::resumes(p[i]) || (i + 1 < p.len() && allowed(a[i], p[i].kind as int, a[i + 1])))
+}
+
+pub spec fn memory(
+    p: Seq<Row>,
+    a: Seq<Mark>,
+    h: Seq<usize>,
+    link: Seq<usize>,
+    d: Seq<u32>,
+    limit: int,
+    k: int,
+) -> bool
+    requires h.len() == link.len()
+        && d.len() == h.len()
+        && 1 <= k
+        && k < h.len()
+        && p.len() == a.len()
+{
+    h[k - 1] < p.len()
+        && (a[h[k - 1]].event != 2 || passes(d[k - 1] as int, limit))
+        && (if a[h[k - 1]].event == 1 {
+            d[k] == successor(d[k - 1] as int)
+        } else {
+            d[k] == d[k - 1]
+        })
+        && (p[h[k - 1]].kind != 6
+            || (0 < link[k - 1] && link[k - 1] < k && d[k] == d[link[k - 1] - 1]))
+}
+
+pub fn laps(seed: u32, limit: u32) -> usize
+    ensures result == bound(seed as int, limit as int)
+    ensures result <= 4294967294;
+
+example laps(0, 4) == 3;
+example laps(1, 4) != 3;
+example laps(4294967295, 4) == 4;
+example laps(0, 4294967295) == 0;
+
+pub fn certify(p: &[Row], a: &[Mark]) -> bool
+    ensures result
+        ==> p.len() > 0
+            && p.len() == a.len()
+            && p[0].depth == 0
+            && p[0].base == 0
+            && a[0].phase == 0
+    ensures result ==> forall |i in 0..p.len()| spine::sites(p, i as int)
+    ensures result ==> forall |i in 0..p.len()| spine::linear(p, i as int)
+    ensures result ==> forall |i in 0..p.len()| spine::cross(p, i as int)
+    ensures result ==> forall |i in 0..p.len()| shape(p, a, i as int);
+
+example certify(
+    [Row { kind: 6, arg: 0, depth: 0, base: 0 }],
+    [Mark { phase: 0, event: 0 }],
+) admits true;
+example certify(
+    [Row { kind: 9, arg: 0, depth: 0, base: 0 }],
+    [Mark { phase: 0, event: 0 }],
+) forbids true;
+
+// Reserve 736 for the parent graph, 128 while checking the depth,
+// then a disjoint upper bound for all remaining opaque work.
+pub fn fits(seed: u32, limit: u32, external: usize, live: usize, room: usize) -> bool
+    ensures result
+        == (external > 0 && live + 864 + 496 * bound(seed as int, limit as int) + external <= room);
+
+example fits(0, 4, 64, 32, 2448) == true;
+example fits(0, 4, 64, 32, 2447) != true;
+example fits(4294967295, 4, 64, 32, 2944) == true;
+example fits(7, 4, 64, 32, 960) == true;
+example fits(7, 4, 0, 32, 4096) != true;
+
+// Validate an observed matched prefix, including the words on entry
+// to rows. Earlier prefixes inherit both history predicates.
+pub fn trace(p: &[Row], a: &[Mark], h: &[usize], link: &[usize], d: &[u32], limit: u32) -> bool
+    ensures result
+        ==> p.len() > 0
+            && p.len() == a.len()
+            && p[0].depth == 0
+            && p[0].base == 0
+            && a[0].phase == 0
+    ensures result ==> forall |i in 0..p.len()| spine::sites(p, i as int)
+    ensures result ==> forall |i in 0..p.len()| spine::linear(p, i as int)
+    ensures result ==> forall |i in 0..p.len()| spine::cross(p, i as int)
+    ensures result ==> forall |i in 0..p.len()| shape(p, a, i as int)
+    ensures result
+        ==> h.len() > 0 && h.len() == d.len() && link.len() == h.len() && h[0] == 0 && link[0] == 0
+    ensures result ==> forall |i in 0..h.len()| h[i] < p.len()
+    ensures result ==> forall |i in 1..h.len()| spine::dynamic(p, h, link, i as int)
+    ensures result ==> forall |i in 1..h.len()| memory(p, a, h, link, d, limit as int, i as int)
+    ensures result ==> spine::rounds(p, h, h.len() - 1) <= bound(d[0] as int, limit as int);
+
+example trace(
+    [Row { kind: 6, arg: 0, depth: 0, base: 0 }],
+    [Mark { phase: 0, event: 0 }],
+    [0],
+    [0],
+    [3],
+    4,
+) admits true;
+example trace([], [], [], [], [], 1) forbids true;
+
+// Label the parent library's normalized identity graph. The producer
+// must supply a successful wire::graph output with unchanged rows.
+pub fn identity(p: &[Row], a: &mut [Mark]) -> bool
+    ensures result
+        ==> p.len() == 571
+            && p.len() == a.len()
+            && p[0].depth == 0
+            && p[0].base == 0
+            && a[0].phase == 0
+    ensures result
+        ==> p[490].kind == 9 && p[490].arg == 195 && a[278].event == 1 && a[379].event == 2
+    ensures result ==> forall |i in 0..p.len()| spine::sites(p, i as int)
+    ensures result ==> forall |i in 0..p.len()| spine::linear(p, i as int)
+    ensures result ==> forall |i in 0..p.len()| spine::cross(p, i as int)
+    ensures result ==> forall |i in 0..p.len()| shape(p, a, i as int);
+
+example identity([], [] => []) admits false;
+example identity([], [] => []) forbids true;

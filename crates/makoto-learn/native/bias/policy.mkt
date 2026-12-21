@@ -1,0 +1,143 @@
+// Scores are learned from two disjoint sets of cases. A cell contains
+// no test identity, input coordinate, output position or fitted subtree.
+const MAX_STEPS: usize = 64;
+const CELLS: usize = (MAX_STEPS + 1) * (MAX_STEPS + 1);
+const NEUTRAL: u64 = 65536;
+
+struct Policy {
+    steps: usize,
+    credit: [u64; CELLS],
+    weight: [u64; CELLS],
+    score: [u64; CELLS],
+}
+
+fn empty_policy(steps: usize) -> Policy {
+    Policy { steps: steps, credit: [0; CELLS], weight: [0; CELLS], score: [NEUTRAL; CELLS] }
+}
+
+fn frequency(group: Counts, scale: u64) -> u64 {
+    let count = group.zeros +% group.ones;
+    if count == 0 { return 0; }
+    (group.ones *% scale +% count / 2) / count
+}
+
+// Index the two observed response rates, without a preassigned ordering.
+fn cell(low: Counts, high: Counts, steps: usize) -> usize {
+    let a = frequency(low, steps as u64) as% usize;
+    let b = frequency(high, steps as u64) as% usize;
+    a *% (steps +% 1) +% b
+}
+
+// Sum squared errors in units of 1/65536 on the independent feedback rows.
+fn loss(support: Counts, feedback: Counts) -> u64 {
+    let p = frequency(support, 256);
+    let q = 256u64 -% p;
+    feedback.zeros *% p *% p +% feedback.ones *% q *% q
+}
+
+fn varying(low: Counts, high: Counts) -> bool {
+    (low.zeros != 0 || low.ones != 0) && (high.zeros != 0 || high.ones != 0)
+}
+
+// Give every varying test feedback, including tests whose two children
+// both have mixed answers. The offset represents zero change in loss.
+fn learn_scores(policy: &mut Policy, bank: &Bank, support: &Region, feedback: &Region) {
+    let n = bank.size;
+    let s = totals(&support);
+    let f = totals(&feedback);
+    let weight = f.zeros +% f.ones;
+    if n > INPUT_LIMIT || weight == 0 { return; }
+    let before = NEUTRAL *% weight +% loss(s, f);
+    for k in 0usize..n {
+        let right = intersection(&support, &bank.columns[k].rows);
+        let left = remainder(s, right);
+        if varying(left, right) {
+            let key = cell(left, right, policy.steps);
+            if key < CELLS {
+                let b = intersection(&feedback, &bank.columns[k].rows);
+                let a = remainder(f, b);
+                let reward = before -% loss(left, a) -% loss(right, b);
+                policy.credit[key] = policy.credit[key] +% reward;
+                policy.weight[key] = policy.weight[key] +% weight;
+            }
+        }
+    }
+    for j in 0usize..CELLS {
+        let count = policy.weight[j];
+        if count > 0 { policy.score[j] = policy.credit[j] / count; }
+    }
+}
+
+// No gain calculation or access to feedback labels during transfer.
+// Break ties by encounter order. INPUT_LIMIT means no admissible test.
+fn choose(policy: &Policy, bank: &Bank, support: &Region) -> usize {
+    let n = bank.size;
+    if n > INPUT_LIMIT || policy.steps == 0 || policy.steps > MAX_STEPS { return INPUT_LIMIT; }
+    let s = totals(&support);
+    let mut best = INPUT_LIMIT;
+    let mut score = 0u64;
+    for k in 0usize..n {
+        let right = intersection(&support, &bank.columns[k].rows);
+        let left = remainder(s, right);
+        if varying(left, right) {
+            let key = cell(left, right, policy.steps);
+            if key < CELLS && (best == INPUT_LIMIT || policy.score[key] > score) {
+                score = policy.score[key];
+                best = k;
+            }
+        }
+    }
+    best
+}
+
+// Each output position supplies a new episode. A split chosen after
+// scoring a region routes support and feedback rows into its two children.
+fn calibrate(policy: &mut Policy, bank: &Bank, labels: &[u32; TRAIN_ROWS],
+             start: usize, cut: usize, mask: u32) -> bool {
+    if bank.start != start || bank.count != BATCH || policy.steps == 0 || policy.steps > MAX_STEPS { return false; }
+    if cut == 0 || cut >= BATCH || start > TRAIN_ROWS || BATCH > TRAIN_ROWS -% start { return false; }
+    let empty = Region { zeros: empty_bits(), ones: empty_bits() };
+    let mut train = [empty; BATCH];
+    let mut check = [empty; BATCH];
+    for shift in 0u32..32 {
+        let pos = 1u32 <<% shift;
+        if (pos & mask) != 0 {
+            train[0] = region(&labels, start, 0, cut, pos);
+            check[0] = region(&labels, start, cut, BATCH, pos);
+            let mut end = 1usize;
+            for j in 0usize..BATCH {
+                if j >= end { break; }
+                let s = totals(&train[j]);
+                let f = totals(&check[j]);
+                if s.ones != 0 && s.zeros != 0 && f.ones +% f.zeros != 0 {
+                    learn_scores(&mut policy, &bank, &train[j], &check[j]);
+                    let k = choose(&policy, &bank, &train[j]);
+                    if k < INPUT_LIMIT {
+                        for branch in 0usize..2 {
+                            let next = child(&train[j], &bank.columns[k].rows, branch == 1);
+                            let t = totals(&next);
+                            if t.zeros != 0 && t.ones != 0 {
+                                if end >= BATCH { return false; }
+                                train[end] = next;
+                                check[end] = child(&check[j], &bank.columns[k].rows, branch == 1);
+                                end = end +% 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+#[test]
+fn opposite_feedback_changes_reward() {
+    let a = Counts { zeros: 5, ones: 0 };
+    let b = Counts { zeros: 0, ones: 5 };
+    let mix = Counts { zeros: 5, ones: 5 };
+    let aligned = loss(a, a);
+    let baseline = loss(mix, a);
+    let reversed = loss(b, a);
+    assert aligned < baseline && baseline < reversed;
+}

@@ -1,0 +1,207 @@
+lemma window(pool: Seq<usize>, row: Seq<usize>, start: int)
+    requires start >= 0 && start + row.len() <= pool.len()
+    requires forall |j in 0..row.len()| row[j] == pool[start + j]
+    ensures row == pool.subrange(start, start + row.len())
+{
+    let x = pool.subrange(start, start + row.len());
+    assert x.len() == row.len();
+    assert forall |j in 0..row.len()| row[j] == x[j] by {
+        at(pool, start, start + row.len(), j);
+        assert x[j] == pool[start + j];
+        assert row[j] == pool[start + j];
+    };
+}
+lemma at(pool: Seq<usize>, lo: int, hi: int, j: int)
+    requires 0 <= lo && lo + j < hi && hi <= pool.len() && 0 <= j
+    ensures pool.subrange(lo, hi).len() == hi - lo
+    ensures pool.subrange(lo, hi)[j] == pool[lo + j]
+{
+    assert pool.subrange(lo, hi).len() == hi - lo;
+}
+lemma seed_window(pool: Seq<i128>, row: Seq<i128>, start: int)
+    requires start >= 0 && start + row.len() <= pool.len()
+    requires forall |j in 0..row.len()| row[j] == pool[start + j]
+    ensures row == pool.subrange(start, start + row.len())
+{
+    let x = pool.subrange(start, start + row.len());
+    assert x.len() == row.len();
+    assert forall |j in 0..row.len()| row[j] == x[j] by {
+        seed_at(pool, start, start + row.len(), j);
+        assert x[j] == pool[start + j];
+        assert row[j] == pool[start + j];
+    };
+}
+lemma seed_at(pool: Seq<i128>, lo: int, hi: int, j: int)
+    requires 0 <= lo && lo + j < hi && hi <= pool.len() && 0 <= j
+    ensures pool.subrange(lo, hi).len() == hi - lo
+    ensures pool.subrange(lo, hi)[j] == pool[lo + j]
+{
+    assert pool.subrange(lo, hi).len() == hi - lo;
+}
+
+lemma entry(code: Seq<Op>, roots: Seq<usize>, seed: Seq<i128>, n: int, state: Seq<i128>, i: int)
+    requires 0 <= i < state.len()
+    requires forall |j in 0..state.len()| state[j] == dag::state_at(code, roots, seed, n, j)
+    ensures state[i] == dag::state_at(code, roots, seed, n, i)
+{}
+lemma cell(code: Seq<Op>, roots: Seq<usize>, seeds: Seq<i128>, e: Reading, row: Seq<i128>)
+    requires roots.len() == row.len()
+        && e.channel < row.len()
+        && e.seed + roots.len() <= seeds.len()
+    requires forall |j in 0..row.len()|
+        row[j]
+            == dag::state_at(
+                code,
+                roots,
+                seeds.subrange(e.seed as int, e.seed + roots.len()),
+                e.tick as int,
+                j,
+            )
+    ensures predicted(code, roots, seeds, e) == row[e.channel]
+{
+    entry(
+        code,
+        roots,
+        seeds.subrange(e.seed as int, e.seed + roots.len()),
+        e.tick as int,
+        row,
+        e.channel as int,
+    );
+    assert row[e.channel]
+        == dag::state_at(
+            code,
+            roots,
+            seeds.subrange(e.seed as int, e.seed + roots.len()),
+            e.tick as int,
+            e.channel as int,
+        );
+}
+
+lemma monotone(
+    code: Seq<Op>,
+    roots: Seq<usize>,
+    seeds: Seq<i128>,
+    log: Seq<Reading>,
+    a: int,
+    b: int,
+)
+    requires 0 <= a <= b <= log.len()
+    ensures errors(code, roots, seeds, log, a) <= errors(code, roots, seeds, log, b)
+    decreases b
+{
+    if a < b {
+        monotone(code, roots, seeds, log, a, b - 1);
+        assert penalty(code, roots, seeds, log[b - 1]) >= 0;
+        assert errors(code, roots, seeds, log, b)
+            == errors(code, roots, seeds, log, b - 1) + penalty(code, roots, seeds, log[b - 1]);
+    }
+}
+
+lemma prior(
+    code: Seq<Op>,
+    pool: Seq<usize>,
+    starts: Seq<usize>,
+    seeds: Seq<i128>,
+    log: Seq<Reading>,
+    w: int,
+    n: int,
+    best: int,
+    f: int,
+    g: int,
+    i: int,
+)
+    requires 0 <= i < n
+    requires forall |k in 0..n| bound(code, pool, starts, seeds, log, w, k, best, f, g)
+    ensures bound(code, pool, starts, seeds, log, w, i, best, f, g)
+    ensures loss(code, pool, starts, seeds, log, w, i) >= best
+    ensures i != f && g == starts.len() ==> loss(code, pool, starts, seeds, log, w, i) > best
+{
+    assert bound(code, pool, starts, seeds, log, w, i, best, f, g);
+}
+
+lemma improved(
+    code: Seq<Op>,
+    pool: Seq<usize>,
+    starts: Seq<usize>,
+    seeds: Seq<i128>,
+    log: Seq<Reading>,
+    w: int,
+    n: int,
+    best: int,
+    f: int,
+    g: int,
+    new_score: int,
+)
+    requires 0 <= n < starts.len()
+    requires forall |k in 0..n| bound(code, pool, starts, seeds, log, w, k, best, f, g)
+    requires new_score < best || (new_score == best && f == starts.len() && g == starts.len())
+    ensures forall |k in 0..n|
+        bound(code, pool, starts, seeds, log, w, k, new_score, n, starts.len())
+{
+    assert forall |i in 0..n|
+        bound(code, pool, starts, seeds, log, w, i, new_score, n, starts.len()) by {
+        prior(code, pool, starts, seeds, log, w, n, best, f, g, i);
+        assert loss(code, pool, starts, seeds, log, w, i) > new_score;
+    };
+}
+
+lemma tied(
+    code: Seq<Op>,
+    pool: Seq<usize>,
+    starts: Seq<usize>,
+    seeds: Seq<i128>,
+    log: Seq<Reading>,
+    w: int,
+    n: int,
+    best: int,
+    f: int,
+    g: int,
+)
+    requires 0 <= n < starts.len()
+    requires forall |k in 0..n| bound(code, pool, starts, seeds, log, w, k, best, f, g)
+    ensures forall |k in 0..n| bound(code, pool, starts, seeds, log, w, k, best, f, n)
+{
+    assert forall |i in 0..n| bound(code, pool, starts, seeds, log, w, i, best, f, n) by {
+        prior(code, pool, starts, seeds, log, w, n, best, f, g, i);
+    };
+}
+
+lemma includes(
+    code: Seq<Op>,
+    pool: Seq<usize>,
+    starts: Seq<usize>,
+    seeds: Seq<i128>,
+    log: Seq<Reading>,
+    w: int,
+    budget: int,
+    q: Reading,
+    n: int,
+    r: Range,
+    k: int,
+)
+    requires 0 <= k < n
+    requires forall |i in 0..n| inside(code, pool, starts, seeds, log, w, budget, q, i, r)
+    ensures inside(code, pool, starts, seeds, log, w, budget, q, k, r)
+{}
+
+lemma widen(
+    code: Seq<Op>,
+    pool: Seq<usize>,
+    starts: Seq<usize>,
+    seeds: Seq<i128>,
+    log: Seq<Reading>,
+    w: int,
+    budget: int,
+    q: Reading,
+    n: int,
+    r: Range,
+    t: Range,
+)
+    requires forall |i in 0..n| inside(code, pool, starts, seeds, log, w, budget, q, i, r)
+    requires t.known && (!r.known || (t.low <= r.low && r.high <= t.high))
+    ensures forall |i in 0..n| inside(code, pool, starts, seeds, log, w, budget, q, i, t)
+{
+    assert forall |k in 0..n| inside(code, pool, starts, seeds, log, w, budget, q, k, t) by {
+        includes(code, pool, starts, seeds, log, w, budget, q, n, r, k);
+    };
+}

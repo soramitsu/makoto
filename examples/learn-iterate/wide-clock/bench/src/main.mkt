@@ -1,0 +1,136 @@
+use widegap::Reading;
+use widegap::Fit;
+
+fn solve(r: &[Reading], fast: bool, s: &mut [Reading], rows: &mut [Fit]) -> u64
+    requires s.len() == r.len()
+    ensures rows.len() == old(rows).len() && s.len() == old(s).len()
+{
+    let m = widegap::fit(&r, fast, &mut s, &mut rows);
+    if m != 1 {
+        return 0;
+    }
+    let a = widegap::extreme(&rows, true);
+    let b = widegap::extreme(&rows, false);
+    if a != 1 || b != 1 {
+        return 0;
+    }
+    let mut i = 0usize;
+    let mut h = 1u64;
+    while i < rows.len()
+        invariant i <= rows.len()
+        decreases rows.len() - i
+    {
+        let q = rows[i];
+        if q.states != i + 1 || q.lo != 7 || q.hi != 7 {
+            return 0;
+        }
+        h = h *% 31u64 +% (q.states as u64) *% 17u64 +% (q.lo as% u64) *% 5u64 +% (q.hi as% u64);
+        i = i + 1;
+    }
+    h
+}
+fn smoke() -> bool {
+    let mut r = [Reading { lo: -9, hi: 15 }; 5];
+    r[3] = Reading { lo: 7, hi: 7 };
+    r[4] = Reading { lo: 7, hi: 7 };
+    let mut s = [Reading { lo: 0, hi: 0 }; 5];
+    let mut rows = [Fit { states: 0, lo: 0, hi: 0 }; 2];
+    let x = solve(&r, false, &mut s, &mut rows);
+    let y = solve(&r, true, &mut s, &mut rows);
+    x != 0 && x == y
+}
+example smoke() admits true;
+fn batch(r: &[Reading], calls: usize, fast: bool, digest: &mut u64) -> i64
+    requires r.len() <= 2048
+    uses time
+{
+    let mut s = [Reading { lo: 0, hi: 0 }; 2048];
+    let mut rows = [Fit { states: 0, lo: 0, hi: 0 }; 96];
+    let mut i = 0usize;
+    let mut sum = 1u64;
+    let start = os_steady_ms();
+    while i < calls
+        invariant i <= calls
+        decreases calls - i
+    {
+        let h = solve(&r, fast, &mut s[0..r.len()], &mut rows);
+        if h == 0 {
+            return -1;
+        }
+        sum = sum *% 37u64 +% h;
+        i = i + 1;
+    }
+    let end = os_steady_ms();
+    digest = sum;
+    if start < 0 || end <= start {
+        return -1;
+    }
+    end - start
+}
+fn times(r: &mut [Reading], calls: usize) -> bool
+    requires 96 <= r.len() && r.len() <= 2048
+    uses io, time
+{
+    let mut j = 0usize;
+    while j < r.len()
+        invariant j <= r.len()
+        decreases r.len() - j
+    {
+        r[j] = if j >= r.len() - 96 {
+            Reading { lo: 7, hi: 7 }
+        } else if j % 3 == 0 {
+            Reading { lo: i64::MIN, hi: i64::MAX }
+        } else {
+            Reading { lo: -3, hi: 13 }
+        };
+        j = j + 1;
+    }
+    let mut i = 0usize;
+    while i < 12
+        invariant i <= 12
+        decreases 12 - i
+    {
+        let fast = i % 2 == 1;
+        let mut a = 0u64;
+        let mut b = 0u64;
+        let x = batch(&r, calls, fast, &mut a);
+        let y = batch(&r, calls, !fast, &mut b);
+        if x <= 0 || y <= 0 || a != b {
+            return false;
+        }
+        print_uint(r.len() as u64);
+        print_str(" ");
+        print_uint(calls as u64);
+        print_str(" ");
+        print_uint(i as u64);
+        print_str(" ");
+        print_int(if fast { y } else { x });
+        print_str(" ");
+        print_int(if fast { x } else { y });
+        print_str(" ");
+        print_uint(a);
+        println();
+        i = i + 1;
+    }
+    true
+}
+fn main() -> u8
+    uses io, time
+{
+    let mut r = [Reading { lo: 0, hi: 0 }; 2048];
+    print_str("readings calls pair reference_ms optimized_ms checksum");
+    println();
+    let a = times(&mut r[0..128], 256);
+    if !a {
+        return 1;
+    }
+    let b = times(&mut r[0..512], 64);
+    if !b {
+        return 2;
+    }
+    let c = times(&mut r, 8);
+    if !c {
+        return 3;
+    }
+    0
+}

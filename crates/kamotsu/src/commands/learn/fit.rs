@@ -1,8 +1,9 @@
 //! Read labels from a checked teacher or the ranks of a sorted data set.
 //! A specification example only describes an allowed or forbidden outcome.
 use super::benchmark::{self, Case};
+use super::bit_tree::Wide;
 use super::numeric::Numeric;
-use super::options::Task;
+use super::options::{Sampling, Structure, Task};
 use super::structured::Structured;
 use makoto_base::{digest, DigestKind};
 use makoto_core::{ClauseOrigin, FnId, IntTy, ParamMode, Program, QName, Ty};
@@ -74,6 +75,7 @@ pub(super) fn function(p: &Program, name: &QName, task: &Task) -> Result<FnId, S
 }
 
 pub(super) enum Fit {
+    Wide(Box<Wide>),
     Structured(Box<Structured>),
     Numeric(Box<Numeric>),
     Lookup {
@@ -133,14 +135,48 @@ impl Fit {
         p: &Program,
         teacher: FnId,
         target: FnId,
-        task: &Task,
+        options: &super::Options,
     ) -> Result<Self, String> {
+        let task = &options.task;
+        if options.discover
+            || options.learn_representation
+            || options.induce
+            || options.learn_memory
+        {
+            let Task::Approx {
+                sampling: Sampling::Generated(n),
+                ..
+            } = task
+            else {
+                return Err("discovery requires generated samples".into());
+            };
+            let model = if options.learn_memory {
+                Wide::memory(p, teacher, target, *n)?
+            } else if options.induce {
+                Wide::induce(p, teacher, target, *n)?
+            } else if options.learn_representation {
+                Wide::representation(p, teacher, target, *n)?
+            } else {
+                Wide::discover(p, teacher, target, *n)?
+            };
+            return Ok(Self::Wide(Box::new(model)));
+        }
         match task {
+            Task::Approx {
+                structure: Structure::BitTree,
+                sampling: Sampling::Generated(n),
+                ..
+            } => Ok(Self::Wide(Box::new(Wide::explicit(
+                p, teacher, target, *n,
+            )?))),
             Task::Approx { .. } => match Structured::train(p, teacher, target, task)? {
                 Some(s) => Ok(Self::Structured(Box::new(s))),
-                None => Ok(Self::Numeric(Box::new(Numeric::train(
-                    p, teacher, target, task,
-                )?))),
+                None => match Wide::automatic(p, teacher, target, options)? {
+                    Some(wide) => Ok(Self::Wide(Box::new(wide))),
+                    None => Ok(Self::Numeric(Box::new(Numeric::train(
+                        p, teacher, target, task,
+                    )?))),
+                },
             },
             Task::Lookup(path) => lookup(path),
         }
@@ -149,7 +185,7 @@ impl Fit {
         match self {
             Self::Numeric(n) => n.choices(),
             Self::Structured(s) => s.choices(native),
-            Self::Lookup { .. } => vec![vec![]],
+            Self::Wide(_) | Self::Lookup { .. } => vec![vec![]],
         }
     }
     pub(super) fn optimization(&self, choice: &[usize], native: bool) -> Option<&'static str> {
@@ -175,6 +211,7 @@ impl Fit {
         optimized: bool,
     ) -> Result<String, String> {
         match self {
+            Self::Wide(b) => b.body(params),
             Self::Numeric(n) => n.body(params, choice, optimized),
             Self::Structured(s) => Ok(s.body(choice[0], optimized)),
             Self::Lookup { divisor, .. } => Ok(makoto_learn::lookup_body(
@@ -188,6 +225,7 @@ impl Fit {
 
     pub(super) fn model(&self, choice: &[usize]) -> Json {
         match self {
+            Self::Wide(b) => b.model(),
             Self::Numeric(n) => n.model(choice),
             Self::Structured(s) => s.model(choice[0]),
             Self::Lookup {
@@ -206,6 +244,7 @@ impl Fit {
     // of the native compiler and of the fitter's integer evaluator.
     pub(super) fn measure(&self, p: &Program, teacher: FnId, target: FnId) -> Result<Json, String> {
         let args = match self {
+            Self::Wide(_) => return Err("wide records use static selection".into()),
             Self::Numeric(n) => n.benchmark_inputs(),
             Self::Structured(s) => s.benchmark_inputs(),
             Self::Lookup { keys, .. } => {
@@ -267,6 +306,7 @@ impl Fit {
         choice: &[usize],
     ) -> Result<Json, String> {
         match self {
+            Self::Wide(b) => b.validate(p, teacher, target),
             Self::Numeric(n) => n.validate(p, target, choice),
             Self::Structured(s) => s.validate(p, target, choice[0]),
             Self::Lookup { keys, hits, .. } => {

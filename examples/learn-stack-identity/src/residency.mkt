@@ -1,0 +1,347 @@
+const BAD: usize = usize::MAX;
+
+#[derive(Copy)]
+struct Body {
+    start: usize,
+    words: usize,
+}
+
+// Same little-endian, Mach-O and ULEB128 checks as learn-stack-kernel,
+// narrowed to the four selected handlers and their single helper.
+fn word(data: &[u8], i: usize) -> usize {
+    if i > data.len() || data.len() - i < 4 {
+        return BAD;
+    }
+    (data[i] as usize)
+        + 256 * (data[i + 1] as usize)
+        + 65536 * (data[i + 2] as usize)
+        + 16777216 * (data[i + 3] as usize)
+}
+
+fn header(d: &[u8]) -> bool {
+    d.len() == 17105392
+        && word(&d, 0) == 0xfeedfacf
+        && word(&d, 4) == 0x0100000c
+        && word(&d, 8) == 0xc0000002
+        && word(&d, 12) == 2
+        && word(&d, 16) == 32
+        && word(&d, 20) == 6408
+        && word(&d, 6048) == 27
+        && word(&d, 6052) == 24
+        && word(&d, 6056) == 0x00f528b4
+        && word(&d, 6060) == 0xb438a528
+        && word(&d, 6064) == 0x505cb2a2
+        && word(&d, 6068) == 0xa97eaade
+        && word(&d, 6424) == 38
+        && word(&d, 6428) == 16
+        && word(&d, 6432) == 16731464
+        && word(&d, 6436) == 37920
+}
+
+// LC_FUNCTION_STARTS contains ULEB128 deltas. Match adjacent starts,
+// including the end of each body. Do not accept interior pointers.
+fn ranges(bytes: &[u8], bodies: &[Body]) -> bool {
+    let mut i = 0usize;
+    let mut pc = 0usize;
+    let mut delta = 0usize;
+    let mut scale = 1usize;
+    let mut k = 0usize;
+    while i < bytes.len()
+        invariant i <= bytes.len() && k <= bodies.len()
+        decreases bytes.len() - i
+    {
+        let v = bytes[i] as usize;
+        if scale > 2097152 || delta > 16777216 || pc > 16777216 {
+            return false;
+        }
+        let digit = v % 128;
+        if scale == 1 {
+            delta = delta + digit;
+        } else if scale == 128 {
+            delta = delta + digit * 128;
+        } else if scale == 16384 {
+            delta = delta + digit * 16384;
+        } else if scale == 2097152 {
+            delta = delta + digit * 2097152;
+        } else {
+            return false;
+        }
+        if delta > 16777216 {
+            return false;
+        }
+        if v >= 128 {
+            scale = scale * 128;
+        } else {
+            if delta == 0 {
+                return false;
+            }
+            if k >= bodies.len() {
+                return false;
+            }
+            let b = bodies[k];
+            if pc > b.start {
+                return false;
+            }
+            if pc == b.start {
+                if b.words > 512 || delta != b.words * 4 {
+                    return false;
+                }
+                k = k + 1;
+                if k == bodies.len() {
+                    return true;
+                }
+            }
+            pc = pc + delta;
+            scale = 1;
+            delta = 0;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+fn exact(d: &[u8], start: usize, words: &[usize]) -> bool {
+    if start > 17105392 || words.len() > 37 {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < words.len()
+        invariant i <= words.len() && words.len() <= 37
+        decreases words.len() - i
+    {
+        if word(&d, start + i * 4) != words[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+// No rolling stamp. Compare all 37 helper instructions, including the
+// normally excluded diagnostic preparation and both terminal calls.
+fn pin(d: &[u8]) -> bool {
+    if d.len() != 17105392 || !header(&d) {
+        return false;
+    }
+    let bodies = [
+        Body { start: 4119628, words: 37 },
+        Body { start: 9667512, words: 13 },
+        Body { start: 9667564, words: 13 },
+        Body { start: 9667760, words: 13 },
+        Body { start: 9667812, words: 13 },
+    ];
+    let code = [
+        0xd503237fusize,
+        0xa9bf7bfd,
+        0x910003fd,
+        0xd538d080,
+        0xf9420c01,
+        0xb0ffeba8,
+        0x913b2108,
+        0xa9402109,
+        0xeb01013f,
+        0xfa419100,
+        0x54000309,
+        0x90ffebe8,
+        0xb9401108,
+        0x12003429,
+        0x5288000a,
+        0x4b090149,
+        0x1b097d09,
+        0x6b08013f,
+        0x54000202,
+        0xb0ffeba8,
+        0xf9479508,
+        0xd34afc29,
+        0x927c7d29,
+        0x8b080128,
+        0x79400108,
+        0x12002508,
+        0x71000d1f,
+        0x540000e1,
+        0xf9400028,
+        0xeb00011f,
+        0x540000c1,
+        0xaa0103e0,
+        0xa8c17bfd,
+        0xd65f0fff,
+        0x52800060,
+        0x9422e661,
+        0x9422e711,
+    ];
+    ranges(&d[16731464..16769384], &bodies) && exact(&d, 4119628, &code)
+}
+
+fn root(d: &[u8], slot: usize) -> bool
+    requires member(slot as int)
+{
+    let start = if slot == 24 {
+        9667512usize
+    } else if slot == 25 {
+        9667564usize
+    } else if slot == 47 {
+        9667760usize
+    } else {
+        9667812usize
+    };
+    let call = if slot == 24 {
+        0x97ead620usize
+    } else if slot == 25 {
+        0x97ead613usize
+    } else if slot == 47 {
+        0x97ead5e2usize
+    } else {
+        0x97ead5d5usize
+    };
+    let read = if slot == 24 {
+        0xb9401d08usize
+    } else if slot == 25 {
+        0xb9401908usize
+    } else if slot == 47 {
+        0xb9406908usize
+    } else {
+        0xb9402908usize
+    };
+    // BL imm26 with sign bit set. The instruction is at byte 20.
+    proof {
+        assert 0x96000000 <= call && call < 0x98000000;
+        assert start + 20 == 4119628 + 4 * (0x98000000 - call);
+    }
+    let record = [start, 2150677677usize, 0, 0, 1, 0];
+    let code = [
+        0xd503237fusize,
+        0xa9be4ff4,
+        0xa9017bfd,
+        0x910043fd,
+        0xaa0203f3,
+        call,
+        0xf9400408,
+        read,
+        0xb9000268,
+        0x52800000,
+        0xa9417bfd,
+        0xa8c24ff4,
+        0xd65f0fff,
+    ];
+    exact(&d, 2265672 + 24 * slot, &record) && exact(&d, start, &code)
+}
+
+// Row 5 calls helper row 13. Each caller has the same frame layout.
+// The four guarded branches become ordinary fallthroughs on this domain.
+fn certificate(s: State, p: &mut [Op], b: &mut [usize]) -> bool
+    requires guard::normal(s) && p.len() == 47 && b.len() == 47
+    ensures result ==> p[0].depth == 0 && b[0] == 48
+    ensures result ==> (forall |j in 0..47| flow::local(p, b, j as int))
+    ensures result ==> (forall |j in 0..47| flow::jump(p, b, j as int))
+    ensures result ==> (forall |j in 0..47| flow::fits(p, j as int))
+{
+    let mut i = 0usize;
+    while i < 47
+        invariant i <= 47 && p.len() == 47 && b.len() == 47
+        decreases 47 - i
+    {
+        let depth = if i < 2 || (i >= 12 && i <= 14) || i == 46 {
+            0usize
+        } else if i < 12 {
+            32usize
+        } else {
+            16usize
+        };
+        let kind = if i == 1 || i == 14 {
+            4u8
+        } else if i == 11 || i == 45 {
+            5u8
+        } else if i == 5 {
+            3u8
+        } else if i == 12 || i == 46 {
+            6u8
+        } else {
+            0u8
+        };
+        let arg = if i == 1 || i == 2 || i == 10 || i == 11 {
+            32usize
+        } else if i == 5 {
+            13usize
+        } else if i == 14 || i == 45 {
+            16usize
+        } else {
+            0usize
+        };
+        let budget = if i < 13 { 48usize } else { 16usize };
+        // Relate the normalized row to the unpruned model. The helper
+        // enters with the handler's 32 bytes still live.
+        proof {
+            successor(s, i as int);
+            assert depth + (if i < 13 { 0 } else { 32 }) == before(i as int);
+            assert kind == 4 ==> change(i as int) == arg;
+            assert kind == 5 ==> change(i as int) == 0 - arg;
+            assert kind != 4 && kind != 5 ==> change(i as int) == 0;
+            assert (kind == 6) == (i == 12 || i == 46);
+            assert (kind == 3) == (i == 5);
+            assert kind == 3 ==> arg == 13;
+        }
+        p[i] = Op { kind: kind, arg: arg, depth: depth };
+        b[i] = budget;
+        i = i + 1;
+    }
+    b[0] == 48 && flow::certify(&p, &b)
+}
+
+pub fn accepts(s: State, live: usize, capacity_bytes: usize) -> bool {
+    if live > capacity_bytes || capacity_bytes - live < 48 || guard::route(s) != 33 {
+        return false;
+    }
+    let mut p = [Op { kind: 0, arg: 0, depth: 0 }; 47];
+    let mut b = [0usize; 47];
+    certificate(s, &mut p, &mut b)
+}
+
+pub fn check(image: &[u8], slot: usize, s: State, live: usize, capacity_bytes: usize) -> bool {
+    if image.len() != 17105392 || (slot != 24 && slot != 25 && slot != 43 && slot != 47) {
+        return false;
+    }
+    accepts(s, live, capacity_bytes) && pin(&image) && root(&image, slot)
+}
+
+// One snapshot, one immutable image, four independently selectable entries.
+pub fn group(image: &[u8], s: State, live: usize, capacity_bytes: usize) -> bool {
+    if image.len() != 17105392 {
+        return false;
+    }
+    accepts(s, live, capacity_bytes)
+        && pin(&image)
+        && root(&image, 24)
+        && root(&image, 25)
+        && root(&image, 43)
+        && root(&image, 47)
+}
+
+#[test]
+fn rejection() {
+    let mut s = State {
+        low: 0,
+        high: 16384,
+        pointer: 16096,
+        factor: 44739243,
+        meta: 2051,
+        thread: 7,
+        owner: 7,
+    };
+    let short = accepts(s, 100, 147);
+    let wrap = accepts(s, usize::MAX, usize::MAX);
+    assert !short && !wrap;
+    s.owner = 2;
+    let mismatch = accepts(s, 0, 48);
+    assert !mismatch;
+    s.owner = 7;
+    s.meta = 2049;
+    let wrong = accepts(s, 0, 48);
+    assert !wrong;
+    s.meta = 3;
+    s.factor = 0;
+    let bad = accepts(s, 0, 48);
+    assert !bad;
+    s.low = 16097;
+    let outside = accepts(s, 0, 48);
+    assert !outside;
+}

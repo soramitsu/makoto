@@ -1,0 +1,445 @@
+use dag::Op;
+use sparse::Observation;
+
+fn op(tag: u8, a: usize, b: usize) -> Op {
+    Op { tag: tag, a: a, b: b, c: 0, literal: 0 }
+}
+fn constant(x: i128) -> Op {
+    Op { tag: 1, a: 0, b: 0, c: 0, literal: x }
+}
+
+// Independent small-input teacher. x' = x + (x-y)^2. The sign of
+// x-y selects the increment in the gap. Six channels accumulate x'.
+fn teacher(base: usize, tick: usize, channel: usize) -> Observation {
+    let mut x = if base == 0 { 4i128 } else { -2i128 };
+    let mut r = if base == 0 { 3i128 } else { -1i128 };
+    let mut acc = if base == 0 { 100i128 } else { 101i128 };
+    let mut i: usize = 0;
+    while i < tick
+        invariant i <= tick
+        decreases tick - i
+    {
+        x = x +% (r *% r);
+        r = if r > 0 { (-2i128) -% r } else { 3i128 -% r };
+        acc = acc +% x;
+        i = i + 1;
+    }
+    let v = if channel == 0 { x } else if channel == 1 { x -% r } else { acc };
+    Observation { seed: base, tick: tick, channel: channel, value: v }
+}
+
+fn batch(
+    code: &[Op],
+    pool: &[usize],
+    seeds: &[i128],
+    log: &[Observation],
+    query: Observation,
+    fast: bool,
+    predict: bool,
+    calls: usize,
+    digest: &mut u64,
+) -> i64
+    uses time
+{
+    let mut starts = [0usize, 8, 16];
+    let mut roots = [0usize; 8];
+    let mut init = [0i128; 8];
+    let mut state = [0i128; 8];
+    let mut work = [0i128; 24];
+    let mut sum = 0u64;
+    let mut i: usize = 0;
+    let begin = os_steady_ms();
+    while i < calls
+        invariant i <= calls
+        decreases calls - i
+    {
+        let offset = i % 3;
+        starts[0] = offset * 8;
+        starts[1] = ((offset + 1) % 3) * 8;
+        starts[2] = ((offset + 2) % 3) * 8;
+        if predict {
+            let r = sparse::estimate(
+                &code,
+                &pool,
+                &starts,
+                &seeds,
+                &log,
+                query,
+                &mut roots,
+                &mut init,
+                &mut state,
+                &mut work,
+            );
+            if !r.known || r.value != query.value || r.witness != 0 {
+                return -1;
+            }
+            sum = sum *% 37u64 +% (r.value as% u64);
+        } else {
+            let r = sparse::learn(
+                &code,
+                &pool,
+                &starts,
+                &seeds,
+                &log,
+                fast,
+                &mut roots,
+                &mut init,
+                &mut state,
+                &mut work,
+            );
+            if r.status != 2 || r.first >= 3 || starts[r.first] != 8 {
+                return -1;
+            }
+            let mut j: usize = 0;
+            while j < 8
+                invariant j <= 8
+                decreases 8 - j
+            {
+                if j == 0 && roots[j] != 10 {
+                    return -1;
+                }
+                sum = sum *% 37u64 +% (roots[j] as u64);
+                j = j + 1;
+            }
+            sum = sum *% 37u64 +% (r.first as u64);
+        }
+        i = i + 1;
+    }
+    let end = os_steady_ms();
+    digest = sum;
+    if begin < 0 || end <= begin {
+        return -1;
+    }
+    end - begin
+}
+
+fn scenario(width: usize, predict: bool, forward: bool, calls: usize) -> bool
+    uses io, time
+    requires 1 <= width <= 7
+{
+    let code = [
+        op(0, 0, 0),
+        op(0, 1, 0),
+        op(3, 0, 1),
+        constant(0),
+        op(5, 3, 2),
+        constant(-2),
+        constant(3),
+        Op { tag: 7, a: 4, b: 5, c: 6, literal: 0 },
+        op(3, 7, 2),
+        op(4, 2, 2),
+        op(2, 0, 9),
+        op(3, 10, 8),
+        op(0, 2, 0),
+        op(2, 12, 10),
+        op(0, 3, 0),
+        op(2, 14, 10),
+        op(0, 4, 0),
+        op(2, 16, 10),
+        op(0, 5, 0),
+        op(2, 18, 10),
+        op(0, 6, 0),
+        op(2, 20, 10),
+        op(0, 7, 0),
+        op(2, 22, 10),
+    ];
+    let seeds = [4i128, 1, 100, 100, 100, 100, 100, 100, -2, -1, 101, 101, 101, 101, 101, 101];
+    // The last channel could hold, accumulate x', or copy x'.
+    let pool = [
+        10usize,
+        11,
+        13,
+        15,
+        17,
+        19,
+        21,
+        22,
+        10,
+        11,
+        13,
+        15,
+        17,
+        19,
+        21,
+        23,
+        10,
+        11,
+        13,
+        15,
+        17,
+        19,
+        21,
+        10,
+    ];
+    let starts = [0usize, 8, 16];
+    let label = teacher(0, 6, 7);
+    let query = teacher(8, 11, 0);
+    let mut grouped = [label; 15];
+    let mut baseline = [label; 15];
+    let mut i: usize = 0;
+    while i < width
+        invariant i <= width
+        decreases width - i
+    {
+        let a = teacher(0, if forward { 2 * (i + 1) } else { 8 }, i);
+        let b = teacher(8, if forward { 3 * (i + 1) } else { 18 }, i);
+        grouped[i] = a;
+        grouped[width + i] = b;
+        if predict {
+            baseline[2 * i] = a;
+            baseline[2 * i + 1] = b;
+        } else {
+            baseline[i] = a;
+            baseline[width + i] = b;
+        }
+        i = i + 1;
+    }
+    let split = 2 * width;
+    let end = if predict { split } else { split + 1 };
+    let mut roots = [0usize; 8];
+    let mut init = [0i128; 8];
+    let mut state = [0i128; 8];
+    let mut work = [0i128; 24];
+    let tied = sparse::learn(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &grouped[0..split],
+        true,
+        &mut roots,
+        &mut init,
+        &mut state,
+        &mut work,
+    );
+    if tied.status != 3 {
+        return false;
+    }
+    let uncertain = sparse::estimate(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &grouped[0..split],
+        label,
+        &mut roots,
+        &mut init,
+        &mut state,
+        &mut work,
+    );
+    if uncertain.known {
+        return false;
+    }
+    let full = sparse::learn(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &grouped[0..split + 1],
+        true,
+        &mut roots,
+        &mut init,
+        &mut state,
+        &mut work,
+    );
+    if full.status != 2 || full.first != 1 {
+        return false;
+    }
+    let mut j: usize = 0;
+    while j < 8
+        invariant j <= 8
+        decreases 8 - j
+    {
+        if roots[j] != pool[8 + j] {
+            return false;
+        }
+        j = j + 1;
+    }
+    let exact = dag::certified(
+        &code,
+        &pool[8..16],
+        &roots,
+        &seeds[8..16],
+        11,
+        &mut state,
+        &mut work,
+    );
+    if !exact {
+        return false;
+    }
+    j = 0;
+    while j < 8
+        invariant j <= 8
+        decreases 8 - j
+    {
+        let target = teacher(8, 11, j);
+        if state[j] != target.value {
+            return false;
+        }
+        j = j + 1;
+    }
+    let mut pair: usize = 0;
+    while pair < 16
+        invariant pair <= 16
+        decreases 16 - pair
+    {
+        let first = pair % 2 == 1;
+        let mut a = 0u64;
+        let mut b = 0u64;
+        let mut x = 0i64;
+        let mut y = 0i64;
+        if first {
+            y = batch(&code, &pool, &seeds, &grouped[0..end], query, true, predict, calls, &mut b);
+            x = batch(
+                &code,
+                &pool,
+                &seeds,
+                &baseline[0..end],
+                query,
+                false,
+                predict,
+                calls,
+                &mut a,
+            );
+        } else {
+            x = batch(
+                &code,
+                &pool,
+                &seeds,
+                &baseline[0..end],
+                query,
+                false,
+                predict,
+                calls,
+                &mut a,
+            );
+            y = batch(&code, &pool, &seeds, &grouped[0..end], query, true, predict, calls, &mut b);
+        }
+        if x <= 0 || y <= 0 || a != b {
+            return false;
+        }
+        if predict {
+            if forward {
+                print_str("estimate_forward ");
+            } else {
+                print_str("estimate ");
+            }
+        } else {
+            if forward {
+                print_str("learn_forward ");
+            } else {
+                print_str("learn ");
+            }
+        }
+        print_uint(width as u64);
+        print_str(" ");
+        print_uint(calls as u64);
+        print_str(" ");
+        print_uint(pair as u64);
+        if first {
+            print_str(" shared ");
+        } else {
+            print_str(" baseline ");
+        }
+        print_int(x);
+        print_str(" ");
+        print_int(y);
+        print_str(" ");
+        print_uint(a);
+        println();
+        pair = pair + 1;
+    }
+    true
+}
+
+fn main() -> u8
+    uses io, time
+{
+    print_str("operation observed_channels calls pair first baseline_ms shared_ms checksum");
+    println();
+    if !scenario(1, false, false, 3072) {
+        return 1;
+    }
+    if !scenario(5, false, false, 2048) {
+        return 2;
+    }
+    if !scenario(7, true, false, 2048) {
+        return 3;
+    }
+    if !scenario(7, false, true, 2048) {
+        return 4;
+    }
+    if !scenario(7, true, true, 2048) {
+        return 5;
+    }
+    0
+}
+
+// Exercise both signs of the feedback without a clock. The same
+// two candidates agree about x for one tick. A later observation
+// of x alone disambiguates the sign rule, leaving y unobserved.
+fn hidden_gap(base: usize) -> bool {
+    let code = [
+        op(0, 0, 0),
+        op(0, 1, 0),
+        op(3, 0, 1),
+        constant(0),
+        op(5, 3, 2),
+        constant(-2),
+        constant(3),
+        Op { tag: 7, a: 4, b: 5, c: 6, literal: 0 },
+        op(3, 7, 2),
+        op(4, 2, 2),
+        op(2, 0, 9),
+        op(3, 10, 8),
+    ];
+    let pool = [10usize, 1, 10, 11];
+    let starts = [0usize, 2];
+    let seeds = [4i128, 1, -2, -1];
+    let log = [teacher(base, 1, 0), teacher(base, 3, 0)];
+    let mut roots = [0usize; 2];
+    let mut init = [0i128; 2];
+    let mut state = [0i128; 2];
+    let mut work = [0i128; 12];
+    let early = sparse::learn(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &log[0..1],
+        true,
+        &mut roots,
+        &mut init,
+        &mut state,
+        &mut work,
+    );
+    let later = sparse::learn(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &log,
+        true,
+        &mut roots,
+        &mut init,
+        &mut state,
+        &mut work,
+    );
+    let q = teacher(base, 2, 1);
+    let blank = Observation { seed: base, tick: 2, channel: 1, value: 0 };
+    let r = sparse::estimate(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &log,
+        blank,
+        &mut roots,
+        &mut init,
+        &mut state,
+        &mut work,
+    );
+    early.status == 3 && later.status == 2 && later.first == 1 && r.known && r.value == q.value
+}
+example hidden_gap(0) admits true;
+example hidden_gap(2) admits true;

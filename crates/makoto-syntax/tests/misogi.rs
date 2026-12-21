@@ -20,6 +20,17 @@ fn assert_formats(input: &str, expected: &str) {
 }
 
 #[test]
+fn grouped_imports_preserve_order_braces_and_comments() {
+    assert_formats("use calico :: { m,e,o,w, };", "use calico::{m, e, o, w};\n");
+    assert_formats("use std :: cmp :: {max ,min,};", "use std::cmp::{max, min};\n");
+    assert_formats("use std::{task,};", "use std::{task};\n");
+    assert_formats(
+        "use calico::{ m, // first\n e,o,w, };",
+        "use calico::{\n    m, // first\n    e,\n    o,\n    w,\n};\n",
+    );
+}
+
+#[test]
 fn unroll_formats_on_the_loop() {
     assert_formats(
         "fn f(){#[unroll]while true{}}",

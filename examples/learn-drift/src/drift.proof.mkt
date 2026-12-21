@@ -1,0 +1,336 @@
+lemma scale(p: int, q: int, v: int)
+    requires p > 0 && q >= 0 && p * q <= usize::MAX
+    requires (i64::MIN as int) * p <= v && v <= (i64::MAX as int) * p
+    ensures i128::MIN <= q * v && q * v <= i128::MAX
+{
+    assert q * ((i64::MIN as int) * p) <= q * v;
+    assert q * v <= q * ((i64::MAX as int) * p);
+    assert q * ((i64::MIN as int) * p) == (i64::MIN as int) * (p * q);
+    assert q * ((i64::MAX as int) * p) == (i64::MAX as int) * (p * q);
+    assert p * q >= 0;
+    bound(p * q);
+}
+lemma bound(n: int)
+    requires 0 <= n && n <= usize::MAX
+    ensures i128::MIN <= (i64::MIN as int) * n && (i64::MAX as int) * n <= i128::MAX
+{}
+
+lemma advance(t: Seq<Pair>, cols: int, d: Seq<i64>, w: int, start: int, c: int, n: int, k: int)
+    requires n > 0 && orbits::teacher(t, cols, start, n - 1) == k
+    ensures carry(t, cols, d, w, start, c, n)
+        == carry(t, cols, d, w, start, c, n - 1) + increment(d, w, k, c)
+{}
+
+lemma same_increment(d: Seq<i64>, delta: Seq<i64>, w: int, k: int, c: int)
+    requires d.len() == delta.len()
+    requires forall |j in 0..d.len()| d[j] == delta[j]
+    ensures increment(d, w, k, c) == increment(delta, w, k, c)
+{
+    let p = k * w + c;
+    if p >= 0 && p < d.len() {
+        assert d[p] == delta[p];
+    }
+}
+
+// Row agreement implies equal trajectories on every component,
+// including states outside the prepared path.
+pub lemma everywhere(
+    t: Seq<Pair>,
+    cols: int,
+    d: Seq<i64>,
+    w: int,
+    m: Seq<usize>,
+    delta: Seq<i64>,
+    start: int,
+    c: int,
+    n: int,
+    seed: int,
+)
+    requires orbits::shape(t.len(), cols) && t.len() == m.len()
+    requires forall |j in 0..m.len()| orbits::mapped(t, cols, m, j)
+    requires d.len() == delta.len() && d.len() == m.len() * w
+    requires forall |j in 0..d.len()| d[j] == delta[j]
+    requires 0 <= c && c < w && 0 <= start && start < m.len() && n >= 0
+    ensures orbits::teacher(t, cols, start, n) == orbits::simulated(m, start, n)
+    ensures seed + carry(t, cols, d, w, start, c, n) == seed + total(m, delta, w, start, c, n)
+    decreases n
+{
+    orbits::everywhere(t, cols, m, start, n);
+    if n > 0 {
+        everywhere(t, cols, d, w, m, delta, start, c, n - 1, seed);
+        let k = orbits::simulated(m, start, n - 1);
+        same_increment(d, delta, w, k, c);
+        advance(t, cols, d, w, start, c, n, k);
+    }
+}
+
+// Revisiting the control state suffices. Carries can differ, and
+// that difference is preserved by every subsequent update.
+lemma shift(
+    t: Seq<Pair>,
+    cols: int,
+    d: Seq<i64>,
+    w: int,
+    start: int,
+    c: int,
+    a: int,
+    b: int,
+    n: int,
+)
+    requires a >= 0 && b >= 0 && n >= 0
+    requires orbits::teacher(t, cols, start, a) == orbits::teacher(t, cols, start, b)
+    ensures orbits::teacher(t, cols, start, a + n) == orbits::teacher(t, cols, start, b + n)
+    ensures carry(t, cols, d, w, start, c, b + n) - carry(t, cols, d, w, start, c, a + n)
+        == carry(t, cols, d, w, start, c, b) - carry(t, cols, d, w, start, c, a)
+    decreases n
+{
+    if n > 0 {
+        shift(t, cols, d, w, start, c, a, b, n - 1);
+        let k = orbits::teacher(t, cols, start, a + (n - 1));
+        control(t, cols, start, a + n, k);
+        control(t, cols, start, b + n, k);
+        advance(t, cols, d, w, start, c, a + n, k);
+        advance(t, cols, d, w, start, c, b + n, k);
+    }
+}
+
+lemma control(t: Seq<Pair>, cols: int, start: int, n: int, k: int)
+    requires n > 0 && orbits::teacher(t, cols, start, n - 1) == k
+    ensures orbits::teacher(t, cols, start, n) == orbits::step(t, cols, k)
+{}
+
+lemma periods(
+    t: Seq<Pair>,
+    cols: int,
+    d: Seq<i64>,
+    w: int,
+    start: int,
+    c: int,
+    a: int,
+    p: int,
+    q: int,
+    r: int,
+    h: int,
+)
+    requires a >= 0 && p > 0 && q >= 0 && r >= 0
+    requires orbits::teacher(t, cols, start, a) == orbits::teacher(t, cols, start, a + p)
+    requires h == carry(t, cols, d, w, start, c, a + p) - carry(t, cols, d, w, start, c, a)
+    ensures carry(t, cols, d, w, start, c, a + q * p + r)
+        == carry(t, cols, d, w, start, c, a + r) + q * h
+    decreases q
+{
+    if q > 0 {
+        periods(t, cols, d, w, start, c, a, p, q - 1, r, h);
+        product(q - 1, p, h);
+        shift(t, cols, d, w, start, c, a, a + p, (q - 1) * p + r);
+        assert a + q * p + r == a + p + ((q - 1) * p + r);
+    }
+}
+
+lemma product(q: int, p: int, h: int)
+    requires q >= 0 && p > 0
+    ensures q * p >= 0 && (q + 1) * p == q * p + p
+    ensures (q + 1) * h == q * h + h
+{}
+
+lemma divide(n: int, p: int)
+    requires n >= 0 && p > 0
+    ensures n / p >= 0 && 0 <= n % p && n % p < p && (n / p) * p + n % p == n
+{}
+
+lemma reduce(
+    t: Seq<Pair>,
+    cols: int,
+    d: Seq<i64>,
+    w: int,
+    start: int,
+    c: int,
+    a: int,
+    p: int,
+    n: int,
+    h: int,
+)
+    requires a >= 0 && p > 0 && n >= a
+    requires orbits::teacher(t, cols, start, a) == orbits::teacher(t, cols, start, a + p)
+    requires h == carry(t, cols, d, w, start, c, a + p) - carry(t, cols, d, w, start, c, a)
+    ensures carry(t, cols, d, w, start, c, n)
+        == carry(t, cols, d, w, start, c, a + (n - a) % p) + ((n - a) / p) * h
+{
+    divide(n - a, p);
+    periods(t, cols, d, w, start, c, a, p, (n - a) / p, (n - a) % p, h);
+}
+
+lemma packed(i: int, c: int, w: int, rows: int)
+    requires 0 <= i && i < rows && 0 <= c && c < w
+    ensures 0 <= i * w + c && i * w + c < rows * w
+    ensures (i * w + c) / w == i && (i * w + c) % w == c
+    ensures i > 0 ==> i * w + c >= w && i * w + c - w == (i - 1) * w + c
+{
+    bounds(i, w, rows);
+    if i > 0 {
+        bounds(i - 1, w, i);
+        assert i * w + c - w == (i - 1) * w + c;
+    }
+    unpack(i, c, w, i * w + c);
+}
+
+lemma unpack(i: int, c: int, w: int, j: int)
+    requires 0 <= i && 0 <= c && c < w && j == i * w + c
+    ensures j / w == i && j % w == c
+{
+    bounds(i, w, i + 1);
+    assert j >= 0;
+    divide(j, w);
+    unique(i, c, j / w, j % w, w);
+}
+
+lemma read(path: Seq<usize>, d: Seq<i64>, w: int, b: Seq<i128>, i: int, c: int, rows: int)
+    requires 0 <= i && i < rows && 0 <= c && c < w && i <= path.len()
+    requires rows * w <= b.len()
+    requires forall |j in 0..rows * w| prefix_cell(path, d, w, b, j)
+    ensures i == 0 ==> cell(b, w, i, c) == 0
+    ensures i > 0
+        ==> cell(b, w, i, c) == cell(b, w, i - 1, c) + increment(d, w, path[i - 1] as int, c)
+{
+    packed(i, c, w, rows);
+    let k = i * w + c;
+    assert prefix_cell(path, d, w, b, k);
+    if i > 0 {
+        packed(i - 1, c, w, rows);
+    }
+}
+
+lemma prefix(
+    t: Seq<Pair>,
+    cols: int,
+    d: Seq<i64>,
+    w: int,
+    m: Seq<usize>,
+    start: int,
+    path: Seq<usize>,
+    o: Orbit,
+    b: Seq<i128>,
+    c: int,
+    i: int,
+)
+    requires orbits::shape(t.len(), cols) && t.len() == m.len()
+    requires orbits::closed(m, start, path, o)
+    requires forall |k in 0..m.len()| orbits::mapped(t, cols, m, k)
+    requires forall |j in 1..o.size| orbits::hop(m, path, j - 1, j)
+    requires (o.size + 1) * w <= b.len()
+    requires forall |j in 0..(o.size + 1) * w| prefix_cell(path, d, w, b, j)
+    requires 0 <= c && c < w && 0 <= i && i <= o.size
+    ensures cell(b, w, i, c) == carry(t, cols, d, w, start, c, i)
+    decreases i
+{
+    read(path, d, w, b, i, c, o.size + 1);
+    if i > 0 {
+        prefix(t, cols, d, w, m, start, path, o, b, c, i - 1);
+        orbits::exact(t, cols, m, start, path, o, i - 1);
+        assert orbits::at(path, o, i - 1) == path[i - 1];
+        advance(t, cols, d, w, start, c, i, path[i - 1] as int);
+    }
+}
+
+lemma wrap(o: Orbit, n: int)
+    requires o.entry < o.size && n >= o.size
+    ensures 0 <= orbits::position(o, n) && orbits::position(o, n) < o.size
+    ensures orbits::position(o, o.size as int) == o.entry
+{
+    divide(n - o.entry, o.size - o.entry);
+    unpack(1, 0, o.size - o.entry, o.size - o.entry);
+}
+
+/// Valid certificates apply to every mathematical seed and step count.
+/// The same control orbit serves all coordinates, even with nonzero drift.
+pub lemma exact(
+    t: Seq<Pair>,
+    cols: int,
+    d: Seq<i64>,
+    w: int,
+    m: Seq<usize>,
+    start: int,
+    path: Seq<usize>,
+    o: Orbit,
+    b: Seq<i128>,
+    c: int,
+    n: int,
+    seed: int,
+)
+    requires orbits::shape(t.len(), cols) && t.len() == m.len()
+    requires orbits::closed(m, start, path, o)
+    requires forall |k in 0..m.len()| orbits::mapped(t, cols, m, k)
+    requires forall |j in 1..o.size| orbits::hop(m, path, j - 1, j)
+    requires (o.size + 1) * w <= b.len()
+    requires forall |j in 0..(o.size + 1) * w| prefix_cell(path, d, w, b, j)
+    requires 0 <= c && c < w && n >= 0
+    ensures orbits::at(path, o, n) == orbits::teacher(t, cols, start, n)
+    ensures seed + jump(b, w, o, n, c) == seed + carry(t, cols, d, w, start, c, n)
+{
+    orbits::exact(t, cols, m, start, path, o, n);
+    if n >= o.size {
+        wrap(o, n);
+        prefix(t, cols, d, w, m, start, path, o, b, c, o.entry as int);
+        prefix(t, cols, d, w, m, start, path, o, b, c, o.size as int);
+        orbits::exact(t, cols, m, start, path, o, o.entry as int);
+        orbits::exact(t, cols, m, start, path, o, o.size as int);
+        assert orbits::at(path, o, o.size as int) == orbits::at(path, o, o.entry as int);
+        reduce(t, cols, d, w, start, c, o.entry as int, o.size - o.entry, n, gain(b, w, o, c));
+    }
+    prefix(t, cols, d, w, m, start, path, o, b, c, orbits::position(o, n));
+}
+
+lemma bounds(i: int, w: int, rows: int)
+    requires 0 <= i && i < rows && w > 0
+    ensures i * w >= 0 && i * w + w <= rows * w
+{}
+
+lemma unique(a: int, x: int, b: int, y: int, w: int)
+    requires a >= 0 && b >= 0 && 0 <= x && x < w && 0 <= y && y < w
+    requires a * w + x == b * w + y
+    ensures a == b && x == y
+{
+    if a < b {
+        bounds(a, w, b);
+    }
+    if b < a {
+        bounds(b, w, a);
+    }
+}
+
+lemma combine(
+    b: Seq<i128>,
+    w: int,
+    o: Orbit,
+    n: int,
+    c: int,
+    seed: int,
+    start: int,
+    h: int,
+    q: int,
+    x: int,
+)
+    requires o.entry < o.size && n >= o.size
+    requires start == seed + cell(b, w, orbits::position(o, n), c)
+    requires h == gain(b, w, o, c)
+    requires q == (n - o.entry) / (o.size - o.entry)
+    requires x == h * q
+    ensures start + x == seed + jump(b, w, o, n, c)
+{
+    assert h * q == q * h;
+}
+
+lemma simulate(m: Seq<usize>, delta: Seq<i64>, w: int, start: int, c: int, n: int, k: int)
+    requires n > 0 && 0 <= k && k < m.len() && k == orbits::simulated(m, start, n - 1)
+    ensures orbits::simulated(m, start, n) == m[k]
+    ensures total(m, delta, w, start, c, n)
+        == total(m, delta, w, start, c, n - 1) + increment(delta, w, k, c)
+{}
+
+lemma widen(i: int, x: int, d: int)
+    requires 0 <= i && i < usize::MAX
+    requires (i64::MIN as int) * (i + 1) <= x && x <= (i64::MAX as int) * (i + 1)
+    requires i64::MIN <= d && d <= i64::MAX
+    ensures i128::MIN <= x + d && x + d <= i128::MAX
+    ensures (i64::MIN as int) * (i + 2) <= x + d && x + d <= (i64::MAX as int) * (i + 2)
+{}

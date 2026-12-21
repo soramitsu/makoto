@@ -1,0 +1,105 @@
+fn tick(c: &[i128], work: &mut [i128], width: usize, t: usize, last: usize) -> bool
+    requires t < last && 1 <= width && width <= c.len() && width <= work.len()
+    requires forall |j in width..c.len()| j > last || c[j] == 0
+    requires forall |j in 0..width| j + t <= last ==> work[j] == basis::value(c,j,t as int)
+    ensures result ==> forall |j in 0..width| j + t + 1 <= last ==> work[j] == basis::value(c,j,t+1)
+{
+    let mut j = 0usize;
+    while j < width && j < last - t
+        invariant t < last && j <= width && j <= last - t
+        invariant 1 <= width && width <= c.len() && width <= work.len()
+        invariant forall |k in width..c.len()| k > last || c[k] == 0
+        invariant forall |k in 0..j| work[k] == basis::value(c,k,t+1)
+        invariant forall |k in j..width| k + t <= last ==> work[k] == basis::value(c,k,t as int)
+        decreases width - j
+    {
+        let mut y = 0i128;
+        if j + 1 < width {
+            y = work[j+1];
+        } else {
+            proof { absent(c@,width as int,last as int,j+1,t as int); }
+        }
+        proof {
+            assert y == basis::value(c,j+1,t as int);
+            assert work[j] == basis::value(c,j as int,t as int);
+        }
+        let v = match basis::add(work[j],y) {
+            Some(v) => v,
+            None => { return false; },
+        };
+        proof { assert v == basis::value(c,j as int,t+1); }
+        work[j] = v;
+        j = j + 1;
+    }
+    true
+}
+
+fn rolling(c: &[i128], width: usize, first: usize, last: usize,
+           out: &mut [i128], work: &mut [i128]) -> bool
+    requires first <= last && first + out.len() == last + 1
+    requires 1 <= width && width <= c.len() && width <= work.len()
+    requires forall |j in width..c.len()| j > last || c[j] == 0
+    ensures result ==> (forall |j in 0..out.len()| out[j] == basis::value(c,0,first+j))
+{
+    let mut k = 0usize;
+    while k < width
+        invariant k <= width && width <= c.len() && width <= work.len()
+        invariant forall |j in 0..k| work[j] == basis::value(c,j,0)
+        decreases width - k
+    {
+        work[k] = c[k];
+        k = k + 1;
+    }
+    let mut t = 0usize;
+    while t < last
+        invariant t <= last && first <= last && first + out.len() == last + 1
+        invariant 1 <= width && width <= c.len() && width <= work.len()
+        invariant forall |j in width..c.len()| j > last || c[j] == 0
+        invariant forall |j in 0..width| j + t <= last ==> work[j] == basis::value(c,j,t as int)
+        invariant forall |j in 0..out.len()| first + j < t ==> out[j] == basis::value(c,0,first+j)
+        decreases last - t
+    {
+        if t >= first {
+            proof { assert work[0] == basis::value(c,0,t as int); }
+            out[t-first] = work[0];
+        }
+        let ok = tick(&c,&mut work,width,t,last);
+        if !ok { return false; }
+        t = t + 1;
+    }
+    proof { assert work[0] == basis::value(c,0,last as int); }
+    out[last-first] = work[0];
+    true
+}
+
+pub fn fill(c: &[i128], first: usize, out: &mut [i128], work: &mut [i128]) -> bool {
+    if c.len() == 0 { return false; }
+    if out.len() == 0 { return true; }
+    let extra = out.len() - 1;
+    if first > usize::MAX - extra { return false; }
+    let last = first + extra;
+    let mut width = if last < c.len() { last + 1 } else { c.len() };
+    while width > 1 && c[width-1] == 0
+        invariant 1 <= width && width <= c.len()
+        invariant forall |j in width..c.len()| j > last || c[j] == 0
+        decreases width
+    {
+        width = width - 1;
+    }
+    if width == 1 {
+        let mut i = 0usize;
+        while i < out.len()
+            invariant i <= out.len() && first + out.len() == last + 1
+            invariant c.len() > 0 && (forall |k in 1..c.len()| k > last || c[k] == 0)
+            invariant forall |j in 0..i| out[j] == basis::value(c,0,first+j)
+            decreases out.len() - i
+        {
+            proof { constant(c@,last as int,first+i); }
+            out[i] = c[0];
+            i = i + 1;
+        }
+        return true;
+    }
+    if work.len() < width { return false; }
+    rolling(&c,width,first,last,&mut out,&mut work)
+}

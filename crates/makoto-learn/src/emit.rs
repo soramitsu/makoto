@@ -70,6 +70,55 @@ impl Sum {
         }
         Some(())
     }
+    fn radial(
+        cut: &crate::radial::Cut,
+        features: &[String],
+        inputs: &[Bounds],
+        prefix: &str,
+        statements: &mut String,
+    ) -> Option<Self> {
+        if !cut.valid() || inputs.len() != 2 {
+            return None;
+        }
+        let mut powers = Vec::new();
+        let mut upper = 0i64;
+        let mut cost = 1;
+        for (i, name) in ["x", "y"].iter().enumerate() {
+            let c = cut.center[i];
+            let max = inputs[i]
+                .min
+                .checked_sub(c)?
+                .checked_abs()?
+                .max(inputs[i].max.checked_sub(c)?.checked_abs()?);
+            upper = upper.checked_add(max.checked_pow(cut.degree)?)?;
+            let d = format!("{prefix}{name}");
+            let sq = format!("{d}2");
+            writeln!(statements, "let {d} = ({}) - ({c}i64);", features[i]).ok()?;
+            writeln!(statements, "let {sq} = {d} * {d};").ok()?;
+            powers.push(match cut.degree {
+                2 => sq,
+                4 => format!("({sq} * {sq})"),
+                6 => format!("({sq} * {sq} * {sq})"),
+                _ => return None,
+            });
+            cost += 1 + cut.degree as usize / 2;
+        }
+        writeln!(statements, "let {prefix}q = {} + {};", powers[0], powers[1]).ok()?;
+        let mut text = format!("{}i64", cut.values.last()?);
+        for (threshold, y) in cut.thresholds.iter().zip(&cut.values).rev() {
+            text = format!("if {prefix}q <= {threshold}i64 {{ {y}i64 }} else {{ {text} }}");
+            cost += 3;
+        }
+        Some(Self {
+            text,
+            range: Bounds {
+                min: *cut.values.iter().min()?,
+                max: *cut.values.iter().max()?,
+            },
+            cost,
+        })
+    }
+
     fn conic(
         cut: &crate::conic::Cut,
         features: &[String],
@@ -386,6 +435,7 @@ impl Model {
             },
             Self::Tree(t) => Sum::tree(t, features)?,
             Self::Conic(cut) => Sum::conic(cut, features, inputs, prefix, &mut statements)?,
+            Self::Radial(cut) => Sum::radial(cut, features, inputs, prefix, &mut statements)?,
             Self::Geometry { coordinates, tree } => {
                 let mut names = Vec::with_capacity(coordinates.len());
                 let mut cost = 0;

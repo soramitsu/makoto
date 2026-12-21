@@ -1,0 +1,442 @@
+use wander::Sample;
+use wander::Visit;
+use wander::Band;
+use refute::Cell;
+
+fn fixed(v: i64) -> Band {
+    Band { lo: v, hi: v }
+}
+
+fn blank() -> Visit {
+    Visit { state: 0, delay: 0, saved: fixed(0) }
+}
+
+fn empty() -> Cell {
+    Cell { n: 0, entry: 0, row: 0, prev: 0, state: 0, delay: 0, right: 0, clash: 0 }
+}
+
+// Enumerate actual successor maps, output maps and independent delays.
+// Any initial state can be renamed to zero. Four readings are bands
+// drawn from [0,0], [1,1], [0,1]. Every used output can be binary.
+fn accepts(log: &[Sample], n: usize, table: usize, labels: usize, mask: usize) -> bool
+    requires 1 <= n && n <= 3 && log.len() == 4
+{
+    let mut next = [0usize; 3];
+    let mut emit = [0i64; 3];
+    let mut rules = table;
+    let mut bits = labels;
+    let mut i = 0usize;
+    while i < n
+        invariant i <= n
+        decreases n - i
+    {
+        next[i] = rules % n;
+        emit[i] = if bits % 2 == 0 { 0i64 } else { 1i64 };
+        rules = rules / n;
+        bits = bits / 2;
+        i = i + 1;
+    }
+    let mut steps = mask;
+    let mut s = 0usize;
+    i = 0;
+    while i < 4
+        invariant i <= 4
+        decreases 4 - i
+    {
+        if i > 0 {
+            let delay = if steps % 2 == 0 { 1usize } else { 2usize };
+            steps = steps / 2;
+            if delay < log[i].first || delay > log[i].last || s >= n {
+                return false;
+            }
+            s = next[s];
+            if delay == 2 {
+                if s >= n {
+                    return false;
+                }
+                s = next[s];
+            }
+        }
+        if s >= n || emit[s] < log[i].value.lo || emit[s] > log[i].value.hi {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn minimum(log: &[Sample]) -> usize
+    requires log.len() == 4
+{
+    let mut n = 1usize;
+    while n <= 3
+        invariant 1 <= n && n <= 4
+        decreases 4 - n
+    {
+        let tables = if n == 1 { 1usize } else if n == 2 { 4usize } else { 27usize };
+        let labels = if n == 1 { 2usize } else if n == 2 { 4usize } else { 8usize };
+        let mut x = 0usize;
+        while x < tables
+            invariant x <= tables
+            decreases tables - x
+        {
+            let mut y = 0usize;
+            while y < labels
+                invariant y <= labels
+                decreases labels - y
+            {
+                let mut z = 0usize;
+                while z < 8
+                    invariant z <= 8
+                    decreases 8 - z
+                {
+                    if accepts(&log, n, x, y, z) {
+                        return n;
+                    }
+                    z = z + 1;
+                }
+                y = y + 1;
+            }
+            x = x + 1;
+        }
+        n = n + 1;
+    }
+    0
+}
+
+fn check(log: &[Sample], cap: usize, d: usize, fast: bool, z: &mut [Cell]) -> bool
+    requires log.len() == 4 && 1 <= cap && cap <= 3
+{
+    let mut path = [blank(); 4];
+    let mut sensor = [fixed(0); 3];
+    let mut work = [0usize; 4];
+    let m = refute::learn(&log, &mut path, &mut sensor[0..cap], &mut work, &mut z, fast);
+    // Among these bands, either every sample shares a bit, or
+    // both singletons occur and the maximum disjoint packing is two.
+    let low = if fast && d != 1 { 2usize } else { 1usize };
+    let high = if d == 0 || d > cap { cap } else { d - 1 };
+    if !refute::replay(&log, &z, m.tried, low, high) {
+        return false;
+    }
+    if d == 0 || d > cap {
+        return m.status == 1;
+    }
+    m.status == 2 && m.states == d && wander::check(&log, &path, &sensor[0..cap], m)
+}
+
+// Decode ternary digits, with the three gap choices [1,1], [2,2], [1,2].
+fn agrees(code: usize, z: &mut [Cell]) -> bool {
+    let mut log = [Sample { first: 0, last: 0, value: fixed(0) }; 4];
+    let mut v = code;
+    let mut i = 0usize;
+    while i < 4
+        invariant i <= 4
+        decreases 4 - i
+    {
+        let x = v % 3;
+        v = v / 3;
+        let b = if x == 0 { fixed(0) } else if x == 1 { fixed(1) } else { Band { lo: 0, hi: 1 } };
+        if i == 0 {
+            log[i] = Sample { first: 0, last: 0, value: b };
+        } else {
+            let g = v % 3;
+            v = v / 3;
+            log[i] = Sample {
+                first: if g == 1 { 2usize } else { 1usize },
+                last: if g == 0 { 1usize } else { 2usize },
+                value: b,
+            };
+        }
+        i = i + 1;
+    }
+    let d = minimum(&log);
+    // Hand-check the oracle on 0000, 0100, 0001 and 0101 at unit gaps.
+    if (code == 0 && d != 1)
+        || (code == 3 && d != 3)
+        || (code == 243 && d != 0)
+        || (code == 246 && d != 2) {
+        return false;
+    }
+    let mut cap = 1usize;
+    while cap <= 3
+        invariant 1 <= cap && cap <= 4
+        decreases 4 - cap
+    {
+        let a = check(&log, cap, d, false, &mut z);
+        let b = check(&log, cap, d, true, &mut z);
+        if !a || !b {
+            return false;
+        }
+        cap = cap + 1;
+    }
+    true
+}
+
+fn exhaustive() -> bool {
+    let mut z = [empty(); 1024];
+    let mut code = 0usize;
+    while code < 2187
+        invariant code <= 2187
+        decreases 2187 - code
+    {
+        let ok = agrees(code, &mut z);
+        if !ok {
+            return false;
+        }
+        code = code + 1;
+    }
+    true
+}
+
+fn small() -> bool {
+    let mut z = [empty(); 1024];
+    let ok = agrees(3, &mut z);
+    ok
+}
+example small() admits true;
+// Fixed unit gaps force the first d distinct states on all workloads.
+// Only the final gap of a linked log can vary.
+fn prepare(log: &mut [Sample], kind: usize)
+    requires 4 <= log.len() && log.len() <= 24
+{
+    let n = log.len();
+    let mut i = 0usize;
+    while i < n
+        invariant log.len() == n && i <= n
+        decreases n - i
+    {
+        let mut k = i;
+        if kind == 0 {
+            k = if i % 2 == 0 { i / 2 } else { n - 1 - i / 2 };
+        } else if kind == 1 {
+            k = if i + 1 == n { 0usize } else { n - 2 - i };
+        } else if kind == 2 {
+            k = if i + 1 == n { 1usize } else { 0usize };
+        }
+        if k > 24 {
+            return;
+        }
+        let v = (k as i64) * 4;
+        let label = Band { lo: v - 1, hi: v + 1 };
+        let linked = kind == 1 && i + 1 == n;
+        let first = if i == 0 { 0usize } else if linked { usize::MAX - 1 } else { 1usize };
+        let last = if i == 0 { 0usize } else if linked { usize::MAX } else { 1usize };
+        log[i] = Sample { first: first, last: last, value: label };
+        i = i + 1;
+    }
+}
+
+// Positive answers must replay and cannot exceed the cap. The reference
+// and optimized searches may pick different witnesses.
+fn run(log: &[Sample], cap: usize, d: usize, fast: bool, z: &mut [Cell]) -> usize {
+    let n = log.len();
+    if n > 24 || cap > 24 {
+        return usize::MAX;
+    }
+    let mut path = [blank(); 24];
+    let mut sensor = [fixed(0); 24];
+    let mut work = [0usize; 24];
+    let model = refute::learn(
+        &log,
+        &mut path[0..n],
+        &mut sensor[0..cap],
+        &mut work[0..n],
+        &mut z,
+        fast,
+    );
+    if d == 0 {
+        if model.status != 1 {
+            return usize::MAX;
+        }
+    } else if model.status != 2
+        || model.states != d
+        || !wander::check(&log, &path[0..n], &sensor[0..cap], model) {
+        return usize::MAX;
+    }
+    model.tried
+}
+
+fn controls() -> bool {
+    let mut log = [Sample { first: 0, last: 0, value: fixed(0) }; 5];
+    let mut z = [empty(); 1024];
+    prepare(&mut log, 2);
+    let mut path = [blank(); 5];
+    let mut sensor = [fixed(0); 5];
+    let mut work = [0usize; 5];
+    let short = refute::learn(&log, &mut path, &mut sensor, &mut work, &mut z[0..1], false);
+    if short.status != 3 {
+        return false;
+    }
+    let one = run(&log, 4, 0, true, &mut z);
+    let two = run(&log, 5, 5, false, &mut z);
+    if one == usize::MAX || two == usize::MAX {
+        return false;
+    }
+    prepare(&mut log, 1);
+    let three = run(&log, 4, 4, true, &mut z);
+    if three == usize::MAX {
+        return false;
+    }
+    prepare(&mut log, 0);
+    let four = run(&log, 4, 0, true, &mut z);
+    four != usize::MAX
+}
+
+example controls() admits true;
+
+fn tamper() -> bool {
+    let mut log = [Sample { first: 0, last: 0, value: fixed(0) }; 5];
+    let mut cells = [empty(); 1024];
+    let mut path = [blank(); 5];
+    let mut sensor = [fixed(0); 5];
+    let mut work = [0usize; 5];
+    prepare(&mut log, 2);
+    let fail = refute::learn(&log, &mut path, &mut sensor[0..4], &mut work, &mut cells, false);
+    if fail.status != 1 || fail.tried == 0 || !refute::replay(&log, &cells, fail.tried, 1, 4) {
+        return false;
+    }
+    // Both a corrupt root and an omitted final cell invalidate the rejection.
+    if refute::replay(&log, &cells, fail.tried - 1, 1, 4) {
+        return false;
+    }
+    cells[0] = empty();
+    if refute::replay(&log, &cells, fail.tried, 1, 4) {
+        return false;
+    }
+    prepare(&mut log, 1);
+    log[4] = Sample { first: 1, last: usize::MAX, value: log[4].value };
+    let ok = refute::learn(&log, &mut path, &mut sensor[0..4], &mut work, &mut cells, true);
+    if ok.status != 2 || ok.states != 4 || !wander::check(&log, &path, &sensor[0..4], ok) {
+        return false;
+    }
+    path[4] = blank();
+    if wander::check(&log, &path, &sensor[0..4], ok) {
+        return false;
+    }
+    log[4] = Sample { first: 0, last: usize::MAX, value: fixed(0) };
+    let bad = refute::learn(&log, &mut path, &mut sensor, &mut work, &mut cells, false);
+    bad.status == 0
+}
+
+example tamper() admits true;
+
+fn elapsed(
+    log: &[Sample],
+    cap: usize,
+    d: usize,
+    fast: bool,
+    z: &mut [Cell],
+    count: usize,
+    expected: usize,
+) -> i64
+    uses time
+{
+    let mut i = 0usize;
+    let start = os_steady_ms();
+    while i < count
+        invariant i <= count
+        decreases count - i
+    {
+        let nodes = run(&log, cap, d, fast, &mut z);
+        if nodes != expected {
+            return -1;
+        }
+        i = i + 1;
+    }
+    let end = os_steady_ms();
+    if start < 0 || end <= start {
+        return -1;
+    }
+    end - start
+}
+
+fn measure(kind: usize, n: usize, cap: usize, d: usize, count: usize, optimized: usize) -> bool
+    uses time, io
+    requires 4 <= n && n <= 24
+{
+    let mut log = [Sample { first: 0, last: 0, value: fixed(0) }; 24];
+    let mut z = [empty(); 2048];
+    prepare(&mut log[0..n], kind);
+    let a = run(&log[0..n], cap, d, false, &mut z);
+    let b = run(&log[0..n], cap, d, true, &mut z);
+    // Only cells refuting smaller sizes count. A successful size
+    // can involve more search before its witness is found.
+    let want_a = if kind == 0 { 1360usize } else if kind == 1 { 572usize } else { 792usize };
+    let want_b = if kind == 2 { 780usize } else { 0usize };
+    if a != want_a || b != want_b {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < 12
+        invariant i <= 12
+        decreases 12 - i
+    {
+        let flip = i % 2 == 1;
+        let x = elapsed(
+            &log[0..n],
+            cap,
+            d,
+            flip,
+            &mut z,
+            if flip { optimized } else { count },
+            if flip { b } else { a },
+        );
+        let y = elapsed(
+            &log[0..n],
+            cap,
+            d,
+            !flip,
+            &mut z,
+            if flip { count } else { optimized },
+            if flip { a } else { b },
+        );
+        if x < 0 || y < 0 {
+            return false;
+        }
+        print_uint(kind as u64);
+        print_str(" ");
+        print_uint(n as u64);
+        print_str(" ");
+        print_uint(cap as u64);
+        print_str(" ");
+        print_uint(d as u64);
+        print_str(" ");
+        print_uint(i as u64);
+        print_str(" ");
+        print_uint(a as u64);
+        print_str(" ");
+        print_uint(b as u64);
+        print_str(" ");
+        print_uint(count as u64);
+        print_str(" ");
+        print_uint(optimized as u64);
+        print_str(" ");
+        print_int(if flip { y } else { x });
+        print_str(" ");
+        print_int(if flip { x } else { y });
+        println();
+        i = i + 1;
+    }
+    true
+}
+
+fn main() -> u8
+    uses io, time
+{
+    if !small() || !controls() || !tamper() {
+        return 1;
+    }
+    if !exhaustive() {
+        return 2;
+    }
+    if !measure(0, 16, 15, 0, 512, 16384) {
+        return 3;
+    }
+    if !measure(1, 13, 12, 12, 1024, 4096) {
+        return 4;
+    }
+    if !measure(2, 12, 12, 12, 1024, 1024) {
+        return 5;
+    }
+    0
+}

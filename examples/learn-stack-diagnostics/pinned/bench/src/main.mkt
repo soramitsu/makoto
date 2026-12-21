@@ -1,0 +1,298 @@
+use envelope::Layout;
+use spine::Row;
+use nest::Mark;
+fn main() -> u8
+    uses env, fs, io, alloc, time
+{
+    let mut file = [0u8; 4096];
+    let len = os_arg(1, &mut file);
+    if len <= 0 || len > 4096 {
+        return 2;
+    }
+    let mut buf: Vec<u8> = vec_new();
+    let reserved = vec_try_reserve(&mut buf, 17105393);
+    if !reserved {
+        return 4;
+    }
+    let mut k = 0usize;
+    while k < 17105393
+        invariant k <= 17105393 && capacity(buf) >= 17105393
+        decreases 17105393 - k
+    {
+        if buf.len() >= 17105393 {
+            return 4;
+        }
+        vec_push(&mut buf, 0u8);
+        k = k + 1;
+    }
+    if buf.len() != 17105393 {
+        return 4;
+    }
+    let i = read_file(&mut buf[0..17105393], &file[0..len as usize]);
+    if buf.len() != 17105393 || i != 17105392 {
+        return 3;
+    }
+    measure(&mut buf[0..17105392])
+}
+
+fn read_file(buf: &mut [u8], file: &[u8]) -> usize
+    uses fs
+{
+    let n = buf.len();
+    let h = os_open(&file, file.len(), 0);
+    if h < 0 {
+        return 0;
+    }
+    let mut i = 0usize;
+    let mut done = false;
+    while i < n
+        invariant i <= n && buf.len() == n
+        decreases n - i
+    {
+        let m = os_read(h, &mut buf, i, n - i);
+        if m == 0 {
+            done = true;
+            break;
+        }
+        if m < 0 || m > 17105393 {
+            break;
+        }
+        let count = m as usize;
+        if count > n - i {
+            break;
+        }
+        i = i + count;
+    }
+    let status = os_close(h);
+    if !done || i >= n || status < 0 {
+        return 0;
+    }
+    i
+}
+
+// Perturb only private in-memory copies. Restore even on unexpected acceptance.
+fn altered(data: &mut [u8], p: &mut [Row], a: &mut [Mark], k: usize) -> bool {
+    if k >= data.len() {
+        return false;
+    }
+    let save = data[k];
+    data[k] = save +% 1u8;
+    let accepted = envelope::verify(&data, &mut p, &mut a);
+    data[k] = save;
+    !accepted
+}
+
+fn controls(data: &mut [u8], p: &mut [Row], a: &mut [Mark]) -> bool {
+    let ok = envelope::verify(&data, &mut p, &mut a);
+    if !ok {
+        return false;
+    }
+    // Include a change to each entry, each shared range, the
+    // admission link, the helper boundaries and both fresh reads.
+    let at = [
+        0usize,
+        9667512,
+        9667564,
+        9667760,
+        9667812,
+        4119628,
+        13268572,
+        13269280,
+        4074572,
+        13266008,
+        13228216,
+        3519480,
+        3193612,
+        3520632,
+        5199400,
+        13188132,
+        3520156,
+        16731464,
+        3521700,
+        3521704,
+        3522072,
+        3522076,
+        3522144,
+        3522148,
+        3522283,
+    ];
+    let mut i = 0usize;
+    while i < at.len()
+        invariant i <= at.len()
+        decreases at.len() - i
+    {
+        let rejected = altered(&mut data, &mut p, &mut a, at[i]);
+        if !rejected {
+            return false;
+        }
+        i = i + 1;
+    }
+    let restored = envelope::verify(&data, &mut p, &mut a);
+    restored
+}
+
+// Even requests have exact capacity, odd requests lack a single byte.
+// Vary the words and include both wrap cases.
+fn query(i: usize) -> Layout
+    ensures result.live == 4 * (i % 256) && result.external == 16 + (i % 256)
+    ensures result.capacity + ((i % 256) % 2)
+        == result.live
+            + 864
+            + result.external
+            + 496 * nest::bound(result.seed as int, result.limit as int)
+{
+    let j = i % 256;
+    let mut seed = (j / 2) % 8;
+    let mut limit = 20 + (j / 4) % 8;
+    let mut rounds = limit - seed - 1;
+    if j % 16 < 2 {
+        seed = 4294967295;
+        rounds = limit;
+    } else if j % 16 < 4 {
+        limit = 4294967295;
+        rounds = 0;
+    }
+    let external = 16 + j;
+    let live = j * 4;
+    let room = live + 864 + 496 * rounds + external - j % 2;
+    Layout {
+        seed: seed as u32,
+        limit: limit as u32,
+        external: external,
+        live: live,
+        capacity: room,
+    }
+}
+
+fn sample() -> bool {
+    let mut i = 0usize;
+    while i < 36
+        invariant i <= 36
+        decreases 36 - i
+    {
+        let q = query(i);
+        if nest::fits(q.seed, q.limit, q.external, q.live, q.capacity) != (i % 2 == 0) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+example sample() admits true;
+example query(0) admits Layout {
+    seed: 4294967295,
+    limit: 20,
+    live: 0,
+    external: 16,
+    capacity: 10800,
+};
+example query(2) forbids Layout {
+    seed: 1,
+    limit: 4294967295,
+    live: 8,
+    external: 18,
+    capacity: 891,
+};
+
+fn run(data: &[u8], group: usize, shift: usize) -> usize {
+    if (group != 1 && group != 8 && group != 32) || shift > 128 {
+        return 0;
+    }
+    let mut rows = [Row { kind: 6, arg: 0, depth: 0, base: 0 }; 571];
+    let mut marks = [Mark { phase: 0, event: 0 }; 571];
+    let mut input = [Layout { seed: 0, limit: 0, external: 0, live: 0, capacity: 0 }; 32];
+    let mut out = [0u8; 32];
+    let mut i = 0usize;
+    let mut total = 0usize;
+    while i < 256
+        invariant i <= 256 && total <= i
+        decreases 256 - i
+    {
+        if group > 256 - i {
+            return 0;
+        }
+        let mut j = 0usize;
+        while j < group
+            invariant j <= group
+            decreases group - j
+        {
+            input[j] = query(i + j + shift);
+            j = j + 1;
+        }
+        let ok = envelope::batch(
+            &data,
+            &mut rows,
+            &mut marks,
+            &input[0..group],
+            &mut out[0..group],
+        );
+        if !ok {
+            return 0;
+        }
+        let mut k = 0usize;
+        while k < group
+            invariant k <= group && total <= i + k
+            decreases group - k
+        {
+            if out[k] != (if (i + k + shift) % 2 == 0 { 1u8 } else { 0u8 }) {
+                return 0;
+            }
+            if out[k] == 1 {
+                total = total + 1;
+            }
+            k = k + 1;
+        }
+        i = i + group;
+    }
+    total
+}
+
+fn timed(data: &[u8], group: usize, shift: usize) -> usize
+    uses io, time
+{
+    let start = os_steady_ms();
+    let count = run(&data, group, shift);
+    let end = os_steady_ms();
+    if start < 0 || end < start || count != 128 {
+        return 0;
+    }
+    print_uint(shift as u64);
+    print_str(" ");
+    print_uint(group as u64);
+    print_str(" ");
+    print_int(end - start);
+    print_str(" ");
+    print_uint(count as u64);
+    println();
+    count
+}
+
+fn measure(data: &mut [u8]) -> u8
+    uses io, time
+{
+    let mut rows = [Row { kind: 6, arg: 0, depth: 0, base: 0 }; 571];
+    let mut marks = [Mark { phase: 0, event: 0 }; 571];
+    let pass = controls(&mut data, &mut rows, &mut marks);
+    if !pass {
+        return 5;
+    }
+    if !sample() {
+        return 6;
+    }
+    let mut i = 0usize;
+    while i < 16
+        invariant i <= 16
+        decreases 16 - i
+    {
+        let group = if i % 2 == 0 { 8usize } else { 32usize };
+        let first = if i % 4 < 2 { 1usize } else { group };
+        let last = if i % 4 < 2 { group } else { 1usize };
+        let a = timed(&data, first, i);
+        let b = timed(&data, last, i);
+        if a == 0 || b != a {
+            return 7;
+        }
+        i = i + 1;
+    }
+    0
+}

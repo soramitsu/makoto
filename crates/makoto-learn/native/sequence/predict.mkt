@@ -1,0 +1,87 @@
+// One shared sequence decoder. Use the previous emitted symbol when
+// the fitted dynamics need it. The first step has a separate start code.
+#[derive(Copy)]
+struct Axis {
+    col: usize,
+    hold: bool,
+}
+
+#[derive(Copy)]
+struct Plan {
+    base: u64,
+    steps: usize,
+    width: usize,
+    memory: bool,
+    axes: [Axis; KEEP],
+}
+
+#[derive(Copy)]
+struct Link {
+    key: u64,
+    symbol: u64,
+}
+
+struct Sequence {
+    ready: bool,
+    plan: Plan,
+    used: usize,
+    links: [Link; EVENTS],
+}
+
+fn blank_plan() -> Plan {
+    let a = Axis { col: 0, hold: false };
+    Plan { base: 0, steps: 0, width: 0, memory: false, axes: [a; KEEP] }
+}
+
+fn empty_model() -> Sequence {
+    let empty = Link { key: 0, symbol: 0 };
+    Sequence { ready: false, plan: blank_plan(), used: 0, links: [empty; EVENTS] }
+}
+
+// x contains the selected scalar values in axis order. Each source
+// either advances in the candidate base or repeats its first symbol.
+fn advance(plan: &Plan, x: &mut [u64; KEEP], previous: u64) -> u64 {
+    let b = plan.base;
+    let width = plan.width;
+    if b < 3 || b > 8 || width > KEEP || width > 12 { return 0; }
+    let mut key = if plan.memory { previous +% 1 } else { 1u64 };
+    for j in 0usize..width {
+        key = key *% b +% x[j] % b;
+        if !plan.axes[j].hold { x[j] = x[j] / b; }
+    }
+    key
+}
+
+fn predict(model: &Sequence, row: &[u64; FIELDS]) -> Option<u32> {
+    let plan = model.plan;
+    let width = plan.width;
+    let n = model.used;
+    let b = plan.base;
+    if !model.ready || n > EVENTS || b < 3 || b > 8 || width > KEEP { return None; }
+    if plan.steps == 0 || plan.steps > 21 { return None; }
+    let mut x = [0u64; KEEP];
+    for j in 0usize..width {
+        let col = plan.axes[j].col;
+        if col >= FIELDS { return None; }
+        x[j] = row[col];
+    }
+    let mut word = 0u128;
+    let mut place = 1u128;
+    let mut previous = b;
+    for j in 0usize..plan.steps {
+        let key = advance(&plan, &mut x, previous);
+        let mut next = b;
+        for i in 0usize..n {
+            if model.links[i].key == key {
+                next = model.links[i].symbol;
+                break;
+            }
+        }
+        if next >= b { return None; }
+        word = word +% place *% (next as u128);
+        place = place *% (b as u128);
+        previous = next;
+    }
+    if word > 4294967295 { return None; }
+    Some(word as% u32)
+}

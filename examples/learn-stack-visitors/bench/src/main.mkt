@@ -1,0 +1,352 @@
+use walk::Node;
+
+const PAIRS: usize = 16;
+const LONG_PATH: usize = 131073;
+const LONG_CYCLE: usize = 1000000;
+
+const HEAP: u8 = 0;
+const SUPPLY: u8 = 1;
+const NEAR: u8 = 2;
+const LEFT: u8 = 3;
+const RIGHT: u8 = 4;
+const PATH: u8 = 5;
+const CYCLE: u8 = 6;
+const FORK: u8 = 7;
+const COMB: u8 = 8;
+const DRAIN: u8 = 9;
+const BRUSH: u8 = 10;
+
+const FULL: u8 = 0;
+const PRUNED: u8 = 1;
+const REVERSE: u8 = 2;
+const COMPACT: u8 = 3;
+const STREAM: u8 = 4;
+
+// All large buffers live on the heap. Check the allocated lengths before use.
+fn zeros(n: usize) -> Vec<usize>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    let ok = vec_try_reserve(&mut out, n);
+    if !ok { return out; }
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && capacity(out) >= n
+        decreases n - i
+    {
+        if out.len() >= n { return vec_new(); }
+        vec_push(&mut out, 0usize);
+        i = i + 1;
+    }
+    out
+}
+
+fn cell(shape: u8, i: usize) -> Node
+    requires i < LONG_PATH
+{
+    let empty = usize::MAX;
+    if shape == CYCLE {
+        // The second channel never saturates. There is no early exit.
+        return Node { supply: 1, demand: 0, left: 0, right: empty };
+    }
+    if shape == COMB || shape == DRAIN || shape == BRUSH {
+        // The last cell is a shared right leaf. Every branch in the
+        // comb saves one more sibling. DRAIN prunes all of them at once.
+        if i + 1 == LONG_PATH {
+            return Node { supply: 0, demand: 0, left: empty, right: empty };
+        }
+        if i + 2 == LONG_PATH {
+            let a = if shape == DRAIN { 255u8 } else { 17u8 };
+            let b = if shape == DRAIN { 255u8 } else { 29u8 };
+            return Node { supply: a, demand: b, left: empty, right: empty };
+        }
+        let r = if shape != BRUSH || i % 1024 == 0 { LONG_PATH - 1 } else { empty };
+        return Node { supply: 0, demand: 0, left: i + 1, right: r };
+    }
+    if shape == PATH {
+        if i + 1 == LONG_PATH {
+            return Node { supply: 7, demand: 9, left: empty, right: empty };
+        }
+        let a = if i % 4096 == 0 { 1u8 } else { 0u8 };
+        let b = if i % 2048 == 0 { 1u8 } else { 0u8 };
+        let l = if i % 2 == 0 { i + 1 } else { empty };
+        let r = if i % 2 == 0 { empty } else { i + 1 };
+        return Node { supply: a, demand: b, left: l, right: r };
+    }
+    if shape == FORK {
+        let l = if i == 0 { 1usize } else if i == 2 { 3usize } else { empty };
+        let r = if i == 1 { 2usize } else if i == 2 { 4usize } else { empty };
+        return Node { supply: 1, demand: 2, left: l, right: r };
+    }
+    if shape == LEFT || shape == RIGHT {
+        if i == 0 {
+            let l = if shape == LEFT { 1usize } else { 2usize };
+            let r = if shape == LEFT { 2usize } else { 1usize };
+            return Node { supply: 7, demand: 11, left: l, right: r };
+        }
+        if i == 1 {
+            return Node { supply: 255, demand: 255, left: empty, right: empty };
+        }
+        // A complete six-level subtree starting at index two.
+        return Node { supply: 1, demand: 2, left: 2 * i - 1, right: 2 * i };
+    }
+    if i == 0 && shape == SUPPLY {
+        return Node { supply: 255, demand: 2, left: 1, right: 2 };
+    }
+    if i == 0 && shape == NEAR {
+        // The 31-node left subtree takes both totals to 254.
+        return Node { supply: 223, demand: 192, left: 1, right: 2 };
+    }
+    Node { supply: 1, demand: 2, left: 2 * i + 1, right: 2 * i + 2 }
+}
+
+fn graph(shape: u8, n: usize) -> Vec<Node>
+    uses alloc
+    requires n <= LONG_PATH
+{
+    let mut out: Vec<Node> = vec_new();
+    let ok = vec_try_reserve(&mut out, n);
+    if !ok { return out; }
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && capacity(out) >= n
+        decreases n - i
+    {
+        if out.len() >= n { return vec_new(); }
+        vec_push(&mut out, cell(shape, i));
+        i = i + 1;
+    }
+    out
+}
+
+fn run(x: &[Node], root: usize, depth: usize, mode: u8,
+       r: &mut [usize], s: &mut [usize]) -> [u8; 2]
+    requires depth <= s.len() && s.len() == r.len()
+    requires forall |j in 0..s.len()| r[j] == 0 && s[j] == 0
+    ensures forall |j in 0..s.len()| r[j] == 0 && s[j] == 0
+{
+    if mode == FULL {
+        let out = dfs::full(&x, root, depth, &mut r, &mut s);
+        return out;
+    }
+    if mode == PRUNED {
+        let out = dfs::pruned(&x, root, depth, &mut r, &mut s);
+        return out;
+    }
+    if mode == REVERSE {
+        let out = dfs::reverse(&x, root, depth, &mut r, &mut s);
+        return out;
+    }
+    if mode == STREAM {
+        let out = dfs::stream(&x, root, depth, &mut r, &mut s);
+        return out;
+    }
+    dfs::compact(&x, root, depth, &mut r, &mut s)
+}
+
+fn clean(r: &[usize], s: &[usize]) -> bool {
+    if s.len() != r.len() { return false; }
+    let mut k: usize = 0;
+    while k < s.len()
+        invariant k <= s.len() && s.len() == r.len()
+        decreases s.len() - k
+    {
+        if r[k] != 0 || s[k] != 0 { return false; }
+        k = k + 1;
+    }
+    true
+}
+
+fn check(x: &[Node], root: usize, depth: usize, a: u8, b: u8,
+         r: &mut [usize], s: &mut [usize]) -> bool
+    requires depth <= s.len() && s.len() == r.len()
+    requires forall |j in 0..s.len()| r[j] == 0 && s[j] == 0
+    ensures forall |j in 0..s.len()| r[j] == 0 && s[j] == 0
+{
+    let mut mode = 0u8;
+    while mode < 5
+        invariant mode <= 5 && depth <= s.len() && s.len() == r.len()
+        invariant forall |j in 0..s.len()| r[j] == 0 && s[j] == 0
+        decreases 5 - mode
+    {
+        let y = run(&x, root, depth, mode, &mut r, &mut s);
+        if y[0] != a || y[1] != b || !clean(&r, &s) { return false; }
+        mode = mode + 1;
+    }
+    true
+}
+
+fn batch(x: &[Node], depth: usize, mode: u8, calls: usize, seed: u64,
+         r: &mut [usize], s: &mut [usize], digest: &mut u64) -> i64
+    uses time
+    requires depth <= s.len() && s.len() == r.len()
+    requires forall |j in 0..s.len()| r[j] == 0 && s[j] == 0
+    ensures forall |j in 0..s.len()| r[j] == 0 && s[j] == 0
+{
+    let mut i: usize = 0;
+    let mut sum = seed;
+    let start = os_steady_ms();
+    while i < calls
+        invariant i <= calls && depth <= s.len() && s.len() == r.len()
+        invariant forall |j in 0..s.len()| r[j] == 0 && s[j] == 0
+        decreases calls - i
+    {
+        let out = run(&x, 0, depth, mode, &mut r, &mut s);
+        let word = (out[0] as u64) + 256u64 * (out[1] as u64);
+        sum = sum *% 31u64 +% word;
+        i = i + 1;
+    }
+    let end = os_steady_ms();
+    digest = sum;
+    if start < 0 || end <= start || !clean(&r, &s) { return -1; }
+    end - start
+}
+
+fn name(shape: u8)
+    uses io
+{
+    if shape == HEAP { print_str("heap "); }
+    else if shape == SUPPLY { print_str("supply "); }
+    else if shape == NEAR { print_str("near "); }
+    else if shape == LEFT { print_str("left_leaf "); }
+    else if shape == RIGHT { print_str("right_leaf "); }
+    else if shape == PATH { print_str("path "); }
+    else if shape == CYCLE { print_str("cycle "); }
+    else if shape == COMB { print_str("comb "); }
+    else if shape == DRAIN { print_str("drain "); }
+    else if shape == BRUSH { print_str("brush "); }
+    else { print_str("fork "); }
+}
+
+fn label(mode: u8)
+    uses io
+{
+    if mode == FULL { print_str("full "); }
+    else if mode == PRUNED { print_str("pruned "); }
+    else if mode == REVERSE { print_str("reverse "); }
+    else if mode == COMPACT { print_str("compact "); }
+    else { print_str("stream "); }
+}
+
+fn measure(x: &[Node], depth: usize, shape: u8, calls: usize, a: u8, b: u8,
+           r: &mut [usize], s: &mut [usize]) -> bool
+    uses io, time
+{
+    if depth == 0 || s.len() != depth || s.len() != r.len() { return false; }
+    // Establish the zero precondition once, outside timed regions.
+    let mut k: usize = 0;
+    while k < s.len()
+        invariant k <= s.len() && r.len() == s.len() && depth == s.len()
+        invariant forall |j in 0..k| r[j] == 0 && s[j] == 0
+        decreases s.len() - k
+    {
+        r[k] = 0;
+        s[k] = 0;
+        k = k + 1;
+    }
+
+    let zero = check(&x, 0, 0, 0, 0, &mut r, &mut s);
+    let absent = check(&x, x.len(), depth, 0, 0, &mut r, &mut s);
+    let all = check(&x, 0, depth, a, b, &mut r, &mut s);
+    if !zero || !absent || !all { return false; }
+    if shape == PATH {
+        let short = check(&x, 0, depth - 1, 32, 64, &mut r, &mut s);
+        if !short { return false; }
+    } else if shape == CYCLE {
+        if depth < 255 { return false; }
+        let below = check(&x, 0, 254, 254, 0, &mut r, &mut s);
+        let edge = check(&x, 0, 255, 255, 0, &mut r, &mut s);
+        if !below || !edge { return false; }
+    } else if shape == LEFT || shape == RIGHT {
+        let large = check(&x, 2, depth - 1, 63, 126, &mut r, &mut s);
+        if !large { return false; }
+    } else if shape == NEAR {
+        let below = check(&x, 0, depth - 1, 253, 252, &mut r, &mut s);
+        if !below { return false; }
+    } else if shape == FORK {
+        let short = check(&x, 0, depth - 1, 3, 6, &mut r, &mut s);
+        if !short { return false; }
+    }
+    if shape <= FORK {
+        let left = if shape <= NEAR { FULL } else { PRUNED };
+        let right = if shape <= NEAR { PRUNED } else if shape <= RIGHT { REVERSE } else { COMPACT };
+        let repeats = if shape == LEFT || shape == RIGHT { 524288usize } else { calls };
+        let ok = compare(&x, depth, shape, repeats, left, right, &mut r, &mut s);
+        if !ok { return false; }
+    }
+    compare(&x, depth, shape, calls, COMPACT, STREAM, &mut r, &mut s)
+}
+
+fn compare(x: &[Node], depth: usize, shape: u8, calls: usize, left: u8, right: u8,
+           r: &mut [usize], s: &mut [usize]) -> bool
+    uses io, time
+    requires depth <= s.len() && s.len() == r.len()
+    requires forall |j in 0..s.len()| r[j] == 0 && s[j] == 0
+    ensures forall |j in 0..s.len()| r[j] == 0 && s[j] == 0
+{
+    let mut i: usize = 0;
+    while i < PAIRS
+        invariant i <= PAIRS && depth <= s.len() && s.len() == r.len()
+        invariant forall |j in 0..s.len()| r[j] == 0 && s[j] == 0
+        decreases PAIRS - i
+    {
+        let swap = i % 2 == 1;
+        let first = if swap { right } else { left };
+        let second = if swap { left } else { right };
+        let mut sa = 0u64;
+        let mut sb = 0u64;
+        let ta = batch(&x, depth, first, calls, i as u64, &mut r, &mut s, &mut sa);
+        let tb = batch(&x, depth, second, calls, i as u64, &mut r, &mut s, &mut sb);
+        if sa != sb || ta <= 1 || tb <= 1 { return false; }
+        name(shape);
+        print_uint(x.len() as u64);
+        print_str(" ");
+        print_uint(depth as u64);
+        print_str(" ");
+        print_uint(calls as u64);
+        print_str(" ");
+        print_uint(i as u64);
+        print_str(" ");
+        label(left);
+        label(right);
+        label(first);
+        print_int(if swap { tb } else { ta });
+        print_str(" ");
+        print_int(if swap { ta } else { tb });
+        print_str(" ");
+        print_uint(sa);
+        println();
+        i = i + 1;
+    }
+    true
+}
+
+fn workload(shape: u8, nodes: usize, depth: usize, calls: usize, a: u8, b: u8) -> bool
+    uses alloc, io, time
+    requires nodes <= LONG_PATH
+{
+    let x = graph(shape, nodes);
+    let mut r = zeros(depth);
+    let mut s = zeros(depth);
+    if x.len() != nodes || r.len() != depth || s.len() != depth { return false; }
+    measure(&x[0..nodes], depth, shape, calls, a, b, &mut r[0..depth], &mut s[0..depth])
+}
+
+fn main() -> u8
+    uses alloc, io, time
+{
+    print_str("shape nodes depth calls pair baseline candidate first baseline_ms candidate_ms checksum");
+    println();
+    if !workload(HEAP, 63, 6, 65536, 63, 126) { return 1; }
+    if !workload(SUPPLY, 63, 6, 65536, 255, 126) { return 2; }
+    if !workload(NEAR, 63, 6, 65536, 255, 255) { return 3; }
+    if !workload(LEFT, 65, 7, 1048576, 255, 255) { return 4; }
+    if !workload(RIGHT, 65, 7, 1048576, 255, 255) { return 5; }
+    if !workload(FORK, 5, 4, 1048576, 5, 10) { return 6; }
+    if !workload(PATH, LONG_PATH, LONG_PATH, 32, 39, 73) { return 7; }
+    if !workload(CYCLE, 1, LONG_CYCLE, 4, 255, 0) { return 8; }
+    if !workload(COMB, LONG_PATH, LONG_PATH, 24, 17, 29) { return 9; }
+    if !workload(DRAIN, LONG_PATH, LONG_PATH, 32, 255, 255) { return 10; }
+    if !workload(BRUSH, LONG_PATH, LONG_PATH, 32, 17, 29) { return 11; }
+    0
+}

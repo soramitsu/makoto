@@ -1,0 +1,250 @@
+use guard::State;
+use guard::Slot;
+fn main() -> u8
+    uses env, fs, io, alloc, time
+{
+    let mut file = [0u8; 4096];
+    let len = os_arg(1, &mut file);
+    if len <= 0 || len > 4096 {
+        return 2;
+    }
+    let mut buf: Vec<u8> = vec_new();
+    let reserved = vec_try_reserve(&mut buf, 17105393);
+    if !reserved {
+        return 4;
+    }
+    let mut k = 0usize;
+    while k < 17105393
+        invariant k <= 17105393 && capacity(buf) >= 17105393
+        decreases 17105393 - k
+    {
+        if buf.len() >= 17105393 {
+            return 4;
+        }
+        vec_push(&mut buf, 0u8);
+        k = k + 1;
+    }
+    if buf.len() != 17105393 {
+        return 4;
+    }
+    let i = read_file(&mut buf[0..17105393], &file[0..len as usize]);
+    if buf.len() != 17105393 || i != 17105392 {
+        return 3;
+    }
+    measure(&mut buf[0..17105392])
+}
+
+fn read_file(buf: &mut [u8], file: &[u8]) -> usize
+    uses fs
+{
+    let n = buf.len();
+    let h = os_open(&file, file.len(), 0);
+    if h < 0 {
+        return 0;
+    }
+    let mut i = 0usize;
+    let mut done = false;
+    while i < n
+        invariant i <= n && buf.len() == n
+        decreases n - i
+    {
+        let m = os_read(h, &mut buf, i, n - i);
+        if m == 0 {
+            done = true;
+            break;
+        }
+        if m < 0 || m > 17105393 {
+            break;
+        }
+        let count = m as usize;
+        if count > n - i {
+            break;
+        }
+        i = i + count;
+    }
+    let status = os_close(h);
+    if !done || i >= n || status < 0 {
+        return 0;
+    }
+    i
+}
+
+fn sample(seed: usize) -> State {
+    let rank = 1u64 + ((seed % 100) as u64);
+    let flags = (seed % 64) as u16;
+    State {
+        low: 0,
+        high: 16384,
+        pointer: 16384 - 96 * rank,
+        factor: 44739243,
+        meta: flags * 1024 + 3,
+        thread: seed as u64,
+        owner: seed as u64,
+    }
+}
+
+fn all(data: &[u8], s: State, live: usize, shared: bool) -> bool {
+    if live > 10000 {
+        return false;
+    }
+    if shared {
+        return residency::group(&data, s, live, live + 48);
+    }
+    residency::check(&data, 24, s, live, live + 48)
+        && residency::check(&data, 25, s, live, live + 48)
+        && residency::check(&data, 43, s, live, live + 48)
+        && residency::check(&data, 47, s, live, live + 48)
+}
+
+// Only mutate the private file copy. Restore it before the next trial.
+fn controls(data: &mut [u8]) -> bool {
+    let mut s = sample(5);
+    if !all(&data, s, 0, false)
+        || !all(&data, s, 0, true)
+        || residency::check(&data, 23, s, 0, 48)
+        || residency::check(&data, 48, s, 0, 48)
+        || residency::group(&data, s, 4096, 4143)
+        || residency::group(&data, s, usize::MAX, usize::MAX)
+        || !residency::group(&data, s, usize::MAX - 48, usize::MAX) {
+        return false;
+    }
+    let places = [
+        0usize,
+        6056,
+        16731464,
+        2265672 + 24 * 24,
+        2265672 + 24 * 25 + 4,
+        2265672 + 24 * 43 + 16,
+        2265672 + 24 * 47 + 20,
+        9667512 + 20,
+        9667564 + 28,
+        9667812 + 4,
+        9667760 + 48,
+        4119628 + 40,
+        4119628 + 72,
+        4119628 + 108,
+        4119628 + 120,
+        4119628 + 132,
+        4119628 + 140,
+        4119628 + 144,
+    ];
+    let mut j = 0usize;
+    while j < places.len()
+        invariant j <= places.len()
+        decreases places.len() - j
+    {
+        let pos = places[j];
+        if pos >= data.len() {
+            return false;
+        }
+        let was = data[pos];
+        data[pos] = was +% 1u8;
+        let wrong = all(&data, s, 0, true);
+        data[pos] = was;
+        if wrong {
+            return false;
+        }
+        j = j + 1;
+    }
+    if !all(&data, s, 0, true) {
+        return false;
+    }
+    s.owner = 6;
+    if all(&data, s, 0, true) {
+        return false;
+    }
+    s = sample(5);
+    s.meta = 2;
+    if all(&data, s, 0, true) {
+        return false;
+    }
+    s = sample(5);
+    s.pointer = 16383;
+    if all(&data, s, 0, true) {
+        return false;
+    }
+    s.pointer = 16384;
+    !all(&data, s, 0, true)
+}
+
+fn timed(data: &[u8], trial: usize, shared: bool, seed: usize) -> u64
+    uses time, io
+{
+    let start = os_steady_ms();
+    let mut checksum = 1u64;
+    let mut i = 0usize;
+    while i < 384
+        invariant i <= 384
+        decreases 384 - i
+    {
+        let k = seed +% i;
+        let s = sample(k);
+        let w = Slot {
+            width: 96,
+            rank: 1u16 + ((k % 100) as u16),
+            excess: 32,
+            flags: (k % 64) as u8,
+        };
+        if !guard::witness(s, w) || !all(&data, s, k % 4096, shared) {
+            return 0;
+        }
+        checksum = checksum *% 37u64 +% guard::metadata_offset(s.pointer) +% s.pointer +% s.owner;
+        i = i + 1;
+    }
+    let finish = os_steady_ms();
+    if start < 0 || finish <= start {
+        return 0;
+    }
+    if shared {
+        print_str("shared ");
+    } else {
+        print_str("separate ");
+    }
+    print_uint(trial as u64);
+    print_str(" ");
+    print_int(finish - start);
+    print_str(" ");
+    print_uint(checksum);
+    println();
+    checksum
+}
+
+fn measure(data: &mut [u8]) -> u8
+    uses time, io
+{
+    let passed = controls(&mut data);
+    if !passed {
+        return 5;
+    }
+    print_str("24 25 43 47 guarded 47 rows 48 bytes each. 18 image controls passed.");
+    println();
+    print_str("method pair ms checksum");
+    println();
+    let mut i = 0usize;
+    while i < 12
+        invariant i <= 12
+        decreases 12 - i
+    {
+        let clock = os_steady_ms();
+        if clock < 0 {
+            return 6;
+        }
+        let seed = clock as usize;
+        let a = timed(&data, i, i % 2 == 1, seed);
+        let b = timed(&data, i, i % 2 == 0, seed);
+        if a == 0 || a != b {
+            return 7;
+        }
+        i = i + 1;
+    }
+    0
+}
+
+#[test]
+fn no_short_file() {
+    let s = sample(33);
+    let empty = [0u8; 4];
+    let one = residency::check(&empty, 24, s, 0, 48);
+    let four = residency::group(&empty, s, 0, 48);
+    assert !one && !four;
+}

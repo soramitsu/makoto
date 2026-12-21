@@ -1,0 +1,337 @@
+lemma product(a: int, b: int)
+    requires -4294967295 <= a && a <= 4294967295
+    requires -4294967295 <= b && b <= 4294967295
+    ensures -18446744073709551616 <= a * b && a * b <= 18446744073709551616
+{}
+lemma nonnegative(a: int, b: int)
+    requires a >= 0 && b >= 0
+    ensures a * b >= 0
+{}
+lemma positive(a: int, b: int)
+    requires a > 0 && b > 0
+    ensures a * b > 0
+{
+    nonnegative(a - 1, b - 1);
+    assert (a - 1) * (b - 1) == a * b - a - b + 1;
+}
+lemma scale(a: int, b: int, k: int)
+    requires a <= b && k >= 0
+    ensures a * k <= b * k
+{
+    nonnegative(b - a, k);
+    assert (b - a) * k == b * k - a * k;
+}
+lemma unscale(a: int, b: int, k: int)
+    requires k > 0 && a * k <= b * k
+    ensures a <= b
+{
+    if a > b {
+        positive(a - b, k);
+        assert (a - b) * k == a * k - b * k;
+        assert false;
+    }
+}
+lemma widen(a: int, b: int, p: int, q: int, u: int, v: int)
+    requires b >= 0 && q > 0 && v > 0
+    requires a * q <= p * b && p * v <= u * q
+    ensures a * v <= u * b
+{
+    scale(a * q, p * b, v);
+    scale(p * v, u * q, b);
+    assert (a * v) * q == (a * q) * v;
+    assert (p * b) * v == (p * v) * b;
+    assert (u * q) * b == (u * b) * q;
+    unscale(a * v, u * b, q);
+}
+lemma upgrade(r: Seq<Sample>, s: Rate, t: Rate, i: int)
+    requires 1 <= i && i < r.len() && safe(s) && safe(t)
+    requires s.rise * t.run <= t.rise * s.run
+    requires forall |j in 1..i| link(r[j - 1], r[j], s.rise as int, s.run as int)
+    ensures forall |j in 1..i| link(r[j - 1], r[j], t.rise as int, t.run as int)
+{
+    assert forall |j in 1..i| link(r[j - 1], r[j], t.rise as int, t.run as int) by {
+        assert link(r[j - 1], r[j], s.rise as int, s.run as int);
+        widen(
+            dist(r[j - 1].y as int, r[j].y as int),
+            r[j].x - r[j - 1].x,
+            s.rise as int,
+            s.run as int,
+            t.rise as int,
+            t.run as int,
+        );
+    };
+}
+lemma symmetric(x: int, y: int)
+    ensures dist(x, y) == dist(y, x)
+{
+    if x < y {} else if x > y {}
+}
+pub lemma minimal(r: Seq<Sample>, s: Rate, p: int, q: int)
+    requires inferred(r, s) && fits(r, p, q)
+    ensures s.rise * q <= p * s.run
+{
+    let i = s.at as int;
+    get(r, p, q, i);
+    symmetric(r[i].y as int, r[i - 1].y as int);
+}
+lemma get(r: Seq<Sample>, p: int, q: int, k: int)
+    requires 1 <= k && k < r.len()
+    requires forall |i in 1..r.len()| link(r[i - 1], r[i], p, q)
+    ensures link(r[k - 1], r[k], p, q)
+{}
+lemma bad(r: Seq<Sample>, i: int)
+    requires 1 <= i && i < r.len() && r[i - 1].x >= r[i].x
+    ensures !ordered(r)
+{
+    if ordered(r) {
+        assert r[i - 1].x < r[i].x;
+        assert false;
+    }
+}
+
+lemma sides(a: Sample, b: Sample, p: int, q: int)
+    requires q > 0 && link(a, b, p, q)
+    ensures (a.y - b.y) * q <= p * (b.x - a.x) && (b.y - a.y) * q <= p * (b.x - a.x)
+{
+    let gap = dist(a.y as int, b.y as int);
+    if a.y < b.y {} else {}
+    assert a.y - b.y <= gap && b.y - a.y <= gap;
+    scale(a.y - b.y, gap, q);
+    scale(b.y - a.y, gap, q);
+}
+pub lemma pair(r: Seq<Sample>, s: Rate, i: int, j: int)
+    requires fits(r, s.rise as int, s.run as int)
+    requires 0 <= i && i <= j && j < r.len()
+    ensures r[i].x <= r[j].x && (i < j ==> r[i].x < r[j].x)
+    ensures (r[i].y - r[j].y) * s.run <= s.rise * (r[j].x - r[i].x)
+    ensures (r[j].y - r[i].y) * s.run <= s.rise * (r[j].x - r[i].x)
+    decreases j - i
+{
+    if i < j {
+        pair(r, s, i, j - 1);
+        get(r, s.rise as int, s.run as int, j);
+        sides(r[j - 1], r[j], s.rise as int, s.run as int);
+        add(r[j].x - r[j - 1].x, r[j - 1].x - r[i].x, r[j].x - r[i].x, s.rise as int);
+        add(r[i].y - r[j - 1].y, r[j - 1].y - r[j].y, r[i].y - r[j].y, s.run as int);
+        add(r[j].y - r[j - 1].y, r[j - 1].y - r[i].y, r[j].y - r[i].y, s.run as int);
+    } else {
+        assert i == j;
+        zero(r[i].x - r[j].x, s.rise as int);
+        zero(r[j].x - r[i].x, s.rise as int);
+        zero(r[i].y - r[j].y, s.run as int);
+        zero(r[j].y - r[i].y, s.run as int);
+    }
+}
+lemma dominance(a: Sample, b: Sample, s: Rate, x: int)
+    requires a.x <= b.x
+    requires (a.y - b.y) * s.run <= s.rise * (b.x - a.x)
+    requires (b.y - a.y) * s.run <= s.rise * (b.x - a.x)
+    ensures b.x <= x ==> lower(a, s, x) <= lower(b, s, x) && upper(b, s, x) <= upper(a, s, x)
+    ensures x <= a.x ==> lower(b, s, x) <= lower(a, s, x) && upper(a, s, x) <= upper(b, s, x)
+    ensures a.x <= x && x <= b.x
+        ==> lower(a, s, x) <= upper(b, s, x) && lower(b, s, x) <= upper(a, s, x)
+{
+    linearize(a.y as int, b.y as int, s.run as int);
+    linearize(b.y as int, a.y as int, s.run as int);
+    if b.x <= x {
+        assert dist(a.x as int, x) == x - a.x && dist(b.x as int, x) == x - b.x;
+        add(b.x - a.x, dist(b.x as int, x), dist(a.x as int, x), s.rise as int);
+    }
+    if x <= a.x {
+        assert dist(a.x as int, x) == a.x - x && dist(b.x as int, x) == b.x - x;
+        add(b.x - a.x, dist(a.x as int, x), dist(b.x as int, x), s.rise as int);
+    }
+    if a.x <= x && x <= b.x {
+        assert dist(a.x as int, x) == x - a.x && dist(b.x as int, x) == b.x - x;
+        add(dist(a.x as int, x), dist(b.x as int, x), b.x - a.x, s.rise as int);
+    }
+}
+lemma common(r: Seq<Sample>, s: Rate, a: int, b: int, x: int)
+    requires inferred(r, s) && around(r, a, b, x)
+    ensures lower(r[a], s, x) <= upper(r[b], s, x) && lower(r[b], s, x) <= upper(r[a], s, x)
+{
+    if a < b {
+        pair(r, s, a, b);
+        dominance(r[a], r[b], s, x);
+    } else {
+        let d = dist(r[a].x as int, x);
+        assert d >= 0;
+        nonnegative(s.rise as int, d);
+    }
+}
+lemma neighbors(r: Seq<Sample>, s: Rate, a: int, b: int, x: int, w: Window)
+    requires inferred(r, s) && around(r, a, b, x) && witness(r, s, x, w)
+    requires encloses(r[a], s, x, w) && encloses(r[b], s, x, w)
+    ensures tight(r, s, x, w)
+{
+    assert forall |i in 0..r.len()| encloses(r[i], s, x, w) by {
+        if i < a {
+            pair(r, s, i, a);
+            dominance(r[i], r[a], s, x);
+        } else if i > b {
+            pair(r, s, b, i);
+            dominance(r[b], r[i], s, x);
+        } else if i == a {} else {
+            assert i == b;
+        }
+    };
+}
+lemma add(a: int, b: int, c: int, k: int)
+    requires a + b == c
+    ensures k * a + k * b == k * c
+{
+    assert k * a + k * b == k * (a + b);
+    assert k * (a + b) == k * c;
+}
+lemma linearize(a: int, b: int, k: int)
+    ensures (a - b) * k == a * k - b * k
+{}
+lemma zero(a: int, b: int)
+    requires a == 0
+    ensures a * b == 0
+{}
+lemma replace(a: int, b: int, k: int)
+    requires a == b
+    ensures k * a == k * b
+{}
+lemma holds(r: Seq<Sample>, s: Rate, x: int, k: int, z: int, j: int)
+    requires 0 <= j && j < r.len()
+    requires forall |i in 0..r.len()| lower(r[i], s, x) * k <= z && z <= upper(r[i], s, x) * k
+    ensures lower(r[j], s, x) * k <= z && z <= upper(r[j], s, x) * k
+{}
+lemma member(r: Seq<Sample>, s: Rate, x: int, w: Window, j: int)
+    requires 0 <= j && j < r.len()
+    requires forall |i in 0..r.len()| encloses(r[i], s, x, w)
+    ensures encloses(r[j], s, x, w)
+{}
+pub lemma sharp(r: Seq<Sample>, s: Rate, x: int, w: Window, k: int, z: int)
+    requires tight(r, s, x, w) && k > 0
+    ensures feasible(r, s, x, k, z) == (w.lo * k <= z && z <= w.hi * k)
+{
+    if feasible(r, s, x, k, z) {
+        holds(r, s, x, k, z, w.lo_at as int);
+        holds(r, s, x, k, z, w.hi_at as int);
+        replace(w.lo as int, lower(r[w.lo_at], s, x), k);
+        replace(w.hi as int, upper(r[w.hi_at], s, x), k);
+    }
+    if w.lo * k <= z && z <= w.hi * k {
+        assert forall |i in 0..r.len()|
+            lower(r[i], s, x) * k <= z && z <= upper(r[i], s, x) * k by {
+            member(r, s, x, w, i);
+            scale(lower(r[i], s, x), w.lo as int, k);
+            scale(w.hi as int, upper(r[i], s, x), k);
+        };
+    }
+}
+lemma mid(lo: int, hi: int, c: int, e: int, z: int, p: int)
+    requires lo == c - e && hi == c + e && lo <= z && z <= hi
+    ensures dist(c, z) <= e
+    ensures dist(p, lo) >= e || dist(p, hi) >= e
+    ensures p != c ==> dist(p, lo) > e || dist(p, hi) > e
+{
+    if z < c {} else {}
+    if p < c {} else if p > c {} else {}
+}
+// Compare the returned center against every rational competitor p/(den*k)
+// using two feasible, adversarial endpoints on the same rational grid.
+pub lemma minimax(r: Seq<Sample>, s: Rate, x: int, w: Window, k: int, z: int, p: int)
+    requires tight(r, s, x, w) && feasible(r, s, x, k, z)
+    ensures feasible(r, s, x, k, w.lo * k) && feasible(r, s, x, k, w.hi * k)
+    ensures dist(w.center * k, z) <= w.radius * k
+    ensures dist(p, w.lo * k) >= w.radius * k || dist(p, w.hi * k) >= w.radius * k
+    ensures p != w.center * k
+        ==> dist(p, w.lo * k) > w.radius * k || dist(p, w.hi * k) > w.radius * k
+{
+    sharp(r, s, x, w, k, z);
+    sharp(r, s, x, w, k, w.lo * k);
+    sharp(r, s, x, w, k, w.hi * k);
+    minus(w.lo as int, w.center as int, w.radius as int, k);
+    add(w.center as int, w.radius as int, w.hi as int, k);
+    assert w.lo * k <= z && z <= w.hi * k;
+    assert w.lo * k == w.center * k - w.radius * k;
+    assert w.hi * k == w.center * k + w.radius * k;
+    mid(w.lo * k, w.hi * k, w.center * k, w.radius * k, z, p);
+}
+pub lemma interpolates(r: Seq<Sample>, s: Rate, i: int, w: Window)
+    requires 0 <= i && i < r.len()
+    requires tight(r, s, r[i].x as int, w)
+    ensures w.radius == 0 && w.center == r[i].y * w.den
+{
+    member(r, s, r[i].x as int, w, i);
+    through(r[i], s, w);
+}
+
+lemma triangle(a: int, x: int, y: int)
+    ensures dist(a, y) <= dist(a, x) + dist(x, y)
+{
+    if a < x {
+        if x < y {} else if a < y {}
+    } else {
+        if y < x {} else if y < a {}
+    }
+}
+lemma shift(a: Sample, s: Rate, x: int, y: int)
+    requires safe(s)
+    ensures lower(a, s, x) - lower(a, s, y) <= 2 * s.rise * dist(x, y)
+    ensures upper(a, s, y) - upper(a, s, x) <= 2 * s.rise * dist(x, y)
+{
+    let u = dist(a.x as int, x);
+    let v = dist(a.x as int, y);
+    let d = dist(x, y);
+    triangle(a.x as int, x, y);
+    scale(v, u + d, s.rise as int);
+    add(u, d, u + d, s.rise as int);
+    add(s.rise as int, s.rise as int, 2 * s.rise, d);
+}
+lemma forward(r: Seq<Sample>, s: Rate, x: int, w: Window, y: int, v: Window)
+    requires safe(s) && tight(r, s, x, w) && tight(r, s, y, v)
+    ensures w.lo - v.lo <= 2 * s.rise * dist(x, y)
+    ensures w.hi - v.hi <= 2 * s.rise * dist(x, y)
+    ensures w.center - v.center <= 2 * s.rise * dist(x, y)
+{
+    member(r, s, y, v, w.lo_at as int);
+    shift(r[w.lo_at], s, x, y);
+    member(r, s, x, w, v.hi_at as int);
+    shift(r[v.hi_at], s, y, x);
+    symmetric(x, y);
+    replace(dist(x, y), dist(y, x), 2 * s.rise);
+}
+// Simultaneous lower, upper and center predictions are themselves
+// Lipschitz extensions, including beyond the observed domain.
+pub lemma regular(r: Seq<Sample>, s: Rate, x: int, w: Window, y: int, v: Window)
+    requires safe(s) && tight(r, s, x, w) && tight(r, s, y, v)
+    ensures dist(w.lo as int, v.lo as int) <= 2 * s.rise * dist(x, y)
+    ensures dist(w.hi as int, v.hi as int) <= 2 * s.rise * dist(x, y)
+    ensures dist(w.center as int, v.center as int) <= 2 * s.rise * dist(x, y)
+{
+    forward(r, s, x, w, y, v);
+    forward(r, s, y, v, x, w);
+    symmetric(x, y);
+    replace(dist(x, y), dist(y, x), 2 * s.rise);
+}
+lemma minus(a: int, b: int, c: int, k: int)
+    requires a == b - c
+    ensures a * k == b * k - c * k
+{
+    linearize(b, c, k);
+    replace(a, b - c, k);
+}
+lemma through(a: Sample, s: Rate, w: Window)
+    requires centered(w) && w.den == 2 * s.run && encloses(a, s, a.x as int, w)
+    ensures w.radius == 0 && w.center == a.y * w.den
+{
+    zero(dist(a.x as int, a.x as int), s.rise as int);
+    add(s.run as int, s.run as int, w.den as int, a.y as int);
+    twice(s.run as int, w.den as int, a.y as int);
+    assert s.rise * dist(a.x as int, a.x as int) == 0;
+    assert lower(a, s, a.x as int) == 2 * (a.y * s.run);
+    assert lower(a, s, a.x as int) == a.y * w.den;
+    assert upper(a, s, a.x as int) == a.y * w.den;
+}
+lemma twice(a: int, b: int, c: int)
+    requires 2 * a == b
+    ensures 2 * (a * c) == c * b
+{
+    replace(2 * a, b, c);
+    assert 2 * (a * c) == c * (2 * a);
+}

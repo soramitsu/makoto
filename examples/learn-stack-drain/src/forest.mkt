@@ -1,0 +1,432 @@
+fn present(t: &Option<Box<Tree>>) -> bool {
+    match t {
+        Some(n) => true,
+        None => false,
+    }
+}
+// Detach the current left child and reuse its parent to remember a sibling.
+fn detach(n: &mut Box<Tree>, q: &mut Option<Box<Tree>>, ghost d: int, ghost h: int) {
+    proof {
+        unfold(n, d);
+        entry(work(n.left, d - 1), work(n.right, d - 1), pending(q, d, h));
+    }
+    let prev = mem_replace(&mut q, None);
+    q = mem_replace(&mut (*n).left, prev);
+    proof {
+        frame(n, d - 1, h + 1);
+    }
+}
+fn drain_push(t: &mut Option<Box<Tree>>, q: &mut Option<Box<Tree>>, ghost d: int, ghost h: int) {
+    let cur = mem_replace(&mut t, None);
+    let mut n = match cur {
+        Some(v) => v,
+        None => {
+            return;
+        },
+    };
+    proof {
+        unfold(n, d);
+    }
+    t = mem_replace(&mut q, None);
+    detach(&mut n, &mut t, d, h);
+    q = Some(n);
+}
+// First take the right subtree, if present. A frame can be released only
+// after both links have been detached.
+fn advance(
+    t: &mut Option<Box<Tree>>,
+    q: &mut Option<Box<Tree>>,
+    ghost d: int,
+    ghost h: int,
+) -> bool {
+    let cur = mem_replace(&mut q, None);
+    let mut n = match cur {
+        Some(v) => v,
+        None => {
+            return false;
+        },
+    };
+    proof {
+        debt_open(n, d, h);
+    }
+    if present(&(*n).right) {
+        proof {
+            positive(n.right, n, d);
+            transfer(work(n.right, d), pending(n.left, d + 1, h - 1));
+        }
+        t = mem_replace(&mut (*n).right, None);
+        proof {
+            frame(n, d, h);
+        }
+        q = Some(n);
+        return true;
+    }
+    proof {
+        release(pending(n.left, d + 1, h - 1));
+    }
+    q = mem_replace(&mut (*n).left, None);
+    proof {
+        assert !has(n.left);
+        assert !has(n.right);
+    }
+    false
+}
+
+// Ghost height reconstructs the stack depth. The runtime loop carries
+// just a current subtree and a chain of owned frames.
+fn drain(
+    t: Option<Box<Tree>>,
+    initial: Option<Box<Tree>>,
+    ghost root: Box<Tree>,
+    ghost start: int,
+    ghost bound: int,
+) {
+    let mut current = t;
+    let mut q = initial;
+    proof {
+        saved(q, root, bound - start, start, bound);
+    }
+    while true
+        invariant 0 <= height(q, bound) && height(q, bound) <= bound
+        invariant work(current, bound - height(q, bound)) >= 0
+        invariant pending(q, bound - height(q, bound), height(q, bound)) >= 0
+        decreases work(current, bound - height(q, bound))
+            + pending(q, bound - height(q, bound), height(q, bound))
+    {
+        ghost let h = height(q, bound);
+        if present(&current) {
+            drain_push(&mut current, &mut q, bound - h, h);
+            proof {
+                saved(q, root, bound - h - 1, h + 1, bound);
+            }
+        } else {
+            if !present(&q) {
+                proof {
+                    assert !has(current);
+                    assert !has(q);
+                }
+                return;
+            }
+            let moved = advance(&mut current, &mut q, bound - h, h);
+            if moved {
+                proof {
+                    saved(q, root, bound - h, h, bound);
+                }
+            } else {
+                proof {
+                    saved(q, root, bound - h + 1, h - 1, bound);
+                }
+            }
+        }
+    }
+}
+pub fn dispose(t: Box<Tree>, ghost bound: int) -> bool {
+    proof {
+        unfold(t, bound);
+    }
+    ghost let root = t;
+    drain(Some(t), None, root, 0, bound);
+    true
+}
+fn plus(a: u8, b: u8) -> u8 {
+    let s = (a as u16) + (b as u16);
+    if s >= 255 { 255u8 } else { s as u8 }
+}
+// Stack frames reuse already owned boxes. The node entering descend()
+// becomes a frame. Its old left child becomes the next subtree and
+// its new left link points to the previously pending frames.
+fn descend(
+    n: &mut Box<Tree>,
+    t: &mut Option<Box<Tree>>,
+    d: u64,
+    h: u64,
+    a: [u8; 2],
+    ghost b: int,
+) -> [u8; 2] {
+    proof {
+        expand(n, d as int, true);
+        positive_part(n.left, n, d - 1, true);
+        positive_part(n.right, n, d - 1, true);
+        positive_stack(t, n, d as int, h as int, 0);
+        redistribute(
+            a[0] as int,
+            n.supply as int,
+            part(n.left, d - 1, true),
+            part(n.right, d - 1, true),
+            stack(t, d as int, h as int, 0),
+        );
+        expand(n, d as int, false);
+        positive_part(n.left, n, d - 1, false);
+        positive_part(n.right, n, d - 1, false);
+        positive_stack(t, n, d as int, h as int, 1);
+        redistribute(
+            a[1] as int,
+            n.demand as int,
+            part(n.left, d - 1, false),
+            part(n.right, d - 1, false),
+            stack(t, d as int, h as int, 1),
+        );
+    }
+    proof {
+        unfold(n, b);
+        entry(work(n.left, b - 1), work(n.right, b - 1), pending(t, b, h as int));
+    }
+    let prev = mem_replace(&mut t, None);
+    t = mem_replace(&mut (*n).left, prev);
+    proof {
+        open(n, d - 1, h + 1, 0);
+        open(n, d - 1, h + 1, 1);
+        frame(n, b - 1, h + 1);
+    }
+    [plus(a[0], (*n).supply), plus(a[1], (*n).demand)]
+}
+
+// Swap the owned links before turning this node into a frame. No allocation
+// or extra worklist is needed to reverse the choice at every level.
+fn flip(n: &mut Box<Tree>, d: u64, ghost b: int)
+    requires d > 0
+    requires has(n.right) && cost(n, b) >= 0
+    ensures cost(n, b) >= 0 && cost(n, b) <= cost(old(n), b)
+    ensures total(n, d as int, true) == total(old(n), d as int, true)
+    ensures total(n, d as int, false) == total(old(n), d as int, false)
+{
+    proof {
+        unfold(n, b);
+        positive(n.right, n, b - 1);
+        no_more(work(n.left, b - 1), work(n.right, b - 1));
+        reverse(n, d as int, true);
+        reverse(n, d as int, false);
+    }
+    let left = mem_replace(&mut (*n).left, None);
+    (*n).left = mem_replace(&mut (*n).right, left);
+    proof {
+        wrap_node(n, b);
+    }
+    proof {
+        expand(n, d as int, true);
+        expand(n, d as int, false);
+    }
+}
+
+// On a right-only branch avoid entering an empty left link and resuming
+// the frame. The baseline keeps the original order.
+fn prefer(n: &Box<Tree>, right: bool, prune: bool) -> bool
+    ensures result ==> has(n.right)
+{
+    present(&(*n).right) && (right || (prune && !present(&(*n).left)))
+}
+fn push(
+    t: &mut Option<Box<Tree>>,
+    q: &mut Option<Box<Tree>>,
+    right: bool,
+    prune: bool,
+    d: u64,
+    h: u64,
+    a: [u8; 2],
+    ghost b: int,
+) -> [u8; 2] {
+    ghost let initial = work(t, b) + pending(q, b, h as int);
+    let cur = mem_replace(&mut t, None);
+    let mut n = match cur {
+        Some(n) => n,
+        None => {
+            return [0u8, 0u8];
+        },
+    };
+    proof {
+        unfold(n, b);
+    }
+    if prefer(&n, right, prune) {
+        flip(&mut n, d, b);
+    }
+    t = mem_replace(&mut q, None);
+    proof {
+        assert cost(n, b) + pending(t, b, h as int) <= initial;
+    }
+    let answer = descend(&mut n, &mut t, d, h, a, b);
+    proof {
+        assert work(t, b - 1) + owed(n, b - 1, h + 1) < initial;
+    }
+    q = Some(n);
+    answer
+}
+// Take a deferred right child once. When none remains, detach the
+// previous frame before releasing this one.
+fn side(
+    t: &mut Option<Box<Tree>>,
+    q: &mut Option<Box<Tree>>,
+    d: u64,
+    h: u64,
+    ghost root: Box<Tree>,
+    ghost b: int,
+) -> bool {
+    let skipped = mem_replace(&mut t, None);
+    drain(skipped, None, root, 0, b);
+    let cur = mem_replace(&mut q, None);
+    let mut n = match cur {
+        Some(n) => n,
+        None => {
+            return false;
+        },
+    };
+    proof {
+        open(n, d as int, h as int, 0);
+        open(n, d as int, h as int, 1);
+    }
+    proof {
+        debt_open(n, b, h as int);
+    }
+    let found = match (*n).right {
+        Some(kid) => true,
+        None => false,
+    };
+    if found {
+        proof {
+            positive(n.right, n, b);
+            transfer(work(n.right, b), pending(n.left, b + 1, h - 1));
+        }
+        t = mem_replace(&mut (*n).right, None);
+        proof {
+            frame(n, b, h as int);
+        }
+        proof {
+            open(n, d as int, h as int, 0);
+            open(n, d as int, h as int, 1);
+        }
+        q = Some(n);
+        return true;
+    }
+    t = None;
+    proof {
+        assert !has(n.right);
+    }
+    proof {
+        release(pending(n.left, b + 1, h - 1));
+    }
+    q = mem_replace(&mut (*n).left, None);
+    proof {
+        assert !has(n.left);
+    }
+    false
+}
+// d counts visible levels. The independent structural bound also covers
+// descendants beyond the cutoff that still need to be released.
+fn walk(n: Box<Tree>, depth: u64, prune: bool, reverse_order: bool, ghost bound: int) -> [u8; 2]
+    requires cost(n, bound) >= 0
+    ensures result[0] == total(n, depth as int, true)
+    ensures result[1] == total(n, depth as int, false)
+{
+    ghost let root = n;
+    proof {
+        unfold(n, bound);
+        bounded(n, depth as int, true);
+        bounded(n, depth as int, false);
+    }
+    let mut t = Some(n);
+    let mut q: Option<Box<Tree>> = None;
+    let mut d = depth;
+    let mut h = 0u64;
+    let mut a = [0u8, 0u8];
+    while true
+        invariant d + h == depth
+        invariant h <= bound
+        invariant work(t, bound - h) >= 0
+        invariant pending(q, bound - h, h as int) >= 0
+        invariant score(t, q, d as int, h as int, a[0] as int, 0) == total(root, depth as int, true)
+        invariant score(t, q, d as int, h as int, a[1] as int, 1)
+            == total(root, depth as int, false)
+        decreases work(t, bound - h) + pending(q, bound - h, h as int)
+    {
+        if cutoff(a, prune) {
+            proof {
+                saturated(t, q, root, d as int, h as int, 0);
+                saturated(t, q, root, d as int, h as int, 1);
+            }
+            drain(t, q, root, h as int, bound);
+            return a;
+        }
+        let cur = present(&t);
+        if d > 0 && cur {
+            a = push(&mut t, &mut q, reverse_order, prune, d, h, a, bound - h);
+            h = h + 1;
+            d = d - 1;
+        } else {
+            proof {
+                no_next(t, root, d as int);
+            }
+            let more = present(&q);
+            if !more || h == 0 {
+                proof {
+                    done(t, q, root, d as int, h as int, a[0], 0);
+                    done(t, q, root, d as int, h as int, a[1], 1);
+                }
+                drain(t, q, root, h as int, bound);
+                return a;
+            }
+            let right = side(&mut t, &mut q, d, h, root, bound - h);
+            if !right {
+                h = h - 1;
+                d = d + 1;
+                proof {
+                    no_next(t, root, d as int);
+                }
+            }
+        }
+    }
+    [0u8, 0u8]
+}
+fn cutoff(a: [u8; 2], prune: bool) -> bool
+    ensures result ==> a[0] == 255 && a[1] == 255
+{
+    prune && a[0] == 255 && a[1] == 255
+}
+pub fn full(n: Box<Tree>, depth: u64, ghost bound: int) -> [u8; 2] {
+    walk(n, depth, false, false, bound)
+}
+pub fn fast(n: Box<Tree>, depth: u64, ghost bound: int) -> [u8; 2] {
+    walk(n, depth, true, false, bound)
+}
+pub fn right_first(n: Box<Tree>, depth: u64, ghost bound: int) -> [u8; 2] {
+    walk(n, depth, true, true, bound)
+}
+fn reference(n: &Box<Tree>, depth: u64) -> [u8; 2] {
+    if depth == 0 {
+        return [0u8, 0u8];
+    }
+    let l = match (*n).left {
+        Some(kid) => reference(&kid, depth - 1),
+        None => [0u8, 0u8],
+    };
+    proof {
+        assert l[0] == part(n.left, depth - 1, true);
+        assert l[1] == part(n.left, depth - 1, false);
+    }
+    let r = match (*n).right {
+        Some(kid) => reference(&kid, depth - 1),
+        None => [0u8, 0u8],
+    };
+    proof {
+        assert r[0] == part(n.right, depth - 1, true);
+        assert r[1] == part(n.right, depth - 1, false);
+    }
+    let a = plus(plus((*n).supply, l[0]), r[0]);
+    let b = plus(plus((*n).demand, l[1]), r[1]);
+    proof {
+        expand(n, depth as int, true);
+        expand(n, depth as int, false);
+    }
+    [a, b]
+}
+pub fn audit(n: Box<Tree>, depth: u64, mode: u8, ghost bound: int) -> bool {
+    let slow = reference(&n, depth);
+    let choice = if mode == 0 {
+        full(n, depth, bound)
+    } else if mode == 1 {
+        fast(n, depth, bound)
+    } else {
+        right_first(n, depth, bound)
+    };
+    assert slow[0] == choice[0];
+    assert slow[1] == choice[1];
+    slow[0] == choice[0] && slow[1] == choice[1]
+}

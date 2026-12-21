@@ -1,0 +1,125 @@
+fn plus(a: u8, b: u8) -> u8
+    ensures result == add(a as int, b as int)
+{
+    let n = (a as u16) + (b as u16);
+    if n > 255 { 255u8 } else { n as u8 }
+}
+
+// The reference always visits each present child at positive depth.
+pub fn full(n: &Box<Tree>, depth: u64) -> [u8; 2] {
+    if depth == 0 { return [0u8, 0u8]; }
+    let l = match (*n).left {
+        Some(kid) => full(&kid, depth - 1),
+        None => [0u8, 0u8],
+    };
+    proof {
+        assert l[0] == part(n.left, depth - 1, true);
+        assert l[1] == part(n.left, depth - 1, false);
+    }
+    let r = match (*n).right {
+        Some(kid) => full(&kid, depth - 1),
+        None => [0u8, 0u8],
+    };
+    proof {
+        assert r[0] == part(n.right, depth - 1, true);
+        assert r[1] == part(n.right, depth - 1, false);
+    }
+    let a = plus(plus((*n).supply, l[0]), r[0]);
+    let b = plus(plus((*n).demand, l[1]), r[1]);
+    proof {
+        expand(n, depth as int, true);
+        expand(n, depth as int, false);
+    }
+    [a, b]
+}
+
+// Only the true branch needs a fact about the two inputs. A false
+// result merely causes extra work, which leaves the answer unchanged.
+fn saturated(a: u8, b: u8) -> bool
+    ensures result ==> a == 255 && b == 255
+{
+    a == 255 && b == 255
+}
+
+// A closed pair absorbs any remaining contributions. Neither child
+// needs to be materialized to justify that early return.
+pub fn fast(n: &Box<Tree>, depth: u64) -> [u8; 2] {
+    if depth == 0 { return [0u8, 0u8]; }
+    proof {
+        expand(n, depth as int, true);
+        expand(n, depth as int, false);
+    }
+    if saturated((*n).supply, (*n).demand) { return [255u8, 255u8]; }
+    let l = match (*n).left {
+        Some(kid) => fast(&kid, depth - 1),
+        None => [0u8, 0u8],
+    };
+    proof {
+        assert l[0] == part(n.left, depth - 1, true);
+        assert l[1] == part(n.left, depth - 1, false);
+    }
+    let a = plus((*n).supply, l[0]);
+    let b = plus((*n).demand, l[1]);
+    if saturated(a, b) { return [a, b]; }
+    let r = match (*n).right {
+        Some(kid) => fast(&kid, depth - 1),
+        None => [0u8, 0u8],
+    };
+    proof {
+        assert r[0] == part(n.right, depth - 1, true);
+        assert r[1] == part(n.right, depth - 1, false);
+    }
+    [plus(a, r[0]), plus(b, r[1])]
+}
+
+// Visit the right subtree first. Its result can make the left unnecessary.
+pub fn right_first(n: &Box<Tree>, depth: u64) -> [u8; 2] {
+    if depth == 0 { return [0u8, 0u8]; }
+    proof {
+        reverse(n, depth as int, true);
+        reverse(n, depth as int, false);
+    }
+    if saturated((*n).supply, (*n).demand) { return [255u8, 255u8]; }
+    let r = match (*n).right {
+        Some(kid) => right_first(&kid, depth - 1),
+        None => [0u8, 0u8],
+    };
+    proof {
+        assert r[0] == part(n.right, depth - 1, true);
+        assert r[1] == part(n.right, depth - 1, false);
+    }
+    let a = plus((*n).supply, r[0]);
+    let b = plus((*n).demand, r[1]);
+    if saturated(a, b) { return [a, b]; }
+    let l = match (*n).left {
+        Some(kid) => right_first(&kid, depth - 1),
+        None => [0u8, 0u8],
+    };
+    proof {
+        assert l[0] == part(n.left, depth - 1, true);
+        assert l[1] == part(n.left, depth - 1, false);
+    }
+    [plus(a, l[0]), plus(b, l[1])]
+}
+
+// Spend one lookahead at the root, never a probe at each level.
+// The choice affects work only. Either traversal proves the same result.
+pub fn adaptive(n: &Box<Tree>, depth: u64) -> [u8; 2] {
+    if depth > 1 && !saturated((*n).supply, (*n).demand) {
+        if let Some(kid) = (*n).right {
+            let a = plus((*n).supply, (*kid).supply);
+            let b = plus((*n).demand, (*kid).demand);
+            if saturated(a, b) { return right_first(&n, depth); }
+        }
+    }
+    fast(&n, depth)
+}
+
+pub fn equivalent(n: &Box<Tree>, depth: u64) -> bool {
+    let x = full(&n, depth);
+    let y = fast(&n, depth);
+    let z = right_first(&n, depth);
+    let selected = adaptive(&n, depth);
+    x[0] == y[0] && x[1] == y[1] && x[0] == z[0] && x[1] == z[1]
+        && x[0] == selected[0] && x[1] == selected[1]
+}

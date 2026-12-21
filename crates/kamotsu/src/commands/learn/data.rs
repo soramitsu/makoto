@@ -1,5 +1,5 @@
 //! Build a finite observation set and query a proof-checked pure function.
-use super::options::Sampling;
+use super::options::{BandPrior, Sampling};
 use super::shape::Shape;
 use makoto_base::{digest, DigestKind};
 use makoto_core::{FnId, Program};
@@ -33,6 +33,7 @@ impl Observations {
         shape: &Shape,
         budget: Option<usize>,
         architecture: Architecture,
+        band_prior: Option<BandPrior>,
     ) -> Result<Measurements, String> {
         let Some(budget) = budget else {
             let (labels, steps) = evaluate(p, id, shape, self)?;
@@ -53,7 +54,69 @@ impl Observations {
             steps += run.steps;
             label(p, id, shape, run, i)
         };
-        let (trace, mut report) = if architecture == Architecture::Conic {
+        let (trace, mut report) = if let Some(prior) = band_prior {
+            let (order, policy, shift) = match prior {
+                BandPrior::Subunit(shift) => (
+                    makoto_learn::radial::subunit_order(shift),
+                    "radial-subunit-v1",
+                    Some(shift),
+                ),
+                BandPrior::Clipped => (
+                    makoto_learn::radial::clipped_order(),
+                    "radial-clipped-v1",
+                    None,
+                ),
+            };
+            let active = makoto_learn::radial::probe_subunit_with_order(
+                &self.rows,
+                &shape.inputs(),
+                budget,
+                &order,
+                measure,
+            )?;
+            let steps: Vec<_> = active
+                .steps
+                .iter()
+                .map(|s| {
+                    json!({
+                        "kind":s.kind,"candidates":s.candidates,"votes":s.votes,"scale":s.scale
+                    })
+                })
+                .collect();
+            let first = active
+                .samples
+                .labels
+                .iter()
+                .position(|v| v != &active.samples.labels[0])
+                .map(|i| i + 1);
+            (
+                active.samples,
+                json!({
+                    "policy":policy, "budget":budget, "shift":shift,
+                    "first_difference":first, "stop":active.stop, "steps":steps
+                }),
+            )
+        } else if architecture == Architecture::Radial {
+            let active = makoto_learn::radial::probe(&self.rows, &shape.inputs(), budget, measure)?;
+            let checks: Vec<_> = active
+                .checks
+                .iter()
+                .map(|c| {
+                    json!({
+                        "query":c.query,"index":c.index,"kind":c.kind,
+                        "predicted":c.predicted,"observed":active.samples.labels[c.query-1][0],
+                        "alternatives":c.alternatives
+                    })
+                })
+                .collect();
+            (
+                active.samples,
+                json!({
+                    "policy":"radial-v3", "budget":budget, "stop":active.stop, "checks":checks,
+                    "minimum_cuts":active.cuts, "remaining":active.remaining
+                }),
+            )
+        } else if architecture == Architecture::Conic {
             let active = makoto_learn::conic::probe(&self.rows, &shape.inputs(), budget, measure)?;
             (
                 active.samples,
@@ -191,7 +254,7 @@ fn row_at(bounds: &[Bounds], mut index: u64) -> Vec<i64> {
         .collect()
 }
 
-fn splitmix(state: &mut u64) -> u64 {
+pub(super) fn splitmix(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9e3779b97f4a7c15);
     let mut z = *state;
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);

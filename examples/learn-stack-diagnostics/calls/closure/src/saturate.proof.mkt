@@ -1,0 +1,128 @@
+pub lemma step(a: Label, d: int, b: Label, prior: int, room: int)
+    requires a.rank == usize::MAX && carries(a, d, b) && 0 <= d
+    requires 0 <= prior && prior + a.peak <= room
+    ensures b.rank == usize::MAX && 0 <= prior + d && prior + d + b.peak <= room
+{}
+pub lemma rejected(jobs: Seq<Job>, w: Seq<Label>, x: Port, key: int, bound: int, j: int)
+    requires jobs.len() == w.len() && 0 <= j && j < jobs.len()
+    requires eligible(x, key, jobs[j]) && denied(jobs, w, x, key, bound)
+    ensures 0 <= w[j].rank && w[j].rank < bound
+{
+    assert prior(x, key, jobs[j], w[j], bound);
+}
+
+lemma supply_at(
+    jobs: Seq<Job>,
+    active: Seq<bool>,
+    p: Seq<Port>,
+    keys: Seq<usize>,
+    alt: Seq<usize>,
+    i: int,
+)
+    requires keys.len() == p.len() && alt.len() == p.len() && 0 <= i && i < p.len()
+    requires forall |k in 0..p.len()| supplied(jobs, active, p[k], keys[k] as int, alt[k] as int)
+    ensures supplied(jobs, active, p[i], keys[i] as int, alt[i] as int)
+{}
+lemma paid_at(
+    jobs: Seq<Job>,
+    w: Seq<Label>,
+    p: Seq<Port>,
+    keys: Seq<usize>,
+    pick: Seq<usize>,
+    i: int,
+)
+    requires keys.len() == p.len()
+        && pick.len() == p.len()
+        && jobs.len() == w.len()
+        && 0 <= i
+        && i < p.len()
+    requires forall |k in 0..p.len()|
+        receipt(jobs, w, p[k], keys[k] as int, pick[k] as int, k as int)
+    ensures receipt(jobs, w, p[i], keys[i] as int, pick[i] as int, i)
+{}
+lemma link_at(active: Seq<bool>, e: Seq<Hop>, i: int)
+    requires 0 <= i && i < e.len()
+    requires forall |h in 0..e.len()| linked(active, e[h])
+    ensures linked(active, e[i])
+{}
+// If any closed subset included a rejected body, it would have
+// to include another rejected body with a strictly smaller rank.
+pub lemma maximal(
+    jobs: Seq<Job>,
+    local: Seq<Limit>,
+    e: Seq<Hop>,
+    p: Seq<Port>,
+    keys: Seq<usize>,
+    pick: Seq<usize>,
+    w: Seq<Label>,
+    active: Seq<bool>,
+    alt: Seq<usize>,
+    i: int,
+)
+    requires jobs.len() == local.len() && w.len() == jobs.len() && active.len() == jobs.len()
+    requires keys.len() == p.len() && pick.len() == p.len() && alt.len() == p.len()
+    requires forall |j in 0..w.len()| reason(w, local[j], e, p, pick, j as int)
+    requires forall |k in 0..p.len()|
+        receipt(jobs, w, p[k], keys[k] as int, pick[k] as int, k as int)
+    requires forall |h in 0..e.len()| linked(active, e[h])
+    requires forall |k in 0..p.len()| supplied(jobs, active, p[k], keys[k] as int, alt[k] as int)
+    requires 0 <= i && i < w.len() && w[i].rank < usize::MAX
+    ensures !active[i]
+    decreases w[i].rank as int
+{
+    if active[i] {
+        assert reason(w, local[i], e, p, pick, i);
+        let h = w[i].hop as int;
+        if h == usize::MAX {
+            let k = w[i].port as int;
+            assert 0 <= k && k < p.len() && p[k].owner == i && pick[k] == usize::MAX;
+            let j = alt[k] as int;
+            supply_at(jobs, active, p, keys, alt, k);
+            assert 0 <= j && j < jobs.len() && active[j] && eligible(p[k], keys[k] as int, jobs[j]);
+            paid_at(jobs, w, p, keys, pick, k);
+            assert denied(jobs, w, p[k], keys[k] as int, w[i].rank as int);
+            rejected(jobs, w, p[k], keys[k] as int, w[i].rank as int, j);
+            assert 0 <= w[j].rank && w[j].rank < w[i].rank;
+            maximal(jobs, local, e, p, keys, pick, w, active, alt, j);
+        } else {
+            assert 0 <= h && h < e.len() && e[h].src == i;
+            link_at(active, e, h);
+            let j = e[h].dst as int;
+            assert active[j] && w[j].rank < w[i].rank;
+            maximal(jobs, local, e, p, keys, pick, w, active, alt, j);
+        }
+    }
+}
+// This also excludes a provider for an unpaid port whose owner
+// never belonged to the alternative subset.
+pub lemma unavailable(
+    jobs: Seq<Job>,
+    local: Seq<Limit>,
+    e: Seq<Hop>,
+    p: Seq<Port>,
+    keys: Seq<usize>,
+    pick: Seq<usize>,
+    w: Seq<Label>,
+    active: Seq<bool>,
+    alt: Seq<usize>,
+    k: int,
+    j: int,
+)
+    requires jobs.len() == local.len() && w.len() == jobs.len() && active.len() == jobs.len()
+    requires keys.len() == p.len() && pick.len() == p.len() && alt.len() == p.len()
+    requires forall |j in 0..w.len()| reason(w, local[j], e, p, pick, j as int)
+    requires forall |k in 0..p.len()|
+        receipt(jobs, w, p[k], keys[k] as int, pick[k] as int, k as int)
+    requires forall |h in 0..e.len()| linked(active, e[h])
+    requires forall |k in 0..p.len()| supplied(jobs, active, p[k], keys[k] as int, alt[k] as int)
+    requires 0 <= k && k < p.len() && pick[k] == usize::MAX
+    requires 0 <= j && j < jobs.len() && eligible(p[k], keys[k] as int, jobs[j])
+    ensures !active[j]
+{
+    assert receipt(jobs, w, p[k], keys[k] as int, pick[k] as int, k);
+    let l = w[p[k].owner];
+    let bound = if l.port == k { l.rank as int } else { usize::MAX as int };
+    assert denied(jobs, w, p[k], keys[k] as int, bound);
+    rejected(jobs, w, p[k], keys[k] as int, bound, j);
+    maximal(jobs, local, e, p, keys, pick, w, active, alt, j);
+}

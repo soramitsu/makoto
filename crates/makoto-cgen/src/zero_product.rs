@@ -5,10 +5,62 @@ use super::{bit_width, saturating};
 use makoto_core::{Operand::*, StmtKind::*, *};
 
 pub(super) fn without_guard<'a>(program: &Program, f: &Func, body: &'a [Stmt]) -> &'a [Stmt] {
-    if zero_path(program, f, body) == Some(0) {
+    if widened_product(f, body) || zero_path(program, f, body) == Some(0) {
         &body[2..]
     } else {
         body
+    }
+}
+
+// The inline emitter uses wrapping_sub. For a positive input it gives
+// the checked predecessor. At zero its result is the largest input word,
+// but the other widened factor is zero, so the product and any valid
+// constant right shift of it are both zero. This reasoning is specific
+// to the Rust release emitter, not a rewrite of checked Core.
+fn widened_product(f: &Func, body: &[Stmt]) -> bool {
+    use saturating::{binary, cast, clamp, local, returns};
+    let [test, exit, left, dec, right, mul, tail @ ..] = body else {
+        return false;
+    };
+    let [param] = f.params.as_slice() else {
+        return false;
+    };
+    let (Ty::Int(input), Ty::Int(wide)) = (&f.locals[0].ty, &f.ret) else {
+        return false;
+    };
+    let (input, wide) = (*input, *wide);
+    if param.mode != ParamMode::Value
+        || param.local != LocalId(0)
+        || input.signed()
+        || wide.signed()
+        || wide.bits() < 2 * input.bits()
+        || !binary(test, 1, BinOp::Eq, local(0), Const(ConstVal::int(0, input)))
+        || !clamp(exit, 1, Const(ConstVal::int(0, wide)))
+        || !cast(left, 2, 0, wide)
+        || !binary(dec, 3, BinOp::Sub, local(0), Const(ConstVal::int(1, input)))
+        || !cast(right, 4, 3, wide)
+        || !binary(mul, 5, BinOp::MulWrap, local(2), local(4))
+    {
+        return false;
+    }
+    match tail {
+        [ret] => f.locals.len() == 6 && returns(ret, local(5)),
+        [shift, ret] if f.locals.len() == 7 && returns(ret, local(6)) => {
+            let Let {
+                dst: LocalId(6),
+                rv:
+                    Rvalue::Binary {
+                        op: BinOp::Shr,
+                        lhs: Copy(LocalId(5)),
+                        rhs: Const(k),
+                    },
+            } = &shift.kind
+            else {
+                return false;
+            };
+            matches!(k.as_int(), Some((n, IntTy::U32)) if (0..i128::from(wide.bits())).contains(&n))
+        }
+        _ => false,
     }
 }
 

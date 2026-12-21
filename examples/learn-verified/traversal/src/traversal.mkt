@@ -1,0 +1,48 @@
+// The incoming carry describes every node before this subtree.
+// Both children together span the entire suffix after the root.
+fn visit(x: &[u8], y: &[u8], left: &[usize], lo: usize, hi: usize, a: u8, b: u8) -> [u8; 2]
+    requires x.len() == y.len() && x.len() == left.len()
+    requires lo <= hi && hi <= x.len()
+    requires a == forest::total(x, lo as int) && b == forest::total(y, lo as int)
+    ensures result[0] == forest::total(x, hi as int) && result[1] == forest::total(y, hi as int)
+    decreases hi - lo
+{
+    if lo == hi { return [a, b]; }
+    let s = (a as u16) + (x[lo] as u16);
+    let d = (b as u16) + (y[lo] as u16);
+    let supply = if s > 255 { 255u8 } else { s as u8 };
+    let demand = if d > 255 { 255u8 } else { d as u8 };
+    let next = lo + 1;
+    let span = left[lo];
+    let mid = if span > hi - next { hi } else { next + span };
+    let after_left = visit(&x, &y, &left, next, mid, supply, demand);
+    visit(&x, &y, &left, mid, hi, after_left[0], after_left[1])
+}
+
+pub fn recursive(x: &[u8], y: &[u8], left: &[usize]) -> [u8; 2] {
+    if x.len() != y.len() || x.len() != left.len() { return [0u8, 0u8]; }
+    visit(&x, &y, &left, 0, x.len(), 0, 0)
+}
+
+pub fn full(x: &[u8], y: &[u8], left: &[usize], steps: usize) -> model::Run {
+    if x.len() == 0 || x.len() != y.len() || x.len() != left.len() {
+        return model::Run { a: 0, b: 0, rows: 0 };
+    }
+    let state = recursive(&x, &y, &left);
+    let rows = deadline::tree_scan(state[0], state[1], steps);
+    model::Run { a: state[0], b: state[1], rows: rows }
+}
+
+pub fn fast(x: &[u8], y: &[u8], left: &[usize], steps: usize) -> model::Run {
+    if x.len() != left.len() { return model::Run { a: 0, b: 0, rows: 0 }; }
+    model::tree_fast(&x, &y, steps)
+}
+
+pub fn equivalent(x: &[u8], y: &[u8], left: &[usize], steps: usize) -> bool {
+    let a = full(&x, &y, &left, steps);
+    let b = fast(&x, &y, &left, steps);
+    assert a.a == b.a;
+    assert a.b == b.b;
+    assert a.rows == b.rows;
+    a.a == b.a && a.b == b.b && a.rows == b.rows
+}

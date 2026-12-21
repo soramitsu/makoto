@@ -1,0 +1,225 @@
+--- a/minimize/block.rs
++++ b/minimize/block.rs
+@@ -48,7 +48,6 @@
+     start: Option<usize>,
+     slope: f64,
+     ray: Vec<f64>,
+-    projection: Option<Projection>,
+ }
+ 
+ impl Blocks {
+@@ -70,20 +69,10 @@
+             start: None,
+             slope: 0.,
+             ray: Vec::new(),
+-            projection: None,
+         })
+     }
+ 
+     pub(super) fn restart(&mut self) {
+-        // Never use a fallback measurement as a row of a balanced batch.
+-        if self
+-            .projection
+-            .as_ref()
+-            .is_some_and(|p| !p.columns.is_empty())
+-        {
+-            self.projection = None;
+-            self.switch(Strategy::Local);
+-        }
+         // A missing finite difference invalidates the entire direction.
+         if self.strategy == Strategy::Ray {
+             self.switch(Strategy::Local);
+@@ -246,16 +235,6 @@
+         rng: &mut u64,
+         seen: &Visited,
+     ) -> Option<(Vec<u128>, u128)> {
+-        let count = model.observations.len();
+-        if count == Projection::WINDOW
+-            && self.axes.len() / 3 >= MAX_PERIOD
+-            && matches!(self.strategy, Strategy::Local | Strategy::Coordinate)
+-        {
+-            self.projection = Projection::consider(&model.observations, self.axes.len());
+-        }
+-        if let Some(projection) = self.projection.as_mut().filter(|p| p.start <= count) {
+-            return projection.next(model, &self.axes, rng);
+-        }
+         let best = self.incumbent(&model.observations, best, rng);
+         if self.start.is_none() {
+             self.review(model, best, *rng);
+@@ -555,8 +534,22 @@
+         }
+         return Some(());
+     }
++    // Transform measured differences in O(rows log rows) using fixed
++    // scratch space. Subtract before converting large offsets to f64.
+     let mut values = [0.; SWEEP_ROWS];
+-    walsh(&mut values[..rows], probes);
++    for (v, p) in values.iter_mut().zip(probes) {
++        *v = delta(p.value, probes[0].value);
++    }
++    let mut half = 1;
++    while half < rows {
++        for chunk in values[..rows].chunks_exact_mut(2 * half) {
++            let (left, right) = chunk.split_at_mut(half);
++            for (a, b) in left.iter_mut().zip(right) {
++                (*a, *b) = (*a + *b, *a - *b);
++            }
++        }
++        half *= 2;
++    }
+     let contrasts = &values[1..=axes.len()];
+     let rms = (contrasts.iter().map(|v| v * v).sum::<f64>() / axes.len() as f64).sqrt();
+     if rms == 0. {
+@@ -572,152 +565,8 @@
+         x[j] = shifted(x[j], spans[j], step * spans[j] as f64);
+     }
+     Some(())
+-}
+-
+-// Randomly project the whole box onto a small set of balanced directions.
+-// Each column mixes many axes. Redrawing the mapping for every batch
+-// changes which effects alias, without estimating a full gradient.
+-struct Projection {
+-    start: usize,
+-    columns: Vec<u8>,
+-    choices: Vec<[u128; 2]>,
+ }
+ 
+-impl Projection {
+-    const WINDOW: usize = 64;
+-    const PROBES: usize = 16;
+-
+-    fn consider(log: &[Observation], dimension: usize) -> Option<Self> {
+-        // The first probes must be large relative to corner variation,
+-        // followed by substantially greater variation at broader scales.
+-        // Keep a strong initial joint fit on its original path.
+-        let initial = log[..3].iter().map(|p| p.value).min()?;
+-        let spread = log[..3].iter().map(|p| p.value).max()? - initial;
+-        let peak = log[3..3 + BLOCK]
+-            .iter()
+-            .map(|p| p.value.abs_diff(initial))
+-            .max()?;
+-        let joint = log[3 + BLOCK].value.min(log[4 + BLOCK].value);
+-        if peak as f64 * dimension as f64 <= 8. * spread as f64
+-            || initial.saturating_sub(joint) > peak.saturating_mul(8)
+-        {
+-            return None;
+-        }
+-        let window = &log[3 + BLOCK + 2..];
+-        let low = window.iter().map(|p| p.value).min()?;
+-        let high = window.iter().map(|p| p.value).max()?;
+-        let range = high - low;
+-        if range <= peak.saturating_mul(4) {
+-            return None;
+-        }
+-        // If even the worst recent trial beats the midpoint by more
+-        // than a third of this range, allow four intervals for refinement.
+-        let start = if log[0].value.saturating_sub(high) > range / 3 {
+-            4 * MAX_PERIOD
+-        } else {
+-            Self::WINDOW
+-        };
+-        Some(Self {
+-            start,
+-            columns: Vec::new(),
+-            choices: Vec::new(),
+-        })
+-    }
+-
+-    fn next(
+-        &mut self,
+-        model: &Surrogate,
+-        axes: &[usize],
+-        rng: &mut u64,
+-    ) -> Option<(Vec<u128>, u128)> {
+-        let log = &model.observations;
+-        let row = (log.len() - self.start) % (Self::PROBES + 1);
+-        let first = log.len() - row;
+-        // Move the sampling center even when it loses. The global best
+-        // is tracked separately by search(), including every probe.
+-        let center = if first == self.start { 0 } else { first - 1 };
+-        let origin = &log[center].input;
+-        let decay = 1. + 2. * (first - self.start) as f64 / axes.len() as f64;
+-        if row < Self::PROBES {
+-            if row == 0 {
+-                // The two rounded offsets for an axis are shared by all
+-                // rows. Cache them in input order, leaving pinned axes zero.
+-                let radius = 0.035 / decay;
+-                self.columns.resize(origin.len(), 0);
+-                self.choices.resize(origin.len(), [0; 2]);
+-                for &j in axes {
+-                    let column = (2 + word(rng) as usize % (2 * (Self::PROBES - 1))) as u8;
+-                    self.columns[j] = column;
+-                    let span = model.spans[j];
+-                    let step = (span as f64 * radius).round() as u128;
+-                    self.choices[j] = [
+-                        origin[j].saturating_add(step).min(span),
+-                        origin[j].saturating_sub(step),
+-                    ];
+-                }
+-            }
+-            // The low bit of each signed Walsh column flips its sign.
+-            let mask = (2 * row + 1) as u8;
+-            let x = self
+-                .choices
+-                .iter()
+-                .zip(&self.columns)
+-                .map(|(pair, &column)| {
+-                    let side = (mask & column).count_ones() & 1;
+-                    pair[side as usize]
+-                })
+-                .collect();
+-            return Some(Visited::point(x));
+-        }
+-        let mut x = origin.clone();
+-        let mut values = [0.; Self::PROBES];
+-        walsh(&mut values, &log[first..]);
+-        let downhill = |&axis: &usize| {
+-            let column = self.columns[axis];
+-            let contrast = values[(column >> 1) as usize];
+-            if column & 1 == 0 {
+-                -contrast
+-            } else {
+-                contrast
+-            }
+-        };
+-        // Limit the displacement norm, so its RMS per axis falls
+-        // with the square root of the number of active coordinates.
+-        let norm =
+-            (axes.iter().map(downhill).map(|v| v * v).sum::<f64>() / Self::PROBES as f64).sqrt();
+-        if norm == 0. {
+-            return None;
+-        }
+-        for &j in axes {
+-            let direction = downhill(&j);
+-            let span = model.spans[j];
+-            x[j] = shifted(x[j], span, span as f64 * (0.09 / decay) * direction / norm);
+-        }
+-        Some(Visited::point(x))
+-    }
+-}
+-
+-fn walsh(values: &mut [f64], probes: &[Observation]) {
+-    let rows = values.len();
+-    debug_assert_eq!(probes.len(), rows);
+-    debug_assert!(rows.is_power_of_two());
+-    // Transform measured differences in O(rows log rows) using fixed
+-    // scratch space. Subtract before converting large offsets to f64.
+-    for (v, p) in values.iter_mut().zip(probes) {
+-        *v = delta(p.value, probes[0].value);
+-    }
+-    let mut half = 1;
+-    while half < rows {
+-        for chunk in values[..rows].chunks_exact_mut(2 * half) {
+-            let (left, right) = chunk.split_at_mut(half);
+-            for (a, b) in left.iter_mut().zip(right) {
+-                (*a, *b) = (*a + *b, *a - *b);
+-            }
+-        }
+-        half *= 2;
+-    }
+-}
+-
+ fn delta(x: u128, y: u128) -> f64 {
+     if x >= y {
+         (x - y) as f64

@@ -1,0 +1,113 @@
+pub fn graph_full(x: &[u8], send: &[u32], recv: &[u32], steps: usize) -> Run {
+    if !graph::valid_edges(x.len(), &send, &recv) {
+        return Run { a: 0, b: 0, rows: 0 };
+    }
+    let a = graph::full(&x, &send);
+    let n = deadline::graph_scan(a, steps);
+    Run { a: a, b: 0, rows: n }
+}
+
+pub fn graph_fast(x: &[u8], send: &[u32], recv: &[u32], steps: usize) -> Run {
+    let value = graph::validated_fast(&x, &send, &recv);
+    if value > 255 {
+        return Run { a: 0, b: 0, rows: 0 };
+    }
+    let a = value as u8;
+    let n = deadline::graph_fast(a, steps);
+    Run { a: a, b: 0, rows: n }
+}
+
+pub fn graph_equal(x: &[u8], send: &[u32], recv: &[u32], steps: usize) -> bool {
+    let a = graph_full(&x, &send, &recv, steps);
+    let b = graph_fast(&x, &send, &recv, steps);
+    assert a.a == b.a;
+    assert a.b == b.b;
+    assert a.rows == b.rows;
+    a.a == b.a && a.b == b.b && a.rows == b.rows
+}
+
+pub fn tree_full(x: &[u8], y: &[u8], steps: usize) -> Run {
+    if x.len() == 0 || x.len() != y.len() {
+        return Run { a: 0, b: 0, rows: 0 };
+    }
+    let state = forest::full(&x, &y);
+    let rows = deadline::tree_scan(state[0], state[1], steps);
+    Run { a: state[0], b: state[1], rows: rows }
+}
+
+pub fn tree_fast(x: &[u8], y: &[u8], steps: usize) -> Run {
+    if x.len() == 0 || x.len() != y.len() {
+        return Run { a: 0, b: 0, rows: 0 };
+    }
+    let state = forest::fast(&x, &y);
+    let rows = deadline::tree_fast(state[0], state[1], steps);
+    Run { a: state[0], b: state[1], rows: rows }
+}
+
+pub fn tree_equal(x: &[u8], y: &[u8], steps: usize) -> bool {
+    let a = tree_full(&x, &y, steps);
+    let b = tree_fast(&x, &y, steps);
+    assert a.a == b.a;
+    assert a.b == b.b;
+    assert a.rows == b.rows;
+    a.a == b.a && a.b == b.b && a.rows == b.rows
+}
+
+// The implementations choose a run before allocating. Both paths pass
+// the same arguments to the same materializer, even on allocation failure.
+pub fn graph_values(x: &[u8], send: &[u32], recv: &[u32], steps: usize, optimized: bool) -> Vec<u8> {
+    let r = if optimized {
+        graph_fast(&x, &send, &recv, steps)
+    } else {
+        graph_full(&x, &send, &recv, steps)
+    };
+    let out = repeat::graph(r.a, r.rows);
+    proof {
+        if out.len() > 0 {
+            assert out[0] == r.a;
+            assert out.len() == deadline::graph_rows(r.a, steps);
+            assert out.len() == deadline::graph_rows(out[0], steps);
+        }
+    }
+    out
+}
+
+pub fn tree_values(x: &[u8], y: &[u8], steps: usize, optimized: bool) -> Vec<u16> {
+    let r = if optimized {
+        tree_fast(&x, &y, steps)
+    } else {
+        tree_full(&x, &y, steps)
+    };
+    repeat::packed(r.a, r.b, r.rows)
+}
+
+pub fn tree_pairs(x: &[u8], y: &[u8], steps: usize, optimized: bool) -> Vec<[u8;2]> {
+    let r = if optimized {
+        tree_fast(&x, &y, steps)
+    } else {
+        tree_full(&x, &y, steps)
+    };
+    repeat::tree(r.a, r.b, r.rows)
+}
+
+#[test]
+fn veto_before_emission()
+    uses alloc
+{
+    let nodes = [2u8, 3];
+    let send = [1u32];
+    let recv = [0u32];
+    let out = graph_values(&nodes, &send, &recv, 500, true);
+    assert out.len() == 0;
+}
+
+#[test]
+fn bad_destination_after_saturation()
+    uses alloc
+{
+    let nodes = [200u8, 90];
+    let send = [1u32, 0, 1];
+    let recv = [0u32, 0, 2];
+    let out = graph_values(&nodes, &send, &recv, 9, false);
+    assert out.len() == 0;
+}

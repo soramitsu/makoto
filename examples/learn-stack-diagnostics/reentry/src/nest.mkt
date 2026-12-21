@@ -1,0 +1,276 @@
+pub fn laps(seed: u32, limit: u32) -> usize {
+    let n = if seed == u32::MAX { 0usize } else { (seed as usize) + 1 };
+    if limit == u32::MAX || (limit as usize) <= n {
+        return 0;
+    }
+    (limit as usize) - n
+}
+
+fn accepts(x: Mark, kind: u8, y: Mark) -> bool
+    ensures result == allowed(x, kind as int, y)
+{
+    if kind == 9 {
+        return x.phase == 2 && y.phase == 0 && x.event == 0;
+    }
+    if x.event == 1 {
+        return x.phase == 0 && y.phase == 1 && kind == 0;
+    }
+    if x.event == 2 {
+        return x.phase == 1 && y.phase == 2 && kind == 8;
+    }
+    x.event == 0 && (x.phase == y.phase || y.phase == 3)
+}
+
+fn consistent(p: &[Row], a: &[Mark], i: usize) -> bool
+    requires p.len() == a.len() && i < p.len()
+    ensures result ==> shape(p, a, i as int)
+{
+    let x = a[i];
+    let r = p[i];
+    if x.phase > 3
+        || x.event > 2
+        || (x.event == 1 && r.kind != 0)
+        || (x.event == 2 && r.kind != 8) {
+        return false;
+    }
+    if r.kind == 1 || r.kind == 2 || r.kind == 3 || r.kind == 7 || r.kind == 9 {
+        if r.arg >= a.len() || !accepts(x, r.kind, a[r.arg]) {
+            return false;
+        }
+    }
+    if r.kind != 1 && r.kind != 6 && r.kind != 7 && r.kind != 9 {
+        if i + 1 >= a.len() || !accepts(x, r.kind, a[i + 1]) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn certify(p: &[Row], a: &[Mark]) -> bool {
+    if p.len() != a.len() || a.len() == 0 || a[0].phase != 0 || !spine::certify(&p, false) {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < p.len()
+        invariant i <= p.len()
+        invariant forall |k in 0..i| shape(p, a, k as int)
+        decreases p.len() - i
+    {
+        if !consistent(&p, &a, i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+pub fn fits(seed: u32, limit: u32, external: usize, live: usize, room: usize) -> bool {
+    if external == 0 || external > usize::MAX - 128 {
+        return false;
+    }
+    spine::fits(live, room, laps(seed, limit), external + 128)
+}
+
+fn history(p: &[Row], h: &[usize], link: &[usize], k: usize) -> bool
+    requires 1 <= k && k < h.len() && h.len() == link.len()
+    requires h[k - 1] < p.len() && h[k] < p.len()
+    ensures result ==> spine::dynamic(p, h, link, k as int)
+{
+    let x = p[h[k - 1]];
+    if x.kind == 3 || x.kind == 7 || x.kind == 9 {
+        return link[k] == k && h[k] == x.arg;
+    }
+    let save = link[k - 1];
+    if x.kind == 6 {
+        return save > 0
+            && save < k
+            && h[save - 1] < p.len()
+            && p[h[save - 1]].kind == 3
+            && h[k] == h[save - 1] + 1
+            && link[k] == link[save - 1];
+    }
+    link[k] == save
+        && (((x.kind == 1 || x.kind == 2) && h[k] == x.arg)
+            || (x.kind != 1 && h[k] == h[k - 1] + 1))
+}
+
+fn evidence(
+    p: &[Row],
+    a: &[Mark],
+    h: &[usize],
+    link: &[usize],
+    d: &[u32],
+    limit: u32,
+    k: usize,
+) -> bool
+    requires 1 <= k && k < h.len() && h.len() == link.len() && d.len() == h.len()
+    requires h[k - 1] < p.len() && p.len() == a.len()
+    ensures result ==> memory(p, a, h, link, d, limit as int, k as int)
+{
+    let i = h[k - 1];
+    let x = d[k - 1];
+    if a[i].event == 2 && (x >= limit || limit == u32::MAX) {
+        return false;
+    }
+    if a[i].event == 1 {
+        let next = if x == u32::MAX { 0u32 } else { x + 1 };
+        if d[k] != next {
+            return false;
+        }
+    } else if d[k] != x {
+        return false;
+    }
+    let save = link[k - 1];
+    if p[i].kind == 6 && (save == 0 || save >= k || d[k] != d[save - 1]) {
+        return false;
+    }
+    true
+}
+
+pub fn trace(p: &[Row], a: &[Mark], h: &[usize], link: &[usize], d: &[u32], limit: u32) -> bool {
+    if h.len() == 0
+        || h.len() != link.len()
+        || d.len() != h.len()
+        || h[0] != 0
+        || link[0] != 0
+        || !certify(&p, &a) {
+        return false;
+    }
+    let mut k = 1usize;
+    while k < h.len()
+        invariant 1 <= k && k <= h.len()
+        invariant forall |i in 0..k| h[i] < p.len()
+        invariant forall |i in 1..k| spine::dynamic(p, h, link, i as int)
+        invariant forall |i in 1..k| memory(p, a, h, link, d, limit as int, i as int)
+        decreases h.len() - k
+    {
+        if h[k] >= p.len()
+            || h[k - 1] >= p.len()
+            || !history(&p, &h, &link, k)
+            || !evidence(&p, &a, &h, &link, &d, limit, k) {
+            return false;
+        }
+        k = k + 1;
+    }
+    proof {
+        finite(p@, a@, h@, link@, d@, limit as int, h.len());
+    }
+    true
+}
+
+pub fn identity(p: &[Row], a: &mut [Mark]) -> bool {
+    if p.len() != 571 || a.len() != 571 || p[490].kind != 9 || p[490].arg != 195 {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < 571
+        invariant i <= 571 && a.len() == 571
+        decreases 571 - i
+    {
+        let phase = if i >= 500 && i < 504 {
+            3u8
+        } else if (i >= 279 && i <= 379) || (i >= 504 && i < 550) {
+            1u8
+        } else if (i >= 380 && i < 498) || i >= 550 {
+            2u8
+        } else {
+            0u8
+        };
+        let event = if i == 278 { 1u8 } else if i == 379 { 2u8 } else { 0u8 };
+        a[i] = Mark { phase: phase, event: event };
+        i = i + 1;
+    }
+    a[278].event == 1 && a[379].event == 2 && certify(&p, &a)
+}
+
+// A small graph with a returning child, an increment, a guard, a
+// retry loop and a retained call. The child has a balanced frame.
+fn example_run() -> bool {
+    let p = [
+        Row { kind: 4, arg: 496, depth: 0, base: 0 },
+        Row { kind: 0, arg: 0, depth: 496, base: 0 },
+        Row { kind: 3, arg: 6, depth: 496, base: 0 },
+        Row { kind: 8, arg: 1, depth: 496, base: 0 },
+        Row { kind: 2, arg: 4, depth: 496, base: 0 },
+        Row { kind: 9, arg: 0, depth: 496, base: 0 },
+        Row { kind: 4, arg: 32, depth: 0, base: 496 },
+        Row { kind: 5, arg: 32, depth: 32, base: 496 },
+        Row { kind: 6, arg: 0, depth: 0, base: 496 },
+    ];
+    let idle = Mark { phase: 0, event: 0 };
+    let raised = Mark { phase: 1, event: 0 };
+    let admitted = Mark { phase: 2, event: 0 };
+    let mut a = [
+        idle,
+        Mark { phase: 0, event: 1 },
+        raised,
+        Mark { phase: 1, event: 2 },
+        admitted,
+        admitted,
+        raised,
+        raised,
+        raised,
+    ];
+    let h = [0usize, 1, 2, 6, 7, 8, 3, 4, 4, 5, 0, 1, 2, 6, 7, 8, 3];
+    let mut link = [0usize, 0, 0, 3, 3, 3, 0, 0, 0, 0, 10, 10, 10, 13, 13, 13, 10];
+    let mut d = [0u32, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2];
+    if !trace(&p, &a, &h, &link, &d, 2) || trace(&p, &a, &h, &link, &d, 1) {
+        return false;
+    }
+    // A second increment may reach the guard, but cannot pass it.
+    if trace(&p, &a, &h, &link, &d, u32::MAX) {
+        return false;
+    }
+    link[6] = 3;
+    if trace(&p, &a, &h, &link, &d, 2) {
+        return false;
+    }
+    link[6] = 0;
+    d[10] = 0;
+    if trace(&p, &a, &h, &link, &d, 2) {
+        return false;
+    }
+    d[10] = 1;
+    d[2] = 0;
+    if trace(&p, &a, &h, &link, &d, 2) {
+        return false;
+    }
+    a[3] = raised;
+    if certify(&p, &a) {
+        return false;
+    }
+    a[3] = Mark { phase: 1, event: 2 };
+    a[1] = idle;
+    !certify(&p, &a)
+}
+
+fn wrap_case() -> bool {
+    let mut p = [
+        Row { kind: 0, arg: 0, depth: 0, base: 0 },
+        Row { kind: 8, arg: 1, depth: 0, base: 0 },
+        Row { kind: 9, arg: 0, depth: 0, base: 0 },
+    ];
+    let a = [Mark { phase: 0, event: 1 }, Mark { phase: 1, event: 2 }, Mark { phase: 2, event: 0 }];
+    let h = [0usize, 1, 2, 0, 1, 2, 0];
+    let link = [0usize, 0, 0, 3, 3, 3, 6];
+    let d = [u32::MAX, 0, 0, 0, 1, 1, 1];
+    if !trace(&p, &a, &h, &link, &d, 2) || trace(&p, &a, &h, &link, &d, 1) {
+        return false;
+    }
+    p[0].kind = 2;
+    p[0].arg = 2;
+    !certify(&p, &a)
+}
+
+fn boundaries() -> bool {
+    laps(4294967294, 4294967294) == 0
+        && laps(4294967295, 4294967294) == 4294967294
+        && !fits(0, 4, usize::MAX, 0, usize::MAX)
+        && !fits(0, 4, 1, usize::MAX, usize::MAX)
+        && fits(0, 0, 1, 0, 865)
+        && !fits(0, 0, 1, 0, 864)
+        && !fits(0, 4, 0, 0, usize::MAX)
+}
+example example_run() admits true;
+example wrap_case() admits true;
+example boundaries() admits true;

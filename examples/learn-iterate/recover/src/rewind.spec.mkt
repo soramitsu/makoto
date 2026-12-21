@@ -1,0 +1,438 @@
+// Tags 0 and 1 read an old channel or a literal. Higher tags operate on
+// earlier nodes, so the expression pool is a finite directed acyclic graph.
+#[derive(Copy)]
+pub struct Op {
+    pub tag: u8,
+    pub a: usize,
+    pub b: usize,
+    pub c: usize,
+    pub literal: i128,
+}
+
+spec fn magnitude(n: int) -> int {
+    if n < 0 { -n } else { n }
+}
+
+pub spec fn valid(op: Op, i: int, width: int) -> bool {
+    if op.tag == 0 {
+        op.a < width
+    } else if op.tag == 1 {
+        true
+    } else {
+        op.tag <= 7 && op.a < i && op.b < i && op.c < i
+    }
+}
+
+spec fn apply(tag: int, a: int, b: int, c: int) -> int {
+    if tag == 2 {
+        a + b
+    } else if tag == 3 {
+        a - b
+    } else if tag == 4 {
+        a * b
+    } else if tag == 5 {
+        if a < b { 1 } else { 0 }
+    } else if tag == 6 {
+        if a == b { 1 } else { 0 }
+    } else {
+        if a != 0 { b } else { c }
+    }
+}
+
+// Input tag 0 reads the single independent variable. The program
+// computes F; the recurrence handles the remaining state coordinate.
+spec fn expand(code: Seq<Op>, root: int, x: int, d: int) -> int
+    decreases d
+{
+    if d <= 0 {
+        0
+    } else if root < 0 || root >= code.len() {
+        0
+    } else {
+        let q = code[root];
+        if q.tag == 0 {
+            x
+        } else if q.tag == 1 {
+            q.literal as int
+        } else if q.a >= root || q.b >= root || q.c >= root {
+            0
+        } else {
+            apply(
+                q.tag as int,
+                expand(code, q.a as int, x, d - 1),
+                expand(code, q.b as int, x, d - 1),
+                expand(code, q.c as int, x, d - 1),
+            )
+        }
+    }
+}
+
+pub spec fn sample(code: Seq<Op>, root: int, a: int, b: int, t: int) -> int
+    decreases t
+{
+    if t <= 0 {
+        a
+    } else if t == 1 {
+        b
+    } else {
+        expr(code, root, sample(code, root, a, b, t - 1)) - sample(code, root, a, b, t - 2)
+    }
+}
+
+#[derive(Copy)]
+pub struct Anchor {
+    pub tick: usize,
+    pub a: i128,
+    pub b: i128,
+}
+
+pub spec fn left(code: Seq<Op>, root: int, anchor: Anchor) -> int {
+    sample(code, root, anchor.b as int, anchor.a as int, anchor.tick + 1)
+}
+pub spec fn right(code: Seq<Op>, root: int, anchor: Anchor) -> int {
+    sample(code, root, anchor.b as int, anchor.a as int, anchor.tick as int)
+}
+pub spec fn expr(code: Seq<Op>, root: int, x: int) -> int {
+    expand(code, root, x, root + 1)
+}
+
+#[derive(Copy)]
+pub struct State {
+    pub a: i128,
+    pub b: i128,
+}
+
+pub spec fn recovered(code: Seq<Op>, r: int, h: Anchor, s: State) -> bool {
+    s.a == left(code, r, h)
+        && s.b == right(code, r, h)
+        && sample(code, r, s.a as int, s.b as int, h.tick as int) == h.a
+        && sample(code, r, s.a as int, s.b as int, h.tick + 1) == h.b
+}
+
+/// Reverse the dynamics for one program from two successive readings.
+/// On success the state reproduces the anchor. The lemma unique excludes
+/// every other initial pair over mathematical integers.
+pub fn invert(code: &[Op], r: usize, h: Anchor, row: &mut [i128]) -> Option<State>
+    ensures match result {
+        Some(s) => recovered(code, r as int, h, s),
+        None => true,
+    };
+
+#[derive(Copy)]
+pub struct Reading {
+    pub episode: usize,
+    pub tick: usize,
+    pub lo: i128,
+    pub hi: i128,
+}
+pub spec fn predicted(code: Seq<Op>, r: int, h: Anchor, t: int) -> int {
+    sample(code, r, left(code, r, h), right(code, r, h), t)
+}
+spec fn penalty(code: Seq<Op>, r: int, anchors: Seq<Anchor>, q: Reading) -> int {
+    if q.episode >= anchors.len() {
+        1
+    } else {
+        let z = predicted(code, r, anchors[q.episode], q.tick as int);
+        if z < q.lo || z > q.hi { 1 } else { 0 }
+    }
+}
+pub spec fn errors(code: Seq<Op>, r: int, anchors: Seq<Anchor>, log: Seq<Reading>, n: int) -> int
+    decreases n
+{
+    if n <= 0 {
+        0
+    } else if n > log.len() {
+        0
+    } else {
+        errors(code, r, anchors, log, n - 1) + penalty(code, r, anchors, log[n - 1])
+    }
+}
+pub spec fn loss(
+    code: Seq<Op>,
+    bank: Seq<usize>,
+    anchors: Seq<Anchor>,
+    log: Seq<Reading>,
+    i: int,
+) -> int {
+    if i < 0 || i >= bank.len() {
+        log.len() + 1
+    } else {
+        errors(code, bank[i] as int, anchors, log, log.len())
+    }
+}
+
+#[derive(Copy)]
+pub struct Fit {
+    pub status: u8,
+    pub first: usize,
+    pub other: usize,
+    pub misses: usize,
+}
+spec fn bound(
+    code: Seq<Op>,
+    bank: Seq<usize>,
+    anchors: Seq<Anchor>,
+    log: Seq<Reading>,
+    k: int,
+    b: int,
+    f: int,
+    g: int,
+) -> bool {
+    let x = loss(code, bank, anchors, log, k);
+    x > b || (x == b && (k == f || g < bank.len()))
+}
+
+/// Status 0 is inconclusive, 1 excludes every candidate within budget,
+/// 2 identifies a unique minimum, and 3 gives two distinct minimizers.
+/// Both successful statuses reconstruct every seed for the first winner.
+pub fn learn(
+    code: &[Op],
+    bank: &[usize],
+    anchors: &[Anchor],
+    log: &[Reading],
+    budget: usize,
+    fast: bool,
+    seeds: &mut [State],
+    row: &mut [i128],
+) -> Fit
+    ensures result.status <= 3
+    ensures result.status > 0
+        ==> bank.len() > 0 && anchors.len() > 0 && anchors.len() == seeds.len()
+    ensures result.status == 1
+        ==> forall |k in 0..bank.len()| loss(code, bank, anchors, log, k) > budget
+    ensures result.status >= 2 ==> result.first < bank.len() && bank[result.first] < code.len()
+    ensures result.status >= 2
+        ==> result.misses <= budget
+            && result.misses == loss(code, bank, anchors, log, result.first as int)
+    ensures result.status >= 2
+        ==> forall |k in 0..bank.len()| loss(code, bank, anchors, log, k) >= result.misses
+    ensures result.status == 2
+        ==> forall |k in 0..bank.len()|
+            k != result.first ==> loss(code, bank, anchors, log, k) > result.misses
+    ensures result.status == 3
+        ==> result.first < result.other
+            && result.other < bank.len()
+            && result.misses == loss(code, bank, anchors, log, result.other as int)
+    ensures result.status >= 2
+        ==> forall |i in 0..anchors.len()|
+            recovered(code, bank[result.first] as int, anchors[i], seeds[i]);
+
+#[derive(Copy)]
+pub struct Forecast {
+    pub known: bool,
+    pub index: usize,
+    pub value: i128,
+}
+/// Fit first, then answer one held-out query. Any program tie abstains.
+pub fn forecast(
+    code: &[Op],
+    bank: &[usize],
+    anchors: &[Anchor],
+    log: &[Reading],
+    budget: usize,
+    episode: usize,
+    tick: usize,
+    seeds: &mut [State],
+    row: &mut [i128],
+) -> Forecast
+    ensures result.known
+        ==> episode < anchors.len() && episode < seeds.len() && result.index < bank.len()
+    ensures result.known
+        ==> recovered(code, bank[result.index] as int, anchors[episode], seeds[episode])
+    ensures result.known ==> loss(code, bank, anchors, log, result.index as int) <= budget
+    ensures result.known
+        ==> forall |k in 0..bank.len()|
+            k != result.index
+                ==> loss(code, bank, anchors, log, k)
+                    > loss(code, bank, anchors, log, result.index as int)
+    ensures result.known
+        ==> result.value
+            == predicted(code, bank[result.index] as int, anchors[episode], tick as int);
+
+// The second protocol accepts noisy exact pairs from a single episode.
+// No pair is trusted. A strict majority must be consistent.
+spec fn different(s: State, t: State) -> bool {
+    s.a != t.a || s.b != t.b
+}
+spec fn misses(seeds: Seq<State>, k: int, n: int) -> int
+    decreases n
+{
+    if n <= 0 {
+        0
+    } else if k < 0 || k >= seeds.len() || n > seeds.len() {
+        0
+    } else {
+        misses(seeds, k, n - 1) + (if different(seeds[k], seeds[n - 1]) { 1 } else { 0 })
+    }
+}
+spec fn vote_bound(seeds: Seq<State>, i: int, k: int, j: int, m: int) -> bool {
+    let v = misses(seeds, k, i);
+    if k < 0 || j < 0 || k >= seeds.len() || j >= seeds.len() {
+        false
+    } else if different(seeds[k], seeds[j]) {
+        2 * v >= i + m
+    } else {
+        2 * v >= i - m
+    }
+}
+
+pub spec fn agrees(code: Seq<Op>, r: int, h: Anchor, x: int, y: int) -> bool {
+    left(code, r, h) == x && right(code, r, h) == y
+}
+pub spec fn violations(code: Seq<Op>, r: int, obs: Seq<Anchor>, x: int, y: int, n: int) -> int
+    decreases n
+{
+    if n <= 0 {
+        0
+    } else if n > obs.len() {
+        0
+    } else {
+        violations(code, r, obs, x, y, n - 1)
+            + (if agrees(code, r, obs[n - 1], x, y) { 0 } else { 1 })
+    }
+}
+spec fn cost(code: Seq<Op>, r: int, obs: Seq<Anchor>, i: int) -> int {
+    if i < 0 || i >= obs.len() {
+        obs.len() + 1
+    } else {
+        violations(code, r, obs, left(code, r, obs[i]), right(code, r, obs[i]), obs.len())
+    }
+}
+pub spec fn absent(code: Seq<Op>, r: int, obs: Seq<Anchor>, budget: int) -> bool {
+    forall |i in 0..obs.len()| cost(code, r, obs, i) > budget
+}
+
+#[derive(Copy)]
+pub struct Consensus {
+    pub status: u8,
+    pub first: usize,
+    pub seed: State,
+    pub other: usize,
+    pub second: State,
+}
+spec fn feasible(
+    code: Seq<Op>,
+    bank: Seq<usize>,
+    obs: Seq<Anchor>,
+    b: int,
+    k: int,
+    s: State,
+) -> bool {
+    0 <= k
+        && k < bank.len()
+        && bank[k] < code.len()
+        && violations(code, bank[k] as int, obs, s.a as int, s.b as int, obs.len()) <= b
+}
+
+/// Recover from one episode with no trusted pair. At most budget of the
+/// supplied pairs may be corrupted. A tie means two feasible programs,
+/// even if one fits strictly more observations.
+pub fn consensus(
+    code: &[Op],
+    bank: &[usize],
+    obs: &[Anchor],
+    budget: usize,
+    fast: bool,
+    seeds: &mut [State],
+    row: &mut [i128],
+) -> Consensus
+    ensures result.status <= 3
+    ensures result.status > 0 ==> bank.len() > 0 && 2 * budget < obs.len()
+    ensures result.status == 1
+        ==> forall |k in 0..bank.len()| absent(code, bank[k] as int, obs, budget as int)
+    ensures result.status >= 2
+        ==> feasible(code, bank, obs, budget as int, result.first as int, result.seed)
+    ensures result.status == 2
+        ==> forall |k in 0..bank.len()|
+            k != result.first ==> absent(code, bank[k] as int, obs, budget as int)
+    ensures result.status == 3
+        ==> result.first < result.other
+            && feasible(code, bank, obs, budget as int, result.other as int, result.second);
+
+/// Query an already recovered state with a specific update.
+pub fn project(code: &[Op], r: usize, seed: State, tick: usize, row: &mut [i128]) -> Option<i128>
+    ensures match result {
+        Some(x) => x == sample(code, r as int, seed.a as int, seed.b as int, tick as int),
+        None => true,
+    };
+
+example invert(
+    [Op { tag: 0, a: 0, b: 0, c: 0, literal: 0 }],
+    0,
+    Anchor { tick: 0, a: 7, b: 9 },
+    [0] => [0],
+) admits Some(State { a: 7, b: 9 });
+example invert(
+    [Op { tag: 0, a: 0, b: 0, c: 0, literal: 0 }],
+    0,
+    Anchor { tick: 0, a: 7, b: 9 },
+    [0] => [0],
+) forbids Some(State { a: 9, b: 7 });
+example project(
+    [Op { tag: 0, a: 0, b: 0, c: 0, literal: 0 }],
+    0,
+    State { a: 7, b: 9 },
+    2,
+    [0] => [9],
+) admits Some(2);
+example project(
+    [Op { tag: 0, a: 0, b: 0, c: 0, literal: 0 }],
+    0,
+    State { a: 7, b: 9 },
+    2,
+    [0] => [9],
+) forbids Some(16);
+example learn(
+    [Op { tag: 0, a: 0, b: 0, c: 0, literal: 0 }],
+    [0],
+    [Anchor { tick: 0, a: 7, b: 9 }],
+    [],
+    0,
+    true,
+    [State { a: 0, b: 0 }] => [State { a: 7, b: 9 }],
+    [0] => [0],
+) admits Fit { status: 2, first: 0, other: 0, misses: 0 };
+example learn([], [], [], [], 0, true, [] => [], [] => []) forbids Fit {
+    status: 2,
+    first: 0,
+    other: 0,
+    misses: 0,
+};
+example forecast(
+    [Op { tag: 0, a: 0, b: 0, c: 0, literal: 0 }],
+    [0],
+    [Anchor { tick: 0, a: 7, b: 9 }],
+    [],
+    0,
+    0,
+    1,
+    [State { a: 0, b: 0 }] => [State { a: 7, b: 9 }],
+    [0] => [0],
+) admits Forecast { known: true, index: 0, value: 9 };
+example forecast([], [], [], [], 0, 0, 0, [] => [], [] => []) forbids Forecast {
+    known: true,
+    index: 0,
+    value: 0,
+};
+example consensus(
+    [Op { tag: 0, a: 0, b: 0, c: 0, literal: 0 }],
+    [0],
+    [Anchor { tick: 0, a: 7, b: 9 }],
+    0,
+    true,
+    [State { a: 0, b: 0 }] => [State { a: 7, b: 9 }],
+    [0] => [0],
+) admits Consensus {
+    status: 2,
+    first: 0,
+    seed: State { a: 7, b: 9 },
+    other: 0,
+    second: State { a: 7, b: 9 },
+};
+example consensus([], [], [], 0, true, [] => [], [] => []) forbids Consensus {
+    status: 2,
+    first: 0,
+    seed: State { a: 7, b: 9 },
+    other: 0,
+    second: State { a: 7, b: 9 },
+};

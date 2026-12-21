@@ -1,0 +1,237 @@
+// Read direct scalar member accesses from a single function and match
+// their exact paths to literal-index assignments in a record encoder.
+// The caller supplies both unmodified function declarations as bytes.
+struct ReadSet {
+    valid: bool,
+    count: usize,
+    fields: [usize; FIELDS],
+}
+
+#[derive(Copy)]
+struct ScanToken { lo: usize, hi: usize }
+
+fn scan_ident(c: u8) -> bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+// Return the next identifier, integer, punctuation or quoted string.
+// Treat a literal as one opaque token, so it cannot introduce a read.
+fn scan_token(s: &[u8], start: usize) -> ScanToken {
+    let n = s.len();
+    if start >= n { return ScanToken { lo: n, hi: n }; }
+    let mut line = false;
+    let mut block = 0usize;
+    let mut resume = start;
+    for i in start..n {
+        if i < resume { continue; }
+        let c = s[i];
+        let next = i +% 1;
+        if next > n { return ScanToken { lo: n, hi: 0 }; }
+        let mut d = 0u8;
+        if next < n { d = s[next]; }
+        if line {
+            if c == 10 || c == 13 { line = false; }
+            continue;
+        }
+        if c == 47 && d == 42 {
+            block = block +% 1;
+            resume = next +% 1;
+            continue;
+        }
+        if block > 0 {
+            if c == 42 && d == 47 {
+                block = block -% 1;
+                resume = next +% 1;
+            }
+            continue;
+        }
+        if c == 47 && d == 47 { line = true; continue; }
+        if c <= 32 { continue; }
+        if c == 34 {
+            let mut escape = false;
+            for j in next..n {
+                if escape { escape = false; continue; }
+                if s[j] == 92 { escape = true; continue; }
+                if s[j] == 34 { return ScanToken { lo: i, hi: j +% 1 }; }
+            }
+            return ScanToken { lo: n, hi: 0 };
+        }
+        let mut end = next;
+        if scan_ident(c) || (c >= 48 && c <= 57) {
+            for j in next..n {
+                let b = s[j];
+                if !scan_ident(b) && (b < 48 || b > 57) { break; }
+                end = j +% 1;
+            }
+        }
+        return ScanToken { lo: i, hi: end };
+    }
+    if block != 0 { return ScanToken { lo: n, hi: 0 }; }
+    ScanToken { lo: n, hi: n }
+}
+
+fn scan_equal(s: &[u8], a: ScanToken, t: &[u8], b: ScanToken) -> bool {
+    if a.lo >= a.hi || b.lo >= b.hi || a.hi > s.len() || b.hi > t.len() { return false; }
+    let n = a.hi -% a.lo;
+    if n != b.hi -% b.lo { return false; }
+    for k in 0usize..n {
+        let i = a.lo +% k;
+        let j = b.lo +% k;
+        if i >= s.len() || j >= t.len() || s[i] != t[j] { return false; }
+    }
+    true
+}
+
+fn scan_is(s: &[u8], a: ScanToken, word: &[u8]) -> bool {
+    scan_equal(&s, a, &word, ScanToken { lo: 0, hi: word.len() })
+}
+
+fn scan_parameter(s: &[u8], name: &[u8]) -> ScanToken {
+    let invalid = ScanToken { lo: 0, hi: 0 };
+    let mut decl = scan_token(&s, 0);
+    if scan_is(&s, decl, b"pub") { decl = scan_token(&s, decl.hi); }
+    if !scan_is(&s, decl, b"fn") { return invalid; }
+    let method = scan_token(&s, decl.hi);
+    if name.len() > 0 && !scan_is(&s, method, &name) { return invalid; }
+    let open = scan_token(&s, method.hi);
+    if !scan_is(&s, open, b"(") { return invalid; }
+    let arg = scan_token(&s, open.hi);
+    if arg.lo >= s.len() || !scan_ident(s[arg.lo]) { return invalid; }
+    let colon = scan_token(&s, arg.hi);
+    if !scan_is(&s, colon, b":") { return invalid; }
+    arg
+}
+
+// FIELDS denotes an invalid or nonliteral subscript.
+fn scan_index(s: &[u8], token: ScanToken) -> usize {
+    if token.lo >= token.hi || token.hi > s.len() { return FIELDS; }
+    let mut value = 0usize;
+    for i in token.lo..token.hi {
+        if s[i] < 48 || s[i] > 57 { return FIELDS; }
+        let digit = (s[i] -% 48) as usize;
+        if value > FIELDS / 10 || (value == FIELDS / 10 && digit >= FIELDS % 10) {
+            return FIELDS;
+        }
+        value = value *% 10 +% digit;
+    }
+    value
+}
+
+// Return the position immediately after a matching member chain.
+// Match identifiers exactly even when source and encoder use different
+// argument names or whitespace around the member separators.
+fn scan_members(s: &[u8], source_start: usize, t: &[u8], codec_start: usize) -> usize {
+    let mut a = source_start;
+    let mut b = codec_start;
+    for step in 0usize..s.len() {
+        let dot = scan_token(&s, a);
+        let sep = scan_token(&t, b);
+        if !scan_is(&s, dot, b".") {
+            if a == source_start || scan_is(&t, sep, b".") || scan_is(&s, dot, b"[") ||
+               scan_is(&s, dot, b"(") { return 0; }
+            return b;
+        }
+        if !scan_is(&t, sep, b".") { return 0; }
+        let lhs = scan_token(&s, dot.hi);
+        let rhs = scan_token(&t, sep.hi);
+        if lhs.lo >= s.len() || !scan_ident(s[lhs.lo]) || !scan_equal(&s, lhs, &t, rhs) { return 0; }
+        a = lhs.hi;
+        b = rhs.hi;
+    }
+    0
+}
+
+// Only direct scalar copies, widening casts and the encoder's boolean
+// form have known single-column semantics.
+fn scan_assignment(s: &[u8], at: usize, t: &[u8], arg: ScanToken, start: usize) -> bool {
+    let equals = scan_token(&t, start);
+    if !scan_is(&t, equals, b"=") { return false; }
+    let mut obj = scan_token(&t, equals.hi);
+    let flag = scan_is(&t, obj, b"if");
+    if flag { obj = scan_token(&t, obj.hi); }
+    if !scan_equal(&t, arg, &t, obj) { return false; }
+    let end = scan_members(&s, at, &t, obj.hi);
+    if end == 0 { return false; }
+    let mut tail = scan_token(&t, end);
+    if flag {
+        if !scan_is(&t, tail, b"{") { return false; }
+        let one = scan_token(&t, tail.hi);
+        let first = scan_token(&t, one.hi);
+        let alt = scan_token(&t, first.hi);
+        let second = scan_token(&t, alt.hi);
+        let zero = scan_token(&t, second.hi);
+        let close = scan_token(&t, zero.hi);
+        if !scan_is(&t, one, b"1") || !scan_is(&t, first, b"}") ||
+           !scan_is(&t, alt, b"else") || !scan_is(&t, second, b"{") ||
+           !scan_is(&t, zero, b"0") || !scan_is(&t, close, b"}") { return false; }
+        tail = scan_token(&t, close.hi);
+    } else if scan_is(&t, tail, b"as") {
+        let ty = scan_token(&t, tail.hi);
+        if !scan_is(&t, ty, b"u64") { return false; }
+        tail = scan_token(&t, ty.hi);
+    }
+    scan_is(&t, tail, b";")
+}
+
+fn scan_column(s: &[u8], at: usize, t: &[u8], arg: ScanToken) -> usize {
+    let mut found = FIELDS;
+    let mut pos = arg.hi;
+    for step in 0usize..t.len() {
+        let token = scan_token(&t, pos);
+        if token.hi < token.lo { return FIELDS; }
+        if token.hi == token.lo { break; }
+        pos = token.hi;
+        if !scan_is(&t, token, b"row") { continue; }
+        let open = scan_token(&t, pos);
+        if !scan_is(&t, open, b"[") { continue; }
+        let idx = scan_token(&t, open.hi);
+        let close = scan_token(&t, idx.hi);
+        if !scan_is(&t, close, b"]") { continue; }
+        if scan_assignment(&s, at, &t, arg, close.hi) {
+            if found != FIELDS { return FIELDS; }
+            found = scan_index(&t, idx);
+            if found == FIELDS { return FIELDS; }
+        }
+    }
+    found
+}
+
+fn analyze(source: &[u8], codec: &[u8], name: &[u8]) -> ReadSet {
+    let mut out = ReadSet { valid: false, count: 0, fields: [0; FIELDS] };
+    let arg = scan_parameter(&source, &name);
+    let encoded = scan_parameter(&codec, b"");
+    if name.len() == 0 || arg.hi == 0 || encoded.hi == 0 { return out; }
+    let mut pos = arg.hi;
+    let mut depth = 0usize;
+    let mut member = false;
+    for step in 0usize..source.len() {
+        let token = scan_token(&source, pos);
+        if token.hi <= token.lo { return out; }
+        pos = token.hi;
+        if scan_is(&source, token, b"{") { depth = depth +% 1; }
+        if depth == 0 { continue; }
+        if scan_is(&source, token, b"}") {
+            depth = depth -% 1;
+            if depth == 0 {
+                out.valid = out.count > 0;
+                return out;
+            }
+        }
+        if !member && scan_equal(&source, token, &source, arg) {
+            let field = scan_column(&source, pos, &codec, encoded);
+            if field >= FIELDS { return out; }
+            let mut seen = false;
+            for i in 0usize..out.count {
+                if i >= FIELDS { return out; }
+                if field == out.fields[i] { seen = true; }
+            }
+            if !seen {
+                if out.count >= FIELDS { return out; }
+                out.fields[out.count] = field;
+                out.count = out.count +% 1;
+            }
+        }
+        member = scan_is(&source, token, b".");
+    }
+    out
+}

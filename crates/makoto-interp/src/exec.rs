@@ -229,6 +229,7 @@ pub(crate) struct Machine<'p> {
     consts: BTreeMap<u32, Value>,
     // --- [0.2] the inputs of an execution beyond the console: allocation oracle, world.
     alloc_failure: AllocFailure,
+    pub(crate) failure_positions: Option<&'p [u64]>,
     alloc_rng: crate::sched::SplitMix64,
     pub(crate) allocations: u64,
     pub(crate) layouts: crate::layout::Layouts,
@@ -481,6 +482,7 @@ impl<'p> Machine<'p> {
             owning_locals: Vec::new(),
             consts: BTreeMap::new(),
             alloc_failure: options.alloc_failure,
+            failure_positions: None,
             alloc_rng: crate::sched::SplitMix64::new(alloc_seed ^ 0xa110_c0de),
             allocations: 0,
             layouts: crate::layout::Layouts::default(),
@@ -668,6 +670,9 @@ impl<'p> Machine<'p> {
     pub(crate) fn allocate(&mut self) -> bool {
         let index = self.allocations;
         self.allocations += 1;
+        if let Some(failures) = self.failure_positions {
+            return failures.binary_search(&index).is_err();
+        }
         match self.alloc_failure {
             AllocFailure::Never => true,
             AllocFailure::At(n) => index != n,

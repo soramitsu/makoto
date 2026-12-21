@@ -1,0 +1,209 @@
+lemma additive(x: int, y: int, n: int)
+    requires n >= 0
+    ensures copies(x + y, n) == copies(x, n) + copies(y, n)
+    decreases n
+{
+    if n > 0 {
+        additive(x, y, n - 1);
+        assert copies(x + y, n) == copies(x + y, n - 1) + x + y;
+        assert copies(x, n) == copies(x, n - 1) + x;
+        assert copies(y, n) == copies(y, n - 1) + y;
+    }
+}
+
+lemma distribute(a: int, x: int, y: int)
+    ensures scale(a, x + y) == scale(a, x) + scale(a, y)
+{
+    if a < 0 { additive(x, y, -a); } else { additive(x, y, a); }
+}
+
+lemma zero(a: int)
+    ensures scale(a, 0) == 0
+{
+    distribute(a, 0, 0);
+}
+
+// A linear combination of Newton tables advances as the same combination
+// of their entries. The identity is needed at every order, including the
+// implicit zero after the last stored coefficient.
+lemma lift(a: int, b: int, p: Seq<i128>, x: Seq<i128>, y: Seq<i128>, z: Seq<i128>,
+           k: int, n: int)
+    requires x.len() == y.len() && x.len() == p.len() && x.len() == z.len()
+    requires forall |j in 0..z.len()| basis::value(z, j + 1, 0)
+        == change(a, b, x[j] as int, y[j] as int, p[j] as int)
+    requires k >= 0 && n >= 0
+    ensures basis::value(z, k + 1, n) == change(a, b,
+        basis::value(x, k, n), basis::value(y, k, n), basis::value(p, k, n))
+    decreases n
+{
+    if k >= z.len() {
+        zero(a);
+        zero(b);
+        assert basis::value(z, k + 1, n) == 0;
+        assert basis::value(x, k, n) == 0;
+        assert basis::value(y, k, n) == 0;
+        assert basis::value(p, k, n) == 0;
+        assert change(a, b, 0, 0, 0) == 0;
+    } else if n == 0 {
+        assert basis::value(z, k + 1, 0) == change(a, b, x[k] as int, y[k] as int, p[k] as int);
+        assert basis::value(x, k, 0) == x[k];
+        assert basis::value(y, k, 0) == y[k];
+        assert basis::value(p, k, 0) == p[k];
+    } else {
+        lift(a, b, p, x, y, z, k, n - 1);
+        lift(a, b, p, x, y, z, k + 1, n - 1);
+        let u = basis::value(x, k, n - 1);
+        let v = basis::value(y, k, n - 1);
+        let dx = basis::value(x, k + 1, n - 1);
+        let dy = basis::value(y, k + 1, n - 1);
+        assert basis::value(x, k, n) == u + dx;
+        assert basis::value(y, k, n) == v + dy;
+        assert basis::value(p, k, n) == basis::value(p, k, n - 1) + basis::value(p, k + 1, n - 1);
+        assert basis::value(z, k + 1, n) == basis::value(z, k + 1, n - 1) + basis::value(z, k + 2, n - 1);
+        distribute(a, u, dx);
+        distribute(b, v, dy);
+    }
+}
+
+lemma extend(a: int, b: int, p: Seq<i128>, x: Seq<i128>, y: Seq<i128>, z: Seq<i128>, i: int)
+    requires x.len() == y.len() && x.len() == p.len() && x.len() == z.len()
+    requires 0 <= i && i < z.len()
+    requires forall |k in 0..i| basis::value(z, k + 1, 0)
+        == change(a, b, x[k] as int, y[k] as int, p[k] as int)
+    requires basis::value(z, i + 1, 0) == change(a, b, x[i] as int, y[i] as int, p[i] as int)
+    ensures forall |k in 0..i + 1| basis::value(z, k + 1, 0)
+        == change(a, b, x[k] as int, y[k] as int, p[k] as int)
+{
+    assert forall |k in 0..i + 1| basis::value(z, k + 1, 0)
+        == change(a, b, x[k] as int, y[k] as int, p[k] as int) by {
+        if k < i {
+            assert basis::value(z, k + 1, 0) == change(a, b, x[k] as int, y[k] as int, p[k] as int);
+        } else { assert k == i; }
+    };
+}
+
+/// Both polynomial trajectories agree with the coupled teacher at every
+/// mathematical nonnegative count. No observations occur in the premises.
+pub lemma induction(t: Loop, p: Seq<i128>, q: Seq<i128>, x: Seq<i128>, y: Seq<i128>, n: int)
+    requires x.len() > 0 && x.len() == y.len() && p.len() == x.len() && q.len() == x.len()
+    requires x[0] == t.x0 && y[0] == t.y0
+    requires forall |k in 0..x.len()| basis::value(x, k + 1, 0)
+        == change(t.xx as int, t.xy as int, x[k] as int, y[k] as int, p[k] as int)
+    requires forall |k in 0..y.len()| basis::value(y, k + 1, 0)
+        == change(t.yx as int, t.yy as int, x[k] as int, y[k] as int, q[k] as int)
+    requires n >= 0
+    ensures basis::value(x, 0, n) == teacher(t, p, q, n, true)
+    ensures basis::value(y, 0, n) == teacher(t, p, q, n, false)
+    decreases n
+{
+    if n == 0 {
+        assert teacher(t, p, q, n, true) == t.x0;
+        assert teacher(t, p, q, n, false) == t.y0;
+    } else {
+        induction(t, p, q, x, y, n - 1);
+        lift(t.xx as int, t.xy as int, p, x, y, x, 0, n - 1);
+        lift(t.yx as int, t.yy as int, q, x, y, y, 0, n - 1);
+        let u = teacher(t, p, q, n - 1, true);
+        let v = teacher(t, p, q, n - 1, false);
+        assert basis::value(x, 0, n) == u + basis::value(x, 1, n - 1);
+        assert basis::value(y, 0, n) == v + basis::value(y, 1, n - 1);
+        assert teacher(t, p, q, n, true) == u
+            + change(t.xx as int, t.xy as int, u, v, basis::value(p, 0, n - 1));
+        assert teacher(t, p, q, n, false) == v
+            + change(t.yx as int, t.yy as int, u, v, basis::value(q, 0, n - 1));
+    }
+}
+
+lemma increment(v: int, d: int, q: int, n: int)
+    requires n >= 0
+    ensures tangent(d, q, n + 1) == tangent(d, q, n) + q
+    ensures curve(v, d, q, n + 1) == curve(v, d, q, n) + tangent(d, q, n)
+    decreases n
+{
+    if n > 0 {
+        increment(v + d, d + q, q, n - 1);
+        assert tangent(d, q, n) == tangent(d + q, q, n - 1);
+        assert tangent(d, q, n + 1) == tangent(d + q, q, n);
+        assert curve(v, d, q, n) == curve(v + d, d + q, q, n - 1);
+        assert curve(v, d, q, n + 1) == curve(v + d, d + q, q, n);
+    } else {
+        assert tangent(d, q, 1) == tangent(d + q, q, 0);
+        assert curve(v, d, q, 1) == curve(v + d, d + q, q, 0);
+    }
+}
+
+// Taking two steps at once changes the first difference to 2d + q
+// and the second difference to 4q.
+lemma double_step(v: int, d: int, q: int, h: int)
+    requires h >= 0
+    ensures curve(v, d, q, 2 * h) == curve(v, 2 * d + q, 4 * q, h)
+    decreases h
+{
+    if h > 0 {
+        assert curve(v, d, q, 2 * h) == curve(v + d, d + q, q, 2 * h - 1);
+        assert curve(v + d, d + q, q, 2 * h - 1) == curve(v + 2 * d + q, d + 2 * q, q, 2 * (h - 1));
+        double_step(v + 2 * d + q, d + 2 * q, q, h - 1);
+        assert curve(v, 2 * d + q, 4 * q, h) == curve(v + 2 * d + q, 2 * d + 5 * q, 4 * q, h - 1);
+    }
+}
+
+lemma zero_tail(c: Seq<i128>, k: int, n: int)
+    requires k >= 3 && n >= 0
+    requires forall |j in 3..c.len()| c[j] == 0
+    ensures basis::value(c, k, n) == 0
+    decreases n
+{
+    if k < c.len() {
+        if n == 0 {
+            assert c[k] == 0;
+        } else {
+            zero_tail(c, k, n - 1);
+            zero_tail(c, k + 1, n - 1);
+            assert basis::value(c, k, n) == basis::value(c, k, n - 1) + basis::value(c, k + 1, n - 1);
+        }
+    }
+}
+
+lemma difference(c: Seq<i128>, k: int, n: int)
+    requires k >= 0 && n >= 0
+    ensures basis::value(c, k, n + 1) == basis::value(c, k, n) + basis::value(c, k + 1, n)
+{}
+
+lemma quadratic(c: Seq<i128>, v: int, d: int, q: int, n: int)
+    requires n >= 0
+    requires basis::value(c, 0, 0) == v && basis::value(c, 1, 0) == d && basis::value(c, 2, 0) == q
+    requires forall |j in 3..c.len()| c[j] == 0
+    ensures basis::value(c, 2, n) == q
+    ensures basis::value(c, 1, n) == tangent(d, q, n)
+    ensures basis::value(c, 0, n) == curve(v, d, q, n)
+    decreases n
+{
+    if n > 0 {
+        quadratic(c, v, d, q, n - 1);
+        increment(v, d, q, n - 1);
+        zero_tail(c, 3, n - 1);
+        difference(c, 0, n - 1);
+        difference(c, 1, n - 1);
+        difference(c, 2, n - 1);
+    }
+}
+
+lemma constant_rate(base: int, d: int, n: int)
+    requires n >= 0
+    ensures curve(base, d, 0, n) == base + copies(d, n)
+    decreases n
+{
+    if n > 0 {
+        constant_rate(base + d, d, n - 1);
+        assert curve(base, d, 0, n) == curve(base + d, d, 0, n - 1);
+        assert copies(d, n) == copies(d, n - 1) + d;
+    }
+}
+
+lemma negated(d: int, n: int)
+    requires n >= 0
+    ensures copies(-d, n) == -copies(d, n)
+{
+    additive(d, -d, n);
+    additive(0, 0, n);
+}

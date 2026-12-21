@@ -1,0 +1,115 @@
+// Sweep a changing parameter and compare the recurrence with its discovered
+// closed form. A separate row includes regenerating a trace and refitting.
+use carry::Loop;
+use carry::Rule;
+use carry::Transition;
+
+const PAIRS: u32 = 16;
+
+fn sample(x: u16, i: u16) -> Transition {
+    let before = 5 * (x as i32) + 7 + 3 * (i as i32);
+    let after = 2 * before - 3 * (i as i32) - 5 * (x as i32) - 4;
+    Transition { i: i, x: x, before: before, after: after }
+}
+
+fn train(t: Loop, x: u16) -> Option<Rule> {
+    let rows = [sample(x, 2), sample(x, 3), sample(x +% 1u16, 6)];
+    carry::discover(t, &rows)
+}
+
+fn check(t: Loop, p: Rule, x: u32, n: u32) -> bool {
+    if !carry::proves(t, p) { return false; }
+    let slow = carry::iterate(t, p, x, n);
+    let fast = carry::direct(p, x, n);
+    let expected = 5 * (x as i64) + 7 + 3 * (n as i64);
+    slow == expected && fast == expected
+}
+
+fn batch(t: Loop, p: Rule, n: u32, calls: u32, seed: u32,
+         cached: bool, refit: bool, checksum: &mut u64) -> i64
+    uses time
+{
+    if !carry::proves(t, p) { return -1; }
+    let mut x = seed;
+    let mut sum = 0u64;
+    let mut i = 0u32;
+    let start = os_steady_ms();
+    while i < calls
+        invariant i <= calls
+        decreases calls - i
+    {
+        x = x *% 1664525u32 +% 1013904223u32;
+        let score = if cached {
+            carry::direct(p, x, n)
+        } else if refit {
+            let q = match train(t, x as% u16) {
+                Some(v) => v,
+                None => { return -1; },
+            };
+            carry::direct(q, x, n)
+        } else {
+            carry::iterate(t, p, x, n)
+        };
+        sum = sum *% 31u64 +% (score as% u64);
+        i = i + 1;
+    }
+    let end = os_steady_ms();
+    checksum = sum;
+    if start < 0 || end <= start { return -1; }
+    end - start
+}
+
+fn measure(t: Loop, p: Rule, n: u32, calls: u32, refit: bool) -> bool
+    uses io, time
+{
+    if !check(t, p, 0, n) || !check(t, p, 65537, n) || !check(t, p, u32::MAX, n) {
+        return false;
+    }
+    let mut i = 0u32;
+    while i < PAIRS
+        invariant i <= PAIRS
+        decreases PAIRS - i
+    {
+        let seed = i *% 1013904223u32 +% 7u32;
+        let first = i % 2 == 1;
+        let mut sa = 0u64;
+        let mut sb = 0u64;
+        let a = batch(t, p, n, calls, seed, first, refit, &mut sa);
+        let b = batch(t, p, n, calls, seed, !first, refit, &mut sb);
+        if a <= 0 || b <= 0 || sa != sb { return false; }
+        if refit { print_str("refit "); } else { print_str("iterate "); }
+        print_uint(n as u64);
+        print_str(" ");
+        print_uint(calls as u64);
+        print_str(" ");
+        print_uint(i as u64);
+        if first { print_str(" direct "); } else { print_str(" baseline "); }
+        print_int(if first { b } else { a });
+        print_str(" ");
+        print_int(if first { a } else { b });
+        print_str(" ");
+        print_uint(sa);
+        println();
+        i = i + 1;
+    }
+    true
+}
+
+fn main() -> u8
+    uses io, time
+{
+    let t = Loop { seed: 5, base: 7, feedback: 2, clock: -3, input: -5, bias: -4 };
+    let p = match train(t, 65535) {
+        Some(v) => v,
+        None => { return 1; },
+    };
+    if p.slope != 3 || p.weight != 5 || p.offset != 7 { return 2; }
+    if !check(t, p, 8, 0) || !check(t, p, 3, 65537) { return 3; }
+    print_str("baseline steps calls pair first baseline_ms direct_ms checksum");
+    println();
+    if !measure(t, p, 8, 3500000, true) { return 4; }
+    if !measure(t, p, 1, 3500000, false) { return 5; }
+    if !measure(t, p, 8, 3500000, false) { return 6; }
+    if !measure(t, p, 64, 3500000, false) { return 7; }
+    0
+}

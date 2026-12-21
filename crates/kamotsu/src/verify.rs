@@ -430,7 +430,8 @@ pub fn verify_expected(ctx: &Ctx, ofuda_path: &Path, artifact_path: &Path, polic
     }
     r.status("Kotowari", format!("{}, {} and {} pass their source-checkable predicates", names[0], names[1], names[2]));
 
-    let verified = match crate::compiler::admit(&pkg, &g, &outcomes) {
+    // Verification must replay the presented evidence, not suggest switching profiles.
+    let verified = match crate::compiler::admit(&pkg, &g, &outcomes, crate::report::GoalHints::default()) {
         Ok(verified) => verified,
         Err(open) => {
             refusals.all(6, &open.diagnostics);

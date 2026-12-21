@@ -1,0 +1,250 @@
+fn main() -> u8
+    uses env, fs, io, alloc, time
+{
+    let mut file = [0u8; 4096];
+    let len = os_arg(1, &mut file);
+    if len <= 0 || len > 4096 {
+        return 2;
+    }
+    let mut buf: Vec<u8> = vec_new();
+    let reserved = vec_try_reserve(&mut buf, 17105393);
+    if !reserved {
+        return 4;
+    }
+    let mut k = 0usize;
+    while k < 17105393
+        invariant k <= 17105393 && capacity(buf) >= 17105393
+        decreases 17105393 - k
+    {
+        if buf.len() >= 17105393 {
+            return 4;
+        }
+        vec_push(&mut buf, 0u8);
+        k = k + 1;
+    }
+    if buf.len() != 17105393 {
+        return 4;
+    }
+    let i = read_file(&mut buf[0..17105393], &file[0..len as usize]);
+    if buf.len() != 17105393 || i != 17105392 {
+        return 3;
+    }
+    measure(&mut buf[0..17105392])
+}
+
+fn read_file(buf: &mut [u8], file: &[u8]) -> usize
+    uses fs
+{
+    let n = buf.len();
+    let h = os_open(&file, file.len(), 0);
+    if h < 0 {
+        return 0;
+    }
+    let mut i = 0usize;
+    let mut done = false;
+    while i < n
+        invariant i <= n && buf.len() == n
+        decreases n - i
+    {
+        let m = os_read(h, &mut buf, i, n - i);
+        if m == 0 {
+            done = true;
+            break;
+        }
+        if m < 0 || m > 17105393 {
+            break;
+        }
+        let count = m as usize;
+        if count > n - i {
+            break;
+        }
+        i = i + count;
+    }
+    let status = os_close(h);
+    if !done || i >= n || status < 0 {
+        return 0;
+    }
+    i
+}
+
+fn same(a: &[usize], b: &[usize]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut j = 0usize;
+    while j < a.len()
+        invariant j <= a.len()
+        decreases a.len() - j
+    {
+        if a[j] != b[j] {
+            return false;
+        }
+        j = j + 1;
+    }
+    true
+}
+
+// In-memory negative controls. The on-disk kernel is only read.
+fn damaged(data: &mut [u8], pos: usize, slot: usize) -> bool {
+    if pos >= data.len() {
+        return false;
+    }
+    let v = data[pos];
+    data[pos] = v +% 1u8;
+    let z = image::check(&data, slot, false, 0);
+    data[pos] = v;
+    z[0] == 0
+}
+
+fn controls(data: &mut [u8]) -> bool {
+    let uuid = damaged(&mut data, 6056, 39);
+    let starts = damaged(&mut data, 16731464, 39);
+    if !uuid || !starts {
+        return false;
+    }
+    let address = damaged(&mut data, 2265672 + 39 * 24, 39);
+    let discriminator = damaged(&mut data, 2265672 + 39 * 24 + 4, 39);
+    if !address || !discriminator {
+        return false;
+    }
+    let arity = damaged(&mut data, 2265672 + 75 * 24 + 20, 75);
+    let table = damaged(&mut data, 9599428, 75);
+    if !arity || !table {
+        return false;
+    }
+    let branch = damaged(&mut data, 9598916 + 4 * 47, 75);
+    let helper = damaged(&mut data, 3690952 + 4, 75);
+    if !branch || !helper {
+        return false;
+    }
+    let wait = damaged(&mut data, 9948700 + 4, 515);
+    let callback = damaged(&mut data, 9234660 + 18 * 4, 312);
+    if !wait || !callback {
+        return false;
+    }
+    let bad = image::check(&data, 75, false, 65537);
+    let unknown = image::check(&data, 1, true, 0);
+    bad[0] == 0 && unknown[0] == 0
+}
+
+fn cases() -> bool {
+    let mut tiny = [0u8; 128];
+    let a = image::batch(&tiny, false, 0);
+    let b = image::batch(&tiny, true, 0);
+    let ok = damaged(&mut tiny, 0, 39);
+    ok && tiny[0] == 0 && same(&a, &b) && a[0] == 0
+}
+
+example cases() admits true;
+
+// Times include re-decoding the bodies, checking the graph and comparing
+// every output component. Alternate order on consecutive trials.
+fn timed(data: &[u8], expected: &[usize], cached: bool, trial: usize) -> bool
+    uses time, io
+{
+    let start = os_steady_ms();
+    let mut h = 0u64;
+    let mut k = 0usize;
+    while k < 128
+        invariant k <= 128
+        decreases 128 - k
+    {
+        let a = image::batch(&data, cached, 0);
+        if !same(&a, &expected) {
+            return false;
+        }
+        let mut i = 0usize;
+        while i < 96
+            invariant i <= 96
+            decreases 96 - i
+        {
+            h = h *% 37u64 +% (a[i] as u64);
+            i = i + 1;
+        }
+        k = k + 1;
+    }
+    let finish = os_steady_ms();
+    if start < 0 || finish <= start {
+        return false;
+    }
+    if cached {
+        print_str("shared ");
+    } else {
+        print_str("separate ");
+    }
+    print_uint(trial as u64);
+    print_str(" ");
+    print_int(finish - start);
+    print_str(" ");
+    print_uint(h);
+    println();
+    true
+}
+
+fn measure(data: &mut [u8]) -> u8
+    uses io, time
+{
+    let ok_controls = controls(&mut data);
+    if !cases() || !ok_controls {
+        return 4;
+    }
+    let slots = [372usize, 312, 179, 89, 75, 20, 39, 81, 24, 25, 47, 43, 327, 515, 544, 516];
+    let peaks = [0usize, 32, 176, 64, 448, 0, 0, 0, 48, 48, 48, 48, 0, 256, 192, 176];
+    let out = image::batch(&data, true, 0);
+    print_str("slot rows visible direct indirect linked strict");
+    println();
+    let mut j = 0usize;
+    while j < 16
+        invariant j <= 16
+        decreases 16 - j
+    {
+        let slot = slots[j];
+        let a = image::check(&data, slot, false, 0);
+        let b = image::check(&data, slot, true, 0);
+        let c = image::check(&data, slot, false, 4096);
+        let closed = slot == 20 || slot == 39 || slot == 81 || slot == 327;
+        let mut col = 0usize;
+        while col < 6
+            invariant col <= 6
+            decreases 6 - col
+        {
+            print_uint(a[col] as u64);
+            print_str(" ");
+            col = col + 1;
+        }
+        if b[0] == 0 {
+            print_str("open");
+        } else {
+            print_str("closed");
+        }
+        println();
+        if a[0] != slot
+            || a[2] != peaks[j]
+            || c[0] != slot
+            || c[2] < 4096
+            || c[2] - 4096 != peaks[j] {
+            return 5;
+        }
+        if closed != (b[0] == slot) || closed != (a[3] == 0 && a[4] == 0) {
+            return 6;
+        }
+        if !same(&a, &out[j * 6..j * 6 + 6]) {
+            return 7;
+        }
+        j = j + 1;
+    }
+    print_str("method pair ms checksum");
+    println();
+    let mut i = 0usize;
+    while i < 16
+        invariant i <= 16
+        decreases 16 - i
+    {
+        let ok = timed(&data, &out, i % 4 == 1 || i % 4 == 2, i / 2);
+        if !ok {
+            return 8;
+        }
+        i = i + 1;
+    }
+    0
+}

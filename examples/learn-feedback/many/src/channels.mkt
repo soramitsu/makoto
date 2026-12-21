@@ -1,0 +1,268 @@
+fn compare(a: &[i64], b: &[i64], i: usize, j: usize, w: usize) -> i8
+    requires i + w <= a.len() && j + w <= b.len()
+    ensures result == order(a, b, i as int, j as int, w as int)
+{
+    let mut k = 0usize;
+    while k < w
+        invariant k <= w
+        invariant order(a, b, i as int, j as int, w as int) == order(a, b, i + k, j + k, w - k)
+        decreases w - k
+    {
+        let x = a[i + k];
+        let y = b[j + k];
+        if x < y {
+            return -1;
+        }
+        if x > y {
+            return 1;
+        }
+        proof {
+            advance(a, b, i + k, j + k, w - k);
+        }
+        k = k + 1;
+    }
+    0
+}
+
+fn layout(n: usize, w: usize, count: usize) -> bool
+    ensures result ==> count > 0 && w > 0 && n == (count as int) * (w as int)
+{
+    count > 0 && w > 0 && (n as u128) == (count as u128) * (w as u128)
+}
+
+pub fn dictionary(d: &[i64], w: usize, count: usize) -> bool {
+    if !layout(d.len(), w, count) {
+        return false;
+    }
+    let mut i = 1usize;
+    while i < count
+        invariant 1 <= i && i <= count
+        invariant forall |j in 1..i| earlier(d, w as int, j)
+        decreases count - i
+    {
+        if compare(&d, &d, (i - 1) * w, i * w, w) != -1 {
+            return false;
+        }
+        proof {
+            assert earlier(d, w as int, i as int);
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn lookup(d: &[i64], b: &[i64], w: usize, count: usize, j: usize) -> usize
+    requires w > 0 && d.len() == (count as int) * (w as int) && j + w <= b.len()
+    ensures result != usize::MAX
+        ==> result < count
+            && result == search(d, b, w as int, j as int, 0, count as int, count as int)
+            && order(d, b, (result as int) * (w as int), j as int, w as int) == 0
+{
+    let mut lo = 0usize;
+    let mut hi = count;
+    let mut fuel = count;
+    while lo < hi
+        invariant lo <= hi && hi <= count && hi - lo <= fuel
+        invariant search(d, b, w as int, j as int, lo as int, hi as int, fuel as int)
+            == search(d, b, w as int, j as int, 0, count as int, count as int)
+        decreases hi - lo
+    {
+        let p = lo + (hi - lo) / 2;
+        let offset = base(p, w, count, d.len());
+        let c = compare(&d, &b, offset, j, w);
+        proof {
+            bisect(d, b, w as int, j as int, lo as int, hi as int, fuel as int, p as int, c as int);
+        }
+        if c == 0 {
+            return p;
+        }
+        if c < 0 {
+            lo = p + 1;
+        } else {
+            hi = p;
+        }
+        fuel = fuel - 1;
+    }
+    usize::MAX
+}
+
+pub fn locate(d: &[i64], w: usize, count: usize, v: &[i64]) -> usize {
+    if !layout(d.len(), w, count) || v.len() != w {
+        return usize::MAX;
+    }
+    lookup(&d, &v, w, count, 0)
+}
+
+fn base(i: usize, w: usize, count: usize, n: usize) -> usize
+    requires i < count && n == (count as int) * (w as int)
+    ensures result == (i as int) * (w as int) && result + w <= n
+{
+    i * w
+}
+
+pub fn encode(d: &[i64], w: usize, count: usize, data: &[i64], keys: &mut [usize]) -> bool {
+    if !dictionary(&d, w, count) || !layout(data.len(), w, keys.len()) {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < keys.len()
+        invariant i <= keys.len() && data.len() == keys.len() * (w as int)
+        invariant forall |j in 0..i| encoded(d, data, w as int, count as int, j, keys[j] as int)
+        decreases keys.len() - i
+    {
+        let offset = base(i, w, keys.len(), data.len());
+        let k = lookup(&d, &data, w, count, offset);
+        if k == usize::MAX {
+            return false;
+        }
+        proof {
+            assert encoded(d, data, w as int, count as int, i as int, k as int);
+        }
+        save(&d, &data, w, count, &mut keys, i, k);
+        i = i + 1;
+    }
+    true
+}
+
+fn save(d: &[i64], data: &[i64], w: usize, count: usize, keys: &mut [usize], i: usize, k: usize)
+    requires i < keys.len()
+    requires forall |j in 0..i| encoded(d, data, w as int, count as int, j, keys[j] as int)
+    requires encoded(d, data, w as int, count as int, i as int, k as int)
+    ensures forall |j in 0..i + 1| encoded(d, data, w as int, count as int, j, keys[j] as int)
+{
+    keys[i] = k;
+    proof {
+        assert forall |j in 0..i + 1|
+            encoded(d, data, w as int, count as int, j, keys[j] as int) by {
+            if j < i {
+                assert old(keys)[j] == keys[j];
+                assert encoded(d, data, w as int, count as int, j, old(keys)[j] as int);
+            } else {
+                assert j == i;
+            }
+        };
+    }
+}
+
+pub fn learn(
+    d: &[i64],
+    w: usize,
+    log: &[Edge],
+    model: &mut [usize],
+    witnesses: &mut [usize],
+) -> bool {
+    if !dictionary(&d, w, model.len()) {
+        return false;
+    }
+    orbits::learn(&log, 1, &mut model, &mut witnesses)
+}
+
+pub fn prepare(
+    d: &[i64],
+    y: &[i64],
+    w: usize,
+    m: &[usize],
+    start: usize,
+    path: &mut [usize],
+    scratch: &mut [usize],
+) -> Orbit {
+    let bad = Orbit { size: 0, entry: 0 };
+    if d.len() != y.len() || !dictionary(&d, w, m.len()) {
+        return bad;
+    }
+    let mut i = 0usize;
+    while i < m.len()
+        invariant i <= m.len()
+        invariant forall |j in 0..i| agreement(d, y, w as int, m, j)
+        decreases m.len() - i
+    {
+        let offset = base(i, w, m.len(), y.len());
+        let k = lookup(&d, &y, w, m.len(), offset);
+        if k == usize::MAX || k != m[i] {
+            return bad;
+        }
+        proof {
+            assert agreement(d, y, w as int, m, i as int);
+        }
+        i = i + 1;
+    }
+    orbits::compile(&m, 1, start, &mut path, &mut scratch)
+}
+
+pub fn forecast(d: &[i64], w: usize, path: &[usize], o: Orbit, n: usize, c: usize) -> Option<i64> {
+    if c >= w || o.size > path.len() || o.entry >= o.size {
+        return None;
+    }
+    let id = orbits::forecast(&path, o, n);
+    read(&d, id, w, c)
+}
+
+fn read(d: &[i64], id: usize, w: usize, c: usize) -> Option<i64>
+    requires c < w
+    ensures match result {
+        Some(v) => (id as int) * (w as int) + c < d.len() && v == d[(id as int) * (w as int) + c],
+        None => (id as int) * (w as int) + w > d.len(),
+    }
+{
+    let end = (id as u128) * (w as u128) + (w as u128);
+    if end > (d.len() as u128) {
+        return None;
+    }
+    Some(d[id * w + c])
+}
+
+pub fn run(m: &[usize], start: usize, n: usize) -> usize {
+    if start >= m.len() {
+        return usize::MAX;
+    }
+    let mut i = 0usize;
+    let mut state = start;
+    while i < n
+        invariant i <= n && state < m.len()
+        invariant state == orbits::simulated(m, start as int, i as int)
+        decreases n - i
+    {
+        let k = m[state];
+        if k >= m.len() {
+            return usize::MAX;
+        }
+        proof {
+            step(m, start as int, i + 1, state as int);
+        }
+        state = k;
+        i = i + 1;
+    }
+    state
+}
+
+pub fn certified(
+    d: &[i64],
+    y: &[i64],
+    w: usize,
+    m: &[usize],
+    start: usize,
+    path: &mut [usize],
+    scratch: &mut [usize],
+    n: usize,
+    c: usize,
+) -> Option<i64> {
+    if c >= w {
+        return None;
+    }
+    let o = prepare(&d, &y, w, &m, start, &mut path, &mut scratch);
+    if o.size == 0 {
+        return None;
+    }
+    proof {
+        exact(d, y, w as int, m, start as int, path, o, n as int);
+    }
+    let id = orbits::forecast(&path, o, n);
+    proof {
+        bounds(id as int, w as int, m.len());
+    }
+    let v = d[id * w + c];
+    proof {
+        result_at(d, y, w as int, m, start as int, n as int, c as int, id as int, v as int);
+    }
+    Some(v)
+}

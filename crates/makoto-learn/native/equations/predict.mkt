@@ -1,0 +1,112 @@
+// Each feature contributes to one wrapping u32 sum. The coefficients
+// are whole words. There are no output positions or class decisions.
+const PLACES: usize = 41;
+
+#[derive(Copy)]
+struct Axis {
+    col: usize,
+    phase: usize,
+    length: usize,
+    levels: usize,
+}
+
+fn blank() -> Axis { Axis { col: 0, phase: 0, length: 0, levels: 1 } }
+
+struct Equation {
+    ready: bool,
+    base: usize,
+    width: usize,
+    axes: [Axis; SOURCES],
+    length: usize,
+    period: usize,
+    stride: usize,
+    terms: usize,
+    weights: [u32; TERMS],
+}
+
+fn empty_model() -> Equation {
+    Equation { ready: false, base: 0, width: 0, axes: [blank(); SOURCES],
+               length: 0, period: 0, stride: 0, terms: 0, weights: [0; TERMS] }
+}
+
+#[derive(Copy)]
+struct Vector {
+    x: [u32; TERMS],
+    y: u32,
+}
+
+// One intercept per context. A stream tuple of zero is the reference
+// at every place. Other tuples have free weights relative to that one.
+fn design(v: &mut Vector, model: &Equation, values: &[u64; SOURCES]) -> bool {
+    let width = model.width;
+    let length = model.length;
+    let base = model.base;
+    let period = model.period;
+    let n = model.terms;
+    if width > SOURCES || length > PLACES || period == 0 || period > PLACES ||
+       n == 0 || n > TERMS || base < 3 || base > 255 { return false; }
+    for i in 0usize..n { v.x[i] = 0; }
+    let mut context = 0usize;
+    let mut keys = [0usize; PLACES];
+    let mut dimension = 1usize;
+    for i in 0usize..width {
+        let a = model.axes[i];
+        let mut value = values[i];
+        if a.length == 0 {
+            if a.levels < 2 || a.levels > base || value >= (a.levels as u64) { return false; }
+            context = context *% a.levels +% (value as% usize);
+            if context >= TERMS { return false; }
+        } else {
+            if a.length != length || a.phase >= length { return false; }
+            dimension = dimension *% base;
+            if dimension > TERMS { return false; }
+            for j in 0usize..length {
+                let k = (j +% length -% a.phase) % length;
+                if k >= PLACES { return false; }
+                let code = (value % (base as u64)) as% usize;
+                keys[k] = keys[k] *% base +% code;
+                value = value / (base as u64);
+            }
+            if value > 0 { return false; }
+        }
+    }
+    let stride = model.stride;
+    if stride != 1 +% (dimension -% 1) *% period { return false; }
+    let start = context *% stride;
+    if start >= n || start >= TERMS { return false; }
+    v.x[start] = 1;
+    let mut mass = 1u32;
+    for j in 0usize..length {
+        let key = keys[j];
+        if key > 0 {
+            let index = start +% (j % period) *% (dimension -% 1) +% key;
+            if index >= n || index >= TERMS { return false; }
+            v.x[index] = v.x[index] +% mass;
+        }
+        if period == 1 { mass = mass *% (base as% u32); }
+    }
+    true
+}
+
+fn evaluate(model: &Equation, v: &Vector) -> u32 {
+    let n = model.terms;
+    if n > TERMS { return 0; }
+    let mut answer = 0u32;
+    for k in 0usize..n { answer = answer +% v.x[k] *% model.weights[k]; }
+    answer
+}
+
+fn predict(model: &Equation, row: &[u64; FIELDS]) -> Option<u32> {
+    let width = model.width;
+    if !model.ready || width > SOURCES { return None; }
+    let mut values = [0u64; SOURCES];
+    for i in 0usize..width {
+        let col = model.axes[i].col;
+        if col >= FIELDS { return None; }
+        values[i] = row[col];
+    }
+    let mut v = Vector { x: [0; TERMS], y: 0 };
+    let ok = design(&mut v, &model, &values);
+    if !ok { return None; }
+    Some(evaluate(&model, &v))
+}

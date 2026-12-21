@@ -1,0 +1,257 @@
+// Compare complete inference, including construction and disposal of owned rows.
+// Run a per-destination reference first. The timed loop alternates model order.
+use prune::State;
+
+const PAIRS: usize = 16;
+const LIMIT: usize = 4096;
+
+fn byte(x: u32) -> u8 {
+    if x > 255 { 255u8 } else { x as u8 }
+}
+
+fn oracle(x: &[u8], send: &[u32], recv: &[u32]) -> State {
+    if x.len() == 0 || x.len() > LIMIT || send.len() != recv.len() || send.len() > LIMIT {
+        return State { valid: false, intensity: 0, active: 0 };
+    }
+    let mut weights = [0u32; LIMIT];
+    let mut i: usize = 0;
+    while i < send.len()
+        invariant i <= send.len()
+        decreases send.len() - i
+    {
+        let u = send[i] as usize;
+        let v = recv[i] as usize;
+        if u >= x.len() || v >= x.len() {
+            return State { valid: false, intensity: 0, active: 0 };
+        }
+        weights[v] = weights[v] +% (x[u] as u32);
+        i = i + 1;
+    }
+    let mut intensity = 0u32;
+    let mut active = 0u32;
+    let mut j: usize = 0;
+    while j < x.len()
+        invariant j <= x.len()
+        decreases x.len() - j
+    {
+        let value = byte(weights[j]);
+        intensity = intensity +% (value as u32);
+        if value > 0 { active = active +% 1u32; }
+        j = j + 1;
+    }
+    State { valid: true, intensity: byte(intensity), active: byte(active) }
+}
+
+fn infer(x: &[u8], send: &[u32], recv: &[u32], steps: usize, pruned: bool) -> Vec<[u8; 2]>
+    uses alloc
+{
+    if pruned { return prune::graph(&x, &send, &recv, steps); }
+    model::graph_fast(&x, &send, &recv, steps)
+}
+
+fn matches(rows: &Vec<[u8; 2]>, n: usize, a: u8, b: u8) -> bool {
+    if rows.len() != n {
+        return false;
+    }
+    let mut k: usize = 0;
+    while k < rows.len()
+        invariant k <= rows.len()
+        decreases rows.len() - k
+    {
+        if rows[k][0] != a || rows[k][1] != b {
+            return false;
+        }
+        k = k + 1;
+    }
+    true
+}
+
+fn validate(x: &[u8], send: &[u32], recv: &[u32], steps: usize) -> bool
+    uses alloc
+{
+    let expected = oracle(&x, &send, &recv);
+    let actual = prune::readout(&x, &send, &recv);
+    let a = expected.intensity;
+    let b = expected.active;
+    if expected.valid != actual.valid || a != actual.intensity || b != actual.active {
+        return false;
+    }
+    let stop = 263usize + (a as usize) * 3usize + (b as usize) * 2usize;
+    let limits = [0usize, 1usize, steps, stop - 1, stop, stop + 1];
+    let mut i: usize = 0;
+    while i < limits.len()
+        invariant i <= limits.len()
+        decreases limits.len() - i
+    {
+        let cap = limits[i];
+        let count = if !expected.valid { 0usize } else if stop < cap { stop } else { cap };
+        let base = infer(&x, &send, &recv, cap, false);
+        let fast = infer(&x, &send, &recv, cap, true);
+        if !matches(&base, count, a, b) || !matches(&fast, count, a, b) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn batch(x: &[u8], send: &[u32], recv: &[u32], steps: usize, calls: usize,
+         pruned: bool, malformed: bool, digest: &mut u64) -> i64
+    uses alloc, time
+    requires steps >= 2
+{
+    let mut sum = 0u64;
+    let mut i: usize = 0;
+    let start = os_steady_ms();
+    while i < calls
+        invariant i <= calls
+        decreases calls - i
+    {
+        let cap = steps - i % 2;
+        let output = infer(&x, &send, &recv, cap, pruned);
+        let n = output.len();
+        if n == 0 {
+            if !malformed { return -1; }
+            sum = (sum *% 31u64) +% (cap as u64);
+        } else {
+            if malformed { return -1; }
+            let row = output[n - 1];
+            if row.len() != 2 { return -1; }
+            let word = (row[0] as u64) + (row[1] as u64) * 256u64;
+            sum = (sum *% 31u64) +% word +% ((n as u64) *% 65536u64);
+        }
+        i = i + 1;
+    }
+    let end = os_steady_ms();
+    digest = sum;
+    if start < 0 || end <= start { return -1; }
+    end - start
+}
+
+fn measure(x: &[u8], send: &[u32], recv: &[u32], steps: usize, calls: usize, mode: u8) -> bool
+    uses io, alloc, time
+    requires steps >= 2
+{
+    if !validate(&x, &send, &recv, steps) || !validate(&x, &send, &recv, steps - 1) {
+        return false;
+    }
+    let malformed = mode >= 4;
+    let mut i: usize = 0;
+    while i < PAIRS
+        invariant i <= PAIRS
+        decreases PAIRS - i
+    {
+        let first = i % 2 == 1;
+        let mut da = 0u64;
+        let mut db = 0u64;
+        let ta = batch(&x, &send, &recv, steps, calls, first, malformed, &mut da);
+        let tb = batch(&x, &send, &recv, steps, calls, !first, malformed, &mut db);
+        if ta <= 0 || tb <= 0 || da != db { return false; }
+        if mode == 0 { print_str("paired"); }
+        if mode == 1 { print_str("high"); }
+        if mode == 2 { print_str("collision"); }
+        if mode == 3 { print_str("zeros"); }
+        if mode == 4 { print_str("bad_source"); }
+        if mode == 5 { print_str("bad_target"); }
+        print_str(" ");
+        print_uint(x.len() as u64);
+        print_str(" ");
+        print_uint(send.len() as u64);
+        print_str(" ");
+        print_uint(steps as u64);
+        print_str(" ");
+        print_uint(calls as u64);
+        print_str(" ");
+        print_uint(i as u64);
+        if first { print_str(" pruned "); } else { print_str(" base "); }
+        print_int(if first { tb } else { ta });
+        print_str(" ");
+        print_int(if first { ta } else { tb });
+        print_str(" ");
+        print_uint(da);
+        println();
+        i = i + 1;
+    }
+    true
+}
+
+fn workload(n: usize, edges: usize, steps: usize, calls: usize, mode: u8) -> bool
+    uses io, alloc, time
+    requires 0 < edges && edges <= n && n <= LIMIT && steps >= 2
+{
+    let mut values = [0u8; LIMIT];
+    let mut send = [0u32; LIMIT];
+    let mut recv = [0u32; LIMIT];
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n
+        decreases n - i
+    {
+        values[i] = if mode == 3 || i % 4 == 3 { 0u8 } else { ((i % 3) as u8) + 1 };
+        send[i] = i as u32;
+        let dst = if mode == 1 { n - 1 - i / 2 } else if mode == 2 { n - 1 } else { i / 2 };
+        recv[i] = dst as u32;
+        i = i + 1;
+    }
+    // These faults come after both output channels have saturated.
+    if mode == 4 { send[edges - 1] = n as u32; }
+    if mode == 5 { recv[edges - 1] = n as u32; }
+    measure(&values[0..n], &send[0..edges], &recv[0..edges], steps, calls, mode)
+}
+
+
+// Exhaust all sender bytes with and without destination collisions. The oracle
+// builds independent per-destination sums and never stops at saturation.
+fn check_state(x: &[u8], send: &[u32], recv: &[u32]) -> bool {
+    let expected = oracle(&x, &send, &recv);
+    let actual = prune::readout(&x, &send, &recv);
+    expected.valid == actual.valid && expected.intensity == actual.intensity
+        && expected.active == actual.active
+}
+
+fn preflight() -> bool
+    uses alloc
+{
+    let edges = [0u32, 1];
+    let duplicate = [1u32, 1];
+    let mut i = 0usize;
+    while i < 65536
+        invariant i <= 65536
+        decreases 65536 - i
+    {
+        let nodes = [(i % 256) as u8, (i / 256) as u8];
+        if !check_state(&nodes, &edges, &duplicate) || !check_state(&nodes, &edges, &edges) {
+            return false;
+        }
+        i = i + 1;
+    }
+    let values = [1u8; 4097];
+    let ids = [0u32; 4097];
+    let none = [0u32; 0];
+    let zero = [0u8; 0];
+    validate(&zero, &none, &none, 2)
+        && validate(&values, &none, &none, 2)
+        && validate(&values[0..2], &ids, &ids, 2)
+        && validate(&values[0..2], &edges, &none, 2)
+        && validate(&values[0..2], &none, &edges, 2)
+        && validate(&values[0..2], &none, &none, 1000)
+}
+
+fn main() -> u8
+    uses io, alloc, time
+{
+    if !preflight() { return 11; }
+    print_str("shape nodes edges steps calls pair first base_ms pruned_ms checksum");
+    println();
+    if !workload(1, 1, 2, 800000, 0) { return 1; }
+    if !workload(31, 31, 80, 128000, 0) { return 2; }
+    if !workload(256, 256, 2048, 65536, 0) { return 3; }
+    if !workload(4096, 8, 16, 262144, 0) { return 4; }
+    if !workload(4096, 9, 16, 65536, 1) { return 5; }
+    if !workload(4096, 4096, 2048, 6144, 0) { return 6; }
+    if !workload(4096, 4096, 2048, 6144, 2) { return 7; }
+    if !workload(4096, 4096, 2048, 6144, 3) { return 8; }
+    if !workload(4096, 4096, 2048, 6144, 4) { return 9; }
+    if !workload(4096, 4096, 2048, 6144, 5) { return 10; }
+    0
+}

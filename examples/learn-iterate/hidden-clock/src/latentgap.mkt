@@ -1,0 +1,507 @@
+fn verify(r: &[Tick], m: &[State]) -> bool
+    requires m.len() > 0 && m.len() < usize::MAX
+    ensures result ==> learned(r, m)
+{
+    let mut i = 0usize;
+    while i < m.len()
+        invariant i <= m.len()
+        invariant forall |j in 0..i| m[j].next < m.len()
+        invariant forall |j in 0..i| backed(r, m[j], j)
+        decreases m.len() - i
+    {
+        let s = m[i];
+        if s.next >= m.len() || s.row >= r.len() {
+            return false;
+        }
+        let row = r[s.row];
+        if row.source != i || row.target != s.next || row.symbol != s.symbol {
+            return false;
+        }
+        proof {
+            assert forall |j in 0..i + 1| m[j].next < m.len() by {
+                if j < i {
+                    assert m[j].next < m.len();
+                } else {
+                    assert j == i;
+                }
+            };
+            assert forall |j in 0..i + 1| backed(r, m[j], j) by {
+                if j < i {
+                    assert backed(r, m[j], j);
+                } else {
+                    assert j == i;
+                }
+            };
+        }
+        i = i + 1;
+    }
+    let mut k = 0usize;
+    while k < r.len()
+        invariant k <= r.len()
+        invariant forall |j in 0..k| explains(m, r[j])
+        decreases r.len() - k
+    {
+        let z = r[k];
+        if z.source >= m.len() || m[z.source].next != z.target || m[z.source].symbol != z.symbol {
+            return false;
+        }
+        proof {
+            assert forall |j in 0..k + 1| explains(m, r[j]) by {
+                if j < k {
+                    assert explains(m, r[j]);
+                } else {
+                    assert j == k;
+                }
+            };
+        }
+        k = k + 1;
+    }
+    true
+}
+pub fn train(r: &[Tick], m: &mut [State]) -> bool {
+    if m.len() == 0 || m.len() == usize::MAX {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < m.len()
+        invariant i <= m.len()
+        decreases m.len() - i
+    {
+        m[i] = State { next: usize::MAX, symbol: 0, row: 0 };
+        i = i + 1;
+    }
+    let mut j = 0usize;
+    while j < r.len()
+        invariant j <= r.len()
+        decreases r.len() - j
+    {
+        let t = r[j];
+        if t.source >= m.len() {
+            return false;
+        }
+        m[t.source] = State { next: t.target, symbol: t.symbol, row: j };
+        j = j + 1;
+    }
+    verify(&r, &m)
+}
+
+fn replay(m: &[State], x: usize, d: usize) -> usize
+    requires valid(m) && x < m.len()
+    ensures mapped(m, x as int, d as int, result as int)
+{
+    let mut k = 0usize;
+    let mut z = x;
+    while k < d
+        invariant k <= d && z < m.len() && z == run(m, x as int, k as int)
+        decreases d - k
+    {
+        proof {
+            next_valid(m@, z as int);
+            assert run(m, x as int, k + 1) == step(m, z as int);
+        }
+        z = m[z].next;
+        k = k + 1;
+    }
+    z
+}
+
+fn measure(m: &[State], r: &[Reading], p: &[usize], x: usize, d: usize, fast: bool) -> Option<i32>
+    requires valid(m) && p.len() == m.len() && x < m.len() && d > 0
+    requires fast ==> forall |j in 0..m.len()| mapped(m, j, d as int, p[j] as int)
+    ensures match result {
+        Some(y) => witness(m, r, x as int, d as int, y as int),
+        None => !fits(m, r, x as int, d as int, r.len()),
+    }
+{
+    let mut i = 0usize;
+    let mut z = x;
+    while i < r.len()
+        invariant i <= r.len() && z < m.len() && z == run(m, x as int, i * d)
+        invariant fits(m, r, x as int, d as int, i as int)
+        decreases r.len() - i
+    {
+        let y = m[z].symbol;
+        proof {
+            assert observation(m, x as int, d as int, i as int) == y;
+            assert fits(m, r, x as int, d as int, i + 1) == accepts(r[i], y as int);
+        }
+        if y < r[i].lo || y > r[i].hi {
+            proof {
+                later(m@, r@, x as int, d as int, i + 1, r.len());
+            }
+            return None;
+        }
+        proof {
+            march(m@, x as int, d as int, i as int);
+            assert run(m, x as int, (i + 1) * d) == run(m, z as int, d as int);
+        }
+        if fast {
+            proof {
+                lookup(m@, p@, z as int, d as int);
+            }
+            z = p[z];
+        } else {
+            z = replay(&m, z, d);
+        }
+        i = i + 1;
+    }
+    Some(m[z].symbol)
+}
+
+fn include(
+    m: &[State],
+    r: &[Reading],
+    p: &[usize],
+    x: usize,
+    d: usize,
+    fast: bool,
+    c: Choice,
+) -> Choice
+    requires valid(m) && p.len() == m.len() && x < m.len() && d > 0
+    requires fast ==> forall |j in 0..m.len()| mapped(m, j, d as int, p[j] as int)
+    requires solved(m, r, x as int, d - 1, c)
+    ensures solved(m, r, x as int, d as int, result)
+{
+    if c.alternate > 0 {
+        proof {
+            assert includes(m, r, x as int, d as int, c);
+        }
+        return c;
+    }
+    let y = match measure(&m, &r, &p, x, d, fast) {
+        Some(v) => v,
+        None => {
+            proof {
+                assert !fits(m, r, x as int, d as int, r.len());
+                assert includes(m, r, x as int, d as int, c);
+            }
+            return c;
+        },
+    };
+    if c.gap == 0 {
+        let z = Choice { gap: d, next: y, alternate: 0, different: 0 };
+        proof {
+            promote(m@, r@, x as int, d - 1, c, z);
+        }
+        return z;
+    }
+    if c.next == y {
+        return c;
+    }
+    let z = Choice { gap: c.gap, next: c.next, alternate: d, different: y };
+    proof {
+        promote(m@, r@, x as int, d - 1, c, z);
+    }
+    z
+}
+fn initialize(m: &[State], r: &[Reading], p: &mut [usize], v: &mut [Choice])
+    requires m.len() == p.len() && m.len() == v.len()
+    ensures p.len() == old(p).len() && v.len() == old(v).len()
+    ensures forall |j in 0..m.len()| mapped(m, j, 0, p[j] as int)
+    ensures forall |j in 0..m.len()| solved(m, r, j, 0, v[j])
+{
+    let mut i = 0usize;
+    while i < m.len()
+        invariant i <= m.len()
+        invariant forall |j in 0..i| mapped(m, j, 0, p[j] as int)
+        invariant forall |j in 0..i| solved(m, r, j, 0, v[j])
+        decreases m.len() - i
+    {
+        p[i] = i;
+        let empty = Choice { gap: 0, next: 0, alternate: 0, different: 0 };
+        proof {
+            seed(m@, r@, v@, i as int, empty);
+        }
+        v[i] = empty;
+        proof {
+            assert forall |j in 0..i + 1| mapped(m, j, 0, p[j] as int) by {
+                if j < i {
+                    assert j != i;
+                } else {
+                    assert j == i;
+                }
+            };
+        }
+        i = i + 1;
+    }
+}
+fn advance(m: &[State], p: &mut [usize], d: usize)
+    requires valid(m) && p.len() == m.len()
+    requires forall |j in 0..m.len()| mapped(m, j, d as int, p[j] as int)
+    ensures p.len() == old(p).len()
+    ensures forall |j in 0..m.len()| mapped(m, j, d + 1, p[j] as int)
+{
+    let mut i = 0usize;
+    while i < m.len()
+        invariant i <= m.len()
+        invariant forall |j in 0..i| mapped(m, j, d + 1, p[j] as int)
+        invariant forall |j in i..m.len()| mapped(m, j, d as int, p[j] as int)
+        decreases m.len() - i
+    {
+        proof {
+            assert mapped(m, i as int, d as int, p[i] as int);
+        }
+        let x = m[p[i]].next;
+        proof {
+            next_valid(m@, p[i] as int);
+            assert run(m, i as int, d + 1) == step(m, p[i] as int);
+            power_store(m@, p@, d as int, i as int, x);
+        }
+        p[i] = x;
+        i = i + 1;
+    }
+}
+fn round(m: &[State], r: &[Reading], p: &[usize], v: &mut [Choice], d: usize, fast: bool)
+    requires valid(m) && p.len() == m.len() && v.len() == m.len() && d < m.len()
+    requires fast ==> forall |j in 0..m.len()| mapped(m, j, d + 1, p[j] as int)
+    requires forall |j in 0..m.len()| solved(m, r, j, d as int, v[j])
+    ensures v.len() == old(v).len()
+    ensures forall |j in 0..m.len()| solved(m, r, j, d + 1, v[j])
+{
+    let mut i = 0usize;
+    while i < m.len()
+        invariant i <= m.len()
+        invariant forall |j in 0..i| solved(m, r, j, d + 1, v[j])
+        invariant forall |j in i..m.len()| solved(m, r, j, d as int, v[j])
+        decreases m.len() - i
+    {
+        proof {
+            assert solved(m, r, i as int, d as int, v[i]);
+        }
+        let c = include(&m, &r, &p, i, d + 1, fast, v[i]);
+        proof {
+            choice_store(m@, r@, v@, d as int, i as int, c);
+        }
+        v[i] = c;
+        i = i + 1;
+    }
+}
+
+pub fn infer(m: &[State], r: &[Reading], fast: bool, p: &mut [usize], v: &mut [Choice]) {
+    initialize(&m, &r, &mut p, &mut v);
+    let mut d = 0usize;
+    while d < m.len()
+        invariant d <= m.len() && p.len() == m.len() && v.len() == m.len()
+        invariant fast ==> forall |j in 0..m.len()| mapped(m, j, d as int, p[j] as int)
+        invariant forall |j in 0..m.len()| solved(m, r, j, d as int, v[j])
+        decreases m.len() - d
+    {
+        if fast {
+            advance(&m, &mut p, d);
+        }
+        round(&m, &r, &p, &mut v, d, fast);
+        d = d + 1;
+    }
+}
+
+fn conflict(v: &[Choice], first: usize) -> usize
+    requires first < v.len()
+    ensures result <= v.len()
+    ensures result < v.len() ==> disagrees(v[first], v[result])
+    ensures result == v.len() ==> forall |j in 0..v.len()| !disagrees(v[first], v[j])
+{
+    let mut k = 0usize;
+    while k < v.len()
+        invariant k <= v.len()
+        invariant forall |j in 0..k| !disagrees(v[first], v[j])
+        decreases v.len() - k
+    {
+        if v[k].gap > 0 && (v[k].alternate > 0 || v[k].next != v[first].next) {
+            return k;
+        }
+        proof {
+            assert forall |j in 0..k + 1| !disagrees(v[first], v[j]) by {
+                if j < k {
+                    assert !disagrees(v[first], v[j]);
+                } else {
+                    assert j == k;
+                }
+            };
+        }
+        k = k + 1;
+    }
+    k
+}
+pub fn summarize(v: &[Choice]) -> Report {
+    let mut i = 0usize;
+    let mut starts = 0usize;
+    let mut first = v.len();
+    while i < v.len()
+        invariant i <= v.len() && starts <= i && starts == count(v, i as int)
+        invariant starts == 0 ==> first == v.len() && (forall |k in 0..i| v[k].gap == 0)
+        invariant starts > 0 ==> first < i && v[first].gap > 0
+        decreases v.len() - i
+    {
+        proof {
+            assert count(v, i + 1) == count(v, i as int) + (if v[i].gap > 0 { 1 } else { 0 });
+        }
+        if v[i].gap > 0 {
+            if starts == 0 {
+                first = i;
+            }
+            starts = starts + 1;
+        } else if starts == 0 {
+            proof {
+                assert forall |k in 0..i + 1| v[k].gap == 0 by {
+                    if k < i {
+                        assert v[k].gap == 0;
+                    } else {
+                        assert k == i;
+                    }
+                };
+            }
+        }
+        i = i + 1;
+    }
+    let other = if starts == 0 { v.len() } else { conflict(&v, first) };
+    let report = Report { starts: starts, first: first, conflict: other };
+    proof {
+        assert forall |k in 0..v.len()| accounts(v, report, k) by {
+            if starts == 0 {
+                assert v[k].gap == 0;
+            } else if other == v.len() {
+                assert !disagrees(v[first], v[k]);
+            }
+        };
+    }
+    report
+}
+
+// A five-cycle. States 0 and 2 emit the same symbol.
+fn examples(fast: bool) -> bool {
+    let log = [
+        Tick { source: 3, target: 4, symbol: 2 },
+        Tick { source: 1, target: 2, symbol: 1 },
+        Tick { source: 2, target: 3, symbol: 0 },
+        Tick { source: 4, target: 0, symbol: 3 },
+        Tick { source: 0, target: 1, symbol: 0 },
+        Tick { source: 2, target: 3, symbol: 0 },
+    ];
+    let mut m = [State { next: 9, symbol: -1, row: 9 }; 5];
+    let ok = train(&log, &mut m);
+    if !ok {
+        return false;
+    }
+    let mut p = [99usize; 5];
+    let mut v = [Choice { gap: 9, next: -1, alternate: 9, different: -1 }; 5];
+    let hidden = [
+        Reading { lo: 0, hi: 0 },
+        Reading { lo: -2147483648, hi: 2147483647 },
+        Reading { lo: 3, hi: 4 },
+        Reading { lo: 1, hi: 1 },
+    ];
+    infer(&m, &hidden, fast, &mut p, &mut v);
+    let one = summarize(&v);
+    if one.starts != 1 || one.first != 0 || one.conflict != 5 || v[0].gap != 2 || v[0].next != 2 {
+        return false;
+    }
+
+    let alias = [Reading { lo: 0, hi: 0 }, Reading { lo: 1, hi: 1 }, Reading { lo: 0, hi: 0 }];
+    infer(&m, &alias[0..2], fast, &mut p, &mut v);
+    let agreement = summarize(&v);
+    if agreement.starts != 2
+        || agreement.first != 0
+        || agreement.conflict != 5
+        || v[0].gap != 1
+        || v[2].gap != 4
+        || v[0].next != 0
+        || v[2].next != 0 {
+        return false;
+    }
+    infer(&m, &alias, fast, &mut p, &mut v);
+    let mixed = summarize(&v);
+    if mixed.starts != 2
+        || mixed.first != 0
+        || mixed.conflict != 2
+        || v[0].next != 2
+        || v[2].next != 3 {
+        return false;
+    }
+
+    let last = [Reading { lo: 3, hi: 3 }];
+    infer(&m, &last, fast, &mut p, &mut v);
+    let unknown = summarize(&v);
+    if unknown.starts != 1
+        || unknown.first != 4
+        || unknown.conflict != 4
+        || v[4].gap != 1
+        || v[4].next != 0
+        || v[4].alternate != 2
+        || v[4].different != 1 {
+        return false;
+    }
+    let impossible = [Reading { lo: 8, hi: 9 }];
+    infer(&m, &impossible, fast, &mut p, &mut v);
+    let bad = summarize(&v);
+    if bad.starts != 0 || bad.first != 5 || bad.conflict != 5 {
+        return false;
+    }
+    infer(&m, &alias[0..0], fast, &mut p, &mut v);
+    let empty = summarize(&v);
+    empty.starts == 5 && empty.first == 0 && empty.conflict == 1
+}
+example examples(true) admits true;
+example examples(false) admits true;
+
+// The transient never returns to its initial state. All later samples
+// are constant once a sufficiently long gap reaches the fixed point.
+fn transient(fast: bool) -> bool {
+    let mut m = [State { next: 0, symbol: 0, row: 0 }; 4];
+    let log = [
+        Tick { source: 0, target: 3, symbol: -1 },
+        Tick { source: 3, target: 1, symbol: 4 },
+        Tick { source: 1, target: 2, symbol: -1 },
+        Tick { source: 2, target: 2, symbol: 9 },
+    ];
+    let ok = train(&log, &mut m);
+    if !ok {
+        return false;
+    }
+    let mut v = [Choice { gap: 0, next: 0, alternate: 0, different: 0 }; 4];
+    let mut p = [0usize; 4];
+    let view = [Reading { lo: -1, hi: -1 }, Reading { lo: 9, hi: 9 }];
+    infer(&m, &view, fast, &mut p, &mut v);
+    let s = summarize(&v);
+    s.starts == 2
+        && s.conflict == 4
+        && v[0].gap == 3
+        && v[1].gap == 1
+        && v[1].next == 9
+        && v[0].next == 9
+}
+example transient(false) admits true;
+example transient(true) admits true;
+
+fn invalid() -> bool {
+    let mut m = [State { next: 0, symbol: 0, row: 0 }; 2];
+    let r = [
+        Tick { source: 0, target: 1, symbol: 0 },
+        Tick { source: 1, target: 0, symbol: 1 },
+        Tick { source: 0, target: 1, symbol: -1 },
+    ];
+    let bad = [Tick { source: 0, target: 2, symbol: 0 }, Tick { source: 1, target: 0, symbol: 1 }];
+    let out = [Tick { source: 3, target: 1, symbol: 0 }];
+    let a = train(&r, &mut m);
+    let b = train(&r[0..1], &mut m);
+    let c = train(&bad, &mut m);
+    let d = train(&out, &mut m);
+    let e = train(&r, &mut m[0..0]);
+    !a && !b && !c && !d && !e
+}
+example invalid() admits true;
+
+#[test]
+fn no_candidates() {
+    let v = [Choice { gap: 0, next: 7, alternate: 0, different: 0 }];
+    let s = summarize(&v);
+    assert s.starts == 0 && s.first == 1 && s.conflict == 1;
+}
+#[test]
+fn one_ambiguous_origin() {
+    let v = [Choice { gap: 1, next: 7, alternate: 2, different: 0 }];
+    let s = summarize(&v);
+    proof {
+        assert accounts(v, s, 0);
+    }
+    assert s.starts == 1 && s.first == 0 && s.conflict == 0;
+}

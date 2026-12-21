@@ -1,0 +1,447 @@
+use orbits::Pair;
+use orbits::Edge;
+use orbits::Orbit;
+use drift::Sample;
+
+const ROWS: usize = 64;
+const PAIRS: usize = 16;
+const DIRECT: u8 = 0;
+const CHECK: u8 = 1;
+const HOT: u8 = 2;
+const SEPARATE: u8 = 3;
+const VECTOR: u8 = 4;
+
+fn phase(x: usize) -> usize
+    requires x < 8
+    ensures result < 8
+{
+    if x < 4 { (x * x) % 8 } else { (11 - x) % 8 }
+}
+
+// Samples are computed by rank, independently of the teacher's state update.
+fn key(rank: usize) -> usize
+    requires rank < 64
+    ensures result < 64
+{
+    let x = rank / 8;
+    x * 8 + (rank % 8 + phase(x)) % 8
+}
+
+fn update(x: usize, y: usize, wrap: usize) -> Pair
+    requires x < 8 && y < 8 && wrap < 64
+{
+    if (y + 1) % 8 != phase(x) {
+        return Pair { x: x, y: (y + 1) % 8 };
+    }
+    if x == 7 {
+        return Pair { x: wrap / 8, y: (wrap % 8 + phase(wrap / 8)) % 8 };
+    }
+    Pair { x: x + 1, y: phase(x + 1) }
+}
+
+fn increment(x: usize, y: usize, c: usize) -> i64
+    requires x < 8 && y < 8 && c < 32
+{
+    let v = if x < 4 { x * y + x + y + 1 + c } else { x + y + c };
+    if c % 2 == 0 { v as i64 } else { 0 - (v as i64) }
+}
+
+fn observed(rank: usize, c: usize) -> i64
+    requires rank < 64 && c < 32
+    ensures -100 <= result && result <= 100
+{
+    let x = rank / 8;
+    let y = key(rank) % 8;
+    let v = if rank < 32 { (x + 1) * (y + 1) + c } else { c + y + x };
+    if c % 2 == 0 { v as i64 } else { 0 - (v as i64) }
+}
+
+fn generate(
+    t: &mut [Pair],
+    d: &mut [i64],
+    log: &mut [Edge],
+    obs: &mut [Sample],
+    w: usize,
+    wrap: usize,
+)
+    requires 1 <= w && w <= 32 && wrap < 64
+    requires t.len() == 64 && log.len() == 64 && d.len() == 64 * w && obs.len() == 64 * w
+{
+    let mut i = 0usize;
+    while i < 64
+        invariant i <= 64 && t.len() == 64 && log.len() == 64
+        invariant d.len() == 64 * w && obs.len() == 64 * w
+        decreases 64 - i
+    {
+        t[i] = update(i / 8, i % 8, wrap);
+        let next = if i < 63 { i + 1 } else { wrap };
+        log[i] = Edge { before: key(i), after: key(next) };
+        let mut c = 0usize;
+        while c < w
+            invariant c <= w && i < 64 && d.len() == 64 * w && obs.len() == 64 * w
+            decreases w - c
+        {
+            d[i * w + c] = increment(i / 8, i % 8, c);
+            let before = (i as i64) - (c as i64);
+            obs[i * w + c] = Sample { before: before, after: before + observed(i, c) };
+            c = c + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn validate(m: &[usize], delta: &[i64], b: &[i128], w: usize, o: Orbit, wrap: usize) -> bool
+    requires 1 <= w && w <= 32 && wrap < 64
+{
+    if o.entry != wrap || o.size != 64 {
+        return false;
+    }
+    let mut c = 0usize;
+    while c < w
+        invariant c <= w
+        decreases w - c
+    {
+        let mut n = 0usize;
+        let mut value = c as i64;
+        while n < 193
+            invariant n <= 193
+            invariant -100 * (n as int) <= value && value <= 32 + 100 * (n as int)
+            decreases 193 - n
+        {
+            let cached = drift::forecast(&b, w, o, n, c, c as i64);
+            if cached != Some(value as i128)
+                || drift::run(&m, &delta, w, 0, n, c, c as i64) != cached {
+                return false;
+            }
+            let rank = if n < 64 { n } else { wrap + (n - wrap) % (64 - wrap) };
+            if rank >= 64 {
+                return false;
+            }
+            value = value + observed(rank, c);
+            n = n + 1;
+        }
+        // The last machine count has the same increment as one period earlier.
+        let period = 64 - wrap;
+        let mut h = 0i64;
+        let mut i = wrap;
+        while i < 64
+            invariant i <= 64 && -100 * (i as int) <= h && h <= 100 * (i as int)
+            decreases 64 - i
+        {
+            h = h + observed(i, c);
+            i = i + 1;
+        }
+        let end = match drift::forecast(&b, w, o, usize::MAX, c, c as i64) {
+            Some(v) => v,
+            None => {
+                return false;
+            },
+        };
+        if end < -10000000000000000000000 || end > 10000000000000000000000 {
+            return false;
+        }
+        let prior = drift::forecast(&b, w, o, usize::MAX - period, c, c as i64);
+        if prior != Some(end - (h as i128)) {
+            return false;
+        }
+        c = c + 1;
+    }
+    true
+}
+
+fn scalar(
+    t: &[Pair],
+    d: &[i64],
+    w: usize,
+    m: &[usize],
+    delta: &[i64],
+    b: &[i128],
+    o: Orbit,
+    n: usize,
+    c: usize,
+    mode: u8,
+    path: &mut [usize],
+    scratch: &mut [usize],
+    cache: &mut [i128],
+) -> Option<i128>
+    requires c < 32
+{
+    if mode == DIRECT {
+        return drift::run(&m, &delta, w, 0, n, c, c as i64);
+    }
+    if mode == CHECK {
+        return drift::certified(
+            &t,
+            8,
+            &d,
+            w,
+            &m,
+            &delta,
+            0,
+            &mut path,
+            &mut scratch,
+            &mut cache,
+            n,
+            c,
+            c as i64,
+        );
+    }
+    drift::forecast(&b, w, o, n, c, c as i64)
+}
+
+fn fold(sum: u64, v: i128, k: usize) -> u64
+    requires k < 32
+{
+    if v < -10000000000000000000000 || v > 10000000000000000000000 {
+        return 0;
+    }
+    let x = (v + 10000000000000000000000) as u128;
+    let hashed = (x % 65521) as u64;
+    sum +% (hashed *% ((k as u64) + 3))
+}
+
+fn batch(
+    t: &[Pair],
+    d: &[i64],
+    w: usize,
+    m: &[usize],
+    delta: &[i64],
+    b: &[i128],
+    o: Orbit,
+    low: usize,
+    mode: u8,
+    calls: usize,
+    seed: usize,
+    digest: &mut u64,
+) -> i64
+    uses time
+    requires w > 0 && w <= 32 && low <= usize::MAX - 7
+{
+    let mut path = [0usize; 64];
+    let mut scratch = [0usize; 64];
+    let mut cache = [0i128; 2080];
+    let mut initial = [0i64; 32];
+    let mut out = [0i128; 32];
+    let mut c = 0usize;
+    while c < w
+        invariant c <= w && initial.len() == 32
+        decreases w - c
+    {
+        initial[c] = c as i64;
+        c = c + 1;
+    }
+    let mut sum = 0u64;
+    let mut i = 0usize;
+    let a = os_steady_ms();
+    while i < calls
+        invariant i <= calls && out.len() == 32
+        decreases calls - i
+    {
+        let k = (i +% seed) % 8;
+        let n = low + k;
+        if mode == VECTOR || mode == SEPARATE {
+            if mode == VECTOR {
+                let ok = drift::vector(&b, o, n, &initial[0..w], &mut out[0..w]);
+                if !ok {
+                    return -1;
+                }
+            }
+            let mut j = 0usize;
+            while j < w
+                invariant j <= w && out.len() == 32
+                decreases w - j
+            {
+                let x = if mode == VECTOR {
+                    out[j]
+                } else {
+                    match drift::forecast(&b, w, o, n, j, j as i64) {
+                        Some(v) => v,
+                        None => {
+                            return -1;
+                        },
+                    }
+                };
+                sum = fold(sum, x, j);
+                j = j + 1;
+            }
+        } else {
+            let channel = (k +% seed) % w;
+            let answer = scalar(
+                &t,
+                &d,
+                w,
+                &m,
+                &delta,
+                &b,
+                o,
+                n,
+                channel,
+                mode,
+                &mut path,
+                &mut scratch,
+                &mut cache,
+            );
+            match answer {
+                Some(v) => {
+                    sum = fold(sum, v, k);
+                },
+                None => {
+                    return -1;
+                },
+            }
+        }
+        i = i + 1;
+    }
+    let end = os_steady_ms();
+    digest = sum;
+    if a < 0 || end <= a {
+        return -1;
+    }
+    end - a
+}
+
+fn compare(
+    t: &[Pair],
+    d: &[i64],
+    w: usize,
+    m: &[usize],
+    delta: &[i64],
+    b: &[i128],
+    o: Orbit,
+    low: usize,
+    mode: u8,
+    calls: usize,
+) -> bool
+    uses io, time
+    requires 1 <= w && w <= 32 && low <= usize::MAX - 7
+{
+    let fast = if mode == SEPARATE { VECTOR } else { HOT };
+    let repeats = if mode == SEPARATE { calls } else { 1048576usize };
+    let mut i = 0usize;
+    while i < PAIRS
+        invariant i <= PAIRS
+        decreases PAIRS - i
+    {
+        let swap = i % 2 == 1;
+        let left = if swap { fast } else { mode };
+        let right = if swap { mode } else { fast };
+        let ca = if swap { repeats } else { calls };
+        let cb = if swap { calls } else { repeats };
+        let mut sa = 0u64;
+        let mut sb = 0u64;
+        let a = batch(&t, &d, w, &m, &delta, &b, o, low, left, ca, i, &mut sa);
+        let z = batch(&t, &d, w, &m, &delta, &b, o, low, right, cb, i, &mut sb);
+        if a < 1 || z < 1 || sa *% (cb as u64) != sb *% (ca as u64) {
+            return false;
+        }
+        if mode == SEPARATE {
+            print_str("scalar ");
+        } else if mode == CHECK {
+            print_str("certified ");
+        } else {
+            print_str("direct ");
+        }
+        print_uint(w as u64);
+        print_str(" ");
+        print_uint(o.entry as u64);
+        print_str(" ");
+        print_uint(low as u64);
+        print_str(" ");
+        print_uint(calls as u64);
+        print_str(" ");
+        print_uint(repeats as u64);
+        print_str(" ");
+        print_uint(i as u64);
+        print_str(" ");
+        if swap {
+            print_str("fast ");
+        } else {
+            print_str("baseline ");
+        }
+        print_int(if swap { z } else { a });
+        print_str(" ");
+        print_int(if swap { a } else { z });
+        print_str(" ");
+        print_uint(if swap { sa } else { sb });
+        println();
+        i = i + 1;
+    }
+    true
+}
+
+fn execute(
+    t: &[Pair],
+    d: &[i64],
+    log: &[Edge],
+    obs: &[Sample],
+    w: usize,
+    wrap: usize,
+    delta: &mut [i64],
+) -> bool
+    uses io, time
+    requires w > 0 && w <= 32 && wrap < 64
+{
+    let mut path = [0usize; 64];
+    let mut scratch = [0usize; 64];
+    let mut b = [0i128; 2080];
+    let mut model = [0usize; 64];
+    let fit = drift::learn(&log, &obs, w, &mut model, &mut delta, &mut scratch);
+    if !fit {
+        return false;
+    }
+    let o = drift::prepare(&t, 8, &d, w, &model, &delta, 0, &mut path, &mut scratch, &mut b);
+    if !validate(&model, &delta, &b, w, o, wrap) {
+        return false;
+    }
+    if !drift::verifies(&t, 8, &d, w, &model, &delta, 0, &path, o, &b) {
+        return false;
+    }
+    if w == 3 {
+        if !compare(&t, &d, w, &model, &delta, &b, o, 0, DIRECT, 1048576) {
+            return false;
+        }
+        if !compare(&t, &d, w, &model, &delta, &b, o, 60, DIRECT, 131072) {
+            return false;
+        }
+    }
+    if !compare(&t, &d, w, &model, &delta, &b, o, 65536, DIRECT, 128) {
+        return false;
+    }
+    if !compare(&t, &d, w, &model, &delta, &b, o, usize::MAX - 7, CHECK, 2048) {
+        return false;
+    }
+    let calls = if w == 3 { 262144usize } else if w == 8 { 131072usize } else { 32768usize };
+    compare(&t, &d, w, &model, &delta, &b, o, 1000000000, SEPARATE, calls)
+}
+
+fn workload(w: usize, wrap: usize) -> bool
+    uses io, time
+    requires 1 <= w && w <= 32 && wrap < 64
+{
+    let mut t = [Pair { x: 0, y: 0 }; 64];
+    let mut d = [0i64; 2048];
+    let mut log = [Edge { before: 0, after: 0 }; 64];
+    let mut obs = [Sample { before: 0, after: 0 }; 2048];
+    let mut delta = [0i64; 2048];
+    generate(&mut t, &mut d[0..64 * w], &mut log, &mut obs[0..64 * w], w, wrap);
+    execute(&t, &d[0..64 * w], &log, &obs[0..64 * w], w, wrap, &mut delta[0..64 * w])
+}
+
+fn main() -> u8
+    uses io, time
+{
+    print_str(
+        "baseline width entry low baseline_calls fast_calls pair first baseline_ms fast_ms checksum",
+    );
+    println();
+    if !workload(3, 0) {
+        return 1;
+    }
+    if !workload(8, 33) {
+        return 2;
+    }
+    if !workload(32, 63) {
+        return 3;
+    }
+    0
+}

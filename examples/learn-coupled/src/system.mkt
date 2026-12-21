@@ -1,0 +1,313 @@
+// Evaluate each signed rate via the same logarithmic stepper used by
+// the learned polynomial. Widen before negating the minimum signed byte.
+fn scaled(a: i8, v: i128) -> Option<i128>
+    ensures match result { Some(x) => x == scale(a as int, v as int), None => true, }
+{
+    let m = a as i16;
+    if m < 0 {
+        if v == i128::MIN { return None; }
+        let n = (0i16 - m) as usize;
+        proof {
+            negated(v as int, n as int);
+            constant_rate(0, -v, n as int);
+            assert curve(0, -v, 0, n as int) == scale(a as int, v as int);
+        }
+        return jump(0, 0i128 - v, 0, n);
+    }
+    let n = m as usize;
+    proof {
+        constant_rate(0, v as int, n as int);
+        assert curve(0, v as int, 0, n as int) == scale(a as int, v as int);
+    }
+    jump(0, v, 0, n)
+}
+
+fn delta(a: i8, b: i8, x: i128, y: i128, forcing: i128) -> Option<i128>
+    ensures match result {
+        Some(d) => d == change(a as int, b as int, x as int, y as int, forcing as int),
+        None => true,
+    }
+{
+    let dx = match scaled(a, x) { Some(v) => v, None => { return None; }, };
+    let dy = match scaled(b, y) { Some(v) => v, None => { return None; }, };
+    let total = match basis::add(dx, dy) { Some(v) => v, None => { return None; }, };
+    match basis::add(total, forcing) { Some(v) => Some(v), None => None, }
+}
+
+// The last comparison is essential. The difference above the top of a
+// finite table must be zero, even when the two feedback terms are not.
+fn row(a: i8, b: i8, forcing: &[i128], x: &[i128], y: &[i128], z: &[i128]) -> bool
+    requires x.len() == y.len() && x.len() == forcing.len() && x.len() == z.len()
+    ensures result ==> forall |k in 0..z.len()| basis::value(z, k + 1, 0)
+        == change(a as int, b as int, x[k] as int, y[k] as int, forcing[k] as int)
+{
+    let mut i: usize = 0;
+    while i < z.len()
+        invariant i <= z.len()
+        invariant forall |k in 0..i| basis::value(z, k + 1, 0)
+            == change(a as int, b as int, x[k] as int, y[k] as int, forcing[k] as int)
+        decreases z.len() - i
+    {
+        let next = if i + 1 < z.len() { z[i + 1] } else { 0i128 };
+        let d = match delta(a, b, x[i], y[i], forcing[i]) {
+            Some(v) => v,
+            None => { return false; },
+        };
+        if next != d { return false; }
+        proof {
+            assert basis::value(z, i + 1, 0) == next;
+            assert basis::value(z, i + 1, 0)
+                == change(a as int, b as int, x[i] as int, y[i] as int, forcing[i] as int);
+            extend(a as int, b as int, forcing@, x@, y@, z@, i as int);
+        }
+        i = i + 1;
+    }
+    true
+}
+
+pub fn proves(t: Loop, p: &[i128], q: &[i128], x: &[i128], y: &[i128]) -> bool {
+    if x.len() == 0 || x.len() != y.len() || x.len() != p.len() || x.len() != q.len() {
+        return false;
+    }
+    if t.x0 != x[0] || t.y0 != y[0] { return false; }
+    if !row(t.xx, t.xy, &p, &x, &y, &x) { return false; }
+    row(t.yx, t.yy, &q, &x, &y, &y)
+}
+
+pub fn discover(xs: &[i128], ys: &[i128], holdout: usize, x: &mut [i128],
+                y: &mut [i128], work: &mut [i128]) -> bool {
+    if holdout == 0 || holdout >= xs.len() || xs.len() != ys.len() { return false; }
+    if x.len() != y.len() || x.len() != xs.len() - holdout { return false; }
+    let a = trace::infer(&xs, holdout, &mut x, &mut work);
+    if let None = a { return false; }
+    let b = trace::infer(&ys, holdout, &mut y, &mut work);
+    if let None = b { return false; }
+    true
+}
+
+// The entire old state is passed by value. A partially updated x cannot
+// accidentally leak into the second row.
+fn transition(t: Loop, prior: State, px: i128, py: i128) -> Option<State>
+    ensures match result {
+        Some(v) => v.x == prior.x + change(t.xx as int, t.xy as int,
+            prior.x as int, prior.y as int, px as int)
+            && v.y == prior.y + change(t.yx as int, t.yy as int, prior.x as int, prior.y as int, py as int),
+        None => true,
+    }
+{
+    let dx = match delta(t.xx, t.xy, prior.x, prior.y, px) {
+        Some(d) => d, None => { return None; },
+    };
+    let dy = match delta(t.yx, t.yy, prior.x, prior.y, py) {
+        Some(d) => d, None => { return None; },
+    };
+    let nx = match basis::add(prior.x, dx) { Some(v) => v, None => { return None; }, };
+    let ny = match basis::add(prior.y, dy) { Some(v) => v, None => { return None; }, };
+    Some(State { x: nx, y: ny })
+}
+
+pub fn run(t: Loop, p: &[i128], q: &[i128], count: usize,
+           pw: &mut [i128], qw: &mut [i128]) -> Option<State> {
+    if p.len() == 0 || q.len() == 0 || pw.len() != p.len() || qw.len() != q.len() { return None; }
+    let fp = basis::predict(&p, 0, &mut pw);
+    if let None = fp { return None; }
+    let fq = basis::predict(&q, 0, &mut qw);
+    if let None = fq { return None; }
+    let mut state = State { x: t.x0, y: t.y0 };
+    let mut i: usize = 0;
+    while i < count
+        invariant i <= count && pw.len() == p.len() && qw.len() == q.len() && p.len() > 0 && q.len() > 0
+        invariant state.x == teacher(t, p, q, i as int, true)
+        invariant state.y == teacher(t, p, q, i as int, false)
+        invariant forall |k in 0..pw.len()| pw[k] == basis::value(p, k, i as int)
+        invariant forall |k in 0..qw.len()| qw[k] == basis::value(q, k, i as int)
+        decreases count - i
+    {
+        proof {
+            assert pw[0] == basis::value(p, 0, i as int);
+            assert qw[0] == basis::value(q, 0, i as int);
+            assert teacher(t, p, q, i + 1, true) == state.x
+                + change(t.xx as int, t.xy as int, state.x as int, state.y as int, pw[0] as int);
+            assert teacher(t, p, q, i + 1, false) == state.y
+                + change(t.yx as int, t.yy as int, state.x as int, state.y as int, qw[0] as int);
+        }
+        state = match transition(t, state, pw[0], qw[0]) {
+            Some(v) => v, None => { return None; },
+        };
+        if i + 1 == count { return Some(state); }
+        let ax = basis::advance(&p, i, &mut pw);
+        if !ax { return None; }
+        let ay = basis::advance(&q, i, &mut qw);
+        if !ay { return None; }
+        i = i + 1;
+    }
+    Some(state)
+}
+
+// Keep the mathematical answer unchanged while shortening the remaining
+// distance. For the last two steps, avoid unnecessary doubling and never
+// compute a first difference beyond the requested answer.
+fn jump(base: i128, slope: i128, second: i128, count: usize) -> Option<i128>
+    ensures match result {
+        Some(v) => v == curve(base as int, slope as int, second as int, count as int),
+        None => true,
+    }
+{
+    let mut v = base;
+    let mut d = slope;
+    let mut q = second;
+    let mut n = count;
+    while n > 0
+        invariant curve(v as int, d as int, q as int, n as int)
+            == curve(base as int, slope as int, second as int, count as int)
+        decreases n
+    {
+        if n > 2 && n % 2 == 0 {
+            let h = n / 2;
+            let d2 = match basis::add(d, d) { Some(a) => a, None => { return None; }, };
+            let dn = match basis::add(d2, q) { Some(a) => a, None => { return None; }, };
+            let q2 = match basis::add(q, q) { Some(a) => a, None => { return None; }, };
+            let qn = match basis::add(q2, q2) { Some(a) => a, None => { return None; }, };
+            proof {
+                assert 2 * h == n;
+                double_step(v as int, d as int, q as int, h as int);
+                assert curve(v as int, d as int, q as int, n as int)
+                    == curve(v as int, dn as int, qn as int, h as int);
+            }
+            d = dn;
+            q = qn;
+            n = h;
+        } else {
+            proof {
+                assert curve(v as int, d as int, q as int, n as int)
+                    == curve(v + d, d + q, q as int, n - 1);
+            }
+            let vn = match basis::add(v, d) { Some(a) => a, None => { return None; }, };
+            if n == 1 {
+                proof { assert curve(v + d, d + q, q as int, 0) == vn; }
+                return Some(vn);
+            }
+            d = match basis::add(d, q) { Some(a) => a, None => { return None; }, };
+            v = vn;
+            n = n - 1;
+        }
+    }
+    Some(v)
+}
+
+fn low_degree(c: &[i128]) -> bool
+    ensures result ==> forall |k in 3..c.len()| c[k] == 0
+{
+    if c.len() <= 3 { return true; }
+    let mut i: usize = 3;
+    while i < c.len()
+        invariant 3 <= i <= c.len()
+        invariant forall |k in 3..i| c[k] == 0
+        decreases c.len() - i
+    {
+        if c[i] != 0 { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn entry(c: &[i128], i: usize) -> i128
+    ensures result == basis::value(c, i as int, 0)
+{
+    if i < c.len() { c[i] } else { 0 }
+}
+
+fn evaluate(c: &[i128], n: usize, work: &mut [i128]) -> Option<i128>
+    requires c.len() > 0
+    ensures match result { Some(v) => v == basis::value(c, 0, n as int), None => true, }
+{
+    if low_degree(&c) {
+        let a = entry(&c, 0);
+        let d = entry(&c, 1);
+        let q = entry(&c, 2);
+        proof { quadratic(c@, a as int, d as int, q as int, n as int); }
+        return jump(a, d, q, n);
+    }
+    let y = basis::scalar(&c, n, &mut work);
+    match y { Some(v) => Some(v), None => None, }
+}
+
+pub fn forecast(x: &[i128], y: &[i128], count: usize, work: &mut [i128]) -> Option<State> {
+    if x.len() == 0 || x.len() != y.len() { return None; }
+    let a = evaluate(&x, count, &mut work);
+    let u = match a { Some(z) => z, None => { return None; }, };
+    let b = evaluate(&y, count, &mut work);
+    let v = match b { Some(z) => z, None => { return None; }, };
+    Some(State { x: u, y: v })
+}
+
+pub fn certified(t: Loop, p: &[i128], q: &[i128], x: &[i128], y: &[i128],
+                 count: usize, work: &mut [i128]) -> Option<State> {
+    if !proves(t, &p, &q, &x, &y) { return None; }
+    proof { induction(t, p@, q@, x@, y@, count as int); }
+    let out = forecast(&x, &y, count, &mut work);
+    match out { Some(v) => Some(v), None => None, }
+}
+
+#[test]
+fn rejects_wrong_initial_pair() {
+    let t = Loop { x0: 1, y0: 2, xx: 2, xy: 2, yx: -2, yy: -2 };
+    let p = [1i128, 0, 0];
+    let q = [0i128, 0, 0];
+    let a = [1i128, 7, 2];
+    let b = [3i128, -6, -2];
+    let ok = proves(t, &p, &q, &a, &b);
+    assert !ok;
+}
+
+#[test]
+fn rejects_missing_holdout() {
+    let xs = [1i128, 8, 17];
+    let ys = [2i128, -4, -12];
+    let mut x = [0i128; 3];
+    let mut y = [0i128; 3];
+    let mut work = [0i128; 3];
+    let ok = discover(&xs, &ys, 0, &mut x, &mut y, &mut work);
+    assert !ok;
+}
+
+pub fn window(x: &[i128], y: &[i128], start: usize, xs: &mut [i128], ys: &mut [i128],
+              xw: &mut [i128], yw: &mut [i128]) -> bool {
+    if x.len() == 0 || x.len() != y.len() || xw.len() != x.len() || yw.len() != y.len() ||
+        xs.len() != ys.len() { return false; }
+    if xs.len() == 0 { return true; }
+    if start > usize::MAX - (xs.len() - 1) { return false; }
+    let a = basis::predict(&x, start, &mut xw);
+    if let None = a { return false; }
+    let b = basis::predict(&y, start, &mut yw);
+    if let None = b { return false; }
+    let mut i: usize = 0;
+    while i + 1 < xs.len()
+        invariant i < xs.len() && xs.len() == ys.len() && start + xs.len() <= usize::MAX + 1
+        invariant 0 < xw.len() && 0 < yw.len() && xw.len() == x.len() && yw.len() == y.len()
+        invariant forall |k in 0..xw.len()| xw[k] == basis::value(x, k, start + i)
+        invariant forall |k in 0..yw.len()| yw[k] == basis::value(y, k, start + i)
+        invariant forall |k in 0..i| xs[k] == basis::value(x, 0, start + k)
+        invariant forall |k in 0..i| ys[k] == basis::value(y, 0, start + k)
+        decreases xs.len() - i
+    {
+        proof {
+            assert xw[0] == basis::value(x, 0, start + i);
+            assert yw[0] == basis::value(y, 0, start + i);
+        }
+        xs[i] = xw[0];
+        ys[i] = yw[0];
+        let ax = basis::advance(&x, start + i, &mut xw);
+        if !ax { return false; }
+        let ay = basis::advance(&y, start + i, &mut yw);
+        if !ay { return false; }
+        i = i + 1;
+    }
+    proof {
+        assert xw[0] == basis::value(x, 0, start + i);
+        assert yw[0] == basis::value(y, 0, start + i);
+    }
+    xs[i] = xw[0];
+    ys[i] = yw[0];
+    true
+}

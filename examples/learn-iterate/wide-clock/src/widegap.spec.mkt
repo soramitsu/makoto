@@ -1,0 +1,198 @@
+/// One closed sensor interval. The full signed range marks an unknown reading.
+#[derive(Copy)]
+pub struct Reading {
+    pub lo: i64,
+    pub hi: i64,
+}
+/// Entry p-1 covers every reachable sample orbit of period p.
+/// A zero state count excludes this period at the supplied size cap.
+#[derive(Copy)]
+pub struct Fit {
+    pub states: usize,
+    pub lo: i64,
+    pub hi: i64,
+}
+spec fn greater(a: int, b: int) -> int {
+    if a > b { a } else { b }
+}
+spec fn lesser(a: int, b: int) -> int {
+    if a < b { a } else { b }
+}
+pub spec fn sane(r: Seq<Reading>) -> bool {
+    forall |j in 0..r.len()| r[j].lo <= r[j].hi
+}
+/// Intersect readings j, j+p, j+2p and so on.
+spec fn low(r: Seq<Reading>, p: int, j: int, n: int) -> int
+    decreases n
+{
+    if n <= 0 {
+        -9223372036854775808
+    } else if j < 0 || j >= r.len() {
+        -9223372036854775808
+    } else {
+        let a = low(r, p, j + p, n - 1);
+        greater(r[j].lo as int, a)
+    }
+}
+spec fn high(r: Seq<Reading>, p: int, j: int, n: int) -> int
+    decreases n
+{
+    if n <= 0 {
+        9223372036854775807
+    } else if j < 0 || j >= r.len() {
+        9223372036854775807
+    } else {
+        let a = high(r, p, j + p, n - 1);
+        lesser(r[j].hi as int, a)
+    }
+}
+pub spec fn lower(r: Seq<Reading>, p: int, j: int) -> int {
+    low(r, p, j, r.len() + 1)
+}
+pub spec fn upper(r: Seq<Reading>, p: int, j: int) -> int {
+    high(r, p, j, r.len() + 1)
+}
+spec fn exact(r: Seq<Reading>, p: int, j: int, q: Reading) -> bool {
+    q.lo == lower(r, p, j) && q.hi == upper(r, p, j)
+}
+spec fn compatible(r: Seq<Reading>, p: int, j: int) -> bool {
+    lower(r, p, j) <= upper(r, p, j)
+}
+spec fn suffix(r: Seq<Reading>, p: int, a: int) -> bool {
+    forall |j in a..r.len()| compatible(r, p, j)
+}
+/// n states, first n-p transient, then a p-cycle.
+pub spec fn possible(r: Seq<Reading>, n: int, p: int) -> bool {
+    0 < p && p <= n && sane(r) && suffix(r, p, n - p)
+}
+/// The hidden state on sample t in canonical first-visit order.
+pub spec fn state(n: int, p: int, t: int) -> int
+    decreases t
+{
+    if t <= 0 {
+        0
+    } else {
+        let prev = state(n, p, t - 1);
+        if prev + 1 == n { n - p } else { prev + 1 }
+    }
+}
+pub spec fn predicts(r: Seq<Reading>, n: int, p: int, y: int) -> bool {
+    possible(r, n, p)
+        && lower(r, p, state(n, p, r.len())) <= y
+        && y <= upper(r, p, state(n, p, r.len()))
+}
+spec fn boundary(r: Seq<Reading>, p: int, a: int) -> bool {
+    0 <= a && a <= r.len() && suffix(r, p, a) && (a > 0 ==> !compatible(r, p, a - 1))
+}
+pub spec fn solved(r: Seq<Reading>, cap: int, p: int, c: Fit) -> bool {
+    c.states <= cap
+        && (c.states > 0) == possible(r, cap, p)
+        && (c.states > 0
+            ==> p <= c.states
+                && boundary(r, p, c.states - p)
+                && c.lo == lower(r, p, state(cap, p, r.len()))
+                && c.hi == upper(r, p, state(cap, p, r.len()))
+                && c.lo <= c.hi)
+}
+spec fn named(rows: Seq<Fit>, n: int, m: int) -> bool
+    decreases n
+{
+    if n <= 0 {
+        false
+    } else if n > rows.len() {
+        false
+    } else {
+        rows[n - 1].states == m || named(rows, n - 1, m)
+    }
+}
+spec fn below(m: int, c: Fit) -> bool {
+    c.states > 0 ==> 0 < m && m <= c.states
+}
+pub spec fn least(rows: Seq<Fit>, n: int, m: int) -> bool
+    requires 0 <= n && n <= rows.len()
+{
+    (m > 0 ==> named(rows, n, m)) && (forall |j in 0..n| below(m, rows[j]))
+}
+/// The output length is the size cap. Return the minimum compatible
+/// count over all periods or zero when no such orbit exists.
+pub fn fit(r: &[Reading], fast: bool, s: &mut [Reading], rows: &mut [Fit]) -> usize
+    requires s.len() == r.len()
+    ensures s.len() == old(s).len() && rows.len() == old(rows).len()
+    ensures forall |i in 0..rows.len()| solved(r, rows.len(), i + 1, rows[i])
+    ensures least(rows, rows.len(), result as int);
+example fit(
+    [Reading { lo: 1, hi: 5 }, Reading { lo: 3, hi: 7 }],
+    true,
+    [Reading { lo: 0, hi: 0 }, Reading { lo: 0, hi: 0 }] => [
+        Reading { lo: 3, hi: 5 },
+        Reading { lo: 3, hi: 7 },
+    ],
+    [Fit { states: 0, lo: 0, hi: 0 }] => [Fit { states: 1, lo: 3, hi: 5 }],
+) admits 1;
+example fit(
+    [Reading { lo: 1, hi: 5 }, Reading { lo: 3, hi: 7 }],
+    true,
+    [Reading { lo: 0, hi: 0 }, Reading { lo: 0, hi: 0 }] => [
+        Reading { lo: 3, hi: 5 },
+        Reading { lo: 3, hi: 7 },
+    ],
+    [Fit { states: 0, lo: 0, hi: 0 }] => [Fit { states: 1, lo: 3, hi: 6 }],
+) forbids 1;
+spec fn beats(a: Fit, b: Fit, low_end: bool) -> bool {
+    if low_end { a.lo <= b.lo } else { a.hi >= b.hi }
+}
+spec fn dominates(rows: Seq<Fit>, p: int, j: int, low_end: bool) -> bool
+    requires 0 <= p && p <= rows.len() && 0 <= j && j < rows.len()
+{
+    rows[j].states > 0 ==> p > 0 && beats(rows[p - 1], rows[j], low_end)
+}
+/// Return a period attaining the lowest or highest feasible forecast.
+/// Zero means no feasible period.
+pub fn extreme(rows: &[Fit], low_end: bool) -> usize
+    ensures result <= rows.len()
+    ensures result > 0 ==> rows[result - 1].states > 0
+    ensures forall |j in 0..rows.len()| dominates(rows, result as int, j, low_end);
+example extreme([Fit { states: 3, lo: 1, hi: 5 }, Fit { states: 2, lo: -4, hi: 0 }], true) admits 2;
+example extreme(
+    [Fit { states: 3, lo: 1, hi: 5 }, Fit { states: 2, lo: -4, hi: 0 }],
+    false,
+) forbids 2;
+
+spec fn covers(r: Seq<Reading>, p: int, j: int, y: int) -> bool {
+    lower(r, p, j) <= y && y <= upper(r, p, j)
+}
+spec fn measured(r: Seq<Reading>, i: int, y: int) -> bool {
+    if i < 0 || i >= r.len() { false } else { r[i].lo <= y && y <= r[i].hi }
+}
+spec fn sensor(r: Seq<Reading>, n: int, p: int, j: int, y: int) -> bool {
+    if j < n - p && j < r.len() { measured(r, j, y) } else { covers(r, p, j, y) }
+}
+spec fn profile(r: Seq<Reading>, s: Seq<i64>, p: int) -> bool {
+    forall |j in 0..s.len()| sensor(r, s.len(), p, j, s[j] as int)
+}
+pub spec fn signal(s: Seq<i64>, j: int) -> int {
+    if j < 0 || j >= s.len() { 0 } else { s[j] as int }
+}
+pub spec fn explains_trace(r: Seq<Reading>, s: Seq<i64>, p: int) -> bool {
+    0 < p
+        && p <= s.len()
+        && (forall |i in 0..r.len()| measured(r, i, signal(s, state(s.len(), p, i))))
+}
+spec fn active(r: Seq<Reading>, n: int, p: int, j: int, q: Reading) -> bool {
+    if j < 0 {
+        false
+    } else if j < n - p && j < r.len() {
+        q.lo == r[j].lo && q.hi == r[j].hi
+    } else {
+        exact(r, p, j, q)
+    }
+}
+/// Fill all n hidden sensors for the selected period and prediction.
+/// Success is equivalent to feasibility at exactly n states.
+pub fn realize(r: &[Reading], p: usize, y: i64, s: &mut [i64]) -> bool
+    ensures s.len() == old(s).len()
+    ensures result == predicts(r, s.len(), p as int, y as int)
+    ensures result
+        ==> explains_trace(r, s, p as int) && signal(s, state(s.len(), p as int, r.len())) == y;
+example realize([Reading { lo: 2, hi: 7 }], 1, 5, [0] => [5]) admits true;
+example realize([Reading { lo: 2, hi: 7 }], 1, 9, [0] => [9]) forbids true;

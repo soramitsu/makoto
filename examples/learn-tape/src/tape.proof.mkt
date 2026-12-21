@@ -1,0 +1,384 @@
+lemma action(a: Rule, b: Rule, h: Seq<int>)
+    requires same(a, b)
+    ensures append(h, a) == append(h, b)
+{}
+
+lemma one(t: Seq<Rule>, m: Seq<Rule>, k: int, x: Seq<u8>, start: int, origin: int, h: Seq<int>)
+    requires t.len() == m.len()
+    requires forall |i in 0..m.len()| aligned(t, m, i)
+    ensures tick(m, k, x, start, origin, h) == tick(t, k, x, start, origin, h)
+{
+    let i = slot(k, x, start, origin, h);
+    if 0 <= i && i < m.len() {
+        assert aligned(t, m, i);
+        action(t[i], m[i], h);
+    }
+}
+
+lemma unfold(m: Seq<Rule>, k: int, x: Seq<u8>, start: int, origin: int, n: int, h: Seq<int>)
+    requires n > 0 && h == history(m, k, x, start, origin, n - 1)
+    ensures history(m, k, x, start, origin, n) == tick(m, k, x, start, origin, h)
+{}
+
+pub lemma exact(t: Seq<Rule>, m: Seq<Rule>, k: int, x: Seq<u8>, start: int, origin: int, n: int)
+    requires t.len() == m.len()
+    requires forall |i in 0..m.len()| aligned(t, m, i)
+    requires n >= 0
+    ensures history(m, k, x, start, origin, n) == history(t, k, x, start, origin, n)
+    decreases n
+{
+    if n > 0 {
+        exact(t, m, k, x, start, origin, n - 1);
+        let h = history(m, k, x, start, origin, n - 1);
+        one(t, m, k, x, start, origin, h);
+        unfold(t, k, x, start, origin, n, h);
+        unfold(m, k, x, start, origin, n, h);
+    }
+}
+
+lemma appended(h: Seq<int>, r: Rule, p: Seq<int>, q: int)
+    requires p == append(h, r)
+    ensures p.len() == h.len() + 4
+    ensures state(p, q) == r.next && output(p) == r.emit
+    ensures p[p.len() - 3] == r.direction && p[p.len() - 2] == r.write
+    ensures forall |j in 0..h.len()| h[j] == p[j]
+{
+    assert p.len() == h.len() + 4;
+    assert p[h.len()] == r.next;
+    assert p[h.len() + 3] == r.emit;
+    assert state(p, q) == p[h.len()];
+    assert output(p) == p[h.len() + 3];
+}
+
+lemma stable_head(h: Seq<int>, p: Seq<int>, origin: int, n: int)
+    requires p.len() >= h.len()
+    requires forall |j in 0..h.len()| h[j] == p[j]
+    requires 0 <= n && n <= h.len()
+    ensures head(p, origin, n) == head(h, origin, n)
+    decreases n
+{
+    if n >= 4 {
+        stable_head(h, p, origin, n - 4);
+        assert h[n - 3] == p[n - 3];
+    }
+}
+
+lemma stable_cell(x: Seq<u8>, origin: int, h: Seq<int>, p: Seq<int>, n: int, i: int)
+    requires p.len() >= h.len()
+    requires forall |j in 0..h.len()| h[j] == p[j]
+    requires 0 <= n && n <= h.len()
+    ensures cell(x, origin, p, n, i) == cell(x, origin, h, n, i)
+    decreases n
+{
+    if n >= 4 {
+        stable_head(h, p, origin, n - 4);
+        stable_cell(x, origin, h, p, n - 4, i);
+        assert h[n - 2] == p[n - 2];
+    }
+}
+
+lemma after_write(x: Seq<u8>, origin: int, h: Seq<int>, r: Rule, p: Seq<int>, i: int, pos: int)
+    requires p == append(h, r) && pos == head(h, origin, h.len())
+    ensures i == pos ==> cell(x, origin, p, p.len(), i) == r.write
+    ensures i != pos ==> cell(x, origin, p, p.len(), i) == cell(x, origin, h, h.len(), i)
+{
+    appended(h, r, p, 0);
+    stable_head(h, p, origin, h.len());
+    stable_cell(x, origin, h, p, h.len(), i);
+}
+
+lemma after_move(origin: int, h: Seq<int>, r: Rule, p: Seq<int>, pos: int)
+    requires p == append(h, r) && pos == head(h, origin, h.len())
+    ensures head(p, origin, p.len()) == advance(pos, r.direction as int)
+{
+    appended(h, r, p, 0);
+    stable_head(h, p, origin, h.len());
+}
+
+pub lemma equivalent(
+    t: Seq<Rule>,
+    m: Seq<Rule>,
+    k: int,
+    x: Seq<u8>,
+    start: int,
+    origin: int,
+    n: int,
+    i: int,
+)
+    requires t.len() == m.len()
+    requires forall |j in 0..m.len()| aligned(t, m, j)
+    requires n >= 0
+    ensures state(history(m, k, x, start, origin, n), start)
+        == state(history(t, k, x, start, origin, n), start)
+    ensures output(history(m, k, x, start, origin, n)) == output(history(t, k, x, start, origin, n))
+    ensures head(
+        history(m, k, x, start, origin, n),
+        origin,
+        history(m, k, x, start, origin, n).len(),
+    )
+        == head(
+            history(t, k, x, start, origin, n),
+            origin,
+            history(t, k, x, start, origin, n).len(),
+        )
+    ensures cell(
+        x,
+        origin,
+        history(m, k, x, start, origin, n),
+        history(m, k, x, start, origin, n).len(),
+        i,
+    )
+        == cell(
+            x,
+            origin,
+            history(t, k, x, start, origin, n),
+            history(t, k, x, start, origin, n).len(),
+            i,
+        )
+{
+    exact(t, m, k, x, start, origin, n);
+}
+
+lemma written(
+    x: Seq<u8>,
+    origin: int,
+    h: Seq<int>,
+    before: Seq<u8>,
+    after: Seq<u8>,
+    pos: int,
+    r: Rule,
+    p: Seq<int>,
+)
+    requires before.len() == after.len() && 0 <= pos && pos < before.len()
+    requires pos == head(h, origin, h.len()) && p == append(h, r)
+    requires forall |i in 0..before.len()| live(x, origin, h, before, i)
+    requires after[pos] == r.write
+    requires forall |i in 0..before.len()| i != pos ==> after[i] == before[i]
+    ensures forall |i in 0..after.len()| live(x, origin, p, after, i)
+{
+    assert forall |i in 0..after.len()| live(x, origin, p, after, i) by {
+        after_write(x, origin, h, r, p, i, pos);
+        if i != pos {
+            assert live(x, origin, h, before, i);
+            assert after[i] == before[i];
+        }
+    };
+}
+
+lemma committed(
+    m: Seq<Rule>,
+    k: int,
+    x: Seq<u8>,
+    start: int,
+    origin: int,
+    h: Seq<int>,
+    z: Cursor,
+    r: Rule,
+    v: int,
+    i: int,
+)
+    requires h == history(m, k, x, start, origin, z.steps as int)
+    requires tracks(h, start, origin, z) && z.control != usize::MAX
+    requires v == cell(x, origin, h, h.len(), z.pos as int)
+    requires 0 <= v && v < k
+    requires i == (z.control as int) * k + v && 0 <= i && i < m.len() && r == m[i]
+    ensures history(m, k, x, start, origin, z.steps + 1) == append(h, r)
+{
+    assert slot(k, x, start, origin, h) == i;
+    unfold(m, k, x, start, origin, z.steps + 1, h);
+}
+
+lemma initial(m: Seq<Rule>, k: int, x: Seq<u8>, q: int, origin: int, z: Cursor)
+    requires z.steps == 0 && z.control == q && z.pos == origin && z.last == 0
+    ensures tracks(history(m, k, x, q, origin, 0), q, origin, z)
+    ensures inside(history(m, k, x, q, origin, 0), origin, x.len())
+    ensures forall |j in 0..x.len()| live(x, origin, history(m, k, x, q, origin, 0), x, j)
+{
+    let h = history(m, k, x, q, origin, 0);
+    assert h.len() == 0;
+    assert forall |j in 0..x.len()| live(x, origin, h, x, j) by {
+        assert cell(x, origin, h, 0, j) == blank(x, j);
+    };
+}
+
+lemma transition(
+    m: Seq<Rule>,
+    k: int,
+    x: Seq<u8>,
+    start: int,
+    origin: int,
+    z: Cursor,
+    r: Rule,
+    i: int,
+    before: Seq<u8>,
+    after: Seq<u8>,
+    next: Cursor,
+)
+    requires z.pos < before.len() && before.len() == after.len() && z.control != usize::MAX
+    requires before[z.pos] < k && i == (z.control as int) * k + (before[z.pos] as int)
+    requires 0 <= i && i < m.len() && r == m[i]
+    requires tracks(history(m, k, x, start, origin, z.steps as int), start, origin, z)
+    requires inside(history(m, k, x, start, origin, z.steps as int), origin, before.len())
+    requires forall |j in 0..before.len()|
+        live(x, origin, history(m, k, x, start, origin, z.steps as int), before, j)
+    requires after[z.pos] == r.write
+    requires forall |j in 0..before.len()| j != z.pos ==> after[j] == before[j]
+    requires next.pos == advance(z.pos as int, r.direction as int) && next.control == r.next
+    requires next.last == r.emit && next.steps == z.steps + 1
+    ensures tracks(history(m, k, x, start, origin, next.steps as int), start, origin, next)
+    ensures inside(history(m, k, x, start, origin, next.steps as int), origin, after.len())
+    ensures forall |j in 0..after.len()|
+        live(x, origin, history(m, k, x, start, origin, next.steps as int), after, j)
+{
+    let h = history(m, k, x, start, origin, z.steps as int);
+    live_at(x, origin, h, before, z.pos as int);
+    committed(m, k, x, start, origin, h, z, r, before[z.pos] as int, i);
+    let p = history(m, k, x, start, origin, next.steps as int);
+    assert p == append(h, r);
+    appended(h, r, p, start);
+    written(x, origin, h, before, after, z.pos as int, r, p);
+    after_move(origin, h, r, p, z.pos as int);
+    stable_limits(h, p, origin, h.len(), before.len());
+    stable_head(h, p, origin, h.len());
+}
+
+lemma emitted(
+    m: Seq<Rule>,
+    k: int,
+    x: Seq<u8>,
+    start: int,
+    origin: int,
+    a: Seq<u8>,
+    b: Seq<u8>,
+    n: int,
+    v: int,
+)
+    requires n >= 0 && a.len() == b.len()
+    requires v == output(history(m, k, x, start, origin, n + 1))
+    requires n < b.len() ==> b[n] == v
+    requires forall |j in 0..a.len()| j < n ==> a[j] == b[j]
+    requires forall |j in 0..n| published(m, k, x, start, origin, a, j)
+    ensures forall |j in 0..n + 1| published(m, k, x, start, origin, b, j)
+{
+    assert forall |j in 0..n + 1| published(m, k, x, start, origin, b, j) by {
+        if j < n {
+            assert published(m, k, x, start, origin, a, j);
+            if j < a.len() {
+                assert a[j] == b[j];
+            }
+        } else {
+            assert j == n;
+        }
+    };
+}
+
+lemma live_at(x: Seq<u8>, origin: int, h: Seq<int>, work: Seq<u8>, i: int)
+    requires 0 <= i && i < work.len()
+    requires forall |j in 0..work.len()| live(x, origin, h, work, j)
+    ensures work[i] == cell(x, origin, h, h.len(), i)
+{
+    assert live(x, origin, h, work, i);
+}
+
+// At a halt, requesting more unbounded steps leaves history unchanged.
+pub lemma halted(m: Seq<Rule>, k: int, x: Seq<u8>, start: int, origin: int, done: int, extra: int)
+    requires done >= 0 && extra >= 0
+    requires state(history(m, k, x, start, origin, done), start) == usize::MAX
+    ensures history(m, k, x, start, origin, done + extra) == history(m, k, x, start, origin, done)
+    decreases extra
+{
+    if extra > 0 {
+        halted(m, k, x, start, origin, done, extra - 1);
+        let h = history(m, k, x, start, origin, done);
+        unfold(m, k, x, start, origin, done + extra, h);
+        assert slot(k, x, start, origin, h) == -1;
+        assert tick(m, k, x, start, origin, h) == h;
+    }
+}
+
+lemma stable_limits(h: Seq<int>, p: Seq<int>, origin: int, n: int, length: int)
+    requires p.len() >= h.len()
+    requires forall |j in 0..h.len()| h[j] == p[j]
+    requires 0 <= n && n <= h.len() && confined(h, origin, n, length)
+    ensures confined(p, origin, n, length)
+    decreases n
+{
+    if n >= 4 {
+        stable_head(h, p, origin, n - 4);
+        stable_limits(h, p, origin, n - 4, length);
+    }
+}
+
+pub lemma outside(x: Seq<u8>, origin: int, h: Seq<int>, n: int, i: int)
+    requires confined(h, origin, n, x.len()) && 0 <= n && n <= h.len()
+    requires i < 0 || i >= x.len()
+    ensures cell(x, origin, h, n, i) == 0
+    decreases n
+{
+    if n >= 4 {
+        outside(x, origin, h, n - 4, i);
+    }
+}
+
+// On either exhaustion status the next mathematical step would
+// put the head exactly one cell beyond the physical workspace.
+pub lemma exhaustion(
+    m: Seq<Rule>,
+    k: int,
+    x: Seq<u8>,
+    start: int,
+    origin: int,
+    z: Cursor,
+    work: Seq<u8>,
+    code: int,
+)
+    requires tracks(history(m, k, x, start, origin, z.steps as int), start, origin, z)
+    requires forall |j in 0..work.len()|
+        live(x, origin, history(m, k, x, start, origin, z.steps as int), work, j)
+    requires blocked(m, k, work, z, code)
+    ensures code == 2 ==> location(history(m, k, x, start, origin, z.steps + 1), origin) == -1
+    ensures code == 3
+        ==> location(history(m, k, x, start, origin, z.steps + 1), origin) == work.len()
+{
+    edge(m, k, work, z, code);
+    let h = history(m, k, x, start, origin, z.steps as int);
+    let i = (z.control as int) * k + (work[z.pos] as int);
+    live_at(x, origin, h, work, z.pos as int);
+    committed(m, k, x, start, origin, h, z, m[i], work[z.pos] as int, i);
+    let p = history(m, k, x, start, origin, z.steps + 1);
+    after_move(origin, h, m[i], p, z.pos as int);
+}
+
+lemma edge(m: Seq<Rule>, k: int, work: Seq<u8>, z: Cursor, code: int)
+    requires blocked(m, k, work, z, code)
+    ensures z.pos < work.len() && z.control != usize::MAX && work[z.pos] < k
+    ensures 0 <= (z.control as int) * k + (work[z.pos] as int)
+        && (z.control as int) * k + (work[z.pos] as int) < m.len()
+    ensures code == 2
+        ==> z.pos == 0 && m[(z.control as int) * k + (work[z.pos] as int)].direction == 1
+    ensures code == 3
+        ==> z.pos + 1 == work.len()
+            && m[(z.control as int) * k + (work[z.pos] as int)].direction == 2
+{}
+
+lemma transfer(
+    t: Seq<Rule>,
+    m: Seq<Rule>,
+    k: int,
+    x: Seq<u8>,
+    start: int,
+    origin: int,
+    out: Seq<u8>,
+    n: int,
+)
+    requires t.len() == m.len()
+    requires forall |j in 0..m.len()| aligned(t, m, j)
+    requires n >= 0
+    requires forall |i in 0..n| published(m, k, x, start, origin, out, i)
+    ensures forall |i in 0..n| published(t, k, x, start, origin, out, i)
+{
+    assert forall |i in 0..n| published(t, k, x, start, origin, out, i) by {
+        assert published(m, k, x, start, origin, out, i);
+        exact(t, m, k, x, start, origin, i + 1);
+    };
+}

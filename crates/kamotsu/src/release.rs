@@ -99,7 +99,11 @@ pub fn run(ctx: &Ctx, locked: bool) -> i32 {
 }
 
 pub fn run_with_profile(ctx: &Ctx, locked: bool, requested: Option<Profile>) -> i32 {
-    match release_with_profile(ctx, locked, None, requested) {
+    run_with_report(ctx, locked, requested, false)
+}
+
+pub fn run_with_report(ctx: &Ctx, locked: bool, requested: Option<Profile>, explain_performance: bool) -> i32 {
+    match release_with_profile(ctx, locked, None, requested, explain_performance) {
         Ok(_) => SUCCESS,
         Err(code) => code,
     }
@@ -111,14 +115,18 @@ fn refuse(ctx: &Ctx, pkg: &Package, d: Diagnostic) {
 
 /// Build a release; on failure the exit status (after every reason has been reported).
 pub fn release(ctx: &Ctx, options: &ReleaseOptions) -> Result<Released, i32> {
-    release_with_profile(ctx, options.locked, Some(&options.prove), None)
+    release_with_profile(ctx, options.locked, Some(&options.prove), None, false)
 }
 
-fn release_with_profile(ctx: &Ctx, locked: bool, options: Option<&ProveOptions>, requested: Option<Profile>) -> Result<Released, i32> {
-    Execution::record(ctx, true, |history| build_release(ctx, locked, options, requested, history))
+fn release_with_profile(
+    ctx: &Ctx, locked: bool, options: Option<&ProveOptions>, requested: Option<Profile>, explain_performance: bool,
+) -> Result<Released, i32> {
+    Execution::record(ctx, true, |history| build_release(ctx, locked, options, requested, history, explain_performance))
 }
 
-fn build_release(ctx: &Ctx, locked: bool, options: Option<&ProveOptions>, requested: Option<Profile>, history: &mut Execution) -> Result<Released, i32> {
+fn build_release(
+    ctx: &Ctx, locked: bool, options: Option<&ProveOptions>, requested: Option<Profile>, history: &mut Execution, explain_performance: bool,
+) -> Result<Released, i32> {
     let r = ctx.reporter;
     let Some(pkg) = history.load(ctx, requested, locked) else { return Err(FAILURE) };
     r.status("Kamotsu", format!("building {} {} (release{})", pkg.name(), pkg.manifest.version, if locked { ", locked" } else { "" }));
@@ -262,7 +270,7 @@ fn build_release(ctx: &Ctx, locked: bool, options: Option<&ProveOptions>, reques
     }
     history.enter(Step::Replay);
     let proved = Proved { g, identity, base_digest: base.digest(), plans, outcomes };
-    let admission = compiler::admit(&pkg, &proved.g, &proved.outcomes);
+    let admission = compiler::admit(&pkg, &proved.g, &proved.outcomes, r.goal_hints(profile.name_for(&proved.g)));
     if admission.is_ok() {
         let reasons = certify::source_specification_reasons(&pkg, &proved.g);
         if !reasons.is_empty() {
@@ -490,6 +498,9 @@ fn build_release(ctx: &Ctx, locked: bool, options: Option<&ProveOptions>, reques
     });
     if let Some(lock) = ofuda.sources.mode.lock() {
         record["source_lock"] = json!(lock.to_string());
+    }
+    if explain_performance {
+        crate::commands::performance::report(ctx, &verified, Mode::Release, native.as_ref().map(|n| (n.generated_c, staging)));
     }
     r.record("release", record);
     Ok(Released {

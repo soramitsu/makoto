@@ -1,0 +1,173 @@
+#[derive(Copy)]
+pub struct Row {
+    pub x: i32,
+    pub y: i32,
+}
+
+#[derive(Copy)]
+pub struct Hint {
+    pub enabled: bool,
+    pub second: bool,
+    pub lo: i128,
+    pub hi: i128,
+}
+
+#[derive(Copy)]
+pub struct Fit {
+    pub k: i128,
+    pub l: i128,
+    pub low: i128,
+    pub high: i128,
+    pub gap: i128,
+    pub forward: bool,
+    pub reverse: bool,
+    pub next_x: i128,
+    pub next_y: i128,
+}
+
+pub spec fn seen(h: Hint, x: int, y: int) -> bool {
+    if !h.enabled {
+        true
+    } else {
+        let v = if h.second { y } else { x };
+        h.lo <= v && v <= h.hi
+    }
+}
+
+pub spec fn matches(a: Row, b: Row, h: Hint, k: int, l: int, x: int, y: int) -> bool {
+    x * y + k == a.x
+        && x + y + l == a.y
+        && a.x * a.y + k == b.x
+        && a.x + a.y + l == b.y
+        && seen(h, x, y)
+}
+
+pub spec fn accepted(m: Fit, x: int, y: int) -> bool {
+    (m.forward && x == m.low && y == m.high) || (m.reverse && x == m.high && y == m.low)
+}
+
+pub spec fn delta(s: int, p: int) -> int {
+    s * s - 4 * p
+}
+
+pub spec fn bracket(q: int, g: int) -> bool {
+    0 <= g && (g * g <= q || g == 0) && q < (g + 1) * (g + 1)
+}
+
+pub spec fn framed(a: Row, m: Fit) -> bool {
+    bracket(delta(a.y - m.l, a.x - m.k), m.gap as int)
+}
+
+pub spec fn centred(a: Row, m: Fit) -> bool {
+    2 * m.low <= a.y - m.l - m.gap
+        && a.y - m.l - m.gap <= 2 * m.low + 1
+        && m.high == a.y - m.l - m.low
+}
+
+pub spec fn ascending(a: Row, h: Hint, m: Fit) -> bool {
+    m.forward
+        == (m.high - m.low == m.gap
+            && m.gap * m.gap == delta(a.y - m.l, a.x - m.k)
+            && seen(h, m.low as int, m.high as int))
+}
+
+pub spec fn descending(a: Row, h: Hint, m: Fit) -> bool {
+    m.reverse
+        == (m.high - m.low == m.gap
+            && m.gap * m.gap == delta(a.y - m.l, a.x - m.k)
+            && m.low < m.high
+            && seen(h, m.high as int, m.low as int))
+}
+
+// Mathematical trajectories. Swapping tick-zero values is invisible from tick one.
+pub spec fn state(x: int, y: int, k: int, l: int, n: int, second: bool) -> int
+    decreases n
+{
+    if n <= 0 {
+        if second { y } else { x }
+    } else {
+        let u = state(x, y, k, l, n - 1, false);
+        let v = state(x, y, k, l, n - 1, true);
+        if second { u + v + l } else { u * v + k }
+    }
+}
+
+pub fn learn(a: Row, b: Row, h: Hint) -> Fit
+    ensures result.k == b.x - a.x * a.y
+    ensures result.l == b.y - a.x - a.y
+    ensures result.next_x
+        == (if result.forward || result.reverse { b.x * b.y + result.k } else { 0 })
+    ensures result.next_y
+        == (if result.forward || result.reverse { b.x + b.y + result.l } else { 0 })
+    ensures framed(a, result)
+    ensures centred(a, result)
+    ensures ascending(a, h, result)
+    ensures descending(a, h, result)
+    ensures result.forward
+        ==> matches(
+            a,
+            b,
+            h,
+            result.k as int,
+            result.l as int,
+            result.low as int,
+            result.high as int,
+        )
+    ensures result.reverse
+        ==> result.low < result.high
+            && matches(
+                a,
+                b,
+                h,
+                result.k as int,
+                result.l as int,
+                result.high as int,
+                result.low as int,
+            );
+
+example learn(
+    Row { x: 6, y: 5 },
+    Row { x: 30, y: 11 },
+    Hint { enabled: false, second: false, lo: 0, hi: 0 },
+) admits Fit {
+    k: 0,
+    l: 0,
+    low: 2,
+    high: 3,
+    gap: 1,
+    forward: true,
+    reverse: true,
+    next_x: 330,
+    next_y: 41,
+};
+example learn(
+    Row { x: 6, y: 5 },
+    Row { x: 30, y: 11 },
+    Hint { enabled: false, second: false, lo: 0, hi: 0 },
+) forbids Fit {
+    k: 1,
+    l: 0,
+    low: 2,
+    high: 3,
+    gap: 1,
+    forward: true,
+    reverse: true,
+    next_x: 330,
+    next_y: 41,
+};
+
+example learn(
+    Row { x: -16, y: 2 },
+    Row { x: -27, y: -16 },
+    Hint { enabled: true, second: false, lo: -4, hi: -2 },
+) admits Fit {
+    k: 5,
+    l: -2,
+    low: -3,
+    high: 7,
+    gap: 10,
+    forward: true,
+    reverse: false,
+    next_x: 437,
+    next_y: -45,
+};

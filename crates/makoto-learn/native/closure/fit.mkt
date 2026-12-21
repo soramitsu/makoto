@@ -1,0 +1,175 @@
+// The provider alone knows the schema, the layout and the teacher.
+// Screen anonymous whole fields by changing groups in complete objects.
+struct Evidence {
+    initial: usize,
+    probes: usize,
+    table: usize,
+    errors: usize,
+    attempted: usize,
+    misses: [usize; STEPS],
+    labels: [u32; TRAIN_ROWS],
+}
+
+fn evidence() -> Evidence {
+    Evidence { initial: 0, probes: 0, table: 0, errors: 0, attempted: 0,
+               misses: [0; STEPS], labels: [0; TRAIN_ROWS] }
+}
+
+fn observe(model: &Frozen, stats: &mut Evidence, row: &[u64; FIELDS],
+           layout: u8, task: u8, replay: bool) -> u32 {
+    let observed = label(&row, layout, task);
+    if replay && predict(&model, &row) != (observed as u64) {
+        stats.errors = stats.errors +% 1;
+    }
+    observed
+}
+
+fn screen(model: &mut Frozen, stats: &mut Evidence, layout: u8,
+          task: u8, replay: bool) -> bool {
+    let mut selected = [false; FIELDS];
+    let mut count = 0usize;
+    for index in 0usize..TRAIN_ROWS {
+        let row = training_row(index, layout);
+        let y = observe(&model, &mut stats, &row, layout, task, replay);
+        stats.labels[index] = y;
+        stats.initial = stats.initial +% 1;
+        let mut reduced = [0u64; FIELDS];
+        for j in 0usize..FIELDS {
+            if selected[j] { reduced[j] = row[j]; }
+        }
+        let base = observe(&model, &mut stats, &reduced, layout, task, replay);
+        stats.probes = stats.probes +% 1;
+        if base != y {
+            let mut lo = 0usize;
+            let mut hi = FIELDS;
+            for step in 0usize..FIELDS {
+                if hi <= lo +% 1 { break; }
+                let mid = (lo +% hi) / 2;
+                let mut trial = reduced;
+                for j in 0usize..FIELDS {
+                    if j < mid { trial[j] = row[j]; }
+                }
+                let response = observe(&model, &mut stats, &trial, layout, task, replay);
+                stats.probes = stats.probes +% 1;
+                if response == base { lo = mid; } else { hi = mid; }
+            }
+            let col = lo;
+            let used = count;
+            if col >= FIELDS || used >= AXES { return false; }
+            if selected[col] { return false; }
+            selected[col] = true;
+            if replay {
+                if model.basis.columns[used] != col { return false; }
+            } else {
+                model.basis.columns[used] = col;
+            }
+            count = used +% 1;
+        }
+    }
+    if replay { return count == model.basis.count; }
+    model.basis.count = count;
+    true
+}
+
+// Every independent training direction is retained, regardless of its
+// effect on the labels. A capacity failure stops the fit.
+fn span_rows(model: &mut Frozen, layout: u8) -> bool {
+    for i in 0usize..TRAIN_ROWS {
+        let row = training_row(i, layout);
+        let active = pack(&model.basis, &row);
+        let ok = offer(&mut model.basis, &active);
+        if !ok { return false; }
+    }
+    true
+}
+
+fn combine(b: &Basis, parts: &[usize; STEPS], k: usize) -> [u64; FIELDS] {
+    let mut row = [0u64; FIELDS];
+    let width = b.count;
+    if width <= AXES && k < STEPS {
+        for i in 0usize..k {
+            let index = parts[i];
+            if index < AXES {
+                let generator = b.generators[index];
+                for j in 0usize..width {
+                    let col = b.columns[j];
+                    if col < FIELDS { row[col] = row[col] ^ generator[j]; }
+                }
+            }
+        }
+    }
+    row
+}
+
+// Ask for one complete order of combinations in colexicographic order.
+// Store the raw teacher words, including zeros and repeated responses.
+fn sample_order(model: &mut Frozen, stats: &mut Evidence, k: usize,
+                layout: u8, task: u8, replay: bool) -> bool {
+    let rank = model.basis.rank;
+    if rank > AXES || k >= STEPS || k > rank { return false; }
+    let counts = model.choose[rank];
+    let size = counts[k];
+    if size +% stats.table > BUDGET { return false; }
+    let mut parts = beginning();
+    for i in 0usize..size {
+        let row = combine(&model.basis, &parts, k);
+        let answer = observe(&model, &mut stats, &row, layout, task, replay);
+        let slot = stats.table;
+        if slot >= BUDGET { return false; }
+        if replay {
+            if model.answers[slot] != answer { return false; }
+        } else {
+            model.answers[slot] = answer;
+        }
+        stats.table = slot +% 1;
+        let more = advance(&mut parts, k, rank);
+        if more != (i +% 1 < size) { return false; }
+    }
+    if !replay {
+        model.order = k;
+        model.used = stats.table;
+    }
+    true
+}
+
+fn fit(model: &mut Frozen, stats: &mut Evidence, layout: u8, task: u8) -> bool {
+    let found = screen(&mut model, &mut stats, layout, task, false);
+    if !found { return false; }
+    let ready = span_rows(&mut model, layout);
+    if !ready { return false; }
+    let mut masks = [0u128; TRAIN_ROWS];
+    for i in 0usize..TRAIN_ROWS {
+        let row = training_row(i, layout);
+        let active = pack(&model.basis, &row);
+        match coordinates(&model.basis, &active) {
+            Some(mask) => { masks[i] = mask; }
+            None => { return false; }
+        }
+    }
+    for k in 0usize..STEPS {
+        let sampled = sample_order(&mut model, &mut stats, k, layout, task, false);
+        if !sampled { return false; }
+        let mut misses = 0usize;
+        for i in 0usize..TRAIN_ROWS {
+            if complete(&model, masks[i]) != (stats.labels[i] as u64) {
+                misses = misses +% 1;
+            }
+        }
+        stats.attempted = k +% 1;
+        stats.misses[k] = misses;
+        if misses == 0 { return true; }
+    }
+    false
+}
+
+fn audit(model: &mut Frozen, stats: &mut Evidence, layout: u8, task: u8) -> bool {
+    let found = screen(&mut model, &mut stats, layout, task, true);
+    if !found { return false; }
+    for k in 0usize..STEPS {
+        if k <= model.order {
+            let checked = sample_order(&mut model, &mut stats, k, layout, task, true);
+            if !checked { return false; }
+        }
+    }
+    stats.table == model.used
+}

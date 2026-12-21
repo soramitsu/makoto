@@ -1,0 +1,216 @@
+lemma apply(t: Seq<Pair>, cols: int, start: int, n: int, before: int)
+    requires n > 0 && teacher(t, cols, start, n - 1) == before
+    ensures teacher(t, cols, start, n) == step(t, cols, before)
+{}
+lemma remainder(x: int, p: int)
+    requires p > 0 && x >= 0
+    ensures 0 <= x % p && x % p < p
+    ensures (x / p) * p + x % p == x && x / p >= 0
+{}
+lemma product(p: int, q: int)
+    requires q >= 0 && p > 0
+    ensures q * p >= 0
+    ensures (q + 1) * p == q * p + p
+{}
+
+// Equal teacher states stay equal under the same number of extra steps.
+lemma shift(t: Seq<Pair>, cols: int, start: int, a: int, b: int, n: int)
+    requires a >= 0 && b >= 0 && n >= 0
+    requires teacher(t, cols, start, a) == teacher(t, cols, start, b)
+    ensures teacher(t, cols, start, a + n) == teacher(t, cols, start, b + n)
+    decreases n
+{
+    if n > 0 {
+        shift(t, cols, start, a, b, n - 1);
+        apply(t, cols, start, a + n, teacher(t, cols, start, a + (n - 1)));
+        apply(t, cols, start, b + n, teacher(t, cols, start, a + (n - 1)));
+    }
+}
+
+// Skip q whole periods by induction. This is proof code only.
+lemma cycles(t: Seq<Pair>, cols: int, start: int, a: int, p: int, q: int, r: int)
+    requires a >= 0 && p > 0 && q >= 0 && r >= 0
+    requires teacher(t, cols, start, a) == teacher(t, cols, start, a + p)
+    ensures teacher(t, cols, start, a + q * p + r) == teacher(t, cols, start, a + r)
+    decreases q
+{
+    if q > 0 {
+        product(p, q - 1);
+        cycles(t, cols, start, a, p, q - 1, r);
+        shift(t, cols, start, a, a + p, (q - 1) * p + r);
+    }
+}
+
+// The remainder of the distance from the entry selects the same teacher state.
+lemma reduce(t: Seq<Pair>, cols: int, start: int, a: int, p: int, n: int)
+    requires a >= 0 && p > 0 && n >= a
+    requires teacher(t, cols, start, a) == teacher(t, cols, start, a + p)
+    ensures teacher(t, cols, start, n) == teacher(t, cols, start, a + (n - a) % p)
+{
+    remainder(n - a, p);
+    cycles(t, cols, start, a, p, (n - a) / p, (n - a) % p);
+}
+
+lemma transition(t: Seq<Pair>, cols: int, m: Seq<usize>, path: Seq<usize>, i: int, j: int)
+    requires hop(m, path, i, j)
+    requires forall |k in 0..m.len()| mapped(t, cols, m, k)
+    ensures 0 <= i && i < path.len() && 0 <= j && j < path.len()
+    ensures step(t, cols, path[i] as int) == path[j]
+{
+    assert path[i] < m.len();
+    read(t, cols, m, path[i] as int);
+}
+
+// Adjacent hops certify the finite path before the first wrap.
+lemma prefix(t: Seq<Pair>, cols: int, m: Seq<usize>, start: int, path: Seq<usize>, o: Orbit, i: int)
+    requires closed(m, start, path, o)
+    requires forall |k in 0..m.len()| mapped(t, cols, m, k)
+    requires forall |j in 1..o.size| hop(m, path, j - 1, j)
+    requires 0 <= i && i < o.size
+    ensures i < path.len()
+    ensures teacher(t, cols, start, i) == path[i]
+    decreases i
+{
+    if i > 0 {
+        prefix(t, cols, m, start, path, o, i - 1);
+        assert hop(m, path, i - 1, i);
+        transition(t, cols, m, path, i - 1, i);
+        apply(t, cols, start, i, path[i - 1] as int);
+    }
+}
+lemma repeating(t: Seq<Pair>, cols: int, m: Seq<usize>, start: int, path: Seq<usize>, o: Orbit)
+    requires closed(m, start, path, o)
+    requires forall |k in 0..m.len()| mapped(t, cols, m, k)
+    requires forall |j in 1..o.size| hop(m, path, j - 1, j)
+    ensures teacher(t, cols, start, o.entry as int) == teacher(t, cols, start, o.size as int)
+{
+    prefix(t, cols, m, start, path, o, o.entry as int);
+    prefix(t, cols, m, start, path, o, o.size - 1);
+    transition(t, cols, m, path, o.size - 1, o.entry as int);
+    apply(t, cols, start, o.size as int, path[o.size - 1] as int);
+}
+lemma index(o: Orbit, n: int)
+    requires 0 <= n && o.entry < o.size
+    ensures 0 <= position(o, n) && position(o, n) < o.size
+{
+    if n >= o.size {
+        remainder(n - o.entry, o.size - o.entry);
+    }
+}
+
+/// A certificate establishes both components for all mathematical counts.
+pub lemma exact(
+    t: Seq<Pair>,
+    cols: int,
+    m: Seq<usize>,
+    start: int,
+    path: Seq<usize>,
+    o: Orbit,
+    n: int,
+)
+    requires shape(t.len(), cols) && t.len() == m.len()
+    requires closed(m, start, path, o)
+    requires forall |k in 0..m.len()| mapped(t, cols, m, k)
+    requires forall |j in 1..o.size| hop(m, path, j - 1, j)
+    requires n >= 0
+    ensures teacher(t, cols, start, n) == at(path, o, n)
+{
+    index(o, n);
+    prefix(t, cols, m, start, path, o, position(o, n));
+    if n >= o.size {
+        repeating(t, cols, m, start, path, o);
+        reduce(t, cols, start, o.entry as int, o.size - o.entry, n);
+    }
+}
+
+lemma read(t: Seq<Pair>, cols: int, m: Seq<usize>, k: int)
+    requires forall |j in 0..m.len()| mapped(t, cols, m, j)
+    requires 0 <= k && k < m.len()
+    ensures step(t, cols, k) == m[k]
+    ensures m[k] < m.len()
+{
+    assert mapped(t, cols, m, k);
+}
+
+lemma extend(log: Seq<Edge>, w: Seq<usize>, a: Seq<usize>, b: Seq<usize>, j: int)
+    requires 0 <= j && j < a.len() && a.len() == b.len()
+    requires forall |i in 0..j| supported(log, w, a, i)
+    requires forall |i in 0..j| a[i] == b[i]
+    requires supported(log, w, b, j)
+    ensures forall |i in 0..j + 1| supported(log, w, b, i)
+{
+    assert forall |i in 0..j + 1| supported(log, w, b, i) by {
+        if i < j {
+            assert supported(log, w, a, i);
+            assert a[i] == b[i];
+        } else {
+            assert i == j;
+        }
+    };
+}
+
+// Every sample agrees with the row committed from its witness.
+lemma replay(log: Seq<Edge>, w: Seq<usize>, m: Seq<usize>)
+    requires w.len() == m.len()
+    requires forall |i in 0..log.len()| agrees(log, w, i)
+    requires forall |j in 0..m.len()| supported(log, w, m, j)
+    ensures forall |i in 0..log.len()| observed(log, m, i)
+{
+    assert forall |i in 0..log.len()| observed(log, m, i) by {
+        assert agrees(log, w, i);
+        assert log[i].before < m.len();
+        project(log, w, m, log[i].before as int);
+    };
+}
+
+lemma project(log: Seq<Edge>, w: Seq<usize>, m: Seq<usize>, j: int)
+    requires 0 <= j && j < m.len() && m.len() == w.len()
+    requires forall |k in 0..m.len()| supported(log, w, m, k)
+    ensures w[j] < log.len()
+    ensures m[j] == log[w[j]].after
+{
+    assert supported(log, w, m, j);
+}
+
+/// Complete map agreement covers every valid start, including components
+/// disconnected from the currently compiled orbit.
+pub lemma everywhere(t: Seq<Pair>, cols: int, m: Seq<usize>, start: int, n: int)
+    requires shape(t.len(), cols) && t.len() == m.len()
+    requires forall |j in 0..m.len()| mapped(t, cols, m, j)
+    requires 0 <= start && start < m.len() && n >= 0
+    ensures 0 <= simulated(m, start, n) && simulated(m, start, n) < m.len()
+    ensures simulated(m, start, n) == teacher(t, cols, start, n)
+    decreases n
+{
+    if n > 0 {
+        everywhere(t, cols, m, start, n - 1);
+        let i = simulated(m, start, n - 1);
+        read(t, cols, m, i);
+        apply(t, cols, start, n, i);
+    }
+}
+
+lemma connect(s: Seq<usize>, a: Seq<Edge>, b: Seq<Edge>, i: int)
+    requires 0 <= i && i < a.len() && a.len() == b.len()
+    requires forall |j in 0..i| linked(s, a, j)
+    requires forall |j in 0..i| b[j] == a[j]
+    requires linked(s, b, i)
+    ensures forall |j in 0..i + 1| linked(s, b, j)
+{
+    assert forall |j in 0..i + 1| linked(s, b, j) by {
+        if j < i {
+            assert linked(s, a, j);
+            assert b[j] == a[j];
+        } else {
+            assert i == j;
+        }
+    };
+}
+
+lemma witness_for(log: Seq<Edge>, w: Seq<usize>, j: int)
+    requires 0 <= j && j < w.len()
+    requires forall |k in 0..w.len()| source(log, w, k)
+    ensures w[j] < log.len()
+{
+    assert source(log, w, j);
+}

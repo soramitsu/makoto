@@ -1,0 +1,213 @@
+--- a/minimize/block.rs
++++ b/minimize/block.rs
+@@ -623,7 +623,6 @@
+     rows: usize,
+     probes: [usize; Self::PROBES],
+     center: Center,
+-    uniform_word: bool,
+     preview: bool,
+     extend_review: bool,
+     blend_after: Option<usize>,
+@@ -780,7 +779,6 @@
+             } else {
+                 Center::Measured(0)
+             },
+-            uniform_word: false,
+             preview: false,
+             extend_review: false,
+             blend_after: None,
+@@ -821,11 +819,6 @@
+         self.choices.resize(spans.len(), [0; 2]);
+         let mut contributions = [[0u128; 2]; Self::PROBES];
+         let first = spans[axes[0]];
+-        // Spans are fixed for the duration of the fit. Fixed axes have
+-        // zero spans, so the uniform path also implies all axes move.
+-        if self.batch == 0 {
+-            self.uniform_word = first <= u64::MAX as u128 && spans.iter().all(|&s| s == first);
+-        }
+         let common_step = (first as f64 * radius).round() as u128;
+         let width = Self::PROBES - 1;
+         if recovery {
+@@ -846,46 +839,25 @@
+         // The random stream must follow the shuffled axes. Once columns
+         // are assigned, build the probe tables in coordinate order.
+         // Fixed axes have zero span, so both choices and key terms are zero.
+-        if self.uniform_word {
+-            // Saturating at the word limit before clipping to the span
+-            // gives the same two offsets as full-width arithmetic.
+-            let inputs = origin.iter().zip(&self.columns);
+-            let outputs = self.signs.iter_mut().zip(&mut self.choices);
+-            let span = first as u64;
+-            let step = common_step.min(first) as u64;
+-            for (j, ((&v, &column), (signs, choices))) in inputs.zip(outputs).enumerate() {
+-                let column = column as usize;
+-                *signs = Self::SIGNS[column];
+-                let x = v as u64;
+-                let hi = x.saturating_add(step).min(span) as u128;
+-                let lo = x.saturating_sub(step) as u128;
+-                *choices = [hi, lo];
+-                let pair = &mut contributions[column >> 1];
+-                let sign = column & 1;
+-                pair[sign] = pair[sign].wrapping_add(Visited::term(j, hi));
+-                pair[sign ^ 1] = pair[sign ^ 1].wrapping_add(Visited::term(j, lo));
+-            }
+-        } else {
+-            let inputs = spans.iter().zip(origin).zip(&self.columns);
+-            let outputs = self.signs.iter_mut().zip(&mut self.choices);
+-            for (j, (input, output)) in inputs.zip(outputs).enumerate() {
+-                let ((&span, &x), &column) = input;
+-                let (signs, choices) = output;
+-                let column = column as usize;
+-                *signs = Self::SIGNS[column];
+-                let step = if span == first {
+-                    common_step
+-                } else {
+-                    (span as f64 * radius).round() as u128
+-                };
+-                *choices = [x.saturating_add(step).min(span), x.saturating_sub(step)];
+-                // All axes sharing a column choose together. Fold the random
+-                // sign into the two possible contributions to the visited key.
+-                let pair = &mut contributions[column >> 1];
+-                let sign = column & 1;
+-                pair[0] = pair[0].wrapping_add(Visited::term(j, choices[sign]));
+-                pair[1] = pair[1].wrapping_add(Visited::term(j, choices[sign ^ 1]));
+-            }
++        let inputs = spans.iter().zip(origin).zip(&self.columns);
++        let outputs = self.signs.iter_mut().zip(&mut self.choices);
++        for (j, (input, output)) in inputs.zip(outputs).enumerate() {
++            let ((&span, &x), &column) = input;
++            let (signs, choices) = output;
++            let column = column as usize;
++            *signs = Self::SIGNS[column];
++            let step = if span == first {
++                common_step
++            } else {
++                (span as f64 * radius).round() as u128
++            };
++            *choices = [x.saturating_add(step).min(span), x.saturating_sub(step)];
++            // All axes sharing a column choose together. Fold the random
++            // sign into the two possible contributions to the visited key.
++            let pair = &mut contributions[column >> 1];
++            let sign = column & 1;
++            pair[0] = pair[0].wrapping_add(Visited::term(j, choices[sign]));
++            pair[1] = pair[1].wrapping_add(Visited::term(j, choices[sign ^ 1]));
+         }
+         // Form every row key from its all-positive baseline plus the
+         // differences selected by odd parity. Splitting columns in half,
+@@ -965,8 +937,8 @@
+         )
+     }
+ 
+-    // Review a provisional first center only when the second and third
+-    // centers were measured. The later review also checks recent fits.
++    // Only inspect the first three batches when the first center was
++    // provisional and the second and third centers were measured.
+     fn regroup_preview(&self, log: &[Observation], best: usize) -> bool {
+         let best_cost = |rows: &[Observation]| rows.iter().map(|p| p.value).min().unwrap();
+         let prior = best_cost(&log[..self.start]);
+@@ -993,15 +965,13 @@
+             return best < self.start && u < a.min(b).min(c) && v > a.max(b).max(c);
+         }
+ 
++        // An initially successful joint move can be hard to repeat.
+         // Despite improving centers, few probes initially beat the
+         // midpoint. Wait until half a probe per axis to reassess them.
+         if !(v < u && u < midpoint) {
+             return false;
+         }
+         let below = |batch: &[Observation]| batch.iter().filter(|p| p.value < midpoint).count();
+-        if below(first) >= Self::PROBES / 4 {
+-            return false;
+-        }
+         let initial = best_cost(&log[..3]);
+         let peak = log[3..3 + BLOCK]
+             .iter()
+@@ -1009,16 +979,8 @@
+             .max()
+             .unwrap();
+         let joint = log[3 + BLOCK].value.min(log[4 + BLOCK].value);
+-        if initial.saturating_sub(joint) <= peak {
+-            // With a weak joint fit, wait for a sustained reversal. The
+-            // last four centers come after the provisional batch, so each
+-            // is measured and exactly one complete batch apart.
+-            return log
+-                .iter()
+-                .rev()
+-                .step_by(Self::PROBES + 1)
+-                .take(Self::PREVIEW_BATCH + 1)
+-                .is_sorted_by(|newer, older| newer.value > older.value);
++        if initial.saturating_sub(joint) <= peak || below(first) >= Self::PROBES / 4 {
++            return false;
+         }
+         // Watch for a weaker second batch with few good probes and
+         // no winning center, or a third-batch reversal after a majority
+@@ -1056,9 +1018,7 @@
+         let few = Self::WINDOW / Self::PROBES;
+         let renewed = wins[1] < few && gains[4] / 2 >= peak;
+         let fading = gains[3] < gains[2] && wins[4] >= 2 && wins[5] < wins[4];
+-        let slowed = middle > strong && gains[4] + gains[5] < middle;
+-        let sustained = slowed && wins[2] >= few;
+-        let stalled = slowed && wins[3] >= few && wins[5] == 0;
++        let sustained = wins[2] >= few && middle > strong && gains[4] + gains[5] < middle;
+         self.directions = if sustained {
+             // Sustained mid-sweep progress followed by smaller gains.
+             Directions::Balanced {
+@@ -1079,20 +1039,10 @@
+                     Self::WINDOW
+                 },
+             }
+-        } else if stalled {
+-            // Progress came later in the sweep, then stopped for an
+-            // entire window. Probe nearer the measured winner.
+-            Directions::Balanced {
+-                radius: 0.035,
+-                stride: 0.12,
+-                period: Self::WINDOW / 2,
+-            }
+         } else {
+             return;
+         };
+         self.center = Self::between(&log[0], &log[best]);
+-        // Renewed and late-stalling sweeps retain three quarters of
+-        // the displacement, using two overflow-safe midpoints.
+         if !sustained && !fading {
+             if let Center::Proposed(x) = &mut self.center {
+                 for (v, &b) in x.iter_mut().zip(&log[best].input) {
+@@ -1394,36 +1344,10 @@
+         // Equal spans and columns imply identical step magnitudes.
+         // Cache one magnitude per column for the first active span.
+         let first = model.spans[axes[0]];
+-        let scale = first as f64 * stride;
+-        let steps = values.map(|v| (scale * v / norm).abs().round());
+-
+-        // Test every rounded magnitude before casting. i64::MAX as f64
+-        // rounds up to 2^63, so use a strict test. Both signs must fit.
+-        if self.uniform_word && steps.iter().all(|&s| s < i64::MAX as f64) {
+-            let offsets: [i64; Self::PROBES] = std::array::from_fn(|i| {
+-                if values[i] > 0. {
+-                    -(steps[i] as i64)
+-                } else {
+-                    steps[i] as i64
+-                }
+-            });
+-            let x = self
+-                .center
+-                .input(model)
+-                .iter()
+-                .zip(&self.columns)
+-                .map(|(&v, &column)| {
+-                    let downhill = offsets[(column >> 1) as usize];
+-                    let step = if column & 1 == 0 { downhill } else { -downhill };
+-                    (v as u64).saturating_add_signed(step).min(first as u64) as u128
+-                })
+-                .collect();
+-            return Some(x);
+-        }
++        let steps = values.map(|v| (first as f64 * stride * v / norm).abs().round() as u128);
+         // Keep the shuffled order for the norm above, but write the new
+         // center in one pass over adjacent coordinates. Fixed axes have
+         // span zero so neither direction can move them.
+-        let steps = steps.map(|s| s as u128);
+         let x = self
+             .center
+             .input(model)

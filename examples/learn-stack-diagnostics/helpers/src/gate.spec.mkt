@@ -1,0 +1,277 @@
+// Words 93 and 94 load W8 and W9 afresh. The earlier loads at 17 and
+// 19 are deliberately unconstrained. Earlier opaque calls can intervene.
+pub fn returns(d: u32, limit: u32) -> bool
+    ensures result == nest::comparison(d as int, limit as int)
+    ensures result ==> d < limit && limit < 4294967295;
+
+// First exit from the depth/canary sequence, or the RETAB instruction.
+pub fn landing(d: u32, limit: u32, canary: bool) -> usize
+    ensures (result == 112) == (nest::comparison(d as int, limit as int) && canary)
+    ensures (result == 113) == (d == limit)
+    ensures (result == 128) == (d != limit && d == nest::successor(limit as int))
+    ensures (result == 133) == (d != limit && d > nest::successor(limit as int))
+    ensures (result == 137) == (nest::comparison(d as int, limit as int) && !canary);
+
+// Local alternatives. 146 means no alternate edge. The sole direct B
+// at word 79 has no fallthrough. Every opaque call is allowed to return
+// with restored SP except the last, where analysis stops at the transfer.
+pub spec fn alternate(i: int) -> int {
+    if i == 22 || i == 67 {
+        93
+    } else if i == 57 || i == 59 {
+        65
+    } else if i == 74 {
+        80
+    } else if i == 79 {
+        81
+    } else if i == 96 {
+        113
+    } else if i == 99 {
+        128
+    } else if i == 100 {
+        133
+    } else if i == 106 {
+        137
+    } else if i == 125 {
+        138
+    } else if i == 130 {
+        142
+    } else {
+        146
+    }
+}
+
+pub spec fn allowed(d: int, limit: int, i: int, k: int) -> bool {
+    if i == 96 {
+        (k == 113) == (d == limit)
+    } else if i == 99 {
+        (k == 128) == (d == nest::successor(limit))
+    } else if i == 100 {
+        (k == 133) == (d > nest::successor(limit))
+    } else {
+        true
+    }
+}
+
+pub spec fn edge(d: int, limit: int, i: int, k: int) -> bool {
+    0 <= i
+        && i < 145
+        && i != 112
+        && 0 <= k
+        && k < 146
+        && ((i != 79 && k == i + 1) || redirected(i, k))
+        && allowed(d, limit, i, k)
+}
+
+pub spec fn opaque(i: int) -> bool {
+    i == 28
+        || i == 43
+        || i == 47
+        || i == 55
+        || i == 64
+        || i == 65
+        || i == 66
+        || i == 70
+        || i == 89
+        || i == 92
+        || i == 115
+        || i == 120
+        || i == 121
+        || i == 122
+        || i == 127
+        || i == 132
+        || i == 134
+        || i == 136
+        || i == 137
+        || i == 140
+        || i == 141
+        || i == 144
+        || i == 145
+}
+
+pub spec fn change(i: int) -> int {
+    if i == 1 { 128 } else if i == 111 { -128 } else { 0 }
+}
+
+pub spec fn depth(i: int) -> int {
+    if i <= 1 || i == 112 { 0 } else { 128 }
+}
+
+pub spec fn charged(h: Seq<usize>, n: int) -> int
+    decreases n
+{
+    if n <= 0 { 0 } else if n > h.len() { 0 } else { charged(h, n - 1) + change(h[n - 1] as int) }
+}
+
+pub fn budget(live: usize, capacity_bytes: usize, external: usize) -> bool
+    ensures result == (external > 0 && live + 128 + external <= capacity_bytes);
+
+example returns(0, 1) == true;
+example returns(1, 1) == false;
+example returns(4294967293, 4294967294) == true;
+example returns(0, 4294967295) != true;
+example landing(0, 4294967295, true) == 128;
+example landing(4294967295, 4294967295, true) == 113;
+example landing(1, 4294967295, true) == 133;
+example landing(3, 4, false) == 137;
+example landing(3, 4, true) == 112;
+example landing(5, 4, true) != 112;
+example budget(736, 1888, 1024) == true;
+example budget(736, 1887, 1024) != true;
+example budget(0, 128, 0) == false;
+pub spec fn facts(d: int, limit: int, i: int) -> bool {
+    (97 <= i && i <= 112 ==> d != limit)
+        && (100 <= i && i <= 112 ==> d != nest::successor(limit))
+        && (101 <= i && i <= 112 ==> d <= nest::successor(limit))
+}
+
+pub spec fn redirected(i: int, k: int) -> bool {
+    ((i == 22 || i == 67) && k == 93)
+        || ((i == 57 || i == 59) && k == 65)
+        || (i == 74 && k == 80)
+        || (i == 79 && k == 81)
+        || (i == 96 && k == 113)
+        || (i == 99 && k == 128)
+        || (i == 100 && k == 133)
+        || (i == 106 && k == 137)
+        || (i == 125 && k == 138)
+        || (i == 130 && k == 142)
+}
+
+// Check one actual prefix of the normalized helper. A true result
+// also covers stopped prefixes. Require an exit at 112 for a return.
+pub fn trace(h: &[usize], d: u32, limit: u32) -> bool
+    ensures result ==> 1 <= h.len() && h.len() <= 146 && h[0] == 0
+    ensures result ==> forall |i in 0..h.len()| h[i] < 146
+    ensures result
+        ==> forall |i in 1..h.len()| edge(d as int, limit as int, h[i - 1] as int, h[i] as int)
+    ensures result ==> 0 <= charged(h, h.len() - 1) && charged(h, h.len() - 1) <= 128
+    ensures result && h[h.len() - 1] == 112
+        ==> charged(h, h.len() - 1) == 0 && nest::passes(d as int, limit as int);
+
+example trace([0, 1, 2], 0, 1) admits true;
+example trace([0, 112], 0, 1) forbids true;
+example trace([0, 1, 1], 0, 1) forbids true;
+example trace([], 0, 1) forbids true;
+
+// Successful validation of an ordinary-return path at any passing
+// comparison suffices. Counter observations can subsequently change.
+pub spec fn template(h: Seq<usize>) -> bool {
+    h.len() > 0
+        && h.len() <= 146
+        && h[0] == 0
+        && h[h.len() - 1] == 112
+        && (forall |i in 0..h.len()| h[i] < 146)
+        && (forall |i in 1..h.len()| edge(0, 1, h[i - 1] as int, h[i] as int))
+}
+
+pub fn prepare(h: &[usize]) -> bool
+    ensures result ==> template(h);
+
+example prepare(
+    [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        93,
+        94,
+        95,
+        96,
+        97,
+        98,
+        99,
+        100,
+        101,
+        102,
+        103,
+        104,
+        105,
+        106,
+        107,
+        108,
+        109,
+        110,
+        111,
+        112,
+    ],
+) admits true;
+
+pub fn segment(v: &[usize], lo: usize, hi: usize, d: u32, limit: u32) -> bool
+    ensures result ==> lo < hi && hi <= v.len() && hi - lo <= 146 && v[lo] == 0 && v[hi - 1] == 112
+    ensures result
+        ==> forall |i in lo + 1..hi| edge(d as int, limit as int, v[i - 1] as int, v[i] as int);
+example segment(
+    [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        93,
+        94,
+        95,
+        96,
+        97,
+        98,
+        99,
+        100,
+        101,
+        102,
+        103,
+        104,
+        105,
+        106,
+        107,
+        108,
+        109,
+        110,
+        111,
+        112,
+    ],
+    0,
+    43,
+    0,
+    1,
+) admits true;
+example segment([0, 112], 0, 2, 0, 1) forbids true;
+
+example prepare([0, 112]) forbids true;
+example prepare([0, 1]) forbids true;

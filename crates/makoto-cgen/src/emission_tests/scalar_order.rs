@@ -6,6 +6,22 @@ pub fn index(x: i64, y: i64) -> u32 {
     if x < y { 1 } else if x == y { 2 } else { 3 }
 }
 "#;
+const PAIR: &str = r#"
+fn rank(x: u64, y: u64) -> u8 {
+    if x < y { 0 } else if x == y { 1 } else { 2 }
+}
+pub fn compare(a: u64, b: u64, c: u64, d: u64) -> u8 {
+    if a == c { rank(b, d) } else { rank(a, c) }
+}
+"#;
+const SIGNED_PAIR: &str = r#"
+fn index(x: i32, y: i32) -> u32 {
+    if x < y { 1 } else if x == y { 2 } else { 3 }
+}
+pub fn signed(a: i32, b: i32, c: i32, d: i32) -> u32 {
+    if a == c { index(b, d) } else { index(a, c) }
+}
+"#;
 const FOLD: &str = r#"
 pub fn key(x: u8, y: u8) -> u8 {
     let a = if x < 128 { 127 - x } else { x };
@@ -38,6 +54,92 @@ fn definition(source: &str) -> (String, String) {
     let mut entries = emit(Mode::Release).rust_inline;
     assert_eq!(entries.len(), 1);
     entries.pop_first().unwrap()
+}
+
+#[test]
+fn direct_ordering_agrees_with_the_rank_bias_and_excludes_folded_keys() {
+    for (ty, source, bias) in [
+        ("i64", ORD, 2),
+        (
+            "u64",
+            "pub fn index(x: u64, y: u64) -> u8 { if x < y { 0 } else if x == y { 1 } else { 2 } }",
+            1,
+        ),
+    ] {
+        let (symbol, code) = definition(source);
+        assert!(code.contains(&format!("pub fn ordering_{symbol}(")));
+        run(
+            &format!("direct-order-{ty}"),
+            &format!(
+                r#"
+            {code}
+            fn main() {{
+                let values = [{ty}::MIN, 0, 1, {ty}::MAX / 2, {ty}::MAX];
+                for x in values {{ for y in values {{
+                    let order = ordering_{symbol}(x, y);
+                    assert_eq!(order, x.cmp(&y));
+                    assert_eq!({symbol}(x, y) as i8, order as i8 + {bias});
+                }} }}
+            }}
+        "#
+            ),
+        );
+    }
+    assert!(!definition(FOLD).1.contains("fn ordering_"));
+    assert!(!definition(&ORD.replace("x == y", "x != y"))
+        .1
+        .contains("fn ordering_"));
+}
+
+#[test]
+fn pair_selection_preserves_signed_and_unsigned_lexicographic_ranks() {
+    let mut rust = String::new();
+    for (name, ty, source, bias) in [
+        ("unsigned", "u64", PAIR, 1),
+        ("signed", "i32", SIGNED_PAIR, 2),
+    ] {
+        let (symbol, def) = definition(source);
+        assert!(def.contains("left.cmp(&right)"), "{def}");
+        assert!(def.contains(&format!("pub fn ordering_{symbol}(")));
+        assert!(!def.contains("helper"));
+        rust.push_str(&def);
+        rust.push_str(&format!(
+            r#"
+fn {name}() {{
+    let inputs = [{ty}::MIN, 0, 1, {ty}::MAX / 2, {ty}::MAX / 2 + 1, {ty}::MAX];
+    for a in inputs {{ for b in inputs {{ for c in inputs {{ for d in inputs {{
+        let want = (a, b).cmp(&(c, d));
+        assert_eq!({symbol}(a, b, c, d) as i8, want as i8 + {bias});
+        assert_eq!(ordering_{symbol}(a, c, Some((b, d))), want);
+        assert_eq!(ordering_{symbol}(a, c, None), (a, a).cmp(&(c, c)));
+    }} }} }} }}
+}}
+"#
+        ));
+    }
+    rust.push_str("fn main() { unsigned(); signed(); }");
+    run("pair-order", &rust);
+}
+
+#[test]
+fn pair_selection_checks_guard_callee_arguments_and_result() {
+    for (from, to) in [
+        ("a == c", "a != c"),
+        ("a == c", "a == d"),
+        ("rank(b, d)", "rank(d, b)"),
+        ("rank(b, d)", "rank(b, c)"),
+        ("rank(a, c)", "rank(c, a)"),
+        ("rank(a, c)", "rank(a, c) +% 1"),
+        ("x < y", "x > y"),
+        ("{ 2 }", "{ 4 }"),
+        ("rank(b, d)", "other(b, d)"),
+    ] {
+        let changed = PAIR.replace(from, to);
+        assert_ne!(changed, PAIR);
+        let (_, def) = definition(&format!("{changed} fn other(x: u64, y: u64) -> u8 {{ 0 }}"));
+        assert!(!def.contains("let tied ="), "{changed}\n{def}");
+        assert!(!def.contains("pub fn ordering_"));
+    }
 }
 
 #[test]

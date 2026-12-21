@@ -1,0 +1,84 @@
+--- a/minimize/block.rs
++++ b/minimize/block.rs
+@@ -689,7 +689,7 @@
+         let gain = initial.saturating_sub(joint);
+         let strong_fit = gain > peak.saturating_mul(BLOCK as u128);
+         let wide = dimension > 2 * Self::RECOVERY;
+-        let mut follow_winner = if matches!(log.len(), Self::RECHECK | Self::EARLY_CHECK) {
++        let follow_winner = if matches!(log.len(), Self::RECHECK | Self::EARLY_CHECK) {
+             // An inconclusive first window may hide a rough surface. Require
+             // setbacks in both windows despite a useful first joint step.
+             // Give a joint gain above the best probe response a full extra
+@@ -734,32 +734,9 @@
+         let low = window.iter().map(|p| p.value).min()?;
+         let high = window.iter().map(|p| p.value).max()?;
+         let range = high - low;
+-        let isolated = range <= peak.saturating_mul(4);
++        let isolated = range <= peak.saturating_mul(3);
+         if isolated {
+-            // One unusually good axis can mask a rough window. Only
+-            // discount it if it still beats both joint trials and every
+-            // later measurement, despite setbacks above the midpoint.
+-            if log.len() != Self::WINDOW || initial != log[0].value || high <= initial {
+-                return None;
+-            }
+-            let probes = &log[3..3 + BLOCK];
+-            let (axis, winner) = probes.iter().enumerate().min_by_key(|(_, p)| p.value)?;
+-            if winner.value >= joint.min(low) || initial.saturating_sub(winner.value) != peak {
+-                return None;
+-            }
+-            // The usual fourfold range test must hold against all
+-            // remaining responses. Reject ties and sparse signals.
+-            let second = probes
+-                .iter()
+-                .enumerate()
+-                .filter(|&(i, _)| i != axis)
+-                .map(|(_, p)| p.value.abs_diff(initial))
+-                .max()?;
+-            if second == 0 || peak <= second.saturating_mul(2) || range <= second.saturating_mul(4)
+-            {
+-                return None;
+-            }
+-            follow_winner = true;
++            return None;
+         }
+         let start = if follow_winner {
+             log.len()
+@@ -817,9 +794,7 @@
+             preview: false,
+             extend_review: false,
+             blend_after: None,
+-            directions: if isolated {
+-                Self::REGROUP
+-            } else if follow_winner {
++            directions: if follow_winner {
+                 let (radius, stride) = if wide { (0.05, 0.14) } else { (0.015, 0.09) };
+                 Directions::Balanced {
+                     radius,
+@@ -1025,25 +1000,10 @@
+             return None;
+         }
+         if self.blend_after.is_some() {
+-            // Both centers were deferred and the entire second batch
+-            // lost to the midpoint. Keep the scheduled blend.
+-            return (provisional && b > midpoint && best < self.start)
+-                .then_some(Self::RECOVERY_DIRECTIONS);
+-        }
+-        let u = log[second].value;
+-        if u <= b || u <= log[third].value {
+-            return None;
++            return Some(Self::RECOVERY_DIRECTIONS);
+         }
+         if provisional {
+-            // With three worsening winners and no new record, move
+-            // halfway back to the incumbent.
+-            if c <= b || best >= self.start {
+-                return None;
+-            }
+             self.center = Self::between(&log[log.len() - 1], &log[best]);
+-        } else if u <= log[self.start + n].value || best + 1 != log.len() {
+-            // After a measured reversal, keep a winning fourth fit.
+-            return None;
+         }
+         Some(Self::REGROUP)
+     }

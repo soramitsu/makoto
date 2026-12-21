@@ -99,3 +99,104 @@ fn zero_product_preserves_guards_on_changed_results_or_unproved_work() {
         ),
     );
 }
+
+const WIDEN: &str = r#"
+pub fn scaled(n: u8) -> u16 {
+    if n == 0 { return 0; }
+    ((n as u16) *% ((n - 1) as u16)) >> 1
+}
+fn main() {}
+"#;
+
+#[test]
+fn widened_product_uses_the_zero_factor_before_shifting() {
+    let mut test = String::new();
+    for shift in ["", " >> 1", " >> 15"] {
+        let (name, def) = emit(&WIDEN.replace(" >> 1", shift));
+        assert!(!def.contains("if "), "{def}");
+        assert!(def.contains(".wrapping_sub(1u8)"), "{def}");
+        test.push_str(&format!(
+            r#"{{
+            {def}
+            for x in 0..=255u16 {{
+                assert_eq!({name}(x as u8), (x * x.saturating_sub(1)){shift});
+            }}
+        }}"#
+        ));
+    }
+    let source = WIDEN
+        .replace("pub fn scaled", "fn scaled")
+        .replace("u8", "u64")
+        .replace("u16", "u128")
+        .replace(
+            "fn main()",
+            r#"
+pub fn split(n: u64, high: &mut u64) -> u64 {
+    let count = scaled(n);
+    high = (count >> 64) as% u64;
+    count as% u64
+}
+fn main()"#,
+        );
+    let program = makoto_front::check_linked_package_as(
+        makoto_front::LanguageProfile::V0_2,
+        &[("src/main.mkt", source.as_bytes())],
+        &makoto_front::Options {
+            package: "wide".into(),
+            granted: None,
+        },
+        &[],
+    )
+    .unwrap()
+    .program;
+    let (name, def) = emit_library_bundle(
+        &program,
+        Mode::Release,
+        &["main".into()].into(),
+        Target::Portable,
+    )
+    .unwrap()
+    .rust_inline
+    .pop_first()
+    .unwrap();
+    assert!(!def.contains("if "), "{def}");
+    run(
+        "wide-product",
+        &format!(
+            r#"
+        {def}
+        fn main() {{
+            {test}
+            for n in [0u64, 1, 2, 3, 1<<32, 1<<63, u64::MAX-1, u64::MAX] {{
+                let mut hi = u64::MAX;
+                let lo = {name}(n, &mut hi);
+                let count = (u128::from(hi)<<64) | u128::from(lo);
+                assert_eq!(count, u128::from(n) * u128::from(n.saturating_sub(1)) / 2);
+            }}
+        }}
+    "#
+        ),
+    );
+}
+
+#[test]
+fn widened_product_requires_the_original_guard_operands_and_result() {
+    for (before, after) in [
+        ("n == 0", "n == 1"),
+        ("return 0;", "return 1;"),
+        ("n - 1", "n - 2"),
+        ("*%", "+%"),
+        ("*%", "*"),
+        ("n as u16", "1 as u16"),
+        ("n as u16", "n as% u16"),
+        (">> 1", ">> (n as u32)"),
+        (">> 1", ">> 1 | 1"),
+        ("u16", "i16"),
+        ("u8", "u16"),
+    ] {
+        let source = WIDEN.replace(before, after);
+        assert_ne!(source, WIDEN);
+        let (_, def) = emit(&source);
+        assert!(def.contains("if v1 {"), "{source}\n{def}");
+    }
+}

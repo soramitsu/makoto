@@ -1,0 +1,220 @@
+use couple::Fit;
+use couple::Hint;
+use couple::Row;
+
+fn half(j: i128) -> i128
+    requires 0 <= j && j <= 68719476736
+    ensures 2 * result <= j && j <= 2 * result + 1
+{
+    let t = j / 2;
+    if j % 2 == 0 {
+        proof {
+            assert j == 2 * t;
+        }
+    } else {
+        proof {
+            assert j == 2 * t + 1;
+        }
+    }
+    t
+}
+
+// Reference for the timed data. Always bisect the full interval down to
+// adjacent integers. Do not narrow the initial bracket or exit on a hit.
+fn fixed(q: i128) -> i128
+    ensures 0 <= result && result < 17179869184
+{
+    let mut lo = 0i128;
+    let mut hi = 17179869184i128;
+    while hi - lo > 1
+        invariant 0 <= lo && lo < hi && hi <= 17179869184
+        decreases hi - lo
+    {
+        let t = half(lo + hi);
+        proof {
+            assert lo < t && t < hi;
+        }
+        if t * t <= q {
+            lo = t;
+        } else {
+            hi = t;
+        }
+    }
+    lo
+}
+
+fn baseline(a: Row, b: Row, h: Hint) -> Fit {
+    let k = (b.x as i128) - (a.x as i128) * (a.y as i128);
+    let l = (b.y as i128) - (a.x as i128) - (a.y as i128);
+    let s = (a.y as i128) - l;
+    let p = (a.x as i128) - k;
+    let q = s * s - 4 * p;
+    let g = fixed(q);
+    let x = half(s - g + 34359738368) - 17179869184;
+    let y = s - x;
+    let valid = y - x == g && g * g == q;
+    let first = if h.second { y } else { x };
+    let other = if h.second { x } else { y };
+    let f = valid && (!h.enabled || (h.lo <= first && first <= h.hi));
+    let r = valid && x < y && (!h.enabled || (h.lo <= other && other <= h.hi));
+    let u = if f || r { (b.x as i128) * (b.y as i128) + k } else { 0i128 };
+    let v = if f || r { (b.x as i128) + (b.y as i128) + l } else { 0i128 };
+    Fit { k: k, l: l, low: x, high: y, gap: g, forward: f, reverse: r, next_x: u, next_y: v }
+}
+
+// x=1, y=gap+1, k=-1, l=-2. Four observation modes exercise
+// ambiguity, both singleton orientations and rejection.
+fn solve(gap: i32, mode: usize, quick: bool) -> Fit
+    requires 0 <= gap && gap <= 32000 && mode < 4
+{
+    let a = Row { x: gap, y: gap };
+    let b = Row { x: gap * gap - 1, y: 2 * gap - 2 };
+    let h = Hint {
+        enabled: mode != 0,
+        second: mode == 2,
+        lo: if mode == 3 { 0i128 } else { 1i128 },
+        hi: if mode == 3 { 0i128 } else { 1i128 },
+    };
+    if quick { couple::learn(a, b, h) } else { baseline(a, b, h) }
+}
+
+fn validate(base: i32, width: usize) -> bool
+    requires 0 <= base && base <= 31000 && width <= 1000
+{
+    let mut i: usize = 0;
+    while i < width
+        invariant i <= width
+        decreases width - i
+    {
+        let g = base + (i as i32);
+        let mut j: usize = 0;
+        while j < 4
+            invariant j <= 4
+            decreases 4 - j
+        {
+            let a = solve(g, j, true);
+            let b = solve(g, j, false);
+            if a.k != b.k
+                || a.l != b.l
+                || a.low != b.low
+                || a.high != b.high
+                || a.gap != b.gap
+                || a.forward != b.forward
+                || a.reverse != b.reverse
+                || a.next_x != b.next_x
+                || a.next_y != b.next_y {
+                return false;
+            }
+            if a.k != -1
+                || a.l != -2
+                || a.low != 1
+                || a.high != (g as i128) + 1
+                || a.gap != (g as i128)
+                || a.forward != (j == 0 || j == 1 || (j == 2 && g == 0))
+                || a.reverse != (g > 0 && (j == 0 || j == 2)) {
+                return false;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+example validate(0, 16) admits true;
+example validate(112, 16) admits true;
+example validate(30000, 16) admits true;
+
+fn mix(sum: u64, m: Fit) -> u64 {
+    let flags = (if m.forward { 1u64 } else { 0u64 }) +% (if m.reverse { 2u64 } else { 0u64 });
+    let r = sum *% 37u64 +% (m.k as% u64);
+    let s = r *% 37u64 +% (m.l as% u64);
+    let t = s *% 37u64 +% (m.low as% u64);
+    let u = t *% 37u64 +% (m.high as% u64);
+    let v = u *% 37u64 +% (m.gap as% u64);
+    let w = v *% 37u64 +% (m.next_x as% u64);
+    let z = w *% 37u64 +% (m.next_y as% u64);
+    z *% 37u64 +% flags
+}
+
+fn batch(base: i32, calls: usize, quick: bool, digest: &mut u64) -> i64
+    uses time
+    requires 0 <= base && base <= 31000
+{
+    let mut i: usize = 0;
+    let mut sum = 1u64;
+    let start = os_steady_ms();
+    while i < calls
+        invariant i <= calls
+        decreases calls - i
+    {
+        let g = base + ((i % 16) as i32);
+        let j = (i / 16) % 4;
+        sum = mix(sum, solve(g, j, quick));
+        i = i + 1;
+    }
+    let end = os_steady_ms();
+    digest = sum;
+    if start < 0 || end <= start {
+        return -1;
+    }
+    end - start
+}
+
+fn scenario(base: i32, calls: usize) -> bool
+    uses io, time
+    requires 0 <= base && base <= 31000
+{
+    if !validate(base, 16) {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < 16
+        invariant i <= 16
+        decreases 16 - i
+    {
+        let fast = i % 2 == 1;
+        let mut a = 0u64;
+        let mut b = 0u64;
+        let x = batch(base, calls, fast, &mut a);
+        let y = batch(base, calls, !fast, &mut b);
+        if x <= 0 || y <= 0 || a != b {
+            return false;
+        }
+        print_int(base as i64);
+        print_str(" ");
+        print_uint(calls as u64);
+        print_str(" ");
+        print_uint(i as u64);
+        if fast {
+            print_str(" adaptive ");
+        } else {
+            print_str(" fixed ");
+        }
+        print_int(if fast { y } else { x });
+        print_str(" ");
+        print_int(if fast { x } else { y });
+        print_str(" ");
+        print_uint(a);
+        println();
+        i = i + 1;
+    }
+    true
+}
+
+fn main() -> u8
+    uses io, time
+{
+    print_str("base_gap calls pair first fixed_ms adaptive_ms checksum");
+    println();
+    if !scenario(0, 524288) {
+        return 1;
+    }
+    if !scenario(112, 524288) {
+        return 2;
+    }
+    if !scenario(30000, 524288) {
+        return 3;
+    }
+    0
+}

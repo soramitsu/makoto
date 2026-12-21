@@ -1,0 +1,402 @@
+// Widen both machine words before packing. A value beyond the domain
+// signals an invalid row before the narrowing conversion.
+fn encode(v: Pair, cols: usize, slots: usize) -> usize
+    ensures result <= slots
+    ensures result < slots ==> v.y < cols && result == key(v, cols as int)
+{
+    if v.y >= cols {
+        return slots;
+    }
+    let i = (v.x as u128) * (cols as u128) + (v.y as u128);
+    if i >= (slots as u128) {
+        return slots;
+    }
+    i as usize
+}
+
+pub fn forecast(path: &[usize], o: Orbit, n: usize) -> usize {
+    if o.entry >= o.size || o.size > path.len() {
+        return usize::MAX;
+    }
+    if n < o.size {
+        return path[n];
+    }
+    if o.size - o.entry == 1 {
+        proof {
+            remainder(n - o.entry, 1);
+        }
+        return path[o.entry];
+    }
+    let i = o.entry + offset(n - o.entry, o.size - o.entry);
+    path[i]
+}
+
+fn offset(n: usize, p: usize) -> usize
+    requires p > 0
+    ensures result < p && result == (n as int) % (p as int)
+{
+    n % p
+}
+
+fn valid(slots: usize, cols: usize) -> bool
+    ensures result == shape(slots as int, cols as int)
+{
+    slots > 0 && cols > 0 && slots % cols == 0
+}
+
+fn check_path(m: &[usize], start: usize, path: &[usize], o: Orbit) -> bool
+    ensures result ==> closed(m, start as int, path, o)
+    ensures result ==> forall |j in 1..o.size| hop(m, path, j - 1, j)
+{
+    if o.entry >= o.size || o.size > path.len() || start >= m.len() {
+        return false;
+    }
+    if path[0] != start {
+        return false;
+    }
+    let tail = path[o.size - 1];
+    if tail >= m.len() || m[tail] != path[o.entry] {
+        return false;
+    }
+    let mut j = 1usize;
+    while j < o.size
+        invariant 1 <= j && j <= o.size && o.size <= path.len()
+        invariant forall |i in 1..j| hop(m, path, i - 1, i)
+        decreases o.size - j
+    {
+        let last = path[j - 1];
+        if last >= m.len() || m[last] != path[j] {
+            return false;
+        }
+        proof {
+            assert hop(m, path, j - 1, j as int);
+        }
+        j = j + 1;
+    }
+    true
+}
+
+// Seen may contain stale indices. Trust a hit only after checking the
+// already written path prefix. This avoids clearing a whole scratch array.
+fn trace(m: &[usize], start: usize, path: &mut [usize], seen: &mut [usize]) -> Orbit
+    requires path.len() >= m.len() && seen.len() >= m.len()
+    requires start < m.len()
+    requires forall |j in 0..m.len()| m[j] < m.len()
+{
+    let mut i = 0usize;
+    let mut state = start;
+    while i < m.len()
+        invariant i <= m.len() && path.len() >= m.len() && seen.len() >= m.len()
+        invariant state < m.len()
+        invariant forall |j in 0..m.len()| m[j] < m.len()
+        decreases m.len() - i
+    {
+        let old_pos = seen[state];
+        if old_pos < i && path[old_pos] == state {
+            return Orbit { size: i, entry: old_pos };
+        }
+        path[i] = state;
+        seen[state] = i;
+        state = m[state];
+        i = i + 1;
+    }
+    Orbit { size: i, entry: seen[state] }
+}
+
+pub fn compile(
+    m: &[usize],
+    cols: usize,
+    start: usize,
+    path: &mut [usize],
+    seen: &mut [usize],
+) -> Orbit {
+    let bad = Orbit { size: 0, entry: 0 };
+    if !valid(m.len(), cols) || start >= m.len() || path.len() < m.len() || seen.len() < m.len() {
+        return bad;
+    }
+    let mut i = 0usize;
+    while i < m.len()
+        invariant i <= m.len()
+        invariant forall |k in 0..i| m[k] < m.len()
+        decreases m.len() - i
+    {
+        if m[i] >= m.len() {
+            return bad;
+        }
+        i = i + 1;
+    }
+    let o = trace(&m, start, &mut path, &mut seen);
+    checked(&m, start, &path, o)
+}
+
+pub fn verifies(
+    t: &[Pair],
+    cols: usize,
+    m: &[usize],
+    start: usize,
+    path: &[usize],
+    o: Orbit,
+) -> bool {
+    if !valid(t.len(), cols) || m.len() != t.len() {
+        return false;
+    }
+    let checked_path = checked(&m, start, &path, o);
+    if checked_path.size == 0 {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < m.len()
+        invariant i <= m.len() && m.len() == t.len()
+        invariant forall |k in 0..i| mapped(t, cols as int, m, k)
+        decreases m.len() - i
+    {
+        let j = encode(t[i], cols, t.len());
+        if j >= t.len() || m[i] != j {
+            return false;
+        }
+        proof {
+            assert mapped(t, cols as int, m, i as int);
+        }
+        i = i + 1;
+    }
+    true
+}
+
+pub fn certified(
+    t: &[Pair],
+    cols: usize,
+    m: &[usize],
+    start: usize,
+    path: &[usize],
+    o: Orbit,
+    n: usize,
+) -> usize {
+    if !verifies(&t, cols, &m, start, &path, o) {
+        return usize::MAX;
+    }
+    proof {
+        exact(t, cols as int, m, start as int, path, o, n as int);
+    }
+    forecast(&path, o, n)
+}
+
+pub fn run(t: &[Pair], cols: usize, start: usize, n: usize) -> usize {
+    if !valid(t.len(), cols) || start >= t.len() {
+        return usize::MAX;
+    }
+    let mut i = 0usize;
+    let mut state = start;
+    while i < n
+        invariant i <= n && state < t.len()
+        invariant state == teacher(t, cols as int, start as int, i as int)
+        decreases n - i
+    {
+        let j = encode(t[state], cols, t.len());
+        if j >= t.len() {
+            return usize::MAX;
+        }
+        proof {
+            assert j == step(t, cols as int, state as int);
+            apply(t, cols as int, start as int, i + 1, state as int);
+        }
+        state = j;
+        i = i + 1;
+    }
+    state
+}
+
+// Retain the last sample index per old state, then check each witness
+// against its actual source. An untouched word cannot invent a row.
+fn gather(log: &[Edge], w: &mut [usize]) -> bool
+    ensures result ==> forall |j in 0..w.len()| source(log, w, j)
+    ensures result ==> forall |j in 0..log.len()| in_range(log, j, w.len())
+{
+    if log.len() < w.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < log.len()
+        invariant i <= log.len()
+        invariant forall |j in 0..i| in_range(log, j, w.len())
+        decreases log.len() - i
+    {
+        let e = log[i];
+        if e.before >= w.len() || e.after >= w.len() {
+            return false;
+        }
+        proof {
+            assert in_range(log, i as int, w.len());
+        }
+        w[e.before] = i;
+        i = i + 1;
+    }
+    let mut j = 0usize;
+    while j < w.len()
+        invariant j <= w.len()
+        invariant forall |k in 0..j| source(log, w, k)
+        decreases w.len() - j
+    {
+        let id = w[j];
+        if id >= log.len() || log[id].before != j || log[id].after >= w.len() {
+            return false;
+        }
+        proof {
+            assert source(log, w, j as int);
+        }
+        j = j + 1;
+    }
+    true
+}
+
+// Every recorded destination must agree with the selected witness.
+// Commit the new model only after this pass succeeds.
+fn consistent(log: &[Edge], w: &[usize]) -> bool
+    requires forall |j in 0..w.len()| source(log, w, j)
+    requires forall |j in 0..log.len()| in_range(log, j, w.len())
+    ensures result ==> forall |i in 0..log.len()| agrees(log, w, i)
+{
+    let mut i = 0usize;
+    while i < log.len()
+        invariant i <= log.len()
+        invariant forall |j in 0..i| agrees(log, w, j)
+        decreases log.len() - i
+    {
+        let state = log[i].before;
+        let row = source_id(&log, &w, state);
+        if log[row].after != log[i].after {
+            return false;
+        }
+        proof {
+            assert agrees(log, w, i as int);
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn install(log: &[Edge], w: &[usize], m: &mut [usize], j: usize)
+    requires j < m.len() && w.len() == m.len()
+    requires source(log, w, j as int)
+    requires forall |k in 0..j| supported(log, w, m, k)
+    ensures forall |k in 0..j + 1| supported(log, w, m, k)
+{
+    let target = log[w[j]].after;
+    put(&mut m, j, target);
+    proof {
+        assert supported(log, w, m, j as int);
+        extend(log, w, old(m), m, j as int);
+    }
+}
+pub fn learn(log: &[Edge], cols: usize, m: &mut [usize], witness: &mut [usize]) -> bool {
+    if !valid(m.len(), cols) || m.len() != witness.len() {
+        return false;
+    }
+    let complete = gather(&log, &mut witness);
+    if !complete {
+        return false;
+    }
+    if !consistent(&log, &witness) {
+        return false;
+    }
+    let mut j = 0usize;
+    while j < m.len()
+        invariant j <= m.len() && witness.len() == m.len()
+        invariant forall |k in 0..witness.len()| source(log, witness, k)
+        invariant forall |k in 0..j| supported(log, witness, m, k)
+        decreases m.len() - j
+    {
+        proof {
+            assert source(log, witness, j as int);
+        }
+        install(&log, &witness, &mut m, j);
+        j = j + 1;
+    }
+    proof {
+        replay(log, witness, m);
+    }
+    true
+}
+
+fn put(m: &mut [usize], j: usize, value: usize)
+    requires j < m.len()
+    ensures m[j] == value
+    ensures forall |k in 0..j| old(m)[k] == m[k]
+{
+    m[j] = value;
+}
+
+pub fn decode(id: usize, cols: usize, slots: usize) -> Pair {
+    if cols == 0 || !valid(slots, cols) || id >= slots {
+        return Pair { x: usize::MAX, y: usize::MAX };
+    }
+    proof {
+        remainder(id as int, cols as int);
+    }
+    Pair { x: id / cols, y: id % cols }
+}
+
+pub fn slot(v: Pair, cols: usize, slots: usize) -> usize {
+    if !valid(slots, cols) {
+        return usize::MAX;
+    }
+    let id = encode(v, cols, slots);
+    if id < slots { id } else { usize::MAX }
+}
+
+fn write_edge(edges: &mut [Edge], i: usize, e: Edge)
+    requires i < edges.len()
+    ensures edges[i] == e
+    ensures forall |j in 0..i| edges[j] == old(edges)[j]
+{
+    edges[i] = e;
+}
+
+fn append(states: &[usize], edges: &mut [Edge], i: usize)
+    requires states.len() == edges.len() + 1 && i < edges.len()
+    requires forall |j in 0..i| linked(states, edges, j)
+    ensures forall |j in 0..i + 1| linked(states, edges, j)
+{
+    let e = Edge { before: states[i], after: states[i + 1] };
+    write_edge(&mut edges, i, e);
+    proof {
+        assert linked(states, edges, i as int);
+        connect(states, old(edges), edges, i as int);
+    }
+}
+
+pub fn transitions(states: &[usize], edges: &mut [Edge]) -> bool {
+    if states.len() < 2 || states.len() - 1 != edges.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < edges.len()
+        invariant i <= edges.len() && states.len() == edges.len() + 1
+        invariant forall |j in 0..i| linked(states, edges, j)
+        decreases edges.len() - i
+    {
+        append(&states, &mut edges, i);
+        i = i + 1;
+    }
+    true
+}
+
+fn checked(m: &[usize], start: usize, path: &[usize], o: Orbit) -> Orbit
+    ensures result.size > 0 ==> result == o && closed(m, start as int, path, o)
+    ensures result.size > 0 ==> forall |j in 1..o.size| hop(m, path, j - 1, j)
+{
+    if !check_path(&m, start, &path, o) {
+        return Orbit { size: 0, entry: 0 };
+    }
+    o
+}
+
+fn source_id(log: &[Edge], w: &[usize], j: usize) -> usize
+    requires j < w.len()
+    requires forall |i in 0..w.len()| source(log, w, i)
+    ensures result == w[j] && result < log.len()
+{
+    proof {
+        witness_for(log, w, j as int);
+    }
+    w[j]
+}

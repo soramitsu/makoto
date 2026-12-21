@@ -1,0 +1,98 @@
+lemma square(p: int, q: int)
+    requires p == q
+    ensures p * p == q * q
+{}
+
+pub lemma bound(n: int, v: int, a: int, b: int, c: int)
+    requires 0 <= n <= 65535
+    requires -65536 <= a <= 65536 && -65536 <= b <= 65536 && -65536 <= c <= 65536
+    requires 2 * v == (a * n + b) * n + c
+    ensures -281474976710656 <= v <= 281474976710656
+{
+    assert -4294967296 <= a * n + b <= 4294967296;
+    assert -281474976710656 <= (a * n + b) * n + c <= 281474976710656;
+}
+
+// Substitute the affine projection for its state-space expression.
+lemma reduce(scale: int, v: int, factor: int, p: int, q: int, rest: int)
+    requires scale * v == factor * (p * p) + scale * rest
+    requires p == q
+    ensures scale * v == factor * (q * q) + scale * rest
+{
+    square(p, q);
+}
+
+// Eliminate x and y using the two old trajectory invariants.
+lemma collect(scale: int, v: int, lead: int, x: int, y: int, f: int, g: int,
+                  c: int, d: int, e: int)
+    requires 2 * x == f && 2 * y == g
+    requires scale * v == lead + scale * (c + d * x + e * y)
+    ensures scale * (2 * v) == 2 * lead + scale * (2 * c + d * f + e * g)
+{
+    assert d * (2 * x) == d * f;
+    assert e * (2 * y) == e * g;
+    assert 2 * (c + d * x + e * y) == 2 * c + d * f + e * g;
+    assert 2 * (scale * (c + d * x + e * y)) == scale * (2 * (c + d * x + e * y));
+    assert 2 * (scale * v) == 2 * lead + 2 * (scale * (c + d * x + e * y));
+}
+
+lemma transfer(scale: int, v: int, witness: int, target: int)
+    requires scale * (2 * v) == witness
+    requires witness == scale * target
+    ensures scale * (2 * v) == scale * target
+{}
+
+lemma cancel(k: int, a: int, b: int)
+    requires k > 0 && k * a == k * b
+    ensures a == b
+{
+    if a < b {
+        assert 1 <= b - a;
+        assert 1 <= k * (b - a);
+        assert k * (b - a) == k * b - k * a;
+        assert false;
+    } else if b < a {
+        assert 1 <= a - b;
+        assert 1 <= k * (a - b);
+        assert k * (a - b) == k * a - k * b;
+        assert false;
+    }
+}
+
+// One row of the map. The two actual inputs are x,y. Their doubled
+// values are f,g. The quadratic term is h*p² after scaling, where
+// p reduces to the affine polynomial q. Verify the proposed next
+// numerator against the resulting univariate expression.
+pub lemma advance(scale: int, v: int, p: int, q: int, x: int, y: int, f: int, g: int,
+                   c: int, d: int, e: int, h: int, target: int)
+    requires scale > 0 && p == q
+    requires 2 * x == f && 2 * y == g
+    requires scale * v == h * (p * p) + scale * (c + d * x + e * y)
+    requires 2 * (h * (q * q)) + scale * (2 * c + d * f + e * g) == scale * target
+    ensures 2 * v == target
+{
+    reduce(scale, v, h, p, q, c + d * x + e * y);
+    collect(scale, v, h * (q * q), x, y, f, g, c, d, e);
+    transfer(scale, v, 2 * (h * (q * q)) + scale * (2 * c + d * f + e * g), target);
+    cancel(scale, 2 * v, target);
+}
+
+pub lemma exact(value: int)
+    ensures trunc2(2 * value) == value
+{
+    if value >= 0 {
+        assert 2 * value / 2 == value;
+    } else {
+        assert -(-(2 * value) / 2) == value;
+    }
+}
+
+lemma share(a: int, b: int, c: int, t: int, tt: int, value: int)
+    requires tt == t * t
+    requires value == a * tt + b * t + 2 * c
+    ensures value == (a * t + b) * t + 2 * c
+{
+    assert a * tt == a * (t * t);
+    assert a * (t * t) == (a * t) * t;
+    assert (a * t + b) * t == (a * t) * t + b * t;
+}

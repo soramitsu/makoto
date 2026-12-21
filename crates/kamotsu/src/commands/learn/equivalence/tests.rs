@@ -199,3 +199,76 @@ fn even_equal_results_fail_when_the_contract_fails() {
     let err = prove(&p, id(&p, "exact"), id(&p, "preview"), &tree(json!([1]))).unwrap_err();
     assert!(err.contains("checks"), "{err}");
 }
+
+#[test]
+fn horizons_form_a_checked_cartesian_product_and_appear_in_counterexamples() {
+    for (source, tail, mut input, base) in [
+        (GRAPH, "edge:&[u8]", graph(json!([0, 1])), 306),
+        (TREE, "n:&Node", tree(json!([0, 1])), 356),
+    ] {
+        let p = checked(&source.replace(tail, &format!("{tail}, steps:usize")));
+        let spec: Domain = serde_json::from_value(input.clone()).unwrap();
+        assert!(spec.plan(&p, id(&p, "exact")).is_err());
+        for invalid in [
+            json!(null),
+            json!([]),
+            json!([-1]),
+            json!([1, 1]),
+            json!([0.5]),
+        ] {
+            input["steps"] = invalid;
+            assert!(parse(&serde_json::to_vec(&input).unwrap()).is_err());
+        }
+        input["steps"] = json!([0, 257, usize::MAX]);
+        let raw = parse(&serde_json::to_vec(&input).unwrap()).unwrap();
+        assert_eq!(raw, input);
+        let spec: Domain = serde_json::from_value(raw).unwrap();
+        let old = checked(source);
+        assert!(spec.plan(&old, id(&old, "exact")).is_err());
+        let plan = spec.plan(&p, id(&p, "exact")).unwrap();
+        let mut unique = BTreeSet::new();
+        for (i, args) in plan.cases().enumerate() {
+            let data = plan.describe(&args);
+            assert_eq!(data["steps"], input["steps"][i % 3]);
+            assert!(data
+                .get(if input["kind"] == "tree" {
+                    "tree"
+                } else {
+                    "nodes"
+                })
+                .is_some());
+            assert!(unique.insert(data.to_string()));
+        }
+        assert_eq!(unique.len(), 3 * base);
+        assert_eq!(plan.count, unique.len());
+        input["steps"] = json!((0..256).collect::<Vec<_>>());
+        let large: Domain = serde_json::from_value(input).unwrap();
+        assert!(large.plan(&p, id(&p, "exact")).is_err());
+    }
+}
+
+#[test]
+fn shared_outcomes_cover_asymmetric_allocations_and_trees() {
+    let p = checked(GRAPH);
+    let mut raw = graph(json!([0, 1]));
+    raw["allocation"] = json!("all");
+    let proof = prove(&p, id(&p, "exact"), id(&p, "preview"), &raw).unwrap();
+    // For empty edge lists only the candidate asks for an allocation.
+    assert_eq!(proof["inputs"], 306);
+    assert_eq!(proof["paths"], 612);
+    assert_eq!(proof["output_rows"], 300);
+    assert_eq!(proof["max_queries"], 1);
+    let mut input = tree(json!([0]));
+    input["allocation"] = json!("all");
+    let p = checked(&TREE.replace(
+        "if n.flag && n.x < 0",
+        "let mut v:Vec<u8>=vec_new(); let ok=vec_try_reserve(&mut v,1); if !ok",
+    ));
+    let error = prove(&p, id(&p, "exact"), id(&p, "preview"), &input).unwrap_err();
+    assert!(
+        error.contains("failures [0]") && error.contains("only candidate returned AllocError"),
+        "{error}"
+    );
+    input["allocation"] = json!("sometimes");
+    assert!(parse(input.to_string().as_bytes()).is_err());
+}

@@ -192,7 +192,7 @@ fn indexed(columns: &[&str], index: &str) -> Vec<String> {
 // Up to four incoming sums of 4096 bytes each, four prior bytes and a
 // bias all fit in i32, including each signed intermediate. Elide zero
 // products and direct byte copies, common in sparse projections.
-fn clipped(
+pub(super) fn clipped(
     code: &mut String,
     name: &str,
     groups: &[(&[i32], &[String])],
@@ -532,7 +532,7 @@ enum Output<'a> {
 }
 
 mod outputs;
-pub(super) use outputs::{emit_multi, emit_rows};
+pub(super) use outputs::{emit_multi, emit_rows, VectorOutput};
 
 #[cfg(test)]
 mod tests;

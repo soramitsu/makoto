@@ -1,0 +1,178 @@
+lemma nonnegative(x: int, y: int)
+    requires x >= 0 && y >= 0
+    ensures x * y >= 0
+{}
+
+lemma strict(x: int, y: int)
+    requires 0 <= x && x < y
+    ensures x * x < y * y
+{
+    nonnegative(y - x - 1, y + x);
+    assert (y - x - 1) * (y + x) == y * y - x * x - y - x;
+}
+
+lemma square(v: int, b: int)
+    requires b >= 0 && -b <= v && v <= b
+    ensures 0 <= v * v && v * v <= b * b
+{
+    if v < 0 {
+        nonnegative(-v, -v);
+        assert (-v) * (-v) == v * v;
+        if -v < b {
+            strict(-v, b);
+        }
+    } else {
+        nonnegative(v, v);
+        if v < b {
+            strict(v, b);
+        }
+    }
+}
+
+lemma close(q: int, lo: int, hi: int)
+    requires 0 <= lo && lo < hi && hi - lo <= 1
+    requires lo * lo <= q && q < hi * hi
+    ensures bracket(q, lo)
+{
+    assert hi == lo + 1;
+    assert hi * hi == (lo + 1) * (lo + 1);
+}
+
+lemma recover(s: int, p: int, q: int, g: int, x: int, y: int)
+    requires s == x + y && q == delta(s, p) && g == y - x && g * g == q
+    ensures x * y == p && y * x == p
+{
+    assert (x + y) * (x + y) - (y - x) * (y - x) == 4 * x * y;
+    assert s * s - g * g == 4 * x * y;
+}
+
+lemma sound(a: Row, b: Row, h: Hint, m: Fit)
+    requires m.k == b.x - a.x * a.y
+    requires m.l == b.y - a.x - a.y
+    requires framed(a, m)
+    requires centred(a, m)
+    requires ascending(a, h, m)
+    requires descending(a, h, m)
+    ensures m.forward ==> matches(a, b, h, m.k as int, m.l as int, m.low as int, m.high as int)
+    ensures m.reverse
+        ==> m.low < m.high && matches(a, b, h, m.k as int, m.l as int, m.high as int, m.low as int)
+{
+    let x = m.low as int;
+    let y = m.high as int;
+    let s = a.y - m.l;
+    let p = a.x - m.k;
+    let g = m.gap as int;
+    if m.forward || m.reverse {
+        assert g == y - x && g * g == delta(s, p);
+        recover(s, p, delta(s, p), g, x, y);
+        assert x * y + m.k == a.x && y * x + m.k == a.x;
+        assert a.x * a.y + m.k == b.x;
+    }
+}
+
+lemma unique_gap(q: int, g: int, r: int)
+    requires bracket(q, g) && r >= 0 && r * r == q
+    ensures g == r
+{
+    if r < g {
+        strict(r, g);
+        assert false;
+    } else if g < r {
+        if g + 1 < r {
+            strict(g + 1, r);
+        } else {
+            assert g + 1 == r;
+            assert (g + 1) * (g + 1) == r * r;
+        }
+        assert false;
+    }
+}
+
+lemma ordered(s: int, p: int, g: int, low: int, high: int, x: int, y: int)
+    requires x <= y && x + y == s && x * y == p
+    requires bracket(delta(s, p), g)
+    requires 2 * low <= s - g && s - g <= 2 * low + 1 && high == s - low
+    ensures x == low && y == high && high - low == g && g * g == delta(s, p)
+{
+    assert (y - x) * (y - x) == (x + y) * (x + y) - 4 * (x * y);
+    assert (y - x) * (y - x) == delta(s, p);
+    unique_gap(delta(s, p), g, y - x);
+    assert s - g == 2 * x;
+    assert g * g == (y - x) * (y - x);
+}
+
+// The first six hypotheses are the learner's certificate. All remaining
+// hypotheses refer to a competing mathematical solution, in either order.
+pub lemma complete(a: Row, b: Row, h: Hint, m: Fit, k: int, l: int, x: int, y: int)
+    requires m.k == b.x - a.x * a.y
+    requires m.l == b.y - a.x - a.y
+    requires framed(a, m)
+    requires centred(a, m)
+    requires ascending(a, h, m)
+    requires descending(a, h, m)
+    requires x * y + k == a.x
+    requires x + y + l == a.y
+    requires a.x * a.y + k == b.x
+    requires a.x + a.y + l == b.y
+    requires seen(h, x, y)
+    ensures m.k == k && m.l == l && accepted(m, x, y)
+{
+    assert m.k == k && m.l == l;
+    let s = a.y - m.l;
+    let p = a.x - m.k;
+    let g = m.gap as int;
+    if x <= y {
+        ordered(s, p, g, m.low as int, m.high as int, x, y);
+        assert seen(h, m.low as int, m.high as int);
+        assert m.forward;
+    } else {
+        assert x * y == p;
+        assert y * x == x * y;
+        ordered(s, p, g, m.low as int, m.high as int, y, x);
+        assert seen(h, m.high as int, m.low as int);
+        assert m.reverse;
+    }
+}
+
+// Equality at both coordinates is preserved under any number of updates.
+pub lemma indistinguishable(x: int, y: int, k: int, l: int, n: int)
+    requires n > 0
+    ensures state(x, y, k, l, n, false) == state(y, x, k, l, n, false)
+    ensures state(x, y, k, l, n, true) == state(y, x, k, l, n, true)
+    decreases n
+{
+    if n == 1 {
+        assert state(x, y, k, l, 0, false) == x;
+        assert state(x, y, k, l, 0, true) == y;
+        assert state(y, x, k, l, 0, false) == y;
+        assert state(y, x, k, l, 0, true) == x;
+        assert state(x, y, k, l, n, false) == x * y + k;
+        assert state(y, x, k, l, n, false) == y * x + k;
+        assert x * y + k == y * x + k;
+    } else {
+        indistinguishable(x, y, k, l, n - 1);
+        let u = state(x, y, k, l, n - 1, false);
+        let v = state(x, y, k, l, n - 1, true);
+        assert state(x, y, k, l, n, false) == u * v + k;
+        assert state(y, x, k, l, n, false) == u * v + k;
+        assert state(x, y, k, l, n, true) == u + v + l;
+        assert state(y, x, k, l, n, true) == u + v + l;
+    }
+}
+
+// Connect a complete match to the held-out state under the trajectory spec.
+pub lemma extrapolate(a: Row, b: Row, k: int, l: int, x: int, y: int)
+    requires x * y + k == a.x
+    requires x + y + l == a.y
+    requires a.x * a.y + k == b.x
+    requires a.x + a.y + l == b.y
+    ensures state(x, y, k, l, 3, false) == b.x * b.y + k
+    ensures state(x, y, k, l, 3, true) == b.x + b.y + l
+{
+    assert state(x, y, k, l, 0, false) == x;
+    assert state(x, y, k, l, 0, true) == y;
+    assert state(x, y, k, l, 1, false) == x * y + k;
+    assert state(x, y, k, l, 1, true) == x + y + l;
+    assert state(x, y, k, l, 2, false) == a.x * a.y + k;
+    assert state(x, y, k, l, 2, true) == a.x + a.y + l;
+}

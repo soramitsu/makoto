@@ -1,0 +1,172 @@
+// Exact observations at tick t and t+2. The missing middle is an
+// unrestricted mathematical integer. Runtime observations are i64.
+#[derive(Copy)]
+pub struct Gap {
+    pub tick: usize,
+    pub first: i64,
+    pub last: i64,
+}
+#[derive(Copy)]
+pub struct Reading {
+    pub tick: usize,
+    pub lo: i128,
+    pub hi: i128,
+}
+#[derive(Copy)]
+pub struct Pair {
+    pub root: i128,
+    pub plus: bool,
+    pub minus: bool,
+}
+#[derive(Copy)]
+struct State {
+    a: i128,
+    b: i128,
+}
+pub spec fn bracket(q: int, g: int) -> bool {
+    0 <= g && (g * g <= q || g == 0) && q < (g + 1) * (g + 1)
+}
+pub spec fn sample(k: int, a: int, b: int, n: int) -> int
+    decreases n
+{
+    if n <= 0 {
+        a
+    } else if n == 1 {
+        b
+    } else {
+        let x = sample(k, a, b, n - 1);
+        x * x + k - sample(k, a, b, n - 2)
+    }
+}
+pub spec fn observed(k: int, h: Gap, y: int, t: int) -> int {
+    if t <= h.tick {
+        sample(k, y, h.first as int, h.tick - t + 1)
+    } else {
+        sample(k, h.first as int, y, t - h.tick)
+    }
+}
+pub spec fn bridgeable(k: int, h: Gap, y: int) -> bool {
+    y * y == h.first + h.last - k
+}
+
+/// Return the sample at any tick from a recovered middle value.
+/// An incompatible middle or unrepresentable intermediate returns None.
+pub fn project(k: i64, h: Gap, y: i128, t: usize) -> Option<i128>
+    ensures match result {
+        Some(z) => bridgeable(k as int, h, y as int)
+            && z == observed(k as int, h, y as int, t as int),
+        None => true,
+    };
+
+example project(0, Gap { tick: 2, first: 2, last: 2 }, 2, 0) admits Some(2);
+example project(0, Gap { tick: 2, first: 2, last: 2 }, 2, 6) forbids Some(-2);
+
+spec fn penalty(k: int, h: Gap, y: int, q: Reading) -> int {
+    let z = observed(k, h, y, q.tick as int);
+    if z < q.lo || z > q.hi { 1 } else { 0 }
+}
+pub spec fn errors(k: int, h: Gap, y: int, obs: Seq<Reading>, n: int) -> int
+    decreases n
+{
+    if n <= 0 {
+        0
+    } else if n > obs.len() {
+        0
+    } else {
+        errors(k, h, y, obs, n - 1) + penalty(k, h, y, obs[n - 1])
+    }
+}
+pub spec fn feasible(k: int, h: Gap, y: int, obs: Seq<Reading>, budget: int) -> bool {
+    bridgeable(k, h, y) && errors(k, h, y, obs, obs.len()) <= budget
+}
+pub spec fn admits_y(p: Pair, y: int) -> bool {
+    (p.plus && y == p.root) || (p.minus && y == -p.root)
+}
+pub spec fn exact(k: int, h: Gap, obs: Seq<Reading>, budget: int, p: Pair) -> bool {
+    bracket(h.first + h.last - k, p.root as int)
+        && (p.plus == feasible(k, h, p.root as int, obs, budget))
+        && (p.minus == (p.root > 0 && feasible(k, h, -p.root, obs, budget)))
+}
+
+/// One signed root pair per offset. On failure the output is scratch.
+pub fn learn(
+    bank: &[i64],
+    h: Gap,
+    obs: &[Reading],
+    budget: usize,
+    fast: bool,
+    out: &mut [Pair],
+) -> bool
+    ensures result ==> bank.len() > 0 && out.len() == bank.len()
+    ensures result ==> forall |i in 0..obs.len()| obs[i].lo <= obs[i].hi
+    ensures result
+        ==> forall |i in 0..bank.len()| exact(bank[i] as int, h, obs, budget as int, out[i]);
+
+example learn(
+    [0],
+    Gap { tick: 2, first: 2, last: 2 },
+    [],
+    0,
+    true,
+    [Pair { root: 0, plus: false, minus: false }] => [Pair { root: 2, plus: true, minus: true }],
+) admits true;
+example learn([], Gap { tick: 2, first: 2, last: 2 }, [], 0, true, [] => []) forbids true;
+
+// A second specification scores from tick zero directly. It never
+// projects backwards and is independent of the root search.
+spec fn miss(k: int, x: int, z: int, q: Reading) -> int {
+    let v = sample(k, x, z, q.tick as int);
+    if v < q.lo || v > q.hi { 1 } else { 0 }
+}
+pub spec fn loss(k: int, x: int, z: int, obs: Seq<Reading>, n: int) -> int
+    decreases n
+{
+    if n <= 0 {
+        0
+    } else if n > obs.len() {
+        0
+    } else {
+        loss(k, x, z, obs, n - 1) + miss(k, x, z, obs[n - 1])
+    }
+}
+pub spec fn compatible(k: int, h: Gap, obs: Seq<Reading>, budget: int, x: int, z: int) -> bool {
+    sample(k, x, z, h.tick as int) == h.first
+        && sample(k, x, z, h.tick + 2) == h.last
+        && loss(k, x, z, obs, obs.len()) <= budget
+}
+pub spec fn represented(k: int, h: Gap, p: Pair, x: int, z: int) -> bool {
+    sample(k, x, z, h.tick as int) == h.first && admits_y(p, sample(k, x, z, h.tick + 1))
+}
+#[derive(Copy)]
+pub struct Pick {
+    pub count: u128,
+    pub index: usize,
+    pub negative: bool,
+}
+spec fn weight(p: Pair) -> int {
+    (if p.plus { 1 } else { 0 }) + (if p.minus { 1 } else { 0 })
+}
+pub spec fn count(p: Seq<Pair>, n: int) -> int
+    decreases n
+{
+    if n <= 0 { 0 } else if n > p.len() { 0 } else { count(p, n - 1) + weight(p[n - 1]) }
+}
+/// Count feasible (program index, middle sign) combinations. Use
+/// index and negative for a prediction only when count equals one.
+pub fn identify(p: &[Pair]) -> Pick
+    ensures result.count == count(p, p.len())
+    ensures result.count > 0
+        ==> result.index < p.len()
+            && (if result.negative { p[result.index].minus } else { p[result.index].plus })
+    ensures result.count == 1 ==> weight(p[result.index]) == 1;
+
+example identify([Pair { root: 5, plus: false, minus: true }]) admits Pick {
+    count: 1,
+    index: 0,
+    negative: true,
+};
+example identify([Pair { root: 5, plus: true, minus: true }]) forbids Pick {
+    count: 1,
+    index: 0,
+    negative: false,
+};

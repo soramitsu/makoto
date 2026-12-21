@@ -1,0 +1,184 @@
+const PAIRS: usize = 16;
+const FIB: u8 = 0;
+const SIGNED: u8 = 1;
+const MATRIX: u8 = 2;
+const CYCLE: u8 = 3;
+const RUN: u8 = 0;
+const STEP: u8 = 1;
+const REFIT: u8 = 2;
+const VERIFY: u8 = 3;
+
+fn pair(x: i128, y: i128) -> seq::State {
+    seq::State { x: x, y: y }
+}
+
+fn same(z: Option<seq::State>, truth: seq::State) -> bool {
+    match z { Some(v) => v.x == truth.x && v.y == truth.y, None => false, }
+}
+
+// Independent fixture oracles. The callers bound the exponential counts
+// by 119 and all Fibonacci indices by 161, so every value fits in i128.
+fn fib(n: usize) -> seq::State {
+    let mut x = 0i128;
+    let mut y = 1i128;
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n
+        decreases n - i
+    {
+        let next = x +% y;
+        x = y;
+        y = next;
+        i = i + 1;
+    }
+    pair(x, y)
+}
+
+fn oracle(kind: u8, n: usize) -> seq::State {
+    if kind == FIB { return fib(n); }
+    if kind == MATRIX {
+        let z = fib(2usize *% n +% 1);
+        return pair(z.y, z.x);
+    }
+    if kind == SIGNED {
+        let mut v = 1i128;
+        let mut i: usize = 0;
+        while i < n
+            invariant i <= n
+            decreases n - i
+        {
+            v = v *% (-2i128);
+            i = i + 1;
+        }
+        return pair(v, 0i128 -% v);
+    }
+    if n % 4 == 0 { pair(2, 3) }
+    else if n % 4 == 1 { pair(-3, 2) }
+    else if n % 4 == 2 { pair(-2, -3) }
+    else { pair(3, -2) }
+}
+
+fn batch(t: seq::Teacher, init: seq::State, trace: &[seq::State], m: seq::Model,
+         lo: usize, calls: usize, mode: u8, quick: bool, seed: u32, digest: &mut u64) -> i64
+    uses time
+    requires lo <= 4096
+{
+    let mut random = seed;
+    let mut sum = 0u64;
+    let mut i: usize = 0;
+    let begin = os_steady_ms();
+    while i < calls
+        invariant i <= calls
+        decreases calls - i
+    {
+        random = random *% 1664525u32 +% 1013904223u32;
+        let n = lo + (((random / 65536u32) % 8u32) as usize);
+        let out = if quick {
+            seq::forecast(m, n)
+        } else if mode == RUN {
+            seq::run(t, init, n)
+        } else if mode == STEP {
+            seq::iterative(m, n)
+        } else if mode == REFIT {
+            let candidate = match seq::discover(t, init, &trace) { Some(z) => z, None => { return -1; }, };
+            seq::forecast(candidate, n)
+        } else { seq::certified(t, init, m, n) };
+        let z = match out { Some(v) => v, None => { return -1; }, };
+        // Fold in the high bits too, particularly for powers of two.
+        let high = 18446744073709551616i128;
+        sum = (sum *% 37u64 +% (z.x as% u64)) *% 31u64 +% ((z.x / high) as% u64);
+        sum = (sum *% 37u64 +% (z.y as% u64)) *% 31u64 +% ((z.y / high) as% u64);
+        i = i + 1;
+    }
+    let end = os_steady_ms();
+    digest = sum;
+    if begin < 0 || end <= begin { return -1; }
+    end - begin
+}
+
+fn compare(kind: u8, t: seq::Teacher, a: i128, b: i128, lo: usize, calls: usize, mode: u8) -> bool
+    uses io, time
+    requires lo <= 4096
+{
+    if kind == FIB && lo > 152 { return false; }
+    if kind == MATRIX && lo > 72 { return false; }
+    if kind == SIGNED && lo > 112 { return false; }
+    let init = oracle(kind, 0);
+    let mut trace = [init, oracle(kind, 1), oracle(kind, 2), oracle(kind, 3), oracle(kind, 4)];
+    let saved = trace[4];
+    trace[4] = pair(saved.x, saved.y +% 1);
+    if let Some(bad) = seq::discover(t, init, &trace) { return false; }
+    trace[4] = saved;
+    let m = match seq::discover(t, init, &trace) { Some(z) => z, None => { return false; }, };
+    if m.a != a || m.b != b { return false; }
+    if kind == CYCLE && !same(seq::certified(t, init, m, usize::MAX), oracle(kind, usize::MAX)) { return false; }
+    if kind == FIB {
+        if let Some(over) = seq::forecast(m, 185) { return false; }
+        if let Some(over) = seq::run(t, init, 185) { return false; }
+    }
+    let mut n: usize = 0;
+    while n < lo + 8
+        invariant n <= lo + 8
+        decreases lo + 8 - n
+    {
+        let truth = oracle(kind, n);
+        if !same(seq::run(t, init, n), truth) || !same(seq::iterative(m, n), truth) { return false; }
+        if !same(seq::forecast(m, n), truth) || !same(seq::certified(t, init, m, n), truth) { return false; }
+        n = n + 1;
+    }
+    let mut i: usize = 0;
+    while i < PAIRS
+        invariant i <= PAIRS
+        decreases PAIRS - i
+    {
+        let seed = (i as u32) *% 1013904223u32 +% 7u32;
+        let first = i % 2 == 1;
+        let mut sa = 0u64;
+        let mut sb = 0u64;
+        let x = batch(t, init, &trace, m, lo, calls, mode, first, seed, &mut sa);
+        let y = batch(t, init, &trace, m, lo, calls, mode, !first, seed, &mut sb);
+        if x <= 0 || y <= 0 || sa != sb { return false; }
+        if kind == FIB { print_str("fib "); }
+        else if kind == SIGNED { print_str("signed "); }
+        else if kind == MATRIX { print_str("matrix "); }
+        else { print_str("cycle "); }
+        if mode == RUN { print_str("teacher "); }
+        else if mode == STEP { print_str("step "); }
+        else if mode == REFIT { print_str("refit "); }
+        else { print_str("verify "); }
+        print_uint(lo as u64);
+        print_str(" ");
+        print_uint(calls as u64);
+        print_str(" ");
+        print_uint(i as u64);
+        if first { print_str(" jump "); } else { print_str(" baseline "); }
+        print_int(if first { y } else { x });
+        print_str(" ");
+        print_int(if first { x } else { y });
+        print_str(" ");
+        print_uint(sa);
+        println();
+        i = i + 1;
+    }
+    true
+}
+
+fn main() -> u8
+    uses io, time
+{
+    let f = seq::Teacher { p: 0, q: 1, r: 1, s: 1 };
+    let g = seq::Teacher { p: -1, q: 1, r: 1, s: -1 };
+    let h = seq::Teacher { p: 2, q: 1, r: 1, s: 1 };
+    let c = seq::Teacher { p: 0, q: -1, r: 1, s: 0 };
+    print_str("trace baseline start calls pair first baseline_ms jump_ms checksum");
+    println();
+    if !compare(FIB, f, 1, 1, 88, 65536, RUN) { return 1; }
+    if !compare(FIB, f, 1, 1, 88, 65536, STEP) { return 2; }
+    if !compare(SIGNED, g, -2, 0, 96, 65536, RUN) { return 3; }
+    if !compare(MATRIX, h, 3, -1, 64, 65536, RUN) { return 4; }
+    if !compare(CYCLE, c, 0, -1, 16, 524288, RUN) { return 5; }
+    if !compare(FIB, f, 1, 1, 88, 131072, REFIT) { return 6; }
+    if !compare(FIB, f, 1, 1, 88, 131072, VERIFY) { return 7; }
+    if !compare(FIB, f, 1, 1, 0, 262144, RUN) { return 8; }
+    0
+}

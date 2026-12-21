@@ -1,0 +1,102 @@
+lemma side(i: int, k: int)
+    requires 0 <= i && i < 146 && 0 <= k && k < 146 && gate::alternate(i) == k
+    ensures gate::redirected(i, k)
+{
+    if i < 79 {} else if i < 96 {} else if i <= 106 {} else {}
+}
+
+lemma project(w: int, d: int, limit: int, i: int, k: int)
+    requires compatible(w, i) && step(w, d, limit, i, k)
+    ensures gate::edge(d, limit, i, k)
+{
+    if i == 79 || k != i + 1 {
+        assert gate::alternate(i) == k;
+        side(i, k);
+    }
+}
+
+lemma local(data: Seq<u8>, i: int)
+    requires data.len() == 17105392 && 0 <= i && i < 146
+    requires forall |j in 0..146| compatible(instruction(data, j as int), j as int)
+    ensures compatible(instruction(data, i), i)
+{}
+
+// An arbitrary prefix using the projected instructions has a matched
+// path through the previously proved gate. No path enumeration.
+pub lemma lift(data: Seq<u8>, d: int, limit: int, h: Seq<usize>, n: int)
+    requires data.len() == 17105392
+        && 0 <= d
+        && d <= 4294967295
+        && 0 <= limit
+        && limit <= 4294967295
+    requires forall |i in 0..146| compatible(instruction(data, i as int), i as int)
+    requires 1 <= n && n <= h.len() && h[0] == 0
+    requires forall |i in 0..n| h[i] < 146
+    requires forall |i in 1..n|
+        step(instruction(data, h[i - 1] as int), d, limit, h[i - 1] as int, h[i] as int)
+    ensures forall |i in 1..n| gate::edge(d, limit, h[i - 1] as int, h[i] as int)
+{
+    assert forall |i in 1..n| gate::edge(d, limit, h[i - 1] as int, h[i] as int) by {
+        let j = h[i - 1] as int;
+        assert j < 146;
+        local(data, j);
+        assert step(instruction(data, j), d, limit, j, h[i] as int);
+        project(instruction(data, j), d, limit, j, h[i] as int);
+    };
+}
+
+// sp records displacement in bytes from entry. Its only hypotheses
+// are the initial value and the actual instruction updates, before
+// any bound or restoration has been assumed.
+lemma equal_cost(data: Seq<u8>, h: Seq<usize>, sp: Seq<int>, n: int)
+    requires data.len() == 17105392 && 0 <= n && n <= h.len()
+    requires forall |i in 0..146| compatible(instruction(data, i as int), i as int)
+    requires forall |i in 0..n| h[i] < 146
+    requires sp.len() > n && sp[0] == 0
+    requires forall |k in 0..n| sp[k + 1] == sp[k] + change(instruction(data, h[k] as int))
+    ensures sp[n] == gate::charged(h, n)
+    decreases n
+{
+    if n > 0 {
+        equal_cost(data, h, sp, n - 1);
+        let j = h[n - 1] as int;
+        assert j < 146;
+        local(data, j);
+        assert change(instruction(data, j)) == gate::change(j);
+        assert sp[n] == sp[n - 1] + change(instruction(data, j));
+        assert gate::charged(h, n) == gate::charged(h, n - 1) + gate::change(j);
+    }
+}
+
+pub lemma stack(data: Seq<u8>, d: int, limit: int, h: Seq<usize>, sp: Seq<int>, n: int)
+    requires data.len() == 17105392
+        && 0 <= d
+        && d <= 4294967295
+        && 0 <= limit
+        && limit <= 4294967295
+    requires forall |i in 0..146| compatible(instruction(data, i as int), i as int)
+    requires 1 <= n && n <= h.len() && h[0] == 0
+    requires forall |i in 0..n| h[i] < 146
+    requires forall |i in 1..n|
+        step(instruction(data, h[i - 1] as int), d, limit, h[i - 1] as int, h[i] as int)
+    requires sp.len() > n && sp[0] == 0
+    requires forall |k in 0..n| sp[k + 1] == sp[k] + change(instruction(data, h[k] as int))
+    ensures sp[n - 1] == gate::charged(h, n - 1)
+    ensures 0 <= sp[n - 1] && sp[n - 1] <= 128
+    ensures extent(instruction(data, h[n - 1] as int)) <= sp[n - 1]
+    ensures instruction(data, h[n - 1] as int) == 0xd65f0fff
+        ==> sp[n] == 0 && nest::passes(d, limit)
+    ensures instruction(data, h[n - 1] as int) / 67108864 == 37 ==> gate::opaque(h[n - 1] as int)
+{
+    lift(data, d, limit, h, n);
+    gate::prefix(d, limit, h, n);
+    equal_cost(data, h, sp, n - 1);
+    let j = h[n - 1] as int;
+    assert j < 146;
+    local(data, j);
+    if instruction(data, j) == 0xd65f0fff {
+        assert j == 112;
+        gate::ordinary(d, limit, h, n);
+        equal_cost(data, h, sp, n);
+    }
+}

@@ -38,8 +38,12 @@ fn boxed(t: &Ty) -> Option<TypeId> {
 }
 
 pub(super) fn layout(p: &Program, teacher: FnId) -> Option<Layout> {
+    record_layout(p, teacher, false)
+}
+
+pub(super) fn record_layout(p: &Program, teacher: FnId, steps: bool) -> Option<Layout> {
     let f = p.func(teacher);
-    let [param] = f.params.as_slice() else {
+    let [param] = &f.params[..f.params.len().checked_sub(usize::from(steps))?] else {
         return None;
     };
     if param.mode != ParamMode::Ref {

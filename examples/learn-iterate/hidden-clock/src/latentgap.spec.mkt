@@ -1,0 +1,206 @@
+#[derive(Copy)]
+pub struct Tick {
+    pub source: usize,
+    pub target: usize,
+    pub symbol: i32,
+}
+#[derive(Copy)]
+pub struct State {
+    pub next: usize,
+    pub symbol: i32,
+    pub row: usize,
+}
+#[derive(Copy)]
+pub struct Reading {
+    pub lo: i32,
+    pub hi: i32,
+}
+#[derive(Copy)]
+pub struct Choice {
+    pub gap: usize,
+    pub next: i32,
+    pub alternate: usize,
+    pub different: i32,
+}
+pub spec fn valid(m: Seq<State>) -> bool {
+    0 < m.len() && m.len() < usize::MAX && (forall |j in 0..m.len()| m[j].next < m.len())
+}
+spec fn step(m: Seq<State>, x: int) -> int {
+    if x < 0 || x >= m.len() { -1 } else { m[x].next as int }
+}
+spec fn emit(m: Seq<State>, x: int) -> int {
+    if x < 0 || x >= m.len() { 0 } else { m[x].symbol as int }
+}
+pub spec fn run(m: Seq<State>, x: int, t: int) -> int
+    decreases t
+{
+    if t <= 0 { x } else { step(m, run(m, x, t - 1)) }
+}
+pub spec fn observation(m: Seq<State>, x: int, d: int, i: int) -> int {
+    emit(m, run(m, x, i * d))
+}
+pub spec fn fits(m: Seq<State>, r: Seq<Reading>, x: int, d: int, n: int) -> bool
+    decreases n
+{
+    if n <= 0 {
+        true
+    } else if n > r.len() {
+        false
+    } else {
+        fits(m, r, x, d, n - 1) && accepts(r[n - 1], observation(m, x, d, n - 1))
+    }
+}
+spec fn admits(c: Choice, y: int) -> bool {
+    c.gap > 0 && (c.alternate > 0 || c.next == y)
+}
+pub spec fn includes(m: Seq<State>, r: Seq<Reading>, x: int, d: int, c: Choice) -> bool {
+    fits(m, r, x, d, r.len()) ==> admits(c, observation(m, x, d, r.len()))
+}
+spec fn covered(m: Seq<State>, r: Seq<Reading>, x: int, n: int, c: Choice) -> bool
+    decreases n
+{
+    if n <= 0 { true } else { covered(m, r, x, n - 1, c) && includes(m, r, x, n, c) }
+}
+spec fn witness(m: Seq<State>, r: Seq<Reading>, x: int, d: int, y: int) -> bool {
+    d > 0 && fits(m, r, x, d, r.len()) && observation(m, x, d, r.len()) == y
+}
+pub spec fn solved(m: Seq<State>, r: Seq<Reading>, x: int, n: int, c: Choice) -> bool {
+    c.gap <= n
+        && c.alternate <= n
+        && covered(m, r, x, n, c)
+        && (c.gap > 0 ==> witness(m, r, x, c.gap as int, c.next as int))
+        && (c.alternate > 0
+            ==> c.gap > 0
+                && c.next != c.different
+                && witness(m, r, x, c.alternate as int, c.different as int))
+}
+
+// Count visits before a state-label cutoff. Used only for the
+// finite-orbit proof, never as an executable delay limit.
+spec fn below(m: Seq<State>, x: int, n: int, k: int) -> int
+    decreases n
+{
+    if n <= 0 { 0 } else { below(m, x, n - 1, k) + (if run(m, x, n) < k { 1 } else { 0 }) }
+}
+spec fn distinct(m: Seq<State>, x: int, n: int) -> bool
+    decreases n
+{
+    if n <= 0 {
+        true
+    } else {
+        distinct(m, x, n - 1) && (forall |i in 1..n| run(m, x, i) != run(m, x, n))
+    }
+}
+spec fn accepts(p: Reading, y: int) -> bool {
+    p.lo <= y && y <= p.hi
+}
+
+spec fn explains(m: Seq<State>, t: Tick) -> bool {
+    t.source < m.len() && m[t.source].next == t.target && m[t.source].symbol == t.symbol
+}
+spec fn backed(r: Seq<Tick>, s: State, i: int) -> bool {
+    s.row < r.len()
+        && r[s.row].source == i
+        && r[s.row].target == s.next
+        && r[s.row].symbol == s.symbol
+}
+pub spec fn learned(r: Seq<Tick>, m: Seq<State>) -> bool {
+    valid(m)
+        && (forall |i in 0..r.len()| explains(m, r[i]))
+        && (forall |i in 0..m.len()| backed(r, m[i], i))
+}
+pub fn train(r: &[Tick], m: &mut [State]) -> bool
+    ensures m.len() == old(m).len()
+    ensures result ==> learned(r, m);
+example train(
+    [Tick { source: 0, target: 0, symbol: -6 }],
+    [State { next: 1, symbol: 0, row: 0 }] => [State { next: 0, symbol: -6, row: 0 }],
+) admits true;
+example train(
+    [],
+    [State { next: 0, symbol: 1, row: 0 }] => [State { next: 0, symbol: 0, row: 0 }],
+) forbids true;
+
+spec fn mapped(m: Seq<State>, i: int, n: int, y: int) -> bool {
+    0 <= y && y < m.len() && y == run(m, i, n)
+}
+
+/// A zero gap excludes this start. A positive alternate is a second
+/// admissible gap witnessing a different next observation.
+pub fn infer(m: &[State], r: &[Reading], fast: bool, p: &mut [usize], v: &mut [Choice])
+    requires valid(m) && m.len() == p.len() && m.len() == v.len()
+    ensures p.len() == old(p).len() && v.len() == old(v).len()
+    ensures forall |j in 0..m.len()| solved(m, r, j, m.len(), v[j]);
+example infer(
+    [State { next: 0, symbol: 3, row: 0 }],
+    [Reading { lo: 2, hi: 3 }],
+    true,
+    [9] => [0],
+    [Choice { gap: 0, next: 0, alternate: 0, different: 0 }] => [
+        Choice { gap: 1, next: 3, alternate: 0, different: 0 },
+    ],
+);
+example infer(
+    [State { next: 0, symbol: 3, row: 0 }],
+    [Reading { lo: 4, hi: 5 }],
+    true,
+    [9] => [0],
+    [Choice { gap: 0, next: 0, alternate: 0, different: 0 }] => [
+        Choice { gap: 1, next: 3, alternate: 0, different: 0 },
+    ],
+) forbids ();
+
+#[derive(Copy)]
+pub struct Report {
+    pub starts: usize,
+    pub first: usize,
+    pub conflict: usize,
+}
+pub spec fn count(v: Seq<Choice>, n: int) -> int
+    decreases n
+{
+    if n <= 0 {
+        0
+    } else if n > v.len() {
+        0
+    } else {
+        count(v, n - 1) + (if v[n - 1].gap > 0 { 1 } else { 0 })
+    }
+}
+spec fn disagrees(a: Choice, b: Choice) -> bool {
+    b.gap > 0 && (b.alternate > 0 || b.next != a.next)
+}
+/// starts counts distinct initial states. A conflict index equal to
+/// the slice length means there is no disagreeing next symbol.
+pub fn summarize(v: &[Choice]) -> Report
+    ensures reported(v, result)
+    ensures forall |j in 0..v.len()| accounts(v, result, j);
+example summarize([Choice { gap: 2, next: 9, alternate: 0, different: 0 }]) admits Report {
+    starts: 1,
+    first: 0,
+    conflict: 1,
+};
+example summarize([Choice { gap: 2, next: 9, alternate: 5, different: -1 }]) forbids Report {
+    starts: 1,
+    first: 0,
+    conflict: 1,
+};
+pub spec fn reported(v: Seq<Choice>, s: Report) -> bool {
+    s.starts == count(v, v.len())
+        && s.first <= v.len()
+        && s.conflict <= v.len()
+        && (s.starts == 0 ==> s.first == v.len() && s.conflict == v.len())
+        && (s.starts > 0
+            ==> s.first < v.len()
+                && v[s.first].gap > 0
+                && (s.conflict < v.len() ==> disagrees(v[s.first], v[s.conflict])))
+}
+pub spec fn accounts(v: Seq<Choice>, s: Report, j: int) -> bool
+    requires 0 <= j && j < v.len()
+{
+    if s.starts == 0 {
+        v[j].gap == 0
+    } else {
+        s.first < v.len() && (s.conflict == v.len() ==> !disagrees(v[s.first], v[j]))
+    }
+}

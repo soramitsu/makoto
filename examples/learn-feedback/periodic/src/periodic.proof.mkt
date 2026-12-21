@@ -1,0 +1,138 @@
+// A law independent of the step count can be restarted at a stored
+// pair. Prove this for the running term and the completed sum together.
+lemma independent(code: Seq<Op>, i: int, x: int, y: int, n: int)
+    requires 0 <= i && i <= code.len()
+    requires forall |k in 0..code.len()| code[k].tag < 3
+    ensures law::part(code,i,x,y,n,true) == law::part(code,i,x,y,0,true)
+    ensures law::part(code,i,x,y,n,false) == law::part(code,i,x,y,0,false)
+    decreases i
+{
+    if i > 0 {
+        independent(code,i-1,x,y,n);
+        assert code[i-1].tag < 3;
+        if code[i-1].tag != 0 {
+            assert law::factor(code[i-1].tag as int,x,y,n) == law::factor(code[i-1].tag as int,x,y,0);
+        }
+    }
+}
+
+lemma advance(s: State, l: Seq<Op>, r: Seq<Op>, n: int, x: int, y: int)
+    requires n >= 0
+    requires forall |k in 0..l.len()| l[k].tag < 3
+    requires forall |k in 0..r.len()| r[k].tag < 3
+    requires x == law::teacher(s,l,r,n,true) && y == law::teacher(s,l,r,n,false)
+    ensures law::teacher(s,l,r,n+1,true) == law::apply(l,x,y,0)
+    ensures law::teacher(s,l,r,n+1,false) == law::apply(r,x,y,0)
+{
+    independent(l,l.len() as int,x,y,n);
+    independent(r,r.len() as int,x,y,n);
+    assert law::teacher(s,l,r,n+1,true) == law::apply(l,x,y,n);
+    assert law::teacher(s,l,r,n+1,false) == law::apply(r,x,y,n);
+}
+
+lemma next(s: State, a: State, b: State, l: Seq<Op>, r: Seq<Op>, n: int)
+    requires n >= 0
+    requires forall |k in 0..l.len()| l[k].tag < 3
+    requires forall |k in 0..r.len()| r[k].tag < 3
+    requires a.x == law::teacher(s,l,r,n,true) && a.y == law::teacher(s,l,r,n,false)
+    requires follows(a,b,l,r)
+    ensures b.x == law::teacher(s,l,r,n+1,true) && b.y == law::teacher(s,l,r,n+1,false)
+{
+    advance(s,l,r,n,a.x as int,a.y as int);
+    advance(a,l,r,0,a.x as int,a.y as int);
+}
+
+lemma origin(s: State, l: Seq<Op>, r: Seq<Op>)
+    ensures s.x == law::teacher(s,l,r,0,true) && s.y == law::teacher(s,l,r,0,false)
+{}
+
+lemma prefix(v: Seq<State>, l: Seq<Op>, r: Seq<Op>, n: int)
+    requires 0 <= n && n < v.len()
+    requires forall |k in 0..l.len()| l[k].tag < 3
+    requires forall |k in 0..r.len()| r[k].tag < 3
+    requires forall |i in 1..v.len()| follows(v[i-1],v[i],l,r)
+    ensures v[n].x == law::teacher(v[0],l,r,n,true) && v[n].y == law::teacher(v[0],l,r,n,false)
+    decreases n
+{
+    if n > 0 {
+        prefix(v,l,r,n-1);
+        assert follows(v[n-1],v[n],l,r);
+        next(v[0],v[n-1],v[n],l,r,n-1);
+    } else {
+        assert n == 0;
+        origin(v[0],l,r);
+    }
+}
+
+lemma shift(s: State, l: Seq<Op>, r: Seq<Op>, a: int, b: int, n: int)
+    requires n >= 0 && a >= 0 && b >= 0
+    requires forall |k in 0..l.len()| l[k].tag < 3
+    requires forall |k in 0..r.len()| r[k].tag < 3
+    requires law::teacher(s,l,r,a,true) == law::teacher(s,l,r,b,true)
+    requires law::teacher(s,l,r,a,false) == law::teacher(s,l,r,b,false)
+    ensures law::teacher(s,l,r,a+n,true) == law::teacher(s,l,r,b+n,true)
+    ensures law::teacher(s,l,r,a+n,false) == law::teacher(s,l,r,b+n,false)
+    decreases n
+{
+    if n > 0 {
+        shift(s,l,r,a,b,n-1);
+        let x = law::teacher(s,l,r,a+(n-1),true);
+        let y = law::teacher(s,l,r,a+(n-1),false);
+        advance(s,l,r,a+(n-1),x,y);
+        advance(s,l,r,b+(n-1),x,y);
+    }
+}
+
+lemma product(p: int, q: int)
+    requires q >= 0 && p > 0
+    ensures q*p >= 0 && (q+1)*p == q*p+p
+{}
+
+lemma cycles(s: State, l: Seq<Op>, r: Seq<Op>, a: int, p: int, q: int, rest: int)
+    requires a >= 0 && p > 0 && q >= 0 && rest >= 0
+    requires forall |k in 0..l.len()| l[k].tag < 3
+    requires forall |k in 0..r.len()| r[k].tag < 3
+    requires law::teacher(s,l,r,a,true) == law::teacher(s,l,r,a+p,true)
+    requires law::teacher(s,l,r,a,false) == law::teacher(s,l,r,a+p,false)
+    ensures law::teacher(s,l,r,a+q*p+rest,true) == law::teacher(s,l,r,a+rest,true)
+    ensures law::teacher(s,l,r,a+q*p+rest,false) == law::teacher(s,l,r,a+rest,false)
+    decreases q
+{
+    if q > 0 {
+        product(p,q-1);
+        cycles(s,l,r,a,p,q-1,rest);
+        shift(s,l,r,a,a+p,(q-1)*p+rest);
+        assert a+q*p+rest == a+p+((q-1)*p+rest);
+        assert law::teacher(s,l,r,a+q*p+rest,true) == law::teacher(s,l,r,a+(q-1)*p+rest,true);
+        assert law::teacher(s,l,r,a+q*p+rest,false) == law::teacher(s,l,r,a+(q-1)*p+rest,false);
+    } else {
+        assert q == 0 && a+q*p+rest == a+rest;
+    }
+}
+
+lemma divide(x: int, p: int)
+    requires x >= 0 && p > 0
+    ensures 0 <= x%p && x%p < p && (x/p)*p + x%p == x && x/p >= 0
+{}
+
+pub lemma exact(v: Seq<State>, l: Seq<Op>, r: Seq<Op>, o: Orbit, n: int)
+    requires n >= 0 && o.entry < o.size && o.size == v.len()
+    requires forall |k in 0..l.len()| l[k].tag < 3
+    requires forall |k in 0..r.len()| r[k].tag < 3
+    requires forall |i in 1..v.len()| follows(v[i-1],v[i],l,r)
+    requires follows(v[v.len()-1],v[o.entry],l,r)
+    ensures 0 <= orbits::position(o,n) && orbits::position(o,n) < v.len()
+    ensures v[orbits::position(o,n)].x == law::teacher(v[0],l,r,n,true)
+    ensures v[orbits::position(o,n)].y == law::teacher(v[0],l,r,n,false)
+{
+    if n >= o.size {
+        let a = o.entry as int;
+        let p = o.size-a;
+        prefix(v,l,r,a);
+        prefix(v,l,r,o.size-1);
+        next(v[0],v[o.size-1],v[a],l,r,o.size-1);
+        divide(n-a,p);
+        cycles(v[0],l,r,a,p,(n-a)/p,(n-a)%p);
+    }
+    prefix(v,l,r,orbits::position(o,n));
+}

@@ -1,0 +1,295 @@
+use orbits::Edge;
+use orbits::Pair;
+use orbits::Orbit;
+
+const ROWS: usize = 256;
+const COLS: usize = 16;
+const PAIRS: usize = 16;
+const DIRECT: u8 = 0;
+const CHECK: u8 = 1;
+const REFIT: u8 = 2;
+const HOT: u8 = 3;
+
+// A threshold changes the row-dependent phase discontinuously.
+fn gate(x: usize) -> usize
+    requires x < 16
+    ensures result < 16
+{
+    if x < 8 { (x * x) % 16 } else { (29 - x) % 16 }
+}
+
+// The independent teacher sees only the two old coordinates.
+// The final row wraps to a selected phase of the orbit.
+fn update(x: usize, y: usize, wrap: usize) -> Pair
+    requires x < 16 && y < 16 && wrap < 256
+{
+    let carry = (y + gate(x)) % 16 == 15;
+    let a = if carry { if x == 15 { wrap / 16 } else { x + 1 } } else { x };
+    let b = if !carry {
+        (y + 1) % 16
+    } else if x == 15 {
+        (wrap % 16 + 16 - gate(wrap / 16)) % 16
+    } else {
+        (16 - gate(x + 1)) % 16
+    };
+    Pair { x: a, y: b }
+}
+
+// Derive observations directly from rank, without using update.
+fn point(rank: usize) -> usize
+    requires rank < 256
+    ensures result < 256
+{
+    let x = rank / 16;
+    let y = (rank % 16 + 16 - gate(x)) % 16;
+    16 * x + y
+}
+
+fn expected(n: usize, wrap: usize) -> usize
+    requires wrap < 256
+{
+    if n < 256 {
+        return point(n);
+    }
+    // Three independently selected return ranks give periods 256, 127 and 1.
+    if wrap == 0 {
+        return point(n % 256);
+    }
+    if wrap == 129 {
+        return point(129 + (n - 129) % 127);
+    }
+    point(255)
+}
+
+fn fill(t: &mut [Pair], states: &mut [usize], wrap: usize)
+    requires t.len() == ROWS && states.len() == ROWS + 1 && wrap < ROWS
+{
+    let mut i = 0usize;
+    while i < ROWS
+        invariant i <= ROWS && t.len() == ROWS && states.len() == ROWS + 1
+        decreases ROWS - i
+    {
+        t[i] = update(i / 16, i % 16, wrap);
+        states[i] = point(i);
+        i = i + 1;
+    }
+    states[ROWS] = point(wrap);
+}
+
+fn validate(t: &[Pair], model: &[usize], path: &[usize], o: Orbit, wrap: usize) -> bool
+    requires wrap < ROWS
+{
+    if o.size != ROWS || o.entry != wrap || !orbits::verifies(&t, COLS, &model, 0, &path, o) {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < 512
+        invariant i <= 512
+        decreases 512 - i
+    {
+        let want = expected(i, wrap);
+        let a = orbits::run(&t, COLS, 0, i);
+        let b = orbits::forecast(&path, o, i);
+        let c = orbits::certified(&t, COLS, &model, 0, &path, o, i);
+        let v = orbits::decode(c, COLS, ROWS);
+        if a != want || b != want || c != want || orbits::slot(v, COLS, ROWS) != want {
+            return false;
+        }
+        i = i + 1;
+    }
+    let mut k = 0usize;
+    while k < 8
+        invariant k <= 8
+        decreases 8 - k
+    {
+        let n = usize::MAX - k;
+        let want = expected(n, wrap);
+        if orbits::forecast(&path, o, n) != want
+            || orbits::certified(&t, COLS, &model, 0, &path, o, n) != want {
+            return false;
+        }
+        k = k + 1;
+    }
+    true
+}
+
+fn batch(
+    t: &[Pair],
+    log: &[Edge],
+    model: &[usize],
+    path: &[usize],
+    o: Orbit,
+    mode: u8,
+    base: usize,
+    calls: usize,
+    seed: usize,
+    digest: &mut u64,
+) -> i64
+    uses time
+    requires base <= usize::MAX - 7
+{
+    let mut table = [0usize; ROWS];
+    let mut scratch = [0usize; ROWS];
+    let mut route = [0usize; ROWS];
+    let mut sum = 0u64;
+    let mut i = 0usize;
+    let start = os_steady_ms();
+    while i < calls
+        invariant i <= calls
+        decreases calls - i
+    {
+        let k = (i +% seed) % 8;
+        let n = base + k;
+        let id = if mode == DIRECT {
+            orbits::run(&t, COLS, 0, n)
+        } else if mode == HOT {
+            orbits::forecast(&path, o, n)
+        } else if mode == CHECK {
+            orbits::certified(&t, COLS, &model, 0, &path, o, n)
+        } else {
+            let fit = orbits::learn(&log, COLS, &mut table, &mut scratch);
+            if !fit {
+                return -1;
+            }
+            let ring = orbits::compile(&table, COLS, 0, &mut route, &mut scratch);
+            orbits::certified(&t, COLS, &table, 0, &route, ring, n)
+        };
+        if id >= ROWS {
+            return -1;
+        }
+        // Mix rank within the eight-query block and the whole joint state.
+        sum = sum +% (((k as u64) + 3u64) *% ((id as u64) + 1u64));
+        i = i + 1;
+    }
+    let end = os_steady_ms();
+    digest = sum;
+    if start < 0 || end <= start {
+        return -1;
+    }
+    end - start
+}
+
+fn compare(
+    t: &[Pair],
+    log: &[Edge],
+    model: &[usize],
+    path: &[usize],
+    o: Orbit,
+    mode: u8,
+    base: usize,
+    calls: usize,
+    wrap: usize,
+) -> bool
+    uses io, time
+    requires base <= usize::MAX - 7 && wrap < ROWS
+{
+    let repeats = 8388608usize;
+    let mut i = 0usize;
+    while i < PAIRS
+        invariant i <= PAIRS
+        decreases PAIRS - i
+    {
+        let swap = i % 2 == 1;
+        let left = if swap { HOT } else { mode };
+        let right = if swap { mode } else { HOT };
+        let ca = if swap { repeats } else { calls };
+        let cb = if swap { calls } else { repeats };
+        let mut sa = 0u64;
+        let mut sb = 0u64;
+        let a = batch(&t, &log, &model, &path, o, left, base, ca, i, &mut sa);
+        let b = batch(&t, &log, &model, &path, o, right, base, cb, i, &mut sb);
+        if a < 1 || b < 1 || sa *% (cb as u64) != sb *% (ca as u64) {
+            return false;
+        }
+        if mode == DIRECT {
+            print_str("run ");
+        } else if mode == CHECK {
+            print_str("certified ");
+        } else {
+            print_str("refit ");
+        }
+        print_uint(wrap as u64);
+        print_str(" ");
+        print_uint(base as u64);
+        print_str(" ");
+        print_uint(calls as u64);
+        print_str(" ");
+        print_uint(repeats as u64);
+        print_str(" ");
+        print_uint(i as u64);
+        print_str(" ");
+        if swap {
+            print_str("forecast ");
+        } else {
+            print_str("baseline ");
+        }
+        print_int(if swap { b } else { a });
+        print_str(" ");
+        print_int(if swap { a } else { b });
+        print_str(" ");
+        print_uint(if swap { sa } else { sb });
+        println();
+        i = i + 1;
+    }
+    true
+}
+
+fn workload(wrap: usize) -> bool
+    uses io, time
+    requires wrap == 0 || wrap == 129 || wrap == 255
+{
+    let mut t = [Pair { x: 0, y: 0 }; ROWS];
+    let mut states = [0usize; 257];
+    let mut log = [Edge { before: 0, after: 0 }; ROWS];
+    let mut model = [0usize; ROWS];
+    let mut scratch = [0usize; ROWS];
+    let mut path = [0usize; ROWS];
+    fill(&mut t, &mut states, wrap);
+    let linked = orbits::transitions(&states, &mut log);
+    if !linked {
+        return false;
+    }
+    let fit = orbits::learn(&log, COLS, &mut model, &mut scratch);
+    if !fit {
+        return false;
+    }
+    let o = orbits::compile(&model, COLS, 0, &mut path, &mut scratch);
+    if !validate(&t, &model, &path, o, wrap) {
+        return false;
+    }
+
+    if wrap == 0 {
+        if !compare(&t, &log, &model, &path, o, DIRECT, 0, 2097152, wrap) {
+            return false;
+        }
+        if !compare(&t, &log, &model, &path, o, DIRECT, 252, 65536, wrap) {
+            return false;
+        }
+        if !compare(&t, &log, &model, &path, o, REFIT, 16, 8192, wrap) {
+            return false;
+        }
+    }
+    if !compare(&t, &log, &model, &path, o, DIRECT, 65536, 512, wrap) {
+        return false;
+    }
+    compare(&t, &log, &model, &path, o, CHECK, usize::MAX - 7, 32768, wrap)
+}
+
+fn main() -> u8
+    uses io, time
+{
+    print_str(
+        "baseline entry low baseline_calls forecast_calls pair first baseline_ms forecast_ms checksum",
+    );
+    println();
+    if !workload(0) {
+        return 1;
+    }
+    if !workload(129) {
+        return 2;
+    }
+    if !workload(255) {
+        return 3;
+    }
+    0
+}

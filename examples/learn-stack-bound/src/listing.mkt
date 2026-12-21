@@ -1,0 +1,699 @@
+// Deliberately narrow reader for the tab-separated Apple otool -tv
+// listing of our native benchmarks. Unknown instructions are rejected.
+const BAD: usize = usize::MAX;
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    let mut i = 0usize;
+    while i < a.len()
+        invariant i <= a.len() && a.len() == b.len()
+        decreases a.len() - i
+    {
+        if a[i] != b[i] { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn prefix(s: &[u8], p: &[u8]) -> bool {
+    p.len() <= s.len() && same(&s[0..p.len()], &p)
+}
+
+fn find(s: &[u8], start: usize, ch: u8) -> usize
+    requires start <= s.len()
+    ensures start <= result && result <= s.len()
+{
+    let mut i = start;
+    while i < s.len()
+        invariant start <= i && i <= s.len()
+        decreases s.len() - i
+    {
+        if s[i] == ch { return i; }
+        i = i + 1;
+    }
+    i
+}
+
+// Require a unique full line naming this function.
+fn begin(s: &[u8], name: &[u8]) -> usize
+    ensures result <= s.len()
+{
+    let mut start = 0usize;
+    let mut result_at = s.len();
+    while start < s.len()
+        invariant start <= s.len() && result_at <= s.len()
+        decreases s.len() - start
+    {
+        let end = find(&s, start, 10);
+        if end == s.len() { return s.len(); }
+        if end > start && s[end-1] == 58 && same(&s[start..end-1], &name) {
+            if result_at != s.len() { return s.len(); }
+            result_at = end + 1;
+        }
+        start = end + 1;
+    }
+    result_at
+}
+
+fn hex(s: &[u8]) -> usize {
+    if s.len() == 0 || s.len() > 16 { return BAD; }
+    let mut i = 0usize;
+    let mut n = 0usize;
+    while i < s.len()
+        invariant i <= s.len()
+        decreases s.len() - i
+    {
+        let c = s[i];
+        let v = if c >= 48 && c <= 57 { c - 48 }
+                else if c >= 97 && c <= 102 { c - 87 }
+                else { 255u8 };
+        if v > 15 || n > 1152921504606846975usize { return BAD; }
+        n = n * 16 + (v as usize);
+        i = i + 1;
+    }
+    n
+}
+
+fn target(args: &[u8], first: usize) -> usize {
+    let mut i = args.len();
+    while i > 0
+        invariant i <= args.len()
+        decreases i
+    {
+        if args[i - 1] == 32 || args[i - 1] == 9 { break; }
+        i = i - 1;
+    }
+    if args.len() - i < 3 || args[i] != 48 || args[i+1] != 120 { return BAD; }
+    let addr = hex(&args[i+2..args.len()]);
+    if addr == BAD || addr < first || (addr - first) % 4 != 0 { return BAD; }
+    (addr - first) / 4
+}
+
+fn plain(m: &[u8]) -> bool {
+    same(&m,b"add") || same(&m,b"sub") || same(&m,b"subs") ||
+    same(&m,b"and") || same(&m,b"bic") || same(&m,b"bics") || same(&m,b"bfi") ||
+    same(&m,b"ccmp") || same(&m,b"cmn") || same(&m,b"cmp") || same(&m,b"csel") ||
+    same(&m,b"csetm") || same(&m,b"movk") || same(&m,b"neg") ||
+    same(&m,b"cset") || same(&m,b"csinc") || same(&m,b"csinv") ||
+    same(&m,b"ldp") || same(&m,b"ldr") || same(&m,b"ldrb") || same(&m,b"ldur") ||
+    same(&m,b"lsl") || same(&m,b"lsr") || same(&m,b"ubfiz") || same(&m,b"madd") || same(&m,b"mov") || same(&m,b"movi.2d") ||
+    same(&m,b"msub") || same(&m,b"mul") || same(&m,b"orr") || same(&m,b"stp") ||
+    same(&m,b"str") || same(&m,b"strb") || same(&m,b"strh") || same(&m,b"stur") || same(&m,b"ubfx") || same(&m,b"udiv")
+}
+
+fn conditional(m: &[u8]) -> bool {
+    same(&m,b"b.eq") || same(&m,b"b.ne") || same(&m,b"b.gt") || same(&m,b"b.hi") ||
+    same(&m,b"b.hs") || same(&m,b"b.lo") || same(&m,b"b.ls") ||
+    same(&m,b"cbz") || same(&m,b"cbnz") || same(&m,b"tbz") || same(&m,b"tbnz")
+}
+
+// Do not treat post-increment, pre-increment or register-based SP
+// writes as ordinary instructions. Only the observed forms are allowed.
+fn regular(m: &[u8], a: &[u8], depth: usize) -> Op {
+    let bad = Op { kind: 7, arg: 0, depth: depth };
+    if a.len() > 11 && prefix(&a,b"sp, sp, #0x") {
+        let amount = hex(&a[11..a.len()]);
+        if same(&m,b"sub") { return Op { kind: 4, arg: amount, depth: depth }; }
+        if same(&m,b"add") { return Op { kind: 5, arg: amount, depth: depth }; }
+        return bad;
+    }
+    if prefix(&a,b"sp,") || prefix(&a,b"wsp,") { return bad; }
+    let j = find(&a, 0, 91);
+    if j < a.len() {
+        if same(&m,b"stp") && (a.len() - j) > 11 && prefix(&a[j..a.len()],b"[sp, #-0x")
+            && same(&a[a.len()-2..a.len()],b"]!") {
+            let amount = hex(&a[j+9..a.len()-2]);
+            return Op { kind: 4, arg: amount, depth: depth };
+        }
+        if same(&m,b"ldp") && (a.len() - j) > 9 && prefix(&a[j..a.len()],b"[sp], #0x") {
+            let amount = hex(&a[j+9..a.len()]);
+            return Op { kind: 5, arg: amount, depth: depth };
+        }
+        // Post-increment of a general-purpose address register does
+        // not write SP. Restrict it to the observed load form.
+        if a[a.len()-1] != 93 {
+            if !same(&m,b"ldr") || !prefix(&a[j..a.len()],b"[x") { return bad; }
+            let closing = find(&a,j,93);
+            if closing == a.len() || !prefix(&a[closing..a.len()],b"], #0x") { return bad; }
+        }
+    }
+    if !plain(&m) { return bad; }
+    Op { kind: 0, arg: 0, depth: depth }
+}
+
+fn decode(line: &[u8], first: usize, depth: usize,
+          callee: &[u8], bound: usize, other: &[u8], extra: usize) -> Op {
+    let bad = Op { kind: 7, arg: 0, depth: depth };
+    if same(&line,b"ret") { return Op { kind: 6, arg: 0, depth: depth }; }
+    let sep = find(&line, 0, 9);
+    if sep == line.len() || sep + 1 == line.len() { return bad; }
+    operation(&line[0..sep], &line[sep+1..line.len()], first, depth, &callee, bound, &other, extra)
+}
+
+fn operation(m: &[u8], a: &[u8], first: usize, depth: usize,
+             callee: &[u8], bound: usize, other: &[u8], extra: usize) -> Op {
+    let bad = Op { kind: 7, arg: 0, depth: depth };
+    if same(&m,b"bl") {
+        if same(&a,&callee) { return Op { kind: 3, arg: bound, depth: depth }; }
+        if same(&a,&other) { return Op { kind: 3, arg: extra, depth: depth }; }
+        return bad;
+    }
+    if same(&m,b"b") { return Op { kind: 1, arg: target(&a, first), depth: depth }; }
+    if conditional(&m) { return Op { kind: 2, arg: target(&a, first), depth: depth }; }
+    regular(&m,&a,depth)
+}
+
+// Layout proposes the annotation. certify checks it over all edges,
+// including backedges, returns after early exits and any conditional
+// prologue. No calls are accepted except previously summarized callees.
+fn routine(s: &[u8], name: &[u8], left: &[u8], a: usize, right: &[u8], b: usize) -> usize {
+    let mut rows = [Op { kind: 7, arg: 0, depth: 0 }; 1024];
+    let mut pos = begin(&s,&name);
+    let mut n = 0usize;
+    let mut first = 0usize;
+    let mut pc = 0usize;
+    let mut depth = 0usize;
+    let mut frame = 0usize;
+    let mut child = 0usize;
+    let check_free = same(&right,b"_mk_heap_free");
+    let mut aligned = false;
+    let mut freed = false;
+    while pos < s.len()
+        invariant pos <= s.len() && n <= 1024
+        decreases s.len() - pos
+    {
+        if s[pos] == 95 { break; }
+        let end = find(&s, pos, 10);
+        if end == s.len() || end - pos < 18 || s[pos+16] != 9 || n == 1024 { return 0; }
+        let addr = hex(&s[pos..pos+16]);
+        if addr > BAD - 4 || addr % 4 != 0 { return 0; }
+        if n == 0 { first = addr; } else if addr != pc { return 0; }
+        pc = addr + 4;
+        let x = decode(&s[pos+17..end], first, depth, &left, a, &right, b);
+        if x.kind > 6 { return 0; }
+        if check_free {
+            if x.kind == 3 && x.arg == 0 {
+                if !aligned { return 0; }
+                freed = true;
+            }
+            aligned = same(&s[pos+17..end],b"mov\tw2, #0x8");
+        }
+        if x.kind == 4 {
+            if x.arg == 0 || x.arg > 65536 || x.arg % 16 != 0 { return 0; }
+            frame = x.arg;
+            depth = frame;
+        } else if x.kind == 5 {
+            depth = 0;
+        } else if x.kind == 6 {
+            // The next block is reached by a branch, never through ret.
+            depth = frame;
+        } else if x.kind == 3 && x.arg > child {
+            child = x.arg;
+        }
+        rows[n] = x;
+        n = n + 1;
+        pos = end + 1;
+    }
+    // The named proof targets must actually exercise their callee.
+    if frame == 0 || child > BAD - frame || (a > 0 && child == 0) { return 0; }
+    if check_free && (!freed || !guarded(&rows[0..n])) { return 0; }
+    let peak = frame + child;
+    if !frames::certify(&rows[0..n], frame, peak) { return 0; }
+    peak
+}
+
+pub fn indexed(text: &[u8], leaf: &[u8], path: &[u8], dispatch: &[u8]) -> [usize; 3] {
+    let bad = [0usize; 3];
+    if text.len() == 0 { return bad; }
+    if same(&leaf,&path) || same(&leaf,&dispatch) || same(&path,&dispatch) { return bad; }
+    let x = routine(&text, &leaf, b"", 0, b"", 0);
+    if x == 0 { return bad; }
+    let y = routine(&text, &path, &leaf, x, b"", 0);
+    if y == 0 { return bad; }
+    let z = routine(&text, &dispatch, &leaf, x, &path, y);
+    if z == 0 { return bad; }
+    return [x,y,z];
+}
+
+// Only the empty-link path is admissible here. Its first load reads
+// left and its second reads right. Both zero tests must skip to the
+// expected PC. Unreachable recursive branches have no assumed bound.
+fn detached(i: usize, line: &[u8], first: usize) -> bool {
+    if i == 0 { return same(&line,b"stp\tx20, x19, [sp, #-0x20]!"); }
+    if i == 1 { return same(&line,b"stp\tx29, x30, [sp, #0x10]"); }
+    if i == 2 { return same(&line,b"add\tx29, sp, #0x10"); }
+    if i == 3 { return same(&line,b"mov\tx19, x0"); }
+    if i == 4 { return same(&line,b"ldr\tx20, [x0, #0x8]"); }
+    if i == 5 { return prefix(&line,b"cbz\tx20, 0x") && target(&line,first) == 12; }
+    if i == 12 { return same(&line,b"ldr\tx19, [x19, #0x10]"); }
+    if i == 13 { return prefix(&line,b"cbz\tx19, 0x") && target(&line,first) == 22; }
+    if i == 22 { return same(&line,b"ldp\tx29, x30, [sp, #0x10]"); }
+    if i == 23 { return same(&line,b"ldp\tx20, x19, [sp], #0x20"); }
+    if i == 24 { return same(&line,b"ret"); }
+    true
+}
+
+fn empty_drop(s: &[u8]) -> bool {
+    let mut pos = begin(&s,b"_mk_drop_mk_s0");
+    let mut i = 0usize;
+    let mut first = 0usize;
+    let mut pc = 0usize;
+    while i < 25
+        invariant i <= 25 && pos <= s.len()
+        decreases 25 - i
+    {
+        let end = find(&s,pos,10);
+        if end == s.len() || end - pos < 18 || s[pos+16] != 9 { return false; }
+        let addr = hex(&s[pos..pos+16]);
+        if addr > BAD - 4 || addr % 4 != 0 { return false; }
+        if i == 0 { first = addr; } else if addr != pc { return false; }
+        pc = addr + 4;
+        if !detached(i, &s[pos+17..end], first) { return false; }
+        i = i + 1;
+        pos = end + 1;
+    }
+    true
+}
+
+pub fn owned(text: &[u8], visitor: &[u8]) -> usize {
+    if text.len() < 25 { return 0; }
+    if !release_path(&text,8) || !empty_drop(&text) || same(&visitor,b"_mk_drop_mk_s0") || same(&visitor,b"_mk_heap_free") { return 0; }
+    let bound = routine(&text, &visitor, b"_mk_drop_mk_s0", 32, b"_mk_heap_free", 0);
+    if bound < 32 { return 0; }
+    bound
+}
+
+// The closed mode never admits an opaque call. Resolve every direct
+// function label in this listing, then check the complete reachable
+// graph. A tail branch reuses the current return address.
+fn slot(s: &[u8], name: &[u8], entries: &mut [usize], count: &mut usize) -> usize {
+    if count > entries.len() || name.len() == 0 || name[0] != 95 { return BAD; }
+    let start = begin(&s,&name);
+    if start == s.len() { return BAD; }
+    let mut i = 0usize;
+    while i < count
+        invariant i <= count && count <= entries.len()
+        decreases count - i
+    {
+        if entries[i] == start { return i; }
+        i = i + 1;
+    }
+    if count == entries.len() { return BAD; }
+    entries[i] = start;
+    count = count + 1;
+    i
+}
+
+fn decode_closed(text: &[u8], line: &[u8], first: usize, depth: usize,
+                 entries: &mut [usize], count: &mut usize) -> Op {
+    if line.len() > 3 && prefix(&line,b"bl\t") {
+        let id = slot(&text, &line[3..line.len()], &mut entries, &mut count);
+        return Op { kind: 3, arg: id, depth: depth };
+    }
+    if line.len() > 2 && prefix(&line,b"b\t_") {
+        let id = slot(&text, &line[2..line.len()], &mut entries, &mut count);
+        return Op { kind: 7, arg: id, depth: depth };
+    }
+    let x = decode(&line, first, depth, b"", 0, b"", 0);
+    if x.kind >= 7 || x.kind == 3 { return Op { kind: 8, arg: 0, depth: 0 }; }
+    x
+}
+
+// Record branch indices relative to the current routine. Function IDs
+// are replaced with the callee's first instruction once all are known.
+fn read_body(s: &[u8], pos: usize, start: usize, rows: &mut [Op],
+             entries: &mut [usize], count: &mut usize) -> usize {
+    if pos >= s.len() || start >= rows.len() { return BAD; }
+    let mut at = pos;
+    let mut pc = 0usize;
+    let mut first = 0usize;
+    let mut n = start;
+    while at < s.len()
+        invariant at <= s.len() && start <= n && n <= rows.len()
+        decreases s.len() - at
+    {
+        if s[at] == 95 { break; }
+        let end = find(&s, at, 10);
+        if end == s.len() || end - at < 18 || s[at+16] != 9 || n == rows.len() { return BAD; }
+        let addr = hex(&s[at..at+16]);
+        if addr > BAD - 4 || addr % 4 != 0 { return BAD; }
+        if n == start { first = addr; } else if pc != addr { return BAD; }
+        pc = addr + 4;
+        let x = decode_closed(&s, &s[at+17..end], first, BAD, &mut entries, &mut count);
+        if x.kind > 7 || x.arg == BAD { return BAD; }
+        if x.kind == 4 || x.kind == 5 {
+            if x.arg == 0 || x.arg > 65536 || x.arg % 16 != 0 { return BAD; }
+        }
+        rows[n] = x;
+        n = n + 1;
+        at = end + 1;
+    }
+    if n == start { return BAD; }
+    let last = rows[n-1].kind;
+    if last != 1 && last != 6 && last != 7 { return BAD; }
+    n
+}
+
+fn relocate(rows: &mut [Op], offsets: &[usize], n: usize) -> bool {
+    if n >= offsets.len() { return false; }
+    let mut t = 0usize;
+    while t < n
+        invariant t <= n && n < offsets.len()
+        decreases n - t
+    {
+        let a = offsets[t];
+        let b = offsets[t + 1];
+        if a >= b || b > rows.len() { return false; }
+        let mut i = a;
+        while i < b
+            invariant a <= i && i <= b && b <= rows.len() && n < offsets.len()
+            decreases b - i
+        {
+            let x = rows[i];
+            if x.kind == 1 || x.kind == 2 {
+                if x.arg >= b - a { return false; }
+                rows[i] = Op { kind: x.kind, arg: a + x.arg, depth: x.depth };
+            } else if x.kind == 3 || x.kind == 7 {
+                if x.arg >= n { return false; }
+                rows[i] = Op { kind: x.kind, arg: offsets[x.arg], depth: x.depth };
+            }
+            i = i + 1;
+        }
+        t = t + 1;
+    }
+    true
+}
+
+// Queue each instruction once. Textual adjacency alone is insufficient
+// when the compiler puts a frame-free early return inside a framed loop.
+fn enqueue(rows: &mut [Op], todo: &mut [usize], tail: &mut usize,
+           pc: usize, depth: usize) -> bool {
+    if pc >= rows.len() || depth == BAD { return false; }
+    let x = rows[pc];
+    if x.depth != BAD { return x.depth == depth; }
+    if tail >= todo.len() { return false; }
+    rows[pc] = Op { kind: x.kind, arg: x.arg, depth: depth };
+    todo[tail] = pc;
+    tail = tail + 1;
+    true
+}
+
+fn propagate(rows: &mut [Op]) -> bool {
+    let mut todo = [0usize; 2048];
+    let mut tail = 0usize;
+    let mut head = 0usize;
+    let ok = enqueue(&mut rows,&mut todo,&mut tail,0,0);
+    if !ok { return false; }
+    while head < tail
+        invariant head <= 2048
+        decreases 2048 - head
+    {
+        if head >= 2048 { return false; }
+        let i = todo[head];
+        if i >= rows.len() { return false; }
+        let x = rows[i];
+        let mut d = x.depth;
+        if x.kind == 4 {
+            if x.arg > BAD - d { return false; }
+            d = d + x.arg;
+        } else if x.kind == 5 {
+            if x.arg > d { return false; }
+            d = d - x.arg;
+        }
+        if x.kind == 1 || x.kind == 2 || x.kind == 3 || x.kind == 7 {
+            let level = if x.kind == 3 || x.kind == 7 { 0usize } else { d };
+            let reached = enqueue(&mut rows,&mut todo,&mut tail,x.arg,level);
+            if !reached { return false; }
+        }
+        if x.kind != 1 && x.kind < 6 {
+            let next = enqueue(&mut rows,&mut todo,&mut tail,i+1,d);
+            if !next { return false; }
+        }
+        head = head + 1;
+    }
+    head == rows.len()
+}
+
+// Proposal only. A call is charged at the caller's live depth, so a
+// tail transfer after frame release does not add the two frame sizes.
+fn propose(rows: &[Op], budgets: &mut [usize], a: usize, b: usize) -> bool {
+    if a >= b || b > rows.len() || budgets.len() != rows.len() { return false; }
+    let mut limit = 0usize;
+    let mut i = a;
+    while i < b
+        invariant a <= i && i <= b && b <= rows.len() && budgets.len() == rows.len()
+        decreases b - i
+    {
+        let x = rows[i];
+        if x.depth > limit { limit = x.depth; }
+        if x.kind == 3 || x.kind == 7 {
+            if x.arg >= budgets.len() || budgets[x.arg] == BAD { return false; }
+            let cost = budgets[x.arg];
+            if cost > BAD - x.depth { return false; }
+            if x.depth + cost > limit { limit = x.depth + cost; }
+        }
+        i = i + 1;
+    }
+    i = a;
+    while i < b
+        invariant a <= i && i <= b && b <= budgets.len()
+        decreases b - i
+    {
+        budgets[i] = limit;
+        i = i + 1;
+    }
+    true
+}
+
+fn solve(rows: &[Op], offsets: &[usize], n: usize, budgets: &mut [usize]) -> bool {
+    if n >= offsets.len() || budgets.len() != rows.len() { return false; }
+    let mut rounds = 0usize;
+    while rounds < n
+        invariant rounds <= n && n < offsets.len() && budgets.len() == rows.len()
+        decreases n - rounds
+    {
+        let mut t = n;
+        let mut pending = false;
+        let mut changed = false;
+        while t > 0
+            invariant t <= n && n < offsets.len() && budgets.len() == rows.len()
+            decreases t
+        {
+            t = t - 1;
+            let a = offsets[t];
+            if a >= budgets.len() { return false; }
+            if budgets[a] == BAD {
+                let ok = propose(&rows,&mut budgets,a,offsets[t+1]);
+                if ok { changed = true; } else { pending = true; }
+            }
+        }
+        if !pending { return true; }
+        if !changed { return false; }
+        rounds = rounds + 1;
+    }
+    false
+}
+
+pub fn closed(text: &[u8], entry: &[u8]) -> [usize; 3] {
+    linked(&text,&entry,false)
+}
+
+pub fn pooled(text: &[u8], entry: &[u8]) -> [usize; 3] {
+    linked(&text,&entry,true)
+}
+
+fn linked(text: &[u8], entry: &[u8], pool: bool) -> [usize; 3]
+    ensures result[0] <= 64 && result[1] <= 2048
+    ensures result[0] == 0 ==> result[1] == 0 && result[2] == 0
+    ensures result[0] != 0 ==> text.len() > 0 && entry.len() > 0 && result[1] > 0
+    ensures pool && result[0] > 0 ==> result[0] == 1 && result[2] == 112
+{
+    let fail = [0usize; 3];
+    if text.len() == 0 || entry.len() == 0 { return fail; }
+    let mut entries = [0usize; 64];
+    let mut offsets = [0usize; 65];
+    let mut rows = [Op { kind: 8, arg: 0, depth: 0 }; 2048];
+    let mut budgets = [BAD; 2048];
+    let mut count = 0usize;
+    let root = slot(&text, &entry, &mut entries, &mut count);
+    if root != 0 { return fail; }
+    let mut t = 0usize;
+    let mut len = 0usize;
+    while t < count
+        invariant t <= 64 && len <= 2048
+        decreases 64 - t
+    {
+        if t >= 64 { return fail; }
+        let start = entries[t];
+        let stop = read_body(&text,start,len,&mut rows,&mut entries,&mut count);
+        if stop <= len || stop > 2048 { return fail; }
+        t = t + 1;
+        offsets[t] = stop;
+        len = stop;
+    }
+    if t == 0 || t != count || len == 0 { return fail; }
+    let fixed = relocate(&mut rows[0..len], &offsets,t);
+    if !fixed { return fail; }
+    let placed = propagate(&mut rows[0..len]);
+    if !placed { return fail; }
+    if pool {
+        if t != 1 { return fail; }
+        let valid = annotate(&text,entries[0],&mut rows[0..len]);
+        if !valid { return fail; }
+    }
+    let resolved = solve(&rows[0..len],&offsets,t,&mut budgets[0..len]);
+    if !resolved { return fail; }
+    if !flow::certify(&rows[0..len], &budgets[0..len]) { return fail; }
+    if pool && budgets[0] != 112 { return fail; }
+    return [t,len,budgets[0]];
+}
+
+// In the older boxed release all frees supply alignment 8 in W2.
+// Check the wrapper up to its tail branch to the host. No assertion
+// about host code is made, and closed() never grants this exception.
+fn free_line(i: usize, line: &[u8], first: usize) -> bool {
+    if i == 0 { return prefix(&line,b"cbz\tx2, 0x") && target(&line,first) == 7; }
+    if i == 1 { return same(&line,b"cmp\tx2, #0x1, lsl #12"); }
+    if i == 2 { return prefix(&line,b"b.hi\t0x") && target(&line,first) == 7; }
+    if i == 3 { return same(&line,b"sub\tx8, x2, #0x1"); }
+    if i == 4 { return same(&line,b"and\tx8, x2, x8"); }
+    if i == 5 { return prefix(&line,b"cbnz\tx8, 0x") && target(&line,first) == 7; }
+    let k = find(&line,0,32);
+    if k <= 4 || !prefix(&line,b"b\t0x") || !same(&line[k..line.len()],b" ; symbol stub for: _free") {
+        return false;
+    }
+    let addr = hex(&line[4..k]);
+    addr != BAD && addr % 4 == 0
+}
+
+pub fn release_path(text: &[u8], alignment: usize) -> bool {
+    if alignment != 8 || text.len() < 7 { return false; }
+    let mut pos = begin(&text,b"_mk_heap_free");
+    let mut pc = 0usize;
+    let mut first = 0usize;
+    let mut i = 0usize;
+    while i < 7
+        invariant i <= 7 && pos <= text.len()
+        decreases 7 - i
+    {
+        let end = find(&text,pos,10);
+        if end == text.len() || end - pos < 18 || text[pos+16] != 9 { return false; }
+        let addr = hex(&text[pos..pos+16]);
+        if addr > BAD - 4 || addr % 4 != 0 { return false; }
+        if i == 0 { first = addr; } else if addr != pc { return false; }
+        pc = addr + 4;
+        if !free_line(i,&text[pos+17..end],first) { return false; }
+        i = i + 1;
+        pos = end + 1;
+    }
+    true
+}
+
+// Each free must execute the preceding alignment write. A branch to
+// the call itself would bypass that write.
+fn guarded(rows: &[Op]) -> bool {
+    let mut i = 0usize;
+    while i < rows.len()
+        invariant i <= rows.len()
+        decreases rows.len() - i
+    {
+        let x = rows[i];
+        if x.kind == 1 || x.kind == 2 {
+            if x.arg >= rows.len() { return false; }
+            let dest = rows[x.arg];
+            if dest.kind == 3 && dest.arg == 0 { return false; }
+        }
+        i = i + 1;
+    }
+    true
+}
+
+// Stack accesses in this leaf use six saved register pairs and one
+// local eight-byte slot. The one SP-derived pointer is held in x21.
+// An extent is the exclusive end of an access relative to the live SP.
+// Reject any other use of SP, the alias, or a write to its 32-bit view.
+fn contains(s: &[u8], token: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < s.len()
+        invariant i <= s.len()
+        decreases s.len()-i
+    {
+        if prefix(&s[i..s.len()],&token) { return true; }
+        i = i+1;
+    }
+    false
+}
+
+fn pair(j: usize, line: &[u8], save: bool) -> bool {
+    if save {
+        if !prefix(&line,b"stp\t") { return false; }
+    } else if !prefix(&line,b"ldp\t") { return false; }
+    if line.len() < 4 { return false; }
+    if j == 1 { return same(&line[4..line.len()],b"x28, x27, [sp, #0x10]"); }
+    if j == 2 { return same(&line[4..line.len()],b"x26, x25, [sp, #0x20]"); }
+    if j == 3 { return same(&line[4..line.len()],b"x24, x23, [sp, #0x30]"); }
+    if j == 4 { return same(&line[4..line.len()],b"x22, x21, [sp, #0x40]"); }
+    if j == 5 { return same(&line[4..line.len()],b"x20, x19, [sp, #0x50]"); }
+    j == 6 && same(&line[4..line.len()],b"x29, x30, [sp, #0x60]")
+}
+
+fn access(line: &[u8], ready: bool) -> usize {
+    if !contains(&line,b"sp") && !contains(&line,b"x21") && !contains(&line,b"w21") {
+        return 0;
+    }
+    if !ready || (!prefix(&line,b"str\tx") && !prefix(&line,b"ldr\tx")) { return BAD; }
+    let comma = find(&line,0,44);
+    if comma == line.len() || contains(&line[0..comma],b"x21") { return BAD; }
+    if same(&line[comma..line.len()],b", [sp, #0x8]") ||
+        same(&line[comma..line.len()],b", [x21]") { return 16; }
+    BAD
+}
+
+// Only a straight-line prefix can establish the alias. Every branch
+// lands after its initialization and before or at the first restore.
+// The epilogue cannot be entered halfway through a restore sequence.
+fn annotate(s: &[u8], start: usize, rows: &mut [Op]) -> bool {
+    let n = rows.len();
+    if start >= s.len() || n < 16 { return false; }
+    let mut pos = start;
+    let mut i = 0usize;
+    let mut ready = 0usize;
+    while i < n
+        invariant i <= n && n == rows.len() && n >= 16 && pos <= s.len()
+        decreases n-i
+    {
+        let end = find(&s,pos,10);
+        if end == s.len() || end-pos < 18 { return false; }
+        let x = rows[i];
+        let mut extent = 0usize;
+        if i == 0 {
+            if !same(&s[pos+17..end],b"sub\tsp, sp, #0x70") { return false; }
+        } else if i <= 6 {
+            if !pair(i,&s[pos+17..end],true) { return false; }
+            extent = 16*(i+1);
+        } else if i == n-1 {
+            if !same(&s[pos+17..end],b"ret") { return false; }
+        } else if i == n-2 {
+            if !same(&s[pos+17..end],b"add\tsp, sp, #0x70") { return false; }
+        } else if i >= n-8 {
+            let j = n-i-2;
+            if !pair(j,&s[pos+17..end],false) { return false; }
+            extent = 16*(j+1);
+        } else if same(&s[pos+17..end],b"add\tx21, sp, #0x8") {
+            if ready != 0 { return false; }
+            ready = i+1;
+        } else {
+            if x.kind > 2 { return false; }
+            if x.kind != 0 && (ready == 0 || x.arg < ready || x.arg > n-8) { return false; }
+            extent = access(&s[pos+17..end],ready != 0);
+            if extent == BAD { return false; }
+        }
+        if extent != 0 {
+            if x.kind != 0 { return false; }
+            rows[i] = Op { kind: 0, arg: extent, depth: x.depth };
+        }
+        pos = end+1;
+        i = i+1;
+    }
+    ready != 0
+}

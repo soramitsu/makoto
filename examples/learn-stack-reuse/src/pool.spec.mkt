@@ -1,0 +1,393 @@
+pub struct Tree {
+    pub supply: u8,
+    pub demand: u8,
+    pub left: Option<Box<Tree>>,
+    pub right: Option<Box<Tree>>,
+}
+
+// The default keeps the projection total. It is never traversed.
+spec fn unwrap(t: Option<Box<Tree>>, default: Box<Tree>) -> Box<Tree> {
+    match t {
+        Some(kid) => kid,
+        None => default,
+    }
+}
+
+pub spec fn has(t: Option<Box<Tree>>) -> bool {
+    match t {
+        Some(kid) => true,
+        None => false,
+    }
+}
+
+spec fn add(a: int, b: int) -> int {
+    if a >= 255 { 255 } else if a + b > 255 { 255 } else { a + b }
+}
+
+/// Always include both subtrees. The supply and demand projections
+/// share the shape and the depth budget, but have independent sums.
+pub spec fn total(n: Box<Tree>, d: int, supply: bool) -> int
+    decreases d
+{
+    if d <= 0 {
+        0
+    } else {
+        let v = if supply { n.supply as int } else { n.demand as int };
+        let l = if has(n.left) { total(unwrap(n.left, n), d - 1, supply) } else { 0 };
+        let r = if has(n.right) { total(unwrap(n.right, n), d - 1, supply) } else { 0 };
+        add(add(v, l), r)
+    }
+}
+
+pub spec fn part(t: Option<Box<Tree>>, d: int, supply: bool) -> int {
+    match t {
+        Some(kid) => total(kid, d, supply),
+        None => 0,
+    }
+}
+
+spec fn cap(v: int) -> int {
+    if v >= 255 { 255 } else { v }
+}
+spec fn extra(t: Option<Box<Tree>>, d: int, m: int) -> int {
+    part(t, d, m == 0)
+}
+spec fn debt(n: Box<Tree>, d: int, h: int, m: int) -> int
+    decreases h
+{
+    if h <= 0 {
+        0
+    } else {
+        let prev = if has(n.left) { debt(unwrap(n.left, n), d + 1, h - 1, m) } else { 0 };
+        extra(n.right, d, m) + prev
+    }
+}
+spec fn stack(t: Option<Box<Tree>>, d: int, h: int, m: int) -> int {
+    match t {
+        Some(n) => debt(n, d, h, m),
+        None => 0,
+    }
+}
+spec fn score(t: Option<Box<Tree>>, q: Option<Box<Tree>>, d: int, h: int, a: int, m: int) -> int {
+    cap(a + part(t, d, m == 0) + stack(q, d, h, m))
+}
+spec fn combine(l: int, r: int) -> int {
+    if l < 0 || r < 0 { -1 } else { 1 + l + r }
+}
+/// A nonnegative cost certifies that d covers the entire subtree.
+/// This cost counts exactly the nodes that will be returned.
+pub spec fn cost(n: Box<Tree>, d: int) -> int
+    decreases d
+{
+    if d <= 0 {
+        -1
+    } else {
+        let l = if has(n.left) { cost(unwrap(n.left, n), d - 1) } else { 0 };
+        let r = if has(n.right) { cost(unwrap(n.right, n), d - 1) } else { 0 };
+        combine(l, r)
+    }
+}
+pub spec fn work(t: Option<Box<Tree>>, d: int) -> int {
+    match t {
+        Some(n) => cost(n, d),
+        None => 0,
+    }
+}
+// A frame contains a pending sibling (right) and predecessor (left).
+spec fn charge(r: int, p: int) -> int {
+    if r < 0 || p < 0 { -1 } else { 1 + r + p }
+}
+spec fn bottom(h: int) -> int {
+    if h == 0 { 0 } else { -1 }
+}
+spec fn owed(n: Box<Tree>, d: int, h: int) -> int
+    decreases h
+{
+    if h <= 0 {
+        -1
+    } else {
+        let p = if has(n.left) { owed(unwrap(n.left, n), d + 1, h - 1) } else { bottom(h - 1) };
+        charge(work(n.right, d), p)
+    }
+}
+spec fn pending(q: Option<Box<Tree>>, d: int, h: int) -> int {
+    match q {
+        Some(n) => owed(n, d, h),
+        None => bottom(h),
+    }
+}
+fn present(t: &Option<Box<Tree>>) -> bool
+    ensures result == has(t);
+
+// A pool has exactly k reusable slots. Each left link points to the next
+// box, and right links and payloads are clear.
+pub spec fn list(n: Box<Tree>, k: int) -> bool
+    decreases k
+{
+    if k <= 0 {
+        false
+    } else if has(n.right) || n.supply != 0 || n.demand != 0 {
+        false
+    } else if has(n.left) {
+        list(unwrap(n.left, n), k - 1)
+    } else {
+        k == 1
+    }
+}
+pub spec fn free(p: Option<Box<Tree>>, k: int) -> bool {
+    match p {
+        Some(n) => list(n, k),
+        None => k == 0,
+    }
+}
+
+/// Parent layout as well as the two sums are part of allocation's contract.
+pub spec fn formed(
+    t: Option<Box<Tree>>,
+    x: Option<Box<Tree>>,
+    y: Option<Box<Tree>>,
+    a: u8,
+    b: u8,
+) -> bool {
+    match t {
+        Some(n) => n.left == x && n.right == y && n.supply == a && n.demand == b,
+        None => false,
+    }
+}
+
+/// Pop one slot and attach both children. The result replaces x.
+/// Failure preserves the free list and both child trees.
+pub fn join(
+    p: &mut Option<Box<Tree>>,
+    x: &mut Option<Box<Tree>>,
+    y: &mut Option<Box<Tree>>,
+    a: u8,
+    b: u8,
+    ghost k: int,
+    ghost d: int,
+) -> bool
+    requires free(p, k) && k >= 0 && d >= 0 && work(x, d) >= 0 && work(y, d) >= 0
+    ensures result == (k > 0)
+    ensures !result ==> p == old(p) && x == old(x) && y == old(y)
+    ensures result ==> free(p, k - 1) && !has(y)
+    ensures result ==> formed(x, old(x), old(y), a, b)
+    ensures result ==> work(x, d + 1) == 1 + work(old(x), d) + work(old(y), d)
+    ensures result
+        ==> part(x, d + 1, true) == add(add(a as int, part(old(x), d, true)), part(old(y), d, true))
+    ensures result
+        ==> part(x, d + 1, false)
+            == add(add(b as int, part(old(x), d, false)), part(old(y), d, false));
+
+example join(None => None, None => None, None => None, 1, 7, 0, 0) admits false;
+example join(None => None, None => None, None => None, 1, 7, 0, 0) forbids true;
+
+spec fn length(n: Box<Tree>, bound: int) -> int
+    decreases bound
+{
+    if bound <= 0 { 0 } else if has(n.left) { 1 + length(unwrap(n.left, n), bound - 1) } else { 1 }
+}
+spec fn height(q: Option<Box<Tree>>, bound: int) -> int {
+    match q {
+        Some(n) => length(n, bound),
+        None => 0,
+    }
+}
+
+spec fn units(t: Option<Box<Tree>>, q: Option<Box<Tree>>, d: int, h: int) -> int {
+    work(t, d) + pending(q, d, h)
+}
+
+fn plus(a: u8, b: u8) -> u8
+    ensures result == add(a as int, b as int);
+
+struct Step {
+    a: [u8; 2],
+    saved: bool,
+}
+
+/// Both modes score the entire tree and reclaim every node. A valid
+/// height witness includes the deepest node even after saturation.
+pub fn consume(
+    t: Box<Tree>,
+    p: &mut Option<Box<Tree>>,
+    fast: bool,
+    ghost bound: int,
+    ghost slots: int,
+) -> [u8; 2]
+    requires cost(t, bound) >= 0 && free(p, slots) && slots >= 0
+    ensures free(p, slots + cost(t, bound))
+    ensures result[0] == total(t, bound, true) && result[1] == total(t, bound, false);
+example consume(
+    Tree { supply: 7, demand: 9, left: None, right: None },
+    None => Some(Tree { supply: 0, demand: 0, left: None, right: None }),
+    false,
+    1,
+    0,
+) admits [7, 9];
+example consume(
+    Tree { supply: 7, demand: 9, left: None, right: None },
+    None => Some(Tree { supply: 0, demand: 0, left: None, right: None }),
+    true,
+    1,
+    0,
+) forbids [7, 7];
+
+// A failed allocation with two live inputs preserves both.
+example join(
+    None => None,
+    Some(Tree { supply: 4, demand: 8, left: None, right: None }) => Some(Tree {
+        supply: 4,
+        demand: 8,
+        left: None,
+        right: None,
+    }),
+    Some(Tree { supply: 3, demand: 5, left: None, right: None }) => Some(Tree {
+        supply: 3,
+        demand: 5,
+        left: None,
+        right: None,
+    }),
+    9,
+    17,
+    0,
+    1,
+) admits false;
+
+example join(
+    Some(Tree { supply: 0, demand: 0, left: None, right: None }) => None,
+    None => Some(Tree { supply: 4, demand: 8, left: None, right: None }),
+    None => None,
+    4,
+    8,
+    1,
+    0,
+) admits true;
+
+// Joining two children into a parent leaves one free box.
+example join(
+    Some(Tree {
+        supply: 0,
+        demand: 0,
+        left: Some(Tree { supply: 0, demand: 0, left: None, right: None }),
+        right: None,
+    }) => Some(Tree { supply: 0, demand: 0, left: None, right: None }),
+    Some(Tree { supply: 3, demand: 5, left: None, right: None }) => Some(Tree {
+        supply: 4,
+        demand: 8,
+        left: Some(Tree { supply: 3, demand: 5, left: None, right: None }),
+        right: Some(Tree { supply: 7, demand: 11, left: None, right: None }),
+    }),
+    Some(Tree { supply: 7, demand: 11, left: None, right: None }) => None,
+    4,
+    8,
+    2,
+    1,
+) admits true;
+
+// A loose bound and a nonempty free list are both allowed.
+example consume(
+    Tree {
+        supply: 3,
+        demand: 5,
+        left: None,
+        right: Some(Tree { supply: 9, demand: 17, left: None, right: None }),
+    },
+    Some(Tree { supply: 0, demand: 0, left: None, right: None }) => Some(Tree {
+        supply: 0,
+        demand: 0,
+        right: None,
+        left: Some(Tree {
+            supply: 0,
+            demand: 0,
+            right: None,
+            left: Some(Tree { supply: 0, demand: 0, left: None, right: None }),
+        }),
+    }),
+    true,
+    8,
+    1,
+) admits [12, 22];
+
+// A full fork is visited in both modes. Reaching 255 in just one channel
+// still requires the contribution of the right child.
+example consume(
+    Tree {
+        supply: 255,
+        demand: 1,
+        left: Some(Tree { supply: 3, demand: 8, left: None, right: None }),
+        right: Some(Tree { supply: 4, demand: 11, left: None, right: None }),
+    },
+    None => Some(Tree {
+        supply: 0,
+        demand: 0,
+        right: None,
+        left: Some(Tree {
+            supply: 0,
+            demand: 0,
+            right: None,
+            left: Some(Tree { supply: 0, demand: 0, left: None, right: None }),
+        }),
+    }),
+    false,
+    2,
+    0,
+) admits [255, 20];
+example consume(
+    Tree {
+        supply: 255,
+        demand: 1,
+        left: Some(Tree { supply: 3, demand: 8, left: None, right: None }),
+        right: Some(Tree { supply: 4, demand: 11, left: None, right: None }),
+    },
+    None => Some(Tree {
+        supply: 0,
+        demand: 0,
+        right: None,
+        left: Some(Tree {
+            supply: 0,
+            demand: 0,
+            right: None,
+            left: Some(Tree { supply: 0, demand: 0, left: None, right: None }),
+        }),
+    }),
+    true,
+    2,
+    0,
+) admits [255, 20];
+
+// Both bytes saturate at the root. Even the skipped nodes are reclaimed.
+example consume(
+    Tree {
+        supply: 255,
+        demand: 255,
+        left: Some(Tree { supply: 3, demand: 8, left: None, right: None }),
+        right: Some(Tree { supply: 4, demand: 11, left: None, right: None }),
+    },
+    None => Some(Tree {
+        supply: 0,
+        demand: 0,
+        right: None,
+        left: Some(Tree {
+            supply: 0,
+            demand: 0,
+            right: None,
+            left: Some(Tree { supply: 0, demand: 0, left: None, right: None }),
+        }),
+    }),
+    true,
+    2,
+    0,
+) admits [255, 255];
+
+// Verify allocation, failure, scoring, and reallocation with one slot.
+fn round_trip(p: &mut Option<Box<Tree>>) -> bool
+    requires free(p, 1)
+    ensures result && free(p, 1);
+example round_trip(
+    Some(Tree { supply: 0, demand: 0, left: None, right: None }) => Some(Tree {
+        supply: 0,
+        demand: 0,
+        left: None,
+        right: None,
+    }),
+) admits true;

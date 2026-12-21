@@ -1,0 +1,523 @@
+struct Report {
+    fields: usize,
+    gates: usize,
+    candidates: usize,
+    errors: usize,
+    mode: usize,
+}
+
+// Lossless scalar interning as in native/partition. An equality gate
+// compares all 64 bits. Arithmetic operands have the response width.
+struct Pool {
+    occupied: [bool; SLOTS],
+    raw: [u64; SLOTS],
+}
+
+fn intern(pool: &mut Pool, x: u64) -> usize {
+    if SLOTS == 0 { return SLOTS; }
+    let mut k = (x as% usize) % SLOTS;
+    for probe in 0usize..SLOTS {
+        if k >= SLOTS { return SLOTS; }
+        if !pool.occupied[k] {
+            pool.occupied[k] = true;
+            pool.raw[k] = x;
+            return k;
+        }
+        if pool.raw[k] == x { return k; }
+        k = (k +% 1) % SLOTS;
+    }
+    SLOTS
+}
+
+#[derive(Copy)]
+struct Column {
+    id: [u16; TRAIN_ROWS],
+    sum: u32,
+    parity: u32,
+}
+
+struct Table {
+    pool: Pool,
+    cols: [Column; FIELDS],
+    n: usize,
+    live: u32,
+    y: [u32; TRAIN_ROWS],
+    sum: u32,
+    parity: u32,
+}
+
+fn insert(col: &mut Column, i: usize, slot: usize, x: u32) {
+    if i >= TRAIN_ROWS { return; }
+    col.id[i] = slot as% u16;
+    col.sum = col.sum +% x;
+    col.parity = col.parity ^ turn(x, i as% u32);
+}
+
+fn read_table(t: &mut Table, layout: u8) -> bool {
+    let n = t.n;
+    if n == 0 || n > TRAIN_ROWS { return false; }
+    for i in 0usize..n {
+        let row = training_row(i, layout);
+        t.live = t.live | t.y[i];
+        t.sum = t.sum +% t.y[i];
+        t.parity = t.parity ^ turn(t.y[i], i as% u32);
+        for j in 0usize..FIELDS {
+            let k = intern(&mut t.pool, row[j]);
+            if k >= SLOTS || k > 65535 { return false; }
+            insert(&mut t.cols[j], i, k, row[j] as% u32);
+        }
+    }
+    true
+}
+
+fn word(pool: &Pool, col: &Column, i: usize) -> u32 {
+    if i >= TRAIN_ROWS { return 0; }
+    let slot = col.id[i] as usize;
+    if slot >= SLOTS { return 0; }
+    pool.raw[slot] as% u32
+}
+
+// Sum and rotated XOR commute with their respective column signatures.
+// Index all right operands, then verify every collision on whole records.
+fn identity(t: &Table, model: &mut Weave, mode: usize) -> bool {
+    let n = t.n;
+    if n > TRAIN_ROWS || FIELDS == 0 || FACTORS < 2 { return false; }
+    let mut head = [FIELDS; FIELDS];
+    let mut next = [FIELDS; FIELDS];
+    let mut sig = [0u32; FIELDS];
+    for j in 0usize..FIELDS {
+        let x = if mode == 2 { t.cols[j].sum } else { t.cols[j].parity };
+        sig[j] = x;
+        let slot = (x as usize) % FIELDS;
+        next[j] = head[slot];
+        head[slot] = j;
+    }
+    for j in 0usize..FIELDS {
+        let need = if mode == 2 { t.sum -% sig[j] } else { t.parity ^ sig[j] };
+        let mut k = head[(need as usize) % FIELDS];
+        for probe in 0usize..FIELDS {
+            if k >= FIELDS { break; }
+            if sig[k] == need {
+                let mut same = true;
+                for i in 0usize..n {
+                    let x = word(&t.pool, &t.cols[j], i);
+                    let z = word(&t.pool, &t.cols[k], i);
+                    let y = if mode == 2 { x +% z } else { x ^ z };
+                    if y != t.y[i] { same = false; break; }
+                }
+                if same {
+                    model.mode = mode;
+                    model.start = 0;
+                    model.used = 2;
+                    model.terms[0] = plain(j);
+                    model.terms[1] = plain(k);
+                    return true;
+                }
+            }
+            k = next[k];
+        }
+    }
+    false
+}
+
+struct Panel {
+    n: usize,
+    row: [usize; TRAIN_ROWS],
+    x: [u32; TRAIN_ROWS],
+    y: [u32; TRAIN_ROWS],
+}
+
+struct Proposals {
+    n: usize,
+    terms: [Factor; FACTORS],
+    output: [[u32; TRAIN_ROWS]; FACTORS],
+}
+
+// Equivalent training columns of transformed words cannot improve one
+// another in an intersection. Keep the first representative.
+fn propose(bank: &mut Proposals, p: &Panel, count: usize, live: u32, f: Factor) -> bool {
+    let n = p.n;
+    let size = bank.n;
+    if count > TRAIN_ROWS || n > count || size > FACTORS { return false; }
+    let mut values = [live; TRAIN_ROWS];
+    let mut changed = false;
+    for j in 0usize..n {
+        let i = p.row[j];
+        if i >= count { return false; }
+        let out = transform(f, p.x[j]) & live;
+        if out != live { changed = true; }
+        values[i] = out;
+    }
+    if !changed { return true; }
+    for k in 0usize..size {
+        let mut same = true;
+        for i in 0usize..count {
+            if bank.output[k][i] != values[i] { same = false; break; }
+        }
+        if same { return true; }
+    }
+    if size >= FACTORS { return false; }
+    bank.output[size] = values;
+    bank.terms[size] = f;
+    bank.n = size +% 1;
+    true
+}
+
+// A live position with a one in the response must survive *every*
+// factor. Infer masks from these simultaneous word constraints. For
+// both rotations try the primary value and the XOR of the two values.
+// A conflict requires opposite polarities on different examples.
+fn transformed(bank: &mut Proposals, p: &Panel, total: usize, live: u32,
+               variation: u32, seed: Factor) -> bool {
+    let n = p.n;
+    if n > TRAIN_ROWS { return false; }
+    for a in 0usize..32 {
+        let first = a as% u32;
+        // The primary rotation must vary on the active response span.
+        if (turn(variation, first) & live) != live { continue; }
+        let mut pos = 0u32;
+        let mut neg = 0u32;
+        for j in 0usize..n {
+            let x = turn(p.x[j], first);
+            pos = pos | (p.y[j] & x);
+            neg = neg | (p.y[j] & (!x));
+        }
+        let need = pos & neg;
+        let mut f = seed;
+        f.first = first;
+        f.mix = need;
+        if need == 0 {
+            f.flip = neg;
+            let ok = propose(&mut bank, &p, total, live, f);
+            if !ok { return false; }
+            continue;
+        }
+        for b in 0usize..32 {
+            if b == a { continue; }
+            let second = b as% u32;
+            let mut high = 0u32;
+            let mut low = 0u32;
+            let mut valid = true;
+            for j in 0usize..n {
+                let x = turn(p.x[j], first) ^ turn(p.x[j], second);
+                let mask = p.y[j] & need;
+                high = high | (mask & x);
+                low = low | (mask & (!x));
+                if (high & low) != 0 { valid = false; break; }
+            }
+            if valid {
+                f.second = second;
+                f.flip = (neg & (!need)) | low;
+                let ok = propose(&mut bank, &p, total, live, f);
+                if !ok { return false; }
+            }
+        }
+    }
+    true
+}
+
+// Two positive constraints cannot both hold when their primary words
+// disagree where their secondary words agree. Remove disjoint pairs of
+// conflicting rows from mask inference only. Each pair forces at least
+// one whole-word error, independently of the remaining rows.
+fn reconcile(bank: &mut Proposals, p: &Panel, total: usize, live: u32, seed: Factor) -> bool {
+    let n = p.n;
+    if n == 0 || n > TRAIN_ROWS { return false; }
+    let mut left = [0u32; TRAIN_ROWS];
+    let mut right = [0u32; TRAIN_ROWS];
+    let mut required = [0u32; TRAIN_ROWS];
+    let mut size = 0usize;
+    let mut pairs = 0usize;
+    for i in 0usize..n {
+        let x = turn(p.x[i], seed.first);
+        let z = turn(p.x[i], seed.second);
+        let y = p.y[i];
+        if size >= TRAIN_ROWS { return false; }
+        let mut conflict = size;
+        for j in 0usize..size {
+            let both = required[j] & y;
+            if (both & (left[j] ^ x) & (!(right[j] ^ z))) != 0 {
+                conflict = j;
+                break;
+            }
+        }
+        if conflict < size && conflict < TRAIN_ROWS {
+            size = size -% 1;
+            if size >= TRAIN_ROWS { return false; }
+            left[conflict] = left[size];
+            right[conflict] = right[size];
+            required[conflict] = required[size];
+            pairs = pairs +% 1;
+            if 4 *% pairs > n { return true; }
+        } else {
+            left[size] = x;
+            right[size] = z;
+            required[size] = y;
+            size = size +% 1;
+        }
+    }
+    if size > TRAIN_ROWS { return false; }
+    let mut pos = 0u32;
+    let mut neg = 0u32;
+    let mut inverted = 0u32;
+    for j in 0usize..size {
+        pos = pos | (required[j] & left[j]);
+        neg = neg | (required[j] & (!left[j]));
+        inverted = inverted | (required[j] & (!(left[j] ^ right[j])));
+    }
+    let mut f = seed;
+    f.mix = pos & neg;
+    f.flip = (neg & (!f.mix)) | (inverted & f.mix);
+    if f.mix == 0 { f.second = 0; }
+    let mut bad = 0usize;
+    for i in 0usize..n {
+        if (p.y[i] & (!transform(f, p.x[i]))) != 0 { bad = bad +% 1; }
+    }
+    if 4 *% bad > n { return true; }
+    propose(&mut bank, &p, total, live, f)
+}
+
+// Scan *every* field on this gate. The direct search admits a copy
+// or complement that violates no positive constraint. The relaxed
+// search also admits imperfect factors on the varying response span.
+fn scan(t: &Table, bank: &mut Proposals, gate: usize, value: u64, pass: usize) -> bool {
+    let total = t.n;
+    if total == 0 || total > TRAIN_ROWS { return false; }
+    let mut p = Panel { n: 0, row: [0; TRAIN_ROWS], x: [0; TRAIN_ROWS], y: [0; TRAIN_ROWS] };
+    let mut n = 0usize;
+    for i in 0usize..total {
+        if gate < FIELDS {
+            let k = t.cols[gate].id[i] as usize;
+            if k >= SLOTS { return false; }
+            if t.pool.raw[k] != value { continue; }
+        }
+        if n >= TRAIN_ROWS { return false; }
+        p.row[n] = i;
+        p.y[n] = t.y[i];
+        n = n +% 1;
+    }
+    if n == 0 || n > TRAIN_ROWS { return false; }
+    p.n = n;
+    let live = t.live;
+    for col in 0usize..FIELDS {
+        let mut f = plain(col);
+        f.gate = gate;
+        f.value = value;
+        let mut ones = 0u32;
+        let mut zeros = 0u32;
+        let mut direct = 0usize;
+        let mut inverse = 0usize;
+        let mut bad = 0usize;
+        let mut reversed = 0usize;
+        for j in 0usize..n {
+            let x = word(&t.pool, &t.cols[col], p.row[j]);
+            p.x[j] = x;
+            ones = ones | x;
+            zeros = zeros | (!x);
+            if (live & (!x)) != 0 { direct = direct +% 1; }
+            if (live & x) != 0 { inverse = inverse +% 1; }
+            if (p.y[j] & (!x)) != 0 { bad = bad +% 1; }
+            if (p.y[j] & x) != 0 { reversed = reversed +% 1; }
+            if pass == 0 && bad > 0 && reversed > 0 { break; }
+        }
+        let variation = ones & zeros;
+        if pass == 3 {
+            for a in 0usize..32 {
+                f.first = a as% u32;
+                if (turn(variation, f.first) & live) != live { continue; }
+                for b in 0usize..32 {
+                    if a == b { continue; }
+                    f.second = b as% u32;
+                    let ok = reconcile(&mut bank, &p, total, live, f);
+                    if !ok { return false; }
+                }
+            }
+            continue;
+        }
+        if pass == 1 {
+            let ok = transformed(&mut bank, &p, total, live, variation, f);
+            if !ok { return false; }
+            continue;
+        }
+        let relax = pass == 2 && (variation & live) == live;
+        if direct > 0 && (bad == 0 || (relax && 3 *% bad <= 2 *% direct)) {
+            let ok = propose(&mut bank, &p, total, live, f);
+            if !ok { return false; }
+        }
+        if inverse > 0 && (reversed == 0 || (relax && 3 *% reversed <= 2 *% inverse)) {
+            f.flip = 0xffffffff;
+            let ok = propose(&mut bank, &p, total, live, f);
+            if !ok { return false; }
+        }
+    }
+    true
+}
+
+// Derive equality gates from repeated complete values. With d distinct
+// values, each must occur at least d times. The d*d bound only stops
+// counting once this condition has become impossible.
+fn collect(t: &Table, bank: &mut Proposals, report: &mut Report, pass: usize) -> bool {
+    let n = t.n;
+    if n > TRAIN_ROWS { return false; }
+    report.gates = 0;
+    let ok = scan(&t, &mut bank, FIELDS, 0, pass);
+    if !ok { return false; }
+    let mut freq = [0usize; SLOTS];
+    let mut keys = [0usize; TRAIN_ROWS];
+    for col in 0usize..FIELDS {
+        let mut d = 0usize;
+        for i in 0usize..n {
+            let slot = t.cols[col].id[i] as usize;
+            if slot >= SLOTS { return false; }
+            if freq[slot] == 0 {
+                if d >= TRAIN_ROWS { return false; }
+                keys[d] = slot;
+                d = d +% 1;
+            }
+            freq[slot] = freq[slot] +% 1;
+            if d *% d > n { break; }
+        }
+        if d > TRAIN_ROWS { return false; }
+        let mut eligible = d > 1 && d *% d <= n;
+        for j in 0usize..d {
+            let slot = keys[j];
+            if slot >= SLOTS { return false; }
+            if freq[slot] < d { eligible = false; }
+            freq[slot] = 0;
+        }
+        if eligible {
+            for j in 0usize..d {
+                let slot = keys[j];
+                if slot >= SLOTS { return false; }
+                let value = t.pool.raw[slot];
+                report.gates = report.gates +% 1;
+                let saved = scan(&t, &mut bank, col, value, pass);
+                if !saved { return false; }
+            }
+        }
+    }
+    true
+}
+
+fn store_partial(values: &mut [u32; TRAIN_ROWS], i: usize, value: u32) {
+    if i < TRAIN_ROWS { values[i] = value; }
+}
+
+// Visit subsets in increasing index order. A removed one cannot be
+// restored by adding another factor, so the number of records already
+// missing a required one is a lower bound on every descendant's loss.
+fn search(t: &Table, bank: &Proposals, model: &mut Weave, report: &mut Report) -> bool {
+    let size = bank.n;
+    let n = t.n;
+    if size > FACTORS || size > 60 || n > TRAIN_ROWS { return false; }
+    let mut path = [0usize; FACTORS];
+    let mut partials = [[0u32; TRAIN_ROWS]; FACTORS];
+    let mut depth = 0usize;
+    let mut k = 0usize;
+    let mut bound = 2usize;
+    for j in 0usize..size { bound = bound *% 2; }
+    // At most one edge descent and one return for each subset.
+    for step in 0usize..bound {
+        if k >= size {
+            if depth == 0 { return true; }
+            depth = depth -% 1;
+            if depth >= FACTORS { return false; }
+            k = path[depth] +% 1;
+            continue;
+        }
+        if depth >= FACTORS || k >= FACTORS { return false; }
+        let mut errors = 0usize;
+        let mut lost = 0usize;
+        let mut changed = false;
+        for i in 0usize..n {
+            let mut x = t.live;
+            if depth > 0 {
+                let prev = depth -% 1;
+                if prev >= FACTORS { return false; }
+                x = partials[prev][i];
+            }
+            let y = x & bank.output[k][i];
+            store_partial(&mut partials[depth], i, y);
+            if y != x { changed = true; }
+            if y != t.y[i] { errors = errors +% 1; }
+            if (t.y[i] & (!y)) != 0 { lost = lost +% 1; }
+            if lost > report.errors { break; }
+        }
+        let width = depth +% 1;
+        path[depth] = k;
+        k = k +% 1;
+        if !changed || lost > report.errors || width > FACTORS { continue; }
+        if errors < report.errors || (errors == report.errors && width < model.used) {
+            for j in 0usize..width {
+                let which = path[j];
+                if which >= FACTORS { return false; }
+                model.terms[j] = bank.terms[which];
+            }
+            model.used = width;
+            report.errors = errors;
+        }
+        if k < size && (lost < report.errors || (lost == report.errors && width +% 1 < model.used)) {
+            depth = width;
+        }
+    }
+    false
+}
+
+fn fit_options(model: &mut Weave, labels: &[u32; TRAIN_ROWS], count: usize,
+               layout: u8, recover: bool) -> Report {
+    model.ready = false;
+    model.used = 0;
+    model.mode = 0;
+    let mut report = Report { fields: 0, errors: count, candidates: 0, gates: 0, mode: 0 };
+    if count == 0 || count > TRAIN_ROWS || count > 65535 || FACTORS > 60 { return report; }
+    let pool = Pool { occupied: [false; SLOTS], raw: [0; SLOTS] };
+    let empty = Column { id: [0; TRAIN_ROWS], sum: 0, parity: 0 };
+    let mut t = Table { pool: pool, cols: [empty; FIELDS], n: count, live: 0, y: [0; TRAIN_ROWS],
+                        sum: 0, parity: 0 };
+    for i in 0usize..count { t.y[i] = labels[i]; }
+    let read = read_table(&mut t, layout);
+    if !read { return report; }
+    report.fields = FIELDS;
+    model.start = t.live;
+    report.errors = 0;
+    for i in 0usize..count {
+        if t.y[i] != t.live { report.errors = report.errors +% 1; }
+    }
+    if report.errors > 0 {
+        for mode in 2usize..4 {
+            let exact = identity(&t, &mut model, mode);
+            if exact {
+                report.mode = mode;
+                report.errors = 0;
+                model.ready = true;
+                return report;
+            }
+        }
+        let mut bank = Proposals { n: 0, terms: [plain(0); FACTORS],
+                                   output: [[0; TRAIN_ROWS]; FACTORS] };
+        for pass in 0usize..4 {
+            if pass == 3 && (!recover || report.errors < count) { break; }
+            let ok = collect(&t, &mut bank, &mut report, pass);
+            report.candidates = bank.n;
+            if !ok { return report; }
+            let done = search(&t, &bank, &mut model, &mut report);
+            if !done { return report; }
+            if report.errors == 0 { break; }
+        }
+    }
+    if report.errors < count {
+        model.mode = 1;
+        report.mode = 1;
+        model.ready = true;
+    }
+    report
+}
+
+fn fit_report(model: &mut Weave, labels: &[u32; TRAIN_ROWS], count: usize, layout: u8) -> Report {
+    fit_options(&mut model, &labels, count, layout, true)
+}
+
+fn fit(model: &mut Weave, labels: &[u32; TRAIN_ROWS], count: usize, layout: u8) -> bool {
+    let _ = fit_report(&mut model, &labels, count, layout);
+    model.ready
+}

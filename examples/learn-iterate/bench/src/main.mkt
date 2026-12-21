@@ -1,0 +1,479 @@
+const PAIRS: usize = 16;
+const WIDTH: usize = 16;
+const NODES: usize = 55;
+
+fn input(j: usize) -> dag::Op {
+    dag::Op { tag: 0, a: j, b: 0, c: 0, literal: 0 }
+}
+
+fn literal(x: i128) -> dag::Op {
+    dag::Op { tag: 1, a: 0, b: 0, c: 0, literal: x }
+}
+
+fn binary(tag: u8, a: usize, b: usize) -> dag::Op {
+    dag::Op { tag: tag, a: a, b: b, c: 0, literal: 0 }
+}
+
+fn setup(
+    code: &mut [dag::Op],
+    teacher: &mut [usize],
+    a: &mut [i128],
+    b: &mut [i128],
+    c: &mut [i128],
+    d: &mut [i128],
+) -> bool
+    requires code.len() >= 13 && 3 <= teacher.len() <= WIDTH
+    requires a.len() == teacher.len()
+        && b.len() == a.len()
+        && c.len() == a.len()
+        && d.len() == a.len()
+{
+    // r = x - y, r' = (r > 0 ? -2 : 3) - r
+    // x' = x + r*r, y' = x' - r', z[j]' = z[j] + x'
+    code[0] = input(0);
+    code[1] = input(1);
+    code[2] = binary(3, 0, 1);
+    code[3] = literal(0);
+    code[4] = binary(5, 3, 2);
+    code[5] = literal(-2);
+    code[6] = literal(3);
+    code[7] = dag::Op { tag: 7, a: 4, b: 5, c: 6, literal: 0 };
+    code[8] = binary(3, 7, 2);
+    code[9] = binary(4, 2, 2);
+    code[10] = binary(2, 0, 9);
+    code[11] = binary(3, 10, 8);
+    code[12] = binary(2, 9, 0);
+    teacher[0] = 12;
+    teacher[1] = 11;
+    a[0] = 4;
+    a[1] = 1;
+    b[0] = 13;
+    b[1] = 18;
+    c[0] = 38;
+    c[1] = 30;
+    d[0] = 102;
+    d[1] = 112;
+    let mut p: usize = 13;
+    let mut j: usize = 2;
+    while j < teacher.len()
+        invariant j <= teacher.len() && p <= code.len()
+        decreases teacher.len() - j
+    {
+        if code.len() - p < 3 {
+            return false;
+        }
+        code[p] = input(j);
+        code[p + 1] = binary(2, p, 10);
+        code[p + 2] = binary(2, 10, p);
+        teacher[j] = p + 2;
+        let z = (j as i128) * 100;
+        a[j] = z;
+        b[j] = z + 13;
+        c[j] = z + 51;
+        d[j] = z + 153;
+        j = j + 1;
+        p = p + 3;
+    }
+    p == code.len()
+}
+
+fn oracle(init: &[i128], state: &[i128], n: usize) -> bool {
+    if init.len() != state.len() || init.len() < 2 {
+        return false;
+    }
+    let mut x = init[0];
+    let mut r = x -% init[1];
+    let mut z = 0i128;
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n
+        decreases n - i
+    {
+        x = x +% (r *% r);
+        z = z +% x;
+        r = if r > 0 { (-2i128) -% r } else { 3i128 -% r };
+        i = i + 1;
+    }
+    if state[0] != x || state[1] != x -% r {
+        return false;
+    }
+    let mut j: usize = 2;
+    while j < init.len()
+        invariant j <= init.len()
+        decreases init.len() - j
+    {
+        if state[j] != init[j] +% z {
+            return false;
+        }
+        j = j + 1;
+    }
+    true
+}
+
+fn preflight(
+    code: &[dag::Op],
+    teacher: &[usize],
+    roots: &mut [usize],
+    a: &[i128],
+    b: &[i128],
+    c: &[i128],
+    d: &mut [i128],
+    init: &mut [i128],
+) -> bool
+    requires 3 <= init.len() <= WIDTH && d.len() == init.len() && roots.len() == init.len()
+{
+    let mut left = [0i128; NODES];
+    let mut right = [0i128; NODES];
+    let mut state = [0i128; WIDTH];
+    let size = init.len();
+    let last = size - 1;
+    let saved = d[last];
+    d[last] = saved +% 1;
+    let bad = dag::learn(&code, &a, &b, &c, &d, &mut roots, &mut left, &mut right);
+    if bad {
+        return false;
+    }
+    d[last] = saved;
+    let ok = dag::learn(&code, &a, &b, &c, &d, &mut roots, &mut left, &mut right);
+    if !ok || roots[0] != 10 || !dag::proves(&code, &teacher, &roots) {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < 2
+        invariant i <= 2
+        decreases 2 - i
+    {
+        init[0] = if i == 0 { 3i128 } else { -2i128 };
+        init[1] = if i == 0 { -5i128 } else { -1i128 };
+        let mut n: usize = 0;
+        while n < 16
+            invariant n <= 16
+            decreases 16 - n
+        {
+            let slow = dag::reference(&code, &teacher, &init, n, &mut state[0..size], &mut left);
+            if !slow || !oracle(&init, &state[0..size], n) {
+                return false;
+            }
+            let fast = dag::certified(
+                &code,
+                &teacher,
+                &roots,
+                &init,
+                n,
+                &mut state[0..size],
+                &mut left,
+            );
+            if !fast || !oracle(&init, &state[0..size], n) {
+                return false;
+            }
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn deep() -> bool {
+    let mut code = [dag::Op { tag: 0, a: 0, b: 0, c: 0, literal: 0 }; 2048];
+    let mut tape = [0i128; 2048];
+    let init = [7i128];
+    let roots = [2047usize];
+    let mut state = [0i128];
+    code[1] = literal(1);
+    code[2] = binary(2, 0, 1);
+    let mut i: usize = 3;
+    while i < 2048
+        invariant 2 <= i <= 2048
+        decreases 2048 - i
+    {
+        code[i] = binary(2, i - 1, 1);
+        i = i + 1;
+    }
+    let ok = dag::run(&code, &roots, &init, 3, &mut state, &mut tape);
+    ok && state[0] == 6145
+}
+
+// Read every channel at eight ticks with gaps. Each episode starts
+// with a fresh evaluation. Only the seven later queries can reuse it.
+fn series(
+    code: &[dag::Op],
+    roots: &[usize],
+    init: &[i128],
+    n: usize,
+    quick: bool,
+    state: &mut [i128],
+    tape: &mut [i128],
+    digest: &mut u64,
+) -> bool {
+    if n > 15 {
+        return false;
+    }
+    let first = dag::run(&code, &roots, &init, n, &mut state, &mut tape);
+    if !first {
+        return false;
+    }
+    let mut i = 0usize;
+    let mut k = n;
+    let mut sum = digest;
+    while i < 8
+        invariant i <= 8 && k == n + i * 2 && n <= 15
+        invariant forall |j in 0..state.len()|
+            state[j] == dag::state_at(code, roots, init, k as int, j)
+        decreases 8 - i
+    {
+        let mut j = 0usize;
+        while j < state.len()
+            invariant j <= state.len()
+            decreases state.len() - j
+        {
+            sum = sum *% 37u64 +% (state[j] as% u64);
+            j = j + 1;
+        }
+        if i == 7 {
+            digest = sum;
+            return true;
+        }
+        let next = k + 2;
+        if quick {
+            let advanced = dag::resume(&code, &roots, &init, k, next, &mut state, &mut tape);
+            if !advanced {
+                return false;
+            }
+        } else {
+            let restarted = dag::run(&code, &roots, &init, next, &mut state, &mut tape);
+            if !restarted {
+                return false;
+            }
+        }
+        i = i + 1;
+        k = next;
+    }
+    false
+}
+
+fn gaps() -> bool {
+    // The unused third operand of binary nodes is zero. Keep a
+    // literal there so specification replay need not unfold x twice.
+    let code = [literal(1), input(0), binary(2, 0, 1)];
+    let init = [5i128];
+    let roots = [2usize];
+    let mut state = [0i128];
+    let mut work = [0i128; 3];
+    let mut a = 3u64;
+    let mut b = 3u64;
+    let slow = series(&code, &roots, &init, 10, false, &mut state, &mut work, &mut a);
+    if !slow || state[0] != 29 {
+        return false;
+    }
+    let quick = series(&code, &roots, &init, 10, true, &mut state, &mut work, &mut b);
+    quick && state[0] == 29 && a == b
+}
+example gaps() admits true;
+
+fn batch(
+    code: &[dag::Op],
+    teacher: &[usize],
+    roots: &[usize],
+    init: &[i128],
+    calls: usize,
+    quick: bool,
+    check: bool,
+    track: bool,
+    seed: u32,
+    digest: &mut u64,
+) -> i64
+    uses time
+    requires init.len() <= WIDTH
+{
+    let size = init.len();
+    let mut state = [0i128; WIDTH];
+    let mut tape = [0i128; NODES];
+    let mut random = seed;
+    let mut sum = 0u64;
+    let mut i: usize = 0;
+    let start = os_steady_ms();
+    while i < calls
+        invariant i <= calls
+        decreases calls - i
+    {
+        random = random *% 1664525u32 +% 1013904223u32;
+        let n = 8usize + (((random / 65536u32) % 8u32) as usize);
+        if track {
+            let valid = series(
+                &code,
+                &roots,
+                &init,
+                n,
+                quick,
+                &mut state[0..size],
+                &mut tape,
+                &mut sum,
+            );
+            if !valid {
+                return -1;
+            }
+            i = i + 1;
+            continue;
+        }
+        let ok = if quick {
+            let v = dag::run(&code, &roots, &init, n, &mut state[0..size], &mut tape);
+            v
+        } else if check {
+            let v = dag::certified(
+                &code,
+                &teacher,
+                &roots,
+                &init,
+                n,
+                &mut state[0..size],
+                &mut tape,
+            );
+            v
+        } else {
+            let v = dag::reference(&code, &teacher, &init, n, &mut state[0..size], &mut tape);
+            v
+        };
+        if !ok {
+            return -1;
+        }
+        let mut j: usize = 0;
+        while j < size
+            invariant j <= size
+            decreases size - j
+        {
+            sum = sum *% 37u64 +% (state[j] as% u64);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    let end = os_steady_ms();
+    digest = sum;
+    if start < 0 || end <= start {
+        return -1;
+    }
+    end - start
+}
+
+fn scenario(size: usize, calls: usize, check: bool, track: bool) -> bool
+    uses io, time
+    requires 3 <= size <= WIDTH
+{
+    let length = 7usize + size * 3;
+    let mut code = [dag::Op { tag: 0, a: 0, b: 0, c: 0, literal: 0 }; NODES];
+    let mut teacher = [0usize; WIDTH];
+    let mut roots = [0usize; WIDTH];
+    let mut a = [0i128; WIDTH];
+    let mut b = [0i128; WIDTH];
+    let mut c = [0i128; WIDTH];
+    let mut d = [0i128; WIDTH];
+    let mut init = [17i128; WIDTH];
+    let made = setup(
+        &mut code[0..length],
+        &mut teacher[0..size],
+        &mut a[0..size],
+        &mut b[0..size],
+        &mut c[0..size],
+        &mut d[0..size],
+    );
+    if !made {
+        return false;
+    }
+    let ok = preflight(
+        &code[0..length],
+        &teacher[0..size],
+        &mut roots[0..size],
+        &a[0..size],
+        &b[0..size],
+        &c[0..size],
+        &mut d[0..size],
+        &mut init[0..size],
+    );
+    if !ok {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < PAIRS
+        invariant i <= PAIRS
+        decreases PAIRS - i
+    {
+        let seed = (i as u32) *% 1013904223u32 +% 7u32;
+        let first = i % 2 == 1;
+        let mut sa = 0u64;
+        let mut sb = 0u64;
+        let x = batch(
+            &code[0..length],
+            &teacher[0..size],
+            &roots[0..size],
+            &init[0..size],
+            calls,
+            first,
+            check,
+            track,
+            seed,
+            &mut sa,
+        );
+        let y = batch(
+            &code[0..length],
+            &teacher[0..size],
+            &roots[0..size],
+            &init[0..size],
+            calls,
+            !first,
+            check,
+            track,
+            seed,
+            &mut sb,
+        );
+        if x <= 0 || y <= 0 || sa != sb {
+            return false;
+        }
+        if track {
+            print_str("restart ");
+        } else if check {
+            print_str("verify ");
+        } else {
+            print_str("recursive ");
+        }
+        print_uint(size as u64);
+        print_str(" ");
+        print_uint(calls as u64);
+        print_str(" ");
+        print_uint(i as u64);
+        if first {
+            print_str(" shared ");
+        } else {
+            print_str(" baseline ");
+        }
+        print_int(if first { y } else { x });
+        print_str(" ");
+        print_int(if first { x } else { y });
+        print_str(" ");
+        print_uint(sa);
+        println();
+        i = i + 1;
+    }
+    true
+}
+
+fn main() -> u8
+    uses io, time
+{
+    if !deep() {
+        return 1;
+    }
+    print_str("baseline channels calls pair first baseline_ms shared_ms checksum");
+    println();
+    if !scenario(3, 16384, false, false) {
+        return 2;
+    }
+    if !scenario(16, 4096, false, false) {
+        return 3;
+    }
+    if !scenario(16, 4096, true, false) {
+        return 4;
+    }
+    if !scenario(16, 1024, false, true) {
+        return 5;
+    }
+    0
+}

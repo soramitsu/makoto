@@ -1,0 +1,162 @@
+use guard::State;
+use guard::Slot;
+use frames::Op;
+
+pub spec fn member(slot: int) -> bool {
+    slot == 24 || slot == 25 || slot == 43 || slot == 47
+}
+
+pub spec fn fits(s: State, live: int, capacity: int) -> bool {
+    guard::normal(s) && 0 <= live && live + 48 <= capacity
+}
+
+// The graph check has no allowance for a terminal diagnostic. It is
+// available only when all four branches have proved fallthrough edges.
+pub fn accepts(s: State, live: usize, capacity_bytes: usize) -> bool
+    ensures result ==> fits(s, live as int, capacity_bytes as int);
+
+pub fn check(image: &[u8], slot: usize, s: State, live: usize, capacity_bytes: usize) -> bool
+    ensures result ==> image.len() == 17105392 && member(slot as int)
+    ensures result ==> fits(s, live as int, capacity_bytes as int);
+
+pub fn group(image: &[u8], s: State, live: usize, capacity_bytes: usize) -> bool
+    ensures result ==> image.len() == 17105392
+    ensures result ==> fits(s, live as int, capacity_bytes as int);
+
+example accepts(
+    State {
+        low: 0,
+        high: 16384,
+        pointer: 16096,
+        factor: 44739243,
+        meta: 2051,
+        thread: 7,
+        owner: 7,
+    },
+    16,
+    64,
+) admits true;
+example accepts(
+    State {
+        low: 0,
+        high: 16384,
+        pointer: 16096,
+        factor: 44739243,
+        meta: 2051,
+        thread: 7,
+        owner: 7,
+    },
+    16,
+    63,
+) forbids true;
+example check(
+    [],
+    24,
+    State {
+        low: 0,
+        high: 16384,
+        pointer: 16096,
+        factor: 44739243,
+        meta: 2051,
+        thread: 7,
+        owner: 7,
+    },
+    0,
+    48,
+) admits false;
+example check(
+    [],
+    43,
+    State {
+        low: 0,
+        high: 16384,
+        pointer: 16096,
+        factor: 44739243,
+        meta: 2051,
+        thread: 7,
+        owner: 7,
+    },
+    0,
+    48,
+) forbids true;
+example group(
+    [],
+    State {
+        low: 0,
+        high: 16384,
+        pointer: 16096,
+        factor: 44739243,
+        meta: 2051,
+        thread: 7,
+        owner: 7,
+    },
+    0,
+    48,
+) admits false;
+example group(
+    [],
+    State {
+        low: 0,
+        high: 16384,
+        pointer: 16096,
+        factor: 44739243,
+        meta: 2051,
+        thread: 7,
+        owner: 7,
+    },
+    0,
+    48,
+) forbids true;
+
+// The unpruned profile. Rows 0..12 are the selected handler, 13..49
+// the complete helper. 50 stops analysis outside the reviewed bodies.
+// A diagnostic invocation stops before its first callee instruction.
+pub spec fn next(s: State, j: int) -> int {
+    if j == 5 {
+        13
+    } else if j == 12 {
+        50
+    } else if j < 13 {
+        j + 1
+    } else if j == 46 {
+        6
+    } else {
+        13 + guard::step(s, j - 13)
+    }
+}
+
+// Downward SP displacement relative to the current stack pointer.
+pub spec fn change(j: int) -> int {
+    if j == 1 {
+        32
+    } else if j == 11 {
+        -32
+    } else if j == 14 {
+        16
+    } else if j == 45 {
+        -16
+    } else {
+        0
+    }
+}
+
+pub spec fn before(j: int) -> int {
+    if j < 2 || j == 12 { 0 } else if j < 15 || j == 46 { 32 } else { 48 }
+}
+
+// In particular a return to the caller at row 6 requires every guard.
+pub spec fn reached(s: State, j: int) -> bool {
+    if j <= 5 { true } else if j < 13 { guard::normal(s) } else { guard::feasible(s, j - 13) }
+}
+
+// Ordinal of a row in a normal run, starting at zero.
+pub spec fn order(j: int) -> int {
+    if j <= 5 { j } else if j < 13 { j + 34 } else { j - 7 }
+}
+
+// Accumulated displacement after executing n instructions.
+pub spec fn charged(h: Seq<usize>, n: int) -> int
+    decreases n
+{
+    if n <= 0 { 0 } else if n > h.len() { 0 } else { charged(h, n - 1) + change(h[n - 1] as int) }
+}

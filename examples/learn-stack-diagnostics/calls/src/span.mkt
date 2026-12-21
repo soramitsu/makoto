@@ -1,0 +1,287 @@
+fn check(p: &[Step], d: &[usize], t: Limit, i: usize) -> bool
+    requires i < p.len() && d.len() == p.len()
+    ensures result ==> consistent(p, d, t, i as int)
+{
+    let depth = d[i];
+    if depth == usize::MAX {
+        return true;
+    }
+    let x = p[i];
+    if x.kind > 8 || depth > t.peak || (x.kind == 6 && depth != 0) {
+        return false;
+    }
+    if x.kind == 3 || x.kind == 7 || x.kind == 8 {
+        if t.held == usize::MAX || depth > t.held {
+            return false;
+        }
+    }
+    let mut after = depth;
+    if x.kind == 4 {
+        if x.arg > t.peak - depth {
+            return false;
+        }
+        after = depth + x.arg;
+    } else if x.kind == 5 {
+        if x.arg > depth {
+            return false;
+        }
+        after = depth - x.arg;
+    }
+    if x.bytes > depth && x.bytes > after {
+        return false;
+    }
+    assert after == depth + delta(x);
+    assert point(x, depth as int, t);
+    if x.kind == 1 || x.kind == 2 {
+        if x.arg >= d.len() || d[x.arg] != depth {
+            return false;
+        }
+    }
+    if x.kind != 1 && x.kind != 6 && x.kind != 7 {
+        if i + 1 >= d.len() || d[i + 1] != after {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn certify(p: &[Step], d: &[usize], t: Limit) -> bool {
+    if p.len() == 0 || d.len() != p.len() || t.peak == usize::MAX || d[0] != 0 {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < p.len()
+        invariant i <= p.len()
+        invariant forall |j in 0..i| consistent(p, d, t, j as int)
+        decreases p.len() - i
+    {
+        if !check(&p, &d, t, i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn charge(t: Limit, further: usize, base: usize) -> usize
+    ensures result != usize::MAX ==> covers(t, further as int, result - base)
+{
+    let mut high = t.peak;
+    if t.held != usize::MAX {
+        if further == 0 || further > usize::MAX - t.held {
+            return usize::MAX;
+        }
+        let total = t.held + further;
+        if total > high {
+            high = total;
+        }
+    }
+    if high > usize::MAX - base {
+        return usize::MAX;
+    }
+    high + base
+}
+
+pub fn reserve(s: &[Limit], further: usize) -> usize {
+    if s.len() != 38 {
+        return usize::MAX;
+    }
+    let mut high = 128usize;
+    let mut i = 0usize;
+    while i < s.len()
+        invariant i <= s.len() && high >= 128
+        invariant forall |j in 0..i|
+            covers(s[j], further as int, high - (if j < 15 { 0 } else { 128 }))
+        decreases s.len() - i
+    {
+        let base = if i < 15 { 0usize } else { 128usize };
+        let next = charge(s[i], further, base);
+        if next == usize::MAX {
+            return usize::MAX;
+        }
+        let old_high = high;
+        if next > high {
+            high = next;
+        }
+        assert forall |j in 0..i + 1|
+            covers(s[j], further as int, high - (if j < 15 { 0 } else { 128 })) by {
+            if j < i {
+                assert covers(s[j], further as int, old_high - (if j < 15 { 0 } else { 128 }));
+            } else {
+                assert j == i;
+            }
+        };
+        i = i + 1;
+    }
+    high
+}
+
+fn branches() -> bool {
+    let mut p = [
+        Step { kind: 4, arg: 16, bytes: 16 },
+        Step { kind: 2, arg: 4, bytes: 0 },
+        Step { kind: 3, arg: 0, bytes: 0 },
+        Step { kind: 1, arg: 1, bytes: 0 },
+        Step { kind: 5, arg: 16, bytes: 16 },
+        Step { kind: 6, arg: 0, bytes: 0 },
+        Step { kind: 9, arg: 0, bytes: 0 },
+    ];
+    let d = [0usize, 16, 16, 16, 16, 0, usize::MAX];
+    let t = Limit { peak: 16, held: 16 };
+    if !certify(&p, &d, t)
+        || certify(&p, &d, Limit { peak: 16, held: 15 })
+        || certify(&p, &d, Limit { peak: 15, held: 16 }) {
+        return false;
+    }
+    p[2] = Step { kind: 0, arg: 0, bytes: 17 };
+    if certify(&p, &d, t) {
+        return false;
+    }
+    p[2] = Step { kind: 6, arg: 0, bytes: 0 };
+    if certify(&p, &d, t) {
+        return false;
+    }
+    p[2] = Step { kind: 5, arg: 17, bytes: 0 };
+    if certify(&p, &d, t) {
+        return false;
+    }
+    p[2] = Step { kind: 8, arg: 0, bytes: 0 };
+    if !certify(&p, &d, t) {
+        return false;
+    }
+    p[3] = Step { kind: 1, arg: 0, bytes: 0 };
+    !certify(&p, &d, t)
+}
+fn limits() -> bool {
+    let mut s = [Limit { peak: 16, held: usize::MAX }; 38];
+    if reserve(&s, 0) != 144 {
+        return false;
+    }
+    s[14] = Limit { peak: 192, held: 32 };
+    if reserve(&s, 0) != usize::MAX || reserve(&s, 160) != 192 {
+        return false;
+    }
+    s[15] = Limit { peak: 32, held: 16 };
+    reserve(&s, 160) == 304
+        && reserve(&s, usize::MAX) == usize::MAX
+        && charge(Limit { peak: usize::MAX - 127, held: usize::MAX }, 0, 128) == usize::MAX
+}
+
+example branches() admits true;
+example limits() admits true;
+fn enqueue(d: &mut [usize], work: &mut [usize], end: usize, to: usize, depth: usize) -> usize
+    ensures d.len() == old(d).len() && work.len() == old(work).len()
+{
+    if to >= d.len() || depth == usize::MAX {
+        return usize::MAX;
+    }
+    if d[to] != usize::MAX {
+        if d[to] != depth {
+            return usize::MAX;
+        }
+        return end;
+    }
+    if end >= work.len() {
+        return usize::MAX;
+    }
+    d[to] = depth;
+    work[end] = to;
+    end + 1
+}
+
+pub fn infer(p: &[Step], d: &mut [usize], work: &mut [usize]) -> Limit {
+    let bad = Limit { peak: usize::MAX, held: 0 };
+    if p.len() == 0 || p.len() != d.len() || p.len() != work.len() {
+        return bad;
+    }
+    let mut i = 0usize;
+    while i < d.len()
+        invariant d.len() == p.len() && i <= p.len()
+        decreases p.len() - i
+    {
+        d[i] = usize::MAX;
+        i = i + 1;
+    }
+    d[0] = 0;
+    work[0] = 0;
+    let mut head = 0usize;
+    let mut end = 1usize;
+    let mut peak = 0usize;
+    let mut held = usize::MAX;
+    while head < end
+        invariant head <= p.len() && d.len() == p.len() && work.len() == p.len()
+        decreases p.len() - head
+    {
+        if head >= work.len() || end > work.len() {
+            return bad;
+        }
+        let j = work[head];
+        if j >= p.len() {
+            return bad;
+        }
+        let x = p[j];
+        let mut depth = d[j];
+        if depth > peak {
+            peak = depth;
+        }
+        if x.kind == 4 {
+            if x.arg >= usize::MAX - depth {
+                return bad;
+            }
+            depth = depth + x.arg;
+        } else if x.kind == 5 {
+            if x.arg > depth {
+                return bad;
+            }
+            depth = depth - x.arg;
+        }
+        if x.kind == 3 || x.kind == 7 || x.kind == 8 {
+            if held == usize::MAX || depth > held {
+                held = depth;
+            }
+        }
+        if x.kind == 1 || x.kind == 2 {
+            end = enqueue(&mut d, &mut work, end, x.arg, depth);
+            if end == usize::MAX {
+                return bad;
+            }
+        }
+        if x.kind != 1 && x.kind != 6 && x.kind != 7 {
+            end = enqueue(&mut d, &mut work, end, j + 1, depth);
+            if end == usize::MAX {
+                return bad;
+            }
+        }
+        head = head + 1;
+    }
+    let t = Limit { peak: peak, held: held };
+    if !certify(&p, &d, t) {
+        return bad;
+    }
+    t
+}
+
+fn synthesize() -> bool {
+    let mut p = [
+        Step { kind: 4, arg: 32, bytes: 16 },
+        Step { kind: 2, arg: 1, bytes: 0 },
+        Step { kind: 3, arg: 0, bytes: 0 },
+        Step { kind: 5, arg: 32, bytes: 16 },
+        Step { kind: 6, arg: 0, bytes: 0 },
+    ];
+    let mut d = [9usize; 5];
+    let mut work = [7usize; 5];
+    let a = infer(&p, &mut d, &mut work);
+    if a.peak != 32 || a.held != 32 || d[4] != 0 {
+        return false;
+    }
+    p[1] = Step { kind: 2, arg: 0, bytes: 0 };
+    let b = infer(&p, &mut d, &mut work);
+    if b.peak != usize::MAX {
+        return false;
+    }
+    p[1] = Step { kind: 7, arg: 0, bytes: 0 };
+    let c = infer(&p, &mut d, &mut work);
+    c.peak == 32 && c.held == 32 && d[2] == usize::MAX
+}
+example synthesize() admits true;

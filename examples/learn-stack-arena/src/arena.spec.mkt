@@ -1,0 +1,127 @@
+use walk::Node;
+
+/// A tree in compact storage. Child indices are relative to this tree,
+/// including when it is loaded into a nonempty arena.
+#[derive(Copy)]
+pub struct Record {
+    pub supply: u8,
+    pub demand: u8,
+    pub left: u32,
+    pub right: u32,
+}
+
+pub spec fn score(x: Seq<Record>, i: int, d: int, supply: bool) -> int
+    decreases d
+{
+    if d <= 0 { 0 } else if i < 0 || i >= x.len() { 0 } else {
+        let v = if supply { x[i].supply as int } else { x[i].demand as int };
+        walk::add(walk::add(v, score(x, x[i].left as int, d - 1, supply)),
+            score(x, x[i].right as int, d - 1, supply))
+    }
+}
+
+spec fn decoded(x: Record, n: Node) -> bool {
+    n.supply == x.supply && n.demand == x.demand && n.left == x.left && n.right == x.right
+}
+
+pub spec fn vacant(n: Node) -> bool {
+    n.supply == 0 && n.demand == 0 && n.left == usize::MAX && n.right == usize::MAX
+}
+
+
+spec fn loaded(x: Seq<Record>, p: Seq<Node>, i: int) -> bool
+    requires 0 <= i && i <= x.len() && i <= p.len()
+    decreases i
+{
+    if i == 0 { true } else {
+        decoded(x[i - 1], p[i - 1]) && loaded(x, p, i - 1)
+    }
+}
+
+pub spec fn erased(p: Seq<Node>, i: int) -> bool
+    requires 0 <= i && i <= p.len()
+    decreases i
+{
+    if i == 0 { true } else { vacant(p[i - 1]) && erased(p, i - 1) }
+}
+
+
+/// The first output byte indicates success. The remaining bytes hold
+/// the clipped totals. All previously live allocations survive the call.
+pub fn run(x: &[Record], root: usize, depth: usize, fast: bool,
+           p: &mut [Node], top: &mut usize, r: &mut [usize], s: &mut [usize]) -> [u8; 3]
+    requires top <= p.len()
+    requires s.len() == r.len()
+    requires forall |j in 0..s.len()| r[j] == 0 && s[j] == 0
+    ensures top == old(top)
+    ensures forall |j in 0..s.len()| r[j] == 0 && s[j] == 0
+    ensures forall |j in 0..top| p[j] == old(p)[j]
+    ensures result[0] == (if depth <= s.len() && x.len() <= p.len() - top { 1 } else { 0 })
+    ensures result[0] == 0 ==> result[1] == 0 && result[2] == 0
+    ensures result[0] == 0 ==> forall |j in 0..p.len()| p[j] == old(p)[j]
+    ensures result[0] == 1 ==> forall |j in top + x.len()..p.len()| p[j] == old(p)[j]
+    ensures result[0] == 1 ==> result[1] == score(x, root as int, depth as int, true)
+    ensures result[0] == 1 ==> result[2] == score(x, root as int, depth as int, false);
+
+/// Reserve slots [old(top), top) in a bounded region. Never wrap the cursor.
+pub fn reserve(top: &mut usize, limit: usize, count: usize) -> bool
+    requires top <= limit
+    ensures result == (count <= limit - old(top))
+    ensures result ==> top == old(top) + count && top <= limit
+    ensures !result ==> top == old(top);
+
+/// Return storage to the saved high-water mark after all its loans end.
+pub fn release(top: &mut usize, mark: usize)
+    requires mark <= top
+    ensures top == mark;
+
+/// Score a freshly allocated region and erase every slot before returning.
+pub fn evaluate(x: &[Record], p: &mut [Node], root: usize, depth: usize,
+                r: &mut [usize], s: &mut [usize], fast: bool) -> [u8; 2]
+    requires x.len() == p.len()
+    requires depth <= s.len() && s.len() == r.len()
+    requires forall |j in 0..s.len()| r[j] == 0 && s[j] == 0
+    ensures forall |j in 0..s.len()| r[j] == 0 && s[j] == 0
+    ensures result[0] == score(x, root as int, depth as int, true)
+    ensures result[1] == score(x, root as int, depth as int, false)
+    ensures erased(p, p.len());
+
+example reserve(0 => 3, 3, 3) admits true;
+example reserve(1 => 1, 3, 3) forbids true;
+example reserve(usize::MAX => usize::MAX, usize::MAX, 1) admits false;
+example reserve(usize::MAX => usize::MAX, usize::MAX, 0) admits true;
+
+example evaluate([], [] => [], 0, 0, [] => [], [] => [], false) admits [0, 0];
+example evaluate([], [] => [], 1, 0, [] => [], [] => [], true) forbids [1, 0];
+example run([], 0, 0, true, [] => [], 0 => 0, [] => [], [] => []) admits [1, 0, 0];
+example run([], 0, 0, false, [] => [], 0 => 0, [] => [], [] => []) forbids [0, 0, 0];
+
+example release(5 => 2, 2);
+example release(5 => 5, 2) forbids ();
+
+// A one-channel saturation cannot suppress a second visit to the root.
+example evaluate([Record { supply: 255, demand: 11, left: 0, right: 1 }],
+                 [Node { supply: 44, demand: 55, left: 0, right: 0 }] =>
+                 [Node { supply: 0, demand: 0, left: usize::MAX, right: usize::MAX }],
+                 0, 2, [0, 0] => [0, 0], [0, 0] => [0, 0], true) admits [255, 22];
+
+// Preserve a previously live allocation and reject capacity overflow.
+example run([Record { supply: 8, demand: 13, left: 1, right: 1 }], 0, 1, false,
+            [Node { supply: 7, demand: 9, left: 1, right: 1 }] =>
+            [Node { supply: 7, demand: 9, left: 1, right: 1 }],
+            1 => 1, [0] => [0], [0] => [0]) admits [0, 0, 0];
+example run([Record { supply: 8, demand: 13, left: 1, right: 1 }], 0, 1, true,
+            [Node { supply: 7, demand: 9, left: 1, right: 1 }] =>
+            [Node { supply: 7, demand: 9, left: 1, right: 1 }],
+            0 => 0, [] => [], [] => []) admits [0, 0, 0];
+
+// Two paths to the same leaf. Indices are relative to the reserved slice.
+example run([Record { supply: 8, demand: 13, left: 1, right: 1 },
+             Record { supply: 125, demand: 4, left: 2, right: 2 }], 0, 2, true,
+            [Node { supply: 7, demand: 9, left: 1, right: 1 },
+             Node { supply: 1, demand: 1, left: 0, right: 0 },
+             Node { supply: 2, demand: 2, left: 0, right: 0 }] =>
+            [Node { supply: 7, demand: 9, left: 1, right: 1 },
+             Node { supply: 0, demand: 0, left: usize::MAX, right: usize::MAX },
+             Node { supply: 0, demand: 0, left: usize::MAX, right: usize::MAX }],
+            1 => 1, [0, 0] => [0, 0], [0, 0] => [0, 0]) admits [1, 255, 21];

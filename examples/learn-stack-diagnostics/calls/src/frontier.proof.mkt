@@ -1,0 +1,118 @@
+lemma at(a: Seq<Entry>, e: Seq<Hop>, j: int)
+    requires 0 <= j && j < e.len()
+    requires forall |i in 0..e.len()| bound(a, e[i])
+    ensures bound(a, e[j])
+{}
+lemma follow(e: Seq<Hop>, ids: Seq<usize>, h: Seq<usize>, sp: Seq<int>, n: int, j: int)
+    requires 0 <= j && j < n && n < ids.len() && n < sp.len() && n <= h.len()
+    requires forall |i in 0..n| h[i] < e.len()
+    requires forall |i in 0..n| e[h[i]].src == ids[i] && e[h[i]].dst == ids[i + 1]
+    requires forall |i in 0..n| sp[i + 1] == sp[i] + e[h[i]].keep
+    ensures h[j] < e.len()
+    ensures e[h[j]].src == ids[j] && e[h[j]].dst == ids[j + 1]
+    ensures sp[j + 1] == sp[j] + e[h[j]].keep
+{}
+
+// Enclosing inequalities suffice for any active prefix.
+pub lemma prefix(a: Seq<Entry>, e: Seq<Hop>, ids: Seq<usize>, h: Seq<usize>, sp: Seq<int>, n: int)
+    requires 0 <= n && n < ids.len() && n < sp.len() && n <= h.len()
+    requires forall |i in 0..e.len()| bound(a, e[i])
+    requires forall |i in 0..n + 1| ids[i] < a.len()
+    requires sp[0] >= 0 && sp[0] <= a[ids[0]].live
+    requires forall |i in 0..n| h[i] < e.len()
+    requires forall |i in 0..n| e[h[i]].src == ids[i] && e[h[i]].dst == ids[i + 1]
+    requires forall |i in 0..n| sp[i + 1] == sp[i] + e[h[i]].keep
+    ensures 0 <= sp[n] && sp[n] <= a[ids[n]].live
+    decreases n
+{
+    if n > 0 {
+        prefix(a, e, ids, h, sp, n - 1);
+        let i = n - 1;
+        follow(e, ids, h, sp, n, i);
+        at(a, e, h[i] as int);
+        let link = e[h[i]];
+        assert bound(a, link);
+        assert 0 <= link.keep;
+        assert a[ids[i]].live as int + link.keep <= a[ids[n]].live;
+        assert sp[n] == sp[i] + link.keep;
+        assert 0 <= sp[n] && sp[n] <= a[ids[n]].live;
+    }
+}
+
+// Following the attaining edge towards an earlier body proves
+// minimality against every other solution of the inequalities.
+pub lemma least(a: Seq<Entry>, e: Seq<Hop>, roots: int, b: Seq<Entry>, i: int)
+    requires 0 < roots && roots <= a.len() && b.len() == a.len()
+    requires 0 <= i && i < a.len()
+    requires forall |j in 0..a.len()| source(a, e, roots, j as int)
+    requires forall |j in 0..roots| a[j].live <= b[j].live
+    requires forall |j in 0..e.len()| bound(b, e[j])
+    ensures a[i].live <= b[i].live
+    decreases i
+{
+    assert source(a, e, roots, i);
+    if i < roots {
+        assert a[i].live <= b[i].live;
+    } else {
+        let j = a[i].via as int;
+        assert j < e.len();
+        let k = e[j].src as int;
+        assert 0 <= k && k < i;
+        least(a, e, roots, b, k);
+        at(b, e, j);
+        let link = e[j];
+        assert link.dst == i && link.src == k;
+        assert a[i].live == a[k].live as int + link.keep;
+        assert b[k].live as int + link.keep <= b[i].live;
+        assert a[i].live <= b[i].live;
+    }
+}
+// The exact residual is necessary and sufficient for any provider
+// peak in the abstract graph. A different enclosing assignment cannot
+// make a rejected peak fit merely by redistributing charges.
+pub lemma residual(port: Port, start: int, ceiling: int, room: int, extra: int)
+    requires 0 <= start && 0 <= ceiling && 0 <= extra
+    requires start + port.depth + ceiling == room
+    ensures fits(port, start, extra, room) == (extra <= ceiling)
+{}
+pub lemma optimal(
+    a: Seq<Entry>,
+    e: Seq<Hop>,
+    roots: int,
+    b: Seq<Entry>,
+    port: Port,
+    extra: int,
+    room: int,
+)
+    requires 0 < roots && roots <= a.len() && b.len() == a.len()
+    requires port.owner < a.len()
+    requires forall |j in 0..a.len()| source(a, e, roots, j as int)
+    requires forall |j in 0..roots| a[j].live <= b[j].live
+    requires forall |j in 0..e.len()| bound(b, e[j])
+    requires fits(port, b[port.owner].live as int, extra, room)
+    ensures fits(port, a[port.owner].live as int, extra, room)
+{
+    least(a, e, roots, b, port.owner as int);
+}
+// Any prefix inside an admitted body fits even at the largest
+// feasible input charge. Use with prefix and span::prefix.
+pub lemma body(a: Entry, local: Limit, x: Step, depth: int, incoming: int, room: int)
+    requires 0 <= incoming && incoming <= a.live && within(a, local, room)
+    requires span::point(x, depth, local)
+    ensures 0 <= incoming + depth && incoming + depth <= room
+    ensures 0 <= incoming + depth + span::delta(x) && incoming + depth + span::delta(x) <= room
+    ensures incoming + x.bytes <= room
+{}
+// Compose a certified provider with the current body. All finite
+// prefixes are included, even if the provider never returns.
+pub lemma inside(port: Port, a: Entry, incoming: int, room: int, t: Limit, x: Step, depth: int)
+    requires valid(port) && 0 <= incoming && incoming <= a.live
+    requires fits(port, a.live as int, t.peak as int, room)
+    requires t.held == usize::MAX && span::point(x, depth, t)
+    requires may_return(port) || x.kind != 6
+    ensures incoming + port.depth + depth <= room
+    ensures incoming + port.depth + depth + span::delta(x) <= room
+    ensures incoming + port.depth + x.bytes <= room
+    ensures !span::external(x)
+    ensures x.kind == 6 ==> depth == 0 && (port.kind == 3 || port.depth == 0)
+{}

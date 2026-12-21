@@ -1,0 +1,136 @@
+use bridge::Gap;
+use bridge::Reading;
+use bridge::Pair;
+
+// All trusted and supporting ticks are even. A held-out odd sample
+// checks interpolation. Wrong signs are removed by the first reading.
+fn solve(slot: usize, obs: &[Reading], fast: bool) -> u64 {
+    if slot < 2 || slot >= 16 {
+        return 0;
+    }
+    let mut bank = [3i64, 4, 1, 2, -1, -2, -3, -4, -5, -6, -7, -8, -9, -10, -11, -13];
+    bank[slot] = 0;
+    let h = Gap { tick: 2, first: 2, last: 2 };
+    let mut p = [Pair { root: 0, plus: false, minus: false }; 16];
+    let ok = bridge::learn(&bank, h, &obs, 0, fast, &mut p);
+    if !ok {
+        return 0;
+    }
+    let a = bridge::identify(&p);
+    if a.count != 1 || a.negative || a.index != slot || p[slot].root != 2 || !p[slot].plus {
+        return 0;
+    }
+    let t = match bridge::project(bank[slot], h, p[slot].root, 5) {
+        Some(x) => x,
+        None => {
+            return 0;
+        },
+    };
+    if t != 2 {
+        return 0;
+    }
+    let mut i = 0usize;
+    let mut digest = 17u64;
+    while i < 16
+        invariant i <= 16
+        decreases 16 - i
+    {
+        let tag = if p[i].plus { 1u64 } else { 0u64 };
+        let sign = if p[i].minus { 2u64 } else { 0u64 };
+        digest = digest *% 37u64 +% (p[i].root as% u64) *% 4u64 +% tag +% sign;
+        i = i + 1;
+    }
+    digest
+}
+
+fn smoke(fast: bool) -> bool {
+    let obs = [Reading { tick: 6, lo: 2, hi: 2 }];
+    solve(7, &obs, fast) != 0 && solve(1, &obs, fast) == 0
+}
+example smoke(false) admits true;
+example smoke(true) admits true;
+example solve(2, [Reading { tick: 6, lo: 0, hi: 0 }], true) admits 0;
+
+fn batch(obs: &[Reading], calls: usize, fast: bool, digest: &mut u64) -> i64
+    uses time
+{
+    let mut i = 0usize;
+    let mut sum = 1u64;
+    let start = os_steady_ms();
+    while i < calls
+        invariant i <= calls
+        decreases calls - i
+    {
+        let h = solve(2 + i % 14, &obs, fast);
+        if h == 0 {
+            return -1;
+        }
+        sum = sum *% 97u64 +% h;
+        i = i + 1;
+    }
+    let end = os_steady_ms();
+    digest = sum;
+    if start < 0 || end <= start {
+        return -1;
+    }
+    end - start
+}
+
+fn times(mode: usize, calls: usize) -> bool
+    uses io, time
+{
+    let mut obs = [Reading { tick: 6, lo: 2, hi: 2 }; 32];
+    let mut j = 1usize;
+    while j < 32
+        invariant 1 <= j && j <= 32
+        decreases 32 - j
+    {
+        obs[j].tick = if mode == 2 { 70 - 2 * j } else { 6 + 2 * j };
+        j = j + 1;
+    }
+    let n = if mode == 0 { 2usize } else { 32usize };
+    let mut i = 0usize;
+    while i < 12
+        invariant i <= 12
+        decreases 12 - i
+    {
+        let fast = i % 2 == 1;
+        let mut a = 0u64;
+        let mut b = 0u64;
+        let x = batch(&obs[0..n], calls, fast, &mut a);
+        let y = batch(&obs[0..n], calls, !fast, &mut b);
+        if x <= 0 || y <= 0 || a != b {
+            return false;
+        }
+        print_uint(mode as u64);
+        print_str(" ");
+        print_uint(calls as u64);
+        print_str(" ");
+        print_uint(i as u64);
+        print_str(" ");
+        print_int(if fast { y } else { x });
+        print_str(" ");
+        print_int(if fast { x } else { y });
+        print_str(" ");
+        print_uint(a);
+        println();
+        i = i + 1;
+    }
+    true
+}
+fn main() -> u8
+    uses io, time
+{
+    print_str("mode calls pair reference_ms optimized_ms checksum");
+    println();
+    if !times(0, 32768) {
+        return 1;
+    }
+    if !times(1, 4096) {
+        return 2;
+    }
+    if !times(2, 4096) {
+        return 3;
+    }
+    0
+}

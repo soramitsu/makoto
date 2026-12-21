@@ -1,0 +1,62 @@
+// A key is a tuple of complete u64 values. A formula maps directly
+// to one u32. There are no positions, numeric bases or partial writes.
+#[derive(Copy)]
+struct Formula {
+    op: u8,
+    left: usize,
+    right: usize,
+    literal: u32,
+}
+
+fn constant_word(y: u32) -> Formula {
+    Formula { op: 0, left: 0, right: 0, literal: y }
+}
+
+struct Partition {
+    ready: bool,
+    width: usize,
+    groups: usize,
+    keys: [usize; TRAIN_ROWS],
+    values: [u64; TRAIN_ROWS],
+    rules: [Formula; TRAIN_ROWS],
+}
+
+fn empty_model() -> Partition {
+    Partition { ready: false, width: 0, groups: 0, keys: [0; TRAIN_ROWS],
+                values: [0; TRAIN_ROWS], rules: [constant_word(0); TRAIN_ROWS] }
+}
+
+fn combine(op: u8, x: u32, y: u32) -> u32 {
+    if op == 2 { return x +% y; }
+    if op == 3 { return x ^ y; }
+    if op == 4 { return x | y; }
+    if op == 5 { return x & y; }
+    if op == 6 { return x & (!y); }
+    y & (!x)
+}
+
+fn predict(model: &Partition, row: &[u64; FIELDS]) -> Option<u32> {
+    let width = model.width;
+    let groups = model.groups;
+    if !model.ready || width > TRAIN_ROWS || groups == 0 || groups > TRAIN_ROWS ||
+       width *% groups > TRAIN_ROWS { return None; }
+    for g in 0usize..groups {
+        let mut same = true;
+        for j in 0usize..width {
+            let col = model.keys[j];
+            let k = g *% width +% j;
+            if col >= FIELDS || k >= TRAIN_ROWS { return None; }
+            if row[col] != model.values[k] { same = false; break; }
+        }
+        if same {
+            let rule = model.rules[g];
+            if rule.op == 0 { return Some(rule.literal); }
+            if rule.left >= FIELDS { return None; }
+            let x = row[rule.left] as% u32;
+            if rule.op == 1 { return Some(x); }
+            if rule.op > 7 || rule.right >= FIELDS { return None; }
+            return Some(combine(rule.op, x, row[rule.right] as% u32));
+        }
+    }
+    None
+}

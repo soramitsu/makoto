@@ -1,0 +1,552 @@
+// Linear equations in the wrapping arithmetic of the return type.
+// Extend the elimination basis only with a reversible pivot. Five
+// Newton iterations from one suffice for a unit in a 32-bit word.
+// Always verify the product, including for a noninvertible input.
+fn inverse(a: u32) -> u32 {
+    let mut x = 1u32;
+    for j in 0usize..5 { x = x *% (2u32 -% a *% x); }
+    if a *% x == 1 { x } else { 0u32 }
+}
+
+struct System {
+    rows: [Vector; TERMS],
+    pivot: [usize; TERMS],
+    rank: usize,
+}
+
+fn insert(sys: &mut System, v: &mut Vector, n: usize) -> bool {
+    let r = sys.rank;
+    if n > TERMS || r >= n || r >= TERMS { return false; }
+    for i in 0usize..r {
+        let p = sys.pivot[i];
+        if p >= TERMS { return false; }
+        let c = v.x[p];
+        if c != 0 {
+            for j in 0usize..n { v.x[j] = v.x[j] -% c *% sys.rows[i].x[j]; }
+            v.y = v.y -% c *% sys.rows[i].y;
+        }
+    }
+    let mut nonzero = false;
+    for i in 0usize..n {
+        if v.x[i] != 0 {
+            nonzero = true;
+            let c = inverse(v.x[i]);
+            if c != 0 {
+                for j in 0usize..n { sys.rows[r].x[j] = c *% v.x[j]; }
+                sys.rows[r].y = c *% v.y;
+                sys.pivot[r] = i;
+                sys.rank = r +% 1;
+                return true;
+            }
+        }
+    }
+    // A nonzero row with no unit is checked against the final solution.
+    nonzero || v.y == 0
+}
+
+fn substitute(model: &mut Equation, sys: &System) -> bool {
+    let n = model.terms;
+    if n > TERMS || sys.rank != n { return false; }
+    for j in 0usize..n { model.weights[j] = 0; }
+    for k in 0usize..n {
+        let i = n -% k -% 1;
+        if i >= TERMS { return false; }
+        let p = sys.pivot[i];
+        if p >= n || p >= TERMS { return false; }
+        let known = evaluate(&model, &sys.rows[i]);
+        model.weights[p] = sys.rows[i].y -% known;
+    }
+    true
+}
+
+struct Source {
+    n: usize,
+    used: usize,
+    cols: [usize; SOURCES],
+    maxima: [u64; SOURCES],
+    raw: [[u64; TRAIN_ROWS]; SOURCES],
+}
+
+#[derive(Copy)]
+struct Domain {
+    first: [u16; 256],
+    repeated: bool,
+    possible: bool,
+}
+
+// In a crowded schema, a byte also gets a chance as a complete
+// predictor. Equal scalar values must imply equal whole labels.
+fn observe(d: &mut Domain, x: u64, labels: &[u32; TRAIN_ROWS], i: usize) {
+    if !d.possible || i >= TRAIN_ROWS { return; }
+    if x > 255 { d.possible = false; return; }
+    let key = x as% usize;
+    if key >= 256 { return; }
+    let code = d.first[key];
+    if code == 0 { d.first[key] = (i +% 1) as% u16; return; }
+    let j = (code as usize) -% 1;
+    if j >= TRAIN_ROWS || labels[i] != labels[j] { d.possible = false; }
+    d.repeated = true;
+}
+
+fn collect(src: &mut Source, layout: u8, labels: &[u32; TRAIN_ROWS], extend: bool) -> bool {
+    let n = src.n;
+    if n == 0 || n > TRAIN_ROWS { return false; }
+    let mut maxima = [0u64; FIELDS];
+    let mut minima = [0xffffffffffffffffu64; FIELDS];
+    let empty = Domain { first: [0; 256], repeated: false, possible: true };
+    let mut domains = [empty; FIELDS];
+    for i in 0usize..n {
+        let row = training_row(i, layout);
+        for j in 0usize..FIELDS {
+            if row[j] > maxima[j] { maxima[j] = row[j]; }
+            if row[j] < minima[j] { minima[j] = row[j]; }
+            if extend && FIELDS > SOURCES && domains[j].possible {
+                observe(&mut domains[j], row[j], &labels, i);
+            }
+        }
+    }
+    let mut used = 0usize;
+    for j in 0usize..FIELDS {
+        let determined = domains[j].possible && domains[j].repeated;
+        if maxima[j] != minima[j] &&
+           (FIELDS <= SOURCES || maxima[j] < 4 || maxima[j] -% minima[j] > 255 || determined) {
+            if used >= SOURCES { return false; }
+            src.cols[used] = j;
+            src.maxima[used] = maxima[j];
+            used = used +% 1;
+        }
+    }
+    if used > SOURCES { return false; }
+    for i in 0usize..n {
+        let row = training_row(i, layout);
+        for k in 0usize..used {
+            let col = src.cols[k];
+            if col >= FIELDS { return false; }
+            src.raw[k][i] = row[col];
+        }
+    }
+    src.used = used;
+    true
+}
+
+#[derive(Copy)]
+struct Channel {
+    axis: Axis,
+    slot: usize,
+    code: [u8; TRAIN_ROWS],
+}
+
+struct Bank {
+    base: usize,
+    used: usize,
+    items: [Channel; CHANNELS],
+}
+
+fn fill(ch: &mut Channel, src: &Source, s: usize, scale: u64, base: u64) -> bool {
+    let n = src.n;
+    if s >= SOURCES || n > TRAIN_ROWS || scale == 0 || base < 3 { return false; }
+    for i in 0usize..n { ch.code[i] = ((src.raw[s][i] / scale) % base) as% u8; }
+    true
+}
+
+fn expand(bank: &mut Bank, src: &Source, base: usize, rotate: bool) -> bool {
+    let used = src.used;
+    if used > SOURCES || base < 3 || base > 255 { return false; }
+    let b = base as u64;
+    let mut count = 0usize;
+    // Contexts first, then numerical channels, in input order.
+    for pass in 0usize..2 {
+        for i in 0usize..used {
+            let mut v = src.maxima[i];
+            let mut a = Axis { col: src.cols[i], phase: 0, length: 0, levels: base };
+            let mut phases = 1usize;
+            if v < b {
+                if pass != 0 { continue; }
+                a.levels = (v as% usize) +% 1;
+            } else {
+                if pass == 0 { continue; }
+                for j in 0usize..PLACES {
+                    if v == 0 { break; }
+                    a.length = j +% 1;
+                    v = v / b;
+                }
+                if rotate { phases = a.length; }
+            }
+            let mut scale = 1u64;
+            for j in 0usize..phases {
+                if count >= CHANNELS { return false; }
+                a.phase = j;
+                bank.items[count].axis = a;
+                bank.items[count].slot = i;
+                let ok = fill(&mut bank.items[count], &src, i, scale, b);
+                if !ok { return false; }
+                scale = scale *% b;
+                count = count +% 1;
+            }
+        }
+    }
+    bank.base = base;
+    bank.used = count;
+    true
+}
+
+struct Panel {
+    n: usize,
+    index: [usize; TRAIN_ROWS],
+    residue: [u32; TRAIN_ROWS],
+}
+
+struct Report {
+    columns: usize,
+    tried: usize,
+    solves: usize,
+    omit: usize,
+    limited: usize,
+    draws: usize,
+}
+
+struct Choice {
+    width: usize,
+    ids: [usize; SOURCES],
+    size: [usize; SOURCES],
+    length: [usize; SOURCES],
+}
+
+// A hard consistency constraint on the joint key at its starting
+// phases. No marginal scores. The remainder is never predicted or
+// stored. Every accepted proposal still has to solve the full words.
+fn compatible(bank: &Bank, choice: &Choice, panel: &Panel) -> bool {
+    let mut first = [256u32; CELLS];
+    let n = panel.n;
+    let width = choice.width;
+    if n > TRAIN_ROWS || width > SOURCES { return false; }
+    for j in 0usize..n {
+        let i = panel.index[j];
+        if i >= TRAIN_ROWS { return false; }
+        let mut key = 0usize;
+        for a in 0usize..width {
+            let k = choice.ids[a];
+            if k >= CHANNELS { return false; }
+            key = key *% bank.items[k].axis.levels +% symbol(&bank.items[k], i);
+        }
+        if key >= CELLS { return false; }
+        if first[key] == 256 { first[key] = panel.residue[j]; }
+        else if first[key] != panel.residue[j] { return false; }
+    }
+    true
+}
+
+fn build_row(v: &mut Vector, src: &Source, model: &Equation,
+             slots: &[usize; SOURCES], i: usize) -> bool {
+    let width = model.width;
+    if width > SOURCES || i >= TRAIN_ROWS { return false; }
+    let mut values = [0u64; SOURCES];
+    for j in 0usize..width {
+        let k = slots[j];
+        if k >= SOURCES { return false; }
+        values[j] = at_index(&src.raw[k], i);
+    }
+    design(&mut v, &model, &values)
+}
+
+fn solve(model: &mut Equation, sys: &mut System, src: &Source,
+         labels: &[u32; TRAIN_ROWS], slots: &[usize; SOURCES], panel: &Panel, sampled: bool) -> bool {
+    let n = panel.n;
+    let terms = model.terms;
+    if n > TRAIN_ROWS || terms > TERMS || terms == 0 || terms >= n { return false; }
+    let mut v = Vector { x: [0; TERMS], y: 0 };
+    sys.rank = 0;
+    let limit = if sampled { terms } else { n };
+    if limit > TRAIN_ROWS { return false; }
+    for j in 0usize..limit {
+        let i = panel.index[j];
+        if i >= TRAIN_ROWS { return false; }
+        let ok = build_row(&mut v, &src, &model, &slots, i);
+        if !ok { return false; }
+        v.y = labels[i];
+        let added = insert(&mut sys, &mut v, terms);
+        if !added { return false; }
+        if sys.rank == terms { break; }
+    }
+    let unique = substitute(&mut model, &sys);
+    if !unique { return false; }
+    // Verify all rows, including any bypassed during elimination.
+    for j in 0usize..n {
+        let i = panel.index[j];
+        if i >= TRAIN_ROWS { return false; }
+        let ok = build_row(&mut v, &src, &model, &slots, i);
+        if !ok || evaluate(&model, &v) != labels[i] { return false; }
+    }
+    true
+}
+
+fn attempt(model: &mut Equation, report: &mut Report, sys: &mut System, src: &Source,
+           labels: &[u32; TRAIN_ROWS], bank: &Bank, choice: &Choice, panel: &Panel) -> bool {
+    let width = choice.width;
+    if width > SOURCES { return false; }
+    report.tried = report.tried +% 1;
+    if !compatible(&bank, &choice, &panel) { return false; }
+    let mut slots = [0usize; SOURCES];
+    model.width = width;
+    model.base = bank.base;
+    model.length = 0;
+    let mut contexts = 1usize;
+    let mut dimension = 1usize;
+    for a in 0usize..width {
+        let k = choice.ids[a];
+        if k >= CHANNELS { return false; }
+        let axis = bank.items[k].axis;
+        model.axes[a] = axis;
+        slots[a] = bank.items[k].slot;
+        if axis.length == 0 { contexts = contexts *% axis.levels; }
+        else { dimension = dimension *% axis.levels; model.length = axis.length; }
+    }
+    // Try equal coefficients across input places and then a free
+    // coefficient for each place. Both solve one whole-word system.
+    for pass in 0usize..2 {
+        if pass == 1 && (model.length <= 1 || report.omit == 3) { break; }
+        model.period = if pass == 0 { 1usize } else { model.length };
+        model.stride = 1 +% model.period *% (dimension -% 1);
+        model.terms = contexts *% model.stride;
+        if model.terms > TERMS || model.terms >= panel.n { continue; }
+        report.solves = report.solves +% 1;
+        let ok = solve(&mut model, &mut sys, &src, &labels, &slots, &panel, report.omit == 3);
+        if ok { return true; }
+    }
+    false
+}
+
+// Ordered subset traversal with one phase per field. At any depth,
+// extensions use later columns. Partial tuples need no predictive power.
+fn search(model: &mut Equation, report: &mut Report, sys: &mut System,
+          src: &Source, labels: &[u32; TRAIN_ROWS], bank: &Bank,
+          panel: &Panel, rotate: bool, sample: bool) -> bool {
+    let used = bank.used;
+    if used == 0 || used > CHANNELS || SOURCES == 0 { return false; }
+    let mut c = Choice { width: 0, ids: [0; SOURCES], size: [1; SOURCES],
+                         length: [0; SOURCES] };
+    let mut depth = 0usize;
+    let mut next = 0usize;
+    let mut shifted = [false; SOURCES];
+    for step in 0usize..WORK {
+        if depth >= SOURCES { return false; }
+        if next >= used {
+            if depth == 0 { return false; }
+            depth = depth -% 1;
+            if depth >= SOURCES { return false; }
+            next = c.ids[depth] +% 1;
+            continue;
+        }
+        let k = next;
+        if k >= CHANNELS { return false; }
+        next = next +% 1;
+        let axis = bank.items[k].axis;
+        let product = c.size[depth] *% axis.levels;
+        if product > CELLS {
+            if axis.length > 0 { next = used; }
+            continue;
+        }
+        let mut length = c.length[depth];
+        if axis.length > 0 {
+            if length > 0 && length != axis.length { continue; }
+            length = axis.length;
+        }
+        if depth > 0 {
+            let prev = depth -% 1;
+            if prev >= SOURCES { return false; }
+            let last = c.ids[prev];
+            if last >= CHANNELS { return false; }
+            if bank.items[last].axis.col == axis.col { continue; }
+        }
+        c.ids[depth] = k;
+        c.width = depth +% 1;
+        let moved = shifted[depth] || axis.phase > 0;
+        if sample {
+            let ok = resample(&mut model, &mut report, &mut sys, &src, &labels, &bank, &c, &panel, product);
+            if ok { return true; }
+        } else if moved == rotate {
+            let ok = attempt(&mut model, &mut report, &mut sys, &src, &labels, &bank, &c, &panel);
+            if ok { return true; }
+        }
+        if c.width < SOURCES && product *% 2 <= CELLS {
+            depth = c.width;
+            if depth >= SOURCES { return false; }
+            c.size[depth] = product;
+            c.length[depth] = length;
+            shifted[depth] = moved;
+        }
+    }
+    report.limited = report.limited +% 1;
+    false
+}
+
+fn fit_options(model: &mut Equation, labels: &[u32; TRAIN_ROWS],
+               count: usize, layout: u8, extend: bool) -> Report {
+    model.ready = false;
+    let mut report = Report { columns: 0, tried: 0, solves: 0, omit: 0, limited: 0, draws: 0 };
+    if count < 2 || count > TRAIN_ROWS || count > 65535 || TERMS == 0 { return report; }
+    let mut src = Source { n: count, used: 0, cols: [0; SOURCES], maxima: [0; SOURCES],
+                           raw: [[0; TRAIN_ROWS]; SOURCES] };
+    let empty = Channel { axis: blank(), slot: 0, code: [0; TRAIN_ROWS] };
+    let mut bank = Bank { base: 0, used: 0, items: [empty; CHANNELS] };
+    let zero = Vector { x: [0; TERMS], y: 0 };
+    let mut sys = System { rows: [zero; TERMS], pivot: [0; TERMS], rank: 0 };
+    let mut panel = Panel { n: count, index: [0; TRAIN_ROWS], residue: [0; TRAIN_ROWS] };
+    let mut constant = true;
+    for i in 0usize..count {
+        if labels[i] != labels[0] { constant = false; }
+    }
+    if constant {
+        model.width = 0;
+        model.base = 3;
+        model.period = 1;
+        model.length = 0;
+        model.terms = 1;
+        model.stride = 1;
+        model.weights[0] = labels[0];
+        model.ready = true;
+        return report;
+    }
+    let collected = collect(&mut src, layout, &labels, extend);
+    if !collected { return report; }
+    report.columns = src.used;
+    // The baseline omitted alternating rows. The default retries on
+    // subsets sampled without looking at each row's index parity.
+    for omit in 0usize..3 {
+        if extend && omit > 1 { break; }
+        let sample = extend && omit == 1;
+        report.omit = omit;
+        if sample { report.omit = 3; }
+        let mut n = 0usize;
+        for i in 0usize..count {
+            if !extend && omit == 1 +% i % 2 { continue; }
+            if n >= TRAIN_ROWS { return report; }
+            panel.index[n] = i;
+            n = n +% 1;
+        }
+        if n < 2 || n > TRAIN_ROWS { break; }
+        panel.n = n;
+        for step in 0usize..4 {
+            let rotate = step >= 2;
+            if sample && rotate { break; }
+            let base = 4usize -% step % 2;
+            let expanded = expand(&mut bank, &src, base, rotate);
+            if !expanded { report.limited = report.limited +% 1; continue; }
+            for i in 0usize..n {
+                let id = panel.index[i];
+                if id >= TRAIN_ROWS { return report; }
+                panel.residue[i] = labels[id] % (base as% u32);
+            }
+            let solved = search(&mut model, &mut report, &mut sys, &src,
+                                &labels, &bank, &panel, rotate, sample);
+            if solved { model.ready = true; return report; }
+        }
+    }
+    report
+}
+
+fn fit_report(model: &mut Equation, labels: &[u32; TRAIN_ROWS],
+              count: usize, layout: u8) -> Report {
+    fit_options(&mut model, &labels, count, layout, true)
+}
+
+fn fit(model: &mut Equation, labels: &[u32; TRAIN_ROWS], count: usize, layout: u8) -> bool {
+    let _ = fit_report(&mut model, &labels, count, layout);
+    model.ready
+}
+
+fn symbol(ch: &Channel, i: usize) -> usize {
+    if i >= TRAIN_ROWS { return 256; }
+    ch.code[i] as usize
+}
+
+fn at_index(column: &[u64; TRAIN_ROWS], i: usize) -> u64 {
+    if i >= TRAIN_ROWS { return 0; }
+    column[i]
+}
+
+// A sampled system uses one randomly encountered representative of
+// each key, with further distinct examples reserved solely for checking.
+// No per-key frequency comparison and no ensemble of proposed models.
+const CHECKS: usize = 20;
+const DRAWS: usize = 8192;
+
+struct Shuffle {
+    order: [usize; TRAIN_ROWS],
+    key: [usize; TRAIN_ROWS],
+    state: u64,
+}
+
+// Partial Fisher-Yates shuffle. Even an aborted prefix preserves a
+// permutation, so the next attempt can start from the current order.
+fn draw(shuffle: &mut Shuffle, full: &Panel, sub: &mut Panel, cells: usize) -> bool {
+    let n = full.n;
+    if n > TRAIN_ROWS || cells > CELLS || cells +% CHECKS > n { return false; }
+    let mut used = 0usize;
+    let mut checks = 0usize;
+    let mut seen = [false; CELLS];
+    for i in 0usize..n {
+        shuffle.state = shuffle.state *% 6364136223846793005u64 +% 1442695040888963407u64;
+        let left = n -% i;
+        if left == 0 { return false; }
+        let pick = i +% ((shuffle.state / 4294967296) as% usize) % left;
+        if pick >= TRAIN_ROWS { return false; }
+        let row = shuffle.order[pick];
+        shuffle.order[pick] = shuffle.order[i];
+        shuffle.order[i] = row;
+        if row >= TRAIN_ROWS { return false; }
+        let key = shuffle.key[row];
+        if key >= CELLS || key >= TRAIN_ROWS { return false; }
+        let target = full.residue[row];
+        if !seen[key] {
+            seen[key] = true;
+            sub.index[key] = row;
+            sub.residue[key] = target;
+            used = used +% 1;
+        } else if checks < CHECKS {
+            if target != sub.residue[key] { return false; }
+            let at = cells +% checks;
+            if at >= TRAIN_ROWS { return false; }
+            sub.index[at] = row;
+            sub.residue[at] = target;
+            checks = checks +% 1;
+        }
+        if used == cells && checks == CHECKS { return true; }
+    }
+    false
+}
+
+fn resample(model: &mut Equation, report: &mut Report, sys: &mut System,
+            src: &Source, labels: &[u32; TRAIN_ROWS], bank: &Bank,
+            choice: &Choice, panel: &Panel, cells: usize) -> bool {
+    let n = panel.n;
+    let width = choice.width;
+    if n > TRAIN_ROWS || n < cells +% CHECKS || cells > CELLS || cells > TERMS ||
+       width > SOURCES { return false; }
+    let mut shuffle = Shuffle { order: [0; TRAIN_ROWS], key: [0; TRAIN_ROWS], state: 127 };
+    let mut found = [false; CELLS];
+    let mut unique = 0usize;
+    for i in 0usize..n {
+        let mut key = 0usize;
+        for j in 0usize..width {
+            let k = choice.ids[j];
+            if k >= CHANNELS { return false; }
+            key = key *% bank.items[k].axis.levels +% symbol(&bank.items[k], i);
+        }
+        if key >= cells || key >= CELLS { return false; }
+        if !found[key] { found[key] = true; unique = unique +% 1; }
+        shuffle.order[i] = i;
+        shuffle.key[i] = key;
+    }
+    if unique != cells { return false; }
+    let mut sub = Panel { n: cells +% CHECKS, index: [0; TRAIN_ROWS], residue: [0; TRAIN_ROWS] };
+    for pass in 0usize..DRAWS {
+        report.draws = report.draws +% 1;
+        let valid = draw(&mut shuffle, &panel, &mut sub, cells);
+        if valid {
+            let ok = attempt(&mut model, &mut report, &mut sys, &src, &labels, &bank, &choice, &sub);
+            if ok { return true; }
+        }
+    }
+    false
+}

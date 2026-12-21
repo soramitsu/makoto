@@ -1,0 +1,265 @@
+lemma doubled(x: int, twice: int, y: int, h: int)
+    requires twice == x + x && y == h + h
+    ensures x * y == twice * h
+{}
+lemma single(x: int, y: int, n: int)
+    requires y == n + 1
+    ensures x * y == x + x * n
+{}
+lemma orient(a: int, x: int, b: int)
+    requires b < 0 ==> x == -a
+    requires b >= 0 ==> x == a
+    ensures x * magnitude(b) == a * b
+{
+    if b < 0 {
+        assert magnitude(b) == -b;
+        assert x == -a;
+        signs(a, b, x, magnitude(b));
+        assert x * magnitude(b) == a * b;
+    } else {
+        assert magnitude(b) == b;
+        assert x == a;
+        assert x * magnitude(b) == a * b;
+    }
+}
+lemma nothing(x: int, y: int)
+    requires y == 0
+    ensures x * y == 0
+{}
+lemma signs(a: int, b: int, x: int, y: int)
+    requires x == -a && y == -b
+    ensures x * y == a * b
+{}
+
+lemma positive(w: int, n: int)
+    requires w >= 0 && n >= 0
+    ensures budget(w, n) >= 0
+    decreases n
+{
+    if n > 0 {
+        positive(w, n - 1);
+    }
+}
+
+lemma opened(code: Seq<Op>, roots: Seq<usize>, init: Seq<i128>, n: int, i: int, f: int)
+    requires n >= 0 && 0 <= i < code.len() && f > 0
+    requires valid(code[i], i, init.len()) && roots.len() == init.len()
+    ensures code[i].tag == 0 && n == 0 ==> expand(code, roots, init, n, i, f) == init[code[i].a]
+    ensures code[i].tag == 0 && n > 0
+        ==> expand(code, roots, init, n, i, f)
+            == expand(code, roots, init, n - 1, roots[code[i].a] as int, f - 1)
+    ensures code[i].tag == 1 ==> expand(code, roots, init, n, i, f) == code[i].literal
+    ensures code[i].tag >= 2
+        ==> expand(code, roots, init, n, i, f)
+            == apply(
+                code[i].tag as int,
+                expand(code, roots, init, n, code[i].a as int, f - 1),
+                expand(code, roots, init, n, code[i].b as int, f - 1),
+                expand(code, roots, init, n, code[i].c as int, f - 1),
+            )
+{}
+
+// Any two sufficient expansion depths give the same mathematical result.
+lemma stable(code: Seq<Op>, roots: Seq<usize>, init: Seq<i128>, n: int, i: int, f: int, g: int)
+    requires n >= 0 && 0 <= i < code.len() && f >= 0 && g >= 0
+    requires f > budget(code.len(), n) + i && g > budget(code.len(), n) + i
+    requires roots.len() == init.len()
+    requires forall |j in 0..roots.len()| roots[j] < code.len()
+    requires forall |j in 0..code.len()| valid(code[j], j, init.len())
+    ensures expand(code, roots, init, n, i, f) == expand(code, roots, init, n, i, g)
+    decreases f
+{
+    positive(code.len(), n);
+    let op = code[i];
+    assert valid(op, i, init.len());
+    opened(code, roots, init, n, i, f);
+    opened(code, roots, init, n, i, g);
+    if op.tag == 0 {
+        if n > 0 {
+            assert roots[op.a] < code.len();
+            assert budget(code.len(), n) == budget(code.len(), n - 1) + code.len();
+            stable(code, roots, init, n - 1, roots[op.a] as int, f - 1, g - 1);
+        }
+        assert expand(code, roots, init, n, i, f) == expand(code, roots, init, n, i, g);
+    } else if op.tag != 1 {
+        assert op.a < i && op.b < i && op.c < i;
+        stable(code, roots, init, n, op.a as int, f - 1, g - 1);
+        stable(code, roots, init, n, op.b as int, f - 1, g - 1);
+        stable(code, roots, init, n, op.c as int, f - 1, g - 1);
+        assert op.tag >= 2;
+        let a = expand(code, roots, init, n, op.a as int, f - 1);
+        let b = expand(code, roots, init, n, op.b as int, f - 1);
+        let c = expand(code, roots, init, n, op.c as int, f - 1);
+        assert expand(code, roots, init, n, i, f) == apply(op.tag as int, a, b, c);
+        assert expand(code, roots, init, n, i, g) == apply(op.tag as int, a, b, c);
+        assert expand(code, roots, init, n, i, f) == expand(code, roots, init, n, i, g);
+    }
+}
+
+lemma read(code: Seq<Op>, roots: Seq<usize>, init: Seq<i128>, n: int, i: int, f: int)
+    requires n >= 0 && 0 <= i < code.len() && f >= 0 && f > budget(code.len(), n) + i
+    requires roots.len() == init.len()
+    requires forall |j in 0..roots.len()| roots[j] < code.len()
+    requires forall |j in 0..code.len()| valid(code[j], j, init.len())
+    ensures expand(code, roots, init, n, i, f) == node(code, roots, init, n, i)
+{
+    positive(code.len(), n);
+    stable(code, roots, init, n, i, f, budget(code.len(), n) + i + 1);
+}
+
+lemma unpack(code: Seq<Op>, roots: Seq<usize>, init: Seq<i128>, n: int, i: int)
+    requires n >= 0 && 0 <= i < code.len()
+    requires roots.len() == init.len()
+    requires forall |j in 0..roots.len()| roots[j] < code.len()
+    requires forall |j in 0..code.len()| valid(code[j], j, init.len())
+    ensures code[i].tag == 0
+        ==> node(code, roots, init, n, i) == state_at(code, roots, init, n, code[i].a as int)
+    ensures code[i].tag == 1 ==> node(code, roots, init, n, i) == code[i].literal
+    ensures code[i].tag >= 2
+        ==> node(code, roots, init, n, i)
+            == apply(
+                code[i].tag as int,
+                node(code, roots, init, n, code[i].a as int),
+                node(code, roots, init, n, code[i].b as int),
+                node(code, roots, init, n, code[i].c as int),
+            )
+{
+    positive(code.len(), n);
+    let f = budget(code.len(), n) + i;
+    let op = code[i];
+    assert valid(op, i, init.len());
+    opened(code, roots, init, n, i, f + 1);
+    assert node(code, roots, init, n, i) == expand(code, roots, init, n, i, f + 1);
+    if op.tag == 0 {
+        if n > 0 {
+            assert roots[op.a] < code.len();
+            assert budget(code.len(), n) == budget(code.len(), n - 1) + code.len();
+            read(code, roots, init, n - 1, roots[op.a] as int, f);
+        }
+    } else if op.tag != 1 {
+        assert op.a < i && op.b < i && op.c < i;
+        read(code, roots, init, n, op.a as int, f);
+        read(code, roots, init, n, op.b as int, f);
+        read(code, roots, init, n, op.c as int, f);
+    }
+}
+
+lemma old_cell(code: Seq<Op>, roots: Seq<usize>, init: Seq<i128>, n: int, state: Seq<i128>, i: int)
+    requires 0 <= i < state.len()
+    requires forall |j in 0..state.len()| state[j] == state_at(code, roots, init, n, j)
+    ensures state[i] == state_at(code, roots, init, n, i)
+{}
+
+lemma prior(
+    code: Seq<Op>,
+    roots: Seq<usize>,
+    init: Seq<i128>,
+    n: int,
+    work: Seq<i128>,
+    i: int,
+    k: int,
+)
+    requires 0 <= k < i <= work.len()
+    requires forall |j in 0..i| work[j] == node(code, roots, init, n, j)
+    ensures work[k] == node(code, roots, init, n, k)
+{}
+
+lemma exchange(tag: int, x: int, y: int, z: int, t: int)
+    requires tag == 2 || tag == 4 || tag == 6
+    ensures apply(tag, x, y, z) == apply(tag, y, x, t)
+{
+    if tag == 4 {
+        assert x * y == y * x;
+    }
+}
+
+// A learned output may pick a different occurrence of an addition,
+// multiplication or equality with its two arguments exchanged.
+lemma swapped(code: Seq<Op>, roots: Seq<usize>, init: Seq<i128>, n: int, p: int, q: int)
+    requires n >= 0 && 0 <= p < code.len() && 0 <= q < code.len() && same(code, p, q)
+    requires roots.len() == init.len()
+    requires forall |j in 0..roots.len()| roots[j] < code.len()
+    requires forall |j in 0..code.len()| valid(code[j], j, init.len())
+    ensures node(code, roots, init, n, p) == node(code, roots, init, n, q)
+{
+    if p != q {
+        let a = code[p];
+        let b = code[q];
+        assert a.tag == b.tag && a.a == b.b && a.b == b.a;
+        assert reversible(a.tag as int);
+        assert a.tag == 2 || a.tag == 4 || a.tag == 6;
+        unpack(code, roots, init, n, p);
+        unpack(code, roots, init, n, q);
+        let x = node(code, roots, init, n, a.a as int);
+        let y = node(code, roots, init, n, a.b as int);
+        let z = node(code, roots, init, n, a.c as int);
+        let t = node(code, roots, init, n, b.c as int);
+        assert node(code, roots, init, n, p) == apply(a.tag as int, x, y, z);
+        assert node(code, roots, init, n, q) == apply(a.tag as int, y, x, t);
+        exchange(a.tag as int, x, y, z, t);
+    }
+}
+
+// Operand edges strictly decrease i. Crossing a channel edge decreases
+// n, allowing the next node index to be anywhere in the finite graph.
+lemma transport(code: Seq<Op>, a: Seq<usize>, b: Seq<usize>, init: Seq<i128>, n: int, i: int)
+    requires n >= 0 && 0 <= i < code.len()
+    requires a.len() == init.len() && b.len() == init.len()
+    requires forall |j in 0..a.len()| a[j] < code.len()
+    requires forall |j in 0..b.len()| b[j] < code.len()
+    requires forall |j in 0..code.len()| valid(code[j], j, init.len())
+    requires forall |j in 0..a.len()| same(code, a[j] as int, b[j] as int)
+    ensures node(code, a, init, n, i) == node(code, b, init, n, i)
+    decreases n, i
+{
+    unpack(code, a, init, n, i);
+    unpack(code, b, init, n, i);
+    let op = code[i];
+    assert valid(op, i, init.len());
+    if op.tag == 0 {
+        let j = op.a as int;
+        assert j < init.len();
+        if n > 0 {
+            let p = a[j] as int;
+            let q = b[j] as int;
+            assert p < code.len() && q < code.len();
+            assert same(code, p, q);
+            transport(code, a, b, init, n - 1, p);
+            swapped(code, b, init, n - 1, p, q);
+            assert state_at(code, a, init, n, j) == node(code, a, init, n - 1, p);
+            assert state_at(code, b, init, n, j) == node(code, b, init, n - 1, q);
+        }
+        assert state_at(code, a, init, n, j) == state_at(code, b, init, n, j);
+    } else if op.tag != 1 {
+        assert op.tag >= 2 && op.a < i && op.b < i && op.c < i;
+        transport(code, a, b, init, n, op.a as int);
+        transport(code, a, b, init, n, op.b as int);
+        transport(code, a, b, init, n, op.c as int);
+        let x = node(code, a, init, n, op.a as int);
+        let y = node(code, a, init, n, op.b as int);
+        let z = node(code, a, init, n, op.c as int);
+        assert node(code, a, init, n, i) == apply(op.tag as int, x, y, z);
+        assert node(code, b, init, n, i) == apply(op.tag as int, x, y, z);
+    }
+}
+
+pub lemma induction(code: Seq<Op>, a: Seq<usize>, b: Seq<usize>, init: Seq<i128>, n: int, j: int)
+    requires n >= 0 && 0 <= j < init.len()
+    requires a.len() == init.len() && b.len() == init.len()
+    requires forall |k in 0..a.len()| a[k] < code.len()
+    requires forall |k in 0..b.len()| b[k] < code.len()
+    requires forall |k in 0..code.len()| valid(code[k], k, init.len())
+    requires forall |k in 0..a.len()| same(code, a[k] as int, b[k] as int)
+    ensures state_at(code, a, init, n, j) == state_at(code, b, init, n, j)
+{
+    if n > 0 {
+        let p = a[j] as int;
+        let q = b[j] as int;
+        assert p < code.len() && q < code.len();
+        assert same(code, p, q);
+        transport(code, a, b, init, n - 1, p);
+        swapped(code, b, init, n - 1, p, q);
+        assert state_at(code, a, init, n, j) == node(code, a, init, n - 1, p);
+        assert state_at(code, b, init, n, j) == node(code, b, init, n - 1, q);
+    }
+}

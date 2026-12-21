@@ -1,0 +1,429 @@
+use frames::Op;
+use paths::Site;
+use paths::Link;
+use paths::Claim;
+
+fn main() -> u8
+    uses env, fs, io, alloc, time
+{
+    let mut file = [0u8; 4096];
+    let len = os_arg(1, &mut file);
+    if len <= 0 || len > 4096 {
+        return 2;
+    }
+    let mut buf: Vec<u8> = vec_new();
+    let reserved = vec_try_reserve(&mut buf, 143049202);
+    if !reserved {
+        return 4;
+    }
+    let mut k = 0usize;
+    while k < 143049202
+        invariant k <= 143049202 && capacity(buf) >= 143049202
+        decreases 143049202 - k
+    {
+        if buf.len() >= 143049202 {
+            return 4;
+        }
+        vec_push(&mut buf, 0u8);
+        k = k + 1;
+    }
+    if buf.len() != 143049202 {
+        return 4;
+    }
+
+    let i = read_file(&mut buf[0..17105393], &file[0..len as usize]);
+    let mut second = [0u8; 4096];
+    let other = os_arg(2, &mut second);
+    if other <= 0 || other > 4096 || i != 17105392 || buf.len() != 143049202 {
+        return 3;
+    }
+    let m = read_file(&mut buf[17105393..143049202], &second[0..other as usize]);
+    if m != 125943808 || buf.len() != 143049202 {
+        return 3;
+    }
+    measure(&mut buf[0..143049201])
+}
+
+fn read_file(buf: &mut [u8], file: &[u8]) -> usize
+    uses fs
+{
+    let n = buf.len();
+    let h = os_open(&file, file.len(), 0);
+    if h < 0 {
+        return 0;
+    }
+    let mut i = 0usize;
+    let mut done = false;
+    while i < n
+        invariant i <= n && buf.len() == n
+        decreases n - i
+    {
+        let m = os_read(h, &mut buf, i, n - i);
+        if m == 0 {
+            done = true;
+            break;
+        }
+        if m < 0 || m > 125943809 {
+            break;
+        }
+        let count = m as usize;
+        if count > n - i {
+            break;
+        }
+        i = i + count;
+    }
+    let status = os_close(h);
+    if !done || i >= n || status < 0 {
+        return 0;
+    }
+    i
+}
+
+fn slots() -> [usize; 12] {
+    [24usize, 25, 43, 47, 75, 89, 179, 312, 372, 515, 544, 516]
+}
+fn costs() -> [usize; 12] {
+    [48usize, 48, 48, 48, 448, 112, 224, 912, 32, 896, 832, 816]
+}
+fn line(x: usize)
+    uses io
+{
+    print_uint(x as u64);
+    print_str(" ");
+}
+
+fn show(k: &[u8], boot: &[u8]) -> bool
+    uses io
+{
+    let slots = slots();
+    let caps = costs();
+    let mut p = [Op { kind: 6, arg: 0, depth: 0 }; 2048];
+    let mut b = [0usize; 2048];
+    let mut g = [Link { target: 0, rank: 0 }; 2048];
+    let mut t = [Site { pc: 0, target: 0, held: 0 }; 192];
+    let mut good = true;
+    let rows = [50usize, 50, 50, 50, 335, 102, 418, 1594, 39, 1788, 1770, 1318];
+    let linked = [1usize, 1, 1, 1, 4, 4, 5, 17, 5, 13, 12, 8];
+    let pending = [2usize, 2, 2, 2, 6, 2, 12, 66, 2, 72, 72, 60];
+    print_str("slot reached budget linked pending returns indirect traps maximum_held");
+    println();
+    let mut i = 0usize;
+    while i < 12
+        invariant i <= 12
+        decreases 12 - i
+    {
+        let a = routes::explore(
+            &k,
+            &boot,
+            slots[i],
+            caps[i],
+            false,
+            &mut p,
+            &mut b,
+            &mut g,
+            &mut t,
+        );
+        let mut high = 0usize;
+        let mut j = 0usize;
+        let mut indirect = 0usize;
+        let mut traps = 0usize;
+        while j < a[3] && j < 192
+            invariant j <= 192 && indirect <= j && traps <= j
+            decreases 192 - j
+        {
+            if t[j].held > high {
+                high = t[j].held;
+            }
+            if t[j].target == 3 {
+                indirect = indirect + 1;
+            }
+            if t[j].target == 4 {
+                traps = traps + 1;
+            }
+            j = j + 1;
+        }
+        line(slots[i]);
+        line(a[0]);
+        line(a[1]);
+        line(a[2]);
+        line(a[3]);
+        line(a[4]);
+        line(indirect);
+        line(traps);
+        line(high);
+        println();
+        if a[0] != rows[i]
+            || a[2] != linked[i]
+            || a[3] != pending[i]
+            || a[3] > 192
+            || a[1] != caps[i]
+            || a[4] == 0
+            || indirect != 0 {
+            return false;
+        }
+        if traps
+            != (if slots[i] == 372 { 2usize } else if slots[i] == 312 { 4usize } else { 0usize }) {
+            return false;
+        }
+
+        if caps[i] == 0 || a[3] == 0 {
+            return false;
+        }
+        let smaller = routes::explore(
+            &k,
+            &boot,
+            slots[i],
+            caps[i] - 1,
+            false,
+            &mut p,
+            &mut b,
+            &mut g,
+            &mut t,
+        );
+        let strict = routes::explore(
+            &k,
+            &boot,
+            slots[i],
+            65536,
+            true,
+            &mut p,
+            &mut b,
+            &mut g,
+            &mut t,
+        );
+        let short = routes::explore(
+            &k,
+            &boot,
+            slots[i],
+            caps[i],
+            false,
+            &mut p,
+            &mut b,
+            &mut g,
+            &mut t[0..a[3] - 1],
+        );
+        if smaller[0] != 0 || strict[0] != 0 || short[0] != 0 {
+            good = false;
+        }
+        i = i + 1;
+    }
+    good
+}
+
+// Illustrative per-site costs for timing only. Each workload builds
+// its own reports and uses all slots. No kernel policy is installed.
+fn workload(
+    t: &[Site],
+    c: &mut [Claim],
+    cap: usize,
+    seed: usize,
+    calls: usize,
+    quick: bool,
+) -> u64 {
+    if t.len() != c.len() || c.len() > 192 || cap > 4096 {
+        return 0;
+    }
+    let mut expected = cap;
+    let mut j = 0usize;
+    while j < c.len()
+        invariant j <= c.len() && t.len() == c.len() && c.len() <= 192
+        invariant expected <= 8192
+        decreases c.len() - j
+    {
+        let cost = 128 + 16 * ((seed % 32 + 7 * j) % 32);
+        if t[j].held > 4096 {
+            return 0;
+        }
+        c[j] = Claim { pc: t[j].pc, target: t[j].target, bytes: cost };
+        let need = t[j].held + cost;
+        if need > expected {
+            expected = need;
+        }
+        j = j + 1;
+    }
+    let mut high = 0usize;
+    if quick {
+        let peak = paths::summarize(&t, t.len(), &c, cap);
+        if !peak.known || peak.bytes != expected {
+            return 0;
+        }
+        high = peak.bytes;
+    }
+    let mut hash = 1u64;
+    let mut i = 0usize;
+    while i < calls
+        invariant i <= calls
+        decreases calls - i
+    {
+        let live = (i % 257) + (seed % 64);
+        let room = expected + 128 + (seed % 64);
+        let pass = if quick {
+            routes::fits(high, live, room)
+        } else {
+            paths::fits(&t, t.len(), &c, cap, live, room)
+        };
+        if pass != (i % 257 <= 128) {
+            return 0;
+        }
+        hash = hash *% 31u64 +% (if pass { live as u64 } else { room as u64 });
+        i = i + 1;
+    }
+    hash
+}
+
+fn check_batch(n: usize) -> bool {
+    let t = [
+        Site { pc: 0, target: 8192, held: 64 },
+        Site { pc: 1, target: 3, held: 32 },
+        Site { pc: 2, target: 4, held: 16 },
+    ];
+    let mut c = [Claim { pc: 0, target: 0, bytes: 0 }; 3];
+    let a = workload(&t, &mut c, 64, 17, n, false);
+    let b = workload(&t, &mut c, 64, 17, n, true);
+    if a == 0 || a != b {
+        return false;
+    }
+    c[2].bytes = usize::MAX;
+    let peak = paths::summarize(&t, 3, &c, 64);
+    !peak.known && !paths::fits(&t, 3, &c, 64, 0, usize::MAX)
+}
+example check_batch(260) admits true;
+example check_batch(1) admits true;
+
+fn batch(k: &[u8], boot: &[u8], seed: usize, quick: bool) -> u64 {
+    let slots = slots();
+    let caps = costs();
+    let mut p = [Op { kind: 6, arg: 0, depth: 0 }; 2048];
+    let mut b = [0usize; 2048];
+    let mut g = [Link { target: 0, rank: 0 }; 2048];
+    let mut t = [Site { pc: 0, target: 0, held: 0 }; 192];
+    let mut c = [Claim { pc: 0, target: 0, bytes: 0 }; 192];
+    let mut hash = 17u64;
+    let mut i = 0usize;
+    while i < 12
+        invariant i <= 12
+        decreases 12 - i
+    {
+        let a = routes::explore(
+            &k,
+            &boot,
+            slots[i],
+            caps[i],
+            false,
+            &mut p,
+            &mut b,
+            &mut g,
+            &mut t,
+        );
+        if a[0] == 0 || a[3] == 0 || a[3] > 192 {
+            return 0;
+        }
+        let r = workload(&t[0..a[3]], &mut c[0..a[3]], caps[i], seed % 32 + i, 65536, quick);
+        if r == 0 {
+            return 0;
+        }
+        hash = hash *% 37u64 +% r;
+        i = i + 1;
+    }
+    hash
+}
+fn time_one(k: &[u8], boot: &[u8], seed: usize, quick: bool) -> u64
+    uses io, time
+{
+    let start = os_steady_ms();
+    let r = batch(&k, &boot, seed, quick);
+    let end = os_steady_ms();
+    if start < 0 || end < start || r == 0 {
+        return 0;
+    }
+    if quick {
+        print_str("summary ");
+    } else {
+        print_str("scan ");
+    }
+    line(seed);
+    print_int(end - start);
+    print_str(" ");
+    print_uint(r);
+    println();
+    r
+}
+
+fn corrupt(data: &mut [u8], pos: usize, slot: usize) -> bool {
+    if data.len() != 143049201 || pos >= data.len() {
+        return false;
+    }
+    let mut p = [Op { kind: 6, arg: 0, depth: 0 }; 2048];
+    let mut b = [0usize; 2048];
+    let mut g = [Link { target: 0, rank: 0 }; 2048];
+    let mut t = [Site { pc: 0, target: 0, held: 0 }; 192];
+    let prior = data[pos];
+    data[pos] = prior +% 1u8;
+    let a = routes::explore(
+        &data[0..17105392],
+        &data[17105393..143049201],
+        slot,
+        4096,
+        false,
+        &mut p,
+        &mut b,
+        &mut g,
+        &mut t,
+    );
+    data[pos] = prior;
+    a[0] == 0
+}
+
+fn measure(data: &mut [u8]) -> u8
+    uses io, time
+{
+    if data.len() != 143049201 || !check_batch(260) {
+        return 3;
+    }
+    let pos = [
+        0x354930usize,
+        0x3db62c,
+        0x4e6e58,
+        0xcba720,
+        0x8ce1d8,
+        0x4f6ef4,
+        0x351444,
+        0xcad804,
+        0x20e490,
+        0x20e520,
+        17105393 + 0x1b15ac4,
+        17105393 + 0x1b139a0,
+        0x44b760,
+        0x97ce1c,
+    ];
+    let slot = [515usize, 516, 75, 544, 312, 312, 89, 179, 312, 312, 312, 372, 312, 515];
+    let mut a = 0usize;
+    while a < 14
+        invariant a <= 14 && data.len() == 143049201
+        decreases 14 - a
+    {
+        let rejected = corrupt(&mut data, pos[a], slot[a]);
+        if !rejected {
+            return 4;
+        }
+        a = a + 1;
+    }
+    if !show(&data[0..17105392], &data[17105393..143049201]) {
+        return 5;
+    }
+    print_str("method pair ms checksum");
+    println();
+    let mut i = 0usize;
+    while i < 16
+        invariant i <= 16
+        decreases 16 - i
+    {
+        let x = time_one(&data[0..17105392], &data[17105393..143049201], i, i % 2 == 0);
+        let y = time_one(&data[0..17105392], &data[17105393..143049201], i, i % 2 == 1);
+        if x == 0 || x != y {
+            return 6;
+        }
+        i = i + 1;
+    }
+    0
+}

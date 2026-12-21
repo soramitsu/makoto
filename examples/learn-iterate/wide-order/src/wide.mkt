@@ -1,0 +1,196 @@
+// The input is read in reverse, so z[p] is a suffix overlap at displacement p.
+fn extend(log: &[u64], p: usize, seed: usize) -> usize
+    requires 1 <= p && p + seed <= log.len() && common(log, p as int, seed as int)
+    ensures longest(log, p as int, result as int)
+{
+    let n = log.len();
+    let mut t = seed;
+    while t < n - p
+        invariant t + p <= n && common(log, p as int, t as int)
+        decreases n - p - t
+    {
+        if log[n - 1 - t] != log[n - 1 - t - p] {
+            assert !equal(log, p as int, t as int);
+            return t;
+        }
+        assert equal(log, p as int, t as int);
+        assert common(log, p as int, t + 1);
+        t = t + 1;
+    }
+    t
+}
+
+fn start(log: &[u64], z: &[usize], p: usize, base: usize, span: usize, fast: bool) -> usize
+    requires 1 <= base && base <= p && p < log.len() && log.len() == z.len()
+    requires base + span <= log.len() && common(log, base as int, span as int)
+    requires span > 0 ==> base < p
+    requires forall |k in 1..p| longest(log, k, z[k] as int)
+    ensures p + result <= log.len() && common(log, p as int, result as int)
+{
+    if !fast || p >= base + span {
+        return 0;
+    }
+    let b = p - base;
+    let v = z[b];
+    assert longest(log, b as int, v as int);
+    let available = span - b;
+    let seed = if v < available { v } else { available };
+    proof {
+        reuse(log, base as int, b as int, span as int, v as int, seed as int);
+    }
+    seed
+}
+
+fn save(log: &[u64], z: &mut [usize], p: usize, t: usize)
+    requires p < z.len() && z.len() == log.len() && p > 0
+    requires forall |k in 1..p| longest(log, k, z[k] as int)
+    requires longest(log, p as int, t as int)
+    ensures longest(log, p as int, z[p] as int)
+    ensures forall |k in 1..p| longest(log, k, z[k] as int)
+{
+    z[p] = t;
+}
+
+fn fill(log: &[u64], z: &mut [usize], fast: bool)
+    requires log.len() == z.len() && log.len() > 0
+    ensures forall |k in 1..log.len()| longest(log, k, z[k] as int)
+{
+    let n = log.len();
+    z[0] = 0;
+    let mut p = 1usize;
+    let mut base = 1usize;
+    let mut span = 0usize;
+    while p < n
+        invariant 1 <= p && p <= n && n == z.len()
+        invariant 1 <= base
+            && base <= p
+            && base + span <= n
+            && common(log, base as int, span as int)
+        invariant span > 0 ==> base < p
+        invariant forall |k in 1..p| longest(log, k, z[k] as int)
+        decreases n - p
+    {
+        let seed = start(&log, &z, p, base, span, fast);
+        let t = extend(&log, p, seed);
+        if p + t > base + span {
+            base = p;
+            span = t;
+        }
+        save(&log, &mut z, p, t);
+        proof {
+            merge(log, z, p as int);
+        }
+        p = p + 1;
+    }
+}
+pub fn learn(log: &[u64], z: &mut [usize], fast: bool) -> Orbit {
+    let n = log.len();
+    if n == 0 || n != z.len() {
+        return Orbit { states: 0, entry: 0 };
+    }
+    fill(&log, &mut z, fast);
+    let mut p = 1usize;
+    let mut best = 0usize;
+    let mut period = 1usize;
+    while p < n
+        invariant 1 <= p && p <= n
+        invariant 1 <= period && period + best <= n && common(log, period as int, best as int)
+        invariant forall |k in 1..p| z[k] <= best
+        decreases n - p
+    {
+        let t = z[p];
+        assert longest(log, p as int, t as int);
+        if t > best {
+            best = t;
+            period = p;
+        }
+        p = p + 1;
+    }
+    let d = n - best;
+    Orbit { states: d, entry: d - period }
+}
+pub fn advance(d: usize, a: usize, s: usize) -> usize {
+    if s + 1 == d { a } else { s + 1 }
+}
+
+pub fn possible(log: &[u64], z: &[usize], f: Orbit, a: usize) -> bool {
+    let d = f.states;
+    if a >= d {
+        return false;
+    }
+    let p = d - a;
+    if p == log.len() {
+        return true;
+    }
+    proof {
+        equivalence(log, z, d as int, p as int);
+    }
+    z[p] == log.len() - d
+}
+
+pub fn forecast(log: &[u64], d: usize, a: usize) -> u64 {
+    let i = log.len() - d + a;
+    proof {
+        replay(log, d as int, a as int, i as int);
+    }
+    log[i]
+}
+fn branching(fast: bool) -> bool {
+    // 0001 0000 has optimum d=5. Final transitions to either
+    // zero or four both fit but make different next predictions.
+    let log = [0u64, 0, 0, u64::MAX, 0, 0, 0, 0];
+    let mut z = [90usize; 8];
+    let f = learn(&log, &mut z, fast);
+    if f.states != 5 || f.entry != 4 || z[1] != 3 || z[5] != 3 {
+        return false;
+    }
+    if !possible(&log, &z, f, 0) || !possible(&log, &z, f, 4) {
+        return false;
+    }
+    if possible(&log, &z, f, 1) || possible(&log, &z, f, 5) {
+        return false;
+    }
+    forecast(&log, 5, 0) == u64::MAX && forecast(&log, 5, 4) == 0
+}
+fn transient(fast: bool) -> bool {
+    let log = [7u64, 8, 9, 3, 4, 3, 4, 3, 4, 3];
+    let mut z = [0usize; 10];
+    let f = learn(&log, &mut z, fast);
+    if f.states != 5 || f.entry != 3 || !possible(&log, &z, f, 3) {
+        return false;
+    }
+    !possible(&log, &z, f, 2) && forecast(&log, 5, 3) == 4
+}
+fn single() -> bool {
+    let log = [9u64];
+    let mut z = [42usize; 1];
+    let f = learn(&log, &mut z, true);
+    if f.states != 1 || f.entry != 0 || !possible(&log, &z, f, 0) {
+        return false;
+    }
+    forecast(&log, 1, 0) == 9
+}
+fn long_prefix() -> bool {
+    let log = [9u64, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 3];
+    let mut z = [0usize; 17];
+    let f = learn(&log, &mut z, true);
+    f.states == 17 && f.entry == 16
+}
+
+example branching(true) admits true;
+example branching(false) admits true;
+example transient(true) admits true;
+example transient(false) admits true;
+example single() admits true;
+example long_prefix() admits true;
+
+#[test]
+fn invalid_buffers() {
+    let log = [0u64];
+    let empty: [u64; 0] = [];
+    let mut z: [usize; 0] = [];
+    let f = learn(&log, &mut z, true);
+    assert f.states == 0;
+    let g = learn(&empty, &mut z, false);
+    assert g.states == 0;
+}

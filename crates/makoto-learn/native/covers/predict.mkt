@@ -1,0 +1,53 @@
+// Nonzero emit ends a conjunction. Every matching conjunction contributes
+// to the result, independent of the order in which terms were learned.
+#[derive(Copy)]
+struct Literal {
+    field: usize,
+    low: u32,
+    high: u32,
+    accept: u32,
+    emit: u32,
+}
+
+// Each accepted rule pays for its tests with previously uncovered rows.
+const STORAGE: usize = 32 * TRAIN_ROWS;
+
+struct Covers {
+    ready: bool,
+    fixed: u32,
+    used: usize,
+    rules: usize,
+    tests: [Literal; STORAGE],
+}
+
+fn empty_model() -> Covers {
+    let blank = Literal { field: 0, low: 0, high: 0, accept: 0, emit: 0 };
+    Covers { ready: false, fixed: 0, used: 0, rules: 0, tests: [blank; STORAGE] }
+}
+
+fn predict(model: &Covers, row: &[u64; FIELDS]) -> Option<u32> {
+    let end = model.used;
+    if !model.ready || end > STORAGE { return None; }
+    let mut word = model.fixed;
+    let mut fires = true;
+    let mut rules = 0usize;
+    let mut closed = true;
+    for i in 0usize..end {
+        let t = model.tests[i];
+        if t.field >= FIELDS || t.low >= 64 || t.high >= 64 { return None; }
+        let x = row[t.field];
+        let a = ((x >> t.low) & 1u64) as% u32;
+        let b = ((x >> t.high) & 1u64) as% u32;
+        let code = a +% 2 *% b;
+        if code >= 4 { return None; }
+        if (t.accept & (1u32 <<% code)) == 0 { fires = false; }
+        closed = t.emit != 0;
+        if closed {
+            if fires { word = word | t.emit; }
+            fires = true;
+            rules = rules +% 1;
+        }
+    }
+    if !closed || rules != model.rules { return None; }
+    Some(word)
+}

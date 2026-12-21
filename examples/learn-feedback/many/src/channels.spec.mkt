@@ -1,0 +1,368 @@
+use orbits::Edge;
+use orbits::Orbit;
+// The row width is runtime data. Lexicographic comparison examines
+// signed channel values from left to right.
+pub spec fn order(a: Seq<i64>, b: Seq<i64>, i: int, j: int, w: int) -> int
+    decreases w
+{
+    if w <= 0 {
+        0
+    } else if i < 0 || j < 0 || i >= a.len() || j >= b.len() {
+        2
+    } else if a[i] < b[j] {
+        -1
+    } else if a[i] > b[j] {
+        1
+    } else {
+        order(a, b, i + 1, j + 1, w - 1)
+    }
+}
+
+pub spec fn earlier(d: Seq<i64>, w: int, i: int) -> bool {
+    order(d, d, (i - 1) * w, i * w, w) == -1
+}
+
+pub fn dictionary(d: &[i64], w: usize, count: usize) -> bool
+    ensures result ==> count > 0 && w > 0 && d.len() == (count as int) * (w as int)
+    ensures result ==> forall |i in 1..count| earlier(d, w as int, i);
+
+example dictionary([0, -1, 0, 1, 2, 2], 2, 3) admits true;
+example dictionary([0, 2, 0, 1], 2, 2) forbids true;
+
+// Binary search [lo,hi) for the vector in b starting at
+// element offset j. Fuel permits at most one iteration per row.
+pub spec fn search(d: Seq<i64>, b: Seq<i64>, w: int, j: int, lo: int, hi: int, fuel: int) -> int
+    decreases fuel
+{
+    if fuel <= 0 {
+        -1
+    } else if lo >= hi {
+        -1
+    } else {
+        let p = lo + (hi - lo) / 2;
+        let c = order(d, b, p * w, j, w);
+        if c == 0 {
+            p
+        } else if c < 0 {
+            search(d, b, w, j, p + 1, hi, fuel - 1)
+        } else {
+            search(d, b, w, j, lo, p, fuel - 1)
+        }
+    }
+}
+
+pub fn locate(d: &[i64], w: usize, count: usize, v: &[i64]) -> usize
+    ensures result != usize::MAX
+        ==> result < count
+            && w > 0
+            && w == v.len()
+            && d.len() == (count as int) * (w as int)
+            && result == search(d, v, w as int, 0, 0, count as int, count as int)
+            && order(d, v, (result as int) * (w as int), 0, w as int) == 0;
+
+example locate([0, 1, 0, 2, 1, 2], 2, 3, [0, 2]) admits 1;
+example locate([0, 1, 0, 2, 1, 2], 2, 3, [1, 0]) forbids 1;
+
+// State keys are dictionary row numbers. A failed lookup has no key.
+pub spec fn encoded(d: Seq<i64>, b: Seq<i64>, w: int, count: int, i: int, k: int) -> bool {
+    0 <= k
+        && k < count
+        && k == search(d, b, w, i * w, 0, count, count)
+        && order(d, b, k * w, i * w, w) == 0
+}
+
+pub fn encode(d: &[i64], w: usize, count: usize, data: &[i64], keys: &mut [usize]) -> bool
+    ensures result ==> w > 0 && count > 0 && d.len() == (count as int) * (w as int)
+    ensures result ==> keys.len() > 0 && data.len() == keys.len() * (w as int)
+    ensures result ==> forall |i in 1..count| earlier(d, w as int, i)
+    ensures result
+        ==> forall |i in 0..keys.len()| encoded(d, data, w as int, count as int, i, keys[i] as int);
+example encode([-1, 3, 1, 0], 2, 2, [1, 0, -1, 3, 1, 0], [8, 9, 9] => [1, 0, 1]) admits true;
+example encode([-1, 3, 1, 0], 2, 2, [1, 3], [9] => [9]) forbids true;
+
+/// Accept edge logs from multiple traces. Use encode and
+/// orbits::transitions on each trace separately to exclude resets.
+pub fn learn(
+    d: &[i64],
+    w: usize,
+    log: &[Edge],
+    model: &mut [usize],
+    witnesses: &mut [usize],
+) -> bool
+    ensures result ==> w > 0 && model.len() > 0 && d.len() == model.len() * (w as int)
+    ensures result ==> forall |i in 1..model.len()| earlier(d, w as int, i)
+    ensures result ==> model.len() == witnesses.len()
+    ensures result ==> forall |i in 0..model.len()| orbits::supported(log, witnesses, model, i)
+    ensures result ==> forall |i in 0..log.len()| orbits::observed(log, model, i)
+    ensures !result ==> forall |i in 0..model.len()| model[i] == old(model)[i];
+example learn(
+    [-5, 5],
+    1,
+    [Edge { before: 1, after: 0 }, Edge { before: 0, after: 1 }],
+    [9, 9] => [1, 0],
+    [0, 0] => [1, 0],
+) admits true;
+example learn([1, 1], 1, [], [8, 9] => [8, 9], [0, 0] => [0, 0]) forbids true;
+
+/// Independent teacher evaluation on old state i resolves its full output vector.
+pub spec fn teacher(d: Seq<i64>, y: Seq<i64>, w: int, count: int, start: int, n: int) -> int
+    decreases n
+{
+    if n <= 0 {
+        start
+    } else {
+        let i = teacher(d, y, w, count, start, n - 1);
+        if i < 0 || i >= count { -1 } else { search(d, y, w, i * w, 0, count, count) }
+    }
+}
+
+pub spec fn agreement(d: Seq<i64>, y: Seq<i64>, w: int, m: Seq<usize>, i: int) -> bool {
+    if i < 0 || i >= m.len() { false } else { encoded(d, y, w, m.len(), i, m[i] as int) }
+}
+
+/// Verify every model output against an independent table of signed vectors.
+/// On success the orbit is reusable without redoing any comparisons.
+pub fn prepare(
+    d: &[i64],
+    y: &[i64],
+    w: usize,
+    m: &[usize],
+    start: usize,
+    path: &mut [usize],
+    scratch: &mut [usize],
+) -> Orbit
+    ensures result.size > 0 ==> w > 0 && d.len() == m.len() * (w as int) && d.len() == y.len()
+    ensures result.size > 0 ==> forall |i in 1..m.len()| earlier(d, w as int, i)
+    ensures result.size > 0 ==> forall |i in 0..m.len()| agreement(d, y, w as int, m, i)
+    ensures result.size > 0 ==> orbits::closed(m, start as int, path, result)
+    ensures result.size > 0 ==> forall |j in 1..result.size| orbits::hop(m, path, j - 1, j);
+example prepare(
+    [1, 2, 1, 3],
+    [1, 3, 1, 2],
+    2,
+    [1, 0],
+    0,
+    [9, 9] => [0, 1],
+    [7, 7] => [0, 1],
+) admits Orbit { size: 2, entry: 0 };
+example prepare([1], [2], 1, [0], 0, [9] => [9], [8] => [8]) forbids Orbit { size: 1, entry: 0 };
+
+/// Reuse a prepared path. Read a single coordinate in constant time.
+/// Return None for an invalid descriptor, row or channel.
+pub fn forecast(d: &[i64], w: usize, path: &[usize], o: Orbit, n: usize, c: usize) -> Option<i64>
+    ensures match result {
+        Some(x) => c < w
+            && orbits::usable(path, o)
+            && 0 <= orbits::at(path, o, n as int)
+            && orbits::at(path, o, n as int) * (w as int) + c < d.len()
+            && x == d[orbits::at(path, o, n as int) * (w as int) + c],
+        None => c >= w
+            || !orbits::usable(path, o)
+            || orbits::at(path, o, n as int) * (w as int) + w > d.len(),
+    };
+example forecast(
+    [-5, 1, 1, 3],
+    2,
+    [0, 1],
+    Orbit { size: 2, entry: 0 },
+    usize::MAX,
+    1,
+) admits Some(3);
+example forecast([1, 2], 2, [0], Orbit { size: 1, entry: 0 }, 0, 2) forbids Some(2);
+
+/// Directly iterate the learned transition table, one dependent lookup per step.
+pub fn run(m: &[usize], start: usize, n: usize) -> usize
+    ensures result != usize::MAX
+        ==> result < m.len() && result == orbits::simulated(m, start as int, n as int);
+example run([2, 0, 1], 0, 5) admits 1;
+example run([1], 0, 1) forbids 0;
+
+pub spec fn answer(
+    d: Seq<i64>,
+    y: Seq<i64>,
+    w: int,
+    count: int,
+    start: int,
+    n: int,
+    c: int,
+    x: int,
+) -> bool {
+    if n == 0 {
+        cell(d, start * w + c, x)
+    } else {
+        cell(y, teacher(d, y, w, count, start, n - 1) * w + c, x)
+    }
+}
+
+pub spec fn cell(data: Seq<i64>, i: int, x: int) -> bool {
+    if i < 0 || i >= data.len() { false } else { data[i] == x }
+}
+
+/// When arrays are not known to be unchanged, recheck before scoring.
+pub fn certified(
+    d: &[i64],
+    y: &[i64],
+    w: usize,
+    m: &[usize],
+    start: usize,
+    path: &mut [usize],
+    scratch: &mut [usize],
+    n: usize,
+    c: usize,
+) -> Option<i64>
+    ensures match result {
+        Some(x) => c < w
+            && answer(d, y, w as int, m.len(), start as int, n as int, c as int, x as int),
+        None => true,
+    };
+
+example certified(
+    [0, 1, 0, 1, 0, 1],
+    [1, 0, 1, 0, 1, 0],
+    3,
+    [1, 0],
+    0,
+    [9, 9] => [0, 1],
+    [8, 8] => [0, 1],
+    1,
+    1,
+) admits Some(0);
+example certified(
+    [0, 1, 0, 1, 0, 1],
+    [1, 0, 1, 0, 1, 0],
+    3,
+    [1, 0],
+    0,
+    [9, 9] => [9, 9],
+    [8, 8] => [8, 8],
+    4,
+    3,
+) forbids Some(1);
+
+// Sparse layouts, repeated prefixes, signed values and overflow.
+example dictionary([], 0, 0) admits false;
+example dictionary([0], 0, 1) admits false;
+example dictionary([0, 1, 1], 2, 2) admits false;
+example dictionary([0, 1, 0, 1], 2, 2) admits false;
+example dictionary([0], usize::MAX, usize::MAX) admits false;
+example dictionary([-9, -8, -9, -7, -9, 0, -9, 1], 2, 4) admits true;
+example locate([1, 2, 3, 4], 2, 2, [1]) admits usize::MAX;
+example locate([], 1, 0, [1]) admits usize::MAX;
+example locate([0, 1, 0, 2, 0, 4], 2, 3, [0, 1]) admits 0;
+example locate([0, 1, 0, 2, 0, 4], 2, 3, [0, 4]) admits 2;
+example locate([0, 1, 0, 2, 0, 4], 2, 3, [0, 3]) admits usize::MAX;
+example locate([0, 1, 0, 2, 0, 4], 2, 3, [0, 0]) admits usize::MAX;
+example locate([0, 1, 0, 2, 0, 4], 2, 3, [1, 1]) admits usize::MAX;
+
+example encode([1, 1], 1, 2, [1, 1], [8, 8] => [8, 8]) admits false;
+example encode([1, 2], 1, 2, [1, 2], [8] => [8]) admits false;
+example encode([1, 2], 1, 2, [], [] => []) admits false;
+example encode([1, 2], 1, 2, [2, 3], [8, 8] => [1, 8]) admits false;
+example encode(
+    [-2, -1, 0, 0, 0, 1, 2, 3, -2, -1, 0, 0, 0, 1, 2, 4],
+    8,
+    2,
+    [-2, -1, 0, 0, 0, 1, 2, 4, -2, -1, 0, 0, 0, 1, 2, 3],
+    [8, 8] => [1, 0],
+) admits true;
+
+// A conflict or missing state must leave the installed model alone.
+example learn(
+    [-2, -1, 0, 0, 0, 1],
+    3,
+    [Edge { before: 0, after: 1 }, Edge { before: 1, after: 0 }, Edge { before: 0, after: 0 }],
+    [7, 8] => [7, 8],
+    [0, 0] => [2, 1],
+) admits false;
+example learn(
+    [1, 2],
+    1,
+    [Edge { before: 1, after: 0 }, Edge { before: 1, after: 0 }],
+    [7, 8] => [7, 8],
+    [0, 0] => [0, 1],
+) admits false;
+example learn(
+    [1, 2],
+    1,
+    [Edge { before: 0, after: 1 }, Edge { before: 1, after: 2 }],
+    [7, 8] => [7, 8],
+    [0, 0] => [0, 0],
+) admits false;
+
+// All rows must agree, including rows unreachable from the selected start.
+example prepare(
+    [0, 1, 0, 1, 0, 1],
+    [0, 1, 0, 0, 1, 0],
+    3,
+    [0, 1],
+    0,
+    [8, 8] => [8, 8],
+    [9, 9] => [9, 9],
+) admits Orbit { size: 0, entry: 0 };
+example prepare(
+    [0, 1, 0, 1, 0, 1],
+    [0, 1, 0, 0, 1, 1],
+    3,
+    [0, 0],
+    0,
+    [8, 8] => [8, 8],
+    [9, 9] => [9, 9],
+) admits Orbit { size: 0, entry: 0 };
+example prepare([0, 1], [0], 1, [0, 0], 0, [8, 8] => [8, 8], [9, 9] => [9, 9]) admits Orbit {
+    size: 0,
+    entry: 0,
+};
+example prepare([0, 0], [0, 0], 1, [0, 0], 0, [8, 8] => [8, 8], [9, 9] => [9, 9]) admits Orbit {
+    size: 0,
+    entry: 0,
+};
+example prepare([1, 2], [2, 1], 1, [1, 0], 0, [] => [], [9, 9] => [9, 9]) admits Orbit {
+    size: 0,
+    entry: 0,
+};
+
+example run([0], 1, 3) admits usize::MAX;
+example run([1, 2, 1], 0, 0) admits 0;
+example forecast([0, 1], 2, [0], Orbit { size: 1, entry: 1 }, 1, 1) admits None;
+example forecast([0, 1], 2, [], Orbit { size: 1, entry: 0 }, 1, 1) admits None;
+example forecast([0, 1], 2, [usize::MAX], Orbit { size: 1, entry: 0 }, 1, 0) admits None;
+example forecast([0], 2, [0], Orbit { size: 1, entry: 0 }, 1, 0) admits None;
+example forecast([1], usize::MAX, [usize::MAX], Orbit { size: 1, entry: 0 }, 0, 0) admits None;
+example forecast(
+    [-1, 3, 4, -2, 3, 5, 1, 7, -8],
+    3,
+    [0, 1, 2],
+    Orbit { size: 3, entry: 1 },
+    usize::MAX,
+    0,
+) admits Some(-2);
+example forecast(
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 1, -5, 2, 4, 2, 7, 4],
+    8,
+    [0, 1],
+    Orbit { size: 2, entry: 1 },
+    usize::MAX,
+    2,
+) admits Some(-5);
+example certified(
+    [1, 2],
+    [2, 1],
+    1,
+    [0, 0],
+    0,
+    [7, 7] => [7, 7],
+    [6, 6] => [6, 6],
+    0,
+    0,
+) admits None;
+example certified(
+    [-3, 2, -2, 5],
+    [-2, 5, -3, 2],
+    2,
+    [1, 0],
+    1,
+    [7, 7] => [1, 0],
+    [6, 6] => [1, 0],
+    0,
+    1,
+) admits Some(5);

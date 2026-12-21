@@ -1,0 +1,282 @@
+// Screen every column by its association with the full numerical
+// response. The standardized covariance removes input scale. Only
+// this first pass uses a reduced-precision copy of the input.
+struct Sample {
+    n: usize,
+    used: usize,
+    cols: [usize; KEEP],
+    maxima: [u64; KEEP],
+    x: [[u64; KEEP]; TRAIN_ROWS],
+    y: [u32; TRAIN_ROWS],
+}
+
+fn collect(data: &mut Sample, labels: &[u32; TRAIN_ROWS], layout: u8) -> bool {
+    let n = data.n;
+    if n == 0 || n > TRAIN_ROWS || n > 2048 { return false; }
+    let mut maxima = [0u64; FIELDS];
+    let mut sy = 0u64;
+    for i in 0usize..n {
+        let row = training_row(i, layout);
+        data.y[i] = labels[i];
+        sy = sy +% (labels[i] as u64);
+        for col in 0usize..FIELDS {
+            if row[col] > maxima[col] { maxima[col] = row[col]; }
+        }
+    }
+    let mut sx = [0u64; FIELDS];
+    let mut xx = [0u64; FIELDS];
+    let mut xy = [0u64; FIELDS];
+    for i in 0usize..n {
+        let row = training_row(i, layout);
+        let y = data.y[i] as u64;
+        for col in 0usize..FIELDS {
+            let denom = maxima[col] / 1000 +% 1;
+            if denom == 0 { return false; }
+            let x = row[col] / denom;
+            sx[col] = sx[col] +% x;
+            xx[col] = xx[col] +% x *% x;
+            xy[col] = xy[col] +% x *% y;
+        }
+    }
+    let mut scores = [0u128; KEEP];
+    let count = n as u64;
+    for col in 0usize..FIELDS {
+        let spread = count *% xx[col] -% sx[col] *% sx[col];
+        if spread > 0 {
+            let a = count *% xy[col];
+            let b = sx[col] *% sy;
+            let diff = if a > b { a -% b } else { b -% a };
+            let score = (diff as u128) *% (diff as u128) / (spread as u128);
+            let mut pos = data.used;
+            for step in 0usize..KEEP {
+                if pos == 0 { break; }
+                let k = pos -% 1;
+                if k >= KEEP || scores[k] >= score { break; }
+                if pos < KEEP {
+                    scores[pos] = scores[k];
+                    data.cols[pos] = data.cols[k];
+                }
+                pos = k;
+            }
+            if pos < KEEP {
+                scores[pos] = score;
+                data.cols[pos] = col;
+                if data.used < KEEP { data.used = data.used +% 1; }
+            }
+        }
+    }
+    let m = data.used;
+    if m > KEEP { return false; }
+    for i in 0usize..n {
+        let row = training_row(i, layout);
+        let mut picked = [0u64; KEEP];
+        for j in 0usize..m {
+            let col = data.cols[j];
+            if col >= FIELDS { return false; }
+            picked[j] = row[col];
+            data.maxima[j] = maxima[col];
+        }
+        data.x[i] = picked;
+    }
+    true
+}
+
+struct Design {
+    hist: [Histogram; TRAIN_ROWS],
+    counts: [usize; TERMS],
+    starts: [usize; TERMS],
+}
+
+// One sparse feature vector per complete object. The response never
+// enters the construction of the numerical features.
+fn design(d: &mut Design, data: &Sample, model: &Regression,
+          ids: &[usize; KEEP]) -> bool {
+    let n = data.n;
+    let width = model.width;
+    if n > TRAIN_ROWS || width > KEEP { return false; }
+    d.counts = [0; TERMS];
+    for i in 0usize..n {
+        let row = data.x[i];
+        let mut input = [0u64; KEEP];
+        for j in 0usize..width {
+            let k = ids[j];
+            if k >= KEEP { return false; }
+            input[j] = row[k];
+        }
+        let mut h = zero_histogram();
+        let ok = histogram(&mut h, &model, &input);
+        if !ok { return false; }
+        let p = h.pivot;
+        if p >= TERMS { return false; }
+        d.counts[p] = d.counts[p] +% 1;
+        d.hist[i] = h;
+    }
+    let mut start = 0usize;
+    for k in 0usize..TERMS {
+        d.starts[k] = start;
+        start = start +% d.counts[k];
+    }
+    start == n
+}
+
+// Solve one whole-row equation for its largest feature, keeping the
+// other coefficients fixed. Round to a signed integer, with a bound
+// independent of the input base. No label positions are inspected.
+fn proposal(model: &Regression, h: &Histogram, y: u32) -> i64 {
+    let p = h.pivot;
+    if p >= TERMS { return 0; }
+    let mass = h.mass[p];
+    if mass == 0 { return 0; }
+    let rest = estimate(&model, &h) -% (mass as% i128) *% (model.weights[p] as i128);
+    let residual = (y as i128) -% rest;
+    let abs = if residual < 0 { 0i128 -% residual } else { residual };
+    let nearest = ((abs as% u128) +% mass / 2) / mass;
+    let clipped = if nearest > 4294967295 { 4294967295i64 } else { nearest as% i64 };
+    if residual < 0 { 0i64 -% clipped } else { clipped }
+}
+
+// A simultaneous update uses the lower median of each coefficient's
+// proposals. A feature with no proposals keeps its initial zero.
+fn update(model: &mut Regression, data: &Sample, d: &Design) -> bool {
+    let n = data.n;
+    let size = model.size;
+    if n > TRAIN_ROWS || size > TERMS { return false; }
+    let mut values = [0i64; TRAIN_ROWS];
+    let mut next = d.starts;
+    for i in 0usize..n {
+        let p = d.hist[i].pivot;
+        if p >= TERMS { return false; }
+        let v = proposal(&model, &d.hist[i], data.y[i]);
+        let mut dest = next[p];
+        if dest >= TRAIN_ROWS { return false; }
+        next[p] = dest +% 1;
+        let low = d.starts[p];
+        for step in 0usize..TRAIN_ROWS {
+            if dest <= low { break; }
+            let prev = dest -% 1;
+            if prev >= TRAIN_ROWS || dest >= TRAIN_ROWS { return false; }
+            if values[prev] <= v { break; }
+            values[dest] = values[prev];
+            dest = prev;
+        }
+        if dest >= TRAIN_ROWS { return false; }
+        values[dest] = v;
+    }
+    let mut changed = false;
+    for k in 0usize..size {
+        let count = d.counts[k];
+        if count > 0 {
+            let mid = d.starts[k] +% (count -% 1) / 2;
+            if mid >= TRAIN_ROWS { return false; }
+            if values[mid] != model.weights[k] {
+                changed = true;
+                model.weights[k] = values[mid];
+            }
+        }
+    }
+    changed
+}
+
+struct Report {
+    tried: usize,
+    matches: usize,
+    screened: usize,
+    support: usize,
+}
+
+fn retain(best: &mut Regression, candidate: &Regression) {
+    best.ready = true;
+    best.base = candidate.base;
+    best.width = candidate.width;
+    best.size = candidate.size;
+    best.axes = candidate.axes;
+    best.weights = candidate.weights;
+}
+
+fn evaluate(best: &mut Regression, report: &mut Report, data: &Sample,
+            d: &mut Design, ids: &[usize; KEEP], width: usize, base: usize) {
+    let n = data.n;
+    if width > KEEP || n > TRAIN_ROWS || base < 3 || base > TOP_BASE { return; }
+    let mut model = empty_model();
+    model.base = base;
+    model.width = width;
+    let mut size = 1usize;
+    for j in 0usize..width {
+        let k = ids[j];
+        if k >= KEEP { return; }
+        let maximum = data.maxima[k];
+        let repeat = maximum < (base as u64);
+        let levels = if repeat { (maximum as% usize) +% 1 } else { base };
+        size = size *% levels;
+        if size > TERMS { return; }
+        model.axes[j] = Axis { col: data.cols[k], levels: levels, repeat: repeat };
+    }
+    model.size = size;
+    let ok = design(&mut d, &data, &model, &ids);
+    if !ok { return; }
+    report.tried = report.tried +% 1;
+    for pass in 0usize..PASSES {
+        let changed = update(&mut model, &data, &d);
+        let mut hits = 0usize;
+        for i in 0usize..n {
+            let value = estimate(&model, &d.hist[i]);
+            if value == (data.y[i] as i128) { hits = hits +% 1; }
+        }
+        if hits > report.matches || (hits == report.matches && size < best.size) {
+            retain(&mut best, &model);
+            report.matches = hits;
+            let mut support = 0usize;
+            if size > TERMS { return; }
+            for k in 0usize..size {
+                if d.counts[k] > 0 { support = support +% 1; }
+            }
+            report.support = support;
+        }
+        if changed == false || hits == n { break; }
+    }
+}
+
+// Enumerate every subset of the retained columns that fits the
+// coefficient budget, including an intercept-only model.
+fn fit_report(model: &mut Regression, labels: &[u32; TRAIN_ROWS],
+              count: usize, layout: u8) -> Report {
+    model.ready = false;
+    model.size = 0;
+    let mut report = Report { tried: 0, matches: 0, screened: 0, support: 0 };
+    let mut data = Sample { n: count, used: 0, cols: [0; KEEP], maxima: [0; KEEP],
+        x: [[0; KEEP]; TRAIN_ROWS], y: [0; TRAIN_ROWS] };
+    let ok = collect(&mut data, &labels, layout);
+    if !ok { return report; }
+    let m = data.used;
+    if m > KEEP || KEEP > 12 || TOP_BASE < 3 || TOP_BASE > 255 { return report; }
+    report.screened = m;
+    let mut d = Design { hist: [zero_histogram(); TRAIN_ROWS],
+                       counts: [0; TERMS], starts: [0; TERMS] };
+    let mut subsets = 1usize;
+    for i in 0usize..m { subsets = subsets *% 2; }
+    for index in 0usize..subsets {
+        let mut ids = [0usize; KEEP];
+        let mut width = 0usize;
+        let mut selection = index;
+        for j in 0usize..m {
+            if selection % 2 == 1 {
+                if width >= KEEP { return report; }
+                ids[width] = j;
+                width = width +% 1;
+            }
+            selection = selection / 2;
+        }
+        for j in 2usize..TOP_BASE {
+            let base = j +% 1;
+            evaluate(&mut model, &mut report, &data, &mut d, &ids, width, base);
+            if width == 0 { break; }
+        }
+    }
+    model.ready = report.matches > count / 2;
+    report
+}
+
+fn fit(model: &mut Regression, labels: &[u32; TRAIN_ROWS], count: usize, layout: u8) -> bool {
+    let _ = fit_report(&mut model, &labels, count, layout);
+    model.ready
+}

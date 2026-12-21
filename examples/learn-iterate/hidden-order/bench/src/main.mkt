@@ -1,0 +1,292 @@
+// An independent distinct-count oracle for small exhaustive cases.
+fn distinct(log: &[u64]) -> usize {
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < log.len()
+        invariant n <= i && i <= log.len()
+        decreases log.len() - i
+    {
+        let mut j = 0usize;
+        while j < i && log[j] != log[i]
+            invariant j <= i
+            decreases i - j
+        {
+            j = j + 1;
+        }
+        if j == i {
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    n
+}
+
+fn arrives(d: usize, x: usize, y: usize) -> bool {
+    if x >= d || y >= d {
+        return false;
+    }
+    let t = veiled::gap(d, x, y);
+    let mut z = x;
+    let mut k = 0usize;
+    while k < t
+        invariant k <= t && z < d
+        decreases t - k
+    {
+        z = veiled::advance(d, z);
+        if k + 1 < t && z == y {
+            return false;
+        }
+        k = k + 1;
+    }
+    z == y
+}
+
+fn validate(log: &[u64], fast: bool) -> bool {
+    if log.len() != 5 {
+        return false;
+    }
+    let mut emit = [0u64; 5];
+    let mut first = [8usize; 5];
+    let mut state = [8usize; 5];
+    let d = veiled::learn(&log, &mut emit, &mut first, &mut state, fast);
+    if d == 0 || d > 5 || d != distinct(&log) || !veiled::audit(&log, &emit, &first, &state, d) {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < 5
+        invariant i <= 5
+        decreases 5 - i
+    {
+        if state[i] >= d || emit[state[i]] != log[i] {
+            return false;
+        }
+        let mut j = 0usize;
+        while j < 5
+            invariant j <= 5
+            decreases 5 - j
+        {
+            if state[j] >= d {
+                return false;
+            }
+            let a = veiled::fork(&state, d, i, i);
+            let b = veiled::fork(&state, d, i, j);
+            if a != d || (a == b) != (i == j) {
+                return false;
+            }
+            let cost = veiled::separation(&log, &emit, &first, &state, d, i, j);
+            let expected = if i == j { 0usize } else { if log[i] == log[j] { d + 1 } else { d } };
+            if cost != expected as u128 {
+                return false;
+            }
+            if !arrives(d, state[i], state[j]) || !arrives(d + 1, a, b) {
+                return false;
+            }
+            let t = veiled::instant(i, 17, j);
+            if veiled::witness(&log, i, 17, u64::MAX, t) != log[j] {
+                return false;
+            }
+            j = j + 1;
+        }
+        let when = (i as u128) + 17;
+        if veiled::witness(&log, i, 17, 0, when) != 0
+            || veiled::witness(&log, i, 17, 1, when) != 1 {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn exhaustive() -> bool {
+    let mut log = [0u64; 5];
+    let mut code = 0u64;
+    while code < 243
+        invariant code <= 243
+        decreases 243 - code
+    {
+        let mut i = 0usize;
+        let mut n = code;
+        while i < 5
+            invariant i <= 5
+            decreases 5 - i
+        {
+            log[i] = n % 3;
+            n = n / 3;
+            i = i + 1;
+        }
+        if !validate(&log, false) || !validate(&log, true) {
+            return false;
+        }
+        code = code + 1;
+    }
+    true
+}
+
+// Permute the first n-1 readings. The final reading alternates between
+// two existing labels so training receives a different log on each fit.
+fn batch(log: &mut [u64], count: usize, dense: bool, fast: bool) -> u64 {
+    let n = log.len();
+    if n < 8 || n > 512 {
+        return 0;
+    }
+    let size = if dense { 4usize } else { n - 1 };
+    let mut emit = [0u64; 512];
+    let mut first = [0usize; 512];
+    let mut state = [0usize; 512];
+    let mut j = 0usize;
+    while j < n - 1
+        invariant j <= n - 1 && n == log.len()
+        decreases n - 1 - j
+    {
+        let x = (j * 29) % size;
+        if x >= size {
+            return 0;
+        }
+        log[j] = (x as u64) * 4294967297;
+        j = j + 1;
+    }
+    let mut i = 0usize;
+    let mut sum = 1u64;
+    while i < count
+        invariant i <= count && n == log.len()
+        decreases count - i
+    {
+        let k = i % 2;
+        if k > 1 {
+            return 0;
+        }
+        log[n - 1] = log[k];
+        let d = veiled::learn(&log, &mut emit, &mut first, &mut state[0..n], fast);
+        if d != size || d == 0 || d > 512 {
+            return 0;
+        }
+        let a = state[n - 1];
+        let b = state[1];
+        if a >= d || b >= d || a != state[k] || first[a] != k || emit[a] != log[k] {
+            return 0;
+        }
+        let g = veiled::gap(d, a, b);
+        if g != (if k == 1 { d } else { b }) {
+            return 0;
+        }
+        let proposed = (i as u64) +% 37;
+        let v = veiled::witness(&log, k, 17, proposed, (k as u128) + 17);
+        if v != proposed {
+            return 0;
+        }
+        sum = sum *% 37u64 +% (d as u64);
+        sum = sum *% 37u64 +% (g as u64);
+        sum = sum *% 37u64 +% v;
+        i = i + 1;
+    }
+    sum
+}
+
+fn smoke(dense: bool) -> bool {
+    let mut log = [0u64; 32];
+    let a = batch(&mut log, 3, dense, true);
+    let b = batch(&mut log, 3, dense, false);
+    a != 0 && a == b
+}
+
+fn controls() -> bool {
+    let log = [u64::MAX, 9, 7, 11, 10, 4, 3, 2, 1, 0, u64::MAX];
+    let mut emit = [0u64; 10];
+    let mut first = [0usize; 10];
+    let mut state = [0usize; 11];
+    let d = veiled::learn(&log, &mut emit, &mut first, &mut state, true);
+    if d != 10 || emit[9] != u64::MAX || first[9] != 0 || state[10] != 9 {
+        return false;
+    }
+    let t = (u64::MAX as u128) + 1;
+    if veiled::witness(&log, 1, u64::MAX, 88, t) != 88 {
+        return false;
+    }
+    state[10] = 0;
+    if veiled::audit(&log, &emit, &first, &state, d) {
+        return false;
+    }
+    let short = veiled::learn(&log, &mut emit[0..9], &mut first, &mut state, false);
+    short == 0
+}
+
+example validate([0, 9, 9, 8, 8], true) admits true;
+example controls() admits true;
+example smoke(false) admits true;
+example smoke(true) admits true;
+example batch([] => [], 1, false, true) admits 0;
+
+fn timed(n: usize, count: usize, dense: bool, fast: bool, out: &mut u64) -> i64
+    uses time
+    requires n <= 512
+{
+    let mut log = [0u64; 512];
+    let start = os_steady_ms();
+    let value = batch(&mut log[0..n], count, dense, fast);
+    let end = os_steady_ms();
+    out = value;
+    if start < 0 || end <= start || value == 0 {
+        return -1;
+    }
+    end - start
+}
+
+fn compare(n: usize, count: usize, dense: bool) -> bool
+    uses io, time
+    requires n <= 512
+{
+    let mut i = 0usize;
+    while i < 12
+        invariant i <= 12
+        decreases 12 - i
+    {
+        let fast = i % 2 == 1;
+        let mut a = 0u64;
+        let mut b = 0u64;
+        let x = timed(n, count, dense, fast, &mut a);
+        let y = timed(n, count, dense, !fast, &mut b);
+        if x < 0 || y < 0 || a != b {
+            return false;
+        }
+        if dense {
+            print_str("dense ");
+        } else {
+            print_str("many ");
+        }
+        print_uint(n as u64);
+        print_str(" ");
+        print_uint(count as u64);
+        print_str(" ");
+        print_uint(i as u64);
+        print_str(" ");
+        print_int(if fast { y } else { x });
+        print_str(" ");
+        print_int(if fast { x } else { y });
+        print_str(" ");
+        print_uint(a);
+        println();
+        i = i + 1;
+    }
+    true
+}
+
+fn main() -> u8
+    uses io, time
+{
+    if !controls() || !exhaustive() {
+        return 1;
+    }
+    if !compare(16, 32768, false) {
+        return 2;
+    }
+    if !compare(128, 2048, false) {
+        return 3;
+    }
+    if !compare(512, 256, false) {
+        return 4;
+    }
+    if !compare(128, 16384, true) {
+        return 5;
+    }
+    0
+}

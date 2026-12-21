@@ -1,0 +1,87 @@
+// Positions are counted from the most significant end of a raw u64.
+// Wrapping doubling exposes the next storage bit without bit operators.
+fn read_signal(value: u64, pos: usize) -> bool {
+    let mut x = value;
+    if pos >= 64 { return false; }
+    for i in 0usize..pos { x = x +% x; }
+    x >= 0x8000000000000000u64
+}
+
+#[derive(Copy)]
+struct Rule {
+    column: usize,
+    pos: usize,
+    other: usize,
+    offset: usize,
+    when: bool,
+    answer: bool,
+}
+
+#[derive(Copy)]
+struct Layer {
+    first: usize,
+    end: usize,
+}
+
+#[derive(Copy)]
+struct Chain {
+    start: usize,
+    stop: usize,
+    fallback: u8,
+}
+
+struct Implications {
+    ready: bool,
+    chains: [Chain; 32],
+    layers: [Layer; LAYERS],
+    rules: [Rule; RULES],
+    stages: usize,
+    used: usize,
+}
+
+fn empty_model() -> Implications {
+    let chain = Chain { start: 0, stop: 0, fallback: 2 };
+    let layer = Layer { first: 0, end: 0 };
+    let rule = Rule { column: 0, pos: 0, other: FIELDS, offset: 0, when: false, answer: false };
+    Implications { ready: false, chains: [chain; 32], layers: [layer; LAYERS],
+        rules: [rule; RULES], stages: 0, used: 0 }
+}
+
+// Test all simultaneous implications. Ambiguity within a layer cannot
+// be settled by another layer or by the number of matches.
+fn decide(model: &Implications, chain: Chain, row: &[u64; FIELDS]) -> u8 {
+    if chain.stop > LAYERS || chain.stop > model.stages || chain.start > chain.stop { return 2; }
+    for i in chain.start..chain.stop {
+        let layer = model.layers[i];
+        if layer.end > RULES || layer.end > model.used || layer.first > layer.end { return 2; }
+        let mut decision = 2u8;
+        for j in layer.first..layer.end {
+            let r = model.rules[j];
+            if r.column >= FIELDS || r.pos >= 64 || r.other > FIELDS { return 2; }
+            let left = read_signal(row[r.column], r.pos);
+            let mut value = left;
+            if r.other < FIELDS {
+                if r.offset >= 64 { return 2; }
+                value = left != read_signal(row[r.other], r.offset);
+            }
+            if value == r.when {
+                let answer = if r.answer { 1u8 } else { 0u8 };
+                if decision != 2 && answer != decision { return 2; }
+                decision = answer;
+            }
+        }
+        if decision < 2 { return decision; }
+    }
+    chain.fallback
+}
+
+fn predict(model: &Implications, row: &[u64; FIELDS]) -> Option<u32> {
+    if !model.ready { return None; }
+    let mut word = 0u32;
+    for i in 0usize..32 {
+        let value = decide(&model, model.chains[i], &row);
+        if value > 1 { return None; }
+        word = word +% word +% (value as u32);
+    }
+    Some(word)
+}

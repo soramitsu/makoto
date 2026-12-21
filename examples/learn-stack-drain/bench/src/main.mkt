@@ -1,0 +1,251 @@
+use forest::Tree;
+
+const DEEP: u64 = 524288;
+const PAIRS: usize = 16;
+const LEFT: u8 = 0;
+const RIGHT: u8 = 1;
+const ALTERNATE: u8 = 2;
+const SUPPLY_ONLY: u8 = 3;
+const SATURATED: u8 = 4;
+const CUT: u8 = 5;
+const DISPOSE: u8 = 6;
+const LEFT_HIT: u8 = 7;
+const RIGHT_HIT: u8 = 8;
+
+// The construction invariant supplies a witness for every prefix. Allocate
+// a parent before attaching its child so failure never drops a deep chain.
+fn chain(levels: u64, kind: u8, odd: bool) -> Option<Box<Tree>>
+    uses alloc
+    ensures forest::work(result, levels as int) >= 0
+{
+    let mut q: Option<Box<Tree>> = None;
+    let mut i = 0u64;
+    while i < levels
+        invariant i <= levels
+        invariant forest::work(q, i as int) >= 0
+        decreases levels - i
+    {
+        let top = i + 1 == levels;
+        let x = if top && (kind == SATURATED || kind == SUPPLY_ONLY) {
+            255u8
+        } else if i == 0 {
+            7u8
+        } else {
+            0u8
+        };
+        let y = if top && kind == SATURATED {
+            255u8
+        } else if i == 0 {
+            if odd { 11u8 } else { 9u8 }
+        } else {
+            0u8
+        };
+        let mut n = match box_try_new(Tree { supply: x, demand: y, left: None, right: None }) {
+            Some(v) => v,
+            None => {
+                if let Some(oldtree) = q {
+                    let freed = forest::dispose(oldtree, i as int);
+                }
+                return None;
+            },
+        };
+        if kind == RIGHT || (kind != LEFT && i % 2 == 0) {
+            (*n).right = q;
+        } else {
+            (*n).left = q;
+        }
+        proof {
+            forest::wrap_node(n, i + 1);
+        }
+        q = Some(n);
+        i = i + 1;
+    }
+    q
+}
+
+// The two mirrored trees differ only in which child saturates immediately.
+fn prepare(kind: u8, odd: bool) -> Option<Box<Tree>>
+    uses alloc
+    ensures forest::work(result, DEEP as int) >= 0
+{
+    if kind < LEFT_HIT {
+        return chain(DEEP, kind, odd);
+    }
+    let mut root = match box_try_new(Tree { supply: 0, demand: 0, left: None, right: None }) {
+        Some(n) => n,
+        None => {
+            return None;
+        },
+    };
+    let leaf = match box_try_new(Tree { supply: 255, demand: 255, left: None, right: None }) {
+        Some(n) => n,
+        None => {
+            return None;
+        },
+    };
+    proof {
+        forest::wrap_node(leaf, DEEP - 1);
+    }
+    let path = match chain(DEEP - 1, ALTERNATE, odd) {
+        Some(n) => n,
+        None => {
+            return None;
+        },
+    };
+    if kind == LEFT_HIT {
+        (*root).left = Some(leaf);
+        (*root).right = Some(path);
+    } else {
+        (*root).left = Some(path);
+        (*root).right = Some(leaf);
+    }
+    proof {
+        forest::wrap_node(root, DEEP as int);
+    }
+    Some(root)
+}
+
+fn expected(kind: u8, odd: bool) -> [u8; 2] {
+    if kind == SATURATED || kind >= LEFT_HIT {
+        return [255u8, 255u8];
+    }
+    if kind == CUT || kind == DISPOSE {
+        return [0u8, 0u8];
+    }
+    let x = if kind == SUPPLY_ONLY { 255u8 } else { 7u8 };
+    [x, if odd { 11u8 } else { 9u8 }]
+}
+
+// Each visitor consumes a fresh input. Include final release in the
+// measurement and check both output bytes after stopping the clock.
+fn sample(kind: u8, odd: bool, candidate: bool, checksum: &mut u64) -> i64
+    uses alloc, time
+{
+    let tree = match prepare(kind, odd) {
+        Some(n) => n,
+        None => {
+            return 0;
+        },
+    };
+    let depth = if kind == CUT { 3u64 } else if kind == DISPOSE { 0u64 } else { u64::MAX };
+    let before = os_steady_ms();
+    let state = if kind == DISPOSE && candidate {
+        let freed = forest::dispose(tree, DEEP as int);
+        if !freed {
+            return 0;
+        }
+        let zero = [0u8, 0u8];
+        zero
+    } else if kind >= LEFT_HIT && candidate {
+        forest::right_first(tree, depth, DEEP as int)
+    } else if kind >= LEFT_HIT || candidate {
+        forest::fast(tree, depth, DEEP as int)
+    } else {
+        forest::full(tree, depth, DEEP as int)
+    };
+    let after = os_steady_ms();
+    let wanted = expected(kind, odd);
+    if before < 0 || after <= before || state[0] != wanted[0] || state[1] != wanted[1] {
+        return 0;
+    }
+    checksum = (state[0] as u64) + (state[1] as u64) * 256u64;
+    after - before
+}
+
+fn label(kind: u8, candidate: bool)
+    uses io
+{
+    if kind == DISPOSE && candidate {
+        print_str("dispose");
+    } else if kind >= LEFT_HIT && candidate {
+        print_str("right_first");
+    } else if kind >= LEFT_HIT || candidate {
+        print_str("fast");
+    } else {
+        print_str("full");
+    }
+}
+
+fn measure(kind: u8) -> bool
+    uses alloc, time, io
+{
+    let mut i = 0usize;
+    while i < PAIRS
+        invariant i <= PAIRS
+        decreases PAIRS - i
+    {
+        let odd = i % 4 >= 2;
+        let candidate_first = i % 2 == 1;
+        let mut a = 0u64;
+        let mut b = 0u64;
+        let left = sample(kind, odd, candidate_first, &mut a);
+        let right = sample(kind, odd, !candidate_first, &mut b);
+        if left <= 0 || right <= 0 || a != b {
+            return false;
+        }
+        if kind == LEFT {
+            print_str("left_chain");
+        }
+        if kind == RIGHT {
+            print_str("right_chain");
+        }
+        if kind == ALTERNATE {
+            print_str("zigzag");
+        }
+        if kind == SUPPLY_ONLY {
+            print_str("supply_only");
+        }
+        if kind == SATURATED {
+            print_str("saturated");
+        }
+        if kind == CUT {
+            print_str("cut");
+        }
+        if kind == DISPOSE {
+            print_str("dispose");
+        }
+        if kind == LEFT_HIT {
+            print_str("left_hit");
+        }
+        if kind == RIGHT_HIT {
+            print_str("right_hit");
+        }
+        print_str(",");
+        label(kind, false);
+        print_str(",");
+        label(kind, true);
+        print_str(",");
+        print_uint(i as u64);
+        print_str(",");
+        label(kind, candidate_first);
+        print_str(",1,");
+        print_uint(if kind >= LEFT_HIT { DEEP + 1 } else { DEEP });
+        print_str(",");
+        print_int(if candidate_first { right } else { left });
+        print_str(",");
+        print_int(if candidate_first { left } else { right });
+        print_str(",");
+        print_uint(a);
+        println();
+        i = i + 1;
+    }
+    true
+}
+
+fn main() -> u8
+    uses alloc, time, io
+{
+    print_str("case,baseline,candidate,pair,first,calls,nodes,baseline_ms,candidate_ms,checksum");
+    println();
+    let mut kind = 0u8;
+    while kind <= RIGHT_HIT
+        invariant kind <= RIGHT_HIT + 1
+        decreases RIGHT_HIT + 1 - kind
+    {
+        if !measure(kind) {
+            return kind + 1;
+        }
+        kind = kind + 1;
+    }
+    0
+}

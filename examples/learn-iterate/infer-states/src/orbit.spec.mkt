@@ -1,0 +1,213 @@
+#[derive(Copy)]
+pub struct Reading {
+    pub tick: usize,
+    pub high: bool,
+}
+
+#[derive(Copy)]
+pub struct Fit {
+    pub status: u8,
+    pub states: usize,
+    pub entry: usize,
+    pub other: usize,
+    pub misses: usize,
+}
+
+spec fn twice(b: int, r: int, d: int) -> int {
+    let x = r + r + d;
+    if x >= b { x - b } else { x }
+}
+
+spec fn rem(a: int, b: int) -> int
+    decreases a
+{
+    if a <= 0 {
+        0
+    } else if a / 2 < 0 {
+        0
+    } else if a / 2 >= a {
+        0
+    } else {
+        twice(b, rem(a / 2, b), a - 2 * (a / 2))
+    }
+}
+
+pub spec fn phase(n: int, e: int, t: int) -> int {
+    if e < 0 || e >= n || t < 0 { 0 } else if t < e { t } else { e + rem(t - e, n - e) }
+}
+
+pub fn state(n: usize, e: usize, t: usize) -> usize
+    requires e < n && n <= 4294967295
+    ensures result < n && result == phase(n as int, e as int, t as int);
+
+example state(5, 2, 8) == 2;
+example state(5, 2, 2) != 1;
+
+spec fn hit(n: int, e: int, j: int, b: bool, x: Reading) -> int {
+    if phase(n, e, x.tick as int) == j && x.high == b { 1 } else { 0 }
+}
+
+pub spec fn votes(log: Seq<Reading>, n: int, e: int, j: int, b: bool, i: int) -> int
+    decreases i
+{
+    if i <= 0 {
+        0
+    } else if i > log.len() {
+        0
+    } else {
+        votes(log, n, e, j, b, i - 1) + hit(n, e, j, b, log[i - 1])
+    }
+}
+
+spec fn counted(log: Seq<Reading>, n: int, e: int, j: int, b: bool, i: int, v: int) -> bool {
+    v >= 0 && v <= i && v == votes(log, n, e, j, b, i)
+}
+
+spec fn lower(a: int, b: int) -> int {
+    if a < b { a } else { b }
+}
+
+spec fn count(log: Seq<Reading>, n: int, e: int, j: int, b: bool) -> int {
+    votes(log, n, e, j, b, log.len())
+}
+
+pub spec fn cost(log: Seq<Reading>, n: int, e: int, m: int) -> int
+    decreases m
+{
+    if m <= 0 {
+        0
+    } else {
+        cost(log, n, e, m - 1)
+            + lower(count(log, n, e, m - 1, false), count(log, n, e, m - 1, true))
+    }
+}
+
+pub spec fn blocked(log: Seq<Reading>, n: int, budget: int) -> bool {
+    forall |j in 0..n| cost(log, n, j as int, n) > budget
+}
+
+pub spec fn selected(log: Seq<Reading>, n: int, budget: int, f: Fit) -> bool {
+    f.states == n
+        && 1 <= f.status
+        && f.status <= 3
+        && (f.status == 1 ==> blocked(log, n, budget))
+        && (f.status >= 2
+            ==> f.entry < n && f.misses == cost(log, n, f.entry as int, n) && f.misses <= budget)
+        && (f.status == 2
+            ==> forall |j in 0..n| j != f.entry ==> cost(log, n, j as int, n) > budget)
+        && (f.status == 3
+            ==> f.entry < f.other && f.other < n && cost(log, n, f.other as int, n) <= budget)
+}
+
+pub spec fn eligible(m: int, budget: int, a: int, b: int) -> bool {
+    m >= 2 && m <= 4294967295 && budget >= 0 && budget + budget < m && a >= m / 2 && b >= m / 2
+}
+
+pub spec fn minimum(log: Seq<Reading>, budget: int, f: Fit) -> bool {
+    1 <= f.states
+        && f.states <= log.len() / 2
+        && selected(log, f.states as int, budget, f)
+        && (f.status == 1 ==> f.states == log.len() / 2)
+        && (forall |n in 1..f.states| blocked(log, n as int, budget))
+}
+
+pub fn learn(log: &[Reading], budget: usize, fast: bool, z: &mut [usize], o: &mut [usize]) -> Fit
+    ensures (result.status != 0) == eligible(log.len(), budget as int, z.len(), o.len())
+    ensures result.status != 0 ==> minimum(log, budget as int, result)
+    ensures result.status == 2
+        ==> forall |j in 0..result.states|
+            z[j] == count(log, result.states as int, result.entry as int, j as int, false)
+    ensures result.status == 2
+        ==> forall |j in 0..result.states|
+            o[j] == count(log, result.states as int, result.entry as int, j as int, true);
+
+example learn(
+    [Reading { tick: 2, high: true }, Reading { tick: 7, high: true }],
+    0,
+    true,
+    [7] => [0],
+    [5] => [2],
+) admits Fit { status: 2, states: 1, entry: 0, other: 0, misses: 0 };
+example learn([], 0, true, [] => [], [] => []) forbids Fit {
+    status: 2,
+    states: 1,
+    entry: 0,
+    other: 0,
+    misses: 0,
+};
+
+spec fn decision(a: int, b: int, spare: int) -> int {
+    if a >= 2 && a - b > spare { 0 } else if b >= 2 && b - a > spare { 1 } else { 2 }
+}
+
+pub spec fn ready(f: Fit, budget: int, a: int, b: int) -> bool {
+    f.status == 2
+        && f.entry < f.states
+        && f.states <= 4294967295
+        && f.misses <= budget
+        && f.states <= a
+        && f.states <= b
+}
+
+pub spec fn answer(f: Fit, budget: int, t: int, z: Seq<usize>, o: Seq<usize>) -> int {
+    let j = phase(f.states as int, f.entry as int, t);
+    if !ready(f, budget, z.len(), o.len()) || j < 0 || j >= f.states {
+        2
+    } else {
+        decision(z[j] as int, o[j] as int, budget - f.misses)
+    }
+}
+
+// Values 0 and 1 are robust low and high, 2 means abstain.
+pub fn predict(f: Fit, budget: usize, tick: usize, z: &[usize], o: &[usize]) -> u8
+    ensures result <= 2
+    ensures result == answer(f, budget as int, tick as int, z, o);
+
+example predict(
+    Fit { status: 2, states: 1, entry: 0, other: 0, misses: 0 },
+    0,
+    5,
+    [0],
+    [2],
+) admits 1;
+example predict(
+    Fit { status: 0, states: 0, entry: 0, other: 0, misses: 0 },
+    0,
+    0,
+    [],
+    [],
+) forbids 1;
+
+// Direct sample-by-sample loss of any assignment of output bits.
+spec fn error(n: int, e: int, p: Seq<bool>, x: Reading) -> int {
+    let j = phase(n, e, x.tick as int);
+    if j < 0 || j >= p.len() { 0 } else if p[j] == x.high { 0 } else { 1 }
+}
+
+pub spec fn mistakes(log: Seq<Reading>, n: int, e: int, p: Seq<bool>, i: int) -> int
+    decreases i
+{
+    if i <= 0 {
+        0
+    } else if i > log.len() {
+        0
+    } else {
+        mistakes(log, n, e, p, i - 1) + error(n, e, p, log[i - 1])
+    }
+}
+
+spec fn rows(log: Seq<Reading>, n: int, e: int, p: Seq<bool>, i: int, m: int) -> int
+    decreases m
+{
+    if m <= 0 {
+        0
+    } else if m > p.len() {
+        0
+    } else {
+        rows(log, n, e, p, i, m - 1) + votes(log, n, e, m - 1, !p[m - 1], i)
+    }
+}
+
+spec fn regret(log: Seq<Reading>, n: int, e: int, j: int, b: bool) -> int {
+    count(log, n, e, j, !b) - lower(count(log, n, e, j, true), count(log, n, e, j, false))
+}

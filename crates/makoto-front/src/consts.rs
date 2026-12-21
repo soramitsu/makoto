@@ -9,6 +9,8 @@
 //! The evaluated value is recorded in `Program.consts` as a literal tree (always `Array`,
 //! never `Repeat`; a `Coerce` at each refined scalar leaf) and inlined at every use.
 
+mod functions;
+
 use crate::codes;
 use crate::env::{Ctx, Def, Env, Lazy};
 use crate::types::{int_ty, Pos};
@@ -155,6 +157,9 @@ pub(crate) struct ConstEval<'e, 'a> {
     /// Positive while evaluating a branch that is not taken: typing is checked, domain and
     /// refinement checks are not made.
     dry: u32,
+    locals: Vec<functions::Local>,
+    in_function: bool,
+    remaining: usize,
 }
 
 type R<T> = Result<T, ()>;
@@ -224,14 +229,14 @@ impl<'a> Env<'a> {
         if matches!(ty, Ty::Unit) {
             // Accepted: `()` is a value like any other.
         }
-        let mut ev = ConstEval { env: self, cx, dry: 0 };
+        let mut ev = ConstEval::new(self, cx);
         let v = ev.eval_at(&c.value, &ty)?;
         Ok((ty, v))
     }
 
     /// Evaluate an array length: a constant expression of type `usize` in `0..=65535`.
     pub fn eval_array_len(&mut self, cx: Ctx, e: &ast::Expr) -> R<u32> {
-        let mut ev = ConstEval { env: self, cx, dry: 0 };
+        let mut ev = ConstEval::new(self, cx);
         let v = ev.eval_at(e, &Ty::Int(IntTy::Usize))?;
         match v {
             CValue::Int(n) if n <= big(65535) => Ok(n.to_u32().unwrap_or(0)),
@@ -245,7 +250,7 @@ impl<'a> Env<'a> {
 
     /// A call-scoped byte allocation uses the same closed constant fragment as an array length.
     pub fn eval_scratch_capacity(&mut self, cx: Ctx, e: &ast::Expr) -> R<u32> {
-        let mut ev = ConstEval { env: self, cx, dry: 0 };
+        let mut ev = ConstEval::new(self, cx);
         let CValue::Int(size) = ev.eval_at(e, &Ty::Int(IntTy::Usize))? else { return Err(()) };
         let limit = makoto_core::MAX_SCRATCH_BYTES;
         if let Some(capacity) = size.to_u32().filter(|n| (1..=limit).contains(n)) {
@@ -443,7 +448,11 @@ impl<'e, 'a> ConstEval<'e, 'a> {
                     Some(self.env.strip(&t))
                 }
             },
+            ExprKind::Call(call) => self.call_type(call),
             ExprKind::Path(p) => {
+                if let Some(i) = self.local(p) {
+                    return Some(self.locals[i].ty.clone());
+                }
                 if self.env.length_argument(self.cx, p).is_some() {
                     return Some(Ty::Int(IntTy::Usize));
                 }
@@ -582,6 +591,9 @@ impl<'e, 'a> ConstEval<'e, 'a> {
 
     fn eval(&mut self, e: &ast::Expr, expected: Option<&Ty>) -> R<(Ty, CValue)> {
         let span = e.span;
+        if self.in_function {
+            self.step(span)?;
+        }
         match &e.kind {
             ExprKind::Int(l) => self.int_literal(l, false, expected, span),
             ExprKind::Bool(b) => Ok((Ty::Bool, CValue::Bool(*b))),
@@ -594,6 +606,10 @@ impl<'e, 'a> ConstEval<'e, 'a> {
                     IntBound::Max => t.max_big(),
                 };
                 Ok((Ty::Int(t), CValue::Int(v)))
+            }
+            ExprKind::Path(p) if self.local(p).is_some() => {
+                let local = &self.locals[self.local(p).unwrap()];
+                Ok((local.ty.clone(), local.value.clone()))
             }
             ExprKind::Path(p) if self.env.length_argument(self.cx, p).is_some() => {
                 let n = self.env.length_argument(self.cx, p).expect("length parameter");
@@ -846,6 +862,7 @@ impl<'e, 'a> ConstEval<'e, 'a> {
             }
             ExprKind::If(i) => self.eval_if(i, expected),
             ExprKind::Match(m) => self.eval_match(m, expected, span),
+            ExprKind::Block(b) if self.in_function => self.const_block(b, expected),
             ExprKind::Block(b) => {
                 if !b.stmts.is_empty() {
                     self.err(codes::NOT_CONSTANT, b.stmts[0].span, "a constant expression cannot contain statements");
@@ -860,10 +877,7 @@ impl<'e, 'a> ConstEval<'e, 'a> {
                 let t = expected.cloned().unwrap_or(Ty::Unit);
                 Ok((t, self.domain(span, "`unreachable` is evaluated")?))
             }
-            ExprKind::Call(_) => {
-                self.err(codes::NOT_CONSTANT, span, "calls are not allowed in constant expressions");
-                Err(())
-            }
+            ExprKind::Call(call) => self.call(call, span),
             ExprKind::ByteString(s) => {
                 let bytes = s.bytes.iter().map(|&b| CValue::Int(BigInt::from(b))).collect();
                 Ok((Ty::byte_array(s.bytes.len() as u32), CValue::Array(bytes)))
@@ -886,6 +900,15 @@ impl<'e, 'a> ConstEval<'e, 'a> {
             _ => None,
         };
         let Some(els) = &i.else_branch else {
+            if self.in_function {
+                let skip = take_then != Some(true);
+                self.dry += u32::from(skip);
+                let result = self.const_block(&i.then_block, Some(&Ty::Unit));
+                self.dry -= u32::from(skip);
+                let (ty, v) = result?;
+                self.coerce(v, &ty, &Ty::Unit, i.then_block.span)?;
+                return Ok((Ty::Unit, CValue::Unit));
+            }
             self.err(codes::UNIT_EXPECTED, i.span, "an `if` without `else` has no value in a constant expression");
             return Err(());
         };

@@ -841,9 +841,60 @@ byte comparison also provides `ordering_SYMBOL`, which returns Rust's
 `core::cmp::Ordering` directly. The original entry returns its usual rank
 in 0 through 2. Checked mode has no inline output.
 
+The inline emitter also recognizes the length of a common byte prefix.
+Both shared slices must be scanned from zero with the same unit-step
+cursor, guarded by both lengths. The first unequal pair and the end
+of the scan must each return that cursor. The implementation limits both
+slices to the shorter length. Empty ranges return zero immediately and
+one-byte ranges use a single comparison. Lengths 2 through 3 use the first
+and last two bytes, and lengths 4 through 7 use the first and last four
+bytes. Lengths 8 through 16 use two eight-byte words. From 17 through
+32 bytes the first and last sixteen-byte words cover the range. From
+33 through 48 bytes an additional sixteen-byte comparison at offset
+16 covers the gap. Every byte in the overlap of the last word with
+earlier words has already matched when that last comparison runs.
+
+The words are little-endian. The number of trailing zero bits in their
+XOR divided by eight counts equal leading bytes in a word. A zero XOR
+has the full word width in trailing zeros, so adding that count in
+bytes to the last word's starting offset gives the whole length. The
+sixteen-byte case can return the length directly on equality.
+
+Ranges above 48 bytes start with the same sixteen-byte comparison. If those
+bytes match, equality of the remaining slices establishes that the
+result is the whole length. Otherwise a separate helper locates the
+first mismatch in the remaining slices by comparing eight-byte words
+and scanning any final partial word byte by byte. The result includes
+the sixteen matched bytes and can end within a UTF-8 character.
+
+The same recognition also provides `bounded_SYMBOL(a, b, limit)`. It
+returns the smaller of the common prefix length and the unsigned
+`usize` limit. It first compares both slices up to the minimum of the
+limit and both lengths. On equality it returns that minimum. Otherwise
+an out-of-line call locates the first difference within those slices.
+This entry suits code that repeatedly narrows an existing shared prefix.
+
+Two unsigned decrement patterns through 64 bits provide optional results
+alongside the scalar entry. For a positive constant `k`, a function that
+returns the maximum word when `x < k` and otherwise returns `x - k`
+also exports `checked_SYMBOL(x)`. A successful subtraction cannot produce
+the maximum word. The optional entry uses `checked_sub`.
+
+For a function that returns `z` on `x == 0 || y != x || z == 0`
+and otherwise returns `z - 1`, `reduced_SYMBOL(x, y, z)` returns
+`Some(z - 1)` only on the decrement path. An unchanged result gives
+`None`. The emitter checks the complete short-circuit guards and
+both returns. Restoring `z` when the optional result is absent always
+recovers the original scalar result.
+
 For scalar integer comparisons, the inline emitter recognizes a complete
 three-way comparison returning consecutive unsigned tags starting at 0 or
 1. It uses Rust's `cmp` and shifts the result to the original tag range.
+For a direct comparison it also provides `ordering_SYMBOL(a, b)`.
+This returns `core::cmp::Ordering` before the shift. Both signed and
+unsigned comparisons preserve the order of the source integer type.
+Comparisons that transform a key first omit this extra entry.
+
 For unsigned keys through 64 bits it also recognizes reversal of the low
 half of the range before comparison. With a word width of $w$, that
 mapping replaces $x < 2^{w-1}$ by $2^{w-1}-1-x$ and leaves the high
@@ -851,6 +902,52 @@ half unchanged. Descending signed comparison puts the low half first in
 reverse order. Flipping the nonsign bits of high-half keys restores their
 ascending order. This implementation uses only integer operations and
 preserves every bit pattern.
+
+For two keys `(a, b)` and `(c, d)`, the emitter also recognizes
+`if a == c { rank(b, d) } else { rank(a, c) }`. All four inputs must
+be values of the same integer type. Both arms must return the result
+of the same plain three-way comparison helper without preconditions.
+The emitter selects `b` and `d` on a tie or `a` and `c` otherwise, then
+compares the selected values once and restores the original tags. This
+allows conditional moves when the first keys tie unpredictably.
+
+For a public pair comparison the inline library also supplies
+`ordering_SYMBOL(a, c, tails)`, which returns `core::cmp::Ordering`.
+`Some((b, d))` compares the complete keys. `None` represents the keys
+`(a, a)` and `(c, c)`, so comparing the first words suffices. A host
+comparing overlapping windows may omit the tails when each final
+window is identical to its first window.
+
+An integer selector of the form `if present == 0 { return fallback; } index`
+can also export `optional_SYMBOL(index, fallback)`. The presence flag must
+be a `u8`, and both values must have the result type. The extra entry
+takes two `Option<T>` values and returns the first present one. With a
+present fallback the result contains the scalar selection, using a
+nonzero flag exactly when the first input is present. When both inputs
+are absent the result is `None`. This extension needs no reserved
+integer value. The original scalar and C entries retain their signatures.
+
+The inline emitter can tabulate a scaled ceiling quotient for unsigned
+integers through 64 bits. Both zero inputs must be guarded. For positive
+`x` and `y`, the index `(x - 1) / y` equals $\lceil x/y \rceil - 1$.
+The recognized body returns zero at or above a constant index limit
+and otherwise returns `scale * (1 + index)`. The table contains up to
+32 positive multiples, each representable in the result type. A checked
+lookup returns zero outside the table. The original zero guards run
+before the subtraction and division.
+
+For unsigned words through 64 bits, the inline emitter can combine
+two range checks with subtraction of a wrapping product. The source
+must reject both factors outside `1..=N` by returning zero, where
+`N` is a common power of two. With wrapping decrements, the condition
+`((x - 1) | (y - 1)) < N` checks both ranges, including the zero cases.
+The emitter recognizes the product `p = (x - 1) *% y` followed by an
+exact helper computing `min(a, b.saturating_sub(1)).saturating_sub(p)`.
+It checks the helper's entire body and the argument order. The emitted
+limit selects `a` when `a < b` and a wrapping predecessor of `b`
+otherwise. The result is zero unless the ranges hold and both `b`
+and the limit exceed `p`. This excludes the wrapped predecessor at
+zero and permits conditional comparisons without data-dependent jumps.
 
 The inline emitter recognizes a final choice among three integer costs
 when the function writes the minimum to the same mutable output on every
@@ -862,11 +959,31 @@ These optimizations leave the C interface and checked execution unchanged.
 
 The inline emitter also recognizes unsigned saturation through 64 bits.
 The addition helper must return the maximum when `a > MAX - b` and the
-sum otherwise. The multiplication helper must widen both operands to an
+sum otherwise. The subtraction helper returns `a - b` when `a > b` and
+zero otherwise. The multiplication helper must widen both operands to an
 unsigned type at least twice as wide, multiply, clamp above the original
 maximum and narrow the remaining results. The wider product is exact even
 for two maximum operands. The emitter lowers these helpers to
-`saturating_add` and `saturating_mul`, respectively.
+`saturating_add`, `saturating_sub` and `saturating_mul`, respectively.
+
+For an exported saturating addition, the inline emitter also provides
+`overflowing_<symbol>`. This entry returns the low word of the sum and
+a Boolean carry. Selecting the maximum word on carry and the low word
+otherwise recovers the original result for every input. The same entry
+is available for a one-argument function that returns the result of
+calling the recognized helper with its argument and a literal addend.
+For example, adding one to the maximum word yields `(0, true)`.
+The ordinary inline and C entries still return the maximum.
+
+Both forms of addition also export `checked_<symbol>`. This entry
+returns `None` on carry and `Some(sum)` otherwise. A sum of exactly
+the maximum word succeeds. A caller can use the result directly in
+`try_fold` to stop at the first overflow.
+
+A caller that has independently established that the sum fits may use
+the low word alone. When the caller drops the carry, the optimizer can
+lower the operation to a plain addition. A caller that needs saturation
+for arbitrary inputs should use the ordinary entry.
 
 The inline emitter can remove an early return of zero for a zero input.
 It evaluates unsigned upper bounds along the newly reachable path,
@@ -876,6 +993,134 @@ recognized bit widths and saturating products qualify. The path must
 return zero without overflow, observable writes or precondition checks.
 For example, multiplying a count by a bounded function of a bit width
 then needs no separate test for an empty collection.
+
+The same zero return is redundant for the product of an unsigned input
+and its predecessor when both factors widen to at least twice the input
+width before wrapping multiplication. The result may also have a constant
+right shift smaller than the product width. At zero the inline Rust
+subtraction wraps to the largest input value, but the other factor is
+zero. For positive inputs the subtraction and product are exact. The
+checked source and the C emitter retain the guard.
+
+For a conditional unit increment, the inline emitter also offers an
+active counter. The source must preserve the count and return zero on a
+key mismatch or a count at or above the limit. Otherwise it writes the
+incremented count and returns one exactly when it reaches the limit.
+The emitter checks both writes, the guard and the result tags.
+
+`active_<symbol>::Counter::new(count, limit)` accepts only unsigned
+counts below the limit. Private fields preserve that invariant between
+steps. `step(a, b)` returns the updated count together with a successor
+counter on a miss or a nonterminal increment. Reaching the limit
+returns the count and `None`. Each increment fits even at the largest
+limit. A loop that uses the returned state needs only the initial
+range check. The regular inline and C entries accept all input words.
+
+For a single unsigned argument and a positive literal limit, the
+[counter emitter](../crates/makoto-cgen/src/bounded_counter.rs) recognizes
+`if index >= LIMIT { return index; } index + 1` on 8-, 16-, 32- and
+64-bit words. Both returns must match exactly. The additional inline
+entry `slot_<symbol>::Slot::new(index)` returns `None` at or above
+the limit. A successful construction stores the original index in a
+private field. `index()` recovers it and `advance()` adds one without
+retesting the bound. This addition fits even when the limit is the
+largest representable word. A host that has already indexed an array
+of that length can often eliminate the constructor check as well.
+The total function remains available for arbitrary inputs.
+
+The short-circuit byte predicate `if i < end && i + 1 == end { 1 } else { 0 }`
+also exposes `slot_<symbol>::Slot` for two unsigned words of the same
+width through 64 bits. The constructor rejects only the largest word.
+That index can never satisfy the guard. For every other index,
+`slot.precedes(end)` tests `slot.advance() == end` for any supplied
+end, including zero. Equality implies the original strict guard.
+The slot retains the original index and can be reused across different
+ends. A caller with arbitrary words can use
+`Slot::new(i).is_some_and(|slot| slot.precedes(end))` or the total byte
+entry. Changing the guard, addition, comparison or result arms prevents
+this specialization.
+
+`Slot::check` accepts an array of fresh `(index, end)` pairs and returns
+an array of Boolean results in the same order. The length is a const
+generic and can be zero. No index needs prior validation. The portable
+path uses guarded addition for arrays shorter than four. For longer
+arrays each lane tests `end.saturating_sub(index) == 1`. When the index is at least
+the end, subtraction yields zero. Otherwise the difference is exact
+and equals one precisely at the predecessor. This form lets the host
+compiler use vector subtraction without a separate overflow check.
+For four and eight pairs the helper visits the second half first.
+For lengths above 32 divisible by 16 it visits blocks of 16 from
+the end. Other lengths use a single forward pass. Within each block
+it reads forward and writes each result to its original position.
+The scalar entry and the C interface are unchanged.
+
+For two or four `u64` pairs on little-endian AArch64 targets with
+NEON enabled, the inline emitter uses a register-only fast path.
+It subtracts the two indices in parallel with unsigned saturation,
+then compares each difference to one. Each resulting lane contains
+all zeros or all ones. A byte table lookup selects the high byte of
+each lane in input order at offsets 7 and 15, plus 23 and 31 for
+the second vector. Shifting those bytes right by seven yields one
+Boolean per pair. The input can contain any words, including the largest
+index followed by an end of zero.
+
+This specialization uses a target-gated Rust `unsafe` block for the
+NEON intrinsics. It uses ordinary Rust indexing and constructs each
+vector from scalar values, without relying on tuple layout. A crate
+that forbids unsafe code cannot include this helper on those targets.
+The result contract covers returned Booleans. Saturating instructions
+can set the processor's cumulative saturation flag. Other targets,
+word widths and lengths retain the portable loop.
+
+For an exported integer comparison written as `if a < b { 1 } else { 0 }`
+with a byte result, the inline emitter can also provide a Boolean
+`predicate_<symbol>` entry. It accepts all six comparisons with one or
+two integer parameters and integer literals. The comparison must feed
+the conditional directly and the only result assignments must be one
+on the true arm and zero on the false arm. The Boolean entry uses the
+same typed operands and comparison as the byte entry. This lets a
+caller branch on the result directly. Both the original Rust signature
+and the C interface remain available.
+
+For a single byte tested for equality with 0, 1 or 2, the additional
+`order_<symbol>` entry accepts a Rust `core::cmp::Ordering`. It applies
+the same encoding as the ordering exports, with 0 for less, 1 for equal
+and 2 for greater. The generated function can test the ordering directly.
+Callers with arbitrary bytes retain the original predicate and byte
+entry, including on values above 2.
+
+The [guarded predicate emitter](../crates/makoto-cgen/src/guarded_predicate.rs)
+also accepts three short-circuit forms returning one for true and zero
+for false. The inputs must be passed by value, with a byte flag and
+unsigned 16-, 32- or 64-bit words.
+
+- For `flag == 0 || word == K` with a nonzero literal, `prefix_<symbol>`
+  accepts a Boolean flag and a callback returning an optional byte
+  slice. A false flag returns true without invoking the callback.
+  Otherwise it calls once and compares the first word's bytes with
+  the big-endian representation of `K`. Missing or short slices stand
+  for a zero word. The comparison ignores trailing bytes.
+- For `flag == 1 && x <= y / K` with a positive literal,
+  `predicate_<symbol>` takes two words of the same width followed by a
+  Boolean flag. It evaluates the quotient only on the true path.
+- For `x >= L && x <= H && flag == 0 && y != 0` with literal bounds
+  `L <= H`, `predicate_<symbol>` takes a word, a Boolean flag and a
+  second word of the same width. It can test the flag first because
+  all four comparisons read only parameters and constants. Both
+  endpoints belong to the interval.
+
+The Boolean arguments correspond to byte zero and one. Callers with
+other flag values can still use the original byte exports. The emitter
+checks both paths through the short-circuit temporary and both literal
+results before exposing either entry.
+
+For two byte inputs the release inline emitter recognizes a literal
+return guarded by `a == x` followed by a choice between two byte
+literals on `a == y && b == z`. It emits one Rust match on the pair,
+with a wildcard second byte for the early return. The first-byte
+constants must differ. Both inputs must be passed by value and the
+short-circuit branches must contain only the corresponding tests
+and assignments. Other forms retain their ordinary lowering.
 
 Both release library emitters recognize a signed scaling loop with an
 unsigned exponent through 64 bits and a constant positive radix $b ≥ 2$.

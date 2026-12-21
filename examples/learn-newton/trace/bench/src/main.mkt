@@ -1,0 +1,125 @@
+// Sizes apply only to this timing harness.
+const LIMIT: usize = 128;
+const PAIRS: usize = 16;
+
+fn oracle(n: usize, fifth: bool) -> i128
+    requires n <= 256
+{
+    let x = n as i128;
+    if fifth { x * x * x * x * x } else { x * x }
+}
+
+fn batch(samples: &[i128], holdout: usize, coeff: &mut [i128], work: &mut [i128],
+         width: usize, calls: usize, seed: u32, cached: bool, digest: &mut u64) -> i64
+    uses time
+    requires samples.len() <= LIMIT && width <= coeff.len()
+{
+    let mut state = seed;
+    let mut sum = 0u64;
+    let mut i: usize = 0;
+    let start = os_steady_ms();
+    while i < calls
+        invariant i <= calls && width <= coeff.len()
+        decreases calls - i
+    {
+        state = state *% 1664525u32 +% 1013904223u32;
+        let n = samples.len() + (((state / 65536u32) % 8u32) as usize);
+        if !cached {
+            let found = trace::infer(&samples, holdout, &mut coeff, &mut work);
+            if found != Some(width) { return -1; }
+        }
+        let out = basis::scalar(&coeff[0..width], n, &mut work);
+        let y = match out {
+            Some(v) => v,
+            None => { return -1; },
+        };
+        sum = sum *% 31u64 +% (y as% u64);
+        i = i + 1;
+    }
+    let end = os_steady_ms();
+    digest = sum;
+    if start < 0 || end <= start { return -1; }
+    end - start
+}
+
+fn workload(train: usize, holdout: usize, calls: usize, fifth: bool) -> bool
+    uses io, time
+    requires train >= 6 && holdout > 0 && train + holdout <= LIMIT
+{
+    let mut samples = [0i128; LIMIT];
+    let mut coeff = [0i128; LIMIT];
+    let mut work = [0i128; LIMIT];
+    let size = train + holdout;
+    let mut j: usize = 0;
+    while j < size
+        invariant j <= size && size <= LIMIT
+        decreases size - j
+    {
+        samples[j] = oracle(j, fifth);
+        j = j + 1;
+    }
+    let truth = samples[size - 1];
+    samples[size - 1] = truth +% 1;
+    let bad = trace::infer(&samples[0..size], holdout, &mut coeff[0..train], &mut work);
+    if bad != None { return false; }
+    samples[size - 1] = truth;
+    let found = trace::infer(&samples[0..size], holdout, &mut coeff[0..train], &mut work);
+    let width = match found {
+        Some(w) => w,
+        None => { return false; },
+    };
+    if width != (if fifth { 6usize } else { 3usize }) { return false; }
+    let mut n = size;
+    while n < size + 8
+        invariant size <= n <= size + 8 && size <= LIMIT && width <= LIMIT
+        decreases size + 8 - n
+    {
+        let forecast = basis::scalar(&coeff[0..width], n, &mut work);
+        if forecast != Some(oracle(n, fifth)) { return false; }
+        n = n + 1;
+    }
+    let mut i: usize = 0;
+    while i < PAIRS
+        invariant i <= PAIRS && width <= train
+        decreases PAIRS - i
+    {
+        let seed = (i as u32) *% 1013904223u32 +% 7u32;
+        let first = i % 2 == 1;
+        let mut sa = 0u64;
+        let mut sb = 0u64;
+        let a = batch(&samples[0..size], holdout, &mut coeff[0..train],
+                      &mut work, width, calls, seed, first, &mut sa);
+        let b = batch(&samples[0..size], holdout, &mut coeff[0..train],
+                      &mut work, width, calls, seed, !first, &mut sb);
+        if a <= 1 || b <= 1 || sa != sb { return false; }
+        print_uint(train as u64);
+        print_str(" ");
+        print_uint(holdout as u64);
+        print_str(" ");
+        print_uint(width as u64);
+        print_str(" ");
+        print_uint(calls as u64);
+        print_str(" ");
+        print_uint(i as u64);
+        if first { print_str(" cached "); } else { print_str(" refit "); }
+        print_int(if first { b } else { a });
+        print_str(" ");
+        print_int(if first { a } else { b });
+        print_str(" ");
+        print_uint(sa);
+        println();
+        i = i + 1;
+    }
+    true
+}
+
+fn main() -> u8
+    uses io, time
+{
+    print_str("train holdout width calls pair first refit_ms cached_ms checksum");
+    println();
+    if !workload(8, 2, 131072, false) { return 1; }
+    if !workload(16, 4, 65536, true) { return 2; }
+    if !workload(64, 4, 16384, true) { return 3; }
+    0
+}

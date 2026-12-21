@@ -1,0 +1,413 @@
+fn enough(p: Limit, k: usize, c: Limit) -> bool
+    ensures result ==> includes(p, k as int, c)
+{
+    if p.peak == usize::MAX || k > p.peak || c.peak > p.peak - k {
+        return false;
+    }
+    c.held == usize::MAX || (p.held != usize::MAX && k <= p.held && c.held <= p.held - k)
+}
+fn edge(r: &[Limit], h: Hop) -> bool
+    ensures result ==> weighted(r, h)
+{
+    h.src < r.len() && h.dst < r.len() && enough(r[h.src], h.keep, r[h.dst])
+}
+
+pub fn certify(local: &[Limit], links: &[Hop], reports: &[Limit]) -> bool {
+    if local.len() == 0 || local.len() != reports.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < local.len()
+        invariant i <= local.len()
+        invariant forall |j in 0..i| includes(reports[j], 0, local[j])
+        decreases local.len() - i
+    {
+        if !enough(reports[i], 0, local[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < links.len()
+        invariant i <= links.len()
+        invariant forall |j in 0..i| weighted(reports, links[j])
+        decreases links.len() - i
+    {
+        if !edge(&reports, links[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+// 0 unchanged, 1 increased, 2 unrepresentable or malformed.
+fn relax(r: &mut [Limit], h: Hop) -> u8
+    ensures r.len() == old(r).len()
+{
+    if h.src >= r.len() || h.dst >= r.len() {
+        return 2;
+    }
+    let p = r[h.src];
+    let c = r[h.dst];
+    if c.peak >= usize::MAX - h.keep {
+        return 2;
+    }
+    let mut high = p.peak;
+    let mut held = p.held;
+    if c.peak + h.keep > high {
+        high = c.peak + h.keep;
+    }
+    if c.held != usize::MAX {
+        if c.held >= usize::MAX - h.keep {
+            return 2;
+        }
+        if held == usize::MAX || held < c.held + h.keep {
+            held = c.held + h.keep;
+        }
+    }
+    if high == p.peak && held == p.held {
+        return 0;
+    }
+    r[h.src] = Limit { peak: high, held: held };
+    1
+}
+
+pub fn solve(local: &[Limit], links: &[Hop], reports: &mut [Limit], fast: bool) -> bool {
+    if local.len() == 0 || local.len() != reports.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < local.len()
+        invariant i <= local.len() && reports.len() == local.len()
+        decreases local.len() - i
+    {
+        reports[i] = local[i];
+        i = i + 1;
+    }
+    let mut round = 0usize;
+    while round < local.len()
+        invariant round <= local.len() && reports.len() == local.len()
+        decreases local.len() - round
+    {
+        let mut changed = false;
+        i = 0;
+        while i < links.len()
+            invariant i <= links.len() && reports.len() == local.len()
+            decreases links.len() - i
+        {
+            let j = if fast { links.len() - 1 - i } else { i };
+            let update = relax(&mut reports, links[j]);
+            if update == 2 {
+                return false;
+            }
+            if update == 1 {
+                changed = true;
+            }
+            i = i + 1;
+        }
+        if !changed {
+            break;
+        }
+        round = round + 1;
+    }
+    certify(&local, &links, &reports)
+}
+fn graph(fast: bool) -> bool {
+    let base = [
+        Limit { peak: 80, held: usize::MAX },
+        Limit { peak: 48, held: usize::MAX },
+        Limit { peak: 32, held: 16 },
+        Limit { peak: 64, held: usize::MAX },
+    ];
+    let mut h = [
+        Hop { src: 0, dst: 1, keep: 32 },
+        Hop { src: 0, dst: 3, keep: 72 },
+        Hop { src: 1, dst: 2, keep: 48 },
+        Hop { src: 2, dst: 1, keep: 0 },
+    ];
+    let mut r = [Limit { peak: 0, held: 0 }; 4];
+    let looped = solve(&base, &h, &mut r, fast);
+    if looped {
+        return false;
+    }
+    h[3] = Hop { src: 2, dst: 2, keep: 0 };
+    let ok = solve(&base, &h, &mut r, fast);
+    if !ok || r[0].peak != 136 || r[0].held != 96 || r[3].held != usize::MAX {
+        return false;
+    }
+    r[0] = Limit { peak: 136, held: 95 };
+    if certify(&base, &h, &r) {
+        return false;
+    }
+    r[0] = Limit { peak: 135, held: 96 };
+    if certify(&base, &h, &r) {
+        return false;
+    }
+    h[3] = Hop { src: 2, dst: 3, keep: usize::MAX - 63 };
+    let overflow = solve(&base, &h, &mut r, fast);
+    if overflow {
+        return false;
+    }
+    h[3] = Hop { src: 2, dst: 4, keep: 0 };
+    let invalid = solve(&base, &h, &mut r, fast);
+    !invalid
+}
+example graph(true) admits true;
+example graph(false) admits true;
+fn matches(x: Step, d: usize, owner: usize, link: usize, hops: &[Hop], b: Limit) -> bool
+    ensures result ==> mapped(x, d as int, owner as int, link as int, hops, b)
+{
+    if d == usize::MAX || (x.kind != 3 && x.kind != 7 && x.kind != 8) {
+        return true;
+    }
+    if x.arg == usize::MAX {
+        return b.held != usize::MAX && d <= b.held;
+    }
+    link < hops.len() && hops[link].src == owner && hops[link].dst == x.arg && hops[link].keep == d
+}
+
+pub fn attach(
+    p: &[Step],
+    d: &[usize],
+    map: &[usize],
+    links: &[Hop],
+    owner: usize,
+    whole: Limit,
+    local: Limit,
+) -> bool {
+    if map.len() != p.len() || whole.peak != local.peak || !span::certify(&p, &d, whole) {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < p.len()
+        invariant i <= p.len()
+        invariant forall |j in 0..i|
+            mapped(p[j], d[j] as int, owner as int, map[j] as int, links, local)
+        decreases p.len() - i
+    {
+        if !matches(p[i], d[i], owner, map[i], &links, local) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn bindings() -> bool {
+    let p = [
+        Step { kind: 4, arg: 48, bytes: 16 },
+        Step { kind: 3, arg: 2, bytes: 0 },
+        Step { kind: 7, arg: usize::MAX, bytes: 0 },
+    ];
+    let d = [0usize, 48, 48];
+    let map = [0usize; 3];
+    let b = Limit { peak: 48, held: 48 };
+    let mut hops = [Hop { src: 0, dst: 2, keep: 48 }];
+    if !attach(&p, &d, &map, &hops, 0, b, b)
+        || attach(&p, &d, &map, &hops, 1, b, b)
+        || attach(&p, &d, &map, &hops, 0, b, Limit { peak: 48, held: usize::MAX }) {
+        return false;
+    }
+    hops[0] = Hop { src: 0, dst: 2, keep: 47 };
+    if attach(&p, &d, &map, &hops, 0, b, b) {
+        return false;
+    }
+    hops[0] = Hop { src: 0, dst: 1, keep: 48 };
+    !attach(&p, &d, &map, &hops, 0, b, b)
+}
+example bindings() admits true;
+fn join(p: Limit, t: Limit, k: usize) -> Limit
+    ensures result.peak != usize::MAX ==> includes(result, 0, p) && includes(result, k as int, t)
+{
+    let bad = Limit { peak: usize::MAX, held: 0 };
+    if t.peak >= usize::MAX - k {
+        return bad;
+    }
+    let mut peak = p.peak;
+    let mut held = p.held;
+    if t.peak + k > peak {
+        peak = t.peak + k;
+    }
+    if t.held != usize::MAX {
+        if t.held >= usize::MAX - k {
+            return bad;
+        }
+        if held == usize::MAX || held < t.held + k {
+            held = t.held + k;
+        }
+    }
+    Limit { peak: peak, held: held }
+}
+
+pub fn combine(s: &[Limit]) -> Limit {
+    if s.len() != 38 {
+        return Limit { peak: usize::MAX, held: 0 };
+    }
+    let mut t = Limit { peak: 128, held: usize::MAX };
+    let mut i = 0usize;
+    while i < s.len()
+        invariant i <= s.len() && t.peak >= 128
+        invariant forall |j in 0..i| includes(t, if j < 15 { 0 } else { 128 }, s[j])
+        decreases s.len() - i
+    {
+        let k = if i < 15 { 0usize } else { 128usize };
+        let next = join(t, s[i], k);
+        if next.peak == usize::MAX {
+            return next;
+        }
+        assert forall |j in 0..i + 1| includes(next, if j < 15 { 0 } else { 128 }, s[j]) by {
+            if j < i {
+                assert includes(t, if j < 15 { 0 } else { 128 }, s[j]);
+                transitive(next, 0, t, if j < 15 { 0 } else { 128 }, s[j]);
+            } else {
+                assert j == i;
+            }
+        };
+        t = next;
+        i = i + 1;
+    }
+    t
+}
+
+pub fn cost(t: Limit, further: usize) -> usize {
+    if t.held == usize::MAX {
+        return t.peak;
+    }
+    if further == 0 || further >= usize::MAX - t.held {
+        return usize::MAX;
+    }
+    if t.held + further > t.peak {
+        return t.held + further;
+    }
+    t.peak
+}
+
+fn alternative() -> bool {
+    let mut s = [Limit { peak: 0, held: usize::MAX }; 38];
+    s[14] = Limit { peak: 384, held: usize::MAX };
+    s[15] = Limit { peak: 32, held: 16 };
+    let a = combine(&s);
+    if a.peak != 384
+        || a.held != 144
+        || cost(a, 0) != usize::MAX
+        || cost(a, 240) != 384
+        || cost(a, 241) != 385 {
+        return false;
+    }
+    if cost(a, usize::MAX) != usize::MAX {
+        return false;
+    }
+    s[15] = Limit { peak: usize::MAX - 128, held: 0 };
+    combine(&s).peak == usize::MAX
+}
+example alternative() admits true;
+fn witness(flags: &[u8], links: &[Hop], mark: &[u8], via: &[usize], i: usize) -> bool
+    requires flags.len() == mark.len() && mark.len() == via.len() && i < mark.len()
+    ensures result ==> reason(flags, links, mark, via, i as int)
+{
+    if flags[i] > mark[i] || mark[i] > 2 {
+        return false;
+    }
+    if flags[i] == mark[i] {
+        return true;
+    }
+    let j = via[i];
+    if j >= links.len() {
+        return false;
+    }
+    let h = links[j];
+    h.src == i && i < h.dst && h.dst < mark.len() && mark[h.dst] == mark[i]
+}
+
+pub fn explain(
+    local: &[Limit],
+    flags: &[u8],
+    links: &[Hop],
+    mark: &mut [u8],
+    via: &mut [usize],
+) -> bool {
+    if local.len() != flags.len() || mark.len() != flags.len() || via.len() != mark.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < local.len()
+        invariant i <= local.len() && mark.len() == local.len() && via.len() == mark.len()
+        invariant forall |j in 0..i| marked(flags, local, j as int)
+        decreases local.len() - i
+    {
+        if flags[i] != 0 && local[i].held == usize::MAX {
+            return false;
+        }
+        assert marked(flags, local, i as int);
+        mark[i] = flags[i];
+        via[i] = usize::MAX;
+        i = i + 1;
+    }
+    i = links.len();
+    while i > 0
+        invariant i <= links.len() && mark.len() == local.len() && via.len() == mark.len()
+        decreases i
+    {
+        i = i - 1;
+        let h = links[i];
+        if h.src >= h.dst || h.dst >= mark.len() {
+            return false;
+        }
+        if mark[h.src] < mark[h.dst] {
+            let stronger = mark[h.dst];
+            mark[h.src] = stronger;
+            via[h.src] = i;
+        }
+    }
+    i = 0;
+    while i < local.len()
+        invariant i <= local.len()
+        invariant forall |j in 0..i| reason(flags, links, mark, via, j as int)
+        decreases local.len() - i
+    {
+        if !witness(&flags, &links, &mark, &via, i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < links.len()
+        invariant i <= links.len()
+        invariant forall |j in 0..i| dominates(links, mark, j as int)
+        decreases links.len() - i
+    {
+        let h = links[i];
+        if h.src >= h.dst || h.dst >= mark.len() || mark[h.src] < mark[h.dst] {
+            return false;
+        }
+        assert dominates(links, mark, i as int);
+        i = i + 1;
+    }
+    true
+}
+
+fn reasons() -> bool {
+    let mut b = [Limit { peak: 16, held: usize::MAX }; 3];
+    let mut e = [Hop { src: 0, dst: 1, keep: 16 }, Hop { src: 1, dst: 2, keep: 0 }];
+    let flags = [0u8, 0, 2];
+    let mut mark = [0u8; 3];
+    let mut via = [0usize; 3];
+    let bad = explain(&b, &flags, &e, &mut mark, &mut via);
+    if bad {
+        return false;
+    }
+    b[2] = Limit { peak: 16, held: 0 };
+    let pass = explain(&b, &flags, &e, &mut mark, &mut via);
+    if !pass || mark[0] != 2 || via[0] != 0 || via[1] != 1 {
+        return false;
+    }
+    via[0] = 1;
+    if witness(&flags, &e, &mark, &via, 0) {
+        return false;
+    }
+    e[1] = Hop { src: 1, dst: 0, keep: 0 };
+    let cycle = explain(&b, &flags, &e, &mut mark, &mut via);
+    !cycle
+}
+example reasons() admits true;

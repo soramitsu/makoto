@@ -1,0 +1,88 @@
+use wander::Band;
+use wander::Sample;
+use wander::Visit;
+use wander::Model;
+
+spec fn regular(log: Seq<Sample>, i: int) -> bool {
+    0 <= i && i < log.len() && log[i].value.lo <= log[i].value.hi
+}
+spec fn step(log: Seq<Sample>, s: Seq<usize>, j: int) -> bool {
+    if j < 0 || j >= s.len() {
+        false
+    } else {
+        s[j] < log.len()
+            && regular(log, s[j] as int)
+            && (j == 0 || (s[j - 1] < log.len() && log[s[j - 1]].value.hi < log[s[j]].value.lo))
+    }
+}
+/// The first k indices give nonempty, pairwise disjoint reading
+/// intervals in strictly increasing order.
+pub spec fn packed(log: Seq<Sample>, scratch: Seq<usize>, k: int) -> bool {
+    0 <= k && k <= scratch.len() && (forall |i in 0..k| step(log, scratch, i))
+}
+spec fn used(path: Seq<Visit>, s: Seq<usize>, i: int) -> int {
+    if i < 0 || i >= s.len() || s[i] >= path.len() { -1 } else { path[s[i]].state as int }
+}
+spec fn below(path: Seq<Visit>, s: Seq<usize>, n: int, k: int) -> int
+    decreases n
+{
+    if n <= 0 {
+        0
+    } else {
+        below(path, s, n - 1, k) + (if used(path, s, n - 1) < k { 1 } else { 0 })
+    }
+}
+
+spec fn eligible(log: Seq<Sample>, j: int, has: bool, last: int) -> bool {
+    regular(log, j) && (!has || last < log[j].value.lo)
+}
+spec fn beats(log: Seq<Sample>, x: int, i: int, has: bool, last: int) -> bool {
+    0 <= x && (eligible(log, i, has, last) ==> x < log.len() && log[x].value.hi <= log[i].value.hi)
+}
+spec fn best(log: Seq<Sample>, x: int, has: bool, last: int) -> bool {
+    0 <= x
+        && x <= log.len()
+        && (x < log.len() ==> eligible(log, x, has, last))
+        && (forall |i in 0..log.len()| beats(log, x, i, has, last))
+}
+spec fn taken(log: Seq<Sample>, s: Seq<usize>, k: int, edge: int) -> bool {
+    packed(log, s, k) && (k > 0 ==> s[k - 1] < log.len() && log[s[k - 1]].value.hi == edge)
+}
+// A competing certificate. Each nonempty reading contains one of
+// the k chosen right endpoints.
+spec fn meets(log: Seq<Sample>, x: int, i: int) -> bool {
+    0 <= x
+        && x < log.len()
+        && regular(log, i)
+        && log[i].value.lo <= log[x].value.hi
+        && log[x].value.hi <= log[i].value.hi
+}
+spec fn hit(log: Seq<Sample>, s: Seq<usize>, k: int, i: int) -> bool
+    decreases k
+{
+    if k <= 0 {
+        false
+    } else if k > s.len() {
+        false
+    } else {
+        hit(log, s, k - 1, i) || meets(log, s[k - 1] as int, i)
+    }
+}
+spec fn covered(log: Seq<Sample>, s: Seq<usize>, k: int, i: int) -> bool {
+    regular(log, i) ==> hit(log, s, k, i)
+}
+spec fn through(log: Seq<Sample>, s: Seq<usize>, k: int, edge: int, i: int) -> bool {
+    (!eligible(log, i, k > 0, edge) ==> covered(log, s, k, i))
+}
+pub spec fn complete(log: Seq<Sample>, s: Seq<usize>, k: int) -> bool {
+    packed(log, s, k)
+        && k <= log.len()
+        && (forall |i in 0..log.len()| k == log.len() || covered(log, s, k, i))
+}
+pub fn bound(log: &[Sample], scratch: &mut [usize], fast: bool) -> usize
+    requires scratch.len() == log.len()
+    ensures scratch.len() == old(scratch).len() && result <= log.len()
+    ensures packed(log, scratch, result as int)
+    ensures complete(log, scratch, result as int);
+example bound([], [] => [], true) admits 0;
+example bound([], [] => [], false) forbids 1;

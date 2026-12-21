@@ -1,0 +1,221 @@
+// Equality of sampled completions is the only test for merging histories.
+// A state stores one representative prefix during fitting. The frozen
+// machine retains only its two observed outputs and successor indices.
+#[derive(Copy)]
+struct Profile {
+    words: [u32; PROBES],
+}
+
+struct Frontier {
+    count: usize,
+    prefix: [u128; WIDTH],
+    answers: [Profile; WIDTH],
+}
+
+fn frontier() -> Frontier {
+    let blank = Profile { words: [0; PROBES] };
+    Frontier { count: 0, prefix: [0; WIDTH], answers: [blank; WIDTH] }
+}
+
+fn intern(next: &mut Frontier, prefix: u128, profile: &Profile) -> usize {
+    let n = next.count;
+    if n > WIDTH { return WIDTH; }
+    for i in 0usize..n {
+        let saved = next.answers[i];
+        let mut same = true;
+        for k in 0usize..PROBES {
+            if saved.words[k] != profile.words[k] { same = false; break; }
+        }
+        if same { return i; }
+    }
+    if n < WIDTH {
+        next.answers[n] = profile;
+        next.prefix[n] = prefix;
+        next.count = n +% 1;
+    }
+    n
+}
+
+// Select the parts that can influence this portion of the answer.
+// A position is emitted on its last observed dependency, exactly once.
+struct Schedule {
+    n: usize,
+    tests: [usize; LIMIT],
+    later: [u32; LIMIT],
+    suffix: [u128; LIMIT],
+}
+
+fn schedule(plan: &Plan, count: usize, group: u32) -> Schedule {
+    let mut s = Schedule { n: 0, tests: [0; LIMIT], later: [0; LIMIT], suffix: [0; LIMIT] };
+    let mut pending = 0u32;
+    let mut remaining = 0u128;
+    if count <= LIMIT {
+        for k in 0usize..count {
+            let index = count -% k -% 1;
+            if index < LIMIT {
+                let i = plan.order[index];
+                let slot = s.n;
+                if i < LIMIT && slot < LIMIT && (plan.impact[i] & group) != 0 {
+                    s.tests[slot] = i;
+                    s.later[slot] = pending;
+                    s.suffix[slot] = remaining;
+                    s.n = slot +% 1;
+                    pending = pending | (plan.impact[i] & group);
+                    remaining = remaining | (1u128 <<% (i as% u32));
+                }
+            }
+        }
+    }
+    s
+}
+
+fn build_stream(model: &mut Frozen, plan: &Plan, group: u32,
+                audit: &Frozen, stats: &mut Evidence) -> bool {
+    let s = schedule(&plan, model.moves.count, group);
+    let streams = model.count;
+    if streams >= 32 || s.n == 0 || s.n > LIMIT { return false; }
+    model.roots[streams] = model.used;
+    let mut current = frontier();
+    current.count = 1;
+    let mut pending = group;
+    for level in 0usize..s.n {
+        let index = s.n -% level -% 1;
+        if index >= LIMIT { return false; }
+        let part = s.tests[index];
+        if part >= LIMIT { return false; }
+        let later = s.later[index];
+        let emit = pending & (!later);
+        let bit = 1u128 <<% (part as% u32);
+        let size = current.count;
+        let start = model.used;
+        let offset = start +% size;
+        if size > WIDTH || start >= STATES || offset > STATES { return false; }
+        if size > stats.widest { stats.widest = size; }
+        let mut next = frontier();
+        for i in 0usize..size {
+            let slot = start +% i;
+            if slot >= STATES { return false; }
+            let mut node = Node { part: part, low: STATES, high: STATES, emit: emit, off: 0, on: 0 };
+            for side in 0usize..2 {
+                let prefix = if side == 0 { current.prefix[i] } else { current.prefix[i] | bit };
+                let mut profile = Profile { words: [0; PROBES] };
+                let mut value = 0u32;
+                for k in 0usize..PROBES {
+                    if k >= plan.count { break; }
+                    let input = prefix | (plan.probes[k] & s.suffix[index]);
+                    let y = observe(&model.moves, input, &audit, &mut stats);
+                    if k == 0 { value = y & emit; }
+                    if later == 0 { break; }
+                    profile.words[k] = y & later;
+                }
+                let mut dest = STATES;
+                if later != 0 {
+                    let num = intern(&mut next, prefix, &profile);
+                    if num >= WIDTH || offset +% num >= STATES { return false; }
+                    dest = offset +% num;
+                }
+                if side == 0 { node.off = value; node.low = dest; }
+                else { node.on = value; node.high = dest; }
+            }
+            model.nodes[slot] = node;
+        }
+        current = next;
+        pending = later;
+        model.used = offset;
+    }
+    model.count = streams +% 1;
+    pending == 0
+}
+
+// Start with the full word. If the frontier overflows, separate only
+// positions distinguished by observed responses and retry the same
+// construction on those disjoint groups.
+fn assemble(model: &mut Frozen, audit: &Frozen, stats: &mut Evidence) -> bool {
+    let mut moves = empty_moves();
+    let layout = stats.layout;
+    let task = stats.task;
+    let replay = stats.replay;
+    let found = screen(&audit, &mut stats, &mut moves, layout, task, replay);
+    if !found { return false; }
+    let mut plan = empty_plan();
+    let ready = measure(&mut plan, &moves, &audit, &mut stats);
+    if !ready { return false; }
+    model.moves = moves;
+    model.base = plan.answers[0] & (!plan.variable);
+    model.count = 0;
+    model.used = 0;
+    if plan.variable == 0 { return true; }
+    let complete = build_stream(&mut model, &plan, plan.variable, &audit, &mut stats);
+    if complete { return true; }
+    model.used = 0;
+    let mut remaining = plan.variable;
+    for pass in 0usize..32 {
+        if remaining == 0 { break; }
+        let first = remaining & (0u32 -% remaining);
+        let mut group = remaining;
+        for k in 0usize..PROBES {
+            let response = plan.answers[k];
+            if (response & first) == 0 { group = group & (!response); }
+            else { group = group & response; }
+        }
+        if group == 0 || group == plan.variable { return false; }
+        let ok = build_stream(&mut model, &plan, group, &audit, &mut stats);
+        if !ok { return false; }
+        remaining = remaining & (!group);
+    }
+    remaining == 0
+}
+
+// One refinement, driven exclusively by prediction errors on queries
+// already made. Audit the final machine against BOTH query sequences.
+fn fit(model: &mut Frozen, stats: &mut Evidence, layout: u8, task: u8) -> bool {
+    stats = evidence();
+    stats.layout = layout;
+    stats.task = task;
+    let mut other = empty_model();
+    let ok = assemble(&mut model, &other, &mut stats);
+    if !ok { return false; }
+    let mut check = evidence();
+    check.layout = layout;
+    check.task = task;
+    check.replay = true;
+    check.collect = true;
+    let done = assemble(&mut other, &model, &mut check);
+    stats.errors = check.errors;
+    if !done || check.initial != stats.initial || check.screening != stats.screening
+        || check.calls != stats.calls || other.used != model.used
+        || other.count != model.count { return false; }
+    if check.errors == 0 { return true; }
+    if check.added == 0 { return false; }
+    stats.prior_errors = check.errors;
+    stats.added = check.added;
+    stats.examples = check.examples;
+    let improved = assemble(&mut model, &other, &mut stats);
+    if !improved { return false; }
+    let mut audit = evidence();
+    audit.layout = layout;
+    audit.task = task;
+    audit.replay = true;
+    let original = assemble(&mut other, &model, &mut audit);
+    if !original { return false; }
+    audit.added = stats.added;
+    audit.examples = stats.examples;
+    let revised = assemble(&mut other, &model, &mut audit);
+    stats.errors = audit.errors;
+    revised && audit.errors == 0 && audit.initial == stats.initial
+        && audit.screening == stats.screening && audit.calls == stats.calls
+        && other.used == model.used && other.count == model.count
+}
+
+#[test]
+fn merge_only_equal_completions() {
+    let mut next = frontier();
+    let mut profile = Profile { words: [0; PROBES] };
+    profile.words[0] = 17;
+    let a = intern(&mut next, 4, &profile);
+    let b = intern(&mut next, 7, &profile);
+    profile.words[PROBES - 1] = 4294967295;
+    let c = intern(&mut next, 5, &profile);
+    assert a == 0 && b == a && c == 1 && next.count == 2;
+    assert next.prefix[0] == 4 && next.prefix[1] == 5;
+}

@@ -624,6 +624,10 @@ impl<'a> Printer<'a> {
         }
         match &it.kind {
             ItemKind::Fn(f) => {
+                if f.constant.is_some() {
+                    self.tok("const");
+                    self.space();
+                }
                 if f.partial.is_some() {
                     self.tok("partial");
                     self.space();
@@ -808,7 +812,18 @@ impl<'a> Printer<'a> {
                 self.tok("use");
                 self.space();
                 self.path_prefix(&u.module);
-                self.tok(&u.name.name);
+                match &u.names {
+                    UseNames::One(name) => self.tok(&name.name),
+                    // Keep a note on an imported name beside that name, even
+                    // when the whole group would otherwise fit on one line.
+                    UseNames::Group { names, span } if self.comments.get(self.next_comment).is_some_and(|c| c.span.lo < span.hi) => {
+                        self.vertical(names, |p, n, last| {
+                            p.tok(&n.name);
+                            p.vertical_comma(last);
+                        });
+                    }
+                    UseNames::Group { names, .. } => self.list("{", "}", names, true, |p, n| p.tok(&n.name)),
+                }
                 self.tok(";");
             }
             ItemKind::Mod(m) => {

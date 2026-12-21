@@ -1,0 +1,91 @@
+// u and h are entry stack pointers. At a displacement x the active
+// bytes of the first stack are [u-x, u). The guard is a minimum gap.
+pub spec fn safe(u: int, a: int, h: int, b: int, g: int) -> bool {
+    0 <= a
+        && a <= u
+        && u <= usize::MAX
+        && 0 <= b
+        && b <= h
+        && h <= usize::MAX
+        && 0 <= g
+        && (u + g <= h - b || h + g <= u - a)
+}
+
+/// Check the two maximum reservations once, in either address order.
+pub fn prepare(
+    user_top: usize,
+    user_cap: usize,
+    handler_top: usize,
+    handler_cap: usize,
+    guard: usize,
+) -> bool
+    ensures result
+        == safe(
+            user_top as int,
+            user_cap as int,
+            handler_top as int,
+            handler_cap as int,
+            guard as int,
+        );
+
+/// On a checked and unchanged layout only the new displacements matter.
+pub fn admits(user_cap: usize, handler_cap: usize, x: usize, y: usize) -> bool
+    ensures result == (x <= user_cap && y <= handler_cap);
+
+/// Recheck all inputs before accepting this pair of displacements.
+pub fn checked(u: usize, a: usize, h: usize, b: usize, g: usize, x: usize, y: usize) -> bool
+    ensures result == (safe(u as int, a as int, h as int, b as int, g as int) && x <= a && y <= b)
+    ensures result ==> safe(u as int, x as int, h as int, y as int, g as int);
+
+/// Use an established layout certificate to compute both current SPs.
+pub fn pointers(
+    u: usize,
+    a: usize,
+    h: usize,
+    b: usize,
+    g: usize,
+    x: usize,
+    y: usize,
+) -> Option<[usize; 2]>
+    requires safe(u as int, a as int, h as int, b as int, g as int)
+    ensures match result {
+        Some(z) => x <= a
+            && y <= b
+            && z[0] == u - x
+            && z[1] == h - y
+            && (u + g <= z[1] || h + g <= z[0]),
+        None => x > a || y > b,
+    };
+
+example prepare(256, 160, 512, 224, 32) admits true;
+example prepare(256, 160, 512, 224, 33) forbids true;
+example prepare(512, 224, 256, 160, 32) admits true;
+example prepare(512, 224, 256, 160, 33) admits false;
+example prepare(64, 65, 1024, 256, 0) admits false;
+example prepare(1024, 256, 64, 65, 0) forbids true;
+example prepare(128, 128, 256, 128, 0) admits true;
+example prepare(128, 128, 256, 129, 0) admits false;
+example prepare(256, 129, 128, 128, 0) admits false;
+example prepare(256, 1, 256, 1, 0) admits false;
+example prepare(0, 0, 0, 0, 0) admits true;
+example prepare(0, 0, 0, 0, 1) admits false;
+example prepare(0, 0, usize::MAX, 0, usize::MAX) admits true;
+example prepare(usize::MAX, 0, 0, 0, usize::MAX) admits true;
+example prepare(1, 1, usize::MAX, 0, usize::MAX) forbids true;
+example prepare(usize::MAX, 1, 1, 1, usize::MAX) admits false;
+example prepare(usize::MAX, usize::MAX, 0, 0, 0) admits true;
+example prepare(usize::MAX, usize::MAX, 1, 1, 0) admits false;
+example admits(160, 224, 160, 224) admits true;
+example admits(160, 224, 161, 0) admits false;
+example admits(160, 224, 0, 225) forbids true;
+example checked(256, 160, 512, 224, 32, 80, 112) admits true;
+example checked(256, 160, 512, 224, 33, 0, 0) admits false;
+example checked(256, 160, 512, 224, 32, 161, 0) forbids true;
+example pointers(256, 160, 512, 224, 32, 80, 112) admits Some([176, 400]);
+example pointers(512, 224, 256, 160, 32, 224, 160) admits Some([288, 96]);
+example pointers(256, 160, 512, 224, 32, 0, 0) admits Some([256, 512]);
+example pointers(256, 160, 512, 224, 32, 161, 0) admits None;
+example pointers(256, 160, 512, 224, 32, 0, 225) forbids Some([256, 287]);
+example prepare(128, 128, 128, 0, 0) admits true;
+example prepare(128, 0, 128, 128, 0) admits true;
+example prepare(128, 0, 128, 128, 1) admits false;

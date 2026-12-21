@@ -1,0 +1,61 @@
+use frames::Op;
+
+/// Compute peak SP displacement for the three symbols of the indexed
+/// dispatch graph in callee-first order. Zero means unsupported input.
+pub fn indexed(text: &[u8], leaf: &[u8], path: &[u8], dispatch: &[u8]) -> [usize; 3]
+    ensures text.len() == 0 ==> result[2] == 0
+    ensures result[2] == 0 || (result[0] > 0 && result[1] > 0);
+
+example indexed([], b"a", b"b", b"c") admits [0,0,0];
+example indexed([], [], [], []) forbids [1,2,3];
+
+/// The consuming visitor uses the empty-link destructor contract. Report
+/// only the generated frames, ending at the runtime heap-free boundary.
+pub fn owned(text: &[u8], visitor: &[u8]) -> usize
+    ensures text.len() < 25 ==> result == 0
+    ensures result == 0 || result >= 32;
+
+example owned([], b"f") admits 0;
+example owned(b"_mk_fn29:\n", b"_mk_fn29") forbids 128;
+
+// Two nested calls, each made with the caller's frame still present.
+example indexed(b"_l:\n0000000000000010\tsub\tsp, sp, #0x10\n0000000000000014\tadd\tsp, sp, #0x10\n0000000000000018\tret\n_p:\n0000000000000020\tsub\tsp, sp, #0x20\n0000000000000024\tbl\t_l\n0000000000000028\tadd\tsp, sp, #0x20\n000000000000002c\tret\n_d:\n0000000000000030\tsub\tsp, sp, #0x10\n0000000000000034\tbl\t_p\n0000000000000038\tadd\tsp, sp, #0x10\n000000000000003c\tret\n",
+                b"_l", b"_p", b"_d") admits [16,48,64];
+example indexed(b"_l:\n0000000000000010\tsub\tsp, sp, #0x10\n0000000000000014\tbl\t_l\n0000000000000018\tret\n",
+                b"_l", b"_p", b"_d") admits [0,0,0];
+
+/// The result gives the routine count, instruction count and maximum
+/// stack displacement in bytes. Zero routines means rejection, including
+/// an unresolved allocator or a call cycle. A leaf can use zero bytes.
+pub fn closed(text: &[u8], entry: &[u8]) -> [usize; 3]
+    ensures result[0] <= 64 && result[1] <= 2048
+    ensures result[0] == 0 ==> result[1] == 0 && result[2] == 0
+    ensures result[0] != 0 ==> text.len() > 0 && entry.len() > 0 && result[1] > 0;
+
+example closed([], b"_tree") forbids [1,1,0];
+example closed(b"_tree:\n0000000000000010\tret\n", b"_tree") admits [1,1,0];
+example closed(b"_tree:\n0000000000000010\tsub\tsp, sp, #0x10\n0000000000000014\tbl\t_pool\n0000000000000018\tadd\tsp, sp, #0x10\n000000000000001c\tret\n_pool:\n0000000000000020\tsub\tsp, sp, #0x20\n0000000000000024\tadd\tsp, sp, #0x20\n0000000000000028\tret\n", b"_tree") admits [2,7,48];
+example closed(b"_tree:\n0000000000000010\tb\t_pool\n_pool:\n0000000000000020\tret\n", b"_tree") admits [2,2,0];
+example closed(b"_tree:\n0000000000000010\tbl\t_malloc\n0000000000000014\tret\n", b"_tree") admits [0,0,0];
+example closed(b"_tree:\n0000000000000010\tbl\t_tree\n0000000000000014\tret\n", b"_tree") admits [0,0,0];
+example closed(b"_tree:\n0000000000000010\tsub\tsp, sp, #0x10\n0000000000000014\tret\n", b"_tree") admits [0,0,0];
+
+/// Recognize the aligned, frameless runtime path to the host free stub.
+pub fn release_path(text: &[u8], alignment: usize) -> bool
+    ensures result ==> alignment == 8 && text.len() >= 7;
+
+example release_path([], 8) forbids true;
+example release_path(b"_mk_heap_free:\n", 0) forbids true;
+example release_path(b"_mk_heap_free:\n0000000000000010\tcbz\tx2, 0x2c\n0000000000000014\tcmp\tx2, #0x1, lsl #12\n0000000000000018\tb.hi\t0x2c\n000000000000001c\tsub\tx8, x2, #0x1\n0000000000000020\tand\tx8, x2, x8\n0000000000000024\tcbnz\tx8, 0x2c\n0000000000000028\tb\t0x1000 ; symbol stub for: _free\n", 8) admits true;
+
+/// Check the closed, inlined free-list loop including its saved pairs,
+/// scratch access, and the unique SP-derived address in x21.
+pub fn pooled(text: &[u8], entry: &[u8]) -> [usize; 3]
+    ensures result[0] == 0 ==> result[1] == 0 && result[2] == 0
+    ensures result[0] != 0 ==> result[0] == 1 && result[1] > 0 && result[2] == 112
+    ensures result[0] != 0 ==> text.len() > 0 && entry.len() > 0;
+
+example pooled([], b"_pool") forbids [1,19,112];
+example pooled(b"_pool:\n0000000000000010\tret\n", b"_pool") admits [0,0,0];
+example pooled(b"_pool:\n0000000000000010\tsub\tsp, sp, #0x70\n0000000000000014\tstp\tx28, x27, [sp, #0x10]\n0000000000000018\tstp\tx26, x25, [sp, #0x20]\n000000000000001c\tstp\tx24, x23, [sp, #0x30]\n0000000000000020\tstp\tx22, x21, [sp, #0x40]\n0000000000000024\tstp\tx20, x19, [sp, #0x50]\n0000000000000028\tstp\tx29, x30, [sp, #0x60]\n000000000000002c\tadd\tx21, sp, #0x8\n0000000000000030\tstr\tx8, [x21]\n0000000000000034\tldr\tx8, [sp, #0x8]\n0000000000000038\tcbnz\tx8, 0x30\n000000000000003c\tldp\tx29, x30, [sp, #0x60]\n0000000000000040\tldp\tx20, x19, [sp, #0x50]\n0000000000000044\tldp\tx22, x21, [sp, #0x40]\n0000000000000048\tldp\tx24, x23, [sp, #0x30]\n000000000000004c\tldp\tx26, x25, [sp, #0x20]\n0000000000000050\tldp\tx28, x27, [sp, #0x10]\n0000000000000054\tadd\tsp, sp, #0x70\n0000000000000058\tret\n", b"_pool") admits [1,19,112];
+example pooled(b"_pool:\n0000000000000010\tsub\tsp, sp, #0x70\n0000000000000014\tstp\tx28, x27, [sp, #0x10]\n0000000000000018\tstp\tx26, x25, [sp, #0x20]\n000000000000001c\tstp\tx24, x23, [sp, #0x30]\n0000000000000020\tstp\tx22, x21, [sp, #0x40]\n0000000000000024\tstp\tx20, x19, [sp, #0x50]\n0000000000000028\tstp\tx29, x30, [sp, #0x60]\n000000000000002c\tadd\tx21, sp, #0x8\n0000000000000030\tstr\tx8, [x21, #0x10]\n0000000000000034\tldr\tx8, [sp, #0x8]\n0000000000000038\tcbnz\tx8, 0x30\n000000000000003c\tldp\tx29, x30, [sp, #0x60]\n0000000000000040\tldp\tx20, x19, [sp, #0x50]\n0000000000000044\tldp\tx22, x21, [sp, #0x40]\n0000000000000048\tldp\tx24, x23, [sp, #0x30]\n000000000000004c\tldp\tx26, x25, [sp, #0x20]\n0000000000000050\tldp\tx28, x27, [sp, #0x10]\n0000000000000054\tadd\tsp, sp, #0x70\n0000000000000058\tret\n", b"_pool") admits [0,0,0];

@@ -1,0 +1,92 @@
+pub struct State {
+    pub valid: bool,
+    pub intensity: u8,
+    pub active: u8,
+}
+
+pub spec fn message(x: Seq<u8>, send: Seq<u32>, i: int) -> int {
+    if i < 0 || i >= send.len() || send[i] >= x.len() { 0 }
+    else { x[send[i] as int] as int }
+}
+
+pub spec fn prefix(nodes: int, send: Seq<u32>, recv: Seq<u32>, n: int) -> bool
+    decreases n
+{
+    if n <= 0 { true } else if n > send.len() || n > recv.len() { false } else {
+        prefix(nodes, send, recv, n - 1) && send[n - 1] < nodes && recv[n - 1] < nodes
+    }
+}
+
+pub spec fn legal(nodes: int, send: Seq<u32>, recv: Seq<u32>) -> bool {
+    0 < nodes && nodes <= 4096 && send.len() <= 4096 && send.len() == recv.len()
+    && prefix(nodes, send, recv, send.len())
+}
+
+pub spec fn sum(x: Seq<u8>, send: Seq<u32>, n: int) -> int
+    decreases n
+{
+    if n <= 0 { 0 } else { sum(x, send, n - 1) + message(x, send, n - 1) }
+}
+
+pub spec fn clip(x: int) -> int {
+    if x > 255 { 255 } else { x }
+}
+
+pub spec fn occupied(x: Seq<u8>, send: Seq<u32>, recv: Seq<u32>, n: int, target: int) -> bool
+    decreases n
+{
+    if n <= 0 { false } else if n > recv.len() { false } else {
+        occupied(x, send, recv, n - 1, target)
+        || (recv[n - 1] == target && message(x, send, n - 1) > 0)
+    }
+}
+
+/// Count each destination at its first strictly positive incoming edge.
+pub spec fn sites(x: Seq<u8>, send: Seq<u32>, recv: Seq<u32>, n: int) -> int
+    decreases n
+{
+    if n <= 0 { 0 } else if n > recv.len() { 0 } else {
+        let prev = sites(x, send, recv, n - 1);
+        if message(x, send, n - 1) > 0 && !occupied(x, send, recv, n - 1, recv[n - 1] as int) {
+            prev + 1
+        } else { prev }
+    }
+}
+
+
+pub fn readout(x: &[u8], send: &[u32], recv: &[u32]) -> State
+    ensures result.valid == legal(x.len(), send@, recv@)
+    ensures !result.valid ==> result.intensity == 0 && result.active == 0
+    ensures result.valid ==> result.intensity == clip(sum(x@, send@, send.len()))
+    ensures result.valid ==> result.active == clip(sites(x@, send@, recv@, send.len()))
+    ensures result.active <= result.intensity;
+
+example readout([1], [0], [0]) admits State { valid: true, intensity: 1, active: 1 };
+example readout([1], [0], [1]) forbids State { valid: true, intensity: 1, active: 1 };
+
+pub spec fn length(a: int, b: int, steps: int) -> int {
+    let stop = 263 + 3 * a + 2 * b;
+    if steps < stop { steps } else { stop }
+}
+
+pub fn graph(x: &[u8], send: &[u32], recv: &[u32], steps: usize) -> Vec<[u8; 2]>
+    uses alloc
+    ensures result.len() <= steps && result.len() <= 1538
+    ensures steps == 0 ==> capacity(result) == 0
+    ensures !legal(x.len(), send@, recv@) ==> result.len() == 0 && capacity(result) == 0
+    ensures legal(x.len(), send@, recv@) ==>
+        result.len() == length(clip(sum(x@, send@, send.len())),
+                               clip(sites(x@, send@, recv@, send.len())), steps as int)
+        || (result.len() == 0 && capacity(result) == 0);
+
+example graph([1], [0], [0], 1) admits [[1, 1]];
+example graph([1], [0], [1], 1) forbids [[1, 1]];
+
+example graph([200, 90], [0, 1], [1, 1], 2) admits [[255, 1], [255, 1]];
+example graph([255, 1], [0, 1], [1, 0], 1) admits [[255, 2]];
+example graph([0, 8], [0, 1], [0, 1], 1) admits [[8, 1]];
+example graph([1, 2], [], [], 1) admits [[0, 0]];
+example readout([], [], []) admits State { valid: false, intensity: 0, active: 0 };
+example readout([1], [0, 0], [0]) admits State { valid: false, intensity: 0, active: 0 };
+example graph([1], [1], [0], 1) forbids [[0, 0]];
+example graph([1], [0], [0], 1) forbids [[1, 1], [1, 1]];

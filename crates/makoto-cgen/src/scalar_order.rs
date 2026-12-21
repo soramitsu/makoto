@@ -125,7 +125,106 @@ pub(super) fn recognize(f: &Func, body: &[Stmt]) -> Option<Order> {
     })
 }
 
+// An equality guard chooses which of two integer keys to rank. Match both
+// complete arms, including the value arguments and the common result slot.
+fn rank_call(block: &[Stmt], args: [LocalId; 2], dst: LocalId) -> Option<FnId> {
+    let [call, save] = block else { return None };
+    let Call {
+        dst: Some(local),
+        callee: Callee::Fn(id),
+        args: actual,
+        ghost_args,
+    } = &call.kind
+    else {
+        return None;
+    };
+    (*local == dst
+        && ghost_args.is_empty()
+        && actual.as_slice() == args.map(|arg| Arg::Value(Copy(arg)))
+        && bind(save, LocalId(5), Copy(dst)))
+    .then_some(*id)
+}
+
+pub(super) fn pair(program: &Program, f: &Func, body: &[Stmt]) -> Option<Order> {
+    let [eq, branch, ret] = body else { return None };
+    if f.params.len() != 4
+        || f.locals.len() != 8
+        || f.params.iter().enumerate().any(|(i, p)| {
+            p.local.index() != i || p.mode != ParamMode::Value || f.locals[i].ty != f.locals[0].ty
+        })
+        || binary(eq, BinOp::Eq, Copy(LocalId(0)), Copy(LocalId(2)))? != LocalId(4)
+        || !returns(ret, Copy(LocalId(5)))
+    {
+        return None;
+    }
+    let (tie, different) = arms(branch, LocalId(4))?;
+    let id = rank_call(tie, [LocalId(1), LocalId(3)], LocalId(6))?;
+    if rank_call(different, [LocalId(0), LocalId(2)], LocalId(7))? != id {
+        return None;
+    }
+    let cmp = program.fns.get(id.index())?;
+    if cmp.partial
+        || cmp.clear_registers
+        || !cmp.effects.is_empty()
+        || cmp.trait_contract.is_some()
+        || !cmp.decreases.is_empty()
+        || !cmp.requires.is_empty()
+    {
+        return None;
+    }
+    let order = recognize(cmp, cmp.body.as_deref()?)?;
+    (!order.reverse_low && f.locals[0].ty == Ty::Int(order.input) && f.ret == cmp.ret)
+        .then_some(order)
+}
+
 impl Order {
+    // Provide the native order when the rank is a direct comparison of
+    // the inputs. A transformed low half must keep its own key mapping.
+    pub(super) fn emit_ordering(&self, code: &mut Code, name: &str) {
+        if self.reverse_low {
+            return;
+        }
+        let ty = self.input.name();
+        code.line("#[inline(always)]");
+        code.line("#[allow(dead_code)]");
+        code.begin(&format!(
+            "pub fn ordering_{name}(v0: {ty}, v1: {ty}) -> ::core::cmp::Ordering"
+        ));
+        code.line("v0.cmp(&v1)");
+        code.end();
+    }
+
+    fn select_pair(&self, code: &mut Code) {
+        // All four operands are already values. Select the decisive keys
+        // before comparing, so a mixed tie pattern can use conditional moves.
+        code.line("let tied = v0 == v2;");
+        code.line("let left = if tied { v1 } else { v0 };");
+        code.line("let right = if tied { v3 } else { v2 };");
+    }
+
+    // None represents repeating each first word as its own last word.
+    // The order of (a,a) and (b,b) is exactly the order of a and b.
+    pub(super) fn emit_optional_tail(&self, code: &mut Code, name: &str) {
+        let t = self.input.name();
+        code.line("#[inline(always)]");
+        code.begin(&format!(
+            "pub fn ordering_{name}(v0: {t}, v2: {t}, tails: Option<({t}, {t})>) -> ::core::cmp::Ordering"
+        ));
+        code.line("let Some((v1, v3)) = tails else { return v0.cmp(&v2); };");
+        self.select_pair(code);
+        code.line("left.cmp(&right)");
+        code.end();
+    }
+
+    pub(super) fn emit_pair(&self, code: &mut Code) {
+        self.select_pair(code);
+        code.line(format!(
+            "(left.cmp(&right) as i8 + {}) as {}",
+            self.equal,
+            self.result.name()
+        ));
+    }
+
     pub(super) fn emit(&self, code: &mut Code) {
         let cmp = if self.reverse_low {
             // In signed descending order the low half already sorts first

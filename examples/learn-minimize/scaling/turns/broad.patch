@@ -1,0 +1,62 @@
+--- a/minimize/block.rs
++++ b/minimize/block.rs
+@@ -1020,28 +1020,17 @@
+             .chain(second)
+             .filter(|p| p.value < midpoint)
+             .count();
+-        // If every trial lost to the midpoint, discard the drift and
+-        // restart near the measured winner with a longer sign cycle.
+-        if wins == 0 && log[self.start..].iter().all(|p| p.value > midpoint) {
+-            self.center = Center::Measured(best);
+-            return Some(Directions::Balanced {
+-                radius: 0.035,
+-                stride: 0.14,
+-                period: Self::WINDOW,
+-            });
+-        }
+-        // Require a second probe to corroborate a lone record, and
+-        // leave denser batches to the ordinary fit review.
+-        if wins != 2 || best < last - n || fit.value >= midpoint {
++        if wins > n / 8 {
+             return None;
+         }
++        let radius = if wins == 0 { 0.045 } else { 0.035 };
+         // Keep the first measured center. After two measured fits,
+         // move halfway back toward the incumbent.
+         if !self.preview {
+             self.center = Self::between(fit, &log[best]);
+         }
+         Some(Directions::Balanced {
+-            radius: 0.035,
++            radius,
+             stride: 0.125,
+             period: 2 * Self::PROBES,
+         })
+@@ -1240,8 +1229,8 @@
+         const ROWS: usize = Projection::PROBES + 1;
+         // Four complete batches after a delayed start, the incumbent
+         // can still be far ahead. Look for sparse early improvements
+-        // over the midpoint. Require the first three probe winners to
+-        // improve in sequence before they reverse against a better fit.
++        // over the midpoint and a worsening probe winner despite an
++        // improving center. Keep the center if it beats its own probes.
+         if self.batch == WINDOW && best < self.start {
+             let n = Self::PROBES;
+             let first = &log[self.start..self.start + n];
+@@ -1251,15 +1240,9 @@
+             }
+             let fourth = log.len() - 1;
+             let third = fourth - ROWS;
+-            let second = third - ROWS;
+             let low = |end| log[end - n..end].iter().map(|p| p.value).min().unwrap();
+             let latest = low(fourth);
+-            let peak = low(third);
+-            if latest <= peak || log[fourth].value >= log[third].value {
+-                return None;
+-            }
+-            let prior = low(second);
+-            if peak >= prior || prior >= low(second - ROWS) {
++            if latest <= low(third) || log[fourth].value >= log[third].value {
+                 return None;
+             }
+             if log[fourth].value >= latest {

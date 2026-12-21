@@ -1,0 +1,192 @@
+#[derive(Copy)]
+pub struct Reading {
+    pub tick: u64,
+    pub low: i64,
+    pub high: i64,
+}
+
+// Inclusive interval of all possible initial states. cap bounds
+// the intercept of the faster segment in every compatible trajectory.
+#[derive(Copy)]
+pub struct Band {
+    pub low: i128,
+    pub high: i128,
+    pub cap: i128,
+}
+
+// The first tick on which the fast increment is used.
+// last == -1 is an unbounded right endpoint.
+#[derive(Copy)]
+pub struct Window {
+    pub first: i128,
+    pub last: i128,
+}
+
+pub spec fn state(seed: int, threshold: int, tick: int) -> int
+    decreases tick
+{
+    if tick <= 0 {
+        seed
+    } else {
+        let prior = state(seed, threshold, tick - 1);
+        if prior < threshold { prior + 1 } else { prior + 2 }
+    }
+}
+
+spec fn bigger(a: int, b: int) -> int {
+    if a > b { a } else { b }
+}
+spec fn smaller(a: int, b: int) -> int {
+    if a < b { a } else { b }
+}
+pub spec fn delay(x: int, c: int) -> int {
+    bigger(0, c - x)
+}
+pub spec fn value(x: int, d: int, t: int) -> int {
+    bigger(x + t, x - d + 2 * t)
+}
+pub spec fn fits(rows: Seq<Reading>, x: int, c: int) -> bool {
+    forall |i in 0..rows.len()|
+        rows[i].low <= state(x, c, rows[i].tick as int)
+            && state(x, c, rows[i].tick as int) <= rows[i].high
+}
+
+spec fn request(r: Reading) -> int {
+    r.low - 2 * r.tick
+}
+spec fn limit(r: Reading) -> int {
+    r.high - 2 * r.tick
+}
+spec fn need(r: Reading, b: int) -> int {
+    if request(r) > b { r.low - r.tick } else { request(r) }
+}
+spec fn active(r: Reading, x: int) -> int {
+    if x < r.low - r.tick { request(r) } else { -50000000000000000000 }
+}
+
+// Minimum upper intercept, minimum upper seed and maximum required seed.
+// One extra sentinel on either side covers every i64 reading and u64 tick.
+spec fn upper(rows: Seq<Reading>, n: int) -> int
+    decreases n
+{
+    if n <= 0 {
+        10000000000000000000
+    } else if n > rows.len() {
+        10000000000000000000
+    } else {
+        smaller(upper(rows, n - 1), limit(rows[n - 1]))
+    }
+}
+
+spec fn top(rows: Seq<Reading>, n: int) -> int
+    decreases n
+{
+    if n <= 0 {
+        10000000000000000000
+    } else if n > rows.len() {
+        10000000000000000000
+    } else {
+        smaller(top(rows, n - 1), rows[n - 1].high - rows[n - 1].tick)
+    }
+}
+
+spec fn bottom(rows: Seq<Reading>, n: int, b: int) -> int
+    decreases n
+{
+    if n <= 0 {
+        -50000000000000000000
+    } else if n > rows.len() {
+        -50000000000000000000
+    } else {
+        bigger(bottom(rows, n - 1, b), need(rows[n - 1], b))
+    }
+}
+
+spec fn required(rows: Seq<Reading>, n: int, x: int) -> int
+    decreases n
+{
+    if n <= 0 {
+        -50000000000000000000
+    } else if n > rows.len() {
+        -50000000000000000000
+    } else {
+        bigger(required(rows, n - 1, x), active(rows[n - 1], x))
+    }
+}
+
+pub spec fn solved(rows: Seq<Reading>, r: Band) -> bool {
+    rows.len() > 0
+        && r.cap == upper(rows, rows.len())
+        && r.high == top(rows, rows.len())
+        && r.low == bottom(rows, rows.len(), r.cap as int)
+}
+
+pub spec fn scheduled(rows: Seq<Reading>, x: int, w: Window) -> bool {
+    let a = required(rows, rows.len(), x);
+    let b = upper(rows, rows.len());
+    if bottom(rows, rows.len(), b) <= x && x <= top(rows, rows.len()) {
+        w.first == bigger(0, x - b)
+            && w.last == (if a == -50000000000000000000 { -1 } else { x - a })
+    } else {
+        w.first == 1 && w.last == 0
+    }
+}
+
+pub spec fn accepts(w: Window, d: int) -> bool {
+    w.first <= d && (w.last == -1 || d <= w.last)
+}
+
+pub fn learn(rows: &[Reading], fast: bool) -> Band
+    requires rows.len() > 0
+    ensures solved(rows, result)
+    ensures -50000000000000000000 <= result.low && result.high <= 10000000000000000000
+    ensures -50000000000000000000 <= result.cap && result.cap <= 10000000000000000000;
+
+pub fn delays(rows: &[Reading], x: i128) -> Window
+    requires rows.len() > 0
+    ensures scheduled(rows, x as int, result)
+    ensures result.first >= 0 && result.last >= -1;
+
+pub fn forecast(seed: i128, onset: i128, tick: u64) -> i128
+    requires -50000000000000000000 <= seed && seed <= 10000000000000000000 && onset >= 0
+    ensures result == value(seed as int, onset as int, tick as int)
+    ensures result == state(seed as int, seed + onset, tick as int);
+
+// x=3, c=8 gives readings 5 and 16 at ticks 2 and 9.
+example learn(
+    [Reading { tick: 2, low: 5, high: 5 }, Reading { tick: 9, low: 16, high: 16 }],
+    true,
+) admits Band { low: 3, high: 3, cap: -2 };
+example learn(
+    [Reading { tick: 2, low: 5, high: 5 }, Reading { tick: 9, low: 16, high: 16 }],
+    false,
+) forbids Band { low: 3, high: 3, cap: -1 };
+example delays(
+    [Reading { tick: 2, low: 5, high: 5 }, Reading { tick: 9, low: 16, high: 16 }],
+    3,
+) admits Window { first: 5, last: 5 };
+example delays(
+    [Reading { tick: 2, low: 5, high: 5 }, Reading { tick: 9, low: 16, high: 16 }],
+    4,
+) forbids Window { first: 5, last: 5 };
+example forecast(3, 5, 13) == 24;
+example forecast(3, 5, 13) != 25;
+
+// Query another seed using the exact same dataset and its verified band.
+pub fn refine(rows: &[Reading], band: Band, x: i128) -> Window
+    requires solved(rows, band)
+    requires -50000000000000000000 <= band.low && band.high <= 10000000000000000000
+    requires -50000000000000000000 <= band.cap && band.cap <= 10000000000000000000
+    ensures scheduled(rows, x as int, result)
+    ensures result.first >= 0 && result.last >= -1;
+
+example refine(
+    [Reading { tick: 5, low: 12, high: 12 }],
+    Band { low: 2, high: 7, cap: 2 },
+    7,
+) admits Window { first: 5, last: -1 };
+example refine(
+    [Reading { tick: 5, low: 12, high: 12 }],
+    Band { low: 2, high: 7, cap: 2 },
+    4,
+) forbids Window { first: 5, last: -1 };

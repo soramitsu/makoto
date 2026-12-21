@@ -1,0 +1,76 @@
+use mapstate::Span;
+use mapstate::Edge;
+use deduce::Shot;
+use deduce::Assignment;
+use slope::Sample;
+
+// All three views use 0 -> 4, 2 -> 4, 4 -> 0. No expression for
+// the teacher is supplied. From 2 the fifth state after the start is 4.
+fn exact(fast: bool) -> bool {
+    // Each ID indexes one byte. State 1 has no observed successor.
+    let bytes = [0u8, 1, 2, 4];
+    let pool = [
+        Span { at: 0, len: 1 },
+        Span { at: 1, len: 1 },
+        Span { at: 2, len: 1 },
+        Span { at: 3, len: 1 },
+    ];
+    let rows = [
+        Edge { source: 0, target: 3 },
+        Edge { source: 2, target: 3 },
+        Edge { source: 3, target: 0 },
+    ];
+    let mut index = [0usize; 4];
+    let fit = mapstate::learn(&bytes, &pool, &rows, &mut index);
+    if fit.status != 2 {
+        return false;
+    }
+    let from_two = mapstate::predict(&rows, &index, 2, 5, fast);
+    let from_one = mapstate::predict(&rows, &index, 1, 1, fast);
+    from_two == 3 && from_one == index.len()
+}
+
+// No one-step observations. One error is allowed across all reports.
+fn sparse(fast: bool) -> bool {
+    let a = Shot { source: 2, delay: 2, value: 0 };
+    let b = Shot { source: 0, delay: 3, value: 4 };
+    let log = [a, b, a, b, Shot { source: 2, delay: 2, value: 99 }];
+    let hops = [2usize, 3];
+    let mut path = [0i64; 2];
+    let mut law = [Assignment { source: 0, next: 0 }; 5];
+    let answer = deduce::solve(&log, 1, 2, &hops, fast, &mut path, &mut law);
+    answer.known && answer.value == 4 && deduce::replay(&law, 2, 5) == 4
+}
+
+// At 1 the smallest compatible slope bound permits [2, 6].
+// The midpoint is useful only under this additional assumption.
+fn estimate(fast: bool) -> bool {
+    let pairs = [Sample { x: 0, y: 4 }, Sample { x: 2, y: 4 }, Sample { x: 4, y: 0 }];
+    let rate = match slope::infer(&pairs) {
+        Some(v) => v,
+        None => {
+            return false;
+        },
+    };
+    let w = slope::predict(&pairs, rate, 1, fast);
+    w.den == 4 && w.lo == 8 && w.hi == 24 && w.center == 16 && w.radius == 8
+}
+
+fn main() -> u8 {
+    if !exact(false) || !exact(true) {
+        return 1;
+    }
+    if !sparse(false) || !sparse(true) {
+        return 2;
+    }
+    if !estimate(false) || !estimate(true) {
+        return 3;
+    }
+    0
+}
+example exact(false) admits true;
+example exact(true) admits true;
+example sparse(false) admits true;
+example sparse(true) admits true;
+example estimate(false) admits true;
+example estimate(true) admits true;

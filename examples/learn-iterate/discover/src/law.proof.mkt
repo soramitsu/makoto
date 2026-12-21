@@ -1,0 +1,198 @@
+lemma room(a: int, b: int)
+    requires -4294967295 <= a && a <= 4294967295
+    requires -9223372036854775808 <= b && b <= 9223372036854775807
+    ensures -39614081257132168796771975168 <= a * b && a * b <= 39614081257132168796771975168
+{}
+
+// Every node contributes one new leading coefficient. Peel the equal
+// prefixes at a later knot by cancelling its strictly positive gaps.
+lemma strict(r: Seq<Transition>, j: int, i: int)
+    requires ordered(r) && 0 <= j && j < i && i < r.len()
+    ensures r[j].x < r[i].x
+    decreases i - j
+{
+    if j + 1 < i {
+        strict(r, j, i - 1);
+    }
+    assert r[i - 1].x < r[i].x;
+}
+lemma positive(a: int, b: int)
+    requires a > 0 && b > 0
+    ensures a * b > 0
+{
+    assert (a - 1) * (b - 1) >= 0;
+    assert (a - 1) * (b - 1) == a * b - a - b + 1;
+}
+lemma cancel(a: int, b: int, k: int)
+    requires k > 0 && k * a == k * b
+    ensures a == b
+{
+    if a < b {
+        positive(k, b - a);
+        assert k * (b - a) == k * b - k * a;
+        assert false;
+    } else if b < a {
+        positive(k, a - b);
+        assert k * (a - b) == k * a - k * b;
+        assert false;
+    }
+}
+lemma expand(r: Seq<Transition>, c: Seq<i64>, n: int, d: Seq<int>, j: int, x: int)
+    requires 0 <= j && j < r.len() && 0 < n && n <= c.len() && n <= r.len() && d.len() <= r.len()
+    ensures value(r, c, n, j, x) == term(c, n, j) + (x - r[j].x) * value(r, c, n, j + 1, x)
+    ensures model(r, d, j, x) == other(d, j) + (x - r[j].x) * model(r, d, j + 1, x)
+{
+    if j >= n {
+        assert value(r, c, n, j + 1, x) == 0;
+    }
+    if j >= d.len() {
+        assert model(r, d, j + 1, x) == 0;
+    }
+}
+lemma peel(r: Seq<Transition>, c: Seq<i64>, n: int, d: Seq<int>, i: int, j: int)
+    requires ordered(r) && fits(r, c, n) && explains(r, d)
+    requires 0 <= j && j <= i && i < r.len()
+    requires forall |k in 0..i| term(c, n, k) == other(d, k)
+    requires value(r, c, n, j, r[i].x as int) == model(r, d, j, r[i].x as int)
+    ensures term(c, n, i) == other(d, i)
+    decreases i - j
+{
+    let x = r[i].x as int;
+    expand(r, c, n, d, j, x);
+    if j < i {
+        strict(r, j, i);
+        assert term(c, n, j) == other(d, j);
+        assert (x - r[j].x) * value(r, c, n, j + 1, x) == (x - r[j].x) * model(r, d, j + 1, x);
+        cancel(value(r, c, n, j + 1, x), model(r, d, j + 1, x), x - r[j].x);
+        peel(r, c, n, d, i, j + 1);
+    } else {
+        assert i == j;
+        assert x - r[j].x == 0;
+        assert (x - r[j].x) * value(r, c, n, j + 1, x) == 0;
+        assert (x - r[j].x) * model(r, d, j + 1, x) == 0;
+    }
+}
+lemma prefix(r: Seq<Transition>, c: Seq<i64>, n: int, d: Seq<int>, k: int)
+    requires ordered(r) && fits(r, c, n) && explains(r, d)
+    requires 0 <= k && k <= r.len()
+    ensures forall |i in 0..k| term(c, n, i) == other(d, i)
+    decreases k
+{
+    if k > 0 {
+        prefix(r, c, n, d, k - 1);
+        assert value(r, c, n, 0, r[k - 1].x as int) == r[k - 1].y;
+        assert model(r, d, 0, r[k - 1].x as int) == r[k - 1].y;
+        peel(r, c, n, d, k - 1, 0);
+    }
+    assert forall |i in 0..k| term(c, n, i) == other(d, i) by {
+        if i < k - 1 {
+            assert term(c, n, i) == other(d, i);
+        } else {
+            assert i == k - 1;
+        }
+    };
+}
+pub lemma minimum(r: Seq<Transition>, c: Seq<i64>, n: int, d: Seq<int>)
+    requires ordered(r) && fits(r, c, n) && explains(r, d)
+    requires n == 1 || c[n - 1] != 0
+    ensures n <= d.len()
+    ensures forall |i in 0..n| c[i] == d[i]
+    ensures forall |i in n..d.len()| d[i] == 0
+{
+    prefix(r, c, n, d, r.len());
+    if n > d.len() {
+        assert term(c, n, n - 1) == other(d, n - 1);
+        assert c[n - 1] == 0;
+        assert false;
+    }
+    assert forall |i in 0..n| c[i] == d[i] by {
+        assert term(c, n, i) == other(d, i);
+    };
+    assert forall |i in n..d.len()| d[i] == 0 by {
+        assert term(c, n, i) == other(d, i);
+    };
+}
+
+lemma agree(r: Seq<Transition>, c: Seq<i64>, n: int, d: Seq<int>, j: int, m: int, x: int)
+    requires ordered(r) && fits(r, c, n) && explains(r, d)
+    requires m == r.len() && 0 <= j && j <= m
+    requires forall |k in 0..m| term(c, n, k) == other(d, k)
+    ensures value(r, c, n, j, x) == model(r, d, j, x)
+    decreases m - j
+{
+    if j < m {
+        agree(r, c, n, d, j + 1, m, x);
+        expand(r, c, n, d, j, x);
+        assert term(c, n, j) == other(d, j);
+        assert (x - r[j].x) * value(r, c, n, j + 1, x) == (x - r[j].x) * model(r, d, j + 1, x);
+    }
+}
+
+// Distinct observed transitions determine the whole polynomial update
+// through degree r.len()-1, including all future mathematical iterates.
+pub lemma feedback(r: Seq<Transition>, c: Seq<i64>, n: int, d: Seq<int>, x: int, t: int)
+    requires ordered(r) && fits(r, c, n) && explains(r, d)
+    ensures trajectory(r, c, n, x, t) == iterate(r, d, x, t)
+    decreases t
+{
+    if t > 0 {
+        feedback(r, c, n, d, x, t - 1);
+        prefix(r, c, n, d, r.len());
+        agree(r, c, n, d, 0, r.len(), trajectory(r, c, n, x, t - 1));
+        assert model(r, d, 0, trajectory(r, c, n, x, t - 1))
+            == model(r, d, 0, iterate(r, d, x, t - 1));
+    }
+}
+
+lemma vanish(r: Seq<Transition>, i: int, k: int)
+    requires 0 <= i && i < k && k <= r.len()
+    ensures roots(r, k, r[i].x as int) == 0
+    decreases k
+{
+    if i < k - 1 {
+        vanish(r, i, k - 1);
+    } else {
+        assert i == k - 1;
+    }
+    assert (r[i].x - r[k - 1].x) * roots(r, k - 1, r[i].x as int) == 0;
+}
+lemma nonzero(a: int, b: int)
+    requires a != 0 && b != 0
+    ensures a * b != 0
+{
+    if a * b == 0 {
+        if a > 0 {
+            cancel(b, 0, a);
+        } else {
+            assert (-a) * b == -(a * b);
+            cancel(b, 0, -a);
+        }
+        assert false;
+    }
+}
+lemma away(r: Seq<Transition>, k: int, x: int)
+    requires 0 <= k && k <= r.len()
+    requires forall |i in 0..r.len()| x != r[i].x
+    ensures roots(r, k, x) != 0
+    decreases k
+{
+    if k > 0 {
+        away(r, k - 1, x);
+        assert x != r[k - 1].x;
+        nonzero(x - r[k - 1].x, roots(r, k - 1, x));
+    }
+}
+
+// At the next higher possible degree uniqueness ceases to hold.
+pub lemma ambiguity(r: Seq<Transition>, c: Seq<i64>, n: int, x: int)
+    requires fits(r, c, n)
+    requires forall |i in 0..r.len()| x != r[i].x
+    ensures alternative(r, c, n, x) != value(r, c, n, 0, x)
+    ensures forall |i in 0..r.len()| alternative(r, c, n, r[i].x as int) == r[i].y
+{
+    away(r, r.len(), x);
+    assert forall |i in 0..r.len()| alternative(r, c, n, r[i].x as int) == r[i].y by {
+        vanish(r, i, r.len());
+        assert value(r, c, n, 0, r[i].x as int) == r[i].y;
+    };
+}

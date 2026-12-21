@@ -1,0 +1,442 @@
+fn check(c: &[Node]) -> bool
+    ensures result == (forall |j in 0..c.len()| valid(c, j as int))
+{
+    let mut i = 0usize;
+    while i < c.len()
+        invariant i <= c.len()
+        invariant forall |j in 0..i| valid(c, j as int)
+        decreases c.len() - i
+    {
+        let target = c[i].next;
+        if target >= c.len() || c[target].law != c[i].law {
+            proof {
+                rejected(c@, i as int);
+            }
+            return false;
+        }
+        assert valid(c, i as int);
+        i = i + 1;
+    }
+    true
+}
+
+fn walk(c: &[Node], s: usize, t: usize) -> usize
+    requires s < c.len()
+    requires forall |j in 0..c.len()| valid(c, j as int)
+    ensures mapped(c, s as int, t as int, result as int)
+{
+    let mut i = 0usize;
+    let mut k = s;
+    while i < t
+        invariant i <= t && k < c.len()
+        invariant k == run(c, s as int, i as int)
+        decreases t - i
+    {
+        proof {
+            lookup(c@, k as int);
+        }
+        assert run(c, s as int, i + 1) == step(c, k as int);
+        k = c[k].next;
+        i = i + 1;
+    }
+    k
+}
+
+fn raise(c: &[Node], t: usize, r: usize, a: &[usize], b: &mut [usize])
+    requires c.len() == a.len() && c.len() == b.len() && 2 * r <= t && t <= 2 * r + 1
+    requires forall |j in 0..c.len()| valid(c, j as int)
+    requires forall |j in 0..c.len()| mapped(c, j as int, r as int, a[j] as int)
+    ensures forall |j in 0..c.len()| mapped(c, j as int, t as int, b[j] as int)
+{
+    let mut i = 0usize;
+    while i < c.len()
+        invariant i <= c.len() && b.len() == c.len()
+        invariant forall |j in 0..i| mapped(c, j as int, t as int, b[j] as int)
+        decreases c.len() - i
+    {
+        proof {
+            reached(c@, a@, i as int, r as int);
+        }
+        let mid = a[i];
+        proof {
+            reached(c@, a@, mid as int, r as int);
+            combine(c@, i as int, r as int, r as int);
+        }
+        let at = a[mid];
+        assert at == run(c, i as int, 2 * r);
+        proof {
+            lookup(c@, at as int);
+        }
+        let mut k = at;
+        if t != r + r {
+            assert t == 2 * r + 1;
+            k = c[at].next;
+            assert run(c, i as int, t as int) == step(c, at as int);
+        }
+        assert mapped(c, i as int, t as int, k as int);
+        b[i] = k;
+        i = i + 1;
+    }
+}
+
+// Alternate the two maps at each bit. Short gaps use direct iteration.
+fn power(c: &[Node], t: usize, fast: bool, a: &mut [usize], b: &mut [usize])
+    requires c.len() == a.len() && c.len() == b.len()
+    requires forall |j in 0..c.len()| valid(c, j as int)
+    ensures forall |j in 0..c.len()| mapped(c, j as int, t as int, a[j] as int)
+    decreases t
+{
+    if fast && t > 4 {
+        let r = t / 2;
+        power(&c, r, fast, &mut b, &mut a);
+        raise(&c, t, r, &b, &mut a);
+        return;
+    }
+    let mut i = 0usize;
+    while i < c.len()
+        invariant i <= c.len() && a.len() == c.len()
+        invariant forall |j in 0..i| mapped(c, j as int, t as int, a[j] as int)
+        decreases c.len() - i
+    {
+        let k = walk(&c, i, t);
+        a[i] = k;
+        i = i + 1;
+    }
+}
+fn update(c: &[Node], log: &[Reading], n: usize, a: &[usize], counts: &mut [usize])
+    requires n < log.len() && c.len() == a.len() && c.len() == counts.len()
+    requires forall |j in 0..c.len()| mapped(c, j as int, log[n].tick as int, a[j] as int)
+    requires forall |j in 0..c.len()| scored(c, log, j as int, n as int, counts[j] as int)
+    ensures forall |j in 0..c.len()| scored(c, log, j as int, n + 1, counts[j] as int)
+{
+    let h = log[n];
+    let mut i = 0usize;
+    while i < c.len()
+        invariant i <= c.len() && counts.len() == c.len()
+        invariant forall |j in 0..i| scored(c, log, j as int, n + 1, counts[j] as int)
+        invariant forall |j in i..c.len()| scored(c, log, j as int, n as int, counts[j] as int)
+        decreases c.len() - i
+    {
+        proof {
+            reached(c@, a@, i as int, h.tick as int);
+        }
+        let x = c[a[i]].emit;
+        let old_value = counts[i];
+        assert scored(c, log, i as int, n as int, old_value as int);
+        assert observed(c, i as int, h.tick as int) == x;
+        let next = if x < h.lo || x > h.hi { old_value + 1 } else { old_value };
+        assert next == old_value + miss(x as int, h);
+        proof {
+            append(c@, log@, i as int, n as int, old_value as int, next as int);
+            rest(c@, log@, i as int, n as int, counts@, next);
+        }
+        counts[i] = next;
+        i = i + 1;
+    }
+}
+
+fn score(
+    c: &[Node],
+    log: &[Reading],
+    fast: bool,
+    a: &mut [usize],
+    b: &mut [usize],
+    counts: &mut [usize],
+) -> bool
+    requires c.len() == a.len() && c.len() == b.len() && c.len() == counts.len()
+    requires forall |j in 0..c.len()| valid(c, j as int)
+    ensures result
+        ==> forall |j in 0..c.len()| scored(c, log, j as int, log.len(), counts[j] as int)
+    ensures result == (forall |j in 0..log.len()| log[j].lo <= log[j].hi)
+{
+    let mut i = 0usize;
+    while i < c.len()
+        invariant i <= c.len() && counts.len() == c.len()
+        invariant forall |j in 0..i| scored(c, log, j as int, 0, counts[j] as int)
+        decreases c.len() - i
+    {
+        proof {
+            zero(c@, log@, i as int);
+        }
+        counts[i] = 0;
+        i = i + 1;
+    }
+    let mut n = 0usize;
+    while n < log.len()
+        invariant n <= log.len()
+            && counts.len() == c.len()
+            && a.len() == c.len()
+            && b.len() == c.len()
+        invariant forall |j in 0..c.len()| scored(c, log, j as int, n as int, counts[j] as int)
+        invariant forall |j in 0..n| log[j].lo <= log[j].hi
+        decreases log.len() - n
+    {
+        if log[n].lo > log[n].hi {
+            proof {
+                reversed(log@, n as int);
+            }
+            return false;
+        }
+        proof {
+            ranges(log@, n as int);
+        }
+        power(&c, log[n].tick, fast, &mut a, &mut b);
+        update(&c, &log, n, &a, &mut counts);
+        n = n + 1;
+    }
+    true
+}
+fn choose(v: &[usize], budget: usize) -> Fit
+    requires v.len() > 0
+    ensures minimum(v, budget as int, result)
+{
+    let mut f = 0usize;
+    let mut i = 1usize;
+    while i < v.len()
+        invariant 1 <= i && i <= v.len() && f < i
+        invariant forall |j in 0..i| v[j] >= v[f]
+        decreases v.len() - i
+    {
+        if v[i] < v[f] {
+            assert forall |j in 0..i| v[j] >= v[i] by {
+                assert v[j] >= v[f];
+            };
+            f = i;
+        }
+        assert forall |j in 0..i + 1| v[j] >= v[f] by {
+            if j < i {
+                assert v[j] >= v[f];
+            } else {
+                assert j == i;
+            }
+        };
+        i = i + 1;
+    }
+    if v[f] > budget {
+        return Fit { status: 1, first: f, other: 0, misses: v[f] };
+    }
+    let mut k = 0usize;
+    while k < v.len()
+        invariant k <= v.len()
+        invariant forall |j in 0..k| j != f ==> v[j] > v[f]
+        decreases v.len() - k
+    {
+        if k != f && v[k] == v[f] {
+            return Fit { status: 3, first: f, other: k, misses: v[f] };
+        }
+        assert v[k] >= v[f];
+        assert forall |j in 0..k + 1| j != f ==> v[j] > v[f] by {
+            if j < k {
+                assert j != f ==> v[j] > v[f];
+            } else {
+                assert j == k;
+            }
+        };
+        k = k + 1;
+    }
+    Fit { status: 2, first: f, other: 0, misses: v[f] }
+}
+
+pub fn learn(
+    c: &[Node],
+    log: &[Reading],
+    budget: usize,
+    fast: bool,
+    a: &mut [usize],
+    b: &mut [usize],
+    scores: &mut [usize],
+) -> Fit {
+    if c.len() == 0
+        || c.len() != a.len()
+        || c.len() != b.len()
+        || c.len() != scores.len()
+        || !check(&c) {
+        return Fit { status: 0, first: 0, other: 0, misses: 0 };
+    }
+    let ok = score(&c, &log, fast, &mut a, &mut b, &mut scores);
+    if !ok {
+        return Fit { status: 0, first: 0, other: 0, misses: 0 };
+    }
+    assert forall |j in 0..c.len()| scores[j] == cost(c, log, j as int, log.len()) by {
+        assert scored(c, log, j as int, log.len(), scores[j] as int);
+    };
+    choose(&scores, budget)
+}
+fn emission(c: &[Node], s: usize, tick: usize, a: &[usize]) -> i32
+    requires a.len() == c.len() && s < c.len()
+    requires forall |j in 0..c.len()| mapped(c, j as int, tick as int, a[j] as int)
+    ensures result == observed(c, s as int, tick as int)
+{
+    proof {
+        reached(c@, a@, s as int, tick as int);
+    }
+    c[a[s]].emit
+}
+
+pub fn forecast(
+    c: &[Node],
+    log: &[Reading],
+    budget: usize,
+    tick: usize,
+    fast: bool,
+    a: &mut [usize],
+    b: &mut [usize],
+    scores: &mut [usize],
+) -> Forecast {
+    let f = learn(&c, &log, budget, fast, &mut a, &mut b, &mut scores);
+    if f.status == 0 {
+        return Forecast { status: 0, first: 0, other: 0, value: 0 };
+    }
+    if f.status == 1 {
+        assert forall |j in 0..c.len()| scores[j] > budget by {
+            assert scores[j] >= f.misses;
+        };
+        return Forecast { status: 1, first: 0, other: 0, value: 0 };
+    }
+    power(&c, tick, fast, &mut a, &mut b);
+    let answer = emission(&c, f.first, tick, &a);
+    let mut i = 0usize;
+    while i < c.len()
+        invariant i <= c.len()
+        invariant forall |j in 0..i|
+            scores[j] <= budget ==> observed(c, j as int, tick as int) == answer
+        decreases c.len() - i
+    {
+        if scores[i] <= budget && emission(&c, i, tick, &a) != answer {
+            return Forecast { status: 3, first: f.first, other: i, value: answer };
+        }
+        assert forall |j in 0..i + 1|
+            scores[j] <= budget ==> observed(c, j as int, tick as int) == answer by {
+            if j < i {
+                assert scores[j] <= budget ==> observed(c, j as int, tick as int) == answer;
+            } else {
+                assert j == i;
+            }
+        };
+        i = i + 1;
+    }
+    Forecast { status: 2, first: f.first, other: 0, value: answer }
+}
+fn row(law: usize, next: usize, emit: i32) -> Node {
+    Node { law: law, next: next, emit: emit }
+}
+
+fn read(tick: usize, lo: i32, hi: i32) -> Reading {
+    Reading { tick: tick, lo: lo, hi: hi }
+}
+
+// The two candidate laws are x^3+1 and x^3+2 on the residues 0..4.
+// Row 0 starts the cycle 0,1,2,4. Redundant and delayed samples
+// distinguish it despite an erroneous measurement at time 16.
+fn cubic(fast: bool) -> bool {
+    let c = [
+        row(1, 1, 0),
+        row(1, 2, 1),
+        row(1, 4, 2),
+        row(1, 3, 3),
+        row(1, 0, 4),
+        row(2, 7, 0),
+        row(2, 8, 1),
+        row(2, 5, 2),
+        row(2, 9, 3),
+        row(2, 6, 4),
+    ];
+    let log = [read(9, 1, 1), read(2, 2, 2), read(16, -40, -35), read(6, 2, 3), read(12, 0, 0)];
+    let mut a = [usize::MAX; 10];
+    let mut b = [usize::MAX; 10];
+    let mut s = [usize::MAX; 10];
+    let f = learn(&c, &log, 1, fast, &mut a, &mut b, &mut s);
+    if f.status != 2 || f.first != 0 || f.misses != 1 || s[0] != 1 || s[7] != 3 {
+        return false;
+    }
+    let g = forecast(&c, &log, 1, 14, fast, &mut a, &mut b, &mut s);
+    g.status == 2 && g.value == 2
+}
+example cubic(false) admits true;
+example cubic(true) admits true;
+
+// Two distinct starting states merge into a third. No later
+// emission can distinguish the pair. The later value is known.
+fn merged() -> bool {
+    let c = [row(0, 2, -1), row(0, 2, 1), row(0, 2, 2)];
+    let log = [read(4, 2, 2), read(7, 2, 2)];
+    let mut a = [0usize; 3];
+    let mut b = [0usize; 3];
+    let mut s = [0usize; 3];
+    let f = learn(&c, &log, 0, true, &mut a, &mut b, &mut s);
+    if f.status != 3 || f.first != 0 || f.other != 1 || s[2] != 0 {
+        return false;
+    }
+    let x = forecast(&c, &log, 0, 0, true, &mut a, &mut b, &mut s);
+    if x.status != 3 || x.first != 0 || x.other != 1 {
+        return false;
+    }
+    let y = forecast(&c, &log, 0, 11, true, &mut a, &mut b, &mut s);
+    y.status == 2 && y.value == 2
+}
+example merged() admits true;
+
+fn repeated() -> bool {
+    let c = [row(0, 0, -1), row(1, 1, 4)];
+    let mut a = [0usize; 2];
+    let mut b = [0usize; 2];
+    let mut s = [0usize; 2];
+    let log = [read(3, 4, 4), read(3, -1, -1), read(0, 4, 4)];
+    let f = learn(&c, &log, 0, true, &mut a, &mut b, &mut s);
+    if f.status != 1 || f.misses != 1 || s[0] != 2 || s[1] != 1 {
+        return false;
+    }
+    let x = forecast(&c, &log, 0, 1, true, &mut a, &mut b, &mut s);
+    if x.status != 1 {
+        return false;
+    }
+    let y = forecast(&c, &log, 1, 1, true, &mut a, &mut b, &mut s);
+    if y.status != 2 || y.first != 1 || y.value != 4 {
+        return false;
+    }
+    let z = forecast(&c, &log, 2, 1, true, &mut a, &mut b, &mut s);
+    z.status == 3 && z.first == 1 && z.other == 0
+}
+example repeated() admits true;
+
+fn no_evidence() -> bool {
+    let c = [row(0, 1, 3), row(0, 1, 1)];
+    let empty: [Reading; 0] = [];
+    let mut a = [0usize; 2];
+    let mut b = [0usize; 2];
+    let mut s = [usize::MAX; 2];
+    let f = learn(&c, &empty, usize::MAX, true, &mut a, &mut b, &mut s);
+    f.status == 3 && s[0] == 0 && s[1] == 0
+}
+example no_evidence() admits true;
+
+fn reject_cross_law_and_out_of_range() -> bool {
+    let mut c = [row(0, 1, 3), row(1, 1, 1)];
+    let log = [read(1, 1, 1)];
+    let mut a = [0usize; 2];
+    let mut b = [0usize; 2];
+    let mut s = [0usize; 2];
+    let x = learn(&c, &log, 1, true, &mut a, &mut b, &mut s);
+    if x.status != 0 {
+        return false;
+    }
+    c[0].next = usize::MAX;
+    let y = forecast(&c, &log, 1, 0, true, &mut a, &mut b, &mut s);
+    y.status == 0
+}
+example reject_cross_law_and_out_of_range() admits true;
+
+#[test]
+fn reject_short_storage() {
+    let c = [row(0, 0, 0)];
+    let log = [read(1, 0, 0)];
+    let mut a = [0usize];
+    let mut b = [0usize];
+    let mut s = [0usize];
+    let mut empty: [usize; 0] = [];
+
+    let y = learn(&c, &log, 1, false, &mut empty, &mut b, &mut s);
+    let z = learn(&c, &log, 1, false, &mut a, &mut empty, &mut s);
+    let w = learn(&c, &log, 1, false, &mut a, &mut b, &mut empty);
+    assert y.status == 0 && z.status == 0 && w.status == 0;
+}

@@ -1,0 +1,147 @@
+// For every feasible history of a certified graph, the helper's frame
+// fits above the caller. Returning to the outer environment restores SP.
+pub lemma peak(
+    s: State,
+    p: Seq<Op>,
+    b: Seq<usize>,
+    h: Seq<usize>,
+    link: Seq<usize>,
+    n: int,
+    live: int,
+    capacity: int,
+)
+    requires fits(s, live, capacity)
+    requires p.len() == 47 && b.len() == 47 && p[0].depth == 0 && b[0] == 48
+    requires forall |j in 0..p.len()| flow::local(p, b, j as int)
+    requires forall |j in 0..p.len()| flow::jump(p, b, j as int)
+    requires 1 <= n && n <= h.len() && h.len() == link.len() && h[0] == 0 && link[0] == 0
+    requires forall |k in 0..n| h[k] < p.len()
+    requires forall |k in 1..n| flow::follows(p, h, link, k as int)
+    ensures live <= live + frames::used(p, h, n) && live + frames::used(p, h, n) <= capacity
+    ensures p[h[n - 1]].kind == 6 && link[n - 1] == 0 ==> live + frames::used(p, h, n) == live
+{
+    flow::bound(p, b, h, link, n);
+}
+
+lemma movement(j: int, k: int)
+    requires 0 <= j && j < 50 && 0 <= k && k < 50
+    requires (j == 5 && k == 13)
+        || (j == 46 && k == 6)
+        || (j != 5 && j != 12 && j != 46 && k == j + 1)
+        || (15 <= j && j < 45 && k >= 47)
+    ensures before(k) == before(j) + change(j)
+{
+    if j < 5 {} else if j == 5 {} else if j <= 12 {} else if j < 15 {} else if j < 45 {} else if j
+        == 45 {} else if j == 46 {} else {}
+}
+
+// No assumptions on placement or ordinary return at helper entry.
+lemma transition(s: State, j: int)
+    requires 0 <= j && j < 50 && reached(s, j) && next(s, j) < 50
+    ensures reached(s, next(s, j))
+    ensures before(next(s, j)) == before(j) + change(j)
+    ensures guard::normal(s) ==> order(next(s, j)) == order(j) + 1
+{
+    if j < 5 {} else if j == 5 {} else if j < 13 {} else if j == 46 {} else {
+        assert guard::step(s, j - 13) < 37;
+        guard::forward(s, j - 13);
+    }
+    movement(j, next(s, j));
+}
+
+lemma exit(s: State, j: int)
+    requires 0 <= j && j < 50 && reached(s, j)
+    ensures 0 <= before(j) && before(j) <= 48
+    ensures guard::normal(s) && next(s, j) == 50 ==> j == 12
+    ensures guard::normal(s) ==> j < 47 && order(j) < 47
+{
+    if j >= 47 {
+        assert !guard::normal(s);
+    }
+    if guard::normal(s) && j >= 13 {
+        guard::linear(s, j - 13);
+    }
+}
+
+pub lemma profile(s: State, h: Seq<usize>, n: int)
+    requires 1 <= n && n <= h.len() && h[0] == 0
+    requires forall |i in 0..n| h[i] < 50
+    requires forall |i in 1..n| h[i] == next(s, h[i - 1] as int)
+    ensures reached(s, h[n - 1] as int)
+    ensures charged(h, n - 1) == before(h[n - 1] as int)
+    ensures 0 <= charged(h, n - 1) && charged(h, n - 1) <= 48
+    ensures guard::normal(s) ==> h[n - 1] < 47 && order(h[n - 1] as int) == n - 1 && n <= 47
+    ensures h[n - 1] >= 47 ==> !guard::normal(s)
+    ensures h[n - 1] == 12 ==> guard::normal(s) && charged(h, n - 1) == 0 && n == 47
+    ensures guard::normal(s) && next(s, h[n - 1] as int) == 50 ==> h[n - 1] == 12
+    decreases n
+{
+    if n > 1 {
+        profile(s, h, n - 1);
+        assert h[n - 2] < 50;
+        assert h[n - 1] < 50;
+        assert h[n - 1] == next(s, h[n - 2] as int);
+        transition(s, h[n - 2] as int);
+    }
+    let j = h[n - 1] as int;
+    assert reached(s, j);
+    exit(s, j);
+}
+
+// The displacement first reaches 48 after the helper's prologue.
+lemma full(h: Seq<usize>, s: State)
+    requires 9 <= h.len() && h[0] == 0 && guard::normal(s)
+    requires forall |i in 0..9| h[i] < 50
+    requires forall |i in 1..9| h[i] == next(s, h[i - 1] as int)
+    ensures charged(h, 8) == 48
+{
+    profile(s, h, 9);
+    assert order(h[8] as int) == 8 && h[8] < 47;
+    assert h[8] == 15;
+}
+
+// Forward result, with a placement witness supplied at entry.
+pub lemma guarded(s: State, w: Slot, h: Seq<usize>, n: int, live: int, capacity: int)
+    requires guard::placed(s, w) && 0 <= live && live + 48 <= capacity
+    requires 1 <= n && n <= h.len() && h[0] == 0
+    requires forall |i in 0..n| h[i] < 50
+    requires forall |i in 1..n| h[i] == next(s, h[i - 1] as int)
+    ensures h[n - 1] < 47
+        && live <= live + charged(h, n - 1)
+        && live + charged(h, n - 1) <= capacity
+    ensures next(s, h[n - 1] as int) == 50
+        ==> h[n - 1] == 12 && n == 47 && charged(h, n - 1) == 0 && charged(h, 8) == 48
+{
+    guard::ordinary(s, w);
+    profile(s, h, n);
+    if n >= 9 {
+        full(h, s);
+    }
+}
+
+// Converse, for an arbitrary prefix k of an ordinary return trace.
+// There is no assumption about allocator layout here.
+pub lemma returned(s: State, h: Seq<usize>, n: int, k: int)
+    requires 1 <= k && k <= n && n <= h.len() && h[0] == 0 && h[n - 1] == 12
+    requires forall |i in 0..n| h[i] < 50
+    requires forall |i in 1..n| h[i] == next(s, h[i - 1] as int)
+    ensures guard::normal(s) && n == 47 && h[k - 1] < 47
+    ensures 0 <= charged(h, k - 1) && charged(h, k - 1) <= 48
+    ensures charged(h, 8) == 48 && charged(h, n - 1) == 0
+{
+    profile(s, h, n);
+    profile(s, h, k);
+    full(h, s);
+}
+
+lemma successor(s: State, i: int)
+    requires guard::normal(s) && 0 <= i && i < 47
+    ensures i == 5 ==> next(s, i) == 13
+    ensures i == 12 ==> next(s, i) == 50
+    ensures i == 46 ==> next(s, i) == 6
+    ensures i != 5 && i != 12 && i != 46 ==> next(s, i) == i + 1
+{
+    if i >= 13 {
+        guard::linear(s, i - 13);
+    }
+}

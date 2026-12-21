@@ -1,0 +1,436 @@
+mod report;
+use pool::Tree;
+
+// Only provision and shutdown use the platform heap. A failed allocation
+// returns the length already created, for iterative shutdown by the caller.
+fn provision(p: &mut Option<Box<Tree>>, size: usize) -> usize
+    uses alloc
+    requires !pool::has(p)
+    ensures result <= size && pool::free(p, result as int)
+{
+    let mut i = 0usize;
+    while i < size
+        invariant i <= size && pool::free(p, i as int)
+        decreases size - i
+    {
+        let mut n = match box_try_new(Tree { supply: 0, demand: 0, left: None, right: None }) {
+            Some(v) => v,
+            None => { return i; },
+        };
+        (*n).left = mem_replace(&mut p, None);
+        proof { pool::cons(n,i as int); }
+        p = Some(n);
+        i = i + 1;
+    }
+    i
+}
+
+// Detach every link before returning the backing boxes to the OS.
+fn shutdown(p: &mut Option<Box<Tree>>, size: usize) -> bool
+    requires pool::free(p, size as int)
+    ensures result && !pool::has(p)
+{
+    let mut i = size;
+    while i > 0
+        invariant pool::free(p,i as int)
+        decreases i
+    {
+        let head = mem_replace(&mut p, None);
+        let mut n = match head {
+            Some(v) => v,
+            None => { return false; },
+        };
+        proof { pool::pop(n,i as int); }
+        p = mem_replace(&mut (*n).left, None);
+        proof { assert !pool::has(n.left) && !pool::has(n.right); }
+        i = i - 1;
+    }
+    proof { pool::empty(p); }
+    true
+}
+
+fn take_one(p: &mut Option<Box<Tree>>, s: &mut Option<Box<Tree>>, ghost k: int, ghost used: int)
+    requires pool::free(p,used) && used >= 0 && pool::free(s,k) && k > 0
+    ensures pool::free(p,used+1) && pool::free(s,k-1)
+{
+    let head = mem_replace(&mut s,None);
+    let mut n = match head {
+        Some(v) => v,
+        None => { return; },
+    };
+    proof { pool::pop(n,k); }
+    let rest = mem_replace(&mut p,None);
+    s = mem_replace(&mut (*n).left,rest);
+    (*n).supply = 0;
+    (*n).demand = 0;
+    proof { pool::cons(n,used); }
+    p = Some(n);
+}
+
+fn take_all(p: &mut Option<Box<Tree>>, s: &mut Option<Box<Tree>>, ghost k: int)
+    requires pool::free(p,0) && pool::free(s,k) && k > 0
+    ensures pool::free(p,k) && pool::free(s,0)
+{
+    let list = mem_replace(&mut s,None);
+    s = mem_replace(&mut p,list);
+}
+
+fn orient(t: &mut Option<Box<Tree>>, r: &mut Option<Box<Tree>>, right: bool, ghost d: int)
+    requires pool::work(t,d) == d && d >= 0 && !pool::has(r)
+    ensures pool::work(t,d) >= 0 && pool::work(r,d) >= 0
+    ensures pool::work(t,d) + pool::work(r,d) == d
+{
+    if right {
+        let child = mem_replace(&mut t,None);
+        let other = mem_replace(&mut r,child);
+        t = other;
+    }
+}
+
+// Move the reserve into the caller's empty primary list. Each granted
+// slot carries the current request tag. The bounded prefix and omitted
+// count are identical whether we deliver boxes individually or together.
+fn transfer(p: &mut Option<Box<Tree>>, s: &mut Option<Box<Tree>>,
+            size: usize, bulk: bool, tag: u8, out: &mut [u8; 8]) -> usize
+    requires pool::free(p,0) && pool::free(s,size as int) && size > 0
+    ensures pool::free(p,size as int) && pool::free(s,0)
+    ensures result == (if size <= 8 { 0 } else { size-8 })
+    ensures forall |j in 0..8| j < size ==> out[j] == tag
+    ensures forall |j in 0..8| j >= size ==> out[j] == old(out)[j]
+{
+    if bulk {
+        take_all(&mut p,&mut s,size as int);
+        return report::fill(&mut out,tag,size);
+    }
+    let mut i = 0usize;
+    while i < size
+        invariant i <= size && pool::free(p,i as int) && pool::free(s,size-i)
+        invariant forall |j in 0..8| j < i ==> out[j] == tag
+        invariant forall |j in 0..8| j >= i ==> out[j] == old(out)[j]
+        decreases size-i
+    {
+        take_one(&mut p,&mut s,size-i,i as int);
+        if i < 8 { out[i] = tag; }
+        i = i+1;
+    }
+    if size <= 8 { 0usize } else { size-8 }
+}
+
+#[derive(Copy)]
+struct Reply { code: u8, omitted: usize }
+
+// All allocator calls, including the nested one, pass this gate.
+// A refusal must preserve both lists and every byte of the diagnostic prefix.
+fn request(p: &mut Option<Box<Tree>>, s: &mut Option<Box<Tree>>,
+           active: &mut bool, installed: bool, size: usize,
+           bulk: bool, tag: u8, out: &mut [u8; 8]) -> Reply
+    requires pool::free(p,0) && pool::free(s,size as int)
+    ensures active == old(active)
+    ensures result.code == (if old(active) { report::BUSY } else if !installed { report::MISSING }
+                            else if size == 0 { report::EMPTY } else { report::GRANTED })
+    ensures result.code != report::GRANTED ==> p == old(p) && s == old(s) && result.omitted == 0
+    ensures result.code != report::GRANTED ==> forall |j in 0..8| out[j] == old(out)[j]
+    ensures result.code == report::GRANTED ==> pool::free(p,size as int) && pool::free(s,0)
+    ensures result.code == report::GRANTED ==> result.omitted == (if size <= 8 { 0 } else { size-8 })
+    ensures result.code == report::GRANTED ==> forall |j in 0..8| j < size ==> out[j] == tag
+    ensures result.code == report::GRANTED ==> forall |j in 0..8| j >= size ==> out[j] == old(out)[j]
+{
+    let status = report::enter(&mut active,installed,size);
+    if status != report::GRANTED {
+        return Reply { code: status, omitted: 0 };
+    }
+    let lost = transfer(&mut p,&mut s,size,bulk,tag,&mut out);
+    active = false;
+    Reply { code: status, omitted: lost }
+}
+
+#[derive(Copy)]
+struct Notice {
+    primary: u8,
+    nested: u8,
+    omitted: usize,
+    granted: usize,
+    shortage: u8,
+    released: usize,
+}
+
+// A missing primary handler delegates once. The backup handler tries a
+// nested request on the same live reserve before completing its own job.
+// Only the outer owner may clear the guard.
+fn fallback(p: &mut Option<Box<Tree>>, s: &mut Option<Box<Tree>>,
+            active: &mut bool, size: usize, bulk: bool, tag: u8, out: &mut [u8; 8]) -> Notice
+    requires !active && size > 0 && pool::free(p,0) && pool::free(s,size as int)
+    ensures !active && pool::free(p,size as int) && pool::free(s,0)
+    ensures result.primary == report::MISSING && result.nested == report::BUSY
+    ensures result.granted == size && result.shortage == 0 && result.released == 0
+    ensures result.omitted == (if size <= 8 { 0 } else { size-8 })
+    ensures forall |j in 0..8| j < size ==> out[j] == tag
+    ensures forall |j in 0..8| j >= size ==> out[j] == old(out)[j]
+{
+    let opened = report::enter(&mut active,true,size);
+    let inner = request(&mut p,&mut s,&mut active,true,size,bulk,tag,&mut out);
+    let lost = transfer(&mut p,&mut s,size,bulk,tag,&mut out);
+    active = false;
+    Notice { primary: report::MISSING, nested: inner.code, omitted: lost,
+             granted: size, shortage: 0, released: 0 }
+}
+
+fn reserve(p: &mut Option<Box<Tree>>, s: &mut Option<Box<Tree>>,
+           active: &mut bool, installed: bool, size: usize,
+           bulk: bool, tag: u8, out: &mut [u8; 8]) -> Notice
+    requires !active && size > 0 && pool::free(p,0) && pool::free(s,size as int)
+    ensures !active && pool::free(p,size as int) && pool::free(s,0)
+    ensures result.primary == (if installed { report::GRANTED } else { report::MISSING })
+    ensures result.nested == (if installed { 0 } else { report::BUSY })
+    ensures result.granted == size && result.shortage == 0 && result.released == 0
+    ensures result.omitted == (if size <= 8 { 0 } else { size-8 })
+    ensures forall |j in 0..8| j < size ==> out[j] == tag
+    ensures forall |j in 0..8| j >= size ==> out[j] == old(out)[j]
+{
+    let first = request(&mut p,&mut s,&mut active,installed,size,bulk,tag,&mut out);
+    if first.code == report::GRANTED {
+        return Notice { primary: first.code, nested: 0, omitted: first.omitted,
+                        granted: size, shortage: 0, released: 0 };
+    }
+    fallback(&mut p,&mut s,&mut active,size,bulk,tag,&mut out)
+}
+
+fn assemble(p: &mut Option<Box<Tree>>, t: &mut Option<Box<Tree>>, r: &mut Option<Box<Tree>>,
+            size: usize, y: u8, zigzag: bool)
+    requires pool::free(p,size as int) && !pool::has(t) && !pool::has(r)
+    ensures pool::free(p,0) && pool::work(t,size as int) == size && !pool::has(r)
+{
+    let mut i = 0usize;
+    while i < size
+        invariant i <= size && pool::free(p,size-i)
+        invariant !pool::has(r) && pool::work(t,i as int) == i
+        decreases size-i
+    {
+        let a = if i == 0 { 7u8 } else { 0u8 };
+        let b = if i == 0 { y } else { 0u8 };
+        orient(&mut t,&mut r,zigzag && i % 2 == 1,i as int);
+        let ok = pool::join(&mut p,&mut t,&mut r,a,b,size-i,i as int);
+        proof { assert pool::work(t,i+1) == 1+i; }
+        i = i+1;
+    }
+}
+
+fn release(s: &mut Option<Box<Tree>>, t: &mut Option<Box<Tree>>,
+           size: usize, released: &mut usize) -> [u8; 2]
+    requires size > 0 && pool::work(t,size as int) == size && pool::free(s,0)
+    ensures !pool::has(t) && pool::free(s,size as int) && released == size
+    ensures result[0] == pool::part(old(t),size as int,true)
+    ensures result[1] == pool::part(old(t),size as int,false)
+{
+    let root = mem_replace(&mut t,None);
+    let tree = match root {
+        Some(n) => n,
+        None => { return [0u8,0u8]; },
+    };
+    let score = pool::consume(tree,&mut s,true,size as int,0);
+    released = size;
+    score
+}
+
+fn turn(p: &mut Option<Box<Tree>>, s: &mut Option<Box<Tree>>,
+        t: &mut Option<Box<Tree>>, r: &mut Option<Box<Tree>>,
+        size: usize, bulk: bool, installed: bool, tag: u8,
+        out: &mut [u8; 8], note: &mut Notice) -> [u8; 2]
+    requires size > 0 && pool::free(p,0) && pool::free(s,size as int)
+    requires !pool::has(t) && !pool::has(r)
+    ensures pool::free(p,0) && pool::free(s,size as int) && !pool::has(t) && !pool::has(r)
+    ensures note.primary == (if installed { report::GRANTED } else { report::MISSING })
+    ensures note.nested == (if installed { 0 } else { report::BUSY })
+    ensures note.granted == size && note.shortage == report::EMPTY && note.released == size
+    ensures note.omitted == (if size <= 8 { 0 } else { size-8 })
+    ensures forall |j in 0..8| j < size ==> out[j] == tag
+    ensures forall |j in 0..8| j >= size ==> out[j] == old(out)[j]
+{
+    let mut active = false;
+    note = reserve(&mut p,&mut s,&mut active,installed,size,bulk,tag,&mut out);
+    assemble(&mut p,&mut t,&mut r,size,tag,installed);
+    let refusal = request(&mut p,&mut s,&mut active,true,0,bulk,tag,&mut out);
+    note.shortage = refusal.code;
+    let extra = pool::join(&mut p,&mut t,&mut r,99,99,0,size as int);
+    release(&mut s,&mut t,size,&mut note.released)
+}
+
+// Validate the entire notice and all eight slots on every timed turn.
+// Each pair uses the same runtime tag and the same buffer initialization.
+fn recorded(note: Notice, out: &[u8; 8], size: usize, tag: u8, direct: bool) -> bool {
+    if note.primary != (if direct { report::GRANTED } else { report::MISSING }) ||
+        note.nested != (if direct { 0u8 } else { report::BUSY }) ||
+        note.omitted != (if size > 8 { size-8 } else { 0usize }) ||
+        note.granted != size || note.shortage != report::EMPTY || note.released != size {
+        return false;
+    }
+    if out[0] != (if size > 0 { tag } else { 0u8 }) { return false; }
+    // Seven base-257 digits fit in u64. Comparing the encodings checks
+    // every byte exactly and keeps the reduction scalar.
+    let mut seen = 0u64;
+    let mut wanted = 0u64;
+    let mut i = 1usize;
+    while i < 8
+        invariant i <= 8
+        decreases 8-i
+    {
+        seen = seen *% 257u64 +% (out[i] as u64);
+        let expect = if i < size { tag } else { 0u8 };
+        wanted = wanted *% 257u64 +% (expect as u64);
+        i = i+1;
+    }
+    seen == wanted
+}
+
+fn batch(p: &mut Option<Box<Tree>>, s: &mut Option<Box<Tree>>,
+         t: &mut Option<Box<Tree>>, r: &mut Option<Box<Tree>>,
+         size: usize, reps: usize, bulk: bool, seed: u32) -> [u64; 2]
+    requires pool::free(p,0) && pool::free(s,size as int) && size > 0
+    requires !pool::has(t) && !pool::has(r)
+    ensures pool::free(p,0) && pool::free(s,size as int) && !pool::has(t) && !pool::has(r)
+{
+    let mut i = 0usize;
+    let mut state = seed;
+    let mut sum = 0u64;
+    let mut note = Notice { primary: 0, nested: 0, omitted: 0, granted: 0, shortage: 0, released: 0 };
+    let mut out = [0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8];
+    while i < reps
+        invariant i <= reps && pool::free(p,0) && pool::free(s,size as int)
+        invariant !pool::has(t) && !pool::has(r)
+        decreases reps-i
+    {
+        state = state *% 1664525u32 +% 1013904223u32;
+        let y = ((state / 65536) % 127) as u8;
+        let a = turn(&mut p,&mut s,&mut t,&mut r,size,bulk,false,y,&mut out,&mut note);
+        if !recorded(note,&out,size,y,false) || a[0] != 7 || a[1] != y { return [0u64,0u64]; }
+        sum = sum *% 257u64 +% (a[0] as u64) +% ((a[1] as u64)*256);
+        let other = 127u8+y;
+        let b = turn(&mut p,&mut s,&mut t,&mut r,size,bulk,true,other,&mut out,&mut note);
+        if !recorded(note,&out,size,other,true) || b[0] != 7 || b[1] != other { return [0u64,0u64]; }
+        sum = sum *% 257u64 +% (b[0] as u64) +% ((b[1] as u64)*256);
+        i = i+1;
+    }
+    [1u64,sum]
+}
+
+fn run(size: usize, reps: usize) -> bool
+    uses alloc, time, io
+    requires size > 0
+{
+    let mut s: Option<Box<Tree>> = None;
+    let actual = provision(&mut s,size);
+    if actual < size {
+        let cleared = shutdown(&mut s,actual);
+        return false;
+    }
+    let mut p: Option<Box<Tree>> = None;
+    let mut t: Option<Box<Tree>> = None;
+    let mut r: Option<Box<Tree>> = None;
+    let mut ok = true;
+    let mut pair = 0usize;
+    while pair < 12
+        invariant pair <= 12 && pool::free(p,0) && pool::free(s,size as int)
+        invariant !pool::has(t) && !pool::has(r)
+        decreases 12-pair
+    {
+        let first = pair%2 == 1;
+        let seed = 53u32 + (pair as u32);
+        let before = os_steady_ms();
+        let a = batch(&mut p,&mut s,&mut t,&mut r,size,reps,first,seed);
+        let middle = os_steady_ms();
+        let b = batch(&mut p,&mut s,&mut t,&mut r,size,reps,!first,seed);
+        let end = os_steady_ms();
+        if before < 0 || middle <= before || end <= middle || a[0] == 0 || b[0] == 0 || a[1] != b[1] {
+            ok = false;
+            break;
+        }
+        let left = middle-before;
+        let right = end-middle;
+        print_uint(size as u64);
+        print_str(" ");
+        print_uint(reps as u64);
+        print_str(" ");
+        print_uint(pair as u64);
+        if first { print_str(" all "); } else { print_str(" one "); }
+        print_int(if first { right } else { left });
+        print_str(" ");
+        print_int(if first { left } else { right });
+        print_str(" ");
+        print_uint(a[1]);
+        println();
+        pair = pair+1;
+    }
+    let cleared = shutdown(&mut s,size);
+    ok && cleared
+}
+
+fn main() -> u8
+    uses alloc, time, io
+{
+    print_str("nodes double_turns pair first one_ms all_ms checksum");
+    println();
+    let mut small = 1usize;
+    while small <= 8
+        invariant small > 0 && small <= 9
+        decreases 9-small
+    {
+        if !run(small,524288) { return 1; }
+        small = small+1;
+    }
+    if !run(31,65536) { return 2; }
+    if !run(131072,16) { return 3; }
+    0
+}
+
+#[test]
+fn empty_and_missing() {
+    let mut p: Option<Box<Tree>> = None;
+    let mut s: Option<Box<Tree>> = None;
+    let mut active = false;
+    let mut out = [1u8,2u8,3u8,4u8,5u8,6u8,7u8,8u8];
+    let absent = request(&mut p,&mut s,&mut active,false,0,true,7,&mut out);
+    assert absent.code == report::MISSING && !active && out[0] == 1;
+    let empty = request(&mut p,&mut s,&mut active,true,0,false,9,&mut out);
+    assert empty.code == report::EMPTY && !active && out[7] == 8;
+}
+
+fn exercise(size: usize)
+    uses alloc
+    requires size > 0
+{
+    let mut p: Option<Box<Tree>> = None;
+    let mut s: Option<Box<Tree>> = None;
+    let mut t: Option<Box<Tree>> = None;
+    let mut r: Option<Box<Tree>> = None;
+    let actual = provision(&mut s,size);
+    if actual == size {
+        let mut active = true;
+        let mut out = [1u8,2u8,3u8,4u8,5u8,6u8,7u8,8u8];
+        let denied = request(&mut p,&mut s,&mut active,true,size,true,7,&mut out);
+        assert active && denied.code == report::BUSY && denied.omitted == 0;
+        assert out[0] == 1 && out[7] == 8;
+        let mut note = Notice { primary: 0, nested: 0, omitted: 0, granted: 0, shortage: 0, released: 0 };
+        let first = turn(&mut p,&mut s,&mut t,&mut r,size,false,false,255,&mut out,&mut note);
+        assert note.primary == report::MISSING && note.nested == report::BUSY;
+        assert note.granted == size && note.released == size && note.shortage == report::EMPTY;
+        assert out[0] == 255;
+        if size < 8 { assert out[7] == 8; } else { assert out[7] == 255; }
+        let lost = note.omitted;
+        let next = turn(&mut p,&mut s,&mut t,&mut r,size,true,true,0,&mut out,&mut note);
+        assert note.primary == report::GRANTED && note.nested == 0;
+        assert note.granted == size && note.released == size && note.shortage == report::EMPTY;
+        assert note.omitted == lost && out[0] == 0;
+        if size < 8 { assert out[7] == 8; } else { assert out[7] == 0; }
+    }
+    let cleared = shutdown(&mut s,actual);
+    assert cleared;
+}
+
+#[test]
+fn partial_log() uses alloc { exercise(7); }
+
+#[test]
+fn exact_capacity() uses alloc { exercise(8); }
+
+#[test]
+fn overflow_and_reuse() uses alloc { exercise(9); }

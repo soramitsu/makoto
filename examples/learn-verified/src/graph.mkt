@@ -1,0 +1,98 @@
+pub fn full(x: &[u8], send: &[u32]) -> u8 {
+    let mut i: usize = 0;
+    let mut total = 0u8;
+    while i < send.len()
+        invariant i <= send.len()
+        invariant total == pooled(x@, send@, i as int)
+        decreases send.len() - i
+    {
+        let u = send[i] as usize;
+        let message = if u < x.len() { x[u] } else { 0u8 };
+        let sum = (total as u16) + (message as u16);
+        total = if sum > 255 { 255u8 } else { sum as u8 };
+        i = i + 1;
+    }
+    total
+}
+
+pub fn fast(x: &[u8], send: &[u32]) -> u8 {
+    let mut i: usize = 0;
+    let mut total = 0u8;
+    while i < send.len()
+        invariant i <= send.len()
+        invariant total == pooled(x@, send@, i as int)
+        decreases send.len() - i
+    {
+        if total == 255 {
+            proof { saturated(x@, send@, i as int, send.len() as int); }
+            return total;
+        }
+        let u = send[i] as usize;
+        let message = if u < x.len() { x[u] } else { 0u8 };
+        let sum = (total as u16) + (message as u16);
+        total = if sum > 255 { 255u8 } else { sum as u8 };
+        i = i + 1;
+    }
+    total
+}
+
+pub fn equal_pool(x: &[u8], send: &[u32]) -> bool {
+    let a = full(&x, &send);
+    let b = fast(&x, &send);
+    assert a == b;
+    a == b
+}
+
+pub fn valid_edges(nodes: usize, send: &[u32], recv: &[u32]) -> bool {
+    if nodes == 0 || nodes > 4096 || send.len() > 4096 || send.len() != recv.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    let mut ok = true;
+    while i < send.len()
+        invariant i <= send.len()
+        invariant ok == prefix(nodes as int, send@, recv@, i as int)
+        decreases send.len() - i
+    {
+        ok = ok && (send[i] as usize) < nodes && (recv[i] as usize) < nodes;
+        i = i + 1;
+    }
+    ok
+}
+
+pub fn validated_fast(x: &[u8], send: &[u32], recv: &[u32]) -> u16 {
+    if x.len() == 0 || x.len() > 4096 || send.len() > 4096 || send.len() != recv.len() {
+        return 256;
+    }
+    let mut i: usize = 0;
+    let mut total = 0u8;
+    let mut ok = true;
+    while i < send.len()
+        invariant i <= send.len()
+        invariant ok == prefix(x.len(), send@, recv@, i as int)
+        invariant total == pooled(x@, send@, i as int)
+        decreases send.len() - i
+    {
+        if total == 255 {
+            proof { saturated(x@, send@, i as int, send.len() as int); }
+            while i < send.len()
+                invariant i <= send.len()
+                invariant ok == prefix(x.len(), send@, recv@, i as int)
+                decreases send.len() - i
+            {
+                ok = ok && (send[i] as usize) < x.len() && (recv[i] as usize) < x.len();
+                i = i + 1;
+            }
+            if ok { return 255; }
+            return 256;
+        } else {
+            let u = send[i] as usize;
+            ok = ok && u < x.len() && (recv[i] as usize) < x.len();
+            let message = if u < x.len() { x[u] } else { 0u8 };
+            let sum = (total as u16) + (message as u16);
+            total = if sum > 255 { 255u8 } else { sum as u8 };
+        }
+        i = i + 1;
+    }
+    if ok { total as u16 } else { 256u16 }
+}

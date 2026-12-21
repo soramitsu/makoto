@@ -1,0 +1,123 @@
+mod joint;
+use frames::Op;
+
+// Project the 80-byte slow-path caller onto its wait2 call. Preserve
+// the instruction order of the installed wait2 wrapper and errno leaf.
+fn user() -> [Op;24] {
+    let nop = Op { kind:0,arg:0,depth:0 };
+    let ret = Op { kind:6,arg:0,depth:0 };
+    let keep = Op { kind:0,arg:0,depth:16 };
+    return [
+        Op {kind:4,arg:80,depth:0}, Op {kind:3,arg:4,depth:80},
+        Op {kind:5,arg:80,depth:80}, ret,
+        nop, nop, Op {kind:2,arg:14,depth:0}, nop,
+        Op {kind:4,arg:16,depth:0}, keep, Op {kind:3,arg:15,depth:16}, keep,
+        Op {kind:5,arg:16,depth:16}, ret, ret,
+        nop, nop, nop, nop, Op {kind:2,arg:21,depth:0}, nop, nop, nop, ret
+    ];
+}
+
+// An example supervisor handler, not a transcription of a kernel image.
+fn handler() -> [Op;7] {
+    return [
+        Op {kind:4,arg:48,depth:0}, Op {kind:3,arg:4,depth:48},
+        Op {kind:5,arg:48,depth:48}, Op {kind:6,arg:0,depth:0},
+        Op {kind:4,arg:32,depth:0}, Op {kind:5,arg:32,depth:32},
+        Op {kind:6,arg:0,depth:0}
+    ];
+}
+
+fn limits() -> [usize;24] {
+    return [96,96,96,96, 16,16,16,16,16,16,16,16,16,16,16, 0,0,0,0,0,0,0,0,0];
+}
+
+fn cases() -> bool {
+    let u = user();
+    let b = limits();
+    let mut g = [0u8;24];
+    g[5] = 4;
+    let k = handler();
+    let d = [80usize,80,80,80,32,32,32];
+    if !joint::admit(&u,&b,&g,5,96,&k,&d,80,4096,4240,64) { return false; }
+    if !joint::admit(&u,&b,&g,5,96,&k,&d,80,4096,3936,64) { return false; }
+    if joint::admit(&u,&b,&g,5,96,&k,&d,80,4096,4239,64) { return false; }
+    if joint::admit(&u,&b,&g,5,96,&k,&d,80,4096,3937,64) { return false; }
+    if joint::admit(&u,&b,&g,5,95,&k,&d,80,4096,4240,64) { return false; }
+    if joint::admit(&u,&b,&g,5,96,&k,&d,79,4096,4240,64) { return false; }
+    if joint::admit(&u,&b,&g,5,96,&k,&d,80,95,4240,64) { return false; }
+    if joint::admit(&u,&b,&g,6,96,&k,&d,80,4096,4240,64) { return false; }
+    g[5] = 6;
+    !joint::admit(&u,&b,&g,5,96,&k,&d,80,4096,4240,64)
+}
+
+example cases() admits true;
+
+fn queries(seed: usize, reuse: bool, count: usize) -> u64 {
+    let u = user();
+    let b = limits();
+    let mut g = [0u8;24];
+    g[5] = 4;
+    let k = handler();
+    let d = [80usize,80,80,80,32,32,32];
+    if reuse && !ports::pair(&u,&b,&g,5,96,&k,&d,80) { return 0; }
+    let mut i = 0usize;
+    let mut z = seed;
+    let mut sum = 1u64;
+    while i < count
+        invariant i <= count
+        decreases count-i
+    {
+        z = z *% 1664525 +% 1013904223;
+        let delta = (z / 65536) % 256;
+        let top = if z%2 == 0 { 4096+delta } else { 4096-delta };
+        let accepted = if reuse { regions::prepare(4096,96,top,80,64) }
+                       else { joint::admit(&u,&b,&g,5,96,&k,&d,80,4096,top,64) };
+        let expected = top >= 4240 || top <= 3936;
+        if accepted != expected { return 0; }
+        sum = sum *% 37 +% (if accepted { top as u64 } else { 1u64 });
+        i = i+1;
+    }
+    sum
+}
+
+fn same_layouts() -> bool {
+    let a = queries(91,true,19);
+    let b = queries(91,false,19);
+    a > 0 && a == b
+}
+
+example same_layouts() admits true;
+
+fn measure(seed: usize, reuse: bool) -> u64
+    uses time, io
+{
+    let start = os_steady_ms();
+    let value = queries(seed,reuse,1048576);
+    let stop = os_steady_ms();
+    if start < 0 || stop <= start || value == 0 { return 0; }
+    if reuse { print_str("reuse "); } else { print_str("full "); }
+    print_uint(seed as u64);
+    print_str(" ");
+    print_int(stop-start);
+    print_str(" ");
+    print_uint(value);
+    println();
+    value
+}
+
+fn main() -> u8
+    uses time, io
+{
+    if !cases() { return 1; }
+    let mut i = 0usize;
+    while i < 16
+        invariant i <= 16
+        decreases 16-i
+    {
+        let a = measure(i+1,i%2 == 0);
+        let b = measure(i+1,i%2 != 0);
+        if a == 0 || b != a { return 2; }
+        i = i+1;
+    }
+    0
+}

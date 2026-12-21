@@ -1,0 +1,275 @@
+pub lemma start(n: int, e: int)
+    requires 0 <= e && e < n
+    ensures phase(n, e, 0) == 0
+{}
+
+lemma bounded(a: int, b: int)
+    requires a >= 0 && b > 0
+    ensures 0 <= rem(a, b) && rem(a, b) < b
+    decreases a
+{
+    if a > 0 {
+        bounded(a / 2, b);
+        assert 0 <= a - 2 * (a / 2) && a - 2 * (a / 2) <= 1;
+    }
+}
+
+lemma even(b: int, r: int)
+    requires 0 <= r && r < b
+    ensures twice(b, r, 1) == (if twice(b, r, 0) == b - 1 { 0 } else { twice(b, r, 0) + 1 })
+{}
+
+lemma odd(b: int, r: int, s: int)
+    requires 0 <= r && r < b && s == (if r == b - 1 { 0 } else { r + 1 })
+    ensures twice(b, s, 0) == (if twice(b, r, 1) == b - 1 { 0 } else { twice(b, r, 1) + 1 })
+{}
+
+lemma one(a: int, b: int)
+    requires a >= 0 && b > 0
+    ensures rem(a + 1, b) == (if rem(a, b) == b - 1 { 0 } else { rem(a, b) + 1 })
+    decreases a
+{
+    let h = a / 2;
+    let r = rem(h, b);
+    bounded(h, b);
+    if a == h * 2 {
+        assert (a + 1) / 2 == h;
+        assert rem(a, b) == twice(b, r, 0);
+        assert rem(a + 1, b) == twice(b, r, 1);
+        even(b, r);
+    } else {
+        assert (a + 1) / 2 == h + 1;
+        one(h, b);
+        assert rem(a, b) == twice(b, r, 1);
+        assert rem(a + 1, b) == twice(b, rem(h + 1, b), 0);
+        odd(b, r, rem(h + 1, b));
+    }
+}
+
+pub lemma next(n: int, e: int, t: int)
+    requires 0 <= e && e < n && 0 <= t
+    ensures 0 <= phase(n, e, t) && phase(n, e, t) < n
+    ensures phase(n, e, t + 1) == (if phase(n, e, t) + 1 == n { e } else { phase(n, e, t) + 1 })
+{
+    if t < e - 1 {} else if t == e - 1 {
+        assert rem(0, n - e) == 0;
+    } else {
+        bounded(t - e, n - e);
+        one(t - e, n - e);
+        assert rem(t - e + 1, n - e) == rem(t + 1 - e, n - e);
+    }
+}
+
+lemma extend(log: Seq<Reading>, n: int, e: int, j: int, b: bool, i: int, x: int, y: int)
+    requires 0 <= i && i < log.len() && counted(log, n, e, j, b, i, x)
+    requires y == x + hit(n, e, j, b, log[i])
+    ensures counted(log, n, e, j, b, i + 1, y)
+{
+    assert 0 <= y && y <= i + 1;
+    assert y == votes(log, n, e, j, b, i + 1);
+}
+
+lemma increment(log: Seq<Reading>, n: int, e: int, b: bool, c: Seq<usize>, i: int, a: int, v: usize)
+    requires 0 <= i && i < log.len() && 0 <= a && a < n && n <= c.len()
+    requires log[i].high == b ==> a == phase(n, e, log[i].tick as int)
+    requires v == c[a] + (if log[i].high == b { 1 } else { 0 })
+    requires forall |j in 0..n| counted(log, n, e, j as int, b, i, c[j] as int)
+    ensures forall |j in 0..n| counted(log, n, e, j as int, b, i + 1, c.update(a, v)[j] as int)
+{
+    assert forall |j in 0..n| counted(log, n, e, j as int, b, i + 1, c.update(a, v)[j] as int) by {
+        assert counted(log, n, e, j as int, b, i, c[j] as int);
+        if j == a {
+            assert c.update(a, v)[j] == v;
+        } else {
+            assert c.update(a, v)[j] == c[j];
+            assert hit(n, e, j as int, b, log[i]) == 0;
+        }
+        extend(log, n, e, j as int, b, i, c[j] as int, c.update(a, v)[j] as int);
+    };
+}
+
+// Transpose the sum of mistakes over samples into a sum over phases.
+lemma delta(log: Seq<Reading>, n: int, e: int, p: Seq<bool>, i: int, m: int)
+    requires 0 <= i && i < log.len() && 0 <= m && m <= n && n == p.len()
+    requires 0 <= e && e < n
+    ensures rows(log, n, e, p, i + 1, m)
+        == rows(log, n, e, p, i, m)
+            + (if phase(n, e, log[i].tick as int) < m { error(n, e, p, log[i]) } else { 0 })
+    decreases m
+{
+    let j = phase(n, e, log[i].tick as int);
+    next(n, e, log[i].tick as int);
+    if m > 0 {
+        delta(log, n, e, p, i, m - 1);
+        let b = !p[m - 1];
+        assert votes(log, n, e, m - 1, b, i + 1)
+            == votes(log, n, e, m - 1, b, i) + hit(n, e, m - 1, b, log[i]);
+        if j == m - 1 {
+            assert hit(n, e, m - 1, b, log[i]) == error(n, e, p, log[i]);
+        } else {
+            assert hit(n, e, m - 1, b, log[i]) == 0;
+        }
+        assert rows(log, n, e, p, i + 1, m)
+            == rows(log, n, e, p, i + 1, m - 1) + votes(log, n, e, m - 1, b, i + 1);
+        assert rows(log, n, e, p, i, m)
+            == rows(log, n, e, p, i, m - 1) + votes(log, n, e, m - 1, b, i);
+    }
+}
+
+lemma empty(log: Seq<Reading>, n: int, e: int, p: Seq<bool>, m: int)
+    requires 0 <= m && m <= p.len()
+    ensures rows(log, n, e, p, 0, m) == 0
+    decreases m
+{
+    if m > 0 {
+        empty(log, n, e, p, m - 1);
+        assert votes(log, n, e, m - 1, !p[m - 1], 0) == 0;
+    }
+}
+
+lemma transpose(log: Seq<Reading>, n: int, e: int, p: Seq<bool>, i: int)
+    requires 0 <= i && i <= log.len() && 0 <= e && e < n && n == p.len()
+    ensures rows(log, n, e, p, i, n) == mistakes(log, n, e, p, i)
+    decreases i
+{
+    if i > 0 {
+        transpose(log, n, e, p, i - 1);
+        next(n, e, log[i - 1].tick as int);
+        delta(log, n, e, p, i - 1, n);
+        assert mistakes(log, n, e, p, i)
+            == mistakes(log, n, e, p, i - 1) + error(n, e, p, log[i - 1]);
+    } else {
+        empty(log, n, e, p, n);
+    }
+}
+
+lemma bound(log: Seq<Reading>, n: int, e: int, p: Seq<bool>, j: int, m: int)
+    requires 0 <= m && m <= n && n == p.len() && 0 <= j && j < n
+    ensures rows(log, n, e, p, log.len(), m) >= cost(log, n, e, m)
+    ensures j < m
+        ==> rows(log, n, e, p, log.len(), m) >= cost(log, n, e, m) + regret(log, n, e, j, p[j])
+    decreases m
+{
+    if m > 0 {
+        bound(log, n, e, p, j, m - 1);
+        let k = m - 1;
+        let a = count(log, n, e, k, false);
+        let b = count(log, n, e, k, true);
+        let x = count(log, n, e, k, !p[k]);
+        assert x == (if p[k] { a } else { b });
+        assert x >= lower(a, b);
+        assert x - lower(a, b) == regret(log, n, e, k, p[k]);
+        assert rows(log, n, e, p, log.len(), m) == rows(log, n, e, p, log.len(), k) + x;
+        assert cost(log, n, e, m) == cost(log, n, e, k) + lower(a, b);
+    }
+}
+
+pub lemma optimal(log: Seq<Reading>, n: int, e: int, p: Seq<bool>, j: int)
+    requires 0 <= e && e < n && n == p.len() && 0 <= j && j < n
+    ensures mistakes(log, n, e, p, log.len()) >= cost(log, n, e, n)
+    ensures mistakes(log, n, e, p, log.len()) >= cost(log, n, e, n) + regret(log, n, e, j, p[j])
+{
+    transpose(log, n, e, p, log.len());
+    bound(log, n, e, p, j, n);
+}
+
+// Majority labellings attain the lower bound. Either bit works on ties.
+lemma exact(log: Seq<Reading>, n: int, e: int, p: Seq<bool>, m: int)
+    requires 0 <= m && m <= n && n == p.len()
+    requires forall |j in 0..n| regret(log, n, e, j as int, p[j]) == 0
+    ensures rows(log, n, e, p, log.len(), m) == cost(log, n, e, m)
+    decreases m
+{
+    if m > 0 {
+        exact(log, n, e, p, m - 1);
+        let k = m - 1;
+        assert regret(log, n, e, k, p[k]) == 0;
+        let a = count(log, n, e, k, false);
+        let b = count(log, n, e, k, true);
+        assert count(log, n, e, k, !p[k]) == lower(a, b);
+        assert cost(log, n, e, m) == cost(log, n, e, k) + lower(a, b);
+        assert rows(log, n, e, p, log.len(), m) == rows(log, n, e, p, log.len(), k) + lower(a, b);
+    }
+}
+
+pub lemma attained(log: Seq<Reading>, n: int, e: int, p: Seq<bool>)
+    requires 0 <= e && e < n && n == p.len()
+    requires forall |j in 0..n| regret(log, n, e, j as int, p[j]) == 0
+    ensures mistakes(log, n, e, p, log.len()) == cost(log, n, e, n)
+{
+    exact(log, n, e, p, n);
+    transpose(log, n, e, p, log.len());
+}
+
+lemma unique(log: Seq<Reading>, budget: int, f: Fit, n: int, e: int)
+    requires minimum(log, budget, f) && f.status == 2
+    requires 0 <= e && e < n && n <= f.states && cost(log, n, e, n) <= budget
+    ensures n == f.states && e == f.entry
+    ensures f.misses == cost(log, n, e, n)
+{
+    if n < f.states {
+        assert blocked(log, n, budget);
+        assert cost(log, n, e, n) > budget;
+        assert false;
+    }
+    assert selected(log, n, budget, f);
+    if e != f.entry {
+        assert cost(log, n, e, n) > budget;
+        assert false;
+    }
+}
+
+lemma agrees(log: Seq<Reading>, n: int, e: int, j: int, b: bool, slack: int)
+    requires 0 <= slack && regret(log, n, e, j, b) <= slack
+    ensures decision(count(log, n, e, j, false), count(log, n, e, j, true), slack) == 0 ==> !b
+    ensures decision(count(log, n, e, j, false), count(log, n, e, j, true), slack) == 1 ==> b
+{
+    let a = count(log, n, e, j, false);
+    let h = count(log, n, e, j, true);
+    assert count(log, n, e, j, !b) == (if b { a } else { h });
+}
+
+// Every binary feedback orbit of equal or smaller size inside the
+// error budget has the same answer whenever predict commits.
+pub lemma robust(
+    log: Seq<Reading>,
+    budget: int,
+    f: Fit,
+    z: Seq<usize>,
+    o: Seq<usize>,
+    t: int,
+    p: Seq<bool>,
+    e: int,
+)
+    requires minimum(log, budget, f) && ready(f, budget, z.len(), o.len())
+    requires forall |j in 0..f.states|
+        z[j] == count(log, f.states as int, f.entry as int, j as int, false)
+    requires forall |j in 0..f.states|
+        o[j] == count(log, f.states as int, f.entry as int, j as int, true)
+    requires 0 <= t && 0 <= e && e < p.len() && p.len() <= f.states
+    requires mistakes(log, p.len(), e, p, log.len()) <= budget
+    ensures p.len() == f.states && e == f.entry
+    ensures answer(f, budget, t, z, o) == 0 ==> !p[phase(p.len(), e, t)]
+    ensures answer(f, budget, t, z, o) == 1 ==> p[phase(p.len(), e, t)]
+{
+    let n = p.len();
+    let j = phase(n, e, t);
+    next(n, e, t);
+    optimal(log, n, e, p, j);
+    unique(log, budget, f, n, e);
+    assert z[j] == count(log, n, e, j, false);
+    assert o[j] == count(log, n, e, j, true);
+    agrees(log, n, e, j, p[j], budget - f.misses);
+    assert answer(f, budget, t, z, o) == decision(z[j] as int, o[j] as int, budget - f.misses);
+}
+
+lemma small(a: int, b: int)
+    requires 0 <= a && a < b
+    ensures rem(a, b) == a
+    decreases a
+{
+    if a > 0 {
+        small(a / 2, b);
+        assert rem(a, b) == twice(b, a / 2, a - 2 * (a / 2));
+    }
+}

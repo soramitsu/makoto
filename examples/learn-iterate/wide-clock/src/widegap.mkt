@@ -1,0 +1,426 @@
+fn valid(r: &[Reading]) -> bool
+    ensures result == sane(r)
+{
+    let mut j = 0usize;
+    while j < r.len()
+        invariant j <= r.len()
+        invariant forall |i in 0..j| r[i].lo <= r[i].hi
+        decreases r.len() - j
+    {
+        if r[j].lo > r[j].hi {
+            proof {
+                if sane(r) {
+                    assert r[j].lo <= r[j].hi;
+                }
+            }
+            return false;
+        }
+        proof {
+            assert forall |i in 0..j + 1| r[i].lo <= r[i].hi by {
+                if i < j {
+                    assert r[i].lo <= r[i].hi;
+                } else {
+                    assert i == j;
+                }
+            };
+        }
+        j = j + 1;
+    }
+    assert sane(r);
+    true
+}
+fn full() -> Reading
+    ensures result.lo == -9223372036854775808 && result.hi == 9223372036854775807
+{
+    Reading { lo: i64::MIN, hi: i64::MAX }
+}
+fn meet(a: Reading, b: Reading) -> Reading
+    ensures result.lo == greater(a.lo as int, b.lo as int)
+    ensures result.hi == lesser(a.hi as int, b.hi as int)
+{
+    Reading { lo: if a.lo > b.lo { a.lo } else { b.lo }, hi: if a.hi < b.hi { a.hi } else { b.hi } }
+}
+fn direct(r: &[Reading], p: usize, i: usize) -> Reading
+    requires p > 0 && i <= r.len()
+    ensures exact(r, p as int, i as int, result)
+{
+    let mut q = full();
+    let mut j = i;
+    proof {
+        inside(r@, p as int, i as int);
+    }
+    while j < r.len()
+        invariant j <= r.len()
+        invariant greater(q.lo as int, lower(r, p as int, j as int)) == lower(r, p as int, i as int)
+        invariant lesser(q.hi as int, upper(r, p as int, j as int)) == upper(r, p as int, i as int)
+        decreases r.len() - j
+    {
+        let z = meet(q, r[j]);
+        proof {
+            add_sample(r@, p as int, j as int, q, z);
+            assert greater(z.lo as int, lower(r, p as int, j + p)) == lower(r, p as int, i as int);
+            assert lesser(z.hi as int, upper(r, p as int, j + p)) == upper(r, p as int, i as int);
+        }
+        if p >= r.len() - j {
+            proof {
+                empty_tail(r@, p as int, j + p, z);
+            }
+            return z;
+        }
+        q = z;
+        j = j + p;
+    }
+    proof {
+        empty_tail(r@, p as int, j as int, q);
+    }
+    q
+}
+fn compute(r: &[Reading], p: usize, j: usize, s: &[Reading], fast: bool) -> Reading
+    requires p > 0 && j < r.len() && s.len() == r.len()
+    requires forall |k in j + 1..s.len()| exact(r, p as int, k, s[k])
+    ensures exact(r, p as int, j as int, result)
+{
+    if !fast {
+        return direct(&r, p, j);
+    }
+    proof {
+        wrap(r@, p as int, j as int);
+        if p < r.len() - j {
+            assert exact(r, p as int, j + p, s[j + p]);
+        }
+    }
+    let next = if p >= r.len() - j { full() } else { s[j + p] };
+    assert exact(r, p as int, j + p, next);
+    meet(r[j], next)
+}
+fn earliest(r: &[Reading], p: usize, fast: bool, s: &mut [Reading]) -> usize
+    requires p > 0 && s.len() == r.len()
+    ensures s.len() == old(s).len()
+    ensures boundary(r, p as int, result as int)
+    ensures forall |k in result..s.len()| exact(r, p as int, k, s[k])
+{
+    let mut i = r.len();
+    while i > 0
+        invariant i <= r.len()
+        invariant suffix(r, p as int, i as int)
+        invariant forall |k in i..s.len()| exact(r, p as int, k, s[k])
+        decreases i
+    {
+        let j = i - 1;
+        let q = compute(&r, p, j, &s, fast);
+        if q.lo > q.hi {
+            return i;
+        }
+        proof {
+            store_tail(r@, p as int, j as int, s@, q);
+        }
+        s[j] = q;
+        i = j;
+    }
+    i
+}
+
+fn at(n: usize, p: usize, t: usize) -> usize
+    requires 0 < p && p <= n
+    ensures result == state(n as int, p as int, t as int) && result < n && result <= t
+{
+    let mut k = t;
+    while k >= n
+        invariant k <= t
+            && state(n as int, p as int, k as int) == state(n as int, p as int, t as int)
+        decreases k
+    {
+        proof {
+            fold(n as int, p as int, k as int);
+        }
+        k = k - p;
+    }
+    proof {
+        initial(n as int, p as int, k as int);
+    }
+    k
+}
+fn one(r: &[Reading], cap: usize, p: usize, good: bool, fast: bool, s: &mut [Reading]) -> Fit
+    requires 0 < p && p <= cap && s.len() == r.len() && good == sane(r)
+    ensures s.len() == old(s).len()
+    ensures solved(r, cap as int, p as int, result)
+{
+    let none = Fit { states: 0, lo: 0, hi: 0 };
+    if !good {
+        return none;
+    }
+    let a = earliest(&r, p, fast, &mut s);
+    proof {
+        cutoff(r@, p as int, a as int, cap as int);
+    }
+    if a > cap - p {
+        return none;
+    }
+    let j = at(cap, p, r.len());
+    if j == r.len() {
+        proof {
+            vacant(r@, p as int, j as int);
+        }
+        return Fit { states: a + p, lo: i64::MIN, hi: i64::MAX };
+    }
+    proof {
+        extract(r@, p as int, a as int, cap as int, s@, j as int);
+    }
+    Fit { states: a + p, lo: s[j].lo, hi: s[j].hi }
+}
+fn minimum(rows: &[Fit]) -> usize
+    ensures least(rows, rows.len(), result as int)
+{
+    let mut i = 0usize;
+    let mut best = 0usize;
+    while i < rows.len()
+        invariant i <= rows.len() && least(rows, i as int, best as int)
+        decreases rows.len() - i
+    {
+        let n = rows[i].states;
+        let next = if n > 0 && (best == 0 || n < best) { n } else { best };
+        proof {
+            assert next > 0 ==> named(rows, i + 1, next as int);
+            assert forall |j in 0..i + 1| below(next as int, rows[j]) by {
+                if j < i {
+                    larger(rows@, i as int, best as int, j);
+                    assert rows[j].states > 0 ==> 0 < best && best <= rows[j].states;
+                } else {
+                    assert i == j;
+                }
+            };
+        }
+        best = next;
+        i = i + 1;
+    }
+    best
+}
+pub fn fit(r: &[Reading], fast: bool, s: &mut [Reading], rows: &mut [Fit]) -> usize {
+    let good = valid(&r);
+    let mut i = 0usize;
+    while i < rows.len()
+        invariant i <= rows.len() && s.len() == r.len()
+        invariant forall |j in 0..i| solved(r, rows.len(), j + 1, rows[j])
+        decreases rows.len() - i
+    {
+        let c = one(&r, rows.len(), i + 1, good, fast, &mut s);
+        proof {
+            register(r@, rows@, i as int, c);
+        }
+        rows[i] = c;
+        i = i + 1;
+    }
+    minimum(&rows)
+}
+
+pub fn extreme(rows: &[Fit], low_end: bool) -> usize {
+    let mut p = 0usize;
+    let mut i = 0usize;
+    while i < rows.len()
+        invariant p <= i && i <= rows.len()
+        invariant p > 0 ==> rows[p - 1].states > 0
+        invariant forall |j in 0..i| dominates(rows, p as int, j, low_end)
+        decreases rows.len() - i
+    {
+        let mut q = p;
+        if rows[i].states > 0 {
+            if p == 0 {
+                q = i + 1;
+            } else {
+                let a = rows[i];
+                let b = rows[p - 1];
+                if (low_end && a.lo < b.lo) || (!low_end && a.hi > b.hi) {
+                    q = i + 1;
+                }
+            }
+        }
+        proof {
+            assert dominates(rows, q as int, i as int, low_end);
+            assert p > 0 ==> q > 0 && beats(rows[q - 1], rows[p - 1], low_end);
+            elect(rows@, p as int, i as int, q as int, low_end);
+        }
+        p = q;
+        i = i + 1;
+    }
+    p
+}
+fn band(r: &[Reading], n: usize, p: usize, j: usize) -> Reading
+    requires p > 0 && p <= n && j < n
+    ensures active(r, n as int, p as int, j as int, result)
+{
+    if j >= r.len() {
+        proof {
+            vacant(r@, p as int, j as int);
+        }
+        return full();
+    }
+    if j < n - p {
+        return r[j];
+    }
+    direct(&r, p, j)
+}
+pub fn realize(r: &[Reading], p: usize, y: i64, s: &mut [i64]) -> bool {
+    let n = s.len();
+    if p == 0 || p > n {
+        return false;
+    }
+    let z = at(n, p, r.len());
+    let mut j = 0usize;
+    while j < n
+        invariant j <= n && s.len() == n
+        invariant forall |i in 0..j| sensor(r, n as int, p as int, i, s[i] as int)
+        invariant z < j ==> s[z] == y
+        decreases n - j
+    {
+        let q = band(&r, n, p, j);
+        proof {
+            attainable(r@, n as int, p as int, j as int, y as int, q);
+        }
+        if q.lo > q.hi || (j == z && (y < q.lo || q.hi < y)) {
+            return false;
+        }
+        let value = if j == z { y } else { q.lo };
+        proof {
+            set_sensor(r@, s@, p as int, j as int, q, value);
+        }
+        s[j] = value;
+        j = j + 1;
+    }
+    proof {
+        complete(r@, s@, p as int);
+        necessary(r@, s@, p as int);
+        assert signal(s, z as int) == y;
+    }
+    true
+}
+
+/// The minimum orbit has one transient state and a two-cycle.
+/// The fourth sample is missing. Its sensor still has to emit 3.
+fn masked(fast: bool) -> bool {
+    let r = [
+        Reading { lo: -9, hi: -8 },
+        Reading { lo: 1, hi: 4 },
+        Reading { lo: -3, hi: -1 },
+        full(),
+        Reading { lo: -5, hi: -1 },
+        Reading { lo: 3, hi: 3 },
+    ];
+    let mut s = [Reading { lo: 0, hi: 0 }; 6];
+    let mut rows = [Fit { states: 0, lo: 0, hi: 0 }; 3];
+    let mut model = [0i64; 3];
+    let m = fit(&r, fast, &mut s, &mut rows);
+    let a = extreme(&rows, true);
+    let b = extreme(&rows, false);
+    let outside = realize(&r, 2, -4, &mut model);
+    let yes = realize(&r, 2, -2, &mut model);
+    m == 3
+        && rows[0].states == 0
+        && rows[1].states == 3
+        && rows[2].states == 0
+        && rows[1].lo == -3
+        && rows[1].hi == -1
+        && a == 2
+        && b == 2
+        && yes
+        && !outside
+        && model[0] == -9
+        && model[1] == 3
+        && model[2] == -2
+}
+example masked(true) admits true;
+example masked(false) admits true;
+
+fn disconnected(fast: bool) -> bool {
+    let low = Reading { lo: -4, hi: -4 };
+    let high = Reading { lo: 9, hi: 9 };
+    let r = [low, high, low];
+    let mut s = [low; 3];
+    let mut rows = [Fit { states: 0, lo: 0, hi: 0 }; 3];
+    let m = fit(&r, fast, &mut s, &mut rows);
+    let a = extreme(&rows, true);
+    let b = extreme(&rows, false);
+    let mut model = [0i64; 3];
+    let first = realize(&r, a, -4, &mut model);
+    let second = realize(&r, b, 9, &mut model);
+    let hole = realize(&r, 2, 0, &mut model);
+    if m != 2
+        || !first
+        || !second
+        || hole
+        || a != 1
+        || b != 2
+        || rows[0].states != 3
+        || rows[1].states != 2
+        || rows[2].states != 3
+        || rows[0].hi != -4
+        || rows[1].lo != 9
+        || rows[2].hi != -4 {
+        return false;
+    }
+    let minimum_fit = fit(&r, fast, &mut s, &mut rows[0..2]);
+    let forced = extreme(&rows[0..2], true);
+    let ceiling = extreme(&rows[0..2], false);
+    minimum_fit == 2 && forced == 2 && ceiling == 2 && rows[1].lo == 9 && rows[1].hi == 9
+}
+example disconnected(true) admits true;
+example disconnected(false) admits true;
+
+fn overlap() -> bool {
+    let r = [Reading { lo: 0, hi: 1 }, Reading { lo: 1, hi: 2 }, Reading { lo: 2, hi: 3 }];
+    let mut s = [full(); 3];
+    let mut rows = [Fit { states: 99, lo: 3, hi: 5 }; 1];
+    let m = fit(&r, true, &mut s, &mut rows);
+    let a = extreme(&rows, true);
+    let mut model = [0i64; 1];
+    let impossible = realize(&r, 1, 2, &mut model);
+    m == 0 && a == 0 && !impossible && rows[0].states == 0
+}
+example overlap() admits true;
+fn missing() -> bool {
+    let mut s = [full(); 1];
+    let mut rows = [Fit { states: 0, lo: 0, hi: 0 }; 3];
+    let none = [full(); 0];
+    let small = fit(&none, true, &mut s[0..0], &mut rows[0..0]);
+    let empty = fit(&none, true, &mut s[0..0], &mut rows);
+    let a = extreme(&rows, true);
+    if small != 0
+        || empty != 1
+        || a != 1
+        || rows[2].states != 3
+        || rows[2].lo != i64::MIN
+        || rows[2].hi != i64::MAX {
+        return false;
+    }
+    let r = [Reading { lo: 7, hi: 7 }];
+    let m = fit(&r, true, &mut s, &mut rows);
+    let mut model = [0i64; 3];
+    let zero = realize(&r, 0, 0, &mut model);
+    let huge = realize(&r, 4, 0, &mut model);
+    let yes = realize(&r, 1, i64::MAX, &mut model);
+    if m != 1 || !yes || zero || huge || model[0] != 7 || model[1] != i64::MAX {
+        return false;
+    }
+    let malformed = [Reading { lo: 7, hi: 5 }];
+    let invalid = fit(&malformed, true, &mut s, &mut rows);
+    invalid == 0 && rows[1].states == 0
+}
+example missing() admits true;
+#[test]
+fn no_periods() {
+    let rows = [Fit { states: 0, lo: 1, hi: 2 }];
+    let a = extreme(&rows, false);
+    proof {
+        if a > 0 {
+            assert a == 1;
+            assert rows[0].states > 0;
+        }
+    }
+    assert a == 0;
+}
+#[test]
+fn invalid_period() {
+    let mut s = [0i64; 1];
+    let none = [full(); 0];
+    let bad = realize(&none, 2, 4, &mut s);
+    assert !bad;
+}

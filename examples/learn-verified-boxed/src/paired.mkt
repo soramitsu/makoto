@@ -1,0 +1,83 @@
+fn clip(a: u8, b: u8) -> u8 {
+    let sum = (a as u16) + (b as u16);
+    if sum >= 255 { 255u8 } else { sum as u8 }
+}
+
+fn combine(a: State, b: State) -> State {
+    let x = clip(a.supply, b.supply);
+    let y = clip(a.demand, b.demand);
+    State { supply: x, demand: y }
+}
+
+pub fn teacher(n: &Tree, fuel: u64) -> State {
+    let zero = State { supply: 0, demand: 0 };
+    if fuel == 0 { return zero; }
+    let root = State { supply: n.supply, demand: n.demand };
+    if fuel == 1 { return root; }
+    let left = match n.left {
+        Some(kid) => teacher(&(*kid), fuel - 1),
+        None => zero,
+    };
+    let right = match n.right {
+        Some(kid) => teacher(&(*kid), fuel - 1),
+        None => zero,
+    };
+    combine(combine(root, left), right)
+}
+
+fn skipped(a: Pair, b: State) -> Pair {
+    let x = clip(a.full_supply, b.supply);
+    let y = clip(a.full_demand, b.demand);
+    Pair { full_supply: x, full_demand: y, fast_supply: a.fast_supply, fast_demand: a.fast_demand }
+}
+
+// Both inputs have equal projections. The merge contract proves each
+// observer gets its own clipped sum even when the work is shared.
+fn merge(a: Pair, b: Pair) -> Pair {
+    let x = clip(a.full_supply, b.full_supply);
+    let y = clip(a.full_demand, b.full_demand);
+    Pair { full_supply: x, full_demand: y, fast_supply: x, fast_demand: y }
+}
+
+pub fn visit(n: &Tree, fuel: u64, audit: bool) -> Pair {
+    if fuel == 0 {
+        return Pair { full_supply: 0, full_demand: 0, fast_supply: 0, fast_demand: 0 };
+    }
+    let root = Pair {
+        full_supply: n.supply, full_demand: n.demand,
+        fast_supply: n.supply, fast_demand: n.demand,
+    };
+    if fuel == 1 { return root; }
+    let half = match n.left {
+        Some(kid) => {
+            if root.fast_supply == 255 && root.fast_demand == 255 {
+                // The proof of skipped permits any unseen contribution.
+                let unseen = if audit {
+                    teacher(&(*kid), fuel - 1)
+                } else {
+                    State { supply: 0, demand: 0 }
+                };
+                skipped(root, unseen)
+            } else {
+                merge(root, visit(&(*kid), fuel - 1, audit))
+            }
+        }
+        None => root,
+    };
+    match n.right {
+        Some(kid) => {
+            if half.fast_supply == 255 && half.fast_demand == 255 {
+                // The proof of skipped permits any unseen contribution.
+                let unseen = if audit {
+                    teacher(&(*kid), fuel - 1)
+                } else {
+                    State { supply: 0, demand: 0 }
+                };
+                skipped(half, unseen)
+            } else {
+                merge(half, visit(&(*kid), fuel - 1, audit))
+            }
+        }
+        None => half,
+    }
+}

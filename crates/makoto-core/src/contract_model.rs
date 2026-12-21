@@ -13,6 +13,18 @@ use makoto_base::{digest, to_canonical, DigestKind, Span};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
+mod scalar;
+pub use scalar::{scalar_model, ScalarFunction, ScalarModel, ScalarRegion};
+mod control;
+pub use control::{control_model, ControlFunction, ControlModel, ControlRegion};
+mod state;
+pub use state::{state_model, StateModel};
+mod loops;
+pub use loops::{loop_model, LoopModel, LoopRewrite};
+mod reservations;
+mod fusion;
+pub use fusion::{fusion_model, fusion_model_with_failures, FusionModel, FusionRewrite};
+
 /// Digest of [`contract_model_bytes`] in the Makoto Core domain, as 64 lowercase hex digits.
 pub fn contract_model_digest(p: &Program, root: FnId) -> Option<String> {
     Some(digest(DigestKind::Core, &contract_model_bytes(p, root)?).to_hex())
@@ -45,6 +57,10 @@ pub fn vector_model_bytes(p: &Program, root: FnId) -> Option<Vec<u8>> {
 }
 
 fn model_bytes(p: &Program, root: FnId, format: &'static str) -> Option<Vec<u8>> {
+    encode(model(p, root, format)?)
+}
+
+fn model(p: &Program, root: FnId, format: &'static str) -> Option<Model> {
     let mut ids = Ids::default();
     ids.fns.intern(root.0)?;
     let mut model = Model { format, fns: vec![], consts: vec![], types: vec![] };
@@ -66,6 +82,10 @@ fn model_bytes(p: &Program, root: FnId, format: &'static str) -> Option<Vec<u8>>
     while let Some(&id) = ids.types.order.get(model.types.len()) {
         model.types.push(ids.layout(p.types.get(id as usize)?)?);
     }
+    Some(model)
+}
+
+fn encode(model: Model) -> Option<Vec<u8>> {
     let value = serde_json::to_value(model).ok()?;
     Some(to_canonical(&value).ok()?.into_bytes())
 }
@@ -132,6 +152,21 @@ struct Ids {
 }
 
 impl Ids {
+    /// Further passes over a rooted model preserve its canonical table IDs.
+    fn preserving(m: &Model) -> Option<Self> {
+        let mut ids = Self::default();
+        for (tab, count) in [
+            (&mut ids.fns, m.fns.len()),
+            (&mut ids.consts, m.consts.len()),
+            (&mut ids.types, m.types.len()),
+        ] {
+            for i in 0..u32::try_from(count).ok()? {
+                tab.intern(i)?;
+            }
+        }
+        Some(ids)
+    }
+
     fn named(&mut self, id: &mut TypeId) -> Option<()> {
         id.0 = self.types.intern(id.0)?;
         Some(())
@@ -243,11 +278,11 @@ impl Ids {
             None => f.body.clone()?,
             _ => return None,
         };
-        self.block(&slots, &mut body)?;
+        self.block(&mut slots, &mut body)?;
         Some(Function { params, ret, locals, body, intrinsic: f.intrinsic, effects: f.effects.clone() })
     }
 
-    fn block(&mut self, slots: &Slots, block: &mut Block) -> Option<()> {
+    fn block(&mut self, slots: &mut Slots, block: &mut Block) -> Option<()> {
         block.retain(|s| !matches!(s.kind, StmtKind::Ghost(_)));
         for stmt in block {
             stmt.site = Site(0);
@@ -334,7 +369,7 @@ impl Ids {
         Some(())
     }
 
-    fn rvalue(&mut self, slots: &Slots, rv: &mut Rvalue) -> Option<()> {
+    fn rvalue(&mut self, slots: &mut Slots, rv: &mut Rvalue) -> Option<()> {
         match rv {
             Rvalue::Use(x)
             | Rvalue::Coerce(x)
@@ -369,22 +404,37 @@ impl Ids {
 /// Erasing ghost declarations changes the slot numbers of later executable
 /// locals. An executable use of an erased or missing slot must fail closed.
 #[derive(Default)]
-struct Slots(Vec<Option<LocalId>>);
+struct Slots(Vec<Option<LocalId>>, Option<Vec<LocalId>>);
+
+/// All executable slot occurrences, including destinations and projection
+/// indices. Reuse the model traversal without following a called function.
+pub(crate) fn executable_slots(f: &Func, stmt: &crate::Stmt) -> Option<Vec<LocalId>> {
+    let mut trace = Slots(
+        (0..f.locals.len()).map(|i| Some(LocalId(i as u32))).collect(),
+        Some(vec![]),
+    );
+    Ids::default().block(&mut trace, &mut vec![stmt.clone()])?;
+    trace.1
+}
 
 impl Slots {
-    fn local(&self, id: &mut LocalId) -> Option<()> {
+    fn local(&mut self, id: &mut LocalId) -> Option<()> {
+        // Record original IDs in visit order before renaming, including implicit uses.
+        if let Some(uses) = &mut self.1 {
+            uses.push(*id);
+        }
         *id = self.0.get(id.index()).copied().flatten()?;
         Some(())
     }
 
-    fn operand(&self, operand: &mut Operand) -> Option<()> {
+    fn operand(&mut self, operand: &mut Operand) -> Option<()> {
         match operand {
             Operand::Copy(id) | Operand::Move(id) => self.local(id),
             Operand::Const(_) => Some(()),
         }
     }
 
-    fn place(&self, place: &mut Place) -> Option<()> {
+    fn place(&mut self, place: &mut Place) -> Option<()> {
         self.local(&mut place.local)?;
         for projection in &mut place.proj {
             match projection {

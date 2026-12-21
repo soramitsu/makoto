@@ -1,0 +1,479 @@
+use dag::Op;
+use robust::Reading;
+
+fn op(tag: u8, a: usize, b: usize) -> Op {
+    Op { tag: tag, a: a, b: b, c: 0, literal: 0 }
+}
+
+fn literal(x: i128) -> Op {
+    Op { tag: 1, a: 0, b: 0, c: 0, literal: x }
+}
+
+// Independent small-input teacher, in (x,r) coordinates instead of DAG
+// registers. The fixtures use ticks through 18 and two fixed seeds.
+fn oracle(base: usize, tick: usize, ch: usize) -> i128 {
+    let mut x = if base == 0 { 4i128 } else { -2i128 };
+    let mut r = if base == 0 { 3i128 } else { -1i128 };
+    let mut acc = if base == 0 { 100i128 } else { 101i128 };
+    let mut i: usize = 0;
+    while i < tick
+        invariant i <= tick
+        decreases tick - i
+    {
+        x = x +% (r *% r);
+        r = if r > 0 { (-2i128) -% r } else { 3i128 -% r };
+        acc = acc +% x;
+        i = i + 1;
+    }
+    if ch == 0 { x } else if ch == 1 { x -% r } else { acc }
+}
+
+fn sensor(base: usize, tick: usize, ch: usize) -> Reading {
+    let v = oracle(base, tick, ch);
+    let lo = if ch % 2 == 0 { v -% 2 } else { v };
+    let hi = if ch % 2 == 0 { v } else { v +% 1 };
+    Reading { seed: base, tick: tick, channel: ch, lo: lo, hi: hi }
+}
+
+fn broken() -> Reading {
+    Reading { seed: 0, tick: 1, channel: 0, lo: -100, hi: -97 }
+}
+fn query() -> Reading {
+    Reading { seed: 0, tick: 2, channel: 1, lo: 0, hi: 0 }
+}
+
+// Alternative hypotheses use fixed gap offsets -2 or 3. Only the middle
+// candidate selects between the two offsets using the current state.
+fn fixture() -> [Op; 28] {
+    [
+        op(0, 0, 0),
+        op(0, 1, 0),
+        op(3, 0, 1),
+        literal(0),
+        op(5, 3, 2),
+        literal(-2),
+        literal(3),
+        Op { tag: 7, a: 4, b: 5, c: 6, literal: 0 },
+        op(3, 7, 2),
+        op(4, 2, 2),
+        op(2, 0, 9),
+        op(3, 10, 8),
+        op(3, 5, 2),
+        op(3, 10, 12),
+        op(3, 6, 2),
+        op(3, 10, 14),
+        op(0, 2, 0),
+        op(2, 16, 10),
+        op(0, 3, 0),
+        op(2, 18, 10),
+        op(0, 4, 0),
+        op(2, 20, 10),
+        op(0, 5, 0),
+        op(2, 22, 10),
+        op(0, 6, 0),
+        op(2, 24, 10),
+        op(0, 7, 0),
+        op(2, 26, 10),
+    ]
+}
+
+fn bank() -> [usize; 24] {
+    [
+        10usize,
+        13,
+        17,
+        19,
+        21,
+        23,
+        25,
+        27,
+        10,
+        11,
+        17,
+        19,
+        21,
+        23,
+        25,
+        27,
+        10,
+        15,
+        17,
+        19,
+        21,
+        23,
+        25,
+        27,
+    ]
+}
+
+fn episodes() -> [i128; 16] {
+    [4i128, 1, 100, 100, 100, 100, 100, 100, -2, -1, 101, 101, 101, 101, 101, 101]
+}
+
+fn preflight(log: &[Reading], fast: bool) -> bool {
+    let code = fixture();
+    let pool = bank();
+    let seeds = episodes();
+    let starts = [0usize, 8, 16];
+    let mut roots = [0usize; 8];
+    let mut init = [0i128; 8];
+    let mut state = [0i128; 8];
+    let mut work = [0i128; 28];
+    let none = robust::learn(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &log,
+        0,
+        fast,
+        &mut roots,
+        &mut init,
+        &mut state,
+        &mut work,
+    );
+    if none.status != 1 {
+        return false;
+    }
+    let r = robust::learn(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &log,
+        1,
+        fast,
+        &mut roots,
+        &mut init,
+        &mut state,
+        &mut work,
+    );
+    if r.status != 2 || r.first != 1 || r.misses != 1 {
+        return false;
+    }
+    let mut j: usize = 0;
+    while j < 8
+        invariant j <= 8
+        decreases 8 - j
+    {
+        if roots[j] != pool[8 + j] {
+            return false;
+        }
+        j = j + 1;
+    }
+    let exact = dag::certified(
+        &code,
+        &pool[8..16],
+        &roots,
+        &seeds[8..16],
+        11,
+        &mut state,
+        &mut work,
+    );
+    if !exact {
+        return false;
+    }
+    j = 0;
+    while j < 8
+        invariant j <= 8
+        decreases 8 - j
+    {
+        if state[j] != oracle(8, 11, j) {
+            return false;
+        }
+        j = j + 1;
+    }
+    let t = robust::predict(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &log,
+        1,
+        query(),
+        fast,
+        &mut roots,
+        &mut init,
+        &mut state,
+        &mut work,
+    );
+    if !t.known || t.low != 30 || t.high != 30 || t.left != 1 || t.right != 1 {
+        return false;
+    }
+    let u = robust::predict(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &log,
+        log.len(),
+        query(),
+        fast,
+        &mut roots,
+        &mut init,
+        &mut state,
+        &mut work,
+    );
+    u.known && u.low == 10 && u.high == 35 && u.left == 2 && u.right == 0
+}
+
+// A single corrupt reading is compatible with all three programs when
+// one outlier is allowed. A later x alone identifies the hidden sign law.
+fn recover(fast: bool) -> bool {
+    let code = fixture();
+    let pool = bank();
+    let seeds = episodes();
+    let starts = [0usize, 8, 16];
+    let mut roots = [0usize; 8];
+    let mut init = [0i128; 8];
+    let mut state = [0i128; 8];
+    let mut work = [0i128; 28];
+    let log = [broken(), sensor(0, 3, 0)];
+    let ambiguous = robust::learn(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &log[0..1],
+        1,
+        fast,
+        &mut roots,
+        &mut init,
+        &mut state,
+        &mut work,
+    );
+    if ambiguous.status != 3
+        || ambiguous.first != 0
+        || ambiguous.other != 1
+        || ambiguous.misses != 1 {
+        return false;
+    }
+    let recovered = robust::learn(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &log,
+        1,
+        fast,
+        &mut roots,
+        &mut init,
+        &mut state,
+        &mut work,
+    );
+    if recovered.status != 2 || recovered.first != 1 || recovered.misses != 1 {
+        return false;
+    }
+    let predicted = robust::predict(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &log,
+        1,
+        query(),
+        fast,
+        &mut roots,
+        &mut init,
+        &mut state,
+        &mut work,
+    );
+    let expected = oracle(0, 2, 1);
+    predicted.known && predicted.low == expected && predicted.high == expected
+}
+
+example recover(false) admits true;
+example recover(true) admits true;
+
+fn batch(
+    code: &[Op],
+    pool: &[usize],
+    seeds: &[i128],
+    log: &[Reading],
+    fast: bool,
+    forecast: bool,
+    calls: usize,
+    digest: &mut u64,
+) -> i64
+    uses time
+{
+    let mut starts = [0usize, 8, 16];
+    let mut roots = [0usize; 8];
+    let mut init = [0i128; 8];
+    let mut state = [0i128; 8];
+    let mut work = [0i128; 28];
+    let mut hash = 1u64;
+    let mut i: usize = 0;
+    let start = os_steady_ms();
+    while i < calls
+        invariant i <= calls
+        decreases calls - i
+    {
+        let off = i % 3;
+        starts[0] = off * 8;
+        starts[1] = ((off + 1) % 3) * 8;
+        starts[2] = ((off + 2) % 3) * 8;
+        if forecast {
+            let r = robust::predict(
+                &code,
+                &pool,
+                &starts,
+                &seeds,
+                &log,
+                log.len(),
+                query(),
+                fast,
+                &mut roots,
+                &mut init,
+                &mut state,
+                &mut work,
+            );
+            if !r.known || r.low != 10 || r.high != 35 || r.left >= 3 || r.right >= 3 {
+                return -1;
+            }
+            if starts[r.left] != 16 || starts[r.right] != 0 {
+                return -1;
+            }
+            hash = hash *% 37u64 +% (r.low as% u64);
+            hash = hash *% 37u64 +% (r.high as% u64);
+            hash = hash *% 37u64 +% (r.left as u64);
+            hash = hash *% 37u64 +% (r.right as u64);
+        } else {
+            let r = robust::learn(
+                &code,
+                &pool,
+                &starts,
+                &seeds,
+                &log,
+                1,
+                fast,
+                &mut roots,
+                &mut init,
+                &mut state,
+                &mut work,
+            );
+            if r.status != 2 || r.first >= 3 || starts[r.first] != 8 || r.misses != 1 {
+                return -1;
+            }
+            hash = hash *% 37u64 +% (r.first as u64);
+            hash = hash *% 37u64 +% (r.misses as u64);
+            let mut j: usize = 0;
+            while j < 8
+                invariant j <= 8
+                decreases 8 - j
+            {
+                hash = hash *% 37u64 +% (roots[j] as u64);
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+    let end = os_steady_ms();
+    digest = hash;
+    if start < 0 || end <= start {
+        return -1;
+    }
+    end - start
+}
+
+fn scenario(mode: u8, calls: usize) -> bool
+    uses io, time
+{
+    let code = fixture();
+    let seeds = episodes();
+    let pool = bank();
+    let mut rows = [broken(); 15];
+    let mut j: usize = 0;
+    while j < 7
+        invariant j <= 7
+        decreases 7 - j
+    {
+        if mode == 1 || mode == 4 {
+            rows[j + 1] = sensor(0, 3 + j, 0);
+            rows[j + 8] = sensor(8, 12 + j, 0);
+        } else if mode == 5 {
+            rows[j + 1] = sensor(0, 9 - j, 0);
+            rows[j + 8] = sensor(8, 18 - j, 0);
+        } else {
+            rows[j + 1] = sensor(0, 8, j);
+            rows[j + 8] = sensor(8, 18, j);
+        }
+        j = j + 1;
+    }
+    let n = if mode == 0 { 2usize } else { 15usize };
+    if !preflight(&rows[0..n], false) || !preflight(&rows[0..n], true) {
+        return false;
+    }
+    let mut pair: usize = 0;
+    while pair < 16
+        invariant pair <= 16
+        decreases 16 - pair
+    {
+        let first = pair % 2 == 1;
+        let mut a = 0u64;
+        let mut b = 0u64;
+        let x = batch(&code, &pool, &seeds, &rows[0..n], first, mode >= 3, calls, &mut a);
+        let y = batch(&code, &pool, &seeds, &rows[0..n], !first, mode >= 3, calls, &mut b);
+        if x <= 0 || y <= 0 || a != b {
+            return false;
+        }
+        if mode == 0 {
+            print_str("short ");
+        } else if mode == 1 {
+            print_str("prune ");
+        } else if mode == 2 {
+            print_str("group ");
+        } else if mode == 3 {
+            print_str("range ");
+        } else if mode == 4 {
+            print_str("forward ");
+        } else {
+            print_str("rewind ");
+        }
+        print_uint(calls as u64);
+        print_str(" ");
+        print_uint(pair as u64);
+        if first {
+            print_str(" fast ");
+        } else {
+            print_str(" baseline ");
+        }
+        print_int(if first { y } else { x });
+        print_str(" ");
+        print_int(if first { x } else { y });
+        print_str(" ");
+        print_uint(a);
+        println();
+        pair = pair + 1;
+    }
+    true
+}
+
+fn main() -> u8
+    uses io, time
+{
+    if !recover(false) || !recover(true) {
+        return 1;
+    }
+    print_str("case calls pair first baseline_ms fast_ms checksum");
+    println();
+    if !scenario(0, 4096) {
+        return 2;
+    }
+    if !scenario(1, 4096) {
+        return 3;
+    }
+    if !scenario(2, 2048) {
+        return 4;
+    }
+    if !scenario(3, 1536) {
+        return 5;
+    }
+    if !scenario(4, 1536) {
+        return 6;
+    }
+    if !scenario(5, 1536) {
+        return 7;
+    }
+    0
+}

@@ -1,0 +1,237 @@
+--- a/minimize.rs
++++ b/minimize.rs
+@@ -3,11 +3,8 @@
+ //! a full-width axis has maximum offset u128::MAX, not a representable length.
+ //! Models choose queries. Only measured values can win or stop the search.
+ 
+-use std::collections::HashMap;
++use std::collections::BTreeSet;
+ 
+-// Reserve space for short runs without trusting an unbounded user budget.
+-const INITIAL_CAPACITY: usize = 128;
+-
+ #[path = "minimize/block.rs"]
+ mod block;
+ 
+@@ -132,7 +129,7 @@
+     }
+     let mut model = Surrogate {
+         spans,
+-        observations: Vec::with_capacity(budget.min(INITIAL_CAPACITY)),
++        observations: vec![],
+     };
+     let mut best = 0;
+     let mut high = 0;
+@@ -238,16 +235,14 @@
+     at_most: Option<u128>,
+     mut measure: impl FnMut(&[u128]) -> Result<u128, String>,
+ ) -> Result<Minimum, String> {
+-    let mut seen = Visited::new(budget);
+-    let mut cursor = Vec::new();
++    let mut seen = Visited::default();
++    let mut cursor = vec![0; maxes.len()];
+     let mut rng = 0x6d616b6f746f_u64;
+-    let mut active = Vec::with_capacity(maxes.len());
+-    active.extend(
+-        maxes
+-            .iter()
+-            .enumerate()
+-            .filter_map(|(j, &m)| (m != 0).then_some(j)),
+-    );
++    let active: Vec<_> = maxes
++        .iter()
++        .enumerate()
++        .filter_map(|(j, &m)| (m != 0).then_some(j))
++        .collect();
+     let mut local = active
+         .iter()
+         .flat_map(|&j| std::iter::repeat_n(j, maxes[j].min(3) as usize))
+@@ -286,7 +281,6 @@
+                 x
+             } else {
+                 // The cursor advances at most once per distinct measured point.
+-                cursor.resize(maxes.len(), 0);
+                 while !seen.insert(model, &cursor, Visited::key(&cursor)) {
+                     let Some(j) = cursor.iter().zip(maxes).position(|(x, m)| x < m) else {
+                         return Ok(None);
+@@ -440,26 +434,13 @@
+ // updates just the changed terms. Equal distances (including wraparound)
+ // only narrow the comparison: exact rows decide equality. Keep the rows in
+ // one place, the observation log, rather than duplicating every wide input.
++#[derive(Default)]
+ struct Visited {
+     keys: Vec<u128>,
+-    // Each key maps to a chain of indices into the observation log. No
+-    // iteration over the map influences the order of generated points.
+-    heads: HashMap<u128, usize>,
+-    previous: Vec<usize>,
++    index: BTreeSet<(u128, usize)>,
+ }
+ 
+ impl Visited {
+-    const END: usize = usize::MAX;
+-
+-    fn new(budget: usize) -> Self {
+-        let capacity = budget.min(INITIAL_CAPACITY);
+-        Self {
+-            keys: Vec::with_capacity(capacity),
+-            heads: HashMap::with_capacity(capacity),
+-            previous: Vec::with_capacity(capacity),
+-        }
+-    }
+-
+     fn point(x: Vec<u128>) -> (Vec<u128>, u128) {
+         let key = Self::key(&x);
+         (x, key)
+@@ -475,30 +456,18 @@
+             .fold(0u128, |sum, (j, &v)| sum.wrapping_add(Self::term(j, v)))
+     }
+ 
+-    fn matches(model: &Surrogate, x: &[u128], previous: &[usize], mut index: usize) -> bool {
+-        while index != Self::END {
+-            if model.observations[index].input == x {
+-                return true;
+-            }
+-            index = previous[index];
+-        }
+-        false
+-    }
+-
+     fn contains(&self, model: &Surrogate, x: &[u128], key: u128) -> bool {
+-        self.heads
+-            .get(&key)
+-            .is_some_and(|&index| Self::matches(model, x, &self.previous, index))
++        self.index
++            .range((key, 0)..=(key, usize::MAX))
++            .any(|&(_, i)| model.observations[i].input == x)
+     }
+ 
+     fn insert(&mut self, model: &Surrogate, x: &[u128], key: u128) -> bool {
+         debug_assert_eq!(key, Self::key(x));
+-        let head = self.heads.entry(key).or_insert(Self::END);
+-        if Self::matches(model, x, &self.previous, *head) {
++        if self.contains(model, x, key) {
+             return false;
+         }
+-        self.previous.push(*head);
+-        *head = self.keys.len();
++        self.index.insert((key, self.keys.len()));
+         self.keys.push(key);
+         true
+     }
+--- a/minimize/block.rs
++++ b/minimize/block.rs
+@@ -256,7 +256,7 @@
+                 Projection::consider(&model.observations, self.axes.len()).map(Box::new);
+         }
+         if let Some(projection) = self.projection.as_mut().filter(|p| p.start <= count) {
+-            return projection.next(model, best, &self.axes, rng, seen);
++            return projection.next(model, &self.axes, rng, seen);
+         }
+         let best = self.incumbent(&model.observations, best, rng);
+         if self.start.is_none() {
+@@ -607,7 +607,6 @@
+     center: Center,
+     preview: bool,
+     blend_after: Option<usize>,
+-    retraced: bool,
+ }
+ 
+ impl Projection {
+@@ -629,7 +628,6 @@
+     };
+     const WINDOW: usize = 64;
+     const RECOVERY: usize = 4 * Self::WINDOW;
+-    const DELAYED: usize = 4 * MAX_PERIOD;
+     const PROBES: usize = 16;
+     // Reserve the end of the first window for a provisional move.
+     // Three batches cost 3 * 17 calls, with one center left unmeasured.
+@@ -676,11 +674,11 @@
+             // Allow a productive coordinate search four intervals. If that
+             // cannot cover all axes, shorten the wait unless the initial
+             // fit gained more than twice the largest probe response.
+-            if dimension > Self::DELAYED && initial.saturating_sub(joint) <= peak.saturating_mul(2)
++            if dimension > 4 * MAX_PERIOD && initial.saturating_sub(joint) <= peak.saturating_mul(2)
+             {
+                 Self::RECOVERY
+             } else {
+-                Self::DELAYED
++                4 * MAX_PERIOD
+             }
+         } else {
+             Self::WINDOW
+@@ -697,7 +695,7 @@
+             probes: [0; Self::PROBES],
+             // After most of a sweep, retain half the displacement from
+             // the midpoint. Earlier switches have sampled fewer axes.
+-            center: if log.len() == Self::RECOVERY && dimension <= Self::DELAYED {
++            center: if log.len() == Self::RECOVERY && dimension <= 4 * MAX_PERIOD {
+                 let incumbent = log.iter().min_by_key(|p| p.value)?;
+                 Center::Proposed(
+                     incumbent
+@@ -712,14 +710,13 @@
+             },
+             preview: false,
+             blend_after: None,
+-            retraced: false,
+         })
+     }
+ 
+     fn prepare(&mut self, axes: &[usize], model: &Surrogate, rng: &mut u64, radius: f64) {
+         let spans = &model.spans;
+         let origin = self.center.input(model);
+-        let recovery = self.start == Self::RECOVERY || self.retraced;
++        let recovery = self.start == Self::RECOVERY;
+         // For a recovery start, spread the shuffled axes evenly over the
+         // nonconstant columns. Across 16 batches, a second Walsh pattern
+         // flips signs within a column so the same axes need not move together.
+@@ -775,13 +772,11 @@
+ 
+     fn scales(&self, dimension: usize) -> (f64, f64) {
+         let t = (self.batch * (Self::PROBES + 1)) as f64 / dimension as f64;
+-        if self.start == Self::RECOVERY || self.retraced {
++        if self.start == Self::RECOVERY {
+             // Take longer steps at first, then shrink twice as fast
+             // after roughly one measurement per axis.
+             let decay = 1. + 4. * t + 4. * (t - 1.).max(0.);
+-            // Retain a narrower radius when the broad fit reversed.
+-            let radius = if self.retraced { 0.035 } else { 0.045 };
+-            (radius / decay, 0.14 / decay)
++            (0.045 / decay, 0.14 / decay)
+         } else {
+             let decay = 1. + 2. * t;
+             (0.035 / decay, 0.09 / decay)
+@@ -821,33 +816,11 @@
+     fn next(
+         &mut self,
+         model: &Surrogate,
+-        best: usize,
+         axes: &[usize],
+         rng: &mut u64,
+         seen: &Visited,
+     ) -> Option<(Vec<u128>, u128)> {
+         let log = &model.observations;
+-        // After an incomplete sweep, check the first three centers only
+-        // if all were measured and nothing beat the pre-switch winner.
+-        // On a strict reversal, return to the middle center and regroup
+-        // the axes, keeping the probe radius schedule's initial scale.
+-        if self.start == Self::DELAYED
+-            && axes.len() > self.start
+-            && best < self.start
+-            && self.rows == 0
+-            && self.batch == 3
+-            && self.blend_after.is_none()
+-        {
+-            let first = self.start + Self::PROBES;
+-            let second = first + Self::PROBES + 1;
+-            let third = second + Self::PROBES + 1;
+-            debug_assert_eq!(third + 1, log.len());
+-            if log[second].value < log[first].value && log[third].value > log[second].value {
+-                self.retraced = true;
+-                self.center = Center::Measured(second);
+-                self.cycle_seed = word(rng) as u64;
+-            }
+-        }
+         if self.blend_after == Some(self.batch) {
+             self.blend_after = None;
+             let (x, key) = self.blend(log);

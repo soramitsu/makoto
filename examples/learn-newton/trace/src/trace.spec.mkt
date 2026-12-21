@@ -1,0 +1,48 @@
+/// Learn from observations at counts 0 through samples.len()-1.
+/// Exclude holdout trailing points from the fit. A successful width w
+/// identifies the Newton polynomial in coeff[0..w], of degree w-1.
+/// The zero polynomial uses one zero coefficient.
+/// Provide one coefficient slot per training point and at least as many work slots.
+pub fn infer(samples: &[i128], holdout: usize, coeff: &mut [i128],
+             work: &mut [i128]) -> Option<usize>
+    ensures holdout == 0 || holdout >= samples.len() ==> result == None
+    ensures match result {
+        Some(w) => w > 0 && w + holdout <= samples.len() && w <= coeff.len() && w <= work.len()
+            && (w == 1 || coeff[w - 1] != 0) && (forall |j in w..coeff.len()| coeff[j] == 0),
+        None => true,
+    }
+    ensures match result {
+        Some(w) => w <= coeff.len()
+            && basis::explains(coeff, samples, samples.len() as int),
+        None => true,
+    };
+
+// Multiple reserved values, signed and zero coefficients, and a fifth power.
+example infer([0, 1, 4, 9, 16, 25], 2, [8, 8, 8, 8] => [0, 1, 2, 0],
+              [0, 0, 0, 0] => [25, 11, 2, 0]) admits Some(3);
+example infer([0, 1, 4, 9, 16, 25], 2, [8, 8, 8, 8] => [0, 1, 2, 0],
+              [0, 0, 0, 0] => [25, 11, 2, 0]) forbids Some(4);
+example infer([9, 6, 3, 0, -3], 1, [0, 0, 0, 0] => [9, -3, 0, 0],
+              [0, 0, 0, 0, 5] => [-3, -3, 0, 0, 5]) admits Some(2);
+example infer([7, 7, 7], 1, [0, 0] => [7, 0], [0, 0] => [7, 0]) admits Some(1);
+example infer([0, 0], 1, [1] => [0], [1] => [0]) admits Some(1);
+example infer([0, 1, 32, 243, 1024, 3125, 7776], 1,
+              [0, 0, 0, 0, 0, 0] => [0, 1, 30, 150, 240, 120],
+              [0, 0, 0, 0, 0, 0] => [7776, 9031, 6930, 3390, 960, 120]) admits Some(6);
+
+// Changing a reserved point must not alter the model to fit it.
+example infer([0, 1, 4, 9, 16, 26], 2, [8, 8, 8, 8] => [0, 1, 2, 0],
+              [0, 0, 0, 0] => [25, 11, 2, 0]) admits None;
+example infer([0, 1, 4, 9, 17, 25], 2, [8, 8, 8, 8] => [0, 1, 2, 0],
+              [0, 0, 0, 0] => [16, 9, 2, 0]) admits None;
+example infer([0, 1], 0, [0, 0] => [0, 0], [7] => [7]) admits None;
+example infer([0, 1], 2, [0] => [0], [7] => [7]) admits None;
+example infer([0, 1, 2], 1, [0] => [0], [7, 7] => [7, 7]) admits None;
+example infer([0, 1, 2], 1, [8, 8] => [8, 8], [7] => [7]) admits None;
+example infer([-170141183460469231731687303715884105728, 0, 1], 1,
+              [0, 0] => [-170141183460469231731687303715884105728, 0],
+              [7, 7] => [7, 7]) admits None;
+example infer([170141183460469231731687303715884105726, 170141183460469231731687303715884105727,
+               170141183460469231731687303715884105727], 1,
+              [0, 0] => [170141183460469231731687303715884105726, 1],
+              [0, 0] => [170141183460469231731687303715884105727, 1]) admits None;

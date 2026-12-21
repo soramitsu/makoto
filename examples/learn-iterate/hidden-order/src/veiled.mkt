@@ -1,0 +1,531 @@
+pub fn audit(log: &[u64], emit: &[u64], first: &[usize], state: &[usize], d: usize) -> bool {
+    if d == 0 || d > log.len() || d > emit.len() || d > first.len() || state.len() != log.len() {
+        return false;
+    }
+    let mut j = 0usize;
+    while j < d
+        invariant j <= d
+        invariant forall |k in 0..j| named(log, emit, first, k)
+        decreases d - j
+    {
+        let i = first[j];
+        if i >= log.len() || log[i] != emit[j] {
+            return false;
+        }
+        if j > 0 && emit[j - 1] >= emit[j] {
+            return false;
+        }
+        assert named(log, emit, first, j as int);
+        j = j + 1;
+    }
+    let mut i = 0usize;
+    while i < log.len()
+        invariant i <= log.len()
+        invariant forall |k in 0..i| recorded(log, emit, state, d as int, k)
+        decreases log.len() - i
+    {
+        if state[i] >= d || emit[state[i]] != log[i] {
+            return false;
+        }
+        assert recorded(log, emit, state, d as int, i as int);
+        i = i + 1;
+    }
+    true
+}
+
+// Reference scan. Find the least label greater than the preceding one.
+fn pick(log: &[u64], has: bool, previous: u64) -> usize
+    ensures result <= log.len()
+{
+    let mut best = log.len();
+    let mut i = 0usize;
+    while i < log.len()
+        invariant i <= log.len() && best <= log.len()
+        decreases log.len() - i
+    {
+        if (!has || log[i] > previous) && (best == log.len() || log[i] < log[best]) {
+            best = i;
+        }
+        i = i + 1;
+    }
+    best
+}
+fn reference(log: &[u64], emit: &mut [u64], first: &mut [usize], state: &mut [usize]) -> usize
+    requires log.len() == state.len()
+{
+    let mut d = 0usize;
+    let mut previous = 0u64;
+    while d < log.len()
+        invariant d <= log.len() && state.len() == log.len()
+        decreases log.len() - d
+    {
+        let i = pick(&log, d > 0, previous);
+        if i == log.len() {
+            return d;
+        }
+        if d >= emit.len() || d >= first.len() {
+            return 0;
+        }
+        previous = log[i];
+        emit[d] = previous;
+        first[d] = i;
+        let mut j = 0usize;
+        while j < log.len()
+            invariant j <= log.len()
+            decreases log.len() - j
+        {
+            if log[j] == previous {
+                state[j] = d;
+            }
+            j = j + 1;
+        }
+        d = d + 1;
+    }
+    d
+}
+
+// Heapsort observation indices in the output buffer. The heap is a
+// temporary permutation, overwritten by state IDs after compression.
+fn sift(log: &[u64], order: &mut [usize], root: usize, n: usize) -> bool
+    requires root < n && n <= order.len()
+{
+    let mut i = root;
+    while i < n
+        invariant i < n && n <= order.len()
+        decreases n - i
+    {
+        if i >= n - 1 || i >= n - 1 - i {
+            return true;
+        }
+        let mut child = i + i + 1;
+        if order[i] >= log.len() || order[child] >= log.len() {
+            return false;
+        }
+        if child + 1 < n {
+            if order[child + 1] >= log.len() {
+                return false;
+            }
+            if log[order[child + 1]] > log[order[child]] {
+                child = child + 1;
+            }
+        }
+        if order[child] >= log.len() {
+            return false;
+        }
+        if log[order[i]] >= log[order[child]] {
+            return true;
+        }
+        let save = order[i];
+        order[i] = order[child];
+        order[child] = save;
+        i = child;
+    }
+    true
+}
+
+fn arrange(log: &[u64], order: &mut [usize]) -> bool
+    requires order.len() == log.len()
+{
+    let mut i = 0usize;
+    while i < log.len()
+        invariant i <= log.len()
+        decreases log.len() - i
+    {
+        order[i] = i;
+        i = i + 1;
+    }
+    let mut j = log.len() / 2;
+    if j > log.len() {
+        return false;
+    }
+    while j > 0
+        invariant j <= log.len() && order.len() == log.len()
+        decreases j
+    {
+        j = j - 1;
+        let ok = sift(&log, &mut order, j, log.len());
+        if !ok {
+            return false;
+        }
+    }
+    let mut n = log.len();
+    while n > 1
+        invariant n <= log.len() && order.len() == log.len()
+        decreases n
+    {
+        n = n - 1;
+        let save = order[n];
+        order[n] = order[0];
+        order[0] = save;
+        let ok = sift(&log, &mut order, 0, n);
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+fn lower(emit: &[u64], d: usize, x: u64) -> usize
+    requires d <= emit.len()
+    ensures result <= d
+{
+    // Avoid repeated midpoint computations for tiny alphabets and
+    // immediately settle either side of the active prefix.
+    if d == 0 || x <= emit[0] {
+        return 0;
+    }
+    if x > emit[d - 1] {
+        return d;
+    }
+    if d <= 4 {
+        if d == 1 || x <= emit[1] {
+            return 1;
+        }
+        if d == 2 || x <= emit[2] {
+            return 2;
+        }
+        if d == 3 || x <= emit[3] {
+            return 3;
+        }
+        return d;
+    }
+    let mut l = 1usize;
+    let mut h = d - 1;
+    while l < h
+        invariant l <= h && h <= d
+        decreases h - l
+    {
+        let offset = (h - l) / 2;
+        if offset >= h - l {
+            return d;
+        }
+        let m = l + offset;
+        if emit[m] < x {
+            l = m + 1;
+        } else {
+            h = m;
+        }
+    }
+    l
+}
+
+fn compress(log: &[u64], emit: &mut [u64], first: &mut [usize], order: &[usize]) -> usize {
+    let mut i = 0usize;
+    let mut d = 0usize;
+    while i < order.len()
+        invariant i <= order.len() && d <= emit.len() && d <= first.len()
+        decreases order.len() - i
+    {
+        let k = order[i];
+        if k >= log.len() {
+            return 0;
+        }
+        let x = log[k];
+        if d == 0 || emit[d - 1] != x {
+            if d >= emit.len() || d >= first.len() {
+                return 0;
+            }
+            emit[d] = x;
+            first[d] = k;
+            d = d + 1;
+        } else if k < first[d - 1] {
+            first[d - 1] = k;
+        }
+        i = i + 1;
+    }
+    d
+}
+
+// Small alphabets stay in a sorted prefix. Fall back to sorting the
+// full log only when the number of distinct readings crosses sixteen.
+fn compact(log: &[u64], emit: &mut [u64], first: &mut [usize]) -> usize {
+    let mut d = 0usize;
+    let mut i = 0usize;
+    while i < log.len()
+        invariant i <= log.len() && d <= emit.len() && d <= first.len()
+        decreases log.len() - i
+    {
+        let x = log[i];
+        let j = lower(&emit, d, x);
+        if j == d || emit[j] != x {
+            if d == 16 || d >= emit.len() || d >= first.len() {
+                return 0;
+            }
+            let mut k = d;
+            while j < k
+                invariant j <= k && k <= d
+                decreases k - j
+            {
+                emit[k] = emit[k - 1];
+                first[k] = first[k - 1];
+                k = k - 1;
+            }
+            emit[j] = x;
+            first[j] = i;
+            d = d + 1;
+        }
+        i = i + 1;
+    }
+    d
+}
+
+fn optimized(log: &[u64], emit: &mut [u64], first: &mut [usize], state: &mut [usize]) -> usize
+    requires state.len() == log.len()
+{
+    let mut d = compact(&log, &mut emit, &mut first);
+    if d == 0 {
+        let ok = arrange(&log, &mut state);
+        if !ok {
+            return 0;
+        }
+        d = compress(&log, &mut emit, &mut first, &state);
+    }
+    if d == 0 || d > emit.len() {
+        return 0;
+    }
+    let mut i = 0usize;
+    while i < log.len()
+        invariant i <= log.len()
+        decreases log.len() - i
+    {
+        state[i] = lower(&emit, d, log[i]);
+        i = i + 1;
+    }
+    d
+}
+
+pub fn learn(
+    log: &[u64],
+    emit: &mut [u64],
+    first: &mut [usize],
+    state: &mut [usize],
+    fast: bool,
+) -> usize {
+    if log.len() == 0 || state.len() != log.len() {
+        return 0;
+    }
+    let d = if fast {
+        let n = optimized(&log, &mut emit, &mut first, &mut state);
+        n
+    } else {
+        let n = reference(&log, &mut emit, &mut first, &mut state);
+        n
+    };
+    if !audit(&log, &emit, &first, &state, d) {
+        return 0;
+    }
+    d
+}
+pub fn advance(d: usize, x: usize) -> usize {
+    if x + 1 < d { x + 1 } else { 0 }
+}
+
+pub fn gap(d: usize, x: usize, y: usize) -> usize {
+    proof {
+        ring(d as int, x as int, y as int);
+    }
+    if x < y { y - x } else { (d - x) + y }
+}
+
+pub fn separation(
+    log: &[u64],
+    emit: &[u64],
+    first: &[usize],
+    state: &[usize],
+    d: usize,
+    i: usize,
+    j: usize,
+) -> u128 {
+    if i == j {
+        return 0;
+    }
+    if log[i] == log[j] { (d as u128) + 1 } else { d as u128 }
+}
+pub fn fork(state: &[usize], d: usize, p: usize, i: usize) -> usize {
+    if i == p { d } else { state[i] }
+}
+
+pub fn instant(p: usize, h: u64, i: usize) -> u128 {
+    if i <= p { i as u128 } else { (i as u128) + (h as u128) }
+}
+
+pub fn witness(log: &[u64], p: usize, h: u64, label: u64, t: u128) -> u64 {
+    let end = (log.len() as u128) + (h as u128);
+    if t >= end {
+        return label;
+    }
+    if t <= (p as u128) {
+        return log[t as usize];
+    }
+    if t <= (p as u128) + (h as u128) {
+        return label;
+    }
+    let i = t - (h as u128);
+    log[i as usize]
+}
+fn repeated(fast: bool) -> bool {
+    let log = [9u64, 4, 4, 9, 7];
+    let mut emit = [0u64; 3];
+    let mut first = [9usize; 3];
+    let mut state = [9usize; 5];
+    let d = learn(&log, &mut emit, &mut first, &mut state, fast);
+    if d != 3 || !audit(&log, &emit, &first, &state, d) {
+        return false;
+    }
+    let a = separation(&log, &emit, &first, &state, d, 1, 2);
+    let b = separation(&log, &emit, &first, &state, d, 0, 2);
+    let c = separation(&log, &emit, &first, &state, d, 1, 1);
+    if state[1] >= d || state[2] >= d {
+        return false;
+    }
+    let x = fork(&state, d, 2, 1);
+    let y = fork(&state, d, 2, 2);
+    a == 4
+        && b == 3
+        && c == 0
+        && x == 0
+        && y == 3
+        && gap(d, state[1], state[2]) == 3
+        && emit[0] == 4
+        && emit[1] == 7
+        && emit[2] == 9
+        && first[0] == 1
+        && first[1] == 4
+        && first[2] == 0
+}
+
+fn extrema() -> bool {
+    let log = [u64::MAX, 0, 3, 3, 17, 6, 1, 4294967297, 99, 8, u64::MAX, 8, 5, 2];
+    let mut emit = [7u64; 11];
+    let mut first = [2usize; 11];
+    let mut state = [3usize; 14];
+    let d = learn(&log, &mut emit, &mut first, &mut state, true);
+    if d != 11 || emit[0] != 0 || emit[10] != u64::MAX {
+        return false;
+    }
+    if first[3] != 2 || first[10] != 0 || state[10] != 10 || state[7] != 9 {
+        return false;
+    }
+    let slow = learn(&log, &mut emit, &mut first, &mut state, false);
+    d == slow && first[10] == 0 && state[3] == 3 && state[7] == 9
+}
+
+fn unknown() -> bool {
+    let log = [4u64, 4, 7];
+    let h = u64::MAX;
+    let target = (h as u128) + 1;
+    witness(&log, 1, h, 0, target) == 0
+        && witness(&log, 1, h, u64::MAX, target) == u64::MAX
+        && witness(&log, 1, h, 6, instant(1, h, 2)) == 7
+        && witness(&log, 1, h, 6, u128::MAX) == 6
+        && witness(&log, 1, 0, 6, 1) == 4
+        && witness(&log, 1, 0, 6, 2) == 7
+}
+
+fn single() -> bool {
+    let log = [42u64, 42, 42];
+    let mut emit = [0u64; 1];
+    let mut first = [9usize; 1];
+    let mut state = [9usize; 3];
+    let d = learn(&log, &mut emit, &mut first, &mut state, true);
+    if d != 1 {
+        return false;
+    }
+    let a = separation(&log, &emit, &first, &state, d, 0, 1);
+    a == 2 && gap(d, 0, 0) == 1 && advance(d, 0) == 0 && witness(&log, 0, 1, 81, 1) == 81
+}
+
+fn short() -> bool {
+    let log = [0u64, 1, 1, 2];
+    let mut emit = [0u64; 2];
+    let mut first = [0usize; 3];
+    let mut state = [0usize; 4];
+    let a = learn(&log, &mut emit, &mut first, &mut state, true);
+    let b = learn(&log, &mut emit, &mut first, &mut state, false);
+    let mut labels = [0u64; 3];
+    let mut wrong = [0usize; 1];
+    let c = learn(&log, &mut labels, &mut wrong, &mut state, true);
+    a == 0 && b == 0 && c == 0
+}
+
+fn tampered() -> bool {
+    let log = [9u64, 4, 9];
+    let labels = [4u64, 9];
+    let wrong = [9u64, 4];
+    let doubled = [4u64, 4];
+    let first = [1usize, 0];
+    let stale = [1usize, 3];
+    let duplicate = [1usize, 1];
+    let ids = [1usize, 0, 1];
+    let bad = [1usize, 2, 1];
+    !audit(&log, &wrong, &first, &ids, 2)
+        && !audit(&log, &labels, &stale, &ids, 2)
+        && !audit(&log, &doubled, &duplicate, &ids, 2)
+        && !audit(&log, &labels, &first, &bad, 2)
+}
+
+example repeated(true) admits true;
+example repeated(false) admits true;
+example extrema() admits true;
+example unknown() admits true;
+example single() admits true;
+example short() admits true;
+example tampered() admits true;
+
+#[test]
+fn empty_and_mismatch() {
+    let empty: [u64; 0] = [];
+    let log = [2u64, 2];
+    let mut emit = [0u64; 1];
+    let mut first = [0usize; 1];
+    let mut state = [0usize; 1];
+    let a = learn(&empty, &mut emit, &mut first, &mut state, true);
+    let b = learn(&log, &mut emit, &mut first, &mut state, false);
+    assert a == 0 && b == 0;
+    let d = gap(3, 2, 0);
+    let e = advance(3, 2);
+    assert d == 1 && e == 0;
+}
+fn wide_alphabet() -> bool {
+    let log = [
+        u64::MAX,
+        11,
+        0,
+        12,
+        1,
+        13,
+        2,
+        14,
+        3,
+        15,
+        4,
+        16,
+        5,
+        17,
+        6,
+        18,
+        7,
+        19,
+        8,
+        20,
+        9,
+        21,
+        10,
+        0,
+        u64::MAX,
+    ];
+    let mut emit = [9u64; 23];
+    let mut first = [0usize; 23];
+    let mut state = [8usize; 25];
+    let d = learn(&log, &mut emit, &mut first, &mut state, true);
+    d == 23
+        && first[0] == 2
+        && first[22] == 0
+        && emit[22] == u64::MAX
+        && state[0] == 22
+        && state[22] == 10
+        && state[23] == 0
+        && state[24] == 22
+}
+
+example wide_alphabet() admits true;

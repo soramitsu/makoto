@@ -1,0 +1,147 @@
+pub struct Tree {
+    pub supply: u8,
+    pub demand: u8,
+    pub left: Option<Box<Tree>>,
+    pub right: Option<Box<Tree>>,
+}
+
+/// The two projections of a joint execution.
+#[derive(Copy)]
+pub struct Pair {
+    pub full_supply: u8,
+    pub full_demand: u8,
+    pub fast_supply: u8,
+    pub fast_demand: u8,
+}
+
+#[derive(Copy)]
+pub struct State {
+    pub supply: u8,
+    pub demand: u8,
+}
+
+spec fn add(p: u8, q: u8) -> int {
+    if p + q >= 255 { 255 } else { p + q }
+}
+
+fn clip(a: u8, b: u8) -> u8
+    ensures result == (if a + b >= 255 { 255 } else { a + b });
+
+fn combine(a: State, b: State) -> State
+    ensures result.supply == (if a.supply + b.supply >= 255 { 255 } else { a.supply + b.supply })
+    ensures result.demand == (if a.demand + b.demand >= 255 { 255 } else { a.demand + b.demand });
+
+pub fn teacher(n: &Tree, fuel: u64) -> State
+    ensures fuel == 0 ==> result.supply == 0 && result.demand == 0
+    decreases fuel;
+
+/// The fast lane can omit the remaining child when both its channels are
+/// saturated. The full lane still reads the child through the teacher.
+fn skipped(a: Pair, b: State) -> Pair
+    requires a.full_supply == a.fast_supply && a.full_demand == a.fast_demand
+    requires a.fast_supply == 255 && a.fast_demand == 255
+    ensures result.full_supply == add(a.full_supply, b.supply)
+    ensures result.full_demand == add(a.full_demand, b.demand)
+    ensures result.fast_supply == a.fast_supply && result.fast_demand == a.fast_demand
+    ensures result.full_supply == result.fast_supply && result.full_demand == result.fast_demand;
+
+fn merge(a: Pair, b: Pair) -> Pair
+    requires a.full_supply == a.fast_supply && a.full_demand == a.fast_demand
+    requires b.full_supply == b.fast_supply && b.full_demand == b.fast_demand
+    ensures result.full_supply == add(a.full_supply, b.full_supply)
+    ensures result.full_demand == add(a.full_demand, b.full_demand)
+    ensures result.fast_supply == add(a.fast_supply, b.fast_supply)
+    ensures result.fast_demand == add(a.fast_demand, b.fast_demand)
+    ensures result.full_supply == result.fast_supply && result.full_demand == result.fast_demand;
+
+/// Run both observers on the same tree and prove equality of every channel.
+/// With audit enabled, the full observer evaluates even omitted subtrees.
+/// Otherwise a zero summary stands in for a value proved irrelevant.
+/// A zero depth budget yields the identity for both observers.
+pub fn visit(n: &Tree, fuel: u64, audit: bool) -> Pair
+    ensures result.full_supply == result.fast_supply && result.full_demand == result.fast_demand
+    ensures fuel == 0 ==> result.fast_supply == 0 && result.fast_demand == 0
+    decreases fuel;
+
+example visit(Tree { supply: 2, demand: 4, left: None, right: None }, 1, true)
+    admits Pair { full_supply: 2, full_demand: 4, fast_supply: 2, fast_demand: 4 };
+example visit(Tree { supply: 2, demand: 4, left: None, right: None }, 1, true)
+    forbids Pair { full_supply: 2, full_demand: 4, fast_supply: 2, fast_demand: 5 };
+
+example teacher(Tree { supply: 2, demand: 4, left: None, right: None }, 0)
+    admits State { supply: 0, demand: 0 };
+
+example visit(Tree {
+    supply: 255, demand: 0,
+    left: Some(Tree { supply: 0, demand: 7, left: None, right: None }),
+    right: Some(Tree { supply: 0, demand: 8, left: None, right: None }),
+}, 2, true) admits Pair { full_supply: 255, full_demand: 15, fast_supply: 255, fast_demand: 15 };
+
+example visit(Tree {
+    supply: 255, demand: 0,
+    left: Some(Tree { supply: 0, demand: 7, left: None, right: None }),
+    right: Some(Tree { supply: 0, demand: 8, left: None, right: None }),
+}, 2, false) admits Pair { full_supply: 255, full_demand: 15, fast_supply: 255, fast_demand: 15 };
+
+example visit(Tree {
+    supply: 0, demand: 255,
+    left: Some(Tree { supply: 5, demand: 0, left: None, right: None }),
+    right: Some(Tree { supply: 11, demand: 4, left: None, right: None }),
+}, 2, true) admits Pair { full_supply: 16, full_demand: 255, fast_supply: 16, fast_demand: 255 };
+
+example visit(Tree {
+    supply: 0, demand: 255,
+    left: Some(Tree { supply: 5, demand: 0, left: None, right: None }),
+    right: Some(Tree { supply: 11, demand: 4, left: None, right: None }),
+}, 2, false) admits Pair { full_supply: 16, full_demand: 255, fast_supply: 16, fast_demand: 255 };
+
+example visit(Tree {
+    supply: 255, demand: 255,
+    left: Some(Tree { supply: 0, demand: 7, left: None, right: None }),
+    right: Some(Tree { supply: 0, demand: 8, left: None, right: None }),
+}, 2, true) admits Pair { full_supply: 255, full_demand: 255, fast_supply: 255, fast_demand: 255 };
+
+example visit(Tree {
+    supply: 255, demand: 255,
+    left: Some(Tree { supply: 0, demand: 7, left: None, right: None }),
+    right: Some(Tree { supply: 0, demand: 8, left: None, right: None }),
+}, 2, false) admits Pair { full_supply: 255, full_demand: 255, fast_supply: 255, fast_demand: 255 };
+
+example visit(Tree {
+    supply: 244, demand: 201,
+    left: Some(Tree { supply: 11, demand: 54, left: None, right: None }),
+    right: Some(Tree { supply: 1, demand: 1, left: None, right: None }),
+}, 2, true) admits Pair { full_supply: 255, full_demand: 255, fast_supply: 255, fast_demand: 255 };
+
+example visit(Tree {
+    supply: 244, demand: 201,
+    left: Some(Tree { supply: 11, demand: 54, left: None, right: None }),
+    right: Some(Tree { supply: 1, demand: 1, left: None, right: None }),
+}, 2, false) admits Pair { full_supply: 255, full_demand: 255, fast_supply: 255, fast_demand: 255 };
+
+example visit(Tree {
+    supply: 253, demand: 0,
+    left: Some(Tree { supply: 3, demand: 4, left: None, right: None }),
+    right: Some(Tree { supply: 1, demand: 5, left: None, right: None }),
+}, 1, true) admits Pair { full_supply: 253, full_demand: 0, fast_supply: 253, fast_demand: 0 };
+
+example visit(Tree {
+    supply: 253, demand: 0,
+    left: Some(Tree { supply: 3, demand: 4, left: None, right: None }),
+    right: Some(Tree { supply: 1, demand: 5, left: None, right: None }),
+}, 1, false) admits Pair { full_supply: 253, full_demand: 0, fast_supply: 253, fast_demand: 0 };
+
+example visit(Tree {
+    supply: 10, demand: 12,
+    left: Some(Tree { supply: 1, demand: 2, left: None, right: None }),
+    right: Some(Tree { supply: 3, demand: 4, left: None, right: None }),
+}, 0, true) admits Pair { full_supply: 0, full_demand: 0, fast_supply: 0, fast_demand: 0 };
+
+example visit(Tree {
+    supply: 10, demand: 12,
+    left: Some(Tree { supply: 1, demand: 2, left: None, right: None }),
+    right: Some(Tree { supply: 3, demand: 4, left: None, right: None }),
+}, 0, false) admits Pair { full_supply: 0, full_demand: 0, fast_supply: 0, fast_demand: 0 };
+
+example teacher(Tree { supply: 2, demand: 4, left: None, right: None }, 0)
+    forbids State { supply: 2, demand: 4 };

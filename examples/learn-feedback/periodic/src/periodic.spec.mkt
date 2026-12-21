@@ -1,0 +1,56 @@
+use system::State;
+use law::Op;
+use orbits::Orbit;
+
+pub spec fn follows(a: State, b: State, left: Seq<Op>, right: Seq<Op>) -> bool {
+    b.x == law::teacher(a,left,right,1,true) && b.y == law::teacher(a,left,right,1,false)
+}
+
+// States are consecutive old pairs. A successful final transition
+// returns to an earlier pair. The repeated endpoint need not be stored.
+pub fn discover(states: &[State], left: &[Op], right: &[Op]) -> Orbit
+    ensures result.size > 0 ==> result.size == states.len() && result.entry < result.size
+    ensures result.size > 0 ==> forall |k in 0..left.len()| left[k].tag < 3
+    ensures result.size > 0 ==> forall |k in 0..right.len()| right[k].tag < 3
+    ensures result.size > 0 ==> forall |i in 1..states.len()| follows(states[i-1],states[i],left,right)
+    ensures result.size > 0 ==> follows(states[states.len()-1],states[result.entry],left,right);
+
+pub fn forecast(states: &[State], o: Orbit, n: usize) -> Option<State>
+    ensures match result {
+        Some(v) => o.entry < o.size && o.size == states.len()
+            && 0 <= orbits::position(o,n as int) && orbits::position(o,n as int) < states.len()
+            && v == states[orbits::position(o,n as int)],
+        None => o.size != states.len() || o.entry >= o.size,
+    };
+
+example discover([],[],[]) admits Orbit {size:0,entry:0};
+example discover([],[],[]) forbids Orbit {size:1,entry:0};
+example forecast([State {x:-1,y:0}],Orbit {size:1,entry:0},2) admits Some(State {x:-1,y:0});
+example forecast([],Orbit {size:0,entry:0},0) forbids Some(State {x:0,y:0});
+
+// Use this when states or laws can change between calls.
+pub fn certified(states: &[State], left: &[Op], right: &[Op], n: usize) -> Option<State>
+    ensures match result {
+        Some(v) => states.len() > 0
+            && v.x == law::teacher(states[0],left,right,n as int,true)
+            && v.y == law::teacher(states[0],left,right,n as int,false),
+        None => true,
+    };
+
+example discover([State {x:0,y:0}, State {x:0,y:1}, State {x:1,y:1}, State {x:1,y:0}],
+    [Op {tag:0,coefficient:1}, Op {tag:2,coefficient:0}],
+    [Op {tag:0,coefficient:1}, Op {tag:0,coefficient:-1}, Op {tag:1,coefficient:0}, Op {tag:2,coefficient:0}]) admits Orbit {size:4,entry:1};
+example discover([State {x:1,y:-1}, State {x:-1,y:-1}, State {x:-1,y:1}, State {x:1,y:1}],
+    [Op {tag:0,coefficient:1}, Op {tag:2,coefficient:0}],
+    [Op {tag:0,coefficient:-1}, Op {tag:1,coefficient:0}, Op {tag:2,coefficient:0}, Op {tag:2,coefficient:0}]) admits Orbit {size:4,entry:0};
+example discover([State {x:0,y:0}],[Op {tag:0,coefficient:1}, Op {tag:3,coefficient:0}],[Op {tag:0,coefficient:0}]) admits Orbit {size:0,entry:0};
+example discover([State {x:0,y:0}],[Op {tag:0,coefficient:0}],[Op {tag:0,coefficient:1}, Op {tag:3,coefficient:0}]) admits Orbit {size:0,entry:0};
+example discover([State {x:0,y:0}],[Op {tag:0,coefficient:1}],[Op {tag:0,coefficient:0}]) admits Orbit {size:0,entry:0};
+example discover([State {x:0,y:0}, State {x:1,y:1}],[Op {tag:0,coefficient:1}],[Op {tag:0,coefficient:0}]) admits Orbit {size:0,entry:0};
+example discover([State {x:1,y:1}],[Op {tag:0,coefficient:1}, Op {tag:1,coefficient:0}],[Op {tag:0,coefficient:1}, Op {tag:2,coefficient:0}]) admits Orbit {size:1,entry:0};
+example discover([State {x:0,y:0}],[],[Op {tag:0,coefficient:1}]) admits Orbit {size:0,entry:0};
+example forecast([State {x:0,y:0}],Orbit {size:2,entry:1},1) admits None;
+example forecast([State {x:1,y:-1}, State {x:-1,y:-1}, State {x:-1,y:1}, State {x:1,y:1}],Orbit {size:4,entry:0},18446744073709551615) admits Some(State {x:1,y:1});
+example certified([],[],[],2) forbids Some(State {x:0,y:1});
+example certified([State {x:0,y:0}],[Op {tag:0,coefficient:0}],[Op {tag:0,coefficient:1}, Op {tag:3,coefficient:0}],999) admits None;
+example certified([State {x:1,y:0}, State {x:1,y:0}],[Op {tag:0,coefficient:1}],[Op {tag:0,coefficient:1}],0) admits None;

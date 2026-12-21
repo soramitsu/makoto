@@ -1,0 +1,2842 @@
+use spine::Row;
+use nest::Mark;
+use span::Step;
+use span::Limit;
+use chain::Hop;
+use relative::Effect;
+use frontier::Entry;
+use frontier::Port;
+use seal::Route;
+use suffix::Job;
+use saturate::Label;
+use terms::Term;
+
+fn main() -> u8
+    uses env, fs, io, alloc, time
+{
+    let mut file = [0u8; 4096];
+    let len = os_arg(1, &mut file);
+    if len <= 0 || len > 4096 {
+        return 2;
+    }
+    let mut buf: Vec<u8> = vec_new();
+    let reserved = vec_try_reserve(&mut buf, 17105393);
+    if !reserved {
+        return 4;
+    }
+    let mut k = 0usize;
+    while k < 17105393
+        invariant k <= 17105393 && capacity(buf) >= 17105393
+        decreases 17105393 - k
+    {
+        if buf.len() >= 17105393 {
+            return 4;
+        }
+        vec_push(&mut buf, 0u8);
+        k = k + 1;
+    }
+    if buf.len() != 17105393 {
+        return 4;
+    }
+    let i = read_file(&mut buf[0..17105393], &file[0..len as usize]);
+    if buf.len() != 17105393 || i != 17105392 {
+        return 3;
+    }
+    measure(&mut buf[0..17105392])
+}
+
+fn read_file(buf: &mut [u8], file: &[u8]) -> usize
+    uses fs
+{
+    let n = buf.len();
+    let h = os_open(&file, file.len(), 0);
+    if h < 0 {
+        return 0;
+    }
+    let mut i = 0usize;
+    let mut done = false;
+    while i < n
+        invariant i <= n && buf.len() == n
+        decreases n - i
+    {
+        let m = os_read(h, &mut buf, i, n - i);
+        if m == 0 {
+            done = true;
+            break;
+        }
+        if m < 0 || m > 17105393 {
+            break;
+        }
+        let count = m as usize;
+        if count > n - i {
+            break;
+        }
+        i = i + count;
+    }
+    let status = os_close(h);
+    if !done || i >= n || status < 0 {
+        return 0;
+    }
+    i
+}
+
+// Read only the two site sets checked by envelope::verify. No caller
+// supplied root and no recursive traversal of further transfers.
+fn word(data: &[u8], k: usize) -> usize
+    requires k <= data.len() && data.len() - k >= 4
+    ensures result == envelope::raw(data, k as int)
+{
+    (data[k] as usize)
+        + 256 * (data[k + 1] as usize)
+        + 65536 * (data[k + 2] as usize)
+        + 16777216 * (data[k + 3] as usize)
+}
+
+// A second pass with immutable keys establishes coverage in caller
+// order. Every external row names a checked entry in its own group.
+spec fn direct(
+    credit: Seq<usize>,
+    p: Seq<Row>,
+    a: Seq<Mark>,
+    keys: Seq<usize>,
+    map: Seq<usize>,
+    i: int,
+) -> bool
+    requires credit.len() == 15
+        && 0 <= i
+        && i < 571
+        && p.len() == 571
+        && a.len() == 571
+        && keys.len() == 38
+        && map.len() == 717
+{
+    p[i].kind != 8
+        || a[i].event == 2
+        || (map[i] < 15 && keys[map[i]] == p[i].arg && credit[map[i]] == p[i].depth)
+}
+
+spec fn nested(data: Seq<u8>, keys: Seq<usize>, map: Seq<usize>, i: int) -> bool
+    requires 0 <= i && i < 146 && data.len() == 17105392 && keys.len() == 38 && map.len() == 717
+{
+    let w = body::instruction(data, i);
+    let k = map[571 + i] as int;
+    let off = w % 67108864;
+    w / 67108864 != 37
+        || (15 <= k
+            && k < 38
+            && keys[k] == 3521700 + 4 * i + 4 * off - (if off < 33554432 { 0 } else { 268435456 }))
+}
+
+fn agree(data: &[u8], keys: &[usize], map: &[usize], i: usize) -> bool
+    requires data.len() == 17105392 && keys.len() == 38 && map.len() == 717 && i < 146
+    ensures result ==> nested(data, keys, map, i as int)
+{
+    let w = word(&data, 3521700 + 4 * i);
+    assert w == body::instruction(data, i as int);
+    if w / 67108864 != 37 {
+        return true;
+    }
+    let k = map[571 + i];
+    if k < 15 || k >= 38 || keys[k] > 16777216 {
+        return false;
+    }
+    let x = 3521700 + 4 * i + 4 * (w % 67108864);
+    if w % 67108864 < 33554432 {
+        return keys[k] == x;
+    }
+    keys[k] + 268435456 == x
+}
+
+fn attached(
+    credit: &[usize],
+    data: &[u8],
+    p: &[Row],
+    a: &[Mark],
+    keys: &[usize],
+    map: &[usize],
+) -> bool
+    requires credit.len() == 15
+        && data.len() == 17105392
+        && p.len() == 571
+        && a.len() == 571
+        && keys.len() == 38
+        && map.len() == 717
+    ensures result ==> forall |i in 0..571| direct(credit, p, a, keys, map, i as int)
+    ensures result ==> forall |i in 0..146| nested(data, keys, map, i as int)
+{
+    let mut i = 0usize;
+    while i < 571
+        invariant i <= 571
+        invariant forall |j in 0..i| direct(credit, p, a, keys, map, j as int)
+        decreases 571 - i
+    {
+        if p[i].kind == 8 && a[i].event != 2 {
+            if map[i] >= 15 || keys[map[i]] != p[i].arg || credit[map[i]] != p[i].depth {
+                return false;
+            }
+        }
+        assert direct(credit, p, a, keys, map, i as int);
+        i = i + 1;
+    }
+    i = 0;
+    while i < 146
+        invariant i <= 146
+        invariant forall |j in 0..i| nested(data, keys, map, j as int)
+        decreases 146 - i
+    {
+        if !agree(&data, &keys, &map, i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn sites(credit: &mut [usize], data: &[u8], keys: &mut [usize]) -> bool
+    ensures keys.len() == old(keys).len() && credit.len() == old(credit).len()
+{
+    if credit.len() != 15 || data.len() != 17105392 || keys.len() != 38 {
+        return false;
+    }
+    let mut map = [0usize; 717];
+    let mut rows = [Row { kind: 6, arg: 0, depth: 0, base: 0 }; 571];
+    let mut a = [Mark { phase: 0, event: 0 }; 571];
+    let ok = envelope::verify(&data, &mut rows, &mut a);
+    if !ok {
+        return false;
+    }
+    let mut i = 0usize;
+    let mut n = 0usize;
+    while i < 571
+        invariant i <= 571 && keys.len() == 38
+        decreases 571 - i
+    {
+        if rows[i].kind == 8 && a[i].event != 2 {
+            if n >= 15 {
+                return false;
+            }
+            map[i] = n;
+            keys[n] = rows[i].arg;
+            credit[n] = rows[i].depth;
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    if n != 15 {
+        return false;
+    }
+    i = 0;
+    while i < 146
+        invariant i <= 146 && keys.len() == 38
+        decreases 146 - i
+    {
+        let k = 3521700 + 4 * i;
+        let w = word(&data, k);
+        if w / 67108864 == 37 {
+            if n >= 38 {
+                return false;
+            }
+            map[571 + i] = n;
+            let x = k + 4 * (w % 67108864);
+            if w % 67108864 < 33554432 {
+                keys[n] = x;
+            } else {
+                if x < 268435456 {
+                    return false;
+                }
+                keys[n] = x - 268435456;
+            }
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    n == 38 && attached(&credit, &data, &rows, &a, &keys, &map)
+}
+
+// Same pinned function-start directory and bounded deltas as wire.
+// Only accept an exact boundary with a following, aligned boundary.
+fn words(data: &[u8], start: usize) -> usize {
+    if data.len() != 17105392 || start > 16777216 || start % 4 != 0 {
+        return 0;
+    }
+    let mut i = 16731464usize;
+    let mut pc = 0usize;
+    let mut delta = 0usize;
+    let mut scale = 1usize;
+    while i < 16769384
+        invariant i <= 16769384
+        decreases 16769384 - i
+    {
+        if pc > start || delta > 16777216 || scale > 2097152 {
+            return 0;
+        }
+        let v = data[i] as usize;
+        let digit = v % 128;
+        if scale == 1 {
+            delta = delta + digit;
+        } else if scale == 128 {
+            delta = delta + digit * 128;
+        } else if scale == 16384 {
+            delta = delta + digit * 16384;
+        } else if scale == 2097152 {
+            delta = delta + digit * 2097152;
+        } else {
+            return 0;
+        }
+        if delta > 16777216 {
+            return 0;
+        }
+        if v >= 128 {
+            scale = scale * 128;
+        } else {
+            if delta == 0 {
+                return 0;
+            }
+            if pc == start {
+                if delta % 4 != 0 || pc + delta > 16777216 {
+                    return 0;
+                }
+                return delta / 4;
+            }
+            pc = pc + delta;
+            delta = 0;
+            scale = 1;
+        }
+        i = i + 1;
+    }
+    0
+}
+fn op(k: u8, n: usize, width: usize) -> Step {
+    Step { kind: k, arg: n, bytes: width }
+}
+
+// Restrict the projection to stack displacement, direct SP accesses,
+// and control flow. Reject unsupported SP writes and addressing modes.
+fn memory(w: usize) -> Step
+    requires w <= 4294967295
+{
+    let hi = w / 16777216;
+    let tag = hi % 64;
+    let bad = op(9, 0, 0);
+    let scale = hi / 64;
+    let mut size = if scale == 0 {
+        1usize
+    } else if scale == 1 {
+        2usize
+    } else if scale == 2 {
+        4usize
+    } else {
+        8usize
+    };
+    if tag == 40 || tag == 41 || tag == 44 || tag == 45 {
+        if scale == 3 {
+            return bad;
+        }
+        size = if tag >= 44 {
+            if scale == 2 { 16usize } else if scale == 1 { 8usize } else { 4usize }
+        } else if scale == 2 {
+            8usize
+        } else {
+            4usize
+        };
+        let mode = (w / 8388608) % 4;
+        let ofs = (w / 32768) % 128;
+        let width = size * 2;
+        if mode == 1 && ofs < 64 {
+            return op(5, ofs * size, width);
+        }
+        if mode == 3 && ofs >= 64 {
+            return op(4, (128 - ofs) * size, width);
+        }
+        if (mode == 2 || mode == 0) && ofs < 64 {
+            return op(0, 0, ofs * size + width);
+        }
+        return bad;
+    }
+    if tag == 56 || tag == 57 || tag == 60 || tag == 61 {
+        if tag >= 60 && (w / 8388608) % 2 == 1 {
+            size = 16;
+        }
+        if tag == 57 || tag == 61 {
+            return op(0, 0, ((w / 1024) % 4096) * size + size);
+        }
+        if (w / 2097152) % 2 != 0 {
+            return bad;
+        }
+        let mode = (w / 1024) % 4;
+        let ofs = (w / 4096) % 512;
+        if mode == 3 && ofs >= 256 {
+            return op(4, 512 - ofs, size);
+        }
+        if mode == 1 && ofs < 256 {
+            return op(5, ofs, size);
+        }
+        if mode == 0 && ofs < 256 {
+            return op(0, 0, ofs + size);
+        }
+        return bad;
+    }
+    bad
+}
+
+fn branch(i: usize, n: usize, bits: usize, period: usize, both: bool) -> Step
+    requires i < n && n <= 4096 && bits < period && period <= 67108864
+{
+    let mut j = i + bits;
+    let outside = if both { 8u8 } else { 7u8 };
+    if bits >= period / 2 {
+        if j < period {
+            return op(outside, 0, 0);
+        }
+        j = j - period;
+    }
+    if j >= n {
+        return op(outside, 0, 0);
+    }
+    op(if both { 2u8 } else { 1u8 }, j, 0)
+}
+fn project(w: usize, i: usize, n: usize) -> Step
+    requires w <= 4294967295 && i < n && n <= 4096
+{
+    let hi = w / 16777216;
+    let last = i + 1 == n;
+    if w == 0xd65f03c0 || w == 0xd65f0fff || w == 0xd65f0bff {
+        return op(6, 0, 0);
+    }
+    if w / 67108864 == 37 || ((hi == 214 || hi == 215) && (w / 2097152) % 8 == 1) {
+        // When the call ends the directory interval, its contract
+        // must also cover any continuation outside that interval.
+        return op(if last { 7u8 } else { 3u8 }, 0, 0);
+    }
+    if hi == 214 || hi == 215 || hi == 212 || w == 0 {
+        return op(7, 0, 0);
+    }
+    if w / 67108864 == 5 {
+        return branch(i, n, w % 67108864, 67108864, false);
+    }
+    if hi == 84 || hi == 52 || hi == 53 || hi == 180 || hi == 181 {
+        return branch(i, n, (w / 32) % 524288, 524288, true);
+    }
+    if hi == 54 || hi == 55 || hi == 182 || hi == 183 {
+        return branch(i, n, (w / 32) % 16384, 16384, true);
+    }
+    let base = (w / 32) % 32;
+    if w % 32 == 31 {
+        if hi == 145 || hi == 209 {
+            if base != 31 || (w / 4194304) % 4 != 0 {
+                return op(9, 0, 0);
+            }
+            return op(if hi == 145 { 5u8 } else { 4u8 }, (w / 1024) % 4096, 0);
+        }
+        if hi == 17
+            || hi == 81
+            || (hi % 64 == 11 && (w / 2097152) % 2 == 1)
+            || (hi % 128 == 18 && (w / 8388608) % 2 == 0) {
+            return op(9, 0, 0);
+        }
+    }
+    // Load/store major class, excluding PC-relative literals.
+    if base == 31 && (hi / 8) % 2 == 1 && (hi / 2) % 2 == 0 && hi % 64 != 24 && hi % 64 != 28 {
+        return memory(w);
+    }
+    op(0, 0, 0)
+}
+// Reads may consume incoming stack arguments. Only an ordinary
+// non-writeback load with a positive recorded extent can use this
+// credit. The original width is retained in arg for the audit.
+spec fn load(w: int) -> bool {
+    let tag = (w / 16777216) % 64;
+    (w / 32) % 32 == 31
+        && (w / 4194304) % 2 == 1
+        && (tag == 41 || tag == 45 || tag == 56 || tag == 57 || tag == 60 || tag == 61)
+}
+fn incoming(x: Step, w: usize, parent: usize) -> Step
+    ensures result.kind == x.kind
+    ensures x.kind != 0 || !load(w as int) ==> result.arg == x.arg && result.bytes == x.bytes
+    ensures result.bytes <= x.bytes && x.bytes <= result.bytes + parent
+    ensures result.bytes != x.bytes ==> result.arg == x.bytes && x.kind == 0 && load(w as int)
+    ensures result.bytes != x.bytes ==> result.bytes == 0 || x.bytes == result.bytes + parent
+{
+    let tag = (w / 16777216) % 64;
+    if parent == 0 || x.kind != 0 || x.bytes == 0 || (w / 32) % 32 != 31 || (w / 4194304) % 2 != 1 {
+        return x;
+    }
+    if tag != 41 && tag != 45 && tag != 56 && tag != 57 && tag != 60 && tag != 61 {
+        return x;
+    }
+    let local_bytes = if x.bytes <= parent { 0usize } else { x.bytes - parent };
+    Step { kind: 0, arg: x.bytes, bytes: local_bytes }
+}
+
+fn local(data: &[u8], start: usize, parent: usize) -> Limit {
+    let no = Limit { peak: usize::MAX, held: 0 };
+    let n = words(&data, start);
+    if n == 0 || n > 4096 || data.len() != 17105392 || start > 16777216 {
+        return no;
+    }
+    let mut p = [Step { kind: 9, arg: 0, bytes: 0 }; 4096];
+    let mut d = [0usize; 4096];
+    let mut q = [0usize; 4096];
+    let mut j = 0usize;
+    while j < n
+        invariant j <= n
+        decreases n - j
+    {
+        let w = word(&data, start + 4 * j);
+        if w > 4294967295 {
+            return no;
+        }
+        p[j] = incoming(project(w, j, n), w, parent);
+        j = j + 1;
+    }
+    let t = span::infer(&p[0..n], &mut d[0..n], &mut q[0..n]);
+    t
+}
+
+// The key is local to a single immutable image borrow. A repeated
+// nested entry can share its proof. Direct entries use the stack
+// depth at the individual call site and are checked separately.
+fn collect(data: &[u8], s: &mut [Limit], share: bool) -> bool
+    ensures s.len() == old(s).len()
+{
+    if s.len() != 38 {
+        return false;
+    }
+    let mut credit = [0usize; 15];
+    let mut keys = [0usize; 38];
+    let valid = sites(&mut credit, &data, &mut keys);
+    if !valid {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < 38
+        invariant i <= 38 && s.len() == 38
+        decreases 38 - i
+    {
+        let mut j = 0usize;
+        while share && i >= 15 && j < i && (j < 15 || keys[j] != keys[i])
+            invariant j <= i
+            decreases i - j
+        {
+            j = j + 1;
+        }
+        if share && i >= 15 && j < i {
+            s[i] = s[j];
+        } else {
+            let parent = if i < 15 { credit[i] } else { 0usize };
+            let t = local(&data, keys[i], parent);
+            if t.peak == usize::MAX {
+                return false;
+            }
+            s[i] = t;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn batch(data: &[u8], shift: usize, group: usize) -> usize {
+    if group == 0 || shift > 100 {
+        return 0;
+    }
+    let mut s = [Limit { peak: usize::MAX, held: 0 }; 38];
+    let mut i = 0usize;
+    let mut total = 0usize;
+    while i < 64
+        invariant i <= 64 && total <= i * 65536
+        decreases 64 - i
+    {
+        if i % group == 0 {
+            let ok = collect(&data, &mut s, group != 1);
+            if !ok {
+                return 0;
+            }
+        }
+        // Illustrative downstream budgets, never observations of
+        // available kernel stack. Check both sides of the boundary.
+        let extra = span::reserve(&s, 1 + 16 * i + shift);
+        if extra < 128 || extra > 65536 {
+            return 0;
+        }
+        let exact = 32 + 736 + 496 * 3 + extra;
+        if !ledger::fits(extra, 0, 4, 32, exact) || ledger::fits(extra, 0, 4, 32, exact - 1) {
+            return 0;
+        }
+        total = total + extra;
+        i = i + 1;
+    }
+    total
+}
+fn timed(data: &[u8], shift: usize, group: usize) -> usize
+    uses io, time
+{
+    let start = os_steady_ms();
+    let total = batch(&data, shift, group);
+    let end = os_steady_ms();
+    if start < 0 || end < start {
+        return 0;
+    }
+    print_uint(shift as u64);
+    print_str(" ");
+    print_uint(group as u64);
+    print_str(" ");
+    print_int(end - start);
+    print_str(" ");
+    print_uint(total as u64);
+    println();
+    total
+}
+
+fn measure(data: &mut [u8]) -> u8
+    uses io, time, alloc
+{
+    if !fixture() || !boundaries() || !arguments() || !chain_controls() || !fp_controls() {
+        return 5;
+    }
+    let mut s = [Limit { peak: usize::MAX, held: 0 }; 38];
+    let mut other = [Limit { peak: usize::MAX, held: 0 }; 38];
+    let ok = collect(&data, &mut s, false);
+    if !ok {
+        return 10;
+    }
+    let reused = collect(&data, &mut other, true);
+    if !reused || span::reserve(&s, 0) != usize::MAX {
+        return 11;
+    }
+    let mut i = 0usize;
+    let mut closed = 0usize;
+    while i < 38
+        invariant i <= 38 && closed <= i
+        decreases 38 - i
+    {
+        if s[i].peak != other[i].peak || s[i].held != other[i].held {
+            return 12;
+        }
+        if s[i].held == usize::MAX {
+            closed = closed + 1;
+        }
+        i = i + 1;
+        if i == 15 || i == 38 {
+            print_str("sites ");
+            print_uint(i as u64);
+            print_str(" closed ");
+            print_uint(closed as u64);
+            println();
+        }
+    }
+    let more = deeper(&data, &s);
+    if !more {
+        return 14;
+    }
+    print_str("reserve with further 64 ");
+    print_uint(span::reserve(&s, 64) as u64);
+    println();
+    i = 0;
+    while i < 16
+        invariant i <= 16
+        decreases 16 - i
+    {
+        let group = if i % 2 == 0 { 8usize } else { 32usize };
+        let a = if i % 4 < 2 { 1usize } else { group };
+        let b = if a == 1 { group } else { 1usize };
+        let x = timed(&data, i, a);
+        let y = timed(&data, i, b);
+        if x == 0 || x != y {
+            return 20;
+        }
+        i = i + 1;
+    }
+    0
+}
+
+fn fixture() -> bool {
+    let mut p = [Step { kind: 0, arg: 0, bytes: 0 }; 5];
+    p[0] = project(0xa9bf7bfd, 0, 5);
+    p[1] = project(0xf94007e0, 1, 5);
+    p[2] = project(0x54ffffe0, 2, 5);
+    p[3] = project(0xa8c17bfd, 3, 5);
+    p[4] = project(0xd65f0fff, 4, 5);
+    let mut d = [0usize; 5];
+    let mut q = [0usize; 5];
+    let a = span::infer(&p, &mut d, &mut q);
+    if a.peak != 16 || a.held != usize::MAX || p[2].arg != 1 || p[1].bytes != 16 {
+        return false;
+    }
+    p[1] = project(0xf9400be0, 1, 5);
+    let b = span::infer(&p, &mut d, &mut q);
+    if b.peak != usize::MAX {
+        return false;
+    }
+    p[1] = project(0x94000000, 1, 5);
+    let c = span::infer(&p, &mut d, &mut q);
+    c.peak == 16 && c.held == 16 && p[0].bytes == 16 && p[3].bytes == 16
+}
+
+fn boundaries() -> bool {
+    let mut credit = [0usize; 15];
+    let mut keys = [0usize; 38];
+    let data = [0u8; 4];
+    let ok = sites(&mut credit, &data, &mut keys);
+    !ok
+        && words(&data, 0) == 0
+        && project(0xd10203ff, 0, 3).arg == 128
+        && project(0x910203ff, 0, 3).kind == 5
+        && project(0x910003bf, 0, 3).kind == 9
+        && project(0x14000001, 1, 3).kind == 1
+        && project(0x14000001, 2, 3).kind == 7
+        && project(0x54ffffe0, 0, 3).kind == 8
+        && project(0x94000000, 2, 3).kind == 7
+        && project(0xd63f0000, 0, 3).kind == 3
+        && project(0xd61f0000, 0, 3).kind == 7
+        && project(0xd4200000, 0, 3).kind == 7
+        && project(0xf81f0fe0, 0, 3).arg == 16
+        && project(0xf84107e0, 1, 3).arg == 16
+        && project(0xf94003e0, 0, 2).bytes == 8
+        && project(0x3d8003e0, 0, 3).bytes == 16
+}
+
+example fixture() admits true;
+example boundaries() admits true;
+// This caller has exactly sixteen bytes available for incoming reads.
+// Exercise a read ending at the boundary and a write to the same slot.
+fn arguments() -> bool {
+    let mut p = [Step { kind: 0, arg: 0, bytes: 0 }, Step { kind: 6, arg: 0, bytes: 0 }];
+    let d = [0usize; 2];
+    let t = Limit { peak: 0, held: usize::MAX };
+    let read = 0xf94007e0usize;
+    let store = 0xf90007e0usize;
+    let r = project(read, 0, 2);
+    let w = project(store, 0, 2);
+    p[0] = incoming(r, read, 16);
+    if r.bytes != 16 || w.bytes != 16 || p[0].arg != 16 || !span::certify(&p, &d, t) {
+        return false;
+    }
+    p[0] = incoming(r, read, 15);
+    if span::certify(&p, &d, t) {
+        return false;
+    }
+    p[0] = incoming(w, store, 16);
+    if span::certify(&p, &d, t) {
+        return false;
+    }
+    p[0] = incoming(r, read, 0);
+    !span::certify(&p, &d, t)
+}
+example arguments() admits true;
+// A finite slice of the same immutable, already validated fixture.
+// Only immediate transfers to complete bodies can discharge a cost.
+// Indirect transfers, traps, unverified continuations and all work
+// beyond the slice remain charged, even at depth zero.
+#[derive(Copy)]
+struct Progress {
+    listed: usize,
+    bodies: usize,
+    count: usize,
+    local: Limit,
+    opaque: bool,
+    boundary: usize,
+}
+fn immediate(x: Step, pc: usize, w: usize, depth: usize) -> usize {
+    if pc > 16777216 || w > 4294967295 {
+        return usize::MAX;
+    }
+    let hi = w / 16777216;
+    let mut off = 0usize;
+    let mut period = 0usize;
+    if x.kind == 3 && w / 67108864 == 37 {
+        off = w % 67108864;
+        period = 67108864;
+    } else if depth == 0 && x.kind == 7 && w / 67108864 == 5 {
+        off = w % 67108864;
+        period = 67108864;
+    } else if depth == 0
+        && x.kind == 8
+        && (hi == 84 || hi == 52 || hi == 53 || hi == 180 || hi == 181) {
+        off = (w / 32) % 524288;
+        period = 524288;
+    } else if depth == 0 && x.kind == 8 && (hi == 54 || hi == 55 || hi == 182 || hi == 183) {
+        off = (w / 32) % 16384;
+        period = 16384;
+    } else {
+        return usize::MAX;
+    }
+    let forward = pc + off * 4;
+    if off < period / 2 {
+        return forward;
+    }
+    if forward < period * 4 {
+        return usize::MAX;
+    }
+    forward - period * 4
+}
+
+// Identical direct calls share a child only when its accessible
+// incoming bytes and remaining expansion allowance are identical.
+fn add(jobs: &mut [Job], n: usize, child: Job) -> usize
+    ensures jobs.len() == old(jobs).len()
+{
+    if n > jobs.len() || child.start >= 16777216 || child.start % 4 != 0 {
+        return usize::MAX;
+    }
+    let mut j = 0usize;
+    while j < n
+        invariant j <= n
+        decreases n - j
+    {
+        let old_job = jobs[j];
+        if old_job.layer == child.layer
+            && old_job.start == child.start
+            && old_job.parent == child.parent {
+            return j;
+        }
+        j = j + 1;
+    }
+    if n == jobs.len() {
+        return usize::MAX;
+    }
+    jobs[n] = child;
+    n
+}
+
+fn expand(
+    data: &[u8],
+    jobs: &mut [Job],
+    links: &mut [Hop],
+    ports: &mut [Port],
+    owner: usize,
+    total: usize,
+    begin: usize,
+    layers: usize,
+) -> Progress
+    ensures jobs.len() == old(jobs).len() && links.len() == old(links).len()
+{
+    let no = Progress {
+        listed: 0,
+        bodies: 0,
+        count: 0,
+        local: Limit { peak: usize::MAX, held: 0 },
+        opaque: true,
+        boundary: usize::MAX,
+    };
+    if owner >= total || total > jobs.len() || begin > links.len() || data.len() != 17105392 {
+        return no;
+    }
+    // No invented callee frame on a rejected projection. The caller
+    // must cover the full unresolved subtree from the point of entry.
+    let open = Progress {
+        listed: 0,
+        bodies: total,
+        count: begin,
+        local: Limit { peak: 0, held: 0 },
+        opaque: true,
+        boundary: usize::MAX,
+    };
+    let job = jobs[owner];
+    let n = words(&data, job.start);
+    if n == 0 || n > 4096 || job.start > 16777216 {
+        return open;
+    }
+    let mut p = [Step { kind: 9, arg: 0, bytes: 0 }; 4096];
+    let mut d = [0usize; 4096];
+    let mut q = [0usize; 4096];
+    let mut i = 0usize;
+    while i < n
+        invariant i <= n
+        decreases n - i
+    {
+        let w = word(&data, job.start + 4 * i);
+        if w > 4294967295 {
+            return no;
+        }
+        p[i] = incoming(project(w, i, n), w, job.parent);
+        i = i + 1;
+    }
+    let mut t = span::infer(&p[0..n], &mut d[0..n], &mut q[0..n]);
+    if t.peak == usize::MAX && owner >= 38 {
+        t = retry(&data, job.start, &mut p[0..n], &mut d[0..n], &mut q[0..n]);
+    }
+    if t.peak == usize::MAX {
+        return open;
+    }
+    let mut boundary = usize::MAX;
+    let mut bodies = total;
+    let mut count = begin;
+    let mut held = usize::MAX;
+    i = 0;
+    while i < n
+        invariant i <= n && bodies <= jobs.len() && count <= links.len() && begin <= count
+        decreases n - i
+    {
+        let x = p[i];
+        if d[i] != usize::MAX && (x.kind == 3 || x.kind == 7 || x.kind == 8) {
+            let pc = job.start + 4 * i;
+            let w = word(&data, pc);
+            let target = immediate(x, pc, w, d[i]);
+            if target == usize::MAX {
+                boundary = i;
+            }
+            let mut id = usize::MAX;
+            if target != usize::MAX && job.layer < layers && count < links.len() {
+                let child = Job { start: target, parent: d[i], layer: job.layer + 1 };
+                id = add(&mut jobs, bodies, child);
+                if id == bodies && bodies < jobs.len() {
+                    bodies = bodies + 1;
+                }
+            }
+            if id == usize::MAX {
+                if held == usize::MAX || d[i] > held {
+                    held = d[i];
+                }
+            } else {
+                if id >= bodies || count >= links.len() {
+                    return no;
+                }
+                q[i] = count - begin;
+                links[count] = Hop { src: owner, dst: id, keep: d[i] };
+                count = count + 1;
+            }
+            p[i] = Step { kind: x.kind, arg: id, bytes: x.bytes };
+        }
+        i = i + 1;
+    }
+    let local_frame = Limit { peak: t.peak, held: held };
+    if !chain::attach(&p[0..n], &d[0..n], &q[0..n], &links[begin..count], owner, t, local_frame) {
+        return no;
+    }
+    // q no longer holds the transfer-to-link map after this point.
+    let listed = frontier::gather(&p[0..n], &d[0..n], &mut q[0..n], &mut ports, owner);
+    if listed == usize::MAX || (listed == 0) != (held == usize::MAX) {
+        return no;
+    }
+    Progress {
+        listed: listed,
+        bodies: bodies,
+        count: count,
+        local: local_frame,
+        opaque: false,
+        boundary: boundary,
+    }
+}
+#[derive(Copy)]
+struct Coverage {
+    used: usize,
+    bodies: usize,
+    count: usize,
+    skipped: usize,
+}
+
+fn build_chain(
+    data: &[u8],
+    jobs: &mut [Job],
+    preferred: &mut [usize],
+    flags: &mut [u8],
+    local_frames: &mut [Limit],
+    links: &mut [Hop],
+    ports: &mut [Port],
+    layers: usize,
+) -> Coverage
+    ensures local_frames.len() == old(local_frames).len() && links.len() == old(links).len()
+{
+    let no = Coverage { used: 0, bodies: 0, count: 0, skipped: 0 };
+    if preferred.len() != 2048 || flags.len() != 2048 || layers == 0 || local_frames.len() != 2048 {
+        return no;
+    }
+    let mut keys = [0usize; 38];
+    let mut credit = [0usize; 15];
+    let valid = sites(&mut credit, &data, &mut keys);
+    if !valid {
+        return no;
+    }
+    if jobs.len() != 2048 {
+        return no;
+    }
+    let mut i = 0usize;
+    while i < 38
+        invariant i <= 38 && jobs.len() == 2048
+        decreases 38 - i
+    {
+        jobs[i] = Job { start: keys[i], parent: if i < 15 { credit[i] } else { 0usize }, layer: 1 };
+        i = i + 1;
+    }
+    i = 0;
+    let mut count = 0usize;
+    let mut bodies = 38usize;
+    let mut skipped = 0usize;
+    let mut used = 0usize;
+    while i < bodies
+        invariant preferred.len() == 2048
+            && flags.len() == 2048
+            && i <= 2048
+            && bodies <= 2048
+            && skipped <= i
+            && local_frames.len() == 2048
+        decreases 2048 - i
+    {
+        if used > ports.len() {
+            return no;
+        }
+        let end = ports.len();
+        let a = expand(
+            &data,
+            &mut jobs,
+            &mut links,
+            &mut ports[used..end],
+            i,
+            bodies,
+            count,
+            layers,
+        );
+        if a.bodies < bodies || a.bodies > 2048 || a.count < count || a.count > links.len() {
+            return no;
+        }
+        if a.opaque {
+            if i < 38 {
+                return no;
+            }
+            if used >= ports.len() {
+                return no;
+            }
+            ports[used] = Port { owner: i, slot: usize::MAX, depth: 0, kind: 9 };
+            used = used + 1;
+            skipped = skipped + 1;
+        } else {
+            if used > ports.len() || a.listed > ports.len() - used {
+                return no;
+            }
+            used = used + a.listed;
+        }
+        preferred[i] = a.boundary;
+        flags[i] = if a.opaque { 1u8 } else if a.boundary != usize::MAX { 2u8 } else { 0u8 };
+        local_frames[i] = a.local;
+        count = a.count;
+        bodies = a.bodies;
+        i = i + 1;
+    }
+    Coverage { used: used, bodies: bodies, count: count, skipped: skipped }
+}
+
+// Keep the validation workspace bounded independently of the process
+// stack. Running out of space invalidates this measurement.
+fn certify_graph(
+    local_frames: &[Limit],
+    links: &[Hop],
+    flags: &[u8],
+    r: &mut [Limit],
+    mark: &mut [u8],
+) -> bool {
+    if r.len() > 2048 {
+        return false;
+    }
+    let mut via = [0usize; 2048];
+    let n = r.len();
+    let solved = chain::solve(&local_frames, &links, &mut r, true);
+    if !solved {
+        return false;
+    }
+    let checked = chain::explain(&local_frames, &flags, &links, &mut mark, &mut via[0..n]);
+    checked
+}
+
+fn summary(data: &[u8], base: &[Limit], layers: usize) -> bool
+    uses io, time, alloc
+{
+    let mut local_frames = [Limit { peak: 0, held: 0 }; 2048];
+    let mut flags = [0u8; 2048];
+    let mut buf: Vec<Hop> = vec_new();
+    let ready = vec_try_reserve(&mut buf, 16384);
+    if !ready {
+        return false;
+    }
+    let mut k = 0usize;
+    while k < 16384
+        invariant k <= 16384 && capacity(buf) >= 16384
+        decreases 16384 - k
+    {
+        if buf.len() >= 16384 {
+            return false;
+        }
+        vec_push(&mut buf, Hop { src: 0, dst: 0, keep: 0 });
+        k = k + 1;
+    }
+    let mut ports: Vec<Port> = vec_new();
+    let space = vec_try_reserve(&mut ports, 32768);
+    if !space {
+        return false;
+    }
+    k = 0;
+    while k < 32768
+        invariant k <= 32768 && capacity(ports) >= 32768
+        decreases 32768 - k
+    {
+        if ports.len() >= 32768 {
+            return false;
+        }
+        vec_push(&mut ports, Port { owner: 0, slot: 0, depth: 0, kind: 0 });
+        k = k + 1;
+    }
+    if ports.len() != 32768 || buf.len() != 16384 {
+        return false;
+    }
+    let mut preferred = [usize::MAX; 2048];
+    let mut jobs = [Job { start: 0, parent: 0, layer: 0 }; 2048];
+    let a = build_chain(
+        &data,
+        &mut jobs,
+        &mut preferred,
+        &mut flags,
+        &mut local_frames,
+        &mut buf[0..16384],
+        &mut ports[0..32768],
+        layers,
+    );
+    if a.bodies < 38
+        || a.bodies >= 2048
+        || a.count >= 16384
+        || buf.len() != 16384
+        || base.len() != 38 {
+        return false;
+    }
+    let mut r = [Limit { peak: 0, held: 0 }; 2048];
+    let mut mark = [0u8; 2048];
+    let justified = certify_graph(
+        &local_frames[0..a.bodies],
+        &buf[0..a.count],
+        &flags[0..a.bodies],
+        &mut r[0..a.bodies],
+        &mut mark[0..a.bodies],
+    );
+    if !justified {
+        return false;
+    }
+    if a.used == 0 || a.used >= 32768 || a.used > ports.len() || a.count > buf.len() {
+        return false;
+    }
+    let inventoried = inspect(
+        &local_frames[0..a.bodies],
+        &buf[0..a.count],
+        &ports[0..a.used],
+        &r[0..38],
+        layers,
+    );
+    if !inventoried {
+        return false;
+    }
+    let strict = decisions(
+        &local_frames[0..a.bodies],
+        &buf[0..a.count],
+        &ports[0..a.used],
+        &r[0..a.bodies],
+        &preferred[0..a.bodies],
+        &mark[0..a.bodies],
+        layers,
+    );
+    if !strict {
+        return false;
+    }
+    let shown = report(&base, &r[0..38], &mark[0..38], a, layers);
+    if !shown {
+        return false;
+    }
+    if layers == 4 {
+        if a.count > buf.len() {
+            return false;
+        }
+        let paid = extensions(
+            &data,
+            &jobs[0..a.bodies],
+            &local_frames[0..a.bodies],
+            &buf[0..a.count],
+            &ports[0..a.used],
+            &r[0..a.bodies],
+        );
+        if !paid {
+            return false;
+        }
+        return compare(&local_frames[0..a.bodies], &buf[0..a.count], &r[0..a.bodies]);
+    }
+    true
+}
+
+fn report(base: &[Limit], r: &[Limit], mark: &[u8], a: Coverage, layers: usize) -> bool
+    uses io
+{
+    if r.len() != 38 || base.len() != 38 || mark.len() != 38 {
+        return false;
+    }
+    let mut i = 0usize;
+    let mut closed = 0usize;
+    let mut direct = 0usize;
+    let mut unresolved = 0usize;
+    let mut unsupported = 0usize;
+    while i < 38
+        invariant i <= 38 && closed <= i && unresolved <= i && unsupported <= i
+        decreases 38 - i
+    {
+        if r[i].peak < base[i].peak {
+            return false;
+        }
+        if base[i].held == usize::MAX || layers == 1 {
+            if r[i].held != base[i].held || r[i].peak != base[i].peak {
+                return false;
+            }
+        }
+        if r[i].held == usize::MAX {
+            if mark[i] != 0 {
+                return false;
+            }
+            closed = closed + 1;
+        } else if mark[i] == 2 {
+            unresolved = unresolved + 1;
+        } else if mark[i] == 1 {
+            unsupported = unsupported + 1;
+        }
+        if i == 14 {
+            direct = closed;
+        }
+        i = i + 1;
+    }
+    let combined = chain::combine(&r[0..38]);
+    if combined.peak == usize::MAX || chain::cost(combined, 0) != usize::MAX {
+        return false;
+    }
+    print_str("summary ");
+    print_uint(layers as u64);
+    print_str(" ");
+    print_uint(a.bodies as u64);
+    print_str(" ");
+    print_uint(a.skipped as u64);
+    print_str(" ");
+    print_uint(a.count as u64);
+    print_str(" ");
+    print_uint(direct as u64);
+    print_str(" ");
+    print_uint(closed as u64);
+    print_str(" ");
+    print_uint(unresolved as u64);
+    print_str(" ");
+    print_uint(unsupported as u64);
+    print_str(" ");
+    print_uint(combined.peak as u64);
+    print_str(" ");
+    print_uint(combined.held as u64);
+    println();
+    true
+}
+fn deeper(data: &[u8], s: &[Limit]) -> bool
+    uses io, time, alloc
+{
+    let mut k = 1usize;
+    while k <= 4
+        invariant k <= 5
+        decreases 5 - k
+    {
+        let ok = summary(&data, &s, k);
+        if !ok {
+            return false;
+        }
+        k = k + 1;
+    }
+    true
+}
+// Time the report solver separately from the policy queries. Every
+// run includes the independent certificate check. Pairs alternate
+// which schedule runs first. A zero checksum is a failed control.
+fn workload(
+    local_frames: &[Limit],
+    links: &[Hop],
+    roots: &[Limit],
+    shift: usize,
+    fast: bool,
+    solve: bool,
+) -> usize {
+    if roots.len() != 38 || local_frames.len() < 38 || local_frames.len() > 2048 || shift > 31 {
+        return 0;
+    }
+    let mut r = [Limit { peak: 0, held: 0 }; 2048];
+    let mut t = Limit { peak: usize::MAX, held: 0 };
+    if fast && !solve {
+        t = chain::combine(&roots);
+        if t.peak == usize::MAX {
+            return 0;
+        }
+    }
+    let n = if solve { 256usize } else { 262144usize };
+    let mut i = 0usize;
+    let mut sum = 0usize;
+    while i < n
+        invariant i <= n && n <= 262144 && sum <= i * 1048576
+        decreases n - i
+    {
+        let f = 1 + (i + shift) % 4096;
+        let mut answer = 0usize;
+        if solve {
+            let valid = chain::solve(&local_frames, &links, &mut r[0..local_frames.len()], fast);
+            if !valid {
+                return 0;
+            }
+            answer = span::reserve(&r[0..38], f);
+        } else if fast {
+            answer = chain::cost(t, f);
+        } else {
+            answer = span::reserve(&roots, f);
+        }
+        if answer < 128 || answer > 1048576 {
+            return 0;
+        }
+        sum = sum + answer;
+        i = i + 1;
+    }
+    sum
+}
+fn sample(
+    local_frames: &[Limit],
+    links: &[Hop],
+    roots: &[Limit],
+    shift: usize,
+    fast: bool,
+    solve: bool,
+) -> usize
+    uses io, time
+{
+    let start = os_steady_ms();
+    let x = workload(&local_frames, &links, &roots, shift, fast, solve);
+    let end = os_steady_ms();
+    if start < 0 || end < start || x == 0 {
+        return 0;
+    }
+    if solve {
+        print_str("links ");
+    } else {
+        print_str("budget ");
+    }
+    print_uint(shift as u64);
+    print_str(" ");
+    if fast {
+        print_str("fast ");
+    } else {
+        print_str("base ");
+    }
+    print_int(end - start);
+    print_str(" ");
+    print_uint(x as u64);
+    println();
+    x
+}
+fn compare(local_frames: &[Limit], links: &[Hop], r: &[Limit]) -> bool
+    uses io, time
+{
+    if r.len() < 38 || r.len() > 2048 || local_frames.len() != r.len() {
+        return false;
+    }
+    let mut check = [Limit { peak: 0, held: 0 }; 2048];
+    let ok = chain::solve(&local_frames, &links, &mut check[0..r.len()], false);
+    if !ok {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < r.len()
+        invariant i <= r.len()
+        decreases r.len() - i
+    {
+        if r[i].peak != check[i].peak || r[i].held != check[i].held {
+            return false;
+        }
+        i = i + 1;
+    }
+    let t = chain::combine(&r[0..38]);
+    i = 0;
+    while i <= 4096
+        invariant i <= 4097
+        decreases 4097 - i
+    {
+        if chain::cost(t, i) != span::reserve(&r[0..38], i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < 16
+        invariant i <= 16
+        decreases 16 - i
+    {
+        let fast = i % 4 >= 2;
+        let x = sample(&local_frames, &links, &r[0..38], i, fast, i % 2 == 0);
+        let y = sample(&local_frames, &links, &r[0..38], i, !fast, i % 2 == 0);
+        if x == 0 || x != y {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn chain_controls() -> bool {
+    // Terminal continuations, unknown callees and tails with
+    // retained frames must keep their additional cost.
+    if immediate(op(7, 0, 0), 16, 0x94000000, 0) != usize::MAX
+        || immediate(op(3, 0, 0), 16, 0xd63f0000, 0) != usize::MAX
+        || immediate(op(7, 0, 0), 16, 0x14000001, 16) != usize::MAX
+        || immediate(op(7, 0, 0), 16, 0x14000001, 0) != 20
+        || immediate(op(3, 0, 0), 16, 0x97ffffff, 32) != 12
+        || immediate(op(8, 0, 0), 16, 0x54ffffe0, 0) != 12
+        || immediate(op(8, 0, 0), 16, 0x36000020, 0) != 20 {
+        return false;
+    }
+    let mut jobs = [Job { start: 0, parent: 0, layer: 1 }; 2];
+    let x = Job { start: 4, parent: 32, layer: 2 };
+    let y = Job { start: 4, parent: 16, layer: 2 };
+    let a = add(&mut jobs, 0, x);
+    let b = add(&mut jobs, 1, x);
+    let c = add(&mut jobs, 1, y);
+    let d = add(&mut jobs, 2, Job { start: 4, parent: 32, layer: 3 });
+    if a != 0 || b != 0 || c != 1 || d != usize::MAX {
+        return false;
+    }
+    let root = [Limit { peak: 48, held: usize::MAX }, Limit { peak: 32, held: 16 }];
+    let e = [Hop { src: 0, dst: 1, keep: 48 }];
+    let flags = [0u8, 2];
+    let mut r = [Limit { peak: 0, held: 0 }; 2];
+    let mut m = [0u8; 2];
+    let ok = certify_graph(&root, &e, &flags, &mut r, &mut m);
+    ok
+        && m[0] == 2
+        && r[0].peak == 80
+        && r[0].held == 64
+        && chain::cost(r[0], 0) == usize::MAX
+        && chain::cost(r[0], 64) == 128
+}
+example chain_controls() admits true;
+
+// Only the unshifted, full-width transfers between SP and FP are
+// normalized. Calls require preservation of the caller's FP on return.
+// Conservatively forget the label on potential writes to FP, including
+// a second register, a status result and writeback of the base.
+fn effect(x: Step, w: usize) -> Effect {
+    let keep = Effect { kind: 0, offset: 0 };
+    let lost = Effect { kind: 1, offset: 0 };
+    let hi = w / 16777216;
+    let imm = ((w / 1024) % 4096) as u16;
+    if (w / 4194304) % 4 == 0 {
+        if hi == 145 && w % 1024 == 1021 {
+            return Effect { kind: 2, offset: imm };
+        }
+        if (hi == 145 || hi == 209) && w % 1024 == 959 {
+            return Effect { kind: if hi == 145 { 3u8 } else { 4u8 }, offset: imm };
+        }
+    }
+    if x.kind == 1 || x.kind == 2 || x.kind == 3 || x.kind == 6 || x.kind == 7 || x.kind == 8 {
+        return keep;
+    }
+    let tag = hi % 64;
+    let base = (w / 32) % 32;
+    let second = (w / 1024) % 32;
+    let pair = tag == 40 || tag == 41 || tag == 44 || tag == 45;
+    if w % 32 == 29 || (pair && second == 29) {
+        return lost;
+    }
+    if base == 29
+        && ((pair && (w / 8388608) % 2 == 1)
+            || ((tag == 56 || tag == 60) && second % 2 == 1)
+            || tag == 12
+            || tag == 13) {
+        return lost;
+    }
+    if (tag == 8 || tag == 56) && (w / 65536) % 32 == 29 {
+        return lost;
+    }
+    keep
+}
+fn outgoing(x: Step, a: Effect, b: usize) -> usize {
+    if a.kind == 2 {
+        return a.offset as usize;
+    }
+    if a.kind == 1 || b == usize::MAX {
+        return usize::MAX;
+    }
+    if x.kind == 4 {
+        if x.arg >= usize::MAX - b {
+            return usize::MAX;
+        }
+        return b + x.arg;
+    }
+    if x.kind == 5 {
+        if x.arg > b {
+            return usize::MAX;
+        }
+        return b - x.arg;
+    }
+    b
+}
+
+fn visit(b: &mut [usize], d: &mut [usize], q: &mut [usize], end: usize, k: usize, v: usize) -> usize
+    ensures b.len() == old(b).len() && d.len() == old(d).len() && q.len() == old(q).len()
+{
+    if k >= b.len() || k >= d.len() {
+        return usize::MAX;
+    }
+    if d[k] != 0 {
+        return end;
+    }
+    if end >= q.len() {
+        return usize::MAX;
+    }
+    b[k] = v;
+    d[k] = 1;
+    q[end] = k;
+    end + 1
+}
+fn normalize(x: Step, y: Effect, bias: usize) -> Step {
+    if x.kind == 9 {
+        return relative::reset(y, bias);
+    }
+    if y.kind >= 3 {
+        return op(9, 0, 0);
+    }
+    x
+}
+// First arrivals propose the labels. All arrivals, including back
+// edges, are checked again by relative::certify before acceptance.
+fn propose(p: &mut [Step], a: &[Effect], b: &mut [usize], d: &mut [usize], q: &mut [usize]) -> Limit
+    ensures p.len() == old(p).len()
+        && b.len() == old(b).len()
+        && d.len() == old(d).len()
+        && q.len() == old(q).len()
+{
+    let bad = Limit { peak: usize::MAX, held: 0 };
+    let n = p.len();
+    if n == 0 || n > 4096 || n != a.len() || n != b.len() || n != d.len() || n != q.len() {
+        return bad;
+    }
+    let mut i = 0usize;
+    while i < n
+        invariant i <= n && n == d.len()
+        decreases n - i
+    {
+        d[i] = 0;
+        i = i + 1;
+    }
+    d[0] = 1;
+    q[0] = 0;
+    b[0] = usize::MAX;
+    let mut head = 0usize;
+    let mut end = 1usize;
+    while head < end
+        invariant head <= n && n == p.len() && n == d.len() && n == q.len() && n == b.len()
+        decreases n - head
+    {
+        if head >= n {
+            return bad;
+        }
+        let j = q[head];
+        if j >= n {
+            return bad;
+        }
+        let y = a[j];
+        let bias = b[j];
+        let x = normalize(p[j], y, bias);
+        if x.kind == 9 {
+            return bad;
+        }
+        p[j] = x;
+        let v = outgoing(x, y, bias);
+        if x.kind == 1 || x.kind == 2 {
+            end = visit(&mut b, &mut d, &mut q, end, x.arg, v);
+            if end == usize::MAX {
+                return bad;
+            }
+        }
+        if x.kind != 1 && x.kind != 6 && x.kind != 7 {
+            end = visit(&mut b, &mut d, &mut q, end, j + 1, v);
+            if end == usize::MAX {
+                return bad;
+            }
+        }
+        head = head + 1;
+    }
+    let t = span::infer(&p, &mut d, &mut q);
+    if t.peak == usize::MAX || !relative::certify(&p, &d, &a, &b, t) {
+        return bad;
+    }
+    t
+}
+fn retry(data: &[u8], start: usize, p: &mut [Step], d: &mut [usize], q: &mut [usize]) -> Limit
+    ensures p.len() == old(p).len() && d.len() == old(d).len() && q.len() == old(q).len()
+{
+    let bad = Limit { peak: usize::MAX, held: 0 };
+    let n = p.len();
+    if data.len() != 17105392 || start > 16777216 || n == 0 || n > 4096 {
+        return bad;
+    }
+    let mut a = [Effect { kind: 0, offset: 0 }; 4096];
+    let mut b = [usize::MAX; 4096];
+    let mut i = 0usize;
+    while i < n
+        invariant i <= n
+        decreases n - i
+    {
+        a[i] = effect(p[i], word(&data, start + 4 * i));
+        i = i + 1;
+    }
+    propose(&mut p, &a[0..n], &mut b[0..n], &mut d, &mut q)
+}
+
+fn fp_controls() -> bool {
+    let none = op(0, 0, 0);
+    let keep = Effect { kind: 0, offset: 0 };
+    let copy = effect(none, 0x910003fd);
+    let back = effect(none, 0x910003bf);
+    let sub = effect(none, 0xd10043bf);
+    let lost = effect(none, 0xa94077e0);
+    if copy.kind != 2
+        || back.kind != 3
+        || sub.kind != 4
+        || sub.offset != 16
+        || lost.kind != 1
+        || effect(none, 0x914003bf).kind == 3 {
+        return false;
+    }
+    let mut b = [0usize; 5];
+    let mut d = [0usize; 5];
+    let mut q = [0usize; 5];
+    let mut p = [none, op(4, 32, 0), op(9, 0, 0), op(5, 16, 0), op(6, 0, 0)];
+    let a = [copy, keep, sub, keep, keep];
+    let t = propose(&mut p, &a, &mut b, &mut d, &mut q);
+    if t.peak != 32 || b[2] != 32 || d[3] != 16 {
+        return false;
+    }
+    p[2] = op(9, 0, 0);
+    let dropped = [copy, lost, sub, keep, keep];
+    let u = propose(&mut p, &dropped, &mut b, &mut d, &mut q);
+    u.peak == usize::MAX
+}
+example fp_controls() admits true;
+// This run has no authenticated external provider projections. The
+// empty bank must fail at every unresolved site. Numeric thresholds
+// below are capacities, never asserted costs.
+fn missing(a: &[Entry], ports: &[Port]) -> bool {
+    let one = [
+        frontier::Program {
+            port: Port { owner: 0, slot: 0, depth: 0, kind: 3 },
+            first: 0,
+            len: 0,
+            report: Limit { peak: 0, held: 0 },
+        },
+    ];
+    let steps = [op(6, 0, 0)];
+    let d = [0usize];
+    !frontier::provide(&a, &ports, 2000, &one[0..0], &steps[0..0], &d[0..0])
+}
+
+fn inventory_total(a: &[Entry], ports: &[Port], held: usize, layers: usize) -> bool
+    uses io
+{
+    let room = 2000usize;
+    if held > room || ports.len() == 0 || !missing(&a, &ports) {
+        return false;
+    }
+    let mut min = usize::MAX;
+    let mut wider = 0usize;
+    let mut i = 0usize;
+    while i < ports.len()
+        invariant i <= ports.len() && wider <= i
+        decreases ports.len() - i
+    {
+        let x = ports[i];
+        let m = frontier::available(&a, x, room);
+        if m == usize::MAX || m > room || m < room - held {
+            return false;
+        }
+        // Exact fit, a one-byte shortfall, and an absent provider
+        // for each obligation separately.
+        let due = room - m;
+        if frontier::available(&a, x, due) != 0
+            || (due > 0 && frontier::available(&a, x, due - 1) != usize::MAX)
+            || !missing(&a, &ports[i..i + 1]) {
+            return false;
+        }
+        if m < min {
+            min = m;
+        }
+        if m > room - held {
+            wider = wider + 1;
+        }
+        i = i + 1;
+    }
+    if min != room - held {
+        return false;
+    }
+    print_str("frontier ");
+    print_uint(layers as u64);
+    print_str(" ");
+    print_uint(ports.len() as u64);
+    print_str(" ");
+    print_uint(min as u64);
+    print_str(" ");
+    print_uint(wider as u64);
+    println();
+    true
+}
+fn inspect(local: &[Limit], links: &[Hop], ports: &[Port], roots: &[Limit], layers: usize) -> bool
+    uses io, time
+{
+    let n = local.len();
+    if n < 38 || n > 2048 || roots.len() != 38 {
+        return false;
+    }
+    let mut a = [Entry { live: 0, via: 0 }; 2048];
+    let mut b = [Entry { live: 0, via: 0 }; 2048];
+    let ok = frontier::trace(&links, 38, &mut a[0..n], true);
+    let base = frontier::trace(&links, 38, &mut b[0..n], false);
+    if !ok || !base {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < n
+        invariant i <= n
+        decreases n - i
+    {
+        if a[i].live != b[i].live {
+            return false;
+        }
+        i = i + 1;
+    }
+    let envelope = chain::combine(&roots);
+    if envelope.peak == usize::MAX || frontier::peak(&local, &a[0..n]) != envelope.peak {
+        return false;
+    }
+    let complete = inventory_total(&a[0..n], &ports, envelope.held, layers);
+    if !complete {
+        return false;
+    }
+    if layers == 4 {
+        return run_traces(&links, &ports, n);
+    }
+    true
+}
+fn sessions(links: &[Hop], ports: &[Port], n: usize, shift: usize, fast: bool) -> usize {
+    if n > 2048 || ports.len() == 0 || shift > 32 {
+        return 0;
+    }
+    let mut a = [Entry { live: 0, via: 0 }; 2048];
+    let mut i = 0usize;
+    let mut total = 0usize;
+    while i < 1024
+        invariant i <= 1024 && total <= i * 4096
+        decreases 1024 - i
+    {
+        let ok = frontier::trace(&links, 38, &mut a[0..n], fast);
+        if !ok {
+            return 0;
+        }
+        let p = ports[(i + shift) % ports.len()];
+        let m = frontier::available(&a[0..n], p, 2000 + shift);
+        if m > 4096 {
+            return 0;
+        }
+        total = total + m;
+        i = i + 1;
+    }
+    total
+}
+fn clock_trace(links: &[Hop], ports: &[Port], n: usize, shift: usize, fast: bool) -> usize
+    uses io, time
+{
+    let before = os_steady_ms();
+    let x = sessions(&links, &ports, n, shift, fast);
+    let after = os_steady_ms();
+    if before < 0 || after < before || x == 0 {
+        return 0;
+    }
+    print_str("trace ");
+    print_uint(shift as u64);
+    if fast {
+        print_str(" fast ");
+    } else {
+        print_str(" base ");
+    }
+    print_int(after - before);
+    print_str(" ");
+    print_uint(x as u64);
+    println();
+    x
+}
+fn run_traces(links: &[Hop], ports: &[Port], n: usize) -> bool
+    uses io, time
+{
+    let mut i = 0usize;
+    while i < 8
+        invariant i <= 8
+        decreases 8 - i
+    {
+        let first = i % 2 == 1;
+        let x = clock_trace(&links, &ports, n, i, first);
+        let y = clock_trace(&links, &ports, n, i, !first);
+        if x == 0 || x != y {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+// Compare classifications, allowing either search order to select
+// any one of several equally good routes.
+fn grade(p: &[Port], pref: &[usize], w: Route) -> usize {
+    if w.port == usize::MAX {
+        return 1;
+    }
+    if w.port >= p.len() {
+        return 0;
+    }
+    let x = p[w.port];
+    if x.owner >= pref.len() {
+        return 0;
+    }
+    if x.kind != 9 && x.slot == pref[x.owner] {
+        return 3;
+    }
+    2
+}
+fn decisions(
+    local: &[Limit],
+    e: &[Hop],
+    p: &[Port],
+    r: &[Limit],
+    pref: &[usize],
+    mark: &[u8],
+    layers: usize,
+) -> bool
+    uses io, time
+{
+    let n = r.len();
+    if n < 38 || n > 2048 || mark.len() != n {
+        return false;
+    }
+    let mut a = [Route { port: usize::MAX, via: usize::MAX, kept: 0 }; 2048];
+    let mut b = [Route { port: usize::MAX, via: usize::MAX, kept: 0 }; 2048];
+    let ok = seal::solve(&local, &e, &p, &r, &pref, &mut a[0..n], true);
+    let replay = seal::solve(&local, &e, &p, &r, &pref, &mut b[0..n], false);
+    if !ok || !replay {
+        return false;
+    }
+    let mut i = 0usize;
+    let mut direct = 0usize;
+    let mut nested = 0usize;
+    let mut d = 0usize;
+    let mut t = 0usize;
+    while i < n
+        invariant i <= n && direct <= i && nested <= i && d <= i && t <= i
+        decreases n - i
+    {
+        let g = grade(&p, &pref, a[i]);
+        if g == 0 || g != grade(&p, &pref, b[i]) {
+            return false;
+        }
+        if (g == 1) != (r[i].held == usize::MAX) || (g == 3) != (mark[i] == 2) {
+            return false;
+        }
+        if i < 15 {
+            if g == 1 {
+                direct = direct + 1;
+            }
+            if g == 3 {
+                d = d + 1;
+            }
+        } else if i < 38 {
+            if g == 1 {
+                nested = nested + 1;
+            }
+            if g == 3 {
+                t = t + 1;
+            }
+        }
+        i = i + 1;
+    }
+    print_str("strict ");
+    print_uint(layers as u64);
+    print_str(" ");
+    print_uint(direct as u64);
+    print_str(" ");
+    print_uint(nested as u64);
+    print_str(" ");
+    print_uint(d as u64);
+    print_str(" ");
+    print_uint(t as u64);
+    println();
+    if layers != 4 {
+        return true;
+    }
+    i = 0;
+    while i < 8
+        invariant i <= 8
+        decreases 8 - i
+    {
+        let first = i % 2 == 1;
+        let x = timed_routes(&local, &e, &p, &r, &pref, i, first);
+        let y = timed_routes(&local, &e, &p, &r, &pref, i, !first);
+        if x == 0 || x != y {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+fn timed_routes(
+    local: &[Limit],
+    e: &[Hop],
+    p: &[Port],
+    r: &[Limit],
+    pref: &[usize],
+    shift: usize,
+    fast: bool,
+) -> usize
+    uses io, time
+{
+    let n = r.len();
+    if n < 38 || n > 2048 || shift >= 8 {
+        return 0;
+    }
+    let mut w = [Route { port: usize::MAX, via: usize::MAX, kept: 0 }; 2048];
+    let mut i = 0usize;
+    let mut total = 0usize;
+    let before = os_steady_ms();
+    while i < 256
+        invariant i <= 256 && total <= i * 3
+        decreases 256 - i
+    {
+        let ok = seal::solve(&local, &e, &p, &r, &pref, &mut w[0..n], fast);
+        if !ok {
+            return 0;
+        }
+        let g = grade(&p, &pref, w[(i + shift) % 38]);
+        if g == 0 || g > 3 {
+            return 0;
+        }
+        total = total + g;
+        i = i + 1;
+    }
+    let after = os_steady_ms();
+    if before < 0 || after < before || total == 0 {
+        return 0;
+    }
+    print_str("strictbench ");
+    print_uint(shift as u64);
+    if fast {
+        print_str(" fast ");
+    } else {
+        print_str(" base ");
+    }
+    print_int(after - before);
+    print_str(" ");
+    print_uint(total as u64);
+    println();
+    total
+}
+// Retain only the original projection's existing immediate keys.
+// No new bodies or links are decoded. Opaque or indirect work cannot
+// be matched even if a closed body happens to have enough credit.
+fn key(data: &[u8], jobs: &[Job], x: Port) -> usize {
+    if x.owner >= jobs.len()
+        || x.kind == 9
+        || x.slot >= 4096
+        || jobs[x.owner].start > 16777216
+        || data.len() != 17105392 {
+        return usize::MAX;
+    }
+    let pc = jobs[x.owner].start + 4 * x.slot;
+    let u = word(&data, pc);
+    immediate(Step { kind: x.kind, arg: usize::MAX, bytes: 0 }, pc, u, x.depth)
+}
+
+fn storage(n: usize) -> Vec<usize>
+    uses alloc
+{
+    let mut v: Vec<usize> = vec_new();
+    let ok = vec_try_reserve(&mut v, n);
+    if !ok {
+        return v;
+    }
+    let mut i = 0usize;
+    while i < n
+        invariant i <= n && capacity(v) >= n
+        decreases n - i
+    {
+        if v.len() >= n {
+            return v;
+        }
+        vec_push(&mut v, usize::MAX);
+        i = i + 1;
+    }
+    v
+}
+
+fn extensions(
+    data: &[u8],
+    jobs: &[Job],
+    local: &[Limit],
+    e: &[Hop],
+    p: &[Port],
+    r: &[Limit],
+) -> bool
+    uses io, time, alloc
+{
+    let n = jobs.len();
+    if n < 38 || n > 2048 || p.len() == 0 || p.len() > 32768 {
+        return false;
+    }
+    let mut keys = storage(p.len());
+    let mut left = storage(p.len());
+    let mut right = storage(p.len());
+    if keys.len() != p.len() || left.len() != p.len() || right.len() != p.len() {
+        return false;
+    }
+    let m = p.len();
+    let ready = load_keys(&data, &jobs, &p, &mut keys[0..m]);
+    if !ready || keys.len() != m {
+        return false;
+    }
+    // One heap workspace, shared by comparison and timing. Keep
+    // scratch independent of the process stack and check every size.
+    let mut t = workspace(n);
+    let mut work = workspace(n);
+    let mut idx = storage(n);
+    if t.len() != n || work.len() != n || idx.len() != n {
+        return false;
+    }
+    dispatch(
+        &jobs,
+        &local,
+        &e,
+        &p,
+        &keys[0..m],
+        &r,
+        &mut left[0..m],
+        &mut right[0..m],
+        &mut t[0..n],
+        &mut work[0..n],
+        &mut idx[0..n],
+    )
+}
+fn workspace(n: usize) -> Vec<Limit>
+    uses alloc
+{
+    let mut a: Vec<Limit> = vec_new();
+    let ok = vec_try_reserve(&mut a, n);
+    if !ok {
+        return a;
+    }
+    let mut i = 0usize;
+    while i < n
+        invariant i <= n && capacity(a) >= n
+        decreases n - i
+    {
+        if a.len() >= n {
+            return a;
+        }
+        vec_push(&mut a, Limit { peak: 0, held: 0 });
+        i = i + 1;
+    }
+    a
+}
+fn dispatch(
+    jobs: &[Job],
+    local: &[Limit],
+    e: &[Hop],
+    p: &[Port],
+    keys: &[usize],
+    r: &[Limit],
+    left: &mut [usize],
+    right: &mut [usize],
+    t: &mut [Limit],
+    work: &mut [Limit],
+    idx: &mut [usize],
+) -> bool
+    uses io, time, alloc
+{
+    let ok = both(
+        &jobs,
+        &local,
+        &e,
+        &p,
+        &keys,
+        &r,
+        &mut left,
+        &mut right,
+        &mut t,
+        &mut work,
+        &mut idx,
+    );
+    if !ok {
+        return false;
+    }
+    let complete = propagate(&jobs, &local, &e, &p, &keys, &left, &mut right, &mut idx);
+    if !complete {
+        return false;
+    }
+    schedule(&jobs, &local, &e, &p, &keys, &r, &mut left, &mut t, &mut work, &mut idx)
+}
+fn load_keys(data: &[u8], jobs: &[Job], p: &[Port], keys: &mut [usize]) -> bool {
+    if keys.len() != p.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < p.len()
+        invariant i <= p.len() && keys.len() == p.len()
+        decreases p.len() - i
+    {
+        keys[i] = key(&data, &jobs, p[i]);
+        i = i + 1;
+    }
+    true
+}
+fn both(
+    jobs: &[Job],
+    local: &[Limit],
+    e: &[Hop],
+    p: &[Port],
+    keys: &[usize],
+    r: &[Limit],
+    left: &mut [usize],
+    right: &mut [usize],
+    t: &mut [Limit],
+    work: &mut [Limit],
+    idx: &mut [usize],
+) -> bool
+    uses io
+{
+    let n = jobs.len();
+    if n < 38
+        || n > 2048
+        || keys.len() != p.len()
+        || left.len() != p.len()
+        || right.len() != p.len() {
+        return false;
+    }
+
+    let mut s = [Limit { peak: 0, held: 0 }; 2048];
+
+    let m = p.len();
+    let a = suffix::solve(
+        &jobs,
+        &local,
+        &e,
+        &p,
+        &keys,
+        &r,
+        &mut left,
+        &mut t,
+        &mut work,
+        &mut idx,
+        false,
+    );
+    let b = suffix::solve(
+        &jobs,
+        &local,
+        &e,
+        &p,
+        &keys,
+        &r,
+        &mut right,
+        &mut s[0..n],
+        &mut work,
+        &mut idx,
+        true,
+    );
+    if !a || !b || left.len() != m || right.len() != m {
+        return false;
+    }
+    compare_suffix(&e, &p, &r, &left, &right, &t, &s[0..n])
+}
+fn compare_suffix(
+    e: &[Hop],
+    p: &[Port],
+    r: &[Limit],
+    left: &[usize],
+    right: &[usize],
+    t: &[Limit],
+    s: &[Limit],
+) -> bool
+    uses io
+{
+    let m = p.len();
+    let n = t.len();
+    if n < 38 || n != s.len() || n != r.len() || left.len() != m || right.len() != m {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < n
+        invariant i <= n
+        decreases n - i
+    {
+        if t[i].peak != s[i].peak || t[i].held != s[i].held {
+            return false;
+        }
+        i = i + 1;
+    }
+    let mut matched = 0usize;
+    let mut extra = 0usize;
+    i = 0;
+    while i < m
+        invariant i <= m && matched <= i && extra <= i
+        decreases m - i
+    {
+        let j = left[i];
+        if j != right[i] {
+            return false;
+        }
+        if j != usize::MAX {
+            if j >= n || r.len() != n || r[j].held != usize::MAX {
+                return false;
+            }
+            matched = matched + 1;
+            if r[j].peak > 0 {
+                extra = extra + 1;
+            }
+        }
+        i = i + 1;
+    }
+    let mut down = [Limit { peak: 0, held: 0 }; 38];
+    let ok = suffix::below(&e, &p, &r, &left[0..m], &t, &mut down);
+    if !ok || !totals(&r, &t[0..38], &down, matched, m, extra) {
+        return false;
+    }
+    true
+}
+fn schedule(
+    jobs: &[Job],
+    local: &[Limit],
+    e: &[Hop],
+    p: &[Port],
+    keys: &[usize],
+    r: &[Limit],
+    left: &mut [usize],
+    t: &mut [Limit],
+    work: &mut [Limit],
+    idx: &mut [usize],
+) -> bool
+    uses io, time
+{
+    let mut i = 0usize;
+    while i < 8
+        invariant i <= 8
+        decreases 8 - i
+    {
+        let first = i % 2 == 1;
+        let x = time_suffix(
+            &jobs,
+            &local,
+            &e,
+            &p,
+            &keys,
+            &r,
+            &mut left,
+            &mut t,
+            &mut work,
+            &mut idx,
+            i,
+            first,
+        );
+        let y = time_suffix(
+            &jobs,
+            &local,
+            &e,
+            &p,
+            &keys,
+            &r,
+            &mut left,
+            &mut t,
+            &mut work,
+            &mut idx,
+            i,
+            !first,
+        );
+        if x == 0 || x != y {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn totals(
+    r: &[Limit],
+    t: &[Limit],
+    down: &[Limit],
+    matched: usize,
+    m: usize,
+    positive: usize,
+) -> bool
+    uses io
+{
+    if r.len() < 38 || t.len() != 38 || down.len() != 38 || matched > m {
+        return false;
+    }
+    let mut i = 0usize;
+    let mut open = 0usize;
+    let mut known = 0usize;
+    let mut held = 0usize;
+    let mut partials = 0usize;
+    while i < 38
+        invariant i <= 38 && open <= i && partials <= i
+        decreases 38 - i
+    {
+        if t[i].held == usize::MAX {
+            if down[i].held != usize::MAX {
+                return false;
+            }
+        } else {
+            if r[i].held == usize::MAX
+                || down[i].held == usize::MAX
+                || chain::cost(down[i], 0) != usize::MAX {
+                return false;
+            }
+            open = open + 1;
+            if down[i].peak > 0 {
+                partials = partials + 1;
+            }
+            if down[i].peak > known {
+                known = down[i].peak;
+            }
+            if down[i].held > held {
+                held = down[i].held;
+            }
+        }
+        i = i + 1;
+    }
+    print_str("downstream ");
+    print_uint(matched as u64);
+    print_str(" ");
+    print_uint(positive as u64);
+    print_str(" ");
+    print_uint((m - matched) as u64);
+    print_str(" ");
+    print_uint(open as u64);
+    print_str(" ");
+    print_uint(partials as u64);
+    print_str(" ");
+    print_uint(known as u64);
+    print_str(" ");
+    print_uint(held as u64);
+    println();
+    true
+}
+
+fn time_suffix(
+    jobs: &[Job],
+    local: &[Limit],
+    e: &[Hop],
+    p: &[Port],
+    keys: &[usize],
+    r: &[Limit],
+    pick: &mut [usize],
+    t: &mut [Limit],
+    work: &mut [Limit],
+    idx: &mut [usize],
+    shift: usize,
+    fast: bool,
+) -> usize
+    uses io, time
+{
+    let n = jobs.len();
+    if n < 38 || n > 2048 || shift >= 8 {
+        return 0;
+    }
+
+    let mut i = 0usize;
+    let mut total = 0usize;
+    let before = os_steady_ms();
+    while i < 32
+        invariant i <= 32 && total <= i * 65536
+        decreases 32 - i
+    {
+        let ok = suffix::solve(
+            &jobs,
+            &local,
+            &e,
+            &p,
+            &keys,
+            &r,
+            &mut pick,
+            &mut t,
+            &mut work,
+            &mut idx,
+            fast,
+        );
+        if t.len() < 38 {
+            return 0;
+        }
+        let v = t[(i + shift) % 38].peak;
+        if !ok || v >= 65536 {
+            return 0;
+        }
+        total = total + v + 1;
+        i = i + 1;
+    }
+    let after = os_steady_ms();
+    if before < 0 || after < before || total == 0 {
+        return 0;
+    }
+    print_str("reuse ");
+    print_uint(shift as u64);
+    if fast {
+        print_str(" fast ");
+    } else {
+        print_str(" base ");
+    }
+    print_int(after - before);
+    print_str(" ");
+    print_uint(total as u64);
+    println();
+    total
+}
+fn label_storage(n: usize) -> Vec<Label>
+    uses alloc
+{
+    let mut a: Vec<Label> = vec_new();
+    let ok = vec_try_reserve(&mut a, n);
+    if !ok {
+        return a;
+    }
+    let mut i = 0usize;
+    while i < n
+        invariant i <= n && capacity(a) >= n
+        decreases n - i
+    {
+        if a.len() >= n {
+            return a;
+        }
+        vec_push(&mut a, Label { rank: 0, hop: 0, port: 0, peak: 0 });
+        i = i + 1;
+    }
+    a
+}
+fn propagate(
+    jobs: &[Job],
+    local: &[Limit],
+    e: &[Hop],
+    p: &[Port],
+    keys: &[usize],
+    prior: &[usize],
+    pick: &mut [usize],
+    idx: &mut [usize],
+) -> bool
+    uses io, time, alloc
+{
+    let n = jobs.len();
+    let m = p.len();
+    let mut a = label_storage(n);
+    let mut b = label_storage(n);
+    let mut slow = storage(m);
+    if a.len() != n || b.len() != n || slow.len() != m {
+        return false;
+    }
+    let first = saturate::solve(
+        &jobs,
+        &local,
+        &e,
+        &p,
+        &keys,
+        &mut slow[0..m],
+        &mut a[0..n],
+        &mut idx,
+        false,
+    );
+    let second = saturate::solve(
+        &jobs,
+        &local,
+        &e,
+        &p,
+        &keys,
+        &mut pick,
+        &mut b[0..n],
+        &mut idx,
+        true,
+    );
+    if !first || !second || slow.len() != m || a.len() != n || b.len() != n {
+        return false;
+    }
+    if !compare_labels(&prior, &slow[0..m], &pick, &a[0..n], &b[0..n], &p) {
+        return false;
+    }
+    let charged = terms_run(&local, &e, &p, &keys, &pick, &b[0..n], &mut slow[0..m]);
+    if !charged {
+        return false;
+    }
+    sample_closure(&jobs, &local, &e, &p, &keys, &mut pick, &mut b[0..n], &mut idx)
+}
+fn compare_labels(
+    prior: &[usize],
+    slow: &[usize],
+    pick: &[usize],
+    a: &[Label],
+    b: &[Label],
+    p: &[Port],
+) -> bool
+    uses io
+{
+    let m = p.len();
+    if m != pick.len()
+        || m != prior.len()
+        || m != slow.len()
+        || a.len() != b.len()
+        || a.len() < 38 {
+        return false;
+    }
+    let mut i = 0usize;
+    let mut live = 0usize;
+    let mut missing = 0usize;
+    let mut last = 0usize;
+    while i < a.len()
+        invariant i <= a.len() && live <= i && missing <= i
+        decreases a.len() - i
+    {
+        let x = a[i];
+        let y = b[i];
+        if x.rank != y.rank || x.hop != y.hop || x.port != y.port || x.peak != y.peak {
+            return false;
+        }
+        if x.rank == usize::MAX {
+            live = live + 1;
+        } else {
+            if i < 38 {
+                missing = missing + 1;
+            }
+            if x.rank > last {
+                last = x.rank;
+            }
+        }
+        i = i + 1;
+    }
+    let mut old_open = 0usize;
+    let mut remaining = 0usize;
+    let mut opaque = 0usize;
+    i = 0;
+    while i < m
+        invariant i <= m && old_open <= i && remaining <= i && opaque <= i
+        decreases m - i
+    {
+        if slow[i] != pick[i] {
+            return false;
+        }
+        if prior[i] == usize::MAX {
+            old_open = old_open + 1;
+        }
+        if pick[i] == usize::MAX {
+            if prior[i] != usize::MAX {
+                return false;
+            }
+            remaining = remaining + 1;
+            if p[i].kind == 9 {
+                opaque = opaque + 1;
+            }
+        }
+        i = i + 1;
+    }
+    if old_open < remaining {
+        return false;
+    }
+    print_str("closure ");
+    print_uint(old_open as u64);
+    print_str(" ");
+    print_uint((old_open - remaining) as u64);
+    print_str(" ");
+    print_uint(remaining as u64);
+    print_str(" ");
+    print_uint(opaque as u64);
+    print_str(" ");
+    print_uint(live as u64);
+    print_str(" ");
+    print_uint(missing as u64);
+    print_str(" ");
+    print_uint(last as u64);
+    println();
+    true
+}
+fn sample_closure(
+    jobs: &[Job],
+    local: &[Limit],
+    e: &[Hop],
+    p: &[Port],
+    keys: &[usize],
+    pick: &mut [usize],
+    w: &mut [Label],
+    idx: &mut [usize],
+) -> bool
+    uses io, time
+{
+    let mut i = 0usize;
+    while i < 8
+        invariant i <= 8
+        decreases 8 - i
+    {
+        let first = i % 2 == 1;
+        let x = time_closure(&jobs, &local, &e, &p, &keys, &mut pick, &mut w, &mut idx, i, first);
+        let y = time_closure(&jobs, &local, &e, &p, &keys, &mut pick, &mut w, &mut idx, i, !first);
+        if x == 0 || x != y {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+fn time_closure(
+    jobs: &[Job],
+    local: &[Limit],
+    e: &[Hop],
+    p: &[Port],
+    keys: &[usize],
+    pick: &mut [usize],
+    w: &mut [Label],
+    idx: &mut [usize],
+    shift: usize,
+    fast: bool,
+) -> usize
+    uses io, time
+{
+    if shift >= 8 {
+        return 0;
+    }
+    let before = os_steady_ms();
+    let mut total = 0usize;
+    let mut i = 0usize;
+    while i < 4
+        invariant i <= 4 && total <= i * 65536
+        decreases 4 - i
+    {
+        let ok = saturate::solve(&jobs, &local, &e, &p, &keys, &mut pick, &mut w, &mut idx, fast);
+        if !ok || w.len() < 38 {
+            return 0;
+        }
+        let l = w[(shift + i) % 38];
+        let v = if l.rank == usize::MAX { l.peak } else { l.rank };
+        if v >= 65536 {
+            return 0;
+        }
+        total = total + v + 1;
+        i = i + 1;
+    }
+    let after = os_steady_ms();
+    if before < 0 || after < before || total == 0 {
+        return 0;
+    }
+    print_str("saturate ");
+    print_uint(shift as u64);
+    if fast {
+        print_str(" fast ");
+    } else {
+        print_str(" base ");
+    }
+    print_int(after - before);
+    print_str(" ");
+    print_uint(total as u64);
+    println();
+    total
+}
+fn new_term(n: usize) -> Vec<Term>
+    uses alloc
+{
+    let mut v: Vec<Term> = vec_new();
+    let ok = vec_try_reserve(&mut v, n);
+    if !ok {
+        return v;
+    }
+    let mut i = 0usize;
+    while i < n
+        invariant i <= n && capacity(v) >= n
+        decreases n - i
+    {
+        if v.len() >= n {
+            return v;
+        }
+        vec_push(&mut v, Term { head: 0, keep: 0, credit: 0 });
+        i = i + 1;
+    }
+    v
+}
+fn new_entry(n: usize) -> Vec<Entry>
+    uses alloc
+{
+    let mut v: Vec<Entry> = vec_new();
+    let ok = vec_try_reserve(&mut v, n);
+    if !ok {
+        return v;
+    }
+    let mut i = 0usize;
+    while i < n
+        invariant i <= n && capacity(v) >= n
+        decreases n - i
+    {
+        if v.len() >= n {
+            return v;
+        }
+        vec_push(&mut v, Entry { live: 0, via: 0 });
+        i = i + 1;
+    }
+    v
+}
+
+fn terms_run(
+    local: &[Limit],
+    e: &[Hop],
+    p: &[Port],
+    keys: &[usize],
+    pick: &[usize],
+    w: &[Label],
+    idx: &mut [usize],
+) -> bool
+    uses io, alloc, time
+{
+    let n = w.len();
+    let m = p.len();
+    let mut a = new_entry(n);
+    let mut t = new_term(m);
+    let mut u = new_term(m);
+    if m == 0 || a.len() != n || t.len() != m || u.len() != m {
+        return false;
+    }
+    let ok = frontier::trace(&e, 38, &mut a[0..n], true);
+    if !ok || a.len() != n {
+        return false;
+    }
+    let known = frontier::peak(&local, &a[0..n]);
+    if known == usize::MAX {
+        return false;
+    }
+    pair_terms(&p, &keys, &pick, &a[0..n], &w, &mut t[0..m], &mut u[0..m], &mut idx, known)
+}
+fn pair_terms(
+    p: &[Port],
+    keys: &[usize],
+    pick: &[usize],
+    a: &[Entry],
+    w: &[Label],
+    t: &mut [Term],
+    u: &mut [Term],
+    idx: &mut [usize],
+    known: usize,
+) -> bool
+    uses io, time
+{
+    let x = terms::solve(&p, &keys, &pick, &a, &w, &mut t, &mut idx, false);
+    let y = terms::solve(&p, &keys, &pick, &a, &w, &mut u, &mut idx, true);
+    if x == usize::MAX || x != y {
+        return false;
+    }
+    if !totals_terms(&t, &u, &keys, &pick, known, x) {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < 8
+        invariant i <= 8
+        decreases 8 - i
+    {
+        let first = i % 2 == 1;
+        let r = time_terms(&p, &keys, &pick, &a, &w, &mut t, &mut idx, i, first);
+        let s = time_terms(&p, &keys, &pick, &a, &w, &mut t, &mut idx, i, !first);
+        if r == 0 || r != s {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+fn totals_terms(
+    t: &[Term],
+    u: &[Term],
+    keys: &[usize],
+    pick: &[usize],
+    known: usize,
+    paid: usize,
+) -> bool
+    uses io
+{
+    let n = t.len();
+    if n != u.len() || n != keys.len() || n != pick.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    let mut active = 0usize;
+    let mut heads = 0usize;
+    let mut unknown = 0usize;
+    let mut retained = 0usize;
+    while i < n
+        invariant i <= n && active <= i && heads <= i && unknown <= i
+        decreases n - i
+    {
+        let a = t[i];
+        let b = u[i];
+        if a.head != b.head || a.keep != b.keep || a.credit != b.credit {
+            return false;
+        }
+        if pick[i] == usize::MAX {
+            active = active + 1;
+            if a.head == i {
+                heads = heads + 1;
+                if a.keep > retained {
+                    retained = a.keep;
+                }
+                if keys[i] == usize::MAX {
+                    unknown = unknown + 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    print_str("requirements ");
+    print_uint(active as u64);
+    print_str(" ");
+    print_uint(heads as u64);
+    print_str(" ");
+    print_uint(unknown as u64);
+    print_str(" ");
+    print_uint(known as u64);
+    print_str(" ");
+    print_uint(paid as u64);
+    print_str(" ");
+    print_uint(retained as u64);
+    println();
+    true
+}
+fn time_terms(
+    p: &[Port],
+    keys: &[usize],
+    pick: &[usize],
+    a: &[Entry],
+    w: &[Label],
+    t: &mut [Term],
+    idx: &mut [usize],
+    shift: usize,
+    fast: bool,
+) -> usize
+    uses io, time
+{
+    let mut i = 0usize;
+    let mut total = 0usize;
+    let before = os_steady_ms();
+    while i < 32
+        invariant i <= 32 && total <= i * 65536
+        decreases 32 - i
+    {
+        let v = terms::solve(&p, &keys, &pick, &a, &w, &mut t, &mut idx, fast);
+        if v >= 65536 {
+            return 0;
+        }
+        total = total + v + 1;
+        i = i + 1;
+    }
+    let after = os_steady_ms();
+    if before < 0 || after < before {
+        return 0;
+    }
+    print_str("terms ");
+    print_uint(shift as u64);
+    if fast {
+        print_str(" fast ");
+    } else {
+        print_str(" base ");
+    }
+    print_int(after - before);
+    print_str(" ");
+    print_uint(total as u64);
+    println();
+    total
+}

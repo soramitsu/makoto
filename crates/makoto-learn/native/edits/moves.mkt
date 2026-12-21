@@ -1,0 +1,152 @@
+// Keep one entry per selected field at first. Two pieces of a field
+// remain together until a training row activates one without the other.
+const LIMIT: usize = 128;
+
+#[derive(Copy)]
+struct Moves {
+    count: usize,
+    columns: [usize; LIMIT],
+    parts: [u64; LIMIT],
+}
+
+fn empty_moves() -> Moves {
+    Moves { count: 0, columns: [0; LIMIT], parts: [0; LIMIT] }
+}
+
+fn append_part(m: &mut Moves, col: usize, part: u64) -> bool {
+    let slot = m.count;
+    if slot >= LIMIT { return false; }
+    m.columns[slot] = col;
+    m.parts[slot] = part;
+    m.count = slot +% 1;
+    true
+}
+
+fn refine(m: &mut Moves, row: &[u64; FIELDS]) -> bool {
+    let n = m.count;
+    if n > LIMIT { return false; }
+    let mut next = m;
+    let mut unseen = row;
+    for i in 0usize..n {
+        let col = m.columns[i];
+        if col >= FIELDS { return false; }
+        let part = m.parts[i];
+        let on = row[col] & part;
+        let off = (!row[col]) & part;
+        unseen[col] = unseen[col] & (!part);
+        if on != 0 && off != 0 {
+            next.parts[i] = on;
+            let ok = append_part(&mut next, col, off);
+            if !ok { return false; }
+        }
+    }
+    // All newly seen bits of a column have the same observation history.
+    for i in 0usize..n {
+        let col = m.columns[i];
+        if col >= FIELDS { return false; }
+        let fresh = unseen[col];
+        if fresh != 0 {
+            if m.parts[i] == 0 {
+                next.parts[i] = fresh;
+            } else {
+                let ok = append_part(&mut next, col, fresh);
+                if !ok { return false; }
+            }
+            unseen[col] = 0;
+        }
+    }
+    m = next;
+    true
+}
+
+// Smallest number of parts first, then column and mask for stable ties.
+fn arrange(m: &mut Moves) {
+    let n = m.count;
+    if n > LIMIT { return; }
+    let mut sizes = [0usize; LIMIT];
+    for i in 0usize..n {
+        for j in 0usize..n {
+            if m.columns[i] == m.columns[j] { sizes[i] = sizes[i] +% 1; }
+        }
+    }
+    for i in 0usize..n {
+        for j in i..n {
+            let a = m.columns[i];
+            let b = m.columns[j];
+            let before = b < a || (b == a && m.parts[j] < m.parts[i]);
+            if sizes[j] < sizes[i] || (sizes[j] == sizes[i] && before) {
+                let size = sizes[i];
+                let part = m.parts[i];
+                sizes[i] = sizes[j];
+                sizes[j] = size;
+                m.columns[i] = b;
+                m.columns[j] = a;
+                m.parts[i] = m.parts[j];
+                m.parts[j] = part;
+            }
+        }
+    }
+}
+
+// Reject partial parts and previously unseen bits of selected fields.
+fn selectors(m: &Moves, row: &[u64; FIELDS]) -> Option<u128> {
+    let n = m.count;
+    if n > LIMIT { return None; }
+    let mut unseen = row;
+    let mut mask = 0u128;
+    for i in 0usize..n {
+        let col = m.columns[i];
+        if col >= FIELDS { return None; }
+        let part = m.parts[i];
+        let present = row[col] & part;
+        if present != 0 {
+            if present != part { return None; }
+            unseen[col] = unseen[col] & (!part);
+            mask = mask | (1u128 <<% (i as% u32));
+        }
+    }
+    for i in 0usize..n {
+        let col = m.columns[i];
+        if col >= FIELDS || unseen[col] != 0 { return None; }
+    }
+    Some(mask)
+}
+
+fn reconstruct(m: &Moves, mask: u128) -> [u64; FIELDS] {
+    let mut row = [0u64; FIELDS];
+    let n = m.count;
+    if n <= LIMIT {
+        for i in 0usize..n {
+            let col = m.columns[i];
+            if col < FIELDS && (mask & (1u128 <<% (i as% u32))) != 0 {
+                row[col] = row[col] | m.parts[i];
+            }
+        }
+    }
+    row
+}
+
+#[test]
+fn refine_moves_by_disagreement() {
+    let mut moves = empty_moves();
+    moves.count = 2;
+    moves.columns[0] = 0;
+    moves.columns[1] = 1;
+    let mut row = [0u64; FIELDS];
+    row[0] = 15;
+    row[1] = 1;
+    let a = refine(&mut moves, &row);
+    row[0] = 3;
+    let fragment = selectors(&moves, &row);
+    row[0] = 19;
+    let b = refine(&mut moves, &row);
+    arrange(&mut moves);
+    let selected = selectors(&moves, &row);
+    let rebuilt = reconstruct(&moves, 11);
+    row[0] = 32;
+    let unknown = selectors(&moves, &row);
+    assert a && b && moves.count == 4;
+    assert fragment == None && unknown == None;
+    assert selected == Some(11u128);
+    assert rebuilt[0] == 19 && rebuilt[1] == 1;
+}

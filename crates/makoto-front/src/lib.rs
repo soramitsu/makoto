@@ -372,6 +372,7 @@ fn elaborate(env: &mut Env) -> Option<Parts> {
             ok &= env.force_pred(t).is_ok();
         }
     }
+    ok &= env.check_const_functions().is_ok();
     for c in 0..env.consts.len() {
         let _ = env.force_const(c, Span::DUMMY);
     }

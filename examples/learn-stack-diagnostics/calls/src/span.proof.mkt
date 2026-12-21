@@ -1,0 +1,73 @@
+lemma at(p: Seq<Step>, d: Seq<usize>, t: Limit, j: int)
+    requires d.len() == p.len() && 0 <= j && j < p.len()
+    requires forall |i in 0..p.len()| consistent(p, d, t, i as int)
+    ensures consistent(p, d, t, j)
+{}
+
+lemma travel(p: Seq<Step>, h: Seq<usize>, n: int, a: int)
+    requires 1 <= a && a < n && n <= h.len()
+    requires forall |i in 0..n| h[i] < p.len()
+    requires forall |i in 1..n| edge(p[h[i - 1]], h[i - 1] as int, h[i] as int)
+    ensures edge(p[h[a - 1]], h[a - 1] as int, h[a] as int)
+{}
+
+// Only the local edges and SP increments are given. The path may
+// traverse any number of back edges, including a zero-cost cycle.
+pub lemma prefix(p: Seq<Step>, d: Seq<usize>, t: Limit, h: Seq<usize>, sp: Seq<int>, n: int)
+    requires d.len() == p.len() && p.len() > 0 && d[0] == 0 && t.peak < usize::MAX
+    requires forall |i in 0..p.len()| consistent(p, d, t, i as int)
+    requires 1 <= n && n <= h.len() && h[0] == 0
+    requires forall |i in 0..n| h[i] < p.len()
+    requires forall |i in 1..n| edge(p[h[i - 1]], h[i - 1] as int, h[i] as int)
+    requires n < sp.len() && sp[0] == 0
+    requires forall |i in 0..n| sp[i + 1] == sp[i] + delta(p[h[i]])
+    ensures sp[n - 1] == d[h[n - 1]] && point(p[h[n - 1]], sp[n - 1], t)
+    ensures 0 <= sp[n] && sp[n] <= t.peak
+    ensures p[h[n - 1]].bytes <= sp[n] || p[h[n - 1]].bytes <= sp[n - 1]
+    ensures p[h[n - 1]].kind == 6 ==> sp[n] == 0
+    decreases n
+{
+    let j = h[n - 1] as int;
+    assert j < p.len();
+    if n > 1 {
+        prefix(p, d, t, h, sp, n - 1);
+        let k = h[n - 2] as int;
+        assert k < p.len();
+        at(p, d, t, k);
+        assert d[k] < usize::MAX;
+        travel(p, h, n, n - 1);
+        assert sp[n - 1] == sp[n - 2] + delta(p[k]);
+        if p[k].kind == 1 || p[k].kind == 2 {
+            assert delta(p[k]) == 0;
+        }
+        assert d[j] == sp[n - 1];
+    }
+    assert d[j] < usize::MAX;
+    at(p, d, t, j);
+    assert point(p[j], sp[n - 1], t);
+    assert sp[n] == sp[n - 1] + delta(p[j]);
+}
+
+// Use after prefix for the active instruction. In a deeper subtree
+// the additional stack must be backed by the supplied allowance.
+pub lemma compose(
+    s: Seq<Limit>,
+    site: int,
+    extra: int,
+    further: int,
+    x: Step,
+    depth: int,
+    active: int,
+    caller: int,
+    room: int,
+)
+    requires s.len() == 38 && 0 <= site && site < 38
+    requires forall |i in 0..s.len()| covers(s[i], further, extra - (if i < 15 { 0 } else { 128 }))
+    requires point(x, depth, s[site])
+    requires active == 0 || (external(x) && 0 < active && active <= further)
+    requires caller >= 0 && caller + extra <= room
+    ensures caller + (if site < 15 { 0 } else { 128 }) + depth + active <= room
+    ensures caller + (if site < 15 { 0 } else { 128 }) + depth + delta(x) <= room
+{
+    assert covers(s[site], further, extra - (if site < 15 { 0 } else { 128 }));
+}

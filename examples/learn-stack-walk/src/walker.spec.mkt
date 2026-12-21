@@ -1,0 +1,107 @@
+use frames::Op;
+
+// Routines, normalized instructions, budget, calls, tails, bound
+// indirect calls and tails, choices, open calls, open tails, terminals,
+// solver passes. Reject on an empty, ambiguous or unsupported graph.
+pub fn audit(text: &[u8], plan: &[u8], extra: usize, strict: bool, sparse: bool) -> [usize;12]
+    ensures (text.len() == 0 || plan.len() == 0) ==> result[0] == 0
+    ensures result[0] <= 96 && result[1] <= 8192;
+
+example audit([],[],0,true,true) admits [0usize;12];
+example audit([],[],0,false,false) forbids [1usize;12];
+example audit(b"(__TEXT,__text) section:\n_root:\n0x100000000   sub sp, sp, #0x10\n0x100000004   blraa x8, x17\n0x100000008   add sp, sp, #0x10\n0x10000000c   retab\n_a:\n0x100000010   ret\n_b:\n0x100000014   sub sp, sp, #0x30\n0x100000018   bl _leaf\n0x10000001c   add sp, sp, #0x30\n0x100000020   ret\n_leaf:\n0x100000024   ret\n(__TEXT,__auth_stubs) section:\n",
+    b"_root @dispatch\n@dispatch _a _b\n_a\n_b\n_leaf\n",0,true,true) admits [4,13,64,2,2,1,0,1,0,0,0,2];
+example audit(b"(__TEXT,__text) section:\n_root:\n0x100000000   sub sp, sp, #0x10\n0x100000004   blraa x8, x17\n0x100000008   add sp, sp, #0x10\n0x10000000c   retab\n_a:\n0x100000010   ret\n_b:\n0x100000014   sub sp, sp, #0x30\n0x100000018   bl _leaf\n0x10000001c   add sp, sp, #0x30\n0x100000020   ret\n_leaf:\n0x100000024   ret\n(__TEXT,__auth_stubs) section:\n",
+    b"_root @dispatch\n@dispatch _a _b\n_a\n_b\n_leaf\n",0,true,false) admits [4,13,64,2,2,1,0,1,0,0,0,2];
+example audit(b"(__TEXT,__text) section:\n_root:\n0x100000000   sub sp, sp, #0x10\n0x100000004   blraa x8, x17\n0x100000008   add sp, sp, #0x10\n0x10000000c   retab\n_a:\n0x100000010   ret\n_b:\n0x100000014   sub sp, sp, #0x30\n0x100000018   bl _leaf\n0x10000001c   add sp, sp, #0x30\n0x100000020   ret\n_leaf:\n0x100000024   ret\n(__TEXT,__auth_stubs) section:\n",
+    b"_root\n@dispatch _a _b\n_a\n_b\n_leaf\n",0,true,true) admits [0usize;12];
+example audit(b"(__TEXT,__text) section:\n_root:\n0x100000000   sub sp, sp, #0x10\n0x100000004   blraa x8, x17\n0x100000008   add sp, sp, #0x10\n0x10000000c   retab\n_a:\n0x100000010   ret\n_b:\n0x100000014   sub sp, sp, #0x30\n0x100000018   bl _leaf\n0x10000001c   add sp, sp, #0x30\n0x100000020   ret\n_leaf:\n0x100000024   ret\n(__TEXT,__auth_stubs) section:\n",
+    b"_root _missing\n@dispatch _a _b\n_a\n_b\n_leaf\n",0,true,true) admits [0usize;12];
+example audit(b"(__TEXT,__text) section:\n_root:\n0x100000000   sub sp, sp, #0x10\n0x100000004   blraa x8, x17\n0x100000008   add sp, sp, #0x10\n0x10000000c   retab\n_a:\n0x100000010   ret\n_b:\n0x100000014   sub sp, sp, #0x30\n0x100000018   bl _leaf\n0x10000001c   add sp, sp, #0x30\n0x100000020   ret\n_leaf:\n0x100000024   ret\n(__TEXT,__auth_stubs) section:\n",
+    b"_root @dispatch _unused\n@dispatch _a _b\n_a\n_b\n_leaf\n",0,true,true) admits [0usize;12];
+example audit(b"(__TEXT,__text) section:\n_root:\n0x100000000   sub sp, sp, #0x10\n0x100000004   blraa x8, x17\n0x100000008   add sp, sp, #0x10\n0x10000000c   retab\n_a:\n0x100000010   ret\n_b:\n0x100000014   sub sp, sp, #0x30\n0x100000018   bl _leaf\n0x10000001c   add sp, sp, #0x30\n0x100000020   ret\n_leaf:\n0x100000024   ret\n(__TEXT,__auth_stubs) section:\n",
+    b"_root _a\n@dispatch _a _b\n_a\n_b\n_leaf\n",0,true,true) admits [0usize;12];
+example audit(b"(__TEXT,__text) section:\n_root:\n0x100000000   sub sp, sp, #0x10\n0x100000004   blraa x8, x17\n0x100000008   add sp, sp, #0x10\n0x10000000c   retab\n_a:\n0x100000010   ret\n_b:\n0x100000014   sub sp, sp, #0x30\n0x100000018   bl _root\n0x10000001c   add sp, sp, #0x30\n0x100000020   ret\n_leaf:\n0x100000024   ret\n(__TEXT,__auth_stubs) section:\n",
+    b"_root @dispatch\n@dispatch _a _b\n_a\n_b\n_leaf\n",0,true,true) admits [0usize;12];
+example audit(b"(__TEXT,__text) section:\n_a:\n0x100000000   blr x8\n0x100000004   ret\n(__TEXT,__auth_stubs) section:\n",
+    b"_a ?\n",0,true,true) admits [0usize;12];
+example audit(b"(__TEXT,__text) section:\n_a:\n0x100000000   blr x8\n0x100000004   ret\n(__TEXT,__auth_stubs) section:\n",
+    b"_a ?\n",64,false,true) admits [1,2,64,0,0,0,0,0,1,0,0,1];
+example audit(b"(__TEXT,__text) section:\n_a:\n0x100000000   blr x8\n0x100000004   ret\n(__TEXT,__auth_stubs) section:\n",
+    b"_a _a\n",0,true,true) admits [0usize;12];
+example audit(b"(__TEXT,__text) section:\n_a:\n0x100000000   br x8\n_b:\n0x100000004   ret\n(__TEXT,__auth_stubs) section:\n",
+    b"_a _b\n_b\n",0,true,true) admits [2,2,0,0,1,0,1,0,0,0,0,1];
+example audit(b"(__TEXT,__text) section:\n_a:\n0x100000000   b _b\n_b:\n0x100000004   b _a\n(__TEXT,__auth_stubs) section:\n",
+    b"_a\n_b\n",0,true,true) admits [2,2,0,0,2,0,0,0,0,0,0,1];
+example audit(b"(__TEXT,__text) section:\n_a:\n0x100000000   sub sp, sp, #0x10\n0x100000004   blr x8\n0x100000008   add sp, sp, #0x10\n0x10000000c   ret\n(__TEXT,__auth_stubs) section:\n",
+    b"_a ?\n",18446744073709551615,false,true) admits [0usize;12];
+example audit(b"(__TEXT,__text) section:\n_a:\n0x100000000   sub sp, sp, #0x10\n0x100000004   ret\n(__TEXT,__auth_stubs) section:\n",
+    b"_a\n",0,true,true) admits [0usize;12];
+example audit(b"(__TEXT,__text) section:\n_a:\n0x100000000   ret\n_b:\n0x100000004   ret\n(__TEXT,__auth_stubs) section:\n",
+    b"_a\n_b\n",0,true,true) admits [0usize;12];
+example audit(b"(__TEXT,__text) section:\n_a:\n0x100000000   ret\n(__TEXT,__auth_stubs) section:\n",
+    b"_a\n_a\n",0,true,true) admits [0usize;12];
+example audit(b"(__TEXT,__text) section:\n_a:\n0x100000000   mov sp, x29\n0x100000004   ret\n(__TEXT,__auth_stubs) section:\n",
+    b"_a\n",0,true,true) admits [0usize;12];
+example audit(b"(__TEXT,__text) section:\n_a:\n0x100000000   svc #0x80\n0x100000004   ret\n(__TEXT,__auth_stubs) section:\n",
+    b"_a\n",0,true,true) admits [0usize;12];
+example audit(b"(__TEXT,__text) section:\n_a:\n0x100000000   b _missing\n(__TEXT,__auth_stubs) section:\n",
+    b"_a\n",0,true,true) admits [0usize;12];
+example audit(b"(__TEXT,__text) section:\n_a:\n0x100000000   brk #0x1\n(__TEXT,__auth_stubs) section:\n",
+    b"_a\n",0,true,true) admits [0usize;12];
+example audit(b"(__TEXT,__text) section:\n_a:\n0x100000000   cbnz x0, 0x10000000c\n0x100000004   mov x29, sp\n0x100000008   bl _b\n0x10000000c   mov sp, x29\n0x100000010   ret\n_b:\n0x100000014   ret\n(__TEXT,__auth_stubs) section:\n",
+    b"_a\n_b\n",0,true,true) admits [0usize;12];
+
+// Entry i rechecks the entire graph allowing up to 16*i nested bytes
+// beyond each open site. This is a sensitivity analysis only.
+pub fn sweep(text: &[u8], plan: &[u8], sparse: bool) -> [usize;256]
+    ensures text.len() == 0 ==> result[0] == usize::MAX;
+example sweep([],[],true) admits [usize::MAX;256];
+example sweep([],[],false) forbids [0usize;256];
+
+// Bodies, rows, visible process bound, external user transfers, unbound
+// hooks, supervisor calls, traps, linked indirect calls and tails, then
+// the external-only and hook-only endpoints at limit, and choice nodes.
+pub fn survey(text: &[u8], plan: &[u8], limit: usize, closed: bool) -> [usize;12]
+    ensures closed ==> result[3] == 0 && result[4] == 0
+    ensures result[0] <= 96 && result[1] <= 8192;
+
+// Row i, column j uses external allowance 272*i and hook allowance 272*j.
+pub fn grid(text: &[u8], plan: &[u8], fast: bool) -> [usize;256]
+    ensures text.len() == 0 ==> result[0] == usize::MAX;
+
+example survey([],[],0,true) admits [0usize;12];
+example grid([],[],true) admits [usize::MAX;256];
+example grid([],[],false) admits [usize::MAX;256];
+example survey(b"(__TEXT,__text) section:\n_a:\n0x100000000   svc #0x80\n0x100000004   ret\n(__TEXT,__auth_stubs) section:\n",
+    b"_a\n",4080,true) admits [1,2,0,0,0,1,0,0,0,0,0,0];
+example survey(b"(__TEXT,__text) section:\n_a:\n0x100000000   svc #0x81\n0x100000004   ret\n(__TEXT,__auth_stubs) section:\n",
+    b"_a\n",0,false) admits [0usize;12];
+example survey(b"(__TEXT,__text) section:\n_a:\n0x100000000   svc #0x80\n(__TEXT,__auth_stubs) section:\n",
+    b"_a\n",0,true) admits [0usize;12];
+example survey(b"(__TEXT,__text) section:\n_a:\n0x100000000   sub sp, sp, #0x20\n0x100000004   brk #0xb001\n(__TEXT,__auth_stubs) section:\n",
+    b"_a\n",0,true) admits [1,2,32,0,0,0,1,0,0,32,32,0];
+example survey(b"(__TEXT,__text) section:\n_a:\n0x100000000   brk #0x10000\n(__TEXT,__auth_stubs) section:\n",
+    b"_a\n",0,false) admits [0usize;12];
+example survey(b"(__TEXT,__text) section:\n_a:\n0x100000000   sub sp, sp, #0x20\n0x100000004   blr x8\n0x100000008   add sp, sp, #0x20\n0x10000000c   bl _other\n0x100000010   ret\n(__TEXT,__auth_stubs) section:\n",
+    b"_a ?\n",64,false) admits [1,5,32,1,1,0,0,0,0,64,96,0];
+example survey(b"(__TEXT,__text) section:\n_a:\n0x100000000   sub sp, sp, #0x20\n0x100000004   blr x8\n0x100000008   add sp, sp, #0x20\n0x10000000c   ret\n(__TEXT,__auth_stubs) section:\n",
+    b"_a ?\n",usize::MAX,false) admits [0usize;12];
+example survey(b"(__TEXT,__text) section:\n_a:\n0x100000000   braaz x2\n(__TEXT,__auth_stubs) section:\n",
+    b"_a ?\n",64,false) admits [1,1,0,0,1,0,0,0,0,0,64,0];
+example survey(b"(__TEXT,__text) section:\n_a:\n0x100000000   blr x8\n0x100000004   ret\n(__TEXT,__auth_stubs) section:\n",
+    b"_a ?\n",0,true) admits [0usize;12];
+example survey(b"(__TEXT,__text) section:\n_a:\n0x100000000   blr x8\n0x100000004   ret\n(__TEXT,__auth_stubs) section:\n",
+    b"_a _a\n",4080,false) admits [0usize;12];
+example survey(b"(__TEXT,__text) section:\n_a:\n0x100000000   bl _abort\n(__TEXT,__auth_stubs) section:\n",
+    b"_a\n",32,false) admits [1,1,0,1,0,0,0,0,0,32,0,0];
+example survey(b"(__TEXT,__text) section:\n_a:\n0x100000000   bl _abort\n(__TEXT,__auth_stubs) section:\n",
+    b"_a\n",32,true) admits [0usize;12];
+example survey(b"(__TEXT,__text) section:\n_a:\n0x100000000   sub sp, sp, #0x10\n0x100000004   blraa x8, x17\n0x100000008   add sp, sp, #0x10\n0x10000000c   ret\n_b:\n0x100000010   svc #0x80\n0x100000014   ret\n_c:\n0x100000018   sub sp, sp, #0x20\n0x10000001c   brk #0x1\n(__TEXT,__auth_stubs) section:\n",
+    b"_a @hooks\n@hooks _b _c\n_b\n_c\n",64,true) admits [3,11,48,0,0,1,1,1,0,48,48,1];
+example grid(b"(__TEXT,__text) section:\n_a:\n0x100000000   sub sp, sp, #0x10\n0x100000004   svc #0x80\n0x100000008   add sp, sp, #0x10\n0x10000000c   ret\n(__TEXT,__auth_stubs) section:\n",
+    b"_a\n",true) admits [16usize;256];
+
+example survey(b"(__TEXT,__text) section:\n_a:\n0x100000000   blr x8\n0x100000004   ret\n(__TEXT,__auth_stubs) section:\n",
+    b"_a ?\n",64,true) forbids [1,2,0,0,1,0,0,0,0,0,64,0];
+example grid([],[],false) forbids [0usize;256];

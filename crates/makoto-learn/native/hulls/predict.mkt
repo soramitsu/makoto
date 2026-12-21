@@ -1,0 +1,111 @@
+// Each direction is an observed scalar difference after XOR elimination.
+// The associated image is a whole response word.
+#[derive(Copy)]
+struct Basis {
+    rank: usize,
+    vector: [u64; 64],
+}
+
+fn zero_basis() -> Basis {
+    Basis { rank: 0, vector: [0; 64] }
+}
+
+#[derive(Copy)]
+struct Map {
+    field: usize,
+    translation: bool,
+    origin: u64,
+    basis: Basis,
+    bias: u32,
+    image: [u32; 64],
+}
+
+fn blank_map() -> Map {
+    Map { field: FIELDS, translation: false, origin: 0, basis: zero_basis(), bias: 0, image: [0; 64] }
+}
+
+#[derive(Copy)]
+struct Group {
+    key: u64,
+    count: usize,
+    maps: [Map; 3],
+    literal: u32,
+}
+
+fn blank_group() -> Group {
+    Group { key: 0, count: 0, maps: [blank_map(); 3], literal: 0 }
+}
+
+fn restore_map(group: &mut Group, index: usize, m: Map) {
+    if index < 3 { group.maps[index] = m; }
+}
+
+struct Hulls {
+    ready: bool,
+    mode: u8,
+    used: usize,
+    gate: usize,
+    groups: [Group; 2],
+}
+
+fn empty_model() -> Hulls {
+    Hulls { ready: false, mode: 0, used: 0, gate: FIELDS, groups: [blank_group(); 2] }
+}
+
+// Each new direction has already been reduced by all earlier ones.
+// The same elimination therefore recovers coordinates at inference.
+fn apply_map(m: &Map, value: u64) -> Option<u32> {
+    if m.translation { return Some((value as% u32) ^ m.bias); }
+    let rank = m.basis.rank;
+    if rank > 64 { return None; }
+    let mut x = value ^ m.origin;
+    let mut y = m.bias;
+    for i in 0usize..rank {
+        let next = x ^ m.basis.vector[i];
+        if next < x {
+            x = next;
+            y = y ^ m.image[i];
+        }
+    }
+    if x != 0 { return None; }
+    Some(y)
+}
+
+fn combine(mode: u8, a: u64, b: u64) -> u32 {
+    if mode == 2 { return (a ^ b) as% u32; }
+    (a +% b) as% u32
+}
+
+fn predict(model: &Hulls, row: &[u64; FIELDS]) -> Option<u32> {
+    if !model.ready { return None; }
+    if model.mode == 2 || model.mode == 3 {
+        let a = model.groups[0].maps[0].field;
+        let b = model.groups[0].maps[1].field;
+        if a >= FIELDS || b >= FIELDS { return None; }
+        return Some(combine(model.mode, row[a], row[b]));
+    }
+    if model.mode != 1 { return None; }
+    let mut side = 0usize;
+    let gate = model.gate;
+    if gate < FIELDS {
+        let k = row[gate];
+        if k != model.groups[0].key {
+            if k != model.groups[1].key { return None; }
+            side = 1;
+        }
+    }
+    if side >= 2 { return None; }
+    let n = model.groups[side].count;
+    if n == 0 { return Some(model.groups[side].literal); }
+    if n > 3 { return None; }
+    let mut word = 0xffffffffu32;
+    for j in 0usize..n {
+        let f = model.groups[side].maps[j].field;
+        if f >= FIELDS { return None; }
+        match apply_map(&model.groups[side].maps[j], row[f]) {
+            Some(value) => { word = word & value; }
+            None => { return None; }
+        }
+    }
+    Some(word)
+}

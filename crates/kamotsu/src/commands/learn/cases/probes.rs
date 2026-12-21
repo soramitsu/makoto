@@ -3,6 +3,56 @@ use makoto_base::{digest, DigestKind};
 use std::collections::BTreeSet;
 
 #[test]
+fn radial_probes_recover_both_edges_of_a_fourth_power_frame() {
+    let (body, spec) = example("learn-radial", "frame");
+    let args = [
+        "--item",
+        "frame::classify",
+        "--as",
+        "frame::preview",
+        "--architecture",
+        "radial",
+        "--max-error",
+        "0",
+        "--probes",
+        "96",
+    ];
+    let report = exercise("frame", &body, &spec, &args);
+    let model = &report["model"];
+    assert_eq!(model["family"], "radial");
+    assert_eq!(model["degree"], 4);
+    assert_eq!(model["center"], json!([104, 142]));
+    assert_eq!(model["thresholds"], json!([3_111_696, 59_969_536]));
+    assert_eq!(model["values"], json!([0, 1, 0]));
+
+    let probes = &report["validation"]["probes"];
+    assert_eq!(probes["policy"], "radial-v3");
+    assert_eq!(probes["budget"], 96);
+    let cuts: Vec<usize> = serde_json::from_value(probes["minimum_cuts"].clone()).unwrap();
+    let remaining: Vec<usize> = serde_json::from_value(probes["remaining"].clone()).unwrap();
+    assert!((2..=96).contains(&cuts.len()));
+    let path = indices(&report, 65536, cuts.len());
+    let checks = probes["checks"].as_array().unwrap();
+    assert!(!checks.is_empty());
+    for check in checks {
+        let j = check["query"].as_u64().unwrap() as usize - 1;
+        assert_eq!(check["index"], path[j]);
+        assert_eq!(
+            check["predicted"] != check["observed"],
+            cuts[j] > cuts[j - 1]
+        );
+    }
+    assert_eq!(remaining.len(), cuts.len());
+    assert_eq!(cuts.first(), Some(&0));
+    assert_eq!(cuts.last(), Some(&2));
+    assert!(cuts.is_sorted());
+    // More centers can become feasible when the minimum cut count rises.
+    for (n, candidates) in cuts.windows(2).zip(remaining.windows(2)) {
+        assert!(n[0] < n[1] || candidates[1] <= candidates[0]);
+    }
+}
+
+#[test]
 fn conic_probes_infer_a_rotated_ellipse_in_generated_source() {
     let (body, spec) = example("learn-conic", "rotated");
     let mut args = [

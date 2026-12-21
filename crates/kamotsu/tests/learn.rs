@@ -2,6 +2,12 @@
 //! checker and interpreter on the published library without its fit report.
 
 mod common;
+#[path = "learn/bit_tree.rs"]
+mod bit_tree;
+#[path = "learn/counts.rs"]
+mod counts;
+#[path = "learn/equivalence_modes.rs"]
+mod equivalence_modes;
 #[path = "learn/feature_graphs.rs"]
 mod feature_graphs;
 #[path = "learn/fold_extra.rs"]
@@ -14,6 +20,35 @@ mod minimize;
 mod outputs;
 #[path = "learn/owned_outputs.rs"]
 mod owned_outputs;
+#[path = "learn/refinement.rs"]
+mod refinement;
+#[path = "learn/refine_loops.rs"]
+mod refine_loops;
+#[path = "learn/refine_contracts.rs"]
+mod refine_contracts;
+#[path = "learn/refine_search.rs"]
+mod refine_search;
+#[path = "learn/refine_policy.rs"]
+mod refine_policy;
+
+#[path = "learn/semantic_state.rs"]
+mod semantic_state;
+#[path = "learn/sequence.rs"]
+mod sequence;
+#[path = "learn/stream.rs"]
+mod stream;
+#[path = "learn/stop.rs"]
+mod stop;
+#[path = "learn/predicate.rs"]
+mod predicate;
+#[path = "learn/fusion.rs"]
+mod fusion;
+#[path = "learn/function.rs"]
+mod function;
+#[path = "learn/generalize.rs"]
+mod generalize;
+#[path = "learn/custom_stop.rs"]
+mod custom_stop;
 #[path = "learn/shapes.rs"]
 mod shapes;
 

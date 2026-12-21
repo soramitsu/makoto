@@ -5,7 +5,7 @@ mod vector;
 use super::super::{
     dynamic,
     numeric::{mark_columns, parameters},
-    recursive::{layout, Layout, Root},
+    recursive::{record_layout, Layout, Root},
 };
 use super::*;
 use makoto_core::{Callee, StmtKind, TypeDef};
@@ -14,6 +14,15 @@ use makoto_learn::{
     Model,
 };
 use std::{collections::BTreeSet, fmt::Write};
+
+fn layout(p: &Program, id: FnId) -> Option<Layout> {
+    let f = p.func(id);
+    record_layout(
+        p,
+        id,
+        super::super::sequence::has_steps(f) && super::super::rows::Rows::read(p, &f.ret).is_some(),
+    )
+}
 
 pub(super) fn accepts(p: &Program, id: FnId) -> bool {
     (matches!(p.func(id).ret,Ty::Int(i) if i.bits()<=32)
@@ -152,13 +161,29 @@ pub(super) fn train(t: &Training<'_>) -> Result<Structured, String> {
     let per_node = output.is_some_and(|o| o.rows.is_some());
     let mut forest = Forest::default();
     let mut args = vec![];
+    let steps = super::super::sequence::has_steps(t.program.func(t.teacher));
     for (i, item) in items.iter().enumerate() {
+        let tree = if steps {
+            if item
+                .as_object()
+                .is_none_or(|obj| obj.len() != 2 || !obj.contains_key("tree"))
+            {
+                return Err(format!("tree row {i}: expected tree and steps"));
+            }
+            &item["tree"]
+        } else {
+            item
+        };
         let value = layout
-            .fold_input(item)
+            .fold_input(tree)
             .map_err(|e| format!("tree row {i}: {e}"))?;
         let root = forest.visit(&layout, &value, !per_node)?;
         forest.roots.push(root);
-        args.push(vec![value]);
+        let mut row = vec![value];
+        if steps {
+            row.push(super::super::sequence::steps(item, i)?);
+        }
+        args.push(row);
     }
     let mut fit = Structured::new_with_output(t, args, dynamic::input_digest(&items), output)?;
     if let Some(out) = output {

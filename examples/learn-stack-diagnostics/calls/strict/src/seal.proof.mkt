@@ -1,0 +1,151 @@
+lemma member(local: Seq<Limit>, r: Seq<Limit>, i: int)
+    requires local.len() == r.len() && 0 <= i && i < r.len()
+    requires forall |j in 0..r.len()| chain::includes(r[j], 0, local[j])
+    ensures chain::includes(r[i], 0, local[i])
+{}
+pub lemma excludes(local: Seq<Limit>, p: Seq<Port>, i: int, j: int)
+    requires 0 <= i && i < local.len() && 0 <= j && j < p.len()
+    requires forall |k in 0..p.len()| attached(local, p[k])
+    requires local[i].held == usize::MAX
+    ensures p[j].owner != i
+{
+    assert attached(local, p[j]);
+}
+// A closed checked job excludes all outstanding ports along every
+// active prefix. Its peak also covers suspended and local bytes.
+pub lemma closed(
+    local: Seq<Limit>,
+    e: Seq<Hop>,
+    p: Seq<Port>,
+    r: Seq<Limit>,
+    ids: Seq<usize>,
+    h: Seq<usize>,
+    sp: Seq<int>,
+    n: int,
+)
+    requires r.len() == local.len()
+    requires 0 <= n && n < ids.len() && n < sp.len() && n <= h.len()
+    requires forall |i in 0..e.len()| chain::weighted(r, e[i])
+    requires forall |i in 0..r.len()| chain::includes(r[i], 0, local[i])
+    requires forall |i in 0..p.len()| attached(local, p[i])
+    requires forall |i in 0..n + 1| ids[i] < r.len()
+    requires r[ids[0]].peak < usize::MAX && r[ids[0]].held == usize::MAX && sp[0] == 0
+    requires forall |i in 0..n| h[i] < e.len()
+    requires forall |i in 0..n| e[h[i]].src == ids[i] && e[h[i]].dst == ids[i + 1]
+    requires forall |i in 0..n| sp[i + 1] == sp[i] + e[h[i]].keep
+    ensures local[ids[n]].held == usize::MAX
+    ensures 0 <= sp[n] && sp[n] + local[ids[n]].peak <= r[ids[0]].peak
+{
+    chain::prefix(r, e, ids, h, sp, n);
+    let k = ids[n] as int;
+    assert k < r.len();
+    member(local, r, k);
+    assert r[k].held == usize::MAX;
+    assert local[k].held == usize::MAX;
+}
+
+lemma at(e: Seq<Hop>, p: Seq<Port>, r: Seq<Limit>, w: Seq<Route>, i: int)
+    requires r.len() == w.len() && 0 <= i && i < w.len()
+    requires forall |j in 0..w.len()| explains(e, p, r, w, j as int)
+    ensures explains(e, p, r, w, i)
+{}
+lemma link(u: Seq<int>, e: Seq<Hop>, j: int)
+    requires 0 <= j && j < e.len()
+    requires forall |k in 0..e.len()| encloses(u, e[k])
+    ensures encloses(u, e[j])
+{}
+// Only the selected port has a premise about its cost.
+pub lemma lower(
+    e: Seq<Hop>,
+    p: Seq<Port>,
+    r: Seq<Limit>,
+    w: Seq<Route>,
+    u: Seq<int>,
+    i: int,
+    k: int,
+    q: int,
+    extra: int,
+)
+    requires r.len() == w.len() && u.len() == w.len() && 0 <= i && i < w.len()
+    requires forall |j in 0..w.len()| explains(e, p, r, w, j as int)
+    requires forall |j in 0..e.len()| encloses(u, e[j])
+    requires 0 <= k && k < p.len() && k < usize::MAX && w[i].port == k && extra >= 0
+    requires 0 <= q && q < u.len() && p[k].owner == q
+    requires u[q] >= extra + p[k].depth
+    ensures u[i] >= extra + w[i].kept
+    decreases w.len() - i
+{
+    at(e, p, r, w, i);
+    let j = w[i].via as int;
+    if j < usize::MAX {
+        assert 0 <= j && j < e.len();
+        link(u, e, j);
+        let h = e[j];
+        let b = h.dst as int;
+        assert h.src == i && i < b && b < w.len();
+        assert w[b].port == k;
+        assert w[i].kept == h.keep as int + w[b].kept;
+        lower(e, p, r, w, u, b, k, q, extra);
+        assert u[i] >= h.keep as int + u[b];
+    } else {
+        assert j == usize::MAX;
+        assert p[w[i].port].owner == i;
+        assert p[k].owner == i;
+        assert w[i].kept == p[k].depth;
+    }
+}
+pub lemma balanced(n: int, t: int)
+    requires 0 <= n && 0 <= t && t <= 2 * n
+    ensures extra_depth(n, 0) == 0 && extra_depth(n, 2 * n) == 0
+    ensures extra_depth(n, n) == 16 * n
+    ensures 0 <= extra_depth(n, t) && extra_depth(n, t) <= 16 * n
+    ensures t < n ==> extra_depth(n, t + 1) == extra_depth(n, t) + 16
+    ensures n <= t && t < 2 * n ==> extra_depth(n, t + 1) == extra_depth(n, t) - 16
+{}
+
+// Any proposed finite amount can be exceeded in the model by a
+// continuation with a finite balanced history. End at the original
+// depth, without requiring a return through a suspended frame.
+pub lemma no_uniform_bound(
+    e: Seq<Hop>,
+    p: Seq<Port>,
+    r: Seq<Limit>,
+    w: Seq<Route>,
+    u: Seq<int>,
+    i: int,
+    k: int,
+    q: int,
+    room: int,
+)
+    requires r.len() == w.len() && u.len() == w.len() && 0 <= i && i < w.len()
+    requires forall |j in 0..w.len()| explains(e, p, r, w, j as int)
+    requires forall |j in 0..e.len()| encloses(u, e[j])
+    requires 0 <= k && k < p.len() && k < usize::MAX && w[i].port == k && room >= 0
+    requires 0 <= q && q < u.len() && p[k].owner == q
+    requires u[q] >= extra_depth(room + 1, room + 1) + p[k].depth
+    ensures u[i] > room
+    ensures extra_depth(room + 1, 2 * (room + 1)) == 0
+{
+    let n = room + 1;
+    balanced(n, n);
+    lower(e, p, r, w, u, i, k, q, extra_depth(n, n));
+}
+pub lemma route_peak(route: Route, room: int)
+    requires room >= 0
+    ensures route.kept as int + extra_depth(room + 1, room + 1) > room
+    ensures extra_depth(room + 1, 2 * (room + 1)) == 0
+{
+    balanced(room + 1, room + 1);
+}
+
+// A finite completion always exists for the extra cost. Add the same
+// extra to the checked peak at each job. Every link still fits, and
+// the owner has room for the terminal depth plus the new expense.
+pub lemma slack(parent: Limit, child: Limit, h: int, extra: int)
+    requires chain::includes(parent, h, child) && extra >= 0
+    ensures parent.peak as int + extra >= h + child.peak + extra
+{}
+pub lemma support(parent: Limit, local: Limit, d: int, extra: int)
+    requires chain::includes(parent, 0, local) && extra >= 0 && 0 <= d && d <= local.peak
+    ensures parent.peak as int + extra >= d + extra
+{}

@@ -1,0 +1,190 @@
+// Each candidate update rule is a total transition graph. The row
+// number identifies a state. All rows can be the latent start.
+#[derive(Copy)]
+pub struct Node {
+    pub law: usize,
+    pub next: usize,
+    pub emit: i32,
+}
+
+#[derive(Copy)]
+pub struct Reading {
+    pub tick: usize,
+    pub lo: i32,
+    pub hi: i32,
+}
+
+pub spec fn valid(c: Seq<Node>, i: int) -> bool {
+    0 <= i
+        && i < c.len()
+        && 0 <= step(c, i)
+        && step(c, i) < c.len()
+        && tag(c, step(c, i)) == tag(c, i)
+}
+
+pub spec fn step(c: Seq<Node>, i: int) -> int {
+    if i < 0 || i >= c.len() { -1 } else { c[i].next as int }
+}
+
+pub spec fn run(c: Seq<Node>, s: int, t: int) -> int
+    decreases t
+{
+    if t <= 0 { s } else { step(c, run(c, s, t - 1)) }
+}
+
+pub spec fn observed(c: Seq<Node>, s: int, t: int) -> int {
+    let j = run(c, s, t);
+    if j < 0 || j >= c.len() { 0 } else { c[j].emit as int }
+}
+
+spec fn mapped(c: Seq<Node>, j: int, t: int, k: int) -> bool {
+    0 <= k && k < c.len() && k == run(c, j, t)
+}
+pub spec fn miss(x: int, h: Reading) -> int {
+    if x < h.lo || x > h.hi { 1 } else { 0 }
+}
+
+spec fn penalty(c: Seq<Node>, s: int, h: Reading) -> int {
+    miss(observed(c, s, h.tick as int), h)
+}
+
+spec fn tag(c: Seq<Node>, i: int) -> int {
+    if i < 0 || i >= c.len() { -1 } else { c[i].law as int }
+}
+
+pub spec fn cost(c: Seq<Node>, log: Seq<Reading>, s: int, n: int) -> int
+    decreases n
+{
+    if n <= 0 {
+        0
+    } else if n > log.len() {
+        0
+    } else {
+        cost(c, log, s, n - 1) + penalty(c, s, log[n - 1])
+    }
+}
+
+spec fn scored(c: Seq<Node>, log: Seq<Reading>, s: int, n: int, v: int) -> bool {
+    0 <= v && v <= n && v == cost(c, log, s, n)
+}
+#[derive(Copy)]
+pub struct Fit {
+    pub status: u8,
+    pub first: usize,
+    pub other: usize,
+    pub misses: usize,
+}
+
+pub spec fn eligible(c: Seq<Node>, log: Seq<Reading>, n: int, m: int, k: int) -> bool {
+    c.len() > 0
+        && c.len() == n
+        && c.len() == m
+        && c.len() == k
+        && (forall |i in 0..c.len()| valid(c, i as int))
+        && (forall |j in 0..log.len()| log[j].lo <= log[j].hi)
+}
+
+// Status 1 excludes all states. Status 2 is a unique best state.
+// Status 3 gives two distinct minimizers. The caller has all scores.
+pub spec fn minimum(v: Seq<usize>, budget: int, f: Fit) -> bool {
+    1 <= f.status
+        && f.status <= 3
+        && f.first < v.len()
+        && v[f.first] == f.misses
+        && (forall |j in 0..v.len()| v[j] >= f.misses)
+        && ((f.status == 1) == (f.misses > budget))
+        && (f.status == 2 ==> (forall |j in 0..v.len()| j != f.first ==> v[j] > f.misses))
+        && (f.status == 3 ==> f.other < v.len() && f.first != f.other && v[f.other] == f.misses)
+}
+
+pub fn learn(
+    c: &[Node],
+    log: &[Reading],
+    budget: usize,
+    fast: bool,
+    a: &mut [usize],
+    b: &mut [usize],
+    scores: &mut [usize],
+) -> Fit
+    ensures (result.status != 0) == eligible(c, log, a.len(), b.len(), scores.len())
+    ensures result.status != 0 ==> minimum(scores, budget as int, result)
+    ensures result.status != 0
+        ==> forall |j in 0..c.len()| scores[j] == cost(c, log, j as int, log.len());
+
+example learn(
+    [Node { law: 0, next: 0, emit: 7 }],
+    [Reading { tick: 2, lo: 7, hi: 8 }],
+    0,
+    true,
+    [0] => [0],
+    [0] => [0],
+    [1] => [0],
+) admits Fit { status: 2, first: 0, other: 0, misses: 0 };
+example learn([], [], 0, true, [] => [], [] => [], [] => []) forbids Fit {
+    status: 2,
+    first: 0,
+    other: 0,
+    misses: 0,
+};
+#[derive(Copy)]
+pub struct Forecast {
+    pub status: u8,
+    pub first: usize,
+    pub other: usize,
+    pub value: i32,
+}
+
+// Accept a prediction only when every compatible pair of law and
+// initial state agrees. This includes non-minimizing fits in budget.
+pub fn forecast(
+    c: &[Node],
+    log: &[Reading],
+    budget: usize,
+    tick: usize,
+    fast: bool,
+    a: &mut [usize],
+    b: &mut [usize],
+    scores: &mut [usize],
+) -> Forecast
+    ensures (result.status != 0) == eligible(c, log, a.len(), b.len(), scores.len())
+    ensures result.status <= 3
+    ensures result.status != 0
+        ==> forall |j in 0..c.len()| scores[j] == cost(c, log, j as int, log.len())
+    ensures result.status == 1 ==> forall |j in 0..c.len()| scores[j] > budget
+    ensures result.status >= 2
+        ==> result.first < c.len()
+            && scores[result.first] <= budget
+            && result.value == observed(c, result.first as int, tick as int)
+    ensures result.status == 2
+        ==> forall |j in 0..c.len()|
+            scores[j] <= budget ==> observed(c, j as int, tick as int) == result.value
+    ensures result.status == 3
+        ==> result.other < c.len()
+            && scores[result.other] <= budget
+            && result.value != observed(c, result.other as int, tick as int);
+
+example forecast(
+    [Node { law: 0, next: 0, emit: 7 }],
+    [Reading { tick: 2, lo: 7, hi: 8 }],
+    0,
+    5,
+    true,
+    [0] => [0],
+    [0] => [0],
+    [1] => [0],
+) admits Forecast { status: 2, first: 0, other: 0, value: 7 };
+example forecast([], [], 0, 5, true, [] => [], [] => [], [] => []) forbids Forecast {
+    status: 2,
+    first: 0,
+    other: 0,
+    value: 0,
+};
+example learn(
+    [Node { law: 0, next: 0, emit: 7 }],
+    [Reading { tick: 2, lo: 8, hi: 7 }],
+    0,
+    true,
+    [0] => [0],
+    [0] => [0],
+    [1] => [0],
+) admits Fit { status: 0, first: 0, other: 0, misses: 0 };

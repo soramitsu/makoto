@@ -22,12 +22,17 @@ impl Rows {
             let [Ty::Struct(error)] = e.payload(1) else {
                 return None;
             };
-            let name = p.ty(*error).name();
+            let TypeDef::Struct(err) = p.ty(*error) else {
+                return None;
+            };
+            let name = &err.name;
             if e.origin != Some(TypeOrigin::Instance)
                 || e.name.module != "prelude"
                 || e.variants != ["Ok", "Err"]
                 || name.module != "prelude"
                 || name.name != "AllocError"
+                || !err.fields.is_empty()
+                || e.payload(0).len() != 1
             {
                 return None;
             }
@@ -104,6 +109,15 @@ impl Rows {
             return Err("learned lengths allow at most four rows per node".into());
         }
         self.write_rows(rows, out)
+    }
+
+    pub fn flatten_sequence(self, value: &Value, out: &mut Vec<i64>) -> Result<(), String> {
+        let rows = self.unpack(value)?;
+        self.write_rows(rows, out)
+    }
+
+    pub(super) fn is_allocation_error(self, value: &Value) -> bool {
+        matches!((self.result,value),(Some(id),Value::Variant(actual,1,xs)) if id==*actual && xs.len()==1)
     }
 
     pub(super) fn unpack(self, value: &Value) -> Result<&[Value], String> {
@@ -196,6 +210,23 @@ mod tests {
 
     fn byte(x: i128) -> Value {
         Value::int(x, IntTy::U8)
+    }
+
+    #[test]
+    fn sequence_labels_can_cross_byte_boundaries() {
+        let rows = Rows {
+            width: 1,
+            array: false,
+            result: None,
+        };
+        let value = |n| Value::Vec(vec![byte(8); n], n as u64);
+        let mut out = vec![];
+        rows.flatten_sequence(&value(255), &mut out).unwrap();
+        assert_eq!(out, vec![8; 255]);
+        rows.flatten_sequence(&value(256), &mut out).unwrap();
+        assert_eq!(out.len(), 511);
+        assert!(rows.flatten_learned(&value(255), 1, &mut out).is_err());
+        rows.flatten_sequence(&value(0), &mut out).unwrap();
     }
 
     #[test]

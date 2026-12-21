@@ -1,0 +1,292 @@
+// Storage only. A byte holds the observations of one signal for eight
+// records. Index arithmetic refers to rows, never to label divisors.
+const BLOCKS: usize = (TRAIN_ROWS + 7) / 8;
+
+#[derive(Copy)]
+struct Trace {
+    column: usize,
+    pos: usize,
+    bytes: [u8; BLOCKS],
+}
+
+struct Bank {
+    used: usize,
+    traces: [Trace; SIGNALS],
+}
+
+fn mark(t: &mut Trace, block: usize, weight: u8) {
+    if block < BLOCKS { t.bytes[block] = t.bytes[block] +% weight; }
+}
+
+fn seen(t: &Trace, row: usize) -> bool {
+    let block = row / 8;
+    if block >= BLOCKS { return false; }
+    let shifts = [1u8, 2, 4, 8, 16, 32, 64, 128];
+    t.bytes[block] *% shifts[row % 8] >= 128
+}
+
+// Scan every scalar of every selected record. All positions are
+// eligible. An all-zero trace is implicit until the first set bit.
+fn collect(bank: &mut Bank, rows: &[usize; TRAIN_ROWS], n: usize, layout: u8) -> bool {
+    if n == 0 || n > TRAIN_ROWS { return false; }
+    let mut slots = [[0usize; 64]; FIELDS];
+    let weights = [128u8, 64, 32, 16, 8, 4, 2, 1];
+    for i in 0usize..n {
+        let index = rows[i];
+        if index >= TRAIN_ROWS { return false; }
+        let row = training_row(index, layout);
+        let weight = weights[i % 8];
+        for j in 0usize..FIELDS {
+            let mut value = row[j];
+            for pos in 0usize..64 {
+                if value == 0 { break; }
+                if value >= 0x8000000000000000u64 {
+                    let mut slot = slots[j][pos];
+                    if slot == 0 {
+                        let k = bank.used;
+                        if k >= SIGNALS { return false; }
+                        bank.traces[k].column = j;
+                        bank.traces[k].pos = pos;
+                        slot = k +% 1;
+                        bank.used = slot;
+                        slots[j][pos] = slot;
+                    }
+                    let k = slot -% 1;
+                    if k >= SIGNALS { return false; }
+                    mark(&mut bank.traces[k], i / 8, weight);
+                }
+                value = value +% value;
+            }
+        }
+    }
+    true
+}
+
+struct Pending {
+    n: usize,
+    index: [usize; TRAIN_ROWS],
+    answer: [bool; TRAIN_ROWS],
+    removed: [bool; TRAIN_ROWS],
+}
+
+fn append_rule(model: &mut Implications, t: &Trace, other: usize, offset: usize,
+               when: bool, answer: bool) -> bool {
+    let k = model.used;
+    if k >= RULES { return false; }
+    model.rules[k] = Rule { column: t.column, pos: t.pos, other: other,
+                           offset: offset, when: when, answer: answer };
+    model.used = k +% 1;
+    true
+}
+
+// Examine the same pending rows for every signal. Do not remove any
+// examples from consideration until all simultaneous rules are known.
+fn implications(model: &mut Implications, t: &Trace, p: &mut Pending) -> bool {
+    let n = p.n;
+    if n > TRAIN_ROWS { return false; }
+    let mut found = [false; 4];
+    let mut patterns = 0usize;
+    for i in 0usize..n {
+        let index = p.index[i];
+        if index >= TRAIN_ROWS { return false; }
+        let x = if seen(&t, index) { 2usize } else { 0usize };
+        let y = if p.answer[index] { 1usize } else { 0usize };
+        let k = x +% y;
+        if k >= 4 { return false; }
+        if !found[k] {
+            found[k] = true;
+            patterns = patterns +% 1;
+            if patterns == 4 { return true; }
+        }
+    }
+    let on_zero = found[0] != found[1];
+    let on_one = found[2] != found[3];
+    if on_zero {
+        let ok = append_rule(&mut model, &t, FIELDS, 0, false, found[1]);
+        if !ok { return false; }
+    }
+    if on_one {
+        let ok = append_rule(&mut model, &t, FIELDS, 0, true, found[3]);
+        if !ok { return false; }
+    }
+    if on_zero || on_one {
+        for i in 0usize..n {
+            let index = p.index[i];
+            if index >= TRAIN_ROWS { return false; }
+            let hit = if seen(&t, index) { on_one } else { on_zero };
+            if hit { p.removed[index] = true; }
+        }
+    }
+    true
+}
+
+// If no single observation implies a result, try relations between
+// pairs of columns of observations. Normalize both polarities against
+// the first row. A fingerprint is an index only, never evidence.
+fn bucket(t: &Trace, p: &Pending, compare: bool) -> usize {
+    let n = p.n;
+    if n == 0 || n > TRAIN_ROWS { return 0; }
+    let first = p.index[0];
+    if first >= TRAIN_ROWS { return 0; }
+    let origin = seen(&t, first) != (compare && p.answer[first]);
+    let mut key = 0usize;
+    for j in 0usize..n {
+        let i = p.index[j];
+        if i >= TRAIN_ROWS { return 0; }
+        let value = seen(&t, i) != (compare && p.answer[i]);
+        let token = if value == origin { 1usize } else { 2usize };
+        key = key *% 131 +% token;
+    }
+    key % BUCKETS
+}
+
+fn paired(model: &mut Implications, a: &Trace, b: &Trace, p: &Pending) -> bool {
+    let n = p.n;
+    if n > TRAIN_ROWS { return false; }
+    let mut invert = false;
+    for j in 0usize..n {
+        let i = p.index[j];
+        if i >= TRAIN_ROWS { return false; }
+        let different = seen(&a, i) != seen(&b, i);
+        let reversed = different != p.answer[i];
+        if j == 0 { invert = reversed; }
+        else if reversed != invert { return true; }
+    }
+    let left = append_rule(&mut model, &a, b.column, b.pos, false, invert);
+    let right = append_rule(&mut model, &a, b.column, b.pos, true, invert == false);
+    left && right
+}
+
+fn pairs(model: &mut Implications, bank: &Bank, p: &Pending) -> bool {
+    let m = bank.used;
+    if m > SIGNALS { return false; }
+    let mut first = [SIGNALS; BUCKETS];
+    let mut next = [SIGNALS; SIGNALS];
+    for k in 0usize..m {
+        let need = bucket(&bank.traces[k], &p, true);
+        if need >= BUCKETS { return false; }
+        let mut j = first[need];
+        for step in 0usize..k {
+            if j >= SIGNALS { break; }
+            let ok = paired(&mut model, &bank.traces[j], &bank.traces[k], &p);
+            if !ok { return false; }
+            j = next[j];
+        }
+        let key = bucket(&bank.traces[k], &p, false);
+        if key >= BUCKETS { return false; }
+        next[k] = first[key];
+        first[key] = k;
+    }
+    true
+}
+
+// Return 0 on success, 1 when no explanation applies and 2 when a
+// resource bound or bad input prevents the search.
+fn fit_chain(model: &mut Implications, bank: &Bank, p: &mut Pending, pos: usize) -> u8 {
+    let m = bank.used;
+    let start = model.stages;
+    if m > SIGNALS || pos >= 32 { return 2; }
+    for pass in 0usize..TRAIN_ROWS + 1 {
+        let n = p.n;
+        if n > TRAIN_ROWS { return 2; }
+        let mut zero = false;
+        let mut one = false;
+        for j in 0usize..n {
+            let i = p.index[j];
+            if i >= TRAIN_ROWS { return 2; }
+            if p.answer[i] { one = true; } else { zero = true; }
+        }
+        if zero == false || one == false {
+            let fallback = if zero { 0u8 } else if one { 1u8 } else { 2u8 };
+            model.chains[pos] = Chain { start: start, stop: model.stages, fallback: fallback };
+            return 0;
+        }
+        let stage = model.stages;
+        if stage >= LAYERS { return 2; }
+        let first = model.used;
+        for k in 0usize..m {
+            let ok = implications(&mut model, &bank.traces[k], &mut p);
+            if !ok { return 2; }
+        }
+        if first == model.used {
+            let ok = pairs(&mut model, &bank, &p);
+            if !ok { return 2; }
+            if first == model.used { return 1; }
+            p.n = 0;
+        } else {
+            let mut kept = 0usize;
+            for j in 0usize..n {
+                let i = p.index[j];
+                if i >= TRAIN_ROWS || kept >= TRAIN_ROWS { return 2; }
+                if !p.removed[i] {
+                    p.index[kept] = i;
+                    kept = kept +% 1;
+                }
+            }
+            if kept >= n { return 1; }
+            p.n = kept;
+        }
+        model.layers[stage] = Layer { first: first, end: model.used };
+        model.stages = stage +% 1;
+    }
+    2
+}
+
+struct Report {
+    status: u8,
+    signals: usize,
+    resolved: usize,
+}
+
+// Row indices allow a finite subset without changing the data source.
+// Only the indexed objects and labels are read.
+fn fit_rows(model: &mut Implications, labels: &[u32; TRAIN_ROWS], rows: &[usize; TRAIN_ROWS],
+            count: usize, layout: u8) -> Report {
+    model.ready = false;
+    model.stages = 0;
+    model.used = 0;
+    let mut report = Report { status: 2, signals: 0, resolved: 0 };
+    if count == 0 || count > TRAIN_ROWS { return report; }
+    let empty = Trace { column: 0, pos: 0, bytes: [0; BLOCKS] };
+    let mut bank = Bank { used: 0, traces: [empty; SIGNALS] };
+    let ok = collect(&mut bank, &rows, count, layout);
+    if !ok { return report; }
+    report.signals = bank.used;
+    let mut words = [0u32; TRAIN_ROWS];
+    for i in 0usize..count {
+        let row = rows[i];
+        if row >= TRAIN_ROWS { return report; }
+        words[i] = labels[row];
+    }
+    for pos in 0usize..32 {
+        let mut p = Pending { n: count, index: [0; TRAIN_ROWS],
+            answer: [false; TRAIN_ROWS], removed: [false; TRAIN_ROWS] };
+        for i in 0usize..count {
+            p.index[i] = i;
+            p.answer[i] = words[i] >= 0x80000000u32;
+            words[i] = words[i] +% words[i];
+        }
+        let status = fit_chain(&mut model, &bank, &mut p, pos);
+        if status != 0 {
+            report.status = status;
+            return report;
+        }
+        report.resolved = pos +% 1;
+    }
+    report.status = 0;
+    model.ready = true;
+    report
+}
+
+fn fit_report(model: &mut Implications, labels: &[u32; TRAIN_ROWS],
+              count: usize, layout: u8) -> Report {
+    let mut rows = [0usize; TRAIN_ROWS];
+    for i in 0usize..TRAIN_ROWS { rows[i] = i; }
+    fit_rows(&mut model, &labels, &rows, count, layout)
+}
+
+fn fit(model: &mut Implications, labels: &[u32; TRAIN_ROWS],
+       count: usize, layout: u8) -> bool {
+    let report = fit_report(&mut model, &labels, count, layout);
+    report.status == 0
+}

@@ -1,0 +1,484 @@
+// Always halve a nonnegative quantity, including when an inferred root is negative.
+fn half(x: i128) -> i128
+    requires 0 <= x && x <= 68719476736
+    ensures result * 2 <= x && x <= 2 * result + 1
+{
+    let z = x / 2;
+    if x % 2 == 0 {
+        proof {
+            assert x == 2 * z;
+        }
+    } else {
+        proof {
+            assert x == 2 * z + 1;
+        }
+    }
+    z
+}
+
+// Three i64 terms give a nonnegative root below 2^33 when a fit exists.
+// Compare adaptive bracketing with fixed-width bisection.
+fn find(q: i128, fast: bool) -> i128
+    requires q < 73786976294838206464
+    ensures bracket(q as int, result as int) && result < 8589934592
+{
+    if q <= 0 {
+        return 0;
+    }
+    let mut lo = 0i128;
+    let mut hi = if !fast {
+        8589934592i128
+    } else if q < 256 {
+        16i128
+    } else if q < 65536 {
+        256i128
+    } else if q < 16777216 {
+        4096i128
+    } else if q < 4294967296 {
+        65536i128
+    } else {
+        8589934592i128
+    };
+    while hi - lo > 1
+        invariant 0 <= lo && lo < hi && hi <= 8589934592
+        invariant lo * lo <= q && q < hi * hi
+        decreases hi - lo
+    {
+        let t = half(lo + hi);
+        proof {
+            assert lo < t && t < hi;
+            square(t as int, 8589934592);
+        }
+        let z = t * t;
+        if fast && z == q {
+            proof {
+                strict(t as int, (t as int) + 1);
+            }
+            return t;
+        }
+        if z <= q {
+            lo = t;
+        } else {
+            hi = t;
+        }
+    }
+    proof {
+        close(q as int, lo as int, hi as int);
+    }
+    lo
+}
+
+fn subtract(x: i128, y: i128) -> Option<i128>
+    ensures match result {
+        Some(z) => z == x - y,
+        None => x - y < i128::MIN || x - y > i128::MAX,
+    }
+{
+    if y > 0 && x < i128::MIN + y {
+        return None;
+    }
+    if y < 0 && x > i128::MAX + y {
+        return None;
+    }
+    Some(x - y)
+}
+
+fn next(k: i64, a: i128, b: i128) -> Option<i128>
+    ensures match result {
+        Some(z) => z == b * b + k - a,
+        None => true,
+    }
+{
+    if b < -13043817825332782212 || b > 13043817825332782212 {
+        return None;
+    }
+    proof {
+        square(b as int, 13043817825332782212);
+    }
+    let s = b * b;
+    let bias = k as i128;
+    if bias > 0 && s > i128::MAX - bias {
+        return None;
+    }
+    subtract(s + bias, a)
+}
+
+spec fn at(k: int, origin: State, x: State, t: int) -> bool {
+    x.a == sample(k, origin.a as int, origin.b as int, t)
+        && x.b == sample(k, origin.a as int, origin.b as int, t + 1)
+}
+fn walk(k: i64, origin: State, start: State, from: usize, to: usize) -> Option<State>
+    requires from <= to && at(k as int, origin, start, from as int)
+    ensures match result {
+        Some(x) => at(k as int, origin, x, to as int),
+        None => true,
+    }
+{
+    let mut a = start.a;
+    let mut b = start.b;
+    let mut i = from;
+    while i < to
+        invariant i <= to
+        invariant a == sample(k as int, origin.a as int, origin.b as int, i as int)
+        invariant b == sample(k as int, origin.a as int, origin.b as int, i + 1)
+        decreases to - i
+    {
+        let v = match next(k, a, b) {
+            Some(z) => z,
+            None => {
+                return None;
+            },
+        };
+        proof {
+            assert sample(k as int, origin.a as int, origin.b as int, i + 2) == b * b + k - a;
+        }
+        a = b;
+        b = v;
+        i = i + 1;
+    }
+    Some(State { a: a, b: b })
+}
+
+fn origin(h: Gap, y: i128, t: usize) -> State
+    ensures result.a == (if t <= h.tick { y as int } else { h.first as int })
+    ensures result.b == (if t <= h.tick { h.first as int } else { y as int })
+{
+    if t <= h.tick {
+        State { a: y, b: h.first as i128 }
+    } else {
+        State { a: h.first as i128, b: y }
+    }
+}
+fn distance(h: Gap, t: usize) -> usize
+    ensures result == (if t <= h.tick { h.tick - t } else { t - h.tick - 1 })
+{
+    if t <= h.tick { h.tick - t } else { t - h.tick - 1 }
+}
+
+pub fn project(k: i64, h: Gap, y: i128, t: usize) -> Option<i128> {
+    if y < -8589934592 || y > 8589934592 {
+        return None;
+    }
+    proof {
+        square(y as int, 8589934592);
+    }
+    if y * y != (h.first as i128) + (h.last as i128) - (k as i128) {
+        return None;
+    }
+    let z = origin(h, y, t);
+    let d = distance(h, t);
+    let s = match walk(k, z, z, 0, d) {
+        Some(x) => x,
+        None => {
+            return None;
+        },
+    };
+    if t <= h.tick {} else {}
+    Some(s.b)
+}
+
+fn test(k: i64, h: Gap, y: i128, obs: &[Reading], budget: usize, fast: bool) -> Option<bool>
+    ensures match result {
+        Some(pass) => pass == (errors(k as int, h, y as int, obs, obs.len()) <= budget),
+        None => true,
+    }
+{
+    let mut i = 0usize;
+    let mut bad = 0usize;
+    let mut prior = State { a: 0, b: 0 };
+    let mut saved = prior;
+    let mut steps = 0usize;
+    while i < obs.len()
+        invariant i <= obs.len() && bad <= i && bad <= budget
+        invariant bad == errors(k as int, h, y as int, obs, i as int)
+        invariant at(k as int, prior, saved, steps as int)
+        decreases obs.len() - i
+    {
+        let q = obs[i];
+        let z = origin(h, y, q.tick);
+        let d = distance(h, q.tick);
+        let mut start = z;
+        let mut from = 0usize;
+        if fast && prior.a == z.a && prior.b == z.b && steps <= d {
+            start = saved;
+            from = steps;
+        }
+        proof {
+            assert at(k as int, z, start, from as int);
+        }
+        let v = match walk(k, z, start, from, d) {
+            Some(x) => x,
+            None => {
+                return None;
+            },
+        };
+        proof {
+            if q.tick <= h.tick {} else {}
+            assert v.b == observed(k as int, h, y as int, q.tick as int);
+        }
+        if v.b < q.lo || v.b > q.hi {
+            bad = bad + 1;
+        }
+        proof {
+            assert errors(k as int, h, y as int, obs, i + 1)
+                == errors(k as int, h, y as int, obs, i as int) + penalty(k as int, h, y as int, q);
+            assert bad == errors(k as int, h, y as int, obs, i + 1);
+        }
+        if bad > budget {
+            proof {
+                more(k as int, h, y as int, obs@, obs.len(), i + 1);
+            }
+            return Some(false);
+        }
+        prior = z;
+        steps = d;
+        saved = v;
+        i = i + 1;
+    }
+    Some(true)
+}
+
+fn fit(k: i64, h: Gap, obs: &[Reading], budget: usize, fast: bool) -> Option<Pair>
+    ensures match result {
+        Some(p) => exact(k as int, h, obs, budget as int, p),
+        None => true,
+    }
+{
+    let q = (h.first as i128) + (h.last as i128) - (k as i128);
+    let g = find(q, fast);
+    proof {
+        square(g as int, 8589934592);
+        symmetric(g as int);
+        assert bracket(q as int, g as int);
+        assert bridgeable(k as int, h, g as int) == (g * g == q);
+        assert bridgeable(k as int, h, -g) == (g * g == q);
+    }
+    if g * g != q {
+        return Some(Pair { root: g, plus: false, minus: false });
+    }
+    let a = match test(k, h, g, &obs, budget, fast) {
+        Some(z) => z,
+        None => {
+            return None;
+        },
+    };
+    if g == 0 {
+        return Some(Pair { root: g, plus: a, minus: false });
+    }
+    let v = 0i128 - g;
+    let b = match test(k, h, v, &obs, budget, fast) {
+        Some(z) => z,
+        None => {
+            return None;
+        },
+    };
+    Some(Pair { root: g, plus: a, minus: b })
+}
+
+pub fn learn(
+    bank: &[i64],
+    h: Gap,
+    obs: &[Reading],
+    budget: usize,
+    fast: bool,
+    out: &mut [Pair],
+) -> bool {
+    if bank.len() == 0 || out.len() != bank.len() {
+        return false;
+    }
+    let mut j = 0usize;
+    while j < obs.len()
+        invariant j <= obs.len()
+        invariant forall |i in 0..j| obs[i].lo <= obs[i].hi
+        decreases obs.len() - j
+    {
+        if obs[j].lo > obs[j].hi {
+            return false;
+        }
+        assert forall |i in 0..j + 1| obs[i].lo <= obs[i].hi by {
+            if i < j {
+                assert obs[i].lo <= obs[i].hi;
+            } else {
+                assert i == j;
+            }
+        };
+        j = j + 1;
+    }
+    let mut n = 0usize;
+    while n < bank.len()
+        invariant n <= bank.len() && bank.len() == out.len()
+        invariant forall |i in 0..n| exact(bank[i] as int, h, obs, budget as int, out[i])
+        decreases bank.len() - n
+    {
+        let s = match fit(bank[n], h, &obs, budget, fast) {
+            Some(z) => z,
+            None => {
+                return false;
+            },
+        };
+        proof {
+            store_pair(bank@, h, obs@, budget as int, out@, n as int, s);
+        }
+        out[n] = s;
+        n = n + 1;
+    }
+    true
+}
+pub fn identify(p: &[Pair]) -> Pick {
+    let mut i = 0usize;
+    let mut total = 0u128;
+    let mut ix = 0usize;
+    let mut negative = false;
+    while i < p.len()
+        invariant i <= p.len() && total <= 2 * i
+        invariant total == count(p, i as int)
+        invariant total > 0 ==> ix < i && (if negative { p[ix].minus } else { p[ix].plus })
+        invariant total == 1 ==> weight(p[ix]) == 1
+        decreases p.len() - i
+    {
+        proof {
+            assert count(p, i + 1) == count(p, i as int) + weight(p[i]);
+        }
+        if p[i].plus {
+            ix = i;
+            negative = false;
+            total = total + 1;
+        }
+        if p[i].minus {
+            ix = i;
+            negative = true;
+            total = total + 1;
+        }
+        i = i + 1;
+    }
+    Pick { count: total, index: ix, negative: negative }
+}
+
+// Trusted samples at ticks 2 and 4, and only isolated extra samples.
+// Tick 8 is corrupt. Tick 5 is held out for prediction.
+fn sparse(fast: bool) -> bool {
+    let bank = [-7i64, 0, 4, 9];
+    let h = Gap { tick: 2, first: 2, last: 7 };
+    let obs = [Reading { tick: 6, lo: 2108, hi: 2110 }, Reading { tick: 8, lo: 0, hi: 1 }];
+    let mut p = [Pair { root: 0, plus: false, minus: false }; 4];
+    let ok = learn(&bank, h, &obs, 1, fast, &mut p);
+    if !ok {
+        return false;
+    }
+    let m = identify(&p);
+    if m.count != 1 || m.index != 1 || m.negative || p[1].root != 3 {
+        return false;
+    }
+    let k = bank[m.index];
+    let y = p[m.index].root;
+    let x = match project(k, h, y, 0) {
+        Some(v) => v,
+        None => {
+            return false;
+        },
+    };
+    let z = match project(k, h, y, 1) {
+        Some(v) => v,
+        None => {
+            return false;
+        },
+    };
+    let future = match project(k, h, y, 5) {
+        Some(v) => v,
+        None => {
+            return false;
+        },
+    };
+    let strict = learn(&bank, h, &obs, 0, fast, &mut p);
+    strict && identify(&p).count == 0 && x == -1 && z == 1 && future == 46
+}
+example sparse(true) admits true;
+example sparse(false) admits true;
+
+fn negative_sign() -> bool {
+    let bank = [0i64];
+    let h = Gap { tick: 2, first: 2, last: 7 };
+    let mut p = [Pair { root: 0, plus: false, minus: false }; 1];
+    let obs = [Reading { tick: 6, lo: 2697, hi: 2697 }, Reading { tick: 0, lo: 47, hi: 47 }];
+    let ok = learn(&bank, h, &obs, 0, true, &mut p);
+    let m = identify(&p);
+    if !ok || m.count != 1 || !m.negative || p[0].root != 3 {
+        return false;
+    }
+    match project(0, h, -3, 1) {
+        Some(v) => v == 7,
+        None => false,
+    }
+}
+example negative_sign() admits true;
+
+fn alternatives() -> bool {
+    let h = Gap { tick: 10, first: 2, last: 2 };
+    let bank = [0i64, 2, 4, 5, 0];
+    let mut p = [Pair { root: 7, plus: false, minus: false }; 5];
+    let empty = [Reading { tick: 0, lo: 0, hi: 0 }];
+    let ok = learn(&bank, h, &empty[0..0], 0, true, &mut p);
+    ok
+        && identify(&p).count == 5
+        && p[0].root == 2
+        && p[0].plus
+        && p[0].minus
+        && !p[1].plus
+        && !p[1].minus
+        && p[2].root == 0
+        && p[2].plus
+        && !p[2].minus
+        && !p[3].plus
+        && !p[3].minus
+        && p[4].plus
+        && p[4].minus
+}
+example alternatives() admits true;
+
+fn limits() -> bool {
+    let bank = [-2i64];
+    let h = Gap { tick: 0, first: i64::MAX, last: i64::MAX };
+    let mut p = [Pair { root: 0, plus: false, minus: false }; 1];
+    let empty = [Reading { tick: 0, lo: 0, hi: 0 }];
+    let ok = learn(&bank, h, &empty[0..0], 0, true, &mut p);
+    if !ok || p[0].root != 4294967296 || identify(&p).count != 2 {
+        return false;
+    }
+    let damaged = [Reading { tick: 5, lo: 0, hi: 0 }];
+    let bad = learn(&bank, h, &damaged, 1, true, &mut p);
+    if bad {
+        return false;
+    }
+    let wrong = [Reading { tick: 2, lo: 2, hi: 1 }];
+    let malformed = learn(&bank, h, &wrong, 0, true, &mut p);
+    let mut short = [Pair { root: 0, plus: false, minus: false }; 2];
+    let size = learn(&bank, h, &empty[0..0], 0, true, &mut short);
+    !malformed && !size
+}
+example limits() admits true;
+
+fn extreme() -> bool {
+    let h = Gap { tick: 0, first: 0, last: 1 };
+    let too_big = match project(0, h, i128::MIN, 1) {
+        Some(v) => false,
+        None => true,
+    };
+    let wrong = match project(0, h, 0, 0) {
+        Some(v) => false,
+        None => true,
+    };
+    let add = match next(i64::MAX, 0, 13043817825332782212) {
+        Some(v) => false,
+        None => true,
+    };
+    let sub = match subtract(i128::MAX, -1) {
+        Some(v) => false,
+        None => true,
+    };
+    let low = match subtract(i128::MIN, 1) {
+        Some(v) => false,
+        None => true,
+    };
+    too_big && wrong && add && sub && low
+}
+example extreme() admits true;

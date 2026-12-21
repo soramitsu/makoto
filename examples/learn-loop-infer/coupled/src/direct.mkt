@@ -1,0 +1,65 @@
+// The examples share an affine first state and cubic coefficient.
+// The smaller coefficients allow i64 throughout, including division.
+fn small(n: u16, square: i16, linear: i16) -> [i128; 2]
+    ensures result[0] == 2 - 3 * n
+    ensures result[1] == coupled::trunc6(((20 * n + square) * n + linear) * n - 30)
+{
+    let i = n as i64;
+    let x = 2 - 3 * i;
+    let value = ((20 * i + (square as i64)) * i + (linear as i64)) * i - 30;
+    let y = divide(value);
+    [x as i128, y as i128]
+}
+
+fn divide(num: i64) -> i64
+    ensures result == coupled::trunc6(num as int)
+{
+    if num >= 0 { return num / 6; }
+    num / 6
+}
+
+pub fn original(n: u16) -> [i128; 2] {
+    small(n, -54, 76)
+}
+
+pub fn shifted(n: u16) -> [i128; 2] {
+    small(n, 27, 31)
+}
+
+pub fn wide_original(n: u16) -> [i128; 2] {
+    let p = coupled::Rule { start: 2, stride: -3, cubic: 20, square: -54, linear: 76, constant: -30 };
+    coupled::evaluate(p, n)
+}
+
+pub fn wide_shifted(n: u16) -> [i128; 2] {
+    let p = coupled::Rule { start: 2, stride: -3, cubic: 20, square: 27, linear: 31, constant: -30 };
+    coupled::evaluate(p, n)
+}
+
+// Compare both components for both timings and both widths.
+pub fn equivalent(n: u16) -> bool {
+    let a = before::original(n);
+    let b = after::shifted(n);
+    let u = original(n);
+    let v = shifted(n);
+    let w = wide_original(n);
+    let z = wide_shifted(n);
+    proof {
+        coupled::exact(a[1] as int);
+        coupled::exact(b[1] as int);
+        assert u[1] == coupled::trunc6(6 * a[1]);
+        assert v[1] == coupled::trunc6(6 * b[1]);
+        assert a[1] == u[1] && b[1] == v[1];
+    }
+    a[0] == u[0] && a[1] == u[1] && a[0] == w[0] && a[1] == w[1]
+        && b[0] == v[0] && b[1] == v[1] && b[0] == z[0] && b[1] == z[1]
+}
+
+#[test]
+fn both_read_positions() {
+    let a = equivalent(0);
+    let b = equivalent(1);
+    let c = equivalent(37);
+    let d = equivalent(256);
+    assert a && b && c && d;
+}

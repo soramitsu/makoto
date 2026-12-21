@@ -1,0 +1,61 @@
+fn plus(a: u8, b: u8) -> u8
+    ensures result == add(a as int, b as int)
+{
+    let n = (a as u16) + (b as u16);
+    if n > 255 { 255u8 } else { n as u8 }
+}
+
+// Reference recursion touches both child slots, even at saturation.
+pub fn full(nodes: &[Node], root: usize, depth: u64) -> [u8; 2] {
+    if depth == 0 || root >= nodes.len() { return [0u8, 0u8]; }
+    let n = nodes[root];
+    let l = full(&nodes, n.left, depth - 1);
+    let r = full(&nodes, n.right, depth - 1);
+    [plus(plus(n.supply, l[0]), r[0]), plus(plus(n.demand, l[1]), r[1])]
+}
+
+// A saturated channel cannot decrease. Wait until both have closed
+// before skipping an unknown subtree. Invalid links cost no stack frame.
+pub fn fast(nodes: &[Node], root: usize, depth: u64) -> [u8; 2] {
+    if depth == 0 || root >= nodes.len() { return [0u8, 0u8]; }
+    let n = nodes[root];
+    if n.supply == 255 && n.demand == 255 {
+        return [n.supply, n.demand];
+    }
+    let left = if n.left >= nodes.len() {
+        proof { empty(nodes@, n.left as int, depth - 1); }
+        [0u8, 0u8]
+    } else { fast(&nodes, n.left, depth - 1) };
+    let a = plus(n.supply, left[0]);
+    let b = plus(n.demand, left[1]);
+    if a == 255 && b == 255 { return [a, b]; }
+    let right = if n.right >= nodes.len() {
+        proof { empty(nodes@, n.right as int, depth - 1); }
+        [0u8, 0u8]
+    } else { fast(&nodes, n.right, depth - 1) };
+    [plus(a, right[0]), plus(b, right[1])]
+}
+
+pub fn equivalent(nodes: &[Node], root: usize, depth: u64) -> bool {
+    let x = full(&nodes, root, depth);
+    let y = fast(&nodes, root, depth);
+    x[0] == y[0] && x[1] == y[1]
+}
+
+#[test]
+fn beyond_four_levels() {
+    // Only the last node contributes. A depth-four proof would miss it.
+    let mut tree = [Node { supply: 0, demand: 0, left: 64, right: 64 }; 64];
+    let mut i = 0usize;
+    while i < 63
+        invariant i <= 63
+        decreases 63 - i
+    {
+        tree[i] = Node { supply: 0, demand: 0, left: 64, right: i + 1 };
+        i = i + 1;
+    }
+    tree[63] = Node { supply: 47, demand: 28, left: 64, right: 64 };
+    let short = equivalent(&tree, 0, 63);
+    let all = equivalent(&tree, 0, u64::MAX);
+    assert short && all;
+}

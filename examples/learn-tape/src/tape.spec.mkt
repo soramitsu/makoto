@@ -1,0 +1,422 @@
+// 0 stays put, 1 goes left and 2 goes right. A target of usize::MAX
+// is the halting state. Its incoming transition still writes and emits.
+#[derive(Copy)]
+pub struct Rule {
+    pub next: usize,
+    pub write: u8,
+    pub direction: u8,
+    pub emit: u8,
+}
+#[derive(Copy)]
+pub struct Sample {
+    pub state: usize,
+    pub read: u8,
+    pub rule: Rule,
+}
+
+pub spec fn advance(pos: int, dir: int) -> int {
+    if dir == 1 { pos - 1 } else if dir == 2 { pos + 1 } else { pos }
+}
+
+pub spec fn head(h: Seq<int>, origin: int, n: int) -> int
+    decreases n
+{
+    if n < 4 {
+        origin
+    } else if n > h.len() {
+        origin
+    } else {
+        advance(head(h, origin, n - 4), h[n - 3])
+    }
+}
+
+pub spec fn blank(x: Seq<u8>, i: int) -> int {
+    if i < 0 || i >= x.len() { 0 } else { x[i] as int }
+}
+
+pub spec fn cell(x: Seq<u8>, origin: int, h: Seq<int>, n: int, i: int) -> int
+    decreases n
+{
+    if n < 4 {
+        blank(x, i)
+    } else if n > h.len() {
+        blank(x, i)
+    } else if head(h, origin, n - 4) == i {
+        h[n - 2]
+    } else {
+        cell(x, origin, h, n - 4, i)
+    }
+}
+
+pub spec fn state(h: Seq<int>, start: int) -> int {
+    if h.len() < 4 { start } else { h[h.len() - 4] }
+}
+pub spec fn output(h: Seq<int>) -> int {
+    if h.len() == 0 { 0 } else { h[h.len() - 1] }
+}
+
+// The tape is indexed by mathematical integers, with zeros outside
+// the finite input. A history records exactly the committed actions.
+pub spec fn history(m: Seq<Rule>, k: int, x: Seq<u8>, start: int, origin: int, n: int) -> Seq<int>
+    decreases n
+{
+    if n <= 0 {
+        Seq::empty()
+    } else {
+        tick(m, k, x, start, origin, history(m, k, x, start, origin, n - 1))
+    }
+}
+
+pub fn verifies(t: &[Rule], m: &[Rule], k: usize) -> bool
+    ensures result ==> t.len() == m.len() && shape(m.len(), k as int)
+    ensures result ==> forall |i in 0..m.len()| legal(m, i, k as int)
+    ensures result ==> forall |i in 0..t.len()| legal(t, i, k as int)
+    ensures result ==> forall |i in 0..t.len()| aligned(t, m, i);
+
+example verifies([], [], 1) admits false;
+example verifies([], [], 0) forbids true;
+pub spec fn same(a: Rule, b: Rule) -> bool {
+    a.next == b.next && a.write == b.write && a.direction == b.direction && a.emit == b.emit
+}
+pub spec fn append(h: Seq<int>, r: Rule) -> Seq<int> {
+    h.push(r.next as int).push(r.direction as int).push(r.write as int).push(r.emit as int)
+}
+pub spec fn aligned(t: Seq<Rule>, m: Seq<Rule>, i: int) -> bool {
+    if i < 0 || i >= t.len() || i >= m.len() { false } else { same(t[i], m[i]) }
+}
+pub spec fn slot(k: int, x: Seq<u8>, start: int, origin: int, h: Seq<int>) -> int {
+    let q = state(h, start);
+    let a = cell(x, origin, h, h.len(), head(h, origin, h.len()));
+    if q == usize::MAX || a < 0 || a >= k { -1 } else { q * k + a }
+}
+pub spec fn tick(
+    m: Seq<Rule>,
+    k: int,
+    x: Seq<u8>,
+    start: int,
+    origin: int,
+    h: Seq<int>,
+) -> Seq<int> {
+    let i = slot(k, x, start, origin, h);
+    if i < 0 || i >= m.len() { h } else { append(h, m[i]) }
+}
+
+#[derive(Copy)]
+pub struct Cursor {
+    pub control: usize,
+    pub pos: usize,
+    pub last: u8,
+    pub steps: usize,
+}
+
+pub spec fn tracks(h: Seq<int>, start: int, origin: int, z: Cursor) -> bool {
+    h.len() == (z.steps as int) * 4
+        && state(h, start) == z.control
+        && output(h) == z.last
+        && head(h, origin, h.len()) == z.pos
+}
+
+pub spec fn live(x: Seq<u8>, origin: int, h: Seq<int>, work: Seq<u8>, i: int) -> bool {
+    if i < 0 || i >= work.len() { false } else { work[i] == cell(x, origin, h, h.len(), i) }
+}
+
+// 0 step limit, 1 halt, 2 left edge, 3 right edge, 4 invalid input.
+#[derive(Copy)]
+pub struct Report {
+    pub cursor: Cursor,
+    pub code: u8,
+}
+
+pub spec fn blocked(m: Seq<Rule>, k: int, work: Seq<u8>, z: Cursor, code: int) -> bool {
+    if z.pos >= work.len() || z.control == usize::MAX {
+        false
+    } else {
+        let i = (z.control as int) * k + (work[z.pos] as int);
+        if i < 0 || i >= m.len() || work[z.pos] >= k {
+            false
+        } else {
+            if code == 2 {
+                z.pos == 0 && m[i].direction == 1
+            } else {
+                code == 3 && z.pos + 1 == work.len() && m[i].direction == 2
+            }
+        }
+    }
+}
+
+pub spec fn published(
+    m: Seq<Rule>,
+    k: int,
+    x: Seq<u8>,
+    start: int,
+    origin: int,
+    out: Seq<u8>,
+    i: int,
+) -> bool {
+    if i < 0 || i >= out.len() {
+        true
+    } else {
+        out[i] == output(history(m, k, x, start, origin, i + 1))
+    }
+}
+
+pub fn run(
+    m: &[Rule],
+    k: usize,
+    start: usize,
+    origin: usize,
+    work: &mut [u8],
+    limit: usize,
+    out: &mut [u8],
+) -> Report
+    ensures result.code <= 4 && result.cursor.steps <= limit
+    ensures result.code == 0 ==> result.cursor.steps == limit
+    ensures result.code == 1 ==> result.cursor.control == usize::MAX
+    ensures result.code == 2 || result.code == 3
+        ==> blocked(m, k as int, work, result.cursor, result.code as int)
+    ensures tracks(
+        history(m, k as int, old(work), start as int, origin as int, result.cursor.steps as int),
+        start as int,
+        origin as int,
+        result.cursor,
+    )
+    ensures inside(
+        history(m, k as int, old(work), start as int, origin as int, result.cursor.steps as int),
+        origin as int,
+        work.len(),
+    )
+    ensures forall |j in 0..work.len()|
+        live(
+            old(work),
+            origin as int,
+            history(
+                m,
+                k as int,
+                old(work),
+                start as int,
+                origin as int,
+                result.cursor.steps as int,
+            ),
+            work,
+            j,
+        )
+    ensures forall |j in 0..result.cursor.steps|
+        published(m, k as int, old(work), start as int, origin as int, out, j);
+
+example run([], 1, 0, 0, [] => [], 1, [] => []) admits Report {
+    cursor: Cursor { control: 0, pos: 0, last: 0, steps: 0 },
+    code: 4,
+};
+example run([], 1, 0, 0, [] => [], 1, [] => []) forbids Report {
+    cursor: Cursor { control: 0, pos: 0, last: 0, steps: 0 },
+    code: 0,
+};
+
+pub spec fn shape(rows: int, k: int) -> bool {
+    rows > 0 && 1 <= k && k <= 256 && rows % k == 0
+}
+
+pub spec fn allowed(r: Rule, k: int, rows: int) -> bool {
+    k > 0 && r.write < k && r.direction <= 2 && (r.next == usize::MAX || r.next < rows / k)
+}
+
+pub spec fn legal(m: Seq<Rule>, i: int, k: int) -> bool {
+    if i < 0 || i >= m.len() { false } else { allowed(m[i], k, m.len()) }
+}
+
+pub spec fn observed(log: Seq<Sample>, k: int, m: Seq<Rule>, i: int) -> bool {
+    if i < 0 || i >= log.len() {
+        false
+    } else {
+        let s = log[i];
+        let j = (s.state as int) * k + (s.read as int);
+        if j < 0 || j >= m.len() { false } else { s.read < k && same(s.rule, m[j]) }
+    }
+}
+
+pub spec fn supported(log: Seq<Sample>, k: int, m: Seq<Rule>, w: Seq<usize>, j: int) -> bool {
+    if j < 0 || j >= m.len() || j >= w.len() {
+        false
+    } else if w[j] >= log.len() {
+        false
+    } else {
+        let s = log[w[j]];
+        s.read < k && (s.state as int) * k + (s.read as int) == j && same(s.rule, m[j])
+    }
+}
+
+/// Learn one complete deterministic program. On rejection discard both buffers.
+pub fn learn(log: &[Sample], k: usize, m: &mut [Rule], w: &mut [usize]) -> bool
+    ensures result ==> shape(m.len(), k as int) && w.len() == m.len()
+    ensures result ==> forall |j in 0..m.len()| legal(m, j, k as int)
+    ensures result ==> forall |j in 0..m.len()| supported(log, k as int, m, w, j)
+    ensures result ==> forall |i in 0..log.len()| observed(log, k as int, m, i);
+
+example learn([], 1, [] => [], [] => []) admits false;
+example learn([], 2, [] => [], [] => []) forbids true;
+
+pub spec fn confined(h: Seq<int>, origin: int, n: int, length: int) -> bool
+    decreases n
+{
+    if n < 4 {
+        true
+    } else if n > h.len() {
+        false
+    } else {
+        let i = head(h, origin, n - 4);
+        0 <= i && i < length && confined(h, origin, n - 4, length)
+    }
+}
+
+pub spec fn inside(h: Seq<int>, origin: int, length: int) -> bool {
+    confined(h, origin, h.len(), length)
+}
+
+pub spec fn location(h: Seq<int>, origin: int) -> int {
+    head(h, origin, h.len())
+}
+
+/// Recheck the teacher before execution. Code 5 rejects a certificate.
+pub fn certified(
+    t: &[Rule],
+    m: &[Rule],
+    k: usize,
+    start: usize,
+    origin: usize,
+    work: &mut [u8],
+    limit: usize,
+    out: &mut [u8],
+) -> Report
+    ensures result.code <= 5 && result.cursor.steps <= limit
+    ensures result.code == 5 ==> result.cursor.steps == 0
+    ensures result.code == 0 ==> result.cursor.steps == limit
+    ensures result.code == 1 ==> result.cursor.control == usize::MAX
+    ensures result.code != 5 ==> forall |i in 0..m.len()| aligned(t, m, i)
+    ensures result.code != 5
+        ==> tracks(
+            history(
+                t,
+                k as int,
+                old(work),
+                start as int,
+                origin as int,
+                result.cursor.steps as int,
+            ),
+            start as int,
+            origin as int,
+            result.cursor,
+        )
+    ensures result.code != 5
+        ==> inside(
+            history(
+                t,
+                k as int,
+                old(work),
+                start as int,
+                origin as int,
+                result.cursor.steps as int,
+            ),
+            origin as int,
+            work.len(),
+        )
+    ensures result.code != 5
+        ==> forall |j in 0..work.len()|
+            live(
+                old(work),
+                origin as int,
+                history(
+                    t,
+                    k as int,
+                    old(work),
+                    start as int,
+                    origin as int,
+                    result.cursor.steps as int,
+                ),
+                work,
+                j,
+            )
+    ensures result.code != 5
+        ==> forall |j in 0..result.cursor.steps|
+            published(t, k as int, old(work), start as int, origin as int, out, j)
+    ensures result.code == 2
+        ==> location(
+            history(t, k as int, old(work), start as int, origin as int, result.cursor.steps + 1),
+            origin as int,
+        )
+            == -1
+    ensures result.code == 3
+        ==> location(
+            history(t, k as int, old(work), start as int, origin as int, result.cursor.steps + 1),
+            origin as int,
+        )
+            == work.len();
+
+example certified([], [], 1, 0, 0, [] => [], 0, [] => []) admits Report {
+    cursor: Cursor { control: 0, pos: 0, last: 0, steps: 0 },
+    code: 5,
+};
+example certified([], [], 1, 0, 0, [] => [], 1, [] => []) forbids Report {
+    cursor: Cursor { control: 0, pos: 0, last: 0, steps: 0 },
+    code: 0,
+};
+
+example verifies(
+    [Rule { next: 0, write: 0, direction: 0, emit: 1 }],
+    [Rule { next: 0, write: 0, direction: 0, emit: 1 }],
+    1,
+) admits true;
+example verifies(
+    [Rule { next: 0, write: 0, direction: 0, emit: 1 }],
+    [Rule { next: 0, write: 0, direction: 0, emit: 2 }],
+    1,
+) forbids true;
+example verifies(
+    [Rule { next: usize::MAX, write: 0, direction: 2, emit: 0 }],
+    [Rule { next: 0, write: 0, direction: 2, emit: 0 }],
+    1,
+) forbids true;
+example verifies(
+    [Rule { next: 0, write: 0, direction: 1, emit: 0 }],
+    [Rule { next: 0, write: 0, direction: 2, emit: 0 }],
+    1,
+) forbids true;
+example verifies(
+    [Rule { next: 0, write: 0, direction: 1, emit: 0 }],
+    [Rule { next: 0, write: 1, direction: 1, emit: 0 }],
+    1,
+) forbids true;
+example verifies(
+    [Rule { next: 0, write: 0, direction: 3, emit: 0 }],
+    [Rule { next: 0, write: 0, direction: 3, emit: 0 }],
+    1,
+) admits false;
+example verifies(
+    [Rule { next: 0, write: 1, direction: 0, emit: 0 }],
+    [Rule { next: 0, write: 1, direction: 0, emit: 0 }],
+    1,
+) admits false;
+example verifies(
+    [Rule { next: 1, write: 0, direction: 0, emit: 0 }],
+    [Rule { next: 1, write: 0, direction: 0, emit: 0 }],
+    1,
+) admits false;
+example verifies([], [Rule { next: 0, write: 0, direction: 0, emit: 0 }], 1) admits false;
+example learn(
+    [Sample { state: 0, read: 0, rule: Rule { next: 0, write: 0, direction: 0, emit: 1 } }],
+    1,
+    [Rule { next: 0, write: 0, direction: 0, emit: 0 }] => [
+        Rule { next: 0, write: 0, direction: 0, emit: 1 },
+    ],
+    [7] => [0],
+) admits true;
+example learn(
+    [
+        Sample { state: 0, read: 0, rule: Rule { next: 0, write: 0, direction: 0, emit: 1 } },
+        Sample { state: 0, read: 0, rule: Rule { next: 0, write: 0, direction: 0, emit: 2 } },
+    ],
+    1,
+    [Rule { next: 0, write: 0, direction: 0, emit: 0 }] => [
+        Rule { next: 0, write: 0, direction: 0, emit: 2 },
+    ],
+    [7] => [1],
+) admits false;

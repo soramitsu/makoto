@@ -1,0 +1,112 @@
+// Composition follows from the one-step semantics in the specification.
+pub lemma combine(c: Seq<Node>, s: int, u: int, t: int)
+    requires u >= 0 && t >= 0
+    ensures run(c, s, u + t) == run(c, run(c, s, u), t)
+    decreases t
+{
+    if t > 0 {
+        combine(c, s, u, t - 1);
+        assert run(c, s, u + t) == step(c, run(c, s, u + t - 1));
+        assert run(c, run(c, s, u), t) == step(c, run(c, run(c, s, u), t - 1));
+    }
+}
+
+lemma lookup(c: Seq<Node>, i: int)
+    requires forall |j in 0..c.len()| valid(c, j as int)
+    requires 0 <= i && i < c.len()
+    ensures valid(c, i)
+{}
+
+pub lemma stays(c: Seq<Node>, s: int, t: int)
+    requires forall |j in 0..c.len()| valid(c, j as int)
+    requires 0 <= s && s < c.len() && 0 <= t
+    ensures 0 <= run(c, s, t) && run(c, s, t) < c.len() && tag(c, run(c, s, t)) == tag(c, s)
+    decreases t
+{
+    if t > 0 {
+        stays(c, s, t - 1);
+        let i = run(c, s, t - 1);
+        lookup(c, i);
+        assert 0 <= i && i < c.len();
+        stable(c, i);
+        assert run(c, s, t) == step(c, i);
+        assert run(c, s, t) == c[i].next;
+        assert tag(c, run(c, s, t)) == tag(c, s);
+    } else {
+        assert run(c, s, t) == s;
+    }
+}
+
+lemma reached(c: Seq<Node>, a: Seq<usize>, i: int, t: int)
+    requires a.len() == c.len() && 0 <= i && i < c.len()
+    requires forall |j in 0..c.len()| mapped(c, j as int, t, a[j] as int)
+    ensures 0 <= a[i] && a[i] < c.len() && a[i] == run(c, i, t)
+{
+    assert mapped(c, i, t, a[i] as int);
+}
+lemma stable(c: Seq<Node>, i: int)
+    requires 0 <= i && i < c.len() && valid(c, i)
+    ensures 0 <= step(c, i) && step(c, i) < c.len() && tag(c, step(c, i)) == tag(c, i)
+{}
+
+lemma zero(c: Seq<Node>, log: Seq<Reading>, i: int)
+    ensures scored(c, log, i, 0, 0)
+{
+    assert cost(c, log, i, 0) == 0;
+}
+
+lemma append(c: Seq<Node>, log: Seq<Reading>, s: int, n: int, x: int, y: int)
+    requires 0 <= n && n < log.len() && scored(c, log, s, n, x)
+    requires y == x + miss(observed(c, s, log[n].tick as int), log[n])
+    ensures scored(c, log, s, n + 1, y)
+{
+    assert 0 <= y && y <= n + 1;
+    assert y == x + penalty(c, s, log[n]);
+    assert cost(c, log, s, n + 1) == cost(c, log, s, n) + penalty(c, s, log[n]);
+}
+
+lemma rest(c: Seq<Node>, log: Seq<Reading>, i: int, n: int, counts: Seq<usize>, next: usize)
+    requires 0 <= i && i < c.len() && counts.len() == c.len()
+    requires forall |j in i..c.len()| scored(c, log, j as int, n, counts[j] as int)
+    ensures forall |j in i + 1..c.len()|
+        scored(c, log, j as int, n, counts.update(i, next)[j] as int)
+{
+    assert forall |j in i + 1..c.len()|
+        scored(c, log, j as int, n, counts.update(i, next)[j] as int) by {
+        assert counts.update(i, next)[j] == counts[j];
+        assert scored(c, log, j as int, n, counts[j] as int);
+    };
+}
+
+lemma ranges(log: Seq<Reading>, n: int)
+    requires 0 <= n && n < log.len() && log[n].lo <= log[n].hi
+    requires forall |j in 0..n| log[j].lo <= log[j].hi
+    ensures forall |j in 0..n + 1| log[j].lo <= log[j].hi
+{
+    assert forall |i in 0..n + 1| log[i].lo <= log[i].hi by {
+        if i < n {
+            assert log[i].lo <= log[i].hi;
+        } else {
+            assert i == n;
+        }
+    };
+}
+lemma rejected(c: Seq<Node>, i: int)
+    requires 0 <= i && i < c.len() && !valid(c, i)
+    ensures !(forall |j in 0..c.len()| valid(c, j as int))
+{
+    if forall |j in 0..c.len()| valid(c, j as int) {
+        lookup(c, i);
+        assert false;
+    }
+}
+
+lemma reversed(log: Seq<Reading>, i: int)
+    requires 0 <= i && i < log.len() && log[i].lo > log[i].hi
+    ensures !(forall |j in 0..log.len()| log[j].lo <= log[j].hi)
+{
+    if forall |j in 0..log.len()| log[j].lo <= log[j].hi {
+        assert log[i].lo <= log[i].hi;
+        assert false;
+    }
+}

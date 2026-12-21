@@ -1,0 +1,277 @@
+use spine::Row;
+fn main() -> u8
+    uses env, fs, io, alloc, time
+{
+    let mut file = [0u8; 4096];
+    let len = os_arg(1, &mut file);
+    if len <= 0 || len > 4096 {
+        return 2;
+    }
+    let mut buf: Vec<u8> = vec_new();
+    let reserved = vec_try_reserve(&mut buf, 17105393);
+    if !reserved {
+        return 4;
+    }
+    let mut k = 0usize;
+    while k < 17105393
+        invariant k <= 17105393 && capacity(buf) >= 17105393
+        decreases 17105393 - k
+    {
+        if buf.len() >= 17105393 {
+            return 4;
+        }
+        vec_push(&mut buf, 0u8);
+        k = k + 1;
+    }
+    if buf.len() != 17105393 {
+        return 4;
+    }
+    let i = read_file(&mut buf[0..17105393], &file[0..len as usize]);
+    if buf.len() != 17105393 || i != 17105392 {
+        return 3;
+    }
+    measure(&mut buf[0..17105392])
+}
+
+fn read_file(buf: &mut [u8], file: &[u8]) -> usize
+    uses fs
+{
+    let n = buf.len();
+    let h = os_open(&file, file.len(), 0);
+    if h < 0 {
+        return 0;
+    }
+    let mut i = 0usize;
+    let mut done = false;
+    while i < n
+        invariant i <= n && buf.len() == n
+        decreases n - i
+    {
+        let m = os_read(h, &mut buf, i, n - i);
+        if m == 0 {
+            done = true;
+            break;
+        }
+        if m < 0 || m > 17105393 {
+            break;
+        }
+        let count = m as usize;
+        if count > n - i {
+            break;
+        }
+        i = i + count;
+    }
+    let status = os_close(h);
+    if !done || i >= n || status < 0 {
+        return 0;
+    }
+    i
+}
+
+fn controls(data: &mut [u8]) -> bool {
+    if !wire::group(&data, false) {
+        return false;
+    }
+    let slots = [24usize, 25, 43, 47];
+    let mut k = 0usize;
+    while k < 4
+        invariant k <= 4
+        decreases 4 - k
+    {
+        if !wire::check(&data, slots[k], false) || wire::check(&data, slots[k], true) {
+            return false;
+        }
+        k = k + 1;
+    }
+    if wire::group(&data, true)
+        || wire::check(&data, 20, false)
+        || wire::budget(&data, 4096, 9920, 2, 4096) == false
+        || wire::budget(&data, 4096, 9919, 2, 4096)
+        || wire::budget(&data, 0, usize::MAX, 0, 0)
+        || wire::budget(&data, 0, usize::MAX, usize::MAX, 1) {
+        return false;
+    }
+    // Dispatch records, all 15 included bodies, both diagnostic calls,
+    // an external call, the recursive call and the wait loop.
+    let offsets = [
+        0usize,
+        6056,
+        16731464,
+        2265672 + 24 * 24,
+        2265672 + 24 * 25 + 4,
+        2265672 + 24 * 43 + 8,
+        2265672 + 24 * 47 + 20,
+        3193612,
+        3519480 + 4,
+        3520632 + 12,
+        4074572 + 26 * 4,
+        4119628 + 35 * 4,
+        4119628 + 36 * 4,
+        5199400,
+        9667512 + 20,
+        9667564 + 20,
+        9667760 + 20,
+        9667812 + 20,
+        13188132,
+        13228216 + 56,
+        13266008 + 4,
+        13268572 + 4,
+        13269280 + 4,
+        3519480 + 4 * 28,
+        3519480 + 4 * 280,
+    ];
+    let mut i = 0usize;
+    while i < offsets.len()
+        invariant i <= offsets.len()
+        decreases offsets.len() - i
+    {
+        let j = offsets[i];
+        if j >= data.len() {
+            return false;
+        }
+        let saved = data[j];
+        data[j] = saved +% 1u8;
+        let ok = wire::group(&data, false);
+        data[j] = saved;
+        if ok {
+            return false;
+        }
+        i = i + 1;
+    }
+    wire::group(&data, false)
+}
+
+fn all(data: &[u8], k: usize, shared: bool) -> bool {
+    let live = k % 8192;
+    let limit = (k / 8) % 256;
+    let extra = 1 + (k % 2048);
+    let cap = live + 736 + 496 * limit + extra;
+    if shared {
+        return wire::budget(&data, live, cap, limit, extra);
+    }
+    spine::fits(live, cap, limit, extra)
+        && wire::check(&data, 24, false)
+        && wire::check(&data, 25, false)
+        && wire::check(&data, 43, false)
+        && wire::check(&data, 47, false)
+}
+
+fn timed(data: &[u8], trial: usize, shared: bool, seed: usize) -> u64
+    uses time, io
+{
+    let start = os_steady_ms();
+    let mut checksum = 1u64;
+    let mut i = 0usize;
+    while i < 256
+        invariant i <= 256
+        decreases 256 - i
+    {
+        let k = seed +% i;
+        if !all(&data, k, shared) {
+            return 0;
+        }
+        checksum = checksum *% 37u64 +% (k as u64);
+        i = i + 1;
+    }
+    let finish = os_steady_ms();
+    if start < 0 || finish <= start {
+        return 0;
+    }
+    if shared {
+        print_str("shared ");
+    } else {
+        print_str("separate ");
+    }
+    print_uint(trial as u64);
+    print_str(" ");
+    print_int(finish - start);
+    print_str(" ");
+    print_uint(checksum);
+    println();
+    checksum
+}
+
+fn measure(data: &mut [u8]) -> u8
+    uses time, io
+{
+    let shown = report(&data);
+    if !shown {
+        return 4;
+    }
+    let passed = controls(&mut data);
+    if !passed {
+        return 5;
+    }
+    print_str(
+        "24 25 43 47 each 571 rows, 21 links, 16 open, recursive edge +496. 25 controls passed.",
+    );
+    println();
+    print_str("method pair ms checksum");
+    println();
+    let mut i = 0usize;
+    while i < 12
+        invariant i <= 12
+        decreases 12 - i
+    {
+        let clock = os_steady_ms();
+        if clock < 0 {
+            return 6;
+        }
+        let seed = clock as usize;
+        let a = timed(&data, i, i % 2 == 1, seed);
+        let b = timed(&data, i, i % 2 == 0, seed);
+        if a == 0 || a != b {
+            return 7;
+        }
+        i = i + 1;
+    }
+    0
+}
+
+#[test]
+fn short_file() {
+    let bytes = [0u8; 4];
+    let one = wire::check(&bytes, 24, false);
+    let all_four = wire::group(&bytes, false);
+    assert !one && !all_four;
+}
+
+fn report(data: &[u8]) -> bool
+    uses io
+{
+    let mut p = [Row { kind: 255, arg: 0, depth: 0, base: 0 }; 571];
+    let ok = wire::graph(&data, 0, &mut p, false);
+    if !ok || !wire::witness(&p) || spine::certify(&p, true) {
+        return false;
+    }
+    print_str("opaque row target_file_offset");
+    println();
+    let mut i = 0usize;
+    while i < 571
+        invariant i <= 571
+        decreases 571 - i
+    {
+        let op = p[i];
+        if op.kind == 8 {
+            print_str("open ");
+            print_uint(i as u64);
+            print_str(" ");
+            print_uint(op.arg as u64);
+            println();
+        }
+        i = i + 1;
+    }
+    // Removing the repeated or either diagnostic edge breaks the walk.
+    p[490].arg = 0;
+    if wire::witness(&p) {
+        return false;
+    }
+    p[490].arg = 195;
+    p[49].arg = 50;
+    if wire::witness(&p) {
+        return false;
+    }
+    p[49].arg = 140;
+    p[48].arg = 140;
+    !wire::witness(&p)
+}

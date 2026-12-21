@@ -1,0 +1,191 @@
+const PAIRS: usize = 16;
+const MAX_WIDTH: usize = 5;
+const REFIT: u8 = 1;
+const CHECK: u8 = 2;
+
+fn c(value: i128) -> law::Op {
+    law::Op { tag: 0, coefficient: value }
+}
+
+fn oracle(d: usize, n: usize) -> system::State
+    requires n <= 100
+{
+    let t = n as i128;
+    let u = if d == 2 { t * t } else if d == 3 { t * t * t } else { t * t * t * t };
+    system::State { x: u + t, y: u + 2*t + 1 }
+}
+
+fn agrees(row: Option<system::State>, expected: system::State) -> bool {
+    match row { Some(v) => v.x == expected.x && v.y == expected.y, None => false, }
+}
+
+fn batch(initial: system::State, left: &[law::Op], right: &[law::Op],
+         xs: &[i128], ys: &[i128], x: &[i128], y: &[i128],
+         lo: usize, calls: usize, mode: u8, fast: bool, seed: u32, digest: &mut u64) -> i64
+    uses time
+    requires x.len() == y.len() && x.len() > 0 && x[0] == initial.x && y[0] == initial.y
+    requires forall |j in 0..law::limit(left, x.len() as int, left.len() as int)|
+        law::residual(left, x, y, true, 0, j) == 0
+    requires forall |j in 0..law::limit(right, x.len() as int, right.len() as int)|
+        law::residual(right, x, y, false, 0, j) == 0
+    requires lo <= 90 && x.len() <= MAX_WIDTH
+{
+    let w = x.len();
+    let mut wx = [0i128; MAX_WIDTH];
+    let mut wy = [0i128; MAX_WIDTH];
+    let mut cx = [0i128; MAX_WIDTH];
+    let mut cy = [0i128; MAX_WIDTH];
+    let mut state = seed;
+    let mut sum = 0u64;
+    let mut i: usize = 0;
+    let start = os_steady_ms();
+    while i < calls
+        invariant i <= calls
+        decreases calls - i
+    {
+        state = state *% 1664525u32 +% 1013904223u32;
+        let n = lo + (((state / 65536u32) % 8u32) as usize);
+        let out = if fast {
+            let v = law::forecast(initial, &left, &right, &x, &y, n, &mut wx);
+            v
+        } else if mode == REFIT {
+            let ok = law::discover(initial, &left, &right, &xs, &ys, 2,
+                                   &mut cx[0..w], &mut cy[0..w], &mut wx[0..w], &mut wy[0..w]);
+            if !ok { return -1; }
+            let v = system::forecast(&cx[0..w], &cy[0..w], n, &mut wx);
+            v
+        } else if mode == CHECK {
+            let ok = law::proves(initial, &left, &right, &x, &y, &mut wx[0..w], &mut wy[0..w]);
+            if !ok { return -1; }
+            let v = law::forecast(initial, &left, &right, &x, &y, n, &mut wx);
+            v
+        } else { law::run(initial, &left, &right, n) };
+        let z = match out { Some(v) => v, None => { return -1; }, };
+        sum = (sum *% 31u64 +% (z.x as% u64)) *% 37u64 +% (z.y as% u64);
+        i = i + 1;
+    }
+    let end = os_steady_ms();
+    digest = sum;
+    if start < 0 || end <= start { return -1; }
+    end - start
+}
+
+fn workload(degree: usize, left: &[law::Op], right: &[law::Op],
+            xs: &[i128], ys: &mut [i128], x: &mut [i128], y: &mut [i128],
+            lo: usize, calls: usize, mode: u8) -> bool
+    uses io, time
+    requires 2 <= degree <= 4 && lo <= 90 && x.len() == degree + 1 && y.len() == x.len()
+    requires ys.len() == x.len() + 2 && xs.len() == ys.len()
+{
+    let initial = system::State { x: 0, y: 1 };
+    let w = x.len();
+    let mut wx = [0i128; MAX_WIDTH];
+    let mut wy = [0i128; MAX_WIDTH];
+    let cap = degree * degree + 1;
+    if law::bound(&left, w) != Some(cap) || law::bound(&right, w) != Some(cap) { return false; }
+    let last = ys.len() - 1;
+    let saved = ys[last];
+    ys[last] = saved +% 1;
+    let bad = law::discover(initial, &left, &right, &xs, &ys, 2,
+                            &mut x, &mut y, &mut wx[0..w], &mut wy[0..w]);
+    if bad { return false; }
+    ys[last] = saved;
+    let good = law::discover(initial, &left, &right, &xs, &ys, 2,
+                             &mut x, &mut y, &mut wx[0..w], &mut wy[0..w]);
+    if !good { return false; }
+    if degree == 2 {
+        let far = law::forecast(initial, &left, &right, &x, &y, 1000000000, &mut wx);
+        if !agrees(far, system::State { x: 1000000001000000000, y: 1000000002000000001 }) { return false; }
+    }
+    let mut n = lo;
+    while n < lo + 8
+        invariant lo <= n <= lo + 8
+        decreases lo + 8 - n
+    {
+        let truth = oracle(degree, n);
+        let slow = law::run(initial, &left, &right, n);
+        let quick = law::forecast(initial, &left, &right, &x, &y, n, &mut wx);
+        if !agrees(slow, truth) || !agrees(quick, truth) { return false; }
+        n = n + 1;
+    }
+    let mut i: usize = 0;
+    while i < PAIRS
+        invariant i <= PAIRS
+        decreases PAIRS - i
+    {
+        let seed = (i as u32) *% 1013904223u32 +% 7u32;
+        let first = i % 2 == 1;
+        let mut sa = 0u64;
+        let mut sb = 0u64;
+        let a = batch(initial, &left, &right, &xs, &ys, &x, &y, lo, calls, mode, first, seed, &mut sa);
+        let b = batch(initial, &left, &right, &xs, &ys, &x, &y, lo, calls, mode, !first, seed, &mut sb);
+        if a <= 0 || b <= 0 || sa != sb { return false; }
+        if mode == CHECK { print_str("check "); }
+        else if mode == REFIT { print_str("refit "); }
+        else { print_str("teacher "); }
+        print_uint(degree as u64);
+        print_str(" ");
+        print_uint(lo as u64);
+        print_str(" ");
+        print_uint(calls as u64);
+        print_str(" ");
+        print_uint(i as u64);
+        if first { print_str(" forecast "); } else { print_str(" baseline "); }
+        print_int(if first { b } else { a });
+        print_str(" ");
+        print_int(if first { a } else { b });
+        print_str(" ");
+        print_uint(sa);
+        println();
+        i = i + 1;
+    }
+    true
+}
+
+fn scenario(degree: usize, program: &[law::Op], lo: usize, calls: usize, mode: u8) -> bool
+    uses io, time
+    requires 2 <= degree <= 4 && program.len() >= 5 && lo <= 90
+{
+    let w = degree + 1;
+    let len = w + 2;
+    let mut xs = [0i128; 7];
+    let mut ys = [0i128; 7];
+    let mut x = [0i128; MAX_WIDTH];
+    let mut y = [0i128; MAX_WIDTH];
+    let mut i: usize = 0;
+    while i < len
+        invariant i <= len && len <= 7
+        decreases len - i
+    {
+        let truth = oracle(degree, i);
+        xs[i] = truth.x;
+        ys[i] = truth.y;
+        i = i + 1;
+    }
+    let ok = workload(degree, &program[0..program.len() - 5], &program,
+                      &xs[0..len], &mut ys[0..len], &mut x[0..w], &mut y[0..w], lo, calls, mode);
+    ok
+}
+
+fn main() -> u8
+    uses io, time
+{
+    // Each prefix represents (y-x)^d + n + 1. Its five-op suffix adds
+    // y-x+1, so both channels use both old values and the current clock.
+    let x = law::Op { tag: 1, coefficient: 0 };
+    let y = law::Op { tag: 2, coefficient: 0 };
+    let n = law::Op { tag: 3, coefficient: 0 };
+    let square = [c(1), y,y, c(-2), x,y, c(1), x,x, c(1), n, c(1), c(1), y, c(-1), x, c(1)];
+    let cube = [c(1), y,y,y, c(-3), x,y,y, c(3), x,x,y, c(-1), x,x,x,
+                c(1), n, c(1), c(1), y, c(-1), x, c(1)];
+    let fourth = [c(1), y,y,y,y, c(-4), x,y,y,y, c(6), x,x,y,y,
+                  c(-4), x,x,x,y, c(1), x,x,x,x, c(1), n, c(1), c(1), y, c(-1), x, c(1)];
+    print_str("baseline degree start calls pair first baseline_ms forecast_ms checksum");
+    println();
+    if !scenario(2, &square, 8, 131072, 0) { return 1; }
+    if !scenario(3, &cube, 16, 16384, 0) { return 2; }
+    if !scenario(4, &fourth, 16, 8192, 0) { return 3; }
+    if !scenario(2, &square, 8, 131072, CHECK) { return 4; }
+    if !scenario(2, &square, 8, 131072, REFIT) { return 5; }
+    0
+}

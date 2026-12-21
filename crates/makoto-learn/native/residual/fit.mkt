@@ -1,0 +1,353 @@
+// Storage only. A byte holds the observations of one signal for eight
+// records. Index arithmetic refers to rows, never to label divisors.
+const BLOCKS: usize = (TRAIN_ROWS + 7) / 8;
+
+#[derive(Copy)]
+struct Trace {
+    column: usize,
+    scale: u64,
+    bytes: [u8; BLOCKS],
+}
+
+struct Bank {
+    used: usize,
+    traces: [Trace; SIGNALS],
+}
+
+fn mark(t: &mut Trace, block: usize, weight: u8) {
+    if block < BLOCKS { t.bytes[block] = t.bytes[block] +% weight; }
+}
+
+fn seen(t: &Trace, row: usize) -> bool {
+    let block = row / 8;
+    if block >= BLOCKS { return false; }
+    let shifts = [1u8, 2, 4, 8, 16, 32, 64, 128];
+    t.bytes[block] *% shifts[row % 8] >= 128
+}
+
+// Every scalar competes to be the baseline. At the same time store a
+// trace for each observed nonzero binary coordinate, irrespective of
+// the source field's type, alphabet, width or association with a label.
+fn collect(model: &mut Residual, bank: &mut Bank, labels: &[u32; TRAIN_ROWS],
+           n: usize, layout: u8) -> bool {
+    if n == 0 || n > TRAIN_ROWS { return false; }
+    let mut slots = [[0usize; 64]; FIELDS];
+    let weights = [128u8, 64, 32, 16, 8, 4, 2, 1];
+    let mut hits = [0usize; FIELDS];
+    let mut best = 0usize;
+    for i in 0usize..n {
+        let row = training_row(i, layout);
+        let target = labels[i];
+        if target == 0 { best = best +% 1; }
+        for col in 0usize..FIELDS {
+            let mut x = row[col];
+            if (x as% u32) == target { hits[col] = hits[col] +% 1; }
+            let mut scale = 1u64;
+            for pos in 0usize..64 {
+                if x == 0 { break; }
+                if x % 2 == 1 {
+                    let mut slot = slots[col][pos];
+                    if slot == 0 {
+                        let k = bank.used;
+                        if k >= SIGNALS { return false; }
+                        bank.traces[k].column = col;
+                        bank.traces[k].scale = scale;
+                        slot = k +% 1;
+                        bank.used = slot;
+                        slots[col][pos] = slot;
+                    }
+                    let k = slot -% 1;
+                    if k >= SIGNALS { return false; }
+                    mark(&mut bank.traces[k], i / 8, weights[i % 8]);
+                }
+                x = x / 2;
+                scale = scale *% 2;
+            }
+        }
+    }
+    for col in 0usize..FIELDS {
+        if hits[col] > best { model.left = col; best = hits[col]; }
+    }
+    // With no exact hits, try a two-column additive starting point.
+    // Three observations propose it. Every row still enters fitting.
+    if best == 0 && n >= 3 && TRAIN_ROWS >= 3 {
+        let a = training_row(0, layout);
+        let b = training_row(1, layout);
+        let c = training_row(2, layout);
+        for i in 0usize..FIELDS {
+            let need = labels[0] -% (a[i] as% u32);
+            for j in i..FIELDS {
+                if (a[j] as% u32) == need &&
+                   (b[i] as% u32) +% (b[j] as% u32) == labels[1] &&
+                   (c[i] as% u32) +% (c[j] as% u32) == labels[2] {
+                    model.left = i;
+                    model.right = j;
+                    return true;
+                }
+            }
+        }
+    }
+    true
+}
+
+struct Errors {
+    n: usize,
+    diff: [i64; TRAIN_ROWS],
+    order: [usize; TRAIN_ROWS],
+    sign: i64,
+}
+
+// Put the largest absolute error first, then rank signed residuals
+// in the chosen direction. Keep equal values together.
+fn rank_errors(e: &mut Errors) -> usize {
+    let n = e.n;
+    if n > TRAIN_ROWS { return 0; }
+    let mut peak = 0i64;
+    for i in 0usize..n {
+        let d = e.diff[i];
+        if d > peak { peak = d; e.sign = 1; }
+        if 0i64 -% d > peak { peak = 0i64 -% d; e.sign = -1; }
+    }
+    let mut positive = 0usize;
+    for i in 0usize..n {
+        let x = e.sign *% e.diff[i];
+        if x > 0 { positive = positive +% 1; }
+        let mut dest = i;
+        for j in 0usize..i {
+            if dest == 0 || dest >= TRAIN_ROWS { break; }
+            let prev = dest -% 1;
+            if prev >= TRAIN_ROWS { break; }
+            let earlier = e.order[prev];
+            if earlier >= TRAIN_ROWS || e.sign *% e.diff[earlier] >= x { break; }
+            e.order[dest] = earlier;
+            dest = prev;
+        }
+        if dest < TRAIN_ROWS { e.order[dest] = i; }
+    }
+    positive
+}
+
+// A constant group gives its own amount. Otherwise pick the most
+// divisible-by-two integer between the next error and the group's
+// smallest error. Subtracting it never crosses a training target.
+fn weight(peak: i64, low: i64, next: i64) -> i64 {
+    if peak == low { return low; }
+    let mut value = low;
+    let mut stride = 2u64;
+    for i in 0usize..32 {
+        if stride == 0 { break; }
+        let amount = (((low as% u64) / stride) *% stride) as% i64;
+        if amount <= next { break; }
+        value = amount;
+        stride = stride *% 2;
+    }
+    value
+}
+
+// For each input test find the longest prefix on which it is constant.
+// Chains of indices let the search add tests as the prefix shrinks.
+struct Groups {
+    first: [usize; TRAIN_ROWS],
+    link: [usize; SIGNALS],
+}
+
+fn group_tests(groups: &mut Groups, bank: &Bank, e: &Errors, size: usize) -> bool {
+    let m = bank.used;
+    if size == 0 || size > TRAIN_ROWS || m > SIGNALS { return false; }
+    for k in 0usize..m {
+        let key = seen(&bank.traces[k], e.order[0]);
+        let mut length = 0usize;
+        for i in 0usize..size {
+            if seen(&bank.traces[k], e.order[i]) != key { break; }
+            length = length +% 1;
+        }
+        if length > 0 && length >= SUPPORT {
+            let slot = length -% 1;
+            if slot >= TRAIN_ROWS { return false; }
+            groups.link[k] = groups.first[slot];
+            groups.first[slot] = k;
+        }
+    }
+    true
+}
+
+// A test that excluded an outsider early can become redundant as
+// the conjunction grows. Delete it if every excluded row still fails
+// another test, updating the exclusion counts after each deletion.
+fn simplify(model: &mut Residual, bank: &Bank, ids: &[usize; TESTS],
+            end: usize, n: usize) -> usize {
+    let start = model.used;
+    if start > end || end > TESTS || n > TRAIN_ROWS { return 0; }
+    let mut misses = [0usize; TRAIN_ROWS];
+    for j in start..end {
+        let k = ids[j];
+        if k >= SIGNALS { return 0; }
+        let expected = model.tests[j].value;
+        for i in 0usize..n {
+            if seen(&bank.traces[k], i) != expected { misses[i] = misses[i] +% 1; }
+        }
+    }
+    let mut out = start;
+    for j in start..end {
+        let k = ids[j];
+        if k >= SIGNALS { return 0; }
+        let test = model.tests[j];
+        let mut needed = false;
+        for i in 0usize..n {
+            if misses[i] == 1 && seen(&bank.traces[k], i) != test.value {
+                needed = true;
+                break;
+            }
+        }
+        if needed {
+            if out >= TESTS { return 0; }
+            model.tests[out] = test;
+            out = out +% 1;
+        } else {
+            for i in 0usize..n {
+                if seen(&bank.traces[k], i) != test.value { misses[i] = misses[i] -% 1; }
+            }
+        }
+    }
+    out
+}
+
+// Work from large groups to small ones. A test joins a conjunction
+// only when it removes a still-admitted outsider. Each isolated
+// prefix proposes a correction. Keep the largest reduction in L1 loss.
+fn improve(model: &mut Residual, bank: &Bank, e: &mut Errors, size: usize, prune: bool) -> u8 {
+    let n = e.n;
+    if n > TRAIN_ROWS || size > n || size == 0 { return 2; }
+    if size < SUPPORT { return 1; }
+    let mut groups = Groups { first: [SIGNALS; TRAIN_ROWS], link: [SIGNALS; SIGNALS] };
+    let ok = group_tests(&mut groups, &bank, &e, size);
+    if !ok { return 2; }
+    let mut alive = [true; TRAIN_ROWS];
+    let mut survivors = n;
+    let mut used = model.used;
+    let mut ids = [0usize; TESTS];
+    let mut gain = 0u128;
+    let mut selected = 0usize;
+    let mut best = Change { end: used, amount: 0 };
+    for step in 0usize..size {
+        let take = size -% step;
+        if take < SUPPORT || take == 0 { break; }
+        let slot = take -% 1;
+        if slot >= TRAIN_ROWS { return 2; }
+        let mut k = groups.first[slot];
+        for t in 0usize..SIGNALS {
+            if k >= SIGNALS { break; }
+            let value = seen(&bank.traces[k], e.order[0]);
+            let before = survivors;
+            for i in 0usize..n {
+                if alive[i] && seen(&bank.traces[k], i) != value {
+                    survivors = survivors -% 1;
+                    alive[i] = false;
+                }
+            }
+            if survivors < before {
+                if used >= TESTS { return 2; }
+                ids[used] = k;
+                model.tests[used] = Predicate { column: bank.traces[k].column,
+                    scale: bank.traces[k].scale, value: value };
+                used = used +% 1;
+            }
+            if survivors == take { break; }
+            k = groups.link[k];
+        }
+        if survivors == take {
+            let high = e.order[0];
+            let last = e.order[slot];
+            if high >= TRAIN_ROWS || last >= TRAIN_ROWS { return 2; }
+            let low = e.sign *% e.diff[last];
+            let mut next = 0i64;
+            if take < size && take < TRAIN_ROWS {
+                let index = e.order[take];
+                if index >= TRAIN_ROWS { return 2; }
+                next = e.sign *% e.diff[index];
+            }
+            if low <= next { continue; }
+            let delta = weight(e.sign *% e.diff[high], low, next);
+            let saved = (take as u128) *% (delta as% u128);
+            if saved > gain {
+                gain = saved;
+                selected = take;
+                best = Change { end: used, amount: e.sign *% delta };
+            }
+        }
+    }
+    if selected == 0 { return 1; }
+    let j = model.count;
+    if j >= TERMS || selected > TRAIN_ROWS { return 2; }
+    if prune && best.end > model.used {
+        let end = simplify(&mut model, &bank, &ids, best.end, n);
+        if end <= model.used { return 2; }
+        best.end = end;
+    }
+    model.terms[j] = best;
+    model.count = j +% 1;
+    model.used = best.end;
+    for i in 0usize..selected {
+        let row = e.order[i];
+        if row >= TRAIN_ROWS { return 2; }
+        e.diff[row] = e.diff[row] -% best.amount;
+    }
+    0
+}
+
+struct Report {
+    status: u8,
+    signals: usize,
+    initial: usize,
+    remaining: usize,
+}
+
+fn fit_options(model: &mut Residual, labels: &[u32; TRAIN_ROWS],
+               count: usize, layout: u8, prune: bool) -> Report {
+    model.ready = false;
+    model.count = 0;
+    model.used = 0;
+    model.left = FIELDS;
+    model.right = FIELDS;
+    let mut report = Report { status: 2, signals: 0, initial: 0, remaining: count };
+    if count == 0 || count > TRAIN_ROWS || SUPPORT == 0 { return report; }
+    let trace = Trace { column: 0, scale: 1, bytes: [0; BLOCKS] };
+    let mut bank = Bank { used: 0, traces: [trace; SIGNALS] };
+    let ok = collect(&mut model, &mut bank, &labels, count, layout);
+    report.signals = bank.used;
+    if !ok { return report; }
+    let mut e = Errors { n: count, diff: [0; TRAIN_ROWS], order: [0; TRAIN_ROWS], sign: 1 };
+    for i in 0usize..count {
+        let row = training_row(i, layout);
+        let base = start_value(&model, &row);
+        e.diff[i] = (labels[i] as i64) -% (base as i64);
+        if base == labels[i] { report.initial = report.initial +% 1; }
+    }
+    for step in 0usize..TERMS + 1 {
+        let mut wrong = 0usize;
+        for i in 0usize..count {
+            if e.diff[i] != 0 { wrong = wrong +% 1; }
+        }
+        report.remaining = wrong;
+        if wrong == 0 {
+            model.ready = true;
+            report.status = 0;
+            return report;
+        }
+        if step == TERMS { return report; }
+        let size = rank_errors(&mut e);
+        let status = improve(&mut model, &bank, &mut e, size, prune);
+        if status != 0 { report.status = status; return report; }
+    }
+    report
+}
+
+fn fit_report(model: &mut Residual, labels: &[u32; TRAIN_ROWS],
+              count: usize, layout: u8) -> Report {
+    fit_options(&mut model, &labels, count, layout, true)
+}
+
+fn fit(model: &mut Residual, labels: &[u32; TRAIN_ROWS], count: usize, layout: u8) -> bool {
+    let _ = fit_report(&mut model, &labels, count, layout);
+    model.ready
+}

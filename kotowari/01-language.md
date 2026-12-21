@@ -401,7 +401,8 @@ a compile-time error — so a `const` declaration raises no proof obligation (ch
 Constants are inlined at their uses. A use takes the expected type when that is an aggregate
 of the same erased shape; otherwise it has the erased natural type (a `const PS: [Pct; 2]`
 used with no expected type is a `[u8; 2]`). A scalar use is the base literal, under an
-ordinary coercion where a refinement is expected.
+ordinary coercion where a refinement is expected. Version 0.2 adds calls to constant
+functions (§8.2.1).
 
 ## 4. Ownership, borrowing and places
 
@@ -835,7 +836,12 @@ ch. 03 §6, and its obligations are in ch. 04 §9.
 
 ```ebnf
 Item        +=  Attr* 'pub'? ( Trait | Impl ) | Attr* 'pub'? 'partial' Fn
+              | 'pub'? ConstFn
+ConstFn     ::= 'const' 'fn' Ident '(' ( ConstParam ( ',' ConstParam )* ','? )? ')'
+                ( '->' Type )? Block
+ConstParam  ::= Ident ':' Type
 Use         +=  'use' 'std' '::' Ident '::' Ident ';'
+              | 'use' ( 'std' '::' )? Ident '::' '{' Ident ( ',' Ident )* ','? '}' ';'
 Path        +=  'std' '::' Ident '::' Ident
 Generics    ::= '<' GParam ( ',' GParam )* ','? '>'
 GParam      ::= Ident ( ':' Bound ( '+' Bound )* )?
@@ -902,12 +908,61 @@ definition as `name::item`. Both forms obey the visibility and spec-file rules
 of §7. A package or path dependency cannot supply a module under this qualifier.
 Package modules remain flat.
 
+An import group brings each listed name into scope in order. For example,
+`use colors::{red, blue};` is equivalent to `use colors::red; use colors::blue;`.
+This also works for modules (`use std::{cmp, task};`) and their items
+(`use std::cmp::{Eq, Ord};`). Groups are nonempty and cannot nest. Each name
+has the same visibility, dependency and duplicate-name checks as a separate import.
+
 `Call` now also admits a local or parameter of function type in callee position. Struct
 expressions accept the functional update `S { a: e, ..base }`. Spec contexts also accept
 `v@` for the `Seq` view of an array, slice or `Vec`, and `m@` for the `Map` view of a map
 type that declares one (ch. 02 §11.1). `if let Pattern = Expr Block (else …)?` and
 `while let Pattern = Expr …` are sugar for a two-armed `match` and a `loop` with a
 `match` and `break`.
+
+#### 8.2.1 Constant functions
+
+A module may define a `const fn` in its `.mkt` or `.spec.mkt` file. The visibility
+and import rules of §7 apply. A constant expression (§3.2) may call a named
+`const fn`, including in a `const` initializer, an array length or another constant
+function. The compiler evaluates each call in the defining module with fresh locals.
+Only the resulting value enters Core. Executable code cannot call a `const fn` directly.
+
+For example, `paw` reads the ASCII digits of a base-four number. Subtracting 48
+converts the byte for `0` to zero. The loop runs at compile time and `ANSWER` is 27.
+
+```mkt
+const fn paw(letters: &[u8]) -> u8 {
+    let mut n = 0u8;
+    for i in 0..letters.len() {
+        n = n * 4 + (letters[i] - 48);
+    }
+    n
+}
+
+const ANSWER: u8 = paw(b"0123");
+```
+
+The definition requires a body and permits no attributes, generics, receiver, ghost
+parameters, effects or contracts. Value parameters and results may use unit, booleans,
+integers, arrays, structs, enums, refinements and `Option`. Parameters are immutable
+and may also take shared references or slices. A matching array can supply a slice,
+including a byte string for `&[u8]`.
+
+In addition to the expressions of §3.2, the body permits `let` and `let mut` bindings,
+expression statements, assignments to mutable locals or their array elements (`a[i]`),
+and integer range loops (`for i in lo..hi` or `for i in lo..=hi`).
+A loop binds one name or `_` and has no label
+or loop clauses. An `if` without `else` yields unit. The block's tail expression gives
+its value, defaulting to unit. Ordinary function calls, I/O, `return`, `break`,
+`continue`, `while` and `loop` are unavailable.
+
+The compiler type-checks even unused bodies, skipped branches and empty ranges.
+Only executed operations perform writes and domain checks, so overflow and out-of-bounds
+indexing on a taken path are compile-time errors. Recursion is an error. The evaluator
+allows at most 32 active constant calls and 1,000,000 steps per evaluation, counting
+expressions, statements and loop iterations.
 
 ### 8.3 Types
 

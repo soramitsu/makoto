@@ -1,0 +1,274 @@
+use nest::Mark;
+use spine::Row;
+fn main() -> u8
+    uses env, fs, io, alloc, time
+{
+    let mut file = [0u8; 4096];
+    let len = os_arg(1, &mut file);
+    if len <= 0 || len > 4096 {
+        return 2;
+    }
+    let mut buf: Vec<u8> = vec_new();
+    let reserved = vec_try_reserve(&mut buf, 17105393);
+    if !reserved {
+        return 4;
+    }
+    let mut k = 0usize;
+    while k < 17105393
+        invariant k <= 17105393 && capacity(buf) >= 17105393
+        decreases 17105393 - k
+    {
+        if buf.len() >= 17105393 {
+            return 4;
+        }
+        vec_push(&mut buf, 0u8);
+        k = k + 1;
+    }
+    if buf.len() != 17105393 {
+        return 4;
+    }
+    let i = read_file(&mut buf[0..17105393], &file[0..len as usize]);
+    if buf.len() != 17105393 || i != 17105392 {
+        return 3;
+    }
+    measure(&mut buf[0..17105392])
+}
+
+fn read_file(buf: &mut [u8], file: &[u8]) -> usize
+    uses fs
+{
+    let n = buf.len();
+    let h = os_open(&file, file.len(), 0);
+    if h < 0 {
+        return 0;
+    }
+    let mut i = 0usize;
+    let mut done = false;
+    while i < n
+        invariant i <= n && buf.len() == n
+        decreases n - i
+    {
+        let m = os_read(h, &mut buf, i, n - i);
+        if m == 0 {
+            done = true;
+            break;
+        }
+        if m < 0 || m > 17105393 {
+            break;
+        }
+        let count = m as usize;
+        if count > n - i {
+            break;
+        }
+        i = i + count;
+    }
+    let status = os_close(h);
+    if !done || i >= n || status < 0 {
+        return 0;
+    }
+    i
+}
+
+// Slow arithmetic reference for the small benchmark parameters.
+fn by_count(seed: u32, limit: u32) -> usize {
+    if limit > 2048 {
+        return usize::MAX;
+    }
+    let mut word = seed;
+    let mut n = 0usize;
+    while n <= 2048
+        invariant n <= 2049
+        decreases 2049 - n
+    {
+        word = if word == u32::MAX { 0u32 } else { word + 1 };
+        if word == limit || word >= limit + 1 {
+            return n;
+        }
+        n = n + 1;
+    }
+    usize::MAX
+}
+
+fn queries(p: &[Row], a: &mut [Mark], base: usize, count: usize, group: usize) -> u64 {
+    if group == 0 {
+        return 0;
+    }
+    let mut i = 0usize;
+    let mut digest = 1u64;
+    while i < count
+        invariant i <= count
+        decreases count - i
+    {
+        if i % group == 0 {
+            let ok = nest::identity(&p, &mut a);
+            if !ok {
+                return 0;
+            }
+        }
+        let j = (i % 1024) + (base % 1024);
+        let seed = if j % 11 == 0 { u32::MAX } else { (j % 9) as u32 };
+        let limit = (j % 16) as u32;
+        let outside = 1 + j % 100;
+        let live = j % 200;
+        let r = by_count(seed, limit);
+        if r > 16 {
+            return 0;
+        }
+        let need = live + 864 + 496 * r + outside;
+        let room = if j % 2 == 0 { need } else { need - 1 };
+        let ok = nest::fits(seed, limit, outside, live, room);
+        if ok != (j % 2 == 0) || nest::laps(seed, limit) != r {
+            return 0;
+        }
+        digest = digest *% 131u64 +% (if ok { need as u64 } else { live as u64 });
+        i = i + 1;
+    }
+    digest
+}
+
+fn arithmetic(seed: usize, count: usize, quick: bool) -> u64 {
+    let mut i = 0usize;
+    let mut sum = 1u64;
+    while i < count
+        invariant i <= count
+        decreases count - i
+    {
+        let j = i % 1024 + seed % 1024;
+        let start = if j % 11 == 0 { u32::MAX } else { (j % 511) as u32 };
+        let limit = (j % 1024 + 512) as u32;
+        let n = if quick { nest::laps(start, limit) } else { by_count(start, limit) };
+        if n > 2048 {
+            return 0;
+        }
+        sum = sum *% 31u64 +% (n as u64);
+        i = i + 1;
+    }
+    sum
+}
+
+fn demo() -> bool {
+    let mut a = [Mark { phase: 0, event: 0 }; 1];
+    let p = [Row { kind: 6, arg: 0, depth: 0, base: 0 }];
+    let small = queries(&p, &mut a, 0, 10, 1);
+    let bad = queries(&p, &mut a, 0, 1, 0);
+    small == 0
+        && bad == 0
+        && by_count(0, 4) == 3
+        && by_count(0, 2049) == usize::MAX
+        && by_count(u32::MAX, 2) == 2
+        && by_count(0, 0) == 0
+        && arithmetic(9, 4, true) == arithmetic(9, 4, false)
+}
+example demo() admits true;
+
+fn timed(p: &[Row], a: &mut [Mark], mode: usize, i: usize, quick: bool) -> u64
+    uses io, time
+{
+    let start = os_steady_ms();
+    let mut r = 0u64;
+    let reps = if !quick { 1usize } else if mode == 0 { 32usize } else { 8usize };
+    let mut t = 0usize;
+    while t < reps
+        invariant t <= reps
+        decreases reps - t
+    {
+        let current = if mode == 0 {
+            arithmetic(i, 131072, quick)
+        } else {
+            let group = if quick { mode } else { 1usize };
+            let v = queries(&p, &mut a, i, 4096, group);
+            v
+        };
+        if t != 0 && current != r {
+            return 0;
+        }
+        r = current;
+        t = t + 1;
+    }
+    let end = os_steady_ms();
+    if start < 0 || end < start || r == 0 {
+        return 0;
+    }
+    print_uint(mode as u64);
+    print_str(" ");
+    print_uint(i as u64);
+    if quick {
+        print_str(" fast ");
+    } else {
+        print_str(" base ");
+    }
+    print_uint(reps as u64);
+    print_str(" ");
+    print_int(end - start);
+    print_str(" ");
+    print_uint(r);
+    println();
+    r
+}
+
+fn measure(data: &mut [u8]) -> u8
+    uses io, time
+{
+    let mut p = [Row { kind: 6, arg: 0, depth: 0, base: 0 }; 571];
+    let mut a = [Mark { phase: 0, event: 0 }; 571];
+    let slots = [24usize, 25, 43, 47, 0];
+    let mut i = 0usize;
+    while i < 5
+        invariant i <= 5
+        decreases 5 - i
+    {
+        let ok = wire::graph(&data, slots[i], &mut p, false);
+        if !ok {
+            return 4;
+        }
+        let pass = nest::identity(&p, &mut a);
+        if !pass {
+            return 5;
+        }
+        let direct = queries(&p, &mut a, i, 64, 1);
+        let shared = queries(&p, &mut a, i, 64, 16);
+        if direct == 0 || direct != shared {
+            return 6;
+        }
+        i = i + 1;
+    }
+    let full = nest::identity(&p, &mut a);
+    if !full {
+        return 7;
+    }
+    a[379].event = 0;
+    if nest::certify(&p, &a) {
+        return 8;
+    }
+    let reset = nest::identity(&p, &mut a);
+    if !reset {
+        return 9;
+    }
+    a[278].event = 0;
+    if nest::certify(&p, &a) {
+        return 10;
+    }
+    print_str("group pair method reps ms checksum");
+    println();
+    let modes = [0usize, 8, 32];
+    let mut j = 0usize;
+    while j < 3
+        invariant j <= 3
+        decreases 3 - j
+    {
+        let mut k = 0usize;
+        while k < 12
+            invariant k <= 12
+            decreases 12 - k
+        {
+            let x = timed(&p, &mut a, modes[j], k, k % 2 == 0);
+            let y = timed(&p, &mut a, modes[j], k, k % 2 != 0);
+            if x == 0 || x != y {
+                return 11;
+            }
+            k = k + 1;
+        }
+        j = j + 1;
+    }
+    0
+}

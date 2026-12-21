@@ -1,0 +1,52 @@
+// Both byte accumulators saturate independently.
+fn add(a: u64, b: u64) -> u64 {
+    let x = (a & 255u64) + (b & 255u64);
+    let y = ((a >> 8) & 255u64) + ((b >> 8) & 255u64);
+    let u = if x > 255 { 255u64 } else { x };
+    let v = if y > 255 { 255u64 } else { y };
+    u | (v << 8)
+}
+
+// Demand stays in its final byte position. The two sums have
+// disjoint bits after clipping, even if a channel saturated.
+fn wide(a: u64, b: u64) -> u64 {
+    let y = (a & 65280u64) + (b & 65280u64);
+    let x = (a & 255u64) + (b & 255u64);
+    let high = if y <= 65280 { y } else { 65280u64 };
+    let low = if x <= 255 { x } else { 255u64 };
+    high | low
+}
+
+pub fn teacher(n: &Tree, fuel: u64) -> u64 {
+    if fuel == 0 { return 0; }
+    let root = (n.supply as u64) | ((n.demand as u64) << 8);
+    if root == 65535 || fuel == 1 { return root; }
+    let left = match n.left {
+        Some(kid) => teacher(&(*kid), fuel - 1),
+        None => 0u64,
+    };
+    let half = add(root, left);
+    if half == 65535 { return half; }
+    let right = match n.right {
+        Some(kid) => teacher(&(*kid), fuel - 1),
+        None => 0u64,
+    };
+    add(half, right)
+}
+
+pub fn packed(n: &Tree, fuel: u64) -> u64 {
+    if fuel == 0 { return 0; }
+    let root = (n.supply as u64) | ((n.demand as u64) << 8);
+    if root == 65535 || fuel == 1 { return root; }
+    let left = match n.left {
+        Some(kid) => packed(&(*kid), fuel - 1),
+        None => 0u64,
+    };
+    let half = wide(root, left);
+    if half == 65535 { return half; }
+    let right = match n.right {
+        Some(kid) => packed(&(*kid), fuel - 1),
+        None => 0u64,
+    };
+    wide(half, right)
+}

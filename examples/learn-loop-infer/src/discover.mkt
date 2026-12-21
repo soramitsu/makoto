@@ -1,0 +1,1389 @@
+// Tokenize only identifiers, integer literals and single punctuation.
+// The original source bytes are kept for emission and proof replay.
+fn digit(c: u8) -> bool {
+    c >= 48 && c <= 57
+}
+
+fn letter(c: u8) -> bool {
+    (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95
+}
+
+fn skip(s: &[u8], start: usize) -> usize
+    requires start <= s.len()
+    ensures start <= result && result <= s.len()
+{
+    let mut i = start;
+    let mut comment = false;
+    while i < s.len()
+        invariant start <= i && i <= s.len()
+        decreases s.len() - i
+    {
+        let ch = s[i];
+        if comment {
+            if ch == 10 { comment = false; }
+        } else if ch == 47 && i + 1 < s.len() && s[i + 1] == 47 {
+            comment = true;
+        } else if ch != 9 && ch != 10 && ch != 13 && ch != 32 {
+            return i;
+        }
+        i = i + 1;
+    }
+    i
+}
+
+fn end(s: &[u8], pos: usize) -> usize
+    requires pos < s.len()
+    ensures pos < result && result <= s.len()
+{
+    let num = digit(s[pos]);
+    let ident = letter(s[pos]);
+    let mut i = pos + 1;
+    while i < s.len()
+        invariant pos < i && i <= s.len()
+        decreases s.len() - i
+    {
+        if !((num || ident) && digit(s[i]) || ident && letter(s[i])) { return i; }
+        i = i + 1;
+    }
+    i
+}
+
+fn same(x: &[u8], y: &[u8]) -> bool {
+    if x.len() != y.len() { return false; }
+    let mut i = 0usize;
+    while i < x.len()
+        invariant i <= x.len() && x.len() == y.len()
+        decreases x.len() - i
+    {
+        if x[i] != y[i] { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+// #0 through #9 bind one identifier or integer. Reuse enforces a
+// def-use edge, including across statements. Callers abandon failed
+// matches without using their partially populated bindings.
+fn take(s: &[u8], start: usize, pat: &[u8], names: &mut [Span; 10]) -> usize
+    ensures result <= s.len()
+    ensures result != 0 ==> start <= result
+{
+    if start > s.len() { return 0; }
+    let mut i = start;
+    let mut j = 0usize;
+    while j < pat.len()
+        invariant start <= i && i <= s.len() && j <= pat.len()
+        decreases pat.len() - j
+    {
+        let v = skip(&pat, j);
+        if v == pat.len() { return i; }
+        let u = skip(&s, i);
+        if u == s.len() { return 0; }
+        let next = end(&s, u);
+        if pat[v] == 35 {
+            if v + 1 >= pat.len() { return 0; }
+            let c = pat[v + 1];
+            if c < 48 || c > 57 { return 0; }
+            let k = (c - 48) as usize;
+            let prior = names[k];
+            if prior.end == 0 {
+                if k < 5 || k >= 7 {
+                    if !letter(s[u]) { return 0; }
+                } else if !digit(s[u]) { return 0; }
+                names[k] = Span { start: u, end: next };
+            } else {
+                if prior.start >= prior.end || prior.end > s.len() { return 0; }
+                if !same(&s[prior.start..prior.end], &s[u..next]) { return 0; }
+            }
+            j = v + 2;
+        } else {
+            let after = end(&pat, v);
+            if !same(&s[u..next], &pat[v..after]) { return 0; }
+            j = after;
+        }
+        i = next;
+    }
+    i
+}
+
+fn empty() -> Plan
+    ensures result.family == 0 && result.mark == 0 && result.write == 0
+{
+    let blank = Span { start: 0, end: 0 };
+    Plan { family: 0, mark: 0, write: 0, names: [blank; 10], rule: zero_rule(), powers: [0i32; 5], delta: [0i16; 4] }
+}
+
+fn infer(src: &[u8]) -> Plan {
+    let mut i = 0usize;
+    let mut found = 0usize;
+    while i < src.len()
+        invariant i <= src.len() && found <= i
+        decreases src.len() - i
+    {
+        let u = skip(&src, i);
+        if u == src.len() { break; }
+        let v = end(&src, u);
+        if same(&src[u..v], b"while") {
+            if found != 0 { return empty(); }
+            found = v;
+        }
+        i = v;
+    }
+    if found == 0 { return empty(); }
+    // Slots 0..4 are identifiers. Slots 5 and 6 are integer literals.
+    let mut names = [Span { start: 0, end: 0 }; 10];
+    let mark = take(&src, found, b"#2 < #0.len()", &mut names);
+    if mark == 0 { return scalar(&src); }
+    let body = take(&src, mark, b"{", &mut names);
+    if body == 0 { return empty(); }
+
+    // Recover the prefix recurrence by following the value that the
+    // output cell receives, and the sum used by the guarding comparison.
+    let mut scan = names;
+    let update = take(&src, body, b"let #4 = #3 + (#0[#2] as u16) * #5;", &mut scan);
+    if update != 0 {
+        let write = take(&src, update, b"#3 = if #4 > #6 { #6u16 } else { #4 };", &mut scan);
+        if write < mark || write > src.len() { return empty(); }
+        let finish = take(&src, write, b"#1[#2] = #3; #2 = #2 + 1; }", &mut scan);
+        if finish == 0 { return empty(); }
+        return Plan { family: 1, mark: mark, write: write, names: scan, rule: zero_rule(), powers: [0i32; 5], delta: [0i16; 4] };
+    }
+    // The old carry feeds this output. Its replacement depends only on
+    // the current input. Shift the input index back one at the next head.
+    let cell = take(&src, body, b"let #4 = (#0[#2] as u16) + #5;", &mut names);
+    if cell == 0 { return empty(); }
+    let store = take(&src, cell, b"#1[#2] = #4 + #3;", &mut names);
+    if store == 0 { return empty(); }
+    let finish = take(&src, store, b"#3 = #4; #2 = #2 + 1; }", &mut names);
+    if finish == 0 { return empty(); }
+    Plan { family: 2, mark: mark, write: mark, names: names, rule: zero_rule(), powers: [0i32; 5], delta: [0i16; 4] }
+}
+
+pub fn classify(src: &[u8]) -> u8 {
+    let family = infer(&src).family;
+    if family != 0 { return family; }
+    let table = series(&src).plan.family;
+    if table != 0 { return table; }
+    let mixed = multivariate(&src).plan.family;
+    if mixed != 0 { return mixed; }
+    let pair = coupled(&src).plan.family;
+    if pair != 0 { return pair; }
+    feedback(&src).plan.family
+}
+
+// A digit names a captured span. Copy the spelling of the original
+// identifier or literal, including any user-selected variable names.
+fn emit(src: &[u8], p: Plan, pattern: &[u8])
+    uses io
+{
+    let mut i = 0usize;
+    let mut start = 0usize;
+    while i < pattern.len()
+        invariant start <= i && i <= pattern.len()
+        decreases pattern.len() - i
+    {
+        if pattern[i] == 35 && i + 1 < pattern.len() {
+            let c = pattern[i + 1];
+            if c >= 48 && c <= 57 {
+                let span = p.names[(c - 48) as usize];
+                if (p.family == 7 || p.family == 8) && c == 56 {
+                    print_bytes(&pattern[start..i]);
+                    print_index(&src, p);
+                } else if span.start < span.end && span.end <= src.len() {
+                    print_bytes(&pattern[start..i]);
+                    if p.family == 7 && c == 57 { print_str("old("); }
+                    print_bytes(&src[span.start..span.end]);
+                    if p.family == 7 && c == 57 { print_str(")"); }
+                }
+                i = i + 2;
+                start = i;
+            } else { i = i + 1; }
+        } else { i = i + 1; }
+    }
+    print_bytes(&pattern[start..pattern.len()]);
+}
+
+pub fn annotate(src: &[u8]) -> u8 {
+    let p = infer(&src);
+    if p.family == 0 {
+        let table = annotate_series(&src);
+        if table != 0 { return table; }
+        let mixed = annotate_mixed(&src);
+        if mixed != 0 { return mixed; }
+        let pair = annotate_coupled(&src);
+        if pair != 0 { return pair; }
+        return annotate_feedback(&src);
+    }
+    print_bytes(&src[0..p.mark]);
+    if p.family >= 5 {
+        print_higher(&src, p);
+        print_bytes(&src[p.write..src.len()]);
+        return p.family;
+    }
+    if p.family >= 3 {
+        print_rule(&src, p);
+        print_bytes(&src[p.mark..src.len()]);
+        return p.family;
+    }
+    println();
+    emit(&src, p, b"        invariant #2 <= #0.len() && #0.len() == #1.len()");
+    println();
+    if p.family == 1 {
+        emit(&src, p, b"        invariant #3 <= #6");
+        println();
+        emit(&src, p, b"        invariant #3 == prefix(#0@.subrange(0, #2))");
+        println();
+        emit(&src, p, b"        invariant forall |k in 0..#2| #1[k] == prefix(#0@.subrange(0, k + 1))");
+    } else {
+        emit(&src, p, b"        invariant 1 <= #2");
+        println();
+        emit(&src, p, b"        invariant #3 == #0[#2 - 1] + #5");
+        println();
+        emit(&src, p, b"        invariant #1[0] == #0[0] + #5");
+        println();
+        emit(&src, p, b"        invariant forall |k in 1..#2| #1[k] == #0[k] + #0[k - 1] + #5 + #5");
+    }
+    println();
+    emit(&src, p, b"        decreases #0.len() - #2");
+    print_bytes(&src[p.mark..p.write]);
+    if p.family == 1 {
+        println();
+        emit(&src, p, b"        proof { assert #3 == prefix(#0@.subrange(0, #2 + 1)); }");
+    }
+    print_bytes(&src[p.write..src.len()]);
+    p.family
+}
+
+fn zero_rule() -> quad::Rule {
+    quad::Rule { curve: 0, mixed: 0, slope: 0, weight: 0, offset: 0 }
+}
+
+#[derive(Copy)]
+struct Number {
+    next: usize,
+    value: i32,
+}
+
+fn literal(src: &[u8], pos: usize) -> Number {
+    let bad = Number { next: 0, value: 0 };
+    if pos >= src.len() { return bad; }
+    let mut i = skip(&src, pos);
+    let begin = i;
+    let mut value = 0i32;
+    while i < src.len()
+        invariant i <= src.len() && 0 <= value && value <= 32768
+        decreases src.len() - i
+    {
+        let c = src[i];
+        if c < 48 || c > 57 { break; }
+        let n = value * 10 + (c as i32) - 48;
+        if n > 32768 { return bad; }
+        value = n;
+        i = i + 1;
+    }
+    if i == begin { return bad; }
+    Number { next: i, value: value }
+}
+
+#[derive(Copy)]
+struct Form {
+    next: usize,
+    coeff: [i16; 4],
+}
+
+// Normalize sums and differences into coefficients of the incoming
+// state, loop index, immutable input and constant, in that order.
+// Repeated terms are allowed. All bindings here come from the header.
+fn linear(src: &[u8], from: usize, ids: [Span; 10], initial: bool) -> Form {
+    let bad = Form { next: 0, coeff: [0i16; 4] };
+    let mut coeff = [0i16; 4];
+    let mut pos = from;
+    let mut first = true;
+    while pos < src.len()
+        decreases src.len() - pos
+    {
+        let mut names = ids;
+        let begin = skip(&src, pos);
+        if begin == src.len() { return bad; }
+        if !first && src[begin] == 59 { return Form { next: begin + 1, coeff: coeff }; }
+        let minus = src[begin] == 45;
+        let sign = minus || src[begin] == 43;
+        if !first && !sign { return bad; }
+        let term = if sign { begin + 1 } else { begin };
+        let mut kind = 3usize;
+        let mut stop = take(&src, term, b"(#1 as i64)", &mut names);
+        if stop != 0 {
+            kind = 2;
+        } else if !initial {
+            stop = take(&src, term, b"(#4 as i64)", &mut names);
+            if stop != 0 {
+                kind = 1;
+            } else {
+                stop = take(&src, term, b"#3", &mut names);
+                if stop != 0 { kind = 0; }
+            }
+        }
+        let mut scale = 1i32;
+        let mut factor = term;
+        if stop != 0 {
+            factor = take(&src, stop, b"*", &mut names);
+        }
+        if kind == 3 || factor != 0 {
+            let v = literal(&src, factor);
+            if v.next == 0 || v.value < 0 || v.value > 32768 { return bad; }
+            scale = v.value;
+            stop = v.next;
+        }
+        if kind > 3 || stop <= pos || stop > src.len() { return bad; }
+        let delta = if minus { -scale } else { scale };
+        let total = (coeff[kind] as i32) + delta;
+        if total < -32768 || total > 32767 { return bad; }
+        coeff[kind] = total as i16;
+        first = false;
+        pos = stop;
+    }
+    bad
+}
+
+// Probe two distinct inputs at initialization. Even an exact match
+// there cannot replace the independent successor coefficient check.
+fn project(t: carry::Loop, x: u16) -> Option<carry::Transition> {
+    let before = (t.seed as i64) * (x as i64) + (t.base as i64);
+    let after = (t.feedback as i64) * before + (t.input as i64) * (x as i64) + (t.bias as i64);
+    if before < -2147483648 || before > 2147483647 || after < -2147483648 || after > 2147483647 {
+        return None;
+    }
+    Some(carry::Transition { i: 0, x: x, before: before as i32, after: after as i32 })
+}
+
+fn scalar(src: &[u8]) -> Plan
+    ensures result.family == 0 || result.family >= 3 && result.family <= 6
+    ensures result.mark <= result.write && result.write <= src.len()
+{
+    let mut ids = [Span { start: 0, end: 0 }; 10];
+    let affine_start = take(&src, 0, b"pub fn #0(#1: u32, #2: u32) -> i64 { let mut #3: i64 =", &mut ids);
+    let start = if affine_start == 0 {
+        ids = [Span { start: 0, end: 0 }; 10];
+        take(&src, 0, b"pub fn #0(#1: u16, #2: u16) -> i64 { let mut #3: i64 =", &mut ids)
+    } else { affine_start };
+    if start == 0 { return higher(&src); }
+    let init = linear(&src, start, ids, true);
+    if init.next == 0 { return empty(); }
+    let mark = if affine_start == 0 {
+        take(&src, init.next, b"let mut #4: u16 = 0; while #4 < #2", &mut ids)
+    } else {
+        take(&src, init.next, b"let mut #4: u32 = 0; while #4 < #2", &mut ids)
+    };
+    if mark == 0 { return empty(); }
+    let body = take(&src, mark, b"{ #3 =", &mut ids);
+    if body == 0 { return empty(); }
+    let step = linear(&src, body, ids, false);
+    if step.next == 0 { return empty(); }
+    let finish = take(&src, step.next, b"#4 = #4 + 1; } #3 }", &mut ids);
+    if finish == 0 || skip(&src, finish) != src.len() { return empty(); }
+    if affine_start == 0 {
+        if step.coeff[0] != 1 { return empty(); }
+        let t = quad::Loop {
+            seed: init.coeff[2], base: init.coeff[3],
+            clock: step.coeff[1], input: step.coeff[2], bias: step.coeff[3],
+        };
+        // Run two steps at x = 0 and one at x = 1. Feed only the
+        // observed transitions to the fitter before checking against t.
+        let a = t.base as i64;
+        let b = a + (t.bias as i64);
+        let c = a + (t.seed as i64);
+        let rows = [
+            quad::Transition { i: 0, x: 0, before: a, after: b },
+            quad::Transition { i: 1, x: 0, before: b, after: b + (t.clock as i64) + (t.bias as i64) },
+            quad::Transition { i: 0, x: 1, before: c, after: c + (t.input as i64) + (t.bias as i64) },
+        ];
+        let p = match quad::discover(t, &rows) {
+            Some(v) => v,
+            None => { return empty(); },
+        };
+        return Plan { family: 4, mark: mark, write: mark, names: ids, rule: p, powers: [0i32; 5], delta: [0i16; 4] };
+    }
+    let loop_def = carry::Loop {
+        seed: init.coeff[2], base: init.coeff[3],
+        feedback: step.coeff[0], clock: step.coeff[1], input: step.coeff[2], bias: step.coeff[3],
+    };
+    let a = match project(loop_def, 0) { Some(v) => v, None => { return empty(); } };
+    let b = match project(loop_def, 1) { Some(v) => v, None => { return empty(); } };
+    let trace = [a, b];
+    let rule = match carry::discover(loop_def, &trace) {
+        Some(v) => v,
+        None => { return empty(); },
+    };
+    let p = quad::Rule {
+        curve: 0, mixed: 0, slope: rule.slope, weight: rule.weight, offset: rule.offset,
+    };
+    Plan { family: 3, mark: mark, write: mark, names: ids, rule: p, powers: [0i32; 5], delta: [0i16; 4] }
+}
+
+fn print_rule(src: &[u8], p: Plan)
+    uses io
+{
+    println();
+    emit(&src, p, b"        invariant #4 <= #2");
+    println();
+    if p.family == 4 {
+        // Bound each prefix independently of the learned polynomial.
+        emit(&src, p, b"        invariant -4294967296 * (#4 + 1) <= #3 <= 4294967296 * (#4 + 1)");
+        println();
+        emit(&src, p, b"        invariant 2 * #3 == (");
+        print_int(p.rule.curve as i64);
+        emit(&src, p, b") * #4 * (#4 - 1) + 2 * ((");
+        print_int(p.rule.mixed as i64);
+        emit(&src, p, b") * #4 * #1 + (");
+    } else {
+        emit(&src, p, b"        invariant #3 == (");
+    }
+    print_int(p.rule.slope as i64);
+    emit(&src, p, b") * #4 + (");
+    print_int(p.rule.weight as i64);
+    emit(&src, p, b") * #1 + (");
+    print_int(p.rule.offset as i64);
+    if p.family == 4 { print_str("))"); } else { print_str(")"); }
+    println();
+    emit(&src, p, b"        decreases #2 - #4");
+}
+
+// Read a constant, or up to three occurrences of the captured index
+// followed by an optional scalar. The sign belongs to the outer sum.
+#[derive(Copy)]
+struct Term {
+    next: usize,
+    degree: usize,
+    scale: i32,
+}
+
+fn term(src: &[u8], start: usize, ids: [Span; 10]) -> Term {
+    let mut names = ids;
+    let mut pos = start;
+    let mut degree = 0usize;
+    while degree < 3
+        invariant degree <= 3
+        decreases 3 - degree
+    {
+        let index = take(&src, pos, b"(#4 as i128)", &mut names);
+        if index == 0 { break; }
+        degree = degree + 1;
+        pos = take(&src, index, b"*", &mut names);
+        if pos == 0 { return Term { next: index, degree: degree, scale: 1 }; }
+    }
+    let n = literal(&src, pos);
+    Term { next: n.next, degree: degree, scale: n.value }
+}
+
+// Normalize signed additive terms, combining like powers and rejecting
+// an incomplete product or a partial coefficient outside i16.
+fn polynomial(src: &[u8], start: usize, ids: [Span; 10]) -> Form {
+    let bad = Form { next: 0, coeff: [0i16; 4] };
+    let mut coeff = [0i16; 4];
+    let mut pos = start;
+    while pos < src.len()
+        decreases src.len() - pos
+    {
+        let begin = skip(&src, pos);
+        if begin == src.len() { return bad; }
+        let c = src[begin];
+        if c == 59 && pos > start { return Form { next: begin + 1, coeff: coeff }; }
+        let signed = c == 45 || c == 43;
+        if pos != start && !signed { return bad; }
+        let from = if signed { begin + 1 } else { begin };
+        let part = term(&src, from, ids);
+        let k = part.degree;
+        if part.next <= pos || part.next > src.len() || k > 3 || part.scale < 0 || part.scale > 32768 {
+            return bad;
+        }
+        let delta = if c == 45 { -part.scale } else { part.scale };
+        let value = (coeff[k] as i32) + delta;
+        if value < -32768 || value > 32767 { return bad; }
+        coeff[k] = value as i16;
+        pos = part.next;
+    }
+    bad
+}
+
+fn increment(t: power::Loop, i: u16) -> i128
+    requires i <= 3
+    ensures -1310720 <= result <= 1310720
+{
+    let x = i as i128;
+    (((t.cubic as i128) * x + (t.square as i128)) * x
+        + (t.linear as i128)) * x + (t.bias as i128)
+}
+
+// Higher families accept a constant initial value and an index polynomial
+// computed independently of the incoming carry. The five observed states
+// determine the coefficients. The fitter also checks the parsed update.
+fn higher(src: &[u8]) -> Plan
+    ensures result.family == 0 || result.family == 5 || result.family == 6
+    ensures result.mark <= result.write && result.write <= src.len()
+{
+    let mut ids = [Span { start: 0, end: 0 }; 10];
+    let start = take(&src, 0, b"pub fn #0(#2: u16) -> i128 { let mut #3: i128 =", &mut ids);
+    if start == 0 { return empty(); }
+    let minus = take(&src, start, b"-", &mut ids);
+    let base = literal(&src, if minus == 0 { start } else { minus });
+    if base.next == 0 || base.value < 0 || base.value > 32768 { return empty(); }
+    let seed = if minus == 0 { base.value } else { -base.value };
+    if seed < -32768 || seed > 32767 { return empty(); }
+    let mark = take(&src, base.next, b"; let mut #4: u16 = 0; while #4 < #2", &mut ids);
+    if mark == 0 { return empty(); }
+    let body = take(&src, mark, b"{ let #1 =", &mut ids);
+    if body == 0 { return empty(); }
+    let step = polynomial(&src, body, ids);
+    if step.next < mark || step.next > src.len() { return empty(); }
+    let finish = take(&src, step.next, b"#3 = #3 + #1; #4 = #4 + 1; } #3 }", &mut ids);
+    if finish == 0 || skip(&src, finish) != src.len() { return empty(); }
+    let c = step.coeff;
+    if c[3] == 0 && c[2] == 0 { return empty(); }
+    let t = power::Loop { cubic: c[3], square: c[2], linear: c[1], bias: c[0], base: seed as i16 };
+    let v0 = seed as i128;
+    let v1 = v0 + increment(t, 0);
+    let v2 = v1 + increment(t, 1);
+    let v3 = v2 + increment(t, 2);
+    let v4 = v3 + increment(t, 3);
+    let trace = [v0, v1, v2, v3, v4];
+    let rule = match power::discover(t, &trace) {
+        Some(v) => v,
+        None => { return empty(); },
+    };
+    let family = if rule.quartic == 0 { 5u8 } else { 6u8 };
+    Plan {
+        family: family, mark: mark, write: step.next, names: ids, rule: zero_rule(),
+        powers: [rule.quartic, rule.cubic, rule.square, rule.linear, rule.constant],
+        delta: c,
+    }
+}
+
+fn print_higher(src: &[u8], p: Plan)
+    uses io
+{
+    println();
+    emit(&src, p, b"        invariant #4 <= #2");
+    println();
+    emit(&src, p, b"        invariant -9223372036854775808 * (#4 + 1) <= #3 <= 9223372036854775808 * (#4 + 1)");
+    println();
+    emit(&src, p, b"        invariant 12 * #3 == ((((");
+    print_int(p.powers[0] as i64);
+    emit(&src, p, b") * #4 + (");
+    print_int(p.powers[1] as i64);
+    emit(&src, p, b")) * #4 + (");
+    print_int(p.powers[2] as i64);
+    emit(&src, p, b")) * #4 + (");
+    print_int(p.powers[3] as i64);
+    emit(&src, p, b")) * #4 + (");
+    print_int(p.powers[4] as i64);
+    print_str(")");
+    println();
+    emit(&src, p, b"        decreases #2 - #4");
+    if p.mark <= p.write && p.write <= src.len() { print_bytes(&src[p.mark..p.write]); }
+    println();
+    print_str("        proof {");
+    println();
+    emit(&src, p, b"            power::advance(#4 as int, #3 as int, #1 as int,");
+    println();
+    print_str("                ");
+    let mut i = 4usize;
+    while i > 0
+        invariant i <= 4
+        decreases i
+    {
+        i = i - 1;
+        print_int(p.delta[i] as i64);
+        print_str(", ");
+    }
+    let mut j = 0usize;
+    while j < 5
+        invariant j <= 5
+        decreases 5 - j
+    {
+        if j != 0 { print_str(", "); }
+        print_int(p.powers[j] as i64);
+        j = j + 1;
+    }
+    print_str(");");
+    println();
+    print_str("        }");
+}
+
+// Width counts coefficients only through the last nonzero entry. The
+// source may contain arbitrarily many trailing zeros. Scan the decimal
+// digits directly so this analysis never narrows a signed i128 literal.
+#[derive(Copy)]
+struct Seed {
+    next: usize,
+    width: usize,
+}
+
+fn read_seed(src: &[u8], start: usize) -> Seed {
+    let bad = Seed { next: 0, width: 0 };
+    let mut names = [Span { start: 0, end: 0 }; 10];
+    let mut pos = start;
+    let mut count = 0usize;
+    let mut width = 0usize;
+    while pos < src.len()
+        invariant width <= count && count <= pos
+        decreases src.len() - pos
+    {
+        let minus = take(&src, pos, b"-", &mut names);
+        let first = if minus == 0 { pos } else { minus };
+        if first > src.len() { return bad; }
+        let mut i = skip(&src, first);
+        if i == src.len() || !digit(src[i]) { return bad; }
+        let mut nonzero = false;
+        while i < src.len()
+            invariant i <= src.len()
+            decreases src.len() - i
+        {
+            if !digit(src[i]) { break; }
+            if src[i] != 48 { nonzero = true; }
+            i = i + 1;
+        }
+        let suffix = take(&src, i, b"i128", &mut names);
+        if count == 0 && suffix == 0 { return bad; }
+        if suffix != 0 { i = suffix; }
+        count = count + 1;
+        if nonzero { width = count; }
+        let finish = take(&src, i, b"]", &mut names);
+        if finish > pos { return Seed { next: finish, width: width }; }
+        let after = take(&src, i, b",", &mut names);
+        if after <= pos { return bad; }
+        pos = after;
+    }
+    bad
+}
+
+// Keep the checked addition and failure path intact between the inserted
+// proofs. A nested scan has three more insertion points inside its body.
+#[derive(Copy)]
+struct Series {
+    plan: Plan,
+    entry: usize,
+    assign: usize,
+    finish: usize,
+    width: usize,
+}
+
+fn series(src: &[u8]) -> Series
+    ensures result.plan.family == 0 || result.plan.family == 7 || result.plan.family == 8
+{
+    let bad = Series { plan: empty(), entry: 0, assign: 0, finish: 0, width: 0 };
+    let mut ids = [Span { start: 0, end: 0 }; 10];
+    let start = take(&src, 0,
+        b"pub fn #0(#1: &mut [i128], #2: usize) -> bool { if #1.len() == 0 { return false; }", &mut ids);
+    if start == 0 {
+        // A static seed is copied once. Check that every iteration updates
+        // this same table using the same coefficients and current count.
+        ids = [Span { start: 0, end: 0 }; 10];
+        let begin = take(&src, 0,
+            b"pub fn #0(#2: usize) -> Option<i128> { let #9 = [", &mut ids);
+        if begin == 0 { return bad; }
+        let seed = read_seed(&src, begin);
+        if seed.next == 0 { return bad; }
+        let mark = take(&src, seed.next,
+            b"; let mut #1 = #9; let mut #3 = 0usize; while #3 < #2", &mut ids);
+        if mark == 0 { return bad; }
+        let close = take(&src, mark,
+            b"{ let #7 = basis::advance(&#9, #3, &mut #1); if !#7 { return None; } #3 = #3 + 1; }", &mut ids);
+        if close == 0 { return bad; }
+        let end = take(&src, close, b"Some(#1[0]) }", &mut ids);
+        if end == 0 || skip(&src, end) != src.len() { return bad; }
+        let p = Plan {
+            family: 8, mark: mark, write: close, names: ids,
+            rule: zero_rule(), powers: [0i32; 5], delta: [0i16; 4],
+        };
+        return Series { plan: p, entry: close, assign: close, finish: close, width: seed.width };
+    }
+
+    // For a mutable input, the seed is its entry value. Slot 9 is always
+    // the immutable coefficient table visible to the proof.
+    ids[9] = ids[1];
+    let outer = take(&src, start, b"let mut #3 = 0usize; while #3 < #2", &mut ids);
+    if outer == 0 { return bad; }
+    let inner = take(&src, outer, b"{ let mut #4 = 0usize; while #4 + 1 < #1.len()", &mut ids);
+    if inner == 0 { return bad; }
+    let entry = take(&src, inner, b"{", &mut ids);
+    if entry == 0 { return bad; }
+    let assign = take(&src, entry,
+        b"let #7 = match basis::add(#1[#4], #1[#4 + 1]) { Some(#8) => #8, None => { return false; }, };", &mut ids);
+    if assign == 0 { return bad; }
+    let finish = take(&src, assign, b"#1[#4] = #7; #4 = #4 + 1; }", &mut ids);
+    if finish == 0 { return bad; }
+    let end = take(&src, finish, b"#3 = #3 + 1; } true }", &mut ids);
+    if end == 0 || skip(&src, end) != src.len() { return bad; }
+    let p = Plan {
+        family: 7, mark: outer, write: inner, names: ids,
+        rule: zero_rule(), powers: [0i32; 5], delta: [0i16; 4],
+    };
+    Series { plan: p, entry: entry, assign: assign, finish: finish, width: 0 }
+}
+
+// Choose a quantifier variable distinct from every source identifier
+// that starts with k, including arbitrary user-selected counter names.
+fn print_index(src: &[u8], p: Plan)
+    uses io
+{
+    let mut length = 0usize;
+    let mut i = 0usize;
+    while i < p.names.len()
+        invariant i <= p.names.len()
+        decreases p.names.len() - i
+    {
+        let span = p.names[i];
+        if span.start < span.end && span.end <= src.len() && src[span.start] == 107 {
+            if length < span.end - span.start { length = span.end - span.start; }
+        }
+        i = i + 1;
+    }
+    print_str("k");
+    while length > 0
+        decreases length
+    {
+        print_str("_");
+        length = length - 1;
+    }
+}
+
+pub fn degree(src: &[u8]) -> Option<usize> {
+    let width = series(&src).width;
+    if width == 0 || width > src.len() { return None; }
+    Some(width - 1)
+}
+
+fn line(src: &[u8], p: Plan, text: &[u8])
+    uses io
+{
+    println();
+    emit(&src, p, &text);
+}
+
+fn annotate_series(src: &[u8]) -> u8
+    uses io
+    ensures result == 0 || result == 7 || result == 8
+{
+    let v = series(&src);
+    let p = v.plan;
+    if p.family == 0 || p.mark > p.write || p.write > v.entry || v.entry > v.assign
+        || v.assign > v.finish || v.finish > src.len() { return 0; }
+    print_bytes(&src[0..p.mark]);
+    if p.family == 8 {
+        line(&src, p, b"        invariant #3 <= #2 && #1.len() == #9.len()");
+        line(&src, p, b"        invariant forall |#8 in 0..#1.len()| #1[#8] == basis::value(#9@, #8, #3 as int)");
+        line(&src, p, b"        decreases #2 - #3");
+        print_bytes(&src[p.mark..p.write]);
+        line(&src, p, b"    proof { basis::head(#9@, #1@, #2 as int); }");
+        print_bytes(&src[p.write..src.len()]);
+        return p.family;
+    }
+    line(&src, p, b"        invariant #3 <= #2 && #1.len() > 0");
+    line(&src, p, b"        invariant forall |#8 in 0..#1.len()| #1[#8] == basis::value(#9@, #8, #3 as int)");
+    line(&src, p, b"        decreases #2 - #3");
+    print_bytes(&src[p.mark..p.write]);
+    line(&src, p, b"            invariant #4 < #1.len()");
+    line(&src, p, b"            invariant forall |#8 in 0..#4| #1[#8] == basis::value(#9@, #8, #3 + 1)");
+    line(&src, p, b"            invariant forall |#8 in #4..#1.len()| #1[#8] == basis::value(#9@, #8, #3 as int)");
+    line(&src, p, b"            decreases #1.len() - #4");
+    print_bytes(&src[p.write..v.entry]);
+    line(&src, p, b"            proof {");
+    line(&src, p, b"                assert #1[#4] == basis::value(#9@, #4 as int, #3 as int);");
+    line(&src, p, b"                assert #1[#4 + 1] == basis::value(#9@, #4 + 1, #3 as int);");
+    line(&src, p, b"            }");
+    print_bytes(&src[v.entry..v.assign]);
+    line(&src, p, b"            proof { assert #7 == basis::value(#9@, #4 as int, #3 + 1); }");
+    print_bytes(&src[v.assign..v.finish]);
+    line(&src, p, b"        proof {");
+    line(&src, p, b"            assert basis::value(#9@, #4 + 1, #3 as int) == 0;");
+    line(&src, p, b"            assert #1[#4] == basis::value(#9@, #4 as int, #3 as int);");
+    line(&src, p, b"            assert #1[#4] == basis::value(#9@, #4 as int, #3 + 1);");
+    line(&src, p, b"            assert forall |#8 in 0..#1.len()| #1[#8] == basis::value(#9@, #8, #3 + 1);");
+    line(&src, p, b"        }");
+    print_bytes(&src[v.finish..src.len()]);
+    p.family
+}
+
+// Flatten the coefficients of A(x,y) and B(x,y) + i*C(x,y). Six
+// slots per polynomial are ordered 1, x, y, x², xy, y². The index
+// factor, when present, selects the upper six slots.
+#[derive(Copy)]
+struct Surface {
+    next: usize,
+    coeff: [i16; 12],
+}
+
+#[derive(Copy)]
+struct Mixed {
+    plan: Plan,
+    seed: [i16; 12],
+    step: [i16; 12],
+}
+
+#[derive(Copy)]
+enum Factors { Seed, Increment, Coupled, Mutual }
+
+// Read factors in any order. Repeated parameter factors form squares.
+// The index is absent from the seed and may occur once in each update
+// term. For coupled loops the two factors are instead the first state
+// and the index. For mutual feedback both are old state values.
+// A numeric multiplier always ends the product.
+fn monomial(src: &[u8], start: usize, ids: [Span; 10], kind: Factors) -> Term {
+    let paired = match kind { Factors::Coupled => true, _ => false, };
+    let mutual = match kind { Factors::Mutual => true, _ => false, };
+    let allow_index = match kind { Factors::Increment => true, _ => false, };
+    let bad = Term { next: 0, degree: 0, scale: 0 };
+    let mut names = ids;
+    let mut pos = start;
+    let mut count = 0usize;
+    let mut ys = 0usize;
+    let mut indexed = false;
+    let mut factors = 0usize;
+    while factors < 3
+        invariant factors <= 3 && ys <= count && count <= 2
+        decreases 3 - factors
+    {
+        let mut next = if paired || mutual { take(&src, pos, b"#1", &mut names) }
+            else { take(&src, pos, b"(#1 as i128)", &mut names) };
+        if next != 0 {
+            if count == 2 { return bad; }
+            count = count + 1;
+        } else {
+            next = if mutual { take(&src, pos, b"#3", &mut names) }
+                else if paired { take(&src, pos, b"(#4 as i128)", &mut names) }
+                else { take(&src, pos, b"(#7 as i128)", &mut names) };
+            if next != 0 {
+                if count == 2 { return bad; }
+                count = count + 1;
+                ys = ys + 1;
+            } else {
+                if !allow_index || indexed { break; }
+                next = take(&src, pos, b"(#4 as i128)", &mut names);
+                if next == 0 { break; }
+                indexed = true;
+            }
+        }
+        let after = take(&src, next, b"*", &mut names);
+        factors = factors + 1;
+        if after == 0 {
+            let slot = if count == 2 { 3 + ys } else { count + ys };
+            return Term { next: next, degree: if indexed { slot + 6 } else { slot }, scale: 1 };
+        }
+        pos = after;
+    }
+    let n = literal(&src, pos);
+    let slot = if count == 2 { 3 + ys } else { count + ys };
+    Term { next: n.next, degree: if indexed { slot + 6 } else { slot }, scale: n.value }
+}
+
+fn surface(src: &[u8], start: usize, ids: [Span; 10], kind: Factors) -> Surface {
+    let bad = Surface { next: 0, coeff: [0i16; 12] };
+    let mut coeff = [0i16; 12];
+    let mut pos = start;
+    while pos < src.len()
+        decreases src.len() - pos
+    {
+        let begin = skip(&src, pos);
+        if begin == src.len() { return bad; }
+        let c = src[begin];
+        if c == 59 && pos > start { return Surface { next: begin + 1, coeff: coeff }; }
+        let signed = c == 45 || c == 43;
+        if pos != start && !signed { return bad; }
+        let from = if signed { begin + 1 } else { begin };
+        let part = monomial(&src, from, ids, kind);
+        let k = part.degree;
+        if k >= 12 || part.next <= pos || part.next > src.len() || part.scale < 0 || part.scale > 32768 {
+            return bad;
+        }
+        let delta = if c == 45 { -part.scale } else { part.scale };
+        let value = (coeff[k] as i32) + delta;
+        if value < -32768 || value > 32767 { return bad; }
+        coeff[k] = value as i16;
+        pos = part.next;
+    }
+    bad
+}
+
+// Require distinct bindings for the parameters, counter, carry and
+// temporary. Otherwise capture by spelling could hide a shadowed input.
+fn distinct(src: &[u8], ids: [Span; 10]) -> bool {
+    let mut i = 1usize;
+    while i < 10
+        invariant 1 <= i && i <= 10
+        decreases 10 - i
+    {
+        let x = ids[i];
+        if x.end > src.len() { return false; }
+        if x.start < x.end {
+            let mut j = 1usize;
+            while j < i
+                invariant j <= i && i <= 10
+                decreases i - j
+            {
+                let y = ids[j];
+                if y.start < y.end && y.end <= src.len() &&
+                    same(&src[x.start..x.end], &src[y.start..y.end]) { return false; }
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn multivariate(src: &[u8]) -> Mixed
+    ensures result.plan.family == 0 || result.plan.family == 9
+{
+    let bad = Mixed { plan: empty(), seed: [0i16; 12], step: [0i16; 12] };
+    let mut ids = [Span { start: 0, end: 0 }; 10];
+    let head = take(&src, 0,
+        b"pub fn #0(#1: u16, #7: u16, #2: u16) -> i128 { let mut #3: i128 =", &mut ids);
+    if head == 0 { return bad; }
+    let a = surface(&src, head, ids, Factors::Seed);
+    if a.next == 0 { return bad; }
+    let mark = take(&src, a.next, b"let mut #4: u16 = 0; while #4 < #2", &mut ids);
+    if mark == 0 { return bad; }
+    let body = take(&src, mark, b"{ let #9 =", &mut ids);
+    if body == 0 || !distinct(&src, ids) { return bad; }
+    let d = surface(&src, body, ids, Factors::Increment);
+    if d.next < mark || d.next > src.len() { return bad; }
+    let end = take(&src, d.next, b"#3 = #3 + #9; #4 = #4 + 1; } #3 }", &mut ids);
+    if end == 0 || skip(&src, end) != src.len() { return bad; }
+    let p = Plan {
+        family: 9, mark: mark, write: d.next, names: ids,
+        rule: zero_rule(), powers: [0i32; 5], delta: [0i16; 4],
+    };
+    Mixed { plan: p, seed: a.coeff, step: d.coeff }
+}
+
+// Include coefficients only for surviving monomials. Keep a single
+// canonical order so the same expressions can be reused in contracts.
+fn print_surface(src: &[u8], p: Plan, coeff: [i16; 12], offset: usize)
+    uses io
+    requires offset <= 6
+{
+    print_str("(");
+    let mut first = true;
+    let mut i = 0usize;
+    while i < 6
+        invariant i <= 6
+        decreases 6 - i
+    {
+        let v = coeff[offset + i] as i64;
+        if v != 0 {
+            if first {
+                if v < 0 { print_str("-"); }
+            } else if v < 0 {
+                print_str(" - ");
+            } else {
+                print_str(" + ");
+            }
+            let scale = if v < 0 { -v } else { v };
+            if scale != 1 || i == 0 {
+                print_int(scale);
+                if i != 0 { print_str(" * "); }
+            }
+            if i == 1 { emit(&src, p, b"#1"); }
+            if i == 2 { emit(&src, p, b"#7"); }
+            if i == 3 { emit(&src, p, b"#1 * #1"); }
+            if i == 4 { emit(&src, p, b"#1 * #7"); }
+            if i == 5 { emit(&src, p, b"#7 * #7"); }
+            first = false;
+        }
+        i = i + 1;
+    }
+    if first { print_str("0"); }
+    print_str(")");
+}
+
+fn annotate_mixed(src: &[u8]) -> u8
+    uses io
+    ensures result == 0 || result == 9
+{
+    let v = multivariate(&src);
+    let p = v.plan;
+    if p.family == 0 || p.mark > p.write || p.write > src.len() { return 0; }
+    print_bytes(&src[0..p.mark]);
+    line(&src, p, b"        invariant #4 <= #2");
+    line(&src, p, b"        invariant -1208925819614629174706176 * (#4 + 1) <= #3 <= 1208925819614629174706176 * (#4 + 1)");
+    line(&src, p, b"        invariant 2 * #3 == ");
+    print_surface(&src, p, v.step, 6);
+    emit(&src, p, b" * #4 * (#4 - 1)");
+    line(&src, p, b"            + 2 * (");
+    print_surface(&src, p, v.step, 0);
+    emit(&src, p, b" * #4 + ");
+    print_surface(&src, p, v.seed, 0);
+    print_str(")");
+    line(&src, p, b"        decreases #2 - #4");
+    print_bytes(&src[p.mark..p.write]);
+    line(&src, p, b"        proof {");
+    line(&src, p, b"            assert -1208925819614629174706176 <= #9 <= 1208925819614629174706176;");
+    line(&src, p, b"            mixed::advance(#4 as int, #3 as int, #9 as int,");
+    line(&src, p, b"                ");
+    print_surface(&src, p, v.seed, 0);
+    print_str(", ");
+    print_surface(&src, p, v.step, 0);
+    print_str(", ");
+    print_surface(&src, p, v.step, 6);
+    print_str(");");
+    line(&src, p, b"        }");
+    print_bytes(&src[p.write..src.len()]);
+    p.family
+}
+
+// The first state follows x(i) = start + stride*i. The second state
+// accumulates a quadratic in the first state and the current index.
+#[derive(Copy)]
+struct Coupled {
+    plan: Plan,
+    start: i16,
+    stride: i16,
+    delta: [i64; 3],
+    numerator: [i64; 4],
+}
+
+// Read one signed i16, requiring an explicit sign in an update.
+// The semicolon belongs to this production.
+fn signed_literal(src: &[u8], pos: usize, update: bool) -> Number
+    ensures -32768 <= result.value && result.value <= 32767
+    ensures result.next <= src.len()
+{
+    let bad = Number { next: 0, value: 0 };
+    if pos >= src.len() { return bad; }
+    let j = skip(&src, pos);
+    if j == src.len() { return bad; }
+    let negative = src[j] == 45;
+    let signed = negative || src[j] == 43;
+    if update && !signed { return bad; }
+    let n = literal(&src, if signed { j + 1 } else { j });
+    if n.next == 0 || n.next > src.len() || n.value < 0 || n.value > 32768 { return bad; }
+    let value = if negative { -n.value } else { n.value };
+    if value > 32767 { return bad; }
+    let end = skip(&src, n.next);
+    if end == src.len() || src[end] != 59 { return bad; }
+    Number { next: end + 1, value: value }
+}
+
+// The read of x happens when the temporary is computed. A write between
+// that read and the use of the temporary must not change its meaning.
+fn coupled(src: &[u8]) -> Coupled
+    ensures result.plan.family == 0 || result.plan.family == 10 || result.plan.family == 11
+{
+    let bad = Coupled { plan: empty(), start: 0, stride: 0, delta: [0i64; 3], numerator: [0i64; 4] };
+    let mut ids = [Span { start: 0, end: 0 }; 10];
+    let head = take(&src, 0, b"pub fn #0(#2: u16) -> [i128; 2] { let mut #1: i128 =", &mut ids);
+    if head == 0 { return bad; }
+    let x = signed_literal(&src, head, false);
+    if x.next == 0 { return bad; }
+    let init = take(&src, x.next, b"let mut #3: i128 =", &mut ids);
+    if init == 0 { return bad; }
+    let y = signed_literal(&src, init, false);
+    if y.next == 0 { return bad; }
+    let mark = take(&src, y.next, b"let mut #4: u16 = 0; while #4 < #2", &mut ids);
+    if mark == 0 { return bad; }
+    let body = take(&src, mark, b"{", &mut ids);
+    if body == 0 { return bad; }
+    let lead = take(&src, body, b"#1 = #1", &mut ids);
+    let updated = lead != 0;
+    let mut step = Number { next: 0, value: 0 };
+    let mut pos = body;
+    if updated {
+        step = signed_literal(&src, lead, true);
+        if step.next == 0 { return bad; }
+        pos = step.next;
+    }
+    let assign = take(&src, pos, b"let #9 =", &mut ids);
+    if assign == 0 || !distinct(&src, ids) { return bad; }
+    let change = surface(&src, assign, ids, Factors::Coupled);
+    if change.next < mark || change.next > src.len() { return bad; }
+    let d = change.coeff;
+    if d[1] == 0 && d[3] == 0 && d[4] == 0 { return bad; }
+    pos = change.next;
+    if !updated {
+        let middle = take(&src, pos, b"#1 = #1", &mut ids);
+        if middle != 0 {
+            step = signed_literal(&src, middle, true);
+            if step.next == 0 { return bad; }
+            pos = step.next;
+        }
+    }
+    let store = take(&src, pos, b"#3 = #3 + #9;", &mut ids);
+    if store == 0 { return bad; }
+    pos = store;
+    if step.next == 0 {
+        let tail = take(&src, store, b"#1 = #1", &mut ids);
+        if tail == 0 { return bad; }
+        step = signed_literal(&src, tail, true);
+        if step.next == 0 { return bad; }
+        pos = step.next;
+    }
+    let end = take(&src, pos, b"#4 = #4 + 1; } [#1, #3] }", &mut ids);
+    if end == 0 || skip(&src, end) != src.len() || step.value == 0 { return bad; }
+
+    if step.value < -32768 || step.value > 32767 { return bad; }
+    let p = Plan {
+        family: if updated { 11u8 } else { 10u8 }, mark: mark, write: change.next, names: ids,
+        rule: zero_rule(), powers: [0i32; 5], delta: [0i16; 4],
+    };
+    integrate(p, x.value as i16, step.value as i16, y.value as i16, d)
+}
+
+// Substitute origin + stride*i into d0 + d1*x + d2*i + d3*x²
+// + d4*x*i + d5*i². Only the read position affects the origin.
+fn integrate(p: Plan, start: i16, stride: i16, base: i16, d: [i16; 12]) -> Coupled
+    ensures result.plan.family == p.family
+{
+    let s = stride as i64;
+    let origin = (start as i64) + if p.family == 11 { s } else { 0i64 };
+    let a = (d[3] as i64) * s * s + (d[4] as i64) * s + (d[5] as i64);
+    let b = 2 * (d[3] as i64) * origin * s + (d[4] as i64) * origin
+        + (d[1] as i64) * s + (d[2] as i64);
+    let c = (d[3] as i64) * origin * origin + (d[1] as i64) * origin + (d[0] as i64);
+    Coupled {
+        plan: p, start: start, stride: stride, delta: [a, b, c],
+        numerator: [2 * a, 3 * (b - a), a - 3 * b + 6 * c, 6 * (base as i64)],
+    }
+}
+
+fn annotate_coupled(src: &[u8]) -> u8
+    uses io
+    ensures result == 0 || result == 10 || result == 11
+{
+    let v = coupled(&src);
+    let p = v.plan;
+    if p.family == 0 || p.mark > p.write || p.write > src.len() { return 0; }
+    print_bytes(&src[0..p.mark]);
+    line(&src, p, b"        invariant #4 <= #2");
+    line(&src, p, b"        invariant #1 == ");
+    print_int(v.start as i64);
+    print_str(" + (");
+    print_int(v.stride as i64);
+    emit(&src, p, b") * #4");
+    line(&src, p, b"        invariant -2147483648 <= #1 <= 2147483648");
+    line(&src, p, b"        invariant -79228162514264337593543950336 * (#4 + 1) <= #3 <= 79228162514264337593543950336 * (#4 + 1)");
+    line(&src, p, b"        invariant 6 * #3 == (((");
+    print_int(v.numerator[0]);
+    emit(&src, p, b") * #4 + (");
+    print_int(v.numerator[1]);
+    emit(&src, p, b")) * #4 + (");
+    print_int(v.numerator[2]);
+    emit(&src, p, b")) * #4 + (");
+    print_int(v.numerator[3]);
+    print_str(")");
+    line(&src, p, b"        decreases #2 - #4");
+    print_bytes(&src[p.mark..p.write]);
+    line(&src, p, b"        proof {");
+    line(&src, p, b"            coupled::advance(#4 as int, #3 as int, #9 as int,");
+    line(&src, p, b"                ");
+    let mut k = 0usize;
+    while k < 7
+        invariant k <= 7
+        decreases 7 - k
+    {
+        if k != 0 { print_str(", "); }
+        if k < 3 { print_int(v.delta[k]); }
+        else { print_int(v.numerator[k - 3]); }
+        k = k + 1;
+    }
+    print_str(");");
+    line(&src, p, b"        }");
+    print_bytes(&src[p.write..src.len()]);
+    p.family
+}
+
+// For simultaneous assignments, represent twice each state by
+// (a*i + b)*i + 2*base. The signed coefficients bound both simulation
+// and the intermediate products in the symbolic identity test.
+#[derive(Copy)]
+struct Curve {
+    a: i16,
+    b: i16,
+    base: i16,
+}
+
+#[derive(Copy)]
+struct Feedback {
+    plan: Plan,
+    x: Curve,
+    y: Curve,
+    first: [i16; 12],
+    second: [i16; 12],
+}
+
+fn image(d: [i16; 12], x: i64, y: i64) -> i64
+    requires -65536 <= x <= 65536 && -65536 <= y <= 65536
+{
+    (d[0] as i64) + (d[1] as i64) * x + (d[2] as i64) * y
+        + (d[3] as i64) * x * x + (d[4] as i64) * x * y + (d[5] as i64) * y * y
+}
+
+// Finite differences only propose a curve. A zero leading coefficient
+// also signals a rejected fit in this strictly quadratic family.
+fn curve(base: i16, one: i64, two: i64) -> Curve {
+    let bad = Curve { a: 0, b: 0, base: 0 };
+    if one < -65536 || one > 65536 || two < -131072 || two > 131072 { return bad; }
+    let a = two - 2 * one + (base as i64);
+    let b = 2 * (one - (base as i64)) - a;
+    if a < -32768 || a > 32767 || b < -32768 || b > 32767 { return bad; }
+    Curve { a: a as i16, b: b as i16, base: base }
+}
+
+// The homogeneous quadratic must be h*(a*y-d*x)^2/a^2. Along the two
+// fitted curves, 2*(a*y-d*x) = slope*i + offset. Compare the square,
+// linear and constant coefficients after substitution with the shifted
+// target. This check covers every index, not just the training steps.
+fn preserves(x: Curve, y: Curve, row: [i16; 12], next: Curve) -> bool {
+    let a = x.a as i128;
+    let b = x.b as i128;
+    let c = 2 * (x.base as i128);
+    let d = y.a as i128;
+    let e = y.b as i128;
+    let f = 2 * (y.base as i128);
+    let slope = a * e - d * b;
+    if a == 0 || d == 0 || slope == 0 { return false; }
+    let h = row[5] as i128;
+    if h == 0 || a * a * (row[3] as i128) != h * d * d || a * (row[4] as i128) != -2 * h * d {
+        return false;
+    }
+    let offset = a * f - d * c;
+    let scale = 4 * a * a;
+    let u = row[1] as i128;
+    let v = row[2] as i128;
+    let p = next.a as i128;
+    let q = next.b as i128;
+    let r = 2 * (next.base as i128);
+    2 * h * slope * slope + scale * (u * a + v * d) == scale * p
+        && 4 * h * slope * offset + scale * (u * b + v * e) == scale * (2 * p + q)
+        && 2 * h * offset * offset + scale * (2 * (row[0] as i128) + u * c + v * f)
+            == scale * (p + q + r)
+}
+
+fn feedback(src: &[u8]) -> Feedback
+    ensures result.plan.family == 0 || result.plan.family == 12
+{
+    let zero = Curve { a: 0, b: 0, base: 0 };
+    let bad = Feedback { plan: empty(), x: zero, y: zero, first: [0i16; 12], second: [0i16; 12] };
+    let mut ids = [Span { start: 0, end: 0 }; 10];
+    let head = take(&src, 0, b"pub fn #0(#2: u16) -> [i128; 2] { let mut #1: i128 =", &mut ids);
+    if head == 0 { return bad; }
+    let x = signed_literal(&src, head, false);
+    if x.next == 0 { return bad; }
+    let init = take(&src, x.next, b"let mut #3: i128 =", &mut ids);
+    if init == 0 { return bad; }
+    let y = signed_literal(&src, init, false);
+    if y.next == 0 { return bad; }
+    let mark = take(&src, y.next, b"let mut #4: u16 = 0; while #4 < #2", &mut ids);
+    if mark == 0 { return bad; }
+
+    // Bind both right-hand sides before either state can be overwritten.
+    let first = take(&src, mark, b"{ let #9 =", &mut ids);
+    if first == 0 { return bad; }
+    let u = surface(&src, first, ids, Factors::Mutual);
+    if u.next == 0 { return bad; }
+    let second = take(&src, u.next, b"let #7 =", &mut ids);
+    if second == 0 || !distinct(&src, ids) { return bad; }
+    let v = surface(&src, second, ids, Factors::Mutual);
+    if v.next < mark || v.next > src.len() { return bad; }
+    let end = take(&src, v.next, b"#1 = #9; #3 = #7; #4 = #4 + 1; } [#1, #3] }", &mut ids);
+    if end == 0 || skip(&src, end) != src.len() { return bad; }
+
+    let first_x = image(u.coeff, x.value as i64, y.value as i64);
+    let first_y = image(v.coeff, x.value as i64, y.value as i64);
+    if first_x < -65536 || first_x > 65536 || first_y < -65536 || first_y > 65536 { return bad; }
+    let cx = curve(x.value as i16, first_x, image(u.coeff, first_x, first_y));
+    let cy = curve(y.value as i16, first_y, image(v.coeff, first_x, first_y));
+    if !preserves(cx, cy, u.coeff, cx) || !preserves(cx, cy, v.coeff, cy) { return bad; }
+    let p = Plan {
+        family: 12, mark: mark, write: v.next, names: ids,
+        rule: zero_rule(), powers: [0i32; 5], delta: [0i16; 4],
+    };
+    Feedback { plan: p, x: cx, y: cy, first: u.coeff, second: v.coeff }
+}
+
+fn print_curve(src: &[u8], p: Plan, rule: Curve, shifted: bool)
+    uses io
+{
+    print_str("((");
+    print_int(rule.a as i64);
+    if shifted { emit(&src, p, b") * (#4 + 1) + ("); }
+    else { emit(&src, p, b") * #4 + ("); }
+    print_int(rule.b as i64);
+    if shifted { emit(&src, p, b")) * (#4 + 1) + ("); }
+    else { emit(&src, p, b")) * #4 + ("); }
+    print_int(2 * (rule.base as i64));
+    print_str(")");
+}
+
+fn print_transition(src: &[u8], fit: Feedback, second: bool)
+    uses io
+{
+    let p = fit.plan;
+    let row = if second { fit.second } else { fit.first };
+    let target = if second { fit.y } else { fit.x };
+    let a = fit.x.a as i64;
+    let d = fit.y.a as i64;
+    let slope = a * (fit.y.b as i64) - d * (fit.x.b as i64);
+    let offset = 2 * (a * (fit.y.base as i64) - d * (fit.x.base as i64));
+    line(&src, p, b"            mutual::advance(");
+    print_int(4 * a * a);
+    if second { emit(&src, p, b", #7 as int, 2 * (("); }
+    else { emit(&src, p, b", #9 as int, 2 * (("); }
+    print_int(a);
+    emit(&src, p, b") * #3 - (");
+    print_int(d);
+    emit(&src, p, b") * #1), (");
+    print_int(slope);
+    emit(&src, p, b") * #4 + (");
+    print_int(offset);
+    print_str("),");
+    line(&src, p, b"                #1 as int, #3 as int, ");
+    print_curve(&src, p, fit.x, false);
+    print_str(", ");
+    print_curve(&src, p, fit.y, false);
+    print_str(",");
+    line(&src, p, b"                ");
+    print_int(row[0] as i64);
+    print_str(", ");
+    print_int(row[1] as i64);
+    print_str(", ");
+    print_int(row[2] as i64);
+    print_str(", ");
+    print_int(row[5] as i64);
+    print_str(", ");
+    print_curve(&src, p, target, true);
+    print_str(");");
+    line(&src, p, b"            mutual::bound(#4 + 1, ");
+    if second { emit(&src, p, b"#7 as int, "); }
+    else { emit(&src, p, b"#9 as int, "); }
+    print_int(target.a as i64);
+    print_str(", ");
+    print_int(target.b as i64);
+    print_str(", ");
+    print_int(2 * (target.base as i64));
+    print_str(");");
+}
+
+fn annotate_feedback(src: &[u8]) -> u8
+    uses io
+    ensures result == 0 || result == 12
+{
+    let v = feedback(&src);
+    let p = v.plan;
+    if p.family == 0 || p.mark > p.write || p.write > src.len() { return 0; }
+    print_bytes(&src[0..p.mark]);
+    line(&src, p, b"        invariant #4 <= #2");
+    line(&src, p, b"        invariant -281474976710656 <= #1 <= 281474976710656");
+    line(&src, p, b"        invariant -281474976710656 <= #3 <= 281474976710656");
+    line(&src, p, b"        invariant 2 * #1 == ");
+    print_curve(&src, p, v.x, false);
+    line(&src, p, b"        invariant 2 * #3 == ");
+    print_curve(&src, p, v.y, false);
+    line(&src, p, b"        decreases #2 - #4");
+    print_bytes(&src[p.mark..p.write]);
+    line(&src, p, b"        proof {");
+    print_transition(&src, v, false);
+    print_transition(&src, v, true);
+    line(&src, p, b"        }");
+    print_bytes(&src[p.write..src.len()]);
+    p.family
+}

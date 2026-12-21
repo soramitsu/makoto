@@ -3,6 +3,7 @@
 use super::super::{
     hidden_emit,
     rows::{self, Rows},
+    sequence::{End, Readout},
 };
 use super::*;
 use makoto_core::{TypeDef, TypeId};
@@ -174,7 +175,7 @@ pub(super) fn propose(
         Scope::Root
     };
     let record = layout.record(t.program);
-    let labels = if t.learned_length {
+    let labels = if t.output_length != OutputLength::Aligned {
         fit.row_labels(layout.width)
     } else {
         let mut values = fit.labels.chunks_exact(layout.width);
@@ -194,7 +195,166 @@ pub(super) fn propose(
             continue;
         }
         let mut candidates = vec![];
-        if t.learned_length {
+        let predict =
+            |apply: &dyn Fn(usize, &Graph) -> Option<Vec<u8>>| -> Result<Vec<i64>, String> {
+                let mut predictions = Vec::with_capacity(fit.labels.len());
+                for (i, (g, expected)) in graphs.iter().zip(&labels).enumerate() {
+                    let flat = apply(i, g).ok_or("invalid graph decoder")?;
+                    if flat.len() != expected.len() * layout.width {
+                        return Err("wrong predicted graph sequence length".into());
+                    }
+                    predictions.extend(flat.into_iter().map(i64::from));
+                }
+                Ok(predictions)
+            };
+        if let Some(id) = t.stop_predicate {
+            let limits = fit.horizons();
+            let arg = limits.as_ref().and_then(|_| t.args.last().copied());
+            for (network, decoder, generated) in custom::fit(t.program, id, |callback| {
+                makoto_learn::sequence::predicate::fit_graph_until(
+                    graphs,
+                    &labels,
+                    nodes,
+                    edges,
+                    hops,
+                    width,
+                    layout.width,
+                    limits.as_deref(),
+                    callback,
+                )
+            })? {
+                if generated.len() != labels.len()
+                    || generated
+                        .iter()
+                        .zip(&labels)
+                        .any(|(a, b)| a.len() != b.len() * layout.width)
+                {
+                    return Err("wrong predicted graph predicate length".into());
+                }
+                let predictions = generated.into_iter().flatten().map(i64::from).collect();
+                candidates.push((
+                    network,
+                    None,
+                    Some((decoder, End::Function(&t.program.func(id).name, arg))),
+                    predictions,
+                ));
+            }
+        } else if matches!(
+            fit.output_length,
+            OutputLength::Function | OutputLength::Generalize
+        ) {
+            let limits = fit.horizons();
+            let arg = limits.as_ref().and_then(|_| t.args.last().copied());
+
+            let symbolic = fit.output_length == OutputLength::Generalize;
+            let train = if symbolic {
+                makoto_learn::sequence::function::fit_graph_generalizing
+            } else {
+                makoto_learn::sequence::function::fit_graph
+            };
+            for fitted in train(
+                graphs,
+                &labels,
+                nodes,
+                edges,
+                hops,
+                width,
+                layout.width,
+                limits.as_deref(),
+            )? {
+                let predictions =
+                    predict(&|i, g| fitted.predict_flat(g, limits.as_ref().map(|s| s[i])))?;
+                candidates.push((
+                    fitted.network,
+                    None,
+                    Some((fitted.decoder, End::Learned(fitted.function, arg, symbolic))),
+                    predictions,
+                ));
+            }
+        } else if fit.output_length == OutputLength::Predicate {
+            let limits = fit.horizons();
+            let arg = limits.as_ref().and_then(|_| t.args.last().copied());
+            for fitted in makoto_learn::sequence::predicate::fit_graph(
+                graphs,
+                &labels,
+                nodes,
+                edges,
+                hops,
+                width,
+                layout.width,
+                limits.as_deref(),
+            )? {
+                let predictions =
+                    predict(&|i, g| fitted.predict_flat(g, limits.as_ref().map(|s| s[i])))?;
+                candidates.push((
+                    fitted.network,
+                    None,
+                    Some((fitted.decoder, End::Predicate(fitted.predicate, arg))),
+                    predictions,
+                ));
+            }
+        } else if fit.output_length == OutputLength::Stop {
+            let limits = fit.horizons();
+            let arg = limits.as_ref().and_then(|_| t.args.last().copied());
+            for fitted in makoto_learn::sequence::stop::fit_graph(
+                graphs,
+                &labels,
+                nodes,
+                edges,
+                hops,
+                width,
+                layout.width,
+                limits.as_deref(),
+            )? {
+                let predictions =
+                    predict(&|i, g| fitted.predict_flat(g, limits.as_ref().map(|s| s[i])))?;
+                candidates.push((
+                    fitted.network,
+                    None,
+                    Some((fitted.decoder, End::Stop(fitted.stop, arg))),
+                    predictions,
+                ));
+            }
+        } else if fit.output_length == OutputLength::Stream {
+            let horizons = fit.horizons();
+            for fitted in makoto_learn::sequence::stream::fit_graph(
+                graphs,
+                &labels,
+                nodes,
+                edges,
+                hops,
+                width,
+                layout.width,
+                horizons.as_deref(),
+            )? {
+                let predictions =
+                    predict(&|i, g| fitted.predict_flat(g, horizons.as_ref().map(|s| s[i])))?;
+                candidates.push((
+                    fitted.network,
+                    None,
+                    Some((fitted.decoder, End::Count(fitted.count))),
+                    predictions,
+                ));
+            }
+        } else if fit.output_length == OutputLength::Sequence {
+            for fitted in makoto_learn::sequence::fit_graph(
+                graphs,
+                &labels,
+                nodes,
+                edges,
+                hops,
+                width,
+                layout.width,
+            )? {
+                let predictions = predict(&|_, g| fitted.predict_flat(g))?;
+                candidates.push((
+                    fitted.network,
+                    None,
+                    Some((fitted.decoder, End::Byte)),
+                    predictions,
+                ));
+            }
+        } else if t.output_length == OutputLength::Learned {
             for fitted in makoto_learn::length::fit_graph(
                 graphs,
                 &labels,
@@ -214,7 +374,7 @@ pub(super) fn propose(
                     }
                     predictions.extend(flat.into_iter().map(i64::from));
                 }
-                candidates.push((fitted.network, Some(fitted.gate), predictions));
+                candidates.push((fitted.network, Some(fitted.gate), None, predictions));
             }
         } else {
             for model in hidden_graph::fit_multi(graphs, &labels, nodes, edges, hops, width, scope)?
@@ -226,10 +386,10 @@ pub(super) fn propose(
                         .ok_or("invalid graph output model")?;
                     predictions.extend(output.into_iter().flatten().map(i64::from));
                 }
-                candidates.push((model, None, predictions));
+                candidates.push((model, None, None, predictions));
             }
         }
-        for (model, gate, predictions) in candidates {
+        for (model, gate, decoder, predictions) in candidates {
             let layers = model
                 .layers
                 .iter()
@@ -248,15 +408,25 @@ pub(super) fn propose(
             if let Some(gate) = gate {
                 rows::record_gate(&mut params, gate);
             }
+            let decoder = decoder.as_ref().map(|(decoder, end)| Readout {
+                decoder,
+                end: end.read(),
+            });
+            if let Some(d) = decoder {
+                d.record(&mut params, "clipped-sum");
+            }
             let (code, alternative) = if let Some(rows) = layout.rows {
                 hidden_emit::emit_rows(
                     &model,
                     &t.args,
                     &t.prefix,
                     teacher,
-                    rows,
-                    gate,
-                    t.core_identity,
+                    hidden_emit::VectorOutput {
+                        rows,
+                        gate,
+                        decoder,
+                        all_inputs: t.all_inputs,
+                    },
                 )?
             } else {
                 hidden_emit::emit_multi(

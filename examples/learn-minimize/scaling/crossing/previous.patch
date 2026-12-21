@@ -1,0 +1,326 @@
+--- a/minimize.rs
++++ b/minimize.rs
+@@ -241,15 +241,10 @@
+     let mut rng = SEED;
+     // The sum of the first d odd weights is d². Reuse that factor
+     // for both corners and the midpoint on boxes with equal spans.
+-    let uniform = maxes.first().copied().filter(|&m| {
+-        // Combine differences within each group to allow vectorization
+-        // while still stopping early when spans differ.
+-        let (groups, rest) = maxes.as_chunks::<32>();
+-        groups
+-            .iter()
+-            .all(|row| row.iter().fold(0u128, |bits, &v| bits | (v ^ m)) == 0)
+-            && rest.iter().all(|&v| v == m)
+-    });
++    let uniform = maxes
++        .first()
++        .copied()
++        .filter(|&m| maxes.iter().all(|&v| v == m));
+     let mut active = Vec::with_capacity(maxes.len());
+     let initial = if let Some(m) = uniform {
+         if m != 0 {
+@@ -439,8 +434,7 @@
+ 
+ const SEED: u64 = 0x6d616b6f746f;
+ const STRIDE: u64 = 0x9e3779b97f4a7c15;
+-// SplitMix64, shared with the recording sampler. Widen for box coordinates.
+-pub(super) const fn word(state: &mut u64) -> u128 {
++const fn word(state: &mut u64) -> u128 {
+     *state = state.wrapping_add(STRIDE);
+     let mut z = *state;
+     z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+@@ -470,15 +464,14 @@
+ // one place, the observation log, rather than duplicating every wide input.
+ struct Visited {
+     keys: Vec<u128>,
+-    // Use one-based links so a zero-filled table has no entries.
+-    // Keys and observations use the same zero-based row number.
+-    // The number of slots is a power of two and the load at most 1/2.
++    // Buckets contain indices into keys and the observation log. Keep
++    // the number of slots a power of two and the load at most 1/2.
+     heads: Vec<usize>,
+     previous: Vec<usize>,
+ }
+ 
+ impl Visited {
+-    const END: usize = 0;
++    const END: usize = usize::MAX;
+ 
+     fn new(budget: usize) -> Self {
+         let capacity = budget.min(INITIAL_CAPACITY);
+@@ -516,26 +509,19 @@
+     }
+ 
+     fn contains(&self, model: &Surrogate, x: &[u128], key: u128) -> bool {
+-        self.match_at(model, x, key, Self::bucket(key, self.heads.len()))
+-    }
+-
+-    fn match_at(&self, model: &Surrogate, x: &[u128], key: u128, slot: usize) -> bool {
+-        let mut link = self.heads[slot];
+-        while link != Self::END {
+-            let i = link - 1;
++        let mut i = self.heads[Self::bucket(key, self.heads.len())];
++        while i != Self::END {
+             if self.keys[i] == key && model.observations[i].input == x {
+                 return true;
+             }
+-            link = self.previous[i];
++            i = self.previous[i];
+         }
+         false
+     }
+ 
+-    #[inline(always)]
+     fn insert(&mut self, model: &Surrogate, x: &[u128], key: u128) -> bool {
+         debug_assert_eq!(key, Self::key(x));
+-        let mut slot = Self::bucket(key, self.heads.len());
+-        if self.match_at(model, x, key, slot) {
++        if self.contains(model, x, key) {
+             return false;
+         }
+         if 2 * self.keys.len() == self.heads.len() {
+@@ -546,14 +532,12 @@
+             self.heads.resize(len, Self::END);
+             for (i, &prior) in self.keys.iter().enumerate() {
+                 let slot = Self::bucket(prior, len);
+-                self.previous[i] = std::mem::replace(&mut self.heads[slot], i + 1);
++                self.previous[i] = std::mem::replace(&mut self.heads[slot], i);
+             }
+-            slot = Self::bucket(key, len);
+         }
+-        self.previous.push(std::mem::replace(
+-            &mut self.heads[slot],
+-            self.keys.len() + 1,
+-        ));
++        let slot = Self::bucket(key, self.heads.len());
++        self.previous
++            .push(std::mem::replace(&mut self.heads[slot], self.keys.len()));
+         self.keys.push(key);
+         true
+     }
+--- a/minimize/block.rs
++++ b/minimize/block.rs
+@@ -60,13 +60,12 @@
+ }
+ 
+ // Reuse initial permutations when searches alternate between dimensions.
+-// Twelve slots for up to 1024 axes and one for up to 2048 use at most 28 KiB
++// Six slots for up to 1024 axes and one for up to 2048 use at most 16 KiB
+ // of packed indices per thread. No spans, costs or observations are cached.
+ fn first_order(axes: &mut [usize], rng: &mut u64) -> bool {
+-    const SMALL: usize = 12;
+     thread_local! {
+-        static ORDERS: std::cell::RefCell<[Vec<u16>; SMALL + 1]> = const {
+-            std::cell::RefCell::new([const { Vec::new() }; SMALL + 1])
++        static ORDERS: std::cell::RefCell<[Vec<u16>; 7]> = const {
++            std::cell::RefCell::new([const { Vec::new() }; 7])
+         };
+     }
+     const LIMIT: usize = 2048;
+@@ -84,11 +83,11 @@
+         && ORDERS
+             .try_with(|slot| {
+                 let mut orders = slot.borrow_mut();
+-                // Keep the twelve most recently used small permutations.
+-                // Check lengths directly so any set of twelve sizes can share
++                // Keep the six most recently used small permutations.
++                // Check lengths directly so any set of six sizes can share
+                 // the cache, regardless of their spacing.
+                 let saved = if axes.len() <= LIMIT / 2 {
+-                    let small = &mut orders[..SMALL];
++                    let small = &mut orders[..6];
+                     let index = small
+                         .iter()
+                         .position(|v| v.len() == axes.len())
+@@ -96,7 +95,7 @@
+                     small[..=index].rotate_right(1);
+                     &mut small[0]
+                 } else {
+-                    &mut orders[SMALL]
++                    &mut orders[6]
+                 };
+                 if saved.len() == axes.len() {
+                     for (axis, &j) in axes.iter_mut().zip(saved.iter()) {
+@@ -340,16 +339,8 @@
+                 Projection::consider(&model.observations, self.axes.len(), self.uniform_word)
+                     .map(Box::new);
+         }
+-        if let Some(projection) = self.projection.as_mut() {
+-            if count == Projection::RECOVERY
+-                && projection.start == Projection::DELAYED
+-                && self.axes.len() > 2 * Projection::RECOVERY
+-            {
+-                projection.review_wait(&model.observations, best);
+-            }
+-            if projection.start <= count {
+-                return projection.next(model, best, &self.axes, rng, seen);
+-            }
++        if let Some(projection) = self.projection.as_mut().filter(|p| p.start <= count) {
++            return projection.next(model, best, &self.axes, rng, seen);
+         }
+         let best = self.incumbent(&model.observations, best, rng);
+         if self.start.is_none() {
+@@ -519,9 +510,9 @@
+             }
+         }
+ 
+-        // Weight the change once. Distributivity holds modulo 2^128.
+         let key = axes.iter().fold(seen.keys[anchor], |sum, &j| {
+-            sum.wrapping_add(Visited::term(j, x[j].wrapping_sub(origin.input[j])))
++            sum.wrapping_sub(Visited::term(j, origin.input[j]))
++                .wrapping_add(Visited::term(j, x[j]))
+         });
+         Some((x, key))
+     }
+@@ -1440,33 +1431,6 @@
+         Some(Self::REGROUP)
+     }
+ 
+-    // A lone probe beat both the midpoint and the local winner.
+-    // If the next batch lost that advantage, wait for two consecutive
+-    // record fits before changing the signs around the latest center.
+-    fn confirm_sparse(&self, log: &[Observation], best: usize) -> Option<Directions> {
+-        let width = Self::PROBES + 1;
+-        if best + 1 != log.len() || log.len() != self.start + self.batch * width {
+-            return None;
+-        }
+-        let previous = best - width;
+-        if log[..previous]
+-            .iter()
+-            .any(|p| p.value <= log[previous].value)
+-        {
+-            return None;
+-        }
+-        let first = &log[self.start..self.start + Self::PROBES];
+-        let mut wins = first.iter().filter(|p| p.value < log[0].value);
+-        let winner = wins.next()?.value;
+-        let second = self.start + width;
+-        (wins.next().is_none()
+-            && log[..self.start].iter().all(|p| p.value > winner)
+-            && log[second..second + Self::PROBES]
+-                .iter()
+-                .all(|p| p.value > winner))
+-        .then_some(Self::DELAYED_REGROUP)
+-    }
+-
+     // Review a provisional first center only when the second and third
+     // centers were measured. Later reviews also check recent fits.
+     fn regroup_preview(&self, log: &[Observation], best: usize, half: usize) -> Option<Directions> {
+@@ -1585,32 +1549,6 @@
+         stride: 0.12,
+         period: Self::WINDOW,
+     };
+-
+-    // A productive local search can go quiet well before the planned
+-    // switch. Require a fading third window and an entire fourth window
+-    // without a record. Keep half the displacement from the midpoint.
+-    fn review_wait(&mut self, log: &[Observation], best: usize) {
+-        if !(Self::RECHECK..Self::THIRD_WINDOW).contains(&best) {
+-            return;
+-        }
+-        let low = |rows: &[Observation]| rows.iter().map(|p| p.value).min().unwrap();
+-        let initial = low(&log[..3]);
+-        let peak = log[3..3 + BLOCK]
+-            .iter()
+-            .map(|p| p.value.abs_diff(initial))
+-            .max()
+-            .unwrap();
+-        let prior = low(&log[..Self::RECHECK]);
+-        if prior - log[best].value < peak
+-            && Self::records(prior, &log[Self::RECHECK..Self::THIRD_WINDOW]) >= 2
+-            && Self::records(low(&log[..Self::WINDOW]), &log[Self::WINDOW..Self::RECHECK])
+-                >= Self::WINDOW / Self::PROBES
+-        {
+-            self.start = Self::RECOVERY;
+-            self.center = Self::between(&log[0], &log[best]);
+-            self.directions = Self::DELAYED_REGROUP;
+-        }
+-    }
+ 
+     // Review a delayed start once, before the first joint probe. Record
+     // both the size and frequency of improvements in each 64-call window.
+@@ -1679,20 +1617,6 @@
+                     Self::WINDOW
+                 },
+             }
+-        } else if gains[1] > strong.saturating_mul(2)
+-            && middle < strong
+-            && recent < strong
+-            && wins[4] >= few
+-            && wins[5] >= few
+-        {
+-            // Two pairs of windows gained less together than the second
+-            // window alone. Frequent small records favor retaining more of
+-            // the winner but refreshing the signs after half a cycle.
+-            Directions::Balanced {
+-                radius: 0.04,
+-                stride: 0.14,
+-                period: Self::WINDOW / 2,
+-            }
+         } else if slowed && gains[3] < gains[2] && isolated {
+             // Only isolated records in both final windows. Retain most
+             // of the incumbent displacement and regroup immediately.
+@@ -1753,10 +1677,7 @@
+         } else if sustained {
+             isolated && gains[5] > gains[4]
+         } else {
+-            // When already frequent records keep accelerating after a
+-            // recovery, use the wider halfway start for the joint search.
+-            let accelerating = renewed && wins[4] >= 2 * few && wins[5] > wins[4];
+-            !fading && !accelerating
++            !fading
+         };
+         if retain_more {
+             if let Center::Proposed(x) = &mut self.center {
+@@ -2104,12 +2025,7 @@
+                 self.cycle_seed = word(rng) as u64;
+             } else if self.blend_after.is_none() && matches!(self.directions, Directions::Random) {
+                 let half = axes.len().div_ceil(2 * Self::PROBES);
+-                let switch = if self.batch == half.div_ceil(2) {
+-                    self.confirm_sparse(log, best)
+-                } else {
+-                    self.regroup_preview(log, best, half)
+-                };
+-                if let Some(directions) = switch {
++                if let Some(directions) = self.regroup_preview(log, best, half) {
+                     self.directions = directions;
+                     self.cycle_seed = word(rng) as u64;
+                 }
+@@ -2255,10 +2171,6 @@
+                 let down = if values[i] > 0. { -a } else { a };
+                 pair.copy_from_slice(&[down, -down]);
+             }
+-            // Flipping the sign bit maps u64 in order onto the entire
+-            // i64 range. Signed saturation then clips at the same bounds.
+-            const SIGN: u64 = 1 << 63;
+-            let limit = (first as u64 ^ SIGN) as i64;
+             let x = self
+                 .center
+                 .input(model)
+@@ -2266,9 +2178,7 @@
+                 .zip(&self.columns)
+                 .map(|(&v, &column)| {
+                     let step = offsets[column as usize];
+-                    let value = (v as u64 ^ SIGN) as i64;
+-                    let shifted = value.saturating_add(step).min(limit);
+-                    (shifted as u64 ^ SIGN) as u128
++                    (v as u64).saturating_add_signed(step).min(first as u64) as u128
+                 })
+                 .collect();
+             return Some(x);
+@@ -2477,11 +2387,11 @@
+ 
+ #[test]
+ fn first_shuffle_matches_direct_draws_and_preserves_stream() {
+-    // Revisit strided sizes, fill and evict the twelve small slots and
++    // Revisit strided sizes, fill and evict the six small slots and
+     // cross both cache boundaries.
+     for n in [
+-        BLOCK, 323, 324, 323, 329, 335, 341, 323, 347, 353, 329, BLOCK, 359, 365, 371, 377, 383,
+-        389, 395, 323, 1024, 1025, 2048, 2049, 1025, 1024,
++        BLOCK, 323, 324, 323, 329, 335, 341, 323, 347, 353, 329, BLOCK, 1024, 1025, 2048, 2049,
++        1025, 1024,
+     ] {
+         for (fixed, advanced) in [
+             (false, false),

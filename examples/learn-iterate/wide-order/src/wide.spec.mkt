@@ -1,0 +1,131 @@
+#[derive(Copy)]
+pub struct Orbit {
+    pub states: usize,
+    pub entry: usize,
+}
+
+spec fn equal(log: Seq<u64>, p: int, k: int) -> bool {
+    if p < 1 || k < 0 || p + k >= log.len() {
+        false
+    } else {
+        log[log.len() - 1 - k] == log[log.len() - 1 - k - p]
+    }
+}
+
+pub spec fn common(log: Seq<u64>, p: int, t: int) -> bool
+    decreases t
+{
+    if t <= 0 { true } else { common(log, p, t - 1) && equal(log, p, t - 1) }
+}
+
+pub spec fn longest(log: Seq<u64>, p: int, t: int) -> bool {
+    1 <= p && 0 <= t && p + t <= log.len() && common(log, p, t) && !common(log, p, t + 1)
+}
+
+pub spec fn ranked(log: Seq<u64>, z: Seq<usize>, limit: int) -> bool {
+    z.len() == log.len()
+        && (forall |k in 1..log.len()| longest(log, k, z[k] as int) && z[k] <= limit)
+}
+
+pub spec fn fits(log: Seq<u64>, d: int, a: int) -> bool {
+    0 <= a && a < d && d <= log.len() && common(log, d - a, log.len() - d)
+}
+
+pub spec fn learned(log: Seq<u64>, z: Seq<usize>, f: Orbit) -> bool {
+    fits(log, f.states as int, f.entry as int) && ranked(log, z, log.len() - f.states)
+}
+
+pub fn learn(log: &[u64], z: &mut [usize], fast: bool) -> Orbit
+    ensures (result.states > 0) == (log.len() > 0 && z.len() == log.len())
+    ensures result.states > 0 ==> learned(log, z, result);
+
+example learn([1, 1, 1, 2], [0, 0, 0, 0] => [0, 0, 0, 0], true) admits Orbit {
+    states: 4,
+    entry: 3,
+};
+example learn([1, 1, 1, 2], [0, 0, 0, 0] => [0, 0, 0, 0], true) forbids Orbit {
+    states: 2,
+    entry: 0,
+};
+// Any deterministic machine sampled after a common positive tick count.
+// An out-of-range state stays out of range. Valid machines have a total
+// update, so this guard is unreachable on their sampled trajectories.
+pub spec fn ticks(next: Seq<usize>, s: int, h: int) -> int
+    decreases h
+{
+    if h <= 0 {
+        s
+    } else if s < 0 || s >= next.len() {
+        s
+    } else {
+        ticks(next, next[s] as int, h - 1)
+    }
+}
+
+spec fn recorded(
+    log: Seq<u64>,
+    path: Seq<usize>,
+    next: Seq<usize>,
+    emit: Seq<u64>,
+    h: int,
+    i: int,
+) -> bool {
+    0 <= i
+        && i < log.len()
+        && i < path.len()
+        && 0 <= path[i]
+        && path[i] < emit.len()
+        && emit[path[i]] == log[i]
+        && (i == 0 || path[i] == ticks(next, path[i - 1] as int, h))
+}
+
+pub spec fn explains(
+    log: Seq<u64>,
+    path: Seq<usize>,
+    next: Seq<usize>,
+    emit: Seq<u64>,
+    h: int,
+) -> bool {
+    1 <= h
+        && next.len() == emit.len()
+        && path.len() == log.len()
+        && (forall |i in 0..next.len()| 0 <= next[i] && next[i] < next.len())
+        && (forall |i in 0..log.len()| recorded(log, path, next, emit, h, i))
+}
+
+spec fn slot(path: Seq<usize>, k: int) -> int {
+    if k < 0 || k >= path.len() { -1 } else { path[k] as int }
+}
+spec fn count(path: Seq<usize>, n: int, b: int) -> int
+    decreases n
+{
+    if n <= 0 { 0 } else { count(path, n - 1, b) + (if slot(path, n - 1) < b { 1 } else { 0 }) }
+}
+pub spec fn run_at(d: int, a: int, i: int) -> int
+    decreases i
+{
+    if i <= 0 { 0 } else { step(d, a, run_at(d, a, i - 1)) }
+}
+
+pub spec fn step(d: int, a: int, s: int) -> int {
+    if s + 1 < d { s + 1 } else { a }
+}
+
+pub fn advance(d: usize, a: usize, s: usize) -> usize
+    requires a < d && s < d
+    ensures result < d && result == step(d as int, a as int, s as int);
+
+pub fn possible(log: &[u64], z: &[usize], f: Orbit, a: usize) -> bool
+    requires learned(log, z, f)
+    ensures result == fits(log, f.states as int, a as int);
+
+pub fn forecast(log: &[u64], d: usize, a: usize) -> u64
+    requires fits(log, d as int, a as int)
+    ensures result == log[log.len() - d + a];
+
+example advance(4, 1, 3) == 1;
+example advance(4, 1, 0) != 0;
+example forecast([1, 2, 1, 2], 2, 0) == 1;
+example forecast([1, 2, 1, 2], 2, 0) != 2;
+example possible([5], [0], Orbit { states: 1, entry: 0 }, 0) == true;
+example possible([5], [0], Orbit { states: 1, entry: 0 }, 1) != true;

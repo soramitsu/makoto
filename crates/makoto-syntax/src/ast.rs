@@ -262,6 +262,8 @@ impl ItemKind {
 /// without a body is a required method, and the file-role rule does not apply to it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FnItem {
+    /// [0.2] Compile-time only. A constant function never becomes an executable item.
+    pub constant: Option<Span>,
     /// [0.2] The span of `partial`, if written (ch. 01 §8.13).
     pub partial: Option<Span>,
     pub name: Ident,
@@ -486,12 +488,29 @@ impl ExampleCmp {
     }
 }
 
-/// `Use ::= 'use' ( 'std' '::' )? Ident '::' Ident ';'`. The module has the same
+/// `Use ::= 'use' ( 'std' '::' )? Ident '::' UseNames ';'`. The module has the same
 /// representation as the prefix in a [`Path`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UseItem {
     pub module: Ident,
-    pub name: Ident,
+    pub names: UseNames,
+}
+
+/// Preserve braces even for a one-item list so formatting keeps the source form.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UseNames {
+    One(Ident),
+    /// [0.2] A nonempty, comma-separated group. The span includes both braces.
+    Group { names: Vec<Ident>, span: Span },
+}
+
+impl UseItem {
+    pub fn names(&self) -> &[Ident] {
+        match &self.names {
+            UseNames::One(name) => std::slice::from_ref(name),
+            UseNames::Group { names, .. } => names,
+        }
+    }
 }
 
 /// `Mod ::= 'mod' Ident ';'`.

@@ -1,0 +1,182 @@
+use skip::Node;
+use skip::Reading;
+
+fn row(law: usize, next: usize, emit: i32) -> Node {
+    Node { law: law, next: next, emit: emit }
+}
+
+fn read(tick: usize, lo: i32, hi: i32) -> Reading {
+    Reading { tick: tick, lo: lo, hi: hi }
+}
+
+// The laws x^3+1 and x^3+2 on 0..4 have periods dividing 12.
+// Consequently adding 120 or 4080 to every tick preserves all scores.
+fn fit(c: &[Node], offset: usize, fast: bool, flip: bool) -> u64
+    requires c.len() == 10 && offset <= 4080
+{
+    let mut a = [0usize; 10];
+    let mut b = [0usize; 10];
+    let mut s = [0usize; 10];
+    let low = if flip { 1i32 } else { 2i32 };
+    let mut log = [
+        read(offset + 9, 1, 1),
+        read(offset + 2, 2, 2),
+        read(offset + 16, -2, -1),
+        read(offset + 6, low, 3),
+        read(offset + 12, 0, 0),
+    ];
+    if offset == 0 {
+        log[0] = read(4, 0, 1);
+        log[2] = read(2, -2, -1);
+        log[3] = read(2, low, 3);
+        log[4] = read(4, 0, 0);
+    }
+    let f = skip::learn(&c, &log, 1, fast, &mut a, &mut b, &mut s);
+    if f.status != 2 || f.first != 0 || f.misses != 1 || s[0] != 1 {
+        return 0;
+    }
+    let mut i = 0usize;
+    let mut h = 1u64;
+    while i < 10
+        invariant i <= 10
+        decreases 10 - i
+    {
+        // Each score is a digit in 0..5. The entire key fits in u64.
+        if s[i] > 5 {
+            return 0;
+        }
+        h = h *% 6u64 +% (s[i] as u64);
+        i = i + 1;
+    }
+    h
+}
+
+fn run_case(offset: usize, fast: bool, flip: bool) -> u64
+    requires offset <= 4080
+{
+    let c = [
+        row(1, 1, 0),
+        row(1, 2, 1),
+        row(1, 4, 2),
+        row(1, 3, 3),
+        row(1, 0, 4),
+        row(2, 7, 0),
+        row(2, 8, 1),
+        row(2, 5, 2),
+        row(2, 9, 3),
+        row(2, 6, 4),
+    ];
+    fit(&c, offset, fast, flip)
+}
+
+fn smoke() -> bool {
+    let x = run_case(0, true, false);
+    let y = run_case(0, true, true);
+    x != 0 && y != 0 && x == run_case(0, false, false) && y == run_case(0, false, true)
+}
+example smoke() admits true;
+
+// Test the longest representable unsigned distance. The four-cycle
+// 0,1,2,4 is injectively observed, with one corrupt reading at time 5.
+// This regression runs only in the optimized executable. Recursive
+// mathematical postconditions are impractical at these ticks.
+fn distant() -> bool {
+    let c = [row(1, 1, 0), row(1, 2, 1), row(1, 4, 2), row(1, 3, 3), row(1, 0, 4)];
+    let log = [
+        read(usize::MAX, 4, 4),
+        read(usize::MAX - 3, 0, 0),
+        read(5, -1, -1),
+        read(usize::MAX - 5, 2, 2),
+    ];
+    let mut a = [0usize; 5];
+    let mut b = [0usize; 5];
+    let mut s = [0usize; 5];
+    let f = skip::learn(&c, &log, 1, true, &mut a, &mut b, &mut s);
+    if f.status != 2 || f.first != 0 || f.misses != 1 || s[3] != 4 {
+        return false;
+    }
+    let x = skip::forecast(&c, &log, 1, usize::MAX - 8, true, &mut a, &mut b, &mut s);
+    x.status == 2 && x.value == 4
+}
+
+fn batch(offset: usize, calls: usize, fast: bool, swap: bool, keys: &mut [u64]) -> i64
+    uses time
+    requires offset <= 4080 && keys.len() == 2 && calls >= 2
+{
+    let start = os_steady_ms();
+    let mut i = 0usize;
+    while i < calls
+        invariant i <= calls && keys.len() == 2
+        decreases calls - i
+    {
+        let k = i % 2;
+        let value = run_case(offset, fast, (k == 0) == swap);
+        if value == 0 || (i >= 2 && keys[k] != value) {
+            return -1;
+        }
+        keys[k] = value;
+        i = i + 1;
+    }
+    let end = os_steady_ms();
+    if start < 0 || end < start {
+        return -1;
+    }
+    end - start
+}
+
+fn scenario(offset: usize, plain: usize, quick: usize) -> bool
+    uses io, time
+    requires offset <= 4080 && plain >= 2 && quick >= 2
+{
+    let mut i = 0usize;
+    while i < 8
+        invariant i <= 8
+        decreases 8 - i
+    {
+        let mut a = [0u64; 2];
+        let mut b = [0u64; 2];
+        let flip = i % 4 < 2;
+        let first = i % 2 == 0;
+        let u = batch(offset, if first { quick } else { plain }, first, flip, &mut a);
+        let v = batch(offset, if first { plain } else { quick }, !first, flip, &mut b);
+        if u < 0 || v < 0 || a[0] != b[0] || a[1] != b[1] {
+            return false;
+        }
+        print_uint(offset as u64);
+        print_str(" ");
+        print_uint(i as u64);
+        print_str(" ");
+        print_uint(plain as u64);
+        print_str(" ");
+        print_uint(quick as u64);
+        print_str(" ");
+        print_int(if first { v } else { u });
+        print_str(" ");
+        print_int(if first { u } else { v });
+        print_str(" ");
+        print_uint(a[0]);
+        print_str(" ");
+        print_uint(a[1]);
+        println();
+        i = i + 1;
+    }
+    true
+}
+
+fn main() -> u8
+    uses io, time
+{
+    if !smoke() || !distant() {
+        return 1;
+    }
+    if !scenario(0, 32768, 32768) {
+        return 2;
+    }
+    if !scenario(120, 1024, 16384) {
+        return 3;
+    }
+    if !scenario(4080, 32, 8192) {
+        return 4;
+    }
+    0
+}

@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 const HELP: &str = concat!("\
 kamotsu — the Makoto build tool (toolchain 0.1.0, stage S0)
 
-usage: kamotsu [--message-format human|json] [--package <dir>] <command> [options]
+usage: kamotsu [--classroom] [--message-format human|json] [--package <dir>] <command> [options]
+
+  --classroom       add short examples and drawings to common diagnostics
 
 commands:
   new <name>                         scaffold a binary package
@@ -24,14 +26,55 @@ commands:
   learn --item MODULE::FN --minimize [--probes N] [--at-most VALUE]
         [--bounds JSON | --inputs FILE] [--expect-review DIGEST]
                                      search for a low measured output in up to N calls (default 64)
+  learn --item MODULE::FN --as MODULE::FN --discover --samples N --max-error 0 [--out NEW-DIR]
+                                     discover a computation graph from observed answers
+  learn --item MODULE::FN --as MODULE::FN --learn-representation --samples N --max-error 0 [--out NEW-DIR]
+                                     learn numeric coordinates with additional teacher queries
+  learn --item MODULE::FN --as MODULE::FN --induce --samples N --max-error 0 [--out NEW-DIR]
+                                     learn a Makoto expression from whole values and teacher queries
+  learn --item MODULE::FN --as MODULE::FN --learn-memory --samples N --max-error 0 [--out NEW-DIR]
+                                     learn a memory model from whole values and teacher queries
   learn --item MODULE::FN --as MODULE::FN (--max-error N | --keys FILE)
-        [--architecture auto|constant|affine|tree|relu|deep|scale|geometry|conic|gnn|fold] [--hops 1..8]
-        [--hidden-width auto|1..4] [--output-length learned] [--prove-equivalent DOMAIN.json|all]
-        [--samples N | --inputs FILE] [--probes N]
+        [--architecture auto|constant|affine|tree|relu|deep|scale|geometry|conic|radial|bit-tree|gnn|fold] [--hops 1..8]
+        [--hidden-width auto|1..4] [--output-length learned|sequence|stream|stop|predicate|function|generalize] [--stop-predicate MODULE::FN]
+        [--prove-equivalent DOMAIN.json|all|all-success]
+        [--samples N | --inputs FILE] [--probes N] [--probe-prior clipped | --probe-prior subunit [--probe-shift X,Y]]
         [--optimize latency|accuracy|size] [--selection native|static] [--out NEW-DIR] [--expect-review DIGEST]
                                      fit a model or guarded lookup, benchmark latency,
                                      replay proofs and write a separate package and learn.json
-  learn --check-equivalence         recheck a learned package against its recorded proof domain
+  learn --superoptimize (--semantic | --equivalence lean-full-state) --item MODULE::FN --as MODULE::FN
+        --prove-equivalent all --inputs FILE [--tie-inputs FILE] --optimize latency --selection native
+        [--opaque-callees] [--search-budget 1..128] [--confidence 95|99]
+        [--compiler-profile release|auto] [--target native|HOST-ARCH] --out NEW-DIR
+                                     expand proved schedules, confirm one winner on fresh paired runs,
+                                     keep the original if the gain is uncertain and verify before publishing
+  learn --synthesize (--semantic | --equivalence MODE) --item MODULE::FN --as MODULE::FN --prove-equivalent all
+        --inputs FILE [--tie-inputs FILE] --optimize latency --selection native --out NEW-DIR
+                                     prove each candidate with full-state or lean-full-state before timing
+                                     and compare with the teacher under identical compiler flags
+  learn --compare [--semantic | --equivalence MODE] --item MODULE::FN --as MODULE::FN --prove-equivalent DOMAIN.json|all|all-success --out NEW-DIR
+        [--observe PATH ...] [--optimize latency --selection native --inputs FILE [--tie-inputs FILE]]
+                                     compare existing checked functions and save a replayable proof
+                                     MODE (all only): syntactic, structural, scalar, control-flow, loop,
+                                     return-value, full-state (alias --semantic), lean-full-state or observational
+                                     lean-full-state checks all mutable state with Lean 4.30.0 and leanchecker
+                                     repeat --observe 0.field for observational mutable state
+                                     native tuning requires full-state or lean-full-state and uses paired library timings
+  learn --check-equivalence [--equivalence MODE [--observe PATH ...]]
+                                     replay the recorded proof, optionally requiring an exact mode and paths
+  learn --compare|--synthesize --item MODULE::FN --as MODULE::FN --prove-refinement MODE --out NEW-DIR
+        [--predicate MODULE::FN ...] [--state-predicate INDEX=MODULE::FN ...]
+        [--metric steps|branches|writes|nanoseconds|memory_bytes|allocations|io_bytes ...]
+        [--deadline STEPS [--deadline-policy meet|improve]] [--resources FILE] [--use-contracts]
+        [--laws preorder|partial-order|total-preorder|total-order] [--via MODULE::FN ...]
+        [--expect-policy HEX] [--optimize latency --selection native --inputs FILE]
+        [--max-ns BATCH_AVERAGE] [--max-call-ns N] [--max-allocations N] [--max-memory-bytes N] [--max-io-bytes N]
+                                     behavioral or strict requires a result or mutable predicate
+                                     cost checks one metric (default steps), timed requires a deadline on every input
+                                     pareto requires distinct objectives and a strict gain
+                                     unspecified mutable arguments must match exactly
+  learn --check-refinement [--expect-policy HEX] [--prove-refinement MODE ...]
+                                     replay the recorded proof, pin reviewed policies with --expect-policy
   fetch [--catalog <sources.toml>] [--root <name>] [--online]
                                      import exact Git pins into a source control directory
   registry digest <index.toml>       print the canonical digest of a local registry snapshot
@@ -67,9 +110,10 @@ commands:
                                      had opted in: undeclared references and private exposures
   prove [--native-proofs|--lean-proofs] [--item <module::item>] [--export <dir>] [--report <file>]
                                      produce evidence, replay it with Saniwa, update the lock
-  build                              prove and build with runtime safety checks retained
+  build [--explain-performance]      prove and build with runtime safety checks retained
+                                     explain source-level copies and native optimizations
   proof-coverage [--report <file>]   measure native proof replay without updating the lock
-  build --release [--locked] [--native-proofs|--lean-proofs]
+  build --release [--locked] [--native-proofs|--lean-proofs] [--explain-performance]
                                      publish the immutable generation and show its path and target/release.
                                      The source lock selects the Ofuda version: a pinned root ships
                                      <name>.sources (2); an editable root binds its format 3 lock (3)
@@ -296,6 +340,7 @@ fn plan_or_build(ctx: &Ctx, command: &str, args: &[String], extras: &PlanExtras)
     let mut release = false;
     let mut locked = false;
     let mut profile = None;
+    let mut explain_performance = false;
     let mut workspace = false;
     let mut members = Vec::new();
     let mut args = args.iter();
@@ -304,6 +349,7 @@ fn plan_or_build(ctx: &Ctx, command: &str, args: &[String], extras: &PlanExtras)
             "--release" => release = true,
             "--locked" => locked = true,
             "--workspace" => workspace = true,
+            "--explain-performance" if command == "build" && !explain_performance => explain_performance = true,
             "--member" => match args.next() {
                 Some(path) if !path.is_empty() && !path.starts_with('-') => members.push(path.clone()),
                 _ => return usage("--member takes a declared workspace member path"),
@@ -335,8 +381,8 @@ fn plan_or_build(ctx: &Ctx, command: &str, args: &[String], extras: &PlanExtras)
                 resolve_tools: extras.resolve_tools,
             },
         ),
-        _ if release => kamotsu::release::run_with_profile(root, locked, profile),
-        _ => commands::build::run(root),
+        _ if release => kamotsu::release::run_with_report(root, locked, profile, explain_performance),
+        _ => commands::build::run_with_report(root, explain_performance),
     };
     if workspace {
         commands::workspace::run(ctx, &members, run)
@@ -593,11 +639,14 @@ fn test_bounds(ctx: &Ctx, args: &[String]) -> i32 {
 
 fn real_main(args: Vec<String>) -> i32 {
     let mut format = Format::Human;
+    let mut classroom = false;
     let mut package = PathBuf::from(".");
     let mut rest: Vec<String> = Vec::new();
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
+            "--classroom" if !classroom => classroom = true,
+            "--classroom" => return usage("supply --classroom once"),
             "--message-format" => match it.next().as_deref() {
                 Some("json") => format = Format::Json,
                 Some("human") => format = Format::Human,
@@ -630,7 +679,8 @@ fn real_main(args: Vec<String>) -> i32 {
         return code;
     }
     let args = &args[..];
-    let reporter = if command == "run" { Reporter::new(format).with_json_on_stderr() } else { Reporter::new(format) };
+    let reporter = Reporter::new(format).with_classroom(classroom);
+    let reporter = if command == "run" { reporter.with_json_on_stderr() } else { reporter };
     let root = std::fs::canonicalize(&package).unwrap_or(package);
     let ctx = Ctx { request, ..Ctx::new(root, &reporter) };
     // [0.2] A 0.2 package asking for a 0.1 proof profile is refused before any build step

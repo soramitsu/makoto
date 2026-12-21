@@ -29,7 +29,9 @@ mod metal;
 const HELP: &str = "\
 makotoc — the Makoto compiler driver (toolchain 0.1.0, stage S0)
 
-usage: makotoc [--message-format human|json] <command> [options] [<package dir>]
+usage: makotoc [--classroom] [--message-format human|json] <command> [options] [<package dir>]
+
+  --classroom       add short examples and drawings to common diagnostics
 
 commands:
   check                 check the package and prove its obligations
@@ -63,6 +65,7 @@ fn usage(msg: &str) -> i32 {
 
 fn real_main(args: Vec<String>) -> i32 {
     let mut format = Format::Human;
+    let mut classroom = false;
     let mut flags = Vec::new();
     let mut tune = None;
     let mut item = None;
@@ -106,6 +109,8 @@ fn real_main(args: Vec<String>) -> i32 {
                     _ => return usage("--tune takes portable, arm64 or metal"),
                 });
             }
+            "--classroom" if !classroom => classroom = true,
+            "--classroom" => return usage("supply --classroom once"),
             "--message-format" => match it.next().as_deref() {
                 Some("json") => format = Format::Json,
                 Some("human") => format = Format::Human,
@@ -159,7 +164,8 @@ fn real_main(args: Vec<String>) -> i32 {
     if library_pair && flags.iter().any(|f| f == "--header" || f == "--library") {
         return usage("--library-json selects both library outputs and takes no other output selector");
     }
-    let reporter = if command == "run" || command == "emit-metal" || library_pair { Reporter::new(format).with_json_on_stderr() } else { Reporter::new(format) };
+    let reporter = Reporter::new(format).with_classroom(classroom);
+    let reporter = if command == "run" || command == "emit-metal" || library_pair { reporter.with_json_on_stderr() } else { reporter };
     let root = std::fs::canonicalize(&dir).unwrap_or(dir);
     let ctx = Ctx::new(root, &reporter);
     match command.as_str() {

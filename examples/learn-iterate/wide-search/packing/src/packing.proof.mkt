@@ -1,0 +1,353 @@
+lemma get(log: Seq<Sample>, s: Seq<usize>, k: int, j: int)
+    requires packed(log, s, k) && 0 <= j && j < k
+    ensures step(log, s, j) && s[j] < log.len()
+{}
+lemma rising(log: Seq<Sample>, s: Seq<usize>, k: int, i: int, j: int)
+    requires packed(log, s, k) && 0 <= i && i < j && j < k
+    ensures s[i] < log.len() && s[j] < log.len()
+    ensures log[s[i]].value.hi < log[s[j]].value.lo
+    decreases j
+{
+    get(log, s, k, i);
+    get(log, s, k, j);
+    if i < j - 1 {
+        rising(log, s, k, i, j - 1);
+        get(log, s, k, j - 1);
+        assert regular(log, s[j - 1] as int);
+    } else {
+        assert i == j - 1;
+    }
+}
+lemma linked(
+    log: Seq<Sample>,
+    s: Seq<usize>,
+    k: int,
+    path: Seq<Visit>,
+    sensor: Seq<Band>,
+    m: Model,
+    j: int,
+)
+    requires packed(log, s, k) && wander::explains(log, path, sensor, m) && 0 <= j && j < k
+    ensures s[j] < log.len() && s[j] < path.len()
+    ensures 0 <= used(path, s, j) && used(path, s, j) < m.states
+    ensures used(path, s, j) == path[s[j]].state && used(path, s, j) < sensor.len()
+    ensures log[s[j]].value.lo <= sensor[used(path, s, j)].lo
+        && sensor[used(path, s, j)].lo <= log[s[j]].value.hi
+{
+    get(log, s, k, j);
+    row_at(log, path, sensor, m, s[j] as int);
+    assert used(path, s, j) == path[s[j]].state;
+    nonnegative(path[s[j]].state);
+    assert path[s[j]].state < m.states;
+    assert 0 <= used(path, s, j);
+    assert used(path, s, j) < m.states;
+}
+lemma distinct(
+    log: Seq<Sample>,
+    s: Seq<usize>,
+    k: int,
+    path: Seq<Visit>,
+    sensor: Seq<Band>,
+    m: Model,
+    i: int,
+    j: int,
+)
+    requires packed(log, s, k) && wander::explains(log, path, sensor, m) && 0 <= i && i < j && j < k
+    ensures used(path, s, i) != used(path, s, j)
+{
+    linked(log, s, k, path, sensor, m, i);
+    linked(log, s, k, path, sensor, m, j);
+    rising(log, s, k, i, j);
+}
+lemma count_all(
+    log: Seq<Sample>,
+    s: Seq<usize>,
+    k: int,
+    path: Seq<Visit>,
+    sensor: Seq<Band>,
+    m: Model,
+    n: int,
+)
+    requires packed(log, s, k) && wander::explains(log, path, sensor, m) && 0 <= n && n <= k
+    ensures below(path, s, n, 0) == 0 && below(path, s, n, m.states as int) == n
+    decreases n
+{
+    if n > 0 {
+        count_all(log, s, k, path, sensor, m, n - 1);
+        linked(log, s, k, path, sensor, m, n - 1);
+    }
+}
+lemma unused(path: Seq<Visit>, s: Seq<usize>, n: int, c: int)
+    requires 0 <= n && (forall |i in 0..n| used(path, s, i) != c)
+    ensures below(path, s, n, c + 1) == below(path, s, n, c)
+    decreases n
+{
+    if n > 0 {
+        unused(path, s, n - 1, c);
+        assert used(path, s, n - 1) != c;
+        if used(path, s, n - 1) < c {} else {
+            assert used(path, s, n - 1) > c;
+        }
+    }
+}
+lemma once(
+    log: Seq<Sample>,
+    s: Seq<usize>,
+    k: int,
+    path: Seq<Visit>,
+    sensor: Seq<Band>,
+    m: Model,
+    n: int,
+    c: int,
+)
+    requires packed(log, s, k) && wander::explains(log, path, sensor, m) && 0 <= n && n <= k
+    ensures below(path, s, n, c + 1) <= below(path, s, n, c) + 1
+    decreases n
+{
+    if n > 0 {
+        if used(path, s, n - 1) == c {
+            assert forall |i in 0..n - 1| used(path, s, i) != c by {
+                distinct(log, s, k, path, sensor, m, i, n - 1);
+            };
+            unused(path, s, n - 1, c);
+        } else {
+            once(log, s, k, path, sensor, m, n - 1, c);
+            if used(path, s, n - 1) < c {} else {
+                assert used(path, s, n - 1) > c;
+            }
+        }
+    }
+}
+lemma labels(
+    log: Seq<Sample>,
+    s: Seq<usize>,
+    k: int,
+    path: Seq<Visit>,
+    sensor: Seq<Band>,
+    m: Model,
+    c: int,
+)
+    requires packed(log, s, k) && wander::explains(log, path, sensor, m) && 0 <= c
+    ensures below(path, s, k, c) <= below(path, s, k, 0) + c
+    decreases c
+{
+    if c > 0 {
+        labels(log, s, k, path, sensor, m, c - 1);
+        once(log, s, k, path, sensor, m, k, c - 1);
+    }
+}
+/// Every concrete explanation visits at least k different states.
+pub lemma safe(
+    log: Seq<Sample>,
+    scratch: Seq<usize>,
+    k: int,
+    path: Seq<Visit>,
+    sensor: Seq<Band>,
+    m: Model,
+)
+    requires packed(log, scratch, k) && wander::explains(log, path, sensor, m)
+    ensures k <= m.states
+{
+    count_all(log, scratch, k, path, sensor, m, k);
+    labels(log, scratch, k, path, sensor, m, m.states as int);
+}
+lemma row_at(log: Seq<Sample>, path: Seq<Visit>, sensor: Seq<Band>, m: Model, i: int)
+    requires wander::explains(log, path, sensor, m) && 0 <= i && i < log.len()
+    ensures i < path.len() && path[i].state < m.states && path[i].state < sensor.len()
+    ensures log[i].value.lo <= sensor[path[i].state].lo
+        && sensor[path[i].state].lo <= log[i].value.hi
+{
+    assert wander::row(log, path, sensor, m, i);
+    assert path[i].state < m.states;
+    assert path[i].state < sensor.len();
+    assert wander::ordered(sensor, path[i].state as int);
+    wander::reading(log, path, sensor, m, i, sensor[path[i].state].lo as int);
+}
+lemma nonnegative(x: usize)
+    ensures 0 <= x
+{}
+lemma choose(log: Seq<Sample>, n: int, x: int, z: int, has: bool, last: int)
+    requires 0 <= n && n < log.len() && 0 <= x && x <= log.len()
+    requires forall |i in 0..n| beats(log, x, i, has, last)
+    requires 0 <= z && z <= log.len() && beats(log, z, n, has, last)
+    requires x < log.len() ==> z < log.len() && log[z].value.hi <= log[x].value.hi
+    ensures forall |i in 0..n + 1| beats(log, z, i, has, last)
+{
+    assert forall |i in 0..n + 1| beats(log, z, i, has, last) by {
+        if i < n {
+            assert beats(log, x, i, has, last);
+        } else {
+            assert i == n;
+        }
+    };
+}
+lemma keep_step(log: Seq<Sample>, s: Seq<usize>, k: int, x: usize, j: int)
+    requires 0 <= j && j < k && k < s.len() && step(log, s, j)
+    ensures step(log, s.update(k, x), j)
+{
+    assert s.update(k, x)[j] == s[j];
+    if j > 0 {
+        assert s.update(k, x)[j - 1] == s[j - 1];
+    }
+}
+lemma append(log: Seq<Sample>, s: Seq<usize>, k: int, x: usize, edge: int)
+    requires taken(log, s, k, edge) && k < s.len() && eligible(log, x as int, k > 0, edge)
+    ensures taken(log, s.update(k, x), k + 1, log[x].value.hi as int)
+{
+    assert s.update(k, x)[k] == x;
+    if k > 0 {
+        assert s.update(k, x)[k - 1] == s[k - 1];
+    }
+    assert step(log, s.update(k, x), k);
+    assert forall |j in 0..k + 1| step(log, s.update(k, x), j) by {
+        if j < k {
+            get(log, s, k, j);
+            keep_step(log, s, k, x, j);
+        } else {
+            assert j == k;
+        }
+    };
+}
+lemma preserve(log: Seq<Sample>, s: Seq<usize>, k: int, x: usize, n: int, i: int)
+    requires 0 <= n && n <= k && k < s.len() && hit(log, s, n, i)
+    ensures hit(log, s.update(k, x), n, i)
+    decreases n
+{
+    if n > 0 {
+        assert s.update(k, x)[n - 1] == s[n - 1];
+        unroll(log, s, n, i);
+        unroll(log, s.update(k, x), n, i);
+        if hit(log, s, n - 1, i) {
+            preserve(log, s, k, x, n - 1, i);
+        }
+    }
+}
+lemma capture(log: Seq<Sample>, s: Seq<usize>, k: int, x: usize, edge: int, i: int)
+    requires 0 <= k && k < s.len() && x < log.len() && beats(log, x as int, i, k > 0, edge)
+    requires through(log, s, k, edge, i)
+    ensures through(log, s.update(k, x), k + 1, log[x].value.hi as int, i)
+{
+    if regular(log, i) && !eligible(log, i, true, log[x].value.hi as int) {
+        unroll(log, s.update(k, x), k + 1, i);
+        if eligible(log, i, k > 0, edge) {
+            assert meets(log, x as int, i);
+            assert s.update(k, x)[k] == x;
+        } else {
+            preserve(log, s, k, x, k, i);
+        }
+    }
+}
+lemma forward(log: Seq<Sample>, s: Seq<usize>, k: int, x: usize, edge: int)
+    requires 0 <= k && k < s.len() && x < log.len() && best(log, x as int, k > 0, edge)
+    requires forall |i in 0..log.len()| through(log, s, k, edge, i)
+    ensures forall |i in 0..log.len()|
+        through(log, s.update(k, x), k + 1, log[x].value.hi as int, i)
+{
+    assert forall |i in 0..log.len()|
+        through(log, s.update(k, x), k + 1, log[x].value.hi as int, i) by {
+        assert beats(log, x as int, i, k > 0, edge);
+        assert through(log, s, k, edge, i);
+        capture(log, s, k, x, edge, i);
+    };
+}
+lemma done(log: Seq<Sample>, s: Seq<usize>, k: int, edge: int)
+    requires packed(log, s, k) && k <= log.len() && best(log, log.len(), k > 0, edge)
+    requires forall |i in 0..log.len()| through(log, s, k, edge, i)
+    ensures complete(log, s, k)
+{
+    assert forall |i in 0..log.len()| covered(log, s, k, i) by {
+        assert through(log, s, k, edge, i);
+        choice(log, log.len(), k > 0, edge, i);
+    };
+}
+lemma unroll(log: Seq<Sample>, s: Seq<usize>, n: int, i: int)
+    requires 0 < n && n <= s.len()
+    ensures hit(log, s, n, i) == (hit(log, s, n - 1, i) || meets(log, s[n - 1] as int, i))
+{}
+lemma choice(log: Seq<Sample>, x: int, has: bool, last: int, i: int)
+    requires best(log, x, has, last) && 0 <= i && i < log.len()
+    ensures beats(log, x, i, has, last)
+{
+    assert forall |j in 0..log.len()| beats(log, x, j, has, last);
+    assert beats(log, x, i, has, last);
+}
+lemma present(log: Seq<Sample>, s: Seq<usize>, k: int, j: int, i: int)
+    requires 0 <= j && j < k && k <= s.len() && meets(log, s[j] as int, i)
+    ensures hit(log, s, k, i)
+    decreases k
+{
+    unroll(log, s, k, i);
+    if j < k - 1 {
+        present(log, s, k - 1, j, i);
+    } else {
+        assert j == k - 1;
+    }
+}
+
+lemma prefix(log: Seq<Sample>, s: Seq<usize>, k: int, n: int)
+    requires packed(log, s, k) && 0 <= n && n <= k
+    ensures packed(log, s, n)
+{
+    assert forall |j in 0..n| step(log, s, j) by {
+        get(log, s, k, j);
+    };
+}
+lemma endpoint(log: Seq<Sample>, s: Seq<usize>, k: int, i: int)
+    requires packed(log, s, k) && hit(log, s, k, i) && regular(log, i)
+    ensures 0 < k && s[k - 1] < log.len() && log[i].value.lo <= log[s[k - 1]].value.hi
+    decreases k
+{
+    if k > 0 {
+        get(log, s, k, k - 1);
+        unroll(log, s, k, i);
+        if hit(log, s, k - 1, i) {
+            prefix(log, s, k, k - 1);
+            endpoint(log, s, k - 1, i);
+            rising(log, s, k, k - 2, k - 1);
+        } else {
+            assert meets(log, s[k - 1] as int, i);
+        }
+    }
+}
+lemma inject(log: Seq<Sample>, s: Seq<usize>, k: int, t: Seq<usize>, n: int)
+    requires packed(log, s, k) && packed(log, t, n)
+    requires forall |j in 0..n| hit(log, s, k, t[j] as int)
+    ensures n <= k
+    decreases n
+{
+    if n > 0 {
+        get(log, t, n, n - 1);
+        assert hit(log, s, k, t[n - 1] as int);
+        endpoint(log, s, k, t[n - 1] as int);
+        assert forall |j in 0..n - 1| hit(log, s, k - 1, t[j] as int) by {
+            rising(log, t, n, j, n - 1);
+            assert log[t[j]].value.hi < log[s[k - 1]].value.hi;
+            assert hit(log, s, k, t[j] as int);
+            unroll(log, s, k, t[j] as int);
+            assert !meets(log, s[k - 1] as int, t[j] as int);
+        };
+        prefix(log, s, k, k - 1);
+        prefix(log, t, n, n - 1);
+        inject(log, s, k - 1, t, n - 1);
+    }
+}
+lemma covered_at(log: Seq<Sample>, s: Seq<usize>, k: int, i: int)
+    requires complete(log, s, k) && k < log.len() && regular(log, i)
+    ensures hit(log, s, k, i)
+{
+    assert k == log.len() || covered(log, s, k, i);
+    assert covered(log, s, k, i);
+}
+/// No competing packing of indices into this log is larger.
+pub lemma maximum(log: Seq<Sample>, s: Seq<usize>, k: int, t: Seq<usize>, n: int)
+    requires complete(log, s, k) && packed(log, t, n) && n <= log.len()
+    ensures n <= k
+{
+    if k < log.len() {
+        assert forall |j in 0..n| hit(log, s, k, t[j] as int) by {
+            get(log, t, n, j);
+            covered_at(log, s, k, t[j] as int);
+        };
+        inject(log, s, k, t, n);
+    }
+}

@@ -1,0 +1,223 @@
+// Alternate low and high entry SPs. All numbers here are synthetic
+// byte addresses, capacities and gaps. No host memory is accessed.
+#[derive(Copy)]
+struct Layout {
+    u: usize,
+    a: usize,
+    h: usize,
+    b: usize,
+    g: usize,
+}
+
+spec fn valid(r: Layout) -> bool {
+    regions::safe(r.u as int, r.a as int, r.h as int, r.b as int, r.g as int)
+}
+
+fn certify(rows: &[Layout]) -> bool
+    ensures result ==> forall |i in 0..rows.len()| valid(rows[i])
+{
+    let mut i = 0usize;
+    while i < rows.len()
+        invariant i <= rows.len()
+        invariant forall |j in 0..i| valid(rows[j])
+        decreases rows.len() - i
+    {
+        let r = rows[i];
+        if !regions::prepare(r.u, r.a, r.h, r.b, r.g) {
+            return false;
+        }
+        proof {
+            assert valid(rows[i]);
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn accept(r: Layout, x: usize, y: usize, reuse: bool) -> bool
+    requires valid(r)
+    ensures result == (x <= r.a && y <= r.b)
+    ensures result ==> regions::safe(r.u as int, x as int, r.h as int, y as int, r.g as int)
+{
+    if !reuse {
+        return regions::checked(r.u, r.a, r.h, r.b, r.g, x, y);
+    }
+    if !regions::admits(r.a, r.b, x, y) {
+        return false;
+    }
+    proof {
+        regions::prefix(
+            r.u as int,
+            r.a as int,
+            r.h as int,
+            r.b as int,
+            r.g as int,
+            x as int,
+            y as int,
+        );
+    }
+    true
+}
+
+fn layouts(rows: &mut [Layout], mixed: bool)
+    requires rows.len() == 256
+{
+    let mut i = 0usize;
+    while i < 256
+        invariant i <= 256 && rows.len() == 256
+        decreases 256 - i
+    {
+        let lo = 65536 + 256 * i;
+        let a = 128 + 16 * (i % 16);
+        let b = 256 + 16 * ((i * 7) % 32);
+        let g = 64 * (i % 8);
+        let flip = mixed && (i * i + 11 * i + 7) % 17 < 8;
+        if flip {
+            rows[i] = Layout { u: lo + g + a, a: a, h: lo, b: b, g: g };
+        } else {
+            rows[i] = Layout { u: lo, a: a, h: lo + g + b, b: b, g: g };
+        }
+        i = i + 1;
+    }
+}
+
+// Exercise both rejected one-byte excesses, empty and full prefixes
+// and interior displacements for every layout before starting the timer.
+fn smoke(rows: &[Layout]) -> bool {
+    if !certify(&rows) {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < rows.len()
+        invariant i <= rows.len()
+        decreases rows.len() - i
+    {
+        let r = rows[i];
+        proof {
+            assert valid(rows[i]);
+        }
+        if r.a == usize::MAX || r.b == usize::MAX {
+            return false;
+        }
+        if accept(r, r.a + 1, 0, true) || accept(r, 0, r.b + 1, false) {
+            return false;
+        }
+        if !accept(r, 0, 0, true) || !accept(r, r.a / 2, r.b / 2, false) {
+            return false;
+        }
+        match regions::pointers(r.u, r.a, r.h, r.b, r.g, r.a, r.b) {
+            None => {
+                return false;
+            },
+            Some(z) => {
+                if z[0] != r.u - r.a || z[1] != r.h - r.b {
+                    return false;
+                }
+                if z[0] < z[1] {
+                    if r.u > z[1] || z[1] - r.u != r.g {
+                        return false;
+                    }
+                } else if r.h > z[0] || z[0] - r.h != r.g {
+                    return false;
+                }
+            },
+        }
+        i = i + 1;
+    }
+    true
+}
+
+const CALLS: usize = 8388608;
+const PAIRS: usize = 16;
+
+fn batch(rows: &[Layout], reuse: bool, seed: usize, digest: &mut u64) -> i64
+    uses time
+    requires rows.len() == 256
+{
+    let mut sum = 0u64;
+    let mut i = 0usize;
+    let start = os_steady_ms();
+    if !certify(&rows) {
+        return -1;
+    }
+    while i < CALLS
+        invariant i <= CALLS
+        decreases CALLS - i
+    {
+        let k = (i +% seed) % 4096;
+        let j = (197 * k) % 256;
+        let r = rows[j];
+        proof {
+            assert valid(rows[j]);
+        }
+        let x = (k / 256) * 16;
+        let y = ((k * 29) % 48) * 16;
+        let ok = accept(r, x, y, reuse);
+        let weight = if ok { 3u64 } else { 1u64 };
+        sum = sum +% (weight *% ((k as u64) + 1));
+        i = i + 1;
+    }
+    let end = os_steady_ms();
+    digest = sum;
+    if start < 0 || end <= start {
+        return -1;
+    }
+    end - start
+}
+
+fn compare(mixed: bool) -> bool
+    uses io, time
+{
+    let mut rows = [Layout { u: 0, a: 0, h: 0, b: 0, g: 0 }; 256];
+    layouts(&mut rows, mixed);
+    if !smoke(&rows) {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < PAIRS
+        invariant i <= PAIRS && rows.len() == 256
+        decreases PAIRS - i
+    {
+        let swap = i % 2 == 1;
+        let mut sa = 0u64;
+        let mut sb = 0u64;
+        let a = batch(&rows, swap, i * 613, &mut sa);
+        let b = batch(&rows, !swap, i * 613, &mut sb);
+        if a < 1 || b < 1 || sa != sb {
+            return false;
+        }
+        if mixed {
+            print_str("mixed ");
+        } else {
+            print_str("ordered ");
+        }
+        print_uint(i as u64);
+        if swap {
+            print_str(" reuse ");
+        } else {
+            print_str(" checked ");
+        }
+        print_int(if swap { b } else { a });
+        print_str(" ");
+        print_int(if swap { a } else { b });
+        print_str(" ");
+        print_uint(sa);
+        println();
+        i = i + 1;
+    }
+    true
+}
+
+fn main() -> u8
+    uses io, time
+{
+    print_str("order pair first checked_ms reuse_ms checksum");
+    println();
+    if !compare(false) {
+        return 1;
+    }
+    if !compare(true) {
+        return 2;
+    }
+    0
+}

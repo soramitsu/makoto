@@ -7441,10 +7441,8 @@ native contract ledger. Both all-input checks rejected the allocation
 optimizations. The standard candidates matched the teacher's complete
 canonical executable Core, 11,810 bytes for the graph and 15,996 for the
 tree. The comparison includes calls, back edges and allocation operations.
-It covers the same allocation outcomes. Equivalence of different Core
-programs on unbounded domains and end-to-end machine-code refinement
-remain open. These checks run in the learner and do not change the
-native proof profile or its kernel.
+It covers the same allocation outcomes. These checks run in the
+learner and leave the native proof profile and its kernel unchanged.
 
 With the [benchmark setup](learn.md#try-an-example), reproduce both
 modes and the refusal tests. Each driver also runs
@@ -7463,6 +7461,3069 @@ for suite in learn-length-graph learn-length-tree; do
         --makotoc "$tools/makotoc" --report "$out/$suite-all.json" || break
 done
 ```
+
+### Generated sequences and scalar equivalence
+
+With `--output-length sequence`, the learner fits every returned row
+from the graph or tree context, the previous output and its position.
+The following results use the [sequence drivers](learn.md#run-the-native-benchmarks).
+Contract counts refer to native source replay with zero assumptions.
+The separate [equivalence checker](learn.md#prove-equivalence-to-a-teacher)
+runs before timing and again on the published source package.
+
+| Finite proof | Selected optimization | Contracts | Domain | Outside training | Output bytes |
+| --- | --- | ---: | ---: | ---: | ---: |
+| [Graph countdown](../examples/learn-sequence-graph/README.md) | Fused message pooling | 84/84 | 348 | 343 | 1,764 |
+| [Tree sequence](../examples/learn-sequence-tree/README.md) | Indexed generation | 107/107 | 356 | 354 | 5,140 |
+| [Weighted handoff](../examples/learn-sequence-switch/README.md) | Fused message pooling | 85/85 | 306 | 305 | 5,076 |
+
+For `--prove-equivalent all`, the standard graph and tree candidates
+replayed 90/90 and 102/102 obligations. Their executable Core differed
+from the teachers. The learner's `core-scalar-v1` checker established
+two changed scalar regions per example using 120 and 696 decision
+nodes respectively. The graph changes occur inside loops and the tree
+changes inside a recursive helper. The optimized candidates change
+the control flow, so those proofs remain finite.
+
+[Core extraction](../crates/makoto-core/src/contract_model/scalar.rs)
+binds the entire executable closure, including all calls, mutable
+operations and region locations. The [symbolic checker](../crates/makoto-core/src/equivalence/scalar.rs)
+compares live outputs and overflow conditions as Boolean functions of
+all input bits. It may treat an identical prefix as shared inputs.
+The conclusion assumes matching allocation outcomes and excludes
+diagnostic locations and resource costs. This trusted Rust check
+retains the existing native source proof for the contracts. No decision
+diagram supplied by the learner or report can replace recomputation.
+
+A proof can inspect 4,096 instructions across the changed regions,
+65,536 nonterminal decision nodes, 262,144 cached Boolean operations
+and 256 recursive levels per operation. Unsupported rewrites or exhausted
+limits leave the claim open. The first open cases include loop fusion,
+different traversal orders, allocation schedules, general recursive
+invariants, and refinement to generated machine code.
+
+With the [setup](learn.md#try-an-example), run the positive, negative
+and replay tests and reproduce the measurements.
+
+```sh
+cargo test --release --locked --offline -p makoto-core
+cargo test --release --locked --offline -p makoto-learn sequence
+cargo test --release --locked --offline -p kamotsu --lib commands::learn::proof
+cargo test --release --locked --offline -p kamotsu --test learn sequence
+for suite in learn-sequence-graph learn-sequence-tree learn-sequence-switch; do
+    python3 -B "examples/$suite/benchmark.py" --kamotsu "$tools/kamotsu" \
+        --makotoc "$tools/makotoc" --report "$out/$suite.json" || break
+done
+for suite in learn-sequence-graph learn-sequence-tree; do
+    python3 -B "examples/$suite/benchmark.py" --all-inputs --kamotsu "$tools/kamotsu" \
+        --makotoc "$tools/makotoc" --report "$out/$suite-all.json" || break
+done
+```
+
+### Machine-sized sequences and control-flow equivalence
+
+The [stream decoder](learn.md#generate-longer-sequences) learns a
+machine-sized count separately from the clipped byte values. Training
+covers empty outputs and both sides of the old 255-row boundary. The
+graph and tree examples learned all 1,859 rows each with zero error.
+Both returned 131,073 rows on larger native inputs.
+
+| Example | Finite inputs | Outside training | Bytes compared | Finite contracts | All-input contracts | Changed branches, teacher → preview | Decision nodes |
+| --- | ---: | ---: | ---: | ---: | ---: | --- | ---: |
+| [Graph signal](../examples/learn-stream-graph/README.md) | 270 | 268 | 23,220 | 102/102 | 104/104 | 1 → 1 | 181 |
+| [Tree exchange](../examples/learn-stream-tree/README.md) | 108 | 107 | 18,576 | 92/92 | 81/81 | 3 → 2 | 3,217 |
+
+The all-input runs used `core-control-v1`. The [Core extractor](../crates/makoto-core/src/contract_model/control.rs)
+preserves calls, loops and memory operations. It can flatten a terminal
+return guard and identify pure scalar regions with internal branches.
+The [learner checker](../crates/makoto-core/src/equivalence/control.rs)
+compares path conditions, initialized live values, return values,
+continuations and overflow sets as Boolean functions of the entry bits.
+Coverage assumes matching allocation outcomes. Replay regenerates the
+proof from the source. The native contract checker is unchanged.
+
+All four packages replayed with zero assumptions. Changing the output
+in the previously unseen equality arm of the tree teacher blocked
+both proof modes. Altered branch counts and altered finite horizons
+failed replay. Pure regions have a 32-level nesting limit and share
+the scalar checker’s instruction and decision diagram limits. This
+checker requires matching loops, effects and recursive traversal order.
+The [loop checker](#learned-stopping-and-guarded-loop-equivalence)
+below handles guarded copies of a step. Block emission and graph pooling fusion change
+loops, so the faster variants above have a finite proof only.
+
+The native drivers checked all 65,536 pairs of input bytes on each
+restricted shape and the tree driver used a 64 KiB worker stack through
+262,144 levels. At 131,073 rows the optimized graph and tree ran at
+38.09× and 3.69× teacher speed on an Apple ARM64 host. The one-row
+balanced tree measured 0.96×. These are medians of 16 paired timings
+during concurrent builds. The all-input versions ran near teacher speed.
+The seven original acceptance fixtures replayed 317/317 obligations.
+
+The [weighted clock](../examples/learn-stream-count/README.md) learned
+a length from the raw tree payloads with no step parameter. Its optimized
+preview replayed 60/60 obligations. The finite proof compared 4,434
+output bytes on 14 chains. The explicit stack requires immutable
+partial sums in the helper. A native run on 262,144 nodes checked
+524,289 positions for both implementations on a 64 KiB stack.
+
+Use the [setup](learn.md#try-an-example) and run
+
+```sh
+cargo test --release --locked --offline -p makoto-learn sequence
+cargo test --release --locked --offline -p kamotsu --lib commands::learn
+cargo test --release --locked --offline -p kamotsu --test learn -- stream:: counts::
+cargo run --release --locked --offline -p makoto-learn --example stream -- --jsonl
+python3 -B examples/learn-stream-count/benchmark.py --kamotsu "$tools/kamotsu" \
+    --makotoc "$tools/makotoc" --report "$out/clock.json"
+for suite in learn-stream-graph learn-stream-tree; do
+    python3 -B "examples/$suite/benchmark.py" --kamotsu "$tools/kamotsu" \
+        --makotoc "$tools/makotoc" --report "$out/$suite.json" || break
+    python3 -B "examples/$suite/benchmark.py" --all-inputs --kamotsu "$tools/kamotsu" \
+        --makotoc "$tools/makotoc" --report "$out/$suite-all.json" || break
+done
+```
+
+### Learned stopping and guarded loop equivalence
+
+The [stopping decoder](learn.md#learn-when-to-stop) compares a current
+output channel to a byte threshold, another channel or an encoder value
+before each emission. The graph learned `a <= 3`. The tree learned
+`a <= b`. Both matched all 20 training inputs, including six empty
+sequences each. The finite domains were disjoint from training.
+
+| Example | Unseen inputs | Rows compared | Bytes compared | Finite contracts | All-input contracts | Teacher loop rewrite |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| [Graph threshold](../examples/learn-stop-graph/README.md) | 1,044 | 19,361 | 19,361 | 103/103 | 100/100 | One extra guarded copy of a 13-statement step |
+| [Tree crossing](../examples/learn-stop-tree/README.md) | 1,584 | 10,517 | 21,034 | 109/109 | 93/93 | One guarded first copy of an 18-statement step |
+
+The [loop checker](../crates/makoto-core/src/contract_model/loops.rs)
+folds exact guarded copies in the checked call graphs and compares
+the remaining programs using the [control checker](../crates/makoto-core/src/equivalence/control.rs).
+The guard must be repeatable without visible effects. Each step must
+agree on shared slots, private slot types, checks, effects, moves and
+returns. Rechecking a false guard therefore leaves the state unchanged.
+This proves the result for any trip count with the same allocation
+outcomes. The `core-loop-v1` record includes each function and loop
+ordinal, the step and head sizes and the number of copies on both sides.
+Replay reconstructs these fields. This is a separate executable Core
+equivalence check. It leaves the native contract kernel unchanged.
+
+The [proof tests](../crates/kamotsu/src/commands/learn/proof/tests.rs)
+cover multiple copies, early exits, changed guards, arithmetic faults,
+shared state, order of effects and an allocating guard. An
+[altered second iteration](../crates/kamotsu/tests/learn/stop.rs)
+behaves differently only at a budget of 511. Both the all-input
+check and a finite domain containing that budget rejected it.
+Proof replay rejected altered rewrite counts. Nested loops and jumps
+inside a copied step remain open. The next section covers independent
+loop fusion and conditional changes to reservation schedules. The step limit bounds generation on unseen inputs. The
+learner cannot infer natural termination from capped prefixes alone.
+
+Both native drivers checked all 65,536 byte pairs on their restricted
+shapes. The tree reached depth 262,144 on a 64 KiB stack. Across eight
+workloads per example on Apple ARM64, the median of the 16-pair
+speedups was 3.83× for the graph and 1.05× for the tree under finite
+proofs. The all-input implementations measured 1.02× and 1.01×.
+These timings include allocation and output handling during concurrent
+builds. The faster count-based implementations reserve once, so they
+were excluded from all-input selection. The seven acceptance fixtures
+replayed 317/317 native obligations. The separately exported Norito
+pin replayed 2,804/2,804 native goals in coverage mode.
+
+Both position-only candidates now skip unused hidden states while
+retaining graph validation and the raw count. The
+[weighted clock](../examples/learn-stream-count/README.md) benchmark
+checked that only the teacher and raw count need explicit stacks.
+On the 262,144-node chain the selected preview took 496 µs, compared
+with 949 µs in a previous run that selected the two-traversal variant.
+The two measurements came from separate runs. The new paired speedup
+against the teacher was 1.11× on that chain and 0.96× at depth 8,192.
+
+Use the [setup](learn.md#try-an-example) and run
+
+```sh
+cargo test --release --locked --offline -p makoto-learn sequence::stop
+cargo test --release --locked --offline -p makoto-core
+cargo test --release --locked --offline -p kamotsu --lib commands::learn::proof
+cargo test --release --locked --offline -p kamotsu --test learn -- stop:: counts::
+cargo run --release --locked --offline -p makoto-learn --example stop -- --jsonl
+python3 -B examples/learn-stream-count/benchmark.py --kamotsu "$tools/kamotsu" \
+    --makotoc "$tools/makotoc" --report "$out/clock.json"
+for suite in learn-stop-graph learn-stop-tree; do
+    python3 -B "examples/$suite/benchmark.py" --kamotsu "$tools/kamotsu" \
+        --makotoc "$tools/makotoc" --report "$out/$suite.json" || break
+    python3 -B "examples/$suite/benchmark.py" --all-inputs --kamotsu "$tools/kamotsu" \
+        --makotoc "$tools/makotoc" --report "$out/$suite-all.json" || break
+done
+```
+
+### Boolean stopping, loop fusion and reservation schedules
+
+The [sequence learner](learn.md#learn-or-supply-a-stopping-predicate)
+fits a bounded Boolean tree over the proposed row, context and low byte
+of the position. The graph learned `a == 7 || a == 3`. The tree learned
+`b >= 9 || a <= 2`. With `--stop-predicate`, an existing pure Makoto
+function receives the full position. The custom graph stops at 258 for
+a repeated byte of 1, even though the row, context and low position byte
+are identical at step 2. The tree variant passes both row and context
+channels. The same function runs during fitting and native inference.
+
+Every run matched every training row and length. The four example
+domains exclude the training inputs. Together they cover 4,677 cases
+and 24,282 bytes. The supplied tree predicate reuses the tree domain.
+The contract columns count checks on the selected package, including
+the original teacher. Every contract ledger had zero assumptions.
+
+| Example | Training inputs | Unseen inputs | Bytes compared | Finite contracts | Strict contracts | Successful reservation contracts |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Graph markers](../examples/learn-predicate-graph/README.md) | 24 | 1,620 | 4,043 | 118/118 | Refused | 99/99 |
+| [Tree thresholds](../examples/learn-predicate-tree/README.md) | 26 | 1,584 | 1,554 | 106/106 | Refused | 91/91 |
+| [Supplied graph predicate](../examples/learn-custom-stop/README.md) | 16 | 204 | 16,835 | 87/87 | 94/94 | — |
+| [Supplied tree predicate](../examples/learn-predicate-tree/README.md#supply-the-stopping-condition) | 26 | 1,584 | 1,554 | 91/91 | — | 91/91 |
+| [Fused graph reductions](../examples/learn-fusion/README.md) | 28 | 1,269 | 1,850 | 124/124 | 120/120 | 121/121 |
+
+The [fusion check](../crates/makoto-core/src/contract_model/fusion.rs)
+recognizes adjacent top-level reductions with the same immutable extent.
+It checks private counters, independent scalar accumulators, ranges and
+possible bounds faults before comparing the residual control graphs.
+The `core-fusion-v1` proof for the two-channel graph covers the two
+teacher passes and a single generated loop on all well-typed inputs
+with matching allocation outcomes. Both fixed arrays have 4,096 entries.
+The checker rejects dependencies, escaped counters, different input
+buffers, helper calls in a reduction and possible arithmetic faults.
+
+The [success-only reservation check](../crates/makoto-core/src/contract_model/reservations.rs)
+requires the explicit `all-success` domain. It removes eligible reservation
+calls and private failure guards from the comparison after the source
+proofs establish space at every push and extension. Both schedules must
+succeed. The result covers return values, excluding spare capacity and
+allocation failure behavior. The graph and tree marker examples use
+`core-reserve-v1`. Adding an initial reserve to the two-loop teacher
+combines this check with fusion. Replay recomputes both counts.
+[Negative tests](../crates/kamotsu/tests/learn/predicate.rs) include
+insufficient space, a changed branch outside training, altered proof
+metadata and an injected second allocation failure that distinguishes
+the two schedules. The strict domain refuses the changed schedules.
+
+The native drivers compared independent formulas on all 65,536 sender
+pairs, tree leaves or single-node self-loops for each applicable shape.
+The custom graph also covered 768 stopping boundaries. Tree runs reached
+262,144 levels on a 64 KiB stack. On Apple ARM64, the median of eight
+workload speedups was 7.37× for finite graph markers, 1.04× for finite
+tree thresholds and 2.23× for the finite custom graph. The fused graph
+measured 1.11× with strict checking, 1.18× with changed reservations and
+6.32× with a finite proof. The two conditional marker runs measured
+0.98× and 0.94×. The supplied tree predicate measured 0.94× in both
+modes. Each workload used 16 randomized pairs and included vector
+allocation, copying and freeing. Compilations shared the machine.
+The graph countdown now copies saturated zeros in blocks of 64.
+The one-vertex workload with a budget of 131,073 fell from 61.9 µs to
+5.3 µs in separate runs. The Rust benchmark exercises six training
+tasks and thirteen pairs of inference paths.
+
+The seven acceptance fixtures replayed 317/317 goals. The pinned
+Norito tree replayed 2,804/2,804 goals in coverage mode. No changes
+were made to the native proof kernel. The next milestone covers nested fusion and redundant requests.
+Dependent passes, changes to the order of pushes and a proof of the
+indexed decoder against a recurrent loop remain open.
+The bounded learner can miss larger Boolean functions. A supplied
+predicate need not eventually fire, so the hard step limit still applies.
+
+Use the [setup](learn.md#try-an-example), then run
+
+```sh
+cargo test --release --locked --offline -p makoto-learn
+cargo test --release --locked --offline -p makoto-core
+cargo test --release --locked --offline -p makoto-interp --lib
+cargo test --release --locked --offline -p kamotsu --lib commands::learn
+cargo test --release --locked --offline -p kamotsu --test learn -- predicate:: custom_stop:: fusion::
+cargo run --release --locked --offline -p makoto-learn --example predicate -- --jsonl
+for suite in learn-predicate-graph learn-predicate-tree learn-fusion learn-custom-stop; do
+    python3 -B "examples/$suite/benchmark.py" --kamotsu "$tools/kamotsu" \
+        --makotoc "$tools/makotoc" --report "$out/$suite.json" || break
+done
+for suite in learn-predicate-graph learn-predicate-tree learn-fusion; do
+    python3 -B "examples/$suite/benchmark.py" --all-success --kamotsu "$tools/kamotsu" \
+        --makotoc "$tools/makotoc" --report "$out/$suite-success.json" || break
+done
+python3 -B examples/learn-fusion/benchmark.py --finite --kamotsu "$tools/kamotsu" \
+    --makotoc "$tools/makotoc" --report "$out/fusion-finite.json"
+python3 -B examples/learn-custom-stop/benchmark.py --all-inputs --kamotsu "$tools/kamotsu" \
+    --makotoc "$tools/makotoc" --report "$out/custom-all.json"
+python3 -B examples/learn-predicate-tree/benchmark.py --stop-predicate --kamotsu "$tools/kamotsu" \
+    --makotoc "$tools/makotoc" --report "$out/tree-function.json"
+python3 -B examples/learn-predicate-tree/benchmark.py --stop-predicate --all-success \
+    --kamotsu "$tools/kamotsu" --makotoc "$tools/makotoc" --report "$out/tree-function-success.json"
+```
+
+### Learned stopping functions, nested fusion and allocation failures
+
+[Full-position learning](learn.md#learn-a-stopping-function) fits
+decisions on the proposed row, context and `usize` position. A compact
+rule can fall back to the sorted set of terminal keys for any consistent
+finite decision set within the sample budget. Previously unseen keys
+in this representation continue until another key or the hard limit.
+The graph learned a deadline of `context[0] + 257`. The tree also
+learned `context[1] + 300` and uses the earlier deadline. Both stop
+immediately on zero supply. The third graph uses a table of 16 states
+to learn a modular arithmetic test from all 256 pooled bytes.
+
+All three examples matched every training byte and length. The ordinary
+finite domains together covered 700 held-out inputs and 61,587 returned
+bytes. The selected packages had no contract assumptions. The two
+strict runs selected incremental decoders with `core-identity-v1`.
+
+| Example | Training inputs | Unseen inputs | Bytes | Finite goals | Strict goals | Median finite speedup |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Graph deadline](../examples/learn-function-graph/README.md) | 16 | 204 | 16,835 | 105/105 | 96/96 | 11.70× |
+| [Tree deadlines](../examples/learn-function-tree/README.md) | 22 | 144 | 35,878 | 111/111 | 94/94 | 1.09× |
+| [Terminal table](../examples/learn-function-table/README.md) | 256 | 352 | 8,874 | 110/110 | — | 8.97× |
+
+The [nested reductions](../examples/learn-nested-fusion/README.md)
+illustrate `learn --compare` on two existing functions.
+`core-nested-fusion-v1` verifies independent inner loops under a
+shared outer loop and separate complete rectangular nests. Each
+dimension has a private counter, a shared immutable extent across
+passes and matching bounds checks. The proof preserves the order
+of each reduction, even with an empty axis. The
+[mutation tests](../crates/kamotsu/src/commands/learn/proof/tests.rs)
+change each axis, introduce dependencies and vary fault conditions.
+
+`core-allocation-v1` removes a guarded reserve only when zero slots
+are requested or an earlier successful call guarantees enough spare
+capacity on that vector. A push spends one slot. The
+[negative cases](../crates/kamotsu/src/commands/learn/proof/schedules.rs)
+include exhausted space, a second vector, a retry and changed failure
+results. Both nested variants combine fusion with the removal of two
+redundant requests on one side and one on the other. The original
+packages replayed 62/62 and 68/68 contract goals. The variants with an
+extra request replayed 63/63 and 69/69. A reserve-only comparison with
+identical loop bodies replayed 59/59. Instrumented native code checked
+the success and failure results on 65,536 single-byte pairs per variant.
+
+For finite domains, `"allocation": "all"` selects
+`exhaustive-allocations-v1`. The [interpreter driver](../crates/kamotsu/src/commands/learn/equivalence/failures.rs)
+tries each possible next failure in either execution, including
+failures after a retry. It compares return tags and contents, excluding
+capacity and final allocator state. The [retry](../examples/learn-allocations/README.md)
+replayed 22/22 source obligations. Its 88 inputs gave 264 reachable
+paths with 88 double failures. Changing a double failure to an empty
+success gives the counterexample `[0, 1]`. The graph and tree examples
+rejected a single bulk reservation before native timing. Incremental
+candidates passed on 56 paths over 24 graphs with budgets and 132 paths
+over 36 trees with budgets. The ordinary finite and `all-success`
+policies retain their previous meaning.
+
+On Apple ARM64, the native suites ran 147 workloads with 16 randomized
+pairs each, including vector allocation, consumption and release.
+The table decoder now looks up the earliest terminal position once
+when the row is fixed. A one-node workload at 65,537 steps took 26.78 µs
+before and 3.21 µs after in separate runs. The supplied graph and tree
+guards measured 12.53× and 1.02× with bounded scanning. The two strict
+deadline models were close to parity. Fusing the inner loops measured
+1.02× and fusing both axes measured 1.09×. The retry measured 1.00×.
+Compilations shared the machine. Some tree and fusion workloads
+remained slower than the teacher. Native tree checks reached 262,144
+levels on a 64 KiB stack. The Rust benchmark covers four fits and eight
+pairs of streaming and bulk predictions.
+
+The seven acceptance fixtures replayed 317/317 goals. Pinned Norito
+replayed 2,804/2,804 in coverage mode. A disposable graph executable
+using the generated code replayed 106/106 goals during independent
+verification. With an allocation-only local policy and no human review,
+the locked rebuild reproduced the executable and certificate bytes.
+The native proof kernel was unchanged. None of these checks proves
+arbitrary extrapolation, fusion with loop-carried feedback, or equivalence
+under unrelated allocator streams. The strict checker can still reject
+equivalent loops with changed push counts or indexed materialization.
+
+Use the [tool setup](learn.md#try-an-example), then run
+
+```sh
+cargo test --release --locked --offline -p makoto-learn
+cargo test --release --locked --offline -p makoto-core
+cargo test --release --locked --offline -p makoto-interp --lib
+cargo test --release --locked --offline -p kamotsu --lib commands::learn
+cargo test --release --locked --offline -p kamotsu --test learn
+cargo run --release --locked --offline -p makoto-learn --example function -- --jsonl
+for suite in function-graph function-tree function-table nested-fusion allocations custom-stop; do
+    python3 -B "examples/learn-$suite/benchmark.py" --kamotsu "$tools/kamotsu" \
+        --makotoc "$tools/makotoc" --report "$out/$suite.json" || break
+done
+for suite in function-graph function-tree; do
+    for flag in all-inputs failures; do
+        python3 -B "examples/learn-$suite/benchmark.py" "--$flag" \
+            --kamotsu "$tools/kamotsu" --makotoc "$tools/makotoc" \
+            --report "$out/$suite-$flag.json" || break
+    done
+done
+python3 -B examples/learn-predicate-tree/benchmark.py --stop-predicate \
+    --kamotsu "$tools/kamotsu" --makotoc "$tools/makotoc" --report "$out/supplied-tree.json"
+for mode in failures perfect reserve-only; do
+    python3 -B examples/learn-nested-fusion/benchmark.py "--$mode" \
+        --kamotsu "$tools/kamotsu" --makotoc "$tools/makotoc" --report "$out/$mode.json"
+done
+python3 -B examples/learn-nested-fusion/benchmark.py --perfect --failures \
+    --kamotsu "$tools/kamotsu" --makotoc "$tools/makotoc" --report "$out/perfect-failures.json"
+```
+
+### Mutable argument equivalence
+
+[`learn --compare`](learn.md#prove-a-mutable-transition-with-opaque-helpers)
+checks the result and complete final values of all mutable arguments under
+`--prove-equivalent all`. These checks run after ordinary source checks
+and leave the native goal translator and arithmetic kernel unchanged.
+Run the [unit tests](../crates/kamotsu/src/commands/learn/proof/tests.rs)
+and [publication and replay controls](../crates/kamotsu/tests/learn/semantic_state.rs)
+from Makoto.
+
+```sh
+cargo test --release --locked --offline -p kamotsu --lib commands::learn::proof::tests::state_
+cargo test --release --locked --offline -p kamotsu --test learn semantic_state
+```
+
+To reproduce the comparison with the sibling Meowface checkout, use
+the same release executable throughout. The temporary library follows
+the module layout in Meowface's `research/learn_pounce/Makefile`.
+
+```sh
+cargo build --release --locked --offline -p kamotsu
+tool="$PWD/target/release/kamotsu"
+tmp=$(mktemp -d)
+mkdir -p "$tmp/lib/src"
+cp ../meowface/research/learn_pounce/Kamotsu.toml "$tmp/lib/"
+cp ../meowface/{calico,kittens}{,.spec}.mkt "$tmp/lib/src/"
+"$tool" --package "$tmp/lib" learn --compare --semantic \
+    --item kittens::pounce --as kittens::learned_pounce \
+    --prove-equivalent all --out "$tmp/proved"
+"$tool" --package "$tmp/proved" learn --check-equivalence
+```
+
+The [semantic proof](../crates/makoto-core/src/equivalence/semantic.rs)
+(`core-state-semantic-v1`) replayed after all 397 source obligations
+and 29 tests and examples passed, with zero assumptions. It quantified
+over 5,444 input coordinates and checked seven return paths with 910
+decision nodes. Those paths cover sleep, both outcomes of a move and
+both outcomes of a catch for each cache state. Six matched calls across
+these paths used four opaque helpers. No Calico definition was unfolded
+in the relational argument.
+
+Changing the threshold to `> LAST_WHISKER` and exchanging the operands
+of the increment and coat XOR also passed replay (941 nodes). Separate
+edits changed the last kibble byte on the sleeping path, the paw in
+`Caught` or the leap passed to `sniff`. Each passed the package checks
+and all 29 tests and examples. Each failed equivalence before publication.
+Removing the mutable parameter from the report failed replay. Entry loops,
+symbolic array indices and changes to the sequence of opaque calls
+remain outside this method.
+
+Without `--semantic`, the [structural proof](../crates/makoto-core/src/contract_model/state.rs)
+(`core-state-v1`) still reproduces the original report. Normalizing two
+inverted terminal guards leaves 110,652 identical canonical bytes across
+13 functions. When this structural proof cannot establish equivalence,
+the checker tries the semantic method.
+
+#### Lean replay on a large mutable record
+
+With the library and tool above and the pinned Lean 4.30.0 installation,
+generate a second proof and require the same mode during replay.
+
+```sh
+"$tool" --package "$tmp/lib" learn --compare --equivalence lean-full-state \
+    --item kittens::pounce --as kittens::learned_pounce \
+    --prove-equivalent all --out "$tmp/lean"
+"$tool" --package "$tmp/lean" learn --check-equivalence --equivalence lean-full-state
+cargo test --release --locked --offline -p kamotsu --test lean_full_state -- --include-ignored
+```
+
+The comparison and replay checked all 397 obligations with zero assumptions
+and retained all 5,444 input coordinates and seven return paths. Lean and
+`leanchecker` checked `MakotoProof.equivalent` with dependencies `propext` and
+`Quot.sound`. Both the original and revised `learned_pounce` passed. The
+4,096-byte private field previously exhausted the elaborator's recursion
+limit as a nested product. The [vector encoding](learn.md#check-a-full-state-comparison-in-lean)
+keeps the full field in the input, output and opaque helper signatures.
+The [regressions](../crates/kamotsu/tests/lean_full_state.rs) also exercise
+a changed final byte and an explicit 4,097-byte literal. This theorem
+covers Core execution. Native code generation remains outside its scope.
+
+#### Lean proofs for native selection
+
+With Clang installed, the `lean_full_state` command above also exercises
+[mutable synthesis](learn.md#synthesize-a-mutable-transition) and
+[tuning](learn.md#tune-a-proved-mutable-transition). The fixture includes
+a write absent from the timing rows. Synthesis must reject a body that
+omits the write before timing it. Each accepted body needs its own
+`core-lean-full-state-v1` report. Tuning must preserve the ordinary
+comparison's `learn.json` byte for byte. Replay both outputs with
+`learn --check-equivalence --equivalence lean-full-state`. The native
+timings remain separate from the proof.
+
+With the sibling Meowface checkout, run `make -f research/learn_pounce/native/Makefile stock-candidate`
+and `make -f research/learn_pounce/native/Makefile native-settings RETUNE=1`
+separately from its root. The recorded `native-latency-v2` run for
+`kittens::learned_pounce` admitted 166 of 170 proposals on 64 training
+states. All 166 had distinct Lean theorem source digests. The four compiler
+rejections had no measurements. The selected package replayed with 408
+obligations and zero assumptions. Tuning on 32 states preserved its proof.
+See `research/learn_pounce/native/results/lean-full-state/` for the evidence.
+
+### Stopping rules on unseen states and dependent loop fusion
+
+`--output-length generalize` searches for a symbolic stop rule without
+a terminal table. The [learner](../crates/makoto-learn/src/sequence/function/learn/expressions.rs)
+can infer a nonnegative affine deadline and a residue class on a byte.
+It fits coefficients from terminal observations with checked integer
+arithmetic. It then checks every continuation and stop, including
+capped trajectories. The Rust predictor and Makoto emitter share a
+check for which operands stay fixed during generation. An unrelated
+counter can advance without forcing a new test on every row.
+
+The [graph](../examples/learn-generalize-graph/README.md) and
+[tree](../examples/learn-generalize-tree/README.md) drivers train on
+even context bytes and check separate finite domains. No individual
+context byte in either finite domain occurs in that model's training
+data. Native oracles separately cover all 256 graph totals and all
+65,536 pairs of tree totals at selected budgets. Of those, 230 graph
+totals and 65,504 tree pairs appear in neither training nor the finite
+proof fixtures. The tree driver also checks 1,530 partial saturations
+and a depth of 262,144 on a 64 KiB stack. Changing the teacher at an
+unseen total blocks publication. The [table fixture](../examples/learn-function-table/README.md)
+must still fail in symbolic-only mode.
+
+The [dependent fusion example](../examples/learn-dependent-fusion/README.md)
+compares a writer of `tmp[i]` followed by a scalar reduction that reads
+`tmp[i]` against a single loop. The [checker](../crates/makoto-core/src/contract_model/fusion.rs)
+requires private storage, matching iteration spaces and compatible bounds
+faults, with no feedback into the producer. It can apply inside a common
+outer loop. `core-dependent-fusion-v1` records the dependency at each
+site. Replay recomputes it, including when a guaranteed reserve is
+removed. Tests reject altered evidence, shifted or escaping accesses,
+feedback and separate outer traversals that overwrite one scratch row.
+
+| Checked program | Equivalence scope | Source goals | Median speedup |
+| --- | --- | ---: | ---: |
+| Graph with bulk output | 352 unseen inputs, 46,632 bytes | 121/121 | 11.55× |
+| Tree with bulk output | 144 unseen inputs, 89,468 bytes | 115/115 | 2.36× |
+| Graph with identical Core | All inputs | 112/112 | 1.02× |
+| Tree with identical Core | All inputs | 98/98 | 1.00× |
+| Tree traversals with identical decoders | 144 unseen inputs | 132/132 | 0.98× |
+| Flat producer and consumer | All inputs | 62/62 | 5.09× |
+| Producer and consumer under a common outer loop | All inputs | 70/70 | 2.89× |
+
+The native checks used separate release binaries from a frozen source
+tree on a shared macOS ARM64 host. Each workload timed 16 randomized
+pairs with balanced order. The table reports the median across workload
+medians of reference time divided by candidate time. The all-input
+sequence proofs excluded the bulk versions before native timing.
+With identical decoders, subtree skipping measured 0.93× on sparse
+trees, 81.02× on a dense tree workload and 976.15× on chains where the
+third node alone saturates both channels. The latter two cases skip
+most of the input. Small timing differences can be noise.
+
+Each fusion variant also checked 65,536 byte pairs per allocation
+schedule. With an extra redundant reservation on the split side,
+the flat and nested checks replayed 63/63 and 71/71 source goals.
+The successful allocation workloads measured 3.66× and 2.62×.
+Forced failures measured 1.00× and 32.19× respectively. The compiler
+can eliminate unused work on a failure path. The
+[Rust benchmark](../crates/makoto-learn/examples/generalize.rs) covers
+four fits and eleven streaming versus bulk comparisons, including
+a rule that ignores an evolving second output channel.
+
+The seven acceptance fixtures replayed 317/317 goals. Pinned Norito
+replayed 2,804/2,804 in coverage mode. Obligation IDs and goal digests
+matched the preceding reports. A disposable graph executable under
+an allocation-only local policy passed independent verification of
+122/122 goals without human review. A locked rebuild reproduced its
+executable and Ofuda bytes. The proof kernel and profile are unchanged.
+
+Open cases include inferring a rule outside the symbolic search,
+proving a short-circuiting fold equivalent to a complete traversal
+on arbitrary trees, and fusing offset or loop-carried dependencies.
+A fitted rule can still overfit unseen states.
+
+Use the [tool setup](learn.md#try-an-example), then run
+
+```sh
+cargo test --release --locked --offline -p makoto-learn
+cargo test --release --locked --offline -p makoto-core
+cargo test --release --locked --offline -p makoto-interp --lib
+cargo test --release --locked --offline -p kamotsu --lib commands::learn
+cargo test --release --locked --offline -p kamotsu --test learn
+cargo run --release --locked --offline -p makoto-learn --example generalize -- --jsonl
+run_learn_benchmark() {
+    driver="examples/learn-$1/benchmark.py"
+    report="$out/$2.json"
+    shift 2
+    python3 -B "$driver" --kamotsu "$tools/kamotsu" --makotoc "$tools/makotoc" \
+        --report "$report" "$@"
+}
+for model in graph tree; do
+    run_learn_benchmark "generalize-$model" "$model"
+    run_learn_benchmark "generalize-$model" "$model-all" --all-inputs
+    run_learn_benchmark "function-$model" "prior-$model"
+done
+run_learn_benchmark generalize-tree fold --isolate-fold
+run_learn_benchmark function-table prior-table
+run_learn_benchmark dependent-fusion dependent
+run_learn_benchmark dependent-fusion flat --flat
+run_learn_benchmark dependent-fusion dependent-fail --failures
+run_learn_benchmark dependent-fusion flat-fail --flat --failures
+```
+
+### All-input graph and tree models and loop-carried dependencies
+
+The new libraries, proofs, examples and release benchmarks use Makoto
+source and the existing `makoto-linear/4` profile. There is no change to
+goal translation, proof rules or the automatic optimizer.
+
+| Source package | Replayed source goals | Native tests and examples | Verified benchmark goals | Timing pairs |
+| --- | ---: | ---: | ---: | ---: |
+| [Graph and boxed forest](../examples/learn-verified-fusion/README.md) | 198/198 | 28/28 | 302/302 | 192 |
+| [Boxed-tree pruning](../examples/learn-verified-boxed/README.md) | 79/79 | 16/16 | 115/115 | 64 |
+| [Pooled runs](../examples/learn-verified/README.md) | 593/593 | 93/93 | 662/662 | 64 |
+| [Owned rows](../examples/learn-verified/owned/README.md) | Same library | Same library | 736/736 | 144 |
+| [Recursive traversal](../examples/learn-verified/traversal/README.md) | 682/682 | 107/107 | 735/735 | 64 |
+| [Predecessor carry](../examples/learn-carried-fusion/README.md) | 270/270 | 25/25 | 354/354 | 160 |
+| [Prefix carry](../examples/learn-prefix-fusion/README.md) | 232/232 | 22/22 | 323/323 | 192 |
+
+The traversal includes all 593 pooled goals with identical IDs and goal
+digests, and adds 89 goals and 14 examples. Counting the dependency
+once gives 1,461 source obligations and 198 tests and examples. Each
+local benchmark release passed independent verification with no search
+or cache. The locked rebuild reproduced both the executable and Ofuda.
+These are unreviewed local releases. The seven acceptance fixtures
+replayed 317/317 goals and the pinned Norito library replayed 2,804/2,804
+in coverage mode. All IDs and goal digests matched the prior reports.
+
+For graph and forest inference `core-fusion-v1` compares different
+executable Core digests and replays a single two-accumulator fusion per
+model. The models share their allocation and failure branches. The
+separate native traversal contract proves the full recursive carry
+agrees with the stack-safe scan for every preorder encoding and budget.
+The full and optimized graph runs agree even when a malformed endpoint
+follows saturation. The boxed-tree visit proves both projections agree at every
+recursive return. Its skip rule permits any contribution from the
+unvisited child once both channels have saturated. These are joint
+execution postconditions. The two carry proofs cover every mutable cell,
+including unchanged buffers on a length mismatch.
+
+Disposable mutations left source obligations open for a wrong cell at
+index 17, loss of the predecessor, filling at 254, treating a zero root
+as active, dropping a child's demand, stopping after one saturated
+channel in either tree representation, accepting invalid edges, swapping packed bytes and changing
+the stop coefficient. Both whole-model comparisons rejected a changed
+activity threshold. Both replays rejected a false accumulator count.
+
+Use the existing tools on the path. Run these commands from the
+repository root. Each package link above includes its release and
+benchmark commands.
+
+```sh
+set -e
+out="$(mktemp -d)"
+export KAMOTSU_EVIDENCE_CACHE=off
+for name in verified verified/traversal verified-fusion verified-boxed carried-fusion prefix-fusion; do
+    pkg="examples/learn-$name"
+    kamotsu --package "$pkg" check
+    kamotsu --package "$pkg" proof-coverage --report "$out/${name##*/}.json"
+    kamotsu --package "$pkg" test --native
+done
+for kind in graph tree; do
+    kamotsu --package examples/learn-verified-fusion learn --compare \
+        --item "model::${kind}_full" --as "model::${kind}_fast" \
+        --prove-equivalent all --out "$out/$kind"
+    kamotsu --package "$out/$kind" learn --check-equivalence
+done
+```
+
+The 880 measured pairs cover 55 workloads, with eight pairs per order
+on a shared ARM64 host. The median ratio of full time to optimized time
+was 1.25× and 2.17× for sparse and dense graph runs. For 1,023-node
+balanced trees it was 3.85× sparse and 60.68× dense. These ratios
+measure the run before writing its output. The scalar predecessor
+carry lost to the separate loops on longer inputs. Reading the prior
+input directly gave 2.00× at 32,768 cells. The saturated prefix scan
+gave 30.17× at 4,096 dense cells. Fusing only the whole-model readout
+gave mixed results, ranging from 0.88× to 1.14×. On boxed trees with only one saturated channel at the
+root, the pruning checks cost more than they saved (0.49×). With a
+root of [200,200] the right subtree could be skipped (1.29×).
+Timings can vary
+substantially with host load and clock resolution.
+
+Open cases include automatic discovery of carry invariants, proving
+equivalence of separately compiled boxed visitors without a joint execution, a
+per-element value proof for the nested array writer, and comparing
+incremental growth to a single reservation when failures can differ.
+The [learning guide](learn.md#verify-optimized-models-in-makoto)
+describes the distinct proof scopes.
+
+### Native loop invariant discovery and separate boxed visitors
+
+All new implementations, invariant proposals, tests, and benchmark
+drivers are Makoto 0.2 packages. They use the existing embedded
+`makoto-linear/4` checker. The compiler, proof profile, trusted rules
+and `kamotsu learn` command are unchanged.
+
+| Package | Replayed goals | Native tests and examples | Independently verified release goals |
+| --- | ---: | ---: | ---: |
+| [Affine discovery](../examples/learn-invariants/README.md) | 230/230 | 22/22 | 271 benchmark |
+| [Source discovery](../examples/learn-loop-infer/README.md) | 468/468 | 39/39 | 478 CLI and 483 benchmark |
+| [Generated loops](../examples/learn-loop-infer/fixtures/src/faster.spec.mkt) | 374/374 | 44/44 | 474 benchmark |
+| [Recursive visitors](../examples/learn-visitors/README.md) | 68/68 | 16/16 | 100 benchmark |
+| [Four-level pruning](../examples/learn-branch-visitors/README.md) | 90/90 | 10/10 | 117 benchmark |
+| [Graph readout](../examples/learn-graph-prune/README.md) | 274/274 | 16/16 | 599 benchmark with previous model |
+
+The discovery package includes all 230 affine goal IDs and 22 cases.
+Counting the dependency once gives 1,274 source goals and 125 cases.
+The seven unreviewed releases passed independent verification with
+no cache or search and reproduced their executables and Ofuda files
+on locked rebuild. Qualification used one frozen toolchain with Lean
+hidden. The source analyzer reproduced all four annotated files byte
+for byte from their unannotated inputs.
+
+The source analyzer can infer affine feedback from two initial
+transitions. It checks induction separately from fitting. For two
+slice recurrence shapes it binds identifiers to data dependencies
+and proposes completed-prefix and carry equalities. Every generated
+fact is checked against the actual loop and a separate specification.
+The analyzer's own source proof covers its bounds and contracts.
+Acceptance of a proposal depends on replay for the output package.
+
+The all-budget comparison proves two independently recursive boxed
+visitors equivalent with `core-control-v1`. It checked two reachable
+functions, 14 regions and 712 decision nodes, with distinct executable
+digests. The separate four-level model proves equality when child
+selection differs. The graph optimization proves occupancy, intensity,
+validity and output length against its specification.
+
+The rejection checks covered a changed visitor outside the examples,
+an edited decision count, single-channel pruning, stopping at saturated
+intensity alone, missing trace replay or induction, a false or missing
+carry invariant, the wrong suffix fill and a changed prefix factor.
+The file driver refused a noninductive recurrence, truncated input,
+an oversized file and a missing path with empty standard output.
+
+Use the [source generation instructions](../examples/learn-loop-infer/README.md)
+and the individual package benchmark commands above. For library
+checks and a fresh proof, put the same tools on the path and run
+
+```sh
+set -e
+out="$(mktemp -d)"
+export KAMOTSU_EVIDENCE_CACHE=off
+for name in invariants loop-infer loop-infer/fixtures visitors branch-visitors graph-prune; do
+    pkg="examples/learn-$name"
+    kamotsu --package "$pkg" check
+    kamotsu --package "$pkg" proof-coverage --report "$out/${name##*/}.json"
+    kamotsu --package "$pkg" test --native
+done
+kamotsu --package examples/learn-visitors learn --compare \
+    --item walk::teacher --as walk::packed --prove-equivalent all --out "$out/proved"
+kamotsu --package "$out/proved" learn --check-equivalence
+```
+
+Two runs covered 1,024 timed pairs across 32 workloads and 128
+additional source classification batches. The host was under heavy
+load. Median paired speedups across both runs were 2.19× for the
+four-level visitor skipping the right subtree and 1.83× for the
+4,096-edge graph. Dense and sparse inputs behaved differently.
+At length 17 the unoptimized sparse scan won (0.77× for the new
+path). The recursive byte-packing rewrite alone yielded mixed results.
+
+Open work includes discovering invariants for nonlinear or mutually
+dependent carries, separately proving differently pruned boxed visits
+at arbitrary depth, and proving equality of whole owned graph outputs
+against the previous executable when the aggregation algorithm changes.
+
+### Quadratic invariants and arbitrary-depth pruning
+
+The Makoto 0.2 packages below use the existing `makoto-linear/4` profile.
+All programs, tests, examples and timing drivers are Makoto source.
+No change to the trusted proof rules or the automatic Core comparison
+was required.
+
+| Package | Replayed goals | Native tests and examples | Release goals verified independently |
+| --- | ---: | ---: | ---: |
+| [Quadratic fitting](../examples/learn-quadratic/README.md) | 292/292 | 20/20 | 343 |
+| [Source discovery](../examples/learn-loop-infer/README.md) | 803/803 | 67/67 | 813 CLI and 818 benchmark |
+| [Quadratic loops and direct evaluation](../examples/learn-loop-infer/polynomial/src/direct.mkt) | 372/372 | 40/40 | 431 |
+| [Generated loops and short scan](../examples/learn-loop-infer/fixtures/src/faster.mkt) | 483/483 | 48/48 | 602 |
+| [Boxed visitors and selector](../examples/learn-boxed-induction/README.md) | 166/166 | 21/21 | 211 |
+| [Indexed visitors](../examples/learn-inductive-visitors/README.md) | 93/93 | 17/17 | 153 |
+
+The quadratic library occurs in the first three reports. Counting its
+292 obligation IDs and 20 cases once gives 1,625 source obligation IDs
+and 173 tests and examples. The source analyzer includes the affine
+dependency. Each of the seven unreviewed S0 releases passed independent
+verification with no evidence cache and reproduced the artifact and
+Ofuda bytes on a locked rebuild. The source analyzer reproduced all
+six annotated examples byte for byte. These are local checks with the
+prebuilt native toolchain and Lean outside the tool path.
+
+The boxed model uses an induction on depth for both optional links.
+The reference visits both children. Left-first and right-first
+visitors independently prove the same two byte totals even when they
+skip different subtrees. A separate induction bounds every unseen
+contribution, allowing the child order to change. The selector only
+examines the right child at the root before choosing a schedule.
+The indexed model also handles repeated links and finite unfoldings
+of cycles. Both claims concern return values, subject to available
+execution resources. Native recursion still consumes stack.
+
+The fitter discovers a squared counter term and a product of the
+counter and input by solving for first differences. Exact replay
+checks every observed endpoint. Independently checked initialization
+and preservation establish the resulting invariant on unseen inputs.
+The emitted growth and decay loops prove the same doubled polynomial
+as their constant-time alternatives. The short prefix model stores
+clipped outputs but accumulates the full sum for up to 32 bytes.
+
+Negative controls in disposable copies failed with `K0201` after
+changing either saturation guard to allow one closed channel, mixing
+the two channels in the reversed visitor, perturbing the mixed term
+of the emitted invariant, dropping transition replay or the coefficient
+check, or adding one to the loop transition. The CLI rejected non-unit
+feedback in the quadratic family without emitting a proposal.
+
+Reproduce with Makoto 0.2 tools on the path. The package guides above
+include the release drivers. For the CLI and both generated packages,
+use [the six source comparisons](../examples/learn-loop-infer/README.md#try-it).
+
+```sh
+set -e
+out="$(mktemp -d)"
+export KAMOTSU_EVIDENCE_CACHE=off ELAN_HOME="$out/no-elan"
+for part in invariants quadratic higher loop-infer loop-infer/fixtures loop-infer/polynomial \
+            boxed-induction inductive-visitors; do
+    dest="$out/learn-$part"
+    mkdir -p "$dest"
+    cp -R "examples/learn-$part/Kamotsu.toml" "examples/learn-$part/src" "$dest/"
+done
+for part in quadratic loop-infer loop-infer/fixtures loop-infer/polynomial \
+            boxed-induction inductive-visitors; do
+    pkg="$out/learn-$part"
+    kamotsu --package "$pkg" check
+    kamotsu --package "$pkg" proof-coverage --report "$pkg/coverage.json"
+    kamotsu --package "$pkg" test --native
+done
+```
+
+The native runs checked 1,120 timing pairs with matching checksums.
+Each tree workload used 16 alternating pairs. Scalar and array
+workloads used three runs of 16 pairs. The table reports the median
+of the individual baseline-to-candidate time ratios. Values above
+one favor the candidate. Host contention was high and the clock
+resolution was one millisecond. The ratios characterize these inputs
+on this run, especially where the faster path has a very short batch.
+
+| Workload | Baseline → candidate | Median ratio | Candidate wins |
+| --- | --- | ---: | ---: |
+| Boxed tree, root saturated | Full → left-first | 53.65× | 16/16 |
+| Boxed tree, saturated after left | Full → left-first | 1.63× | 14/16 |
+| Boxed chain, 257 nodes | Full → left-first | 0.94× | 7/16 |
+| Right leaf suffices | Left-first → adaptive | 76.11× | 16/16 |
+| Left leaf suffices | Left-first → adaptive | 1.11× | 9/16 |
+| Neither subtree can be skipped | Left-first → adaptive | 0.83× | 6/16 |
+| Indexed tree, saturated after left | Full → pruned | 2.10× | 14/16 |
+| Indexed chain, 513 nodes | Full → pruned | 1.24× | 10/16 |
+| Sparse prefix, 17 bytes | Generated → short scan | 1.68× | 38/48 |
+| Dense prefix, 17 bytes | Generated → short scan | 2.05× | 37/48 |
+| Growth, 29–32 steps | Generated → direct | 27.16× | 48/48 |
+| Decay, 29–32 steps | Generated → direct | 19.46× | 48/48 |
+| Growth, 253–256 steps | Generated → direct | 218.00× | 48/48 |
+| Decay, 253–256 steps | Generated → direct | 164.54× | 48/48 |
+| Quadratic model, eight steps | Refit each call → cached rule | 20.75× | 48/48 |
+
+On both mirror shapes, trying the saturated leaf first won all 16
+comparisons against trying the larger subtree first. The probe has a
+cost when neither child can be pruned. Keep the cheaper static order
+when it is known. Separately, the native analyzer took a median
+1.40 µs per quadratic proposal over 48 batches of 16,384 calls in
+memory. This excludes file I/O, printing and verification.
+
+The first open discovery families include multiple mutually dependent
+carries and products of changing variables in the update. The tree
+argument uses the nonnegative saturated-sum algebra. It does not justify
+dropping signed contributions or relying on the same pruning guard for
+a different learned operator. Synthesizing an optimal schedule at each
+node and proving a stack bound for the recursive deployments remain open.
+
+### Stack-safe pruning and higher-degree invariants
+
+These Makoto 0.2 packages use the existing `makoto-linear/4` profile.
+The proof rules, compiler and `kamotsu learn` implementation are unchanged.
+
+| Source package | Replayed goals | Native tests and examples | Independently verified release goals |
+| --- | ---: | ---: | ---: |
+| [Boxed traversal](../examples/learn-stack-boxed/README.md) | 269/269 | 15/15 | 315 |
+| [Indexed traversal](../examples/learn-stack-visitors/README.md) | 583/583 | 36/36 | 753 |
+| [Indexed reference](../examples/learn-inductive-visitors/README.md) | 93/93 | 17/17 | 153 |
+| [Cubic and quartic fitting](../examples/learn-higher/README.md) | 262/262 | 26/26 | 328 |
+| [Short-count cache](../examples/learn-higher/cache/src/short.mkt) | 299/299 | 33/33 | 364 |
+| [Source discovery](../examples/learn-loop-infer/README.md) | 1,179/1,179 | 104/104 | 1,189 CLI and 1,194 analyzer benchmark |
+| [Generated higher-degree loops](../examples/learn-loop-infer/higher/src/direct.mkt) | 363/363 | 47/47 | 415 |
+
+The reports cover **2,169 distinct obligation IDs and 183 test and
+example names** counting dependencies once. Indexed traversal imports
+the recursive teacher. The only edit to the teacher made its existing
+`add` specification public. The fitter is included in source discovery,
+the generated package and the cache. Interpreter and native outcomes
+matched. AddressSanitizer and ThreadSanitizer runs passed. Independent
+verification replayed the eight local unreviewed S0 releases without
+evidence search or cache hits. Locked rebuilds reproduced all eight
+artifacts and Ofuda files. All eight source annotations matched the
+checked-in outputs byte for byte.
+
+**Tree claims.** The owned boxed visitors reuse node links as a
+work stack. The indexed visitors use caller-provided buffers. The full,
+left-first and right-first implementations prove the same clipped byte
+totals even if they omit different subtrees. The indexed proof also
+covers bypassing stack operations on an initial unary path and restoring
+both scratch arrays after any exit. The [traversal guide](learn.md#choose-a-stack-safe-traversal)
+gives the input and ownership contracts.
+
+The mathematical proofs cover values and termination. Stack use was
+also tested by running both iterative benchmark executables with
+`ulimit -s 512`. The runs covered 131,072 levels of owned boxes,
+131,073 distinct indexed nodes and a million-step unfolding of a
+self-loop. The boxed audit entry point invokes a recursive teacher
+and is excluded from deep runs. Skipping a boxed subtree still requires
+its destruction. Iterative cleanup uses at most one rotation and one
+release per node. Its `u64::MAX` loop bound covers physically
+allocatable trees on the tested 64-bit backend. This last argument
+uses the address space and box layout outside the source theorem.
+
+**Discovery claims.** Five consecutive states starting at zero determine
+a candidate polynomial through degree four. The checker verifies the
+entire trace, the initial value and the four coefficients of the forward
+difference. Induction proves equivalence for every `u16` count for the
+specified additive loops, including negative coefficients. The optional
+cache preserves the direct evaluator at every count. Its benchmark also
+checked both models against independent formulas at all 65,536 counts.
+
+Negative controls rejected a premature one-channel stop, a lost child
+in the reversed traversal, a duplicated child, an uncleared stack slot,
+a dropped prefix sum at a fork, loss of trace replay or induction, an
+incorrect polynomial coefficient, an incorrect divisor and a wrong
+cache index. A fourth-power increment falls outside the source grammar
+and the CLI rejected it without output.
+
+**Timings.** The seven benchmark drivers checked 992 paired observations
+and 112 batches of source analysis. Each comparison used 16 alternating
+pairs, except the owned boxed benchmark which ran three times for 48
+pairs per case. Ratios below are medians of individual baseline times
+divided by candidate times. The CPU was heavily shared. Use win counts
+and repeat on the deployment workload before choosing a schedule.
+
+| Workload | Baseline → candidate | Median ratio | Candidate wins |
+| --- | --- | ---: | ---: |
+| Boxed, after left child | Full → pruned | 1.16× | 31/48 |
+| Boxed, only supply saturated | Full → pruned | 0.82× | 19/48 |
+| Boxed, saturating leaf on left | Left-first → right-first | 0.57× | 14/48 |
+| Boxed, saturating leaf on right | Left-first → right-first | 1.25× | 26/48 |
+| Indexed path, 131,073 nodes | Pruned → compact | 4.68× | 11/16 |
+| Indexed self-loop, one million steps | Pruned → compact | 3.46× | 11/16 |
+| Cubic loop, 25–32 steps | Generated → direct | 69.50× | 16/16 |
+| Quartic loop, 25–32 steps | Generated → direct | 24.95× | 16/16 |
+| Cubic, 0–7 steps | Direct → prepared | 3.40× | 14/16 |
+| Quartic, 0–7 steps | Direct → prepared | 9.30× | 16/16 |
+| Quartic, new seed on every query | Direct → prepare and predict | 0.34× | 0/16 |
+
+The constant-time evaluator beat the actual generated loops in all
+64 comparisons at counts 25–32 and 249–256. The separate cache benchmark
+varies short counts using the high bits of the generator. Compare its
+arms within the same run. Median classification costs were 3.20 µs
+for cubic proposals and 3.14 µs for quartic proposals, excluding file
+access, emission and verification.
+
+Reproduce with the prebuilt tools on the path, using the package
+guides above for the CLI, release verification and timed runs.
+
+```sh
+set -e
+out="$(mktemp -d)"
+export KAMOTSU_EVIDENCE_CACHE=off ELAN_HOME="$out/no-elan"
+for part in invariants quadratic higher higher/cache loop-infer loop-infer/higher \
+            inductive-visitors stack-visitors stack-boxed; do
+    dest="$out/learn-$part"
+    mkdir -p "$dest"
+    cp -R "examples/learn-$part/Kamotsu.toml" "examples/learn-$part/src" "$dest/"
+done
+for part in higher higher/cache loop-infer loop-infer/higher inductive-visitors \
+            stack-visitors stack-boxed; do
+    pkg="$out/learn-$part"
+    kamotsu --package "$pkg" check
+    kamotsu --package "$pkg" proof-coverage --report "$pkg/coverage.json"
+    kamotsu --package "$pkg" test --native --sanitize
+done
+```
+
+At this stage arbitrary-degree polynomial discovery and checked
+stack use through cleanup were open. The following milestone addresses
+both within the stated limits. Coupled nonlinear carries and pruning
+laws for updates that can decrease a saturated channel remain open.
+
+### Checked cleanup and polynomial invariants of arbitrary degree
+
+All implementations, examples, proof lemmas and benchmark drivers
+in this milestone use native Makoto. They use the existing 0.2
+`makoto-linear/4` profile. The learning command, proof rules and
+compiler are unchanged. The new APIs are library calls and the two
+standalone Makoto tools `carrycli` and `framecli`.
+
+| Package | Replayed library obligations | Native tests and examples | Independent release replays |
+| --- | ---: | ---: | ---: |
+| [Height-certified boxed visitors](../examples/learn-stack-drain/README.md) | 382/382 | 15/15 | 433 |
+| [Indexed visitors](../examples/learn-stack-visitors/README.md) | 774/774 | 42/42 | 965 |
+| [Frame checker](../examples/learn-stack-bound/README.md) | 339/339 | 19/19 | 385 CLI, 366 benchmark |
+| [Newton discovery](../examples/learn-newton/README.md) | 436/436 | 37/37 | 543 |
+| [Trace-only degree discovery](../examples/learn-newton/trace/README.md) | 569/569 | 52/52 | 639 |
+| [Source analyzer](../examples/learn-loop-infer/README.md) | 1,267/1,267 | 116/116 | 1,277 CLI, 1,282 benchmark |
+| [Generated table updates](../examples/learn-loop-infer/series/README.md) | 550/550 | 51/51 | 636 |
+
+The seven library reports cover **3,445 distinct obligation IDs**,
+with the same goal digest for each repeated ID, and **258 distinct
+tests and examples**. All seven suites matched the interpreter under
+normal native execution, AddressSanitizer and ThreadSanitizer. The
+trace and generated-loop packages both include the Newton library. Ten source annotations regenerated
+byte for byte, including all eight earlier fixtures. The nine local
+unreviewed S0 releases replayed under independent verification with
+search and cache disabled. Locked rebuilds reproduced the executables
+and Ofuda files.
+
+**Tree visits and cleanup.** `forest::walk` proves both clipped
+projections against `total` under full and opposite pruned orders.
+Its mathematical height witness covers the complete tree, even
+when the scoring budget is zero. The constructor proves this bound
+incrementally. For a covered subtree each node costs two transitions
+and each nonempty right link costs one more. The [drain loop](../examples/learn-stack-drain/src/forest.mkt)
+consumes this work with no executable counter. Both links are empty
+at release, and both the active tree and the saved frame chain are
+empty at termination. A short witness, a missing detach and allowing
+pruning on one saturated channel each failed verification.
+
+`dfs::stream` keeps the active child in locals across forks. Its
+reserved slots always cover the outstanding siblings. The measure
+twice the remaining node count plus the live frame count handles
+both a visit and a pop. An early return clears every active scratch
+slot. Five schedules have identical results and scratch post-states.
+
+The [trace theorem](../examples/learn-stack-bound/src/frames.proof.mkt)
+bounds SP displacement for every finite path in a certified routine.
+It checks both branch successors, call budgets and balance on return.
+On the measured macOS ARM64 releases the indexed dispatcher needed at
+most **256 bytes**, and the owned scoring visitor including the
+empty-link destructor needed at most **128 bytes**. These bounds
+depend on trusted lowering, the listing reader, correct symbol
+selection, normal returns and the empty-link layout. They stop at
+the heap-free runtime boundary and exclude callers, standalone
+benchmark setup and the recursive audit. Five listing mutations
+covering branch, call, restore, child offset and null-test errors
+were rejected. Both native tree benchmarks ran with a 512 KiB stack,
+including 524,288-level owned inputs and a million-step indexed cycle.
+
+**Polynomial discovery.** A consecutive training prefix starting at
+zero yields the Newton coefficients by repeated checked subtraction.
+`trace::infer` removes zero high differences, reserves at least one
+holdout and replays every observation. Its success contract covers
+the observed states. `basis::discover` independently checks the
+teacher's initial state and polynomial increment. The
+[shift and summation lemmas](../examples/learn-newton/src/basis.proof.mkt)
+prove agreement at every natural count, independent of table width.
+Executable results are conditional on checked `i128` operations.
+Incorrect update coefficients, an inconsistent suffix and overflow
+are rejected. Omitting replay, the teacher check or an overflow
+guard opened proof obligations.
+
+The analyzer recognizes a nested, in-place runtime table update and
+a literal table advanced by `basis::advance`. The proof establishes
+the correct count on both sides of the inner loop cursor. The
+[generated example](../examples/learn-loop-infer/series/src/reuse.mkt)
+connects the fit to the generated code, then proves agreement when
+both the full update and the optimized scalar prediction succeed.
+A changed read from `j+1` to `j+2` yielded no proposal.
+
+**Timings.** These are medians of paired baseline time divided by
+candidate time. A ratio above one favors the candidate. Counts are
+pairs, alternating first position. The host was under concurrent load.
+
+| Case | Baseline → candidate | Ratio | Pairs |
+| --- | --- | ---: | ---: |
+| Boxed, saturation at root, disposal included | Full → fast | 1.17× | 48 |
+| Boxed, only supply saturates | Full → fast | 0.91× | 48 |
+| Indexed, sparse forks | Compact → stream | 2.15× | 16 |
+| Indexed, erase 131,071 pending siblings | Compact → stream | 1.22× | 16 |
+| Indexed, complete tree with supply saturated | Compact → stream | 0.79× | 16 |
+| Degree 5, 64 training points and 4 holdouts | Refit each query → reuse inferred coefficients | 13.03× | 16 |
+| Degree 511, queries at 96–103 | Full differences → scalar | 5.29× | 16 |
+| Degree 96, queries at 29–32 | Generated update → scalar | 33.39× | 32 |
+| Degree 96, queries at 96–99 | Generated update → scalar | 1.49× | 32 |
+| Degree 7, queries at 29–32 | Generated update → scalar | 0.66× | 32 |
+
+The scalar path skips differences that cannot affect the answer.
+For a small fixed polynomial, updating all columns can be cheaper than
+selecting which columns to use. The package guides include additional
+timings for trace inference, coefficient reuse, classification,
+checking frame budgets and cleanup in isolation.
+
+Reproduce from the repository root with the prebuilt Makoto tools
+on the path. Each linked package guide above includes the release,
+policy verification and native timing commands. Run the frame check
+on the two measured visitor binaries and use their actual symbols.
+
+```sh
+set -e
+out="$(mktemp -d)"
+export KAMOTSU_EVIDENCE_CACHE=off ELAN_HOME="$out/no-elan"
+for part in invariants quadratic higher newton newton/trace loop-infer \
+            loop-infer/series inductive-visitors stack-visitors stack-drain stack-bound; do
+    dest="$out/learn-$part"
+    mkdir -p "$dest"
+    cp -R "examples/learn-$part/Kamotsu.toml" "examples/learn-$part/src" "$dest/"
+done
+for part in newton newton/trace loop-infer loop-infer/series stack-visitors stack-drain stack-bound; do
+    pkg="$out/learn-$part"
+    kamotsu --package "$pkg" check
+    kamotsu --package "$pkg" proof-coverage --report "$pkg/coverage.json"
+    kamotsu --package "$pkg" test --native --sanitize
+done
+```
+
+First open families include arbitrary scalar expression parsing above
+cubic increments, coupled multivariate updates, arithmetic beyond
+`i128`, automatic height inference from arbitrary constructors,
+verified decoding and source-to-machine correspondence, and
+stack bounds inside the host allocator.
+
+### Arena allocator stack bounds and multivariate polynomial invariants
+
+The six packages below use native Makoto with `makoto-linear/4`. They
+use the existing compiler and the example CLIs `framecli` and `carrycli`.
+The libraries, annotation generator, proofs, test inputs and benchmark
+drivers are all Makoto.
+
+| Package | Replayed goals | Tests and examples | Release goals |
+| --- | ---: | ---: | ---: |
+| [Arena visitor](../examples/learn-stack-arena/README.md) | 1,034/1,034 | 56/56 | 1,208 |
+| [Stack frame checker](../examples/learn-stack-bound/README.md) | 940/940 | 36/36 | 1,011 CLI, 992 bench |
+| [Consecutive predictions](../examples/learn-newton/window/README.md) | 616/616 | 46/46 | 817 |
+| [Multivariate inference](../examples/learn-multivariate/README.md) | 1,130/1,130 | 65/65 | 1,237 |
+| [Source discovery](../examples/learn-loop-infer/README.md) | 1,359/1,359 | 127/127 | 1,369 CLI, 1,374 bench |
+| [Mixed products](../examples/learn-loop-infer/mixed/README.md) | 228/228 | 26/26 | 311 |
+
+The totals include dependencies. The window and multivariate packages
+share Newton, so the 5,307 replays cover 4,871 distinct obligation IDs
+and the 356 cases cover 319 distinct test and example names. The goal
+digests can depend on the package context. All six suites agreed with
+the interpreter under normal native, ASan and TSan builds. The eight
+local S0 releases used `--unreviewed`. Independent policy verification
+replayed their evidence without search or cache hits. Locked rebuilds
+matched the executables and Ofuda files byte for byte.
+
+**Stack bounds including allocation.** [`arena::run`](../examples/learn-stack-arena/src/arena.mkt)
+reserves an exact slice in an existing pool. It checks the depth and
+remaining capacity before writing. Rejected calls leave the storage
+intact. On success both output bytes agree with the recursive
+specification at the requested depth, even on shared nodes and cycles.
+Two consecutive forks select ordinary pruned DFS. Other inputs use a
+streaming walk. Both paths restore the scratch slices, erase the
+reservation and rewind the cursor, including when scoring stops early.
+
+The [closed graph check](../examples/learn-stack-bound/src/listing.mkt)
+links reachable routines from the chosen entry and rejects unknown
+callees. [`flow::certify`](../examples/learn-stack-bound/src/flow.mkt)
+checks the proposed depth and budget at each instruction.
+[`flow::bound`](../examples/learn-stack-bound/src/flow.proof.mkt)
+uses induction on instruction traces with matching calls and returns.
+The proof includes the displacement inside each callee and establishes
+zero net displacement on return from the root.
+
+On the measured macOS ARM64 arena release the check covers 521
+instructions in two functions. The maximum stack-pointer displacement
+is **160 bytes** from entry, including the allocator, failure paths
+and cleanup. The indexed entry checks at 256 bytes over three routines.
+The separate empty-link boxed check now follows the alignment-eight
+path through `_mk_heap_free` to the host `_free` stub at 128 bytes.
+Closed mode rejects that external call. Provisioning the arena buffers
+and host allocator internals remain outside the proof. The result
+assumes the observed binary, faithful listing and symbol selection,
+trusted S0 lowering and normal ABI behavior.
+
+Eight changed listings were rejected, including an added call cycle,
+an unknown target, incorrect stack releases and changes to the boxed
+release path. Omitting the caller's live stack charge failed the source
+proof. Mutations of the exact-fit guard, node decoder, scrub and cursor
+restoration also failed checking.
+
+**Discovery from observations and source.** [`grid::infer`](../examples/learn-multivariate/src/grid.mkt)
+computes mixed forward differences across a runtime-shaped rectangular
+grid. It replays the training points and checks an independent outside
+observation. For example, the two-by-two grid `[1, 3, -2, 4]` gives
+`1 + 2*x - 3*t + 4*x*t` and returns 52 at `(3,5)`. Finite evidence
+alone cannot identify the teacher on every unseen point. Given a
+matching initial surface and increment table, [`grid::integral`](../examples/learn-multivariate/src/grid.proof.mkt)
+proves the recurrence at every natural count. Executable predictions
+require successful checked `i128` arithmetic.
+
+`carrycli` collects the seed `A` and increment `B + i*C` for two
+parameters, allowing mixed and squared terms in each polynomial.
+The generated annotation establishes `2*carry == 2*A + 2*i*B + i*(i-1)*C`.
+All 12 source examples regenerated byte for byte. The [direct examples](../examples/learn-loop-infer/mixed/src/direct.mkt)
+prove equivalence for every triple of `u16` inputs. A changed
+coefficient failed the original postcondition. A repeated counter
+factor yielded no proposal. Replacing the last consecutive prediction
+with zero failed the output contract.
+
+**Native timings.** These measurements used a shared macOS ARM64 host.
+Ratios are medians of paired baseline time divided by candidate time.
+The arena runs included reservation, decoding and disposal, with
+three runs of 16 alternating pairs per case under a 512 KiB stack
+limit. The other comparisons use 16 alternating pairs per case.
+
+| Workload | Baseline → candidate | Median result |
+| --- | --- | ---: |
+| Arena, saturated at root | Full → adaptive | 2.50× |
+| Arena, 1,000,000-step cycle | Full → adaptive | 1.67× |
+| Arena, 131,073-node alternating path | Full → adaptive | 1.50× |
+| Arena, complete 63-node tree | Full → adaptive | 1.00× |
+| Four degree-seven predictions, starts 26–29 | Generated loop → rolling table | 1.83× |
+| Same predictions | Repeated scalar → rolling table | 3.54× |
+| Four degree-96 predictions, starts 93–96 | Repeated scalar → rolling table | 2.62× |
+| `gain`, counts 25–32 and 249–256 | Generated loop → direct | 13.13× and 90.90× |
+| `spread`, counts 25–32 and 249–256 | Generated loop → direct | 28.33× and 286.90× |
+
+The multivariate evaluator won all 64 paired comparisons with
+iterative prediction. Paired median speedups ranged from 2.66× to
+67.12× across the four cases. The largest gain came from replacing
+repeated steps with doubling on linear rows at counts 256–263.
+Across all 96 pairs, including coefficient reuse, checksums agreed.
+The shortest batch took 13 ms on a millisecond clock.
+Classification of a multivariate loop took a median 3.02 µs.
+Checking a linked graph took 0.202 µs
+for 64 instructions and 2.930 µs for 1,024, excluding listing conversion.
+
+Reproduce the checks from the repository root with Makoto 0.2 on
+the path. The package guides above give the release, locked rebuild,
+policy verification and timing commands. For the machine bounds use
+the [frame checker instructions](../examples/learn-stack-bound/README.md#reproduce-on-macos-arm64)
+with the three measured executables and confirm the symbols.
+
+```sh
+set -e
+out="$(mktemp -d)"
+export KAMOTSU_EVIDENCE_CACHE=off ELAN_HOME="$out/no-elan"
+for part in invariants quadratic higher newton newton/window multivariate \
+            loop-infer loop-infer/mixed inductive-visitors stack-visitors \
+            stack-arena stack-bound; do
+    pkg="$out/learn-$part"
+    mkdir -p "$pkg"
+    cp -R "examples/learn-$part/Kamotsu.toml" "examples/learn-$part/src" "$pkg/"
+done
+for part in stack-arena stack-bound newton/window multivariate loop-infer loop-infer/mixed; do
+    pkg="$out/learn-$part"
+    kamotsu --package "$pkg" check
+    kamotsu --package "$pkg" proof-coverage --report "$pkg/coverage.json"
+    kamotsu --package "$pkg" test --native --sanitize
+done
+```
+
+First open families include backing-buffer provisioning, opaque host
+allocator paths, verified instruction decoding and ABI correspondence,
+sparse or scattered observations, coupled polynomial feedback, scalar
+source discovery with more parameters or higher powers, and arithmetic
+beyond `i128`.
+
+### Reusable boxed trees and coupled polynomial invariants
+
+These examples use native Makoto and `makoto-linear/4` throughout.
+`carrycli` and `framecli` are the example programs from the learning
+guide. No compiler or `kamotsu learn` flag changes are required.
+
+| Library | Replayed goals | Tests and examples | Independently replayed release goals |
+| --- | ---: | ---: | ---: |
+| [Box pool](../examples/learn-stack-reuse/README.md) | 386/386 | 12/12 | 545 |
+| [Stack checker](../examples/learn-stack-bound/README.md) | 1,127/1,127 | 42/42 | 1,214 CLI, 1,197 benchmark |
+| [Coupled trajectories](../examples/learn-coupled/README.md) | 1,047/1,047 | 84/84 | 1,220 |
+| [Multivariate grid](../examples/learn-multivariate/README.md) | 1,221/1,221 | 74/74 | 1,338 |
+| [Source analyzer](../examples/learn-loop-infer/README.md) | 1,511/1,511 | 143/143 | 1,521 CLI, 1,526 benchmark |
+| [Coupled source examples](../examples/learn-loop-infer/coupled/README.md) | 246/246 | 29/29 | 328 |
+
+These totals include dependencies. The Newton library is shared by
+the coupled and multivariate packages. There were 5,538 replays across
+5,102 distinct obligation IDs and 384 cases across 347 distinct
+test and example names. Goal digests depend on package context.
+Interpreter, normal native, ASan and TSan results agreed on all six
+suites. All eight releases used `--unreviewed` under trusted stage S0.
+Each passed independent policy verification without search or cache
+hits. Locked rebuilds reproduced the executables and Ofuda files.
+
+**Allocator and stack proof.** [`pool::join`](../examples/learn-stack-reuse/src/pool.mkt)
+reserves a real `Box<Tree>` from an intrusive free list. On exhaustion
+the pool and both child trees are unchanged. A successful allocation
+preserves the two children and stores the supplied values.
+`pool::consume` uses existing links for pending frames. Two scoring
+schedules agree with the recursive specification on every finite tree
+with a sufficient height witness. The loop conserves the sum of free,
+active and pending boxes. The [termination argument](../examples/learn-stack-reuse/src/pool.proof.mkt)
+charges four units per outstanding node, subtracts two per pending
+frame and adds one when the active tree is empty. Every box is cleared
+and returned to the pool, even after early saturation. The fast path
+recycles a parent immediately if it has at most one child.
+
+The two measured [benchmark entries](../examples/learn-stack-reuse/bench/src/main.mkt)
+are closed ARM64 routines including the allocator internals. The
+`branch` entry accepts independent subtrees, allocates a parent, visits
+the tree and returns the boxes. Its 126 instructions have a **16-byte**
+stack-pointer bound. The `batch` entry also builds the whole tree,
+probes an exhausted pool, checks the outputs and repeats. Its 284
+instructions have a **112-byte** bound. Both figures are relative to
+entry. Neither routine calls the platform allocator.
+
+`framecli --pool` additionally checks `batch`'s register saves, restores,
+direct SP accesses and the slot addressed by `x21`. The reader rejects
+a jump past the alias setup or into the restore sequence.
+[`flow::byte_bound`](../examples/learn-stack-bound/src/flow.proof.mkt)
+places every byte in a recorded access within the active stack frame.
+The general `--closed` check proves displacement only. All 13 altered
+listings were rejected in the relevant modes. Eight of the changes
+preserved the SP bound and required the access checks to detect them.
+Four bad source changes failed proof replay, including skipped
+reclamation and premature stopping.
+
+The checks assume the observed binary, correct entry selection,
+faithful listing conversion, trusted S0 lowering and ordinary ABI
+behavior. Initial provisioning and teardown of backing boxes are
+separate. The older visitor that calls `_free` still has no bound
+inside the host allocator. A long free list must be dismantled
+iteratively before a caller drops it.
+
+**Coupling.** [`system::discover`](../examples/learn-coupled/src/system.mkt)
+fits two trajectories and requires replay of both held-out suffixes.
+Given an independent teacher, `system::proves` checks the initial pair
+and both increment identities to the last order, including the next
+zero coefficient. Each increment can depend on both previous values
+with constant signed `i8` rates and an independent polynomial in the
+step count. [`system::induction`](../examples/learn-coupled/src/system.proof.mkt)
+establishes equality at all nonnegative counts. Finite observations
+alone do not prove the teacher's rule. The executable requires
+successful checked `i128` operations. The tests exercised 132 of 132
+executable lines of `system.mkt`. Five changes including a swapped
+read order and a missing top coefficient failed checking.
+
+The [source analyzer](../examples/learn-loop-infer/src/discover.mkt)
+also recognizes a triangular pair. The first carry moves by a constant
+stride. The second adds a quadratic in the first and the index.
+Capturing the old or new state leads to different cubic invariants.
+All 14 source fixtures regenerated byte for byte. Both direct evaluators
+agree with both teacher outputs across every `u16` count. Moving a
+read failed the original second postcondition. Unsupported feedback
+on the second state yielded no proposal.
+
+**Native timings.** The following entries are medians of per-trial
+baseline time divided by candidate time. The machine was heavily
+loaded during some runs. Timings are indicative.
+
+| Workload | Baseline → candidate | Ratio | Pairs |
+| --- | --- | ---: | ---: |
+| Pool, 131,072 alternating nodes | Full → immediate unary reclamation | 1.58× | 48 |
+| Pool, both bytes saturated at root | Full → fast | 1.98× | 48 |
+| Parent and two supplied paths, 2,097,153 boxes | Full → fast | 3.00× | 48 |
+| Coupled degree two, counts 64–71 | Teacher → forecast | 73.10× | 16 |
+| Coupled degree four, counts 32–39 | Teacher → forecast | 2.17× | 16 |
+| Coupled degree eight, 16 consecutive pairs | Repeated queries → window | 53.04× | 16 |
+| Grid with both axes quadratic, counts 64–71 | Iteration → midpoint sum | 15.55× | 16 |
+| Same grid, counts 256–263 | Iteration → midpoint sum | 58.10× | 16 |
+| Capture before the first write, counts 25–32 | Loop → general formula | 98.74× | 18 |
+| Capture after the first write, counts 25–32 | Loop → general formula | 79.80× | 18 |
+
+Three runs of the boxed benchmark under a 512 KiB process stack
+matched all 336 pairs. The shortest deep fork batch took 3 ms on a
+millisecond clock. Coupled forecasts and windows won 109 of 112 pairs.
+For width-three grid rows, [`progression`](../examples/learn-multivariate/src/grid.mkt)
+pairs opposite increments and uses at most four logarithmic jumps.
+All 144 grid pairs matched. A changed middle slope broke the proof.
+The two direct source implementations beat the original loops in
+all 72 three-way comparisons. Narrow arithmetic showed no consistent
+advantage over the general evaluator. The source classifier took a
+median 4.76 and 4.88 µs for the respective read orders. A 19-instruction
+pool fixture took 3.662 µs to read and check.
+
+Use the prebuilt Makoto tools from the repository root. The linked
+guides give release, policy, locked rebuild and benchmark commands.
+Run the [frame checker](../examples/learn-stack-bound/README.md#reproduce-on-macos-arm64)
+on the exact releases, checking the executable hashes and entry
+symbols before reusing any stack bound.
+
+```sh
+set -e
+out="$(mktemp -d)"
+export KAMOTSU_EVIDENCE_CACHE=off ELAN_HOME="$out/no-elan"
+for part in invariants quadratic higher newton newton/trace multivariate \
+            coupled loop-infer loop-infer/coupled stack-reuse stack-bound; do
+    pkg="$out/learn-$part"
+    mkdir -p "$pkg"
+    cp -R "examples/learn-$part/Kamotsu.toml" "examples/learn-$part/src" "$pkg/"
+done
+for part in stack-reuse stack-bound coupled multivariate loop-infer loop-infer/coupled; do
+    pkg="$out/learn-$part"
+    kamotsu --package "$pkg" check
+    kamotsu --package "$pkg" proof-coverage --report "$pkg/coverage.json"
+    kamotsu --package "$pkg" test --native --sanitize
+done
+```
+
+First open families include the host allocator during backing storage
+setup and teardown, verified instruction decoding and source-to-machine
+correspondence, automatic height witnesses, nonlinear mutual feedback
+in both carries, more than two coupled states, and arithmetic beyond
+`i128`.
+
+### System allocator traces and nonlinear mutual feedback
+
+The [model selection guide](learn.md#choose-a-model-for-nonlinear-feedback)
+covers four ways of handling updates that read both old carries.
+The libraries, source analyzer, stack reader, tests and timing drivers
+use native Makoto with the prebuilt 0.2.0 tools and `makoto-linear/4`.
+The following counts include dependencies, so adding the rows would
+double-count shared proofs. The native, ASan and TSan checks agreed
+with the interpreter. The reported releases also passed independent
+S0 verification and byte-identical locked rebuilds of the executable
+and Ofuda under local `--unreviewed` policy.
+
+| Package | Replayed | Tests and examples | Release obligations |
+| --- | ---: | ---: | --- |
+| [System stack checker](../examples/learn-system-stack/README.md) | 542/542 | 45/45 | 1,794 CLI and 589 benchmark |
+| [System heap and reused boxes](../examples/learn-stack-reuse/heap/README.md) | 521/521 | 15/15 | 521 benchmark |
+| [Polynomial laws](../examples/learn-nonlinear/README.md) | 1,487/1,487 | 106/106 | 1,602 benchmark |
+| [Finite joint transitions](../examples/learn-feedback/README.md) | 591/591 | 61/61 | 689 benchmark |
+| [Signed periodic laws](../examples/learn-feedback/periodic/README.md) | 2,377/2,377 | 186/186 | 2,431 benchmark |
+| [Loop discovery](../examples/learn-loop-infer/README.md) | 1,707/1,707 | 155/155 | 1,717 CLI and 1,722 benchmark |
+| [Generated mutual loops](../examples/learn-loop-infer/mutual/README.md) | 297/297 | 28/28 | 371 benchmark |
+
+**Stack evidence.** [`route::bound`](../examples/learn-system-stack/src/route.proof.mkt)
+inducts over a decoded execution prefix. It checks balanced returns,
+fixed-depth joins including loops, tail transfers and the bytes live
+at open sites. [`deallocation`](../examples/learn-system-stack/cli/src/main.proof.mkt)
+composes it with the visitor trace and a conditional nested allowance.
+[The reader](../examples/learn-system-stack/src/image.mkt) looks for a
+return inside each selected zone without crossing an unresolved site.
+This is a control-flow check. Zone selection, instruction decoding,
+ABI preservation, the nonreturning fatal handler and the link between
+the report and the loaded binary remain assumptions.
+
+On the measured ARM64 system, the ten conditional allocation and
+release graphs contained 253–964 instructions each. The generated
+visitor uses 96 bytes, plus at most 32 for its separate empty-link
+destructor. From visitor entry, the visible `free` paths give 160 B
+for Nano, 224 B for ordinary XZone and 208 B for the three XZone
+variants. Every graph has open sites. The strict run on the real image
+returned status 1 and zero bytes. The figures above are not a complete
+process stack limit. Checking the ten graphs with one shared symbol
+scan won 48/48 trials. Reusing boxes across calls, including initial
+provisioning and final shutdown, won 208/216 on a 512 KiB stack.
+
+**Feedback.** [`law::induction`](../examples/learn-nonlinear/src/law.proof.mkt)
+uses vanishing finite differences of the substituted residuals of both
+polynomial laws. For two width-three rows and a squared difference,
+five transitions suffice. The [finite learner](../examples/learn-feedback/src/orbits.proof.mkt)
+instead proves full table agreement for arbitrary deterministic rules
+on a complete finite domain, then reduces the distance to a repeated
+state modulo its period. [`periodic::exact`](../examples/learn-feedback/periodic/src/periodic.proof.mkt)
+connects signed trajectories to a count-independent polynomial teacher
+without requiring a complete finite domain. It verifies the closing
+edge, then proves that equal pairs remain equal at every later offset.
+The separate source analyzer solves a restricted family of simultaneous
+quadratic updates and rechecks both emitted loops. Changing a term that
+first affects step five defeated the sample prefix and was rejected by
+the coefficient check and by replay on the modified loop.
+
+The cached polynomial, finite and signed-cycle benchmarks matched
+80/80, 432/432 and 96/96 paired checksums respectively. Both direct
+quadratic evaluators beat the loops in all 144 comparisons. The shared
+square evaluator sometimes lost to Horner for small counts. Use the
+linked per-workload results before choosing a path. These local runs
+had substantial scheduling noise.
+
+**Reproduction.** Run from the checkout root with the prebuilt tools
+on `PATH`. The linked package guides include the benchmark and locked
+verification commands. Use `dyld_info` and `otool` on the exact images
+specified in the [allocator guide](../examples/learn-system-stack/README.md#reproduce-on-macos-arm64).
+
+```sh
+set -e
+out="$(mktemp -d)"
+export KAMOTSU_EVIDENCE_CACHE=off ELAN_HOME="$out/no-elan"
+for part in invariants quadratic higher newton newton/trace coupled nonlinear \
+            feedback feedback/periodic loop-infer loop-infer/mutual \
+            stack-reuse stack-reuse/heap stack-bound system-stack; do
+    pkg="$out/learn-$part"
+    mkdir -p "$pkg"
+    cp -R "examples/learn-$part/Kamotsu.toml" "examples/learn-$part/src" "$pkg/"
+done
+for part in system-stack stack-reuse/heap nonlinear feedback feedback/periodic loop-infer loop-infer/mutual; do
+    pkg="$out/learn-$part"
+    kamotsu --package "$pkg" check
+    kamotsu --package "$pkg" proof-coverage --report "$pkg/coverage.json"
+    kamotsu --package "$pkg" test --native --sanitize
+done
+```
+
+First open families include runtime allocator selection, unexpanded
+slow paths and callbacks, proof of decoding and source correspondence,
+and unbounded nonperiodic feedback without a polynomial trajectory.
+Other limits include missing finite transitions, additional independent
+carries, time-dependent cycles and machine arithmetic beyond `i128`.
+
+### Allocator callbacks, slow paths and feedback over many channels
+
+Four native Makoto packages extend the previous milestone. These are
+local `makoto-linear/4` runs with the prebuilt 0.2 S0 tools. The counts
+include linked dependencies and overlap across packages. Each release
+was independently verified under the local unreviewed policy. Locked
+builds reproduced the five executables and their Ofuda byte for byte. All cases agreed with
+the interpreter under ASan and TSan as well. Measured executable line
+coverage was 352/401 for the walk, 228/230 for the polynomial learner
+and 90/90 for the finite vector module.
+
+| Package guide | Source goals replayed | Interpreter and checked native cases | Verified executable goals |
+| --- | ---: | ---: | ---: |
+| [Reserve callbacks](../examples/learn-stack-reuse/callbacks/README.md) | 548/548 | 15 | 548 |
+| [Allocator walk](../examples/learn-stack-walk/README.md) | 1,739/1,739 | 77 | CLI 1,802 and benchmark 1,793 |
+| [Polynomial vectors](../examples/learn-many/README.md) | 1,644/1,644 | 98 | 1,815 |
+| [Finite vector feedback](../examples/learn-feedback/many/README.md) | 1,003/1,003 | 114 | 1,190 |
+
+**Boxed trees.** Starting with a provisioned reserve, `batch` closes at
+176 bytes of ARM64 SP displacement for two calls to `turn`, including
+the refill handlers, failed request, scoring, recycling and return
+notifications. The reserve initially contains n boxes for each n > 0.
+Bulk refill needs one successful refill instead of n. All 120 native
+pairs agreed under a 512 KiB stack limit. Median paired speedups were
+1.45× at 31 nodes and 1.52× at 131,072. Initial provision and final
+system shutdown are outside this closed entry.
+
+**System transfer graph.** `budget::inside` applies the matched-return
+theorem to linked instruction traces. It bounds live frames plus any
+declared external allowance at each marked site. `budget::release`
+adds the live visitor frame at release. Strict mode permits no marks.
+The reader follows explicit callback alternatives, region allocation,
+zone lookup, cache and freelist maintenance, lock contention and memory
+advice. The supplied size-dispatch plan closes at zero bytes under its
+two declared targets. The allocator's sanitizer zone address query closes
+at 48 bytes through an XZone callback and a nested MFM lookup, assuming
+the declared XZone target. Removing that lookup fails strict checking.
+The two system batch fallback loops each require 64 live bytes plus
+an independently justified bound for one complete callback. A balanced
+return restores the same live depth for the next iteration.
+
+The measured `malloc` and `free` plans cover 59 and 73 bodies, with visible bounds of 800 and 944 bytes. The consuming
+visitor has 96 live bytes at `free`, giving 1,040 visible bytes including
+the selected callbacks. Both allocator roots still fail strict checking.
+The release plan leaves 74 calls, two tails and 95 terminals open.
+An unknown hook can recurse without limit. The visible number excludes
+all work beyond open sites.
+
+Four weakened proof variants failed. Five native controls rejected
+incomplete inputs, reentry or a wrong visitor. The sparse relaxation
+and full scan agreed on all 336 paired sweeps over 256 hypothetical
+allowances across seven plans. The sparse version won 30/48 allocation
+and 24/48 release pairs. The reader, instruction decoding, image identities, callback
+coverage, ABI and S0 lowering remain trusted. The guide records the
+exact images and assumptions for each plan.
+
+**Nonlinear feedback.** `many::discover` fits one Newton row per
+channel and checks the simultaneous polynomial update after holdout
+replay. A degree bound from the program and vanishing finite differences
+give an all-count mathematical identity from the checked initial state.
+Each output can use any of the old channels. Reusing certified rows won
+all 64 native comparisons with interpreting or refitting the teacher.
+For arbitrary deterministic transitions over a finite dictionary,
+`channels` checks complete old and new vectors against the teacher.
+It reuses a checked orbit for constant-time lookup of one coordinate.
+All 384 pairs agreed across 3, 8 and 32 channels. Caching won all
+long-horizon comparisons, but only 28/48 short ones. Preparation is
+excluded from the cached times. All timings were noisy on this host.
+
+**Reproduction.** Run from the checkout root with the prebuilt tools on
+`PATH`. The four package guides above give the exact release, verification,
+native benchmark and image inspection commands.
+
+```sh
+set -e
+out="$(mktemp -d)"
+export KAMOTSU_EVIDENCE_CACHE=off ELAN_HOME="$out/no-elan"
+for part in newton newton/trace coupled many feedback feedback/many \
+            stack-reuse stack-reuse/callbacks stack-bound stack-walk; do
+    pkg="$out/learn-$part"
+    mkdir -p "$pkg"
+    cp -R "examples/learn-$part/Kamotsu.toml" "examples/learn-$part/src" "$pkg/"
+done
+for part in many feedback/many stack-reuse/callbacks stack-walk; do
+    pkg="$out/learn-$part"
+    kamotsu --package "$pkg" check
+    kamotsu --package "$pkg" proof-coverage --report "$pkg/coverage.json"
+    kamotsu --package "$pkg" test --native --sanitize
+done
+```
+
+First open families include deriving callback sets from the running
+process, proving decoder correspondence, and bounding the remaining
+hooks, diagnostics, traps and kernel entries. Feedback remains open
+for incomplete dictionaries and unbounded nonpolynomial trajectories.
+Runtime width depends on available storage. Checked `i128` overflow
+can reject a mathematical identity at execution time.
+
+### Hooks, diagnostic paths, separate handler stacks and unbounded feedback
+
+Local S0 qualification used the prebuilt Makoto 0.2 tools with
+`makoto-linear/4`. Counts include shared dependencies. All checks
+agreed in the interpreter, checked native, ASan and TSan runs.
+The verifier independently replayed each release under the unreviewed
+policy. Locked builds reproduced the executable and Ofuda bytes.
+
+| Package guide | Source obligations | Cases | Executable replay |
+| --- | ---: | ---: | ---: |
+| [Boxed hooks](../examples/learn-stack-reuse/hooks/README.md) | 705/705 | 26 | 705 |
+| [Transfer checker](../examples/learn-stack-walk/transfers/README.md) | 2,424/2,424 | 123 | 2,526 |
+| [Stack regions](../examples/learn-stack-regions/README.md) | 102/102 | 32 | 209 |
+| [Two-stack example](../examples/learn-stack-walk/handlers/README.md) | 2,634/2,634 | 162 | 2,634 |
+| [Sign-dependent feedback](../examples/learn-switch/README.md) | 159/159 | 22 | 202 |
+| [Joint recurrence](../examples/learn-recurrence/README.md) | 282/282 | 23 | 331 |
+| [Vector drift](../examples/learn-drift/README.md) | 1,321/1,321 | 126 | 1,516 |
+
+Executable line coverage was 464/506 in the transfer library including
+27/27 in `ports`, 16/16 in `regions`, 58/78 in the paired example,
+60/60 in `flip`, 166/166 in `seq` and 241/250 in `drift`. The earlier
+walk CLI and benchmark were also rebuilt, independently verified
+(2,487 and 2,478 goals) and checked against the original plans.
+
+**Allocator hooks and diagnostics.** On the measured ARM64 release
+`framecli --closed` accepts 208 bytes from the two-turn batch entry
+across 621 instructions. The proof includes missing providers, blocked
+reentry, exhaustion, bounded event writes and return of the real boxes.
+The separate provisioning and platform shutdown entry fails closure.
+All 360 native pairs matched. Median paired speedups for whole-list
+transfer were 1.69× on 31 nodes and 1.31× on 131,072. Tiny cases were
+mixed.
+
+**Transfers.** The original walker still refuses supervisor transfers
+in strict mode. The additional user-stack model checks normal resumption
+with the saved link and unchanged user SP and treats breakpoints as
+terminal. The measured log and check plans each close at 48 user bytes
+under their target assumptions. The two lock plans close at 96 and 48,
+including wait or wake, the error wrapper and the diagnostic trap paths.
+Memory advice closes at 32. The expanded release graph reaches 1,920
+visible bytes and the boxed visitor reaches 2,016 including its live
+caller. The full allocator fails default checking. In particular, 123
+external user sites and three unresolved hook sites remain on release.
+
+`ports::envelope` proves a reusable upper bound for two independent
+allowances across all prefixes. Three checked endpoints replaced 256
+fresh solutions. All 528 comparisons agreed. The median paired ratios
+for analysis of free and malloc were 12.18× and 6.31×. Retain the
+original image, decoder, ABI and callback assumptions in the guide.
+
+**Stack placement.** `ports::separated` applies the matched-return
+theorem to two independent normalized graphs. `joint::placement`
+combines both displacement proofs with `regions::prefix` to preserve
+the guard gap and exclude address underflow. The example uses a
+projection of the wait wrapper and an explicit 80-byte example handler.
+The installed XNU handler and actual stack mappings are outside this
+evidence. All 96 layout and 48 joint benchmark pairs agreed.
+
+**Unbounded trajectories.** `flip` learns two positive gaps selected
+by the sign of the unbounded state. It proves the constant-time parity
+formula for all initial values and counts and matches signed overflow.
+`seq` fits a shared second-order recurrence to a simultaneous two-state
+linear teacher. It proves all counts from the checked seed, then halves
+the count at each jump. `drift` proves the accumulated signed update
+for every start, seed vector and count by tracking the net increments
+of complete control periods. Carries do not influence control selection.
+The sign, recurrence and drift drivers agreed in 64, 128 and 528 paired
+comparisons. Skipping steps helped the longer workloads most consistently.
+Setup, short queries and wide vectors have different costs. The linked
+measurements report both wins and losses on a busy shared host.
+
+**Reproduction.** From the checkout root, use the prebuilt tools on
+`PATH`. See each guide above for the release, policy, verify, locked
+comparison and native timing commands. The transfer guide requires
+the recorded arm64e images and visitor.
+
+```sh
+set -e
+out="$(mktemp -d)"
+export KAMOTSU_EVIDENCE_CACHE=off ELAN_HOME="$out/no-elan"
+for part in feedback drift recurrence switch stack-reuse stack-reuse/hooks \
+            stack-bound stack-regions stack-walk stack-walk/handlers; do
+    pkg="$out/learn-$part"
+    mkdir -p "$pkg"
+    cp -R "examples/learn-$part/Kamotsu.toml" "examples/learn-$part/src" "$pkg/"
+done
+for part in drift recurrence switch stack-reuse/hooks stack-regions stack-walk stack-walk/handlers; do
+    pkg="$out/learn-$part"
+    kamotsu --package "$pkg" check
+    kamotsu --package "$pkg" proof-coverage --report "$pkg/coverage.json"
+    kamotsu --package "$pkg" test --native --sanitize
+done
+```
+
+First open families include validating callback bindings against running
+registrations, unresolved diagnostic and cancellation calls, resumable
+exceptions and signals, actual kernel handlers and nested interrupts,
+and proof of decoder and image correspondence. Unrestricted nonlinear
+updates, partial control tables and arbitrary-precision executable
+arithmetic remain open. The recurrence teacher and accelerated path
+can encounter intermediate overflow at different steps.
+
+### XNU handler bodies, cross-image callbacks and nonlinear feedback
+
+Native Makoto packages, tested with the existing `makoto-linear/4`
+profile and an isolated S0 toolchain. Counts include dependencies and
+overlap. Each row's tests and examples agreed in the interpreter,
+native build, ASan and TSan. The five local unreviewed releases
+verified from source and reproduced their executables and Ofuda in
+locked rebuilds.
+
+| Package and replay guide | Library goals | Tests and examples | Release goals |
+| --- | ---: | ---: | ---: |
+| [Pinned XNU image](../examples/learn-stack-kernel/README.md) | 2,821/2,821 | 142 library, 143 driver | 2,917 |
+| [Makoto callback providers](../examples/learn-stack-plugins/README.md) | 79/79 base, 99/99 scan, 89/89 index | 23 driver | 635 |
+| [Cross-image comparator](../examples/learn-stack-plugins/external/README.md) | Uses the existing walker | 125 | 2,491 |
+| [Simultaneous expression graphs](../examples/learn-iterate/README.md) | 754/754 | 15 | 928 |
+| [Writable tape](../examples/learn-tape/README.md) | 537/537 | 26 | 689 |
+
+**Handlers.** [`dispatch::inside`](../examples/learn-stack-kernel/src/dispatch.proof.mkt)
+bounds each prefix from handler entry with preexisting live bytes and
+explicit costs for open sites. The reader checks 16 sysent slots and
+seven helper bodies. On the pinned T6020 kernel the getpid, getppid,
+getpgrp and issetugid projections pair with checked user wrappers.
+These leaf handlers add zero kernel bytes. The other 12 refuse
+closure. For example, wait2 uses 192 visible bytes with 30 unresolved
+direct sites. Advice uses 448 with seven. All 12 jump-table entries
+are included. Sharing the LC_FUNCTION_STARTS scan won 79/80 pairs,
+median paired ratio 9.66×. Portable coverage was 215/440 library
+lines and 17/153 driver lines. The separate run on the pinned image
+covered all 16 entries and rejected ten one-byte perturbations.
+Two false stack claims failed the source proof checks.
+
+**Callbacks.** The bounded boxed batch reaches 176 bytes across the
+two providers. At 31 nodes indexed lookup won 34/36 pairs, median
+4.33×. The large case was inconclusive. The comparator checker
+follows a real `blraaz` across two images. Under its two-target
+hypothesis it closes at 64 bytes. Removing either listing or leaving
+the target open fails. The sparse and dense solvers tied on median
+time for this small graph.
+
+**Feedback.** A runtime expression graph can now feed products,
+comparisons and conditional values back to any number of old-state
+channels. Selection uses two training transitions and one holdout.
+[Induction](../examples/learn-iterate/src/dag.proof.mkt) handles all
+counts and starts for matched roots and supported commutative swaps.
+It covers successful checked runs. The shared evaluator beat recursive
+expansion in 30/32 final pairs. Library coverage was 281/318 lines.
+The [tape model](../examples/learn-tape/src/tape.proof.mkt) uses
+complete local observations. The mathematical head may reach any
+integer address. The executable certifies each committed prefix,
+including emissions, finite workspace, blank exterior and the side
+of exhaustion. Direct lookup beat scanning at 192 rows by a median
+13.01×. Six-row scanning was faster. Coverage was 228/233 library
+lines. Five expression and three tape proof mutations were rejected.
+
+Reproduce from the repository root with the 0.2 tools on PATH.
+Use the linked guides for native timings, required image digests,
+individual mutation controls, local verify and locked byte comparisons.
+
+```sh
+set -e
+out="$(mktemp -d)"
+export KAMOTSU_EVIDENCE_CACHE=off ELAN_HOME="$out/no-elan"
+for part in stack-bound stack-walk stack-reuse stack-plugins stack-plugins/scan \
+            stack-plugins/index stack-plugins/bench stack-plugins/external \
+            stack-kernel stack-kernel/bench iterate iterate/bench tape tape/bench; do
+    pkg="$out/learn-$part"
+    mkdir -p "$pkg"
+    cp -R "examples/learn-$part/Kamotsu.toml" "examples/learn-$part/src" "$pkg/"
+done
+for part in stack-plugins stack-plugins/scan stack-plugins/index stack-plugins/bench \
+            stack-plugins/external stack-kernel stack-kernel/bench iterate tape; do
+    pkg="$out/learn-$part"
+    kamotsu --package "$pkg" fmt --check
+    kamotsu --package "$pkg" proof-coverage --report "$pkg/coverage.json"
+    kamotsu --package "$pkg" test --native --sanitize --coverage-report "$pkg/lines.info"
+done
+for part in stack-plugins/bench stack-plugins/external stack-kernel/bench iterate/bench tape/bench; do
+    kamotsu --package "$out/learn-$part" build --release --native-proofs --unreviewed
+done
+```
+
+First open families include machine-checked image translation, actual
+runtime registrations, exception entry and return, interrupt nesting,
+scheduler transfers, open callees and usable live kernel stack bounds.
+The expression selector requires a supplied pool. Arbitrary rewrites,
+generalization from incomplete tape observations, unbounded executable
+resources and a general halting decision are outside these results.
+
+### Guarded XNU stack bounds and incomplete feedback observations
+
+These counts describe the original guarded and sparse packages.
+The next milestone reruns both after adding complete branch sets
+and continuation across ticks.
+
+All four libraries and their drivers use native Makoto with
+`makoto-linear/4`. The results below include dependencies. Each
+release replays the library goals, so counts overlap. Line coverage
+is local to the library. The portable examples ran in the interpreter,
+native checked builds, ASan and TSan. The image-specific cases run
+separately in the local release drivers.
+
+| Package | Library proved | Tests | Lines | Release verified | Rejected proof mutations |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [Guarded handler routes](../examples/learn-stack-routes/README.md) | 1,732/1,732 | 108 | 217/670 | 1,894/1,894 | 3 |
+| [Ordinary identity returns](../examples/learn-stack-identity/README.md) | 1,510/1,510 | 60 | 97/213 | 1,596/1,596 | 3 |
+| [Sparse nonlinear trajectories](../examples/learn-iterate/partial/README.md) | 1,161/1,161 | 25 | 255/276 | 1,255/1,255 | 5 |
+| [Incomplete tape rules](../examples/learn-tape/partial/README.md) | 1,232/1,232 | 42 | 299/303 | 1,400/1,400 | 5 |
+
+The twelve T6020 slots that had open callees now have twenty
+guarded cases. `routes::audit` proves the slot, observation predicates,
+capacity, local and transfer rules, and recorded stack access bounds
+on the exported graph. `routes::reusable` lifts this to every matched
+prefix and restores entry depth on a root return. Linked targets
+include the pthread provider and its kernel callbacks. The largest
+case uses 896 additional bytes. All positive allowances failed one
+byte lower. Disabling guards failed for every plan. The unrestricted
+result remains four closed slots of sixteen. The separate identity
+proof covers all modeled ordinary returns in slots 24, 25, 43 and 47
+at 48 bytes and all prefixes up to a diagnostic. Placement and owner
+evidence exclude both diagnostics in its guarded case.
+
+The route driver passed 109 tests with 51/242 portable lines and
+the identity driver passed 61 with 11/157. Sixteen route launches
+under a 512 KiB stack agreed on all 384 checksum pairs. Reusing a
+graph across twelve caller capacities reduced reconstructions from
+3,840 to 320 per batch. Over 192 pairs, graph export took 21,692 ms
+rebuilding and 1,803 ms reusing. Four identity launches agreed on
+48 pairs with a median paired gain of 4.24× for shared validation.
+These measure checker throughput on a busy arm64 host.
+
+`sparse::learn` tests runtime banks of simultaneous nonlinear updates
+against exact observed cells, including unordered logs, hidden channels,
+missing ticks and multiple seeds. A known `sparse::estimate` requires
+a fitting witness and agreement of every fit at the requested cell.
+Treat an inconclusive evaluation separately from a contradiction.
+The driver passed 27 examples and tests with 41/197 portable lines.
+Five-channel fitting took 83 ms per batch versus 5 ms with shared
+evaluation. Seven-channel consensus took 83 versus 7 ms. All 48
+pairs agreed. Single-channel timings were inconclusive.
+
+`patch::run` commits only supported local actions. The proof covers
+agreement with any consistent teacher through the completed prefix,
+preservation under consistent extension and equality at all horizons
+for equivalent rule logs and indexed or linear lookup. The driver
+passed 44 examples and tests with 70/225 portable lines. All 336
+pairs agreed. The median paired ratio for indexing was 8.44× at
+160 rows and 0.51× at five. Zero index slots select scanning.
+
+Reproduce from the root with the 0.2 tools on PATH. Each linked
+guide gives the native workload, image requirements where applicable,
+mutation checks and commands for independent verification and a locked
+rebuild. All four local unreviewed S0 releases replayed without proof
+search or cache and reproduced the executable and Ofuda byte for byte.
+
+```sh
+set -e
+out="$(mktemp -d)"
+export KAMOTSU_EVIDENCE_CACHE=off ELAN_HOME="$out/no-elan"
+for part in learn-stack-bound learn-iterate learn-tape learn-stack-routes learn-stack-identity learn-iterate/partial learn-tape/partial; do
+    mkdir -p "$out/$part"
+    cp -R "examples/$part/src" "examples/$part/Kamotsu.toml" "$out/$part/"
+done
+for part in learn-stack-routes learn-stack-identity learn-iterate/partial learn-tape/partial; do
+    lib="$out/$part"
+    mkdir -p "$lib/bench"
+    cp -R "examples/$part/bench/src" "examples/$part/bench/Kamotsu.toml" "$lib/bench/"
+    if test -f "examples/$part/bench/Kotowari.toml"; then
+        cp "examples/$part/bench/Kotowari.toml" "$lib/bench/"
+    fi
+    for pkg in "$lib" "$lib/bench"; do
+        kamotsu --package "$pkg" fmt --check
+        kamotsu --package "$pkg" proof-coverage --report "$pkg/proof.json"
+        kamotsu --package "$pkg" test --native --sanitize --coverage-report "$pkg/lines.info"
+    done
+    kamotsu --package "$lib/bench" build --release --native-proofs --unreviewed
+done
+```
+
+First open proof families include a machine-checked translation of the
+images and guarded edges, evidence for actual invocation state, deeper
+VM, diagnostic and scheduler paths, exceptions and available live
+kernel stack. Sparse inference needs supplied alternatives for unknown
+initial states and transitions. Noisy measurements, missing actions
+beyond a certified prefix and identifying arbitrary programs from
+finite evidence remain outside these results.
+
+### Bounds for all modeled handler paths and learning with noise
+
+This milestone extends the guarded and sparse cases above. All new
+checkers, models, proofs, examples and benchmarks use native Makoto
+with `makoto-linear/4`. Counts include dependencies. The release
+column includes its library. Library and driver coverage count only
+local executable lines reached by portable tests. File and clock
+workloads run separately in the release binaries.
+
+| Library and workload | Library goals | Library tests | Lines | Driver tests | Driver lines | Release verified |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| [All twelve handler graphs](../examples/learn-stack-routes/paths/README.md) | 2,358/2,358 | 136 | 434/931 | 138 | 39/231 | 2,522/2,522 |
+| [Guarded regression](../examples/learn-stack-routes/README.md) | same | same | same | 137 | 51/242 | 2,520/2,520 |
+| [Identity diagnostics](../examples/learn-stack-diagnostics/README.md) | 871/871 | 26 | 93/459 | 27 | 3/173 | 971/971 |
+| [Continuing a nonlinear trajectory](../examples/learn-iterate/README.md) | 806/806 | 19 | 310/352 | 20 | 36/264 | 1,007/1,007 |
+| [Sparse exact readings](../examples/learn-iterate/partial/README.md) | 1,245/1,245 | 33 | 302/323 | 35 | 41/205 | 1,345/1,345 |
+| [Intervals and outliers](../examples/learn-iterate/noisy/README.md) | 1,294/1,294 | 32 | 287/308 | 34 | 70/218 | 1,386/1,386 |
+| [Noisy tape rules](../examples/learn-tape/noisy/README.md) | 1,711/1,711 | 57 | 291/292 | 64 | 119/237 | 1,889/1,889 |
+
+**Handlers.** `routes::explore` selects the entry alone. The worklist
+rejects any forced branch, accounts for the expanded pthread bindings
+and checks both successors at every conditional. `paths::verify` checks
+flow and a two-way index between normalized transfers and the outstanding
+costs. The handler table in the linked guide records the result at each
+slot. The local allowances range from 32 to 912 bytes. The largest
+includes the extra 16-byte frame below the aligned page query. Every
+one-byte reduction and every site array shortened by one failed on the
+pinned images. Fourteen independent changes to private copies also failed.
+
+For every matched prefix, the active transfer holds at most its
+recorded caller reserve. The budget includes the greater of the local
+cap and each sum of reserve and independently justified callee cost.
+The minimum budget for these inputs is reusable while all the graph
+and cost evidence stays fixed. The regression rejects substituting a
+target, omitting the outer frame, dropping a reserve, binding a different
+entry and strengthening the inclusive room guarantee to strict inequality.
+All five mutations left obligations open (`K0201`).
+
+**Strict closure fails for all twelve handlers.** Direct sites and traps
+still need evidence. There are no unresolved indirect calls within the
+twelve reviewed projections. The larger identity projection includes
+571 rows per slot, both failure routes, 21 linked nonrecursive calls,
+one recursive call and 16 open sites. An independently checked projected
+walk reaches a cycle retaining another 496 bytes per traversal.
+`spine::exceeds` and `spine::impossible` rule out a fixed bound in
+that abstraction. `spine::matched` and `spine::allowance` give the
+conditional check `live + 736 + 496 * limit + external <= capacity`.
+Three mutations of transfer credit, recursive cost and strict closure
+were rejected. This does not establish that repeated reentry is feasible
+at runtime.
+
+**Feedback.** `dag::resume` requires the row to equal the mathematical
+state for the starting tick, seed and program. It advances through gaps
+without restarting. Resuming from tick zero unconditionally or accepting
+a decreasing tick failed proof replay. Both sparse learners reuse the
+state across adjacent readings of the same episode, restarting when the
+tick decreases or the seed changes. `robust::learn` minimizes the number
+of missed closed intervals within a supplied budget, retaining evidence
+of ties. `robust::predict` computes the tight interval over every
+survivor, including non-minimal fits. Missing readings contribute no
+penalty. The result is conditional on the candidate bank and complete
+initial states. Arithmetic failure cannot serve as evidence against a
+candidate.
+
+`votes::learn` checks strict majorities for complete tape actions
+at keys with enough observations. It recovers the correct action under
+at most f corruptions in at least 2f+1 votes when honest observations
+agree and the minimum group size is met. Missing or disputed actions
+pause before a write. An independent teacher can validate the learned
+prefix. A majority alone cannot certify the teacher. Six sparse, nine
+interval and five tape mutations failed proof replay, including stale
+seeds, an incorrect resume tick, excluding an endpoint, a manufactured
+unique winner, a narrowed prediction range and admitting a tied vote.
+
+**Release measurements.** All reported pairs matched checksums.
+These are local timings on a shared arm64 host. The image drivers
+measure verification work. Their illustrative stack costs are separate
+from the proof evidence.
+
+* Across 64 pairs, summarizing the twelve site lists and then checking
+  65,536 layouts per slot took 105 ms total versus 1,135 ms for
+  rescanning. Reusing guarded results won all 384 pairs. Shared
+  validation of four identity entries gave a 4.00× median paired
+  speedup over 48 pairs.
+* The direct continuation benchmark compares eight requests at
+  two-tick intervals against replaying each from the seed. Continuing
+  won 63/64 pairs. All four direct workloads matched 256 pairs. For sparse
+  exact observations the median paired speedup was 3.26× for fitting
+  and 2.93× for estimation on forward logs. For the noisy learner a
+  forward pass used 27 updates per candidate instead of 148. Median
+  batch time in the reported run fell from 187.5 to 13.5 ms. Grouped
+  fits took 14.5 versus 320 ms. Short or reverse-ordered logs showed
+  no consistent benefit.
+* Reusing a checked tape index instead of voting at each step gave
+  median paired speedups of 19.59× for the full trace and 20.15×
+  until a disputed key. Five workloads covered 240 pairs.
+
+**Reproduction.** Start at the repository root with the same immutable
+Kamotsu 0.2 tools on PATH. Use fresh copies. Each linked guide gives
+the release commands, policy, workload and input checks, including
+the image identities needed for the three file-based drivers.
+
+```sh
+set -e
+out="$(mktemp -d)"
+export KAMOTSU_EVIDENCE_CACHE=off ELAN_HOME="$out/no-elan"
+for part in learn-stack-bound learn-stack-routes learn-stack-routes/paths \
+    learn-stack-routes/bench learn-stack-diagnostics learn-stack-diagnostics/bench \
+    learn-iterate learn-iterate/bench learn-iterate/partial learn-iterate/partial/bench \
+    learn-iterate/noisy learn-iterate/noisy/bench learn-tape learn-tape/partial \
+    learn-tape/noisy learn-tape/noisy/bench; do
+    mkdir -p "$out/$part"
+    cp -R "examples/$part/src" "examples/$part/Kamotsu.toml" "$out/$part/"
+    if test -f "examples/$part/Kotowari.toml"; then
+        cp "examples/$part/Kotowari.toml" "$out/$part/"
+    fi
+done
+for part in learn-stack-routes learn-stack-routes/paths learn-stack-routes/bench \
+    learn-stack-diagnostics learn-stack-diagnostics/bench learn-iterate learn-iterate/bench \
+    learn-iterate/partial learn-iterate/partial/bench learn-iterate/noisy \
+    learn-iterate/noisy/bench learn-tape/noisy learn-tape/noisy/bench; do
+    pkg="$out/$part"
+    kamotsu --package "$pkg" fmt --check
+    kamotsu --package "$pkg" proof-coverage --report "$pkg/proof.json"
+    kamotsu --package "$pkg" test --native --sanitize --coverage-report "$pkg/lines.info"
+    case "$part" in
+        */bench|*/paths) kamotsu --package "$pkg" build --release --native-proofs --unreviewed ;;
+    esac
+done
+```
+
+The portable interpreter, native, ASan and TSan results agreed.
+Independent verification against the published sources accepted the
+S0 binaries and Ofuda without cache or search. Locked rebuilds
+reproduced each pair of artifacts byte for byte.
+
+**First open families.** These include a checked translation from the
+pinned images to both graph semantics, proof of runtime callback bindings
+and exception behavior, bounds for outstanding call subtrees, a runtime
+reentry invariant and the actual live kernel stack at entry. Unknown
+seeds, candidates outside the bank, unbounded executable arithmetic and
+recovering a teacher in the presence of arbitrarily corrupted majorities
+remain open.
+
+### Diagnostic reentry and learning with unknown initial states
+
+All three libraries, proofs, tests and drivers are native Makoto under
+`makoto-linear/4`. The proof and test counts include dependencies. Line
+coverage counts local executable lines in portable runs. Driver results
+overlap the libraries. The interpreter, native, ASan and TSan runs
+agreed for every reported case.
+
+| Package | Library proof replay | Library cases | Lines | Driver cases | Driver lines | Verified release |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Counter and reentry](../examples/learn-stack-diagnostics/reentry/README.md) | 1,451/1,451 | 44 | 133/155 | 45 | 40/171 | 1,544/1,544 |
+| [Shared nonlinear update](../examples/learn-iterate/latent/README.md) | 1,327/1,327 | 30 | 256/274 | 32 | 108/177 | 1,458/1,458 |
+| [Hidden tape state](../examples/learn-tape/latent/README.md) | 961/961 | 48 | 193/196 | 55 | 54/123 | 1,073/1,073 |
+
+**Reentry.** The unrestricted diagnostic graph above still admits
+arbitrarily many laps. The new conditional result uses a 32-bit
+counter and a fixed comparison limit. The phase checker requires
+an increment and a completed check before every retained transfer.
+The four 571-row projections passed individually and as a group.
+Removing either marked event failed certification. `nest::trace`
+checks the matched history, saved links and counter evidence.
+`nest::below` accounts for wrapping the comparison limit.
+`nest::finite` derives the reentry bound by induction over matched
+prefixes. `nest::universal` covers every initial counter using its
+maximum word value as the conservative input.
+
+For first incremented depth D and fixed limit L, the allowance is
+`max(0,L-D)` extra laps unless L is the maximum word, in which case
+the comparison rejects every return. `nest::safe` bounds every
+permitted prefix by live stack plus 864 bytes, 496 per admitted
+reentry and the external charge. This includes a 128-byte helper
+allowance. A regular root return restores entry SP. The result
+assumes one stable counter, the marked writes and guard rule,
+preservation by returning callees and the specified bounds on
+active external work. Six changes to a temporary package left seven
+open obligations. They covered counter wrap, premature admission,
+the helper charge, a saved return link, equality at the limit and
+capacity equality.
+
+**Unknown initial states.** `infer::separable` proves the sum of
+episode minima is a lower bound on any assignment of initial states
+for the given program. The returned witnesses attain it.
+`infer::joint` compares that cost across programs. The forecast
+requires a unique program and unique state for the queried episode.
+The choice in a different episode can remain ambiguous. Eight faulty
+variants failed proof replay.
+
+`latent::learn` fits complete tape configurations and rule tables
+from sparse emissions. A strict cutoff retains ties. The separation
+proof guarantees recovery within a bank if there are at most f
+errors and every rival differs from the true candidate in more
+than 2f observed positions, given sufficient budget and a conclusive
+run. Six faulty variants failed proof replay.
+
+**Native measurements.** The linked guides give complete drivers,
+call counts, hardware assumptions and repetition rules. All paired
+checksums matched. The following are local arm64 timings on a shared
+host.
+
+* The stack checker compared 144 pairs. The constant-time formula
+  beat counting increments by 51.14× at the median paired ratio.
+  Reusing one phase check across 8 or 32 layouts gave median paired
+  speedups of 8× and 32×. The image reader runs outside timing.
+* Each trajectory launch compared 48 pairs. In the reported run,
+  median batch times fell from 172.5 to 18 ms for four episodes and
+  from 651.5 to 16 ms for six. All three launches favored factoring
+  on those workloads. This includes state reuse across ticks.
+* The tape driver compared 192 pairs. Grouped replay gave median
+  paired speedups of 15.01× for tied positions and 2.56× for the
+  unique case versus per-reading replay. Single readings and
+  single-episode fits had no reliable advantage.
+
+**Reproduce from the repository root** with the pinned Kamotsu 0.2
+tools. Keep the two `latentbench` releases in separate package trees.
+Use the individual guides for the release input, policy and independent
+verification commands.
+
+```sh
+set -e
+out="$(mktemp -d)"
+export KAMOTSU_EVIDENCE_CACHE=off ELAN_HOME="$out/no-elan"
+for part in learn-stack-diagnostics/reentry learn-iterate/latent learn-tape/latent; do
+    parent="${part%/*}"
+    p="$out/$part"
+    b="$p/bench"
+    mkdir -p "$b"
+    cp -R "examples/$parent/src" "examples/$parent/Kamotsu.toml" "$out/$parent/"
+    cp -R "examples/$part/src" "examples/$part/Kamotsu.toml" "$p/"
+    cp -R "examples/$part/bench/src" "examples/$part/bench/Kamotsu.toml" "$b/"
+    if test -f "examples/$part/bench/Kotowari.toml"; then
+        cp "examples/$part/bench/Kotowari.toml" "$b/"
+    fi
+    for pkg in "$p" "$b"; do
+        kamotsu --package "$pkg" fmt --check
+        kamotsu --package "$pkg" proof-coverage --report "$pkg/goals.json"
+        kamotsu --package "$pkg" test --native --sanitize --coverage-report "$pkg/lines.info"
+    done
+    kamotsu --package "$b" build --release --native-proofs --unreviewed
+done
+```
+
+Independent verification regenerated and replayed all three local S0
+releases against the published sources without cache or proof search.
+The locked rebuilds matched each executable and Ofuda byte for byte.
+
+**First open families.** Establish the counter and return semantics
+from the image and runtime, bound the helper and opaque subtrees
+including hidden reentries, and establish the available kernel stack.
+The general unguarded counterexample remains. The trajectory solver
+requires independent per-episode choices from finite sets. Shared
+constraints across episodes, unrestricted state synthesis, arbitrary
+missing transition rules and recovery beyond the separation assumptions
+remain open.
+
+### Diagnostic helper paths and learning without a list of initial states
+
+These four native Makoto packages extend the preceding milestone. No
+compiler change is needed. The package guides link executable examples,
+machine-checked contracts and native timing drivers.
+
+* [Diagnostic helpers](../examples/learn-stack-diagnostics/helpers/README.md)
+  checks the 146-row admission model and a graph of supplied callees.
+  `gate::ordinary` forces the normal path through the fresh comparisons.
+  `ledger::records` derives every completed admission and zero residual
+  displacement for the concatenated history. `flow::from_entry`
+  generalizes the earlier single-entry proof. `ledger::inside` and
+  `outside` account for active nested and direct calls at any prefix,
+  including local loops, return links and stack access extents.
+  With seed zero, limit four, 32 live bytes and a nested peak of 64
+  bytes, the example accepts 2,448 bytes and rejects 2,447.
+* [Reversible nonlinear feedback](../examples/learn-iterate/recover/README.md)
+  selects a shared `F` from a supplied expression pool for
+  `u(t+2) = F(u(t+1)) - u(t)`. Invert one adjacent pair per
+  episode to score sparse interval readings with outliers. For a
+  single episode with no trusted pair, cancel competing recovered
+  starts and count support in a second pass. Fewer than half of
+  pairs may be bad. Two feasible programs prevent a unique result.
+* [Product-and-sum feedback](../examples/learn-iterate/unordered/README.md)
+  derives the two offsets and every possible ordered integer start
+  from exact `i32` observations at ticks one and two. The symmetry
+  proof shows why later measurements cannot distinguish swapped starts.
+  A partial observation at tick zero can resolve the ambiguity.
+* [Writable tapes](../examples/learn-tape/recover/README.md)
+  reconstructs the initial control, feasible head positions and
+  constraints on first reads. For a decoded trace, acceptance is
+  equivalent to compatibility for every concrete start. The query
+  checks consensus across possible translations of the head.
+
+| Package | Library goals | Driver goals | Cases incl. dependencies | Library lines | Driver lines |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| helpers | 3,629 | 3,690 | 121 / 124 | 303/329 | 72/110 |
+| recover (recurrence) | 839 | 970 | 20 / 25 | 379/425 | 82/174 |
+| unordered | 188 | 287 | 8 / 11 | 78/78 | 61/121 |
+| recover (tape) | 1,023 | 1,155 | 44 / 48 | 225/233 | 64/126 |
+
+All listed goals replayed. Drivers include their library dependencies.
+Interpreter, checked native, ASan and TSan results agreed. Portable
+coverage excludes running the timed entry points. The release runs
+exercise those separately. A combined negative control left 15 open
+goals in the diagnostic checks. The three learners caught 10, 8 and 6
+faulty variants respectively. Separate verification of the four local
+S0 releases replayed all obligations against the published sources with
+no cache or search. Locked rebuilds matched executable and Ofuda bytes.
+These runs used the unreviewed specification flag and trusted backend.
+
+**Native measurements on the shared arm64 host**
+
+* Groups of 32 reduced full helper path checks from 1,048,576 to
+  32,768 and graph checks from 262,144 to 8,192. Median batch times
+  changed from 259 to 5 ms and from 618 to 6 ms respectively.
+  All 192 pairs matched over six launches with groups of 8 and 32.
+  Scheduling noise made some time ratios exceed the work reduction.
+* Ordered recurrence scoring reduced the median for 4,096 fits from
+  253.5 to 13.5 ms. For 257 noisy pairs, voting reduced the median
+  from 174 to 4 ms per 384 fits. Short, descending and small vote
+  workloads had inconsistent gains. All 240 pairs matched.
+* Adaptive bisection took 24, 92 and 172 ms per 524,288 fits across
+  three gap ranges. Fixed-width search took 392, 350.5 and 351.5 ms.
+  All 144 pairs matched.
+* For 128-byte traces, active-control lookup gave median paired
+  speedups of 6.18×, 14.78× and 32× at 8, 64 and 256 controls.
+  The one-byte case was flat. All 384 pairs matched.
+
+Host contention caused large variations. Use the package guides for
+batch sizes, methodology and limits on interpreting wall time.
+
+**Reproduce from the repository root** with the pinned Kamotsu 0.2
+tools. This stages just the required manifests, modules and policy
+files. The package guides give additional timing and mutation details.
+
+```sh
+set -e
+out="$(mktemp -d)"
+export KAMOTSU_EVIDENCE_CACHE=off ELAN_HOME="$out/no-elan"
+printf '%s\n' '[capabilities]' 'allow = ["io", "time"]' > "$out/timer.toml"
+for part in learn-stack-bound learn-stack-diagnostics learn-stack-diagnostics/reentry learn-tape
+do
+    mkdir -p "$out/$part"
+    cp -R "examples/$part/src" "examples/$part/Kamotsu.toml" "$out/$part/"
+done
+for part in learn-stack-diagnostics/helpers learn-iterate/recover learn-iterate/unordered learn-tape/recover
+do
+    p="$out/$part"
+    b="$p/bench"
+    mkdir -p "$b"
+    cp -R "examples/$part/src" "examples/$part/Kamotsu.toml" "$p/"
+    cp -R "examples/$part/bench/src" "examples/$part/bench/Kamotsu.toml" "$b/"
+    if test -f "examples/$part/bench/Kotowari.toml"; then
+        cp "examples/$part/bench/Kotowari.toml" "$b/"
+    fi
+    for pkg in "$p" "$b"; do
+        kamotsu --package "$pkg" fmt --check
+        kamotsu --package "$pkg" proof-coverage --report "$pkg/goals.json"
+        kamotsu --package "$pkg" test --native --sanitize --coverage-report "$pkg/lines.info"
+    done
+    kamotsu --package "$b" build --release --native-proofs --unreviewed
+    case "$part" in
+        learn-stack-diagnostics/helpers) name=helperbench ;;
+        learn-iterate/unordered) name=pairbench ;;
+        *) name=recoverbench ;;
+    esac
+    bin="$b/target/release/$name"
+    shasum -a 256 "$bin" "$bin.ofuda" > "$b/first.sha256"
+    kamotsu --package "$b" build --release --native-proofs --unreviewed --locked
+    shasum -a 256 -c "$b/first.sha256"
+    kamotsu --package "examples/$part/bench" verify --policy "$out/timer.toml" --unreviewed "$bin.ofuda" "$bin"
+    (ulimit -s 512 && "$bin") > "$b/run.txt"
+done
+```
+
+**First open families.** The graph theorem still needs evidence for
+the deployed kernel's normalization, actual callee bindings and bodies,
+counter stability, unmodeled reentry and available stack. The normalized
+dispatch without admission constraints retains its unbounded cycle.
+Learning from isolated noisy scalars with no adjacent pair, arbitrary
+noninvertible feedback and global disambiguation of colliding emissions
+remain open. Checked arithmetic or insufficient workspace can make a
+fit inconclusive.
+
+### Pinned diagnostic frames and isolated observations
+
+These native Makoto packages extend the previous helper and recovery
+work. They use the existing compiler and `makoto-linear/4` profile.
+
+**Actual file and proof scope.** The [pinned implementation](../examples/learn-stack-diagnostics/pinned/README.md)
+checks 610 source positions in the four entry bodies and shared
+routines on the same T6020 file, then the 146-word admission helper.
+`envelope::frame` links the raw stack adjustments and recorded accesses
+to both ends of a caller step on any matched path. `linked` checks
+the marked call destination. `body::lift` translates projected
+instruction edges into the preceding gate model. `body::stack`
+derives the charge from the actual adjustments and proves the
+ordinary restoration and the direct access bound. `envelope::admission`
+combines this charge with the dispatch and an explicit allowance for
+active subtrees. The offline driver checks the full file under a
+512 KiB process stack and rejects 25 single-byte changes in a private buffer.
+A separate copy with eight weakened checks left nine goals open.
+
+**Learning with no adjacent samples**
+
+* [`bridge::learn`](../examples/learn-iterate/gaps/README.md) solves
+  for the missing integer between two trusted quadratic observations
+  separated by two ticks. For each supplied offset, the two sign
+  flags describe exactly the starting pairs consistent with both
+  observations and the additional interval miss budget. The worked
+  example identifies an unobserved odd tick even though all supplied
+  observations are even and one is corrupt.
+* [`switching::learn`](../examples/learn-iterate/distant/README.md)
+  uses two passes to infer a seed interval, then derives the feasible
+  switch delays for a chosen seed. The one-or-two increment law has
+  an unknown threshold. Completeness and construction cover every
+  integer seed and threshold. It needs no seed or threshold list.
+  The fit requires all supplied intervals to be consistent.
+* [`skip::learn`](../examples/learn-iterate/spaced/README.md)
+  operates on a finite bank of feedback graphs. It checks exact
+  interval loss for every initial state, minimizers and ties.
+  Forecasts must agree across **all** in-budget fits. Repeated
+  squaring handles arbitrarily ordered readings through `usize::MAX`
+  without walking the intervening trajectory.
+
+| Package | Library goals | Driver goals | Cases incl. dependencies | Library lines | Driver lines |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| pinned | 4,420 | 4,521 | 160 / 163 | 257/296 | 22/144 |
+| gaps | 369 | 415 | 12 / 15 | 201/220 | 24/79 |
+| distant | 325 | 417 | 13 / 17 | 104/104 | 39/105 |
+| spaced | 414 | 472 | 12 / 13 | 161/168 | 41/107 |
+
+Every listed obligation replayed. Driver counts include the linked
+library. Interpreter, native, ASan and TSan results agreed. Portable
+line counts exclude the timed release runs and image-dependent tests.
+The learner controls caught nine, seven and nine deliberately faulty
+edits respectively. All four local unreviewed S0 releases used the
+trusted native backend. Locked rebuilds matched both files byte for
+byte. Separate verification against the published sources used no
+cache or proof search.
+
+**Measurements.** These are local results from a heavily shared
+arm64 host. The package guides include the timing protocols and
+the short cases where the faster schedules had mixed results.
+
+* The offline driver reduced complete file validations per 256 requests
+  from 256 to 32 or 8. All 96 paired batches agreed. Grouped medians
+  were 4 ms and 1 ms. One sample was below clock resolution, so the
+  count of validations is the more reliable comparison.
+* For ordered quadratic readings the winning sign took 65 updates
+  in place of 1,088. The median for 4,096 fits fell from 148.5 to
+  3 ms. Decreasing ticks saved less work. All 108 pairs matched.
+* The two-pass threshold solver took a median 3 ms for 4,096 fits
+  with 128 samples, both at seven-tick and trillion-tick gaps. The
+  pairwise reference took 406 and 350.5 ms. All 180 pairs matched.
+* The finite-state benchmark matched all 144 pairs. With five
+  observations offset by 4,080 ticks the per-state transition and
+  map read count fell from 20,445 to 147. At tiny ticks the direct
+  schedule had a slightly lower median.
+
+**Reproduction.** Run the [pinned commands](../examples/learn-stack-diagnostics/pinned/README.md#reproduce)
+for the helper, including the input digest check. For the three
+learners run from the repository root with the same Makoto 0.2 tools.
+
+```sh
+set -e
+out="$(mktemp -d)"
+export KAMOTSU_EVIDENCE_CACHE=off ELAN_HOME="$out/no-elan"
+printf '%s\n' '[capabilities]' 'allow = ["io","time"]' > "$out/timer.toml"
+for part in gaps distant spaced
+do
+    p="$out/$part"
+    b="$p/bench"
+    src="examples/learn-iterate/$part"
+    mkdir -p "$b"
+    cp -R "$src/src" "$src/Kamotsu.toml" "$p/"
+    cp -R "$src/bench/src" "$src/bench/Kamotsu.toml" "$b/"
+    for pkg in "$p" "$b"; do
+        kamotsu --package "$pkg" fmt --check
+        kamotsu --package "$pkg" proof-coverage --report "$pkg/goals.json"
+        kamotsu --package "$pkg" test --native --sanitize --coverage-report "$pkg/lines.info"
+    done
+    kamotsu --package "$b" build --release --native-proofs --unreviewed
+    bin="$b/target/release/${part}bench"
+    shasum -a 256 "$bin" "$bin.ofuda" > "$p/first.sha256"
+    kamotsu --package "$b" build --release --native-proofs --unreviewed --locked
+    shasum -a 256 -c "$p/first.sha256"
+    kamotsu --package "$src/bench" verify --policy "$out/timer.toml" --unreviewed "$bin.ofuda" "$bin"
+    (ulimit -s 512 && "$bin") > "$p/run.txt"
+done
+```
+
+**First open families.** The XNU checks rely on the reviewed transfer,
+memory and addressing semantics. They leave the other direct and
+nested external subtrees, interference, hidden reentry, stack switches
+and available stack capacity open. No unconditional live kernel claim
+follows. Learning arbitrary nonlinear laws from incomplete observations
+without any model family remains open. The quadratic method needs a
+trusted two-tick separation and may be inconclusive on checked overflow.
+The threshold model has no outlier budget. The finite-state model
+ranges only over the supplied graphs.
+
+### Direct and nested diagnostic frames and feedback without supplied models
+
+**Scope of stack evidence.** The [call checker](../examples/learn-stack-diagnostics/calls/README.md)
+uses the pinned dispatch and admission proofs above. It verifies the
+site-to-entry bindings, then checks local SP displacements and recorded
+stack footprints over all projected prefixes. An incoming read can use
+the exact suspended depth at the direct call. Writes receive no credit.
+The work queue rejects mismatched joins. A second independent pass
+checks every labeled edge and return. All 15 direct and 23 nested
+sites passed. Only two in each set had no reachable further transfer
+under the projection. No positive allowance is inferred for the
+remaining work. A zero-allowance request rejected the file. With
+a hypothetical 64 bytes for each outstanding subtree the extra
+reserve was 400 bytes including the nested admission cost. Ten
+deliberately incorrect changes in disposable copies failed replay.
+
+| Package | Library goals | Driver goals | Library / driver cases | Library lines | Driver lines |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| calls | 265 | 5,064 | 13 / 176 | 156/173 | 126/395 |
+| discover | 373 | 432 | 20 / 25 | 201/206 | 33/92 |
+| induce | 471 | 573 | 17 / 22 | 206/215 | 114/165 |
+| infer-states | 381 | 442 | 16 / 18 | 194/194 | 43/115 |
+
+The driver totals include library proofs and cases. All listed goals
+replayed. Interpreter, checked native, ASan and TSan runs agreed.
+Portable line counts exclude release timings and the file-dependent
+checks. All four releases used unreviewed local S0 specifications and
+a trusted native backend. Independent verification regenerated the
+goals and replayed the evidence without search or cache. Locked
+rebuilds reproduced both artifacts for each release.
+
+After the locked rebuild, grouping 64 layout queries into two
+validations took a median 2 ms compared with 286 ms for fresh
+checks. Using eight validations took 8 ms compared with 210 ms
+for fresh checks. All 64 post-build pairs agreed. Shared-host
+timings varied considerably.
+
+**Learning from observations.** The three native Makoto packages
+take samples and scratch space. No candidate pool is supplied.
+
+* [`law::learn`](../examples/learn-iterate/discover/README.md)
+  learns a minimum-degree integer polynomial from sorted exact
+  transitions. `minimum` and `feedback` cover fitting integer Newton
+  laws of width at most the number of distinct inputs. `ambiguity`
+  supplies a higher-degree counterexample on every unobserved input.
+  Trimming trailing zero coefficients reduced the stage count on
+  256 quadratic samples from 33,411 to at most 1,533. All 108
+  reference and optimized checksum pairs agreed.
+* [`partition::learn`](../examples/learn-iterate/induce/README.md)
+  grows a two-variable interval decision tree. The proofs check
+  routing, feasibility and the exact interval of permitted constant
+  outputs per leaf. Tests include incompatible observations, ambiguous
+  outputs and limited workspace. All 108 native pairs agreed. The
+  median paired speedup for 32 exact stripes was 3.57×.
+* [`orbit::learn`](../examples/learn-iterate/infer-states/README.md)
+  infers the transient, cycle and possible emissions of a binary
+  machine from irregular ticks and a disagreement budget. Committed
+  predictions hold for all fitting orbits of equal or smaller size.
+  The period-11 histogram fit used 2,948 state lookups instead of
+  22,748. Across four cases all 72 pairs matched.
+
+**Reproduction.** From the repository root with Makoto 0.2 on PATH,
+follow the [image and frame checks](../examples/learn-stack-diagnostics/calls/README.md#reproduce).
+For the learners run the commands below. All builds use temporary
+copies. The policy and file digests are outside the source packages.
+
+```sh
+set -e
+out="$(mktemp -d)"
+export KAMOTSU_EVIDENCE_CACHE=off ELAN_HOME="$out/no-elan" KAMOTSU_JOBS=3
+printf '%s\n' '[capabilities]' 'allow = ["io","time"]' > "$out/timer.toml"
+for part in discover induce infer-states
+do
+    src="examples/learn-iterate/$part"
+    p="$out/$part"
+    b="$p/bench"
+    mkdir -p "$b"
+    cp -R "$src/src" "$src/Kamotsu.toml" "$p/"
+    cp -R "$src/bench/src" "$src/bench/Kamotsu.toml" "$b/"
+    for pkg in "$p" "$b"; do
+        kamotsu --package "$pkg" fmt --check
+        kamotsu --package "$pkg" proof-coverage --report "$pkg/goals.json"
+        kamotsu --package "$pkg" test --native --sanitize --coverage-report "$pkg/lines.info" > "$pkg/tests.log" 2>&1 || { cat "$pkg/tests.log"; exit 1; }
+        cat "$pkg/tests.log"
+        if grep -q 'result differs' "$pkg/tests.log"; then exit 1; fi
+    done
+    kamotsu --package "$b" build --release --native-proofs --unreviewed
+    case "$part" in
+        infer-states) bin="$b/target/release/statesbench" ;;
+        *) bin="$b/target/release/${part}bench" ;;
+    esac
+    shasum -a 256 "$bin" "$bin.ofuda" > "$p/first.sha256"
+    kamotsu --package "$b" build --release --native-proofs --unreviewed --locked
+    shasum -a 256 -c "$p/first.sha256"
+    kamotsu --package "$src/bench" verify --policy "$out/timer.toml" --unreviewed "$bin.ofuda" "$bin"
+    for trial in 1 2 3; do
+        (ulimit -s 512 && "$bin") > "$p/run$trial"
+    done
+done
+```
+
+**First open families.** The local stack theorem assumes faithful
+instruction projection, a stable counter contract and restoration on
+resumed external transfers. Outstanding work includes transitive
+budgets for the 34 sites, alias and interrupt effects, hidden reentry
+and an actual available stack bound. The learners make inductive
+assumptions about transition type, noise and state. The arithmetic
+learner can reject on checked overflow, the tree may be unbalanced
+and a larger orbit may disagree. An unconstrained teacher cannot be
+identified from finitely many observations alone.
+
+### Transitive frame bounds and learning without an update family
+
+**Current stack result.** The [extended call checker](../examples/learn-stack-diagnostics/calls/README.md#following-calls-beyond-the-first-body)
+supersedes the one-layer counts above. The first layer left 34 of 38
+sites open. Checking children closes one more direct site and the
+[frame-pointer proof](../examples/learn-stack-diagnostics/calls/README.md#checking-a-restore-from-the-frame-pointer)
+closes one more nested site. It checks the signed difference between
+FP and SP on every path before using a restore. Returning calls
+must preserve the caller's FP. The four-layer run checked 1,896
+links and 940 of 950 body contexts, up from 916 without the retry.
+Ten opaque contexts remain charged from entry. Each of the 32 open
+sites has a checked path to an independent transfer obligation.
+
+The chain proof accumulates retained bytes on any active prefix.
+The classifier verifies witnesses for the terminal conditions and
+proves their propagation through every certified parent. At four
+layers, the maximum known peak and the maximum stack still live on
+a frontier are both 1,488 bytes above the caller allowance. This
+includes the 128-byte helper for nested sites. No unconditional
+bound follows. A combined zero-allowance check must fail.
+
+| Package | Library goals | Driver goals | Library / driver cases | Library lines | Driver lines |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| calls | 944 | 6,038 | 38 / 203 | 449/486 | 296/860 |
+| freeform | 450 | 515 | 25 / 29 | 227/237 | 73/136 |
+| consensus | 409 | 474 | 20 / 22 | 234/236 | 36/120 |
+| envelope-fit | 473 | 530 | 18 / 21 | 114/122 | 29/91 |
+
+Driver proof and case counts include dependencies. The portable
+line counts exclude timing and file runs. All listed goals replayed.
+The interpreter, checked native, ASan and TSan results agreed.
+All four locked builds reproduced their executable and Ofuda bytes.
+Independent verification against each source package replayed the
+evidence without cache or search. These are unreviewed local S0
+releases with the trusted native backend. In a disposable chain
+checker, eight incorrect edits left nine obligations open. In the
+restore checker, four incorrect edits left six obligations open. All
+733 earlier frame and chain goal IDs still replay in the 944-goal
+library.
+
+Four post-build launches of the [native stack benchmark](../examples/learn-stack-diagnostics/calls/README.md#native-benchmarks)
+agreed on 128 pairs. Visiting children first reduced the median for
+256 graph solves from 6 to 3.5 ms. Combining 38 reports once per
+262,144-query batch reduced the median from 41 ms to below timer
+resolution. Grouping 64 one-layer layouts into two validations took
+a median 2 ms versus 446 ms for repeated validation. The host was
+contended. Timings measure only the offline checker.
+
+**Learning guarantees and measurements.** The
+[combined example and commands](../examples/learn-iterate/compare-feedback/README.md)
+check all three methods on one process. All 1,347 goals replayed,
+including dependencies. All 69 cases agreed in all four modes, covering
+29/38 driver lines. Six of those cases are specific to this driver.
+The exact and sparse methods give the same five-step answer. Only
+the scalar method estimates a missing transition.
+
+* [`mapstate::learn`](../examples/learn-iterate/freeform/README.md)
+  accepts variable-length byte states. Every deterministic completion
+  of an accepted table agrees with a committed answer. When the
+  learner abstains, two completions can disagree. Native measurements
+  cover linear scans, indexing and cycle skipping. The 128-state
+  chain had a median paired speedup of 33.92×. All 108 pairs matched.
+* [`deduce::solve`](../examples/learn-iterate/consensus/README.md)
+  learns from sparse reports with trusted sources and delays. It
+  checks a consistent total update by replay and proves agreement
+  across all total deterministic updates within the global error
+  budget. Tests include a nonlinear teacher at tick 54 with 21
+  corrupt reports out of 96. The full solve improved by 2.75× in
+  paired trials. Direct scans handle up to six reports and cancellation
+  handles larger cases. All 54 pairs matched.
+* [`slope::infer`](../examples/learn-iterate/envelope-fit/README.md)
+  infers the smallest compatible Lipschitz bound. The endpoint and
+  midpoint estimates extend all observations with that bound.
+  Binary search cut worst-case comparisons from 1,024 to 11 in
+  the largest workload. All 216 pairs matched.
+
+**First open families.** An unknown downstream transfer, restoration
+on resumed external exits, hidden reentry, aliasing, interrupts and
+available stack still need independent evidence. The result assumes
+the projected instruction semantics and the earlier counter contract.
+Exact learning assumes stable fully observed states and an open
+domain. The conservative sparse solver can abstain when a solution
+exists. Scalar estimates on unobserved inputs require the teacher to
+satisfy the inferred slope bound. The finite observations do not
+imply it.
+
+**Reproduction.** Run the [stack commands](../examples/learn-stack-diagnostics/calls/README.md#reproduce)
+including the digest check. For learning, run these commands from
+the repository root using the same pinned Makoto 0.2 tools.
+
+```sh
+set -e
+out="$(mktemp -d)"
+export KAMOTSU_EVIDENCE_CACHE=off ELAN_HOME="$out/no-elan" KAMOTSU_JOBS=3
+printf '%s\n' '[capabilities]' 'allow = ["io","time"]' > "$out/timer.toml"
+for part in freeform consensus envelope-fit
+do
+    src="examples/learn-iterate/$part"
+    p="$out/$part"
+    b="$p/bench"
+    mkdir -p "$b"
+    cp -R "$src/src" "$src/Kamotsu.toml" "$p/"
+    cp -R "$src/bench/src" "$src/bench/Kamotsu.toml" "$b/"
+    for pkg in "$p" "$b"; do
+        kamotsu --package "$pkg" fmt --check
+        kamotsu --package "$pkg" proof-coverage --report "$pkg/goals.json"
+        kamotsu --package "$pkg" test --native --sanitize --coverage-report "$pkg/lines.info" > "$pkg/tests.log" 2>&1 || { cat "$pkg/tests.log"; exit 1; }
+        cat "$pkg/tests.log"
+        if grep -q 'result differs' "$pkg/tests.log"; then exit 1; fi
+    done
+    kamotsu --package "$b" build --release --native-proofs --unreviewed
+    case "$part" in
+        envelope-fit) bin="$b/target/release/envelopefitbench" ;;
+        *) bin="$b/target/release/${part}bench" ;;
+    esac
+    shasum -a 256 "$bin" "$bin.ofuda" > "$p/first.sha256"
+    kamotsu --package "$b" build --release --native-proofs --unreviewed --locked
+    shasum -a 256 -c "$p/first.sha256"
+    kamotsu --package "$src/bench" verify --policy "$out/timer.toml" --unreviewed "$bin.ofuda" "$bin"
+    trials=3
+    if [ "$part" = envelope-fit ]; then trials=6; fi
+    trial=1
+    while [ "$trial" -le "$trials" ]; do
+        (ulimit -s 512 && "$bin") > "$p/run$trial"
+        trial=$((trial+1))
+    done
+done
+```
+
+### Individual transfer limits and learning with missing elapsed times
+
+**Stack coverage.** The [per-transfer checker](../examples/learn-stack-diagnostics/calls/README.md#obligations-for-the-remaining-32-sites)
+keeps the 38 original roots and all 1,896 links. It verifies the least
+incoming charge at all 950 jobs by checking both the inequalities and a
+predecessor attaining equality. Forward labels and reverse reports give
+the same peak of 1,488 bytes. The inventory includes 4,051 transfers
+and ten whole-body obligations across the four layers. With 2,000
+bytes above the caller charge, 24 obligations have 512 bytes left and
+4,037 have greater headroom. The driver checks the capacity boundary
+for every obligation and rejects an empty provider table. All 32 open
+roots still depend on independently verified work. The six other
+roots require no additional transfer allowance in this projection.
+
+All 160 stack benchmark pairs agreed across four runs of the locked
+release. Computing incoming charges in parent order reduced median
+time per 1,024 checks from 49.5 to 13 ms. The optimized implementation
+was faster in 24 of 32 pairs. All runs reproduced the same aggregate
+port counts, thresholds and closure results.
+
+All 944 prior library goal IDs still replay. Eight incorrect changes
+in a disposable copy opened eight goals. The
+[portable provider program](../examples/learn-stack-diagnostics/calls/providers/README.md)
+checks one closed graph per transfer and reuses the resulting threshold
+across sixteen capacities. Its declarations are synthetic. All 32 paired
+checksums matched. Median time for 65,536 queries fell from 256 to 6 ms.
+
+**New learners.** The [three-way comparison](../examples/learn-iterate/compare-time/README.md)
+uses the same nonlinear process with different timing evidence.
+
+* [`lapse`](../examples/learn-iterate/untimed/README.md) decides
+  forced positive reachability and recurrence on complete ordered
+  snapshots without a gap bound. It supplies one compatible schedule
+  and proves ambiguity at every positive exact horizon on an open
+  state space. Both schedules checked 12,150 ordered pairs over 243
+  logs. All 144 timing pairs matched. The median paired speedup for
+  the longest distinct prefix was 173.77×.
+* [`gap`](../examples/learn-iterate/jitter/README.md) searches
+  all total deterministic updates on one to eight states. It learns
+  durations or forecasts from independently uncertain delays with
+  an error budget. The benchmark recovered gaps 2 and 4 and both
+  tick-17 forecasts despite an incorrect report. All 108 timing
+  pairs matched. Early termination cut the wide-window scoring
+  bound from 6,462,500 to at most 293,750 transitions.
+* [`cadence`](../examples/learn-iterate/clockfit/README.md)
+  learns a finite transition table from complete single-step data.
+  It calibrates one or more observations sharing a delay, including
+  arbitrary positive elapsed times. All 144 timing pairs agreed.
+  For 255 product states the optimized implementation used 1,020
+  successor steps versus 65,790 for the reference.
+
+| Package | Library goals | Driver goals | Library / driver cases | Library lines | Driver lines |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| calls | 1,520 | 6,704 | 59 / 224 | 693/745 | 296/999 |
+| providers | same as calls | 1,598 | 59 / 60 | 693/745 | 48/118 |
+| untimed | 386 | 486 | 20 / 26 | 147/154 | 76/145 |
+| jitter | 548 | 608 | 17 / 20 | 234/236 | 27/117 |
+| clockfit | 553 | 631 | 15 / 17 | 165/175 | 43/126 |
+| compare-time | three dependencies | 1,505 | 52 / 58 | see above | 37/50 |
+
+Driver counts include dependencies. All goals replayed. All tests
+and examples agreed in the interpreter, checked native, ASan and
+TSan runs. Interpreter line coverage excludes file runs and timed
+workloads. Each locked rebuild reproduced the binary and Ofuda.
+Independent verification regenerated the evidence goals against the
+published sources without cache or search. These are unreviewed
+local S0 specifications with the trusted native backend. The host
+was contended, so the timings are descriptive.
+
+**First open families.** XNU needs authenticated external behavior
+and binding evidence covering every possible target, including
+out-of-interval exits and restoration, rejected bodies and continuations
+beyond the cutoff. Instruction projection, external effects, the
+counter and runtime stack availability remain premises. The learner
+proofs require full-state observations of a deterministic update.
+Hidden states, dependent but unequal delays and unknown starting
+labels on noisy reports remain outside these guarantees.
+
+**Reproduce.** Use the pinned 0.2 tools. Follow the
+[call driver commands](../examples/learn-stack-diagnostics/calls/README.md#reproduce)
+including the full file digest gate, the
+[portable provider checks](../examples/learn-stack-diagnostics/calls/providers/README.md#reproduce)
+and the [joint example commands](../examples/learn-iterate/compare-time/README.md#run-the-comparison).
+From the repository root run each timing suite as described in
+[untimed](../examples/learn-iterate/untimed/README.md#reproduction),
+[jitter](../examples/learn-iterate/jitter/README.md#reproduction) and
+[clockfit](../examples/learn-iterate/clockfit/README.md#verification-and-reproduction).
+
+### Strict stack admission and hidden state with missing elapsed times
+
+**Strict admission.** On the same pinned four-layer projection, the
+[route checker](../examples/learn-stack-diagnostics/calls/strict/README.md)
+verifies an individual path from each of 12 direct and 20 nested
+roots to an unresolved transfer. These transfers already need independent
+evidence before applying the layer cutoff. Three other direct and
+three other nested roots are closed. Each chosen path preserves its
+terminal identity and the exact amount held for that terminal. The
+strict API withholds a finite bound if the selected job is open or
+if any check fails.
+
+`seal::closed` covers arbitrary prefixes from a closed entry.
+`seal::lower` propagates one continuation cost across a checked route.
+`seal::balanced` and `seal::no_uniform_bound` give a finite, restoring
+continuation in the model that exceeds any proposed room. Consequently
+no finite uniform stack bound for the 32 follows from the existing
+projection alone. This does not establish that the concrete system
+can take those paths. Weakening the retained-byte equality to an
+inequality in a temporary package left one of 19 `seal::witness`
+obligations open.
+
+**Hidden feedback.** [Compare the three learners](../examples/learn-iterate/compare-hidden/README.md)
+on a single many-to-one sensor. With just ordered symbols, `veiled`
+proves a minimum state count and constructs compatible histories
+with arbitrary emissions at any positive tick. With a known sensor,
+`latent` considers every deterministic hidden update on 1–8 states
+and minimizes sensor errors along a single trajectory with independently
+uncertain gaps. It reconstructs witnesses for a forced next emission
+and two conflicting next states. With complete single-tick calibration,
+`latentgap` checks partial observations and covers every positive shared
+sampling interval by a finite-orbit argument. The comparison exercises
+the full noisy search in its release entry point and uses a shorter
+two-witness replay in checked builds.
+
+| Package | Library goals | Integrated goals | Library / integrated cases | Library lines | Driver lines |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| calls/strict | 1,883 | 7,121 | 71 / 236 | 147/164 | 296/1,102 |
+| hidden-order | 567 | 696 | 25 / 30 | 262/281 | 96/174 |
+| hidden-jitter | 1,041 | 1,103 | 28 / 30 | 194/195 | 18/128 |
+| hidden-clock | 598 | 656 | 13 / 14 | 190/198 | 38/108 |
+| compare-hidden | three learners | 2,233 | 66 / 72 | see above | 46/85 |
+
+All proof goals replayed. Integrated counts include dependencies.
+Line coverage is per local package in the interpreter. All examples
+and tests agreed in the interpreter, checked native, ASan and TSan.
+Locked rebuilds reproduced the executables and Ofuda. Independent
+source verification accepted every regenerated goal without cache
+or search. These are unreviewed stage S0 specifications with a trusted
+native backend.
+
+**Native measurements.** All 192 stack and 306 learning pairs matched
+under 512 KiB process stack limits. The 256-solve strict batch dropped
+from a median 58.5 ms to 21.5 ms by propagating in reverse link order.
+Sorting 512 readings with 511 labels reduced 256 fits from 519 to
+16.5 ms. Incremental replay with early exits reduced the wide-window
+noisy trial from 11,625 to 1,871 µs. Reusing powers of the transition
+table reduced 128 shared-clock solves over 64 states from 1,744.5 to
+5 ms. The host was contended. The order-only reference was sometimes
+faster on small alphabets.
+
+**First open families.** The concrete 32 sites still require provider
+bounds or checked path exclusions, plus evidence for restoration,
+reentry, asynchronous work and available stack. The portable
+certificates do not discharge those runtime premises. The independent
+gap solver still has exponential dependence on state count and needs
+a known sensor. The calibrated solver requires one common interval
+and observations covering every one-step update. With no extra
+evidence the order-only ambiguity theorem limits what can be inferred.
+
+**Reproduce.** Follow the [stack commands](../examples/learn-stack-diagnostics/calls/README.md#reproduce)
+and the [joint comparison](../examples/learn-iterate/compare-hidden/README.md#run-the-comparison).
+The [order](../examples/learn-iterate/hidden-order/README.md#reproduction),
+[independent-gap](../examples/learn-iterate/hidden-jitter/README.md#reproduce)
+and [shared-clock](../examples/learn-iterate/hidden-clock/README.md#verification-and-reproduction)
+benchmarks each include staging, proof, sanitizer, locked rebuild,
+verification and timing commands.
+
+### Closed downstream subtrees and learning unknown sensor maps
+
+**Stack coverage.** The [downstream checker](../examples/learn-stack-diagnostics/calls/downstream/README.md)
+substitutes an existing, independently closed report at an inventory
+entry only when the immediate body key matches, its incoming credit
+fits the current retained depth and the return convention permits it.
+Replacements always refer to the original certificates. `suffix::joined`
+composes arbitrary active prefixes before and inside the provider.
+`suffix::below` separates the suspended first caller from the
+downstream report. Matched transfers include the provider's entire
+subtree. The mutation using the owner's peak as caller credit left
+one of nine `suffix::payment` obligations open.
+
+The same four-layer offline projection discharged 324 transfer
+records, including 152 nonzero provider peaks. The remainder comprises
+3,727 transfers and ten opaque bodies. The six closed sites remain
+closed, and all 32 others retain unresolved alternatives. Of those,
+28 have a positive known downstream peak. Across all 32, an independent
+positive additional allowance `F` beyond the new frontier gives a
+downstream bound of `max(1296, 1280 + F)` bytes after the first
+transfer. Suspended source and upstream frames are separate. A
+zero-allowance closure request fails at each of the 32 sites.
+
+**Learning.** [Compare the three experiments](../examples/learn-iterate/compare-blind/README.md)
+on one log with unknown states, sensors and sampling times.
+`blind::learn` certifies minimum state count and minimum substitutions
+at that size with arbitrary positive gaps. `unsensed::agreement`
+quantifies over each indexed sensor assignment, hidden update,
+trajectory and delay schedule. `shutter` learns separate one-step
+transitions and intersects signed 64-bit emission intervals along every
+representative sampled trajectory. Its finite-orbit proof covers all
+positive common delays. In the comparison `main::forced` proves a
+value occurring more often than the error budget must occur in every
+feasible sensor map. `main::alphabet` restricts a two-state map to
+the two orders of the two required values. Weakening the frequency
+test to include equality left one of seven goals open.
+
+| Package | Library goals | Integrated goals | Library / integrated cases | Library lines | Driver lines |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| calls/downstream | 2,287 | 7,638 | 81 / 246 | 272/302 | 296/1,298 |
+| blind-order | 410 | 526 | 21 / 24 | 184/198 | 99/180 |
+| blind-jitter | 1,465 | 1,538 | 38 / 40 | 151/178 | 12/130 |
+| blind-clock | 986 | 1,049 | 21 / 22 | 279/295 | 35/98 |
+| compare-blind | three learners | 2,967 | 80 / 86 | see above | 51/106 |
+
+Goals include dependencies and all replayed. The interpreter, checked
+native, ASan and TSan runs agreed, including the stated example
+outcomes. Line coverage counts local source in the interpreter.
+The larger joint search and file projection ran separately in native
+releases. Independent verification regenerated and replayed all
+integrated proof objects against published sources without cache or
+search. These are unreviewed stage S0 specifications with a trusted
+native backend.
+
+**Measurements.** The first timing driver exceeded a 512 KiB process
+stack. After moving its reusable report, temporary frame and index
+arrays to the heap, four launches at 512 KiB reproduced the same
+aggregate file results. All 224 stack pairs matched. Across 32 pairs
+the median duration of 32 complete substitution passes was 411.5 ms
+by repeated scanning and 2 ms with the closed-job index. All 324
+learning pairs agreed. Preparing occurrence counts reduced 512 fits
+at 128 observations from 194 to 32 ms. The noisy wide-window joint
+trial fell from 15,250 to 1,144.5 µs. Reusing transition powers and
+sensor bands reduced eight 64-state solves from 1,193 to 4 ms. Host
+contention caused large timing variation.
+
+**First open families.** Independent provider bounds or proof of
+infeasibility for the remaining handoffs, plus restoration, runtime
+capacity, reentry and asynchronous effects, remain open. There is no
+unconditional XNU safety proof. The order-only proof establishes
+optimality on success. Completeness of the selector with adequate
+storage is tested. Independent-window enumeration remains exponential
+in state count and sensor alphabet size. Arbitrary state names are
+ambiguous under relabeling. Shared-clock inference still needs
+one-tick calibration. Its witnesses need not uniquely identify the clock.
+
+**Reproduce.** Run the [stack suite](../examples/learn-stack-diagnostics/calls/README.md#reproduce),
+[joint example](../examples/learn-iterate/compare-blind/README.md#run-the-comparison),
+[order benchmark](../examples/learn-iterate/blind-order/README.md#reproduction),
+[independent-gap benchmark](../examples/learn-iterate/blind-jitter/README.md#reproduce)
+and [shared-clock benchmark](../examples/learn-iterate/blind-clock/README.md#verification-and-reproduction)
+with the pinned tools from the repository root. Each recipe stages
+the packages separately and checks the frozen rebuild and Ofuda.
+
+### Exhausting closed providers and learning larger hidden machines
+
+**Stack coverage.** [Closure](../examples/learn-stack-diagnostics/calls/closure/README.md)
+uses the same local summaries, 950 jobs, 1,896 links and all 4,061
+inventory records. It discharges **22 more** of the previous 3,737,
+bringing the total to 346. Both search schedules agreed on every
+selection and label. There are 119 jobs with finite summaries. All
+32 previously open entry sites remain open.
+
+`saturate::step` preserves available space down an active chain.
+`saturate::maximal` rules out membership of a rejected job in any
+closed subset by induction on a strictly decreasing rejection rank.
+`saturate::unavailable` excludes an eligible target in any such subset
+for **each** remaining record, even under other provider choices or
+mutual dependencies. Changing the strict comparison to allow equal
+rank left the `earlier` goal open. The maximum rejection rank was 3.
+The **3,705 remaining transfers and ten opaque bodies** still require
+independent evidence. This is a maximality result for the given graph.
+The first open family is evidence about the missing bodies, actual
+callback bindings and permissible continuations, together with their
+connection to the live execution and stack capacity. The file mapping
+and projection remain trusted.
+
+**Hidden feedback.** [The combined example](../examples/learn-iterate/compare-wide/README.md)
+learns a 65-state orbit from 130 binary samples, recovers a masked zero
+and passes the resulting calibration to the irregular-gap learner.
+With a fixed tail it forces 1. With every gap uncertain it checks
+reconstructed witnesses for both 0 and 1. Each implementation uses
+runtime-sized scratch. There is no fixed bit width for a packed
+transition table.
+
+| Package | Library goals | Integrated goals | Cases, library / driver | Library lines | Driver lines |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| calls/closure | 2,768 | 8,184 | 89 / 254 | 247/271 | 296/1,423 |
+| wide-order | 313 | 386 | 15 / 17 | 79/84 | 58/134 |
+| wide-clock | 593 | 643 | 14 / 15 | 181/185 | 21/84 |
+| wide-jitter | 724 | 847 | 12 / 14 | 227/233 | 7/151 |
+| wide-search | 208 | 351 | 12 / 16 | 168/180 | 107/180 |
+| compare-wide | — | 1,776 | — / 47 | — | 94/123 |
+
+Integrated counts include dependencies. All goals replayed under
+`makoto-linear/4`. All 7,638 prior driver obligation IDs are present
+among the 8,184, with 546 new IDs. The changed package regenerated
+all goal digests. All cases agreed in the interpreter, checked native,
+ASan and TSan. Line counts are from the interpreter. Larger checks
+run in separate native releases. The locked rebuilds reproduced
+the executables and Ofuda. Independent verification regenerated the
+goals, accepted the evidence without proof search or cache and
+reproduced each executable. These are unreviewed stage S0 releases
+with a trusted backend.
+
+**Scope.** The exact solver proves a minimum among deterministic
+hidden systems under a shared positive clock. Interval forecasts
+cover canonical sampled orbits up to the supplied cap. With known
+transitions, independent gaps and a substitution budget, unknown
+emissions require transient states with increasing ranks. The joint
+uncalibrated search certifies every returned trajectory and sensor
+band. It does not prove global optimality or search completeness.
+A mutation admitting excessive delays left one of eleven
+`wander::consistent` goals open. The driver compared both schedules
+to direct enumeration of small machines on all 32 five-bit traces
+at fixed and variable gaps. The next proof task is completeness of
+the pruned joint search under its visit budget. Physical clock and
+unobserved transitions need separate identifiability assumptions.
+
+**Native measurements.** The four-solve closure batch fell from
+393 to 13.5 ms at the median and won 31 of 32 pairs. For 4,096
+exact readings, reverse Z reduced symbol comparisons from 4,194,304
+to 6,142 and found 2,049 hidden states. For 2,048 interval readings
+at cap 96, suffix reuse reduced intersections from 10,892,234 to
+196,608. The 129-state noisy calibrated workload had a median
+paired speedup of 6.36×. The 129-state uncalibrated search reduced
+attempted visits from 1,081,666 to 130. Timing varied on this shared
+macOS arm64 host. Workload sizes, exact assumptions and timings
+appear in the individual reports.
+
+**Reproduce.** Follow the [stack suite](../examples/learn-stack-diagnostics/calls/README.md#reproduce),
+[exact orbit](../examples/learn-iterate/wide-order/README.md#reproduction),
+[interval clock](../examples/learn-iterate/wide-clock/README.md#verification-and-reproduction),
+[calibrated gaps](../examples/learn-iterate/wide-jitter/README.md#reproduce),
+[joint search](../examples/learn-iterate/wide-search/README.md#reproduction)
+and [comparison](../examples/learn-iterate/compare-wide/README.md#checks-and-reproduction)
+recipes with the pinned Makoto 0.2 tools and isolated package copies.
+
+### Joint search completeness and residual stack contracts
+
+**Joint search.** The [certified learner](../examples/learn-iterate/wide-search/complete/README.md)
+uses the same `wander::explains` predicate for its own fit and any
+competing orbit, including the competitor's exact schedule and sensor
+map. `refute::complete` excludes an entire interval of model sizes
+by induction over the remaining certificate cells. It requires a
+child or a disjoint reading on the actual ancestor chain. A sibling
+obligation covers every further cycle entry and every needed delay.
+`window::truncate` maps each rival visit to the first `n` allowed
+ticks without changing the destination. `packing::safe` excludes
+smaller sizes than a disjoint packing. `packing::maximum` also proves
+the packing optimum. `refute::minimum` combines the proofs. On status
+1 all rivals exceed the cap. On status 2 none are smaller, and the
+returned fit satisfies the original predicate. No claim is made for
+invalid input, an internal validation failure or exhausted storage.
+
+The release checks both modes and three state caps on 2,187 interval
+logs against independent enumeration of successor tables, emission
+maps and gap assignments. Each of three launches checked all 13,122
+answers including replay. The packing control checked all 65,536
+four-row endpoint tuples. The window control checked 132,314 windows
+per launch. A disposable mutation suppressing a required alternative
+at `usize::MAX` left one of six `refute::has` goals open. The
+standalone joint example passed 1,451/1,451 goals. An open family is
+a proved a priori bound on required producer storage and progress to
+a definitive answer under that bound. The existing small-workspace
+`wander::learn` API still certifies positive witnesses alone.
+
+**Stack evidence.** The [requirement checker](../examples/learn-stack-diagnostics/calls/remaining/README.md)
+accounts for all 3,715 residual obligations without adding provider
+assumptions. It verifies that 2,682 records can be represented by
+602 destination requirements, preserving the smallest available
+credit and largest retained charge. It keeps 1,033 requirements
+separate. For each record, `terms::bound` proves how a provider
+bound valid for all uses would suffice. `terms::independent` shows
+that finite balanced abstract histories alone imply no uniform
+finite allowance. Weakening the incoming credit check left one
+of 26 `terms::one` goals open. All 8,184 prior driver IDs remain
+present, with 225 new IDs and regenerated goal digests.
+The first open family is still actual provider evidence, bindings
+and runtime capacity. **No additional XNU record was discharged.**
+The 1,635 requirements count possible shared contracts. The proof
+does not establish those contracts or their minimal number.
+
+| Package | Library goals | Integrated goals | Cases, library / driver | Library lines | Driver lines |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| calls/remaining | 2,938 | 8,409 | 95 / 260 | 108/116 | 296/1,535 |
+| wide-search/complete | 1,449 | 1,606 | 36 / 39 | 209/245 | 155/251 |
+| wide-search/packing | 659 | 723 | 22 / 23 | 160/174 | 29/86 |
+| wide-search/window | 389 | 499 | 19 / 23 | 35/35 | 52/112 |
+| wide-jitter | 987 | 1,127 | 15 / 17 | 320/326 | 7/193 |
+| compare-wide | — | 2,039 | — / 50 | — | 94/123 |
+
+All goals replayed on `makoto-linear/4`. Counts include dependencies.
+Each case agreed across the interpreter, checked native execution,
+ASan and TSan. Line counts describe interpreter coverage. Larger
+datasets and timing loops run in the separate release processes.
+Locked builds reproduced binary and Ofuda bytes. Independent
+verification regenerated the evidence goals, accepted replay without
+cache or search and reproduced the binaries. These are unreviewed
+local builds with the stage S0 backend trusted.
+
+**Performance.** Maximum packing reduced the rejected-cell count
+from 1,360 to zero on the disjoint rejection, 572 to zero on the
+long-gap fit and 792 to 780 on the two-band fit. Across 108 pairs,
+median paired speedups were 69.93×, 6.51× and 1.28×. The last workload
+did not show a consistent benefit across launches. On calibrated
+transitions, sharing one propagation per source and skipping full
+cycles beat the previous fast implementation in 211 of 216 pairs.
+The 97-state noisy forward transition bound fell from 1,608,939
+to 16,587. The 32-pass requirement batch took 443.5 ms by scan
+and 1 ms indexed at the median across 32 pairs. The shared host
+had large scheduling fluctuations. The operation counts are more
+repeatable than wall-clock ratios.
+
+**Reproduce.** Use the pinned tools and isolated copies from the
+[stack](../examples/learn-stack-diagnostics/calls/README.md#reproduce),
+[joint](../examples/learn-iterate/wide-search/complete/bench/README.md#reproduce),
+[packing](../examples/learn-iterate/wide-search/packing/README.md#verification-and-reproduction),
+[window](../examples/learn-iterate/wide-search/window/README.md#reproduction),
+[calibrated](../examples/learn-iterate/wide-jitter/README.md#reproduce)
+and [combined](../examples/learn-iterate/compare-wide/README.md#checks-and-reproduction)
+recipes. Native timed runs used a 512 KiB process stack limit.
+
+### Interpreter checks for tree folds
 
 The interpreter now borrows projected children, checks nested input
 shapes iteratively and resumes eligible direct child calls from saved
@@ -9978,8 +13039,19 @@ The direct mixed scalar audit now starts with the ordered binder declarations an
 | `python3 -B audit/NativeProof/mixed_receipt.py` on an ARM64 Mac | Ordinary compilation accepts the affine, guarded and product assertions and rejects their false edits. Independent replay connects the 263-, 263- and 270-byte release witnesses to the original assertions for every admitted assignment. |
 | `python3 -B audit/NativeProof/branch_execution.py` | For the guarded fixture, derive the range and branch premises from its compiled Core. Check both arms, operand order and asserted constant against the released certificate and the reference interpreter. |
 | `python3 -B audit/NativeProof/loop_execution.py` | Check the five released countdown obligations, every reachable scalar loop state and its exit assertion for every `u32` input. The guard and assertion mutations fail compilation. |
+| `python3 -B audit/NativeProof/loop_goals.py --mutations` | Check the initialization analysis and reject three changes to the mask. Five changes in the order, polarity or direction of the obligations must fail the Lean proof. |
+| `python3 -B audit/NativeProof/loop_cut.py --mutations` | Check the 41 loop cut rules and the reviewed Rust source, including the rules-1 restrictions on recursive folds. Test ten changes to the Rust source and each of the 41 Lean flags. |
+| `python3 -B audit/NativeProof/runtime_rvalues.py`, `runtime_frames.py` and `runtime_entry.py` in the same directory | Check borrowed reads, moves, detaching writes, projections, ordinary call depth and the initial fold stack. The three scripts reject 6, 10 and 13 source changes respectively. |
+| `python3 -B audit/NativeProof/runtime_refinement.py --mutations` | Check the interpreter's initial state and the host verdict. Reject interior mutability in Core, including in the local-slot trace. |
 | `python3 -B audit/NativeProof/bounds_receipt.py` | Relate a released remainder bound to the original integer assertion. Check its canonical evidence and the concrete counterexample to `(x as int) % 7 < 6` at `x = -1`. |
 | `lake env python3 -B audit/NativeProof/pruned_receipt.py` | Compiles the production abstraction, cut replay and witness search. Compares both sets of declarations, claim and hypotheses, exact branch rows for cuts `[1]` and `[2,3]`, and refusal of altered source, weights and cuts. |
+
+Run the execution audits from `formal/lean` after building their dependencies.
+Both accept `--kamotsu`, `--makotoc` and `--harness` to select release drivers
+and a Kamotsu library test executable built from the same sources. For an
+isolated Lean build, pass `--lean-bin` and `--lean-path`. The audit uses that
+Lean installation for the generated theorem and its independent replay.
+The native build and verifier run with Lean absent from their search path.
 
 With Lean, Lake and Elan absent, the installed compiler checked `main::compare#s1.assert.1` in an unlocked, profile-free package. Its assertion was `ordered ==> 2*(x as int) - 2*(y as int) + 1 >= 0`, with `ordered = x >= y`. The release carried one witness and an empty assumption ledger. Verification and a locked rebuild in a second directory reproduced the executable, evidence, certificate and lock. Substituting `- 1` for `+ 1` reopened the assertion at `x = y = 7`.
 

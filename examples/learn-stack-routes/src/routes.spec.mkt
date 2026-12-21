@@ -1,0 +1,164 @@
+use paths::Link;
+use paths::Site;
+use guard::Evidence;
+use frames::Op;
+
+pub fn inspect(k: &[u8], boot: &[u8], slot: usize, mode: usize, cap: usize) -> [usize; 5]
+    ensures k.len() != 17105392 || cap == usize::MAX ==> result[0] == 0
+    ensures result[0] <= 2048
+    ensures result[0] > 0 ==> result[1] == cap && result[4] > 0;
+example inspect([], [], 0, 0, 0) admits [0usize; 5];
+example inspect([], [], 1, 1, 1) forbids [1usize; 5];
+
+pub fn fits(cap: usize, live: usize, room: usize) -> bool
+    ensures result == (cap as int + live as int <= room as int);
+example fits(896, 128, 1024) admits true;
+example fits(896, 128, 1023) forbids true;
+example fits(usize::MAX, 1, usize::MAX) forbids true;
+
+// Independent acceptance condition on a normalized certificate. The
+// producer may suggest any allowances. Each edge is replayed.
+pub fn certify(p: &[Op], b: &[usize], cap: usize) -> bool
+    ensures result ==> p.len() == b.len() && p.len() > 0 && p[0].depth == 0 && b[0] <= cap
+    ensures result ==> forall |j in 0..p.len()| flow::local(p, b, j as int)
+    ensures result ==> forall |j in 0..p.len()| flow::jump(p, b, j as int)
+    ensures result ==> forall |j in 0..p.len()| flow::fits(p, j as int);
+example certify([], [], 0) forbids true;
+example certify(
+    [
+        Op { kind: 7, arg: 1, depth: 0 },
+        Op { kind: 4, arg: 32, depth: 0 },
+        Op { kind: 3, arg: 5, depth: 32 },
+        Op { kind: 5, arg: 32, depth: 32 },
+        Op { kind: 6, arg: 0, depth: 0 },
+        Op { kind: 6, arg: 0, depth: 0 },
+    ],
+    [32, 32, 32, 32, 32, 0],
+    32,
+) admits true;
+example certify(
+    [
+        Op { kind: 4, arg: 32, depth: 0 },
+        Op { kind: 3, arg: 0, depth: 32 },
+        Op { kind: 5, arg: 32, depth: 32 },
+        Op { kind: 6, arg: 0, depth: 0 },
+    ],
+    [32, 32, 32, 32],
+    32,
+) forbids true;
+example certify(
+    [
+        Op { kind: 4, arg: 32, depth: 0 },
+        Op { kind: 5, arg: 32, depth: 32 },
+        Op { kind: 6, arg: 0, depth: 0 },
+    ],
+    [32, 32, 32],
+    31,
+) forbids true;
+example certify(
+    [
+        Op { kind: 4, arg: 32, depth: 0 },
+        Op { kind: 0, arg: 33, depth: 32 },
+        Op { kind: 5, arg: 32, depth: 32 },
+        Op { kind: 6, arg: 0, depth: 0 },
+    ],
+    [32, 32, 32, 32],
+    32,
+) forbids true;
+
+pub fn unguarded(k: &[u8], boot: &[u8], slot: usize, mode: usize, cap: usize) -> bool
+    ensures result ==> k.len() == 17105392 && mode != 0;
+example unguarded([], [], 75, 1, 64) admits false;
+example unguarded([], [], 75, 0, 64) forbids true;
+
+pub spec fn allowed(slot: int, m: int) -> bool {
+    (slot == 75 && (m == 1 || m == 2))
+        || (slot == 89 && (m == 3 || m == 4))
+        || (slot == 179 && (m == 5 || m == 6))
+        || (slot == 372 && m == 7)
+        || (slot == 312 && m == 8)
+        || ((slot == 515 || slot == 544) && (m == 9 || m == 10 || m == 11))
+        || (slot == 516 && (m == 12 || m == 13))
+        || ((slot == 24 || slot == 25 || slot == 43 || slot == 47) && m == 14)
+}
+pub fn audit(
+    k: &[u8],
+    boot: &[u8],
+    slot: usize,
+    e: Evidence,
+    cap: usize,
+    live: usize,
+    room: usize,
+    p: &mut [Op],
+    b: &mut [usize],
+) -> usize
+    ensures result <= 14
+    ensures result > 0 ==> allowed(slot as int, result as int)
+    ensures result > 0
+        ==> match e {
+            Evidence::Advice(n, op) => (result == 1 && n == 0) || (result == 2 && op > 11),
+            Evidence::Descriptor(n, a, b, c) => n < 4294967295
+                && ((result == 3 && (n != 0 || !a)) || (result == 4 && (b || !c))),
+            Evidence::Trace(x, op, a, b, c) => (result == 5 && (!x || op == 7))
+                || (result == 6 && (!a || !b) && !c),
+            Evidence::Thread(t, out) => result == 7 && t != 0 && out != 0,
+            Evidence::Prepost(f, s, a, h, r) => result == 8
+                && guard::valid(s)
+                && (f as int / 16) % 4 == 1
+                && guard::page_reject(a as int, h as int, r as int),
+            Evidence::Wait(op, a, h, r) => (result == 9
+                && op <= 255
+                && (a == 0
+                    || a as int % 4 != 0
+                    || (op != 1 && op != 2 && op != 3 && op != 5 && op != 6)))
+                || (result == 10
+                    && (op == 3 || op == 6)
+                    && guard::page_reject(a as int, h as int, r as int)),
+            Evidence::Mismatch(a, x, y, w) => result == 11
+                && x as int != y as int
+                && guard::valid_copy(a as int, w),
+            Evidence::Wake(op, a, h, r) => (result == 12 && a == 0)
+                || (result == 13
+                    && (op == 3 || op == 6)
+                    && guard::page_reject(a as int, h as int, r as int)),
+            Evidence::Owner(s) => result == 14 && guard::valid(s),
+        }
+    ensures result > 0 ==> cap as int + live as int <= room as int
+    ensures result > 0 ==> p.len() == b.len() && p.len() > 0 && p[0].depth == 0 && b[0] == cap
+    ensures result > 0 ==> forall |j in 0..p.len()| flow::local(p, b, j as int)
+    ensures result > 0 ==> forall |j in 0..p.len()| flow::jump(p, b, j as int)
+    ensures result > 0 ==> forall |j in 0..p.len()| flow::fits(p, j as int);
+example audit([], [], 75, Evidence::Advice(0, 1), 64, 0, 64, [] => [], [] => []) admits 0;
+example audit([], [], 75, Evidence::Advice(0, 1), 64, 1, 64, [] => [], [] => []) forbids 1;
+
+// No branch reduction. A nonempty report with pending sites proves a
+// conditional bound. Set closed to reject every such report.
+pub fn explore(
+    k: &[u8],
+    boot: &[u8],
+    slot: usize,
+    cap: usize,
+    closed: bool,
+    p: &mut [Op],
+    b: &mut [usize],
+    g: &mut [Link],
+    t: &mut [Site],
+) -> [usize; 5]
+    ensures result[0] > 0
+        ==> p.len() == b.len()
+            && p.len() == g.len()
+            && p.len() > 0
+            && p[0].depth == 0
+            && b[0] == cap
+            && result[1] == cap
+            && result[3] <= t.len()
+    ensures result[0] > 0 ==> forall |i in 0..p.len()| flow::local(p, b, i as int)
+    ensures result[0] > 0 ==> forall |i in 0..p.len()| flow::jump(p, b, i as int)
+    ensures result[0] > 0 ==> forall |i in 0..p.len()| flow::fits(p, i as int)
+    ensures result[0] > 0
+        ==> forall |i in 0..p.len()| paths::indexed(p, b, g, t, result[3] as int, i as int)
+    ensures result[0] > 0 && closed ==> result[3] == 0
+    ensures result[0] > 0 ==> forall |j in 0..result[3]| paths::refers(g, t, j as int)
+    ensures k.len() != 17105392 ==> result[0] == 0;
+example explore([], [], 372, 32, false, [] => [], [] => [], [] => [], [] => []) admits [0usize; 5];
+example explore([], [], 372, 32, true, [] => [], [] => [], [] => [], [] => []) forbids [1usize; 5];

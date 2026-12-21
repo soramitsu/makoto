@@ -1,0 +1,162 @@
+use power::Loop;
+use power::Rule;
+use short::Model;
+
+const PAIRS: u32 = 16;
+const CALLS: u32 = 4194304;
+const ITERATE: u8 = 0;
+const SHORT: u8 = 1;
+const LONG: u8 = 2;
+const MIXED: u8 = 3;
+const BUILD: u8 = 4;
+
+// Check every u16 count against the cube or the separate sums of i, i², i³.
+fn expected(count: u16, quartic: bool) -> i128 {
+    let n = count as i128;
+    if !quartic { return n * n * n; }
+    let prod = n * (n - 1);
+    (-3 * prod * prod + 2 * prod * (2 * n - 1) + 24 * prod - 96 * n - 84) / 12
+}
+
+fn validate(t: Loop, p: Rule, m: &Model, quartic: bool) -> bool
+    requires short::ready(m)
+{
+    if !power::proves(t, p) { return false; }
+    let mut i = 0u32;
+    while i <= 65535
+        invariant i <= 65536
+        decreases 65536 - i
+    {
+        let n = i as u16;
+        let truth = expected(n, quartic);
+        let hot = short::predict(&m, n);
+        if hot != truth || power::direct(p, n) != truth { return false; }
+        if i == 0 || i == 7 || i == 8 || i == 65535 {
+            if power::iterate(t, p, n) != truth { return false; }
+        }
+        i = i + 1;
+    }
+    true
+}
+
+// Change the initial state on every call to keep construction in the timed
+// region. Both sides receive the same translated polynomial and short query.
+fn cold(p: Rule, state: u32, n: u16, candidate: bool) -> i128 {
+    let q = Rule { quartic: p.quartic, cubic: p.cubic, square: p.square, linear: p.linear,
+                   constant: 12 * ((state as% i16) as i32) };
+    if !candidate { return power::direct(q, n); }
+    let fresh = short::prepare(q);
+    short::predict(&fresh, n)
+}
+
+fn batch(t: Loop, p: Rule, m: &Model, mode: u8, seed: u32, candidate: bool, digest: &mut u64) -> i64
+    uses time
+    requires short::ready(m)
+{
+    if !power::proves(t, p) { return -1; }
+    let mut state = seed;
+    let mut sum = 0u64;
+    let mut i = 0u32;
+    let start = os_steady_ms();
+    while i < CALLS
+        invariant i <= CALLS
+        decreases CALLS - i
+    {
+        state = state *% 1664525u32 +% 1013904223u32;
+        let word = state / 65536u32;
+        // Use the high bits for the query. Mixed alternates hits and misses.
+        let n = if mode == LONG || (mode == MIXED && i % 2 == 1) {
+            8u16 + ((word % 65528u32) as u16)
+        } else {
+            (word % 8u32) as u16
+        };
+        let y = if mode == BUILD {
+            cold(p, state, n, candidate)
+        } else if candidate {
+            short::predict(&m, n)
+        } else if mode == ITERATE {
+            power::iterate(t, p, n)
+        } else {
+            power::direct(p, n)
+        };
+        sum = sum *% 31u64 +% (y as% u64);
+        i = i + 1;
+    }
+    let end = os_steady_ms();
+    digest = sum;
+    if start < 0 || end <= start { return -1; }
+    end - start
+}
+
+fn describe(mode: u8)
+    uses io
+{
+    if mode == ITERATE { print_str("short iterate predict "); }
+    else if mode == SHORT { print_str("short direct predict "); }
+    else if mode == LONG { print_str("long direct predict "); }
+    else if mode == MIXED { print_str("mixed direct predict "); }
+    else { print_str("cold direct prepare_predict "); }
+}
+
+fn measure(t: Loop, p: Rule, m: &Model, mode: u8, quartic: bool) -> bool
+    uses io, time
+    requires short::ready(m)
+{
+    let mut i = 0u32;
+    while i < PAIRS
+        invariant i <= PAIRS
+        decreases PAIRS - i
+    {
+        let seed = i *% 1013904223u32 +% 7u32;
+        let first = i % 2 == 1;
+        let mut sa = 0u64;
+        let mut sb = 0u64;
+        let a = batch(t, p, &m, mode, seed, first, &mut sa);
+        let b = batch(t, p, &m, mode, seed, !first, &mut sb);
+        if a <= 1 || b <= 1 || sa != sb { return false; }
+        if quartic { print_str("quartic "); } else { print_str("cubic "); }
+        describe(mode);
+        print_uint(CALLS as u64);
+        print_str(" ");
+        print_uint(i as u64);
+        if first { print_str(" candidate "); } else { print_str(" baseline "); }
+        print_int(if first { b } else { a });
+        print_str(" ");
+        print_int(if first { a } else { b });
+        print_str(" ");
+        print_uint(sa);
+        println();
+        i = i + 1;
+    }
+    true
+}
+
+fn workload(t: Loop, values: &[i128], quartic: bool) -> bool
+    uses io, time
+{
+    let p = match power::discover(t, &values) {
+        Some(v) => v,
+        None => { return false; },
+    };
+    let m = short::prepare(p);
+    if !validate(t, p, &m, quartic) { return false; }
+    if !measure(t, p, &m, ITERATE, quartic) { return false; }
+    if !measure(t, p, &m, SHORT, quartic) { return false; }
+    if !measure(t, p, &m, LONG, quartic) { return false; }
+    if !measure(t, p, &m, MIXED, quartic) { return false; }
+    measure(t, p, &m, BUILD, quartic)
+}
+
+fn main() -> u8
+    uses io, time
+{
+    let cube = Loop { cubic: 0, square: 3, linear: 3, bias: 1, base: 0 };
+    let a = [0i128, 1, 8, 27, 64];
+    let fourth = Loop { cubic: -1, square: 1, linear: 4, bias: -8, base: -7 };
+    let b = [-7i128, -15, -19, -23, -37];
+    print_str("model workload baseline candidate calls pair first baseline_ms candidate_ms checksum");
+    println();
+    if !workload(cube, &a, false) { return 1; }
+    if !workload(fourth, &b, true) { return 2; }
+    0
+}

@@ -1,0 +1,120 @@
+/// Begin at base. At each step add ((cubic*i + square)*i + linear)*i + bias.
+#[derive(Copy)]
+pub struct Loop {
+    pub cubic: i16,
+    pub square: i16,
+    pub linear: i16,
+    pub bias: i16,
+    pub base: i16,
+}
+
+/// Ordinary power coefficients for twelve times the state after i steps.
+#[derive(Copy)]
+pub struct Rule {
+    pub quartic: i32,
+    pub cubic: i32,
+    pub square: i32,
+    pub linear: i32,
+    pub constant: i32,
+}
+
+/// Compare initialization and the four coefficients of the forward difference.
+/// No fitted trace or sample count is used in this decision.
+pub fn proves(t: Loop, p: Rule) -> bool
+    ensures result == (p.quartic == 3 * t.cubic
+        && p.cubic == 4 * t.square - 6 * t.cubic
+        && p.square == 3 * t.cubic - 6 * t.square + 6 * t.linear
+        && p.linear == 2 * t.square - 6 * t.linear + 12 * t.bias
+        && p.constant == 12 * t.base);
+
+/// Execute the loop with a checked polynomial witness. The recurrence reads
+/// only t. The witness p is used in the invariant and the induction proof.
+pub fn iterate(t: Loop, p: Rule, count: u16) -> i128
+    requires p.quartic == 3 * t.cubic
+    requires p.cubic == 4 * t.square - 6 * t.cubic
+    requires p.square == 3 * t.cubic - 6 * t.square + 6 * t.linear
+    requires p.linear == 2 * t.square - 6 * t.linear + 12 * t.bias
+    requires p.constant == 12 * t.base
+    ensures 12 * result == (((p.quartic * count + p.cubic) * count + p.square) * count + p.linear) * count + p.constant;
+
+pub spec fn trunc12(v: int) -> int {
+    if v >= 0 { v / 12 } else { -(-v / 12) }
+}
+
+/// Four Horner multiplications and a signed division. For a rule accepted by
+/// proves or discover, equivalent certifies that division has zero remainder.
+pub fn direct(p: Rule, count: u16) -> i128
+    ensures result == trunc12((((p.quartic * count + p.cubic) * count + p.square) * count + p.linear) * count + p.constant);
+
+/// Validate the witness first, then compare both evaluations at any count.
+/// Rejected witnesses have no equivalence claim.
+pub fn equivalent(t: Loop, p: Rule, count: u16) -> bool
+    ensures result == (p.quartic == 3 * t.cubic
+        && p.cubic == 4 * t.square - 6 * t.cubic
+        && p.square == 3 * t.cubic - 6 * t.square + 6 * t.linear
+        && p.linear == 2 * t.square - 6 * t.linear + 12 * t.bias
+        && p.constant == 12 * t.base);
+
+/// Input values are successive states starting at count zero. A valid trace
+/// contains at least five points and at most one point per u16 count.
+pub fn discover(t: Loop, values: &[i128]) -> Option<Rule>
+    ensures values.len() < 5 || values.len() > 65536 ==> result == None
+    ensures match result {
+        Some(p) => p.quartic == 3 * t.cubic
+            && p.cubic == 4 * t.square - 6 * t.cubic
+            && p.square == 3 * t.cubic - 6 * t.square + 6 * t.linear
+            && p.linear == 2 * t.square - 6 * t.linear + 12 * t.bias
+            && p.constant == 12 * t.base,
+        None => true,
+    }
+    ensures match result {
+        Some(p) => forall |i in 0..values.len()|
+            12 * values[i] == (((p.quartic * i + p.cubic) * i + p.square) * i + p.linear) * i + p.constant,
+        None => true,
+    };
+
+example proves(Loop { cubic: -1, square: 1, linear: 4, bias: -8, base: -7 },
+               Rule { quartic: -3, cubic: 10, square: 15, linear: -118, constant: -84 }) admits true;
+example proves(Loop { cubic: -1, square: 1, linear: 4, bias: -8, base: -7 },
+               Rule { quartic: -3, cubic: 10, square: 15, linear: -119, constant: -84 }) forbids true;
+
+example iterate(Loop { cubic: -1, square: 1, linear: 4, bias: -8, base: -7 },
+                Rule { quartic: -3, cubic: 10, square: 15, linear: -118, constant: -84 }, 0) admits -7;
+example iterate(Loop { cubic: -1, square: 1, linear: 4, bias: -8, base: -7 },
+                Rule { quartic: -3, cubic: 10, square: 15, linear: -118, constant: -84 }, 6) admits -165;
+example iterate(Loop { cubic: 0, square: 3, linear: 3, bias: 1, base: 0 },
+                Rule { quartic: 0, cubic: 12, square: 0, linear: 0, constant: 0 }, 7) forbids 342;
+
+example direct(Rule { quartic: -3, cubic: 10, square: 15, linear: -118, constant: -84 }, 6) admits -165;
+example direct(Rule { quartic: 0, cubic: 12, square: 0, linear: 0, constant: 0 }, 7) admits 343;
+example direct(Rule { quartic: 12, cubic: 0, square: 0, linear: 0, constant: 0 }, 7) forbids 2400;
+
+example equivalent(Loop { cubic: -1, square: 1, linear: 4, bias: -8, base: -7 },
+                   Rule { quartic: -3, cubic: 10, square: 15, linear: -118, constant: -84 }, 257) admits true;
+example equivalent(Loop { cubic: -1, square: 1, linear: 4, bias: -8, base: -7 },
+                   Rule { quartic: -3, cubic: 10, square: 15, linear: -118, constant: -83 }, 0) forbids true;
+
+example discover(Loop { cubic: 0, square: 3, linear: 3, bias: 1, base: 0 }, [0, 1, 8, 27, 64])
+    admits Some(Rule { quartic: 0, cubic: 12, square: 0, linear: 0, constant: 0 });
+example discover(Loop { cubic: 4, square: 6, linear: 4, bias: 1, base: 0 }, [0, 1, 16, 81, 256, 625, 1296])
+    admits Some(Rule { quartic: 12, cubic: 0, square: 0, linear: 0, constant: 0 });
+example discover(Loop { cubic: -1, square: 1, linear: 4, bias: -8, base: -7 }, [-7, -15, -19, -23, -37])
+    admits Some(Rule { quartic: -3, cubic: 10, square: 15, linear: -118, constant: -84 });
+example discover(Loop { cubic: 0, square: 0, linear: 0, bias: 0, base: 7 }, [7, 7, 7, 7, 7])
+    admits Some(Rule { quartic: 0, cubic: 0, square: 0, linear: 0, constant: 84 });
+
+// Failure cases include insufficient rank, a nonintegral leading coefficient,
+// a bad sixth state and an internally consistent trace from a different loop.
+example discover(Loop { cubic: 0, square: 3, linear: 3, bias: 1, base: 0 }, []) admits None;
+example discover(Loop { cubic: 0, square: 3, linear: 3, bias: 1, base: 0 }, [0, 1, 8, 27]) admits None;
+example discover(Loop { cubic: 0, square: 3, linear: 3, bias: 1, base: 0 }, [0, 1, 8, 27, 65]) admits None;
+example discover(Loop { cubic: 0, square: 3, linear: 3, bias: 1, base: 0 }, [0, 1, 8, 27, 64, 124]) admits None;
+example discover(Loop { cubic: 1, square: 3, linear: 3, bias: 1, base: 0 }, [0, 1, 8, 27, 64]) admits None;
+example discover(Loop { cubic: 0, square: 3, linear: 3, bias: 1, base: 0 }, [0, 1, 8, 27, 64])
+    forbids Some(Rule { quartic: 0, cubic: 11, square: 0, linear: 0, constant: 0 });
+example discover(Loop { cubic: 0, square: 3, linear: 3, bias: 1, base: 0 },
+                 [0, 1, 8, 27, 64, 170141183460469231731687303715884105727]) admits None;
+example discover(Loop { cubic: 0, square: 3, linear: 3, bias: 1, base: 0 },
+                 [-170141183460469231731687303715884105728, 1, 8, 27, 64]) admits None;
+example discover(Loop { cubic: 0, square: 3, linear: 3, bias: 1, base: 0 },
+                 [2147483647, -2147483647, 2147483647, -2147483647, 2147483647]) admits None;

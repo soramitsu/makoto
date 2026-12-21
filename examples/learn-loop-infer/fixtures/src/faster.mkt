@@ -1,0 +1,176 @@
+// A 32-byte scan totals at most 32 * 255 * 3. Clip only at each store,
+// so the next prefix does not depend on the comparison.
+fn step(x: &[u8], out: &mut [u16], i: usize, total: u32) -> u32
+    requires i < x.len() && x.len() == out.len() && x.len() <= 32
+    requires total <= i * 765
+    requires sums::prefix(x@.subrange(0, i)) == (if total > 173 { 173 } else { total as int })
+    requires forall |k in 0..i| out[k] == sums::prefix(x@.subrange(0, k + 1))
+    ensures result <= (i + 1) * 765
+    ensures sums::prefix(x@.subrange(0, i + 1)) == (if result > 173 { 173 } else { result as int })
+    ensures forall |k in 0..i + 1| out[k] == sums::prefix(x@.subrange(0, k + 1))
+{
+    proof {
+        let prev = sums::prefix(x@.subrange(0, i));
+        let raised = prev + x[i] * 3;
+        assert sums::prefix(x@.subrange(0, i + 1)) == (if raised > 173 { 173 } else { raised });
+    }
+    let next = total + (x[i] as u32) * 3;
+    let value = if next > 173 { 173u16 } else { next as u16 };
+    proof { assert value == sums::prefix(x@.subrange(0, i + 1)); }
+    out[i] = value;
+    next
+}
+
+fn short(x: &[u8], out: &mut [u16])
+    requires x.len() == out.len() && x.len() <= 32
+    ensures forall |k in 0..out.len()| out[k] == sums::prefix(x@.subrange(0, k + 1))
+{
+    let mut total = 0u32;
+    let mut i = 0usize;
+    // A constant trip count lets the native backend unroll the first block.
+    if x.len() >= 16 {
+        while i < 16
+            invariant i <= 16 && 16 <= x.len() && x.len() == out.len()
+            invariant total <= i * 765
+            invariant sums::prefix(x@.subrange(0, i)) == (if total > 173 { 173 } else { total as int })
+            invariant forall |k in 0..i| out[k] == sums::prefix(x@.subrange(0, k + 1))
+            decreases 16 - i
+        {
+            total = step(&x, &mut out, i, total);
+            i = i + 1;
+        }
+    }
+    while i < x.len()
+        invariant i <= x.len() && x.len() == out.len()
+        invariant total <= i * 765
+        invariant sums::prefix(x@.subrange(0, i)) == (if total > 173 { 173 } else { total as int })
+        invariant forall |k in 0..i| out[k] == sums::prefix(x@.subrange(0, k + 1))
+        decreases x.len() - i
+    {
+        let first = step(&x, &mut out, i, total);
+        if i + 1 == x.len() { return; }
+        total = step(&x, &mut out, i + 1, first);
+        i = i + 2;
+    }
+}
+
+// Re-read the adjacent pixel to remove the loop-carried value.
+pub fn direct(x: &[u8], out: &mut [u16]) {
+    if x.len() != out.len() || x.len() == 0 { return; }
+    out[0] = (x[0] as u16) + 7;
+    let mut i: usize = 1;
+    while i < x.len()
+        invariant 1 <= i <= x.len() && x.len() == out.len()
+        invariant out[0] == x[0] + 7
+        invariant forall |k in 1..i| out[k] == x[k] + x[k - 1] + 14
+        decreases x.len() - i
+    {
+        out[i] = (x[i] as u16) + (x[i - 1] as u16) + 14;
+        i = i + 1;
+    }
+}
+
+// For long scans, stop reading samples as soon as the prefix reaches 173.
+pub fn saturated(x: &[u8], out: &mut [u16]) {
+    if x.len() != out.len() { return; }
+    if x.len() <= 32 {
+        short(&x, &mut out);
+        return;
+    }
+    let mut carry = 0u16;
+    let mut i: usize = 0;
+    while i < x.len() && carry < 173
+        invariant i <= x.len() && x.len() == out.len()
+        invariant carry <= 173
+        invariant carry == sums::prefix(x@.subrange(0, i))
+        invariant forall |k in 0..i| out[k] == sums::prefix(x@.subrange(0, k + 1))
+        decreases x.len() - i
+    {
+        let next = carry + (x[i] as u16) * 3;
+        carry = if next > 173 { 173u16 } else { next };
+        proof { assert carry == sums::prefix(x@.subrange(0, i + 1)); }
+        out[i] = carry;
+        i = i + 1;
+    }
+    if i == x.len() { return; }
+    while i < x.len()
+        invariant i <= x.len() && x.len() == out.len()
+        invariant sums::prefix(x@.subrange(0, i)) == 173
+        invariant forall |k in 0..i| out[k] == sums::prefix(x@.subrange(0, k + 1))
+        decreases x.len() - i
+    {
+        proof {
+            assert sums::prefix(x@.subrange(0, i + 1))
+                == (if 173 + x[i] * 3 > 173 { 173 } else { 173 + x[i] * 3 });
+            assert sums::prefix(x@.subrange(0, i + 1)) == 173;
+        }
+        out[i] = 173;
+        i = i + 1;
+    }
+}
+
+pub fn equivalent_window(x: &[u8], a: &mut [u16], b: &mut [u16]) {
+    if x.len() != a.len() {
+        window::run(&x, &mut a);
+        direct(&x, &mut b);
+        return;
+    }
+    window::run(&x, &mut a);
+    direct(&x, &mut b);
+    proof {
+        assert a.len() > 0 ==> a[0] == b[0];
+        assert forall |k in 1..a.len()| a[k] == b[k];
+    }
+}
+
+pub fn equivalent_sums(x: &[u8], a: &mut [u16], b: &mut [u16]) {
+    if x.len() != a.len() {
+        sums::run(&x, &mut a);
+        saturated(&x, &mut b);
+        return;
+    }
+    sums::run(&x, &mut a);
+    saturated(&x, &mut b);
+    proof {
+        assert forall |k in 0..a.len()| a[k] == b[k];
+    }
+}
+
+// Direct forms of the relations inferred from the feedback loops.
+// Multiplication by the final counter removes the entire recurrence.
+pub fn forecast(scale: u32, steps: u32) -> i64 {
+    3i64 * (steps as i64) + 5i64 * (scale as i64) + 7
+}
+
+pub fn descend(reading: u32, samples: u32) -> i64 {
+    -11i64 * (samples as i64) - 2i64 * (reading as i64) - 9
+}
+
+pub fn equivalent_scalar(x: u32, n: u32) -> bool {
+    let rise = feedback::forecast(x, n);
+    let fall = offset::descend(x, n);
+    rise == forecast(x, n) && fall == descend(x, n)
+}
+
+// Exercise both sides of the dispatch and the largest short accumulator.
+#[test]
+fn clipped_boundaries() {
+    let x = [255u8; 33];
+    let mut a = [0u16; 33];
+    let mut b = [65535u16; 33];
+    equivalent_sums(&x[0..32], &mut a[0..32], &mut b[0..32]);
+    assert a[31] == b[31];
+    equivalent_sums(&x, &mut a, &mut b);
+    assert a[32] == b[32];
+}
+
+#[test]
+fn final_saturation() {
+    let mut x = [0u8; 33];
+    x[0] = 57;
+    x[32] = 1;
+    let mut a = [0u16; 33];
+    let mut b = [65535u16; 33];
+    equivalent_sums(&x, &mut a, &mut b);
+    assert a[31] == b[31] && a[32] == b[32];
+}

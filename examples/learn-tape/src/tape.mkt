@@ -1,0 +1,490 @@
+fn key(q: usize, k: usize, v: u8, rows: usize) -> usize
+    ensures result <= rows
+    ensures result < rows ==> result == (q as int) * (k as int) + (v as int)
+{
+    let i = (q as u128) * (k as u128) + (v as u128);
+    if i >= (rows as u128) {
+        return rows;
+    }
+    i as usize
+}
+
+fn destination(pos: usize, n: usize, direction: u8) -> usize
+    requires pos < n && direction <= 2
+    ensures result < n ==> result == advance(pos as int, direction as int)
+    ensures result >= n ==> (direction == 1 && pos == 0) || (direction == 2 && pos + 1 == n)
+{
+    if direction == 1 {
+        if pos == 0 {
+            return n;
+        }
+        return pos - 1;
+    }
+    if direction == 2 {
+        return pos + 1;
+    }
+    pos
+}
+
+fn write(work: &mut [u8], pos: usize, v: u8)
+    requires pos < work.len()
+    ensures work[pos] == v
+    ensures forall |j in 0..work.len()| j != pos ==> work[j] == old(work)[j]
+{
+    work[pos] = v;
+}
+
+fn emit(out: &mut [u8], n: usize, v: u8)
+    ensures n < out.len() ==> out[n] == v
+    ensures forall |j in 0..out.len()| j < n ==> out[j] == old(out)[j]
+{
+    if n < out.len() {
+        out[n] = v;
+    }
+}
+
+pub fn run(
+    m: &[Rule],
+    k: usize,
+    start: usize,
+    origin: usize,
+    work: &mut [u8],
+    limit: usize,
+    out: &mut [u8],
+) -> Report {
+    let mut z = Cursor { control: start, pos: origin, last: 0, steps: 0 };
+    proof {
+        initial(m, k as int, work, start as int, origin as int, z);
+    }
+    if !shaped(m.len(), k) || origin >= work.len() {
+        return Report { cursor: z, code: 4 };
+    }
+    while z.steps < limit
+        invariant z.steps <= limit && z.pos < work.len()
+        invariant tracks(
+            history(m, k as int, old(work), start as int, origin as int, z.steps as int),
+            start as int,
+            origin as int,
+            z,
+        )
+        invariant inside(
+            history(m, k as int, old(work), start as int, origin as int, z.steps as int),
+            origin as int,
+            work.len(),
+        )
+        invariant forall |j in 0..work.len()|
+            live(
+                old(work),
+                origin as int,
+                history(m, k as int, old(work), start as int, origin as int, z.steps as int),
+                work,
+                j,
+            )
+        invariant forall |j in 0..z.steps|
+            published(m, k as int, old(work), start as int, origin as int, out, j)
+        decreases limit - z.steps
+    {
+        if z.control == usize::MAX {
+            return Report { cursor: z, code: 1 };
+        }
+        let v = work[z.pos];
+        let i = key(z.control, k, v, m.len());
+        if i >= m.len() || (v as usize) >= k {
+            return Report { cursor: z, code: 4 };
+        }
+        let r = m[i];
+        if !legal_rule(r, k, m.len()) {
+            return Report { cursor: z, code: 4 };
+        }
+        let dest = destination(z.pos, work.len(), r.direction);
+        if dest >= work.len() {
+            let code = if r.direction == 1 { 2u8 } else { 3u8 };
+            return Report { cursor: z, code: code };
+        }
+        let next = Cursor { control: r.next, pos: dest, last: r.emit, steps: z.steps + 1 };
+        ghost let prev = work@;
+        ghost let prior = out@;
+        write(&mut work, z.pos, r.write);
+        emit(&mut out, z.steps, r.emit);
+        proof {
+            transition(
+                m,
+                k as int,
+                old(work),
+                start as int,
+                origin as int,
+                z,
+                r,
+                i as int,
+                prev,
+                work,
+                next,
+            );
+            emitted(
+                m,
+                k as int,
+                old(work),
+                start as int,
+                origin as int,
+                prior,
+                out,
+                z.steps as int,
+                r.emit as int,
+            );
+        }
+        z = next;
+    }
+    Report { cursor: z, code: if z.control == usize::MAX { 1u8 } else { 0u8 } }
+}
+
+fn shaped(rows: usize, k: usize) -> bool
+    ensures result == shape(rows as int, k as int)
+{
+    k > 0 && k <= 256 && rows > 0 && rows % k == 0
+}
+
+fn legal_rule(r: Rule, k: usize, rows: usize) -> bool
+    ensures result == allowed(r, k as int, rows as int)
+{
+    k > 0
+        && (r.write as usize) < k
+        && r.direction <= 2
+        && (r.next == usize::MAX || r.next < rows / k)
+}
+
+fn equal(a: Rule, b: Rule) -> bool
+    ensures result == same(a, b)
+{
+    a.next == b.next && a.write == b.write && a.direction == b.direction && a.emit == b.emit
+}
+
+pub fn verifies(t: &[Rule], m: &[Rule], k: usize) -> bool {
+    if !shaped(m.len(), k) || t.len() != m.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < m.len()
+        invariant i <= m.len() && t.len() == m.len()
+        invariant forall |j in 0..i| aligned(t, m, j)
+        invariant forall |j in 0..i| legal(m, j, k as int)
+        invariant forall |j in 0..i| legal(t, j, k as int)
+        decreases m.len() - i
+    {
+        if !legal_rule(t[i], k, t.len()) || !equal(t[i], m[i]) {
+            return false;
+        }
+        proof {
+            assert aligned(t, m, i as int);
+            assert legal(m, i as int, k as int);
+            assert legal(t, i as int, k as int);
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn collect(log: &[Sample], k: usize, m: &mut [Rule], w: &mut [usize]) -> bool
+    requires m.len() == w.len()
+{
+    if log.len() < m.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < log.len()
+        invariant i <= log.len() && m.len() == w.len()
+        decreases log.len() - i
+    {
+        let s = log[i];
+        let j = key(s.state, k, s.read, m.len());
+        if (s.read as usize) >= k || j >= m.len() {
+            return false;
+        }
+        w[j] = i;
+        m[j] = s.rule;
+        i = i + 1;
+    }
+    true
+}
+
+// Recheck source keys, so arbitrary prior scratch contents cannot
+// substitute for a missing observation.
+fn coverage(log: &[Sample], k: usize, m: &[Rule], w: &[usize]) -> bool
+    requires m.len() == w.len()
+    ensures result ==> forall |j in 0..m.len()| legal(m, j, k as int)
+    ensures result ==> forall |j in 0..m.len()| supported(log, k as int, m, w, j)
+{
+    let mut j = 0usize;
+    while j < m.len()
+        invariant j <= m.len()
+        invariant forall |i in 0..j| legal(m, i, k as int)
+        invariant forall |i in 0..j| supported(log, k as int, m, w, i)
+        decreases m.len() - j
+    {
+        if w[j] >= log.len() || !legal_rule(m[j], k, m.len()) {
+            return false;
+        }
+        let s = log[w[j]];
+        let index = key(s.state, k, s.read, m.len());
+        if index != j || (s.read as usize) >= k || !equal(s.rule, m[j]) {
+            return false;
+        }
+        proof {
+            assert legal(m, j as int, k as int);
+            assert supported(log, k as int, m, w, j as int);
+        }
+        j = j + 1;
+    }
+    true
+}
+
+fn replay(log: &[Sample], k: usize, m: &[Rule]) -> bool
+    ensures result ==> forall |i in 0..log.len()| observed(log, k as int, m, i)
+{
+    let mut i = 0usize;
+    while i < log.len()
+        invariant i <= log.len()
+        invariant forall |j in 0..i| observed(log, k as int, m, j)
+        decreases log.len() - i
+    {
+        let s = log[i];
+        let j = key(s.state, k, s.read, m.len());
+        if (s.read as usize) >= k || j >= m.len() || !equal(s.rule, m[j]) {
+            return false;
+        }
+        proof {
+            assert observed(log, k as int, m, i as int);
+        }
+        i = i + 1;
+    }
+    true
+}
+
+pub fn learn(log: &[Sample], k: usize, m: &mut [Rule], w: &mut [usize]) -> bool {
+    if !shaped(m.len(), k) || m.len() != w.len() {
+        return false;
+    }
+    let ok = collect(&log, k, &mut m, &mut w);
+    ok && coverage(&log, k, &m, &w) && replay(&log, k, &m)
+}
+
+pub fn certified(
+    t: &[Rule],
+    m: &[Rule],
+    k: usize,
+    start: usize,
+    origin: usize,
+    work: &mut [u8],
+    limit: usize,
+    out: &mut [u8],
+) -> Report {
+    if !verifies(&t, &m, k) {
+        return Report {
+            cursor: Cursor { control: start, pos: origin, last: 0, steps: 0 },
+            code: 5,
+        };
+    }
+    let r = run(&m, k, start, origin, &mut work, limit, &mut out);
+    proof {
+        let n = r.cursor.steps as int;
+        exact(t, m, k as int, old(work), start as int, origin as int, n);
+        transfer(t, m, k as int, old(work), start as int, origin as int, out, n);
+        if r.code == 2 || r.code == 3 {
+            exhaustion(
+                m,
+                k as int,
+                old(work),
+                start as int,
+                origin as int,
+                r.cursor,
+                work,
+                r.code as int,
+            );
+            exact(t, m, k as int, old(work), start as int, origin as int, n + 1);
+        }
+    }
+    r
+}
+
+// Carry and return states repeatedly increment little-endian bits to
+// the right of a marker. In the mathematical model fresh bits are zero.
+fn binary_counter() -> bool {
+    let a = Rule { next: 1, write: 1, direction: 1, emit: 10 };
+    let b = Rule { next: 0, write: 0, direction: 2, emit: 11 };
+    let c = Rule { next: 0, write: 2, direction: 2, emit: 12 };
+    let d = Rule { next: 1, write: 0, direction: 1, emit: 20 };
+    let e = Rule { next: 1, write: 1, direction: 1, emit: 21 };
+    let f = Rule { next: 0, write: 2, direction: 2, emit: 22 };
+    let log = [
+        Sample { state: 1, read: 2, rule: f },
+        Sample { state: 0, read: 0, rule: a },
+        Sample { state: 0, read: 1, rule: b },
+        Sample { state: 1, read: 0, rule: d },
+        Sample { state: 1, read: 1, rule: e },
+        Sample { state: 0, read: 2, rule: c },
+        Sample { state: 1, read: 2, rule: f },
+    ];
+    let teacher = [a, b, c, d, e, f];
+    let mut m = [a; 6];
+    let mut witness = [usize::MAX; 6];
+    let learned = learn(&log, 3, &mut m, &mut witness);
+    if !learned {
+        return false;
+    }
+    let mut work = [2u8, 0, 0, 0, 0];
+    let mut out = [0u8; 5];
+    let result_counter = certified(&teacher, &m, 3, 0, 1, &mut work, 14, &mut out);
+    // 0 -> 1 takes two actions, 1 -> 2 four, 2 -> 3 two and 3 -> 4 six.
+    result_counter.code == 0
+        && result_counter.cursor.steps == 14
+        && result_counter.cursor.control == 0
+        && result_counter.cursor.pos == 1
+        && result_counter.cursor.last == 22
+        && witness[5] == 6
+        && work[0] == 2
+        && work[1] == 0
+        && work[2] == 0
+        && work[3] == 1
+        && work[4] == 0
+        && out[0] == 10
+        && out[1] == 22
+        && out[2] == 11
+        && out[3] == 10
+        && out[4] == 20
+}
+example binary_counter() admits true;
+
+fn edges() -> bool {
+    let m = [
+        Rule { next: 0, write: 1, direction: 2, emit: 9 },
+        Rule { next: 0, write: 0, direction: 1, emit: 8 },
+    ];
+    let mut work = [0u8, 1];
+    let mut out = [77u8; 3];
+    let left = certified(&m, &m, 2, 0, 0, &mut work, 3, &mut out);
+    if left.code != 2
+        || left.cursor.pos != 0
+        || left.cursor.steps != 2
+        || left.cursor.last != 8
+        || work[0] != 1
+        || work[1] != 0
+        || out[0] != 9
+        || out[1] != 8
+        || out[2] != 77 {
+        return false;
+    }
+    let right = certified(&m, &m, 2, 0, 1, &mut work, 3, &mut out);
+    if right.code != 3
+        || right.cursor.pos != 1
+        || right.cursor.steps != 0
+        || work[1] != 0
+        || out[0] != 9 {
+        return false;
+    }
+    let mut grown = [0u8, 1, 0];
+    let retry = run(&m, 2, left.cursor.control, 1, &mut grown, 1, &mut out);
+    retry.code == 0 && retry.cursor.pos == 0 && grown[1] == 0 && out[0] == 8
+}
+example edges() admits true;
+
+fn stopping() -> bool {
+    let m = [Rule { next: usize::MAX, write: 0, direction: 0, emit: 255 }];
+    let mut work = [0u8; 1];
+    let mut out = [1u8; 2];
+    let stopped = certified(&m, &m, 1, 0, 0, &mut work, usize::MAX, &mut out);
+    if stopped.code != 1
+        || stopped.cursor.control != usize::MAX
+        || stopped.cursor.steps != 1
+        || out[0] != 255
+        || out[1] != 1 {
+        return false;
+    }
+    let exact_limit = run(&m, 1, 0, 0, &mut work, 1, &mut out);
+    let initially_halted = run(&m, 1, usize::MAX, 0, &mut work, 1, &mut out);
+    let zero = run(&m, 1, 0, 0, &mut work, 0, &mut out);
+    exact_limit.code == 1
+        && initially_halted.code == 1
+        && initially_halted.cursor.steps == 0
+        && zero.code == 0
+        && zero.cursor.steps == 0
+        && zero.cursor.last == 0
+}
+example stopping() admits true;
+
+fn invalid_runs() -> bool {
+    let m = [Rule { next: 0, write: 0, direction: 0, emit: 4 }];
+    let bad = [Rule { next: 1, write: 0, direction: 0, emit: 4 }];
+    let mut work = [0u8, 1];
+    let mut out = [77u8];
+    let a = run(&m, 1, 0, 2, &mut work, 1, &mut out);
+    let b = run(&m, 1, 0, 1, &mut work, 1, &mut out);
+    let c = run(&m, 1, 1, 0, &mut work, 1, &mut out);
+    let d = run(&bad, 1, 0, 0, &mut work, 1, &mut out);
+    let e = run(&m, 257, 0, 0, &mut work, 1, &mut out);
+    let f = run(&m, 0, 0, 0, &mut work, 1, &mut out);
+    let g = run(&m, 2, 0, 0, &mut work, 1, &mut out);
+    a.code == 4
+        && b.code == 4
+        && c.code == 4
+        && d.code == 4
+        && e.code == 4
+        && f.code == 4
+        && g.code == 4
+        && work[0] == 0
+        && work[1] == 1
+        && out[0] == 77
+}
+example invalid_runs() admits true;
+
+fn missing() -> bool {
+    let a = Rule { next: 0, write: 0, direction: 0, emit: 1 };
+    let mut m = [a; 2];
+    let mut witness = [0usize; 2];
+    let s = Sample { state: 0, read: 0, rule: a };
+    let duplicate = [s, s];
+    let incomplete = [s];
+    let bad_state = [s, Sample { state: usize::MAX, read: 0, rule: a }];
+    let bad_symbol = [s, Sample { state: 0, read: 2, rule: a }];
+    let absent = learn(&duplicate, 2, &mut m, &mut witness);
+    let short = learn(&incomplete, 2, &mut m, &mut witness);
+    let q = learn(&bad_state, 2, &mut m, &mut witness);
+    let v = learn(&bad_symbol, 2, &mut m, &mut witness);
+    let mut short_witness = [0usize];
+    let shape_error = learn(&duplicate, 2, &mut m, &mut short_witness);
+    !absent && !short && !q && !v && !shape_error
+}
+example missing() admits true;
+
+fn corrupted() -> bool {
+    let a = Rule { next: 0, write: 0, direction: 0, emit: 1 };
+    let b = Rule { next: 1, write: 0, direction: 0, emit: 2 };
+    let error = Rule { next: 1, write: 0, direction: 0, emit: 3 };
+    let bad_destination = Rule { next: 2, write: 0, direction: 0, emit: 4 };
+    let log = [
+        Sample { state: 0, read: 0, rule: a },
+        Sample { state: 1, read: 0, rule: bad_destination },
+    ];
+    let mut witness = [0usize; 2];
+    let mut m = [a; 2];
+    let ok = learn(&log, 1, &mut m, &mut witness);
+    if ok {
+        return false;
+    }
+    let t = [a, b];
+    m[1] = error;
+    let mut work = [0u8];
+    let mut out = [77u8];
+    // The mismatch lies on an unreachable row.
+    let r = certified(&t, &m, 1, 0, 0, &mut work, 1, &mut out);
+    r.code == 5 && r.cursor.steps == 0 && out[0] == 77
+}
+example corrupted() admits true;
+
+fn bytes() -> bool {
+    let a = Rule { next: 0, write: 255, direction: 0, emit: 42 };
+    let m = [a; 256];
+    let mut work = [0u8];
+    let mut out = [0u8];
+    let r = run(&m, 256, 0, 0, &mut work, 2, &mut out);
+    r.code == 0 && r.cursor.steps == 2 && r.cursor.last == 42 && out[0] == 42 && work[0] == 255
+}
+example bytes() admits true;

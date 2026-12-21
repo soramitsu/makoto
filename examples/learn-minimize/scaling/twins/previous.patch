@@ -1,0 +1,163 @@
+--- a/minimize/block.rs
++++ b/minimize/block.rs
+@@ -57,14 +57,12 @@
+     }
+ }
+ 
+-// Reuse initial permutations when searches alternate between dimensions.
+-// Six slots for up to 1024 axes and one for up to 2048 use at most 16 KiB
+-// of packed indices per thread. No spans, costs or observations are cached.
++// Keep one permutation per thread for repeated searches at a common
++// dimension. Cache at most 16 KiB of indices on 64-bit machines. No
++// input spans, costs or observations survive a search.
+ fn first_order(axes: &mut [usize], rng: &mut u64) -> bool {
+     thread_local! {
+-        static ORDERS: std::cell::RefCell<[Vec<u16>; 7]> = const {
+-            std::cell::RefCell::new([const { Vec::new() }; 7])
+-        };
++        static ORDER: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+     }
+     const LIMIT: usize = 2048;
+     static DRAWS: [u64; LIMIT] = {
+@@ -78,19 +76,11 @@
+         draws
+     };
+     axes.len() <= LIMIT
+-        && ORDERS
++        && ORDER
+             .try_with(|slot| {
+-                let mut orders = slot.borrow_mut();
+-                let index = if axes.len() <= LIMIT / 2 {
+-                    axes.len() % 6
+-                } else {
+-                    6
+-                };
+-                let saved = &mut orders[index];
++                let mut saved = slot.borrow_mut();
+                 if saved.len() == axes.len() {
+-                    for (axis, &j) in axes.iter_mut().zip(saved.iter()) {
+-                        *axis = usize::from(j);
+-                    }
++                    axes.copy_from_slice(&saved);
+                 } else {
+                     // The draws repeat on a cache miss, even as the moduli vary.
+                     for (i, &draw) in (1..axes.len()).rev().zip(&DRAWS) {
+@@ -98,7 +88,7 @@
+                     }
+                     saved.clear();
+                     saved.reserve_exact(axes.len());
+-                    saved.extend(axes.iter().map(|&j| j as u16));
++                    saved.extend_from_slice(axes);
+                 }
+                 *rng = rng.wrapping_add(super::STRIDE.wrapping_mul(axes.len() as u64 - 1));
+             })
+@@ -733,11 +723,6 @@
+         stride: 0.12,
+         period: Self::PROBES,
+     };
+-    const LONG_CYCLE: Directions = Directions::Balanced {
+-        radius: 0.035,
+-        stride: 0.14,
+-        period: Self::WINDOW,
+-    };
+     const EXTENDED: usize = Self::WINDOW + BLOCK;
+     const RECHECK: usize = Self::WINDOW * 2;
+     const EARLY_CHECK: usize = Self::WINDOW + Self::WINDOW / 2;
+@@ -1020,9 +1005,7 @@
+         // Spans are fixed for the duration of the fit. Fixed axes have
+         // zero spans, so the uniform path also implies all axes move.
+         if self.batch == 0 {
+-            // Compare all words in parallel without a branch for every axis.
+-            self.uniform_word = first <= u64::MAX as u128
+-                && spans.iter().fold(0, |bits, &span| bits | (span ^ first)) == 0;
++            self.uniform_word = first <= u64::MAX as u128 && spans.iter().all(|&s| s == first);
+         }
+         let common_step = (magnitude(first) * radius).round() as u128;
+         let columns = self.columns.as_mut_slice();
+@@ -1242,7 +1225,11 @@
+         // restart near the measured winner with a longer sign cycle.
+         if wins == 0 && log[self.start..].iter().all(|p| p.value > midpoint) {
+             self.center = Center::Measured(best);
+-            return Some(Self::LONG_CYCLE);
++            return Some(Directions::Balanced {
++                radius: 0.035,
++                stride: 0.14,
++                period: Self::WINDOW,
++            });
+         }
+         // Require a second probe to corroborate a lone record, and
+         // leave denser batches to the ordinary fit review.
+@@ -1259,49 +1246,6 @@
+             stride: 0.125,
+             period: 2 * Self::PROBES,
+         })
+-    }
+-
+-    // A recent local winner may still be useful when probes are poor
+-    // but their fitted centers keep improving. Wait for three measured
+-    // centers. A provisional first fit needs the full fourth batch.
+-    #[inline(never)]
+-    fn regroup_rising_fits(&mut self, log: &[Observation], best: usize) -> Option<Directions> {
+-        let n = Self::PROBES;
+-        if self.blend_after.is_some() || log.len() != self.start + self.batch * (n + 1) {
+-            return None;
+-        }
+-        let midpoint = log[0].value;
+-        let first = &log[self.start..self.start + n];
+-        let wins = |rows: &[Observation]| rows.iter().filter(|p| p.value < midpoint).count();
+-        let count = wins(first);
+-        let provisional = self.batch == Self::PREVIEW_BATCH + 1;
+-        if count > 1 || provisional != (count != 0) {
+-            return None;
+-        }
+-        let second = self.start + 2 * n + usize::from(!provisional);
+-        let third = second + n + 1;
+-        let u = log[second].value;
+-        let v = log[third].value;
+-        let probes = &log[second - n..second];
+-        if u >= midpoint
+-            || v >= u
+-            || wins(probes) != count
+-            || (provisional && log.last()?.value >= v)
+-            || log[third - n..third].iter().any(|p| p.value <= v)
+-        {
+-            return None;
+-        }
+-        let (earlier, recent) = log[..self.start].split_at(self.start - BLOCK);
+-        let prior = recent.iter().map(|p| p.value).min()?;
+-        // A tie leaves the earlier incumbent in place. Both batches
+-        // must lose to the local winner and the second fitted center.
+-        if earlier.iter().any(|p| p.value <= prior)
+-            || first.iter().chain(probes).any(|p| p.value <= prior.max(u))
+-        {
+-            return None;
+-        }
+-        self.center = Center::Measured(best);
+-        Some(Self::LONG_CYCLE)
+     }
+ 
+     // When the fourth batch preview holds the record, the full fit
+@@ -1902,11 +1846,9 @@
+             if matches!(self.directions, Directions::Random) {
+                 let switch = match self.batch {
+                     2 if self.blend_after.is_none() => self.regroup_pair(log, best),
+-                    Self::PREVIEW_BATCH => self.regroup_rising_fits(log, best),
+                     n if n == Self::PREVIEW_BATCH + 1 => self
+                         .regroup_sparse(log, best)
+-                        .or_else(|| self.regroup_winning_preview(log, best))
+-                        .or_else(|| self.regroup_rising_fits(log, best)),
++                        .or_else(|| self.regroup_winning_preview(log, best)),
+                     _ => None,
+                 };
+                 if let Some(directions) = switch {
+@@ -2298,9 +2240,7 @@
+ #[test]
+ fn first_shuffle_matches_direct_draws_and_preserves_stream() {
+     // Warm the same size, change dimension, and cross the cache boundary.
+-    for n in [
+-        BLOCK, 323, 324, 323, 329, 323, 1024, 1025, 2048, 2049, 1025, 1024,
+-    ] {
++    for n in [BLOCK, 323, 2048, 2049] {
+         for (fixed, advanced) in [
+             (false, false),
+             (false, false),

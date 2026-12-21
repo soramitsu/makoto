@@ -1,0 +1,104 @@
+use chain::Hop;
+use span::Limit;
+use frontier::Port;
+
+// Closed routes have port = via = MAX and zero kept bytes. Otherwise port is an index in the
+// checked inventory. via is a link to the next body on the route,
+// or MAX when this body itself owns the obligation.
+#[derive(Copy)]
+pub struct Route {
+    pub port: usize,
+    pub via: usize,
+    pub kept: usize,
+}
+
+pub spec fn attached(local: Seq<Limit>, p: Port) -> bool {
+    frontier::valid(p)
+        && p.owner < local.len()
+        && local[p.owner].held < usize::MAX
+        && p.depth <= local[p.owner].held
+        && p.depth <= local[p.owner].peak
+}
+
+pub spec fn explains(e: Seq<Hop>, p: Seq<Port>, r: Seq<Limit>, w: Seq<Route>, i: int) -> bool
+    requires 0 <= i && i < w.len() && w.len() == r.len()
+{
+    let j = w[i].via as int;
+    let k = w[i].port as int;
+    (r[i].held == usize::MAX && k == usize::MAX && j == usize::MAX && w[i].kept == 0)
+        || (r[i].held < usize::MAX
+            && 0 <= k
+            && k < p.len()
+            && k < usize::MAX
+            && ((j == usize::MAX && p[k].owner == i && w[i].kept == p[k].depth)
+                || (0 <= j
+                    && j < e.len()
+                    && j < usize::MAX
+                    && e[j].src == i
+                    && i < e[j].dst
+                    && e[j].dst < w.len()
+                    && w[e[j].dst].port == k
+                    && w[i].kept == e[j].keep as int + w[e[j].dst].kept)))
+}
+
+pub fn check(local: &[Limit], e: &[Hop], p: &[Port], r: &[Limit], w: &[Route]) -> bool
+    ensures result ==> r.len() == local.len() && r.len() == w.len() && r.len() > 0
+    ensures result ==> forall |i in 0..r.len()| chain::includes(r[i], 0, local[i])
+    ensures result ==> forall |i in 0..e.len()| chain::weighted(r, e[i])
+    ensures result ==> forall |i in 0..p.len()| attached(local, p[i])
+    ensures result ==> forall |i in 0..r.len()| explains(e, p, r, w, i as int);
+example check([], [], [], [], []) admits false;
+example check([], [], [], [], []) forbids true;
+
+// preferred[i] names a local transfer slot to prioritize as evidence.
+// It can change which route is returned, never the validity criterion.
+pub fn solve(
+    local: &[Limit],
+    e: &[Hop],
+    p: &[Port],
+    r: &[Limit],
+    preferred: &[usize],
+    w: &mut [Route],
+    fast: bool,
+) -> bool
+    ensures w.len() == old(w).len()
+    ensures result ==> r.len() == local.len() && r.len() == w.len() && r.len() > 0
+    ensures result ==> forall |i in 0..r.len()| chain::includes(r[i], 0, local[i])
+    ensures result ==> forall |i in 0..e.len()| chain::weighted(r, e[i])
+    ensures result ==> forall |i in 0..p.len()| attached(local, p[i])
+    ensures result ==> forall |i in 0..r.len()| explains(e, p, r, w, i as int);
+example solve([], [], [], [], [], [] => [], true) admits false;
+example solve([], [], [], [], [], [] => [], false) forbids true;
+// An abstract, finite stack history with any number of balanced
+// reservations. No conclusion about which real paths are feasible.
+pub spec fn extra_depth(n: int, t: int) -> int {
+    if t <= n { 16 * t } else { 16 * (2 * n - t) }
+}
+pub spec fn encloses(u: Seq<int>, h: Hop) -> bool {
+    h.src < u.len() && h.dst < u.len() && u[h.src] >= h.keep as int + u[h.dst]
+}
+// Only a closed, checked result may become an unqualified local bound.
+pub fn admit(local: &[Limit], e: &[Hop], p: &[Port], r: &[Limit], w: &[Route], i: usize) -> usize
+    ensures result < usize::MAX ==> r.len() == local.len() && r.len() == w.len() && i < r.len()
+    ensures result < usize::MAX
+        ==> r[i].held == usize::MAX && w[i].port == usize::MAX && result == r[i].peak
+    ensures result < usize::MAX ==> forall |j in 0..r.len()| chain::includes(r[j], 0, local[j])
+    ensures result < usize::MAX ==> forall |j in 0..e.len()| chain::weighted(r, e[j])
+    ensures result < usize::MAX ==> forall |j in 0..p.len()| attached(local, p[j]);
+example admit([], [], [], [], [], 0) admits 18446744073709551615;
+example admit(
+    [Limit { peak: 64, held: usize::MAX }],
+    [],
+    [],
+    [Limit { peak: 64, held: usize::MAX }],
+    [Route { port: usize::MAX, via: usize::MAX, kept: 0 }],
+    0,
+) admits 64;
+example admit(
+    [Limit { peak: 0, held: 0 }],
+    [],
+    [Port { owner: 0, slot: 0, depth: 0, kind: 7 }],
+    [Limit { peak: 0, held: 0 }],
+    [Route { port: 0, via: usize::MAX, kept: 0 }],
+    0,
+) forbids 0;

@@ -1,0 +1,379 @@
+#[derive(Copy)]
+pub struct Tick {
+    pub source: usize,
+    pub target: usize,
+}
+#[derive(Copy)]
+pub struct State {
+    pub next: usize,
+    pub row: usize,
+}
+#[derive(Copy)]
+pub struct Reading {
+    pub lo: i64,
+    pub hi: i64,
+}
+#[derive(Copy)]
+pub struct Choice {
+    pub gap: usize,
+    pub next: i64,
+    pub alternate: usize,
+    pub different: i64,
+}
+pub spec fn valid(m: Seq<State>) -> bool {
+    0 < m.len() && m.len() < usize::MAX && (forall |j in 0..m.len()| m[j].next < m.len())
+}
+spec fn step(m: Seq<State>, x: int) -> int {
+    if x < 0 || x >= m.len() { -1 } else { m[x].next as int }
+}
+pub spec fn run(m: Seq<State>, x: int, t: int) -> int
+    decreases t
+{
+    if t <= 0 { x } else { step(m, run(m, x, t - 1)) }
+}
+/// The sensor at each state can be any signed i64.
+#[derive(Copy)]
+pub struct Band {
+    pub tag: usize,
+    pub lo: i64,
+    pub hi: i64,
+}
+spec fn greater(a: int, b: int) -> int {
+    if a > b { a } else { b }
+}
+spec fn lesser(a: int, b: int) -> int {
+    if a < b { a } else { b }
+}
+pub spec fn lower(m: Seq<State>, r: Seq<Reading>, x: int, d: int, j: int, n: int) -> int
+    decreases n
+{
+    if n <= 0 {
+        -9223372036854775808
+    } else if n > r.len() {
+        0
+    } else {
+        let old_lo = lower(m, r, x, d, j, n - 1);
+        if run(m, x, (n - 1) * d) == j { greater(old_lo, r[n - 1].lo as int) } else { old_lo }
+    }
+}
+pub spec fn upper(m: Seq<State>, r: Seq<Reading>, x: int, d: int, j: int, n: int) -> int
+    decreases n
+{
+    if n <= 0 {
+        9223372036854775807
+    } else if n > r.len() {
+        0
+    } else {
+        let old_hi = upper(m, r, x, d, j, n - 1);
+        if run(m, x, (n - 1) * d) == j { lesser(old_hi, r[n - 1].hi as int) } else { old_hi }
+    }
+}
+pub spec fn fits(m: Seq<State>, r: Seq<Reading>, x: int, d: int, n: int) -> bool
+    decreases n
+{
+    if n <= 0 {
+        true
+    } else if n > r.len() {
+        false
+    } else {
+        let j = run(m, x, (n - 1) * d);
+        fits(m, r, x, d, n - 1) && lower(m, r, x, d, j, n) <= upper(m, r, x, d, j, n)
+    }
+}
+pub spec fn low(m: Seq<State>, r: Seq<Reading>, x: int, d: int) -> int {
+    lower(m, r, x, d, run(m, x, r.len() * d), r.len())
+}
+pub spec fn high(m: Seq<State>, r: Seq<Reading>, x: int, d: int) -> int {
+    upper(m, r, x, d, run(m, x, r.len() * d), r.len())
+}
+spec fn permits(c: Choice, y: int) -> bool {
+    c.gap > 0 && (c.alternate > 0 || c.next == y)
+}
+pub spec fn includes(m: Seq<State>, r: Seq<Reading>, x: int, d: int, c: Choice) -> bool {
+    fits(m, r, x, d, r.len()) ==> permits(c, low(m, r, x, d)) && permits(c, high(m, r, x, d))
+}
+spec fn covered(m: Seq<State>, r: Seq<Reading>, x: int, n: int, c: Choice) -> bool
+    decreases n
+{
+    if n <= 0 { true } else { covered(m, r, x, n - 1, c) && includes(m, r, x, n, c) }
+}
+pub spec fn witness(m: Seq<State>, r: Seq<Reading>, x: int, d: int, y: int) -> bool {
+    d > 0 && fits(m, r, x, d, r.len()) && low(m, r, x, d) <= y && y <= high(m, r, x, d)
+}
+pub spec fn solved(m: Seq<State>, r: Seq<Reading>, x: int, n: int, c: Choice) -> bool {
+    c.gap <= n
+        && c.alternate <= n
+        && covered(m, r, x, n, c)
+        && (c.gap > 0 ==> witness(m, r, x, c.gap as int, c.next as int))
+        && (c.alternate > 0
+            ==> c.gap > 0
+                && c.next != c.different
+                && witness(m, r, x, c.alternate as int, c.different as int))
+}
+
+// Count visits before a state-label cutoff. Used only for the
+// finite-orbit proof, never as an executable delay limit.
+spec fn below(m: Seq<State>, x: int, n: int, k: int) -> int
+    decreases n
+{
+    if n <= 0 { 0 } else { below(m, x, n - 1, k) + (if run(m, x, n) < k { 1 } else { 0 }) }
+}
+spec fn distinct(m: Seq<State>, x: int, n: int) -> bool
+    decreases n
+{
+    if n <= 0 {
+        true
+    } else {
+        distinct(m, x, n - 1) && (forall |i in 1..n| run(m, x, i) != run(m, x, n))
+    }
+}
+spec fn explains(m: Seq<State>, t: Tick) -> bool {
+    t.source < m.len() && m[t.source].next == t.target
+}
+spec fn backed(r: Seq<Tick>, s: State, i: int) -> bool {
+    s.row < r.len() && r[s.row].source == i && r[s.row].target == s.next
+}
+pub spec fn learned(r: Seq<Tick>, m: Seq<State>) -> bool {
+    valid(m)
+        && (forall |i in 0..r.len()| explains(m, r[i]))
+        && (forall |i in 0..m.len()| backed(r, m[i], i))
+}
+pub fn train(r: &[Tick], m: &mut [State]) -> bool
+    ensures m.len() == old(m).len()
+    ensures result ==> learned(r, m);
+example train(
+    [Tick { source: 0, target: 0 }],
+    [State { next: 1, row: 0 }] => [State { next: 0, row: 0 }],
+) admits true;
+example train([], [State { next: 0, row: 0 }] => [State { next: 0, row: 0 }]) forbids true;
+
+spec fn mapped(m: Seq<State>, i: int, n: int, y: int) -> bool {
+    0 <= y && y < m.len() && y == run(m, i, n)
+}
+
+pub spec fn floor(b: Band, x: int) -> int {
+    if b.tag == x + 1 { b.lo as int } else { -9223372036854775808 }
+}
+pub spec fn ceiling(b: Band, x: int) -> int {
+    if b.tag == x + 1 { b.hi as int } else { 9223372036854775807 }
+}
+pub spec fn recorded(
+    m: Seq<State>,
+    r: Seq<Reading>,
+    x: int,
+    d: int,
+    n: int,
+    j: int,
+    b: Band,
+) -> bool {
+    b.tag <= x + 1
+        && floor(b, x) == lower(m, r, x, d, j, n)
+        && ceiling(b, x) == upper(m, r, x, d, j, n)
+        && floor(b, x) <= ceiling(b, x)
+}
+spec fn interval(m: Seq<State>, r: Seq<Reading>, x: int, d: int, y: Reading) -> bool {
+    fits(m, r, x, d, r.len()) && y.lo == low(m, r, x, d) && y.hi == high(m, r, x, d) && y.lo <= y.hi
+}
+pub spec fn profile(m: Seq<State>, r: Seq<Reading>, x: int, d: int, b: Seq<Band>) -> bool {
+    b.len() == m.len() && (forall |j in 0..m.len()| recorded(m, r, x, d, r.len(), j, b[j]))
+}
+/// Recover exact sensor intervals for one state and one positive gap.
+/// Inactive cells (tag != x+1) denote the entire signed i64 domain.
+pub fn recover(m: &[State], r: &[Reading], x: usize, d: usize, b: &mut [Band]) -> Option<Reading>
+    requires valid(m) && x < m.len() && d > 0 && b.len() == m.len()
+    ensures b.len() == old(b).len()
+    ensures match result {
+        Some(y) => interval(m, r, x as int, d as int, y) && profile(m, r, x as int, d as int, b),
+        None => !fits(m, r, x as int, d as int, r.len()),
+    };
+example recover(
+    [State { next: 0, row: 0 }],
+    [Reading { lo: -2, hi: 7 }, Reading { lo: 4, hi: 9 }],
+    0,
+    1,
+    [Band { tag: 0, lo: 0, hi: 0 }] => [Band { tag: 1, lo: 4, hi: 7 }],
+) admits Some(Reading { lo: 4, hi: 7 });
+example recover(
+    [State { next: 0, row: 0 }],
+    [Reading { lo: -2, hi: 3 }, Reading { lo: 4, hi: 9 }],
+    0,
+    1,
+    [Band { tag: 0, lo: 0, hi: 0 }] => [Band { tag: 1, lo: -2, hi: 3 }],
+) forbids Some(Reading { lo: 4, hi: 7 });
+/// A zero gap excludes a start. A positive alternate witnesses
+/// disagreement, possibly between sensors at the same gap.
+pub fn infer(
+    m: &[State],
+    r: &[Reading],
+    fast: bool,
+    p: &mut [usize],
+    v: &mut [Choice],
+    b: &mut [Band],
+)
+    requires valid(m) && m.len() == p.len() && m.len() == v.len() && m.len() == b.len()
+    ensures p.len() == old(p).len() && v.len() == old(v).len() && b.len() == old(b).len()
+    ensures forall |j in 0..m.len()| solved(m, r, j, m.len(), v[j]);
+example infer(
+    [State { next: 0, row: 0 }],
+    [Reading { lo: 2, hi: 3 }],
+    true,
+    [9] => [0],
+    [Choice { gap: 0, next: 0, alternate: 0, different: 0 }] => [
+        Choice { gap: 1, next: 2, alternate: 1, different: 3 },
+    ],
+    [Band { tag: 0, lo: 0, hi: 0 }] => [Band { tag: 1, lo: 2, hi: 3 }],
+);
+example infer(
+    [State { next: 0, row: 0 }],
+    [Reading { lo: 2, hi: 3 }],
+    true,
+    [9] => [0],
+    [Choice { gap: 0, next: 0, alternate: 0, different: 0 }] => [
+        Choice { gap: 1, next: 2, alternate: 0, different: 0 },
+    ],
+    [Band { tag: 0, lo: 0, hi: 0 }] => [Band { tag: 1, lo: 2, hi: 3 }],
+) forbids ();
+#[derive(Copy)]
+pub struct Report {
+    pub starts: usize,
+    pub first: usize,
+    pub conflict: usize,
+}
+pub spec fn count(v: Seq<Choice>, n: int) -> int
+    decreases n
+{
+    if n <= 0 {
+        0
+    } else if n > v.len() {
+        0
+    } else {
+        count(v, n - 1) + (if v[n - 1].gap > 0 { 1 } else { 0 })
+    }
+}
+spec fn disagrees(a: Choice, b: Choice) -> bool {
+    b.gap > 0 && (b.alternate > 0 || b.next != a.next)
+}
+/// starts counts distinct initial states. A conflict index equal to
+/// the slice length means there is no disagreeing next symbol.
+pub fn summarize(v: &[Choice]) -> Report
+    ensures reported(v, result)
+    ensures forall |j in 0..v.len()| accounts(v, result, j);
+example summarize([Choice { gap: 2, next: 9, alternate: 0, different: 0 }]) admits Report {
+    starts: 1,
+    first: 0,
+    conflict: 1,
+};
+example summarize([Choice { gap: 2, next: 9, alternate: 5, different: -1 }]) forbids Report {
+    starts: 1,
+    first: 0,
+    conflict: 1,
+};
+pub spec fn reported(v: Seq<Choice>, s: Report) -> bool {
+    s.starts == count(v, v.len())
+        && s.first <= v.len()
+        && s.conflict <= v.len()
+        && (s.starts == 0 ==> s.first == v.len() && s.conflict == v.len())
+        && (s.starts > 0
+            ==> s.first < v.len()
+                && v[s.first].gap > 0
+                && (s.conflict < v.len() ==> disagrees(v[s.first], v[s.conflict])))
+}
+pub spec fn accounts(v: Seq<Choice>, s: Report, j: int) -> bool
+    requires 0 <= j && j < v.len()
+{
+    if s.starts == 0 {
+        v[j].gap == 0
+    } else {
+        s.first < v.len() && (s.conflict == v.len() ==> !disagrees(v[s.first], v[j]))
+    }
+}
+
+/// A concrete sensor assignment satisfying every observation so far.
+pub spec fn signal(s: Seq<i64>, j: int) -> int {
+    if j < 0 || j >= s.len() { 0 } else { s[j] as int }
+}
+pub spec fn explains_readings(
+    m: Seq<State>,
+    r: Seq<Reading>,
+    s: Seq<i64>,
+    x: int,
+    d: int,
+    n: int,
+) -> bool
+    decreases n
+{
+    if n <= 0 {
+        true
+    } else if n > r.len() {
+        false
+    } else {
+        let y = signal(s, run(m, x, (n - 1) * d));
+        explains_readings(m, r, s, x, d, n - 1) && r[n - 1].lo <= y && y <= r[n - 1].hi
+    }
+}
+spec fn selected(b: Band, x: int, y: int, v: int) -> bool {
+    if floor(b, x) <= y && y <= ceiling(b, x) { v == y } else { v == floor(b, x) }
+}
+pub spec fn assigned(b: Seq<Band>, x: int, y: int, s: Seq<i64>) -> bool {
+    b.len() == s.len() && (forall |j in 0..b.len()| selected(b[j], x, y, s[j] as int))
+}
+/// Use the desired forecast value wherever allowed and the lower
+/// endpoint elsewhere. Supply the bands from a successful recover.
+pub fn assign(b: &[Band], x: usize, y: i64, s: &mut [i64])
+    requires x < b.len() && b.len() == s.len()
+    ensures s.len() == old(s).len() && assigned(b, x as int, y as int, s);
+example assign(
+    [Band { tag: 1, lo: -9, hi: 4 }, Band { tag: 0, lo: 1, hi: 1 }],
+    0,
+    7,
+    [0, 0] => [-9, 7],
+);
+example assign([Band { tag: 1, lo: -9, hi: 4 }], 0, 7, [0] => [7]) forbids ();
+
+#[derive(Copy)]
+pub struct Cell {
+    pub ok: bool,
+    pub lo: i64,
+    pub hi: i64,
+}
+pub spec fn matches(m: Seq<State>, r: Seq<Reading>, x: int, d: int, c: Cell) -> bool {
+    c.ok == fits(m, r, x, d, r.len())
+        && (c.ok ==> c.lo == low(m, r, x, d) && c.hi == high(m, r, x, d) && c.lo <= c.hi)
+}
+pub spec fn repeats(m: Seq<State>, x: int, p: int) -> bool {
+    0 < p && p <= m.len() && run(m, x, m.len() + 1 - p) == run(m, x, m.len() + 1)
+}
+/// Entry i describes gap i+1. The returned period repeats the
+/// last period entries indefinitely, including their forecast bounds.
+pub fn delays(
+    m: &[State],
+    r: &[Reading],
+    x: usize,
+    p: &mut [usize],
+    b: &mut [Band],
+    w: &mut [Cell],
+) -> usize
+    requires valid(m)
+        && x < m.len()
+        && p.len() == m.len()
+        && b.len() == m.len()
+        && w.len() == m.len()
+    ensures p.len() == old(p).len() && b.len() == old(b).len() && w.len() == old(w).len()
+    ensures repeats(m, x as int, result as int)
+    ensures forall |i in 0..w.len()| matches(m, r, x as int, i + 1, w[i]);
+example delays(
+    [State { next: 0, row: 0 }],
+    [Reading { lo: -4, hi: 7 }],
+    0,
+    [0] => [0],
+    [Band { tag: 0, lo: 0, hi: 0 }] => [Band { tag: 1, lo: -4, hi: 7 }],
+    [Cell { ok: false, lo: 0, hi: 0 }] => [Cell { ok: true, lo: -4, hi: 7 }],
+) admits 1;
+example delays(
+    [State { next: 0, row: 0 }],
+    [Reading { lo: -4, hi: 7 }],
+    0,
+    [0] => [0],
+    [Band { tag: 0, lo: 0, hi: 0 }] => [Band { tag: 1, lo: -4, hi: 7 }],
+    [Cell { ok: false, lo: 0, hi: 0 }] => [Cell { ok: true, lo: -4, hi: 7 }],
+) forbids 0;

@@ -253,6 +253,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> i32 {
     }
 
     // Open obligations.
+    let mut hints = r.goal_hints(profile.name_for(&proved.g));
     let mut open = 0;
     let mut inconclusive = 0;
     for ((o, outcome), plan) in proved.g.obligations.list.iter().zip(&proved.outcomes).zip(&proved.plans) {
@@ -264,7 +265,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> i32 {
             if prove::inconclusive(outcome.as_ref()) {
                 inconclusive += 1;
             }
-            r.diagnostic(&crate::prove::open_diagnostic(&pkg, o, outcome.as_ref()), &pkg.map);
+            r.diagnostic(&hints.diagnostic(&pkg, o, outcome.as_ref()), &pkg.map);
         }
         r.record(
             "obligation",

@@ -1,0 +1,151 @@
+--- a/minimize.rs
++++ b/minimize.rs
+@@ -470,15 +470,14 @@
+ // one place, the observation log, rather than duplicating every wide input.
+ struct Visited {
+     keys: Vec<u128>,
+-    // Use one-based links so a zero-filled table has no entries.
+-    // Keys and observations use the same zero-based row number.
+-    // The number of slots is a power of two and the load at most 1/2.
++    // Buckets contain indices into keys and the observation log. Keep
++    // the number of slots a power of two and the load at most 1/2.
+     heads: Vec<usize>,
+     previous: Vec<usize>,
+ }
+ 
+ impl Visited {
+-    const END: usize = 0;
++    const END: usize = usize::MAX;
+ 
+     fn new(budget: usize) -> Self {
+         let capacity = budget.min(INITIAL_CAPACITY);
+@@ -516,26 +515,19 @@
+     }
+ 
+     fn contains(&self, model: &Surrogate, x: &[u128], key: u128) -> bool {
+-        self.match_at(model, x, key, Self::bucket(key, self.heads.len()))
+-    }
+-
+-    fn match_at(&self, model: &Surrogate, x: &[u128], key: u128, slot: usize) -> bool {
+-        let mut link = self.heads[slot];
+-        while link != Self::END {
+-            let i = link - 1;
++        let mut i = self.heads[Self::bucket(key, self.heads.len())];
++        while i != Self::END {
+             if self.keys[i] == key && model.observations[i].input == x {
+                 return true;
+             }
+-            link = self.previous[i];
++            i = self.previous[i];
+         }
+         false
+     }
+ 
+-    #[inline(always)]
+     fn insert(&mut self, model: &Surrogate, x: &[u128], key: u128) -> bool {
+         debug_assert_eq!(key, Self::key(x));
+-        let mut slot = Self::bucket(key, self.heads.len());
+-        if self.match_at(model, x, key, slot) {
++        if self.contains(model, x, key) {
+             return false;
+         }
+         if 2 * self.keys.len() == self.heads.len() {
+@@ -546,14 +538,12 @@
+             self.heads.resize(len, Self::END);
+             for (i, &prior) in self.keys.iter().enumerate() {
+                 let slot = Self::bucket(prior, len);
+-                self.previous[i] = std::mem::replace(&mut self.heads[slot], i + 1);
++                self.previous[i] = std::mem::replace(&mut self.heads[slot], i);
+             }
+-            slot = Self::bucket(key, len);
+         }
+-        self.previous.push(std::mem::replace(
+-            &mut self.heads[slot],
+-            self.keys.len() + 1,
+-        ));
++        let slot = Self::bucket(key, self.heads.len());
++        self.previous
++            .push(std::mem::replace(&mut self.heads[slot], self.keys.len()));
+         self.keys.push(key);
+         true
+     }
+--- a/minimize/block.rs
++++ b/minimize/block.rs
+@@ -60,13 +60,12 @@
+ }
+ 
+ // Reuse initial permutations when searches alternate between dimensions.
+-// Twelve slots for up to 1024 axes and one for up to 2048 use at most 28 KiB
++// Six slots for up to 1024 axes and one for up to 2048 use at most 16 KiB
+ // of packed indices per thread. No spans, costs or observations are cached.
+ fn first_order(axes: &mut [usize], rng: &mut u64) -> bool {
+-    const SMALL: usize = 12;
+     thread_local! {
+-        static ORDERS: std::cell::RefCell<[Vec<u16>; SMALL + 1]> = const {
+-            std::cell::RefCell::new([const { Vec::new() }; SMALL + 1])
++        static ORDERS: std::cell::RefCell<[Vec<u16>; 7]> = const {
++            std::cell::RefCell::new([const { Vec::new() }; 7])
+         };
+     }
+     const LIMIT: usize = 2048;
+@@ -84,11 +83,11 @@
+         && ORDERS
+             .try_with(|slot| {
+                 let mut orders = slot.borrow_mut();
+-                // Keep the twelve most recently used small permutations.
+-                // Check lengths directly so any set of twelve sizes can share
++                // Keep the six most recently used small permutations.
++                // Check lengths directly so any set of six sizes can share
+                 // the cache, regardless of their spacing.
+                 let saved = if axes.len() <= LIMIT / 2 {
+-                    let small = &mut orders[..SMALL];
++                    let small = &mut orders[..6];
+                     let index = small
+                         .iter()
+                         .position(|v| v.len() == axes.len())
+@@ -96,7 +95,7 @@
+                     small[..=index].rotate_right(1);
+                     &mut small[0]
+                 } else {
+-                    &mut orders[SMALL]
++                    &mut orders[6]
+                 };
+                 if saved.len() == axes.len() {
+                     for (axis, &j) in axes.iter_mut().zip(saved.iter()) {
+@@ -2255,10 +2254,6 @@
+                 let down = if values[i] > 0. { -a } else { a };
+                 pair.copy_from_slice(&[down, -down]);
+             }
+-            // Flipping the sign bit maps u64 in order onto the entire
+-            // i64 range. Signed saturation then clips at the same bounds.
+-            const SIGN: u64 = 1 << 63;
+-            let limit = (first as u64 ^ SIGN) as i64;
+             let x = self
+                 .center
+                 .input(model)
+@@ -2266,9 +2261,7 @@
+                 .zip(&self.columns)
+                 .map(|(&v, &column)| {
+                     let step = offsets[column as usize];
+-                    let value = (v as u64 ^ SIGN) as i64;
+-                    let shifted = value.saturating_add(step).min(limit);
+-                    (shifted as u64 ^ SIGN) as u128
++                    (v as u64).saturating_add_signed(step).min(first as u64) as u128
+                 })
+                 .collect();
+             return Some(x);
+@@ -2477,11 +2470,11 @@
+ 
+ #[test]
+ fn first_shuffle_matches_direct_draws_and_preserves_stream() {
+-    // Revisit strided sizes, fill and evict the twelve small slots and
++    // Revisit strided sizes, fill and evict the six small slots and
+     // cross both cache boundaries.
+     for n in [
+-        BLOCK, 323, 324, 323, 329, 335, 341, 323, 347, 353, 329, BLOCK, 359, 365, 371, 377, 383,
+-        389, 395, 323, 1024, 1025, 2048, 2049, 1025, 1024,
++        BLOCK, 323, 324, 323, 329, 335, 341, 323, 347, 353, 329, BLOCK, 1024, 1025, 2048, 2049,
++        1025, 1024,
+     ] {
+         for (fixed, advanced) in [
+             (false, false),

@@ -1,0 +1,180 @@
+// The limits here only size the benchmark's caller-owned storage.
+const LIMIT: usize = 512;
+const PAIRS: usize = 16;
+
+// The alternating sum through d = width - 1 of (-1)^k C(n,k) equals
+// (-1)^d C(n-1,d) for n > 0. Add 7 + 3n to keep short queries distinct.
+// The correction is zero through d, then (-1)^d and (-1)^d * (d+1).
+fn oracle(width: usize, n: usize, sparse: bool) -> i128
+    requires width <= LIMIT && n <= 1024
+    requires sparse || n <= width + 1
+{
+    let x = n as i128;
+    if sparse { return x * x; }
+    if n == 0 { return 8; }
+    let sign = if width % 2 == 0 { -1i128 } else { 1i128 };
+    if n < width { return 7 + 3 * x; }
+    if n == width { return 7 + 3 * x + sign; }
+    7 + 3 * x + sign * (width as i128)
+}
+
+fn difference(k: usize, sparse: bool) -> i128 {
+    if sparse {
+        if k == 0 { return 1; }
+        if k == 1 { return 2; }
+        return 0;
+    }
+    if k == 0 { return 2; }
+    if k % 2 == 0 { -1i128 } else { 1i128 }
+}
+
+fn validate(delta: &[i128], samples: &[i128], coeff: &mut [i128], work: &mut [i128],
+            lo: usize, sparse: bool) -> bool
+    requires 2 <= coeff.len() && coeff.len() <= LIMIT
+    requires samples.len() == coeff.len() && delta.len() + 1 == coeff.len()
+    requires lo <= 1000 && (sparse || lo + 7 < coeff.len())
+{
+    let width = coeff.len();
+    let base = samples[0];
+    let fit = basis::discover(base, &delta, &samples, &mut coeff, &mut work);
+    if !fit || coeff[0] != base { return false; }
+    let mut j: usize = 0;
+    while j < delta.len()
+        invariant j <= delta.len() && delta.len() + 1 == coeff.len()
+        decreases delta.len() - j
+    {
+        if coeff[j + 1] != difference(j, sparse) { return false; }
+        j = j + 1;
+    }
+
+    // The fitted trace ends at width-1. Check two genuinely unseen counts.
+    let next = basis::certified(base, &delta, &coeff, width, &mut work);
+    let later = basis::certified(base, &delta, &coeff, width + 1, &mut work);
+    if next != Some(oracle(width, width, sparse)) ||
+       later != Some(oracle(width, width + 1, sparse)) { return false; }
+    let mut i: usize = 0;
+    while i < 8
+        invariant i <= 8
+        decreases 8 - i
+    {
+        let n = lo + i;
+        let truth = oracle(width, n, sparse);
+        let full = basis::predict(&coeff, n, &mut work);
+        let fast = basis::scalar(&coeff, n, &mut work);
+        if full != Some(truth) || fast != Some(truth) { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn batch(delta: &[i128], samples: &[i128], coeff: &mut [i128], work: &mut [i128],
+         lo: usize, calls: usize, seed: u32, refit: bool, cached: bool, digest: &mut u64) -> i64
+    uses time
+    requires samples.len() > 0 && lo <= 1000
+{
+    let mut state = seed;
+    let mut sum = 0u64;
+    let mut i: usize = 0;
+    let start = os_steady_ms();
+    while i < calls
+        invariant i <= calls
+        decreases calls - i
+    {
+        state = state *% 1664525u32 +% 1013904223u32;
+        let n = lo + (((state / 65536u32) % 8u32) as usize);
+        if refit && !cached {
+            let fit = basis::discover(samples[0], &delta, &samples, &mut coeff, &mut work);
+            if !fit { return -1; }
+        }
+        let out = if cached || refit {
+            let v = basis::scalar(&coeff, n, &mut work);
+            v
+        } else {
+            let v = basis::predict(&coeff, n, &mut work);
+            v
+        };
+        let y = match out {
+            Some(v) => v,
+            None => { return -1; },
+        };
+        sum = sum *% 31u64 +% (y as% u64);
+        i = i + 1;
+    }
+    let end = os_steady_ms();
+    digest = sum;
+    if start < 0 || end <= start { return -1; }
+    end - start
+}
+
+fn workload(width: usize, lo: usize, calls: usize, sparse: bool, refit: bool) -> bool
+    uses io, time
+    requires 2 <= width && width <= LIMIT
+    requires lo <= 1000 && (sparse || lo + 7 < width)
+{
+    let mut delta = [0i128; LIMIT];
+    let mut samples = [0i128; LIMIT];
+    let mut coeff = [0i128; LIMIT];
+    let mut work = [0i128; LIMIT];
+    let mut j: usize = 0;
+    while j < width
+        invariant j <= width && width <= LIMIT
+        decreases width - j
+    {
+        samples[j] = oracle(width, j, sparse);
+        delta[j] = difference(j, sparse);
+        j = j + 1;
+    }
+    let d = width - 1;
+    let ok = validate(&delta[0..d], &samples[0..width], &mut coeff[0..width],
+                      &mut work[0..width], lo, sparse);
+    if !ok { return false; }
+    let mut i: usize = 0;
+    while i < PAIRS
+        invariant i <= PAIRS
+        decreases PAIRS - i
+    {
+        let seed = (i as u32) *% 1013904223u32 +% 7u32;
+        let first = i % 2 == 1;
+        let mut sa = 0u64;
+        let mut sb = 0u64;
+        let a = batch(&delta[0..d], &samples[0..width], &mut coeff[0..width],
+                      &mut work[0..width], lo, calls, seed, refit, first, &mut sa);
+        let b = batch(&delta[0..d], &samples[0..width], &mut coeff[0..width],
+                      &mut work[0..width], lo, calls, seed, refit, !first, &mut sb);
+        if a <= 1 || b <= 1 || sa != sb { return false; }
+        if sparse { print_str("padded "); } else { print_str("dense "); }
+        if refit { print_str("refit "); } else { print_str("predict "); }
+        print_uint(width as u64);
+        print_str(" ");
+        print_uint(lo as u64);
+        print_str(" ");
+        print_uint((lo as u64) + 7);
+        print_str(" ");
+        print_uint(calls as u64);
+        print_str(" ");
+        print_uint(i as u64);
+        if first { print_str(" scalar "); } else { print_str(" baseline "); }
+        print_int(if first { b } else { a });
+        print_str(" ");
+        print_int(if first { a } else { b });
+        print_str(" ");
+        print_uint(sa);
+        println();
+        i = i + 1;
+    }
+    true
+}
+
+fn main() -> u8
+    uses io, time
+{
+    print_str("shape baseline width min_count max_count calls pair first baseline_ms scalar_ms checksum");
+    println();
+    if !workload(32, 16, 32768, false, true) { return 1; }
+    if !workload(32, 16, 32768, false, false) { return 2; }
+    if !workload(64, 56, 4096, false, false) { return 3; }
+    if !workload(256, 64, 4096, false, false) { return 4; }
+    if !workload(512, 96, 2048, false, false) { return 5; }
+    if !workload(32, 128, 16384, true, false) { return 6; }
+    0
+}

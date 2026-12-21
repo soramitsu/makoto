@@ -1,0 +1,552 @@
+fn equal(a: Rule, b: Rule) -> bool
+    ensures result == tape::same(a, b)
+{
+    a.next == b.next && a.write == b.write && a.direction == b.direction && a.emit == b.emit
+}
+fn hit(log: &[Sample], q: usize, v: u8, i: usize) -> bool
+    requires i < log.len()
+    ensures result == patch::hit(log, i as int, q as int, v as int)
+{
+    log[i].state == q && log[i].read == v
+}
+fn elect(log: &[Sample], q: usize, v: u8) -> Candidate
+    ensures result.total == count(log, q as int, v as int, log.len())
+    ensures forall |j in 0..log.len()|
+        bound(
+            log,
+            q as int,
+            v as int,
+            log.len(),
+            result.action,
+            result.balance as int,
+            result.total as int,
+            j,
+        )
+{
+    let mut i = 0usize;
+    let mut c = Rule { next: 0, write: 0, direction: 0, emit: 0 };
+    let mut b = 0usize;
+    let mut total = 0usize;
+    while i < log.len()
+        invariant i <= log.len() && b <= total && total <= i
+        invariant total == count(log, q as int, v as int, i as int)
+        invariant forall |j in 0..log.len()|
+            bound(log, q as int, v as int, i as int, c, b as int, total as int, j)
+        decreases log.len() - i
+    {
+        ghost let old_c = c;
+        ghost let old_b = b;
+        ghost let old_t = total;
+        if hit(&log, q, v, i) {
+            total = total + 1;
+            if b == 0 {
+                c = log[i].rule;
+                b = 1;
+            } else if equal(c, log[i].rule) {
+                b = b + 1;
+            } else {
+                b = b - 1;
+            }
+        }
+        proof {
+            update(
+                log,
+                q as int,
+                v as int,
+                i as int,
+                old_c,
+                old_b as int,
+                old_t as int,
+                c,
+                b as int,
+                total as int,
+            );
+        }
+        i = i + 1;
+    }
+    Candidate { action: c, total: total, balance: b }
+}
+
+fn recount(log: &[Sample], q: usize, v: u8, a: Rule) -> usize
+    ensures result == tally(log, q as int, v as int, a, log.len())
+    ensures result <= count(log, q as int, v as int, log.len())
+{
+    let mut i = 0usize;
+    let mut t = 0usize;
+    while i < log.len()
+        invariant i <= log.len() && t <= i
+        invariant t == tally(log, q as int, v as int, a, i as int)
+        invariant t <= count(log, q as int, v as int, i as int)
+        decreases log.len() - i
+    {
+        if hit(&log, q, v, i) && equal(log[i].rule, a) {
+            t = t + 1;
+        }
+        i = i + 1;
+    }
+    t
+}
+
+fn classify(q: usize, v: u8, k: usize, min: usize, c: Rule, total: usize, s: usize) -> u8
+    requires s <= total
+    ensures result <= 4
+    ensures result == 0
+        ==> legal(k as int, q as int, v as int, c) && total >= min && 2 * (s as int) > total
+    ensures result == 1 ==> total == 0
+    ensures result == 2 ==> total < min
+    ensures result == 3 ==> 2 * (s as int) <= total
+    ensures result == 4 ==> !legal(k as int, q as int, v as int, c)
+{
+    if total == 0 {
+        return 1;
+    }
+    if total < min {
+        return 2;
+    }
+    if s <= total - s {
+        return 3;
+    }
+    if k == 0
+        || k > 256
+        || q == usize::MAX
+        || (v as usize) >= k
+        || (c.write as usize) >= k
+        || c.direction > 2 {
+        return 4;
+    }
+    0
+}
+pub fn decide(log: &[Sample], k: usize, min: usize, q: usize, v: u8) -> Decision {
+    let r = elect(&log, q, v);
+    let s = recount(&log, q, v, r.action);
+    let code = classify(q, v, k, min, r.action, r.total, s);
+    proof {
+        complete(log, k as int, min as int, q as int, v as int, r, s as int, code as int);
+    }
+    Decision { action: r.action, total: r.total, support: s, code: code }
+}
+
+fn validate(log: &[Sample], k: usize, min: usize, m: &[Sample]) -> bool
+    ensures result ==> forall |j in 0..m.len()| elected(log, k as int, min as int, m, j)
+{
+    let mut j = 0usize;
+    while j < m.len()
+        invariant j <= m.len()
+        invariant forall |p in 0..j| elected(log, k as int, min as int, m, p)
+        decreases m.len() - j
+    {
+        let s = m[j];
+        let r = decide(&log, k, min, s.state, s.read);
+        if r.code != 0 || !equal(r.action, s.rule) {
+            return false;
+        }
+        proof {
+            supported(log, k as int, min as int, m, j as int, r.action);
+        }
+        j = j + 1;
+    }
+    true
+}
+
+fn covers(log: &[Sample], k: usize, min: usize, m: &[Sample], d: &[usize], i: usize) -> bool
+    requires i < log.len()
+    requires forall |j in 0..m.len()| elected(log, k as int, min as int, m, j)
+    ensures result ==> accounted(log, k as int, min as int, m, d, i as int)
+{
+    let s = log[i];
+    let j = patch::locate(&m, &d, s.state, s.read);
+    if j < m.len() {
+        proof {
+            selection(log, k as int, min as int, m, j as int);
+            resolved(log, k as int, min as int, m, d, i as int, j as int);
+        }
+        return true;
+    }
+    let r = decide(&log, k, min, s.state, s.read);
+    proof {
+        assert patch::hit(log, i as int, s.state as int, s.read as int);
+        assert eligible(log, k as int, min as int, i as int)
+            ==> r.code == 0 && tape::same(log[i].rule, r.action);
+    }
+    r.code != 0
+}
+
+fn audit(log: &[Sample], k: usize, min: usize, m: &[Sample], d: &[usize]) -> bool
+    ensures result ==> forall |j in 0..m.len()| elected(log, k as int, min as int, m, j)
+    ensures result ==> forall |i in 0..log.len()| accounted(log, k as int, min as int, m, d, i)
+{
+    if !validate(&log, k, min, &m) {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < log.len()
+        invariant i <= log.len()
+        invariant forall |j in 0..m.len()| elected(log, k as int, min as int, m, j)
+        invariant forall |j in 0..i| accounted(log, k as int, min as int, m, d, j)
+        decreases log.len() - i
+    {
+        if !covers(&log, k, min, &m, &d, i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+pub fn learn(log: &[Sample], k: usize, min: usize, m: &mut [Sample]) -> usize {
+    let mut i = 0usize;
+    if k == 0 || k > 256 {
+        return usize::MAX;
+    }
+    let mut n = 0usize;
+    while i < log.len()
+        invariant i <= log.len() && n <= m.len()
+        invariant forall |j in 0..n| elected(log, k as int, min as int, m, j)
+        decreases log.len() - i
+    {
+        let s = log[i];
+        let mut j = 0usize;
+        while j < i
+            invariant j <= i && i < log.len()
+            decreases i - j
+        {
+            if hit(&log, s.state, s.read, j) {
+                break;
+            }
+            j = j + 1;
+        }
+        if i == j {
+            let r = decide(&log, k, min, s.state, s.read);
+            if r.code == 0 {
+                if n >= m.len() {
+                    return usize::MAX;
+                }
+                save(
+                    &log,
+                    k,
+                    min,
+                    &mut m,
+                    n,
+                    Sample { state: s.state, read: s.read, rule: r.action },
+                );
+                n = n + 1;
+            }
+        }
+        i = i + 1;
+    }
+    n
+}
+
+pub fn compile(log: &[Sample], k: usize, min: usize, m: &[Sample], d: &mut [usize]) -> bool {
+    let ok = patch::learn(&m, k, &mut d);
+    ok && audit(&log, k, min, &m, &d)
+}
+
+fn save(log: &[Sample], k: usize, min: usize, m: &mut [Sample], n: usize, s: Sample)
+    requires n < m.len()
+    requires strong(log, k as int, min as int, s.state as int, s.read as int, s.rule)
+    requires forall |j in 0..n| elected(log, k as int, min as int, m, j)
+    ensures forall |j in 0..n + 1| elected(log, k as int, min as int, m, j)
+{
+    m[n] = s;
+    proof {
+        assert forall |j in 0..n + 1| elected(log, k as int, min as int, m, j) by {
+            if j < n {
+                assert elected(log, k as int, min as int, old(m), j);
+                assert m[j] == old(m)[j];
+                unchanged(log, k as int, min as int, m, old(m), j);
+            } else {
+                saved(log, k as int, min as int, m, j, s);
+            }
+        };
+    }
+}
+
+pub fn certified(
+    t: &[Rule],
+    log: &[Sample],
+    k: usize,
+    min: usize,
+    m: &[Sample],
+    d: &[usize],
+    start: usize,
+    origin: usize,
+    work: &mut [u8],
+    limit: usize,
+    out: &mut [u8],
+) -> Report {
+    if !audit(&log, k, min, &m, &d) {
+        return Report {
+            cursor: Cursor { control: start, pos: origin, last: 0, steps: 0 },
+            code: 7,
+        };
+    }
+    let r = patch::certified(&t, &m, &d, k, start, origin, &mut work, limit, &mut out);
+    proof {
+        if r.code == 5 {
+            unresolved(
+                log,
+                k as int,
+                min as int,
+                m,
+                d,
+                r.cursor.control as int,
+                work[r.cursor.pos] as int,
+            );
+        }
+    }
+    r
+}
+
+// The field-wise modal action (0, 0, stay, 0) was never observed.
+// No whole action wins. A second example has a plurality below half.
+fn mixtures() -> bool {
+    let a = Sample { state: 0, read: 0, rule: Rule { next: 1, write: 0, direction: 0, emit: 0 } };
+    let b = Sample { state: 0, read: 0, rule: Rule { next: 0, write: 1, direction: 0, emit: 0 } };
+    let c = Sample { state: 0, read: 0, rule: Rule { next: 0, write: 0, direction: 2, emit: 0 } };
+    let d = Sample { state: 0, read: 0, rule: Rule { next: 0, write: 0, direction: 0, emit: 2 } };
+    let log = [a, b, c, d];
+    let tie = [a, b];
+    let weak = [a, a, b, c, d];
+    let win = [a, b, a, c, a];
+    let x = decide(&log, 2, 2, 0, 0);
+    let y = decide(&tie, 2, 2, 0, 0);
+    let z = decide(&weak, 2, 2, 0, 0);
+    let p = decide(&win, 2, 6, 0, 0);
+    let r = decide(&win, 2, 5, 0, 0);
+    let mut m = [a; 1];
+    let n = learn(&weak, 2, 1, &mut m);
+    x.code == 3
+        && x.total == 4
+        && y.code == 3
+        && y.total == 2
+        && z.code == 3
+        && z.total == 5
+        && p.code == 2
+        && r.code == 0
+        && r.total == 5
+        && r.support == 3
+        && r.action.next == 1
+        && n == 0
+}
+example mixtures() admits true;
+
+// Corruption may affect any action field. Malformed ballots still
+// count in the denominator and can never become usable actions.
+fn invalid() -> bool {
+    let a = Sample { state: 0, read: 0, rule: Rule { next: 1, write: 0, direction: 0, emit: 7 } };
+    let b = Sample { state: 0, read: 0, rule: Rule { next: 0, write: 7, direction: 0, emit: 7 } };
+    let c = Sample { state: 0, read: 0, rule: Rule { next: 0, write: 0, direction: 3, emit: 7 } };
+    let d = Sample { state: usize::MAX, read: 1, rule: a.rule };
+    let e = Sample { state: 1, read: 2, rule: a.rule };
+    let log = [a, b, b, d, e];
+    let tie = [a, b];
+    let malformed = [c, c, a];
+    let valid = [b, c, a, a, a];
+    let mut m = [a; 5];
+    let n = learn(&log, 2, 1, &mut m);
+    let bad = learn(&log, 257, 1, &mut m);
+    let x = decide(&log, 2, 1, 0, 0);
+    let y = decide(&tie, 2, 1, 0, 0);
+    let z = decide(&malformed, 2, 1, 0, 0);
+    let w = decide(&valid, 2, 1, 0, 0);
+    let p = decide(&valid, 0, 1, 0, 0);
+    let q = decide(&valid, 257, 1, 0, 0);
+    let r = decide(&valid, 2, 1, 1, 1);
+    n == 0
+        && bad == usize::MAX
+        && x.code == 4
+        && y.code == 3
+        && z.code == 4
+        && w.code == 0
+        && w.support == 3
+        && w.total == 5
+        && p.code == 4
+        && q.code == 4
+        && r.code == 1
+}
+example invalid() admits true;
+
+fn sorted() -> bool {
+    let a = Sample { state: 0, read: 0, rule: Rule { next: 1, write: 1, direction: 2, emit: 7 } };
+    let b = Sample { state: 0, read: 0, rule: Rule { next: 0, write: 0, direction: 0, emit: 0 } };
+    let c = Sample { state: 1, read: 0, rule: Rule { next: 0, write: 1, direction: 1, emit: 8 } };
+    let d = Sample { state: 1, read: 0, rule: b.rule };
+    let first = [a, b, a, c, d, c];
+    let last = [c, c, a, a, b, d];
+    let mut left = [a; 2];
+    let mut right = [a; 2];
+    let mut scan = [0usize; 1];
+    let mut index = [0usize; 3];
+    let p = learn(&first, 2, 3, &mut left);
+    let q = learn(&last, 2, 3, &mut right);
+    let check = compile(&first, 2, 3, &left, &mut scan[0..0]);
+    let ok = compile(&last, 2, 3, &right, &mut index);
+    p == 2
+        && q == 2
+        && check
+        && ok
+        && patch::retains(&left, &right, &index)
+        && patch::retains(&right, &left, &scan[0..0])
+}
+example sorted() admits true;
+
+// An illegal omission, a stale index and a false winner fail closed.
+fn tampered() -> bool {
+    let a = Sample { state: 0, read: 0, rule: Rule { next: 0, write: 0, direction: 0, emit: 1 } };
+    let b = Sample { state: 0, read: 0, rule: Rule { next: 0, write: 0, direction: 0, emit: 2 } };
+    let c = Sample { state: 0, read: 1, rule: a.rule };
+    let log = [a, b, a, c, c];
+    let t = [a.rule, c.rule];
+    let wrong = [b.rule, c.rule];
+    let missing = [a];
+    let fake = [b, c];
+    let mut buf = [a; 1];
+    let mut m = [a; 2];
+    let mut d = [0usize; 2];
+    let mut work = [0u8];
+    let mut out = [71u8];
+    let small = learn(&log, 2, 2, &mut buf);
+    let n = learn(&log, 2, 2, &mut m);
+    let omitted = compile(&log, 2, 2, &missing, &mut d);
+    let changed = compile(&log, 2, 2, &fake, &mut d);
+    let tight = compile(&log, 2, 2, &m, &mut d[0..1]);
+    let fit = compile(&log, 2, 2, &m, &mut d);
+    let invalid = certified(&t, &log, 2, 2, &fake, &d, 0, 0, &mut work, 1, &mut out);
+    let mismatch = certified(&wrong, &log, 2, 2, &m, &d, 0, 0, &mut work, 1, &mut out);
+    d[0] = usize::MAX;
+    let stale = certified(&t, &log, 2, 2, &m, &d, 0, 0, &mut work, 1, &mut out);
+    small == usize::MAX
+        && n == 2
+        && !omitted
+        && !changed
+        && !tight
+        && fit
+        && invalid.code == 7
+        && mismatch.code == 6
+        && stale.code == 7
+        && work[0] == 0
+        && out[0] == 71
+}
+example tampered() admits true;
+
+// Two supported writes lead to a tie on the symbol just written.
+// The teacher can verify the prefix but cannot break the tie for us.
+fn pause() -> bool {
+    let a = Sample { state: 0, read: 0, rule: Rule { next: 1, write: 1, direction: 2, emit: 7 } };
+    let b = Sample { state: 1, read: 0, rule: Rule { next: 1, write: 1, direction: 1, emit: 8 } };
+    let c = Sample {
+        state: 1,
+        read: 1,
+        rule: Rule { next: usize::MAX, write: 0, direction: 0, emit: 9 },
+    };
+    let x = Sample { state: 0, read: 0, rule: c.rule };
+    let y = Sample { state: 1, read: 0, rule: a.rule };
+    let z = Sample { state: 1, read: 1, rule: b.rule };
+    let t = [a.rule, b.rule, b.rule, c.rule];
+    let log = [x, a, b, y, a, b, c, z];
+    let more = [x, a, b, y, a, b, c, z, c];
+    let mut m = [a; 3];
+    let mut d = [0usize; 7];
+    let mut work = [0u8; 2];
+    let mut out = [99u8; 4];
+    let n = learn(&log, 2, 2, &mut m);
+    let ok = compile(&log, 2, 2, &m[0..2], &mut d);
+    let r = certified(&t, &log, 2, 2, &m[0..2], &d, 0, 0, &mut work, 20, &mut out);
+    if n != 2
+        || !ok
+        || r.code != 5
+        || r.cursor.steps != 2
+        || r.cursor.control != 1
+        || r.cursor.pos != 0
+        || r.cursor.last != 8
+        || work[0] != 1
+        || work[1] != 1
+        || out[0] != 7
+        || out[1] != 8
+        || out[2] != 99 {
+        return false;
+    }
+    let count2 = learn(&more, 2, 2, &mut m);
+    let fit = compile(&more, 2, 2, &m, &mut d);
+    let resume = certified(
+        &t,
+        &more,
+        2,
+        2,
+        &m,
+        &d,
+        r.cursor.control,
+        r.cursor.pos,
+        &mut work,
+        18,
+        &mut out[2..4],
+    );
+    count2 == 3
+        && fit
+        && resume.code == 1
+        && resume.cursor.steps == 1
+        && resume.cursor.last == 9
+        && work[0] == 0
+        && out[2] == 9
+        && out[3] == 99
+}
+example pause() admits true;
+
+fn remaining() -> bool {
+    let a = Sample { state: 0, read: 0, rule: Rule { next: 0, write: 0, direction: 1, emit: 7 } };
+    let b = Sample { state: 0, read: 1, rule: Rule { next: 0, write: 0, direction: 2, emit: 8 } };
+    let t = [a.rule, b.rule];
+    let log = [a, a, b, b];
+    let mut m = [a; 2];
+    let mut d = [0usize; 3];
+    let mut work = [0u8, 1];
+    let mut out = [71u8];
+    let p = learn(&log, 2, 2, &mut m);
+    let fit = compile(&log, 2, 2, &m, &mut d);
+    let l = certified(&t, &log, 2, 2, &m, &d, 0, 0, &mut work, 1, &mut out);
+    let r = certified(&t, &log, 2, 2, &m, &d, 0, 1, &mut work, 1, &mut out);
+    let x = certified(&t, &log, 2, 2, &m, &d, 0, 1, &mut work, 0, &mut out);
+    let y = certified(&t, &log, 2, 2, &m, &d, 0, 2, &mut work, 1, &mut out);
+    p == 2
+        && fit
+        && l.code == 2
+        && r.code == 3
+        && x.code == 0
+        && y.code == 4
+        && work[0] == 0
+        && work[1] == 1
+        && out[0] == 71
+}
+example remaining() admits true;
+
+fn near_max() -> bool {
+    let q = usize::MAX - 1;
+    let a = Sample {
+        state: q,
+        read: 255,
+        rule: Rule { next: q, write: 255, direction: 0, emit: 255 },
+    };
+    let b = Sample {
+        state: q,
+        read: 255,
+        rule: Rule { next: usize::MAX, write: 0, direction: 0, emit: 0 },
+    };
+    let log = [a, b, a, a, b];
+    let mut m = [b; 1];
+    let mut d = [0usize; 3];
+    let n = learn(&log, 256, 5, &mut m);
+    let fit = compile(&log, 256, 5, &m, &mut d);
+    let mut work = [255u8];
+    let mut out = [0u8];
+    let r = patch::run(&m, &d, 256, q, 0, &mut work, 20, &mut out);
+    n == 1
+        && fit
+        && r.code == 0
+        && r.cursor.steps == 20
+        && r.cursor.control == q
+        && r.cursor.last == 255
+        && out[0] == 255
+        && work[0] == 255
+}
+example near_max() admits true;

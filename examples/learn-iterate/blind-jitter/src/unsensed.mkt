@@ -1,0 +1,418 @@
+fn quotient(x: usize, d: usize) -> usize
+    requires 1 <= d && d <= 8
+    ensures result == q(x as int, d as int)
+{
+    if d == 1 {
+        x
+    } else if d == 2 {
+        x / 2
+    } else if d == 3 {
+        x / 3
+    } else if d == 4 {
+        x / 4
+    } else if d == 5 {
+        x / 5
+    } else if d == 6 {
+        x / 6
+    } else if d == 7 {
+        x / 7
+    } else {
+        x / 8
+    }
+}
+
+fn remainder(x: usize, d: usize) -> usize
+    requires 1 <= d && d <= 8
+    ensures result == r(x as int, d as int) && result < d
+{
+    if d == 1 {
+        0
+    } else if d == 2 {
+        x % 2
+    } else if d == 3 {
+        x % 3
+    } else if d == 4 {
+        x % 4
+    } else if d == 5 {
+        x % 5
+    } else if d == 6 {
+        x % 6
+    } else if d == 7 {
+        x % 7
+    } else {
+        x % 8
+    }
+}
+
+pub fn decode(alpha: &[i64], x: usize, emit: &mut [i64]) {
+    let m = alpha.len();
+    let mut y = x;
+    let mut i = 0usize;
+    while i < emit.len()
+        invariant i <= emit.len()
+        invariant forall |j in 0..i| emit[j] == at(alpha, x as int, j as int)
+        invariant forall |j in i..emit.len()|
+            digit(x as int, m as int, j as int) == digit(y as int, m as int, j - i)
+        decreases emit.len() - i
+    {
+        proof {
+            shift(x as int, m as int, i as int, y as int, emit.len());
+        }
+        let v = alpha[remainder(y, m)];
+        assert v == at(alpha, x as int, i as int);
+        proof {
+            install(emit@, alpha@, x as int, i as int, v);
+        }
+        emit[i] = v;
+        y = quotient(y, m);
+        i = i + 1;
+    }
+}
+fn check(log: &[Reading], emit: &[i64], d: usize, m: usize) -> bool
+    ensures result == latent::ready(log, emit, d as int, m as int)
+{
+    if d == 0 || d > 8 || d != emit.len() || log.len() >= m / 8 {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < log.len()
+        invariant i <= log.len()
+        invariant forall |j in 0..i| latent::valid(log[j])
+        decreases log.len() - i
+    {
+        let h = log[i];
+        if h.lo > h.hi || h.hi == usize::MAX {
+            assert !latent::valid(log[i]);
+            return false;
+        }
+        proof {
+            next_log(log@, i as int);
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn count(m: usize, d: usize) -> usize
+    requires 1 <= m && m <= 8 && 1 <= d && d <= 8
+    ensures result == gap::power(m as int, d as int) && result <= 16777216
+{
+    let mut i = 0usize;
+    let mut v = 1usize;
+    while i < d
+        invariant i <= d && 1 <= v && v <= cap(i as int)
+        invariant v == gap::power(m as int, i as int)
+        decreases d - i
+    {
+        proof {
+            advance(v as int, m as int, i as int);
+        }
+        assert gap::power(m as int, i + 1) == m * gap::power(m as int, i as int);
+        v = v * m;
+        i = i + 1;
+    }
+    v
+}
+
+fn populate(alpha: &[i64], p: &mut [i64], n: usize)
+    requires 1 <= alpha.len() && alpha.len() <= 8 && n <= p.len()
+    ensures filled(p, alpha, n as int)
+{
+    let mut i = 0usize;
+    let mut row = [0i64; 8];
+    while i < n
+        invariant i <= n
+        invariant forall |j in 0..i| p[j] == at(alpha, j / 8, j % 8)
+        decreases n - i
+    {
+        decode(&alpha, i / 8, &mut row);
+        let v = row[i % 8];
+        assert v == at(alpha, i / 8, i % 8);
+        proof {
+            add(p@, alpha@, i as int, v);
+        }
+        p[i] = v;
+        i = i + 1;
+    }
+}
+
+pub fn learn(
+    log: &[Reading],
+    alpha: &[i64],
+    budget: usize,
+    qry: Query,
+    fast: bool,
+    emit: &mut [i64],
+    a: &mut [usize],
+    grid: &mut [usize],
+    pool: &mut [i64],
+    fits: &mut [Fit],
+) -> Joint {
+    let empty = Explanation { sensor: 0, law: Witness { model: 0, state: 0, prediction: 0 } };
+    let invalid = Joint { status: 0, first: empty, second: empty };
+    if alpha.len() == 0 || alpha.len() > 8 || !check(&log, &emit, a.len(), grid.len()) {
+        return invalid;
+    }
+    let d = a.len();
+    let n = count(alpha.len(), d);
+    if 8 * n > pool.len() || n > fits.len() {
+        return invalid;
+    }
+    populate(&alpha, &mut pool, 8 * n);
+    let mut i = 0usize;
+    let mut found = false;
+    let mut first = empty;
+    while i < n
+        invariant i <= n && latent::ready(log, emit, a.len(), grid.len())
+        invariant found ==> witness(log, pool, alpha.len(), d as int, budget as int, qry, first)
+        invariant !found ==> first.law.prediction == 0
+        invariant verified(
+            log,
+            pool,
+            d as int,
+            budget as int,
+            qry,
+            fits,
+            i as int,
+            found,
+            first.law.prediction as int,
+        )
+        decreases n - i
+    {
+        decode(&alpha, i, &mut emit);
+        proof {
+            identify(pool@, alpha@, emit@, i as int, n as int);
+        }
+        let f = latent::learn(&log, &emit, budget, qry, fast, &mut a, &mut grid);
+        assert f.status != 0;
+        let was = found;
+        let old_value = first.law.prediction;
+        if f.status >= 2 {
+            let w = Explanation { sensor: i, law: f.first };
+            assert witness(log, pool, alpha.len(), d as int, budget as int, qry, w);
+            if f.status == 3 {
+                return Joint {
+                    status: 3,
+                    first: w,
+                    second: Explanation { sensor: i, law: f.second },
+                };
+            }
+            if found && first.law.prediction != w.law.prediction {
+                return Joint { status: 3, first: first, second: w };
+            }
+            first = w;
+            found = true;
+        }
+        assert latent::certified(log, emit, budget as int, qry, f);
+        assert emit@ == pool@.subrange(8 * i, 8 * i + d);
+        assert agrees(
+            log,
+            pool,
+            d as int,
+            budget as int,
+            qry,
+            i as int,
+            f,
+            found,
+            first.law.prediction as int,
+        );
+        proof {
+            merge(
+                log@,
+                pool@,
+                d as int,
+                budget as int,
+                qry,
+                i as int,
+                fits@,
+                f,
+                was,
+                old_value as int,
+                found,
+                first.law.prediction as int,
+            );
+        }
+        fits[i] = f;
+        i = i + 1;
+    }
+    Joint { status: if found { 2 } else { 1 }, first: first, second: empty }
+}
+
+pub fn trace(
+    log: &[Reading],
+    alpha: &[i64],
+    budget: usize,
+    qry: Query,
+    e: Explanation,
+    fast: bool,
+    emit: &mut [i64],
+    a: &mut [usize],
+    grid: &mut [usize],
+    path: &mut [Hop],
+) -> bool {
+    if alpha.len() == 0
+        || alpha.len() > 8
+        || emit.len() == 0
+        || emit.len() > 8
+        || e.sensor >= count(alpha.len(), emit.len()) {
+        return false;
+    }
+    decode(&alpha, e.sensor, &mut emit);
+    latent::trace(&log, &emit, budget, qry, e.law, fast, &mut a, &mut grid, &mut path)
+}
+
+// A two-cycle is forced by revisiting the first label. Renaming the
+// two hidden states leaves the observations unchanged.
+fn cycle(fast: bool) -> bool {
+    let z = Witness { model: 0, state: 0, prediction: 0 };
+    let mut fits = [Fit { status: 0, first: z, second: z }; 4];
+    let mut pool = [99i64; 32];
+    let mut emit = [99i64; 2];
+    let mut a = [9usize; 2];
+    let mut grid = [0usize; 32];
+    let mut path = [Hop { source: 9, delay: 9 }; 3];
+    let alpha = [11i64, -7];
+    let u = Reading { lo: 2, hi: 4, value: -7 };
+    let log = [u, Reading { lo: 2, hi: 4, value: 11 }, u];
+    let q = Query { tick: 13, hidden: false };
+    let f = learn(&log, &alpha, 0, q, fast, &mut emit, &mut a, &mut grid, &mut pool, &mut fits);
+    let valid = trace(&log, &alpha, 0, q, f.first, fast, &mut emit, &mut a, &mut grid, &mut path);
+    if f.status != 2
+        || f.first.law.prediction != 11
+        || fits[0].status != 1
+        || fits[1].status != 2
+        || fits[2].status != 2
+        || fits[3].status != 1
+        || !valid {
+        return false;
+    }
+    if a[0] != 1 || a[1] != 0 || path[1].delay != 3 || path[2].delay != 3 {
+        return false;
+    }
+    let h = Query { tick: 13, hidden: true };
+    let g = learn(&log, &alpha, 0, h, fast, &mut emit, &mut a, &mut grid, &mut pool, &mut fits);
+    let ok1 = trace(&log, &alpha, 0, h, g.first, fast, &mut emit, &mut a, &mut grid, &mut path);
+    let ok2 = trace(&log, &alpha, 0, h, g.second, fast, &mut emit, &mut a, &mut grid, &mut path);
+    g.status == 3
+        && g.first.sensor != g.second.sensor
+        && g.first.law.prediction != g.second.law.prediction
+        && ok1
+        && ok2
+}
+example cycle(false) admits true;
+example cycle(true) admits true;
+
+fn noise() -> bool {
+    let z = Witness { model: 0, state: 0, prediction: 0 };
+    let mut fits = [Fit { status: 0, first: z, second: z }; 2];
+    let mut pool = [9i64; 16];
+    let mut emit = [0i64; 1];
+    let mut a = [0usize; 1];
+    let mut grid = [0usize; 32];
+    let mut path = [Hop { source: 9, delay: 9 }; 3];
+    let alpha = [22i64, -7];
+    let u = Reading { lo: 0, hi: 0, value: -7 };
+    let log = [u, Reading { lo: 2, hi: 4, value: 22 }, u];
+    let q = Query { tick: 5, hidden: false };
+    let impossible = learn(
+        &log,
+        &alpha,
+        0,
+        q,
+        true,
+        &mut emit,
+        &mut a,
+        &mut grid,
+        &mut pool,
+        &mut fits,
+    );
+    let f = learn(&log, &alpha, 1, q, true, &mut emit, &mut a, &mut grid, &mut pool, &mut fits);
+    let g = learn(&log, &alpha, 2, q, true, &mut emit, &mut a, &mut grid, &mut pool, &mut fits);
+    let ok1 = trace(&log, &alpha, 1, q, f.first, true, &mut emit, &mut a, &mut grid, &mut path);
+    let ok2 = trace(&log, &alpha, 0, q, f.first, true, &mut emit, &mut a, &mut grid, &mut path);
+    let ok3 = trace(
+        &log,
+        &alpha,
+        1,
+        q,
+        Explanation { sensor: 2, law: f.first.law },
+        true,
+        &mut emit,
+        &mut a,
+        &mut grid,
+        &mut path,
+    );
+    impossible.status == 1
+        && f.status == 2
+        && f.first.sensor == 1
+        && f.first.law.prediction == -7
+        && g.status == 3
+        && g.first.law.prediction != g.second.law.prediction
+        && ok1
+        && !ok2
+        && !ok3
+}
+example noise() admits true;
+
+fn invalid() -> bool {
+    let z = Witness { model: 0, state: 0, prediction: 0 };
+    let mut fits = [Fit { status: 0, first: z, second: z }; 2];
+    let mut pool = [9i64; 16];
+    let mut emit = [0i64; 1];
+    let mut a = [0usize; 1];
+    let mut grid = [0usize; 16];
+    let alpha = [22i64, -7];
+    let log = [Reading { lo: 3, hi: 2, value: -7 }];
+    let q = Query { tick: 5, hidden: false };
+    let r = learn(&log, &alpha, 0, q, true, &mut emit, &mut a, &mut grid, &mut pool, &mut fits);
+    let s = learn(
+        &log[0..0],
+        &alpha,
+        0,
+        q,
+        true,
+        &mut emit,
+        &mut a,
+        &mut grid,
+        &mut pool[0..15],
+        &mut fits,
+    );
+    let t = learn(
+        &log[0..0],
+        &alpha,
+        0,
+        q,
+        true,
+        &mut emit,
+        &mut a,
+        &mut grid,
+        &mut pool,
+        &mut fits[0..1],
+    );
+    let u = learn(
+        &log[0..0],
+        &alpha[0..0],
+        0,
+        q,
+        true,
+        &mut emit,
+        &mut a,
+        &mut grid,
+        &mut pool,
+        &mut fits,
+    );
+    let v = learn(
+        &log[0..0],
+        &alpha,
+        0,
+        q,
+        true,
+        &mut emit,
+        &mut a,
+        &mut grid,
+        &mut pool,
+        &mut fits,
+    );
+    r.status == 0 && s.status == 0 && t.status == 0 && u.status == 0 && v.status == 3
+}
+example invalid() admits true;

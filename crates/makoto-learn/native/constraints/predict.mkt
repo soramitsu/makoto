@@ -1,0 +1,66 @@
+// Each varying place has its own three addresses and its own polynomial.
+// Coefficients are forward differences in the binomial basis modulo five.
+// Four is the value reserved for an undetermined answer.
+#[derive(Copy)]
+struct Axis { field: usize, scale: u64 }
+
+#[derive(Copy)]
+struct Projection {
+    axes: [Axis; 3],
+    coefficients: [u8; 64],
+    constant: bool,
+}
+
+struct Constraints {
+    ready: bool,
+    used: usize,
+    parts: [Projection; 16],
+}
+
+fn empty_model() -> Constraints {
+    let axis = Axis { field: FIELDS, scale: 1 };
+    let blank = Projection { axes: [axis; 3], coefficients: [0; 64], constant: true };
+    Constraints { ready: false, used: 0, parts: [blank; 16] }
+}
+
+fn binomials(x: u64) -> [u32; 4] {
+    if x == 0 { return [1, 0, 0, 0]; }
+    if x == 1 { return [1, 1, 0, 0]; }
+    if x == 2 { return [1, 2, 1, 0]; }
+    return [1u32, 3, 3, 1];
+}
+
+fn evaluate(p: &Projection, a: u64, b: u64, c: u64) -> u32 {
+    let x = binomials(a);
+    let y = binomials(b);
+    let z = binomials(c);
+    let mut total = 0u32;
+    for i in 0usize..64 {
+        let basis = x[i % 4] *% y[(i / 4) % 4] *% z[(i / 16) % 4];
+        total = total +% (p.coefficients[i] as u32) *% basis;
+    }
+    total % 5
+}
+
+fn predict(model: &Constraints, row: &[u64; FIELDS]) -> Option<u32> {
+    if !model.ready { return None; }
+    let mut word = 0u32;
+    let mut place = 1u32;
+    for j in 0usize..16 {
+        let p = model.parts[j];
+        let mut answer = p.coefficients[0] as u32;
+        if !p.constant {
+            let mut x = [0u64; 3];
+            for k in 0usize..3 {
+                let axis = p.axes[k];
+                if axis.field >= FIELDS || axis.scale == 0 { return None; }
+                x[k] = (row[axis.field] / axis.scale) % 4;
+            }
+            answer = evaluate(&p, x[0], x[1], x[2]);
+        }
+        if answer >= 4 { return None; }
+        word = word +% place *% answer;
+        place = place *% 4;
+    }
+    Some(word)
+}

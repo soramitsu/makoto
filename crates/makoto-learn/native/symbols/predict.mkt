@@ -1,0 +1,55 @@
+// All input and output symbols have 16 possible values. Two slots
+// advance with the output place and the third repeats one symbol.
+#[derive(Copy)]
+struct Slot { field: usize, upper: bool }
+
+struct Symbols {
+    ready: bool,
+    slots: [Slot; 3],
+    used: usize,
+    ties: usize,
+    table: [u8; 4096],
+}
+
+fn empty_model() -> Symbols {
+    let missing = Slot { field: FIELDS, upper: false };
+    Symbols { ready: false, slots: [missing; 3], used: 0, ties: 0, table: [16; 4096] }
+}
+
+fn portion(value: u64, upper: bool) -> u64 {
+    if upper { return value / 4294967296; }
+    value % 4294967296
+}
+
+fn key(a: u64, b: u64, c: u64) -> usize {
+    ((a % 16 +% (b % 16) *% 16 +% (c % 16) *% 256) as% usize) % 4096
+}
+
+fn lookup(model: &Symbols, first: u64, second: u64, repeated: u64) -> Option<u32> {
+    let mut a = first;
+    let mut b = second;
+    let mut place = 1u64;
+    let mut word = 0u64;
+    for j in 0usize..8 {
+        let index = key(a, b, repeated);
+        if index >= 4096 { return None; }
+        let y = model.table[index];
+        if y >= 16 { return None; }
+        word = word +% (y as u64) *% place;
+        place = place *% 16;
+        a = a / 16;
+        b = b / 16;
+    }
+    Some(word as% u32)
+}
+
+fn predict(model: &Symbols, row: &[u64; FIELDS]) -> Option<u32> {
+    if !model.ready { return None; }
+    let mut values = [0u64; 3];
+    for j in 0usize..3 {
+        let slot = model.slots[j];
+        if slot.field >= FIELDS { return None; }
+        values[j] = portion(row[slot.field], slot.upper);
+    }
+    lookup(&model, values[0], values[1], values[2])
+}

@@ -1,0 +1,101 @@
+lemma reduce(x: int, k: int, r: int)
+    requires x == k * 4294967296 + r && k >= 0 && 0 <= r && r < 4294967296
+    ensures x % 4294967296 == r
+{}
+
+// The low 32 bits are the small residual when the full product is
+// exactly rank complete words plus a residual less than the factor.
+lemma mod_word(d: int, m: int, width: int, rank: int, e: int)
+    requires d == rank * width && width * m == 4294967296 + e
+    requires 0 <= rank && 0 <= e && rank * e < m && m < 4294967296
+    ensures low_word(d, m) < m
+{
+    assert d * m == rank * (width * m);
+    assert rank * (width * m) == rank * 4294967296 + rank * e;
+    assert 0 <= rank * e;
+    reduce(d * m, rank, rank * e);
+}
+
+lemma residual(d: int, m: int, width: int, rank: int, e: int)
+    requires d == rank * width && width * m == 4294967296 + e
+    requires 0 <= width && width < 65536 && d <= 16384 && 0 <= m
+    requires rank > 0 && 0 <= e && e < width
+    ensures rank * e < m
+{
+    if m <= 16384 {
+        assert width * m < 1073741824;
+        assert false;
+    }
+    assert rank * e < rank * width;
+}
+
+pub lemma ordinary(s: State, w: Slot)
+    requires placed(s, w)
+    ensures normal(s) && stop(s) == 33
+{
+    residual(
+        distance(s.pointer as int),
+        s.factor as int,
+        w.width as int,
+        w.rank as int,
+        w.excess as int,
+    );
+    mod_word(
+        distance(s.pointer as int),
+        s.factor as int,
+        w.width as int,
+        w.rank as int,
+        w.excess as int,
+    );
+    assert s.meta % 1024 == 3;
+}
+
+pub lemma forward(s: State, i: int)
+    requires 0 <= i && i < 37 && feasible(s, i) && step(s, i) < 37
+    ensures feasible(s, step(s, i))
+    ensures normal(s) ==> step(s, i) == i + 1
+{
+    if i < 10 {} else if i == 10 {} else if i < 18 {} else if i == 18 {} else if i < 27 {} else if i
+        == 27 {} else if i < 30 {} else if i == 30 {} else if i <= 33 {} else {}
+}
+
+pub lemma prefix(s: State, pc: Seq<usize>, n: int)
+    requires 1 <= n && n <= pc.len() && pc[0] == 0
+    requires forall |j in 0..n| pc[j] < 37
+    requires forall |j in 1..n| pc[j] == step(s, pc[j - 1] as int)
+    ensures feasible(s, pc[n - 1] as int)
+    ensures normal(s) ==> pc[n - 1] == n - 1 && n <= 34
+    ensures pc[n - 1] == 33 ==> normal(s)
+    ensures pc[n - 1] >= 34 ==> !normal(s)
+    decreases n
+{
+    if n > 1 {
+        prefix(s, pc, n - 1);
+        assert pc[n - 2] < 37;
+        assert pc[n - 1] < 37;
+        assert feasible(s, pc[n - 2] as int);
+        assert pc[n - 1] == step(s, pc[n - 2] as int);
+        forward(s, pc[n - 2] as int);
+    }
+}
+
+// Every conditional in the normal helper projection is a fallthrough.
+// In particular the ordinary trace exists, independently of the
+// converse result about traces that have reached RETAB.
+pub lemma linear(s: State, i: int)
+    requires normal(s) && 0 <= i && i <= 33
+    ensures step(s, i) == (if i < 33 { i + 1 } else { 37 })
+{}
+
+pub lemma guarded_prefix(s: State, w: Slot, pc: Seq<usize>, n: int)
+    requires placed(s, w)
+    requires 1 <= n && n <= pc.len() && pc[0] == 0
+    requires forall |j in 0..n| pc[j] < 37
+    requires forall |j in 1..n| pc[j] == step(s, pc[j - 1] as int)
+    ensures pc[n - 1] == n - 1 && n <= 34
+    ensures step(s, pc[n - 1] as int) == 37 ==> pc[n - 1] == 33 && n == 34
+{
+    ordinary(s, w);
+    prefix(s, pc, n);
+    linear(s, pc[n - 1] as int);
+}

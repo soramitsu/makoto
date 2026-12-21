@@ -2,6 +2,27 @@ use super::*;
 use crate::debug;
 
 #[test]
+fn grouped_imports_keep_member_spans_and_require_services() {
+    let src = "use calico::{m, e, o, w,};";
+    let parsed = parse(FileId(2), Some(FileRole::Impl), src);
+    assert!(parsed.diags.is_empty(), "{:?}", parsed.diags);
+    let ItemKind::Use(u) = &parsed.file.items[0].kind else { panic!() };
+    assert_eq!(u.module.name, "calico");
+    let names: Vec<_> = u.names().iter().map(|n| &src[n.span.lo as usize..n.span.hi as usize]).collect();
+    assert_eq!(names, ["m", "e", "o", "w"]);
+    let old = crate::profile::constructs_beyond_0_1(&parsed.file);
+    assert_eq!(old.len(), 1);
+    assert_eq!(old[0].code, codes::UNEXPECTED_TOKEN);
+    for bad in [
+        "use m::{};", "use m::{,x};", "use m::{x,,y};", "use m::{x y};", "use m::{x,*};",
+        "use m::n::{x};", "use m::{n::x};", "use std::m::n::{x};", "use m::{x}::y;", "pub use m::{x};",
+    ] {
+        let parsed = parse(FileId(2), Some(FileRole::Impl), bad);
+        assert!(parsed.diags.has_errors(), "accepted {bad}");
+    }
+}
+
+#[test]
 fn standard_library_qualification_is_a_services_feature() {
     let src = "use std :: cmp :: max;
                fn choose(a: std::num::Word) -> u8 {

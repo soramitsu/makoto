@@ -1,0 +1,63 @@
+// Each matching rule edits the entire answer. A condition may mention
+// any subset of the observed input parts, positively or negatively.
+const RULES: usize = 8192;
+const OUTSIDE: u64 = 4294967296;
+
+#[derive(Copy)]
+struct Rule {
+    yes: u128,
+    no: u128,
+    change: u32,
+}
+
+struct Frozen {
+    moves: Moves,
+    base: u32,
+    used: usize,
+    rules: [Rule; RULES],
+}
+
+fn empty_model() -> Frozen {
+    let blank = Rule { yes: 0, no: 0, change: 0 };
+    Frozen { moves: empty_moves(), base: 0, used: 0, rules: [blank; RULES] }
+}
+
+fn apply_edits(model: &Frozen, active: u128) -> u64 {
+    let mut word = model.base;
+    let n = model.used;
+    if n > RULES { return OUTSIDE; }
+    for i in 0usize..n {
+        let rule = model.rules[i];
+        if (active & rule.yes) == rule.yes && (active & rule.no) == 0 {
+            word = word ^ rule.change;
+        }
+    }
+    word as u64
+}
+
+fn predict(model: &Frozen, row: &[u64; FIELDS]) -> u64 {
+    match selectors(&model.moves, &row) {
+        Some(mask) => apply_edits(&model, mask),
+        None => OUTSIDE,
+    }
+}
+
+#[test]
+fn match_all_selectors() {
+    let mut model = empty_model();
+    let top = 1u128 <<% 127;
+    let lower = top -% 1;
+    model.base = 13;
+    model.used = 2;
+    model.rules[0] = Rule { yes: lower, no: top, change: 8 };
+    model.rules[1] = Rule { yes: top | lower, no: 0, change: 4294967295 };
+    let absent = apply_edits(&model, lower);
+    let present = apply_edits(&model, top | lower);
+    assert absent == 5 && present == 4294967282;
+    for i in 0u32..127 {
+        let missing = lower ^ (1u128 <<% i);
+        let a = apply_edits(&model, missing);
+        let b = apply_edits(&model, top | missing);
+        assert a == 13 && b == 13;
+    }
+}

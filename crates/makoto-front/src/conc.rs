@@ -36,7 +36,7 @@ impl Callbacks {
         let mut task_import = false;
         for it in &file.items {
             match &it.kind {
-                I::Use(u) if u.module.name == "std" && u.name.name == "task" => task_import = true,
+                I::Use(u) if u.module.name == "std" && u.names().iter().any(|n| n.name == "task") => task_import = true,
                 I::Fn(f) if f.generics.is_none() => {
                     let uses = f.clauses.iter().find(|c| matches!(c.kind, a::ClauseKind::Uses(_))).cloned();
                     signatures.insert(f.name.name.clone(), (f.ret.clone(), uses));
@@ -203,6 +203,7 @@ impl Enclosing<'_> {
         };
         self.lifted.push(item(
             I::Fn(a::FnItem {
+                constant: None,
                 partial: None,
                 name: name.clone(),
                 generics: None,
@@ -465,6 +466,16 @@ mod tests {
             .unwrap()
             .iter()
             .any(|s| matches!(&s.kind, StmtKind::WithLock {mutex, ..} if !mutex.proj.is_empty())));
+    }
+    #[test]
+    fn grouped_imports_bring_the_task_namespace_into_scope() {
+        checked(
+            "use std::{task};
+            fn run() {}
+            fn main() uses thread, alloc {
+                match task::spawn(move || run()) { Ok(t) => task_detach(t), Err(_) => {} }
+            }",
+        );
     }
     #[test]
     fn spawned_callback_captures_a_value_and_consumes_the_handle() {

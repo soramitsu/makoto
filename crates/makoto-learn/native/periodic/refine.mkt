@@ -1,0 +1,100 @@
+// Optional second pass over the same observations. Cluster the number
+// of incorrect positions per record before fitting on the closer group.
+struct Refinement {
+    kept: usize,
+    cut: usize,
+    changed: bool,
+}
+
+fn distance(a: u32, b: u32) -> usize {
+    let mut x = a;
+    let mut y = b;
+    let mut errors = 0usize;
+    for k in 0usize..32 {
+        if x % 2 != y % 2 { errors = errors +% 1; }
+        x = x / 2;
+        y = y / 2;
+    }
+    errors
+}
+
+// Maximize sum(group total squared / group size). Subtracting this
+// from the fixed sum of squared distances gives within-group error.
+fn separate(hist: &[usize; 33], count: usize) -> usize {
+    if count > 1048576 { return 32; }
+    let mut total = 0u64;
+    for i in 0usize..33 {
+        total = total +% (i as u64) *% (hist[i] as u64);
+    }
+    let mut best = 0u64;
+    let mut cut = 32usize;
+    let mut n = 0usize;
+    let mut sum = 0u64;
+    for i in 0usize..32 {
+        n = n +% hist[i];
+        sum = sum +% (i as u64) *% (hist[i] as u64);
+        if n == 0 || n >= count { continue; }
+        let m = count - n;
+        let rest = total -% sum;
+        let score = (sum *% sum *% UNIT / (n as u64)) +%
+                    (rest *% rest *% UNIT / (m as u64));
+        if score > best { best = score; cut = i; }
+    }
+    cut
+}
+
+// The caller supplies its current predictor. The returned fit replaces
+// it in place. This experiment does not consult a validation set.
+fn refine(model: &mut Periodic, labels: &[u32; TRAIN_ROWS], count: usize, layout: u8) -> Refinement {
+    let mut status = Refinement { kept: count, cut: 32, changed: false };
+    if !model.ready || count == 0 || count > TRAIN_ROWS || count > 1048576 { return status; }
+    let mut hist = [0usize; 33];
+    let mut errors = [0usize; TRAIN_ROWS];
+    for i in 0usize..count {
+        let row = training_row(i, layout);
+        match predict(&model, &row) {
+            Some(word) => {
+                let d = distance(word, labels[i]);
+                if d >= 33 { return status; }
+                hist[d] = hist[d] +% 1;
+                errors[i] = d;
+            }
+            None => { return status; }
+        }
+    }
+    let cut = separate(&hist, count);
+    if cut >= 32 { return status; }
+    status.cut = cut;
+    let mut cols = [Column { value: [0; TRAIN_ROWS], top: 0 }; FIELDS];
+    collect(&mut cols, count, layout);
+    let mut costs = Costs { terms: [0; VALUES], field: length(FIELDS as u64) };
+    for i in 0usize..VALUES {
+        costs.terms[i] = (i as u64) *% length(i as u64);
+    }
+    let mut report = Report { fields: FIELDS, tried: 0, depth: 0, errors: count };
+    let mut start = [0usize; TRAIN_ROWS];
+    for i in 0usize..count {
+        // NODES is outside every tree. These rows reach no region.
+        if errors[i] > cut {
+            start[i] = NODES;
+            status.kept = status.kept -% 1;
+        }
+    }
+    model.ready = false;
+    model.used = 0;
+    let mut scale = 2147483648u32;
+    for j in 0usize..32 {
+        if scale == 0 { return status; }
+        let mut s = Sample { count: count, owner: start, vote: [0; TRAIN_ROWS], depth: [0; NODES] };
+        for i in 0usize..count {
+            s.vote[i] = if labels[i] / scale % 2 == 1 { ONE } else { 1u64 };
+        }
+        let ok = grow(&mut model.trees[j], &cols, &mut s, &costs, &mut report);
+        if !ok { return status; }
+        model.used = model.used +% model.trees[j].size;
+        scale = scale / 2;
+    }
+    model.ready = true;
+    status.changed = true;
+    status
+}

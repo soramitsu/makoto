@@ -34,7 +34,7 @@ fn graph_filter_keeps_messages_from_silent_senders() {
             }
         );
         assert_eq!(model.predict_flat(&pair(4, 9)).unwrap(), [4]);
-        assert_eq!(model.predict_flat(&pair(0, 4)).unwrap(), []);
+        assert!(model.predict_flat(&pair(0, 4)).unwrap().is_empty());
         let mut big = pair(210, 42);
         big.edges.push([0, 1]);
         assert_eq!(model.predict(&big).unwrap(), [vec![0], vec![255]]);
@@ -144,7 +144,7 @@ fn a_tree_parent_still_sees_omitted_children() {
             node(245, Some(0), Some(1)),
         ];
         assert_eq!(model.predict_flat(&heldout).unwrap(), [9, 255]);
-        assert_eq!(model.predict_flat(&[node(4, None, None)]).unwrap(), []);
+        assert!(model.predict_flat(&[node(4, None, None)]).unwrap().is_empty());
     }
 }
 

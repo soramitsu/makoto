@@ -17,7 +17,9 @@ pub(super) fn channels(p: &Program, id: FnId) -> Option<Channels> {
     let rooted = f.params.last().is_some_and(|a| {
         a.mode == ParamMode::Value && f.locals[a.local.index()].ty == Ty::Int(IntTy::U32)
     });
-    let columns = &f.params[..f.params.len() - usize::from(rooted)];
+    let steps =
+        super::super::sequence::has_steps(f) && super::super::rows::Rows::read(p, &f.ret).is_some();
+    let columns = &f.params[..f.params.len() - usize::from(rooted || steps)];
     let output = if rooted && f.ret == Ty::Int(IntTy::U8) {
         None
     } else {
@@ -73,13 +75,19 @@ fn matrix(data: &Json, width: usize, field: &str) -> Result<Vec<Vec<u8>>, String
 }
 
 impl Channels {
-    fn decode(self, data: &Json, remaining: &mut usize) -> Result<Graph, String> {
+    fn decode(self, data: &Json, remaining: &mut usize, steps: bool) -> Result<Graph, String> {
         let capacity = self.output.and_then(|o| o.node_limit());
-        let keys = 2 + usize::from(self.edges > 0) + usize::from(capacity.is_none());
+        let keys =
+            2 + usize::from(steps) + usize::from(self.edges > 0) + usize::from(capacity.is_none());
         if data.as_object().is_none_or(|obj| obj.len() != keys) {
-            return Err(
-                if capacity.is_some() {"expected nodes and edges without a root, and edge_features only for attributed edges"} else {"expected nodes, edges, root and one feature row per attributed edge"}.into(),
-            );
+            let expected = if steps {
+                "expected nodes, edges, steps and edge_features only for attributed edges"
+            } else if capacity.is_some() {
+                "expected nodes and edges without a root, and edge_features only for attributed edges"
+            } else {
+                "expected nodes, edges, root and one feature row per attributed edge"
+            };
+            return Err(expected.into());
         }
         let n = data["nodes"].as_array().ok_or("expected nodes")?.len();
         let rows = data["edges"].as_array().ok_or("expected edges")?;
@@ -200,17 +208,35 @@ impl Channels {
 }
 
 pub(super) fn train(t: &Training<'_>, c: Channels, hops: usize) -> Result<Structured, String> {
-    let rows = dynamic::examples(t.sampling, |i, rng| c.generate(i, rng))?;
+    let steps = super::super::sequence::has_steps(t.program.func(t.teacher));
+    let rows = dynamic::examples(t.sampling, |i, rng| {
+        let mut data = c.generate(i, rng);
+        if steps {
+            data["steps"] = json!([0, 1, 2, 7, 255, 256, 257, 513][i % 8]);
+        }
+        data
+    })?;
     let mut remaining = dynamic::MAX_VALUES;
     let graphs = rows
         .iter()
         .enumerate()
         .map(|(i, row)| {
-            c.decode(row, &mut remaining)
+            c.decode(row, &mut remaining, steps)
                 .map_err(|e| format!("graph row {i}: {e}"))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let arguments = graphs.iter().map(|g| c.arguments(g)).collect();
+    let arguments = graphs
+        .iter()
+        .zip(&rows)
+        .enumerate()
+        .map(|(i, (g, row))| {
+            let mut args = c.arguments(g);
+            if steps {
+                args.push(super::super::sequence::steps(row, i)?);
+            }
+            Ok::<_, String>(args)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let mut fit =
         Structured::new_with_output(t, arguments, dynamic::input_digest(&rows), c.output)?;
     if let Some(layout) = c.output {

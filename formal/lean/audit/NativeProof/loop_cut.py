@@ -12,7 +12,7 @@ fails with an error located in that module (not the failure of a named
 theorem). That shows the proof depends on each flag; the weakened Rust is never
 compiled or run. SHAPE is the SHA-256 of the selected labeled text of the
 listed items after reverting recognized weakenings; some items also supply
-flags, while the Core declarations, the interpreter functions, `init_after`,
+flags, while the Core declarations, the interpreter functions,
 `names::version` and `alloc` contribute only text to it. An unexpected change
 to that text requires a review of the model; the semantics itself is not
 extracted. Shape controls check that changes no flag recognizes are detected.
@@ -24,37 +24,44 @@ import hashlib
 from pathlib import Path
 
 from assumption_ledger import item, TOKENS
+from loop_goals import INITIALIZATION, check_initialization
 from source_mutations import check_mutations
 
 HERE = Path(__file__).resolve().parent
 CRATES = HERE.parents[3] / 'crates'
 OUTPUT = HERE / 'LoopCutSource.lean'
 
-# Complete items: Ukehi's cut, `init_after` and allocator, the Core statement
+# Complete items: Ukehi's cut and allocator, the Core statement
 # forms, the validator rules for a loop condition, and the interpreter's
 # statement semantics. The Lean `Block` relation is meant to admit every
 # caller-slot effect on normal completion of validated rules-1 Core;
 # that was checked by comparing code, and these items are pinned as text only.
 ITEMS = {
-    'ukehi/src/symex.rs': ['modified_set', 'init_after', 'while_', 'alloc_at', 'alloc'],
+    'ukehi/src/symex.rs': ['modified_set', 'while_', 'alloc_at', 'alloc'],
     'ukehi/src/names.rs': ['version'],
     'ukehi/src/enumerate.rs': ['enumerate', 'enumerate_with', 'admit'],
-    'ukehi/src/profile.rs': ['first_02_construct', 'hit', 'done', 'program', 'args', 'block', 'stmt'],
+    'ukehi/src/profile.rs': ['first_02_construct', 'hit', 'done', 'program', 'args', 'place', 'block', 'stmt'],
     'makoto-core/src/exec.rs': ['StmtKind', 'SwitchArm', 'Pattern', 'Rvalue', 'Operand', 'Place', 'Arg',
-                                'GhostKind', 'GhostArm', 'StmtKind::is_02', 'Rvalue::is_02', 'Intrinsic::is_02'],
+                                'GhostKind', 'GhostArm', 'StmtKind::is_02', 'Rvalue::is_02', 'Intrinsic::is_02',
+                                'Proj', 'Proj::is_02'],
     'makoto-core/src/host.rs': ['needs_external_runtime', 'is_02'],
     'makoto-validate/src/validate.rs': ['validate_partial', 'run', 'V::is_copy', 'is_copy_in',
                                         'operand', 'mismatch', 'stmt', 'loop_round'],
     # The interpreter now runs blocks on a stack of continuations. Include
     # both operand paths, scratch and shared loans and the commit of writes.
     'makoto-interp/src/exec.rs': ['switch_matches', 'enter', 'run_frames', 'loop_step', 'operand',
-                                  'operand_slot', 'slot_value', 'borrow_place', 'read_place', 'write_place',
+                                  'operand_slot', 'slot_value', 'bind_arguments', 'borrow_place', 'project',
+                                  'read_place', 'write_place',
                                   'rvalue', 'stmt', 'bind_args', 'complete_call', 'call', 'intrinsic',
                                   'ghost', 'ghost_steps', 'assert_forall'],
+    # A recursive fold requires a Variant/Deref projection excluded by
+    # rules 1. Keep that condition and the dispatch that uses it in scope.
+    'makoto-interp/src/exec/fold.rs': ['eligible', 'body_eligible', 'depth'],
     'makoto-interp/src/builtins.rs': ['is_console_01'],
-    'makoto-interp/src/value.rs': ['Slot', 'value', 'take_value', 'value_mut', 'snapshot', 'shared_loan'],
+    'makoto-interp/src/value.rs': ['Slot', "Slot<'_>::value", "Slot<'_>::take_value", "Slot<'_>::value_mut",
+                                  "Slot<'_>::snapshot", "Slot<'_>::shared_loan"],
 }
-SHAPE = '67454196f0f2e51ab946b5df45217d02418eb75317313a7d15f492904fbaf8ec'
+SHAPE = '468e8abfa864541ecdac77e5f3a76041bb90287ded0474956528cc355d10a1de'
 
 # The WithLock arm repeats the loan walk. Mutate just the ordinary call
 # arm so its flags keep their original meaning for the rules-1 theorem.
@@ -124,7 +131,7 @@ RULES = [
     # The cut in while_ and the allocator (symex.rs).
     ('cutHead', 'modified_set(head, &mut modified);', 'let _ = (head, &mut modified);'),
     ('cutBody', 'modified_set(body, &mut modified);', 'let _ = (body, &mut modified);'),
-    ('checkInit', 'if pre_init.contains(l) && pre.cur.get(l.index()).is_some_and(|v| v.is_some()) {',
+    ('checkInit', 'if cut_mask.keeps(*l) && pre.cur.get(l.index()).is_some_and(|v| v.is_some()) {',
      'if pre.cur.get(l.index()).is_some_and(|v| v.is_some()) {'),
     ('pushCut', 'cut.push(*l);', 'let _ = l;'),
     ('clearUncut', '} else if let Some(c) = pre.cur.get_mut(l.index()) {\n                *c = None;',
@@ -163,6 +170,9 @@ def select_item(raw, name):
 
 
 def sources():
+    # The initialization analysis is shared with the countdown audit. Check
+    # its full source separately so repeated statement arms stay unambiguous.
+    check_initialization(INITIALIZATION.read_text())
     units = []
     for path, names in ITEMS.items():
         raw = (CRATES/path).read_text()
@@ -206,6 +216,9 @@ SHAPE_CONTROLS = [
     # A whole-slot copy must preserve the old value, and a completed call
     # must write back to its loaned root.
     ('        Some(self.snapshot())', '        self.take_value().map(Self::Val)'),
+    ('*self = Self::Val((*v).clone());', '*self = Self::Val(Value::Unit);'),
+    ('Proj::Field(_), Proj::Variant(1), Proj::Field(0), Proj::Deref',
+     'Proj::Field(_), Proj::Field(0)'),
     ('fr.slots[l.index()] = std::mem::replace(&mut finals[k], Slot::Uninit);',
      'fr.slots[0] = std::mem::replace(&mut finals[k], Slot::Uninit);'),
     # A write to an unrelated slot in the interpreter's `Load`.

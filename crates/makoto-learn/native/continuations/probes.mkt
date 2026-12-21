@@ -1,0 +1,210 @@
+// Measure which parts can affect which portions of the answer. The
+// masks only schedule reads and writes. Prediction uses observed values.
+const INITIAL: usize = 26;
+const EXTRA: usize = 24;
+const PROBES: usize = INITIAL + EXTRA;
+const WIDTH: usize = 16;
+
+struct Evidence {
+    initial: usize,
+    screening: usize,
+    calls: usize,
+    errors: usize,
+    columns: usize,
+    widest: usize,
+    layout: u8,
+    task: u8,
+    replay: bool,
+    prior_errors: usize,
+    added: usize,
+    examples: [u128; EXTRA],
+    collect: bool,
+}
+
+fn evidence() -> Evidence {
+    Evidence { initial: 0, screening: 0, calls: 0, errors: 0, columns: 0,
+               widest: 0, layout: 0, task: 0, replay: false, prior_errors: 0,
+               added: 0, examples: [0; EXTRA], collect: false }
+}
+
+fn remember(stats: &mut Evidence, active: u128) {
+    let n = stats.added;
+    if !stats.collect || n >= EXTRA { return; }
+    for i in 0usize..n {
+        if stats.examples[i] == active { return; }
+    }
+    stats.examples[n] = active;
+    stats.added = n +% 1;
+}
+
+fn query(model: &Frozen, stats: &mut Evidence, row: &[u64; FIELDS],
+         layout: u8, task: u8, replay: bool) -> u32 {
+    let answer = label(&row, layout, task);
+    if replay && predict(&model, &row) != (answer as u64) {
+        stats.errors = stats.errors +% 1;
+        match selectors(&model.moves, &row) {
+            Some(active) => { remember(&mut stats, active); }
+            None => {}
+        }
+    }
+    answer
+}
+
+// Locate one differing column by swapping groups of fields. Every
+// substitution is presented to the provider as a complete record.
+fn screen(model: &Frozen, stats: &mut Evidence, moves: &mut Moves,
+          layout: u8, task: u8, replay: bool) -> bool {
+    let mut selected = [false; FIELDS];
+    for index in 0usize..TRAIN_ROWS {
+        let row = training_row(index, layout);
+        let answer = query(&model, &mut stats, &row, layout, task, replay);
+        stats.initial = stats.initial +% 1;
+        let mut kept = [0u64; FIELDS];
+        for j in 0usize..FIELDS {
+            if selected[j] { kept[j] = row[j]; }
+        }
+        let base = query(&model, &mut stats, &kept, layout, task, replay);
+        stats.screening = stats.screening +% 1;
+        if base != answer {
+            let mut lo = 0usize;
+            let mut hi = FIELDS;
+            for step in 0usize..FIELDS {
+                if hi <= lo +% 1 { break; }
+                let mid = (lo +% hi) / 2;
+                let mut trial = kept;
+                for j in 0usize..FIELDS {
+                    if j < mid { trial[j] = row[j]; }
+                }
+                let y = query(&model, &mut stats, &trial, layout, task, replay);
+                stats.screening = stats.screening +% 1;
+                if y == base { lo = mid; } else { hi = mid; }
+            }
+            let col = lo;
+            let used = moves.count;
+            if col >= FIELDS || used >= LIMIT { return false; }
+            if selected[col] { return false; }
+            selected[col] = true;
+            moves.columns[used] = col;
+            moves.count = used +% 1;
+        }
+    }
+    stats.columns = moves.count;
+    for index in 0usize..TRAIN_ROWS {
+        let row = training_row(index, layout);
+        let ok = refine(&mut moves, &row);
+        if !ok { return false; }
+    }
+    arrange(&mut moves);
+    true
+}
+
+struct Plan {
+    count: usize,
+    probes: [u128; PROBES],
+    answers: [u32; PROBES],
+    impact: [u32; LIMIT],
+    order: [usize; LIMIT],
+    variable: u32,
+}
+
+fn empty_plan() -> Plan {
+    Plan { count: 0, probes: [0; PROBES], answers: [0; PROBES], impact: [0; LIMIT],
+           order: [0; LIMIT], variable: 0 }
+}
+
+fn observe(moves: &Moves, active: u128, audit: &Frozen, stats: &mut Evidence) -> u32 {
+    let row = reconstruct(&moves, active);
+    let answer = label(&row, stats.layout, stats.task);
+    stats.calls = stats.calls +% 1;
+    if stats.replay && predict(&audit, &row) != (answer as u64) {
+        stats.errors = stats.errors +% 1;
+        remember(&mut stats, active);
+    }
+    answer
+}
+
+// Prefer consecutive reads for inputs with matching observed influence.
+// When both alone give the baseline response, require the pair to
+// produce a different response. This avoids pairing unrelated inputs
+// that just happen to affect the same portion of the output.
+fn measure(plan: &mut Plan, moves: &Moves, audit: &Frozen, stats: &mut Evidence) -> bool {
+    let n = moves.count;
+    if n > LIMIT { return false; }
+    let mut all = 0u128;
+    for i in 0usize..n { all = all | (1u128 <<% (i as% u32)); }
+    plan.probes[1] = all;
+    let mut ordinary = [0u32; LIMIT];
+    let mut single = [0u32; LIMIT];
+    // Freeze the probe list before the audit gathers disagreements.
+    plan.count = if stats.collect { INITIAL } else { INITIAL +% stats.added };
+    for k in 0usize..PROBES {
+        if k >= plan.count { break; }
+        if k >= INITIAL {
+            let j = k -% INITIAL;
+            if j >= EXTRA { return false; }
+            plan.probes[k] = stats.examples[j];
+        } else if k >= 2 && k -% 2 < TRAIN_ROWS {
+            let row = training_row(k -% 2, stats.layout);
+            match selectors(&moves, &row) {
+                Some(active) => { plan.probes[k] = active; }
+                None => { return false; }
+            }
+        }
+        let active = plan.probes[k];
+        let word = observe(&moves, active, &audit, &mut stats);
+        plan.answers[k] = word;
+        for i in 0usize..n {
+            let b = 1u128 <<% (i as% u32);
+            let other = if (active & b) == 0 { active | b } else { active & (!b) };
+            let y = observe(&moves, other, &audit, &mut stats);
+            let different = (word | y) & (!(word & y));
+            plan.impact[i] = plan.impact[i] | different;
+            plan.variable = plan.variable | different;
+            if k == 0 { single[i] = y; }
+            if k >= 2 { ordinary[i] = ordinary[i] | different; }
+        }
+    }
+    // No witnessed effect is weak evidence, especially near a threshold.
+    // Retain an unclassified part until every varying output is settled.
+    for i in 0usize..n {
+        if plan.impact[i] == 0 { plan.impact[i] = plan.variable; }
+    }
+    let mut taken = [false; LIMIT];
+    let mut used = 0usize;
+    let base = plan.answers[0];
+    // Within a field put larger masks first. Fields with fewer parts
+    // precede larger ones in the order returned by arrange.
+    for round in 0usize..n {
+        if used >= n { break; }
+        let mut first = LIMIT;
+        for j in 0usize..n {
+            if !taken[j] {
+                if first < LIMIT && moves.columns[first] != moves.columns[j] { break; }
+                first = j;
+            }
+        }
+        if first >= LIMIT || used >= LIMIT { return false; }
+        plan.order[used] = first;
+        taken[first] = true;
+        used = used +% 1;
+        for j in 0usize..n {
+            if !taken[j] && moves.columns[first] != moves.columns[j]
+                && ordinary[first] != 0 && ordinary[first] == ordinary[j] {
+                let mut accept = true;
+                if single[first] == base && single[j] == base {
+                    let pair = (1u128 <<% (first as% u32)) | (1u128 <<% (j as% u32));
+                    let y = observe(&moves, pair, &audit, &mut stats);
+                    accept = y != base;
+                }
+                if accept {
+                    if used >= LIMIT { return false; }
+                    plan.order[used] = j;
+                    taken[j] = true;
+                    used = used +% 1;
+                    break;
+                }
+            }
+        }
+    }
+    used == n
+}

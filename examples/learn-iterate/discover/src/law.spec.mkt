@@ -1,0 +1,123 @@
+#[derive(Copy)]
+pub struct Transition {
+    pub x: i32,
+    pub y: i64,
+}
+
+#[derive(Copy)]
+pub struct Fit {
+    pub status: u8,
+    pub width: usize,
+}
+
+// Newton form. Each additional term has a factor for every earlier knot.
+pub spec fn value(r: Seq<Transition>, c: Seq<i64>, n: int, j: int, x: int) -> int
+    decreases n - j
+{
+    if n <= j {
+        0
+    } else if j < 0 || n > r.len() || n > c.len() {
+        0
+    } else {
+        c[j] + (x - r[j].x) * value(r, c, n, j + 1, x)
+    }
+}
+pub spec fn trajectory(r: Seq<Transition>, c: Seq<i64>, n: int, x: int, t: int) -> int
+    decreases t
+{
+    if t <= 0 { x } else { value(r, c, n, 0, trajectory(r, c, n, x, t - 1)) }
+}
+pub spec fn ordered(r: Seq<Transition>) -> bool {
+    forall |i in 1..r.len()| r[i - 1].x < r[i].x
+}
+pub spec fn fits(r: Seq<Transition>, c: Seq<i64>, n: int) -> bool {
+    n > 0
+        && n <= c.len()
+        && n <= r.len()
+        && (forall |i in 0..r.len()| value(r, c, n, 0, r[i].x as int) == r[i].y)
+}
+
+/// Run a learned law for an arbitrary number of feedback steps.
+pub fn rollout(r: &[Transition], c: &[i64], n: usize, x: i32, steps: usize) -> Option<i64>
+    ensures match result {
+        Some(v) => n > 0
+            && n <= r.len()
+            && n <= c.len()
+            && v == trajectory(r, c, n as int, x as int, steps as int),
+        None => true,
+    };
+example rollout([Transition { x: 1, y: 7 }], [7], 1, 0, 2) admits Some(7);
+example rollout([], [], 0, 0, 1) forbids Some(0);
+
+/// 2 = supported, 1 = no independent support, 0 = rejected.
+/// Only status 2 exposes an executable width. On failure discard c.
+pub fn learn(r: &[Transition], fast: bool, c: &mut [i64]) -> Fit
+    ensures result.status <= 2
+    ensures result.status != 2 ==> result.width == 0
+    ensures result.status == 2 ==> ordered(r) && fits(r, c, result.width as int)
+    ensures result.status == 2
+        ==> result.width < r.len() && (result.width == 1 || c[result.width - 1] != 0);
+example learn(
+    [Transition { x: -2, y: 4 }, Transition { x: 1, y: 4 }],
+    true,
+    [0, 0] => [4, 0],
+) admits Fit { status: 2, width: 1 };
+example learn([], false, [] => []) forbids Fit { status: 2, width: 0 };
+
+// A competing mathematical law, with unbounded integer coefficients.
+spec fn packed(r: Seq<Transition>, d: Seq<int>, m: int, j: int, x: int) -> int
+    decreases m - j
+{
+    if m <= j {
+        0
+    } else if j < 0 || m > r.len() || m > d.len() {
+        0
+    } else {
+        d[j] + (x - r[j].x) * packed(r, d, m, j + 1, x)
+    }
+}
+pub spec fn explains(r: Seq<Transition>, d: Seq<int>) -> bool {
+    d.len() > 0
+        && d.len() <= r.len()
+        && (forall |i in 0..r.len()| model(r, d, 0, r[i].x as int) == r[i].y)
+}
+spec fn term(c: Seq<i64>, n: int, j: int) -> int {
+    if j < 0 || j >= n || j >= c.len() { 0 } else { c[j] as int }
+}
+spec fn other(d: Seq<int>, j: int) -> int {
+    if j < 0 || j >= d.len() { 0 } else { d[j] }
+}
+
+pub spec fn model(r: Seq<Transition>, d: Seq<int>, j: int, x: int) -> int {
+    packed(r, d, d.len(), j, x)
+}
+
+pub spec fn iterate(r: Seq<Transition>, d: Seq<int>, x: int, t: int) -> int
+    decreases t
+{
+    if t <= 0 { x } else { model(r, d, 0, iterate(r, d, x, t - 1)) }
+}
+
+spec fn roots(r: Seq<Transition>, k: int, x: int) -> int
+    decreases k
+{
+    if k <= 0 { 1 } else if k > r.len() { 0 } else { (x - r[k - 1].x) * roots(r, k - 1, x) }
+}
+pub spec fn alternative(r: Seq<Transition>, c: Seq<i64>, n: int, x: int) -> int {
+    value(r, c, n, 0, x) + roots(r, r.len(), x)
+}
+
+/// Validate an external candidate or a restored coefficient buffer.
+pub fn certify(r: &[Transition], c: &[i64], n: usize) -> bool
+    ensures result ==> ordered(r) && fits(r, c, n as int)
+    ensures result ==> n < r.len() && (n == 1 || c[n - 1] != 0);
+example certify(
+    [Transition { x: 0, y: 0 }, Transition { x: 1, y: 1 }, Transition { x: 3, y: 3 }],
+    [0, 1],
+    2,
+) admits true;
+example certify(
+    [Transition { x: 0, y: 0 }, Transition { x: 1, y: 1 }, Transition { x: 3, y: 4 }],
+    [0, 1],
+    2,
+) forbids true;

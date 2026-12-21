@@ -1,0 +1,339 @@
+use pool::Tree;
+
+// Only provision and shutdown use the platform heap. A failed allocation
+// returns the length already created, for iterative shutdown by the caller.
+fn provision(p: &mut Option<Box<Tree>>, size: usize) -> usize
+    uses alloc
+    requires !pool::has(p)
+    ensures result <= size && pool::free(p, result as int)
+{
+    let mut i = 0usize;
+    while i < size
+        invariant i <= size && pool::free(p, i as int)
+        decreases size - i
+    {
+        let mut n = match box_try_new(Tree { supply: 0, demand: 0, left: None, right: None }) {
+            Some(v) => v,
+            None => { return i; },
+        };
+        (*n).left = mem_replace(&mut p, None);
+        proof { pool::cons(n,i as int); }
+        p = Some(n);
+        i = i + 1;
+    }
+    i
+}
+
+// Detach every link before returning the backing boxes to the OS.
+fn shutdown(p: &mut Option<Box<Tree>>, size: usize) -> bool
+    requires pool::free(p, size as int)
+    ensures result && !pool::has(p)
+{
+    let mut i = size;
+    while i > 0
+        invariant pool::free(p,i as int)
+        decreases i
+    {
+        let head = mem_replace(&mut p, None);
+        let mut n = match head {
+            Some(v) => v,
+            None => { return false; },
+        };
+        proof { pool::pop(n,i as int); }
+        p = mem_replace(&mut (*n).left, None);
+        proof { assert !pool::has(n.left) && !pool::has(n.right); }
+        i = i - 1;
+    }
+    proof { pool::empty(p); }
+    true
+}
+
+// The two reserve handlers own the same resources on entry. The
+// primary list must be empty. Moving the entire reserve costs one swap.
+#[derive(Copy)]
+enum Refill { One, All }
+
+fn take_one(p: &mut Option<Box<Tree>>, s: &mut Option<Box<Tree>>, ghost k: int)
+    requires pool::free(p,0) && pool::free(s,k) && k > 0
+    ensures pool::free(p,1) && pool::free(s,k-1)
+{
+    let head = mem_replace(&mut s,None);
+    let mut n = match head {
+        Some(v) => v,
+        None => { return; },
+    };
+    proof { pool::pop(n,k); }
+    let empty = mem_replace(&mut p,None);
+    s = mem_replace(&mut (*n).left,empty);
+    (*n).supply = 0;
+    (*n).demand = 0;
+    proof { pool::cons(n,0); }
+    p = Some(n);
+}
+
+fn take_all(p: &mut Option<Box<Tree>>, s: &mut Option<Box<Tree>>, ghost k: int)
+    requires pool::free(p,0) && pool::free(s,k) && k > 0
+    ensures pool::free(p,k) && pool::free(s,0)
+{
+    let list = mem_replace(&mut s,None);
+    s = mem_replace(&mut p,list);
+}
+
+#[derive(Copy)]
+struct Audit {
+    refills: usize,
+    failures: usize,
+    granted: usize,
+    released: usize,
+}
+
+fn exhausted(a: &mut Audit)
+    requires a.failures == 0
+    ensures a.failures == 1 && a.refills == old(a).refills
+    ensures a.granted == old(a).granted && a.released == old(a).released
+{
+    a.failures = a.failures + 1;
+}
+
+fn returned(a: &mut Audit, count: usize)
+    requires a.released == 0
+    ensures a.released == count && a.refills == old(a).refills
+    ensures a.granted == old(a).granted && a.failures == old(a).failures
+{
+    a.released = a.released + count;
+}
+
+fn refill(p: &mut Option<Box<Tree>>, s: &mut Option<Box<Tree>>, k: usize,
+          policy: Refill, audit: &mut Audit) -> usize
+    requires pool::free(p,0) && pool::free(s,k as int)
+    requires audit.failures == 0 && audit.refills <= audit.granted
+    requires audit.granted + k <= 18446744073709551615
+    ensures result <= k && (result == 0) == (k == 0)
+    ensures match policy { Refill::One => result <= 1, Refill::All => result == k, }
+    ensures pool::free(p,result as int) && pool::free(s,k-result)
+    ensures audit.granted == old(audit).granted + result && audit.released == old(audit).released
+    ensures audit.refills == old(audit).refills + (if k > 0 { 1 } else { 0 })
+    ensures audit.failures == (if k > 0 { 0 } else { 1 })
+{
+    if k == 0 {
+        exhausted(&mut audit);
+        return 0;
+    }
+    let got = match policy {
+        Refill::One => {
+            take_one(&mut p,&mut s,k as int);
+            1usize
+        },
+        Refill::All => {
+            take_all(&mut p,&mut s,k as int);
+            k
+        },
+    };
+    audit.refills = audit.refills + 1;
+    audit.granted = audit.granted + got;
+    got
+}
+
+fn orient(t: &mut Option<Box<Tree>>, r: &mut Option<Box<Tree>>, right: bool, ghost d: int)
+    requires pool::work(t,d) == d && d >= 0 && !pool::has(r)
+    ensures pool::work(t,d) >= 0 && pool::work(r,d) >= 0
+    ensures pool::work(t,d) + pool::work(r,d) == d
+{
+    if right {
+        let child = mem_replace(&mut t,None);
+        let other = mem_replace(&mut r,child);
+        t = other;
+    }
+}
+
+// Each invocation starts with the entire pool in reserve. One additional
+// request at exhaustion must preserve the tree we just built.
+fn turn(p: &mut Option<Box<Tree>>, s: &mut Option<Box<Tree>>,
+        t: &mut Option<Box<Tree>>, r: &mut Option<Box<Tree>>,
+        size: usize, policy: Refill, y: u8, zigzag: bool, audit: &mut Audit) -> [u8; 2]
+    requires pool::free(p,0) && pool::free(s,size as int) && size > 0
+    requires !pool::has(t) && !pool::has(r)
+    ensures pool::free(p,0) && pool::free(s,size as int) && !pool::has(t) && !pool::has(r)
+    ensures audit.failures == 1 && audit.granted == size && audit.released == size
+    ensures match policy { Refill::One => audit.refills == size, Refill::All => audit.refills == 1, }
+{
+    audit = Audit { refills: 0, failures: 0, granted: 0, released: 0 };
+    let mut i = 0usize;
+    let mut available = 0usize;
+    while i < size
+        invariant i <= size && available <= size-i && pool::free(p,available as int)
+        invariant pool::free(s,size-i-available) && !pool::has(r) && pool::work(t,i as int) == i
+        invariant audit.failures == 0 && audit.released == 0 && audit.granted == i+available
+        invariant audit.refills <= audit.granted
+        invariant match policy {
+            Refill::One => available == 0 && audit.refills == i,
+            Refill::All => if i == 0 { audit.refills == 0 && available == 0 }
+                           else { audit.refills == 1 && available == size-i },
+        }
+        decreases size-i
+    {
+        if available == 0 {
+            available = refill(&mut p,&mut s,size-i,policy,&mut audit);
+        }
+        let a = if i == 0 { 7u8 } else { 0u8 };
+        let b = if i == 0 { y } else { 0u8 };
+        orient(&mut t,&mut r,zigzag && i % 2 == 1,i as int);
+        let ok = pool::join(&mut p,&mut t,&mut r,a,b,available as int,i as int);
+        if !ok { return [0u8,0u8]; }
+        proof { assert pool::work(t,i+1) == 1+i; }
+        available = available-1;
+        i = i+1;
+    }
+    let left = refill(&mut p,&mut s,0,policy,&mut audit);
+    let extra = pool::join(&mut p,&mut t,&mut r,99,99,left as int,size as int);
+    if extra { return [0u8,0u8]; }
+    let root = mem_replace(&mut t,None);
+    let tree = match root {
+        Some(n) => n,
+        None => { return [0u8,0u8]; },
+    };
+    let score = pool::consume(tree,&mut s,true,size as int,0);
+    returned(&mut audit,size);
+    score
+}
+
+// A caller-selected handler is shared across every turn. Keep the clock,
+// system heap and stdout outside this entire call graph.
+fn batch(p: &mut Option<Box<Tree>>, s: &mut Option<Box<Tree>>,
+         t: &mut Option<Box<Tree>>, r: &mut Option<Box<Tree>>,
+         size: usize, reps: usize, bulk: bool, seed: u32) -> [u64; 2]
+    requires pool::free(p,0) && pool::free(s,size as int) && size > 0
+    requires !pool::has(t) && !pool::has(r)
+    ensures pool::free(p,0) && pool::free(s,size as int) && !pool::has(t) && !pool::has(r)
+{
+    let policy = if bulk { Refill::All } else { Refill::One };
+    let mut i = 0usize;
+    let mut state = seed;
+    let mut sum = 0u64;
+    let mut audit = Audit { refills: 0, failures: 0, granted: 0, released: 0 };
+    while i < reps
+        invariant i <= reps && pool::free(p,0) && pool::free(s,size as int)
+        invariant !pool::has(t) && !pool::has(r)
+        decreases reps-i
+    {
+        state = state *% 1664525u32 +% 1013904223u32;
+        let y = ((state / 65536) % 127) as u8;
+        let value = turn(&mut p,&mut s,&mut t,&mut r,size,policy,y,false,&mut audit);
+        if audit.granted != size || audit.failures != 1 || audit.released != size ||
+            audit.refills != (if bulk { 1usize } else { size }) ||
+            value[0] != 7 || value[1] != y { return [0u64,0u64]; }
+        sum = sum *% 257u64 +% (value[0] as u64) +% ((value[1] as u64)*256);
+        let other = 127u8+y;
+        let again = turn(&mut p,&mut s,&mut t,&mut r,size,policy,other,true,&mut audit);
+        if audit.granted != size || audit.failures != 1 || audit.released != size ||
+            audit.refills != (if bulk { 1usize } else { size }) ||
+            again[0] != 7 || again[1] != other { return [0u64,0u64]; }
+        sum = sum *% 257u64 +% (again[0] as u64) +% ((again[1] as u64)*256);
+        i = i+1;
+    }
+    [1u64,sum]
+}
+
+fn run(size: usize, reps: usize) -> bool
+    uses alloc, time, io
+    requires size > 0
+{
+    let mut s: Option<Box<Tree>> = None;
+    let actual = provision(&mut s,size);
+    if actual < size {
+        let cleared = shutdown(&mut s,actual);
+        return false;
+    }
+    let mut p: Option<Box<Tree>> = None;
+    let mut t: Option<Box<Tree>> = None;
+    let mut r: Option<Box<Tree>> = None;
+    let mut ok = true;
+    let mut pair = 0usize;
+    while pair < 12
+        invariant pair <= 12 && pool::free(p,0) && pool::free(s,size as int)
+        invariant !pool::has(t) && !pool::has(r)
+        decreases 12-pair
+    {
+        let first = pair%2 == 1;
+        let seed = 53u32 + (pair as u32);
+        let before = os_steady_ms();
+        let a = batch(&mut p,&mut s,&mut t,&mut r,size,reps,first,seed);
+        let middle = os_steady_ms();
+        let b = batch(&mut p,&mut s,&mut t,&mut r,size,reps,!first,seed);
+        let end = os_steady_ms();
+        if before < 0 || middle <= before || end <= middle || a[0] == 0 || b[0] == 0 || a[1] != b[1] {
+            ok = false;
+            break;
+        }
+        let left = middle-before;
+        let right = end-middle;
+        print_uint(size as u64);
+        print_str(" ");
+        print_uint(reps as u64);
+        print_str(" ");
+        print_uint(pair as u64);
+        if first { print_str(" all "); } else { print_str(" one "); }
+        print_int(if first { right } else { left });
+        print_str(" ");
+        print_int(if first { left } else { right });
+        print_str(" ");
+        print_uint(a[1]);
+        println();
+        pair = pair+1;
+    }
+    let cleared = shutdown(&mut s,size);
+    ok && cleared
+}
+
+fn main() -> u8
+    uses alloc, time, io
+{
+    print_str("nodes double_turns pair first one_ms all_ms checksum");
+    println();
+    if !run(31,131072) { return 1; }
+    if !run(131072,32) { return 2; }
+    0
+}
+
+#[test]
+fn empty_reserve()
+{
+    let mut p: Option<Box<Tree>> = None;
+    let mut s: Option<Box<Tree>> = None;
+    let mut audit = Audit { refills: 0, failures: 0, granted: 0, released: 0 };
+    let got = refill(&mut p,&mut s,0,Refill::All,&mut audit);
+    assert got == 0 && audit.refills == 0 && audit.granted == 0;
+    assert audit.failures == 1 && audit.released == 0;
+}
+
+fn exercise(size: usize)
+    uses alloc
+    requires size > 0
+{
+    let mut p: Option<Box<Tree>> = None;
+    let mut s: Option<Box<Tree>> = None;
+    let mut t: Option<Box<Tree>> = None;
+    let mut r: Option<Box<Tree>> = None;
+    let actual = provision(&mut s,size);
+    if actual == size {
+        let mut audit = Audit { refills: 0, failures: 0, granted: 0, released: 0 };
+        let first = turn(&mut p,&mut s,&mut t,&mut r,size,Refill::One,255,true,&mut audit);
+        assert audit.refills == size;
+        assert audit.granted == size && audit.failures == 1 && audit.released == size;
+        let next = turn(&mut p,&mut s,&mut t,&mut r,size,Refill::All,0,false,&mut audit);
+        assert audit.refills == 1;
+        assert audit.granted == size && audit.failures == 1 && audit.released == size;
+    }
+    let released = shutdown(&mut s,actual);
+    assert released;
+}
+
+#[test]
+fn one_slot() uses alloc {
+    exercise(1);
+}
+
+#[test]
+fn recover_after_failure() uses alloc {
+    exercise(17);
+}

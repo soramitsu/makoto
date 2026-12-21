@@ -1,0 +1,198 @@
+// Compare the three library functions. A nonzero exit means that
+// validation failed or the platform clock could not resolve a batch.
+const LIMIT: usize = 32768;
+const PAIRS: usize = 16;
+
+// Use independent random access to the original input. The oracle
+// uses wide arithmetic and reads each adjacent pair directly.
+fn check(x: &[u8], out: &mut [u16]) -> bool
+    requires x.len() == out.len()
+{
+    poison(&mut out);
+    pairs::split(&x, &mut out);
+    if !matches_oracle(&x, &out) {
+        return false;
+    }
+    poison(&mut out);
+    pairs::joined(&x, &mut out);
+    if !matches_oracle(&x, &out) {
+        return false;
+    }
+    poison(&mut out);
+    pairs::window(&x, &mut out);
+    matches_oracle(&x, &out)
+}
+
+fn poison(out: &mut [u16]) {
+    let mut i: usize = 0;
+    while i < out.len()
+        invariant i <= out.len()
+        decreases out.len() - i
+    {
+        out[i] = 65535u16;
+        i = i + 1;
+    }
+}
+
+fn matches_oracle(x: &[u8], out: &[u16]) -> bool
+    requires x.len() == out.len()
+{
+    let mut i: usize = 0;
+    while i < x.len()
+        invariant i <= x.len()
+        decreases x.len() - i
+    {
+        let value = x[i] as u32;
+        let want = if i == 0 { value + 1 } else { value + (x[i - 1] as u32) + 2 };
+        if (out[i] as u32) != want {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn all_byte_pairs() -> bool {
+    let mut a: usize = 0;
+    while a < 256
+        invariant a <= 256
+        decreases 256 - a
+    {
+        let mut b: usize = 0;
+        while b < 256
+            invariant b <= 256
+            decreases 256 - b
+        {
+            let x = [a as u8, b as u8, a as u8];
+            let mut cells = [65535u16; 3];
+            let ok = check(&x, &mut cells);
+            if !ok {
+                return false;
+            }
+            b = b + 1;
+        }
+        a = a + 1;
+    }
+    true
+}
+
+fn fill(x: &mut [u8], seed: u8) {
+    let mut value = seed;
+    let mut i: usize = 0;
+    while i < x.len()
+        invariant i <= x.len()
+        decreases x.len() - i
+    {
+        value = value *% 109u8 +% 89u8;
+        x[i] = value;
+        i = i + 1;
+    }
+}
+
+// Each batch uses the same seed for both implementations in a pair.
+fn batch(x: &mut [u8], out: &mut [u16], count: usize, seed: u8,
+         fused: bool, window: bool, checksum: &mut u64) -> i64
+    uses time
+    requires x.len() > 0 && x.len() == out.len()
+{
+    fill(&mut x, seed);
+    let mut i: usize = 0;
+    let mut k: usize = 0;
+    let mut sum = 0u64;
+    let start = os_steady_ms();
+    while i < count
+        invariant i <= count
+        invariant k < x.len() && x.len() == out.len()
+        decreases count - i
+    {
+        if !fused {
+            pairs::split(&x, &mut out);
+        } else if window {
+            pairs::window(&x, &mut out);
+        } else {
+            pairs::joined(&x, &mut out);
+        }
+        // Feed a changing output position into the next input. Until
+        // the index wraps, that byte supplies the next predecessor.
+        let word = out[k];
+        sum = (sum *% 31u64) +% (word as u64);
+        x[k] = (word as% u8) +% 1u8;
+        k = if k + 1 == x.len() { 0usize } else { k + 1 };
+        i = i + 1;
+    }
+    let end = os_steady_ms();
+    checksum = sum;
+    if start < 0 || end <= start {
+        return -1;
+    }
+    end - start
+}
+
+fn measure(n: usize, count: usize, window: bool) -> bool
+    uses io, time
+    requires n > 0 && n <= LIMIT
+{
+    let mut x = [0u8; LIMIT];
+    let mut out = [65535u16; LIMIT];
+    fill(&mut x[0..n], 17);
+    let ok = check(&x[0..n], &mut out[0..n]);
+    if !ok {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < PAIRS
+        invariant i <= PAIRS
+        decreases PAIRS - i
+    {
+        let seed = (i as u8) *% 43u8 +% 7u8;
+        let first = i % 2 == 1;
+        let mut sa = 0u64;
+        let mut sb = 0u64;
+        let a = batch(&mut x[0..n], &mut out[0..n], count, seed, first, window, &mut sa);
+        let b = batch(&mut x[0..n], &mut out[0..n], count, seed, !first, window, &mut sb);
+        if a <= 0 || b <= 0 || sa != sb {
+            return false;
+        }
+        if window { print_str("window "); } else { print_str("joined "); }
+        print_uint(n as u64);
+        print_str(" ");
+        print_uint(count as u64);
+        print_str(" ");
+        print_uint(i as u64);
+        if first { print_str(" candidate "); } else { print_str(" split "); }
+        print_int(if first { b } else { a });
+        print_str(" ");
+        print_int(if first { a } else { b });
+        print_str(" ");
+        print_uint(sa);
+        println();
+        i = i + 1;
+    }
+    true
+}
+
+fn workload(n: usize, count: usize) -> bool
+    uses io, time
+    requires n > 0 && n <= LIMIT
+{
+    if !measure(n, count, false) {
+        return false;
+    }
+    measure(n, count, true)
+}
+
+fn main() -> u8
+    uses io, time
+{
+    if !all_byte_pairs() {
+        return 1;
+    }
+    print_str("candidate length calls pair first split_ms candidate_ms checksum");
+    println();
+    if !workload(1, 2000000) { return 2; }
+    if !workload(17, 1000000) { return 3; }
+    if !workload(256, 375000) { return 4; }
+    if !workload(4096, 24000) { return 5; }
+    if !workload(32768, 3072) { return 6; }
+    0
+}

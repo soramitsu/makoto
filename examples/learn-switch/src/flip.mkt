@@ -1,0 +1,134 @@
+fn add(x: i128, y: i128) -> Option<i128>
+    ensures match result { Some(z) => z == x + y, None => x + y < i128::MIN || x + y > i128::MAX, }
+{
+    if y > 0 && x > i128::MAX - y { return None; }
+    if y < 0 && x < i128::MIN - y { return None; }
+    Some(x + y)
+}
+
+fn subtract(x: i128, y: i128) -> Option<i128>
+    ensures match result {
+        Some(z) => z == x - y,
+        None => x - y < i128::MIN || x - y > i128::MAX,
+    }
+{
+    if y > 0 && x < i128::MIN + y { return None; }
+    if y < 0 && x > i128::MAX + y { return None; }
+    Some(x - y)
+}
+
+
+pub fn run(t: Teacher, start: i128, count: usize) -> Option<i128> {
+    if t.positive >= 0 || t.other <= 0 { return None; }
+    let mut x = start;
+    let mut n = count;
+    while n > 0
+        invariant teacher(t, x as int, n as int) == teacher(t, start as int, count as int)
+        decreases n
+    {
+        let intercept = if x > 0 { t.positive as i128 } else { t.other as i128 };
+        proof {
+            assert next(t, x as int) == intercept - x;
+            assert teacher(t, x as int, n as int) == teacher(t, intercept - x, n - 1);
+        }
+        let y = match subtract(intercept, x) {
+            Some(v) => v,
+            None => {
+                proof {
+                    assert outside(intercept - x);
+                    lost(t, intercept - x, n - 1);
+                }
+                return None;
+            },
+        };
+        x = y;
+        n = n - 1;
+    }
+    Some(x)
+}
+
+fn offset(a: u32, b: u32, h: usize) -> i128
+    ensures result == (a + b)*h && 0 <= result <= 158456325028528675187087900672
+{
+    ((a as i128) + (b as i128)) * (h as i128)
+}
+
+pub fn forecast(m: Model, start: i128, count: usize) -> Option<i128> {
+    if m.a == 0 || m.b == 0 { return None; }
+    let d = offset(m.a, m.b, count / 2);
+    proof { assert d == drift(m, count / 2); }
+    if count % 2 != 0 {
+        if start > 0 { return subtract(0i128 - (m.a as i128) - d, start); }
+        return subtract((m.b as i128) + d, start);
+    }
+    if start > 0 { add(start, d) } else { subtract(start, d) }
+}
+
+pub fn proves(t: Teacher, m: Model) -> bool {
+    m.a > 0 && m.b > 0 && t.positive == 0i64 - (m.a as i64) && t.other == (m.b as i64)
+}
+
+pub fn certified(t: Teacher, m: Model, start: i128, count: usize) -> Option<i128> {
+    if !proves(t, m) { return None; }
+    proof { induction(t, m, start as int, count as int); }
+    forecast(m, start, count)
+}
+
+pub fn learn(xs: &[i128]) -> Option<Model> {
+    if xs.len() < 4 { return None; }
+    let first = match add(xs[0], xs[1]) { Some(v) => v, None => { return None; }, };
+    let second = match add(xs[1], xs[2]) { Some(v) => v, None => { return None; }, };
+    let p = if xs[0] > 0 { first } else { second };
+    let q = if xs[0] > 0 { second } else { first };
+    if p >= 0 || p < -4294967295 || q <= 0 || q > 4294967295 { return None; }
+    let m = Model { a: (0i128 - p) as u32, b: q as u32 };
+    let mut i: usize = 0;
+    while i < xs.len()
+        invariant i <= xs.len() && explains(m, xs, i as int)
+        decreases xs.len() - i
+    {
+        let z = match forecast(m, xs[0], i) { Some(v) => v, None => { return None; }, };
+        if z != xs[i] { return None; }
+        proof { assert explains(m, xs, i + 1); }
+        i = i + 1;
+    }
+    Some(m)
+}
+
+pub fn discover(t: Teacher, xs: &[i128]) -> Option<Model> {
+    let model = match learn(&xs) { Some(v) => v, None => { return None; }, };
+    if !proves(t, model) { return None; }
+    Some(model)
+}
+
+fn boundaries() -> bool {
+    let t = Teacher { positive: -1, other: 2 };
+    let m = Model { a: 1, b: 2 };
+    if run(t, i128::MAX, 1) != Some(i128::MIN) { return false; }
+    if certified(t, m, i128::MAX, 1) != Some(i128::MIN) { return false; }
+    if run(t, i128::MAX, 2) != None || certified(t, m, i128::MAX, 2) != None { return false; }
+    if run(t, i128::MIN, 3) != None || certified(t, m, i128::MIN, 3) != None { return false; }
+    let extreme = [i128::MAX, i128::MAX, 1i128, 2];
+    if let Some(bad) = learn(&extreme) { return false; }
+    let low = [i128::MIN, i128::MIN, 1i128, 2];
+    if let Some(bad) = learn(&low) { return false; }
+    if run(Teacher { positive: 0, other: 1 }, 9, 2) != None { return false; }
+    if forecast(Model { a: 1, b: 0 }, 9, 2) != None { return false; }
+    true
+}
+
+example boundaries() admits true;
+
+#[test]
+fn requires_a_holdout() {
+    let xs = [0i128, 3, -5];
+    let candidate = learn(&xs);
+    assert candidate == None;
+}
+
+#[test]
+fn rejects_wrong_teacher() {
+    let t = Teacher { positive: -2, other: 3 };
+    let ok = proves(t, Model { a: 2, b: 4 });
+    assert !ok;
+}

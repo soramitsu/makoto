@@ -1,0 +1,81 @@
+// The fixed table supplied by training_row is part of the model.
+// An entry refers to one complete row of that immutable table.
+#[derive(Copy)]
+struct Observation {
+    index: usize,
+    sum: u64,
+    answer: u32,
+}
+
+struct Observed {
+    layout: u8,
+    valid: bool,
+    count: usize,
+    entries: [Observation; TRAIN_ROWS],
+}
+
+fn empty_observed(layout: u8) -> Observed {
+    let blank = Observation { index: 0, sum: 0, answer: 0 };
+    Observed { layout: layout, valid: true, count: 0, entries: [blank; TRAIN_ROWS] }
+}
+
+// Different sums rule out equality. Equal sums require a complete comparison.
+fn row_sum(row: &[u64; FIELDS]) -> u64 {
+    let mut sum = 0u64;
+    for j in 0usize..FIELDS { sum = sum +% row[j]; }
+    sum
+}
+
+fn same_record(a: &[u64; FIELDS], b: &[u64; FIELDS]) -> bool {
+    for j in 0usize..FIELDS {
+        if a[j] != b[j] { return false; }
+    }
+    true
+}
+
+fn recall(model: &Observed, row: &[u64; FIELDS]) -> Option<u32> {
+    let n = model.count;
+    if !model.valid || n > TRAIN_ROWS { return None; }
+    let sum = row_sum(&row);
+    for i in 0usize..n {
+        let entry = model.entries[i];
+        if entry.sum == sum {
+            let stored = training_row(entry.index, model.layout);
+            if same_record(&stored, &row) { return Some(entry.answer); }
+        }
+    }
+    None
+}
+
+// Contradictory observations admit no deterministic function. Invalidate
+// the whole fit so a partial prefix cannot pass for a consistent model.
+fn observe(model: &mut Observed, index: usize, answer: u32) -> bool {
+    if !model.valid { return false; }
+    if index < TRAIN_ROWS {
+        let row = training_row(index, model.layout);
+        match recall(&model, &row) {
+            Some(known) => { if known == answer { return true; } }
+            None => {
+                let n = model.count;
+                if n < TRAIN_ROWS {
+                    model.entries[n] = Observation { index: index, sum: row_sum(&row), answer: answer };
+                    model.count = n + 1;
+                    return true;
+                }
+            }
+        }
+    }
+    model.count = 0;
+    model.valid = false;
+    false
+}
+
+fn fit_observed(model: &mut Observed, labels: &[u32; TRAIN_ROWS], count: usize, layout: u8) -> bool {
+    model = empty_observed(layout);
+    if count > TRAIN_ROWS { model.valid = false; return false; }
+    for i in 0usize..count {
+        let ok = observe(&mut model, i, labels[i]);
+        if !ok { return false; }
+    }
+    true
+}

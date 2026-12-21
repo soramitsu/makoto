@@ -1,0 +1,245 @@
+use forest::Tree;
+
+const PAIRS: usize = 16;
+const HEIGHT: u64 = 5;
+const DEEP: u64 = 257;
+const FULL_FAST: u8 = 0;
+const LEFT_LEAF: u8 = 1;
+const RIGHT_LEAF: u8 = 2;
+const AUTO_LEFT: u8 = 3;
+const AUTO_RIGHT: u8 = 4;
+const AUTO_UNPRUNED: u8 = 5;
+
+// Complete subtrees carry [1, 2] at every node. Fail the run if any
+// allocation fails, so the timed visitor always sees the intended shape.
+fn branch(levels: u64) -> Option<Box<Tree>>
+    uses alloc
+    decreases levels
+{
+    if levels <= 1 {
+        return box_try_new(Tree { supply: 1, demand: 2, left: None, right: None });
+    }
+    let left = match branch(levels - 1) {
+        Some(v) => v,
+        None => { return None; },
+    };
+    let right = match branch(levels - 1) {
+        Some(v) => v,
+        None => { return None; },
+    };
+    box_try_new(Tree { supply: 1, demand: 2, left: Some(left), right: Some(right) })
+}
+
+// Alternate the occupied child, leaving both channels below saturation.
+// The final node has a distinct value so a truncated traversal is observable.
+fn chain(levels: u64) -> Option<Box<Tree>>
+    uses alloc
+    decreases levels
+{
+    if levels <= 1 {
+        return box_try_new(Tree { supply: 7, demand: 9, left: None, right: None });
+    }
+    let child = match chain(levels - 1) {
+        Some(v) => v,
+        None => { return None; },
+    };
+    let a = if levels % 5 == 0 { 1u8 } else { 0u8 };
+    let b = if levels % 3 == 0 { 2u8 } else { 0u8 };
+    if levels % 2 == 0 {
+        return box_try_new(Tree { supply: a, demand: b, left: Some(child), right: None });
+    }
+    box_try_new(Tree { supply: a, demand: b, left: None, right: Some(child) })
+}
+
+fn check(n: &Box<Tree>, depth: u64, a: u8, b: u8) -> bool {
+    let base = forest::full(&n, depth);
+    let early = forest::fast(&n, depth);
+    let mirror = forest::right_first(&n, depth);
+    let chosen = forest::adaptive(&n, depth);
+    base[0] == a && base[1] == b && early[0] == a && early[1] == b
+        && mirror[0] == a && mirror[1] == b
+        && chosen[0] == a && chosen[1] == b
+}
+
+fn expected(a: u8, extra: u8) -> u8 {
+    let s = (a as u16) + (extra as u16);
+    if s > 255 { 255u8 } else { s as u8 }
+}
+
+fn batch(n: &Box<Tree>, height: u64, calls: usize, seed: u64,
+         mode: u8, candidate: bool, digest: &mut u64) -> i64
+    uses time
+{
+    let mut sum = seed;
+    let mut i: usize = 0;
+    let start = os_steady_ms();
+    while i < calls
+        invariant i <= calls
+        decreases calls - i
+    {
+        // Both budgets visit the entire tree unless both channels saturate.
+        let depth = if i % 2 == 0 { height } else { u64::MAX };
+        let out = if mode == FULL_FAST {
+            if candidate { forest::fast(&n, depth) } else { forest::full(&n, depth) }
+        } else if mode == LEFT_LEAF || mode == RIGHT_LEAF {
+            if candidate { forest::right_first(&n, depth) } else { forest::fast(&n, depth) }
+        } else {
+            if candidate { forest::adaptive(&n, depth) } else { forest::fast(&n, depth) }
+        };
+        let word = (out[0] as u64) + 256u64 * (out[1] as u64);
+        sum = sum *% 31u64 +% word;
+        i = i + 1;
+    }
+    let end = os_steady_ms();
+    digest = sum;
+    if start < 0 || end <= start { return -1; }
+    end - start
+}
+
+fn measure(n: &Box<Tree>, height: u64, a: u8, b: u8, calls: usize, mode: u8) -> bool
+    uses io, time
+{
+    if !check(&n, 0, 0, 0) { return false; }
+    let mut i: usize = 0;
+    while i < PAIRS
+        invariant i <= PAIRS
+        decreases PAIRS - i
+    {
+        let first = i % 2 == 1;
+        let mut sa = 0u64;
+        let mut sb = 0u64;
+        let ta = batch(&n, height, calls, i as u64, mode, first, &mut sa);
+        let tb = batch(&n, height, calls, i as u64, mode, !first, &mut sb);
+        if ta <= 1 || tb <= 1 || sa != sb { return false; }
+        if mode == LEFT_LEAF { print_str("left_leaf "); }
+        else if mode == RIGHT_LEAF { print_str("right_leaf "); }
+        else if mode == AUTO_LEFT { print_str("auto_left "); }
+        else if mode == AUTO_RIGHT { print_str("auto_right "); }
+        else if mode == AUTO_UNPRUNED { print_str("auto_unpruned "); }
+        else if height == DEEP { print_str("chain "); }
+        else if a == 255 && b == 255 { print_str("root "); }
+        else if a == 255 { print_str("supply "); }
+        else if b == 255 { print_str("demand "); }
+        else if a == 240 { print_str("left "); }
+        else { print_str("unpruned "); }
+        print_uint(height);
+        print_str(" ");
+        print_uint(calls as u64);
+        print_str(" ");
+        print_uint(i as u64);
+        if mode == FULL_FAST {
+            print_str(" full fast ");
+            if first { print_str("fast "); } else { print_str("full "); }
+        } else if mode == LEFT_LEAF || mode == RIGHT_LEAF {
+            print_str(" fast right_first ");
+            if first { print_str("right_first "); } else { print_str("fast "); }
+        } else {
+            print_str(" fast adaptive ");
+            if first { print_str("adaptive "); } else { print_str("fast "); }
+        }
+        print_int(if first { tb } else { ta });
+        print_str(" ");
+        print_int(if first { ta } else { tb });
+        print_str(" ");
+        print_uint(sa);
+        println();
+        i = i + 1;
+    }
+    true
+}
+
+fn balanced(a: u8, b: u8, calls: usize, mode: u8) -> bool
+    uses alloc, io, time
+{
+    let left = match branch(HEIGHT - 1) {
+        Some(v) => v,
+        None => { return false; },
+    };
+    let right = match branch(HEIGHT - 1) {
+        Some(v) => v,
+        None => { return false; },
+    };
+    if !check(&left, u64::MAX, 15, 30) || !check(&right, u64::MAX, 15, 30) {
+        return false;
+    }
+    let n = match box_try_new(Tree { supply: a, demand: b, left: Some(left), right: Some(right) }) {
+        Some(v) => v,
+        None => { return false; },
+    };
+    // Three levels below the root contain 14 nodes, four contain 30.
+    if !check(&n, 1, a, b) ||
+       !check(&n, HEIGHT - 1, expected(a, 14), expected(b, 28)) ||
+       !check(&n, HEIGHT, expected(a, 30), expected(b, 60)) ||
+       !check(&n, u64::MAX, expected(a, 30), expected(b, 60)) {
+        return false;
+    }
+    measure(&n, HEIGHT, a, b, calls, mode)
+}
+
+fn deep() -> bool
+    uses alloc, io, time
+{
+    let n = match chain(DEEP) {
+        Some(v) => v,
+        None => { return false; },
+    };
+    if !check(&n, 1, 0, 0) || !check(&n, 129, 26, 86) ||
+       !check(&n, 256, 51, 170) || !check(&n, DEEP, 58, 179) ||
+       !check(&n, u64::MAX, 58, 179) {
+        return false;
+    }
+    measure(&n, DEEP, 0, 0, 16384, FULL_FAST)
+}
+
+// Both mirrors contain 65 nodes: one root, a saturated leaf and a complete
+// six-level subtree. Only the schedule that visits the leaf first can skip
+// the other 63 nodes. The baseline is always the left-first implementation.
+fn asymmetric(mode: u8) -> bool
+    uses alloc, io, time
+{
+    let leaf = match box_try_new(Tree { supply: 255, demand: 255, left: None, right: None }) {
+        Some(v) => v,
+        None => { return false; },
+    };
+    let large = match branch(6) {
+        Some(v) => v,
+        None => { return false; },
+    };
+    if !check(&leaf, 1, 255, 255) || !check(&large, u64::MAX, 63, 126) { return false; }
+    let root = if mode == LEFT_LEAF || mode == AUTO_LEFT {
+        Tree { supply: 7, demand: 11, left: Some(leaf), right: Some(large) }
+    } else {
+        Tree { supply: 7, demand: 11, left: Some(large), right: Some(leaf) }
+    };
+    let n = match box_try_new(root) {
+        Some(v) => v,
+        None => { return false; },
+    };
+    if !check(&n, 1, 7, 11) || !check(&n, 2, 255, 255) ||
+       !check(&n, 7, 255, 255) || !check(&n, u64::MAX, 255, 255) {
+        return false;
+    }
+    measure(&n, 7, 7, 11, 2097152, mode)
+}
+
+fn main() -> u8
+    uses alloc, io, time
+{
+    print_str("scenario height calls pair baseline candidate first baseline_ms candidate_ms checksum");
+    println();
+    if !balanced(1, 2, 131072, FULL_FAST) { return 1; }
+    if !balanced(255, 2, 131072, FULL_FAST) { return 2; }
+    if !balanced(1, 255, 131072, FULL_FAST) { return 3; }
+    // Adding the 15-node left subtree reaches [255, 255] exactly.
+    if !balanced(240, 225, 262144, FULL_FAST) { return 4; }
+    if !balanced(255, 255, 4194304, FULL_FAST) { return 5; }
+    if !deep() { return 6; }
+    if !asymmetric(LEFT_LEAF) { return 7; }
+    if !asymmetric(RIGHT_LEAF) { return 8; }
+    // Compare automatic choice to the same static left-first baseline on
+    // both mirrors and an input where neither order can prune.
+    if !asymmetric(AUTO_LEFT) { return 9; }
+    if !asymmetric(AUTO_RIGHT) { return 10; }
+    if !balanced(1, 2, 131072, AUTO_UNPRUNED) { return 11; }
+    0
+}

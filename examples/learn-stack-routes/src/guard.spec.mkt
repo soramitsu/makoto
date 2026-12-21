@@ -1,0 +1,254 @@
+// Only consider rows whose index is returned for the supplied evidence.
+// Zero always denotes insufficient evidence. A route ID is not a proof
+// about any particular invocation without the corresponding observations.
+pub spec fn owner(
+    lo: int,
+    ptr: int,
+    hi: int,
+    residue: int,
+    reciprocal: int,
+    tag: int,
+    matches: bool,
+) -> bool {
+    lo <= ptr && ptr < hi && residue < reciprocal && tag == 3 && matches
+}
+
+pub fn credential(
+    lo: usize,
+    ptr: usize,
+    hi: usize,
+    residue: u32,
+    reciprocal: u32,
+    tag: u16,
+    matches: bool,
+) -> bool
+    ensures result
+        == owner(
+            lo as int,
+            ptr as int,
+            hi as int,
+            residue as int,
+            reciprocal as int,
+            tag as int,
+            matches,
+        );
+
+example credential(100, 100, 200, 1, 2, 3, true) admits true;
+example credential(100, 200, 200, 1, 2, 3, true) forbids true;
+example credential(100, 100, 200, 2, 2, 3, true) forbids true;
+example credential(0, 0, 1, 0, 1, 3, false) forbids true;
+
+pub fn advice(length: usize, kind: u32) -> usize
+    ensures result == 1 ==> length == 0
+    ensures result == 2 ==> kind > 11
+    ensures result <= 2
+    ensures result == 0 ==> length != 0 && kind <= 11;
+example advice(0, 7) admits 1;
+example advice(1, 12) admits 2;
+example advice(1, 0) forbids 1;
+
+pub fn descriptors(level: u32, pending: bool, masked: bool, still_pending: bool) -> usize
+    ensures result != 0 ==> level as int + 1 <= 4294967295 && level as int + 1 > 0
+    ensures result == 3 ==> level != 0 || !pending
+    ensures result == 4 ==> masked || !still_pending
+    ensures result == 0 || result == 3 || result == 4;
+example descriptors(0, false, false, true) admits 3;
+example descriptors(1, true, false, true) admits 3;
+example descriptors(0, true, true, true) admits 4;
+example descriptors(0, true, false, true) forbids 4;
+example descriptors(4294967295, true, true, true) forbids 3;
+
+pub fn tracing(
+    enabled: bool,
+    class_byte: u8,
+    active: bool,
+    enabled_again: bool,
+    hook: bool,
+) -> usize
+    ensures result == 5 ==> !enabled || class_byte == 7
+    ensures result == 6 ==> (!active || !enabled_again) && !hook
+    ensures result == 0 || result == 5 || result == 6;
+example tracing(false, 1, true, true, true) admits 5;
+example tracing(true, 7, true, true, true) admits 5;
+example tracing(true, 1, false, true, false) admits 6;
+example tracing(true, 1, true, true, false) forbids 6;
+
+pub fn self_id(thread: usize, output: usize) -> usize
+    ensures (result == 7) == (thread != 0 && output != 0)
+    ensures result == 0 || result == 7;
+example self_id(1, 2) admits 7;
+example self_id(0, 2) forbids 7;
+example self_id(1, 0) forbids 7;
+
+// The page query reads a thread-local shift override. The all-ones
+// sentinel exits before map traversal. The last page rounds past the
+// unsigned address space when the map uses a 16 KiB granule.
+pub spec fn page_reject(address: int, shift: int, map_shift: int) -> bool {
+    shift == 4294967295 || (shift == 14 && map_shift == 14 && address >= 18446744073709535232)
+}
+
+pub fn page(address: usize, shift: u32, map_shift: u8) -> bool
+    ensures result == page_reject(address as int, shift as int, map_shift as int);
+example page(4096, 4294967295, 0) admits true;
+example page(usize::MAX, 14, 14) admits true;
+example page(18446744073709535231, 14, 14) forbids true;
+example page(usize::MAX, 14, 12) forbids true;
+
+pub fn prepost(flags: u32, valid_owner: bool, rejected: bool) -> usize
+    ensures result == 0 || result == 8
+    ensures result == 8 ==> valid_owner && rejected && (flags / 16) % 4 == 1;
+example prepost(16, true, true) admits 8;
+example prepost(16, true, false) forbids 8;
+example prepost(32, true, true) forbids 8;
+
+pub fn wait(
+    op: u32,
+    address: usize,
+    rejected: bool,
+    expected: usize,
+    observed: u32,
+    copy_ok: bool,
+) -> usize
+    ensures result == 0 || result == 9 || result == 10 || result == 11
+    ensures result != 0 ==> op <= 255 || op == 262146
+    ensures result == 9
+        ==> address == 0
+            || address % 4 != 0
+            || (op != 1 && op != 2 && op != 3 && op != 5 && op != 6)
+    ensures result == 10 ==> rejected && (op == 3 || op == 6)
+    ensures result == 11 ==> op == 262146 && copy_ok && observed as int != expected as int;
+example wait(2, 0, false, 0, 0, false) admits 9;
+example wait(3, 4096, true, 0, 0, false) admits 10;
+example wait(262146, 4096, false, 1, 2, true) admits 11;
+example wait(262146, 4096, false, 1, 1, true) forbids 11;
+example wait(131074, 0, false, 0, 0, false) forbids 9;
+example wait(6, 4096, false, 0, 0, false) forbids 10;
+
+pub fn wake(op: u32, address: usize, rejected: bool) -> usize
+    ensures result == 0 || result == 12 || result == 13
+    ensures result == 12 ==> address == 0
+    ensures result == 13 ==> rejected && (op == 3 || op == 6);
+example wake(1, 0, false) admits 12;
+example wake(6, 8192, true) admits 13;
+example wake(6, 8192, false) forbids 13;
+
+pub fn envelope(initial: usize, pad: usize, available: usize) -> bool
+    ensures result ==> pad <= 48 && initial as int + 576 + pad as int <= available as int
+    ensures pad <= 48 && initial as int + 624 <= available as int ==> result;
+example envelope(272, 48, 896) admits true;
+example envelope(272, 48, 895) forbids true;
+example envelope(usize::MAX, 16, usize::MAX) forbids true;
+
+// Addresses here denote the reviewed canonical bounds comparisons.
+// The caller separately establishes a nonfaulting load and stable map.
+pub fn copy_window(
+    out: usize,
+    low: usize,
+    high: usize,
+    zone_low: usize,
+    zone_high: usize,
+    present: bool,
+    unchanged: bool,
+) -> bool
+    ensures result ==> present && unchanged && low <= out && out as int + 4 <= high as int
+    ensures result ==> out < zone_low || out >= zone_high;
+example copy_window(96, 32, 100, 200, 300, true, true) admits true;
+example copy_window(97, 32, 100, 200, 300, true, true) forbids true;
+example copy_window(40, 32, 100, 40, 44, true, true) forbids true;
+example copy_window(usize::MAX, 0, usize::MAX, 20, 24, true, true) forbids true;
+
+// Observations at the reviewed load sites. The caller establishes
+// their provenance and stability over the selected invocation.
+#[derive(Copy)]
+pub struct Ownership {
+    pub low: usize,
+    pub pointer: usize,
+    pub high: usize,
+    pub residue: u32,
+    pub reciprocal: u32,
+    pub tag: u16,
+    pub owner: usize,
+    pub thread: usize,
+}
+#[derive(Copy)]
+pub struct Window {
+    pub output: usize,
+    pub low: usize,
+    pub high: usize,
+    pub zone_low: usize,
+    pub zone_high: usize,
+    pub present: bool,
+    pub unchanged: bool,
+}
+#[derive(Copy)]
+pub enum Evidence {
+    Advice(usize, u32),
+    Descriptor(u32, bool, bool, bool),
+    Trace(bool, u8, bool, bool, bool),
+    Thread(usize, usize),
+    Prepost(u32, Ownership, usize, u32, u8),
+    Wait(u32, usize, u32, u8),
+    Mismatch(usize, usize, u32, Window),
+    Wake(u32, usize, u32, u8),
+    Owner(Ownership),
+}
+pub spec fn valid(s: Ownership) -> bool {
+    s.thread != 0
+        && owner(
+            s.low as int,
+            s.pointer as int,
+            s.high as int,
+            s.residue as int,
+            s.reciprocal as int,
+            s.tag as int,
+            s.owner == s.thread,
+        )
+}
+pub spec fn valid_copy(a: int, w: Window) -> bool {
+    a != 0
+        && a % 4 == 0
+        && a < 36028797018963968
+        && w.zone_low <= w.zone_high
+        && w.present
+        && w.unchanged
+        && w.low <= w.output
+        && w.output as int + 4 <= w.high as int
+        && (w.output < w.zone_low || w.output >= w.zone_high)
+}
+pub fn select(e: Evidence) -> usize
+    ensures result <= 14
+    ensures result > 0
+        ==> match e {
+            Evidence::Advice(n, op) => (result == 1 && n == 0) || (result == 2 && op > 11),
+            Evidence::Descriptor(n, a, b, c) => n < 4294967295
+                && ((result == 3 && (n != 0 || !a)) || (result == 4 && (b || !c))),
+            Evidence::Trace(x, op, a, b, c) => (result == 5 && (!x || op == 7))
+                || (result == 6 && (!a || !b) && !c),
+            Evidence::Thread(t, out) => result == 7 && t != 0 && out != 0,
+            Evidence::Prepost(f, s, a, h, r) => result == 8
+                && valid(s)
+                && (f as int / 16) % 4 == 1
+                && page_reject(a as int, h as int, r as int),
+            Evidence::Wait(op, a, h, r) => (result == 9
+                && op <= 255
+                && (a == 0
+                    || a as int % 4 != 0
+                    || (op != 1 && op != 2 && op != 3 && op != 5 && op != 6)))
+                || (result == 10
+                    && (op == 3 || op == 6)
+                    && page_reject(a as int, h as int, r as int)),
+            Evidence::Mismatch(a, x, y, w) => result == 11
+                && x as int != y as int
+                && valid_copy(a as int, w),
+            Evidence::Wake(op, a, h, r) => (result == 12 && a == 0)
+                || (result == 13
+                    && (op == 3 || op == 6)
+                    && page_reject(a as int, h as int, r as int)),
+            Evidence::Owner(s) => result == 14 && valid(s),
+        };
+example select(Evidence::Advice(1, 12)) admits 2;
+example select(Evidence::Descriptor(0, true, false, true)) forbids 4;
+example select(Evidence::Trace(true, 1, true, false, false)) admits 6;
+example select(Evidence::Thread(9, 0)) admits 0;
+example select(Evidence::Wait(3, 4096, 14, 14)) forbids 10;
+example select(Evidence::Wake(3, 4096, 4294967295, 14)) admits 13;

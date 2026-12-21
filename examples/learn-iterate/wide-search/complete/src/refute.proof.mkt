@@ -1,0 +1,367 @@
+lemma same(z: Seq<Cell>, j: int)
+    requires 0 <= j && j < z.len()
+    ensures above(z, j, j)
+{
+    assert z[j].row >= 0;
+    assert contains(z, j, j, z[j].row as int + 1);
+}
+lemma climb(z: Seq<Cell>, j: int, b: int)
+    requires 0 <= b && b < j && j < z.len() && z[j].row > 0 && z[j].prev < j
+    requires z[z[j].prev].row as int + 1 == z[j].row
+    ensures above(z, z[j].prev as int, b) ==> above(z, j, b)
+{}
+lemma ancestor(z: Seq<Cell>, path: Seq<Visit>, k: int, b: int, u: int)
+    requires 0 <= k && k < z.len() && 0 <= b && b < z.len()
+    requires contains(z, k, b, u) && matches(z, path, k, u)
+    ensures z[b].row < path.len() && path[z[b].row].state == z[b].state
+    decreases u
+{
+    if k != b {
+        assert u > 0 && z[k].prev < k;
+        ancestor(z, path, z[k].prev as int, b, u - 1);
+    }
+}
+lemma observe(log: Seq<Sample>, path: Seq<Visit>, sensor: Seq<Band>, m: Model, i: int)
+    requires wander::explains(log, path, sensor, m) && 0 <= i && i < log.len()
+    ensures i < path.len() && path[i].state < m.states && path[i].state < sensor.len()
+    ensures log[i].value.lo <= sensor[path[i].state].lo
+        && sensor[path[i].state].lo <= log[i].value.hi
+    ensures log[i].first <= path[i].delay && path[i].delay <= log[i].last
+    ensures i == 0 ==> path[i].state == 0
+{
+    assert wander::row(log, path, sensor, m, i);
+    assert path[i].state < m.states;
+    assert path[i].state < sensor.len();
+    assert wander::ordered(sensor, path[i].state as int);
+    wander::reading(log, path, sensor, m, i, sensor[path[i].state].lo as int);
+}
+lemma positive(log: Seq<Sample>, path: Seq<Visit>, sensor: Seq<Band>, m: Model, i: int)
+    requires 0 < i && i < log.len() && i < path.len() && wander::row(log, path, sensor, m, i)
+    ensures log[i].first > 0
+{}
+lemma move_row(log: Seq<Sample>, path: Seq<Visit>, sensor: Seq<Band>, m: Model, i: int)
+    requires wander::explains(log, path, sensor, m)
+        && 0 < i
+        && i < log.len()
+        && log.len() == path.len()
+    ensures log[i].first > 0
+    ensures path[i].state
+        == wander::target(
+            m.states as int,
+            m.entry as int,
+            path[i - 1].state as int,
+            path[i].delay as int,
+        )
+{
+    assert wander::row(log, path, sensor, m, i);
+    positive(log, path, sensor, m, i);
+    observe(log, path, sensor, m, i - 1);
+    direct(log, path, sensor, m, i);
+    assert motion(path, m, i);
+}
+lemma cannot(
+    log: Seq<Sample>,
+    z: Seq<Cell>,
+    path: Seq<Visit>,
+    sensor: Seq<Band>,
+    m: Model,
+    k: int,
+    b: int,
+)
+    requires wander::explains(log, path, sensor, m)
+        && path.len() == log.len()
+        && 0 <= k
+        && k < z.len()
+    requires stopped(log, z, k, b) && follows(z, path, k)
+    ensures false
+{
+    ancestor(z, path, k, b, z[k].row as int + 1);
+    let i = z[k].row as int;
+    let j = z[b].row as int;
+    observe(log, path, sensor, m, i);
+    observe(log, path, sensor, m, j);
+    assert path[i].state == z[k].state;
+    assert path[i].state == path[j].state;
+    assert sensor[path[i].state].lo == sensor[path[j].state].lo;
+}
+lemma arrival_at(z: Seq<Cell>, end: int, k: int)
+    requires 0 <= k && k < end && end <= z.len()
+    requires forall |j in 0..end| arrived(z, j)
+    ensures arrived(z, k)
+{}
+lemma down_at(log: Seq<Sample>, z: Seq<Cell>, end: int, k: int)
+    requires 0 <= k && k < end && end <= z.len()
+    requires forall |j in 0..end| down(log, z, end, j)
+    ensures down(log, z, end, k)
+{}
+lemma across_at(log: Seq<Sample>, z: Seq<Cell>, end: int, cap: int, k: int)
+    requires 0 <= k && k < end && end <= z.len()
+    requires forall |j in 0..end| across(log, z, end, cap, j)
+    ensures across(log, z, end, cap, k)
+{}
+lemma at(log: Seq<Sample>, z: Seq<Cell>, end: int, low: int, cap: int, k: int)
+    requires closed(log, z, end, low, cap) && 0 <= k && k < end
+    ensures end <= z.len() && arrived(z, k) && down(log, z, end, k) && across(log, z, end, cap, k)
+{
+    arrival_at(z, end, k);
+    down_at(log, z, end, k);
+    across_at(log, z, end, cap, k);
+}
+lemma avoid(log: Seq<Sample>, z: Seq<Cell>, end: int, cap: int, k: int)
+    requires 0 <= k && k < end && end <= z.len() && across(log, z, end, cap, k)
+    requires z[k].row < log.len() && more(z[k], log[z[k].row], cap)
+    ensures k < z[k].right && z[k].right < end && sibling(z[k], z[z[k].right])
+{}
+lemma descend(
+    log: Seq<Sample>,
+    z: Seq<Cell>,
+    end: int,
+    k: int,
+    path: Seq<Visit>,
+    sensor: Seq<Band>,
+    m: Model,
+)
+    requires 0 <= k && k < end && end <= z.len() && down(log, z, end, k)
+    requires wander::explains(log, path, sensor, m)
+        && path.len() == log.len()
+        && follows(z, path, k)
+    ensures k + 1 < end && z[k].row as int + 1 < log.len()
+    ensures shape(
+        z[k + 1],
+        z[k].n as int,
+        z[k].entry as int,
+        z[k].row as int + 1,
+        k,
+        log[z[k].row as int + 1].first as int,
+    )
+{
+    if z[k].clash < usize::MAX {
+        cannot(log, z, path, sensor, m, k, z[k].clash as int);
+    }
+}
+lemma extend(z: Seq<Cell>, path: Seq<Visit>, k: int, p: int)
+    requires 0 <= p
+        && p < k
+        && k < z.len()
+        && z[k].prev == p
+        && z[k].row as int == z[p].row as int + 1
+    requires z[k].row < path.len() && follows(z, path, p) && path[z[k].row].state == z[k].state
+    ensures follows(z, path, k)
+{
+    assert matches(z, path, p, z[p].row as int + 1);
+    assert matches(z, path, k, z[k].row as int + 1);
+}
+lemma exact(z: Seq<Cell>, k: int)
+    requires 0 <= k && k < z.len() && z[k].prev < z.len() && computed(z, k)
+    ensures z[k].state
+        == wander::target(
+            z[k].n as int,
+            z[k].entry as int,
+            z[z[k].prev].state as int,
+            z[k].delay as int,
+        )
+{}
+lemma fork(z: Seq<Cell>, path: Seq<Visit>, m: Model, k: int, p: int, i: int, t: int)
+    requires 0 <= p && p < k && k < z.len() && arrived(z, k)
+    requires z[p].row as int + 1 == i && 0 < i && i < path.len() && z[p].state == path[i - 1].state
+    requires shape(z[k], m.states as int, m.entry as int, i, p, t)
+    requires path[i].state
+        == wander::target(m.states as int, m.entry as int, path[i - 1].state as int, t)
+    ensures z[k].state == path[i].state
+{
+    assert z[k].row > 0;
+    assert z[k].prev == p && z[k].prev < k;
+    assert computed(z, k);
+    exact(z, k);
+}
+lemma member(z: Seq<Cell>, path: Seq<Visit>, k: int)
+    requires 0 <= k && k < z.len() && follows(z, path, k)
+    ensures z[k].row < path.len() && path[z[k].row].state == z[k].state
+{}
+lemma find(
+    log: Seq<Sample>,
+    z: Seq<Cell>,
+    end: int,
+    low: int,
+    cap: int,
+    k: int,
+    i: int,
+    p: int,
+    d: int,
+    u: int,
+)
+    requires closed(log, z, end, low, cap) && 0 <= k && k < end && end <= z.len()
+    requires 0 < i && i < log.len() && z[k].row == i && z[k].prev == p && end - k <= u
+    requires z[k].delay <= d && d <= log[i].last && d < log[i].first as int + z[k].n
+    ensures k <= seek(z, k, d, u) && seek(z, k, d, u) < end
+    ensures shape(z[seek(z, k, d, u)], z[k].n as int, z[k].entry as int, i, p, d)
+    decreases u
+{
+    assert u > 0;
+    if z[k].delay != d {
+        at(log, z, end, low, cap, k);
+        assert more(z[k], log[z[k].row], cap);
+        avoid(log, z, end, cap, k);
+        let r = z[k].right as int;
+        assert shape(z[r], z[k].n as int, z[k].entry as int, i, p, z[k].delay as int + 1);
+        find(log, z, end, low, cap, r, i, p, d, u - 1);
+        assert seek(z, k, d, u) == seek(z, r, d, u - 1);
+    } else {
+        assert seek(z, k, d, u) == k;
+    }
+}
+lemma unsigned(v: usize)
+    ensures 0 <= v
+{}
+lemma impossible(
+    log: Seq<Sample>,
+    z: Seq<Cell>,
+    end: int,
+    low: int,
+    cap: int,
+    path: Seq<Visit>,
+    sensor: Seq<Band>,
+    m: Model,
+    k: int,
+)
+    requires closed(log, z, end, low, cap) && wander::explains(log, path, sensor, m)
+    requires log.len() == path.len() && m.entry < m.states && m.states <= cap && low <= m.states
+    requires 0 <= k && k < end && end <= z.len() && follows(z, path, k)
+    requires z[k].n == m.states && z[k].entry == m.entry
+    ensures false
+    decreases end - k
+{
+    at(log, z, end, low, cap, k);
+    member(z, path, k);
+    descend(log, z, end, k, path, sensor, m);
+    let i = z[k].row as int + 1;
+    assert 0 <= z[k].row;
+    assert 0 < i && i < log.len();
+    observe(log, path, sensor, m, i - 1);
+    observe(log, path, sensor, m, i);
+    move_row(log, path, sensor, m, i);
+    let s = path[i - 1].state as int;
+    let a = m.entry as int;
+    let n = m.states as int;
+    let first = log[i].first as int;
+    let t = path[i].delay as int;
+    unsigned(m.entry);
+    unsigned(path[i - 1].state);
+    assert 0 <= a && a < n;
+    assert 0 <= s && s < n;
+    assert 1 <= first && first <= t;
+    window::truncate(n, a, s, first, t);
+    let d = window::representative(n, a, s, first, t);
+    assert path[i].state == wander::target(n, a, s, d);
+    assert 0 < i && z[k + 1].row == i && z[k + 1].prev == k && end - (k + 1) <= end;
+    find(log, z, end, low, cap, k + 1, i, k, d, end);
+    let r = seek(z, k + 1, d, end);
+    assert k < r && r < end;
+    assert shape(z[r], n, a, i, k, d);
+    at(log, z, end, low, cap, r);
+    fork(z, path, m, r, k, i, d);
+    extend(z, path, r, k);
+    impossible(log, z, end, low, cap, path, sensor, m, r);
+}
+lemma roots(
+    log: Seq<Sample>,
+    z: Seq<Cell>,
+    end: int,
+    low: int,
+    cap: int,
+    path: Seq<Visit>,
+    sensor: Seq<Band>,
+    m: Model,
+    k: int,
+)
+    requires closed(log, z, end, low, cap) && wander::explains(log, path, sensor, m)
+    requires log.len() == path.len() && m.entry < m.states && m.states <= cap && low <= m.states
+    requires 0 <= k && k < end && end <= z.len() && z[k].row == 0
+    requires z[k].n < m.states || (z[k].n == m.states && z[k].entry <= m.entry)
+    ensures false
+    decreases end - k
+{
+    at(log, z, end, low, cap, k);
+    if z[k].n == m.states && z[k].entry == m.entry {
+        observe(log, path, sensor, m, 0);
+        assert z[k].state == 0;
+        assert matches(z, path, k, 1);
+        impossible(log, z, end, low, cap, path, sensor, m, k);
+    } else {
+        assert more(z[k], log[z[k].row], cap);
+        avoid(log, z, end, cap, k);
+        let r = z[k].right as int;
+        assert z[r].row == 0;
+        assert z[r].n < m.states || (z[r].n == m.states && z[r].entry <= m.entry);
+        roots(log, z, end, low, cap, path, sensor, m, r);
+    }
+}
+// Every admissible witness would follow one root, then a branch
+// at each row with exactly its state. No finite refutation allows it.
+pub lemma complete(
+    log: Seq<Sample>,
+    z: Seq<Cell>,
+    end: int,
+    low: int,
+    cap: int,
+    path: Seq<Visit>,
+    sensor: Seq<Band>,
+    m: Model,
+)
+    requires closed(log, z, end, low, cap)
+        && wander::explains(log, path, sensor, m)
+        && low <= m.states
+    ensures m.states > cap
+{
+    if m.states <= cap {
+        assert 0 < end && shape(z[0], low, 0, 0, 0, 0);
+        roots(log, z, end, low, cap, path, sensor, m, 0);
+    }
+}
+pub lemma minimum(
+    log: Seq<Sample>,
+    scratch: Seq<usize>,
+    z: Seq<Cell>,
+    cap: int,
+    answer: Model,
+    path: Seq<Visit>,
+    sensor: Seq<Band>,
+    m: Model,
+)
+    requires ruled(log, scratch, z, cap, answer) && (answer.status == 1 || answer.status == 2)
+    requires wander::explains(log, path, sensor, m)
+    ensures answer.status == 1 ==> m.states > cap
+    ensures answer.status == 2 ==> m.states >= answer.states
+{
+    let high = if answer.status == 1 { cap } else { answer.states as int - 1 };
+    if answer.tried == 0 {
+        if high >= 1 {
+            packing::safe(log, scratch, answer.states as int, path, sensor, m);
+        }
+    } else {
+        let low = z[0].n as int;
+        if low != 1 {
+            packing::safe(log, scratch, low, path, sensor, m);
+        }
+        assert low <= m.states;
+        complete(log, z, answer.tried as int, low, high, path, sensor, m);
+    }
+}
+lemma direct(log: Seq<Sample>, path: Seq<Visit>, sensor: Seq<Band>, m: Model, i: int)
+    requires wander::row(log, path, sensor, m, i) && 0 < i && i < log.len() && i < path.len()
+    requires m.entry < m.states && path[i - 1].state < m.states
+    ensures motion(path, m, i)
+{
+    let n = m.states as int;
+    let a = m.entry as int;
+    let s = path[i - 1].state as int;
+    let t = path[i].delay as int;
+    unsigned(m.entry);
+    unsigned(path[i - 1].state);
+    unsigned(path[i].delay);
+    if t < n - s {
+        assert path[i].state == s + t;
+    } else {
+        assert path[i].state == a + (t - (n - s)) % (n - a);
+    }
+}

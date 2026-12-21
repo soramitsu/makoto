@@ -1,0 +1,949 @@
+fn add(x: i128, y: i128) -> Option<i128>
+    ensures match result {
+        Some(z) => z == x + y,
+        None => true,
+    }
+{
+    if y > 0 && x > i128::MAX - y {
+        return None;
+    }
+    if y < 0 && x < i128::MIN - y {
+        return None;
+    }
+    Some(x + y)
+}
+
+fn subtract(x: i128, y: i128) -> Option<i128>
+    ensures match result {
+        Some(z) => z == x - y,
+        None => x - y < i128::MIN || x - y > i128::MAX,
+    }
+{
+    if y > 0 && x < i128::MIN + y {
+        return None;
+    }
+    if y < 0 && x > i128::MAX + y {
+        return None;
+    }
+    Some(x - y)
+}
+
+// Products of two signed words fit in the double-width result.
+fn word(a: i64, b: i64) -> i128
+    ensures result == a * b
+{
+    (a as i128) * (b as i128)
+}
+// y can remain negative, so the most negative multiplier is representable.
+// Orient the addend once, then double it as the multiplier is halved.
+fn long_product(a: i128, b: i128) -> Option<i128>
+    ensures match result {
+        Some(z) => z == a * b,
+        None => true,
+    }
+{
+    let mut x = a;
+    if b < 0 {
+        if a == i128::MIN {
+            return None;
+        }
+        x = 0i128 - a;
+    }
+    proof {
+        orient(a as int, x as int, b as int);
+    }
+    let mut y = b;
+    let mut sum = 0i128;
+    while y != 0
+        invariant sum + x * magnitude(y as int) == a * b
+        decreases magnitude(y as int)
+    {
+        if y % 2 == 0 {
+            let h = y / 2;
+            let twice = match add(x, x) {
+                Some(d) => d,
+                None => {
+                    return None;
+                },
+            };
+            proof {
+                assert 2 * h == y;
+                assert magnitude(y as int) == 2 * magnitude(h as int);
+                doubled(x as int, twice as int, magnitude(y as int), magnitude(h as int));
+            }
+            x = twice;
+            y = h;
+        } else {
+            let next = if y > 0 { y - 1 } else { y + 1 };
+            let total = match add(sum, x) {
+                Some(d) => d,
+                None => {
+                    return None;
+                },
+            };
+            proof {
+                assert magnitude(y as int) == magnitude(next as int) + 1;
+                single(x as int, magnitude(y as int), magnitude(next as int));
+            }
+            sum = total;
+            y = next;
+        }
+    }
+    proof {
+        assert magnitude(y as int) == 0;
+        nothing(x as int, magnitude(y as int));
+        assert sum == a * b;
+    }
+    Some(sum)
+}
+
+fn multiply(a: i128, b: i128) -> Option<i128>
+    ensures match result {
+        Some(z) => z == a * b,
+        None => true,
+    }
+{
+    if a == 0 {
+        return Some(0);
+    }
+    if b == 0 {
+        return Some(0);
+    }
+    if a == 1 {
+        return Some(b);
+    }
+    if b == 1 {
+        return Some(a);
+    }
+    if a >= -9223372036854775808 && a <= 9223372036854775807 {
+        if b >= -9223372036854775808 && b <= 9223372036854775807 {
+            return Some(word(a as i64, b as i64));
+        }
+        return long_product(b, a);
+    }
+    long_product(a, b)
+}
+
+// The branch node uses C-style truth values. All operands belong to
+// prior nodes. For binary operations the third argument is ignored.
+fn operation(tag: u8, a: i128, b: i128, c: i128) -> Option<i128>
+    ensures match result {
+        Some(z) => z == apply(tag as int, a as int, b as int, c as int),
+        None => true,
+    }
+{
+    if tag == 2 {
+        return add(a, b);
+    }
+    if tag == 3 {
+        return subtract(a, b);
+    }
+    if tag == 4 {
+        return multiply(a, b);
+    }
+    if tag == 5 {
+        return Some(if a < b { 1i128 } else { 0i128 });
+    }
+    if tag == 6 {
+        return Some(if a == b { 1i128 } else { 0i128 });
+    }
+    Some(if a != 0 { b } else { c })
+}
+
+fn well_formed(code: &[Op], width: usize) -> bool
+    ensures result ==> code.len() > 0 && width > 0
+    ensures result ==> forall |j in 0..code.len()| valid(code[j], j, width as int)
+{
+    if width == 0 || code.len() == 0 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < code.len()
+        invariant i <= code.len()
+        invariant forall |j in 0..i| valid(code[j], j, width as int)
+        decreases code.len() - i
+    {
+        let op = code[i];
+        if op.tag == 0 {
+            if op.a >= width {
+                return false;
+            }
+        } else if op.tag != 1 {
+            if op.tag > 7 || op.a >= i || op.b >= i || op.c >= i {
+                return false;
+            }
+        }
+        proof {
+            assert valid(code[i], i as int, width as int);
+            assert forall |j in 0..i + 1| valid(code[j], j, width as int) by {
+                if j < i {
+                    assert valid(code[j], j, width as int);
+                } else {
+                    assert j == i;
+                }
+            };
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn indices(roots: &[usize], length: usize) -> bool
+    ensures result ==> forall |j in 0..roots.len()| roots[j] < length
+{
+    let mut i: usize = 0;
+    while i < roots.len()
+        invariant i <= roots.len()
+        invariant forall |j in 0..i| roots[j] < length
+        decreases roots.len() - i
+    {
+        if roots[i] >= length {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn evaluate(
+    code: &[Op],
+    roots: &[usize],
+    init: &[i128],
+    n: usize,
+    state: &[i128],
+    scratch: &mut [i128],
+) -> bool
+    requires roots.len() == init.len() && state.len() == init.len()
+    requires forall |j in 0..roots.len()| roots[j] < code.len()
+    requires forall |j in 0..code.len()| valid(code[j], j, init.len() as int)
+    requires forall |j in 0..state.len()| state[j] == state_at(code, roots, init, n as int, j)
+    ensures result ==> code.len() <= scratch.len()
+    ensures result
+        ==> forall |i in 0..code.len()| scratch[i] == node(code, roots, init, n as int, i)
+{
+    if scratch.len() < code.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < code.len()
+        invariant i <= code.len() && code.len() <= scratch.len()
+        invariant forall |j in 0..i| scratch[j] == node(code, roots, init, n as int, j)
+        decreases code.len() - i
+    {
+        let op = code[i];
+        proof {
+            assert valid(op, i as int, init.len() as int);
+            unpack(code@, roots@, init@, n as int, i as int);
+        }
+        let x = if op.tag == 0 {
+            proof {
+                old_cell(code@, roots@, init@, n as int, state@, op.a as int);
+            }
+            state[op.a]
+        } else if op.tag == 1 {
+            op.literal
+        } else {
+            proof {
+                assert op.tag >= 2 && op.a < i && op.b < i && op.c < i;
+                prior(code@, roots@, init@, n as int, scratch@, i as int, op.a as int);
+                prior(code@, roots@, init@, n as int, scratch@, i as int, op.b as int);
+                prior(code@, roots@, init@, n as int, scratch@, i as int, op.c as int);
+            }
+            match operation(op.tag, scratch[op.a], scratch[op.b], scratch[op.c]) {
+                Some(z) => z,
+                None => {
+                    return false;
+                },
+            }
+        };
+        proof {
+            assert x == node(code, roots, init, n as int, i as int);
+        }
+        scratch[i] = x;
+        i = i + 1;
+    }
+    true
+}
+
+// This reference evaluator follows the source expression tree literally.
+// Shared dependencies are visited separately on every path.
+fn recursive(
+    code: &[Op],
+    roots: &[usize],
+    init: &[i128],
+    n: usize,
+    state: &[i128],
+    i: usize,
+) -> Option<i128>
+    requires i < code.len() && roots.len() == init.len() && state.len() == init.len()
+    requires forall |j in 0..roots.len()| roots[j] < code.len()
+    requires forall |j in 0..code.len()| valid(code[j], j, init.len() as int)
+    requires forall |j in 0..state.len()| state[j] == state_at(code, roots, init, n as int, j)
+    ensures match result {
+        Some(z) => z == node(code, roots, init, n as int, i as int),
+        None => true,
+    }
+    decreases i
+{
+    let op = code[i];
+    proof {
+        assert valid(op, i as int, init.len() as int);
+        unpack(code@, roots@, init@, n as int, i as int);
+    }
+    if op.tag == 0 {
+        proof {
+            old_cell(code@, roots@, init@, n as int, state@, op.a as int);
+        }
+        return Some(state[op.a]);
+    }
+    if op.tag == 1 {
+        return Some(op.literal);
+    }
+    proof {
+        assert op.tag >= 2 && op.a < i && op.b < i && op.c < i;
+    }
+    let x = match recursive(&code, &roots, &init, n, &state, op.a) {
+        Some(z) => z,
+        None => {
+            return None;
+        },
+    };
+    let y = match recursive(&code, &roots, &init, n, &state, op.b) {
+        Some(z) => z,
+        None => {
+            return None;
+        },
+    };
+    let z = match recursive(&code, &roots, &init, n, &state, op.c) {
+        Some(v) => v,
+        None => {
+            return None;
+        },
+    };
+    proof {
+        assert node(code, roots, init, n as int, i as int)
+            == apply(op.tag as int, x as int, y as int, z as int);
+    }
+    operation(op.tag, x, y, z)
+}
+
+fn direct_step(
+    code: &[Op],
+    roots: &[usize],
+    init: &[i128],
+    n: usize,
+    state: &[i128],
+    scratch: &mut [i128],
+) -> bool
+    requires roots.len() == init.len() && state.len() == init.len() && state.len() <= scratch.len()
+    requires forall |j in 0..roots.len()| roots[j] < code.len()
+    requires forall |j in 0..code.len()| valid(code[j], j, init.len() as int)
+    requires forall |j in 0..state.len()| state[j] == state_at(code, roots, init, n as int, j)
+    ensures result
+        ==> forall |j in 0..state.len()| scratch[j] == state_at(code, roots, init, n + 1, j)
+{
+    let mut i: usize = 0;
+    while i < state.len()
+        invariant i <= state.len() && state.len() <= scratch.len()
+        invariant forall |j in 0..i| scratch[j] == state_at(code, roots, init, n + 1, j)
+        decreases state.len() - i
+    {
+        proof {
+            assert roots[i] < code.len();
+        }
+        let z = match recursive(&code, &roots, &init, n, &state, roots[i]) {
+            Some(v) => v,
+            None => {
+                return false;
+            },
+        };
+        proof {
+            assert z == state_at(code, roots, init, n + 1, i as int);
+        }
+        scratch[i] = z;
+        i = i + 1;
+    }
+    true
+}
+
+fn advance(
+    code: &[Op],
+    roots: &[usize],
+    init: &[i128],
+    n: usize,
+    fast: bool,
+    state: &mut [i128],
+    work: &mut [i128],
+) -> bool
+    requires roots.len() == init.len() && state.len() == init.len()
+    requires fast ==> code.len() <= work.len()
+    requires !fast ==> state.len() <= work.len()
+    requires forall |j in 0..roots.len()| roots[j] < code.len()
+    requires forall |j in 0..code.len()| valid(code[j], j, init.len() as int)
+    requires forall |j in 0..state.len()| state[j] == state_at(code, roots, init, n as int, j)
+    ensures result
+        ==> forall |j in 0..state.len()| state[j] == state_at(code, roots, init, n + 1, j)
+{
+    if fast {
+        let ok = evaluate(&code, &roots, &init, n, &state, &mut work);
+        if !ok {
+            return false;
+        }
+    } else {
+        let ok = direct_step(&code, &roots, &init, n, &state, &mut work);
+        if !ok {
+            return false;
+        }
+    }
+    let mut i: usize = 0;
+    while i < state.len()
+        invariant i <= state.len()
+        invariant forall |j in 0..i| state[j] == state_at(code, roots, init, n + 1, j)
+        decreases state.len() - i
+    {
+        let v = if fast {
+            let p = roots[i];
+            proof {
+                assert p < code.len();
+                prior(code@, roots@, init@, n as int, work@, code.len() as int, p as int);
+                assert work[p] == state_at(code, roots, init, n + 1, i as int);
+            }
+            work[p]
+        } else {
+            proof {
+                assert work[i] == state_at(code, roots, init, n + 1, i as int);
+            }
+            work[i]
+        };
+        state[i] = v;
+        i = i + 1;
+    }
+    true
+}
+
+fn execute(
+    code: &[Op],
+    roots: &[usize],
+    init: &[i128],
+    count: usize,
+    fast: bool,
+    state: &mut [i128],
+    work: &mut [i128],
+) -> bool
+    ensures result ==> state.len() == init.len() && roots.len() == init.len()
+    ensures result
+        ==> forall |j in 0..state.len()| state[j] == state_at(code, roots, init, count as int, j)
+{
+    if state.len() != init.len() || roots.len() != init.len() {
+        return false;
+    }
+    if fast && work.len() < code.len() {
+        return false;
+    }
+    if !fast && work.len() < state.len() {
+        return false;
+    }
+    if !well_formed(&code, init.len()) || !indices(&roots, code.len()) {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < state.len()
+        invariant i <= state.len()
+        invariant forall |j in 0..i| state[j] == state_at(code, roots, init, 0, j)
+        decreases state.len() - i
+    {
+        let x = init[i];
+        proof {
+            assert x == state_at(code, roots, init, 0, i as int);
+        }
+        state[i] = x;
+        i = i + 1;
+    }
+    let ok = finish(&code, &roots, &init, 0, count, fast, &mut state, &mut work);
+    ok
+}
+
+pub fn resume(
+    code: &[Op],
+    roots: &[usize],
+    init: &[i128],
+    from: usize,
+    to: usize,
+    state: &mut [i128],
+    work: &mut [i128],
+) -> bool {
+    if from > to || work.len() < code.len() {
+        return false;
+    }
+    if !well_formed(&code, init.len()) || !indices(&roots, code.len()) {
+        return false;
+    }
+    let ok = finish(&code, &roots, &init, from, to, true, &mut state, &mut work);
+    ok
+}
+
+fn finish(
+    code: &[Op],
+    roots: &[usize],
+    init: &[i128],
+    start: usize,
+    count: usize,
+    fast: bool,
+    state: &mut [i128],
+    work: &mut [i128],
+) -> bool
+    requires start <= count && roots.len() == init.len() && state.len() == init.len()
+    requires fast ==> code.len() <= work.len()
+    requires !fast ==> state.len() <= work.len()
+    requires forall |j in 0..roots.len()| roots[j] < code.len()
+    requires forall |j in 0..code.len()| valid(code[j], j, init.len() as int)
+    requires forall |j in 0..state.len()| state[j] == state_at(code, roots, init, start as int, j)
+    ensures result
+        ==> forall |j in 0..state.len()| state[j] == state_at(code, roots, init, count as int, j)
+{
+    let mut n: usize = start;
+    while n < count
+        invariant n <= count
+        invariant forall |j in 0..state.len()| state[j] == state_at(code, roots, init, n as int, j)
+        decreases count - n
+    {
+        let ok = advance(&code, &roots, &init, n, fast, &mut state, &mut work);
+        if !ok {
+            return false;
+        }
+        n = n + 1;
+    }
+    true
+}
+
+pub fn run(
+    code: &[Op],
+    roots: &[usize],
+    init: &[i128],
+    count: usize,
+    state: &mut [i128],
+    work: &mut [i128],
+) -> bool {
+    let ok = execute(&code, &roots, &init, count, true, &mut state, &mut work);
+    ok
+}
+
+pub fn reference(
+    code: &[Op],
+    roots: &[usize],
+    init: &[i128],
+    count: usize,
+    state: &mut [i128],
+    work: &mut [i128],
+) -> bool {
+    let ok = execute(&code, &roots, &init, count, false, &mut state, &mut work);
+    ok
+}
+
+fn commutes(code: &[Op], p: usize, q: usize) -> bool
+    requires p < code.len() && q < code.len()
+    ensures result ==> same(code, p as int, q as int)
+{
+    if p == q {
+        return true;
+    }
+    let u = code[p];
+    let v = code[q];
+    if u.tag != 2 && u.tag != 4 && u.tag != 6 {
+        return false;
+    }
+    proof {
+        assert reversible(u.tag as int);
+    }
+    u.tag == v.tag && u.a == v.b && u.b == v.a
+}
+
+pub fn proves(code: &[Op], teacher: &[usize], roots: &[usize]) -> bool {
+    if teacher.len() != roots.len() || !well_formed(&code, roots.len()) {
+        return false;
+    }
+    if !indices(&teacher, code.len()) || !indices(&roots, code.len()) {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < teacher.len()
+        invariant i <= teacher.len()
+        invariant forall |j in 0..i| same(code, teacher[j] as int, roots[j] as int)
+        decreases teacher.len() - i
+    {
+        proof {
+            assert teacher[i] < code.len();
+            assert roots[i] < code.len();
+        }
+        if !commutes(&code, teacher[i], roots[i]) {
+            return false;
+        }
+        proof {
+            assert forall |j in 0..i + 1| same(code, teacher[j] as int, roots[j] as int) by {
+                if j < i {
+                    assert same(code, teacher[j] as int, roots[j] as int);
+                } else {
+                    assert j == i;
+                }
+            };
+        }
+        i = i + 1;
+    }
+    true
+}
+
+pub fn certified(
+    code: &[Op],
+    teacher: &[usize],
+    roots: &[usize],
+    init: &[i128],
+    count: usize,
+    state: &mut [i128],
+    work: &mut [i128],
+) -> bool {
+    if !proves(&code, &teacher, &roots) {
+        return false;
+    }
+    let ok = run(&code, &roots, &init, count, &mut state, &mut work);
+    if !ok {
+        return false;
+    }
+    proof {
+        assert forall |j in 0..state.len()|
+            state[j] == state_at(code, teacher, init, count as int, j) by {
+            induction(code@, teacher@, roots@, init@, count as int, j);
+            assert state[j] == state_at(code, roots, init, count as int, j);
+        };
+    }
+    true
+}
+
+fn snapshot(code: &[Op], roots: &[usize], state: &[i128], work: &mut [i128]) -> bool
+    requires state.len() == roots.len()
+    requires forall |j in 0..roots.len()| roots[j] < code.len()
+    requires forall |j in 0..code.len()| valid(code[j], j, state.len() as int)
+{
+    proof {
+        assert forall |j in 0..state.len()| state[j] == state_at(code, roots, state, 0, j) by {
+            assert state_at(code, roots, state, 0, j) == state[j];
+        };
+    }
+    let ok = evaluate(&code, &roots, &state, 0, &state, &mut work);
+    ok
+}
+
+fn fit(
+    code: &[Op],
+    a: &[i128],
+    b: &[i128],
+    c: &[i128],
+    roots: &mut [usize],
+    left: &mut [i128],
+    right: &mut [i128],
+) -> bool
+    requires code.len() > 0 && a.len() == roots.len() && b.len() == a.len() && c.len() == a.len()
+    requires forall |j in 0..code.len()| valid(code[j], j, a.len() as int)
+{
+    if left.len() < code.len() || right.len() < code.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < roots.len()
+        invariant i <= roots.len()
+        decreases roots.len() - i
+    {
+        roots[i] = 0;
+        i = i + 1;
+    }
+    if !indices(&roots, code.len()) {
+        return false;
+    }
+    let one = snapshot(&code, &roots, &a, &mut left);
+    if !one {
+        return false;
+    }
+    let two = snapshot(&code, &roots, &b, &mut right);
+    if !two {
+        return false;
+    }
+    let mut j: usize = 0;
+    while j < roots.len()
+        invariant j <= roots.len()
+        decreases roots.len() - j
+    {
+        let mut k: usize = 0;
+        while k < code.len() && (left[k] != b[j] || right[k] != c[j])
+            invariant k <= code.len() && j < roots.len()
+            decreases code.len() - k
+        {
+            k = k + 1;
+        }
+        if k == code.len() {
+            return false;
+        }
+        roots[j] = k;
+        j = j + 1;
+    }
+    true
+}
+
+fn replay(
+    code: &[Op],
+    roots: &[usize],
+    init: &[i128],
+    n: usize,
+    state: &[i128],
+    observed: &[i128],
+    work: &mut [i128],
+) -> bool
+    requires roots.len() == init.len() && state.len() == init.len() && observed.len() == init.len()
+    requires forall |j in 0..roots.len()| roots[j] < code.len()
+    requires forall |j in 0..code.len()| valid(code[j], j, init.len() as int)
+    requires forall |j in 0..state.len()| state[j] == state_at(code, roots, init, n as int, j)
+    ensures result
+        ==> forall |j in 0..observed.len()| observed[j] == state_at(code, roots, init, n + 1, j)
+{
+    let ok = evaluate(&code, &roots, &init, n, &state, &mut work);
+    if !ok {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < observed.len()
+        invariant i <= observed.len()
+        invariant forall |j in 0..i| observed[j] == state_at(code, roots, init, n + 1, j)
+        decreases observed.len() - i
+    {
+        let p = roots[i];
+        proof {
+            assert p < code.len();
+            prior(code@, roots@, init@, n as int, work@, code.len() as int, p as int);
+            assert work[p] == state_at(code, roots, init, n + 1, i as int);
+        }
+        if observed[i] != work[p] {
+            return false;
+        }
+        proof {
+            assert forall |j in 0..i + 1| observed[j] == state_at(code, roots, init, n + 1, j) by {
+                if j < i {
+                    assert observed[j] == state_at(code, roots, init, n + 1, j);
+                } else {
+                    assert j == i;
+                }
+            };
+        }
+        i = i + 1;
+    }
+    true
+}
+
+pub fn learn(
+    code: &[Op],
+    a: &[i128],
+    b: &[i128],
+    c: &[i128],
+    d: &[i128],
+    roots: &mut [usize],
+    left: &mut [i128],
+    right: &mut [i128],
+) -> bool {
+    if a.len() != roots.len() || b.len() != a.len() || c.len() != a.len() || d.len() != a.len() {
+        return false;
+    }
+    if !well_formed(&code, a.len()) {
+        return false;
+    }
+    let ok = fit(&code, &a, &b, &c, &mut roots, &mut left, &mut right);
+    if !ok || !indices(&roots, code.len()) {
+        return false;
+    }
+    proof {
+        assert forall |j in 0..a.len()| a[j] == state_at(code, roots, a, 0, j) by {
+            assert state_at(code, roots, a, 0, j) == a[j];
+        };
+    }
+    let one = replay(&code, &roots, &a, 0, &a, &b, &mut left);
+    if !one {
+        return false;
+    }
+    let two = replay(&code, &roots, &a, 1, &b, &c, &mut left);
+    if !two {
+        return false;
+    }
+    let held = replay(&code, &roots, &a, 2, &c, &d, &mut left);
+    held
+}
+
+fn input(j: usize) -> Op {
+    Op { tag: 0, a: j, b: 0, c: 0, literal: 0 }
+}
+
+fn binary(tag: u8, a: usize, b: usize) -> Op {
+    Op { tag: tag, a: a, b: b, c: 0, literal: 0 }
+}
+
+fn coupled() -> bool {
+    // The final two nodes spell the teacher's products and sums in
+    // reverse order. Selection has no access to these output labels.
+    let code = [
+        input(0),
+        input(1),
+        binary(4, 0, 1),
+        binary(2, 0, 1),
+        binary(4, 1, 0),
+        binary(2, 1, 0),
+    ];
+    let teacher = [4usize, 5];
+    let a = [3i128, -2];
+    let b = [-6i128, 1];
+    let c = [-6i128, -5];
+    let d = [30i128, -11];
+    let mut roots = [99usize, 99];
+    let mut left = [0i128; 6];
+    let mut right = [0i128; 6];
+    let good = learn(&code, &a, &b, &c, &d, &mut roots, &mut left, &mut right);
+    if !good || roots[0] != 2 || roots[1] != 3 {
+        return false;
+    }
+    let init = [-1i128, 5];
+    let mut state = [0i128; 2];
+    let checked = certified(&code, &teacher, &roots, &init, 1, &mut state, &mut left);
+    if !checked || state[0] != -5 || state[1] != 4 {
+        return false;
+    }
+    let swapped = [5usize, 4];
+    if proves(&code, &swapped, &roots) {
+        return false;
+    }
+    let bad = [30i128, -10];
+    let corrupt = learn(&code, &a, &b, &c, &bad, &mut roots, &mut left, &mut right);
+    !corrupt
+}
+
+fn switch_and_compare() -> bool {
+    let zero = Op { tag: 1, a: 0, b: 0, c: 0, literal: 0 };
+    let choice = Op { tag: 7, a: 3, b: 4, c: 5, literal: 0 };
+    let code = [
+        input(0),
+        input(1),
+        zero,
+        binary(5, 2, 0),
+        binary(3, 2, 0),
+        binary(4, 0, 0),
+        choice,
+        binary(6, 0, 1),
+    ];
+    let roots = [6usize, 7];
+    let mut state = [0i128; 2];
+    let mut work = [0i128; 8];
+    let a = [3i128, 3];
+    let pos = reference(&code, &roots, &a, 1, &mut state, &mut work);
+    if !pos || state[0] != -3 || state[1] != 1 {
+        return false;
+    }
+    let b = [-3i128, 1];
+    let neg = run(&code, &roots, &b, 1, &mut state, &mut work);
+    neg && state[0] == 9 && state[1] == 0
+}
+
+fn controls() -> bool {
+    let self_edge = [input(0), binary(4, 0, 1)];
+    let missing = [input(1)];
+    let bad_tag = [input(0), binary(8, 0, 0)];
+    let square = [input(0), binary(4, 0, 0)];
+    let roots = [1usize];
+    let root = [0usize];
+    let absent = [2usize];
+    let huge = [i128::MAX];
+    let mut state = [0i128];
+    let mut work = [0i128; 2];
+    let mut short = [0i128];
+    if proves(&self_edge, &roots, &roots) || proves(&missing, &root, &root) {
+        return false;
+    }
+    if proves(&bad_tag, &roots, &roots) || proves(&square, &roots, &absent) {
+        return false;
+    }
+    let overflow = run(&square, &roots, &huge, 1, &mut state, &mut work);
+    if overflow {
+        return false;
+    }
+    let small = run(&square, &roots, &huge, 0, &mut state, &mut short);
+    if small {
+        return false;
+    }
+    if multiply(-2, 85070591730234615865843651857942052864) != Some(i128::MIN) {
+        return false;
+    }
+    if multiply(18446744073709551616, -3) != Some(-55340232221128654848) {
+        return false;
+    }
+    if multiply(-1, i128::MIN) != None {
+        return false;
+    }
+    if subtract(i128::MIN, 1) != None || add(i128::MIN, -1) != None {
+        return false;
+    }
+    true
+}
+
+fn continued() -> bool {
+    let code = [input(0), input(1), binary(4, 0, 1), binary(2, 0, 1)];
+    let roots = [2usize, 3];
+    let init = [2i128, 3];
+    let mut state = [0i128; 2];
+    let mut work = [0i128; 4];
+    let first = run(&code, &roots, &init, 1, &mut state, &mut work);
+    if !first || state[0] != 6 || state[1] != 5 {
+        return false;
+    }
+    let same = resume(&code, &roots, &init, 1, 1, &mut state, &mut work);
+    if !same || state[0] != 6 || state[1] != 5 {
+        return false;
+    }
+    let next = resume(&code, &roots, &init, 1, 3, &mut state, &mut work);
+    if !next || state[0] != 330 || state[1] != 41 {
+        return false;
+    }
+    let short = resume(&code, &roots, &init, 3, 5, &mut state, &mut work[0..3]);
+    !short
+}
+
+fn stops_at_overflow() -> bool {
+    let code = [input(0), binary(4, 0, 0)];
+    let roots = [1usize];
+    let init = [2i128];
+    let mut state = [0i128];
+    let mut work = [0i128; 2];
+    let ok = run(&code, &roots, &init, 6, &mut state, &mut work);
+    if !ok {
+        return false;
+    }
+    let large = resume(&code, &roots, &init, 6, 7, &mut state, &mut work);
+    !large
+}
+
+example continued() admits true;
+example stops_at_overflow() admits true;
+example coupled() admits true;
+example switch_and_compare() admits true;
+example controls() admits true;
+
+#[test]
+fn rejects_partial_output() {
+    let code = [input(0)];
+    let roots = [0usize];
+    let init = [3i128, 7];
+    let mut state = [0i128];
+    let mut work = [0i128];
+    let ok = run(&code, &roots, &init, 1, &mut state, &mut work);
+    assert !ok;
+}
+
+#[test]
+fn rejects_incomplete_labels() {
+    let code = [input(0), input(1)];
+    let teacher = [0usize, 1];
+    let roots = [0usize];
+    let ok = proves(&code, &teacher, &roots);
+    assert !ok;
+}

@@ -1,0 +1,160 @@
+// Register and load values observed by the helper on the reviewed image.
+// The values are symbolic inputs, never sampled from a running kernel.
+#[derive(Copy)]
+pub struct State {
+    pub low: u64,
+    pub high: u64,
+    pub pointer: u64,
+    pub factor: u32,
+    pub meta: u16,
+    pub thread: u64,
+    pub owner: u64,
+}
+
+// A geometric witness for the slot occupied by the identity object.
+// rank counts complete slots backwards from the 16 KiB page end.
+#[derive(Copy)]
+pub struct Slot {
+    pub width: u16,
+    pub rank: u16,
+    pub excess: u32,
+    pub flags: u8,
+}
+
+pub spec fn distance(p: int) -> int {
+    16384 - p % 16384
+}
+
+pub spec fn low_word(d: int, m: int) -> int {
+    (d * m) % 4294967296
+}
+
+pub spec fn placed(s: State, w: Slot) -> bool {
+    s.low <= s.pointer - (s.pointer % 16384)
+        && s.pointer - (s.pointer % 16384) + 16384 <= s.high
+        && w.width > 0
+        && w.rank > 0
+        && w.rank * w.width == distance(s.pointer as int)
+        && w.width * s.factor == 4294967296 + w.excess
+        && w.excess < w.width
+        && s.meta == 1024 * w.flags + 3
+        && s.thread == s.owner
+}
+
+pub spec fn normal(s: State) -> bool {
+    s.low <= s.pointer
+        && s.pointer < s.high
+        && low_word(distance(s.pointer as int), s.factor as int) < s.factor
+        && s.meta % 1024 == 3
+        && s.owner == s.thread
+}
+
+// Word index of the first taken diagnostic branch, or of the normal RETAB.
+pub spec fn stop(s: State) -> int {
+    if s.low > s.pointer || s.pointer >= s.high {
+        10
+    } else if low_word(distance(s.pointer as int), s.factor as int) >= s.factor {
+        18
+    } else if s.meta % 1024 != 3 {
+        27
+    } else if s.owner != s.thread {
+        30
+    } else {
+        33
+    }
+}
+
+pub fn route(s: State) -> u8
+    ensures result == stop(s)
+    ensures (result == 33) == normal(s);
+
+pub fn witness(s: State, w: Slot) -> bool
+    ensures result == placed(s, w)
+    ensures result ==> normal(s);
+
+// The helper masks X1 >> 10 with 0xffffffff0. This selects a 16-byte
+// entry using bits 14..45 of the pointer, even in the last page.
+pub fn metadata_offset(pointer: u64) -> u64
+    ensures result == ((pointer / 16384) % 4294967296) * 16
+    ensures result <= 68719476720 && result % 16 == 0;
+
+// One helper instruction. The sentinel 37 ends the prefix before a
+// diagnostic body or after the ordinary return. A diagnostic is NEVER
+// represented as an instruction with zero external stack cost.
+pub spec fn step(s: State, i: int) -> int {
+    if i == 10 && (s.low > s.pointer || s.pointer >= s.high) {
+        34
+    } else if i == 18 && low_word(distance(s.pointer as int), s.factor as int) >= s.factor {
+        34
+    } else if i == 27 && s.meta % 1024 != 3 {
+        34
+    } else if i == 30 && s.thread != s.owner {
+        36
+    } else if i == 33 || i == 35 || i == 36 {
+        37
+    } else {
+        i + 1
+    }
+}
+
+pub spec fn feasible(s: State, i: int) -> bool {
+    if i > 33 {
+        !normal(s)
+    } else {
+        (i <= 10 || (s.low <= s.pointer && s.pointer < s.high))
+            && (i <= 18 || low_word(distance(s.pointer as int), s.factor as int) < s.factor)
+            && (i <= 27 || s.meta % 1024 == 3)
+            && (i <= 30 || s.thread == s.owner)
+    }
+}
+
+example metadata_offset(16384) == 16;
+example metadata_offset(70368744177663) == 68719476720;
+example metadata_offset(70368744177664) == 0;
+example metadata_offset(16383) != 16;
+example route(
+    State {
+        low: 0,
+        high: 16384,
+        pointer: 16096,
+        factor: 44739243,
+        meta: 2051,
+        thread: 7,
+        owner: 7,
+    },
+) == 33;
+example route(
+    State {
+        low: 0,
+        high: 16384,
+        pointer: 16096,
+        factor: 44739243,
+        meta: 2051,
+        thread: 7,
+        owner: 8,
+    },
+) != 33;
+example witness(
+    State {
+        low: 0,
+        high: 16384,
+        pointer: 16096,
+        factor: 44739243,
+        meta: 2051,
+        thread: 7,
+        owner: 7,
+    },
+    Slot { width: 96, rank: 3, excess: 32, flags: 2 },
+) == true;
+example witness(
+    State {
+        low: 0,
+        high: 16384,
+        pointer: 16096,
+        factor: 44739243,
+        meta: 2051,
+        thread: 7,
+        owner: 7,
+    },
+    Slot { width: 96, rank: 3, excess: 31, flags: 2 },
+) != true;

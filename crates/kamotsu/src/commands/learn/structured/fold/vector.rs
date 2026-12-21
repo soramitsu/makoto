@@ -1,10 +1,11 @@
 //! Carry up to four hidden bytes in a scalar return. A single recursive
 //! call per child stays eligible for the interpreter and native fold stacks.
 use super::*;
-use crate::commands::learn::rows;
+use crate::commands::learn::{rows, sequence};
 use makoto_learn::hidden_fold::{self, MultiNetwork};
 use makoto_learn::hidden_graph::MAX_WIDTH;
 use makoto_learn::length::{self, Gate};
+use sequence::{End, Readout};
 
 pub(super) fn propose(
     t: &Training<'_>,
@@ -32,7 +33,7 @@ pub(super) fn propose(
             readout: vec![net.readout],
             output_bias: vec![net.output_bias],
         };
-        let (body, helper, _) = emit(t, layout, &net, None, 0, None);
+        let (body, helper, _) = emit(t, layout, &net, None, 0, None, None);
         let payload = layout
             .fields
             .iter()
@@ -81,7 +82,7 @@ pub(super) fn multi(
         .chunks_exact(out.width)
         .map(|xs| xs.iter().map(|&x| x as u8).collect())
         .collect::<Vec<Vec<u8>>>();
-    let sequences = t.learned_length.then(|| fit.row_labels(out.width));
+    let sequences = (t.output_length != OutputLength::Aligned).then(|| fit.row_labels(out.width));
     let fields = layout
         .fields
         .iter()
@@ -96,6 +97,183 @@ pub(super) fn multi(
         .collect::<Vec<_>>();
     for width in 1..=MAX_WIDTH {
         if matches!(t.hidden,HiddenWidth::Fixed(n) if width!=n) {
+            continue;
+        }
+        if matches!(
+            fit.output_length,
+            OutputLength::Sequence
+                | OutputLength::Stream
+                | OutputLength::Stop
+                | OutputLength::Predicate
+                | OutputLength::Function
+                | OutputLength::Generalize
+        ) {
+            let sequences = sequences.as_ref().expect("sequence training labels");
+            let mut fitted_models = Vec::new();
+            if let Some(id) = t.stop_predicate {
+                let limits = fit.horizons();
+                let arg = limits.as_ref().and_then(|_| t.args.last().copied());
+                for (network, decoder, generated) in custom::fit(t.program, id, |callback| {
+                    makoto_learn::sequence::predicate::fit_tree_until(
+                        &forest.nodes,
+                        &forest.roots,
+                        sequences,
+                        width,
+                        out.width,
+                        limits.as_deref(),
+                        callback,
+                    )
+                })? {
+                    fitted_models.push((
+                        network,
+                        decoder,
+                        End::Function(&t.program.func(id).name, arg),
+                        generated,
+                    ));
+                }
+            } else if matches!(
+                fit.output_length,
+                OutputLength::Function | OutputLength::Generalize
+            ) {
+                let limits = fit.horizons();
+                let arg = limits.as_ref().and_then(|_| t.args.last().copied());
+
+                let symbolic = fit.output_length == OutputLength::Generalize;
+                let train = if symbolic {
+                    makoto_learn::sequence::function::fit_tree_generalizing
+                } else {
+                    makoto_learn::sequence::function::fit_tree
+                };
+                for fitted in train(
+                    &forest.nodes,
+                    &forest.roots,
+                    sequences,
+                    width,
+                    out.width,
+                    limits.as_deref(),
+                )? {
+                    let generated = fitted
+                        .predict_forest_flat(&forest.nodes, &forest.roots, limits.as_deref())
+                        .ok_or("invalid tree function decoder")?;
+                    fitted_models.push((
+                        fitted.network,
+                        fitted.decoder,
+                        End::Learned(fitted.function, arg, symbolic),
+                        generated,
+                    ));
+                }
+            } else if fit.output_length == OutputLength::Predicate {
+                let limits = fit.horizons();
+                let arg = limits.as_ref().and_then(|_| t.args.last().copied());
+                for fitted in makoto_learn::sequence::predicate::fit_tree(
+                    &forest.nodes,
+                    &forest.roots,
+                    sequences,
+                    width,
+                    out.width,
+                    limits.as_deref(),
+                )? {
+                    let generated = fitted
+                        .predict_forest_flat(&forest.nodes, &forest.roots, limits.as_deref())
+                        .ok_or("invalid tree predicate decoder")?;
+                    fitted_models.push((
+                        fitted.network,
+                        fitted.decoder,
+                        End::Predicate(fitted.predicate, arg),
+                        generated,
+                    ));
+                }
+            } else if fit.output_length == OutputLength::Stop {
+                let limits = fit.horizons();
+                let arg = limits.as_ref().and_then(|_| t.args.last().copied());
+                for fitted in makoto_learn::sequence::stop::fit_tree(
+                    &forest.nodes,
+                    &forest.roots,
+                    sequences,
+                    width,
+                    out.width,
+                    limits.as_deref(),
+                )? {
+                    let generated = fitted
+                        .predict_forest_flat(&forest.nodes, &forest.roots, limits.as_deref())
+                        .ok_or("invalid tree stop decoder")?;
+                    fitted_models.push((
+                        fitted.network,
+                        fitted.decoder,
+                        End::Stop(fitted.stop, arg),
+                        generated,
+                    ));
+                }
+            } else if fit.output_length == OutputLength::Stream {
+                let horizons = fit.horizons();
+                for fitted in makoto_learn::sequence::stream::fit_tree(
+                    &forest.nodes,
+                    &forest.roots,
+                    sequences,
+                    width,
+                    out.width,
+                    horizons.as_deref(),
+                )? {
+                    let generated = fitted
+                        .predict_forest_flat(&forest.nodes, &forest.roots, horizons.as_deref())
+                        .ok_or("invalid tree stream")?;
+                    fitted_models.push((
+                        fitted.network,
+                        fitted.decoder,
+                        End::Count(fitted.count),
+                        generated,
+                    ));
+                }
+            } else {
+                for fitted in makoto_learn::sequence::fit_tree(
+                    &forest.nodes,
+                    &forest.roots,
+                    sequences,
+                    width,
+                    out.width,
+                )? {
+                    let generated = fitted
+                        .predict_forest_flat(&forest.nodes, &forest.roots)
+                        .ok_or("invalid tree decoder")?;
+                    fitted_models.push((fitted.network, fitted.decoder, End::Byte, generated));
+                }
+            }
+            for (network, decoder, end, generated) in fitted_models {
+                let readout = Readout {
+                    decoder: &decoder,
+                    end: end.read(),
+                };
+                if generated.len() != sequences.len()
+                    || generated
+                        .iter()
+                        .zip(sequences)
+                        .any(|(xs, ys)| xs.len() != ys.len() * out.width)
+                {
+                    return Err("wrong predicted tree sequence length".into());
+                }
+                let net = &network;
+                let (body, helper, alternative) =
+                    emit(t, layout, net, Some(out), 0, None, Some(readout));
+                let mut params = json!({
+                    "architecture":if t.structure==Structure::Fold{"fold"}else{"auto"},
+                    "family":"fold","encoder":"hidden-fold","hidden_width":width,"features":fields,"links":links,
+                    "activation":"clamp_u8","payload_weights":net.payload,"child_weights":net.children,"bias":net.bias,
+                    "training_nodes":forest.nodes.len(),"output_channels":out.width,"variable_length":true
+                });
+                readout.record(&mut params, "root");
+                let predictions = generated.into_iter().flatten().map(i64::from).collect();
+                fit.propose(
+                    params,
+                    width,
+                    predictions,
+                    body,
+                    (!helper.is_empty()).then_some(helper),
+                    alternative,
+                )?;
+            }
+            if t.hidden == HiddenWidth::Adaptive && !fit.models.is_empty() {
+                break;
+            }
             continue;
         }
         let (net, gate, flat) = if let Some(sequences) = &sequences {
@@ -146,7 +324,7 @@ pub(super) fn multi(
         // A small initial reservation can avoid repeated growth. It is
         // only a hint, never a bound on inference depth or result size.
         let hint = labels.len().div_ceil(forest.roots.len()).min(64);
-        let (body, helper, alternative) = emit(t, layout, &net, Some(out), hint, gate);
+        let (body, helper, alternative) = emit(t, layout, &net, Some(out), hint, gate, None);
         let mut params = json!({
             "architecture":if t.structure==Structure::Fold{"fold"}else{"auto"},
             "family":"fold","encoder":"hidden-fold","hidden_width":width,"features":fields,"links":links,
@@ -218,6 +396,14 @@ fn live_channels(net: &MultiNetwork) -> Vec<bool> {
     }
 }
 
+fn projection(weights: &[i32], bias: i32) -> Option<usize> {
+    let mut terms = weights.iter().enumerate().filter(|(_, w)| **w != 0);
+    match (bias, terms.next(), terms.next()) {
+        (0, Some((i, 1)), None) => Some(i),
+        _ => None,
+    }
+}
+
 type Emission = (String, String, Option<(&'static str, String)>);
 fn emit(
     t: &Training<'_>,
@@ -226,6 +412,7 @@ fn emit(
     out: Option<OutputLayout>,
     hint: usize,
     gate: Option<Gate>,
+    decoder: Option<Readout<'_>>,
 ) -> Emission {
     let TypeDef::Struct(record) = t.program.ty(layout.id) else {
         unreachable!()
@@ -234,8 +421,12 @@ fn emit(
     let helper = format!("{p}fold");
     let width = net.payload.len();
     let live = live_channels(net);
-    let rows = out.and_then(|o| o.rows);
-    let packed_ty = if rows.is_some() { "u64" } else { "u32" };
+    let rows = out.and_then(|o| o.rows).filter(|_| decoder.is_none());
+    let packed_ty = if rows.is_some() || decoder.is_some() {
+        "u64"
+    } else {
+        "u32"
+    };
     let extra = if rows.is_some() { ", &mut output" } else { "" };
     let fields = layout
         .fields
@@ -246,7 +437,7 @@ fn emit(
         .collect::<Vec<_>>();
     // For sums of unsigned bytes, compute all wide sums first and clip once.
     // The packed child state and the addition have the same machine type.
-    let unsigned = gate.is_some()
+    let unsigned = (gate.is_some() || decoder.is_some())
         && fields.iter().all(|(_, t)| *t == Ty::Int(IntTy::U8))
         && net.bias.iter().all(|&b| b == 0)
         && net
@@ -255,6 +446,14 @@ fn emit(
             .chain(net.children.iter().flatten())
             .flatten()
             .all(|&w| matches!(w, 0 | 1));
+    // An effect-free sum with nonnegative contributions is final as
+    // soon as every hidden byte has reached 255. Keep the original
+    // traversal for structural proofs and for per-node output streams.
+    let saturation = (unsigned
+        && !t.all_inputs
+        && live.iter().all(|&used| used)
+        && decoder.is_some_and(|d| matches!(d.end, End::Learned(..))))
+    .then(|| (1u64 << (8 * width)) - 1);
     let step = |arg: &str, fuel: &str, root: bool| {
         let mut code = String::new();
         let payload = fields
@@ -269,6 +468,23 @@ fn emit(
                 }
             })
             .collect::<Vec<_>>();
+        if let Some(full) = saturation {
+            let projections = net
+                .payload
+                .iter()
+                .map(|weights| projection(weights, 0))
+                .collect::<Option<Vec<_>>>();
+            if let Some(mut ids) = projections {
+                ids.sort_unstable();
+                ids.dedup();
+                let test = ids
+                    .iter()
+                    .map(|&i| format!("{arg}.{} == 255u8", fields[i].0))
+                    .collect::<Vec<_>>()
+                    .join(" && ");
+                writeln!(code, "if {test} {{ return {full}u64; }}").unwrap();
+            }
+        }
         let mut children = vec![];
         for (j, &index) in layout.links.iter().enumerate() {
             let link = &layout.fields[index].0;
@@ -288,6 +504,15 @@ fn emit(
                 .unwrap();
                 if rows.is_some() {
                     writeln!(code, "if {packed} == u64::MAX {{ return u64::MAX; }}").unwrap();
+                }
+                if let Some(full) = saturation {
+                    // Every parent channel must receive at least one byte
+                    // from this child before we can skip later children.
+                    if j + 1 < layout.links.len()
+                        && net.children[j].iter().all(|row| row.contains(&1))
+                    {
+                        writeln!(code, "if {packed} == {full}u64 {{ return {full}u64; }}").unwrap();
+                    }
                 }
             }
             for i in 0..width {
@@ -436,7 +661,99 @@ fn emit(
     let recursive = step("node", "remaining - 1", false);
     let arg = t.args[0];
     let mut alternative = None;
-    let (body, param, effect) = if let Some(rows) = rows {
+    let mut count_helper = String::new();
+    // A count can use a raw tree feature while every emitted byte depends
+    // only on the index. Keep both candidate implementations single-pass,
+    // even if the shorter training trees favor the recurrent loop. Retain
+    // the original call graph for structural all-input proofs.
+    let omit_fold = !t.all_inputs && decoder.is_some_and(|d| d.position_only());
+    let (body, param, effect) = if let Some(d) = decoder {
+        let rows = out.and_then(|o| o.rows).expect("owned sequence");
+        let mut prelude = String::new();
+        // A leaf has zero child states. If the length selects a direct
+        // payload channel, a zero field proves no allocation is needed.
+        if let Some(channel) =
+            projection(&d.decoder.length.weights, d.decoder.length.bias).filter(|_| d.byte_length())
+        {
+            if let Some(field) = projection(&net.payload[channel], net.bias[channel]) {
+                let (name, ty) = &fields[field];
+                if matches!(ty, Ty::Int(_)) {
+                    write!(prelude, "if {arg}.{name} == 0").unwrap();
+                    for &j in &layout.links {
+                        let link = &layout.fields[j].0;
+                        write!(
+                            prelude,
+                            " && (match {arg}.{link} {{ Some(_) => false, None => true, }})"
+                        )
+                        .unwrap();
+                    }
+                    writeln!(prelude, " {{ return {}; }}", rows.success("vec_new()")).unwrap();
+                }
+            }
+        }
+        let context = if omit_fold {
+            vec!["0u8".to_string(); width]
+        } else {
+            writeln!(prelude, "let {p}state = {helper}(&{arg}, u64::MAX);").unwrap();
+            (0..width)
+                .map(|i| {
+                    let name = format!("{p}context{i}");
+                    let bits = if i == 0 {
+                        format!("{p}state")
+                    } else {
+                        format!("({p}state >> {})", 8 * i)
+                    };
+                    writeln!(prelude, "let {name} = ({bits} & 255u64) as u8;").unwrap();
+                    name
+                })
+                .collect::<Vec<_>>()
+        };
+        let count_start = prelude.len();
+        let length = d.count().map(|rule| {
+            sequence::tree_count(
+                &mut prelude,
+                &mut count_helper,
+                p,
+                rows,
+                rule,
+                &t.args,
+                layout,
+                &record.name.name,
+            )
+        });
+        if let Some(method) = d.optimization() {
+            let mut fast = if d.position_only() {
+                prelude[count_start..].to_owned()
+            } else {
+                prelude.clone()
+            };
+            if matches!(
+                d.end,
+                End::Stop(_, Some(_))
+                    | End::Predicate(_, Some(_))
+                    | End::Learned(_, Some(_), _)
+                    | End::Function(_, Some(_))
+            ) || d.count().is_some_and(|rule| {
+                rule.source == makoto_learn::sequence::stream::Source::Horizon
+                    && rule.bias <= 0
+                    && rule.scale == 1
+            }) {
+                // No output can depend on a tree when the requested length is zero.
+                fast.insert_str(
+                    0,
+                    &format!(
+                        "if {}==0 {{return {};}}\n",
+                        t.args[1],
+                        rows.success("vec_new()")
+                    ),
+                );
+            }
+            d.emit(&mut fast, p, rows, &context, length.as_deref(), true);
+            alternative = Some((method, fast));
+        }
+        d.emit(&mut prelude, p, rows, &context, length.as_deref(), false);
+        (prelude, String::new(), "")
+    } else if let Some(rows) = rows {
         let ty = rows.ty();
         let failure = rows.failure();
         let output = format!("{p}output");
@@ -478,13 +795,16 @@ fn emit(
     } else {
         (step(arg, "u64::MAX", true), String::new(), "")
     };
+    if omit_fold {
+        return (body, count_helper, alternative);
+    }
     let source = format!(
         "fn {helper}(node: &{}, remaining:u64{param}) -> {packed_ty}
         {effect} decreases remaining
         {{ if remaining == 0 {{return 0{packed_ty};}} {recursive} }}",
         record.name.name
     );
-    (body, source, alternative)
+    (body, source + &count_helper, alternative)
 }
 
 #[test]

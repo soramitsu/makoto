@@ -1,0 +1,170 @@
+lemma doubled(x: int, twice: int, y: int, h: int)
+    requires twice == x + x && y == h + h
+    ensures x * y == twice * h
+{}
+lemma single(x: int, y: int, n: int)
+    requires y == n + 1
+    ensures x * y == x + x * n
+{}
+lemma orient(a: int, x: int, b: int)
+    requires b < 0 ==> x == -a
+    requires b >= 0 ==> x == a
+    ensures x * magnitude(b) == a * b
+{
+    if b < 0 {
+        assert magnitude(b) == -b;
+        assert x == -a;
+        signs(a, b, x, magnitude(b));
+        assert x * magnitude(b) == a * b;
+    }
+    else {
+        assert magnitude(b) == b;
+        assert x == a;
+        assert x * magnitude(b) == a * b;
+    }
+}
+lemma nothing(x: int, y: int)
+    requires y == 0
+    ensures x * y == 0
+{}
+lemma signs(a: int, b: int, x: int, y: int)
+    requires x == -a && y == -b
+    ensures x * y == a * b
+{}
+
+lemma commute(a: int, b: int, x: int, y: int, u: int, v: int, p: int, q: int)
+    ensures p * (a * x + b * u) + q * (a * y + b * v)
+        == a * (p * x + q * y) + b * (p * u + q * v)
+{}
+
+
+lemma expand(a: int, b: int, x: int, y: int, z: int)
+    ensures a * (a * z + b * y) + b * z
+        == (a * a + 2 * b) * z - (b * b) * x + b * (a * y + b * x - z)
+{}
+
+lemma stride(a: int, b: int, x: int, y: int, z: int)
+    requires z == a*y + b*x
+    ensures a*(a*z + b*y) + b*z == (a*a + 2*b)*z + (-(b*b))*x
+{
+    expand(a, b, x, y, z);
+    assert b * (a * y + b * x - z) == 0;
+    assert (-(b*b))*x == -((b*b)*x);
+}
+
+lemma halve(u: int, v: int, a: int, b: int, h: int)
+    requires h >= 0
+    ensures series(u, v, a, b, 2*h) == series(u, a*v + b*u, a*a + 2*b, -(b*b), h)
+    decreases h
+{
+    if h > 0 {
+        let z = a*v + b*u;
+        let d = a*z + b*v;
+        let aa = a*a + 2*b;
+        let bb = -(b*b);
+        stride(a, b, u, v, z);
+        assert a*d + b*z == aa*z + bb*u;
+        halve(z, d, a, b, h - 1);
+        assert series(u, v, a, b, 2*h) == series(v, z, a, b, 2*h - 1);
+        assert series(v, z, a, b, 2*h - 1) == series(z, d, a, b, 2*h - 2);
+        assert series(z, d, a, b, 2*h - 2) == series(z, a*d + b*z, aa, bb, h - 1);
+        assert series(u, z, aa, bb, h) == series(z, aa*z + bb*u, aa, bb, h - 1);
+    }
+}
+
+lemma consecutive(u: int, v: int, a: int, b: int, n: int)
+    requires n >= 0
+    ensures series(u, v, a, b, n + 2) == a*series(u, v, a, b, n + 1) + b*series(u, v, a, b, n)
+    decreases n
+{
+    let z = a*v + b*u;
+    assert series(u, v, a, b, n + 2) == series(v, z, a, b, n + 1);
+    assert series(u, v, a, b, n + 1) == series(v, z, a, b, n);
+    if n > 0 {
+        assert series(u, v, a, b, n) == series(v, z, a, b, n - 1);
+        consecutive(v, z, a, b, n - 1);
+    } else {
+        assert series(v, z, a, b, 1) == z;
+    }
+}
+
+// Linearity propagates agreement on two successive states to their
+// linear combination. The two basis states may even be collinear.
+lemma transport(a: int, b: int, u: int, v: int, x: int, y: int, p: int, q: int, first: int, next: int)
+    requires p*u + q*v == first && p*x + q*y == next
+    ensures p*(a*x + b*u) + q*(a*y + b*v) == a*next + b*first
+{
+    commute(a, b, x, y, u, v, p, q);
+    assert a*(p*x + q*y) == a*next;
+    assert b*(p*u + q*v) == b*first;
+}
+
+lemma lift(t: Teacher, u: int, v: int, x: int, y: int, a: int, b: int, n: int)
+    requires n >= 0 && closed(t, u, v, x, y, a, b)
+    ensures action(t, u, v, n, true) == series(u, x, a, b, n)
+    ensures action(t, u, v, n, false) == series(v, y, a, b, n)
+    decreases n
+{
+    if n > 0 {
+        let dx = a*x + b*u;
+        let dy = a*y + b*v;
+        transport(a, b, u, v, x, y, t.p as int, t.q as int, x, dx);
+        transport(a, b, u, v, x, y, t.r as int, t.s as int, y, dy);
+        assert closed(t, x, y, dx, dy, a, b);
+        lift(t, x, y, dx, dy, a, b, n - 1);
+        assert action(t, u, v, n, true) == action(t, x, y, n - 1, true);
+        assert action(t, u, v, n, false) == action(t, x, y, n - 1, false);
+        assert series(u, x, a, b, n) == series(x, dx, a, b, n - 1);
+        assert series(v, y, a, b, n) == series(y, dy, a, b, n - 1);
+    }
+}
+
+pub lemma induction(t: Teacher, init: State, m: Model, n: int)
+    requires n >= 0 && valid(t, init, m)
+    ensures predicted(m, n, true) == teacher(t, init, n, true)
+    ensures predicted(m, n, false) == teacher(t, init, n, false)
+{
+    lift(t, init.x as int, init.y as int, m.second.x as int, m.second.y as int,
+         m.a as int, m.b as int, n);
+}
+
+lemma seeds(m: Model, trace: Seq<State>)
+    requires trace.len() >= 2 && trace[0].x == m.first.x && trace[0].y == m.first.y
+    requires trace[1].x == m.second.x && trace[1].y == m.second.y
+    ensures explains(m, trace, 2)
+{
+    assert series(m.first.x as int, m.second.x as int, m.a as int, m.b as int, 0) == m.first.x;
+    assert series(m.first.y as int, m.second.y as int, m.a as int, m.b as int, 0) == m.first.y;
+    assert predicted(m, 0, true) == m.first.x;
+    assert predicted(m, 0, false) == m.first.y;
+    assert explains(m, trace, 0);
+    assert explains(m, trace, 1);
+    assert series(m.first.x as int, m.second.x as int, m.a as int, m.b as int, 1) == m.second.x;
+    assert series(m.first.y as int, m.second.y as int, m.a as int, m.b as int, 1) == m.second.y;
+    assert predicted(m, 1, true) == m.second.x;
+    assert predicted(m, 1, false) == m.second.y;
+}
+
+// The even and odd subsequences each change sign or remain fixed.
+// In either case four steps restore the full pair of starting terms.
+lemma period(u: int, v: int, b: int, n: int)
+    requires (b == 1 || b == -1) && n >= 0
+    ensures series(u, v, 0, b, n) == series(u, v, 0, b, n % 4)
+    decreases n
+{
+    if n >= 4 {
+        if b == 1 {
+            assert b*(b*u) == u;
+            assert b*(b*v) == v;
+        } else {
+            assert b*(b*u) == u;
+            assert b*(b*v) == v;
+        }
+        assert series(u, v, 0, b, n) == series(v, b*u, 0, b, n - 1);
+        assert series(v, b*u, 0, b, n - 1) == series(b*u, b*v, 0, b, n - 2);
+        assert series(b*u, b*v, 0, b, n - 2) == series(b*v, u, 0, b, n - 3);
+        assert series(b*v, u, 0, b, n - 3) == series(u, v, 0, b, n - 4);
+        period(u, v, b, n - 4);
+        assert (n - 4) % 4 == n % 4;
+    } else { assert n % 4 == n; }
+}

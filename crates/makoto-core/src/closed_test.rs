@@ -19,7 +19,7 @@ pub fn closed_test_assertions(p: &Program, root: FnId) -> Option<Vec<u32>> {
         return None;
     }
 
-    scan(p, root, true)
+    scan(p, root, true).map(|(sites, _)| sites)
 }
 
 /// Whether a finite boundary equation can be checked without a host,
@@ -28,10 +28,16 @@ pub fn pure_call_closure(p: &Program, root: FnId) -> bool {
     scan(p, root, false).is_some()
 }
 
-fn scan(p: &Program, root: FnId, test: bool) -> Option<Vec<u32>> {
+/// All executable dependencies, including the root. A refinement predicate
+/// may not inspect a function that the paired execution treats as opaque.
+pub(crate) fn pure_functions(p: &Program, root: FnId) -> Option<BTreeSet<FnId>> {
+    scan(p, root, false).map(|(_, functions)| functions)
+}
+
+fn scan(p: &Program, root: FnId, test: bool) -> Option<(Vec<u32>, BTreeSet<FnId>)> {
     let mut sites = Vec::new();
     let mut functions = vec![root];
-    let mut seen = BTreeSet::new();
+    let mut seen = BTreeSet::from([root]);
     while let Some(id) = functions.pop() {
         let f = p.fns.get(id.index())?;
         if (!test && f.test) || f.partial || !f.effects.is_empty() || f.intrinsic.is_some() {
@@ -73,5 +79,5 @@ fn scan(p: &Program, root: FnId, test: bool) -> Option<Vec<u32>> {
         }
     }
     sites.sort_unstable();
-    Some(sites)
+    Some((sites, seen))
 }

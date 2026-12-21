@@ -1,0 +1,105 @@
+lemma appended_pair(before: Seq<[u8; 2]>, after: Seq<[u8; 2]>, value: [u8; 2])
+    requires after == before.push(value)
+    ensures after.len() == before.len() + 1
+{}
+
+lemma invalid_suffix(nodes: int, send: Seq<u32>, recv: Seq<u32>, start: int, end: int)
+    requires 0 <= start && start <= end && end <= send.len() && send.len() == recv.len()
+    requires !prefix(nodes, send, recv, start)
+    ensures !prefix(nodes, send, recv, end)
+    decreases end - start
+{
+    if start < end {
+        invalid_suffix(nodes, send, recv, start, end - 1);
+    }
+}
+
+lemma saturated(x: Seq<u8>, send: Seq<u32>, start: int, end: int)
+    requires 0 <= start && start <= end && end <= send.len()
+    requires sum(x, send, start) >= 255
+    ensures sum(x, send, end) >= 255
+    decreases end - start
+{
+    if start < end {
+        saturated(x, send, start, end - 1);
+        assert message(x, send, end - 1) >= 0;
+    }
+}
+
+lemma enough_sites(x: Seq<u8>, send: Seq<u32>, recv: Seq<u32>, start: int, end: int)
+    requires 0 <= start && start <= end && end <= send.len() && send.len() == recv.len()
+    requires sites(x, send, recv, start) >= 255
+    ensures sites(x, send, recv, end) >= 255
+    decreases end - start
+{
+    if start < end {
+        enough_sites(x, send, recv, start, end - 1);
+    }
+}
+
+lemma new_site(x: Seq<u8>, send: Seq<u32>, recv: Seq<u32>, i: int, mark: Seq<u8>)
+    requires 0 <= i && i < send.len() && send.len() == recv.len()
+    requires message(x, send, i) > 0 && recv[i] < x.len() && x.len() <= mark.len()
+    requires mark[recv[i] as int] == 0
+    requires forall |j in 0..x.len()| (mark[j] > 0) == occupied(x, send, recv, i, j)
+    ensures sites(x, send, recv, i + 1) == sites(x, send, recv, i) + 1
+    ensures forall |j in 0..x.len()| (mark.update(recv[i] as int, 1u8)[j] > 0) == occupied(x, send, recv, i + 1, j)
+{
+    lookup(x, send, recv, i, mark, recv[i] as int);
+    assert !occupied(x, send, recv, i, recv[i] as int);
+    assert forall |j in 0..x.len()| (mark.update(recv[i] as int, 1u8)[j] > 0) == occupied(x, send, recv, i + 1, j) by {
+        assert (mark[j] > 0) == occupied(x, send, recv, i, j);
+        if j == recv[i] {
+            assert occupied(x, send, recv, i + 1, j);
+        } else {
+            assert occupied(x, send, recv, i + 1, j) == occupied(x, send, recv, i, j);
+        }
+    };
+}
+
+lemma old_site(x: Seq<u8>, send: Seq<u32>, recv: Seq<u32>, i: int, mark: Seq<u8>)
+    requires 0 <= i && i < send.len() && send.len() == recv.len()
+    requires recv[i] < x.len() && x.len() <= mark.len()
+    requires message(x, send, i) == 0 || mark[recv[i] as int] > 0
+    requires forall |j in 0..x.len()| (mark[j] > 0) == occupied(x, send, recv, i, j)
+    ensures sites(x, send, recv, i + 1) == sites(x, send, recv, i)
+    ensures forall |j in 0..x.len()| (mark[j] > 0) == occupied(x, send, recv, i + 1, j)
+{
+    lookup(x, send, recv, i, mark, recv[i] as int);
+    assert (mark[recv[i] as int] > 0) == occupied(x, send, recv, i, recv[i] as int);
+    assert forall |j in 0..x.len()| (mark[j] > 0) == occupied(x, send, recv, i + 1, j) by {
+        assert (mark[j] > 0) == occupied(x, send, recv, i, j);
+        assert occupied(x, send, recv, i + 1, j) == occupied(x, send, recv, i, j);
+    };
+}
+
+lemma lookup(x: Seq<u8>, send: Seq<u32>, recv: Seq<u32>, i: int, mark: Seq<u8>, target: int)
+    requires 0 <= target && target < x.len() && x.len() <= mark.len()
+    requires forall |j in 0..x.len()| (mark[j] > 0) == occupied(x, send, recv, i, j)
+    ensures (mark[target] > 0) == occupied(x, send, recv, i, target)
+{}
+
+lemma next_sum(x: Seq<u8>, send: Seq<u32>, i: int, value: u8, total: int)
+    requires 0 <= i && i < send.len() && send[i] < x.len()
+    requires value == x[send[i] as int]
+    requires total == sum(x, send, i)
+    ensures total + value == sum(x, send, i + 1)
+{}
+
+lemma singleton(x: Seq<u8>, send: Seq<u32>, recv: Seq<u32>, value: u8)
+    requires 0 < x.len() && x.len() <= 4096
+    requires send.len() == 1 && recv.len() == 1
+    requires send[0] < x.len() && recv[0] < x.len() && x[send[0] as int] == value
+    ensures legal(x.len(), send, recv)
+    ensures clip(sum(x, send, send.len())) == value
+    ensures clip(sites(x, send, recv, send.len())) == (if value == 0 { 0 } else { 1 })
+{
+    assert prefix(x.len(), send, recv, 0);
+    assert prefix(x.len(), send, recv, 1);
+    assert message(x, send, 0) == value;
+    assert sum(x, send, 0) == 0;
+    assert sum(x, send, 1) == value;
+    assert sites(x, send, recv, 0) == 0;
+    assert !occupied(x, send, recv, 0, recv[0] as int);
+    assert sites(x, send, recv, 1) == (if value == 0 { 0 } else { 1 });
+}

@@ -217,6 +217,7 @@ fn clone_enum(e: &EnumItem, span: Span) -> ExprKind {
 
 fn clone_method(kind: ExprKind, span: Span) -> Item {
     let method = FnItem {
+        constant: None,
         partial: None,
         name: ident("clone", span),
         generics: None,

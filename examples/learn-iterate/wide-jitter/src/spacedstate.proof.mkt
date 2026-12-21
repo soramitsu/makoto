@@ -1,0 +1,796 @@
+lemma next_edge(nodes: Seq<Node>, i: int)
+    requires ordered(nodes) && 0 <= i && i < nodes.len()
+    ensures edge(nodes, i)
+{}
+lemma then(nodes: Seq<Node>, s: int, t: int)
+    requires t >= 0 && 0 <= run(nodes, s, t) && run(nodes, s, t) < nodes.len()
+    ensures run(nodes, s, t + 1) == nodes[run(nodes, s, t)].next
+{}
+lemma calibrate(nodes: Seq<Node>, i: int)
+    requires 0 <= i && i < nodes.len() && edge(nodes, i)
+    requires forall |j in 0..i| edge(nodes, j as int)
+    ensures forall |j in 0..i + 1| edge(nodes, j as int)
+{
+    assert forall |j in 0..i + 1| edge(nodes, j as int) by {
+        if j < i {
+            assert edge(nodes, j as int);
+        } else {
+            assert j == i;
+        }
+    };
+}
+
+lemma extend(nodes: Seq<Node>, s: int, j: int, h: Reading, t: int)
+    requires h.lo <= t && t < h.hi
+    ensures possible(nodes, s, j, h, t + 1)
+        == (run(nodes, s, t + 1) == j || possible(nodes, s, j, h, t))
+{}
+
+lemma unfold(log: Seq<Reading>, nodes: Seq<Node>, n: int, j: int, k: int, u: int)
+    requires 1 <= nodes.len() && 1 <= n && n <= log.len()
+    requires 0 <= j && j < nodes.len() && 1 <= k && k <= nodes.len() && 0 < u
+    ensures search(log, nodes, n, j, k, u)
+        == smaller(
+            search(log, nodes, n, j, k - 1, u - 1),
+            via(
+                nodes,
+                k - 1,
+                j,
+                log[n - 1],
+                nodes[j],
+                search(log, nodes, n - 1, k - 1, nodes.len(), u - 1),
+                log.len() + 1,
+            ),
+        )
+{}
+
+lemma positive(n: int, d: int)
+    requires n >= 0 && d >= 0
+    ensures depth(n, d) >= n
+    decreases n
+{
+    if n > 0 {
+        positive(n - 1, d);
+    }
+}
+
+lemma slack(log: Seq<Reading>, nodes: Seq<Node>, n: int, j: int, k: int, u: int, v: int)
+    requires 1 <= nodes.len() && 0 <= n && n <= log.len()
+    requires 0 <= j && j < nodes.len() && 0 <= k && k <= nodes.len()
+    requires depth(n, nodes.len()) + k <= u && depth(n, nodes.len()) + k <= v
+    ensures search(log, nodes, n, j, k, u) == search(log, nodes, n, j, k, v)
+    decreases u
+{
+    positive(n, nodes.len());
+    if n > 0 && k > 0 {
+        assert depth(n, nodes.len()) == depth(n - 1, nodes.len()) + nodes.len() + 1;
+        unfold(log, nodes, n, j, k, u);
+        unfold(log, nodes, n, j, k, v);
+        slack(log, nodes, n - 1, k - 1, nodes.len(), u - 1, v - 1);
+        slack(log, nodes, n, j, k - 1, u - 1, v - 1);
+    }
+}
+
+lemma recurrence(log: Seq<Reading>, nodes: Seq<Node>, n: int, j: int, k: int)
+    requires 1 <= nodes.len()
+    requires 1 <= n && n <= log.len() && 0 <= j && j < nodes.len() && 0 <= k && k < nodes.len()
+    ensures best(log, nodes, n, j, k + 1)
+        == smaller(
+            best(log, nodes, n, j, k),
+            via(nodes, k, j, log[n - 1], nodes[j], distance(log, nodes, n - 1, k), log.len() + 1),
+        )
+{
+    positive(n, nodes.len());
+    assert depth(n, nodes.len()) == depth(n - 1, nodes.len()) + nodes.len() + 1;
+    unfold(log, nodes, n, j, k + 1, depth(n, nodes.len()) + k + 1);
+    slack(
+        log,
+        nodes,
+        n - 1,
+        k,
+        nodes.len(),
+        depth(n, nodes.len()) + k,
+        depth(n - 1, nodes.len()) + nodes.len(),
+    );
+}
+
+lemma pause(nodes: Seq<Node>, k: int, j: int, h: Reading, y: Node, p: int, inf: int, z: int)
+    requires z <= inf && z <= p
+    ensures smaller(z, via(nodes, k, j, h, y, p, inf)) == z
+{}
+
+lemma cell(log: Seq<Reading>, nodes: Seq<Node>, score: Seq<usize>, n: int, j: int)
+    requires row(log, nodes, score, n) && 0 <= j && j < nodes.len()
+    ensures score[j] == distance(log, nodes, n, j)
+{}
+lemma store(log: Seq<Reading>, nodes: Seq<Node>, score: Seq<usize>, n: int, i: int, v: usize)
+    requires 0 <= i && i < score.len() && v == distance(log, nodes, n, i)
+    requires forall |j in 0..i| score[j] == distance(log, nodes, n, j as int)
+    ensures forall |j in 0..i + 1| score.update(i, v)[j] == distance(log, nodes, n, j as int)
+{
+    assert forall |j in 0..i + 1| score.update(i, v)[j] == distance(log, nodes, n, j as int) by {
+        if j < i {
+            assert score[j] == distance(log, nodes, n, j as int);
+        } else {
+            assert j == i;
+        }
+    };
+}
+lemma next_log(log: Seq<Reading>, i: int)
+    requires 0 <= i && i < log.len() && valid(log[i])
+    requires forall |j in 0..i| valid(log[j])
+    ensures forall |j in 0..i + 1| valid(log[j])
+{
+    assert forall |j in 0..i + 1| valid(log[j]) by {
+        if j < i {
+            assert valid(log[j]);
+        } else {
+            assert j == i;
+        }
+    };
+}
+
+lemma select(log: Seq<Reading>, j: int)
+    requires 0 <= j && j < log.len()
+    requires forall |i in 0..log.len()| valid(log[i])
+    ensures valid(log[j])
+{}
+
+lemma agree(
+    log: Seq<Reading>,
+    nodes: Seq<Node>,
+    b: int,
+    qry: Query,
+    i: int,
+    was: bool,
+    v: int,
+    now: bool,
+    w: int,
+)
+    requires i >= 0 && (was ==> now && v == w)
+    requires consistent(log, nodes, b, qry, i, now, w)
+    requires forall |p in 0..i| consistent(log, nodes, b, qry, p as int, was, v)
+    ensures forall |p in 0..i + 1| consistent(log, nodes, b, qry, p as int, now, w)
+{
+    assert forall |p in 0..i + 1| consistent(log, nodes, b, qry, p as int, now, w) by {
+        if p < i {
+            assert consistent(log, nodes, b, qry, p as int, was, v);
+        } else {
+            assert p == i;
+        }
+    };
+}
+
+lemma back(log: Seq<Reading>, nodes: Seq<Node>, end: int, path: Seq<Hop>, i: int, p: Hop)
+    requires 0 <= i && i < log.len() && path.len() == log.len()
+    requires optimal(log, nodes, i, p, at(path, end, i + 1))
+    requires forall |j in i + 1..log.len()|
+        optimal(log, nodes, j as int, path[j], at(path, end, j + 1))
+    ensures forall |j in i..log.len()|
+        optimal(log, nodes, j as int, path.update(i, p)[j], at(path.update(i, p), end, j + 1))
+    ensures at(path.update(i, p), end, i) == p.source
+{
+    assert path.update(i, p)[i] == p;
+    assert at(path.update(i, p), end, i) == p.source;
+    assert forall |j in i..log.len()|
+        optimal(log, nodes, j as int, path.update(i, p)[j], at(path.update(i, p), end, j + 1)) by {
+        if j + 1 < log.len() {
+            assert path.update(i, p)[j + 1] == path[j + 1];
+        }
+        assert at(path.update(i, p), end, j + 1) == at(path, end, j + 1);
+        if j == i {
+            assert path.update(i, p)[j] == p;
+        } else {
+            assert path.update(i, p)[j] == path[j];
+            assert optimal(log, nodes, j as int, path[j], at(path, end, j + 1));
+        }
+    };
+}
+
+lemma rewind(log: Seq<Reading>, nodes: Seq<Node>, i: int, j: int, c: Choice)
+    requires 1 <= i && i <= log.len() && 0 <= j && j < nodes.len()
+    requires picked(log, nodes, i, j, c)
+        && c.value == distance(log, nodes, i, j)
+        && c.value <= log.len()
+    ensures optimal(log, nodes, i - 1, Hop { source: c.source, delay: c.delay }, j)
+    ensures c.source < nodes.len() && distance(log, nodes, i - 1, c.source as int) <= log.len()
+{
+    assert c.source < nodes.len();
+    assert c.value == distance(log, nodes, i - 1, c.source as int) + miss(log[i - 1], nodes[j]);
+    assert 0 <= miss(log[i - 1], nodes[j]);
+    assert distance(log, nodes, i - 1, c.source as int) <= log.len();
+    assert step(nodes, log[i - 1], Hop { source: c.source, delay: c.delay }, j);
+}
+
+lemma reaches(nodes: Seq<Node>, s: int, j: int, h: Reading, k: int, t: int)
+    requires h.lo <= t && t <= k && k <= h.hi && run(nodes, s, t) == j
+    ensures possible(nodes, s, j, h, k)
+    decreases k
+{
+    if t < k {
+        reaches(nodes, s, j, h, k - 1, t);
+        extend(nodes, s, j, h, k - 1);
+    } else if k == 0 {
+        assert run(nodes, s, 0) == s;
+    }
+}
+
+lemma minimum(log: Seq<Reading>, nodes: Seq<Node>, n: int, j: int, k: int, m: int)
+    requires 1 <= nodes.len() && 1 <= n && n <= log.len()
+    requires 0 <= j && j < nodes.len() && 0 <= k && k <= m && m <= nodes.len()
+    ensures best(log, nodes, n, j, m) <= best(log, nodes, n, j, k)
+    decreases m
+{
+    if k < m {
+        minimum(log, nodes, n, j, k, m - 1);
+        recurrence(log, nodes, n, j, m - 1);
+        assert best(log, nodes, n, j, m) <= best(log, nodes, n, j, m - 1);
+    }
+}
+
+lemma predecessor(log: Seq<Reading>, nodes: Seq<Node>, i: int, j: int, p: Hop)
+    requires 1 <= nodes.len() && 0 <= i && i < log.len()
+    requires step(nodes, log[i], p, j)
+    requires distance(log, nodes, i, p.source as int) <= i
+    ensures distance(log, nodes, i + 1, j)
+        <= distance(log, nodes, i, p.source as int) + penalty(log[i], nodes, j)
+{
+    let d = nodes.len();
+    let h = log[i];
+    let k = p.source as int;
+    let v = distance(log, nodes, i, k);
+    reaches(nodes, k, j, h, h.hi as int, p.delay as int);
+    recurrence(log, nodes, i + 1, j, k);
+    minimum(log, nodes, i + 1, j, k + 1, d);
+    assert via(nodes, k, j, h, nodes[j], v, log.len() + 1) == v + penalty(h, nodes, j);
+    assert best(log, nodes, i + 1, j, k + 1) <= v + penalty(h, nodes, j);
+}
+
+lemma get_hop(log: Seq<Reading>, nodes: Seq<Node>, end: int, path: Seq<Hop>, i: int)
+    requires 0 <= i && i < log.len() && legal(log, nodes, end, path)
+    ensures step(nodes, log[i], path[i], at(path, end, i + 1))
+{
+    assert forall |k in 0..log.len()| step(nodes, log[k], path[k], at(path, end, k + 1));
+}
+
+lemma get_optimal(log: Seq<Reading>, nodes: Seq<Node>, end: int, path: Seq<Hop>, i: int)
+    requires 0 <= i && i < log.len() && aligned(log, nodes, end, path)
+    ensures optimal(log, nodes, i, path[i], at(path, end, i + 1))
+{
+    assert forall |k in 0..log.len()| optimal(log, nodes, k as int, path[k], at(path, end, k + 1));
+}
+
+lemma bound(log: Seq<Reading>, nodes: Seq<Node>, end: int, path: Seq<Hop>, n: int)
+    requires 1 <= nodes.len() && 0 <= n && n <= log.len()
+    requires legal(log, nodes, end, path)
+    ensures errors(log, nodes, end, path, n) <= n
+    ensures distance(log, nodes, n, at(path, end, n)) <= errors(log, nodes, end, path, n)
+    ensures aligned(log, nodes, end, path)
+        ==> distance(log, nodes, n, at(path, end, n)) == errors(log, nodes, end, path, n)
+    decreases n
+{
+    if n > 0 {
+        let i = n - 1;
+        let j = at(path, end, n);
+        bound(log, nodes, end, path, i);
+        get_hop(log, nodes, end, path, i);
+        assert at(path, end, i) == path[i].source;
+        predecessor(log, nodes, i, j, path[i]);
+        assert penalty(log[i], nodes, j) <= 1;
+        assert errors(log, nodes, end, path, n)
+            == errors(log, nodes, end, path, i) + penalty(log[i], nodes, j);
+        assert distance(log, nodes, n, j) <= errors(log, nodes, end, path, n);
+        if aligned(log, nodes, end, path) {
+            assert distance(log, nodes, i, at(path, end, i)) == errors(log, nodes, end, path, i);
+            get_optimal(log, nodes, end, path, i);
+            assert penalty(log[i], nodes, j) == miss(log[i], nodes[j]);
+            assert distance(log, nodes, n, j)
+                == distance(log, nodes, i, at(path, end, i)) + penalty(log[i], nodes, j);
+            assert distance(log, nodes, n, at(path, end, n)) == errors(log, nodes, end, path, n);
+        }
+    } else {
+        assert distance(log, nodes, 0, at(path, end, 0)) == 0;
+    }
+}
+
+pub lemma attained(log: Seq<Reading>, nodes: Seq<Node>, end: int, path: Seq<Hop>)
+    requires 1 <= nodes.len() && aligned(log, nodes, end, path)
+    ensures legal(log, nodes, end, path)
+    ensures errors(log, nodes, end, path, log.len()) == distance(log, nodes, log.len(), end)
+{
+    assert forall |i in 0..log.len()| step(nodes, log[i], path[i], at(path, end, i + 1)) by {
+        get_optimal(log, nodes, end, path, i as int);
+    };
+    bound(log, nodes, end, path, log.len());
+}
+
+// A strictly rising edge on departure prevents any second visit to an
+// open state. All other edges may stay on the same rank.
+pub lemma rise(nodes: Seq<Node>, s: int, t: int)
+    requires ordered(nodes) && 0 <= s && s < nodes.len() && 0 <= t
+    ensures 0 <= run(nodes, s, t) && run(nodes, s, t) < nodes.len()
+    ensures nodes[s].rank <= nodes[run(nodes, s, t)].rank
+    ensures t > 0 && nodes[s].open ==> nodes[s].rank < nodes[run(nodes, s, t)].rank
+    decreases t
+{
+    if t > 0 {
+        rise(nodes, s, t - 1);
+        let v = run(nodes, s, t - 1);
+        next_edge(nodes, v);
+        then(nodes, s, t - 1);
+        if t == 1 {
+            assert v == s;
+        }
+    }
+}
+
+lemma no_repeat(log: Seq<Reading>, nodes: Seq<Node>, end: int, path: Seq<Hop>, i: int, k: int)
+    requires ordered(nodes) && legal(log, nodes, end, path)
+    requires forall |j in 0..log.len()| valid(log[j])
+    requires 0 <= i && i < k && k <= log.len()
+    ensures 0 <= at(path, end, i) && at(path, end, i) < nodes.len()
+    ensures 0 <= at(path, end, k) && at(path, end, k) < nodes.len()
+    ensures nodes[at(path, end, i)].open
+        ==> nodes[at(path, end, i)].rank < nodes[at(path, end, k)].rank
+    decreases k
+{
+    let j = k - 1;
+    let s = at(path, end, j);
+    get_hop(log, nodes, end, path, j);
+    select(log, j);
+    assert s == path[j].source;
+    assert path[j].delay > 0;
+    rise(nodes, s, path[j].delay as int);
+    assert run(nodes, s, path[j].delay as int) == at(path, end, k);
+    if i < j {
+        no_repeat(log, nodes, end, path, i, j);
+    } else {
+        assert j == i;
+    }
+}
+
+lemma distinct(
+    log: Seq<Reading>,
+    nodes: Seq<Node>,
+    end: int,
+    path: Seq<Hop>,
+    i: int,
+    n: int,
+    s: int,
+    t: int,
+)
+    requires ordered(nodes) && legal(log, nodes, end, path)
+    requires forall |j in 0..log.len()| valid(log[j])
+    requires 0 <= i && i < n && n <= log.len() && t >= 0
+    requires s == run(nodes, at(path, end, n), t)
+    requires n == log.len() && t > 0 || (n < log.len() && t == path[n].delay)
+    ensures 0 <= at(path, end, i + 1) && at(path, end, i + 1) < nodes.len()
+    ensures nodes[at(path, end, i + 1)].open ==> at(path, end, i + 1) != s
+{
+    let j = i + 1;
+    let v = at(path, end, n);
+    if n < log.len() {
+        get_hop(log, nodes, end, path, n);
+        assert v == path[n].source && s == at(path, end, n + 1);
+        no_repeat(log, nodes, end, path, j, n + 1);
+    } else {
+        assert v == end;
+        rise(nodes, v, t);
+        if j < n {
+            no_repeat(log, nodes, end, path, j, n);
+        } else {
+            assert j == n;
+        }
+    }
+}
+
+lemma calibrated(nodes: Seq<Node>, labels: Seq<i64>, s: int)
+    requires extends(nodes, labels) && 0 <= s && s < nodes.len()
+    ensures fixed(nodes, labels, s)
+{}
+lemma trained_at(
+    log: Seq<Reading>,
+    nodes: Seq<Node>,
+    labels: Seq<i64>,
+    end: int,
+    path: Seq<Hop>,
+    i: int,
+)
+    requires trained(log, nodes, end, path, labels, log.len()) && 0 <= i && i < log.len()
+    ensures matches(log, nodes, labels, i, at(path, end, i + 1))
+{}
+
+lemma prior(nodes: Seq<Node>, labels: Seq<i64>, i: int, j: int)
+    requires 0 <= j && j < i
+    requires forall |k in 0..i| fixed(nodes, labels, k as int)
+    ensures fixed(nodes, labels, j)
+{}
+lemma initialize(nodes: Seq<Node>, labels: Seq<i64>, i: int, v: i64)
+    requires labels.len() == nodes.len() && 0 <= i && i < nodes.len() && v == nodes[i].value
+    requires forall |j in 0..i| fixed(nodes, labels, j as int)
+    ensures forall |j in 0..i + 1| fixed(nodes, labels.update(i, v), j as int)
+{
+    let z = labels.update(i, v);
+    assert z[i] == v;
+    assert fixed(nodes, z, i);
+    assert forall |j in 0..i + 1| fixed(nodes, z, j as int) by {
+        if j < i {
+            prior(nodes, labels, i, j as int);
+            assert labels[j] == z[j];
+        } else {
+            assert j == i;
+        }
+    };
+}
+
+lemma retain(
+    log: Seq<Reading>,
+    nodes: Seq<Node>,
+    end: int,
+    path: Seq<Hop>,
+    labels: Seq<i64>,
+    n: int,
+    s: int,
+    t: int,
+    v: i64,
+)
+    requires ordered(nodes)
+        && legal(log, nodes, end, path)
+        && trained(log, nodes, end, path, labels, n)
+    requires forall |j in 0..log.len()| valid(log[j])
+    requires 0 <= s && s < nodes.len() && nodes[s].open && t > 0
+    requires s == run(nodes, at(path, end, n), t)
+    requires n == log.len() || (n < log.len() && t == path[n].delay)
+    ensures trained(log, nodes, end, path, labels.update(s, v), n)
+{
+    let z = labels.update(s, v);
+    assert forall |j in 0..nodes.len()| fixed(nodes, z, j as int) by {
+        calibrated(nodes, labels, j as int);
+        if !nodes[j].open {
+            assert s != j;
+        }
+    };
+    assert forall |i in 0..n| matches(log, nodes, z, i as int, at(path, end, i + 1)) by {
+        let k = at(path, end, i + 1);
+        assert matches(log, nodes, labels, i as int, k);
+        distinct(log, nodes, end, path, i as int, n, s, t);
+        if nodes[k].open {
+            assert k != s && z[k] == labels[k];
+        }
+    };
+}
+
+lemma record(
+    log: Seq<Reading>,
+    nodes: Seq<Node>,
+    end: int,
+    path: Seq<Hop>,
+    labels: Seq<i64>,
+    n: int,
+)
+    requires trained(log, nodes, end, path, labels, n) && n < log.len()
+    requires matches(log, nodes, labels, n, at(path, end, n + 1))
+    ensures trained(log, nodes, end, path, labels, n + 1)
+{
+    assert forall |i in 0..n + 1| matches(log, nodes, labels, i as int, at(path, end, i + 1)) by {
+        if i < n {
+            assert matches(log, nodes, labels, i as int, at(path, end, i + 1));
+        } else {
+            assert i == n;
+        }
+    };
+}
+
+lemma compare(h: Reading, nodes: Seq<Node>, labels: Seq<i64>, j: int)
+    requires fixed(nodes, labels, j)
+    ensures penalty(h, nodes, j) <= charge(h, labels, j)
+{
+    assert 0 <= j && j < nodes.len() && j < labels.len();
+    if nodes[j].open {
+        assert penalty(h, nodes, j) == 0;
+    } else {
+        assert nodes[j].value == labels[j];
+    }
+}
+lemma score_bound(
+    log: Seq<Reading>,
+    nodes: Seq<Node>,
+    labels: Seq<i64>,
+    end: int,
+    path: Seq<Hop>,
+    n: int,
+)
+    requires extends(nodes, labels) && legal(log, nodes, end, path) && 0 <= n && n <= log.len()
+    ensures errors(log, nodes, end, path, n) <= loss(log, labels, end, path, n)
+    ensures trained(log, nodes, end, path, labels, log.len())
+        ==> errors(log, nodes, end, path, n) == loss(log, labels, end, path, n)
+    decreases n
+{
+    if n > 0 {
+        let i = n - 1;
+        let j = at(path, end, n);
+        get_hop(log, nodes, end, path, i);
+        score_bound(log, nodes, labels, end, path, i);
+        calibrated(nodes, labels, j);
+        compare(log[i], nodes, labels, j);
+        if trained(log, nodes, end, path, labels, log.len()) {
+            trained_at(log, nodes, labels, end, path, i);
+            assert matches(log, nodes, labels, i, j);
+            assert penalty(log[i], nodes, j) == charge(log[i], labels, j);
+        }
+    }
+}
+
+lemma one(log: Seq<Reading>, nodes: Seq<Node>, b: int, qry: Query, seen: bool, y: int, end: int)
+    requires 0 <= end && end < nodes.len()
+    requires forall |j in 0..nodes.len()| consistent(log, nodes, b, qry, j as int, seen, y)
+    ensures consistent(log, nodes, b, qry, end, seen, y)
+{}
+
+lemma unique(log: Seq<Reading>, nodes: Seq<Node>, b: int, qry: Query, seen: bool, y: int, end: int)
+    requires uniform(log, nodes, b, qry, seen, y) && 0 <= end && end < nodes.len()
+    ensures consistent(log, nodes, b, qry, end, seen, y)
+{
+    one(log, nodes, b, qry, seen, y, end);
+}
+
+// Any sensor satisfying the calibration and any admissible noisy path.
+pub lemma agreement(
+    log: Seq<Reading>,
+    nodes: Seq<Node>,
+    b: int,
+    qry: Query,
+    f: Fit,
+    labels: Seq<i64>,
+    end: int,
+    path: Seq<Hop>,
+)
+    requires certified(log, nodes, b, qry, f)
+        && extends(nodes, labels)
+        && legal(log, nodes, end, path)
+    requires loss(log, labels, end, path, log.len()) <= b
+    ensures f.status == 2 || f.status == 3
+    ensures f.status == 2 ==> f.first.prediction == observed(nodes, labels, end, qry)
+{
+    score_bound(log, nodes, labels, end, path, log.len());
+    bound(log, nodes, end, path, log.len());
+    assert at(path, end, log.len()) == end && feasible(log, nodes, b, end);
+    if f.status != 3 {
+        unique(log, nodes, b, qry, f.status == 2, f.first.prediction as int, end);
+        let s = run(nodes, end, qry.tick as int);
+        if !qry.hidden {
+            calibrated(nodes, labels, s);
+        }
+    }
+}
+
+// Neither a rank-decreasing path nor a return to the same rank from
+// an open source can occur within a strictly positive delay window.
+lemma barred(nodes: Seq<Node>, s: int, j: int, h: Reading, t: int)
+    requires ordered(nodes) && valid(h) && 0 <= s && s < nodes.len() && 0 <= j && j < nodes.len()
+    requires 0 <= t && t <= h.hi
+    requires nodes[s].rank > nodes[j].rank || (nodes[s].open && nodes[s].rank == nodes[j].rank)
+    ensures !possible(nodes, s, j, h, t)
+    decreases t
+{
+    if t >= h.lo {
+        rise(nodes, s, t);
+        assert run(nodes, s, t) != j;
+        barred(nodes, s, j, h, t - 1);
+    }
+}
+
+lemma trapped(nodes: Seq<Node>, s: int, j: int, h: Reading, t: int, v: int, k: int)
+    requires valid(h) && h.lo <= t && t <= k && k <= h.hi
+    requires 0 <= v && v < nodes.len() && v == run(nodes, s, t) && nodes[v].next == v
+    requires !possible(nodes, s, j, h, t)
+    ensures !possible(nodes, s, j, h, k) && run(nodes, s, k) == v
+    decreases k
+{
+    if k > t {
+        trapped(nodes, s, j, h, t, v, k - 1);
+        then(nodes, s, k - 1);
+        extend(nodes, s, j, h, k - 1);
+        assert v != j;
+    }
+}
+
+// Equal visits in a deterministic graph have identical futures.
+lemma shift(nodes: Seq<Node>, s: int, a: int, b: int, k: int)
+    requires ordered(nodes) && 0 <= s && s < nodes.len()
+    requires 0 <= a && 0 <= b && 0 <= k && run(nodes, s, a) == run(nodes, s, b)
+    ensures run(nodes, s, a + k) == run(nodes, s, b + k)
+    decreases k
+{
+    if k > 0 {
+        shift(nodes, s, a, b, k - 1);
+        rise(nodes, s, a + k - 1);
+        then(nodes, s, a + k - 1);
+        then(nodes, s, b + k - 1);
+    }
+}
+
+// Once two visits inside the closed window coincide, no new
+// destination appears in the unseen suffix, however long it is.
+lemma period(nodes: Seq<Node>, s: int, j: int, h: Reading, a: int, t: int, u: int)
+    requires ordered(nodes) && 0 <= s && s < nodes.len()
+    requires valid(h) && h.lo <= a && a < t && t <= u && u <= h.hi
+    requires run(nodes, s, a) == run(nodes, s, t)
+    ensures possible(nodes, s, j, h, u) == possible(nodes, s, j, h, t)
+    decreases u
+{
+    if u > t {
+        period(nodes, s, j, h, a, t, u - 1);
+        extend(nodes, s, j, h, u - 1);
+        if run(nodes, s, u) == j {
+            shift(nodes, s, a, t, u - t);
+            reaches(nodes, s, j, h, u - 1, a + (u - t));
+        }
+    }
+}
+
+lemma initial(log: Seq<Reading>, nodes: Seq<Node>, n: int, j: int)
+    requires 1 <= n && n <= log.len() && 0 <= j && j < nodes.len()
+    ensures best(log, nodes, n, j, 0) == log.len() + 1
+{
+    positive(n, nodes.len());
+}
+
+lemma clear(log: Seq<Reading>, nodes: Seq<Node>, n: int, work: Seq<usize>, i: int, v: usize)
+    requires 1 <= n && n <= log.len() && work.len() == nodes.len() && 0 <= i && i < work.len()
+    requires v == log.len() + 1
+    requires forall |j in 0..i| work[j] == best(log, nodes, n, j as int, 0)
+    ensures forall |j in 0..i + 1| work.update(i, v)[j] == best(log, nodes, n, j as int, 0)
+{
+    initial(log, nodes, n, i);
+    assert forall |j in 0..i + 1| work.update(i, v)[j] == best(log, nodes, n, j as int, 0) by {
+        if j < i {
+            assert work[j] == best(log, nodes, n, j as int, 0);
+        } else {
+            assert j == i;
+        }
+    };
+}
+
+lemma base_cost(log: Seq<Reading>, nodes: Seq<Node>, n: int, k: int, work: Seq<usize>, j: int)
+    requires complete(log, nodes, n, k, work) && 0 <= j && j < nodes.len()
+    ensures work[j] == best(log, nodes, n, j, k)
+{}
+
+lemma scan_cost(
+    log: Seq<Reading>,
+    nodes: Seq<Node>,
+    n: int,
+    k: int,
+    p: int,
+    t: int,
+    work: Seq<usize>,
+    j: int,
+)
+    requires scanning(log, nodes, n, k, p, t, work) && 0 <= j && j < nodes.len()
+    ensures work[j] == interim(log, nodes, n, k, p, j, t)
+{}
+
+lemma start(log: Seq<Reading>, nodes: Seq<Node>, n: int, k: int, p: int, work: Seq<usize>)
+    requires 1 <= n && n <= log.len() && valid(log[n - 1])
+    requires complete(log, nodes, n, k, work)
+    ensures scanning(log, nodes, n, k, p, log[n - 1].lo - 1, work)
+{
+    let h = log[n - 1];
+    assert forall |j in 0..nodes.len()|
+        work[j] == interim(log, nodes, n, k, p, j as int, h.lo - 1) by {
+        base_cost(log, nodes, n, k, work, j as int);
+        assert !possible(nodes, k, j as int, h, h.lo - 1);
+    };
+}
+
+lemma progress(log: Seq<Reading>, nodes: Seq<Node>, n: int, k: int, p: int, t: int, j: int)
+    requires 1 <= n && n <= log.len() && 0 <= j && j < nodes.len()
+    requires valid(log[n - 1]) && log[n - 1].lo <= t && t <= log[n - 1].hi
+    ensures interim(log, nodes, n, k, p, j, t)
+        == (if j == run(nodes, k, t) {
+            smaller(interim(log, nodes, n, k, p, j, t - 1), p + miss(log[n - 1], nodes[j]))
+        } else {
+            interim(log, nodes, n, k, p, j, t - 1)
+        })
+{
+    let h = log[n - 1];
+    assert possible(nodes, k, j, h, t)
+        == (j == run(nodes, k, t) || possible(nodes, k, j, h, t - 1));
+    if j == run(nodes, k, t) {
+        if possible(nodes, k, j, h, t - 1) {} else {}
+    }
+}
+
+lemma scatter(
+    log: Seq<Reading>,
+    nodes: Seq<Node>,
+    n: int,
+    k: int,
+    p: int,
+    t: int,
+    work: Seq<usize>,
+    v: int,
+    z: usize,
+)
+    requires 1 <= n && n <= log.len() && valid(log[n - 1])
+    requires log[n - 1].lo <= t && t <= log[n - 1].hi
+    requires scanning(log, nodes, n, k, p, t - 1, work)
+    requires 0 <= v && v < nodes.len() && v == run(nodes, k, t)
+    requires z == smaller(work[v] as int, p + miss(log[n - 1], nodes[v]))
+    ensures scanning(log, nodes, n, k, p, t, work.update(v, z))
+{
+    assert forall |j in 0..nodes.len()|
+        work.update(v, z)[j] == interim(log, nodes, n, k, p, j as int, t) by {
+        scan_cost(log, nodes, n, k, p, t - 1, work, j as int);
+        progress(log, nodes, n, k, p, t, j as int);
+        if j == v {
+            assert work.update(v, z)[j] == z;
+        } else {
+            assert work.update(v, z)[j] == work[j];
+        }
+    };
+}
+
+lemma finished_cell(log: Seq<Reading>, nodes: Seq<Node>, n: int, k: int, p: int, t: int, j: int)
+    requires 1 <= n && n <= log.len() && 0 <= k && k < nodes.len() && 0 <= j && j < nodes.len()
+    requires p == distance(log, nodes, n - 1, k) && p <= log.len()
+    requires possible(nodes, k, j, log[n - 1], t)
+        == possible(nodes, k, j, log[n - 1], log[n - 1].hi as int)
+    ensures interim(log, nodes, n, k, p, j, t) == best(log, nodes, n, j, k + 1)
+{
+    let h = log[n - 1];
+    recurrence(log, nodes, n, j, k);
+    minimum(log, nodes, n, j, 0, k);
+    initial(log, nodes, n, j);
+    assert best(log, nodes, n, j, k) <= log.len() + 1;
+    if possible(nodes, k, j, h, t) {
+        assert via(nodes, k, j, h, nodes[j], p, log.len() + 1) == p + miss(h, nodes[j]);
+    } else {
+        assert via(nodes, k, j, h, nodes[j], p, log.len() + 1) == log.len() + 1;
+    }
+}
+
+lemma finish(
+    log: Seq<Reading>,
+    nodes: Seq<Node>,
+    n: int,
+    k: int,
+    p: int,
+    a: int,
+    t: int,
+    work: Seq<usize>,
+)
+    requires 1 <= n && n <= log.len() && valid(log[n - 1])
+    requires ordered(nodes) && 0 <= k && k < nodes.len()
+    requires p == distance(log, nodes, n - 1, k) && p <= log.len()
+    requires log[n - 1].lo <= t && t <= log[n - 1].hi
+    requires t == log[n - 1].hi
+        || (log[n - 1].lo <= a && a < t && run(nodes, k, a) == run(nodes, k, t))
+    requires scanning(log, nodes, n, k, p, t, work)
+    ensures complete(log, nodes, n, k + 1, work)
+{
+    let h = log[n - 1];
+    assert forall |j in 0..nodes.len()| work[j] == best(log, nodes, n, j as int, k + 1) by {
+        scan_cost(log, nodes, n, k, p, t, work, j as int);
+        if t != h.hi {
+            period(nodes, k, j as int, h, a, t, h.hi as int);
+        }
+        finished_cell(log, nodes, n, k, p, t, j as int);
+    };
+}
+
+lemma absent(log: Seq<Reading>, nodes: Seq<Node>, n: int, k: int, p: int, work: Seq<usize>)
+    requires 1 <= n && n <= log.len() && 0 <= k && k < nodes.len()
+    requires p == distance(log, nodes, n - 1, k) && p > log.len()
+    requires complete(log, nodes, n, k, work)
+    ensures complete(log, nodes, n, k + 1, work)
+{
+    assert forall |j in 0..nodes.len()| work[j] == best(log, nodes, n, j as int, k + 1) by {
+        base_cost(log, nodes, n, k, work, j as int);
+        recurrence(log, nodes, n, j as int, k);
+        minimum(log, nodes, n, j as int, 0, k);
+        initial(log, nodes, n, j as int);
+        assert best(log, nodes, n, j as int, k) <= log.len() + 1;
+    };
+}

@@ -1,0 +1,206 @@
+// The two readouts are total intensity and the number of active sites.
+// Each clips independently to a byte. Both callers bound the width
+// by 4096. Even the largest sum is 4096 * 255, so the u32 additions
+// are exact and clipping once at the end is sufficient.
+fn two_pass(x: &[u8]) -> u64 {
+    let mut a = 0u32;
+    let mut b = 0u32;
+    let mut i: usize = 0;
+    while i < x.len()
+        invariant i <= x.len()
+        decreases x.len() - i
+    {
+        a = a +% (x[i] as u32);
+        i = i + 1;
+    }
+    let mut j: usize = 0;
+    while j < x.len()
+        invariant j <= x.len()
+        decreases x.len() - j
+    {
+        let active = if x[j] > 0 { 1u8 } else { 0u8 };
+        b = b +% (active as u32);
+        j = j + 1;
+    }
+    let clipped = if a > 255 { 255u8 } else { a as u8 };
+    let occupied = if b > 255 { 255u8 } else { b as u8 };
+    (clipped as u64) + (occupied as u64) * 256u64
+}
+
+fn one_pass(x: &[u8]) -> u64 {
+    let mut a = 0u32;
+    let mut b = 0u32;
+    let mut i: usize = 0;
+    while i < x.len()
+        invariant i <= x.len()
+        decreases x.len() - i
+    {
+        a = a +% (x[i] as u32);
+        let active = if x[i] > 0 { 1u8 } else { 0u8 };
+        b = b +% (active as u32);
+        i = i + 1;
+    }
+    let clipped = if a > 255 { 255u8 } else { a as u8 };
+    let occupied = if b > 255 { 255u8 } else { b as u8 };
+    (clipped as u64) + (occupied as u64) * 256u64
+}
+
+fn emit(state: u64, steps: usize) -> Vec<[u8; 2]>
+    uses alloc
+    ensures result.len() <= steps
+{
+    let a = (state & 255u64) as u8;
+    let b = ((state >> 8) & 255u64) as u8;
+    let stop = 263usize + (a as usize) * 3usize + (b as usize) * 2usize;
+    let n = if stop < steps { stop } else { steps };
+    let mut out: Vec<[u8; 2]> = vec_new();
+    if n == 0 {
+        return out;
+    }
+    let ok = vec_try_reserve(&mut out, n);
+    if !ok {
+        return vec_new();
+    }
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n
+        invariant n <= capacity(out)
+        decreases n - i
+    {
+        if out.len() >= n { return vec_new(); }
+        vec_push(&mut out, [a,b]);
+        i = i + 1;
+    }
+    if out.len() != n { return vec_new(); }
+    out
+}
+
+// Each sender contributes once to its destination. Both variants use
+// the same validation and pooling rules. The buffer starts at zero,
+// so entries past the greatest destination cannot change either sum.
+// Callers handle empty edge lists separately. Zero signals an error.
+fn gather(x: &[u8], send: &[u32], recv: &[u32], values: &mut [u8;4096]) -> usize
+    ensures result <= 4096
+{
+    let mut width = 0usize;
+    let mut i: usize = 0;
+    while i < send.len()
+        invariant i <= send.len()
+        invariant width <= 4096
+        decreases send.len() - i
+    {
+        if i >= recv.len() { return 0; }
+        let u = send[i] as usize;
+        let v = recv[i] as usize;
+        if u >= x.len() || v >= x.len() || v >= 4096 { return 0; }
+        if v >= width { width = v + 1; }
+        let sum = (values[v] as u16) + (x[u] as u16);
+        values[v] = if sum > 255 { 255u8 } else { sum as u8 };
+        i = i + 1;
+    }
+    width
+}
+
+fn single(value: u8) -> u64 {
+    if value == 0 { 0u64 } else { (value as u64) + 256u64 }
+}
+
+pub fn graph_full(x: &[u8], send: &[u32], recv: &[u32], steps: usize) -> Vec<[u8;2]> {
+    if steps == 0 || x.len() == 0 || x.len() > 4096 || send.len() > 4096 || send.len() != recv.len() {
+        return vec_new();
+    }
+    if send.len() == 0 { return emit(0, steps); }
+    if send.len() == 1 {
+        let u = send[0] as usize;
+        if u >= x.len() || (recv[0] as usize) >= x.len() { return vec_new(); }
+        return emit(single(x[u]), steps);
+    }
+    let mut values = [0u8;4096];
+    let width = gather(&x, &send, &recv, &mut values);
+    if width == 0 { return vec_new(); }
+    let state = two_pass(&values[0..width]);
+    emit(state, steps)
+}
+
+pub fn graph_fast(x: &[u8], send: &[u32], recv: &[u32], steps: usize) -> Vec<[u8;2]> {
+    if steps == 0 || x.len() == 0 || x.len() > 4096 || send.len() > 4096 || send.len() != recv.len() {
+        return vec_new();
+    }
+    if send.len() == 0 { return emit(0, steps); }
+    if send.len() == 1 {
+        let u = send[0] as usize;
+        if u >= x.len() || (recv[0] as usize) >= x.len() { return vec_new(); }
+        return emit(single(x[u]), steps);
+    }
+    let mut values = [0u8;4096];
+    let width = gather(&x, &send, &recv, &mut values);
+    if width == 0 { return vec_new(); }
+    let state = one_pass(&values[0..width]);
+    emit(state, steps)
+}
+
+fn visit(n: &Tree, fuel: u64) -> u8
+    decreases fuel
+{
+    if fuel == 0 { return 0; }
+    if n.value == 255 { return 255; }
+    let left = match n.left {
+        Some(child) => visit(&(*child), fuel - 1),
+        None => 0u8,
+    };
+    let partial_sum = (n.value as u16) + (left as u16);
+    if partial_sum >= 255 { return 255; }
+    let right = match n.right {
+        Some(child) => visit(&(*child), fuel - 1),
+        None => 0u8,
+    };
+    let sum = partial_sum + (right as u16);
+    if sum > 255 { 255u8 } else { sum as u8 }
+}
+
+// A zero root changes neither reduction. After 255 nonzero roots,
+// the sum is at least 255 and the count is 255, so both channels
+// are saturated. This bound is on active roots, not visited roots.
+fn collect(roots: &[Tree], values: &mut [u8;255]) -> usize
+    ensures result <= 255
+    ensures result <= roots.len()
+    ensures forall |k in 0..result| values[k] > 0
+{
+    let mut used = 0usize;
+    let mut i = 0usize;
+    while i < roots.len() && used < 255
+        invariant i <= roots.len() && used <= i && used <= 255
+        invariant forall |k in 0..used| values[k] > 0
+        decreases roots.len() - i
+    {
+        let value = visit(&roots[i], u64::MAX);
+        if value > 0 {
+            values[used] = value;
+            used = used + 1;
+        }
+        i = i + 1;
+    }
+    used
+}
+
+pub fn tree_full(roots: &[Tree], steps: usize) -> Vec<[u8;2]> {
+    if steps == 0 || roots.len() == 0 || roots.len() > 4096 { return vec_new(); }
+    if roots.len() == 1 {
+        return emit(single(visit(&roots[0], u64::MAX)), steps);
+    }
+    let mut values = [0u8;255];
+    let used = collect(&roots, &mut values);
+    let state = two_pass(&values[0..used]);
+    emit(state, steps)
+}
+
+pub fn tree_fast(roots: &[Tree], steps: usize) -> Vec<[u8;2]> {
+    if steps == 0 || roots.len() == 0 || roots.len() > 4096 { return vec_new(); }
+    if roots.len() == 1 {
+        return emit(single(visit(&roots[0], u64::MAX)), steps);
+    }
+    let mut values = [0u8;255];
+    let used = collect(&roots, &mut values);
+    let state = one_pass(&values[0..used]);
+    emit(state, steps)
+}

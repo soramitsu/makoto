@@ -1,0 +1,173 @@
+#[derive(Copy)]
+pub struct State {
+    pub x: i128,
+    pub y: i128,
+}
+
+#[derive(Copy)]
+pub struct Teacher {
+    pub p: i128,
+    pub q: i128,
+    pub r: i128,
+    pub s: i128,
+}
+
+#[derive(Copy)]
+pub struct Model {
+    pub first: State,
+    pub second: State,
+    pub a: i128,
+    pub b: i128,
+}
+
+spec fn magnitude(n: int) -> int {
+    if n < 0 { -n } else { n }
+}
+
+// Store successive states. Evaluating one term moves the pair forward.
+pub spec fn series(u: int, v: int, a: int, b: int, n: int) -> int
+    decreases n
+{
+    if n <= 0 { u } else { series(v, a*v + b*u, a, b, n - 1) }
+}
+
+pub spec fn predicted(m: Model, n: int, x: bool) -> int {
+    if x {
+        series(m.first.x as int, m.second.x as int, m.a as int, m.b as int, n)
+    } else {
+        series(m.first.y as int, m.second.y as int, m.a as int, m.b as int, n)
+    }
+}
+
+// The teacher updates both coordinates simultaneously with a fixed matrix.
+spec fn action(t: Teacher, u: int, v: int, n: int, x: bool) -> int
+    decreases n
+{
+    if n <= 0 { if x { u } else { v } }
+    else {
+        action(t, (t.p as int)*u + (t.q as int)*v, (t.r as int)*u + (t.s as int)*v, n - 1, x)
+    }
+}
+
+pub spec fn teacher(t: Teacher, init: State, n: int, x: bool) -> int {
+    action(t, init.x as int, init.y as int, n, x)
+}
+
+spec fn closed(t: Teacher, u: int, v: int, x: int, y: int, a: int, b: int) -> bool {
+    (t.p as int)*u + (t.q as int)*v == x && (t.r as int)*u + (t.s as int)*v == y
+        && (t.p as int)*x + (t.q as int)*y == a*x + b*u
+        && (t.r as int)*x + (t.s as int)*y == a*y + b*v
+}
+
+pub spec fn valid(t: Teacher, init: State, m: Model) -> bool {
+    m.first.x == init.x && m.first.y == init.y
+        && closed(t, init.x as int, init.y as int, m.second.x as int, m.second.y as int, m.a as int, m.b as int)
+}
+
+pub spec fn explains(m: Model, trace: Seq<State>, n: int) -> bool
+    decreases n
+{
+    if n <= 0 { true } else if n > trace.len() { false } else {
+        explains(m, trace, n - 1)
+            && trace[n - 1].x == predicted(m, n - 1, true)
+            && trace[n - 1].y == predicted(m, n - 1, false)
+    }
+}
+
+/// Check a proposed model against the teacher independently of training.
+pub fn proves(t: Teacher, init: State, m: Model) -> bool
+    ensures result ==> valid(t, init, m);
+
+/// Run the supplied simultaneous teacher.
+pub fn run(t: Teacher, init: State, count: usize) -> Option<State>
+    ensures match result {
+        Some(z) => z.x == teacher(t, init, count as int, true) && z.y == teacher(t, init, count as int, false),
+        None => true,
+    };
+
+/// Sequential evaluation of the discovered model.
+pub fn iterative(m: Model, count: usize) -> Option<State>
+    ensures match result {
+        Some(z) => z.x == predicted(m, count as int, true) && z.y == predicted(m, count as int, false),
+        None => true,
+    };
+
+/// Logarithmic evaluation of the discovered model.
+pub fn forecast(m: Model, count: usize) -> Option<State>
+    ensures match result {
+        Some(z) => z.x == predicted(m, count as int, true) && z.y == predicted(m, count as int, false),
+        None => true,
+    };
+
+/// Check the trajectory first, then jump. A successful result equals
+/// the mathematical teacher at the query count.
+pub fn certified(t: Teacher, init: State, m: Model, count: usize) -> Option<State>
+    ensures match result {
+        Some(z) => valid(t, init, m) && z.x == teacher(t, init, count as int, true)
+            && z.y == teacher(t, init, count as int, false),
+        None => true,
+    };
+
+/// The first three states determine a candidate. All later observations
+/// are held out and replayed, with at least one required.
+pub fn learn(trace: &[State]) -> Option<Model>
+    ensures match result {
+        Some(m) => trace.len() >= 4 && explains(m, trace, trace.len() as int),
+        None => true,
+    };
+
+/// Fit using observations only, then independently certify the model.
+pub fn discover(t: Teacher, init: State, trace: &[State]) -> Option<Model>
+    ensures match result {
+        Some(m) => trace.len() >= 4 && explains(m, trace, trace.len() as int) && valid(t, init, m),
+        None => true,
+    };
+
+// Fibonacci with simultaneous updates x' = y and y' = x + y.
+example learn([State { x: 0, y: 1 }, State { x: 1, y: 1 }, State { x: 1, y: 2 }, State { x: 2, y: 3 }])
+    admits Some(Model { first: State { x: 0, y: 1 }, second: State { x: 1, y: 1 }, a: 1, b: 1 });
+example learn([State { x: 0, y: 1 }, State { x: 1, y: 1 }, State { x: 1, y: 2 }])
+    forbids Some(Model { first: State { x: 0, y: 1 }, second: State { x: 1, y: 1 }, a: 1, b: 1 });
+example learn([State { x: 0, y: 1 }, State { x: 1, y: 1 }, State { x: 1, y: 2 }, State { x: 2, y: 4 }])
+    admits None;
+example discover(Teacher { p: 0, q: 1, r: 1, s: 1 }, State { x: 0, y: 1 },
+                 [State { x: 0, y: 1 }, State { x: 1, y: 1 }, State { x: 1, y: 2 }, State { x: 2, y: 3 }])
+    admits Some(Model { first: State { x: 0, y: 1 }, second: State { x: 1, y: 1 }, a: 1, b: 1 });
+example discover(Teacher { p: 0, q: 1, r: 2, s: 1 }, State { x: 0, y: 1 },
+                 [State { x: 0, y: 1 }, State { x: 1, y: 1 }, State { x: 1, y: 2 }, State { x: 2, y: 3 }])
+    forbids Some(Model { first: State { x: 0, y: 1 }, second: State { x: 1, y: 1 }, a: 1, b: 1 });
+example proves(Teacher { p: 0, q: 1, r: 1, s: 1 }, State { x: 0, y: 1 },
+               Model { first: State { x: 0, y: 1 }, second: State { x: 1, y: 1 }, a: 1, b: 1 })
+    admits true;
+example proves(Teacher { p: 0, q: 1, r: 1, s: 1 }, State { x: 0, y: 1 },
+               Model { first: State { x: 0, y: 1 }, second: State { x: 1, y: 1 }, a: 1, b: -1 })
+    forbids true;
+example run(Teacher { p: 0, q: 1, r: 1, s: 1 }, State { x: 0, y: 1 }, 10)
+    admits Some(State { x: 55, y: 89 });
+example run(Teacher { p: 0, q: 1, r: 1, s: 1 }, State { x: 0, y: 1 }, 0)
+    forbids Some(State { x: 1, y: 1 });
+example iterative(Model { first: State { x: 0, y: 1 }, second: State { x: 1, y: 1 }, a: 1, b: 1 }, 10)
+    admits Some(State { x: 55, y: 89 });
+example iterative(Model { first: State { x: 0, y: 1 }, second: State { x: 1, y: 1 }, a: 1, b: 1 }, 0)
+    forbids Some(State { x: 1, y: 1 });
+example forecast(Model { first: State { x: 0, y: 1 }, second: State { x: 1, y: 1 }, a: 1, b: 1 }, 10)
+    admits Some(State { x: 55, y: 89 });
+example forecast(Model { first: State { x: 0, y: 1 }, second: State { x: 1, y: 1 }, a: 1, b: 1 }, 0)
+    forbids Some(State { x: 1, y: 1 });
+example certified(Teacher { p: 0, q: 1, r: 1, s: 1 }, State { x: 0, y: 1 },
+                  Model { first: State { x: 0, y: 1 }, second: State { x: 1, y: 1 }, a: 1, b: 1 }, 10)
+    admits Some(State { x: 55, y: 89 });
+example certified(Teacher { p: 0, q: 1, r: 1, s: 1 }, State { x: 0, y: 1 },
+                  Model { first: State { x: 0, y: 1 }, second: State { x: 1, y: 1 }, a: -1, b: 1 }, 0)
+    forbids Some(State { x: 0, y: 1 });
+
+// The first state is an eigenvector with eigenvalue -2.
+example discover(Teacher { p: -1, q: 1, r: 1, s: -1 }, State { x: 1, y: -1 },
+                 [State { x: 1, y: -1 }, State { x: -2, y: 2 }, State { x: 4, y: -4 },
+                  State { x: -8, y: 8 }, State { x: 16, y: -16 }])
+    admits Some(Model { first: State { x: 1, y: -1 }, second: State { x: -2, y: 2 }, a: -2, b: 0 });
+example certified(Teacher { p: -1, q: 1, r: 1, s: -1 }, State { x: 1, y: -1 },
+                  Model { first: State { x: 1, y: -1 }, second: State { x: -2, y: 2 }, a: -2, b: 0 }, 9)
+    admits Some(State { x: -512, y: 512 });
+example forecast(Model { first: State { x: 2, y: -1 }, second: State { x: -1, y: 2 }, a: 0, b: 1 }, 18)
+    admits Some(State { x: 2, y: -1 });

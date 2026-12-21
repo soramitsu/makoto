@@ -1,0 +1,127 @@
+// A set of rows implies precisely the input literals common to all
+// its members. An empty set contributes no literals.
+struct Facts {
+    present: bool,
+    every: [u64; FIELDS],
+    some: [u64; FIELDS],
+}
+
+fn empty_facts() -> Facts {
+    Facts { present: false, every: [0xffffffffffffffffu64; FIELDS], some: [0; FIELDS] }
+}
+
+fn add_row(facts: &mut Facts, row: &[u64; FIELDS]) {
+    facts.present = true;
+    for j in 0usize..FIELDS {
+        facts.every[j] = facts.every[j] & row[j];
+        facts.some[j] = facts.some[j] | row[j];
+    }
+}
+
+fn fixed(facts: &Facts, j: usize) -> u64 {
+    if facts.present && j < FIELDS { facts.every[j] | (!facts.some[j]) } else { 0 }
+}
+
+fn satisfies(facts: &Facts, row: &[u64; FIELDS]) -> bool {
+    if !facts.present { return false; }
+    for j in 0usize..FIELDS {
+        if (row[j] & fixed(&facts, j)) != facts.every[j] { return false; }
+    }
+    true
+}
+
+// For each observed response class C, also collect the rows outside C
+// that satisfy all facts of C. Take the union of both kinds of facts,
+// discarding globally constant inputs. No individual test is chosen.
+fn projection(model: &mut Relation, labels: &[u32; TRAIN_ROWS], count: usize,
+              layout: u8, position: u32) -> bool {
+    if count == 0 || count > TRAIN_ROWS { return false; }
+    let mut low = empty_facts();
+    let mut high = empty_facts();
+    for i in 0usize..count {
+        let row = training_row(i, layout);
+        if (labels[i] & position) == 0 { add_row(&mut low, &row); }
+        else { add_row(&mut high, &row); }
+    }
+    if !low.present || !high.present { return true; }
+    let mut outside_low = empty_facts();
+    let mut outside_high = empty_facts();
+    for i in 0usize..count {
+        let row = training_row(i, layout);
+        if (labels[i] & position) == 0 {
+            if satisfies(&high, &row) { add_row(&mut outside_high, &row); }
+        } else {
+            if satisfies(&low, &row) { add_row(&mut outside_low, &row); }
+        }
+    }
+    for j in 0usize..FIELDS {
+        let varies = (low.some[j] | high.some[j]) & (!(low.every[j] & high.every[j]));
+        let direct = fixed(&low, j) | fixed(&high, j);
+        let extra = fixed(&outside_low, j) | fixed(&outside_high, j);
+        let mask = (direct | extra) & varies;
+        if mask != 0 {
+            let k = model.term_count;
+            if k >= TERM_LIMIT { return false; }
+            model.terms[k] = Term { col: j, mask: mask };
+            model.term_count = k +% 1;
+        }
+    }
+    true
+}
+
+// Union all possibilities for a key, including contradictory labels.
+// Neither counts nor the order of observations affect the answer.
+fn record_case(model: &mut Relation, j: usize, row: &[u64; FIELDS], state: u8) -> bool {
+    if j >= 32 { return false; }
+    let v = model.views[j];
+    if v.groups > GROUP_LIMIT || v.width > TERM_LIMIT { return false; }
+    for g in 0usize..v.groups {
+        if same_key(&model, v, g, &row) {
+            let i = v.first +% g;
+            if i >= GROUP_LIMIT { return false; }
+            model.states[i] = model.states[i] | state;
+            return true;
+        }
+    }
+    let next = model.group_count;
+    if next >= GROUP_LIMIT { return false; }
+    for k in 0usize..v.width {
+        let t = v.start +% k;
+        let i = model.value_count;
+        if t >= TERM_LIMIT || i >= VALUE_LIMIT { return false; }
+        let term = model.terms[t];
+        if term.col >= FIELDS { return false; }
+        model.values[i] = row[term.col] & term.mask;
+        model.value_count = i +% 1;
+    }
+    model.states[next] = state;
+    model.group_count = next +% 1;
+    model.views[j].groups = v.groups +% 1;
+    true
+}
+
+fn fit(model: &mut Relation, labels: &[u32; TRAIN_ROWS], count: usize, layout: u8) -> bool {
+    model.ready = false;
+    model.term_count = 0;
+    model.group_count = 0;
+    model.value_count = 0;
+    if count == 0 || count > TRAIN_ROWS { return false; }
+    for j in 0usize..32 {
+        let position = 1u32 <<% (j as% u32);
+        let start = model.term_count;
+        let ok = projection(&mut model, &labels, count, layout, position);
+        if !ok { return false; }
+        model.views[j] = View {
+            start: start, width: model.term_count -% start, first: model.group_count,
+            groups: 0, base: model.value_count,
+        };
+        for i in 0usize..count {
+            let row = training_row(i, layout);
+            let state = if (labels[i] & position) == 0 { 1u8 } else { 2u8 };
+            let saved = record_case(&mut model, j, &row, state);
+            if !saved { return false; }
+        }
+    }
+    model.ready = true;
+    true
+}

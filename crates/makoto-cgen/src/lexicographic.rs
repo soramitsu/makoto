@@ -66,14 +66,21 @@ fn exit(stmt: &Stmt, test: LocalId, value: i128) -> Option<()> {
     (*cond == Copy(test) && else_block.is_empty() && returns(ret, value)).then_some(())
 }
 
-pub(super) fn recognize(f: &Func, stmts: &[Stmt]) -> Option<[LocalId; 2]> {
+struct Scan<'a> {
+    slices: [LocalId; 2],
+    cursor: LocalId,
+    tests: &'a [Stmt],
+    tail: &'a [Stmt],
+}
+
+fn scan<'a>(f: &Func, stmts: &'a [Stmt], result: IntTy) -> Option<Scan<'a>> {
     let [left, right] = f.params.as_slice() else {
         return None;
     };
     let (a, b) = (left.local, right.local);
     let bytes = Ty::Slice(Box::new(Ty::Int(IntTy::U8)));
     if !f.effects.is_empty()
-        || f.ret != Ty::Int(IntTy::U8)
+        || f.ret != Ty::Int(result)
         || a == b
         || f.params
             .iter()
@@ -134,7 +141,56 @@ pub(super) fn recognize(f: &Func, stmts: &[Stmt]) -> Option<[LocalId; 2]> {
 
     // The two guards imply that every access and the unit step are in range.
     let step = Const(ConstVal::int(1, IntTy::Usize));
-    let mut tests = crate::parallel_loops::before_increment(body, i, &step)?;
+    let tests = crate::parallel_loops::before_increment(body, i, &step)?;
+    Some(Scan {
+        slices: [a, b],
+        cursor: i,
+        tests,
+        tail,
+    })
+}
+
+// The cursor stops at the first differing byte or the end of either slice.
+pub(super) fn common_prefix(f: &Func, stmts: &[Stmt]) -> Option<[LocalId; 2]> {
+    let Scan {
+        slices: [a, b],
+        cursor: i,
+        tests,
+        tail,
+    } = scan(f, stmts, IntTy::Usize)?;
+    let ([ca, ra, cb, rb, cmp, stop], [end]) = (tests, tail) else {
+        return None;
+    };
+    let x = byte(ca, ra, i, a)?;
+    let y = byte(cb, rb, i, b)?;
+    let If {
+        cond,
+        then_block,
+        else_block,
+    } = &stop.kind
+    else {
+        return None;
+    };
+    let [ret] = then_block.as_slice() else {
+        return None;
+    };
+    let cursor = Return {
+        value: Some(Copy(i)),
+    };
+    (*cond == Copy(binary(cmp, BinOp::Ne, x, y)?)
+        && else_block.is_empty()
+        && ret.kind == cursor
+        && end.kind == cursor)
+        .then_some([a, b])
+}
+
+pub(super) fn recognize(f: &Func, stmts: &[Stmt]) -> Option<[LocalId; 2]> {
+    let Scan {
+        slices: [a, b],
+        cursor: i,
+        mut tests,
+        tail,
+    } = scan(f, stmts, IntTy::U8)?;
     for (op, result) in [(BinOp::Lt, 0), (BinOp::Gt, 2)] {
         let [ca, ra, cb, rb, cmp, stop, rest @ ..] = tests else {
             return None;

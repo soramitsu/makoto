@@ -1,0 +1,118 @@
+// Fit from two observations of the same scalar. Increase the window
+// span only as far as necessary to express the paired training values.
+#[derive(Copy)]
+struct Feature {
+    pivot: usize,
+    matches: [bool; CAL_ROWS],
+    basis: [bool; CAL_ROWS],
+}
+
+fn blank_feature() -> Feature {
+    Feature { pivot: CAL_ROWS, matches: [false; CAL_ROWS], basis: [false; CAL_ROWS] }
+}
+
+struct Calibration {
+    columns: [Feature; CAL_ROWS],
+    residual: [u64; CAL_ROWS],
+    channel: Channel,
+}
+
+// A column records the observed matches for one condition. Reduce it
+// over the earlier independent columns. Keep the same transformations
+// of their coefficient indices so the output uses the original tests.
+fn offer(state: &mut Calibration, xs: &[u64; CAL_ROWS], mask: u64, key: u64) -> bool {
+    let rank = state.channel.used;
+    if rank >= CAL_ROWS { return false; }
+    let mut next = blank_feature();
+    next.basis[rank] = true;
+    for j in 0usize..CAL_ROWS { next.matches[j] = (xs[j] & mask) == key; }
+    for k in 0usize..rank {
+        let basis = state.columns[k];
+        let p = basis.pivot;
+        if p >= CAL_ROWS { return false; }
+        if next.matches[p] {
+            for j in 0usize..CAL_ROWS {
+                next.matches[j] = next.matches[j] != basis.matches[j];
+                next.basis[j] = next.basis[j] != basis.basis[j];
+            }
+        }
+    }
+    for j in 0usize..CAL_ROWS {
+        if next.matches[j] { next.pivot = j; break; }
+    }
+    let pivot = next.pivot;
+    if pivot >= CAL_ROWS { return false; }
+    state.channel.terms[rank] = Window { mask: mask, key: key, value: 0 };
+    state.channel.used = rank +% 1;
+    state.columns[rank] = next;
+    let value = state.residual[pivot];
+    let mut done = true;
+    for j in 0usize..CAL_ROWS {
+        if next.matches[j] { state.residual[j] = state.residual[j] ^ value; }
+        if state.residual[j] != 0 { done = false; }
+        if next.basis[j] {
+            let prior = state.channel.terms[j].value;
+            state.channel.terms[j].value = prior ^ value;
+        }
+    }
+    done
+}
+
+fn compact(channel: &mut Channel, state: &Calibration) {
+    let mut used = 0usize;
+    for j in 0usize..state.channel.used {
+        if j >= CAL_ROWS || used >= CAL_ROWS { return; }
+        let t = state.channel.terms[j];
+        if t.value != 0 {
+            channel.terms[used] = t;
+            used = used +% 1;
+        }
+    }
+    channel.used = used;
+}
+
+// Returns span + 1 on success and zero on inconsistent observations.
+// An interval spanning all varying positions can separate any two
+// distinct observed values. A shorter successful interval is preferred.
+fn calibrate(channel: &mut Channel, xs: &[u64; CAL_ROWS], ys: &[u64; CAL_ROWS]) -> usize {
+    channel.used = 0;
+    if CAL_ROWS == 0 { return 0; }
+    let mut varies = 0u64;
+    for i in 0usize..CAL_ROWS {
+        varies = varies | (xs[0] ^ xs[i]);
+        for j in 0usize..i {
+            if xs[i] == xs[j] && ys[i] != ys[j] { return 0; }
+        }
+    }
+    let mut state = Calibration { columns: [blank_feature(); CAL_ROWS],
+        residual: [0; CAL_ROWS], channel: empty_channel() };
+    for i in 0usize..CAL_ROWS { state.residual[i] = ys[i]; }
+    let constant = offer(&mut state, &xs, 0, 0);
+    if constant { compact(&mut channel, &state); return 1; }
+    for delta in 0usize..64 {
+        for start in 0usize..64 {
+            let end = start +% delta;
+            if end >= 64 { break; }
+            let left = 1u64 <<% (start as% u32);
+            let right = 1u64 <<% (end as% u32);
+            if (varies & left) == 0 || (varies & right) == 0 { continue; }
+            let mask = varies & ((right -% left) | right);
+            // A window without a varying endpoint was already considered
+            // at a smaller span. Process each observed value only once.
+            for i in 0usize..CAL_ROWS {
+                let key = xs[i] & mask;
+                let mut seen = false;
+                for j in 0usize..i {
+                    if (xs[j] & mask) == key { seen = true; break; }
+                }
+                if seen { continue; }
+                let done = offer(&mut state, &xs, mask, key);
+                if done {
+                    compact(&mut channel, &state);
+                    return delta +% 2;
+                }
+            }
+        }
+    }
+    0
+}

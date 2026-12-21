@@ -1,0 +1,349 @@
+fn select(log: &[Sample], has: bool, last: i64) -> usize
+    ensures best(log, result as int, has, last as int)
+{
+    let mut x = log.len();
+    let mut i = 0usize;
+    while i < log.len()
+        invariant i <= log.len() && x <= log.len()
+        invariant x < log.len() ==> eligible(log, x as int, has, last as int)
+        invariant forall |j in 0..i| beats(log, x as int, j, has, last as int)
+        decreases log.len() - i
+    {
+        let a = log[i].value;
+        let mut z = x;
+        if a.lo <= a.hi && (!has || last < a.lo) && (x == log.len() || a.hi < log[x].value.hi) {
+            z = i;
+        }
+        proof {
+            assert beats(log, z as int, i as int, has, last as int);
+            choose(log@, i as int, x as int, z as int, has, last as int);
+        }
+        x = z;
+        i = i + 1;
+    }
+    x
+}
+fn reference(log: &[Sample], s: &mut [usize]) -> usize
+    requires s.len() == log.len()
+    ensures s.len() == old(s).len() && complete(log, s, result as int)
+{
+    let mut k = 0usize;
+    let mut edge = 0i64;
+    while k < log.len()
+        invariant s.len() == log.len() && k <= log.len()
+        invariant taken(log, s, k as int, edge as int)
+        invariant forall |i in 0..log.len()| through(log, s, k as int, edge as int, i)
+        decreases log.len() - k
+    {
+        let x = select(&log, k > 0, edge);
+        if x == log.len() {
+            proof {
+                done(log@, s@, k as int, edge as int);
+            }
+            return k;
+        }
+        proof {
+            append(log@, s@, k as int, x, edge as int);
+            forward(log@, s@, k as int, x, edge as int);
+        }
+        s[k] = x;
+        edge = log[x].value.hi;
+        k = k + 1;
+    }
+    k
+}
+// The sort suggests an ordering. A separate pass certifies the result,
+// so this comparator and the heap need no permutation assumptions.
+fn higher(log: &[Sample], a: usize, b: usize) -> bool
+    requires a < log.len() && b < log.len()
+{
+    let x = log[a].value.hi;
+    let y = log[b].value.hi;
+    x > y || (x == y && a > b)
+}
+fn sift(log: &[Sample], order: &mut [usize], root: usize, n: usize) -> bool
+    requires root < n && n <= order.len()
+    ensures order.len() == old(order).len()
+{
+    let mut i = root;
+    while i < n
+        invariant i < n && n <= order.len()
+        decreases n - i
+    {
+        if i >= n - 1 || i >= n - 1 - i {
+            return true;
+        }
+        let mut child = i + i + 1;
+        if order[i] >= log.len() || order[child] >= log.len() {
+            return false;
+        }
+        if child + 1 < n {
+            if order[child + 1] >= log.len() {
+                return false;
+            }
+            if higher(&log, order[child + 1], order[child]) {
+                child = child + 1;
+            }
+        }
+        if order[child] >= log.len() {
+            return false;
+        }
+        if !higher(&log, order[child], order[i]) {
+            return true;
+        }
+        let save = order[i];
+        order[i] = order[child];
+        order[child] = save;
+        i = child;
+    }
+    true
+}
+
+fn arrange(log: &[Sample], order: &mut [usize]) -> bool
+    requires order.len() == log.len()
+    ensures order.len() == old(order).len()
+{
+    let mut sorted = true;
+    let mut i = 0usize;
+    while i < log.len()
+        invariant i <= log.len()
+        decreases log.len() - i
+    {
+        order[i] = i;
+        if i > 0 && log[i - 1].value.hi > log[i].value.hi {
+            sorted = false;
+        }
+        i = i + 1;
+    }
+    if sorted {
+        return true;
+    }
+    let mut j = log.len() / 2;
+    if j > log.len() {
+        return false;
+    }
+    while j > 0
+        invariant j <= log.len() && order.len() == log.len()
+        decreases j
+    {
+        j = j - 1;
+        let ok = sift(&log, &mut order, j, log.len());
+        if !ok {
+            return false;
+        }
+    }
+    let mut n = log.len();
+    while n > 1
+        invariant n <= log.len() && order.len() == log.len()
+        decreases n
+    {
+        n = n - 1;
+        let save = order[n];
+        order[n] = order[0];
+        order[0] = save;
+        let ok = sift(&log, &mut order, 0, n);
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+fn compact(log: &[Sample], s: &mut [usize]) -> usize
+    requires log.len() == s.len()
+    ensures s.len() == old(s).len() && packed(log, s, result as int)
+{
+    let mut k = 0usize;
+    let mut i = 0usize;
+    let mut edge = 0i64;
+    while i < s.len()
+        invariant s.len() == log.len() && k <= i && i <= s.len()
+        invariant taken(log, s, k as int, edge as int)
+        decreases s.len() - i
+    {
+        let x = s[i];
+        if x < log.len() {
+            let r = log[x].value;
+            if r.lo <= r.hi && (k == 0 || edge < r.lo) {
+                proof {
+                    append(log@, s@, k as int, x, edge as int);
+                }
+                s[k] = x;
+                edge = r.hi;
+                k = k + 1;
+            }
+        }
+        i = i + 1;
+    }
+    k
+}
+fn check_one(log: &[Sample], s: &[usize], k: usize, i: usize) -> bool
+    requires packed(log, s, k as int) && i < log.len()
+    ensures result ==> covered(log, s, k as int, i as int)
+{
+    let r = log[i].value;
+    if r.lo > r.hi {
+        return true;
+    }
+    let mut first = 0usize;
+    let mut last = k;
+    while first < last
+        invariant first <= last && last <= k
+        decreases last - first
+    {
+        let width = last - first;
+        let half = width / 2;
+        if half >= width {
+            return false;
+        }
+        let j = first + half;
+        proof {
+            get(log@, s@, k as int, j as int);
+        }
+        let hi = log[s[j]].value.hi;
+        if hi < r.lo {
+            first = j + 1;
+        } else if hi > r.hi {
+            last = j;
+        } else {
+            proof {
+                assert meets(log, s[j] as int, i as int);
+                present(log@, s@, k as int, j as int, i as int);
+            }
+            return true;
+        }
+    }
+    false
+}
+fn verify(log: &[Sample], s: &[usize], k: usize) -> bool
+    requires packed(log, s, k as int) && k <= log.len()
+    ensures result ==> complete(log, s, k as int)
+{
+    if k == log.len() {
+        return true;
+    }
+    let mut i = 0usize;
+    while i < log.len()
+        invariant i <= log.len()
+        invariant forall |j in 0..i| covered(log, s, k as int, j)
+        decreases log.len() - i
+    {
+        let ok = check_one(&log, &s, k, i);
+        if !ok {
+            return false;
+        }
+        proof {
+            assert forall |j in 0..i + 1| covered(log, s, k as int, j) by {
+                if j < i {
+                    assert covered(log, s, k as int, j);
+                } else {
+                    assert i == j;
+                }
+            };
+        }
+        i = i + 1;
+    }
+    true
+}
+pub fn bound(log: &[Sample], scratch: &mut [usize], fast: bool) -> usize {
+    if fast {
+        let sorted = arrange(&log, &mut scratch);
+        if sorted {
+            let k = compact(&log, &mut scratch);
+            let ok = verify(&log, &scratch, k);
+            if ok {
+                return k;
+            }
+        }
+    }
+    reference(&log, &mut scratch)
+}
+
+fn assignment(fast: bool) -> bool {
+    let a = Band { lo: -3, hi: 2 };
+    let b = Band { lo: 2, hi: 7 };
+    let c = Band { lo: 6, hi: 8 };
+    let d = Band { lo: 9, hi: 10 };
+    let log = [
+        Sample { first: 0, last: 0, value: d },
+        Sample { first: 1, last: 1, value: b },
+        Sample { first: 1, last: 1, value: a },
+        Sample { first: 1, last: 1, value: c },
+    ];
+    let mut scratch = [usize::MAX; 4];
+    let k = bound(&log, &mut scratch, fast);
+    let path = [
+        Visit { state: 0, delay: 0, saved: a },
+        Visit { state: 1, delay: 1, saved: a },
+        Visit { state: 2, delay: 1, saved: a },
+        Visit { state: 1, delay: 1, saved: a },
+    ];
+    let sensor = [d, Band { lo: 6, hi: 7 }, a];
+    let m = Model { status: 2, states: 3, entry: 1, tried: 0 };
+    let ok = wander::check(&log, &path, &sensor, m);
+    if !ok {
+        return false;
+    }
+    proof {
+        safe(log, scratch, k as int, path, sensor, m);
+    }
+    assert k <= m.states;
+    k == 3 && scratch[0] == 2 && scratch[1] == 3 && scratch[2] == 0
+}
+example assignment(true) admits true;
+example assignment(false) admits true;
+
+fn edges(fast: bool) -> bool {
+    let lo = Band { lo: i64::MIN, hi: i64::MIN };
+    let hi = Band { lo: i64::MAX, hi: i64::MAX };
+    let all = Band { lo: i64::MIN, hi: i64::MAX };
+    let none = Band { lo: 4, hi: 2 };
+    let log = [
+        Sample { first: 0, last: 0, value: lo },
+        Sample { first: 1, last: 2, value: lo },
+        Sample { first: 1, last: 3, value: none },
+        Sample { first: 1, last: 4, value: all },
+        Sample { first: 1, last: 5, value: hi },
+    ];
+    let mut s = [40usize; 5];
+    let k = bound(&log, &mut s, fast);
+    if k != 2 || s[0] != 0 || s[1] != 4 {
+        return false;
+    }
+    let n = bound(&log[2..3], &mut s[0..1], fast);
+    let m = bound(&log[0..2], &mut s[0..2], fast);
+    n == 0 && m == 1
+}
+example edges(true) admits true;
+example edges(false) admits true;
+fn chain(fast: bool) -> bool {
+    let log = [
+        Sample { first: 0, last: 0, value: Band { lo: 0, hi: 1 } },
+        Sample { first: 1, last: 1, value: Band { lo: 1, hi: 2 } },
+        Sample { first: 1, last: 1, value: Band { lo: 2, hi: 3 } },
+    ];
+    let mut s = [0usize; 3];
+    let k = bound(&log, &mut s, fast);
+    if k != 2 || s[0] != 0 || s[1] != 2 {
+        return false;
+    }
+    let n = bound(&log[0..2], &mut s[0..2], fast);
+    n == 1
+}
+example chain(true) admits true;
+example chain(false) admits true;
+
+#[test]
+fn no_readings() {
+    let log = [Sample { first: 0, last: 0, value: Band { lo: 0, hi: 0 } }; 0];
+    let mut scratch = [0usize; 0];
+    let k = bound(&log, &mut scratch, true);
+    assert k == 0;
+}
+#[test]
+fn everyone_overlaps() {
+    let log = [Sample { first: 0, last: 0, value: Band { lo: -1, hi: 1 } }; 1];
+    let mut scratch = [0usize; 1];
+    let k = bound(&log, &mut scratch, false);
+    assert k <= 1;
+}

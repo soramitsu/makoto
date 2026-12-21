@@ -1,0 +1,111 @@
+// Read the system listing and a bounded, newline-terminated binding plan.
+fn main() -> u8
+    uses time, env, fs, io, alloc
+{
+    let mut file = [0u8;4096];
+    let mut policy = [0u8;4096];
+    let len = os_arg(1,&mut file);
+    let m = os_arg(2,&mut policy);
+    if len <= 0 || len > 4096 || m <= 0 || m > 4096 { return 2; }
+    let mut plan = [0u8;16385];
+    let count = read_file(&mut plan,&policy[0..m as usize]);
+    if count == 0 || count > 16384 { return 3; }
+    let mut buf: Vec<u8> = vec_new();
+    let reserved = vec_try_reserve(&mut buf, 8388609);
+    if !reserved { return 4; }
+    let mut k = 0usize;
+    while k < 8388609
+        invariant k <= 8388609 && capacity(buf) >= 8388609
+        decreases 8388609 - k
+    {
+        if buf.len() >= 8388609 { return 4; }
+        vec_push(&mut buf, 0u8);
+        k = k + 1;
+    }
+    if buf.len() != 8388609 { return 4; }
+    let i = read_file(&mut buf[0..8388609],&file[0..len as usize]);
+    if buf.len() != 8388609 || i == 0 || i > 8388608 { return 3; }
+    measure(&buf[0..i],&plan[0..count])
+}
+
+fn read_file(buf: &mut [u8], file: &[u8]) -> usize
+    uses fs
+{
+    let n = buf.len();
+    let h = os_open(&file, file.len(), 0);
+    if h < 0 { return 0; }
+    let mut i = 0usize;
+    let mut done = false;
+    while i < n
+        invariant i <= n && buf.len() == n
+        decreases n - i
+    {
+        let m = os_read(h, &mut buf, i, n - i);
+        if m == 0 {
+            done = true;
+            break;
+        }
+        if m < 0 || m > 8388609 { break; }
+        let count = m as usize;
+        if count > n - i { break; }
+        i = i + count;
+    }
+    let status = os_close(h);
+    if !done || i >= n || status < 0 { return 0; }
+    i
+}
+
+
+fn time_one(text: &[u8], plan: &[u8], expected: &[usize], sparse: bool, trial: usize) -> bool
+    uses time, io
+    requires expected.len() == 256
+{
+    let before = os_steady_ms();
+    let costs = walker::sweep(&text,&plan,sparse);
+    let after = os_steady_ms();
+    if before < 0 || after <= before { return false; }
+    let mut i = 0usize;
+    let mut hash = 0u64;
+    while i < 256
+        invariant i <= 256
+        decreases 256-i
+    {
+        if costs[i] != expected[i] || costs[i] == usize::MAX { return false; }
+        hash = hash *% 37 +% (costs[i] as u64);
+        i = i+1;
+    }
+    if sparse { print_str("sparse "); } else { print_str("dense "); }
+    print_uint(trial as u64);
+    print_str(" ");
+    print_int(after-before);
+    print_str(" ");
+    print_uint(costs[0] as u64);
+    print_str(" ");
+    print_uint(costs[255] as u64);
+    print_str(" ");
+    print_uint(hash);
+    println();
+    true
+}
+
+fn measure(text: &[u8], plan: &[u8]) -> u8
+    uses io, time
+{
+    let refcost = walker::sweep(&text,&plan,false);
+    if refcost[0] == usize::MAX { return 1; }
+    let first = walker::audit(&text,&plan,0,false,true);
+    let last = walker::audit(&text,&plan,4080,false,true);
+    if first[0] == 0 || last[0] == 0 || first[2] != refcost[0] || last[2] != refcost[255] { return 2; }
+    print_str("method trial elapsed_ms visible with_4080 checksum");
+    println();
+    let mut trial = 0usize;
+    while trial < 16
+        invariant trial <= 16
+        decreases 16-trial
+    {
+        if !time_one(&text,&plan,&refcost,trial%2 == 1,trial) { return 4; }
+        if !time_one(&text,&plan,&refcost,trial%2 == 0,trial) { return 5; }
+        trial = trial+1;
+    }
+    0
+}

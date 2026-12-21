@@ -40,7 +40,10 @@ pub fn release_directory(pkg: &Path) -> PathBuf {
 /// Paths of the Ofuda and the native executable selected by this publication.
 pub fn released_executable(pkg: &Path, name: &str) -> (PathBuf, PathBuf) {
     let dir = release_directory(pkg);
-    (dir.join(format!("{name}.ofuda")), dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX)))
+    (
+        dir.join(format!("{name}.ofuda")),
+        dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX)),
+    )
 }
 
 /// Something a qualification needs from the host beyond what `cargo test` itself needs.

@@ -1,0 +1,124 @@
+const PAIRS: usize = 16;
+fn calls(lo: usize, mode: u8) -> usize {
+    if lo == 120 && mode == 0 { 1048576usize } else { 4194304usize }
+}
+
+fn batch(t: flip::Teacher, m: flip::Model, trace: &[i128], lo: usize,
+         seed: u32, mode: u8, fast: bool, digest: &mut u64) -> i64
+    uses time
+    requires lo <= 120
+{
+    if trace.len() < 8 { return -1; }
+    let reps = calls(lo, mode);
+    let mut random = seed;
+    let mut sum = 0u64;
+    let mut i: usize = 0;
+    let begin = os_steady_ms();
+    while i < reps
+        invariant i <= reps
+        decreases reps - i
+    {
+        random = random *% 1664525u32 +% 1013904223u32;
+        let n = lo + (((random / 65536u32) % 8u32) as usize);
+        let x = ((random % 64u32) as i128) - 32;
+        let out = if fast {
+            flip::forecast(m, x, n)
+        } else if mode == 1 {
+            let p = ((random / 64u32) % 4u32) as usize;
+            let fresh = match flip::discover(t, &trace[p..p+5]) { Some(z) => z, None => { return -1; }, };
+            flip::forecast(fresh, x, n)
+        } else if mode == 2 {
+            flip::certified(t, m, x, n)
+        } else {
+            flip::run(t, x, n)
+        };
+        let z = match out { Some(v) => v, None => { return -1; }, };
+        sum = sum *% 37u64 +% (z as% u64);
+        i = i + 1;
+    }
+    let end = os_steady_ms();
+    digest = sum;
+    if begin < 0 || end <= begin { return -1; }
+    end - begin
+}
+
+fn preflight(t: flip::Teacher, m: flip::Model) -> bool {
+    // The independent stepping oracle stays within 416 in magnitude.
+    let mut j: usize = 0;
+    while j < 64
+        invariant j <= 64
+        decreases 64 - j
+    {
+        let x = (j as i128) - 32;
+        let mut expected = x;
+        let mut n: usize = 0;
+        while n < 128
+            invariant n <= 128
+            decreases 128 - n
+        {
+            if flip::run(t, x, n) != Some(expected) { return false; }
+            if flip::forecast(m, x, n) != Some(expected) { return false; }
+            if flip::certified(t, m, x, n) != Some(expected) { return false; }
+            expected = if expected > 0 { (-2i128) -% expected } else { 3i128 -% expected };
+            n = n + 1;
+        }
+        j = j + 1;
+    }
+    if flip::certified(t, m, i128::MIN, 100) != None { return false; }
+    if flip::run(t, i128::MAX, 9) != None { return false; }
+    flip::certified(t, m, 0, usize::MAX) == Some(46116860184273879038)
+}
+
+fn scenario(t: flip::Teacher, m: flip::Model, trace: &[i128], lo: usize, mode: u8) -> bool
+    uses io, time
+    requires lo <= 120
+{
+    let mut i: usize = 0;
+    while i < PAIRS
+        invariant i <= PAIRS
+        decreases PAIRS - i
+    {
+        let seed = (i as u32) *% 1013904223u32 +% 7u32;
+        let first = i % 2 == 1;
+        let mut sa = 0u64;
+        let mut sb = 0u64;
+        let x = batch(t, m, &trace, lo, seed, mode, first, &mut sa);
+        let y = batch(t, m, &trace, lo, seed, mode, !first, &mut sb);
+        if x <= 0 || y <= 0 || sa != sb { return false; }
+        if mode == 1 { print_str("refit "); }
+        else if mode == 2 { print_str("verify "); }
+        else { print_str("teacher "); }
+        print_uint(lo as u64);
+        print_str(" ");
+        print_uint(calls(lo, mode) as u64);
+        print_str(" ");
+        print_uint(i as u64);
+        if first { print_str(" closed "); } else { print_str(" baseline "); }
+        print_int(if first { y } else { x });
+        print_str(" ");
+        print_int(if first { x } else { y });
+        print_str(" ");
+        print_uint(sa);
+        println();
+        i = i + 1;
+    }
+    true
+}
+
+fn main() -> u8
+    uses io, time
+{
+    let t = flip::Teacher { positive: -2, other: 3 };
+    let trace = [1i128, -3, 6, -8, 11, -13, 16, -18];
+    let bad = [1i128, -3, 6, -8, 12];
+    if let Some(wrong) = flip::discover(t, &bad) { return 1; }
+    let m = match flip::discover(t, &trace) { Some(z) => z, None => { return 2; }, };
+    if m.a != 2 || m.b != 3 || !preflight(t, m) { return 3; }
+    print_str("baseline start calls pair first baseline_ms closed_ms checksum");
+    println();
+    if !scenario(t, m, &trace, 0, 0) { return 4; }
+    if !scenario(t, m, &trace, 120, 0) { return 5; }
+    if !scenario(t, m, &trace, 120, 1) { return 6; }
+    if !scenario(t, m, &trace, 120, 2) { return 7; }
+    0
+}

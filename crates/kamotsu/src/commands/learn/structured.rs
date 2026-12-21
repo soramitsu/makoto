@@ -1,4 +1,5 @@
 //! Score complete graph and tree predictions before native selection.
+mod custom;
 mod features;
 mod fold;
 mod graph;
@@ -8,7 +9,7 @@ use super::{
     data::benchmark_indices,
     fit::clean_run,
     numeric::stats,
-    options::{HiddenWidth, Sampling, Structure, Task},
+    options::{HiddenWidth, OutputLength, Sampling, Structure, Task},
     shape::Shape,
 };
 use makoto_base::FileId;
@@ -27,8 +28,9 @@ struct Training<'a> {
     sampling: &'a Sampling,
     structure: Structure,
     hidden: HiddenWidth,
-    learned_length: bool,
-    core_identity: bool,
+    output_length: OutputLength,
+    stop_predicate: Option<FnId>,
+    all_inputs: bool,
     output: Bounds,
 }
 struct Proposal {
@@ -46,6 +48,7 @@ pub(super) struct Structured {
     labels: Vec<i64>,
     // Per-input coordinate counts. Empty outputs are examples too.
     lengths: Option<Vec<usize>>,
+    output_length: OutputLength,
     output: Option<OutputLayout>,
     steps: u64,
     digest: String,
@@ -94,6 +97,7 @@ fn correct_roots_cannot_hide_errors_at_other_subtrees() {
         arguments: vec![vec![]],
         labels: vec![255],
         lengths: None,
+        output_length: OutputLength::Aligned,
         output: None,
         steps: 0,
         digest: String::new(),
@@ -132,7 +136,7 @@ fn observe_outputs(
     id: FnId,
     args: &[Vec<Value>],
     output: Option<OutputLayout>,
-    mut lengths: Option<&mut Vec<usize>>,
+    mut lengths: Option<(OutputLength, &mut Vec<usize>)>,
 ) -> Result<(Vec<i64>, u64), String> {
     let interp = Interpreter::new(p)
         .map_err(|e| e.to_string())?
@@ -152,13 +156,24 @@ fn observe_outputs(
                     steps += run.steps;
                     if let Some(o) = output {
                         let start = values.len();
-                        if let Some(lengths) = &mut lengths {
+                        if let Some((mode, lengths)) = &mut lengths {
                             let rows = o.rows.ok_or("learned lengths require an owned vector")?;
-                            rows.flatten_learned(
-                                &value,
-                                o.values(&args[row]) / o.width,
-                                &mut values,
-                            )
+                            match mode {
+                                OutputLength::Stream
+                                | OutputLength::Stop
+                                | OutputLength::Predicate
+                                | OutputLength::Function
+                                | OutputLength::Generalize
+                                | OutputLength::Sequence => {
+                                    rows.flatten_sequence(&value, &mut values)
+                                }
+                                OutputLength::Learned => rows.flatten_learned(
+                                    &value,
+                                    o.values(&args[row]) / o.width,
+                                    &mut values,
+                                ),
+                                OutputLength::Aligned => unreachable!(),
+                            }
                             .map_err(|e| format!("observation {row}: {e}"))?;
                             lengths.push(values.len() - start);
                         } else {
@@ -190,8 +205,9 @@ impl Structured {
     ) -> Result<Option<Self>, String> {
         let Task::Approx {
             structure,
-            learned_length,
-            core_identity,
+            output_length,
+            stop_predicate,
+            all_inputs,
             hops,
             hidden,
             max_error,
@@ -199,6 +215,7 @@ impl Structured {
             objective,
             sampling,
             probes,
+            ..
         } = task
         else {
             unreachable!()
@@ -208,15 +225,33 @@ impl Structured {
         if probes.is_some() || !matches!(architecture, None | Some(Architecture::Auto)) {
             return Ok(None);
         }
+        let steps = super::sequence::has_steps(p.func(teacher))
+            && super::rows::Rows::read(p, &p.func(teacher).ret).is_some();
         let channels = features::channels(p, teacher);
         let graph = graph::accepts(p, teacher) || channels.is_some();
         let fold = fold::accepts(p, teacher);
-        if *learned_length
+        if steps
+            && (fold || graph)
+            && !matches!(
+                output_length,
+                OutputLength::Stream
+                    | OutputLength::Stop
+                    | OutputLength::Predicate
+                    | OutputLength::Function
+                    | OutputLength::Generalize
+                    | OutputLength::Sequence
+            )
+        {
+            return Err(
+                "a trailing usize step count requires --output-length stream, sequence, stop, predicate, function or generalize"
+                    .into(),
+            );
+        }
+        if *output_length != OutputLength::Aligned
             && (!(fold || graph) || super::rows::Rows::read(p, &p.func(teacher).ret).is_none())
         {
             return Err(
-                "--output-length learned requires a graph or tree with an owned vector result"
-                    .into(),
+                "--output-length requires a graph or tree with an owned vector result".into(),
             );
         }
         if (*structure == Structure::Gnn
@@ -265,6 +300,14 @@ impl Structured {
                 max: ty.max() as i64,
             }
         };
+        let (stop_predicate, hidden) = if let Some(name) = stop_predicate {
+            let rows = super::rows::Rows::read(p, &f.ret)
+                .ok_or("a stop predicate requires vector output")?;
+            let (id, width) = custom::validate(p, target, name, rows.width, *hidden)?;
+            (Some(id), HiddenWidth::Fixed(width))
+        } else {
+            (None, *hidden)
+        };
         let training = Training {
             program: p,
             teacher,
@@ -277,9 +320,21 @@ impl Structured {
             },
             sampling,
             structure: *structure,
-            hidden: *hidden,
-            learned_length: *learned_length,
-            core_identity: *core_identity,
+            hidden,
+            stop_predicate,
+            output_length: if steps
+                && !matches!(
+                    output_length,
+                    OutputLength::Stop
+                        | OutputLength::Predicate
+                        | OutputLength::Function
+                        | OutputLength::Generalize
+                ) {
+                OutputLength::Stream
+            } else {
+                *output_length
+            },
+            all_inputs: *all_inputs,
             output,
         };
         let mut result = if let Some(channels) = channels {
@@ -323,15 +378,56 @@ impl Structured {
         digest: String,
         output: Option<OutputLayout>,
     ) -> Result<Self, String> {
-        let mut lengths = t
-            .learned_length
-            .then(|| Vec::with_capacity(arguments.len()));
-        let (labels, steps) =
-            observe_outputs(t.program, t.teacher, &arguments, output, lengths.as_mut())?;
+        let mut lengths =
+            (t.output_length != OutputLength::Aligned).then(|| Vec::with_capacity(arguments.len()));
+        let (labels, steps) = observe_outputs(
+            t.program,
+            t.teacher,
+            &arguments,
+            output,
+            lengths.as_mut().map(|v| (t.output_length, v)),
+        )?;
+        if t.stop_predicate.is_none()
+            && matches!(
+                t.output_length,
+                OutputLength::Stop
+                    | OutputLength::Predicate
+                    | OutputLength::Function
+                    | OutputLength::Generalize
+            )
+        {
+            let width = output.expect("sequence result").width;
+            let sizes = lengths.as_ref().expect("observed lengths");
+            if sizes.iter().zip(&arguments).all(|(size, args)| {
+                let limit = match args.last() {
+                    Some(Value::Int(n, IntTy::Usize)) => *n,
+                    _ => makoto_learn::sequence::stop::DEFAULT_LIMIT as i128,
+                };
+                (size / width) as i128 == limit
+            }) {
+                return Err(
+                    "learning a stop test needs an example that ends before its safety limit"
+                        .into(),
+                );
+            }
+        }
+        // Preserve the existing byte-length family for short observations.
+        // A single longer label requires a machine-sized count for the fit.
+        let mut mode = t.output_length;
+        if mode == OutputLength::Sequence
+            && lengths.as_ref().is_some_and(|sizes| {
+                sizes.iter().any(|&n| {
+                    n > makoto_learn::sequence::MAX_ROWS * output.expect("sequence result").width
+                })
+            })
+        {
+            mode = OutputLength::Stream;
+        }
         Ok(Self {
             arguments,
             labels,
             lengths,
+            output_length: mode,
             output,
             steps,
             digest,
@@ -344,6 +440,16 @@ impl Structured {
                 "provided"
             },
         })
+    }
+
+    fn horizons(&self) -> Option<Vec<usize>> {
+        self.arguments
+            .iter()
+            .map(|a| match a.last()? {
+                Value::Int(n, IntTy::Usize) => usize::try_from(*n).ok(),
+                _ => None,
+            })
+            .collect()
     }
 
     fn row_labels(&self, width: usize) -> Vec<Vec<Vec<u8>>> {
@@ -505,7 +611,21 @@ impl Structured {
         meta
     }
     pub(super) fn benchmark_inputs(&self) -> Vec<Vec<Value>> {
-        let mut limit = self.output.map_or(64, |o| o.batch_limit());
+        let mut limit = if matches!(
+            self.output_length,
+            OutputLength::Sequence
+                | OutputLength::Stream
+                | OutputLength::Stop
+                | OutputLength::Predicate
+                | OutputLength::Function
+                | OutputLength::Generalize
+        ) {
+            // Lengths are checked below against the actual outputs. Basing
+            // the batch on 4096 input vertices can omit most training cases.
+            64
+        } else {
+            self.output.map_or(64, |o| o.batch_limit())
+        };
         if let Some(lengths) = &self.lengths {
             // Expansion can exceed the one-row-per-node fixture estimate.
             // Retain at least one case even for a single very wide result.
@@ -519,8 +639,13 @@ impl Structured {
     pub(super) fn validate(&self, p: &Program, id: FnId, rank: usize) -> Result<Json, String> {
         let m = &self.models[rank];
         let mut lengths = self.lengths.as_ref().map(|_| Vec::new());
-        let (actual, steps) =
-            observe_outputs(p, id, &self.arguments, self.output, lengths.as_mut())?;
+        let (actual, steps) = observe_outputs(
+            p,
+            id,
+            &self.arguments,
+            self.output,
+            lengths.as_mut().map(|v| (self.output_length, v)),
+        )?;
         if lengths != self.lengths {
             return Err("generated output lengths disagree with the teacher".into());
         }

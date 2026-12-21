@@ -1,0 +1,242 @@
+pub lemma combine(law: Seq<Assignment>, x: int, u: int, t: int)
+    requires u >= 0 && t >= 0
+    ensures run(law, x, u + t) == run(law, run(law, x, u), t)
+    decreases t
+{
+    if t > 0 {
+        combine(law, x, u, t - 1);
+        assert run(law, x, u + t) == step(law, run(law, x, u + t - 1));
+        assert run(law, run(law, x, u), t) == step(law, run(law, run(law, x, u), t - 1));
+    }
+}
+
+lemma wrong(law: Seq<Assignment>, x: i64, t: usize, v: i64, r: Shot)
+    requires run(law, x as int, t as int) != v
+    ensures miss(law, r) >= mark(r, x, t, v)
+{
+    if matches(r, x, t) {
+        assert run(law, r.source as int, r.delay as int) == run(law, x as int, t as int);
+    }
+}
+
+lemma pair(law: Seq<Assignment>, x: i64, t: usize, v: i64, a: Shot, b: Shot)
+    requires run(law, x as int, t as int) != v
+    ensures miss(law, a) + miss(law, b)
+        >= mark(a, x, t, v) + mark(b, x, t, v) + conflict(a, b, x, t)
+{
+    if conflict(a, b, x, t) == 1 {
+        assert !matches(a, x, t) && !matches(b, x, t);
+        assert run(law, b.source as int, b.delay as int)
+            == run(law, a.source as int, a.delay as int);
+        assert miss(law, a) + miss(law, b) >= 1;
+        assert mark(a, x, t, v) == 0;
+        assert mark(b, x, t, v) == 0;
+        assert miss(law, a) + miss(law, b)
+            >= mark(a, x, t, v) + mark(b, x, t, v) + conflict(a, b, x, t);
+    } else {
+        wrong(law, x, t, v, a);
+        wrong(law, x, t, v, b);
+        assert conflict(a, b, x, t) == 0;
+        assert miss(law, a) + miss(law, b)
+            >= mark(a, x, t, v) + mark(b, x, t, v) + conflict(a, b, x, t);
+    }
+}
+
+lemma cost(log: Seq<Shot>, law: Seq<Assignment>, x: i64, t: usize, v: i64, i: int)
+    requires 0 <= i && i <= log.len()
+    requires run(law, x as int, t as int) != v
+    ensures errors(log, law, i) >= support(log, x, t, v, i) + spent(log, x, t, i)
+    decreases i
+{
+    if i >= 2 {
+        cost(log, law, x, t, v, i - 2);
+        let a = log[i - 2];
+        let b = log[i - 1];
+        pair(law, x, t, v, a, b);
+        assert errors(log, law, i) == errors(log, law, i - 1) + miss(law, b);
+        assert errors(log, law, i - 1) == errors(log, law, i - 2) + miss(law, a);
+        assert support(log, x, t, v, i) == support(log, x, t, v, i - 1) + mark(b, x, t, v);
+        assert support(log, x, t, v, i - 1) == support(log, x, t, v, i - 2) + mark(a, x, t, v);
+        assert spent(log, x, t, i) == spent(log, x, t, i - 2) + conflict(a, b, x, t);
+        assert errors(log, law, i) >= support(log, x, t, v, i) + spent(log, x, t, i);
+    } else if i == 1 {
+        wrong(law, x, t, v, log[0]);
+        assert errors(log, law, 1) == miss(law, log[0]);
+        assert support(log, x, t, v, 1) == mark(log[0], x, t, v);
+        assert spent(log, x, t, 1) == 0;
+    }
+}
+
+lemma count_one(log: Seq<Shot>, x: i64, t: usize, i: int, y: i64, w: i64, r: int, v: i64, s: int)
+    requires 0 <= i && i < log.len() && r >= 0
+    requires balanced(log, x, t, i, y, w, r)
+    requires v == (if matches(log[i], x, t) && r == 0 { log[i].value } else { w })
+    requires s
+        == (if !matches(log[i], x, t) {
+            r
+        } else if r == 0 || log[i].value == w {
+            r + 1
+        } else {
+            r - 1
+        })
+    ensures balanced(log, x, t, i + 1, y, v, s)
+{
+    let h = log[i];
+    let a = if w == y { r } else { -r };
+    let b = if v == y { s } else { -s };
+    let k = if matches(h, x, t) { 1 } else { 0 };
+    assert 2 * support(log, x, t, y, i) <= size(log, x, t, i) + a;
+    assert support(log, x, t, y, i + 1) == support(log, x, t, y, i) + mark(h, x, t, y);
+    assert size(log, x, t, i + 1) == size(log, x, t, i) + k;
+    if !matches(h, x, t) {
+        assert v == w && s == r && k == 0 && mark(h, x, t, y) == 0;
+    } else if r == 0 {
+        assert a == 0 && s == 1 && v == h.value && k == 1;
+    } else if h.value == w {
+        assert v == w && s == r + 1 && k == 1;
+    } else {
+        assert v == w && s == r - 1 && k == 1;
+        if y == w {
+            assert mark(h, x, t, y) == 0;
+        }
+    }
+    assert a + 2 * mark(h, x, t, y) <= b + k;
+    assert 2 * support(log, x, t, y, i + 1) <= size(log, x, t, i + 1) + b;
+}
+
+lemma cancel(log: Seq<Shot>, x: i64, t: usize, i: int, w: i64, r: int, v: i64, s: int)
+    requires 0 <= i && i < log.len() && r >= 0
+    requires forall |j in 0..log.len()| balanced(log, x, t, i, log[j].value, w, r)
+    requires v == (if matches(log[i], x, t) && r == 0 { log[i].value } else { w })
+    requires s
+        == (if !matches(log[i], x, t) {
+            r
+        } else if r == 0 || log[i].value == w {
+            r + 1
+        } else {
+            r - 1
+        })
+    ensures forall |j in 0..log.len()| balanced(log, x, t, i + 1, log[j].value, v, s)
+{
+    assert forall |j in 0..log.len()| balanced(log, x, t, i + 1, log[j].value, v, s) by {
+        assert balanced(log, x, t, i, log[j].value, w, r);
+        count_one(log, x, t, i, log[j].value, w, r, v, s);
+    };
+}
+
+lemma lost(log: Seq<Shot>, x: i64, t: usize, w: i64, r: int, spare: int)
+    requires 0 <= r && !wins(log, x, t, w, spare)
+    requires forall |j in 0..log.len()| balanced(log, x, t, log.len(), log[j].value, w, r)
+    ensures forall |j in 0..log.len()|
+        matches(log[j], x, t) ==> !wins(log, x, t, log[j].value, spare)
+{
+    assert forall |j in 0..log.len()|
+        matches(log[j], x, t) ==> !wins(log, x, t, log[j].value, spare) by {
+        let y = log[j].value;
+        assert balanced(log, x, t, log.len(), y, w, r);
+        if y != w {
+            assert 2 * support(log, x, t, y, log.len()) <= size(log, x, t, log.len());
+        }
+    };
+}
+
+lemma prefix(log: Seq<Shot>, x: i64, t: usize, i: int, spare: int)
+    requires 0 <= i
+        && i < log.len()
+        && (matches(log[i], x, t) ==> !wins(log, x, t, log[i].value, spare))
+    requires forall |j in 0..i| matches(log[j], x, t) ==> !wins(log, x, t, log[j].value, spare)
+    ensures forall |j in 0..i + 1| matches(log[j], x, t) ==> !wins(log, x, t, log[j].value, spare)
+{
+    assert forall |j in 0..i + 1|
+        matches(log[j], x, t) ==> !wins(log, x, t, log[j].value, spare) by {
+        if j < i {
+            assert matches(log[j], x, t) ==> !wins(log, x, t, log[j].value, spare);
+        } else {
+            assert j == i;
+        }
+    };
+}
+
+pub lemma sound(log: Seq<Shot>, budget: int, x: i64, t: usize, v: i64, law: Seq<Assignment>)
+    requires forced(log, budget, x, t, v)
+    requires errors(log, law, log.len()) <= budget
+    ensures run(law, x as int, t as int) == v
+{
+    if t == 0 {
+        assert run(law, x as int, 0) == x;
+    } else if run(law, x as int, t as int) != v {
+        cost(log, law, x, t, v, log.len());
+        assert support(log, x, t, v, log.len()) > budget - spent(log, x, t, log.len());
+        assert false;
+    }
+}
+
+lemma append(log: Seq<Shot>, budget: int, x: i64, hops: Seq<usize>, path: Seq<i64>, i: int, v: i64)
+    requires proven(log, budget, x, hops, path, i) && i < hops.len() && i < path.len()
+    requires forced(log, budget, at(x, path, i), hops[i], v)
+    ensures proven(log, budget, x, hops, path.update(i, v), i + 1)
+    ensures at(x, path.update(i, v), i + 1) == v
+{
+    assert forall |j in 0..i + 1|
+        forced(log, budget, at(x, path.update(i, v), j as int), hops[j], path.update(i, v)[j]) by {
+        if j > 0 {
+            assert path.update(i, v)[j - 1] == path[j - 1];
+        }
+        assert at(x, path.update(i, v), j as int) == at(x, path, j as int);
+        if j < i {
+            assert path.update(i, v)[j] == path[j];
+            assert forced(log, budget, at(x, path, j as int), hops[j], path[j]);
+        } else {
+            assert j == i;
+            assert path.update(i, v)[j] == v;
+        }
+    };
+}
+
+pub lemma forecast(
+    log: Seq<Shot>,
+    budget: int,
+    x: i64,
+    hops: Seq<usize>,
+    path: Seq<i64>,
+    i: int,
+    law: Seq<Assignment>,
+)
+    requires proven(log, budget, x, hops, path, i)
+    requires errors(log, law, log.len()) <= budget
+    ensures elapsed(hops, i) >= 0
+    ensures run(law, x as int, elapsed(hops, i)) == at(x, path, i)
+    decreases i
+{
+    if i > 0 {
+        let j = i - 1;
+        assert proven(log, budget, x, hops, path, j);
+        forecast(log, budget, x, hops, path, j, law);
+        assert forced(log, budget, at(x, path, j), hops[j], path[j]);
+        sound(log, budget, at(x, path, j), hops[j], path[j], law);
+        combine(law, x as int, elapsed(hops, j), hops[j] as int);
+        assert elapsed(hops, i) == elapsed(hops, j) + hops[j];
+    }
+}
+
+// A successful solve provides one actual law. Every other total law
+// within the same error budget reaches the same label at this horizon.
+pub lemma consensus(
+    log: Seq<Shot>,
+    budget: int,
+    x: i64,
+    hops: Seq<usize>,
+    path: Seq<i64>,
+    witness_law: Seq<Assignment>,
+    other: Seq<Assignment>,
+)
+    requires proven(log, budget, x, hops, path, hops.len())
+    requires errors(log, witness_law, log.len()) <= budget
+    requires errors(log, other, log.len()) <= budget
+    ensures run(witness_law, x as int, elapsed(hops, hops.len()))
+        == run(other, x as int, elapsed(hops, hops.len()))
+    ensures run(other, x as int, elapsed(hops, hops.len())) == at(x, path, hops.len())
+{
+    forecast(log, budget, x, hops, path, hops.len(), witness_law);
+    forecast(log, budget, x, hops, path, hops.len(), other);
+}

@@ -1,10 +1,24 @@
 //! Inlinable release definitions from the same verified Core as the C library.
 //! Unsupported definitions have no entry. Consumers retain the C exports.
-use super::{bit_width, checked_add, lexicographic, public_functions, public_symbol, Code};
+use super::{Code, bit_width, checked_add, lexicographic, public_functions, public_symbol};
 use crate::Mode;
 use makoto_core::*;
 use std::collections::{BTreeMap, BTreeSet};
 
+#[path = "bounded_ceil.rs"]
+mod bounded_ceil;
+#[path = "bounded_counter.rs"]
+mod bounded_counter;
+#[path = "bounded_product.rs"]
+mod bounded_product;
+#[path = "byte_match.rs"]
+mod byte_match;
+#[path = "checked_decrement.rs"]
+mod checked_decrement;
+#[path = "guarded_predicate.rs"]
+mod guarded_predicate;
+#[path = "predicate.rs"]
+mod predicate;
 #[path = "saturating.rs"]
 mod saturating;
 #[path = "scalar_order.rs"]
@@ -55,6 +69,22 @@ fn definition(program: &Program, f: &Func, name: &str) -> Option<String> {
     let mut code = Code::default();
     code.line("// Generated from Makoto Core with --release --library-json --inline-rust.");
     code.line("const _: () = assert!(usize::BITS == 64);");
+    if let Some(word) = bounded_counter::recognize(f, f.body.as_deref()?) {
+        bounded_counter::emit(&mut code, name, word);
+    }
+    if let Some((word, limit)) = bounded_counter::slot(f, f.body.as_deref()?) {
+        bounded_counter::emit_slot(&mut code, name, word, limit);
+    } else if let Some(word) = bounded_counter::successor(f, f.body.as_deref()?) {
+        bounded_counter::emit_successor(&mut code, name, word);
+    }
+    if let Some(order) = scalar_order::recognize(f, f.body.as_deref()?) {
+        order.emit_ordering(&mut code, name);
+    }
+    // A one-word key can omit both tie-breaks. Only offer the native
+    // comparison when we know the complete two-word ordering.
+    if let Some(order) = scalar_order::pair(program, f, f.body.as_deref()?) {
+        order.emit_optional_tail(&mut code, name);
+    }
     // Expose the native ordering as well as the unsigned rank. Converting
     // to a rank and back can otherwise leave two comparisons in a caller.
     if let Some([a, b]) = lexicographic::recognize(f, f.body.as_deref()?) {
@@ -107,7 +137,44 @@ fn definition(program: &Program, f: &Func, name: &str) -> Option<String> {
     }
     code.text.push_str(&entry.text);
     code.end();
+    if lexicographic::common_prefix(f, f.body.as_deref()?).is_some() {
+        // A caller narrowing a shared prefix often keeps its entire bound.
+        // Keep that walk small and locate a difference only when it shrinks.
+        code.line("#[inline(always)]");
+        code.begin(&format!(
+            "pub fn bounded_{name}(v0: &[u8], v1: &[u8], limit: usize) -> usize"
+        ));
+        code.line("let n = limit.min(v0.len()).min(v1.len());");
+        code.line("let (a, b) = (&v0[..n], &v1[..n]);");
+        code.line("if a == b { return n; }");
+        code.line("#[inline(never)]");
+        code.begin("fn mismatch(a: &[u8], b: &[u8]) -> usize");
+        code.line(format!("{name}(a, b)"));
+        code.end();
+        code.line("mismatch(a, b)");
+        code.end();
+    }
     Some(code.text)
+}
+
+// The first 16 bytes already match. Keep the word loop out of the
+// calling code when the entire suffix matches too.
+fn long_prefix_suffix(output: &mut Code) {
+    output.begin("if n > 48");
+    output.line("if a[16..] == b[16..] { return n; }");
+    output.line("#[inline(never)]");
+    output.begin("fn mismatch(a: &[u8], b: &[u8]) -> usize");
+    output.line("let (a, x) = a.as_chunks::<8>();");
+    output.line("let (b, y) = b.as_chunks::<8>();");
+    output.begin("for (i, (&l, &r)) in a.iter().zip(b).enumerate()");
+    // Put the first byte in the least significant bits on every target.
+    output.line("let diff = u64::from_le_bytes(l) ^ u64::from_le_bytes(r);");
+    output.line("if diff != 0 { return i * 8 + diff.trailing_zeros() as usize / 8; }");
+    output.end();
+    output.line("a.len() * 8 + x.iter().zip(y).take_while(|(l, r)| l == r).count()");
+    output.end();
+    output.line("return 16 + mismatch(&a[16..], &b[16..]);");
+    output.end();
 }
 
 fn function(
@@ -133,6 +200,65 @@ fn function(
         };
         parameters.push(format!("v{}: {spelling}", p.local.0));
     }
+    // Rust callers can branch directly on the comparison. Keep the byte
+    // export for callers that consume the numeric tag.
+    if let Some(name) = signature.strip_prefix("pub fn ") {
+        if let Some(decrement) = checked_decrement::recognize(f, body) {
+            decrement.emit(code, name);
+        }
+        if let Some(test) = predicate::comparison(f, body) {
+            let expr = Body(f, pending).expr(test)?;
+            code.line("#[inline(always)]");
+            code.line("#[allow(dead_code, unused_variables)]");
+            code.begin(&format!(
+                "pub fn predicate_{name}({}) -> bool",
+                parameters.join(", ")
+            ));
+            code.line(expr);
+            code.end();
+            if let Some(method) = predicate::order_test(f, test) {
+                code.line("#[inline(always)]");
+                code.line("#[allow(dead_code)]");
+                code.begin(&format!(
+                    "pub fn order_{name}(order: ::core::cmp::Ordering) -> bool"
+                ));
+                code.line(format!("order.{method}()"));
+                code.end();
+            }
+        } else if let Some(test) = guarded_predicate::recognize(f, body) {
+            test.emit(name, code);
+        } else if let Some(word) = predicate::optional(f, body) {
+            let t = word.name();
+            code.line("#[inline(always)]");
+            code.line("#[allow(dead_code)]");
+            code.begin(&format!(
+                "pub fn optional_{name}(index: Option<{t}>, fallback: Option<{t}>) -> Option<{t}>"
+            ));
+            code.line("index.or(fallback)");
+            code.end();
+        } else if let Some(rhs) = saturating::addend(program, f, body) {
+            // Preserve the carry as absence for callers accumulating an
+            // exact sum. A sum of MAX itself is still a successful result.
+            code.line("#[inline(always)]");
+            code.line("#[allow(dead_code)]");
+            code.begin(&format!(
+                "pub fn checked_{name}({}) -> Option<{}>",
+                parameters.join(", "),
+                scalar(&f.ret)?
+            ));
+            code.line(format!("v0.checked_add({rhs})"));
+            code.end();
+            code.line("#[inline(always)]");
+            code.line("#[allow(dead_code)]");
+            code.begin(&format!(
+                "pub fn overflowing_{name}({}) -> ({}, bool)",
+                parameters.join(", "),
+                scalar(&f.ret)?
+            ));
+            code.line(format!("v0.overflowing_add({rhs})"));
+            code.end();
+        }
+    }
     code.line("#[inline(always)]");
     code.line("#[allow(unused_mut, unused_variables, unused_assignments)]");
     code.line("#[allow(clippy::needless_return, clippy::too_many_arguments)]");
@@ -151,13 +277,63 @@ fn function(
             scalar(&f.ret)?,
             scalar(&f.ret)?
         ));
+    } else if let Some(table) = byte_match::recognize(f, body) {
+        table.emit(output);
     } else if let Some(order) = scalar_order::recognize(f, body) {
         order.emit(output);
+    } else if let Some(order) = scalar_order::pair(program, f, body) {
+        order.emit_pair(output);
+    } else if let Some(table) = bounded_ceil::recognize(f, body) {
+        table.emit(output);
+    } else if let Some(bound) = bounded_product::recognize(program, f, body) {
+        bounded_product::emit(output, bound);
     } else if let Some(method) = saturating::recognize(f, body) {
         output.line(format!("v0.{method}(v1)"));
     } else if let Some([a, b]) = lexicographic::recognize(f, body) {
         // Rust slice order has the same semantics. Ordering has signed discriminants -1, 0 and 1.
         output.line(format!("(v{}.cmp(v{}) as i8 + 1) as u8", a.0, b.0));
+    } else if let Some([a, b]) = lexicographic::common_prefix(f, body) {
+        // Check complete words in order. A final overlapping load cannot
+        // mask an earlier difference because its overlap already matched.
+        output.line(format!("let n = v{}.len().min(v{}.len());", a.0, b.0));
+        output.line(format!("let (a, b) = (&v{}[..n], &v{}[..n]);", a.0, b.0));
+        output.line("if n == 0 { return 0; }");
+        // Exactly 16 bytes still fit in two eight-byte loads.
+        for (width, ty, lower) in [
+            (16, "u128", 17),
+            (8, "u64", 8),
+            (4, "u32", 4),
+            (2, "u16", 2),
+        ] {
+            output.begin(&format!("if n >= {lower}"));
+            let difference = |chunk: &str| {
+                format!(
+                    "let diff = {ty}::from_le_bytes(*a.{chunk}_chunk().unwrap()) ^ {ty}::from_le_bytes(*b.{chunk}_chunk().unwrap());"
+                )
+            };
+            output.line(difference("first"));
+            output.line("if diff != 0 { return diff.trailing_zeros() as usize / 8; }");
+            if width == 16 {
+                long_prefix_suffix(output);
+                // At 33..=48 bytes the first and last words leave a gap.
+                // The middle word covers it without a slice comparison.
+                output.begin("if n > 32");
+                output.line("let diff = u128::from_le_bytes(*a[16..].first_chunk().unwrap()) ^ u128::from_le_bytes(*b[16..].first_chunk().unwrap());");
+                output.line("if diff != 0 { return 16 + diff.trailing_zeros() as usize / 8; }");
+                output.end();
+            }
+            output.line(difference("last"));
+            // A zero difference has exactly one word of trailing zeros.
+            // For two native registers, avoid a wide count on equality.
+            if width == 16 {
+                output.line("if diff == 0 { return n; }");
+            }
+            output.line(format!(
+                "return n - {width} + diff.trailing_zeros() as usize / 8;"
+            ));
+            output.end();
+        }
+        output.line("usize::from(a[0] == b[0])");
     } else {
         for (i, local) in f.locals.iter().enumerate().skip(f.params.len()) {
             output.line(format!("let mut v{i}: {};", local_type(&local.ty)?));

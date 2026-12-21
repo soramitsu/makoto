@@ -3,6 +3,7 @@
 //! Both snapshots go through ordinary compilation, including proof replay.
 //! Only the second snapshot's checked source bytes are published.
 mod benchmark;
+mod bit_tree;
 #[cfg(test)]
 mod cases;
 mod data;
@@ -16,10 +17,13 @@ mod minimize;
 mod numeric;
 mod options;
 mod proof;
+mod refine_search;
 mod recursive;
 mod rows;
+mod sequence;
 mod shape;
 mod structured;
+mod synthesis;
 
 pub use options::Options;
 
@@ -48,11 +52,15 @@ fn refuse(ctx: &Ctx, message: impl Into<String>) -> i32 {
 }
 
 pub fn command(ctx: &Ctx, args: &[String]) -> Result<i32, String> {
-    if args.iter().any(|flag| flag == "--check-equivalence") {
-        if args.len() != 1 {
-            return Err("--check-equivalence takes no other learn options".into());
-        }
-        return Ok(proof::replay(ctx).err().unwrap_or(SUCCESS));
+    if let Some(mode @ ("--compare" | "--synthesize" | "--superoptimize")) =
+        args.first().map(String::as_str)
+    {
+        return Ok(proof::compare(ctx, &args[1..], mode)
+            .err()
+            .unwrap_or(SUCCESS));
+    }
+    if let Some(flag @ ("--check-equivalence" | "--check-refinement")) = args.first().map(String::as_str) {
+        return Ok(proof::replay(ctx, &args[1..], flag == "--check-refinement").err().unwrap_or(SUCCESS));
     }
     if args.iter().any(|flag| flag == "--minimize") {
         let options = options::Minimize::parse(args)?;
@@ -119,10 +127,11 @@ fn learn(ctx: &Ctx, options: &Options) -> Result<(), i32> {
     let identity = teacher_digest(p, teacher)
         .ok_or_else(|| refuse(ctx, "cannot identify the teacher's executable closure"))?;
     compiler::check(ctx, &original)?;
-    let fit = Fit::new(p, teacher, target, &options.task).map_err(fail)?;
+    let fit = Fit::new(p, teacher, target, options).map_err(fail)?;
+    let native = options.native.unwrap_or(!matches!(&fit, Fit::Wide(_)));
     let mut choices = vec![];
-    for ranks in fit.choices(options.native) {
-        if let Some(optimization) = fit.optimization(&ranks, options.native) {
+    for ranks in fit.choices(native) {
+        if let Some(optimization) = fit.optimization(&ranks, native) {
             choices.push((ranks.clone(), Some(optimization)));
         }
         choices.push((ranks, None));
@@ -225,7 +234,7 @@ fn learn(ctx: &Ctx, options: &Options) -> Result<(), i32> {
             }
         };
         let mut record = json!({"ranks":choice,"optimization":optimization,"accepted":true});
-        let time = if options.native {
+        let time = if native {
             let timing = fit
                 .measure(candidate.program(), teacher, target)
                 .map_err(|message| {
@@ -253,7 +262,7 @@ fn learn(ctx: &Ctx, options: &Options) -> Result<(), i32> {
             best = time;
             selected = Some((i, choice, snapshot, candidate, validation, certificate));
         }
-        if !options.native {
+        if !native {
             break;
         }
     }
@@ -272,7 +281,7 @@ fn learn(ctx: &Ctx, options: &Options) -> Result<(), i32> {
         "schema": "makoto.learn.v1",
         "item": options.item.to_string(), "as": options.target.to_string(),
         "optimize": objective, "model": model,"attempts":attempts,
-        "selection":if options.native {"native"}else{"static"}, "selected_attempt":winner,
+        "selection":if native {"native"}else{"static"}, "selected_attempt":winner,
         "teacher_model": format!("sha256:{identity}"),
         "input_sources": original.inventory.tree, "output_sources": candidate.inventory.tree,
         "review_digest": review::candidate(&candidate),
@@ -283,7 +292,7 @@ fn learn(ctx: &Ctx, options: &Options) -> Result<(), i32> {
         report["equivalence"] = c.clone();
     }
     let text = serde_json::to_string_pretty(&report).expect("simple fit report") + "\n";
-    publish(&destination, &snapshot, &text)
+    publish(&destination, &snapshot, &text, None)
         .map_err(|e| fail(format!("could not publish {}: {e}", destination.display())))?;
     let r = ctx.reporter;
     if r.format() == Format::Human {
@@ -329,7 +338,7 @@ fn learn(ctx: &Ctx, options: &Options) -> Result<(), i32> {
             "Interpreter steps on validation inputs: {} → {}.\n",
             validation["teacher_steps"], validation["candidate_steps"]
         ));
-        if options.native {
+        if native {
             let timing = &attempts[winner]["native"];
             let speedup = timing["speedup"].as_f64().unwrap_or(0.);
             r.text(format!("Selected candidate {} at {best:.3} ns per call in batches ({speedup:.2}× relative to teacher, {} cases).\n",winner+1,timing["rows"]));
@@ -419,7 +428,12 @@ fn check_output(root: &Path, destination: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn publish(destination: &Path, source: &Snapshot, report: &str) -> io::Result<()> {
+fn publish(
+    destination: &Path,
+    source: &Snapshot,
+    report: &str,
+    extra: Option<(&'static str, &str)>,
+) -> io::Result<()> {
     let parent = destination
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -432,6 +446,9 @@ fn publish(destination: &Path, source: &Snapshot, report: &str) -> io::Result<()
         fs::write(path, source.get(name).expect("snapshot member"))?;
     }
     fs::write(package.join("learn.json"), report)?;
+    if let Some((name, data)) = extra {
+        fs::write(package.join(name), data)?;
+    }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         use rustix::fs::{renameat_with, RenameFlags, CWD};

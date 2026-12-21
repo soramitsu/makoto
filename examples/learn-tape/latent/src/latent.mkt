@@ -1,0 +1,563 @@
+fn horizon(log: &[Reading], lo: usize, hi: usize) -> usize
+    requires lo <= hi && hi <= log.len()
+    ensures forall |j in lo..hi| log[j].tick <= result
+{
+    let mut i = lo;
+    let mut t = 0usize;
+    while i < hi
+        invariant lo <= i && i <= hi
+        invariant forall |j in lo..i| log[j].tick <= t
+        decreases hi - i
+    {
+        let prev = t;
+        if log[i].tick > t {
+            t = log[i].tick;
+        }
+        proof {
+            longer(log@, lo as int, i as int, prev as int, t as int);
+        }
+        i = i + 1;
+    }
+    t
+}
+
+fn restore(x: &[u8], work: &mut [u8])
+    requires x.len() == work.len()
+    ensures work@ == x@
+{
+    let mut i = 0usize;
+    while i < x.len()
+        invariant i <= x.len()
+        invariant forall |j in 0..i| work[j] == x[j]
+        decreases x.len() - i
+    {
+        work[i] = x[i];
+        i = i + 1;
+    }
+}
+
+fn score(
+    m: &[Rule],
+    k: usize,
+    x: &[u8],
+    c: Seed,
+    log: &[Reading],
+    budget: usize,
+    batch: usize,
+    work: &mut [u8],
+    out: &mut [u8],
+) -> Score
+    requires x.len() == work.len() && batch > 0
+    ensures result.ok && result.errors <= budget
+        ==> loss(m, k as int, x, c, log, log.len()) == result.errors
+    ensures result.ok && result.errors > budget ==> loss(m, k as int, x, c, log, log.len()) > budget
+{
+    let invalid = Score { ok: false, errors: 0 };
+    if !tape::verifies(&m, &m, k)
+        || k == 0
+        || c.pos >= work.len()
+        || (c.control != usize::MAX && c.control >= m.len() / k) {
+        return invalid;
+    }
+    let mut j = 0usize;
+    while j < x.len()
+        invariant j <= x.len()
+        decreases x.len() - j
+    {
+        if (x[j] as usize) >= k {
+            return invalid;
+        }
+        j = j + 1;
+    }
+    let mut i = 0usize;
+    let mut errors = 0usize;
+    while i < log.len()
+        invariant i <= log.len() && errors <= i
+        invariant errors == loss(m, k as int, x, c, log, i as int)
+        decreases log.len() - i
+    {
+        let lo = i;
+        let hi = if batch < log.len() - i { i + batch } else { log.len() };
+        let end = horizon(&log, lo, hi);
+        restore(&x, &mut work);
+        let r = tape::run(&m, k, c.control, c.pos, &mut work, end, &mut out);
+        while i < hi
+            invariant lo <= i && i <= hi && errors <= i
+            invariant errors == loss(m, k as int, x, c, log, i as int)
+            decreases hi - i
+        {
+            let e = log[i];
+            if e.tick == 0 || e.tick > out.len() || (e.tick > r.cursor.steps && r.code != 1) {
+                return invalid;
+            }
+            proof {
+                assert log[i].tick <= end;
+            }
+            let delta = penalty(&m, k, &x, c, &log, i, &out, r);
+            errors = errors + delta;
+            i = i + 1;
+            if errors > budget {
+                proof {
+                    monotone(m@, k as int, x@, c, log@, log.len(), i as int);
+                }
+                return Score { ok: true, errors: errors };
+            }
+        }
+    }
+    Score { ok: true, errors: errors }
+}
+fn penalty(
+    m: &[Rule],
+    k: usize,
+    x: &[u8],
+    c: Seed,
+    log: &[Reading],
+    i: usize,
+    out: &[u8],
+    r: Report,
+) -> usize
+    requires i < log.len() && log[i].tick > 0 && log[i].tick <= out.len()
+    requires tape::tracks(
+        tape::history(m, k as int, x, c.control as int, c.pos as int, r.cursor.steps as int),
+        c.control as int,
+        c.pos as int,
+        r.cursor,
+    )
+    requires log[i].tick > r.cursor.steps ==> r.cursor.control == usize::MAX
+    requires forall |j in 0..r.cursor.steps|
+        tape::published(m, k as int, x, c.control as int, c.pos as int, out, j)
+    ensures result <= 1
+    ensures loss(m, k as int, x, c, log, i + 1) == loss(m, k as int, x, c, log, i as int) + result
+{
+    let e = log[i];
+    proof {
+        output_at(m@, k as int, x@, c, out@, r, e.tick as int);
+        add_point(m@, k as int, x@, c, log@, i as int);
+    }
+    if e.tick > r.cursor.steps || out[e.tick - 1] != e.value {
+        proof {
+            assert signal(m, k as int, x, c, e.tick as int) != e.value;
+        }
+        return 1;
+    }
+    proof {
+        assert signal(m, k as int, x, c, e.tick as int) == e.value;
+    }
+    0
+}
+
+fn judge(
+    pool: &[Rule],
+    k: usize,
+    seeds: &[u8],
+    c: Seed,
+    log: &[Reading],
+    cap: usize,
+    batch: usize,
+    work: &mut [u8],
+    out: &mut [u8],
+) -> Score
+    requires batch > 0
+    ensures result.ok && result.errors <= cap
+        ==> cost(pool, k as int, seeds, work.len(), c, log) == result.errors
+    ensures result.ok && result.errors > cap
+        ==> cost(pool, k as int, seeds, work.len(), c, log) > cap
+{
+    if c.rows == 0
+        || c.table > pool.len()
+        || c.rows > pool.len() - c.table
+        || c.offset > seeds.len()
+        || work.len() > seeds.len() - c.offset {
+        return Score { ok: false, errors: 0 };
+    }
+    let stop = c.offset + work.len();
+    dispatch(
+        &pool[c.table..c.table + c.rows],
+        &seeds[c.offset..stop],
+        &pool,
+        k,
+        &seeds,
+        c,
+        &log,
+        cap,
+        batch,
+        &mut work,
+        &mut out,
+    )
+}
+
+pub fn learn(
+    pool: &[Rule],
+    k: usize,
+    seeds: &[u8],
+    bank: &[Seed],
+    log: &[Reading],
+    budget: usize,
+    batch: usize,
+    work: &mut [u8],
+    out: &mut [u8],
+) -> Fit {
+    let invalid = Fit { status: 0, first: 0, other: 0, errors: 0 };
+    if batch == 0 || bank.len() == 0 {
+        return invalid;
+    }
+    let mut j = 0usize;
+    while j < log.len()
+        invariant j <= log.len()
+        decreases log.len() - j
+    {
+        if log[j].tick == 0 || log[j].tick > out.len() {
+            return invalid;
+        }
+        j = j + 1;
+    }
+    let n = bank.len();
+    let mut first = n;
+    let mut other = n;
+    let mut best = budget;
+    let mut i = 0usize;
+    while i < n
+        invariant i <= n && best <= budget
+        invariant first == n || first < i
+        invariant first == n ==> best == budget
+        invariant other == n || (first < other && other < i)
+        invariant first < i ==> cost(pool, k as int, seeds, work.len(), bank[first], log) == best
+        invariant other < i ==> cost(pool, k as int, seeds, work.len(), bank[other], log) == best
+        invariant forall |a in 0..i| cost(pool, k as int, seeds, work.len(), bank[a], log) >= best
+        invariant other == n
+            ==> forall |a in 0..i|
+                a != first ==> cost(pool, k as int, seeds, work.len(), bank[a], log) > best
+        decreases n - i
+    {
+        let a = best;
+        let p = first;
+        let s = judge(&pool, k, &seeds, bank[i], &log, best, batch, &mut work, &mut out);
+        if !s.ok {
+            return invalid;
+        }
+        if s.errors < best || (s.errors == best && first == n) {
+            best = s.errors;
+            first = i;
+            other = n;
+        } else if s.errors == best && other == n {
+            other = i;
+        }
+        proof {
+            extend(
+                pool@,
+                k as int,
+                seeds@,
+                work.len(),
+                bank@,
+                log@,
+                i as int,
+                a as int,
+                best as int,
+            );
+            if other == n {
+                strict(
+                    pool@,
+                    k as int,
+                    seeds@,
+                    work.len(),
+                    bank@,
+                    log@,
+                    i as int,
+                    a as int,
+                    best as int,
+                    p as int,
+                    first as int,
+                );
+            }
+        }
+        i = i + 1;
+    }
+    if first == n {
+        return Fit { status: 1, first: n, other: n, errors: 0 };
+    }
+    Fit { status: if other == n { 2u8 } else { 3u8 }, first: first, other: other, errors: best }
+}
+fn dispatch(
+    m: &[Rule],
+    x: &[u8],
+    pool: &[Rule],
+    k: usize,
+    seeds: &[u8],
+    c: Seed,
+    log: &[Reading],
+    cap: usize,
+    batch: usize,
+    work: &mut [u8],
+    out: &mut [u8],
+) -> Score
+    requires batch > 0 && c.table + c.rows <= pool.len() && c.offset + work.len() <= seeds.len()
+    requires m.len() > 0
+    requires m.len() == c.rows
+        && x.len() == work.len()
+        && c.offset + x.len() <= seeds.len()
+        && c.table + m.len() <= pool.len()
+    requires forall |i in 0..m.len()| m[i] == pool[c.table + i]
+    requires forall |i in 0..x.len()| x[i] == seeds[c.offset + i]
+    ensures result.ok && result.errors <= cap
+        ==> cost(pool, k as int, seeds, work.len(), c, log) == result.errors
+    ensures result.ok && result.errors > cap
+        ==> cost(pool, k as int, seeds, work.len(), c, log) > cap
+{
+    proof {
+        window(pool@, k as int, seeds@, work.len(), c, log@);
+    }
+    proof {
+        rows(pool@, m@, c.table as int);
+        symbols(seeds@, x@, c.offset as int);
+    }
+    proof {
+        identical(
+            pool@.subrange(c.table as int, c.table + m.len()),
+            m@,
+            k as int,
+            x@,
+            c,
+            log@,
+            log.len(),
+        );
+        assert cost(pool, k as int, seeds, work.len(), c, log)
+            == loss(m, k as int, x, c, log, log.len());
+    }
+    score(&m, k, &x, c, &log, cap, batch, &mut work, &mut out)
+}
+
+fn seed(t: usize, w: usize, x: usize, q: usize, p: usize) -> Seed {
+    Seed { table: t, rows: w, offset: x, control: q, pos: p }
+}
+fn seen(t: usize, v: u8) -> Reading {
+    Reading { tick: t, value: v }
+}
+
+// Learn the four actions, then recover the program, control, position
+// and tape of a different run with a missing tick and one bad byte.
+fn recover(batch: usize) -> bool {
+    let a = Rule { next: 1, write: 1, direction: 2, emit: 40 };
+    let b = Rule { next: 0, write: 0, direction: 0, emit: 41 };
+    let c = Rule { next: 0, write: 0, direction: 1, emit: 42 };
+    let d = Rule { next: 0, write: 0, direction: 1, emit: 43 };
+    let samples = [
+        tape::Sample { state: 1, read: 0, rule: c },
+        tape::Sample { state: 0, read: 0, rule: a },
+        tape::Sample { state: 1, read: 1, rule: d },
+        tape::Sample { state: 0, read: 1, rule: b },
+    ];
+    let mut model = [a; 4];
+    let mut w = [0usize; 4];
+    let trained = tape::learn(&samples, 2, &mut model, &mut w);
+    if !trained {
+        return false;
+    }
+    let bad = Rule { next: 0, write: 0, direction: 0, emit: 88 };
+    let pool = [a, bad, c, d, model[0], model[1], model[2], model[3]];
+    let seeds = [0u8, 0, 1, 1, 0, 1, 0, 0];
+    let bank = [
+        seed(0, 4, 0, 0, 1),
+        seed(4, 4, 0, 0, 0),
+        seed(4, 4, 4, 0, 1),
+        seed(4, 4, 0, 0, 1),
+        seed(4, 4, 0, 1, 1),
+        seed(4, 4, 0, 0, 2),
+    ];
+    let log = [seen(6, 41), seen(2, 43), seen(1, 40), seen(4, 40), seen(2, 43), seen(3, 99)];
+    let mut work = [9u8; 4];
+    let mut out = [255u8; 8];
+    let r = learn(&pool, 2, &seeds, &bank, &log, 3, batch, &mut work, &mut out);
+    if r.status != 2 || r.first != 3 || r.errors != 1 {
+        return false;
+    }
+    let chosen = bank[r.first];
+    let off = chosen.offset;
+    if off > 4 || chosen.table > 4 || chosen.rows != 4 {
+        return false;
+    }
+    let mut initial = [seeds[off], seeds[off + 1], seeds[off + 2], seeds[off + 3]];
+    let teacher = [a, b, c, d];
+    let held = tape::certified(
+        &teacher,
+        &pool[chosen.table..chosen.table + 4],
+        2,
+        chosen.control,
+        chosen.pos,
+        &mut initial,
+        8,
+        &mut out,
+    );
+    held.code == 0 && out[2] == 41 && out[4] == 42 && out[7] == 42
+}
+example recover(1) admits true;
+example recover(2) admits true;
+example recover(usize::MAX) admits true;
+
+// The first and last candidates emit the same first byte. The second
+// action distinguishes their tapes, so a tie can become a unique fit.
+fn tied(batch: usize) -> bool {
+    let a = Rule { next: 0, write: 1, direction: 2, emit: 10 };
+    let b = Rule { next: 0, write: 0, direction: 2, emit: 11 };
+    let m = [a, b];
+    let bank = [seed(0, 2, 0, 0, 0), seed(0, 2, 1, 0, 0), seed(0, 2, 3, 0, 0)];
+    let seeds = [0u8, 1, 0, 0, 0, 0];
+    let mut work = [0u8; 3];
+    let mut out = [111u8; 2];
+    let one = [seen(1, 10)];
+    let conflict = [seen(1, 10), seen(1, 11)];
+    let both = [seen(1, 10), seen(2, 10)];
+    let u = learn(&m, 2, &seeds, &bank, &one, 0, batch, &mut work, &mut out);
+    let v = learn(&m, 2, &seeds, &bank, &conflict, 1, batch, &mut work, &mut out);
+    let w = learn(&m, 2, &seeds, &bank, &conflict, 0, batch, &mut work, &mut out);
+    let z = learn(&m, 2, &seeds, &bank, &both, usize::MAX, batch, &mut work, &mut out);
+    let p = learn(&m, 2, &seeds, &bank, &both[0..0], 0, batch, &mut work, &mut out);
+    u.status == 3
+        && u.first == 0
+        && u.other == 2
+        && u.errors == 0
+        && v.status == 3
+        && v.first == 0
+        && v.other == 1
+        && v.errors == 1
+        && w.status == 1
+        && z.status == 2
+        && z.first == 2
+        && z.errors == 0
+        && p.status == 3
+        && p.errors == 0
+}
+example tied(1) admits true;
+example tied(32) admits true;
+
+fn stopped(batch: usize) -> bool {
+    let a = Rule { next: usize::MAX, write: 0, direction: 0, emit: 55 };
+    let b = Rule { next: 0, write: 0, direction: 0, emit: 55 };
+    let m = [a, b];
+    let seeds = [0u8];
+    let bank = [seed(0, 1, 0, 0, 0), seed(0, 1, 0, usize::MAX, 0), seed(1, 1, 0, 0, 0)];
+    let log = [seen(1, 55), seen(4, 55)];
+    let mut work = [0u8];
+    let mut out = [55u8; 4];
+    let p = learn(&m, 1, &seeds, &bank, &log, 2, batch, &mut work, &mut out);
+    let q = learn(&m, 1, &seeds, &bank[0..2], &log, 2, batch, &mut work, &mut out);
+    let r = learn(&m, 1, &seeds, &bank[0..2], &log, 0, batch, &mut work, &mut out);
+    p.status == 2
+        && p.first == 2
+        && p.errors == 0
+        && q.status == 2
+        && q.first == 0
+        && q.errors == 1
+        && r.status == 1
+}
+example stopped(1) admits true;
+example stopped(2) admits true;
+
+// A bad or blocked rival can hide an even better explanation.
+// Returning the earlier candidate as a winner would be unsound.
+fn inconclusive(seed_byte: u8, c: Seed, dir: u8, tick: usize, batch: usize) -> bool {
+    let a = Rule { next: 0, write: 0, direction: 0, emit: 0 };
+    let b = Rule { next: 0, write: 0, direction: dir, emit: 0 };
+    let m = [a, b];
+    let seeds = [0u8, seed_byte];
+    let bank = [seed(0, 1, 0, 0, 0), c];
+    let log = [seen(tick, 0)];
+    let mut work = [0u8];
+    let mut out = [0u8];
+    let r = learn(&m, 1, &seeds, &bank, &log, 0, batch, &mut work, &mut out);
+    r.status == 0
+}
+example inconclusive(
+    0,
+    Seed { table: 1, rows: 1, offset: 1, control: 0, pos: 0 },
+    0,
+    0,
+    1,
+) admits true;
+example inconclusive(
+    0,
+    Seed { table: 1, rows: 1, offset: 1, control: 0, pos: 0 },
+    0,
+    2,
+    1,
+) admits true;
+example inconclusive(
+    0,
+    Seed { table: 1, rows: 1, offset: 1, control: 0, pos: 0 },
+    0,
+    1,
+    0,
+) admits true;
+example inconclusive(
+    0,
+    Seed { table: 1, rows: 1, offset: 1, control: 0, pos: 0 },
+    1,
+    1,
+    1,
+) admits true;
+example inconclusive(
+    0,
+    Seed { table: 1, rows: 1, offset: 1, control: 0, pos: 0 },
+    2,
+    1,
+    1,
+) admits true;
+example inconclusive(
+    0,
+    Seed { table: 1, rows: 1, offset: 1, control: 0, pos: 0 },
+    3,
+    1,
+    1,
+) admits true;
+example inconclusive(
+    9,
+    Seed { table: 1, rows: 1, offset: 1, control: 0, pos: 0 },
+    0,
+    1,
+    1,
+) admits true;
+example inconclusive(
+    0,
+    Seed { table: 1, rows: 1, offset: 1, control: 1, pos: 0 },
+    0,
+    1,
+    1,
+) admits true;
+example inconclusive(
+    0,
+    Seed { table: 1, rows: 1, offset: 1, control: 0, pos: 1 },
+    0,
+    1,
+    1,
+) admits true;
+example inconclusive(
+    0,
+    Seed { table: 1, rows: 1, offset: 2, control: 0, pos: 0 },
+    0,
+    1,
+    1,
+) admits true;
+example inconclusive(
+    0,
+    Seed { table: 1, rows: 2, offset: 1, control: 0, pos: 0 },
+    0,
+    1,
+    1,
+) admits true;
+
+// An already eliminated candidate can hit the workspace boundary in
+// later steps of a batch. Only committed readings count against it.
+fn early(batch: usize) -> bool {
+    let a = Rule { next: 0, write: 0, direction: 2, emit: 1 };
+    let b = Rule { next: 0, write: 0, direction: 0, emit: 2 };
+    let m = [a, b];
+    let bank = [seed(0, 1, 0, 0, 0), seed(1, 1, 0, 0, 0)];
+    let seeds = [0u8; 2];
+    let log = [seen(1, 2), seen(2, 2)];
+    let mut work = [0u8; 2];
+    let mut out = [2u8; 2];
+    let r = learn(&m, 1, &seeds, &bank, &log, 0, batch, &mut work, &mut out);
+    let s = learn(&m, 1, &seeds, &bank, &log, 1, batch, &mut work, &mut out);
+    r.status == 2 && r.first == 1 && s.status == 0
+}
+example early(1) admits true;
+example early(2) admits true;

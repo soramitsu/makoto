@@ -1,0 +1,124 @@
+use frames::Op;
+
+// Exercise single-function call summaries and fully linked graphs.
+// A short caller budget or a broken callee release is near the end
+// so rejection and acceptance examine nearly the same number of rows.
+fn run(n: usize, calls: usize, closed: bool) -> bool
+    uses time, io
+    requires 8 <= n && n <= 1024
+{
+    let mut rows = [Op { kind: 0, arg: 0, depth: 96 }; 1024];
+    rows[0] = Op { kind: 4, arg: 96, depth: 0 };
+    rows[n-4] = Op { kind: 3, arg: 32, depth: 96 };
+    rows[n-3] = Op { kind: 2, arg: 1, depth: 96 };
+    rows[n-2] = Op { kind: 5, arg: 96, depth: 96 };
+    rows[n-1] = Op { kind: 6, arg: 0, depth: 0 };
+    let mut budget = [128usize; 1024];
+    if closed {
+        rows[n-7] = Op { kind: 3, arg: n-3, depth: 96 };
+        rows[n-6] = Op { kind: 2, arg: 1, depth: 96 };
+        rows[n-5] = Op { kind: 5, arg: 96, depth: 96 };
+        rows[n-4] = Op { kind: 6, arg: 0, depth: 0 };
+        rows[n-3] = Op { kind: 4, arg: 32, depth: 0 };
+        budget[n-3] = 32;
+        budget[n-2] = 32;
+        budget[n-1] = 32;
+    }
+    let mut trial = 0usize;
+    while trial < 16
+        invariant trial <= 16 && n >= 8 && n <= 1024
+        decreases 16 - trial
+    {
+        let mut j = 0usize;
+        let mut sum = 0u64;
+        let start = os_steady_ms();
+        while j < calls
+            invariant j <= calls && n >= 8 && n <= 1024
+            decreases calls - j
+        {
+            let accept = j % 2 == trial % 2;
+            let bytes = if accept { 128usize } else { 127usize };
+            let got = if closed {
+                rows[n-2] = Op { kind: 5, arg: if accept { 32usize } else { 16usize }, depth: 32 };
+                flow::certify(&rows[0..n], &budget[0..n])
+            } else {
+                frames::certify(&rows[0..n], 96, bytes)
+            };
+            if got != accept { return false; }
+            sum = sum *% 31u64 +% (if got { 1u64 } else { 0u64 });
+            j = j + 1;
+        }
+        let stop = os_steady_ms();
+        if start < 0 || stop <= start { return false; }
+        if closed { print_str("closed "); } else { print_str("summary "); }
+        print_uint(n as u64);
+        print_str(" ");
+        print_uint(calls as u64);
+        print_str(" ");
+        print_uint(trial as u64);
+        print_str(" ");
+        print_int(stop - start);
+        print_str(" ");
+        print_uint(sum);
+        println();
+        trial = trial + 1;
+    }
+    true
+}
+
+// Time listing conversion, checking the free-list frame layout and
+// replaying all local edges, including an invalid access in every pair.
+fn measure_pool(good: &[u8], bad: &[u8]) -> bool
+    uses io, time
+{
+    let mut trial = 0usize;
+    while trial < 16
+        invariant trial <= 16
+        decreases 16 - trial
+    {
+        let mut i = 0usize;
+        let mut sum = 0u64;
+        let before = os_steady_ms();
+        while i < 4096
+            invariant i <= 4096
+            decreases 4096-i
+        {
+            let accept = trial % 2 == i % 2;
+            let out = if accept {
+                listing::pooled(&good,b"_pool")
+            } else {
+                listing::pooled(&bad,b"_pool")
+            };
+            if accept {
+                if out[0] != 1 || out[1] != 19 || out[2] != 112 { return false; }
+            } else if out[0] != 0 { return false; }
+            sum = sum *% 31u64 +% (out[2] as u64);
+            i = i+1;
+        }
+        let after = os_steady_ms();
+        if before < 0 || after <= before { return false; }
+        print_str("pool 19 4096 ");
+        print_uint(trial as u64);
+        print_str(" ");
+        print_int(after-before);
+        print_str(" ");
+        print_uint(sum);
+        println();
+        trial = trial+1;
+    }
+    true
+}
+
+fn main() -> u8
+    uses time, io
+{
+    print_str("method instructions calls sample elapsed_ms checksum");
+    println();
+    if !run(64, 131072, false) { return 1; }
+    if !run(1024, 8192, false) { return 2; }
+    if !run(64, 131072, true) { return 3; }
+    if !run(1024, 8192, true) { return 4; }
+    if !measure_pool(b"_pool:\n0000000000000010\tsub\tsp, sp, #0x70\n0000000000000014\tstp\tx28, x27, [sp, #0x10]\n0000000000000018\tstp\tx26, x25, [sp, #0x20]\n000000000000001c\tstp\tx24, x23, [sp, #0x30]\n0000000000000020\tstp\tx22, x21, [sp, #0x40]\n0000000000000024\tstp\tx20, x19, [sp, #0x50]\n0000000000000028\tstp\tx29, x30, [sp, #0x60]\n000000000000002c\tadd\tx21, sp, #0x8\n0000000000000030\tstr\tx8, [x21]\n0000000000000034\tldr\tx8, [sp, #0x8]\n0000000000000038\tcbnz\tx8, 0x30\n000000000000003c\tldp\tx29, x30, [sp, #0x60]\n0000000000000040\tldp\tx20, x19, [sp, #0x50]\n0000000000000044\tldp\tx22, x21, [sp, #0x40]\n0000000000000048\tldp\tx24, x23, [sp, #0x30]\n000000000000004c\tldp\tx26, x25, [sp, #0x20]\n0000000000000050\tldp\tx28, x27, [sp, #0x10]\n0000000000000054\tadd\tsp, sp, #0x70\n0000000000000058\tret\n",
+                     b"_pool:\n0000000000000010\tsub\tsp, sp, #0x70\n0000000000000014\tstp\tx28, x27, [sp, #0x10]\n0000000000000018\tstp\tx26, x25, [sp, #0x20]\n000000000000001c\tstp\tx24, x23, [sp, #0x30]\n0000000000000020\tstp\tx22, x21, [sp, #0x40]\n0000000000000024\tstp\tx20, x19, [sp, #0x50]\n0000000000000028\tstp\tx29, x30, [sp, #0x60]\n000000000000002c\tadd\tx21, sp, #0x8\n0000000000000030\tstr\tx8, [x21, #0x10]\n0000000000000034\tldr\tx8, [sp, #0x8]\n0000000000000038\tcbnz\tx8, 0x30\n000000000000003c\tldp\tx29, x30, [sp, #0x60]\n0000000000000040\tldp\tx20, x19, [sp, #0x50]\n0000000000000044\tldp\tx22, x21, [sp, #0x40]\n0000000000000048\tldp\tx24, x23, [sp, #0x30]\n000000000000004c\tldp\tx26, x25, [sp, #0x20]\n0000000000000050\tldp\tx28, x27, [sp, #0x10]\n0000000000000054\tadd\tsp, sp, #0x70\n0000000000000058\tret\n") { return 5; }
+    0
+}

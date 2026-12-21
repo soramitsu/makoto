@@ -1,0 +1,559 @@
+--- a/minimize/block.rs
++++ b/minimize/block.rs
+@@ -144,8 +144,6 @@
+         self.pass = 0;
+     }
+ 
+-    // Keep the less frequent paths outside the per-probe frame.
+-    #[inline(never)]
+     fn review(&mut self, model: &Surrogate, best: usize, rng: u64) {
+         // Try one mixed group. If it failed to improve the anchor, resume
+         // the local search without spending another sweep on this model.
+@@ -202,7 +200,6 @@
+         self.failed_descent = false;
+     }
+ 
+-    #[inline(never)]
+     fn begin(&mut self, best: usize, count: usize, rng: &mut u64, dimension: usize) {
+         let mut first = self.group.end;
+         if first == self.axes.len() {
+@@ -259,7 +256,6 @@
+         best
+     }
+ 
+-    #[inline(never)]
+     fn ray_trial(
+         &mut self,
+         model: &Surrogate,
+@@ -286,7 +282,7 @@
+         let step = ((trial + 1) as u64).reverse_bits() as f64 / u64::MAX as f64 * 0.25;
+         for (&j, &g) in axes.iter().zip(&self.ray) {
+             let max = model.spans[j];
+-            x[j] = shifted(x[j], max, -step * g * magnitude(max));
++            x[j] = shifted(x[j], max, -step * g * max as f64);
+         }
+         if trial + 1 == RAY_TRIALS {
+             self.switch(Strategy::Local);
+@@ -307,7 +303,6 @@
+             count,
+             Projection::WINDOW
+                 | Projection::RECHECK
+-                | Projection::THIRD_WINDOW
+                 | Projection::EARLY_CHECK
+                 | Projection::RECOVERY
+         ) && self.projection.is_none()
+@@ -406,14 +401,12 @@
+                 };
+                 (step >> level).max(1)
+             };
+-            // Evaluate both bounds before selecting a sign. The step
+-            // fits in the chosen direction. Its signed residue updates
+-            // the weighted key with one product, even for full spans.
+-            let positive = ((word(rng) & 1 == 0) & (max - x[j] >= step)) | (x[j] < step);
+-            let delta = if positive { step } else { step.wrapping_neg() };
+-            x[j] = x[j].wrapping_add(delta);
+-            let key = seen.keys[anchor].wrapping_add(Visited::term(j, delta));
+-            return Some((x, key));
++            if (word(rng) & 1 == 0 && max - x[j] >= step) || x[j] < step {
++                x[j] += step;
++            } else {
++                x[j] -= step;
++            }
++            return Some(changed_axis(seen, anchor, origin, x, j));
+         } else if probes.len() == axes.len() {
+             // Normalize both gradient and displacement by the axis spans.
+             // Keep deltas exact until after subtraction, even near u128::MAX.
+@@ -424,7 +417,7 @@
+                 self.plateau |= p.value == origin.value;
+                 let change = delta(p.value, origin.value);
+                 self.probe_peak = self.probe_peak.max(change.abs());
+-                *g = change * magnitude(model.spans[j]) / delta(p.input[j], x[j]);
++                *g = change * model.spans[j] as f64 / delta(p.input[j], x[j]);
+                 norm = norm.max(g.abs());
+             }
+             if start == 3 {
+@@ -435,7 +428,7 @@
+                     .map(|p| p.value.abs_diff(origin.value))
+                     .max()?;
+                 let response = self.probe_peak * self.axes.len() as f64;
+-                self.allow_wide = response <= 0.5 * magnitude(corner);
++                self.allow_wide = response <= 0.5 * corner as f64;
+                 self.alternative = alternative(
+                     self.axes.len(),
+                     &model.observations,
+@@ -458,8 +451,8 @@
+             self.slope = 0.;
+             for (&j, g) in axes.iter().zip(gradient) {
+                 let max = model.spans[j];
+-                x[j] = shifted(x[j], max, -radius * (g / norm) * magnitude(max));
+-                self.slope += g * delta(x[j], origin.input[j]) / magnitude(max);
++                x[j] = shifted(x[j], max, -radius * (g / norm) * max as f64);
++                self.slope += g * delta(x[j], origin.input[j]) / max as f64;
+             }
+         } else {
+             self.start = None;
+@@ -520,7 +513,7 @@
+     if anchor == 0 && least >= peak / 2. && least < peak {
+         return Strategy::Ray;
+     }
+-    let ratio = peak * d as f64 / magnitude(corner).max(1.);
++    let ratio = peak * d as f64 / (corner as f64).max(1.);
+     if ratio > 16. {
+         return Strategy::Coordinate;
+     }
+@@ -529,12 +522,10 @@
+         let spread = log[1].value.abs_diff(log[2].value);
+         let average = probes
+             .iter()
+-            .map(|p| magnitude(p.value.abs_diff(origin)))
++            .map(|p| p.value.abs_diff(origin) as f64)
+             .sum::<f64>()
+             / BLOCK as f64;
+-        if magnitude(spread) * 16. <= magnitude(corner)
+-            && average * d as f64 >= 0.375 * magnitude(corner)
+-        {
++        if (spread as f64) * 16. <= corner as f64 && average * d as f64 >= 0.375 * corner as f64 {
+             return Strategy::CornerSweep;
+         }
+     }
+@@ -579,13 +570,12 @@
+         let level = (count / period).min(10);
+         let t = (count - level * period).min(period) as f64 / period as f64;
+         let scale = (1. - 0.5 * t) / (2u32 << level) as f64;
+-        ((scale * magnitude(max)) as u128).min(max / 2).max(1)
++        ((scale * max as f64) as u128).min(max / 2).max(1)
+     } else {
+         (max >> (1 + (count / period).min(10))).max(1)
+     }
+ }
+ 
+-#[inline(always)]
+ fn changed_axis(
+     seen: &Visited,
+     anchor: usize,
+@@ -602,7 +592,6 @@
+ // The nonconstant columns of a Walsh-Hadamard matrix are balanced and
+ // mutually orthogonal. Each column represents one axis, each row one
+ // evaluation. Exclude the all-ones column so a constant cost cancels.
+-#[inline(never)]
+ fn orthogonal(
+     x: &mut [u128],
+     axes: &[usize],
+@@ -620,7 +609,7 @@
+     if probes.len() < rows {
+         for (column, &j) in (1..).zip(axes) {
+             let positive = (probes.len() & column).count_ones().is_multiple_of(2);
+-            let step = scale * magnitude(spans[j]);
++            let step = scale * spans[j] as f64;
+             x[j] = shifted(x[j], spans[j], if positive { step } else { -step });
+         }
+         return Some(());
+@@ -639,7 +628,7 @@
+         } else {
+             -(v / rms) * (scale * 0.5)
+         };
+-        x[j] = shifted(x[j], spans[j], step * magnitude(spans[j]));
++        x[j] = shifted(x[j], spans[j], step * spans[j] as f64);
+     }
+     Some(())
+ }
+@@ -723,10 +712,8 @@
+         stride: 0.12,
+         period: Self::PROBES,
+     };
+-    const EXTENDED: usize = Self::WINDOW + BLOCK;
+     const RECHECK: usize = Self::WINDOW * 2;
+     const EARLY_CHECK: usize = Self::WINDOW + Self::WINDOW / 2;
+-    const THIRD_WINDOW: usize = 3 * Self::WINDOW;
+     const RECOVERY: usize = 4 * Self::WINDOW;
+     const DELAYED: usize = 4 * MAX_PERIOD;
+     const PROBES: usize = 16;
+@@ -737,17 +724,6 @@
+     const PREVIEW_BATCH: usize = 3;
+     const PREVIEW_ROWS: usize = Self::WINDOW - Self::PREVIEW_BATCH * (Self::PROBES + 1);
+ 
+-    fn records(mut best: u128, window: &[Observation]) -> usize {
+-        let mut wins = 0;
+-        for p in window {
+-            if p.value < best {
+-                best = p.value;
+-                wins += 1;
+-            }
+-        }
+-        wins
+-    }
+-
+     // A few strong records mixed with large setbacks can justify a joint
+     // search even before the wider 256-call review. Require progress and
+     // setbacks in both windows so that an isolated jump cannot suffice.
+@@ -785,7 +761,7 @@
+             .map(|p| p.value.abs_diff(initial))
+             .max()?;
+         let joint = log[3 + BLOCK].value.min(log[4 + BLOCK].value);
+-        if magnitude(peak) * dimension as f64 <= 8. * magnitude(spread) {
++        if peak as f64 * dimension as f64 <= 8. * spread as f64 {
+             return None;
+         }
+         let window = &log[3 + BLOCK + 2..];
+@@ -796,25 +772,6 @@
+             && dimension <= Self::DELAYED
+             && !strong_fit
+             && Self::sparse_progress(log, initial, peak);
+-        // A weak joint fit followed by a useful but incomplete sweep
+-        // can stall before the 256-call review. Look for a slowdown
+-        // across the third window, while the full range still exceeds 4P.
+-        let slowing = log.len() == Self::THIRD_WINDOW;
+-        if slowing {
+-            if dimension > Self::DELAYED || gain == 0 || gain > peak {
+-                return None;
+-            }
+-            let best = log[..Self::RECHECK].iter().map(|p| p.value).min()?;
+-            let early = initial - best;
+-            // Keep a sweep that already gained the whole corner spread.
+-            if early <= peak.saturating_mul(2)
+-                || early >= spread
+-                || Self::records(best, &log[Self::RECHECK..]) * 25 >= Self::WINDOW
+-            {
+-                return None;
+-            }
+-        }
+-        let mut extend_fit = false;
+         let mut follow_winner = if sparse {
+             true
+         } else if matches!(log.len(), Self::RECHECK | Self::EARLY_CHECK) {
+@@ -851,21 +808,6 @@
+                 && recent.iter().any(|p| p.value >= initial)
+             {
+                 false
+-            } else if wide
+-                && gain <= spread / 2
+-                && window
+-                    .iter()
+-                    .any(|p| p.value.saturating_sub(initial) > peak)
+-                && window
+-                    .iter()
+-                    .any(|p| initial.saturating_sub(p.value) > spread / 2)
+-            {
+-                // Only later trials gained half the corner spread,
+-                // with a setback beyond the original probes. Keep
+-                // smooth downhill runs on the existing path. Wait a block
+-                // before moving halfway toward the measured winner.
+-                extend_fit = true;
+-                false
+             } else if gain > spread / 2 && window.iter().any(|p| p.value < joint) {
+                 true
+             } else {
+@@ -904,18 +846,21 @@
+             }
+             follow_winner = true;
+         }
+-        let start = if extend_fit {
+-            Self::EXTENDED
+-        } else if follow_winner {
++        let start = if follow_winner {
+             log.len()
+-        } else if slowing {
+-            Self::THIRD_WINDOW
+         } else if log.len() == Self::RECOVERY {
+             // The first window may have been too short to reveal the
+             // variation. Require sustained progress as well, so isolated
+             // outliers in a longer window cannot trigger a switch.
+-            let best = log[..3 + BLOCK + 2].iter().map(|p| p.value).min()?;
+-            if Self::records(best, window) * 25 < window.len() {
++            let mut best = log[..3 + BLOCK + 2].iter().map(|p| p.value).min()?;
++            let mut wins = 0;
++            for p in window {
++                if p.value < best {
++                    best = p.value;
++                    wins += 1;
++                }
++            }
++            if wins * 25 < window.len() {
+                 return None;
+             }
+             Self::RECOVERY
+@@ -947,7 +892,7 @@
+             // the midpoint. Earlier switches have sampled fewer axes.
+             center: if follow_winner {
+                 Center::Measured(log.iter().enumerate().min_by_key(|(_, p)| p.value)?.0)
+-            } else if slowing || (log.len() == Self::RECOVERY && dimension <= Self::DELAYED) {
++            } else if log.len() == Self::RECOVERY && dimension <= Self::DELAYED {
+                 let incumbent = log.iter().min_by_key(|p| p.value)?;
+                 Self::between(incumbent, &log[0])
+             } else {
+@@ -963,7 +908,7 @@
+                     stride: 0.12,
+                     period: Self::PROBES,
+                 }
+-            } else if isolated || extend_fit || slowing {
++            } else if isolated {
+                 Self::REGROUP
+             } else if follow_winner {
+                 let (radius, stride) = if wide { (0.05, 0.14) } else { (0.015, 0.09) };
+@@ -1007,7 +952,7 @@
+         if self.batch == 0 {
+             self.uniform_word = first <= u64::MAX as u128 && spans.iter().all(|&s| s == first);
+         }
+-        let common_step = (magnitude(first) * radius).round() as u128;
++        let common_step = (first as f64 * radius).round() as u128;
+         let columns = self.columns.as_mut_slice();
+         let width = Self::PROBES - 1;
+         if recovery {
+@@ -1116,7 +1061,7 @@
+                 let step = if span == first {
+                     common_step
+                 } else {
+-                    (magnitude(span) * radius).round() as u128
++                    (span as f64 * radius).round() as u128
+                 };
+                 *choices = [x.saturating_add(step).min(span), x.saturating_sub(step)];
+                 // All axes sharing a column choose together. Fold the random
+@@ -1248,44 +1193,6 @@
+         })
+     }
+ 
+-    // When the fourth batch preview holds the record, the full fit
+-    // can still improve on a probe that both preceding centers lost to.
+-    // Keep the preview if the third batch's probes all went backwards.
+-    fn regroup_winning_preview(&mut self, log: &[Observation], best: usize) -> Option<Directions> {
+-        let n = Self::PROBES;
+-        // Flat partial contrasts can skip the preview. Check that the
+-        // next probe really followed the extra measurement at call 128.
+-        if self.blend_after.is_some()
+-            || best + 1 != Self::RECHECK
+-            || self.probes[Self::PREVIEW_ROWS] != Self::RECHECK
+-        {
+-            return None;
+-        }
+-        let low = |rows: &[Observation]| rows.iter().map(|p| p.value).min().unwrap();
+-        let prior = low(&log[..self.start]);
+-        let first = low(&log[self.start..self.start + n]);
+-        if first >= log[0].value || first <= prior {
+-            return None;
+-        }
+-        // The first center was provisional. The second and third
+-        // centers were measured after their respective full batches.
+-        let second = self.start + 2 * n;
+-        let third = second + n + 1;
+-        let b = low(&log[second - n..second]);
+-        let u = log[second].value;
+-        let v = log[third].value;
+-        let last = log.last()?.value;
+-        if last < b && b < v && v < u && u < prior && u < low(&log[third - n..third]) {
+-            self.center = Center::Measured(best);
+-            return Some(Directions::Balanced {
+-                radius: 0.04,
+-                stride: 0.12,
+-                period: Self::PROBES,
+-            });
+-        }
+-        None
+-    }
+-
+     // Revisit a sparse start after four batches, once any preview
+     // has been spent. The second probe winner must have deteriorated
+     // and the third fit must have lost to its own probes.
+@@ -1456,28 +1363,17 @@
+             .unwrap();
+         let strong = peak.saturating_mul(2);
+         let middle = gains[2] + gains[3];
+-        let recent = gains[4] + gains[5];
+         let few = Self::WINDOW / Self::PROBES;
+         let renewed = wins[1] < few && gains[4] / 2 >= peak;
+         let fading = gains[3] < gains[2] && wins[4] >= 2 && wins[5] < wins[4];
+-        let slowed = middle > strong && recent < middle;
++        let slowed = middle > strong && gains[4] + gains[5] < middle;
+         let sustained = slowed && wins[2] >= few;
+         let stalled = slowed && wins[3] >= few && wins[5] == 0;
+         let isolated = wins[4] == 1 && wins[5] == 1;
+         // After a flat window, look for two bursts of records with
+         // a quieter window between them. One late win is insufficient.
+         let rebound = wins[2] == 0 && wins[3] >= few && wins[4] < few && wins[5] >= few;
+-        // Two adjacent windows can expose a stall hidden by the total gain.
+-        // After two strong windows, a complete stop takes priority.
+-        let stopped = gains[3] > peak && gains[4] > peak && wins[5] == 0;
+-        const LOCAL: Directions = Directions::Balanced {
+-            radius: 0.035,
+-            stride: 0.12,
+-            period: Projection::WINDOW / 2,
+-        };
+-        self.directions = if stopped {
+-            LOCAL
+-        } else if sustained {
++        self.directions = if sustained {
+             // Sustained mid-sweep progress followed by smaller gains.
+             Directions::Balanced {
+                 radius: 0.045,
+@@ -1503,12 +1399,16 @@
+             Self::DELAYED_REGROUP
+         } else if stalled || rebound {
+             // Keep more of a late improvement with a smaller radius.
+-            LOCAL
++            Directions::Balanced {
++                radius: 0.035,
++                stride: 0.12,
++                period: Self::WINDOW / 2,
++            }
+         } else if wins[1] >= few
+             && wins[3] >= few
+             && gains[3] > peak
+             && middle <= strong
+-            && recent <= strong
++            && gains[4] + gains[5] <= strong
+         {
+             // Most of a modest middle gain came in the fourth window,
+             // with no strong recovery since. Keep three quarters of the
+@@ -1525,36 +1425,14 @@
+                     0.14
+                 },
+                 period: Self::WINDOW,
+-            }
+-        } else if slowed
+-            && wins[3] >= few
+-            && gains[3] > strong
+-            && recent > peak / 2
+-            && gains[5] < peak
+-        {
+-            // A strong fourth window slowed to less than one probe response
+-            // in the final window. Take a longer step after an isolated win.
+-            if wins[5] == 1 {
+-                Directions::Balanced {
+-                    radius: 0.04,
+-                    stride: 0.14,
+-                    period: Self::WINDOW,
+-                }
+-            } else {
+-                LOCAL
+             }
+-        } else if wins[2] >= 2 && wins[5] >= 2 && middle < strong && recent < peak {
+-            // Repeated records with little overall progress.
+-            LOCAL
+         } else {
+             return;
+         };
+         self.center = Self::between(&log[0], &log[best]);
+         // Even after sustained progress, favor the winner when the
+         // last two gains are isolated and the second one is larger.
+-        let retain_more = if stopped {
+-            true
+-        } else if sustained {
++        let retain_more = if sustained {
+             isolated && gains[5] > gains[4]
+         } else {
+             !fading
+@@ -1800,9 +1678,6 @@
+     ) -> Option<(Vec<u128>, u128)> {
+         let log = &model.observations;
+         let wide = axes.len() > 2 * Self::RECOVERY;
+-        if self.start == Self::EXTENDED && log.len() == self.start {
+-            self.center = Self::between(&log[0], &log[best]);
+-        }
+         if self.start == Self::DELAYED && wide && log.len() == self.start {
+             self.start_delayed(log, best);
+         }
+@@ -1846,9 +1721,7 @@
+             if matches!(self.directions, Directions::Random) {
+                 let switch = match self.batch {
+                     2 if self.blend_after.is_none() => self.regroup_pair(log, best),
+-                    n if n == Self::PREVIEW_BATCH + 1 => self
+-                        .regroup_sparse(log, best)
+-                        .or_else(|| self.regroup_winning_preview(log, best)),
++                    n if n == Self::PREVIEW_BATCH + 1 => self.regroup_sparse(log, best),
+                     _ => None,
+                 };
+                 if let Some(directions) = switch {
+@@ -1891,12 +1764,12 @@
+             }
+         }
+         loop {
+-            // Only the endpoints of a batch need the current scales.
++            let (radius, stride) = self.scales(axes.len());
+             if self.rows == 0 {
+-                self.prepare(axes, model, rng, self.scales(axes.len()).0);
++                self.prepare(axes, model, rng, radius);
+             }
+             if self.rows == Self::PROBES {
+-                let step = self.step(axes, model, self.scales(axes.len()).1)?;
++                let step = self.step(axes, model, stride)?;
+                 self.batch += 1;
+                 self.rows = 0;
+                 // When a probe improves the midpoint but the incumbent
+@@ -1927,7 +1800,7 @@
+             if self.preview && self.batch == Self::PREVIEW_BATCH && self.rows == Self::PREVIEW_ROWS
+             {
+                 self.preview = false;
+-                if let Some(x) = self.step(axes, model, self.scales(axes.len()).1) {
++                if let Some(x) = self.step(axes, model, stride) {
+                     return Some(Visited::point(x));
+                 }
+             }
+@@ -2011,7 +1884,7 @@
+         // Equal spans and columns imply identical step magnitudes.
+         // Cache one magnitude per column for the first active span.
+         let first = model.spans[axes[0]];
+-        let scale = magnitude(first) * stride;
++        let scale = first as f64 * stride;
+         let steps = values.map(|v| (scale * v / norm).abs().round());
+ 
+         // Test every rounded magnitude before casting. i64::MAX as f64
+@@ -2050,9 +1923,7 @@
+                 let amount = if span == first {
+                     steps[idx]
+                 } else {
+-                    (magnitude(span) * stride * values[idx] / norm)
+-                        .abs()
+-                        .round() as u128
++                    (span as f64 * stride * values[idx] / norm).abs().round() as u128
+                 };
+                 // Descend against the contrast unless the column is
+                 // flipped. Either direction gives the same zero step
+@@ -2096,23 +1967,20 @@
+     }
+ }
+ 
+-// Spans and cost differences often fit in one word. Skip the full-width
+-// conversion helper when narrowing is exact.
+-fn magnitude(x: u128) -> f64 {
+-    if x <= u64::MAX as u128 {
+-        x as u64 as f64
+-    } else {
+-        x as f64
+-    }
+-}
+-
+ fn delta(x: u128, y: u128) -> f64 {
+     // Exact signed subtraction needs just one word when both operands
+     // are nonnegative i64 values, including differences beyond 2^53.
+     if x | y <= i64::MAX as u128 {
+         return (x as i64 - y as i64) as f64;
+     }
+-    let v = magnitude(x.abs_diff(y));
++    // Most differences fit in one machine word. Avoid the full-width
++    // conversion helper on those values.
++    let d = x.abs_diff(y);
++    let v = if d <= u64::MAX as u128 {
++        d as u64 as f64
++    } else {
++        d as f64
++    };
+     if x >= y {
+         v
+     } else {
+@@ -2373,17 +2241,6 @@
+                     assert_eq!(v, if low { mid - step } else { mid + step });
+                 }
+                 assert_eq!(key, Visited::key(&x));
+-            }
+-        }
+-    }
+-}
+-
+-#[test]
+-fn word_conversion_preserves_rounding_at_the_limits() {
+-    for n in [0, 1u128 << 53, 1 << 63, 1 << 64, 1 << 127, u128::MAX] {
+-        for delta in [0, 1, 3, 1023, 1024, 1025] {
+-            for v in [n.saturating_sub(delta), n.saturating_add(delta)] {
+-                assert_eq!(magnitude(v), v as f64);
+             }
+         }
+     }

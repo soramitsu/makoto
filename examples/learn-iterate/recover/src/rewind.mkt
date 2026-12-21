@@ -1,0 +1,1063 @@
+fn add(x: i128, y: i128) -> Option<i128>
+    ensures match result {
+        Some(z) => z == x + y,
+        None => true,
+    }
+{
+    if y > 0 && x > i128::MAX - y {
+        return None;
+    }
+    if y < 0 && x < i128::MIN - y {
+        return None;
+    }
+    Some(x + y)
+}
+
+fn subtract(x: i128, y: i128) -> Option<i128>
+    ensures match result {
+        Some(z) => z == x - y,
+        None => x - y < i128::MIN || x - y > i128::MAX,
+    }
+{
+    if y > 0 && x < i128::MIN + y {
+        return None;
+    }
+    if y < 0 && x > i128::MAX + y {
+        return None;
+    }
+    Some(x - y)
+}
+
+// Products of two signed words fit in the double-width result.
+fn word(a: i64, b: i64) -> i128
+    ensures result == a * b
+{
+    (a as i128) * (b as i128)
+}
+// y can remain negative, so the most negative multiplier is representable.
+// Orient the addend once, then double it as the multiplier is halved.
+fn long_product(a: i128, b: i128) -> Option<i128>
+    ensures match result {
+        Some(z) => z == a * b,
+        None => true,
+    }
+{
+    let mut x = a;
+    if b < 0 {
+        if a == i128::MIN {
+            return None;
+        }
+        x = 0i128 - a;
+    }
+    proof {
+        orient(a as int, x as int, b as int);
+    }
+    let mut y = b;
+    let mut sum = 0i128;
+    while y != 0
+        invariant sum + x * magnitude(y as int) == a * b
+        decreases magnitude(y as int)
+    {
+        if y % 2 == 0 {
+            let h = y / 2;
+            let twice = match add(x, x) {
+                Some(d) => d,
+                None => {
+                    return None;
+                },
+            };
+            proof {
+                assert 2 * h == y;
+                assert magnitude(y as int) == 2 * magnitude(h as int);
+                doubled(x as int, twice as int, magnitude(y as int), magnitude(h as int));
+            }
+            x = twice;
+            y = h;
+        } else {
+            let next = if y > 0 { y - 1 } else { y + 1 };
+            let total = match add(sum, x) {
+                Some(d) => d,
+                None => {
+                    return None;
+                },
+            };
+            proof {
+                assert magnitude(y as int) == magnitude(next as int) + 1;
+                single(x as int, magnitude(y as int), magnitude(next as int));
+            }
+            sum = total;
+            y = next;
+        }
+    }
+    proof {
+        assert magnitude(y as int) == 0;
+        nothing(x as int, magnitude(y as int));
+        assert sum == a * b;
+    }
+    Some(sum)
+}
+
+fn multiply(a: i128, b: i128) -> Option<i128>
+    ensures match result {
+        Some(z) => z == a * b,
+        None => true,
+    }
+{
+    if a == 0 {
+        return Some(0);
+    }
+    if b == 0 {
+        return Some(0);
+    }
+    if a == 1 {
+        return Some(b);
+    }
+    if b == 1 {
+        return Some(a);
+    }
+    if a >= -9223372036854775808 && a <= 9223372036854775807 {
+        if b >= -9223372036854775808 && b <= 9223372036854775807 {
+            return Some(word(a as i64, b as i64));
+        }
+        return long_product(b, a);
+    }
+    long_product(a, b)
+}
+
+// The branch node uses C-style truth values. All operands belong to
+// prior nodes. For binary operations the third argument is ignored.
+fn operation(tag: u8, a: i128, b: i128, c: i128) -> Option<i128>
+    ensures match result {
+        Some(z) => z == apply(tag as int, a as int, b as int, c as int),
+        None => true,
+    }
+{
+    if tag == 2 {
+        return add(a, b);
+    }
+    if tag == 3 {
+        return subtract(a, b);
+    }
+    if tag == 4 {
+        return multiply(a, b);
+    }
+    if tag == 5 {
+        return Some(if a < b { 1i128 } else { 0i128 });
+    }
+    if tag == 6 {
+        return Some(if a == b { 1i128 } else { 0i128 });
+    }
+    Some(if a != 0 { b } else { c })
+}
+
+fn well_formed(code: &[Op], width: usize) -> bool
+    ensures result ==> code.len() > 0 && width > 0
+    ensures result ==> forall |j in 0..code.len()| valid(code[j], j, width as int)
+{
+    if width == 0 || code.len() == 0 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < code.len()
+        invariant i <= code.len()
+        invariant forall |j in 0..i| valid(code[j], j, width as int)
+        decreases code.len() - i
+    {
+        let op = code[i];
+        if op.tag == 0 {
+            if op.a >= width {
+                return false;
+            }
+        } else if op.tag != 1 {
+            if op.tag > 7 || op.a >= i || op.b >= i || op.c >= i {
+                return false;
+            }
+        }
+        proof {
+            assert valid(code[i], i as int, width as int);
+            assert forall |j in 0..i + 1| valid(code[j], j, width as int) by {
+                if j < i {
+                    assert valid(code[j], j, width as int);
+                } else {
+                    assert j == i;
+                }
+            };
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn evaluate(code: &[Op], root: usize, x: i128, row: &mut [i128]) -> Option<i128>
+    requires root < code.len() && row.len() >= code.len()
+    requires forall |j in 0..code.len()| valid(code[j], j, 1)
+    ensures match result {
+        Some(y) => y == expr(code, root as int, x as int),
+        None => true,
+    }
+{
+    let mut i: usize = 0;
+    while i <= root
+        invariant i <= root + 1
+        invariant forall |k in 0..i| row[k] == expr(code, k, x as int)
+        decreases root + 1 - i
+    {
+        let q = code[i];
+        proof {
+            assert valid(code[i], i as int, 1);
+        }
+        let v = if q.tag == 0 {
+            x
+        } else if q.tag == 1 {
+            q.literal
+        } else {
+            proof {
+                node(code@, i as int, x as int, row@);
+            }
+            match operation(q.tag, row[q.a], row[q.b], row[q.c]) {
+                Some(value) => value,
+                None => {
+                    return None;
+                },
+            }
+        };
+        proof {
+            assert v == expr(code, i as int, x as int);
+        }
+        row[i] = v;
+        i = i + 1;
+    }
+    proof {
+        assert row[root] == expr(code, root as int, x as int);
+    }
+    Some(row[root])
+}
+
+// The saved state holds adjacent samples at from and from+1.
+fn walk(
+    code: &[Op],
+    r: usize,
+    origin: State,
+    saved: State,
+    from: usize,
+    to: usize,
+    row: &mut [i128],
+) -> Option<State>
+    requires r < code.len() && row.len() >= code.len()
+    requires forall |j in 0..code.len()| valid(code[j], j, 1)
+    requires from <= to
+    requires saved.a == sample(code, r as int, origin.a as int, origin.b as int, from as int)
+    requires saved.b == sample(code, r as int, origin.a as int, origin.b as int, from + 1)
+    ensures match result {
+        Some(s) => s.a == sample(code, r as int, origin.a as int, origin.b as int, to as int)
+            && s.b == sample(code, r as int, origin.a as int, origin.b as int, to + 1),
+        None => true,
+    }
+{
+    let mut a = saved.a;
+    let mut b = saved.b;
+    let mut i = from;
+    while i < to
+        invariant i <= to
+        invariant a == sample(code, r as int, origin.a as int, origin.b as int, i as int)
+        invariant b == sample(code, r as int, origin.a as int, origin.b as int, i + 1)
+        decreases to - i
+    {
+        let maybe = evaluate(&code, r, b, &mut row);
+        let z = match maybe {
+            Some(v) => v,
+            None => {
+                return None;
+            },
+        };
+        let next = match subtract(z, a) {
+            Some(v) => v,
+            None => {
+                return None;
+            },
+        };
+        proof {
+            assert sample(code, r as int, origin.a as int, origin.b as int, i + 2)
+                == expr(code, r as int, b as int) - a;
+        }
+        a = b;
+        b = next;
+        i = i + 1;
+    }
+    Some(State { a: a, b: b })
+}
+
+fn recover(code: &[Op], r: usize, h: Anchor, row: &mut [i128]) -> Option<State>
+    requires r < code.len() && row.len() >= code.len()
+    requires forall |j in 0..code.len()| valid(code[j], j, 1)
+    ensures match result {
+        Some(s) => recovered(code, r as int, h, s),
+        None => true,
+    }
+{
+    let back = State { a: h.b, b: h.a };
+    let maybe = walk(&code, r, back, back, 0, h.tick, &mut row);
+    let z = match maybe {
+        Some(s) => s,
+        None => {
+            return None;
+        },
+    };
+    proof {
+        reverse(code@, r as int, h.b as int, h.a as int, h.tick as int);
+        assert z.b == left(code, r as int, h);
+        assert z.a == right(code, r as int, h);
+        assert sample(code, r as int, z.b as int, z.a as int, h.tick as int) == h.a;
+        assert sample(code, r as int, z.b as int, z.a as int, h.tick + 1) == h.b;
+    }
+    Some(State { a: z.b, b: z.a })
+}
+pub fn invert(code: &[Op], r: usize, h: Anchor, row: &mut [i128]) -> Option<State> {
+    if r >= code.len() || row.len() < code.len() || !well_formed(&code, 1) {
+        return None;
+    }
+    let ans = recover(&code, r, h, &mut row);
+    ans
+}
+
+fn restore(code: &[Op], r: usize, anchors: &[Anchor], seeds: &mut [State], row: &mut [i128]) -> bool
+    requires r < code.len() && row.len() >= code.len()
+    requires forall |j in 0..code.len()| valid(code[j], j, 1)
+    requires anchors.len() == seeds.len()
+    ensures result
+        ==> forall |j in 0..anchors.len()| recovered(code, r as int, anchors[j], seeds[j])
+{
+    let mut i: usize = 0;
+    while i < anchors.len()
+        invariant i <= anchors.len()
+        invariant forall |j in 0..i| recovered(code, r as int, anchors[j], seeds[j])
+        decreases anchors.len() - i
+    {
+        let maybe = recover(&code, r, anchors[i], &mut row);
+        let seed = match maybe {
+            Some(s) => s,
+            None => {
+                return false;
+            },
+        };
+        proof {
+            written(code@, r as int, anchors@, seeds@, i as int, seed);
+        }
+        seeds[i] = seed;
+        i = i + 1;
+    }
+    true
+}
+
+// A cell at tick t > 0 only needs the pair at t-1. No unrelated
+// arithmetic from tick t+1 may make that query fail.
+fn position(t: usize) -> usize
+    ensures (t == 0 && result == 0) || (t > 0 && result + 1 == t)
+{
+    if t == 0 { 0 } else { t - 1 }
+}
+
+fn read(
+    code: &[Op],
+    r: usize,
+    anchors: &[Anchor],
+    log: &[Reading],
+    seeds: &[State],
+    fast: bool,
+    row: &mut [i128],
+) -> Option<usize>
+    requires r < code.len() && row.len() >= code.len()
+    requires forall |j in 0..code.len()| valid(code[j], j, 1)
+    requires anchors.len() == seeds.len()
+    requires forall |j in 0..anchors.len()| recovered(code, r as int, anchors[j], seeds[j])
+    ensures match result {
+        Some(n) => n == errors(code, r as int, anchors, log, log.len()),
+        None => true,
+    }
+{
+    let mut i: usize = 0;
+    let mut n: usize = 0;
+    let mut j = anchors.len();
+    let mut k: usize = 0;
+    let mut saved = State { a: 0, b: 0 };
+    while i < log.len()
+        invariant i <= log.len() && n <= i
+        invariant n == errors(code, r as int, anchors, log, i as int)
+        invariant j < anchors.len() ==> saved.a == predicted(code, r as int, anchors[j], k as int)
+        invariant j < anchors.len() ==> saved.b == predicted(code, r as int, anchors[j], k + 1)
+        decreases log.len() - i
+    {
+        let q = log[i];
+        if q.episode >= anchors.len() || q.lo > q.hi {
+            return None;
+        }
+        let h = anchors[q.episode];
+        let seed = seeds[q.episode];
+        let t = position(q.tick);
+        proof {
+            found(code@, r as int, anchors@, seeds@, q.episode as int);
+            assert seed.a == left(code, r as int, h) && seed.b == right(code, r as int, h);
+        }
+        let mut from: usize = 0;
+        let mut start = seed;
+        if fast {
+            if h.tick <= t {
+                from = h.tick;
+                start = State { a: h.a, b: h.b };
+            }
+            if j == q.episode && k <= t && from <= k {
+                from = k;
+                start = saved;
+                proof {
+                    assert saved.a == predicted(code, r as int, h, k as int);
+                    assert saved.b == predicted(code, r as int, h, k + 1);
+                }
+            }
+        }
+        proof {
+            bridge(code@, r as int, h, seed, from as int);
+            bridge(code@, r as int, h, seed, from + 1);
+            assert start.a == predicted(code, r as int, h, from as int);
+            assert start.b == predicted(code, r as int, h, from + 1);
+        }
+        let maybe = walk(&code, r, seed, start, from, t, &mut row);
+        let s = match maybe {
+            Some(z) => z,
+            None => {
+                return None;
+            },
+        };
+        let x = if q.tick == 0 { s.a } else { s.b };
+        proof {
+            bridge(code@, r as int, h, seed, q.tick as int);
+            assert x == sample(code, r as int, seed.a as int, seed.b as int, q.tick as int);
+            assert x == predicted(code, r as int, h, q.tick as int);
+            assert errors(code, r as int, anchors, log, i + 1)
+                == errors(code, r as int, anchors, log, i as int)
+                    + penalty(code, r as int, anchors, q);
+        }
+        if x < q.lo || x > q.hi {
+            proof {
+                assert penalty(code, r as int, anchors, q) == 1;
+            }
+            n = n + 1;
+        } else {
+            proof {
+                assert penalty(code, r as int, anchors, q) == 0;
+            }
+        }
+        saved = s;
+        j = q.episode;
+        k = t;
+        i = i + 1;
+    }
+    Some(n)
+}
+
+fn invalid() -> Fit
+    ensures result.status == 0
+{
+    Fit { status: 0, first: 0, other: 0, misses: 0 }
+}
+pub fn learn(
+    code: &[Op],
+    bank: &[usize],
+    anchors: &[Anchor],
+    log: &[Reading],
+    budget: usize,
+    fast: bool,
+    seeds: &mut [State],
+    row: &mut [i128],
+) -> Fit {
+    if bank.len() == 0
+        || anchors.len() == 0
+        || seeds.len() != anchors.len()
+        || row.len() < code.len()
+        || !well_formed(&code, 1) {
+        return invalid();
+    }
+    let mut i: usize = 0;
+    let mut f = bank.len();
+    let mut g = bank.len();
+    let mut b = budget;
+    while i < bank.len()
+        invariant i <= bank.len() && b <= budget
+        invariant f == bank.len() || f < i
+        invariant g == bank.len() || (f < g && g < i)
+        invariant f == bank.len() ==> b == budget
+        invariant f < i ==> bank[f] < code.len() && loss(code, bank, anchors, log, f as int) == b
+        invariant g < i ==> loss(code, bank, anchors, log, g as int) == b
+        invariant forall |k in 0..i|
+            bound(code, bank, anchors, log, k, b as int, f as int, g as int)
+        decreases bank.len() - i
+    {
+        let root = bank[i];
+        if root >= code.len() {
+            return invalid();
+        }
+        let ok = restore(&code, root, &anchors, &mut seeds, &mut row);
+        if !ok {
+            return invalid();
+        }
+        let maybe = read(&code, root, &anchors, &log, &seeds, fast, &mut row);
+        let n = match maybe {
+            Some(v) => v,
+            None => {
+                return invalid();
+            },
+        };
+        proof {
+            assert n == loss(code, bank, anchors, log, i as int);
+        }
+        if n <= b {
+            if n < b || f == bank.len() {
+                proof {
+                    better(
+                        code@,
+                        bank@,
+                        anchors@,
+                        log@,
+                        i as int,
+                        b as int,
+                        f as int,
+                        g as int,
+                        n as int,
+                    );
+                }
+                b = n;
+                f = i;
+                g = bank.len();
+            } else if g == bank.len() {
+                proof {
+                    tie(code@, bank@, anchors@, log@, i as int, b as int, f as int, g as int);
+                }
+                g = i;
+            }
+        }
+        proof {
+            assert bound(code, bank, anchors, log, i as int, b as int, f as int, g as int);
+            assert forall |k in 0..i + 1|
+                bound(code, bank, anchors, log, k, b as int, f as int, g as int) by {
+                if k < i {
+                    prior(code@, bank@, anchors@, log@, i as int, b as int, f as int, g as int, k);
+                } else {
+                    assert k == i;
+                }
+            };
+        }
+        i = i + 1;
+    }
+    if f == bank.len() {
+        proof {
+            assert g == bank.len();
+            assert forall |k in 0..bank.len()| loss(code, bank, anchors, log, k) > budget by {
+                prior(code@, bank@, anchors@, log@, i as int, b as int, f as int, g as int, k);
+            };
+        }
+        return Fit { status: 1, first: 0, other: 0, misses: 0 };
+    }
+    let ok = restore(&code, bank[f], &anchors, &mut seeds, &mut row);
+    if !ok {
+        return invalid();
+    }
+    proof {
+        assert forall |k in 0..bank.len()| loss(code, bank, anchors, log, k) >= b by {
+            prior(code@, bank@, anchors@, log@, i as int, b as int, f as int, g as int, k);
+        };
+    }
+    if g < bank.len() {
+        return Fit { status: 3, first: f, other: g, misses: b };
+    }
+    proof {
+        assert forall |k in 0..bank.len()| k != f ==> loss(code, bank, anchors, log, k) > b by {
+            prior(code@, bank@, anchors@, log@, i as int, b as int, f as int, g as int, k);
+        };
+    }
+    Fit { status: 2, first: f, other: 0, misses: b }
+}
+fn unknown() -> Forecast
+    ensures !result.known
+{
+    Forecast { known: false, index: 0, value: 0 }
+}
+pub fn forecast(
+    code: &[Op],
+    bank: &[usize],
+    anchors: &[Anchor],
+    log: &[Reading],
+    budget: usize,
+    episode: usize,
+    tick: usize,
+    seeds: &mut [State],
+    row: &mut [i128],
+) -> Forecast {
+    if episode >= anchors.len() || code.len() > row.len() || !well_formed(&code, 1) {
+        return unknown();
+    }
+    let result_fit = learn(&code, &bank, &anchors, &log, budget, true, &mut seeds, &mut row);
+    if result_fit.status != 2 {
+        return unknown();
+    }
+    let r = bank[result_fit.first];
+    let h = anchors[episode];
+    let seed = seeds[episode];
+    let t = position(tick);
+    proof {
+        found(code@, r as int, anchors@, seeds@, episode as int);
+    }
+    let mut start = seed;
+    let mut from: usize = 0;
+    if h.tick <= t {
+        start = State { a: h.a, b: h.b };
+        from = h.tick;
+    }
+    let maybe = walk(&code, r, seed, start, from, t, &mut row);
+    let s = match maybe {
+        Some(z) => z,
+        None => {
+            return unknown();
+        },
+    };
+    let x = if tick == 0 { s.a } else { s.b };
+    proof {
+        bridge(code@, r as int, h, seed, tick as int);
+        assert x == sample(code, r as int, seed.a as int, seed.b as int, tick as int);
+    }
+    Forecast { known: true, index: result_fit.first, value: x }
+}
+
+// Pair cancellation leaves every strict majority in the candidate slot.
+// This pass alone never suffices: the second pass checks the budget.
+fn vote(seeds: &[State]) -> usize
+    requires seeds.len() > 0
+    ensures result < seeds.len()
+    ensures forall |k in 0..seeds.len()|
+        different(seeds[k], seeds[result]) ==> 2 * misses(seeds, k, seeds.len()) >= seeds.len()
+{
+    let mut i: usize = 0;
+    let mut j: usize = 0;
+    let mut m: usize = 0;
+    while i < seeds.len()
+        invariant m <= i <= seeds.len() && j < seeds.len()
+        invariant forall |k in 0..seeds.len()| vote_bound(seeds, i as int, k, j as int, m as int)
+        decreases seeds.len() - i
+    {
+        let q = if m == 0 { i } else { j };
+        let t = if m == 0 {
+            1usize
+        } else if seeds[i].a != seeds[j].a || seeds[i].b != seeds[j].b {
+            m - 1
+        } else {
+            m + 1
+        };
+        proof {
+            next_vote(seeds@, i as int, j as int, m as int, q as int, t as int);
+        }
+        m = t;
+        j = q;
+        i = i + 1;
+    }
+    proof {
+        assert forall |k in 0..seeds.len()|
+            different(seeds[k], seeds[j]) ==> 2 * misses(seeds, k, seeds.len()) >= seeds.len() by {
+            assert vote_bound(seeds, i as int, k, j as int, m as int);
+        };
+    }
+    j
+}
+fn tally(seeds: &[State], j: usize) -> usize
+    requires j < seeds.len()
+    ensures result == misses(seeds, j as int, seeds.len())
+{
+    let mut n: usize = 0;
+    let mut i: usize = 0;
+    let s = seeds[j];
+    while i < seeds.len()
+        invariant n <= i <= seeds.len()
+        invariant n == misses(seeds, j as int, i as int)
+        decreases seeds.len() - i
+    {
+        if seeds[i].a != s.a || seeds[i].b != s.b {
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    n
+}
+fn candidate(seeds: &[State], budget: usize, fast: bool) -> usize
+    requires seeds.len() > 0 && budget + budget < seeds.len()
+    ensures result <= seeds.len()
+    ensures result < seeds.len() ==> misses(seeds, result as int, seeds.len()) <= budget
+    ensures result == seeds.len()
+        ==> forall |k in 0..seeds.len()| misses(seeds, k, seeds.len()) > budget
+{
+    if fast {
+        let j = vote(&seeds);
+        if tally(&seeds, j) <= budget {
+            return j;
+        }
+        proof {
+            failed_vote(seeds@, j as int, budget as int);
+        }
+        return seeds.len();
+    }
+    let mut i: usize = 0;
+    while i < seeds.len()
+        invariant i <= seeds.len()
+        invariant forall |k in 0..i| misses(seeds, k, seeds.len()) > budget
+        decreases seeds.len() - i
+    {
+        if tally(&seeds, i) <= budget {
+            return i;
+        }
+        proof {
+            assert forall |k in 0..i + 1| misses(seeds, k, seeds.len()) > budget by {
+                if k < i {
+                    assert misses(seeds, k, seeds.len()) > budget;
+                } else {
+                    assert k == i;
+                }
+            };
+        }
+        i = i + 1;
+    }
+    i
+}
+
+fn undecided() -> Consensus
+    ensures result.status == 0
+{
+    let z = State { a: 0, b: 0 };
+    Consensus { status: 0, first: 0, seed: z, other: 0, second: z }
+}
+pub fn consensus(
+    code: &[Op],
+    bank: &[usize],
+    obs: &[Anchor],
+    budget: usize,
+    fast: bool,
+    seeds: &mut [State],
+    row: &mut [i128],
+) -> Consensus {
+    if bank.len() == 0
+        || budget >= obs.len()
+        || budget >= obs.len() - budget
+        || seeds.len() != obs.len()
+        || row.len() < code.len()
+        || !well_formed(&code, 1) {
+        return undecided();
+    }
+    let mut f = bank.len();
+    let mut v: usize = 0;
+    while v < bank.len()
+        invariant v <= bank.len()
+        invariant forall |k in 0..v| bank[k] < code.len()
+        decreases bank.len() - v
+    {
+        if bank[v] >= code.len() {
+            return undecided();
+        }
+        v = v + 1;
+    }
+    let mut best = State { a: 0, b: 0 };
+    let mut i: usize = 0;
+    while i < bank.len()
+        invariant i <= bank.len() && (f == bank.len() || f < i)
+        invariant f < i ==> feasible(code, bank, obs, budget as int, f as int, best)
+        invariant forall |k in 0..i| k != f ==> absent(code, bank[k] as int, obs, budget as int)
+        decreases bank.len() - i
+    {
+        let r = bank[i];
+        proof {
+            assert bank[i] < code.len();
+        }
+        let ok = restore(&code, r, &obs, &mut seeds, &mut row);
+        if !ok {
+            return undecided();
+        }
+        let old_index = f;
+        let k = candidate(&seeds, budget, fast);
+        if k < seeds.len() {
+            proof {
+                counts(code@, r as int, obs@, seeds@, k as int, obs.len());
+                assert feasible(code, bank, obs, budget as int, i as int, seeds[k]);
+            }
+            if f < bank.len() {
+                return Consensus { status: 3, first: f, seed: best, other: i, second: seeds[k] };
+            }
+            best = seeds[k];
+            f = i;
+        } else {
+            proof {
+                no_candidate(code@, r as int, obs@, seeds@, budget as int);
+            }
+        }
+        proof {
+            assert forall |p in 0..i + 1|
+                p != f ==> absent(code, bank[p] as int, obs, budget as int) by {
+                if p < i {
+                    previous(code@, bank@, obs@, budget as int, i as int, old_index as int, p);
+                } else {
+                    assert p == i;
+                }
+            };
+        }
+        i = i + 1;
+    }
+    if f == bank.len() {
+        proof {
+            assert forall |p in 0..bank.len()| absent(code, bank[p] as int, obs, budget as int) by {
+                assert p != f;
+                assert absent(code, bank[p] as int, obs, budget as int);
+            };
+        }
+        return Consensus { status: 1, first: 0, seed: best, other: 0, second: best };
+    }
+    Consensus { status: 2, first: f, seed: best, other: 0, second: best }
+}
+
+pub fn project(code: &[Op], r: usize, seed: State, tick: usize, row: &mut [i128]) -> Option<i128> {
+    if r >= code.len() || row.len() < code.len() || !well_formed(&code, 1) {
+        return None;
+    }
+    let t = position(tick);
+    let maybe = walk(&code, r, seed, seed, 0, t, &mut row);
+    let s = match maybe {
+        Some(z) => z,
+        None => {
+            return None;
+        },
+    };
+    Some(if tick == 0 { s.a } else { s.b })
+}
+
+fn op(tag: u8, a: usize, b: usize, literal: i128) -> Op {
+    Op { tag: tag, a: a, b: b, c: 0, literal: literal }
+}
+fn pair(t: usize, a: i128, b: i128) -> Anchor {
+    Anchor { tick: t, a: a, b: b }
+}
+fn reading(e: usize, t: usize, a: i128, b: i128) -> Reading {
+    Reading { episode: e, tick: t, lo: a, hi: b }
+}
+
+// The square is not injective. The two-coordinate dynamics still are.
+// The episodes begin at (-1,1) and (3,-2), both unobserved.
+fn hidden(fast: bool) -> bool {
+    let code = [op(0, 0, 0, 0), op(4, 0, 0, 0), op(1, 0, 0, 1), op(2, 1, 2, 0)];
+    let bank = [3usize, 1];
+    let anchors = [pair(2, 2, 3), pair(1, -2, 1)];
+    let log = [
+        reading(0, 4, 6, 7),
+        reading(1, 3, 80, 100),
+        reading(1, 4, 8, 8),
+        reading(0, 1, 1, 1),
+        reading(0, 4, 7, 8),
+        reading(0, 5, 46, 46),
+    ];
+    let mut seeds = [State { a: 0, b: 0 }; 2];
+    let mut work = [0i128; 4];
+    let none = learn(&code, &bank, &anchors, &log, 0, fast, &mut seeds, &mut work);
+    if none.status != 1 {
+        return false;
+    }
+    let f = learn(&code, &bank, &anchors, &log, 1, fast, &mut seeds, &mut work);
+    if f.status != 2
+        || f.first != 1
+        || f.misses != 1
+        || seeds[0].a != -1
+        || seeds[0].b != 1
+        || seeds[1].a != 3
+        || seeds[1].b != -2 {
+        return false;
+    }
+    let prediction = forecast(&code, &bank, &anchors, &log, 1, 0, 6, &mut seeds, &mut work);
+    if !prediction.known || prediction.index != 1 || prediction.value != 2109 {
+        return false;
+    }
+    let past = forecast(&code, &bank, &anchors, &log, 1, 1, 0, &mut seeds, &mut work);
+    if !past.known || past.value != 3 {
+        return false;
+    }
+    let empty: [Reading; 0] = [];
+    let tie = learn(&code, &bank, &anchors, &empty, 0, fast, &mut seeds, &mut work);
+    if tie.status != 3 || tie.first != 0 || tie.other != 1 {
+        return false;
+    }
+    let unknown = forecast(&code, &bank, &anchors, &empty, 0, 0, 6, &mut seeds, &mut work);
+    !unknown.known
+}
+example hidden(true) admits true;
+example hidden(false) admits true;
+
+// Only three of these five pairs are reliable. Their identities are
+// hidden, and the bad pairs arrive first.
+fn noisy(fast: bool) -> bool {
+    let code = [op(0, 0, 0, 0), op(4, 0, 0, 0), op(1, 0, 0, 1), op(2, 1, 2, 0)];
+    let bank = [3usize, 1];
+    let obs = [pair(1, -2, 1), pair(2, 1, 3), pair(1, 1, 2), pair(2, 2, 3), pair(4, 7, 46)];
+    let mut seeds = [State { a: 0, b: 0 }; 5];
+    let mut work = [0i128; 4];
+    let fit = consensus(&code, &bank, &obs, 2, fast, &mut seeds, &mut work);
+    if fit.status != 2 || fit.first != 1 || fit.seed.a != -1 || fit.seed.b != 1 {
+        return false;
+    }
+    let prediction = project(&code, bank[1], fit.seed, 6, &mut work);
+    match prediction {
+        Some(v) => {
+            if v != 2109 {
+                return false;
+            }
+        },
+        None => {
+            return false;
+        },
+    }
+    let no = consensus(&code, &bank, &obs, 1, fast, &mut seeds, &mut work);
+    if no.status != 1 {
+        return false;
+    }
+    let invalid = consensus(&code, &bank, &obs, 3, fast, &mut seeds, &mut work);
+    if invalid.status != 0 {
+        return false;
+    }
+    let tie = consensus(&code, &bank, &obs[0..1], 0, fast, &mut seeds[0..1], &mut work);
+    tie.status == 3 && tie.first == 0 && tie.other == 1 && tie.seed.a == 4 && tie.second.a == 3
+}
+example noisy(true) admits true;
+example noisy(false) admits true;
+
+fn boundaries() -> bool {
+    let square = [op(0, 0, 0, 0), op(4, 0, 0, 0)];
+    let mut work = [0i128; 2];
+    let maybe = invert(&square, 1, pair(2, 2, 3), &mut work);
+    match maybe {
+        Some(s) => {
+            if s.a != -1 || s.b != 1 {
+                return false;
+            }
+        },
+        None => {
+            return false;
+        },
+    }
+    let state = State { a: 0, b: i128::MAX };
+    let last = project(&square, 1, state, 1, &mut work);
+    match last {
+        Some(v) => {
+            if v != i128::MAX {
+                return false;
+            }
+        },
+        None => {
+            return false;
+        },
+    }
+    let bad = project(&square, 1, state, 2, &mut work);
+    match bad {
+        Some(_) => {
+            return false;
+        },
+        None => {},
+    }
+    let edge = invert(&square, 1, pair(1, 0, i128::MIN), &mut work);
+    match edge {
+        Some(_) => {
+            return false;
+        },
+        None => {},
+    }
+    let bank = [0usize, 1];
+    let mut seeds = [state; 1];
+    let far = [pair(1, i128::MAX, 0)];
+    let invalid = consensus(&square, &bank, &far, 0, true, &mut seeds, &mut work);
+    if invalid.status != 0 {
+        return false;
+    }
+    let log = [reading(0, 1, 5, 4)];
+    let near = [pair(1, 1, 2)];
+    let malformed = learn(&square, &bank, &near, &log, 1, true, &mut seeds, &mut work);
+    if malformed.status != 0 {
+        return false;
+    }
+    let short = learn(&square, &bank, &near, &log, 1, true, &mut seeds, &mut work[0..1]);
+    short.status == 0
+}
+example boundaries() admits true;
+
+fn no_silent_bounds() -> bool {
+    let code = [op(0, 0, 0, 0), op(4, 0, 0, 0)];
+    let mut work = [0i128; 2];
+    let h = pair(1, 9223372036854775808, 0);
+    let maybe = invert(&code, 1, h, &mut work);
+    let exact = match maybe {
+        Some(s) => s.a == 85070591730234615865843651857942052864 && s.b == 9223372036854775808,
+        None => false,
+    };
+    exact
+}
+
+example no_silent_bounds() admits true;
+fn invalid_episodes_and_programs() -> bool {
+    let code = [op(0, 0, 0, 0), op(4, 0, 0, 0)];
+    let bank = [0usize, 1];
+    let mut work = [0i128; 2];
+    let mut seeds = [State { a: 0, b: 0 }; 1];
+    let anchors = [pair(1, 1, 2)];
+    let log = [reading(1, 2, 2, 2)];
+    let bad = learn(&code, &bank, &anchors, &log, 0, true, &mut seeds, &mut work);
+    if bad.status != 0 {
+        return false;
+    }
+    let other = forecast(&code, &bank, &anchors, &log, 0, 1, 2, &mut seeds, &mut work);
+    assert !other.known;
+    let pool = [0usize, 1, 2];
+    let invalid = consensus(&code, &pool, &anchors, 0, true, &mut seeds, &mut work);
+    if invalid.status != 0 {
+        return false;
+    }
+    let cycle = [op(4, 0, 0, 0)];
+    let malformed = consensus(&cycle, &bank, &anchors, 0, true, &mut seeds, &mut work);
+    malformed.status == 0
+}
+
+example invalid_episodes_and_programs() admits true;
+fn witnesses_and_abstention() -> bool {
+    let code = [op(0, 0, 0, 0), op(4, 0, 0, 0)];
+    let bank = [1usize, 1];
+    let observations = [pair(1, 1, 2), pair(2, 2, 3), pair(3, 3, 7), pair(4, 7, 46)];
+    let mut work = [0i128; 2];
+    let mut seeds = [State { a: 0, b: 0 }; 4];
+    let tied = consensus(&code, &bank, &observations, 1, true, &mut seeds, &mut work);
+    if tied.status != 3 || tied.first != 0 || tied.other != 1 {
+        return false;
+    }
+    let half = consensus(&code, &bank, &observations, 2, true, &mut seeds, &mut work);
+    assert half.status == 0;
+    let extreme = consensus(&code, &bank, &observations, usize::MAX, true, &mut seeds, &mut work);
+    extreme.status == 0
+}
+example witnesses_and_abstention() admits true;
+
+#[test]
+fn strict_majority_is_required() {
+    let code = [op(0, 0, 0, 0)];
+    let roots = [0usize];
+    let mut work = [0i128];
+    let obs = [pair(3, 0, 1), pair(2, 1, 0)];
+    let mut states = [State { a: 0, b: 0 }; 2];
+    let r = consensus(&code, &roots, &obs, 1, true, &mut states, &mut work);
+    assert r.status == 0;
+}
+
+#[test]
+fn reject_missing_training_data() {
+    let code = [op(0, 0, 0, 0)];
+    let bank = [0usize];
+    let mut work = [0i128];
+    let log: [Reading; 0] = [];
+    let obs: [Anchor; 0] = [];
+    let mut states: [State; 0] = [];
+    let r = learn(&code, &bank, &obs, &log, 0, false, &mut states, &mut work);
+    assert r.status == 0;
+}

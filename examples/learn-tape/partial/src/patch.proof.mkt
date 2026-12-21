@@ -1,0 +1,596 @@
+lemma step(log: Seq<Sample>, d: Seq<usize>, q: int, v: int, p: int, f: int, i: int)
+    requires f > 0 && i == entry(d, p)
+    ensures i >= log.len() ==> probe(log, d, q, v, p, f) == log.len()
+    ensures hit(log, i, q, v) ==> probe(log, d, q, v, p, f) == i
+    ensures i < log.len() && !hit(log, i, q, v)
+        ==> probe(log, d, q, v, p, f) == probe(log, d, q, v, next(p, count(log, d)), f - 1)
+{}
+
+lemma unfold(
+    log: Seq<Sample>,
+    d: Seq<usize>,
+    k: int,
+    x: Seq<u8>,
+    q: int,
+    o: int,
+    n: int,
+    h: Seq<int>,
+)
+    requires n > 0 && h == trace(log, d, k, x, q, o, n - 1)
+    ensures trace(log, d, k, x, q, o, n) == tick(log, d, k, x, q, o, h)
+{}
+
+// One supported action is the action of every consistent teacher.
+lemma aligned(
+    t: Seq<Rule>,
+    log: Seq<Sample>,
+    d: Seq<usize>,
+    k: int,
+    x: Seq<u8>,
+    q: int,
+    o: int,
+    h: Seq<int>,
+)
+    requires forall |i in 0..log.len()| tape::observed(log, k, t, i)
+    ensures tick(log, d, k, x, q, o, h).len() <= h.len() + 4
+    ensures tick(log, d, k, x, q, o, h).len() > h.len()
+        ==> tick(log, d, k, x, q, o, h) == tape::tick(t, k, x, q, o, h)
+{
+    let c = tape::state(h, q);
+    let v = read_at(x, o, h);
+    let i = lookup(log, d, c, v);
+    if c != usize::MAX && 0 <= v && v < k && 0 <= i && i < log.len() && hit(log, i, c, v) {
+        source(log, t, k, i);
+        let j = c * k + v;
+        actual(k, x, q, o, h, c, v);
+        assert 0 <= j && j < t.len();
+        assert tape::same(log[i].rule, t[j]);
+        assert tape::append(h, log[i].rule) == tape::append(h, t[j]);
+        assert tape::append(h, log[i].rule).len() == h.len() + 4;
+    }
+}
+
+// No horizon bound or reachability restriction on the initial input.
+// A committed prefix transfers to any teacher matching the samples.
+pub lemma exact(
+    t: Seq<Rule>,
+    log: Seq<Sample>,
+    d: Seq<usize>,
+    k: int,
+    x: Seq<u8>,
+    q: int,
+    o: int,
+    n: int,
+)
+    requires forall |i in 0..log.len()| tape::observed(log, k, t, i)
+    requires n >= 0
+    ensures trace(log, d, k, x, q, o, n).len() <= n * 4
+    ensures trace(log, d, k, x, q, o, n).len() == n * 4
+        ==> trace(log, d, k, x, q, o, n) == tape::history(t, k, x, q, o, n)
+    decreases n
+{
+    if n > 0 {
+        exact(t, log, d, k, x, q, o, n - 1);
+        let h = trace(log, d, k, x, q, o, n - 1);
+        unfold(log, d, k, x, q, o, n, h);
+        aligned(t, log, d, k, x, q, o, h);
+        if trace(log, d, k, x, q, o, n).len() == n * 4 {
+            assert h.len() == (n - 1) * 4;
+            assert h == tape::history(t, k, x, q, o, n - 1);
+            assert tape::history(t, k, x, q, o, n) == tape::tick(t, k, x, q, o, h);
+        }
+    }
+}
+
+pub lemma absent(log: Seq<Sample>, d: Seq<usize>, k: int, work: Seq<u8>, z: Cursor)
+    requires forall |i in 0..log.len()| fits(log, d, k, i)
+    requires unknown(log, d, k, work, z)
+    ensures z.pos < work.len()
+    ensures forall |i in 0..log.len()| !hit(log, i, z.control as int, work[z.pos] as int)
+{
+    assert forall |i in 0..log.len()| !hit(log, i, z.control as int, work[z.pos] as int) by {
+        assert fits(log, d, k, i);
+    };
+}
+lemma appended(h: Seq<int>, r: Rule, p: Seq<int>, q: int)
+    requires p == tape::append(h, r)
+    ensures p.len() == h.len() + 4
+    ensures tape::state(p, q) == r.next && tape::output(p) == r.emit
+    ensures p[p.len() - 3] == r.direction && p[p.len() - 2] == r.write
+    ensures forall |j in 0..h.len()| h[j] == p[j]
+{
+    assert p.len() == h.len() + 4;
+    assert p[h.len()] == r.next;
+    assert p[h.len() + 3] == r.emit;
+    assert tape::state(p, q) == p[h.len()];
+    assert tape::output(p) == p[h.len() + 3];
+}
+
+lemma stable_head(h: Seq<int>, p: Seq<int>, origin: int, n: int)
+    requires p.len() >= h.len()
+    requires forall |j in 0..h.len()| h[j] == p[j]
+    requires 0 <= n && n <= h.len()
+    ensures tape::head(p, origin, n) == tape::head(h, origin, n)
+    decreases n
+{
+    if n >= 4 {
+        stable_head(h, p, origin, n - 4);
+        assert h[n - 3] == p[n - 3];
+    }
+}
+
+lemma stable_cell(x: Seq<u8>, origin: int, h: Seq<int>, p: Seq<int>, n: int, i: int)
+    requires p.len() >= h.len()
+    requires forall |j in 0..h.len()| h[j] == p[j]
+    requires 0 <= n && n <= h.len()
+    ensures tape::cell(x, origin, p, n, i) == tape::cell(x, origin, h, n, i)
+    decreases n
+{
+    if n >= 4 {
+        stable_head(h, p, origin, n - 4);
+        stable_cell(x, origin, h, p, n - 4, i);
+        assert h[n - 2] == p[n - 2];
+    }
+}
+
+lemma after_write(x: Seq<u8>, origin: int, h: Seq<int>, r: Rule, p: Seq<int>, i: int, pos: int)
+    requires p == tape::append(h, r) && pos == tape::head(h, origin, h.len())
+    ensures i == pos ==> tape::cell(x, origin, p, p.len(), i) == r.write
+    ensures i != pos
+        ==> tape::cell(x, origin, p, p.len(), i) == tape::cell(x, origin, h, h.len(), i)
+{
+    appended(h, r, p, 0);
+    stable_head(h, p, origin, h.len());
+    stable_cell(x, origin, h, p, h.len(), i);
+}
+
+lemma after_move(origin: int, h: Seq<int>, r: Rule, p: Seq<int>, pos: int)
+    requires p == tape::append(h, r) && pos == tape::head(h, origin, h.len())
+    ensures tape::head(p, origin, p.len()) == tape::advance(pos, r.direction as int)
+{
+    appended(h, r, p, 0);
+    stable_head(h, p, origin, h.len());
+}
+
+lemma written(
+    x: Seq<u8>,
+    origin: int,
+    h: Seq<int>,
+    before: Seq<u8>,
+    after: Seq<u8>,
+    pos: int,
+    r: Rule,
+    p: Seq<int>,
+)
+    requires before.len() == after.len() && 0 <= pos && pos < before.len()
+    requires pos == tape::head(h, origin, h.len()) && p == tape::append(h, r)
+    requires forall |i in 0..before.len()| tape::live(x, origin, h, before, i)
+    requires after[pos] == r.write
+    requires forall |i in 0..before.len()| i != pos ==> after[i] == before[i]
+    ensures forall |i in 0..after.len()| tape::live(x, origin, p, after, i)
+{
+    assert forall |i in 0..after.len()| tape::live(x, origin, p, after, i) by {
+        after_write(x, origin, h, r, p, i, pos);
+        if i != pos {
+            assert tape::live(x, origin, h, before, i);
+            assert after[i] == before[i];
+        }
+    };
+}
+
+lemma live_at(x: Seq<u8>, origin: int, h: Seq<int>, work: Seq<u8>, i: int)
+    requires 0 <= i && i < work.len()
+    requires forall |j in 0..work.len()| tape::live(x, origin, h, work, j)
+    ensures work[i] == tape::cell(x, origin, h, h.len(), i)
+{
+    assert tape::live(x, origin, h, work, i);
+}
+lemma stable_limits(h: Seq<int>, p: Seq<int>, origin: int, n: int, length: int)
+    requires p.len() >= h.len()
+    requires forall |j in 0..h.len()| h[j] == p[j]
+    requires 0 <= n && n <= h.len() && tape::confined(h, origin, n, length)
+    ensures tape::confined(p, origin, n, length)
+    decreases n
+{
+    if n >= 4 {
+        stable_head(h, p, origin, n - 4);
+        stable_limits(h, p, origin, n - 4, length);
+    }
+}
+
+lemma committed(
+    log: Seq<Sample>,
+    d: Seq<usize>,
+    k: int,
+    x: Seq<u8>,
+    start: int,
+    o: int,
+    h: Seq<int>,
+    z: Cursor,
+    r: Rule,
+    v: int,
+    i: int,
+)
+    requires h == trace(log, d, k, x, start, o, z.steps as int)
+    requires tape::tracks(h, start, o, z) && z.control != usize::MAX
+    requires v == tape::cell(x, o, h, h.len(), z.pos as int)
+    requires 0 <= v && v < k
+    requires i == lookup(log, d, z.control as int, v) && 0 <= i && i < log.len() && r == log[i].rule
+    requires hit(log, i, z.control as int, v)
+    ensures trace(log, d, k, x, start, o, z.steps + 1) == tape::append(h, r)
+{
+    assert read_at(x, o, h) == v;
+    taken(log, d, k, x, start, o, h, z.control as int, v, i);
+    unfold(log, d, k, x, start, o, z.steps + 1, h);
+}
+lemma initial(log: Seq<Sample>, d: Seq<usize>, k: int, x: Seq<u8>, q: int, origin: int, z: Cursor)
+    requires z.steps == 0 && z.control == q && z.pos == origin && z.last == 0
+    ensures tape::tracks(trace(log, d, k, x, q, origin, 0), q, origin, z)
+    ensures tape::inside(trace(log, d, k, x, q, origin, 0), origin, x.len())
+    ensures forall |j in 0..x.len()| tape::live(x, origin, trace(log, d, k, x, q, origin, 0), x, j)
+{
+    let h = trace(log, d, k, x, q, origin, 0);
+    assert h.len() == 0;
+    assert forall |j in 0..x.len()| tape::live(x, origin, h, x, j) by {
+        assert tape::cell(x, origin, h, 0, j) == tape::blank(x, j);
+    };
+}
+
+lemma transition(
+    log: Seq<Sample>,
+    d: Seq<usize>,
+    k: int,
+    x: Seq<u8>,
+    start: int,
+    origin: int,
+    z: Cursor,
+    r: Rule,
+    i: int,
+    before: Seq<u8>,
+    after: Seq<u8>,
+    next: Cursor,
+)
+    requires z.pos < before.len() && before.len() == after.len() && z.control != usize::MAX
+    requires before[z.pos] < k && i == lookup(log, d, z.control as int, before[z.pos] as int)
+    requires 0 <= i
+        && i < log.len()
+        && r == log[i].rule
+        && hit(log, i, z.control as int, before[z.pos] as int)
+    requires tape::tracks(trace(log, d, k, x, start, origin, z.steps as int), start, origin, z)
+    requires tape::inside(trace(log, d, k, x, start, origin, z.steps as int), origin, before.len())
+    requires forall |j in 0..before.len()|
+        tape::live(x, origin, trace(log, d, k, x, start, origin, z.steps as int), before, j)
+    requires after[z.pos] == r.write
+    requires forall |j in 0..before.len()| j != z.pos ==> after[j] == before[j]
+    requires next.pos == tape::advance(z.pos as int, r.direction as int) && next.control == r.next
+    requires next.last == r.emit && next.steps == z.steps + 1
+    ensures tape::tracks(trace(log, d, k, x, start, origin, next.steps as int), start, origin, next)
+    ensures tape::inside(trace(log, d, k, x, start, origin, next.steps as int), origin, after.len())
+    ensures forall |j in 0..after.len()|
+        tape::live(x, origin, trace(log, d, k, x, start, origin, next.steps as int), after, j)
+{
+    let h = trace(log, d, k, x, start, origin, z.steps as int);
+    live_at(x, origin, h, before, z.pos as int);
+    committed(log, d, k, x, start, origin, h, z, r, before[z.pos] as int, i);
+    let p = trace(log, d, k, x, start, origin, next.steps as int);
+    assert p == tape::append(h, r);
+    appended(h, r, p, start);
+    written(x, origin, h, before, after, z.pos as int, r, p);
+    after_move(origin, h, r, p, z.pos as int);
+    stable_limits(h, p, origin, h.len(), before.len());
+    stable_head(h, p, origin, h.len());
+}
+
+lemma emitted(
+    log: Seq<Sample>,
+    d: Seq<usize>,
+    k: int,
+    x: Seq<u8>,
+    start: int,
+    origin: int,
+    a: Seq<u8>,
+    b: Seq<u8>,
+    n: int,
+    v: int,
+)
+    requires n >= 0 && a.len() == b.len()
+    requires v == tape::output(trace(log, d, k, x, start, origin, n + 1))
+    requires n < b.len() ==> b[n] == v
+    requires forall |j in 0..a.len()| j < n ==> a[j] == b[j]
+    requires forall |j in 0..n| published(log, d, k, x, start, origin, a, j)
+    ensures forall |j in 0..n + 1| published(log, d, k, x, start, origin, b, j)
+{
+    assert forall |j in 0..n + 1| published(log, d, k, x, start, origin, b, j) by {
+        if j < n {
+            assert published(log, d, k, x, start, origin, a, j);
+            if j < a.len() {
+                assert a[j] == b[j];
+            }
+        } else {
+            assert j == n;
+        }
+    };
+}
+
+lemma source(log: Seq<Sample>, t: Seq<Rule>, k: int, i: int)
+    requires forall |j in 0..log.len()| tape::observed(log, k, t, j)
+    requires 0 <= i && i < log.len()
+    ensures tape::observed(log, k, t, i)
+{
+    assert tape::observed(log, k, t, i);
+}
+
+lemma actual(k: int, x: Seq<u8>, q: int, o: int, h: Seq<int>, c: int, v: int)
+    requires c == tape::state(h, q) && v == read_at(x, o, h)
+    requires c != usize::MAX && 0 <= v && v < k
+    ensures tape::slot(k, x, q, o, h) == c * k + v
+{
+    assert tape::head(h, o, h.len()) == tape::location(h, o);
+    assert tape::cell(x, o, h, h.len(), tape::head(h, o, h.len())) == v;
+}
+
+lemma taken(
+    log: Seq<Sample>,
+    d: Seq<usize>,
+    k: int,
+    x: Seq<u8>,
+    q: int,
+    o: int,
+    h: Seq<int>,
+    c: int,
+    v: int,
+    i: int,
+)
+    requires c == tape::state(h, q) && v == read_at(x, o, h)
+    requires c != usize::MAX && 0 <= v && v < k
+    requires i == lookup(log, d, c, v) && 0 <= i && i < log.len() && hit(log, i, c, v)
+    ensures tick(log, d, k, x, q, o, h) == tape::append(h, log[i].rule)
+{}
+
+lemma earlier(
+    t: Seq<Rule>,
+    log: Seq<Sample>,
+    d: Seq<usize>,
+    k: int,
+    x: Seq<u8>,
+    q: int,
+    o: int,
+    n: int,
+    j: int,
+)
+    requires forall |i in 0..log.len()| tape::observed(log, k, t, i)
+    requires 0 <= j && j <= n
+    requires trace(log, d, k, x, q, o, n).len() == n * 4
+    ensures trace(log, d, k, x, q, o, j) == tape::history(t, k, x, q, o, j)
+    decreases n
+{
+    if j == n {
+        exact(t, log, d, k, x, q, o, n);
+    } else {
+        exact(t, log, d, k, x, q, o, n - 1);
+        let h = trace(log, d, k, x, q, o, n - 1);
+        unfold(log, d, k, x, q, o, n, h);
+        aligned(t, log, d, k, x, q, o, h);
+        earlier(t, log, d, k, x, q, o, n - 1, j);
+    }
+}
+
+lemma transfer(
+    t: Seq<Rule>,
+    log: Seq<Sample>,
+    d: Seq<usize>,
+    k: int,
+    x: Seq<u8>,
+    q: int,
+    o: int,
+    out: Seq<u8>,
+    n: int,
+)
+    requires forall |i in 0..log.len()| tape::observed(log, k, t, i)
+    requires n >= 0 && trace(log, d, k, x, q, o, n).len() == n * 4
+    requires forall |i in 0..n| published(log, d, k, x, q, o, out, i)
+    ensures forall |i in 0..n| tape::published(t, k, x, q, o, out, i)
+{
+    assert forall |i in 0..n| tape::published(t, k, x, q, o, out, i) by {
+        assert published(log, d, k, x, q, o, out, i);
+        earlier(t, log, d, k, x, q, o, n, i + 1);
+    };
+}
+
+pub lemma deterministic(log: Seq<Sample>, d: Seq<usize>, k: int, i: int, j: int)
+    requires forall |a in 0..log.len()| fits(log, d, k, a)
+    requires 0 <= i && i < log.len() && 0 <= j && j < log.len()
+    requires log[i].state == log[j].state && log[i].read == log[j].read
+    ensures tape::same(log[i].rule, log[j].rule)
+{
+    let p = lookup(log, d, log[i].state as int, log[i].read as int);
+    assert fits(log, d, k, i);
+    assert fits(log, d, k, j);
+    fitted(log, d, k, i, p);
+    fitted(log, d, k, j, p);
+    shared(log[i].rule, log[j].rule, log[p].rule);
+}
+
+lemma fitted(log: Seq<Sample>, d: Seq<usize>, k: int, i: int, p: int)
+    requires fits(log, d, k, i)
+    requires 0 <= i && i < log.len()
+    requires p == lookup(log, d, log[i].state as int, log[i].read as int)
+    ensures 0 <= p && p < log.len()
+    ensures tape::same(log[i].rule, log[p].rule)
+{
+    assert p == lookup(log, d, log[i].state as int, log[i].read as int);
+    assert covers(log, i, log, p);
+}
+
+lemma shared(a: Rule, b: Rule, c: Rule)
+    requires tape::same(a, c) && tape::same(b, c)
+    ensures tape::same(a, b)
+{}
+
+lemma memory(log: Seq<Sample>, more: Seq<Sample>, b: Seq<usize>, i: int, c: int, v: int, j: int)
+    requires retained(log, more, b, i)
+    requires 0 <= i && i < log.len() && hit(log, i, c, v)
+    requires j == lookup(more, b, c, v)
+    ensures 0 <= j && j < more.len() && hit(more, j, c, v)
+    ensures tape::same(log[i].rule, more[j].rule)
+{
+    assert j == lookup(more, b, log[i].state as int, log[i].read as int);
+    assert covers(log, i, more, j);
+}
+
+lemma compatible(
+    log: Seq<Sample>,
+    d: Seq<usize>,
+    more: Seq<Sample>,
+    b: Seq<usize>,
+    k: int,
+    x: Seq<u8>,
+    q: int,
+    o: int,
+    h: Seq<int>,
+)
+    requires forall |i in 0..log.len()| retained(log, more, b, i)
+    ensures tick(log, d, k, x, q, o, h).len() <= h.len() + 4
+    ensures tick(log, d, k, x, q, o, h).len() <= h.len() ==> tick(log, d, k, x, q, o, h) == h
+    ensures tick(log, d, k, x, q, o, h).len() > h.len()
+        ==> tick(log, d, k, x, q, o, h) == tick(more, b, k, x, q, o, h)
+{
+    let c = tape::state(h, q);
+    let v = read_at(x, o, h);
+    let i = lookup(log, d, c, v);
+    if c != usize::MAX && 0 <= v && v < k && 0 <= i && i < log.len() && hit(log, i, c, v) {
+        let j = lookup(more, b, c, v);
+        recall(log, more, b, i);
+        memory(log, more, b, i, c, v, j);
+        taken(more, b, k, x, q, o, h, c, v, j);
+        assert tape::append(h, log[i].rule) == tape::append(h, more[j].rule);
+        assert tape::append(h, log[i].rule).len() == h.len() + 4;
+    }
+}
+
+// Retraining with additional compatible observations preserves every
+// previously committed action, even if the new index resolves a gap.
+pub lemma extension(
+    log: Seq<Sample>,
+    d: Seq<usize>,
+    more: Seq<Sample>,
+    b: Seq<usize>,
+    k: int,
+    x: Seq<u8>,
+    q: int,
+    o: int,
+    n: int,
+)
+    requires forall |i in 0..log.len()| retained(log, more, b, i)
+    requires n >= 0
+    ensures trace(log, d, k, x, q, o, n).len() <= n * 4
+    ensures trace(log, d, k, x, q, o, n).len() == n * 4
+        ==> trace(log, d, k, x, q, o, n) == trace(more, b, k, x, q, o, n)
+    decreases n
+{
+    if n > 0 {
+        extension(log, d, more, b, k, x, q, o, n - 1);
+        let h = trace(log, d, k, x, q, o, n - 1);
+        unfold(log, d, k, x, q, o, n, h);
+        compatible(log, d, more, b, k, x, q, o, h);
+        if trace(log, d, k, x, q, o, n).len() == n * 4 {
+            assert h.len() == (n - 1) * 4;
+            unfold(more, b, k, x, q, o, n, h);
+        }
+    }
+}
+
+lemma recall(log: Seq<Sample>, more: Seq<Sample>, b: Seq<usize>, i: int)
+    requires 0 <= i && i < log.len()
+    requires forall |a in 0..log.len()| retained(log, more, b, a)
+    ensures retained(log, more, b, i)
+{
+    assert retained(log, more, b, i);
+}
+
+lemma edge(
+    t: Seq<Rule>,
+    log: Seq<Sample>,
+    d: Seq<usize>,
+    k: int,
+    work: Seq<u8>,
+    z: Cursor,
+    code: int,
+)
+    requires forall |i in 0..log.len()| tape::observed(log, k, t, i)
+    requires blocked(log, d, k, work, z, code)
+    ensures tape::blocked(t, k, work, z, code)
+{
+    let i = lookup(log, d, z.control as int, work[z.pos] as int);
+    assert at_edge(log, i, k, work, z, code);
+    mirror(t, log, i, k, work, z, code);
+}
+
+lemma mirror(t: Seq<Rule>, log: Seq<Sample>, i: int, k: int, work: Seq<u8>, z: Cursor, code: int)
+    requires forall |a in 0..log.len()| tape::observed(log, k, t, a)
+    requires at_edge(log, i, k, work, z, code)
+    ensures tape::blocked(t, k, work, z, code)
+{
+    source(log, t, k, i);
+    let j = (z.control as int) * k + (work[z.pos] as int);
+    assert 0 <= j && j < t.len();
+    assert t[j].direction == log[i].rule.direction;
+}
+
+// Mutual retention is enough even when row order, duplicates or the
+// indexing strategy change. This includes horizons beyond an unknown row.
+pub lemma reindex(
+    log: Seq<Sample>,
+    d: Seq<usize>,
+    other: Seq<Sample>,
+    b: Seq<usize>,
+    k: int,
+    x: Seq<u8>,
+    q: int,
+    o: int,
+    n: int,
+)
+    requires forall |i in 0..log.len()| retained(log, other, b, i)
+    requires forall |i in 0..other.len()| retained(other, log, d, i)
+    requires n >= 0
+    ensures trace(log, d, k, x, q, o, n) == trace(other, b, k, x, q, o, n)
+    decreases n
+{
+    if n > 0 {
+        reindex(log, d, other, b, k, x, q, o, n - 1);
+        let h = trace(log, d, k, x, q, o, n - 1);
+        unfold(log, d, k, x, q, o, n, h);
+        unfold(other, b, k, x, q, o, n, h);
+        compatible(log, d, other, b, k, x, q, o, h);
+        compatible(other, b, log, d, k, x, q, o, h);
+    }
+}
+
+lemma preserves(log: Seq<Sample>, d: Seq<usize>, k: int)
+    requires forall |i in 0..log.len()| fits(log, d, k, i)
+    ensures forall |i in 0..log.len()| retained(log, log, d, i)
+{
+    assert forall |i in 0..log.len()| retained(log, log, d, i) by {
+        assert fits(log, d, k, i);
+    };
+}
+
+pub lemma indexed(
+    log: Seq<Sample>,
+    d: Seq<usize>,
+    b: Seq<usize>,
+    k: int,
+    x: Seq<u8>,
+    q: int,
+    o: int,
+    n: int,
+)
+    requires forall |i in 0..log.len()| fits(log, d, k, i)
+    requires forall |i in 0..log.len()| fits(log, b, k, i)
+    requires n >= 0
+    ensures trace(log, d, k, x, q, o, n) == trace(log, b, k, x, q, o, n)
+{
+    preserves(log, d, k);
+    preserves(log, b, k);
+    reindex(log, d, log, b, k, x, q, o, n);
+}

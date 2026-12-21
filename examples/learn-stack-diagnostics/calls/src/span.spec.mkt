@@ -1,0 +1,105 @@
+// A single function, numbered from zero. Slots without an incoming
+// label may contain padding. Every successor of a labeled slot must
+// itself carry a label. MAX is reserved for an absent label.
+//
+// 0 ordinary, 1 jump, 2 conditional jump, 3 call, 4 grow, 5 shrink,
+// 6 ordinary return, 7 external exit, 8 conditional external exit.
+// bytes is the exclusive end above the lower of the two adjacent SPs.
+#[derive(Copy)]
+pub struct Step {
+    pub kind: u8,
+    pub arg: usize,
+    pub bytes: usize,
+}
+
+#[derive(Copy)]
+pub struct Limit {
+    pub peak: usize,
+    // MAX means the graph has no reachable external transfers.
+    pub held: usize,
+}
+
+pub spec fn delta(x: Step) -> int {
+    if x.kind == 4 { x.arg as int } else if x.kind == 5 { 0 - x.arg as int } else { 0 }
+}
+pub spec fn external(x: Step) -> bool {
+    x.kind == 3 || x.kind == 7 || x.kind == 8
+}
+pub spec fn cont(x: Step) -> bool {
+    x.kind != 1 && x.kind != 6 && x.kind != 7
+}
+pub spec fn edge(x: Step, i: int, j: int) -> bool {
+    (cont(x) && j == i + 1) || ((x.kind == 1 || x.kind == 2) && j == x.arg)
+}
+pub spec fn point(x: Step, d: int, t: Limit) -> bool {
+    x.kind <= 8
+        && 0 <= d
+        && d <= t.peak
+        && 0 <= d + delta(x)
+        && d + delta(x) <= t.peak
+        && (x.bytes <= d || x.bytes <= d + delta(x))
+        && (x.kind != 6 || d == 0)
+        && (!external(x) || (t.held != usize::MAX && d <= t.held))
+}
+pub spec fn consistent(p: Seq<Step>, d: Seq<usize>, t: Limit, i: int) -> bool
+    requires 0 <= i && i < p.len() && p.len() == d.len()
+{
+    let x = p[i];
+    d[i] == usize::MAX
+        || (point(x, d[i] as int, t)
+            && (!cont(x) || (i + 1 < d.len() && d[i + 1] == d[i] + delta(x)))
+            && ((x.kind != 1 && x.kind != 2) || (x.arg < d.len() && d[x.arg] == d[i])))
+}
+
+pub fn certify(p: &[Step], d: &[usize], t: Limit) -> bool
+    ensures result ==> p.len() > 0 && p.len() == d.len() && d[0] == 0 && t.peak < usize::MAX
+    ensures result ==> forall |i in 0..p.len()| consistent(p, d, t, i as int);
+
+example certify([], [], Limit { peak: 0, held: 0 }) admits false;
+example certify(
+    [Step { kind: 6, arg: 0, bytes: 0 }],
+    [0],
+    Limit { peak: 0, held: usize::MAX },
+) admits true;
+example certify(
+    [Step { kind: 7, arg: 0, bytes: 0 }],
+    [0],
+    Limit { peak: 0, held: usize::MAX },
+) forbids true;
+example certify(
+    [Step { kind: 1, arg: 0, bytes: 0 }],
+    [0],
+    Limit { peak: 0, held: usize::MAX },
+) admits true;
+example certify([Step { kind: 8, arg: 0, bytes: 0 }], [0], Limit { peak: 0, held: 0 }) forbids true;
+example certify(
+    [Step { kind: 1, arg: 1, bytes: 0 }, Step { kind: 6, arg: 0, bytes: 0 }],
+    [0, usize::MAX],
+    Limit { peak: 0, held: 0 },
+) forbids true;
+
+pub spec fn covers(t: Limit, further: int, room: int) -> bool {
+    t.peak < usize::MAX
+        && t.peak <= room
+        && (t.held == usize::MAX || (further > 0 && t.held + further <= room))
+}
+// The first fifteen entries are direct. Each of the next twenty-three
+// suspends the admission frame. MAX rejects. Zero further asks for
+// closure without an assumed downstream allowance.
+pub fn reserve(s: &[Limit], further: usize) -> usize
+    ensures result != usize::MAX ==> s.len() == 38 && result >= 128
+    ensures result != usize::MAX
+        ==> forall |i in 0..s.len()|
+            covers(s[i], further as int, result - (if i < 15 { 0 } else { 128 }));
+
+example reserve([], 1) admits 18446744073709551615;
+example reserve([], 0) forbids 128;
+// Synthesize labels with an explicit queue. Every accepted answer
+// carries the same postconditions as an independent certificate.
+pub fn infer(p: &[Step], d: &mut [usize], work: &mut [usize]) -> Limit
+    ensures d.len() == old(d).len() && work.len() == old(work).len()
+    ensures result.peak != usize::MAX ==> p.len() > 0 && p.len() == d.len() && d[0] == 0
+    ensures result.peak != usize::MAX
+        ==> forall |i in 0..p.len()| consistent(p, d, result, i as int);
+example infer([], [] => [], [] => []) admits Limit { peak: usize::MAX, held: 0 };
+example infer([], [] => [], [] => []) forbids Limit { peak: 0, held: 0 };

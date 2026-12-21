@@ -3,7 +3,11 @@
 //! a full-width axis has maximum offset u128::MAX, not a representable length.
 //! Models choose queries. Only measured values can win or stop the search.
 
-use std::collections::BTreeSet;
+// Reserve space for short runs without trusting an unbounded user budget.
+const INITIAL_CAPACITY: usize = 256;
+
+#[path = "minimize/block.rs"]
+mod block;
 
 #[cfg(test)]
 mod tests;
@@ -89,14 +93,29 @@ impl Surrogate {
     }
 
     fn nearest(&self, input: &[u128]) -> Neighbor {
-        self.observations
-            .iter()
-            .map(|o| Neighbor {
-                distance: self.distance(&o.input, input),
-                value: o.value,
-            })
-            .min_by(|a, b| a.distance.total_cmp(&b.distance))
-            .expect("measured model")
+        self.nearest_in(input, self.observations.iter())
+    }
+
+    // Only proposal generation uses a window. Predictions still see every
+    // observation. Include the incumbent exactly once even if it's older.
+    fn recent(&self, best: usize) -> impl Iterator<Item = &Observation> {
+        const WINDOW: usize = 64;
+        let start = self.observations.len().saturating_sub(WINDOW);
+        let older = (best < start).then(|| &self.observations[best]);
+        older.into_iter().chain(&self.observations[start..])
+    }
+
+    fn nearest_in<'a>(
+        &self,
+        input: &[u128],
+        rows: impl Iterator<Item = &'a Observation>,
+    ) -> Neighbor {
+        rows.map(|o| Neighbor {
+            distance: self.distance(&o.input, input),
+            value: o.value,
+        })
+        .min_by(|a, b| a.distance.total_cmp(&b.distance))
+        .expect("measured model")
     }
 }
 
@@ -111,7 +130,7 @@ fn search(
     }
     let mut model = Surrogate {
         spans,
-        observations: vec![],
+        observations: Vec::with_capacity(budget.min(INITIAL_CAPACITY)),
     };
     let mut best = 0;
     let mut high = 0;
@@ -217,48 +236,92 @@ pub fn minimize(
     at_most: Option<u128>,
     mut measure: impl FnMut(&[u128]) -> Result<u128, String>,
 ) -> Result<Minimum, String> {
-    let mut seen = BTreeSet::new();
-    let mut cursor = vec![0; maxes.len()];
-    let mut rng = 0x6d616b6f746f_u64;
-    // Fixed data may occupy most of a record. Never spend line searches on
-    // pinned fields. Binary coordinates need just one alternate value.
-    let axes: Vec<_> = maxes
+    let mut seen = Visited::new(budget);
+    let mut cursor = Vec::new();
+    let mut rng = SEED;
+    // The sum of the first d odd weights is d². Reuse that factor
+    // for both corners and the midpoint on boxes with equal spans.
+    let uniform = maxes.first().copied().filter(|&m| {
+        // Combine differences within each group to allow vectorization
+        // while still stopping early when spans differ.
+        let (groups, rest) = maxes.as_chunks::<32>();
+        groups
+            .iter()
+            .all(|row| row.iter().fold(0u128, |bits, &v| bits | (v ^ m)) == 0)
+            && rest.iter().all(|&v| v == m)
+    });
+    let mut active = Vec::with_capacity(maxes.len());
+    let initial = if let Some(m) = uniform {
+        if m != 0 {
+            active.extend(0..maxes.len());
+        }
+        let weight = (maxes.len() as u128).pow(2);
+        let mid = m.div_ceil(2);
+        Some((mid, mid.wrapping_mul(weight), m.wrapping_mul(weight)))
+    } else {
+        active.extend(
+            maxes
+                .iter()
+                .enumerate()
+                .filter_map(|(j, &m)| (m != 0).then_some(j)),
+        );
+        None
+    };
+    let fixed = active.is_empty();
+    // For a block search, reuse the active list as the shuffle buffer.
+    // Small boxes retain the original list for their line search.
+    let mut blocks =
+        block::Blocks::new(&mut active, uniform.is_some_and(|m| m <= u64::MAX as u128));
+    let mut local = active
         .iter()
-        .enumerate()
-        .flat_map(|(j, &max)| std::iter::repeat_n(j, max.min(3) as usize))
-        .collect();
-    let mut local = axes.iter().cycle();
+        .flat_map(|&j| std::iter::repeat_n(j, maxes[j].min(3) as usize))
+        .cycle();
     search(maxes.to_vec(), budget, at_most, |model, best, high| {
         let n = model.observations.len();
-        if n > 0 && axes.is_empty() {
+        if n > 0 && fixed {
             return Ok(None);
         }
         let candidate = match n {
-            0 => Some(maxes.iter().map(|x| x.div_ceil(2)).collect()),
-            1 => Some(vec![0; maxes.len()]),
-            2 => Some(maxes.to_vec()),
+            0 if let Some((mid, key, _)) = initial => Some((vec![mid; maxes.len()], key)),
+            0 => Some(Visited::point(
+                maxes.iter().map(|x| x.div_ceil(2)).collect(),
+            )),
+            1 => Some((vec![0; maxes.len()], 0)),
+            2 if let Some((_, _, key)) = initial => Some((maxes.to_vec(), key)),
+            2 => Some(Visited::point(maxes.to_vec())),
+            _ if let Some(block) = &mut blocks => block.next(model, best, &mut rng, &seen),
             _ if n.is_multiple_of(8) => None,
             _ => local
                 .next()
-                .and_then(|&axis| line(model, &model.observations[best], axis)),
+                .and_then(|axis| line(model, best, axis))
+                .map(Visited::point),
         };
-        let input = if let Some(x) = candidate.filter(|x| !seen.contains(x)) {
-            x
-        } else if let Some(x) = explore_box(model, best, high, &mut rng) {
+        let input = if let Some((x, _)) = candidate.filter(|(x, key)| seen.insert(model, x, *key)) {
             x
         } else {
-            // Even degenerate boxes and nearly exhausted small domains make
-            // progress. This cursor advances at most once per seen point.
-            while seen.contains(&cursor) {
-                let Some(j) = cursor.iter().zip(maxes).position(|(x, m)| x < m) else {
-                    return Ok(None);
-                };
-                cursor[..j].fill(0);
-                cursor[j] += 1;
+            // A duplicate, flat block or exhausted line gets a fresh proposal.
+            // Never interpret that measurement as a slope on the skipped line.
+            let alternative = if let Some(block) = &mut blocks {
+                block.restart();
+                Some(perturb(model, best, &mut rng, false))
+            } else {
+                explore_box(model, best, high, &mut rng)
+            };
+            if let Some(x) = alternative.filter(|x| seen.insert(model, x, Visited::key(x))) {
+                x
+            } else {
+                // The cursor advances at most once per distinct measured point.
+                cursor.resize(maxes.len(), 0);
+                while !seen.insert(model, &cursor, Visited::key(&cursor)) {
+                    let Some(j) = cursor.iter().zip(maxes).position(|(x, m)| x < m) else {
+                        return Ok(None);
+                    };
+                    cursor[..j].fill(0);
+                    cursor[j] += 1;
+                }
+                cursor.clone()
             }
-            cursor.clone()
         };
-        seen.insert(input.clone());
         let value = measure(&input)?;
         Ok(Some(Observation {
             input,
@@ -271,31 +334,13 @@ pub fn minimize(
 // Alternate global proposals with changes to subsets of the incumbent's
 // coordinates. Neither the batch size nor a query depends on the box volume.
 fn explore_box(model: &Surrogate, best: usize, high: u128, rng: &mut u64) -> Option<Vec<u128>> {
-    fn word(state: &mut u64) -> u128 {
-        *state = state.wrapping_add(0x9e3779b97f4a7c15);
-        let mut z = *state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
-        u128::from(z ^ (z >> 31))
-    }
     let incumbent = &model.observations[best];
     let explore = model.observations.len().is_multiple_of(16);
     let mut priority = f64::NEG_INFINITY;
     let mut candidate = None;
     for trial in 0..8 {
-        let mut input = incumbent.input.clone();
-        for (x, &max) in input.iter_mut().zip(&model.spans) {
-            if trial % 2 == 1 && word(rng) & 1 == 0 {
-                continue;
-            }
-            let bits = word(rng) << 64 | word(rng);
-            *x = if max == u128::MAX {
-                bits
-            } else {
-                bits % (max + 1)
-            };
-        }
-        let neighbor = model.nearest(&input);
+        let input = perturb(model, best, rng, trial % 2 == 1);
+        let neighbor = model.nearest_in(&input, model.recent(best));
         if neighbor.distance == 0. {
             continue;
         }
@@ -310,11 +355,11 @@ fn explore_box(model: &Surrogate, best: usize, high: u128, rng: &mut u64) -> Opt
 
 // Fit a one-dimensional model only to measurements on this exact line.
 // Moving another coordinate changes the slice, including for interacting axes.
-fn line(model: &Surrogate, best: &Observation, j: usize) -> Option<Vec<u128>> {
+fn line(model: &Surrogate, index: usize, j: usize) -> Option<Vec<u128>> {
+    let best = &model.observations[index];
     let x = &best.input;
     let mut knots: Vec<_> = model
-        .observations
-        .iter()
+        .recent(index)
         .filter(|o| o.input[..j] == x[..j] && o.input[j + 1..] == x[j + 1..])
         .map(|o| (o.input[j], o.value))
         .collect();
@@ -390,4 +435,126 @@ fn propose(knots: &[(u128, u128)], best: u128, low: u128) -> Option<u128> {
         }
     }
     candidate
+}
+
+const SEED: u64 = 0x6d616b6f746f;
+const STRIDE: u64 = 0x9e3779b97f4a7c15;
+// SplitMix64, shared with the recording sampler. Widen for box coordinates.
+pub(super) const fn word(state: &mut u64) -> u128 {
+    *state = state.wrapping_add(STRIDE);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+    (z ^ (z >> 31)) as u128
+}
+
+fn perturb(model: &Surrogate, best: usize, rng: &mut u64, subset: bool) -> Vec<u128> {
+    let mut input = model.observations[best].input.clone();
+    for (x, &max) in input.iter_mut().zip(&model.spans) {
+        if subset && word(rng) & 1 == 0 {
+            continue;
+        }
+        let bits = word(rng) << 64 | word(rng);
+        *x = if max == u128::MAX {
+            bits
+        } else {
+            bits % (max + 1)
+        };
+    }
+    input
+}
+
+// Index by weighted distance from the lower corner, modulo 2^128. A block
+// updates just the changed terms. Equal distances (including wraparound)
+// only narrow the comparison: exact rows decide equality. Keep the rows in
+// one place, the observation log, rather than duplicating every wide input.
+struct Visited {
+    keys: Vec<u128>,
+    // Use one-based links so a zero-filled table has no entries.
+    // Keys and observations use the same zero-based row number.
+    // The number of slots is a power of two and the load at most 1/2.
+    heads: Vec<usize>,
+    previous: Vec<usize>,
+}
+
+impl Visited {
+    const END: usize = 0;
+
+    fn new(budget: usize) -> Self {
+        let capacity = budget.min(INITIAL_CAPACITY);
+        Self {
+            keys: Vec::with_capacity(capacity),
+            // A quarter-full initial table shortens collision chains on
+            // small budgets. Growth still starts at half load.
+            heads: vec![Self::END; (capacity * 4).max(2).next_power_of_two()],
+            previous: Vec::with_capacity(capacity),
+        }
+    }
+
+    fn point(x: Vec<u128>) -> (Vec<u128>, u128) {
+        let key = Self::key(&x);
+        (x, key)
+    }
+
+    fn term(j: usize, x: u128) -> u128 {
+        // A u128 slice index is less than isize::MAX, so its odd
+        // weight fits in usize. Only the product can wrap.
+        x.wrapping_mul((2 * j + 1) as u128)
+    }
+
+    fn key(x: &[u128]) -> u128 {
+        x.iter()
+            .enumerate()
+            .fold(0u128, |sum, (j, &v)| sum.wrapping_add(Self::term(j, v)))
+    }
+
+    // Fold high and low bits before mixing the sum into a bucket.
+    // Inputs with matching sums still require exact comparison.
+    fn bucket(key: u128, len: usize) -> usize {
+        let folded = key as u64 ^ ((key >> 64) as u64).rotate_left(23);
+        (folded.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - len.trailing_zeros())) as usize
+    }
+
+    fn contains(&self, model: &Surrogate, x: &[u128], key: u128) -> bool {
+        self.match_at(model, x, key, Self::bucket(key, self.heads.len()))
+    }
+
+    fn match_at(&self, model: &Surrogate, x: &[u128], key: u128, slot: usize) -> bool {
+        let mut link = self.heads[slot];
+        while link != Self::END {
+            let i = link - 1;
+            if self.keys[i] == key && model.observations[i].input == x {
+                return true;
+            }
+            link = self.previous[i];
+        }
+        false
+    }
+
+    #[inline(always)]
+    fn insert(&mut self, model: &Surrogate, x: &[u128], key: u128) -> bool {
+        debug_assert_eq!(key, Self::key(x));
+        let mut slot = Self::bucket(key, self.heads.len());
+        if self.match_at(model, x, key, slot) {
+            return false;
+        }
+        if 2 * self.keys.len() == self.heads.len() {
+            // Doubling adds one index bit. Relink the existing entries
+            // using only their saved keys, without reading wide inputs.
+            let len = self.heads.len() * 2;
+            self.heads.fill(Self::END);
+            self.heads.resize(len, Self::END);
+            for (i, &prior) in self.keys.iter().enumerate() {
+                let slot = Self::bucket(prior, len);
+                self.previous[i] = std::mem::replace(&mut self.heads[slot], i + 1);
+            }
+            slot = Self::bucket(key, len);
+        }
+        self.previous.push(std::mem::replace(
+            &mut self.heads[slot],
+            self.keys.len() + 1,
+        ));
+        self.keys.push(key);
+        true
+    }
 }

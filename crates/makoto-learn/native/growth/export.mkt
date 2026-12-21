@@ -1,0 +1,66 @@
+// A frozen module can share this capacity across any number of fits.
+fn tree_capacity(model: &Growth, previous: usize) -> usize {
+    let mut largest = previous;
+    for j in 0usize..32 {
+        if j < model.places && model.trees[j].used > largest {
+            largest = model.trees[j].used;
+        }
+    }
+    largest
+}
+
+fn export_tree_capacity(largest: usize) uses io {
+    print_str("const TREE_NODES: usize = ");
+    print_uint(largest as u64);
+    print_str(";\n");
+}
+
+// Use a single copy loop for every tree. The emitted literal is sized
+// from this fit. Another fit in the same module may have a larger tree.
+fn export_model(model: &Growth) uses io {
+    if !model.ready || model.places == 0 || model.places > 32 { return; }
+    let width = tree_capacity(&model, 0);
+    if width == 0 || width > TREE_NODES { return; }
+    print_str("fn restore(model: &mut Growth) {\n    model.base = ");
+    print_uint(model.base);
+    print_str("u64;\n    model.places = ");
+    print_uint(model.places as u64);
+    print_str(";\n    model.used = ");
+    print_uint(model.used as u64);
+    print_str(";\n    let sizes = [");
+    for j in 0usize..model.places {
+        print_uint(model.trees[j].used as u64);
+        print_str("usize,");
+    }
+    print_str("];\n    let nodes = [\n");
+    for j in 0usize..model.places {
+        print_str("        [\n");
+        for i in 0usize..width {
+            let node = model.trees[j].nodes[i];
+            if i >= model.trees[j].used {
+                print_str("            leaf(0u64),\n");
+            } else if node.child == 0 {
+                print_str("            leaf(");
+                print_uint(node.value);
+                print_str("u64),\n");
+            } else {
+                print_str("            Node { col: ");
+                print_uint(node.col as u64);
+                print_str(", scale: ");
+                print_uint(node.scale);
+                print_str("u64, value: ");
+                print_uint(node.value);
+                print_str("u64, child: ");
+                print_uint(node.child as u64);
+                print_str(" },\n");
+            }
+        }
+        print_str("        ],\n");
+    }
+    print_str("    ];\n    for j in 0usize..sizes.len() {\n");
+    print_str("        model.trees[j].used = sizes[j];\n");
+    print_str("        for i in 0usize..");
+    print_uint(width as u64);
+    print_str(" { model.trees[j].nodes[i] = nodes[j][i]; }\n");
+    print_str("    }\n    model.ready = true;\n}\n");
+}

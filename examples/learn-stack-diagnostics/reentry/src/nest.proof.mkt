@@ -1,0 +1,291 @@
+pub lemma below(d: int, limit: int)
+    requires 0 <= d && d <= 4294967295 && 0 <= limit && limit <= 4294967295
+    ensures comparison(d, limit) == passes(d, limit)
+{
+    if limit == 4294967295 {
+        assert !comparison(d, limit);
+    } else {
+        assert successor(limit) == limit + 1;
+    }
+}
+
+lemma progress(x: Mark, y: Mark, k: int, d: int, e: int, r: int, seed: int, limit: int)
+    requires 0 <= d && d <= 4294967295 && 0 <= limit && limit <= 4294967295
+    requires ranked(x.phase as int, d, r, seed, limit)
+    requires allowed(x, k, y)
+    requires (if x.event == 1 { e == successor(d) } else { e == d })
+    requires x.event == 2 ==> passes(d, limit)
+    ensures ranked(y.phase as int, e, r + (if k == 9 { 1 } else { 0 }), seed, limit)
+{
+    if k == 9 {
+        assert x.phase == 2;
+        assert e == successor(seed) + r && e < limit;
+        assert successor(e) == successor(seed) + r + 1;
+        assert r + 1 <= bound(seed, limit);
+    } else if x.event == 1 {
+        assert x.phase == 0 && e == successor(seed) + r;
+    } else if x.event == 2 {
+        assert passes(d, limit);
+        assert d < limit && limit < 4294967295;
+    } else if y.phase != x.phase {
+        assert y.phase == 3;
+    }
+}
+
+// Project a matched return onto its saved caller. This is the only
+// case where consecutive rows need not be neighbors in the graph.
+lemma dispatch(p: Seq<Row>, a: Seq<Mark>, i: int, j: int)
+    requires p.len() == a.len() && 0 <= i && i < p.len() && 0 <= j && j < p.len()
+    requires forall |u in 0..p.len()| shape(p, a, u as int)
+    requires spine::edge(p, i, j)
+    ensures allowed(a[i], p[i].kind as int, a[j])
+{
+    assert shape(p, a, i);
+    if spine::resumes(p[i]) && j == i + 1 {} else {
+        assert spine::jumps(p[i]) && j == p[i].arg;
+    }
+}
+
+lemma onward(p: Seq<Row>, h: Seq<usize>, link: Seq<usize>, k: int)
+    requires 1 <= k && k < h.len() && h.len() == link.len()
+    requires h[k - 1] < p.len() && h[k] < p.len() && p[h[k - 1]].kind != 6
+    requires spine::dynamic(p, h, link, k)
+    ensures spine::edge(p, h[k - 1] as int, h[k] as int)
+{
+    let x = p[h[k - 1]];
+    if x.kind == 3 || x.kind == 7 || x.kind == 9 {
+        assert h[k] == x.arg;
+    } else if x.kind == 1 {
+        assert h[k] == x.arg;
+    } else if x.kind == 2 {
+        assert h[k] == x.arg || h[k] == h[k - 1] + 1;
+    } else {
+        assert h[k] == h[k - 1] + 1;
+    }
+}
+
+lemma prior(
+    p: Seq<Row>,
+    a: Seq<Mark>,
+    h: Seq<usize>,
+    link: Seq<usize>,
+    d: Seq<u32>,
+    limit: int,
+    n: int,
+    k: int,
+)
+    requires h.len() == link.len() && h.len() == d.len() && p.len() == a.len()
+    requires 1 <= k && k < n && n <= h.len()
+    requires forall |i in 0..n| h[i] < p.len()
+    requires forall |i in 1..n| spine::dynamic(p, h, link, i as int)
+    requires forall |i in 1..n| memory(p, a, h, link, d, limit, i as int)
+    ensures spine::dynamic(p, h, link, k) && memory(p, a, h, link, d, limit, k)
+    ensures forall |i in 0..k| h[i] < p.len()
+    ensures forall |i in 1..k| spine::dynamic(p, h, link, i as int)
+    ensures forall |i in 1..k| memory(p, a, h, link, d, limit, i as int)
+{}
+
+lemma count(p: Seq<Row>, h: Seq<usize>, k: int)
+    requires 0 <= k && k < h.len() && h[k] < p.len()
+    ensures spine::rounds(p, h, k + 1) == spine::rounds(p, h, k) + spine::increment(p[h[k]])
+{}
+
+lemma back(p: Seq<Row>, h: Seq<usize>, link: Seq<usize>, k: int, i: int, save: int)
+    requires h.len() == link.len() && 1 <= k && k < h.len()
+    requires spine::dynamic(p, h, link, k)
+    requires 0 <= i && i < p.len() && i == h[k - 1] && p[i].kind == 6
+    requires save == link[k - 1]
+    ensures 0 < save && save < k && h[save - 1] < p.len()
+    ensures p[h[save - 1]].kind == 3 && h[k] == h[save - 1] + 1
+{}
+
+lemma call(p: Seq<Row>, a: Seq<Mark>, i: int)
+    requires p.len() == a.len() && 0 <= i && i < p.len() && p[i].kind == 3
+    requires forall |u in 0..p.len()| shape(p, a, u as int)
+    ensures a[i].event == 0
+{
+    assert shape(p, a, i);
+}
+
+lemma data(
+    p: Seq<Row>,
+    a: Seq<Mark>,
+    h: Seq<usize>,
+    link: Seq<usize>,
+    d: Seq<u32>,
+    limit: int,
+    k: int,
+    i: int,
+)
+    requires p.len() == a.len() && h.len() == link.len() && h.len() == d.len()
+    requires 1 <= k && k < h.len() && 0 <= i && i < p.len() && i == h[k - 1]
+    requires memory(p, a, h, link, d, limit, k)
+    ensures (if a[i].event == 1 { d[k] == successor(d[k - 1] as int) } else { d[k] == d[k - 1] })
+    ensures a[i].event == 2 ==> passes(d[k - 1] as int, limit)
+{
+    if a[i].event == 2 {
+        assert a[h[k - 1]].event == 2;
+        assert passes(d[k - 1] as int, limit);
+    }
+}
+
+lemma restored(
+    p: Seq<Row>,
+    a: Seq<Mark>,
+    h: Seq<usize>,
+    link: Seq<usize>,
+    d: Seq<u32>,
+    limit: int,
+    k: int,
+    i: int,
+    save: int,
+)
+    requires p.len() == a.len() && h.len() == link.len() && h.len() == d.len()
+    requires 1 <= k && k < h.len() && 0 <= i && i < p.len() && i == h[k - 1]
+    requires 0 < save && save < k && save == link[k - 1] && p[i].kind == 6
+    requires memory(p, a, h, link, d, limit, k)
+    ensures d[k] == d[save - 1]
+{
+    assert p[h[k - 1]].kind == 6;
+}
+
+pub lemma finite(
+    p: Seq<Row>,
+    a: Seq<Mark>,
+    h: Seq<usize>,
+    link: Seq<usize>,
+    d: Seq<u32>,
+    limit: int,
+    n: int,
+)
+    requires p.len() > 0 && p[0].depth == 0 && p[0].base == 0
+    requires p.len() == a.len() && a[0].phase == 0
+    requires forall |i in 0..p.len()| spine::sites(p, i as int)
+    requires forall |i in 0..p.len()| spine::linear(p, i as int)
+    requires forall |i in 0..p.len()| spine::cross(p, i as int)
+    requires forall |i in 0..p.len()| shape(p, a, i as int)
+    requires 1 <= n && n <= h.len() && h[0] == 0 && h.len() == link.len() && link[0] == 0
+    requires d.len() == h.len() && 0 <= limit && limit <= 4294967295
+    requires forall |i in 0..n| h[i] < p.len()
+    requires forall |i in 1..n| spine::dynamic(p, h, link, i as int)
+    requires forall |i in 1..n| memory(p, a, h, link, d, limit, i as int)
+    ensures ranked(
+        a[h[n - 1]].phase as int,
+        d[n - 1] as int,
+        spine::rounds(p, h, n - 1),
+        d[0] as int,
+        limit,
+    )
+    ensures spine::rounds(p, h, n - 1) <= bound(d[0] as int, limit)
+    decreases n
+{
+    let seed = d[0] as int;
+    let k = n - 1;
+    let j = h[k] as int;
+    assert 0 <= j && j < p.len();
+    if n == 1 {
+        assert spine::rounds(p, h, 0) == 0;
+        assert bound(seed, limit) >= 0;
+    } else {
+        prior(p, a, h, link, d, limit, n, k);
+        let i = h[k - 1] as int;
+        assert 0 <= i && i < p.len();
+        data(p, a, h, link, d, limit, k, i);
+        count(p, h, k - 1);
+        if p[i].kind == 6 {
+            let save = link[k - 1] as int;
+            back(p, h, link, k, i, save);
+            restored(p, a, h, link, d, limit, k, i, save);
+            prior(p, a, h, link, d, limit, n, save);
+            let c = h[save - 1] as int;
+            assert 0 <= c && c < p.len() && p[c].kind == 3 && j == c + 1;
+            assert spine::edge(p, c, j);
+            dispatch(p, a, c, j);
+            spine::matched(p, h, link, k);
+            count(p, h, save - 1);
+            assert spine::rounds(p, h, k) == spine::rounds(p, h, save - 1);
+            finite(p, a, h, link, d, limit, save);
+            call(p, a, c);
+            assert a[c].event == 0;
+            progress(
+                a[c],
+                a[j],
+                3,
+                d[save - 1] as int,
+                d[k] as int,
+                spine::rounds(p, h, save - 1),
+                seed,
+                limit,
+            );
+        } else {
+            onward(p, h, link, k);
+            dispatch(p, a, i, j);
+            finite(p, a, h, link, d, limit, k);
+            progress(
+                a[i],
+                a[j],
+                p[i].kind as int,
+                d[k - 1] as int,
+                d[k] as int,
+                spine::rounds(p, h, k - 1),
+                seed,
+                limit,
+            );
+        }
+    }
+}
+
+// If the initial counter is unavailable, its maximum word value
+// realizes the largest possible allowance after the first increment.
+pub lemma universal(seed: int, limit: int)
+    requires 0 <= seed && seed <= 4294967295 && 0 <= limit && limit <= 4294967295
+    ensures 0 <= bound(seed, limit) && bound(seed, limit) <= bound(4294967295, limit)
+{
+    assert successor(seed) >= 0;
+    assert successor(4294967295) == 0;
+    if limit == 4294967295 {} else if successor(seed) < limit {} else {}
+}
+
+pub lemma safe(
+    p: Seq<Row>,
+    a: Seq<Mark>,
+    h: Seq<usize>,
+    link: Seq<usize>,
+    d: Seq<u32>,
+    limit: int,
+    n: int,
+    seed: int,
+    external: int,
+    live: int,
+    room: int,
+    active: int,
+)
+    requires p.len() > 0 && p[0].depth == 0 && p[0].base == 0
+    requires p.len() == a.len() && a[0].phase == 0
+    requires forall |i in 0..p.len()| spine::sites(p, i as int)
+    requires forall |i in 0..p.len()| spine::linear(p, i as int)
+    requires forall |i in 0..p.len()| spine::cross(p, i as int)
+    requires forall |i in 0..p.len()| shape(p, a, i as int)
+    requires 1 <= n && n <= h.len() && h[0] == 0 && h.len() == link.len() && link[0] == 0
+    requires d.len() == h.len() && 0 <= limit && limit <= 4294967295
+    requires forall |i in 0..n| h[i] < p.len()
+    requires forall |i in 1..n| spine::dynamic(p, h, link, i as int)
+    requires forall |i in 1..n| memory(p, a, h, link, d, limit, i as int)
+    requires seed == d[0] || seed == 4294967295
+    requires 0 <= live && 0 < external && 0 <= active && active <= 128 + external
+    requires active == 0 || p[h[n - 1]].kind == 8
+    requires live + 864 + 496 * bound(seed, limit) + external <= room
+    ensures 0 <= spine::rounds(p, h, n - 1) && spine::rounds(p, h, n - 1) <= bound(seed, limit)
+    ensures live <= live + spine::used(p, h, n - 1) + active
+        && live + spine::used(p, h, n - 1) + active <= room
+    ensures p[h[n - 1]].kind == 6 && link[n - 1] == 0
+        ==> live + spine::used(p, h, n - 1) + active == live
+{
+    finite(p, a, h, link, d, limit, n);
+    universal(d[0] as int, limit);
+    if seed == 4294967295 {} else {
+        assert seed == d[0];
+    }
+    assert spine::rounds(p, h, n - 1) <= bound(seed, limit);
+    spine::allowance(p, h, link, n, live, bound(seed, limit), 128 + external, active, room);
+}

@@ -1,0 +1,57 @@
+use widegap::Reading;
+use widegap::Fit;
+pub fn resolve(log: &[u64], y: u64, fast: bool, labels: &mut [i64]) -> bool {
+    let n = labels.len();
+    if n < 2 || n > 65 || log.len() != 2 * n || y > 1 {
+        return false;
+    }
+    let mut r = [Reading { lo: 0, hi: 0 }; 130];
+    let mut scratch = [Reading { lo: 0, hi: 0 }; 130];
+    let mut rows = [Fit { states: 0, lo: 0, hi: 0 }; 65];
+    let mut i = 0usize;
+    while i < log.len()
+        invariant i <= log.len()
+        decreases log.len() - i
+    {
+        if log[i] > 1 {
+            return false;
+        }
+        let v = log[i] as i64;
+        r[i] = if i == 1 { Reading { lo: 0, hi: 1 } } else { Reading { lo: v, hi: v } };
+        i = i + 1;
+    }
+    let m = widegap::fit(&r[0..log.len()], fast, &mut scratch[0..log.len()], &mut rows[0..n]);
+    if m != n {
+        return false;
+    }
+    let lo = widegap::extreme(&rows[0..n], true);
+    let hi = widegap::extreme(&rows[0..n], false);
+    let value = y as i64;
+    if lo != n
+        || hi != n
+        || rows[n - 1].states != n
+        || rows[n - 1].lo != value
+        || rows[n - 1].hi != value {
+        return false;
+    }
+    let fitted = widegap::realize(&r[0..log.len()], lo, value, &mut labels);
+    if !fitted || labels[0] != value {
+        return false;
+    }
+    let mut j = 0usize;
+    while j < n
+        invariant j <= n
+        invariant forall |k in 0..j| slot(log, labels, k as int)
+        decreases n - j
+    {
+        let a = log[j];
+        if a > 1 || a != log[n + j] || labels[j] != a as i64 {
+            return false;
+        }
+        proof {
+            include(log@, labels@, j as int);
+        }
+        j = j + 1;
+    }
+    true
+}

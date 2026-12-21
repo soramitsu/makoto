@@ -1,0 +1,76 @@
+// One joint table shared by every place of the numeral. A context
+// contributes its whole categorical value. A stream contributes its
+// current digit. Axes can occur in any order.
+#[derive(Copy)]
+struct Axis {
+    col: usize,
+    context: bool,
+    size: usize,
+    values: [u64; LEVELS],
+}
+
+struct Table {
+    base: usize,
+    places: usize,
+    arity: usize,
+    cells: usize,
+    axes: [Axis; SOURCES],
+    outputs: [u32; CAPACITY],
+}
+
+fn blank_axis() -> Axis {
+    Axis { col: 0, context: false, size: 0, values: [0; LEVELS] }
+}
+
+fn empty_model() -> Table {
+    Table { base: 0, places: 0, arity: 0, cells: 0,
+            axes: [blank_axis(); SOURCES], outputs: [0; CAPACITY] }
+}
+
+fn category(axis: &Axis, value: u64) -> usize {
+    let n = axis.size;
+    if n <= LEVELS {
+        for i in 0usize..n {
+            if axis.values[i] == value { return i; }
+        }
+    }
+    n
+}
+
+fn predict(model: &Table, row: &[u64; FIELDS]) -> Option<u32> {
+    let base = model.base;
+    let places = model.places;
+    let arity = model.arity;
+    let cells = model.cells;
+    if cells == 0 || cells > CAPACITY || arity > SOURCES { return None; }
+    if arity == 0 { return Some(model.outputs[0]); }
+    if base < 2 || base > LEVELS || places == 0 || places > 32 { return None; }
+    let mut word = 0u64;
+    let mut place = 1u64;
+    for p in 0usize..places {
+        if place == 0 || place > 4294967295 { return None; }
+        let mut key = 0usize;
+        for i in 0usize..arity {
+            let axis = model.axes[i];
+            let j = axis.col;
+            let s = axis.size;
+            if j >= FIELDS || s < 2 || s > LEVELS { return None; }
+            let value = row[j];
+            let digit = if axis.context {
+                category(&axis, value)
+            } else {
+                ((value / place) % (base as u64)) as% usize
+            };
+            if digit >= s { return None; }
+            key = key *% s +% digit;
+            if key >= cells { return None; }
+        }
+        if key >= CAPACITY { return None; }
+        let symbol = model.outputs[key] as u64;
+        if symbol >= (base as u64) { return None; }
+        word = word +% place *% symbol;
+        if word > 4294967295 { return None; }
+        place = place *% (base as u64);
+    }
+    Some(word as% u32)
+}

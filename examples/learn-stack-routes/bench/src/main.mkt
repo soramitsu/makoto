@@ -1,0 +1,458 @@
+use frames::Op;
+use guard::Evidence;
+use guard::Ownership;
+use guard::Window;
+
+fn main() -> u8
+    uses env, fs, io, alloc, time
+{
+    let mut file = [0u8; 4096];
+    let len = os_arg(1, &mut file);
+    if len <= 0 || len > 4096 {
+        return 2;
+    }
+    let mut buf: Vec<u8> = vec_new();
+    let reserved = vec_try_reserve(&mut buf, 143049202);
+    if !reserved {
+        return 4;
+    }
+    let mut k = 0usize;
+    while k < 143049202
+        invariant k <= 143049202 && capacity(buf) >= 143049202
+        decreases 143049202 - k
+    {
+        if buf.len() >= 143049202 {
+            return 4;
+        }
+        vec_push(&mut buf, 0u8);
+        k = k + 1;
+    }
+    if buf.len() != 143049202 {
+        return 4;
+    }
+
+    let i = read_file(&mut buf[0..17105393], &file[0..len as usize]);
+    let mut second = [0u8; 4096];
+    let other = os_arg(2, &mut second);
+    if other <= 0 || other > 4096 || i != 17105392 || buf.len() != 143049202 {
+        return 3;
+    }
+    let m = read_file(&mut buf[17105393..143049202], &second[0..other as usize]);
+    if m != 125943808 || buf.len() != 143049202 {
+        return 3;
+    }
+    measure(&mut buf[0..143049201])
+}
+
+fn read_file(buf: &mut [u8], file: &[u8]) -> usize
+    uses fs
+{
+    let n = buf.len();
+    let h = os_open(&file, file.len(), 0);
+    if h < 0 {
+        return 0;
+    }
+    let mut i = 0usize;
+    let mut done = false;
+    while i < n
+        invariant i <= n && buf.len() == n
+        decreases n - i
+    {
+        let m = os_read(h, &mut buf, i, n - i);
+        if m == 0 {
+            done = true;
+            break;
+        }
+        if m < 0 || m > 125943809 {
+            break;
+        }
+        let count = m as usize;
+        if count > n - i {
+            break;
+        }
+        i = i + count;
+    }
+    let status = os_close(h);
+    if !done || i >= n || status < 0 {
+        return 0;
+    }
+    i
+}
+
+fn slots() -> [usize; 20] {
+    return [
+        24,
+        25,
+        43,
+        47,
+        75,
+        75,
+        89,
+        89,
+        179,
+        179,
+        312,
+        372,
+        515,
+        515,
+        515,
+        544,
+        544,
+        544,
+        516,
+        516,
+    ];
+}
+fn evidence(i: usize) -> Evidence {
+    let s = Ownership {
+        low: 64,
+        pointer: 128,
+        high: 192,
+        residue: 0,
+        reciprocal: 1,
+        tag: 3,
+        owner: 8,
+        thread: 8,
+    };
+    let w = Window {
+        output: 96,
+        low: 32,
+        high: 100,
+        zone_low: 200,
+        zone_high: 300,
+        present: true,
+        unchanged: true,
+    };
+    if i < 4 {
+        return Evidence::Owner(s);
+    }
+    if i == 4 {
+        return Evidence::Advice(0, 7);
+    }
+    if i == 5 {
+        return Evidence::Advice(8192, 12);
+    }
+    if i == 6 {
+        return Evidence::Descriptor(1, true, false, true);
+    }
+    if i == 7 {
+        return Evidence::Descriptor(0, true, true, true);
+    }
+    if i == 8 {
+        return Evidence::Trace(true, 7, true, true, true);
+    }
+    if i == 9 {
+        return Evidence::Trace(true, 3, false, true, false);
+    }
+    if i == 10 {
+        return Evidence::Prepost(16, s, 4096, 4294967295, 14);
+    }
+    if i == 11 {
+        return Evidence::Thread(8, 16);
+    }
+    if i == 12 || i == 15 {
+        return Evidence::Wait(2, 0, 14, 14);
+    }
+    if i == 13 || i == 16 {
+        return Evidence::Wait(3, 4096, 4294967295, 14);
+    }
+    if i == 14 || i == 17 {
+        return Evidence::Mismatch(4096, 123, 7, w);
+    }
+    if i == 18 {
+        return Evidence::Wake(1, 0, 14, 14);
+    }
+    Evidence::Wake(3, 4096, 4294967295, 14)
+}
+
+fn modes() -> [usize; 20] {
+    let mut m = [0usize; 20];
+    let mut i = 0usize;
+    while i < 20
+        invariant i <= 20
+        decreases 20 - i
+    {
+        m[i] = guard::select(evidence(i));
+        i = i + 1;
+    }
+    m
+}
+
+fn caps() -> [usize; 20] {
+    return [
+        48,
+        48,
+        48,
+        48,
+        64,
+        64,
+        64,
+        96,
+        0,
+        176,
+        896,
+        32,
+        256,
+        880,
+        400,
+        192,
+        816,
+        336,
+        176,
+        800,
+    ];
+}
+fn show(k: &[u8], boot: &[u8]) -> bool
+    uses io
+{
+    let s = slots();
+    let t = modes();
+    let b = caps();
+    print_str("slot mode reached budget transfers guards returns tight");
+    println();
+    let mut p = [Op { kind: 255, arg: 0, depth: 99 }; 2048];
+    let mut grant = [0usize; 2048];
+    let mut ok = true;
+    let mut i = 0usize;
+    while i < 20
+        invariant i <= 20
+        decreases 20 - i
+    {
+        let a = routes::inspect(&k, &boot, s[i], t[i], b[i]);
+        let yes = routes::audit(&k, &boot, s[i], evidence(i), b[i], 32, 4096, &mut p, &mut grant);
+        let over = routes::audit(&k, &boot, s[i], evidence(i), b[i], 1, b[i], &mut p, &mut grant);
+        let wrong = routes::audit(
+            &k,
+            &boot,
+            s[i],
+            evidence((i + 9) % 20),
+            b[i],
+            0,
+            4096,
+            &mut p,
+            &mut grant,
+        );
+        if yes != t[i] || over != 0 || wrong != 0 {
+            return false;
+        }
+        if routes::unguarded(&k, &boot, s[i], t[i], 65536) {
+            return false;
+        }
+        print_uint(s[i] as u64);
+        print_str(" ");
+        print_uint(t[i] as u64);
+        let mut j = 0usize;
+        while j < 5
+            invariant j <= 5
+            decreases 5 - j
+        {
+            print_str(" ");
+            print_uint(a[j] as u64);
+            j = j + 1;
+        }
+        let mut tight = true;
+        if b[i] != 0 {
+            let small = routes::inspect(&k, &boot, s[i], t[i], b[i] - 1);
+            tight = small[0] == 0;
+        }
+        if a[0] == 0 || a[1] != b[i] || !tight {
+            ok = false;
+            print_str(" fail");
+        } else {
+            print_str(" yes");
+        }
+        println();
+        i = i + 1;
+    }
+    ok
+}
+
+fn corrupt(data: &mut [u8], pos: usize, slot: usize, mode: usize) -> bool {
+    if data.len() != 143049201 || pos >= data.len() {
+        return false;
+    }
+    let before = data[pos];
+    data[pos] = before +% 1u8;
+    let x = routes::inspect(&data[0..17105392], &data[17105393..143049201], slot, mode, 4096);
+    data[pos] = before;
+    x[0] == 0
+}
+
+fn controls(data: &mut [u8]) -> bool {
+    let boot = 17105393usize;
+    let dispatch = corrupt(&mut data, 2265672 + 515 * 24, 515, 11);
+    let wait = corrupt(&mut data, 0x97ce1c + 4, 544, 10);
+    let align = corrupt(&mut data, 0x44b760 + 36, 312, 8);
+    let branch = corrupt(&mut data, 9599428 + 20, 75, 1);
+    let thread_slot = corrupt(&mut data, boot + 16203776 + 104, 372, 7);
+    let current = corrupt(&mut data, boot + 16203776 + 0x4b8, 372, 7);
+    let binding = corrupt(&mut data, boot + 16203776 + 168, 312, 8);
+    let target = corrupt(&mut data, boot + 0x1b18a48, 312, 8);
+    let rpc = corrupt(&mut data, 0x20e3d8 + 0x118, 312, 8);
+    let helper = corrupt(&mut data, 0x3edc4c, 24, 14);
+    dispatch
+        && wait
+        && align
+        && branch
+        && thread_slot
+        && current
+        && binding
+        && target
+        && rpc
+        && helper
+}
+
+fn sample() -> bool {
+    let v = modes();
+    let expected = [14usize, 14, 14, 14, 1, 2, 3, 4, 5, 6, 8, 7, 9, 10, 11, 9, 10, 11, 12, 13];
+    let mut i = 0usize;
+    while i < 20
+        invariant i <= 20
+        decreases 20 - i
+    {
+        if v[i] != expected[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    let failed = guard::page(4096, 14, 14);
+    !failed
+        && guard::wake(6, 4096, failed) == 0
+        && guard::wait(3, 4096, failed, 0, 0, false) == 0
+        && guard::prepost(16, true, failed) == 0
+        && guard::descriptors(0, true, false, true) == 0
+        && guard::self_id(0, 24) == 0
+        && guard::advice(4096, 1) == 0
+        && guard::tracing(true, 9, true, true, false) == 0
+        && guard::wait(262146, 4096, false, 7, 7, true) == 0
+}
+example sample() admits true;
+
+// Compare fresh reconstruction with a graph checked once per group.
+// The complete image pair and every route choice stay fixed within a group.
+fn batch(k: &[u8], boot: &[u8], reuse: bool, seed: usize) -> u64 {
+    let s = slots();
+    let t = modes();
+    let b = caps();
+    let mut hash = 1u64;
+    let mut p = [Op { kind: 255, arg: 0, depth: 99 }; 2048];
+    let mut grant = [0usize; 2048];
+    let export = seed >= 12;
+    let mut round = 0usize;
+    while round < 16
+        invariant round <= 16
+        decreases 16 - round
+    {
+        let mut i = 0usize;
+        while i < 20
+            invariant i <= 20
+            decreases 20 - i
+        {
+            let mut report = [0usize; 5];
+            let mut j = 0usize;
+            while j < 12
+                invariant j <= 12
+                decreases 12 - j
+            {
+                if j == 0 || !reuse {
+                    if export {
+                        let mode = routes::audit(
+                            &k,
+                            &boot,
+                            s[i],
+                            evidence(i),
+                            b[i],
+                            0,
+                            4096,
+                            &mut p,
+                            &mut grant,
+                        );
+                        if mode != t[i] || !routes::fits(grant[0], 0, 4096) {
+                            return 0;
+                        }
+                        report = [mode, grant[0], p[0].arg, p[1].arg, p[2].arg];
+                    } else {
+                        report = routes::inspect(&k, &boot, s[i], t[i], b[i]);
+                    }
+                    if report[0] == 0 || report[1] != b[i] {
+                        return 0;
+                    }
+                }
+                let live = (seed % 128) + round * 8 + j;
+                if b[i] > 2048 {
+                    return 0;
+                }
+                let room = b[i] + (seed % 128) + round * 8 + 5;
+                let pass = routes::fits(report[1], live, room);
+                if pass != (j <= 5) {
+                    return 0;
+                }
+                let mut col = 0usize;
+                while col < 5
+                    invariant col <= 5
+                    decreases 5 - col
+                {
+                    hash = hash *% 37u64 +% (report[col] as u64);
+                    col = col + 1;
+                }
+                hash = hash *% 31u64 +% (if pass { live as u64 } else { room as u64 });
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+        round = round + 1;
+    }
+    hash
+}
+
+fn timed(k: &[u8], boot: &[u8], reuse: bool, i: usize) -> u64
+    uses io, time
+{
+    let start = os_steady_ms();
+    let h = batch(&k, &boot, reuse, i);
+    let end = os_steady_ms();
+    if start < 0 || end < start || h == 0 {
+        return 0;
+    }
+    if i >= 12 {
+        print_str("export-");
+    }
+    if reuse {
+        print_str("reuse ");
+    } else {
+        print_str("full ");
+    }
+    print_uint(i as u64);
+    print_str(" ");
+    print_int(end - start);
+    print_str(" ");
+    print_uint(h);
+    println();
+    h
+}
+fn measure(data: &mut [u8]) -> u8
+    uses io, time
+{
+    if data.len() != 143049201 || !sample() {
+        return 4;
+    }
+    let ok = controls(&mut data);
+    if !ok || !show(&data[0..17105392], &data[17105393..143049201]) {
+        return 5;
+    }
+    print_str("method trial ms checksum");
+    println();
+    let mut i = 0usize;
+    while i < 24
+        invariant i <= 24 && data.len() == 143049201
+        decreases 24 - i
+    {
+        let x = timed(&data[0..17105392], &data[17105393..143049201], i % 2 == 1, i);
+        let y = timed(&data[0..17105392], &data[17105393..143049201], i % 2 == 0, i);
+        if x == 0 || x != y {
+            return 6;
+        }
+        i = i + 1;
+    }
+    0
+}

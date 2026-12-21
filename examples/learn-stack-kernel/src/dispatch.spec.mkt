@@ -1,0 +1,98 @@
+use frames::Op;
+
+// Already in the kernel. A second supervisor entry or a breakpoint
+// cannot serve as a leaf here. A strict certificate has no open sites.
+pub fn admit(
+    p: &[Op],
+    b: &[usize],
+    g: &[u8],
+    external: usize,
+    callback: usize,
+    strict: bool,
+    live: usize,
+    capacity_bytes: usize,
+) -> bool
+    ensures result ==> p.len() == b.len() && p.len() == g.len() && p.len() > 0 && p[0].depth == 0
+    ensures result ==> b[0] as int + live as int <= capacity_bytes as int
+    ensures result ==> forall |j in 0..p.len()| flow::local(p, b, j as int)
+    ensures result ==> forall |j in 0..p.len()| flow::jump(p, b, j as int)
+    ensures result ==> forall |j in 0..p.len()| ports::shape(p, g, j as int)
+    ensures result
+        ==> forall |j in 0..p.len()|
+            ports::site(p, b, g, j as int, external as int, callback as int, strict)
+    ensures result ==> forall |j in 0..p.len()| g[j] != 4 && g[j] != 5 && (!strict || g[j] == 0);
+
+example admit([], [], [], 0, 0, true, 0, 0) forbids true;
+example admit([Op { kind: 6, arg: 0, depth: 0 }], [0], [0], 0, 0, true, 16, 16) admits true;
+example admit(
+    [Op { kind: 6, arg: 0, depth: 0 }],
+    [1],
+    [0],
+    0,
+    0,
+    true,
+    usize::MAX,
+    usize::MAX,
+) forbids true;
+example admit(
+    [Op { kind: 0, arg: 0, depth: 0 }, Op { kind: 6, arg: 0, depth: 0 }],
+    [0, 0],
+    [4, 0],
+    0,
+    0,
+    true,
+    0,
+    0,
+) forbids true;
+example admit([Op { kind: 1, arg: 0, depth: 0 }], [0], [5], 0, 0, false, 0, 0) forbids true;
+example admit([Op { kind: 1, arg: 0, depth: 0 }], [16], [7], 0, 16, false, 16, 32) admits true;
+example admit([Op { kind: 1, arg: 0, depth: 0 }], [16], [7], 0, 16, true, 16, 32) forbids true;
+example admit([Op { kind: 1, arg: 0, depth: 0 }], [16], [7], 0, 17, false, 16, 32) forbids true;
+example admit(
+    [
+        Op { kind: 4, arg: 32, depth: 0 },
+        Op { kind: 0, arg: 0, depth: 32 },
+        Op { kind: 5, arg: 32, depth: 32 },
+        Op { kind: 6, arg: 0, depth: 0 },
+    ],
+    [96, 96, 96, 96],
+    [0, 6, 0, 0],
+    0,
+    64,
+    false,
+    16,
+    112,
+) admits true;
+example admit(
+    [
+        Op { kind: 4, arg: 32, depth: 0 },
+        Op { kind: 0, arg: 0, depth: 32 },
+        Op { kind: 5, arg: 32, depth: 32 },
+        Op { kind: 6, arg: 0, depth: 0 },
+    ],
+    [96, 96, 96, 96],
+    [0, 6, 0, 0],
+    0,
+    64,
+    false,
+    16,
+    111,
+) forbids true;
+example admit(
+    [
+        Op { kind: 4, arg: 32, depth: 0 },
+        Op { kind: 3, arg: 4, depth: 32 },
+        Op { kind: 5, arg: 32, depth: 32 },
+        Op { kind: 6, arg: 0, depth: 0 },
+        Op { kind: 4, arg: 16, depth: 0 },
+        Op { kind: 5, arg: 16, depth: 16 },
+        Op { kind: 6, arg: 0, depth: 0 },
+    ],
+    [48, 48, 48, 48, 16, 16, 16],
+    [0, 0, 0, 0, 0, 0, 0],
+    0,
+    0,
+    true,
+    32,
+    80,
+) admits true;

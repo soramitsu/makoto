@@ -1,0 +1,94 @@
+lemma lookup(p: Seq<Step>, i: int, limit: int)
+    requires 0 <= i && i < p.len()
+    requires forall |j in 0..p.len()| local(p,j as int,limit)
+    requires forall |j in 0..p.len()| target(p,j as int)
+    ensures local(p,i,limit) && target(p,i)
+{}
+
+lemma transfer(p: Seq<Step>, i: int, j: int, limit: int)
+    requires 0 <= i && i < p.len() && local(p,i,limit) && target(p,i)
+    requires 0 <= j && j < p.len() && edge(p,i,j)
+    ensures p[j].depth == after(p[i])
+{
+    if p[i].kind == 1 || p[i].kind == 7 || (p[i].kind == 2 && j == p[i].arg) {
+        assert j == p[i].arg;
+        assert p[j].depth == p[i].depth;
+    } else {
+        assert j == i+1;
+    }
+}
+
+lemma current(p: Seq<Step>, i: int, limit: int, live: int, closed: bool)
+    requires 0 <= i && i < p.len()
+    requires forall |j in 0..p.len()| local(p,j as int,limit)
+    requires forall |j in 0..p.len()| gate(p,j as int,live,closed)
+    ensures 0 <= after(p[i]) && after(p[i]) <= limit
+    ensures p[i].kind == 6 ==> after(p[i]) == 0
+    ensures (p[i].kind == 3 || p[i].kind >= 8) ==> !closed && after(p[i]) <= live
+{
+    assert local(p,i,limit);
+    assert gate(p,i,live,closed);
+}
+
+lemma displacement(p: Seq<Step>, h: Seq<usize>, n: int)
+    requires 1 <= n && n <= h.len() && h[n-1] < p.len()
+    ensures used(p,h,n) == used(p,h,n-1) + after(p[h[n-1]]) - p[h[n-1]].depth
+{
+    let i = h[n-1] as int;
+    if p[i].kind == 4 {
+        assert used(p,h,n) == used(p,h,n-1) + p[i].arg;
+    } else if p[i].kind == 5 {
+        assert used(p,h,n) == used(p,h,n-1) - p[i].arg;
+    } else {
+        assert used(p,h,n) == used(p,h,n-1);
+    }
+}
+
+// Includes conditional prologues, loops of arbitrary length and
+// tail transfers between system routines. Reaching a gate in strict
+// mode contradicts its certificate.
+pub lemma bound(p: Seq<Step>, h: Seq<usize>, n: int, limit: int, live: int, closed: bool)
+    requires p.len() > 0 && p[0].depth == 0
+    requires forall |j in 0..p.len()| local(p,j as int,limit)
+    requires forall |j in 0..p.len()| target(p,j as int)
+    requires forall |j in 0..p.len()| gate(p,j as int,live,closed)
+    requires 1 <= n && n <= h.len() && h[0] == 0
+    requires forall |k in 0..n| h[k] < p.len()
+    requires forall |k in 1..n| edge(p,h[k-1] as int,h[k] as int)
+    ensures 0 <= used(p,h,n) && used(p,h,n) <= limit
+    ensures used(p,h,n) == after(p[h[n-1]])
+    ensures p[h[n-1]].kind == 6 ==> used(p,h,n) == 0
+    ensures (p[h[n-1]].kind == 3 || p[h[n-1]].kind >= 8) ==> !closed && used(p,h,n) <= live
+    decreases n
+{
+    let i = h[n-1] as int;
+    assert 0 <= i && i < p.len();
+    if n > 1 {
+        bound(p,h,n-1,limit,live,closed);
+        let j = h[n-2] as int;
+        assert 0 <= j && j < p.len();
+        lookup(p,j,limit);
+        assert edge(p,h[n-1-1] as int,h[n-1] as int);
+        transfer(p,j,i,limit);
+    } else {
+        assert i == 0;
+        assert used(p,h,n-1) == 0;
+    }
+    assert used(p,h,n-1) == p[i].depth;
+    displacement(p,h,n);
+    assert used(p,h,n) == after(p[i]);
+    current(p,i,limit,live,closed);
+}
+
+// An arbitrary nested allocator prefix may use up to extra bytes.
+// Only the live stack at this transfer survives, not all previous
+// calls or all previously freed boxes.
+pub lemma compose_step(visitor: int, caller: int, limit: int, live: int,
+                       extra: int, capacity: int, used_here: int,
+                       nested: int, open_call: bool)
+    requires 0 <= caller && 0 <= used_here && used_here <= limit
+    requires visitor <= capacity && caller+limit <= capacity
+    requires open_call ==> used_here <= live && caller+live+extra <= capacity
+    requires 0 <= nested && (if open_call { nested <= extra } else { nested == 0 })
+    ensures 0 <= caller+used_here+nested && caller+used_here+nested <= capacity
+{}

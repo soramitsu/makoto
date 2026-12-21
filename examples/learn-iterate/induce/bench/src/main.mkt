@@ -1,0 +1,277 @@
+use partition::Node;
+use partition::Sample;
+
+// Distinct noisy observations from a nonlinear sign recurrence. The
+// first eight rows pin all four labels. Additional rows widen the grid.
+fn noisy(i: usize) -> Sample
+    requires i < 128
+{
+    let group = i % 4;
+    let x = 4 + ((i / 8) as i32);
+    let positive = group == 1 || group == 3;
+    let lo = if positive {
+        if i % 8 < 4 { 1i32 } else { 0i32 }
+    } else {
+        if i % 8 < 4 { -2i32 } else { -1i32 }
+    };
+    Sample {
+        x: if group == 1 || group == 2 { x } else { -x },
+        y: if group < 2 { -4 } else { 4 },
+        low: lo,
+        high: lo + 1,
+    }
+}
+
+// The first two remaining outputs always disagree. One split per
+// adjacent pair gives a deliberately unbalanced tree.
+fn stripe(i: usize) -> Sample
+    requires i < 128
+{
+    let x = (i as i32) * 4;
+    let z = if i % 2 == 0 { -3i32 } else { 5i32 };
+    Sample { x: x, y: 1, low: z, high: z }
+}
+
+fn digest(t: &[Node], n: usize) -> u64
+    requires n <= t.len()
+{
+    let mut h = 1u64;
+    let mut i = 0usize;
+    while i < n
+        invariant i <= n
+        decreases n - i
+    {
+        let v = t[i];
+        h = h *% 37u64 +% (v.axis as u64);
+        h = h *% 37u64 +% (v.cut as% u64);
+        h = h *% 37u64 +% (v.a as u64);
+        h = h *% 37u64 +% (v.b as u64);
+        h = h *% 37u64 +% (v.low as% u64);
+        h = h *% 37u64 +% (v.high as% u64);
+        i = i + 1;
+    }
+    h
+}
+
+fn batch(rows: &mut [Sample], count: usize, deep: bool, fast: bool) -> u64 {
+    if rows.len() < 8 || rows.len() > 128 {
+        return 0;
+    }
+    let size = rows.len();
+    let mut t = [Node { axis: 0, cut: 0, a: 0, b: 0, low: 0, high: 0 }; 255];
+    let mut label = [0usize; 128];
+    let mut j = 0usize;
+    while j < size
+        invariant j <= size && rows.len() == size
+        decreases size - j
+    {
+        rows[j] = if deep { stripe(j) } else { noisy(j) };
+        j = j + 1;
+    }
+    let mut h = 1u64;
+    let mut i = 0usize;
+    while i < count
+        invariant i <= count && rows.len() == size
+        decreases count - i
+    {
+        let d = (i % 2) as i32;
+        if deep {
+            rows[0] = Sample { x: d, y: 1, low: -3, high: -3 };
+        } else {
+            rows[0] = Sample { x: -4 - d, y: -4, low: -2, high: -1 };
+        }
+        let f = partition::learn(&rows, &mut t, &mut label[0..size], fast);
+        let expected = if deep { size * 2 - 1 } else { 7usize };
+        if f.status != 2 || f.used != expected || f.used > t.len() {
+            return 0;
+        }
+        let mut path = [1i32, 2, 0, 0, 0, 0, 0];
+        if deep {
+            path[0] = (size as i32) * 4 - 3;
+        }
+        let filled = partition::rollout(&t, f.used, &mut path);
+        if filled != 7 || path[2] != (if deep { 5i32 } else { -1i32 }) {
+            return 0;
+        }
+        h = h *% 37u64 +% digest(&t, f.used);
+        h = h *% 37u64 +% (path[6] as% u64);
+        i = i + 1;
+    }
+    h
+}
+
+fn smoke(deep: bool) -> bool {
+    let mut rows = [Sample { x: 0, y: 0, low: 0, high: 0 }; 8];
+    let a = batch(&mut rows, 3, deep, true);
+    let b = batch(&mut rows, 3, deep, false);
+    a != 0 && a == b
+}
+
+example smoke(true) admits true;
+example smoke(false) admits true;
+example batch([] => [], 2, false, true) admits 0;
+
+fn timed(size: usize, count: usize, deep: bool, fast: bool, out: &mut u64) -> i64
+    uses time
+    requires size <= 128
+{
+    let mut rows = [Sample { x: 0, y: 0, low: 0, high: 0 }; 128];
+    let start = os_steady_ms();
+    let h = batch(&mut rows[0..size], count, deep, fast);
+    let end = os_steady_ms();
+    out = h;
+    if start < 0 || end <= start || h == 0 {
+        return -1;
+    }
+    end - start
+}
+
+fn compare(size: usize, count: usize, deep: bool) -> bool
+    uses io, time
+    requires size <= 128
+{
+    let mut i = 0usize;
+    while i < 12
+        invariant i <= 12
+        decreases 12 - i
+    {
+        let fast = i % 2 == 1;
+        let mut a = 0u64;
+        let mut b = 0u64;
+        let x = timed(size, count, deep, fast, &mut a);
+        let y = timed(size, count, deep, !fast, &mut b);
+        if x < 0 || y < 0 || a != b {
+            return false;
+        }
+        if deep {
+            print_str("stripe ");
+        } else {
+            print_str("noisy ");
+        }
+        print_uint(size as u64);
+        print_str(" ");
+        print_uint(count as u64);
+        print_str(" ");
+        print_uint(i as u64);
+        print_str(" ");
+        print_int(if fast { y } else { x });
+        print_str(" ");
+        print_int(if fast { x } else { y });
+        print_str(" ");
+        print_uint(a);
+        println();
+        i = i + 1;
+    }
+    true
+}
+
+// Twelve exact stripes induce eleven successive splits in training order.
+fn no_configured_depth() -> bool {
+    let mut rows = [Sample { x: 0, y: 0, low: 0, high: 0 }; 12];
+    let mut i = 0usize;
+    while i < 12
+        invariant i <= 12
+        decreases 12 - i
+    {
+        let z = if i % 2 == 0 { -7i32 } else { 13i32 };
+        rows[i] = Sample { x: (i as i32) * 6, y: 1, low: z, high: z };
+        i = i + 1;
+    }
+    let mut labels = [0usize; 12];
+    let mut t = [Node { axis: 0, cut: 0, a: 0, b: 0, low: 0, high: 0 }; 23];
+    let mut slow = [Node { axis: 0, cut: 0, a: 0, b: 0, low: 0, high: 0 }; 23];
+    let f = partition::learn(&rows, &mut t, &mut labels, true);
+    let g = partition::learn(&rows, &mut slow, &mut labels, false);
+    if !(f.status == 2 && f.used == 23 && g.status == 2 && g.used == 23) {
+        return false;
+    }
+    let mut j = 0usize;
+    while j < 23
+        invariant j <= 23
+        decreases 23 - j
+    {
+        let v = t[j];
+        let w = slow[j];
+        if !(v.axis == w.axis
+            && v.cut == w.cut
+            && v.a == w.a
+            && v.b == w.b
+            && v.low == w.low
+            && v.high == w.high) {
+            return false;
+        }
+        j = j + 1;
+    }
+    let mut k = 0usize;
+    while k < 12
+        invariant k <= 12
+        decreases 12 - k
+    {
+        let idx = partition::predict(&t, 23, (k as i32) * 6 + 1, 777);
+        if !(idx < 23) {
+            return false;
+        }
+        if !(t[idx].low == rows[k].low && t[idx].high == rows[k].high) {
+            return false;
+        }
+        k = k + 1;
+    }
+    true
+}
+
+fn controls() -> bool {
+    let conflict = [Sample { x: 1, y: 1, low: 1, high: 3 }, Sample { x: 1, y: 1, low: 4, high: 7 }];
+    let uncertain = [
+        Sample { x: -1, y: 1, low: 1, high: 4 },
+        Sample { x: 1, y: 1, low: 3, high: 7 },
+    ];
+    let different = [
+        Sample { x: -1, y: 1, low: 1, high: 3 },
+        Sample { x: 1, y: 1, low: 4, high: 7 },
+    ];
+    let mut t = [Node { axis: 0, cut: 0, a: 0, b: 0, low: 0, high: 0 }];
+    let mut labels = [0usize; 2];
+    let a = partition::learn(&conflict, &mut t, &mut labels, true);
+    let b = partition::learn(&different, &mut t, &mut labels, false);
+    let c = partition::learn(&uncertain, &mut t, &mut labels, true);
+    let mut path = [1i32, 2, 17];
+    let k = partition::rollout(&t, c.used, &mut path);
+    if a.status != 1
+        || a.a != 1
+        || a.b != 0
+        || b.status != 0
+        || c.status != 2
+        || k != 2
+        || path[2] != 17
+        || t[0].low != 3
+        || t[0].high != 4 {
+        return false;
+    }
+    t[0] = Node { axis: 0, cut: 0, a: 1, b: 0, low: 3, high: 3 };
+    if partition::audit(&uncertain, &t, 1) {
+        return false;
+    }
+    t[0] = Node { axis: 1, cut: 1, a: 0, b: 0, low: 0, high: 0 };
+    partition::predict(&t, 1, -1, 3) == 1
+}
+
+example controls() admits true;
+example no_configured_depth() admits true;
+
+fn main() -> u8
+    uses io, time
+{
+    if !smoke(false) || !smoke(true) || !controls() || !no_configured_depth() {
+        return 1;
+    }
+    if !compare(8, 32768, false) {
+        return 2;
+    }
+    if !compare(128, 1024, false) {
+        return 3;
+    }
+    if !compare(32, 1024, true) {
+        return 4;
+    }
+    0
+}

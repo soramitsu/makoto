@@ -1,0 +1,1201 @@
+fn copy_roots(pool: &[usize], start: usize, row: &mut [usize])
+    requires start + row.len() <= pool.len()
+    ensures row@ == pool@.subrange(start as int, start + row.len())
+{
+    let mut j: usize = 0;
+    while j < row.len()
+        invariant j <= row.len()
+        invariant forall |k in 0..j| row[k] == pool[start + k]
+        decreases row.len() - j
+    {
+        row[j] = pool[start + j];
+        j = j + 1;
+    }
+    proof {
+        window(pool@, row@, start as int);
+    }
+}
+
+fn copy_seed(pool: &[i128], start: usize, row: &mut [i128])
+    requires start + row.len() <= pool.len()
+    ensures row@ == pool@.subrange(start as int, start + row.len())
+{
+    let mut j: usize = 0;
+    while j < row.len()
+        invariant j <= row.len()
+        invariant forall |k in 0..j| row[k] == pool[start + k]
+        decreases row.len() - j
+    {
+        row[j] = pool[start + j];
+        j = j + 1;
+    }
+    proof {
+        seed_window(pool@, row@, start as int);
+    }
+}
+
+fn step(
+    code: &[Op],
+    roots: &[usize],
+    seeds: &[i128],
+    e: Observation,
+    seed: &mut [i128],
+    state: &mut [i128],
+    work: &mut [i128],
+) -> bool
+    requires state.len() == roots.len() && seed.len() == roots.len()
+    requires e.seed + roots.len() <= seeds.len()
+    ensures result ==> seed@ == seeds@.subrange(e.seed as int, e.seed + roots.len())
+    ensures result
+        ==> forall |j in 0..state.len()|
+            state[j]
+                == dag::state_at(
+                    code,
+                    roots,
+                    seeds@.subrange(e.seed as int, e.seed + roots.len()),
+                    e.tick as int,
+                    j,
+                )
+{
+    copy_seed(&seeds, e.seed, &mut seed);
+    let ok = dag::run(&code, &roots, &seed, e.tick, &mut state, &mut work);
+    ok
+}
+
+// A mismatch is conclusive. A transition that cannot be evaluated is
+// inconclusive and must never be counted as evidence against a model.
+fn judge(
+    code: &[Op],
+    roots: &[usize],
+    seeds: &[i128],
+    log: &[Observation],
+    shared: bool,
+    seed: &mut [i128],
+    state: &mut [i128],
+    work: &mut [i128],
+) -> u8
+    requires state.len() == roots.len() && seed.len() == roots.len()
+    ensures result <= 2
+    ensures result == 1 ==> !explains(code, roots, seeds, log)
+    ensures result == 2 ==> explains(code, roots, seeds, log)
+{
+    let mut base: usize = 0;
+    let mut time: usize = 0;
+    let mut i: usize = 0;
+    while i < log.len()
+        invariant i <= log.len()
+        invariant i > 0 ==> base + roots.len() <= seeds.len()
+        invariant i > 0 ==> seed@ == seeds@.subrange(base as int, base + roots.len())
+        invariant i > 0
+            ==> forall |j in 0..state.len()|
+                state[j]
+                    == dag::state_at(
+                        code,
+                        roots,
+                        seeds@.subrange(base as int, base + roots.len()),
+                        time as int,
+                        j,
+                    )
+        invariant forall |k in 0..i| recorded(code, roots, seeds, log[k])
+        decreases log.len() - i
+    {
+        let e = log[i];
+        if e.channel >= state.len() || e.seed > seeds.len() || seeds.len() - e.seed < roots.len() {
+            return 0;
+        }
+        // Only reuse a row within this candidate and episode. Equal
+        // ticks need no work. A backwards request starts from the seed.
+        if !shared || i == 0 || e.seed != base || e.tick < time {
+            let ok = step(&code, &roots, &seeds, e, &mut seed, &mut state, &mut work);
+            if !ok {
+                return 0;
+            }
+            base = e.seed;
+        } else if e.tick > time {
+            let ok = dag::resume(&code, &roots, &seed, time, e.tick, &mut state, &mut work);
+            if !ok {
+                return 0;
+            }
+        }
+        time = e.tick;
+        proof {
+            assert e.seed == base;
+            cell(code@, roots@, seeds@, e, state@);
+        }
+        if state[e.channel] != e.value {
+            proof {
+                assert !recorded(code, roots, seeds, log[i]);
+                miss(code@, roots@, seeds@, log@, i as int);
+            }
+            return 1;
+        }
+        proof {
+            assert recorded(code, roots, seeds, log[i]);
+            extend_log(code@, roots@, seeds@, log@, i as int);
+        }
+        i = i + 1;
+    }
+    2
+}
+
+fn trial(
+    code: &[Op],
+    pool: &[usize],
+    starts: &[usize],
+    seeds: &[i128],
+    log: &[Observation],
+    k: usize,
+    shared: bool,
+    roots: &mut [usize],
+    seed: &mut [i128],
+    state: &mut [i128],
+    work: &mut [i128],
+) -> u8
+    requires state.len() == roots.len()
+        && seed.len() == roots.len()
+        && roots.len() > 0
+        && k < starts.len()
+    ensures result <= 2
+    ensures result == 1 ==> !fits(code, pool, starts, seeds, log, roots.len(), k as int)
+    ensures result == 2 ==> fits(code, pool, starts, seeds, log, roots.len(), k as int)
+    ensures result == 2
+        ==> starts[k] + roots.len() <= pool.len()
+            && roots@ == pool@.subrange(starts[k] as int, starts[k] + roots.len())
+{
+    let p = starts[k];
+    if p > pool.len() || pool.len() - p < roots.len() {
+        return 0;
+    }
+    copy_roots(&pool, p, &mut roots);
+    if !dag::proves(&code, &roots, &roots) {
+        return 0;
+    }
+    let r = judge(&code, &roots, &seeds, &log, shared, &mut seed, &mut state, &mut work);
+    proof {
+        assert roots@ == pool@.subrange(p as int, p + roots.len());
+        assert fits(code, pool, starts, seeds, log, roots.len(), k as int)
+            == explains(code, roots, seeds, log);
+    }
+    r
+}
+
+// Validate the entire log before short-circuiting on any contradiction.
+fn valid_log(log: &[Observation], width: usize, size: usize) -> bool
+    ensures result
+        ==> forall |i in 0..log.len()| log[i].channel < width && log[i].seed + width <= size
+{
+    let mut i: usize = 0;
+    while i < log.len()
+        invariant i <= log.len()
+        invariant forall |k in 0..i| log[k].channel < width && log[k].seed + width <= size
+        decreases log.len() - i
+    {
+        let e = log[i];
+        if e.channel >= width || e.seed > size || size - e.seed < width {
+            return false;
+        }
+        proof {
+            assert forall |k in 0..i + 1| log[k].channel < width && log[k].seed + width <= size by {
+                if k < i {
+                    assert log[k].channel < width && log[k].seed + width <= size;
+                } else {
+                    assert k == i;
+                }
+            };
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn invalid() -> Decision
+    ensures result.status == 0
+{
+    Decision { status: 0, first: 0, other: 0 }
+}
+
+pub fn learn(
+    code: &[Op],
+    pool: &[usize],
+    starts: &[usize],
+    seeds: &[i128],
+    log: &[Observation],
+    shared: bool,
+    roots: &mut [usize],
+    seed: &mut [i128],
+    state: &mut [i128],
+    work: &mut [i128],
+) -> Decision {
+    if roots.len() == 0
+        || starts.len() == 0
+        || roots.len() != seed.len()
+        || roots.len() != state.len()
+        || work.len() < code.len() {
+        return invalid();
+    }
+    if !valid_log(&log, roots.len(), seeds.len()) {
+        return invalid();
+    }
+    let mut i: usize = 0;
+    let mut first = starts.len();
+    let mut other = starts.len();
+    while i < starts.len()
+        invariant i <= starts.len()
+        invariant first == starts.len() || first < i
+        invariant other == starts.len() || (first < other && other < i)
+        invariant first < i ==> fits(code, pool, starts, seeds, log, roots.len(), first as int)
+        invariant other < i ==> fits(code, pool, starts, seeds, log, roots.len(), other as int)
+        invariant other == starts.len()
+            ==> forall |k in 0..i|
+                k != first ==> !fits(code, pool, starts, seeds, log, roots.len(), k)
+        decreases starts.len() - i
+    {
+        let r = trial(
+            &code,
+            &pool,
+            &starts,
+            &seeds,
+            &log,
+            i,
+            shared,
+            &mut roots,
+            &mut seed,
+            &mut state,
+            &mut work,
+        );
+        if r == 0 {
+            return invalid();
+        }
+        if r == 2 {
+            if first == starts.len() {
+                proof {
+                    assert forall |k in 0..i + 1|
+                        k != i ==> !fits(code, pool, starts, seeds, log, roots.len(), k) by {
+                        if k != i {
+                            assert k < i && k != first;
+                            excluded(
+                                code@,
+                                pool@,
+                                starts@,
+                                seeds@,
+                                log@,
+                                roots.len(),
+                                i as int,
+                                first as int,
+                                k,
+                            );
+                        }
+                    };
+                }
+                first = i;
+            } else if other == starts.len() {
+                other = i;
+            }
+        } else if other == starts.len() {
+            proof {
+                assert r == 1;
+                assert forall |k in 0..i + 1|
+                    k != first ==> !fits(code, pool, starts, seeds, log, roots.len(), k) by {
+                    if k < i && k != first {
+                        excluded(
+                            code@,
+                            pool@,
+                            starts@,
+                            seeds@,
+                            log@,
+                            roots.len(),
+                            i as int,
+                            first as int,
+                            k,
+                        );
+                    } else if k != first {
+                        assert k == i;
+                    }
+                };
+            }
+        }
+        i = i + 1;
+    }
+    if first == starts.len() {
+        proof {
+            assert other == starts.len();
+            assert forall |k in 0..starts.len()|
+                !fits(code, pool, starts, seeds, log, roots.len(), k) by {
+                assert k != first;
+                excluded(
+                    code@,
+                    pool@,
+                    starts@,
+                    seeds@,
+                    log@,
+                    roots.len(),
+                    i as int,
+                    first as int,
+                    k,
+                );
+            };
+        }
+        return Decision { status: 1, first: 0, other: 0 };
+    }
+    if other != starts.len() {
+        return Decision { status: 3, first: first, other: other };
+    }
+    let p = starts[first];
+    proof {
+        assert fits(code, pool, starts, seeds, log, roots.len(), first as int);
+        assert p + roots.len() <= pool.len();
+    }
+    copy_roots(&pool, p, &mut roots);
+    proof {
+        assert explains(code, roots, seeds, log);
+    }
+    Decision { status: 2, first: first, other: 0 }
+}
+
+fn unknown() -> Estimate
+    ensures !result.known
+{
+    Estimate { known: false, witness: 0, value: 0 }
+}
+
+fn project(
+    code: &[Op],
+    pool: &[usize],
+    starts: &[usize],
+    seeds: &[i128],
+    k: usize,
+    q: Observation,
+    roots: &[usize],
+    seed: &mut [i128],
+    state: &mut [i128],
+    work: &mut [i128],
+) -> Option<i128>
+    requires state.len() == roots.len()
+        && seed.len() == roots.len()
+        && roots.len() > 0
+        && k < starts.len()
+    requires q.channel < roots.len() && q.seed + roots.len() <= seeds.len()
+    requires starts[k] + roots.len() <= pool.len()
+        && roots@ == pool@.subrange(starts[k] as int, starts[k] + roots.len())
+    ensures match result {
+        Some(z) => z == projected(code, pool, starts, seeds, roots.len(), k as int, q),
+        None => true,
+    }
+{
+    let ok = step(&code, &roots, &seeds, q, &mut seed, &mut state, &mut work);
+    if !ok {
+        return None;
+    }
+    proof {
+        entry(
+            code@,
+            roots@,
+            seeds@.subrange(q.seed as int, q.seed + roots.len()),
+            q.tick as int,
+            state@,
+            q.channel as int,
+        );
+        assert state[q.channel] == projected(code, pool, starts, seeds, roots.len(), k as int, q);
+    }
+    Some(state[q.channel])
+}
+
+pub fn estimate(
+    code: &[Op],
+    pool: &[usize],
+    starts: &[usize],
+    seeds: &[i128],
+    log: &[Observation],
+    q: Observation,
+    roots: &mut [usize],
+    seed: &mut [i128],
+    state: &mut [i128],
+    work: &mut [i128],
+) -> Estimate {
+    if roots.len() == 0
+        || starts.len() == 0
+        || roots.len() != seed.len()
+        || roots.len() != state.len()
+        || work.len() < code.len() {
+        return unknown();
+    }
+    if !valid_log(&log, roots.len(), seeds.len()) {
+        return unknown();
+    }
+    if q.channel >= roots.len() || q.seed > seeds.len() || seeds.len() - q.seed < roots.len() {
+        return unknown();
+    }
+    let mut i: usize = 0;
+    let mut first = starts.len();
+    let mut value = 0i128;
+    while i < starts.len()
+        invariant i <= starts.len()
+        invariant first == starts.len() || first < i
+        invariant first < i ==> fits(code, pool, starts, seeds, log, roots.len(), first as int)
+        invariant forall |k in 0..i|
+            supports(code, pool, starts, seeds, log, roots.len(), q, first as int, value as int, k)
+        decreases starts.len() - i
+    {
+        let r = trial(
+            &code,
+            &pool,
+            &starts,
+            &seeds,
+            &log,
+            i,
+            true,
+            &mut roots,
+            &mut seed,
+            &mut state,
+            &mut work,
+        );
+        if r == 0 {
+            return unknown();
+        }
+        if r == 2 {
+            let pred = project(
+                &code,
+                &pool,
+                &starts,
+                &seeds,
+                i,
+                q,
+                &roots,
+                &mut seed,
+                &mut state,
+                &mut work,
+            );
+            let z = match pred {
+                Some(x) => x,
+                None => {
+                    return unknown();
+                },
+            };
+            if first == starts.len() {
+                proof {
+                    reset(
+                        code@,
+                        pool@,
+                        starts@,
+                        seeds@,
+                        log@,
+                        roots.len(),
+                        q,
+                        i as int,
+                        value as int,
+                        z as int,
+                    );
+                }
+                first = i;
+                value = z;
+            } else if z != value {
+                return unknown();
+            }
+            proof {
+                same_cell(
+                    code@,
+                    pool@,
+                    starts@,
+                    seeds@,
+                    log@,
+                    roots.len(),
+                    q,
+                    i as int,
+                    first as int,
+                    value as int,
+                );
+            }
+        } else {
+            proof {
+                assert r == 1;
+                different_log(
+                    code@,
+                    pool@,
+                    starts@,
+                    seeds@,
+                    log@,
+                    roots.len(),
+                    q,
+                    i as int,
+                    first as int,
+                    value as int,
+                );
+            }
+        }
+        proof {
+            assert supports(
+                code,
+                pool,
+                starts,
+                seeds,
+                log,
+                roots.len(),
+                q,
+                first as int,
+                value as int,
+                i as int,
+            );
+            assert forall |k in 0..i + 1|
+                supports(
+                    code,
+                    pool,
+                    starts,
+                    seeds,
+                    log,
+                    roots.len(),
+                    q,
+                    first as int,
+                    value as int,
+                    k,
+                ) by {
+                if k < i {
+                    agreed(
+                        code@,
+                        pool@,
+                        starts@,
+                        seeds@,
+                        log@,
+                        roots.len(),
+                        q,
+                        i as int,
+                        first as int,
+                        value as int,
+                        k,
+                    );
+                } else {
+                    assert k == i;
+                }
+            };
+        }
+        i = i + 1;
+    }
+    if first == starts.len() {
+        return unknown();
+    }
+    proof {
+        assert forall |k in 0..starts.len()|
+            fits(code, pool, starts, seeds, log, roots.len(), k)
+                ==> projected(code, pool, starts, seeds, roots.len(), k, q) == value by {
+            agreed(
+                code@,
+                pool@,
+                starts@,
+                seeds@,
+                log@,
+                roots.len(),
+                q,
+                i as int,
+                first as int,
+                value as int,
+                k,
+            );
+        };
+    }
+    Estimate { known: true, witness: first, value: value }
+}
+
+fn observed(seed: usize, tick: usize, channel: usize, value: i128) -> Observation {
+    Observation { seed: seed, tick: tick, channel: channel, value: value }
+}
+
+fn op(tag: u8, a: usize, b: usize) -> Op {
+    Op { tag: tag, a: a, b: b, c: 0, literal: 0 }
+}
+
+// Cartesian product of x' in {x+y, x*y} and y' in {x-y, x+y}.
+// No teacher roots enter learning or imputation.
+fn missing_states() -> bool {
+    let code = [
+        op(0, 0, 0),
+        op(0, 1, 0),
+        op(4, 0, 1),
+        op(2, 0, 1),
+        op(3, 0, 1),
+        op(4, 1, 0),
+        op(2, 1, 0),
+    ];
+    let pool = [3usize, 4, 2, 4, 2, 3, 3, 3];
+    let starts = [0usize, 2, 4, 6];
+    let seeds = [2i128, 3, -2, 5];
+    let mut roots = [0usize; 2];
+    let mut seed = [0i128; 2];
+    let mut state = [0i128; 2];
+    let mut work = [0i128; 7];
+    let few = [observed(0, 1, 0, 6)];
+    let tied = learn(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &few,
+        true,
+        &mut roots,
+        &mut seed,
+        &mut state,
+        &mut work,
+    );
+    if tied.status != 3 || tied.first != 1 || tied.other != 2 {
+        return false;
+    }
+    let x = estimate(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &few,
+        observed(2, 1, 0, 123),
+        &mut roots,
+        &mut seed,
+        &mut state,
+        &mut work,
+    );
+    if !x.known || x.value != -10 {
+        return false;
+    }
+    let y = estimate(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &few,
+        observed(0, 1, 1, 0),
+        &mut roots,
+        &mut seed,
+        &mut state,
+        &mut work,
+    );
+    if y.known {
+        return false;
+    }
+
+    // Only x is observed in the first episode. Its later value is enough
+    // to identify how the unobserved y feeds back into multiplication.
+    let gaps = [observed(0, 3, 0, 330), observed(0, 1, 0, 6)];
+    let fit = learn(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &gaps,
+        true,
+        &mut roots,
+        &mut seed,
+        &mut state,
+        &mut work,
+    );
+    if fit.status != 2 || fit.first != 2 || roots[0] != 2 || roots[1] != 3 {
+        return false;
+    }
+    let teacher = [5usize, 6];
+    let fresh = [-2i128, 5];
+    let held = dag::certified(&code, &teacher, &roots, &fresh, 4, &mut state, &mut work);
+    if !held || state[0] != -7770 || state[1] != 173 {
+        return false;
+    }
+
+    let log = [
+        observed(0, 3, 0, 330),
+        observed(2, 2, 0, -30),
+        observed(2, 2, 1, -7),
+        observed(0, 1, 0, 6),
+    ];
+    let fast = learn(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &log,
+        true,
+        &mut roots,
+        &mut seed,
+        &mut state,
+        &mut work,
+    );
+    let slow = learn(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &log,
+        false,
+        &mut roots,
+        &mut seed,
+        &mut state,
+        &mut work,
+    );
+    if fast.status != 2 || slow.status != 2 || slow.first != fast.first {
+        return false;
+    }
+    let blank = estimate(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &log,
+        observed(0, 2, 1, 0),
+        &mut roots,
+        &mut seed,
+        &mut state,
+        &mut work,
+    );
+    blank.known && blank.value == 11
+}
+
+example missing_states() admits true;
+
+fn duplicates_and_conflicts() -> bool {
+    let code = [op(0, 0, 0), op(4, 0, 0)];
+    let pool = [0usize, 1];
+    let starts = [0usize, 1];
+    let seeds = [2i128];
+    let mut roots = [0usize];
+    let mut seed = [0i128];
+    let mut state = [0i128];
+    let mut work = [0i128; 2];
+    let same = [observed(0, 2, 0, 16), observed(0, 2, 0, 16)];
+    let one = learn(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &same,
+        true,
+        &mut roots,
+        &mut seed,
+        &mut state,
+        &mut work,
+    );
+    if !(one.status == 2 && one.first == 1) {
+        return false;
+    }
+    let conflict = [observed(0, 2, 0, 16), observed(0, 2, 0, 17)];
+    let none = learn(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &conflict,
+        true,
+        &mut roots,
+        &mut seed,
+        &mut state,
+        &mut work,
+    );
+    if !(none.status == 1) {
+        return false;
+    }
+    let never = estimate(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &conflict,
+        observed(0, 1, 0, 0),
+        &mut roots,
+        &mut seed,
+        &mut state,
+        &mut work,
+    );
+    if !(!never.known) {
+        return false;
+    }
+    let empty: [Observation; 0] = [];
+    let both = learn(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &empty,
+        true,
+        &mut roots,
+        &mut seed,
+        &mut state,
+        &mut work,
+    );
+    if !(both.status == 3) {
+        return false;
+    }
+    let alias = [1usize, 1];
+    let aliases = learn(
+        &code,
+        &pool,
+        &alias,
+        &seeds,
+        &same,
+        true,
+        &mut roots,
+        &mut seed,
+        &mut state,
+        &mut work,
+    );
+    aliases.status == 3
+}
+
+fn invalid_inputs_are_not_counterexamples() -> bool {
+    let code = [op(0, 0, 0), op(4, 0, 0)];
+    let pool = [0usize, 1];
+    let starts = [0usize, 1];
+    let seeds = [i128::MAX];
+    let mut roots = [0usize];
+    let mut seed = [0i128];
+    let mut state = [0i128];
+    let mut work = [0i128; 2];
+    let mut short = [0i128; 1];
+    let overflow = [observed(0, 1, 0, 7)];
+    let bad = learn(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &overflow,
+        true,
+        &mut roots,
+        &mut seed,
+        &mut state,
+        &mut work,
+    );
+    if !(bad.status == 0) {
+        return false;
+    }
+    let q = observed(0, 1, 0, 7);
+    let zero = [observed(0, 0, 0, i128::MAX)];
+    let unknown_value = estimate(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &zero,
+        q,
+        &mut roots,
+        &mut seed,
+        &mut state,
+        &mut work,
+    );
+    if !(!unknown_value.known) {
+        return false;
+    }
+    let tail = [observed(0, 0, 0, 7), observed(0, 2, 1, 7)];
+    let malformed = learn(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &tail,
+        true,
+        &mut roots,
+        &mut seed,
+        &mut state,
+        &mut work,
+    );
+    if !(malformed.status == 0) {
+        return false;
+    }
+    let outside = [observed(usize::MAX, 2, 0, 7)];
+    let missing = learn(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &outside,
+        true,
+        &mut roots,
+        &mut seed,
+        &mut state,
+        &mut work,
+    );
+    if !(missing.status == 0) {
+        return false;
+    }
+    let no_space = learn(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &zero,
+        true,
+        &mut roots,
+        &mut seed,
+        &mut state,
+        &mut short,
+    );
+    if !(no_space.status == 0) {
+        return false;
+    }
+    let no_row = [0usize, 2];
+    let absent = learn(
+        &code,
+        &pool,
+        &no_row,
+        &seeds,
+        &zero,
+        true,
+        &mut roots,
+        &mut seed,
+        &mut state,
+        &mut work,
+    );
+    if !(absent.status == 0) {
+        return false;
+    }
+    let bogus = [0usize, 10];
+    let invalid_node = learn(
+        &code,
+        &bogus,
+        &starts,
+        &seeds,
+        &zero,
+        true,
+        &mut roots,
+        &mut seed,
+        &mut state,
+        &mut work,
+    );
+    invalid_node.status == 0
+}
+
+example duplicates_and_conflicts() admits true;
+example invalid_inputs_are_not_counterexamples() admits true;
+
+#[test]
+fn rejects_empty_bank() {
+    let code = [op(0, 0, 0)];
+    let pool = [0usize];
+    let starts: [usize; 0] = [];
+    let seeds = [7i128];
+    let log = [observed(0, 1, 0, 7)];
+    let mut roots = [0usize];
+    let mut seed = [0i128];
+    let mut state = [0i128];
+    let mut work = [0i128];
+    let bad = learn(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &log,
+        true,
+        &mut roots,
+        &mut seed,
+        &mut state,
+        &mut work,
+    );
+    assert bad.status == 0;
+}
+
+#[test]
+fn rejects_outside_query() {
+    let code = [op(0, 0, 0)];
+    let pool = [0usize];
+    let starts = [0usize];
+    let seeds = [7i128];
+    let log = [observed(0, 1, 0, 7)];
+    let mut roots = [0usize];
+    let mut seed = [0i128];
+    let mut state = [0i128];
+    let mut work = [0i128];
+    let q = Observation { seed: 0, tick: 8, channel: 1, value: 7 };
+    let v = estimate(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &log,
+        q,
+        &mut roots,
+        &mut seed,
+        &mut state,
+        &mut work,
+    );
+    assert !v.known;
+}
+
+// A dedicated preparation tick makes a finite set of possible initial
+// states part of the search. The caller shifts every real tick by one.
+fn unknown_initial_channel() -> bool {
+    let code = [
+        op(0, 0, 0),
+        op(0, 1, 0),
+        op(0, 2, 0),
+        Op { tag: 1, a: 0, b: 0, c: 0, literal: 1 },
+        Op { tag: 1, a: 0, b: 0, c: 0, literal: 3 },
+        Op { tag: 1, a: 0, b: 0, c: 0, literal: 4 },
+        op(4, 0, 1),
+        op(2, 0, 1),
+        Op { tag: 7, a: 2, b: 6, c: 0, literal: 0 },
+        Op { tag: 7, a: 2, b: 7, c: 4, literal: 0 },
+        Op { tag: 7, a: 2, b: 7, c: 5, literal: 0 },
+        op(3, 0, 1),
+        Op { tag: 7, a: 2, b: 11, c: 4, literal: 0 },
+        Op { tag: 7, a: 2, b: 11, c: 5, literal: 0 },
+    ];
+    let pool = [8usize, 12, 3, 8, 9, 3, 8, 10, 3, 8, 13, 3];
+    let starts = [0usize, 3, 6, 9];
+    // Ordinary seed x = 2. The hidden y is installed at tick one.
+    let seeds = [2i128, 0, 0];
+    let mut roots = [0usize; 3];
+    let mut seed = [0i128; 3];
+    let mut state = [0i128; 3];
+    let mut work = [0i128; 14];
+    let q = observed(0, 1, 1, 0);
+    let insufficient = [observed(0, 1, 0, 2)];
+    let a = estimate(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &insufficient,
+        q,
+        &mut roots,
+        &mut seed,
+        &mut state,
+        &mut work,
+    );
+    if a.known {
+        return false;
+    }
+    // At original tick two, x is 30, 48, -6 or -16 across the four
+    // hypotheses. No observations of the hidden channel are supplied.
+    let later = [observed(0, 3, 0, 30)];
+    let b = learn(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &later,
+        true,
+        &mut roots,
+        &mut seed,
+        &mut state,
+        &mut work,
+    );
+    if b.status != 2 || b.first != 1 {
+        return false;
+    }
+    let c = estimate(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &later,
+        q,
+        &mut roots,
+        &mut seed,
+        &mut state,
+        &mut work,
+    );
+    c.known && c.value == 3
+}
+
+example unknown_initial_channel() admits true;
+
+// Reuse later ticks, repeat a row, rewind and switch seed windows.
+// The correct candidate increments x by the fixed second channel.
+fn rolling_windows(shared: bool) -> bool {
+    let code = [op(0, 0, 0), op(0, 1, 0), op(2, 0, 1)];
+    let pool = [0usize, 1, 2, 1];
+    let starts = [0usize, 2];
+    let seeds = [2i128, 3, 100, -4];
+    let log = [
+        observed(0, 0, 0, 2),
+        observed(0, 2, 0, 8),
+        observed(0, 2, 1, 3),
+        observed(0, 5, 0, 17),
+        observed(0, 1, 0, 5),
+        observed(2, 4, 0, 84),
+        observed(0, 4, 0, 14),
+        observed(0, 6, 0, 20),
+    ];
+    let mut roots = [0usize; 2];
+    let mut init = [0i128; 2];
+    let mut state = [0i128; 2];
+    let mut work = [0i128; 3];
+    let r = learn(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &log,
+        shared,
+        &mut roots,
+        &mut init,
+        &mut state,
+        &mut work,
+    );
+    if r.status != 2
+        || r.first != 1
+        || roots[0] != 2
+        || roots[1] != 1
+        || state[0] != 20
+        || state[1] != 3 {
+        return false;
+    }
+    let guess = estimate(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &log,
+        observed(2, 5, 0, 0),
+        &mut roots,
+        &mut init,
+        &mut state,
+        &mut work,
+    );
+    guess.known && guess.value == 80 && guess.witness == 1
+}
+example rolling_windows(true) admits true;
+example rolling_windows(false) admits true;
+
+// Consecutive ticks can overflow even when the first tick succeeds.
+// A wrong observed value is a counterexample. Overflow stays inconclusive.
+fn rolling_failures(shared: bool) -> bool {
+    let code = [op(0, 0, 0), op(4, 0, 0)];
+    let pool = [1usize];
+    let starts = [0usize];
+    let seeds = [4294967296i128, 2];
+    let wrong = [observed(1, 1, 0, 4), observed(1, 2, 0, 15)];
+    let large = [observed(0, 1, 0, 18446744073709551616), observed(0, 2, 0, 0)];
+    let mut roots = [0usize];
+    let mut init = [0i128];
+    let mut state = [0i128];
+    let mut work = [0i128; 2];
+    let a = learn(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &wrong,
+        shared,
+        &mut roots,
+        &mut init,
+        &mut state,
+        &mut work,
+    );
+    let b = learn(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &large,
+        shared,
+        &mut roots,
+        &mut init,
+        &mut state,
+        &mut work,
+    );
+    let c = estimate(
+        &code,
+        &pool,
+        &starts,
+        &seeds,
+        &large,
+        observed(0, 0, 0, 0),
+        &mut roots,
+        &mut init,
+        &mut state,
+        &mut work,
+    );
+    a.status == 1 && b.status == 0 && !c.known
+}
+example rolling_failures(true) admits true;
+example rolling_failures(false) admits true;

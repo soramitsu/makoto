@@ -1,0 +1,479 @@
+fn reserve(log: &[Shot], x: i64, t: usize) -> usize
+    ensures result == spent(log, x, t, log.len()) && result <= log.len()
+{
+    let mut i = log.len();
+    let mut r = 0usize;
+    while i >= 2
+        invariant i <= log.len() && r + i <= log.len()
+        invariant r + spent(log, x, t, i as int) == spent(log, x, t, log.len())
+        decreases i
+    {
+        let a = log[i - 2];
+        let b = log[i - 1];
+        let k = if a.source == b.source
+            && a.delay == b.delay
+            && a.value != b.value
+            && !(a.source == x && a.delay == t) {
+            1usize
+        } else {
+            0usize
+        };
+        assert k == conflict(a, b, x, t);
+        assert spent(log, x, t, i as int) == spent(log, x, t, i - 2) + k;
+        r = r + k;
+        i = i - 2;
+    }
+    r
+}
+
+fn check(log: &[Shot], x: i64, t: usize, v: i64, spare: usize) -> bool
+    ensures result == wins(log, x, t, v, spare as int)
+{
+    let mut a = 0usize;
+    let mut b = 0usize;
+    let mut i = 0usize;
+    while i < log.len()
+        invariant i <= log.len() && a + b <= i
+        invariant a == support(log, x, t, v, i as int)
+        invariant a + b == size(log, x, t, i as int)
+        decreases log.len() - i
+    {
+        let h = log[i];
+        let yes = h.source == x && h.delay == t;
+        let da = if yes && h.value == v { 1usize } else { 0usize };
+        let db = if yes && h.value != v { 1usize } else { 0usize };
+        assert da == mark(h, x, t, v);
+        assert da + db == (if matches(h, x, t) { 1 } else { 0 });
+        assert a + da == support(log, x, t, v, i + 1);
+        assert a + b + da + db == size(log, x, t, i + 1);
+        a = a + da;
+        b = b + db;
+        i = i + 1;
+    }
+    a > spare && b <= spare
+}
+
+fn direct(log: &[Shot], x: i64, t: usize, spare: usize) -> Answer
+    ensures result.known ==> wins(log, x, t, result.value, spare as int)
+    ensures !result.known
+        ==> forall |j in 0..log.len()|
+            matches(log[j], x, t) ==> !wins(log, x, t, log[j].value, spare as int)
+{
+    let mut i = 0usize;
+    while i < log.len()
+        invariant i <= log.len()
+        invariant forall |j in 0..i|
+            matches(log[j], x, t) ==> !wins(log, x, t, log[j].value, spare as int)
+        decreases log.len() - i
+    {
+        let v = log[i].value;
+        if log[i].source == x && log[i].delay == t && check(&log, x, t, v, spare) {
+            return Answer { known: true, value: v };
+        }
+        proof {
+            prefix(log@, x, t, i as int, spare as int);
+        }
+        i = i + 1;
+    }
+    Answer { known: false, value: 0 }
+}
+
+fn elect(log: &[Shot], x: i64, t: usize, spare: usize) -> Answer
+    ensures result.known ==> wins(log, x, t, result.value, spare as int)
+    ensures !result.known
+        ==> forall |j in 0..log.len()|
+            matches(log[j], x, t) ==> !wins(log, x, t, log[j].value, spare as int)
+{
+    let mut i = 0usize;
+    let mut w = 0i64;
+    let mut r = 0usize;
+    while i < log.len()
+        invariant i <= log.len() && r <= i
+        invariant forall |j in 0..log.len()|
+            balanced(log, x, t, i as int, log[j].value, w, r as int)
+        decreases log.len() - i
+    {
+        let h = log[i];
+        let yes = h.source == x && h.delay == t;
+        let v = if yes && r == 0 { h.value } else { w };
+        let s = if !yes { r } else if r == 0 || h.value == w { r + 1 } else { r - 1 };
+        proof {
+            cancel(log@, x, t, i as int, w, r as int, v, s as int);
+        }
+        r = s;
+        w = v;
+        i = i + 1;
+    }
+    if check(&log, x, t, w, spare) {
+        return Answer { known: true, value: w };
+    }
+    proof {
+        lost(log@, x, t, w, r as int, spare as int);
+    }
+    Answer { known: false, value: 0 }
+}
+
+pub fn infer(log: &[Shot], budget: usize, x: i64, t: usize, fast: bool) -> Answer {
+    if t == 0 {
+        return Answer { known: true, value: x };
+    }
+    let other = reserve(&log, x, t);
+    if other > budget {
+        return Answer { known: false, value: 0 };
+    }
+    let spare = budget - other;
+    // For tiny logs a direct scan often finishes at the first matching
+    // row. Bound its quadratic work and cancel on larger inputs.
+    if fast && log.len() > 6 {
+        return elect(&log, x, t, spare);
+    }
+    direct(&log, x, t, spare)
+}
+
+pub fn predict(
+    log: &[Shot],
+    budget: usize,
+    x: i64,
+    hops: &[usize],
+    fast: bool,
+    path: &mut [i64],
+) -> Trace {
+    let mut i = 0usize;
+    let mut state = x;
+    while i < hops.len()
+        invariant proven(log, budget as int, x, hops, path, i as int)
+        invariant state == at(x, path, i as int)
+        decreases hops.len() - i
+    {
+        if i >= path.len() {
+            return Trace { complete: false, reached: i, value: state };
+        }
+        let ans = infer(&log, budget, state, hops[i], fast);
+        if !ans.known {
+            return Trace { complete: false, reached: i, value: state };
+        }
+        proof {
+            append(log@, budget as int, x, hops@, path@, i as int, ans.value);
+        }
+        path[i] = ans.value;
+        state = ans.value;
+        i = i + 1;
+    }
+    Trace { complete: true, reached: i, value: state }
+}
+
+fn lookup(law: &[Assignment], x: i64) -> i64
+    ensures result == step(law, x as int)
+{
+    let mut i = law.len();
+    while i > 0
+        invariant i <= law.len()
+        invariant read(law, x as int, i as int) == step(law, x as int)
+        decreases i
+    {
+        if law[i - 1].source == x {
+            assert read(law, x as int, i as int) == law[i - 1].next;
+            return law[i - 1].next;
+        }
+        assert read(law, x as int, i as int) == read(law, x as int, i - 1);
+        i = i - 1;
+    }
+    x
+}
+
+pub fn replay(law: &[Assignment], x: i64, t: usize) -> i64 {
+    let mut i = 0usize;
+    let mut y = x;
+    while i < t
+        invariant i <= t && y == run(law, x as int, i as int)
+        decreases t - i
+    {
+        let v = lookup(&law, y);
+        assert run(law, x as int, i + 1) == step(law, y as int);
+        y = v;
+        i = i + 1;
+    }
+    y
+}
+
+fn occupied(log: &[Shot], v: i64) -> bool {
+    let mut i = 0usize;
+    while i < log.len()
+        invariant i <= log.len()
+        decreases log.len() - i
+    {
+        if log[i].source == v || log[i].value == v {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+fn fresh(log: &[Shot], start: i64) -> i64
+    requires start <= 0
+    ensures result <= 0 && result >= start
+{
+    let mut v = start;
+    while v < 0
+        invariant start <= v && v <= 0
+        decreases 0 - (v as int)
+    {
+        if !occupied(&log, v) {
+            return v;
+        }
+        v = v + 1;
+    }
+    0
+}
+
+// The filled suffix holds the current partial law. A self-loop is
+// distinct from a missing assignment.
+fn follow(law: &[Assignment], first: usize, x: i64) -> Answer
+    requires first <= law.len()
+{
+    let mut i = law.len();
+    while i > first
+        invariant first <= i && i <= law.len()
+        decreases i - first
+    {
+        if law[i - 1].source == x {
+            return Answer { known: true, value: law[i - 1].next };
+        }
+        i = i - 1;
+    }
+    Answer { known: false, value: 0 }
+}
+
+fn validate(log: &[Shot], budget: usize, law: &[Assignment]) -> bool
+    ensures result == (errors(log, law, log.len()) <= budget)
+{
+    let mut i = 0usize;
+    let mut bad = 0usize;
+    while i < log.len()
+        invariant i <= log.len() && bad <= i && bad == errors(log, law, i as int)
+        decreases log.len() - i
+    {
+        let h = log[i];
+        let v = replay(&law, h.source, h.delay);
+        let extra = if v == h.value { 0usize } else { 1usize };
+        assert miss(law, h) == extra;
+        assert errors(log, law, i + 1) == bad + extra;
+        bad = bad + extra;
+        i = i + 1;
+    }
+    bad <= budget
+}
+
+// Try one completion. Extend known chains through previously unused
+// labels. No fabricated intermediate is added to the evidence.
+pub fn witness(log: &[Shot], budget: usize, fast: bool, law: &mut [Assignment]) -> bool {
+    let mut first = 0usize;
+    while first < law.len()
+        invariant first <= law.len() && law.len() == old(law).len()
+        decreases law.len() - first
+    {
+        law[first] = Assignment { source: 0, next: 0 };
+        first = first + 1;
+    }
+    let mut cursor = i64::MIN;
+    let mut i = 0usize;
+    while i < log.len()
+        invariant i <= log.len() && first <= law.len() && cursor <= 0
+        invariant law.len() == old(law).len()
+        decreases log.len() - i
+    {
+        let h = log[i];
+        if h.delay > law.len() {
+            return false;
+        }
+        let mut x = h.source;
+        let mut d = h.delay;
+        while d > 0
+            invariant first <= law.len() && cursor <= 0 && law.len() == old(law).len()
+            decreases d
+        {
+            let edge = follow(&law, first, x);
+            if edge.known {
+                x = edge.value;
+            } else {
+                if first == 0 {
+                    return false;
+                }
+                let mut y = h.value;
+                if d == 1 {
+                    // Already linked paths skip inference, including
+                    // duplicate observations of the same endpoint.
+                    let candidate = infer(&log, budget, h.source, h.delay, fast);
+                    if candidate.known {
+                        y = candidate.value;
+                    }
+                } else {
+                    y = fresh(&log, cursor);
+                    if y == 0 {
+                        return false;
+                    }
+                    cursor = y + 1;
+                }
+                first = first - 1;
+                law[first] = Assignment { source: x, next: y };
+                x = y;
+            }
+            d = d - 1;
+        }
+        i = i + 1;
+    }
+    validate(&log, budget, &law)
+}
+
+pub fn solve(
+    log: &[Shot],
+    budget: usize,
+    x: i64,
+    hops: &[usize],
+    fast: bool,
+    path: &mut [i64],
+    law: &mut [Assignment],
+) -> Answer {
+    let f = predict(&log, budget, x, &hops, fast, &mut path);
+    if !f.complete {
+        return Answer { known: false, value: 0 };
+    }
+    let ok = witness(&log, budget, fast, &mut law);
+    if !ok {
+        return Answer { known: false, value: 0 };
+    }
+    Answer { known: true, value: f.value }
+}
+
+fn shot(x: i64, d: usize, y: i64) -> Shot {
+    Shot { source: x, delay: d, value: y }
+}
+
+// No consecutive observations. The incompatible final pair consumes
+// the only allowed error, forcing even the singleton observations.
+fn sparse(fast: bool) -> bool {
+    let log = [
+        shot(-7, 2, 13),
+        shot(13, 3, i64::MAX),
+        shot(i64::MAX, 4, -7),
+        shot(-7, 2, 13),
+        shot(i64::MIN, 5, -8),
+        shot(i64::MIN, 5, 17),
+    ];
+    let hops = [2usize, 3, 4, 2, 3];
+    let mut path = [0i64; 5];
+    let mut law = [Assignment { source: 0, next: 0 }; 14];
+    let ans = solve(&log, 1, -7, &hops, fast, &mut path, &mut law);
+    let missing = infer(&log, 1, -7, 1, fast);
+    let split = infer(&log, 1, i64::MIN, 5, fast);
+    let hidden = replay(&law, -7, 1);
+    ans.known
+        && ans.value == i64::MAX
+        && path[0] == 13
+        && path[1] == i64::MAX
+        && path[2] == -7
+        && path[3] == 13
+        && path[4] == i64::MAX
+        && !missing.known
+        && !split.known
+        && hidden != i64::MIN
+        && hidden != 13
+        && replay(&law, -7, 14) == ans.value
+}
+example sparse(true) admits true;
+example sparse(false) admits true;
+
+// A strict majority alone does not justify a decision. With spare
+// budget two, replacing both good readings is possible.
+fn uncertain(fast: bool) -> bool {
+    let log = [shot(8, 4, -7), shot(8, 4, 9), shot(8, 4, 9)];
+    let a = infer(&log, 1, 8, 4, fast);
+    let b = infer(&log, 2, 8, 4, fast);
+    let c = infer(&log, 0, 8, 4, fast);
+    let d = infer(&log, usize::MAX, 8, 4, fast);
+    let mut path = [0i64; 2];
+    let hops = [4usize, 3];
+    let f = predict(&log, 1, 8, &hops, fast, &mut path);
+    let mut law = [Assignment { source: 0, next: 0 }; 4];
+    let refused = solve(&log, 1, 8, &hops, fast, &mut path, &mut law);
+    a.known
+        && a.value == 9
+        && !b.known
+        && !c.known
+        && !d.known
+        && !f.complete
+        && f.reached == 1
+        && f.value == 9
+        && path[0] == 9
+        && !refused.known
+}
+example uncertain(true) admits true;
+example uncertain(false) admits true;
+
+// Separate keys can be locally persuasive but jointly impossible.
+fn inconsistent() -> bool {
+    let log = [shot(1, 1, 2), shot(2, 1, 3), shot(1, 2, 4)];
+    let hops = [2usize];
+    let mut path = [0i64; 1];
+    let mut law = [Assignment { source: 0, next: 0 }; 4];
+    let local = infer(&log, 0, 1, 2, true);
+    let ans = solve(&log, 0, 1, &hops, true, &mut path, &mut law);
+    local.known && local.value == 4 && !ans.known
+}
+example inconsistent() admits true;
+
+fn bounds() -> bool {
+    let log = [shot(1, 2, 4), shot(4, 2, 3)];
+    let hops = [2usize, 2];
+    let mut path = [0i64; 1];
+    let mut small = [Assignment { source: 0, next: 0 }; 3];
+    let mut tiny = [Assignment { source: 0, next: 0 }; 1];
+    let f = predict(&log, 0, 1, &hops, false, &mut path);
+    let a = witness(&log, 0, false, &mut small);
+    let b = witness(&log, 0, false, &mut tiny);
+    let huge = [shot(-1, usize::MAX, 0)];
+    let h = infer(&huge, 0, -1, usize::MAX, true);
+    !a && !b && !f.complete && f.reached == 1 && h.known && h.value == 0
+}
+example bounds() admits true;
+
+fn contradiction() -> bool {
+    let log = [shot(9, 3, 8), shot(7, 1, 3), shot(7, 1, 4)];
+    let a = infer(&log, 0, 9, 3, true);
+    let b = infer(&log, 1, 9, 3, true);
+    let c = infer(&log, 1, 9, 0, true);
+    !a.known && b.known && b.value == 8 && c.known && c.value == 9
+}
+example contradiction() admits true;
+
+#[test]
+fn empty_schedule() {
+    let log: [Shot; 0] = [];
+    let hops: [usize; 0] = [];
+    let mut path: [i64; 0] = [];
+    let mut law: [Assignment; 0] = [];
+    let f = predict(&log, 0, 77, &hops, true, &mut path);
+    let v = replay(&law, 77, 0);
+    assert f.complete && f.reached == 0 && f.value == 77 && v == 77;
+}
+
+// Just above the direct-scan cutoff. An unrelated reading must be
+// skipped even when its value matches the majority for the query.
+fn crossover(fast: bool) -> bool {
+    let log = [
+        shot(9, 5, -2),
+        shot(8, 5, 7),
+        shot(9, 5, 7),
+        shot(9, 5, 7),
+        shot(9, 5, 11),
+        shot(9, 5, 7),
+        shot(9, 5, 7),
+    ];
+    let a = infer(&log, 2, 9, 5, fast);
+    let b = infer(&log, 4, 9, 5, fast);
+    let c = infer(&log, 1, 9, 5, fast);
+    a.known && a.value == 7 && !b.known && !c.known
+}
+example crossover(true) admits true;
+example crossover(false) admits true;

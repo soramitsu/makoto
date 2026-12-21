@@ -1,0 +1,192 @@
+fn invalid() -> State
+    ensures !result.valid && result.intensity == 0 && result.active == 0
+{
+    State { valid: false, intensity: 0, active: 0 }
+}
+
+fn tail_valid(nodes: usize, send: &[u32], recv: &[u32], start: usize) -> bool
+    requires send.len() == recv.len() && start <= send.len()
+    requires prefix(nodes as int, send@, recv@, start as int)
+    ensures result == prefix(nodes as int, send@, recv@, send.len() as int)
+{
+    let mut i = start;
+    let mut ok = true;
+    while i < send.len()
+        invariant i <= send.len()
+        invariant ok == prefix(nodes as int, send@, recv@, i as int)
+        decreases send.len() - i
+    {
+        ok = ok && (send[i] as usize) < nodes && (recv[i] as usize) < nodes;
+        i = i + 1;
+    }
+    ok
+}
+
+/// Directly count distinct destinations receiving at least one positive byte.
+/// Adding all nonnegative messages before clipping gives the same pooled
+/// intensity as clipping each destination and clipping their sum.
+pub fn readout(x: &[u8], send: &[u32], recv: &[u32]) -> State {
+    if x.len() == 0 || x.len() > 4096 || send.len() > 4096 || send.len() != recv.len() {
+        return invalid();
+    }
+    // Handle tiny graphs before allocating and clearing the occupancy table.
+    if send.len() == 0 {
+        return State { valid: true, intensity: 0, active: 0 };
+    }
+    if send.len() == 1 {
+        let u = send[0] as usize;
+        let v = recv[0] as usize;
+        if u >= x.len() || v >= x.len() { return invalid(); }
+        let value = x[u];
+        proof { singleton(x@, send@, recv@, value); }
+        let count = if value == 0 { 0u8 } else { 1u8 };
+        return State { valid: true, intensity: value, active: count };
+    }
+    stream(&x, &send, &recv)
+}
+
+fn stream(x: &[u8], send: &[u32], recv: &[u32]) -> State
+    requires x.len() > 0 && x.len() <= 4096 && send.len() <= 4096 && send.len() == recv.len()
+    ensures result.valid == legal(x.len(), send@, recv@)
+    ensures !result.valid ==> result.intensity == 0 && result.active == 0
+    ensures result.valid ==> result.intensity == clip(sum(x@, send@, send.len()))
+    ensures result.valid ==> result.active == clip(sites(x@, send@, recv@, send.len()))
+    ensures result.active <= result.intensity
+{
+    let mut mark = [0u8; 4096];
+    let mut a = 0u32;
+    let mut b = 0u8;
+    let mut i = 0usize;
+    while i < send.len()
+        invariant i <= send.len()
+        invariant a <= 255 * i && b <= a
+        invariant prefix(x.len(), send@, recv@, i as int)
+        invariant a == sum(x@, send@, i as int)
+        invariant b == sites(x@, send@, recv@, i as int)
+        invariant forall |j in 0..x.len()| (mark[j] > 0) == occupied(x@, send@, recv@, i as int, j)
+        decreases send.len() - i
+    {
+        // Every active site contributes at least one unit of intensity.
+        // Once both outputs are fixed, only topology can change the result.
+        if b == 255 {
+            proof { saturated(x@, send@, i as int, send.len() as int); }
+            proof { enough_sites(x@, send@, recv@, i as int, send.len() as int); }
+            let ok = tail_valid(x.len(), &send, &recv, i);
+            if !ok { return invalid(); }
+            return State { valid: true, intensity: 255, active: 255 };
+        }
+        let u = send[i] as usize;
+        let v = recv[i] as usize;
+        if u >= x.len() || v >= x.len() {
+            proof { invalid_suffix(x.len(), send@, recv@, i + 1, send.len() as int); }
+            return invalid();
+        }
+        let value = x[u];
+        proof { next_sum(x@, send@, i as int, value, a as int); }
+        a = a + (value as u32);
+        if value > 0 && mark[v] == 0 {
+            proof { new_site(x@, send@, recv@, i as int, mark@); }
+            b = b + 1;
+            mark[v] = 1;
+        } else {
+            proof { old_site(x@, send@, recv@, i as int, mark@); }
+        }
+        i = i + 1;
+    }
+    State {
+        valid: true,
+        intensity: if a > 255 { 255u8 } else { a as u8 },
+        active: b,
+    }
+}
+
+fn append_pair(v: &mut Vec<[u8; 2]>, row: [u8; 2])
+    requires v.len() < capacity(v)
+    ensures v.len() == old(v).len() + 1
+    ensures v@ == old(v)@.push(row)
+    ensures capacity(v) == capacity(old(v))
+{
+    vec_push(&mut v, row);
+    proof { appended_pair(old(v)@, v@, row); }
+}
+
+// The loop invariant replaces a runtime bounds check before every push.
+fn emit(intensity: u8, active: u8, count: usize) -> Vec<[u8; 2]>
+    uses alloc
+    ensures result.len() == count || result.len() == 0
+    ensures result.len() == count || capacity(result) == 0
+    ensures count == 0 ==> capacity(result) == 0
+{
+    let mut out: Vec<[u8; 2]> = vec_new();
+    if count == 0 { return out; }
+    let ready = vec_try_reserve(&mut out, count);
+    if !ready { return out; }
+    let row = [intensity, active];
+    let mut i: usize = 0;
+    while i < count
+        invariant i == out.len() && i <= count
+        invariant count <= capacity(out)
+        decreases count - i
+    {
+        append_pair(&mut out, row);
+        i = i + 1;
+    }
+    out
+}
+
+pub fn graph(x: &[u8], send: &[u32], recv: &[u32], steps: usize) -> Vec<[u8; 2]> {
+    if steps == 0 { return vec_new(); }
+    let state = readout(&x, &send, &recv);
+    if !state.valid { return vec_new(); }
+    let a = state.intensity;
+    let b = state.active;
+    let stop = 263usize + (a as usize) * 3usize + (b as usize) * 2usize;
+    let count = if steps < stop { steps } else { stop };
+    emit(a, b, count)
+}
+
+#[test]
+fn duplicate_edges_share_one_target() {
+    let nodes = [200u8, 90];
+    let send = [0u32, 1];
+    let recv = [1u32, 1];
+    let out = readout(&nodes, &send, &recv);
+    assert out.valid;
+    assert out.intensity == 255;
+    assert out.active == 1;
+}
+
+#[test]
+fn zero_edge_budget()
+    uses alloc
+{
+    let nodes = [7u8];
+    let send = [0u32; 0];
+    let out = graph(&nodes, &send, &send, 0);
+    assert out.len() == 0;
+    assert capacity(out) == 0;
+}
+
+#[test]
+fn length_mismatch()
+    uses alloc
+{
+    let nodes = [9u8];
+    let send = [0u32, 0];
+    let recv = [0u32];
+    let out = graph(&nodes, &send, &recv, 2);
+    assert out.len() == 0;
+}
+
+#[test]
+fn bad_endpoints_after_clipping()
+    uses alloc
+{
+    let nodes = [255u8];
+    let good = [0u32, 0];
+    let bad = [0u32, 1];
+    let source = graph(&nodes, &bad, &good, 10);
+    let target = graph(&nodes, &good, &bad, 10);
+    assert source.len() == 0;
+    assert target.len() == 0;
+}

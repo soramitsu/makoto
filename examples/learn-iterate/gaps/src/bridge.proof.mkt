@@ -1,0 +1,250 @@
+lemma nonnegative(x: int, y: int)
+    requires x >= 0 && y >= 0
+    ensures x * y >= 0
+{}
+
+lemma strict(x: int, y: int)
+    requires 0 <= x && x < y
+    ensures x * x < y * y
+{
+    nonnegative(y - x - 1, y + x);
+    assert (y - x - 1) * (y + x) == y * y - x * x - y - x;
+}
+
+lemma square(v: int, b: int)
+    requires b >= 0 && -b <= v && v <= b
+    ensures 0 <= v * v && v * v <= b * b
+{
+    if v < 0 {
+        nonnegative(-v, -v);
+        assert (-v) * (-v) == v * v;
+        if -v < b {
+            strict(-v, b);
+        }
+    } else {
+        nonnegative(v, v);
+        if v < b {
+            strict(v, b);
+        }
+    }
+}
+
+lemma close(q: int, lo: int, hi: int)
+    requires 0 <= lo && lo < hi && hi - lo <= 1
+    requires lo * lo <= q && q < hi * hi
+    ensures bracket(q, lo)
+{
+    assert hi == lo + 1;
+    assert hi * hi == (lo + 1) * (lo + 1);
+}
+
+lemma unique_gap(q: int, g: int, r: int)
+    requires bracket(q, g) && r >= 0 && r * r == q
+    ensures g == r
+{
+    if r < g {
+        strict(r, g);
+        assert false;
+    } else if g < r {
+        if g + 1 < r {
+            strict(g + 1, r);
+        } else {
+            assert g + 1 == r;
+            assert (g + 1) * (g + 1) == r * r;
+        }
+        assert false;
+    }
+}
+
+lemma more(k: int, h: Gap, y: int, obs: Seq<Reading>, n: int, m: int)
+    requires 0 <= m && m <= n && n <= obs.len()
+    ensures errors(k, h, y, obs, m) <= errors(k, h, y, obs, n)
+    decreases n - m
+{
+    if m < n {
+        more(k, h, y, obs, n - 1, m);
+        assert errors(k, h, y, obs, n)
+            == errors(k, h, y, obs, n - 1) + penalty(k, h, y, obs[n - 1]);
+        assert penalty(k, h, y, obs[n - 1]) >= 0;
+        assert errors(k, h, y, obs, n) >= errors(k, h, y, obs, n - 1);
+    }
+}
+lemma symmetric(g: int)
+    ensures (-g) * (-g) == g * g
+{}
+
+lemma store_pair(
+    bank: Seq<i64>,
+    h: Gap,
+    obs: Seq<Reading>,
+    budget: int,
+    out: Seq<Pair>,
+    n: int,
+    s: Pair,
+)
+    requires 0 <= n && n < bank.len() && bank.len() == out.len()
+    requires forall |i in 0..n| exact(bank[i] as int, h, obs, budget, out[i])
+    requires exact(bank[n] as int, h, obs, budget, s)
+    ensures forall |i in 0..n + 1| exact(bank[i] as int, h, obs, budget, out.update(n, s)[i])
+{
+    assert forall |i in 0..n + 1| exact(bank[i] as int, h, obs, budget, out.update(n, s)[i]) by {
+        if i == n {
+            assert out.update(n, s)[i] == s;
+        } else {
+            assert i < n;
+            assert exact(bank[i] as int, h, obs, budget, out[i]);
+            assert out.update(n, s)[i] == out[i];
+        }
+    };
+}
+
+// Shift the origin without changing the trajectory.
+lemma shift(k: int, a: int, b: int, t: int, n: int)
+    requires t >= 0 && n >= 0
+    ensures sample(k, a, b, t + n) == sample(k, sample(k, a, b, t), sample(k, a, b, t + 1), n)
+    decreases n
+{
+    if n > 1 {
+        let x = sample(k, a, b, t);
+        let y = sample(k, a, b, t + 1);
+        shift(k, a, b, t, n - 1);
+        shift(k, a, b, t, n - 2);
+        let w = sample(k, x, y, n - 1);
+        assert sample(k, a, b, t + n - 1) == w;
+        assert sample(k, a, b, t + n - 2) == sample(k, x, y, n - 2);
+        assert sample(k, a, b, t + n) == w * w + k - sample(k, a, b, t + n - 2);
+        assert sample(k, x, y, n) == w * w + k - sample(k, x, y, n - 2);
+    }
+}
+
+lemma reverse(k: int, x: int, y: int, n: int)
+    requires n >= 0
+    ensures sample(k, sample(k, x, y, n + 1), sample(k, x, y, n), n) == y
+    ensures sample(k, sample(k, x, y, n + 1), sample(k, x, y, n), n + 1) == x
+    decreases n
+{
+    let a = sample(k, x, y, n);
+    let b = sample(k, x, y, n + 1);
+    if n > 0 {
+        let c = sample(k, x, y, n - 1);
+        assert b == a * a + k - c;
+        assert sample(k, b, a, 2) == a * a + k - b;
+        assert sample(k, b, a, 2) == c;
+        shift(k, b, a, 1, n - 1);
+        shift(k, b, a, 1, n);
+        reverse(k, x, y, n - 1);
+        assert sample(k, b, a, n) == sample(k, a, c, n - 1);
+        assert sample(k, b, a, n + 1) == sample(k, a, c, n);
+    }
+}
+
+// One lemma covers queries to either side of the observed gap.
+pub lemma align(k: int, h: Gap, y: int, x: int, z: int, t: int)
+    requires t >= 0
+    requires sample(k, x, z, h.tick as int) == h.first
+    requires sample(k, x, z, h.tick + 1) == y
+    ensures observed(k, h, y, t) == sample(k, x, z, t)
+{
+    let n = h.tick as int;
+    if t <= n {
+        let a = sample(k, x, z, t);
+        let b = sample(k, x, z, t + 1);
+        shift(k, x, z, t, n - t);
+        shift(k, x, z, t, n - t + 1);
+        assert sample(k, a, b, n - t) == h.first;
+        assert sample(k, a, b, n - t + 1) == y;
+        reverse(k, a, b, n - t);
+        assert sample(k, y, h.first as int, n - t + 1) == a;
+    } else {
+        shift(k, x, z, n, t - n);
+        assert sample(k, h.first as int, y, t - n) == sample(k, x, z, t);
+    }
+}
+
+lemma signed(k: int, h: Gap, obs: Seq<Reading>, budget: int, p: Pair, y: int)
+    requires exact(k, h, obs, budget, p)
+    ensures admits_y(p, y) == feasible(k, h, y, obs, budget)
+{
+    let g = p.root as int;
+    if feasible(k, h, y, obs, budget) {
+        let q = h.first + h.last - k;
+        if y < 0 {
+            symmetric(y);
+            unique_gap(q, g, -y);
+            assert y == -g && g > 0;
+            assert feasible(k, h, -g, obs, budget);
+        } else {
+            unique_gap(q, g, y);
+            assert y == g;
+            assert feasible(k, h, g, obs, budget);
+        }
+    }
+    if p.plus && y == g {
+        assert feasible(k, h, y, obs, budget);
+    }
+    if p.minus && y == -g {
+        assert feasible(k, h, y, obs, budget);
+    }
+}
+
+lemma score_equal(k: int, h: Gap, y: int, x: int, z: int, obs: Seq<Reading>, n: int)
+    requires sample(k, x, z, h.tick as int) == h.first
+    requires sample(k, x, z, h.tick + 1) == y
+    requires 0 <= n && n <= obs.len()
+    ensures loss(k, x, z, obs, n) == errors(k, h, y, obs, n)
+    decreases n
+{
+    if n > 0 {
+        score_equal(k, h, y, x, z, obs, n - 1);
+        let q = obs[n - 1];
+        align(k, h, y, x, z, q.tick as int);
+        assert miss(k, x, z, q) == penalty(k, h, y, q);
+        assert loss(k, x, z, obs, n) == loss(k, x, z, obs, n - 1) + miss(k, x, z, q);
+        assert errors(k, h, y, obs, n) == errors(k, h, y, obs, n - 1) + penalty(k, h, y, q);
+    }
+}
+
+// The complete solution set over unbounded integer starting values.
+pub lemma complete(k: int, h: Gap, obs: Seq<Reading>, budget: int, p: Pair, x: int, z: int)
+    requires exact(k, h, obs, budget, p)
+    ensures represented(k, h, p, x, z) == compatible(k, h, obs, budget, x, z)
+{
+    if sample(k, x, z, h.tick as int) == h.first {
+        let y = sample(k, x, z, h.tick + 1);
+        assert sample(k, x, z, h.tick + 2) == y * y + k - h.first;
+        signed(k, h, obs, budget, p, y);
+        score_equal(k, h, y, x, z, obs, obs.len());
+    }
+}
+
+// Each accepted sign produces a real, unique start. Querying any
+// earlier or later tick by project returns that start's prediction.
+pub lemma witness(
+    k: int,
+    h: Gap,
+    obs: Seq<Reading>,
+    budget: int,
+    p: Pair,
+    y: int,
+    x: int,
+    z: int,
+    t: int,
+)
+    requires exact(k, h, obs, budget, p) && admits_y(p, y) && t >= 0
+    requires x == sample(k, y, h.first as int, h.tick + 1)
+    requires z == sample(k, y, h.first as int, h.tick as int)
+    ensures compatible(k, h, obs, budget, x, z)
+    ensures sample(k, x, z, h.tick + 1) == y
+    ensures sample(k, x, z, t) == observed(k, h, y, t)
+    ensures x == observed(k, h, y, 0) && z == observed(k, h, y, 1)
+{
+    reverse(k, y, h.first as int, h.tick as int);
+    assert sample(k, x, z, h.tick as int) == h.first;
+    assert sample(k, x, z, h.tick + 1) == y;
+    assert represented(k, h, p, x, z);
+    complete(k, h, obs, budget, p, x, z);
+    assert compatible(k, h, obs, budget, x, z);
+    align(k, h, y, x, z, t);
+    align(k, h, y, x, z, 0);
+    align(k, h, y, x, z, 1);
+}

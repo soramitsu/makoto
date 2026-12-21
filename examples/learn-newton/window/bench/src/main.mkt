@@ -1,0 +1,170 @@
+const PAIRS: u32 = 16;
+
+// Independent multiplicative binomial formula, outside the timed loop.
+fn choose(n: usize, k: usize) -> i64
+    requires n <= 99 && k <= 96
+{
+    if n < k { return 0; }
+    let mut i = 0usize;
+    let mut v = 1i64;
+    let order = if k < n - k { k } else { n - k };
+    while i < order
+        invariant i <= order && order <= n && n <= 99
+        decreases order - i
+    {
+        if v < 0 || v > 100000000000000 { return -1; }
+        let factor = (n - i) as i64;
+        if factor > 99 { return -1; }
+        // The guards limit the product to 99 * 10^14, safely within i64.
+        v = v *% factor / ((i + 1) as i64);
+        i = i + 1;
+    }
+    v
+}
+
+// Compare the same four consecutive results at four changing offsets.
+// Both sides pay for all model evaluation inside each timed batch.
+fn evaluate(c: &[i128], first: usize, literal: bool, rolling: bool,
+            out: &mut [i128; 4], work: &mut [i128]) -> bool
+    requires first <= 96
+{
+    if rolling {
+        let ok = forecast::fill(&c,first,&mut out,&mut work);
+        return ok;
+    }
+    let mut j = 0usize;
+    while j < 4
+        invariant j <= 4 && first <= 96
+        decreases 4 - j
+    {
+        let v = if literal {
+            seventh::forecast(first+j)
+        } else {
+            basis::scalar(&c,first+j,&mut work)
+        };
+        out[j] = match v {
+            Some(a) => a,
+            None => { return false; },
+        };
+        j = j + 1;
+    }
+    true
+}
+
+fn validate(c: &[i128], start: usize, literal: bool) -> bool
+    requires 1 <= c.len() && c.len() <= 97 && 3 <= start && start <= 96
+{
+    let mut row = [0i128; 97];
+    let mut x = [0i128; 4];
+    let mut y = [0i128; 4];
+    let mut i = 0usize;
+    while i < 4
+        invariant i <= 4 && 3 <= start && start <= 96 && 1 <= c.len() && c.len() <= 97
+        decreases 4 - i
+    {
+        let a = evaluate(&c,start-i,literal,false,&mut x,&mut row);
+        let b = evaluate(&c,start-i,literal,true,&mut y,&mut row);
+        if !a || !b { return false; }
+        let mut j = 0usize;
+        while j < 4
+            invariant j <= 4 && i < 4 && 3 <= start && start <= 96 && 1 <= c.len() && c.len() <= 97
+            decreases 4 - j
+        {
+            let n = start-i+j;
+            let extra = choose(n,c.len()-1);
+            if extra < 0 || extra > 100000000000000 { return false; }
+            let t = n as i64;
+            let expected = (3 - 2*t + 2*t*(t-1)) as i128 + (extra as i128);
+            if x[j] != expected || y[j] != expected { return false; }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn batch(c: &[i128], start: usize, calls: u32, seed: u32, literal: bool, rolling: bool,
+         checksum: &mut u64) -> i64
+    uses time
+    requires 3 <= start && start <= 96
+{
+    let mut row = [0i128; 97];
+    let mut out = [0i128; 4];
+    let mut state = seed;
+    let mut sum = 0u64;
+    let mut i = 0u32;
+    let before = os_steady_ms();
+    while i < calls
+        invariant i <= calls && 3 <= start && start <= 96
+        decreases calls - i
+    {
+        state = state *% 1664525u32 +% 1013904223u32;
+        let first = start - (((state >> 16) % 4u32) as usize);
+        let ok = evaluate(&c,first,literal,rolling,&mut out,&mut row);
+        if !ok { return -1; }
+        sum = sum *% 31u64 +% (out[0] as% u64);
+        sum = sum *% 31u64 +% (out[1] as% u64);
+        sum = sum *% 31u64 +% (out[2] as% u64);
+        sum = sum *% 31u64 +% (out[3] as% u64);
+        i = i + 1;
+    }
+    let after = os_steady_ms();
+    checksum = sum;
+    if before < 0 || after <= before { return -1; }
+    after - before
+}
+
+fn measure(literal: bool, degree: usize, limit: usize, calls: u32) -> bool
+    uses io, time
+    requires 7 <= degree && degree <= 96 && 3 <= limit && limit <= 96
+{
+    let mut coefficients = [0i128; 97];
+    coefficients[0] = 3;
+    coefficients[1] = -2;
+    coefficients[2] = 4;
+    coefficients[degree] = 1;
+    let width = degree + 1;
+    if !validate(&coefficients[0..width],limit,literal) { return false; }
+    let mut i = 0u32;
+    while i < PAIRS
+        invariant i <= PAIRS
+        decreases PAIRS - i
+    {
+        let first = i % 2 == 1;
+        let seed = i *% 1013904223u32 +% 7u32;
+        let mut sa = 0u64;
+        let mut sb = 0u64;
+        let a = batch(&coefficients[0..width], limit, calls, seed, literal, first, &mut sa);
+        let b = batch(&coefficients[0..width], limit, calls, seed, literal, !first, &mut sb);
+        if a <= 0 || b <= 0 || sa != sb { return false; }
+        if literal { print_str("literal "); } else { print_str("scalar "); }
+        print_uint(degree as u64);
+        print_str(" ");
+        print_uint(limit as u64);
+        print_str(" ");
+        print_uint(calls as u64);
+        print_str(" ");
+        print_uint(i as u64);
+        if first { print_str(" rolling "); } else { print_str(" baseline "); }
+        print_int(if first { b } else { a });
+        print_str(" ");
+        print_int(if first { a } else { b });
+        print_str(" ");
+        print_uint(sa);
+        println();
+        i = i + 1;
+    }
+    true
+}
+
+fn main() -> u8
+    uses io, time
+{
+    print_str("model degree last_start calls pair first baseline_ms rolling_ms checksum");
+    println();
+    if !measure(true, 7, 29, 32768) { return 1; }
+    if !measure(false, 7, 29, 32768) { return 2; }
+    if !measure(false, 96, 29, 65536) { return 3; }
+    if !measure(false, 96, 96, 2048) { return 4; }
+    0
+}

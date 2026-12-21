@@ -1,0 +1,532 @@
+// Apple dyld_info -uuid -disassemble. The disassembler, image identity,
+// instruction semantics and dynamic dispatch choices are premises.
+// Reject incomplete input and unsupported instructions. Never read the
+// identically named import stubs as implementations.
+const BAD: usize = usize::MAX;
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    let mut i = 0usize;
+    while i < a.len()
+        invariant i <= a.len() && a.len() == b.len()
+        decreases a.len() - i
+    {
+        if a[i] != b[i] { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn prefix(s: &[u8], p: &[u8]) -> bool {
+    p.len() <= s.len() && same(&s[0..p.len()], &p)
+}
+
+fn find(s: &[u8], start: usize, ch: u8) -> usize
+    requires start <= s.len()
+    ensures start <= result && result <= s.len()
+{
+    let mut i = start;
+    while i < s.len()
+        invariant start <= i && i <= s.len()
+        decreases s.len() - i
+    {
+        if s[i] == ch { return i; }
+        i = i + 1;
+    }
+    i
+}
+
+
+fn hex(s: &[u8]) -> usize {
+    if s.len() == 0 || s.len() > 16 { return BAD; }
+    let mut i = 0usize;
+    let mut n = 0usize;
+    while i < s.len()
+        invariant i <= s.len()
+        decreases s.len() - i
+    {
+        let c = s[i];
+        let v = if c >= 48 && c <= 57 { c - 48 }
+                else if c >= 65 && c <= 70 { c - 55 }
+                else if c >= 97 && c <= 102 { c - 87 }
+                else { 255u8 };
+        if v > 15 || n > 1152921504606846975usize { return BAD; }
+        n = n * 16 + (v as usize);
+        i = i + 1;
+    }
+    n
+}
+
+fn target(args: &[u8], first: usize) -> usize {
+    let mut i = args.len();
+    while i > 0
+        invariant i <= args.len()
+        decreases i
+    {
+        if args[i - 1] == 32 || args[i - 1] == 9 { break; }
+        i = i - 1;
+    }
+    if args.len() - i < 3 || args[i] != 48 || args[i+1] != 120 { return BAD; }
+    let addr = hex(&args[i+2..args.len()]);
+    if addr == BAD || addr < first || (addr - first) % 4 != 0 { return BAD; }
+    (addr - first) / 4
+}
+
+fn plain(m: &[u8]) -> bool {
+    same(&m,b"add") || same(&m,b"sub") || same(&m,b"subs") ||
+    same(&m,b"and") || same(&m,b"bic") || same(&m,b"bics") || same(&m,b"bfi") ||
+    same(&m,b"ccmp") || same(&m,b"cmn") || same(&m,b"cmp") || same(&m,b"csel") ||
+    same(&m,b"csetm") || same(&m,b"movk") || same(&m,b"neg") ||
+    same(&m,b"cset") || same(&m,b"csinc") || same(&m,b"csinv") ||
+    same(&m,b"ldp") || same(&m,b"ldr") || same(&m,b"ldrb") || same(&m,b"ldur") ||
+    same(&m,b"lsl") || same(&m,b"lsr") || same(&m,b"ubfiz") || same(&m,b"madd") || same(&m,b"mov") || same(&m,b"movi.2d") ||
+    same(&m,b"msub") || same(&m,b"mul") || same(&m,b"orr") || same(&m,b"stp") ||
+    same(&m,b"str") || same(&m,b"strb") || same(&m,b"strh") || same(&m,b"stur") || same(&m,b"ubfx") || same(&m,b"udiv") || more(&m)
+}
+
+fn more(m: &[u8]) -> bool {
+    same(&m,b"adrp") || same(&m,b"ands") || same(&m,b"autia") || same(&m,b"autibsp") ||
+    same(&m,b"bfxil") || same(&m,b"cas") || same(&m,b"cash") || same(&m,b"casl") ||
+    same(&m,b"cinc") || same(&m,b"clz") || same(&m,b"dc") || same(&m,b"eor") ||
+    same(&m,b"eor.16b") || same(&m,b"fcmp") || same(&m,b"fmov") || same(&m,b"fmul") ||
+    same(&m,b"gmi") || same(&m,b"irg") || same(&m,b"ldadd") || same(&m,b"ldclrh") ||
+    same(&m,b"ldg") || same(&m,b"ldrh") || same(&m,b"ldrsh") || same(&m,b"lsr") ||
+    same(&m,b"mrs") || same(&m,b"msub") || same(&m,b"mvn") || same(&m,b"pacdb") ||
+    same(&m,b"pacibsp") || same(&m,b"paciza") || same(&m,b"scvtf") || same(&m,b"sdiv") ||
+    same(&m,b"smsubl") || same(&m,b"st2g") || same(&m,b"stg") || same(&m,b"sxtw") ||
+    same(&m,b"tst") || same(&m,b"ucvtf") || same(&m,b"umaddl") || same(&m,b"umull") ||
+    same(&m,b"xpaci")
+}
+
+fn conditional(m: &[u8]) -> bool {
+    same(&m,b"b.eq") || same(&m,b"b.ne") || same(&m,b"b.gt") || same(&m,b"b.hi") ||
+    same(&m,b"b.hs") || same(&m,b"b.lo") || same(&m,b"b.ls") ||
+    same(&m,b"cbz") || same(&m,b"cbnz") || same(&m,b"tbz") || same(&m,b"tbnz")
+}
+
+// Do not treat post-increment, pre-increment or register-based SP
+// writes as ordinary instructions. Only the observed forms are allowed.
+fn regular(m: &[u8], a: &[u8], depth: usize) -> Step {
+    let bad = Step { kind: 10, arg: 0, depth: depth };
+    if a.len() > 11 && prefix(&a,b"sp, sp, #0x") {
+        let amount = hex(&a[11..a.len()]);
+        if same(&m,b"sub") { return Step { kind: 4, arg: amount, depth: depth }; }
+        if same(&m,b"add") { return Step { kind: 5, arg: amount, depth: depth }; }
+        return bad;
+    }
+    if prefix(&a,b"sp,") || prefix(&a,b"wsp,") { return bad; }
+    if same(&m,b"msr") && (same(&a,b"TCO, #0x1") || same(&a,b"TCO, #0x0")) {
+        return Step { kind:0, arg:0, depth:depth };
+    }
+    let j = find(&a, 0, 91);
+    if j < a.len() {
+        if same(&m,b"stp") && (a.len() - j) > 11 && prefix(&a[j..a.len()],b"[sp, #-0x")
+            && same(&a[a.len()-2..a.len()],b"]!") {
+            let amount = hex(&a[j+9..a.len()-2]);
+            return Step { kind: 4, arg: amount, depth: depth };
+        }
+        if same(&m,b"ldp") && (a.len() - j) > 9 && prefix(&a[j..a.len()],b"[sp], #0x") {
+            let amount = hex(&a[j+9..a.len()]);
+            return Step { kind: 5, arg: amount, depth: depth };
+        }
+        // Post-increment of a general-purpose address register does
+        // not write SP. Restrict it to the observed store form.
+        if a[a.len()-1] != 93 {
+            if !same(&m,b"stp") || !prefix(&a[j..a.len()],b"[x") { return bad; }
+            let closing = find(&a,j,93);
+            if closing == a.len() || !prefix(&a[closing..a.len()],b"], #0x") { return bad; }
+        }
+    }
+    if !plain(&m) { return bad; }
+    Step { kind: 0, arg: 0, depth: depth }
+}
+
+
+// Symbol 0 means external. Local slots cover direct tails of the
+// nano, xzone, thread-cache and pointer-authentication variants.
+fn symbol(s: &[u8]) -> usize {
+    if same(&s,b"_malloc") { return 1; }
+    if same(&s,b"__malloc_zone_malloc") { return 2; }
+    if same(&s,b"_free") { return 3; }
+    if same(&s,b"__free") { return 4; }
+    if same(&s,b"_nanov2_malloc_type") { return 5; }
+    if same(&s,b"_nanov2_malloc") { return 6; }
+    if same(&s,b"_nanov2_try_free_default") { return 7; }
+    if same(&s,b"__nanov2_free") { return 8; }
+    if same(&s,b"_xzm_malloc_zone_malloc_type_malloc") { return 9; }
+    if same(&s,b"_xzm_malloc_zone_try_free_default") { return 10; }
+    if same(&s,b"__xzm_malloc") { return 11; }
+    if same(&s,b"__xzm_free") { return 12; }
+    if same(&s,b"__xzm_xzone_malloc_tiny") { return 13; }
+    if same(&s,b"___xzm_xzone_free_to_freelist_chunk") { return 14; }
+    if same(&s,b"___xzm_xzone_free_to_freelist_chunk_pac") { return 15; }
+    if same(&s,b"_xzm_malloc_zone_malloc_type_malloc_tc") { return 16; }
+    if same(&s,b"_xzm_malloc_zone_try_free_default_tc") { return 17; }
+    if same(&s,b"__xzm_malloc_tc") { return 18; }
+    if same(&s,b"__xzm_free_tc") { return 19; }
+    if same(&s,b"_xzm_malloc_zone_malloc_type_malloc_pac") { return 20; }
+    if same(&s,b"_xzm_malloc_zone_try_free_default_pac") { return 21; }
+    if same(&s,b"__xzm_malloc_pac") { return 22; }
+    if same(&s,b"__xzm_free_pac") { return 23; }
+    if same(&s,b"_xzm_malloc_zone_malloc_type_malloc_tc_pac") { return 24; }
+    if same(&s,b"_xzm_malloc_zone_try_free_default_tc_pac") { return 25; }
+    if same(&s,b"__xzm_malloc_tc_pac") { return 26; }
+    if same(&s,b"__xzm_free_tc_pac") { return 27; }
+    0
+}
+
+fn catalog(s: &[u8], positions: &mut [usize]) -> bool {
+    let mut begin = 0usize;
+    let mut active = false;
+    while begin < s.len()
+        invariant begin <= s.len()
+        decreases s.len()-begin
+    {
+        let end = find(&s,begin,10);
+        if end == s.len() { return false; }
+        if s[begin] == 40 {
+            if active { return same(&s[begin..end],b"(__TEXT,__auth_stubs) section:"); }
+            if !same(&s[begin..end],b"(__TEXT,__text) section:") { return false; }
+            active = true;
+        } else if active && s[begin] == 95 {
+            if end <= begin || s[end-1] != 58 { return false; }
+            let id = symbol(&s[begin..end-1]);
+            if id != 0 {
+                if id >= positions.len() || positions[id] != 0 { return false; }
+                positions[id] = end+1;
+            }
+        }
+        begin = end+1;
+    }
+    false
+}
+
+fn dispatch(id: usize, zone: u8, a: &[u8]) -> usize {
+    if id == 2 && same(&a,b"x3, x16") {
+        if zone == 1 { return 5; }
+        if zone == 2 { return 9; }
+        if zone == 3 { return 16; }
+        if zone == 4 { return 20; }
+        if zone == 5 { return 24; }
+    }
+    if id == 2 && same(&a,b"x2, x16") && zone == 1 { return 6; }
+    if id == 4 && same(&a,b"x2, x16") {
+        if zone == 1 { return 7; }
+        if zone == 2 { return 10; }
+        if zone == 3 { return 17; }
+        if zone == 4 { return 21; }
+        if zone == 5 { return 25; }
+    }
+    0
+}
+
+fn skip(s: &[u8], i: usize) -> usize
+    requires i <= s.len()
+    ensures i <= result && result <= s.len()
+{
+    let mut k = i;
+    while k < s.len()
+        invariant i <= k && k <= s.len()
+        decreases s.len()-k
+    {
+        if s[k] != 32 { break; }
+        k = k+1;
+    }
+    k
+}
+
+fn decode(s: &[u8], first: usize, id: usize, zone: u8) -> Step {
+    let bad = Step {kind:10, arg:0, depth:BAD};
+    let start = skip(&s,0);
+    let cut = find(&s,start,32);
+    let a = skip(&s,cut);
+    let mut end = find(&s,a,59);
+    while a < end
+        invariant end <= s.len() && a <= end
+        decreases end-a
+    {
+        if s[end-1] != 32 { break; }
+        end = end-1;
+    }
+    if start == cut { return bad; }
+    op(&s[start..cut],&s[a..end],first,id,zone)
+}
+
+fn op(m: &[u8], a: &[u8], first: usize, id: usize, zone: u8) -> Step {
+    if same(&m,b"ret") || same(&m,b"retab") { return Step {kind:6,arg:id,depth:BAD}; }
+    // The fatal diagnostic has no continuation (it ends in brk).
+    // Count it as an open terminal with an unknown nested budget.
+    if same(&m,b"brk") || (same(&m,b"bl") && same(&a,b"_malloc_fatal_pointer_was_not_allocated")) {
+        return Step {kind:9,arg:0,depth:BAD};
+    }
+    if same(&m,b"bl") { return Step {kind:3,arg:0,depth:BAD}; }
+    if same(&m,b"braa") || (same(&m,b"b") && prefix(&a,b"_")) {
+        let dest = if same(&m,b"braa") { dispatch(id,zone,&a) } else { symbol(&a) };
+        if dest == 0 { return Step {kind:8,arg:0,depth:BAD}; }
+        return Step {kind:7,arg:dest,depth:BAD};
+    }
+    if same(&m,b"b") { return Step {kind:1,arg:target(&a,first),depth:BAD}; }
+    if conditional(&m) { return Step {kind:2,arg:target(&a,first),depth:BAD}; }
+    regular(&m,&a,BAD)
+}
+
+// Decode one contiguous symbol. No implicit fall-through into the
+// next routine, and no local branch into another routine.
+fn body(s: &[u8], at: usize, id: usize, zone: u8, rows: &mut [Step], start: usize) -> usize {
+    if at == 0 || at >= s.len() || start >= rows.len() { return 0; }
+    let mut pos = at;
+    let mut next = start;
+    let mut first = 0usize;
+    while pos < s.len()
+        invariant pos <= s.len() && start <= next && next <= rows.len()
+        decreases s.len()-pos
+    {
+        if s[pos] == 95 || s[pos] == 40 { break; }
+        let end = find(&s,pos,10);
+        if end == s.len() || end-pos < 14 || next >= rows.len() { return 0; }
+        if !prefix(&s[pos..end],b"0x") || s[pos+11] != 32 { return 0; }
+        let pc = hex(&s[pos+2..pos+11]);
+        if pc == BAD || pc % 4 != 0 { return 0; }
+        if next == start { first = pc; }
+        if pc < first || (pc-first)/4 != next-start { return 0; }
+        let x = decode(&s[pos+11..end],first,id,zone);
+        if x.kind > 9 { return 0; }
+        if x.kind == 4 || x.kind == 5 {
+            if x.arg == 0 || x.arg > 65536 || x.arg % 16 != 0 { return 0; }
+        }
+        rows[next] = x;
+        next = next+1;
+        pos = end+1;
+    }
+    if next <= start || (rows[next-1].kind != 1 && rows[next-1].kind < 6) { return 0; }
+    next
+}
+
+// Queue each named tail target once. Use offsets, not recursive descent.
+fn link(s: &[u8], positions: &[usize], root: usize, zone: u8, rows: &mut [Step]) -> [usize;2] {
+    let mut offset = [0usize; 32];
+    let mut pending = [false; 32];
+    let mut queue = [0usize; 32];
+    let mut count = 1usize;
+    let mut head = 0usize;
+    let mut n = 0usize;
+    if root >= 32 { return [0,0]; }
+    queue[0] = root;
+    pending[root] = true;
+    while head < count
+        invariant head <= 32
+        decreases 32-head
+    {
+        if head >= 32 { return [0,0]; }
+        let id = queue[head];
+        if id >= positions.len() || id >= 32 { return [0,0]; }
+        let stop = body(&s,positions[id],id,zone,&mut rows,n);
+        if stop <= n || stop > rows.len() { return [0,0]; }
+        offset[id] = n;
+        let mut k = n;
+        while k < stop
+            invariant k <= stop && stop <= rows.len() && n <= k
+            decreases stop-k
+        {
+            let x = rows[k];
+            if x.kind == 1 || x.kind == 2 {
+                if x.arg >= stop-n { return [0,0]; }
+                rows[k] = Step { kind:x.kind, arg:n+x.arg, depth:BAD };
+            } else if x.kind == 7 {
+                if x.arg == 0 || x.arg >= 32 { return [0,0]; }
+                if !pending[x.arg] {
+                    if count >= 32 { return [0,0]; }
+                    queue[count] = x.arg;
+                    count = count+1;
+                    pending[x.arg] = true;
+                }
+            }
+            k = k+1;
+        }
+        n = stop;
+        head = head+1;
+    }
+    if n > rows.len() { return [0,0]; }
+    let mut k = 0usize;
+    while k < n
+        invariant k <= n && n <= rows.len()
+        decreases n-k
+    {
+        let x = rows[k];
+        if x.kind == 7 {
+            if x.arg >= 32 || !pending[x.arg] { return [0,0]; }
+            rows[k] = Step {kind:7, arg:offset[x.arg], depth:BAD};
+        }
+        k = k+1;
+    }
+    [count,n]
+}
+
+fn enqueue(rows: &mut [Step], todo: &mut [usize], tail: &mut usize,
+           pc: usize, depth: usize) -> bool {
+    if pc >= rows.len() || depth == BAD { return false; }
+    let x = rows[pc];
+    if x.depth != BAD { return x.depth == depth; }
+    if tail >= todo.len() { return false; }
+    rows[pc] = Step { kind: x.kind, arg: x.arg, depth: depth };
+    todo[tail] = pc;
+    tail = tail + 1;
+    true
+}
+
+fn propagate(rows: &mut [Step]) -> bool {
+    let mut todo = [0usize; 2048];
+    let mut tail = 0usize;
+    let mut head = 0usize;
+    let ok = enqueue(&mut rows,&mut todo,&mut tail,0,0);
+    if !ok { return false; }
+    while head < tail
+        invariant head <= 2048
+        decreases 2048 - head
+    {
+        if head >= 2048 { return false; }
+        let i = todo[head];
+        if i >= rows.len() { return false; }
+        let x = rows[i];
+        let mut d = x.depth;
+        if x.kind == 4 {
+            if x.arg > BAD - d { return false; }
+            d = d + x.arg;
+        } else if x.kind == 5 {
+            if x.arg > d { return false; }
+            d = d - x.arg;
+        }
+        if x.kind == 1 || x.kind == 2 || x.kind == 7 {
+            let level = if x.kind == 7 { 0usize } else { d };
+            let reached = enqueue(&mut rows,&mut todo,&mut tail,x.arg,level);
+            if !reached { return false; }
+        }
+        if x.kind != 1 && x.kind < 6 {
+            let next = enqueue(&mut rows,&mut todo,&mut tail,i+1,d);
+            if !next { return false; }
+        }
+        head = head + 1;
+    }
+    head == rows.len()
+}
+
+// Reject a conditional report supported only by a dispatcher's null
+// check. Search for a control-flow walk to a return inside the selected
+// zone without crossing even one open site. This is structural reachability,
+// not a claim that the runtime will select the route or satisfy the guards.
+fn offer(i: usize, seen: &mut [bool], q: &mut [usize], n: &mut usize) -> bool {
+    if i >= seen.len() { return false; }
+    if seen[i] { return true; }
+    if n >= q.len() { return false; }
+    seen[i] = true;
+    q[n] = i;
+    n = n+1;
+    true
+}
+
+fn internal_return(rows: &[Step]) -> bool {
+    let mut seen = [false;2048];
+    let mut q = [0usize;2048];
+    let mut n = 1usize;
+    let mut head = 0usize;
+    seen[0] = true;
+    while head < n
+        invariant head <= 2048
+        decreases 2048-head
+    {
+        if head >= 2048 { return false; }
+        let i = q[head];
+        if i >= rows.len() { return false; }
+        let x = rows[i];
+        if x.kind == 6 && x.arg >= 5 { return true; }
+        if x.kind == 1 || x.kind == 2 || x.kind == 7 {
+            let ok = offer(x.arg,&mut seen,&mut q,&mut n);
+            if !ok { return false; }
+        }
+        if x.kind < 6 && x.kind != 1 && x.kind != 3 {
+            let ok = offer(i+1,&mut seen,&mut q,&mut n);
+            if !ok { return false; }
+        }
+        head = head+1;
+    }
+    false
+}
+
+// Collect open sites separately so that a frameless indirect call
+// cannot be confused with a closed proof.
+fn report(rows: &mut [Step], count: usize, strict: bool) -> [usize;8] {
+    let none = [0usize;8];
+    let valid = propagate(&mut rows);
+    if !valid { return none; }
+    let mut out = [0usize;8];
+    out[0] = count;
+    out[1] = rows.len();
+    let mut i = 0usize;
+    while i < rows.len()
+        invariant i <= rows.len()
+        decreases rows.len()-i
+    {
+        let x = rows[i];
+        if x.depth > out[2] { out[2] = x.depth; }
+        if x.kind == 3 || x.kind >= 8 {
+            if x.depth > out[3] { out[3] = x.depth; }
+            let col = if x.kind == 3 { 4usize } else if x.kind == 8 { 5usize } else { 6usize };
+            if out[col] == BAD { return none; }
+            out[col] = out[col]+1;
+        }
+        if x.kind == 6 {
+            if out[7] == BAD { return none; }
+            out[7] = out[7]+1;
+        }
+        i = i+1;
+    }
+    if out[7] == 0 || !route::check(&rows,out[2],out[3],strict) { return none; }
+    out
+}
+
+fn one(s: &[u8], positions: &[usize], zone: u8, freeing: bool, strict: bool) -> [usize;8] {
+    let mut rows = [Step { kind:0, arg:0, depth:BAD };2048];
+    let root = if freeing { 3usize } else { 1usize };
+    let bound = link(&s,&positions,root,zone,&mut rows);
+    let n = bound[1];
+    if n == 0 || n > 2048 || bound[0] == 0 { return [0usize;8]; }
+    if zone != 0 && !internal_return(&rows[0..n]) { return [0usize;8]; }
+    report(&mut rows[0..n],bound[0],strict)
+}
+
+pub fn audit(text: &[u8], zone: u8, freeing: bool, strict: bool) -> [usize;8] {
+    let mut positions = [0usize; 32];
+    if text.len() == 0 || zone > 5 || (strict && zone != 0) { return [0usize;8]; }
+    let ok = catalog(&text,&mut positions);
+    if !ok { return [0usize;8]; }
+    one(&text,&positions,zone,freeing,strict)
+}
+
+pub fn matrix(text: &[u8], shared: bool) -> [usize;80] {
+    let mut out = [0usize;80];
+    if text.len() == 0 { return out; }
+    let mut positions = [0usize;32];
+    if shared {
+        let ok = catalog(&text,&mut positions);
+        if !ok { return out; }
+    }
+    let mut i = 0usize;
+    while i < 10
+        invariant i <= 10
+        decreases 10-i
+    {
+        let zone = (i/2 + 1) as u8;
+        let row = if shared { one(&text,&positions,zone,i%2 == 1,false) }
+                  else { audit(&text,zone,i%2 == 1,false) };
+        let mut j = 0usize;
+        while j < 8
+            invariant j <= 8 && i < 10
+            decreases 8-j
+        {
+            out[8*i+j] = row[j];
+            j = j+1;
+        }
+        i = i+1;
+    }
+    out
+}

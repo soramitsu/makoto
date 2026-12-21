@@ -1,0 +1,268 @@
+--- a/minimize/block.rs
++++ b/minimize/block.rs
+@@ -1,25 +1,15 @@
+-//! Fit one group of coordinates at a time. Only measurements from that
+-//! group enter the fit. Early responses guide the choice of probes.
+-use super::{word, Observation, Surrogate, Visited};
++//! A local model for boxes with many movable coordinates. One block costs
++//! one probe per axis plus at most two joint trials. Only measurements from
++//! that block enter its fit. Earlier responses guide the probe distance.
++use super::{word, Surrogate, Visited};
+ use std::ops::Range;
+ 
+ const BLOCK: usize = 8;
+-const ROWS: usize = 64;
+ 
+-#[derive(Clone, Copy, PartialEq, Eq)]
+-enum Strategy {
+-    Local,
+-    Orthogonal,
+-    Coordinate,
+-}
+-
+ pub(super) struct Blocks {
+     axes: Vec<usize>,
+     group: Range<usize>,
+     pass: usize,
+-    strategy: Strategy,
+-    alternative: Strategy,
+-    failed_descent: bool,
+     plateau: bool,
+     allow_wide: bool,
+     probe_peak: f64,
+@@ -36,9 +26,6 @@
+             axes: axes.to_vec(),
+             group: 0..axes.len(),
+             pass: 0,
+-            strategy: Strategy::Local,
+-            alternative: Strategy::Local,
+-            failed_descent: false,
+             plateau: false,
+             allow_wide: false,
+             probe_peak: 0.,
+@@ -50,52 +37,8 @@
+ 
+     pub(super) fn restart(&mut self) {
+         self.start = None;
+-        self.failed_descent = false;
+     }
+ 
+-    fn switch(&mut self, strategy: Strategy) {
+-        self.strategy = strategy;
+-        self.alternative = Strategy::Local;
+-        self.group.end = self.axes.len();
+-        self.pass = 0;
+-    }
+-
+-    fn review(&mut self, model: &Surrogate, best: usize) {
+-        // Try one mixed group. If it failed to improve the anchor, resume
+-        // the local search without spending another sweep on this model.
+-        if self.strategy == Strategy::Orthogonal {
+-            if self.pass == 1 && self.group.start == 0 && best == self.anchor {
+-                self.switch(Strategy::Local);
+-            }
+-            return;
+-        }
+-        if self.strategy != Strategy::Local {
+-            return;
+-        }
+-        let gain = delta(
+-            model.observations[self.anchor].value,
+-            model.observations[best].value,
+-        );
+-        if gain > 3. * self.probe_peak {
+-            self.allow_wide = false;
+-        }
+-        // Reconsider even after an early strong step. A successful line
+-        // refinement keeps the local fit unless responses were extreme.
+-        if self.failed_descent && !self.plateau && model.observations.len() <= 3 + 6 * (BLOCK + 2) {
+-            let refined = model.observations.last().unwrap().value;
+-            match self.alternative {
+-                Strategy::Orthogonal if refined >= model.observations[self.anchor].value => {
+-                    self.switch(Strategy::Orthogonal);
+-                }
+-                Strategy::Coordinate if gain <= self.probe_peak => {
+-                    self.strategy = Strategy::Coordinate;
+-                }
+-                _ => {}
+-            }
+-        }
+-        self.failed_descent = false;
+-    }
+-
+     fn begin(&mut self, best: usize, count: usize, rng: &mut u64) {
+         let mut first = self.group.end;
+         if first == self.axes.len() {
+@@ -106,11 +49,7 @@
+             self.pass += 1;
+         }
+         // Cover the box quickly, then use smaller groups for refinement.
+-        let width = match self.strategy {
+-            Strategy::Orthogonal => ROWS - 1,
+-            _ if self.pass == 1 => BLOCK,
+-            _ => BLOCK / 2,
+-        };
++        let width = if self.pass == 1 { BLOCK } else { BLOCK / 2 };
+         self.group = first..(first + width).min(self.axes.len());
+         self.anchor = best;
+         self.start = Some(count);
+@@ -124,16 +63,20 @@
+         seen: &Visited,
+     ) -> Option<(Vec<u128>, u128)> {
+         if self.start.is_none() {
+-            self.review(model, best);
++            // A joint move much better than the best single-axis change
++            // is evidence for keeping the local fit, even after a later miss.
++            if self.allow_wide
++                && delta(
++                    model.observations[self.anchor].value,
++                    model.observations[best].value,
++                ) > 3. * self.probe_peak
++            {
++                self.allow_wide = false;
++            }
+             self.begin(best, model.observations.len(), rng);
+         }
+         let axes = &self.axes[self.group.clone()];
+-        let anchor = if self.strategy == Strategy::Coordinate {
+-            best
+-        } else {
+-            self.anchor
+-        };
+-        let origin = &model.observations[anchor];
++        let origin = &model.observations[self.anchor];
+         let start = self.start?;
+         let probes = &model.observations[start..];
+         let mut x = origin.input.clone();
+@@ -141,13 +84,7 @@
+         // scale two sweeps in that case. Reopen after eight scales.
+         let cadence = if self.plateau { 2 } else { 1 };
+         let level = ((self.pass - 1) / cadence) % 8;
+-        if self.strategy == Strategy::Orthogonal {
+-            let rows = (axes.len() + 1).next_power_of_two();
+-            if probes.len() == rows {
+-                self.start = None;
+-            }
+-            orthogonal(&mut x, axes, &model.spans, probes, rows, level)?;
+-        } else if let Some(&j) = axes.get(probes.len()) {
++        if let Some(&j) = axes.get(probes.len()) {
+             let max = model.spans[j];
+             // Try a wider slice early if neither of the last two trials
+             // became the incumbent. This replaces a probe and costs no calls.
+@@ -158,18 +95,7 @@
+             } else {
+                 20
+             };
+-            let step = if self.strategy == Strategy::Coordinate {
+-                // Keep each improvement immediately. Try several scales per
+-                // sweep, bounding the time spent at the largest distances.
+-                if probes.len() + 1 == axes.len() {
+-                    self.start = None;
+-                }
+-                let period = (self.axes.len() / 3).clamp(16, 96);
+-                let shrink = (model.observations.len() / period).min(10);
+-                (max >> (1 + shrink)).max(1)
+-            } else {
+-                ((max / divisor) >> level).max(1)
+-            };
++            let step = ((max / divisor) >> level).max(1);
+             if (word(rng) & 1 == 0 && max - x[j] >= step) || x[j] < step {
+                 x[j] += step;
+             } else {
+@@ -195,24 +121,7 @@
+                     .iter()
+                     .map(|p| p.value.abs_diff(origin.value))
+                     .max()?;
+-                let response = self.probe_peak * self.axes.len() as f64;
+-                self.allow_wide = response <= 0.5 * corner as f64;
+-                if self.axes.len() >= ROWS / 2 {
+-                    // Comparable local and global variation favors broad,
+-                    // balanced probes. Extreme local variation makes even
+-                    // the signs of a joint descent unreliable.
+-                    let ratio = response / (corner as f64).max(1.);
+-                    self.alternative = if ratio > 16. {
+-                        Strategy::Coordinate
+-                    } else if (0.0625..=1.5).contains(&ratio)
+-                        // Mixing axes is wasteful when just a few dominate.
+-                        && gradient.iter().filter(|g| g.abs() >= norm / 32.).count() >= 3 * BLOCK / 4
+-                    {
+-                        Strategy::Orthogonal
+-                    } else {
+-                        Strategy::Local
+-                    };
+-                }
++                self.allow_wide = self.probe_peak * self.axes.len() as f64 <= 0.5 * corner as f64;
+             }
+             if norm == 0. {
+                 return None;
+@@ -227,7 +136,6 @@
+         } else {
+             self.start = None;
+             let trial = probes.last()?;
+-            self.failed_descent = trial.value >= origin.value;
+             // Fit f(t) - f(0) = slope*t + curvature*t² using the measured
+             // step at t=1. A nearly linear slice suggests trying its bounds.
+             let curvature = delta(trial.value, origin.value) - self.slope;
+@@ -251,7 +159,7 @@
+             }
+         }
+ 
+-        let key = axes.iter().fold(seen.keys[anchor], |sum, &j| {
++        let key = axes.iter().fold(seen.keys[self.anchor], |sum, &j| {
+             sum.wrapping_sub(Visited::term(j, origin.input[j]))
+                 .wrapping_add(Visited::term(j, x[j]))
+         });
+@@ -259,53 +167,6 @@
+     }
+ }
+ 
+-// The nonconstant columns of a Walsh-Hadamard matrix are balanced and
+-// mutually orthogonal. Each column represents one axis, each row one
+-// evaluation. Exclude the all-ones column so a constant cost cancels.
+-fn orthogonal(
+-    x: &mut [u128],
+-    axes: &[usize],
+-    spans: &[u128],
+-    probes: &[Observation],
+-    rows: usize,
+-    level: usize,
+-) -> Option<()> {
+-    let scale = 0.25 / (1u32 << (2 * level)) as f64;
+-    if probes.len() < rows {
+-        for (column, &j) in (1..).zip(axes) {
+-            let positive = (probes.len() & column).count_ones().is_multiple_of(2);
+-            let step = scale * spans[j] as f64;
+-            x[j] = shifted(x[j], spans[j], if positive { step } else { -step });
+-        }
+-        return Some(());
+-    }
+-    // Transform measured differences in O(rows log rows) using fixed
+-    // scratch space. Subtract before converting large offsets to f64.
+-    let mut values = [0.; ROWS];
+-    for (v, p) in values.iter_mut().zip(probes) {
+-        *v = delta(p.value, probes[0].value);
+-    }
+-    let mut half = 1;
+-    while half < rows {
+-        for chunk in values[..rows].chunks_exact_mut(2 * half) {
+-            let (left, right) = chunk.split_at_mut(half);
+-            for (a, b) in left.iter_mut().zip(right) {
+-                (*a, *b) = (*a + *b, *a - *b);
+-            }
+-        }
+-        half *= 2;
+-    }
+-    let contrasts = &values[1..=axes.len()];
+-    let rms = (contrasts.iter().map(|v| v * v).sum::<f64>() / axes.len() as f64).sqrt();
+-    if rms == 0. {
+-        return None;
+-    }
+-    for (&v, &j) in contrasts.iter().zip(axes) {
+-        x[j] = shifted(x[j], spans[j], -(v / rms) * (scale * 0.5) * spans[j] as f64);
+-    }
+-    Some(())
+-}
+-
+ fn delta(x: u128, y: u128) -> f64 {
+     if x >= y {
+         (x - y) as f64

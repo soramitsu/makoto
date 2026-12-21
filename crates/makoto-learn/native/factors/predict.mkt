@@ -1,0 +1,82 @@
+// A zero scale means the whole scalar has an observed alphabet.
+// Other scales describe a quotient of the raw, unsigned input.
+#[derive(Copy)]
+struct Axis {
+    col: usize,
+    scale: u64,
+    size: usize,
+    values: [u64; LEVELS],
+}
+
+#[derive(Copy)]
+struct Factor {
+    divisor: u64,
+    width: usize,
+    cells: usize,
+    axes: [Axis; CELLS],
+    entries: [u32; CELLS],
+}
+
+struct Factors {
+    base: usize,
+    length: usize,
+    parts: [Factor; FACTORS],
+}
+
+fn blank_axis() -> Axis {
+    Axis { col: 0, scale: 0, size: 0, values: [0; LEVELS] }
+}
+
+fn blank_factor() -> Factor {
+    Factor { divisor: 0, width: 0, cells: 0, axes: [blank_axis(); CELLS], entries: [0; CELLS] }
+}
+
+fn empty_model() -> Factors {
+    Factors { base: 0, length: 0, parts: [blank_factor(); FACTORS] }
+}
+
+fn category(axis: &Axis, value: u64) -> usize {
+    let n = axis.size;
+    if n == 0 || n > LEVELS { return n; }
+    if axis.scale != 0 { return ((value / axis.scale) % (n as u64)) as% usize; }
+    for i in 0usize..n {
+        if axis.values[i] == value { return i; }
+    }
+    n
+}
+
+// Each factor owns its relation. A zero divisor ends the chain with
+// the remaining whole value. Decode backwards to avoid place overflow.
+fn predict(model: &Factors, row: &[u64; FIELDS]) -> Option<u32> {
+    let n = model.length;
+    if n == 0 || n > FACTORS { return None; }
+    let mut word = 0u64;
+    for step in 0usize..n {
+        let i = n -% 1 -% step;
+        if i >= FACTORS { return None; }
+        let part = model.parts[i];
+        let width = part.width;
+        if width > CELLS || part.cells > CELLS { return None; }
+        let mut key = 0usize;
+        for j in 0usize..width {
+            let a = part.axes[j];
+            if a.col >= FIELDS || a.size < 2 || a.size > LEVELS { return None; }
+            let k = category(&a, row[a.col]);
+            if k >= a.size { return None; }
+            key = key *% a.size +% k;
+            if key >= part.cells { return None; }
+        }
+        if key >= CELLS || key >= part.cells { return None; }
+        let digit = part.entries[key] as u64;
+        let d = part.divisor;
+        if step == 0 {
+            if d != 0 { return None; }
+            word = digit;
+        } else {
+            if d < 2 || d > 4294967295 || digit >= d { return None; }
+            word = word *% d +% digit;
+            if word > 4294967295 { return None; }
+        }
+    }
+    Some(word as% u32)
+}

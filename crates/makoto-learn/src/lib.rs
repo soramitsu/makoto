@@ -3,8 +3,12 @@
 //! Sample scores guide selection only. Candidates need the same contract
 //! checks and proof replay as handwritten code.
 
+pub mod action;
+pub mod bit_tree;
 pub mod conic;
+pub mod discover;
 mod emit;
+pub mod extrema;
 pub mod feature_graph;
 pub mod fold;
 mod general;
@@ -12,11 +16,18 @@ pub mod geometry;
 pub mod graph;
 pub mod hidden_fold;
 pub mod hidden_graph;
+pub mod induction;
+mod interventions;
 pub mod length;
+pub mod memory;
 pub mod minimize;
 pub mod oblique;
+pub mod radial;
 mod regression;
+pub mod representation;
+pub mod sequence;
 mod tree;
+pub mod wide;
 
 pub use emit::Expression;
 pub use general::{

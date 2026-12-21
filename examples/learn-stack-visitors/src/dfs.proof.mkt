@@ -1,0 +1,135 @@
+lemma positive(x: Seq<Node>, i: int, d: int, c: int)
+    ensures 0 <= mass(x, i, d, c)
+    decreases d
+{
+    if d <= 0 {
+        assert 0 <= mass(x, i, d, c);
+    } else if i < 0 || i >= x.len() {
+        assert 0 <= mass(x, i, d, c);
+    } else {
+        positive(x, x[i].left as int, d - 1, c);
+        positive(x, x[i].right as int, d - 1, c);
+        assert 0 <= mass(x, i, d, c);
+    }
+}
+
+lemma nonnegative(x: Seq<Node>, r: Seq<usize>, s: Seq<usize>, t: int, c: int)
+    requires 0 <= t && t <= r.len() && t <= s.len()
+    ensures 0 <= pending(x, r, s, t, c)
+    decreases t
+{
+    if t > 0 {
+        positive(x, r[t-1] as int, s[t-1] as int, c);
+        nonnegative(x, r, s, t-1, c);
+    }
+}
+
+lemma unchanged(x: Seq<Node>, r: Seq<usize>, s: Seq<usize>, q: Seq<usize>, u: Seq<usize>, t: int, c: int)
+    requires 0 <= t && t <= r.len() && t <= s.len() && t <= q.len() && t <= u.len()
+    requires forall |j in 0..t| r[j] == q[j] && s[j] == u[j]
+    ensures pending(x, r, s, t, c) == pending(x, q, u, t, c)
+    decreases t
+{
+    if t > 0 {
+        unchanged(x, r, s, q, u, t-1, c);
+        assert r[t-1] == q[t-1] && s[t-1] == u[t-1];
+    }
+}
+
+lemma append(x: Seq<Node>, r: Seq<usize>, s: Seq<usize>, q: Seq<usize>, u: Seq<usize>,
+             t: int, root: int, depth: int, c: int)
+    requires 0 <= t && t < r.len() && t < s.len() && t < q.len() && t < u.len()
+    requires forall |j in 0..t| r[j] == q[j] && s[j] == u[j]
+    requires q[t] == root && u[t] == depth
+    ensures pending(x, q, u, t + 1, c) == pending(x, r, s, t, c) + mass(x, root, depth, c)
+{
+    unchanged(x, r, s, q, u, t, c);
+    assert pending(x, q, u, t + 1, c) == pending(x, q, u, t, c) + mass(x, q[t] as int, u[t] as int, c);
+    assert mass(x, q[t] as int, u[t] as int, c) == mass(x, root, depth, c);
+}
+
+lemma missing(x: Seq<Node>, i: int, d: int, c: int)
+    requires d <= 0 || i >= x.len()
+    ensures mass(x, i, d, c) == 0
+{}
+
+lemma split(x: Seq<Node>, i: int, d: int, first: int, second: int, c: int)
+    requires 0 <= i && i < x.len() && d > 0
+    requires (first == x[i].left && second == x[i].right) || (first == x[i].right && second == x[i].left)
+    ensures mass(x, i, d, c) == (if c == 2 { 1 } else if c == 0 { x[i].supply as int } else { x[i].demand as int })
+        + mass(x, first, d - 1, c) + mass(x, second, d - 1, c)
+{}
+
+lemma carry(a: int, b: int, rest: int)
+    requires 0 <= rest
+    ensures cap(cap(a + b) + rest) == cap(a + b + rest)
+{}
+
+// The earlier recursive reference clips after every add. On nonnegative
+// bytes this equals a single clip of the mathematical sum.
+lemma regroup(a: int, l: int, r: int)
+    requires 0 <= a && a <= 255 && 0 <= l && 0 <= r
+    ensures cap(a + l + r) == cap(cap(a + cap(l)) + cap(r))
+{}
+
+lemma clip(a: int, l: int, r: int)
+    requires 0 <= l && 0 <= r
+    ensures walk::add(walk::add(a, l), r) == cap(cap(a + l) + r)
+{}
+
+lemma from_children(x: Seq<Node>, i: int, d: int, supply: bool, a: int, l: int, r: int)
+    requires d > 0 && 0 <= i && i < x.len()
+    requires 0 <= l && 0 <= r
+    requires a == (if supply { x[i].supply as int } else { x[i].demand as int })
+    requires walk::value(x, x[i].left as int, d - 1, supply) == l
+    requires walk::value(x, x[i].right as int, d - 1, supply) == r
+    ensures walk::value(x, i, d, supply) == cap(cap(a + l) + r)
+{
+    assert walk::value(x, i, d, supply) == walk::add(walk::add(a, l), r);
+    clip(a, l, r);
+}
+
+lemma reference(x: Seq<Node>, i: int, d: int, c: int)
+    requires c == 0 || c == 1
+    ensures cap(mass(x, i, d, c)) == walk::value(x, i, d, c == 0)
+    decreases d
+{
+    if d > 0 && 0 <= i && i < x.len() {
+        let left = x[i].left as int;
+        let right = x[i].right as int;
+        reference(x, left, d - 1, c);
+        reference(x, right, d - 1, c);
+        positive(x, left, d - 1, c);
+        positive(x, right, d - 1, c);
+        let a = if c == 0 { x[i].supply as int } else { x[i].demand as int };
+        let l = mass(x, left, d - 1, c);
+        let r = mass(x, right, d - 1, c);
+        regroup(a, l, r);
+        from_children(x, i, d, c == 0, a, cap(l), cap(r));
+        split(x, i, d, left, right, c);
+        assert cap(mass(x, i, d, c)) == walk::value(x, i, d, c == 0);
+    } else {
+        assert mass(x, i, d, c) == 0;
+        assert walk::value(x, i, d, c == 0) == 0;
+    }
+}
+
+lemma unary(x: Seq<Node>, i: int, d: int, next: int, c: int)
+    requires 0 <= i && i < x.len() && d > 0 && (c == 0 || c == 1)
+    requires (next == x[i].left && x[i].right >= x.len()) || (next == x[i].right && x[i].left >= x.len())
+    ensures mass(x, i, d, c) == (if c == 0 { x[i].supply as int } else { x[i].demand as int })
+        + mass(x, next, d - 1, c)
+{
+    split(x, i, d, x[i].left as int, x[i].right as int, c);
+    if x[i].left >= x.len() { missing(x, x[i].left as int, d - 1, c); }
+    if x[i].right >= x.len() { missing(x, x[i].right as int, d - 1, c); }
+}
+
+lemma finished(x: Seq<Node>, i: int, d: int, a: int, c: int)
+    requires 0 <= a && a <= 255
+    requires d == 0 || i >= x.len() || a == 255
+    ensures cap(a + mass(x, i, d, c)) == a
+{
+    if d == 0 || i >= x.len() { missing(x, i, d, c); }
+    else { positive(x, i, d, c); }
+}
