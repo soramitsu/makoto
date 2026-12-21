@@ -768,7 +768,10 @@ refuse a request. A successful allocation supplies fresh zeroed storage.
 Copying and freeing disjoint storage have their usual effects. The
 [comparison](../formal/lean/audit/NativeProof/byte_reserve.py) pins the
 reviewed code and model and runs the extracted C helpers and Rust
-decision against a common mathematical reference. The correspondence
+decision against a common mathematical reference. It runs the extracted
+allocation counter with a single failure and with a list of failure
+positions. The proof permits either answer at each allocator call.
+The ordering of the configured failures is checked by test. The correspondence
 between the code and Lean definitions still depends on review.
 
 The [element-size proof](../formal/lean/audit/NativeProof/WideReserve.lean)
@@ -3130,7 +3133,7 @@ python3 -B audit/NativeProof/bounds_sources.py --package "$PACKAGE" --ofuda "$OF
 
 For arbitrary Core statement trees, `compiler_admission` proves that acceptance by the projected intrinsic-record checks and compiler ledger gate excludes every declared source axiom and every `assume` in every lemma and function body. The walk visits both executable and ghost branches, every switch and match arm, loop headers and bodies, and nested assertion and quantified-assertion proofs. The property is syntactic, so it includes uncalled items and statements following an unreachable statement. Ukehi skips functions carrying intrinsic tags. Validation requires the fixed and optional intrinsic records to match their canonical bodyless declarations, which covers those skipped slots. [Whole-program theorem](../formal/lean/audit/NativeProof/AssumptionLedger.lean) · [Rust source correspondence](../formal/lean/audit/NativeProof/assumption_ledger.py)
 
-The qualification checks the Core declaration shapes, Rust traversal and gate, and unchanged propagation of the ledger through goal generation. A [compiled observer](../formal/lean/audit/NativeProof/assumption_ledger.rs) finds one unused axiom and twelve assumptions in distinct nested positions. It checks the kind, ID, full span, statement and order of the entries. An uncalled function in a carried 0.2 standard module contributes no capability use to its caller but still contributes an assumption to the ledger. A changed register-clearing flag invalidates a required intrinsic record. The observer distinguishes 14 changes to traversal or admission and nine changes to fields or order. Each of 18 flag changes breaks the Lean proof. The extractor rejects 16 additional source edits. These results depend on the source extractor, Rust compiler, object equality and iteration over the original item tables.
+The qualification checks the Core declaration shapes, Rust traversal and gate, and unchanged propagation of the ledger through goal generation. A [compiled observer](../formal/lean/audit/NativeProof/assumption_ledger.rs) finds one unused axiom and twelve assumptions in distinct nested positions. It checks the kind, ID, full span, statement and order of the entries. An uncalled function in a carried 0.2 standard module contributes no capability use to its caller but still contributes an assumption to the ledger. A changed register-clearing flag invalidates a required intrinsic record. The observer distinguishes 14 changes to traversal or admission and nine changes to fields or order. Each of 18 flag changes breaks the Lean proof. The extractor rejects 22 additional source edits and three new declarations containing statements. It checks the file and declaration of each reviewed copy or borrow of Core statements, including lifetime parameters. These results depend on the source extractor, Rust compiler, object equality and iteration over the original item tables.
 
 ### From projected 0.1 syntax to the ordered ledger
 

@@ -38,7 +38,13 @@ OUTPUT = HERE / 'SourceAssumptionRules.lean'
 # specification blocks and other item kinds; that refusal is checked on
 # fixtures in source_assumption_cases.py, not proved.
 ITEMS = {
-    'makoto-syntax/src/parser.rs': ['block_of', 'exec_block_inner', 'stmt', 'let_stmt', 'while_stmt', 'loop_rest',
+    # The shared parser marks const functions separately from ordinary
+    # functions and preserves import braces even around a single name.
+    # The 0.1 gate rejects both forms before module collection can divert a
+    # function from the ordinary table or expand a group of imported names.
+    'makoto-syntax/src/ast.rs': ['names'],
+    'makoto-syntax/src/parser.rs': ['item', 'fn_item', 'check_role', 'use_item',
+                                    'block_of', 'exec_block_inner', 'stmt', 'let_stmt', 'while_stmt', 'loop_rest',
                                     'spec_block_inner', 'assert_stmt', 'assume_stmt', 'hint',
                                     'proof_block_inner', 'proof_step', 'proof_if', 'proof_match', 'index_suffix',
                                     'array_expr', 'check_attrs'],
@@ -53,7 +59,15 @@ ITEMS = {
                                   'assert_forall', 'proof_if'],
     'makoto-front/src/patterns.rs': ['check_patterns'],
     'makoto-front/src/spec.rs': ['spec_patterns', 'spec_block'],
-    'makoto-front/src/consts.rs': ['eval_array_len', 'fn eval(&mut self, e: &ast::Expr, expected: Option<&Ty>) -> R<(Ty, CValue)> {'],
+    # Initializers, lengths and scratch capacities start outside a const
+    # function, with no locals. The const function table is empty in 0.1, so type
+    # synthesis cannot find a const function and the dry check has no bodies.
+    # Evaluation rejects calls before invocation, even in an untaken arm.
+    # Execution of 0.2 const functions is outside this model.
+    'makoto-front/src/consts.rs': ['eval_const_item', 'eval_array_len', 'eval_scratch_capacity',
+                                   'eval_at', 'synth', 'eval_if',
+                                   'fn eval(&mut self, e: &ast::Expr, expected: Option<&Ty>) -> R<(Ty, CValue)> {'],
+    'makoto-front/src/consts/functions.rs': ['check_const_functions', 'new', 'local', 'call_type', 'call'],
     'makoto-front/src/body.rs': ['emit', 'sub_block', 'number_sites', 'number_block', 'number_ghost_kind', 'number_steps'],
     'makoto-front/src/exec.rs': ['exec_at', 'exec_operand', 'exec_operand_at', 'dead', 'exec', 'place_root', 'exec_place',
                                  'index_place',
@@ -62,7 +76,7 @@ ITEMS = {
                                  'exec_match', 'exec_block', 'exec_call', 'exec_intrinsic', 'exec_user_call',
                                  'exec_typed_call', 'exec_borrow', 'exec_stmt', 'exec_let', 'exec_assign',
                                  'exec_while', 'exec_return', 'exec_fn_body'],
-    'makoto-front/src/env.rs': ['v02', 'with_origins', 'files_of', 'collect_module'],
+    'makoto-front/src/env.rs': ['v02', 'with_origins', 'files_of', 'collect_module', 'collect_uses'],
     'makoto-front/src/items.rs': ['lower_fn', 'lower_lemma'],
     # D-207 moved loading and elaboration to the carried-std entry point.
     # Its reachability filter is for effect facts only. The whole function
@@ -73,7 +87,7 @@ ITEMS = {
                                 'assemble_program', 'finish'],
     'makoto-front/src/intrinsics.rs': ['append'],
 }
-SHAPE = '08ba7aa20c653ab424a14f48bbcc304927c97ec0cf64981776146197f1a953a5'
+SHAPE = '510b3446ec57d3ce09ec95219792745d82148f164bfe1b8f1f5ac467c3340121'
 
 # (Lean flag, production text, recognized weakening). Each production text must
 # occur exactly once in the bound source.
@@ -188,6 +202,19 @@ SHAPE_CONTROLS = [
     # items, including both sides of the 0.1 template exclusion.
     ('crate::LanguageProfile::V0_1 => makoto_syntax::profile::constructs_beyond_0_1(&tree),',
      'crate::LanguageProfile::V0_1 => Vec::new(),'),
+    # Keep an ordinary body out of the separate constant function table,
+    # and require the 0.1 profile diagnostics before either item is lowered.
+    ('f.constant = Some(token);', 'f.constant = None;'),
+    ('UseNames::Group { names, span }', 'UseNames::One(names.remove(0))'),
+    ('self.other(codes::UNEXPECTED_TOKEN, s, "constant functions");', 'return;'),
+    ('self.other(codes::UNEXPECTED_TOKEN, *span, "grouped imports");', 'return;'),
+    ('ItemKind::Fn(f) if f.constant.is_some() => {', 'ItemKind::Fn(f) if f.body.is_some() => {'),
+    ('UseNames::One(name) => std::slice::from_ref(name),', 'UseNames::One(_) => &[],'),
+    ('in_function: false,', 'in_function: true,'),
+    ('if !self.env.v02() || c.generics.is_some() || self.local(&c.callee).is_some() {',
+     'if c.generics.is_some() || self.local(&c.callee).is_some() {'),
+    ('ExprKind::Block(b) if self.in_function => self.const_block(b, expected),',
+     'ExprKind::Block(b) => self.const_block(b, expected),'),
     ('check_linked_package_as(LanguageProfile::V0_1, files, options, linked)',
      'check_linked_package_as(LanguageProfile::V0_2, files, options, linked)'),
     ('"err_only_on_alloc_failure" | "clear_registers" => self.out.push',

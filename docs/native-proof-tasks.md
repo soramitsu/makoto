@@ -498,11 +498,16 @@ order. Ten changes to observations failed the comparison. Lean separately
 distinguished an exchanged pair, a dropped declaration and shifted numbers.
 
 The [source check](../formal/lean/audit/NativeProof/source_assumptions.py)
-covers 29 rules across 99 Rust functions, including attribute checking
-and loading carried standard modules. The [ledger check](../formal/lean/audit/NativeProof/assumption_ledger.py)
-also covers register clearing on intrinsic records. Both checks preserve
-the existing rule values. The source check rejected 15 unexpected edits
-and the ledger check rejected 16. All 29 source and 18 ledger rule changes
+covers 29 rules across 115 Rust functions. Five paired controls check
+that the 0.1 compiler refuses constant functions, grouped imports and
+calls in constant expressions. In the ordinary counterpart of each
+program the assumption reaches the ledger.
+The [ledger check](../formal/lean/audit/NativeProof/assumption_ledger.py)
+also covers register clearing on intrinsic records and distinguishes
+the original program from copied and borrowed blocks used for comparison.
+Both checks preserve the existing rule values. The source check rejected
+24 unexpected edits. The ledger check rejected 22 edits and three new
+declarations containing statements. All 29 source and 18 ledger rule changes
 broke their respective Lean proofs. The compiled ledger observer distinguished
 23 altered implementations, including changes to all four fields and entry order.
 
@@ -668,8 +673,8 @@ worked. See the [conditional Lean argument](../formal/lean/audit/NativeProof/Sym
 and [trusted steps](native-proof-soundness.md#pure-contract-models-under-profile-4).
 
 The [0.1 audit](../formal/lean/audit/NativeProof/source_assumptions.py)
-now checks 29 rules across 92 Rust functions. It rejected 11 unrecognized
-source changes. All 29 modeled rule changes failed the Lean check. The
+originally checked 29 rules across 92 Rust functions and rejected 11
+unrecognized source changes. All 29 modeled rule changes failed the Lean check. The
 frontend now rejects an unreachable index after a diverging base and
 checks the constant array length even if the repeated element diverges.
 Seven of the ten regression cases failed before the fix. All ten passed
@@ -5290,7 +5295,11 @@ The [byte-vector proof](../formal/lean/audit/NativeProof/ByteReserve.lean)
 compares the 64-bit process growth calculation with the interpreter's
 checked addition. The [compiled comparison](../formal/lean/audit/NativeProof/byte_reserve.py)
 matched 12,546 small cases and 193 boundary cases and detected five
-altered C helpers. Large synthetic requests never reach the system
+altered C helpers. It also runs the interpreter's allocation counter
+through six reservations. The explicit failure list rejects attempts
+zero and two and allows attempt one despite a conflicting single-failure
+policy. Overflow, a request within capacity and a size refusal leave
+the counter unchanged. Large synthetic requests never reach the system
 allocator. The [read proof](../formal/lean/audit/NativeProof/ReadReserve.lean.inc)
 derives the exact number of allocator calls from the measured lengths.
 For the six-byte demo key, a miss and an empty hit each need one call.
