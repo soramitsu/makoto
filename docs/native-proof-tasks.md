@@ -78,7 +78,9 @@ Both operand orders passed 8/8 obligations and independent verification of
 ordinary and locked releases. Doubling the first operand left
 `main::add#s0.overflow.1` and `main::add#s1.postcondition.1` open. Raising
 the limit by one left only the overflow goal open. Neither produced a release.
-The inventory rejected ten constructor and declaration changes. It tracks
+The inventory rejected fourteen constructor and declaration changes,
+including changes to both operator lists and to the macro that emits
+the enums and their `ALL` tables. It tracks
 17 statement and 16 rvalue forms. The allocation model covers 17 heap
 operations of which 11 have declared contracts. Both environment operations
 have separate capture and lookup proofs. The host audit compares all 51
