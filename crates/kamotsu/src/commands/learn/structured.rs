@@ -1,4 +1,6 @@
 //! Score complete graph and tree predictions before native selection.
+#[cfg(test)]
+mod cases;
 mod custom;
 mod features;
 mod fold;

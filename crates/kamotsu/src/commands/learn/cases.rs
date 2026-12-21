@@ -6,6 +6,7 @@ use serde_json::Value;
 
 mod numeric;
 mod probes;
+mod published;
 mod structured;
 
 fn example(name: &str, module: &str) -> (String, String) {
