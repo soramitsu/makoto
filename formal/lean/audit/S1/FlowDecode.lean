@@ -215,7 +215,7 @@ def flowSites : Stmt → List Nat
   | .brk i .. | .cont i .. | .ret i .. => [i]
 
 private def attrs (f : Schema.Func) : Bool :=
-  !f.test && !f.inlineAlways && f.contractCases.isEmpty && f.traitContract.isNone &&
+  !f.test && !f.inlineAlways && !f.clearRegisters && f.contractCases.isEmpty && f.traitContract.isNone &&
     !f.mayDiverge
 
 private def builtinLocal (i : Nat) (d : Schema.LocalDecl) : Bool :=
@@ -478,6 +478,7 @@ private def proc (ss : List Schema.Stmt) : Schema.Func where
   isPublic := false
   test := false
   inlineAlways := false
+  clearRegisters := false
   contractCases := []
   params := [⟨0,.Value⟩]
   ret := word

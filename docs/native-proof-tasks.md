@@ -19,7 +19,7 @@ before the verifier checks serialized evidence. The existing 0.1 manifests keep
 rules 1 and `makoto-linear/3`. [Evidence and bounds](../kotowari/A3-native-linear.md#5-profile-makoto-linear4-02)
 and [acceptance checklist](../examples/0.2/DEFINITION-OF-DONE.md) describe the scope.
 
-### S1 execution and obligation generation on 2026-12-19
+### S1 execution and obligation generation on 2026-12-20
 
 [Reproduction and scope](../formal/lean/audit/S1/README.md) for the
 [finite package theorem](../formal/lean/audit/S1/Package.lean),
@@ -34,7 +34,17 @@ and [acceptance checklist](../examples/0.2/DEFINITION-OF-DONE.md) describe the s
 [dynamic array theorem](../formal/lean/audit/S1/DynamicRelease.lean),
 [mixed call theorem](../formal/lean/audit/S1/ArrayRelease.lean),
 [mixed control theorem](../formal/lean/audit/S1/CrossRelease.lean),
-[two-array call theorem](../formal/lean/audit/S1/MultiRelease.lean) and
+[two-array call theorem](../formal/lean/audit/S1/MultiRelease.lean),
+[repeated mixed call theorem](../formal/lean/audit/S1/ChainRelease.lean),
+[nested mixed call theorem](../formal/lean/audit/S1/ForestRelease.lean),
+[nested countdown theorem](../formal/lean/audit/S1/GridRelease.lean),
+[running sum and short-circuit theorem](../formal/lean/audit/S1/NestRelease.lean),
+[weighted countdown and Boolean tree theorem](../formal/lean/audit/S1/WeightedRelease.lean),
+[signed scale theorem](../formal/lean/audit/S1/SignedScaleRelease.lean),
+[interleaved call theorem](../formal/lean/audit/S1/InterleaveRelease.lean),
+[live byte branch theorem](../formal/lean/audit/S1/DispatchRelease.lean),
+[signed call tree theorem](../formal/lean/audit/S1/BlendRelease.lean),
+[signed slice theorem](../formal/lean/audit/S1/SignedSliceRelease.lean) and
 [boxed ownership theorem](../formal/lean/audit/S1/LinearRelease.lean).
 Use the pinned Lean toolchain and Linux release tools in a frozen checkout
 with a separate Cargo target directory.
@@ -46,16 +56,21 @@ cargo build --release --locked --offline -p kamotsu
 python3 -B formal/lean/tests/check_tokens.py
 python3 -B formal/lean/audit/S1/check.py --release --kamotsu target/release/kamotsu
 python3 -B formal/lean/audit/S1/check.py --release --controls --kamotsu target/release/kamotsu
+cargo test --release --locked --offline -p kamotsu --lib joined_lengths_after_repeated_slice_and_box_calls
 cargo test --release --locked --offline -p ukehi
 cargo test --release --locked --offline -p kamotsu --test native_proofs
 cargo test --release --locked --offline -p kamotsu --test native_proofs -- --ignored
 target/release/kamotsu --package libraries/norito proof-coverage
 ```
 
+Generated fixture replays use two workers. Add `--replay-jobs 1` to
+either S1 command to run one at a time. The release builds, locked
+rebuilds and combined assumption audit remain sequential.
+
 Kernel replay passed with and without controls. The audit checked the
-transitive assumptions of 1,351 distinct conclusions normally and 1,604 with
-controls. Across 71 fixtures, 73 source variants passed independent release
-verification and identical locked rebuilds. The release build refused 126 invalid variants
+transitive assumptions of 2,473 distinct conclusions normally and 2,905 with
+controls. Across 112 fixtures, 114 source variants passed independent release
+verification and identical locked rebuilds. The release build refused 208 invalid variants
 at the expected obligations. The original fixture has 5,049 canonical
 Core bytes with identity
 `sha256:4d6ebcd353fb0f3bfb7a80681ac671fe9f5d79df6ae41d642330f8ae9404ecbc`.
@@ -63,11 +78,15 @@ Both operand orders passed 8/8 obligations and independent verification of
 ordinary and locked releases. Doubling the first operand left
 `main::add#s0.overflow.1` and `main::add#s1.postcondition.1` open. Raising
 the limit by one left only the overflow goal open. Neither produced a release.
-The inventory rejected eight constructor and declaration changes. It tracks
+The inventory rejected ten constructor and declaration changes. It tracks
 17 statement and 16 rvalue forms. The allocation model covers 17 heap
 operations of which 11 have declared contracts. Both environment operations
-have separate capture and lookup proofs. The host audit compares all 44
-record shapes, including built-in wipe, and distinguishes six contract edits.
+have separate capture and lookup proofs. The host audit compares all 51
+record shapes, including built-in wipe, and distinguishes nine contract edits.
+All 51 host tags round-trip. The status proof limits successful signal waits
+to 2, 3 or 15. Both stat calls can write fresh bytes in the first 64 positions.
+The typed reader preserves `clear_registers` when present and omits the
+false default. Clearing registers on return needs a machine-code proof.
 The scheduler simulation checks returning operations and keeps the draft
 `runtime_workers` declaration closed to verification.
 
@@ -216,6 +235,171 @@ call plans and helper assignments. [MultiTotal](../formal/lean/audit/S1/MultiTot
 proves the exact result on both roots, the origin of each byte and
 preservation of untouched cells and unrelated caller slots.
 
+The [three-array cases](../formal/lean/audit/S1/chain_inputs.py) cover
+79/79 obligations across a guarded branch, a loop and direct recursion.
+Each attempts two allocations per reached body, with different assignments
+of the shared slice and two mutable slices. Six edits each reopen one
+identified obligation. [ChainOrder](../formal/lean/audit/S1/ChainOrder.lean)
+aligns the decoded calls with the bounds and precondition IDs.
+[ChainNecessary](../formal/lean/audit/S1/ChainNecessary.lean) reaches each
+site after any number of failed allocations. [ChainReplay](../formal/lean/audit/S1/ChainReplay.lean)
+executes each decoded plan and the helper body. [ChainRelease](../formal/lean/audit/S1/ChainRelease.lean)
+proves the three results and empty box and option slots for every
+allocation schedule, including failures between successes. An independent
+[schedule](../formal/lean/audit/S1/ChainSchedule.lean) consumes one
+oracle entry per attempt in execution order.
+
+The [nested mixed cases](../formal/lean/audit/S1/forest_inputs.py) cover
+193/193 obligations. The four-, five-, six- and seven-array programs
+contribute 64, 53, 52 and 24 respectively. Nine edits each reopen one
+obligation, including arithmetic overflow, a bad slice on a shared-only
+root and a false second output length. The seven-array loop replaces
+only roots 2 and 6 at its cut. An additional twelve-array run without
+output clauses passed 63/63 and rejected an oversized slice on root 11.
+That run is separate from the four pinned fixtures.
+
+[ForestOrder](../formal/lean/audit/S1/ForestOrder.lean) recovers every
+obligation ID from the decoded calls, control and exit clauses. It also
+recovers the cut roots from exclusive loans. [ForestInterval](../formal/lean/audit/S1/ForestInterval.lean)
+splits counter intervals at each guard, then checks the continuation
+over the entire incoming interval. [ForestRelease](../formal/lean/audit/S1/ForestRelease.lean)
+equates that decision and the declared output lengths with validity of
+the complete matching inventory. The execution proof tracks copies across
+different offsets back to their original cells or successful box allocations.
+
+The [two-loop cases](../formal/lean/audit/S1/grid_inputs.py) cover 133/133
+obligations across three programs with 44, 45 and 44 goals. The guard
+index and all slice endpoints independently use either countdown plus
+a constant. A current byte selects the call. The seven-array case
+retains the shared guard root and replaces only roots 2, 5 and 6 at
+both cuts. Nine edits reopen ten obligations. A maximum offset fails
+both the guard addition and the array bound at different cuts. Changing
+only a zero threshold to 129 exposes an oversized slice.
+
+[GridInterval](../formal/lean/audit/S1/GridInterval.lean) reduces the
+two-dimensional invariant check to two opposite corners, with separate
+rules for empty loops. [GridRelease](../formal/lean/audit/S1/GridRelease.lean)
+connects validity of every matched row to this decision and the output
+lengths. The [execution proof](../formal/lean/audit/S1/GridRun.lean)
+counts exactly `i * j` attempts, tracks each resulting byte and clears
+both pairs of owning slots. A [regression](../formal/lean/audit/S1/GridRunExamples.lean)
+changes a later branch by accepting or refusing an earlier allocation.
+
+The [running sum cases](../formal/lean/audit/S1/nest_inputs.py) cover
+304/304 obligations across six programs with 53, 59, 42, 53, 46 and 51
+goals. Thirteen edits reopen fourteen goals. One overflows a sum
+before an empty inner loop. Another reaches an oversized guard index
+through the right side of `&&`. A third reaches a bad call after
+skipping the right side of `||`.
+
+[NestRelease](../formal/lean/audit/S1/NestRelease.lean) covers any
+nonempty list of countdowns accepted by the projection. Each starts
+from either of two inputs and adds its decremented counter to the
+enclosing sum. [NestInterval](../formal/lean/audit/S1/NestInterval.lean)
+retains the dependence between the last counter and that sum.
+[NestLogic](../formal/lean/audit/S1/NestLogic.lean) checks both layouts
+of the guarded comparisons and their merged result. [NestRun](../formal/lean/audit/S1/NestRun.lean)
+proves completion, byte provenance and cleanup for every allocation
+schedule. The number of attempts equals the product of the selected
+seed values.
+
+The [weighted cases](../formal/lean/audit/S1/weighted_inputs.py) cover
+330/330 obligations across six programs with 56, 60, 58, 48, 52 and 56 goals.
+Ten source edits each reopen one obligation. Three isolate multiplication,
+bias and final addition overflow before an empty inner loop. Two make
+an invalid read reachable by changing one operand in a repeated comparison.
+Another changes `>=` to `<=` and breaks the equality that guarded a load.
+
+[WeightedRelease](../formal/lean/audit/S1/WeightedRelease.lean) relates
+the decoded countdowns and ordered rows to the sum of biased, weighted
+counters and the selected call. The guards support any tree of `!`,
+`&&` and `||` over all six byte comparisons within the Core reader limits.
+[WeightedProbe](../formal/lean/audit/S1/WeightedProbe.lean) uses the same
+current byte for every occurrence of a cell in one guard.
+[WeightedRun](../formal/lean/audit/S1/WeightedRun.lean) follows changes
+between iterations and proves provenance and cleanup for each allocation
+schedule. The [finite check](../formal/lean/audit/S1/WeightedInterval.lean)
+preserves the dependence between a counter and its weighted contribution.
+It can leave safe programs open when deciding that a path is impossible
+requires more than the [recorded comparisons](../formal/lean/audit/S1/WeightedPaths.lean).
+
+The [signed countdown cases](../formal/lean/audit/S1/signed_scale.py)
+cover 42/42 obligations across three programs. Seven edits reopen nine
+rows for product or addition overflow, invariant preservation and exit.
+[SignedScaleRelease](../formal/lean/audit/S1/SignedScaleRelease.lean)
+connects the ordered rows to checked `i64` execution. It proves the final
+value equals the initial bias plus the runtime factor times the triangular
+number of the initial counter. The cases cover a factor interval crossing
+zero and both signed extrema.
+
+The [interleaved cases](../formal/lean/audit/S1/interleave_inputs.py)
+cover 252/252 obligations across five programs with 59, 75, 28, 61 and 29 goals.
+Seven edits each reopen one row for an endpoint, invariant entry, a length
+contract, a runtime product or the addition of that product to the enclosing
+index. The
+[interleaved call proof](../formal/lean/audit/S1/InterleaveRelease.lean)
+permits arbitrary sequences of calls and nested countdowns within the
+reader limits. Each loop multiplies its decremented counter by a shared
+runtime `usize` scale. Each level can use this product alone or add it to
+the enclosing index. A continuation resumes at the enclosing index.
+[InterleaveNecessary](../formal/lean/audit/S1/InterleaveNecessary.lean)
+realizes the maximal product at a positive cut and reaches each call
+by declining earlier allocations. [InterleaveRun](../formal/lean/audit/S1/InterleaveRun.lean)
+tracks the exact allocation attempts, byte origins and owning slots.
+
+The [branch cases](../formal/lean/audit/S1/dispatch_inputs.py) cover
+284/284 obligations across five programs with 55, 59, 57, 38 and 75 goals.
+Six edits each reopen one row for a guard read, slice, invariant or
+postcondition. [DispatchRelease](../formal/lean/audit/S1/DispatchRelease.lean)
+checks calls and countdowns in either arm and after the join. A guard
+loads a byte at the current index plus a constant and compares it with
+a threshold. [DispatchReach](../formal/lean/audit/S1/DispatchReach.lean)
+constructs both outcomes on independent roots. A join releases the guard
+root and a loop gives each written root a fresh value at the cut.
+[DispatchRun](../formal/lean/audit/S1/DispatchRun.lean) reads the actual
+bytes after earlier writes and proves the selected allocation schedule,
+including calls skipped when the first allocation fails.
+
+The [signed slice cases](../formal/lean/audit/S1/signed_slice.py) cover
+42/42 obligations across three programs. Eight edits leave thirteen false
+rows for overflow, invalid casts, bounds, slice order, helper behavior
+and specification reads. [SignedSliceRelease](../formal/lean/audit/S1/SignedSliceRelease.lean)
+connects `lo = start + step * delta` and `hi = lo + width` to checked
+`i64` arithmetic, both conversions to `usize` and a mutable slice call.
+The [execution proof](../formal/lean/audit/S1/SignedSliceRun.lean)
+establishes the byte stored at `lo`, the unchanged length and preservation
+of every other byte.
+
+The [signed call trees](../formal/lean/audit/S1/blend_inputs.py) cover
+144/144 obligations across three programs. Twin (56) uses two independent
+`i64` coefficients. It calls the helper, reads the resulting array twice
+and enters a second countdown when the byte is in `[17,20)`. Repeated (61)
+reads one cell on either side of a call that writes two other roots.
+Edge (27) checks arithmetic even when the loop body makes no call.
+Seven edits leave eight false rows covering a changed coefficient bound,
+a slice endpoint, a reachable bad arm, conversions and signed overflow.
+The [decoder](../formal/lean/audit/S1/BlendDecode.lean) checks each factor
+slot, cast and data dependency. The [guard proof](../formal/lean/audit/S1/BlendFeasible.lean)
+characterizes the possible outcomes of another comparison of the same
+cell. A possible write invalidates the facts about its root.
+[BlendRelease](../formal/lean/audit/S1/BlendRelease.lean) proves the
+ordered obligations and call effects from the checked intervals, paths
+and length contracts. For a leading loop, [endpoint valuations](../formal/lean/audit/S1/BlendEndpoints.lean)
+also recover the arithmetic bounds directly from valid rows.
+
+A separate [four-call regression](../crates/kamotsu/src/native_proof/replay_tests/linear4.rs)
+exercises native proof search on the first and third output lengths.
+The earlier search exhausted its branch budget on both. The
+[producer](../crates/kamotsu/src/native_proof/derivation/length_joins.rs)
+selects the disjunction for the returned array, then tries option
+constructors in a fixed order. Both certificates replay with the existing
+tree and bounds rules. Removing a leaf or rebinding a certificate to a
+false length fails verification. A separate native release check of this
+call sequence went from 40/42 to 42/42 receipts and reproduced the locked
+release without Lean. Changing the third length from six to seven left
+only `main::fill#s26.postcondition.3` open. These measurements are
+separate from the Lean fixture counts.
+
 The [boxed word cases](../formal/lean/audit/S1/linear_cases.py) cover
 7/7 obligations across an early return, a loop that swaps two boxes
 and a recursive call followed by cleanup in the base case. Six edits
@@ -230,15 +414,20 @@ loop cuts, propagates outer jumps through nested loops, and consumes a
 moved switch input before processing the arms. [Masks](../formal/lean/audit/S1/Masks.lean)
 proves the per-root transfer and [Binders](../formal/lean/audit/S1/Binders.lean)
 connects sorted, deduplicated identities to the join proof. The 228 Ukehi
-tests and all 36 native proof regressions passed, including the seven
+tests and all 38 native proof regressions passed, including the seven
 acceptance fixtures and both signed Norito revisions. The separate pinned
 library replayed 2,804/2,804. The ignored tests require the historical
 Git objects in the three library repositories.
 
-**First open proof families.** Combine repeated calls and joins with
-shared and mutable slices, moved boxes and more than two roots.
-Cover nonempty alternatives, nested loops, nested places, additional
-helper bodies, arbitrary argument orders and multiple moved owners.
+**First open proof families.** Extend the converse from leading loops to
+the entire signed call tree. Account for guard facts across writes to
+disjoint cells of one root and across changes of the index expression.
+Cover independently computed signed upper endpoints in mixed calls,
+comparisons of computed values and predicates on other types.
+Extend mixed calls beyond three distinct roots per site.
+Cover same-root disjoint loans with other roots, nested places,
+additional helper bodies, arbitrary argument orders and multiple moved
+owners per call.
 Cover partial moves, aggregate drops, allocator behavior and public
 contract cases.
 Interpret the remaining decoded Core and specification forms. Prove how
@@ -862,8 +1051,9 @@ reported were `propext`, `Classical.choice` and `Quot.sound`.
 
 The [compiler audit](../formal/lean/audit/NativeProof/wide_division.py)
 compares 16 complete emitted units in checked and release modes, rejects
-48 altered units and checks 20 definitional equalities and six theorem
-applications against the model. The first open proof is that executing
+50 altered units and checks 20 definitional equalities and six theorem
+applications against the model. It checks the signed width directly and
+rejects a colliding `mk_s128` alias. The first open proof is that executing
 the C statements implements the Lean definitions. Statement correspondence
 is checked structurally. The C compiler and linked instructions remain
 outside this proof. No source proof rule or certificate profile changed.
@@ -3588,8 +3778,8 @@ complete compiler runs and the Linux library comparisons remain open.
 
 #### Deterministic host results
 
-The [embedded declarations](../std/intrinsics.spec.mkt) cover 43 of the
-44 host operations including the TLS server. The built-in wipe rule
+The [embedded declarations](../std/intrinsics.spec.mkt) cover 50 of the
+51 host operations including both TLS server modes. The built-in wipe rule
 covers the last operation.
 The seven new H4 records specify successful output sizes and the precise
 input tuple for X25519 shared secrets, both ML-KEM operations, both ChaCha
@@ -5250,7 +5440,11 @@ They cover colliding keys, empty keys and values, refused requests and
 an attempted change to a returned copy. Those cases also passed with
 AddressSanitizer and UndefinedBehaviorSanitizer. The
 [driver](../formal/lean/audit/NativeProof/byte_copy.py) detected a changed
-copy at each of the four sites.
+copy at each of the four sites. Those sites still borrow shared places.
+The emitter also accepts a package constant as the slice source. A
+separate source pin checks this path, including the zero count for an
+empty constant. The four-site proof does not establish general lowering
+of package constants.
 
 The [caller proof](../formal/lean/audit/NativeProof/DemoExecution.lean.inc)
 instantiates all six comparison obligations at their reached loop states.
@@ -12913,6 +13107,14 @@ The external delegated review pin binds the two contributor signing keys,
 all review digests and signatures, and six verifier policies.
 Independent production review requires operator-controlled keys and signatures.
 Use the linked archive command to recheck both targets and the final attestation.
+
+The separate TLS server path without client authentication adds four
+bounds and two overflow obligations in `main::serve`. The current Windows
+gate requires 119 TLS goals and 847 total. The reviewed specification
+subject is unchanged. The linked probe includes `SSL_set_hostflags`.
+Both verified client modes reject a common name without a matching DNS
+subject alternative name and reject partial wildcards. A matching
+full-label wildcard succeeds.
 
 The revised SDK comparison matched 70 imports and 259 observations across
 eleven record layouts on both targets. The x86-64 [file audit](../formal/native/windows/FileIO.md)

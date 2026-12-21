@@ -2,7 +2,7 @@
 
 [Package.sound](Package.lean) proves `AllGoals core → Correct core` for
 finite tables of interpreted functions and contracts. [Schema.lean](Schema.lean)
-projects canonical Core bytes into typed syntax. Twelve proofs connect programs
+projects canonical Core bytes into typed syntax. The following proofs connect programs
 from the compiler to the execution model. [Release.lean](Release.lean)
 checks an addition family through scheduled execution. [ScalarTable.lean](ScalarTable.lean)
 checks whole tables of straight-line arithmetic functions. [FlowRelease.lean](FlowRelease.lean)
@@ -21,6 +21,26 @@ lists with computed endpoints, shared and exclusive loans, copies and moves.
 a conditional, a countdown loop and a directly recursive function.
 [MultiRelease.lean](MultiRelease.lean) covers repeated calls on two arrays
 under nested guards in each of those three forms.
+[ChainRelease.lean](ChainRelease.lean) covers repeated mixed slice and
+box calls that rotate the roles of three arrays.
+[ForestRelease.lean](ForestRelease.lean) covers finite lists of arrays,
+computed endpoints and repeated calls through nested conditionals.
+[GridRelease.lean](GridRelease.lean) covers independent endpoint bases,
+two nested loops and a branch on a byte of the current array.
+[NestRelease.lean](NestRelease.lean) covers a running sum over a list
+of nested countdowns and short-circuit comparisons of current bytes.
+[WeightedRelease.lean](WeightedRelease.lean) covers weighted updates
+and Boolean trees that can read the same array or cell repeatedly.
+[SignedScaleRelease.lean](SignedScaleRelease.lean) covers a signed
+countdown with a runtime factor and initial bias.
+[InterleaveRelease.lean](InterleaveRelease.lean) covers calls before,
+inside and after nested loops with accumulated runtime products.
+[DispatchRelease.lean](DispatchRelease.lean) follows branches on current
+array bytes between calls and loops.
+[SignedSliceRelease.lean](SignedSliceRelease.lean) checks signed runtime
+slice endpoints and the resulting byte store.
+[BlendRelease.lean](BlendRelease.lean) covers live guards, independent
+signed coefficients and accumulated indices in the same call tree.
 [LinearRelease.lean](LinearRelease.lean)
 checks by-value transfers and cleanup of boxed words.
 This maintainer audit does not raise the assurance stage of a release.
@@ -42,12 +62,16 @@ python3 -B formal/lean/audit/S1/check.py --release --controls --kamotsu target/r
 
 `--release` selects the Rust build for the observer. Without `--kamotsu`,
 the command still observes the compiler and runs the Lean checks, but skips
-native releases. Without `--controls`, it observes the 71 original programs
+native releases. Without `--controls`, it observes the 112 original programs
 and skips their source mutations.
 The script builds all Lean modules in a new temporary directory, replays each
 with `leanchecker` and audits the transitive dependencies of the named
 conclusions. The allowed foundations are `propext`, `Classical.choice` and
 `Quot.sound`. No installed Makoto compiler depends on this audit.
+After generation, two workers replay independent fixture modules.
+Use `--replay-jobs 1` to reduce peak memory. Both modes check the
+shared support module first and the dependent array comparison last.
+Every replay must pass before the combined assumption audit starts.
 
 ## Proof structure
 
@@ -94,11 +118,13 @@ conclusions. The allowed foundations are `propext`, `Classical.choice` and
   primitive transitions, loan boundaries and grants. [Host](Host.lean)
   proves that the guarded write and result facts characterize the permitted
   replies. The caller owes no host precondition. The adapter supplies the
-  H4 argument tuple. The [host table check](host_table.py) compares all 44
-  Rust signatures, return types and effects with the 43 standard declarations
+  H4 argument tuple. The [host table check](host_table.py) compares all 51
+  Rust signatures, return types and effects with the 50 standard declarations
   and the built-in wipe rule. Lean compares the extracted status and window
-  shapes to its table for every record. Six mutations change a window,
-  argument order, range, used prefix, effect or error bound.
+  shapes to its table for every record. Stat calls may return fresh data
+  within a 64-byte prefix. A successful signal wait returns 2, 3 or 15.
+  Nine mutations exercise write windows, argument order, status ranges,
+  used prefixes, effects and error bounds.
 * [Tasks](Tasks.lean) defines the task and cell tables and scheduling relation.
   [Stacks](Stacks.lean) proves safety for arbitrary interleavings of
   resumable calls, branches and loops under a compatible primitive driver.
@@ -689,21 +715,367 @@ Core bytes and statements. The [six programs](multi_inputs.py) cover
 52 obligations. Eleven edits each falsify one identified row, including
 an access in the innermost guard and an access after both joins.
 
+## Repeated slice and box calls on three arrays
+
+[ChainDecode](ChainDecode.lean) reads a sequence of allocation attempts
+inside an upper-bound branch, a countdown loop or a direct recursion.
+Every success moves one box and passes three nonempty slices to `put`.
+The helper copies the first byte of the shared slice into the first
+mutable slice and writes the boxed byte into the other mutable slice.
+Each site can permute the three separately sized arrays and choose
+different literal upper bounds. All three arrays must occur in mutable
+positions somewhere in the sequence. A failed allocation skips that
+site alone. The decoder checks fresh option and box slots, shadowed
+names, range temporaries and the exact call operands.
+
+[ChainOrder](ChainOrder.lean) relates the decoded sites to the ordered
+bounds and precondition IDs. [ChainOuter](ChainOuter.lean) also generates
+the control, arithmetic and exit rows. Each call has six range checks and
+three nonemptiness checks. [ChainSufficient](ChainSufficient.lean) proves
+validity for arbitrary replies satisfying the slice contracts. The two
+replies are in formal order, while the joined versions follow caller slot
+order. [ChainNecessary](ChainNecessary.lean) proves the converse by
+granting just the selected allocation. The preceding switches remain
+satisfiable even for the last index admitted by the loop invariant.
+An all-failure path tests descent without assuming any successful helper.
+
+[ChainReplay](ChainReplay.lean) executes the decoded allocator and helper
+calls, helper body and final recursive call. [ChainAlignment](ChainAlignment.lean)
+connects a heap attempt to the option facts and switch arm.
+[ChainSchedule](ChainSchedule.lean) counts attempts in execution order,
+including failures, starting at any oracle position. [ChainRelease](ChainRelease.lean)
+relates the resulting arrays to decoded execution for sufficient fuel.
+Each output byte comes from the same index in an input array or the byte
+argument. Unwritten cells retain their values. Starting with only the
+arguments, each option and box slot is empty on return and the remaining
+temporaries hold only scalars or are empty.
+
+The [three fixtures](chain_inputs.py) cover 24 branch, 28 loop and
+27 recursion obligations. Six edits each falsify one row. They exercise
+an oversized slice, an empty shared slice after two grants, a cut above
+the entry limit, subtraction underflow, stalled recursion and an incorrect
+third length.
+
+## Computed slices across a variable number of arrays
+
+[ForestDecode](ForestDecode.lean) accepts a list of independently sized
+mutable byte arrays, an index and a byte. A caller can sequence calls,
+nest tests of `k < limit`, execute either arm and continue after the join.
+The counter `k` is the input, a decremented loop variable or the argument
+of the next recursive invocation. Each allocation success passes three
+distinct roots and the moved box to the same `put` helper. Each slice is
+`k + lo .. k + hi` with its own two constants. The caller can specify
+output lengths in any order, including for roots that it only reads.
+
+[ForestGoals](ForestGoals.lean) generates the six checked additions,
+six range comparisons and three nonemptiness obligations at each site.
+[ForestFlow](ForestFlow.lean) keeps the two arms' local binders separate
+when generating their obligations. The continuation sees both sets of
+variables and the facts guarded by their respective conditions.
+[ForestOrder](ForestOrder.lean) connects every ordered ID to the decoded
+sites, outer control and contracts. The loop cut selects exactly the
+roots appearing in exclusive loans and preserves each other input.
+
+[ForestReach](ForestReach.lean) constructs a valuation for each selected
+site after earlier allocations fail. [ForestPosts](ForestPosts.lean)
+checks that return premises are satisfiable independently of the claimed
+lengths. [ForestInterval](ForestInterval.lean) proves the decision over
+each counter interval, including empty intervals and an example spanning
+all 64-bit inputs. [ForestRelease](ForestRelease.lean) relates the
+decision to the complete inventory, including counter descent and exit
+clauses. Its execution theorem uses the [decoded plans](ForestReplay.lean)
+and counts every attempted allocation. The [byte trace](ForestRunOrigin.lean)
+follows copies across roots and offsets back to an input byte or a
+specific successful allocation. Option and box slots are empty on return.
+
+The [four compiled fixtures](forest_inputs.py) cover 193 obligations.
+Nine edits exercise an empty shared slice, a late out-of-bounds write,
+an oversized slice, reversed endpoints, addition overflow, the last
+recursive root, a shared root above the entry limit at a loop cut,
+invariant entry and a false length. Each failure has a Lean counterexample
+to the exact row refused by the native release.
+
+## Nested countdowns and byte guards
+
+[GridDecode](GridDecode.lean) checks two countdowns over a finite list
+of mutable byte arrays. The outer counter starts at `i`. Each iteration
+resets the inner counter to `j`. Both decrement before the body. The
+guard reads one byte and compares it with a byte literal. Each arm
+attempts one allocation and on success calls the same three-slice helper
+as above. The guard index and each lower and upper endpoint independently
+select the outer or inner counter plus a checked constant offset.
+
+[GridGoals](GridGoals.lean) generates both sets of loop obligations,
+the checked guard read, the two ordered call paths and the exit lengths.
+[GridDecodeOrder](GridDecodeOrder.lean) recovers the sites and the roots
+written at both cuts from the decoded plans. The inner exit supplies
+the outer preservation hypotheses. The inner preservation hypotheses
+include both branches' conditional writebacks.
+
+[GridInterval](GridInterval.lean) checks the rectangle admitted by
+the two invariants. For a nonempty rectangle the two corners with one
+counter maximal and the other zero suffice. Together they maximize
+each endpoint and test both ways a lower bound can overtake an upper
+bound. [GridReach](GridReach.lean) realizes each pair of counters and
+justifies the guard access before assuming its value. A byte equal to
+the threshold takes the false branch. Zero takes the true branch for
+any positive threshold. At threshold zero the guard must still be
+safe but the true branch is unreachable.
+
+[GridRelease](GridRelease.lean) proves equivalence to validity of the
+matching inventory, including the output lengths. For each admitted
+input and allocation oracle, [GridRun](GridRun.lean) proves completion
+with exactly `i * j` allocation attempts, byte provenance and cleared
+option and box slots. [Execution examples](GridRunExamples.lean) show
+how a write changes a later decision and how refusing an allocation
+can change the next byte read.
+
+The [three compiled fixtures](grid_inputs.py) cover 44, 45 and 44
+obligations. Nine source edits reopen ten goals. The maximum guard
+offset admits separate counterexamples to arithmetic overflow and
+array bounds. Raising the zero threshold to 129 exposes a previously
+unreachable oversized slice on a byte of value 128.
+
+## Running sums and short-circuit comparisons
+
+[NestDecode](NestDecode.lean) reads a nonempty list of countdowns.
+Each level resets its own counter from `i` or `j`, decrements it and
+adds it to the enclosing sum. The sum starts at zero. Every guard
+index and slice endpoint may use either the final counter or the
+accumulated sum plus its own constant. The guard compares two bytes
+using `<` or `>`. It may combine two such comparisons with `&&` or
+`||`. The guard reads distinct roots, which may be modified by the
+calls. The proof is by induction over the list. The existing Core
+reader still limits the depth of the trees it accepts.
+
+[NestGoals](NestGoals.lean) emits five obligations per level. A
+subtraction and sum must fit even if the next loop has no iterations.
+[NestInterval](NestInterval.lean) checks the largest sum at each
+reached level. At the innermost loop the sum equals the preceding
+sum plus the final counter. The largest endpoints occur when both
+are maximal. Comparing endpoints cancels the final counter, leaving
+only the extrema of the preceding sum to check. This gives an exact
+decision without enumerating any counter domain.
+
+[NestReach](NestReach.lean) builds valuations for all admissible cuts.
+[NestLogic](NestLogic.lean) assigns bytes so that the second comparison
+is reached and either final result is possible. Its own bounds rows
+use only the declarations on the reached path. The join includes the
+constant path's declarations too, in a different order for each
+operator. [NestRunShort](NestRunShort.lean) proves that a skipped
+comparison performs neither its reads nor its index arithmetic.
+[NestRelease](NestRelease.lean) connects the row decision to execution
+of the decoded call plans. The number of allocation attempts is the
+product of the selected input counts, including refusals. The proof
+tracks the origin of each resulting byte and clears both arms' option
+and box slots.
+
+The [six compiled cases](nest_inputs.py) cover 304 obligations. They
+include a single counter equal to the sum, four levels with shared
+guard roots, an empty inner loop after a near-limit sum and both
+short-circuit operators. Thirteen source edits produce fourteen false
+rows. [Execution controls](NestRunExamples.lean) also change a later
+decision by changing which earlier allocation succeeds.
+
+## Weighted countdowns and Boolean trees
+
+[WeightedDecode](WeightedDecode.lean) reads a nonempty stack of loops.
+Each level copies its decremented counter into `k`, multiplies it by a
+literal weight, adds a literal bias to the enclosing sum and adds the
+product to that intermediate value. The sum starts at zero. Both
+constants are unsigned machine words and may be zero. The final `k`
+and weighted sum are available as bases for each load and slice bound.
+[WeightedDecodeOrder](WeightedDecodeOrder.lean) relates the row IDs to
+separate traversals of the loop and guard sites and of the call plans.
+
+[WeightedGoals](WeightedGoals.lean) emits seven obligations per loop
+and four per byte comparison. A predicate is a tree of `!`, `&&` and
+`||` over byte loads compared with `<`, `>`, `<=`, `>=`, `==` or `!=`. The left and
+right subtrees may both contain joins. Only the path reaching a read
+must justify its index. Merged facts use the declaration order of both
+arms. [WeightedGuard](WeightedGuard.lean) recovers the resulting flag
+from those facts. [WeightedProbe](WeightedProbe.lean) constructs such
+valuations with the actual contents of every byte array. In particular,
+two reads of the same cell always agree within a guard.
+
+[WeightedRelease](WeightedRelease.lean) proves an equivalence between
+validity of the matched rows and safety at the admitted loop cuts
+together with the length postconditions. This tests the actual branch
+selected for each array valuation. [WeightedInterval](WeightedInterval.lean)
+provides a sufficient check for the compiled examples. It checks the
+maximum weighted sum at every reached depth and the four corners of
+the rectangle of prefix sums and last counters. This preserves the
+dependence between the final counter and its contribution to the sum,
+including a zero weight. [WeightedPaths](WeightedPaths.lean) follows
+the lazy operators and records strict byte comparisons on each path,
+normalizing `a > b` to `b < a` and `a <= b` to the negation of `b < a`.
+Equality excludes both strict orders. The path check rules out strict
+self-comparisons and contradictory results for the same operands. Other infeasible paths
+can leave this sufficient check inconclusive.
+
+[WeightedRun](WeightedRun.lean) proves completion for every allocation
+schedule. It tracks changed bytes between visits, their origins and
+the cleared owning slots. [Execution controls](WeightedRunExamples.lean)
+exercise a change in a later branch after an earlier write. The
+[six compiled cases](weighted_inputs.py) cover 330 obligations. Ten
+edits each reopen one row, including multiplication, bias and final
+addition overflow before an empty inner loop. Two cases hide an invalid
+read and call behind an impossible test. Changing one operand makes
+the read reachable and blocks the release. In the sixth case, two
+non-strict comparisons force the bytes to agree. Changing `>=` to `<=`
+makes a later disequality possible and exposes an invalid load.
+
+## Signed runtime factors
+
+[SignedScaleDecode](SignedScaleDecode.lean) reads an `i64` countdown,
+factor and initial bias. Each iteration computes `n * factor + out`
+and then decrements `n`. The signed inventory accepts negative integer
+literals and checks their exact printed form. The other scalar inventories
+retain their existing literal restrictions.
+
+[SignedScaleValid](SignedScaleValid.lean) proves that validity of the
+14 ordered obligations is equivalent to preserving the invariant and
+meeting the exit contract at every admitted cut. This includes separate
+checks for the product and sum even when a bias would cancel an overflow.
+[SignedScaleRun](SignedScaleRun.lean) proves the returned value is the
+initial bias plus the runtime factor times the triangular number of the
+initial counter. The [three cases](signed_scale.py) cover a factor
+interval crossing zero and both signed extrema. Seven edits leave nine
+false obligations for arithmetic, preservation and exit.
+
+## Calls interleaved with scaled countdowns
+
+[InterleaveDecode](InterleaveDecode.lean) reads a tree of countdowns
+and fallible slice and box calls. Each loop starts from either input
+counter. After decrementing it, the body uses the product of the new
+counter and the shared runtime `usize` scale. Each loop can use this
+product directly or add it to the enclosing index. Calls outside loops
+use the first input. A continuation resumes the enclosing index,
+keeping the effects of completed calls. Each call can choose a fresh
+triple of distinct roots and its own six endpoint offsets.
+
+[InterleaveGoals](InterleaveGoals.lean) gives each loop a cut over just
+the roots written by its body. A loop exit drops the body's binders but
+advances the version, temporary, shadow and site numbers. A call adds
+15 rows. A loop adds five rows, including a product check even for an
+empty body. Accumulation adds a sixth row for overflow of the sum.
+[Sufficiency](InterleaveSufficient.lean) uses monotonicity of unsigned
+products, sums and constant offsets. [Necessity](InterleaveNecessary.lean)
+sets inputs to their upper limits, takes a positive cut at its cap and
+declines earlier allocations to reach a selected call. The
+[valuation](InterleaveReach.lean) realizes the maximum parent index
+and product together. A zero cap still
+requires entry and leaves the body unreachable.
+
+[InterleaveRun](InterleaveRun.lean) follows the actual allocation cursor
+across loop boundaries, tracks byte origins and proves that owning slots
+are vacant on return. The [five cases](interleave_inputs.py) cover
+252 obligations with nested and sibling loops, five roots, a zero scale,
+a zero-trip loop and accumulated indices. Seven edits each reopen one
+row for an endpoint, invariant entry, returned length or overflow of
+the product or sum.
+
+## Branches on current bytes between calls
+
+[DispatchDecode](DispatchDecode.lean) reads calls, countdowns and
+branches in either arm and in the continuation. A guard compares
+`p[root][index + offset]` with a constant threshold from 1 through 255.
+[DispatchGoals](DispatchGoals.lean) checks the addition and array
+access before the branch. Each arm starts with the incoming versions
+of the roots. The join conditions the arm facts on the test and merges
+only the roots that can change.
+
+[DispatchReach](DispatchReach.lean) constructs valuations for both
+outcomes using independent arrays filled with zeroes or 255s and
+declining earlier allocations. A guard releases its root at the join.
+A nested guard may also reuse it after a loop cut gives a fresh value
+to that root. Roots outside the loop's write set keep their values.
+[DispatchRun](DispatchRun.lean) evaluates the test on the actual array
+after preceding calls. The [execution examples](DispatchRunExamples.lean)
+show how a successful write changes a later branch and takes the number
+of allocation attempts from three to four. The [five cases](dispatch_inputs.py)
+cover 284 obligations. Six edits each reopen one guard, endpoint,
+invariant or postcondition row.
+
+## Signed slice arithmetic
+
+[SignedSliceDecode](SignedSliceDecode.lean) reads four runtime `i64`
+inputs, the computations `lo = start + step * delta` and
+`hi = lo + width`, the conversions to `usize` and a mutable slice
+call. [SignedSliceValid](SignedSliceValid.lean) uses all four endpoint
+products to bound the signed multiplication. The 14 rows check each
+intermediate operation, both casts, the nonempty range and the contracts.
+[SignedSliceRun](SignedSliceRun.lean) proves the write at `lo`, the
+length and preservation of every other byte. The [three cases](signed_slice.py)
+cover 42 obligations. Eight edits leave thirteen false rows.
+
+## Signed call trees and correlated reads
+
+[BlendDecode](BlendDecode.lean) follows each countdown's coefficient
+operand back to a runtime `i64` parameter. Starting with the caller's
+`i`, a loop computes its new index after decrementing its counter.
+
+```text
+a = parent as i64
+d = counter as i64
+w = d * coefficient
+h = a + w
+index = h as usize
+```
+
+[BlendGoals](BlendGoals.lean) places each arithmetic check before the
+corresponding binder. The index selects the base for both slice endpoints
+and for guards. Nested loops can choose separate parameters or reuse an
+earlier one. The continuation resumes at its enclosing index.
+
+[BlendFacts](BlendFacts.lean) relates repeated comparisons to the same
+array version, index and offset. A call can read a guarded array and
+mutate the other two roots without disturbing the earlier comparison.
+A loop body starts with a new index. At loop exits and branch joins,
+the proof retains facts on roots that could not have been written.
+[BlendFeasible](BlendFeasible.lean) constructs a byte satisfying each
+allowed outcome when the retained comparisons admit a witness.
+
+[BlendSufficient](BlendSufficient.lean) proves all ordered obligations
+under the interval and guard checks. [BlendRun](BlendRun.lean) establishes
+the chosen calls, provenance of output bytes and cleanup under the same
+checks. [BlendEndpoints](BlendEndpoints.lean) goes in the other direction
+for a leading loop with a positive cap. Both endpoint valuations satisfy
+the cut prefix, so validity gives all five arithmetic checks without
+assuming that any intermediate fits.
+
+The [three programs](blend_inputs.py) cover 144 obligations. In one,
+an invalid slice lies in the false arm of a byte comparison with 25.
+The earlier comparison with 20 and an intervening shared read make
+that arm unreachable. Changing 25 to 17 makes byte 17 a counterexample.
+Seven edits reopen eight rows. The [execution examples](BlendRunExamples.lean)
+also check changed bytes after grants, declined allocations and faults
+at each of the five arithmetic sites.
+
 ## Remaining boundary
 
-[Inventory](inventory.py) detects changes to constructor names and contract
-availability. Its counts measure vocabulary. Semantic correspondence still
+[Inventory](inventory.py) checks the host operations against both the
+typed syntax and the effect model. It detects changes to constructor names
+and contract availability. The syntax reader preserves `clear_registers`
+and omits its false default on the wire. The private procedure proofs
+exclude that attribute. Register clearing needs a machine-code proof.
+Semantic correspondence still
 requires the validator's typing, ownership and effect checks, an interpretation
 of the remaining decoded programs and contracts, a proof relating the Rust
 version allocator, joins, loop masks and rule order to the model, and checks
 for the production intrinsic and host adapters. Host reply restrictions are
 runtime assumptions. Task handle discipline and the full runtime scheduler
-trace also need a production bridge. The mixed control proof covers one
-helper site with two ranges in a fixed order and an optional box.
-The repeated-call proof covers two distinct array roots and one byte
-transfer helper. Combining multiple slice or box calls with these joins,
-nonempty alternatives, nested loops, more roots, nested places and
-additional helper bodies remains open.
+trace also need a production bridge. The nested mixed proof fixes the
+helper body, three distinct arrays per call, the formal modes and one
+moved box per success. The weighted guard proof fixes one allocation
+attempt per innermost iteration. The interleaved and live branch proofs
+allow many attempts at each depth. The combined proof has a sufficient
+check for a whole tree. Deriving that check from valid rows at deeper
+cuts still needs endpoint witnesses. Other open cases include tracking
+correlations across changes to the index or writes to a disjoint cell
+of the same root, independent signed upper endpoints in mixed calls,
+comparisons of computed values, nested places and several disjoint loans on one root
+alongside other roots. Multiple moved owners per call remain open.
 Partial moves, other noncopy aggregates, allocator and destructor
 behavior, indirect calls, mutual recursion, public contract cases and
 procedures allowed to diverge remain open. The per-call

@@ -20,6 +20,24 @@ else:
     from studies.blake2_tests import original_tests as original_blake2_tests
 
 
+def verified_ports(root, packages):
+    """Account for development patches without selecting them for export."""
+    manifest = checkout.regular_file(root, "patches/ports.toml")
+    ports = tomllib.loads(manifest.read_text(encoding="utf-8"))
+    files = set()
+    for name, spec in ports.items():
+        if (name not in packages or not isinstance(spec, dict)
+                or set(spec) != {"revision", "patch_sha256"}
+                or spec["revision"] != packages[name]["revision"]):
+            raise ValueError(f"invalid port pin for {name}")
+        filename = f"{name}-{spec['revision'][:8]}-port.patch"
+        path = checkout.regular_file(root, "patches/" + filename)
+        if hashlib.sha256(path.read_bytes()).hexdigest() != spec["patch_sha256"]:
+            raise ValueError(f"{name} port patch SHA-256 mismatch")
+        files.add(filename)
+    return files
+
+
 class CheckoutTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -246,8 +264,29 @@ class CheckoutTests(unittest.TestCase):
                 for services in (False, True):
                     patches = checkout.release_patches(directory, packages, services=services)
                     expected.update(spec["patch"] for spec in patches.values())
+                if directory == root:
+                    ports = verified_ports(root, packages)
+                    self.assertTrue(ports.isdisjoint(expected))
+                    expected.update(ports)
                 actual = {p.name for p in (directory / "patches").glob("*.patch")}
                 self.assertEqual(actual, expected)
+
+    def test_port_patch_binds_full_library_revision_and_patch_bytes(self):
+        directory = self.root / "patches"
+        directory.mkdir()
+        packages = {"byteorder": self.pin}
+        port = directory / "byteorder-aaaaaaaa-port.patch"
+        port.write_bytes(b"original")
+        digest = hashlib.sha256(port.read_bytes()).hexdigest()
+        (directory / "ports.toml").write_text(
+            f'[byteorder]\nrevision = "{self.pin["revision"]}"\npatch_sha256 = "{digest}"\n')
+        self.assertEqual(verified_ports(self.root, packages), {port.name})
+        with patch.dict(self.pin, revision="a" * 39 + "b"):
+            with self.assertRaisesRegex(ValueError, "invalid port pin"):
+                verified_ports(self.root, packages)
+        port.write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "patch SHA-256 mismatch"):
+            verified_ports(self.root, packages)
 
     def test_native_check_trials_reconstruct_their_pinned_trees(self):
         root = Path(checkout.__file__).resolve().parent

@@ -14,7 +14,7 @@ set_option maxHeartbeats 2400000
 
 private def ordinary (name : String) (f : Schema.Func) : Bool :=
   f.name.modName == "main" && f.name.name == name && !f.isPublic && !f.test &&
-  !f.inlineAlways && !f.mayDiverge && f.contractCases.isEmpty && f.traitContract.isNone &&
+  !f.inlineAlways && !f.clearRegisters && !f.mayDiverge && f.contractCases.isEmpty && f.traitContract.isNone &&
   f.intrinsic.isNone && f.effects.isEmpty && match f.ret with | .Unit => true | _ => false
 
 private def putBody : Option (List Schema.Stmt) → Bool
@@ -30,19 +30,19 @@ private def signature (f : Schema.Func) : Bool :=
      ⟨.Source "x" 0,.Int .U8,false,false,_⟩] => true
   | _,_ => false
 
-private def post (root n : Nat) : Schema.Clause → Option Nat
+def post (root n : Nat) : Schema.Clause → Option Nat
   | ⟨⟨.Binary .Eq ⟨.SeqLen ⟨.View ⟨.Local i,.Array (.Int .U8) m,_⟩,.Seq (.Int .U8),_⟩,
        .MathInt,_⟩ ⟨.Int v,.MathInt,_⟩,.Bool,_⟩,.Inline,_⟩ =>
     if i == root && n == m then Owned.decimal false v else none
   | _ => none
 
-private def upper (i : Nat) : List Schema.Clause → Option Nat
+def upper (i : Nat) : List Schema.Clause → Option Nat
   | [⟨⟨.Binary .Le ⟨.Lift ⟨.Local j,.Int .Usize,_⟩,.MathInt,_⟩
        ⟨.Int v,.MathInt,_⟩,.Bool,_⟩,.Inline,_⟩] =>
     if i == j then Owned.decimal false v else none
   | _ => none
 
-private def rank (i : Nat) : List Schema.Spec → Bool
+def rank (i : Nat) : List Schema.Spec → Bool
   | [⟨.Lift ⟨.Local j,.Int .Usize,_⟩,.MathInt,_⟩] => i == j
   | _ => false
 
@@ -253,7 +253,7 @@ namespace Controls
 private def sp : Schema.Span := ⟨0,0,1⟩
 
 private def put (mode : Schema.ParamMode) (a b : Nat) : Schema.Func :=
-  ⟨⟨"main","put"⟩,false,false,false,[],[⟨0,.RefMut⟩,⟨1,mode⟩,⟨2,.Value⟩],.Unit,
+  ⟨⟨"main","put"⟩,false,false,false,false,[],[⟨0,.RefMut⟩,⟨1,mode⟩,⟨2,.Value⟩],.Unit,
    [⟨.Source "a" 0,.Int .U8,false,false,sp⟩,⟨.Source "b" 0,.Int .U8,false,false,sp⟩,
     ⟨.Source "x" 0,.Int .U8,false,false,sp⟩],[],[],none,[],[],
    some [⟨.Assign ⟨0,[]⟩ (.Copy a),0,sp⟩,⟨.Assign ⟨1,[]⟩ (.Copy b),1,sp⟩,

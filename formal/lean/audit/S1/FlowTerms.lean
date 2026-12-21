@@ -109,32 +109,34 @@ def Carrier.kind : Carrier → Kind
 
 -- Check both operands, including every guarded subterm, even if a given
 -- valuation could never reach that operand.
-def Term.infer (bs : List (String × Carrier)) : Term → Option Kind
+-- Signed Core contracts use negative decimal literals directly. Existing
+-- unsigned projections keep their nonnegative-literal check by default.
+def Term.infer (bs : List (String × Carrier)) (signed : Bool := false) : Term → Option Kind
   | .var i => bs[i]?.map fun b => b.2.kind
-  | .int n => if 0 ≤ n then some .int else none
+  | .int n => if signed ∨ 0 ≤ n then some .int else none
   | .bool _ => some .bool
   | .truth _ => some .prop
   | .add a b | .sub a b | .mul a b =>
-    if a.infer bs = some .int ∧ b.infer bs = some .int then some .int else none
+    if a.infer bs signed = some .int ∧ b.infer bs signed = some .int then some .int else none
   | .lt a b | .le a b | .gt a b | .ge a b =>
-    if a.infer bs = some .int ∧ b.infer bs = some .int then some .prop else none
+    if a.infer bs signed = some .int ∧ b.infer bs signed = some .int then some .prop else none
   | .eq a b | .ne a b => do
-    let k ← a.infer bs
-    guard (k ≠ .prop ∧ b.infer bs = some k)
+    let k ← a.infer bs signed
+    guard (k ≠ .prop ∧ b.infer bs signed = some k)
     return .prop
   | .and a b | .or a b | .imp a b | .iff a b =>
-    if a.infer bs = some .prop ∧ b.infer bs = some .prop then some .prop else none
-  | .not a => if a.infer bs = some .prop then some .prop else none
-  | .decide a => if a.infer bs = some .prop then some .bool else none
-  | .bnot a => if a.infer bs = some .bool then some .bool else none
-  | .neg a => if a.infer bs = some .int then some .int else none
+    if a.infer bs signed = some .prop ∧ b.infer bs signed = some .prop then some .prop else none
+  | .not a => if a.infer bs signed = some .prop then some .prop else none
+  | .decide a => if a.infer bs signed = some .prop then some .bool else none
+  | .bnot a => if a.infer bs signed = some .bool then some .bool else none
+  | .neg a => if a.infer bs signed = some .int then some .int else none
   | .ite c a b => do
-    let k ← a.infer bs
-    guard (c.infer bs = some .prop ∧ b.infer bs = some k)
+    let k ← a.infer bs signed
+    guard (c.infer bs signed = some .prop ∧ b.infer bs signed = some k)
     return k
 
-def Goal.wellFormed (g : Goal) : Bool :=
-  (g.claim :: g.hyps).all (fun t => t.infer g.binders == some .prop)
+def Goal.wellFormed (g : Goal) (signed : Bool := false) : Bool :=
+  (g.claim :: g.hyps).all (fun t => t.infer g.binders signed == some .prop)
 
 def Carrier.render : Carrier → String
   | .int => "Int"
@@ -201,14 +203,14 @@ structure Inventory where
   statements : List (List String)
   deriving DecidableEq
 
-def Inventory.scoped (inv : Inventory) : Bool :=
+def Inventory.scoped (inv : Inventory) (signed : Bool := false) : Bool :=
   inv.rules == 2 && decide (inv.goals.map Goal.id).Nodup &&
-    inv.goals.all Goal.wellFormed
+    inv.goals.all (fun g => g.wellFormed signed)
 
-def Inventory.wellFormed (inv : Inventory) : Bool :=
-  inv.scoped && inv.statements == inv.goals.map Goal.lines
+def Inventory.wellFormed (inv : Inventory) (signed : Bool := false) : Bool :=
+  inv.scoped signed && inv.statements == inv.goals.map Goal.lines
 
-theorem Inventory.rendered {inv : Inventory} (ok : inv.wellFormed = true) :
+theorem Inventory.rendered {inv : Inventory} {signed : Bool} (ok : inv.wellFormed signed = true) :
     inv.statements.map String.join = inv.goals.map Goal.render := by
   simp only [wellFormed,Bool.and_eq_true,beq_iff_eq] at ok
   rw [ok.2,List.map_map]

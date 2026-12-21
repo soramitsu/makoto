@@ -9,6 +9,13 @@ python3 libraries/checkout.py
 python3 libraries/checkout.py --check
 ```
 
+The [development patch manifest](patches/ports.toml) pins each
+`<name>-<revision prefix>-port.patch` to its full upstream revision and
+patch SHA-256. Run `python3 -B libraries/test_checkout.py` to check these
+pins and the complete patch inventory. These cumulative port diffs are
+development snapshots. Release and services exports continue to use
+the patches and resulting tree digests in [sources.toml](sources.toml).
+
 For the Norito release closure, export the pinned objects into a new directory.
 The export reads the three Git revisions even when a linked checkout has local
 edits. It verifies each upstream SHA-256, applies the catalog's pinned SHA-2

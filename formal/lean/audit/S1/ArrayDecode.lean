@@ -13,7 +13,7 @@ set_option maxHeartbeats 1500000
 
 private def ordinary (name : String) (f : Schema.Func) : Bool :=
   f.name.modName == "main" && f.name.name == name && !f.isPublic && !f.test &&
-  !f.inlineAlways && !f.mayDiverge && f.contractCases.isEmpty && f.traitContract.isNone &&
+  !f.inlineAlways && !f.clearRegisters && !f.mayDiverge && f.contractCases.isEmpty && f.traitContract.isNone &&
   f.intrinsic.isNone && f.ensures.isEmpty && f.decreases.isEmpty && f.effects.isEmpty &&
   match f.ret with | .Unit => true | _ => false
 

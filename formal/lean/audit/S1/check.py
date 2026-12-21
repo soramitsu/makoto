@@ -1,6 +1,7 @@
 """Check the rules-2 control proofs and reobserve the checked Core release."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
 from pathlib import Path
@@ -10,19 +11,29 @@ import tempfile
 
 import accumulator
 import array_cases
+import blend_cases
+import chain_cases
 import control_cases
 import cross_cases
+import dispatch_cases
 import dynamic_cases
 import extended
 import flow_controls
+import forest_cases
+import grid_cases
+import interleave_cases
 import inventory
 import linear_cases
 import loan_matrix
 import multi_cases
 import mutable_cases
+import nest_cases
 import production
 import projection_cases
+import signed_scale
+import signed_slice
 import tuple_cases
+import weighted_cases
 
 
 HERE = Path(__file__).resolve().parent
@@ -59,7 +70,48 @@ CrossWitness CrossNecessary CrossLocal CrossCall CrossBody CrossStep CrossRun
 CrossCells CrossControl CrossTotal CrossAlignment CrossRelease
 MultiSyntax MultiDecode MultiGoals MultiFacts MultiLayout MultiProbe MultiOuter
 MultiModels MultiSufficient MultiNecessary MultiCall MultiHelper MultiRec MultiRun
-MultiReplay MultiEffects MultiSites MultiControl MultiTotal MultiOrder MultiRelease""".split()
+MultiReplay MultiEffects MultiSites MultiControl MultiTotal MultiOrder MultiRelease
+ChainSyntax ChainDecode ChainGoals ChainOuter ChainFacts ChainChecks ChainGuards
+ChainSufficient ChainProbe ChainReach ChainModels ChainNecessary ChainOrder
+ChainLocal ChainBody ChainRanges ChainBorrow ChainRestore ChainInvoke ChainStep
+ChainAllocator ChainHelper ChainAlignment ChainRec ChainRun ChainReplay ChainSchedule
+ChainEffects ChainExamples ChainSites ChainControl ChainTotal ChainRelease
+ForestSyntax ForestDecodePlans ForestDecode ForestInterval ForestGoals ForestFlow
+ForestLengths ForestChecks ForestProbe ForestSkip ForestReach ForestOuter
+ForestSufficient ForestModels ForestNecessary ForestPostModels ForestPosts ForestOrder
+ForestRunFrame ForestRunRanges ForestRunBorrow ForestRunPut ForestRunStep
+ForestRunCode ForestRunSchedule ForestRunBlock ForestRunRec ForestRunCountdown
+ForestRunOrigin ForestRun ForestReplay ForestRunExamples ForestRelease
+GridSyntax GridDecodePlans GridDecode GridInterval GridFlow GridGoals GridDecodeOrder
+GridChecks GridProbe GridCuts GridSufficient GridModels GridReach GridNecessary
+GridRunCode GridDecodeReplay GridRunRanges GridRunStep GridRunSchedule GridRunGuard
+GridRunBranch GridRunCountdown GridRun GridRunExamples GridRelease
+NestSyntax NestDecodePlans NestDecode NestInterval NestGoals NestDecodeOrder
+NestCuts NestSufficient NestModels NestReach NestProbe NestLogic NestNecessary
+NestRunCode NestDecodeReplay NestRunSchedule NestRunGuard NestRunShort NestRunBranch NestRunLevels
+NestRun NestRunExamples NestRelease
+WeightedSyntax WeightedDecodePlans WeightedDecode WeightedPaths WeightedInterval WeightedGoals
+WeightedDecodeOrder
+WeightedBytes WeightedCuts WeightedGuard WeightedSufficient WeightedModels WeightedReach
+WeightedProbe WeightedNecessary WeightedRunCode WeightedDecodeReplay WeightedRunGuard
+WeightedRunBranch WeightedRunSchedule WeightedRunArithmetic WeightedRunLevels
+WeightedRun WeightedRunExamples WeightedRelease
+SignedScaleSyntax SignedScaleDecode SignedScaleGoals SignedScaleRows SignedScaleValid
+SignedScaleRun SignedScaleRelease
+InterleaveSyntax InterleaveDecodePlans InterleaveDecode InterleaveGoals InterleaveDecodeOrder
+InterleaveSufficient InterleaveReach InterleaveNecessary InterleaveRunCode InterleaveDecodeReplay
+InterleaveRunSchedule InterleaveRunCountdown InterleaveRunBlock InterleaveRun
+InterleaveRunExamples InterleaveRelease
+SignedSliceSyntax SignedSliceDecode SignedSliceGoals SignedSliceRows SignedSliceValid
+SignedSliceRun SignedSliceRelease
+DispatchSyntax DispatchDecodePlans DispatchDecode DispatchGoals DispatchDecodeOrder
+DispatchSufficient DispatchPaint DispatchSkip DispatchReach DispatchNecessary DispatchRunCode
+DispatchDecodeReplay DispatchRunSchedule DispatchRunCountdown DispatchRunGuard DispatchRunBlock
+DispatchRun DispatchRunExamples DispatchRelease
+BlendSyntax BlendFeasible BlendDecodePlans BlendDecode BlendGoals BlendDecodeOrder
+BlendFacts BlendIndex BlendSufficient BlendBounds BlendEndpoints BlendRunCode
+BlendDecodeReplay BlendRunIndex BlendRunSchedule BlendRunCountdown BlendRunBlock BlendRun
+BlendRunExamples BlendRelease""".split()
 CHECKED = """run_safe terminates Terminates.completes sound Forward.exact_wp Forward.exact
 Forward.sound Join.join Join.distinct Join.continuation
 Cuts.intersection Cuts.history Cuts.allocated Cuts.increasing Cuts.distinct Cuts.entry
@@ -84,7 +136,7 @@ Effects.exhausted Effects.Console.checked Effects.Console.functional Effects.Con
 Effects.Console.hidden_read Effects.Console.missing_call Effects.Console.missing_grant
 Effects.Console.widened_loan Effects.Console.forged_resume
 Host.permitted Host.frame Host.generates Host.exact_window Host.wp_host Host.same_inputs
-Host.effect_check Host.agreement
+Host.effect_check Host.agreement Host.stat_replies Host.signal_status Schema.host_roundtrip
 Loans.snapshot_reads Loans.restore_frame Loans.call_sound Loans.disjoint Loans.two_ranges
 Tasks.sound Tasks.no_fault Tasks.progress Tasks.stalled Tasks.Atomic.fetchAddWrap_step
 Sync.detached_reaped Sync.wake_spec Sync.returns_spec Sync.frame Sync.consumes Sync.allowed
@@ -164,7 +216,10 @@ Bridge.observed_extended Bridge.Accumulator.extended
 Bridge.Inventory.unique Bridge.Extended.selected Bridge.Controls.tuple_ranks""".split()
 CHECKED += accumulator.NAMES + extended.NAMES + tuple_cases.NAMES + mutable_cases.NAMES + control_cases.NAMES
 CHECKED += projection_cases.NAMES + linear_cases.NAMES + dynamic_cases.NAMES
-CHECKED += array_cases.NAMES + cross_cases.NAMES + multi_cases.NAMES
+CHECKED += array_cases.NAMES + cross_cases.NAMES + multi_cases.NAMES + chain_cases.NAMES
+CHECKED += forest_cases.NAMES + grid_cases.NAMES + nest_cases.NAMES + weighted_cases.NAMES
+CHECKED += signed_scale.NAMES + interleave_cases.NAMES
+CHECKED += signed_slice.NAMES + dispatch_cases.NAMES + blend_cases.NAMES
 CHECKED += ["Loans." + name for name in """
 snapshot_bindings Window.Independent.symm Window.apart_iff Window.pairs_iff
 Window.Valid.root_eq Window.indices_stable Window.read_atIndex Window.read_slice
@@ -219,6 +274,172 @@ Shape.guarded_ok Shape.rounds_ok Shape.descent_ok Shape.complete Shape.correct
 Shape.Correct.initial_result Bytes.cells Shape.Correct.byte_result Controls.guarded Controls.propagate
 bounds_append Code.cursor Code.order Shape.order Connected.order
 matches_iff decoded_execution Execution.completed released refused""".split()]
+CHECKED += ["Chain." + name for name in """
+bounded covered put_body projected connected Connected.site ordinary_binding Connected.recursive
+Controls.paths Controls.grants Controls.roles Controls.temporaries Controls.countdown Controls.limits
+helper_valid edges_iff choose_iff after_iff restored_lengths after_lengths trace_lengths
+tests_iff tests_valid nonempty rows_valid emit_valid inputs_iff init_iff cut_iff loop_iff rec_iff
+recur_iff branch_iff lengths_iff posts_iff Input.lengths resumed_lengths joined_iff joined_lengths
+Shape.sufficient Zero.lengths slots granted skipped range_probe need_probe rows_fit probes
+Shape.reach branch_facts loop_facts rec_facts sample_input sample_init exit_sizes loop_cut
+last_base zero_iff Shape.necessary Shape.iff_safe access_append Cursor.order emit_order
+last_site Shape.order Connected.order
+put_ok State.agree allocate_ok Ends.agree Call.bounds_ok part_size part_live part_first
+saved saved_state saved_ranges prepare_ok restore_commutes allowed_set finish_ok invoke_ok
+Call.step_with_locals run_allocator_of allocator_ok run_put run_site_of
+Cursor.alloc_facts Cursor.heap_ok initial_free initial_roots prepare_rec finish_rec
+State.restore restore_preserves Vacant.keep Vacant.slot initial_vacant Stable.trans Stable.widen
+Stable.slot ScalarTemps.trans ScalarTemps.slot State.slot replay_eq replay_fn
+Call.changed_off effect_off sweep_off Shape.output_off Origin.refl Origin.trans Call.changed_origin
+effect_origin sweep_origin Shape.output_origin Controls.assignments Controls.transfer
+Shape.sizes_small Shape.limit_small sequence_ok Shape.atIndex_ok Shape.guarded_ok Shape.rounds_ok
+Shape.descent_ok Shape.complete Shape.correct Shape.Correct.byte_result
+Shape.schedule_length Shape.schedule_eq Controls.schedule Execution.scheduled
+matches_iff decoded_execution Execution.completed released refused""".split()]
+CHECKED += ["Forest." + name for name in """
+mem_cuts cuts_nodup Connected.site ordinary_binding Connected.recursive
+bounded posts_bound put_body projected connected Controls.endpoints Controls.paths Controls.branches
+Controls.temporaries Controls.sparse Controls.countdown
+Controls.postconditions Arg.fits_mono Call.fits_mono Code.interval_iff Shape.safe_iff Shape.interval_iff
+Controls.intervals Controls.cut_limits
+after_iff restore_lengths after_lengths choices_iff guarded_iff join_iff join_lengths Code.lengths
+array_size_bound arg_iff arg_rows required_ok Ready.arg rows_valid Code.sufficient
+Zero.lengths Arg.realize Arg.necessary granted rows_necessary
+blanks_at CanSkip.seq single_skip join_skip Code.skip Reach.after Reach.arm Code.necessary
+arrays_iff entry_iff init_iff cut_arrays_iff cut_iff loop_iff rec_iff recur_iff Entry.lengths Cut.lengths
+roots_length roots_at Zero.arrays roots_zero model input_ok straight_reach before_length before_facts
+loop_reach rec_reach Shape.sufficient Shape.necessary Shape.iff_safe
+straight_exit loop_exit rec_join_iff rec_exit posts_iff loop_exit_lengths reply_lengths
+rec_exit_lengths Shape.exit_iff
+Cursor.order Code.next_site Code.order Shape.core_order Shape.exit_order Shape.order Connected.order
+Code.writes_eq Connected.cuts_eq
+Bytes.live Bytes.set State.agree State.slot Delta.refl Delta.trans Delta.widen Delta.slot size_small
+fits copied compute copied_range allocate
+Arg.check_ok Call.ranges_ok saved State.saved Checked.saved Arg.view_live Arg.view_size prepare_ok
+finish_ok invoke_ok Call.step_ok effect_append Vacant.of_empty Vacant.keep Vacant.slot
+read_flag Code.run_ok initial_free initial_count initial_arg State.initial State.resumed
+prepare_rec finish_rec Code.loop_ok Code.recur_ok Code.within Code.countdown_within Shape.within
+trace_off previous_get trace_get trace_box trace_cell Shape.untouched
+Shape.complete Shape.correct Shape.Correct.initial Controls.traces Controls.paths_run Controls.fail_closed
+run_put run_site_of replay_eq replay_fn matches_iff matches_interval decoded_execution
+Execution.initial Execution.postconditions Execution.untouched released refused""".split()]
+CHECKED += ["Grid." + name for name in """
+decrement
+Shape.post_roots Shape.mem_cuts Shape.cuts_nodup Connected.site Connected.helper index_source
+bounded put_body
+projected connected Controls.endpoints Controls.ownership Controls.guard_paths Controls.countdowns
+Controls.temporaries Controls.sparse Arg.interior Call.interior Shape.interior Shape.safe_iff
+Shape.interval_iff Controls.corners Shape.core_order Shape.exit_order Shape.order Connected.order
+Connected.cuts_eq Index.eval_term Arg.facts_iff RowReady.arg Arg.required_ok Call.rows_valid
+Arg.realize Arg.necessary Call.rows_necessary cutFacts_iff CutAt.lengths counter_iff down_iff
+dec_word decrease setup_iff outer_decrease inner_decrease inner_start outside_setup body_ready
+Shape.control_valid positive_guard Shape.sufficient paint_get paint_ok painted palette_ok
+first_width first_model
+counter_model outer_width outer_model reset_width down_model reset_model body_width body_model
+guard_valid guard_model probe_arm entry_limits branch_checks both_arms
+Shape.necessary Shape.iff_safe Shape.exit_iff
+run_put run_site_of replay_fn Counters.keep Index.compute_ok Arg.specialize Call.specialize
+Arg.check_ok Call.ranges_ok Call.step_ok Shape.schedule_length Shape.within Shape.untouched
+Shape.takeYes_positive Shape.test_ok Ready.transfer Shape.branch_ok start_ok Shape.complete Shape.correct
+check_index load_byte tour_all tour_length
+Controls.zero_threshold
+Shape.Correct.initial Controls.reread Controls.mixed_results Controls.checks
+matches_iff matches_interval decoded_execution Execution.postconditions Execution.untouched
+Execution.initial released refused""".split()]
+CHECKED += ["Nest." + name for name in """
+Shape.mem_cuts Shape.cuts_nodup Shape.post_roots source_slots Connected.site Connected.helper
+load_source bounded put_body projected connected Controls.layers Controls.loads Controls.guards
+Controls.topology Controls.short_decode Controls.short_layout load_inside arg_inside call_inside
+extra_inside Shape.interior Shape.scan_iff Shape.safe_iff
+Shape.interval_iff Scope.steps_order Shape.core_order Shape.exit_order Shape.order Connected.order
+Connected.cuts_eq initial_iff first_prepared init_prefix cut_lengths after_prefix descend
+Prepared.plus Prepared.push Prepared.control Load.valid_rows first_prefix arm_prefix Prepared.more
+Prepared.leaf Prepared.steps
+Shape.sufficient Paints.lengths Paints.arrays painted first_reach Fixed.seed cut_width Fixed.cut
+control_ok Reach.entry next_width Fixed.next Reach.advance Shape.exit_iff Load.realize Shape.color_byte
+Load.rebind mark_small compare_ok first_model extra_ok Reach.extra rhs_model join_model guard_width
+arm_model probe_arm Reach.leaf Reach.steps Shape.necessary Shape.iff_safe
+run_put run_site_of replay_fn Layer.seed_le Shape.schedule_length Shape.within Shape.untouched
+Load.read_ok pairCode_ok Extra.short_ok Shape.test_ok Shape.branch_ok budget_le accumulate_ok
+Shape.levels_ok Shape.complete Controls.short_circuit Controls.joined_results
+Shape.correct Shape.Correct.initial Controls.reread Controls.mixed_results Controls.checks
+matches_iff matches_interval decoded_execution Execution.postconditions Execution.untouched
+Execution.initial released refused""".split()]
+CHECKED += ["Weighted." + name for name in """
+Cmp.fact_iff Cmp.checked Controls.comparisons Controls.compare_reads
+Shape.mem_cuts Shape.cuts_nodup Shape.post_roots source_slots Connected.site Connected.helper
+load_source bounded put_body projected connected Controls.coefficients Controls.nested
+Controls.traversal Controls.temporaries History.extend pair_ok Guard.checked arg_inside call_inside
+Shape.checkedLeaf Shape.scan_sound Shape.interval_sound Guard.rows_order Scope.steps_order
+Shape.core_order Shape.exit_order Shape.order Connected.order Connected.control_order
+Connected.cuts_eq Arrays.array Arrays.zero live_ok live_reflects Reflects.lengths Reflects.get
+initial_iff first_prepared init_prefix cut_lengths after_prefix descend cut_arrays Prepared.key
+Prepared.plus shift_prefix Prepared.push Prepared.control load_value Guard.skipped Guard.taken
+Guard.out_neg Guard.out_join Guard.facts_eval Guard.valid_rows Prepared.arm Prepared.leaf
+Prepared.steps Shape.sufficient Reflects.arrays painted first_reach Fixed.seed cut_width
+Fixed.cut control_ok Reach.entry next_width Fixed.next Reach.advance Shape.exit_iff sample_fit
+sample_facts Guard.width Guard.realize Guard.necessary probe_arm Reach.leaf Reach.steps
+Shape.necessary Shape.iff_safe run_put run_site_of replay_fn Guard.run_ok Shape.test_ok
+Shape.branch_ok Layer.seed_le Shape.schedule_length Shape.within Shape.untouched multiply
+accumulate_ok budget_le Shape.levels_ok Shape.complete Shape.correct Shape.Correct.initial
+Controls.reread Controls.mixed_results Controls.impossible_arm Controls.skipped_reads
+Controls.overflow matches_iff sufficient_release decoded_execution Execution.postconditions
+Execution.untouched Execution.initial released refused""".split()]
+CHECKED += ["Interleave." + name for name in """
+index_mono product_le Controls.sum_source Cut.extra_iff Cut.body_scaled Cut.key_eq
+PairReach.left PairReach.scale index_bound add_ok Controls.checked_sum Controls.sum_run
+mem_cuts cuts_nodup Shape.post_roots fits_mono Connected.site Connected.helper bounded put_body
+projected connected Controls.indices Controls.traversal Controls.shadows Code.next_site
+Code.order Shape.exit_order Shape.order Connected.order Code.writes_eq Connected.cuts_eq
+entry_iff Cut.lengths Code.lengths Cut.sub_ok Cut.product_ok Code.sufficient first_ready
+first_reach Reach.after Inputs.seed_eq seed_small Cut.init_ok Reach.cut Reach.sub product_eq
+Reach.body entry_bound product_bound Code.necessary Code.exit_reach Shape.exit_iff
+Shape.iff_safe run_put run_site_of replay_fn Code.Free.of_empty Code.Free.keep mem_rounds
+rounds_length Code.attempts_length Shape.schedule_length seed_mono Code.within Shape.within
+Code.attempted Shape.untouched countdown_ok start_ok Params.keep scale_ok Code.run_ok
+Shape.correct Shape.Correct.initial Controls.indices_and_draws Controls.nested_run
+Controls.checked_scale matches_iff decoded_execution Execution.postconditions
+Execution.untouched Execution.initial released refused""".split()]
+CHECKED += ["SignedScale." + name for name in """
+Shape.input_bounds Shape.corners_safe projected signed_literals matches_unique append cons one
+checks_iff valid_append conditions word_iff bind_iff inv_iff exit_iff entry_iff cut_iff
+scaled_iff added_iff body_iff Shape.at_cut Shape.sufficient probe_cut Shape.necessary
+Shape.valid_iff body_ok countdown_ok Shape.correct matches_iff checked released refused
+Controls.results Controls.overflow""".split()]
+CHECKED += ["Dispatch." + name for name in """
+mem_cuts cuts_nodup Shape.post_roots fits_mono Connected.site Connected.helper bounded put_body
+independent projected connected Controls.guard_scopes Controls.guarded_load Code.next_site
+Code.order Shape.exit_order Shape.order Connected.order Code.writes_eq Connected.cuts_eq
+entry_iff Cut.lengths Code.lengths Cut.sub_ok load_valid Code.sufficient first_ready dye_small
+dye_cmp Painted.lengths cells_at Skip.seq single_skip sample_ok fork_skip Inputs.seed_eq
+seed_small Cut.init_ok Cut.width Cut.model skip_assoc Code.skip first_reach Flexible.one
+Flexible.after Flexible.body Flexible.arm guard_bound entry_bound Code.necessary Shape.exit_iff
+Shape.sufficient Shape.iff_safe run_put run_site_of replay_fn Code.Free.of_empty Code.Free.keep
+seed_mono Code.within Shape.within Code.attempted Shape.untouched countdown_ok start_ok test_ok
+Params.keep Code.run_ok Shape.correct Shape.Correct.initial Controls.branch_paths
+Controls.nested_run Controls.checked_load matches_iff decoded_execution Execution.postconditions
+Execution.untouched Execution.initial released refused""".split()]
+CHECKED += ["SignedSlice." + name for name in """
+span Shape.corners_safe projected literals matches_unique eval_literal signed_iff entry_iff
+bind_iff cast_iff scaled_iff low_iff high_iff first_iff both_iff ready_iff write_iff conditions
+helper_iff Shape.necessary splice_first Shape.checked_ends Shape.writeback Shape.sufficient
+Shape.valid_iff cast_ok prepare_ok call_ok Shape.correct matches_iff checked released refused
+Controls.contents Controls.faults""".split()]
+CHECKED += ["Blend." + name for name in """
+mem_cuts cuts_nodup Shape.post_roots fits_mono Band.eval allows_of Seen.after allows_ok
+allows_iff Controls.thresholds Connected.site Connected.helper step_iff bounded put_body
+projected connected Controls.checked_index Controls.correlated_load Code.next_site Code.order
+Shape.exit_order Shape.order Connected.order Code.writes_eq Connected.cuts_eq entry_info
+Code.lengths known_nil Known.after step_root Code.stable observe Cut.limits Cut.product_eq
+Cut.sum_eq Cut.total_eq Cut.descend first_ready Cut.decrement Cut.valid Code.sufficient
+Shape.sufficient Band.of_limits Band.fits_iff Cut.checked_probe Cut.fits_of_rows
+Shape.first_probe Shape.factor_ordered Shape.leading_fits run_put run_site_of replay_fn
+toSigned multiply add prepare_ok Code.Free.of_empty Code.Free.keep seed_mono Seen.empty
+Seen.extend Code.attempted Seen.after_call Seen.after_loop Seen.after_branch Code.within
+Shape.within Shape.untouched countdown_ok start_ok Params.keep Code.run_ok Shape.correct
+Shape.Correct.initial Controls.correlated Controls.signed_paths Controls.signed_run
+Controls.cast_faults checked leading_step decoded_execution Execution.postconditions
+Execution.untouched Execution.initial released invalid refused""".split()]
 CHECKED += ["Loans." + name for name in """
 Focus.here Focus.field Focus.deref Focus.element Focus.view_at Focus.read_at Focus.write_at
 Focus.fork Focus.elements Fork.symm Fork.field Fork.element Fork.deref Fork.read_pair
@@ -291,10 +512,16 @@ CONTROLS = """Production.commuted_correct Production.repeated_wrong Production.w
 Straight.changed_refused Straight.changed_false""".split() + flow_controls.NAMES + accumulator.CONTROLS
 CONTROLS += extended.CONTROLS + tuple_cases.CONTROLS + mutable_cases.CONTROLS + control_cases.CONTROLS
 CONTROLS += projection_cases.CONTROLS + linear_cases.CONTROLS + dynamic_cases.CONTROLS
-CONTROLS += array_cases.CONTROLS + cross_cases.CONTROLS + multi_cases.CONTROLS
+CONTROLS += array_cases.CONTROLS + cross_cases.CONTROLS + multi_cases.CONTROLS + chain_cases.CONTROLS
+CONTROLS += forest_cases.CONTROLS + grid_cases.CONTROLS + nest_cases.CONTROLS + weighted_cases.CONTROLS
+CONTROLS += signed_scale.CONTROLS + interleave_cases.CONTROLS
+CONTROLS += signed_slice.CONTROLS + dispatch_cases.CONTROLS + blend_cases.CONTROLS
 GENERATED = [*extended.MODULES, *tuple_cases.MODULES, *mutable_cases.MODULES, *control_cases.MODULES]
 GENERATED += projection_cases.MODULES + linear_cases.MODULES + dynamic_cases.MODULES
-GENERATED += array_cases.MODULES + cross_cases.MODULES + multi_cases.MODULES
+GENERATED += array_cases.MODULES + cross_cases.MODULES + multi_cases.MODULES + chain_cases.MODULES
+GENERATED += forest_cases.MODULES + grid_cases.MODULES + nest_cases.MODULES + weighted_cases.MODULES
+GENERATED += signed_scale.MODULES + interleave_cases.MODULES
+GENERATED += signed_slice.MODULES + dispatch_cases.MODULES + blend_cases.MODULES
 
 
 def replay(directory, name):
@@ -307,6 +534,23 @@ def replay(directory, name):
     subprocess.run(["lean", *flags, "-o", file + ".olean", file + ".lean"],
                    cwd=directory, env=env, check=True)
     subprocess.run(["leanchecker", name], cwd=directory, env=env, check=True)
+
+
+def replay_generated(directory, jobs):
+    """Replay separate .olean outputs only after their common imports are ready."""
+    # Extended, tuple and mutable cases import ExtendedSupport. ArrayStores
+    # imports two generated array cases. Keep the final audit's import order.
+    replay(directory, "ExtendedSupport")
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        tasks = [pool.submit(replay, directory, name) for name in GENERATED
+                 if name not in ("ExtendedSupport", "ArrayStores")]
+        try:
+            for task in as_completed(tasks):
+                task.result()
+        finally:
+            for task in tasks:
+                task.cancel()
+    replay(directory, "ArrayStores")
 
 
 def corpus(directory):
@@ -331,7 +575,8 @@ def corpus(directory):
 
 def check(directory, args):
     names = CHECKED + (CONTROLS if args.controls else [])
-    if len(MODULES) != len(set(MODULES)) or len(names) != len(set(names)):
+    modules = [*SUPPORT, *MODULES, *GENERATED]
+    if len(modules) != len(set(modules)) or len(names) != len(set(names)):
         raise ValueError("duplicate S1 module or conclusion")
     for name, path in SUPPORT.items():
         destination = directory / (name.replace(".", "/") + ".lean")
@@ -351,8 +596,7 @@ def check(directory, args):
     replay(directory, "ScalarObserved")
     replay(directory, "FlowObserved")
     replay(directory, "Accumulator")
-    for module in GENERATED:
-        replay(directory, module)
+    replay_generated(directory, args.replay_jobs)
     if args.controls:
         replay(directory, "FlowControls")
     for name in (["Release", "Mutations"] if args.controls else ["Release"]):
@@ -380,6 +624,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--release", action="store_true", help="build the Rust observer in release mode")
     parser.add_argument("--controls", action="store_true", help="check changed programs and inventories")
+    parser.add_argument("--replay-jobs", type=int, choices=(1, 2), default=2,
+                        help="parallel generated Lean checks (default 2, use 1 to reduce memory)")
     parser.add_argument("--kamotsu", type=Path, help="also verify and reproduce a native release")
     args = parser.parse_args()
     if args.kamotsu:
