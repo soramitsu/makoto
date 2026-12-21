@@ -58,6 +58,10 @@ cargo test --release --locked --offline -p kamotsu --test native_proofs -- --ign
 target/release/kamotsu --package libraries/norito proof-coverage
 ```
 
+Generated fixture replays use two workers. Add `--replay-jobs 1` to
+either S1 command to run one at a time. The release builds, locked
+rebuilds and combined assumption audit remain sequential.
+
 Kernel replay passed with and without controls. The audit checked the
 transitive assumptions of 2,066 distinct conclusions normally and 2,415 with
 controls. Across 92 fixtures, 94 source variants passed independent release

@@ -58,6 +58,10 @@ The script builds all Lean modules in a new temporary directory, replays each
 with `leanchecker` and audits the transitive dependencies of the named
 conclusions. The allowed foundations are `propext`, `Classical.choice` and
 `Quot.sound`. No installed Makoto compiler depends on this audit.
+After generation, two workers replay independent fixture modules.
+Use `--replay-jobs 1` to reduce peak memory. Both modes check the
+shared support module first and the dependent array comparison last.
+Every replay must pass before the combined assumption audit starts.
 
 ## Proof structure
 

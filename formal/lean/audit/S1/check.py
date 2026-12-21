@@ -1,6 +1,7 @@
 """Check the rules-2 control proofs and reobserve the checked Core release."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
 from pathlib import Path
@@ -24,10 +25,10 @@ import loan_matrix
 import multi_cases
 import mutable_cases
 import nest_cases
-import weighted_cases
 import production
 import projection_cases
 import tuple_cases
+import weighted_cases
 
 
 HERE = Path(__file__).resolve().parent
@@ -451,6 +452,23 @@ def replay(directory, name):
     subprocess.run(["leanchecker", name], cwd=directory, env=env, check=True)
 
 
+def replay_generated(directory, jobs):
+    """Replay separate .olean outputs only after their common imports are ready."""
+    # Extended, tuple and mutable cases import ExtendedSupport. ArrayStores
+    # imports two generated array cases. Keep the final audit's import order.
+    replay(directory, "ExtendedSupport")
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        tasks = [pool.submit(replay, directory, name) for name in GENERATED
+                 if name not in ("ExtendedSupport", "ArrayStores")]
+        try:
+            for task in as_completed(tasks):
+                task.result()
+        finally:
+            for task in tasks:
+                task.cancel()
+    replay(directory, "ArrayStores")
+
+
 def corpus(directory):
     """Run the schema on the eight digest-pinned compiler goldens in the Lean VM."""
     root = production.ROOT / "crates/makoto-core/tests/golden"
@@ -473,7 +491,8 @@ def corpus(directory):
 
 def check(directory, args):
     names = CHECKED + (CONTROLS if args.controls else [])
-    if len(MODULES) != len(set(MODULES)) or len(names) != len(set(names)):
+    modules = [*SUPPORT, *MODULES, *GENERATED]
+    if len(modules) != len(set(modules)) or len(names) != len(set(names)):
         raise ValueError("duplicate S1 module or conclusion")
     for name, path in SUPPORT.items():
         destination = directory / (name.replace(".", "/") + ".lean")
@@ -493,8 +512,7 @@ def check(directory, args):
     replay(directory, "ScalarObserved")
     replay(directory, "FlowObserved")
     replay(directory, "Accumulator")
-    for module in GENERATED:
-        replay(directory, module)
+    replay_generated(directory, args.replay_jobs)
     if args.controls:
         replay(directory, "FlowControls")
     for name in (["Release", "Mutations"] if args.controls else ["Release"]):
@@ -522,6 +540,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--release", action="store_true", help="build the Rust observer in release mode")
     parser.add_argument("--controls", action="store_true", help="check changed programs and inventories")
+    parser.add_argument("--replay-jobs", type=int, choices=(1, 2), default=2,
+                        help="parallel generated Lean checks (default 2, use 1 to reduce memory)")
     parser.add_argument("--kamotsu", type=Path, help="also verify and reproduce a native release")
     args = parser.parse_args()
     if args.kamotsu:
