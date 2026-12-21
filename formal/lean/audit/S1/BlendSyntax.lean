@@ -2,7 +2,7 @@ import DispatchRunSchedule
 import SignedSliceSyntax
 
 /-! A loop selects a runtime coefficient by its formal parameter slot.
-Each signed partial sum is checked and converted back to usize before
+Each signed sum is checked and converted back to usize before
 a guard, mixed call or nested loop may use it. -/
 namespace Makoto.S1.Blend
 open SignedSlice (Bounds)
