@@ -1,0 +1,760 @@
+fn uint(b: &[u8], k: usize, value: usize) -> bool
+    requires k as int + 8 <= b.len()
+    ensures result ==> word(b, k as int, value as int)
+{
+    let h = b[k] as usize * 72057594037927936
+        + b[k + 1] as usize * 281474976710656
+        + b[k + 2] as usize * 1099511627776
+        + b[k + 3] as usize * 4294967296;
+    let l = b[k + 4] as usize * 16777216
+        + b[k + 5] as usize * 65536
+        + b[k + 6] as usize * 256
+        + b[k + 7] as usize;
+    value == h + l
+}
+example uint([255, 255, 255, 255, 255, 255, 255, 255], 0, usize::MAX) admits true;
+
+fn identity(
+    b: &[u8],
+    scope: &[u8],
+    epoch: usize,
+    known: usize,
+    room: usize,
+    n: usize,
+    entries: usize,
+    labels: usize,
+    receipts: usize,
+    steps: usize,
+) -> bool
+    ensures result
+        ==> header(
+            b,
+            scope,
+            epoch as int,
+            known as int,
+            room as int,
+            n as int,
+            entries as int,
+            labels as int,
+            receipts as int,
+            steps as int,
+        )
+{
+    if b.len() < 136 || scope.len() != 64 {
+        return false;
+    }
+    let mut j = 0usize;
+    while j < 64
+        invariant j <= 64
+        invariant forall |i in 0..j| b[i + 72] == scope[i]
+        decreases 64 - j
+    {
+        if b[j + 72] != scope[j] {
+            return false;
+        }
+        j = j + 1;
+    }
+    uint(&b, 0, 0x4d4b535450563031)
+        && uint(&b, 8, epoch)
+        && uint(&b, 16, known)
+        && uint(&b, 24, room)
+        && uint(&b, 32, n)
+        && uint(&b, 40, entries)
+        && uint(&b, 48, labels)
+        && uint(&b, 56, receipts)
+        && uint(&b, 64, steps)
+}
+
+fn port(b: &[u8], k: usize, x: Port) -> bool
+    requires k as int + 32 <= b.len()
+    ensures result ==> site(b, k as int, x)
+{
+    uint(&b, k, x.owner)
+        && uint(&b, k + 8, x.slot)
+        && uint(&b, k + 16, x.depth)
+        && uint(&b, k + 24, x.kind as usize)
+}
+fn term(b: &[u8], k: usize, key: usize, pick: usize, t: Term) -> bool
+    requires k as int + 72 <= b.len()
+    ensures result ==> payment(b, k as int, key as int, pick as int, t)
+{
+    uint(&b, k + 32, key)
+        && uint(&b, k + 40, pick)
+        && uint(&b, k + 48, t.head)
+        && uint(&b, k + 56, t.keep)
+        && uint(&b, k + 64, t.credit)
+}
+fn sites(b: &[u8], start: usize, p: &[Port]) -> bool
+    ensures result ==> forall |i in 0..p.len()| site(b, start as int + 72 * i, p[i])
+{
+    if start > b.len() {
+        return false;
+    }
+    let mut k = start;
+    let mut i = 0usize;
+    while i < p.len()
+        invariant i <= p.len() && k <= b.len() && k == start as int + 72 * i
+        invariant forall |j in 0..i| site(b, start as int + 72 * j, p[j])
+        decreases p.len() - i
+    {
+        if b.len() - k < 72 || !port(&b, k, p[i]) {
+            return false;
+        }
+        k = k + 72;
+        i = i + 1;
+    }
+    true
+}
+fn payments(b: &[u8], start: usize, keys: &[usize], pick: &[usize], t: &[Term]) -> usize
+    requires keys.len() == pick.len() && keys.len() == t.len()
+    ensures result < usize::MAX ==> result == start as int + 72 * t.len()
+    ensures result < usize::MAX
+        ==> forall |i in 0..t.len()|
+            payment(b, start as int + 72 * i, keys[i] as int, pick[i] as int, t[i])
+{
+    if start > b.len() {
+        return usize::MAX;
+    }
+    let mut k = start;
+    let mut i = 0usize;
+    while i < t.len()
+        invariant i <= t.len() && k <= b.len() && k == start as int + 72 * i
+        invariant forall |j in 0..i|
+            payment(b, start as int + 72 * j, keys[j] as int, pick[j] as int, t[j])
+        decreases t.len() - i
+    {
+        if b.len() - k < 72 || !term(&b, k, keys[i], pick[i], t[i]) {
+            return usize::MAX;
+        }
+        k = k + 72;
+        i = i + 1;
+    }
+    k
+}
+fn callers(b: &[u8], start: usize, p: &[Port], keys: &[usize], pick: &[usize], t: &[Term]) -> usize
+    ensures result < usize::MAX
+        ==> result == start as int + 72 * p.len()
+            && p.len() == keys.len()
+            && p.len() == pick.len()
+            && p.len() == t.len()
+    ensures result < usize::MAX ==> forall |i in 0..p.len()| site(b, start as int + 72 * i, p[i])
+    ensures result < usize::MAX
+        ==> forall |i in 0..p.len()|
+            payment(b, start as int + 72 * i, keys[i] as int, pick[i] as int, t[i])
+{
+    if start > b.len() || p.len() != keys.len() || p.len() != pick.len() || p.len() != t.len() {
+        return usize::MAX;
+    }
+    if !sites(&b, start, &p) {
+        return usize::MAX;
+    }
+    payments(&b, start, &keys, &pick, &t)
+}
+
+fn match_entries(b: &[u8], k: usize, x: Entry) -> bool
+    requires k as int + 16 <= b.len()
+    ensures result ==> incoming(b, k as int, x)
+{
+    uint(&b, k, x.live) && uint(&b, k + 8, x.via)
+}
+fn entries(b: &[u8], start: usize, a: &[Entry]) -> usize
+    ensures result < usize::MAX ==> result == start as int + 16 * a.len()
+    ensures result < usize::MAX
+        ==> forall |i in 0..a.len()| incoming(b, start as int + 16 * i, a[i])
+{
+    if start > b.len() {
+        return usize::MAX;
+    }
+    let mut i = 0usize;
+    let mut k = start;
+    while i < a.len()
+        invariant i <= a.len() && k <= b.len() && k == start as int + 16 * i
+        invariant forall |j in 0..i| incoming(b, start as int + 16 * j, a[j])
+        decreases a.len() - i
+    {
+        let x = a[i];
+        if b.len() - k < 16 || !match_entries(&b, k, x) {
+            return usize::MAX;
+        }
+        k = k + 16;
+        i = i + 1;
+    }
+    k
+}
+
+fn match_labels(b: &[u8], k: usize, x: Label) -> bool
+    requires k as int + 32 <= b.len()
+    ensures result ==> label(b, k as int, x)
+{
+    uint(&b, k, x.rank)
+        && uint(&b, k + 8, x.hop)
+        && uint(&b, k + 16, x.port)
+        && uint(&b, k + 24, x.peak)
+}
+fn labels(b: &[u8], start: usize, w: &[Label]) -> usize
+    ensures result < usize::MAX ==> result == start as int + 32 * w.len()
+    ensures result < usize::MAX ==> forall |i in 0..w.len()| label(b, start as int + 32 * i, w[i])
+{
+    if start > b.len() {
+        return usize::MAX;
+    }
+    let mut i = 0usize;
+    let mut k = start;
+    while i < w.len()
+        invariant i <= w.len() && k <= b.len() && k == start as int + 32 * i
+        invariant forall |j in 0..i| label(b, start as int + 32 * j, w[j])
+        decreases w.len() - i
+    {
+        let x = w[i];
+        if b.len() - k < 32 || !match_labels(&b, k, x) {
+            return usize::MAX;
+        }
+        k = k + 32;
+        i = i + 1;
+    }
+    k
+}
+
+fn match_receipts(b: &[u8], k: usize, x: Receipt) -> bool
+    requires k as int + 80 <= b.len()
+    ensures result ==> contract(b, k as int, x)
+{
+    uint(&b, k, x.head)
+        && uint(&b, k + 8, x.key)
+        && uint(&b, k + 16, x.owner)
+        && uint(&b, k + 24, x.slot)
+        && uint(&b, k + 32, x.kind as usize)
+        && uint(&b, k + 40, x.depth)
+        && uint(&b, k + 48, x.need)
+        && uint(&b, k + 56, x.peak)
+        && uint(&b, k + 64, x.first)
+        && uint(&b, k + 72, x.len)
+}
+fn receipts(b: &[u8], start: usize, bank: &[Receipt]) -> usize
+    ensures result < usize::MAX ==> result == start as int + 80 * bank.len()
+    ensures result < usize::MAX
+        ==> forall |i in 0..bank.len()| contract(b, start as int + 80 * i, bank[i])
+{
+    if start > b.len() {
+        return usize::MAX;
+    }
+    let mut i = 0usize;
+    let mut k = start;
+    while i < bank.len()
+        invariant i <= bank.len() && k <= b.len() && k == start as int + 80 * i
+        invariant forall |j in 0..i| contract(b, start as int + 80 * j, bank[j])
+        decreases bank.len() - i
+    {
+        let x = bank[i];
+        if b.len() - k < 80 || !match_receipts(&b, k, x) {
+            return usize::MAX;
+        }
+        k = k + 80;
+        i = i + 1;
+    }
+    k
+}
+
+fn match_steps(b: &[u8], k: usize, x: Step, d: usize) -> bool
+    requires k as int + 32 <= b.len()
+    ensures result ==> instruction(b, k as int, x, d as int)
+{
+    uint(&b, k, x.kind as usize)
+        && uint(&b, k + 8, x.arg)
+        && uint(&b, k + 16, x.bytes)
+        && uint(&b, k + 24, d)
+}
+fn steps(b: &[u8], start: usize, c: &[Step], d: &[usize]) -> usize
+    ensures result < usize::MAX ==> result == start as int + 32 * c.len() && c.len() == d.len()
+    ensures result < usize::MAX
+        ==> forall |i in 0..c.len()| instruction(b, start as int + 32 * i, c[i], d[i] as int)
+{
+    if start > b.len() || c.len() != d.len() {
+        return usize::MAX;
+    }
+    let mut i = 0usize;
+    let mut k = start;
+    while i < c.len()
+        invariant i <= c.len() && k <= b.len() && k == start as int + 32 * i
+        invariant forall |j in 0..i| instruction(b, start as int + 32 * j, c[j], d[j] as int)
+        decreases c.len() - i
+    {
+        let x = c[i];
+        if b.len() - k < 32 || !match_steps(&b, k, x, d[i]) {
+            return usize::MAX;
+        }
+        k = k + 32;
+        i = i + 1;
+    }
+    k
+}
+
+fn bind(
+    b: &[u8],
+    scope: &[u8],
+    epoch: usize,
+    p: &[Port],
+    keys: &[usize],
+    pick: &[usize],
+    a: &[Entry],
+    w: &[Label],
+    t: &[Term],
+    known: usize,
+    room: usize,
+    bank: &[Receipt],
+    c: &[Step],
+    d: &[usize],
+) -> bool
+    ensures result
+        ==> header(
+            b,
+            scope,
+            epoch as int,
+            known as int,
+            room as int,
+            p.len(),
+            a.len(),
+            w.len(),
+            bank.len(),
+            c.len(),
+        )
+    ensures result
+        ==> p.len() == keys.len()
+            && p.len() == pick.len()
+            && p.len() == t.len()
+            && c.len() == d.len()
+            && b.len()
+                == 136 + 72 * p.len() + 16 * a.len() + 32 * w.len() + 80 * bank.len() + 32 * c.len()
+    ensures result ==> forall |i in 0..p.len()| site(b, 136 + 72 * i, p[i])
+    ensures result
+        ==> forall |i in 0..p.len()| payment(b, 136 + 72 * i, keys[i] as int, pick[i] as int, t[i])
+    ensures result ==> forall |i in 0..a.len()| incoming(b, 136 + 72 * p.len() + 16 * i, a[i])
+    ensures result
+        ==> forall |i in 0..w.len()| label(b, 136 + 72 * p.len() + 16 * a.len() + 32 * i, w[i])
+    ensures result
+        ==> forall |i in 0..bank.len()|
+            contract(b, 136 + 72 * p.len() + 16 * a.len() + 32 * w.len() + 80 * i, bank[i])
+    ensures result
+        ==> forall |i in 0..c.len()|
+            instruction(
+                b,
+                136 + 72 * p.len() + 16 * a.len() + 32 * w.len() + 80 * bank.len() + 32 * i,
+                c[i],
+                d[i] as int,
+            )
+{
+    if !identity(&b, &scope, epoch, known, room, p.len(), a.len(), w.len(), bank.len(), c.len()) {
+        return false;
+    }
+    let j = callers(&b, 136, &p, &keys, &pick, &t);
+    if j == usize::MAX {
+        return false;
+    }
+    let k = entries(&b, j, &a);
+    if k == usize::MAX {
+        return false;
+    }
+    let l = labels(&b, k, &w);
+    if l == usize::MAX {
+        return false;
+    }
+    let m = receipts(&b, l, &bank);
+    if m == usize::MAX {
+        return false;
+    }
+    let end = steps(&b, m, &c, &d);
+    end < usize::MAX && end == b.len()
+}
+
+// A trusted public key selects detached ML-DSA. A trusted symmetric
+// key selects the AEAD mode. The packet cannot choose the verifier.
+fn genuine(key: &[u8], proof_bytes: &[u8], b: &[u8]) -> bool {
+    if key.len() == 1952 && proof_bytes.len() == 3309 {
+        return os_mldsa65_verify(&key, &proof_bytes, b"Makoto.Stack.Providers.v1", &b, b.len())
+            == 1;
+    }
+    if key.len() != 32 || proof_bytes.len() != 29 {
+        return false;
+    }
+    let mut out = [1u8; 1];
+    let r = os_chacha_open(
+        &key,
+        &proof_bytes[0..12],
+        &b,
+        b.len(),
+        &proof_bytes[12..29],
+        17,
+        &mut out,
+    );
+    r == 1 && out[0] == 0
+}
+
+pub fn assess(
+    key: &[u8],
+    proof_bytes: &[u8],
+    b: &[u8],
+    scope: &[u8],
+    epoch: usize,
+    p: &[Port],
+    keys: &[usize],
+    pick: &[usize],
+    a: &[Entry],
+    w: &[Label],
+    t: &[Term],
+    known: usize,
+    room: usize,
+    bank: &[Receipt],
+    c: &[Step],
+    d: &[usize],
+    work: &mut [usize],
+    fast: bool,
+) -> Report {
+    let invalid = Report { ok: false, open: 0, groups: 0, covered: 0, admitted: 0 };
+    if !genuine(&key, &proof_bytes, &b)
+        || !bind(&b, &scope, epoch, &p, &keys, &pick, &a, &w, &t, known, room, &bank, &c, &d) {
+        return invalid;
+    }
+    provision::assess(&p, &keys, &pick, &a, &w, &t, known, room, &bank, &c, &d, &mut work, fast)
+}
+
+fn store(b: &mut [u8], k: usize, value: usize)
+    requires k as int + 8 <= b.len()
+    ensures b.len() == old(b).len()
+{
+    let mut i = 8usize;
+    let mut v = value;
+    while i > 0
+        invariant i <= 8 && b.len() == old(b).len()
+        decreases i
+    {
+        i = i - 1;
+        b[k + i] = (v % 256) as u8;
+        v = v / 256;
+    }
+}
+
+pub fn encode(
+    b: &mut [u8],
+    scope: &[u8],
+    epoch: usize,
+    p: &[Port],
+    keys: &[usize],
+    pick: &[usize],
+    a: &[Entry],
+    w: &[Label],
+    t: &[Term],
+    known: usize,
+    room: usize,
+    bank: &[Receipt],
+    c: &[Step],
+    d: &[usize],
+) -> bool {
+    if b.len() < 136
+        || scope.len() != 64
+        || p.len() != keys.len()
+        || p.len() != pick.len()
+        || p.len() != t.len()
+        || c.len() != d.len() {
+        return false;
+    }
+    store(&mut b, 0, 0x4d4b535450563031);
+    store(&mut b, 8, epoch);
+    store(&mut b, 16, known);
+    store(&mut b, 24, room);
+    store(&mut b, 32, p.len());
+    store(&mut b, 40, a.len());
+    store(&mut b, 48, w.len());
+    store(&mut b, 56, bank.len());
+    store(&mut b, 64, c.len());
+    let mut i = 0usize;
+    while i < 64
+        invariant i <= 64 && b.len() == old(b).len()
+        decreases 64 - i
+    {
+        b[i + 72] = scope[i];
+        i = i + 1;
+    }
+    let mut pos = 136usize;
+
+    i = 0;
+    while i < p.len()
+        invariant i <= p.len() && pos <= b.len() && b.len() == old(b).len()
+        decreases p.len() - i
+    {
+        if b.len() - pos < 72 {
+            return false;
+        }
+        store(&mut b, pos + 0, p[i].owner);
+        store(&mut b, pos + 8, p[i].slot);
+        store(&mut b, pos + 16, p[i].depth);
+        store(&mut b, pos + 24, p[i].kind as usize);
+        store(&mut b, pos + 32, keys[i]);
+        store(&mut b, pos + 40, pick[i]);
+        store(&mut b, pos + 48, t[i].head);
+        store(&mut b, pos + 56, t[i].keep);
+        store(&mut b, pos + 64, t[i].credit);
+        pos = pos + 72;
+        i = i + 1;
+    }
+
+    i = 0;
+    while i < a.len()
+        invariant i <= a.len() && pos <= b.len() && b.len() == old(b).len()
+        decreases a.len() - i
+    {
+        if b.len() - pos < 16 {
+            return false;
+        }
+        store(&mut b, pos + 0, a[i].live);
+        store(&mut b, pos + 8, a[i].via);
+        pos = pos + 16;
+        i = i + 1;
+    }
+
+    i = 0;
+    while i < w.len()
+        invariant i <= w.len() && pos <= b.len() && b.len() == old(b).len()
+        decreases w.len() - i
+    {
+        if b.len() - pos < 32 {
+            return false;
+        }
+        store(&mut b, pos + 0, w[i].rank);
+        store(&mut b, pos + 8, w[i].hop);
+        store(&mut b, pos + 16, w[i].port);
+        store(&mut b, pos + 24, w[i].peak);
+        pos = pos + 32;
+        i = i + 1;
+    }
+
+    i = 0;
+    while i < bank.len()
+        invariant i <= bank.len() && pos <= b.len() && b.len() == old(b).len()
+        decreases bank.len() - i
+    {
+        if b.len() - pos < 80 {
+            return false;
+        }
+        store(&mut b, pos + 0, bank[i].head);
+        store(&mut b, pos + 8, bank[i].key);
+        store(&mut b, pos + 16, bank[i].owner);
+        store(&mut b, pos + 24, bank[i].slot);
+        store(&mut b, pos + 32, bank[i].kind as usize);
+        store(&mut b, pos + 40, bank[i].depth);
+        store(&mut b, pos + 48, bank[i].need);
+        store(&mut b, pos + 56, bank[i].peak);
+        store(&mut b, pos + 64, bank[i].first);
+        store(&mut b, pos + 72, bank[i].len);
+        pos = pos + 80;
+        i = i + 1;
+    }
+
+    i = 0;
+    while i < c.len()
+        invariant i <= c.len() && pos <= b.len() && b.len() == old(b).len()
+        decreases c.len() - i
+    {
+        if b.len() - pos < 32 {
+            return false;
+        }
+        store(&mut b, pos + 0, c[i].kind as usize);
+        store(&mut b, pos + 8, c[i].arg);
+        store(&mut b, pos + 16, c[i].bytes);
+        store(&mut b, pos + 24, d[i]);
+        pos = pos + 32;
+        i = i + 1;
+    }
+    bind(&b, &scope, epoch, &p, &keys, &pick, &a, &w, &t, known, room, &bank, &c, &d)
+}
+
+// Check the canonical wire format without calling host-only crypto.
+fn demo(mode: u8) -> bool {
+    let u = usize::MAX;
+    let mut p = [
+        Port { owner: 0, slot: 0, kind: 3, depth: 24 },
+        Port { owner: 1, slot: 1, kind: 3, depth: 8 },
+        Port { owner: 0, slot: 4, kind: 3, depth: 32 },
+    ];
+    let mut keys = [4usize, 4, 4];
+    let mut pick = [u, u, 0];
+    let mut a = [Entry { live: 96, via: u }, Entry { live: 8, via: 0 }];
+    let mut w = [Label { rank: u, peak: 48, hop: u, port: u }];
+    let mut t = [Term { head: 0, credit: 0, keep: 0 }; 3];
+    let mut work = [0usize; 3];
+    let known = terms::solve(&p, &keys, &pick, &a, &w, &mut t, &mut work, true);
+    if known != 176 || t[1].head != 0 {
+        return false;
+    }
+    let mut g = Receipt {
+        head: 0,
+        key: 4,
+        owner: 0,
+        slot: 0,
+        kind: 3,
+        depth: 24,
+        need: 8,
+        peak: 40,
+        first: 0,
+        len: 3,
+    };
+    let mut c = [
+        Step { kind: 4, arg: 40, bytes: 48 },
+        Step { kind: 5, arg: 40, bytes: 48 },
+        Step { kind: 6, arg: 0, bytes: 8 },
+    ];
+    let mut d = [0usize, 40, 0];
+    if mode == 2 {
+        c[2] = Step { kind: 6, arg: 0, bytes: 9 };
+    }
+    let mut id = [7u8; 64];
+    let mut msg = [0u8; 592];
+    // 136 + 3*72 + 2*16 + 32 + 80 + 3*32 = 592.
+    let bank = [g];
+    let encoded = encode(
+        &mut msg,
+        &id,
+        12,
+        &p,
+        &keys,
+        &pick,
+        &a,
+        &w,
+        &t,
+        known,
+        176,
+        &bank,
+        &c,
+        &d,
+    );
+    if !encoded {
+        return false;
+    }
+    let mut epoch = 12usize;
+    let mut room = 176usize;
+    if mode == 3 {
+        msg[0] = 0;
+    }
+    if mode == 4 {
+        msg[56] ^= 1u8;
+    }
+    if mode == 5 {
+        id[0] = 9;
+    }
+    if mode == 6 {
+        id[63] = 9;
+    }
+    if mode == 7 {
+        epoch = 13;
+    }
+    if mode == 8 {
+        room = 177;
+    }
+    if mode == 9 {
+        p[1] = Port { owner: 1, slot: 9, kind: 3, depth: 8 };
+    }
+    if mode == 10 {
+        keys[2] = 7;
+    }
+    if mode == 11 {
+        pick[2] = u;
+    }
+    if mode == 12 {
+        t[1] = Term { head: 0, credit: 4, keep: 2 };
+    }
+    if mode == 13 {
+        a[1] = Entry { live: 8, via: 1 };
+    }
+    if mode == 14 {
+        w[0] = Label { rank: u, peak: 48, hop: 0, port: u };
+    }
+    if mode == 15 {
+        g = Receipt {
+            head: 0,
+            key: 4,
+            owner: 0,
+            slot: 0,
+            kind: 3,
+            depth: 24,
+            need: 8,
+            peak: 41,
+            first: 0,
+            len: 3,
+        };
+    }
+    if mode == 16 {
+        c[2] = Step { kind: 6, arg: 0, bytes: 7 };
+    }
+    if mode == 17 {
+        d[1] = u;
+    }
+    if mode == 18 {
+        msg[591] ^= 1u8;
+    }
+    let n = if mode == 19 { 591usize } else { 592usize };
+    if n > msg.len() {
+        return false;
+    }
+    let current = [g];
+    let equal = bind(
+        &msg[0..n],
+        &id,
+        epoch,
+        &p,
+        &keys,
+        &pick,
+        &a,
+        &w,
+        &t,
+        known,
+        room,
+        &current,
+        &c,
+        &d,
+    );
+    if mode > 2 {
+        return !equal;
+    }
+    if !equal {
+        return false;
+    }
+    let r = provision::assess(
+        &p,
+        &keys,
+        &pick,
+        &a,
+        &w,
+        &t,
+        known,
+        room,
+        &current,
+        &c,
+        &d,
+        &mut work,
+        mode % 2 == 0,
+    );
+    if mode < 2 {
+        r.ok && r.open == 0 && r.groups == 0 && r.admitted == 1 && r.covered == 2 && work[0] == 0
+    } else {
+        r.ok && r.open == 2 && r.groups == 1 && r.admitted == 0 && r.covered == 0
+    }
+}
+example demo(0) admits true;
+example demo(1) admits true;
+example demo(2) admits true;
+example demo(3) admits true;
+example demo(4) admits true;
+example demo(5) admits true;
+example demo(6) admits true;
+example demo(7) admits true;
+example demo(8) admits true;
+example demo(9) admits true;
+example demo(10) admits true;
+example demo(11) admits true;
+example demo(12) admits true;
+example demo(13) admits true;
+example demo(14) admits true;
+example demo(15) admits true;
+example demo(16) admits true;
+example demo(17) admits true;
+example demo(18) admits true;
+example demo(19) admits true;

@@ -1,0 +1,238 @@
+fn valid(log: &[Sample]) -> bool {
+    if log.len() == 0 || log[0].first != 0 || log[0].last != 0 {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < log.len()
+        invariant i <= log.len()
+        decreases log.len() - i
+    {
+        let x = log[i];
+        if x.first > x.last || (i > 0 && x.first == 0) || x.value.lo > x.value.hi {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn forbids(log: &[Sample], cap: usize, p: usize) -> usize
+    requires p > 0 && p <= cap
+    ensures result > 0 ==> excludes(log, cap as int, p as int, result as int)
+{
+    let mut k = log.len();
+    while k > 0
+        invariant k <= log.len()
+        decreases k
+    {
+        let i = k - 1;
+        if i <= cap - p {
+            return 0;
+        }
+        let x = log[i];
+        let prev = log[i - 1].value;
+        if x.first > 0
+            && x.first == x.last
+            && (prev.hi < x.value.lo || x.value.hi < prev.lo)
+            && x.first % p == 0 {
+            return i;
+        }
+        k = i;
+    }
+    0
+}
+// A different pair may eliminate each period. No product of periods,
+// cumulative time, or sequence of rejected branches is stored.
+fn eliminate(
+    log: &[Sample],
+    cap: usize,
+    ghost v: Seq<Visit>,
+    ghost b: Seq<Band>,
+    ghost m: Model,
+) -> bool
+    ensures result ==> !fits(log, v, b, m, cap as int)
+{
+    if cap >= log.len() {
+        return false;
+    }
+    let mut p = cap;
+    proof {
+        unsigned(m.entry);
+    }
+    while p > 0
+        invariant p <= cap
+        invariant fits(log, v, b, m, cap as int)
+            ==> 0 < m.states as int - m.entry && m.states as int - m.entry <= p
+        decreases p
+    {
+        let i = forbids(&log, cap, p);
+        if i == 0 {
+            return false;
+        }
+        proof {
+            if fits(log, v, b, m, cap as int) {
+                impossible(log, v, b, m, cap as int, p as int, i as int);
+            }
+        }
+        p = p - 1;
+    }
+    true
+}
+pub fn learn(
+    log: &[Sample],
+    path: &mut [Visit],
+    sensor: &mut [Band],
+    scratch: &mut [usize],
+    fuel: usize,
+    fast: bool,
+    ghost v: Seq<Visit>,
+    ghost b: Seq<Band>,
+    ghost m: Model,
+) -> Model {
+    if fast
+        && path.len() == log.len()
+        && scratch.len() == log.len()
+        && valid(&log)
+        && eliminate(&log, sensor.len(), v, b, m) {
+        return Model { status: 1, states: 0, entry: 0, tried: 0 };
+    }
+    stream::certify(&log, &mut path, &mut sensor, &mut scratch, fuel, true, v, b, m)
+}
+pub fn verify(
+    log: &[Sample],
+    path: &[Visit],
+    sensor: &[Band],
+    answer: Model,
+    work: &mut [Visit],
+    room: &mut [Band],
+    ids: &mut [usize],
+    fuel: usize,
+    ghost v: Seq<Visit>,
+    ghost b: Seq<Band>,
+    ghost m: Model,
+) -> bool {
+    if answer.states == 0
+        || room.len() != answer.states - 1
+        || !wander::check(&log, &path, &sensor, answer) {
+        return false;
+    }
+    let smaller = learn(&log, &mut work, &mut room, &mut ids, fuel, true, v, b, m);
+    smaller.status == 1
+}
+fn submitted() -> bool {
+    let a = Band { lo: 0, hi: 0 };
+    let b = Band { lo: 1, hi: 1 };
+    let log = [
+        Sample { first: 0, last: 0, value: a },
+        Sample { first: 2, last: 2, value: a },
+        Sample { first: 2, last: 2, value: b },
+    ];
+    let table = [a, b, a];
+    let mut path = [
+        Visit { state: 0, delay: 0, saved: a },
+        Visit { state: 2, delay: 2, saved: a },
+        Visit { state: 1, delay: 2, saved: b },
+    ];
+    let m = Model { status: 2, states: 3, entry: 0, tried: usize::MAX };
+    let mut work = [path[0]; 3];
+    let mut ids = [0usize; 3];
+    let mut room = [b; 2];
+    let ok = verify(&log, &path, &table, m, &mut work, &mut room, &mut ids, 0, path, table, m);
+    let short = verify(
+        &log,
+        &path,
+        &table,
+        m,
+        &mut work,
+        &mut room[0..1],
+        &mut ids,
+        0,
+        path,
+        table,
+        m,
+    );
+    path[1] = Visit { state: 1, delay: 2, saved: a };
+    let bad = verify(&log, &path, &table, m, &mut work, &mut room, &mut ids, usize::MAX, [], [], m);
+    ok && !short && !bad
+}
+example submitted() admits true;
+// Row one can still be transient for a one-tick cycle with two states.
+// A later window that includes a nonmultiple must stay in the search.
+fn escape() -> bool {
+    let a = Band { lo: -1, hi: -1 };
+    let b = Band { lo: 1, hi: 1 };
+    let mut log = [
+        Sample { first: 0, last: 0, value: a },
+        Sample { first: 2, last: 2, value: b },
+        Sample { first: 2, last: 3, value: b },
+    ];
+    let mut work = [Visit { state: 0, delay: 0, saved: a }; 3];
+    let mut room = [b; 2];
+    let mut idx = [0usize; 3];
+    let blank = Model { status: 0, states: 0, entry: 0, tried: 0 };
+    let first = learn(
+        &log[0..2],
+        &mut work[0..2],
+        &mut room,
+        &mut idx[0..2],
+        16,
+        true,
+        [],
+        [],
+        blank,
+    );
+    if first.status != 2 || first.entry != 1 {
+        return false;
+    }
+    log[1] = Sample { first: 2, last: 2, value: a };
+    let next = learn(&log, &mut work, &mut room, &mut idx, 16, true, [], [], blank);
+    if next.status != 2 || next.entry != 0 || work[2].delay != 3 {
+        return false;
+    }
+    log[2] = Sample { first: usize::MAX - 1, last: usize::MAX - 1, value: b };
+    let cut = learn(&log, &mut work, &mut room, &mut idx, 0, true, [], [], blank);
+    let base = learn(&log, &mut work, &mut room, &mut idx, 0, false, [], [], blank);
+    log[0] = Sample { first: 1, last: 1, value: a };
+    let wrong = learn(&log, &mut work, &mut room, &mut idx, 16, true, [], [], blank);
+    cut.status == 1 && cut.tried == 0 && base.status == 3 && wrong.status == 0
+}
+example escape() admits true;
+fn several() -> bool {
+    let a = Band { lo: 2, hi: 2 };
+    let b = Band { lo: 3, hi: 3 };
+    let any = Band { lo: i64::MIN, hi: i64::MAX };
+    let gap = Sample { first: 1, last: usize::MAX, value: any };
+    let log = [
+        Sample { first: 0, last: 0, value: any },
+        gap,
+        gap,
+        Sample { first: 1, last: usize::MAX, value: a },
+        Sample { first: 4, last: 4, value: b },
+        Sample { first: 3, last: 3, value: a },
+    ];
+    let mut work = [Visit { state: 0, delay: 0, saved: a }; 6];
+    let mut room = [b; 4];
+    let mut idx = [0usize; 6];
+    let blank = Model { status: 0, states: 0, entry: 0, tried: 0 };
+    let m = learn(&log, &mut work, &mut room, &mut idx, 0, true, [], [], blank);
+    let slow = learn(&log, &mut work, &mut room, &mut idx, 4096, false, [], [], blank);
+    m.status == 1 && slow.status == 1 && slow.tried > 0
+}
+example several() admits true;
+fn padded() -> bool {
+    let a = Band { lo: 0, hi: 0 };
+    let log = [Sample { first: 0, last: 0, value: a }, Sample { first: 1, last: 1, value: a }];
+    let tab = [a; 2];
+    let path = [Visit { state: 0, delay: 0, saved: a }, Visit { state: 1, delay: 1, saved: a }];
+    let m = Model { status: 2, states: 2, entry: 0, tried: 0 };
+    let mut work = [path[0]; 2];
+    let mut ids = [0usize; 2];
+    let mut one = [a; 1];
+    if !wander::check(&log, &path, &tab, m) {
+        return false;
+    }
+    let low = verify(&log, &path, &tab, m, &mut work, &mut one, &mut ids, 0, [], [], m);
+    let high = verify(&log, &path, &tab, m, &mut work, &mut one, &mut ids, 20, [], [], m);
+    !low && !high
+}
+example padded() admits true;

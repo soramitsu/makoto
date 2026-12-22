@@ -1,0 +1,216 @@
+fn add(a: u8, b: u8) -> u8
+    ensures result == walk::add(a as int, b as int)
+{
+    let sum = (a as u16) + (b as u16);
+    if sum > 255 { 255u8 } else { sum as u8 }
+}
+
+fn zero_answer() -> Answer
+    ensures !result.valid && result.supply == 0 && result.demand == 0
+{
+    Answer { valid: false, supply: 0, demand: 0 }
+}
+
+// Stream a unary prefix in locals. A live fork with unsaturated
+// channels requests the table solver. A decreasing depth keeps
+// even a malformed cycle finite until validation.
+fn probe(x: &[Node], root: usize) -> Answer
+    ensures result.valid ==> result.supply == walk::value(x, root as int, x.len(), true)
+    ensures result.valid ==> result.demand == walk::value(x, root as int, x.len(), false)
+{
+    let mut a = 0u8;
+    let mut b = 0u8;
+    let mut i = root;
+    let mut d = x.len();
+    proof {
+        range(x@, root as int, x.len(), true);
+        range(x@, root as int, x.len(), false);
+    }
+    while d > 0 && i < x.len()
+        invariant walk::value(x, root as int, x.len(), true)
+            == walk::add(a as int, walk::value(x, i as int, d as int, true))
+        invariant walk::value(x, root as int, x.len(), false)
+            == walk::add(b as int, walk::value(x, i as int, d as int, false))
+        decreases d
+    {
+        let u = x[i];
+        let p = add(a, u.supply);
+        let q = add(b, u.demand);
+        proof {
+            step(x@, i as int, d as int, true, a as int, p as int);
+            step(x@, i as int, d as int, false, b as int, q as int);
+        }
+        if p == 255 && q == 255 {
+            return Answer { valid: true, supply: p, demand: q };
+        }
+        if u.left < x.len() && u.right < x.len() {
+            return zero_answer();
+        }
+        i = if u.left < x.len() { u.left } else { u.right };
+        d = d - 1;
+        a = p;
+        b = q;
+    }
+    Answer { valid: true, supply: a, demand: b }
+}
+
+fn clear(y: &mut [Score])
+    ensures y.len() == old(y).len()
+    ensures forall |i in 0..y.len()| y[i].supply == 0 && y[i].demand == 0
+{
+    let mut i = 0usize;
+    while i < y.len()
+        invariant i <= y.len()
+        invariant forall |j in 0..i| y[j].supply == 0 && y[j].demand == 0
+        decreases y.len() - i
+    {
+        let z = Score { supply: 0, demand: 0 };
+        proof {
+            zero(y@, i as int, z);
+        }
+        y[i] = z;
+        i = i + 1;
+    }
+}
+
+pub fn prepare(x: &[Node], y: &mut [Score]) -> bool {
+    clear(&mut y);
+    if y.len() != x.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < x.len()
+        invariant i <= x.len()
+        invariant forall |j in 0..i| j < x[j].left && j < x[j].right
+        decreases x.len() - i
+    {
+        if x[i].left <= i || x[i].right <= i {
+            proof {
+                if dag::ordered(x, 0) {
+                    assert i < x[i].left && i < x[i].right;
+                }
+            }
+            return false;
+        }
+        proof {
+            assert forall |j in 0..i + 1| j < x[j].left && j < x[j].right by {
+                if j < i {
+                    assert j < x[j].left && j < x[j].right;
+                } else {
+                    assert j == i;
+                }
+            };
+        }
+        i = i + 1;
+    }
+    true
+}
+
+pub fn ready(x: &[Node], root: usize, y: &mut [Score]) -> Answer {
+    let p = probe(&x, root);
+    if p.valid {
+        return p;
+    }
+    dag::predict(&x, root, &mut y)
+}
+
+pub fn predict(x: &[Node], root: usize, y: &mut [Score]) -> Answer {
+    let p = probe(&x, root);
+    if !p.valid {
+        return dag::predict(&x, root, &mut y);
+    }
+    let ok = prepare(&x, &mut y);
+    if ok { p } else { zero_answer() }
+}
+
+fn dirty() -> Score {
+    Score { supply: 93, demand: 189 }
+}
+
+// One channel saturates early. Both edges of the fork still contribute
+// to the other channel, even though they name the same child.
+fn shared() -> bool {
+    let x = [
+        Node { supply: 250, demand: 2, left: 2, right: 4 },
+        Node { supply: 255, demand: 255, left: 4, right: 4 },
+        Node { supply: 5, demand: 1, left: 3, right: 3 },
+        Node { supply: 19, demand: 7, left: 4, right: usize::MAX },
+    ];
+    let mut y = [dirty(); 4];
+    let z = predict(&x, 0, &mut y);
+    if !z.valid || z.supply != 255 || z.demand != 17 || y[3].supply != 0 {
+        return false;
+    }
+    let p = ready(&x, 2, &mut y);
+    let q = ready(&x, 1, &mut y);
+    let w = ready(&x, usize::MAX, &mut y);
+    p.valid
+        && p.supply == 43
+        && p.demand == 15
+        && q.supply == 255
+        && q.demand == 255
+        && w.valid
+        && w.supply == 0
+        && w.demand == 0
+        && y[0].supply == 0
+        && y[3].demand == 0
+}
+example shared() admits true;
+
+fn unary() -> bool {
+    let x = [
+        Node { supply: 11, demand: 235, left: usize::MAX, right: 2 },
+        Node { supply: 255, demand: 255, left: 5, right: 5 },
+        Node { supply: 7, demand: 30, left: 3, right: 4 },
+        Node { supply: 5, demand: 2, left: 4, right: 4 },
+    ];
+    let mut y = [dirty(); 4];
+    let ok = prepare(&x, &mut y);
+    if !ok {
+        return false;
+    }
+    let z = ready(&x, 0, &mut y);
+    let fast = probe(&x, 0);
+    let empty = predict(&x, 9, &mut y);
+    z.supply == 23
+        && z.demand == 255
+        && fast.valid
+        && fast.supply == z.supply
+        && fast.demand == z.demand
+        && empty.valid
+        && empty.supply == 0
+        && empty.demand == 0
+}
+example unary() admits true;
+
+// A saturated prefix ends even at a live fork. The complete validation
+// pass must still catch a disconnected bad edge in a different component.
+fn saturated(bad: bool) -> bool {
+    let x = [
+        Node { supply: 10, demand: 245, left: 1, right: 5 },
+        Node { supply: 245, demand: 11, left: 2, right: 2 },
+        Node { supply: 2, demand: 3, left: 4, right: 4 },
+        Node { supply: 6, demand: 1, left: if bad { 3usize } else { 4usize }, right: 4 },
+    ];
+    let p = probe(&x, 0);
+    let mut y = [dirty(); 4];
+    let z = predict(&x, 0, &mut y);
+    p.valid
+        && z.valid != bad
+        && y[2].supply == 0
+        && y[3].demand == 0
+        && (if bad { z.supply == 0 && z.demand == 0 } else { z.supply == 255 && z.demand == 255 })
+}
+example saturated(false) admits true;
+example saturated(true) admits true;
+
+fn malformed() -> bool {
+    let x = [Node { supply: 1, demand: 0, left: 0, right: 1 }];
+    let mut y = [dirty(); 2];
+    let long = predict(&x, 0, &mut y);
+    y[0] = dirty();
+    let cycle = predict(&x, 0, &mut y[0..1]);
+    let short = predict(&x, 0, &mut y[0..0]);
+    !long.valid && !cycle.valid && !short.valid && y[0].supply == 0 && y[1].demand == 0
+}
+example malformed() admits true;

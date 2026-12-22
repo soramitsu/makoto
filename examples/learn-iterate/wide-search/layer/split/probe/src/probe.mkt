@@ -1,0 +1,122 @@
+fn allowance(n: usize, early: bool) -> usize
+    ensures n <= result && result <= 32 * (n as int)
+    ensures early ==> result <= 2 * (n as int)
+{
+    if early {
+        if n > usize::MAX / 2 { usize::MAX } else { n * 2 }
+    } else if n > usize::MAX / 32 {
+        usize::MAX
+    } else {
+        n * 32
+    }
+}
+example allowance(14, true) == 28;
+example allowance(14, false) == 448;
+example allowance(usize::MAX, false) == usize::MAX;
+example allowance(usize::MAX, true) == usize::MAX;
+
+pub fn learn(
+    log: &[Sample],
+    path: &mut [Visit],
+    sensor: &mut [Band],
+    mem: &mut [usize],
+    copy: &mut [Sample],
+    ghost v: Seq<Visit>,
+    ghost b: Seq<Band>,
+    ghost m: Model,
+) -> Model {
+    let n = log.len();
+    if copy.len() != n || mem.len() < n {
+        return split::learn(&log, &mut path, &mut sensor, &mut mem, &mut copy, v, b, m);
+    }
+    let x = ticket::learn(
+        &log,
+        &mut path,
+        &mut sensor,
+        &mut mem[0..n],
+        allowance(n, true),
+        true,
+        v,
+        b,
+        m,
+    );
+    if x.status != 3 {
+        return x;
+    }
+    let y = split::learn(&log, &mut path, &mut sensor, &mut mem, &mut copy, v, b, m);
+    if y.status != 3 {
+        return y;
+    }
+    ticket::learn(&log, &mut path, &mut sensor, &mut mem[0..n], allowance(n, false), false, v, b, m)
+}
+spec fn none() -> Model {
+    Model { status: 0, states: 0, entry: 0, tried: 0 }
+}
+fn bit(t: usize, u: usize, c: i64) -> Sample {
+    Sample { first: t, last: u, value: Band { lo: c, hi: c } }
+}
+fn blank() -> Visit {
+    Visit { state: 0, delay: 0, saved: Band { lo: 0, hi: 0 } }
+}
+
+// A final 1 after 1 cannot occur on this cycle. A short gap makes
+// splitting effective. A long gap leaves only the bounded retries.
+fn decide(easy: bool, short: bool) -> bool {
+    let mask = Sample { first: 1, last: 1, value: Band { lo: 0, hi: 1 } };
+    let wide = Sample { first: 1, last: usize::MAX, value: Band { lo: i64::MIN, hi: i64::MAX } };
+    let g = bit(1, if short { 2usize } else { usize::MAX }, 0);
+    let q = bit(1, usize::MAX, if easy { 0i64 } else { 1i64 });
+    let log = [
+        bit(0, 0, 2),
+        mask,
+        mask,
+        bit(1, 1, 2),
+        g,
+        wide,
+        wide,
+        wide,
+        wide,
+        wide,
+        wide,
+        wide,
+        q,
+        bit(1, 1, 1),
+    ];
+    let mut path = [blank(); 14];
+    let mut tab = [mask.value; 3];
+    let mut mem = [0usize; 42];
+    let mut copy = [mask; 14];
+    let r = learn(&log, &mut path, &mut tab, &mut mem, &mut copy, [], [], none());
+    if easy {
+        r.status == 2 && r.states == 3 && r.tried <= 28 && wander::check(&log, &path, &tab, r)
+    } else if short {
+        r.status == 1
+    } else {
+        r.status == 3 && r.tried == 448
+    }
+}
+example decide(true, true) admits true;
+example decide(false, true) admits true;
+example decide(false, false) admits true;
+
+fn retry() -> bool {
+    let x = Sample { first: 1, last: 1, value: Band { lo: 0, hi: 1 } };
+    let log = [
+        bit(0, 0, 2),
+        x,
+        x,
+        bit(1, 1, 2),
+        bit(1, usize::MAX, 0),
+        bit(1, usize::MAX, 1),
+        bit(1, 1, 1),
+    ];
+    let mut path = [blank(); 7];
+    let mut tab = [x.value; 3];
+    let mut mem = [0usize; 21];
+    let mut copy = [x; 7];
+    let short = learn(&log, &mut path, &mut tab, &mut mem[0..6], &mut copy, [], [], none());
+    let wrong = learn(&log, &mut path, &mut tab, &mut mem, &mut copy[0..6], [], [], none());
+    let r = learn(&log, &mut path, &mut tab, &mut mem, &mut copy, [], [], none());
+    short.status == 3 && wrong.status == 0 && r.status == 1 && r.tried <= 224
+}
+example retry() admits true;

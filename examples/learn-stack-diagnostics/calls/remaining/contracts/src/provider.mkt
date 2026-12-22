@@ -1,0 +1,562 @@
+fn effect(x: Step, before: usize, g: Receipt) -> usize
+    requires g.peak < usize::MAX
+    ensures result < usize::MAX ==> safe(x, before as int, g)
+    ensures result < usize::MAX ==> result == before as int + span::delta(x)
+{
+    if before > g.peak || x.kind > 6 || x.kind == 3 {
+        return usize::MAX;
+    }
+    if x.kind == 6 && (before != 0 || (g.kind != 3 && g.kind != 9 && g.depth != 0)) {
+        return usize::MAX;
+    }
+    let mut after = before;
+    if x.kind == 4 {
+        if x.arg > g.peak - before {
+            return usize::MAX;
+        }
+        after = before + x.arg;
+    } else if x.kind == 5 {
+        if x.arg > before {
+            return usize::MAX;
+        }
+        after = before - x.arg;
+    }
+    assert after == before + span::delta(x);
+    let mut lower = before;
+    if after > before {
+        lower = after;
+    }
+    if x.bytes > lower && x.bytes - lower > g.need {
+        return usize::MAX;
+    }
+    assert x.bytes <= before as int + g.need || x.bytes <= after as int + g.need;
+    assert 0 <= after && after <= g.peak;
+    assert x.kind != 6 || (before == 0 && returns(g));
+    after
+}
+fn slot(c: &[Step], d: &[usize], g: Receipt, i: usize) -> bool
+    requires layout(g, c.len()) && c.len() == d.len() && i < g.len
+    ensures result ==> row(c, d, g, i as int)
+{
+    let k = g.first + i;
+    let x = c[k];
+    let before = d[k];
+    if before == usize::MAX {
+        return true;
+    }
+    let after = effect(x, before, g);
+    if after == usize::MAX {
+        return false;
+    }
+    if x.kind == 1 || x.kind == 2 {
+        if x.arg >= g.len || d[g.first + x.arg] != before {
+            return false;
+        }
+    }
+    if x.kind != 1 && x.kind != 6 {
+        if i + 1 >= g.len || d[k + 1] != after {
+            return false;
+        }
+    }
+    assert linked(c, d, g, i as int);
+    true
+}
+fn program(c: &[Step], d: &[usize], g: Receipt) -> bool
+    ensures result ==> sealed(c, d, g)
+{
+    if c.len() != d.len()
+        || g.len == 0
+        || g.first >= c.len()
+        || g.len > c.len() - g.first
+        || d[g.first] != 0
+        || g.peak == usize::MAX {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < g.len
+        invariant i <= g.len
+        invariant forall |j in 0..i| row(c, d, g, j as int)
+        decreases g.len - i
+    {
+        if !slot(&c, &d, g, i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn match_head(
+    p: &[Port],
+    keys: &[usize],
+    pick: &[usize],
+    t: &[Term],
+    index: &[usize],
+    g: Receipt,
+    j: usize,
+    room: usize,
+) -> bool
+    requires p.len() == keys.len() && p.len() == pick.len() && p.len() == t.len()
+    ensures result ==> used(p, keys, pick, t, index, g, j as int, room as int)
+{
+    let h = g.head;
+    if h >= p.len() || h >= index.len() || index[h] != j || pick[h] != usize::MAX {
+        return false;
+    }
+    let x = p[h];
+    t[h].head == h
+        && g.key == keys[h]
+        && g.owner == x.owner
+        && g.slot == x.slot
+        && g.kind == x.kind
+        && g.depth == x.depth
+        && g.need <= t[h].credit
+        && t[h].keep <= room
+        && g.peak <= room - t[h].keep
+}
+
+fn verify_use(
+    x: Port,
+    key: usize,
+    pick: usize,
+    i: usize,
+    h: usize,
+    a: &[Entry],
+    index: &[usize],
+    bank: &[Receipt],
+    room: usize,
+    c: &[Step],
+    d: &[usize],
+    fast: bool,
+) -> bool
+    ensures result ==> frontier::valid(x)
+    ensures result
+        ==> (pick != usize::MAX
+            || ready(x, key as int, i as int, h as int, a, index, bank, room as int))
+    ensures result && bank.len() == 0 ==> pick != usize::MAX
+{
+    if !valid(x) {
+        return false;
+    }
+    if pick != usize::MAX {
+        return true;
+    }
+    if h > i || h >= index.len() || index[h] >= bank.len() || x.owner >= a.len() {
+        return false;
+    }
+    let g = bank[index[h]];
+    let start = a[x.owner].live;
+    if g.head != h
+        || g.key != key
+        || g.need > x.depth
+        || start > room
+        || x.depth > room - start
+        || g.peak > room - start - x.depth {
+        return false;
+    }
+    if (g.kind == 3 || g.kind == 9 || g.depth == 0) && x.kind != 3 && x.kind != 9 && x.depth != 0 {
+        return false;
+    }
+    assert frontier::fits(x, start as int, g.peak as int, room as int);
+    assert !returns(g) || frontier::may_return(x);
+    assert applies(x, g, start as int, room as int);
+    assert ready(x, key as int, i as int, h as int, a, index, bank, room as int);
+    fast || h == i || program(&c, &d, g)
+}
+
+fn valid(x: Port) -> bool
+    ensures result == frontier::valid(x)
+{
+    (x.kind == 9 && x.slot == usize::MAX && x.depth == 0)
+        || ((x.kind == 3 || x.kind == 7 || x.kind == 8)
+            && x.slot < usize::MAX
+            && x.depth < usize::MAX)
+}
+pub fn check(
+    p: &[Port],
+    keys: &[usize],
+    pick: &[usize],
+    a: &[Entry],
+    w: &[Label],
+    t: &[Term],
+    known: usize,
+    room: usize,
+    index: &[usize],
+    bank: &[Receipt],
+    c: &[Step],
+    d: &[usize],
+    fast: bool,
+) -> bool {
+    if known > room
+        || room == usize::MAX
+        || c.len() != d.len()
+        || terms::check(&p, &keys, &pick, &a, &w, &t, known) != known {
+        return false;
+    }
+    let mut j = 0usize;
+    while j < bank.len()
+        invariant j <= bank.len()
+        invariant forall |k in 0..j| used(p, keys, pick, t, index, bank[k], k as int, room as int)
+        invariant forall |k in 0..j| sealed(c, d, bank[k])
+        decreases bank.len() - j
+    {
+        let g = bank[j];
+        if !match_head(&p, &keys, &pick, &t, &index, g, j, room) || !program(&c, &d, g) {
+            return false;
+        }
+        j = j + 1;
+    }
+    validate(&p, &keys, &pick, &a, &t, room, &index, &bank, &c, &d, fast)
+}
+fn validate(
+    p: &[Port],
+    keys: &[usize],
+    pick: &[usize],
+    a: &[Entry],
+    t: &[Term],
+    room: usize,
+    index: &[usize],
+    bank: &[Receipt],
+    c: &[Step],
+    d: &[usize],
+    fast: bool,
+) -> bool
+    requires p.len() == keys.len() && p.len() == pick.len() && p.len() == t.len()
+    ensures result
+        ==> forall |i in 0..p.len()|
+            proper(
+                p[i],
+                keys[i] as int,
+                pick[i] as int,
+                i as int,
+                t[i].head as int,
+                a,
+                index,
+                bank,
+                room as int,
+            )
+{
+    let mut i = 0usize;
+    while i < p.len()
+        invariant i <= p.len()
+        invariant forall |k in 0..i|
+            proper(
+                p[k],
+                keys[k] as int,
+                pick[k] as int,
+                k as int,
+                t[k].head as int,
+                a,
+                index,
+                bank,
+                room as int,
+            )
+        decreases p.len() - i
+    {
+        if !verify_use(
+            p[i],
+            keys[i],
+            pick[i],
+            i,
+            t[i].head,
+            &a,
+            &index,
+            &bank,
+            room,
+            &c,
+            &d,
+            fast,
+        ) {
+            return false;
+        }
+        assert proper(
+            p[i],
+            keys[i] as int,
+            pick[i] as int,
+            i as int,
+            t[i].head as int,
+            a,
+            index,
+            bank,
+            room as int,
+        );
+        assert forall |k in 0..i + 1|
+            proper(
+                p[k],
+                keys[k] as int,
+                pick[k] as int,
+                k as int,
+                t[k].head as int,
+                a,
+                index,
+                bank,
+                room as int,
+            ) by {
+            if k < i {
+                assert proper(
+                    p[k],
+                    keys[k] as int,
+                    pick[k] as int,
+                    k as int,
+                    t[k].head as int,
+                    a,
+                    index,
+                    bank,
+                    room as int,
+                );
+            } else {
+                assert k == i;
+            }
+        };
+        i = i + 1;
+    }
+    true
+}
+// Distinct callers attain the maximum retention and minimum credit.
+// The non-returning exit and opaque entry have separate receipts.
+fn sample(fast: bool) -> bool {
+    let u = usize::MAX;
+    let p = [
+        Port { owner: 0, slot: 0, depth: 24, kind: 3 },
+        Port { owner: 1, slot: 1, depth: 8, kind: 3 },
+        Port { owner: 1, slot: 2, depth: 16, kind: 8 },
+        Port { owner: 1, slot: u, depth: 0, kind: 9 },
+        Port { owner: 0, slot: 3, depth: 32, kind: 3 },
+    ];
+    let mut keys = [4usize, 4, 4, u, 4];
+    let pick = [u, u, u, u, 0];
+    let a = [Entry { live: 96, via: u }, Entry { live: 8, via: 0 }];
+    let w = [Label { rank: u, peak: 48, hop: u, port: u }];
+    let mut t = [Term { head: 0, keep: 0, credit: 0 }; 5];
+    let mut work = [0usize; 5];
+    let known = terms::solve(&p, &keys, &pick, &a, &w, &mut t, &mut work, fast);
+    let mut index = [2usize, u, 0, 1, u];
+    let tail = Receipt {
+        head: 2,
+        key: 4,
+        owner: 1,
+        slot: 2,
+        kind: 8,
+        depth: 16,
+        need: 16,
+        peak: 0,
+        first: 5,
+        len: 1,
+    };
+    let body = Receipt {
+        head: 3,
+        key: u,
+        owner: 1,
+        slot: u,
+        kind: 9,
+        depth: 0,
+        need: 0,
+        peak: 0,
+        first: 0,
+        len: 1,
+    };
+    let shared = Receipt {
+        head: 0,
+        key: 4,
+        owner: 0,
+        slot: 0,
+        kind: 3,
+        depth: 24,
+        need: 8,
+        peak: 40,
+        first: 1,
+        len: 4,
+    };
+    let mut bank = [tail, body, shared];
+    let ret = Step { kind: 6, arg: 0, bytes: 0 };
+    let mut c = [
+        ret,
+        Step { kind: 4, arg: 40, bytes: 48 },
+        Step { kind: 2, arg: 1, bytes: 48 },
+        Step { kind: 5, arg: 40, bytes: 48 },
+        Step { kind: 6, arg: 0, bytes: 8 },
+        Step { kind: 1, arg: 0, bytes: 16 },
+    ];
+    let d = [0usize, 0, 40, 40, 0, 0];
+    if known != 176
+        || t[0].keep != 120
+        || t[0].credit != 8
+        || t[1].head != 0
+        || !check(&p, &keys, &pick, &a, &w, &t, known, 176, &index, &bank, &c, &d, fast)
+        || check(&p, &keys, &pick, &a, &w, &t, known, 175, &index, &bank, &c, &d, fast)
+        || check(&p, &keys, &pick, &a, &w, &t, 175, 176, &index, &bank, &c, &d, fast)
+        || check(&p, &keys, &pick, &a, &w, &t, known, 176, &index, &bank[0..2], &c, &d, fast)
+        || check(
+            &p,
+            &keys,
+            &pick,
+            &a,
+            &w,
+            &t,
+            known,
+            176,
+            &index[0..0],
+            &bank[0..0],
+            &c,
+            &d,
+            fast,
+        ) {
+        return false;
+    }
+    if !check(
+        &p[0..2],
+        &keys[0..2],
+        &pick[0..2],
+        &a,
+        &w,
+        &t[0..2],
+        0,
+        160,
+        &index[2..3],
+        &bank[2..3],
+        &c,
+        &d,
+        fast,
+    )
+        || check(
+            &p[0..2],
+            &keys[0..2],
+            &pick[0..2],
+            &a,
+            &w,
+            &t[0..2],
+            0,
+            159,
+            &index[2..3],
+            &bank[2..3],
+            &c,
+            &d,
+            fast,
+        ) {
+        return false;
+    }
+    bank[2] = Receipt {
+        head: 0,
+        key: 4,
+        owner: 0,
+        slot: 0,
+        kind: 3,
+        depth: 24,
+        need: 9,
+        peak: 40,
+        first: 1,
+        len: 4,
+    };
+    if check(&p, &keys, &pick, &a, &w, &t, known, 176, &index, &bank, &c, &d, fast) {
+        return false;
+    }
+    bank[2] = Receipt {
+        head: 0,
+        key: 4,
+        owner: 0,
+        slot: 1,
+        kind: 3,
+        depth: 24,
+        need: 8,
+        peak: 40,
+        first: 1,
+        len: 4,
+    };
+    if check(&p, &keys, &pick, &a, &w, &t, known, 176, &index, &bank, &c, &d, fast) {
+        return false;
+    }
+    bank[2] = body;
+    if check(&p, &keys, &pick, &a, &w, &t, known, 176, &index, &bank, &c, &d, fast) {
+        return false;
+    }
+    bank[2] = shared;
+    index[3] = 0;
+    if check(&p, &keys, &pick, &a, &w, &t, known, 176, &index, &bank, &c, &d, fast) {
+        return false;
+    }
+    index[3] = 1;
+    keys[1] = 20;
+    if check(&p, &keys, &pick, &a, &w, &t, known, 176, &index, &bank, &c, &d, fast) {
+        return false;
+    }
+    keys[1] = 4;
+    c[5] = ret;
+    !check(&p, &keys, &pick, &a, &w, &t, known, 176, &index, &bank, &c, &d, fast)
+}
+example sample(true) admits true;
+example sample(false) admits true;
+
+fn adversarial() -> bool {
+    let u = usize::MAX;
+    let g = Receipt {
+        head: 0,
+        key: 4,
+        owner: 0,
+        slot: 0,
+        kind: 3,
+        depth: 24,
+        need: 8,
+        peak: 40,
+        first: 1,
+        len: 4,
+    };
+    let mut c = [
+        Step { kind: 7, arg: 0, bytes: 0 },
+        Step { kind: 4, arg: 40, bytes: 48 },
+        Step { kind: 2, arg: 1, bytes: 48 },
+        Step { kind: 5, arg: 40, bytes: 48 },
+        Step { kind: 6, arg: 0, bytes: 8 },
+    ];
+    let mut d = [0usize, 0, 40, 40, 0];
+    if !program(&c, &d, g) || program(&c, &d[0..4], g) || program(&c[0..4], &d[0..4], g) {
+        return false;
+    }
+    d[2] = u;
+    if program(&c, &d, g) {
+        return false;
+    }
+    d[2] = 40;
+    c[2] = Step { kind: 2, arg: 4, bytes: 0 };
+    if program(&c, &d, g) {
+        return false;
+    }
+    c[2] = Step { kind: 2, arg: 0, bytes: 0 };
+    if program(&c, &d, g) {
+        return false;
+    }
+    c[2] = Step { kind: 6, arg: 0, bytes: 0 };
+    if program(&c, &d, g) {
+        return false;
+    }
+    c[2] = Step { kind: 3, arg: 0, bytes: 0 };
+    if program(&c, &d, g) {
+        return false;
+    }
+    c[2] = Step { kind: 7, arg: 0, bytes: 0 };
+    if program(&c, &d, g) {
+        return false;
+    }
+    c[2] = Step { kind: 0, arg: 0, bytes: 49 };
+    if program(&c, &d, g) {
+        return false;
+    }
+    c[2] = Step { kind: 0, arg: 0, bytes: 48 };
+    c[4] = Step { kind: 0, arg: 0, bytes: 0 };
+    if program(&c, &d, g) {
+        return false;
+    }
+    c[4] = Step { kind: 6, arg: 0, bytes: 0 };
+    c[3] = Step { kind: 5, arg: 41, bytes: 0 };
+    if program(&c, &d, g) {
+        return false;
+    }
+    c[1] = Step { kind: 4, arg: u, bytes: 0 };
+    if program(&c, &d, g) {
+        return false;
+    }
+    c[1] = Step { kind: 1, arg: 3, bytes: 0 };
+    d[2] = u;
+    d[3] = u;
+    program(&c, &d, g)
+}
+example adversarial() admits true;

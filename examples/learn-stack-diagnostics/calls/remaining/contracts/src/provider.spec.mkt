@@ -1,0 +1,182 @@
+use frontier::Entry;
+use frontier::Port;
+use saturate::Label;
+use terms::Term;
+use span::Step;
+
+// One contract per unresolved representative. Bind it to the original
+// position, destination key and complete port in this projection.
+#[derive(Copy)]
+pub struct Receipt {
+    pub head: usize,
+    pub key: usize,
+    pub owner: usize,
+    pub slot: usize,
+    pub kind: u8,
+    pub depth: usize,
+    pub need: usize,
+    pub peak: usize,
+    pub first: usize,
+    pub len: usize,
+}
+
+pub spec fn layout(g: Receipt, n: int) -> bool {
+    g.len > 0 && g.first as int + g.len <= n && g.peak < usize::MAX
+}
+pub spec fn returns(g: Receipt) -> bool {
+    g.kind == 3 || g.kind == 9 || g.depth == 0
+}
+pub spec fn safe(x: Step, before: int, g: Receipt) -> bool {
+    x.kind <= 6
+        && x.kind != 3
+        && 0 <= before
+        && before <= g.peak
+        && 0 <= (before + span::delta(x))
+        && (before + span::delta(x)) <= g.peak
+        && (x.bytes <= before + g.need || x.bytes <= (before + span::delta(x)) + g.need)
+        && (x.kind != 6 || (before == 0 && returns(g)))
+}
+// Each flat bank segment uses local PCs. Unlabeled padding is harmless
+// only because every edge out of a labeled slot reaches a labeled slot.
+pub spec fn linked(c: Seq<Step>, d: Seq<usize>, g: Receipt, i: int) -> bool
+    requires layout(g, c.len()) && c.len() == d.len() && 0 <= i && i < g.len
+{
+    let k = g.first as int + i;
+    let x = c[k];
+    let before = d[k] as int;
+    (!span::cont(x) || (i + 1 < g.len && d[k + 1] == before + span::delta(x)))
+        && ((x.kind != 1 && x.kind != 2) || (x.arg < g.len && d[g.first as int + x.arg] == before))
+}
+pub spec fn row(c: Seq<Step>, d: Seq<usize>, g: Receipt, i: int) -> bool
+    requires layout(g, c.len()) && c.len() == d.len() && 0 <= i && i < g.len
+{
+    let k = g.first as int + i;
+    let x = c[k];
+    let before = d[k] as int;
+    before == usize::MAX || (safe(x, before, g) && linked(c, d, g, i))
+}
+pub spec fn sealed(c: Seq<Step>, d: Seq<usize>, g: Receipt) -> bool {
+    layout(g, c.len())
+        && c.len() == d.len()
+        && d[g.first] == 0
+        && forall |i in 0..g.len| row(c, d, g, i as int)
+}
+
+pub spec fn binding(g: Receipt, h: int, t: Term, p: Port, key: int, room: int) -> bool {
+    g.head == h
+        && t.head == h
+        && g.key == key
+        && g.owner == p.owner
+        && g.slot == p.slot
+        && g.kind == p.kind
+        && g.depth == p.depth
+        && g.need <= t.credit
+        && t.keep as int + g.peak <= room
+}
+
+pub spec fn used(
+    p: Seq<Port>,
+    keys: Seq<usize>,
+    pick: Seq<usize>,
+    t: Seq<Term>,
+    index: Seq<usize>,
+    g: Receipt,
+    j: int,
+    room: int,
+) -> bool {
+    let h = g.head as int;
+    0 <= h
+        && h < p.len()
+        && h < keys.len()
+        && h < pick.len()
+        && h < t.len()
+        && h < index.len()
+        && index[h] == j
+        && pick[h] == usize::MAX
+        && binding(g, h, t[h], p[h], keys[h] as int, room)
+}
+
+pub spec fn ready(
+    x: Port,
+    key: int,
+    i: int,
+    h: int,
+    a: Seq<Entry>,
+    index: Seq<usize>,
+    bank: Seq<Receipt>,
+    room: int,
+) -> bool {
+    0 <= h
+        && h <= i
+        && h < index.len()
+        && index[h] < bank.len()
+        && bank[index[h]].head == h
+        && bank[index[h]].key == key
+        && x.owner < a.len()
+        && applies(x, bank[index[h]], a[x.owner].live as int, room)
+}
+
+pub spec fn proper(
+    x: Port,
+    key: int,
+    pick: int,
+    i: int,
+    h: int,
+    a: Seq<Entry>,
+    index: Seq<usize>,
+    bank: Seq<Receipt>,
+    room: int,
+) -> bool {
+    frontier::valid(x)
+        && (pick != usize::MAX || (bank.len() > 0 && ready(x, key, i, h, a, index, bank, room)))
+}
+pub fn check(
+    p: &[Port],
+    keys: &[usize],
+    pick: &[usize],
+    a: &[Entry],
+    w: &[Label],
+    t: &[Term],
+    known: usize,
+    room: usize,
+    index: &[usize],
+    bank: &[Receipt],
+    c: &[Step],
+    d: &[usize],
+    fast: bool,
+) -> bool
+    ensures result
+        ==> p.len() == keys.len()
+            && p.len() == pick.len()
+            && p.len() == t.len()
+            && known <= room
+            && room < usize::MAX
+            && c.len() == d.len()
+    ensures result
+        ==> forall |i in 0..p.len()| terms::covered(p, keys, pick, a, w, t, known as int, i as int)
+    ensures result
+        ==> forall |j in 0..bank.len()|
+            used(p, keys, pick, t, index, bank[j], j as int, room as int)
+    ensures result ==> forall |j in 0..bank.len()| sealed(c, d, bank[j])
+    ensures result
+        ==> forall |i in 0..p.len()|
+            proper(
+                p[i],
+                keys[i] as int,
+                pick[i] as int,
+                i as int,
+                t[i].head as int,
+                a,
+                index,
+                bank,
+                room as int,
+            );
+
+example check([], [], [], [], [], [], 0, 0, [], [], [], [], true) admits true;
+example check([], [], [], [], [], [], 0, usize::MAX, [], [], [], [], false) forbids true;
+
+pub spec fn applies(x: Port, g: Receipt, live: int, room: int) -> bool {
+    g.need <= x.depth
+        && frontier::fits(x, live, g.peak as int, room)
+        && (!returns(g) || frontier::may_return(x))
+}

@@ -10717,6 +10717,585 @@ repeatable than wall-clock ratios.
 and [combined](../examples/learn-iterate/compare-wide/README.md#checks-and-reproduction)
 recipes. Native timed runs used a 512 KiB process stack limit.
 
+### Linear-space joint search and exact provider requirements
+
+**Search.** [`stream::certify`](../examples/learn-iterate/wide-search/stream/README.md)
+quantifies over arbitrary ghost competitors satisfying the existing
+`wander::explains` predicate. The proof orders prefixes by canonical
+delay, proves an update preserves earlier rows and excludes ties at
+a witnessed conflict. On rollback either a later sibling is still
+admissible or the parent is strictly earlier than the rival. The empty
+prefix cannot be strictly earlier. This establishes exclusion through
+the cap on status 1 and minimum size on status 2. Malformed input,
+failed checks and fuel exhaustion give no such conclusion.
+
+An L-row log with state cap C uses L visits, L indices and C intervals.
+The proof erases the rival, and no rejected subtree survives rollback.
+The 18-row negative control used 752 bytes of workspace fields. Storing
+the old refutation required an additional 262,142 cells, exactly
+16,777,088 bytes on the measured build. One cell less failed. The
+stand-alone README example ran with 1,561 goals. Six changes to
+conflict detection, sibling and entry handling, exhaustion, lower
+bounds and transition delay each left an obligation open.
+
+[Unit-gap conflicts](../examples/learn-iterate/wide-search/unit/README.md)
+and interval packing both bound the size of every competitor.
+[`ticket::learn`](../examples/learn-iterate/wide-search/stream/replay/README.md)
+can eliminate a whole cap by proving a disjoint adjacent pair after
+a multiple of each possible period, once the transient has ended.
+`ticket::verify` checks any submitted positive witness and excludes
+only smaller sizes. Letting transient or uncertain pairs qualify,
+treating incomplete search as exclusion and omitting period one each
+left a proof goal open. The first open family is progress to a
+definitive answer within a proved finite machine budget. The search
+time can still be exponential.
+
+**Stack.** The pinned offline driver passed [`tight::check`](../examples/learn-stack-diagnostics/calls/remaining/tight/README.md)
+on all 1,635 requirements covering 3,715 records. It checks separate
+attainment witnesses for minimum credit and greatest retained charge.
+For each representative the two inequalities are necessary and
+sufficient for the numerical charges at every use. Both schedules
+of [`provider::check`](../examples/learn-stack-diagnostics/calls/remaining/contracts/README.md)
+rejected the empty provider bank even with the largest nonsentinel
+room. The full aggregate rows matched the prior run. The reusable
+provider proof checks every finite prefix of a supplied abstract
+program, its depth labels, access credit, peak and legal return.
+Positive provider tests use synthetic programs. **Zero new XNU
+providers were established.** The missing evidence is authenticated
+provider behavior covering all matched caller states, including
+external effects and transitive work. Live stack capacity also remains
+open. The pinned numerical requirements cannot supply that evidence.
+
+| Package | Library goals | Driver goals | Cases, library / driver | Library lines | Driver lines |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| wide-search/unit | 514 | 551 | 26 / 27 | 119/121 | 22/74 |
+| wide-search/stream | 1,561 | 2,361 | 53 / 62 | 189/204 | 156/292 |
+| stream/replay | 1,770 | 1,931 | 61 / 65 | 116/121 | 125/209 |
+| remaining/tight | 3,135 | 3,214 | 107 / 108 | 102/108 | 33/101 |
+| remaining/contracts | 3,337 | 3,380 | 100 / 104 | 205/226 | 37/72 |
+| calls/bench | — | 9,018 | — / 278 | — | 321/1,564 |
+
+All goals replayed on `makoto-linear/4`. Counts include dependencies.
+The interpreter, checked native, ASan and TSan agreed on all cases.
+Coverage counts executable lines exercised by the interpreter.
+Locked builds matched binary and Ofuda bytes. Independent verification
+regenerated each release from the published sources and reproduced
+the binaries. Releases were unreviewed local stage S0 builds using a
+trusted backend.
+
+**Native measurements.** The independent stream oracle checked
+91,125 answers per launch. Interval packing reduced one rejection
+from 940 attempts to zero. The unit bound cut 2,329 attempts to 17
+on a long fixed run. In the period tests the three rejections went
+from 131,089, 8,446 and 15,378 attempts to zero. A surviving period
+kept all 111 attempts with extra scan overhead. Checking both
+schedules against independent transition tables gave 8,192 further
+matches. For the synthetic 512-row extrema case, indexing reduced
+candidate checks from 131,584 to 1,024 per solve. Replaying each
+program once reduced shared-provider work, with no consistent timing
+gain when all 128 providers differed. Wall times varied on the
+shared host.
+
+**Reproduce.** Run the isolated [stream and replay libraries](../examples/learn-iterate/wide-search/stream/README.md#reproduction),
+[stream driver](../examples/learn-iterate/wide-search/stream/bench/README.md#reproduction),
+[period driver](../examples/learn-iterate/wide-search/stream/replay/bench/README.md#reproduction),
+[unit bound](../examples/learn-iterate/wide-search/unit/README.md#verification-and-reproduction),
+[extrema](../examples/learn-stack-diagnostics/calls/remaining/tight/README.md#verification-and-reproduction),
+[provider programs](../examples/learn-stack-diagnostics/calls/remaining/contracts/README.md#reproduce)
+and the [integrated stack suite](../examples/learn-stack-diagnostics/calls/README.md#reproduce).
+Native runs used a 512 KiB process stack limit.
+
+### Polynomial passes for hidden feedback and partial stack evidence
+
+**Feedback.** [`freefit::learn`](../examples/learn-iterate/wide-search/free/README.md)
+constructs a minimum cycle in polynomial time whenever each positive
+window contains at least k delays, where k is the maximum number of
+pairwise disjoint readings. On valid, correctly sized buffers the
+contract rules out status 0 and proves that status 3 requires a
+narrower window. Any cap below k is excluded. The oracle checked
+31,104 fits and 31,104 exclusions. The five changes in the combined
+negative control left nine goals open. Making the packing lemmas
+available to clients preserved all 659 goals and 22 cases.
+
+[`layer::learn`](../examples/learn-iterate/wide-search/layer/README.md)
+propagates reachable states through mixed windows and replays a
+reconstructed path. [`split::learn`](../examples/learn-iterate/wide-search/layer/split/README.md)
+can then condition on a single short window. The comparison
+guarantees apply to arbitrary competing explanations. A failed
+reconstruction can leave a case unresolved. The polynomial bounds
+follow from the loop limits. No general theorem forces a decision.
+Six individual changes to reachability, filtering, replay or entry
+coverage and five to delay coverage, minimization or witness checks
+each left open obligations.
+
+An independent transition-table oracle checked 59,049 cases. Layer
+settled 57,369. Split found another 810 minima and 762 exclusions.
+[`probe::learn`](../examples/learn-iterate/wide-search/layer/split/probe/README.md)
+also tries two exact searches with linear budgets before and after
+the polynomial passes. It matched those 58,941 decisions and settled
+all remaining 108 cases with 62 fits and 46 exclusions. The chosen
+budgets are 2L and 32L row attempts, for a total bounded by 34L.
+A 14-row long-gap control exhausted both and remained open. Mutating
+the exhaustion status, the multiplier or a saturation guard left
+goals open. A separate comparison used `layer::finish` with a budget
+of 4,096. General exhaustive enumeration can take exponential time.
+
+The [binary superstring encoding](../examples/learn-iterate/wide-search/superstring/README.md)
+proves extraction from a capped explanation and lifting from a
+canonically completed placement. Its native driver matched 1,136
+word-pair decisions and lifted every one of 490 positive cases.
+The reduction to the unrestricted problem explains why an always
+decisive polynomial algorithm would imply P = NP. Correctness of
+successful certificate conversions is distinct from a progress
+guarantee for every executable writer.
+
+**Stack.** [`provision::assess`](../examples/learn-stack-diagnostics/calls/remaining/contracts/partial/README.md)
+checks a sparse bank against the original groups and counts groups
+and uses independently. Omitting a binding comparison or counting
+only the representative in place of its uses left goals open.
+Both schedules on the pinned projection reported
+`providers 1635 0 3715 0`. **No actual XNU provider was proved
+stack safe.** All 1,635 groups and 3,715 uses remain open. The
+missing evidence is authenticated behavior for each provider under
+all matching caller states, including its downstream effects, plus
+the live stack capacity. The positive receipts are synthetic.
+
+| Package | Library goals | Driver goals | Cases, library / driver | Library lines | Driver lines |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| wide-search/free | 1,149 | 1,214 | 36 / 37 | 158/167 | 34/94 |
+| wide-search/layer | 2,734 | 2,901 | 84 / 88 | 215/227 | 127/208 |
+| layer/split | 2,969 | 3,144 | 90 / 95 | 93/100 | 138/223 |
+| split/probe | 3,028 | 3,138 | 100 / 105 | 52/52 | 75/149 |
+| wide-search/superstring | 608 | 810 | 23 / 26 | 87/91 | 91/174 |
+| remaining/contracts/partial | 3,686 | 3,747 | 104 / 108 | 182/201 | 55/95 |
+| calls/bench | — | 9,378 | — / 284 | — | 337/1,603 |
+
+All goals replayed on `makoto-linear/4`, including dependencies.
+The interpreter, checked native, ASan and TSan agreed on all cases.
+Line counts measure interpreter coverage. Locked builds reproduced
+the release binaries and Ofuda. Independent verification checked
+the published sources. These are local unreviewed stage S0 builds
+with the trusted native backend.
+
+**Native measurements.** On the two masked-prefix rejection workloads
+the layered solver beat ticket in all 36 pairs per workload. Median
+paired ratios were 2,442× and 1,060×. The early-fit control was
+evenly split. On the 14-row three-state workloads, splitting alone
+beat ticket by 104× on rejection and 28× on a late fit, and lost
+all 36 early-fit pairs. The bounded probe improved on splitting by
+6.45× on the early fit, winning 35/36 pairs. Its median
+paired ratios were 0.945× and 0.953× on the other two cases, with
+near-even win counts.
+On the 2,048-reading wide-window family, 16 fits
+took median batches of 519.5 ms with scans and 5.5 ms with indexing.
+The synthetic provider benchmark showed median paired ratios of
+2.53× and 7.11× with half and full banks. Timings varied under host
+contention. They measure the learners and offline checkers only.
+
+**Reproduce.** Use the isolated [wide solver](../examples/learn-iterate/wide-search/free/README.md#reproduction),
+[layer driver](../examples/learn-iterate/wide-search/layer/bench/README.md#reproduce),
+[split driver](../examples/learn-iterate/wide-search/layer/split/bench/README.md#reproduce),
+[bounded retries](../examples/learn-iterate/wide-search/layer/split/probe/bench/README.md#reproduce),
+[encoding](../examples/learn-iterate/wide-search/superstring/README.md#reproduction),
+[sparse provider checker](../examples/learn-stack-diagnostics/calls/remaining/contracts/partial/README.md#reproduce)
+and [integrated driver](../examples/learn-stack-diagnostics/calls/README.md#reproduce).
+The native drivers ran with a 512 KiB process stack limit.
+
+### Long gaps, noisy readings and authenticated provider programs
+
+**Delays.** [`capped::learn`](../examples/learn-iterate/wide-search/layer/split/probe/capped/README.md)
+covers the first C allowed delays at one observation for state cap C,
+even for a window ending at `usize::MAX`. For each competing path the
+proof substitutes the earliest representative of its actual arrival.
+The altered path retains every visited state and the other delays.
+A new fit reaching the packing bound can end the sweep immediately.
+An exclusion must account for every representative. The copy is
+reused between trials. Incorrect endpoints, wrong source or delay,
+early termination, a skipped minimum check and treating ambiguity
+as exclusion each left an open proof obligation.
+
+**Readings.** [`bands::learn`](../examples/learn-iterate/wide-search/layer/bands/README.md)
+proves that C pairwise disjoint observations under cap C must visit
+every state. Intersecting another observation with those packed
+bands therefore covers every rival. This refinement needs a tight
+cap. Its five single-fault controls each left goals open. Both
+algorithms sweep one observation at a time. Their executable loop
+bounds give O((1 + L C)(L² + L C⁴)) word operations for L readings
+and C states, with L, C positive. The open family includes inputs
+requiring correlated choices across observations. An inconclusive
+answer remains possible.
+
+**Native measurements.** The capped learner matched an independent
+successor-table oracle on 455,961 log and cap pairs. It resolved
+16 fits and 48 exclusions that `probe::learn` had left open. On
+14-row rejection and late-fit controls its median paired ratios
+against ticket were 102× and 66.85×. The band method resolved all
+1,024 cases in a different family, adding 140 fits and 448 exclusions.
+Its paired ratios were 192× and 51× on its two difficult controls.
+The easy-fit control showed no consistent advantage for capped and
+was slower with band splitting. Host contention was high.
+
+**Authenticated evidence.** [`attest::assess`](../examples/learn-stack-diagnostics/calls/remaining/contracts/partial/auth/README.md)
+checks authentication using the host runtime, binds each field of
+the packet to the projection and typed provider tables, then checks
+the programs. [`complete::check`](../examples/learn-stack-diagnostics/calls/remaining/contracts/partial/auth/closed/README.md)
+also requires zero uncovered groups and uses, checks both expected
+counts and proves protection for each use requiring a receipt.
+`complete::execute` combines the provider prefix and composition
+lemmas at any smaller incoming displacement. Dropping the open
+counts or covered-use equality and allowing one extra byte of
+incoming stack each left an unmet proof obligation.
+
+A synthetic full-size packet with 1,635 groups, 3,715 uses and
+398,464 bytes passed both schedules. All six native controls passed
+on nine launches. The median paired scan/index ratio was 2.86×,
+with indexing faster in 38/54 pairs on a heavily loaded host.
+The complete checker produced identical bytes in two checked builds.
+
+**No actual XNU provider is discharged.** The pinned projection
+still has 1,635 open groups covering 3,715 records. No independently
+authenticated provider behaviors or trusted verification key for
+that image were supplied. Real implementation correspondence,
+the complete caller domain, downstream effects and live capacity
+remain external obligations. Synthetic packets cannot supply them.
+
+| Package | Library goals | Driver goals | Cases, library / driver | Library lines | Driver lines |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| split/probe/capped | 3,151 | 3,683 | 99 / 124 | 107/114 | 164/270 |
+| layer/bands | 3,041 | 3,426 | 90 / 109 | 89/95 | 41/126 |
+| contracts/partial/auth | 4,369 | 4,492 | 129 / 133 | 291/317 | 8/224 |
+| partial/auth/closed | 4,527 | 4,590 | 132 / 132 | 11/15 | 0/170 |
+
+Proof and case counts include dependencies. All portable cases
+agreed in the interpreter, checked native, ASan and TSan. Two clean
+checked builds reproduced each authentication driver byte for byte.
+The packet driver separately passed 21 symmetric authentication
+controls and rejected a malformed public-key signature. No positive
+production signature was supplied. The 512-record benchmark passed
+all 54 pairs. Its timing varied even with an empty bank.
+Coverage measures lines exercised by the interpreter. The host authentication controls run in
+native `main`, outside interpreter coverage. Learner releases used
+`makoto-linear/4` with independent verification and byte-identical
+locked rebuilds. These are unreviewed stage S0 results with a
+trusted backend. The host authentication drivers use checked native
+builds. The macOS toolchain rejects release publication for these
+operations (K0102) after source proof replay. They have no release
+Ofuda. The cryptographic operations and external trust anchors are
+outside the source proofs.
+
+**Reproduce.** Use the package-specific staging and execution steps
+for [capped](../examples/learn-iterate/wide-search/layer/split/probe/capped/bench/README.md#reproduce),
+[bands](../examples/learn-iterate/wide-search/layer/bands/bench/README.md#reproduce),
+[packet binding](../examples/learn-stack-diagnostics/calls/remaining/contracts/partial/auth/README.md#reproduce)
+and [complete coverage](../examples/learn-stack-diagnostics/calls/remaining/contracts/partial/auth/closed/README.md#reproduce).
+
+### Packing cycles, two uncertain arrivals and packet correspondence
+
+**Learning.** [`blocks::learn`](../examples/learn-iterate/wide-search/layer/blocks/README.md)
+assigns disjoint readings to available prefix positions by earliest
+upper endpoint and uses adjacent observations to orient pairs.
+The original log checker proves feasibility and the packing proves
+minimality against all rival orbits, including those with a transient.
+Time is O(L²) with L scratch indices for L readings.
+[`pairs::learn`](../examples/learn-iterate/wide-search/layer/split/probe/capped/pairs/README.md)
+tries this construction and the one-window solver, then refines
+one more arrival. Separate branches may select different second
+windows. The representative and lifting lemmas from `capped`
+preserve each rival’s state sequence. The new coverage proof allows
+later branches to search only through k − 1 after finding a fit of
+size k. A verified fit at the global lower bound can finish early.
+An open branch cannot support exclusion. With positive L and cap C
+the bound is O((1 + L C)² (L² + L C⁴)) word operations and
+O(L C + L + C) storage. The loops bound the work. The contracts
+prove the decisions for arbitrary rivals. Neither pass guarantees
+a decision on every input. More than two interacting uncertain
+arrivals can require the exact fallback.
+
+The cycle constructor verified minimum fits on all 512 generated
+logs, including 56 left open by both prior solvers. The two-window
+oracle independently enumerated all 16 sensor tables for each of
+4,000 five-state cases. Capped decided 3,832. The cycle construction
+added 11. Two-window search added 22 fits and 135 exclusions, leaving
+zero unresolved and zero disagreements. The previous capped release
+replayed all 3,683 driver goals after the proof exports and repeated
+its 455,961 comparisons successfully. A [separate staged run](../examples/learn-iterate/wide-search/layer/split/probe/capped/pairs/README.md#validation)
+substituted `pairs::learn` in mode zero of that driver. Its release
+replayed 4,042 goals and matched the same oracle in all 455,961
+cases. Mutations to the two-window
+budget and the inductive coverage threshold left open goals.
+
+**Timing.** The cycle solver took a median 29.54 µs on five pairs
+and 230 µs on 32 pairs. The two-window driver used three 512 KiB
+stack launches, rotating the order of the solvers. Over 36 trials
+per workload, median paired ticket time divided by pairs time was
+4.92 for the hard exclusion and 192.72 for the fit solved by cycle
+construction. The constrained late fit and early fit favored ticket
+with ratios of 0.50 and 0.91. These are wall times on a heavily
+loaded M2 Ultra. Use the separate workload results when selecting
+a solver.
+
+**Stack evidence.** The [public evidence review](../examples/learn-stack-diagnostics/calls/remaining/contracts/partial/auth/evidence.md)
+found no authorized packet or trust anchor binding actual implementations
+to this projection. A fresh verification of the caller executable
+regenerated and replayed all 9,378 goals and reproduced the binary.
+The offline run matched the pinned digest and returned
+`providers 1635 0 3715 0`. **All 1,635 groups, 3,715 uses and the
+32 affected sites remain open.** The deployment stack capacity and
+completeness of the downstream models are also external premises.
+
+[`complete::check`](../examples/learn-stack-diagnostics/calls/remaining/contracts/partial/auth/closed/README.md)
+now exposes the exact packet length and the field correspondence
+for every site, payment, incoming state, label, provider receipt,
+instruction and depth. It checks supported key and proof sizes
+and rejects structurally inconsistent inventories before calling
+the trusted host verifier. In isolated changes, accepting empty
+credentials or shifting instruction offsets each left an open goal.
+A typed step substitution, a changed incoming state and a corrupted
+proof failed native controls. Both missing-key and missing-proof
+controls failed admission on the synthetic 1,635-group, 3,715-use
+bank. Across 54 pairs, median times per verification were 1,750 µs
+scanning and 843.75 µs indexed. The machine was heavily loaded.
+The native benchmark uses test credentials and confers no authority
+over XNU.
+
+**Coverage.** Counts include each package’s dependencies. Lines are
+local interpreter coverage. All tests and examples agreed across
+the interpreter, checked native, ASan and TSan. Both learner
+benchmark releases passed independent verification against the
+checkout. The checked provider driver rebuilt byte for byte.
+Its release replayed the 4,654 goals, then K0102 blocked
+publication on the host service grant and recipe requirements.
+The packet timings use the checked executable.
+Native `main` exercises the driver paths
+that use timing, allocation or host authentication.
+
+| Package | Native goals replayed | Tests and examples | Lines |
+| --- | ---: | ---: | ---: |
+| `jointblocks` | 1,285 | 43 | 134/145 |
+| `blockbench` | 3,746 | 114 | 44/140 |
+| `jointpairs` | 3,508 | 118 | 120/128 |
+| `pairbench` | 4,073 | 132 | 121/229 |
+| `closedcontracts` | 4,588 | 138 | 12/25 |
+| `completebench` | 4,654 | 138 | 0/185 |
+
+**Reproduce.** Use isolated copies and the package-specific commands
+for [cycle construction](../examples/learn-iterate/wide-search/layer/blocks/bench/README.md#reproduce),
+[two arrivals](../examples/learn-iterate/wide-search/layer/split/probe/capped/pairs/bench/README.md#reproduce),
+[the pinned inventory](../examples/learn-stack-diagnostics/calls/README.md#reproduce)
+and [packet coverage](../examples/learn-stack-diagnostics/calls/remaining/contracts/partial/auth/closed/README.md#reproduce).
+For each staged library and driver, run
+`kamotsu --package "$pkg" test --native --sanitize --coverage-report "$pkg/lines.info"`
+with `KAMOTSU_EVIDENCE_CACHE=off` and the pinned Makoto 0.2 tools.
+Check for `result differs` as well as exit status.
+
+### Recovering cycle phases and reducing a shared stack budget
+
+[`phase::attempt`](../examples/learn-iterate/wide-search/layer/phase/README.md)
+uses a backward table of earliest viable arrival offsets. A circular
+scan builds each row in O(k) for k states, even when the maximum
+delay is `usize::MAX`. Exact runs can constrain the unknown sensor
+values. Trying all rotations for each run for at most L passes gives
+an O(L² k) upper bound including initial matching. The proof checks
+minimum size against arbitrary competing orbits and checks every
+new fit on the original log. The search can still miss correlations
+between sensor assignments or require a transient. `phase::learn`
+uses the polynomial two-window fallback. Three isolated mutations
+left open goals for an unchecked witness, unguarded delay addition
+and a false exclusion. The native grid compared all 1,280 answers
+with independent sensor assignments and a separate exact search.
+The previous solver returned 497 of 512 seven-state fits and 753
+of 768 five-state fits. The cycle attempt recovered all 30 missing
+minimum witnesses without the fallback. Median time fell from
+818.36 to 16.80 µs on the constrained fit and from 11.15 to
+9.75 µs on the early fit over 36 batches per workload. Heavy load
+makes small differences less reliable. The two additional fits
+took 19.32 and 18.46 µs on representative seven- and five-state
+inputs where the prior solver exhausted its search.
+
+The [uniform theorem](../examples/learn-stack-diagnostics/calls/remaining/tight/uniform/README.md)
+finds two attaining representatives in the certified table of
+residual stack charges. It proves the equivalence between checking
+one common incoming requirement and extra peak at every residual
+use and checking just the minimum credit, maximum retained bytes
+and already paid peak. The witnesses can be different heads and
+the extremal uses can be aliases. The single-pass reduction is
+linear, subsequent queries constant time. Four mutations left
+open obligations for reversed extrema, a missing prior peak or
+a weakened overflow guard. On a synthetic 3,715-row inventory with
+1,635 groups, median wall time for repeated queries was 37.29 µs
+for a direct scan and 29.15 ns with a precomputed summary. These
+figures exclude the initial validation and construction.
+
+The [offline driver](../examples/learn-stack-diagnostics/calls/README.md#a-common-stack-guarantee)
+applies the theorem only after `tight::check` on the same immutable
+rows. It independently counts the representatives and cross-checks
+both extrema. Independent verification replayed all 9,509 goals
+and reproduced the release binary. The original file digest matched.
+The offline run returned `uniform 1635 0 1488 1488` alongside
+`providers 1635 0 3715 0`. The separate local peak is also 1,488
+bytes. At this origin the shared guarantee must need zero incoming
+credit and a proven additional peak P needs exactly 1,488 + P
+bytes of room. The shared numerical theorem leaves the global
+provider invariant, projection fidelity, return behavior and
+deployment capacity to be justified independently. **The actual
+1,635 groups and 3,715 uses remain open.**
+
+The separate [DAG evaluator](../examples/learn-stack-dag/README.md)
+avoids the provider boundary during prediction and output clearing.
+It computes both clipped scores for every node once, visiting
+forward-linked nodes in reverse order. Repeated child links still
+contribute separately. `dag::predict` clears the supplied workspace
+on success and rejection. The release checked 4,608 root values
+and a depth of 262,145. The [clock-free audit](../examples/learn-stack-dag/audit/README.md)
+checked the generated ARM64 entry with its vector and scalar
+cleanup paths. The listing proof establishes zero additional stack
+pointer displacement across 135 instructions for that binary.
+On 18 nodes with repeated edges, median time was 1.27 µs for
+the reverse pass and 24,925 µs for the streaming visitor. The
+streaming visitor won on a long path and on a saturated root.
+The caller provides valid descriptors and storage. The proof
+excludes provisioning, release, caller frames, asynchronous effects
+and other builds.
+
+**Qualification.** Counts include dependencies. Each suite below
+agreed in the interpreter, checked native, ASan and TSan. Lines
+measure local interpreter coverage. The large benchmark grids
+and timing loops run separately in release executables. The
+unreviewed stage S0 releases use the trusted native backend.
+
+| Package | Native goals replayed | Tests and examples | Lines |
+| --- | ---: | ---: | ---: |
+| `jointphase` | 3,708 | 126 | 200/206 |
+| `phasebench` | 4,081 | 131 | 174/302 |
+| `uniform` | 3,254 | 117 | 97/98 |
+| `uniformbench` | 3,316 | 122 | 27/104 |
+| `callbench` | 9,509 | 294 | 343/1,629 |
+| `dagfold` | 300 | 25 | 55/58 |
+| `dagbench` | 1,116 | 53 | 33/143 |
+| `dagaudit` | 355 | 27 | 6/44 |
+| `dagleaf` | 1,290 | 43 | 122/168 |
+
+**Reproduce.** Follow the isolated staging commands for
+[cycle inference](../examples/learn-iterate/wide-search/layer/phase/bench/README.md#reproduce),
+[uniform budgets](../examples/learn-stack-diagnostics/calls/remaining/tight/uniform/bench/README.md#reproduce),
+[the inventory](../examples/learn-stack-diagnostics/calls/README.md#reproduce),
+[shared trees](../examples/learn-stack-dag/bench/README.md#reproduce)
+and [compiled cleanup](../examples/learn-stack-dag/audit/README.md#reproduce).
+With the pinned Makoto 0.2 tools and `KAMOTSU_EVIDENCE_CACHE=off`,
+use `kamotsu --package "$pkg" test --native --sanitize --coverage-report "$pkg/lines.info"`
+on the staged libraries and drivers. Check the log for `result differs`.
+Reproduce the release with `kamotsu --package "$pkg" build --release --native-proofs --unreviewed`
+and use each package's listed capability policy for independent
+verification.
+
+### Measuring stack traces and ruling out hidden periods
+
+**XNU.** Independent replay of the unchanged native [inventory
+driver](../examples/learn-stack-diagnostics/calls/README.md#reproduce)
+accepted 9,509 goals. The pinned input digest matched. Running the
+driver again with a 512 KiB process stack reproduced the 1,635
+groups, 3,715 uses, 1,488 retained bytes at the limiting use
+and zero admitted groups. This process limit belongs to the
+checker alone. The [separation theorem](../examples/learn-stack-diagnostics/calls/remaining/tight/uniform/space/README.md)
+holds a nonempty certified inventory fixed with the prior peak at
+most the maximum retained charge K. For any positive n with K + 16n
+representable, a flat trace fits K, a balanced trace reaching 16n
+fails at K and the latter fits K + 16n. The theorem distinguishes
+possible completions of the same information. The actual peak and
+available bytes remain **unknown for every group**. Closing the
+first open obligations requires build correspondence, justified
+room at each entry and coverage of all downstream execution and
+asynchronous effects.
+
+`space::inspect` checks finite traces against ordered case IDs.
+It requires an attaining sample for each peak and computes the
+minimum room and largest shortfall with witnesses. The shortfall
+pairs each peak with that case's room. Three mutations removed
+the attaining check, omitted reserved bytes or chose the wrong
+extremum. Each left open goals. The [synthetic scan](../examples/learn-stack-diagnostics/calls/remaining/tight/uniform/space/bench/README.md)
+took 294.19 µs per 3,715 cases at three samples per case and
+1,671.88 µs at 65 samples per case.
+
+[Group reports](../examples/learn-stack-diagnostics/calls/remaining/tight/uniform/space/groups/README.md)
+require strictly increasing expected group IDs and nonempty,
+contiguous partitions of both cases and samples. The result for
+an arbitrary group satisfies the same per-case theorem on its
+own slice. The grouping itself needs independent justification.
+On a separate synthetic benchmark with 1,033 singleton groups and
+602 shared groups, inspecting all 1,635 reports and checking their
+values and witness indices took a median 151.37 µs. The batches
+varied from 32 to 383 ms for 1,024 passes. Mutations ignored
+trailing samples, overwrote slot zero or dropped the group order
+check. Each left an open proof obligation.
+
+**Hidden feedback.** The [stride solver](../examples/learn-iterate/wide-search/layer/stride/README.md)
+eliminates each period p at most the state cap C using exact
+runs starting at or after observation C − p. It intersects bands
+at equal relative positions with a fresh origin after any uncertain
+gap. One update can eliminate all starting rotations. The proof
+handles delays at `usize::MAX` without accumulating elapsed time.
+This pass needs O(L C) time and O(C) scratch on L readings. The
+direct fit also tries nonzero cycle entries and verifies the
+original witness and its minimality. The first open family involves
+coupled emissions across uncertain gaps where greedy choices miss
+the minimum. Four mutations advanced across an uncertain gap,
+skipped a period, started before the transient ended or omitted
+the witness check. Each reopened a proof.
+
+The [independent grid](../examples/learn-iterate/wide-search/layer/stride/bench/README.md)
+checked 10,765 cases against explicit state transitions, binary
+sensor assignments and the exact ticket search. The new solver
+decided all 320 exclusions that both prior polynomial solvers
+left open. It retained all 10,125 mixed decisions and all 320
+three-state fits after a one-tick perturbation. The grid covers
+binary and masked readings with a three-state cap. Over 36 batches
+per workload, the two split-delay exclusions ran in 8.68 and
+8.45 µs per solve versus 197.27 and 285.16 µs with the exact
+enumerator. The 24-state transient took 43.15 µs with stride,
+224.49 µs with phase and 19.78 µs with the enumerator.
+
+**Tree inference.** The [adaptive visitor](../examples/learn-stack-dag/adaptive/README.md)
+streams unary paths and falls back to the reverse pass on forks
+when more work is needed. A separate validated entry point reuses
+checked immutable inputs. Workspace cleanliness and complete
+validation matter even on early returns. Three negative controls
+changed saturation, validation and cleanup. The driver checked
+5,760 queries per API. Median checked prediction times fell from
+27,063 to 13,031 µs on a path with 262,145 nodes and from 396.97
+to 46.63 µs on a saturated root in a 4,096-node graph. Streaming
+DFS still won on the path. Direct DAG prediction won on the
+large shared input. The machine stack audit of the original DAG
+entry does not extend to the new visitor.
+
+**Qualification.** Counts include dependencies. Tests and examples
+agreed across interpreter, checked native, ASan and TSan. Coverage
+counts local executable lines reached by the interpreter. Full
+grids and timings use separately verified unreviewed stage S0
+releases. Heavy host load makes the timings illustrative.
+
+| Package | Native goals replayed | Tests and examples | Lines |
+| --- | ---: | ---: | ---: |
+| `stackspace` | 124 | 5 | 80/82 |
+| `inventoryspace` | 3,275 | 118 | 13/14 |
+| `spacebench` | 224 | 8 | 17/167 |
+| `groups` | 428 | 10 | 121/122 |
+| `groupbench` | 529 | 15 | 57/175 |
+| `jointstride` | 4,038 | 137 | 184/192 |
+| `stridebench` | 4,335 | 142 | 187/352 |
+| `adaptivefold` | 519 | 36 | 104/106 |
+| `adaptbench` | 1,400 | 64 | 34/156 |
+
+**Reproduce.** Use the staging commands for
+[trace proofs](../examples/learn-stack-diagnostics/calls/remaining/tight/uniform/space/README.md#reproduce),
+[group reports](../examples/learn-stack-diagnostics/calls/remaining/tight/uniform/space/groups/bench/README.md#reproduce),
+[feedback](../examples/learn-iterate/wide-search/layer/stride/bench/README.md#reproduce)
+and [tree inference](../examples/learn-stack-dag/adaptive/bench/README.md#reproduce).
+Run `kamotsu --package "$pkg" test --native --sanitize --coverage-report "$pkg/lines.info"`
+in the staged libraries and drivers with `KAMOTSU_EVIDENCE_CACHE=off`.
+Inspect the test logs for `result differs`. Build each release with
+`kamotsu --package "$pkg" build --release --native-proofs --unreviewed`,
+then follow its instructions for independent verification and timing.
+
 ### Interpreter checks for tree folds
 
 The interpreter now borrows projected children, checks nested input

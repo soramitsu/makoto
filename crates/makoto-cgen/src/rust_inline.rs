@@ -1,6 +1,6 @@
 //! Inlinable release definitions from the same verified Core as the C library.
 //! Unsupported definitions have no entry. Consumers retain the C exports.
-use super::{Code, bit_width, checked_add, lexicographic, public_functions, public_symbol};
+use super::{bit_width, checked_add, lexicographic, public_functions, public_symbol, Code};
 use crate::Mode;
 use makoto_core::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -23,6 +23,8 @@ mod predicate;
 mod saturating;
 #[path = "scalar_order.rs"]
 mod scalar_order;
+#[path = "scalar_select.rs"]
+mod scalar_select;
 #[path = "zero_product.rs"]
 mod zero_product;
 
@@ -200,9 +202,16 @@ fn function(
         };
         parameters.push(format!("v{}: {spelling}", p.local.0));
     }
+    let selection = scalar_select::recognize(f, body);
     // Rust callers can branch directly on the comparison. Keep the byte
     // export for callers that consume the numeric tag.
     if let Some(name) = signature.strip_prefix("pub fn ") {
+        if let Some(choice) = &selection {
+            choice.emit_flags(code, name);
+        }
+        if let Some(keys) = scalar_order::flagged(f, body) {
+            keys.emit(code, name);
+        }
         if let Some(decrement) = checked_decrement::recognize(f, body) {
             decrement.emit(code, name);
         }
@@ -285,10 +294,14 @@ fn function(
         order.emit_pair(output);
     } else if let Some(table) = bounded_ceil::recognize(f, body) {
         table.emit(output);
+    } else if let Some(d) = bounded_ceil::strict_bound(program, f, body) {
+        output.line(format!("u8::from(v0.saturating_mul({d}) < v1)"));
     } else if let Some(bound) = bounded_product::recognize(program, f, body) {
         bounded_product::emit(output, bound);
     } else if let Some(method) = saturating::recognize(f, body) {
         output.line(format!("v0.{method}(v1)"));
+    } else if let Some(choice) = selection {
+        choice.emit(output);
     } else if let Some([a, b]) = lexicographic::recognize(f, body) {
         // Rust slice order has the same semantics. Ordering has signed discriminants -1, 0 and 1.
         output.line(format!("(v{}.cmp(v{}) as i8 + 1) as u8", a.0, b.0));

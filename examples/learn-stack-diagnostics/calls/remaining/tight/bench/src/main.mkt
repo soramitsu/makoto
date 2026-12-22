@@ -1,0 +1,181 @@
+use frontier::Port;
+use frontier::Entry;
+use saturate::Label;
+use terms::Term;
+fn prepare(p: &mut [Port], keys: &mut [usize])
+    requires p.len() == keys.len() && p.len() <= 512
+    ensures p.len() == old(p).len() && keys.len() == old(keys).len()
+{
+    let mut i = 0usize;
+    while i < p.len()
+        invariant i <= p.len()
+        decreases p.len() - i
+    {
+        let high = i % 2 == 1;
+        p[i] = Port {
+            owner: if high { 1usize } else { 0usize },
+            slot: i,
+            depth: if high { 8usize } else { 5usize },
+            kind: 3,
+        };
+        keys[i] = if high && i > 0 { (i - 1) * 4 } else { i * 4 };
+        i = i + 1;
+    }
+}
+fn solve(
+    p: &[Port],
+    keys: &[usize],
+    pick: &[usize],
+    out: &[Term],
+    idx: &mut [usize],
+    fast: bool,
+) -> u64
+    requires p.len() == idx.len() && p.len() <= 512
+    ensures idx.len() == old(idx).len()
+{
+    let a = [Entry { live: 16, via: 0 }, Entry { live: 72, via: 1 }];
+    let w = [Label { rank: 0, peak: 0, hop: 0, port: 0 }; 0];
+    let ok = if fast {
+        tight::check(&p, &keys, &pick, &a, &w, &out, 0, &mut idx)
+    } else {
+        tight::reference(&p, &keys, &pick, &a, &w, &out, 0, &mut idx)
+    };
+    if !ok {
+        return 0;
+    }
+    let mut i = 0usize;
+    let mut sum = 1u64;
+    while i < idx.len()
+        invariant i <= 513
+        decreases 513 - i
+    {
+        if idx[i] != i + 1 {
+            return 0;
+        }
+        sum = sum *% 31u64 +% (idx[i] as u64);
+        i = i + 2;
+    }
+    sum
+}
+fn pair() -> bool {
+    let mut p = [Port { owner: 0, slot: 0, depth: 0, kind: 0 }; 8];
+    let mut keys = [0usize; 8];
+    let pick = [usize::MAX; 8];
+    let a = [Entry { live: 16, via: 0 }, Entry { live: 72, via: 1 }];
+    let w = [Label { rank: 0, peak: 0, hop: 0, port: 0 }; 0];
+    let mut out = [Term { head: 0, keep: 0, credit: 0 }; 8];
+    let mut idx = [usize::MAX; 8];
+    prepare(&mut p, &mut keys);
+    let k = terms::solve(&p, &keys, &pick, &a, &w, &mut out, &mut idx, true);
+    let x = solve(&p, &keys, &pick, &out, &mut idx, true);
+    let y = solve(&p, &keys, &pick, &out, &mut idx, false);
+    k == 0 && x == y && x != 0
+}
+example pair() admits true;
+fn batch(
+    p: &[Port],
+    keys: &[usize],
+    pick: &[usize],
+    out: &[Term],
+    calls: usize,
+    fast: bool,
+    digest: &mut u64,
+) -> i64
+    requires p.len() <= 512
+    uses time
+{
+    let mut idx = [0usize; 512];
+    let mut i = 0usize;
+    let mut sum = 1u64;
+    let start = os_steady_ms();
+    while i < calls
+        invariant i <= calls
+        decreases calls - i
+    {
+        let h = solve(&p, &keys, &pick, &out, &mut idx[0..p.len()], fast);
+        if h == 0 {
+            return -1;
+        }
+        sum = sum *% 37u64 +% h;
+        i = i + 1;
+    }
+    let end = os_steady_ms();
+    digest = sum;
+    if start < 0 || end <= start {
+        return -1;
+    }
+    end - start
+}
+fn times(n: usize, calls: usize) -> bool
+    requires n <= 512
+    uses io, time
+{
+    let mut p = [Port { owner: 0, slot: 0, depth: 0, kind: 0 }; 512];
+    let mut keys = [0usize; 512];
+    let pick = [usize::MAX; 512];
+    let a = [Entry { live: 16, via: 0 }, Entry { live: 72, via: 1 }];
+    let w = [Label { rank: 0, peak: 0, hop: 0, port: 0 }; 0];
+    let mut out = [Term { head: 0, keep: 0, credit: 0 }; 512];
+    let mut idx = [usize::MAX; 512];
+    prepare(&mut p[0..n], &mut keys[0..n]);
+    let known = terms::solve(
+        &p[0..n],
+        &keys[0..n],
+        &pick[0..n],
+        &a,
+        &w,
+        &mut out[0..n],
+        &mut idx[0..n],
+        true,
+    );
+    if known != 0 {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < 12
+        invariant i <= 12
+        decreases 12 - i
+    {
+        let fast = i % 2 == 1;
+        let mut a = 0u64;
+        let mut b = 0u64;
+        let x = batch(&p[0..n], &keys[0..n], &pick[0..n], &out[0..n], calls, fast, &mut a);
+        let y = batch(&p[0..n], &keys[0..n], &pick[0..n], &out[0..n], calls, !fast, &mut b);
+        if x <= 0 || y <= 0 || a != b {
+            return false;
+        }
+        print_uint(n as u64);
+        print_str(" ");
+        print_uint(calls as u64);
+        print_str(" ");
+        print_uint(i as u64);
+        print_str(" ");
+        print_int(if fast { y } else { x });
+        print_str(" ");
+        print_int(if fast { x } else { y });
+        print_str(" ");
+        print_uint(a);
+        println();
+        i = i + 1;
+    }
+    true
+}
+fn main() -> u8
+    uses io, time
+{
+    print_str("rows calls pair reference_ms indexed_ms checksum");
+    println();
+    let small = times(32, 32768);
+    if !small {
+        return 1;
+    }
+    let medium = times(128, 2048);
+    if !medium {
+        return 2;
+    }
+    let large = times(512, 256);
+    if !large {
+        return 3;
+    }
+    0
+}

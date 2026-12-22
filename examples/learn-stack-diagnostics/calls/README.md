@@ -376,8 +376,81 @@ by compatible destination into 602 requirements. It preserves another
 1,033 records individually, including the ten opaque bodies. Thus
 **1,635 provider contracts** could cover all 3,715 obligations if
 valid for every use and its caller credit. The checker establishes
-the conditional bound for every record. No new provider evidence
-was supplied, so the open count remains 3,715.
+the conditional bound for every record.
+
+The [extrema checker](remaining/tight/README.md) verifies that every
+group has a use attaining its credit and a use attaining its retained
+depth. They can be different calls. For every head and nonnegative
+peak, `review` proves the group's two inequalities equivalent to the
+charges for **all** its uses. The pinned run passed these checks on
+the same 1,635 requirements. This establishes the exact numerical
+contract required at each head in the projection.
+
+The [provider checker](remaining/contracts/README.md) separately
+checks supplied abstract programs against those contracts. The
+pinned input has no authenticated implementations for the remaining
+heads. Both admission schedules rejected an empty bank even with the
+largest nonsentinel room. This negative control makes no assumption
+about actual stack capacity. All 3,715 records remain open.
+
+The [incremental checker](remaining/contracts/partial/README.md)
+also accounts for the uncovered records when only part of the bank
+is available. Both schedules on the pinned input report
+`providers 1635 0 3715 0`. The four columns count open groups,
+admitted groups, open records and covered records. The driver
+independently counts the heads and uses in the original terms and
+rejects a mismatch. A new binding can affect multiple uses. Its
+admission still requires evidence for that provider's behavior.
+
+[Packet authentication](remaining/contracts/partial/auth/README.md)
+binds the inputs and provider programs to a separately trusted
+authority and scope. [Complete coverage](remaining/contracts/partial/auth/closed/README.md)
+requires an admitted program for each outstanding use and checks
+the expected totals. The synthetic benchmark uses the same counts
+as the pinned run. It supplies no evidence about the actual providers.
+
+## A common stack guarantee
+
+The [uniform reduction](remaining/tight/uniform/README.md) gives
+another route to the numerical proof. It takes one certified
+inventory and computes the smallest available incoming credit
+and the largest retained displacement over every open group.
+The driver checks these values a second time while counting groups.
+The `uniform` output columns give the group count, minimum credit,
+maximum retained bytes and the already paid peak.
+
+For a shared guarantee of at most N bytes of incoming need and P
+bytes of additional stack, the proof checks every use at once.
+N must fit the minimum credit. Room must accommodate both the
+already paid peak and the maximum retained bytes plus P. Include
+the separate local peak at the same origin. Each extreme is
+attained, so these tests are necessary as well as sufficient for
+charging every use the same limits. Distinct provider-specific
+bounds may be less conservative.
+
+The reduction avoids the need for separate numerical checks on
+every candidate budget. It leaves a substantive proof obligation.
+A trusted system-wide guarantee must actually bound every
+downstream execution and restore the required caller state. The
+scan proves no such property about the implementations. The
+[portable benchmark](remaining/tight/uniform/bench/README.md)
+measures query costs independently.
+
+The verified run on the pinned file returned the following two
+rows.
+
+```text
+uniform 1635 0 1488 1488
+providers 1635 0 3715 0
+```
+
+The separate local peak was also 1,488 bytes. The exact common
+numerical requirement is **zero incoming credit needed** and
+**at least 1,488 + P bytes of room** at the projection origin,
+where P is a proven bound on additional stack, including nested
+work. Zero credit does not imply zero extra peak. With a hypothetical
+64-byte peak this would require 1,552 bytes. The scan neither
+establishes that hypothesis nor admits any provider.
 
 ## Assumptions that remain
 
@@ -424,13 +497,20 @@ replayed 1,520 library goals. The [strict extension](strict/README.md)
 replayed 1,883 including the library. The [downstream checker](downstream/README.md)
 replayed 2,287 and the [closure checker](closure/README.md) replayed
 2,768. The [requirement checker](remaining/README.md) replayed 2,938.
-The [driver](bench/src/main.mkt) replayed 8,409 including dependencies.
-All six suites agreed in interpreter, checked native, ASan and TSan
+The extrema and provider libraries replayed 3,135 and 3,337 goals.
+The incremental library replayed 3,686 and the uniform library
+replayed 3,254. The [driver](bench/src/main.mkt) replayed 9,509
+including dependencies.
+All ten suites agreed in interpreter, checked native, ASan and TSan
 runs. They cover 59 library cases, 71 with strict admission, 81 with
-downstream substitution, 89 with closure, 95 with grouped evidence
-and 260 integrated cases. Interpreter coverage was 693/745 library
-lines, 147/164 strict lines, 272/302 downstream lines, 247/271
-closure lines, 108/116 requirement lines and 296/1,535 driver lines.
+downstream substitution, 89 with closure, 95 with grouped evidence,
+107 with extrema, 100 with provider checks, 104 with incremental
+checks, 117 with uniform budgets and 294 integrated cases.
+Interpreter coverage was 693/745
+library lines, 147/164 strict lines, 272/302 downstream lines,
+247/271 closure lines, 108/116 requirement lines, 102/108 extrema
+lines, 205/226 provider lines, 182/201 incremental lines, 97/98
+uniform lines and 343/1,629 driver lines.
 File-dependent tests run separately.
 Both Makoto examples above built and ran as stand-alone programs.
 
@@ -449,10 +529,14 @@ In a third copy, eight edits to the admission amount, attaining
 link, transfer list, remaining amount, return and receipt checks
 opened eight goals across those checks.
 
-A locked rebuild reproduced the release executable and Ofuda byte
-for byte. Independent verification against the published package
-accepted all 8,409 regenerated goals without cache or search. This
-was an unreviewed local S0 build with a trusted native backend.
+The earlier 9,378-goal release reproduced its executable and Ofuda
+byte for byte on a locked rebuild. The benchmark figures below
+describe that earlier run. Both versions use an unreviewed local
+stage S0 build with a trusted native backend. For the new driver,
+independent verification regenerated and replayed all 9,509 goals
+without cache or search, reproduced the executable byte for byte
+and accepted the listed capability policy. The offline run matched
+the pinned digest and both independent counts.
 
 ### Native benchmarks
 
@@ -544,14 +628,14 @@ set -e
 out="$(mktemp -d)"
 export KAMOTSU_EVIDENCE_CACHE=off ELAN_HOME="$out/no-elan" KAMOTSU_JOBS=3
 base=learn-stack-diagnostics
-for part in learn-stack-bound "$base" "$base/reentry" "$base/helpers" "$base/pinned" "$base/calls" "$base/calls/strict" "$base/calls/downstream" "$base/calls/closure" "$base/calls/remaining" "$base/calls/bench"
+for part in learn-stack-bound "$base" "$base/reentry" "$base/helpers" "$base/pinned" "$base/calls" "$base/calls/strict" "$base/calls/downstream" "$base/calls/closure" "$base/calls/remaining" "$base/calls/remaining/tight" "$base/calls/remaining/tight/uniform" "$base/calls/remaining/contracts" "$base/calls/remaining/contracts/partial" "$base/calls/bench"
 do
     mkdir -p "$out/$part"
     cp -R "examples/$part/src" "examples/$part/Kamotsu.toml" "$out/$part/"
 done
 p="$out/$base/calls"
 b="$p/bench"
-for pkg in "$p" "$p/strict" "$p/downstream" "$p/closure" "$p/remaining" "$b"
+for pkg in "$p" "$p/strict" "$p/downstream" "$p/closure" "$p/remaining" "$p/remaining/tight" "$p/remaining/tight/uniform" "$p/remaining/contracts" "$p/remaining/contracts/partial" "$b"
 do
     kamotsu --package "$pkg" fmt --check
     kamotsu --package "$pkg" proof-coverage --report "$pkg/goals.json"

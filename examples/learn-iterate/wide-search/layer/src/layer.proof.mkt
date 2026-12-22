@@ -1,0 +1,145 @@
+lemma observe(log: Seq<Sample>, path: Seq<Visit>, sensor: Seq<Band>, m: Model, i: int)
+    requires wander::explains(log, path, sensor, m) && 0 <= i && i < log.len()
+    ensures i < path.len() && path[i].state < m.states && path[i].state < sensor.len()
+    ensures log[i].value.lo <= sensor[path[i].state].lo
+        && sensor[path[i].state].lo <= log[i].value.hi
+    ensures log[i].first <= path[i].delay && path[i].delay <= log[i].last
+    ensures i == 0 ==> path[i].state == 0
+{
+    assert wander::row(log, path, sensor, m, i);
+    assert path[i].state < m.states;
+    assert path[i].state < sensor.len();
+    assert wander::ordered(sensor, path[i].state as int);
+    wander::reading(log, path, sensor, m, i, sensor[path[i].state].lo as int);
+}
+lemma positive(log: Seq<Sample>, path: Seq<Visit>, sensor: Seq<Band>, m: Model, i: int)
+    requires 0 < i && i < log.len() && i < path.len() && wander::row(log, path, sensor, m, i)
+    ensures log[i].first > 0
+{}
+lemma move_row(log: Seq<Sample>, path: Seq<Visit>, sensor: Seq<Band>, m: Model, i: int)
+    requires wander::explains(log, path, sensor, m)
+        && 0 < i
+        && i < log.len()
+        && log.len() == path.len()
+    ensures log[i].first > 0
+    ensures path[i].state
+        == wander::target(
+            m.states as int,
+            m.entry as int,
+            path[i - 1].state as int,
+            path[i].delay as int,
+        )
+{
+    assert wander::row(log, path, sensor, m, i);
+    positive(log, path, sensor, m, i);
+    observe(log, path, sensor, m, i - 1);
+    direct(log, path, sensor, m, i);
+    assert motion(path, m, i);
+}
+lemma unsigned(v: usize)
+    ensures 0 <= v
+{}
+lemma direct(log: Seq<Sample>, path: Seq<Visit>, sensor: Seq<Band>, m: Model, i: int)
+    requires wander::row(log, path, sensor, m, i) && 0 < i && i < log.len() && i < path.len()
+    requires m.entry < m.states && path[i - 1].state < m.states
+    ensures motion(path, m, i)
+{
+    let n = m.states as int;
+    let a = m.entry as int;
+    let s = path[i - 1].state as int;
+    let t = path[i].delay as int;
+    unsigned(m.entry);
+    unsigned(path[i - 1].state);
+    unsigned(path[i].delay);
+    if t < n - s {
+        assert path[i].state == s + t;
+    } else {
+        assert path[i].state == a + (t - (n - s)) % (n - a);
+    }
+}
+
+lemma normalize(log: Seq<Sample>, v: Seq<Visit>, b: Seq<Band>, m: Model, i: int)
+    requires wander::explains(log, v, b, m) && 0 < i && i < log.len()
+    ensures log[i].first <= choice(log, v, m, i)
+    ensures choice(log, v, m, i)
+        <= window::stop(
+            m.states as int,
+            m.entry as int,
+            v[i - 1].state as int,
+            log[i].first as int,
+            log[i].last as int,
+        )
+    ensures v[i].state
+        == wander::target(
+            m.states as int,
+            m.entry as int,
+            v[i - 1].state as int,
+            choice(log, v, m, i),
+        )
+{
+    observe(log, v, b, m, i - 1);
+    observe(log, v, b, m, i);
+    move_row(log, v, b, m, i);
+    unsigned(v[i - 1].state);
+    unsigned(m.entry);
+    window::complete(
+        m.states as int,
+        m.entry as int,
+        v[i - 1].state as int,
+        log[i].first as int,
+        log[i].last as int,
+        v[i].delay as int,
+    );
+}
+
+lemma kept(tab: Seq<Band>, b: Seq<Band>, n: int, s: int)
+    requires keeps(tab, b, n) && 0 <= s && s < n
+    ensures holds(tab, b, s)
+{}
+lemma keep_other(x: Seq<Band>, y: Seq<Band>, b: Seq<Band>, n: int, j: int, w: Band, s: int)
+    requires keeps(x, b, n) && x.len() == y.len() && 0 <= j && j < n
+    requires y == x.update(j, w) && holds(y, b, j) && 0 <= s && s < n
+    ensures holds(y, b, s)
+{
+    if j != s {
+        kept(x, b, n, s);
+        assert y[s] == x[s];
+    }
+}
+lemma retain(x: Seq<Band>, y: Seq<Band>, b: Seq<Band>, n: int, j: int, w: Band)
+    requires keeps(x, b, n) && x.len() == y.len() && 0 <= j && j < n
+    requires y == x.update(j, w) && holds(y, b, j)
+    ensures keeps(y, b, n)
+{
+    assert forall |s in 0..n| holds(y, b, s) by {
+        keep_other(x, y, b, n, j, w, s);
+    };
+}
+lemma open_all(tab: Seq<Band>, b: Seq<Band>, n: int)
+    requires 0 <= n && n <= tab.len() && n <= b.len() && (forall |j in 0..n| open_at(tab, j))
+    ensures keeps(tab, b, n)
+{
+    assert forall |s in 0..n| holds(tab, b, s) by {
+        assert open_at(tab, s);
+        assert i64::MIN <= b[s].lo && b[s].lo <= i64::MAX;
+    };
+}
+lemma extended(x: Seq<Band>, y: Seq<Band>, s: int, w: Band)
+    requires x.len() == y.len() && 0 <= s && s < x.len() && y == x.update(s, w)
+    requires forall |i in 0..s| open_at(x, i)
+    requires open_at(y, s)
+    ensures forall |j in 0..s + 1| open_at(y, j)
+{
+    assert forall |j in 0..s + 1| open_at(y, j) by {
+        if j < s {
+            assert open_at(x, j);
+            assert y[j] == x[j];
+        }
+    };
+}
+lemma narrow(x: Band, z: Band, w: Band, c: int)
+    requires x.lo <= c && c <= x.hi && z.lo <= c && c <= z.hi
+    requires w.lo == (if x.lo > z.lo { x.lo } else { z.lo })
+        && w.hi == (if x.hi < z.hi { x.hi } else { z.hi })
+    ensures w.lo <= c && c <= w.hi
+{}

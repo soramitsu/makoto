@@ -1,0 +1,48 @@
+lemma append(ids: Seq<usize>, c: Seq<Case>, t: Seq<usize>, n: int, r: Report, s: Report, i: int)
+    requires prefix(ids, c, t, n, r, i) && 0 <= n && n < c.len() && found(c, t, n)
+    requires covers(c[n], s)
+    requires n == 0 || (r.peak <= s.peak && s.room <= r.room && r.deficit <= s.deficit)
+    requires (s.high == n && c[n].peak == s.peak) || (n > 0 && s.high == r.high && r.peak == s.peak)
+    requires (s.low == n && available(c[n]) == s.room)
+        || (n > 0 && s.low == r.low && r.room == s.room)
+    requires (s.worst == n && shortfall(c[n]) == s.deficit)
+        || (n > 0 && s.worst == r.worst && r.deficit == s.deficit)
+    ensures prefix(ids, c, t, n + 1, s, i)
+{
+    if 0 <= i && i < n {
+        assert covers(c[i], r);
+    }
+}
+lemma bound_at(t: Seq<usize>, start: int, end: int, peak: int, j: int)
+    requires 0 <= start && start <= j && j < end && end <= t.len()
+    requires bounded(t, start, end, peak)
+    ensures t[j] <= peak
+    decreases end
+{
+    if j < end - 1 {
+        bound_at(t, start, end - 1, peak, j);
+    }
+}
+
+// Charge each recorded displacement to its own provider entry.
+// Global high and low water marks can come from unrelated cases.
+pub lemma sample(ids: Seq<usize>, c: Seq<Case>, t: Seq<usize>, r: Report, i: int, j: int)
+    requires exact(ids, c, t, r, i) && 0 <= i && i < c.len()
+    requires first(c, i) <= j && j < c[i].end
+    ensures 0 <= j && j < t.len() && t[j] <= r.peak
+    ensures c[i].id == ids[i] && r.room <= available(c[i])
+    ensures t[j] <= available(c[i]) + r.deficit
+{
+    assert valid(ids, c, t, i);
+    assert recorded(t, first(c, i), c[i]);
+    bound_at(t, first(c, i), c[i].end as int, c[i].peak as int, j);
+    assert covers(c[i], r);
+    assert c[i].peak <= available(c[i]) + shortfall(c[i]);
+}
+pub lemma attained(ids: Seq<usize>, c: Seq<Case>, t: Seq<usize>, r: Report)
+    requires exact(ids, c, t, r, 0)
+    ensures r.high < c.len() && c[r.high].at < t.len() && t[c[r.high].at] == r.peak
+    ensures r.low < c.len() && available(c[r.low]) == r.room
+    ensures r.worst < c.len() && c[r.worst].at < t.len()
+    ensures r.deficit > 0 ==> t[c[r.worst].at] == available(c[r.worst]) + r.deficit
+{}

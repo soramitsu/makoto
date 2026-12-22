@@ -1,0 +1,284 @@
+use wander::Sample;
+use wander::Visit;
+use wander::Band;
+use wander::Model;
+
+fn fixed(x: i64) -> Band {
+    Band { lo: x, hi: x }
+}
+fn blank() -> Visit {
+    Visit { state: 0, delay: 0, saved: fixed(0) }
+}
+fn start() -> Sample {
+    Sample { first: 0, last: 0, value: fixed(0) }
+}
+spec fn none() -> Model {
+    Model { status: 0, states: 0, entry: 0, tried: 0 }
+}
+
+// 0 means excluded, 1..3 a checked minimum, 4 unresolved.
+// Invalid answers fail both the comparisons and timing loops.
+fn solve(log: &[Sample], cap: usize, mode: usize) -> usize
+    requires log.len() <= 14 && cap <= 3
+{
+    let mut path = [blank(); 14];
+    let mut sensor = [fixed(0); 3];
+    let mut mem = [0usize; 42];
+    let mut work = [start(); 14];
+    let n = log.len();
+    let m = if mode == 0 {
+        split::learn(
+            &log,
+            &mut path[0..n],
+            &mut sensor[0..cap],
+            &mut mem,
+            &mut work[0..n],
+            [],
+            [],
+            none(),
+        )
+    } else if mode == 1 {
+        probe::learn(
+            &log,
+            &mut path[0..n],
+            &mut sensor[0..cap],
+            &mut mem,
+            &mut work[0..n],
+            [],
+            [],
+            none(),
+        )
+    } else {
+        layer::finish(&log, &mut path[0..n], &mut sensor[0..cap], &mut mem, 4096, [], [], none())
+    };
+    if m.status == 1 {
+        return 0;
+    }
+    if m.status == 3 {
+        return 4;
+    }
+    if m.status == 2
+        && m.states > 0
+        && m.states <= cap
+        && wander::check(&log, &path[0..n], &sensor[0..cap], m) {
+        return m.states;
+    }
+    usize::MAX
+}
+
+// Reuse the same mixed-radix domain and checked reference answers
+// as split/bench. Only its 108 open pairs need the longer search.
+fn compare(code: usize) -> [usize; 3] {
+    let mut log = [start(); 5];
+    let mut x = code % 243;
+    let mut y = code / 243;
+    let mut i = 0usize;
+    while i < 5
+        invariant i <= 5
+        decreases 5 - i
+    {
+        let z = if x % 3 == 0 {
+            fixed(0)
+        } else if x % 3 == 1 {
+            fixed(1)
+        } else {
+            Band { lo: 0, hi: 1 }
+        };
+        x = x / 3;
+        let mut lo = 0usize;
+        let mut hi = 0usize;
+        if i > 0 {
+            let kind = y % 3;
+            y = y / 3;
+            lo = if kind == 1 { 2usize } else { 1usize };
+            hi = if kind == 0 { 1usize } else { 2usize };
+        }
+        log[i] = Sample { first: lo, last: hi, value: z };
+        i = i + 1;
+    }
+    let mut out = [0usize; 3];
+    let mut c = 1usize;
+    while c <= 3
+        invariant 1 <= c && c <= 4
+        decreases 4 - c
+    {
+        let first = solve(&log, c, 0);
+        let now = solve(&log, c, 1);
+        if first == 4 {
+            let want = solve(&log, c, 2);
+            if want > 3 || (now != 4 && now != want) {
+                return [4usize; 3];
+            }
+            out[c - 1] = if now == 4 { 3usize } else if now == 0 { 2usize } else { 1usize };
+        } else if first > 3 || now != first {
+            return [4usize; 3];
+        }
+        c = c + 1;
+    }
+    out
+}
+example compare(3) admits [0usize, 0, 0];
+example compare(19682) admits [0usize, 0, 0];
+
+fn num(x: usize)
+    uses io
+{
+    print_uint(x as u64);
+    print_str(" ");
+}
+// 0 decisive initially. 1 and 2 are additional fits and rejections.
+// 3 still ambiguous. Any other code indicates a failed check.
+fn all() -> bool
+    uses io
+{
+    let mut counts = [0usize; 4];
+    let mut i = 0usize;
+    while i < 19683
+        invariant i <= 19683
+        decreases 19683 - i
+    {
+        let codes = compare(i);
+        let mut j = 0usize;
+        while j < 3
+            invariant j <= 3
+            decreases 3 - j
+        {
+            let k = codes[j];
+            if k >= 4 || counts[k] >= 59049 {
+                return false;
+            }
+            counts[k] = counts[k] + 1;
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    print_str("cases ");
+    num(counts[0]);
+    num(counts[1]);
+    num(counts[2]);
+    print_uint(counts[3] as u64);
+    println();
+    counts[0] == 58941 && counts[3] < 108
+}
+
+// A 2 marker, two bits and a second 2 force a three-cycle.
+// Row four can put 0 in either bit position. After a masked
+// middle, a suffix of 1 1 is impossible (kind 0). A suffix of
+// 0 1 fits after a late (kind 1) or early (kind 2) choice.
+fn prepare(log: &mut [Sample], kind: usize)
+    requires log.len() >= 8
+    ensures log.len() == old(log).len()
+{
+    let n = log.len();
+    let mask = Sample { first: 1, last: 1, value: Band { lo: 0, hi: 1 } };
+    log[0] = Sample { first: 0, last: 0, value: fixed(2) };
+    log[1] = mask;
+    log[2] = mask;
+    log[3] = Sample { first: 1, last: 1, value: fixed(2) };
+    log[4] = if kind == 1 {
+        Sample { first: 2, last: 4, value: fixed(0) }
+    } else {
+        Sample { first: 1, last: 2, value: fixed(0) }
+    };
+    let mut i = 5usize;
+    while i < n - 2
+        invariant i >= 5 && i <= n - 2 && n == log.len()
+        decreases n - i
+    {
+        log[i] = Sample { first: 1, last: usize::MAX, value: Band { lo: i64::MIN, hi: i64::MAX } };
+        i = i + 1;
+    }
+    log[n - 2] = Sample {
+        first: 1,
+        last: usize::MAX,
+        value: fixed(if kind == 0 { 1i64 } else { 0i64 }),
+    };
+    log[n - 1] = Sample { first: 1, last: 1, value: fixed(1) };
+}
+fn check(kind: usize) -> bool {
+    let mut log = [start(); 8];
+    prepare(&mut log, kind);
+    let want = if kind == 0 { 0usize } else { 3usize };
+    solve(&log, 3, 0) == want && solve(&log, 3, 1) == want
+}
+example check(0) admits true;
+example check(1) admits true;
+example check(2) admits true;
+
+fn elapsed(log: &[Sample], mode: usize, count: usize, expected: usize) -> i64
+    requires log.len() <= 14
+    uses time
+{
+    let begin = os_steady_ms();
+    let mut k = 0usize;
+    while k < count
+        invariant k <= count
+        decreases count - k
+    {
+        if solve(&log, 3, mode) != expected {
+            return -1;
+        }
+        k = k + 1;
+    }
+    let end = os_steady_ms();
+    if begin < 0 || end <= begin {
+        return -1;
+    }
+    end - begin
+}
+// Alternate which solver starts each pair.
+fn measure(kind: usize, left: usize, right: usize) -> bool
+    uses io, time
+{
+    let mut log = [start(); 14];
+    prepare(&mut log, kind);
+    let want = if kind == 0 { 0usize } else { 3usize };
+    if solve(&log, 3, 0) != want || solve(&log, 3, 1) != want {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < 12
+        invariant i <= 12
+        decreases 12 - i
+    {
+        let mut x = 0i64;
+        let mut y = 0i64;
+        if i % 2 == 0 {
+            x = elapsed(&log, 0, left, want);
+            y = elapsed(&log, 1, right, want);
+        } else {
+            y = elapsed(&log, 1, right, want);
+            x = elapsed(&log, 0, left, want);
+        }
+        if x <= 0 || y <= 0 {
+            return false;
+        }
+        num(kind);
+        num(i);
+        num(left);
+        num(right);
+        print_int(x);
+        print_str(" ");
+        print_int(y);
+        println();
+        i = i + 1;
+    }
+    true
+}
+fn main() -> u8
+    uses io, time
+{
+    if !all() {
+        return 1;
+    }
+    if !measure(0, 8192, 8192) {
+        return 2;
+    }
+    if !measure(1, 8192, 8192) {
+        return 3;
+    }
+    if !measure(2, 8192, 65536) {
+        return 4;
+    }
+    0
+}

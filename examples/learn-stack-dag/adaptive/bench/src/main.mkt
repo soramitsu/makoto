@@ -1,0 +1,306 @@
+use walk::Node;
+use dag::Score;
+
+const FAN: u8 = 0;
+const PATH: u8 = 1;
+const EARLY: u8 = 2;
+const DEEP: usize = 262145;
+
+fn dirty() -> Score {
+    Score { supply: 31, demand: 47 }
+}
+fn node(mode: u8, i: usize, n: usize) -> Node
+    requires i < n
+{
+    let end = usize::MAX;
+    let next = i + 1;
+    if mode == FAN {
+        // Every path ends at the same contributing leaf. The second
+        // channel never saturates. Pruning cannot collapse these paths.
+        Node {
+            supply: if next == n { 1u8 } else { 0u8 },
+            demand: if i == 0 { 1u8 } else { 0u8 },
+            left: next,
+            right: next,
+        }
+    } else if mode == EARLY && i == 0 {
+        Node { supply: 255, demand: 255, left: next, right: end }
+    } else if next == n {
+        Node { supply: 5, demand: 7, left: end, right: end }
+    } else {
+        Node { supply: 0, demand: 0, left: next, right: end }
+    }
+}
+
+// Enumerate all 4² × 3² × 2² × 1² legal edge choices on four
+// positions, with two payload assignments and all four roots.
+fn compare(code: usize, high: bool) -> bool {
+    let mut x = [Node { supply: 0, demand: 0, left: 4, right: 4 }; 4];
+    let mut y = [dirty(); 4];
+    let mut q = code;
+    let mut i = 0usize;
+    while i < 4
+        invariant i <= 4
+        decreases 4 - i
+    {
+        let count = 4 - i;
+        let a = q % count;
+        q = q / count;
+        let b = q % count;
+        q = q / count;
+        let value = if high { 140u8 } else { 2u8 };
+        x[i] = Node {
+            supply: if i == 3 { value } else { 3u8 },
+            demand: if i == 1 { value } else { 7u8 },
+            left: i + 1 + a,
+            right: i + 1 + b,
+        };
+        i = i + 1;
+    }
+    let ok = adaptive::prepare(&x, &mut y);
+    if !ok {
+        return false;
+    }
+    let mut j = 0usize;
+    while j < 5
+        invariant j <= 5 && dag::ordered(x, 0)
+        invariant forall |h in 0..y.len()| y[h].supply == 0 && y[h].demand == 0
+        decreases 5 - j
+    {
+        let gold = walk::full(&x, j, 4);
+        let warm = adaptive::ready(&x, j, &mut y);
+        if !warm.valid || warm.supply != gold[0] || warm.demand != gold[1] {
+            return false;
+        }
+        // A dirty scratch buffer tests cleanup after each checked call.
+        y[1] = dirty();
+        let checked = adaptive::predict(&x, j, &mut y);
+        if !checked.valid || checked.supply != gold[0] || checked.demand != gold[1] {
+            return false;
+        }
+        let mut k = 0usize;
+        while k < 4
+            invariant k <= 4
+            decreases 4 - k
+        {
+            if y[k].supply != 0 || y[k].demand != 0 {
+                return false;
+            }
+            k = k + 1;
+        }
+        j = j + 1;
+    }
+    true
+}
+example compare(0, true) admits true;
+example compare(213, false) admits true;
+example compare(575, true) admits true;
+
+fn batch(
+    x: &[Node],
+    y: &mut [Score],
+    r: &mut [usize],
+    s: &mut [usize],
+    kind: usize,
+    count: usize,
+    a: u8,
+    b: u8,
+) -> i64
+    uses time
+    requires r.len() == x.len() && s.len() == x.len() && y.len() == x.len()
+    requires forall |j in 0..x.len()| r[j] == 0 && s[j] == 0
+    requires dag::ordered(x, 0)
+    requires forall |j in 0..y.len()| y[j].supply == 0 && y[j].demand == 0
+    ensures forall |j in 0..y.len()| y[j].supply == 0 && y[j].demand == 0
+    ensures r.len() == x.len() && s.len() == x.len() && y.len() == x.len()
+    ensures forall |j in 0..x.len()| r[j] == 0 && s[j] == 0
+{
+    let mut i = 0usize;
+    let start = os_steady_ms();
+    while i < count
+        invariant i <= count && r.len() == x.len() && s.len() == x.len() && y.len() == x.len()
+        invariant forall |j in 0..x.len()| r[j] == 0 && s[j] == 0
+        invariant forall |j in 0..y.len()| y[j].supply == 0 && y[j].demand == 0
+        decreases count - i
+    {
+        if kind == 3 {
+            let v = adaptive::ready(&x, 0, &mut y);
+            if !v.valid || v.supply != a || v.demand != b {
+                return -1;
+            }
+        } else if kind == 2 {
+            let v = adaptive::predict(&x, 0, &mut y);
+            if !v.valid || v.supply != a || v.demand != b {
+                return -1;
+            }
+        } else if kind == 1 {
+            let v = dag::predict(&x, 0, &mut y);
+            if !v.valid || v.supply != a || v.demand != b {
+                return -1;
+            }
+        } else {
+            let v = dfs::stream(&x, 0, x.len(), &mut r, &mut s);
+            if v[0] != a || v[1] != b {
+                return -1;
+            }
+        }
+        i = i + 1;
+    }
+    let end = os_steady_ms();
+    if start < 0 || end <= start {
+        return -1;
+    }
+    end - start
+}
+
+fn measure(
+    mode: u8,
+    x: &[Node],
+    y: &mut [Score],
+    r: &mut [usize],
+    s: &mut [usize],
+    reps: [usize; 4],
+    a: u8,
+    b: u8,
+) -> bool
+    uses io, time
+{
+    if r.len() != x.len() || s.len() != x.len() || y.len() != x.len() {
+        return false;
+    }
+    let mut k = 0usize;
+    while k < x.len()
+        invariant k <= x.len() && r.len() == x.len() && s.len() == x.len()
+        invariant forall |j in 0..k| r[j] == 0 && s[j] == 0
+        decreases x.len() - k
+    {
+        r[k] = 0;
+        s[k] = 0;
+        k = k + 1;
+    }
+
+    let ok = adaptive::prepare(&x, &mut y);
+    if !ok {
+        return false;
+    }
+    let mut trial = 0usize;
+    while trial < 4
+        invariant trial <= 4 && r.len() == x.len() && s.len() == x.len() && y.len() == x.len()
+        invariant forall |j in 0..x.len()| r[j] == 0 && s[j] == 0
+        invariant forall |j in 0..y.len()| y[j].supply == 0 && y[j].demand == 0
+        decreases 4 - trial
+    {
+        let mut ms = [0i64; 4];
+        let mut i = 0usize;
+        while i < 4
+            invariant i <= 4 && r.len() == x.len() && s.len() == x.len() && y.len() == x.len()
+            invariant forall |j in 0..x.len()| r[j] == 0 && s[j] == 0
+            invariant forall |j in 0..y.len()| y[j].supply == 0 && y[j].demand == 0
+            decreases 4 - i
+        {
+            let kind = (i + trial) % 4;
+            if reps[kind] != 0 {
+                let elapsed = batch(&x, &mut y, &mut r, &mut s, kind, reps[kind], a, b);
+                if elapsed <= 0 {
+                    return false;
+                }
+                ms[kind] = elapsed;
+            }
+            i = i + 1;
+        }
+        print_uint(mode as u64);
+        print_str(" ");
+        print_uint(x.len() as u64);
+        print_str(" ");
+        print_uint(trial as u64);
+        print_str(" ");
+        print_int(ms[0]);
+        print_str(" ");
+        print_int(ms[1]);
+        print_str(" ");
+        print_int(ms[2]);
+        print_str(" ");
+        print_int(ms[3]);
+        println();
+        trial = trial + 1;
+    }
+    let mut i = 0usize;
+    while i < y.len()
+        invariant i <= y.len() && y.len() == x.len() && r.len() == x.len() && s.len() == x.len()
+        decreases y.len() - i
+    {
+        if y[i].supply != 0 || y[i].demand != 0 || r[i] != 0 || s[i] != 0 {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+fn sample(mode: u8, n: usize, reps: [usize; 4], a: u8, b: u8) -> bool
+    uses alloc, io, time
+{
+    let mut x: Vec<Node> = vec_new();
+    let mut y: Vec<Score> = vec_new();
+    let mut r: Vec<usize> = vec_new();
+    let mut s: Vec<usize> = vec_new();
+    let ax = vec_try_reserve(&mut x, n);
+    let ay = vec_try_reserve(&mut y, n);
+    let ar = vec_try_reserve(&mut r, n);
+    let aslot = vec_try_reserve(&mut s, n);
+    if !ax || !ay || !ar || !aslot {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < n
+        invariant i <= n
+        invariant capacity(x) >= n && capacity(y) >= n && capacity(r) >= n && capacity(s) >= n
+        decreases n - i
+    {
+        if x.len() >= n || y.len() >= n || r.len() >= n || s.len() >= n {
+            return false;
+        }
+        let v = node(mode, i, n);
+        vec_push(&mut x, v);
+        vec_push(&mut y, dirty());
+        vec_push(&mut r, 0usize);
+        vec_push(&mut s, 0usize);
+        i = i + 1;
+    }
+    if x.len() != n || y.len() != n || r.len() != n || s.len() != n {
+        return false;
+    }
+    measure(mode, &x[0..n], &mut y[0..n], &mut r[0..n], &mut s[0..n], reps, a, b)
+}
+
+fn main() -> u8
+    uses alloc, io, time
+{
+    let mut i = 0usize;
+    while i < 576
+        invariant i <= 576
+        decreases 576 - i
+    {
+        if !compare(i, false) || !compare(i, true) {
+            return 1;
+        }
+        i = i + 1;
+    }
+    print_str("verified 1152 5760");
+    println();
+    print_str("shape nodes trial stream_ms dag_ms checked_ms ready_ms");
+    println();
+    if !sample(PATH, DEEP, [32usize, 16, 32, 32], 5, 7) {
+        return 2;
+    }
+    if !sample(EARLY, 4096, [8388608usize, 2048, 8192, 8388608], 255, 255) {
+        return 3;
+    }
+    if !sample(FAN, 18, [20usize, 262144, 262144, 262144], 255, 1) {
+        return 4;
+    }
+    // The baseline would make more visits than a native word can count.
+    if !sample(FAN, DEEP, [0usize, 16, 16, 16], 255, 1) {
+        return 5;
+    }
+    0
+}

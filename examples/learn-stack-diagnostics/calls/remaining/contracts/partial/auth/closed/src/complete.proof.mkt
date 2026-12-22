@@ -1,0 +1,118 @@
+// Every unpaid alias has an admitted representative. In particular
+// a report that merely counted an empty bank cannot establish this.
+lemma admitted(t: Seq<Term>, work: Seq<usize>, r: Report, i: int, h: int)
+    requires provision::accounted(t, work, r) && r.open == 0
+    requires 0 <= i && i < t.len() && t[i].head == h
+    requires 0 <= h && h < work.len()
+    ensures work[h] != usize::MAX
+{
+    if work[h] == usize::MAX {
+        provision::open_use(t, work, h, i);
+        provision::positive(t, work, t.len(), i, false);
+    }
+}
+lemma position(
+    p: Seq<Port>,
+    keys: Seq<usize>,
+    pick: Seq<usize>,
+    a: Seq<Entry>,
+    w: Seq<Label>,
+    t: Seq<Term>,
+    known: int,
+    i: int,
+)
+    requires p.len() == keys.len() && p.len() == pick.len() && p.len() == t.len()
+    requires 0 <= i && i < p.len() && pick[i] == usize::MAX
+    requires terms::covered(p, keys, pick, a, w, t, known, i)
+    ensures p[i].owner < a.len()
+    ensures 0 <= t[i].head && t[i].head <= i
+{
+    assert !(pick[i] < usize::MAX);
+}
+lemma get_caller(p: Seq<Port>, keys: Seq<usize>, t: Seq<Term>, i: int)
+    requires p.len() == keys.len() && p.len() == t.len() && 0 <= i && i < p.len()
+    requires forall |j in 0..p.len()|
+        provision::caller(p[j], keys[j] as int, keys, t[j].head as int, j)
+    ensures provision::caller(p[i], keys[i] as int, keys, t[i].head as int, i)
+{}
+lemma get_witness(
+    p: Seq<Port>,
+    keys: Seq<usize>,
+    t: Seq<Term>,
+    room: int,
+    bank: Seq<Receipt>,
+    c: Seq<Step>,
+    d: Seq<usize>,
+    work: Seq<usize>,
+    h: int,
+)
+    requires p.len() == keys.len() && p.len() == t.len() && p.len() == work.len()
+    requires 0 <= h && h < p.len()
+    requires forall |j in 0..p.len()|
+        provision::witness(p[j], keys[j] as int, t[j], j, work[j] as int, room, bank, c, d)
+    ensures provision::witness(p[h], keys[h] as int, t[h], h, work[h] as int, room, bank, c, d)
+{}
+lemma protect(
+    p: Seq<Port>,
+    keys: Seq<usize>,
+    pick: Seq<usize>,
+    a: Seq<Entry>,
+    w: Seq<Label>,
+    t: Seq<Term>,
+    known: int,
+    room: int,
+    bank: Seq<Receipt>,
+    c: Seq<Step>,
+    d: Seq<usize>,
+    work: Seq<usize>,
+    r: Report,
+    i: int,
+)
+    requires p.len() == keys.len() && p.len() == pick.len() && p.len() == t.len()
+    requires work.len() == p.len() && 0 <= i && i < p.len() && pick[i] == usize::MAX
+    requires terms::covered(p, keys, pick, a, w, t, known, i)
+    requires provision::caller(p[i], keys[i] as int, keys, t[i].head as int, i)
+    requires forall |j in 0..p.len()|
+        provision::witness(p[j], keys[j] as int, t[j], j, work[j] as int, room, bank, c, d)
+    requires provision::accounted(t, work, r) && r.open == 0
+    requires p.len() <= usize::MAX
+    ensures protected(p[i], keys[i] as int, t[i].head as int, a, room, bank, c, d, work)
+{
+    let h = t[i].head as int;
+    position(p, keys, pick, a, w, t, known, i);
+    admitted(t, work, r, i, h);
+    get_witness(p, keys, t, room, bank, c, d, work, h);
+    provision::protect(p, keys, pick, a, w, t, known, i, h, work[h] as int, room, bank, c, d);
+}
+// Instantiate the certificate at any instruction reached on any
+// finite prefix, including arbitrarily many visits to the same edge.
+pub lemma execute(
+    x: Port,
+    live: int,
+    room: int,
+    c: Seq<Step>,
+    d: Seq<usize>,
+    g: Receipt,
+    h: Seq<usize>,
+    sp: Seq<int>,
+    n: int,
+    incoming: int,
+)
+    requires provider::sealed(c, d, g) && provider::applies(x, g, live, room)
+    requires 0 <= incoming && incoming <= live
+    requires 1 <= n && n <= h.len() && h[0] == 0 && n <= sp.len() && sp[0] == 0
+    requires forall |i in 1..n|
+        h[i - 1] < g.len && span::edge(c[g.first as int + h[i - 1]], h[i - 1] as int, h[i] as int)
+    requires forall |i in 1..n|
+        h[i - 1] < g.len && sp[i] == sp[i - 1] + span::delta(c[g.first as int + h[i - 1]])
+    ensures h[n - 1] < g.len && sp[n - 1] == d[g.first as int + h[n - 1]]
+    ensures 0 <= sp[n - 1] && incoming + x.depth + sp[n - 1] <= room
+    ensures h[n - 1] < g.len
+        && 0 <= sp[n - 1] + span::delta(c[g.first as int + h[n - 1]])
+        && incoming + x.depth + sp[n - 1] + span::delta(c[g.first as int + h[n - 1]]) <= room
+    ensures h[n - 1] < g.len && c[g.first as int + h[n - 1]].kind == 6
+        ==> sp[n - 1] == 0 && frontier::may_return(x)
+{
+    provider::prefix(c, d, g, h, sp, n);
+    provider::compose(x, g, live, room, incoming, c[g.first as int + h[n - 1]], sp[n - 1]);
+}

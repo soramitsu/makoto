@@ -1,0 +1,184 @@
+use frontier::Port;
+use frontier::Entry;
+use saturate::Label;
+use terms::Term;
+use provider::Receipt;
+use span::Step;
+
+fn aligned(work: &[usize], heads: usize, first: usize, bad: bool) -> bool {
+    if heads > work.len() {
+        return false;
+    }
+    let mut h = 0usize;
+    while h < heads
+        invariant h <= heads
+        decreases heads - h
+    {
+        let expected = if h < first || (bad && h % 2 == 1) { usize::MAX } else { h - first };
+        if work[h] != expected {
+            return false;
+        }
+        h = h + 1;
+    }
+    true
+}
+// Two uses per head. The bank covers all heads, the later half or
+// none. On alternating rounds the odd programs exceed their credit.
+fn run(mode: usize, fast: bool, rounds: usize, swap: bool, tiny: bool) -> bool {
+    let n = if tiny { 8usize } else { 1024usize };
+    let heads = if tiny { 4usize } else { 512usize };
+    let half = if tiny { 2usize } else { 256usize };
+    let first = if mode == 0 { heads } else if mode == 1 { half } else { 0usize };
+    if heads > 512 || heads == 0 || n > 1024 || first > heads {
+        return false;
+    }
+    let u = usize::MAX;
+    let mut p = [Port { owner: 0, slot: 0, kind: 3, depth: 16 }; 1024];
+    let mut keys = [0usize; 1024];
+    let pick = [u; 1024];
+    let a = [Entry { live: 32, via: u }];
+    let w: [Label; 0] = [];
+    let mut t = [Term { head: 0, keep: 48, credit: 8 }; 1024];
+    let mut work = [7usize; 1024];
+    let mut bank = [Receipt {
+        head: 0,
+        key: 0,
+        owner: 0,
+        slot: 0,
+        kind: 3,
+        depth: 16,
+        need: 8,
+        peak: 0,
+        first: 0,
+        len: 1,
+    }; 512];
+    let mut i = 0usize;
+    while i < n
+        invariant i <= n
+        decreases n - i
+    {
+        let h = i % heads;
+        p[i] = Port { owner: 0, slot: i, kind: 3, depth: 16 };
+        keys[i] = h;
+        t[i] = Term { head: h, keep: 48, credit: 8 };
+        if i < heads {
+            bank[i] = Receipt {
+                head: i,
+                key: i,
+                owner: 0,
+                slot: i,
+                kind: 3,
+                depth: 16,
+                need: 8,
+                peak: 0,
+                first: i % 2,
+                len: 1,
+            };
+        }
+        i = i + 1;
+    }
+    let mut c = [Step { kind: 6, arg: 0, bytes: 8 }; 2];
+    let d = [0usize; 2];
+    i = 0;
+    while i < rounds
+        invariant i <= rounds
+        decreases rounds - i
+    {
+        let bad = (i % 2 == 0) == swap;
+        c[1] = Step { kind: 6, arg: 0, bytes: if bad { 9usize } else { 8usize } };
+        let r = provision::assess(
+            &p[0..n],
+            &keys[0..n],
+            &pick[0..n],
+            &a,
+            &w,
+            &t[0..n],
+            0,
+            48,
+            &bank[first..heads],
+            &c,
+            &d,
+            &mut work[0..n],
+            fast,
+        );
+        let available = heads - first;
+        let good = if bad { available / 2 } else { available };
+        if good > heads || good + good > n {
+            return false;
+        }
+        if !r.ok
+            || r.open != n - good - good
+            || r.covered != good + good
+            || r.groups != heads - good
+            || r.admitted != good {
+            return false;
+        }
+        if !aligned(&work, heads, first, bad) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+example run(0, true, 2, true, true) admits true;
+example run(1, true, 2, false, true) admits true;
+example run(1, false, 2, true, true) admits true;
+example run(2, false, 2, false, true) admits true;
+
+fn batch(mode: usize, fast: bool, rounds: usize, swap: bool) -> i64
+    uses time
+{
+    let start = os_steady_ms();
+    if !run(mode, fast, rounds, swap, false) {
+        return -1;
+    }
+    let end = os_steady_ms();
+    if start < 0 || start > end {
+        return -1;
+    }
+    end - start
+}
+
+fn pairs(mode: usize, slow: usize, quick: usize) -> bool
+    uses io, time
+{
+    let mut i = 0usize;
+    while i < 6
+        invariant i <= 6
+        decreases 6 - i
+    {
+        let first = i % 2 == 0;
+        let swap = i % 4 < 2;
+        let a = batch(mode, first, if first { quick } else { slow }, swap);
+        let b = batch(mode, !first, if first { slow } else { quick }, swap);
+        if a < 0 || b < 0 {
+            return false;
+        }
+        print_uint(mode as u64);
+        print_str(" ");
+        print_uint(i as u64);
+        print_str(" ");
+        print_uint(slow as u64);
+        print_str(" ");
+        print_uint(quick as u64);
+        print_str(" ");
+        print_int(if first { b } else { a });
+        print_str(" ");
+        print_int(if first { a } else { b });
+        println();
+        i = i + 1;
+    }
+    true
+}
+
+fn main() -> u8
+    uses io, time
+{
+    if !run(2, true, 2, true, false) || !run(2, false, 2, true, false) {
+        return 1;
+    }
+    if !pairs(0, 2048, 2048) || !pairs(1, 512, 1024) || !pairs(2, 256, 512) {
+        return 2;
+    }
+    0
+}

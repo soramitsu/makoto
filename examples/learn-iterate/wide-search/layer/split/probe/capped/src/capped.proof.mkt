@@ -1,0 +1,230 @@
+lemma same(v: Seq<Visit>, i: int, t: usize, j: int)
+    requires 0 <= i && i < v.len() && 0 <= j && j < v.len()
+    ensures v.update(i, Visit { state: v[i].state, delay: t, saved: v[i].saved }).len() == v.len()
+    ensures v.update(i, Visit { state: v[i].state, delay: t, saved: v[i].saved })[j].state
+        == v[j].state
+    ensures j == i
+        ==> v.update(i, Visit { state: v[i].state, delay: t, saved: v[i].saved })[j].delay == t
+    ensures j != i
+        ==> v.update(i, Visit { state: v[i].state, delay: t, saved: v[i].saved })[j].delay
+            == v[j].delay
+{
+    let x = Visit { state: v[i].state, delay: t, saved: v[i].saved };
+    if j == i {
+        assert v.update(i, x)[j] == x;
+    } else {
+        assert v.update(i, x)[j] == v[j];
+    }
+}
+lemma connect(log: Seq<Sample>, v: Seq<Visit>, b: Seq<Band>, m: Model, i: int)
+    requires 0 <= i && i < log.len() && i < v.len() && v[i].state < m.states && v[i].state < b.len()
+    requires wander::inside(log[i].value, b[v[i].state])
+    requires log[i].first <= v[i].delay && v[i].delay <= log[i].last
+    requires i == 0 ==> v[i].state == 0 && log[i].first == 0 && log[i].last == 0
+    requires i > 0
+        ==> log[i].first > 0
+            && v[i].state
+                == wander::target(
+                    m.states as int,
+                    m.entry as int,
+                    v[i - 1].state as int,
+                    v[i].delay as int,
+                )
+    ensures wander::row(log, v, b, m, i)
+{}
+lemma contained(log: Seq<Sample>, v: Seq<Visit>, b: Seq<Band>, m: Model, i: int)
+    requires 0 <= i && i < log.len() && i < v.len() && wander::row(log, v, b, m, i)
+    ensures v[i].state < m.states && v[i].state < b.len()
+    ensures wander::inside(log[i].value, b[v[i].state])
+{}
+lemma unpack(log: Seq<Sample>, v: Seq<Visit>, b: Seq<Band>, m: Model, i: int)
+    requires 0 <= i && i < log.len() && i < v.len() && wander::row(log, v, b, m, i)
+    requires m.entry < m.states
+    requires i > 0 ==> v[i - 1].state < m.states
+    ensures v[i].state < m.states && v[i].state < b.len()
+    ensures log[i].first <= v[i].delay && v[i].delay <= log[i].last
+    ensures i == 0 ==> v[i].state == 0 && log[i].first == 0 && log[i].last == 0
+    ensures i > 0
+        ==> log[i].first > 0
+            && v[i].state
+                == wander::target(
+                    m.states as int,
+                    m.entry as int,
+                    v[i - 1].state as int,
+                    v[i].delay as int,
+                )
+{
+    if i > 0 {
+        let n = m.states as int;
+        let s = v[i - 1].state as int;
+        let a = m.entry as int;
+        let d = v[i].delay as int;
+        unsigned(m.entry);
+        unsigned(v[i - 1].state);
+        unsigned(v[i].delay);
+        assert log[i].first > 0;
+        if d < n - s {
+            assert v[i].state == s + d;
+        } else {
+            assert v[i].state == a + (d - (n - s)) % (n - a);
+        }
+    }
+}
+lemma unsigned(s: usize)
+    ensures 0 <= s
+{}
+
+pub lemma range(log: Seq<Sample>, v: Seq<Visit>, b: Seq<Band>, m: Model, i: int)
+    requires wander::explains(log, v, b, m) && 0 < i && i < log.len()
+    ensures log[i].first <= key(log, v, m, i) && key(log, v, m, i) <= log[i].last
+    ensures key(log, v, m, i) - log[i].first < m.states
+    ensures v[i].state
+        == wander::target(m.states as int, m.entry as int, v[i - 1].state as int, key(log, v, m, i))
+{
+    assert wander::row(log, v, b, m, i);
+    assert wander::row(log, v, b, m, i - 1);
+    assert v[i - 1].state < m.states;
+    unsigned(v[i - 1].state);
+    unsigned(m.entry);
+    unpack(log, v, b, m, i);
+    window::truncate(
+        m.states as int,
+        m.entry as int,
+        v[i - 1].state as int,
+        log[i].first as int,
+        v[i].delay as int,
+    );
+}
+
+lemma previous(log: Seq<Sample>, v: Seq<Visit>, b: Seq<Band>, m: Model, j: int)
+    requires wander::explains(log, v, b, m) && 0 < j && j < log.len()
+    ensures v[j - 1].state < m.states
+{
+    assert wander::row(log, v, b, m, j - 1);
+}
+// Only the selected arrival time changes. The row following it
+// still starts from the original state.
+lemma row(
+    log: Seq<Sample>,
+    clamped: Seq<Sample>,
+    v: Seq<Visit>,
+    u: Seq<Visit>,
+    b: Seq<Band>,
+    m: Model,
+    i: int,
+    t: int,
+    j: int,
+)
+    requires assigned(log, v, b, m, i, t) && t > 0
+    requires 0 <= j && j < log.len() && clamped.len() == log.len() && u.len() == log.len()
+    requires clamped[j].value.lo == log[j].value.lo && clamped[j].value.hi == log[j].value.hi
+    requires j == i ==> clamped[j].first == t && clamped[j].last == t && u[j].delay == t
+    requires j != i
+        ==> clamped[j].first == log[j].first
+            && clamped[j].last == log[j].last
+            && u[j].delay == v[j].delay
+    requires u[j].state == v[j].state
+    requires j > 0 ==> u[j - 1].state == v[j - 1].state
+    ensures wander::row(clamped, u, b, m, j)
+{
+    assert wander::row(log, v, b, m, j);
+    if j > 0 {
+        previous(log, v, b, m, j);
+    }
+    unpack(log, v, b, m, j);
+    contained(log, v, b, m, j);
+    assert wander::inside(clamped[j].value, b[u[j].state]);
+    if j == i {
+        range(log, v, b, m, i);
+    }
+    connect(clamped, u, b, m, j);
+}
+// Extend the interval of covered rival delays by one. Zero indicates
+// all completed subproblems have been excluded at this cap.
+lemma extend(
+    log: Seq<Sample>,
+    v: Seq<Visit>,
+    b: Seq<Band>,
+    m: Model,
+    i: int,
+    t: int,
+    cap: int,
+    k: int,
+    x: Model,
+    best: int,
+)
+    requires covers(log, v, b, m, i, t, cap, k) && 0 <= k && k <= cap
+    requires x.status == 1 || (x.status == 2 && 0 < x.states && x.states <= cap)
+    requires assigned(log, v, b, m, i, t) && m.states <= cap
+        ==> x.status == 2 && x.states <= m.states
+    requires best == (if x.status == 2 && (k == 0 || x.states < k) { x.states as int } else { k })
+    ensures covers(log, v, b, m, i, t + 1, cap, best)
+{
+    if wander::explains(log, v, b, m) && 0 < i && i < log.len() && m.states <= cap {
+        if key(log, v, m, i) == t {
+            assert assigned(log, v, b, m, i, t);
+        }
+    }
+}
+pub lemma pin(log: Seq<Sample>, copy: Seq<Sample>, i: int, z: Sample)
+    requires 0 < i && i < log.len() && mirrors(log, copy, i)
+    ensures mirrors(log, copy.update(i, z), i)
+    ensures copy.update(i, z)[i] == z
+{
+    assert forall |j in 0..log.len()| j == i || copy.update(i, z)[j] == log[j] by {
+        if i != j {
+            assert copy[j] == log[j];
+            assert copy.update(i, z)[j] == copy[j];
+        }
+    };
+}
+
+pub lemma lift(
+    log: Seq<Sample>,
+    copy: Seq<Sample>,
+    v: Seq<Visit>,
+    b: Seq<Band>,
+    m: Model,
+    i: int,
+    t: usize,
+)
+    requires assigned(log, v, b, m, i, t as int) && t > 0
+    requires mirrors(log, copy, i) && 0 < i && i < log.len()
+    requires copy[i].first == t && copy[i].last == t
+    requires copy[i].value.lo == log[i].value.lo && copy[i].value.hi == log[i].value.hi
+    ensures wander::explains(
+        copy,
+        v.update(i, Visit { state: v[i].state, delay: t, saved: v[i].saved }),
+        b,
+        m,
+    )
+{
+    same(v, i, t, i);
+    assert forall |j in 0..log.len()|
+        wander::row(
+            copy,
+            v.update(i, Visit { state: v[i].state, delay: t, saved: v[i].saved }),
+            b,
+            m,
+            j,
+        ) by {
+        same(v, i, t, j);
+        if j > 0 {
+            same(v, i, t, j - 1);
+        }
+        if j != i {
+            assert copy[j] == log[j];
+        }
+        row(
+            log,
+            copy,
+            v,
+            v.update(i, Visit { state: v[i].state, delay: t, saved: v[i].saved }),
+            b,
+            m,
+            i,
+            t as int,
+            j,
+        );
+    };
+}

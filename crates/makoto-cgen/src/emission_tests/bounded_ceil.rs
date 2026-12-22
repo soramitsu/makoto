@@ -18,6 +18,80 @@ fn emit(source: &str) -> (String, String) {
     bundle(Mode::Release).rust_inline.pop_first().unwrap()
 }
 
+const STRICT: &str = r#"
+fn chunks(n: u64) -> u64 {
+    let whole = n / 8;
+    if n % 8 == 0 { whole } else { whole + 1 }
+}
+fn before(x: u64, y: u64) -> u8 {
+    if x < y { 1 } else { 0 }
+}
+pub fn accept(a: u64, b: u64) -> u8 {
+    before(a, chunks(b))
+}
+"#;
+
+#[test]
+fn strict_ceiling_bound_preserves_products_and_overflow() {
+    let mut checks = String::new();
+    for (ty, divisor) in [
+        ("u8", 2),
+        ("u8", 8),
+        ("u8", 128),
+        ("u16", 4),
+        ("u32", 16),
+        ("u64", 8),
+    ] {
+        let source = STRICT
+            .replace("u64", ty)
+            .replace(" 8", &format!(" {divisor}"));
+        let (name, code) = emit(&source);
+        assert!(
+            code.contains(&format!("v0.saturating_mul({divisor}) < v1")),
+            "{code}"
+        );
+        assert!(!code.contains("fn helper"));
+        checks.push_str(&format!(r#"{{
+            {code}
+            let edge = {ty}::MAX / {divisor};
+            let inputs = || (0..=255{ty}).chain([edge - 1, edge, edge + 1, {ty}::MAX - 1, {ty}::MAX]);
+            for a in inputs() {{
+                for b in inputs() {{
+                    assert_eq!({name}(a,b), u8::from((a as u128) * {divisor} < b as u128));
+                }}
+            }}
+        }}"#));
+    }
+    run("strict-ceil", &format!("fn main() {{ {checks} }}"));
+}
+
+#[test]
+fn strict_ceiling_bound_requires_both_exact_helpers() {
+    for (old, new) in [
+        ("u64", "i64"),
+        (" 8", " 7"),
+        ("/ 8", "/ 4"),
+        ("% 8", "% 4"),
+        ("== 0", "!= 0"),
+        ("{ whole }", "{ n }"),
+        ("whole + 1", "whole + 2"),
+        ("x < y", "x <= y"),
+        ("x < y", "y < x"),
+        ("{ 1 }", "{ 2 }"),
+        ("before(a,", "before(b,"),
+        ("chunks(b)", "chunks(a)"),
+        ("before(a, chunks(b))", "before(chunks(b), a)"),
+        (
+            "chunks(n: u64) -> u64",
+            "chunks(n: u64) -> u64 requires n > 0",
+        ),
+    ] {
+        let source = STRICT.replace(old, new);
+        assert_ne!(source, STRICT);
+        assert!(!emit(&source).1.contains("saturating_mul"), "{source}");
+    }
+}
+
 #[test]
 fn table_preserves_zero_inputs_bound_and_ceiling() {
     let (name, def) = emit(CEIL);

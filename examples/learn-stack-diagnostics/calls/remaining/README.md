@@ -20,6 +20,12 @@ contract valid for every use of a destination. A record without a
 usable key cannot share evidence through this rule. The grouping makes
 no claim about which branches are feasible or which callbacks execute.
 
+The [extrema proof](tight/README.md) makes the two numerical limits
+exact by checking witnesses in the input. The [provider proof](contracts/README.md)
+checks a proposed implementation in the portable instruction model.
+The integrated driver applies both to this inventory and treats
+missing evidence as a failed admission.
+
 ## Meaning of a requirement
 
 Start from the checked original inventory, immutable keys and the

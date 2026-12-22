@@ -1,0 +1,285 @@
+fn matches(
+    p: &[Port],
+    pick: &[usize],
+    a: &[Entry],
+    out: &[Term],
+    h: usize,
+    i: usize,
+    low: bool,
+) -> bool
+    requires p.len() == pick.len() && p.len() == out.len() && h < out.len()
+    ensures result ==> realized(p, pick, a, out, h as int, i as int, low)
+{
+    if i >= p.len() || pick[i] != usize::MAX || out[i].head != h || p[i].owner >= a.len() {
+        return false;
+    }
+    let d = p[i].depth;
+    if low {
+        return d == out[h].credit;
+    }
+    let live = a[p[i].owner].live;
+    live <= out[h].keep && d == out[h].keep - live
+}
+// Heads always precede their other uses. Initializing each slot
+// just before visiting its own row discards stale caller data.
+fn fill(
+    p: &[Port],
+    pick: &[usize],
+    a: &[Entry],
+    out: &[Term],
+    idx: &mut [usize],
+    low: bool,
+    fast: bool,
+)
+    requires p.len() == pick.len() && p.len() == out.len() && p.len() == idx.len()
+    ensures idx.len() == old(idx).len()
+{
+    let mut i = 0usize;
+    while i < p.len()
+        invariant i <= p.len()
+        decreases p.len() - i
+    {
+        idx[i] = usize::MAX;
+        let h = out[i].head;
+        if fast {
+            if h <= i && matches(&p, &pick, &a, &out, h, i, low) {
+                idx[h] = i;
+            }
+        } else if h == i && pick[i] == usize::MAX {
+            let mut j = i;
+            while j < p.len()
+                invariant j <= p.len()
+                decreases p.len() - j
+            {
+                if matches(&p, &pick, &a, &out, i, j, low) {
+                    idx[i] = j;
+                }
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+}
+fn audit(p: &[Port], pick: &[usize], a: &[Entry], out: &[Term], idx: &[usize], low: bool) -> bool
+    requires p.len() == pick.len() && p.len() == out.len() && p.len() == idx.len()
+    ensures result ==> located(p, pick, a, out, idx, low) && attained(p, pick, a, out, low)
+{
+    let mut h = 0usize;
+    while h < p.len()
+        invariant h <= p.len()
+        invariant forall |j in 0..h| pointed(p, pick, a, out, idx, j, low)
+        invariant forall |j in 0..h| noted(p, pick, a, out, j, low)
+        decreases p.len() - h
+    {
+        if out[h].head == h && pick[h] == usize::MAX {
+            let i = idx[h];
+            if i >= p.len() || !matches(&p, &pick, &a, &out, h, i, low) {
+                return false;
+            }
+            proof {
+                show(p@, pick@, a@, out@, h as int, i as int, p.len(), low);
+            }
+        }
+        proof {
+            assert forall |j in 0..h + 1| pointed(p, pick, a, out, idx, j, low) by {
+                if j < h {
+                    assert pointed(p, pick, a, out, idx, j, low);
+                } else {
+                    assert j == h;
+                }
+            };
+            assert forall |j in 0..h + 1| noted(p, pick, a, out, j, low) by {
+                if j < h {
+                    assert noted(p, pick, a, out, j, low);
+                } else {
+                    assert j == h;
+                }
+            };
+        }
+        h = h + 1;
+    }
+    true
+}
+fn pass(
+    p: &[Port],
+    pick: &[usize],
+    a: &[Entry],
+    out: &[Term],
+    idx: &mut [usize],
+    low: bool,
+    fast: bool,
+) -> bool
+    ensures idx.len() == old(idx).len()
+    ensures result ==> located(p, pick, a, out, idx, low) && attained(p, pick, a, out, low)
+{
+    if p.len() != pick.len() || p.len() != out.len() || p.len() != idx.len() {
+        return false;
+    }
+    fill(&p, &pick, &a, &out, &mut idx, low, fast);
+    audit(&p, &pick, &a, &out, &idx, low)
+}
+pub fn witness(
+    p: &[Port],
+    pick: &[usize],
+    a: &[Entry],
+    out: &[Term],
+    index: &mut [usize],
+    low: bool,
+) -> bool {
+    pass(&p, &pick, &a, &out, &mut index, low, true)
+}
+fn both(
+    p: &[Port],
+    keys: &[usize],
+    pick: &[usize],
+    a: &[Entry],
+    w: &[Label],
+    out: &[Term],
+    known: usize,
+    index: &mut [usize],
+    fast: bool,
+) -> bool
+    ensures index.len() == old(index).len()
+    ensures result
+        ==> known < usize::MAX
+            && certified(p, keys, pick, a, w, out, known as int)
+            && located(p, pick, a, out, index, false)
+{
+    let k = terms::check(&p, &keys, &pick, &a, &w, &out, known);
+    if k == usize::MAX || k != known {
+        return false;
+    }
+    let lo = pass(&p, &pick, &a, &out, &mut index, true, fast);
+    if !lo {
+        return false;
+    }
+    pass(&p, &pick, &a, &out, &mut index, false, fast)
+}
+pub fn check(
+    p: &[Port],
+    keys: &[usize],
+    pick: &[usize],
+    a: &[Entry],
+    w: &[Label],
+    out: &[Term],
+    known: usize,
+    index: &mut [usize],
+) -> bool {
+    both(&p, &keys, &pick, &a, &w, &out, known, &mut index, true)
+}
+pub fn reference(
+    p: &[Port],
+    keys: &[usize],
+    pick: &[usize],
+    a: &[Entry],
+    w: &[Label],
+    out: &[Term],
+    known: usize,
+    index: &mut [usize],
+) -> bool {
+    both(&p, &keys, &pick, &a, &w, &out, known, &mut index, false)
+}
+
+fn example_pair(fast: bool) -> bool {
+    let p = [
+        Port { owner: 0, slot: 0, depth: 24, kind: 3 },
+        Port { owner: 0, slot: 1, depth: 4, kind: 3 },
+        Port { owner: 1, slot: 2, depth: 8, kind: 3 },
+        Port { owner: 0, slot: 3, depth: 4, kind: 3 },
+    ];
+    let keys = [4usize; 4];
+    let pick = [usize::MAX, usize::MAX, usize::MAX, 0usize];
+    let a = [Entry { live: 16, via: 0 }, Entry { live: 64, via: 1 }];
+    let w = [Label { rank: usize::MAX, peak: 17, hop: usize::MAX, port: usize::MAX }];
+    let mut out = [Term { head: 0, keep: 0, credit: 0 }; 4];
+    let mut idx = [0usize; 4];
+    let known = terms::solve(&p, &keys, &pick, &a, &w, &mut out, &mut idx, true);
+    if known != 37 || out[0].head != 0 || out[0].credit != 4 || out[0].keep != 72 {
+        return false;
+    }
+    let yes = if fast {
+        check(&p, &keys, &pick, &a, &w, &out, known, &mut idx)
+    } else {
+        reference(&p, &keys, &pick, &a, &w, &out, known, &mut idx)
+    };
+    if !yes || idx[0] != 2 {
+        return false;
+    }
+    proof {
+        assert head(pick, out, 0);
+        exact(p, keys, pick, a, w, out, known as int, 0, 4, 8, 80);
+        exact(p, keys, pick, a, w, out, known as int, 0, 5, 8, 80);
+        exact(p, keys, pick, a, w, out, known as int, 0, 4, 8, 79);
+        assert charges(p, pick, a, out, 0, 4, 8, 80);
+        assert !charges(p, pick, a, out, 0, 5, 8, 80);
+        assert !charges(p, pick, a, out, 0, 4, 8, 79);
+    }
+    let low = witness(&p, &pick, &a, &out, &mut idx, true);
+    low && idx[0] == 1
+}
+example example_pair(true) admits true;
+example example_pair(false) admits true;
+
+fn reject(fast: bool) -> bool {
+    let p = [
+        Port { owner: 0, slot: 0, depth: 20, kind: 3 },
+        Port { owner: 0, slot: 1, depth: 4, kind: 3 },
+    ];
+    let mut keys = [9usize; 2];
+    let pick = [usize::MAX; 2];
+    let a = [Entry { live: 30, via: 0 }];
+    let w = [Label { rank: 0, peak: 0, hop: 0, port: 0 }; 0];
+    let mut out = [Term { head: 0, keep: 50, credit: 4 }; 2];
+    let mut idx = [1usize; 2];
+    let ok = both(&p, &keys, &pick, &a, &w, &out, 0, &mut idx, fast);
+    if !ok || idx[0] != 0 {
+        return false;
+    }
+    out[0] = Term { head: 0, keep: 50, credit: 3 };
+    if terms::check(&p, &keys, &pick, &a, &w, &out, 0) != 0 {
+        return false;
+    }
+    let too_low = both(&p, &keys, &pick, &a, &w, &out, 0, &mut idx, fast);
+    out[0] = Term { head: 0, keep: 51, credit: 4 };
+    if terms::check(&p, &keys, &pick, &a, &w, &out, 0) != 0 {
+        return false;
+    }
+    let too_high = both(&p, &keys, &pick, &a, &w, &out, 0, &mut idx, fast);
+    out[0] = Term { head: 0, keep: 49, credit: 4 };
+    let unsafe_keep = both(&p, &keys, &pick, &a, &w, &out, 0, &mut idx, fast);
+    out[0] = Term { head: 0, keep: 50, credit: 5 };
+    let unsafe_credit = both(&p, &keys, &pick, &a, &w, &out, 0, &mut idx, fast);
+    out[0] = Term { head: 0, keep: 50, credit: 4 };
+    let short = both(&p, &keys, &pick, &a, &w, &out, 0, &mut idx[0..1], fast);
+    keys[1] = 8;
+    let wrong_key = both(&p, &keys, &pick, &a, &w, &out, 0, &mut idx, fast);
+    !too_low && !too_high && !unsafe_keep && !unsafe_credit && !short && !wrong_key
+}
+example reject(true) admits true;
+example reject(false) admits true;
+
+fn single() -> bool {
+    let p = [Port { owner: 0, slot: 0, depth: 9, kind: 8 }];
+    let key = [usize::MAX];
+    let pick = [usize::MAX];
+    let a = [Entry { live: usize::MAX - 10, via: 0 }];
+    let w = [Label { rank: 0, peak: 0, hop: 0, port: 0 }; 0];
+    let t = [Term { head: 0, keep: usize::MAX - 1, credit: 9 }];
+    let mut idx = [usize::MAX];
+    let ok = check(&p, &key, &pick, &a, &w, &t, 0, &mut idx);
+    if !ok || idx[0] != 0 {
+        return false;
+    }
+    let broken = [Entry { live: usize::MAX - 8, via: 0 }];
+    let overflow = check(&p, &key, &pick, &broken, &w, &t, 0, &mut idx);
+    let match_high = witness(&p, &pick, &broken, &t, &mut idx, false);
+    !overflow && !match_high
+}
+example single() admits true;
+#[test]
+fn demands_at_boundary() {
+    let x = Term { head: 0, keep: 72, credit: 4 };
+    assert allowed(x, 4, 8, 80);
+    assert !allowed(x, 5, 8, 80);
+    assert !allowed(x, 4, 8, 79);
+}

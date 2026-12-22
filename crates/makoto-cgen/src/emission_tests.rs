@@ -19,6 +19,7 @@ mod reductions;
 mod rust_inline;
 mod saturating;
 mod scalar_order;
+mod scalar_select;
 mod window_guards;
 mod zero_product;
 

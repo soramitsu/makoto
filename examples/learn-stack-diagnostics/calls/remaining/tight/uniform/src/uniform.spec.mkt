@@ -1,0 +1,174 @@
+use frontier::Port;
+use frontier::Entry;
+use saturate::Label;
+use terms::Term;
+
+// low and high are head indices. A group can attain both extrema.
+#[derive(Copy)]
+pub struct Envelope {
+    pub ok: bool,
+    pub known: usize,
+    pub keep: usize,
+    pub credit: usize,
+    pub low: usize,
+    pub high: usize,
+    pub groups: usize,
+}
+
+pub spec fn count(pick: Seq<usize>, out: Seq<Term>, n: int) -> int
+    decreases n
+{
+    if n <= 0 {
+        0
+    } else {
+        count(pick, out, n - 1) + (if tight::head(pick, out, n - 1) { 1 } else { 0 })
+    }
+}
+spec fn witness(pick: Seq<usize>, out: Seq<Term>, n: int, e: Envelope) -> bool {
+    if e.groups == 0 {
+        e.keep == 0 && e.credit == usize::MAX && e.low == usize::MAX && e.high == usize::MAX
+    } else {
+        e.low < n
+            && e.high < n
+            && tight::head(pick, out, e.low as int)
+            && tight::head(pick, out, e.high as int)
+            && out[e.low].credit == e.credit
+            && out[e.high].keep == e.keep
+    }
+}
+spec fn covers(pick: Seq<usize>, out: Seq<Term>, h: int, e: Envelope) -> bool {
+    tight::head(pick, out, h) ==> e.groups > 0 && e.credit <= out[h].credit && out[h].keep <= e.keep
+}
+spec fn prefix(pick: Seq<usize>, out: Seq<Term>, n: int, e: Envelope) -> bool {
+    0 <= n
+        && n <= out.len()
+        && e.groups <= n
+        && e.groups == count(pick, out, n)
+        && witness(pick, out, n, e)
+        && (forall |h in 0..n| covers(pick, out, h, e))
+}
+pub spec fn summary(pick: Seq<usize>, out: Seq<Term>, known: int, e: Envelope) -> bool {
+    e.ok
+        && e.known == known
+        && e.known < usize::MAX
+        && pick.len() == out.len()
+        && prefix(pick, out, out.len(), e)
+}
+// Scan a previously checked inventory. This only validates its shape.
+pub fn scan(pick: &[usize], out: &[Term], known: usize) -> Envelope
+    ensures result.ok == (pick.len() == out.len() && known < usize::MAX)
+    ensures result.ok ==> summary(pick, out, known as int, result);
+example scan([], [], 0) admits Envelope {
+    ok: true,
+    known: 0,
+    keep: 0,
+    credit: usize::MAX,
+    low: usize::MAX,
+    high: usize::MAX,
+    groups: 0,
+};
+example scan([0], [], 0) forbids Envelope {
+    ok: true,
+    known: 0,
+    keep: 0,
+    credit: usize::MAX,
+    low: usize::MAX,
+    high: usize::MAX,
+    groups: 0,
+};
+
+// Check every group against the original rows, then reduce to one envelope.
+pub fn check(
+    p: &[Port],
+    keys: &[usize],
+    pick: &[usize],
+    a: &[Entry],
+    w: &[Label],
+    out: &[Term],
+    known: usize,
+    index: &mut [usize],
+) -> Envelope
+    ensures index.len() == old(index).len()
+    ensures result.ok
+        ==> summary(pick, out, known as int, result)
+            && tight::certified(p, keys, pick, a, w, out, known as int);
+example check([], [], [], [], [], [], 8, [] => []) admits Envelope {
+    ok: true,
+    known: 8,
+    keep: 0,
+    credit: usize::MAX,
+    low: usize::MAX,
+    high: usize::MAX,
+    groups: 0,
+};
+example check([], [1], [], [], [], [], 8, [] => []) forbids Envelope {
+    ok: true,
+    known: 8,
+    keep: 0,
+    credit: usize::MAX,
+    low: usize::MAX,
+    high: usize::MAX,
+    groups: 0,
+};
+
+pub spec fn accepts(e: Envelope, need: int, peak: int, room: int) -> bool {
+    e.ok
+        && e.known <= room
+        && room < usize::MAX
+        && (e.groups == 0 || (need <= e.credit && e.keep as int + peak <= room))
+}
+// A finite return is the least common room for the supplied numerical limits.
+pub fn bound(e: Envelope, need: usize, peak: usize) -> usize
+    ensures result < usize::MAX ==> accepts(e, need as int, peak as int, result as int)
+    ensures result == usize::MAX ==> !accepts(e, need as int, peak as int, usize::MAX - 1)
+    ensures result < usize::MAX
+        ==> result == e.known || (e.groups > 0 && result == e.keep as int + peak);
+example bound(
+    Envelope { ok: true, known: 48, keep: 40, credit: 4, low: 0, high: 0, groups: 1 },
+    4,
+    8,
+) == 48;
+example bound(
+    Envelope { ok: true, known: 48, keep: 40, credit: 4, low: 0, high: 0, groups: 1 },
+    5,
+    8,
+) forbids 48;
+
+pub fn fits(e: Envelope, need: usize, peak: usize, room: usize) -> bool
+    ensures result == accepts(e, need as int, peak as int, room as int);
+example fits(
+    Envelope { ok: true, known: 48, keep: 40, credit: 4, low: 0, high: 0, groups: 1 },
+    4,
+    8,
+    48,
+) == true;
+example fits(
+    Envelope { ok: true, known: 48, keep: 40, credit: 4, low: 0, high: 0, groups: 1 },
+    4,
+    8,
+    47,
+) forbids true;
+spec fn group(
+    p: Seq<Port>,
+    pick: Seq<usize>,
+    a: Seq<Entry>,
+    out: Seq<Term>,
+    h: int,
+    need: int,
+    peak: int,
+    room: int,
+) -> bool {
+    tight::head(pick, out, h) ==> tight::charges(p, pick, a, out, h, need, peak, room)
+}
+pub spec fn all_fit(
+    p: Seq<Port>,
+    pick: Seq<usize>,
+    a: Seq<Entry>,
+    out: Seq<Term>,
+    known: int,
+    need: int,
+    peak: int,
+    room: int,
+) -> bool {
+    known <= room && (forall |h in 0..out.len()| group(p, pick, a, out, h, need, peak, room))
+}

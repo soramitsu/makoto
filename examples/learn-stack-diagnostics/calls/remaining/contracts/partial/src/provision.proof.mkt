@@ -1,0 +1,137 @@
+// Renumbering a singleton bank changes only the receipt address.
+// A local program's entry, instruction labels and return rule survive.
+lemma rename(c: Seq<Step>, d: Seq<usize>, x: Receipt, y: Receipt)
+    requires provider::sealed(c, d, x)
+    requires x.first == y.first
+        && x.len == y.len
+        && x.kind == y.kind
+        && x.depth == y.depth
+        && x.peak == y.peak
+        && x.need == y.need
+    ensures provider::sealed(c, d, y)
+{
+    assert provider::layout(y, c.len());
+    assert forall |i in 0..y.len| provider::row(c, d, y, i as int) by {
+        assert i < x.len;
+        assert provider::row(c, d, x, i as int);
+    };
+}
+
+pub lemma absent(
+    x: Port,
+    key: int,
+    q: Term,
+    h: int,
+    j: int,
+    room: int,
+    bank: Seq<Receipt>,
+    c: Seq<Step>,
+    d: Seq<usize>,
+)
+    requires witness(x, key, q, h, j, room, bank, c, d)
+    requires forall |i in 0..bank.len()| bank[i].head != h
+    ensures j == usize::MAX
+{
+    if j != usize::MAX {
+        assert 0 <= j && j < bank.len();
+        assert bank[j].head != h;
+    }
+}
+
+pub lemma open_use(t: Seq<Term>, work: Seq<usize>, h: int, i: int)
+    requires 0 <= i && i < t.len() && t[i].head == h
+    requires 0 <= h && h < work.len() && work[h] == usize::MAX
+    ensures chosen(t, work, i, false, false) && !chosen(t, work, i, false, true)
+    ensures i == h ==> chosen(t, work, i, true, false) && !chosen(t, work, i, true, true)
+{}
+
+// The same admitted head protects every alias via the extremal credit
+// and retention replayed by terms::check.
+lemma live(x: Entry)
+    ensures x.live >= 0
+{}
+
+pub lemma alias(
+    p: Seq<Port>,
+    keys: Seq<usize>,
+    pick: Seq<usize>,
+    a: Seq<Entry>,
+    w: Seq<Label>,
+    t: Seq<Term>,
+    known: int,
+    i: int,
+    h: int,
+    g: Receipt,
+    room: int,
+)
+    requires p.len() == keys.len() && p.len() == pick.len() && p.len() == t.len()
+    requires 0 <= i && i < p.len() && pick[i] == usize::MAX
+    requires terms::covered(p, keys, pick, a, w, t, known, i)
+    requires h == t[i].head && 0 <= h && h < p.len() && h < usize::MAX && p[i].owner < a.len()
+    requires caller(p[i], keys[i] as int, keys, h, i)
+    requires provider::binding(g, h, t[h], p[h], keys[h] as int, room)
+    ensures g.key == keys[i] && provider::applies(p[i], g, a[p[i].owner].live as int, room)
+{
+    terms::residual(p, keys, pick, a, w, t, known, i, h);
+    assert !(pick[i] < usize::MAX);
+    live(a[p[i].owner]);
+    assert t[h].credit <= p[i].depth && a[p[i].owner].live as int + p[i].depth <= t[h].keep;
+    terms::bound(p[i], a[p[i].owner].live as int, t[h], g.need as int, g.peak as int, room);
+    if h != i {
+        assert h < usize::MAX;
+        assert frontier::may_return(p[i]);
+        assert keys[i] == keys[h];
+    }
+}
+
+// Any particular uncovered record forces a positive exact residual.
+lemma nonnegative(t: Seq<Term>, work: Seq<usize>, n: int, heads: bool)
+    requires n >= 0
+    ensures count(t, work, n, heads, false) >= 0
+    decreases n
+{
+    if n > 0 {
+        nonnegative(t, work, n - 1, heads);
+    }
+}
+pub lemma positive(t: Seq<Term>, work: Seq<usize>, n: int, i: int, heads: bool)
+    requires 0 <= i && i < n && chosen(t, work, i, heads, false)
+    ensures count(t, work, n, heads, false) > 0
+    decreases n
+{
+    if i == n - 1 {
+        nonnegative(t, work, n - 1, heads);
+    } else {
+        positive(t, work, n - 1, i, heads);
+    }
+}
+
+pub lemma protect(
+    p: Seq<Port>,
+    keys: Seq<usize>,
+    pick: Seq<usize>,
+    a: Seq<Entry>,
+    w: Seq<Label>,
+    t: Seq<Term>,
+    known: int,
+    i: int,
+    h: int,
+    j: int,
+    room: int,
+    bank: Seq<Receipt>,
+    c: Seq<Step>,
+    d: Seq<usize>,
+)
+    requires p.len() == keys.len() && p.len() == pick.len() && p.len() == t.len()
+    requires 0 <= i && i < p.len() && pick[i] == usize::MAX
+    requires terms::covered(p, keys, pick, a, w, t, known, i)
+    requires h == t[i].head && 0 <= h && h < p.len() && h < usize::MAX && p[i].owner < a.len()
+    requires caller(p[i], keys[i] as int, keys, h, i)
+    requires j != usize::MAX && witness(p[h], keys[h] as int, t[h], h, j, room, bank, c, d)
+    ensures 0 <= j && j < bank.len() && bank[j].head == h && bank[j].key == keys[i]
+    ensures provider::sealed(c, d, bank[j])
+        && provider::applies(p[i], bank[j], a[p[i].owner].live as int, room)
+{
+    assert isolated(bank, j, h);
+    alias(p, keys, pick, a, w, t, known, i, h, bank[j], room);
+}

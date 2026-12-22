@@ -1,0 +1,188 @@
+use terms::Term;
+use uniform::Envelope;
+
+// A direct reference implementation of the common numerical test.
+// No external program or caller authentication is claimed here.
+fn direct(pick: &[usize], t: &[Term], known: usize, need: usize, peak: usize, room: usize) -> bool {
+    if pick.len() != t.len() || room == usize::MAX || room < known {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < t.len()
+        invariant i <= t.len()
+        decreases t.len() - i
+    {
+        if pick[i] == usize::MAX && t[i].head == i {
+            let z = t[i];
+            if z.credit < need || room < z.keep || room - z.keep < peak {
+                return false;
+            }
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn boundary(code: usize) -> bool {
+    let m = usize::MAX;
+    let pick = [m, 1usize, m, m];
+    let t = [
+        Term { head: 0, keep: 48, credit: 16 },
+        Term { head: 1, keep: m, credit: 0 },
+        Term { head: 0, keep: 24, credit: 32 },
+        Term { head: 3, keep: 12, credit: 4 },
+    ];
+    let need = if code == 1 { 5usize } else { 4usize };
+    let peak = if code == 2 { m } else { 16usize };
+    let room = if code == 3 { 63usize } else if code == 4 { m } else { 64usize };
+    let e = uniform::scan(&pick, &t, 32);
+    e.ok
+        && e.low == 3
+        && e.high == 0
+        && e.groups == 2
+        && direct(&pick, &t, 32, need, peak, room) == (code == 0)
+        && uniform::fits(e, need, peak, room) == (code == 0)
+}
+example boundary(0) admits true;
+example boundary(1) admits true;
+example boundary(2) admits true;
+example boundary(3) admits true;
+example boundary(4) admits true;
+fn storage(n: usize) -> Vec<usize>
+    uses alloc
+{
+    let mut v: Vec<usize> = vec_new();
+    let ok = vec_try_reserve(&mut v, n);
+    if !ok {
+        return v;
+    }
+    let mut i = 0usize;
+    while i < n
+        invariant i <= n && capacity(v) >= n
+        decreases n - i
+    {
+        if v.len() >= n {
+            return v;
+        }
+        vec_push(&mut v, usize::MAX);
+        i = i + 1;
+    }
+    v
+}
+fn new_term(n: usize) -> Vec<Term>
+    uses alloc
+{
+    let mut v: Vec<Term> = vec_new();
+    let ok = vec_try_reserve(&mut v, n);
+    if !ok {
+        return v;
+    }
+    let mut i = 0usize;
+    while i < n
+        invariant i <= n && capacity(v) >= n
+        decreases n - i
+    {
+        if v.len() >= n {
+            return v;
+        }
+        vec_push(&mut v, Term { head: 0, keep: 0, credit: 0 });
+        i = i + 1;
+    }
+    v
+}
+
+// Same dimensions as the residual inventory. The extrema are on
+// different heads. Extra uses refer to previously counted heads.
+fn prepare(t: &mut [Term]) -> bool
+    ensures t.len() == old(t).len()
+{
+    if t.len() != 3715 {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < t.len()
+        invariant i <= t.len() && t.len() == old(t).len()
+        decreases t.len() - i
+    {
+        let h = i % 1635;
+        t[i] = Term {
+            head: h,
+            keep: if h == 1633 { 1488usize } else { 96usize },
+            credit: if h == 1634 { 0usize } else { 8usize },
+        };
+        i = i + 1;
+    }
+    true
+}
+fn elapsed(pick: &[usize], t: &[Term], e: Envelope, cached: bool, rounds: usize) -> i64
+    uses time
+{
+    let mut i = 0usize;
+    let start = os_steady_ms();
+    while i < rounds
+        invariant i <= rounds
+        decreases rounds - i
+    {
+        let need = (i / 2) % 2;
+        let peak = (i / 4) % 64 + 1;
+        let room = 1488 + peak - i % 2;
+        let ok = if cached {
+            uniform::fits(e, need, peak, room)
+        } else {
+            direct(&pick, &t, 1488, need, peak, room)
+        };
+        if ok != (i % 4 == 0) {
+            return -1;
+        }
+        i = i + 1;
+    }
+    let end = os_steady_ms();
+    if start < 0 || end < start { -1i64 } else { end - start }
+}
+fn measure(pick: &[usize], t: &[Term]) -> bool
+    uses io, time
+{
+    let e = uniform::scan(&pick, &t, 1488);
+    if !e.ok
+        || e.groups != 1635
+        || e.credit != 0
+        || e.keep != 1488
+        || uniform::bound(e, 0, 64) != 1552
+        || uniform::bound(e, 1, 64) != usize::MAX {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < 6
+        invariant i <= 6
+        decreases 6 - i
+    {
+        let first = i % 2 != 0;
+        let l = elapsed(&pick, &t, e, first, if first { 16777216usize } else { 16384usize });
+        let r = elapsed(&pick, &t, e, !first, if first { 16384usize } else { 16777216usize });
+        if l < 0 || r < 0 {
+            return false;
+        }
+        print_uint(i as u64);
+        print_str(" 16384 16777216 ");
+        print_int(if first { r } else { l });
+        print_str(" ");
+        print_int(if first { l } else { r });
+        println();
+        i = i + 1;
+    }
+    true
+}
+fn main() -> u8
+    uses io, alloc, time
+{
+    let pick = storage(3715);
+    let mut t = new_term(3715);
+    if pick.len() != 3715 || t.len() != 3715 {
+        return 1;
+    }
+    let ready = prepare(&mut t[0..3715]);
+    if !ready || t.len() != 3715 {
+        return 2;
+    }
+    if measure(&pick[0..3715], &t[0..3715]) { 0u8 } else { 3u8 }
+}

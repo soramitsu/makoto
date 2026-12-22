@@ -1,0 +1,87 @@
+// The clipped sum cannot decrease. A fully saturated prefix may
+// therefore finish even at a fork or before the final leaf.
+lemma sum_bounds(a: int, b: int)
+    requires 0 <= a && a <= 255 && 0 <= b && b <= 255
+    ensures 0 <= walk::add(a, b) && walk::add(a, b) <= 255
+{}
+lemma join(x: Seq<Node>, i: int, d: int, c: bool, l: int, r: int)
+    requires 0 <= i && i < x.len() && d > 0
+    requires walk::value(x, x[i].left as int, d - 1, c) == l
+    requires walk::value(x, x[i].right as int, d - 1, c) == r
+    ensures walk::value(x, i, d, c)
+        == walk::add(walk::add(if c { x[i].supply as int } else { x[i].demand as int }, l), r)
+{}
+
+lemma range(x: Seq<Node>, i: int, d: int, c: bool)
+    ensures 0 <= walk::value(x, i, d, c) && walk::value(x, i, d, c) <= 255
+    decreases d
+{
+    if d > 0 && 0 <= i && i < x.len() {
+        range(x, x[i].left as int, d - 1, c);
+        range(x, x[i].right as int, d - 1, c);
+        let a = if c { x[i].supply as int } else { x[i].demand as int };
+        let l = walk::value(x, x[i].left as int, d - 1, c);
+        let r = walk::value(x, x[i].right as int, d - 1, c);
+        sum_bounds(a, l);
+        sum_bounds(walk::add(a, l), r);
+        join(x, i, d, c, l, r);
+        assert 0 <= walk::value(x, i, d, c) && walk::value(x, i, d, c) <= 255;
+    } else {
+        assert walk::value(x, i, d, c) == 0;
+    }
+}
+lemma assoc(a: int, b: int, c: int)
+    requires 0 <= a && a <= 255 && 0 <= b && b <= 255 && 0 <= c && c <= 255
+    ensures walk::add(a, walk::add(b, c)) == walk::add(walk::add(a, b), c)
+{}
+lemma compose(a: int, b: int, l: int, r: int)
+    requires 0 <= a && a <= 255 && 0 <= b && b <= 255
+    requires 0 <= l && l <= 255 && 0 <= r && r <= 255
+    ensures walk::add(a, b) == 255 ==> walk::add(a, walk::add(walk::add(b, l), r)) == 255
+    ensures l == 0 ==> walk::add(a, walk::add(walk::add(b, l), r)) == walk::add(walk::add(a, b), r)
+    ensures r == 0 ==> walk::add(a, walk::add(walk::add(b, l), r)) == walk::add(walk::add(a, b), l)
+{
+    if l == 0 {
+        assert walk::add(b, l) == b;
+        assoc(a, b, r);
+    }
+    if r == 0 {
+        sum_bounds(b, l);
+        assert walk::add(walk::add(b, l), r) == walk::add(b, l);
+        assoc(a, b, l);
+    }
+}
+lemma step(x: Seq<Node>, i: int, d: int, c: bool, a: int, b: int)
+    requires 0 <= i && i < x.len() && 0 < d && 0 <= a && a <= 255
+    requires b == walk::add(a, if c { x[i].supply as int } else { x[i].demand as int })
+    ensures b == 255 ==> walk::add(a, walk::value(x, i, d, c)) == 255
+    ensures x[i].left >= x.len()
+        ==> walk::add(a, walk::value(x, i, d, c))
+            == walk::add(b, walk::value(x, x[i].right as int, d - 1, c))
+    ensures x[i].right >= x.len()
+        ==> walk::add(a, walk::value(x, i, d, c))
+            == walk::add(b, walk::value(x, x[i].left as int, d - 1, c))
+{
+    let l = x[i].left as int;
+    let r = x[i].right as int;
+    let v = if c { x[i].supply as int } else { x[i].demand as int };
+    range(x, l, d - 1, c);
+    range(x, r, d - 1, c);
+    compose(a, v, walk::value(x, l, d - 1, c), walk::value(x, r, d - 1, c));
+}
+
+lemma zero(y: Seq<Score>, i: int, z: Score)
+    requires 0 <= i && i < y.len() && z.supply == 0 && z.demand == 0
+    requires forall |j in 0..i| y[j].supply == 0 && y[j].demand == 0
+    ensures forall |j in 0..i + 1| y.update(i, z)[j].supply == 0 && y.update(i, z)[j].demand == 0
+{
+    assert forall |j in 0..i + 1|
+        y.update(i, z)[j].supply == 0 && y.update(i, z)[j].demand == 0 by {
+        if j < i {
+            assert y.update(i, z)[j] == y[j];
+            assert y[j].supply == 0 && y[j].demand == 0;
+        } else {
+            assert y.update(i, z)[j] == z;
+        }
+    };
+}

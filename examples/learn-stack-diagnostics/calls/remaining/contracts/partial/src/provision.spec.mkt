@@ -1,0 +1,118 @@
+use frontier::Entry;
+use frontier::Port;
+use saturate::Label;
+use terms::Term;
+use provider::Receipt;
+use span::Step;
+
+#[derive(Copy)]
+pub struct Report {
+    pub ok: bool,
+    pub open: usize,
+    pub groups: usize,
+    pub covered: usize,
+    pub admitted: usize,
+}
+
+pub spec fn chosen(t: Seq<Term>, work: Seq<usize>, i: int, heads: bool, paid: bool) -> bool {
+    0 <= i
+        && i < t.len()
+        && t[i].head < work.len()
+        && (!heads || i == t[i].head)
+        && (paid == (work[t[i].head] != usize::MAX))
+}
+
+pub spec fn count(t: Seq<Term>, work: Seq<usize>, n: int, heads: bool, paid: bool) -> int
+    decreases n
+{
+    if n <= 0 {
+        0
+    } else {
+        count(t, work, n - 1, heads, paid)
+            + (if chosen(t, work, n - 1, heads, paid) { 1 } else { 0 })
+    }
+}
+pub spec fn accounted(t: Seq<Term>, work: Seq<usize>, r: Report) -> bool {
+    r.open == count(t, work, t.len(), false, false)
+        && r.groups == count(t, work, t.len(), true, false)
+        && r.covered == count(t, work, t.len(), false, true)
+        && r.admitted == count(t, work, t.len(), true, true)
+}
+pub spec fn isolated(bank: Seq<Receipt>, j: int, h: int) -> bool {
+    0 <= j
+        && j < bank.len()
+        && bank[j].head == h
+        && (j == 0 || bank[j - 1].head < h)
+        && (j + 1 == bank.len() || h < bank[j + 1].head)
+}
+pub spec fn witness(
+    x: Port,
+    key: int,
+    t: Term,
+    h: int,
+    j: int,
+    room: int,
+    bank: Seq<Receipt>,
+    c: Seq<Step>,
+    d: Seq<usize>,
+) -> bool {
+    j == usize::MAX
+        || (isolated(bank, j, h)
+            && provider::binding(bank[j], h, t, x, key, room)
+            && provider::sealed(c, d, bank[j]))
+}
+
+pub spec fn caller(x: Port, key: int, keys: Seq<usize>, h: int, i: int) -> bool {
+    frontier::valid(x)
+        && (h == usize::MAX
+            || h == i
+            || (0 <= h && h < keys.len() && key == keys[h] && frontier::may_return(x)))
+}
+
+pub fn assess(
+    p: &[Port],
+    keys: &[usize],
+    pick: &[usize],
+    a: &[Entry],
+    w: &[Label],
+    t: &[Term],
+    known: usize,
+    room: usize,
+    bank: &[Receipt],
+    c: &[Step],
+    d: &[usize],
+    work: &mut [usize],
+    fast: bool,
+) -> Report
+    ensures work.len() == old(work).len()
+    ensures result.ok
+        ==> p.len() == keys.len()
+            && p.len() == pick.len()
+            && p.len() == t.len()
+            && p.len() == work.len()
+            && known <= room
+            && room < usize::MAX
+    ensures result.ok
+        ==> forall |i in 0..p.len()| terms::covered(p, keys, pick, a, w, t, known as int, i as int)
+    ensures result.ok
+        ==> forall |i in 0..p.len()| caller(p[i], keys[i] as int, keys, t[i].head as int, i as int)
+    ensures result.ok ==> forall |i in 1..bank.len()| bank[i - 1].head <= bank[i].head
+    ensures result.ok
+        ==> forall |i in 0..p.len()|
+            witness(p[i], keys[i] as int, t[i], i as int, work[i] as int, room as int, bank, c, d)
+    ensures result.ok ==> accounted(t, work, result);
+
+example assess([], [], [], [], [], [], 0, 0, [], [], [], [] => [], true) admits Report {
+    ok: true,
+    open: 0,
+    groups: 0,
+    covered: 0,
+    admitted: 0,
+};
+example assess([], [], [], [], [], [], 0, usize::MAX, [], [], [], [] => [], false) forbids Report {
+    ok: true,
+    open: 0,
+    groups: 0,
+    covered: 0,
+    admitted: 0,
+};

@@ -1,0 +1,261 @@
+fn allows(row: Band, point: i64) -> bool
+    ensures result == (row.lo <= point && point <= row.hi)
+{
+    row.lo <= point && point <= row.hi
+}
+
+// Points arrive in increasing order. Use the eligible vacant prefix
+// position with the smallest upper endpoint, breaking ties by index.
+fn assign(log: &[Sample], ids: &[usize], sensor: &mut [Band], k: usize) -> bool
+    requires k <= sensor.len() && k <= log.len() && k <= ids.len()
+    ensures sensor.len() == old(sensor).len()
+{
+    let mut i = 0usize;
+    while i < k
+        invariant i <= k && sensor.len() == old(sensor).len()
+        decreases k - i
+    {
+        sensor[i] = Band { lo: 1, hi: 0 };
+        i = i + 1;
+    }
+    let mut j = 0usize;
+    while j < k
+        invariant j <= k && sensor.len() == old(sensor).len()
+        decreases k - j
+    {
+        if ids[j] >= log.len() {
+            return false;
+        }
+        let z = log[ids[j]].value.hi;
+        let mut best = k;
+        let mut h = 0usize;
+        while h < k
+            invariant h <= k && best <= k
+            decreases k - h
+        {
+            if sensor[h].lo > sensor[h].hi
+                && allows(log[h].value, z)
+                && (best == k || log[h].value.hi < log[best].value.hi) {
+                best = h;
+            }
+            h = h + 1;
+        }
+        if best == k {
+            return false;
+        }
+        sensor[best] = Band { lo: z, hi: z };
+        j = j + 1;
+    }
+    true
+}
+
+// An observed unit step between singleton readings can orient an
+// otherwise indistinguishable pair without branching on other pairs.
+fn orient(log: &[Sample], sensor: &mut [Band], k: usize)
+    requires k > 0 && k <= sensor.len() && k <= log.len()
+    ensures sensor.len() == old(sensor).len()
+{
+    let mut i = 1usize;
+    while i < log.len()
+        invariant 1 <= i && i <= log.len() && sensor.len() == old(sensor).len()
+        decreases log.len() - i
+    {
+        let x = log[i - 1].value;
+        let y = log[i].value;
+        if log[i].first == 1 && log[i].last == 1 && x.lo == x.hi && y.lo == y.hi && x.lo > y.lo {
+            let mut h = 1usize;
+            while h < k
+                invariant 1 <= h && h <= k && sensor.len() == old(sensor).len()
+                decreases k - h
+            {
+                if sensor[h - 1].lo == y.lo
+                    && sensor[h].lo == x.lo
+                    && allows(log[h - 1].value, x.lo)
+                    && allows(log[h].value, y.lo) {
+                    sensor[h - 1] = x;
+                    sensor[h] = y;
+                    h = k;
+                } else {
+                    h = h + 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+}
+
+// At most one turn of the cycle. Increment the actual delay only
+// when it is strictly below last, even if last == usize::MAX.
+fn replay(log: &[Sample], path: &mut [Visit], sensor: &[Band], k: usize) -> bool
+    requires k > 0 && k <= sensor.len() && k <= log.len() && log.len() == path.len()
+    ensures path.len() == old(path).len()
+{
+    let mut i = 0usize;
+    let mut prev = 0usize;
+    while i < log.len()
+        invariant i <= log.len() && path.len() == old(path).len() && prev < k
+        decreases log.len() - i
+    {
+        let row = log[i];
+        let mut t = row.first;
+        let mut q = wander::advance(k, 0, prev, t);
+        let mut left = k - 1;
+        while !allows(row.value, sensor[q].lo)
+            invariant q < k
+            decreases left
+        {
+            if left == 0 || t >= row.last {
+                return false;
+            }
+            t = t + 1;
+            q = if q + 1 == k { 0usize } else { q + 1 };
+            left = left - 1;
+        }
+        path[i] = Visit { state: q, delay: t, saved: row.value };
+        prev = q;
+        i = i + 1;
+    }
+    true
+}
+
+pub fn learn(
+    log: &[Sample],
+    path: &mut [Visit],
+    sensor: &mut [Band],
+    ids: &mut [usize],
+    ghost v: Seq<Visit>,
+    ghost b: Seq<Band>,
+    ghost m: Model,
+) -> Model {
+    let base = freefit::learn(&log, &mut path, &mut sensor, &mut ids, true, v, b, m);
+    let k = base.states;
+    if base.status != 3 || k > log.len() {
+        return base;
+    }
+    let ok = assign(&log, &ids, &mut sensor, k);
+    if !ok {
+        return base;
+    }
+    orient(&log, &mut sensor, k);
+    let built = replay(&log, &mut path, &sensor, k);
+    if !built {
+        return base;
+    }
+    let answer = Model { status: 2, states: k, entry: 0, tried: log.len() };
+    if wander::check(&log, &path, &sensor, answer) { answer } else { base }
+}
+spec fn none() -> Model {
+    Model { status: 0, states: 0, entry: 0, tried: 0 }
+}
+fn gap(x: Band, first: usize, last: usize) -> Sample {
+    Sample { first: first, last: last, value: x }
+}
+fn pairs(reverse: bool) -> bool {
+    let mark = Band { lo: i64::MAX, hi: i64::MAX };
+    let a = Band { lo: i64::MIN, hi: i64::MIN };
+    let b = Band { lo: -1, hi: -1 };
+    let c = Band { lo: 0, hi: 0 };
+    let d = Band { lo: 7, hi: 7 };
+    let lower = gap(Band { lo: a.lo, hi: b.hi }, 1, 1);
+    let upper = gap(Band { lo: c.lo, hi: d.hi }, 1, 1);
+    let log = [
+        gap(mark, 0, 0),
+        upper,
+        upper,
+        lower,
+        lower,
+        gap(mark, 1, 1),
+        gap(if reverse { d } else { c }, usize::MAX - 4, usize::MAX),
+        gap(if reverse { c } else { d }, 1, 1),
+        gap(b, 1, usize::MAX),
+        gap(a, 1, 1),
+    ];
+    let mut path = [Visit { state: usize::MAX, delay: 0, saved: mark }; 10];
+    let mut sensor = [mark; 7];
+    let mut ids = [usize::MAX; 10];
+    let prior = freefit::learn(&log, &mut path, &mut sensor, &mut ids, true, [], [], none());
+    if prior.status != 3 {
+        return false;
+    }
+    let m = learn(&log, &mut path, &mut sensor, &mut ids, [], [], none());
+    if m.status != 2 || m.states != 5 || !wander::check(&log, &path, &sensor, m) {
+        return false;
+    }
+    if path[6].state != 1
+        || path[7].state != 2
+        || path[8].state != 3
+        || path[9].state != 4
+        || sensor[1].lo != (if reverse { 7i64 } else { 0i64 })
+        || sensor[4].lo != i64::MIN {
+        return false;
+    }
+    let mut other = [Visit { state: 0, delay: 0, saved: mark }; 10];
+    let mut small = [mark; 4];
+    let low = learn(&log, &mut other, &mut small, &mut ids, path, sensor, m);
+    if low.status != 1 {
+        return false;
+    }
+    assert small.len() < m.states;
+    low.states == 5
+}
+example pairs(true) admits true;
+example pairs(false) admits true;
+
+// The smallest label fits either of two slots. Only the second slot
+// needs it. Leftmost placement would miss the witness.
+fn deadline() -> bool {
+    let a = Band { lo: 1, hi: 1 };
+    let b = Band { lo: 2, hi: 2 };
+    let c = Band { lo: 3, hi: 3 };
+    let log = [gap(Band { lo: 1, hi: 3 }, 0, 0), gap(a, 1, 1), gap(c, 1, 1), gap(b, 1, 2)];
+    let mut p = [Visit { state: 0, delay: 0, saved: a }; 4];
+    let mut tab = [a; 3];
+    let mut ids = [0usize; 4];
+    let m = learn(&log, &mut p, &mut tab, &mut ids, [], [], none());
+    m.status == 2
+        && m.states == 3
+        && tab[0].lo == 2
+        && tab[1].lo == 1
+        && wander::check(&log, &p, &tab, m)
+}
+example deadline() admits true;
+
+// A tail followed by a self-loop fits. The cycle-only construction
+// must not infer impossibility.
+fn tail() -> bool {
+    let a = Band { lo: 0, hi: 0 };
+    let b = Band { lo: 1, hi: 1 };
+    let mut log = [gap(a, 0, 0), gap(b, 1, 1), gap(b, 1, 1)];
+    let mut p = [Visit { state: 0, delay: 0, saved: a }; 3];
+    let mut tab = [a; 2];
+    let mut ids = [0usize; 3];
+    let witness = [
+        Visit { state: 0, delay: 0, saved: a },
+        Visit { state: 1, delay: 1, saved: b },
+        Visit { state: 1, delay: 1, saved: b },
+    ];
+    let values = [a, b];
+    let rival = Model { status: 2, states: 2, entry: 1, tried: 0 };
+    if !wander::check(&log, &witness, &values, rival) {
+        return false;
+    }
+    let miss = learn(&log, &mut p, &mut tab, &mut ids, witness, values, rival);
+    let short = learn(&log, &mut p, &mut tab, &mut ids[0..2], [], [], none());
+    let fit = learn(&log[0..2], &mut p[0..2], &mut tab, &mut ids[0..2], [], [], none());
+    log[2] = gap(b, 0, 1);
+    let invalid = learn(&log, &mut p, &mut tab, &mut ids, [], [], none());
+    miss.status == 3
+        && miss.states == 2
+        && short.status == 0
+        && fit.status == 2
+        && invalid.status == 0
+}
+example tail() admits true;
+
+#[test]
+fn closed_intervals() {
+    let inside = allows(Band { lo: i64::MIN, hi: 0 }, i64::MIN);
+    assert inside;
+    let outside = allows(Band { lo: -1, hi: 7 }, 8);
+    assert !outside;
+}

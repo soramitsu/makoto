@@ -1,12 +1,96 @@
 //! Tabulate small scaled ceiling quotients. For positive x and y, the
 //! zero-based index is (x - 1) / y. Neither x + y nor x + y - 1 need fit.
-use super::Code;
+use super::bounded_product::branches;
+use super::saturating::{binary, binding, local, returns};
+use super::{predicate, Code};
 use makoto_core::{Operand::*, StmtKind::*, *};
 
 pub(super) struct Table {
     ty: IntTy,
     limit: i128,
     scale: i128,
+}
+
+// A strict test x < ceil(y / d) is equivalent to x*d < y. If the
+// product overflows, even MAX is not below y. This argument would
+// fail for <=. Only collapse the full pair of pure calls, including
+// the helper's conversion from a Boolean to its byte tag.
+pub(super) fn strict_bound(program: &Program, f: &Func, body: &[Stmt]) -> Option<i128> {
+    let [ceil, compare, ret] = body else {
+        return None;
+    };
+    let Ty::Int(ty) = f.locals.first()?.ty else {
+        return None;
+    };
+    let inputs = |g: &Func, n: usize| {
+        g.params.len() == n
+            && g.params.iter().enumerate().all(|(i, p)| {
+                p.mode == ParamMode::Value && p.local.index() == i && g.locals[i].ty == Ty::Int(ty)
+            })
+    };
+    if ty.signed()
+        || ty.is_wide()
+        || f.locals.len() != 4
+        || !inputs(f, 2)
+        || f.locals[2].ty != Ty::Int(ty)
+        || f.ret != Ty::Int(IntTy::U8)
+        || !returns(ret, local(3))
+    {
+        return None;
+    }
+    let callee = |stmt: &Stmt, dst: u32, args: &[Arg]| {
+        let Call {
+            dst: Some(out),
+            callee: Callee::Fn(id),
+            args: actual,
+            ghost_args,
+        } = &stmt.kind
+        else {
+            return None;
+        };
+        let g = program.fns.get(id.index())?;
+        (out.0 == dst
+            && actual == args
+            && ghost_args.is_empty()
+            && inputs(g, args.len())
+            && !g.partial
+            && !g.clear_registers
+            && g.effects.is_empty()
+            && g.trait_contract.is_none()
+            && g.requires.is_empty()
+            && g.decreases.is_empty())
+        .then_some(g)
+    };
+    let round = callee(ceil, 2, &[Arg::Value(local(1))])?;
+    let test = callee(compare, 3, &[Arg::Value(local(0)), Arg::Value(local(2))])?;
+    let Rvalue::Binary {
+        op: BinOp::Lt,
+        lhs,
+        rhs,
+    } = predicate::comparison(test, test.body.as_deref()?)?
+    else {
+        return None;
+    };
+    if *lhs != local(0) || *rhs != local(1) || round.ret != Ty::Int(ty) || round.locals.len() != 5 {
+        return None;
+    }
+    let [div, rem, exact, select, result] = round.body.as_deref()? else {
+        return None;
+    };
+    let ([whole], [increment]) = branches(select, 3)? else {
+        return None;
+    };
+    let d = constant(div, false, ty)?;
+    let number = |x| Const(ConstVal::int(x, ty));
+    (d > 0
+        && (d as u128).is_power_of_two()
+        && binary(div, 1, BinOp::Div, local(0), number(d))
+        && binary(rem, 2, BinOp::Rem, local(0), number(d))
+        && binary(exact, 3, BinOp::Eq, local(2), number(0))
+        && binding(whole, 4, Rvalue::Use(local(1)))
+        && binary(increment, 4, BinOp::Add, local(1), number(1))
+        && returns(result, local(4)))
+    .then_some(d)
 }
 
 fn constant(stmt: &Stmt, left: bool, ty: IntTy) -> Option<i128> {

@@ -1,0 +1,143 @@
+lemma write(
+    expected: Seq<usize>,
+    spans: Seq<Span>,
+    ids: Seq<usize>,
+    c: Seq<Case>,
+    t: Seq<usize>,
+    out: Seq<Report>,
+    r: Report,
+    i: int,
+    g: int,
+    q: int,
+)
+    requires 0 <= i && i < out.len()
+    requires 0 <= g && g < i ==> matched(expected, spans, ids, c, t, out[g], g, q)
+    requires matched(expected, spans, ids, c, t, r, i, q)
+    ensures 0 <= g && g < i + 1 ==> matched(expected, spans, ids, c, t, out.update(i, r)[g], g, q)
+{
+    if 0 <= g && g < i {
+        assert out[g] == out.update(i, r)[g];
+    } else if g == i {
+        assert out.update(i, r)[g] == r;
+    }
+}
+lemma describe(
+    expected: Seq<usize>,
+    s: Seq<Span>,
+    ids: Seq<usize>,
+    c: Seq<Case>,
+    t: Seq<usize>,
+    r: Report,
+    i: int,
+    a: int,
+    b: int,
+    q: int,
+)
+    requires 0 <= i && i < s.len() && i < expected.len() && expected[i] == s[i].id
+    requires i > 0 ==> expected[i - 1] < expected[i]
+    requires 0 <= a
+        && a == rows(s, i)
+        && a < s[i].rows
+        && s[i].rows <= ids.len()
+        && ids.len() == c.len()
+    requires 0 <= b && b == samples(s, i) && b < s[i].samples && s[i].samples <= t.len()
+    requires space::exact(
+        ids.subrange(a, s[i].rows as int),
+        c.subrange(a, s[i].rows as int),
+        t.subrange(b, s[i].samples as int),
+        r,
+        q,
+    )
+    ensures matched(expected, s, ids, c, t, r, i, q)
+{}
+lemma words_window(pool: Seq<usize>, row: Seq<usize>, lo: int, hi: int)
+    requires 0 <= lo && lo + row.len() == hi && hi <= pool.len()
+    requires forall |j in 0..row.len()| row[j] == pool[lo + j]
+    ensures row == pool.subrange(lo, hi)
+{
+    let x = pool.subrange(lo, hi);
+    assert x.len() == row.len();
+    assert forall |j in 0..row.len()| row[j] == x[j] by {
+        words_at(pool, lo, hi, j);
+        assert x[j] == pool[lo + j];
+        assert row[j] == pool[lo + j];
+    };
+}
+lemma words_at(pool: Seq<usize>, lo: int, hi: int, j: int)
+    requires 0 <= lo && lo + j < hi && hi <= pool.len() && 0 <= j
+    ensures pool.subrange(lo, hi).len() == hi - lo
+    ensures pool.subrange(lo, hi)[j] == pool[lo + j]
+{
+    assert pool.subrange(lo, hi).len() == hi - lo;
+}
+lemma records_window(pool: Seq<Case>, row: Seq<Case>, lo: int, hi: int)
+    requires 0 <= lo && lo + row.len() == hi && hi <= pool.len()
+    requires forall |j in 0..row.len()| row[j] == pool[lo + j]
+    ensures row.len() == pool.subrange(lo, hi).len()
+    ensures forall |j in 0..row.len()| row[j] == pool.subrange(lo, hi)[j]
+{
+    let x = pool.subrange(lo, hi);
+    length(pool, lo, hi);
+    assert x.len() == row.len();
+    assert forall |j in 0..row.len()| row[j] == x[j] by {
+        records_at(pool, lo, hi, j);
+        assert x[j] == pool[lo + j];
+        assert row[j] == pool[lo + j];
+    };
+}
+lemma records_at(pool: Seq<Case>, lo: int, hi: int, j: int)
+    requires 0 <= lo && lo + j < hi && hi <= pool.len() && 0 <= j
+    ensures pool.subrange(lo, hi).len() == hi - lo
+    ensures pool.subrange(lo, hi)[j] == pool[lo + j]
+{
+    assert pool.subrange(lo, hi).len() == hi - lo;
+}
+lemma same(x: Case, y: Case)
+    requires x.id == y.id
+        && x.capacity == y.capacity
+        && x.reserved == y.reserved
+        && x.occupied == y.occupied
+        && x.end == y.end
+        && x.at == y.at
+        && x.peak == y.peak
+    ensures x == y
+{}
+lemma add(row: Seq<Case>, pool: Seq<Case>, lo: int, j: int)
+    requires 0 <= j && j < row.len() && 0 <= lo && lo + j < pool.len()
+    requires forall |k in 0..j| row[k] == pool[lo + k]
+    requires pool[lo + j] == row[j]
+    ensures forall |k in 0..j + 1| row[k] == pool[lo + k]
+{
+    assert forall |k in 0..j + 1| row[k] == pool[lo + k] by {
+        if k < j {
+            assert row[k] == pool[lo + k];
+        } else {
+            assert k == j;
+            assert row[j] == pool[lo + j];
+        }
+    };
+}
+lemma length(pool: Seq<Case>, lo: int, hi: int)
+    requires 0 <= lo && lo <= hi && hi <= pool.len()
+    ensures pool.subrange(lo, hi).len() == hi - lo
+{}
+// Only the queried case, its predecessor, the extrema witnesses
+// and the final end point are relevant in space::exact.
+lemma transfer(ids: Seq<usize>, a: Seq<Case>, b: Seq<Case>, t: Seq<usize>, r: Report, q: int)
+    requires space::exact(ids, a, t, r, q)
+    requires a.len() == b.len()
+    requires forall |j in 0..a.len()| a[j] == b[j]
+    ensures space::exact(ids, b, t, r, q)
+{
+    assert r.high < a.len() && r.low < a.len() && r.worst < a.len();
+    assert a[r.high] == b[r.high];
+    assert a[r.low] == b[r.low];
+    assert a[r.worst] == b[r.worst];
+    assert a[a.len() - 1] == b[a.len() - 1];
+    if 0 <= q && q < a.len() {
+        assert a[q] == b[q];
+        if q > 0 {
+            assert a[q - 1] == b[q - 1];
+        }
+    }
+}

@@ -1,0 +1,176 @@
+fn empty(known: usize, ok: bool) -> Envelope
+    ensures result.known == known && result.ok == ok && result.groups == 0
+    ensures result.keep == 0
+        && result.credit == usize::MAX
+        && result.low == usize::MAX
+        && result.high == usize::MAX
+{
+    Envelope {
+        ok: ok,
+        known: known,
+        keep: 0,
+        credit: usize::MAX,
+        low: usize::MAX,
+        high: usize::MAX,
+        groups: 0,
+    }
+}
+fn extend(pick: &[usize], out: &[Term], i: usize, e: Envelope) -> Envelope
+    requires pick.len() == out.len() && i < out.len()
+    requires prefix(pick, out, i as int, e)
+    ensures prefix(pick, out, i as int + 1, result)
+    ensures result.ok == e.ok && result.known == e.known
+{
+    if pick[i] != usize::MAX || out[i].head != i {
+        proof {
+            skip(pick@, out@, i as int, e);
+        }
+        return e;
+    }
+    let t = out[i];
+    let low = e.groups == 0 || t.credit < e.credit;
+    let high = e.groups == 0 || t.keep > e.keep;
+    let x = Envelope {
+        ok: e.ok,
+        known: e.known,
+        keep: if high { t.keep } else { e.keep },
+        credit: if low { t.credit } else { e.credit },
+        low: if low { i } else { e.low },
+        high: if high { i } else { e.high },
+        groups: e.groups + 1,
+    };
+    proof {
+        include(pick@, out@, i as int, e, x);
+    }
+    x
+}
+pub fn scan(pick: &[usize], out: &[Term], known: usize) -> Envelope {
+    if pick.len() != out.len() || known == usize::MAX {
+        return empty(known, false);
+    }
+    let mut e = empty(known, true);
+    let mut i = 0usize;
+    while i < out.len()
+        invariant prefix(pick, out, i as int, e)
+        invariant e.known == known && e.ok
+        decreases out.len() - i
+    {
+        e = extend(&pick, &out, i, e);
+        i = i + 1;
+    }
+    e
+}
+pub fn check(
+    p: &[Port],
+    keys: &[usize],
+    pick: &[usize],
+    a: &[Entry],
+    w: &[Label],
+    out: &[Term],
+    known: usize,
+    index: &mut [usize],
+) -> Envelope {
+    let ok = tight::check(&p, &keys, &pick, &a, &w, &out, known, &mut index);
+    if !ok {
+        return empty(known, false);
+    }
+    scan(&pick, &out, known)
+}
+pub fn bound(e: Envelope, need: usize, peak: usize) -> usize {
+    if !e.ok || e.groups == 0 {
+        return if e.ok { e.known } else { usize::MAX };
+    }
+    if need > e.credit || peak >= usize::MAX - e.keep {
+        return usize::MAX;
+    }
+    let total = e.keep + peak;
+    if e.known > total { e.known } else { total }
+}
+pub fn fits(e: Envelope, need: usize, peak: usize, room: usize) -> bool {
+    let k = bound(e, need, peak);
+    k <= room && room < usize::MAX
+}
+// The most demanding room and credit constraints arise at different
+// heads. Both are attained by aliases rather than the head rows.
+fn shared() -> bool {
+    let p = [
+        Port { owner: 0, slot: 0, depth: 24, kind: 3 },
+        Port { owner: 0, slot: 1, depth: 8, kind: 3 },
+        Port { owner: 1, slot: 2, depth: 32, kind: 3 },
+        Port { owner: 0, slot: 3, depth: 2, kind: 3 },
+        Port { owner: 2, slot: 4, depth: 4, kind: 3 },
+    ];
+    let keys = [7usize, 9, 7, 7, 9];
+    let u = usize::MAX;
+    let pick = [u, u, u, 0usize, u];
+    let a = [Entry { live: 16, via: u }, Entry { live: 96, via: u }, Entry { live: 8, via: u }];
+    let w = [Label { rank: u, peak: 14, hop: u, port: u }];
+    let mut out = [Term { head: 0, keep: 0, credit: 0 }; 5];
+    let mut idx = [u; 5];
+    let k = terms::solve(&p, &keys, &pick, &a, &w, &mut out, &mut idx, true);
+    let e = check(&p, &keys, &pick, &a, &w, &out, k, &mut idx);
+    if !e.ok
+        || k != 32
+        || e.groups != 2
+        || e.low != 1
+        || e.high != 0
+        || e.credit != 4
+        || e.keep != 128
+        || idx[0] != 2 {
+        return false;
+    }
+    proof {
+        exact(p, keys, pick, a, w, out, k as int, e, 4, 32, 160);
+        exact(p, keys, pick, a, w, out, k as int, e, 5, 32, 160);
+        exact(p, keys, pick, a, w, out, k as int, e, 4, 32, 159);
+        assert all_fit(p, pick, a, out, k as int, 4, 32, 160);
+        assert !all_fit(p, pick, a, out, k as int, 5, 32, 160);
+        assert !all_fit(p, pick, a, out, k as int, 4, 32, 159);
+    }
+    // A stale, conservatively inflated peak loses exactness.
+    out[0] = Term { head: 0, credit: 24, keep: 129 };
+    let bad = check(&p, &keys, &pick, &a, &w, &out, k, &mut idx);
+    !bad.ok
+        && bound(e, 4, 32) == 160
+        && fits(e, 4, 32, 160)
+        && !fits(e, 4, 32, 159)
+        && !fits(e, 5, 32, 160)
+        && !fits(bad, 0, 0, 512)
+}
+example shared() admits true;
+
+fn limits() -> bool {
+    let u = usize::MAX;
+    let pick = [u, u, u];
+    let out = [
+        Term { head: 0, credit: 1, keep: 1 },
+        Term { head: 1, credit: 0, keep: 2 },
+        Term { head: 2, credit: 0, keep: 2 },
+    ];
+    let x = scan(&pick, &out, 17);
+    let short = scan(&pick[0..2], &out, 0);
+    let huge = scan(&pick, &out, u);
+    let paid = [0usize; 3];
+    let y = scan(&paid, &out, 21);
+    x.ok
+        && x.groups == 3
+        && x.low == 1
+        && x.high == 1
+        && bound(x, 0, 3) == 17
+        && !fits(x, 0, 3, 16)
+        && bound(x, 0, u - 3) == u - 1
+        && bound(x, 0, u - 2) == u
+        && bound(x, 0, u) == u
+        && !fits(x, 0, 0, u)
+        && !short.ok
+        && !huge.ok
+        && bound(short, 0, 0) == u
+        && y.ok
+        && y.groups == 0
+        && y.low == u
+        && y.high == u
+        && bound(y, u, u) == 21
+        && fits(y, u, u, 21)
+        && !fits(y, 0, 0, 20)
+}
+example limits() admits true;

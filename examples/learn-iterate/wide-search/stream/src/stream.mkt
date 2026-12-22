@@ -1,0 +1,469 @@
+fn valid(log: &[Sample]) -> bool {
+    if log.len() == 0 || log[0].first != 0 || log[0].last != 0 {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < log.len()
+        invariant i <= log.len()
+        decreases log.len() - i
+    {
+        let x = log[i];
+        if x.first > x.last || (i > 0 && x.first == 0) || x.value.lo > x.value.hi {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+fn intersect(a: Band, b: Band) -> Band
+    ensures result.lo <= result.hi ==> wander::inside(a, result) && wander::inside(b, result)
+    ensures result.lo > result.hi ==> (a.lo > a.hi || b.lo > b.hi || a.hi < b.lo || b.hi < a.lo)
+{
+    Band { lo: if a.lo > b.lo { a.lo } else { b.lo }, hi: if a.hi < b.hi { a.hi } else { b.hi } }
+}
+fn missing(code: u8, tried: usize) -> Model
+    ensures result.status == code && result.tried == tried
+{
+    Model { status: code, states: 0, entry: 0, tried: tried }
+}
+fn reset(sensor: &mut [Band])
+    ensures sensor.len() == old(sensor).len()
+{
+    let n = sensor.len();
+    let mut i = 0usize;
+    while i < n
+        invariant i <= n && sensor.len() == n
+        decreases n - i
+    {
+        sensor[i] = Band { lo: i64::MIN, hi: i64::MAX };
+        i = i + 1;
+    }
+}
+
+fn conflict(log: &[Sample], x: &[Visit], i: usize) -> usize
+    requires i < log.len() && x.len() == log.len()
+    ensures result < i ==> clash(log, x, result as int, i as int)
+{
+    let mut k = i;
+    while k > 0
+        invariant k <= i
+        decreases k
+    {
+        k = k - 1;
+        if x[k].state == x[i].state
+            && (log[k].value.hi < log[i].value.lo || log[i].value.hi < log[k].value.lo) {
+            return k;
+        }
+    }
+    i
+}
+fn write(x: &mut [Visit], i: usize, w: Visit)
+    requires i < x.len()
+    ensures x.len() == old(x).len()
+    ensures x == old(x).update(i, w)
+    ensures x[i] == w
+{
+    x[i] = w;
+}
+fn record(
+    log: &[Sample],
+    x: &mut [Visit],
+    n: usize,
+    a: usize,
+    i: usize,
+    t: usize,
+    s: usize,
+    saved: Band,
+    ghost v: Seq<Visit>,
+    ghost b: Seq<Band>,
+    ghost m: Model,
+)
+    requires i < log.len() && x.len() == log.len()
+    requires race(log, v, b, m, n as int, a as int) ==> ready(log, x, v, m, i as int, t as int)
+    requires i == 0 ==> s == 0
+    requires i > 0 ==> s == wander::target(n as int, a as int, x[i - 1].state as int, t as int)
+    ensures x.len() == old(x).len()
+    ensures race(log, v, b, m, n as int, a as int) ==> order(log, x, v, m, i as int + 1) <= 0
+{
+    ghost let prior = x@;
+    let w = Visit { state: s, delay: t, saved: saved };
+    write(&mut x, i, w);
+    proof {
+        if race(log, v, b, m, n as int, a as int) {
+            if i > 0 {
+                at(prior, x, w, i as int, i as int - 1);
+            }
+            assert x[i].state == s && x[i].delay == t;
+            frame(log, prior, x, v, m, w, i as int, i as int);
+            assert landed(x, n as int, a as int, i as int);
+            push(log, x, v, b, m, i as int);
+        }
+    }
+}
+// Undo sensor intersections until we find a remaining sibling. A
+// cursor never wraps, even when the last permissible delay is MAX.
+fn rewind(
+    log: &[Sample],
+    x: &[Visit],
+    sensor: &mut [Band],
+    n: usize,
+    a: usize,
+    depth: usize,
+    ghost v: Seq<Visit>,
+    ghost b: Seq<Band>,
+    ghost m: Model,
+) -> Next
+    requires a < n && n <= sensor.len() && depth <= log.len() && x.len() == log.len()
+    requires race(log, v, b, m, n as int, a as int) ==> order(log, x, v, m, depth as int) < 0
+    ensures sensor.len() == old(sensor).len()
+    ensures result.code == 1 ==> !race(log, v, b, m, n as int, a as int)
+    ensures result.code == 2 ==> result.row < log.len()
+    ensures result.code == 2 && race(log, v, b, m, n as int, a as int)
+        ==> ready(log, x, v, m, result.row as int, result.delay as int)
+{
+    let mut k = depth;
+    while k > 0
+        invariant k <= log.len() && sensor.len() == old(sensor).len()
+        invariant race(log, v, b, m, n as int, a as int) ==> order(log, x, v, m, k as int) < 0
+        decreases k
+    {
+        let j = k - 1;
+        let w = x[j];
+        if w.state >= n {
+            return Next { code: 0, row: 0, delay: 0 };
+        }
+        sensor[w.state] = w.saved;
+        if j == 0 {
+            proof {
+                if race(log, v, b, m, n as int, a as int) {
+                    retreat(log, x, v, b, m, 0, 0);
+                }
+            }
+            return Next { code: 1, row: 0, delay: 0 };
+        }
+        let r = log[j];
+        let prev = x[j - 1].state;
+        if prev >= n || r.first == 0 || r.first > r.last {
+            return Next { code: 0, row: 0, delay: 0 };
+        }
+        let end = window::cutoff(n, a, prev, r.first, r.last);
+        proof {
+            if race(log, v, b, m, n as int, a as int) {
+                retreat(log, x, v, b, m, j as int, end as int);
+            }
+        }
+        if w.delay < end {
+            return Next { code: 2, row: j, delay: w.delay + 1 };
+        }
+        k = j;
+    }
+    Next { code: 1, row: 0, delay: 0 }
+}
+fn orbit(
+    log: &[Sample],
+    x: &mut [Visit],
+    sensor: &mut [Band],
+    n: usize,
+    a: usize,
+    start: usize,
+    fuel: usize,
+    ghost v: Seq<Visit>,
+    ghost b: Seq<Band>,
+    ghost m: Model,
+) -> Model
+    requires 0 < log.len() && x.len() == log.len() && a < n && n <= sensor.len() && start < fuel
+    ensures x.len() == old(x).len() && sensor.len() == old(sensor).len()
+    ensures result.status <= 3 && result.tried <= fuel
+    ensures result.status == 1 ==> !race(log, v, b, m, n as int, a as int) && result.tried > start
+    ensures result.status == 2 ==> result.states == n && wander::explains(log, x, sensor, result)
+{
+    let mut tried = start;
+    let mut i = 0usize;
+    let mut t = 0usize;
+    while tried < fuel
+        invariant start <= tried && tried <= fuel
+        invariant x.len() == log.len() && i < log.len() && sensor.len() == old(sensor).len()
+        invariant race(log, v, b, m, n as int, a as int) ==> ready(log, x, v, m, i as int, t as int)
+        decreases fuel - tried
+    {
+        tried = tried + 1;
+        let mut s = 0usize;
+        if i > 0 {
+            let prev = x[i - 1].state;
+            if prev >= n {
+                return missing(0, tried);
+            }
+            s = wander::advance(n, a, prev, t);
+        }
+        let saved = sensor[s];
+        let band = intersect(saved, log[i].value);
+        record(&log, &mut x, n, a, i, t, s, saved, v, b, m);
+        sensor[s] = band;
+        if band.lo <= band.hi {
+            if i + 1 == log.len() {
+                let answer = Model { status: 2, states: n, entry: a, tried: tried };
+                if wander::check(&log, &x, &sensor, answer) {
+                    return answer;
+                }
+                return missing(0, tried);
+            }
+            i = i + 1;
+            t = log[i].first;
+            proof {
+                if race(log, v, b, m, n as int, a as int) {
+                    normalize(log, v, b, m, i as int);
+                }
+            }
+            continue;
+        }
+        // The cache is only a hint. Check a concrete disjoint pair
+        // before discarding the entire subtree at this prefix.
+        let j = conflict(&log, &x, i);
+        if j >= i {
+            return missing(0, tried);
+        }
+        proof {
+            if race(log, v, b, m, n as int, a as int) {
+                blocked(log, x, v, b, m, i as int, j as int);
+            }
+        }
+        let next = rewind(&log, &x, &mut sensor, n, a, i + 1, v, b, m);
+        if next.code == 1 {
+            return missing(1, tried);
+        }
+        if next.code != 2 {
+            return missing(0, tried);
+        }
+        i = next.row;
+        t = next.delay;
+    }
+    missing(3, tried)
+}
+fn lower(
+    log: &[Sample],
+    scratch: &mut [usize],
+    fast: bool,
+    ghost v: Seq<Visit>,
+    ghost b: Seq<Band>,
+    ghost m: Model,
+) -> usize
+    requires log.len() > 0 && scratch.len() == log.len()
+    ensures scratch.len() == old(scratch).len()
+    ensures result > 0 && result <= log.len()
+    ensures wander::explains(log, v, b, m) ==> result <= m.states
+{
+    if !fast {
+        return 1;
+    }
+    let c = unitcut::bound(&log, true);
+    proof {
+        if wander::explains(log, v, b, m) {
+            unitcut::safe(log, c, v, b, m);
+        }
+    }
+    if c.size == log.len() {
+        return c.size;
+    }
+    let d = packing::bound(&log, &mut scratch, true);
+    proof {
+        if wander::explains(log, v, b, m) {
+            packing::safe(log, scratch, d as int, v, b, m);
+        }
+    }
+    if c.size > d { c.size } else { d }
+}
+pub fn certify(
+    log: &[Sample],
+    path: &mut [Visit],
+    sensor: &mut [Band],
+    scratch: &mut [usize],
+    fuel: usize,
+    fast: bool,
+    ghost v: Seq<Visit>,
+    ghost b: Seq<Band>,
+    ghost m: Model,
+) -> Model {
+    if log.len() == 0 || path.len() != log.len() || scratch.len() != log.len() || !valid(&log) {
+        return missing(0, 0);
+    }
+    let cap = sensor.len();
+    let mut n = lower(&log, &mut scratch, fast, v, b, m);
+    if n > cap {
+        return missing(1, 0);
+    }
+    let mut a = 0usize;
+    let mut tried = 0usize;
+    reset(&mut sensor);
+    while tried < fuel
+        invariant tried <= fuel && a < n && n <= cap
+        invariant path.len() == log.len() && sensor.len() == cap
+        invariant wander::explains(log, v, b, m) ==> n < m.states || (n == m.states && a <= m.entry)
+        decreases fuel - tried
+    {
+        let answer = orbit(&log, &mut path, &mut sensor, n, a, tried, fuel, v, b, m);
+        if answer.status != 1 {
+            return answer;
+        }
+        tried = answer.tried;
+        if a + 1 < n {
+            a = a + 1;
+        } else if n < cap {
+            n = n + 1;
+            a = 0;
+        } else {
+            return missing(1, tried);
+        }
+    }
+    missing(3, tried)
+}
+pub fn learn(
+    log: &[Sample],
+    path: &mut [Visit],
+    sensor: &mut [Band],
+    scratch: &mut [usize],
+    fuel: usize,
+    fast: bool,
+) -> Model {
+    certify(
+        &log,
+        &mut path,
+        &mut sensor,
+        &mut scratch,
+        fuel,
+        fast,
+        [],
+        [],
+        Model { status: 0, states: 0, entry: 0, tried: 0 },
+    )
+}
+// Two possible first moves; the first fails at a later row.
+// At MAX the second move has to stay in the other phase.
+fn revisit(fast: bool) -> bool {
+    let p = Band { lo: -3, hi: 2 };
+    let q = Band { lo: 5, hi: 8 };
+    let r = Band { lo: 0, hi: 0 };
+    let log = [
+        Sample { first: 0, last: 0, value: p },
+        Sample { first: usize::MAX - 1, last: usize::MAX, value: q },
+        Sample { first: usize::MAX, last: usize::MAX, value: r },
+    ];
+    let blank = Visit { state: usize::MAX, delay: usize::MAX, saved: p };
+    let mut x = [blank; 3];
+    let mut b = [q; 2];
+    let mut idx = [usize::MAX; 3];
+    let rival = [
+        Visit { state: 0, delay: 0, saved: p },
+        Visit { state: 1, delay: usize::MAX, saved: q },
+        Visit { state: 0, delay: usize::MAX, saved: p },
+    ];
+    let table = [r, q];
+    let alt = Model { status: 2, states: 2, entry: 0, tried: 0 };
+    if !wander::check(&log, &rival, &table, alt) {
+        return false;
+    }
+    let m = certify(&log, &mut x, &mut b, &mut idx, 20, fast, rival, table, alt);
+    assert m.status != 1;
+    assert m.status == 2 ==> m.states <= 2;
+    if m.status != 2
+        || m.states != 2
+        || m.entry != 0
+        || x[1].delay != usize::MAX
+        || b[0].lo != 0
+        || b[0].hi != 0
+        || m.tried == 0 {
+        return false;
+    }
+    let short = learn(&log, &mut x, &mut b, &mut idx, m.tried - 1, fast);
+    if short.status != 3 || short.tried != m.tried - 1 {
+        return false;
+    }
+    let exact = learn(&log, &mut x, &mut b, &mut idx, m.tried, fast);
+    exact.status == 2 && exact.tried == m.tried && wander::check(&log, &x, &b, exact)
+}
+example revisit(true) admits true;
+example revisit(false) admits true;
+
+fn fixed(fast: bool) -> bool {
+    let p = Band { lo: 0, hi: 0 };
+    let q = Band { lo: 1, hi: 1 };
+    let mut log = [
+        Sample { first: 0, last: 0, value: p },
+        Sample { first: 1, last: 1, value: q },
+        Sample { first: 1, last: 1, value: q },
+    ];
+    let mut x = [Visit { state: 0, delay: 0, saved: p }; 3];
+    let mut tab = [p; 3];
+    let mut tmp = [0usize; 3];
+    let m = learn(&log, &mut x, &mut tab, &mut tmp, 16, fast);
+    if m.status != 2 || m.states != 2 || m.entry != 1 || x[2].state != 1 {
+        return false;
+    }
+    log[1] = Sample { first: 1, last: 1, value: p };
+    let no = learn(&log, &mut x, &mut tab[0..2], &mut tmp, 16, fast);
+    if no.status != 1 || (fast && no.tried != 0) {
+        return false;
+    }
+    let yes = learn(&log, &mut x, &mut tab, &mut tmp, 16, fast);
+    yes.status == 2 && yes.states == 3 && (!fast || yes.tried == 3)
+}
+example fixed(true) admits true;
+example fixed(false) admits true;
+
+// An interval overlap on the middle visit cannot mask two disjoint
+// readings at the same state. Exhaustion needs the very last tick.
+fn backtrack() -> bool {
+    let a = Band { lo: 0, hi: 1 };
+    let b = Band { lo: 1, hi: 4 };
+    let c = Band { lo: 2, hi: 3 };
+    let log = [
+        Sample { first: 0, last: 0, value: a },
+        Sample { first: 2, last: 2, value: b },
+        Sample { first: 2, last: 2, value: c },
+        Sample { first: 2, last: 2, value: a },
+    ];
+    let mut x = [Visit { state: 0, delay: 0, saved: c }; 4];
+    let mut tab = [a; 2];
+    let mut tmp = [0usize; 4];
+    let m = learn(&log, &mut x, &mut tab, &mut tmp, 32, true);
+    if m.status != 1 || m.tried == 0 {
+        return false;
+    }
+    let no = learn(&log, &mut x, &mut tab, &mut tmp, m.tried - 1, true);
+    let yes = learn(&log, &mut x, &mut tab, &mut tmp, m.tried, true);
+    no.status == 3 && yes.status == 1
+}
+example backtrack() admits true;
+
+fn edges() -> bool {
+    let all = Band { lo: i64::MIN, hi: i64::MAX };
+    let mut x = [Visit { state: 0, delay: 0, saved: all }; 2];
+    let mut tab = [all; 1];
+    let mut tmp = [0usize; 2];
+    let mut log = [
+        Sample { first: 0, last: 0, value: all },
+        Sample { first: 1, last: usize::MAX, value: all },
+    ];
+    let zero = learn(&log, &mut x, &mut tab[0..0], &mut tmp, 0, true);
+    let budget = learn(&log, &mut x, &mut tab, &mut tmp, 0, true);
+    let ok = learn(&log, &mut x, &mut tab, &mut tmp, 2, true);
+    if zero.status != 1 || budget.status != 3 || ok.status != 2 || ok.states != 1 {
+        return false;
+    }
+    let a = learn(&log, &mut x[0..1], &mut tab, &mut tmp, 2, true);
+    let b = learn(&log, &mut x, &mut tab, &mut tmp[0..1], 2, false);
+    log[1] = Sample { first: 0, last: 1, value: all };
+    let c = learn(&log, &mut x, &mut tab, &mut tmp, 2, true);
+    log[1] = Sample { first: 2, last: 1, value: all };
+    let d = learn(&log, &mut x, &mut tab, &mut tmp, 2, true);
+    log[1] = Sample { first: 1, last: 1, value: Band { lo: 1, hi: 0 } };
+    let e = learn(&log, &mut x, &mut tab, &mut tmp, 2, true);
+    log[0] = Sample { first: 1, last: 1, value: all };
+    let f = learn(&log, &mut x, &mut tab, &mut tmp, 2, false);
+    a.status == 0
+        && b.status == 0
+        && c.status == 0
+        && d.status == 0
+        && e.status == 0
+        && f.status == 0
+}
+example edges() admits true;

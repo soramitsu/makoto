@@ -1,0 +1,641 @@
+fn put(tab: &mut [Band], s: usize, w: Band)
+    requires s < tab.len()
+    ensures tab.len() == old(tab).len() && tab == old(tab).update(s, w) && tab[s] == w
+{
+    tab[s] = w;
+}
+fn wide() -> Band
+    ensures result.lo == i64::MIN && result.hi == i64::MAX
+{
+    Band { lo: i64::MIN, hi: i64::MAX }
+}
+fn reset(tab: &mut [Band], n: usize)
+    requires n <= tab.len()
+    ensures tab.len() == old(tab).len() && (forall |i in 0..n| open_at(tab, i))
+{
+    let mut j = 0usize;
+    while j < n
+        invariant j <= n && tab.len() == old(tab).len()
+        invariant forall |k in 0..j| open_at(tab, k)
+        decreases n - j
+    {
+        ghost let before = tab@;
+        let w = wide();
+        put(&mut tab, j, w);
+        proof {
+            assert open_at(tab, j as int);
+            extended(before, tab, j as int, w);
+        }
+        j = j + 1;
+    }
+}
+fn meet(x: Band, y: Band) -> Band
+    ensures result.lo == (if x.lo > y.lo { x.lo } else { y.lo })
+        && result.hi == (if x.hi < y.hi { x.hi } else { y.hi })
+{
+    Band { lo: if x.lo > y.lo { x.lo } else { y.lo }, hi: if x.hi < y.hi { x.hi } else { y.hi } }
+}
+fn force(tab: &mut [Band], n: usize, s: usize, z: Band, ghost b: Seq<Band>, ghost active: bool)
+    requires s < n && n <= tab.len()
+    requires active ==> keeps(tab, b, n as int) && z.lo <= b[s].lo && b[s].lo <= z.hi
+    ensures tab.len() == old(tab).len()
+    ensures active ==> keeps(tab, b, n as int)
+{
+    ghost let prior = tab@;
+    let w = meet(tab[s], z);
+    put(&mut tab, s, w);
+    proof {
+        if active {
+            kept(prior, b, n as int, s as int);
+            narrow(prior[s], z, w, b[s].lo as int);
+            assert holds(tab, b, s as int);
+            retain(prior, tab, b, n as int, s as int, w);
+        }
+    }
+}
+fn mark(
+    mem: &mut [usize],
+    base: usize,
+    n: usize,
+    s: usize,
+    dest: usize,
+    apart: bool,
+    ghost oldrow: int,
+    ghost d: int,
+)
+    requires 0 <= oldrow
+        && oldrow < base
+        && base <= mem.len()
+        && n <= mem.len() - base
+        && s < n
+        && dest < n
+    ensures mem.len() == old(mem).len() && mem[oldrow] == old(mem)[oldrow]
+    ensures present(old(mem), base as int, n as int, d) ==> present(mem, base as int, n as int, d)
+    ensures d == dest && (!apart || d != s) ==> present(mem, base as int, n as int, d)
+{
+    if !apart || dest != s {
+        mem[base + dest] = s;
+    }
+}
+// Enumerate at most one copy of the cycle, even at MAX. One parent
+// suffices for a reachability proof. Final reconstruction is checked
+// separately, since an ambiguous parent may constrain a shared sensor.
+fn send(
+    mem: &mut [usize],
+    base: usize,
+    n: usize,
+    a: usize,
+    s: usize,
+    z: Sample,
+    apart: bool,
+    ghost oldrow: int,
+    ghost d: int,
+    ghost t: int,
+)
+    requires a < n && s < n && base <= mem.len() && n <= mem.len() - base
+    requires z.first > 0 && z.first <= z.last && 0 <= oldrow && oldrow < base
+    ensures mem.len() == old(mem).len() && mem[oldrow] == old(mem)[oldrow]
+    ensures present(old(mem), base as int, n as int, d)
+        || (aims(n as int, a as int, s as int, z, d, t) && (!apart || d != s))
+        ==> present(mem, base as int, n as int, d)
+{
+    let end = window::cutoff(n, a, s, z.first, z.last);
+    let mut time = z.first;
+    while time <= end
+        invariant z.first <= time && time <= end && mem.len() == old(mem).len()
+        invariant mem[oldrow] == old(mem)[oldrow]
+        invariant present(old(mem), base as int, n as int, d)
+            || (aims(n as int, a as int, s as int, z, d, t) && (!apart || d != s) && t < time)
+            ==> present(mem, base as int, n as int, d)
+        decreases end - time + 1
+    {
+        let dest = wander::advance(n, a, s, time);
+        mark(&mut mem, base, n, s, dest, apart, oldrow, d);
+        if time == end {
+            return;
+        }
+        time = time + 1;
+    }
+}
+fn expand(
+    mem: &mut [usize],
+    base: usize,
+    n: usize,
+    a: usize,
+    z: Sample,
+    apart: bool,
+    ghost src: int,
+    ghost d: int,
+    ghost t: int,
+)
+    requires a < n && n <= base && base <= mem.len() && n <= mem.len() - base
+    requires z.first > 0 && z.first <= z.last
+    requires 0 <= src && src < n && (!apart || d != src)
+    ensures mem.len() == old(mem).len()
+    ensures present(old(mem), base as int - n, n as int, src)
+        && aims(n as int, a as int, src, z, d, t)
+        ==> present(mem, base as int, n as int, d)
+{
+    ghost let prior = base as int - n + src;
+    let mut j = 0usize;
+    while j < n
+        invariant j <= n && mem.len() == old(mem).len() && mem[prior] == old(mem)[prior]
+        decreases n - j
+    {
+        mem[base + j] = n;
+        j = j + 1;
+    }
+    let mut s = 0usize;
+    while s < n
+        invariant s <= n && mem.len() == old(mem).len() && mem[prior] == old(mem)[prior]
+        invariant src < s
+            && present(old(mem), base as int - n, n as int, src)
+            && aims(n as int, a as int, src, z, d, t)
+            ==> present(mem, base as int, n as int, d)
+        decreases n - s
+    {
+        if mem[base - n + s] < n {
+            send(&mut mem, base, n, a, s, z, apart, prior, d, t);
+        }
+        s = s + 1;
+    }
+}
+fn filter(mem: &mut [usize], base: usize, n: usize, tab: &[Band], z: Band, ghost d: int) -> Front
+    requires base <= mem.len() && n <= mem.len() - base && n <= tab.len()
+    requires d >= 0
+        ==> d < n
+            && present(mem, base as int, n as int, d)
+            && tab[d].lo <= z.hi
+            && z.lo <= tab[d].hi
+    ensures mem.len() == old(mem).len()
+    ensures d >= 0
+        ==> present(mem, base as int, n as int, d)
+            && result.first < n
+            && (result.many || result.first == d)
+{
+    let mut s = 0usize;
+    let mut top = n;
+    let mut many = false;
+    while s < n
+        invariant s <= n && mem.len() == old(mem).len()
+        invariant d >= 0 ==> present(mem, base as int, n as int, d)
+        invariant 0 <= d && d < s ==> top < n && (many || top == d)
+        invariant top <= n
+        decreases n - s
+    {
+        if mem[base + s] < n {
+            if tab[s].lo > z.hi || z.lo > tab[s].hi {
+                proof {
+                    assert d != s;
+                }
+                mem[base + s] = n;
+                proof {
+                    assert d >= 0 ==> present(mem, base as int, n as int, d);
+                }
+            } else if top == n {
+                top = s;
+            } else {
+                many = true;
+            }
+        }
+        s = s + 1;
+    }
+    Front { first: top, many: many }
+}
+fn go(
+    log: &[Sample],
+    i: usize,
+    mem: &mut [usize],
+    base: usize,
+    tab: &mut [Band],
+    n: usize,
+    a: usize,
+    ghost v: Seq<Visit>,
+    ghost b: Seq<Band>,
+    ghost m: Model,
+) -> usize
+    requires a < n && n <= tab.len() && n <= base && base <= mem.len() && n <= mem.len() - base
+    requires 0 < i && i < log.len() && log[i].first > 0 && log[i].first <= log[i].last
+    requires race(log, v, b, m, n as int, a as int)
+        ==> keeps(tab, b, n as int)
+            && present(mem, base as int - n, n as int, v[i - 1].state as int)
+    ensures tab.len() == old(tab).len() && mem.len() == old(mem).len()
+    ensures race(log, v, b, m, n as int, a as int)
+        ==> result < n
+            && keeps(tab, b, n as int)
+            && present(mem, base as int, n as int, v[i].state as int)
+{
+    ghost let live = race(log, v, b, m, n as int, a as int);
+    ghost let prior = if live { v[i - 1].state as int } else { 0 };
+    ghost let goal = if live { v[i].state as int } else { -1 };
+    ghost let t = choice(log, v, m, i as int);
+    proof {
+        if live {
+            observe(log, v, b, m, i as int - 1);
+            observe(log, v, b, m, i as int);
+            normalize(log, v, b, m, i as int);
+            unsigned(v[i - 1].state);
+            unsigned(v[i].state);
+            kept(tab, b, n as int, goal);
+            assert aims(n as int, a as int, prior, log[i], goal, t);
+            wander::prune(log[i].value, tab[goal], b[goal].lo as int);
+        }
+    }
+    let apart = log[i - 1].value.hi < log[i].value.lo || log[i].value.hi < log[i - 1].value.lo;
+    proof {
+        if live && prior == goal {
+            assert b[goal].lo == b[prior].lo;
+            assert !apart;
+        }
+    }
+    expand(&mut mem, base, n, a, log[i], apart, prior, goal, t);
+    let q = filter(&mut mem, base, n, &tab, log[i].value, goal);
+    if q.first < n && !q.many {
+        force(&mut tab, n, q.first, log[i].value, b, live);
+    }
+    q.first
+}
+fn initial(mem: &mut [usize], n: usize)
+    requires n > 0 && n <= mem.len()
+    ensures mem.len() == old(mem).len() && present(mem, 0, n as int, 0)
+{
+    mem[0] = 0;
+    let mut i = 1usize;
+    while i < n
+        invariant 1 <= i && i <= n && mem.len() == old(mem).len() && mem[0] == 0
+        decreases n - i
+    {
+        mem[i] = n;
+        i = i + 1;
+    }
+}
+// Reconstruct a concrete delay with no cumulative timestamp and no
+// sentinel in the legal positive range.
+fn recover(n: usize, a: usize, s: usize, d: usize, z: Sample) -> usize
+    requires a < n && s < n
+{
+    if z.first == 0 || z.first > z.last {
+        return 0;
+    }
+    let end = window::cutoff(n, a, s, z.first, z.last);
+    let mut t = z.first;
+    while t <= end
+        invariant z.first <= t && t <= end
+        decreases end - t + 1
+    {
+        if wander::advance(n, a, s, t) == d {
+            return t;
+        }
+        if t == end {
+            return 0;
+        }
+        t = t + 1;
+    }
+    0
+}
+fn trace(
+    log: &[Sample],
+    x: &mut [Visit],
+    tab: &mut [Band],
+    mem: &[usize],
+    at: usize,
+    last: usize,
+    m: Model,
+) -> bool
+    requires log.len() > 0 && x.len() == log.len() && m.entry < m.states && m.states <= tab.len()
+    ensures x.len() == old(x).len() && tab.len() == old(tab).len()
+    ensures result ==> wander::explains(log, x, tab, m)
+{
+    let mut i = log.len() - 1;
+    let mut s = last;
+    let mut k = at;
+    let n = m.states;
+    while i > 0
+        invariant i < log.len() && tab.len() == old(tab).len() && x.len() == log.len()
+        decreases i
+    {
+        if s >= n || k < n || k > mem.len() || n > mem.len() - k {
+            return false;
+        }
+        let prev = mem[k + s];
+        if prev >= n {
+            return false;
+        }
+        let time = recover(n, m.entry, prev, s, log[i]);
+        if time == 0 {
+            return false;
+        }
+        let b = meet(tab[s], log[i].value);
+        if b.lo > b.hi {
+            return false;
+        }
+        x[i] = Visit { state: s, delay: time, saved: tab[s] };
+        tab[s] = b;
+        s = prev;
+        i = i - 1;
+        k = k - n;
+    }
+    if s != 0 {
+        return false;
+    }
+    x[0] = Visit { state: 0, delay: 0, saved: tab[0] };
+    wander::check(&log, &x, &tab, m)
+}
+fn orbit(
+    log: &[Sample],
+    path: &mut [Visit],
+    sensor: &mut [Band],
+    mem: &mut [usize],
+    n: usize,
+    a: usize,
+    tried: usize,
+    ghost v: Seq<Visit>,
+    ghost b: Seq<Band>,
+    ghost m: Model,
+) -> Model
+    requires log.len() > 0 && path.len() == log.len() && a < n && n <= sensor.len()
+    ensures path.len() == old(path).len()
+        && sensor.len() == old(sensor).len()
+        && mem.len() == old(mem).len()
+    ensures result.status <= 3
+    ensures result.status == 1 ==> !race(log, v, b, m, n as int, a as int)
+    ensures result.status == 2 ==> result.states == n && wander::explains(log, path, sensor, result)
+{
+    if n > mem.len() {
+        return missing(3, tried);
+    }
+    ghost let live = race(log, v, b, m, n as int, a as int);
+    reset(&mut sensor, n);
+    initial(&mut mem, n);
+    proof {
+        if live {
+            observe(log, v, b, m, 0);
+            open_all(sensor, b, n as int);
+        }
+    }
+    force(&mut sensor, n, 0, log[0].value, b, live);
+    let mut s = 0usize;
+    let mut k = 0usize;
+    let mut i = 1usize;
+    while i < log.len()
+        invariant i > 0 && i <= log.len() && k <= mem.len() && n <= mem.len() - k
+        invariant sensor.len() == old(sensor).len() && mem.len() == old(mem).len()
+        invariant live
+            ==> keeps(sensor, b, n as int)
+                && present(mem, k as int, n as int, v[i - 1].state as int)
+        decreases log.len() - i
+    {
+        if log[i].first == 0 || log[i].first > log[i].last {
+            return missing(0, tried);
+        }
+        k = k + n;
+        if n > mem.len() - k {
+            return missing(3, tried);
+        }
+        s = go(&log, i, &mut mem, k, &mut sensor, n, a, v, b, m);
+        if s >= n {
+            return missing(1, tried);
+        }
+        i = i + 1;
+    }
+    let fit = Model { status: 2, states: n, entry: a, tried: tried };
+    let ok = trace(&log, &mut path, &mut sensor, &mem, k, s, fit);
+    if ok { fit } else { missing(3, tried) }
+}
+fn valid(log: &[Sample]) -> bool {
+    if log.len() == 0 || log[0].first != 0 || log[0].last != 0 {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < log.len()
+        invariant i <= log.len()
+        decreases log.len() - i
+    {
+        let x = log[i];
+        if x.first > x.last || (i > 0 && x.first == 0) || x.value.lo > x.value.hi {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+fn missing(code: u8, tried: usize) -> Model
+    ensures result.status == code && result.tried == tried
+{
+    Model { status: code, states: 0, entry: 0, tried: tried }
+}
+pub fn learn(
+    log: &[Sample],
+    path: &mut [Visit],
+    sensor: &mut [Band],
+    mem: &mut [usize],
+    fast: bool,
+    ghost v: Seq<Visit>,
+    ghost b: Seq<Band>,
+    ghost m: Model,
+) -> Model {
+    if log.len() == 0 || log.len() != path.len() || !valid(&log) {
+        return missing(0, 0);
+    }
+    let cap = sensor.len();
+    if cap == 0 {
+        return missing(1, 0);
+    }
+    if mem.len() < log.len() {
+        return missing(3, 0);
+    }
+    let mut n = 1usize;
+    if fast {
+        let easy = freefit::learn(
+            &log,
+            &mut path,
+            &mut sensor,
+            &mut mem[0..log.len()],
+            true,
+            v,
+            b,
+            m,
+        );
+        if easy.status != 3 {
+            return easy;
+        }
+        let cut = unitcut::bound(&log, true);
+        proof {
+            if wander::explains(log, v, b, m) {
+                unitcut::safe(log, cut, v, b, m);
+            }
+        }
+        n = if cut.size > easy.states { cut.size } else { easy.states };
+    }
+    let mut tried = 0usize;
+    while n <= cap
+        invariant n > 0
+            && path.len() == log.len()
+            && sensor.len() == cap
+            && mem.len() == old(mem).len()
+        invariant wander::explains(log, v, b, m) ==> n <= m.states
+        decreases cap as int - n + 1
+    {
+        let mut a = 0usize;
+        let mut open = false;
+        while a < n
+            invariant a <= n
+                && path.len() == log.len()
+                && sensor.len() == cap
+                && mem.len() == old(mem).len()
+            invariant wander::explains(log, v, b, m) && m.states == n && !open ==> a <= m.entry
+            decreases n - a
+        {
+            if tried < usize::MAX {
+                tried = tried + 1;
+            }
+            let r = orbit(&log, &mut path, &mut sensor, &mut mem, n, a, tried, v, b, m);
+            if r.status == 2 || r.status == 0 {
+                return r;
+            }
+            if r.status != 1 {
+                open = true;
+            } else {
+                proof {
+                    assert !race(log, v, b, m, n as int, a as int);
+                    if wander::explains(log, v, b, m) && m.states == n && !open {
+                        assert a < m.entry;
+                    }
+                }
+            }
+            a = a + 1;
+        }
+        if open {
+            return missing(3, tried);
+        }
+        if n == cap {
+            return missing(1, tried);
+        }
+        n = n + 1;
+    }
+    missing(1, tried)
+}
+pub fn finish(
+    log: &[Sample],
+    path: &mut [Visit],
+    sensor: &mut [Band],
+    mem: &mut [usize],
+    fuel: usize,
+    ghost v: Seq<Visit>,
+    ghost b: Seq<Band>,
+    ghost m: Model,
+) -> Model {
+    let candidate = learn(&log, &mut path, &mut sensor, &mut mem, true, v, b, m);
+    if candidate.status != 3 || mem.len() < log.len() {
+        return candidate;
+    }
+    ticket::learn(&log, &mut path, &mut sensor, &mut mem[0..log.len()], fuel, true, v, b, m)
+}
+spec fn seed() -> Model {
+    Model { status: 0, states: 0, entry: 0, tried: 0 }
+}
+fn blank() -> Visit {
+    Visit { state: 0, delay: 0, saved: wide() }
+}
+fn reading(first: usize, last: usize, value: i64) -> Sample {
+    Sample { first: first, last: last, value: Band { lo: value, hi: value } }
+}
+
+// The initial three fixed visits learn both labels of a two-cycle.
+// Masks make the tail's phase uncertain. Two zeros a tick apart then
+// rule out both entries. A three-cycle admits a checked witness.
+fn anchored(fast: bool) -> bool {
+    let skip = Sample { first: 1, last: usize::MAX, value: wide() };
+    let log = [
+        reading(0, 0, 0),
+        reading(1, 1, 1),
+        reading(1, 1, 0),
+        skip,
+        skip,
+        reading(1, usize::MAX, 0),
+        reading(1, 1, 0),
+    ];
+    let mut path = [blank(); 7];
+    let mut sensor = [wide(); 3];
+    let mut mem = [usize::MAX; 21];
+    let no = learn(&log, &mut path, &mut sensor[0..2], &mut mem, fast, [], [], seed());
+    let yes = learn(&log, &mut path, &mut sensor, &mut mem, fast, [], [], seed());
+    no.status == 1 && yes.status == 2 && yes.states == 3 && wander::check(&log, &path, &sensor, yes)
+}
+example anchored(true) admits true;
+example anchored(false) admits true;
+
+// A repeated marker fixes the clock, but leaves two bits unknown.
+// Merging predecessors can choose contradictory labels. The solver
+// must report uncertainty so that the caller may opt into branching.
+fn ambiguity() -> bool {
+    let x = Sample { first: 1, last: 1, value: Band { lo: 0, hi: 1 } };
+    let log = [
+        reading(0, 0, 2),
+        x,
+        x,
+        reading(1, 1, 2),
+        reading(1, 3, 0),
+        reading(1, 3, 1),
+        reading(1, 3, 0),
+        reading(1, 3, 0),
+    ];
+    let mut path = [blank(); 8];
+    let mut sensor = [wide(); 3];
+    let mut mem = [0usize; 24];
+    let open = learn(&log, &mut path, &mut sensor, &mut mem, true, [], [], seed());
+    let short = finish(&log, &mut path, &mut sensor, &mut mem, 0, [], [], seed());
+    let fit = finish(&log, &mut path, &mut sensor, &mut mem, 1024, [], [], seed());
+    open.status == 3
+        && short.status == 3
+        && fit.status == 2
+        && fit.states == 3
+        && wander::check(&log, &path, &sensor, fit)
+}
+example ambiguity() admits true;
+
+fn extreme() -> bool {
+    let p = reading(0, 0, i64::MIN);
+    let q = reading(1, 1, i64::MAX);
+    let log = [p, q, reading(usize::MAX, usize::MAX, i64::MIN)];
+    let mut path = [blank(); 3];
+    let mut sensor = [wide(); 2];
+    let mut mem = [0usize; 6];
+    let too_small = learn(&log, &mut path, &mut sensor, &mut mem[0..5], false, [], [], seed());
+    let m = learn(&log, &mut path, &mut sensor, &mut mem, false, [], [], seed());
+    if m.status != 2 || m.entry != 0 || path[2].delay != usize::MAX || too_small.status != 3 {
+        return false;
+    }
+    let mut other = [blank(); 3];
+    let mut output = [wide(); 2];
+    let rival = learn(&log, &mut other, &mut output, &mut mem, true, path, sensor, m);
+    assert m.status != 2 || rival.status != 1;
+    rival.status == 2 && rival.states == 2
+}
+example extreme() admits true;
+
+fn shapes() -> bool {
+    let mut log = [reading(0, 0, 1), reading(1, 1, 1)];
+    let mut x = [blank(); 2];
+    let mut tab = [wide(); 1];
+    let mut mem = [0usize; 2];
+    let a = learn(&log, &mut x, &mut tab, &mut mem, true, [], [], seed());
+    let b = learn(&log, &mut x, &mut tab[0..0], &mut mem, false, [], [], seed());
+    let c = finish(&log, &mut x, &mut tab, &mut mem[0..1], 256, [], [], seed());
+    let d = learn(&log, &mut x[0..1], &mut tab, &mut mem, false, [], [], seed());
+    log[1] = reading(3, 2, 1);
+    let e = learn(&log, &mut x, &mut tab, &mut mem, true, [], [], seed());
+    log[1] = reading(0, 0, 1);
+    let f = learn(&log, &mut x, &mut tab, &mut mem, false, [], [], seed());
+    log[1] = Sample { first: 1, last: 1, value: Band { lo: 1, hi: 0 } };
+    let g = learn(&log, &mut x, &mut tab, &mut mem, false, [], [], seed());
+    a.status == 2
+        && a.states == 1
+        && b.status == 1
+        && c.status == 3
+        && d.status == 0
+        && e.status == 0
+        && f.status == 0
+        && g.status == 0
+}
+example shapes() admits true;

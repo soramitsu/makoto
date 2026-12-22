@@ -1,0 +1,478 @@
+use frontier::Entry;
+use frontier::Port;
+use saturate::Label;
+use terms::Term;
+use provider::Receipt;
+
+use span::Step;
+
+// Two uses can share the same receipt. When 'mode' separates them,
+// an authentic packet can still be incomplete. The key and nonce
+// are deterministic test data and must never be used for deployment.
+fn fixture(mode: u8) -> bool {
+    let u = usize::MAX;
+    let p = [
+        Port { owner: 0, slot: 0, kind: 3, depth: 16 },
+        Port { owner: 0, slot: 1, kind: 3, depth: 16 },
+    ];
+    let other = if mode == 1 { 1usize } else { 0usize };
+    let keys = [0usize, other];
+    let pick = [u; 2];
+    let a = [Entry { live: 32, via: u }];
+    let w: [Label; 0] = [];
+    let t = [Term { head: 0, keep: 48, credit: 8 }, Term { head: other, keep: 48, credit: 8 }];
+    let bank = [
+        Receipt {
+            head: 0,
+            key: 0,
+            owner: 0,
+            slot: 0,
+            depth: 16,
+            kind: 3,
+            need: 8,
+            peak: 0,
+            first: 0,
+            len: 1,
+        },
+    ];
+    let c = [Step { kind: 6, arg: 0, bytes: if mode == 2 { 9usize } else { 8usize } }];
+    let d = [0usize];
+    let mut id = [39u8; 64];
+    let mut b = [0u8; 408];
+    let encoded = attest::encode(
+        &mut b,
+        &id,
+        1,
+        &p,
+        &keys,
+        &pick,
+        &a,
+        &w,
+        &t,
+        0,
+        48,
+        &bank,
+        &c,
+        &d,
+    );
+    if !encoded {
+        return false;
+    }
+    let key = [154u8; 32];
+    let mut sig = [0u8; 29];
+    let mut nonce = [0u8; 12];
+    sig[0] = mode;
+    nonce[0] = mode;
+    let data = [0u8];
+    let sealed = os_chacha_seal(&key, &nonce, &b, 408, &data, 1, &mut sig[12..29]);
+    if sealed != 17 {
+        return false;
+    }
+    if mode == 3 {
+        id[63] = 0;
+    }
+    // Keep the sealed packet fixed while changing a typed step or
+    // its caller. A different, cheaper program still needs its own proof.
+    let shown = [Step { kind: 6, arg: 0, bytes: if mode == 6 { 7usize } else { c[0].bytes } }];
+    let caller = [Entry { live: if mode == 7 { 31usize } else { 32usize }, via: u }];
+    if mode == 8 {
+        sig[28] = if sig[28] == 0 { 1u8 } else { 0u8 };
+    }
+    let mut work = [u; 2];
+    let expected = if mode == 4 { 1usize } else { 2usize };
+    let accepted = complete::check(
+        &key,
+        &sig,
+        &b,
+        &id,
+        1,
+        &p,
+        &keys,
+        &pick,
+        &caller,
+        &w,
+        &t,
+        0,
+        48,
+        &bank,
+        &shown,
+        &d,
+        &mut work,
+        mode != 5,
+        1,
+        expected,
+    );
+    accepted == (mode == 0 || mode == 5)
+}
+fn bytes(n: usize) -> Vec<u8>
+    uses alloc
+{
+    let mut v: Vec<u8> = vec_new();
+    let ok = vec_try_reserve(&mut v, n);
+    if !ok {
+        return v;
+    }
+    let mut i = 0usize;
+    while i < n
+        invariant i <= n && capacity(v) >= n
+        decreases n - i
+    {
+        if v.len() >= n {
+            return v;
+        }
+        vec_push(&mut v, 0u8);
+        i = i + 1;
+    }
+    v
+}
+
+fn indices(n: usize, keys: bool) -> Vec<usize>
+    uses alloc
+{
+    let mut v: Vec<usize> = vec_new();
+    let ok = vec_try_reserve(&mut v, n);
+    if !ok {
+        return v;
+    }
+    let mut i = 0usize;
+    while i < n
+        invariant i <= n && capacity(v) >= n
+        decreases n - i
+    {
+        if v.len() >= n {
+            return v;
+        }
+        vec_push(&mut v, if keys { i % 1635 } else { usize::MAX });
+        i = i + 1;
+    }
+    v
+}
+
+fn ports(n: usize) -> Vec<Port>
+    uses alloc
+{
+    let mut v: Vec<Port> = vec_new();
+    let ok = vec_try_reserve(&mut v, n);
+    if !ok {
+        return v;
+    }
+    let mut i = 0usize;
+    while i < n
+        invariant i <= n && capacity(v) >= n
+        decreases n - i
+    {
+        if v.len() >= n {
+            return v;
+        }
+        vec_push(&mut v, Port { owner: 0, slot: i, kind: 3, depth: 16 });
+        i = i + 1;
+    }
+    v
+}
+
+fn terms_for(n: usize) -> Vec<Term>
+    uses alloc
+{
+    let mut v: Vec<Term> = vec_new();
+    let ok = vec_try_reserve(&mut v, n);
+    if !ok {
+        return v;
+    }
+    let mut i = 0usize;
+    while i < n
+        invariant i <= n && capacity(v) >= n
+        decreases n - i
+    {
+        if v.len() >= n {
+            return v;
+        }
+        vec_push(&mut v, Term { head: i % 1635, keep: 48, credit: 8 });
+        i = i + 1;
+    }
+    v
+}
+
+fn receipts(n: usize) -> Vec<Receipt>
+    uses alloc
+{
+    let mut v: Vec<Receipt> = vec_new();
+    let ok = vec_try_reserve(&mut v, n);
+    if !ok {
+        return v;
+    }
+    let mut i = 0usize;
+    while i < n
+        invariant i <= n && capacity(v) >= n
+        decreases n - i
+    {
+        if v.len() >= n {
+            return v;
+        }
+        vec_push(
+            &mut v,
+            Receipt {
+                head: i,
+                key: i,
+                owner: 0,
+                slot: i,
+                kind: 3,
+                depth: 16,
+                need: 8,
+                peak: 0,
+                first: 0,
+                len: 1,
+            },
+        );
+        i = i + 1;
+    }
+    v
+}
+
+fn elapsed(
+    key: &[u8],
+    sig: &[u8],
+    msg: &[u8],
+    id: &[u8],
+    p: &[Port],
+    keys: &[usize],
+    pick: &[usize],
+    terms_in: &[Term],
+    bank: &[Receipt],
+    work: &mut [usize],
+    fast: bool,
+    rounds: usize,
+) -> i64
+    uses time
+    ensures work.len() == old(work).len()
+{
+    let a = [Entry { live: 32, via: usize::MAX }];
+    let w: [Label; 0] = [];
+    let c = [Step { kind: 6, arg: 0, bytes: 8 }];
+    let d = [0usize];
+    let mut j = 0usize;
+    let start = os_steady_ms();
+    while j < rounds
+        invariant j <= rounds && work.len() == old(work).len()
+        decreases rounds - j
+    {
+        let ok = complete::check(
+            &key,
+            &sig,
+            &msg,
+            &id,
+            1,
+            &p,
+            &keys,
+            &pick,
+            &a,
+            &w,
+            &terms_in,
+            0,
+            48,
+            &bank,
+            &c,
+            &d,
+            &mut work,
+            fast,
+            1635,
+            3715,
+        );
+        if !ok {
+            return -1;
+        }
+        j = j + 1;
+    }
+    let end = os_steady_ms();
+    if start < 0 || end < start {
+        return -1;
+    }
+    end - start
+}
+
+// This scale test has the original counts but synthetic keys, caller
+// states and programs. It cannot discharge a single XNU obligation.
+fn time_bank(
+    p: &[Port],
+    keys: &[usize],
+    pick: &[usize],
+    t: &[Term],
+    bank: &[Receipt],
+    work: &mut [usize],
+    msg: &mut [u8],
+) -> bool
+    uses time, io
+{
+    let a = [Entry { live: 32, via: usize::MAX }];
+    let w: [Label; 0] = [];
+    let c = [Step { kind: 6, arg: 0, bytes: 8 }];
+    let d = [0usize];
+    let id = [44u8; 64];
+    let key = [155u8; 32];
+    let encoded = attest::encode(
+        &mut msg,
+        &id,
+        1,
+        &p,
+        &keys,
+        &pick,
+        &a,
+        &w,
+        &t,
+        0,
+        48,
+        &bank,
+        &c,
+        &d,
+    );
+    if !encoded || msg.len() != 398464 {
+        return false;
+    }
+    let mut sig = [0u8; 29];
+    let nonce = [0u8; 12];
+    let data = [0u8; 1];
+    let size = os_chacha_seal(&key, &nonce, &msg, msg.len(), &data, 1, &mut sig[12..29]);
+    if size != 17 {
+        return false;
+    }
+    // Matching the published counts and supplying all typed rows
+    // cannot stand in for missing credentials, in either schedule.
+    let absent: [u8; 0] = [];
+    let no_key = complete::check(
+        &absent,
+        &sig,
+        &msg,
+        &id,
+        1,
+        &p,
+        &keys,
+        &pick,
+        &a,
+        &w,
+        &t,
+        0,
+        48,
+        &bank,
+        &c,
+        &d,
+        &mut work,
+        true,
+        1635,
+        3715,
+    );
+    let no_proof = complete::check(
+        &key,
+        &absent,
+        &msg,
+        &id,
+        1,
+        &p,
+        &keys,
+        &pick,
+        &a,
+        &w,
+        &t,
+        0,
+        48,
+        &bank,
+        &c,
+        &d,
+        &mut work,
+        false,
+        1635,
+        3715,
+    );
+    if no_key || no_proof {
+        return false;
+    }
+    let mut j = 0usize;
+    while j < 6
+        invariant j <= 6
+        decreases 6 - j
+    {
+        let first = j % 2 == 0;
+        let l = elapsed(
+            &key,
+            &sig,
+            &msg,
+            &id,
+            &p,
+            &keys,
+            &pick,
+            &t,
+            &bank,
+            &mut work,
+            first,
+            if first { 32usize } else { 8usize },
+        );
+        let r = elapsed(
+            &key,
+            &sig,
+            &msg,
+            &id,
+            &p,
+            &keys,
+            &pick,
+            &t,
+            &bank,
+            &mut work,
+            !first,
+            if first { 8usize } else { 32usize },
+        );
+        if l < 0 || r < 0 {
+            return false;
+        }
+        print_uint(j as u64);
+        print_str(" 8 32 ");
+        print_int(if first { r } else { l });
+        print_str(" ");
+        print_int(if first { l } else { r });
+        println();
+        j = j + 1;
+    }
+    true
+}
+fn main() -> u8
+    uses alloc, io, time
+{
+    if !fixture(0) || !fixture(5) {
+        return 1;
+    }
+    if !fixture(1)
+        || !fixture(2)
+        || !fixture(3)
+        || !fixture(4)
+        || !fixture(6)
+        || !fixture(7)
+        || !fixture(8) {
+        return 2;
+    }
+    let n = 3715usize;
+    let h = 1635usize;
+    let k = 398464usize;
+    let p = ports(n);
+    let keys = indices(n, true);
+    let pick = indices(n, false);
+    let t = terms_for(n);
+    let bank = receipts(h);
+    let mut work = indices(n, false);
+    let mut msg = bytes(k);
+    if p.len() != n
+        || keys.len() != n
+        || pick.len() != n
+        || t.len() != n
+        || work.len() != n
+        || bank.len() != h
+        || msg.len() != k {
+        return 3;
+    }
+    let timed = time_bank(
+        &p[0..n],
+        &keys[0..n],
+        &pick[0..n],
+        &t[0..n],
+        &bank[0..h],
+        &mut work[0..n],
+        &mut msg[0..k],
+    );
+    if timed { 0u8 } else { 4u8 }
+}

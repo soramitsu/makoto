@@ -1,0 +1,83 @@
+use walk::Node;
+use dag::Score;
+
+// Isolate prediction and cleanup from host calls, including clocks.
+// Return success only when the output matches the expected triple
+// and every slot was reset. The same entry handles rejected inputs.
+fn check(x: &[Node], y: &mut [Score], root: usize, valid: bool, a: u8, b: u8) -> bool
+    ensures y.len() == old(y).len()
+    ensures forall |j in 0..y.len()| y[j].supply == 0 && y[j].demand == 0
+    ensures result ==> valid == (x.len() == y.len() && dag::ordered(x, 0))
+    ensures result && valid ==> a == walk::value(x, root as int, x.len(), true)
+    ensures result && valid ==> b == walk::value(x, root as int, x.len(), false)
+{
+    let v = dag::predict(&x, root, &mut y);
+    if v.valid != valid || v.supply != a || v.demand != b {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < y.len()
+        invariant i <= y.len()
+        decreases y.len() - i
+    {
+        if y[i].supply != 0 || y[i].demand != 0 {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+example check([], [] => [], 0, true, 0, 0) admits true;
+example check([], [] => [], 0, false, 0, 0) admits false;
+
+fn main() -> u8
+    uses alloc
+{
+    let n = 262145usize;
+    let mut x: Vec<Node> = vec_new();
+    let mut y: Vec<Score> = vec_new();
+    let ax = vec_try_reserve(&mut x, n);
+    let ay = vec_try_reserve(&mut y, n);
+    if !ax || !ay {
+        return 1;
+    }
+    let mut i = 0usize;
+    while i < n
+        invariant i <= n && capacity(x) >= n && capacity(y) >= n
+        decreases n - i
+    {
+        if x.len() >= n || y.len() >= n {
+            return 2;
+        }
+        let v = Node {
+            supply: if i + 1 == n { 1u8 } else { 0u8 },
+            demand: if i == 0 { 1u8 } else { 0u8 },
+            left: i + 1,
+            right: i + 1,
+        };
+        vec_push(&mut x, v);
+        vec_push(&mut y, Score { supply: 9, demand: 7 });
+        i = i + 1;
+    }
+    if x.len() != n || y.len() != n {
+        return 3;
+    }
+    let deep = check(&x[0..n], &mut y[0..n], 0, true, 255, 1);
+    if !deep || x.len() != n || y.len() != n {
+        return 4;
+    }
+    let leaf = check(&x[0..n], &mut y[0..n], n - 1, true, 1, 0);
+    if !leaf || x.len() != n || y.len() != n {
+        return 5;
+    }
+    let short = check(&x[0..n], &mut y[0..n - 1], 0, false, 0, 0);
+    if !short || x.len() != n || y.len() != n {
+        return 6;
+    }
+    x[0] = Node { supply: 1, demand: 2, left: 0, right: 1 };
+    let cycle = check(&x[0..n], &mut y[0..n], 0, false, 0, 0);
+    if !cycle {
+        return 7;
+    }
+    0
+}

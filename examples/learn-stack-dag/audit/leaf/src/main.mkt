@@ -1,0 +1,283 @@
+use frames::Op;
+
+// Listing primitives adapted from learn-stack-bound/src/listing.mkt.
+// This checker accepts only the leaf entry emitted for dagaudit.
+const BAD: usize = usize::MAX;
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < a.len()
+        invariant i <= a.len() && a.len() == b.len()
+        decreases a.len() - i
+    {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn find(s: &[u8], start: usize, ch: u8) -> usize
+    requires start <= s.len()
+    ensures start <= result && result <= s.len()
+{
+    let mut i = start;
+    while i < s.len()
+        invariant start <= i && i <= s.len()
+        decreases s.len() - i
+    {
+        if s[i] == ch {
+            return i;
+        }
+        i = i + 1;
+    }
+    i
+}
+
+// Require a unique full line naming this function.
+fn begin(s: &[u8], name: &[u8]) -> usize
+    ensures result <= s.len()
+{
+    let mut start = 0usize;
+    let mut result_at = s.len();
+    while start < s.len()
+        invariant start <= s.len() && result_at <= s.len()
+        decreases s.len() - start
+    {
+        let end = find(&s, start, 10);
+        if end == s.len() {
+            return s.len();
+        }
+        if end > start && s[end - 1] == 58 && same(&s[start..end - 1], &name) {
+            if result_at != s.len() {
+                return s.len();
+            }
+            result_at = end + 1;
+        }
+        start = end + 1;
+    }
+    result_at
+}
+
+fn hex(s: &[u8]) -> usize {
+    if s.len() == 0 || s.len() > 16 {
+        return BAD;
+    }
+    let mut i = 0usize;
+    let mut n = 0usize;
+    while i < s.len()
+        invariant i <= s.len()
+        decreases s.len() - i
+    {
+        let c = s[i];
+        let v = if c >= 48 && c <= 57 {
+            c - 48
+        } else if c >= 97 && c <= 102 {
+            c - 87
+        } else {
+            255u8
+        };
+        if v > 15 || n > 1152921504606846975usize {
+            return BAD;
+        }
+        n = n * 16 + (v as usize);
+        i = i + 1;
+    }
+    n
+}
+
+fn target(args: &[u8], first: usize) -> usize {
+    let mut i = args.len();
+    while i > 0
+        invariant i <= args.len()
+        decreases i
+    {
+        if args[i - 1] == 32 || args[i - 1] == 9 {
+            break;
+        }
+        i = i - 1;
+    }
+    if args.len() - i < 3 || args[i] != 48 || args[i + 1] != 120 {
+        return BAD;
+    }
+    let addr = hex(&args[i + 2..args.len()]);
+    if addr == BAD || addr < first || (addr - first) % 4 != 0 {
+        return BAD;
+    }
+    (addr - first) / 4
+}
+
+fn ordinary(m: &[u8]) -> bool {
+    same(&m, b"add")
+        || same(&m, b"adds")
+        || same(&m, b"and")
+        || same(&m, b"ccmp")
+        || same(&m, b"cmn")
+        || same(&m, b"cmp")
+        || same(&m, b"csel")
+        || same(&m, b"cset")
+        || same(&m, b"ldp")
+        || same(&m, b"ldr")
+        || same(&m, b"ldrb")
+        || same(&m, b"ldurb")
+        || same(&m, b"madd")
+        || same(&m, b"mov")
+        || same(&m, b"movi.2d")
+        || same(&m, b"orr")
+        || same(&m, b"stp")
+        || same(&m, b"str")
+        || same(&m, b"strh")
+        || same(&m, b"sturh")
+        || same(&m, b"sub")
+        || same(&m, b"subs")
+        || same(&m, b"tst")
+}
+
+// In this listing, immediate shifts are lsl and registers are xN,
+// wN, qN, vN or wzr. Reject every operand containing p, including
+// sp, wsp and fp. An opcode outside the observed set fails closed.
+fn operands(a: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < a.len()
+        invariant i <= a.len()
+        decreases a.len() - i
+    {
+        let c = a[i];
+        if c == 112 || c < 32 || c > 122 || (c >= 65 && c <= 90) {
+            return false;
+        }
+        i = i + 1;
+    }
+    a.len() > 0
+}
+
+fn parse(line: &[u8], first: usize) -> Op {
+    let fail = Op { kind: 8, arg: 0, depth: 0 };
+    if same(&line, b"ret") {
+        return Op { kind: 6, arg: 0, depth: 0 };
+    }
+    let t = find(&line, 0, 9);
+    if t == line.len() || !operands(&line[t + 1..line.len()]) {
+        return fail;
+    }
+    if ordinary(&line[0..t]) {
+        return Op { kind: 0, arg: 0, depth: 0 };
+    }
+    let next = target(&line[t + 1..line.len()], first);
+    if same(&line[0..t], b"b") {
+        return Op { kind: 1, arg: next, depth: 0 };
+    }
+    if same(&line[0..t], b"b.eq")
+        || same(&line[0..t], b"b.ne")
+        || same(&line[0..t], b"b.lo")
+        || same(&line[0..t], b"b.hs")
+        || same(&line[0..t], b"b.ls")
+        || same(&line[0..t], b"cbz")
+        || same(&line[0..t], b"cbnz") {
+        return Op { kind: 2, arg: next, depth: 0 };
+    }
+    fail
+}
+
+fn leaf(s: &[u8]) -> usize
+    ensures result <= 256
+{
+    let mut p = [Op { kind: 8, arg: 0, depth: 0 }; 256];
+    let budget = [0usize; 256];
+    let mut i = begin(&s, b"_mk_fn5");
+    let mut n = 0usize;
+    let mut first = 0usize;
+    let mut pc = 0usize;
+    while i < s.len()
+        invariant i <= s.len() && n <= 256
+        decreases s.len() - i
+    {
+        if s[i] == 95 {
+            break;
+        }
+        let end = find(&s, i, 10);
+        if end == s.len() || end - i < 18 || s[i + 16] != 9 || n == 256 {
+            return 0;
+        }
+        let address = hex(&s[i..i + 16]);
+        if address > BAD - 4 || address % 4 != 0 {
+            return 0;
+        }
+        if n == 0 {
+            first = address;
+        } else if address != pc {
+            return 0;
+        }
+        pc = address + 4;
+        let row = parse(&s[i + 17..end], first);
+        if row.kind > 2 && row.kind != 6 {
+            return 0;
+        }
+        p[n] = row;
+        n = n + 1;
+        i = end + 1;
+    }
+    if flow::certify(&p[0..n], &budget[0..n]) { n } else { 0 }
+}
+
+fn controls() -> bool {
+    leaf(b"_mk_fn5:\n0000000000000010\tstr\tq0, [x15], #0x10\n0000000000000014\tret\n") == 2
+        && leaf(b"_mk_fn5:\n0000000000000010\tsub\tsp, sp, #0x10\n0000000000000014\tret\n") == 0
+        && leaf(b"_mk_fn5:\n0000000000000010\tstr\tq0, [sp], #0x10\n0000000000000014\tret\n") == 0
+        && leaf(b"_mk_fn5:\n0000000000000010\tcbz\tx0, 0x20\n0000000000000014\tret\n") == 0
+        && leaf(b"_mk_fn5:\n0000000000000010\tbl\t_other\n0000000000000014\tret\n") == 0
+        && leaf(b"_mk_fn5:\n0000000000000010\tcbz\tx0, 0x10\n0000000000000014\tret\n") == 2
+}
+example controls() admits true;
+
+fn main() -> u8
+    uses env, fs, io
+{
+    let mut path = [0u8; 4096];
+    let len = os_arg(1, &mut path);
+    if len <= 0 || len > 4096 {
+        return 2;
+    }
+    let mut buf = [0u8; 16385];
+    let h = os_open(&path, len as usize, 0);
+    if h < 0 {
+        return 3;
+    }
+    let mut i = 0usize;
+    let mut done = false;
+    while i < 16385
+        invariant i <= 16385
+        decreases 16385 - i
+    {
+        let m = os_read(h, &mut buf, i, 16385 - i);
+        if m == 0 {
+            done = true;
+            break;
+        }
+        if m < 0 || m > 16385 {
+            break;
+        }
+        let count = m as usize;
+        if count > 16385 - i {
+            break;
+        }
+        i = i + count;
+    }
+    let status = os_close(h);
+    if !done || i > 16384 || status < 0 {
+        return 4;
+    }
+    let n = leaf(&buf[0..i]);
+    if n != 135 || !controls() {
+        return 1;
+    }
+    print_str("closed instructions bytes ");
+    print_uint(n as u64);
+    print_str(" 0");
+    println();
+    0
+}

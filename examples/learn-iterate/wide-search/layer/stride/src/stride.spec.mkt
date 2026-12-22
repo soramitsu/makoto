@@ -1,0 +1,159 @@
+use wander::Sample;
+use wander::Band;
+use wander::Visit;
+use wander::Model;
+
+spec fn rival(log: Seq<Sample>, cap: int, p: int, v: Seq<Visit>, b: Seq<Band>, m: Model) -> bool {
+    wander::explains(log, v, b, m) && m.states <= cap && m.states as int - m.entry == p
+}
+
+// A position relative to the start of an exact run corresponds to
+// this absolute state in an arbitrary competing orbit.
+spec fn slot(root: int, a: int, p: int, q: int) -> int {
+    if p <= 0 { -1 } else { a + (root - a + q) % p }
+}
+
+spec fn fresh(mark: Seq<usize>, p: int, i: int) -> bool {
+    p <= mark.len() && (forall |h in 0..p| mark[h] <= i)
+}
+
+spec fn stored(
+    tab: Seq<Band>,
+    mark: Seq<usize>,
+    start: int,
+    root: int,
+    a: int,
+    p: int,
+    b: Seq<Band>,
+    h: int,
+) -> bool {
+    if h < 0 || h >= tab.len() || h >= mark.len() {
+        false
+    } else if mark[h] <= start {
+        true
+    } else {
+        let j = slot(root, a, p, h);
+        0 <= j && j < b.len() && tab[h].lo <= b[j].lo && b[j].lo <= tab[h].hi
+    }
+}
+
+spec fn keeps(
+    tab: Seq<Band>,
+    mark: Seq<usize>,
+    start: int,
+    root: int,
+    a: int,
+    p: int,
+    b: Seq<Band>,
+) -> bool {
+    forall |h in 0..p| stored(tab, mark, start, root, a, p, b, h)
+}
+
+// Keep the cycle construction and use non-adjacent observations
+// to rule out entire periods. An unresolved period is not a fit.
+pub fn attempt(
+    log: &[Sample],
+    path: &mut [Visit],
+    sensor: &mut [Band],
+    mem: &mut [usize],
+    ghost v: Seq<Visit>,
+    ghost b: Seq<Band>,
+    ghost m: Model,
+) -> Model
+    ensures path.len() == old(path).len()
+        && sensor.len() == old(sensor).len()
+        && mem.len() == old(mem).len()
+    ensures result.status <= 3
+    ensures result.status == 2 ==> wander::explains(log, path, sensor, result)
+    ensures result.status == 1 && wander::explains(log, v, b, m) ==> sensor.len() < m.states
+    ensures result.status == 2 && wander::explains(log, v, b, m) ==> result.states <= m.states;
+example attempt(
+    [],
+    [] => [],
+    [] => [],
+    [] => [],
+    [],
+    [],
+    Model { status: 0, states: 0, entry: 0, tried: 0 },
+) admits Model { status: 0, states: 0, entry: 0, tried: 0 };
+example attempt(
+    [],
+    [] => [],
+    [] => [],
+    [] => [],
+    [],
+    [],
+    Model { status: 0, states: 0, entry: 0, tried: 0 },
+) forbids Model { status: 2, states: 1, entry: 0, tried: 0 };
+
+// Add the full two-window fallback for tails and ambiguous cycles.
+pub fn learn(
+    log: &[Sample],
+    path: &mut [Visit],
+    sensor: &mut [Band],
+    mem: &mut [usize],
+    copy: &mut [Sample],
+    inner: &mut [Sample],
+    ghost v: Seq<Visit>,
+    ghost b: Seq<Band>,
+    ghost m: Model,
+) -> Model
+    ensures path.len() == old(path).len()
+        && sensor.len() == old(sensor).len()
+        && mem.len() == old(mem).len()
+    ensures copy.len() == old(copy).len() && inner.len() == old(inner).len()
+    ensures result.status <= 3
+    ensures result.status == 2 ==> wander::explains(log, path, sensor, result)
+    ensures result.status == 1 && wander::explains(log, v, b, m) ==> sensor.len() < m.states
+    ensures result.status == 2 && wander::explains(log, v, b, m) ==> result.states <= m.states;
+example learn(
+    [],
+    [] => [],
+    [] => [],
+    [] => [],
+    [] => [],
+    [] => [],
+    [],
+    [],
+    Model { status: 0, states: 0, entry: 0, tried: 0 },
+) admits Model { status: 0, states: 0, entry: 0, tried: 0 };
+example learn(
+    [],
+    [] => [],
+    [] => [],
+    [] => [],
+    [] => [],
+    [] => [],
+    [],
+    [],
+    Model { status: 0, states: 0, entry: 0, tried: 0 },
+) forbids Model { status: 2, states: 1, entry: 0, tried: 0 };
+// True only for an exclusion. False is inconclusive. The sensor
+// and mark buffers are scratch, one slot per allowed state.
+pub fn excludes(
+    log: &[Sample],
+    tab: &mut [Band],
+    mark: &mut [usize],
+    ghost v: Seq<Visit>,
+    ghost b: Seq<Band>,
+    ghost m: Model,
+) -> bool
+    ensures tab.len() == old(tab).len() && mark.len() == old(mark).len()
+    ensures result ==> 0 < tab.len() && tab.len() < log.len() && tab.len() <= mark.len()
+    ensures result && wander::explains(log, v, b, m) ==> tab.len() < m.states;
+example excludes(
+    [],
+    [] => [],
+    [] => [],
+    [],
+    [],
+    Model { status: 0, states: 0, entry: 0, tried: 0 },
+) admits false;
+example excludes(
+    [],
+    [] => [],
+    [] => [],
+    [],
+    [],
+    Model { status: 0, states: 0, entry: 0, tried: 0 },
+) forbids true;

@@ -1,0 +1,593 @@
+use wander::Sample;
+use wander::Visit;
+use wander::Band;
+use wander::Model;
+
+fn fixed(x: i64) -> Band {
+    Band { lo: x, hi: x }
+}
+fn blank() -> Visit {
+    Visit { state: 0, delay: 0, saved: fixed(0) }
+}
+fn start() -> Sample {
+    Sample { first: 0, last: 0, value: fixed(4) }
+}
+spec fn none() -> Model {
+    Model { status: 0, states: 0, entry: 0, tried: 0 }
+}
+
+// 0 for exclusion, a positive state count for a checked fit, OPEN
+// on inconclusive search. Unexpected statuses fail all comparisons.
+const OPEN: usize = 25;
+
+fn call_solver(
+    log: &[Sample],
+    mode: usize,
+    path: &mut [Visit],
+    sensor: &mut [Band],
+    mem: &mut [usize],
+    work: &mut [Sample],
+    inner: &mut [Sample],
+) -> [usize; 2]
+    requires log.len() <= mem.len()
+{
+    let n = log.len();
+    let m = if mode == 0 {
+        stride::learn(&log, &mut path, &mut sensor, &mut mem, &mut work, &mut inner, [], [], none())
+    } else if mode == 1 {
+        phase::learn(&log, &mut path, &mut sensor, &mut mem, &mut work, &mut inner, [], [], none())
+    } else if mode == 4 {
+        pairs::learn(&log, &mut path, &mut sensor, &mut mem, &mut work, &mut inner, [], [], none())
+    } else if mode == 3 {
+        stride::attempt(&log, &mut path, &mut sensor, &mut mem, [], [], none())
+    } else if mode == 5 {
+        phase::attempt(&log, &mut path, &mut sensor, &mut mem, [], [], none())
+    } else {
+        ticket::learn(&log, &mut path, &mut sensor, &mut mem[0..n], 4000000, true, [], [], none())
+    };
+    if m.status == 1 {
+        return [0, m.tried];
+    }
+    if m.status == 3 {
+        return [OPEN, m.tried];
+    }
+    if m.status == 2
+        && m.states > 0
+        && m.states <= sensor.len()
+        && wander::check(&log, &path, &sensor, m) {
+        return [m.states, m.tried];
+    }
+    let invalid = usize::MAX;
+    [invalid, m.tried]
+}
+
+fn solve(log: &[Sample], mode: usize, cap: usize) -> [usize; 2]
+    requires log.len() <= 28 && cap <= 24
+{
+    let n = log.len();
+    if cap <= 7 && log.len() <= 22 {
+        let mut path = [blank(); 22];
+        let mut sensor = [fixed(0); 7];
+        let mut mem = [0usize; 154];
+        let mut work = [start(); 22];
+        let mut inner = [start(); 22];
+        let ans = call_solver(
+            &log,
+            mode,
+            &mut path[0..n],
+            &mut sensor[0..cap],
+            &mut mem,
+            &mut work[0..n],
+            &mut inner[0..n],
+        );
+        return ans;
+    }
+    let mut path = [blank(); 28];
+    let mut sensor = [fixed(0); 24];
+    let mut mem = [0usize; 672];
+    let mut work = [start(); 28];
+    let mut inner = [start(); 28];
+    let ans = call_solver(
+        &log,
+        mode,
+        &mut path[0..n],
+        &mut sensor[0..cap],
+        &mut mem,
+        &mut work[0..n],
+        &mut inner[0..n],
+    );
+    ans
+}
+
+// Binary fixtures use code 2 for a reading that admits both values.
+// Multivalued controls that emit 2 use fixed(2) explicitly.
+fn row(v: i64, first: usize, last: usize) -> Sample {
+    Sample {
+        first: first,
+        last: last,
+        value: if v == 2 { Band { lo: 0, hi: 1 } } else { fixed(v) },
+    }
+}
+// Each ordinary successor table acts one tick at a time. State zero
+// is initial. At most two steps reach a cycle of length 1, 2 or 3.
+// Thus adding six after tick two leaves the destination unchanged.
+fn generates(log: &[Sample], n: usize, edges: usize, labels: usize) -> bool
+    requires 0 < log.len() && 1 <= n && n <= 3
+{
+    let mut next = [0usize; 3];
+    let mut emit = [0i64; 3];
+    let mut x = edges;
+    let mut y = labels;
+    let mut j = 0usize;
+    while j < n
+        invariant j <= n
+        decreases n - j
+    {
+        next[j] = x % n;
+        emit[j] = (y % 2) as i64;
+        x = x / n;
+        y = y / 2;
+        j = j + 1;
+    }
+    let initial = log[0].value;
+    if emit[0] < initial.lo || emit[0] > initial.hi {
+        return false;
+    }
+    let mut active = [true, false, false];
+    let mut i = 1usize;
+    while i < log.len()
+        invariant i <= log.len()
+        decreases log.len() - i
+    {
+        let z = log[i];
+        if z.first == 0 || z.first > z.last {
+            return false;
+        }
+        let first = if z.first < 2 { z.first } else { 2 + (z.first - 2) % 6 };
+        let width = z.last - z.first;
+        // Among n consecutive visits from any point, all later
+        // destinations have already appeared.
+        let last = first + (if width < n { width } else { n - 1 });
+        let mut reached = [false; 3];
+        let mut s = 0usize;
+        while s < n
+            invariant s <= n
+            decreases n - s
+        {
+            if active[s] {
+                let mut q = s;
+                let mut t = 0usize;
+                while t < last
+                    invariant q < n && t <= last
+                    decreases last - t
+                {
+                    let r = next[q];
+                    if r >= n {
+                        return false;
+                    }
+                    q = r;
+                    t = t + 1;
+                    if t >= first && z.value.lo <= emit[q] && emit[q] <= z.value.hi {
+                        reached[q] = true;
+                    }
+                }
+            }
+            s = s + 1;
+        }
+        if !reached[0] && !reached[1] && !reached[2] {
+            return false;
+        }
+        active[0] = reached[0];
+        active[1] = reached[1];
+        active[2] = reached[2];
+        i = i + 1;
+    }
+    true
+}
+fn minimum(log: &[Sample]) -> usize
+    requires log.len() > 0
+    ensures result <= 3
+{
+    let mut n = 1usize;
+    while n <= 3
+        invariant 1 <= n && n <= 4
+        decreases 4 - n
+    {
+        let tables = if n == 1 { 1usize } else if n == 2 { 4usize } else { 27usize };
+        let settings = if n == 1 { 2usize } else if n == 2 { 4usize } else { 8usize };
+        let mut edge = 0usize;
+        while edge < tables
+            invariant edge <= tables
+            decreases tables - edge
+        {
+            let mut bits = 0usize;
+            while bits < settings
+                invariant bits <= settings
+                decreases settings - bits
+            {
+                if generates(&log, n, edge, bits) {
+                    return n;
+                }
+                bits = bits + 1;
+            }
+            edge = edge + 1;
+        }
+        n = n + 1;
+    }
+    0
+}
+// Digits give one of three readings and five possible timing windows.
+// Row zero is always at time zero.
+fn mixed(code: usize) -> [Sample; 4] {
+    let mut log = [start(); 4];
+    let mut v = code % 81;
+    let mut t = code / 81;
+    let mut i = 0usize;
+    while i < 4
+        invariant i <= 4
+        decreases 4 - i
+    {
+        let label = (v % 3) as i64;
+        v = v / 3;
+        let z = t % 5;
+        if i == 0 {
+            log[0] = row(label, 0, 0);
+        } else {
+            log[i] = if z == 0 {
+                row(label, 1, 1)
+            } else if z == 1 {
+                row(label, 2, 2)
+            } else if z == 2 {
+                row(label, usize::MAX, usize::MAX)
+            } else if z == 3 {
+                row(label, usize::MAX - 1, usize::MAX)
+            } else {
+                row(label, 1, usize::MAX)
+            };
+            t = t / 5;
+        }
+        i = i + 1;
+    }
+    log
+}
+
+// Each anchor can start anywhere on the cycle. The first two pairs
+// constrain periods one and two. The third contains an exact internal
+// delay between the endpoints. In the control family the second delay
+// changes by one tick, so a three-cycle can accommodate every pair.
+fn anchors(log: &mut [Sample], code: usize, shifted: bool)
+    requires 12 <= log.len() && log.len() <= 16
+    ensures log.len() == old(log).len()
+{
+    let u = usize::MAX;
+    let first = if code % 2 == 0 { 1usize } else { u - 7 };
+    let mask = row(2, first, u);
+    let a = (code / 2 % 2) as i64;
+    let b = (code / 4 % 2) as i64;
+    let c = (code / 8 % 2) as i64;
+    let gap = code / 16 % 4;
+    let f = if gap == 0 {
+        1usize
+    } else if gap == 1 {
+        2usize
+    } else if gap == 2 {
+        u - 1
+    } else {
+        u - 2
+    };
+    let g = if gap == 0 {
+        if shifted { 1usize } else { 2usize }
+    } else if gap == 3 {
+        if shifted { u - 2 } else { u - 1 }
+    } else {
+        if shifted { 2usize } else { 1usize }
+    };
+    let n = log.len();
+    log[0] = row(2, 0, 0);
+    log[1] = mask;
+    log[2] = mask;
+    log[3] = mask;
+    log[4] = row(a, first, u);
+    log[5] = row(1 - a, 1, 1);
+    log[6] = row(b, first, u);
+    log[7] = row(1 - b, 2, 2);
+    let mut i = 8usize;
+    while i < n - 3
+        invariant 8 <= i && i <= n - 3 && n == log.len()
+        decreases n - 3 - i
+    {
+        log[i] = mask;
+        i = i + 1;
+    }
+    log[n - 3] = row(c, first, u);
+    log[n - 2] = row(2, f, f);
+    log[n - 1] = row(1 - c, g, g);
+}
+
+// The oracle, ticket search and both published solvers must agree on
+// each decision. An inconclusive outcome may only hide an old unknown.
+fn verdict(log: &[Sample], kind: usize) -> usize
+    requires 1 <= log.len() && log.len() <= 28
+{
+    let mut marks = [usize::MAX; 3];
+    let mut table = [fixed(0); 3];
+    let excluded = stride::excludes(&log, &mut table, &mut marks, [], [], none());
+    let want = minimum(&log);
+    let fresh = solve(&log, 0, 3);
+    let phase = solve(&log, 1, 3);
+    let ticket = solve(&log, 2, 3);
+    let direct = solve(&log, 3, 3);
+    let pairs = solve(&log, 4, 3);
+    let attempt = solve(&log, 5, 3);
+    if (excluded && want != 0)
+        || (kind == 1 && !excluded)
+        || ticket[0] != want
+        || (pairs[0] != OPEN && pairs[0] != want)
+        || (phase[0] != OPEN && phase[0] != want)
+        || (attempt[0] != OPEN && attempt[0] != want)
+        || (direct[0] != OPEN && direct[0] != want)
+        || (fresh[0] != OPEN && fresh[0] != want)
+        || (fresh[0] == OPEN && (phase[0] == want || pairs[0] == want || direct[0] == want))
+        || (attempt[0] == want && direct[0] == OPEN)
+        || (kind == 1 && (want != 0 || direct[0] != 0))
+        || (kind == 2 && want != 3) {
+        return 4;
+    }
+    if fresh[0] == OPEN {
+        3usize
+    } else if phase[0] == want || pairs[0] == want {
+        0usize
+    } else if want == 0 {
+        1usize
+    } else {
+        2usize
+    }
+}
+
+fn num(x: usize)
+    uses io
+{
+    print_uint(x as u64);
+    print_str(" ");
+}
+fn classify(code: usize, kind: usize) -> usize {
+    if kind == 0 {
+        let x = mixed(code);
+        return verdict(&x, 0);
+    }
+    let n = 12 + code / 64 % 5;
+    let mut log = [start(); 16];
+    anchors(&mut log[0..n], code, kind == 2);
+    verdict(&log[0..n], kind)
+}
+example classify(0, 0) admits 0;
+example classify(10124, 0) admits 0;
+
+fn tally(kind: usize) -> usize
+    uses io
+{
+    let limit = if kind == 0 { 10125usize } else { 320usize };
+    let mut counts = [0usize; 4];
+    let mut i = 0usize;
+    while i < limit
+        invariant i <= limit
+        decreases limit - i
+    {
+        let verdict_id = classify(i, kind);
+        if verdict_id >= 4 || counts[verdict_id] >= limit {
+            print_str("unexpected ");
+            num(kind);
+            num(i);
+            println();
+            return usize::MAX;
+        }
+        counts[verdict_id] = counts[verdict_id] + 1;
+        i = i + 1;
+    }
+    print_str("grid ");
+    num(kind);
+    num(counts[0]);
+    num(counts[1]);
+    num(counts[2]);
+    print_uint(counts[3] as u64);
+    println();
+    counts[1]
+}
+// Prior phase timing controls. Five distinct labels force a lower
+// bound of five, and a witness over five achieves that lower bound.
+fn position(log: &mut [Sample], late: bool)
+    requires log.len() == 16
+    ensures log.len() == 16
+{
+    let u = usize::MAX;
+    let low = row(2, 1, 1);
+    let high = Sample { first: 1, last: 1, value: Band { lo: 2, hi: 3 } };
+    let mask = Sample { first: 1, last: u, value: Band { lo: i64::MIN, hi: i64::MAX } };
+    log[0] = start();
+    log[1] = low;
+    log[2] = low;
+    log[3] = high;
+    log[4] = high;
+    log[5] = row(4, 1, 1);
+    log[6] = row(0, if late { 2usize } else { 1usize }, u);
+    log[7] = Sample { first: 1, last: u, value: fixed(2) };
+    log[8] = mask;
+    log[9] = mask;
+    log[10] = mask;
+    log[11] = mask;
+    log[12] = row(0, 1, if late { 1usize } else { u });
+    log[13] = row(1, 1, 1);
+    log[14] = Sample { first: 1, last: u, value: fixed(2) };
+    log[15] = row(3, 1, 1);
+}
+
+fn tail(log: &mut [Sample])
+    requires log.len() == 28
+    ensures log.len() == 28
+{
+    log[0] = row(0, 0, 0);
+    let mut i = 1usize;
+    while i < 28
+        invariant 1 <= i && i <= 28 && log.len() == 28
+        decreases 28 - i
+    {
+        let v = if i < 24 { i } else { i - 12 };
+        log[i] = Sample { first: 1, last: 1, value: fixed(v as i64) };
+        i = i + 1;
+    }
+}
+fn tiny_tail() -> bool {
+    let a = row(1, 1, 1);
+    let b = Sample { first: 1, last: 1, value: fixed(2) };
+    let log = [row(0, 0, 0), a, b, a, b];
+    let x = solve(&log, 0, 3);
+    let y = solve(&log, 3, 3);
+    x[0] == 3 && y[0] == 3
+}
+example tiny_tail() admits true;
+fn split(code: usize) -> bool {
+    let mut log = [start(); 12];
+    anchors(&mut log, code, false);
+    let bad = solve(&log, 3, 3);
+    let excluded = minimum(&log);
+    anchors(&mut log, code, true);
+    let control = solve(&log, 3, 3);
+    bad[0] == 0 && excluded == 0 && control[0] != 0 && minimum(&log) == 3
+}
+example split(0) admits true;
+example split(49) admits true;
+
+fn elapsed(log: &[Sample], mode: usize, cap: usize, count: usize, expected: [usize; 2]) -> i64
+    requires log.len() <= 28 && cap <= 24
+    uses time
+{
+    let begin = os_steady_ms();
+    let mut k = 0usize;
+    while k < count
+        invariant k <= count
+        decreases count - k
+    {
+        let actual = solve(&log, mode, cap);
+        if actual[0] != expected[0] || actual[1] != expected[1] {
+            return -1;
+        }
+        k = k + 1;
+    }
+    let end = os_steady_ms();
+    if begin < 0 || end <= begin {
+        return -1;
+    }
+    end - begin
+}
+
+// Each solver goes first, second and third equally often. Use all
+// six orderings twice to balance any effect of the preceding batch.
+fn measure(kind: usize, fast: usize, before: usize, full: usize) -> bool
+    uses io, time
+{
+    let mut log = [start(); 28];
+    let n = if kind < 2 { 16usize } else if kind < 4 { 12usize } else { 28usize };
+    let cap = if kind < 2 { 5usize } else if kind < 4 { 3usize } else { 24usize };
+    if kind < 2 {
+        position(&mut log[0..16], kind == 0);
+    } else if kind < 4 {
+        anchors(&mut log[0..12], if kind == 2 { 0usize } else { 49usize }, false);
+    } else {
+        tail(&mut log);
+    }
+    batch(&log[0..n], kind, cap, fast, before, full)
+}
+
+fn batch(log: &[Sample], kind: usize, cap: usize, fast: usize, before: usize, full: usize) -> bool
+    requires 0 < log.len() && log.len() <= 28 && cap <= 24
+    uses io, time
+{
+    let want = if cap == 3 { minimum(&log) } else { cap };
+    let fresh = solve(&log, 0, cap);
+    let prior = solve(&log, 1, cap);
+    let ticket = solve(&log, 2, cap);
+    let direct = solve(&log, 3, cap);
+    if fresh[0] != want
+        || direct[0] != want
+        || ticket[0] != want
+        || (prior[0] != want && prior[0] != OPEN)
+        || (cap == 3 && want != 0) {
+        return false;
+    }
+    print_str("previous ");
+    num(kind);
+    print_uint(prior[0] as u64);
+    println();
+    let mut i = 0usize;
+    while i < 12
+        invariant i <= 12
+        decreases 12 - i
+    {
+        let mut t = [0i64; 3];
+        let mut j = 0usize;
+        while j < 3
+            invariant j <= 3
+            decreases 3 - j
+        {
+            let mode = if i % 2 == 0 { (i / 2 + j) % 3 } else { (i / 2 + 3 - j) % 3 };
+            let ms = if mode == 0 {
+                elapsed(&log, 0, cap, fast, fresh)
+            } else if mode == 1 {
+                elapsed(&log, 1, cap, before, prior)
+            } else {
+                elapsed(&log, 2, cap, full, ticket)
+            };
+            if ms <= 0 {
+                return false;
+            }
+            t[mode] = ms;
+            j = j + 1;
+        }
+        num(kind);
+        num(i);
+        num(fresh[1]);
+        num(prior[1]);
+        num(ticket[1]);
+        num(fast);
+        num(before);
+        num(full);
+        print_int(t[0]);
+        print_str(" ");
+        print_int(t[1]);
+        print_str(" ");
+        print_int(t[2]);
+        println();
+        i = i + 1;
+    }
+    true
+}
+
+fn main() -> u8
+    uses io, time
+{
+    let mixed_count = tally(0);
+    let rejected = tally(1);
+    let shifted = tally(2);
+    if mixed_count == usize::MAX
+        || rejected == usize::MAX
+        || shifted == usize::MAX
+        || rejected == 0 {
+        return 1;
+    }
+    if !measure(0, 32768, 32768, 1024) {
+        return 2;
+    }
+    if !measure(1, 32768, 32768, 32768) {
+        return 3;
+    }
+    if !measure(2, 131072, 64, 256) {
+        return 4;
+    }
+    if !measure(3, 131072, 64, 256) {
+        return 5;
+    }
+    if !measure(4, 8192, 4096, 4096) {
+        return 6;
+    }
+    0
+}

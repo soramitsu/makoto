@@ -1,0 +1,275 @@
+use frontier::Entry;
+use frontier::Port;
+use saturate::Label;
+use terms::Term;
+use provider::Receipt;
+use provision::Report;
+use span::Step;
+
+pub spec fn word(b: Seq<u8>, k: int, value: int) -> bool {
+    0 <= k
+        && k + 8 <= b.len()
+        && value
+            == b[k] as int * 72057594037927936
+                + b[k + 1] as int * 281474976710656
+                + b[k + 2] as int * 1099511627776
+                + b[k + 3] as int * 4294967296
+                + b[k + 4] as int * 16777216
+                + b[k + 5] as int * 65536
+                + b[k + 6] as int * 256
+                + b[k + 7] as int
+}
+
+// The caller pins the expected identity, independent of packet bytes.
+// The two digest fields identify one build and one projection including
+// the caller domain, transitive effects and reentry assumptions.
+pub spec fn header(
+    b: Seq<u8>,
+    scope: Seq<u8>,
+    epoch: int,
+    known: int,
+    room: int,
+    n: int,
+    entries: int,
+    labels: int,
+    receipts: int,
+    steps: int,
+) -> bool {
+    b.len() >= 136
+        && scope.len() == 64
+        && word(b, 0, 0x4d4b535450563031)
+        && word(b, 8, epoch)
+        && word(b, 16, known)
+        && word(b, 24, room)
+        && word(b, 32, n)
+        && word(b, 40, entries)
+        && word(b, 48, labels)
+        && word(b, 56, receipts)
+        && word(b, 64, steps)
+        && (forall |j in 0..64| b[j + 72] == scope[j])
+}
+
+pub spec fn site(b: Seq<u8>, k: int, x: Port) -> bool {
+    word(b, k, x.owner as int)
+        && word(b, k + 8, x.slot as int)
+        && word(b, k + 16, x.depth as int)
+        && word(b, k + 24, x.kind as int)
+}
+pub spec fn payment(b: Seq<u8>, k: int, key: int, pick: int, t: Term) -> bool {
+    word(b, k + 32, key)
+        && word(b, k + 40, pick)
+        && word(b, k + 48, t.head as int)
+        && word(b, k + 56, t.keep as int)
+        && word(b, k + 64, t.credit as int)
+}
+
+pub spec fn caller(b: Seq<u8>, k: int, x: Port, key: int, pick: int, t: Term) -> bool {
+    site(b, k, x) && payment(b, k, key, pick, t)
+}
+pub spec fn incoming(b: Seq<u8>, k: int, x: Entry) -> bool {
+    word(b, k, x.live as int) && word(b, k + 8, x.via as int)
+}
+pub spec fn label(b: Seq<u8>, k: int, x: Label) -> bool {
+    word(b, k, x.rank as int)
+        && word(b, k + 8, x.hop as int)
+        && word(b, k + 16, x.port as int)
+        && word(b, k + 24, x.peak as int)
+}
+pub spec fn contract(b: Seq<u8>, k: int, g: Receipt) -> bool {
+    word(b, k, g.head as int)
+        && word(b, k + 8, g.key as int)
+        && word(b, k + 16, g.owner as int)
+        && word(b, k + 24, g.slot as int)
+        && word(b, k + 32, g.kind as int)
+        && word(b, k + 40, g.depth as int)
+        && word(b, k + 48, g.need as int)
+        && word(b, k + 56, g.peak as int)
+        && word(b, k + 64, g.first as int)
+        && word(b, k + 72, g.len as int)
+}
+pub spec fn instruction(b: Seq<u8>, k: int, x: Step, depth: int) -> bool {
+    word(b, k, x.kind as int)
+        && word(b, k + 8, x.arg as int)
+        && word(b, k + 16, x.bytes as int)
+        && word(b, k + 24, depth)
+}
+
+// key, scope and epoch must be supplied by the trusted caller.
+pub fn assess(
+    key: &[u8],
+    proof_bytes: &[u8],
+    b: &[u8],
+    scope: &[u8],
+    epoch: usize,
+    p: &[Port],
+    keys: &[usize],
+    pick: &[usize],
+    a: &[Entry],
+    w: &[Label],
+    t: &[Term],
+    known: usize,
+    room: usize,
+    bank: &[Receipt],
+    c: &[Step],
+    d: &[usize],
+    work: &mut [usize],
+    fast: bool,
+) -> Report
+    ensures work.len() == old(work).len()
+    ensures result.ok
+        ==> header(
+            b,
+            scope,
+            epoch as int,
+            known as int,
+            room as int,
+            p.len(),
+            a.len(),
+            w.len(),
+            bank.len(),
+            c.len(),
+        )
+    ensures result.ok
+        ==> p.len() == keys.len()
+            && p.len() == pick.len()
+            && p.len() == t.len()
+            && c.len() == d.len()
+            && b.len()
+                == 136 + 72 * p.len() + 16 * a.len() + 32 * w.len() + 80 * bank.len() + 32 * c.len()
+    ensures result.ok ==> forall |i in 0..p.len()| site(b, 136 + 72 * i, p[i])
+    ensures result.ok
+        ==> forall |i in 0..p.len()| payment(b, 136 + 72 * i, keys[i] as int, pick[i] as int, t[i])
+    ensures result.ok ==> forall |i in 0..a.len()| incoming(b, 136 + 72 * p.len() + 16 * i, a[i])
+    ensures result.ok
+        ==> forall |i in 0..w.len()| label(b, 136 + 72 * p.len() + 16 * a.len() + 32 * i, w[i])
+    ensures result.ok
+        ==> forall |i in 0..bank.len()|
+            contract(b, 136 + 72 * p.len() + 16 * a.len() + 32 * w.len() + 80 * i, bank[i])
+    ensures result.ok
+        ==> forall |i in 0..c.len()|
+            instruction(
+                b,
+                136 + 72 * p.len() + 16 * a.len() + 32 * w.len() + 80 * bank.len() + 32 * i,
+                c[i],
+                d[i] as int,
+            )
+    ensures result.ok ==> known <= room && room < usize::MAX && p.len() == work.len()
+    ensures result.ok
+        ==> forall |i in 0..p.len()| terms::covered(p, keys, pick, a, w, t, known as int, i as int)
+    ensures result.ok
+        ==> forall |i in 0..p.len()|
+            provision::caller(p[i], keys[i] as int, keys, t[i].head as int, i as int)
+    ensures result.ok ==> forall |i in 1..bank.len()| bank[i - 1].head <= bank[i].head
+    ensures result.ok
+        ==> forall |i in 0..p.len()|
+            provision::witness(
+                p[i],
+                keys[i] as int,
+                t[i],
+                i as int,
+                work[i] as int,
+                room as int,
+                bank,
+                c,
+                d,
+            )
+    ensures result.ok ==> provision::accounted(t, work, result);
+example assess(
+    [],
+    [],
+    [],
+    [],
+    0,
+    [],
+    [],
+    [],
+    [],
+    [],
+    [],
+    0,
+    0,
+    [],
+    [],
+    [],
+    [] => [],
+    true,
+) admits Report { ok: false, open: 0, groups: 0, covered: 0, admitted: 0 };
+example assess(
+    [],
+    [],
+    [],
+    [],
+    0,
+    [],
+    [],
+    [],
+    [],
+    [],
+    [],
+    0,
+    0,
+    [],
+    [],
+    [],
+    [] => [],
+    false,
+) forbids Report { ok: true, open: 0, groups: 0, covered: 0, admitted: 0 };
+
+// Recheck the exact encoding before returning success. Authentication
+// and the truth of the provider's projection are separate obligations.
+pub fn encode(
+    b: &mut [u8],
+    scope: &[u8],
+    epoch: usize,
+    p: &[Port],
+    keys: &[usize],
+    pick: &[usize],
+    a: &[Entry],
+    w: &[Label],
+    t: &[Term],
+    known: usize,
+    room: usize,
+    bank: &[Receipt],
+    c: &[Step],
+    d: &[usize],
+) -> bool
+    ensures b.len() == old(b).len()
+    ensures result
+        ==> header(
+            b,
+            scope,
+            epoch as int,
+            known as int,
+            room as int,
+            p.len(),
+            a.len(),
+            w.len(),
+            bank.len(),
+            c.len(),
+        )
+    ensures result
+        ==> p.len() == keys.len()
+            && p.len() == pick.len()
+            && p.len() == t.len()
+            && c.len() == d.len()
+            && b.len()
+                == 136 + 72 * p.len() + 16 * a.len() + 32 * w.len() + 80 * bank.len() + 32 * c.len()
+    ensures result ==> forall |i in 0..p.len()| site(b, 136 + 72 * i, p[i])
+    ensures result
+        ==> forall |i in 0..p.len()| payment(b, 136 + 72 * i, keys[i] as int, pick[i] as int, t[i])
+    ensures result ==> forall |i in 0..a.len()| incoming(b, 136 + 72 * p.len() + 16 * i, a[i])
+    ensures result
+        ==> forall |i in 0..w.len()| label(b, 136 + 72 * p.len() + 16 * a.len() + 32 * i, w[i])
+    ensures result
+        ==> forall |i in 0..bank.len()|
+            contract(b, 136 + 72 * p.len() + 16 * a.len() + 32 * w.len() + 80 * i, bank[i])
+    ensures result
+        ==> forall |i in 0..c.len()|
+            instruction(
+                b,
+                136 + 72 * p.len() + 16 * a.len() + 32 * w.len() + 80 * bank.len() + 32 * i,
+                c[i],
+                d[i] as int,
+            );
+example encode([] => [], [], 0, [], [], [], [], [], [], 0, 0, [], [], []) admits false;
+example encode([] => [], [], 0, [], [], [], [], [], [], 0, 0, [], [], []) forbids true;

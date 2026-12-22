@@ -1,0 +1,327 @@
+use wander::Band;
+use wander::Sample;
+use wander::Visit;
+use splice::Bit;
+
+fn zero() -> Band {
+    Band { lo: 0, hi: 0 }
+}
+fn blank() -> Visit {
+    Visit { state: 0, delay: 0, saved: zero() }
+}
+
+// Codes 2 through 2^(k+1)-1 enumerate all nonempty words through
+// length k. Strip the leading one and read low bits first.
+fn word(bits: &mut [Bit], code: usize) -> usize {
+    let mut x = code;
+    let mut i = 0usize;
+    while x > 1 && i < bits.len()
+        invariant i <= bits.len()
+        decreases bits.len() - i
+    {
+        bits[i] = Bit { value: (x % 2) as i64, head: i == 0 };
+        i = i + 1;
+        x = x / 2;
+    }
+    if x == 1 { i } else { 0usize }
+}
+
+// Ordinary substring matching. Return one-based start, zero on failure.
+fn find(text: &[i64], bits: &[Bit]) -> usize {
+    let n = text.len();
+    if n > 4 || bits.len() == 0 || bits.len() > n {
+        return 0;
+    }
+    let mut i = 0usize;
+    while i <= n - bits.len()
+        invariant i <= n
+        decreases n - i
+    {
+        let mut j = 0usize;
+        while j < bits.len() && text[i + j] == bits[j].value
+            invariant j <= bits.len()
+            decreases bits.len() - j
+        {
+            j = j + 1;
+        }
+        if j == bits.len() {
+            return i + 1;
+        }
+        i = i + 1;
+    }
+    0
+}
+
+fn pair(text: &[i64], bits: &[Bit], split: usize, path: &mut [Visit], sensor: &mut [Band]) -> bool
+    requires 1 <= text.len() && text.len() <= 4 && split <= bits.len() && bits.len() <= 8
+    requires path.len() == text.len() + 2 + bits.len() && sensor.len() == text.len() + 1
+{
+    let k = text.len();
+    let a = find(&text, &bits[0..split]);
+    let b = find(&text, &bits[split..bits.len()]);
+    if a == 0 || b == 0 || a > k || b > k {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < k
+        invariant i <= k && sensor.len() == k + 1
+        decreases k - i
+    {
+        sensor[i + 1] = Band { lo: text[i], hi: text[i] };
+        i = i + 1;
+    }
+    let mut j = 0usize;
+    while j < bits.len()
+        invariant j <= bits.len() && path.len() == k + 2 + bits.len()
+        decreases bits.len() - j
+    {
+        let s = if j < split { a + j } else { b + j - split };
+        path[k + 2 + j] = Visit { state: s, delay: 0, saved: zero() };
+        j = j + 1;
+    }
+    true
+}
+
+// Try each length-k text. A positive answer must also lift into
+// an actual wander witness for this encoding.
+fn oracle(log: &[Sample], bits: &[Bit], split: usize, k: usize) -> u8
+    requires 1 <= k && k <= 4 && split <= bits.len() && bits.len() <= 8
+    requires log.len() == k + 2 + bits.len()
+{
+    let sizes = [2usize, 4usize, 8usize, 16usize];
+    let mut sensor = [zero(); 5];
+    let mut path = [blank(); 14];
+    let mut text = [0i64; 4];
+    let mut i = 0usize;
+    let n = log.len();
+    let end = sizes[k - 1];
+    while i < end
+        invariant i <= end
+        decreases end - i
+    {
+        let mut x = i;
+        let mut j = 0usize;
+        while j < k
+            invariant j <= k
+            decreases k - j
+        {
+            text[j] = (x % 2) as i64;
+            x = x / 2;
+            j = j + 1;
+        }
+        let ok = pair(&text[0..k], &bits, split, &mut path[0..n], &mut sensor[0..k + 1]);
+        if ok {
+            let m = splice::realize(&log, &mut path[0..n], &mut sensor[0..k + 1]);
+            if m.status != 2
+                || m.states != k + 1
+                || m.entry != 0
+                || !wander::check(&log, &path[0..n], &sensor[0..k + 1], m) {
+                return 0;
+            }
+            return 2;
+        }
+        i = i + 1;
+    }
+    1
+}
+
+fn decide(log: &[Sample], bits: &[Bit], split: usize, k: usize, fast: bool) -> u8
+    requires 1 <= k && k <= 4 && split <= bits.len() && bits.len() <= 8
+    requires log.len() == k + 2 + bits.len()
+{
+    let mut sensor = [zero(); 5];
+    let mut path = [blank(); 14];
+    let n = log.len();
+    let m = wander::learn(&log, &mut path[0..n], &mut sensor[0..k + 1], 50000, fast);
+    if m.status == 1 {
+        return 1;
+    }
+    if m.status != 2
+        || m.states != k + 1
+        || m.entry != 0
+        || !wander::check(&log, &path[0..n], &sensor[0..k + 1], m) {
+        return 0;
+    }
+    let mut text = [0i64; 4];
+    let mut i = 0usize;
+    while i < k
+        invariant i <= k
+        decreases k - i
+    {
+        let x = sensor[i + 1].lo;
+        if x != 0 && x != 1 {
+            return 0;
+        }
+        text[i] = x;
+        i = i + 1;
+    }
+    if find(&text[0..k], &bits[0..split]) == 0 || find(&text[0..k], &bits[split..bits.len()]) == 0 {
+        return 0;
+    }
+    2
+}
+
+fn run(k: usize, a: usize, b: usize, mode: usize) -> u8 {
+    let mut bits = [Bit { value: 0, head: false }; 8];
+    let x = word(&mut bits[0..4], a);
+    if x == 0 || x > 4 || k == 0 || k > 4 {
+        return 0;
+    }
+    let y = word(&mut bits[x..8], b);
+    if y == 0 || y > 4 {
+        return 0;
+    }
+    let mut log = [Sample { first: 0, last: 0, value: zero() }; 14];
+    let n = k + 2 + x + y;
+    let ok = splice::encode(&bits[0..x + y], k, &mut log[0..n]);
+    if !ok {
+        return 0;
+    }
+    if mode == 0 {
+        return oracle(&log[0..n], &bits[0..x + y], x, k);
+    }
+    decide(&log[0..n], &bits[0..x + y], x, k, mode == 2)
+}
+
+fn agrees(k: usize, a: usize, b: usize, want: u8) -> bool {
+    run(k, a, b, 0) == want && run(k, a, b, 1) == want && run(k, a, b, 2) == want
+}
+
+// 01 and 10 need three places. Matching round a circle would give
+// a false positive when k=2. Two copies of 01 may share both places.
+example agrees(2, 6, 5, 1) admits true;
+example agrees(3, 6, 5, 2) admits true;
+example agrees(2, 6, 6, 2) admits true;
+
+fn case_at(i: usize, mode: usize) -> u8
+    requires i < 1136
+{
+    if i < 4 {
+        return run(1, 2 + i / 2, 2 + i % 2, mode);
+    }
+    if i < 40 {
+        return run(2, 2 + (i - 4) / 6, 2 + (i - 4) % 6, mode);
+    }
+    if i < 236 {
+        return run(3, 2 + (i - 40) / 14, 2 + (i - 40) % 14, mode);
+    }
+    run(4, 2 + (i - 236) / 30, 2 + (i - 236) % 30, mode)
+}
+
+fn number(n: usize)
+    uses io
+{
+    print_uint(n as u64);
+    print_str(" ");
+}
+
+fn truth(table: &mut [u8]) -> bool
+    uses io
+    requires table.len() == 1136
+{
+    let mut i = 0usize;
+    let mut yes = 0usize;
+    print_str("positive ");
+    while i < 1136
+        invariant i <= 1136 && yes <= i && table.len() == 1136
+        decreases 1136 - i
+    {
+        let want = case_at(i, 0);
+        if (want != 1 && want != 2) || case_at(i, 1) != want || case_at(i, 2) != want {
+            return false;
+        }
+        if want == 2 {
+            yes = yes + 1;
+        }
+        table[i] = want;
+        i = i + 1;
+        if i == 4 || i == 40 || i == 236 {
+            number(yes);
+            yes = 0;
+        }
+    }
+    print_uint(yes as u64);
+    println();
+    true
+}
+
+fn elapsed(table: &[u8], mode: usize, count: usize) -> i64
+    uses time
+    requires table.len() == 1136
+{
+    let mut c = 0usize;
+    let from = os_steady_ms();
+    while c < count
+        invariant c <= count
+        decreases count - c
+    {
+        let mut i = 0usize;
+        while i < 1136
+            invariant i <= 1136
+            decreases 1136 - i
+        {
+            if case_at(i, mode) != table[i] {
+                return -1;
+            }
+            i = i + 1;
+        }
+        c = c + 1;
+    }
+    let to = os_steady_ms();
+    if from < 0 || from >= to {
+        return -1;
+    }
+    to - from
+}
+fn main() -> u8
+    uses io, time
+{
+    if !agrees(2, 6, 5, 1)
+        || !agrees(3, 6, 5, 2)
+        || !agrees(2, 6, 6, 2)
+        || !agrees(1, 4, 2, 1)
+        || !agrees(4, 2, 3, 2) {
+        return 1;
+    }
+    let mut table = [0u8; 1136];
+    let ok = truth(&mut table);
+    if !ok {
+        return 2;
+    }
+    let counts = [32usize, 1usize, 16usize];
+    let mut i = 0usize;
+    while i < 12
+        invariant i <= 12
+        decreases 12 - i
+    {
+        let mut ms = [0i64; 3];
+        let mut j = 0usize;
+        while j < 3
+            invariant j <= 3
+            decreases 3 - j
+        {
+            let mode = (i % 3 + if i % 2 == 0 { j } else { 3 - j }) % 3;
+            if mode >= 3 {
+                return 3;
+            }
+            let dt = elapsed(&table, mode, counts[mode]);
+            if dt <= 0 {
+                return 4;
+            }
+            ms[mode] = dt;
+            j = j + 1;
+        }
+        number(i);
+        number(counts[0]);
+        number(counts[1]);
+        number(counts[2]);
+        print_int(ms[0]);
+        print_str(" ");
+        print_int(ms[1]);
+        print_str(" ");
+        print_int(ms[2]);
+        println();
+        i = i + 1;
+    }
+    0
+}

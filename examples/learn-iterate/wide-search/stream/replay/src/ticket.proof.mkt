@@ -1,0 +1,138 @@
+lemma unsigned(x: usize)
+    ensures 0 <= x
+{}
+lemma positive(log: Seq<Sample>, path: Seq<Visit>, sensor: Seq<Band>, m: Model, i: int)
+    requires 0 < i && i < log.len() && i < path.len() && wander::row(log, path, sensor, m, i)
+    ensures log[i].first > 0
+{}
+pub lemma read(log: Seq<Sample>, v: Seq<Visit>, b: Seq<Band>, m: Model, i: int)
+    requires wander::explains(log, v, b, m) && 0 <= i && i < log.len()
+    ensures v[i].state < m.states && v[i].state < b.len()
+    ensures log[i].first <= v[i].delay && v[i].delay <= log[i].last
+    ensures i > 0 ==> log[i].first > 0
+    ensures log[i].value.lo <= b[v[i].state].lo && b[v[i].state].lo <= log[i].value.hi
+{
+    assert wander::row(log, v, b, m, i);
+    assert v[i].state < m.states;
+    assert v[i].state < b.len();
+    assert wander::ordered(b, v[i].state as int);
+    wander::reading(log, v, b, m, i, b[v[i].state].lo as int);
+    if i > 0 {
+        positive(log, v, b, m, i);
+    }
+}
+pub lemma transition(log: Seq<Sample>, v: Seq<Visit>, b: Seq<Band>, m: Model, i: int)
+    requires wander::explains(log, v, b, m) && 0 < i && i < log.len()
+    ensures v[i].state
+        == wander::target(m.states as int, m.entry as int, v[i - 1].state as int, v[i].delay as int)
+{
+    read(log, v, b, m, i - 1);
+    assert wander::row(log, v, b, m, i);
+    unsigned(m.entry);
+    unsigned(v[i - 1].state);
+    unsigned(v[i].delay);
+    let s = v[i - 1].state as int;
+    let t = v[i].delay as int;
+    let n = m.states as int;
+    let a = m.entry as int;
+    if t < n - s {
+        assert v[i].state == s + t;
+    } else {
+        assert v[i].state == a + (t - (n - s)) % (n - a);
+    }
+}
+lemma div(x: int, p: int)
+    requires 0 <= x && 0 < p
+    ensures 0 <= x % p && x % p < p && (x / p) * p + x % p == x
+{}
+lemma short(x: int, p: int)
+    requires 0 <= x && x < p
+    ensures x % p == x
+{
+    div(x, p);
+    if x / p > 0 {
+        assert (x / p) * p >= p;
+    }
+    assert x / p == 0;
+}
+lemma ordered(u: int, v: int, p: int)
+    requires 0 <= u && u < v && 0 < p
+    ensures u * p + p <= v * p
+{}
+lemma residue(t: int, p: int)
+    requires 0 < p && p <= t && t % p == 0
+    ensures (t - p) % p == 0
+{
+    div(t, p);
+    div(t - p, p);
+    let u = (t - p) / p + 1;
+    let v = t / p;
+    assert 0 <= u && 0 <= v;
+    assert u * p + (t - p) % p == t;
+    if u < v {
+        ordered(u, v, p);
+    }
+    if v < u {
+        ordered(v, u, p);
+    }
+    assert u == v;
+    assert u * p == v * p;
+}
+lemma lap(n: int, a: int, s: int, t: int)
+    requires 0 <= a && a <= s && s < n && 0 < t && t % (n - a) == 0
+    ensures wander::target(n, a, s, t) == s
+{
+    let p = n - a;
+    if t < p {
+        short(t, p);
+    }
+    assert p <= t;
+    window::truncate(n, a, s, p, t);
+    residue(t, p);
+    assert window::start(a, s, p) == p;
+    assert window::representative(n, a, s, p, t) == p;
+    short(s - a, p);
+    assert p - (n - s) == s - a;
+    assert wander::target(n, a, s, p) == s;
+}
+lemma progress(n: int, a: int, s: int, t: int, i: int)
+    requires 0 <= a && a < n && 0 <= s && s < n && 1 <= t && (s >= a || s >= i)
+    ensures wander::target(n, a, s, t) >= a || wander::target(n, a, s, t) >= i + 1
+{
+    if t >= n - s {
+        div(t - (n - s), n - a);
+    }
+}
+// Before the cycle every positive delay advances at least one state.
+pub lemma reached(log: Seq<Sample>, v: Seq<Visit>, b: Seq<Band>, m: Model, i: int)
+    requires wander::explains(log, v, b, m) && 0 <= i && i < log.len()
+    ensures v[i].state >= m.entry || v[i].state >= i
+    decreases i
+{
+    unsigned(v[i].state);
+    if i > 0 {
+        reached(log, v, b, m, i - 1);
+        read(log, v, b, m, i - 1);
+        read(log, v, b, m, i);
+        transition(log, v, b, m, i);
+        unsigned(m.entry);
+        unsigned(v[i - 1].state);
+        progress(m.states as int, m.entry as int, v[i - 1].state as int, v[i].delay as int, i - 1);
+    }
+}
+lemma impossible(log: Seq<Sample>, v: Seq<Visit>, b: Seq<Band>, m: Model, cap: int, p: int, i: int)
+    requires fits(log, v, b, m, cap) && excludes(log, cap, p, i)
+    ensures m.states as int - m.entry != p
+{
+    if m.states as int - m.entry == p {
+        read(log, v, b, m, i - 1);
+        read(log, v, b, m, i);
+        reached(log, v, b, m, i - 1);
+        assert v[i - 1].state >= m.entry;
+        transition(log, v, b, m, i);
+        unsigned(m.entry);
+        lap(m.states as int, m.entry as int, v[i - 1].state as int, v[i].delay as int);
+        assert v[i].state == v[i - 1].state;
+        assert b[v[i].state].lo == b[v[i - 1].state].lo;
+    }
+}

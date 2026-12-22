@@ -1,0 +1,480 @@
+fn original(r: &[Receipt], c: &[Step], d: &[usize]) -> bool
+    requires r.len() == 1
+    ensures result ==> provider::sealed(c, d, r[0])
+{
+    let g = r[0];
+    let u = usize::MAX;
+    let x = [Port { owner: 0, slot: g.slot, kind: g.kind, depth: g.depth }];
+    let keys = [g.key];
+    let pick = [u];
+    let a = [Entry { live: 0, via: u }];
+    let w: [Label; 0] = [];
+    let t = [Term { head: 0, keep: g.depth, credit: g.depth }];
+    let ind = [0usize];
+    if !provider::check(&x, &keys, &pick, &a, &w, &t, 0, u - 1, &ind, &r, &c, &d, true) {
+        return false;
+    }
+    true
+}
+fn singleton(expected: Receipt, r: &[Receipt], c: &[Step], d: &[usize]) -> bool
+    requires r.len() == 1
+    ensures result ==> provider::sealed(c, d, expected)
+{
+    let g = r[0];
+    if g.first != expected.first
+        || g.len != expected.len
+        || g.kind != expected.kind
+        || g.depth != expected.depth
+        || g.peak != expected.peak
+        || g.need != expected.need {
+        return false;
+    }
+    if !original(&r, &c, &d) {
+        return false;
+    }
+    proof {
+        rename(c@, d@, r[0], expected);
+    }
+    true
+}
+
+fn replay(g: Receipt, c: &[Step], d: &[usize]) -> bool
+    ensures result ==> provider::sealed(c, d, g)
+{
+    let r = [
+        Receipt {
+            head: 0,
+            key: g.key,
+            owner: 0,
+            slot: g.slot,
+            kind: g.kind,
+            depth: g.depth,
+            first: g.first,
+            len: g.len,
+            need: g.need,
+            peak: g.peak,
+        },
+    ];
+    singleton(g, &r, &c, &d)
+}
+
+fn valid(x: Port, key: usize, keys: &[usize], h: usize, i: usize) -> bool
+    ensures result ==> caller(x, key as int, keys, h as int, i as int)
+{
+    if h != usize::MAX && h != i {
+        if h >= keys.len() || key != keys[h] || (x.kind != 3 && x.kind != 9 && x.depth != 0) {
+            return false;
+        }
+    }
+    (x.kind == 9 && x.slot == usize::MAX && x.depth == 0)
+        || ((x.kind == 3 || x.kind == 7 || x.kind == 8)
+            && x.slot < usize::MAX
+            && x.depth < usize::MAX)
+}
+
+fn allow(
+    x: Port,
+    key: usize,
+    t: Term,
+    h: usize,
+    j: usize,
+    room: usize,
+    bank: &[Receipt],
+    c: &[Step],
+    d: &[usize],
+) -> usize
+    ensures witness(x, key as int, t, h as int, result as int, room as int, bank, c, d)
+{
+    let u = usize::MAX;
+    if j >= bank.len()
+        || bank[j].head != h
+        || (j > 0 && bank[j - 1].head >= h)
+        || (j + 1 < bank.len() && bank[j + 1].head <= h) {
+        return u;
+    }
+    assert isolated(bank, j as int, h as int);
+    let g = bank[j];
+    if t.head != h
+        || g.key != key
+        || g.owner != x.owner
+        || g.slot != x.slot
+        || g.kind != x.kind
+        || g.depth != x.depth
+        || g.need > t.credit
+        || t.keep > room
+        || g.peak > room - t.keep {
+        return u;
+    }
+    assert provider::binding(g, h as int, t, x, key as int, room as int);
+    if !replay(g, &c, &d) {
+        return u;
+    }
+    j
+}
+
+fn sorted(bank: &[Receipt]) -> bool
+    ensures result ==> forall |j in 1..bank.len()| bank[j - 1].head <= bank[j].head
+{
+    if bank.len() == 0 {
+        return true;
+    }
+    let mut i = 1usize;
+    while i < bank.len()
+        invariant 1 <= i && i <= bank.len()
+        invariant forall |j in 1..i| bank[j - 1].head <= bank[j].head
+        decreases bank.len() - i
+    {
+        if bank[i - 1].head > bank[i].head {
+            return false;
+        }
+        assert bank[i - 1].head <= bank[i].head;
+        assert forall |j in 1..i + 1| bank[j - 1].head <= bank[j].head by {
+            if j < i {
+                assert bank[j - 1].head <= bank[j].head;
+            } else {
+                assert j == i;
+            }
+        };
+        i = i + 1;
+    }
+    true
+}
+
+fn install(
+    p: &[Port],
+    keys: &[usize],
+    t: &[Term],
+    room: usize,
+    bank: &[Receipt],
+    c: &[Step],
+    d: &[usize],
+    work: &mut [usize],
+    fast: bool,
+) -> bool
+    requires p.len() == keys.len() && p.len() == t.len() && p.len() == work.len()
+    ensures work.len() == old(work).len()
+    ensures result
+        ==> forall |i in 0..p.len()| caller(p[i], keys[i] as int, keys, t[i].head as int, i as int)
+    ensures result
+        ==> forall |i in 0..p.len()|
+            witness(p[i], keys[i] as int, t[i], i as int, work[i] as int, room as int, bank, c, d)
+{
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < p.len()
+        invariant i <= p.len() && j <= bank.len() && work.len() == p.len()
+        invariant forall |k in 0..i| caller(p[k], keys[k] as int, keys, t[k].head as int, k as int)
+        invariant forall |k in 0..i|
+            witness(p[k], keys[k] as int, t[k], k as int, work[k] as int, room as int, bank, c, d)
+        decreases p.len() - i
+    {
+        if !valid(p[i], keys[i], &keys, t[i].head, i) {
+            return false;
+        }
+        if !fast {
+            j = 0;
+        }
+        if t[i].head == i {
+            while j < bank.len() && bank[j].head < i
+                invariant j <= bank.len()
+                decreases bank.len() - j
+            {
+                j = j + 1;
+            }
+        }
+        let r = allow(p[i], keys[i], t[i], i, j, room, &bank, &c, &d);
+        assert caller(p[i], keys[i] as int, keys, t[i].head as int, i as int);
+        assert forall |k in 0..i + 1|
+            caller(p[k], keys[k] as int, keys, t[k].head as int, k as int) by {
+            if k < i {
+                assert caller(p[k], keys[k] as int, keys, t[k].head as int, k as int);
+            } else {
+                assert k == i;
+            }
+        };
+        assert witness(p[i], keys[i] as int, t[i], i as int, r as int, room as int, bank, c, d);
+        ghost let old_work = work@;
+        work[i] = r;
+        assert forall |k in 0..i + 1|
+            witness(
+                p[k],
+                keys[k] as int,
+                t[k],
+                k as int,
+                work[k] as int,
+                room as int,
+                bank,
+                c,
+                d,
+            ) by {
+            if k < i {
+                assert witness(
+                    p[k],
+                    keys[k] as int,
+                    t[k],
+                    k as int,
+                    old_work[k] as int,
+                    room as int,
+                    bank,
+                    c,
+                    d,
+                );
+                assert work[k] == old_work[k];
+            } else {
+                assert k == i;
+                assert work[k] == r;
+            }
+        };
+        i = i + 1;
+    }
+    true
+}
+
+fn tally(t: &[Term], work: &[usize], heads: bool, paid: bool) -> usize
+    ensures result == count(t, work, t.len(), heads, paid)
+{
+    let mut i = 0usize;
+    let mut n = 0usize;
+    while i < t.len()
+        invariant i <= t.len() && n <= i
+        invariant n == count(t, work, i as int, heads, paid)
+        decreases t.len() - i
+    {
+        let h = t[i].head;
+        if h < work.len() && (!heads || h == i) && paid == (work[h] != usize::MAX) {
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    n
+}
+
+pub fn assess(
+    p: &[Port],
+    keys: &[usize],
+    pick: &[usize],
+    a: &[Entry],
+    w: &[Label],
+    t: &[Term],
+    known: usize,
+    room: usize,
+    bank: &[Receipt],
+    c: &[Step],
+    d: &[usize],
+    work: &mut [usize],
+    fast: bool,
+) -> Report {
+    let bad = Report { ok: false, open: 0, groups: 0, covered: 0, admitted: 0 };
+    if known > room
+        || room == usize::MAX
+        || p.len() != work.len()
+        || terms::check(&p, &keys, &pick, &a, &w, &t, known) != known
+        || !sorted(&bank) {
+        return bad;
+    }
+    let ok = install(&p, &keys, &t, room, &bank, &c, &d, &mut work, fast);
+    if !ok {
+        return bad;
+    }
+    Report {
+        ok: true,
+        open: tally(&t, &work, false, false),
+        groups: tally(&t, &work, true, false),
+        covered: tally(&t, &work, false, true),
+        admitted: tally(&t, &work, true, true),
+    }
+}
+fn counts(r: Report, residual: usize, heads: usize, covered: usize, admitted: usize) -> bool {
+    r.ok
+        && r.open == residual
+        && r.groups == heads
+        && r.covered == covered
+        && r.admitted == admitted
+}
+
+fn sample(fast: bool) -> bool {
+    let u = usize::MAX;
+    let p = [
+        Port { owner: 0, slot: 0, kind: 3, depth: 24 },
+        Port { owner: 1, slot: 1, kind: 3, depth: 8 },
+        Port { owner: 1, slot: 2, kind: 8, depth: 16 },
+        Port { owner: 1, slot: u, kind: 9, depth: 0 },
+        Port { owner: 0, slot: 4, kind: 3, depth: 32 },
+    ];
+    let keys = [4usize, 4, 4, u, 4];
+    let pick = [u, u, u, u, 0];
+    let a = [Entry { live: 96, via: u }, Entry { live: 8, via: 0 }];
+    let w = [Label { rank: u, peak: 48, hop: u, port: u }];
+    let mut t = [Term { head: 0, credit: 0, keep: 0 }; 5];
+    let mut work = [0usize; 5];
+    let known = terms::solve(&p, &keys, &pick, &a, &w, &mut t, &mut work, fast);
+    if known != 176 || t[1].head != 0 {
+        return false;
+    }
+    let shared = Receipt {
+        head: 0,
+        key: 4,
+        owner: 0,
+        slot: 0,
+        kind: 3,
+        depth: 24,
+        need: 8,
+        peak: 40,
+        first: 0,
+        len: 3,
+    };
+    let tail = Receipt {
+        head: 2,
+        key: 4,
+        owner: 1,
+        slot: 2,
+        kind: 8,
+        depth: 16,
+        need: 16,
+        peak: 0,
+        first: 3,
+        len: 1,
+    };
+    let body = Receipt {
+        head: 3,
+        key: u,
+        owner: 1,
+        slot: u,
+        kind: 9,
+        depth: 0,
+        need: 0,
+        peak: 0,
+        first: 4,
+        len: 1,
+    };
+    let mut bank = [shared, tail, body];
+    let mut c = [
+        Step { kind: 4, arg: 40, bytes: 48 },
+        Step { kind: 5, arg: 40, bytes: 48 },
+        Step { kind: 6, arg: 0, bytes: 8 },
+        Step { kind: 1, arg: 0, bytes: 16 },
+        Step { kind: 6, arg: 0, bytes: 0 },
+    ];
+    let d = [0usize, 40, 0, 0, 0];
+    let r = assess(
+        &p,
+        &keys,
+        &pick,
+        &a,
+        &w,
+        &t,
+        known,
+        176,
+        &bank[0..0],
+        &c[0..0],
+        &d[0..0],
+        &mut work,
+        fast,
+    );
+    if !counts(r, 4, 3, 0, 0) || work[0] != u || work[2] != u || work[3] != u {
+        return false;
+    }
+    let r = assess(&p, &keys, &pick, &a, &w, &t, known, 176, &bank[0..1], &c, &d, &mut work, fast);
+    if !counts(r, 2, 2, 2, 1) || work[0] != 0 || work[2] != u || work[3] != u {
+        return false;
+    }
+    let r = assess(&p, &keys, &pick, &a, &w, &t, known, 176, &bank[1..3], &c, &d, &mut work, fast);
+    if !counts(r, 2, 1, 2, 2) || work[0] != u || work[2] != 0 || work[3] != 1 {
+        return false;
+    }
+    let r = assess(&p, &keys, &pick, &a, &w, &t, known, 176, &bank, &c, &d, &mut work, fast);
+    if !counts(r, 0, 0, 4, 3)
+        || !provider::check(&p, &keys, &pick, &a, &w, &t, known, 176, &work, &bank, &c, &d, fast) {
+        return false;
+    }
+    let r = assess(&p, &keys, &pick, &a, &w, &t, known, 175, &bank, &c, &d, &mut work, fast);
+    if r.ok {
+        return false;
+    }
+    let r = assess(&p, &keys, &pick, &a, &w, &t, known, 176, &bank, &c, &d, &mut work[0..4], fast);
+    if r.ok {
+        return false;
+    }
+    let r = assess(
+        &p[0..2],
+        &keys[0..2],
+        &pick[0..2],
+        &a,
+        &w,
+        &t[0..2],
+        0,
+        159,
+        &bank,
+        &c,
+        &d,
+        &mut work[0..2],
+        fast,
+    );
+    if !counts(r, 2, 1, 0, 0) {
+        return false;
+    }
+    bank[0] = Receipt {
+        head: 0,
+        key: 4,
+        owner: 0,
+        slot: 0,
+        kind: 3,
+        depth: 24,
+        need: 9,
+        peak: 40,
+        first: 0,
+        len: 3,
+    };
+    let r = assess(&p, &keys, &pick, &a, &w, &t, known, 176, &bank, &c, &d, &mut work, fast);
+    if !counts(r, 2, 1, 2, 2) || work[0] != u {
+        return false;
+    }
+    bank[0] = Receipt {
+        head: 0,
+        key: 8,
+        owner: 0,
+        slot: 0,
+        kind: 3,
+        depth: 24,
+        need: 8,
+        peak: 40,
+        first: 0,
+        len: 3,
+    };
+    let r = assess(&p, &keys, &pick, &a, &w, &t, known, 176, &bank, &c, &d, &mut work, fast);
+    if !counts(r, 2, 1, 2, 2) {
+        return false;
+    }
+    bank[0] = shared;
+    bank[1] = body;
+    let r = assess(&p, &keys, &pick, &a, &w, &t, known, 176, &bank, &c, &d, &mut work, fast);
+    if !counts(r, 2, 2, 2, 1) || work[3] != u {
+        return false;
+    }
+    bank[2] = tail;
+    let r = assess(&p, &keys, &pick, &a, &w, &t, known, 176, &bank, &c, &d, &mut work, fast);
+    if r.ok {
+        return false;
+    }
+    bank[1] = tail;
+    bank[2] = body;
+    c[3] = Step { kind: 6, arg: 0, bytes: 0 };
+    let r = assess(&p, &keys, &pick, &a, &w, &t, known, 176, &bank, &c, &d, &mut work, fast);
+    if !counts(r, 1, 1, 3, 2) || work[2] != u {
+        return false;
+    }
+    c[0] = Step { kind: 3, arg: 0, bytes: 0 };
+    let r = assess(&p, &keys, &pick, &a, &w, &t, known, 176, &bank, &c, &d, &mut work, fast);
+    if !counts(r, 3, 2, 1, 1) {
+        return false;
+    }
+    let r = assess(&p, &keys, &pick, &a, &w, &t, known, 176, &bank, &c, &d[0..4], &mut work, fast);
+    if !counts(r, 4, 3, 0, 0) {
+        return false;
+    }
+    t[0] = Term { head: 0, credit: 9, keep: 120 };
+    let r = assess(&p, &keys, &pick, &a, &w, &t, known, 176, &bank, &c, &d, &mut work, fast);
+    !r.ok
+}
+example sample(true) admits true;
+example sample(false) admits true;

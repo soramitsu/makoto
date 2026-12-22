@@ -1,0 +1,129 @@
+// A caller pins the expected inventory independently of the packet.
+fn matches(r: Report, groups: usize, uses_count: usize) -> bool
+    ensures result
+        == (r.ok && r.groups == 0 && r.open == 0 && r.admitted == groups && r.covered == uses_count)
+{
+    r.ok && r.groups == 0 && r.open == 0 && r.admitted == groups && r.covered == uses_count
+}
+// Do cheap shape checks before verifying a potentially large packet.
+// Missing evidence is never replaced by a local key or an empty proof.
+fn supplied(k: usize, n: usize, scope: usize) -> bool
+    ensures result == (format(k as int, n as int) && scope == 64)
+{
+    scope == 64 && ((k == 1952 && n == 3309) || (k == 32 && n == 29))
+}
+example supplied(0, 0, 64) == false;
+example supplied(1952, 3309, 64) == true;
+example supplied(32, 29, 64) == true;
+example supplied(1952, 29, 64) == false;
+example supplied(32, 3309, 64) == false;
+example supplied(32, 29, 63) == false;
+
+pub fn check(
+    key: &[u8],
+    proof_bytes: &[u8],
+    b: &[u8],
+    scope: &[u8],
+    epoch: usize,
+    p: &[Port],
+    keys: &[usize],
+    pick: &[usize],
+    a: &[Entry],
+    w: &[Label],
+    t: &[Term],
+    known: usize,
+    room: usize,
+    bank: &[Receipt],
+    c: &[Step],
+    d: &[usize],
+    work: &mut [usize],
+    fast: bool,
+    groups: usize,
+    uses_count: usize,
+) -> bool {
+    if groups == 0 || bank.len() != groups || groups > uses_count || uses_count > p.len() {
+        return false;
+    }
+    if !supplied(key.len(), proof_bytes.len(), scope.len())
+        || known > room
+        || room == usize::MAX
+        || c.len() != d.len()
+        || work.len() != p.len()
+        || keys.len() != p.len()
+        || pick.len() != p.len()
+        || t.len() != p.len() {
+        return false;
+    }
+    let r = attest::assess(
+        &key,
+        &proof_bytes,
+        &b,
+        &scope,
+        epoch,
+        &p,
+        &keys,
+        &pick,
+        &a,
+        &w,
+        &t,
+        known,
+        room,
+        &bank,
+        &c,
+        &d,
+        &mut work,
+        fast,
+    );
+    if !matches(r, groups, uses_count) {
+        return false;
+    }
+    proof {
+        assert forall |i in 0..p.len()|
+            pick[i] == usize::MAX
+                ==> protected(
+                    p[i],
+                    keys[i] as int,
+                    t[i].head as int,
+                    a,
+                    room as int,
+                    bank,
+                    c,
+                    d,
+                    work,
+                ) by {
+            if pick[i] == usize::MAX {
+                assert terms::covered(p@, keys@, pick@, a@, w@, t@, known as int, i);
+                get_caller(p@, keys@, t@, i);
+                protect(
+                    p@,
+                    keys@,
+                    pick@,
+                    a@,
+                    w@,
+                    t@,
+                    known as int,
+                    room as int,
+                    bank@,
+                    c@,
+                    d@,
+                    work@,
+                    r,
+                    i,
+                );
+            }
+        };
+    }
+    true
+}
+
+fn inventory() -> bool {
+    let full = Report { ok: true, admitted: 1635, covered: 3715, open: 0, groups: 0 };
+    let short = Report { ok: true, admitted: 1634, covered: 3713, open: 2, groups: 1 };
+    let bad = Report { ok: false, admitted: 1635, covered: 3715, open: 0, groups: 0 };
+    matches(full, 1635, 3715)
+        && !matches(short, 1634, 3713)
+        && !matches(bad, 1635, 3715)
+        && !matches(full, 1635, 3714)
+        && !matches(full, 1634, 3715)
+}
+example inventory() admits true;

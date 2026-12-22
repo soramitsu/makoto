@@ -1,0 +1,266 @@
+fn missed(code: u8) -> Model
+    ensures result.status == code
+{
+    Model { status: code, states: 0, entry: 0, tried: 0 }
+}
+fn clamp(log: &[Sample], copy: &mut [Sample], i: usize, t: usize)
+    requires i < log.len() && copy.len() == log.len()
+    ensures copy.len() == old(copy).len()
+{
+    let mut j = 0usize;
+    while j < log.len()
+        invariant j <= log.len() && copy.len() == log.len()
+        decreases log.len() - j
+    {
+        copy[j] = log[j];
+        j = j + 1;
+    }
+    copy[i] = Sample { first: t, last: t, value: log[i].value };
+}
+fn aligned(
+    log: &[Sample],
+    copy: &[Sample],
+    i: usize,
+    t: usize,
+    ghost v: Seq<Visit>,
+    ghost b: Seq<Band>,
+    ghost m: Model,
+) -> bool
+    requires 0 < i && i < log.len() && copy.len() == log.len() && t > 0
+    ensures result && assigned(log, v, b, m, i as int, t as int) ==> wander::explains(copy, v, b, m)
+{
+    ghost let live = assigned(log, v, b, m, i as int, t as int);
+    let mut j = 0usize;
+    while j < log.len()
+        invariant j <= log.len()
+        invariant live ==> (forall |h in 0..j| wander::row(copy, v, b, m, h))
+        decreases log.len() - j
+    {
+        let a = log[j];
+        let z = copy[j];
+        if a.value.lo != z.value.lo || a.value.hi != z.value.hi {
+            return false;
+        }
+        if i == j {
+            if z.first != t || z.last != t {
+                return false;
+            }
+        } else if a.first != z.first || a.last != z.last {
+            return false;
+        }
+        proof {
+            if live {
+                row(log, copy, v, b, m, i as int, t as int, j as int);
+            }
+        }
+        j = j + 1;
+    }
+    true
+}
+fn trial(
+    log: &[Sample],
+    path: &mut [Visit],
+    sensor: &mut [Band],
+    mem: &mut [usize],
+    copy: &mut [Sample],
+    i: usize,
+    t: usize,
+    ghost v: Seq<Visit>,
+    ghost b: Seq<Band>,
+    ghost m: Model,
+) -> Model
+    requires i > 0 && i < log.len() && copy.len() == log.len() && t > 0
+    ensures path.len() == old(path).len()
+        && sensor.len() == old(sensor).len()
+        && mem.len() == old(mem).len()
+        && copy.len() == old(copy).len()
+    ensures assigned(log, v, b, m, i as int, t as int) && result.status == 1
+        ==> sensor.len() < m.states
+    ensures assigned(log, v, b, m, i as int, t as int) && result.status == 2
+        ==> result.states <= m.states
+    ensures result.status == 2 ==> 0 < result.states && result.states <= sensor.len()
+{
+    clamp(&log, &mut copy, i, t);
+    if !aligned(&log, &copy, i, t, v, b, m) {
+        return missed(3);
+    }
+    layer::learn(&copy, &mut path, &mut sensor, &mut mem, true, v, b, m)
+}
+
+// Polynomial disjunction over one row only. Never condition a second
+// row inside this loop. An inconclusive branch invalidates this sweep.
+fn sweep(
+    log: &[Sample],
+    path: &mut [Visit],
+    sensor: &mut [Band],
+    mem: &mut [usize],
+    copy: &mut [Sample],
+    i: usize,
+    ghost v: Seq<Visit>,
+    ghost b: Seq<Band>,
+    ghost m: Model,
+) -> Model
+    requires copy.len() == log.len() && 0 < i && i < log.len()
+    requires 0 < log[i].first
+        && log[i].first < log[i].last
+        && log[i].last - log[i].first < log.len()
+    ensures path.len() == old(path).len()
+        && sensor.len() == old(sensor).len()
+        && mem.len() == old(mem).len()
+        && copy.len() == old(copy).len()
+    ensures result.status <= 3
+    ensures result.status == 2 ==> wander::explains(log, path, sensor, result)
+    ensures result.status == 1 && wander::explains(log, v, b, m) ==> sensor.len() < m.states
+    ensures result.status == 2 && wander::explains(log, v, b, m) ==> result.states <= m.states
+{
+    let cap = sensor.len();
+    let end = log[i].last;
+    let mut t = log[i].first;
+    let mut k = 0usize;
+    let mut win = t;
+    proof {
+        if wander::explains(log, v, b, m) {
+            range(log, v, b, m, i as int);
+        }
+    }
+    while t <= end
+        invariant log[i].first <= t && t <= end && k <= cap && log[i].first <= win && win <= end
+        invariant path.len() == old(path).len()
+            && sensor.len() == cap
+            && mem.len() == old(mem).len()
+            && copy.len() == log.len()
+        invariant covers(log, v, b, m, i as int, t as int, cap as int, k as int)
+        decreases end - t + 1
+    {
+        let x = trial(&log, &mut path, &mut sensor, &mut mem, &mut copy, i, t, v, b, m);
+        if x.status != 1 && x.status != 2 {
+            return missed(3);
+        }
+        let oldsize = k;
+        if x.status == 2 && (k == 0 || x.states < k) {
+            k = x.states;
+            win = t;
+        }
+        proof {
+            extend(log, v, b, m, i as int, t as int, cap as int, oldsize as int, x, k as int);
+        }
+        if t == end {
+            if k == 0 {
+                return missed(1);
+            }
+            // Recreate the winner in the same workspace, then verify
+            // against the unmodified readings and original windows.
+            let y = trial(&log, &mut path, &mut sensor, &mut mem, &mut copy, i, win, v, b, m);
+            if y.status == 2 && y.states == k && wander::check(&log, &path, &sensor, y) {
+                return y;
+            }
+            return missed(3);
+        }
+        t = t + 1;
+    }
+    missed(3)
+}
+pub fn learn(
+    log: &[Sample],
+    path: &mut [Visit],
+    sensor: &mut [Band],
+    mem: &mut [usize],
+    copy: &mut [Sample],
+    ghost v: Seq<Visit>,
+    ghost b: Seq<Band>,
+    ghost m: Model,
+) -> Model {
+    if copy.len() != log.len() {
+        return missed(0);
+    }
+    let first = layer::learn(&log, &mut path, &mut sensor, &mut mem, true, v, b, m);
+    if first.status != 3 || mem.len() < log.len() || log.len() < 2 {
+        return first;
+    }
+    let mut i = 1usize;
+    while i < log.len()
+        invariant 0 < i && i <= log.len() && copy.len() == log.len()
+        invariant path.len() == old(path).len()
+            && sensor.len() == old(sensor).len()
+            && mem.len() == old(mem).len()
+        decreases log.len() - i
+    {
+        let z = log[i];
+        if 0 < z.first && z.first < z.last && z.last - z.first < log.len() {
+            let r = sweep(&log, &mut path, &mut sensor, &mut mem, &mut copy, i, v, b, m);
+            if r.status != 3 {
+                return r;
+            }
+        }
+        i = i + 1;
+    }
+    missed(3)
+}
+spec fn none() -> Model {
+    Model { status: 0, states: 0, entry: 0, tried: 0 }
+}
+fn bit(t: usize, u: usize, c: i64) -> Sample {
+    Sample { first: t, last: u, value: Band { lo: c, hi: c } }
+}
+fn blank() -> Visit {
+    Visit { state: 0, delay: 0, saved: Band { lo: 0, hi: 0 } }
+}
+
+// The marker forces a three-cycle. Pinning the first zero breaks
+// a symmetry between the two unknown sensor values.
+fn marker(far: bool) -> bool {
+    let x = Sample { first: 1, last: 1, value: Band { lo: 0, hi: 1 } };
+    let g = if far { bit(usize::MAX - 2, usize::MAX, 0) } else { bit(1, 2, 0) };
+    let log = [
+        bit(0, 0, 2),
+        x,
+        x,
+        bit(1, 1, 2),
+        g,
+        bit(1, usize::MAX, 1),
+        bit(1, usize::MAX, 0),
+        bit(1, usize::MAX, 0),
+    ];
+    let mut path = [blank(); 8];
+    let mut tab = [x.value; 3];
+    let mut mem = [0usize; 24];
+    let mut work = [x; 8];
+    let unresolved = layer::learn(&log, &mut path, &mut tab, &mut mem, true, [], [], none());
+    let m = learn(&log, &mut path, &mut tab, &mut mem, &mut work, [], [], none());
+    unresolved.status == 3 && m.status == 2 && m.states == 3 && wander::check(&log, &path, &tab, m)
+}
+example marker(true) admits true;
+example marker(false) admits true;
+fn reject() -> bool {
+    let x = Sample { first: 1, last: 1, value: Band { lo: 0, hi: 1 } };
+    let log = [bit(0, 0, 2), x, x, bit(1, 1, 2), bit(1, 2, 0), bit(1, usize::MAX, 1), bit(1, 1, 1)];
+    let mut path = [blank(); 7];
+    let mut tab = [x.value; 3];
+    let mut mem = [0usize; 21];
+    let mut work = [x; 7];
+    let unresolved = layer::learn(&log, &mut path, &mut tab, &mut mem, true, [], [], none());
+    let m = learn(&log, &mut path, &mut tab, &mut mem, &mut work, [], [], none());
+    unresolved.status == 3 && m.status == 1
+}
+example reject() admits true;
+fn incomplete() -> bool {
+    let x = Sample { first: 1, last: 1, value: Band { lo: 0, hi: 1 } };
+    let log = [
+        bit(0, 0, 2),
+        x,
+        x,
+        bit(1, 1, 2),
+        bit(1, usize::MAX, 0),
+        bit(1, usize::MAX, 1),
+        bit(1, 1, 1),
+    ];
+    let mut path = [blank(); 7];
+    let mut tab = [x.value; 3];
+    let mut mem = [0usize; 21];
+    let mut work = [x; 7];
+    let wrong = learn(&log, &mut path, &mut tab, &mut mem, &mut work[0..6], [], [], none());
+    let open = learn(&log, &mut path, &mut tab, &mut mem, &mut work, [], [], none());
+    let low = learn(&log, &mut path, &mut tab, &mut mem[0..6], &mut work, [], [], none());
+    wrong.status == 0 && open.status == 3 && low.status == 3
+}
+example incomplete() admits true;

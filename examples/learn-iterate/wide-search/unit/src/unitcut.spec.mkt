@@ -1,0 +1,92 @@
+use wander::Sample;
+use wander::Band;
+use wander::Visit;
+use wander::Model;
+
+/// The first size positions of [start,end) must visit distinct states.
+#[derive(Copy)]
+pub struct Cut {
+    pub start: usize,
+    pub end: usize,
+    pub size: usize,
+}
+spec fn one(log: Seq<Sample>, i: int) -> bool {
+    0 <= i && i < log.len() && log[i].first == 1 && log[i].last == 1
+}
+pub spec fn block(log: Seq<Sample>, a: int, b: int) -> bool {
+    0 <= a && a <= b && b <= log.len() && (forall |i in a + 1..b| one(log, i))
+}
+spec fn apart(log: Seq<Sample>, i: int, j: int) -> bool {
+    if i < 0 || i >= log.len() || j < 0 || j >= log.len() {
+        false
+    } else {
+        log[i].value.hi < log[j].value.lo || log[j].value.hi < log[i].value.lo
+    }
+}
+/// A disjoint pair (j-p,j) with j among the final n positions before b.
+pub spec fn conflict(log: Seq<Sample>, p: int, b: int, n: int) -> bool
+    decreases n
+{
+    if n <= 0 { false } else { apart(log, b - n - p, b - n) || conflict(log, p, b, n - 1) }
+}
+spec fn passes(log: Seq<Sample>, a: int, b: int, size: int, p: int) -> bool {
+    p >= size || conflict(log, p, b, b - a - size + 1)
+}
+spec fn good(log: Seq<Sample>, a: int, b: int, size: int, u: int) -> bool {
+    forall |p in 1..u| passes(log, a, b, size, p)
+}
+pub spec fn proven(log: Seq<Sample>, c: Cut) -> bool {
+    block(log, c.start as int, c.end as int)
+        && c.size <= c.end - c.start
+        && good(log, c.start as int, c.end as int, c.size as int, c.size as int)
+}
+spec fn used(path: Seq<Visit>, a: int, i: int) -> int {
+    if a + i < 0 || a + i >= path.len() { -1 } else { path[a + i].state as int }
+}
+spec fn below(path: Seq<Visit>, a: int, n: int, k: int) -> int
+    decreases n
+{
+    if n <= 0 {
+        0
+    } else {
+        below(path, a, n - 1, k) + (if used(path, a, n - 1) < k { 1 } else { 0 })
+    }
+}
+spec fn motion(path: Seq<Visit>, m: Model, i: int) -> bool {
+    0 < i
+        && i < path.len()
+        && path[i].state
+            == wander::target(
+                m.states as int,
+                m.entry as int,
+                path[i - 1].state as int,
+                path[i].delay as int,
+            )
+}
+
+spec fn limit(log: Seq<Sample>, a: int, b: int, p: int, t: int) -> bool {
+    p <= t && t <= b - a && passes(log, a, b, t, p) && !conflict(log, p, b, b - a - t)
+}
+pub spec fn peak(log: Seq<Sample>, a: int, b: int, size: int) -> bool {
+    0 < size
+        && size <= b - a
+        && good(log, a, b, size, size)
+        && (size == b - a || !good(log, a, b, size + 1, size + 1))
+}
+/// No state scratch is needed. The end of the block is exclusive.
+pub fn bound(log: &[Sample], fast: bool) -> Cut
+    ensures proven(log, result) && result.size <= log.len()
+    ensures log.len() > 0 ==> result.size > 0
+    ensures result.size > 0
+        ==> peak(log, result.start as int, result.end as int, result.size as int);
+example bound([], true) admits Cut { start: 0, end: 0, size: 0 };
+example bound([], false) forbids Cut { start: 0, end: 0, size: 1 };
+spec fn missing(log: Seq<Sample>, j: int) -> bool {
+    0 <= j
+        && j < log.len()
+        && log[j].value.lo == -9223372036854775808
+        && log[j].value.hi == 9223372036854775807
+}
+spec fn trimmed(log: Seq<Sample>, a: int, b: int, z: int) -> bool {
+    a <= z && z <= b && (forall |j in z..b| missing(log, j))
+}

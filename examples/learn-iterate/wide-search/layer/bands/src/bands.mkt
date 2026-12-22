@@ -1,0 +1,313 @@
+fn empty(code: u8) -> Model
+    ensures result.status == code
+{
+    Model { status: code, states: 0, entry: 0, tried: 0 }
+}
+fn intersect(x: Band, y: Band) -> Band
+    ensures meet(x, y, result)
+{
+    Band { lo: if x.lo > y.lo { x.lo } else { y.lo }, hi: if x.hi < y.hi { x.hi } else { y.hi } }
+}
+fn aligned(
+    log: &[Sample],
+    copy: &[Sample],
+    i: usize,
+    a: usize,
+    z: Band,
+    ghost v: Seq<Visit>,
+    ghost b: Seq<Band>,
+    ghost m: Model,
+) -> bool
+    requires i < log.len() && a < log.len() && copy.len() == log.len()
+    requires meet(log[i].value, log[a].value, z)
+    ensures result && shared(log, v, b, m, i as int, a as int) ==> wander::explains(copy, v, b, m)
+{
+    ghost let live = shared(log, v, b, m, i as int, a as int);
+    proof {
+        if live {
+            narrow(log, v, b, m, i as int, a as int, z);
+        }
+    }
+    let mut j = 0usize;
+    while j < log.len()
+        invariant j <= log.len()
+        invariant live ==> (forall |h in 0..j| wander::row(copy, v, b, m, h))
+        decreases log.len() - j
+    {
+        let x = log[j];
+        let y = copy[j];
+        let r = if i == j { z } else { x.value };
+        if x.first != y.first || x.last != y.last || y.value.lo != r.lo || y.value.hi != r.hi {
+            return false;
+        }
+        proof {
+            if live {
+                row(log, copy, v, b, m, i as int, j as int, z);
+            }
+        }
+        j = j + 1;
+    }
+    true
+}
+fn trial(
+    log: &[Sample],
+    path: &mut [Visit],
+    sensor: &mut [Band],
+    mem: &mut [usize],
+    copy: &mut [Sample],
+    i: usize,
+    a: usize,
+    ghost v: Seq<Visit>,
+    ghost b: Seq<Band>,
+    ghost m: Model,
+) -> Model
+    requires i < log.len() && a < log.len() && copy.len() == log.len()
+    ensures path.len() == old(path).len()
+        && sensor.len() == old(sensor).len()
+        && mem.len() == old(mem).len()
+        && copy.len() == old(copy).len()
+    ensures result.status == 1 && shared(log, v, b, m, i as int, a as int)
+        ==> sensor.len() < m.states
+    ensures result.status == 2
+        ==> result.states <= sensor.len() && wander::explains(log, path, sensor, result)
+{
+    let x = log[i];
+    let z = intersect(x.value, log[a].value);
+    if z.lo > z.hi {
+        proof {
+            if shared(log, v, b, m, i as int, a as int) {
+                narrow(log, v, b, m, i as int, a as int, z);
+            }
+        }
+        return empty(1);
+    }
+    if z.lo == x.value.lo && z.hi == x.value.hi {
+        return empty(3);
+    }
+    copy[i] = Sample { first: x.first, last: x.last, value: z };
+    if !aligned(&log, &copy, i, a, z, v, b, m) {
+        return empty(3);
+    }
+    let r = layer::learn(&copy, &mut path, &mut sensor, &mut mem, true, v, b, m);
+    if r.status == 2 {
+        if wander::check(&log, &path, &sensor, r) {
+            return r;
+        }
+        return empty(3);
+    }
+    r
+}
+// A rival through the cap must use every packed state. A fit in
+// even one branch suffices because the packing already attains C.
+fn sweep(
+    log: &[Sample],
+    path: &mut [Visit],
+    sensor: &mut [Band],
+    mem: &mut [usize],
+    copy: &mut [Sample],
+    ids: &[usize],
+    i: usize,
+    ghost v: Seq<Visit>,
+    ghost b: Seq<Band>,
+    ghost m: Model,
+) -> Model
+    requires i < log.len()
+        && copy.len() == log.len()
+        && packing::packed(log, ids, sensor.len() as int)
+    ensures path.len() == old(path).len()
+        && sensor.len() == old(sensor).len()
+        && mem.len() == old(mem).len()
+        && copy.len() == old(copy).len()
+    ensures result.status <= 3
+    ensures result.status == 2 ==> wander::explains(log, path, sensor, result)
+    ensures result.status == 1 && wander::explains(log, v, b, m) ==> sensor.len() < m.states
+    ensures result.status == 2 && wander::explains(log, v, b, m) ==> result.states <= m.states
+{
+    let k = sensor.len();
+    proof {
+        if wander::explains(log, v, b, m) {
+            packing::safe(log, ids, k as int, v, b, m);
+        }
+    }
+    ghost let rival = wander::explains(log, v, b, m) && m.states <= k;
+    let mut j = 0usize;
+    let mut open = false;
+    while j < k
+        invariant j <= k
+            && k == sensor.len()
+            && path.len() == old(path).len()
+            && mem.len() == old(mem).len()
+            && copy.len() == log.len()
+        invariant rival && !open ==> absent(v, ids, j as int, v[i].state as int)
+        decreases k - j
+    {
+        proof {
+            packing::get(log, ids, k as int, j as int);
+        }
+        let a = ids[j];
+        let r = trial(&log, &mut path, &mut sensor, &mut mem, &mut copy, i, a, v, b, m);
+        if r.status == 2 {
+            return r;
+        }
+        if r.status != 1 {
+            open = true;
+        } else {
+            proof {
+                if rival && !open {
+                    assert !shared(log, v, b, m, i as int, a as int);
+                    exclude(log, v, b, m, ids, k as int, i as int, j as int);
+                }
+            }
+        }
+        j = j + 1;
+    }
+    if open {
+        return empty(3);
+    }
+    proof {
+        if rival {
+            exhausted(log, v, b, m, ids, k as int, i as int);
+        }
+    }
+    empty(1)
+}
+pub fn learn(
+    log: &[Sample],
+    path: &mut [Visit],
+    sensor: &mut [Band],
+    mem: &mut [usize],
+    copy: &mut [Sample],
+    ids: &mut [usize],
+    ghost v: Seq<Visit>,
+    ghost b: Seq<Band>,
+    ghost m: Model,
+) -> Model {
+    let n = log.len();
+    if copy.len() != n || ids.len() != n {
+        return empty(0);
+    }
+    let initial = layer::learn(&log, &mut path, &mut sensor, &mut mem, true, v, b, m);
+    if initial.status != 3 || mem.len() < n {
+        return initial;
+    }
+    let k = packing::bound(&log, &mut ids, true);
+    if k != sensor.len() {
+        return initial;
+    }
+    let mut j = 0usize;
+    while j < n
+        invariant j <= n && copy.len() == n
+        decreases n - j
+    {
+        copy[j] = log[j];
+        j = j + 1;
+    }
+    let mut i = 0usize;
+    while i < n
+        invariant i <= n
+            && copy.len() == n
+            && sensor.len() == k
+            && path.len() == old(path).len()
+            && mem.len() == old(mem).len()
+        decreases n - i
+    {
+        let z = log[i].value;
+        if z.lo < z.hi && (z.lo != i64::MIN || z.hi != i64::MAX) {
+            let r = sweep(&log, &mut path, &mut sensor, &mut mem, &mut copy, &ids, i, v, b, m);
+            if r.status != 3 {
+                return r;
+            }
+            copy[i] = log[i];
+        }
+        i = i + 1;
+    }
+    initial
+}
+spec fn none() -> Model {
+    Model { status: 0, states: 0, entry: 0, tried: 0 }
+}
+fn blank() -> Visit {
+    Visit { state: 0, delay: 0, saved: Band { lo: 0, hi: 0 } }
+}
+fn gap(x: Band, first: usize, last: usize) -> Sample {
+    Sample { first: first, last: last, value: x }
+}
+// The marker at the fourth reading forces a three-cycle. The
+// terminal pair is one tick apart. Either both are in the high
+// band (excluded), or the lower band precedes the high one (fits).
+fn marker(yes: bool, far: bool) -> bool {
+    let high = Band { lo: 1, hi: 6 };
+    let low = Band { lo: -4, hi: 0 };
+    let mark = Band { lo: i64::MAX, hi: i64::MAX };
+    let mixed = gap(Band { lo: i64::MIN, hi: 8 }, 1, 1);
+    let wide = gap(Band { lo: i64::MIN, hi: i64::MAX }, 1, usize::MAX);
+    let t = if far { usize::MAX - 30 } else { 2usize };
+    let before = if yes { low } else { high };
+    let log = [
+        gap(mark, 0, 0),
+        mixed,
+        mixed,
+        gap(mark, 1, 1),
+        gap(low, t, usize::MAX),
+        wide,
+        wide,
+        wide,
+        wide,
+        wide,
+        wide,
+        wide,
+        gap(before, 1, usize::MAX),
+        gap(high, 1, 1),
+    ];
+    let mut path = [blank(); 14];
+    let mut sensor = [low; 4];
+    let mut mem = [0usize; 56];
+    let mut copy = [wide; 14];
+    let mut ids = [0usize; 14];
+    let short = learn(
+        &log,
+        &mut path,
+        &mut sensor,
+        &mut mem[0..13],
+        &mut copy,
+        &mut ids,
+        [],
+        [],
+        none(),
+    );
+    let wrong = learn(
+        &log,
+        &mut path,
+        &mut sensor,
+        &mut mem,
+        &mut copy,
+        &mut ids[0..13],
+        [],
+        [],
+        none(),
+    );
+    let extra = learn(&log, &mut path, &mut sensor, &mut mem, &mut copy, &mut ids, [], [], none());
+    let m = learn(
+        &log,
+        &mut path,
+        &mut sensor[0..3],
+        &mut mem,
+        &mut copy,
+        &mut ids,
+        [],
+        [],
+        none(),
+    );
+    if short.status != 3 || wrong.status != 0 || extra.status != 3 {
+        return false;
+    }
+    if yes {
+        m.status == 2 && m.states == 3 && wander::check(&log, &path, &sensor, m)
+    } else {
+        m.status == 1
+    }
+}
+example marker(false, false) admits true;
+example marker(false, true) admits true;
+example marker(true, false) admits true;
+example marker(true, true) admits true;

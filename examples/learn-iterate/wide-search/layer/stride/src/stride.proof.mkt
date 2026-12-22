@@ -1,0 +1,133 @@
+// Rotating the origin of a cycle commutes with advancing by any
+// delay, even when that delay covers many complete laps.
+lemma turn(n: int, a: int, root: int, q: int, p: int, t: int, s: int)
+    requires 0 <= a && a <= root && root < n && n == a + p
+    requires 0 <= q && q < p && 0 <= t && s == slot(root, a, p, q)
+    ensures a <= s && s < n
+    ensures wander::target(n, a, s, t) == slot(root, a, p, wander::target(p, 0, q, t))
+{
+    window::divide(root - a + q, p);
+    assert s == a + (root - a + q) % p;
+    window::phase(n, a, s, t);
+    window::phase(p, 0, q, t);
+    window::trim(t, root - a + q, p);
+    window::trim(root - a, q + t, p);
+    assert (s + t - a) % p == (t + (root - a + q) % p) % p;
+    assert (t + root - a + q) % p == (root - a + (q + t)) % p;
+}
+
+lemma origin(log: Seq<Sample>, cap: int, p: int, v: Seq<Visit>, b: Seq<Band>, m: Model, i: int)
+    requires rival(log, cap, p, v, b, m) && 0 < p && p <= cap
+    requires cap - p <= i && i < log.len()
+    ensures m.entry <= v[i].state && v[i].state < m.states
+    ensures v[i].state == slot(v[i].state as int, m.entry as int, p, 0)
+{
+    ticket::reached(log, v, b, m, i);
+    ticket::read(log, v, b, m, i);
+    window::unpack(0, v[i].state as int - m.entry, p, v[i].state as int - m.entry);
+}
+
+lemma tick(
+    log: Seq<Sample>,
+    cap: int,
+    p: int,
+    v: Seq<Visit>,
+    b: Seq<Band>,
+    m: Model,
+    i: int,
+    root: int,
+    q: int,
+)
+    requires rival(log, cap, p, v, b, m) && 0 < p && p <= cap
+    requires 0 < i && i < log.len() && log[i].first == log[i].last
+    requires m.entry <= root && root < m.states && 0 <= q && q < p
+    requires v[i - 1].state == slot(root, m.entry as int, p, q)
+    ensures v[i].state
+        == slot(root, m.entry as int, p, wander::target(p, 0, q, log[i].first as int))
+{
+    ticket::read(log, v, b, m, i);
+    ticket::transition(log, v, b, m, i);
+    turn(m.states as int, m.entry as int, root, q, p, v[i].delay as int, v[i - 1].state as int);
+}
+
+lemma reset(tab: Seq<Band>, mark: Seq<usize>, start: int, root: int, a: int, p: int, b: Seq<Band>)
+    requires fresh(mark, p, start) && p <= tab.len()
+    ensures keeps(tab, mark, start, root, a, p, b)
+{
+    assert forall |h in 0..p| stored(tab, mark, start, root, a, p, b, h) by {
+        assert mark[h] <= start;
+    };
+}
+// Updating a single position cannot change an earlier constraint
+// at another position, even after the caller reuses both buffers.
+lemma marked(mark: Seq<usize>, p: int, i: int, q: int, t: usize)
+    requires fresh(mark, p, i) && 0 <= q && q < p && t == i + 1
+    ensures fresh(mark.update(q, t), p, i + 1)
+{
+    assert forall |h in 0..p| mark.update(q, t)[h] <= i + 1 by {
+        assert mark[h] <= i;
+        if h != q {
+            assert mark.update(q, t)[h] == mark[h];
+        }
+    };
+}
+
+lemma store_at(
+    tab: Seq<Band>,
+    mark: Seq<usize>,
+    start: int,
+    root: int,
+    a: int,
+    p: int,
+    b: Seq<Band>,
+    q: int,
+    w: Band,
+    t: usize,
+)
+    requires p <= tab.len() && p <= mark.len() && 0 <= q && q < p
+    requires keeps(tab, mark, start, root, a, p, b)
+    requires 0 <= slot(root, a, p, q) && slot(root, a, p, q) < b.len()
+    requires w.lo <= b[slot(root, a, p, q)].lo && b[slot(root, a, p, q)].lo <= w.hi
+    ensures keeps(tab.update(q, w), mark.update(q, t), start, root, a, p, b)
+{
+    assert forall |h in 0..p|
+        stored(tab.update(q, w), mark.update(q, t), start, root, a, p, b, h) by {
+        if h == q {
+            assert tab.update(q, w)[h] == w;
+        } else {
+            assert stored(tab, mark, start, root, a, p, b, h);
+            assert tab.update(q, w)[h] == tab[h];
+            assert mark.update(q, t)[h] == mark[h];
+        }
+    };
+}
+
+lemma held(
+    tab: Seq<Band>,
+    mark: Seq<usize>,
+    start: int,
+    root: int,
+    a: int,
+    p: int,
+    b: Seq<Band>,
+    q: int,
+    j: int,
+)
+    requires p <= tab.len() && p <= mark.len() && 0 <= q && q < p
+    requires keeps(tab, mark, start, root, a, p, b)
+    requires j == slot(root, a, p, q) && 0 <= j && j < b.len() && mark[q] > start
+    ensures tab[q].lo <= b[j].lo && b[j].lo <= tab[q].hi
+{
+    assert stored(tab, mark, start, root, a, p, b, q);
+}
+lemma later(mark: Seq<usize>, p: int, start: int)
+    requires fresh(mark, p, 0) && 0 <= start
+    ensures fresh(mark, p, start)
+{
+    assert forall |i in 0..p| mark[i] <= start by {
+        assert mark[i] <= 0;
+    };
+}
+lemma unsigned(n: usize)
+    ensures 0 <= n
+{}

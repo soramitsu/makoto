@@ -1,0 +1,250 @@
+use wander::Sample;
+use wander::Visit;
+use wander::Band;
+use wander::Model;
+
+spec fn none() -> Model {
+    Model { status: 0, states: 0, entry: 0, tried: 0 }
+}
+fn gap(z: Band, first: usize, last: usize) -> Sample {
+    Sample { first: first, last: last, value: z }
+}
+fn hide() -> Sample {
+    gap(Band { lo: i64::MIN, hi: i64::MAX }, 1, usize::MAX)
+}
+fn blank() -> Visit {
+    Visit { state: 0, delay: 0, saved: Band { lo: 0, hi: 0 } }
+}
+
+// Prefix consists of a marker and a descending list of disjoint pairs,
+// each sampled twice. Neither sample fixes the order in its pair.
+// The suffix revisits both labels of each pair at uncertain delays.
+fn prepare(log: &mut [Sample], count: usize, first: usize, descending: bool)
+    requires count >= 1 && count <= 32 && log.len() >= 4 * count + 3
+    ensures log.len() == old(log).len()
+{
+    let mark = Band { lo: i64::MAX, hi: i64::MAX };
+    let k = 2 * count + 1;
+    log[0] = gap(mark, 0, 0);
+    log[k] = gap(mark, 1, 1);
+    let end = log.len() - 2 * count;
+    let mut i = 0usize;
+    while i < count
+        invariant i <= count && log.len() == old(log).len()
+        decreases count - i
+    {
+        let pos = 1 + 2 * i;
+        let value = (2 * (count - 1 - i)) as i64;
+        let low = Band { lo: value, hi: value };
+        let high = Band { lo: value + 1, hi: value + 1 };
+        let pair = gap(Band { lo: value, hi: value + 1 }, 1, 1);
+        log[pos] = pair;
+        log[pos + 1] = pair;
+        if i == 0 {
+            log[k + 1] = gap(if descending { low } else { high }, first, usize::MAX);
+            log[end] = gap(if descending { high } else { low }, 1, usize::MAX);
+            log[end + 1] = gap(if descending { low } else { high }, 1, 1);
+        } else if descending {
+            // Interleave distinct pairs. Local separation of neighboring
+            // readings no longer determines which slot each label uses.
+            log[end + 1 + i] = gap(low, 1, usize::MAX);
+            log[end + count + i] = gap(high, 1, usize::MAX);
+        } else {
+            log[end + 2 * i] = gap(low, 1, usize::MAX);
+            log[end + 2 * i + 1] = gap(high, 1, usize::MAX);
+        }
+        i = i + 1;
+    }
+    let mut j = k + 2;
+    while j < end
+        invariant j <= end && log.len() == old(log).len()
+        decreases end - j
+    {
+        log[j] = hide();
+        j = j + 1;
+    }
+}
+fn run(log: &[Sample], k: usize, mode: usize) -> u8
+    requires log.len() <= 144 && k <= 65
+{
+    let mut path = [blank(); 144];
+    let mut tab = [hide().value; 65];
+    let mut mem = [0usize; 2048];
+    let mut work = [hide(); 144];
+    let mut ids = [0usize; 144];
+    let n = log.len();
+    let m = if mode == 0 {
+        blocks::learn(&log, &mut path[0..n], &mut tab[0..k], &mut ids[0..n], [], [], none())
+    } else if mode == 1 {
+        capped::learn(
+            &log,
+            &mut path[0..n],
+            &mut tab[0..k],
+            &mut mem,
+            &mut work[0..n],
+            [],
+            [],
+            none(),
+        )
+    } else {
+        bands::learn(
+            &log,
+            &mut path[0..n],
+            &mut tab[0..k],
+            &mut mem,
+            &mut work[0..n],
+            &mut ids[0..n],
+            [],
+            [],
+            none(),
+        )
+    };
+    if m.status == 2 && (m.states != k || !wander::check(&log, &path[0..n], &tab[0..k], m)) {
+        return 0;
+    }
+    m.status
+}
+fn num(x: usize)
+    uses io
+{
+    print_uint(x as u64);
+    print_str(" ");
+}
+
+fn small(descending: bool) -> bool {
+    let mut log = [hide(); 19];
+    prepare(&mut log, 3, usize::MAX - 12, descending);
+    run(&log, 7, 0) == 2
+}
+example small(false) admits true;
+example small(true) admits true;
+
+fn all() -> bool
+    uses io
+{
+    let mut log = [hide(); 32];
+    let mut code = 0usize;
+    let mut gap = 0usize;
+    let mut band = 0usize;
+    let mut joint = 0usize;
+    while code < 512
+        invariant code <= 512 && gap <= code && band <= code && joint <= code
+        decreases 512 - code
+    {
+        let count = 2 + code % 4;
+        let k = 2 * count + 1;
+        let n = 4 * count + 7 + (code / 4) % 4;
+        let shift = (code / 16) % 8;
+        let first = if code < 256 { 1 + shift } else { usize::MAX - 32 - shift };
+        prepare(&mut log[0..n], count, first, (code / 128) % 2 == 0);
+        let a = run(&log[0..n], k, 0);
+        let x = run(&log[0..n], k, 1);
+        let y = run(&log[0..n], k, 2);
+        if a != 2 || (x != 2 && x != 3) || (y != 2 && y != 3) {
+            print_str("case failed ");
+            num(code);
+            print_uint(a as u64);
+            print_uint(x as u64);
+            print_uint(y as u64);
+            println();
+            return false;
+        }
+        if x == 3 {
+            gap = gap + 1;
+        }
+        if y == 3 {
+            band = band + 1;
+        }
+        if x == 3 && y == 3 {
+            joint = joint + 1;
+        }
+        code = code + 1;
+    }
+    print_str("cases ");
+    num(code);
+    num(gap);
+    num(band);
+    num(joint);
+    println();
+    joint > 0
+}
+fn elapsed(log: &[Sample], k: usize, mode: usize, reps: usize, expected: u8) -> i64
+    requires log.len() <= 144 && k <= 65
+    uses time
+{
+    let begin = os_steady_ms();
+    let mut i = 0usize;
+    while i < reps
+        invariant i <= reps
+        decreases reps - i
+    {
+        if run(&log, k, mode) != expected {
+            return -1;
+        }
+        i = i + 1;
+    }
+    let end = os_steady_ms();
+    if begin < 0 || end <= begin {
+        return -1;
+    }
+    end - begin
+}
+fn measure(count: usize, first: usize, descending: bool, reps: usize, other: usize) -> bool
+    requires 1 <= count && count <= 32
+    uses io, time
+{
+    let mut log = [hide(); 144];
+    let k = 2 * count + 1;
+    let n = 4 * count + 7;
+    prepare(&mut log[0..n], count, first, descending);
+    let modes = if other > 0 { 3usize } else { 1usize };
+    let mut j = 0usize;
+    while j < 9
+        invariant j <= 9
+        decreases 9 - j
+    {
+        let mut i = 0usize;
+        while i < modes
+            invariant i <= modes && modes <= 3 && modes > 0
+            decreases modes - i
+        {
+            let mode = (i + j) % modes;
+            let batch = if mode == 0 { reps } else { other };
+            let expected = run(&log[0..n], k, mode);
+            if expected != 2 && (mode == 0 || expected != 3) {
+                return false;
+            }
+            let ms = elapsed(&log[0..n], k, mode, batch, expected);
+            if ms <= 0 {
+                return false;
+            }
+            num(count);
+            num(j);
+            num(mode);
+            num(expected as usize);
+            num(batch);
+            print_int(ms);
+            println();
+            i = i + 1;
+        }
+        j = j + 1;
+    }
+    true
+}
+fn main() -> u8
+    uses io, time
+{
+    if !all() {
+        return 1;
+    }
+    if !measure(2, 1, false, 8192, 2048) {
+        return 2;
+    }
+    if !measure(5, 1, true, 8192, 64) {
+        return 3;
+    }
+    if !measure(32, usize::MAX - 128, true, 1024, 0) {
+        return 4;
+    }
+    0
+}

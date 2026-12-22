@@ -1,0 +1,172 @@
+use wander::Sample;
+use wander::Band;
+use wander::Visit;
+use wander::Model;
+
+fn solve(
+    log: &[Sample],
+    path: &mut [Visit],
+    sensor: &mut [Band],
+    ids: &mut [usize],
+    fast: bool,
+) -> u64
+    requires log.len() == ids.len() && log.len() == path.len() && log.len() <= 2048
+    ensures ids.len() == old(ids).len()
+        && sensor.len() == old(sensor).len()
+        && path.len() == old(path).len()
+{
+    let m = freefit::learn(
+        &log,
+        &mut path,
+        &mut sensor,
+        &mut ids,
+        fast,
+        [],
+        [],
+        Model { status: 0, states: 0, entry: 0, tried: 0 },
+    );
+    if m.status != 2 || m.entry != 0 || m.states > 2048 || m.states + m.states != log.len() {
+        return 0;
+    }
+    if !wander::check(&log, &path, &sensor, m) {
+        return 0;
+    }
+    let mut h = 1u64;
+    let mut i = 0usize;
+    while i < log.len()
+        invariant i <= log.len()
+        decreases log.len() - i
+    {
+        let v = path[i];
+        if v.state >= sensor.len() {
+            return 0;
+        }
+        let z = sensor[v.state];
+        if z.lo != z.hi {
+            return 0;
+        }
+        h = h *% 37u64 +% (v.state as u64) *% 17u64 +% (z.lo as% u64) *% 7u64 +% (v.delay as u64);
+        i = i + 1;
+    }
+    h
+}
+fn prepare(log: &mut [Sample])
+    requires log.len() <= 2048
+    ensures log.len() == old(log).len()
+{
+    let mut j = 0usize;
+    while j < log.len()
+        invariant j <= log.len()
+        decreases log.len() - j
+    {
+        let x = log.len() - j - 1;
+        let y = x / 2;
+        let d = x % 2;
+        if y > 2048 || d > 1 {
+            return;
+        }
+        let lo = (y as i64) * 4 + (d as i64);
+        let gap = if j == 0 { 0usize } else { usize::MAX - (log.len() - 1) };
+        log[j] = Sample {
+            first: gap,
+            last: if j == 0 { 0usize } else { usize::MAX },
+            value: Band { lo: lo, hi: lo + 2 },
+        };
+        j = j + 1;
+    }
+}
+fn smoke() -> bool {
+    let mut log = [Sample { first: 0, last: 0, value: Band { lo: 0, hi: 0 } }; 8];
+    let mut s = [0usize; 8];
+    let z = Band { lo: 0, hi: 0 };
+    let mut path = [Visit { state: 0, delay: 0, saved: z }; 8];
+    let mut sensor = [z; 4];
+    prepare(&mut log);
+    let a = solve(&log, &mut path, &mut sensor, &mut s, true);
+    let b = solve(&log, &mut path, &mut sensor, &mut s, false);
+    a != 0 && a == b
+}
+example smoke() admits true;
+fn batch(r: &[Sample], calls: usize, fast: bool, digest: &mut u64) -> i64
+    requires r.len() <= 2048
+    uses time
+{
+    let mut s = [0usize; 2048];
+    let z = Band { lo: 0, hi: 0 };
+    let mut path = [Visit { state: 0, delay: 0, saved: z }; 2048];
+    let mut sensor = [z; 1024];
+    let mut i = 0usize;
+    let mut sum = 1u64;
+    let start = os_steady_ms();
+    while i < calls
+        invariant i <= calls
+        decreases calls - i
+    {
+        let h = solve(&r, &mut path[0..r.len()], &mut sensor, &mut s[0..r.len()], fast);
+        if h == 0 {
+            return -1;
+        }
+        sum = sum *% 37u64 +% h;
+        i = i + 1;
+    }
+    let end = os_steady_ms();
+    digest = sum;
+    if start < 0 || end <= start {
+        return -1;
+    }
+    end - start
+}
+fn times(r: &mut [Sample], calls: usize) -> bool
+    requires r.len() <= 2048
+    uses io, time
+{
+    prepare(&mut r);
+    let mut i = 0usize;
+    while i < 12
+        invariant i <= 12
+        decreases 12 - i
+    {
+        let fast = i % 2 == 1;
+        let mut a = 0u64;
+        let mut b = 0u64;
+        let x = batch(&r, calls, fast, &mut a);
+        let y = batch(&r, calls, !fast, &mut b);
+        if x <= 0 || y <= 0 || a != b {
+            return false;
+        }
+        print_uint(r.len() as u64);
+        print_str(" ");
+        print_uint(calls as u64);
+        print_str(" ");
+        print_uint(i as u64);
+        print_str(" ");
+        print_int(if fast { y } else { x });
+        print_str(" ");
+        print_int(if fast { x } else { y });
+        print_str(" ");
+        print_uint(a);
+        println();
+        i = i + 1;
+    }
+    true
+}
+fn main() -> u8
+    uses io, time
+{
+    let mut r = [Sample { first: 0, last: 0, value: Band { lo: 0, hi: 0 } }; 2048];
+    print_str("readings calls pair reference_ms optimized_ms checksum");
+    println();
+    let a = times(&mut r[0..128], 1024);
+    if !a {
+        return 1;
+    }
+    let b = times(&mut r[0..512], 128);
+    if !b {
+        return 2;
+    }
+    let c = times(&mut r, 16);
+    if !c {
+        return 3;
+    }
+    0
+}

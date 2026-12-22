@@ -1,0 +1,219 @@
+// In a permutation of [0,k), the rank below s must rise by one at
+// every step. A missing state would leave the total strictly below k.
+lemma omitted(v: Seq<Visit>, ids: Seq<usize>, n: int, s: int)
+    requires n >= 0 && absent(v, ids, n, s)
+    ensures below(v, ids, n, s) == below(v, ids, n, s + 1)
+    decreases n
+{
+    if n > 0 {
+        omitted(v, ids, n - 1, s);
+        assert label(v, ids, n - 1) != s;
+    }
+}
+lemma ends(v: Seq<Visit>, ids: Seq<usize>, n: int, k: int)
+    requires 0 <= n && n <= k && (forall |j in 0..k| apart(v, ids, k, j))
+    ensures below(v, ids, n, 0) == 0 && below(v, ids, n, k) == n
+    decreases n
+{
+    if n > 0 {
+        ends(v, ids, n - 1, k);
+        assert apart(v, ids, k, n - 1);
+    }
+}
+lemma step(v: Seq<Visit>, ids: Seq<usize>, n: int, k: int, s: int)
+    requires 0 <= n && n <= k && (forall |j in 0..k| apart(v, ids, k, j))
+    ensures below(v, ids, n, s + 1) <= below(v, ids, n, s) + 1
+    decreases n
+{
+    if n > 0 {
+        if label(v, ids, n - 1) == s {
+            assert apart(v, ids, k, n - 1);
+            omitted(v, ids, n - 1, s);
+        } else {
+            step(v, ids, n - 1, k, s);
+            if label(v, ids, n - 1) < s {} else {
+                assert label(v, ids, n - 1) > s;
+            }
+        }
+    }
+}
+lemma rank(v: Seq<Visit>, ids: Seq<usize>, k: int, s: int, c: int)
+    requires 0 <= c && c <= k && (forall |j in 0..k| apart(v, ids, k, j))
+    requires absent(v, ids, k, s) && 0 <= s
+    ensures below(v, ids, k, c) <= c && (s < c ==> below(v, ids, k, c) < c)
+    decreases c
+{
+    if c == 0 {
+        ends(v, ids, k, k);
+    } else {
+        rank(v, ids, k, s, c - 1);
+        if s == c - 1 {
+            omitted(v, ids, k, s);
+        } else {
+            step(v, ids, k, k, c - 1);
+        }
+    }
+}
+lemma unsigned(x: usize)
+    ensures 0 <= x
+{}
+lemma observe(log: Seq<Sample>, v: Seq<Visit>, b: Seq<Band>, m: Model, i: int)
+    requires wander::explains(log, v, b, m) && 0 <= i && i < log.len()
+    ensures i < v.len() && v[i].state < m.states && v[i].state < b.len()
+    ensures log[i].value.lo <= b[v[i].state].lo && b[v[i].state].lo <= log[i].value.hi
+{
+    assert wander::row(log, v, b, m, i);
+    assert v[i].state < m.states;
+    assert v[i].state < b.len();
+    assert wander::ordered(b, v[i].state as int);
+    wander::reading(log, v, b, m, i, b[v[i].state].lo as int);
+}
+lemma occupied(
+    log: Seq<Sample>,
+    v: Seq<Visit>,
+    b: Seq<Band>,
+    m: Model,
+    ids: Seq<usize>,
+    k: int,
+    j: int,
+)
+    requires wander::explains(log, v, b, m) && packing::packed(log, ids, k) && 0 <= j && j < k
+    ensures 0 <= label(v, ids, j) && label(v, ids, j) < m.states && label(v, ids, j) < b.len()
+    ensures ids[j] < log.len() && label(v, ids, j) == v[ids[j]].state
+    ensures log[ids[j]].value.lo <= b[label(v, ids, j)].lo
+        && b[label(v, ids, j)].lo <= log[ids[j]].value.hi
+{
+    packing::get(log, ids, k, j);
+    observe(log, v, b, m, ids[j] as int);
+    assert label(v, ids, j) == v[ids[j]].state;
+    unsigned(v[ids[j]].state);
+    assert v[ids[j]].state < m.states;
+    assert 0 <= label(v, ids, j);
+    assert label(v, ids, j) < m.states;
+}
+lemma disjoint(
+    log: Seq<Sample>,
+    v: Seq<Visit>,
+    b: Seq<Band>,
+    m: Model,
+    ids: Seq<usize>,
+    k: int,
+    i: int,
+    j: int,
+)
+    requires wander::explains(log, v, b, m)
+        && packing::packed(log, ids, k)
+        && 0 <= i
+        && i < j
+        && j < k
+    ensures label(v, ids, i) != label(v, ids, j)
+{
+    occupied(log, v, b, m, ids, k, i);
+    occupied(log, v, b, m, ids, k, j);
+    packing::rising(log, ids, k, i, j);
+}
+lemma exhausted(
+    log: Seq<Sample>,
+    v: Seq<Visit>,
+    b: Seq<Band>,
+    m: Model,
+    ids: Seq<usize>,
+    k: int,
+    i: int,
+)
+    requires wander::explains(log, v, b, m) && packing::packed(log, ids, k) && m.states <= k
+    requires 0 <= i && i < log.len() && absent(v, ids, k, v[i].state as int)
+    ensures false
+{
+    assert forall |j in 0..k| apart(v, ids, k, j) by {
+        occupied(log, v, b, m, ids, k, j);
+        assert forall |x in 0..j| label(v, ids, x) != label(v, ids, j) by {
+            disjoint(log, v, b, m, ids, k, x, j);
+        };
+    };
+    assert wander::row(log, v, b, m, i);
+    assert v[i].state < k;
+    unsigned(v[i].state);
+    rank(v, ids, k, v[i].state as int, k);
+    ends(v, ids, k, k);
+}
+lemma contained(log: Seq<Sample>, v: Seq<Visit>, b: Seq<Band>, m: Model, i: int)
+    requires 0 <= i && i < log.len() && i < v.len() && wander::row(log, v, b, m, i)
+    ensures v[i].state < m.states && v[i].state < b.len()
+    ensures wander::inside(log[i].value, b[v[i].state])
+{}
+lemma narrow(log: Seq<Sample>, v: Seq<Visit>, b: Seq<Band>, m: Model, i: int, a: int, z: Band)
+    requires shared(log, v, b, m, i, a) && i < log.len() && a < log.len()
+    requires meet(log[i].value, log[a].value, z)
+    ensures v[i].state < b.len() && wander::inside(z, b[v[i].state]) && z.lo <= z.hi
+{
+    assert wander::row(log, v, b, m, i);
+    assert wander::row(log, v, b, m, a);
+    contained(log, v, b, m, i);
+    contained(log, v, b, m, a);
+    assert b[v[i].state].lo == b[v[a].state].lo;
+    assert b[v[i].state].hi == b[v[a].state].hi;
+}
+lemma carry(log: Seq<Sample>, copy: Seq<Sample>, v: Seq<Visit>, b: Seq<Band>, m: Model, j: int)
+    requires 0 <= j && j < log.len() && j < v.len() && j < copy.len()
+    requires wander::row(log, v, b, m, j)
+    requires log[j].first == copy[j].first && log[j].last == copy[j].last
+    requires wander::inside(copy[j].value, b[v[j].state])
+    ensures wander::row(copy, v, b, m, j)
+{
+    if j == 0 {
+        assert v[j].state == 0;
+    } else {
+        assert log[j].first > 0;
+    }
+}
+lemma row(
+    log: Seq<Sample>,
+    copy: Seq<Sample>,
+    v: Seq<Visit>,
+    b: Seq<Band>,
+    m: Model,
+    i: int,
+    j: int,
+    z: Band,
+)
+    requires wander::explains(log, v, b, m) && 0 <= j && j < log.len() && j < copy.len()
+    requires 0 <= i && i < v.len() && v[i].state < b.len() && wander::inside(z, b[v[i].state])
+    requires j == i ==> same(log[j], copy[j], z)
+    requires j != i ==> same(log[j], copy[j], log[j].value)
+    ensures wander::row(copy, v, b, m, j)
+{
+    assert wander::row(log, v, b, m, j);
+    contained(log, v, b, m, j);
+    if i == j {
+        assert wander::inside(copy[j].value, b[v[j].state]);
+    } else {
+        assert wander::inside(copy[j].value, b[v[j].state]);
+    }
+    carry(log, copy, v, b, m, j);
+}
+lemma exclude(
+    log: Seq<Sample>,
+    v: Seq<Visit>,
+    b: Seq<Band>,
+    m: Model,
+    ids: Seq<usize>,
+    k: int,
+    i: int,
+    j: int,
+)
+    requires wander::explains(log, v, b, m) && packing::packed(log, ids, k)
+    requires 0 <= i && i < log.len() && 0 <= j && j < k
+    requires absent(v, ids, j, v[i].state as int)
+    requires !shared(log, v, b, m, i, ids[j] as int)
+    ensures absent(v, ids, j + 1, v[i].state as int)
+{
+    occupied(log, v, b, m, ids, k, j);
+    unsigned(ids[j]);
+    assert label(v, ids, j) != v[i].state;
+    assert forall |h in 0..j + 1| label(v, ids, h) != v[i].state by {
+        if h < j {
+            assert label(v, ids, h) != v[i].state;
+        }
+    };
+}

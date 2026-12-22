@@ -1,0 +1,288 @@
+use space::Case;
+use space::Report;
+
+// The peak, smallest entry room and shortfall belong to different
+// cases. A complete trace over the supplied domain stays synthetic.
+fn fixture(mode: usize) -> bool {
+    let ids = [2usize, 4, 6];
+    let c = [
+        Case { id: 2, capacity: 512, reserved: 128, occupied: 128, end: 3, at: 1, peak: 192 },
+        Case { id: 4, capacity: 256, reserved: 96, occupied: 128, end: 6, at: 4, peak: 32 },
+        Case { id: 6, capacity: 288, reserved: 96, occupied: 128, end: 10, at: 7, peak: 80 },
+    ];
+    let t = [0usize, 192, 0, 0, 32, 0, 0, 80, if mode == 1 { 96usize } else { 16usize }, 0];
+    let size = if mode == 2 { 2usize } else { 3usize };
+    let r = space::inspect(&ids, &c[0..size], &t, 0);
+    if mode == 0 {
+        r.ok
+            && r.peak == 192
+            && r.high == 0
+            && r.room == 32
+            && r.low == 1
+            && r.deficit == 16
+            && r.worst == 2
+    } else {
+        !r.ok
+    }
+}
+example fixture(0) admits true;
+example fixture(1) admits true;
+example fixture(2) admits true;
+fn words(n: usize) -> Vec<usize>
+    uses alloc
+{
+    let mut x: Vec<usize> = vec_new();
+    let ok = vec_try_reserve(&mut x, n);
+    if !ok {
+        return x;
+    }
+    let mut i = 0usize;
+    while i < n
+        invariant i <= n && capacity(x) >= n
+        decreases n - i
+    {
+        if x.len() >= n {
+            return x;
+        }
+        vec_push(&mut x, 0usize);
+        i = i + 1;
+    }
+    x
+}
+fn rows(n: usize) -> Vec<Case>
+    uses alloc
+{
+    let mut x: Vec<Case> = vec_new();
+    let ok = vec_try_reserve(&mut x, n);
+    if !ok {
+        return x;
+    }
+    let mut i = 0usize;
+    while i < n
+        invariant i <= n && capacity(x) >= n
+        decreases n - i
+    {
+        if x.len() >= n {
+            return x;
+        }
+        vec_push(
+            &mut x,
+            Case { id: 0, capacity: 0, reserved: 0, occupied: 0, end: 0, at: 0, peak: 0 },
+        );
+        i = i + 1;
+    }
+    x
+}
+fn prepare(ids: &mut [usize], c: &mut [Case], t: &mut [usize], width: usize) -> bool
+    ensures ids.len() == old(ids).len() && c.len() == old(c).len() && t.len() == old(t).len()
+{
+    if ids.len() != c.len() || width < 3 {
+        return false;
+    }
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < c.len()
+        invariant i <= c.len() && j <= t.len()
+        invariant ids.len() == c.len() && c.len() == old(c).len() && t.len() == old(t).len()
+        decreases c.len() - i
+    {
+        if t.len() - j < width {
+            return false;
+        }
+        let peak = if i == 0 {
+            256usize
+        } else if i == 1 {
+            32usize
+        } else if i + 1 == c.len() {
+            96usize
+        } else {
+            128usize
+        };
+        let room = if i == 0 {
+            384usize
+        } else if i == 1 {
+            32usize
+        } else if i + 1 == c.len() {
+            80usize
+        } else {
+            160usize
+        };
+        let at = j + 1;
+        let end = j + width;
+        ids[i] = i;
+        c[i] = Case {
+            id: i,
+            capacity: 4096,
+            reserved: 128,
+            occupied: 3968 - room,
+            end: end,
+            at: at,
+            peak: peak,
+        };
+        t[at] = peak;
+        i = i + 1;
+        j = end;
+    }
+    j == t.len()
+}
+fn matched(r: Report, n: usize) -> bool {
+    n > 2
+        && r.ok
+        && r.peak == 256
+        && r.high == 0
+        && r.room == 32
+        && r.low == 1
+        && r.deficit == 16
+        && r.worst == n - 1
+}
+fn elapsed(ids: &[usize], c: &[Case], t: &[usize], rounds: usize) -> i64
+    uses time
+{
+    let mut i = 0usize;
+    let start = os_steady_ms();
+    while i < rounds
+        invariant i <= rounds
+        decreases rounds - i
+    {
+        let r = space::inspect(&ids, &c, &t, 0);
+        if !matched(r, c.len()) {
+            return -1;
+        }
+        i = i + 1;
+    }
+    let stop = os_steady_ms();
+    if start < 0 || stop < start { -1i64 } else { stop - start }
+}
+fn trial(width: usize, size: usize, rounds: usize) -> bool
+    uses io, alloc, time
+{
+    let n = 3715usize;
+    let mut ids = words(n);
+    let mut c = rows(n);
+    let mut t = words(size);
+    if ids.len() != n || c.len() != n || t.len() != size {
+        return false;
+    }
+    let ok = prepare(&mut ids[0..n], &mut c[0..n], &mut t[0..size], width);
+    if !ok || ids.len() != n || c.len() != n || t.len() != size {
+        return false;
+    }
+    repeat(&ids[0..n], &c[0..n], &t[0..size], width, rounds)
+}
+fn repeat(ids: &[usize], c: &[Case], t: &[usize], width: usize, rounds: usize) -> bool
+    uses io, time
+{
+    let mut j = 0usize;
+    while j < 4
+        invariant j <= 4
+        decreases 4 - j
+    {
+        let ms = elapsed(&ids, &c, &t, rounds);
+        if ms < 0 {
+            return false;
+        }
+        print_uint(width as u64);
+        print_str(" ");
+        print_uint(rounds as u64);
+        print_str(" ");
+        print_int(ms);
+        println();
+        j = j + 1;
+    }
+    true
+}
+// A concrete instance of the separation theorem. Every synthetic
+// head has the common limiting values here. Only the head count
+// and extrema are taken from the published aggregate.
+fn histories(ids: &mut [usize], c: &mut [Case], t: &mut [usize], grow: bool, budget: usize) -> bool
+    ensures ids.len() == old(ids).len() && c.len() == old(c).len() && t.len() == old(t).len()
+{
+    if ids.len() != c.len() {
+        return false;
+    }
+    let profile = [0usize, 16, 32, 48, 64, 48, 32, 16, 0];
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < ids.len()
+        invariant i <= ids.len() && j <= t.len()
+        invariant ids.len() == c.len() && c.len() == old(c).len() && t.len() == old(t).len()
+        decreases ids.len() - i
+    {
+        if t.len() - j < 9 {
+            return false;
+        }
+        ids[i] = i;
+        c[i] = Case {
+            id: i,
+            capacity: budget,
+            reserved: 0,
+            occupied: 1488,
+            end: j + 9,
+            at: j + 4,
+            peak: if grow { 64usize } else { 0usize },
+        };
+        let mut h = 0usize;
+        while h < 9
+            invariant h <= 9 && t.len() == old(t).len() && j + 9 <= t.len()
+            decreases 9 - h
+        {
+            t[j + h] = if grow { profile[h] } else { 0usize };
+            h = h + 1;
+        }
+        i = i + 1;
+        j = j + 9;
+    }
+    if j != t.len() {
+        return false;
+    }
+    let r = space::inspect(&ids, &c, &t, 0);
+    r.ok
+        && budget >= 1488
+        && r.room == budget - 1488
+        && r.peak == (if grow { 64usize } else { 0usize })
+        && r.deficit == (if grow && budget == 1488 { 64usize } else { 0usize })
+}
+fn synthetic(grow: bool, budget: usize) -> bool
+    uses io, alloc
+{
+    let n = 1635usize;
+    let size = 14715usize;
+    let mut ids = words(n);
+    let mut c = rows(n);
+    let mut t = words(size);
+    if ids.len() != n || c.len() != n || t.len() != size {
+        return false;
+    }
+    let ok = histories(&mut ids[0..n], &mut c[0..n], &mut t[0..size], grow, budget);
+    if !ok || ids.len() != n || c.len() != n || t.len() != size {
+        return false;
+    }
+    let r = space::inspect(&ids[0..n], &c[0..n], &t[0..size], 0);
+    if !r.ok {
+        return false;
+    }
+    print_str("synthetic 1635 0 1488 1488 ");
+    print_uint(budget as u64);
+    print_str(" ");
+    print_uint(r.peak as u64);
+    print_str(" ");
+    print_uint(r.room as u64);
+    print_str(" ");
+    print_uint(r.deficit as u64);
+    println();
+    true
+}
+fn main() -> u8
+    uses io, alloc, time
+{
+    if !synthetic(false, 1488) || !synthetic(true, 1488) || !synthetic(true, 1552) {
+        return 3;
+    }
+    if !trial(3, 11145, 2048) {
+        return 1;
+    }
+    if !trial(65, 241475, 256) {
+        return 2;
+    }
+    0
+}
