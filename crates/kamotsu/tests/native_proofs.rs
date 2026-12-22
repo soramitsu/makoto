@@ -1821,3 +1821,133 @@ fn contract_models_follow_the_linked_root_rules_for_a_legacy_dependency() {
     let changed = without_lean(&app, &["proof-coverage"]);
     assert!(changed.has_error("U0009"), "{}", changed.summary());
 }
+
+#[test]
+fn vector_slice_releases_and_replays_the_original_goal_without_lean() {
+    const PROFILE: &str = "makoto-linear/4-vector-slice/1";
+    let d = Dir::new("vector-window");
+    let p = d.path();
+    fs::create_dir(p.join("src")).unwrap();
+    fs::write(
+        p.join("Kamotsu.toml"),
+        "[package]\nname='slices'\nversion='0.1.0'\nedition='2027'\n[toolchain]\nmakoto='0.2.0'\nproof_profile='makoto-linear/4'\n[library]\nmodules=['window']\n",
+    )
+    .unwrap();
+    let source = p.join("src/window.mkt");
+    fs::write(
+        &source,
+        r#"
+fn take(a: &mut [u8]) requires a.len() > 0 {}
+fn test(q: &mut Vec<u8>) requires q.len() == 6 { take(&mut q[2..4]); }
+"#,
+    )
+    .unwrap();
+    let run = success(without_lean(p, &["proof-coverage"]));
+    let rows = run.record("proof-coverage").unwrap()["obligations"]
+        .as_array()
+        .unwrap();
+    let mut selected = rows.iter().enumerate().filter(|(_, r)| r["evidence_profile"] == PROFILE);
+    let (i, goal) = selected.next().expect("positive vector window precondition");
+    assert!(selected.next().is_none());
+    let (ofuda, cert, artifact) = Artifact::Library(&["window"]).release(p, "slices");
+    assert_eq!(ofuda["toolchain"]["saniwa_profile"], "makoto-linear/4");
+    assert_eq!(ofuda["obligations"][i]["id"], goal["id"]);
+    success(without_lean(p, &["verify", "--unreviewed", &cert, &artifact]));
+    assert_locked_rebuild(p, &cert, &artifact);
+    for field in ["prepared", "profile", "id"] {
+        let changed = verify_changed_evidence_at(p, &cert, &artifact, i, |ev| {
+            assert_eq!(ev["profile"], PROFILE);
+            assert_eq!(ev["prepared"], true);
+            assert_eq!(ev["id"], goal["id"]);
+            if field == "prepared" {
+                ev.as_object_mut().unwrap().remove(field);
+            } else {
+                ev[field] = json!(format!("{}x", ev[field].as_str().unwrap()));
+            }
+        });
+        assert_evidence_refused(&changed, "does not match the regenerated profile");
+    }
+    let changed = verify_changed_evidence_at(p, &cert, &artifact, i, |ev| {
+        ev["weights"][0].as_array_mut().unwrap().fill(json!(0));
+    });
+    assert_evidence_refused(&changed, "rejected the arithmetic witness");
+    edit(&source, "q[2..4]", "q[2..2]");
+    let report = success(without_lean(p, &["proof-coverage"]));
+    let changed = &report.record("proof-coverage").unwrap()["obligations"][i];
+    assert_eq!(changed["id"], goal["id"]);
+    assert_eq!(changed["replayed"], false);
+    assert!(changed["open_reason"].is_string());
+    assert_ne!(changed["goal_digest"], goal["goal_digest"]);
+    assert_eq!(without_lean(p, &["build", "--release", "--unreviewed"]).code, 1);
+}
+
+#[test]
+fn nested_field_slices_verify_both_sides_and_refuse_each_empty_window_without_lean() {
+    const PROFILE: &str = "makoto-linear/4-field-slice/1";
+    let d = Dir::new("field-window");
+    let p = d.path();
+    fs::create_dir(p.join("src")).unwrap();
+    fs::write(
+        p.join("Kamotsu.toml"),
+        "[package]\nname='fields'\nversion='0.1.0'\nedition='2027'\n[toolchain]\nmakoto='0.2.0'\nproof_profile='makoto-linear/4'\n[library]\nmodules=['window']\n",
+    )
+    .unwrap();
+    let source = p.join("src/window.mkt");
+    let full = r#"
+struct Row { bytes: [u8; 6], flag: u8 }
+struct Pair { left: Row, right: Row }
+fn put(a: &mut [u8], b: &mut u8, c: &mut u8, d: &[u8])
+    requires a.len() > 0
+    requires d.len() > 0
+{
+    a[0] = d[0];
+    b = 8;
+    c = 9;
+}
+fn fan(p: &mut Pair) {
+    put(&mut p.left.bytes[0..2], &mut p.left.bytes[2], &mut p.right.flag, &p.right.bytes[0..2]);
+}
+"#;
+    fs::write(&source, full).unwrap();
+    let baseline = success(without_lean(p, &["proof-coverage"]));
+    let rows = baseline.record("proof-coverage").unwrap()["obligations"].as_array().unwrap();
+    assert_eq!(rows.len(), 10);
+    assert!(rows.iter().all(|r| r["replayed"] == true));
+    let (ofuda, cert, artifact) = Artifact::Library(&["window"]).release(p, "fields");
+    success(without_lean(p, &["verify", "--unreviewed", &cert, &artifact]));
+    assert_locked_rebuild(p, &cert, &artifact);
+    for (i, side) in [(8, "left"), (9, "right")] {
+        assert_eq!(rows[i]["id"], format!("window::fan#s3.precondition.{}", i - 7));
+        assert_eq!(rows[i]["evidence_profile"], PROFILE);
+        assert_eq!(ofuda["obligations"][i]["id"], rows[i]["id"]);
+        for key in ["profile", "prepared", "weights"] {
+            let bad = verify_changed_evidence_at(p, &cert, &artifact, i, |ev| {
+                assert_eq!(ev["profile"], PROFILE);
+                assert_eq!(ev["prepared"], true);
+                match key {
+                    "profile" => ev[key] = json!("makoto-linear/4-vector-slice/1"),
+                    "prepared" => { ev.as_object_mut().unwrap().remove(key); }
+                    _ => ev[key][0].as_array_mut().unwrap().fill(json!(0)),
+                }
+            });
+            let reason = match key {
+                "profile" => "no direct nonempty vector slice claim",
+                "prepared" => "does not match the regenerated profile",
+                _ => "rejected the arithmetic witness",
+            };
+            assert_evidence_refused(&bad, reason);
+        }
+        let empty = full.replace(&format!("{side}.bytes[0..2]"), &format!("{side}.bytes[0..0]"));
+        fs::write(&source, empty).unwrap();
+        let changed = success(without_lean(p, &["proof-coverage"]));
+        let edited = changed.record("proof-coverage").unwrap()["obligations"].as_array().unwrap();
+        assert_eq!(edited.len(), rows.len());
+        for (j, row) in edited.iter().enumerate() {
+            assert_eq!(row["id"], rows[j]["id"]);
+            assert_eq!(row["replayed"], i != j);
+        }
+        assert_ne!(edited[i]["goal_digest"], rows[i]["goal_digest"]);
+        assert_eq!(without_lean(p, &["build", "--release", "--unreviewed"]).code, 1);
+        fs::write(&source, full).unwrap();
+    }
+}

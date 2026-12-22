@@ -12,9 +12,9 @@ fails with an error located in that module (not the failure of a named
 theorem). That shows the proof depends on each flag; the weakened Rust is never
 compiled or run. SHAPE is the SHA-256 of the selected labeled text of the
 listed items after reverting recognized weakenings; some items also supply
-flags, while the Core declarations, the interpreter functions, `init_after`,
+flags, while the Core declarations, the interpreter functions, the initialization mask,
 `names::version` and `alloc` contribute only text to it. An unexpected change
-to that text requires a review of the model; the semantics itself is not
+to that text requires review of the model. The semantics itself is not
 extracted. Shape controls check that changes no flag recognizes are detected.
 The rules-1 gate rejects 0.2-only nodes, such as payload pattern binders,
 breaks, drops and concurrent operations, outside the modeled semantics.
@@ -30,13 +30,13 @@ HERE = Path(__file__).resolve().parent
 CRATES = HERE.parents[3] / 'crates'
 OUTPUT = HERE / 'LoopCutSource.lean'
 
-# Complete items: Ukehi's cut, `init_after` and allocator, the Core statement
+# Complete items: Ukehi's cut, the initialization mask and allocator, the Core statement
 # forms, the validator rules for a loop condition, and the interpreter's
 # statement semantics. The Lean `Block` relation is meant to admit every
 # caller-slot effect on normal completion of validated rules-1 Core;
 # that was checked by comparing code, and these items are pinned as text only.
 ITEMS = {
-    'ukehi/src/symex.rs': ['modified_set', 'init_after', 'while_', 'alloc_at', 'alloc'],
+    'ukehi/src/symex.rs': ['modified_set', 'while_', 'alloc_at', 'alloc'],
     'ukehi/src/names.rs': ['version'],
     'ukehi/src/enumerate.rs': ['enumerate', 'enumerate_with', 'admit'],
     'ukehi/src/profile.rs': ['first_02_construct', 'hit', 'done', 'program', 'args', 'block', 'stmt'],
@@ -48,13 +48,16 @@ ITEMS = {
     # The interpreter now runs blocks on a stack of continuations. Include
     # both operand paths, scratch and shared loans and the commit of writes.
     'makoto-interp/src/exec.rs': ['switch_matches', 'enter', 'run_frames', 'loop_step', 'operand',
-                                  'operand_slot', 'slot_value', 'borrow_place', 'read_place', 'write_place',
+                                  'operand_slot', 'slot_value', 'project', 'borrow_place', 'read_place', 'write_place',
                                   'rvalue', 'stmt', 'bind_args', 'complete_call', 'call', 'intrinsic',
                                   'ghost', 'ghost_steps', 'assert_forall'],
     'makoto-interp/src/builtins.rs': ['is_console_01'],
-    'makoto-interp/src/value.rs': ['Slot', 'value', 'take_value', 'value_mut', 'snapshot', 'shared_loan'],
+    'makoto-interp/src/value.rs': ['Slot', 'Slot::value', 'Slot::take_value', 'Slot::value_mut', 'Slot::snapshot', 'Slot::shared_loan'],
 }
-SHAPE = '67454196f0f2e51ab946b5df45217d02418eb75317313a7d15f492904fbaf8ec'
+# The complete modules also cover pointwise mask intersection, propagation
+# of jumps out of nested loops and the ban on loops in compressed folds.
+MODULES = ['ukehi/src/symex/initialization.rs', 'makoto-interp/src/exec/fold.rs']
+SHAPE = '6324d66f9927edddce16f4bbd653bc8d0b12b8bbeadb70c54cd11f06d037b30b'
 
 # The WithLock arm repeats the loan walk. Mutate just the ordinary call
 # arm so its flags keep their original meaning for the rules-1 theorem.
@@ -124,7 +127,7 @@ RULES = [
     # The cut in while_ and the allocator (symex.rs).
     ('cutHead', 'modified_set(head, &mut modified);', 'let _ = (head, &mut modified);'),
     ('cutBody', 'modified_set(body, &mut modified);', 'let _ = (body, &mut modified);'),
-    ('checkInit', 'if pre_init.contains(l) && pre.cur.get(l.index()).is_some_and(|v| v.is_some()) {',
+    ('checkInit', 'if cut_mask.keeps(*l) && pre.cur.get(l.index()).is_some_and(|v| v.is_some()) {',
      'if pre.cur.get(l.index()).is_some_and(|v| v.is_some()) {'),
     ('pushCut', 'cut.push(*l);', 'let _ = l;'),
     ('clearUncut', '} else if let Some(c) = pre.cur.get_mut(l.index()) {\n                *c = None;',
@@ -147,7 +150,7 @@ def select_item(raw, name):
     if '::' not in name:
         return item(raw, name)
     owner, method = name.split('::')
-    header = "impl<'p> V<'p> {" if owner == 'V' else f'impl {owner} {{'
+    header = {"V": "impl<'p> V<'p> {", "Slot": "impl Slot<'_> {"}.get(owner, f'impl {owner} {{')
     if raw.count(header) != 1:
         raise ValueError(f'expected one implementation for {owner}')
     start = raw.index(header)
@@ -168,6 +171,8 @@ def sources():
         raw = (CRATES/path).read_text()
         for name in names:
             units.append(f'// {path}::{name}\n' + select_item(raw, name))
+    for path in MODULES:
+        units.append(f'// {path}\n' + (CRATES/path).read_text())
     return '\n'.join(units)
 
 
@@ -193,6 +198,15 @@ def extract(source):
 
 
 SHAPE_CONTROLS = [
+    ('initialization::pre_head(head, body)', 'initialization::pre_head(head, &[])'),
+    ('self.0.get(&l) != Some(&false)', 'self.0.get(&l) != Some(&true)'),
+    ('prior.meet(mask)', 'prior.then(mask)'),
+    ('pre.clone().then(effect)', 'effect'),
+    ('if let Operand::Move(l) = o {\n        init.kill(*l);',
+     'if let Operand::Move(l) = o {\n        init.generate(*l);'),
+    ('Self::Borrowed(v) => Some(v.clone()),', 'Self::Borrowed(_) => None,'),
+    ('&& f.effects.is_empty()', '&& true'),
+
     # A projection exception for assignments, a skipped modified local, a new rvalue
     # carrying an operand and an interpreter write must be reviewed even though no
     # flag recognizes them.
@@ -225,7 +239,7 @@ def main():
         OUTPUT.write_text(lifted)
     elif OUTPUT.read_text() != lifted:
         raise ValueError('regenerate the loop cut rules')
-    print(f'Matched {len(RULES)} loop cut rules and the reviewed shape of {sum(map(len, ITEMS.values()))} Rust items.')
+    print(f'Matched {len(RULES)} loop cut rules and the reviewed shape of {sum(map(len, ITEMS.values()))} Rust items and {len(MODULES)} complete modules.')
     if args.mutations:
         for old, new in SHAPE_CONTROLS:
             if original.count(old) != 1:

@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 const NUMBERED: &[&str] = &[
     "mk_s", "mk_e", "mk_fn", "mk_reuse_fn", "mk_project_fn", "mk_const", "mk_table", "mk_task",
     "mk_task_entry", "mk_break_s", "mk_continue_s", "mk_a", "mk_bulk_map", "mk_pending_fault_",
-    "mk_pending_copy_", "mk_pending_read_",
+    "mk_pending_copy_", "mk_pending_read_", "mk_resume", "mk_device_", "mk_batch",
 ];
 /// Generated families followed by a word from a fixed list (`mk_bulk_{copy,backcopy,fill}{bits}`).
 const KINDS: &[&str] = &["mk_bulk_"];
@@ -306,12 +306,26 @@ fn fixed_c_names_stay_outside_the_generated_families() {
     for name in ["mk_u128", "mk_unit", "mk_rt_spawn", "mk_os_open", "mk_world_random", "mk_pending_copy", "mk_vec_grow"] {
         assert!(scan.fixed.contains_key(name), "{name} not found by the scan");
     }
-    for template in ["mk_s", "mk_e", "mk_fn", "mk_a", "mk_vec_", "mk_bulk_"] {
+    for template in ["mk_s", "mk_e", "mk_fn", "mk_a", "mk_vec_", "mk_bulk_", "mk_resume", "mk_device_", "mk_batch"] {
         assert!(scan.templates.contains_key(template), "template {template} not found by the scan");
     }
     let found = collisions(&scan);
     assert!(found.is_empty(), "fixed names a generated family can reach:\n{}", found.join("\n"));
     eprintln!("{} fixed mk_ names, {} templates, none reachable", scan.fixed.len(), scan.templates.len());
+}
+
+#[test]
+fn generated_resume_labels_and_metal_functions_are_checked() {
+    let mut scan = Scan::default();
+    words("mk_resume0: mk_device_42(); mk_batch64_42(); mk_resume_task();", false, "test.c", &mut scan);
+    assert_eq!(
+        collisions(&scan),
+        [
+            "mk_batch64_42 (test.c) is a mk_batch{N} name",
+            "mk_device_42 (test.c) is a mk_device_{N} name",
+            "mk_resume0 (test.c) is a mk_resume{N} name",
+        ]
+    );
 }
 
 /// The scan finds the name that caused compiler fix 6, and ignores test-only strings.

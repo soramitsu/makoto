@@ -76,6 +76,7 @@ inductive HostOp where
   | MlDsa65Verify | ChachaSeal | ChachaOpen | Argon2id | BlsSign | FileSnapshot | EnvGet
   | UnixMs | SleepUntil | Listen | LocalPort | Accept | Recv | Send | Shutdown | NetClose
   | TlsClient | TlsAlpn | TlsServer
+  | HardenProcess | FileStat | TlsServerNoClientAuth | TcpNodelay | UnixConnect | PathStat | SignalWait
   deriving DecidableEq
 
 inductive Intrinsic where

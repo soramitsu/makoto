@@ -1,20 +1,26 @@
 """Check the rules-2 control proofs and reobserve the checked Core release."""
 
 import argparse
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from graphlib import TopologicalSorter
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
+import sys
 import tempfile
 
 import accumulator
 import array_cases
 import control_cases
 import cross_cases
+import drop_matrix
 import dynamic_cases
 import extended
 import flow_controls
+import heap_cases
 import inventory
 import linear_cases
 import loan_matrix
@@ -60,6 +66,7 @@ CrossCells CrossControl CrossTotal CrossAlignment CrossRelease
 MultiSyntax MultiDecode MultiGoals MultiFacts MultiLayout MultiProbe MultiOuter
 MultiModels MultiSufficient MultiNecessary MultiCall MultiHelper MultiRec MultiRun
 MultiReplay MultiEffects MultiSites MultiControl MultiTotal MultiOrder MultiRelease""".split()
+MODULES += drop_matrix.MODULES + heap_cases.MODULES
 CHECKED = """run_safe terminates Terminates.completes sound Forward.exact_wp Forward.exact
 Forward.sound Join.join Join.distinct Join.continuation
 Cuts.intersection Cuts.history Cuts.allocated Cuts.increasing Cuts.distinct Cuts.entry
@@ -165,6 +172,7 @@ Bridge.Inventory.unique Bridge.Extended.selected Bridge.Controls.tuple_ranks""".
 CHECKED += accumulator.NAMES + extended.NAMES + tuple_cases.NAMES + mutable_cases.NAMES + control_cases.NAMES
 CHECKED += projection_cases.NAMES + linear_cases.NAMES + dynamic_cases.NAMES
 CHECKED += array_cases.NAMES + cross_cases.NAMES + multi_cases.NAMES
+CHECKED += drop_matrix.NAMES + heap_cases.NAMES
 CHECKED += ["Loans." + name for name in """
 snapshot_bindings Window.Independent.symm Window.apart_iff Window.pairs_iff
 Window.Valid.root_eq Window.indices_stable Window.read_atIndex Window.read_slice
@@ -292,13 +300,15 @@ Straight.changed_refused Straight.changed_false""".split() + flow_controls.NAMES
 CONTROLS += extended.CONTROLS + tuple_cases.CONTROLS + mutable_cases.CONTROLS + control_cases.CONTROLS
 CONTROLS += projection_cases.CONTROLS + linear_cases.CONTROLS + dynamic_cases.CONTROLS
 CONTROLS += array_cases.CONTROLS + cross_cases.CONTROLS + multi_cases.CONTROLS
+CONTROLS += heap_cases.CONTROLS
 GENERATED = [*extended.MODULES, *tuple_cases.MODULES, *mutable_cases.MODULES, *control_cases.MODULES]
 GENERATED += projection_cases.MODULES + linear_cases.MODULES + dynamic_cases.MODULES
 GENERATED += array_cases.MODULES + cross_cases.MODULES + multi_cases.MODULES
 
 
 def replay(directory, name):
-    print(f"Checking {name}", flush=True)
+    sys.stdout.write(f"Checking {name}\n")
+    sys.stdout.flush()
     env = dict(os.environ, LEAN_PATH=str(directory))
     file = name.replace(".", "/")
     flags = ["-DwarningAsError=true", "-s", "131072", "-j", "2"]
@@ -329,66 +339,123 @@ def corpus(directory):
                    cwd=directory, env=dict(os.environ, LEAN_PATH=str(directory)), check=True)
 
 
+def replay_group(directory, modules, jobs):
+    """Schedule only imports in this batch. Lean resolves and checks every import."""
+    if jobs == 1:
+        for name in modules:
+            replay(directory, name)
+        return
+    graph = TopologicalSorter()
+    names = set(modules)
+    if len(names) != len(modules):
+        raise ValueError("duplicate S1 module")
+    for name in modules:
+        path = directory / (name.replace(".", "/") + ".lean")
+        imports = re.findall(r"^import (\S+)", path.read_text(encoding="utf-8"), re.M)
+        graph.add(name, *(dep for dep in imports if dep in names))
+    graph.prepare()
+    running = {}
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        while graph.is_active():
+            for name in graph.get_ready():
+                running[pool.submit(replay, directory, name)] = name
+            done, _ = wait(running, return_when=FIRST_COMPLETED)
+            for future in done:
+                future.result()
+                graph.done(running.pop(future))
+
+
+def prepare(directory, support, modules, jobs):
+    for name in support:
+        destination = directory / (name.replace(".", "/") + ".lean")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(SUPPORT[name], destination)
+    for name in modules:
+        shutil.copyfile(HERE / f"{name}.lean", directory / f"{name}.lean")
+    replay_group(directory, [*support, *modules], jobs)
+
+
+def audit(directory, imports, names):
+    # Start in a fresh elaboration context. Follow the transitive closure of
+    # every conclusion into the observation and the imported definitions.
+    source = "".join(f"import {module}\n" for module in imports)
+    source += "".join(f"run_cmd checkNativeProofAxioms ``Makoto.S1.{name}\n" for name in names)
+    (directory / "Audit.lean").write_text(source, encoding="utf-8")
+    replay(directory, "Audit")
+    print(f"Replayed all modules and audited the assumptions of {len(names)} conclusions.")
+
+
 def check(directory, args):
     names = CHECKED + (CONTROLS if args.controls else [])
     if len(MODULES) != len(set(MODULES)) or len(names) != len(set(names)):
         raise ValueError("duplicate S1 module or conclusion")
-    for name, path in SUPPORT.items():
-        destination = directory / (name.replace(".", "/") + ".lean")
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(path, destination)
-        replay(directory, name)
-    for name in MODULES:
-        shutil.copyfile(HERE / f"{name}.lean", directory / f"{name}.lean")
-        replay(directory, name)
+    if args.heap_only:
+        deps = ["Control", "Rules", "Soundness", "Heap", "Allocations", "SchemaSyntax", "Schema"]
+        prepare(directory, SUPPORT, deps + heap_cases.MODULES, args.jobs)
+        heap_cases.standalone(directory, args.release, args.kamotsu)
+        replay(directory, "HeapCalls")
+        audit(directory, ["AxiomCheck", "HeapCalls"], heap_cases.NAMES + heap_cases.CONTROLS)
+        return
+    if args.drops_only:
+        deps = ["Control", "Rules", "Soundness", "Words", "Values", "Loans", "ProjectedFields"]
+        prepare(directory, ["Makoto.Prelude", "AxiomCheck"], deps + drop_matrix.MODULES, args.jobs)
+        drop_matrix.generate(directory, args.release)
+        replay(directory, "DropMatrix")
+        audit(directory, ["AxiomCheck", "DropRounds", "DropFrames", "DropLinear"], drop_matrix.NAMES)
+        return
+    prepare(directory, SUPPORT, MODULES, args.jobs)
     corpus(directory)
     if args.controls:
         loan_matrix.generate(directory, args.kamotsu)
         replay(directory, "LoanMatrix")
+        drop_matrix.generate(directory, args.release)
+        replay(directory, "DropMatrix")
     production.generate(directory, args.release, args.controls, kamotsu=args.kamotsu)
     replay(directory, "HostTable")
+    replay(directory, "HeapCalls")
     replay(directory, "Observed")
     replay(directory, "ScalarObserved")
     replay(directory, "FlowObserved")
     replay(directory, "Accumulator")
-    for module in GENERATED:
-        replay(directory, module)
+    replay_group(directory, GENERATED, args.jobs)
     if args.controls:
         replay(directory, "FlowControls")
     for name in (["Release", "Mutations"] if args.controls else ["Release"]):
         shutil.copyfile(HERE / f"{name}.lean", directory / f"{name}.lean")
         replay(directory, name)
 
-    # Start in a fresh elaboration context. Follow the transitive closure of
-    # every conclusion into the observation and the imported definitions.
     imports = ["AxiomCheck", "Examples", "Cuts", "Expressions", "Ghost", "Switch", "Spawn",
-               "Allocations", "Loans", "Locks", "Environment", "HostTable", "Sync",
+               "Allocations", "Loans", "Locks", "Environment", "HostTable", "HeapCalls", "Sync",
                "Binders", "Masks", "ScalarObserved", "Accumulator",
                "ProjectionControls", "DynamicPairs", "DynamicFrame",
-               "WindowControls", "MixedTrace",
+               "WindowControls", "MixedTrace", "DropRounds", "DropFrames", "DropLinear",
                *GENERATED,
                "FlowControls" if args.controls else "FlowObserved",
                "Mutations" if args.controls else "Release"]
-    audit = "".join(f"import {module}\n" for module in imports)
-    audit += "".join(f"run_cmd checkNativeProofAxioms ``Makoto.S1.{name}\n" for name in names)
-    (directory / "Audit.lean").write_text(audit, encoding="utf-8")
-    replay(directory, "Audit")
-    print(f"Replayed all modules and audited the assumptions of {len(names)} conclusions.")
+    audit(directory, imports, names)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--release", action="store_true", help="build the Rust observer in release mode")
     parser.add_argument("--controls", action="store_true", help="check changed programs and inventories")
+    parser.add_argument("--jobs", type=int, default=1, choices=range(1, 6),
+                        help="maximum concurrent Lean and leanchecker pairs for independent modules")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--drops-only", action="store_true", help="run the field drop proofs and Core validator matrix only")
+    mode.add_argument("--heap-only", action="store_true", help="run heap contract proofs and their production controls")
     parser.add_argument("--kamotsu", type=Path, help="also verify and reproduce a native release")
     args = parser.parse_args()
+    if args.drops_only and (args.kamotsu or args.controls):
+        parser.error("--drops-only runs its own validator controls and does not produce releases")
     if args.kamotsu:
         args.kamotsu = args.kamotsu.resolve(strict=True)
     version = (LEAN / "lean-toolchain").read_text().strip().split(":v")[-1]
     actual = subprocess.check_output(["lean", "--version"], text=True)
     if not actual.startswith(f"Lean (version {version},"):
         raise SystemExit(f"expected Lean {version}, found {actual.strip()}")
-    inventory.check(args.controls)
+    if not args.drops_only:
+        inventory.check(args.controls or args.heap_only)
     with tempfile.TemporaryDirectory(prefix="s1-replay-") as directory:
         check(Path(directory), args)
 

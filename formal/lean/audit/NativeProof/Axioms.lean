@@ -2,6 +2,11 @@ import Lean
 import audit.NativeProof.GuardedSplice
 import audit.NativeProof.WideProducts
 import audit.NativeProof.ContiguousSplice
+import audit.NativeProof.VectorSlice
+import audit.NativeProof.VectorSliceBounds
+import audit.NativeProof.FieldSlice
+import audit.NativeProof.FieldSliceBounds
+import audit.NativeProof.FieldSliceReceipt
 import audit.NativeProof.SpliceSelection
 import audit.NativeProof.SpliceSource
 import audit.NativeProof.EchoTrace
@@ -913,6 +918,35 @@ run_cmd
   checkNativeProofAxioms `NativeProof.WideProducts.widened_product
   checkNativeProofAxioms `NativeProof.WideProducts.planes
   checkNativeProofAxioms `NativeProof.WideProducts.corners
+  checkNativeProofAxioms `NativeProof.VectorSlice.width
+  checkNativeProofAxioms `NativeProof.VectorSlice.nonempty
+  checkNativeProofAxioms `NativeProof.VectorSlice.strengthen
+  checkNativeProofAxioms `NativeProof.VectorSlice.controls
+  checkNativeProofAxioms `NativeProof.VectorSlice.Bounds.fromPremises
+  checkNativeProofAxioms `NativeProof.VectorSlice.Bounds.inferred
+  checkNativeProofAxioms `NativeProof.VectorSlice.Bounds.lower
+  checkNativeProofAxioms `NativeProof.VectorSlice.Bounds.strict
+  checkNativeProofAxioms `NativeProof.VectorSlice.Bounds.upper
+  checkNativeProofAxioms `NativeProof.VectorSlice.Bounds.sufficient
+  checkNativeProofAxioms `NativeProof.VectorSlice.Bounds.missing_or_empty
+  checkNativeProofAxioms `NativeProof.VectorSlice.Bounds.checked
+  checkNativeProofAxioms `NativeProof.FieldSlice.found
+  checkNativeProofAxioms `NativeProof.FieldSlice.width
+  checkNativeProofAxioms `NativeProof.FieldSlice.nonempty
+  checkNativeProofAxioms `NativeProof.FieldSlice.strengthen
+  checkNativeProofAxioms `NativeProof.FieldSlice.controls
+  checkNativeProofAxioms `NativeProof.FieldSlice.Bounds.selected
+  checkNativeProofAxioms `NativeProof.FieldSlice.Bounds.premiseRows
+  checkNativeProofAxioms `NativeProof.FieldSlice.Bounds.lower
+  checkNativeProofAxioms `NativeProof.FieldSlice.Bounds.emptyPass
+  checkNativeProofAxioms `NativeProof.FieldSlice.Bounds.longPass
+  checkNativeProofAxioms `NativeProof.FieldSlice.Bounds.fromRefutation
+  checkNativeProofAxioms `NativeProof.FieldSlice.Bounds.checked
+  checkNativeProofAxioms `NativeProof.FieldSlice.Bounds.controls
+  checkNativeProofAxioms `NativeProof.FieldSlice.Receipt.profile
+  checkNativeProofAxioms `NativeProof.FieldSlice.Receipt.chosen
+  checkNativeProofAxioms `NativeProof.FieldSlice.Receipt.checked
+  checkNativeProofAxioms `NativeProof.FieldSlice.Receipt.wrongRoute
   checkNativeProofAxioms `NativeProof.GuardedSplice.contiguous
   checkNativeProofAxioms `NativeProof.GuardedSplice.subrange_slice
   checkNativeProofAxioms `NativeProof.GuardedSplice.h3

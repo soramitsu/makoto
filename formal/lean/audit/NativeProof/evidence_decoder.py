@@ -35,6 +35,8 @@ let cert:Certificate=serde_json::from_slice(bytes).map_err(|e|format!(FAIL))?;
 let obligation=&g.obligations.list[i];
 let version=Version::of(g);
 let halves=cert.profile==CONTIGUOUS && version==Version::V4 && cert.prepared;
+let vector_slice=cert.profile==VECTOR_SLICE && version==Version::V4 && cert.prepared;
+let field_slice=cert.profile==FIELD_SLICE && version==Version::V4 && cert.prepared;
 let push=cert.profile==GUARDED_PUSH && version==Version::V4 && cert.prepared;
 let host=cert.profile==HOST_EQUALITY && version==Version::V4 && cert.prepared;
 let crypto=cert.profile==CRYPTO_EQUALITY && version==Version::V4 && cert.prepared;
@@ -119,6 +121,12 @@ let goal=if contracts {
  &prepared_goal
 } else if record_concat {
  prepared_goal=linear4::prepare_record_concat(&obligation.goal,definitions)?;
+ &prepared_goal
+} else if vector_slice {
+ prepared_goal=linear4::prepare_vector_slice(&obligation.goal)?;
+ &prepared_goal
+} else if field_slice {
+ prepared_goal=linear4::prepare_field_slice(&obligation.goal,definitions)?;
  &prepared_goal
 } else if cert.prepared {
  prepared_goal=linear4::prepare(&obligation.goal,definitions)?;
@@ -241,7 +249,7 @@ def extract(source, derivation):
     if not binding:
         raise ValueError("unrecognized certificate profile dispatch")
     identity = binding[0][3:-1].strip()
-    known = {"(!halves&&!push&&!host&&!crypto&&!constructor&&!data&&!records&&!finite&&!equality&&!sequences&&!contracts&&!models&&!symbolic&&!closed_store&&!record_paths&&!structural_wf&&!fold_step&&!map_cancel&&!map_updates&&!record_concat&&cert.profile!=version.profile())":"profile", "cert.base!=base":"base",
+    known = {"(!halves&&!push&&!host&&!crypto&&!constructor&&!data&&!records&&!finite&&!equality&&!sequences&&!contracts&&!models&&!symbolic&&!closed_store&&!record_paths&&!structural_wf&&!fold_step&&!map_cancel&&!map_updates&&!record_concat&&!vector_slice&&!field_slice&&cert.profile!=version.profile())":"profile", "cert.base!=base":"base",
              "cert.id!=obligation.id":"id", "cert.goal!=g.bundle.goal_names[i].digest":"goal"}
     # The first two disjuncts are refusals tied to the regenerated goal,
     # independent of the four fields carried by the certificate.
@@ -283,7 +291,9 @@ def extract(source, derivation):
                       ("FOLD_STEP", identity_rules.FOLD_STEP),
                       ("MAP_CANCEL", identity_rules.MAP_CANCEL),
                       ("MAP_UPDATES", identity_rules.MAP_UPDATES),
-                      ("RECORD_CONCAT", identity_rules.RECORD_CONCAT)):
+                      ("RECORD_CONCAT", identity_rules.RECORD_CONCAT),
+                      ("VECTOR_SLICE", identity_rules.VECTOR_SLICE),
+                      ("FIELD_SLICE", identity_rules.FIELD_SLICE)):
         line = f'const {key}: &str = "{text}";'
         if source.count(line) != 1:
             raise ValueError(f"unexpected {key} profile")
@@ -348,6 +358,8 @@ def identityFields : List Field := [""" + ", ".join("."+x for x in keys) + "]\n"
     lean += f'def mapCancel : String := "{identity_rules.MAP_CANCEL}"\n'
     lean += f'def mapUpdates : String := "{identity_rules.MAP_UPDATES}"\n'
     lean += f'def recordConcat : String := "{identity_rules.RECORD_CONCAT}"\n'
+    lean += f'def vectorSlice : String := "{identity_rules.VECTOR_SLICE}"\n'
+    lean += f'def fieldSlice : String := "{identity_rules.FIELD_SLICE}"\n'
     lean += f'def guardedData : String := "{identity_rules.GUARDED_DATA}"\n'
     lean += f'def closedConstructor : String := "{identity_rules.CLOSED_CONSTRUCTOR}"\n'
 
@@ -628,7 +640,9 @@ def services_cases(names, tags):
               ("fold_step", identity_rules.FOLD_STEP, 1417),
               ("map_cancel", identity_rules.MAP_CANCEL, 1517),
               ("map_updates", identity_rules.MAP_UPDATES, 1617),
-              ("record_concat", identity_rules.RECORD_CONCAT, 1717)]
+              ("record_concat", identity_rules.RECORD_CONCAT, 1717),
+              ("vector_slice", identity_rules.VECTOR_SLICE, 2317),
+              ("field_slice", identity_rules.FIELD_SLICE, 2417)]
     for key, profile, goal in routes:
         route = dict(profile=profile, prepared=True)
         # The synthetic symbolic goal is 2121 before erasure and 21
@@ -782,6 +796,13 @@ def replay_cases(items, names, tags):
         ("linear4::prepare_record_concat(&obligation.goal, definitions)?", "obligation.goal", "v4-record_concat-unprepared-weight"),
         ("linear4::prepare_record_concat(", "linear4::prepare_map_updates(", "v4-record_concat-with-map_updates"),
         ("linear4::prepare_record_concat(", "linear4::prepare_map_cancel(", "v4-record_concat-with-map_cancel"),
+        ("VECTOR_SLICE && version == Version::V4 && cert.prepared", "VECTOR_SLICE && version == Version::V4", "v4-vector_slice-no-flag"),
+        ("linear4::prepare_vector_slice(&obligation.goal)?", "obligation.goal", "v4-vector_slice-unprepared-weight"),
+        ("linear4::prepare_vector_slice(&obligation.goal)?", "linear4::prepare_contiguous(&obligation.goal, definitions)?", "v4-vector_slice-with-contiguous"),
+        ("FIELD_SLICE && version == Version::V4 && cert.prepared", "FIELD_SLICE && version == Version::V4", "v4-field_slice-no-flag"),
+        ("linear4::prepare_field_slice(&obligation.goal, definitions)?", "obligation.goal", "v4-field_slice-unprepared-weight"),
+        ("linear4::prepare_field_slice(&obligation.goal, definitions)?", "linear4::prepare_vector_slice(&obligation.goal)?", "v4-field_slice-with-vector_slice"),
+        ("linear4::prepare_vector_slice(&obligation.goal)?", "linear4::prepare_field_slice(&obligation.goal, definitions)?", "v4-vector_slice-with-field_slice"),
         ("linear4::prepare_records(&obligation.goal, definitions)?", "obligation.goal", "v4-records-unprepared-weight"),
         ("linear4::prepare_collections(&obligation.goal, definitions)?", "obligation.goal", "v4-finite-unprepared-weight"),
         ("linear4::prepare_records(", "linear4::prepare_constructor(", "v4-records-with-constructor"),
@@ -801,7 +822,7 @@ def replay_cases(items, names, tags):
         ("linear4::prepare_host(&obligation.goal, definitions)?", "obligation.goal", "v4-host-unprepared-weight"),
         ("linear4::prepare_push(", "linear4::prepare_contiguous(", "v4-push-with-contiguous"),
         ("linear4::prepare_host(", "linear4::prepare_push(", "v4-host-with-push"),
-        ("(!halves && !push && !host && !crypto && !constructor && !data && !records && !finite && !equality && !sequences && !contracts && !models && !symbolic && !closed_store && !record_paths && !structural_wf && !fold_step && !map_cancel && !map_updates && !record_concat && cert.profile != version.profile())", "false", "v4-v3"),
+        ("(!halves && !push && !host && !crypto && !constructor && !data && !records && !finite && !equality && !sequences && !contracts && !models && !symbolic && !closed_store && !record_paths && !structural_wf && !fold_step && !map_cancel && !map_updates && !record_concat && !vector_slice && !field_slice && cert.profile != version.profile())", "false", "v4-v3"),
         ("if cert.prepared && version != Version::V4", "if false && cert.prepared && version != Version::V4", "v3-prepared"),
         ("linear4::prepare_contiguous(&obligation.goal, definitions)?", "obligation.goal", "v4-contiguous-unprepared-weight"),
         ("linear4::prepare(&obligation.goal, definitions)?", "obligation.goal", "v4-prepare-unprepared-weight"),

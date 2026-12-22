@@ -5,13 +5,13 @@
 checks that every test named here exists.
 
 The [current measurements](../../docs/native-proof-tasks.md#services-profile-02)
-cover Apple ARM64 and focused Linux runtime tests. “Ignored” marks work awaiting the named implementation lane.
-Host qualifications stay opt-in because they require native tools. The original
+cover Apple ARM64, Linux guests and Windows. Tests marked “ignored” run only
+when selected explicitly. Each one names its lane and prerequisites. The original
 fixture inventory is under `crates/kamotsu/tests`. The additional `settlement`
 boundary test does not count towards the seven required packages.
 
 `crates/kamotsu/tests/services_acceptance.rs::amount_router_and_echo_run_their_tests_and_examples`
-exercises 7 tests and 28 examples in the interpreter. All three packages have passed local
+exercises at least eight tests and 34 examples in the interpreter. All three packages have passed local
 release, independent verification and a locked rebuild on Apple ARM64.
 
 | # | Item (09 §7) | Decided by | Status |
@@ -30,18 +30,72 @@ release, independent verification and a locked rebuild on Apple ARM64.
 | 4i | every gate-level test refused at the stated point | `crates/kamotsu/tests/services_gate.rs::an_unmodified_release_carries_the_02_fields_and_verifies`, `crates/kamotsu/tests/services_gate.rs::intrinsics_entries_and_contract_digests_edited`, `crates/kamotsu/tests/services_gate.rs::a_runtime_component_digest_edited`, `crates/kamotsu/tests/services_gate.rs::the_runtime_table_changed_after_release`, `crates/kamotsu/tests/services_gate.rs::a_function_removed_from_partial`, `crates/kamotsu/tests/services_gate.rs::a_02_certificate_given_to_a_01_reader`, `crates/kamotsu/tests/services_gate.rs::a_02_package_with_the_01_profile` | The [host contract, file and test world checks](../../docs/native-proof-tasks.md#host-contracts-and-mixed-profile-dependencies) bring the suite to 11 passing tests on Apple ARM64 with a [separate 0.1 reader](../../docs/native-proof-tasks.md#local-results-on-2026-12-13), including refusal of the 0.2 certificate at step 1. |
 | 4j | every source fixture reaches its required acceptance or refusal point | Every test of `crates/kamotsu/tests/services_soundness.rs`, including both fixture inventories and the S2-30 manifest check | The [full fixture run](../../docs/native-proof-tasks.md#source-soundness-fixtures) passed 54/54 on Apple ARM64 including S2-10, S2-18b, S2-25, S2-32a and the four opt-in host tests. |
 | 4k | every soundness fixture refused at the stated point (Core fixtures) | `crates/kamotsu/tests/services_core.rs::s2_04_variant_projection_without_check`, `crates/kamotsu/tests/services_core.rs::s2_11_core_drop_of_moved_place`, `crates/kamotsu/tests/services_core.rs::s2_14_core_spawn_with_loan_parameter`, `crates/kamotsu/tests/services_core.rs::s2_21_core_write_through_shared`, `crates/kamotsu/tests/services_core.rs::s2_19_core_call_cycle` | All Core controls enabled |
-| 4l | the three host recipes | the tests of 4a to 4k on an arm64 macOS host and on each Linux `/2` recipe host | Apple ARM64 passed. The [Linux workflow](../../.github/workflows/kamotsu-package-tests.yml) covers all seven packages and the gate fixture. Complete results remain open for ARM64 and x86-64. |
-| 5 | `test --native` agrees with the interpreter for seeds 0 to 15; `kvstore` under allocation failure at every index | `crates/kamotsu/tests/services_acceptance.rs::amount_native_and_sanitized` (and `split_`, `sorted_`, `router_`, `kvstore_`, `fees_`, `echo_native_and_sanitized`), `crates/kamotsu/tests/services_acceptance.rs::kvstore_survives_every_allocation_failure` | All seven passed each of the 16 seeds on Apple ARM64. [The store](../../docs/native-proof-tasks.md#local-results-on-2026-12-13) ran the same 37 cases in both modes and passed all 12 allocation failure positions. The [demo](kvstore/README.md#check-the-failure-paths) also matched in the interpreter and both compiled modes on a clean run and at all 28 failure positions. |
+| 4l | the three host recipes | the tests of 4a to 4k on an arm64 macOS host and on each Linux `/2` recipe host | Apple ARM64 passed. The [Linux workflow](../../.github/workflows/kamotsu-package-tests.yml) runs the acceptance, environment, TCP and release checks on both architectures. The full combined qualification remains open. |
+| 5 | `test --native` agrees with the interpreter for seeds 0 to 15; `kvstore` under allocation failure at every index | `crates/kamotsu/tests/services_acceptance.rs::amount_native_and_sanitized` (and `split_`, `sorted_`, `router_`, `kvstore_`, `fees_`, `echo_native_and_sanitized`), `crates/kamotsu/tests/services_acceptance.rs::kvstore_survives_every_allocation_failure` | All seven passed each of the 16 seeds on Apple ARM64 and in the ARM64 Linux guest. The latter ran `crates/kamotsu/tests/services_acceptance.rs::linux_native_seed_sweep` on toolchain `98e3abbb…2dbf8661`. All 112 comparisons matched with no skipped cases. The x86-64 sweep is enabled in CI. [The store](../../docs/native-proof-tasks.md#local-results-on-2026-12-13) ran the same 37 cases in both modes and passed all 12 allocation failure positions. The [demo](kvstore/README.md#check-the-failure-paths) also matched in the interpreter and both compiled modes on a clean run and at all 28 failure positions. |
 | 6 | `test --native --sanitize` clean on every package | the seven `*_native_and_sanitized` tests of item 5 | All seven passed ASan and TSan on Apple ARM64. Both sanitizer builds of `kvstore` ran three tests and 34 examples without skips. |
-| 7 | two release builds of `echo` byte-identical on each Linux recipe | `crates/kamotsu/tests/services_acceptance.rs::echo_release_is_reproducible` | The [ARM64 Linux rehearsal](../../docs/native-proof-tasks.md#linux-services) reproduced the lock, executable, Ofuda and witnesses. The x86-64 run remains open. |
+| 7 | two release builds of `echo` byte-identical on each Linux recipe | `crates/kamotsu/tests/services_acceptance.rs::echo_release_is_reproducible`, [signed replay](#linux-reproduction) | Both Linux `/2` recipes reproduced the lock, executable, Ofuda and all 233 witnesses with frozen toolchain `a4436ba8…8714ab3f`. The Debian guests used native ARM64 execution and Rosetta for the x86-64 tools and executables. Each test-signed release passed independent verification, 559 wire controls and two rounds of loopback checks. |
 | 8 | AGENTS.md native-proof qualification of every trusted-component change | the qualification of each trusted lane (L6, L8, L10a, L10b) | Partial. [Focused checks](../../docs/native-proof-soundness.md) passed for the wire format, emitted carrier defaults and trait statements. Full qualification of the combined compiler remains open. |
 | 9 | every library that called a host operation migrated off `uses io` and passes `kamotsu check` | [Pinned library release check](../../scripts/check-services-libraries.py) | [All eight direct callers](../../docs/native-proof-tasks.md#library-host-effects) have pinned services exports. The [client, peer and configuration](../../docs/native-proof-tasks.md#linked-contract-models-on-2026-12-18) replayed 61,089/61,089 obligations under `makoto-linear/4`. All 197 formerly open IDs passed. The three roots share 182 pinned pure algorithms covering all admissible inputs. Their receipts contain 555 model proofs and no finite contracts. Host calls use the specific 0.2 effects. Makoto 0.2 charges `alloc` to the caller for `scratch_bytes`. The releases are unreviewed S0 rehearsals. The separate [closed-test run](../../docs/native-proof-tasks.md#linked-closed-tests-on-2026-12-17) replays 58,074 linked obligations under `makoto-linear/5`. The [arithmetic and BLAKE2 trial](../../docs/native-proof-tasks.md#linked-arithmetic-and-blake2-on-2026-12-16) recovered ten original assertions across all three exports. The isolated RS16 and BLAKE2 releases verified 600 and 1,168 goals respectively. The [committee and reader changes](../../docs/native-proof-tasks.md#committee-certificates-and-streamed-blocks-on-2026-12-16) recovered 16 shared assertions. The isolated certificate and record releases verified 328 and 2,980 obligations respectively. The [client request changes](../../docs/native-proof-tasks.md#client-requests-and-long-http-headers-on-2026-12-16) recovered five original assertions. The isolated row comparison verified 263 obligations and reproduced 266 files. No previously proved ID reopened. All public functions have paired examples. [The earlier seven services exports](../../libraries/README.md#exporting-a-services-library) replayed 14,851 obligations, ran 602 cases in the interpreter and three native modes, and reproduced 14,872 files including locks. Counts include linked dependencies per export. [SM3 and Keccak](../../docs/native-proof-tasks.md#sm3-keccak-blake2-and-transfers-on-2026-12-15) verified 555 obligations and reproduced 561 files. [Hex, HTTP, ChaCha20 and SM4](../../docs/native-proof-tasks.md#hex-http-chacha20-and-sm4-on-2026-12-15) verified 1,021 obligations and reproduced 1,033 files. The [decimal writer](../../docs/native-proof-tasks.md#exact-decimal-formatting-and-linked-examples-on-2026-12-15) verifies all 420 goals. [Signed arithmetic](../../docs/native-proof-tasks.md#signed-lengths-and-erasure-coding-on-2026-12-13) replays all 531 obligations in both slice domains. |
-| 10 | framework packages meet §5 | `soramitsu/makoto-tokio`, `soramitsu/makoto-actix-web`, `soramitsu/makoto-serde-json` | No framework checkout was available for this qualification. Both host targets remain to be checked. |
+| 10 | framework packages meet §5 | `soramitsu/makoto-tokio`, `soramitsu/makoto-actix-web`, `soramitsu/makoto-serde-json` | [In-tree releases](../../docs/native-proof-tasks.md#services-frameworks-and-linux-on-2026-12-20) replayed 10,044 linked obligations and reproduced 10,053 files on Apple and Linux ARM64. All 16 Tokio interpreter seeds passed on both. The [native applications](../../scripts/check-services-frameworks.py) passed 7,575 JSON records, a 10,000-task stress run and 90 HTTP checks on Apple ARM64. The two Linux targets passed JSON and the [supplementary glibc tests](#linux-reproduction). [Apple ARM64 native examples](../../docs/services-native-examples.md) matched all 821 linked cases in the interpreter, checked native execution, ASan and TSan. The static Linux TLS builds, full Linux native comparison, generic Rust writer parity on 146 documents, general §5 proofs and full target qualification remain open. |
 | 11 | X-1: export headers byte-identical to 0.1; C and Rust callers link and run | `crates/makotoc/tests/services_export.rs::x1_export_test_package_headers_are_unchanged`, `crates/makotoc/tests/services_export.rs::x1_native_string_header_is_unchanged`; C caller: `crates/makotoc/tests/cli.rs::public_library_abi_uses_manifest_ownership_and_preserves_c_layout` | export package runs now; the Norito string header baseline uses the [patched release export](../../docs/native-proof-tasks.md#frontend-and-runtime-qualification); Rust caller passes for both export names in `crates/makotoc/tests/services_export.rs::x1_rust_caller_links_both_library_names` |
-| 12 | host-contract conformance suite on the three recipes | [Runtime harness](../../crates/makoto-cgen/tests/runtime/run.sh) with `MAKOTO_BLST_PREFIX` set | [Apple ARM64](../../docs/native-proof-tasks.md#local-results-on-2026-12-13) passed both execution modes, plain and sanitizer builds, including the BLS vectors. The complete Linux runs remain open. |
+| 12 | host-contract conformance suite on the three recipes | [Runtime harness](../../crates/makoto-cgen/tests/runtime/run.sh) with `MAKOTO_BLST_PREFIX` set | Apple ARM64 and both Linux guests passed the host contracts in thread and task modes, plain, ASan with UBSan, and TSan, including TLS and BLS. Linux used glibc. ARM64 ran the [full harness](../../crates/makoto-cgen/tests/runtime/linux-contracts.sh), and QEMU ran the cross-compiled x86-64 contract binaries. Both architectures passed the [separate static scheduler checks](../../crates/makoto-cgen/tests/runtime/linux-musl.sh) with musl and mimalloc. The sanitizer results cover the runtime harness only. |
 | 13 | Proof economy, including selective search after edits and identical release evidence | [Cache results](../../docs/native-proof-tasks.md#reusing-evidence-after-edits) | All seven measured. One test edit required 2 searches for 502 goals in `amount`, 2 for 151 in `fees`, 9 for 394 in `split`, 1 for 142 in `echo`, 1 for 101 in `router`, 7 for 907 in `sorted` and 4 for 2,023 in the December 13 version of `kvstore`. Every unchanged check used zero searches. Warm rebuilds and fresh rebuilds after edits matched their respective releases byte for byte. |
 | 14 | wording rules of ch. 00 §3 and ch. 05 §11.5 | `cargo test --release --locked -p kamotsu --test services_wording -- --include-ignored` | The [status checks](../../crates/kamotsu/tests/services_wording.rs) passed for partial, total and refused entries. [User guidance](../../README.md#trying-the-02-services-profile) and [CLI notes](../../crates/kamotsu/NOTES.md#messages-and-exit-status) cover the scope of the guarantee. |
 
 Proposed fixtures beyond 09 §4 (each listed as a spec addition in the lane report):
 S2-33 to S2-42 (source, `tests/fixtures/services/`), S2-43a, S2-43b and S2-44 (Core,
 `services_core.rs`).
+
+## Linux reproduction
+
+Run these checks on each Linux architecture with the [workflow dependencies](../../.github/workflows/kamotsu-package-tests.yml).
+The Rust test builds in two fresh directories. The Python check uses a temporary
+review key and rebuilds from the first lock with the witness cache disabled.
+Omit `--package echo` to include all seven services and the gate fixture.
+
+```sh
+cargo test --release --locked -p kamotsu --test services_acceptance -- --ignored --exact echo_release_is_reproducible
+cargo build --release --locked -p kamotsu --bin kamotsu --example echo_core
+/usr/bin/python3 -B scripts/check-services-linux.py --package echo --observer target/release/examples/echo_core
+cargo test --release --locked -p makoto-cgen --test linux_services -- --ignored --exact measured_runtime_reproduces_and_runs
+bash crates/makoto-cgen/tests/runtime/linux-musl.sh
+bash crates/makoto-cgen/tests/runtime/linux-contracts.sh
+```
+
+The measured static runtime test compares two builds and checks that a directory
+opens successfully in mode 7, a final symlink returns `-ELOOP`, and an ordinary
+file returns `-ENOTDIR`. The glibc harness verifies the [provider archives](../../crates/makoto-cgen/src/recipe/windows/providers.json)
+before building blst and, on systems with OpenSSL older than 3.5, OpenSSL.
+For an offline run, set `MAKOTO_BLST_ARCHIVE` and `MAKOTO_OPENSSL_ARCHIVE` to the downloaded files.
+An explicit `MAKOTO_OPENSSL_PREFIX` takes priority over the archive, which in turn
+takes priority over a system OpenSSL installation.
+
+Both Linux guests replayed the JSON application's 2,512 obligations. Its native
+output matched 7,575 records across 1,259 documents, including 806 accepted and
+453 refused. Run `/usr/bin/python3 -B scripts/check-services-frameworks.py --conformance --package serde_json`
+after building Kamotsu to repeat that comparison.
+
+The separate [Rust writer comparison](../../docs/native-proof-tasks.md#services-frameworks-and-linux-on-2026-12-20)
+used the pinned Kasumi and Niue Payments sources on Apple ARM64.
+Parsing agreed on all 1,259 documents. The generic Rust writers
+accepted some inputs rejected by Makoto's duplicate-key and numeric
+checks. `scripts/check-services-json-rust.py --require-parity` remains
+open on 146 distinct documents.
+
+With `kamotsu build`, both guests replayed all 1,849 obligations for the Tokio
+synchronization application, then stopped before linking with `K0102` and `C0712`. The linked
+socket module uses TLS. The [static Linux recipe](../../crates/makoto-cgen/src/recipe/linux/services.rs)
+accepts only the embedded runtime and cannot include an installed OpenSSL archive.
+The same dependency is present in Actix Web.
+
+The [supplementary glibc check](../../scripts/check-services-glibc.py) builds
+checked C with the in-tree scheduler, system allocator and OpenSSL. In the
+ARM64 Linux guest, Tokio joined 10,000 tasks, delivered 32,000 channel messages
+in order and returned all 1,000 one-shot replies. Actix Web passed 90 HTTP cases.
+The x86-64 Linux smoke test ran the same applications under Rosetta using C emitted
+on macOS. These runs do not qualify the static `/2` release recipe.
+
+```sh
+cargo build --release --locked -p makotoc
+/usr/bin/python3 -B scripts/check-services-glibc.py
+```

@@ -8,7 +8,9 @@
 #   tests/runtime/run.sh [OUT_DIR]
 #
 # Environment: MAKOTO_OPENSSL_PREFIX (default /opt/homebrew/opt/openssl@3 on macOS, /usr
-# elsewhere) holds include/ and lib/libssl.a, lib/libcrypto.a. CC (default clang).
+# elsewhere) holds include/ and lib/libssl.a, lib/libcrypto.a. With no override
+# on Linux, use pkg-config for the multiarch directory and private dependencies.
+# CC (default clang).
 # Optional MAKOTO_BLST_PREFIX holds include/blst{,_aux}.h and lib/libblst.a for BLS.
 # Tests bind loopback ports only (port 0) and start no processes that outlive them.
 set -euo pipefail
@@ -29,10 +31,22 @@ case "$(uname -m)" in
 esac
 
 warn=(-std=c11 -Wall -Wextra -Werror -Wshadow -fwrapv -fno-strict-aliasing -g)
+[ "$host" = linux ] && warn+=(-fstack-clash-protection)
 runtime=("$src/rt_sched.c" "$src/host_io.c" "$src/host_net.c")
 ssl=(-I"$openssl/include")
 contract_flags=(-DMK_OPENSSL -DMK_TLS -DMK_RT_TESTING "${ssl[@]}")
-contract_libs=("$openssl/lib/libssl.a" "$openssl/lib/libcrypto.a")
+libdir=$openssl/lib
+private=()
+if [ "$host" = linux ] && [ -z "${MAKOTO_OPENSSL_PREFIX:-}" ]; then
+    libdir=$(pkg-config --variable=libdir openssl)
+    # Some static distributions enable compression support. Keep the two
+    # OpenSSL archives explicit even if shared objects are installed as well.
+    libs=$(pkg-config --static --libs-only-l openssl)
+    for lib in $libs; do
+        case "$lib" in -lssl|-lcrypto) ;; *) private+=("$lib") ;; esac
+    done
+fi
+contract_libs=("$libdir/libssl.a" "$libdir/libcrypto.a" "${private[@]}")
 if [ -n "${MAKOTO_BLST_PREFIX:-}" ]; then
     blst=$MAKOTO_BLST_PREFIX
     for file in include/blst.h include/blst_aux.h lib/libblst.a; do
@@ -58,7 +72,7 @@ build() {
     esac
     [ "$host" = macos ] && target=(-arch "$arch")
     local exe="$out/$name-$arch-$variant"
-    "$cc" "${warn[@]}" "${flags[@]}" "${target[@]}" "$@" "$src/rt_switch_$arch.S" -o "$exe" "${threads[@]}"
+    "$cc" "${warn[@]}" "${flags[@]}" "${target[@]}" "$@" "$src/rt_switch_$arch.S" -o "$exe" "${threads[@]}" || return $?
     echo "$exe"
 }
 
@@ -75,15 +89,16 @@ run() {
 # expect_signal LABEL COMMAND...: the command must die of SIGSEGV or SIGBUS.
 expect_signal() {
     local label=$1; shift
+    # SIGBUS is 7 on Linux and 10 on macOS. On Linux 10 means SIGUSR1.
+    local bus segv
+    bus=$(kill -l BUS)
+    segv=$(kill -l SEGV)
     set +e
     "$@" > "$out/$label.log" 2>&1
     local rc=$?
     set -e
-    if [ $rc -ne 139 ] && [ $rc -ne 138 ] && [ $rc -ne 134 ]; then
+    if (( rc != 128 + segv && rc != 128 + bus )); then
         echo "FAIL $label: exit status $rc, expected death by SIGSEGV or SIGBUS"; exit 1
-    fi
-    if [ $rc -eq 134 ] && ! grep -q 'stack-overflow\|SEGV\|BUS' "$out/$label.log"; then
-        echo "FAIL $label: aborted without a fault"; exit 1
     fi
     echo "pass $label (status $rc)"
 }

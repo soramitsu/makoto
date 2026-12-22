@@ -3,6 +3,7 @@
 Test-only signing keys are generated in memory, independently of the packages.
 This checks the approval protocol, without providing a human endorsement.
 """
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -186,14 +187,18 @@ def qualify(tool, system, arch, name, expected, tmp, observer=None):
         else:
             require(baseline == snapshot(package, generation), f"{name} locked release differs")
     print(f"{recipe} {name} {expected} goals, signed verification and locked rebuild passed", flush=True)
+    print(f"  toolchain {receipt['toolchain']['build']}, "
+          f"executable sha256:{hashlib.sha256(binary.read_bytes()).hexdigest()}, "
+          f"Ofuda sha256:{hashlib.sha256(cert.read_bytes()).hexdigest()}", flush=True)
     return cert
 
 
-def check_releases(tool, system, machine, observer):
+def check_releases(tool, system, machine, observer, *, package=None):
+    selected = PACKAGES if package is None else {package: PACKAGES[package]}
     with tempfile.TemporaryDirectory() as tmp:
         reader = ROOT / "formal/lean/audit/NativeProof/evidence_wire.py"
         audit = [sys.executable, "-X", "utf8", "-B", reader, "--controls"]
-        for package, count in PACKAGES.items():
-            cert = qualify(tool.resolve(), system, machine, package, count, Path(tmp), observer)
+        for name, count in selected.items():
+            cert = qualify(tool.resolve(), system, machine, name, count, Path(tmp), observer)
             audit.extend(["--ofuda", cert])
         subprocess.run(audit, check=True)

@@ -1,0 +1,112 @@
+# S1 task ownership and progress
+
+This standalone audit extends the [scheduler model](Tasks.lean) and
+[procedure stack](Stacks.lean). From the repository root, use the
+[main audit prerequisites](README.md) with Lean 4.30.0 and one immutable
+compiler.
+
+```sh
+export RUSTUP_TOOLCHAIN=1.94.1 CARGO_INCREMENTAL=0 LEAN_NUM_THREADS=2
+python3 -B formal/lean/audit/S1/task_rights.py --release --jobs 1 \
+  --kamotsu target/release/kamotsu
+```
+
+The command checks 25 modules in a new directory, including 11 new proof
+modules and two generated modules. It replays every module with
+`leanchecker` and checks transitive assumptions for 72 conclusions.
+Omitting `--kamotsu` skips native releases. The Rust observer, source
+controls and Lean checks still run.
+
+## From local permission checks to arbitrary executions
+
+[TaskRights](TaskRights.lean) associates rights with a suspended stack.
+A worker handle is exclusive. Cell access may be shared across tasks
+unless a task holds the right to consume the cell. Permissions use the
+table and numeric identity to detect conflicts, including when callers
+disagree about the payload tag or cell kind. The transfer rule checks
+each local action, both spawn replies, all host replies, and all
+continuation inputs. It permits surrender of a right and transfer of
+older worker handles to a new child. It requires join and `intoInner`
+to surrender the identity on every continuation.
+
+[TaskRegistry](TaskRegistry.lean) and [TaskInterleaving](TaskInterleaving.lean)
+show that these local rules preserve handle validity and exclusivity at
+every finite prefix of any schedule, starting with empty rights. They
+cover new cells, lock returns, all five atomic operations, worker finish,
+join, consumption and allocation failure. The entry task has no owner.
+Each live caller's next action satisfies `Action.Handles`.
+
+[TaskProgress](TaskProgress.lean) shows that a stalled running pool must
+contain a host call with no admissible reply. In a finite pool, if all
+live callers were waiting on joins, their distinct live worker targets
+would have to omit the live entry. This is impossible.
+[TaskChains](TaskChains.lean) strengthens the result for individual tasks.
+Every successful fork inserts the child into a new ranking between its
+parent and any workers delegated to it. The proof excludes join cycles
+among all tasks, including detached workers. When host replies exist,
+each live task is enabled or has a finite chain of waiting joins to an
+enabled task. A scheduler can still starve an enabled task.
+
+[TaskDiscipline](TaskDiscipline.lean) and [TaskStacks](TaskStacks.lean)
+combine this result with `Forward.AllGoals` and an existing compatible
+primitive driver. Compatibility supplies an admissible reply for host
+calls. The additional proof obligations are an initially empty permission
+set, an invariant of local control positions, and a proof that each local
+dispatch preserves that invariant and obeys the transfer rules. An
+arbitrary schedule then satisfies the entry postcondition on return,
+excludes modeled faults and enjoys the progress guarantees above.
+
+[TaskControls](TaskControls.lean) checks delegation at arbitrary depth
+and exhibits the waiting chain 1 → 3 → 2. It also shows that a forged
+worker reference can pass the original value goals and strand a pool,
+and that an empty host reply relation can strand an otherwise valid pool.
+Other controls reject duplicate worker ownership, a repeated join right,
+an exclusive cell alias with a different tag or kind, and consumption
+through a shared cell permission. Two shared accesses can coexist.
+
+## Compiler fixture
+
+The [source](task/main.mkt) spawns a capture-free closure, joins the
+worker, and returns zero on allocation failure. The existing
+[observer](production.rs) compiles and validates Core, enumerates
+rules-2 obligations, and emits the statements. Lean checks the complete
+7,177-byte Core witness against the projected syntax. Its tagged Core
+digest is `sha256:3173a5f3edda42b5c8fd0e5aa31833ed114dcd1cf89ea943fdd7a05d999072bb`.
+
+[TaskExtract](TaskExtract.lean) follows the entry, parent, closure, worker
+and join callee indices. It checks the option-to-result conversion,
+the switch arms, the moved handle, the worker literal and inline
+postcondition, the fallback, and the join signature. It collapses
+administrative lets and the closure call into a
+[parameterized two-procedure interpretation](TaskProgram.lean).
+[TaskOutcomes](TaskOutcomes.lean) exhibits both allocation outcomes.
+The interpreted parent can return exactly 0 or 7. Entry discards that
+number in the original source.
+
+The native release has **one worker postcondition**. The emitted join
+intrinsic promises only True. The stronger result of the interpreted
+parent uses the proof of the worker body and the compatible driver.
+A native rehearsal checks the worker receipt, the verifier, and the
+byte-identical locked rebuild with the evidence cache off and Lean off
+the tool path. It is an unreviewed local rehearsal.
+
+Three edits are independently compiled and checked against their
+changed Core bytes. Detaching the task instead of joining falls outside
+the interpretation. Returning 8 against the worker's promised 7 fails
+the projection and leaves the native obligation open. Changing the
+fallback to 4 preserves the worker goal and changes the exact
+interpreted outcomes to 4 and 7.
+
+## Scope
+
+The transfer rules constrain permissions across stacks. They permit
+losing a handle. They do not track intrastack alias multiplicity,
+handles returned through a worker payload, or handles recovered from
+a shared cell. Lock calls run atomically under the existing total
+callee assumptions. A host reply models a returning operation. The
+proof does not guarantee an external event, a cancellation, fairness
+or termination. Production handle analysis for arbitrary validated
+Core, preservation of every intermediate closure and temporary step,
+and correspondence to the interpreter and native scheduler remain
+open. The compiler observer, byte transport, native proof translation
+and verifier retain the trust boundaries in the [main audit](README.md).

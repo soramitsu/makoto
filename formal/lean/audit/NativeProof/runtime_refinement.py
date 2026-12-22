@@ -82,7 +82,7 @@ def named(toks, words, core_file=None):
     return None
 
 
-CONSTRUCTOR = """Interpreter { program, limits: Limits::default(), check_contracts: true,
+CONSTRUCTOR = """Interpreter { program, limits: Limits::default(), explicit_call_depth: false, check_contracts: true,
     constants: OnceLock::new(), coverage: None, options: RunOptions::default(), }"""
 MACHINE_SIG = """pub(crate) fn with_options(p: &'p Program, limits: Limits, check: bool,
     coverage: Option<&'p crate::ExecutionCoverage>, options: &RunOptions,) -> Self {"""
@@ -94,7 +94,7 @@ def cache(api, interp):
     `Self { .. }`."""
     toks = tokens(api)
     limit_sig = "pub fn with_limits(mut self, limits: Limits) -> Self {"
-    exact(api, limit_sig, """if self.limits != limits { self.constants.take(); self.limits = limits; }
+    exact(api, limit_sig, """self.explicit_call_depth = true; if self.limits != limits { self.constants.take(); self.limits = limits; }
         self""", "invalidation of cached constants")
     exact(api, "pub(crate) fn unvalidated(program: &'p Program) -> Self {", CONSTRUCTOR, "initializer")
     allowed = set()
@@ -164,7 +164,7 @@ def source_facts(api, machine, core, interp):
     exact(
         api,
         "pub struct Interpreter<'p> {",
-        "program: &'p Program, limits: Limits, check_contracts: bool, constants: OnceLock<ConstantsReport>, "
+        "program: &'p Program, limits: Limits, explicit_call_depth: bool, check_contracts: bool, constants: OnceLock<ConstantsReport>, "
         "coverage: Option<ExecutionCoverage>, options: RunOptions,",
         "interpreter fields",
     )
@@ -361,6 +361,12 @@ def refusals(kernel):
     }
     core = sources(CORE)
     controls = [
+        ("api", "explicit_call_depth: false,", "explicit_call_depth: true,",
+         "the interpreter starts with an explicit depth override"),
+        ("machine", "explicit_call_depth: true,", "explicit_call_depth: false,",
+         "the initial machine suppresses explicit depth limits"),
+        ("api", "self.explicit_call_depth = true;", "",
+         "caller-supplied limits no longer count borrowed folds"),
         ("machine", "steps: 0,", "steps: 1,",
          "a call starts with a used step"),
         ("machine", "reduction: None,", "reduction: Some((FnId(0), BTreeMap::new())),",

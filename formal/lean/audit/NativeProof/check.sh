@@ -38,6 +38,8 @@ python3 -B audit/NativeProof/runtime_measure.py
 python3 -B audit/NativeProof/guarded_sum.py
 python3 -B audit/NativeProof/range_rules.py
 python3 -B audit/NativeProof/splice_selection.py --mutations
+python3 -B audit/NativeProof/vector_slice.py --mutations
+python3 -B audit/NativeProof/field_slice.py --mutations
 python3 -B audit/NativeProof/list_bounds.py
 python3 -B audit/NativeProof/record_calls.py
 python3 -B audit/NativeProof/branch_goals.py
@@ -83,6 +85,8 @@ if [[ "$(uname -s)-$(uname -m)" == Darwin-arm64 ]]; then
 python3 -B audit/NativeProof/source_assumption_cases.py
 python3 -B audit/NativeProof/mixed_receipt.py
 python3 -B audit/NativeProof/bounds_receipt.py
+python3 -B audit/NativeProof/vector_slice_receipt.py
+python3 -B audit/NativeProof/field_slice_receipt.py
 python3 -B audit/NativeProof/branch_execution.py
 python3 -B audit/NativeProof/loop_execution.py
 python3 -B audit/NativeProof/loop_cut_cases.py

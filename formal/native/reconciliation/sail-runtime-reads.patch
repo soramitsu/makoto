@@ -1,0 +1,46 @@
+--- a/src/lib/constant_fold.ml
++++ b/src/lib/constant_fold.ml
+@@ -159,11 +159,10 @@
+       assert false
+   | Interpreter.Step (lazy_str, _, _, _) -> run (Interpreter.eval_frame frame)
+   | Interpreter.Break frame -> run (Interpreter.eval_frame frame)
+-  | Interpreter.Effect_request (out, st, stack, Interpreter.Read_reg (reg, cont)) ->
+-      (* return a dummy value to read_reg requests which we handle above
+-         if an expression finally evals to it, but the interpreter
+-         will fail if it tries to actually use. See value.ml *)
+-      run (cont (Value.V_attempted_read reg) st)
++  | Interpreter.Effect_request (_, _, _, Interpreter.Read_reg _) ->
++      (* A symbolic register is not an ordinary value. In particular, a
++         polymorphic comparison can consume it without raising. *)
++      failwith "Runtime register read during constant folding"
+   | Interpreter.Effect_request _ -> assert false (* effectful, raise exception to abort constant folding *)
+
+ (** This rewriting pass looks for function applications (E_app)
+--- a/src/lib/jib_compile.ml
++++ b/src/lib/jib_compile.ml
+@@ -1796,7 +1796,10 @@
+   let fix_exception_block ?(return = None) ctx instrs =
+     let end_block_label = label "end_block_exception_" in
+     let is_exception_stop (I_aux (instr, _)) =
+-      match instr with I_throw _ | I_if _ | I_block _ | I_funcall _ -> true | _ -> false
++      match instr with
++      | I_throw _ | I_if _ | I_block _ | I_funcall _ -> true
++      | I_copy (CL_id (Have_exception (-1), CT_bool), V_lit (VL_bool true, CT_bool)) -> true
++      | _ -> false
+     in
+     (* In this function 'after' is instructions after the one we've
+        matched on, 'before is instructions before the instruction we've
+@@ -1812,6 +1815,13 @@
+           before
+           @ [iif l cval (rewrite_exception historic then_instrs) (rewrite_exception historic else_instrs)]
+           @ rewrite_exception historic after
++      | before,
++        (I_aux (I_copy (CL_id (Have_exception (-1), CT_bool), V_lit (VL_bool true, CT_bool)), _) as resume)
++        :: after ->
++          (* No handler matched. Keep the original exception and location,
++             and take the same cleanup path as a throwing call. *)
++          before @ [resume] @ generate_cleanup (historic @ before) @ [igoto end_block_label]
++          @ rewrite_exception (historic @ before) after
+       | before, I_aux (I_throw cval, (_, l)) :: after ->
+           before
+           @ [

@@ -9,6 +9,7 @@ fn carrier(c: &Carrier) -> Value {
         Carrier::Int => json!("Int"),
         Carrier::Bool => json!("Bool"),
         Carrier::List(t) => json!(["list", carrier(t)]),
+        Carrier::Vector(t) => json!(["vector", carrier(t)]),
         Carrier::Option(t) => json!(["option", carrier(t)]),
         Carrier::Named { module, name } => json!(["named", module, name]),
         _ => panic!("unsupported carrier {c:?}"),
@@ -91,8 +92,11 @@ fn main() {
     let mut args = env::args_os().skip(1);
     let out = PathBuf::from(args.next().unwrap());
     let dir = PathBuf::from(args.next().unwrap());
-    let (flow, aggregate) = match args.next() {
+    let flag = args.next();
+    let missing = flag.as_deref() == Some(std::ffi::OsStr::new("--heap-missing"));
+    let (flow, aggregate) = match flag {
         None => (false, false),
+        Some(_) if missing => (false, false),
         Some(flag) if flag == "--flow" => (true, false),
         Some(flag) if flag == "--aggregate" => (true, true),
         Some(flag) => panic!("unsupported observer argument {flag:?}"),
@@ -128,6 +132,15 @@ fn main() {
     .unwrap_or_else(|ds| panic!("{}", ds.render(&source_map(&files))));
     let p = &checked.program;
     makoto_validate::validate(p).unwrap();
+    if missing {
+        let Err(ds) = ukehi::enumerate_with(p, ukehi::Rules::V2) else {
+            panic!("an undeclared heap operation passed rules 2")
+        };
+        for d in ds {
+            println!("{}", json!([d.code, d.message, d.notes]));
+        }
+        return;
+    }
     let obs = ukehi::enumerate_with(p, ukehi::Rules::V2).unwrap();
     assert_eq!(obs.rules.number(), 2);
     assert!(obs.ledger.is_empty());

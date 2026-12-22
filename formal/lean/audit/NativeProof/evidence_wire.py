@@ -50,7 +50,9 @@ def production_schema():
                  f'const FOLD_STEP: &str = "{identity.FOLD_STEP}";',
                  f'const MAP_CANCEL: &str = "{identity.MAP_CANCEL}";',
                  f'const MAP_UPDATES: &str = "{identity.MAP_UPDATES}";',
-                 f'const RECORD_CONCAT: &str = "{identity.RECORD_CONCAT}";'):
+                 f'const RECORD_CONCAT: &str = "{identity.RECORD_CONCAT}";',
+                 f'const VECTOR_SLICE: &str = "{identity.VECTOR_SLICE}";',
+                 f'const FIELD_SLICE: &str = "{identity.FIELD_SLICE}";'):
         if module.count(line) != 1:
             raise ValueError(f"production identity or size limit changed: {line}")
     attrs = '#[derive(Clone, Copy, Serialize, Deserialize)] #[serde(rename_all = "snake_case")]'
@@ -72,6 +74,8 @@ def production_schema():
     schema.require(check[check.index("let version ="):check.index("if cert.encode()")], """
         let version = Version::of(g);
         let halves = cert.profile == CONTIGUOUS && version == Version::V4 && cert.prepared;
+        let vector_slice = cert.profile == VECTOR_SLICE && version == Version::V4 && cert.prepared;
+        let field_slice = cert.profile == FIELD_SLICE && version == Version::V4 && cert.prepared;
         let push = cert.profile == GUARDED_PUSH && version == Version::V4 && cert.prepared;
         let host = cert.profile == HOST_EQUALITY && version == Version::V4 && cert.prepared;
         let crypto = cert.profile == CRYPTO_EQUALITY && version == Version::V4 && cert.prepared;
@@ -93,7 +97,7 @@ def production_schema():
         let record_concat = cert.profile == RECORD_CONCAT && version == Version::V4 && cert.prepared;
         if (!contracts && version == Version::V4 && definitions.contract_cases(&obligation.goal))
             || (!models && version == Version::V4 && definitions.contract_models(&obligation.goal))
-            || (!halves && !push && !host && !crypto && !constructor && !data && !records && !finite && !equality && !sequences && !contracts && !models && !symbolic && !closed_store && !record_paths && !structural_wf && !fold_step && !map_cancel && !map_updates && !record_concat && cert.profile != version.profile()) || cert.base != base
+            || (!halves && !push && !host && !crypto && !constructor && !data && !records && !finite && !equality && !sequences && !contracts && !models && !symbolic && !closed_store && !record_paths && !structural_wf && !fold_step && !map_cancel && !map_updates && !record_concat && !vector_slice && !field_slice && cert.profile != version.profile()) || cert.base != base
             || cert.id != obligation.id || cert.goal != g.bundle.goal_names[i].digest {
             return Err("native evidence does not match the regenerated profile, base or obligation".into(),);
         }""")

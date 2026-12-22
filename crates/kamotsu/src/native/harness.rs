@@ -323,6 +323,7 @@ struct Gen<'p> {
 }
 
 mod boxes;
+mod detached;
 mod vectors;
 
 fn stmt(kind: StmtKind) -> Stmt {
@@ -406,9 +407,10 @@ impl<'p> Gen<'p> {
                     Rvalue::Array(ops)
                 }
             }
-            (Value::Struct(id, xs), Ty::Struct(_)) => {
+            (Value::Struct(id, xs), Ty::Struct(declared)) if id == declared => {
                 let TypeDef::Struct(s) = self.p.ty(*id) else { return Err("not a struct".into()) };
                 if s.linear { return Err("cannot manufacture a linear resource in an example".into()); }
+                if s.fields.len() != xs.len() { return Err("invalid struct argument".into()); }
                 let tys: Vec<Ty> = s.fields.iter().map(|f| f.ty.clone()).collect();
                 let mut ops = Vec::new();
                 for (x, ft) in xs.iter().zip(&tys) {
@@ -496,9 +498,11 @@ impl<'p> Gen<'p> {
                             }
                             self.text(&mut body, ")");
                         }
-                        let pattern = if k as usize + 1 == n { Pattern::Wildcard } else { Pattern::Int(k.to_string()) };
-                        arms.push(SwitchArm { pattern, body });
+                        arms.push(SwitchArm { pattern: Pattern::Int(k.to_string()), body });
                     }
+                    // The checked backend emits the final arm unconditionally.
+                    // An out-of-range tag must never render as a fieldless variant.
+                    arms.push(SwitchArm { pattern: Pattern::Wildcard, body: vec![b::unreachable()] });
                     out.push(stmt(StmtKind::Switch { scrutinee: Operand::Copy(tag), arms }));
                     return Ok(());
                 }
@@ -581,9 +585,20 @@ impl<'p> Gen<'p> {
                 out.push(b::while_(head, Operand::Copy(more), vec![], vec![remaining], body));
                 self.text(out, "]");
             }
+            // Only a statically present but dynamically absent Shared is
+            // admitted by check_observations. Never dereference it by guess.
+            Ty::Shared(_) if self.observed.is_some() => self.text(out, "<unexpected-shared>"),
             Ty::Struct(id) => {
                 let TypeDef::Struct(s) = self.p.ty(*id) else { return Err("not a struct".into()) };
-                if s.linear { return Err("a linear result needs an explicit consumer".into()); }
+                if s.linear {
+                    if self.observed.is_none() { return Err("a linear result needs an explicit consumer".into()); }
+                    // A nested linear value is only admitted on an inactive
+                    // branch. A checked native run reaching it must disagree.
+                    if !place.proj.is_empty() {
+                        self.text(out, "<unexpected-linear>");
+                        return Ok(());
+                    }
+                }
                 let tys: Vec<Ty> = s.fields.iter().map(|f| f.ty.clone()).collect();
                 self.text(out, "{");
                 for (i, ft) in tys.iter().enumerate() {
@@ -740,13 +755,7 @@ impl<'p> Gen<'p> {
             self.observe(out, Place::local(*l), t)?;
         }
         for l in owners.into_iter().rev() {
-            let ty = &self.locals[l.index()].ty;
-            if makoto_validate::validate::is_linear(self.p, ty) {
-                return Err("a linear value needs an explicit consumer".into());
-            }
-            if makoto_validate::validate::needs_drop(self.p, ty) {
-                out.push(stmt(StmtKind::Drop { place: Place::local(l) }));
-            }
+            self.finish_owner(out, l)?;
         }
         Ok(())
     }
@@ -776,6 +785,9 @@ fn observed_example_harness(p: &mut Program, ex: &Example, inputs: &[SpecValue],
     }
     let mut g = Gen::new(p);
     g.observed = run;
+    if let Some(run) = run {
+        detached::check_observations(p, ex, run)?;
+    }
     let mut body = Vec::new();
     let mut args = Vec::new();
     let mut ghost = Vec::new();
@@ -789,7 +801,7 @@ fn observed_example_harness(p: &mut Program, ex: &Example, inputs: &[SpecValue],
         }
         let sv = inputs.get(i).ok_or("missing evaluated example argument")?;
         let v = makoto_interp::to_exec(p, sv, &ty).ok_or("an argument does not fit its parameter's type")?;
-        let l = g.value(&mut body, &v, &ty, prm.mode == ParamMode::RefMut)?;
+        let l = g.argument(&mut body, &v, &ty, prm.mode, &ex.name.module, &a.before)?;
         let storage = g.locals[l.index()].ty.clone();
         match prm.mode {
             ParamMode::Value => args.push(Arg::Value(g.consume(l))),

@@ -142,12 +142,14 @@ def validate(output, mutations=False):
     return report
 
 
-def capture(build, request, output, gmp=heap.GMP):
+def capture(build, request, output, gmp=heap.GMP, *, instrument=None):
     data = read(request, 64 << 20, "bad first-step input")
     check(sha256(data).hexdigest() == REQUEST, "different first-step input")
     with TemporaryDirectory(prefix="epoch-probe-") as tmp:
         work = Path(tmp)
         prepare(build, work)
+        if instrument is not None:
+            instrument(work)
         program = compile_observer(work, gmp)
         output.mkdir(mode=0o700)
         (output/"0").mkdir()

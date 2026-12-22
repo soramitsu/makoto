@@ -529,7 +529,10 @@ struct mk_open_how { uint64_t flags, mode, resolve; };
 #define MK_RESOLVE_NO_SYMLINKS UINT64_C(0x04)
 
 static int64_t open_no_links(const char *path, int flags) {
-    struct mk_open_how how = {(uint64_t)(unsigned)flags, 0, MK_RESOLVE_NO_SYMLINKS};
+    /* RESOLVE_NO_SYMLINKS rejects every link, including the final component.
+     * O_NOFOLLOW would instead make O_DIRECTORY report ENOTDIR for a final
+     * link. Keep it on each openat in the fallback walk below. */
+    struct mk_open_how how = {(uint64_t)(unsigned)(flags & ~O_NOFOLLOW), 0, MK_RESOLVE_NO_SYMLINKS};
     long fd;
     do { fd = syscall(SYS_openat2, AT_FDCWD, path, &how, sizeof how); } while (fd < 0 && errno == EINTR);
     if (fd >= 0) return fd;

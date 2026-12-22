@@ -13,16 +13,17 @@ inductive Record where
   | tlsPeerDer | x25519Public | x25519Shared | mlKem768Public | mlKem768Decap | mlDsa65Verify
   | chachaSeal | chachaOpen | argon2id | blsSign | fileSnapshot | envGet | unixMs | sleepUntil
   | listen | localPort | accept | recv | send | shutdown | netClose | tlsClient | tlsAlpn | tlsServer
+  | hardenProcess | fileStat | tlsServerNoClientAuth | tcpNodelay | unixConnect | pathStat | signalWait
   deriving DecidableEq
 
 inductive Range where
-  | any | zero | nonnegative | positive | length | port | alpn | der | count | verify
+  | any | zero | nonnegative | positive | length | port | alpn | der | count | verify | signal
   | fixed (n : Nat)
   | seal | decrypt
   deriving DecidableEq
 
 inductive Window where
-  | absent | all | offset | count | wipe
+  | absent | all | offset | count | wipe | stat
   | fixed (n : Nat)
   | seal | decrypt
   deriving DecidableEq
@@ -36,21 +37,25 @@ structure Shape where
 def shape : Record → Shape
   | .arg => ⟨some .env,.length,.all⟩
   | .envGet => ⟨some .env,.nonnegative,.all⟩
+  | .hardenProcess => ⟨some .env,.zero,.absent⟩
+  | .signalWait => ⟨some .env,.signal,.absent⟩
   | .openFile | .temporary => ⟨some .fs,.positive,.absent⟩
   | .read | .readAt => ⟨some .fs,.count,.offset⟩
   | .write => ⟨some .fs,.count,.absent⟩
   | .sync | .close | .mkdir | .link | .unlink => ⟨some .fs,.zero,.absent⟩
   | .dirNext => ⟨some .fs,.length,.all⟩
   | .fileSnapshot => ⟨some .fs,.fixed 64,.all⟩
+  | .fileStat | .pathStat => ⟨some .fs,.fixed 64,.stat⟩
   | .sleep | .sleepUntil => ⟨some .time,.zero,.absent⟩
   | .steadyMs => ⟨some .time,.nonnegative,.absent⟩
   | .unixMs | .unixSeconds => ⟨some .time,.any,.absent⟩
   | .random => ⟨some .rand,.zero,.count⟩
-  | .connect | .listen | .accept => ⟨some .net,.positive,.absent⟩
+  | .connect | .listen | .accept | .unixConnect => ⟨some .net,.positive,.absent⟩
   | .localPort => ⟨some .net,.port,.absent⟩
   | .recv => ⟨some .net,.count,.offset⟩
   | .send => ⟨some .net,.count,.absent⟩
-  | .shutdown | .netClose | .tlsConnect | .tlsVerified | .tlsClient | .tlsServer =>
+  | .shutdown | .netClose | .tlsConnect | .tlsVerified | .tlsClient | .tlsServer
+  | .tlsServerNoClientAuth | .tcpNodelay =>
     ⟨some .net,.zero,.absent⟩
   | .tlsPeerDer => ⟨some .net,.der,.all⟩
   | .tlsAlpn => ⟨some .net,.alpn,.all⟩
@@ -96,6 +101,7 @@ def success (len n : Nat) (z : Int) : Range → Prop
   | .der => 1 ≤ z ∧ z ≤ len
   | .count => 0 ≤ z ∧ z ≤ n
   | .verify => z = 0 ∨ z = 1
+  | .signal => z = 2 ∨ z = 3 ∨ z = 15
   | .fixed k => z = k
   | .seal => z = (n : Int) + 16
   | .decrypt => z = (n : Int) - 16
@@ -105,6 +111,9 @@ def endpoints (len start n : Nat) : Window → Int × Int
   | .all | .wipe => (0,len)
   | .offset => (start,(start : Int) + n)
   | .count => (0,n)
+  -- Stat writes exactly the first 64 bytes. Filesystem metadata may
+  -- change between calls, so the H4 observation rule does not apply.
+  | .stat => (0,64)
   | .fixed k => (0,k)
   | .seal => (0,(n : Int) + 16)
   | .decrypt => (0,(n : Int) - 16)
@@ -309,6 +318,28 @@ theorem effect_check {V : Type} (f : Observe X) (c : Call X)
     | some e => exact .step _ (.charge e) (grant e valid)
 
 private def obs : Observe Unit := fun _ _ => []
+
+-- Both stat operations admit fresh metadata in the same fixed window.
+-- A short buffer instead requires an error and is left untouched.
+example (op : Record) (stat : op = .fileStat ∨ op = .pathStat) :
+    let c : Call Unit := ⟨op,0,0,()⟩
+    let s : State := ⟨0,List.replicate 65 0⟩
+    let short : State := ⟨0,List.replicate 63 0⟩
+    Admitted obs c s ⟨64,List.replicate 64 0⟩ ∧
+    Admitted obs c s ⟨64,List.replicate 64 1⟩ ∧
+    ¬Admitted obs c short ⟨64,List.replicate 64 0⟩ ∧
+    (applyReply c short ⟨-1,[]⟩).buf = short.buf := by
+  rcases stat with rfl | rfl <;>
+    simp [Admitted,rangeOK,bounds,endpoints,shape,Inside,deterministic,success,applyReply] <;>
+    decide
+
+example (z : Int) (ok : 0 ≤ z) : rangeOK ⟨.signalWait,0,0,()⟩ ⟨0,[]⟩ z ↔
+    z = 2 ∨ z = 3 ∨ z = 15 := by
+  constructor
+  · rintro ⟨_,err | good⟩
+    · omega
+    · exact good
+  · rintro (rfl | rfl | rfl) <;> exact ⟨by decide,.inr (by simp [shape,success])⟩
 
 -- Equal successful calls with a fresh response may disagree.
 example : Admitted obs ⟨.recv,1,1,()⟩ ⟨0,[0,1,2]⟩ ⟨1,[3]⟩ ∧

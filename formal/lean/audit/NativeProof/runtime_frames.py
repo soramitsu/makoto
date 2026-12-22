@@ -7,6 +7,7 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 from runtime_arithmetic import block
+from rust_lexical import closing, tokens
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
@@ -54,10 +55,55 @@ def exact(source, signature, expected, dead=()):
         raise ValueError(f"unsupported frame primitive {signature}")
 
 
+FOLD = ROOT / "crates/makoto-interp/src/exec/fold.rs"
+
+
+def fold_gate(source):
+    """The kernel has no struct locals (CoreDecode.type and function).
+    Frame construction clears the eligibility cache. An eligible call would
+    require a struct first local, so no checked call can descend. The derived
+    default stack starts at depth zero and therefore stays empty.
+    """
+    ts = tokens(source)
+
+    def reviewed(header, expected):
+        sig = tokens(header)
+        starts = [i + len(sig) - 1 for i in range(len(ts)) if ts[i:i + len(sig)] == sig]
+        if len(starts) != 1 or ts[starts[0] + 1:closing(ts, starts[0])] != tokens(expected):
+            raise ValueError("changed borrowed recursion guard or depth: " + header)
+
+    reviewed("pub(super) fn eligible(id: FnId, f: &Func) -> bool {", """
+        let [record, fuel] = f.params.as_slice() else { return false; };
+        record.mode == ParamMode::Ref && record.local == LocalId(0)
+            && fuel.mode == ParamMode::Value && fuel.local == LocalId(1)
+            && !f.partial && f.effects.is_empty() && !f.decreases.is_empty()
+            && matches!(f.ret, Ty::Int(_) | Ty::Bool)
+            && matches!(f.locals[0].ty, Ty::Struct(_))
+            && f.locals[1].ty == Ty::Int(IntTy::U64)
+            && f.locals[2..].iter().all(|local| {
+                !local.ghost && (matches!(local.ty, Ty::Bool)
+                    || matches!(local.ty, Ty::Int(t) if t.bits() <= 64))
+            })
+            && f.body.as_ref().is_some_and(|body| body_eligible(id, body))
+    """)
+    reviewed("#[derive(Default)] pub(super) struct Folds<'p> {", """
+        saved: Vec<Saved<'p>>,
+        scalars: Vec<(usize, i128)>,
+    """)
+    reviewed("pub(super) fn depth(&self) -> usize {", "self.saved.len()")
+    if any(ts[i:i + 2] == ["fn", "default"] for i in range(len(ts))):
+        raise ValueError("unreviewed fold stack initializer")
+
+
 def check_frames(source):
     # The checked kernel has only ordinary direct calls, never scratch or
     # intrinsic arguments, ghosts, locks or switch points. The entry gate in
     # runtime_entry.py verifies that contract evaluation and coverage are off.
+    fold_gate(FOLD.read_text())
+    if compact(source).count("modcase_values;modfold;pubmodcontract_cases;") != 1:
+        raise ValueError("changed fold module declaration")
+    if compact(source).count("Step::Descend") != 2 or compact(source).count(".foldable") != 1:
+        raise ValueError("unreviewed fold transition")
     exact(source, "fn enter(&mut self, fid:", """
         let p=self.p;
         let Some(f)=p.fns.get(fid.index()) else {return internal("no such function")};
@@ -70,10 +116,10 @@ def check_frames(source):
         let conts=match &f.body {
             Some(body)=>vec![Cont::Block{stmts:body,pc:0}], None=>Vec::new(),
         };
-        Frame{fid,f,slots,entry,entry_measure:None,conts,pending,nparams,lock_switched:false}
+        Frame{fid,f,slots,entry,entry_measure:None,conts,pending,nparams,foldable:None,lock_switched:false}
     """)
     exact(source, "fn ghost_values(", """
-        let mut ghost_vals:Vec<Slot>=Vec::with_capacity(ghost_args.len());
+        let mut ghost_vals:Vec<Slot<'p>>=Vec::with_capacity(ghost_args.len());
         for g in ghost_args {} ghost_vals
     """, ["for g in ghost_args {"])
     call = block(source, "fn call(&mut self, fr: &mut Frame<'p>, s: &'p Stmt, dst: Option<LocalId>, callee: &Callee, args: &'p [Arg], ghost_args: &[Spec]) -> X<Step<'p>> {")
@@ -87,10 +133,16 @@ def check_frames(source):
         let Some(target)=p.fns.get(fid.index()) else {return internal("no such callee")};
         if intrinsic_first {}
         let ghost_vals=self.ghost_values(fr,s,ghost_args);
-        let mut params:Vec<Slot>=Vec::with_capacity(target.params.len());
+        let mut params:Vec<Slot<'p>>=Vec::with_capacity(target.params.len());
         let mut pending=Pending{dst,writeback:Vec::new(),scratch:0,lock:None};
         self.bind_args(fr,target,0,args,ghost_vals,&mut params,&mut pending)?;
         if self.check {} if let Some(i)=target.intrinsic {}
+        if *fid == fr.fid && matches!(fr.slots.first(),Some(Slot::Borrowed(_)))
+          && *fr.foldable.get_or_insert_with(|| fold::eligible(*fid,target)) {
+            let (Some(dst), [Slot::Borrowed(node),Slot::Val(Value::Int(fuel,IntTy::U64))]) =
+                (dst,params.as_slice()) else { return internal("invalid fold arguments") };
+            return Ok(Step::Descend{dst,node,fuel:*fuel});
+        }
         let frame=self.enter(*fid,params,Some(pending))?;
         Ok(Step::Call(Box::new(frame)))
     """, ["if intrinsic_first {", "if self.check {", intrinsic])
@@ -109,7 +161,13 @@ def check_frames(source):
                             None=>return internal(format!("{}: local #{} has no executable value",fr.f.name,pl.local.0)),
                         }
                     }
-                    Some(Arg::Shared(pl))=>Slot::Val(Self::read_place(fr,pl)?),
+                    Some(Arg::Shared(pl))=>match fr.slots.get(pl.local.index()){
+                        Some(Slot::Borrowed(root))=>match Self::project(fr,pl,root)? {
+                            PlaceRef::Whole(value @ Value::Struct(..))=>Slot::Borrowed(value),
+                            other=>Slot::Val(other.to_value()),
+                        },
+                        _=>Slot::Val(Self::read_place(fr,pl)?),
+                    },
                     Some(Arg::Mut(pl))=>{
                         if pl.proj.is_empty(){
                             Self::slot_value(fr,pl.local)?;
@@ -172,7 +230,9 @@ def check_frames(source):
     # The main task runs until its root frame returns. A call pushes a new
     # frame, a return pops exactly one and restores its caller before resuming.
     exact(source, "fn run_frames(", """
+        let mut folds=fold::Folds::default();
         loop {
+            let depth=frames.len()+folds.depth();
             let Some(fr)=frames.last_mut() else {return internal("a task without frames")};
             let step=match fr.conts.last_mut(){
                 None=>return internal(format!("{} completed without Return",fr.f.name)),
@@ -193,11 +253,18 @@ def check_frames(source):
                 Step::Enter(b)=>fr.conts.push(Cont::Block{stmts:b,pc:0}),
                 Step::Loop(s)=>fr.conts.push(Cont::Loop{s,phase:LoopPhase::Top,first:true,previous:None}),
                 Step::Call(callee)=>{
-                    if frames.len() as u32>=self.limits.max_call_depth{
+                    if depth>=self.limits.max_call_depth as usize{
                         return Err(Abort::Limit(ResourceLimit::CallDepth(self.limits.max_call_depth)));
                     }
                     frames.push(*callee);
                 }
+                Step::Descend{dst,node,fuel}=>{
+                    if self.explicit_call_depth && depth>=self.limits.max_call_depth as usize{
+                        return Err(Abort::Limit(ResourceLimit::CallDepth(self.limits.max_call_depth)));
+                    }
+                    folds.descend(fr,dst,node,fuel)?;
+                }
+                Step::Return(v) if folds.depth()!=0=>folds.resume(fr,v)?,
                 Step::Return(v)=>{
                     let Some(mut done)=frames.pop() else {return internal("no frame to return from")};
                     done.slots.truncate(done.nparams);
@@ -257,7 +324,10 @@ def translated(source):
         }
     """)
     exact(source, "fn borrow_place<'a>(", """
-        let mut v=Self::slot_value(fr,pl.local)?;let mut proj=pl.proj.iter();
+        Self::project(fr,pl,Self::slot_value(fr,pl.local)?)
+    """)
+    exact(source, "fn project<'a>(", """
+        let mut proj=pl.proj.iter();
         while let Some(pr)=proj.next(){v=match(pr,v){
             (Proj::Field(i),Value::Struct(_,fs))=>match fs.get(*i as usize){
                 Some(x)=>x,None=>return internal("no such field"),
@@ -375,6 +445,17 @@ def translated(source):
     return f"if i {lower} 0 ∨ i {upper} (n : Int) then none else some (.number {tag} {stored})"
 
 
+def take_value(value):
+    exact(value, "pub fn take_value(", """
+        self.value()?;
+        match std::mem::replace(self,Self::Uninit){
+            Self::Val(v)=>Some(v), Self::Shared(v)=>Some(Arc::unwrap_or_clone(v)),
+            Self::Borrowed(v)=>Some(v.clone()),
+            _=>unreachable!("checked executable slot"),
+        }
+    """)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--write", action="store_true")
@@ -392,22 +473,49 @@ def main():
     exact(value, "pub fn int_big(", """
         match v.to_i128(){Some(x)=>Value::Int(x,t),None=>Value::Big(Box::new(v),t),}
     """)
-    exact(value, "pub fn take_value(", """
-        self.value()?;
-        match std::mem::replace(self,Self::Uninit){
-            Self::Val(v)=>Some(v), Self::Shared(v)=>Some(Arc::unwrap_or_clone(v)),
-            _=>unreachable!("checked executable slot"),
-        }
-    """)
+    take_value(value)
+    for original, wrong in [
+        ("Self::Borrowed(v) => Some(v.clone())","Self::Borrowed(_) => Some(Value::Unit)"),
+        ("std::mem::replace(self, Self::Uninit)", "self.clone()"),
+    ]:
+        if value.count(original) != 1:
+            raise ValueError(f"missing take mutant target: {original}")
+        try:
+            take_value(value.replace(original, wrong))
+        except ValueError:
+            continue
+        raise ValueError(f"accepted slot take mutant: {wrong}")
     exact(value, "pub fn shared_loan(", "self.value()?;Some(self.snapshot())")
     from runtime_rvalues import check_slot_transfers
     check_slot_transfers(value, source)
     actual = translated(source)
+    fold = FOLD.read_text()
+    for original, wrong in [
+        ("Ty::Struct(_)", "Ty::Slice(_)"),
+        ("self.saved.len()", "self.saved.len()+1"),
+        ("#[derive(Default)]", ""),
+        ("record.mode == ParamMode::Ref", "record.mode != ParamMode::Ref"),
+    ]:
+        if fold.count(original) != 1:
+            raise ValueError(f"missing fold mutant target: {original}")
+        try:
+            fold_gate(fold.replace(original, wrong))
+        except ValueError:
+            continue
+        raise ValueError(f"accepted fold mutant: {wrong}")
     mutated = translated(source.replace("i < 0 || i >= len as i128", "i < 0 || i > len as i128"))
     if actual == mutated:
         raise ValueError("could not mutate bounds comparison")
     for original, wrong in [
+        ("mod fold;", '#[path="other.rs"] mod fold;'),
         ("*phase = LoopPhase::Body;", "*phase = LoopPhase::Top;"),
+        ("let depth = frames.len() + folds.depth();", "let depth = frames.len() + 1;"),
+        ("if depth >= self.limits.max_call_depth", "if depth > self.limits.max_call_depth"),
+        ("&& *fr.foldable.get_or_insert_with", "|| *fr.foldable.get_or_insert_with"),
+        ("pending, nparams, foldable: None,", "pending, nparams, foldable: Some(true),"),
+        ("if folds.depth() != 0", "if folds.depth() == 0"),
+        ("Self::project(fr, pl, Self::slot_value(fr, pl.local)?)",
+         "Self::project(fr, pl, Self::slot_value(fr, LocalId(0))?)"),
         ("frames.push(*callee);", "frames.insert(0, *callee);"),
         ("done.slots.truncate(done.nparams);", "done.slots.truncate(0);"),
         ("Writeback::Root(pl.local)", "Writeback::Root(LocalId(0))"),
@@ -468,7 +576,7 @@ def writeAt (s : Slots) (p : CoreExec.Place) (v : Value) : Option Slots := do
     elif path.read_text() != text:
         raise SystemExit("Rust frame handling changed; regenerate and prove the frame semantics")
     print(
-        "Matched slots, single-index places and frame scheduling, rejected six frame mutants and lifted the bounds mutant."
+        "Matched slots, single-index places and frame scheduling, rejected 13 frame, two take and four fold mutants and lifted the bounds mutant."
     )
 
 

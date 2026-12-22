@@ -2489,6 +2489,14 @@ fn prescan(body: &[Stmt], nlocals: usize) -> Vec<Vec<InitBy>> {
     out
 }
 
+/// Every hole blocks reads and overlapping drops. Only a hole present on
+/// every incoming edge allows an owner to be replaced without a destructor.
+#[derive(Clone, Debug, PartialEq)]
+struct Hole {
+    place: Place,
+    definite: bool,
+}
+
 /// The flow state at a program point: definite initialisation (ch. 03 §3) with the 0.2
 /// additions of §6.3. This is the validator's own reading of the drop, linear, variant and
 /// range rules; it shares no code with the front end or Ukehi.
@@ -2499,8 +2507,8 @@ struct Init {
     /// [0.2] Some part possibly initialised on some path: the `Return` rule for owning and
     /// linear locals (E0923).
     maybe: Vec<bool>,
-    /// [0.2] Sub-places of definitely initialised locals left uninitialised by a `Drop`.
-    holes: Vec<Place>,
+    /// [0.2] Sub-places that a `Drop` may have left uninitialised.
+    holes: Vec<Hole>,
     /// [0.2] `VariantCheck` facts in force: the place holds the variant (E0920).
     variants: Vec<(Place, u32)>,
     /// [0.2] `Vec` places whose length has not changed since a `BoundsCheck` or `RangeCheck`
@@ -2524,7 +2532,7 @@ impl Init {
 
     /// Definitely initialised with no dropped part.
     fn full(&self, l: LocalId) -> bool {
-        self.whole(l) && !self.holes.iter().any(|h| h.local == l)
+        self.whole(l) && !self.holes.iter().any(|h| h.place.local == l)
     }
 
     /// The fully initialised locals, for specification access.
@@ -2540,7 +2548,7 @@ impl Init {
         if let Some(x) = self.maybe.get_mut(l.index()) {
             *x = init;
         }
-        self.holes.retain(|h| h.local != l);
+        self.holes.retain(|h| h.place.local != l);
         self.variants.retain(|(p, _)| p.local != l && !mentions_index(p, l));
         self.vec_lens.retain(|p| p.local != l && !mentions_index(p, l));
     }
@@ -2558,10 +2566,12 @@ impl Init {
     fn merge(&self, o: &Init) -> Init {
         let whole: Vec<bool> = self.whole.iter().zip(&o.whole).map(|(a, b)| *a && *b).collect();
         let maybe: Vec<bool> = self.maybe.iter().zip(&o.maybe).map(|(a, b)| *a || *b).collect();
-        let mut holes: Vec<Place> = Vec::new();
+        let mut holes: Vec<Hole> = Vec::new();
         for h in self.holes.iter().chain(&o.holes) {
-            if whole.get(h.local.index()).copied().unwrap_or(false) && !holes.contains(h) {
-                holes.push(h.clone());
+            if whole.get(h.place.local.index()).copied().unwrap_or(false) && !holes.iter().any(|x| x.place == h.place) {
+                // Union for possible holes, intersection for definite holes.
+                let definite = h.definite && self.holes.contains(h) && o.holes.contains(h);
+                holes.push(Hole { place: h.place.clone(), definite });
             }
         }
         let variants = self.variants.iter().filter(|f| o.variants.contains(f)).cloned().collect();
@@ -3078,7 +3088,7 @@ impl<'a, 'p> Body<'a, 'p> {
         if !Self::is_init(st, pl.local) {
             let n = self.lname(pl.local);
             self.serr(code, s, format!("root {n} of the place is not definitely initialized"));
-        } else if let Some(h) = st.holes.iter().find(|h| path_rel(h, pl) != PathRel::Disjoint) {
+        } else if let Some(h) = st.holes.iter().map(|h| &h.place).find(|h| path_rel(h, pl) != PathRel::Disjoint) {
             let (a, b) = (self.pname(pl), self.pname(h));
             self.serr(code, s, format!("`{a}` overlaps `{b}`, which was dropped"));
         }
@@ -3097,35 +3107,47 @@ impl<'a, 'p> Body<'a, 'p> {
     }
 
     /// [0.2] Merge holes that cover every field of a struct into one hole, and a hole at the
-    /// root into an uninitialised local.
+    /// root into an uninitialised local. If any component was only possibly
+    /// dropped, the aggregate may still own storage on a different path.
+    /// Even when all fields are gone, a declared linear wrapper still requires a move.
     fn normalise_holes(&self, st: &mut Init, l: LocalId) {
         loop {
-            if st.holes.iter().any(|h| h.local == l && h.proj.is_empty()) {
+            if let Some(root) = st.holes.iter().find(|h| h.place.local == l && h.place.proj.is_empty()) {
+                let may_own = !root.definite;
                 st.set(l, false);
+                if let Some(maybe) = st.maybe.get_mut(l.index()) {
+                    *maybe = may_own;
+                }
                 return;
             }
             let mut merged = None;
-            for h in st.holes.iter().filter(|h| h.local == l) {
+            for h in st.holes.iter().map(|h| &h.place).filter(|h| h.local == l) {
                 let Some((Proj::Field(_), parent)) = h.proj.split_last() else { continue };
                 let parent = Place { local: l, proj: parent.to_vec() };
-                let n = match self.ty_of_place(&parent).as_ref().map(|t| self.v.strip(t)) {
-                    Some(Ty::Struct(id)) => self.v.struct_def(*id).map_or(0, |sd| sd.fields.len()),
-                    _ => 0,
+                let Some(sd) = (match self.ty_of_place(&parent).as_ref().map(|t| self.v.strip(t)) {
+                    Some(Ty::Struct(id)) => self.v.struct_def(*id),
+                    _ => None,
+                }) else {
+                    continue;
                 };
+                let n = sd.fields.len();
+                let mut definite = !sd.linear;
                 let all = n > 0
                     && (0..n as u32).all(|i| {
                         let mut f = parent.clone();
                         f.proj.push(Proj::Field(i));
-                        st.holes.contains(&f)
+                        let Some(child) = st.holes.iter().find(|h| h.place == f) else { return false };
+                        definite &= child.definite;
+                        true
                     });
                 if all {
-                    merged = Some(parent);
+                    merged = Some(Hole { place: parent, definite });
                     break;
                 }
             }
             match merged {
                 Some(parent) => {
-                    st.holes.retain(|h| !is_prefix(&parent, h));
+                    st.holes.retain(|h| !is_prefix(&parent.place, &h.place));
                     st.holes.push(parent);
                 }
                 None => return,
@@ -3468,16 +3490,19 @@ impl<'a, 'p> Body<'a, 'p> {
                     if let (Some(pt), Some(t)) = (&pt, &t) {
                         self.mismatch(s, "the stored value", t, pt);
                     }
-                    if let Some(h) = st.holes.iter().find(|h| h.proj.len() < place.proj.len() && is_prefix(h, place)).cloned() {
-                        let hn = self.pname(&h);
+                    if let Some(h) = st.holes.iter().map(|h| &h.place).find(|h| h.proj.len() < place.proj.len() && is_prefix(h, place)) {
+                        let hn = self.pname(h);
                         self.serr(E_INIT, s, format!("a write into `{hn}`, which was dropped"));
-                    } else if let Some(k) = st.holes.iter().position(|h| h == place) {
-                        // Re-initialisation of a dropped place.
-                        st.holes.remove(k);
+                    } else if let Some(k) = st.holes.iter().position(|h| h.place == *place) {
+                        if !st.holes[k].definite && pt.as_ref().is_some_and(|pt| self.owning(pt)) {
+                            self.serr(E_DROPS, s, "an overwrite of an owning place that was not dropped on every path".into());
+                        } else {
+                            st.holes.remove(k);
+                        }
                     } else if pt.as_ref().is_some_and(|pt| self.owning(pt)) {
                         self.serr(E_DROPS, s, "an overwrite of an initialised place that owns storage or is linear (a `Drop` of the place must precede it)".into());
                     } else {
-                        st.holes.retain(|h| !is_prefix(place, h));
+                        st.holes.retain(|h| !is_prefix(place, &h.place));
                     }
                     st.clobber(place, false);
                 }
@@ -3573,6 +3598,7 @@ impl<'a, 'p> Body<'a, 'p> {
                 }
                 self.loops.push(LoopFrame { in_head: false, breaks: None, conts: None });
                 let mut pre = st.clone();
+                let mut stable = false;
                 self.quiet += 1;
                 for _ in 0..self.fix_cap {
                     let (_, back) = self.loop_round(s, head, cond, body, &pre);
@@ -3581,11 +3607,15 @@ impl<'a, 'p> Body<'a, 'p> {
                         None => pre.clone(),
                     };
                     if next == pre {
+                        stable = true;
                         break;
                     }
                     pre = next;
                 }
                 self.quiet -= 1;
+                if !stable {
+                    self.serr(E_LOOPS, s, "loop initialisation and drop facts did not reach a fixed point".into());
+                }
                 for c in invariants {
                     self.check_spec(&c.prop, &pre, &mut Vec::new(), Some(&Ty::Bool), "loop invariant");
                 }
@@ -3761,8 +3791,8 @@ impl<'a, 'p> Body<'a, 'p> {
         if place.proj.is_empty() {
             Self::set_init(st, place.local, false);
         } else {
-            st.holes.retain(|h| !is_prefix(place, h));
-            st.holes.push(place.clone());
+            st.holes.retain(|h| !is_prefix(place, &h.place));
+            st.holes.push(Hole { place: place.clone(), definite: true });
             st.clobber(place, false);
             self.normalise_holes(st, place.local);
         }
@@ -3821,7 +3851,7 @@ impl<'a, 'p> Body<'a, 'p> {
         if !Self::is_init(pre, pl.local) {
             let n = self.lname(pl.local);
             self.serr(E_INIT, s, format!("argument {k}: lent root {n} is not definitely initialized"));
-        } else if let Some(h) = pre.holes.iter().find(|h| path_rel(h, pl) != PathRel::Disjoint) {
+        } else if let Some(h) = pre.holes.iter().map(|h| &h.place).find(|h| path_rel(h, pl) != PathRel::Disjoint) {
             let hn = self.pname(h);
             self.serr(E_INIT, s, format!("argument {k}: the lent place overlaps `{hn}`, which was dropped"));
         }

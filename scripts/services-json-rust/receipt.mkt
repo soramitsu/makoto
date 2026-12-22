@@ -1,0 +1,81 @@
+// Appended only to a temporary copy of the conformance driver. Match the
+// two object shapes before passing the original payload span to the writer.
+fn receipt_field(data: &[u8], object: Span, key: &[u8], number: bool) -> bool
+    uses io
+{
+    let value = match json_read::required(&data, object, &key) {
+        Ok(s) => s,
+        Err(e) => {
+            print_error(e);
+            return false;
+        }
+    };
+    if number {
+        // serde's u64 field rejects a minus sign, including the spelling -0.
+        if value.start < data.len() && data[value.start] == 45 {
+            print_error(JsonError { kind: json_scan::ERR_RANGE, offset: value.start });
+            return false;
+        }
+        match json_read::u64_value(&data, value) {
+            Ok(_) => { return true; },
+            Err(e) => print_error(e),
+        }
+    } else {
+        match json_read::string_len(&data, value) {
+            Ok(_) => { return true; },
+            Err(e) => print_error(e),
+        }
+    }
+    false
+}
+
+fn op_receipt(data: &[u8], root: Span)
+    uses io, alloc
+{
+    match json_read::check_object(&data, root, b"payload\0signature_b64") {
+        Ok(_) => {},
+        Err(e) => {
+            print_error(e);
+            return;
+        }
+    }
+    if !receipt_field(&data, root, b"signature_b64", false) { return; }
+    let p = match json_read::required(&data, root, b"payload") {
+        Ok(s) => s,
+        Err(e) => {
+            print_error(e);
+            return;
+        }
+    };
+    match json_read::check_object(&data, p, b"schema\0nonce_hex\0verifier_public_key_hex\0verifier_origin\0network_id\0genesis_hash_hex\0policy_chain_genesis_hash_hex\0checkpoint_height\0checkpoint_context_id_hex\0trusted_checkpoint_sha256_hex\0ledger_finalised_height\0ledger_context_id_hex\0ledger_block_hash_hex\0full_checkpoint_sha256_hex\0proof_evidence_sha256_hex\0projection_sha256_hex\0policy_version\0policy_hash_hex\0issued_at_ms\0expires_at_ms") {
+        Ok(_) => {},
+        Err(e) => {
+            print_error(e);
+            return;
+        }
+    }
+    if !receipt_field(&data, p, b"schema", false) { return; }
+    if !receipt_field(&data, p, b"nonce_hex", false) { return; }
+    if !receipt_field(&data, p, b"verifier_public_key_hex", false) { return; }
+    if !receipt_field(&data, p, b"verifier_origin", false) { return; }
+    if !receipt_field(&data, p, b"network_id", false) { return; }
+    if !receipt_field(&data, p, b"genesis_hash_hex", false) { return; }
+    if !receipt_field(&data, p, b"policy_chain_genesis_hash_hex", false) { return; }
+    if !receipt_field(&data, p, b"checkpoint_height", true) { return; }
+    if !receipt_field(&data, p, b"checkpoint_context_id_hex", false) { return; }
+    if !receipt_field(&data, p, b"trusted_checkpoint_sha256_hex", false) { return; }
+    if !receipt_field(&data, p, b"ledger_finalised_height", true) { return; }
+    if !receipt_field(&data, p, b"ledger_context_id_hex", false) { return; }
+    if !receipt_field(&data, p, b"ledger_block_hash_hex", false) { return; }
+    if !receipt_field(&data, p, b"full_checkpoint_sha256_hex", false) { return; }
+    if !receipt_field(&data, p, b"proof_evidence_sha256_hex", false) { return; }
+    if !receipt_field(&data, p, b"projection_sha256_hex", false) { return; }
+    if !receipt_field(&data, p, b"policy_version", true) { return; }
+    if !receipt_field(&data, p, b"policy_hash_hex", false) { return; }
+    if !receipt_field(&data, p, b"issued_at_ms", true) { return; }
+    if !receipt_field(&data, p, b"expires_at_ms", true) { return; }
+    if p.start < p.end && p.end <= data.len() {
+        print_str("write ");
+        op_canonical(&data[p.start..p.end], json_canon::PROFILE_RECEIPT);
+    }
+}

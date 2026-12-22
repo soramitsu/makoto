@@ -11,6 +11,1285 @@ after native replay. For this profile, Lean checks the entire regenerated packag
 when the embedded checker cannot admit its definitions. The machine-code audits
 in `formal/native` have their own Lean dependencies.
 
+## Assurance status on 2026-12-22
+
+The [charter](../kotowari/00-charter.md) still places both profiles at
+**S0**. In particular, a successful source replay cannot set
+`verified_codegen = true`. That requires S3.
+
+| Area | Evidence in this checkout | First remaining obligations |
+| --- | --- | --- |
+| Machine code | [Execution paths and permissible choices](#arm64-execution-paths-and-permissible-choices-on-2026-12-22), [register and memory comparison](#arm64-register-and-memory-comparison-on-2026-12-22), [concrete execution](#arm64-concrete-execution-on-2026-12-22), [joint runtime qualification](#arm64-joint-runtime-qualification-on-2026-12-22), [execution programs and runtime checks](#arm64-execution-programs-and-runtime-checks-on-2026-12-21), [inner paths and execution effects](#arm64-inner-paths-and-effects-on-2026-12-21), [execution call arguments](#arm64-execution-call-arguments-on-2026-12-21), [barrier and register proofs](#arm64-barrier-and-register-proofs-on-2026-12-21), [dispatch and counterexamples](#arm64-dispatch-and-counterexamples-on-2026-12-21), [regenerated Sail model](#arm64-sail-regeneration-on-2026-12-21), [instruction bodies and general prefixes](#arm64-instruction-bodies-on-2026-12-20) and [full fixed-input execution](#arm64-retail-trajectory-on-2026-12-20) | Prove raw extraction, all reachable executions, primitive contracts and runtime preconditions. Close exception entry, rollback and completeness of the uninstrumented observations. Extend the argument to the loader, external calls, exceptions and other inputs. |
+| Memory and host boundaries | [Entry lifetimes and GMP](../formal/native/reconciliation/heap-prefix.md), [vector storage](../formal/lean/audit/S1/README.md#vector-reservation-and-storage) and [host contracts](../formal/lean/audit/S1/Host.lean) | Establish pointer provenance and storage transitions for all instructions, allocations and failure paths. Prove that the actual runtime, including synchronization and cancellation, implements its contracts. |
+| S1 | [Control, ownership and interleavings](#s1-control-ownership-and-interleavings-on-2026-12-22), [unified package replay](#s1-unified-package-replay-on-2026-12-22), [mixed counter execution](#s1-mixed-counter-execution-on-2026-12-22), [aggregate checker](#s1-aggregate-checks-on-2026-12-22), [combined checker](#s1-combined-package-check-on-2026-12-22), [whole-word loans and boxes](#s1-whole-word-loans-and-boxes-on-2026-12-21), [general scalar Core](#s1-general-scalar-core-on-2026-12-21), [complete counter inventories](#s1-complete-counter-inventories-on-2026-12-21), [release and loop checks](#s1-release-and-loop-checks-on-2026-12-21), [typed execution with nested loans](#s1-control-and-loans-on-2026-12-21), [published receipts and loan calls](#s1-release-bytes-and-borrowed-calls-on-2026-12-21), [mixed-width procedures and nested loans](#s1-scalar-procedures-and-nested-loans-on-2026-12-20), [ownership](#field-ownership-and-release-checks-on-2026-12-20) and [program theorems](../formal/lean/audit/S1/README.md) | Connect the general control theorem to complete data, loan, destruction, intrinsic and interleaving semantics. Prove correspondence with the actual Rust checker and interpreter. |
+| S2 through S4 | [Trusted source components](native-proof-soundness.md) and [native inventory](arm64-qualification-inventory.md) | Validate source lowering, prove backend and runtime refinement, then verify the self-hosted compiler and verifier. Whole-package functional refinement of Norito remains open. |
+| Services and performance | [Releases, applications and Rust comparisons](#services-frameworks-and-linux-on-2026-12-20) | Resolve the strict writer differences, finish both Linux profiles and compare deployed applications. Exercise ordinary compiler optimizations without relying on the opt-in ARM64 specialization. Run the [performance gates](../kotowari/09-services.md#6-performance-gate) on a physical x86-64 host. |
+| Security and release | [Local checks and workflow](../examples/0.2/DEFINITION-OF-DONE.md) | Verify timing and leakage properties under a stated threat model, obtain independent checker, certificate and specification review, and qualify sustained production workloads. A comparative security claim also needs the equivalent Rust threat model. |
+
+### ARM64 execution paths and permissible choices on 2026-12-22
+
+The deterministic candidate cannot reproduce every result allowed by
+unrestricted Sail. The [choice proof and reset experiment](../formal/native/reconciliation/semantics_choices.md)
+show why. Word `0xc87f0441` encodes `LDXP X1,X1,[X2]`. The provisional
+`UNDEF` reply leads to PC `0x200`. The permitted `NOP` reply leads to
+PC `4`. Both policies satisfy all 277 checked assertions. The Lean proof
+shows different normalized early exits for all 4,096 overlapping register,
+width and acquire combinations. The two native builds demonstrate the
+resulting PC difference on four words and agree on a fifth control.
+The native runs do not execute a second Sail interpreter.
+
+Two goals remain meaningful. Prove correspondence under a shared
+resolution of unspecified choices, and prove that every generated
+behavior is permitted by unrestricted Sail. The earlier finite results
+and the following proofs do not yet establish either goal for all inputs.
+
+| Check | Measured result | First remaining proof |
+| --- | --- | --- |
+| [Ordered decode and wrapper execution](../formal/native/reconciliation/semantics_decode.md) | All 19 groups and 3,939 ordered clauses connect to 30 terminal bodies or 3,909 inner decoders. All 24 IT-sensitive fetch conditions derived. Includes 11,235 call sites and 2,573 targets | Prove the input adapters and the actual body effects for every target |
+| [Compiled control flow](../formal/native/reconciliation/semantics_ir.md) | The printed LLVM module recompiles to the identical policy object. The Lean checker accepts 16,240 bodies, 755,759 blocks and 955,530 edges. No direct use before reset in 495,834 operands of 240,815 managed cells | Justify the IR projection, SSA reads, aliases and every indirect access against operational semantics |
+| [Return paths](../formal/native/reconciliation/semantics_link.md) | The kernel checks 872 indexed roots and 65 transitive helpers. All 398 unchecked call sites get a clear return flag from an actual returning path in the projected model | Derive path existence from real C execution. Establish divergence and external behavior |
+| [Exception writes](../formal/native/reconciliation/semantics_pending.py) | 59,946 possible starts, six explicit catches outside the decoder closures. All 17 writes to hidden results traced through all 24 callers of the six affected functions | Prove actual ownership of the pointees released by destructors and the full allocation history |
+| [Flag, tag and cleanup](../formal/native/reconciliation/SemanticsABI.lean) | 8 tag stores and 128 payload transfers. The combined wrapper proof derives clear entry and preservation from the byte write bounds, disjoint layout and initial readback | Prove the concrete register, memory, string and exception regions satisfy those premises, including rollback and allocation failures |
+| [Runtime operations](../formal/native/reconciliation/semantics_bits.py) | 7,787 sites across six primitives. 120 functions checked for result-pointer forwarding. 37,632 long-bitvector calls matched on each build | Establish every incoming caller pointer, width, GMP operation and canonical operand representation |
+
+[The reached-call proof](../formal/native/reconciliation/SemanticsReached.lean)
+restricts the body obligations to ordered selections with an actual
+execution call, its argument vector and the corresponding exit. The
+one-way theorem constructs a single resolution for all wrapper
+depths, step counts and initial worlds, conditional on the allowed
+body relation. The fixed-policy theorem specializes it to one result
+per input. The proof checks the tag before masking private memory and
+follows only the cleanup selected by the return flag. All 293 modules
+passed a fresh kernel replay. Seven false ABI claims and five changes
+to the new proof failed. Establish the body relation from Sail and
+the C implementation, including how the environment supplies other
+unspecified choices, primitive failures and input adapters.
+
+The pinned `update_fbits` fails to clear an existing one. The
+[single-bit proof](../formal/native/reconciliation/SemanticsFixed.lean)
+shows the position-zero, initially-zero form used at all 4,293 call sites.
+The proposed repair in `bits/update.patch` passed all 512 linked cases.
+The original failed 128. The patch remains separate from the measured
+policy build. The [fresh commands](../formal/native/reconciliation/semantics_ir.md#reproduce)
+check both versions.
+
+The portable command below checks the combined archive, including the
+previous execution packet and the Core results below. It reconstructs
+the IR analysis, compares all 293 cold Lean replay records with the
+component proofs and authenticates the recorded native outputs.
+It runs no archived program or compiler.
+
+```sh
+e=target/services-02
+p="$e/qualification-semantics-20261222"
+python3.12 -OBS formal/native/reconciliation/semantics_packet.py "$p" --jobs 3
+```
+
+### S1 control, ownership and interleavings on 2026-12-22
+
+The [interpreter repair](../crates/makoto-interp/src/exec.rs) fixes a
+validator-approved return after dropping both boxed fields of a struct.
+The old interpreter borrowed each projected field, then incorrectly
+reported a missing drop on the root. Dropping a pure field path now
+replaces that component with a storage-free hole. Whole-root drops,
+other projections and the independent return check are unchanged.
+Tests include nested fields, replacement, live siblings, entry snapshots,
+mutable parameters and deliberately false postconditions.
+
+| Check | Measured result | First remaining proof |
+| --- | --- | --- |
+| [Control and progress](../formal/lean/audit/S1/RAW-SEMANTICS.md) | Arbitrary decoded control with all 17 statement forms. 1,046 driver positions in 48 Rust executions, including 36 exceptional or limited runs. All 192 altered observations rejected | Derive the primitive answers from the language semantics for every operation, including all faults |
+| [Executable aggregate data](../formal/lean/audit/S1/RAW-DATA.md) | 27 returns and 17 faults at matching sites over 4,984 Rust ticks. 68 invalid cases rejected or faulted. All eight stale ownership diagnostics removed. Conservation proved for supported state transitions without an inventory comparison at every step | Extend the supported data language, calls, projected loans, generic intrinsics, indexed destruction and return contracts |
+| [Local verification conditions](../formal/lean/audit/S1/DATA-INVARIANTS.md) | A necessary and sufficient invariant rule for safety of arbitrary decoded control under a response relation. Covers every live cut, including the cut before rejection. A two-box program satisfies the concrete rule for all distinct identities and Boolean contents. 25 modules, 105 theorem declarations and three rejected changes | Prove the actual Ukehi obligations imply the local rule and establish every Rust primitive response, including task and host effects |
+| [Cooperative tasks](../formal/lean/audit/S1/COOPERATIVE-TASKS.md) | The two control representations agree for arbitrary finite scheduler prefixes under the shared primitive interface. 9,363 observations matched before and after the repair | Derive dynamic values, shared ownership transfer, host synchronization and liveness from the implementation |
+| [Regression checks](../formal/native/reconciliation/semantics_packet.py) | 111 interpreter tests passed, one benchmark ignored. All 40 native proof tests passed. Seven fixtures replayed 317/317 goals. Signed revisions replayed 2,747 and 2,804 goals with empty ledgers. All 2,804 pinned Norito rows matched by ID | Derive validator and source proof soundness from the actual Rust algorithms for arbitrary programs |
+
+The linked guides include the fresh runs. Reproduce the portable Core
+checks and the production regressions from the repository root with the
+same `p` as above. Use one frozen source copy and a dedicated Cargo target
+for the release sequences. The signed tests require the historical objects
+in the three linked repositories.
+
+```sh
+x=formal/lean/audit/S1
+python3.12 -OBS "$x/raw_semantics.py" --archive "$p/core"
+python3.12 -OBS "$x/raw_data.py" --archive "$p/core-data"
+python3.12 -OBS "$x/data_prefix.py" --archive "$p/prefix"
+python3.12 -OBS "$x/cooperative_tasks.py" --archive "$p/tasks"
+python3.12 -OBS "$x/cooperative_repair.py" . . "$p/tasks"
+cargo test --locked --offline -p makoto-interp
+cargo test --release --locked --offline -p kamotsu --test native_proofs -- --include-ignored --skip signed_norito
+cargo test --release --locked --offline -p kamotsu --test native_proofs signed_norito -- --ignored
+```
+
+### Loop initialization and interpreter audit on 2026-12-22
+
+The previous loop and frame readers failed on both the original and
+repaired interpreters. The packet preserves those diagnostics. The
+[loop audit](../formal/lean/audit/NativeProof/LOOP-INITIALIZATION.md)
+now follows Ukehi's `pre_head` mask, the projected read helper and
+borrowed slots. It reviews 64 Rust items and two complete modules.
+All 41 flag changes failed the associated Lean proof. All 15 other
+source changes were rejected. All 228 Ukehi tests passed. The
+production compiler accepted and independently verified the control
+and refused all seven false post-loop assertions.
+
+[LoopInitialization](../formal/lean/audit/NativeProof/LoopInitialization.lean)
+proves the one-step mask operations and supplies the initialization
+premise of the loop cut for every reached state under a one-round
+coverage hypothesis. Rust, Lean and the truth table matched on 162
+rows. Derive coverage from the full Rust traversal and establish the
+connection between the local-slot relation and the concrete interpreter.
+
+The [frame audit](../formal/lean/audit/S1/FRAME-REPLAY.md) checks
+borrowed slots, snapshots, the entry limits and the guard excluding
+compact recursive folds from the embedded kernel. The five extractors
+matched. All 43 Lean modules passed `leanchecker`. The refinement
+extractor refused 25 source edits. Five changes to outcome conversion
+each failed the downstream proof. Prove `RuntimeRefinement.Refines`
+for the actual Rust calls and extend the argument to recursive structs.
+
+```sh
+python3.12 -OBS formal/lean/audit/S1/frame_replay.py --archive "$p/frames"
+```
+
+### ARM64 register and memory comparison on 2026-12-22
+
+[Run the extended check](../formal/native/reconciliation/closure_state.md)
+on the repaired policy candidate. All **2,090 earlier projection-only
+targets** now have concrete comparisons. Together with the other 483,
+this covers 2,573 direct execution functions. The full-bank run repeats
+the direct inputs with a nonzero memory image. The [inventory](../formal/native/reconciliation/closure_packet.py)
+retains the first comparison and adds register, step and memory counts
+for each symbol.
+
+From the patched checkout run the combined portable comparison with
+the new packet. This includes the previous concrete comparison,
+the new register, RAM, decoded atomic and conversion checks, and
+the S1 results below. It validates recorded evidence and runs no
+compiler. The linked guides give the fresh commands.
+
+```sh
+q=target/services-02
+p="$q/qualification-closure-20261222"
+python3.12 -OBS formal/native/reconciliation/closure_packet.py "$p" --jobs 3
+```
+
+| Check | Result | First remaining boundary |
+| --- | --- | --- |
+| [All generated register declarations](../formal/native/reconciliation/closure_execution.py) | 5,146 individual calls and 341 two-call programs. All 8,106,748 register comparisons matched, including 180 modeled exceptions | 47 functions only exited exceptionally. Prove all states and histories and correctness of the register observation |
+| [Memory and tags](../formal/native/reconciliation/ClosureEffects.lean) | 27,818 matching byte accesses, 5,100 nonzero reads and 3,552 reads of another call's changed byte. All 341 pairs observed stores. 41 declarations checked | Establish allocator success or failure behavior, pointer validity and separation of the actual payloads |
+| [Atomic operations](../formal/native/reconciliation/closure_atomic_proof.md) | Projected arithmetic, exact conditional write and sparse RAM result for all 11 named normal alternatives. 49 audited declarations including shared memory proofs | Establish helper and endian contracts, translation, exceptional paths, monitors and atomicity |
+| [Atomic decoding](../formal/native/reconciliation/closure_atomic.py) | 264 words via the top-level A64 decoder, two states, 26 slots, 528 normal returns and 4,352 ordered byte accesses | Prove the remaining decoder paths and exception and concurrent memory behavior |
+| [FPToFixed](../formal/native/reconciliation/closure_vector.md) | Projected arithmetic for 40 sites and 80 forms. Both builds passed 1,174 programs each, including 790 trapping positions | Prove common exception delivery, initial reads, primitive contracts, eight reverse conversion sites and remaining instruction families |
+
+The six changed direct atomic paths use a selector that the tested
+encodings do not supply. The separate decoder check runs the actual
+encodings. More generally, a direct call does not prove reachability
+through any of the 11,235 decoder call sites. Raw Sail and C semantics,
+underlying operator implementations, alternate constraints and complete
+runtime and loader correspondence remain open.
+
+### S1 unified package replay on 2026-12-22
+
+[The unified checker](../formal/lean/audit/S1/UNIFIED.md) now accepts
+**37 of 37** distinct archived Core packages. [Its proof](../formal/lean/audit/S1/Unified.lean)
+uses disjoint routes chosen before reading evidence. Every prior
+acceptance is preserved. The common inputs are a bound, kernel model,
+prelude and published package. The checker derives its goals and
+matrices internally. The portable command above includes this check.
+
+| Route | Packages | Ordinary declarations | Receipt occurrences |
+| --- | ---: | ---: | ---: |
+| Scalar | 12 | 30 | 81 |
+| Ownership | 17 | 49 | 99 |
+| Fixed aggregates | 5 | 14 | 13 |
+| Mixed counters | 3 | 21 | 80 |
+| Total | 37 | 114 | 273 |
+
+The [mixed generator](../formal/lean/audit/S1/COUNTER-GOALS.md) regenerates
+the 80 statements, syntax trees, classes, selectors and identities.
+Lean also proved every original proposition directly. The [matrix
+checker](../formal/lean/audit/S1/COUNTER-MATRICES.md) reconstructs
+102 branches, 1,714 signed rows and 23,861 coefficients. No production
+observation enters the mixed acceptance judgment. The observations
+are used for the cross-check. Both evidence file orders passed and
+148 altered packages were rejected. There are 245 distinct payloads.
+
+The theorem covers accepted projections. Proving all raw syntax
+correspondence, modeling arbitrary ownership and control flow including
+destruction and task interleavings, and proving refinement of the
+actual Rust checker, generator and interpreter remain necessary for
+general S1. Earlier sections below record the narrower checks they
+supersede.
+
+### ARM64 concrete execution on 2026-12-22
+
+[Run the C and Sail comparison](../formal/native/reconciliation/concrete.md)
+on the repaired policy model. The [inventory builder](../formal/native/reconciliation/concrete_archive.py)
+preserves every target and site count from the preceding inventory. The
+2,090 targets previously marked `projection only` account for 8,802
+sites and 60,643 C argument positions. All now have two measured direct
+executions each. A second suite checks the 483 targets that already
+had family evidence. This covers **2,573 execution targets**. Direct
+calls leave decoder reachability as a separate obligation.
+
+With the packet source patch applied, run the portable checks from the
+repository root. This checks the saved evidence. The linked guides
+include fresh interpreter, binary and kernel checks.
+
+```sh
+q=target/services-02
+packet="$q/qualification-concrete-20261222"
+python3.12 -OBS formal/native/reconciliation/concrete_archive.py \
+  "$packet" --jobs 3
+```
+
+| Check | Result | Scope |
+| --- | --- | --- |
+| [Sail argument typing](../formal/native/reconciliation/concrete_arguments.py) | All 2,573 direct calls typechecked. Six negative files rejected | The two states use the same argument lists |
+| [Independent Sail execution](../formal/native/reconciliation/concrete_bank.ml) | 5,146 cases and 168,006,559 interpreter steps. 4,966 normal and 180 exceptional endpoints matched | Ten initial modes, selected architectural state, exception kinds and byte RAM. The 47 exception-only targets are listed separately |
+| [Intermediate calls](../formal/native/reconciliation/concrete_sail.ml) | 70,336 calls to 320 of 432 helpers across the original 2,090 targets. 2,097 altered traces rejected | This separate run checks each request before consuming the C reply |
+| [RAM](../formal/native/reconciliation/concrete_ram.md) | 3,878 ordered byte reads and 4,788 writes in 513 cases. 28 declarations checked | Fresh RAM, all measured reads zero. Byte loop theorems allow arbitrary starting memory |
+| [Integer projections](../formal/native/reconciliation/concrete_scalar.md) | 127 targets, 24,384 post-states and 312 bank routes. 17 declarations checked | Projected instruction semantics and direct C trials |
+| [Vector and floating point](../formal/native/reconciliation/concrete-vector.md) | 174 targets, 7,825 programs and 2,538,715 observations per model. The packed proof covers 48 decoder sites and 110,592 selector and register combinations | 565 sites reached, three shadowed from initial SEE zero. Per-lane primitive agreement required |
+
+[Trace transfer](../formal/native/reconciliation/ConcreteInteraction.lean)
+and [context equivalence](../formal/native/reconciliation/ConcreteContexts.lean)
+cover related stateful hosts, partial replies and divergence. The replay
+checked 18 declarations and eight false controls. To establish full
+Sail-to-C equivalence, connect the raw programs to these semantics,
+prove the helper and storage contracts and establish agreement for every
+reachable history. The trials do not cover every state, memory pattern,
+exception path or decoder input. The observation machinery and runtime
+still need a general proof.
+
+### S1 aggregate checks on 2026-12-22
+
+[The extended checker](../formal/lean/audit/S1/AGGREGATE.md) now handles
+**34 of 37** archived packages in one formal checker. It checks 93
+user declarations, 193 of 273 receipt occurrences and 165 distinct
+payloads in accepted packages. The added cases cover fixed byte arrays,
+nested record paths, repeated stores, multiple roots and earlier-ranked
+whole-root calls. All five definition blocks, 13 statements and 13
+matrices matched the production observations. The Lean replay checked
+12 modules over 430 dependencies and audited 141 declarations. The
+controls include 35 package and 78 row mutations.
+
+The portable reproduction command above includes this audit. The
+[aggregate guide](../formal/lean/audit/S1/AGGREGATE.md#reproduction)
+gives the separate Lean and archive commands. Acceptance proves the
+projected execution results for all admissible inputs, including finite
+cuts and allowed writeback orders. The three excluded packages have
+21 user declarations and 80 receipts. They combine scalar counters and
+nested slice loans.
+
+### S1 mixed counter execution on 2026-12-22
+
+The [mixed counter audit](../formal/lean/audit/S1/COUNTER-EXECUTION.md)
+uses the [counter reader](../formal/lean/audit/S1/CounterRead.lean) and
+[execution theorem](../formal/lean/audit/S1/CounterAll.lean) to cover the
+three remaining packages through a separate Core judgment. They
+account for all seven user declarations per package, including the
+helper, scalar countdown, mutable dispatcher and nested slice calls.
+The proof handles all admitted array contents, valid counters and
+a fresh choice of writeback order at each dispatch. It connects
+the two machines at the call and covers both directions of the
+[single-pass loop transformation](../formal/lean/audit/S1/CounterWindow.lean).
+
+The [packet theorem](../formal/lean/audit/S1/CounterPacket.lean)
+binds the execution and evidence claims to the same canonical Core.
+Execution takes no receipt premise. All three definition blocks are
+regenerated. The [arithmetic check](../formal/lean/audit/S1/CounterEvidence.lean)
+uses production observations for statement strings, classes, selectors
+and signed matrices. The check replayed 80 receipts across 102
+branches, including six prepared field-slice receipts. The audit
+checked nine modules over 275 dependencies, audited 330 declarations
+and rejected 59 Core mutations, 27 package and reader edits and 240
+row mutations.
+
+Across both routes, all **37 archived packages** now have execution
+proofs for their projections and all **273 receipt occurrences**
+replayed. The combined checker regenerates the obligations of 34
+packages. Regenerating the other three sets of obligations directly
+from Core, proving correspondence with production generation, checking
+and execution, and covering arbitrary Core constructs remain open.
+This remains S0.
+
+The [counter driver](../formal/lean/audit/S1/counter.py) runs in the
+portable command above. To reproduce it separately, use the paths
+in the [aggregate guide](../formal/lean/audit/S1/AGGREGATE.md#reproduction)
+and its `set --` command, then run
+
+```sh
+packet="$e/qualification-concrete-20261222"
+python3.12 -OBS formal/lean/audit/S1/counter.py "$@" \
+  --aggregates "$packet/core" \
+  --recognized "$e/qualification-retry-20261221/recognized-release" \
+  --archive "$packet/core-counters"
+```
+
+For a fresh Lean and `leanchecker` run, replace `--archive DIR` with
+`--jobs 2 --work FRESH_DIR`.
+
+### ARM64 joint runtime qualification on 2026-12-22
+
+Both Armv9.4-A candidates integrate the arithmetic right shift repair and
+positive MOPS choices. The second adds a separate constraint policy.
+[Build and replay instructions](../formal/native/reconciliation/integrated.md)
+include commands for both complete objects, the retail workload, Lean
+and the individual suites. The parent evidence still describes the old
+model, including its failures. Neither candidate changes an installed
+runtime or a release.
+
+With the source patch applied, reproduce the portable checks from the
+repository root. The last argument is optional and points to the
+separately unpacked recordings.
+
+```sh
+q=target/services-02
+packet="$q/qualification-integrated-20261222"
+python3.12 -OBS formal/native/reconciliation/integrated_archive.py \
+  "$packet" --jobs 2 --records "$packet-recordings"
+```
+
+The portable check reconstructs tables, Lean sources, evidence and
+expected reports. With recordings it hashes all 105 streams in each run.
+Fresh execution, compilation and kernel checking use the linked guides.
+
+| Check | Measured result | Boundary |
+| --- | --- | --- |
+| [Uninterrupted retail execution](../formal/native/reconciliation/integrated_retail.py) | Each object matched 20,069,979 instructions and 1,303,714,456 packet bytes in 33 segments, ending at `0x340000000` | Single retail image with instrumented callbacks |
+| [Independent instruction replay](../formal/native/reconciliation/integrated_runner.py) | Both recordings checked from boot through all 96 published bytes, 18,993,364 bank changes and 20 rejected mutations per recording | Native Lean execution of the fixed image |
+| [Shift and memory proofs](../formal/native/reconciliation/integrated_proof.md) | 8,448 ASR selectors, ten MOPS arms, first faults, final registers, overlapping and wrapping copies. 164 audited declarations including reused results | Selected choices, bounds, GMP, storage and memory contracts |
+| [Reset memory trials](../formal/native/reconciliation/integrated-memory.md) | 1,536 programs and 13,664 instructions per object, plus 2,112 negative programs on the policy object | Physical four-bit allocation tags are unspecified |
+| [Constraint assertions](../formal/native/reconciliation/integrated_constraints.py) | 277 guarded calls compared with Sail. The old default fails 194 membership tests. Nine revised keys pass all 277. The policy object raises the expected exception on 28 formerly blocked A32 User returns | Fixed choices among allowed replies, 11 unguarded calls checked for unchanged fallback |
+| [Scalar FP decoding](../formal/native/reconciliation/IntegratedFloat.lean) | 14 decoders, 56 static calls, 40 reached sites, 1,056,768 argument and fault checks | Separate entry probe, recorded rounding and feature choices |
+| [Scalar FP execution](../formal/native/reconciliation/integrated-float-trials.md) | 6,381 programs and 2,789,767 instructions per object. All 65,536 binary16 patterns at 20 integer conversion forms matched | Exact integer reference and reset trials, other widths sampled |
+
+The [comparison](../formal/native/reconciliation/integrated_correspondence.py)
+regenerates the 933 graphs for 2,573 targets, 64 count bodies and 2,509
+value comparisons from the shared definitions. All 3,909 decoder
+definitions and all execution bodies match across the two builds and
+the repaired dispatch translation. The [policy replay](../formal/native/reconciliation/integrated_lookup.py)
+rebuilds 92 modules and audits 679 declarations. It updates both decoder
+and operand reply tables. [The step proof](../formal/native/reconciliation/IntegratedMachine.lean)
+covers every finite prefix, completion and the unique result of the
+normalized value programs under the primitive contracts.
+[Dispatch](../formal/native/reconciliation/IntegratedDispatch.lean)
+retains the actual call site and arguments. [The local simulation
+theorem](../formal/native/reconciliation/IntegratedBridge.lean)
+reduces the remaining call correspondence premise to an execution path,
+initialization, related transitions and a return observation.
+
+The [inventory](../formal/native/reconciliation/integrated_archive.py)
+in `targets.csv` now has 483 targets with additional family evidence.
+The remaining 2,090 have 8,802 sites and 60,643 C argument positions
+with general projection evidence only. Scalar half-precision conversion
+in `execute_aarch64_instrs_vector_arithmetic_unary_fp16_conv_float_bulk_sisd`
+is the largest remaining family by site count, at 32. The raw reader
+semantics, concrete transition simulation, primitive calls, allocation
+and GMP lifetimes, exception entry, rollback and observation completeness
+remain open. The [ARM64 inventory](arm64-qualification-inventory.md)
+still governs whole-machine claims, including the loader and other inputs.
+
+### S1 combined package check on 2026-12-22
+
+[The all-declarations theorem](../formal/lean/audit/S1/CombinedCore.lean)
+covers the unit entry and every ordinary function in the accepted scalar
+and mixed ownership fragments, including unused functions. It starts at
+the formal Core and receipt check. It proves termination and the declared
+postconditions for admissible inputs, with completion of finite cuts.
+The mixed path follows whole U32 loans, reborrows and box payloads through
+calls, ranked loops and branches, checks move sites and proves that local
+owner slots are empty on return. The dispatch choice uses the Core alone
+and does not retry a failed check in another fragment.
+
+The [Core reproduction guide](../formal/lean/audit/S1/COMBINED.md) gives
+the fresh build, verifier and census commands. The portable command above
+checks both archived reports. The audit rebuilt 27 modules over 340
+dependencies and checked 301 declarations. All 26 main packages and
+152 receipts replayed in both file orders. The wider archive has **29
+of 37 packages**, with 180 of 273 receipt occurrences in accepted
+packages. Three new releases reproduced with their locks. The production
+controls rejected 17 false goals, six ownership changes and three
+damaged witnesses.
+
+All eight excluded packages reach decoding but fail goal generation in
+this checker. They require fixed arrays, record paths or slices. The
+arithmetic kernel model, production generation and execution correspondence,
+general aggregate loans, partial moves, physical destruction, concurrency
+and remaining intrinsics are open. This result does not establish S1 for
+arbitrary Core programs.
+
+### ARM64 execution programs and runtime checks on 2026-12-21
+
+The [execution program guide](../formal/native/reconciliation/execution-programs.md)
+gives the fresh proof commands and the exact scope of each comparison.
+The [inventory](../formal/native/reconciliation/effect_inventory.py)
+checks the target, decoder and site identities against the 11,235
+ordered calls. These results use the repaired Armv9.4-A output. The
+older optimized translation still fails the reachable MOVS case.
+
+* The projected action graphs cover all 2,573 targets. They contain
+  22,799 visible actions and 8,268 decisions. The graph proof requires
+  shared choices and compatible responses, including clear returns
+  from unchecked helpers.
+* The 2,509 targets outside the earlier count proof now have paired
+  programs with values. The 11,059 sites use 73,481 C argument positions.
+  The comparison covers 1,500 distinct programs, 3,133 loops and 25,061
+  guarded result uses. The table includes every SVE and SME execution
+  in this population. [EffectExecution.reached](../formal/native/reconciliation/EffectExecution.lean)
+  connects the table to the argument and return proofs. The combined
+  build checked 87 modules and 654 declarations. The [lookup proof](../formal/native/reconciliation/EffectLookup.lean)
+  selects the appropriate theorem at all 3,909 decoder indices.
+  It restricts the ABI premise to actual arguments and input state.
+  Its cold build checked 89 modules and 660 declarations.
+* The [parameter check](../formal/native/reconciliation/effect_bindings.py)
+  finds 46,669 formal references. Each of 33,300 same-type swaps
+  changes the structural occurrence order. The [extension proof](../formal/native/reconciliation/effect-extension.md)
+  derives the size premise for all 20 extension calls from the
+  reached decoder path. The [selector proof](../formal/native/reconciliation/effect-selectors.md)
+  does the same for the 25 computed DUPQ and XAR calls. All 120
+  single-loop calls now have the required operand proof.
+* [Word checks](../formal/native/reconciliation/effect_runtime.py)
+  cover 353 arithmetic and complement masks. The [width reader](../formal/native/reconciliation/effect_widths.py)
+  checks 4,582 explicit fixed-bit conversions in 1,610 targets. It uses
+  local producer and primitive type contracts. Dynamic representations,
+  reaching writes and runtime semantics still need proofs.
+* [Signed conversions](../formal/native/reconciliation/effect-ranges.md)
+  account for 16,850 narrowing expressions in 2,146 targets. The
+  reader checks 16,854 visits against 502 interval trees. The [caller
+  proof](../formal/native/reconciliation/effect-arguments.md) derives
+  721 bounds at 662 sites, including 32 with the zero choice for
+  unknown integers. Under the producer and representation contracts
+  every related value round-trips through a signed 64-bit word.
+  The LP64 runtime passed 606 round trips and nine outside-range
+  controls, including every interval endpoint.
+* [Vector](../formal/native/reconciliation/effect-vector.md),
+  [predicate](../formal/native/reconciliation/effect-predicate.md),
+  [remaining single-loop](../formal/native/reconciliation/effect-remaining.md),
+  [PNEXT](../formal/native/reconciliation/effect-search.md),
+  [A32](../formal/native/reconciliation/effect-a32.md) and
+  [instrumented MOPS](../formal/native/reconciliation/effect-mops.md)
+  results add 418 disjoint targets at 2,201 calls and 12,390 positions.
+  The four SVE groups passed 44,900 enabled and 346 disabled native comparisons. Including the
+  earlier count group gives 482 targets with additional family evidence.
+  The other 2,091 targets at 8,858 sites have only the general projection.
+  The largest of those by site count is the A64 integer floating-point
+  conversion target with 56 sites.
+* The original arithmetic shift runtime produced SIGFPE on a negative
+  word shifted by more than 32. The separately clamped runtime passed
+  77,680 normal trials and 448 branch trials. The 28 User-mode
+  exception-return assertions remain a distinct blocked outcome.
+* The pinned copy and set stubs choose zero. At 450 instrumented
+  inputs this led to 252 invalid slices and 168 zero-width store
+  requests. The other stages were empty. A separate candidate
+  completed all 450 trials under the memory contract. Both runtime
+  repairs are review patches. Neither changes the pinned evidence.
+  Loop cutoff aborts in the guarded model.
+
+The first open proof families are semantics of the two raw readers,
+primitive implementations, initialization and live storage, the link
+from raw evaluations to range proofs, MOPS size choices, exception entry and rollback.
+The [ARM64 inventory](arm64-qualification-inventory.md) still governs
+whole-machine scope. The projection does not license a code generation
+claim. The broader release gates in the table above remain open.
+
+### S1 whole-word loans and boxes on 2026-12-21
+
+The [loan proof](../formal/lean/audit/S1/OPEN-LOANS.md) starts with
+the formal package checker, checks ordered receipts and tracks
+mutable and shared U32 roots through branches, loops, calls, reborrows
+and decreasing self calls. It recovers source call positions and modes
+and proves strict descent, exclusion, restoration and the frame property.
+The new main example transfers through two calls. Eleven builds were
+verified and reproduced with their locks. The audit checked 75 receipts,
+334 declarations and 218 VM refusals.
+
+The [box proof](../formal/lean/audit/S1/OPEN-BOXES.md) derives a joint
+ownership execution for every completed payload run accepted by the
+linear fragment. It synchronizes control and child replies and proves
+that no local owner remains. Three releases gave seven receipts,
+198 audited declarations, 46 VM refusals and 13 production refusals.
+The split example covers every triple of U32 inputs.
+
+An [additional structural check](../formal/lean/audit/S1/BOX-AGREEMENT.md)
+now establishes agreement of each live boxed payload with its word
+slot at every local transition of the synchronized execution. All
+three box packages passed the stronger profile. Eight new modules
+included 72 audited declarations. Calls remain atomic in the
+caller’s ownership trace.
+
+These are separate formal interpretations. The next obligations include
+cross-frame ownership, combined loans and moves, actual heap destruction, field and slice projections, tasks,
+intrinsics, and correspondence with production goal generation, checking
+and interpretation. See the [soundness audit](native-proof-soundness.md).
+Both profiles remain **S0**.
+
+For the combined archived replay use a clean checkout with the enclosed
+source patch applied, as described in the archive README. The parent
+packets are nested. The reader reconstructs proof inputs and checks
+the saved reports, without executing Lean or native binaries.
+
+```sh
+review="$PWD/target/services-02/qualification-effects-20261221"
+python3.12 -OBS formal/native/reconciliation/effect_archive.py "$review" --jobs 2
+```
+
+### ARM64 inner paths and effects on 2026-12-21
+
+The [decoder qualification](../formal/native/reconciliation/inner-paths.md)
+starts from entry to a surviving inner decoder in the repaired Sail 0.19
+translation. The [original optimized translation](#arm64-dispatch-and-counterexamples-on-2026-12-21)
+still has a reachable counterexample. Where the Sail source allows
+choices, this comparison uses a permitted choice matching C. It gives
+a one-way result on those choices.
+
+* The 3,909 inner decoders have 7,348 early events and 11,235 calls.
+  The independent control-flow pass checked 894,259 normalized C lines,
+  18,716 event locations and 20,180 unreachable match failures. There
+  are 10,837 immediate pending-flag tests after execution calls. For the
+  other 398, the audit follows 199 entry points through 740 definitions
+  without direct flag references, under the external-call contract.
+* [Decoder requests](../formal/native/reconciliation/InnerLocations.lean)
+  match all 88 early helper sites and 196 arguments in order. The
+  [combined theorem](../formal/native/reconciliation/InnerRealized.lean)
+  derives the path, exception and successful-read preservation results
+  for the projected state. The 64-module replay checked 506 declarations.
+  The [system permission trial](../formal/native/reconciliation/inner-system.md)
+  matched all 1,015,808 returning combinations of the 17-bit key, current
+  EL and E2H. A child process checked one of the 4,096 keys that reach an
+  assertion when the helper is called directly.
+* The [availability partition](../formal/native/reconciliation/inner-replies.md)
+  covers 11,063 direct cases and 172 with additional conditions.
+  Successful early guards and the gate supply 104. The [SIMD](../formal/native/reconciliation/inner-expand.md)
+  and [mask](../formal/native/reconciliation/inner-masks.md) proofs supply
+  5 and 27. The [primitive proof](../formal/native/reconciliation/inner-primitive.md)
+  covers 12 five-bit scans and 24 IT sites. The IT sites require a
+  corresponding normal T16 fetch with matching instruction and nRW.
+* [The invocation proof](../formal/native/reconciliation/InnerInvocation.lean)
+  joins those families to the same ordered decoder tables. At every
+  reached call it derives `atCall` and a shared vector of the required
+  length. It covers all **11,235 call sites and 74,449 positions** in
+  this model, subject to the stated architectural inputs and conditional
+  Thumb fetch requirement. The argument check covers 81 modules and 633
+  declarations with seven false propositions.
+* [Caller cleanup](../formal/native/reconciliation/InnerCompletion.lean)
+  binds all 11,235 labels to 261 return summaries, including the exact
+  call-graph entry at each unchecked return. It lifts a target refinement
+  through the selected caller cleanup under the graph and runtime
+  contracts. Actual target behavior remains a premise here. The combined
+  replay checks 84 modules and 644 declarations, including the argument
+  proof. Three false statements test the two return modes and graph bound.
+* [Selected execution](../formal/native/reconciliation/InnerSelected.lean)
+  covers **64 of 2,573 targets** at **176 calls** and 968 argument
+  positions. It includes the access decisions and X, Z, P and NZCV
+  effects for SVE pattern counts. The [effect](../formal/native/reconciliation/inner-effects.md)
+  and [access](../formal/native/reconciliation/inner-enable.md)
+  trials include 89,600 enabled operations, 64 disabled cases and
+  24 EL3 observations.
+
+The other **2,509 targets** remain outside this execution proof.
+The extractor and bindings, architectural read bank, primitive contracts,
+exception entry and transaction rollback, defined C execution and allocator
+behavior remain trusted or open. Complete top-level dispatch, compiled
+execution, loader and trace correspondence remain open as well.
+
+### S1 general scalar Core on 2026-12-21
+
+[OpenCore.sound](../formal/lean/audit/S1/OpenCore.lean) covers every
+program accepted by the formal scalar package checker, including
+mutable locals, nested ranked loops, lower-ranked calls and decreasing
+self recursion. It connects canonical Core and Ofuda decoding, the
+regenerated claims and evidence replay to execution for the unit entry
+and all admitted procedure inputs. The structural traversal budget is
+a parameter in the general mode. At 32 this mode agrees with the
+earlier structured checker. The termination proof uses no fixed runtime
+iteration bound. The machine proof relates finite prefixes, faults and
+cuts to S1 runs and successful returns to the evaluation rules.
+
+The [cold rebuild](../formal/lean/audit/S1/OPEN-CORE.md#reproduction)
+compiled and independently checked 259 Lean modules, including 19 new
+modules. The audit examined 146 declarations and six transitive dependency
+sets. The VM accepted Count, Guarded and Nested with 8, 8 and 12 receipts
+and rejected 36 negative cases. Count also has an all-byte input theorem.
+A 45-statement variant succeeded at 64. The false assertion generates
+nine goals and cannot pass any of the three modes.
+
+The formal checker assumes its arithmetic kernel model. It checks the
+specified identities and ordered claims. It gives no guarantee about
+signatures, all metadata or the provenance of the supplied build and
+prelude. Private procedures require admitted inputs, which may be absent.
+The raw observation equivalences alone give no safety guarantee for an
+unaccepted program. General S1 still requires non-scalar ownership,
+borrowing, destruction, intrinsics, scheduling and correspondence to
+production lowering, certificate checking and execution.
+
+For both milestones, restore the source from `changes.patch` as described
+in `qualification-inner-20261221/README.md`. In that clean tree let `root`
+be the absolute path of the unpacked evidence directory. Recheck the
+pinned data and archived logs with
+
+```sh
+python3.12 -OBS formal/native/reconciliation/inner_archive.py "$root" --jobs 2
+```
+
+This command does not invoke Lean or a native model executable. For fresh
+proofs and trials use the [ARM commands](../formal/native/reconciliation/inner-paths.md#reproduction)
+and [S1 commands](../formal/lean/audit/S1/OPEN-CORE.md#reproduction).
+Module and declaration totals include shared dependencies.
+
+### ARM64 execution call arguments on 2026-12-21
+
+The [ordered site proof](../formal/native/reconciliation/execution-sites.md)
+fills all **5,848** previously open positions in 2,901 calls. For the
+repaired C projection the resulting inventory covers **74,449 of 74,449
+positions**, **11,235 of 11,235 calls** and all **2,573 targets**.
+These are static argument counts. The unchanged optimization still has
+[reachable counterexamples](#arm64-dispatch-and-counterexamples-on-2026-12-21).
+
+* [Last writes](../formal/native/reconciliation/execution-writes.md) cover
+  2,810 positions and 576 additional local histories. Of 1,154 uses, 68
+  read `wback` before its later store. The checker rejects using that
+  later value for `tagchecked`. The [integer audit](../formal/native/reconciliation/execution-write-arithmetic.md)
+  checks all 4,840 alternatives for the 1,378 integer positions.
+  The 584 direct positions with nontrivial helper replies divide into
+  [550 other replies](../formal/native/reconciliation/execution-replies.md)
+  and [34 immediate and carry results](../formal/native/reconciliation/execution-carry.md).
+* [Scalar expressions](../formal/native/reconciliation/execution_scalar.py)
+  cover 2,666 positions with 201 typed forms. Forty throwing guards
+  justify the bounds for 127 positions. The [native trials](../formal/native/reconciliation/scalar-trials.md)
+  matched 31,857 observations. The [dedicated helper proof](../formal/native/reconciliation/execution-helpers.md)
+  covers the last 372 positions, including 102 permitted choices.
+  The helper and carry trials matched 34,353 outputs and 16,384 pairs.
+* [Conditional entry](../formal/native/reconciliation/EntryCondition.lean)
+  checks all 256 combinations of NZCV and the stored condition. The
+  condition guards 1,078 calls, including 674 without a gated local
+  or write. On all 112 false combinations the repaired object returned
+  normally for each of 1,022 decoders with zero or unit arguments.
+  These 114,464 runs check selected state, including PC, NZCV and
+  the exception flag.
+
+The [combined proof](../formal/native/reconciliation/OperandSites.lean)
+covers 4,817 ordered programs under 4,821 combinations of outer gate and
+program. A failed outer condition skips the block. When it passes, the
+argument theorem requires corresponding normal paths to the indicated
+call, matching projected registers and valid reads. For unspecified
+initializers it uses an allowed Sail choice matching C. The fresh build
+checked 28 modules and 258 declarations with Lean and `leanchecker`.
+The offline reader rejected changed instances, programs and labels.
+
+The [inner path qualification](#arm64-inner-paths-and-effects-on-2026-12-21)
+continues from these static rows. Remaining work includes the raw syntax
+projections, callee effects, runtime and storage contracts.
+The above counts give no general instruction, loader or execution-trace
+equivalence.
+
+### S1 complete counter inventories on 2026-12-21
+
+[Caller derivation](../formal/lean/audit/S1/LOAN-CALLER.md) generates
+17 rules for 20 caller positions and checks 949 signed rows. The
+theorem accepts arbitrary weights passing the checked route. Together
+with the helper proof this derives all 24 scalar positions across the
+nested and grouped layouts. Lean and `leanchecker` checked 35 new
+modules and 599 declarations. The VM rejected 110 edits.
+
+[Borrower derivation](../formal/lean/audit/S1/LOAN-CALLER-BORROW.md)
+checks the first 16 positions in each release, with 14 original routes
+and two prepared field-slice routes per release. The printer and
+arithmetic checks use the exact borrower declarations and annotations.
+`Borrower.bytes` derives the inventory from successful reading.
+`Borrower.published` transports the results to **27 of 27** and
+**29 of 29** release positions. The dependency checks exclude the
+earlier proofs of both borrower inventories. Nine new modules, 120
+declarations and 76 rejected edits cover this extension. The general
+implication applies to these checked counter layouts, every input byte,
+the typed array and every allowed dispatch schedule.
+
+Both releases declare an empty `main`. The counter theorem concerns a
+separate invocation. The [entry proof](../formal/lean/audit/S1/LoanCallerMain.lean)
+checks the unit return and absence of calls. Its [four-module audit](../formal/lean/audit/S1/LOAN-CALLER-MAIN.md)
+checked 31 declarations and rejected 14 edits, including inserted
+calls to `count`. The three extensions together checked 48 modules and
+750 declarations and rejected 200 VM edits. The S1 runs reuse
+checked parent objects after comparing the regenerated source bytes.
+The kernel applications use the parsed trees with canonical encodings.
+The VM separately exercises the raw byte readers.
+
+The first open generalization is eliminating the fixed borrower
+declarations, destination index and the two caller templates. Establish
+annotation and formula generation for arbitrary control trees, then
+connect the actual compiler and interpreter to the verified projections.
+General ownership, destruction, concurrency and intrinsic effects remain
+open. The assurance stage remains **S0**.
+
+For both extensions, restore `qualification-operands-20261221` using
+its README. From the restored source directory run the following with
+`root` set to that extracted packet. The command regenerates the
+inputs and checks recorded outputs without running Lean or native
+binaries. The linked guides give the fresh build commands.
+
+```sh
+python3.12 -OBS formal/native/reconciliation/operand_archive.py "$root" --jobs 2
+```
+
+### ARM64 barrier and register proofs on 2026-12-21
+
+The unchanged optimized Sail output still has the Thumb and exception
+[counterexamples](#arm64-dispatch-and-counterexamples-on-2026-12-21).
+The additional semantic checks use the private compiler repair. The
+original emission is also covered by the register audit.
+
+[Execution operands](../formal/native/reconciliation/execution-operands.md)
+match assignment histories for 61,729 named and 2,976 anonymous
+positions. The reader rejects all 896 nonidentity permutations in 252
+same-type groups, including the two LDRBT temporaries that both start
+at zero. The base proof covers 68,406 positions. [SME
+dimensions](../formal/native/reconciliation/execution-dimensions.md)
+add 195 positions under matching helper replies. Three Lean modules
+check the 39 decoders, five length branches and 1,840 ordered arguments.
+The reader rejected 21 edits. The combined static proof covers **68,601
+of 74,449 positions** and all arguments of **8,334 of 11,235 calls**.
+For 1,862 of 2,573 targets all incoming calls have their arguments covered.
+At that stage, 5,848 positions in 2,901 calls still included guarded writes,
+shadowed bindings, divisions, shifts and anonymous arithmetic. A
+matched assignment history alone cannot justify the value or reachability
+of a call.
+
+[Barrier execution](../formal/native/reconciliation/barrier-effects.md)
+continues through seven decoder and four execution bodies. For 100
+words, Lean checks the exact call sequence and the equality of the
+projected Sail and repaired C effects. The cold run covered 93 modules,
+204 new dependency checks and seven false equalities. There are 32
+T32 retries. When the condition passes and helpers return, A32 and
+T32 DSB options 0 and 4 reach the assertion in Sail. A64 treats them
+as aliases. Both repaired and no-fold native builds returned normally
+996 times and exited at that assertion 64 times each. All 2,120
+observations matched across builds. The earlier 64 exits are included,
+with no post-state assigned to them.
+
+[Flag updates](../formal/native/reconciliation/flag-effects.md) cover
+AXFLAG, CFINV and XAFLAG. Nine conclusions connect selection and
+the NZCV writes for every input tuple and both feature outcomes.
+XAFLAG first calls MSR-immediate with `[1,0,0]`, then retries at
+site 1030. All 48 enabled native cases matched across 56 observed
+fields. [Feature initialization](../formal/native/reconciliation/feature-bank.md)
+checks all 258 feature slots, the untouched spare slot, four conditional
+reset writes and 168 direct wrappers. Twenty-one conclusions include
+the three flag results and the 39 SME decoders with vector reads in
+the model. The current-length selector preserves the order of reads.
+Calculating the streaming and non-streaming lengths remains open.
+The checks rejected 955 edits. All 268,836 direct native lookups
+and 2,084 flag wrapper calls matched for 1,040 assignments and two
+startup states.
+
+[Register fields](../formal/native/reconciliation/register-access.md)
+cover all 1,957 indexed accessors in each optimized emission and
+1,959 in the no-fold control. The proof covers masks, wide slices,
+split fields, read after write, unchanged bits, every finite prefix of
+a policy choosing operations from its read history and the projected
+scratch lifetimes. Seven Lean modules checked 23 conclusions.
+All 659,094 native calls agreed, and 7,362 mutations were rejected.
+The remaining obligations include formal extraction, the rest of
+the instruction bodies, external state and exception effects, the
+actual C and GMP heaps, resource failures and completeness of the
+native observations.
+
+### S1 release and loop checks on 2026-12-21
+
+The [resumed recognizer](../formal/lean/audit/S1/LOAN-REPLAY.md)
+reconstructed 586 sources and 1,048 project import edges. Independent
+kernel rechecks passed on all 387 objects retained from the interrupted
+build. A fresh 192-module build completed the parent set. The final
+seven modules reproduced the sealed acceptance report byte for byte.
+
+[Declared loop checks](../formal/lean/audit/S1/LOAN-LOOPS.md) add
+12 modules and 211 audited declarations. The byte reader checks the
+actual Core invariants and ranks of the recognized private counter.
+They hold at every reachable loop head on every permitted schedule.
+The outer loop reaches each rank from the input byte through zero.
+Every completed positive iteration decreases that rank by one.
+Both released inputs passed. Thirty edited Core programs passed the
+earlier operational check and failed the new annotation check.
+Ten marked variants with 34 loops passed, and the corresponding
+unmarked variants failed.
+
+[The release reader](../formal/lean/audit/S1/LOAN-RECOGNIZE-RELEASE.md)
+checks canonical Core and Ofuda, the ordered base, statement identities,
+receipt bytes and every manifest position. The incremental run checked
+57 new modules, 748 theorem declarations, 56 rows across two releases
+and 54 VM controls. [The combined theorem](../formal/lean/audit/S1/LOAN-LOOPS-RECEIPT.md)
+links the reached states to ledger positions, IDs and classes for
+the recognized family. Lean and `leanchecker` checked 14 more modules
+after matching 655 parent sources. The audit covered 137 declarations
+and 24 edits. For the two concrete inventories the closed application
+proves all 27 and 29 propositions. Each return proof uses the eleven
+live arithmetic statements from its own inventory. Two unreachable
+branches in the larger inventory have separate contradictions.
+
+[The byte decrement proof](../formal/lean/audit/S1/LOAN-STEP.md)
+regenerates both statements and the signed matrices for the recognized
+helper. For any input passing this extended reader the checked weights
+refute both overflow branches. The postcondition follows from the
+assignment in the original premises. All 23 overflow rows and the
+single normalized postcondition row match the production observations
+in each release. Eight new Lean modules checked 79 declarations
+against 669 matched parent sources. The VM rejected 26 edits. The
+next goals are the caller's entry invariant, helper precondition and
+addition bounds, then preservation and termination across control
+joins. The two inventories reuse IDs for different formulas at those
+joins.
+
+For a single offline comparison of the preceding ARM64 and S1
+extensions, set `root` to the absolute path of the extracted
+`qualification-retry-20261221` and restore its source snapshot as
+described in its README. Run from that source root.
+
+```sh
+python3.12 -OBS formal/native/reconciliation/retry_archive.py "$root" --jobs 2
+```
+
+The reader checks files and regenerates proof inputs. The individual
+guides above describe fresh Lean and native runs. The measurements
+reuse locally checked parent objects as described there. The scope
+is still S0. Regenerating every Ukehi formula and proving execution
+for arbitrary checked Core, nested ownership, destruction, concurrency
+and host effects remain open.
+
+### ARM64 dispatch and counterexamples on 2026-12-21
+
+**Full equivalence of the unchanged optimized C to its Sail source is
+false.** [The reset suite](../formal/native/reconciliation/thumb-reset.md)
+enters Thumb mode through a normal exception return. A MOVS at `0x1000`
+leaves the PC at `0x1004` instead of `0x1002`. An SVC saves `0x1004` and
+syndrome `0x46000001` instead of `0x1002` and `0x44000001`. The
+[wrapper proofs](../formal/native/reconciliation/top-control.md) also
+isolate an unmatched exception that can permit further execution.
+[A later reset check](../formal/native/reconciliation/dispatch-pending.md)
+reaches that path with no scripted calls, on 17 A32 words and six T32
+words. A stop before the unassigned copy preserves the pending
+exception and records its address, encoding, instruction and `SEE`.
+The [compiler experiment](../formal/native/reconciliation/runtime-reads.md)
+isolates both failures in a separate program, with 32 native trials.
+A separate [condition check](../formal/native/reconciliation/thumb-condition.md)
+finds the same behavior in Sail and C. All 224 tested T16 conditional
+branches outside IT blocks were taken, including 112 combinations for
+which the model's predicate on the encoded condition says false.
+
+The [dispatch theorem](../formal/native/reconciliation/dispatch.md)
+compares all 19 groups and 3,939 ordered instruction selectors with
+21,597 arguments. It includes updates to `SEE`, forced exceptions at
+26 sites, negative guards, fallthrough and 3,913 reached handler calls.
+The cold run checked 78 modules, 82 named results, 30 edits and 164,361
+native probes. A second check linked all 971 fixed image sites to the
+previous 62 decoder and 35 execution projections. A private two-edit
+wrapper followed the uninterrupted A64 path for 20,069,979 instructions.
+All 105 files matched the original, totaling 1,590,398,050 bytes.
+The repaired compiler and the stock control without constant folding
+also completed separate uninterrupted runs. Every file matched in
+both runs. The two compilers used the same 22 inputs and produced
+162,077,784 and 174,667,230 C bytes, respectively. Each matched the
+67 dispatch proof inputs, the retail projections and the 164,361
+native probes. The control required an explicit check of three
+additional primitives and 40 extra managed scratch cells in retail
+bodies. The [compiler reproduction commands](../formal/native/reconciliation/runtime-reads.md)
+include the three-run recording comparison and regression tests.
+The A64 observations alone cannot certify the T16 path.
+
+The [repaired translation](../formal/native/reconciliation/top-variant.md)
+passed 121 dependency audits on 14 wrappers and selected helpers. The
+combined Lean and `leanchecker` run covered 87 modules with 42
+additional checks. The same native Arm object propagated all 23
+unmatched exceptions and reproduced the 14 reset traces with dynamic
+instruction widths. These experiments use a private Sail 0.19.0 build
+with the stock compiler flags. The installed toolchain is unchanged.
+
+The [handler entry proof](../formal/native/reconciliation/dispatch.md)
+checks positional bindings and value preservation for all 21,597 data
+arguments and the 33 unit entries. The expanded cold run checked 134
+modules, including 52 new dependency checks. The [execution call
+inventory](../formal/native/reconciliation/execution_edges.py) found
+11,269 direct Sail sites and 11,235 C sites. A separate two-module
+replay checked 33 declarations for the 30 terminal unit reductions
+and four unreachable element-size alternatives in vector insert.
+This call inventory alone leaves the guards, operand semantics and
+effects of the other 3,909 decoders open.
+
+[The execution signature audit](../formal/native/reconciliation/execution-formals.md)
+matched the 2,573 remaining execution routines and 74,449 argument
+positions. It caught 42 mutations. A same-type swap can pass the local
+ABI test. The [later operand check](#arm64-barrier-and-register-proofs-on-2026-12-21)
+tracks all 2,976 anonymous producers and leaves 1,891 of their values open. [The terminal body proof](../formal/native/reconciliation/terminal.md)
+integrates 30 bodies with the repaired step, assuming matching external
+observations. The 138-module check compared 768 predicate inputs. The
+79-module and 89-module runs checked 48 selections and 30 full decode
+prefixes, including 18 retries. In 435 boot trials, 291 returned with
+the intended tag, 48 returned at an earlier CPS tag, 32 left a pending
+exception and 64 exited at a DSB assertion. An assertion exit has no
+qualifying post-state.
+
+[Security state and translation](../formal/native/reconciliation/ARM-SECURITY.md)
+add 41 conclusions to a 114-conclusion replay. The native slice
+covered 4,096 assignments with 384 assertion failures. Remaining work
+includes the source and C readers, the semantics of the complete handlers
+and all external calls, the C and GMP memory model and observations
+of unrestricted executions. The stock failures rule out extending
+the positive result by dropping its guards.
+
+To check the saved evidence, restore the source tree using the packet
+README. Set `packet` to the unpacked dispatch directory and `recordings`
+to the Sail recording companion. Omit `--recordings` to check only
+its pinned manifest. The [compiler guide](../formal/native/reconciliation/runtime-reads.md)
+and [dispatch guide](../formal/native/reconciliation/dispatch.md) include
+fresh builds and kernel replay.
+
+```sh
+d=formal/native/reconciliation
+python3.12 -OBS "$d/dispatch_archive.py" "$packet" --recordings "$recordings"
+```
+
+### S1 control and loans on 2026-12-21
+
+The [first combined release](../formal/lean/audit/S1/LOAN-COUNTER.md)
+joins a scalar loop and nested field slices. All 24 proofs replay, with
+no assumptions. Lean checks all 24 original proposition types, including
+the two nested slice selectors, from one manifest. The arithmetic half
+uses the eight current witnesses, 13 branches and 309 signed rows.
+The final composition rechecked 141 theorem declarations and rejected
+four changes of a proposition to `False`.
+
+The [typed control proof](../formal/lean/audit/S1/LOAN-CONTROL.md)
+applies to arbitrary decoded control bodies using the stated borrower
+graph and service interface. It handles nested loops and jumps,
+decreasing ranks, early returns, typed slot effects and a separate
+continuation stack. All reachable prefixes can finish at the same
+satisfying return for their schedule. The second release includes a
+nested loop, a break and an outer continue. All 27 native obligations
+replay without assumptions. Both releases were independently verified,
+reproduced on a locked rebuild, and tested with three changed programs
+and altered witness bytes. The Rust and Lean runs agreed in 511 trials
+per release, with 14,308 array output bytes per release.
+
+[Caller vacancy](../formal/lean/audit/S1/LOAN-VACANCY.md) and
+[inner writeback](../formal/lean/audit/S1/LOAN-INNER.md) relate
+the logical and executable stack models. Three schedules each ran
+4,785 product steps, 266 returns and 1,330 inner calls.
+[Execution traces](../formal/lean/audit/S1/LOAN-TRACE.md) check 1,022
+Rust comparisons across both programs. The [order theorem](../formal/lean/audit/S1/LOAN-ORDER.md)
+covers every permitted schedule, every evaluation bound, and both
+directions of prefix reachability. The [frame proof](../formal/lean/audit/S1/LOAN-FRAME.md) checks preservation
+of slot zero and every undeclared slot on each reachable prefix. The
+[cold rebuild](../formal/lean/audit/S1/LOAN-COLD.md) checked all 516
+modules in seven overlapping audits from source.
+
+[Static lengths](../formal/lean/audit/S1/LOAN-LENGTHS.md) applies
+all 16 borrower statements with their premises at the corresponding
+stages. The 23-module replay audited 643 declarations and checked
+four more releases. [Call summaries](../formal/lean/audit/S1/LOAN-SUMMARIES.md)
+cover arbitrary ranked segments with the stated typed arguments and
+closure conditions. The 16-module replay audited 349 declarations
+and excluded 12 prediction and child simulation dependencies from
+the graph of 15,026 declarations.
+[The forwarding verifier](../formal/lean/audit/S1/LOAN-FORWARD.md)
+checks whole-root exclusive calls and nested byte writes on ranked
+graphs. Its 11 modules and 223 audited declarations include a proof
+of all 22 final bytes after eight writes for every input pair in the
+fixture. All 1,280 interpreter comparisons matched. General subloans,
+arbitrary store expressions and aliasing across other slots remain open.
+
+[The 27-goal application](../formal/lean/audit/S1/LOAN-SPARSE.md)
+authenticated the second release and rejected six false statement
+types. The execution proof uses the typed premises, 16 actual scalar
+checker calls with 48 nonzero rows, and explicit implications for four
+constant cases. A separate pass reads the loop specifications and
+evaluates the declared postconditions. The flow and sparse stages
+audited 88 and 214 new declarations, respectively. The combined theorem
+uses 47 required dependencies and excludes the earlier standalone
+arithmetic proofs. The row associations are proved for this release.
+
+[The decoded family](../formal/lean/audit/S1/LOAN-CANONICAL.md)
+now covers every finite composition of the supported loop fragments.
+It includes arbitrary lengths of adjacent dispatches. The proof
+relates the verification conditions across regrouping and constructs
+pairwise distinct decoded bodies for all natural lengths. The synthetic
+family has no receipts. A third real release combines dispatch, choice,
+inner loop and outer continue. It passed 29 native obligations with no
+assumptions, locked rebuild and 511 Rust comparisons. Lean checked all
+29 original claims, including two unreachable arms, with 250 audited
+declarations plus 14 frame and schedule results. The verifier replays
+the actual bytes. Lean proves the scalar statements independently.
+
+[The rule derivation](../formal/lean/audit/S1/LOAN-RULES.md) recovers
+the three scalar rules from the physical helper effect, the step
+contract and the declared return condition. The three-module replay
+checked 220 declarations against 576 source-matched dependencies. Both
+nested counter programs passed the executable test, which rejected
+22 changes and accepted seven synthetic examples. The dependency
+audit requires 15 declarations and excludes nine alternatives.
+
+[The Core recognizer](../formal/lean/audit/S1/LOAN-RECOGNIZE.md)
+infers the fragment, slot layout and control budget, and checks the
+services and borrowed graph. Its byte theorem requires only successful
+recognition. It covers the private counter family at the fixed
+procedure positions, with arbitrary legal inputs and schedules. The
+seven new modules audited 340 declarations against 579 source-matched
+earlier objects. Both production files and ten synthetic programs
+passed. All 62 negative inputs were rejected.
+
+The recognizer does not validate arbitrary loop annotations or connect
+the production verifier to an unrestricted semantic judgment.
+Establish that arbitrary accepted Core and the production goal
+generator imply the needed execution conditions. Extend the proof to unrestricted
+borrowing, moves, destruction, synchronization and host effects, and
+prove the correspondence to the complete production interpreter.
+
+Set `prior` to the extracted Sail packet inside `packet/base.zip`. The
+two guides above include fresh compilation, VM checks and controls.
+Use these commands for the saved proof inputs.
+
+```sh
+x=formal/lean/audit/S1
+s="$packet/s1"
+python3.12 -OBS "$x/loan_counter_final.py" --bundle "$prior/s1" \
+  --combined "$s/combined" --rebase "$s/rebase/observed.json.gz" \
+  --weights "$s/weights/observed.json.gz" --archive "$s/final"
+python3.12 -OBS "$x/loan_nested.py" --bundle "$prior/s1" --combined "$s/combined" \
+  --nested "$s/nested" --trace "$s/nested-rust.json" --archive "$s/nested-proof"
+python3.12 -OBS "$x/loan_nested_binding.py" --bundle "$prior/s1" --combined "$s/combined" \
+  --nested "$s/nested" --observed "$s/nested-observed.json.gz" --archive "$s/binding"
+for name in lengths summaries forward; do
+  python3.12 -OBS "$x/loan_$name.py" --bundle "$prior/s1" --artifacts "$s" \
+    --check-report "$s/$name/report.json"
+done
+python3.12 -OBS "$x/loan_cold.py" --bundle "$prior/s1" \
+  --dispatch "$s" --controls --archive "$s/cold"
+python3.12 -OBS "$x/loan_canonical.py" --bundle "$prior/s1" \
+  --dispatch "$s" --archive "$s/canonical"
+python3.12 -OBS "$x/loan_canonical_frames.py" --bundle "$prior/s1" \
+  --dispatch "$s" --archive "$s/canonical-frames"
+python3.12 -OBS "$x/loan_canonical_rules.py" --bundle "$prior/s1" \
+  --dispatch "$s" --archive "$s/canonical-rules"
+python3.12 -OBS "$x/loan_recognize.py" --bundle "$prior/s1" \
+  --dispatch "$s" --archive "$s/recognize"
+for name in flow sparse; do
+  python3.12 -OBS "$x/loan_nested_$name.py" --bundle "$prior/s1" \
+    --dispatch "$s" --archive "$s/$name"
+done
+```
+
+### ARM64 Sail regeneration on 2026-12-21
+
+The [matched build](../formal/native/reconciliation/regenerated-sail.md)
+used Sail 0.19.0 with OCaml 5.2.1 and Z3 5.5.0 on the 22 ordered
+inputs of Arm `329d5009fe33afcf6fa2cda0e52c1c1ed3d8a1d8`. The default
+optimized target emitted 162,046,875 bytes. The complete, unchanged
+C file is in `toolchain/arm-v9.4-a/armv9.c` in the packet. Its SHA-256
+is `ab457ba8338739e152a52cc057c2b1f256776736fba93196a8bc6d40ac839748`.
+The build used an empty solver cache. Six staging checks passed.
+
+The [inventory](../formal/native/reconciliation/regenerated_census.py)
+indexed 14,632 archived and 15,373 fresh definitions with `z` names.
+Of 14,630 shared names, 4,300 had differences beyond presentation and
+temporary renaming. The [two handler checks](../formal/native/reconciliation/regenerated_handlers.py)
+reconstructed the checked inputs for six tables, 62 decoders and 35
+execution routines. These cover 1,036 numbered clauses, 971 sites,
+808 distinct requests and 1,455 symbolic paths. The audit checked
+2,072 dispatch scratch cells in addition to the 1,683 managed cells
+in the 97 routines. Both models reproduced the same 288 alignment
+cases and 2,560 symbolic transfers. The [helper comparison](../formal/native/reconciliation/regenerated_binding.py)
+checked 56 definitions and rejected 15 changes.
+
+The [branch proof](../formal/native/reconciliation/BranchInterpreter.lean)
+checks symbolic inputs, calls and effects of the two branch procedures.
+The [profile replay](../formal/native/reconciliation/branch-profile.md)
+and [register replay](../formal/native/reconciliation/ADDRESS-REGISTERS.md)
+check the disabled recording and sampling paths, translation fields and
+VMID. [The callback proof](../formal/native/reconciliation/CallbackMachine.lean)
+checks the observed byte sequence and buffer bounds. The native callback
+fixture passed 17,315 accesses per model and rejected 16 invalid cases
+per model. The projections for the old and new pairs agree within each
+revision. The earlier C leaves the kind at `DIRCALL` while the later one
+records `RET` at exit. The new C matched the newer branch rule on
+all 1,308 probes. The two profiles passed 3,712 additional recording
+and sampling calls together.
+
+The [native comparison](../formal/native/reconciliation/regenerated-run.md)
+checks the separately compiled models on the fixed retail workload.
+The 33-segment runs matched the historical 1,303,714,456 instruction
+bytes over 20,069,979 steps. The branch kind differed at 20,068,840
+of the 20,070,012 segmented samples. The uninterrupted C runs
+matched each other and the historical instruction stream byte for
+byte. Their branch kinds differed at 20,068,072 of 20,069,980 cuts.
+All three flag bits matched. Removing the repeated process openings
+and carrying the earlier branch kind across 800 initial fallthroughs
+recovered the newer continuous stream exactly. Both returned the same
+96 bytes at the terminal PC `0x340000000`.
+
+Rebuild from the repository root with the [build inputs](../formal/native/reconciliation/regenerated-sail.md#build-inputs).
+Set `packet` to the extracted `qualification-sail-20261221` and `bundle`
+to `qualification-field-20261220` from its `base.zip`. Use fresh output
+paths. The run first rebuilt all 827 prerequisites and checked 4,801
+conclusions. The replay then reused those exact source-matched objects
+and rebuilt 56 modules with 426 conclusions. All 18 tests passed. Omit
+caches as shown below for a single source rebuild.
+
+```sh
+d=formal/native/reconciliation
+python3.12 -OBS "$d/regenerate_sail.py" --arm "$new" \
+  --release "$releases/sail-0.19.tbz" --sail "$op/bin/sail" \
+  --plugins "$op/share/libsail/plugins" --z3 "$solver" --out "$build"
+c="$build/arm-v9.4-a/c/armv9.c"
+cmp "$c" "$packet/toolchain/arm-v9.4-a/armv9.c"
+"$py" -OB "$d/regenerated_handlers.py" --bundle "$bundle" --new "$new" \
+  --model "$c" --out "$work/handler-new.json"
+"$py" -OB "$d/regenerated_projection.py" --old "$old" --new "$new" \
+  --snapshot "$snapshot" --model "$c" --library "$build/lib" --bundle "$bundle" \
+  --step-inputs "$packet/arm64/replay" --out "$work/projection" --complete
+python3.12 -OBS "$d/regenerated_replay.py" --bundle "$bundle" \
+  --observations "$work/projection/observations.json" --lean-bin "$leanbin" \
+  --out "$work/replay" --jobs 4
+MAKOTO_TEST_REGENERATED="$work/replay" MAKOTO_TEST_SAIL_C="$c" \
+  "$py" -OB "$d/regenerated_tests.py" -v
+python3.12 -OBS "$d/regenerated_archive.py" --packet "$packet"
+```
+
+The final command verifies saved identities, generated inputs and proof
+reports. The [packet check](../formal/native/reconciliation/regenerated-sail.md#recheck-from-the-packet)
+adds `--reextract` to reconstruct both sets of projections and
+`--recordings` to authenticate the raw recording ZIP. It does not run
+the native binaries or Lean. The first open
+families are the full Sail and C semantics of the reached handlers,
+extraction and uninstrumented callback completeness, the remaining
+security and execution-state queries, and real translation, fault and
+allocation effects. Full compiler correctness, the loader, host calls,
+other workloads and whole-package Norito refinement remain open.
+
+### S1 release bytes and borrowed calls on 2026-12-21
+
+The [scalar verifier](../formal/lean/audit/S1/CORE-VC-VERIFIED.md)
+takes the Core file, the Ofuda and the named evidence files. For an
+accepted table it derives a decoding, the original ordered statements,
+the obligations, successful proof checks and the execution result for
+every eligible procedure and input. The checker infers the call or loop
+mode, ranking and proof plans. The theorem assumes a qualified arithmetic
+kernel. The executable reader checks the empty dependency lists, file
+identities and proof status.
+
+The [identity verifier](../formal/lean/audit/S1/CORE-VC-IDENTITY.md)
+also checks the tagged SHA-256 computations for the Prelude, goals,
+ordered base, Core and individual receipts. The staged Lean 4.30.0
+replay and `leanchecker` passed on 270 modules, including reductions of
+all 66 selected tagged digests. Minimum,
+Distance, Count and Climb supplied 27,680 Core bytes, 18,882 Ofuda bytes
+and 25 receipts of 8,290 bytes. Reordering evidence files preserves
+acceptance. The four interfaces rejected 292 interpreter mutations. Comparing
+the SHA implementation with the production Rust implementation and
+authenticating the installed binary remain open. The module counts
+overlap those of earlier audits.
+
+The [entry replay](../formal/lean/audit/S1/CORE-VC-ENTRY.md) extended
+the scalar replay to 275 modules. It checked six native receipts and
+two invocations in the actual caller, including the ordered terminal
+frames and final slots. Both evidence orders passed. The interpreter
+rejected all 16 changes. The [mixed proof](../formal/lean/audit/S1/CORE-VC-MIXED.md)
+combines branches, nested loops, direct self-recursion and calls to
+lower-ranked procedures. Its unbounded evaluation relation has a unique
+terminal frame and complete ordered trace. Each invocation satisfies the
+callee contract. The structured variant regenerates obligations inside
+the entry as well as those from the private procedure table.
+
+The mixed replay checked 319 modules from source. It used 28 native
+receipts, 45 matrices and 898 signed rows from Count, Guarded and Nested.
+Each program called `count` with 9 and 255. The proofs cover every
+byte input, the caller's four terminal slots and all subcall contracts.
+Both evidence orders passed and 24 changed packages failed. The three
+negative programs were refuted at their original private goals.
+
+The [control stack](../formal/lean/audit/S1/CoreVCMixedMachine.lean)
+proof covers every execution prefix for both entry verifiers and each
+admitted private input. It derives progress, preconditions at every
+call, postconditions at every return, a unique terminal frame and
+a finite transition bound. The executable checks took 4,785, 4,795
+and 10,593 transitions and matched 266, 266 and 530 nested and outer
+calls respectively. Actual runtime stack limits remain outside this
+result.
+
+The [structured entry replay](../formal/lean/audit/S1/CORE-VC-STRUCTURED.md)
+passed a clean 249-module rebuild. Branch and Loop supplied ten
+receipts, 2,777 witness bytes, twelve matrices and 65 signed rows.
+Both release checks, the exact final slots, the direct call trace and
+the complete subcall contract theorem were kernel checked. Loop invokes
+the helper nine times. A false precondition and a stalling entry loop
+each left one goal open. Lean refuted those claims on the corresponding
+Core bytes. The six interpreter examples rejected 54 altered inputs.
+
+The [loan proofs](../formal/lean/audit/S1/nested_loan/BORROW-CHAIN.md)
+cover ranked call chains and non-tail calls interleaved with local
+operations. Their all-input results concern the decoded procedures and
+the S1 semantics. The seven-case chain replay checked 60 modules and
+103 conclusions. Dispatch replayed all 13 obligations with distinct
+indices. The same-index change failed its disjointness obligation. The
+62-module sequence replay checked 31 conclusions. Series replayed 16
+obligations. Late failed its final bounds obligation. The 69-module gate
+replay checked 19 conclusions, including the relation between the
+16 proposition templates for the final-index family and execution.
+Across 12 compiled index variants the audit checked 192 ordered statements
+and their identities. Native coverage accepted 186 and left exactly the
+six expected out-of-bounds goals open.
+
+The [certificate audit](../formal/lean/audit/S1/nested_loan/BORROW-CERTIFICATES.md)
+checked all 96 receipts from the six in-range releases. These contain
+26,958 witness bytes, 108 arithmetic calls and 816 signed rows. The
+kernel checked all 96 evidence digests. Six re-keyed changes were rejected
+by the native verifier with K0402.
+
+The [release linkage proof](../formal/lean/audit/S1/nested_loan/BORROW-CERTIFICATE-LINK.md)
+adds 61 modules to that chain. The 285 additional conclusions include
+222 ordered digest bindings on 142 distinct payloads. Each row is linked
+to the original text, base, goal, decoded receipt and matrix verdict.
+No VM hash check is assumed. A clean rebuild of all 302 modules with
+Lean and `leanchecker` reproduced the same report as the run that
+reused 237 checked prerequisites. The production compiler build label and
+statement elaboration remain outside the proof.
+
+Use the extracted `qualification-sail-20261221` as `packet`. Set `bundle`
+to the previous `qualification-field-20261220` directory, also included
+in `base.zip`. Use one immutable `kamotsu` build for the native controls.
+Choose an empty output directory. The reports in `$packet/s1` contain
+the measured source and evidence identities.
+
+```sh
+s1=formal/lean/audit/S1
+work=$(mktemp -d)
+python3.12 -OB "$s1/corevc_identity.py" --bundle "$bundle" \
+  --jobs 4 --report "$work/identity.json"
+python3.12 -OB "$s1/corevc_entry.py" --bundle "$bundle" \
+  --jobs 2 --report "$work/entry.json"
+if [ "$(uname)" = Darwin ]; then ulimit -S -s 32768; fi
+python3.12 -OB "$s1/corevc_mixed.py" --bundle "$packet/s1/mixed" \
+  --jobs 4 --report "$work/mixed.json"
+python3.12 -OB "$s1/corevc_structured.py" --bundle "$packet/s1/structured/bundle" \
+  --jobs 2 --report "$work/structured.json"
+python3.12 -OB "$s1/nested_loan/borrow_certificate.py" \
+  --bundle "$packet/s1/ownership" --jobs 2 --save-tags "$work/tags"
+python3.12 -OB "$s1/nested_loan/borrow_certificate_link.py" \
+  --bundle "$packet/s1/ownership" --jobs 2 --replay
+for audit in chain sequence gate indices; do
+  python3.12 -OB "$s1/nested_loan/borrow_${audit}.py" \
+    --bundle "$packet/s1/ownership" --kamotsu "$tool" \
+    --report "$work/borrow-$audit.json"
+done
+```
+
+The first open families are general Core decoding and source-to-goal
+correspondence, mixed recursive control and borrowing, shrinking or
+aliased storage, partial moves and drops, and the production semantics
+of intrinsics, shared tasks, synchronization and cancellation. The
+index proof concerns one statement family. The scalar theorem covers
+the admitted arithmetic fragment. Neither supplies a soundness theorem
+for every package accepted by the production compiler.
+
 ## Services profile 0.2
 
 The services compiler on Apple ARM64 accepts explicit Makoto 0.2.0 manifests with
@@ -18,6 +1297,711 @@ The services compiler on Apple ARM64 accepts explicit Makoto 0.2.0 manifests wit
 before the verifier checks serialized evidence. The existing 0.1 manifests keep
 rules 1 and `makoto-linear/3`. [Evidence and bounds](../kotowari/A3-native-linear.md#5-profile-makoto-linear4-02)
 and [acceptance checklist](../examples/0.2/DEFINITION-OF-DONE.md) describe the scope.
+
+### Nested field slices and current qualification on 2026-12-20
+
+The new [field-slice preparation](../crates/kamotsu/src/native_proof/linear4/field_slice.rs)
+closes both `main::fan#s3.precondition` goals in
+[Copy](../formal/lean/audit/S1/NESTED-LOANS.md#native-field-slices).
+The package releases at 10/10. The two new witnesses each contain
+379 canonical bytes under `makoto-linear/4-field-slice/1`. The
+[independent receipt check](../formal/lean/audit/NativeProof/FIELD-SLICES.md)
+derives both original statements from their premises and all four 21 by 6
+signed matrices. It detects exchanged field evidence, incorrect identities
+and trailing bytes. Both typed readers agreed on 929 controls and accepted
+all ten receipts. Only two receipts selected the new preparation. An empty
+window on either side fails that side's goal.
+
+To repeat the native qualification, use the three pinned sibling library
+exports, historical reader and release commands under
+[field ownership](#field-ownership-and-release-checks-on-2026-12-20)
+and the [unit and harness commands](#combined-apple-arm64-qualification-on-2026-12-20).
+Use one immutable binary, keep Lean and elan off the native tool path
+and run the following checks in the frozen tree.
+
+```sh
+cargo test --release --locked --offline -p kamotsu --test native_proofs -- --include-ignored
+target/release/kamotsu --package libraries/norito proof-coverage --report /tmp/field-coverage.json
+```
+
+The Rust 1.94.1 Apple ARM64 compiler had SHA-256
+`397fa13b7835d1847ee53d1553a181b15cdf76d772ef35d3f4295d0febeae3c3`.
+The 670 inputs plus the Rust version gave toolchain fingerprint
+`08ebce6efc3a1f9218d2eb9182b656bd742cf1a5997c0ca79ccff3263f531c25`.
+The executable matched throughout. All 40 native integration cases
+passed, including the seven acceptance packages and both signed Norito
+revisions. All 177 service tests, 297 proof unit tests, 18 harness tests
+and the host sanitizer refusal test passed. Six export-only entry points
+are separate from the unit count. The five coverage reports agree on all
+2,804 obligation IDs and every field except the proof base. No pinned
+Norito goal reopened. Whole-package refinement remains open.
+
+The same executable was checked before and after a fresh run of
+`python3.12 -B formal/lean/audit/S1/check.py --release --jobs 5 --controls --kamotsu target/release/kamotsu`.
+Lean 4.30.0 and `leanchecker` checked 284 modules and the assumptions of
+1,685 conclusions. The 72 observations, 74 releases and 127 refusals
+plus two aggregate checks gave the same 275 ordered records as the prior
+qualification. Their newline-terminated SHA-256 was
+`3575df6dc8a8e63a5337c03cc64f1d639a6406d5c8ae8c691ac4c7b8b930033c`.
+The separate scalar and nested runs below share dependencies with this
+audit. These counts cannot be added to infer general S1 coverage.
+
+The [profile appendix](../kotowari/A3-native-linear.md#5-profile-makoto-linear4-02)
+limits this rule to uniquely typed projections, bare integer endpoints
+and literal lengths in unconditional premises. Conditional or symbolic
+lengths, arbitrary computed paths and a general proof of Rust goal
+construction remain open. The preceding qualification below records
+the earlier build separately.
+
+### Branch state and memory helpers on 2026-12-20
+
+The [branch replay](../formal/native/reconciliation/branch-helpers.md)
+and [memory audit](../formal/native/reconciliation/memory-calls.md)
+extend the 809-module correspondence. Four branch and fourteen memory
+modules add 75 checked conclusions. The integrated theorem obtains
+the same output and PC through 20,069,979 projected steps. The measured
+run reused the checked dependency cache. Run the following from the
+root to rebuild all 827 modules from the archived sources.
+
+```sh
+python3.12 -OB formal/native/reconciliation/branch_replay.py \
+  --bundle "$bundle" --lean-bin "$LEAN_BIN" --jobs 6
+```
+
+The archived C keeps a stale branch type. Its old Sail source agrees
+with that behavior. The later source changes both hint and reset writes.
+The newer projection and the archived model differ at boot and after
+instructions 1–6 and 29 of the initial 29-step check. The two compiled
+probes cover another 1,308 branch cases each. The temporary two-write
+candidate matches the newer projection on these observations. Full
+revision equality is false for the raw register. Rebuilding the matching
+model, verifying source extraction, proving the remaining helpers and
+handling faults and system state are still required.
+
+The [operand audit](../formal/native/reconciliation/branch-operands.md)
+then replaces the branch plan inputs with interpreted target, guard and
+link expressions. Five further modules and sixteen conclusions cover
+all 116 sites, 111 requests and 196 paths per implementation. Four
+coordinated mutations change the retired effect while leaving the earlier
+event templates unchanged. Four further body edits fail in the reader.
+This additional replay used the trusted 827 modules after comparing
+their source bytes. The [terminal proof](../formal/native/reconciliation/BranchHalt.lean)
+rechecked those five modules and one new module with five conclusions.
+The only possible final edge to `0x340000000` is the return via X30.
+After all 20,069,979 projected steps the archived kind is `DIRCALL` and
+the later kind is `RET`. Their full terminal branch states differ.
+
+[The prefix proof](../formal/native/reconciliation/branch-operands.md#agreement-at-every-prefix)
+adds four conclusions. At each of the 20,069,980 cuts the earlier
+Sail branch helpers and the archived C projection produce the same
+flat state, branch state and announcements. This also holds between
+the later helpers and the temporary two-write experiment. The two
+pairs share flat state and announcements. The replay used 827 trusted
+objects after source comparisons and rebuilt the other seven modules.
+Fresh and archived inputs yielded identical conclusion reports.
+
+The [build-input preflight](../formal/native/reconciliation/sail-preflight.md#local-replay)
+checks both revision lists, 1,036 numbered clauses, the 97 reached
+bodies and 37 identical helper and overload spans. It rejects 13
+mutations. The later translation function adds start and end events
+outside the flat memory model. The later source needs a file missing from the original 0.17.1
+library. The 0.19 direct includes pass. The subsequent
+[matched build](#arm64-sail-regeneration-on-2026-12-21) used them to
+regenerate and run the complete C model.
+The [memory controls](../formal/native/reconciliation/memory-calls.md#reproduce)
+reject 18 additional changes and check all 2,560 forced alignment cases.
+The [operand controls](../formal/native/reconciliation/branch-operands.md)
+reject 27 changes to active guarded-stack behavior. These checks stop
+at the modeled helper boundaries. Delivery of faults and the full
+machine semantics remain open. For a cold replay of all 834 modules run
+
+```sh
+python3.12 -OBS formal/native/reconciliation/branch_operands.py \
+  --bundle "$bundle" --extension "$bundle/arm64/operands/branch-operands.json" \
+  --lean-bin "$LEAN_BIN" --jobs 6 --prefixes --out "$work/operands"
+```
+
+### Combined Apple ARM64 qualification on 2026-12-20
+
+This section records the earlier vector-slice build. The
+[current field-slice results](#nested-field-slices-and-current-qualification-on-2026-12-20)
+use a newly frozen executable.
+
+Use the frozen checkout, three library exports, historical reader and
+release commands in [field ownership and release checks](#field-ownership-and-release-checks-on-2026-12-20).
+For the additional unit and sanitizer controls run
+
+```sh
+cargo test --release --locked --offline -p kamotsu --lib native_proof::
+cargo test --release --locked --offline -p kamotsu --lib native::harness
+cargo test --release --locked --offline -p kamotsu --test host \
+  sanitizers_run_every_harnessed_case_before_refusing_a_skipped_one -- --ignored
+```
+
+The Rust 1.94.1 Apple ARM64 executable had SHA-256
+`a2b1a5f52095987a7cd8f4d83dce19043935ff35e9a21833552f280d31372b3f`.
+The 669 build inputs gave fingerprint
+`a2dbefbba82f868ad5b870cb5f1065961d02db9309af39d6873a76c92a9d532e`.
+The executable matched before and after the checks. All 39 native
+integration tests passed, including the seven acceptance packages,
+the vector-slice controls and both signed Norito revisions. Four
+coverage reports matched on every field except the proof base digest,
+including all 2,804 obligation IDs, goal digests, evidence profiles
+and verdicts. No pinned obligation reopened. This covers source
+obligations. It leaves whole-package functional refinement open.
+
+All 177 service tests, 296 proof unit tests, 18 harness tests and
+the host sanitizer refusal regression passed. Six maintainer-only
+export entry points were excluded from the unit count. The
+[framework qualification](services-native-examples.md) used the
+same executable. All 821 cases passed the interpreter, checked native,
+ASan and TSan runs. The [typed writer](services-niue-receipts.md)
+matched 150 cases. The strict generic writer still differs in 266
+comparisons over 146 documents. The Linux studies below used earlier
+toolchains. They require a repeat on the current sources.
+
+For the full [S1 audit](../formal/lean/audit/S1/README.md), run the
+following command on the same frozen sources with the pinned Lean
+toolchain available.
+
+```sh
+python3.12 -B formal/lean/audit/S1/check.py --release --jobs 5 --controls \
+  --kamotsu target/release/kamotsu
+```
+
+Lean and `leanchecker` replayed 284 modules and checked the transitive
+assumptions of 1,685 conclusions. The audit observed 72 original programs,
+verified 74 native release variants with identical locked rebuilds and
+refused 127 edited sources at the expected obligations. An earlier
+four-worker run with compiler `c6854fd4…10d963cb` produced the same 275
+ordered observation, release and refusal records. The task, storage and
+loan audits below share dependencies with the main command. Their counts
+are separate. A general link from arbitrary checked Core through production
+obligation generation to execution remains open.
+
+### S1 scalar procedures and nested loans on 2026-12-20
+
+Use the frozen compiler from the combined qualification. The measured
+SHA-256 was `a2b1a5f52095987a7cd8f4d83dce19043935ff35e9a21833552f280d31372b3f`.
+With Lean 4.30.0, `leanchecker` and the locked offline Rust dependencies
+available, run these commands from the root.
+
+```sh
+tool=target/release/kamotsu
+s=formal/lean/audit/S1
+python3.12 -OB "$s/core_vc.py" --release --controls --jobs 2 --kamotsu "$tool"
+python3.12 -OB "$s/core_vc_widths.py" --release --jobs 2 --kamotsu "$tool"
+python3.12 -B "$s/nested_loan_program.py" --release --jobs 2 --kamotsu "$tool"
+```
+
+The main qualification repeated all 275 ordered records from the
+prior run. The supplementary commands also passed with a second frozen
+executable, SHA-256
+`42f1dbffe384ba21f77778ed42222f33f50e9bc6874ff715ee5bff0a75c2cf8c`.
+For those two earlier builds the 669 inputs and the Rust version record
+matched byte for byte. The executables include different build paths.
+Both scalar reports were byte-identical across builds. The field-slice
+rerun retains the five nested Core identities and inventories and improves
+the native verdicts for Copy and Empty.
+
+The [general scalar proof](../formal/lean/audit/S1/CORE-VC.md) derives
+safe execution and the postconditions for every admitted call of every
+accepted procedure, given exact inventory agreement and valid raw goals.
+The two measured programs discharge those premises from 8 and 13 literal
+statements respectively. All 21 native receipts verified and locked
+rebuilds matched. Three mutations each opened the predicted goal and had
+a corresponding execution failure. The two audits together covered
+36 distinct modules and 103 conclusions, including all 11 integer
+carriers. The first missing families are calls, loops and early returns
+within this same generator, followed by noncopy locals and effects.
+
+The [ranked-call proof](../formal/lean/audit/S1/CORE-VC-CALLS.md)
+checks callee contracts by induction on procedure rank. The
+[recursive proof](../formal/lean/audit/S1/CORE-VC-REC.md) permits multiple
+self-calls with decreasing lexicographic tuples. A separate
+[loop proof](../formal/lean/audit/S1/CORE-VC-LOOP.md) checks entry,
+preservation and descent for top-level sequences of while loops, including
+branching blocks. Use the compiler identified in the
+[field-slice qualification](#nested-field-slices-and-current-qualification-on-2026-12-20).
+
+```sh
+s=formal/lean/audit/S1
+tool=target/release/kamotsu
+for mode in calls rec loop
+do
+  python3.12 -OB "$s/core_vc_$mode.py" --release --jobs 2 --kamotsu "$tool"
+done
+```
+
+The new baselines verified 8/8, 7/7 and 6/6 respectively, including
+byte-identical locked rebuilds. All seven changed programs reopened just
+their predicted goal. Counting the original two scalar audits, the five
+runs cover 73 distinct proof modules, 292 distinct conclusions and 42
+baseline obligations. The full general statements require inventory
+agreement and raw validity. The [receipt bridge](../formal/lean/audit/S1/CORE-VC-NATIVE.md)
+derives validity directly from the unprepared linear selector in its
+supported scalar language. A separate rerun with the field-slice
+build covered the same five baseline tables and controls.
+
+### Direct receipt execution on 2026-12-20
+
+The [release and replay commands](../formal/lean/audit/S1/CORE-VC-NATIVE.md#reproduction)
+and [four program results](../formal/lean/audit/S1/CORE-VC-NATIVE.md#direct-receipts-for-calls-loops-and-recursion)
+use the frozen `397fa13b…eae3c3` executable. Minimum, Distance, Count
+and Climb together cover 25 receipts, 258 ordered premises, 45 branches
+and 816 signed rows. All four independent verifies and locked rebuilds
+matched. Lean derives the underlying results from the Core projections
+and actual canonical receipt bytes. It proves absolute difference for
+every pair of signed bytes, a unique loop result equal to the input
+for every unsigned byte and the recursive result `2*x+y` for every
+pair of unsigned bytes. Minimum has the weaker emitted contract.
+These runs reuse byte-matched local prerequisites.
+
+The [ordering theorem](../formal/lean/audit/S1/CoreVCNativeOrdered.lean)
+rules out every nontrivial reassignment of the same payloads to the
+same ordered goals. It also supplies unique outcomes for ranked calls.
+The inventory checks audited eleven general results, four release
+controls and, for Distance, the exact return theorem. The independent
+short replay enforced the assumption list for 79 declarations.
+The [cold replay commands](../formal/lean/audit/S1/CORE-VC-NATIVE.md#rebuild-the-archived-proofs-without-rust)
+compile the four scalar tables in 240 module builds and the two Copy
+claims in a separate 135-module run, without importing prior objects.
+The counts overlap. The file reader, source-to-Core translation and
+binding of the statement digests remain external. General mixed calls and loops,
+nested loops, mutual recursion, ownership, destruction, concurrency
+and runtime correspondence still need proof.
+
+### Five nested loan programs on 2026-12-20
+
+The [nested-loan proof](../formal/lean/audit/S1/NESTED-LOANS.md)
+supports repeated projections, typed restoration and arbitrary order of
+disjoint replies. The [program audit](../formal/lean/audit/S1/nested_loan/PROGRAM.md)
+includes that standalone check. It replays 53 modules and audits 162
+conclusions. It derives `AllGoals` and `Correct` for both successful
+models, including all caller inputs of fourteen bytes, and refutes
+`AllGoals` in the aliasing, invalid-index and empty-slice controls.
+Native Baseline passed 6/6 and Copy passed 10/10 with the
+[field-slice receipts](../formal/lean/audit/NativeProof/FIELD-SLICES.md).
+Overlap and PastEnd each failed with 5/6. Empty failed with 9/10.
+Lean proves the 35 true statements and refutes the other three. Extending
+this result to arbitrary call bodies, ownership transfers through
+destruction and concurrent interleavings still needs proof.
+
+### Multiple loans and vector slices on 2026-12-20
+
+[Loan commands and assumptions](../formal/lean/audit/S1/LOAN-REGIONS.md)
+cover two checked callers, one with a fixed array and the other with
+a vector. Use the frozen compiler and build the NativeProof modules
+for the receipt checks.
+
+```sh
+tool=target/release/kamotsu
+python3.12 -B formal/lean/audit/S1/loan_regions.py --release --jobs 1 --kamotsu "$tool"
+python3.12 -B formal/lean/audit/NativeProof/vector_slice.py --mutations
+python3.12 -B formal/lean/audit/NativeProof/vector_slice_receipt.py --kamotsu "$tool"
+python3.12 -B formal/lean/audit/NativeProof/evidence_read.py
+```
+
+The audit checked 36 modules and 96 conclusions. Each caller stages
+five loans. Each now closes all 18 original obligations. The four
+changed sources each reopened the expected goal. The general theorem
+preserves disjoint terminal elements and ranges across any number of
+roots, with order-independent restoration and readback. It assumes
+successful setup and correctly shaped callee replies. For repeated projections see the
+[nested program audit](../formal/lean/audit/S1/nested_loan/PROGRAM.md).
+Arbitrary callee preservation and the production generation of all
+bounds and separation obligations remain open.
+
+The vector version previously stopped at 17/18. Row 17,
+`main::fan#s5.precondition.2`, now uses `makoto-linear/4-vector-slice/1`.
+This fallback follows the existing proof searches. It is confined to a
+positive length test on a direct slice of an integer vector, with
+unique binder declarations. It retains all original hypotheses. The
+[receipt proof](../formal/lean/audit/NativeProof/VectorSliceBounds.lean)
+uses the original length and endpoint facts to establish `0 ≤ 2`,
+`2 < 4` and `4 ≤ 6`. It checks the 296-byte receipt separately from
+those bounds and proves the quantified claim. The array fixture uses
+no new selector. The new evidence identity is limited to rules 2.
+Unsupported shapes, missing bounds and false or malformed inputs must
+remain open. The original arithmetic checker is unchanged.
+
+### Vector storage on 2026-12-20
+
+The [storage replay](../formal/lean/audit/S1/README.md#vector-reservation-and-storage)
+runs independently from the complete S1 command. It requires the same
+Lean and Rust tools and the same frozen release compiler.
+
+```sh
+python3.12 -B formal/lean/audit/S1/reserve_storage.py --release --jobs 1 \
+  --kamotsu target/release/kamotsu
+```
+
+The combined storage audit replayed 28 modules and checked the
+transitive assumptions of 74 conclusions. The proof connects the
+64-bit process growth plan to the S1 result,
+allocator cursor and Core declaration. It checks arbitrary reservation
+histories including retries, final release, preservation of the old
+allocation and invalidation of earlier allocation generations. The
+decoded `u8` fixture uses wrapper 6. The readback proof requires a
+fixed-width encoder and recovers every element after each history.
+
+The [owner proof](../formal/lean/audit/S1/HeapOwners.lean) checks arbitrary
+interleavings of reserve and release across multiple owners. Starting
+with disjoint live ranges, each grant must provide a fresh, non-null
+range that fits in 64 bits before freeing the old allocation. The proof
+preserves disjointness including spare capacity and excludes stale
+permissions even when another owner reuses both address and generation.
+The [controls](../formal/lean/audit/S1/HeapOwnersControls.lean) include
+two overlap failures, address wrap, denial, retry and reuse. These are
+atomic model operations. The allocator guarantee, actual C lifetimes,
+raw pointer access, destructors, scheduler and library reallocation
+and behavior under concurrent aliases remain open.
+
+### Heap calls and task progress on 2026-12-20
+
+Use the [S1 prerequisites](../formal/lean/audit/S1/README.md) and the
+same frozen compiler for each release, verification and locked rebuild.
+
+```sh
+python3.12 -B formal/lean/audit/S1/check.py --release --heap-only --jobs 3 \
+  --kamotsu target/release/kamotsu
+python3.12 -B formal/lean/audit/S1/task_rights.py --release --jobs 1 \
+  --kamotsu target/release/kamotsu
+```
+
+The [heap interpretation](../formal/lean/audit/S1/README.md#heap-contracts-and-direct-calls)
+proves both directions of all 11 declared contracts for arbitrary
+element values. For the direct wrappers the kernel reads all 37,892 Core
+bytes. Their five original obligations passed. Removing the guards
+reopened all five. The six undeclared operations failed with `U0007`.
+The first remaining issues are the six missing specifications, general
+composition through aliases and temporaries, and the runtime's physical
+storage and failure behavior.
+
+The [task audit](../formal/lean/audit/S1/TASK-RIGHTS.md) checked 25 modules
+and the transitive assumptions of 72 conclusions, including a 7,177-byte
+production Core fixture with a spawn, join and allocation fallback.
+It derives handle validity and excludes cyclic join waits for every
+schedule under its local permission rules. The host still needs an
+admissible reply. The native worker postcondition passed and changing
+the worker's result reopened it. The other source controls distinguished
+detachment and a changed fallback. General transfer proofs from production
+Core, runtime scheduling, fairness and cancellation remain open.
+
+### Field ownership and release checks on 2026-12-20
+
+Use the [S1 prerequisites](../formal/lean/audit/S1/README.md#field-drops-at-joins)
+and one frozen checkout per target directory. Export the three library
+pins as described in [AGENTS.md](../AGENTS.md) and retain the historical
+Git objects in the disposable copies for both signed regressions. The
+gate test also needs an older reader, built here from `90a2dd10`. Set
+`LEAN_BIN` to the Lean 4.30.0 binary directory. Start with Lean and elan
+outside the ordinary tool path. The two S1 commands add Lean for the
+maintainer checks and the audit isolates each native release subprocess.
+
+```sh
+export RUSTUP_TOOLCHAIN=1.94.1 CARGO_INCREMENTAL=0 LEAN_NUM_THREADS=2
+export KAMOTSU_PYTHON="$(command -v python3.12)"
+if command -v lean || command -v elan; then exit 1; fi
+PATH="$LEAN_BIN:$PATH" python3.12 -B formal/lean/audit/S1/check.py --release --drops-only
+python3.12 -B formal/lean/tests/check_tokens.py
+cargo test --locked --offline -p makoto-validate -p makoto-front -p makoto-interp
+cargo test --release --locked --offline -p makoto-interp --lib benchmark_tree_inference -- --ignored
+cargo test --locked --offline -p makoto-cgen --no-fail-fast
+mkdir "$work/reader"
+git archive 90a2dd10 | tar -x -C "$work/reader"
+(cd "$work/reader" && CARGO_TARGET_DIR="$PWD/target" cargo build --release --locked --offline -p kamotsu)
+export KAMOTSU_01="$work/reader/target/release/kamotsu"
+export KAMOTSU_EVIDENCE_CACHE=off
+cargo build --release --locked --offline -p kamotsu --bin kamotsu
+PATH="$LEAN_BIN:$PATH" python3.12 -B formal/lean/audit/S1/check.py --release --jobs 4 --controls \
+  --kamotsu target/release/kamotsu
+target/release/kamotsu --package libraries/norito proof-coverage --report "$work/norito.json"
+cargo test --release --locked --offline -p kamotsu --test native_proofs -- --include-ignored
+cargo test --release --locked --offline -p kamotsu --test services_acceptance \
+  --test services_core --test services_digests --test services_gate --test services_soundness \
+  -- --include-ignored --test-threads=4
+cargo test --release --locked --offline -p kamotsu --test services_env \
+  --test services_native_arguments --test services_reserve --test services_std \
+  --test services_tcp --test services_wording -- --include-ignored --test-threads=3
+cargo test --release --locked --offline -p makotoc --test services_export -- --include-ignored
+```
+
+The [validator](../crates/makoto-validate/src/validate.rs) now distinguishes
+a field dropped on one incoming path from a field released on every
+path. This prevents overwriting a live vector and returning with an
+unreleased sibling after different arms dropped different fields.
+Releasing every field of a declared linear wrapper still requires
+consuming the wrapper. Exhausting the loop analysis bound is a refusal.
+
+The [field proof](../formal/lean/audit/S1/README.md#field-drops-at-joins)
+checks 50 conclusions including nested control flow and separate linear
+move obligations. The kernel and validator agreed on all 1,104 Core
+cases. Of the 1,024 affine cases, 16 passed and 1,008 were refused.
+Of the 80 linear cases, 7 passed and 73 were refused. The earlier
+validator accepted seven of the current linear refusals. The validator,
+front end and interpreter passed 118, 277 and 108 tests respectively.
+The separate release benchmark checked tree inference down to depth
+262,144. The C backend passed 206 tests on this Mac. The remaining
+Windows image test passed on Debian ARM64 with LLVM 19.1.7. Both ARM64
+and x86-64 PE images reproduced and the import control failed as expected.
+This checks cross-compilation only. The [identifier check](../crates/makoto-cgen/tests/fixed_names.rs)
+compared 269 fixed names against 32 templates, including the Metal
+functions and task resume labels, and detected deliberate collisions.
+
+To repeat the Windows test in a Debian ARM64 guest with
+`/usr/bin/clang` and `/usr/bin/lld-link`, run
+
+```sh
+cargo test --release --locked --offline -p makoto-cgen --lib \
+  both_windows_images_are_reproducible_and_restrict_imports -- --ignored
+```
+
+The earlier frozen Apple ARM64 release compiler (executable SHA-256
+`52e12da5b3071b00a5d9052841edaba2b41f322442ed6540b8a51c16efa41e94`)
+replayed 2,804/2,804 pinned Norito goals. All 38 native proof tests
+passed, including both historical signed releases, independent
+verification, locked rebuilds and mutation controls. The pinned Norito
+reports matched by ID, class, goal digest and replay decision across
+both Mac builds. That service run passed all 64 acceptance tests,
+ten Core controls, two compatibility checks, eleven gate tests and 54
+source fixtures. This includes an independent 0.1 reader refusing the
+0.2 Ofuda at step 1. All 36 additional service tests and three library
+export tests passed, including a Rust caller linked under both names.
+
+The [host audit](../formal/lean/audit/S1/host_table.py) compared all
+51 Core operations to 50 declarations and the built-in wipe rule.
+All 20 changed inputs were distinguished, including four changed
+contract shapes that parse successfully. The inventory check rejected
+ten changes and the schema reader decoded all eight Core goldens.
+The loan matrix accepted 402 calls and rejected 327 with `E0652`.
+Across the 71 fixtures, 73 programs passed independent verification and
+the locked rebuild. The CLI refused 126 source edits at the expected
+open obligations. The complete S1 audit replayed 278 modules and checked
+the assumptions of 1,654 conclusions. The compiler digest matched before
+and after the run.
+
+In a separate frozen tree with Python 3.12 first on the tool path,
+`bash formal/lean/check.sh` passed the prelude, parallel dispatch,
+shift and lane checks, the CRC-16 and UTF-8 audits, the proof corpus
+and the token check. The real-goal harness checked 160 goals from
+16 programs. It closed 140 automatically and kept 20 open as expected.
+
+The first open families include general correspondence of the Rust
+validator to S1, layout and borrow derivation, emitted destructor
+effects, concurrency, and general obligation generation. These checks
+do not change the trusted checker or its proof profile.
+
+### Services frameworks and Linux on 2026-12-20
+
+Use a frozen release compiler with Python 3.12. The [framework driver](../scripts/check-services-frameworks.py)
+copies only package manifests and sources into private directories. The
+second invocation builds the JSON corpus, synchronization stress program
+and HTTP demo. It uses local loopback for the server and client.
+
+```sh
+python3.12 -B scripts/check-services-frameworks.py
+python3.12 -B scripts/check-services-frameworks.py --conformance
+python3.12 -B scripts/check-services-frameworks.py --tokio-seeds --jobs 4
+python3.12 -B scripts/check-services-frameworks.py --native-examples
+```
+
+| In-tree library | Replayed obligations | Interpreter tests and examples | Byte-identical files including the lock |
+| --- | ---: | ---: | ---: |
+| serde_json | 2,363 | 126 | 2,366 |
+| tokio | 1,677 | 196 | 1,680 |
+| actix_web | 6,004 | 499 | 6,007 |
+
+These are three separate linked inventories on Apple and Linux ARM64. The 10,044
+goals include dependencies once per package. All three unreviewed
+releases use `makoto-linear/4` with empty assumption and partial lists.
+The driver compares the ordered IDs, classes and goal digests to
+coverage and pins each inventory and source tree. Both ARM64
+repetitions disabled the witness cache for both builds, both independent
+verifications and the coverage pass. All 126 JSON cases
+also ran natively. The two networking libraries use their recorded
+interpreter worlds in the release check.
+
+The fourth command now requires complete native observations. The
+[frozen Apple ARM64 run](services-native-examples.md) matched all 821
+linked cases in each of four modes. The interpreter, checked native
+execution, ASan and TSan all passed 126 JSON, 196 Tokio and 499 Actix
+Web cases. The old harness skipped 114 Tokio and 177 Actix
+examples with `K0506`. Tokio also appears in the Actix closure, so these
+cover 177 distinct examples. The new harness observes detached values
+and still refuses values that could carry live resources. The earlier
+executable failed this gate. Repeating the full comparison on Linux
+and validating the live-resource paths remain open.
+
+The third command isolates the existing
+`spawn_and_join(10000, 256, true)` call in a temporary copy of the Tokio
+stress driver. All 16 interpreter seeds returned 20,000 result words,
+zero missing or duplicate IDs, zero lost results and zero running tasks
+at exit. This exercises different interpreter schedules. The native
+scheduler is independent of those seeds.
+
+The native application driver replayed 2,512, 1,849 and 6,080 goals
+respectively. JSON agreed on 7,575 records from 1,259 documents,
+eleven exact-object cases and ten Rust known answers. The native Tokio
+driver joined 10,000 tasks, received 32,000 channel messages and
+delivered 1,000 one-shot replies without a failed check. The HTTP demo
+passed 90 cases including keep-alive, timeout handling and
+graceful shutdown. A separate run of
+`python3.12 -IB libraries/actix_web/conformance/soak.py "$demo" 200000 16 500`
+against the first frozen checked build completed 200,000 requests on
+400 connections with zero errors. The first and last fifth median RSS
+after warm-up differed by 48 KiB. This uses the local conformance
+oracles and a checked build.
+
+The [Rust writer comparison](../scripts/check-services-json-rust.py)
+builds the actual Kasumi literal writer at `ec0e5db0` with its vendored
+serde_json 1.0.151 and the receipt and audit functions from Niue Payments
+at `d3111b81`. It takes those Git objects from the local repositories
+without using any working-tree edits. Use Python 3.12 and Rust 1.94.1
+with the [locked Rust dependencies](../scripts/services-json-rust/reference.lock)
+available offline. Supply a new path for the report.
+
+```sh
+python3.12 -IB scripts/services-json-rust/test_reference.py
+RUSTUP_TOOLCHAIN=1.94.1 python3.12 -IB scripts/check-services-json-rust.py \
+  --kasumi ../kasumi --niue-payments ../niue-payments --report "$work/writers.json"
+```
+
+The direct comparisons on Apple ARM64 use the same 1,259 documents
+for each operation. The parser decision matched for 806 acceptances
+and 453 refusals. Every jointly emitted byte sequence agreed. Four
+reader tests check valid replies, difference attribution, missing and
+extra lines, changed output, canonical input flags and error codes.
+An allocation failure cannot count as agreement on malformed JSON.
+
+| Rust writer | Identical output | Both refused | Only Makoto refused |
+| --- | ---: | ---: | ---: |
+| Kasumi literal | 711 | 453 | 95 |
+| Niue audit | 711 | 453 | 95 |
+| Niue receipt | 474 | 709 | 76 |
+
+Across the three comparisons 266 results differed on 146 distinct
+documents. For Kasumi and audit all 95 additional refusals were
+duplicate keys. Rust's generic `Value` has already collapsed them.
+The receipt writer additionally accepted documents that Makoto refused
+for duplicate keys (24), integer range (48) or a floating number (4).
+These counts use the first Makoto error for each comparison. The
+script pins the corpus and every differing document, error offset and
+Rust output digest. Add `--require-parity` to require zero differences.
+That gate remains open. The comparison uses generic JSON values.
+The separate [typed browser receipt comparison](services-niue-receipts.md)
+uses Niue's two checked Serde declarations and compares only the
+published payload. All 150 cases agreed. The two implementations produced
+18 identical payloads, refused 122 inputs in the typed reader and rejected
+10 more at the browser-safe writer limit. The Makoto application replayed
+2,517 obligations. Two clean exports produced byte-identical executables.
+Neither signature verification nor business validation is covered here.
+
+```sh
+RUSTUP_TOOLCHAIN=1.94.1 CARGO_BUILD_JOBS=1 KAMOTSU_JOBS=1 \
+  python3.12 -IB scripts/check-services-json-receipt.py \
+  --kamotsu target/release/kamotsu --report "$work/typed.json"
+```
+
+For Linux use the [two recipe commands](../examples/0.2/DEFINITION-OF-DONE.md#linux-reproduction).
+Debian 13 ARM64 and x86-64 guests on Apple ARM64 used Rust 1.97.1
+and LLVM 19.1.7. The x86-64 tools and echo programs ran under Rosetta.
+The frozen build including the linear-wrapper and symlink fixes had
+Linux toolchain fingerprint
+`a4436ba8b61a5fac8d7ed7961300de6f839dc0cfaf5425d151bdceb28714ab3f`.
+Each target reproduced the clean echo builds. Its test-signed release
+passed independent verification, all 233 witnesses, the locked rebuild,
+559 wire controls, negative approval and executable checks, 1,021 send
+schedules and two rounds of loopback trials.
+
+| Target | Echo executable SHA-256 |
+| --- | --- |
+| Linux ARM64 | `4f545b5907836432fa6dd4a2b16b2f8d1b77dcafb20323a680d7af4816a23ac7` |
+| Linux x86-64 | `aa6eef0f6807bee57804f059c30628766b793ce8bf4f48ab2ec941ce959438c8` |
+
+Both Linux guests passed 71 selected Kamotsu tests each, including 52
+source soundness cases, ten Core tests and two compatibility checks.
+Each also passed the static C runtime regression in `linux_services`.
+
+The final ARM64 Linux compiler (SHA-256
+`2c46287f6991d58a660d5649aff8813f1fbf82a0d0ac351435de234e4fa95e87`)
+also reproduced all 10,053 files in the table above. All 821 interpreter
+cases and all 126 native JSON cases passed. The Linux run started
+three concurrent invocations of the framework driver with
+`KAMOTSU_JOBS=4`, one per `--package` value. It used the driver before
+the application and package copy helpers were shared with the glibc
+test. The shared version repeated the same inventories on Apple ARM64.
+
+The preceding Linux toolchain
+`98e3abbb4521ff13456a4f67b67e42cf2f6360d22687c033dda729da2dbf8661`
+predates the linear-wrapper fix. On ARM64 it matched the three library
+inventories above, all 821 interpreter cases, 126 native JSON cases and
+10,053 reproduced files. All 16 Tokio interpreter seeds passed there too.
+The ARM64 guest also matched 112 native comparisons across all seven
+services packages and 16 seeds each. The library locked rebuild in this
+earlier run could reuse witnesses. The independent verifier ran without
+the cache.
+The JSON application passed all 7,575 records on both guests. The full
+Tokio application replayed 1,849 goals on both and then hit `K0102`
+and `C0712`. Its linked TLS calls require OpenSSL. The static Linux
+`/2` recipe currently admits embedded components only.
+
+For the [supplementary application tests](../scripts/check-services-glibc.py)
+use a Linux glibc host with Clang, LLD, OpenSSL 3 development headers
+and curl.
+
+```sh
+cargo build --release --locked --offline -p makotoc
+/usr/bin/python3 -B scripts/check-services-glibc.py
+```
+
+The Debian ARM64 compiler (SHA-256
+`bc1d18bfa8a9152b8deb450efa963afc6ce103a3096aa5268fd3777a0f70aea4`)
+verified all 1,849 Tokio and 6,080 Actix application obligations with
+zero cache hits. The checked C matched the Mac emissions by SHA-256.
+With glibc 2.41, Clang and LLD 19.1.7 and OpenSSL 3.5.9, both programs
+passed the task, message and HTTP checks above. The two x86-64 Linux
+programs passed the same checks under Rosetta using the Mac emissions,
+Clang's Linux x86-64 target and Debian's x86-64 libraries. This exercises
+the system allocator and installed TLS library. The static `/2` release
+and x86-64 compiler checks for these applications remain open.
+
+The [runtime regression](../crates/makoto-cgen/tests/linux_services.rs)
+caught an incorrect error for a final symlink in directory mode 7.
+Linux still enforces `RESOLVE_NO_SYMLINKS` for every component. Both
+guest architectures passed the glibc host contracts with TLS and BLS
+in both execution modes, plain and under ASan with UBSan and TSan.
+The static musl and mimalloc scheduler stress runs are separate.
+
+First open families include a single final compiler revision through
+every Linux fixture and package sanitizer, full native example coverage,
+general framework contracts and the external repositories, typed
+requests to the deployed Rust services, physical x86-64 performance
+and independent review. Guest timings do not establish those performance
+gates. The [workflow](../.github/workflows/kamotsu-package-tests.yml)
+defines further jobs. Local results do not attest a hosted workflow run.
+
+For the [P4 offline checks](../crates/makoto-cgen/benchmarks/reconciliation/linux.md)
+use the grouped and count archives and their original x86-64 pairs.
+
+```sh
+bench=crates/makoto-cgen/benchmarks/reconciliation
+e=target/services-02
+b="$e/7f2d9dfc-grouped"
+v="$e/7f2d9dfc-validation"
+grouped="$e/7f2d9dfc-grouped-p4-linux-x86_64/p4"
+count="$e/7f2d9dfc-closure-p4-linux-x86_64/p4"
+python3.12 -OB "$bench/room_linux.py" --archive "$b" --grouped
+python3.12 -OB "$bench/room_linux.py" --archive "$v" --count
+python3.12 -OB "$bench/p4_build.py" --archive "$b" --check --out "$grouped"
+python3.12 -OB "$bench/p4_build.py" --archive "$v" --count --check --out "$count"
+python3.12 -OB "$bench/p4_native_tests.py" --archive "$b" --pair "$grouped"
+python3.12 -OB "$bench/p4_native_tests.py" --archive "$v" --count --pair "$count"
+```
+
+Both archives and pairs passed validation. The grouped checks rejected
+eight controls and the count checks rejected 33. These commands inspect
+the retained evidence without executing the Linux payloads.
 
 ### S1 execution and obligation generation on 2026-12-19
 
@@ -913,6 +2897,255 @@ done
   leanchecker audit.WideDivision
 )
 ```
+
+### ARM64 instruction bodies on 2026-12-20
+
+The [body replay](../formal/native/reconciliation/decode-bodies.md)
+extends the fixed retail trajectory below. Set `bundle` to the unpacked
+correspondence evidence directory and use the pinned Lean 4.30.0 binaries.
+
+```sh
+d=formal/native/reconciliation
+python3.12 -OB "$d/decode_bodies.py" --bundle "$bundle/trajectory.json" \
+  --bodies "$bundle/bodies.json" --effects "$bundle/effects.json" \
+  --lean-bin "$LEAN_BIN" --jobs 3
+LEAN_BIN="$LEAN_BIN" MAKOTO_TEST_CORRESPONDENCE="$bundle" \
+  python3.12 -OB "$d/decode_tests.py" -v
+```
+
+A staged clean run checked 809 Lean modules and 4,726 assumption
+reports. Each module was compiled and replayed with `leanchecker`.
+The final source closure and all report hashes matched. Both groups
+of eight tests passed. A fresh observation reproduced all three files
+`bodies.json`, `effects.json` and `arm64/observations.json` byte for byte.
+
+Both projected decoders reach the same live invocation at all 971 sites.
+The normal execution audit covers 62 decoder pairs, 35 execution pairs,
+808 distinct requests and 1,455 paths. It rejects 22 body edits and
+39 changes to the storage types in `ConditionHolds`. Lean
+checks 15 families of differing argument computations, all 256 flag-test
+inputs, six altered flag programs and the [adder](../formal/native/reconciliation/carry-body.md).
+It recovers the next PC and link writes at every covered branch and
+matches read and write byte counts at each of the 20,069,979 steps.
+The [register proof and C probe](../formal/native/reconciliation/register-body.md)
+cover five helper pairs and 704 combinations of register, width and part.
+The [scratch audit](../formal/native/reconciliation/body-scratch.md)
+checks 1,683 named cells, 2,397 in-place updates and 11 altered histories.
+
+[Prefix.arbitrary](../formal/native/reconciliation/ConditionPrefix.lean)
+allows arbitrary flat initial states and budgets through the first
+unsupported fetch or unsuccessful modeled instruction. The
+[successor census](../formal/native/reconciliation/ConditionCensus.lean)
+finds 71 possible exits to 15 additional addresses and five
+register-dependent returns. The [execution proof](../formal/native/reconciliation/ConditionCoverage.lean)
+relates each step to its event tree and proves that an outside PC after
+a nonempty prefix is among the 15 addresses or came from the link
+register on a return. The next proofs must close that boundary,
+relate the readers and helper calls to the full Sail and C semantics,
+and establish exact memory addresses, values and all hidden effects.
+Physical storage, faults and the uninstrumented observer remain open.
+
+### ARM64 retail trajectory on 2026-12-20
+
+[Reproduction and source identities](../formal/native/reconciliation/retail-trajectory.md)
+describe the self-contained Lean 4.30.0 run. Set `bundle` to the
+unpacked evidence directory.
+
+```sh
+d=formal/native/reconciliation
+python3.12 -OB "$d/trajectory.py" --bundle "$bundle/trajectory.json" \
+  --lean-bin "$LEAN_BIN" --jobs 3 --handlers
+LEAN_BIN="$LEAN_BIN" MAKOTO_TEST_TRAJECTORY="$bundle/trajectory.json" \
+  python3.12 -OB "$d/trajectory_tests.py"
+```
+
+Lean and leanchecker replayed 754 modules with 4,580 dependency reports.
+A fresh export from the guarded run reproduced all 141,285,442 source
+bytes. The eight archive and refusal tests include changed code, data,
+claims and a rejected false reflexivity proof. The fixed input has
+one million rows across 16 vector calls. The 20,068,507 vector steps
+and 1,472 caller steps give the full 20,069,979-step run. The kernel
+now derives the branches, all row predicates, seven totals, return PC
+and 96 published bytes from the loaded state. It does not need a native
+trajectory verdict, a row-validity premise or a checkpoint hypothesis.
+
+[Flat.everyStep and Flat.retail](../formal/native/reconciliation/TrajectoryLoaded.lean)
+also use one writable memory for code, inputs, stack and result.
+The flat step has no PC-dependent access restrictions or publication
+schedule. The proof confines stores at every step to the stack and,
+in the last 34 instructions, the publication buffer. Each decoder
+choice and every surrounding memory give the same reached effects.
+
+The [direct handler proof](../formal/native/reconciliation/retail-trajectory.md#direct-handlers-for-every-reached-site)
+adds 12 modules and 60 dependency reports. A clean run with ten workers
+rebuilt all 766 modules and matched all 4,640 reports. Exactly one projected
+handler group applies at each of the 971 sites. These comprise 116
+branches, 181 integer additions and subtractions, 185 other scalar
+operations, 166 SIMD instructions and 323 load/store instructions.
+Both decoder projections use positional operands directly. The proof
+also confines every data load, byte by byte, to a source column,
+pointer, header or the stack. The shared effect bodies are manual
+specializations.
+Proving the extraction and execution of
+the full Sail and C handlers, all hidden effects and the wire observer
+remains open. The boot state is pinned. The loader, external calls,
+failures, interrupts and other inputs require further proofs.
+
+### ARM64 entry lifetimes on 2026-12-20
+
+Use the [entry and sampler commands](../formal/native/reconciliation/heap-prefix.md#reproduction)
+after preparing the step build and the boot request. To replay archived
+captures, use new output directories and pass only the run, output
+and Lean binary paths.
+
+```sh
+d=formal/native/reconciliation
+"$py" -OB "$d/sail_heap_prefix.py" --run "$bundle/heap/live" \
+  --output "$work/entry-proof" --lean-bin "$LEAN_BIN"
+"$py" -OB "$d/sail_heap_bank.py" --run "$bundle/heap/bank" \
+  --output "$work/bank-proof" --lean-bin "$LEAN_BIN"
+```
+
+The separate 96-step run covered 442,036 events, 12,483 lifetime
+records, 113 resizes, 28 borrowed stack headers and 1,888 persistent
+register reservations. The 13 modules produced 116 dependency reports.
+After revising proof composition, the audit retained 11 byte-identical
+checked modules, replayed the other two and rechecked all source hashes
+and logs. The sampler audit checked 10 modules and 99 dependency reports.
+All 3,072 observed vector samples took the zero-used-limb path. The
+reader rejected 1,568 single-bit changes to the two executable slices.
+All 12 controls passed. The remaining 20,069,883 instructions still
+need transient coverage. The C hooks, monitor identities, acquisition,
+other GMP routines and allocator internals remain trusted.
+
+### ARM64 decoder and path checks on 2026-12-20
+
+Use the [grouped environment](../formal/native/reconciliation/grouped-arm64.md#reproduction)
+and the same pinned snapshot and source pair as the [guarded replay](#guarded-arm64-retail-replay-on-2026-12-20).
+The [reader tests](../formal/native/reconciliation/sail_correspondence_tests.py)
+require the two environment variables below.
+
+```sh
+d=formal/native/reconciliation
+e=target/services-02
+guarded="$e/niuepay-machine/retail-steps"
+"$py" -OB "$d/step_replay.py" --evidence "$e" --snapshot "$work/armv9.c.gz" \
+  --sail-source "$sail" --archive "$guarded/run" --lean-bin "$LEAN_BIN" \
+  --jobs 5 --correspondence --output "$work/branch-check"
+MAKOTO_TEST_SAIL_SOURCE="$sail" MAKOTO_TEST_SAIL_SNAPSHOT="$work/armv9.c.gz" \
+  "$py" -OB "$d/sail_correspondence_tests.py"
+MAKOTO_TEST_STEP_RUNNER="$work/branch-check/retail/lean/check-steps" \
+  MAKOTO_TEST_STEP_RUN="$guarded/run" "$py" -OB "$d/step_replay_tests.py"
+```
+
+The [extended qualification](../formal/native/reconciliation/grouped-arm64.md#decoder-arguments-branch-paths-and-the-observer)
+adds 129 theorem reports across 31 modules checked by Lean 4.30.0 and
+leanchecker. The readers passed eight tests and the step harness passed
+twelve. The independent baseline reproduced the previous archive report
+byte for byte. The combined run covers 123 modules and 802 theorem
+reports including the seed qualification. The six ordinary A64 groups
+contain 1,036 projected handlers with
+5,761 positional fields. All 971 retail sites select ordinary clauses.
+Seventeen have overlapping masks. At 116 branch sites the projected
+normal effects agree for arbitrary register files and memory. The kernel
+verified 183,729 branch occurrences, legal control transfers and balanced
+returns along the 20,069,979-step path, without expanding its repeated
+pieces into a native run.
+
+For all 17 even pieces the [caller proof](../formal/native/reconciliation/SailEntry.lean)
+computes the data-dependent trajectory in the kernel. It matched
+1,472 instructions, 107,714 packet bytes, 826 register changes,
+2,488 data bytes read and 2,992 written. Each ending PC, all 97 slots,
+4,096 stack bytes and 96 publication bytes agreed with the recording.
+The first 96 steps use the boot request. Each later piece assumes
+the previous vector-processing piece's recorded exit. The final
+34 instructions include all 96 published bytes and the return to the
+sentinel. Each piece has a theorem removing the observations and PC
+list from its computation. The 37 controls include missing and altered
+records, a zero capture pointer or header and an early publication.
+The [reader](../formal/native/reconciliation/sail_entry.py) supplying the
+literals remains trusted.
+
+[SailReplay](../formal/native/reconciliation/SailReplay.lean) preserves
+the trace and 96 output bytes under branch replacement given a configured
+bank, successful replay and the [reference record](../formal/native/reconciliation/RetailEnd.lean)
+with the opening, complete PC schedule and 33 checkpoints.
+[SailObserver](../formal/native/reconciliation/SailObserver.lean)
+recovers the ordered callbacks and 97 register slots under the stated
+sampling and serialization premises. This packet-by-packet comparison
+uses native replay. The [full execution](#arm64-retail-trajectory-on-2026-12-20)
+independently computes the trajectory in the kernel. Proving the readers,
+C execution, remaining handlers, hidden effects and complete
+instrumentation remains open.
+
+### ARM64 transient storage on 2026-12-20
+
+[Capture commands and assumptions](../formal/native/reconciliation/grouped-arm64.md#allocation-lifetimes-within-one-instruction)
+for the two separate first-instruction runs are in the grouped study.
+Recheck retained inputs as data with fresh proof directories.
+
+```sh
+d=formal/native/reconciliation
+a=target/services-02/niuepay-machine/retail-correspondence
+"$py" -OB "$d/sail_heap_transient.py" --run "$a/transient" \
+  --output "$work/transient-proof" --lean-bin "$LEAN_BIN"
+MAKOTO_TEST_TRANSIENT_RUN="$a/transient" MAKOTO_TEST_TRANSIENT_LEAN="$work/transient-proof/lean" \
+  MAKOTO_TEST_LEAN_BIN="$LEAN_BIN" "$py" -OB "$d/sail_heap_transient_tests.py"
+"$py" -OB "$d/sail_heap_gmp.py" --run "$a/gmp-resize" \
+  --output "$work/gmp-proof" --lean-bin "$LEAN_BIN" --mutations
+```
+
+The two transient captures reproduced the same 3,890-event schedule.
+The reader compared 73,016 live blocks before and 73,647 after the SUB.
+The projection includes 928 touched IDs, 689 fresh allocations, 58 frees,
+63 resizes (62 in place), 185 vector checks, 22 initializations and
+2,810 header checks including 156 zero-capacity cases. There were 120
+lifetimes absent from both boundary snapshots. Lean and leanchecker
+accepted 117 reports across 15 modules including the earlier 12 modules.
+All five transient tests passed. [The GMP audit](../formal/native/reconciliation/HeapGmp.lean)
+added four reports from two modules for the reached 22 of 36 helper words.
+The reader rejected 12 metadata changes and all 1,152 helper bit flips.
+The body digest is an input check. The model interprets four reads, a
+normally returning allocation callback and two header stores for the
+resize from eight to sixteen bytes.
+
+First open families include C provenance through allocation and address
+reuse, proof of the instrumentation, the allocator implementation, the
+GMP caller, stack and other helpers, failure paths and later instructions.
+The monitored identifiers are external to raw C pointers.
+
+### Standalone kernel replay on 2026-12-20
+
+The [kernel replay tool](../formal/native/reconciliation/retail_kernel.py)
+checks the generated and handwritten Lean sources without a Sail binary,
+native step runner, solver, recorded instruction stream or archived
+`.olean` files. It uses Python 3.12 and the pinned Lean 4.30.0 tools.
+Use the three fresh output directories from the caller and heap commands
+above for the export. When the source bundle is available, only the
+second invocation is needed.
+
+```sh
+d=formal/native/reconciliation
+python3.12 -B "$d/retail_kernel.py" --lean-bin "$LEAN_BIN" --jobs 3 \
+  --retail "$work/branch-check/retail/lean" --transient "$work/transient-proof/lean" \
+  --gmp "$work/gmp-proof/lean" --bundle "$work/retail-kernel.json"
+python3.12 -B "$d/retail_kernel.py" --lean-bin "$LEAN_BIN" --jobs 3 \
+  --bundle "$work/retail-kernel.json"
+MAKOTO_TEST_RETAIL_KERNEL="$work/retail-kernel.json" python3.12 -B "$d/retail_kernel_tests.py"
+```
+
+The tool checks the entire source bundle against SHA-256
+`fd3f1dc1c66d1b9e78b9d2f092abcb8e0c69861298815e92f0203690be9f8fe2`
+before parsing or compiling it. The three reader tests reject malformed
+files and six changes to the pinned sources, including substitution of
+two similarly named modules from another capture. The three independent
+directories cover 123, 15 and two
+modules respectively. Their 802, 117 and four dependency reports include
+overlap. Two captures have distinct data for the same module names.
+The replay checks the transitive dependencies against a second pin after
+Lean and leanchecker finish. It preserves all original hypotheses.
+Evidence extraction and the open proof families in the two audits above
+remain separate.
 
 ### Guarded ARM64 retail replay on 2026-12-20
 

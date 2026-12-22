@@ -3,7 +3,7 @@ import audit.NativeProof.LoopCutSource
 /-! Loop cut facts in an abstract local-slot semantics of rules-1 Core blocks.
 
 At a `while` statement Ukehi gives a fresh version to each local of the
-modified set of the head and body that `init_after` selects and that has a
+modified set of the head and body that `initialization::pre_head` selects and that has a
 version, drops the version of every other modified local (or it was already
 absent), and keeps every other version and every fact gathered before the loop
 (`while_` in symex.rs, ch. 04 §2.6). This module gives conditional results
@@ -34,8 +34,10 @@ meant to admit, for validated 0.1 Core and normal completion, every caller-slot
 effect of `makoto-interp` (checked by code comparison only). The rules-1
 admission scan excludes payload bindings, transfers to outer loops and the
 other 0.2 forms. The model observes the value held by a slot, so switching
-a whole aggregate from private to shared storage on a copy or shared loan
-leaves the observed slot unchanged. Exclusive loans are compared after
+a whole aggregate between private, borrowed and shared storage on a copy or loan
+leaves the observed slot unchanged. The direct recursive fold fast path
+excludes loops and mutable loans by eligibility. A completed call still
+writes its destination. Exclusive loans are compared after
 `complete_call` commits each write. The written values are
 arbitrary, every branch, arm and loop exit is allowed, an assignment or `&mut`
 argument may replace its whole root, every ghost step may be skipped, and the
@@ -47,7 +49,7 @@ supplying the abstract `covers` premise from Rust's set needs that inclusion
 under a slot translation, and Lean itself only uses the supplied premise.
 Binder identities are a counter (`Sym.next`), not Rust's `names::version`
 strings with typed carriers; `alloc` cannot fail here.
-`preInit` is an arbitrary predicate: the soundness of Rust's `init_after`, the
+`preInit` is an arbitrary predicate: the soundness of Rust's `initialization::pre_head`, the
 type, slice-length and invariant facts added after the cut, the translation of
 Rust terms into `Sim`, and the choice between checked and erased ghost
 execution for entry simulation are outside this module.
@@ -445,7 +447,7 @@ def setCur (S : Sym V) (l : Nat) (x : Option (Valuation V → V)) : Sym V :=
   { S with cur := fun k => if k = l then x else S.cur k }
 
 /-- A modified local gets a fresh version at the cut when it is selected by the
-supplied `preInit` (Rust's `pre_init`, computed by `init_after`) and has a
+supplied `preInit` (Rust's `cut_mask.keeps`) and has a
 version before the loop. -/
 def chosen (preInit : Nat → Bool) (S : Sym V) (l : Nat) : Bool :=
   (if checkInit then preInit l else true) && (S.cur l).isSome

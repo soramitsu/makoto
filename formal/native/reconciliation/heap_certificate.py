@@ -98,14 +98,14 @@ def witnesses(rows, previous):
             for i, row in enumerate(rows)]
 
 
-def expression(words):
-    """Balance the table lookup tree. Extraction reads only the low 656 bits."""
+def expression(words, bits=BITS):
+    """Balance the table lookup tree. Extraction reads only the low bits of one record."""
     def subtree(lo, hi):
         if hi-lo <= 64:
-            data = sum(words[i] << (BITS*(i-lo)) for i in range(lo, hi))
-            check(all((data >> (BITS*(i-lo))) % (1 << BITS) == words[i] for i in range(lo, hi)),
+            data = sum(words[i] << (bits*(i-lo)) for i in range(lo, hi))
+            check(all((data >> (bits*(i-lo))) % (1 << bits) == words[i] for i in range(lo, hi)),
                   "invalid packed block")
-            return f"({hex(data)} >>> ({BITS}*(i-{lo})))"
+            return f"({hex(data)} >>> ({bits}*(i-{lo})))"
         mid = (lo+hi)//2
         return f"(if i < {mid} then {subtree(lo,mid)} else {subtree(mid,hi)})"
     return subtree(0, len(words))
@@ -350,11 +350,15 @@ def proof_inputs(path, *, samples=SAMPLES, first=False, epoch=False):
 
 
 def qualify(path, output, lean_bin, *, samples=SAMPLES, first=False, epoch=False):
+    sources, prints, report = proof_inputs(path, samples=samples, first=first, epoch=epoch)
+    return check_sources(sources, prints, report, output, lean_bin)
+
+
+def check_sources(sources, prints, report, output, lean_bin):
     if __package__:
         from . import residual_verify
     else:
         import residual_verify
-    sources, prints, report = proof_inputs(path, samples=samples, first=first, epoch=epoch)
     output.mkdir()
     out = output/"lean"
     out.mkdir()

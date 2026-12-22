@@ -54,7 +54,8 @@ ENUMS = {
 HOST = """Arg Open Read ReadAt Write Sync Close Temporary Mkdir Link Unlink DirNext Sleep SteadyMs
 UnixSeconds Wipe Random Connect TlsVerified TlsConnect TlsPeerDer X25519Public X25519Shared
 MlKem768Public MlKem768Decap MlDsa65Verify ChachaSeal ChachaOpen Argon2id BlsSign FileSnapshot
-EnvGet UnixMs SleepUntil Listen LocalPort Accept Recv Send Shutdown NetClose TlsClient TlsAlpn TlsServer"""
+EnvGet UnixMs SleepUntil Listen LocalPort Accept Recv Send Shutdown NetClose TlsClient TlsAlpn TlsServer
+HardenProcess FileStat TlsServerNoClientAuth TcpNodelay UnixConnect PathStat SignalWait"""
 HEAP = """VecNew VecTryReserve VecPush VecPop VecInsert VecRemove VecSwapRemove VecTruncate
 VecExtendFromSlice VecReverse VecCapacity SliceSwap BoxTryNew SharedTryNew SharedClone MemReplace MemSwap"""
 ENV = "VecEnvCopy EnvLookup"
@@ -158,6 +159,8 @@ def check(controls: bool = False):
     verify(files)
     mutations = [
         ("exec", "pub enum StmtKind {", "pub enum StmtKind { Extra,", "StmtKind"),
+        ("host", 'SignalWait => "os_signal_wait"', 'Extra => "os_signal_wait"', "HostOp"),
+        ("Host", "| tlsServerNoClientAuth", "| extraTls", "Host.Record"),
         ("intrinsics", 'VecPush => "vec_push"', 'VecPush => "vec_append"', "HeapOp"),
         ("contracts", "pub fn vec_new<", "pub fn vec_other<", "standard intrinsic contracts"),
         ("Words", "| shlWrap", "", "Words.Binary"),

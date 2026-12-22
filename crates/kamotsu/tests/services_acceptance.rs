@@ -196,21 +196,37 @@ fn passed_cases(run: &Run, mode: &str) -> Vec<(String, String)> {
     cases
 }
 
-/// `kamotsu test --native` agrees with the interpreter for scheduler seeds 0 to 15, and the
-/// AddressSanitizer and ThreadSanitizer builds are clean (09 §7 items 5 and 6).
-fn native_agrees_and_sanitizers_clean(name: &str) {
-    require(&[&NATIVE_TOOLS]);
-    let (_d, pkg) = acceptance_copy(name, deps(name));
+/// `kamotsu test --native` agrees with the interpreter for scheduler seeds 0 to 15.
+fn native_agrees(name: &str, pkg: &std::path::Path) {
     for seed in 0..16 {
         let seed = seed.to_string();
-        let reference = k(&pkg, &["test", "--sched-seed", &seed]);
+        let reference = k(pkg, &["test", "--sched-seed", &seed]);
         assert_eq!(reference.code, 0, "{name} seed {seed}: {}", reference.summary());
         let expected = passed_cases(&reference, "interpreter");
-        let native = k(&pkg, &["test", "--native", "--sched-seed", &seed]);
+        let native = k(pkg, &["test", "--native", "--sched-seed", &seed]);
         assert_eq!(native.code, 0, "{name} seed {seed}: {}", native.summary());
         assert_eq!(passed_cases(&native, "interpreter"), expected, "{name} seed {seed}");
         assert_eq!(passed_cases(&native, "native"), expected, "{name} seed {seed}");
     }
+}
+
+/// Linux's static musl recipe supports the seed sweep. Sanitizer builds of
+/// generated packages require the separate Xcode qualification.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "enabled by lane L10a: requires the host native release tools"]
+fn linux_native_seed_sweep() {
+    require(&[&NATIVE_RELEASE_TOOLS]);
+    for (name, dependencies) in PACKAGES {
+        let (_d, pkg) = acceptance_copy(name, dependencies);
+        native_agrees(name, &pkg);
+    }
+}
+
+fn native_agrees_and_sanitizers_clean(name: &str) {
+    require(&[&NATIVE_TOOLS]);
+    let (_d, pkg) = acceptance_copy(name, deps(name));
+    native_agrees(name, &pkg);
     let r = k(&pkg, &["test", "--native", "--sanitize"]);
     assert_eq!(r.code, 0, "{name}: test --native --sanitize: {}", r.summary());
     let expected = passed_cases(&r, "interpreter");
@@ -1129,10 +1145,17 @@ fn echo_release_is_reproducible() {
     let mut builds = Vec::new();
     for _ in 0..2 {
         let (_d, pkg) = acceptance_copy("echo", &["net"]);
-        let r = k(&pkg, &["build", "--release", "--unreviewed"]);
-        assert_eq!(r.code, 0, "build --release: {}", r.summary());
-        let (ofuda, binary) = released_executable(&pkg, "echo");
-        builds.push((std::fs::read(binary).unwrap(), std::fs::read(ofuda).unwrap()));
+        let (ofuda, binary) = released_and_verified(&pkg, "echo", "Kotowari.toml");
+        let lock = std::fs::read(pkg.join("Kamotsu.lock")).unwrap();
+        let evidence: std::collections::BTreeMap<_, _> = std::fs::read_dir(ofuda.with_extension("evidence"))
+            .unwrap()
+            .map(|entry| {
+                let file = entry.unwrap();
+                (file.file_name(), std::fs::read(file.path()).unwrap())
+            })
+            .collect();
+        assert!(!evidence.is_empty(), "echo published no witnesses");
+        builds.push((lock, std::fs::read(binary).unwrap(), std::fs::read(ofuda).unwrap(), evidence));
     }
     assert!(builds[0] == builds[1], "two release builds of echo differ");
 }

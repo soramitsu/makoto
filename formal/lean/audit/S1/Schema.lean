@@ -435,6 +435,13 @@ private def HostOp.wire : Wire HostOp where
     | .str "TlsClient" => some .TlsClient
     | .str "TlsAlpn" => some .TlsAlpn
     | .str "TlsServer" => some .TlsServer
+    | .str "HardenProcess" => some .HardenProcess
+    | .str "FileStat" => some .FileStat
+    | .str "TlsServerNoClientAuth" => some .TlsServerNoClientAuth
+    | .str "TcpNodelay" => some .TcpNodelay
+    | .str "UnixConnect" => some .UnixConnect
+    | .str "PathStat" => some .PathStat
+    | .str "SignalWait" => some .SignalWait
     | _ => none
   emit := fun
     | .Arg => .str "Arg"
@@ -481,6 +488,16 @@ private def HostOp.wire : Wire HostOp where
     | .TlsClient => .str "TlsClient"
     | .TlsAlpn => .str "TlsAlpn"
     | .TlsServer => .str "TlsServer"
+    | .HardenProcess => .str "HardenProcess"
+    | .FileStat => .str "FileStat"
+    | .TlsServerNoClientAuth => .str "TlsServerNoClientAuth"
+    | .TcpNodelay => .str "TcpNodelay"
+    | .UnixConnect => .str "UnixConnect"
+    | .PathStat => .str "PathStat"
+    | .SignalWait => .str "SignalWait"
+
+example (op : HostOp) : HostOp.wire.read (HostOp.wire.emit op) = some op := by
+  cases op <;> rfl
 
 private def Intrinsic.wire : Wire Intrinsic where
   read := fun

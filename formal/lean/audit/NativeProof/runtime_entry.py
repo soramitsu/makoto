@@ -16,7 +16,7 @@ ROOT = HERE.parents[3]
 # Shared with the token-based check of the complete machine initializer.
 MACHINE_INIT = """
         let alloc_seed=match options.alloc_failure{AllocFailure::Seed(s)=>s,_=>0,};
-        Machine{p,limits,check,reduction:None,coverage,input:None,stream:None,err_stream:None,out:Vec::new(),err:Vec::new(),
+        Machine{p,limits,explicit_call_depth:true,check,reduction:None,coverage,input:None,stream:None,err_stream:None,out:Vec::new(),err:Vec::new(),
             steps:0,workspace_bytes:0,rec:Recorder{max:limits.max_records,..Recorder::default()},
             memo:Memo::default(),mut_entry_needed:BTreeMap::new(),owning_locals:Vec::new(),consts:BTreeMap::new(),
             alloc_failure:options.alloc_failure,alloc_rng:crate::sched::SplitMix64::new(alloc_seed^0xa110_c0de),
@@ -40,7 +40,7 @@ def lift(machine, api, value, kernel):
 
     exact(
         machine,
-        "pub(crate) fn bind_arguments(p: &Program, f: FnId, args: &[Value], ghost_args: &[SpecValue]) -> Result<Vec<Slot>, Error> {",
+        "pub(crate) fn bind_arguments<'p>(p: &Program, f: FnId, args: &'p [Value], ghost_args: &[SpecValue]) -> Result<Vec<Slot<'p>>, Error> {",
         """
         let func=p.fns.get(f.index()).ok_or(Error::NoSuchFunction(f))?;
         if func.intrinsic.is_some() {return Err(Error::BadArguments(format!("{} is an intrinsic",func.name)));}
@@ -51,9 +51,11 @@ def lift(machine, api, value, kernel):
         let(mut a,mut g)=(args.iter(),ghost_args.iter());let mut slots=Vec::new();
         for(k,prm) in func.params.iter().enumerate(){let ty=&func.locals[prm.local.index()].ty;
         if prm.mode==ParamMode::Ghost{slots.push(Slot::Ghost(g.next().cloned().unwrap_or(SpecValue::Unit)));}
-        else{let v=a.next().cloned().unwrap_or(Value::Unit);
-        if !fits(p,&v,ty){return Err(Error::BadArguments(format!("argument {k} of {} does not fit its type",func.name)));}
-        slots.push(Slot::Val(v));}} Ok(slots)
+        else{let v=a.next().unwrap_or(&Value::Unit);
+        if !fits(p,v,ty){return Err(Error::BadArguments(format!("argument {k} of {} does not fit its type",func.name)));}
+        slots.push(if prm.mode == ParamMode::Ref && matches!(v,Value::Struct(..)) {
+             Slot::Borrowed(v)
+        } else { Slot::Val(v.clone()) });}} Ok(slots)
         """,
     )
     exact(
@@ -68,7 +70,8 @@ def lift(machine, api, value, kernel):
     exact(
         api,
         "fn machine(&self) -> exec::Machine<'_> {",
-        "exec::Machine::with_options(self.program,self.limits,self.check_contracts,self.coverage(),&self.options)",
+        """let mut machine=exec::Machine::with_options(self.program,self.limits,self.check_contracts,self.coverage(),&self.options);
+        machine.explicit_call_depth=self.explicit_call_depth;machine""",
     )
     exact(
         api,
@@ -77,7 +80,7 @@ def lift(machine, api, value, kernel):
     )
     exact(
         machine,
-        "pub(crate) fn run_function(mut self, fid: FnId, params: Vec<Slot>, check_requires: bool) -> Result<Run, Error> {",
+        "pub(crate) fn run_function(mut self, fid: FnId, params: Vec<Slot<'p>>, check_requires: bool) -> Result<Run, Error> {",
         """
         let f=self.p.fns.get(fid.index()).ok_or(Error::NoSuchFunction(fid))?;
         if self.check && check_requires {let env=Env::new(&params,Some(&params));
@@ -104,7 +107,7 @@ def lift(machine, api, value, kernel):
         Ok(Self::unvalidated(program))
     """)
     frame_method(api, "fn unvalidated(program:", """
-        Interpreter{program,limits:Limits::default(),check_contracts:true,constants:OnceLock::new(),
+        Interpreter{program,limits:Limits::default(),explicit_call_depth:false,check_contracts:true,constants:OnceLock::new(),
         coverage:None,options:RunOptions::default(),}
     """)
     frame_method(api, "fn coverage(&self)", "self.coverage.as_ref()")
@@ -138,7 +141,7 @@ def lift(machine, api, value, kernel):
             "",
         ),
         (
-            "fn rvalue(&mut self, fr: &mut Frame<'p>, s: &Stmt, dst: LocalId, rv: &Rvalue) -> X<Slot> {",
+            "fn rvalue(&mut self, fr: &mut Frame<'p>, s: &Stmt, dst: LocalId, rv: &Rvalue) -> X<Slot<'p>> {",
             "",
             "match rv {",
             ".map(Slot::Val)",
@@ -147,15 +150,57 @@ def lift(machine, api, value, kernel):
         contents = block(machine, signature)[len(signature) : -1]
         if compact(contents) != compact(prefix + block(contents, dispatch) + suffix):
             raise ValueError("changed execution before or after the Core opcode")
-    fits = body(value, "pub fn fits(p: &Program, v: &Value, t: &Ty) -> bool {")
-    for arm in [
-        "(Ty::Unit,Value::Unit)|(Ty::Bool,Value::Bool(_))=>true,",
-        "(Ty::Int(it),Value::Int(x,vt))=>it==vt&&it.contains(*x),",
-        "(Ty::Array(e,n),Value::Array(xs))=>xs.len()==*n as usize && xs.iter().all(|x|fits(p,x,e)),",
-        "(Ty::Slice(e),Value::Array(xs))=>xs.iter().all(|x|fits(p,x,e)),",
-    ]:
-        if compact(arm) not in fits:
-            raise ValueError("changed kernel argument fit test")
+    # CoreDecode.type admits only scalar, word array and word slice locals.
+    # No such argument can enter the indirect child queue or yield a struct.
+    exact(value, "pub fn fits(p: &Program, v: &Value, t: &Ty) -> bool {", """
+        let mut pending = Vec::new();
+        if !shape(p, v, t, &mut pending) { return false; }
+        while let Some((values, ty)) = pending.pop() {
+            if !values.iter().all(|x| shape(p, x, ty, &mut pending)) { return false; }
+        }
+        true
+    """)
+    exact(value, "fn shape<'a>(p: &'a Program, v: &'a Value, t: &'a Ty, pending: &mut Vec<(&'a [Value], &'a Ty)>) -> bool {", """
+        match (strip(p,t),v) {
+            (Ty::Unit,Value::Unit)|(Ty::Bool,Value::Bool(_)) => true,
+            (Ty::Int(it),Value::Int(x,vt)) => it==vt && it.contains(*x),
+            (Ty::Int(it),Value::Big(x,vt)) => it==vt && it.contains_big(x) && x.to_i128().is_none(),
+            (Ty::Enum(id),Value::Enum(id2,i)) => {
+                id==id2 && matches!(p.types.get(id.index()),Some(TypeDef::Enum(e))
+                    if (*i as usize)<e.variants.len() && e.payload(*i).is_empty())
+            }
+            (Ty::Enum(id),Value::Variant(id2,i,xs)) => {
+                id==id2 && !xs.is_empty() && matches!(p.types.get(id.index()),Some(TypeDef::Enum(e))
+                    if (*i as usize)<e.variants.len() && e.payload(*i).len()==xs.len()
+                    && e.payload(*i).iter().zip(xs).all(|(t,x)| shape(p,x,t,pending)))
+            }
+            (Ty::Array(e,n),Value::Array(xs)) => xs.len()==*n as usize && xs.iter().all(|x|shape(p,x,e,pending)),
+            (Ty::Slice(e),Value::Array(xs)) => xs.iter().all(|x|shape(p,x,e,pending)),
+            (Ty::Vec(e),Value::Vec(xs,cap)) => { pending.push((xs,e)); xs.len() as u64 <= *cap }
+            (Ty::Box(e),Value::Box(x)) => { pending.push((std::slice::from_ref(x.as_ref()),e)); true }
+            (Ty::Shared(e),Value::Shared(x)) => { pending.push((std::slice::from_ref(x.as_ref()),e)); true }
+            (Ty::Mutex(_),Value::Mutex(_))|(Ty::Atomic(_),Value::Atomic(_))|(Ty::Task(_),Value::Task(_)) => true,
+            (Ty::Option(e),Value::Option(o)) => o.as_ref().is_none_or(|x|shape(p,x,e,pending)),
+            (Ty::Struct(id),Value::Struct(id2,xs)) => {
+                id==id2 && matches!(p.types.get(id.index()),Some(TypeDef::Struct(s))
+                    if s.fields.len()==xs.len() && s.fields.iter().zip(xs).all(|(f,x)|shape(p,x,&f.ty,pending)))
+            }
+            _ => false,
+        }
+    """)
+    exact(value, "pub(crate) fn strip<'t>(p: &'t Program, t: &'t Ty) -> &'t Ty {", """
+        let mut cur=t;
+        for _ in 0..=p.types.len(){
+            match cur{
+                Ty::Refined(id)=>match p.types.get(id.index()){
+                    Some(TypeDef::Refine(r))=>cur=&r.base,
+                    _=>return cur,
+                },
+                _=>return cur,
+            }
+        }
+        cur
+    """)
     # The host sees one distinguished successful variant. Pin the complete
     # conversion from its returned outcome; every other variant is an error.
     cfg = compact(kernel)
@@ -173,7 +218,7 @@ def lift(machine, api, value, kernel):
         body(machine, "fn tick(&mut self) -> X<()> {"),
     )
     depth = re.findall(
-        r"ifframes\.len\(\)asu32(>=|>)self\.limits\.max_call_depth\{returnErr\(Abort::Limit\(ResourceLimit::CallDepth\(self\.limits\.max_call_depth\)\)\);\}frames\.push\(\*callee\);",
+        r"ifdepth(>=|>)self\.limits\.max_call_depthasusize\{returnErr\(Abort::Limit\(ResourceLimit::CallDepth\(self\.limits\.max_call_depth\)\)\);\}frames\.push\(\*callee\);",
         compact(machine),
     )
     if not tick or len(depth) != 1:
@@ -205,6 +250,15 @@ def main():
     if wrong_tick == tick:
         raise ValueError("step mutant was not observed")
     attempts = [
+        (machine.replace("prm.mode == ParamMode::Ref && matches!(v, Value::Struct(..))",
+                         "prm.mode == ParamMode::Ref"), api, value, kernel),
+        (machine, api.replace("machine.explicit_call_depth = self.explicit_call_depth;",
+                             "machine.explicit_call_depth = true;"), value, kernel),
+        (machine, api, value.replace("if !shape(p, v, t, &mut pending)", "if false"), kernel),
+        (machine, api, value.replace("if !values.iter().all(|x| shape(p, x, ty, &mut pending))",
+                                   "if false"), kernel),
+        (machine, api, value.replace("xs.len() == *n as usize && xs.iter().all(|x| shape(p, x, e, pending))",
+                                   "xs.len() == *n as usize"), kernel),
         (machine.replace("reduction: None,", "reduction: Some((FnId(0), BTreeMap::new())),"), api, value, kernel),
         (machine.replace("layouts: crate::layout::Layouts::default(),", ""), api, value, kernel),
         (

@@ -9,8 +9,9 @@ from unittest.mock import patch
 AVAILABLE = all(find_spec(n) for n in ("unicorn", "z3", "capstone", "pypcode"))
 if AVAILABLE:
     if __package__:
-        from . import step_capture, step_replay as replay
+        from . import sail_entry, step_capture, step_replay as replay
     else:
+        import sail_entry
         import step_capture
         import step_replay as replay
 
@@ -126,6 +127,48 @@ class Packets(unittest.TestCase):
             replay.history(self.run)
         with self.assertRaisesRegex(ValueError, "prefix"):
             replay.corruptions(bytes(25))
+
+    @unittest.skipUnless(RUN, "requires the retail recording")
+    def test_entry_records(self):
+        with (Path(RUN)/"instructions.bin").open("rb") as stream:
+            original = stream.read(sail_entry.SIZE)
+        records = sail_entry.buffers(original)
+        self.assertEqual(len(records), 96)
+        self.assertEqual(b"".join(v.to_bytes(n, "little") for n, v in records), original)
+        for invalid in (original[:-1], original+b"\0"):
+            with self.assertRaisesRegex(ValueError, "length"):
+                sail_entry.buffers(invalid)
+        for index, value in ((12, 11), (13, 33), (14, 2), (15, 98)):
+            damaged = bytearray(original)
+            damaged[index] = value
+            with self.assertRaisesRegex(ValueError, "bounds"):
+                sail_entry.buffers(damaged)
+
+    def test_caller_framing(self):
+        self.populate()
+        first = self.run/"0/pc.bin"
+        with self.assertRaisesRegex(ValueError, "PC extent"):
+            list(sail_entry.slices(self.run))
+        first.write_bytes(bytes(4))
+        with self.assertRaisesRegex(ValueError, "truncated packet"):
+            list(sail_entry.slices(self.run))
+        (self.run/"instructions.bin").write_bytes(bytes([255])*16)
+        with self.assertRaisesRegex(ValueError, "past end"):
+            list(sail_entry.slices(self.run))
+        first.write_bytes(bytes(4*97))
+        (self.run/"instructions.bin").write_bytes(bytes(16*97))
+        with self.assertRaisesRegex(ValueError, "oversized caller piece"):
+            list(sail_entry.slices(self.run))
+
+    @unittest.skipUnless(RUN, "requires the retail recording")
+    def test_caller_positions(self):
+        segments = list(sail_entry.slices(Path(RUN)))
+        self.assertEqual([j for j, _, _ in segments], list(range(0, 33, 2)))
+        self.assertEqual((segments[0][1], segments[-1][1]), (0, 20069945))
+        self.assertEqual(sum(len(b) for _, _, b in segments), 107714)
+        with (Path(RUN)/"instructions.bin").open("rb") as stream:
+            stream.seek(-len(segments[-1][2]), os.SEEK_END)
+            self.assertEqual(segments[-1][2], stream.read())
 
     @unittest.skipUnless(TRUSTED and RUN, "supply a locally built runner and a step archive")
     def test_executable(self):

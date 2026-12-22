@@ -19,7 +19,7 @@ def check_slot_transfers(value, exec_source):
     value = re.sub(r"//[^\n]*", "", value)
     machine = re.sub(r"//[^\n]*", "", exec_source)
     rules = [
-        (machine, "fn operand_slot(&mut self, fr: &mut Frame, o: &Operand) -> X<Slot> {", """
+        (machine, "fn operand_slot(&mut self, fr: &mut Frame<'p>, o: &Operand) -> X<Slot<'p>> {", """
             let (Operand::Copy(l) | Operand::Move(l)) = o else {
                 return self.operand(fr, o).map(Slot::Val);
             };
@@ -32,13 +32,16 @@ def check_slot_transfers(value, exec_source):
                 slot.snapshot()
             })
         """),
-        (value, "#[derive(Clone, Debug, PartialEq)]\npub(crate) enum Slot {", """
-            Uninit, Val(Value), Shared(Arc<Value>), Ghost(SpecValue), GhostUnknown(String),
+        (value, "#[derive(Clone, Debug, PartialEq)]\npub(crate) enum Slot<'p> {", """
+            Uninit, Val(Value), Shared(Arc<Value>), Borrowed(&'p Value), Ghost(SpecValue), GhostUnknown(String),
         """),
         (value, "pub fn value(&self) -> Option<&Value> {", """
-            match self { Self::Val(v) => Some(v), Self::Shared(v) => Some(v), _ => None, }
+            match self { Self::Val(v) => Some(v), Self::Shared(v) => Some(v), Self::Borrowed(v) => Some(v), _ => None, }
         """),
         (value, "pub fn value_mut(&mut self) -> Option<&mut Value> {", """
+            if let Self::Borrowed(v) = self {
+                *self = Self::Val((*v).clone());
+            }
             match self { Self::Val(v) => Some(v), Self::Shared(v) => Some(Arc::make_mut(v)), _ => None, }
         """),
         (value, "pub fn snapshot(&mut self) -> Self {", """
@@ -53,7 +56,7 @@ def check_slot_transfers(value, exec_source):
         if compact(block(source, sig)) != compact(sig + body + "}"):
             raise ValueError(f"unsupported executable slot representation or transfer: {sig}")
 
-    sig = "fn rvalue(&mut self, fr: &mut Frame<'p>, s: &Stmt, dst: LocalId, rv: &Rvalue) -> X<Slot> {"
+    sig = "fn rvalue(&mut self, fr: &mut Frame<'p>, s: &Stmt, dst: LocalId, rv: &Rvalue) -> X<Slot<'p>> {"
     function = block(machine, sig)
     dispatch = block(function, "match rv {")
     use = "Rvalue::Use(o) => return self.operand_slot(fr, o),"
@@ -146,6 +149,8 @@ def main():
     for original, wrong, in_machine in [
         ("matches!(o, Operand::Move(_))", "matches!(o, Operand::Copy(_))", True),
         ("Self::Shared(Arc::new(value))", "Self::Shared(Arc::new(Value::Unit))", False),
+        ("Self::Borrowed(v) => Some(v),", "Self::Borrowed(_) => None,", False),
+        ("*self = Self::Val((*v).clone());", "*self = Self::Val(Value::Unit);", False),
         ("Rvalue::None => Ok(Value::Option(None)),", "Rvalue::None => return Ok(Slot::Uninit),", True),
     ]:
         candidate = machine if in_machine else val
@@ -195,7 +200,7 @@ end NativeProof.RuntimeBits
             "runtime division, shift or mask changed; regenerate and verify the proof"
         )
     print(
-        "Matched division, shift, mask, aggregates and whole-slot transfers; lifted a reversed shift and rejected three slot mutants."
+        "Matched division, shift, mask, aggregates and whole-slot transfers; lifted a reversed shift and rejected five slot mutants."
     )
 
 

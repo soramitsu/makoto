@@ -3,7 +3,14 @@
 from pathlib import Path
 import re
 
-from inventory import ROOT, HOST, model_name
+from inventory import ROOT, HOST, model_name, spelling
+
+# Bind each Rust variant to its source name, even if two operations have
+# exactly the same formal types, effect and result range.
+ALIASES = {
+    "Temporary": "tempfile", "Sleep": "sleep_ms", "MlKem768Public": "mlkem768_public",
+    "MlKem768Decap": "mlkem768_decap", "MlDsa65Verify": "mldsa65_verify",
+}
 
 # Accept only these declaration forms. Used-prefix expressions and arguments
 # of the eight deterministic observations are checked literally, in order.
@@ -29,6 +36,10 @@ POSITIONS = {
     "os_bls_sign": "sk msg n dst aug out",
     "os_chacha_seal": "key nonce aad an data n out",
     "os_chacha_open": "key nonce aad an data n out",
+    "os_harden_process": "", "os_file_stat": "h out",
+    "os_tls_server_no_client_auth": "h cert_pem key_pem alpn deadline_ms",
+    "os_tcp_nodelay": "h on", "os_unix_connect": "path n timeout_ms",
+    "os_path_stat": "path n out", "os_signal_wait": "timeout_ms",
 }
 BUFFER = ["RefMut", {"Slice": {"Int": "U8"}}]
 PARAMS = {ty: ["Value", {"Int": ty.capitalize()}] for ty in ("u8", "u16", "u32", "usize", "i64", "u64")}
@@ -42,13 +53,16 @@ RANGE = {
     "(0<=result)": ".nonnegative", "(result>=0)": ".nonnegative",
     "(result==0)": ".zero", "(result>=1)": ".positive",
     "(result==0||result==1)": ".verify",
+    "(result==2||result==3||result==15)": ".signal",
     "(result==64)": ".fixed 64", "result==32": ".fixed 32",
     "result==96": ".fixed 96", "result==1184": ".fixed 1184",
     "resultasint==nasint+16": ".seal", "resultasint==nasint-16": ".decrypt",
 }
+# File and path metadata are fresh observations, even though the window
+# has a constant length. Only the H4 windows imply deterministic bytes.
 WINDOW = {"": ".absent", "0..out.len()": ".all", "start..start+n": ".offset",
           "0..n": ".count", "0..n+16": ".seal", "0..n-16": ".decrypt",
-          "0..32": ".fixed 32", "0..96": ".fixed 96", "0..1184": ".fixed 1184"}
+          "0..32": ".fixed 32", "0..64": ".stat", "0..96": ".fixed 96", "0..1184": ".fixed 1184"}
 
 
 def clean(text):
@@ -68,7 +82,7 @@ def decode(name, params, body):
             or name in POSITIONS and names != POSITIONS[name].split()
             or BUFFER in actual and names[actual.index(BUFFER)] != "out"):
         raise ValueError(f"host parameter mismatch for {name}")
-    range_clause, _, output = clauses.partition("writesout[")
+    range_clause, writes, output = clauses.partition("writesout[")
     if range_clause == "true":
         status = ".any"
     else:
@@ -77,7 +91,7 @@ def decode(name, params, body):
             raise ValueError(f"wrong error range for {name}")
         status = RANGE[range_clause[len(error):]]
     window, end, tail = output.partition("]")
-    if (bool(end) != (BUFFER in actual) or actual.count(BUFFER) > 1
+    if (bool(writes) != bool(end) or bool(end) != (BUFFER in actual) or actual.count(BUFFER) > 1
             or bool(window) != bool(end)):
         raise ValueError(f"incorrect write window for {name}")
     expected = "ensuresresult>=0==>written(out)==" + H4[name] if name in H4 else ""
@@ -87,7 +101,7 @@ def decode(name, params, body):
 
 
 def records(raw, contracts):
-    decls = re.findall(r"^pub fn (os_\w+)([^;]*);", clean(contracts), re.M)
+    decls = re.findall(r"^\s*pub\s+fn\s+(os_\w+)([^;]*);", clean(contracts), re.M)
     if ([r["variant"] for r in raw] != HOST.split()
             or sorted(d[0] for d in decls) != sorted(r["name"] for r in raw if r["name"] != "os_wipe")):
         raise ValueError("unexpected host record inventory")
@@ -95,8 +109,12 @@ def records(raw, contracts):
     result = []
     for row in raw:
         variant, name, params = row["variant"], row["name"], row["params"]
-        if variant == "Wipe" and name == "os_wipe" and params == [BUFFER]:
+        if name != "os_" + ALIASES.get(variant, spelling(variant)):
+            raise ValueError(f"incorrect source name for {variant}")
+        if variant == "Wipe":
             # H6 is built into the compiler, outside the standard declarations.
+            if params != [BUFFER]:
+                raise ValueError("incorrect wipe signature")
             shape = ("none", ".zero", ".wipe")
         else:
             shape = decode(name, params, declarations[name])
@@ -107,22 +125,68 @@ def records(raw, contracts):
     return result
 
 
+def changed_inputs(raw, contracts, rows):
+    # Mutate just one declaration per control. For a different, well-formed
+    # status or window, have the kernel check disagreement with Host.shape.
+    edits = [
+        ("os_read", "start .. start + n", "0 .. n"),
+        ("os_read_at", "start: usize, n: usize", "n: usize, start: usize"),
+        ("os_tls_alpn", "result <= 255", "result <= 256"),
+        ("os_bls_sign", "prefix(msg@, n)", "msg@"),
+        ("os_env_get", "uses env", "uses net"),
+        ("os_sleep_ms", "-4095 <= result", "-4096 <= result"),
+        ("os_harden_process", "uses env", "uses fs"),
+        ("os_file_stat", "0 .. 64", "0 .. out.len()"),
+        ("os_tls_server_no_client_auth", "cert_pem: &[u8], key_pem: &[u8]",
+         "key_pem: &[u8], cert_pem: &[u8]"),
+        ("os_tcp_nodelay", "on: u8", "on: u16"),
+        ("os_unix_connect", "result >= 1", "result == 0"),
+        ("os_path_stat", "0 .. 64", "0 .. n"),
+        ("os_signal_wait", "result == 15", "result == 9"),
+    ]
+    tests = []
+    for name, old, new in edits:
+        body, = re.findall(rf"^pub fn {name}\b[^;]*;", contracts, re.M)
+        if body.count(old) != 1:
+            raise ValueError(f"missing host control in {name}")
+        try:
+            changed = records(raw, contracts.replace(body, body.replace(old, new), 1))
+        except (KeyError, ValueError):
+            continue
+        differences = [b for a, b in zip(rows, changed, strict=True) if a != b]
+        if len(differences) != 1:
+            raise ValueError(f"expected a single host shape change for {name}")
+        variant, parts = differences[0]
+        tests.append(f"example : shape .{variant} ≠ ⟨{', '.join(parts)}⟩ := by decide +kernel")
+
+    # Also change the Rust side independently. Shutdown and TcpNodelay
+    # have identical signatures and effects, so swapping names alone
+    # must fail even when the set of declarations is unchanged.
+    mutations = [
+        {"HardenProcess": {"params": [PARAMS["u32"]]}},
+        {"FileStat": {"result": {"Int": "U64"}}},
+        {"TlsServerNoClientAuth": {"params": next(r["params"] for r in raw if r["variant"] == "TlsServer")}},
+        {"TcpNodelay": {"name": "os_shutdown"}, "Shutdown": {"name": "os_tcp_nodelay"}},
+        {"UnixConnect": {"effect": "fs"}},
+        {"PathStat": {"params": [PARAMS["&[u8]"], PARAMS["usize"], PARAMS["&[u8]"]]}},
+        {"SignalWait": {"params": [PARAMS["u64"]]}},
+    ]
+    for changes in mutations:
+        observed = [r | changes.get(r["variant"], {}) for r in raw]
+        try:
+            records(observed, contracts)
+        except ValueError:
+            continue
+        raise ValueError(f"accepted changed Rust host records {list(changes)}")
+    print(f"Checked {len(edits)} declaration and {len(mutations)} Rust host controls, "
+          f"including {len(tests)} alternative Lean shapes", flush=True)
+    return "\n".join(tests)
+
+
 def generate(directory: Path, raw, controls=False):
     contracts = (ROOT / "std/intrinsics.spec.mkt").read_text(encoding="utf-8")
     rows = records(raw, contracts)
-    if controls:
-        for old, new in [("start .. start + n", "0 .. n"),
-                         ("start: usize, n: usize", "n: usize, start: usize"),
-                         ("result <= 255", "result <= 256"),
-                         ("prefix(msg@, n)", "msg@"),
-                         ("uses env", "uses net"),
-                         ("-4095 <= result", "-4096 <= result")]:
-            try:
-                changed = records(raw, contracts.replace(old, new))
-            except (KeyError, ValueError):
-                continue
-            if changed == rows:
-                raise ValueError(f"accepted host contract change to {old}")
+    tests = changed_inputs(raw, contracts, rows) if controls else ""
     patterns = "\n".join("  | ." + v + " => ⟨" + ", ".join(parts) + "⟩" for v, parts in rows)
     text = f"""import Host
 namespace Makoto.S1.Host
@@ -132,6 +196,8 @@ def declared : Record → Shape
 
 theorem agreement (op : Record) : shape op = declared op := by
   cases op <;> rfl
+
+{tests}
 
 end Makoto.S1.Host
 """

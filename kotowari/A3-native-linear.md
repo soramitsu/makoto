@@ -883,6 +883,42 @@ The following trusted rules apply only to their stated term shapes. Preparation 
   give the equations under these guards. Rust matching remains trusted. Evidence
   carries no alias, endpoint, source term or supplied equality.
 - **Vec.** `len(v.elems)` and `cap v` are integer variables with `len ≤ cap` from `wf`.
+- **Nonempty vector slices.** `makoto-linear/4-vector-slice/1` requires
+  a `makoto-linear/4` package and `prepared = true`. Search tries this route
+  last, retaining the earlier preparations and their priority. The entire
+  conclusion must be `len (Makoto.V2.list_slice v.elems lo hi) > 0`.
+  The [matcher](../crates/kamotsu/src/native_proof/linear4/vector_slice.rs)
+  requires bare variable references. Each referenced identity must have
+  exactly one outer declaration, with carrier `Vec Int` for `v` and
+  `Int` for the two endpoints. Keep the original ordinary hypotheses and
+  strengthen the conclusion to `0 ≤ lo ∧ lo < hi ∧ hi ≤ len v.elems`.
+  The verifier regenerates this goal from the original, digest-bound
+  obligation and checks its arithmetic witness. No bound is assumed.
+  The [length proof](../formal/lean/audit/NativeProof/VectorSlice.lean)
+  establishes sufficiency and gives a counterexample for removing each
+  test. Capacity alone cannot establish the upper bound. A
+  [source check](../formal/lean/audit/NativeProof/vector_slice.py) compares
+  the matcher and lifts its arithmetic condition into Lean. The Rust
+  implementation, ordinary goal construction and arithmetic translation
+  remain trusted.
+- **Nonempty slices of record fields.** `makoto-linear/4-field-slice/1`
+  requires `makoto-linear/4` and `prepared = true`. This is the last
+  preparation tried. The complete claim has the form
+  `len (Makoto.V2.list_slice field lo hi) > 0`. The
+  [matcher](../crates/kamotsu/src/native_proof/linear4/field_slice.rs)
+  walks one to 32 named projections from a uniquely declared variable,
+  using the datatype table. Each field name must be unique in its record
+  and the terminal type must be `List Int`. Both endpoints must be bare,
+  uniquely declared `Int` variables. Search the original hypotheses in
+  order, descending only into conjunctions, left first. Use the first
+  equality `len field = N` with that exact field and a nonnegative
+  integer literal on the right. The scan visits at most 262,144 terms.
+  Preserve all binders and premises and replace the claim with
+  `0 ≤ lo ∧ lo < hi ∧ hi ≤ N`. Verification recomputes the projections,
+  literal and inequalities and checks the arithmetic certificate. A
+  missing premise or exhausted scan leaves this preparation unavailable.
+  The [receipt proof](../formal/lean/audit/NativeProof/FIELD-SLICES.md)
+  uses both original statements in the nested Copy package.
 - **Guarded push.** `makoto-linear/4-guarded-push/1` requires a prepared
   version 4 goal with a guarded sequence push. Project equal vectors to equal
   lengths, a push to the old length plus one, and enum equalities to tag

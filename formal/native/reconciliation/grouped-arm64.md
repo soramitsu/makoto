@@ -7,6 +7,11 @@ separate identities. The [earlier qualification](README.md#independent-arm64-qua
 concerns a different, 989-word function. Its machine proofs cannot certify
 the 422-word grouped function.
 
+For the complete kernel replay of the fixed retail input, start with
+[the instruction trajectory](retail-trajectory.md). The separate
+[allocation audit](heap-prefix.md) follows temporary storage across
+the first 96 instructions of a second instrumented run.
+
 ## Reproduction
 
 Use the [maintainer environment](README.md#reproduce-the-independent-checks).
@@ -242,7 +247,9 @@ the relocation of the `return_exception` declaration. Both revisions
 have the same `V_set` function. Other files differ in address translation
 events, reduction constraints, branch bookkeeping and reset handling.
 The results describe the upstream snapshot. They do not establish
-equivalence of the two complete revisions.
+equivalence of the two complete revisions. The
+[branch-state check](branch-helpers.md) exhibits a concrete difference
+at reset and after the conditional transfer at `0x100184990`.
 
 The [adapter](vector_sail.c) initializes the model and sets up non-secure
 AArch64 EL0 with masked interrupts. The modeled MMU has a 39-bit virtual
@@ -659,6 +666,108 @@ evaluates the large concrete run. The Lean compiler, external loaders,
 extraction of the observations and the connection to the pinned Sail
 implementation remain trusted.
 
+#### Decoder arguments, branch paths and the observer
+
+Add `--correspondence` to the archive command above, using a fresh output
+directory. Keep `v8_base.sail` beside the pinned `instrs64.sail`. To check the
+two readers directly, including changed inputs, run
+
+```sh
+MAKOTO_TEST_SAIL_SOURCE="$sail" MAKOTO_TEST_SAIL_SNAPSHOT="$work/armv9.c.gz" \
+  "$py" -OB "$d/sail_correspondence_tests.py"
+```
+
+The [readers](sail_correspondence.py) follow the positional arguments of
+ordinary A64 calls in the pinned Sail and generated C separately. They
+check the full Sail clause bodies, C case progression, SEE tests, field
+definitions and handler calls. Controls include a shadowed operand, an
+extra assignment and octal C literals. [SailFields](SailFields.lean)
+compares the resulting tables for
+every opcode, initial SEE value and common additional guard. It proves
+the C extraction shifts in range and equates each shifted mask to the
+source slice. All six groups are checked, including absent calls and
+overlapping clauses. The selected retail words never hit the 37
+constrained-unpredictable predicates or the extra predicate in clause 661.
+
+For B, BL, B.cond, CBZ, CBNZ and TBNZ the readers also match the
+PC-relative decode bodies through the call to execute. [SailControl](SailControl.lean)
+proves the projected offset computations equal. [SailSites](SailSites.lean)
+includes the reached RET form and checks the visible control effects at
+all 116 branch sites for arbitrary register and memory values. This
+specialization assumes normal A64 execution with identity branch address
+translation, GCS and return authentication disabled and no intervention
+from debugging or profiling. The execution functions are modeled by hand.
+
+[SailPath](SailPath.lean) checks the compressed PC list from entry to the
+sentinel at `0x340000000`. It rejects addresses outside the exact aligned
+site inventory. It permits fall-through for nonbranches, demands
+the decoded successor of each direct jump and pushes the address after
+each call. Each RET must pop exactly its caller's continuation. For
+repeats the checker proves that one iteration reaches a state which
+another iteration preserves. For choices it checks both alternatives
+against the same stack and successors. The kernel verifies this property
+of the expanded path and [counts](SailCensus.lean) the branches without
+compiling or running the native step checker. The path permits either
+successor of conditional branches. [SailReplay](SailReplay.lean) uses
+successful packet replay to fix the actual register-dependent choices.
+Substituting projected C branch plans into the guarded machine preserves
+its entire ordered event trace, arrival and every published byte. Other
+instructions still use the independent interpreter.
+
+[SailEntry](SailEntry.lean) evaluates all 17 even pieces in the kernel
+using `RetailDecode.execute`. Entry uses the pinned boot request. Each
+of the other 16 pieces starts at the recorded exit of the preceding
+vector-processing block. The readable data are the capture pointer,
+column headers and current stack. Stores are confined to the stack
+until the final 34 steps, when the output becomes writable. A bit-level
+proof covers the updated interval. The checker compares all 97 slots
+on every step, including both halves of each vector register.
+
+The [reader](sail_entry.py) walks the original packet lengths and emits
+the inputs and expected results. For each piece, the kernel checks
+the step offset, PC list, data-dependent branches, packet bytes,
+ending PC, register bank, stack, output buffer and byte counts.
+This accounts for 107,714 packet bytes, including 8,260 in the opening
+96 instructions. The final piece writes all 96 output bytes and returns
+to the sentinel. The second execution theorem for each piece removes
+all intermediate PCs and records from its inputs. These theorems
+assume the projected opening for each piece and the read-only code
+image. They leave the guarded bank, loader, input extraction, and
+the intervening 16 vector blocks to the separate checks below.
+
+[SailObserver](SailObserver.lean) inverts the active byte callback format
+in [step_stream.h](step_stream.h). For a successful recording, the
+descriptor checks, fetch bytes, ordered tags, shared transfer direction
+and data payloads determine every reported address, value and direction.
+Even identical consecutive writes remain distinct. Given the preceding
+bank, a successful sparse comparison and valid replay determine all 97
+sampled slots. The theorem needs the correspondence between the actual C
+writes and these field equations. It cannot detect an uninstrumented
+operation or an incorrect initial sample. The C readers, runtime
+conversions, effects of the full Sail handlers, loader and failures
+remain outside these proofs. Comparison of the complete packet stream
+still uses native execution.
+
+The [standalone replay](../../../docs/native-proof-tasks.md#standalone-kernel-replay-on-2026-12-20)
+uses [retail_kernel.py](retail_kernel.py) to check the pinned Lean sources for
+this run and the two allocation captures in fresh directories. The bundle
+preserves the observation and checkpoint assumptions. Regenerating the
+inputs from the machine trace still requires the capture commands.
+
+#### Full instruction trajectory in the kernel
+
+[TrajectoryLoaded](TrajectoryLoaded.lean) establishes the result from one
+boot state and one writable byte map. All 17 caller intervals and 16
+vector calls compose without assumed checkpoints. Each data-dependent
+step shares its effect between the two projected decoders and arbitrary
+surrounding memory. The [replay instructions and assumptions](retail-trajectory.md)
+cover the 754-module source archive and 12 additional modules.
+[SailDirect](SailDirect.lean) uses projected effects at all 971 sites,
+including the memory and vector operations. Each loaded data byte
+belongs to a modeled input region or the stack. Readers and input
+pins still connect these projections to the external files. The
+specialized handler bodies are manual translations.
+
 #### Indirect register storage
 
 [sail_heap.c](sail_heap.c) tracks allocation extents and distinct
@@ -710,6 +819,55 @@ changes inside a step. Native memory provenance, correspondence of
 all instrumented operations to the modeled events and absence of
 races remain assumptions.
 
+#### Allocation lifetimes within one instruction
+
+The following commands use the request generated above and a trusted
+local build. They capture two independent executions of the first SUB
+instruction. To recheck an existing capture, omit both `--build` and
+`--request` and choose a new proof directory. Archive mode only reads data.
+
+```sh
+"$py" -OB "$d/sail_heap_transient.py" --build "$work/steps/model" \
+  --request "$work/request" --run "$work/transient" --output "$work/transient-proof" \
+  --lean-bin "$LEAN_BIN"
+MAKOTO_TEST_TRANSIENT_RUN="$work/transient" \
+  MAKOTO_TEST_TRANSIENT_LEAN="$work/transient-proof/lean" \
+  MAKOTO_TEST_LEAN_BIN="$LEAN_BIN" "$py" -OB "$d/sail_heap_transient_tests.py"
+"$py" -OB "$d/sail_heap_gmp.py" --build "$work/steps/model" \
+  --request "$work/request" --run "$work/gmp-resize" --output "$work/gmp-proof" \
+  --lean-bin "$LEAN_BIN" --mutations
+```
+
+The [transient observer](sail_heap_transient.h) records allocations,
+retirements, both halves of a resize and the vector and long-bit guards
+between samples. The [reader](sail_heap_transient.py) reconstructs the
+whole allocation table at the second boundary. [HeapTransient](HeapTransient.lean)
+checks the register rows and lifetimes touched by the probes. It checks
+both directions of the event index, disjoint storage, access bounds and
+freshness through reuse. A header with zero capacity grants no limb
+access. [HeapTransientRun](HeapTransientRun.lean) checks the gap in
+permission between releasing and reclaiming the cycle counter's storage.
+The address alone does not identify a live allocation.
+
+The [GMP probe](sail_heap_gmp.h) captures the ARM64 helper bytes around
+the allocator callback. [HeapGmp](HeapGmp.lean) interprets the reached
+body of `__gmpz_realloc`, including the old limb pointer, callback
+arguments and stores of the new pointer and capacity. Its premises
+include the callback slot, normal allocator return, preserved registers
+and header, and the initial frame. It excludes the caller, stack traffic,
+the rest of GMP and other instruction steps. Neither probe establishes
+that all C accesses pass through its hooks or that raw pointers carry the
+monitor's lifetime identities.
+
+#### Allocation lifetimes across the entry
+
+The [96-step audit](heap-prefix.md) follows the complete caller entry
+through the first batch call. It covers 442,036 recorded events, 113
+resizes, 28 stack borrows and the post-SUB register reservations. The
+separate observer proof checks the inlined GMP limb reads for this
+sampler. The remaining 20,069,883 instructions still need equivalent
+transient coverage.
+
 ## Whole executions and limits
 
 [Batch execution](vector_execution.py) runs 246 complete calls per
@@ -732,10 +890,10 @@ loader mapping and no concurrent interference. Trust includes the
 translators, byte readers, configured tools, local helper semantics and
 the correspondence of each symbolic cut to the next. The Sail trials
 cover the uninterrupted seeded chain, selected complete calls and both
-failure paths. A single kernel proof of all transitions from the loaded
-image to the Core result, the live loader
-and resolver, outbound callee bodies, concurrent memory, resource
-faults and timing leakage remain open. The grouped pass speculatively
+failure paths. The loaded-image proof uses projected normal instruction
+semantics. The full Sail and generated C handlers, the live loader and
+resolver, outbound callees, concurrent memory, resource faults and
+timing leakage remain open. The grouped pass speculatively
 reads later rows **within** a valid group, even after a row that the
 scalar code would refuse. The input contract must permit those reads.
 This is an unreviewed S0 qualification.

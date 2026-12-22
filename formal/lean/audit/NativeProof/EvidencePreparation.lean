@@ -9,7 +9,7 @@ open EvidenceSource EvidenceReplay EvidenceWire
 inductive Mode where
   | original | prepared | halves | push | host | crypto | ctor | guarded | records | finite
   | equality | sequences | contracts | models | symbolic | closed_store | record_paths | structural_wf | fold_step
-  | map_cancel | map_updates | record_concat
+  | map_cancel | map_updates | record_concat | vector_slice | field_slice
   deriving DecidableEq
 
 /-- Only a rules-2 package can select a preparation. Every specialized
@@ -36,6 +36,8 @@ def select (expected actual : String) (flag : Bool) : Option Mode :=
     else if actual = mapCancel ∧ flag then some .map_cancel
     else if actual = mapUpdates ∧ flag then some .map_updates
     else if actual = recordConcat ∧ flag then some .record_concat
+    else if actual = vectorSlice ∧ flag then some .vector_slice
+    else if actual = fieldSlice ∧ flag then some .field_slice
     else if actual = expected then some (if flag then .prepared else .original)
     else none
   else if expected = profile ∧ actual = expected ∧ !flag then some .original
@@ -62,6 +64,8 @@ theorem selected (p q : String) (flag : Bool) :
     (select p q flag = some .map_cancel ↔ p = profile4 ∧ q = mapCancel ∧ flag = true) ∧
     (select p q flag = some .map_updates ↔ p = profile4 ∧ q = mapUpdates ∧ flag = true) ∧
     (select p q flag = some .record_concat ↔ p = profile4 ∧ q = recordConcat ∧ flag = true) ∧
+    (select p q flag = some .vector_slice ↔ p = profile4 ∧ q = vectorSlice ∧ flag = true) ∧
+    (select p q flag = some .field_slice ↔ p = profile4 ∧ q = fieldSlice ∧ flag = true) ∧
     (select p q flag = some .prepared ↔ p = profile4 ∧ q = profile4 ∧ flag = true) ∧
     (select p q flag = some .original ↔ (p = profile ∨ p = profile4) ∧ q = p ∧ flag = false) := by
   cases flag <;> by_cases rule : p = profile4
@@ -110,6 +114,10 @@ theorem selected (p q : String) (flag : Bool) :
     · subst q; simp (config := { decide := true })
     by_cases record_concat : q = recordConcat
     · subst q; simp (config := { decide := true })
+    by_cases vector_slice : q = vectorSlice
+    · subst q; simp (config := { decide := true })
+    by_cases field_slice : q = fieldSlice
+    · subst q; simp (config := { decide := true })
     simp [select, *]
   · simp [select,rule]
 
@@ -142,6 +150,8 @@ structure Prepare (G : Type) where
   map_cancel : G → Option G
   map_updates : G → Option G
   record_concat : G → Option G
+  vector_slice : G → Option G
+  field_slice : G → Option G
 
 /-- The profile selects the input to preparation. Only the symbolic route
 may use the extra hypotheses of the original, digest-bound obligation. -/
@@ -171,6 +181,8 @@ def prepare (p : Prepare G) (g : G) : Mode → Option G
   | .map_cancel => p.map_cancel g
   | .map_updates => p.map_updates g
   | .record_concat => p.record_concat g
+  | .vector_slice => p.vector_slice g
+  | .field_slice => p.field_slice g
 
 def target (p : Prepare G) (g : G) (m : Mode) : Option G :=
   prepare p (input p g m) m
