@@ -8,6 +8,8 @@ const INITIAL_CAPACITY: usize = 256;
 
 #[path = "minimize/block.rs"]
 mod block;
+#[path = "minimize/regions.rs"]
+mod regions;
 
 #[cfg(test)]
 mod tests;
@@ -252,7 +254,7 @@ pub fn minimize(
     });
     let mut active = Vec::with_capacity(maxes.len());
     // For uniform blocks the first permutation can fill the entire
-    // axis buffer directly. A line search still needs its indices here.
+    // axis buffer directly. A single axis still needs its index here.
     let defer_axes = uniform.is_some_and(|m| m != 0) && maxes.len() >= block::BLOCK;
     let initial = if let Some(m) = uniform {
         if m != 0 && !defer_axes {
@@ -272,7 +274,7 @@ pub fn minimize(
     };
     let fixed = !defer_axes && active.is_empty();
     // For a block search, reuse the active list as the shuffle buffer.
-    // Small boxes retain the original list for their line search.
+    // One movable axis retains the list for its line search.
     let count = if defer_axes {
         maxes.len()
     } else {
@@ -283,10 +285,11 @@ pub fn minimize(
         count,
         uniform.is_some_and(|m| m <= u64::MAX as u128),
     );
-    let mut local = active
-        .iter()
-        .flat_map(|&j| std::iter::repeat_n(j, maxes[j].min(3) as usize))
-        .cycle();
+    // Wider boxes leave local minima with joint probes across all axes.
+    let mut regions = (2..block::PROJECTED)
+        .contains(&count)
+        .then(regions::Regions::new);
+    let axis = active.first().copied();
     search(maxes.to_vec(), budget, at_most, |model, best, high| {
         let n = model.observations.len();
         if n > 0 && fixed {
@@ -300,12 +303,12 @@ pub fn minimize(
             1 => Some((vec![0; maxes.len()], 0)),
             2 if let Some((_, _, key)) = initial => Some((maxes.to_vec(), key)),
             2 => Some(Visited::point(maxes.to_vec())),
-            _ if let Some(block) = &mut blocks => block.next(model, best, &mut rng, &seen),
+            _ if let Some(block) = &mut blocks => match &mut regions {
+                Some(r) => r.next(block, model, best, &mut rng, &seen),
+                None => block.next(model, best, &mut rng, &seen),
+            },
             _ if n.is_multiple_of(8) => None,
-            _ => local
-                .next()
-                .and_then(|axis| line(model, best, axis))
-                .map(Visited::point),
+            _ => axis.and_then(|j| line(model, best, j)).map(Visited::point),
         };
         let input = if let Some((x, _)) = candidate.filter(|(x, key)| seen.insert(model, x, *key)) {
             x
