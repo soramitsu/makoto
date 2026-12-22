@@ -247,6 +247,7 @@ mkdir -p "$src/minimize" "$tree/examples/learn-minimize"
 cp -R . "$tree/examples/learn-minimize/scaling"
 cp ../../../crates/makoto-learn/src/minimize.rs "$src/"
 cp ../../../crates/makoto-learn/src/minimize/block.rs "$src/minimize/"
+patch -d "$src" -F0 -p1 < regions/previous.patch
 patch -d "$src" -p1 < ridge6/previous.patch
 patch -d "$src" -p1 < bend8/previous.patch
 patch -d "$src" -p1 < trough7/previous.patch
@@ -269,6 +270,7 @@ old="$work/previous"
 mkdir -p "$old/minimize"
 cp ../../../crates/makoto-learn/src/minimize.rs "$old/"
 cp ../../../crates/makoto-learn/src/minimize/block.rs "$old/minimize/"
+patch -d "$old" -F0 -p1 < regions/previous.patch
 patch -d "$old" -p1 < continuation/previous.patch
 python continuation.py --replay "$old"
 ```

@@ -13,15 +13,18 @@ from pathlib import Path
 
 import benchmark
 
+# These come from COCO's bbob suite, which has the same 24 functions.
+SMALL = 3, 5, 10
 
-def build(root, version, source, files=("minimize.rs", "minimize/block.rs"), legacy=False):
+
+def build(root, version, source, legacy=False):
     """Mirror the source layout so both versions compile the unmodified bridge."""
     tree = root / version
     bridge = tree / "examples/learn-minimize/scaling/bridge.rs"
     bridge.parent.mkdir(parents=True)
     folder = benchmark.HERE / "recovery" if legacy else benchmark.HERE
     bridge.write_bytes((folder / "bridge.rs").read_bytes())
-    for name in files:
+    for name in benchmark.sources(source):
         data = (source / name).read_bytes()
         dest = tree / "crates/makoto-learn/src" / name
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -36,7 +39,7 @@ def build(root, version, source, files=("minimize.rs", "minimize/block.rs"), leg
 class InstanceSuites:
     """Serve one instance selection across COCO's 1,000-instance limit."""
 
-    def __init__(self, instances, options):
+    def __init__(self, instances, options, name="bbob-largescale"):
         self.by_instance = {}
         ids = sorted(set(instances))
         # COCO also rejects a range of exactly 1,000 in a single suite.
@@ -50,9 +53,9 @@ class InstanceSuites:
             if len(selection) > 160 and len(group) > 1:
                 half = len(group) // 2
                 for part in (group[:half], group[half:]):
-                    self.by_instance.update(InstanceSuites(part, options).by_instance)
+                    self.by_instance.update(InstanceSuites(part, options, name).by_instance)
             else:
-                suite = benchmark.cocoex.Suite("bbob-largescale", f"instances:{selection}", options)
+                suite = benchmark.cocoex.Suite(name, f"instances:{selection}", options)
                 self.by_instance.update(dict.fromkeys(group, suite))
 
     def get_problem_by_function_dimension_instance(self, f, d, instance):
@@ -75,7 +78,8 @@ def initialize(paths, instances, previous_runtime=False, dimensions=(), function
         runner.SOLVERS = ("Makoto",)
         runner.initialize(path)
         libraries[version] = runner, runner.library
-    if max(instances) > 15:
+    small = bool(dimensions) and max(dimensions) < benchmark.DIMS[0]
+    if small or max(instances) > 15:
         # COCO enumerates the suite at construction. Avoid initializing
         # thousands of unrelated problems in long single-function studies.
         options = ""
@@ -83,7 +87,7 @@ def initialize(paths, instances, previous_runtime=False, dimensions=(), function
             dims = ",".join(map(str, sorted(set(dimensions))))
             funcs = ",".join(map(str, sorted(set(functions))))
             options = f"dimensions: {dims} function_indices: {funcs}"
-        suite = InstanceSuites(instances, options)
+        suite = InstanceSuites(instances, options, "bbob" if small else "bbob-largescale")
         for runner, _ in libraries.values():
             runner.suite = suite
 
@@ -117,7 +121,7 @@ def run_pair(case):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--previous", required=True, type=Path,
-                        help="Directory containing minimize.rs and minimize/block.rs")
+                        help="Directory containing minimize.rs and its minimize modules")
     parser.add_argument("--out", required=True, type=Path)
     runtime = parser.add_mutually_exclusive_group()
     runtime.add_argument("--previous-runtime", action="store_true",
@@ -129,7 +133,7 @@ def main():
     cap.add_argument("--budget", type=int, default=1024, help="Fixed call cap per case")
     parser.add_argument("--instances", type=int, nargs="+",
                         default=range(11, 16))
-    parser.add_argument("--dimensions", type=int, nargs="+", choices=benchmark.DIMS,
+    parser.add_argument("--dimensions", type=int, nargs="+", choices=(*SMALL, *benchmark.DIMS),
                         default=benchmark.DIMS)
     parser.add_argument("--functions", type=int, nargs="+", choices=range(1, 25),
                         default=range(1, 25))
@@ -140,6 +144,8 @@ def main():
         parser.error("instances and budget must be positive")
     if min(args.repeats, args.workers) < 1:
         parser.error("--repeats and --workers must be positive")
+    if min(args.dimensions) < benchmark.DIMS[0] <= max(args.dimensions):
+        parser.error("run dimensions below 20 separately")
     cases = sorted(set(itertools.product(args.dimensions, args.functions,
                                          args.instances, [args.repeats], [args.scaled], [args.budget])),
                    reverse=True)

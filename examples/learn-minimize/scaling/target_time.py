@@ -28,7 +28,7 @@ from wide import path
 
 def build(folder, source):
     (folder / "minimize").mkdir(parents=True)
-    for name in ("minimize.rs", "minimize/block.rs"):
+    for name in benchmark.sources(source):
         shutil.copyfile(source / name, folder / name)
     shutil.copyfile(plateau.ROOT / "target.rs", folder / "target.rs")
     subprocess.run(["rustc", "-O", "--edition=2021", "--crate-type=cdylib", "target.rs",

@@ -34,10 +34,11 @@ def build(root, version):
 
 
 def run(root, prior, previous, out):
+    import benchmark
     import overhead
 
     overhead.prepare(root, previous)
-    for name in ("minimize.rs", "minimize/block.rs"):
+    for name in benchmark.sources(prior):
         dst = root / "prior" / name
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(prior / name, dst)
